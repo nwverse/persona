@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/push"
 )
 
 // stalledToolsStore is a store whose phone tool write waits: for release, or for its context to end.
@@ -75,7 +76,7 @@ func TestPhoneToolsWriteStallsNothingElse(t *testing.T) {
 func TestPhoneToolsRevokedDuringTheWrite(t *testing.T) {
 	h, st, done := stalledRegistration(t, db.PhoneToolRegistration{DeviceID: "d1", CredentialID: "dev_1", Tools: phoneToolsNamed("phone_device_info")})
 	revoked := make(chan struct{})
-	go func() { h.revoked("dev_1"); close(revoked) }()
+	go func() { h.devtok.devices.RevokeCredential("dev_1", h.revocationDeps()); close(revoked) }()
 	select {
 	case <-revoked:
 	case <-time.After(2 * time.Second):
@@ -151,8 +152,8 @@ func TestOnlyIPadConnected(t *testing.T) {
 	} {
 		h := newTestHub(t)
 		h.apps.loaded, h.apps.byCred = true, map[string]assistantwire.ClientApp{"dev_1": {OS: "iPadOS 26.0"}}
-		h.push.devices = map[string]Device{"push-2": {DeviceID: "push-2", Kind: "ipad"}}
-		h.devtok.revokedIDs = map[string]time.Time{"gone": time.Now()}
+		requireNoError(t, register(h.push, push.Device{DeviceID: "push-2", Kind: "ipad"}))
+		h.devtok.devices.Revoke("gone")
 		first := &client{hub: h, name: "First", device: "dev_1", phone: true}
 		addTestClient(h, first, &client{hub: h, name: "Second", pushDevice: "push-2", phone: true, activeAt: time.Now()})
 		c.change(h, first)

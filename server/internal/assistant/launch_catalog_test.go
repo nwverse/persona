@@ -9,13 +9,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func launchCatalogFixture(t *testing.T) (*Service, *a2aTestHub, a2aCaller) {
+func launchCatalogFixture(t *testing.T) (*Service, *a2aTestHub, a2ahop.Caller) {
 	t.Helper()
 	s, h, _, parent := presetsA2AFixture(t)
 	ctx := t.Context()
@@ -98,13 +99,13 @@ func TestLaunchCatalogSingleProjectionAcrossFourOutlets(t *testing.T) {
 		t.Fatalf("a2a_sessions(presets=true): %s", resultText(res))
 	}
 	var a2aOut struct {
-		Sessions  []map[string]any `json:"sessions"`
-		Computers []a2aComputer    `json:"computers"`
+		Sessions  []map[string]any     `json:"sessions"`
+		Computers []models.A2AComputer `json:"computers"`
 	}
 	if err := json.Unmarshal([]byte(resultText(res)), &a2aOut); err != nil {
 		t.Fatalf("decode a2a_sessions: %v (%s)", err, resultText(res))
 	}
-	byMachine := map[string]a2aComputer{}
+	byMachine := map[string]models.A2AComputer{}
 	for _, c := range a2aOut.Computers {
 		byMachine[c.Machine] = c
 	}
@@ -145,7 +146,7 @@ func TestLaunchCatalogSingleProjectionAcrossFourOutlets(t *testing.T) {
 		t.Fatalf("a2a_sessions single machine: %s", resultText(oneRes))
 	}
 	var oneOut struct {
-		Computers []a2aComputer `json:"computers"`
+		Computers []models.A2AComputer `json:"computers"`
 	}
 	if err := json.Unmarshal([]byte(resultText(oneRes)), &oneOut); err != nil {
 		t.Fatalf("decode single a2a_sessions: %v", err)

@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
@@ -485,6 +486,8 @@ func TestExternalWatchOneShotOriginWake(t *testing.T) {
 	}{
 		{"before write", beforeWrite, true, false},
 		{"bus before write", busDeadline(beforeWrite, ""), true, false},
+		{"busy conversation", &rpc.Error{Code: w.CodeConversationBusy, Message: "Wait for the current turn to finish before changing supervision policy",
+			Data: json.RawMessage(`{"delivered":"none","retryable":true}`)}, true, false},
 		{"bus unknown", busDeadline(beforeWrite, `{"delivered":"unknown","not_dispatched":true}`), false, false},
 		{"bus none without marker", busDeadline(context.DeadlineExceeded, `{"delivered":"none"}`), false, false},
 		{"bus timeout", busDeadline(context.DeadlineExceeded, ""), false, false},
@@ -504,7 +507,7 @@ func TestExternalWatchOneShotOriginWake(t *testing.T) {
 			hub := &watchRunIfIntegrationHub{firstWakeErr: tc.err}
 			st := newWatchRunIfIntegrationStore(t, watch)
 			ev := w.ExternalInboxEvent{Key: "event-1", InboxID: "item-1", Ref: ref, Path: []w.ExternalRef{ref}, Summary: "alert", WatchOnly: true}
-			st.items[ev.InboxID], _ = json.Marshal(assistant.InboxItem{ID: string(ev.InboxID), Source: string(ref.Provider), ExternalPath: ev.Path})
+			st.items[ev.InboxID], _ = json.Marshal(record.InboxItem{ID: string(ev.InboxID), Source: string(ref.Provider), ExternalPath: ev.Path})
 			st.events[ev.Key] = w.ExternalInboxWork{ExternalInboxEvent: ev, ReceivedAt: time.Now()}
 
 			// Make the same outbox event ready for each pass, preserving the watch and its receipt.
@@ -794,7 +797,7 @@ func TestExternalWatchDelayedFiresWhenResumingAdmittedHumanPlanWithEmptyGateTier
 		ReceivedAt: time.Now().UTC().Add(-61 * time.Second),
 		Plan: &w.ExternalInboxPlan{
 			Admitted:       true,
-			PendingWatches: &pending,
+			PendingWatches: proto.BoolOf(pending),
 			Owner: &w.ExternalInboxDelivery{
 				Target:    todoTarget,
 				Scope:     todoTarget,
@@ -842,7 +845,7 @@ func TestExternalWatchDelayedFiresWhenResumingAdmittedHumanPlanWithEmptyGateTier
 	if st.feedCalls != 0 {
 		t.Fatalf("already-delivered owner plan re-delivered on resume: feedCalls=%d", st.feedCalls)
 	}
-	if plan := st.events[evKey].Plan; plan == nil || plan.PendingWatches == nil || *plan.PendingWatches {
+	if plan := st.events[evKey].Plan; plan == nil || plan.PendingWatches != proto.BoolFalse {
 		t.Fatalf("PendingWatches not explicitly cleared after completion: %+v", plan)
 	}
 	st.mu.Unlock()
@@ -951,7 +954,7 @@ func TestExternalWatchDelayedRecoversFromPreUpgradeHumanPlanWithEmptyGateTier(t 
 	if st.feedCalls != 0 {
 		t.Fatalf("already-delivered owner re-delivered on pre-upgrade resume: feedCalls=%d", st.feedCalls)
 	}
-	if plan := st.events[evKey].Plan; plan == nil || plan.PendingWatches == nil || *plan.PendingWatches {
+	if plan := st.events[evKey].Plan; plan == nil || plan.PendingWatches != proto.BoolFalse {
 		t.Fatalf("PendingWatches not explicitly false after completion: %+v", plan)
 	}
 	st.mu.Unlock()

@@ -18,12 +18,19 @@ import (
 	"testing/synctest"
 	"time"
 
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
@@ -257,9 +264,9 @@ func newDispatchPolicyHarnessOn(t *testing.T, st Store) *dispatchPolicyHarness {
 	return d
 }
 
-func (d *dispatchPolicyHarness) putPolicy(t *testing.T, p *DispatchPolicy) {
+func (d *dispatchPolicyHarness) putPolicy(t *testing.T, policy string) {
 	t.Helper()
-	setSettings(t, d.s, func(v *Settings) { v.DispatchPolicy = p })
+	setSettings(t, d.s, func(v *Settings) { v.DispatchPolicy.Save(savedtest.From[dc.Policy](policy)) })
 }
 
 func (d *dispatchPolicyHarness) tool(t *testing.T, session, name string, args string) proto.ToolResult {
@@ -278,7 +285,7 @@ func newDispatchService(t *testing.T, on bool) (*Service, *fakeHub, *memStore) {
 	f := newFakeHub()
 	f.sessions["mac"] = []proto.Session{{SessionID: "caller-0001", Title: "fix the build", Status: proto.StatusWorking, Cwd: "/code/app"}}
 	f.sessions["box"] = nil
-	f.settings = &Settings{Timezone: "UTC"}
+	f.settings = &Settings{Zone: timezone.Named("UTC")}
 	if on {
 		f.hello.Agents.Dispatch.Enabled = &on
 	}
@@ -389,7 +396,7 @@ func sideDispatchEnv(t *testing.T) (*Service, *fakeHub) {
 // sideReviewFixture installs a pre-#5732 ledger: side1 handed out the task and still owns its pending review, with
 // the old supervision message already delivered there. New task_plan work is supervised by conv1; this fixture keeps
 // the legacy handover path testable without restoring that old routing. Both conversations are idle.
-func sideReviewFixture(t *testing.T) (*Service, *fakeHub, Todo) {
+func sideReviewFixture(t *testing.T) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := newQuietService(t)
 	f.judge = `{"verdict":"done","reason":"PR 已合并"}`
@@ -405,18 +412,18 @@ func sideReviewFixture(t *testing.T) (*Service, *fakeHub, Todo) {
 }
 
 // deliverPendingReview starts the fixture with a review already delivered to its supervisor.
-func deliverPendingReview(t *testing.T, s *Service, f *fakeHub, todo Todo, supervisor string) Todo {
+func deliverPendingReview(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo, supervisor string) todobook.Todo {
 	t.Helper()
-	v, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
-		v.Supervisor, v.State = supervisor, reviewPending
+	v, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool {
+		v.Supervisor, v.State = supervisor, todobook.ReviewPending
 		return true
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.signal(superviseSignal{Todo: todo.ID, Kind: sigReview, Key: reviewKey(&v), To: supervisor})
+	s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), To: supervisor})
 	waitFor(t, "the initial review notice", func() bool { return reviewsTold(f, supervisor, todo.ID) == 1 })
-	if v := todoNow(s, todo.ID).Supervision; v == nil || v.Supervisor != supervisor || v.State != reviewPending {
+	if v := todoNow(s, todo.ID).Supervision; v == nil || v.Supervisor != supervisor || v.State != todobook.ReviewPending {
 		t.Fatalf("ledger = %+v, want %s waiting for review", v, supervisor)
 	}
 	return todoNow(s, todo.ID)
@@ -468,7 +475,7 @@ func newSpawnHarness(t *testing.T) *spawnHarness {
 func newSpawnHarnessOn(t *testing.T, st Store) *spawnHarness {
 	t.Helper()
 	h := &spawnHarness{f: newFakeHub().withMachine()}
-	h.f.settings = &Settings{MachineID: "server", Timezone: "Asia/Shanghai"}
+	h.f.settings = &Settings{MachineID: "server", Zone: timezone.Named("Asia/Shanghai")}
 	h.s = withSettings(t, h.f, New(Options{Hub: h.f, Store: func() Store { return st }, Logf: func(format string, args ...any) {
 		h.mu.Lock()
 		h.logs = append(h.logs, fmt.Sprintf(format, args...))
@@ -568,15 +575,13 @@ func briefTask(over map[string]any) map[string]any {
 	return map[string]any{"tasks": []map[string]any{task}}
 }
 
-func todoByTitle(s *Service, title string) (Todo, bool) {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	for _, t := range s.todos.todos {
+func todoByTitle(s *Service, title string) (todobook.Todo, bool) {
+	for _, t := range todoRowsForTest(s) {
 		if t.Title == title {
 			return copyTodoLocked(t), true
 		}
 	}
-	return Todo{}, false
+	return todobook.Todo{}, false
 }
 
 func setTaskViewer(t *testing.T, s *Service, machine, session string, viewing bool) {
@@ -594,7 +599,15 @@ func setTaskViewer(t *testing.T, s *Service, machine, session string, viewing bo
 type reviewActivityStore struct {
 	DB                 *db.DB
 	beforeCommit       func()
+	beforeLedger       func()
 	beforeActivitySave func()
+}
+
+func (st *reviewActivityStore) PutTodoSupervision(ctx context.Context, row db.TodoSupervisionRow) error {
+	if st.beforeLedger != nil {
+		st.beforeLedger()
+	}
+	return st.DB.PutTodoSupervision(ctx, row)
 }
 
 func (st *reviewActivityStore) PutSetting(ctx context.Context, key string, value any) error {
@@ -628,7 +641,7 @@ func snapshotStatesForTest(s *Service, ctx context.Context) map[string]struct{ S
 	return out
 }
 
-func startEstimateTask(t *testing.T, st Store, over map[string]any) (*Service, *fakeHub, Todo, briefs.TaskBrief) {
+func startEstimateTask(t *testing.T, st Store, over map[string]any) (*Service, *fakeHub, todobook.Todo, briefs.TaskBrief) {
 	t.Helper()
 	s, f, _ := briefServiceOn(t, st, "please fix the login crash before Friday")
 	if got, isErr := tool(t, s, "task_plan", briefTask(over)); isErr {
@@ -718,7 +731,7 @@ func taskHerdrHub(t *testing.T, store Store) (*Service, *fakeHub) {
 
 const resumedTaskLeaderSession = "leader01"
 
-func stoppedTaskLeader(t *testing.T) (*Service, *fakeHub, Todo) {
+func stoppedTaskLeader(t *testing.T) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := taskHerdrHub(t, nil)
 	startReply := f.startReply
@@ -779,7 +792,7 @@ func startOrAssertAuditedPlan(t testing.TB, s *Service, res string) {
 
 // startTaskLeader makes a task leader of the main conversation's task (its agent s1 on box, listed and idle) and waits for
 // the link.
-func startTaskLeader(t *testing.T, s *Service, f *fakeHub) Todo {
+func startTaskLeader(t *testing.T, s *Service, f *fakeHub) todobook.Todo {
 	t.Helper()
 	res, err := s.toolTaskPlan(context.Background(), "conv1", leaderPlanArgs("leader"))
 	if err != nil {
@@ -792,12 +805,12 @@ func startTaskLeader(t *testing.T, s *Service, f *fakeHub) Todo {
 	return onlyTodo(s)
 }
 
-func todosOpenedBy(s *Service, origin string) []Todo {
-	return s.todosOf(context.Background(), origin)
+func todosOpenedBy(s *Service, origin string) []todobook.Todo {
+	return s.book().ConversationHistory(context.Background(), origin)
 }
 
 // planWorker has the leader (s1 on box) plan one worker, waits for its agent, and lists it as session sN on box.
-func planWorker(t *testing.T, s *Service, f *fakeHub, extra map[string]any) Todo {
+func planWorker(t *testing.T, s *Service, f *fakeHub, extra map[string]any) todobook.Todo {
 	t.Helper()
 	known := map[string]bool{}
 	for _, o := range todosOpenedBy(s, "box/s1") {
@@ -816,7 +829,7 @@ func planWorker(t *testing.T, s *Service, f *fakeHub, extra map[string]any) Todo
 	if res.IsError {
 		t.Fatalf("the leader's task_plan: %s", res.Content[0].Text)
 	}
-	var w Todo
+	var w todobook.Todo
 	waitFor(t, "the worker's link", func() bool {
 		for _, o := range todosOpenedBy(s, "box/s1") {
 			if !known[o.ID] && len(o.Agents) == 1 {
@@ -918,7 +931,7 @@ func appendTestLesson(t *testing.T, e *kb.Engine, slug, id, kind, text string, a
 	}
 }
 
-func repositoryDuplicateService(t *testing.T, links ...string) (*Service, *fakeHub, *db.DB, Todo) {
+func repositoryDuplicateService(t *testing.T, links ...string) (*Service, *fakeHub, *db.DB, todobook.Todo) {
 	t.Helper()
 	database := taskRecoveryDatabase(t) // a copy of the migrated template: these tests are about the plan, not the schema
 	s, f := newQuietServiceOn(t, database)
@@ -944,31 +957,25 @@ func addRepositoryDuplicateLinks(t *testing.T, s *Service, id string, links ...s
 }
 
 // queuedStart builds a supervised todo and a started one-task plan on machine, then runs its start synchronously.
-func queuedStart(t *testing.T, s *Service, machine string) (*TaskPlan, Todo) {
+func queuedStart(t *testing.T, s *Service, machine string) (*TaskPlan, todobook.Todo) {
 	t.Helper()
 	return queuedStartFor(t, s, machine, "conv1", "")
 }
 
-func queuedStartFor(t *testing.T, s *Service, machine, conversation, supervisorSource string) (*TaskPlan, Todo) {
+func queuedStartFor(t *testing.T, s *Service, machine, conversation, supervisorSource string) (*TaskPlan, todobook.Todo) {
 	t.Helper()
 	ctx := context.Background()
 	todo, err := s.createTodo(ctx, "排队活", "排队活", conversation, "plan_q")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	s.superviseTodo(ctx, todo.ID, conversation, nil, 0, supervisorSource)
 	task := admissionPlanTask(machine, machineFixed)
 	task.TodoID = todo.ID
 	p := &TaskPlan{ID: "plan_q", Conversation: conversation, State: planStarted,
 		Tasks: []PlanTask{*task}, CreatedAt: time.Now(), UpdatedAt: time.Now()}
-	if err := s.savePlan(ctx, p); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.savePlan(ctx, p))
 	s.startPlanTask(p.ID, p.Conversation, 0, *task, false)
 	loaded, err := s.loadPlan(ctx, p.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	return loaded, todoNow(s, todo.ID)
 }
 
@@ -986,24 +993,7 @@ func busyHealthy(d *resourceDevs) {
 // admissionHubOn is admissionHub with a real database, for the SQL-only queue-selection cases.
 func admissionHubOn(t *testing.T, st *db.DB) (*Service, *fakeHub, *resourceDevs) {
 	t.Helper()
-	f := newFakeHub().withMachine()
-	f.devices = []Device{
-		{ID: "busy", Name: "Busy", Home: "/home/me", Online: true, Reachable: true},
-		{ID: "idle", Name: "Idle", Home: "/home/me", Online: true, Reachable: true},
-	}
-	f.sessions["busy"], f.sessions["idle"] = nil, nil
-	f.launcherList = []proto.Launcher{{Name: "work"}}
-	s := newServiceOn(t, f, st)
-	d := &resourceDevs{fleetDevs: newFleetDevs(), machines: map[string]*proto.Machine{}, samples: map[string]*proto.MetricSample{}, versions: map[string]*bool{}}
-	d.add("busy", "Busy")
-	d.add("idle", "Idle")
-	s.devs = d
-	on := true
-	s.admission.cached = &AdmissionSettings{Enabled: &on}
-	s.admission.at = time.Now()
-	s.admission.machineClaims = map[string]int{}
-	s.admission.directionClaims = map[string]int{}
-	return s, f, d
+	return admissionFixture(t, st, []proto.Launcher{{Name: "work"}})
 }
 
 // timeOutQueue makes task 0's queue record overdue and past the queue bounds, then sweeps it.
@@ -1036,10 +1026,8 @@ func supervisedQueueHub(t *testing.T) (*Service, *fakeHub, *resourceDevs) {
 func queuedCard(t *testing.T, s *Service, planID string) TaskCard {
 	t.Helper()
 	loaded, err := s.loadPlan(context.Background(), planID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	items := []FeedItem{{ID: "plan", Kind: feedPlan, Ref: planID, At: time.Now()}}
+	mustDo(t, err)
+	items := []assistantwire.FeedItem{{ID: "plan", Kind: feedPlan, Ref: planID, At: time.Now()}}
 	cards, err := s.taskCards(context.Background(), items, map[string]*TaskPlan{planID: loaded})
 	if err != nil || len(cards) != 1 {
 		t.Fatalf("cards %+v, %v", cards, err)
@@ -1160,7 +1148,7 @@ func launchOf(st map[string]any) [3]string {
 
 // These tests inspect decisions and queued signals, not digest delivery. Keep the digest timer out of the fixture's
 // short-lived reachability settings so it cannot outlive a subtest and race their restoration.
-func newDecisionAnswerServiceOn(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
+func newDecisionAnswerServiceOn(t *testing.T, st Store) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := newQuietServiceTimed(t, st, superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour})
 	f.judge = `{"verdict":"done","reason":"The example change is reviewed."}`
@@ -1184,13 +1172,12 @@ func assertAnswerDismissal(t *testing.T, s *Service, id string, want acceptancet
 func dismissalEnv(t *testing.T, st Store, at time.Time, ask bool) *todoEnv {
 	t.Helper()
 	e := newTodoEnv(t, st)
-	e.s.todos.loaded = true
-	e.s.todos.todos = map[string]*Todo{"task": {ID: "task", Title: "Example task", Supervision: &Supervision{
-		State: reviewNeedsUser, Reviews: []TaskReview{{At: at, Verdict: reviewNeedsUser, Note: "Original explanation"}},
-	}}}
+	putTodo(e.s, todobook.Todo{ID: "task", Title: "Example task", Supervision: &todobook.Supervision{
+		State: todobook.ReviewNeedsUser, Reviews: []todobook.TaskReview{{At: at, Verdict: todobook.ReviewNeedsUser, Note: "Original explanation"}},
+	}})
 	if ask {
 		acceptancetest.PutAll(e.s.accept, map[string]*acceptance.Ask{"task": {AskedAt: at.Add(time.Second), Conclusion: true, Outcome: acceptance.OutcomeDecide,
-			Reason: "Which option?", Recommend: "Option A", Options: []DecisionOption{{Label: "Option A"}, {Label: "Option B"}},
+			Reason: "Which option?", Recommend: "Option A", Options: []todobook.DecisionOption{{Label: "Option A"}, {Label: "Option B"}},
 			Deadline: at.Add(-time.Minute), Reversible: true}})
 	}
 	return e
@@ -1228,7 +1215,7 @@ func scopeArgs(todo string) map[string]any {
 func agePendingReview(t *testing.T, s *Service, id string) {
 	t.Helper()
 	old := time.Now().Add(-(decisionSettle + time.Minute)).UTC()
-	if _, _, err := s.updateSupervision(context.Background(), id, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(context.Background(), id, func(v *todobook.Supervision) bool {
 		v.PendingSince = &old
 		return true
 	}); err != nil {
@@ -1258,7 +1245,7 @@ func planTaskArgs(readonly bool, title, goal string, doneWhen ...string) json.Ra
 }
 
 // startPlanTask plans args in conv1 and starts it as the card's Start does (a writable task waits for it).
-func startPlanTask(t *testing.T, s *Service, args json.RawMessage) Todo {
+func startPlanTask(t *testing.T, s *Service, args json.RawMessage) todobook.Todo {
 	t.Helper()
 	ctx := context.Background()
 	res, err := s.toolTaskPlan(ctx, "conv1", args)
@@ -1274,12 +1261,12 @@ func startPlanTask(t *testing.T, s *Service, args json.RawMessage) Todo {
 	return onlyTodo(s)
 }
 
-func dispatchTerminalTask(t *testing.T, optIn, receipt bool) (*Service, *fakeHub, Todo) {
+func dispatchTerminalTask(t *testing.T, optIn, receipt bool) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	return dispatchTerminalTaskOn(t, nil, optIn, receipt)
 }
 
-func dispatchTerminalTaskOn(t *testing.T, store Store, optIn, receipt bool) (*Service, *fakeHub, Todo) {
+func dispatchTerminalTaskOn(t *testing.T, store Store, optIn, receipt bool) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := newQuietServiceOn(t, store)
 	f.answerNode(DeviceSessionStart, func(machine string, raw json.RawMessage) (any, error) {
@@ -1408,7 +1395,7 @@ func turnStamp() time.Time {
 // whose runtime sends no hook.
 func nodeListed(s *Service, f *fakeHub, row proto.Session) {
 	f.setSessions("box", row)
-	s.setSessions("box", []proto.Session{row})
+	listRows(s, "box", []proto.Session{row})
 }
 
 // turnCounts are what completion handling did for a task: the receipts in its conversation, the done judge's calls
@@ -1455,9 +1442,9 @@ func stillTurns(t *testing.T, what string, want turnCounts, s *Service, todo str
 // turnBubble runs fn on newSupervisedService's task in a synctest bubble: waitFor's polls and stillTurns' window pass on
 // its clock, and the window ends only once nothing in the bubble can run before its end, so a late duplicate still lands
 // in it. The fake model's server starts outside (its accept loop would hold the clock); each call closes its connection.
-func turnBubble(t *testing.T, fn func(t *testing.T, s *Service, f *fakeHub, todo Todo)) {
+func turnBubble(t *testing.T, fn func(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo)) {
 	f := newFakeHub()
-	f.sessions["box"], f.settings = nil, &Settings{Timezone: "Asia/Shanghai"}
+	f.sessions["box"], f.settings = nil, &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	f.fakeModel(t)
 	f.hello.Models.AI.Headers = map[string]string{"Connection": "close"} // a custom header: model errors here read "close" as "***"
 	synctest.Test(t, func(t *testing.T) {
@@ -1468,7 +1455,7 @@ func turnBubble(t *testing.T, fn func(t *testing.T, s *Service, f *fakeHub, todo
 }
 
 // runTurnBubble is turnBubble as t's subtest name.
-func runTurnBubble(t *testing.T, name string, fn func(t *testing.T, s *Service, f *fakeHub, todo Todo)) {
+func runTurnBubble(t *testing.T, name string, fn func(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo)) {
 	t.Run(name, func(t *testing.T) { turnBubble(t, fn) })
 }
 
@@ -1509,31 +1496,16 @@ func restartedOn(t *testing.T, st Store) (*Service, *fakeHub) {
 	return restartedOnTimed(t, st, shortSuperviseTimings)
 }
 
-// restartedOnTimed is restartedOn with times as the supervision timings, set before main is listed: a restored
-// digest can go out from there on.
-func restartedOnTimed(t *testing.T, st Store, times superviseTimings) (*Service, *fakeHub) {
-	t.Helper()
-	s, f := newTaskServiceOn(t, st)
-	superviseTimed(t, s, times)
-	f.mu.Lock()
-	f.hello.Assistant.MachineID = "server"
-	f.known["conv1"] = true
-	f.mu.Unlock()
-	// Settings changes can deliver a restored digest at once, so list main before they can look it up (#13418).
-	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
-	return s, f
-}
-
 // turnsQuiet waits until manager s is in the middle of nothing for task todo: no turn end being settled or judged, no
 // sweep's look going. A restart is taken from there, so that the two managers of a test never work at once.
 func turnsQuiet(t *testing.T, s *Service, todo string) {
 	t.Helper()
 	waitFor(t, "the manager to be done with the turn", func() bool {
-		b := &s.tasks.turns
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		return !b.settling(todo) && !b.recovering[todo]
+		if s.tasks.judging.Has(todo) {
+			return false
+		}
+		s.tasks.recover.Wait() // drain every sweep recovery admitted so far, then re-check the same task
+		return !s.tasks.judging.Has(todo)
 	})
 }
 
@@ -2245,7 +2217,7 @@ func statRequestPath(t *testing.T, raw json.RawMessage) string {
 	return in.Paths[0]
 }
 
-func dispatchedCardPlan(t *testing.T, item FeedItem) *TaskPlan {
+func dispatchedCardPlan(t *testing.T, item assistantwire.FeedItem) *TaskPlan {
 	t.Helper()
 	var body struct{ Plan *TaskPlan }
 	if err := json.Unmarshal(item.Body, &body); err != nil || body.Plan == nil {
@@ -2274,10 +2246,10 @@ func existingInboxCall(t *testing.T, s *Service, name string, args map[string]an
 	return text, nil
 }
 
-func assertExistingInboxLink(t *testing.T, s *Service, id string, todo Todo) {
+func assertExistingInboxLink(t *testing.T, s *Service, id string, todo todobook.Todo) {
 	t.Helper()
 	raw, ok := s.InboxItemJSON(t.Context(), id)
-	var item InboxItem
+	var item record.InboxItem
 	if !ok || json.Unmarshal(raw, &item) != nil {
 		t.Fatal("Inbox detail is unavailable", string(raw))
 	}
@@ -2286,7 +2258,7 @@ func assertExistingInboxLink(t *testing.T, s *Service, id string, todo Todo) {
 	}
 	agentLinks := 0
 	for _, entry := range item.Chain {
-		if entry.Kind == ChainAgent && entry.LinksTo(todo.Agents[0].MachineID, todo.Agents[0].SessionID) {
+		if entry.Kind == record.ChainAgent && entry.LinksTo(todo.Agents[0].MachineID, todo.Agents[0].SessionID) {
 			agentLinks++
 		}
 	}
@@ -2295,18 +2267,18 @@ func assertExistingInboxLink(t *testing.T, s *Service, id string, todo Todo) {
 	}
 }
 
-func taskInboxItem(t *testing.T, s *Service, id, machine, conversation string) *InboxItem {
+func taskInboxItem(t *testing.T, s *Service, id, machine, conversation string) *record.InboxItem {
 	t.Helper()
 	ctx := context.Background()
 	if err := s.inboxReady(ctx); err != nil {
 		t.Fatal(err)
 	}
-	it := &InboxItem{ID: id, Source: "example", Kind: KindDM, Title: "Investigate a report", Tier: TierAction, Last: "1"}
+	it := &record.InboxItem{ID: id, Source: "example", Kind: KindDM, Title: "Investigate a report", Tier: record.TierAction, Last: "1"}
 	s.inbox.Hold()
 	s.inbox.look().Items()[id] = it
 	s.inbox.noteHandoff(it, SessionRef{MachineID: machine, SessionID: conversation}, namedClientID(id), time.Now())
 	s.inbox.Release()
-	if s.saveInbox(ctx, []*InboxItem{it})[id] {
+	if s.inbox.Save(ctx, s.inbox.inboxRefs([]*record.InboxItem{it}))[id] {
 		t.Fatal("save handed item")
 	}
 	return it
@@ -2388,7 +2360,7 @@ func closedAgent(at time.Time) proto.Session {
 }
 
 // orphanTask is a supervised task of conv1 with its agent s1 on box.
-func orphanTask(t *testing.T, s *Service) Todo {
+func orphanTask(t *testing.T, s *Service) todobook.Todo {
 	t.Helper()
 	ctx := context.Background()
 	todo, err := s.createTodo(ctx, "Example task", "Collect task evidence.", "conv1", "")
@@ -2475,25 +2447,19 @@ func taskRecoveryDatabase(t *testing.T) *db.DB {
 func pendingRecoveryTask(t *testing.T, s *Service, plan string) PlanTask {
 	t.Helper()
 	todo, err := s.createTaskTodo(context.Background(), "Verify the example change", "Run the example checks.", "conv1", plan, "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	return PlanTask{Title: todo.Title, Prompt: todo.Notes, Machine: "box", Cwd: "/code/app", TodoID: todo.ID}
 }
 
 func recoveryReceipts(t *testing.T, s *Service, id string) []receiptBody {
 	t.Helper()
 	items, err := s.feedItems(context.Background(), "conv1", time.Time{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	var receipts []receiptBody
 	for _, item := range items {
 		if item.Kind == feedReceipt && item.Ref == id {
 			var body receiptBody
-			if err := json.Unmarshal(item.Body, &body); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, json.Unmarshal(item.Body, &body))
 			receipts = append(receipts, body)
 		}
 	}
@@ -2536,7 +2502,7 @@ type receiptHooks struct {
 	beforeCall func(DeviceCall) // only a test that must distinguish the node from the main conversation's relay reads
 	after      func(read int)
 	afterCall  func(DeviceCall)
-	receipt    func(FeedItem)
+	receipt    func(assistantwire.FeedItem)
 }
 
 func (f *fakeHub) hookReads(h receiptHooks) {
@@ -2588,7 +2554,7 @@ func fleetTaskTest(t *testing.T, ft *fleetTest) *fleetTest {
 	ft.d.add("box", "box")
 	ft.d.add("server", "server")
 	ft.f.sessions["box"], ft.f.sessions["server"] = nil, nil
-	ft.f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	ft.f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	withSettings(t, ft.f, ft.s)
 	shortSupervise(t, ft.s)
 	ft.f.hello.Assistant.MachineID = "server"
@@ -2729,14 +2695,14 @@ func (h *successorGateHub) DeviceCall(ctx context.Context, p DeviceCall) (json.R
 
 // stoppedTaskOnGate is newQuietService with h as the service's hub from the start, and a task whose only agent has
 // stopped (read-only, #4754).
-func stoppedTaskOnGate(t *testing.T) (*Service, *successorGateHub, Todo) {
+func stoppedTaskOnGate(t *testing.T) (*Service, *successorGateHub, todobook.Todo) {
 	t.Helper()
 	old := quietNoticeDelay
 	quietNoticeDelay = 30 * time.Millisecond
 	t.Cleanup(func() { quietNoticeDelay = old })
 	f := newFakeHub()
 	f.sessions["box"] = nil
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	// No fake model server: its listener would never count as durably blocked in the test's bubble, and nothing here
 	// asks a model.
 	f.ownModels = true
@@ -2776,9 +2742,9 @@ func (e *threadEnv) stoppedAgent01() {
 }
 
 // newAgentOn waits for an agent other than agent01 to be linked to todo id and answers agent01's link.
-func newAgentOn(t *testing.T, e *threadEnv, id string) TodoAgent {
+func newAgentOn(t *testing.T, e *threadEnv, id string) todobook.TodoAgent {
 	t.Helper()
-	var old TodoAgent
+	var old todobook.TodoAgent
 	waitFor(t, "a new agent on "+id, func() bool {
 		fresh := false
 		for _, a := range todoNow(e.s, id).Agents {
@@ -2843,7 +2809,7 @@ func seedVerifiedOwnerTurn(t testing.TB, s *Service, f *fakeHub, machine, sessio
 	f.mu.Lock()
 	f.sentItems[session][0].ID = msgID
 	f.mu.Unlock()
-	s.originSet(context.Background(), firstNonEmpty(machine, "server"), session, OriginUser, "", "")
+	s.originSet(context.Background(), firstNonEmpty(machine, "server"), session, "", "", "") // the user's own
 	s.humanSent.note(session, msgID, words)
 }
 
@@ -2864,7 +2830,7 @@ func newTaskServiceWithOpts(t testing.TB, st Store, opts Options) (*Service, *fa
 	t.Helper()
 	f := newFakeHub()
 	f.sessions["box"] = nil
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	return newServiceOnOpts(t, f, st, opts), f
 }
 
@@ -2901,7 +2867,7 @@ func feedKinds(s *Service, conv string) string {
 }
 
 // startedTask opens a read-only task from conv1 and waits for its agent (s1 on box) to be linked.
-func startedTask(t *testing.T, s *Service, f *fakeHub) Todo {
+func startedTask(t *testing.T, s *Service, f *fakeHub) todobook.Todo {
 	t.Helper()
 	if _, err := s.toolTaskPlan(context.Background(), "conv1", planArgs(true)); err != nil {
 		t.Fatal(err)

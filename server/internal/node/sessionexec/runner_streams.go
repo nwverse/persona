@@ -1,13 +1,14 @@
 package sessionexec
 
 import (
+	"context"
 	"io"
 	"sync"
 	"time"
 )
 
 // RunnerStreams carries a hosted CLI's stdout and stderr from the runner's
-// event reader to the node's line readers (readAssistant, watchAssistantStderr)
+// event reader to the node's line readers (Process.Read, watchAssistantStderr)
 // and knows how far they applied the runner's sequence. Each output event is
 // handed over whole and the writer waits until its reader has taken it, as
 // io.Pipe does. An event counts as applied only once its reader comes back for
@@ -112,6 +113,24 @@ func (s *RunnerStreams) Settle(deadline time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for (s.s[0].pending != 0 && !s.s[0].rclosed || s.s[1].pending != 0 && !s.s[1].rclosed) && time.Now().Before(deadline) {
+		s.cond.Wait()
+	}
+}
+
+// AwaitApplied returns once every event up to seq was applied, or when ctx or within ends: a line still being written
+// has no end to wait for, and an event other than output is never handed over.
+func (s *RunnerStreams) AwaitApplied(ctx context.Context, seq uint64, within time.Duration) {
+	ctx, cancel := context.WithTimeout(ctx, within)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() {
+		s.mu.Lock()
+		s.cond.Broadcast()
+		s.mu.Unlock()
+	})
+	defer stop()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for s.cursorLocked() < seq && ctx.Err() == nil && !s.closed && !s.halted {
 		s.cond.Wait()
 	}
 }

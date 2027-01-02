@@ -12,11 +12,16 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
@@ -43,7 +48,7 @@ func (s *Service) toolTodo(ctx context.Context, machine, self, name string, args
 	}
 	switch name {
 	case "todo_list":
-		return s.toolTodoListFor(ctx, self, args)
+		return s.listTodoTool(ctx, machine, self, args)
 	case "todo_get":
 		return s.toolTodoGet(ctx, machine, self, args)
 	case "todo_create":
@@ -66,65 +71,29 @@ func (s *Service) toolTodo(ctx context.Context, machine, self, name string, args
 
 // ---- reading ----
 
+// toolTodoListFor supports compatibility tests for ordinary lists only. Views require a caller machine.
 func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.RawMessage) (string, error) {
-	var a struct {
-		Status         string `json:"status"`
-		DueBefore      string `json:"due_before"`
-		DueAfter       string `json:"due_after"`
-		Overdue        bool   `json:"overdue"`
-		WithAgents     *bool  `json:"with_agents"`
-		Query          string `json:"query"`
-		Project        string `json:"project"`
-		Kind           string `json:"kind"`
-		ConversationID string `json:"conversation_id"`
-		WaitingKind    string `json:"waiting_kind"`
-		Limit          int    `json:"limit"`
-	}
-	if err := json.Unmarshal(args, &a); err != nil {
-		return "", fmt.Errorf("arguments: %w", err)
-	}
-	status := cmpOr(strings.ToLower(strings.TrimSpace(a.Status)), "open")
-	if status != "open" && status != "done" && status != "all" {
-		return "", fmt.Errorf("status must be open, done or all, not %q", a.Status)
-	}
-	if a.Limit <= 0 {
-		a.Limit = 50
-	}
-	a.Limit = min(a.Limit, 200)
+	return s.listTodoTool(ctx, "", self, args)
+}
+
+func (s *Service) listTodoTool(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
 	now, loc := time.Now(), s.location(ctx)
-	var before, after time.Time
-	if a.DueBefore != "" {
-		at, day, err := schedule.ReadToolTime(a.DueBefore, now, loc)
-		if err != nil {
-			return "", fmt.Errorf("due_before: %w", err)
-		}
-		before = at
-		if day {
-			before = at.AddDate(0, 0, 1).Add(-time.Second) // through that day
-		}
-	}
-	if a.DueAfter != "" {
-		at, _, err := schedule.ReadToolTime(a.DueAfter, now, loc)
-		if err != nil {
-			return "", fmt.Errorf("due_after: %w", err)
-		}
-		after = at
-	}
-	kind := strings.ToLower(strings.TrimSpace(a.Kind))
-	if kind != "" && kind != "todo" && kind != db.KindConcern {
-		return "", fmt.Errorf("kind must be todo or concern, not %q", a.Kind)
-	}
-	convID, err := tododir.ResolveToolConversationID(a.ConversationID, self)
+	a, err := tododir.ParseListQuery(args, self, now, loc, schedule.ReadToolTime)
 	if err != nil {
 		return "", err
 	}
-	waitingKind, err := tododir.WaitingKind(a.WaitingKind)
-	if err != nil {
-		return "", err
+	if a.View() != "" {
+		if !s.isMain(ctx, self) || !s.canReadPersonalMemory(ctx, machine, self) {
+			return "", errors.New("attention views require the main conversation")
+		}
+		board := briefTaskPort{s: s}.BoardRows(ctx, string(s.botLang(ctx)), s.webBase(ctx), now)
+		open := briefTodoPort{s: s}.OpenProgressTodos(ctx)
+		return cmp.Or(briefingadapt.AttentionSummary(s.attentionNow(ctx), now.In(loc), board, open, a.View(), a.Depth(), a.Limit(), true), `{"attention":{}}`), nil
 	}
-	q := strings.ToLower(strings.TrimSpace(a.Query))
+	convID := a.Conversation()
+	withAgents, filterAgents := a.AgentFilter()
 	project := ""
-	if p := strings.TrimSpace(a.Project); p != "" {
+	if p := a.Project(); p != "" {
 		slug, err := s.todoProject(ctx, p)
 		if err != nil {
 			return "", err
@@ -132,31 +101,25 @@ func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.Ra
 		project = slug
 	}
 
-	list, err := projectBookRows(ctx, &s.todos, nil, func(t *Todo) bool {
-		return !(status == "open" && t.DoneAt != nil && t.StartError == "" || status == "done" && t.DoneAt == nil) &&
-			(project == "" || t.Project == project) && (waitingKind == "" || t.WaitingKind == waitingKind) &&
-			(kind == "" || (kind == db.KindConcern) == t.isConcern()) && (t.ItemType != db.ItemTypePersonal || !isOutwardReader(ctx)) // the owner's own: not a visitor's
+	list, err := projectBookRows(ctx, s.book(), nil, func(t *todobook.Todo) bool {
+		return a.MatchesRow(t.Depth, t.WaitingKind, t.DoneAt != nil, t.StartError != "", t.IsConcern()) &&
+			(project == "" || t.Project == project) &&
+			(t.ItemType != db.ItemTypePersonal || !isOutwardReader(ctx)) // the owner's own: not a visitor's
 	}, formatOwnedTodo)
 	if err != nil {
 		return "", err
 	}
-	list = slices.DeleteFunc(list, func(t Todo) bool {
-		by, hasDue := t.dueBy(loc)
-		if (!before.IsZero() || !after.IsZero()) && !hasDue || !before.IsZero() && by.After(before) || !after.IsZero() && by.Before(after) {
-			return true
-		}
-		if a.Overdue && !t.overdue(now, loc) {
-			return true
-		}
-		if a.WithAgents != nil && *a.WithAgents != todoHasAgents(t) {
+	list = slices.DeleteFunc(list, func(t todobook.Todo) bool {
+		by, hasDue := t.DueBy(loc)
+		if !a.MatchesDue(by, hasDue) || a.OverdueOnly() && !t.Overdue(now, loc) || filterAgents && withAgents != todoHasAgents(t) {
 			return true
 		}
 		if convID != "" && !s.todoMatchesConversation(ctx, t, convID) {
 			return true
 		}
-		return q != "" && !strings.Contains(strings.ToLower(t.Title+"\n"+t.Notes), q)
+		return !a.MatchesText(t.Title, t.Notes)
 	})
-	sortTodosByDue(list, loc, prioritizeOwnerRequestsOf(s.settings(ctx)))
+	todobook.SortByDue(list, loc, prioritizeOwnerRequestsOf(s.settings(ctx)))
 
 	if len(list) == 0 {
 		return "No to-dos match.", nil
@@ -165,8 +128,8 @@ func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.Ra
 	lifecycle := askround.ToolLifecycle(ctx, s, &s.askTodos)
 	fmt.Fprintf(&b, "%d to-do(s), times in %s:\n", len(list), loc)
 	for i, t := range list {
-		if i == a.Limit {
-			fmt.Fprintf(&b, "… and %d more: filter, or raise limit (at most 200).\n", len(list)-a.Limit)
+		if i == a.Limit() {
+			fmt.Fprintf(&b, "… and %d more: filter, or raise limit (at most 200).\n", len(list)-a.Limit())
 			break
 		}
 		b.WriteString("- " + todoLine(t, now, loc) + "\n")
@@ -221,9 +184,9 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 	if brief, ok := s.tbriefs.OfTodo(s, t.ID); ok {
 		fmt.Fprintf(&b, "scope_revision: %s\n", brief.ScopeRevision().Format(time.RFC3339Nano))
 	}
-	if t.followUpStartFailed() {
+	if t.FollowUpStartFailed() {
 		fmt.Fprintf(&b, "follow-up start failed %s: prior round remains open; task_retry retries the follow-up start, or task_review reviews the prior round\n", t.DoneAt.In(loc).Format(toolTimeLayout))
-	} else if t.failedStart() {
+	} else if t.FailedStart() {
 		// Stored done (#1077), but nothing was done: it is open and waits on the owner, as the app shows it (#10365).
 		fmt.Fprintf(&b, "did not start %s: not done, it still waits on the owner; task_retry starts it again (optionally with "+
 			"another launcher), or task_plan with this todo_id takes it up\n", t.DoneAt.In(loc).Format(toolTimeLayout))
@@ -250,7 +213,7 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 	if t.RemindAt != nil && t.RemindedAt != nil {
 		fmt.Fprintf(&b, "reminder pushed %s\n", t.RemindedAt.In(loc).Format(toolTimeLayout))
 	}
-	if t.isConcern() {
+	if t.IsConcern() {
 		fmt.Fprintf(&b, "a concern the user raised in conversation %s: it closes only with concern_report\n", t.Origin)
 	} else if t.Origin != "" {
 		fmt.Fprintf(&b, "a task from conversation %s", t.Origin)
@@ -285,11 +248,12 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 		}
 	}
 	if t.Supervision != nil {
-		fmt.Fprintf(&b, "supervision.state: %s\n", t.Supervision.state(t))
+		fmt.Fprintf(&b, "supervision.state: %s\n", t.Supervision.StateOf(t))
+		b.WriteString(s.reworkReceipts(ctx, t, false))
 		if t.Supervision.AutoReview != nil {
-			b.WriteString(codereview.FormatTodoGetSection(t.Supervision.AutoReview.viewInput(t.ID, now.UTC()), loc, codereview.BudgetLimits(s.reviewConfig(ctx)).MaxDuration))
+			b.WriteString(codereview.FormatTodoGetSection(t.Supervision.AutoReview.ViewInput(t.ID, now.UTC()), loc, codereview.BudgetLimits(s.reviewConfig(ctx)).MaxDuration))
 		}
-		if parked := t.Supervision.parked(); parked != nil {
+		if parked := t.Supervision.ParkedOf(); parked != nil {
 			if raw, err := json.Marshal(parked); err == nil {
 				fmt.Fprintf(&b, "supervision.parked: %s\n", raw)
 			}
@@ -298,16 +262,16 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 	if strings.TrimSpace(t.Notes) != "" {
 		b.WriteString("notes:\n" + clip(strings.TrimSpace(t.Notes), 4000) + "\n")
 	}
-	if n := t.Supervision.unconfirmedOwnerInstructions(t.Agents); t.DoneAt == nil && n > 0 &&
+	if n := t.Supervision.UnconfirmedOwnerInstructions(t.Agents); t.DoneAt == nil && n > 0 &&
 		s.canReviewLedger(ctx, self, t, t.Supervision) {
 		fmt.Fprintf(&b, "unconfirmed_owner_instructions: %d\n", n)
 	}
 	if received := s.investigationReceivedFindings(t.ID); len(received) > 0 {
-		slices.SortFunc(received, func(a, b receivedFinding) int {
-			if order := strings.Compare(a.ParentID, b.ParentID); order != 0 {
+		slices.SortFunc(received, func(a, b todobook.ReceivedFinding) int {
+			if order := strings.Compare(a.ParentID(), b.ParentID()); order != 0 {
 				return order
 			}
-			return strings.Compare(a.Finding.ID, b.Finding.ID)
+			return strings.Compare(a.Finding().ID, b.Finding().ID)
 		})
 		body, err := json.Marshal(received)
 		if err != nil {
@@ -317,7 +281,7 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 		b.WriteString("For explicit owner cancellation, its supervisor may use task_review verdict=cancelled with owner_cancel_decision_id from this follow-up and a note; it must also supervise the sources. This records owner abandonment on each source finding without completion. Otherwise the parent to-do's supervisor must dispose of each received finding with task_review verdict=findings and findings_review (for example, owner_drop_decision_id).\n")
 	}
 	if t.Supervision != nil {
-		if report := t.Supervision.Investigation; !report.unreportedEmpty() {
+		if report := t.Supervision.Investigation; !report.UnreportedEmpty() {
 			body, err := json.Marshal(report)
 			if err != nil {
 				return "", err
@@ -420,6 +384,7 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		Notes              string          `json:"notes"`
 		Due                string          `json:"due"`
 		Remind             string          `json:"remind"`
+		Depth              string          `json:"depth"`
 		Priority           string          `json:"priority"`
 		Project            string          `json:"project"`
 		Kind               string          `json:"kind"`
@@ -443,7 +408,7 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		return "", errors.New("title is required")
 	}
 	if a.TopicMessageID != "" {
-		if a.Due != "" || a.Remind != "" || a.Priority != "" || a.Project != "" || a.Kind != "" ||
+		if a.Due != "" || a.Remind != "" || a.Priority != "" || a.Depth != "" || a.Project != "" || a.Kind != "" ||
 			a.Audience != "" || a.DirectionID != "" || a.ConversationID != "" || a.WaitingKind != "" || a.WaitingOn != "" ||
 			a.PartOf != nil || a.After != nil || a.RepositoryBindings != nil ||
 			len(a.BlockedByPR) > 0 {
@@ -457,7 +422,7 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 			return todoNotAllowed(outcome, err)
 		}
 		id, err := s.larkModule().DecideTopicTodo(ctx, run, title, strings.TrimSpace(a.Notes))
-		if t, ok := s.todoNow(id); err == nil && ok {
+		if t, ok := s.book().Now(id); err == nil && ok {
 			return tododir.AppendReceiptLink(id, t.Title, todoLink(s.webBase(ctx), id)), nil
 		}
 		return id, err
@@ -470,7 +435,7 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 	if err != nil {
 		return "", err
 	}
-	if err := s.resolveCreateBindings(ctx, bindings); err != nil { // before the store, outside todos.writing
+	if err := s.resolveCreateBindings(ctx, bindings); err != nil { // before the store, outside the book's writer
 		return "", s.taskRepositoryToolError(ctx, err)
 	}
 	kind, err := tododir.Kind(a.Kind)
@@ -481,7 +446,7 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		return "", errConcernMain
 	}
 	now, loc := time.Now(), s.location(ctx)
-	saved := func(t Todo, hint string) string {
+	saved := func(t todobook.Todo, hint string) string {
 		base := todoLine(t, now, loc) + tododir.SavedReceipt(s.savedStatus(ctx, t.ID), tododir.UnknownArgs(args, a)) + hint
 		return tododir.AppendReceiptLink(base, t.Title, todoLink(s.webBase(ctx), t.ID))
 	}
@@ -496,7 +461,10 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 	if err != nil {
 		return "", err
 	}
-	plan.Priority = &pr
+	if err := assistantwire.ValidateDepth(a.Depth); err != nil {
+		return "", err
+	}
+	plan.Priority, plan.Depth = &pr, &a.Depth
 	aud, err := todoAudience(a.Audience)
 	if err != nil {
 		return "", err
@@ -605,12 +573,12 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		}
 		t = s.reconcileUndispatchedWait(ctx, t, now)
 		return "Created under your direction (you supervise it; to have an Agent do it, use task_plan with todo_id " + t.ID +
-			"): " + saved(t, reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3))), nil
+			"): " + saved(t, duphints.ReuseText(duphints.ReuseCreate(), s.activeReuseHints(ctx, self, 3))), nil
 	case piece:
 		return "Created as a piece of " + t.PartOf + " (to have an Agent do it when its turn comes, use task_plan with todo_id " + t.ID +
 			"): " + saved(t, ""), nil
 	default:
-		return "Created: " + saved(t, reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3))), nil
+		return "Created: " + saved(t, duphints.ReuseText(duphints.ReuseCreate(), s.activeReuseHints(ctx, self, 3))), nil
 	}
 }
 
@@ -629,7 +597,7 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 	if !ok {
 		return "", fmt.Errorf("no to-do %q: todo_list has their ids", a.ID)
 	}
-	if seat, _ := s.activeSupervisor(ctx, self); seat.IsSpace() && supervisorOf(t) != "" && supervisorOf(t) != self && !s.governsSpaceTask(ctx, self, t) {
+	if seat, _ := s.activeSupervisor(ctx, self); seat.IsSpace() && todobook.SupervisorOf(t) != "" && todobook.SupervisorOf(t) != self && !s.governsSpaceTask(ctx, self, t) {
 		return "", errors.New("the task is supervised by another conversation")
 	}
 	now, loc := time.Now(), s.location(ctx)
@@ -645,11 +613,11 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 	if err != nil {
 		return "", err
 	}
-	e := db.TodoEdit{ExpectedUpdatedAt: expected}
-	changed := false
+	e := db.TodoEdit{ExpectedUpdatedAt: expected, Depth: a.Depth.Edit()}
+	changed := e.Depth != nil
 	for _, f := range []struct {
 		name string
-		raw  json.RawMessage
+		raw  assistantwire.TodoUpdatePatch
 		set  func(string) error
 	}{
 		{"title", a.Title, func(v string) error {
@@ -690,7 +658,7 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 			return err
 		}},
 	} {
-		v, set, err := tododir.OptionalText(f.raw, f.name)
+		v, set, err := tododir.OptionalText(f.raw.Raw(), f.name)
 		if err == nil && set {
 			err = f.set(v)
 		}
@@ -699,11 +667,11 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 		}
 		changed = changed || set
 	}
-	pieces, err := pieceArgs(a.PartOf, a.After)
+	pieces, err := pieceArgs(a.PartOf.Raw(), a.After.Raw())
 	if err != nil {
 		return "", err
 	}
-	if pieces.set() && t.isConcern() {
+	if pieces.set() && t.IsConcern() {
 		return "", errors.New("a concern is no piece of a request: leave part_of and after out")
 	}
 	links, err := s.checkPieces(t.ID, pieces)
@@ -713,7 +681,7 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 	e.PartOf, e.After = links.PartOf, links.After
 	changed = changed || !pieces.empty()
 	if !a.SourceCheck() && !changed && !a.TransferSupervision && a.OutwardReply == nil {
-		return "", errors.New(tododir.NotSaved(tododir.UnknownArgs(args, a)) + "nothing to change: give title, notes, due, remind, priority, project, audience, direction_id, conversation_id, waiting_kind, waiting_on, part_of, after, transfer_supervision or outward_reply")
+		return "", errors.New(tododir.NotSaved(tododir.UnknownArgs(args, a)) + "nothing to change: give title, notes, due, remind, depth, priority, project, audience, direction_id, conversation_id, waiting_kind, waiting_on, part_of, after, transfer_supervision or outward_reply")
 	}
 	if err := taskapp.ValidateWaitingEdit(t.WaitingKind, t.WaitingOn, e); err != nil {
 		return "", err
@@ -744,12 +712,12 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 		if !s.isMain(ctx, self) && !s.outwardReader(ctx, machine, self) {
 			runID, prior = s.routineChecks(ctx).Report(ctx, s, &s.askTodos, machine, self, t.ID, now, s.privateSeats(ctx, self))
 		}
-		s.todos.writing.Lock()
-		if cur, ok := s.todoNow(t.ID); !ok || cur.ReopenedAt != nil {
-			prior = nil
-		}
-		receipt, err := askround.RecordCheck(ctx, s, &s.askTodos, machine, self, t.ID, args, now, s.snapshotStale, prior, runID)
-		s.todos.writing.Unlock()
+		receipt, err := s.book().RecordSourceCheck(ctx, t.ID, func(cur todobook.Todo, found bool) (string, error) {
+			if !found || cur.ReopenedAt != nil {
+				prior = nil
+			}
+			return askround.RecordCheck(ctx, s, &s.askTodos, machine, self, t.ID, args, now, s.snapshotStale, prior, runID)
+		})
 		if err != nil {
 			return "", err
 		}
@@ -758,16 +726,16 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 			return receipt, nil
 		}
 		if _, err := s.toolVisibilityRefusal(ctx, machine, self, "todo_complete", true); err != nil || t.ReopenedAt != nil || t.Supervision != nil ||
-			s.todoCompleteNeedsConfirm(ctx, t, self) || s.taskCloseActivityError(ctx, t, now) != nil || s.todoCloseDeclineError(ctx, t) != nil {
+			s.todoCompleteNeedsConfirm(ctx, t, self) || s.taskCloseActivityError(ctx, t, now) != nil || s.tasks.turns.CloseDeclineError(ctx, t.ID, t.DoneAt != nil) != nil {
 			return askround.SupersededPending, nil
 		}
 		reason := i18n.T(s.lang(ctx), "assistant-todos.ask_superseded")
 		return askround.RetireSuperseded(ctx, askerCloseHost{s: s}, machine, self, t.ID, t.Title, now, t.UpdatedAt, reason, s.outboundGate(), func(ectx context.Context, e db.TodoEdit) error {
-			_, err := s.editTodoChecked(ectx, t.ID, e, true, todoBlockerBindings{}, func(cur Todo) error {
+			_, err := s.editTodoChecked(ectx, t.ID, e, true, todoBlockerBindings{}, func(cur todobook.Todo) error {
 				if cur.DoneAt != nil || cur.ReopenedAt != nil || !cur.UpdatedAt.Equal(t.UpdatedAt) {
 					return errors.New("question changed before retirement")
 				}
-				return s.todoCloseDeclineError(ectx, cur)
+				return s.tasks.turns.CloseDeclineError(ectx, cur.ID, cur.DoneAt != nil)
 			})
 			return err
 		})
@@ -796,7 +764,7 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 		if err := s.finishOutbound(ctx, outward, a.OutwardReply.SentAt); err != nil {
 			return "", fmt.Errorf("outward reply receipt not recorded; retry recording it without resending: %w", err)
 		}
-		out, _ = s.todoNow(t.ID)
+		out, _ = s.book().Now(t.ID)
 	}
 	out = s.reconcileUndispatchedWait(ctx, out, now)
 	receipt := "Updated: " + todoLine(out, now, loc) + tododir.SavedReceipt(s.savedStatus(ctx, out.ID), tododir.UnknownArgs(args, a))
@@ -811,15 +779,15 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 	return receipt, nil
 }
 
-func todoDirRef(t Todo) tododir.TodoRef {
-	return tododir.NewTodoRef(t.ID, t.Title, t.Origin, t.DirectionID, t.ConversationID, supervisorOf(t), t.Supervision != nil, t.closedForGood())
+func todoDirRef(t todobook.Todo) tododir.TodoRef {
+	return tododir.NewTodoRef(t.ID, t.Title, t.Origin, t.DirectionID, t.ConversationID, todobook.SupervisorOf(t), t.Supervision != nil, t.ClosedForGood())
 }
 
 func (s *Service) checkTodoDirectionLabel(ctx context.Context, dir string) error {
 	return tododir.CheckDirectionLabel(dir, func(id string) bool { return s.isLeader(ctx, id) })
 }
 
-func (s *Service) planTodoSupervisionMove(ctx context.Context, self string, t Todo, label *string) (tododir.MovePlan, error) {
+func (s *Service) planTodoSupervisionMove(ctx context.Context, self string, t todobook.Todo, label *string) (tododir.MovePlan, error) {
 	cfg := s.settings(ctx)
 	check := func(target string) error {
 		if err := s.transferTarget(ctx, cfg, target); err == nil || s.restoreOriginAllowed(ctx, self, t, target) {
@@ -827,43 +795,53 @@ func (s *Service) planTodoSupervisionMove(ctx context.Context, self string, t To
 		}
 		return s.transferTarget(ctx, cfg, target)
 	}
+	var intent string
+	if t.Supervision != nil {
+		intent = t.Supervision.TransferID
+	}
 	return tododir.PlanSupervisionMove(self, cfg.Main, todoDirRef(t).WithinScope(s.governsSpaceTask(ctx, self, t)), label,
 		func(id string) bool { return s.isMain(ctx, id) },
 		func(id string) bool { return s.supervisionRoleOf(ctx, id).IsLeader() },
-		func(id string) string { return s.conversationPhrase(ctx, id) }, check)
+		func(id string) string { return s.conversationPhrase(ctx, id) }, check, intent)
 }
 
-func (s *Service) moveTodoSupervision(ctx context.Context, t Todo, move tododir.MovePlan) (out Todo, notMoved string) {
+func (s *Service) moveTodoSupervision(ctx context.Context, t todobook.Todo, move tododir.MovePlan) (out todobook.Todo, notMoved string) {
 	s.supervise.routingMu.Lock()
 	defer s.supervise.routingMu.Unlock()
-	live, ok := s.todoNow(t.ID)
+	live, ok := s.book().Now(t.ID)
 	switch {
 	case !ok:
 		return t, "Supervision was not transferred: the to-do is gone."
-	case live.closedForGood():
+	case live.ClosedForGood():
 		return live, "Supervision was not transferred: the to-do is closed."
 	case live.Supervision == nil:
 		return live, "Supervision was not transferred: the to-do has no supervision ledger any more."
 	}
 	describe := func(id string) string { return s.conversationPhrase(ctx, id) }
-	moved, blockedBy, err := s.transferTaskLocked(ctx, live, move.Target(), move.RequireSupervisor())
+	var err error
+	moved, blockedBy := live, ""
+	if live.Supervision.Supervisor == move.Target() && live.Supervision.TransferID != "" && move.RequireSupervisor() == move.Target() {
+		err = s.transferPendingAsks(ctx, live)
+	} else {
+		moved, blockedBy, err = s.transferTaskLocked(ctx, live, move.Target(), move.RequireSupervisor())
+	}
 	if err != nil {
-		if cur, ok := s.todoNow(t.ID); ok {
+		if cur, ok := s.book().Now(t.ID); ok {
 			live = cur
 		}
-		return live, fmt.Sprintf("Supervision was not transferred: %v.%s", err, tododir.StillSupervisedSuffix(cmp.Or(supervisorOf(live), live.Origin), describe))
+		return live, fmt.Sprintf("Supervision was not transferred: %v.%s", err, tododir.StillSupervisedSuffix(cmp.Or(todobook.SupervisorOf(live), live.Origin), describe))
 	}
 	if blockedBy != "" {
 		return moved, fmt.Sprintf("Supervision was not transferred: %s took it over in the meantime.%s",
-			describe(blockedBy), tododir.StillSupervisedSuffix(cmp.Or(supervisorOf(moved), moved.Origin), describe))
+			describe(blockedBy), tododir.StillSupervisedSuffix(cmp.Or(todobook.SupervisorOf(moved), moved.Origin), describe))
 	}
-	if cur, ok := s.todoNow(t.ID); ok {
+	if cur, ok := s.book().Now(t.ID); ok {
 		moved = cur
 	}
 	return moved, ""
 }
 
-func (s *Service) todoOwnershipNotes(ctx context.Context, t Todo, noLedgerAsked, notMoved bool) []string {
+func (s *Service) todoOwnershipNotes(ctx context.Context, t todobook.Todo, noLedgerAsked, notMoved bool) []string {
 	return tododir.OwnershipNotes(todoDirRef(t), noLedgerAsked, notMoved,
 		func(id string) bool { return s.isLeader(ctx, id) },
 		func(id string) bool {
@@ -898,7 +876,7 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 	if complete == (t.DoneAt != nil) {
 		return "Nothing to do, it already is: " + todoLine(t, now, loc), nil
 	}
-	if complete && t.isConcern() {
+	if complete && t.IsConcern() {
 		return "", fmt.Errorf("%s is a concern: it closes only when you report its outcome to the user with concern_report", t.ID)
 	}
 	approvalTool := "todo_reopen"
@@ -947,7 +925,7 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 	} else if ok, outcome, err := s.outboundGate().Confirm(ctx, machine, self, approvalTool, "", t.Title, args); err != nil || !ok {
 		return todoNotAllowed(outcome, err)
 	}
-	var out Todo
+	var out todobook.Todo
 	askerNote := ""
 	edit := askround.DoneEdit(complete, reason, complete && askerClose && askerDecide == nil && !needsConfirm)
 	if askerClose {
@@ -986,7 +964,7 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 
 func (s *Service) toolTodoDelete(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
 	batch, err := taskapp.ResolveDeleteBatch(args, func(id string) (string, bool) {
-		todo, ok := s.todoNow(id)
+		todo, ok := s.book().Now(id)
 		return todo.Title, ok
 	})
 	if err != nil {
@@ -1015,8 +993,8 @@ func (s *Service) confirmTodoCard(ctx context.Context, machine, self, tool, summ
 	if autonomy.ExecuteTodoManage(ctx, s.autonomyEngine(), s.store(), s.autonomousCaller(ctx, machine, self), ix, todoID, func() bool { return s.isPrivacySpaceOutbound(ctx, ix) }, s.todoManageGuard(ctx, machine)) {
 		return "", nil // autonomous: a trusted caller, no privacy boundary and no live work, audited first (todo_gate.go)
 	}
-	r, err := s.ask(ctx, ix)
-	if errors.Is(err, errUserSpoke) {
+	r, err := s.Ask(ctx, ix)
+	if errors.Is(err, cardanswer.ErrUserSpoke) {
 		return "The user wrote in the conversation instead of confirming: nothing changed.", nil
 	}
 	if err != nil {
@@ -1028,8 +1006,8 @@ func (s *Service) confirmTodoCard(ctx context.Context, machine, self, tool, summ
 		defer turn.End()
 		s.tasks.completionMu.Lock()
 		defer s.tasks.completionMu.Unlock()
-		if cur, ok := s.todoNow(id); ok && cur.DoneAt == nil {
-			if err := s.recordTodoCloseDecline(context.WithoutCancel(ctx), id, time.Now().UTC()); err != nil {
+		if cur, ok := s.book().Now(id); ok && cur.DoneAt == nil {
+			if err := s.tasks.turns.RecordCloseDecline(context.WithoutCancel(ctx), id, time.Now().UTC()); err != nil {
 				return "", fmt.Errorf("the user declined and nothing changed, but the decline could not be saved: %w", err)
 			}
 		}
@@ -1052,49 +1030,45 @@ func todoNotAllowed(outcome string, err error) (string, error) {
 // ---- helpers ----
 
 // toolTodoArg is the todo the arguments' id names.
-func (s *Service) toolTodoArg(ctx context.Context, args json.RawMessage) (Todo, error) {
+func (s *Service) toolTodoArg(ctx context.Context, args json.RawMessage) (todobook.Todo, error) {
 	var a struct {
 		ID string `json:"id"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
-		return Todo{}, fmt.Errorf("arguments: %w", err)
+		return todobook.Todo{}, fmt.Errorf("arguments: %w", err)
 	}
 	t, ok, err := s.todo(ctx, strings.TrimSpace(a.ID))
 	if err != nil {
-		return Todo{}, err
+		return todobook.Todo{}, err
 	}
 	if !ok {
-		return Todo{}, fmt.Errorf("no to-do %q: todo_list has their ids", a.ID)
+		return todobook.Todo{}, fmt.Errorf("no to-do %q: todo_list has their ids", a.ID)
 	}
-	return formatOwnedTodo(t), nil
+	return formatOwnedTodo(*t.Told(ctx, s.taskRunLinks)), nil
 }
 
 // openTodoLike is an open todo with this title, the due date of plan and its project: a create retried (or a list of
 // to-dos handed in twice) is not made twice.
-func (s *Service) openTodoLike(title, kind string, plan db.TodoEdit) (Todo, bool) {
-	probe := Todo{}
-	probe.setPlan(db.TodoRow{DueAt: plan.DueAt, DueDate: plan.DueDate})
+func (s *Service) openTodoLike(title, kind string, plan db.TodoEdit) (todobook.Todo, bool) {
+	probe := todobook.Todo{}
+	probe.SetPlan(db.TodoRow{DueAt: plan.DueAt, DueDate: plan.DueDate})
 	if plan.Project != nil {
 		probe.Project = *plan.Project
 	}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	for _, t := range s.todos.todos {
-		if t.DoneAt == nil && t.Kind == kind && strings.TrimSpace(t.Title) == title && t.DueDate == probe.DueDate && t.Project == probe.Project &&
-			(t.DueAt == nil) == (probe.DueAt == nil) && (t.DueAt == nil || t.DueAt.Equal(*probe.DueAt)) {
-			return formatOwnedTodo(copyTodoLocked(t)), true
-		}
+	candidate, ok := s.book().OpenTodoLike(title, kind, probe.DueDate, probe.Project, probe.DueAt)
+	if !ok {
+		return todobook.Todo{}, false
 	}
-	return Todo{}, false
+	return formatOwnedTodo(candidate), true
 }
 
 // todoHasAgents: agents work or worked on t (the ones the user dismissed do not count).
-func todoHasAgents(t Todo) bool {
-	return slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.DismissedAt == nil })
+func todoHasAgents(t todobook.Todo) bool {
+	return slices.ContainsFunc(t.Agents, func(a todobook.TodoAgent) bool { return a.DismissedAt == nil })
 }
 
 // todoHasWork reports whether reopening t needs confirmation because it has supervised, Agent, or external work.
-func todoHasWork(t Todo) bool {
+func todoHasWork(t todobook.Todo) bool {
 	return t.Origin != "" || t.Supervision != nil || todoHasAgents(t) || externalRunActive(t.ExternalRun)
 }
 
@@ -1102,7 +1076,7 @@ func todoHasWork(t Todo) bool {
 // one with a live Agent is active, one with an active external run sets externalRun, and one that is gone sets all three.
 func (s *Service) todoManageGuard(ctx context.Context, hintMachine string) autonomy.TodoGuard {
 	return func(id string) (bool, bool, bool) {
-		t, ok := s.todoNow(id)
+		t, ok := s.book().Now(id)
 		return !ok || s.todoPolicyBlocked(ctx, hintMachine, t), !ok || s.todoHasActiveAgents(ctx, t), !ok || externalRunActive(t.ExternalRun)
 	}
 }
@@ -1110,23 +1084,13 @@ func (s *Service) todoManageGuard(ctx context.Context, hintMachine string) auton
 // todoCompleteNeedsConfirm reports whether completing t from session self has a real side effect
 // requiring owner confirmation: crossing conversation ownership or closing work with a live or hanging
 // Agent or an active external run. Health-space outbound confirmation still runs via outboundGate.
-func (s *Service) todoCompleteNeedsConfirm(ctx context.Context, t Todo, self string) bool {
-	return tododir.CompleteCrossSession(supervisorOf(t), t.Origin, self) || externalRunActive(t.ExternalRun) || s.todoHasActiveAgents(ctx, t)
-}
-
-func sortTodosByDue(list []Todo, loc *time.Location, boost ...bool) {
-	on := len(boost) > 0 && boost[0]
-	slices.SortStableFunc(list, func(a, b Todo) int {
-		ad, aok := a.dueBy(loc)
-		bd, bok := b.dueBy(loc)
-		return tododir.CompareByDueWithOwnerPriority(on, a.DoneAt != nil, b.DoneAt != nil, ad, bd, aok, bok,
-			a.OwnerRequested, a.OwnerPriorityOverride, a.Priority, b.OwnerRequested, b.OwnerPriorityOverride, b.Priority, a.CreatedAt, b.CreatedAt)
-	})
+func (s *Service) todoCompleteNeedsConfirm(ctx context.Context, t todobook.Todo, self string) bool {
+	return tododir.CompleteCrossSession(todobook.SupervisorOf(t), t.Origin, self) || externalRunActive(t.ExternalRun) || s.todoHasActiveAgents(ctx, t)
 }
 
 const toolTimeLayout = "2006-01-02 Mon 15:04"
 
-func todoLine(t Todo, now time.Time, loc *time.Location) string {
+func todoLine(t todobook.Todo, now time.Time, loc *time.Location) string {
 	active := 0
 	for _, a := range t.Agents {
 		if a.ReleasedAt == nil && a.DismissedAt == nil {
@@ -1141,28 +1105,31 @@ func todoLine(t Todo, now time.Time, loc *time.Location) string {
 		extSrc, extRun, extStatus = t.ExternalRun.Source, string(t.ExternalRun.RunID), string(t.ExternalRun.Status)
 	}
 	if t.Supervision != nil && t.Supervision.AutoReview != nil {
-		reviewSuffix = codereview.FormatTodoLineSuffix(t.Supervision.AutoReview.viewInput(t.ID, now.UTC()), codereview.DefaultMaxDuration)
+		reviewSuffix = codereview.FormatTodoLineSuffix(t.Supervision.AutoReview.ViewInput(t.ID, now.UTC()), codereview.DefaultMaxDuration)
+	}
+	if t.Depth != "" {
+		reviewSuffix += " [depth=" + t.Depth + "]"
 	}
 	return tododir.FormatLine(tododir.NewLineInput(
-		t.ID, t.Title, t.Priority, t.Project, t.StartError != "", t.DoneAt != nil, t.isConcern(), t.Origin != "" || t.Supervision != nil,
+		t.ID, t.Title, t.Priority, t.Project, t.StartError != "", t.DoneAt != nil, t.IsConcern(), t.Origin != "" || t.Supervision != nil,
 		pieceLine(t), todoDue(t, now, loc), reviewSuffix, t.RemindAt, t.RemindedAt != nil, active,
 		t.Responsible != nil, respKind, respName, t.ConversationID, t.WaitingKind, t.WaitingOn, t.ExternalRun != nil, extSrc, extRun, extStatus,
 	), loc, toolTimeLayout, func(s string, max int) string { return clip(oneLine(s), max) })
 }
 
-func todoDue(t Todo, now time.Time, loc *time.Location) string {
-	by, ok := t.dueBy(loc)
-	return tododir.FormatDue(t.DueAt, t.DueDate, by, ok, t.DoneAt != nil, ok && t.overdue(now, loc), loc, dayLayout, toolTimeLayout, ago, schedule.Until)
+func todoDue(t todobook.Todo, now time.Time, loc *time.Location) string {
+	by, ok := t.DueBy(loc)
+	return tododir.FormatDue(t.DueAt, t.DueDate, by, ok, t.DoneAt != nil, ok && t.Overdue(now, loc), loc, todobook.DayLayout, toolTimeLayout, ago, schedule.Until)
 }
 
-func (s *Service) todoMatchesConversation(ctx context.Context, t Todo, convID string) bool {
+func (s *Service) todoMatchesConversation(ctx context.Context, t todobook.Todo, convID string) bool {
 	if t.ConversationID == convID {
 		return true
 	}
 	if t.ConversationID != "" {
 		return false
 	}
-	if t.Origin == convID || supervisorOf(t) == convID || (supervisorOf(t) == "" && t.DirectionID != "" && t.DirectionID == convID) {
+	if t.Origin == convID || todobook.SupervisorOf(t) == convID || (todobook.SupervisorOf(t) == "" && t.DirectionID != "" && t.DirectionID == convID) {
 		return true
 	}
 	if isAskTodo(t.ID) {
@@ -1184,4 +1151,16 @@ func (s *Service) todoMatchesConversation(ctx context.Context, t Todo, convID st
 		}
 	}
 	return false
+}
+
+func (s *Service) reworkReceipts(ctx context.Context, t todobook.Todo, warning bool) string {
+	if t.Supervision == nil {
+		return ""
+	}
+	var b strings.Builder
+	for i, r := range t.Supervision.Reviews {
+		retry := i == len(t.Supervision.Reviews)-1 && t.DoneAt == nil && t.Supervision.State == todobook.ReviewRework && r.Round == t.Supervision.Round && (t.ReopenedAt == nil || !r.At.Before(*t.ReopenedAt))
+		b.WriteString(reworkescalation.ReworkReceipt(s.lang(ctx), r.Round, r.Delivery, retry, warning))
+	}
+	return b.String()
 }

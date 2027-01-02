@@ -163,10 +163,10 @@ func TestWorkEventWriteSurvivesCheckpoint(t *testing.T) {
 }
 
 // relayPut is a PutSetting of st whose relay queue writes go to put; its other writes pass through.
-func relayPut(st *memOver, put func(context.Context, relayState) error) func(context.Context, string, any) error {
+func relayPut(st *memOver, put func(context.Context, savedRelay) error) func(context.Context, string, any) error {
 	return func(ctx context.Context, key string, value any) error {
-		if key == relayKey {
-			return put(ctx, value.(relayState))
+		if key == relayStateKey {
+			return put(ctx, savedRelayOf(value))
 		}
 		return st.memStore.PutSetting(ctx, key, value)
 	}
@@ -176,11 +176,10 @@ func TestConversationRelayRetryWritesLatestSnapshot(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st := &memOver{memStore: &memStore{}}
 		s := New(Options{Store: func() Store { return st }})
-		s.relays.loaded = true
-		s.relays.roundsFrom = map[string]time.Time{}
+		s.relays.EnsureLoaded(context.Background())
 		recovered := time.Now().Add(37 * time.Second)
-		saved := make(chan relayState, 1)
-		st.putSetting = relayPut(st, func(ctx context.Context, state relayState) error {
+		saved := make(chan savedRelay, 1)
+		st.putSetting = relayPut(st, func(ctx context.Context, state savedRelay) error {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -189,13 +188,12 @@ func TestConversationRelayRetryWritesLatestSnapshot(t *testing.T) {
 				return nil
 			}
 		})
-		s.userSpoke("one")
+		s.relays.OwnerSpoke("one")
 		synctest.Wait()
-		if !s.relays.mu.TryLock() {
-			t.Fatal("relay retry held the lock during backoff")
+		if s.relays.HandedOver("two") { // this look would not come back, were the lock held during the backoff
+			t.Fatal("a hand-over nobody made")
 		}
-		s.relays.mu.Unlock()
-		s.userSpoke("two")
+		s.relays.OwnerSpoke("two")
 		select {
 		case got := <-saved:
 			if len(got.Spoke) != 2 || got.Spoke["one"].IsZero() || got.Spoke["two"].IsZero() {
@@ -213,13 +211,12 @@ func TestConversationRelayRetryWritesLatestSnapshot(t *testing.T) {
 func TestConversationRelaySaveAfterRunEnds(t *testing.T) {
 	st := &memOver{memStore: &memStore{}}
 	s := New(Options{Store: func() Store { return st }})
-	s.relays.loaded = true
-	s.relays.roundsFrom = map[string]time.Time{}
+	s.relays.EnsureLoaded(context.Background())
 	run, stop := context.WithCancel(t.Context())
 	s.running.Store(&run)
 	stop()
-	var saved []relayState
-	st.putSetting = relayPut(st, func(ctx context.Context, state relayState) error {
+	var saved []savedRelay
+	st.putSetting = relayPut(st, func(ctx context.Context, state savedRelay) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -229,12 +226,10 @@ func TestConversationRelaySaveAfterRunEnds(t *testing.T) {
 		saved = append(saved, state)
 		return nil
 	})
-	s.userSpoke("one") // a best-effort save
-	s.relays.mu.Lock()
-	err := s.saveRelayLocked() // the one a supervision queue waits on
-	s.relays.mu.Unlock()
-	if err != nil || len(saved) != 2 || saved[0].Spoke["one"].IsZero() {
-		t.Fatalf("relay saves after the run ended: %v, %d written", err, len(saved))
+	s.relays.OwnerSpoke("one")                           // a best-effort save
+	ok := s.relays.AckSignals(context.Background(), nil) // the one a supervision queue waits on
+	if !ok || len(saved) != 2 || saved[0].Spoke["one"].IsZero() {
+		t.Fatalf("relay saves after the run ended: %v, %d written", ok, len(saved))
 	}
 }
 
@@ -242,15 +237,14 @@ func TestConversationRelayRetryStopsOnShutdown(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st := &memOver{memStore: &memStore{}}
 		s := New(Options{Store: func() Store { return st }})
-		s.relays.loaded = true
-		s.relays.roundsFrom = map[string]time.Time{}
+		s.relays.EnsureLoaded(context.Background())
 		ctx, stop := context.WithCancel(t.Context())
 		defer stop()
 		s.running.Store(&ctx)
 		retrying := make(chan struct{})
 		canceled := make(chan error, 1)
 		attempts := 0
-		st.putSetting = relayPut(st, func(ctx context.Context, _ relayState) error {
+		st.putSetting = relayPut(st, func(ctx context.Context, _ savedRelay) error {
 			attempts++
 			if attempts == 1 {
 				return syscall.ECONNRESET
@@ -262,7 +256,7 @@ func TestConversationRelayRetryStopsOnShutdown(t *testing.T) {
 			}
 			return syscall.ECONNRESET
 		})
-		s.userSpoke("one")
+		s.relays.OwnerSpoke("one")
 		select {
 		case <-retrying:
 		case <-time.After(5 * time.Second):
@@ -285,11 +279,12 @@ func TestSpawnedRelayReportIsRetried(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st := &memOver{memStore: &memStore{}}
 		s := New(Options{Store: func() Store { return st }})
-		s.relays.loaded = true
-		s.relays.st.Spawned = map[string]spawnedConv{"child": {Parent: "parent", At: time.Now()}}
+		editRelay(t, s, func(st *savedRelay) {
+			st.Spawned = map[string]savedSpawn{"child": {Parent: "parent", At: time.Now()}}
+		})
 		stored := make(chan bool, 1)
 		attempts := 0
-		st.putSetting = relayPut(st, func(_ context.Context, state relayState) error {
+		st.putSetting = relayPut(st, func(_ context.Context, state savedRelay) error {
 			attempts++
 			if attempts == 1 {
 				return syscall.ECONNRESET
@@ -297,7 +292,7 @@ func TestSpawnedRelayReportIsRetried(t *testing.T) {
 			stored <- state.Spawned["child"].Reported
 			return nil
 		})
-		s.spawnReported("child", "parent")
+		s.relays.ReportSpawn("child", "parent")
 		select {
 		case reported := <-stored:
 			if !reported {

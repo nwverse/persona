@@ -1,5 +1,6 @@
 #if os(iOS)
 import BeautifulUI
+import PersonaClientInfo
 import SwiftUI
 
 /// Only the list and its immediate destinations in the Chats-first sheet. In particular, don't
@@ -89,6 +90,7 @@ struct SettingsV2Home: View {
 
     @StoredValue(LanguageStore.choiceKey) private var language: AppLanguage = .system
     @StoredValue(TranslationPrefs.enabledKey) private var translationEnabled = false
+    @StoredValue(ReplyModelWarningPrefs.hiddenKey) private var hideReplyModelMismatch = ReplyModelWarningPrefs.hiddenByDefault
 
     @State private var modifiedOnly = false
     @State private var searchResults = SettingsV2Registry.SearchResults(categories: [], entries: [])
@@ -105,7 +107,8 @@ struct SettingsV2Home: View {
             color: model.themeColor,
             colorScheme: model.colorScheme,
             textSize: model.textSize,
-            translationEnabled: translationEnabled
+            translationEnabled: translationEnabled,
+            hideReplyModelMismatch: hideReplyModelMismatch
         )
     }
 
@@ -486,6 +489,10 @@ struct SettingsV2CategoryView: View {
                 Section {
                     ManagerOfflineNote(manager: offline)
                 }
+            }
+
+            if category == .automation {
+                PermissionsAutomationSummarySection(state: model.assistantConfig)
             }
 
             Section {

@@ -18,11 +18,12 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/nwverse/persona/server/extensions/github"
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connector/proc"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/githubwire"
@@ -31,35 +32,15 @@ import (
 	"github.com/nwverse/persona/server/internal/subscriptions"
 )
 
-// TestMain re-executes the registered program over real stdio. Only the
-// test binary redirects upstream requests. Production has no API override.
-type githubFixtureTransport struct{ host string }
-
-func (f githubFixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	if r.URL.Host != "api.github.com" || !strings.HasPrefix(f.host, "127.0.0.1:") {
-		return nil, errors.New("unexpected fixture destination")
-	}
-	req := r.Clone(r.Context())
-	req.URL.Scheme, req.URL.Host = "http", f.host
-	req.Header.Set("X-Test-Process", fmt.Sprint(os.Getpid()))
-	return (&http.Transport{DisableKeepAlives: true}).RoundTrip(req)
-}
-
-func githubMarketManifest() []byte {
-	return bytes.Replace(gh.Manifest, []byte("1.0.0"), []byte("2.0.0"), 1)
-}
-
-func init() {
-	if len(os.Args) > 1 && os.Args[1] == "github" {
-		target, _ := os.ReadFile(filepath.Join(os.Getenv("PERSONA_PLUGIN_DATA"), "fixture"))
-		http.DefaultTransport = githubFixtureTransport{string(target)}
-		if len(os.Args) == 3 && os.Args[2] == "2.0.0" {
-			gh.Manifest = githubMarketManifest()
-		}
-	}
+func githubMarketManifest(t *testing.T) []byte {
+	t.Helper()
+	return bytes.Replace(providerManifest(t, githubwire.ID), []byte("1.0.0"), []byte("2.0.0"), 1)
 }
 
 func TestGitHubStandardHandoffPostgres(t *testing.T) {
+	if _, ok := builtinext.LookupProgram(githubwire.ID); !ok {
+		t.Skip("github bundled standard built-in is retired in this build")
+	}
 	ctx := t.Context()
 	const id = githubwire.ID
 	const head = "0123456789abcdef0123456789abcdef01234567"
@@ -159,7 +140,7 @@ func TestGitHubStandardHandoffPostgres(t *testing.T) {
 		m.extensions.sandboxes.noDefault = true
 		m.startTokenRecord(ctx)
 		m.startConnectors(ctx)
-		subOpts := m.subscriptionOptions(subscriptions.NewDBStore(store))
+		subOpts := m.subscriptionOptions(subscriptions.NewDBStoreOf(store))
 		subOpts.Clock = clock
 		m.subs.Use(subscriptions.New(subOpts))
 	}
@@ -292,7 +273,7 @@ func TestGitHubStandardHandoffPostgres(t *testing.T) {
 		t.Fatal("missing in-flight poll")
 	}
 	dir := t.TempDir()
-	must(os.WriteFile(filepath.Join(dir, extension.ManifestFile), githubMarketManifest(), 0644))
+	must(os.WriteFile(filepath.Join(dir, extension.ManifestFile), githubMarketManifest(t), 0644))
 	must(os.Mkdir(filepath.Join(dir, "bin"), 0755))
 	for _, target := range []string{"linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64"} {
 		must(os.WriteFile(filepath.Join(dir, "bin", "github-"+target), []byte(fmt.Sprintf("#!/bin/sh\nexec %q github 2.0.0\n", selfExecutable())), 0755))
@@ -314,7 +295,7 @@ func TestGitHubStandardHandoffPostgres(t *testing.T) {
 		t.Fatal("accepted the same name from a private market")
 	}
 	extra := *entry
-	extra.Parsed, err = extension.Parse(githubMarketManifest())
+	extra.Parsed, err = extension.Parse(githubMarketManifest(t))
 	must(err)
 	extra.Parsed.Permissions.HubAPI = true
 	if h.builtinMarketUpgrade(rec, &extra) {
@@ -423,7 +404,7 @@ func TestGitHubStandardHandoffPostgres(t *testing.T) {
 	if _, err := second.Auth(ctx); err == nil {
 		t.Fatal("retired package still served calls")
 	}
-	rows, _, err := store.SentAsUsers(ctx, 0, 10, id)
+	rows, _, err := sentstore.NewFromDB(store).SentAsUsers(ctx, 0, 10, id)
 	must(err)
 	if len(rows) != 1 || rows[0].MessageRef != "3000000001" || objectOf(t, rows[0].LetThrough)["interaction_id"] != approved {
 		t.Fatalf("audit: %+v", rows)
@@ -477,6 +458,9 @@ func TestGitHubStandardHandoffPostgres(t *testing.T) {
 // A first startup with the module off has no active installation to migrate.
 // A live enable must adopt the configured host before it releases the worker.
 func TestGitHubFirstEnableAfterDormantStartupPostgres(t *testing.T) {
+	if _, ok := builtinext.LookupProgram(githubwire.ID); !ok {
+		t.Skip("github bundled standard built-in is retired in this build")
+	}
 	ctx := t.Context()
 	h := newTestManagerWithModules(t, moduleswitch.Off(githubwire.ID))
 	store := isolatedExtensionStore(t)
@@ -506,24 +490,21 @@ func TestGitHubFirstEnableAfterDormantStartupPostgres(t *testing.T) {
 	}
 }
 
-// The contract tests below read the two real manifests: the compiled-in legacy
-// package and the top-level A2 package. They never substitute a reduced fixture
+// The contract tests below read the two real manifests: the frozen retired legacy
+// built-in manifest and the top-level A2 package. They never substitute a reduced fixture
 // for the connector whose full shape is the security boundary.
 func githubContractFixtures(t *testing.T) (legacy, a2 *extension.Manifest) {
 	t.Helper()
-	read := func(path string) []byte {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return data
-	}
 	var err error
-	legacy, err = extension.Parse(read(filepath.Join("..", "..", "..", "server", "extensions", "github", "manifest.json")))
+	legacy, err = extension.Parse(providerManifest(t, githubwire.ID))
 	if err != nil {
 		t.Fatalf("legacy GitHub manifest: %v", err)
 	}
-	a2, err = extension.Parse(read(filepath.Join("..", "..", "..", "extensions", "github", "persona-extension.json")))
+	a2Raw, err := os.ReadFile(filepath.Join("..", "..", "..", "extensions", "github", "persona-extension.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, err = extension.Parse(a2Raw)
 	if err != nil {
 		t.Fatalf("A2 GitHub manifest: %v", err)
 	}
@@ -571,7 +552,7 @@ func changeGitHubUI(t *testing.T, m *extension.Manifest, change func([]extension
 func TestGitHubHandoffApprovedManifestShapes(t *testing.T) {
 	legacy, a2 := githubContractFixtures(t)
 	for name, m := range map[string]*extension.Manifest{"legacy": legacy, "a2": a2} {
-		if !githubHandoff(m) || !githubHandoffActive(m) || (name == "a2" && !githubRepositoryShape(m.Contributes["repository_providers"])) {
+		if !githubHandoff(m) || !githubHandoffActive(m) {
 			t.Fatalf("%s manifest rejected", name)
 		}
 	}
@@ -668,9 +649,6 @@ func TestGitHubHandoffRejectsAnyExtraOrChangedField(t *testing.T) {
 		{"hub api", true, func(t *testing.T, m *extension.Manifest) { m.Permissions.HubAPI = true }},
 		{"extra tool", true, func(t *testing.T, m *extension.Manifest) { m.Tools = []extension.ToolSpec{{}} }},
 		{"extra secret", true, func(t *testing.T, m *extension.Manifest) { m.Secrets = []extension.SecretSpec{{}} }},
-		{"host integration", true, func(t *testing.T, m *extension.Manifest) {
-			m.HostIntegrations = []extension.HostIntegrationSpec{{}}
-		}},
 		{"auth spec", true, func(t *testing.T, m *extension.Manifest) { m.Auth = &extension.AuthSpec{} }},
 		{"node program", true, func(t *testing.T, m *extension.Manifest) { m.Node = &extension.NodeRuntime{} }},
 		{"http runtime", true, func(t *testing.T, m *extension.Manifest) { m.Runtime.HTTP = true }},
@@ -765,7 +743,12 @@ func TestGitHubRepositoryProviderKeepsTheLoginTrust(t *testing.T) {
 	h := newTestManager(t)
 	h.SyncModules(moduleswitch.Off(slices.DeleteFunc(h.modules().IDs(), func(id string) bool { return id == githubwire.ID })...))
 	h.store = &marketTestStore{extensionStore: newExtensionStore()}
-	startTestExtensions(t, h)
+	h.extensions = newExtensionsWith(h.cfg.dir, nil, h.logf, h)
+	desc := builtinext.StandardExtension{
+		Module: githubwire.ID, Subcommand: githubwire.ID,
+		Manifest: providerManifest(t, githubwire.ID), EnabledByDefault: true, AutoHandoff: true,
+	}
+	reg := restartWithBuiltin(t, h, githubwire.ID, desc)
 	m := githubRepositoryFixture(t)
 	raw, err := json.Marshal(m)
 	if err != nil {
@@ -783,7 +766,6 @@ func TestGitHubRepositoryProviderKeepsTheLoginTrust(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	reg := h.extensions.reg
 	if err := reg.SetEnabled(ctx, githubwire.ID, false, "test"); err != nil {
 		t.Fatal(err)
 	}

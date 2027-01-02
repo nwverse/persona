@@ -1,0 +1,8 @@
+{
+  "close": "Close",
+  "loading": "Loading profile…",
+  "copy_id": "Copy ID",
+  "copy_handle": "Copy handle",
+  "open_profile": "Open profile",
+  "open_chat_failed": "Couldn't open chat."
+}

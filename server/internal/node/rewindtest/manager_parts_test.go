@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,12 +22,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/undelivered"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -40,27 +36,17 @@ type undeliveredHost struct {
 	store *db.DB
 }
 
-func (h *undeliveredHost) Store() platform.Store                   { return h.store }
-func (*undeliveredHost) AppLang(context.Context, string) i18n.Lang { return i18n.Default }
+func (h *undeliveredHost) Store() platform.Store { return h.store }
 func (*undeliveredHost) ClaimSupervisorSettleLocked(undelivered.KeptMessage) func(context.Context) {
 	return func(context.Context) {}
 }
-func (*undeliveredHost) Computers() ports.Devices                                    { return nil }
-func (*undeliveredHost) ConversationAvailable(context.Context, string, string) error { return nil }
-func (*undeliveredHost) DrainQueued(string, string)                                  {}
-func (*undeliveredHost) ForgetOwnerRelayLater(context.Context, string, string)       {}
-func (*undeliveredHost) Hub() ports.Hub                                              { return nil }
-func (*undeliveredHost) LogicalOwnerAction(http.ResponseWriter, *http.Request, string, string, bool) bool {
-	return false
-}
-func (*undeliveredHost) LogicalSwitchUnderWay(context.Context, string, string) bool           { return false }
+func (*undeliveredHost) ConversationAvailable(context.Context, string, string) error          { return nil }
+func (*undeliveredHost) DrainQueued(string, string)                                           {}
 func (*undeliveredHost) MarkSupervisorSettleKept(assistantwire.SessionRef, string, time.Time) {}
 func (*undeliveredHost) MessageParams(context.Context, assistantwire.SendParams, bool) (map[string]any, error) {
 	return nil, nil
 }
-func (*undeliveredHost) ReapSupervisorSettles(time.Time)                              {}
-func (*undeliveredHost) RelayLaterOwnerOutcome(context.Context, string, string, bool) {}
-func (*undeliveredHost) VoidHumanSend(string, string)                                 {}
+func (*undeliveredHost) ReapSupervisorSettles(time.Time) {}
 func (*undeliveredHost) WithOwnerRelayLater(context.Context, string, string, string, map[string]any, bool) (func(bool), error) {
 	return func(bool) {}, nil
 }
@@ -74,6 +60,20 @@ func (c *computer) storedHeld() (held []assistantwire.RewindHeld) {
 		}
 	}
 	return held
+}
+
+// givenUpStore says when the node asks whether a message it gave up is stored, before it tries the one behind it.
+type givenUpStore struct {
+	*db.DB
+	asked func()
+}
+
+func (s *givenUpStore) NodeSessionStop(ctx context.Context, m, id string) (db.NodeSession, bool, error) {
+	row, found, err := s.DB.NodeSessionStop(ctx, m, id)
+	if strings.Contains(string(row.RewindHeld), `"refused":`) {
+		s.asked()
+	}
+	return row, found, err
 }
 
 // A held message keeps failing over a restart. When its five minutes are up the manager's own book lists it as not delivered, by
@@ -116,8 +116,10 @@ func TestTheManagerListsAHeldMessageThatNeverWentIn(t *testing.T) {
 			return struct{}{}, true, err
 		}
 	})
+	c.states = &givenUpStore{DB: c.store, asked: func() { c.set(func() { c.noLauncher = false }) }}
 	c.start()
 	c.got("the running question", "the second one")
+	c.until("the first one to be listed", func() bool { views, ok := book.Views(t.Context()); return ok && len(views[conversation]) > 0 })
 	views, ok := book.Views(t.Context())
 	if !ok || len(views[conversation]) != 1 {
 		t.Fatalf("not delivered: %+v", views)
@@ -226,6 +228,7 @@ func TestAnOlderNodeClearsAStoredRewind(t *testing.T) {
 // branchesHost is the manager's side of a rewind, with the node of a managed computer.
 type branchesHost struct {
 	*platformtest.FakeBase
+	logicalhistory.DeviceServices
 	c     *computer
 	feeds []assistantwire.FeedItem
 
@@ -234,16 +237,11 @@ type branchesHost struct {
 }
 
 func (h *branchesHost) Store() platform.Store                                     { return h.c.store }
-func (h *branchesHost) PhysicalDevices() ports.Devices                            { return h.c.remote.(managed).d }
+func (h *branchesHost) DeviceLayer() ports.Devices                                { return h.c.remote.(managed).d }
 func (*branchesHost) IsMain(context.Context, string, string) bool                 { return true }
 func (*branchesHost) CachedFeed(string, []proto.FeedID) []assistantwire.FeedItem  { return nil }
-func (*branchesHost) Canonical(m string) string                                   { return m }
 func (*branchesHost) ConversationAvailable(context.Context, string, string) error { return nil }
 func (*branchesHost) HiddenFromExtension(context.Context, string) bool            { return false }
-func (*branchesHost) HistoryRewound(string, string)                               {}
-func (*branchesHost) Hub() ports.Hub                                              { return nil }
-func (*branchesHost) LogicalChanged()                                             {}
-func (*branchesHost) MissingTranscript(error) bool                                { return false }
 func (*branchesHost) PresentFeed(context.Context, []assistantwire.FeedItem)       {}
 func (*branchesHost) Refusal(context.Context, string) error                       { return nil }
 func (*branchesHost) Supervises(context.Context, string) bool                     { return false }
@@ -255,17 +253,11 @@ func (h *branchesHost) SupersedeQuotes(_ context.Context, _ string, ids []string
 func (h *branchesHost) RawFeed(context.Context, string, time.Time) ([]assistantwire.FeedItem, error) {
 	return h.feeds, nil
 }
-func (*branchesHost) Handoff(string, []prompts.HandoffTurn, bool) (json.RawMessage, error) {
-	return nil, nil
-}
 func (*branchesHost) HistoryAnswer(context.Context, string, string, json.RawMessage) (json.RawMessage, bool, error) {
 	return nil, false, nil
 }
 func (*branchesHost) ListedSession(context.Context, string, string) (proto.Session, bool) {
 	return proto.Session{}, false
-}
-func (*branchesHost) LogicalConversation(context.Context, ports.LogicalConversationStore, string, string) (*db.LogicalConversation, error) {
-	return nil, nil
 }
 func (*branchesHost) LogicalRewind(context.Context, string, devicewire.NodeCall) (json.RawMessage, bool, error) {
 	return nil, false, nil
@@ -273,15 +265,12 @@ func (*branchesHost) LogicalRewind(context.Context, string, devicewire.NodeCall)
 func (*branchesHost) ReadPhysical(context.Context, string, string, any) (json.RawMessage, error) {
 	return nil, nil
 }
-func (*branchesHost) UnwrittenSegmentReadable(context.Context, *db.LogicalConversation, logwire.Segment) bool {
-	return false
-}
 
 // rewindKept rewinds c through the manager's branches, and returns the one it kept with the ids of its items.
 func (h *branchesHost) rewindKept(params string) (br *db.ConversationBranch, ids []string) {
 	t := h.c.t
 	t.Helper()
-	out, err := logicalhistory.New(h, nil).Rewind(t.Context(), machine, devicewire.NodeCall{MachineID: machine, Method: assistantwire.DeviceSessionRewind,
+	out, err := logicalhistory.New(h, logicalhistory.WithDeviceServices(h)).Rewind(t.Context(), machine, devicewire.NodeCall{MachineID: machine, Method: assistantwire.DeviceSessionRewind,
 		Params: json.RawMessage(`{"session_id":"` + conversation + `","restore":"conversation","reason":"rewind",` + params + `}`)})
 	if err != nil {
 		t.Fatal(err)

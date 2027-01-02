@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
@@ -46,9 +47,7 @@ fi
 `, 0o700)
 	// Let launchers.list discover the executable from PATH.
 	saveAndRestoreNodeLauncherState(t)
-	launcherCache.Lock()
-	launcherCache.list = nil
-	launcherCache.Unlock()
+	tkSetDiscoveryList(nil)
 	return catalog, calls
 }
 
@@ -162,7 +161,7 @@ func TestAgyManagedDiscoveryUsesModelsSubcommand(t *testing.T) {
 			[]string{"agy", `--settings={"modelProvider":"oauth"}`, "models"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := launchArgv(agyAgent, []string{"models"}, tc.args, "", "configured", tc.env, "")
+			got := launchers.ManagedLaunchArgv(agyAgent, []string{"models"}, tc.args, proto.CodexProviderOptions{}, "configured", tc.env, "")
 			if !slices.Equal(got, tc.want) {
 				t.Fatalf("managed discovery argv = %q, want %q", got, tc.want)
 			}

@@ -33,12 +33,24 @@ var (
 	errStandingLocal = fmt.Errorf("standing authorizations require a hook-waited card")
 )
 
+// Handed is the conversation a card was handed to, which answers it. The zero Handed is nobody: the answer does not rest
+// on having been handed the card.
+type Handed struct {
+	to   string
+	main func() string
+}
+
+// HandedTo is conversation to. main reads which conversation is the main one now, which answers every card. It is called
+// under Book's lock as the answer is claimed: it must wait on no store and must not call Book.
+func HandedTo(to string, main func() string) Handed { return Handed{to: to, main: main} }
+
 // Answerer is who answers a card, and which occurrence of it they saw.
 type Answerer struct {
 	by         string
 	approver   *assistantwire.HandoffApprover
 	standing   bool
 	supervisor bool
+	handed     Handed
 	facts      string
 	saves      func(proto.Interaction) bool
 	matches    func(proto.Interaction) bool
@@ -60,6 +72,13 @@ func (a Answerer) Standing(on bool) Answerer { a.standing = on; return a }
 
 // Supervising answers as the supervisor of the agent that asked.
 func (a Answerer) Supervising(on bool) Answerer { a.supervisor = on; return a }
+
+// Reviewing answers as the conversation the card was handed to. The card must still be its to answer when the answer is
+// claimed: it can be handed on in between.
+func (a Answerer) Reviewing(h Handed) Answerer { a.handed = h; return a }
+
+// Matches reports whether ix is the occurrence answered.
+func (a Answerer) Matches(ix proto.Interaction) bool { return a.matches(ix) }
 
 // Knowing gives the source facts an outgoing message is checked against.
 func (a Answerer) Knowing(facts string) Answerer { a.facts = facts; return a }
@@ -135,6 +154,9 @@ func refused(err error) Answered { return Answered{outcome: AnswerRefused, err: 
 func (c *Card) admitLocked(ctx context.Context, r proto.Resolution, who Answerer) error {
 	ix := c.ix
 	assistant := r.AnsweredBy == proto.AnsweredByAssistant
+	if c.named.Blocked() && !cardanswer.HandsBack(ix, r) {
+		return cardanswer.ErrBotBlocked // whoever answers: a rule tells every card again before it stands (NoteNamed)
+	}
 	if (ix.TerminalOnly || c.nativeTerminalOnly) && !cardanswer.HandsBack(ix, r) {
 		return cardanswer.ReadOnly(ix)
 	}
@@ -147,6 +169,20 @@ func (c *Card) admitLocked(ctx context.Context, r proto.Resolution, who Answerer
 		return cardpolicy.ErrOnlyTheirAnswer
 	}
 	return nil
+}
+
+// handedOnLocked reports whether card c, which still takes an answer, left the reviewer who answers it. One that has its
+// answer, claimed or on its way to Codex, says so instead; one Codex could not take for a draft or a dialog is open again.
+func (c *Card) handedOnLocked(who Answerer) bool {
+	if who.handed.to == "" || c.claimed {
+		return false
+	}
+	switch c.answerDelivery.Code() {
+	case proto.AnswerQueued, proto.AnswerUnconfirmed, proto.CodexAnswerGone:
+		return false
+	}
+	_, may := c.route.AnswersFrom(who.handed.to, who.handed.main() == who.handed.to)
+	return !may
 }
 
 func (c *Card) validateLocked(ctx context.Context, r proto.Resolution, who Answerer) error {
@@ -203,7 +239,7 @@ func (c *Card) checkContentLocked(r proto.Resolution, facts string) error {
 
 // planModeLocked gives an approved plan the mode its session goes on in, read under the same hold as the claim: the
 // session's next list may change it.
-func (c *Card) planModeLocked(ctx context.Context, r *proto.Resolution, sessions Sessions) {
+func (c *Card) planModeLocked(ctx context.Context, r *proto.Resolution, sessions Plans) {
 	if c.ix.Kind != proto.IxPlan {
 		return
 	}
@@ -214,15 +250,13 @@ func (c *Card) planModeLocked(ctx context.Context, r *proto.Resolution, sessions
 	if r.Approve == nil || !*r.Approve {
 		return
 	}
-	sessions.Read(func(states SessionStates) {
-		readOnly, mode := states.PlanState(c.ix.MachineID, c.ix.SessionID)
-		r.Mode = cardanswer.ResolveActiveAnswerPlanMode(c.ix.PlanThen, mode, r.AnsweredBy, true, readOnly, r.Mode)
-	})
+	readOnly, mode := sessions.PlanState(c.ix.MachineID, c.ix.SessionID)
+	r.Mode = cardanswer.ResolveActiveAnswerPlanMode(c.ix.PlanThen, mode, r.AnsweredBy, true, readOnly, r.Mode)
 }
 
 // Answer takes r as card id's answer. A card with its own dialog leaves the book now; one a hook waits for stays
 // claimed until its answer is saved and told.
-func (b *Book) Answer(ctx context.Context, id string, r proto.Resolution, who Answerer, sessions Sessions, store NativeStore) Answered {
+func (b *Book) Answer(ctx context.Context, id string, r proto.Resolution, who Answerer, sessions Plans, store NativeStore) Answered {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	c := b.cards[id]
@@ -237,6 +271,9 @@ func (b *Book) Answer(ctx context.Context, id string, r proto.Resolution, who An
 	}
 	if err := c.validateLocked(ctx, r, who); err != nil {
 		return refused(err)
+	}
+	if c.handedOnLocked(who) {
+		return refused(cardanswer.ErrHandedOn)
 	}
 	if !c.claimed && c.ix.ToolName == proto.SecretHandoffTool && reflect.ValueOf(r).IsZero() {
 		deny := false // a vouched-for device's legacy empty hand-off answer is a decline
@@ -278,6 +315,10 @@ func (b *Book) Answer(ctx context.Context, id string, r proto.Resolution, who An
 	out := Answered{outcome: AnswerTaken, card: c, ix: fleetstate.CloneInteraction(c.ix), r: r}
 	if c.local != nil {
 		b.removeLocked(c)
+		if c.codex && c.ix.IsNativeCodexQuestion() && r.Dismiss {
+			b.codex.noteEnd(c.ix, time.Now())
+			codexq.DropQueuedAnswer(&c.answerIntent, &c.answerDelivery, &c.answerWaitReason, c.answerRecheck)
+		}
 		switch {
 		case c.ix.Kind != proto.IxScreen:
 		case r.Dismiss: // handed back to the computer: the dialog stays, and the next list must not ask it again

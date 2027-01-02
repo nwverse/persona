@@ -1,5 +1,6 @@
 import Foundation
 import PersonaWire
+import PersonaExtensionWire
 #if os(iOS) && !SHARE_EXTENSION && canImport(PersonalTodos)
 import PersonalTodos
 #endif
@@ -373,13 +374,17 @@ nonisolated struct TaskPlan: Codable, Hashable, Identifiable, Sendable {
     var space: String?
     /// Why an open plan waits and which tasks have a useful trust rule to remember (#17853); nil from an older hub.
     var start: PlanStartView?
+    /// Why a settled plan was dismissed; `covered` means existing work absorbed all of its tasks.
+    var resolution: String?
     /// The manager whose plan this is on a multi-manager hub; stamped from the feed owner or event envelope when absent.
     var manager: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, conversation, tasks, state, suggestion, space, start, manager
+        case id, conversation, tasks, state, suggestion, space, start, resolution, manager
         case createdAt = "created_at", updatedAt = "updated_at"
     }
+
+    var isAutoCovered: Bool { state == .dismissed && resolution == "covered" }
 
     /// Compatibility baseline: the existing card keeps offering the rule until it reads the server's start projection.
     /// A current hub offers it only for ordinary start authorization with at least one uncovered writable task.
@@ -407,11 +412,6 @@ nonisolated struct TaskPlan: Codable, Hashable, Identifiable, Sendable {
     /// The scheduled task whose own run planned this (#8045), with its name as the hub gives it ("" when none), when the
     /// card can offer to let it start this kind by itself: a task in it changes files (read-only ones start without
     /// asking anyway, as Start These Directly has nothing to remember for them). Nil for every other plan.
-    var grantableSchedule: (id: String, title: String)? {
-        guard let task = tasks.first(where: { $0.schedule != nil }), let id = task.schedule,
-              tasks.contains(where: { !$0.isReadOnly }) else { return nil }
-        return (id, task.scheduleTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
-    }
 }
 
 nonisolated extension TaskPlan {
@@ -426,7 +426,8 @@ nonisolated extension TaskPlan {
                   updatedAt: try c.decodeIfPresent(Date.self, forKey: .updatedAt),
                   suggestion: c.decodeLossyIfPresent(TodoDecisionRuleSuggestion.self, forKey: .suggestion),
                   space: try c.decodeIfPresent(String.self, forKey: .space),
-                  start: try c.decodeIfPresent(PlanStartView.self, forKey: .start))
+                  start: try c.decodeIfPresent(PlanStartView.self, forKey: .start),
+                  resolution: c.decodeLossyIfPresent(String.self, forKey: .resolution))
     }
 }
 
@@ -438,6 +439,11 @@ nonisolated struct PlanOverlapNotice: Equatable, Sendable {
     var todoID: String?
     var todoTitle: String?
     var todoURL: URL?
+    /// Per-task findings carried by a current hub's 409 body. An empty array means an older hub or a refusal without
+    /// task-level detail, for which the single legacy target below remains the fallback.
+    var conflicts: [PlanTaskOverlap] = []
+    /// The refreshed plan included by some overlap refusals.
+    var plan: TaskPlan?
 
     var hasTarget: Bool { todoID != nil || todoURL != nil }
 
@@ -455,15 +461,34 @@ nonisolated struct PlanOverlapNotice: Equatable, Sendable {
         let parsed = Self.parseTarget(todoID: explicitID, rawURL: rawURL)
         self.todoID = parsed.todoID
         self.todoURL = parsed.url
+        if let data = error.rawBody,
+           let body = try? JSON.decoder.decode(PlanOverlapConflictsBody.self, from: data) {
+            conflicts = body.conflicts ?? []
+        }
+        if let data = error.rawBody,
+           let body = try? JSON.decoder.decode(PlanOverlapPlanBody.self, from: data) {
+            plan = body.plan
+        }
     }
 
-    init(message: String, todoID: String? = nil, todoTitle: String? = nil, todoURL: URL? = nil) {
+    init(message: String, todoID: String? = nil, todoTitle: String? = nil, todoURL: URL? = nil,
+         conflicts: [PlanTaskOverlap] = [], plan: TaskPlan? = nil) {
         let trimmedID = todoID?.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedTitle = todoTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.message = message
         self.todoID = trimmedID?.isEmpty == false ? trimmedID : nil
         self.todoTitle = trimmedTitle?.isEmpty == false ? trimmedTitle : nil
         self.todoURL = todoURL
+        self.conflicts = conflicts
+        self.plan = plan
+    }
+
+    private nonisolated struct PlanOverlapConflictsBody: Decodable, Sendable {
+        var conflicts: [PlanTaskOverlap]?
+    }
+
+    private nonisolated struct PlanOverlapPlanBody: Decodable, Sendable {
+        var plan: TaskPlan?
     }
 
     /// Resolves a native to-do ID first (`todo_id`, then `/todos/<id>`, `/todos?id=…`, `persona://…` or
@@ -512,40 +537,6 @@ nonisolated struct PlanOverlapNotice: Equatable, Sendable {
         }
         return nil
     }
-}
-
-/// How an interrupted receipt's task was dealt with, as the hub worked it out (#3834; docs/protocol/protocol.md
-/// "Tasks and the chat feed").
-nonisolated enum InterruptResolution: String, Codable, Hashable, Sendable {
-    case pending, cancelled, rerouted, resumed, accepted, done
-}
-
-/// Interruptions with the same cause in one chat within ten minutes, as their first receipt carries them (#3834).
-nonisolated struct InterruptBatch: Codable, Hashable, Sendable {
-    struct Entry: Codable, Hashable, Sendable {
-        var receipt: String
-        var todoID: String
-        var title: String
-        var resolution: String
-        enum CodingKeys: String, CodingKey { case receipt, todoID = "todo_id", title, resolution }
-        /// A resolution this build doesn't know reads as handled, not as pending.
-        var resolved: InterruptResolution { InterruptResolution(rawValue: resolution) ?? .done }
-    }
-    var cause: String
-    var machine: String?
-    var total: Int
-    var pending: Int
-    var resolved: Int
-    var tasks: [Entry]
-}
-
-/// How the chat draws an interrupted receipt: `hidden` inside its batch's head, `batch` the head of several,
-/// `resolved` one dealt with (a grey line), `pending` still to deal with (the red card).
-nonisolated enum InterruptLook: Equatable, Sendable {
-    case hidden
-    case batch(InterruptBatch)
-    case resolved(InterruptResolution)
-    case pending
 }
 
 /// An item the hub inserted into an assistant conversation; drawn among the transcript's lines by `at`.
@@ -667,18 +658,6 @@ nonisolated struct FeedItem: Codable, Hashable, Identifiable, Sendable {
     /// An interrupted receipt's raw error (the API error that cut the turn off); older hubs put it in `summary`.
     var receiptError: String? { string("error") }
     var summary: String? { string("summary") }
-    /// How the chat draws an interrupted receipt, from what the hub worked out (#3834): nil from a hub before it.
-    var interruptLook: InterruptLook? {
-        guard kind == .receipt, turnInterrupted, let raw = string("resolution"),
-              let resolution = InterruptResolution(rawValue: raw) else { return nil }
-        if let group = string("group"), !group.isEmpty, group != id { return .hidden }
-        if case .object(let o)? = body, let b = o["batch"],
-           let data = try? JSONEncoder().encode(b), let batch = try? JSONDecoder().decode(InterruptBatch.self, from: data),
-           batch.tasks.count > 1 {
-            return .batch(batch)
-        }
-        return resolution == .pending ? .pending : .resolved(resolution)
-    }
     var pr: String? { string("pr") }
     var machine: String? { string("machine") }
     /// `routed`: what the user said straight to the task; `message`: the message itself.
@@ -1252,6 +1231,8 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
     /// there is filed under Done (`TodoTriageLogic`). Nil when never seen, and from older hubs.
     var seenAt: Date?
     var origin: String?
+    /// Legacy list rows can name an originating conversation independent of their direction or supervisor.
+    var linkedConversationID: String?
     /// `concern` for something the owner raised in the main conversation; nil for an ordinary to-do or an older hub.
     /// Kept as a string so a kind this build does not know remains an ordinary to-do (#3582).
     var kind: String?
@@ -1368,11 +1349,15 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
     /// Whether this row was read through the legacy `/api/v1/todos` routing world, where Project and Someday were not
     /// split by item domain. Unknown stays strict; every actual list/detail read stamps the advertised route.
     var usesLegacyTodoRoutes = false
+    /// Whether the target Manager explicitly advertised `tasks_write_routes_v1`; the strict `/tasks` plan boundary then
+    /// rejects `due_date` / `remind_at` even as null, so schedule fields stay read-only on a Core Task.
+    var usesStrictTaskPlan = false
 
     enum CodingKeys: String, CodingKey {
         case id, title, notes, origin, kind, agents, spaces, quiet, stage, supervision, priority, ask, delivery, lineage, manager, orphaned, project, check, after, wait
         case prerequisites
         case audience, brief
+        case linkedConversationID = "conversation_id"
         case decisionReview = "decision_review", decisionLater = "decision_later", itemType = "item_type", goalReview = "goal_review"
         case rolePipeline = "role_pipeline", directionID = "direction_id", effectiveDirectionID = "effective_direction_id"
         case corePhase = "phase", askPending = "ask_pending", coreIdle = "idle", coreNeeds = "needs"
@@ -1463,6 +1448,7 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt)
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
         origin = try c.decodeIfPresent(String.self, forKey: .origin)
+        linkedConversationID = c.decodeLossyIfPresent(String.self, forKey: .linkedConversationID)
         itemType = try c.decodeIfPresent(TodoBoardItemType.self, forKey: .itemType)
         audience = try c.decodeIfPresent(String.self, forKey: .audience)
         brief = try c.decodeIfPresent(BriefMarker.self, forKey: .brief)
@@ -1990,28 +1976,6 @@ nonisolated enum TaskAsk {
     }
 }
 
-/// What each of an agent's running subagents is for (docs/assistant/unified-entry.md): shown under its own progress,
-/// never instead of it.
-nonisolated func runningSubagents(_ lead: Session?) -> [String] {
-    (lead?.subagents ?? [])
-        .filter(\.running)
-        .map {
-            let desc = $0.description?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !desc.isEmpty { return desc }
-            let typ = $0.type?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !typ.isEmpty { return typ }
-            return String(localized: "Subtask")
-        }
-}
-
-/// A single summary line of running subagents for task cards: "Subagents running: A, B" (at most 3; "…, N in all" if more).
-nonisolated func subagentsSummaryLine(_ subagents: [String]) -> String? {
-    guard !subagents.isEmpty else { return nil }
-    let head = subagents.prefix(3).joined(separator: String(localized: "、", comment: "Separator between names in a list"))
-    if subagents.count > 3 { return String(localized: "Subagents running: \(head), \(subagents.count) in all", comment: "Running subagents: the first three names and how many in all") }
-    return String(localized: "Subagents running: \(head)")
-}
-
 // MARK: - Endpoints
 
 nonisolated struct AcceptVerificationItem: Encodable, Equatable, Sendable {
@@ -2085,7 +2049,7 @@ nonisolated extension APIClient {
         }
     }
 
-    private struct PlanResponse: Decodable { var plan: TaskPlan }
+    private struct PlanResponse: Decodable, Sendable { var plan: TaskPlan }
     /// The list's answer: the rows, each row's `view` beside it (keyed by the row's id, not in `TodoItem`: a change to a
     /// view alone changes no fact), and the list's `counts` (#10226; docs/protocol/protocol.md, the list's row).
     nonisolated private struct TodosResponse: Decodable, Sendable {
@@ -2175,9 +2139,8 @@ nonisolated extension APIClient {
         }
         if beforeClear { query["before_clear"] = "1" }
         if timelineMeta { query["timeline_meta"] = "1" }
-        let data = try await request("GET", "/api/v1/assistant/conversations/\(id)/feed", query: query,
-                                     extraHeaders: ["X-Persona-Features": Self.feedFullFeature])
-        return try JSON.decoder.decode(FeedResponse.self, from: data)
+        return try await getDecodedOffMain("/api/v1/assistant/conversations/\(id)/feed", query: query,
+                                           extraHeaders: ["X-Persona-Features": Self.feedFullFeature])
     }
 
     /// The list. A hub advertising Core Task reads (`tasks_contracts_v1`) is read by domain: Core `/api/v1/tasks`
@@ -2196,7 +2159,7 @@ nonisolated extension APIClient {
     /// header on every page; an older Hub that ignores the parameter falls back to the complete legacy `/api/v1/todos`
     /// ledger. Pages are followed through `next_cursor` so no active or closed row is left behind.
     func todos(etag: String?) async throws -> TodosPage {
-        guard taskContractsReadable else { return try await legacyTodos(etag: etag) }
+        guard taskReadCanonical else { return try await legacyTodos(etag: etag) }
         let legacyEtag = Self.legacyETag(from: etag)
         let core: CoreTaskListRead
         do {
@@ -2248,15 +2211,37 @@ nonisolated extension APIClient {
         case read(CoreTaskPages)
     }
 
-    /// Fetches the Core Task list with `include=owner_rows`, verifying the Hub's honoring header on every page and
-    /// following `next_cursor` to the last page with a bounded number of pages.
-    private func coreTaskList(etag: String?) async throws -> CoreTaskListRead {
+    var supportsConversationTasks: Bool {
+        let routes = taskRouteFeatures
+        let features = routes.targetUnknown ? helloTaskRouteFeatures : routes
+        return features.tasksContracts && features.tasksConversationFilter
+    }
+
+    /// A conversation read never calls the hub-wide list or personal items, even on a route miss.
+    func conversationTasks(_ conversation: String) async throws -> (rows: [TodoItem], core: Bool, views: [String: TodoSummary])? {
+        guard !conversation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        if supportsConversationTasks {
+            do {
+                if case .read(let pages) = try await coreTaskList(etag: nil, relatedConversation: conversation) {
+                    return (pages.tasks.map { $0.todo() }, true, [:])
+                }
+            } catch let error as APIError where error.status == 409 && error.fields["code"] == "task_conversation_filter_unavailable" {
+                // A Manager may have changed since the roster was read.
+            } catch let error where TaskRouteFallback.isUnavailable(error) {
+                // Only try the legacy route when it also advertises the filter.
+            }
+        }
+        guard helloTaskRouteFeatures.todoRelatedConversation else { return nil }
+        let page = try await legacyTodos(etag: nil, relatedConversation: conversation)
+        guard let rows = page.list else { return nil }
+        return (rows, false, page.views)
+    }
+
+    /// Preserve the scope and owner-row projection on every page, checking the honoring header each time.
+    private func coreTaskList(etag: String?, relatedConversation: String? = nil) async throws -> CoreTaskListRead {
         let parsedETag = Self.splitCoreETag(etag)
-        let includeKey = "include"
-        let includeValue = Self.taskIncludeOwnerRows
-        let limitKey = "limit"
-        let limitValue = "200"
-        let firstQuery = [includeKey: includeValue, limitKey: limitValue]
+        var firstQuery = ["include": Self.taskIncludeOwnerRows, "limit": relatedConversation == nil ? "200" : "50"]
+        firstQuery["related_conversation_id"] = relatedConversation
         let first = try await conditionalGet("/api/v1/tasks", query: firstQuery, etag: parsedETag.etag,
                                              headers: [Self.tasksRevisionHeader, Self.taskOwnerRowsHeader, Self.taskOwnerRowsAliasHeader])
         guard Self.ownerRowsHonored(first.headers) else { return .legacyFallback }
@@ -2264,7 +2249,7 @@ nonisolated extension APIClient {
         guard let data = first.data else {
             if let expected = parsedETag.revision, revision != expected {
                 // A multi-page list's later page changed while page one stayed tagged: read every page again.
-                return try await coreTaskList(etag: nil)
+                return try await coreTaskList(etag: nil, relatedConversation: relatedConversation)
             }
             let kept = parsedETag.revision == nil ? first.etag : Self.composeCoreETag(page: parsedETag.etag, revision: revision, multiPage: true)
             return .notModified(etag: kept, revision: revision)
@@ -2287,7 +2272,9 @@ nonisolated extension APIClient {
                                message: String(localized: "The task list couldn't be read completely. [Tasks]"),
                                fields: ["code": "task_list_incomplete"])
             case .next(let current):
-                let nextQuery = [includeKey: includeValue, limitKey: limitValue, "cursor": current]
+                try Task.checkCancellation()
+                var nextQuery = firstQuery
+                nextQuery["cursor"] = current
                 let next = try await conditionalGet("/api/v1/tasks", query: nextQuery, etag: nil,
                                                     headers: [Self.taskOwnerRowsHeader, Self.taskOwnerRowsAliasHeader])
                 guard Self.ownerRowsHonored(next.headers), let nextData = next.data else {
@@ -2335,8 +2322,10 @@ nonisolated extension APIClient {
 
     private func personalTodosForList() async throws -> (items: [TodoItem], due: TodoBoardDue?)? {
         let route = taskRouteFeatures.personalTodosRoute
-        if route == .disabled { return (items: [], due: nil) }
-        guard route == .module else { return nil }
+        if route == .disabled || route == .moduleOffRemembered { return (items: [], due: nil) }
+        // Unknown target (roster not arrived/missing): try the module list once; a proven missing route means an old
+        // Hub, whose complete legacy ledger is already read through the Core list's fallback.
+        guard route == .module || route == .unknown else { return nil }
         let targets: [(api: APIClient, stamp: String?)]
         if let managerID, !managerID.isEmpty {
             targets = [(self, managerID)]
@@ -2354,26 +2343,34 @@ nonisolated extension APIClient {
         var dues: [TodoBoardDue] = []
         for target in targets {
             // An explicit module-off returns an empty list; an interface failure propagates so the store keeps its old
-            // snapshot instead of clearing the user's personal to-dos.
-            let reply = try await target.api.getDecodedOffMain("/api/v1/modules/personal-todos/items",
-                                                               as: PersonalTodoListEnvelope.self)
-            if let due = reply.due { dues.append(due) }
-            for wire in reply.items ?? [] where wire.scheduleOnly != true {
-                items.append(wire.todo(manager: target.stamp))
+            // snapshot instead of clearing the user's personal to-dos. For an unknown target, a proven missing
+            // module route is an old Hub and its legacy ledger already came through the Core fallback.
+            do {
+                let reply = try await target.api.getDecodedOffMain("/api/v1/modules/personal-todos/items",
+                                                                   as: PersonalTodoListEnvelope.self)
+                if let due = reply.due { dues.append(due) }
+                for wire in reply.items ?? [] where wire.scheduleOnly != true {
+                    items.append(wire.todo(manager: target.stamp))
+                }
+            } catch let error where route == .unknown && TaskRouteFallback.isUnavailable(error) {
+                continue
             }
         }
         return (items, TodoBoardDue.merging(dues))
     }
 
-    private func legacyTodos(etag: String?) async throws -> TodosPage {
+    private func legacyTodos(etag: String?, relatedConversation: String? = nil) async throws -> TodosPage {
         // The merged multi-manager envelope has only one cursor. Never truncate that read.
-        let scoped = managerID?.isEmpty == false || managerTaskRouteFeatures.count == 1
+        let scoped = relatedConversation != nil || managerID?.isEmpty == false || managerTaskRouteFeatures.count == 1
+        // Before the roster arrives, read all open rows but do not walk an unscoped closed-history cursor.
+        let boundClosed = relatedConversation == nil && (scoped || managerTaskRouteFeatures.isEmpty)
+        let conversationQuery = relatedConversation.map { ["related_conversation_id": $0, "limit": "50", "fields": "list"] }
         let headers = [Self.todoRevisionHeader, Self.todoWriteSeqHeader]
         let answer: (data: Data?, etag: String?, headers: [String: String])
         do {
-            answer = try await conditionalGet("/api/v1/todos", query: scoped ? ["closed_limit": "50"] : [:],
+            answer = try await conditionalGet("/api/v1/todos", query: conversationQuery ?? (boundClosed ? ["closed_limit": "50"] : [:]),
                                               etag: etag, headers: headers)
-        } catch let error as APIError where scoped && error.status == 400 && error.fields["code"] == "invalid_todo_closed_limit" {
+        } catch let error as APIError where boundClosed && error.status == 400 && error.fields["code"] == "invalid_todo_closed_limit" {
             answer = try await conditionalGet("/api/v1/todos", query: [:], etag: etag, headers: headers)
         }
         let writeSeq = answer.headers[Self.todoWriteSeqHeader].flatMap { UInt64($0) }
@@ -2388,7 +2385,10 @@ nonisolated extension APIClient {
                                       fields: ["code": "task_list_incomplete"])
             guard let cursor = read.cursor, !cursor.isEmpty, seen.count < Self.coreTaskPageLimit - 1,
                   seen.insert(cursor).inserted else { throw incomplete }
-            let next = try await conditionalGet("/api/v1/todos", query: ["limit": "200", "cursor": cursor], etag: nil)
+            try Task.checkCancellation()
+            var query = conversationQuery ?? ["limit": "200"]
+            query["cursor"] = cursor
+            let next = try await conditionalGet("/api/v1/todos", query: query, etag: nil)
             guard let data = next.data else { throw incomplete }
             let page = try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(TodosResponse.self, from: data) }.value
             for row in page.todos where ids.insert(row.id).inserted {
@@ -2398,8 +2398,10 @@ nonisolated extension APIClient {
             read.cursor = page.cursor
             read.hasMore = page.hasMore
         }
+        // A partial startup window must not validate a later full ledger with a 304.
+        let complete = seen.isEmpty && !read.hasMore && read.cursor?.isEmpty != false
         return TodosPage(list: read.todos, views: read.views, counts: read.counts, due: read.due,
-                         etag: seen.isEmpty ? answer.etag : nil, revision: seen.isEmpty ? answer.headers[Self.todoRevisionHeader] : nil,
+                         etag: complete ? answer.etag : nil, revision: complete ? answer.headers[Self.todoRevisionHeader] : nil,
                          writeSeq: writeSeq ?? read.todoWriteSeq)
     }
 
@@ -2414,7 +2416,7 @@ nonisolated extension APIClient {
     /// The hub-wide to-do revision: Core `GET /api/v1/tasks/revision` (`X-Persona-Tasks-Revision`) when the hub
     /// advertises Task contracts, else the legacy `/api/v1/todos/revision`. Whether it is still `known` (a 304).
     func todoRevision(known: String) async throws -> TodoRevisionAnswer {
-        if taskContractsReadable {
+        if taskReadCanonical {
             do {
                 let answer = try await conditionalGet("/api/v1/tasks/revision", query: [:], etag: known,
                                                       header: Self.tasksRevisionHeader)
@@ -2452,29 +2454,33 @@ nonisolated extension APIClient {
     }
 
     /// Starts an open plan (or resumes deferred tasks); `edits` replace the fields the user changed (by index),
-    /// `remember` lets this kind start without asking next time. `scheduleGrant` (#8045) lets the scheduled task whose
-    /// run planned it start this kind by itself from now on: sent only when set, so a hub before it never sees the key.
-    /// When `permissions` is provided, posts to `/permission-start` with the reviewed snapshot.
-    func startPlan(_ id: String, edits: [PlanTask]? = nil, remember: Bool = false, scheduleGrant: Bool = false,
+    /// `remember` lets this kind start without asking next time. When `permissions` is provided, posts to
+    /// `/permission-start` with the reviewed snapshot.
+    func startPlan(_ id: String, edits: [PlanTask]? = nil, remember: Bool = false,
                    permissions: [TaskPermissionPreview]? = nil, startReadyOnly: Bool = false,
-                   confirmUnverified: [Int] = []) async throws -> TaskPlan {
+                   confirmUnverified: [Int] = [], skipIndices: [Int] = [],
+                   allowOverlapIndices: [Int] = []) async throws -> TaskPlan {
         struct Body: Encodable {
             var tasks: [PlanTask]?
             var remember: Bool
-            var scheduleGrant: Bool?
             var permissions: [TaskPermissionPreview]?
             var startReadyOnly: Bool?
+            var skipIndices: [Int]?
+            var allowOverlapIndices: [Int]?
             /// Rows the owner starts on their own confirmation although their permission is unverified (owner_confirmable).
             var confirmUnverified: [Int]?
             enum CodingKeys: String, CodingKey {
                 case tasks, remember, permissions
-                case scheduleGrant = "schedule_grant"
                 case startReadyOnly = "start_ready_only"
                 case confirmUnverified = "confirm_unverified"
+                case skipIndices = "skip_indices"
+                case allowOverlapIndices = "allow_overlap_indices"
             }
         }
-        let body = Body(tasks: edits, remember: remember, scheduleGrant: scheduleGrant ? true : nil,
+        let body = Body(tasks: edits, remember: remember,
                         permissions: permissions, startReadyOnly: startReadyOnly ? true : nil,
+                        skipIndices: skipIndices.isEmpty ? nil : skipIndices,
+                        allowOverlapIndices: allowOverlapIndices.isEmpty ? nil : allowOverlapIndices,
                         confirmUnverified: confirmUnverified.isEmpty ? nil : confirmUnverified)
         let operation = permissions != nil ? "permission-start" : "start"
         return try await post("/api/v1/task-plans/\(id)/\(operation)", body: body, as: PlanResponse.self).plan
@@ -2482,6 +2488,11 @@ nonisolated extension APIClient {
 
     func dismissPlan(_ id: String) async throws -> TaskPlan {
         try await post("/api/v1/task-plans/\(id)/dismiss", as: PlanResponse.self).plan
+    }
+
+    /// One existing plan, for a direct task link whose conversation feed is not open.
+    func plan(_ id: String) async throws -> TaskPlan {
+        try await getDecodedOffMain("/api/v1/task-plans/\(Self.encodedPath(id))", as: PlanResponse.self).plan
     }
 
     /// The Accept button of a `brief` item's to-do to verify (#2320; the to-do rows' one too, #2056): `askedAt` is the round's
@@ -2515,7 +2526,8 @@ nonisolated extension APIClient {
         // since #25875 closes it at once and says what still runs.
         let body = Body(askedAt: askedAt, option: option, response: response,
                         executionMode: executionMode, executionRevision: executionRevision)
-        let data = try await TaskRouteFallback.write(canonical: taskWriteRoutes) {
+        let data = try await TaskRouteFallback.write(canonical: taskWriteCanonical,
+                                                     allowPreHandlerReplay: taskRouteFeatures.targetUnknown) {
             try await request("POST", "/api/v1/tasks/\(Self.pathPart(id))/accept", body: body, timeout: Self.todoCloseConfirmWait)
         } legacy: {
             try await request("POST", "/api/v1/todos/\(Self.pathPart(id))/accept", body: body, timeout: Self.todoCloseConfirmWait)
@@ -2534,7 +2546,7 @@ nonisolated extension APIClient {
         func send(_ path: String) async throws -> AcceptVerificationsReply {
             try await client.post(path, body: body, timeout: Self.todoCloseConfirmWait, as: AcceptVerificationsReply.self)
         }
-        return try await TaskRouteFallback.twinWrite(canonical: client.taskWriteRoutes) {
+        return try await TaskRouteFallback.twinWrite(canonical: client.taskWriteCanonical) {
             try await send("/api/v1/tasks/accept-verifications")
         } legacy: {
             try await send("/api/v1/todos/accept-verifications")
@@ -2550,7 +2562,8 @@ nonisolated extension APIClient {
             enum CodingKeys: String, CodingKey { case reviewAt = "review_at" }
         }
         let body = Body(reviewAt: reviewAt)
-        return try await TaskRouteFallback.write(canonical: taskWriteRoutes) {
+        return try await TaskRouteFallback.write(canonical: taskWriteCanonical,
+                                                 allowPreHandlerReplay: taskRouteFeatures.targetUnknown) {
             try await post("/api/v1/tasks/\(Self.pathPart(id))/decision-dismiss", body: body, as: DecisionReview.self)
         } legacy: {
             try await post("/api/v1/todos/\(Self.pathPart(id))/decision-dismiss", body: body, as: DecisionReview.self)
@@ -2565,7 +2578,8 @@ nonisolated extension APIClient {
             enum CodingKeys: String, CodingKey { case reviewAt = "review_at", dismissalID = "dismissal_id" }
         }
         let body = Body(reviewAt: reviewAt, dismissalID: receipt)
-        _ = try await TaskRouteFallback.write(canonical: taskWriteRoutes) {
+        _ = try await TaskRouteFallback.write(canonical: taskWriteCanonical,
+                                              allowPreHandlerReplay: taskRouteFeatures.targetUnknown) {
             try await post("/api/v1/tasks/\(Self.pathPart(id))/decision-undo-dismiss", body: body)
         } legacy: {
             try await post("/api/v1/todos/\(Self.pathPart(id))/decision-undo-dismiss", body: body)
@@ -2586,7 +2600,8 @@ nonisolated extension APIClient {
             // would turn a nil body into `{}`, so this branch goes through `request` directly.
             return try JSON.decoder.decode(Response.self, from: await request("POST", path)).todo
         }
-        return try await TaskRouteFallback.write(canonical: taskWriteRoutes) {
+        return try await TaskRouteFallback.write(canonical: taskWriteCanonical,
+                                                 allowPreHandlerReplay: taskRouteFeatures.targetUnknown) {
             try await send("/api/v1/tasks/\(Self.pathPart(id))/retry")
         } legacy: {
             try await send("/api/v1/todos/\(Self.pathPart(id))/retry")
@@ -2598,7 +2613,8 @@ nonisolated extension APIClient {
         struct Body: Encodable { var choice: String }
         struct Response: Decodable { var todo: TodoItem? }
         let body = Body(choice: choice)
-        return try await TaskRouteFallback.write(canonical: taskWriteRoutes) {
+        return try await TaskRouteFallback.write(canonical: taskWriteCanonical,
+                                                 allowPreHandlerReplay: taskRouteFeatures.targetUnknown) {
             try await post("/api/v1/tasks/\(Self.pathPart(id))/start/answer", body: body, as: Response.self).todo
         } legacy: {
             try await post("/api/v1/todos/\(Self.pathPart(id))/start/answer", body: body, as: Response.self).todo
@@ -2607,7 +2623,7 @@ nonisolated extension APIClient {
 
     func todoHandoffRecords(_ todoID: String) async throws -> [TodoContextHandoff] {
         struct Reply: Decodable, Sendable { var handoffs: [TodoContextHandoff]? }
-        return try await TaskRouteFallback.read(canonical: taskWriteRoutes) {
+        return try await TaskRouteFallback.read(canonical: taskReadCanonical) {
             try await getDecodedOffMain("/api/v1/tasks/\(Self.pathPart(todoID))/handoffs", as: Reply.self).handoffs ?? []
         } legacy: {
             try await getDecodedOffMain("/api/v1/todos/\(Self.pathPart(todoID))/handoffs", as: Reply.self).handoffs ?? []
@@ -2622,7 +2638,8 @@ nonisolated extension APIClient {
             }.value
         }
         do {
-            let data = try await TaskRouteFallback.write(canonical: taskWriteRoutes) {
+            let data = try await TaskRouteFallback.write(canonical: taskWriteCanonical,
+                                                         allowPreHandlerReplay: taskRouteFeatures.targetUnknown) {
                 try await request("POST", "/api/v1/tasks/\(Self.pathPart(todoID))/handoffs", body: body, timeout: 90)
             } legacy: {
                 try await request("POST", "/api/v1/todos/\(Self.pathPart(todoID))/handoff", body: body, timeout: 90)

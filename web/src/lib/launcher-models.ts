@@ -14,7 +14,7 @@ import type { ModelBinding } from "./model-config";
 import type { PanelPrice } from "./model-panel";
 import { CODEX_EFFORT_IDS, EFFORT_IDS } from "./session-actions";
 import { launcherTitle, type Named } from "./provider-titles";
-import type { DriverDescriptorWire, Launcher, Session } from "./types";
+import type { DriverDescriptorWire, Launcher, LauncherQuotaRoute, Session } from "./types";
 import { defaultModel, LAUNCHER_DEFAULT_MODEL_ID, listedModel, modelName, readModelCatalog } from "./launcher-model-reads";
 
 export { defaultModel, effortOfModel, effortVariantBase, forgetCustomModel, LAUNCHER_DEFAULT_MODEL_ID, launcherModels, listedModel, machineLaunchers, modelName, withoutCustom, withoutEffortQualifier } from "./launcher-model-reads";
@@ -198,6 +198,7 @@ export interface UnavailableLauncher {
   reason: string;
   /** Known subscription reset for an unavailable launcher; older hubs omit it. */
   resets_at?: string;
+  quota_route?: LauncherQuotaRoute;
 }
 
 /** A picker's first entry: "Default: <provider> · <model>" from the hub's default, `fallback` naming the launcher when the hub
@@ -210,9 +211,9 @@ export function defaultLabel(d: LauncherDefault | null | undefined, fallback = "
 
 /** "Model configuration"'s list for a launcher provider (`launcher.<name>`, GET /model-config/providers/{id}/models, #943): asked on a
  *  machine that has the launcher, which `machine` names. null: an older hub or a provider without a list (no picker). */
-export function providerModels(provider: string, opts: { manager?: string; refresh?: boolean; machine?: string; signal?: AbortSignal } = {}): Promise<(LauncherModels & { machine?: string }) | null> {
+export function providerModels(provider: string, opts: { manager?: string; refresh?: boolean; machine?: string; purpose?: "agent.new"; signal?: AbortSignal } = {}): Promise<(LauncherModels & { machine?: string }) | null> {
   // machine: the purpose's own (a task, Lark /agent run there), so the list is that machine's launcher.
-  return readModelCatalog(`/model-config/providers/${enc(provider)}/models`, [["refresh", opts.refresh ? "1" : ""], ["machine", opts.machine]], opts);
+  return readModelCatalog(`/model-config/providers/${enc(provider)}/models`, [["refresh", opts.refresh ? "1" : ""], ["machine", opts.machine], ["purpose", opts.purpose]], opts);
 }
 
 /** What is typed in the search, as an id to use when no model has exactly that id (or that alias) and the hub would take

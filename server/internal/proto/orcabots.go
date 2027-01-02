@@ -16,18 +16,33 @@ import (
 // its node lists it under.
 type OrcaRef string
 
+// OrcaHomeWithheld is the HomeSessionID of a bot that has a Home Chat open in a blocked Agent folder: it has one, and not
+// which. A manager that has named the chat itself is told that it is that one (OrcaBotRosterRequest).
+const OrcaHomeWithheld OrcaRef = "withheld"
+
+// OrcaBotRosterRequest is what agentbot.roster takes. Bound are the Orca sessions that endpoints in manager.json bind on the
+// computer, an empty list for none. An older manager leaves it out.
+type OrcaBotRosterRequest struct {
+	Bound []OrcaRef `json:"bound"`
+}
+
 // OrcaBotRoster is what agentbot.roster answers: the bots of the computer's Orca. Running is false when Orca is not
-// running there (no bots then, and nothing failed).
+// running there (no bots then, and nothing failed). Chats says that the node answers agentbot.chats, agentbot.chat.open
+// and agentbot.chat.start now: it lists Orca's chats as sessions, so there is somewhere to go to. Bound says that the node
+// went by the request's: a Home Chat it withholds is none of those. An older node leaves both out.
 type OrcaBotRoster struct {
 	Running bool      `json:"running"`
 	Bots    []OrcaBot `json:"bots"`
+	Chats   bool      `json:"chats,omitempty"`
+	Bound   bool      `json:"bound,omitempty"`
 }
 
 // OrcaBot is one bot. BotID is Orca's id for it, the same for the bot's whole life (a new Home Chat keeps it).
 // HomeSessionID is the Orca session of its open Home Chat, empty while it has none; every read and send of the bot
 // resolves it again, so a bot that started a new Home Chat is followed there (bots.chats). Folder is the bot's home
 // folder on the computer (where its Home Chat runs), empty while that chat is not listed. NeedsYou and Open count its
-// items waiting on the owner and still open. An older node leaves out what follows Open.
+// items waiting on the owner and still open. An older node leaves out what follows Open. A bot whose home folder is a
+// blocked Agent folder is told without what its chats say and which sessions they are (agents.WithoutBlockedChats).
 type OrcaBot struct {
 	BotID         OrcaRef `json:"bot_id"`
 	Name          string  `json:"name"`
@@ -52,6 +67,89 @@ type OrcaBot struct {
 	// Orca has them: cut short, with their Markdown.
 	LastSaid string `json:"last_said,omitempty"`
 	Ask      string `json:"ask,omitempty"`
+	// Waiting is what waits on the owner and in which chat, newest activity first, at most OrcaBotWaitingMax: its items
+	// that need them, and its chats that stand on an approval or an answer.
+	Waiting []OrcaBotWaiting `json:"waiting,omitempty"`
+	// Blocked: a rule of the computer's blocks Folder, so the bot is handled in Orca alone (CodeBotBlocked).
+	Blocked bool `json:"blocked,omitempty"`
+}
+
+// OrcaWaitingChat starts the ID of an OrcaBotWaiting that is a chat standing on a request; the rest is the chat.
+const OrcaWaitingChat = "chat/"
+
+// OrcaBotWaitingMax bounds OrcaBot.Waiting. NeedsYou counts the items it leaves out too.
+const OrcaBotWaitingMax = 20
+
+// OrcaBotWaiting is one thing that waits on a bot's owner. ID tells it from the others, the same while it waits.
+// SessionID is the Persona session whose chat has its card: the chat it was raised in, also while that one is closed, or
+// the bot's open Home Chat when no list has it; empty when that has none either. ChatTitle is what the chat it was raised
+// in is called and Ask the question, cut short, with its Markdown; both are empty when there is none. Closed: the
+// session is of a chat Orca has closed. OnlyInOrca: only Orca's own apps take the answer, also once its card was handed
+// back or ran out, which is not put up again.
+type OrcaBotWaiting struct {
+	ID           OrcaRef           `json:"id"`
+	SessionID    wireids.SessionID `json:"session_id,omitempty"`
+	ChatTitle    string            `json:"chat_title,omitempty"`
+	Ask          string            `json:"ask,omitempty"`
+	Closed       bool              `json:"closed,omitempty"`
+	OnlyInOrca   bool              `json:"only_in_orca,omitempty"`
+	LastActiveMs int64             `json:"last_active_ms,omitempty"`
+	// RaisedIn is the Persona session of the chat it was raised in, whose title ChatTitle is, and RaisedFolder where that chat
+	// runs. Each is left out while the computer does not know it, and both by an older node (Origin).
+	RaisedIn     wireids.SessionID `json:"raised_in,omitempty"`
+	RaisedFolder string            `json:"raised_folder,omitempty"`
+}
+
+// Origin is the chat w was raised in, by its Persona session and its folder, each "" while not known. home is the session of
+// the bot's open Home Chat: a card goes there when no list has the chat it is from, so an older node's word that it is there
+// does not say where it is from.
+func (w OrcaBotWaiting) Origin(home wireids.SessionID) (session wireids.SessionID, folder string) {
+	if w.RaisedIn != "" || w.RaisedFolder != "" || w.SessionID == home {
+		return w.RaisedIn, w.RaisedFolder
+	}
+	return w.SessionID, ""
+}
+
+// OrcaBotChats is what agentbot.chats answers: all of one bot's chats, its open Home Chat first, then by their last
+// activity. CanCreate says that this Orca starts a new chat of a bot (agentbot.chat.start).
+type OrcaBotChats struct {
+	BotID     OrcaRef       `json:"bot_id"`
+	CanCreate bool          `json:"can_create,omitempty"`
+	Chats     []OrcaBotChat `json:"chats"`
+}
+
+// OrcaBotChat is one chat of a bot. SessionID is the Persona session the computer lists it under, empty while no list
+// has it. Home marks the bot's open Home Chat, Automatic a run the bot started by itself (Orca lists those apart, so
+// ChatID is then its Persona session's), Closed one Orca has closed. CanOpen: agentbot.chat.open lists it. Empty:
+// nobody has written in it yet.
+type OrcaBotChat struct {
+	ChatID       OrcaRef           `json:"chat_id"`
+	SessionID    wireids.SessionID `json:"session_id,omitempty"`
+	Title        string            `json:"title,omitempty"`
+	Home         bool              `json:"home,omitempty"`
+	Automatic    bool              `json:"automatic,omitempty"`
+	Closed       bool              `json:"closed,omitempty"`
+	CanOpen      bool              `json:"can_open,omitempty"`
+	Empty        bool              `json:"empty,omitempty"`
+	LastActiveMs int64             `json:"last_active_ms,omitempty"`
+}
+
+// OrcaBotChatRequest is what agentbot.chats (BotID; OperationID too when it is read for a start, which has to tell the
+// chats there are from the one it makes), agentbot.chat.open (ChatID) and agentbot.chat.start take. A
+// start is one operation (OperationID) however often it is asked for: Orca keeps no such id for a bot's owner, so Retry
+// says that an earlier ask may have reached it, and Known are the chats the bot had before the first one.
+type OrcaBotChatRequest struct {
+	BotID       OrcaRef    `json:"bot_id"`
+	ChatID      OrcaRef    `json:"chat_id,omitempty"`
+	OperationID ClientOpID `json:"operation_id,omitempty"`
+	Known       []OrcaRef  `json:"known,omitempty"`
+	Retry       bool       `json:"retry,omitempty"`
+}
+
+// OrcaBotChatOpened is the chat an open or a start has led to, and the Persona session it is listed under.
+type OrcaBotChatOpened struct {
+	ChatID    OrcaRef           `json:"chat_id"`
+	SessionID wireids.SessionID `json:"session_id"`
 }
 
 // EventOrcaBotsChanged (node → manager, no params) says that what the computer's agentbot.roster answers changed, so
@@ -109,8 +207,12 @@ const (
 
 // SessionBot is the `bot` of a personal Agent's row whose source is an Orca bot (docs/protocol/protocol.md "Personal
 // Agent source status"), in that API's camelCase. SessionID is the Persona session of its open Home Chat on MachineID,
-// which a client opens as any Agent's; left out while no list has it. Purpose and Ask are one plain line each.
+// which a client opens as any Agent's; left out while no list has it. Purpose and Ask are one plain line each. BotID is
+// the id its chats' sessions on MachineID carry (Session.bot.id). ChatsAvailable: the bot's chats can be read (`GET
+// …/chats`). Waiting is what waits on the owner and where, newest activity first. Blocked: a rule of its computer's blocks
+// its folder, so it is handled in Orca alone (CodeBotBlocked).
 type SessionBot struct {
+	BotID       OrcaRef           `json:"botId,omitempty"`
 	MachineID   wireids.MachineID `json:"machineId"`
 	MachineName string            `json:"machineName,omitempty"`
 	SessionID   wireids.SessionID `json:"sessionId,omitempty"`
@@ -121,6 +223,63 @@ type SessionBot struct {
 	NeedsYou    int               `json:"needsYou"`
 	OpenItems   int               `json:"openItems"`
 	Ask         string            `json:"ask,omitempty"`
+
+	ChatsAvailable bool                `json:"chatsAvailable,omitempty"`
+	Waiting        []SessionBotWaiting `json:"waiting,omitempty"`
+	Blocked        bool                `json:"blocked,omitempty"`
+}
+
+// SessionBotWaiting is one thing that waits on a bot's owner, as a client gets it (OrcaBotWaiting): a client opens
+// SessionID on the bot's computer to see its card. Ask is one plain line. TerminalOnly: answered in Orca, not here.
+type SessionBotWaiting struct {
+	ID           OrcaRef           `json:"id"`
+	SessionID    wireids.SessionID `json:"sessionId,omitempty"`
+	ChatTitle    string            `json:"chatTitle,omitempty"`
+	Ask          string            `json:"ask,omitempty"`
+	Closed       bool              `json:"closed,omitempty"`
+	TerminalOnly bool              `json:"terminalOnly,omitempty"`
+}
+
+// SessionBotChatsMax bounds SessionBotChats.Chats.
+const SessionBotChatsMax = 200
+
+// SessionBotChats answers `GET /api/v1/agents/sessions/{id}/chats`: the first SessionBotChatsMax chats of the bot BotID on
+// MachineID (OrcaBotChats). CanCreate: whoever asked may start a new one there.
+type SessionBotChats struct {
+	MachineID wireids.MachineID `json:"machineId"`
+	BotID     OrcaRef           `json:"botId"`
+	CanCreate bool              `json:"canCreate"`
+	Chats     []SessionBotChat  `json:"chats"`
+}
+
+// SessionBotChat is one chat of SessionBotChats (OrcaBotChat).
+type SessionBotChat struct {
+	ChatID       OrcaRef           `json:"chatId"`
+	SessionID    wireids.SessionID `json:"sessionId,omitempty"`
+	Title        string            `json:"title,omitempty"`
+	Home         bool              `json:"home,omitempty"`
+	Automatic    bool              `json:"automatic,omitempty"`
+	Closed       bool              `json:"closed,omitempty"`
+	CanOpen      bool              `json:"canOpen,omitempty"`
+	LastActiveMs int64             `json:"lastActiveMs,omitempty"`
+}
+
+// SessionBotChatRequest is the body of `POST …/chats` (ClientID: a UUID, one per new chat the user asked for) and of
+// `POST …/chats/open` (ChatID). MachineID and BotID name the bot the client shows: a row that is another bot's by now
+// refuses it.
+type SessionBotChatRequest struct {
+	MachineID wireids.MachineID `json:"machineId"`
+	BotID     OrcaRef           `json:"botId"`
+	ClientID  ClientOpID        `json:"clientId,omitempty"`
+	ChatID    OrcaRef           `json:"chatId,omitempty"`
+}
+
+// SessionBotChatReceipt answers both: the chat, and the session a client opens on MachineID.
+type SessionBotChatReceipt struct {
+	MachineID wireids.MachineID `json:"machineId"`
+	BotID     OrcaRef           `json:"botId"`
+	ChatID    OrcaRef           `json:"chatId"`
+	SessionID wireids.SessionID `json:"sessionId"`
 }
 
 // OrcaBotItems is what agentbot.items answers: one bot's open items, newest activity first. Open counts all of them,

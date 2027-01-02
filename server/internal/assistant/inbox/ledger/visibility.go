@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -18,9 +19,9 @@ func (b *Book) visibilityExcludedLocked(it *record.InboxItem, cfg *assistantwire
 	return it.IsVisibilityExcluded(cfg)
 }
 
-// VisibilityWithMembersExcludedLocked also treats a survivor as excluded when any hidden merged member is excluded.
+// visibilityWithMembersExcludedLocked also treats a survivor as excluded when any hidden merged member is excluded.
 // The caller holds mu; the visited set breaks malformed merge cycles safely.
-func (b *Book) VisibilityWithMembersExcludedLocked(it *record.InboxItem, cfg *assistantwire.InboxVisibilityConfig) bool {
+func (b *Book) visibilityWithMembersExcludedLocked(it *record.InboxItem, cfg *assistantwire.InboxVisibilityConfig) bool {
 	return inboxcontext.ExcludedWithMembers(it, nil, cfg,
 		func(cur *record.InboxItem) *record.InboxItem {
 			if stored := b.items[cur.ID]; stored != nil {
@@ -48,7 +49,7 @@ func (b *Book) visibilityAllowedLocked(it *record.InboxItem, cfg *assistantwire.
 	if it.VisibilityExcluded || (providerAllowed != nil && !providerAllowed[it.Source]) {
 		return false
 	}
-	return !b.VisibilityWithMembersExcludedLocked(it, cfg)
+	return !b.visibilityWithMembersExcludedLocked(it, cfg)
 }
 
 // visibilityWithMembersAllowedLocked additionally requires every merged member to be allowed. The caller holds mu.
@@ -99,9 +100,9 @@ func (b *Book) extRuleAllowsLocked(it *record.InboxItem) bool {
 	})
 }
 
-// RuleVisibleLocked reports whether a rule of source/tag/value is visible under cfg and the extension allow set.
+// ruleVisibleLocked reports whether a rule of source/tag/value is visible under cfg and the extension allow set.
 // The caller holds mu.
-func (b *Book) RuleVisibleLocked(source, tag, value string, cfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) bool {
+func (b *Book) ruleVisibleLocked(source, tag, value string, cfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) bool {
 	return inboxcontext.ExtensionRuleVisible(source, tag, value, cfg, allowed, b.visibleGroupChatsLocked(cfg))
 }
 
@@ -151,4 +152,45 @@ func (b *Book) GateItemVisible(ctx context.Context, id string, cfg *assistantwir
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.visibilityAllowedLocked(&c, cfg, providerAllowed), nil
+}
+
+// AnyRelated looks at the item id and those pick accepts (nil: none), and at every item merged with one of them or
+// showing its content, whichever way they point, so that no hidden member or survivor masks another. It says whether cfg
+// leaves one of them out, or stops accepts one. Both only read.
+func (b *Book) AnyRelated(id string, pick func(*record.InboxItem) bool, cfg *assistantwire.InboxVisibilityConfig, stops func(*record.InboxItem) bool) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	visited := map[string]bool{}
+	walk := func(seed *record.InboxItem) bool {
+		return inboxreconcile.WalkInboxMergeComponent(seed, nil, visited,
+			func(it *record.InboxItem) string { return it.ID },
+			func(it *record.InboxItem) (bool, []string) {
+				if b.visibilityWithMembersExcludedLocked(it, cfg) || stops(it) {
+					return true, nil
+				}
+				near := make([]string, 0, 1+len(it.MergedFrom)+len(it.VisibilityContentRefs))
+				if it.MergedInto != "" {
+					near = append(near, it.MergedInto)
+				}
+				for _, ref := range it.MergedFrom {
+					near = append(near, ref.ID)
+				}
+				for _, ref := range it.VisibilityContentRefs {
+					near = append(near, ref.ID)
+				}
+				return false, near
+			},
+			func(id string) *record.InboxItem { return b.items[id] })
+	}
+	if walk(b.items[id]) {
+		return true
+	}
+	if pick != nil {
+		for _, it := range b.items {
+			if pick(it) && walk(it) {
+				return true
+			}
+		}
+	}
+	return false
 }

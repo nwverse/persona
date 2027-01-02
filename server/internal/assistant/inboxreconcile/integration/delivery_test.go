@@ -14,8 +14,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -602,7 +605,7 @@ func seedInboxItemJSON(t *testing.T, st *failingReconcileStore, item map[string]
 	st.mu.Unlock()
 }
 
-func readStoredInboxItem(t *testing.T, st *failingReconcileStore, id string) assistant.InboxItem {
+func readStoredInboxItem(t *testing.T, st *failingReconcileStore, id string) record.InboxItem {
 	t.Helper()
 	st.mu.RLock()
 	raw := append([]byte(nil), st.items[id]...)
@@ -610,7 +613,7 @@ func readStoredInboxItem(t *testing.T, st *failingReconcileStore, id string) ass
 	if len(raw) == 0 {
 		t.Fatalf("missing stored item %q", id)
 	}
-	var out assistant.InboxItem
+	var out record.InboxItem
 	if err := json.Unmarshal(raw, &out); err != nil {
 		t.Fatalf("decode stored item %q: %v", id, err)
 	}
@@ -715,21 +718,21 @@ func TestServiceDeliverNotesDetachesDeadAndReadOnlySessionsAndStartsReplacement(
 				"title":      "Client",
 				"last":       "100",
 				"triaged_at": "100",
-				"tier":       assistant.TierAction,
+				"tier":       record.TierAction,
 				"summary":    "Needs status update",
 				"context":    "Client: any update?",
 				"recap":      "Already checked staging build",
 				"started_at": now.Add(-30 * time.Second),
 				"updated_at": now.Add(-30 * time.Second),
 				"handling": map[string]any{
-					"owner":      assistant.HandlingOwner,
-					"state":      assistant.HandlingLooking,
+					"owner":      record.HandlingOwner,
+					"state":      record.HandlingLooking,
 					"machine_id": "server",
 					"session_id": "s-dead",
 					"since":      now.Add(-30 * time.Second),
 				},
 				"agent": map[string]any{
-					"state":      assistant.AgentRunning,
+					"state":      record.AgentRunning,
 					"machine_id": "server",
 					"session_id": "s-dead",
 					"of":         "100",
@@ -743,7 +746,7 @@ func TestServiceDeliverNotesDetachesDeadAndReadOnlySessionsAndStartsReplacement(
 			_ = st.PutSetting(ctx, "assistant.origins", map[string]any{
 				"s-dead": map[string]any{
 					"machine_id": "server",
-					"origin":     assistant.OriginInbox,
+					"origin":     conversationhistory.OriginInbox,
 					"ref":        itemID,
 					"by":         "start",
 					"at":         now.Add(-5 * time.Minute),
@@ -774,7 +777,7 @@ func TestServiceDeliverNotesDetachesDeadAndReadOnlySessionsAndStartsReplacement(
 			})
 
 			it := readStoredInboxItem(t, st, itemID)
-			if it.Handling == nil || it.Handling.State != assistant.HandlingLooking {
+			if it.Handling == nil || it.Handling.State != record.HandlingLooking {
 				t.Fatalf("handling = %+v, want HandlingLooking (not failed/no_draft)", it.Handling)
 			}
 			hub.mu.Lock()
@@ -816,20 +819,20 @@ func TestServiceDeliverPendingBackoffStopsTightRetryLoopAndResetsOnExplicitRetry
 		"title":      "Partner",
 		"last":       "200",
 		"triaged_at": "200",
-		"tier":       assistant.TierAction,
+		"tier":       record.TierAction,
 		"summary":    "Confirm schedule",
 		"context":    "Partner: does 3pm work?",
 		"started_at": now.Add(-2 * time.Minute),
 		"updated_at": now.Add(-2 * time.Minute),
 		"handling": map[string]any{
-			"owner":      assistant.HandlingOwner,
-			"state":      assistant.HandlingLooking,
+			"owner":      record.HandlingOwner,
+			"state":      record.HandlingLooking,
 			"machine_id": "server",
 			"session_id": "s-live",
 			"since":      now.Add(-2 * time.Minute),
 		},
 		"agent": map[string]any{
-			"state":      assistant.AgentRunning,
+			"state":      record.AgentRunning,
 			"machine_id": "server",
 			"session_id": "s-live",
 			"of":         "200",
@@ -880,7 +883,7 @@ func TestServiceDeliverPendingBackoffStopsTightRetryLoopAndResetsOnExplicitRetry
 		t.Fatalf("transient failure should not detach and start a replacement session, got %d starts", starts)
 	}
 	it := readStoredInboxItem(t, st, itemID)
-	if it.Handling == nil || it.Handling.State != assistant.HandlingLooking {
+	if it.Handling == nil || it.Handling.State != record.HandlingLooking {
 		t.Fatalf("backed-off pending wake was falsely settled: handling = %+v", it.Handling)
 	}
 	if it.Agent == nil || it.Agent.SessionID != "s-live" || slices.Contains(it.Agent.Lost, "s-live") {
@@ -898,20 +901,20 @@ func TestServiceDeliverPendingBackoffStopsTightRetryLoopAndResetsOnExplicitRetry
 		"title":      "Partner Retry",
 		"last":       "201",
 		"triaged_at": "201",
-		"tier":       assistant.TierAction,
+		"tier":       record.TierAction,
 		"summary":    "Confirm retry",
 		"context":    "Partner Retry: still waiting",
 		"started_at": now.Add(-20 * time.Minute),
 		"updated_at": now.Add(-20 * time.Minute),
 		"handling": map[string]any{
-			"owner":      assistant.HandlingOwner,
-			"state":      assistant.HandlingLooking,
+			"owner":      record.HandlingOwner,
+			"state":      record.HandlingLooking,
 			"machine_id": "server",
 			"session_id": "s-live",
 			"since":      now.Add(-20 * time.Minute),
 		},
 		"agent": map[string]any{
-			"state":      assistant.AgentRunning,
+			"state":      record.AgentRunning,
 			"machine_id": "server",
 			"session_id": "s-live",
 			"of":         "201",
@@ -942,7 +945,7 @@ func TestServiceDeliverPendingBackoffStopsTightRetryLoopAndResetsOnExplicitRetry
 		// handPass fetches config at pass start, deliverNotes fetches fresh config, startInboxAgents fetches fresh config.
 		passDone := hub.configCalls >= configsBeforePass2+3
 		hub.mu.Unlock()
-		return row.Handling != nil && row.Handling.State == assistant.HandlingFailed && sent && passDone
+		return row.Handling != nil && row.Handling.State == record.HandlingFailed && sent && passDone
 	})
 	hub.mu.Lock()
 	hub.sendErr = nil
@@ -981,18 +984,18 @@ func TestServiceConversationsByEventSkipsDeletedOrigin(t *testing.T) {
 		"title":      "Reviewer",
 		"last":       "300",
 		"triaged_at": "300",
-		"tier":       assistant.TierAction,
+		"tier":       record.TierAction,
 		"summary":    "Review PR",
 		"context":    "Reviewer: please check comments",
 		"started_at": now.Add(-30 * time.Second),
 		"updated_at": now.Add(-30 * time.Second),
 		"handling": map[string]any{
-			"owner": assistant.HandlingOwner,
-			"state": assistant.HandlingLooking,
+			"owner": record.HandlingOwner,
+			"state": record.HandlingLooking,
 			"since": now.Add(-30 * time.Second),
 		},
 		"agent": map[string]any{
-			"state": assistant.AgentQueued,
+			"state": record.AgentQueued,
 			"of":    "300",
 			"wake":  true,
 		},
@@ -1000,7 +1003,7 @@ func TestServiceConversationsByEventSkipsDeletedOrigin(t *testing.T) {
 	_ = st.PutSetting(ctx, "assistant.origins", map[string]any{
 		"s-deleted-origin": map[string]any{
 			"machine_id": "server",
-			"origin":     assistant.OriginInbox,
+			"origin":     conversationhistory.OriginInbox,
 			"ref":        itemID,
 			"by":         "start",
 			"at":         now.Add(-2 * time.Minute),
@@ -1061,21 +1064,21 @@ func TestServiceSweepInboxAgentsDeadSessionDetachesInsteadOfNoDraft(t *testing.T
 			"title":      "User A",
 			"last":       "400",
 			"triaged_at": "400",
-			"tier":       assistant.TierAction,
+			"tier":       record.TierAction,
 			"summary":    "Follow up",
 			"context":    "User A: status?",
 			"recap":      "Prior work summary",
 			"started_at": now.Add(-3 * time.Minute),
 			"updated_at": now.Add(-3 * time.Minute),
 			"handling": map[string]any{
-				"owner":      assistant.HandlingOwner,
-				"state":      assistant.HandlingLooking,
+				"owner":      record.HandlingOwner,
+				"state":      record.HandlingLooking,
 				"machine_id": "server",
 				"session_id": "s-sweep-del",
 				"since":      now.Add(-3 * time.Minute),
 			},
 			"agent": map[string]any{
-				"state":      assistant.AgentRunning,
+				"state":      record.AgentRunning,
 				"machine_id": "server",
 				"session_id": "s-sweep-del",
 				"of":         "400",
@@ -1106,7 +1109,7 @@ func TestServiceSweepInboxAgentsDeadSessionDetachesInsteadOfNoDraft(t *testing.T
 		})
 
 		it := readStoredInboxItem(t, st, itemID)
-		if it.Handling == nil || it.Handling.State != assistant.HandlingLooking {
+		if it.Handling == nil || it.Handling.State != record.HandlingLooking {
 			t.Fatalf("sweep marked deleted session failed/no_draft instead of recovering: handling = %+v", it.Handling)
 		}
 	})
@@ -1131,20 +1134,20 @@ func TestServiceSweepInboxAgentsDeadSessionDetachesInsteadOfNoDraft(t *testing.T
 			"title":      "User B",
 			"last":       "401",
 			"triaged_at": "401",
-			"tier":       assistant.TierAction,
+			"tier":       record.TierAction,
 			"summary":    "Follow up",
 			"context":    "User B: status?",
 			"started_at": now.Add(-3 * time.Minute),
 			"updated_at": now.Add(-3 * time.Minute),
 			"handling": map[string]any{
-				"owner":      assistant.HandlingOwner,
-				"state":      assistant.HandlingLooking,
+				"owner":      record.HandlingOwner,
+				"state":      record.HandlingLooking,
 				"machine_id": "server",
 				"session_id": "s-sweep-ro",
 				"since":      now.Add(-3 * time.Minute),
 			},
 			"agent": map[string]any{
-				"state":      assistant.AgentRunning,
+				"state":      record.AgentRunning,
 				"machine_id": "server",
 				"session_id": "s-sweep-ro",
 				"of":         "401",
@@ -1173,7 +1176,7 @@ func TestServiceSweepInboxAgentsDeadSessionDetachesInsteadOfNoDraft(t *testing.T
 		})
 
 		it := readStoredInboxItem(t, st, itemID)
-		if it.Handling == nil || it.Handling.State != assistant.HandlingLooking {
+		if it.Handling == nil || it.Handling.State != record.HandlingLooking {
 			t.Fatalf("sweep marked read-only session failed/no_draft instead of recovering: handling = %+v", it.Handling)
 		}
 	})
@@ -1197,20 +1200,20 @@ func TestServiceSweepInboxAgentsDeadSessionDetachesInsteadOfNoDraft(t *testing.T
 			"title":      "User C",
 			"last":       "402",
 			"triaged_at": "402",
-			"tier":       assistant.TierAction,
+			"tier":       record.TierAction,
 			"summary":    "Follow up",
 			"context":    "User C: status?",
 			"started_at": now.Add(-3 * time.Minute),
 			"updated_at": now.Add(-3 * time.Minute),
 			"handling": map[string]any{
-				"owner":      assistant.HandlingOwner,
-				"state":      assistant.HandlingLooking,
+				"owner":      record.HandlingOwner,
+				"state":      record.HandlingLooking,
 				"machine_id": "server",
 				"session_id": "s-sweep-idle",
 				"since":      now.Add(-3 * time.Minute),
 			},
 			"agent": map[string]any{
-				"state":      assistant.AgentRunning,
+				"state":      record.AgentRunning,
 				"machine_id": "server",
 				"session_id": "s-sweep-idle",
 				"of":         "402",
@@ -1228,7 +1231,7 @@ func TestServiceSweepInboxAgentsDeadSessionDetachesInsteadOfNoDraft(t *testing.T
 
 		waitUntil(t, 5*time.Second, "settled idle session fails with no_draft", func() bool {
 			it := readStoredInboxItem(t, st, itemID)
-			return it.Handling != nil && it.Handling.State == assistant.HandlingFailed
+			return it.Handling != nil && it.Handling.State == record.HandlingFailed
 		})
 
 		it := readStoredInboxItem(t, st, itemID)
@@ -1352,20 +1355,20 @@ func TestServiceDeliverNotesExplicitNonGoneNeverDetachesOnCacheMiss(t *testing.T
 				"title":      "Partner",
 				"last":       "500",
 				"triaged_at": "500",
-				"tier":       assistant.TierAction,
+				"tier":       record.TierAction,
 				"summary":    "Confirm",
 				"context":    "Partner: checking in",
 				"started_at": now.Add(-30 * time.Second),
 				"updated_at": now.Add(-30 * time.Second),
 				"handling": map[string]any{
-					"owner":      assistant.HandlingOwner,
-					"state":      assistant.HandlingLooking,
+					"owner":      record.HandlingOwner,
+					"state":      record.HandlingLooking,
 					"machine_id": "server",
 					"session_id": "s-live-away",
 					"since":      now.Add(-30 * time.Second),
 				},
 				"agent": map[string]any{
-					"state":      assistant.AgentRunning,
+					"state":      record.AgentRunning,
 					"machine_id": "server",
 					"session_id": "s-live-away",
 					"of":         "500",
@@ -1400,7 +1403,7 @@ func TestServiceDeliverNotesExplicitNonGoneNeverDetachesOnCacheMiss(t *testing.T
 			if it.Agent == nil || it.Agent.SessionID != "s-live-away" || slices.Contains(it.Agent.Lost, "s-live-away") {
 				t.Fatalf("explicit non-gone %s detached live session: agent = %+v", tc.name, it.Agent)
 			}
-			if it.Handling == nil || it.Handling.State != assistant.HandlingLooking {
+			if it.Handling == nil || it.Handling.State != record.HandlingLooking {
 				t.Fatalf("explicit non-gone %s mutated handling: %+v", tc.name, it.Handling)
 			}
 		})
@@ -1418,20 +1421,20 @@ func TestServiceSweepPhysicalDeviceFailClosedAndConfirmedMissing(t *testing.T) {
 			"title":      "User Physical",
 			"last":       "600",
 			"triaged_at": "600",
-			"tier":       assistant.TierAction,
+			"tier":       record.TierAction,
 			"summary":    "Status",
 			"context":    "User Physical: status?",
 			"started_at": now.Add(-3 * time.Minute),
 			"updated_at": now.Add(-3 * time.Minute),
 			"handling": map[string]any{
-				"owner":      assistant.HandlingOwner,
-				"state":      assistant.HandlingLooking,
+				"owner":      record.HandlingOwner,
+				"state":      record.HandlingLooking,
 				"machine_id": "server",
 				"session_id": sid,
 				"since":      now.Add(-3 * time.Minute),
 			},
 			"agent": map[string]any{
-				"state":      assistant.AgentRunning,
+				"state":      record.AgentRunning,
 				"machine_id": "server",
 				"session_id": sid,
 				"of":         "600",
@@ -1470,7 +1473,7 @@ func TestServiceSweepPhysicalDeviceFailClosedAndConfirmedMissing(t *testing.T) {
 			t.Fatalf("unlisted physical device probed or detached: infoCalls=%d starts=%d", infoCalls, starts)
 		}
 		it := readStoredInboxItem(t, st, itemID)
-		if it.Agent == nil || it.Agent.SessionID != "s-warming" || it.Handling == nil || it.Handling.State != assistant.HandlingLooking {
+		if it.Agent == nil || it.Agent.SessionID != "s-warming" || it.Handling == nil || it.Handling.State != record.HandlingLooking {
 			t.Fatalf("unlisted physical device mutated live item: agent=%+v handling=%+v", it.Agent, it.Handling)
 		}
 	})
@@ -1505,7 +1508,7 @@ func TestServiceSweepPhysicalDeviceFailClosedAndConfirmedMissing(t *testing.T) {
 			t.Fatalf("runtime_away on session.info detached live session: starts=%d", starts)
 		}
 		it := readStoredInboxItem(t, st, itemID)
-		if it.Agent == nil || it.Agent.SessionID != "s-agy-away" || it.Handling == nil || it.Handling.State != assistant.HandlingLooking {
+		if it.Agent == nil || it.Agent.SessionID != "s-agy-away" || it.Handling == nil || it.Handling.State != record.HandlingLooking {
 			t.Fatalf("runtime_away mutated live item: agent=%+v handling=%+v", it.Agent, it.Handling)
 		}
 	})
@@ -1540,7 +1543,7 @@ func TestServiceSweepPhysicalDeviceFailClosedAndConfirmedMissing(t *testing.T) {
 			t.Fatalf("unconfirmed plain not_found detached live session: starts=%d", starts)
 		}
 		it := readStoredInboxItem(t, st, itemID)
-		if it.Agent == nil || it.Agent.SessionID != "s-local-hold" || it.Handling == nil || it.Handling.State != assistant.HandlingLooking {
+		if it.Agent == nil || it.Agent.SessionID != "s-local-hold" || it.Handling == nil || it.Handling.State != record.HandlingLooking {
 			t.Fatalf("unconfirmed plain not_found mutated live item: agent=%+v handling=%+v", it.Agent, it.Handling)
 		}
 	})
@@ -1606,20 +1609,20 @@ func TestServiceDeadSessionRecoveryBackoffCapAndRetainsLost(t *testing.T) {
 			"title":      "Backoff User",
 			"last":       "700",
 			"triaged_at": "700",
-			"tier":       assistant.TierAction,
+			"tier":       record.TierAction,
 			"summary":    "Handle",
 			"context":    "Backoff User: ping",
 			"started_at": now.Add(-30 * time.Second),
 			"updated_at": now.Add(-30 * time.Second),
 			"handling": map[string]any{
-				"owner":      assistant.HandlingOwner,
-				"state":      assistant.HandlingLooking,
+				"owner":      record.HandlingOwner,
+				"state":      record.HandlingLooking,
 				"machine_id": "server",
 				"session_id": "s-dead-2",
 				"since":      now.Add(-30 * time.Second),
 			},
 			"agent": map[string]any{
-				"state":             assistant.AgentRunning,
+				"state":             record.AgentRunning,
 				"machine_id":        "server",
 				"session_id":        "s-dead-2",
 				"of":                "700",
@@ -1643,20 +1646,20 @@ func TestServiceDeadSessionRecoveryBackoffCapAndRetainsLost(t *testing.T) {
 			"title":      "Cap User",
 			"last":       "701",
 			"triaged_at": "701",
-			"tier":       assistant.TierAction,
+			"tier":       record.TierAction,
 			"summary":    "Handle",
 			"context":    "Cap User: ping",
 			"started_at": now.Add(-30 * time.Second),
 			"updated_at": now.Add(-30 * time.Second),
 			"handling": map[string]any{
-				"owner":      assistant.HandlingOwner,
-				"state":      assistant.HandlingLooking,
+				"owner":      record.HandlingOwner,
+				"state":      record.HandlingLooking,
 				"machine_id": "server",
 				"session_id": "s-dead-4",
 				"since":      now.Add(-30 * time.Second),
 			},
 			"agent": map[string]any{
-				"state":             assistant.AgentRunning,
+				"state":             record.AgentRunning,
 				"machine_id":        "server",
 				"session_id":        "s-dead-4",
 				"of":                "701",
@@ -1681,8 +1684,8 @@ func TestServiceDeadSessionRecoveryBackoffCapAndRetainsLost(t *testing.T) {
 		waitUntil(t, 5*time.Second, "both items detached under bounded recovery rules", func() bool {
 			a := readStoredInboxItem(t, st, backoffID)
 			b := readStoredInboxItem(t, st, capID)
-			return a.Agent != nil && a.Agent.SessionID == "" && a.Agent.State == assistant.AgentQueued &&
-				b.Handling != nil && b.Handling.State == assistant.HandlingFailed
+			return a.Agent != nil && a.Agent.SessionID == "" && a.Agent.State == record.AgentQueued &&
+				b.Handling != nil && b.Handling.State == record.HandlingFailed
 		})
 
 		hub.mu.Lock()
@@ -1722,7 +1725,7 @@ func TestServiceDeadSessionRecoveryBackoffCapAndRetainsLost(t *testing.T) {
 		_ = st.PutSetting(ctx, "assistant.origins", map[string]any{
 			"s-dead-origin": map[string]any{
 				"machine_id": "server",
-				"origin":     assistant.OriginInbox,
+				"origin":     conversationhistory.OriginInbox,
 				"ref":        itemID,
 				"by":         "start",
 				"at":         now.Add(-5 * time.Minute),
@@ -1735,20 +1738,20 @@ func TestServiceDeadSessionRecoveryBackoffCapAndRetainsLost(t *testing.T) {
 			"title":      "Origin Retain",
 			"last":       "702",
 			"triaged_at": "702",
-			"tier":       assistant.TierAction,
+			"tier":       record.TierAction,
 			"summary":    "Handle",
 			"context":    "Origin Retain: update",
 			"started_at": now.Add(-30 * time.Second),
 			"updated_at": now.Add(-30 * time.Second),
 			"handling": map[string]any{
-				"owner":      assistant.HandlingOwner,
-				"state":      assistant.HandlingLooking,
+				"owner":      record.HandlingOwner,
+				"state":      record.HandlingLooking,
 				"machine_id": "server",
 				"session_id": "s-dead-origin",
 				"since":      now.Add(-30 * time.Second),
 			},
 			"agent": map[string]any{
-				"state":      assistant.AgentRunning,
+				"state":      record.AgentRunning,
 				"machine_id": "server",
 				"session_id": "s-dead-origin",
 				"of":         "702",
@@ -1794,18 +1797,18 @@ func TestServiceDeadSessionRecoveryBackoffCapAndRetainsLost(t *testing.T) {
 			"title":      "Origin Retain",
 			"last":       "702",
 			"triaged_at": "702",
-			"tier":       assistant.TierAction,
+			"tier":       record.TierAction,
 			"summary":    "Handle",
 			"context":    "Origin Retain: update",
 			"started_at": now.Add(-20 * time.Second),
 			"updated_at": now.Add(-20 * time.Second),
 			"handling": map[string]any{
-				"owner": assistant.HandlingOwner,
-				"state": assistant.HandlingLooking,
+				"owner": record.HandlingOwner,
+				"state": record.HandlingLooking,
 				"since": now.Add(-20 * time.Second),
 			},
 			"agent": map[string]any{
-				"state":             assistant.AgentQueued,
+				"state":             record.AgentQueued,
 				"of":                "702",
 				"wake":              true,
 				"lost":              append(slices.Clone(it.Agent.Lost), firstFresh),
@@ -1857,20 +1860,20 @@ func TestServiceDeadSessionRecoveryBackoffCapAndRetainsLost(t *testing.T) {
 			"title":      "Healthy Recovery",
 			"last":       "703",
 			"triaged_at": "703",
-			"tier":       assistant.TierAction,
+			"tier":       record.TierAction,
 			"summary":    "Handle",
 			"context":    "Healthy Recovery: update",
 			"started_at": now.Add(-30 * time.Second),
 			"updated_at": now.Add(-30 * time.Second),
 			"handling": map[string]any{
-				"owner":      assistant.HandlingOwner,
-				"state":      assistant.HandlingLooking,
+				"owner":      record.HandlingOwner,
+				"state":      record.HandlingLooking,
 				"machine_id": "server",
 				"session_id": "s-healthy",
 				"since":      now.Add(-30 * time.Second),
 			},
 			"agent": map[string]any{
-				"state":             assistant.AgentRunning,
+				"state":             record.AgentRunning,
 				"machine_id":        "server",
 				"session_id":        "s-healthy",
 				"of":                "703",
@@ -1911,18 +1914,18 @@ func TestServiceInboxSessionDeletedEmptyMachine(t *testing.T) {
 			"title":      "Legacy Deleted",
 			"last":       "800",
 			"triaged_at": "800",
-			"tier":       assistant.TierAction,
+			"tier":       record.TierAction,
 			"summary":    "Handle",
 			"context":    "Legacy Deleted: ping",
 			"started_at": now.Add(-30 * time.Second),
 			"updated_at": now.Add(-30 * time.Second),
 			"handling": map[string]any{
-				"owner": assistant.HandlingOwner,
-				"state": assistant.HandlingLooking,
+				"owner": record.HandlingOwner,
+				"state": record.HandlingLooking,
 				"since": now.Add(-30 * time.Second),
 			},
 			"agent": map[string]any{
-				"state": assistant.AgentQueued,
+				"state": record.AgentQueued,
 				"of":    "800",
 				"wake":  true,
 			},
@@ -1930,7 +1933,7 @@ func TestServiceInboxSessionDeletedEmptyMachine(t *testing.T) {
 		_ = st.PutSetting(ctx, "assistant.origins", map[string]any{
 			"s-legacy-del": map[string]any{
 				"machine_id": "",
-				"origin":     assistant.OriginInbox,
+				"origin":     conversationhistory.OriginInbox,
 				"ref":        itemID,
 				"by":         "start",
 				"at":         now.Add(-2 * time.Minute),
@@ -1993,20 +1996,20 @@ func TestServiceInboxSessionDeletedEmptyMachine(t *testing.T) {
 			"title":      "Legacy Live",
 			"last":       "801",
 			"triaged_at": "801",
-			"tier":       assistant.TierAction,
+			"tier":       record.TierAction,
 			"summary":    "Handle",
 			"context":    "Legacy Live: ping",
 			"started_at": now.Add(-3 * time.Minute),
 			"updated_at": now.Add(-3 * time.Minute),
 			"handling": map[string]any{
-				"owner":      assistant.HandlingOwner,
-				"state":      assistant.HandlingLooking,
+				"owner":      record.HandlingOwner,
+				"state":      record.HandlingLooking,
 				"machine_id": "",
 				"session_id": "s-legacy-live",
 				"since":      now.Add(-3 * time.Minute),
 			},
 			"agent": map[string]any{
-				"state":      assistant.AgentRunning,
+				"state":      record.AgentRunning,
 				"machine_id": "",
 				"session_id": "s-legacy-live",
 				"of":         "801",
@@ -2035,7 +2038,7 @@ func TestServiceInboxSessionDeletedEmptyMachine(t *testing.T) {
 			t.Fatalf("deletion store error falsely detached live empty-machine session: starts=%d", starts)
 		}
 		it := readStoredInboxItem(t, base, itemID)
-		if it.Agent == nil || it.Agent.SessionID != "s-legacy-live" || it.Handling == nil || it.Handling.State != assistant.HandlingLooking {
+		if it.Agent == nil || it.Agent.SessionID != "s-legacy-live" || it.Handling == nil || it.Handling.State != record.HandlingLooking {
 			t.Fatalf("deletion store error mutated live session: agent=%+v handling=%+v", it.Agent, it.Handling)
 		}
 	})
@@ -2066,20 +2069,20 @@ func TestServiceInboxSessionDeletedEmptyMachine(t *testing.T) {
 			"title":      "Legacy Sweep Deleted",
 			"last":       "802",
 			"triaged_at": "802",
-			"tier":       assistant.TierAction,
+			"tier":       record.TierAction,
 			"summary":    "Handle",
 			"context":    "Legacy Sweep Deleted: ping",
 			"started_at": now.Add(-3 * time.Minute),
 			"updated_at": now.Add(-3 * time.Minute),
 			"handling": map[string]any{
-				"owner":      assistant.HandlingOwner,
-				"state":      assistant.HandlingLooking,
+				"owner":      record.HandlingOwner,
+				"state":      record.HandlingLooking,
 				"machine_id": "",
 				"session_id": "s-legacy-sweep-del",
 				"since":      now.Add(-3 * time.Minute),
 			},
 			"agent": map[string]any{
-				"state":      assistant.AgentRunning,
+				"state":      record.AgentRunning,
 				"machine_id": "",
 				"session_id": "s-legacy-sweep-del",
 				"of":         "802",
@@ -2116,16 +2119,16 @@ func TestShouldRejectSuggestForPendingNewMessages(t *testing.T) {
 		hasPendingNew     bool
 		want              bool
 	}{
-		{"no_pending_conclusion_done", assistant.SuggestConclusion, "done", false, false, false},
-		{"no_pending_reply_under_policy", assistant.SuggestReply, "", true, false, false},
-		{"pending_conclusion_done_no_policy", assistant.SuggestConclusion, "done", false, true, true},
-		{"pending_conclusion_done_with_policy", assistant.SuggestConclusion, "done", true, true, true},
-		{"pending_conclusion_fyi_allowed", assistant.SuggestConclusion, "fyi", true, true, false},
-		{"pending_reply_with_policy_rejected", assistant.SuggestReply, "", true, true, true},
-		{"pending_reply_without_policy_allowed", assistant.SuggestReply, "", false, true, false},
-		{"pending_agent_with_policy_rejected", assistant.SuggestAgent, "", true, true, true},
-		{"pending_agent_without_policy_allowed", assistant.SuggestAgent, "", false, true, false},
-		{"pending_todo_with_policy_allowed", assistant.SuggestTodo, "", true, true, false},
+		{"no_pending_conclusion_done", record.SuggestConclusion, "done", false, false, false},
+		{"no_pending_reply_under_policy", record.SuggestReply, "", true, false, false},
+		{"pending_conclusion_done_no_policy", record.SuggestConclusion, "done", false, true, true},
+		{"pending_conclusion_done_with_policy", record.SuggestConclusion, "done", true, true, true},
+		{"pending_conclusion_fyi_allowed", record.SuggestConclusion, "fyi", true, true, false},
+		{"pending_reply_with_policy_rejected", record.SuggestReply, "", true, true, true},
+		{"pending_reply_without_policy_allowed", record.SuggestReply, "", false, true, false},
+		{"pending_agent_with_policy_rejected", record.SuggestAgent, "", true, true, true},
+		{"pending_agent_without_policy_allowed", record.SuggestAgent, "", false, true, false},
+		{"pending_todo_with_policy_allowed", record.SuggestTodo, "", true, true, false},
 		{"pending_recap_only_allowed", "", "", true, true, false},
 	}
 	for _, tc := range cases {
@@ -2337,7 +2340,7 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 			"last":       "901",
 			"triaged_at": "901",
 			"triaged_by": "model",
-			"tier":       assistant.TierAction,
+			"tier":       record.TierAction,
 			"summary":    "Ongoing thread",
 			"context":    "Alex: Latest follow-up message",
 			"started_at": now.Add(-time.Minute),
@@ -2350,14 +2353,14 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 			"group": map[string]any{"connector": "lark", "thread": "chat:F1"},
 			"lark":  map[string]any{"account_id": 1, "feed_id": "F1", "is_group": true, "start_position": "900"},
 			"handling": map[string]any{
-				"owner":      assistant.HandlingOwner,
-				"state":      assistant.HandlingLooking,
+				"owner":      record.HandlingOwner,
+				"state":      record.HandlingLooking,
 				"machine_id": "server",
 				"session_id": "s-race",
 				"since":      now,
 			},
 			"agent": map[string]any{
-				"state":           assistant.AgentRunning,
+				"state":           record.AgentRunning,
 				"machine_id":      "server",
 				"session_id":      "s-race",
 				"of":              "901",
@@ -2387,7 +2390,7 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 
 		// T+32s: Turn 1 (which has not seen the debounced NoteNewMessages) tries to mark done -> MUST be rejected!
 		argsStale, _ := json.Marshal(map[string]any{
-			"kind":            assistant.SuggestConclusion,
+			"kind":            record.SuggestConclusion,
 			"outcome":         "done",
 			"text":            "Settled before seeing new message",
 			"recap":           "Closing early",
@@ -2429,7 +2432,7 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 
 		// Now concluding with the fresh processing_turn succeeds and leaves a clean closed item.
 		argsFresh, _ := json.Marshal(map[string]any{
-			"kind":            assistant.SuggestConclusion,
+			"kind":            record.SuggestConclusion,
 			"outcome":         "done",
 			"text":            "Handled after reading new message",
 			"recap":           "Settled cleanly",
@@ -2465,7 +2468,7 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 			"count":      1,
 			"last":       "m1",
 			"triaged_at": "m1",
-			"tier":       assistant.TierAction,
+			"tier":       record.TierAction,
 			"summary":    "Summary",
 			"context":    "Alex: Thanks",
 			"started_at": now.Add(-time.Minute),
@@ -2476,20 +2479,20 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 				"check_at": now.Add(12 * time.Hour),
 			},
 			"handling": map[string]any{
-				"owner":      assistant.HandlingOwner,
-				"state":      assistant.HandlingLooking,
+				"owner":      record.HandlingOwner,
+				"state":      record.HandlingLooking,
 				"machine_id": "server",
 				"session_id": "s-clean",
 				"since":      now,
 			},
 			"agent": map[string]any{
-				"state":           assistant.AgentRunning,
+				"state":           record.AgentRunning,
 				"machine_id":      "server",
 				"session_id":      "s-clean",
 				"of":              "m1",
 				"started_at":      now,
 				"wake":            true,
-				"back":            assistant.HandlingWaiting,
+				"back":            record.HandlingWaiting,
 				"deferred_at":     now,
 				"wake_slot":       true,
 				"debounce_until":  now.Add(time.Minute),
@@ -2514,7 +2517,7 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 		})
 
 		argsDone, _ := json.Marshal(map[string]any{
-			"kind":            assistant.SuggestConclusion,
+			"kind":            record.SuggestConclusion,
 			"outcome":         "done",
 			"text":            "Completed",
 			"recap":           "All done",
@@ -2539,7 +2542,7 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 		}); res.IsError {
 			t.Fatalf("recap-only after conclusion(done) failed: %+v", res)
 		}
-		argsLate, _ := json.Marshal(map[string]any{"kind": assistant.SuggestReply, "text": "Late", "processing_turn": "turn-clean"})
+		argsLate, _ := json.Marshal(map[string]any{"kind": record.SuggestReply, "text": "Late", "processing_turn": "turn-clean"})
 		if res := svc.Tool(ctx, assistant.ToolCall{
 			MachineID: "server", SessionID: "s-clean", Name: "inbox_suggest", Arguments: argsLate,
 		}); !res.IsError || !strings.Contains(res.Content[0].Text, "already filed") {
@@ -2557,12 +2560,12 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 
 		seedInboxItemJSON(t, st, map[string]any{
 			"id": workOnlyID, "source": "example-chat", "kind": assistant.KindGroup,
-			"title": "Closed work only", "last": "m1", "triaged_at": "m1", "tier": assistant.TierAction,
+			"title": "Closed work only", "last": "m1", "triaged_at": "m1", "tier": record.TierAction,
 			"started_at": now.Add(-time.Hour), "updated_at": now.Add(-time.Minute),
 			"done_at": now, "done_by": "manager",
-			"handling": map[string]any{"owner": assistant.HandlingOwner, "state": assistant.HandlingDone, "machine_id": "server", "session_id": "s-work-only", "since": now},
+			"handling": map[string]any{"owner": record.HandlingOwner, "state": record.HandlingDone, "machine_id": "server", "session_id": "s-work-only", "since": now},
 			"agent": map[string]any{
-				"state": assistant.AgentSkipped, "machine_id": "server", "session_id": "s-work-only", "of": "m1",
+				"state": record.AgentSkipped, "machine_id": "server", "session_id": "s-work-only", "of": "m1",
 				"wake": true, "debounce_until": now.Add(time.Minute),
 				"pending": []map[string]any{
 					{"name": prompts.NoteNewMessages, "context": "Stale new message"},
@@ -2572,12 +2575,12 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 		})
 		seedInboxItemJSON(t, st, map[string]any{
 			"id": mixedID, "source": "example-chat", "kind": assistant.KindGroup,
-			"title": "Closed mixed", "last": "m2", "triaged_at": "m2", "tier": assistant.TierAction,
+			"title": "Closed mixed", "last": "m2", "triaged_at": "m2", "tier": record.TierAction,
 			"started_at": now.Add(-time.Hour), "updated_at": now.Add(-time.Minute),
 			"done_at": now, "done_by": "user",
-			"handling": map[string]any{"owner": assistant.HandlingOwner, "state": assistant.HandlingDone, "machine_id": "server", "session_id": "s-mixed", "since": now},
+			"handling": map[string]any{"owner": record.HandlingOwner, "state": record.HandlingDone, "machine_id": "server", "session_id": "s-mixed", "since": now},
 			"agent": map[string]any{
-				"state": assistant.AgentSkipped, "machine_id": "server", "session_id": "s-mixed", "of": "m2",
+				"state": record.AgentSkipped, "machine_id": "server", "session_id": "s-mixed", "of": "m2",
 				"wake": true,
 				"pending": []map[string]any{
 					{"name": prompts.NoteNewMessages, "context": "Stale work note beside close"},
@@ -2587,13 +2590,13 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 		})
 		seedInboxItemJSON(t, st, map[string]any{
 			"id": fyiConfirmID, "source": "example-chat", "kind": assistant.KindDM,
-			"title": "FYI confirm", "last": "m3", "triaged_at": "m3", "tier": assistant.TierFYI,
+			"title": "FYI confirm", "last": "m3", "triaged_at": "m3", "tier": record.TierFYI,
 			"started_at": now.Add(-time.Hour), "updated_at": now.Add(-time.Minute),
 			"suggest_seq": 1,
-			"suggestion":  map[string]any{"version": 1, "kind": assistant.SuggestConclusion, "text": "FYI only", "at": now},
-			"handling":    map[string]any{"owner": assistant.HandlingOwner, "state": assistant.HandlingDone, "machine_id": "server", "session_id": "s-fyi", "since": now},
+			"suggestion":  map[string]any{"version": 1, "kind": record.SuggestConclusion, "text": "FYI only", "at": now},
+			"handling":    map[string]any{"owner": record.HandlingOwner, "state": record.HandlingDone, "machine_id": "server", "session_id": "s-fyi", "since": now},
 			"agent": map[string]any{
-				"state": assistant.AgentSkipped, "machine_id": "server", "session_id": "s-fyi", "of": "m3",
+				"state": record.AgentSkipped, "machine_id": "server", "session_id": "s-fyi", "of": "m3",
 				"pending": []map[string]any{
 					{"name": prompts.NoteSelfReplied, "text": "2026-12-10 09:15"},
 				},
@@ -2661,11 +2664,11 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 		const itemID = "example:opt-filing:1"
 		seedInboxItemJSON(t, baseStore, map[string]any{
 			"id": itemID, "source": "example-chat", "kind": assistant.KindDM,
-			"title": "Optimistic filing", "last": "m1", "triaged_at": "m1", "tier": assistant.TierAction,
+			"title": "Optimistic filing", "last": "m1", "triaged_at": "m1", "tier": record.TierAction,
 			"started_at": now.Add(-time.Hour), "updated_at": now.Add(-time.Minute),
-			"handling": map[string]any{"owner": assistant.HandlingOwner, "state": assistant.HandlingLooking, "machine_id": "server", "session_id": "s-opt", "since": now},
+			"handling": map[string]any{"owner": record.HandlingOwner, "state": record.HandlingLooking, "machine_id": "server", "session_id": "s-opt", "since": now},
 			"agent": map[string]any{
-				"state": assistant.AgentRunning, "machine_id": "server", "session_id": "s-opt", "of": "m1",
+				"state": record.AgentRunning, "machine_id": "server", "session_id": "s-opt", "of": "m1",
 				"started_at": now, "wake": true,
 				"pending": []map[string]any{
 					{"name": prompts.NoteNewMessages, "context": "Must survive failed optimistic filing"},
@@ -2766,17 +2769,17 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 			"id": itemID, "source": "lark", "kind": assistant.KindGroup, "account": "example",
 			"title": "Reopen after done", "sender": "Bob", "preview": "Initial ping",
 			"count": 1, "last": "900", "triaged_at": "900", "triaged_by": "model",
-			"tier": assistant.TierAction, "summary": "Initial topic", "context": "Bob: Initial ping",
+			"tier": record.TierAction, "summary": "Initial topic", "context": "Bob: Initial ping",
 			"started_at": now.Add(-time.Hour), "updated_at": now.Add(-time.Minute),
 			"meta":  json.RawMessage(`{"messages":["m900"]}`),
 			"group": map[string]any{"connector": "lark", "thread": "chat:F1"},
 			"lark":  map[string]any{"account_id": 1, "feed_id": "F1", "is_group": true, "start_position": "900"},
 			"handling": map[string]any{
-				"owner": assistant.HandlingOwner, "state": assistant.HandlingLooking,
+				"owner": record.HandlingOwner, "state": record.HandlingLooking,
 				"machine_id": "server", "session_id": "s-reopen-done", "since": now,
 			},
 			"agent": map[string]any{
-				"state": assistant.AgentRunning, "machine_id": "server", "session_id": "s-reopen-done",
+				"state": record.AgentRunning, "machine_id": "server", "session_id": "s-reopen-done",
 				"of": "900", "started_at": now, "processing_turn": "turn-before-done",
 			},
 		})
@@ -2802,7 +2805,7 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 
 		// Close cleanly via conclusion(done).
 		argsDone, _ := json.Marshal(map[string]any{
-			"kind": assistant.SuggestConclusion, "outcome": "done",
+			"kind": record.SuggestConclusion, "outcome": "done",
 			"text": "Resolved first round", "recap": "Closed", "processing_turn": "turn-before-done",
 		})
 		if res := svc.Tool(ctx, assistant.ToolCall{
@@ -2832,7 +2835,7 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 
 		// Submitting a new suggestion with the fresh processing_turn succeeds.
 		argsTodo, _ := json.Marshal(map[string]any{
-			"kind": assistant.SuggestTodo, "text": "Handle reopened follow-up",
+			"kind": record.SuggestTodo, "text": "Handle reopened follow-up",
 			"recap": "Reopened by new message", "processing_turn": freshTurn,
 		})
 		if res := svc.Tool(ctx, assistant.ToolCall{
@@ -2841,7 +2844,7 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 			t.Fatalf("inbox_suggest on reopened item failed: %+v", res)
 		}
 		reopened := readStoredInboxItem(t, st, itemID)
-		if reopened.DoneAt != nil || reopened.Suggestion == nil || reopened.Suggestion.Kind != assistant.SuggestTodo {
+		if reopened.DoneAt != nil || reopened.Suggestion == nil || reopened.Suggestion.Kind != record.SuggestTodo {
 			t.Fatalf("unexpected reopened item state: done_at=%v sug=%+v", reopened.DoneAt, reopened.Suggestion)
 		}
 	})
@@ -2856,24 +2859,24 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 			"id": itemID, "source": "lark", "kind": assistant.KindGroup, "account": "example",
 			"title": "TOCTOU item", "sender": "Bob", "preview": "Initial ping",
 			"count": 1, "last": "900", "triaged_at": "900", "triaged_by": "model",
-			"tier": assistant.TierAction, "summary": "Initial topic", "context": "Bob: Initial ping",
+			"tier": record.TierAction, "summary": "Initial topic", "context": "Bob: Initial ping",
 			"started_at": now.Add(-time.Hour), "updated_at": now.Add(-time.Minute),
 			"meta":  json.RawMessage(`{"messages":["m900"]}`),
 			"group": map[string]any{"connector": "lark", "thread": "chat:F1"},
 			"lark":  map[string]any{"account_id": 1, "feed_id": "F1", "is_group": true, "start_position": "900"},
 			"handling": map[string]any{
-				"owner": assistant.HandlingOwner, "state": assistant.HandlingLooking,
+				"owner": record.HandlingOwner, "state": record.HandlingLooking,
 				"machine_id": "server", "session_id": "s-toctou", "since": now,
 			},
 			"agent": map[string]any{
-				"state": assistant.AgentRunning, "machine_id": "server", "session_id": "s-toctou",
+				"state": record.AgentRunning, "machine_id": "server", "session_id": "s-toctou",
 				"of": "900", "started_at": now, "processing_turn": "turn-toctou-1",
 			},
 		})
 		if err := baseStore.PutSetting(ctx, "assistant.origins", map[string]any{
 			"s-toctou": map[string]any{
 				"machine_id": "server",
-				"origin":     assistant.OriginInbox,
+				"origin":     conversationhistory.OriginInbox,
 				"ref":        itemID,
 				"by":         "start",
 				"at":         now.Add(-time.Minute),
@@ -2960,7 +2963,7 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 		st.mu.Unlock()
 
 		argsDone, _ := json.Marshal(map[string]any{
-			"kind":            assistant.SuggestConclusion,
+			"kind":            record.SuggestConclusion,
 			"outcome":         "done",
 			"text":            "Settled before concurrent new message",
 			"recap":           "Closing",
@@ -3008,12 +3011,12 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 
 		seedInboxItemJSON(t, st, map[string]any{
 			"id": deferredOnlyID, "source": "example-chat", "kind": assistant.KindGroup,
-			"title": "Closed deferred only", "last": "m1", "triaged_at": "m1", "tier": assistant.TierAction,
+			"title": "Closed deferred only", "last": "m1", "triaged_at": "m1", "tier": record.TierAction,
 			"started_at": now.Add(-time.Hour), "updated_at": now.Add(-time.Minute),
 			"done_at": now, "done_by": "manager",
-			"handling": map[string]any{"owner": assistant.HandlingOwner, "state": assistant.HandlingDone, "machine_id": "server", "session_id": "s-def-only", "since": now},
+			"handling": map[string]any{"owner": record.HandlingOwner, "state": record.HandlingDone, "machine_id": "server", "session_id": "s-def-only", "since": now},
 			"agent": map[string]any{
-				"state": assistant.AgentSkipped, "machine_id": "server", "session_id": "s-def-only", "of": "m1",
+				"state": record.AgentSkipped, "machine_id": "server", "session_id": "s-def-only", "of": "m1",
 				"wake": true, "deferred_at": now, "wake_slot": true,
 				"pending": []map[string]any{
 					{"name": prompts.NoteSelfReplied, "text": "2026-12-10 09:00", "deferred": true},
@@ -3022,12 +3025,12 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 		})
 		seedInboxItemJSON(t, st, map[string]any{
 			"id": closedOrphanSlotID, "source": "example-chat", "kind": assistant.KindGroup,
-			"title": "Closed note with orphaned slot", "last": "m2", "triaged_at": "m2", "tier": assistant.TierAction,
+			"title": "Closed note with orphaned slot", "last": "m2", "triaged_at": "m2", "tier": record.TierAction,
 			"started_at": now.Add(-time.Hour), "updated_at": now.Add(-time.Minute),
 			"done_at": now, "done_by": "user",
-			"handling": map[string]any{"owner": assistant.HandlingOwner, "state": assistant.HandlingDone, "machine_id": "server", "session_id": "s-note-orphan", "since": now},
+			"handling": map[string]any{"owner": record.HandlingOwner, "state": record.HandlingDone, "machine_id": "server", "session_id": "s-note-orphan", "since": now},
 			"agent": map[string]any{
-				"state": assistant.AgentSkipped, "machine_id": "server", "session_id": "s-note-orphan", "of": "m2",
+				"state": record.AgentSkipped, "machine_id": "server", "session_id": "s-note-orphan", "of": "m2",
 				"wake": true, "wake_slot": true, "deferred_at": now,
 				"pending": []map[string]any{
 					{"name": prompts.NoteClosed, "text": "user"},
@@ -3036,12 +3039,12 @@ func TestClosedItemDeliveryGateAndDebouncedConclusionRace(t *testing.T) {
 		})
 		seedInboxItemJSON(t, st, map[string]any{
 			"id": emptyOrphanSlotID, "source": "example-chat", "kind": assistant.KindGroup,
-			"title": "Closed empty with orphaned slot", "last": "m3", "triaged_at": "m3", "tier": assistant.TierAction,
+			"title": "Closed empty with orphaned slot", "last": "m3", "triaged_at": "m3", "tier": record.TierAction,
 			"started_at": now.Add(-time.Hour), "updated_at": now.Add(-time.Minute),
 			"done_at": now, "done_by": "manager",
-			"handling": map[string]any{"owner": assistant.HandlingOwner, "state": assistant.HandlingDone, "machine_id": "server", "session_id": "s-empty-orphan", "since": now},
+			"handling": map[string]any{"owner": record.HandlingOwner, "state": record.HandlingDone, "machine_id": "server", "session_id": "s-empty-orphan", "since": now},
 			"agent": map[string]any{
-				"state": assistant.AgentSkipped, "machine_id": "server", "session_id": "s-empty-orphan", "of": "m3",
+				"state": record.AgentSkipped, "machine_id": "server", "session_id": "s-empty-orphan", "of": "m3",
 				"wake": true, "wake_slot": true, "deferred_at": now, "debounce_until": now.Add(time.Minute),
 			},
 		})

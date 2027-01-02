@@ -479,7 +479,7 @@ struct LabsSettingsView: View {
             SettingsSwitchRow(title: title,
                               detail: String(localized: "On this iPhone, open Chats first and arrange shortcuts in More. Turn off to restore your layout. [Phone Chats]"),
                               symbol: Theme.Icon.conversation, accessibilityID: "settings.labs.phoneChats",
-                              isOn: Binding(get: { model.usesPhoneChats }, set: model.setPhoneChats))
+                              isOn: Binding(get: { model.usesPhoneChats }, set: { model.setPhoneChats($0) }))
             PhoneChatsPreview(title: title, enabled: model.usesPhoneChats)
         } header: {
             SettingsHeading(String(localized: "This Device [Settings Scope]"))
@@ -609,12 +609,14 @@ struct LabExperimentSettingRows: View {
 #if os(iOS)
 struct DeviceLabsSection: View {
     @StoredValue var terminalNativeVT: Bool
+    @StoredValue var compactRestingComposer: Bool
     /// What the manager's channel decides for it; nil without channels.
     var decision: FeatureDecision?
     private let defaults: UserDefaults
 
     init(decision: FeatureDecision? = nil, defaults: UserDefaults = .standard) {
         _terminalNativeVT = StoredValue(wrappedValue: false, TerminalPrefs.nativeVT, store: defaults)
+        _compactRestingComposer = StoredValue(wrappedValue: ComposerCapsulePrefs.enabledByDefault, ComposerCapsulePrefs.enabledKey, store: defaults)
         self.decision = decision
         self.defaults = defaults
     }
@@ -641,8 +643,29 @@ struct DeviceLabsSection: View {
                 backToDefault: decision != nil && chosen ? { defaults.removeObject(forKey: TerminalPrefs.nativeVT) } : nil,
                 accessibilityID: "settings.labs.terminalNativeVT"
             )
+            compactRestingComposerRow
         } header: {
             SettingsHeading(String(localized: "This Device [Settings Scope]"))
+        }
+    }
+
+    private var compactRestingComposerRow: some View {
+        Group {
+            SettingsSwitchRow(
+                title: String(localized: "Compact Resting Composer [Settings Labs]"),
+                detail: String(localized: "Off by default. Collapse the unfocused composer into a single-line capsule even when a draft or attachment is staged; tap to expand and show model controls. [Settings Labs]"),
+                symbol: Theme.Icon.conversation,
+                accessibilityID: "settings.labs.composerCompactCapsule",
+                isOn: $compactRestingComposer
+            )
+            LabFeatureDetails(
+                scope: String(localized: "This device only. [Settings Labs]"),
+                activation: String(localized: "Takes effect immediately in Assistant and Agent chats. [Settings Labs]"),
+                rollback: String(localized: "Turn this off anytime to restore the expanded composer card for drafts and attachments. Your drafts and attachments are kept. [Settings Labs]"),
+                rule: nil,
+                backToDefault: nil,
+                accessibilityID: "settings.labs.composerCompactCapsule"
+            )
         }
     }
 }

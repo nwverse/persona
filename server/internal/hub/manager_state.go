@@ -9,6 +9,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/personas"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/routeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -81,18 +83,12 @@ func (h *Hub) forgetManagerState(id string) {
 	f := &h.reported
 	f.mu.Lock()
 	delete(f.lives, id)
-	var gone []proto.Interaction
-	for ixID, ix := range f.interactions {
-		if ix.Manager == id {
-			gone = append(gone, ix)
-			delete(f.interactions, ixID)
-		}
-	}
+	gone := f.cards.ForgetManager(id) // the one allowed f.mu → cards.mu nesting
 	f.mu.Unlock()
 	for _, ix := range gone {
-		h.broadcastInteractionResolved(ix, interactionResolvedEvent(ix))
+		h.broadcastInteractionResolved(ix, proto.NewInteractionResolvedEvent(ix))
 	}
-	h.forgetMachineEntries(id) // what it reported of its machines (machine_entries.go)
+	h.reg().ForgetMachineEntries(id) // what it reported of its machines (machine_entries.go)
 }
 
 // conversation is the manager whose own conversation sid is, and how its snapshot lists it; "" for none. A session
@@ -120,7 +116,7 @@ func (h *Hub) conversation(sid string) (string, assistantwire.SessionView) {
 // mayClaim: manager id may count a session on machine mid as its own conversation: the machine is its own. Nothing a
 // manager reports about itself makes another's machine or session its.
 func (h *Hub) mayClaim(id, mid string) bool {
-	return mid != "" && h.machineOwner(mid) == id
+	return mid != "" && h.reg().MachineOwner(mid) == id
 }
 
 // mainOf: session on machine is some manager's main conversation, as it reported (the assistant's as the hub kept
@@ -147,7 +143,7 @@ func (h *Hub) isMainForManager(manager, machine, session string) bool {
 	if session == "" || machine == "" {
 		return false
 	}
-	mgr := normalizeGradingManager(manager)
+	mgr := push.NormalizeManager(manager)
 	var p *assistantwire.Profile
 	if mgr == assistantwire.AssistantID {
 		prof := h.assistantProfile()
@@ -234,17 +230,12 @@ func (h *Hub) extReport() extwire.Report {
 		// Keep every item: one prefix can declare several method+path routes.
 		out.APIs = append(out.APIs, r.APIs...)
 		for mid, x := range r.Machines {
-			if h.machineOwner(mid) == id { // a machine's extras are its manager's only (ownership.go)
+			if h.reg().MachineOwner(mid) == id { // a machine's extras are its manager's only (ownership.go)
 				out.Machines[mid] = x
 			}
 		}
 		out.ScreenKeepAwake = out.ScreenKeepAwake || r.ScreenKeepAwake
-		before := slices.Clone(out.Looks) // an extension's looks come from the first manager that has it on
-		for _, l := range r.Looks {
-			if !slices.ContainsFunc(before, func(o extwire.LookPackage) bool { return o.Extension == l.Extension }) {
-				out.Looks = append(out.Looks, l)
-			}
-		}
+		personas.MergeReportLooks(&out, r)
 		beforeShells := slices.Clone(out.WebShells)
 		for _, ws := range r.WebShells {
 			if !slices.ContainsFunc(beforeShells, func(o extwire.WebShellRef) bool {

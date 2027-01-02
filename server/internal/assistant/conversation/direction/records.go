@@ -40,6 +40,31 @@ func (o *Owner) Promote(ctx context.Context, id, machine, project, title string)
 	return d.copied(), prev, nil
 }
 
+// SetProject files direction id under project ("" explicitly unbinds it) as the conversation-project book did. The
+// choice is marked explicit so Sync's task-majority inference never refills an empty project. It reports whether the
+// record changed; ErrNoDirection when id has no record (the book binds conversations that are not directions).
+func (o *Owner) SetProject(ctx context.Context, id, project string) (bool, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !o.load(ctx) {
+		return false, ErrUnread
+	}
+	d := o.m[id]
+	if d == nil {
+		return false, ErrNoDirection
+	}
+	if d.Project == project && d.ProjectExplicit {
+		return false, nil
+	}
+	oldProject, oldExplicit := d.Project, d.ProjectExplicit
+	d.Project, d.ProjectExplicit = project, true
+	if err := o.save(ctx); err != nil {
+		d.Project, d.ProjectExplicit = oldProject, oldExplicit
+		return false, err
+	}
+	return d.Project != oldProject || !oldExplicit, nil
+}
+
 // End ends direction id as the owner chose and returns its record; nil when the records cannot be read.
 func (o *Owner) End(ctx context.Context, id string) *Direction {
 	o.mu.Lock()
@@ -100,16 +125,17 @@ func (o *Owner) SaveProgress(ctx context.Context, id, machine string, p assistan
 	if created {
 		d = &Direction{MachineID: machine, By: ByAssistant, At: p.At, ConversationOnly: ordinary}
 		o.m[id] = d
-	} else if d.Outside == nil && d.MachineID == "" && machine != "" {
+	}
+	previous := *d
+	if d.Outside == nil && d.MachineID == "" && machine != "" {
 		d.MachineID = machine
 	}
-	previous := d.Progress
 	d.Progress = dup(&p)
 	if err := o.save(ctx); err != nil {
 		if created {
 			delete(o.m, id)
 		} else {
-			d.Progress = previous
+			*d = previous
 		}
 		return err
 	}
@@ -267,6 +293,15 @@ func (o *Owner) Replace(ctx context.Context, w settings.ProfileEdit, profile any
 	if !o.load(ctx) {
 		return "", "", convpins.ErrUnavailable
 	}
+	// A receiver that has a record left its row in the supplement behind: the new record, which names no role yet, must
+	// not take it up. A new conversation's row is the role it was started on, which RolesMoved moves.
+	var outdated []string
+	if o.m[to] != nil {
+		key := supervisionRoleKey(toMachine, to)
+		if held, _ := o.heldRole(ctx, key); held != "" {
+			outdated = append(outdated, key)
+		}
+	}
 	err = convpins.CommitHandoffSwap(ctx, w, profile, settings.DirectionsKey, filed, swap, to, func(next map[string]*Direction) error {
 		for id, d := range next {
 			if d != nil && o.m[id] != nil {
@@ -282,7 +317,8 @@ func (o *Owner) Replace(ctx context.Context, w settings.ProfileEdit, profile any
 		}
 		old.EndedAt = &at
 		made := &Direction{
-			MachineID: toMachine, Project: old.Project, By: cmp.Or(old.By, ByUser), At: at,
+			MachineID: toMachine, Project: old.Project, ProjectExplicit: old.ProjectExplicit,
+			By: cmp.Or(old.By, ByUser), At: at,
 			Name: old.Name, NameBy: old.NameBy, Notes: old.Notes, NotesAt: old.NotesAt,
 			NotesLastAt: old.NotesLastAt, AutoReviewPolicy: old.AutoReviewPolicy, Progress: dup(old.Progress),
 		}
@@ -300,6 +336,7 @@ func (o *Owner) Replace(ctx context.Context, w settings.ProfileEdit, profile any
 	}
 	// What was committed is one row of several: the next look reads the records whole.
 	o.unload()
+	o.dropRoles(ctx, outdated)
 	return name, project, nil
 }
 

@@ -17,11 +17,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/testhome"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // hubEnd wires n.peer to a fake hub that records transcript and live-text events.
@@ -123,6 +125,10 @@ func testNode(t testing.TB) (*Node, string) {
 	return n, home
 }
 
+const cacheFixtureBody = `{"model":"example-model","system":[{"type":"text","text":"fixture prompt","cache_control":{"type":"ephemeral","ttl":"1h"}}],"messages":[{"role":"user","content":"fixture"}],"max_tokens":100,"stream":true}`
+
+func cacheBase(p *nodeassistant.Process) string { return p.RunnerProc().Endpoints().CacheBase }
+
 // writeNodeClaudeSettings writes the claude- and assistant-settings.json a running node generates (not the hooks
 // plugins, which change how a start loads hooks). A Windows Claude start reads them for its PowerShell policy (#32725).
 func writeNodeClaudeSettings(t testing.TB, dir, bin string) {
@@ -146,44 +152,37 @@ func testNodeBeforePrepareHome(t testing.TB) (*Node, string) {
 	// Register directory removal before cleanup so it runs after the conversations stop.
 	_ = t.TempDir()
 	home := shortTempDir(t)
-	n := &Node{home: home, allowTempCodexHomes: true, dir: filepath.Join(home, ".persona"), paths: map[string]string{}, files: map[string]*transcript.File{},
-		panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), watches: map[string]*watch{}, state: &stateFile{Sessions: map[string]sessionState{}},
+	n := &Node{home: home, dir: filepath.Join(home, ".persona"),
+		panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), state: newRecords(),
 		// The scripted shell is ready as soon as the fake creates it. Tests of shell readiness opt back into
 		// observation with watchShell (shellsettle_test.go).
 		shellSettled: true, readyPoll: 20 * time.Millisecond,
 		// Work a turn leaves behind can log after its test ended (checkTurnUsage, once home is gone).
 		logger: log.New(io.Discard, "", 0)}
-	// A send looks at the box once after typing and confirms nothing: most fakes never write what was typed into the
-	// transcript, and would wait out the window (#6428). sendconfirm_test.go sets one.
+	n.SetUpdater(nil)
+	// Most fakes never write prompts to the transcript (#6428) or need real-terminal settle delays; sendconfirm_test.go sets Window.
 	n.claudeTiming = claude.DefaultPaneTiming()
 	n.claudeTiming.Window = 0
+	n.claudeTiming.Grace = 50 * time.Millisecond
+	n.claudeTiming.StaleSettle, n.claudeTiming.StalePoll = time.Second, 20*time.Millisecond
 	n.initFileEngines()
-	t.Cleanup(n.listPush.drain)
+	t.Cleanup(n.listPush.Drain)
 	t.Cleanup(n.resumeWait.Wait)
-	t.Cleanup(n.cursor.hooksWait.Wait)
-	t.Cleanup(n.starts.close)
+	t.Cleanup(n.sessionLaunch.Close)
 	// Runners survive a node restart. Stop them before the test removes home.
 	t.Cleanup(func() {
-		n.cacheWarmPool().close()
+		n.processes.WarmPool().Close()
 		n.stopHostedAssistants()
 	})
 	return n, home
 }
 
-// Close admission under the scheduler lock before waiting, including for late runtime callbacks.
-func (b *listPush) drain() {
-	b.mu.Lock()
-	b.stopped = true
-	b.mu.Unlock()
-	b.wg.Wait()
-}
-
 // Stop active, spare and retired conversations through their runners. A fake PID may belong to the test itself.
 func (n *Node) stopHostedAssistants() {
-	seen := map[*assistantProc]bool{}
-	var procs []*assistantProc
-	add := func(p *assistantProc) {
-		if p != nil && !seen[p] && p.runner != nil && p.runner.client != nil {
+	seen := map[*nodeassistant.Process]bool{}
+	var procs []*nodeassistant.Process
+	add := func(p *nodeassistant.Process) {
+		if p != nil && !seen[p] && p.RunnerProc() != nil && p.RunnerProc().Launched() {
 			seen[p] = true
 			procs = append(procs, p)
 		}
@@ -192,15 +191,15 @@ func (n *Node) stopHostedAssistants() {
 	for _, p := range n.processes.Active() {
 		add(p)
 	}
-	add(n.spare)
+	add(n.processes.Spare())
 	n.mu.Unlock()
-	liveAssistants.Range(func(k, _ any) bool {
-		if p := k.(*assistantProc); p.owner.Load() == n {
+	nodeassistant.EachLive(func(p *nodeassistant.Process) bool {
+		if ownerOf(p, nil) == n {
 			add(p)
 		}
 		return true
 	})
-	if left := stopAndWait(procs); left > 0 {
+	if left := nodeassistant.StopAndWait(procs, keeperStopGrace, keeperKillWait); left > 0 {
 		n.logf("test teardown: %d runner-hosted conversations still running after SIGKILL", left)
 	}
 }
@@ -226,12 +225,23 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 // waitWithin is waitFor with its own limit, for waits on real programs (the live tests) that take longer.
 func waitWithin(t *testing.T, d time.Duration, what string, ok func() bool) {
 	t.Helper()
+	waitFrom(t, d, 20*time.Millisecond, what, ok)
+}
+
+// waitClosely starts at 1 ms for property tests polling the final condition itself.
+func waitClosely(t *testing.T, d time.Duration, what string, ok func() bool) {
+	t.Helper()
+	waitFrom(t, d, time.Millisecond, what, ok)
+}
+func waitFrom(t *testing.T, d, pause time.Duration, what string, ok func() bool) {
+	t.Helper()
 	deadline := time.Now().Add(d)
 	for !ok() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(pause)
+		pause = min(2*pause, 20*time.Millisecond)
 	}
 }
 
@@ -246,7 +256,7 @@ func TestWatchCatchUpSendsEverything(t *testing.T) {
 	}
 	path := filepath.Join(dir, id+".jsonl")
 	writeCodexToolLines(t, path, 0, 10)
-	f, err := n.file(id)
+	f, err := n.files().Open(id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +265,7 @@ func TestWatchCatchUpSendsEverything(t *testing.T) {
 	}
 	writeCodexToolLines(t, path, 10, 700) // 1400 items while nobody watched
 	hub := withHub(t, n)
-	if err := n.watch(id, 10); err != nil {
+	if err := n.WatchFor(context.Background(), id, 10); err != nil {
 		t.Fatal(err)
 	}
 	defer n.unwatch(id)
@@ -291,7 +301,7 @@ func TestWatchPushesItemlessLines(t *testing.T) {
 	path := filepath.Join(dir, id+".jsonl")
 	writeCodexToolLines(t, path, 0, 3)
 	hub := withHub(t, n)
-	if err := n.watch(id, 0); err != nil {
+	if err := n.WatchFor(context.Background(), id, 0); err != nil {
 		t.Fatal(err)
 	}
 	defer n.unwatch(id)
@@ -312,7 +322,7 @@ func TestWatchFromZeroDoesNotPushHistory(t *testing.T) {
 	_ = os.MkdirAll(dir, 0o700)
 	writeCodexToolLines(t, filepath.Join(dir, id+".jsonl"), 0, 50)
 	hub := withHub(t, n)
-	if err := n.watch(id, 0); err != nil {
+	if err := n.WatchFor(context.Background(), id, 0); err != nil {
 		t.Fatal(err)
 	}
 	defer n.unwatch(id)
@@ -337,9 +347,9 @@ func TestQuickMetaCountsBigToolResultsAsActivity(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, _ := os.Stat(path)
-	m := readQuickMeta(path, st)
-	if want := time.Date(2026, 1, 1, 0, 3, 0, 0, time.UTC); !m.activity.Equal(want) {
-		t.Fatalf("activity %v, want %v (the big tool result)", m.activity, want)
+	m := metadata.Read(path, st)
+	if want := time.Date(2026, 1, 1, 0, 3, 0, 0, time.UTC); !m.Tail().Activity.Equal(want) {
+		t.Fatalf("activity %v, want %v (the big tool result)", m.Tail().Activity, want)
 	}
 }
 
@@ -349,27 +359,57 @@ func TestParsedTranscriptsAreEvicted(t *testing.T) {
 	dir := filepath.Join(home, ".claude", "projects", "-work")
 	_ = os.MkdirAll(dir, 0o700)
 	id := func(i int) string { return fmt.Sprintf("11111111-2222-3333-4444-%012d", i) }
-	total := maxFiles + 4
+	total := stream.MaxFiles + 4
 	for i := 0; i < total; i++ {
 		writeCodexToolLines(t, filepath.Join(dir, id(i)+".jsonl"), 0, 1)
 	}
 	withHub(t, n)
-	if err := n.watch(id(0), 0); err != nil {
+	if err := n.WatchFor(context.Background(), id(0), 0); err != nil {
 		t.Fatal(err)
 	}
 	defer n.unwatch(id(0))
 	seedLiveAgent(n, id(1), host.Agent{})
 	for i := 1; i < total; i++ {
-		if _, err := n.file(id(i)); err != nil {
+		if _, err := n.files().Open(id(i)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if len(n.files) != maxFiles {
-		t.Fatalf("%d parsed transcripts kept, want %d", len(n.files), maxFiles)
+	if n.localTranscripts.Files().Count() != stream.MaxFiles {
+		t.Fatalf("%d parsed transcripts kept, want %d", n.localTranscripts.Files().Count(), stream.MaxFiles)
 	}
-	if n.files[id(0)] == nil || n.files[id(1)] == nil || n.files[id(total-1)] == nil || n.files[id(2)] != nil {
+	if n.localTranscripts.Files().Get(id(0)) == nil || n.localTranscripts.Files().Get(id(1)) == nil || n.localTranscripts.Files().Get(id(total-1)) == nil || n.localTranscripts.Files().Get(id(2)) != nil {
 		t.Fatal("want the watched one, the live one and the newest kept, the oldest offline one dropped")
+	}
+}
+
+// swap replaces a package var for the test and restores it on cleanup; many staying node tests share it.
+func swap[T any](t *testing.T, v *T, to T) {
+	t.Helper()
+	old := *v
+	*v = to
+	t.Cleanup(func() { *v = old })
+}
+
+// mustErr fails the test with err when it is non-nil, keeping setup blocks to one call.
+func mustErr(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	deadline := time.After(3 * time.Second)
+	for !ok() {
+		select {
+		case <-tick.C:
+		case <-deadline:
+			t.Fatalf("never: %s", what)
+		}
 	}
 }

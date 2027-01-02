@@ -4,6 +4,7 @@ import { credentialOwner, errorText, isAppTooOld } from "./api";
 import { CompleteSessions } from "./complete-sessions";
 import { afterFirstMessages, isMainFirstScreenPending } from "./first-screen-gate";
 import { heldOnlyNeeds } from "./attention-reads";
+import { isSessionHidden } from "./hidden-sessions";
 import { supervisorHeldOnly } from "./supervisor-held";
 import { quietUnread } from "./agent-filter";
 import { activityOf, backgroundWaiting, stateOf } from "./format";
@@ -22,9 +23,10 @@ import { sideFoldOn } from "./side-fold";
 import { heldLaunchRows, observeLaunchRows } from "./launch-handoff";
 import { cardSessionRow, getState, onHubEvent, subscribe, useStore, type State } from "./store";
 import { AWAY_HINT_MS, onPageBack, pageAway, SESSIONS_LIST_FEATURE, type ListCounts } from "./session-list";
-import { runtimeAgents, runtimeSessions, supportsPagedAgents } from "./runtime-list";
+import { runtimeAgents, runtimeIdentity, runtimeSessions, supportsPagedAgents } from "./runtime-list";
 import { heldRows } from "./seen-outbox";
 import { holdNotedSeen } from "./seen-rows";
+import { isResumed } from "./reconnect";
 import type { Interaction, Session } from "./types";
 
 /** #8578: a directory-hidden session's pending cards leave the card lists and counts (Needs you, the sidebar, the Inbox,
@@ -33,11 +35,17 @@ import type { Interaction, Session } from "./types";
  *  also stay out of these aggregate lists and counts; conversation pages read the store directly and retain both cards. */
 export function directoryVisibleCards(cards: Interaction[]): Interaction[] {
   const visible = cards.filter((ix) => !ix.mirror_of && !cardSessionRow(ix.machine_id, ix.session_id)?.hidden_by_directory);
-  return visible.length === cards.length ? cards : visible;
+  const shown = visible.some((ix) => cardSessionRow(ix.machine_id, ix.session_id)?.session_hidden)
+    ? visible.filter((ix) => !cardSessionRow(ix.machine_id, ix.session_id)?.session_hidden)
+    : visible;
+  return shown.length === cards.length ? cards : shown;
 }
 
 // Filter before folding: a hidden parent must not swallow a visible child, or a hidden child raise its parent’s state.
-const directoryVisible = (rows: Session[]) => rows.some((s) => s.hidden_by_directory) ? rows.filter((s) => !s.hidden_by_directory) : rows;
+const directoryVisible = (rows: Session[]) => {
+  const dir = rows.some((s) => s.hidden_by_directory) ? rows.filter((s) => !s.hidden_by_directory) : rows;
+  return dir.some((s) => s.session_hidden) ? dir.filter((s) => !s.session_hidden) : dir;
+};
 
 // Several readers derive the same lists from the same store values in one commit (the Agents block, the sidebar's
 // counts and its pages), and each reader's useMemo did the work again, so every hub push (a working agent's new last
@@ -63,9 +71,9 @@ function shareRecent<A extends readonly unknown[], R>(compute: (...args: A) => R
 
 const flatRows = shareRecent((by: Record<string, Session[]>) => Object.values(by).flat());
 const launchHeld = shareRecent((rows: Session[], launches: Parameters<typeof heldLaunchRows>[1]) => heldLaunchRows(rows, launches, Date.now()));
-// listedAgents also reads the default manager and whether side sessions fold: both are part of the key.
-const listedShared = shareRecent((rows: Session[], cards: readonly Interaction[], mutes: AgentMutes | undefined, _manager: string, _sides: boolean) =>
-  listedAgents(rows, cards, mutes));
+// listedAgents also reads the default manager, whether side sessions fold, and whether hidden rows are opted in: all are part of the key.
+const listedShared = shareRecent((rows: Session[], cards: readonly Interaction[], mutes: AgentMutes | undefined, _manager: string, _sides: boolean, includeHidden: boolean) =>
+  listedAgents(rows, cards, mutes, includeHidden));
 
 // An unrelated fleet update must preserve memoized list rows. For an unchanged
 // session only its external cards, delegation and mute can change the view.
@@ -79,7 +87,7 @@ function withLegacyView(session: Session, view: AgentView): Session {
 }
 
 /** Apply the old-manager fallback before excluding hidden rows or folding children. */
-export function listedAgents(rows: Session[], cards: readonly Interaction[] = [], mutes?: AgentMutes): Session[] {
+export function listedAgents(rows: Session[], cards: readonly Interaction[] = [], mutes?: AgentMutes, includeHidden = false): Session[] {
   rows = rows.filter((s) => !s.unlisted);
   let sessions = rows;
   if (rows.some((s) => !s.view)) {
@@ -98,8 +106,13 @@ export function listedAgents(rows: Session[], cards: readonly Interaction[] = []
     }
     sessions = rows.map((s) => resolved.get(s) ?? s);
   }
+  if (includeHidden) {
+    const ordinary = foldRows(sessions).filter((s) => !s.assistant && !s.archived).filter((s) => !s.hidden_in_agents);
+    const moved = sessions.filter((s) => Boolean(s.assistant && s.listed_in_agents && !s.archived)).filter((s) => !s.hidden_in_agents);
+    return moved.length ? [...ordinary, ...moved] : ordinary;
+  }
   const ordinary = foldRows(directoryVisible(sessions)).filter((s) => !s.assistant && !s.archived).filter((s) => !s.hidden_in_agents);
-  const moved = sessions.filter((s) => Boolean(s.assistant && s.listed_in_agents && !s.archived && !s.hidden_by_directory)).filter((s) => !s.hidden_in_agents);
+  const moved = sessions.filter((s) => Boolean(s.assistant && s.listed_in_agents && !s.archived && !s.hidden_by_directory)).filter((s) => !s.hidden_in_agents).filter((s) => !s.session_hidden);
   return moved.length ? [...ordinary, ...moved] : ordinary;
 }
 
@@ -113,7 +126,7 @@ export function useAgentSessions(): Session[] {
   const cards = useStore((s) => s.interactions);
   const mutes = useStore((s) => s.mutes);
   // folded before the assistant's conversations go: a child folded under one of them is no Agent of its own either
-  return useMemo(() => listedShared(launchHeld(bounded ? summaries : flatRows(by), launches), cards, mutes, defaultManager(), sideFoldOn()), [by, summaries, bounded, launches, cards, mutes]);
+  return useMemo(() => listedShared(launchHeld(bounded ? summaries : flatRows(by), launches), cards, mutes, defaultManager(), sideFoldOn(), false), [by, summaries, bounded, launches, cards, mutes]);
 }
 
 /** The complete list as its readers get it: `error` says why it has not loaded (its read failed; it is read again in a
@@ -126,32 +139,60 @@ const FULL_LIST_RETRY_MS = 5_000;
 const FULL_LIST_REFRESH_MS = 3_000;
 
 // A short handoff window covers Sidebar → AgentsPage and StrictMode remounts, not a permanent
-// full-list cache. Only the active credential partition can own this one shared transport.
+// full-list cache. Only the active credential partition can own each scoped transport; the
+// opt-in `includeHidden` transport stays strictly isolated from default readers.
 const FULL_LIST_GRACE_MS = 1_000;
-let fullSnapshot = { ...EMPTY_FULL_LIST, epoch: 0 };
-const fullListeners = new Set<() => void>();
-const subscribeFull = (listener: () => void) => {
-  fullListeners.add(listener);
-  return () => { fullListeners.delete(listener); };
-};
-const fullChanged = () => fullListeners.forEach((listener) => listener());
-const getFullSnapshot = () => fullSnapshot;
-let fullCache: ReturnType<typeof createFullCache> | undefined;
 
-function createFullCache(owner: string) {
-  let stopped = false, consumers = 0, pending = false, dirty = false, urgent = false;
+interface FullListSlot {
+  readonly includeHidden: boolean;
+  snapshot: typeof EMPTY_FULL_LIST & { epoch: number };
+  readonly listeners: Set<() => void>;
+  readonly subscribe: (listener: () => void) => () => void;
+  readonly getSnapshot: () => typeof EMPTY_FULL_LIST & { epoch: number };
+  readonly changed: () => void;
+  cache: ReturnType<typeof createFullCache> | undefined;
+}
+
+function createFullSlot(includeHidden: boolean): FullListSlot {
+  const listeners = new Set<() => void>();
+  const slot: FullListSlot = {
+    includeHidden,
+    snapshot: { ...EMPTY_FULL_LIST, epoch: 0 },
+    listeners,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    getSnapshot: () => slot.snapshot,
+    changed: () => listeners.forEach((listener) => listener()),
+    cache: undefined,
+  };
+  return slot;
+}
+
+const defaultFullSlot = createFullSlot(false);
+const hiddenFullSlot = createFullSlot(true);
+const fullSlotFor = (includeHidden: boolean) => (includeHidden ? hiddenFullSlot : defaultFullSlot);
+
+function createFullCache(owner: string, slot: FullListSlot) {
+  let stopped = false, consumers = 0, pending = false, urgent = false;
+  let dirty: boolean | string = false;
   let waiting = false, started = false;
   let nextReadAt = 0;
   let controller: AbortController | undefined;
-  const complete = new CompleteSessions();
+  const complete = new CompleteSessions(undefined, slot.includeHidden ? { includeHidden: true } : undefined);
   let retry: ReturnType<typeof setTimeout> | undefined;
   let trailing: ReturnType<typeof setTimeout> | undefined;
   let expiry: ReturnType<typeof setTimeout> | undefined;
   const hidden = () => document.visibilityState === "hidden";
   const valid = () => !stopped && credentialOwner() === owner && getState().features.includes(SESSIONS_LIST_FEATURE);
-  const read = async (immediate = false) => {
+  const read = async (immediate = false, rev?: string) => {
     if (!started || !valid() || isAppTooOld()) return;
-    if (!consumers || pending || (!immediate && hidden())) { dirty = true; urgent ||= immediate; return; }
+    if (!consumers || pending || (!immediate && hidden())) {
+      dirty = rev && dirty !== true ? rev : true;
+      urgent ||= immediate;
+      return;
+    }
     // nobody looking at the page (pageAway): AWAY_HINT_MS after the last read, until it is looked at again (onVis)
     const delay = nextReadAt + (pageAway() ? AWAY_HINT_MS - FULL_LIST_REFRESH_MS : 0) - Date.now();
     if (!immediate && delay > 0) {
@@ -175,11 +216,11 @@ function createFullCache(owner: string) {
       const result = await complete.read(controller.signal);
       if (valid()) observeLaunchRows(result.sessions);
       // An unchanged delta leaves the published snapshot (and its older base, which only widens the overlay) as it is.
-      if (valid() && (result.changed || !fullSnapshot.loaded)) {
+      if (valid() && (result.changed || !slot.snapshot.loaded)) {
         const sessions = result.sessions;
-        fullSnapshot = { sessions, loaded: true, error: "", base, epoch: fullSnapshot.epoch };
+        slot.snapshot = { sessions, loaded: true, error: "", base, epoch: slot.snapshot.epoch };
         holdNotedSeen(sessions);
-        fullChanged();
+        slot.changed();
       }
     } catch (e) {
       // An initial failure or quiet disconnected hub still needs a retry. During grace, retain
@@ -187,9 +228,9 @@ function createFullCache(owner: string) {
       if (valid()) {
         // with nothing loaded yet the list says why (audit item 4: it stayed blank); a loaded list keeps its rows
         const error = errorText(e);
-        if (!fullSnapshot.loaded && fullSnapshot.error !== error) {
-          fullSnapshot = { ...fullSnapshot, error };
-          fullChanged();
+        if (!slot.snapshot.loaded && slot.snapshot.error !== error) {
+          slot.snapshot = { ...slot.snapshot, error };
+          slot.changed();
         }
         if (!isAppTooOld()) {
           dirty = true;
@@ -199,6 +240,7 @@ function createFullCache(owner: string) {
     } finally {
       pending = false;
       nextReadAt = Date.now() + FULL_LIST_REFRESH_MS;
+      if (typeof dirty === "string" && complete.holds(dirty)) dirty = false;
       if (valid() && consumers && dirty && retry === undefined) void read(urgent);
     }
   };
@@ -209,9 +251,12 @@ function createFullCache(owner: string) {
     void read(true);
   };
   const off = ["sessions_list", "session", "sessions", "sessions_delta", "hello"].map((event) => onHubEvent(event, (msg) => {
+    const rev = event === "sessions_list" && typeof msg?.revision === "string" ? msg.revision : undefined;
     // A hint for the revision this copy already holds (the one on connect, a burst's repeat) needs no read.
-    if (event === "sessions_list" && complete.holds(msg?.revision)) return;
-    void read(event === "hello");
+    if (rev && complete.holds(rev)) return;
+    // Resumed hello replays every broadcast missed since the cursor; skip an immediate read when already loaded.
+    if (event === "hello" && msg && isResumed(msg) && slot.snapshot.loaded && complete.checkpoint) return;
+    void read(event === "hello", rev);
   }));
   const onVis = () => {
     if (trailing !== undefined && !pageAway()) { // looked at again: the away wait gives way to the shown one
@@ -231,9 +276,9 @@ function createFullCache(owner: string) {
     clearTimeout(expiry);
     offBack();
     off.forEach((unsubscribe) => unsubscribe());
-    fullCache = undefined;
-    fullSnapshot = { ...EMPTY_FULL_LIST, epoch: fullSnapshot.epoch + 1 };
-    fullChanged();
+    if (slot.cache?.owner === owner) slot.cache = undefined;
+    slot.snapshot = { ...EMPTY_FULL_LIST, epoch: slot.snapshot.epoch + 1 };
+    slot.changed();
   };
   // Keep this fence subscribed through grace: a reset followed by the same login must not
   // revive an old snapshot, even when React batches both store publications into one commit.
@@ -250,7 +295,7 @@ function createFullCache(owner: string) {
           waiting = true;
           void afterFirstMessages().then(start);
         }
-      } else if (!pending && (dirty || !fullSnapshot.loaded) && retry === undefined) void read(urgent || !fullSnapshot.loaded);
+      } else if (!pending && (dirty || !slot.snapshot.loaded) && retry === undefined) void read(urgent || !slot.snapshot.loaded);
       return () => {
         if (stopped || --consumers) return;
         clearTimeout(retry);
@@ -267,9 +312,9 @@ function createFullCache(owner: string) {
       if (stopped) return;
       clearTimeout(retry);
       retry = undefined;
-      if (fullSnapshot.error) {
-        fullSnapshot = { ...fullSnapshot, error: "" };
-        fullChanged();
+      if (slot.snapshot.error) {
+        slot.snapshot = { ...slot.snapshot, error: "" };
+        slot.changed();
       }
       void read(true);
     },
@@ -278,28 +323,30 @@ function createFullCache(owner: string) {
 
 /** The complete list's Retry: read it again now (lib/sessions.ts reads a failed one again by itself every few seconds). */
 export function retryFullAgentSessions() {
-  fullCache?.again();
+  defaultFullSlot.cache?.again();
+  hiddenFullSlot.cache?.again();
 }
 
 /** Pins, grouping and the per-assistant lists need complete rows, including agents outside the bounded first page.
  * Consumers share a scoped snapshot and request, released shortly after the last one leaves. Passive shell readers
  * can defer the initial request until the main conversation's first screen. Folded like
- * useAgentSessions: no child session folded under a listed one, each parent in its folded state. */
-export function useFullAgentSessions(on = true, defer = false): FullAgentSessions {
-  const full = useCompleteAgentSessions(on, defer);
+ * useAgentSessions: no child session folded under a listed one, each parent in its folded state.
+ * Pass `includeHidden = true` only for an explicit opt-in view that temporarily displays hidden sessions. */
+export function useFullAgentSessions(on = true, defer = false, includeHidden = false): FullAgentSessions {
+  const full = useCompleteAgentSessions(on, defer, includeHidden);
   const cards = useStore((s) => s.interactions);
   const mutes = useStore((s) => s.mutes);
-  return useMemo(() => fullListed(full, cards, mutes, defaultManager(), sideFoldOn()), [full, cards, mutes]);
+  return useMemo(() => fullListed(full, cards, mutes, defaultManager(), sideFoldOn(), includeHidden), [full, cards, mutes, includeHidden]);
 }
 
-const fullListed = shareRecent((full: FullAgentSessions, cards: readonly Interaction[], mutes: AgentMutes | undefined, manager: string, sides: boolean) => {
-  const sessions = listedShared(full.sessions, cards, mutes, manager, sides);
+const fullListed = shareRecent((full: FullAgentSessions, cards: readonly Interaction[], mutes: AgentMutes | undefined, manager: string, sides: boolean, includeHidden: boolean) => {
+  const sessions = listedShared(full.sessions, cards, mutes, manager, sides, includeHidden);
   return sessions === full.sessions ? full : { sessions, loaded: full.loaded, error: full.error };
 });
 
 /** The complete roster before folding or hiding rows, for pickers that apply their own eligibility rules. */
-export function useCompleteAgentSessions(on: boolean, defer = false): FullAgentSessions {
-  const full = useHubCompleteAgentSessions(on, defer);
+export function useCompleteAgentSessions(on: boolean, defer = false, includeHidden = false): FullAgentSessions {
+  const full = useHubCompleteAgentSessions(on, defer, includeHidden);
   // the agents seen on this page that the complete list's last read still has Unread: seen in every reader of it (the
   // row, the quick filters' counts, the groups' unread counts) at once, not when it is read again (lib/seen-outbox.ts)
   const marks = useStore((s) => s.seen);
@@ -311,21 +358,22 @@ const seenHeld = shareRecent((full: FullAgentSessions, marks: Parameters<typeof 
   return sessions === full.sessions ? full : { ...full, sessions };
 });
 
-function useHubCompleteAgentSessions(on: boolean, defer: boolean): FullAgentSessions {
+function useHubCompleteAgentSessions(on: boolean, defer: boolean, includeHidden = false): FullAgentSessions {
   const by = useStore((s) => s.sessions);
   const launches = useStore((s) => s.launches);
   const bounded = useStore((s) => s.features.includes(SESSIONS_LIST_FEATURE));
   const loaded = useStore((s) => s.loaded);
-  const snapshot = useSyncExternalStore(subscribeFull, getFullSnapshot, getFullSnapshot);
+  const slot = fullSlotFor(includeHidden);
+  const snapshot = useSyncExternalStore(slot.subscribe, slot.getSnapshot, slot.getSnapshot);
   const owner = on ? credentialOwner() : "";
-  const full = fullCache?.owner === owner ? snapshot : EMPTY_FULL_LIST;
+  const full = slot.cache?.owner === owner ? snapshot : EMPTY_FULL_LIST;
   useEffect(() => {
     // Hello confirms paging support. A main-screen sidebar can wait; a page or an active filter can start it now.
     if (!on || !bounded) return;
-    if (fullCache && fullCache.owner !== owner) fullCache.dispose();
-    fullCache ??= createFullCache(owner);
-    return fullCache.retain(defer);
-  }, [on, bounded, owner, snapshot.epoch, defer]);
+    if (slot.cache && slot.cache.owner !== owner) slot.cache.dispose();
+    slot.cache ??= createFullCache(owner, slot);
+    return slot.cache.retain(defer);
+  }, [on, bounded, owner, snapshot.epoch, defer, slot]);
   return useMemo(() => completeRows(on, bounded, loaded, full, by, launches), [on, bounded, loaded, full, by, launches]);
 }
 
@@ -342,12 +390,11 @@ const completeRows = shareRecent((on: boolean, bounded: boolean, loaded: boolean
   }
   // Reflect actions on retained details (rename, mark seen) without copying the complete list into the store.
   // Unchanged cached details may predate this HTTP snapshot, so only apply rows changed since its request.
-  const key = (s: Session) => JSON.stringify([s.machine_id, s.session_id]);
-  const before = new Map(Object.values(full.base).flat().map((s) => [key(s), s]));
-  const current = new Map(Object.values(by).flat().map((s) => [key(s), s]));
-  const sessions = heldLaunchRows(full.sessions.filter((s) => !before.has(key(s)) || current.has(key(s))).map((s) => {
-    const next = current.get(key(s));
-    return next && !next.unlisted && next !== before.get(key(s)) ? next : s;
+  const before = new Map(flatRows(full.base).map((s) => [runtimeIdentity(s), s]));
+  const current = new Map(flatRows(by).map((s) => [runtimeIdentity(s), s]));
+  const sessions = heldLaunchRows(full.sessions.filter((s) => !before.has(runtimeIdentity(s)) || current.has(runtimeIdentity(s))).map((s) => {
+    const id = runtimeIdentity(s), next = current.get(id);
+    return next && !next.unlisted && next !== before.get(id) ? next : s;
   }), launches, Date.now());
   return { sessions, loaded: full.loaded, error: full.error };
 });
@@ -362,7 +409,7 @@ export function stateCounts(all: Session[], interactions: readonly Interaction[]
   // it is counted Working, as the overview lists it, in neither the number nor the badge (the hub's `supervisor_held`)
   const held = supervisorHeldOnly(interactions);
   for (const s of all) {
-    if (s.hidden_by_directory || s.hidden_in_agents) continue;
+    if (isSessionHidden(s) || s.hidden_in_agents) continue;
     const st = stateOf(s);
     if (s.view?.counted) { c.needs++; c.badge++; }
     if (s.view && st === "needs_you") continue;
@@ -384,21 +431,25 @@ export function stateCounts(all: Session[], interactions: readonly Interaction[]
  *  cards a task's supervisor holds (`supervisor_held`, apart from `held_needs`): Working here, as stateCounts counts
  *  them, in neither the number nor the badge, graded or not. */
 export function boundedCounts(counts: Pick<ListCounts, "state" | "background_waiting" | "held_needs" | "supervisor_held" | "agent_introduced_unread" | "background_unread">, grading: boolean, hideAgentIntroducedUnread = false, selectiveOnly = false) {
-  const supervised = Math.max(0, Math.min(counts.supervisor_held ?? 0, counts.state.needs_you ?? 0));
-  const needs = Math.max(0, (counts.state.needs_you ?? 0) - supervised);
+  const { state: s, background_waiting: bw = 0, held_needs: hn = 0, supervisor_held: sh = 0, agent_introduced_unread: aiu = 0, background_unread: bu = 0 } = counts;
+  const rawNeeds = s.needs_you ?? 0, rawWork = s.working ?? 0, rawUnread = s.unread ?? 0;
+  const supervised = Math.max(0, Math.min(sh, rawNeeds));
+  const needs = Math.max(0, rawNeeds - supervised);
   // the hub leaves the ones that only wait in the background in state.working for older apps (protocol.md "Counts")
-  const waiting = Math.min(counts.background_waiting ?? 0, counts.state.working ?? 0);
-  const badge = grading ? Math.max(0, needs - (counts.held_needs ?? 0)) : needs;
-  const rawUnread = counts.state.unread ?? 0;
-  const foldedUnread = selectiveOnly ? (counts.background_unread ?? 0) : (counts.agent_introduced_unread ?? 0);
-  const unread = hideAgentIntroducedUnread ? Math.max(0, rawUnread - foldedUnread) : rawUnread;
-  return { needs, working: (counts.state.working ?? 0) - waiting + supervised, waiting, unread, badge };
+  const waiting = Math.min(bw, rawWork);
+  return {
+    needs,
+    working: rawWork - waiting + supervised,
+    waiting,
+    unread: hideAgentIntroducedUnread ? Math.max(0, rawUnread - (selectiveOnly ? bu : aiu)) : rawUnread,
+    badge: grading ? Math.max(0, needs - hn) : needs,
+  };
 }
 
 /** `badge` without `open`, the agent on screen: it says it is waiting itself, so a count of only it would tell nothing.
  *  `quietCounted`: `badge` is the hub's own count, which has quiet agents in it. `held`: open agent was excluded for grading. */
 export function othersWaiting(badge: number, open: Session | undefined, quietCounted = false, held = false): number {
-  return Math.max(0, badge - (open && (!open.assistant || open.listed_in_agents) && !open.hidden_by_directory && !open.hidden_in_agents && (open.view ? open.view.counted : (quietCounted || !open.quiet) && !held && foldedState(open) === "needs_you") ? 1 : 0));
+  return Math.max(0, badge - (open && (!open.assistant || open.listed_in_agents) && !isSessionHidden(open) && !open.hidden_in_agents && (open.view ? open.view.counted : (quietCounted || !open.quiet) && !held && foldedState(open) === "needs_you") ? 1 : 0));
 }
 
 const scopedAgentCounts = () => runtimeAgents.getSnapshot().counts;
@@ -477,5 +528,5 @@ export function retryAgentList() {
     listFailed = false;
     void runtimeSessions.load().catch(() => {});
   }
-  if (!fullSnapshot.loaded) retryFullAgentSessions();
+  if (!defaultFullSlot.getSnapshot().loaded || (hiddenFullSlot.cache && !hiddenFullSlot.getSnapshot().loaded)) retryFullAgentSessions();
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agents"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -43,8 +44,8 @@ func TestOrcaLiveReadOnly(t *testing.T) {
 	t.Logf("Orca %s, runtime protocol %d (client floor %d)", st.AppVersion, st.RuntimeProtocolVersion,
 		st.MinCompatibleRuntimeClientVersion)
 	h := newOrcaHost(c)
-	n := &Node{home: home, paths: map[string]string{}, panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil),
-		panePIDs: map[string]panePID{}, state: newState(), cdirs: newClaudeDirs()}
+	n := &Node{home: home, panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil),
+		panePIDs: map[string]panePID{}, state: newRecords()}
 	n.hosts = host.NewRegistry(h)
 	start := time.Now()
 	if err := n.refreshHosts(ctx); err != nil {
@@ -62,7 +63,7 @@ func TestOrcaLiveReadOnly(t *testing.T) {
 		}
 		if len(procs) > 0 {
 			pid = procs[0]
-			fileID = readClaudeSessionID(filepath.Join(home, ".claude", "sessions", strconv.Itoa(pid)+".json"))
+			fileID = nodeclient.ReadClaudeSessionID(filepath.Join(home, ".claude", "sessions", strconv.Itoa(pid)+".json"))
 		}
 		check := "ok"
 		if a.Agent == "claude" && fileID != id {

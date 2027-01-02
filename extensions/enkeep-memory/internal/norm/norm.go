@@ -159,6 +159,19 @@ var ellipsis = regexp.MustCompile(`……|…|\.\.\.+|\[\.\.\.\]`)
 // whole line: a two-character quote matches almost anything.
 const MinFragment = 4
 
+// CanonicalSegments splits quote on ellipsis delimiters and returns the ordered
+// non-empty canonical fragments matching Match's segmentation semantics.
+func CanonicalSegments(quote string) []string {
+	frags := ellipsis.Split(quote, -1)
+	out := make([]string, 0, len(frags))
+	for _, f := range frags {
+		if qf := Q(f); qf != "" {
+			out = append(out, qf)
+		}
+	}
+	return out
+}
+
 // Match says whether quote is in line: every fragment of the quote (split at an ellipsis) is in the canonical
 // line, in order, without overlapping. A fragment shorter than MinFragment counts only when it is the whole line.
 // partial is true when the quote used an ellipsis.
@@ -187,10 +200,11 @@ func Match(quote, line string) (ok, partial bool) {
 
 // Line is a knowledge-base message line ("14:03 SynthPol: text", as kb.day gives it without the leading "- ").
 type Line struct {
-	N       int
-	Time    string
-	Speaker string
-	Body    string
+	N               int
+	Time            string
+	Speaker         string
+	Body            string
+	AutomatedAuthor bool `json:",omitempty"` // a source-reported bot or app account
 }
 
 var lineRe = regexp.MustCompile(`^(\d{1,2}:\d{2}) ([^:\n]{1,80}?): ?(?s)(.*)$`)
@@ -205,6 +219,10 @@ func Parse(n int, text string) Line {
 
 // Me is the speaker name the knowledge base writes for the owner's own messages.
 const Me = "我"
+
+// UnverifiedSpeaker marks a human-role line whose sender cannot be established.
+// It is neither a verified owner nor proof of another speaker or automation.
+const UnverifiedSpeaker = "来源待核"
 
 // Tokens estimates the model tokens of a text: about 1.1 a CJK character and one per 3.5 other characters, the
 // conservative estimate for mixed Chinese and English text.

@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// The processing-conversation entry exists only when its handling session has both usable identifiers.
 @MainActor

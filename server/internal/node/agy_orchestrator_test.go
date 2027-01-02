@@ -14,6 +14,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -48,7 +50,7 @@ func TestAgyOwnerSendPreservesOrchestratorChoice(t *testing.T) {
 			hello["caps"].(map[string]any)["model"] = true
 			companion := dialRuntime(t, n, hello)
 			const sid = "agy-11111111-2222-4333-8444-555555555555"
-			n.state.put(sid, sessionState{Cwd: n.home, Launcher: agyAgent, RuntimeAssistant: assistant})
+			recordtest.Put(n.state, sid, recordtest.Row{Cwd: n.home, Launcher: agyAgent, RuntimeAssistant: assistant})
 			if err := companion.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{{
 				SessionID: sid, Cwd: n.home, Status: proto.StatusIdle, Model: "gemini-pro-orchestrator-neon",
 			}}}); err != nil {
@@ -59,7 +61,7 @@ func TestAgyOwnerSendPreservesOrchestratorChoice(t *testing.T) {
 			roles := &proto.OrchestratorConfig{Planner: "gemini-4-neon-xhigh", Executor: "gemini-4-hydrogen-medium"}
 			if _, err := nodeCall(t, n, "session.send", map[string]any{
 				"session_id": sid, "text": "Continue", "model": "gemini-4-neon-high", "orchestrator": roles,
-			}); rpcCode(err) != "orchestrator_requires_orchestrator_model" {
+			}); runtimeextras.RPCCode(err) != "orchestrator_requires_orchestrator_model" {
 				t.Fatalf("incompatible model error = %v", err)
 			}
 			choices := []struct {
@@ -305,15 +307,6 @@ func TestAgyPaneModesAndSessionModesFailClosed(t *testing.T) {
 func TestAgyModelRunOrchestratorSettingsAndValidation(t *testing.T) {
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
 	n, _ := testNode(t)
-
-	// Warm ACP pool must bypass whenever Orchestrator overrides are present.
-	if _, handled, err := n.agyRuns().modelRunAgyWarm(context.Background(), proto.ModelRunParams{
-		Launcher:     "agy",
-		Model:        "gemini-pro-orchestrator-neon",
-		Orchestrator: &proto.OrchestratorConfig{Planner: "gemini-4-neon-xhigh"},
-	}, false, errors.New("timeout")); handled || err != nil {
-		t.Fatalf("expected modelRunAgyWarm bypass, got handled=%v err=%v", handled, err)
-	}
 
 	rawSettings, err := modelpool.AgyModelRunSettingsFrom(n.agyDataRoot(), "gemini", &proto.OrchestratorConfig{
 		Planner:  "gemini-4-neon-xhigh",

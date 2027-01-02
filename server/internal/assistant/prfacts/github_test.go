@@ -421,6 +421,18 @@ func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
 			wantDigest:      "go archguard delta gate:cancelled",
 		},
 		{
+			name: "timed out run is not a real failure either",
+			pages: []string{`{"total_count":2,"check_runs":[` +
+				`{` + gha + `"id":100,"name":"Go Tests","status":"completed","conclusion":"timed_out","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}},` +
+				`{` + gha + `"id":101,"name":"Lint","status":"completed","conclusion":"failure","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}}` +
+				`]}`},
+			wantChecks:      "failure",
+			wantFailingName: "Go Tests, Lint",
+			wantFailingID:   100,
+			wantFailingCnt:  2,
+			wantDigest:      "go tests:cancelled,lint",
+		},
+		{
 			name: "mixed checks report only the genuinely failing check",
 			pages: []string{`{"total_count":3,"check_runs":[` +
 				`{` + gha + `"id":201,"name":"Go archguard Delta Gate","status":"completed","conclusion":"success","started_at":"2026-12-17T22:40:27Z","check_suite":{"id":20}},` +
@@ -702,6 +714,137 @@ func TestReadGitHubChecksTimedOutJobNotHiddenBySameNamedJobInOtherWorkflow(t *te
 			fc := got.FailingCheck()
 			if got.Checks() != "failure" || fc.Name() != "build" || fc.Digest() != "build:cancelled" {
 				t.Fatalf("Checks()=%q name=%q digest=%q, want failure/build/build:cancelled", got.Checks(), fc.Name(), fc.Digest())
+			}
+		})
+	}
+}
+
+func TestReadGitHubChecksPendingWorkflowRunWithoutMatchingJob(t *testing.T) {
+	const noStatus = `{"state":"success","total_count":0}`
+	oldGate := checkRunJSON(101, "Go archguard Delta Gate", "completed", "cancelled",
+		"2026-12-28T08:11:27Z", "2026-12-28T08:11:27Z", 10, 1000)
+	oldChecks := checkRunJSON(102, "Go archguard Checks", "completed", "cancelled",
+		"2026-12-28T08:11:26Z", "2026-12-28T08:11:26Z", 10, 1000)
+	newOtherJob := checkRunJSON(201, "Python Static Delta Guards", "completed", "success",
+		"2026-12-28T08:16:05Z", "2026-12-28T08:16:22Z", 20, 2000)
+	newUnrelatedJob := checkRunJSON(203, "Core UI Governance", "completed", "success",
+		"2026-12-28T08:16:05Z", "2026-12-28T08:16:22Z", 20, 2000)
+	newSameName := checkRunJSON(202, "Go archguard Delta Gate", "in_progress", "",
+		"2026-12-28T08:35:38Z", "", 20, 2000)
+	realFailure := checkRunJSON(301, "TestDistBudget measured ceiling", "completed", "failure",
+		"2026-12-28T08:17:24Z", "2026-12-28T08:18:45Z", 30, 3000)
+	ranCancelledGate := checkRunJSON(104, "Python Static Delta Guards", "completed", "cancelled",
+		"2026-12-28T18:54:35Z", "2026-12-28T18:57:36Z", 10, 1000)
+	timeoutGate := checkRunJSON(103, "iOS build", "completed", "cancelled",
+		"2026-12-28T08:00:00Z", "2026-12-28T08:30:00Z", 10, 1000)
+
+	workflowRuns := func(newWorkflowID int64, newStatus string) string {
+		return fmt.Sprintf(`{"total_count":3,"workflow_runs":[`+
+			`{"id":1000,"workflow_id":1001,"check_suite_id":10,"status":"completed","conclusion":"cancelled","created_at":"2026-12-28T08:11:24Z"},`+
+			`{"id":2000,"workflow_id":%d,"check_suite_id":20,"status":%q,"created_at":"2026-12-28T08:16:00Z"},`+
+			`{"id":3000,"workflow_id":446121730,"check_suite_id":30,"status":"completed","conclusion":"failure","created_at":"2026-12-28T08:11:24Z"}]}`,
+			newWorkflowID, newStatus)
+	}
+
+	cases := []struct {
+		name        string
+		runs        []string
+		newWorkflow int64
+		newStatus   string
+		workflowErr bool
+		wantChecks  string
+		wantID      int64
+		wantName    string
+		wantDigest  string
+		wantCount   int
+		wantReqs    int32
+	}{
+		{
+			name: "all old jobs cancelled while replacement run is running before same-name job appears",
+			runs: []string{newOtherJob, oldGate, oldChecks}, newWorkflow: 1001, newStatus: "in_progress",
+			wantChecks: "pending", wantReqs: 1,
+		},
+		{
+			name: "replacement run is queued before same-name job appears",
+			runs: []string{newOtherJob, oldGate, oldChecks}, newWorkflow: 1001, newStatus: "queued",
+			wantChecks: "pending", wantReqs: 1,
+		},
+		{
+			name: "completed replacement run without same-name job stays failure",
+			runs: []string{newOtherJob, oldGate, oldChecks}, newWorkflow: 1001, newStatus: "completed",
+			wantChecks: "failure", wantID: 102,
+			wantDigest: "go archguard checks:cancelled,go archguard delta gate:cancelled", wantCount: 2, wantReqs: 1,
+		},
+		{
+			name: "ran job cancelled after minutes while replacement run is active",
+			runs: []string{newUnrelatedJob, ranCancelledGate}, newWorkflow: 1001, newStatus: "in_progress",
+			wantChecks: "pending", wantReqs: 1,
+		},
+		{
+			name: "real timeout cancellation is waiting while replacement runs",
+			runs: []string{newOtherJob, timeoutGate}, newWorkflow: 1001, newStatus: "in_progress",
+			wantChecks: "pending", wantReqs: 1,
+		},
+		{
+			name: "real timeout cancellation is failure after replacement completes without same-name check",
+			runs: []string{newOtherJob, timeoutGate}, newWorkflow: 1001, newStatus: "completed",
+			wantChecks: "failure", wantID: 103, wantDigest: "ios build:cancelled", wantCount: 1, wantReqs: 1,
+		},
+		{
+			name:       "timeout cancellation without replacement run fails immediately",
+			runs:       []string{timeoutGate},
+			wantChecks: "failure", wantID: 103, wantDigest: "ios build:cancelled", wantCount: 1, wantReqs: 0,
+		},
+		{
+			name: "same-name job in another workflow does not wait for this workflow",
+			runs: []string{newSameName, oldGate}, newWorkflow: 2002, newStatus: "in_progress",
+			wantChecks: "failure", wantID: 101, wantDigest: "go archguard delta gate:cancelled", wantCount: 1, wantReqs: 1,
+		},
+		{
+			name: "real failure beside pending replacement keeps failing",
+			runs: []string{newOtherJob, oldGate, oldChecks, realFailure}, newWorkflow: 1001, newStatus: "in_progress",
+			wantChecks: "failure", wantID: 301, wantName: "TestDistBudget", wantDigest: "testdistbudget measured ceiling",
+			wantCount: 1, wantReqs: 1,
+		},
+		{
+			name: "workflow lookup failure keeps cancelled failure",
+			runs: []string{newOtherJob, oldGate}, newWorkflow: 1001, newStatus: "in_progress", workflowErr: true,
+			wantChecks: "failure", wantID: 101, wantDigest: "go archguard delta gate:cancelled", wantCount: 1, wantReqs: 1,
+		},
+		{
+			name:       "cancelled run without replacement run does not call workflow API",
+			runs:       []string{oldGate},
+			wantChecks: "failure", wantID: 101, wantDigest: "go archguard delta gate:cancelled", wantCount: 1, wantReqs: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var actionsReqs atomic.Int32
+			var handler func(http.ResponseWriter, *http.Request)
+			if tc.wantReqs > 0 {
+				handler = func(w http.ResponseWriter, _ *http.Request) {
+					if tc.workflowErr {
+						http.Error(w, "server error", http.StatusInternalServerError)
+						return
+					}
+					_, _ = fmt.Fprint(w, workflowRuns(tc.newWorkflow, tc.newStatus))
+				}
+			}
+			got := readCheckRunsFixtureWithWorkflows(t, noStatus, handler, &actionsReqs,
+				checkRunsPageJSON(len(tc.runs), tc.runs...))
+			if got.Checks() != tc.wantChecks {
+				t.Fatalf("Checks()=%q, want %q (failing=%+v)", got.Checks(), tc.wantChecks, got.FailingCheck())
+			}
+			fc := got.FailingCheck()
+			if fc.ID() != tc.wantID || fc.Count() != tc.wantCount || fc.Digest() != tc.wantDigest {
+				t.Fatalf("FailingCheck()=%+v, want id=%d count=%d digest=%q", fc, tc.wantID, tc.wantCount, tc.wantDigest)
+			}
+			if tc.wantName != "" && !strings.Contains(fc.Name(), tc.wantName) {
+				t.Fatalf("FailingCheck().Name()=%q, want contains %q", fc.Name(), tc.wantName)
+			}
+			if int32(actionsReqs.Load()) != tc.wantReqs {
+				t.Fatalf("actions/runs requests = %d, want %d", actionsReqs.Load(), tc.wantReqs)
 			}
 		})
 	}

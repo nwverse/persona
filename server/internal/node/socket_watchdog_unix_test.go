@@ -3,7 +3,6 @@
 package node
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,57 +18,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/residenttest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-type syncLogBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncLogBuffer) logf(format string, args ...any) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	fmt.Fprintf(&b.buf, format+"\n", args...)
-}
-
-func (b *syncLogBuffer) count(substr string) int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return strings.Count(b.buf.String(), substr)
-}
-
-func (b *syncLogBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncLogBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
 
 func shortenSocketCheckEvery(t *testing.T, d time.Duration) {
 	t.Helper()
 	old := socketCheckEvery
 	socketCheckEvery = d
 	t.Cleanup(func() { socketCheckEvery = old })
-}
-
-func replaceWithDeadSocket(t *testing.T, path string) os.FileInfo {
-	t.Helper()
-	if err := os.Rename(path, path+".replaced-"+fmt.Sprintf("%d", time.Now().UnixNano())); err != nil {
-		t.Fatal(err)
-	}
-	_ = fixtureSocket(t, path).Close()
-	hold := path + ".held-" + fmt.Sprintf("%d", time.Now().UnixNano())
-	if err := os.Link(path, hold); err != nil {
-		t.Fatal(err)
-	}
-	return socketFile(t, path)
 }
 
 // TestSocketWatchdogRepairsAllResidentListeners verifies the periodic watchdog heals every Unix
@@ -101,9 +59,9 @@ func TestSocketWatchdogRepairsAllResidentListeners(t *testing.T) {
 	}()
 	// Wait until AttachWithTransport has started local services and bound all three sockets.
 	waitFor(t, "all resident sockets bound", func() bool {
-		return tr.sockets.binding(config.AttachPath) != nil &&
-			tr.sockets.binding(config.HookPath) != nil &&
-			tr.sockets.binding(config.RuntimePath) != nil
+		return tr.sockets.Binding(config.AttachPath) != nil &&
+			tr.sockets.Binding(config.HookPath) != nil &&
+			tr.sockets.Binding(config.RuntimePath) != nil
 	})
 	t.Cleanup(func() {
 		cancel()
@@ -142,11 +100,11 @@ func TestSocketWatchdogRepairsAllResidentListeners(t *testing.T) {
 		t.Fatalf("live runtime stream broke when runtime.sock was replaced: %v", err)
 	}
 	waitFor(t, "session from original runtime stream", func() bool {
-		return len(rh.reg.appendSessions(nil)) == 1
+		return len(rh.reg.AppendSessions(nil)) == 1
 	})
 	waitFor(t, "dead runtime.sock repaired by watchdog", func() bool {
 		fi, err := os.Lstat(config.RuntimePath)
-		return err == nil && !os.SameFile(deadRuntime, fi) && tr.sockets.binding(config.RuntimePath).matchesPath()
+		return err == nil && !os.SameFile(deadRuntime, fi) && tr.sockets.Binding(config.RuntimePath).matchesPath()
 	})
 
 	// Replace runtime.sock with a dead socket again and immediately start a retrying client so it
@@ -225,7 +183,7 @@ func TestSocketWatchdogRepairsAllResidentListeners(t *testing.T) {
 	nextClient.mu.Unlock()
 	rpcCtx, rpcCancel := context.WithTimeout(ctx, 3*time.Second)
 	var models map[string]string
-	err = lookupTestRuntime(rh.reg, "agy").peer.Call(rpcCtx, "launchers.models", nil, &models)
+	err = rh.reg.Runtime("agy").Peer().Call(rpcCtx, "launchers.models", nil, &models)
 	rpcCancel()
 	if err != nil || models["model"] != "rebound-ok" {
 		t.Fatalf("RPC on reconnected runtime client: %v, %v", models, err)
@@ -237,7 +195,7 @@ func TestSocketWatchdogRepairsAllResidentListeners(t *testing.T) {
 	}
 	waitFor(t, "deleted runtime.sock recreated", func() bool {
 		fi, err := os.Lstat(config.RuntimePath)
-		return err == nil && fi.Mode()&os.ModeSocket != 0 && tr.sockets.binding(config.RuntimePath).matchesPath()
+		return err == nil && fi.Mode()&os.ModeSocket != 0 && tr.sockets.Binding(config.RuntimePath).matchesPath()
 	})
 	deletedReconnect := dialRuntimeAt(t, config.RuntimePath, withInstance(agyTestHello("agy"), "live-agy"))
 	t.Cleanup(func() { _ = deletedReconnect.conn.Close() })
@@ -246,7 +204,7 @@ func TestSocketWatchdogRepairsAllResidentListeners(t *testing.T) {
 	deadHook := replaceWithDeadSocket(t, config.HookPath)
 	waitFor(t, "dead node.sock repaired", func() bool {
 		fi, err := os.Lstat(config.HookPath)
-		return err == nil && !os.SameFile(deadHook, fi) && tr.sockets.binding(config.HookPath).matchesPath()
+		return err == nil && !os.SameFile(deadHook, fi) && tr.sockets.Binding(config.HookPath).matchesPath()
 	})
 	pingHook := func(stage string) {
 		t.Helper()
@@ -267,7 +225,7 @@ func TestSocketWatchdogRepairsAllResidentListeners(t *testing.T) {
 	}
 	waitFor(t, "deleted node.sock recreated", func() bool {
 		fi, err := os.Lstat(config.HookPath)
-		return err == nil && fi.Mode()&os.ModeSocket != 0 && tr.sockets.binding(config.HookPath).matchesPath()
+		return err == nil && fi.Mode()&os.ModeSocket != 0 && tr.sockets.Binding(config.HookPath).matchesPath()
 	})
 	pingHook("deletion")
 
@@ -283,7 +241,7 @@ func TestSocketWatchdogRepairsAllResidentListeners(t *testing.T) {
 	pingCancel()
 	waitFor(t, "dead node-attach.sock repaired", func() bool {
 		fi, err := os.Lstat(config.AttachPath)
-		return err == nil && !os.SameFile(deadAttach, fi) && tr.sockets.binding(config.AttachPath).matchesPath()
+		return err == nil && !os.SameFile(deadAttach, fi) && tr.sockets.Binding(config.AttachPath).matchesPath()
 	})
 	// Verify a fresh Relay() reaches the rebuilt node-attach.sock without restarting the resident.
 	rIn, wIn := io.Pipe()
@@ -318,7 +276,7 @@ func TestSocketWatchdogRepairsAllResidentListeners(t *testing.T) {
 	}
 	waitFor(t, "deleted node-attach.sock recreated", func() bool {
 		fi, err := os.Lstat(config.AttachPath)
-		return err == nil && fi.Mode()&os.ModeSocket != 0 && tr.sockets.binding(config.AttachPath).matchesPath()
+		return err == nil && fi.Mode()&os.ModeSocket != 0 && tr.sockets.Binding(config.AttachPath).matchesPath()
 	})
 	mgr3, err := net.DialTimeout("unix", config.AttachPath, time.Second)
 	if err != nil {
@@ -344,9 +302,9 @@ func TestSocketWatchdogLogsRepairAndPersistentFailureOnce(t *testing.T) {
 	shortHome(t)
 	tr := openTestResident(t)
 	rh := testRuntimeHost(t, "test", "")
-	logs := &syncLogBuffer{}
+	logs := &residenttest.LogBuffer{}
 	ctx, cancel := context.WithCancel(t.Context())
-	_, stop := tr.sockets.startLocal(ctx, tr.config, rh, newStandby(nil, logs.logf), logs.logf)
+	_, stop := tr.sockets.startLocal(ctx, tr.config, rh, newStandby(nil, logs.Logf), logs.Logf)
 	t.Cleanup(func() {
 		cancel()
 		stop()
@@ -357,12 +315,12 @@ func TestSocketWatchdogLogsRepairAndPersistentFailureOnce(t *testing.T) {
 	deadRuntime := replaceWithDeadSocket(t, tr.config.RuntimePath)
 	waitFor(t, "runtime.sock repaired", func() bool {
 		fi, err := os.Lstat(tr.config.RuntimePath)
-		return err == nil && !os.SameFile(deadRuntime, fi) && tr.sockets.binding(tr.config.RuntimePath).matchesPath()
+		return err == nil && !os.SameFile(deadRuntime, fi) && tr.sockets.Binding(tr.config.RuntimePath).matchesPath()
 	})
 	// Let several healthy ticks run and confirm no duplicate repair logs.
 	<-time.After(120 * time.Millisecond)
 	wantReason := fmt.Sprintf("socket %s replaced by one nothing answers on, re-creating", tr.config.RuntimePath)
-	if got := logs.count(wantReason); got != 1 {
+	if got := logs.Count(wantReason); got != 1 {
 		t.Fatalf("repair log count = %d, want 1\nlogs:\n%s", got, logs.String())
 	}
 
@@ -370,10 +328,10 @@ func TestSocketWatchdogLogsRepairAndPersistentFailureOnce(t *testing.T) {
 	deadAttach := replaceWithDeadSocket(t, tr.config.AttachPath)
 	waitFor(t, "node-attach.sock repaired", func() bool {
 		fi, err := os.Lstat(tr.config.AttachPath)
-		return err == nil && !os.SameFile(deadAttach, fi) && tr.sockets.binding(tr.config.AttachPath).matchesPath()
+		return err == nil && !os.SameFile(deadAttach, fi) && tr.sockets.Binding(tr.config.AttachPath).matchesPath()
 	})
 	wantAttachReason := fmt.Sprintf("socket %s replaced by one nothing answers on, re-creating", tr.config.AttachPath)
-	if got := logs.count(wantAttachReason); got != 1 {
+	if got := logs.Count(wantAttachReason); got != 1 {
 		t.Fatalf("attach repair log count = %d, want 1\nlogs:\n%s", got, logs.String())
 	}
 
@@ -385,9 +343,9 @@ func TestSocketWatchdogLogsRepairAndPersistentFailureOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	errPrefix := fmt.Sprintf("check socket %s: preserving", tr.config.RuntimePath)
-	waitFor(t, "persistent blocker logged", func() bool { return logs.count(errPrefix) >= 1 })
+	waitFor(t, "persistent blocker logged", func() bool { return logs.Count(errPrefix) >= 1 })
 	<-time.After(150 * time.Millisecond) // 6 ticks
-	if got := logs.count(errPrefix); got != 1 {
+	if got := logs.Count(errPrefix); got != 1 {
 		t.Fatalf("persistent failure logged %d times across multiple ticks, want 1\nlogs:\n%s", got, logs.String())
 	}
 
@@ -396,7 +354,7 @@ func TestSocketWatchdogLogsRepairAndPersistentFailureOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "runtime.sock recovered after blocker removed", func() bool {
-		return tr.sockets.binding(tr.config.RuntimePath).matchesPath()
+		return tr.sockets.Binding(tr.config.RuntimePath).matchesPath()
 	})
 	if err := os.Rename(tr.config.RuntimePath, tr.config.RuntimePath+".aside2"); err != nil {
 		t.Fatal(err)
@@ -404,9 +362,9 @@ func TestSocketWatchdogLogsRepairAndPersistentFailureOnce(t *testing.T) {
 	if err := os.WriteFile(tr.config.RuntimePath, []byte("blocker2"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "second failure logged after recovery", func() bool { return logs.count(errPrefix) >= 2 })
+	waitFor(t, "second failure logged after recovery", func() bool { return logs.Count(errPrefix) >= 2 })
 	<-time.After(120 * time.Millisecond)
-	if got := logs.count(errPrefix); got != 2 {
+	if got := logs.Count(errPrefix); got != 2 {
 		t.Fatalf("after recovery + second failure, error count = %d, want 2\nlogs:\n%s", got, logs.String())
 	}
 }
@@ -438,9 +396,9 @@ func TestSocketWatchdogRealRuntimeSDKReconnects(t *testing.T) {
 	t.Cleanup(tr.Close)
 
 	rh := testRuntimeHost(t, "test", "")
-	logs := &syncLogBuffer{}
+	logs := &residenttest.LogBuffer{}
 	ctx, cancel := context.WithCancel(t.Context())
-	_, stop := tr.sockets.startLocal(ctx, config, rh, newStandby(nil, logs.logf), logs.logf)
+	_, stop := tr.sockets.startLocal(ctx, config, rh, newStandby(nil, logs.Logf), logs.Logf)
 	t.Cleanup(func() {
 		cancel()
 		stop()
@@ -470,7 +428,7 @@ setInterval(() => {}, 1 << 30);
 `, sdkPath, config.RuntimePath)
 
 	cmd := exec.CommandContext(ctx, nodeBin, "--input-type=module", "-e", script)
-	var sdkStderr syncLogBuffer
+	var sdkStderr residenttest.LogBuffer
 	cmd.Stderr = &sdkStderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -481,7 +439,7 @@ setInterval(() => {}, 1 << 30);
 	})
 
 	waitWithin(t, 10*time.Second, "runtime SDK to register after runtime.sock self-heal", func() bool {
-		return lookupTestRuntime(rh.reg, "agy") != nil
+		return rh.reg.Runtime("agy") != nil
 	})
 	if os.SameFile(deadRuntime, socketFile(t, config.RuntimePath)) {
 		t.Fatal("runtime.sock was not replaced by a new listener inode")
@@ -495,7 +453,7 @@ setInterval(() => {}, 1 << 30);
 			ID string `json:"id"`
 		} `json:"models"`
 	}
-	if err := lookupTestRuntime(rh.reg, "agy").peer.Call(rpcCtx, "launchers.models", map[string]any{}, &res); err != nil {
+	if err := rh.reg.Runtime("agy").Peer().Call(rpcCtx, "launchers.models", map[string]any{}, &res); err != nil {
 		t.Fatalf("launchers.models after runtime.sock repair failed: %v\nsdk stderr:\n%s", err, sdkStderr.String())
 	}
 	if len(res.Models) != 1 || res.Models[0].ID != "reconnected-model" {

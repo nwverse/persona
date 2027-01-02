@@ -5,6 +5,7 @@ import (
 	"maps"
 	"testing"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/kb"
 )
@@ -44,12 +45,12 @@ func TestTodoProjectTitlesReuseLookup(t *testing.T) {
 // A main handover moves only the replaced main conversation's tasks: those another conversation dispatched stay.
 func TestMainHandoverLeavesUnrelatedTodos(t *testing.T) {
 	s := newKBService(t, newFakeHub().withMachine())
-	s.todos.loaded = true
-	s.todos.todos = map[string]*Todo{}
+	todos := map[string]*todobook.Todo{}
 	for index := range 32 {
 		id := fmt.Sprintf("task-%d", index)
-		s.todos.todos[id] = &Todo{ID: id, Origin: "side", Supervision: &Supervision{Reviews: make([]TaskReview, 4)}}
+		todos[id] = &todobook.Todo{ID: id, Origin: "side", Supervision: &todobook.Supervision{Reviews: make([]todobook.TaskReview, 4)}}
 	}
+	seedTodoMap(s, todos)
 	if moved := s.handOverMainTasks(t.Context(), "former", "current"); moved != 0 {
 		t.Fatalf("handover moved %d unrelated tasks", moved)
 	}
@@ -60,11 +61,11 @@ func TestTreeTodosCopyReviewHistoryOnce(t *testing.T) {
 		return
 	}
 	s := withKnowledge(&Service{})
-	row := &Todo{ID: "task", Supervision: &Supervision{Reviews: make([]TaskReview, 24)}}
+	row := &todobook.Todo{ID: "task", Supervision: &todobook.Supervision{Reviews: make([]todobook.TaskReview, 24)}}
 	for index := range row.Supervision.Reviews {
-		row.Supervision.Reviews[index].Checks = []ReviewCheck{{Criterion: "Check the result", Met: true}}
+		row.Supervision.Reviews[index].Checks = []todobook.ReviewCheck{{Criterion: "Check the result", Met: true}}
 	}
-	s.todos.todos = map[string]*Todo{row.ID: row}
+	seedTodoMap(s, map[string]*todobook.Todo{row.ID: row})
 	snapshot := testing.AllocsPerRun(10, func() { copyTodoLocked(row) })
 	tree := testing.AllocsPerRun(10, func() { s.treeTodos() })
 	t.Logf("review history: one snapshot %.0f allocs, direction tree %.0f allocs", snapshot, tree)

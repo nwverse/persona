@@ -25,13 +25,14 @@ import { RuntimesCard } from "./RuntimesCard";
 
 const toast = vi.hoisted(() => vi.fn());
 const fakeStore = vi.hoisted(() => ({ loaded: false, machines: [] as Machine[] }));
+const hubFeatures = vi.hoisted(() => [] as string[]);
 vi.mock("../../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../../ui/atoms")>()), toast }));
 vi.mock("../../lib/store", async (importOriginal) => {
   const real = await importOriginal<typeof import("../../lib/store")>();
   return {
     ...real,
     useStore: <T,>(select: (s: ReturnType<typeof real.getState>) => T) =>
-      select({ ...real.getState(), loaded: fakeStore.loaded, machines: fakeStore.machines }),
+      select({ ...real.getState(), loaded: fakeStore.loaded, machines: fakeStore.machines, features: hubFeatures }),
   };
 });
 
@@ -52,6 +53,7 @@ beforeEach(async () => {
   toast.mockClear();
   fakeStore.loaded = false;
   fakeStore.machines = [];
+  hubFeatures.length = 0;
   calls = [];
   writeStatus = 200;
   view = {
@@ -105,13 +107,26 @@ const writes = () => calls.filter((c) => c.method !== "GET");
 /** The editor's folded section titled `title`. */
 const disclosure = (title: string) =>
   [...document.querySelectorAll<HTMLButtonElement>("[data-channel-editor] button[aria-expanded]")].find((b) => b.textContent?.includes(title)) ?? null;
-async function choose(id: string, value: string) {
-  await act(async () => {
-    const sel = testId<HTMLSelectElement>(id)!;
-    sel.value = value;
-    sel.dispatchEvent(new Event("change", { bubbles: true }));
-  });
-  await flush();
+const selectValue = (id: string) => {
+  const el = testId<HTMLElement>(id)!;
+  return el instanceof HTMLSelectElement ? el.value : el.dataset.value ?? "";
+};
+async function choose(id: string, value: string, label?: string) {
+  const el = testId<HTMLElement>(id)!;
+  if (el instanceof HTMLSelectElement) {
+    await act(async () => {
+      el.value = value;
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+    return;
+  }
+  await click(el);
+  const items = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')];
+  const want = label ?? value;
+  const item = items.find((b) => b.textContent?.trim() === want) ?? items.find((b) => b.textContent?.toLowerCase().includes(want.toLowerCase()));
+  expect(item, `SettingsSelect option ${want} for ${id}`).toBeDefined();
+  await click(item!);
 }
 async function card(catalog?: ExecutionCatalog | null) {
   await act(async () => root.render(<ExecutionChannelsCard catalog={catalog} />));
@@ -192,14 +207,51 @@ describe("Channels", () => {
     expect(document.querySelector("[data-channel-editor]")).toBeNull();
   });
 
+  it("sends an unchanged masked proxy for old hubs and explicit edits with changed=true", async () => {
+    view.channels[0].proxy = "http://proxy.example:8080";
+    view.channels[0].proxy_masked = true;
+    hubFeatures.push("channel_proxy_preserve_v1");
+    await card();
+    await click(testId("channel-edit-gw"));
+    expect(testId<HTMLInputElement>("channel-proxy")?.value).toBe("http://proxy.example:8080");
+
+    await type("channel-display", "Renamed gateway");
+    await click(testId("channel-save"));
+    expect(writes().at(-1)?.body).toMatchObject({ proxy: "http://proxy.example:8080", proxy_changed: false });
+
+    await card();
+    await click(testId("channel-edit-gw"));
+    await type("channel-proxy", "");
+    await click(testId("channel-save"));
+    expect(writes().at(-1)?.body).toMatchObject({ proxy: "", proxy_changed: true });
+
+    await card();
+    await click(testId("channel-edit-gw"));
+    await type("channel-proxy", "http://new-proxy.example:8080");
+    await click(testId("channel-save"));
+    expect(writes().at(-1)?.body).toMatchObject({ proxy: "http://new-proxy.example:8080", proxy_changed: true });
+  });
+
+  it("blocks unrelated proxy saves on an old manager even before it can return a mask marker", async () => {
+    view.channels[0].proxy = "http://proxy.example:8080";
+    // An older manager has neither proxy_masked nor the capability. The unchanged proxy may be its only visible
+    // host-only representation, so the Web's N-1 guard must fail closed without waiting for the new marker.
+    view.channels[0].proxy_masked = undefined;
+    await card();
+    await click(testId("channel-edit-gw"));
+    await type("channel-display", "Renamed gateway");
+    await click(testId("channel-save"));
+    expect(writes().filter((c) => c.method === "PUT")).toHaveLength(0);
+    expect(document.body.textContent).toContain(t("execution.channel_proxy_upgrade_required"));
+  });
+
   it("opts into hourly refresh alongside filters and allows switching back to manual", async () => {
     await card();
-    for (const mode of ["hourly", "manual"]) {
+    for (const mode of ["hourly", "manual"] as const) {
       await click(testId("channel-edit-gw"));
       await click(disclosure(t("execution.discovery_rules")));
-      const select = testId<HTMLSelectElement>("channel-discovery-refresh")!;
-      expect(select.value).toBe(mode === "hourly" ? "manual" : "hourly");
-      await choose("channel-discovery-refresh", mode);
+      expect(selectValue("channel-discovery-refresh")).toBe(mode === "hourly" ? "manual" : "hourly");
+      await choose("channel-discovery-refresh", mode, t(`execution.discovery_${mode}`));
       expect(document.body.textContent?.includes(t("execution.discovery_hourly_note"))).toBe(mode === "hourly");
       await type("channel-discovery-include", "vendor/*");
       const policy = { mode: "passthrough" as const, discover: { path: "/v1/models", refresh: mode, include: ["vendor/*"] } };
@@ -222,11 +274,7 @@ describe("Channels", () => {
     await type("channel-discovery-exclude", "*-region, *-preview");
     await click(testId("channel-default-effort-high"));
     await click(testId("channel-default-effort-low"));
-    await act(async () => {
-      const sel = testId<HTMLSelectElement>("channel-default-effort")!;
-      sel.value = "high";
-      sel.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    await choose("channel-default-effort", "high");
     await click(testId("channel-save"));
     expect(writes()[0].body!.model_policy).toEqual({ mode: "passthrough", discover: { path: "/v1/models", refresh: "save",
       include: ["vendor/*"], exclude: ["*-region", "*-preview"], efforts: ["low", "high"], default_effort: "high" } });
@@ -235,6 +283,9 @@ describe("Channels", () => {
   it("sends a typed key once, and checks a new channel before writing", async () => {
     await card();
     await click(testId("channel-add"));
+    expect(document.querySelectorAll("[data-channel-editor] select")).toHaveLength(0);
+    // Computer scope defaults to all computers and stays folded for a new channel.
+    expect(disclosure(t("execution.channel_scope"))?.getAttribute("aria-expanded")).toBe("false");
     await click(testId("channel-save"));
     expect(document.querySelector('[data-channel-editor] [role="alert"]')?.textContent).toBe(t("execution.err_name"));
     expect(writes()).toEqual([]);
@@ -244,20 +295,44 @@ describe("Channels", () => {
     await type("channel-key", "sk-example");
     await click(testId("channel-save"));
     const body = writes()[0].body!;
-    expect(body).toMatchObject({ name: "new-gw", api_key: "sk-example", endpoints: [{ protocol: "anthropic_messages", base_url: "https://new.example/anthropic" }],
+    expect(body).toMatchObject({ name: "new-gw", api_key: "sk-example", share: "all", endpoints: [{ protocol: "anthropic_messages", base_url: "https://new.example/anthropic" }],
       model_policy: { mode: "passthrough" }, revision: 7 });
     expect(body).not.toHaveProperty("bindings");
     expect(body).not.toHaveProperty("aliases");
   });
 
-  it.each(["save", "hourly"])("allows the first discovery to populate a fixed channel on %s", async (refresh) => {
+  it("sends server-accepted auth values ('api_key' for x-api-key, 'bearer' for Bearer) instead of 'x-api-key'", async () => {
+    await card();
+    await click(testId("channel-edit-gw"));
+    await choose("channel-auth", "api_key", "x-api-key");
+    expect(selectValue("channel-auth")).toBe("api_key");
+    await click(testId("channel-save"));
+    expect(writes().at(-1)?.body?.auth).toBe("api_key");
+
+    await click(testId("channel-edit-gw"));
+    await choose("channel-auth", "bearer", "Bearer");
+    expect(selectValue("channel-auth")).toBe("bearer");
+    await click(testId("channel-save"));
+    expect(writes().at(-1)?.body?.auth).toBe("bearer");
+  });
+
+  it("folds computer scope for default all-computer channels and auto-expands for custom selected/none isolation", async () => {
+    await card();
+    await click(testId("channel-edit-gw"));
+    expect(disclosure(t("execution.channel_scope"))?.getAttribute("aria-expanded")).toBe("false");
+    await click(testId("channel-edit-bare"));
+    expect(disclosure(t("execution.channel_scope"))?.getAttribute("aria-expanded")).toBe("true");
+    expect(selectValue("channel-scope")).toBe("none");
+  });
+
+  it.each(["save", "hourly"] as const)("allows the first discovery to populate a fixed channel on %s", async (refresh) => {
     await card();
     await click(testId("channel-add"));
     await type("channel-name", "fixed-gw");
     await type("channel-base-url", "https://fixed.example");
-    await choose("channel-model-policy", "fixed");
+    await choose("channel-model-policy", "fixed", t("execution.model_policy_fixed"));
     await click(disclosure(t("execution.discovery_rules")));
-    await choose("channel-discovery-refresh", refresh);
+    await choose("channel-discovery-refresh", refresh, t(`execution.discovery_${refresh}`));
     await click(testId("channel-save"));
     expect(writes()[0]?.body?.model_policy).toEqual({ mode: "fixed", discover: { path: "/v1/models", refresh } });
   });
@@ -267,12 +342,7 @@ describe("Channels", () => {
     await click(testId("channel-add"));
     await type("channel-name", "fixed-gw");
     await type("channel-base-url", "https://fixed.example");
-    await act(async () => {
-      const el = testId<HTMLSelectElement>("channel-model-policy")!;
-      el.value = "fixed";
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    await flush();
+    await choose("channel-model-policy", "fixed", t("execution.model_policy_fixed"));
     await click(testId("channel-save"));
     expect(document.querySelector('[data-channel-editor] [role="alert"]')?.textContent).toBe(t("execution.err_fixed_needs_models"));
     expect(writes()).toEqual([]);
@@ -374,8 +444,8 @@ describe("Channels", () => {
             { machine: "offline-mac", launcher: "claude", channel: "native:claude", channel_kind: "native", state: "not_logged_in", kind: "not_logged_in", checked_at: staleAt },
             // Active usage limit past 6h with future resets_at stays visible.
             { machine: "win-box", launcher: "codex", channel: "native:codex", channel_kind: "native", state: "failing", kind: "usage_limit", error: "usage limit reached", checked_at: staleAt, resets_at: futureReset },
-            // Active AGY quota past 6h stays visible.
-            { machine: "win-box", launcher: "agy", channel: "native:agy", channel_kind: "native", agent: "agy", state: "failing", kind: "usage_limit", error: "RESOURCE_EXHAUSTED", checked_at: staleAt },
+            // Active AGY model quota past 6h stays visible as a model limit, not a whole-channel error.
+            { machine: "win-box", launcher: "agy", channel: "native:agy", channel_kind: "native", agent: "agy", state: "failing", kind: "usage_limit", error: "Third-party quota reached. Please switch to Gemini models.", checked_at: staleAt, fails: 221, limit_models: ["model:claude-opus-5-5-high"], limit_resets: { "model:claude-opus-5-5-high": futureReset } },
           ],
         });
       }
@@ -398,7 +468,12 @@ describe("Channels", () => {
     const codexSection = document.querySelector('[data-native-channel="native:codex"]')!;
     expect(codexSection.querySelector('[data-machine-health="win-box"]')?.getAttribute("data-state")).toBe("failing");
     const agySection = document.querySelector('[data-native-channel="native:agy"]')!;
-    expect(agySection.querySelector('[data-machine-health="win-box"]')?.getAttribute("data-state")).toBe("failing");
+    const agyPill = agySection.querySelector('[data-machine-health="win-box"]')!;
+    expect(agyPill.getAttribute("data-state")).toBe("failing");
+    expect(agyPill.textContent).toContain(t("execution.health_model_limited"));
+    expect(agyPill.textContent).not.toContain(t("execution.health_failing"));
+    expect(agySection.querySelector('[data-testid="model-quota-note"]')?.textContent).toContain("Third-party quota reached");
+    expect(agySection.querySelector(".text-red")).toBeNull();
   });
 
   it("is not there on a hub without channels", async () => {
@@ -565,7 +640,7 @@ describe("the channel editor's models and Claude Code settings", () => {
     await type("channel-model-context-claude-opus-5-5", "1,000,000");
     await click(testId("channel-model-level-claude-opus-5-5-medium"));
     await click(testId("channel-model-level-claude-opus-5-5-high"));
-    expect(testId<HTMLSelectElement>("channel-model-default-level-claude-opus-5-5")!.value).toBe("");
+    expect(selectValue("channel-model-default-level-claude-opus-5-5")).toBe("");
     await choose("channel-model-default-level-claude-opus-5-5", "medium");
     await click(testId("channel-model-on-claude-haiku-5-5"));
     await type("channel-model-add", "bad id");

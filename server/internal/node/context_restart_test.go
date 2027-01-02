@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -19,7 +20,7 @@ func TestContextRestartRecommendation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	n := &Node{metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}}
+	n := &Node{}
 	add := func(rows ...string) {
 		t.Helper()
 		for _, row := range rows {
@@ -35,7 +36,7 @@ func TestContextRestartRecommendation(t *testing.T) {
 			t.Fatal(err)
 		}
 		var session proto.Session
-		setContext(&session, n.metaNow(path, st))
+		setContext(&session, n.metadata().Fresh(path, st))
 		wire, err := json.Marshal(&session)
 		if err != nil {
 			t.Fatal(err)
@@ -52,7 +53,7 @@ func TestContextRestartRecommendation(t *testing.T) {
 	high := func(id, text string) string {
 		return fmt.Sprintf(`{"type":"assistant","message":{"id":%q,"content":[{"type":"text","text":%q}],"usage":{"input_tokens":10,"cache_read_input_tokens":260000,"cache_creation_input_tokens":50000}}}`, id, text)
 	}
-	add(high("a", ""), high("a", ""), high("b", strings.Repeat("x", quickTail+1)), high("a", ""))
+	add(high("a", ""), high("a", ""), high("b", strings.Repeat("x", metadata.QuickTail+1)), high("a", ""))
 	add(`{"type":"assistant","isSidechain":true,"message":{"id":"side","usage":{"input_tokens":400000}}}`,
 		`{"type":"assistant","isApiErrorMessage":true,"message":{"id":"error","usage":{"input_tokens":400000}}}`,
 		`{"type":"assistant","message":{"id":"aggregate","usage":{"input_tokens":1700000}}}`,
@@ -97,10 +98,10 @@ func TestContextRestartRecommendationCodex(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		n := &Node{metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}}
-		m := n.meta(path, st)
-		if m.contextRestartRecommended != want {
-			t.Fatalf("Codex context restart: got %v, want %v", m.contextRestartRecommended, want)
+		n := &Node{}
+		m := n.metadata().Read(path, st)
+		if m.ContextRestartRecommended() != want {
+			t.Fatalf("Codex context restart: got %v, want %v", m.ContextRestartRecommended(), want)
 		}
 	}
 	add(310001, 310000)

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -19,7 +20,7 @@ import (
 func TestClarifiedApprovalRejectsStaleSetting(t *testing.T) {
 	ft := newFleetTest(t)
 	preparedTestConversation(ft)
-	setSettings(t, ft.s, func(v *Settings) { on := true; v.MainTasksQuiet = &on })
+	setSettings(t, ft.s, func(v *Settings) { v.TaskQuiet.Turn(true) })
 	toolDone := make(chan proto.ToolResult, 1)
 	go func() {
 		toolDone <- ft.s.Tool(context.Background(), ToolCall{Name: "persona_settings", MachineID: "mac", SessionID: "s1",
@@ -29,7 +30,7 @@ func TestClarifiedApprovalRejectsStaleSetting(t *testing.T) {
 	if len(cards) != 1 || !cards[0].CanClarify {
 		t.Fatalf("setting card = %+v", cards)
 	}
-	if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), cards[0].ID, "Why change this?", "owner-setting-question", nil, nil); err != nil {
+	if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), cards[0].ID, "Why change this?", "owner-setting-question", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -42,7 +43,7 @@ func TestClarifiedApprovalRejectsStaleSetting(t *testing.T) {
 	}
 	// The current value changes after the visible before→after proposal was
 	// prepared. Rebuilding now yields no change, so the old apply must not run.
-	setSettings(t, ft.s, func(v *Settings) { off := false; v.MainTasksQuiet = &off })
+	setSettings(t, ft.s, func(v *Settings) { v.TaskQuiet.Turn(false) })
 	allow := true
 	if err := ft.s.resolve(cards[0].ID, proto.Resolution{Allow: &allow}); !errors.Is(err, cardanswer.ErrNotPending) {
 		t.Fatalf("stale resolve err = %v, want cardanswer.ErrNotPending", err)
@@ -69,7 +70,7 @@ func TestClarifiedModelTierApprovalKeepsOriginalRevisionGuard(t *testing.T) {
 	if len(cards) != 1 || !cards[0].CanClarify {
 		t.Fatalf("model-tier card = %+v", cards)
 	}
-	if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), cards[0].ID, "Why remove this preset?", "owner-tier-question", nil, nil); err != nil {
+	if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), cards[0].ID, "Why remove this preset?", "owner-tier-question", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -113,7 +114,7 @@ func TestRepositoryAddRechecksDuplicateAfterClarification(t *testing.T) {
 	if !ok || !card.CanClarify {
 		t.Fatalf("repository card = %+v, %v", card, ok)
 	}
-	if err := clarifyFlow.ClarifyAt(resolvePortFor(s), context.Background(), card.ID, "Which repository is this?", "owner-repository-question", nil, nil); err != nil {
+	if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(s), context.Background(), card.ID, "Which repository is this?", "owner-repository-question", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	select {

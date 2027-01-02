@@ -6,7 +6,7 @@
 
 ## Why this must change the core
 
-<!-- Only when the PR changes a path in schema/core-paths.txt (tests-only changes excepted): add the label `core-change` and answer all three questions below with falsifiable evidence, not "n/a". Triage in this order, first fit wins:
+<!-- Only when the PR changes a tier-core path in schema/core-paths.txt. Ordinary tests are exempt; tests covered by a `guard` line in that file are not. Add the label `core-change`, ask the Core owners to review, and answer all three questions below with falsifiable evidence, not "n/a". PR Fast Guards only reports a missing label or explanation in a notice, so do this even if no check asks. Triage in this order, first fit wins:
   1. Standalone extension under top-level extensions/<id>/ — first check existing extensions/ to extend a matching extension, otherwise create a new extensions/<id>/ (the default for every new vertical feature);
   2. Thinnest generic or explicitly experimental Core seam, with the business still shipped in extensions/<id>/;
   3. Bundled server/extensions/<id> — only for a hard offline-first / startup-before-install / existing-install migration constraint, with Core approval and a builtin_standard entry;
@@ -16,16 +16,30 @@ Answer:
   Q1. Why can this neither extend an existing extensions/<id>/ nor ship as a new standalone extensions/<id>/ using the existing extension points and scopes? Name the missing capability or hard requirement.
   Q2. Why can it not be split into a minimal generic Core seam (an experimental single-domain seam is allowed) plus the business logic in an existing or new extensions/<id>/?
   Q3. Confirm the change does not hardcode one channel, one vendor or one vertical workflow into Core; name the domain-neutral capability it adds (domain-noun strip test).
-Otherwise (panel, module, docs or tests only) delete this section. -->
+Otherwise (the PR changes only panel, module or docs files, or tests outside `guard` paths) delete this section. -->
 
 
 
 ## Verification
 
-<!-- Commands you ran and their results; screenshots for UI changes (light and dark), shown here and not committed. Say what was not run. -->
+<!-- List commands, results and skipped checks. Complete the platform table for UI changes. -->
 
 Domain model: a new server package declares its layer; each declared package it changes passes `go test ./<pkg>/...` (its domain rules); no getter, exported field, primitive or untyped seam added; or N/A.
 
+
+## UI acceptance and screenshots by platform
+
+<!-- For non-UI changes write "Not applicable" and delete the table and checklist.
+     For UI changes, including interactions and server projections, repeat the row for every affected client,
+     OS and form factor. Follow docs/review/ux-invariants.md. Block merge (P1) if verification or screenshots are missing. -->
+
+| Client and screen or flow | OS and device or browser | What you checked and result | Light screenshots | Dark screenshots |
+| --- | --- | --- | --- | --- |
+| | | | | |
+
+- [ ] Verified real rendering on every affected target. Headless Linux cannot replace real OS/device checks.
+- [ ] Covered macOS, Windows, Linux, iOS WebKit and Android Chrome where web rendering can differ, all affected native form factors and every client consuming a changed projection.
+- [ ] Inspected and attached scrubbed images per row in this PR body or linked review comments, never in git. Included before and after for existing UI and both CJK and Latin for typography, spacing or copy changes.
 
 ## Apple performance
 
@@ -50,5 +64,5 @@ Domain model: a new server package declares its layer; each declared package it 
 - [ ] 5 Model and product separate: names which of speed, model, persona and features it touches; the others are unaffected.
 - [ ] 6 Checkable: the issue's acceptance criteria are met, with evidence for each item above.
 - [ ] 7 Fast, local-first and stateful: immediate local feedback, hub-confirmed Processing, recoverable failure; isolated before/after feedback and execution timings, with light/dark screenshots.
-- [ ] Other platforms: done / issue #N / not applicable (reason)
+- [ ] Other platforms: done / issue #N / not applicable (reason). A parity follow-up cannot defer evidence for affected platforms.
 - [ ] Cross-client tracking updated (`spec/cross-client-tracking.yaml` + regenerated `docs/cross-client-tracking.md`), or `n/a` for UI-only or single-client changes

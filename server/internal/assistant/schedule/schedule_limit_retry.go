@@ -54,7 +54,7 @@ func (s *Component) RunScheduledLimitRetry(ctx context.Context, w DelayedWait, p
 		s.DispatchScheduledLimitRetry(ctx, cur, w)
 		return
 	}
-	if ctx.Err() != nil || s.host.IsStopping() {
+	if ctx.Err() != nil || s.isStopping() {
 		return
 	}
 	// A durable cancellation takes the same claim as a dispatch and revalidates under it. An unclaimed waiter must
@@ -108,6 +108,9 @@ func (c *Component) retryStillDueChecked(ctx context.Context, id string, failed 
 	}
 	runs := slices.Clone(sc.Runs)
 	sc.Mu.Unlock()
+	if i >= 0 && cur.hasModuleOwner() {
+		return Task{}, false, nil
+	}
 	now := time.Now()
 	if c.retryNow != nil {
 		now = c.retryNow()
@@ -153,7 +156,7 @@ func (s *Component) scheduledLimitRetryDue(ctx context.Context, w DelayedWait) (
 	if res.OK {
 		limitwait.DecorateLimit(&res.Session)
 		movedOn := res.Session.Status == proto.StatusWorking ||
-			(!s.host.SameTurn(res.Session, retry.LimitTurn) && !usagelimit.RefusedWithoutWork(res.Session))
+			(!sameTurn(res.Session, retry.LimitTurn) && !usagelimit.RefusedWithoutWork(res.Session))
 		if movedOn {
 			s.host.Logf("task %s run %s: its conversation went on before retry: not retried", failed.RefID, failed.ID)
 			return Task{}, false, nil
@@ -171,7 +174,7 @@ func (s *Component) scheduledLimitRetryDue(ctx context.Context, w DelayedWait) (
 }
 
 func (s *Component) DispatchScheduledLimitRetry(ctx context.Context, cur Task, w DelayedWait) {
-	if ctx.Err() != nil || s.host.IsStopping() {
+	if ctx.Err() != nil || s.isStopping() {
 		s.retainBlockedWait(ctx, w, context.Canceled)
 		return
 	}
@@ -202,7 +205,7 @@ func (s *Component) DispatchScheduledLimitRetry(ctx context.Context, cur Task, w
 		}
 		tracker.waitID, tracker.token = w.ID, w.Claim
 	}
-	if ctx.Err() != nil || s.host.IsStopping() {
+	if ctx.Err() != nil || s.isStopping() {
 		s.retainBlockedWait(ctx, w, context.Canceled)
 		return
 	}

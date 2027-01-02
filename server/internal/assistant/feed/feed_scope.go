@@ -27,10 +27,10 @@ var todoFeedKinds = []string{feedTask, feedReceipt, feedRouted, feedReport, feed
 // policy as the root's trackConversations and HiddenFromExtension, failing closed on placeholders with unknown space.
 func (s *Component) ExtensionViewConversations(ctx context.Context, list []proto.Session) []proto.Session {
 	return slices.DeleteFunc(list, func(c proto.Session) bool {
-		if sp := runSpace(c); sp != "" && s.host.ExtensionHides(ctx, sp) {
+		if sp := runSpace(c); sp != "" && s.extensionHides(ctx, sp) {
 			return true
 		}
-		return s.host.ExtensionHidesConversation(ctx, c)
+		return s.extensionHidesConversation(ctx, c)
 	})
 }
 
@@ -43,23 +43,25 @@ func (s *Component) ExtensionViewConversations(ctx context.Context, list []proto
 // (#10941).
 func (s *Component) HiddenFromExtension(ctx context.Context, id string) bool {
 	if _, _, leader := parseLeaderRef(id); !leader {
-		if s.host.ExtensionHides(ctx, s.host.NotedSpaces(ctx, []string{id})[id]) {
+		noted, _ := s.host.ConversationSpace(ctx, id, true)
+		if s.extensionHides(ctx, noted) {
 			return true
 		}
 		if m := s.host.ConversationMachine(ctx, id, ""); m != "" {
 			if c, ok := s.host.Session(ctx, m, id); ok {
-				if hidden := s.host.ExtensionHides(ctx, runSpace(c)); hidden {
+				if hidden := s.extensionHides(ctx, runSpace(c)); hidden {
 					return true
 				}
-				if s.host.IsAssistantRow(c) && !(s.host.IsLogicalOfflineRow(c) && c.Space == "" && c.Cwd == "") &&
+				assistant, offline := s.assistantRow(c)
+				if assistant && !(offline && c.Space == "" && c.Cwd == "") &&
 					s.host.MachineAllowed(ctx, m, id) {
 					return false
 				}
 			}
 		}
 	}
-	space, known := s.host.ConversationSpace(ctx, id)
-	return !known || s.host.ExtensionHides(ctx, space)
+	space, known := s.host.ConversationSpace(ctx, id, false)
+	return !known || s.extensionHides(ctx, space)
 }
 
 // ExtBriefAcceptRow preserves the runtime "handled" annotation added by presentBriefAcceptance
@@ -96,6 +98,10 @@ type ExtBriefBody struct {
 	Setup               []modapi.BriefSetupSuggestion     `json:"setup,omitempty"`
 	PRFollowups         []modapi.BriefPRFollowup          `json:"pr_followups,omitempty"`
 }
+
+// OwnerNoticePrefix marks manager notices reserved for the owner even when
+// an extension can read the surrounding conversation.
+const OwnerNoticePrefix = "feed_owner_notice_"
 
 // ExtensionFeed is what of a feed's items and of the plans they name (the root's feedPlans) an extension's token is
 // shown, and which of the task cards worked out from them. One read (TodosHidden) decides every to-do the items, their
@@ -215,7 +221,7 @@ func ExtensionFeed[P any](s *Component, ctx context.Context, items []assistantwi
 	ids = slices.Compact(ids)
 	hidden := map[string]bool{} // none judged when the to-dos cannot be read: none shown
 	if len(ids) > 0 && todosLoaded {
-		hidden = s.host.TodosHidden(ctx, ids)
+		hidden = s.todosHidden(ctx, ids)
 	}
 	todoShown := func(id string) bool {
 		h, judged := hidden[id]
@@ -227,7 +233,7 @@ func ExtensionFeed[P any](s *Component, ctx context.Context, items []assistantwi
 	planShown := func(p P) bool {
 		todos, dirs, ok := tasks(p)
 		for i, id := range todos {
-			if id != "" && !todoShown(id) || s.host.ExtensionHides(ctx, identity.SpaceAt(dirs[i])) {
+			if id != "" && !todoShown(id) || s.extensionHides(ctx, identity.SpaceAt(dirs[i])) {
 				return false
 			}
 		}
@@ -243,9 +249,9 @@ func ExtensionFeed[P any](s *Component, ctx context.Context, items []assistantwi
 	planItems := map[string]bool{} // the plans whose items it is shown
 	out := make([]assistantwire.FeedItem, 0, len(items))
 	for idx, it := range items {
-		// A report-only routine stores its provider digest as an ordinary notice for older
-		// clients. Give it the same extension visibility as the structured brief item.
-		if it.Kind == feedNotice && strings.HasPrefix(it.ID, routineContributionNoticePrefix) {
+		// Owner notices and report-only routines' provider digests are private
+		// even though older clients render them as ordinary notices.
+		if it.Kind == feedNotice && (strings.HasPrefix(it.ID, OwnerNoticePrefix) || strings.HasPrefix(it.ID, routineContributionNoticePrefix)) {
 			continue
 		}
 		var shown bool
@@ -433,7 +439,7 @@ func (f *extFeedDigestFilter) ensureScheduleLoaded() {
 		return
 	}
 	f.scheduleLoaded = true
-	f.routineSessions, f.scheduleOK = f.s.host.RoutineSessions(f.ctx)
+	f.routineSessions, f.scheduleOK = f.s.routineSessions(f.ctx)
 }
 
 func (f *extFeedDigestFilter) lookupInteraction(id string) *db.InteractionRecord {
@@ -475,7 +481,7 @@ func (f *extFeedDigestFilter) sessionShown(machine, session string) bool {
 			return false
 		}
 	}
-	if space := f.s.host.NotedSpaces(f.ctx, []string{session})[session]; f.s.host.ExtensionHides(f.ctx, space) {
+	if space, _ := f.s.host.ConversationSpace(f.ctx, session, true); f.s.extensionHides(f.ctx, space) {
 		return false
 	}
 	if !f.sessionOkByM[machine] {
@@ -489,17 +495,16 @@ func (f *extFeedDigestFilter) sessionShown(machine, session string) bool {
 		}
 	}
 	if c, ok := f.sessionsByM[machine][session]; ok {
-		if f.s.host.ExtensionHides(f.ctx, runSpace(c)) {
+		if f.s.extensionHides(f.ctx, runSpace(c)) {
 			return false
 		}
-		if f.s.host.IsLogicalOfflineRow(c) {
-			sp, known := f.s.host.LogicalRowSpace(f.ctx, c)
-			return known && !f.s.host.ExtensionHides(f.ctx, sp)
+		if sp, known, offline := f.s.logicalRowSpace(f.ctx, c); offline {
+			return known && !f.s.extensionHides(f.ctx, sp)
 		}
 		return true
 	}
-	space, known := f.s.host.ConversationSpace(f.ctx, session)
-	return known && !f.s.host.ExtensionHides(f.ctx, space)
+	space, known := f.s.host.ConversationSpace(f.ctx, session, false)
+	return known && !f.s.extensionHides(f.ctx, space)
 }
 
 func (f *extFeedDigestFilter) interactionShown(id string) bool {

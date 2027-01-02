@@ -22,19 +22,10 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// forgetTodoOwner drops a to-do's cached owner (the hub itself keeps them; the test checks the cache it reads).
-func (h *Hub) forgetTodoOwner(id string) {
-	if id == "" {
-		return
-	}
-	h.todoOwnersMu.Lock()
-	delete(h.todoOwners, id)
-	h.todoOwnersMu.Unlock()
-}
 
 // guardManager is a manager on the bus that answers the hub's calls with answer and keeps a log of them; onEvent
 // (f.mu), when set, is told the hub's events (heard).
@@ -145,7 +136,7 @@ func TestASnapshotCannotClaimAnotherManagersSession(t *testing.T) {
 		return map[string]any{}, nil
 	})
 	a.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}})
-	eventually(t, 5*time.Second, "ma", func() bool { m := h.localMachine("ma"); return m != nil && m.isOnline() })
+	eventually(t, 5*time.Second, "ma", func() bool { m := h.reg().MachineByID("ma"); return m != nil && m.isOnline() })
 	var res assistantwire.SnapshotResult
 	if err := b.call(t, assistantwire.MethodSnapshot, assistantwire.Snapshot{Epoch: "b", Seq: 1,
 		Sessions: []assistantwire.SessionView{{MachineID: "elsewhere", SessionID: "s3"}, {MachineID: "ma", SessionID: "s4"}},
@@ -182,7 +173,7 @@ func TestASessionOnAnotherManagersMachineCannotBecomeItsOwn(t *testing.T) {
 		return map[string]any{}, nil
 	})
 	a.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}})
-	eventually(t, 5*time.Second, "ma", func() bool { m := h.localMachine("ma"); return m != nil && m.isOnline() })
+	eventually(t, 5*time.Second, "ma", func() bool { m := h.reg().MachineByID("ma"); return m != nil && m.isOnline() })
 	for _, params := range []string{`{"resume_session_id":"s3","cwd":"/"}`, `{"async":true,"session_id":"s3","cwd":"/"}`, `{"cwd":"/","prompt":"hi"}`} {
 		if err := b.call(t, assistantwire.MethodDevice, assistantwire.DeviceCall{Device: "ma", Method: assistantwire.DeviceSessionStart,
 			Params: json.RawMessage(params)}, nil); rpcCode(err) != devicewire.CodeNoDevice || rpcReason(err) != devicewire.RefusalOtherManager {
@@ -224,7 +215,7 @@ func TestAMovedMachinesSessionsGoWithIt(t *testing.T) {
 	a := connectGuardManager(t, h, srv.URL, assistantwire.AssistantID, echo)
 	b := connectGuardManager(t, h, srv.URL, "m-0b0b0b", echo)
 	a.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}})
-	eventually(t, 5*time.Second, "ma", func() bool { m := h.localMachine("ma"); return m != nil && m.isOnline() })
+	eventually(t, 5*time.Second, "ma", func() bool { m := h.reg().MachineByID("ma"); return m != nil && m.isOnline() })
 	var res assistantwire.SnapshotResult
 	if err := a.call(t, assistantwire.MethodSnapshot, assistantwire.Snapshot{Epoch: "a", Seq: 1,
 		Sessions: []assistantwire.SessionView{{MachineID: "ma", SessionID: "conv-a", Title: "A's"}},
@@ -240,15 +231,18 @@ func TestAMovedMachinesSessionsGoWithIt(t *testing.T) {
 		t.Fatalf("before the move: %d %v\nA:\n%s", code, out, a.log())
 	}
 
-	if _, err := h.moveMachine(context.Background(), "ma", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "ma", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	b.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}})
-	eventually(t, 5*time.Second, "ma reported by b", func() bool { m := h.localMachine("ma"); return m != nil && m.isOnline() && m.ownerID() == "m-0b0b0b" })
+	eventually(t, 5*time.Second, "ma reported by b", func() bool {
+		m := h.reg().MachineByID("ma")
+		return m != nil && m.isOnline() && m.ownerID() == "m-0b0b0b"
+	})
 	if err := b.peer.Notify(assistantwire.EventFleetSessions, assistantwire.FleetSessions{MachineID: "ma", Sessions: sessions}); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, 5*time.Second, "b's list of ma", func() bool { _, ok := h.localMachine("ma").session("agent-1"); return ok })
+	eventually(t, 5*time.Second, "b's list of ma", func() bool { _, ok := h.reg().MachineByID("ma").session("agent-1"); return ok })
 	for _, sid := range []string{"conv-a", "agent-1"} {
 		if o := h.sessionOwner("ma", sid); o != "m-0b0b0b" {
 			t.Fatalf("after the move %s is %s's", sid, o)
@@ -257,7 +251,7 @@ func TestAMovedMachinesSessionsGoWithIt(t *testing.T) {
 	if h.conversationOwner("conv-a") != "" || h.isMainOn("ma", "conv-a") {
 		t.Fatalf("after the move the assistant's snapshot still counts: %q, main %v", h.conversationOwner("conv-a"), h.isMainOn("ma", "conv-a"))
 	}
-	for _, s := range h.decorated(h.localMachine("ma")) {
+	for _, s := range h.decorated(h.reg().MachineByID("ma")) {
 		if s.Manager != "m-0b0b0b" {
 			t.Fatalf("listed: %+v", s)
 		}
@@ -301,7 +295,7 @@ func TestAViewWithoutAMachineWithOneManager(t *testing.T) {
 	h, srv, _ := newBusHub(t)
 	a := connectGuardManager(t, h, srv.URL, assistantwire.AssistantID, nodeAnswers)
 	a.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}})
-	eventually(t, 5*time.Second, "ma", func() bool { return h.localMachine("ma") != nil })
+	eventually(t, 5*time.Second, "ma", func() bool { return h.reg().MachineByID("ma") != nil })
 	var res assistantwire.SnapshotResult
 	if err := a.call(t, assistantwire.MethodSnapshot, assistantwire.Snapshot{Epoch: "a", Seq: 1,
 		Sessions: []assistantwire.SessionView{{SessionID: "old", Title: "An old one"}}}, &res); err != nil {
@@ -313,7 +307,7 @@ func TestAViewWithoutAMachineWithOneManager(t *testing.T) {
 		t.Fatalf("old row: routed to %q (%v), counted for %q", id, err, h.conversationOwner("old"))
 	}
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "ma", Sessions: []proto.Session{{MachineID: "ma", SessionID: "old", Title: "An old one"}}})
-	if l := h.decorated(h.localMachine("ma")); len(l) != 1 || l[0].Manager != assistantwire.AssistantID || l[0].Title != "An old one" {
+	if l := h.decorated(h.reg().MachineByID("ma")); len(l) != 1 || l[0].Manager != assistantwire.AssistantID || l[0].Title != "An old one" {
 		t.Fatalf("listed: %+v", l)
 	}
 }
@@ -326,17 +320,19 @@ func TestAReportCannotTakeAnotherManagersMachine(t *testing.T) {
 	a := connectGuardManager(t, h, srv.URL, assistantwire.AssistantID, answerWho("a"))
 	b := connectGuardManager(t, h, srv.URL, "m-0b0b0b", answerWho("b"))
 	a.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}})
-	eventually(t, 5*time.Second, "ma", func() bool { return h.machineOwner("ma") == assistantwire.AssistantID && h.localMachine("ma") != nil })
+	eventually(t, 5*time.Second, "ma", func() bool {
+		return h.reg().MachineOwner("ma") == assistantwire.AssistantID && h.reg().MachineByID("ma") != nil
+	})
 	for _, derived := range []bool{true, false} {
 		b.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}, Derived: derived})
 		time.Sleep(200 * time.Millisecond)
 		var who map[string]any
-		err := h.localMachine("ma").call(context.Background(), "panes.list", map[string]any{}, &who)
+		err := h.reg().MachineByID("ma").call(context.Background(), "panes.list", map[string]any{}, &who)
 		cerr := b.call(t, devicewire.MethodConnectorCred, devicewire.ConnectorCred{MachineID: "ma"}, nil)
 		relay := h.relayOwner(url.Values{"hub": {"h2"}, "machine": {"ma"}})
-		if h.machineOwner("ma") != assistantwire.AssistantID || who["who"] != "a" || rpcCode(cerr) != devicewire.CodeNoDevice ||
+		if h.reg().MachineOwner("ma") != assistantwire.AssistantID || who["who"] != "a" || rpcCode(cerr) != devicewire.CodeNoDevice ||
 			relay != assistantwire.AssistantID {
-			t.Fatalf("derived %v: owner %s, node call by %v (%v), credential %v, relay %s", derived, h.machineOwner("ma"), who["who"], err, cerr, relay)
+			t.Fatalf("derived %v: owner %s, node call by %v (%v), credential %v, relay %s", derived, h.reg().MachineOwner("ma"), who["who"], err, cerr, relay)
 		}
 	}
 	// What only a machine's manager may do for it is refused to another.
@@ -352,7 +348,7 @@ func TestAReportCannotTakeAnotherManagersMachine(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(200 * time.Millisecond)
-	if _, ok := h.localMachine("ma").session("fake"); ok {
+	if _, ok := h.reg().MachineByID("ma").session("fake"); ok {
 		t.Fatal("another manager listed the machine's sessions")
 	}
 
@@ -360,19 +356,19 @@ func TestAReportCannotTakeAnotherManagersMachine(t *testing.T) {
 	// takes nothing.
 	b.report(t, devicewire.State{Machine: proto.Machine{ID: "member", Name: "member"}, Derived: true})
 	time.Sleep(200 * time.Millisecond)
-	if h.localMachine("member") != nil {
+	if h.reg().MachineByID("member") != nil {
 		t.Fatal("another manager's report of a mesh member's machine was taken")
 	}
 	a.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}}, devicewire.State{Machine: proto.Machine{ID: "member", Name: "member"}, Derived: true})
-	eventually(t, 5*time.Second, "member", func() bool { return h.localMachine("member") != nil })
+	eventually(t, 5*time.Second, "member", func() bool { return h.reg().MachineByID("member") != nil })
 	b.report(t, devicewire.State{Machine: proto.Machine{ID: "member", Name: "member"}, Derived: true})
 	time.Sleep(200 * time.Millisecond)
 	var who map[string]any
-	err := h.localMachine("member").call(context.Background(), "panes.list", map[string]any{}, &who)
+	err := h.reg().MachineByID("member").call(context.Background(), "panes.list", map[string]any{}, &who)
 	cerr := b.call(t, devicewire.MethodConnectorCred, devicewire.ConnectorCred{MachineID: "member"}, nil)
-	if h.machineOwner("member") != assistantwire.AssistantID || who["who"] != "a" || rpcCode(cerr) != devicewire.CodeNoDevice ||
+	if h.reg().MachineOwner("member") != assistantwire.AssistantID || who["who"] != "a" || rpcCode(cerr) != devicewire.CodeNoDevice ||
 		h.relayOwner(url.Values{"hub": {"h2"}, "machine": {"member"}}) != assistantwire.AssistantID {
-		t.Fatalf("member is %s's; node call by %v (%v); credential %v", h.machineOwner("member"), who["who"], err, cerr)
+		t.Fatalf("member is %s's; node call by %v (%v); credential %v", h.reg().MachineOwner("member"), who["who"], err, cerr)
 	}
 }
 
@@ -392,21 +388,21 @@ func TestConcurrentMovesAllStay(t *testing.T) {
 			wg.Add(1)
 			go func(mid string) {
 				defer wg.Done()
-				if _, err := h.moveMachine(context.Background(), mid, "m-0b0b0b"); err != nil {
+				if _, err := h.reg().MoveMachine(context.Background(), mid, "m-0b0b0b"); err != nil {
 					t.Error(err)
 				}
 			}(m.ID)
 		}
 		wg.Wait()
 		var kept map[string]string
-		_, _ = store.Setting(context.Background(), machineOwnersKey, &kept)
+		_, _ = store.Setting(context.Background(), "managers.machines", &kept)
 		for _, m := range ms {
-			if h.entryOwner(m.ID) != "m-0b0b0b" || kept[m.ID] != "m-0b0b0b" {
-				t.Fatalf("round %d: %s in memory %s, kept %q", round, m.ID, h.entryOwner(m.ID), kept[m.ID])
+			if h.reg().EntryOwner(m.ID) != "m-0b0b0b" || kept[m.ID] != "m-0b0b0b" {
+				t.Fatalf("round %d: %s in memory %s, kept %q", round, m.ID, h.reg().EntryOwner(m.ID), kept[m.ID])
 			}
 		}
 		for _, m := range ms {
-			if _, err := h.moveMachine(context.Background(), m.ID, devicesOwner); err != nil {
+			if _, err := h.reg().MoveMachine(context.Background(), m.ID, devicesOwner); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -420,7 +416,7 @@ type failingOwners struct {
 }
 
 func (f *failingOwners) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if f.fail && key == machineOwnersKey {
+	if f.fail && key == "managers.machines" {
 		return false, errors.New("database away")
 	}
 	return f.DB.Setting(ctx, key, out)
@@ -433,23 +429,23 @@ func TestNoMoveUntilTheOwnersAreRead(t *testing.T) {
 	h.cfg.Machines = []MachineConfig{{ID: "m1", Name: "m1", Kind: "local"}, {ID: "m2", Name: "m2", Kind: "local"}}
 	connectGuardManager(t, h, srv.URL, assistantwire.AssistantID, answerWho("a"))
 	connectGuardManager(t, h, srv.URL, "m-0b0b0b", answerWho("b"))
-	if err := store.PutSetting(context.Background(), machineOwnersKey, map[string]string{"m2": "m-0b0b0b", "gone": "m-0b0b0b", "m1": "m-ffffff"}); err != nil {
+	if err := store.PutSetting(context.Background(), "managers.machines", map[string]string{"m2": "m-0b0b0b", "gone": "m-0b0b0b", "m1": "m-ffffff"}); err != nil {
 		t.Fatal(err)
 	}
 	f := &failingOwners{DB: store, fail: true}
 	h.bus.idents = f
-	if _, err := h.moveMachine(context.Background(), "m1", "m-0b0b0b"); !errors.Is(err, errOwnersUnknown) {
+	if _, err := h.reg().MoveMachine(context.Background(), "m1", "m-0b0b0b"); !errors.Is(err, registry.ErrOwnersUnknown) {
 		t.Fatalf("move while unread: %v", err)
 	}
 	if code, out := guardPost(t, h, srv, "/api/v1/managers/m-0b0b0b/machines", `{"machine_id":"m1"}`); code != http.StatusServiceUnavailable || out["code"] != "owners_unknown" {
 		t.Fatalf("route: %d %v", code, out)
 	}
 	f.fail = false
-	if _, err := h.moveMachine(context.Background(), "m1", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "m1", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	var kept map[string]string
-	_, _ = store.Setting(context.Background(), machineOwnersKey, &kept)
+	_, _ = store.Setting(context.Background(), "managers.machines", &kept)
 	if len(kept) != 2 || kept["m1"] != "m-0b0b0b" || kept["m2"] != "m-0b0b0b" {
 		t.Fatalf("kept %v", kept)
 	}
@@ -462,7 +458,7 @@ func TestRemovingAManagerAgainstItsMoves(t *testing.T) {
 	h.cfg.Machines = []MachineConfig{{ID: "m1", Name: "m1", Kind: "local"}}
 	connectGuardManager(t, h, srv.URL, assistantwire.AssistantID, answerWho("a"))
 	b := connectGuardManager(t, h, srv.URL, "m-0b0b0b", answerWho("b"))
-	if _, err := h.moveMachine(context.Background(), "m1", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "m1", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.peer.Notify(assistantwire.EventFleetInteraction, assistantwire.FleetInteraction{Interaction: proto.Interaction{
@@ -471,26 +467,39 @@ func TestRemovingAManagerAgainstItsMoves(t *testing.T) {
 	}
 	eventually(t, 5*time.Second, "its card", func() bool { return h.interactionOwner("ix-b") == "m-0b0b0b" })
 	// A removal holds the moves back; the move waiting finds it gone.
-	h.moving.managers.Lock()
+	removalEntered := make(chan struct{})
+	releaseRemoval := make(chan struct{})
+	removalDone := make(chan error, 1)
+	go func() {
+		removalDone <- h.reg().WithManagerRemoval(func() error {
+			close(removalEntered)
+			<-releaseRemoval
+			return nil
+		})
+	}()
+	<-removalEntered
 	moved := make(chan error, 1)
-	go func() { _, err := h.moveMachine(context.Background(), "m1", "m-0b0b0b"); moved <- err }()
+	go func() { _, err := h.reg().MoveMachine(context.Background(), "m1", "m-0b0b0b"); moved <- err }()
 	time.Sleep(100 * time.Millisecond)
 	select {
 	case err := <-moved:
 		t.Fatalf("a move went on during a removal: %v", err)
 	default:
 	}
-	h.moving.managers.Unlock()
+	close(releaseRemoval)
+	if err := <-removalDone; err != nil {
+		t.Fatal(err)
+	}
 	if err := <-moved; err != nil {
 		t.Fatal(err) // still there: a no-op
 	}
 	if code, _ := ownershipGet(t, h, srv, http.MethodDelete, "/api/v1/managers/m-0b0b0b", nil); code != http.StatusOK {
 		t.Fatalf("delete: %d", code)
 	}
-	if h.entryOwner("m1") != assistantwire.AssistantID || h.interactionOwner("ix-b") != "" {
-		t.Fatalf("after: m1 %s, card %q", h.entryOwner("m1"), h.interactionOwner("ix-b"))
+	if h.reg().EntryOwner("m1") != assistantwire.AssistantID || h.interactionOwner("ix-b") != "" {
+		t.Fatalf("after: m1 %s, card %q", h.reg().EntryOwner("m1"), h.interactionOwner("ix-b"))
 	}
-	if _, err := h.moveMachine(context.Background(), "m1", "m-0b0b0b"); !errors.Is(err, errUnknownManager) {
+	if _, err := h.reg().MoveMachine(context.Background(), "m1", "m-0b0b0b"); !errors.Is(err, registry.ErrUnknownManager) {
 		t.Fatalf("move to a removed manager: %v", err)
 	}
 }
@@ -509,7 +518,7 @@ func TestACardIsNotReplacedByAnotherManager(t *testing.T) {
 	_ = b.peer.Notify(assistantwire.EventFleetInteraction, assistantwire.FleetInteraction{Interaction: ix})
 	_ = b.peer.Notify(assistantwire.EventFleetInteractions, assistantwire.FleetInteractions{Interactions: []proto.Interaction{ix}})
 	time.Sleep(200 * time.Millisecond)
-	if got, _ := h.pendingInteraction("ix"); got.Manager != assistantwire.AssistantID || got.Cwd != "/a" {
+	if got, _ := h.reported.cards.Find("ix"); got.Manager != assistantwire.AssistantID || got.Cwd != "/a" {
 		t.Fatalf("replaced: %+v", got)
 	}
 	guardPost(t, h, srv, "/api/v1/interactions/ix/resolve", `{"allow":true}`)
@@ -527,12 +536,12 @@ func TestACardOnlyOnItsManagersMachine(t *testing.T) {
 	h.cfg.Machines = []MachineConfig{{ID: "ma", Name: "ma", Kind: "local"}, {ID: "mb", Name: "mb", Kind: "local"}}
 	a := connectGuardManager(t, h, srv.URL, assistantwire.AssistantID, answerWho("a"))
 	b := connectGuardManager(t, h, srv.URL, "m-0b0b0b", answerWho("b"))
-	if _, err := h.moveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	a.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}})
 	b.report(t, devicewire.State{Machine: proto.Machine{ID: "mb", Name: "mb"}})
-	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.localMachine("ma") != nil && h.localMachine("mb") != nil })
+	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.reg().MachineByID("ma") != nil && h.reg().MachineByID("mb") != nil })
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "ma", Sessions: []proto.Session{{MachineID: "ma", SessionID: "s3"}}})
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "mb", Sessions: []proto.Session{{MachineID: "mb", SessionID: "b-agent"}}})
 	var res assistantwire.SnapshotResult
@@ -558,7 +567,7 @@ func TestACardOnlyOnItsManagersMachine(t *testing.T) {
 	})
 	time.Sleep(200 * time.Millisecond)
 	for _, id := range []string{"b-on-ma", "b-on-s3", "b-on-conv-a", "a-on-mb"} {
-		if ix, ok := h.pendingInteraction(id); ok {
+		if ix, ok := h.reported.cards.Find(id); ok {
 			t.Fatalf("a card on another manager's machine was taken: %+v", ix)
 		}
 	}
@@ -568,10 +577,10 @@ func TestACardOnlyOnItsManagersMachine(t *testing.T) {
 		card("b-own-session", "", "b-agent")}}); err != nil {
 		t.Fatal(err)
 	}
-	h.takeFleetInteractions([]proto.Interaction{card("a-own", "ma", "s3"), card("a-on-mb", "mb", "b-agent")})
+	h.takeFleetInteractionsFrom(assistantwire.AssistantID, []proto.Interaction{card("a-own", "ma", "s3"), card("a-on-mb", "mb", "b-agent")})
 	time.Sleep(200 * time.Millisecond)
 	got := map[string]string{}
-	for _, ix := range h.pendingInteractions() {
+	for _, ix := range pendingCardsOf(h) {
 		got[ix.ID] = ix.Manager
 	}
 	if len(got) != 4 || got["b-own"] != "m-0b0b0b" || got["b-none"] != "m-0b0b0b" || got["b-own-session"] != "m-0b0b0b" ||
@@ -585,11 +594,11 @@ func TestACardOnlyOnItsManagersMachine(t *testing.T) {
 	}
 	// mb moves back to the carrier: b's cards on it go with it (by machine, or by one of its sessions), the one
 	// naming nothing of it stays b's.
-	if _, err := h.moveMachine(context.Background(), "mb", devicesOwner); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", devicesOwner); err != nil {
 		t.Fatal(err)
 	}
-	_, own := h.pendingInteraction("b-own")
-	_, ownSession := h.pendingInteraction("b-own-session")
+	_, own := h.reported.cards.Find("b-own")
+	_, ownSession := h.reported.cards.Find("b-own-session")
 	if own || ownSession || h.interactionOwner("b-none") != "m-0b0b0b" {
 		t.Fatalf("after the move: b-own kept %v, b-own-session kept %v, b-none %q", own, ownSession, h.interactionOwner("b-none"))
 	}
@@ -673,7 +682,7 @@ func TestASourceImportWithoutAnAnswer(t *testing.T) {
 			return map[string]any{}, nil
 		})
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		src, err := h.moveSource(ctx, "mail:y", assistantwire.AssistantID, "m-0b0b0b")
+		src, err := h.managerDeps().MoveSource(ctx, "mail:y", assistantwire.AssistantID, "m-0b0b0b")
 		cancel()
 		mu.Lock()
 		rel := released
@@ -712,12 +721,12 @@ func TestDeviceCallOnlyOnOwnMachines(t *testing.T) {
 	h.cfg.Machines = []MachineConfig{{ID: "ma", Name: "ma", Kind: "local"}, {ID: "mb", Name: "mb", Kind: "local"}}
 	a := connectGuardManager(t, h, srv.URL, assistantwire.AssistantID, nodeAnswers)
 	b := connectGuardManager(t, h, srv.URL, "m-0b0b0b", nodeAnswers)
-	if _, err := h.moveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	a.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}})
 	b.report(t, devicewire.State{Machine: proto.Machine{ID: "mb", Name: "mb"}})
-	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.localMachine("ma") != nil && h.localMachine("mb") != nil })
+	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.reg().MachineByID("ma") != nil && h.reg().MachineByID("mb") != nil })
 	nodeSaw := func(f *guardManager, method string) bool { return strings.Contains(f.log(), `"method":"`+method+`"`) }
 	for _, m := range []string{"session.send", "session.interrupt", "session.close", assistantwire.DeviceSessionItems, assistantwire.DeviceSessionStart,
 		assistantwire.DeviceAssistantSend, "fs.read", "panes.list", assistantwire.DeviceAssistantMemory, assistantwire.DeviceSessionsList} {
@@ -777,84 +786,15 @@ func (r *rosterUnsure) BusIdentityByID(ctx context.Context, id string) (*db.BusI
 func TestOwnersKeptWhenTheRosterCannotTell(t *testing.T) {
 	h, _, store := newBusHub(t)
 	h.cfg.Machines = []MachineConfig{{ID: "m1", Name: "m1", Kind: "local"}, {ID: "m2", Name: "m2", Kind: "local"}}
-	if err := store.PutSetting(context.Background(), machineOwnersKey, map[string]string{"m1": "m-0e0e0e", "m2": "m-0f0f0f"}); err != nil {
+	if err := store.PutSetting(context.Background(), "managers.machines", map[string]string{"m1": "m-0e0e0e", "m2": "m-0f0f0f"}); err != nil {
 		t.Fatal(err)
 	}
 	h.bus.idents = &rosterUnsure{DB: store, unsure: "m-0e0e0e"}
-	if err := h.loadMachineOwners(context.Background()); err != nil {
+	if err := h.reg().LoadOwners(context.Background(), h); err != nil {
 		t.Fatal(err)
 	}
-	if h.entryOwner("m1") != "m-0e0e0e" || h.entryOwner("m2") != devicesOwner {
-		t.Fatalf("m1 %s (lookup failed: kept), m2 %s (not in the roster: dropped)", h.entryOwner("m1"), h.entryOwner("m2"))
-	}
-}
-
-// Asking a manager whether it has a source: an answer that names no source is no answer.
-func TestASourceAnswerNamingNoSourceIsNoAnswer(t *testing.T) {
-	h, srv, _ := newBusHub(t)
-	connectGuardManager(t, h, srv.URL, "m-0b0b0b", func(method string, _ json.RawMessage) (any, error) {
-		return map[string]any{"kind": "mail", "data": map[string]any{}}, nil
-	})
-	has, known := h.sourceKnownAt(context.Background(), "m-0b0b0b", "mail:z")
-	if has || known {
-		t.Fatalf("has %v, known %v", has, known)
-	}
-}
-
-// A source's move lock is forgotten once no move of it runs or waits.
-func TestASourceLockIsForgotten(t *testing.T) {
-	var mv moves
-	unlock := mv.lockSource("mail:x")
-	waited := make(chan struct{})
-	go func() {
-		u := mv.lockSource("mail:x")
-		close(waited)
-		u()
-	}()
-	time.Sleep(50 * time.Millisecond)
-	unlock()
-	<-waited
-	time.Sleep(20 * time.Millisecond)
-	mv.mu.Lock()
-	defer mv.mu.Unlock()
-	if len(mv.sources) != 0 {
-		t.Fatalf("kept: %v", mv.sources)
-	}
-}
-
-func TestByTodoRoutesToItsManager(t *testing.T) {
-	h := &Hub{}
-	h.noteTodoOwner("t1", "m-other")
-	h.noteTodoOwner("t2", "assistant")
-
-	// When unnamed, routes to the manager that owns it
-	req1 := httptest.NewRequest(http.MethodPatch, "/api/v1/todos/t1", nil)
-	req1.SetPathValue("id", "t1")
-	id, err := h.byTodo(req1)
-	if err != nil || id != "m-other" {
-		t.Fatalf("unnamed manager: got %s, %v, want m-other", id, err)
-	}
-
-	// Unnamed todo owned by assistant
-	req2 := httptest.NewRequest(http.MethodDelete, "/api/v1/todos/t2", nil)
-	req2.SetPathValue("id", "t2")
-	id, err = h.byTodo(req2)
-	if err != nil || id != "assistant" {
-		t.Fatalf("unnamed manager: got %s, %v, want assistant", id, err)
-	}
-
-	// Sub-paths like /retry or /decisions also use {id}
-	req3 := httptest.NewRequest(http.MethodPost, "/api/v1/todos/t1/retry", nil)
-	req3.SetPathValue("id", "t1")
-	id, err = h.byTodo(req3)
-	if err != nil || id != "m-other" {
-		t.Fatalf("retry sub-path: got %s, %v, want m-other", id, err)
-	}
-
-	// Forget todo owner clears the cached routing
-	h.forgetTodoOwner("t1")
-	if h.todoOwner("t1") != "" {
-		t.Fatal("todo t1 owner should be forgotten")
+	if h.reg().EntryOwner("m1") != "m-0e0e0e" || h.reg().EntryOwner("m2") != devicesOwner {
+		t.Fatalf("m1 %s (lookup failed: kept), m2 %s (not in the roster: dropped)", h.reg().EntryOwner("m1"), h.reg().EntryOwner("m2"))
 	}
 }
 
@@ -878,12 +818,9 @@ func TestOtherManagersMachineReasonNeedsARecord(t *testing.T) {
 	if r := rpcReason(h.otherManagersMachine("never-seen", "x")); r != "" {
 		t.Fatalf("a machine the hub has no record of was refused with reason %q", r)
 	}
-	h.devices.mu.Lock()
-	if h.devices.kept == nil {
-		h.devices.kept = map[string]string{}
-	}
-	h.devices.kept["kept-one"] = "manager-b"
-	h.devices.mu.Unlock()
+
+	h.restoreKeepers(map[string]string{"kept-one": "manager-b"})
+
 	if r := rpcReason(h.otherManagersMachine("kept-one", "x")); r != devicewire.RefusalOtherManager {
 		t.Fatalf("a kept machine was refused with reason %q, want %q", r, devicewire.RefusalOtherManager)
 	}

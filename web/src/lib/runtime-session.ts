@@ -1,4 +1,5 @@
 // Complete metadata for one active chat. List projection/cursors never become chat detail state.
+import { botNews } from "./bot-shut";
 import { useEffect, useMemo, useState } from "react";
 import { api, ApiError, errorText, sessionPath } from "./api";
 import { noteArchived } from "./agent-archive-state";
@@ -17,8 +18,10 @@ function normalizeArchivedRow(row: Session): Session {
 
 export class UnsupportedSessionLookup extends Error {}
 
-export async function exactSession(mid: string, sid: string, signal?: AbortSignal, manager?: string, mode: "detail" | "delivery" = "detail"): Promise<Session | undefined> {
-  return (await exactLookup(mid, sid, signal, manager, mode === "delivery")).row;
+/** `fresh`: the same as `detail`, but never the answer of a read that somebody else has sent before. */
+export type LookupMode = "detail" | "fresh" | "delivery";
+export async function exactSession(mid: string, sid: string, signal?: AbortSignal, manager?: string, mode?: LookupMode): Promise<Session | undefined> {
+  return (await exactLookup(mid, sid, signal, manager, mode)).row;
 }
 
 /** Only a fresh, exact answer can authorize a send. A missing row must never open an archived prefix match. */
@@ -27,13 +30,13 @@ export async function deliverySession(mid: string, sid: string, manager: string)
 }
 
 /** exactSession's row, the revision of the index it was read at, and whether `/info` proved a live unlisted session. */
-async function exactLookup(mid: string, sid: string, signal?: AbortSignal, manager?: string, delivery = false): Promise<{ row: Session | undefined; revision: string; liveUnlisted?: boolean }> {
+async function exactLookup(mid: string, sid: string, signal?: AbortSignal, manager?: string, mode: LookupMode = "detail"): Promise<{ row: Session | undefined; revision: string; liveUnlisted?: boolean }> {
   const { features } = getState();
   const archives = features.includes("agent_session_archives");
   const lookup = features.includes(SESSIONS_LOOKUP_FEATURE);
   const params = new URLSearchParams({ summary: "0", limit: "50", machine_id: mid, session_id: sid, ...(archives ? { include_archived: "1" } : {}) });
   let page: ListPage<Session>;
-  try { page = await api<ListPage<Session>>(`/sessions?${params}`, { signal, dedupe: !delivery, ...(manager && { headers: { [MANAGER_HEADER]: manager } }) }); }
+  try { page = await api<ListPage<Session>>(`/sessions?${params}`, { signal, dedupe: mode === "detail", ...(manager && { headers: { [MANAGER_HEADER]: manager } }) }); }
   catch (error) {
     if (error instanceof ApiError && ([404, 405, 501].includes(error.status) || ["unsupported", "unsupported_feature", "not_supported"].includes(error.code ?? ""))) {
       throw new UnsupportedSessionLookup(t("runtime-session.unsupported"));
@@ -46,11 +49,11 @@ async function exactLookup(mid: string, sid: string, signal?: AbortSignal, manag
   }
   const row = page.sessions[0];
   if (row && (row.machine_id !== mid || row.session_id !== sid || typeof row.waiting === "boolean")) throw new UnsupportedSessionLookup(t("runtime-session.invalid_lookup"));
-  if (delivery) return { row, revision: page.revision };
+  if (mode === "delivery") return { row, revision: page.revision };
   if (row?.archived) return { row: normalizeArchivedRow(row), revision: page.revision };
   if (!row && (archives || lookup)) {
     const { resolveMissingSession } = await import("./session-info-fallback");
-    return { ...await resolveMissingSession(mid, sid, { signal, manager, archives, lookup }), revision: page.revision };
+    return { ...await resolveMissingSession(mid, sid, { signal, manager, archives, lookup, mode }), revision: page.revision };
   }
   return { row, revision: page.revision };
 }
@@ -97,6 +100,8 @@ export class SessionDetailLoader {
   private hintedAt = 0;
   /** The index revision the exact lookup's last answer stands at: "" when there is none to build on. */
   private at = "";
+  /** Contiguous revisions from unrelated hints during one read, including the first hint's starting point. */
+  private inFlightRevisions: string[] = [];
   constructor(
     private mid: string,
     private sid: string,
@@ -113,6 +118,7 @@ export class SessionDetailLoader {
       do {
         if (this.stopped || generation !== this.generation) return;
         this.queued = false;
+        this.inFlightRevisions = [];
         this.at = "";
         this.controller = new AbortController();
         // an earlier failure's words, or "no such session", stay until an answer replaces them
@@ -122,6 +128,12 @@ export class SessionDetailLoader {
           if (this.lookup() && !this.legacy) {
             const { row, revision, liveUnlisted } = await exactLookup(this.mid, this.sid, this.controller.signal);
             if (this.stopped || generation !== this.generation) return;
+            const revisions = this.inFlightRevisions;
+            let nextAt = revision;
+            if (!this.queued && revisions.length) {
+              if (revisions.includes(revision)) nextAt = revisions[revisions.length - 1];
+              else this.queued = true;
+            }
             const cached = this.cache();
             const stale = Boolean(row?.unlisted && (this.queued || (cached && !cached.unlisted)));
             if (stale && this.queued) continue;
@@ -129,7 +141,7 @@ export class SessionDetailLoader {
             if (this.stopped || generation !== this.generation) return;
             const out = stale ? (cached?.deleted ? undefined : cached) : row;
             this.answered();
-            this.at = revision;
+            this.at = nextAt;
             this.gone = !stale && !out && !liveUnlisted;
             this.last = stale || out || liveUnlisted ? "" : t("runtime-session.missing");
             if (out) this.ready = true;
@@ -219,9 +231,21 @@ export class SessionDetailLoader {
    *  after a quiet DETAIL_HINT_MS, else once when it ends, not once per hint while the chat's agent works (#36064). */
   hint(msg?: ListHint) {
     if (this.stopped) return;
-    if (!this.inFlight && this.at !== "" && msg?.since === this.at && typeof msg.revision === "string" && Array.isArray(msg.changed)
-      && !msg.changed.some((id) => Array.isArray(id) && id[0] === this.mid && id[1] === this.sid)) {
-      this.at = msg.revision;
+    const unrelated = typeof msg?.since === "string" && typeof msg.revision === "string" && Array.isArray(msg.changed)
+      && !msg.changed.some((id) => Array.isArray(id) && id[0] === this.mid && id[1] === this.sid);
+    if (!this.inFlight && this.at !== "" && unrelated && msg.since === this.at) {
+      this.at = msg.revision as string;
+      return;
+    }
+    if (this.inFlight) {
+      const revisions = this.inFlightRevisions;
+      // Up to 64 consecutive changes. A gap or a change to this session requires a fresh lookup.
+      if (unrelated && !this.queued && revisions.length <= 64 && (!revisions.length || revisions.at(-1) === msg.since)) {
+        if (!revisions.length) revisions.push(msg.since as string);
+        revisions.push(msg.revision as string);
+        return;
+      }
+      this.queued = true;
       return;
     }
     if (this.paced) return;
@@ -269,6 +293,7 @@ export class SessionDetailLoader {
     this.controller?.abort();
     this.inFlight = undefined;
     this.queued = false;
+    this.inFlightRevisions = [];
     this.legacy = false;
     return this.load();
   }
@@ -280,6 +305,7 @@ export class SessionDetailLoader {
     clearTimeout(this.paced);
     this.paced = undefined;
     this.queued = false;
+    this.inFlightRevisions = [];
     this.controller?.abort();
   }
 }
@@ -301,7 +327,7 @@ export function useRuntimeSession(mid: string, sid: string, enabled = true) {
   useEffect(() => {
     if (!online || !enabled) return;
     const emitDetail = (next: DetailState) => setDetailEntry({ key: targetKey, state: next });
-    const loader = new SessionDetailLoader(mid, sid, () => getState().features.includes(SESSIONS_LOOKUP_FEATURE), () => getSession(mid, sid), (row) => applyCompleteSessions([row]), emitDetail);
+    const loader = new SessionDetailLoader(mid, sid, () => getState().features.includes(SESSIONS_LOOKUP_FEATURE), () => getSession(mid, sid), (row) => { botNews({ chats: [row] }); applyCompleteSessions([row]); }, emitDetail);
     let live = true;
     const read = () => { if (live && document.visibilityState !== "hidden") void loader.load(); };
     setRetry(() => () => { if (live) void loader.retry(); });

@@ -1,6 +1,7 @@
 package archiveread
 
 import (
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -22,7 +23,8 @@ func RowOf(machine, sid string, records map[string]Record) (proto.Session, bool)
 // Row is a record's row in its machine's list: the stored identity/display snapshot with the archive marks and the
 // read-only closed overlay settled onto it.
 func Row(rec Record) proto.Session {
-	s := rec.Session
+	s := rec.Session.Expand()
+	s.SetBot(keptBot(s)) // an earlier version kept more of it
 	s.Archived = rec.Archived
 	s.ArchiveChangedAt = ChangedAt(rec.ChangedAt)
 	if rec.Archived {
@@ -55,17 +57,89 @@ func MarkSessions(machine string, list []proto.Session, records map[string]Recor
 		if len(pending) > 0 {
 			restoring, _ = LookupRuntimeListID(pending, machine, SessionIDOf(list[i])) // under its archive key
 		}
-		list[i].Archived = rec.Archived && !restoring && !active
-		list[i].ArchiveChangedAt = ChangedAt(rec.ChangedAt)
-		if list[i].Archived {
-			list[i].SetArchiveSource(rec.Source)
-		} else {
-			list[i].SetArchiveSource(nil)
-		}
-		OverlayClosed(&list[i], rec.ClosedAt, rec.Session.ReadOnlyReason, ArchiveBusy(list[i]))
-		Settle(&list[i])
+		markRow(&list[i], rec, rec.Archived && !restoring && !active)
 	}
 	return listed.String()
+}
+
+func markRow(row *proto.Session, rec Record, archived bool) {
+	row.Archived = archived
+	row.ArchiveChangedAt = ChangedAt(rec.ChangedAt)
+	if archived {
+		row.SetArchiveSource(rec.Source)
+	} else {
+		row.SetArchiveSource(nil)
+	}
+	OverlayClosed(row, rec.ClosedAt, rec.Session.ReadOnlyReason, ArchiveBusy(*row))
+	Settle(row)
+}
+
+// Project uses the most recent published records when the archive gate is busy.
+func (p *Publication) Project(machine string, list []proto.Session, mark uint64, rest bool) Applied {
+	defer p.Read()()
+	records := p.Load()
+	if records == nil {
+		return Applied{List: list}
+	}
+	listed := MarkSessions(machine, list, *records, nil, mark)
+	var tail Tail
+	if rest {
+		tail = NewTail(machine, records, *records, listed)
+	}
+	return Applied{Publication: p, List: list, Records: *records, Of: records, Listed: listed,
+		Tail: tail.Keys, Restored: tail.Restored, Archived: tail.Archived}
+}
+
+// PlanRestores marks rows during publication and records pending activity restores.
+// Activity includes a busy-to-idle transition without a timestamp change. The mark
+// excludes records changed since the inventory read began.
+// If it returns a new ledger, call MarkSessions after attempting to save it.
+func PlanRestores(machine string, list []proto.Session, records map[string]Record, pending map[string]bool, mark uint64, now func() time.Time) (map[string]Record, string) {
+	var next map[string]Record
+	var listedBuf strings.Builder
+	for i := range list {
+		var listedOut *strings.Builder
+		if next == nil {
+			listedOut = &listedBuf
+		}
+		rec, ok := RowRecord(machine, &list[i], records, listedOut)
+		if !ok {
+			Settle(&list[i])
+			continue
+		}
+		if rec.Archived {
+			// The restore goes under the row's archive key, newer than the record that archived it (under that key, or
+			// under an id the row went by, which stays as it was).
+			active := rec.Active(list[i], mark)
+			if active || len(pending) > 0 {
+				sid := SessionIDOf(list[i])
+				key := RuntimeListID(machine, sid)
+				if active {
+					pending[key] = true
+				}
+				if pending[key] {
+					restored := rec
+					restored.Archived = false
+					restored.ChangedAt = NextChangedAt(restored.ChangedAt, now().UTC())
+					restored.Source = &proto.ArchiveSource{
+						Kind:   proto.ArchiveSourceAutoActive,
+						Action: proto.ArchiveActionActivityRestore,
+					}
+					restored.Session = KeepSession(Snapshot(list[i]))
+					restored.Session.MachineID, restored.Session.SessionID = machine, sid
+					if next == nil {
+						next = maps.Clone(records)
+					}
+					next[key] = restored.Continues(machine, list[i], records)
+					continue
+				}
+			}
+		}
+		if next == nil && !list[i].Assistant {
+			markRow(&list[i], rec, rec.Archived)
+		}
+	}
+	return next, listedBuf.String()
 }
 
 // LookupKey finds machine/session's record under the canonical ["machine","session"] key, writing every found key to
@@ -133,6 +207,41 @@ func (p *Publication) ArchivedAt(machine, session string) (time.Time, bool) {
 		row := proto.Session{SessionID: session}
 		if rec, ok := RowRecord(machine, &row, *records, nil); ok && rec.Archived {
 			return rec.ChangedAt, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// ArchivedAtSession is ArchivedAt across both session's live aliases and archive records whose saved session names
+// session or one of aliases, picking the newest matching record so a newer restore still beats an older archive.
+func (p *Publication) ArchivedAtSession(machine, session string, aliases ...string) (time.Time, bool) {
+	if session == "" && !slices.ContainsFunc(aliases, func(a string) bool { return a != "" }) {
+		return time.Time{}, false
+	}
+	if records := p.Load(); records != nil {
+		defer p.Read()()
+		row := proto.Session{SessionID: session}
+		if len(aliases) > 0 {
+			row.SetAliases(aliases)
+		}
+		best, ok := RowRecord(machine, &row, *records, nil)
+		for _, rec := range *records {
+			if rec.Session.MachineID != machine {
+				continue
+			}
+			matched := session != "" && proto.SessionNamesID(rec.Session.Expand(), session)
+			for _, alias := range aliases {
+				if matched {
+					break
+				}
+				matched = alias != "" && proto.SessionNamesID(rec.Session.Expand(), alias)
+			}
+			if matched && (!ok || rec.ChangedAt.After(best.ChangedAt) || rec.ChangedAt.Equal(best.ChangedAt) && !rec.Archived && best.Archived) {
+				best, ok = rec, true
+			}
+		}
+		if ok && best.Archived {
+			return best.ChangedAt, true
 		}
 	}
 	return time.Time{}, false
@@ -213,14 +322,14 @@ func (a applied) Whole() []proto.Session {
 // Hub.shown leaves exactly those out of the whole list.
 func (a applied) Apart() ([]proto.Session, Part) {
 	defer a.Read()()
-	part := Part{Publication: a.Publication, Records: a.Records, Keys: a.Archived, Of: a.Of, Listed: a.Listed}
+	part := Part{pub: a.Publication, records: a.Records, keys: a.Archived, of: a.Of, listed: a.Listed}
 	shown := a.List
 	for i := range a.List {
 		if a.List[i].Archived && !a.List[i].Assistant {
 			shown = make([]proto.Session, 0, len(a.List)-1+len(a.Restored))
 			for j := range a.List {
 				if a.List[j].Archived && !a.List[j].Assistant {
-					part.Rows = append(part.Rows, a.List[j])
+					part.rows = append(part.rows, a.List[j])
 				} else {
 					shown = append(shown, a.List[j])
 				}
@@ -235,16 +344,75 @@ func (a applied) Apart() ([]proto.Session, Part) {
 	return shown, part
 }
 
-// Part is a machine's archived rows told apart: the rows of its node's list marked archived (Rows, in list order), and
-// the keys of the archive's own archived rows (Keys, sorted), made into rows only when they are told (TellArchived).
-// Of and Listed are what Keys were made for (Tail).
-type Part = part
+// Part keeps the published ledger and its read lock private. Only the listed
+// rows belong to the caller. Tail rows stay lazy until a delivery needs them.
+type Part struct {
+	pub     *Publication
+	rows    []proto.Session
+	records map[string]Record
+	keys    []string
+	of      *map[string]Record
+	listed  string
+}
 
-type part struct {
-	*Publication
-	Rows    []proto.Session
-	Records map[string]Record
-	Keys    []string
-	Of      *map[string]Record
-	Listed  string
+// Version compares two publications without giving the reader their maps.
+type Version struct{ of *map[string]Record }
+
+func (p Part) Version() Version      { return Version{p.of} }
+func (p Part) Listed() string        { return p.listed }
+func (p Part) Rows() []proto.Session { return p.rows }
+func (p Part) TailLen() int          { return len(p.keys) }
+
+// Retains checks the archive-only portion without scanning or copying its tail.
+func (p Part) Retains(machine, sid string) bool {
+	if len(p.keys) == 0 {
+		return false
+	}
+	defer p.pub.Read()()
+	rec, ok := LookupRuntimeListID(p.records, machine, sid)
+	return ok && rec.Archived && rec.Session.MachineID == machine && rec.Session.SessionID == sid
+}
+
+// AppendVisible adds the archived tail in the same order as a whole list.
+func (p Part) AppendVisible(rows []proto.Session, machine string, hide map[[2]string]bool) []proto.Session {
+	rows = slices.Grow(rows, len(p.keys))
+	defer p.pub.Read()()
+	for _, key := range p.keys {
+		if r := Row(p.records[key]); !hide[[2]string{machine, r.SessionID}] {
+			rows = append(rows, r)
+		}
+	}
+	return rows
+}
+
+// BotChats projects just the evidence devices need to identify older bot chats.
+func (p Part) BotChats(machine string) (sessions []string, unnamed map[string]string, rest map[string]time.Time) {
+	defer p.pub.Read()()
+	unnamed, rest = map[string]string{}, map[string]time.Time{}
+	for _, rec := range p.records {
+		switch kept := &rec.Session; {
+		case kept.MachineID != machine:
+		case rec.OfOrca():
+			sessions = append(sessions, kept.SessionID)
+		case rec.NamesNoApp():
+			unnamed[kept.SessionID] = kept.Cwd
+			if kept.Cwd != "" && !rec.OfBot() {
+				rest[kept.SessionID] = rec.ChangedAt
+			}
+		}
+	}
+	return
+}
+
+// BotRows returns only bot rows and possible Orca chats with unknown owners.
+func (p Part) BotRows(fromOrca func(string) bool, unknown func(string, string) bool) (rows []proto.Session) {
+	defer p.pub.Read()()
+	for _, key := range p.keys {
+		rec := p.records[key]
+		session := rec.Session.SessionID
+		if rec.OfBot() || (rec.OfOrca() || rec.NamesNoApp() && fromOrca(session)) && unknown(session, rec.Session.Cwd) {
+			rows = append(rows, Row(rec))
+		}
+	}
+	return rows
 }

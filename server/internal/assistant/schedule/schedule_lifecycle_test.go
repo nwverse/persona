@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -61,7 +62,7 @@ func TestRunHistoryPhases(t *testing.T) {
 				sess := proto.Session{MachineID: "mac", SessionID: "chat-1", Assistant: true, Status: proto.StatusDone, State: proto.StateIdle}
 				_, host, base := newTransientHarness(t, "job", ctx, sess)
 				h := &lifecycleHost{transientTestHost: host}
-				c := NewWithFeatures(h, nil, nil, h.PushRoutine)
+				c := NewWithFeatures(h, nil, nil, h.PushRoutine, WithTestPorts())
 				c.ScheduleRoutes()
 				at := time.Now().UTC()
 				task := Task{ID: "job", Title: "Example", Prompt: "Check", Repeat: RepeatOnce, Enabled: true, At: at, MachineID: "mac", SessionID: "chat-1"}
@@ -125,7 +126,7 @@ func TestRunHistoryPhases(t *testing.T) {
 					cancel()
 					synctest.Wait()
 					host.runCtx = t.Context()
-					c = NewWithFeatures(h, nil, nil, h.PushRoutine)
+					c = NewWithFeatures(h, nil, nil, h.PushRoutine, WithTestPorts())
 					c.ScheduleRoutes()
 					if !c.RestoreDelayedWaits(t.Context()) {
 						t.Fatal("restore failed")
@@ -247,6 +248,23 @@ func TestRunHistoryMixedVersions(t *testing.T) {
 	}
 }
 
+func TestHistoryProjectsOnlyCommittedProgress(t *testing.T) {
+	r := ScheduleRun{ID: "wait", Phase: assistantwire.ScheduleUnconfirmed, WaitingAtExit: true,
+		StateClaim: runStateClaim{Bound: true, Base: 4}}
+	rows := historyResponse([]ScheduleRun{r})["run_states"].([]ScheduleRun)
+	if rows[0].ProgressSaved || !rows[0].WaitingAtExit {
+		t.Fatal("binding an existing note is not a save")
+	}
+	r.StateClaim.Saved = 5
+	if !r.settle(ScheduleRun{Phase: assistantwire.ScheduleSucceeded}, RunOK, "") {
+		t.Fatal("expected late settlement")
+	}
+	final := historyResponse([]ScheduleRun{r})["runs"].([]ScheduleRun)
+	if !final[0].ProgressSaved || final[0].WaitingAtExit || final[0].StateClaim != (runStateClaim{}) {
+		t.Fatal("the settled row must retain only the public save indicator")
+	}
+}
+
 func TestConfirmedRunWinsOverStaleProgress(t *testing.T) {
 	at := time.Now().UTC()
 	base := ScheduleRun{ID: "run", RefID: "job", Phase: "accepted", Status: RunOK, Of: at}
@@ -322,7 +340,7 @@ func TestReconcileRunDoesNotConfirmPlaceholderOnlyReply(t *testing.T) {
 		sess := proto.Session{MachineID: "mac", SessionID: "chat-1", Agent: "opencode", Assistant: true, Status: proto.StatusDone, State: proto.StateIdle, UpdatedAt: at}
 		_, host, base := newTransientHarness(t, "job", ctx, sess)
 		h := &lifecycleHost{transientTestHost: host}
-		c := NewWithFeatures(h, nil, nil, h.PushRoutine)
+		c := NewWithFeatures(h, nil, nil, h.PushRoutine, WithTestPorts())
 		c.ScheduleRoutes()
 		task := Task{ID: "job", Title: "Example", Prompt: "Check", Repeat: RepeatOnce, Enabled: true, At: at, MachineID: "mac", SessionID: "chat-1"}
 		if err := base.MemStore().PutSetting(ctx, TasksKey, []Task{task}); err != nil {

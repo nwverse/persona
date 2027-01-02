@@ -70,8 +70,8 @@ that statement whenever the cookie behavior changes.
 - **State colors keep their app meaning**: red needs you, amber working, green done, also for the packets moving on
   the diagrams.
 - **Assets** come from `scripts/assets/make_site_assets.py`: `site/public/img/recording.webp` and
-  `recording-en.webp` (copies of `docs/assets/readme/hero-dark.zh-CN.webp` and `hero-dark.webp` for the matching page
-  language), `site/public/img/paper.webp` (the mascot cut from the Apple Vision Pro icon's front layer) and `site/public/fonts/persona-serif.woff2`, Noto Serif CJK SC Bold cut down to the characters of
+  `recording-en.webp` (demo-mode recordings produced outside `docs/` by `scripts/assets/make_readme_assets.py hero` and
+  copied via `make_site_assets.py --recording-dir <dir> recording`), `site/public/img/paper.webp` (the mascot cut from the Apple Vision Pro icon's front layer) and `site/public/fonts/persona-serif.woff2`, Noto Serif CJK SC Bold cut down to the characters of
   the **Chinese** pages' `h1`, `h2` and `.hello`. Chinese pages preload the WOFF2 file; English pages skip preloading it
   and restrict the subset and its fallback to CJK via `unicode-range` so the few Latin letters in the subset cannot split
   English words across typefaces. English headings keep their system serifs (Iowan Old Style, Palatino, Georgia).
@@ -135,7 +135,8 @@ The Chinese h1 and h2 are set in the subset serif too: `make_site_assets.py seri
 releases pages; English uses the system serif described above.
 
 - **Data**: the page reads `/extensions/catalog.json`, which `site/extensions.mjs` builds from the market's signed
-  index (`persona-extensions.json` on the market repository's `main`; `EXTENSIONS_CATALOG_URL` overrides it). It keeps
+  index (`persona-extensions.json` on `nwverse/persona`'s `catalog` branch, falling back to legacy
+  `nwverse/persona-extensions` `main` on 404 before `catalog` exists; `EXTENSIONS_CATALOG_URL` overrides it). It keeps
   only what the page shows, in the edge cache: fresh for 10 minutes, then fetched again, and when GitHub cannot be
   reached the old copy is served (marked `stale`, the page says so) for up to 30 days. With no copy at all it answers
   503 and the page offers a retry and the market on GitHub. The signatures are not checked: the page only displays,

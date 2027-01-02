@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/builtinext"
+	"github.com/nwverse/persona/server/internal/connector/accountstore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/extension"
@@ -80,6 +83,8 @@ func seedRetiredEvidence(t *testing.T, d *db.DB, id string, proofs []extension.R
 	ctx := t.Context()
 	for _, proof := range proofs {
 		switch proof.Kind() {
+		case extension.RetiredEvidencePriorManager:
+			mustImport(t, d.PutSetting(ctx, db.BuiltinPriorManagerKey, true))
 		case extension.RetiredEvidenceDefaultOnReceipt:
 			if err := d.PutSetting(ctx, "migrations.default_on_builtin."+id, true); err != nil {
 				t.Fatal(err)
@@ -93,13 +98,33 @@ func seedRetiredEvidence(t *testing.T, d *db.DB, id string, proofs []extension.R
 				t.Fatal(err)
 			}
 		case extension.RetiredEvidenceAccountTable:
-			if proof.Ref() != "mail_accounts" {
+			switch proof.Ref() {
+			case "mail_accounts":
+				if err := accountstore.NewFromDB(d).ReplaceMailAccounts(ctx, []accountstore.MailAccountRow{{
+					ID: "acc-" + id, Email: "me@example.com",
+					Data: []byte(`{"id":"acc-` + id + `"}`), PasswordEnc: "synthetic-sealed",
+				}}); err != nil {
+					t.Fatal(err)
+				}
+			case "assistant_space_recordings":
+				if _, err := d.PutSpaceRecording(ctx, db.SpaceRecording{
+					ID: "6f1c2a3b-0000-4000-8000-000000001234", Slug: "track", FileName: "rec.md",
+					Revision: 1, StartedAt: time.Now().UTC(),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			default:
 				t.Fatalf("unexpected account table %q", proof.Ref())
 			}
-			if err := d.ReplaceMailAccounts(ctx, []db.MailAccountRow{{
-				ID: "acc-" + id, Email: "me@example.com",
-				Data: []byte(`{"id":"acc-` + id + `"}`), PasswordEnc: "synthetic-sealed",
-			}}); err != nil {
+		case extension.RetiredEvidenceModuleEnabled:
+			var sw db.ModuleSwitch
+			if _, err := d.Setting(ctx, db.ModulesSettingKey, &sw); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(sw.Enabled, proof.Ref()) {
+				sw.Enabled = append(sw.Enabled, proof.Ref())
+			}
+			if err := d.PutSetting(ctx, db.ModulesSettingKey, sw); err != nil {
 				t.Fatal(err)
 			}
 		default:
@@ -147,10 +172,14 @@ func TestRetiredBuiltinMarketUninstallBlocksRestart(t *testing.T) {
 				t.Fatalf("missing frozen manifest for %s", id)
 			}
 			proofs, ok := extension.RetiredBuiltinEvidence(id)
-			if !ok || len(proofs) == 0 {
+			if !ok {
 				t.Fatalf("missing evidence for %s", id)
 			}
-			seedRetiredEvidence(t, d, id, proofs)
+			if len(proofs) == 0 {
+				mustImport(t, d.PutSetting(ctx, db.ModulesSettingKey, db.ModuleSwitch{Enabled: []string{id}}))
+			} else {
+				seedRetiredEvidence(t, d, id, proofs)
+			}
 
 			row := retiredMarketRow(id, manifest)
 			if err := d.PutExtension(ctx, row); err != nil {
@@ -161,6 +190,12 @@ func TestRetiredBuiltinMarketUninstallBlocksRestart(t *testing.T) {
 			// row, but the owner's github_auth setting is deliberately kept.
 			if err := d.DeleteExtensionRecordRetainingData(ctx, row, false); err != nil {
 				t.Fatalf("uninstall: %v", err)
+			}
+			if _, compiled := builtinext.LookupProgram(id); compiled && len(proofs) == 0 {
+				if retiredStopShell(t, d, id) {
+					t.Fatal("new import entry changed a compiled slot's market-only uninstall")
+				}
+				return
 			}
 			if !retiredStopShell(t, d, id) {
 				t.Fatal("market-only uninstall did not write the stop-shell receipt")
@@ -194,7 +229,7 @@ func TestRetiredBuiltinMarketUninstallBlocksRestart(t *testing.T) {
 			// Mail's legacy global account table is outside the scoped storage
 			// deletion, so its evidence also survives a discard-data uninstall.
 			if id == "mail" {
-				accounts, err := d.MailAccounts(ctx)
+				accounts, err := accountstore.NewFromDB(d).MailAccounts(ctx)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -203,6 +238,9 @@ func TestRetiredBuiltinMarketUninstallBlocksRestart(t *testing.T) {
 				}
 			}
 
+			if len(proofs) == 0 {
+				restartImport(t, d, t.TempDir())
+			}
 			written, err := d.BackfillRetiredBuiltin(ctx, id, manifest, proofs, false)
 			if err != nil {
 				t.Fatalf("restart backfill: %v", err)
@@ -224,10 +262,7 @@ func TestRetiredBuiltinMarketUninstallBlocksRestart(t *testing.T) {
 			if err != nil || written {
 				t.Fatalf("backfill after reinstall written=%v err=%v", written, err)
 			}
-			reg := extension.NewRegistry(t.TempDir(), d, nil, 20261228000000)
-			if err := reg.Load(ctx); err != nil {
-				t.Fatalf("load after reinstall: %v", err)
-			}
+			reg := restartImport(t, d, t.TempDir())
 			p := reg.SnapshotExact(id)
 			if p == nil || !p.Record.Enabled || p.Record.Source != extension.SourceInstalled {
 				t.Fatalf("reinstalled package not active after restart: %+v", p)

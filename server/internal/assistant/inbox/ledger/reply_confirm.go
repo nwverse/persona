@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inboxsend"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -24,12 +25,13 @@ func NewReplyRules(policy *assistantwire.InboxReplyPolicyConfig, visibility *ass
 
 // Response is what the user answered to an item's suggestion, at the version the user saw.
 type Response struct {
-	version  int
-	text     *string
-	rules    ReplyRules
-	full     bool
-	known    bool
-	prefixes []string
+	version           int
+	text              *string
+	rules             ReplyRules
+	full              bool
+	known             bool
+	prefixes          []string
+	acknowledgeTarget string
 }
 
 // NewResponse is an answer from one of the user's own devices.
@@ -42,6 +44,23 @@ func NewResponse(version int, text *string, rules ReplyRules) Response {
 func (r Response) AnswerOnly(known bool, prefixes []string) Response {
 	r.full, r.known, r.prefixes = false, known, prefixes
 	return r
+}
+
+// AcknowledgeTarget binds a full device's confirmation to the exact current reply target token the owner reviewed.
+func (r Response) AcknowledgeTarget(token string) Response {
+	r.acknowledgeTarget = strings.TrimSpace(token)
+	return r
+}
+
+// targetAcknowledged reports whether a full device explicitly confirmed against the item's exact current reply
+// target. Fixed-target replies and answer-only devices never acknowledge target drift.
+func (r Response) targetAcknowledged(it *record.InboxItem, g *record.InboxSuggestion) bool {
+	return r.full &&
+		r.acknowledgeTarget != "" &&
+		g != nil && g.Kind == record.SuggestReply && !g.Handback &&
+		!record.FixedReplyTarget(it, g) &&
+		record.ReplySuggestionTargetChanged(it, g) &&
+		r.acknowledgeTarget == record.ReplyTargetToken(it)
 }
 
 // textFor is what the user answered with: their own words, else g's.
@@ -70,12 +89,12 @@ func (b *Book) confirmableLocked(id string, r Response) (*record.InboxItem, *rec
 		return nil, nil, record.InboxItem{}, record.ErrItemDone
 	case g == nil || g.Version != r.version:
 		return nil, nil, it.Listed(), record.ErrSuggestionStale
-	case b.VisibilityWithMembersExcludedLocked(it, r.rules.visibility):
+	case b.visibilityWithMembersExcludedLocked(it, r.rules.visibility):
 		return nil, nil, it.Listed(), record.ErrCannotReply
 	case !r.full && !record.AnswerOnlyMay(g, r.textFor(g), r.known, r.prefixes):
 		return nil, nil, record.InboxItem{}, requestrole.ErrAnswerOnly
 	}
-	if !record.ReplySuggestionTargetChanged(it, g) {
+	if !record.ReplySuggestionTargetChanged(it, g) || r.targetAcknowledged(it, g) {
 		if err := record.LegacyReplyActionGate(it, g, r.rules.policy); err != nil {
 			return nil, nil, it.Listed(), err
 		}
@@ -103,6 +122,7 @@ func NewReplyRequest(clientID string, changes *[]assistantwire.DocChange, sender
 // A step that fails says why, with the item as listed; nothing was sent then.
 type Confirmation struct {
 	b       *Book
+	ref     Ref
 	req     ReplyRequest
 	answer  Response
 	policy  record.ReplyPolicySpec
@@ -125,6 +145,8 @@ type Confirmation struct {
 	seqKnown    bool
 	refused     bool
 	fixed       bool
+	ack         bool
+	staleReset  bool
 }
 
 // ConfirmReply starts confirming the item's current suggestion as a reply. It returns nil without an error when that
@@ -140,7 +162,7 @@ func (b *Book) ConfirmReply(ctx context.Context, id string, r Response, q ReplyR
 		return nil, out, err
 	}
 	it.ForgetStoppedStart()
-	c := &Confirmation{b: b, req: q, answer: r, policy: record.CompileReplyPolicy(r.rules.policy), it: it, g: g, id: id, version: g.Version}
+	c := &Confirmation{b: b, ref: b.ref(it), req: q, answer: r, policy: record.CompileReplyPolicy(r.rules.policy), it: it, g: g, id: id, version: g.Version}
 	out, err = c.begin(ctx)
 	return c, out, err
 }
@@ -167,7 +189,9 @@ func (c *Confirmation) begin(ctx context.Context) (record.InboxItem, error) {
 	}
 	// The target check below reports a changed recipient after unresolved durable outcomes take precedence.
 	moved := record.ReplySuggestionTargetChanged(it, g)
-	if !moved {
+	ack := moved && c.answer.targetAcknowledged(it, g)
+	c.ack = ack
+	if !moved || ack {
 		if err := record.ReplyPolicySendGate(it, g, c.answer.rules.policy); err != nil {
 			return c.refuse(err)
 		}
@@ -179,7 +203,7 @@ func (c *Confirmation) begin(ctx context.Context) (record.InboxItem, error) {
 	if c.a != nil && c.a.Unresolved() {
 		return c.refuse(record.ErrReplyInDoubt())
 	}
-	if moved {
+	if moved && !ack {
 		err := record.ReplyTargetConflict(it, g)
 		// A retained sent receipt takes precedence over the target of its old draft.
 		if err == record.ErrReplyTargetChanged && c.a != nil && c.a.Status == record.SuggestionSent {
@@ -193,6 +217,7 @@ func (c *Confirmation) begin(ctx context.Context) (record.InboxItem, error) {
 		c.g = it.Suggestion
 		g = c.g
 	}
+	c.staleReset = ack && c.a != nil && c.a.Status == record.SuggestionFailed && c.a.Code == inboxsend.CodeReplyTargetChanged
 	c.text = g.Text
 	if c.a == nil {
 		it.BindAction(g)
@@ -201,7 +226,7 @@ func (c *Confirmation) begin(ctx context.Context) (record.InboxItem, error) {
 	}
 	if c.answer.text != nil {
 		if own := strings.TrimSpace(*c.answer.text); own != "" || c.req.changes != nil {
-			if c.text = own; c.a != nil && own != c.a.Text {
+			if c.text = own; c.a != nil && !c.staleReset && own != c.a.Text {
 				return c.refuse(record.ErrSuggestionStale)
 			}
 		}
@@ -210,11 +235,17 @@ func (c *Confirmation) begin(ctx context.Context) (record.InboxItem, error) {
 		return c.inDoubt(ctx)
 	}
 	if c.a != nil {
-		if it.AttemptConflict(c.a) != nil || c.a.Status == record.SuggestionSent {
-			return c.refuse(record.ErrSuggestionStale)
-		}
-		if err := c.a.Retry(); err != nil {
-			return c.refuse(err)
+		if c.staleReset {
+			if err := it.AttemptConflict(c.a); err != nil && err != record.ErrReplyTargetChanged {
+				return c.refuse(record.ErrSuggestionStale)
+			}
+		} else {
+			if it.AttemptConflict(c.a) != nil || c.a.Status == record.SuggestionSent {
+				return c.refuse(record.ErrSuggestionStale)
+			}
+			if err := c.a.Retry(); err != nil {
+				return c.refuse(err)
+			}
 		}
 	}
 	c.target = record.SuggestionReplyTarget(it)
@@ -260,7 +291,7 @@ func (c *Confirmation) selectChanges() error {
 func (c *Confirmation) inDoubt(ctx context.Context) (record.InboxItem, error) {
 	c.b.Touched(c.id)
 	c.b.mu.Unlock()
-	c.b.Save(context.WithoutCancel(ctx), []*record.InboxItem{c.it})
+	c.b.saveUndo(context.WithoutCancel(ctx), []*record.InboxItem{c.it}, nil)
 	return c.Listed(), record.ErrReplyInDoubt()
 }
 
@@ -278,14 +309,18 @@ func (c *Confirmation) Policy() record.ReplyPolicySpec { return c.policy }
 // Text is the final text.
 func (c *Confirmation) Text() string { return c.text }
 
-// Attempt is the attempt that is sent; it is not changed until the reply is settled.
-func (c *Confirmation) Attempt() *record.InboxSuggestionAttempt { return c.a }
+// Attempt is a detached copy of the attempt that is sent; the live one stays in the ledger and is used for identity.
+func (c *Confirmation) Attempt() *record.InboxSuggestionAttempt {
+	c.b.mu.Lock()
+	defer c.b.mu.Unlock()
+	return c.a.Detached()
+}
 
 // ID is the item's.
 func (c *Confirmation) ID() string { return c.id }
 
-// Item is the item it is about, for what follows once the reply is settled.
-func (c *Confirmation) Item() *record.InboxItem { return c.it }
+// Ref names the item it is about, for what follows once the reply is settled.
+func (c *Confirmation) Ref() Ref { return c.ref }
 
 // Fixed reports whether the reply answers one exact message.
 func (c *Confirmation) Fixed() bool { return c.fixed }
@@ -307,7 +342,7 @@ func (c *Confirmation) Authorize(ctx context.Context, s *record.InboxReplyPolicy
 	c.subject = nil
 	live := record.CompileReplyPolicy(now.policy)
 	b.mu.Lock()
-	if b.items[c.id] == it && it.Open() && b.VisibilityWithMembersExcludedLocked(it, now.visibility) {
+	if b.items[c.id] == it && it.Open() && b.visibilityWithMembersExcludedLocked(it, now.visibility) {
 		return c.refuse(record.ErrCannotReply)
 	}
 	if out, moved, err := c.recheck(false); err != nil {
@@ -352,11 +387,15 @@ func (c *Confirmation) recheck(forbidChanges bool) (out record.InboxItem, moved 
 		switch {
 		case c.a.Unresolved():
 			return it.Listed(), false, record.ErrReplyInDoubt()
-		case c.a.Status == record.SuggestionSent || c.text != c.a.Text:
+		case c.a.Status == record.SuggestionSent:
 			return it.Listed(), false, record.ErrSuggestionStale
-		}
-		if err := c.a.Retry(); err != nil {
-			return it.Listed(), false, err
+		case c.staleReset && c.a.Status == record.SuggestionFailed && c.a.Code == inboxsend.CodeReplyTargetChanged:
+		case c.text != c.a.Text:
+			return it.Listed(), false, record.ErrSuggestionStale
+		default:
+			if err := c.a.Retry(); err != nil {
+				return it.Listed(), false, err
+			}
 		}
 	}
 	if record.SuggestionReplyTarget(it) != c.target {
@@ -389,7 +428,7 @@ func (c *Confirmation) recordRefusal(ctx context.Context, s *record.InboxReplyPo
 	b.Touched(it.ID)
 	out := it.Listed()
 	b.mu.Unlock()
-	b.Save(context.WithoutCancel(ctx), []*record.InboxItem{it})
+	b.saveUndo(context.WithoutCancel(ctx), []*record.InboxItem{it}, nil)
 	return out
 }
 
@@ -398,12 +437,12 @@ func (c *Confirmation) choose(ctx context.Context) (record.InboxItem, error) {
 	if c.req.sender == "" {
 		return c.look(ctx)
 	}
-	to, ok := record.ReplyDestinationOf(c.it)
+	to, ok := c.b.ReplyDestination(c.it)
 	if !ok || !record.PlainReply(c.it, c.g) {
 		return c.refuse(record.ErrInvalidSender)
 	}
 	c.mentions = record.ActiveMentions(c.text, c.g.Mentions)
-	if c.a != nil && (c.a.MentionsSet || len(c.a.Mentions) > 0) {
+	if c.a != nil && !c.staleReset && (c.a.MentionsSet || len(c.a.Mentions) > 0) {
 		c.mentions = slices.Clone(c.a.Mentions)
 	}
 	c.destination = &to
@@ -424,7 +463,7 @@ func (c *Confirmation) Mentions() []record.Mention { return c.mentions }
 
 // ClientID names the send.
 func (c *Confirmation) ClientID() string {
-	if c.a != nil {
+	if c.a != nil && !c.staleReset {
 		return c.a.ClientID
 	}
 	return c.req.clientID
@@ -451,14 +490,14 @@ func (c *Confirmation) SendAs(ctx context.Context, t *record.ReplyTransport) (re
 }
 
 func (c *Confirmation) sameDestination() bool {
-	to, ok := record.ReplyDestinationOf(c.it)
+	to, ok := c.b.ReplyDestination(c.it)
 	return ok && to == *c.destination
 }
 
 // look asks which messages went out to the item's chat since the draft was written, when they could replace it.
 func (c *Confirmation) look(ctx context.Context) (record.InboxItem, error) {
 	if c.replaceable() && !c.delivered {
-		if chat := record.TargetKeyOf(c.it); chat.Valid() {
+		if chat := c.b.TargetKey(c.it); chat.Valid() {
 			c.chat, c.draftSeq, c.seqKnown = &chat, c.g.DraftSeq, c.g.DraftSeqKnown
 			c.b.mu.Unlock()
 			return record.InboxItem{}, nil
@@ -469,7 +508,7 @@ func (c *Confirmation) look(ctx context.Context) (record.InboxItem, error) {
 
 // replaceable reports whether it still is the model's own draft, which a message that went out may have answered for.
 func (c *Confirmation) replaceable() bool {
-	return record.PlainReply(c.it, c.g) && !c.it.EditedReply(c.g, c.a, c.text) && record.ReplaceableReplyDraft(c.it, c.g)
+	return !c.ack && record.PlainReply(c.it, c.g) && !c.it.EditedReply(c.g, c.a, c.text) && record.ReplaceableReplyDraft(c.it, c.g)
 }
 
 // Chat is the chat to look in for messages since the draft's place in it; false when there is no need.
@@ -501,7 +540,7 @@ func (c *Confirmation) SentSince(ctx context.Context, f record.SendFacts) (recor
 		return c.refuse(record.ErrSuggestionStale)
 	}
 	if !f.Empty() && c.replaceable() {
-		if chat := record.TargetKeyOf(it); chat.Valid() && chat.ChatOnly() == c.chat.ChatOnly() {
+		if chat := b.TargetKey(it); chat.Valid() && chat.ChatOnly() == c.chat.ChatOnly() {
 			alone := f.Direct(it) && b.countLocked(func(o *record.InboxItem) bool { return f.Reach(it, o) }) == 1
 			if d, answered := f.Answer(it, c.g, false, alone); answered {
 				w := BeginWrite(it)
@@ -529,8 +568,18 @@ func (b *Book) countLocked(is func(*record.InboxItem) bool) int {
 // reserve stores the attempt as sending, bound to what the owner approved.
 func (c *Confirmation) reserve(ctx context.Context) (record.InboxItem, error) {
 	b, it := c.b, c.it
+	if c.ack {
+		c.g.SourceOf = c.target
+	}
 	if c.a == nil {
 		c.a = it.NewReplyAttempt(c.g, c.text, c.req.clientID)
+	} else if c.staleReset {
+		c.a.Text = c.text
+		c.a.Mentions = record.ActiveMentions(c.text, c.g.Mentions)
+		c.a.MentionsSet = true
+		c.a.ClientID = c.req.clientID
+		c.a.Proposal = record.CopySuggestion(c.g)
+		c.a.Target = c.target
 	}
 	if c.allowed != nil {
 		c.a.Authorize(c.allowed)
@@ -554,7 +603,7 @@ func (c *Confirmation) StillAllowed(now ReplyRules) error {
 	if err := b.attemptConflictLocked(it, c.a); err != nil {
 		return err
 	}
-	if record.ReplyPolicySendGate(it, c.g, now.policy) != nil || b.VisibilityWithMembersExcludedLocked(it, now.visibility) {
+	if record.ReplyPolicySendGate(it, c.g, now.policy) != nil || b.visibilityWithMembersExcludedLocked(it, now.visibility) {
 		return record.ErrSuggestionStale
 	}
 	if record.VerifyReplyPolicySendAttempt(it, c.a, record.CompileReplyPolicy(now.policy)) != nil {

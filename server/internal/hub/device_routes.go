@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 )
 
@@ -30,10 +31,10 @@ func (h *Hub) deviceRouteDeps() httpauth.DeviceRoutesDeps {
 			p := principalOf(r.Context())
 			return httpauth.Principal{ID: p.ID, Role: p.Role}
 		},
-		Register:            h.push.registerContext,
+		Register:            h.push.RegisterContext,
 		IsCredentialRevoked: func(err error) bool { return errors.Is(err, pushapp.ErrCredentialRevoked) },
-		PushRoute:           h.push.routeOfID,
-		CallRoute:           h.push.callRouteOfID,
+		PushRoute:           h.push.RouteOfID,
+		CallRoute:           h.push.CallRouteOfID,
 		DeviceSessions:      h.deviceSessions,
 		Prefs:               h.devicePrefsView,
 		EditPrefs:           h.editDevicePrefs,
@@ -50,12 +51,12 @@ func (h *Hub) deviceSessions(ctx context.Context, id string, since, now time.Tim
 }
 
 func (h *Hub) devicePrefsView(deviceID string) httpauth.DevicePrefsView {
-	return h.prefsViewWire(h.push.prefs(deviceID))
+	return h.prefsViewWire(h.push.Prefs(deviceID))
 }
 
 // prefsViewWire maps the stored NotifyPrefs onto the httpauth wire record, adding the hub's timings so the app can say
 // what "long" means. Field order matches the old anonymous view struct's JSON.
-func (h *Hub) prefsViewWire(p NotifyPrefs) httpauth.DevicePrefsView {
+func (h *Hub) prefsViewWire(p push.NotifyPrefs) httpauth.DevicePrefsView {
 	return httpauth.DevicePrefsView{
 		Input:            p.Input,
 		Done:             p.Done,
@@ -73,24 +74,12 @@ func (h *Hub) prefsViewWire(p NotifyPrefs) httpauth.DevicePrefsView {
 	}
 }
 
-// editDevicePrefs merges the request patch into the stored prefs under the edit lock, validates it and filters the
-// muted managers to the roster. A body/validation failure is carried as InvalidDevicePrefsError for the 400 mapping;
-// the Live Activity signal runs only after the store write succeeds, as before.
+// editDevicePrefs applies the request patch (Pusher.PatchPrefs), keeping only the roster's managers. The Live Activity
+// signal runs only after the store write succeeds.
 func (h *Hub) editDevicePrefs(ctx context.Context, id, actorID string, body json.RawMessage) (httpauth.DevicePrefsView, error) {
-	var bad error // the body's: 400; any other error is the store's
-	before, prefs, err := h.push.editPrefsContext(ctx, id, actorID, func(prefs *NotifyPrefs) error {
-		if bad = json.Unmarshal(body, prefs); bad == nil {
-			bad = prefs.Quiet.validate()
-		}
-		if bad != nil {
-			return bad
-		}
-		// only the roster's managers: a removed one's id would hold one of the 64 places for good (notify.go)
-		prefs.MutedManagers = h.rosterManagers(ctx, prefs.MutedManagers)
-		return nil
-	})
-	if bad != nil {
-		return httpauth.DevicePrefsView{}, &httpauth.InvalidDevicePrefsError{Err: bad}
+	before, prefs, err := h.push.PatchPrefs(ctx, id, actorID, body, func(ids []string) []string { return h.rosterManagers(ctx, ids) })
+	if bad := (*push.InvalidPrefsError)(nil); errors.As(err, &bad) {
+		return httpauth.DevicePrefsView{}, &httpauth.InvalidDevicePrefsError{Err: bad.Unwrap()}
 	}
 	if err != nil {
 		return httpauth.DevicePrefsView{}, err

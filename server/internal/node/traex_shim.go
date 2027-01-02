@@ -9,6 +9,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -38,21 +42,21 @@ func (n *Node) traexHome() string {
 func (n *Node) traexPath(id string) string { return n.traexPathIn(id, nil) }
 
 // traexPathIn is traexPath sharing the list pass's paginated snapshot, existence cache, and missLook.
-func (n *Node) traexPathIn(id string, pass *codexListPass) string {
+func (n *Node) traexPathIn(id string, pass *rolloutRound) string {
 	if _, ok := n.traexThreadIn(id, pass); ok {
-		p := n.codexAppHistoryFile(codexSource{home: n.traexHome(), thread: id})
-		if transcriptFileExistsIn(p, pass) {
+		p := n.codexAppHistoryFile(codexdaemon.NewSource(n.traexHome(), id, ""))
+		if transcriptFileExistsIn(p, pass.files()) {
 			return p
 		}
 	}
-	return rolloutPathIn(n.traexHome(), id, pass)
+	return codexhistory.RolloutPathIn(n.traexHome(), id, pass.reads())
 }
 
 func (n *Node) traexTitle(id string) string {
 	if t, ok := n.traexThread(id); ok && t.Title != "" {
 		return t.Title
 	}
-	return threadTitle(n.traexHome(), id)
+	return codexhistory.ThreadTitle(n.traexHome(), id)
 }
 
 var traexCache = struct {
@@ -66,7 +70,7 @@ type traexState struct {
 	at     time.Time
 }
 
-func traexThreadMap(threads map[string]codexAppThread) map[string]traex.Thread {
+func traexThreadMap(threads map[string]appdb.Thread) map[string]traex.Thread {
 	out := make(map[string]traex.Thread, len(threads))
 	for id, t := range threads {
 		out[id] = traex.Thread{ID: t.ID, Source: t.Source, Cwd: t.Cwd}
@@ -80,12 +84,12 @@ func (n *Node) traexOwnerDeps() traex.OwnerDeps {
 		Home:        home,
 		Alive:       alive,
 		ProcessArgv: func(pid int) ([]string, error) { return processArgv(pid) },
-		RolloutPath: rolloutPath,
+		RolloutPath: codexhistory.RolloutPath,
 		MetaOf: func(h, p string) traex.Meta {
-			m := metaOf(h, p)
-			return traex.Meta{Root: m.root, Cwd: m.cwd, Sub: m.sub}
+			m := codexhistory.MetaOf(h, p)
+			return traex.Meta{Root: m.Root, Cwd: m.Cwd, Sub: m.Sub}
 		},
-		Paginated: codexHistoryDBPath(home) != "",
+		Paginated: codexhistory.HistoryDBPath(home, codexNumberedDBGlob) != "",
 	}
 }
 
@@ -151,13 +155,13 @@ func (n *Node) traexSnapshotAgents(ctx context.Context, panes []host.Agent, agen
 		paneProcs,
 		func(name string) bool {
 			return traex.IsLauncher(name, func(base string) bool {
-				l, ok := n.managedLauncher(base)
+				l, ok := n.managed.Launcher(base)
 				return ok && l.AgentType() == traexAgent
 			})
 		},
 		func(name string) bool { return shellProgram(name) || windowsPowerShellProgram(name) },
 		func(home, id string) string {
-			return metaOf(home, rolloutPath(home, id)).cwd
+			return codexhistory.MetaOf(home, codexhistory.RolloutPath(home, id)).Cwd
 		},
 		n.traexStatus,
 	)

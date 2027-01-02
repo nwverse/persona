@@ -43,7 +43,6 @@ import {
   inList,
   movePageGroup,
   renamePageGroup,
-  restoreSidebarPrefs,
   setPageOrder,
   undoSidebarPrefsReset,
 } from "../../lib/sidebar-page-more";
@@ -183,7 +182,9 @@ export function SidebarPagesGroup() {
     rawEnabledPages,
     syncedVisibility,
     syncedVisibilityV2,
+    legacySidebar: legacySidebarState,
   } = useNavPages();
+  const legacySidebar = legacySidebarState ?? (syncedVisibility && !syncedVisibilityV2);
   const storedHidden = rawHiddenNavPages ?? rawHidden;
   const storedEnabled = rawEnabledPages ?? enabledBuiltIns;
   const prefs = useSidebarPrefs();
@@ -206,6 +207,7 @@ export function SidebarPagesGroup() {
     { ...effectivePrefs, hidden: [], shown: keys },
     rawHidden,
     enabledBuiltIns,
+    legacySidebar,
   );
   const visibleSections = sections.filter((s) => s.id === "" || s.id.startsWith("u:") || s.pages.length > 0);
   const visibleIds = visibleSections.map((s) => s.id);
@@ -342,7 +344,7 @@ export function SidebarPagesGroup() {
 
   const placementOf = (page: NavPage): PagePlacement => {
     const eligible = sidebarPageEnabled(page, effectivePrefs);
-    const visible = eligible && (isProtectedNavPage(page.k) || isSidebarPageVisible(page.k, enabledBuiltIns, rawHidden));
+    const visible = eligible && (isProtectedNavPage(page.k) || isSidebarPageVisible(page.k, enabledBuiltIns, rawHidden, legacySidebar));
     if (!visible) return "hidden";
     return listed.has(page.k) ? "sidebar" : "more";
   };
@@ -365,7 +367,7 @@ export function SidebarPagesGroup() {
 
     // Promoting Hidden -> Sidebar or More atomically enables visibility (and clears any prior omission) AND sets placement.
     if (current === "hidden") {
-      const needsEnable = !enabledBuiltIns.has(page.k);
+      const needsEnable = !enabledBuiltIns.has(page.k) && !(legacySidebar && !isBuiltInSidebarPage(page.k));
       const needsUnomit = rawHidden.has(page.k);
       const needsNetwork =
         (needsEnable && syncedVisibilityV2) ||
@@ -433,6 +435,7 @@ export function SidebarPagesGroup() {
         undefined,
       );
     } else if (!pendingRef.current) {
+      if (legacySidebar && !isBuiltInSidebarPage(page.k)) toggleNavPageHidden(page.k, false);
       setLocalEnabledNavPage(page.k, false);
     }
   };
@@ -455,20 +458,7 @@ export function SidebarPagesGroup() {
   };
 
   const remove = (id: string) => {
-    const targetScope = scope;
-    const targetOwner = owner;
-    const before = getSidebarPrefs();
-    const named = name(id);
     removePageGroup(id);
-    let undone = false;
-    toast(t("settings.sidebar_groups_removed", { name: named }), "info", {
-      label: t("settings.sidebar_groups_undo"),
-      run: () => {
-        if (undone || feedCacheScope() !== targetScope || credentialOwner() !== targetOwner) return;
-        undone = true;
-        restoreSidebarPrefs(before);
-      },
-    });
   };
 
   const resetAll = async () => {

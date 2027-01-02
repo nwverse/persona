@@ -7,6 +7,7 @@ package mail
 import (
 	"encoding/hex"
 
+	"github.com/nwverse/persona-extensions/extensions/mail/internal/mail/internal/wire"
 	"github.com/nwverse/persona/sdk/go/mailwire"
 )
 
@@ -28,6 +29,8 @@ type (
 	MailMessage       = mailwire.MailMessage
 	ListOptions       = mailwire.ListOptions
 	ListResult        = mailwire.ListResult
+	FlagChange        = wire.FlagChange
+	SetFlagsRequest   = wire.SetFlagsRequest
 	MoveRequest       = mailwire.MoveRequest
 	MoveResult        = mailwire.MoveResult
 	BatchMoveStatus   = mailwire.BatchMoveStatus
@@ -37,15 +40,6 @@ type (
 	SendRequest       = mailwire.SendRequest
 	MessageIDs        = mailwire.MessageIDs
 )
-
-// SetFlagsRequest updates the seen/flagged flags of one message, optionally
-// pinning the mailbox generation with UIDValidity.
-type SetFlagsRequest struct {
-	Mailbox     string `json:"mailbox"`
-	Seen        *bool  `json:"seen,omitempty"`
-	Flagged     *bool  `json:"flagged,omitempty"`
-	UIDValidity uint32 `json:"uid_validity,omitempty"`
-}
 
 const (
 	AuthPassword = mailwire.AuthPassword
@@ -70,6 +64,10 @@ const (
 	BatchMovePartial = mailwire.BatchMovePartial
 	BatchMoveUnknown = mailwire.BatchMoveUnknown
 	BatchMoveSkipped = mailwire.BatchMoveSkipped
+
+	FlagUnchanged = wire.FlagUnchanged
+	FlagSet       = wire.FlagSet
+	FlagClear     = wire.FlagClear
 )
 
 // FormatAccountID encodes the six random bytes chosen when adding an account.

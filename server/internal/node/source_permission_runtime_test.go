@@ -7,6 +7,10 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -18,24 +22,20 @@ func TestRuntimeAssistantSourcePermission(t *testing.T) {
 	n, _ := runtimeNode(t)
 	const id, other = "agy-owner-attested", "agy-other-conversation"
 	cwd := identity.AssistantDir(n.home)
-	n.state.put(id, sessionState{Launcher: agyAgent, Cwd: cwd, Origin: "user", OriginKnown: true, RuntimeAssistant: true})
-	n.state.put(other, sessionState{Launcher: agyAgent, Cwd: cwd, Origin: "user", OriginKnown: true, RuntimeAssistant: true})
-	h := n.runtimes.add(nil)
-	h.ready, h.builtinAgy, h.hello.Runtime, h.hello.Caps.Assistant, h.pid = true, true, agyRuntimeID, true, 100
-	h.mu.Lock()
-	h.attestedPIDs = map[string]attestedWorker{id: {pid: 200}}
-	h.assistantPIDs = map[string]int{id: 200}
-	h.mu.Unlock()
-	n.runtimes.claim(h, id)
-	n.runtimes.claim(h, other)
-	parents := map[int]int{300: 200, 200: 100, 100: 1, 400: 1}
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: agyAgent, Cwd: cwd, Origin: "user", OriginKnown: true, RuntimeAssistant: true})
+	recordtest.Put(n.state, other, recordtest.Row{Launcher: agyAgent, Cwd: cwd, Origin: "user", OriginKnown: true, RuntimeAssistant: true})
+	h := linkAgy(t, n.runtimes, 7000100, "", "builtin")
+	attestWorker(t, n.runtimes, h, id, 7000200)
+	n.runtimes.Claim(h, id)
+	n.runtimes.Claim(h, other)
+	parents := map[int]int{7000300: 7000200, 7000200: 7000100, 7000100: 1, 7000400: 1}
 	parent := func(pid int) (int, error) {
 		if p, ok := parents[pid]; ok {
 			return p, nil
 		}
 		return 0, os.ErrNotExist
 	}
-	line := lineage(300, parent) // personad mcp under the conversation's worker under the runtime
+	line := toolgate.Lineage(7000300, parent) // personad mcp under the conversation's worker under the runtime
 	args := json.RawMessage(`{"session_id":"s1","text":"go on"}`)
 	class := func(session, tool string, pids []int) string {
 		t.Helper()
@@ -66,34 +66,28 @@ func TestRuntimeAssistantSourcePermission(t *testing.T) {
 	if got := class(id, "todo_create", line); got != "" {
 		t.Errorf("a tool without source permission: %q", got)
 	}
-	if got := class(id, "agent_send", lineage(400, parent)); got != "" {
+	if got := class(id, "agent_send", toolgate.Lineage(7000400, parent)); got != "" {
 		t.Errorf("a line with no worker: %q", got)
 	}
-	n.setRuntimeModeAck(id, n.runtimes.add(nil), proto.ModeBypass)
+	n.setRuntimeModeAck(id, n.runtimes.Add(nil), proto.ModeBypass)
 	if got := class(id, "agent_send", line); got != "" {
 		t.Errorf("confirmed by another runtime connection: %q", got)
 	}
 	n.setRuntimeModeAck(id, h, proto.ModeBypass)
-	h.mu.Lock()
-	h.sessions = []proto.Session{{SessionID: id, PermissionMode: proto.ModeDefault}}
-	h.mu.Unlock()
+	n.runtimes.SetSessions(h, []proto.Session{{SessionID: id, PermissionMode: proto.ModeDefault}})
 	if got := class(id, "agent_send", line); got != "" {
 		t.Errorf("the row reports another class: %q", got)
 	}
-	h.mu.Lock()
-	h.sessions = []proto.Session{{SessionID: id, PermissionMode: proto.ModeBypass}}
-	h.mu.Unlock()
+	n.runtimes.SetSessions(h, []proto.Session{{SessionID: id, PermissionMode: proto.ModeBypass}})
 	if got := class(id, "agent_send", line); got != peerModeBypass {
 		t.Errorf("the row agrees: %q", got)
 	}
-	n.state.put(id, sessionState{Launcher: agyAgent, Cwd: cwd, Origin: originInbox, OriginKnown: true, RuntimeAssistant: true})
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: agyAgent, Cwd: cwd, Origin: originInbox, OriginKnown: true, RuntimeAssistant: true})
 	if got := class(id, "agent_send", line); got != "" {
 		t.Errorf("an Inbox conversation stated bypass: %q", got)
 	}
 	n.setRuntimeModeAck(id, h, proto.ModeDefault)
-	h.mu.Lock()
-	h.sessions = nil
-	h.mu.Unlock()
+	n.runtimes.SetSessions(h, nil)
 	if got := class(id, "agent_send", line); got != peerModePrompting {
 		t.Errorf("an Inbox conversation prompting: %q", got)
 	}
@@ -108,36 +102,92 @@ func TestRuntimeModeAckFollowsSessionModes(t *testing.T) {
 	runtime := dialRuntime(t, n, hello)
 	const id = "session-modes-ack"
 	cwd := identity.AssistantDir(n.home)
-	n.state.put(id, sessionState{Cwd: cwd, RuntimeAssistant: true, AppMode: proto.ModeDefault})
-	if err := runtime.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{{
-		SessionID: id, Cwd: cwd, Status: proto.StatusIdle,
-	}}}); err != nil {
+	recordtest.Put(n.state, id, recordtest.Row{Cwd: cwd, RuntimeAssistant: true, AppMode: proto.ModeDefault})
+	if err := runtime.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{{SessionID: id, Cwd: cwd, Status: proto.StatusIdle}}}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "runtime row", func() bool { _, _, ok := n.runtimes.rowOf(id); return ok })
-	h, _, _ := n.runtimes.belongs(id)
+	waitFor(t, "runtime row", func() bool { _, _, ok := n.runtimes.RowOf(id); return ok })
+	h, _, _ := n.runtimes.Belongs(id)
 	if h == nil {
 		t.Fatal("no runtime owns the conversation")
 	}
-	runtime.mu.Lock()
-	runtime.answer = func(method string, _ json.RawMessage) (any, error) {
-		return map[string]any{"ok": true, "permission_mode": proto.ModeBypass}, nil
-	}
-	runtime.mu.Unlock()
+	answered := map[string]any{"ok": true, "permission_mode": proto.ModeBypass}
+	setRuntimeAnswer(runtime, func(string, json.RawMessage) (any, error) { return answered, nil })
 	if _, err := nodeCall(t, n, "session.modes", map[string]any{"session_id": id, "permission_mode": proto.ModeBypass}); err != nil {
 		t.Fatal(err)
 	}
-	if ack := n.runtimeModeAckOf(id); ack.mode != proto.ModeBypass || ack.host != h {
+	if ack := n.runtimeModeAckOf(id); ack.Mode() != proto.ModeBypass || !ack.By(h) {
 		t.Fatalf("answered switch: %+v", ack)
 	}
-	runtime.mu.Lock()
-	runtime.answer = func(method string, _ json.RawMessage) (any, error) { return nil, errors.New("synthetic refusal") }
-	runtime.mu.Unlock()
+	setRuntimeAnswer(runtime, func(string, json.RawMessage) (any, error) { return nil, errors.New("synthetic refusal") })
 	_, _ = nodeCall(t, n, "session.modes", map[string]any{"session_id": id, "permission_mode": proto.ModeDefault})
-	if ack := n.runtimeModeAckOf(id); ack.mode != "" || ack.host != nil {
+	if ack := n.runtimeModeAckOf(id); ack.Mode() != "" || !ack.By(nil) {
 		t.Fatalf("a refused switch left a confirmation: %+v", ack)
 	}
 	if n.assistantModeOf(id) != proto.ModeDefault {
 		t.Fatalf("the requested mode is still recorded as asked for (%q): the confirmation is what changed", n.assistantModeOf(id))
+	}
+}
+
+// A reconnected runtime's new connection takes back what the old one confirmed, before it lists the session and after,
+// and the old one's late clear does not erase what the new one confirmed (#25843 generation guard).
+func TestRuntimeModeAckFollowsSessionToNewConnection(t *testing.T) {
+	const id = "ack-generation"
+	hello := assistantRuntimeHello()
+	hello["instance"] = "one"
+	for _, relisted := range []bool{false, true} {
+		n, _ := runtimeNode(t)
+		connect := func(list bool) *runtimeowner.Conn {
+			before := n.runtimes.OwnerOf(id)
+			if runtime := dialRuntime(t, n, hello); list {
+				_ = runtime.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{{SessionID: id, Status: proto.StatusIdle}}})
+				waitFor(t, "owner", func() bool { h := n.runtimes.OwnerOf(id); return h != nil && h != before })
+			}
+			h, _, _ := n.runtimes.Belongs(id)
+			return h
+		}
+		old := connect(true)
+		n.setRuntimeModeAck(id, old, proto.ModeBypass)
+		h := connect(relisted)
+		if h == nil || h == old || (n.runtimes.OwnerOf(id) == h) != relisted {
+			t.Fatalf("relisted=%v: the session was not handed to the new connection", relisted)
+		}
+		n.setRuntimeModeAck(id, h, "")
+		if ack := n.runtimeModeAckOf(id); !ack.By(nil) {
+			t.Fatalf("relisted=%v: the new connection could not clear the old confirmation: %+v", relisted, ack)
+		}
+		n.setRuntimeModeAck(id, h, proto.ModeDefault)
+		n.setRuntimeModeAck(id, old, "")
+		if ack := n.runtimeModeAckOf(id); ack.Mode() != proto.ModeDefault || !ack.By(h) {
+			t.Fatalf("relisted=%v: the old connection cleared the new confirmation: %+v", relisted, ack)
+		}
+	}
+}
+
+// An effort-only edit of a read-only session drops the mode confirmed before and the plan awaiting approval, whether
+// the runtime answers the locked mode or a wider one, which is refused.
+func TestReadonlyEffortEditClearsAckAndPendingPlan(t *testing.T) {
+	for _, assistant := range []bool{false, true} {
+		for _, reply := range []string{proto.ModeDefault, proto.ModeBypass} {
+			n, _ := runtimeNode(t)
+			hello := assistantRuntimeHello()
+			hello["caps"].(map[string]any)["modes"], hello["caps"].(map[string]any)["enforce_readonly"] = true, true
+			runtime := dialRuntime(t, n, hello)
+			const id = "readonly-effort"
+			recordtest.Put(n.state, id, recordtest.Row{Launcher: "dsh", RuntimeAssistant: assistant, Origin: "user", OriginKnown: true, DispatchReadonly: true})
+			h := n.runtimes.Ready()[0]
+			n.runtimes.Claim(h, id)
+			n.setRuntimeModeAck(id, h, proto.ModeBypass)
+			h.NotePendingPlanMode(id, proto.ModeBypass, nil)
+			setRuntimeAnswer(runtime, func(string, json.RawMessage) (any, error) { return map[string]any{"permission_mode": reply}, nil })
+			_, err := nodeCall(t, n, "session.modes", map[string]any{"session_id": id, "effort": "high"})
+			if refused := runtimeextras.RPCCode(err) == proto.CodeModesUnsupported; refused != (reply == proto.ModeBypass) || !refused && err != nil || len(runtime.got("session.modes")) != 1 {
+				t.Fatalf("assistant=%v reply=%s: %v", assistant, reply, err)
+			}
+			_, pending := h.TakePendingPlanMode(id)
+			if ack := n.runtimeModeAckOf(id); !ack.By(nil) || ack.Mode() != "" || pending {
+				t.Fatalf("assistant=%v reply=%s: confirmation %+v, plan pending %v", assistant, reply, ack, pending)
+			}
+		}
 	}
 }

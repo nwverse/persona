@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 )
 
 func TestPlacementForcedHealthRerouteAuditsFinalTarget(t *testing.T) {
@@ -36,7 +37,7 @@ func TestPlacementForcedHealthRerouteAuditsFinalTarget(t *testing.T) {
 	task := admissionPlanTask("busy", machineFlexible)
 	task.ForceMachine, task.ForceReason = true, "owner approved both maintenance checks"
 	p := newPlacement("busy", "enforce")
-	ctx := context.WithValue(context.Background(), placementKey{}, p)
+	ctx := withPlacement(context.Background(), p)
 	m, err := s.placePlanStart(ctx, task, task.launchPick(), map[string]any{"launcher": "work"}, false)
 	if task.admissionRelease != nil {
 		defer task.admissionRelease()
@@ -151,13 +152,13 @@ func TestPlacementGuardrailAdmissionRerouteRechecksTarget(t *testing.T) {
 	}
 	task := admissionPlanTask("busy", machineFlexible)
 	p := newPlacement("busy", "enforce")
-	ctx := context.WithValue(context.Background(), placementKey{}, p)
+	ctx := withPlacement(context.Background(), p)
 	_, err := s.placePlanStart(ctx, task, task.launchPick(), map[string]any{"launcher": "work"}, false)
 	if task.admissionRelease != nil {
 		defer task.admissionRelease()
 	}
-	var pe *placementHTTPError
-	if !errors.As(err, &pe) || pe.code != "machine_blocked_by_scheduler" || pe.status != http.StatusUnprocessableEntity {
+	var pe *placementrank.HTTPError
+	if !errors.As(err, &pe) || pe.Code() != "machine_blocked_by_scheduler" || pe.Status() != http.StatusUnprocessableEntity {
 		t.Fatalf("admission reroute to blocked target returned %v, want blocked 422", err)
 	}
 	if starts := taskStartMachines(f); len(starts) != 0 {

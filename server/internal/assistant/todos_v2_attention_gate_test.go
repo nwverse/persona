@@ -12,8 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -213,7 +215,7 @@ func TestTodosV2AttentionPushGateQuietHoursAndImmunity(t *testing.T) {
 	win30 := 30
 	if _, err := s.updateSettings(ctx, func(v *Settings) error {
 		v.TodosV2 = &off
-		v.Timezone = "Asia/Shanghai"
+		v.Zone = timezone.Named("Asia/Shanghai")
 		v.TodosV2QuietHours = "22:00-08:00"
 		v.TodosV2DigestWindowMinutes = &win30
 		return nil
@@ -362,7 +364,7 @@ func TestTodosV2AttentionDecisionGroups(t *testing.T) {
 	doneAt := now.Add(-time.Minute)
 
 	seedTodo := func(id, title, prURL, partOf, dirID, reason string, done bool, ask *acceptance.Ask) {
-		td := &Todo{
+		td := &todobook.Todo{
 			ID:          id,
 			Title:       title,
 			PRURL:       prURL,
@@ -370,9 +372,9 @@ func TestTodosV2AttentionDecisionGroups(t *testing.T) {
 			DirectionID: dirID,
 			CreatedAt:   now,
 			UpdatedAt:   now,
-			Supervision: &Supervision{
-				State: reviewNeedsUser,
-				Reviews: []TaskReview{
+			Supervision: &todobook.Supervision{
+				State: todobook.ReviewNeedsUser,
+				Reviews: []todobook.TaskReview{
 					{At: now, Verdict: "needs_user", Reason: reason},
 				},
 			},
@@ -380,10 +382,7 @@ func TestTodosV2AttentionDecisionGroups(t *testing.T) {
 		if done {
 			td.DoneAt = &doneAt
 		}
-		s.todos.mu.Lock()
-		s.todos.loaded = true
-		s.todos.todos[id] = td
-		s.todos.mu.Unlock()
+		putTodo(s, *td)
 		if ask != nil {
 			ask.AskedAt, ask.Reason = now, reason
 			if !s.accept.Ready(context.Background()) {
@@ -395,16 +394,12 @@ func TestTodosV2AttentionDecisionGroups(t *testing.T) {
 	seedNeedsUser := func(id, title, prURL, partOf, dirID, reason string, done bool) {
 		seedTodo(id, title, prURL, partOf, dirID, reason, done, &acceptance.Ask{
 			Conclusion: true, Outcome: acceptance.OutcomeDecide, Recommend: "Proceed",
-			Options: []DecisionOption{{Label: "Proceed"}, {Label: "Wait"}},
+			Options: []todobook.DecisionOption{{Label: "Proceed"}, {Label: "Wait"}},
 		})
 	}
 
 	// Parent goal (no pending decision itself, provides label for shared_parent group).
-	s.todos.mu.Lock()
-	s.todos.loaded = true
-	s.todos.todos["goal_parent"] = &Todo{ID: "goal_parent", Title: "Ship v2 release", CreatedAt: now, UpdatedAt: now}
-	s.todos.todos["open_no_ask"] = &Todo{ID: "open_no_ask", Title: "Working item", CreatedAt: now, UpdatedAt: now}
-	s.todos.mu.Unlock()
+	seedTodoMap(s, map[string]*todobook.Todo{"goal_parent": {ID: "goal_parent", Title: "Ship v2 release", CreatedAt: now, UpdatedAt: now}, "open_no_ask": {ID: "open_no_ask", Title: "Working item", CreatedAt: now, UpdatedAt: now}})
 
 	// Group A (shared_blocker, 3 items): even though t_blk_3 also has PartOf/PRURL, shared blocker wins.
 	sharedBlockerURL := "https://github.com/example/repo/pull/999"

@@ -13,6 +13,7 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -20,18 +21,22 @@ import (
 )
 
 type spyHub struct {
-	mu     sync.Mutex
-	cards  map[string]proto.Interaction
-	cardCh chan proto.Interaction
-	pushes []assistant.Notification
-	pushCh chan assistant.Notification
+	mu           sync.Mutex
+	cards        map[string]proto.Interaction
+	cardCh       chan proto.Interaction
+	pushes       []assistant.Notification
+	pushCh       chan assistant.Notification
+	sessionItems map[string][]proto.Item
+	sentTexts    map[string][]string
 }
 
 func newSpyHub() *spyHub {
 	return &spyHub{
-		cards:  map[string]proto.Interaction{},
-		cardCh: make(chan proto.Interaction, 64),
-		pushCh: make(chan assistant.Notification, 64),
+		cards:        map[string]proto.Interaction{},
+		cardCh:       make(chan proto.Interaction, 64),
+		pushCh:       make(chan assistant.Notification, 64),
+		sessionItems: map[string][]proto.Item{},
+		sentTexts:    map[string][]string{},
 	}
 }
 
@@ -69,9 +74,34 @@ func (h *spyHub) DeviceCall(_ context.Context, p assistant.DeviceCall) (json.Raw
 				{MachineID: "host-a", SessionID: "sess-storm", Title: "Storm Session"},
 				{MachineID: "host-a", SessionID: "sess-other", Title: "Other Session"},
 				{MachineID: "host-a", SessionID: "sess-deny", Title: "Deny Session"},
+				{MachineID: "host-a", SessionID: "conv-bg", Title: "Background Supervisor", Assistant: true},
+				{MachineID: "host-a", SessionID: "sess-inbox-twin", Title: "Inbox Twin", Assistant: true},
+				{MachineID: "host-a", SessionID: "sess-inbox-deny", Title: "Inbox Twin Deny", Assistant: true},
 			},
 		})
 		return raw, nil
+	case assistantwire.DeviceSessionItems:
+		var req struct {
+			SessionID string `json:"session_id"`
+		}
+		_ = json.Unmarshal(p.Params, &req)
+		h.mu.Lock()
+		items := slices.Clone(h.sessionItems[req.SessionID])
+		h.mu.Unlock()
+		raw, _ := json.Marshal(map[string]any{"items": items})
+		return raw, nil
+	case assistant.DeviceAssistantSend, assistant.DeviceSessionSend:
+		var req struct {
+			SessionID string `json:"session_id"`
+			Text      string `json:"text"`
+		}
+		_ = json.Unmarshal(p.Params, &req)
+		if req.SessionID != "" && req.Text != "" {
+			h.mu.Lock()
+			h.sentTexts[req.SessionID] = append(h.sentTexts[req.SessionID], req.Text)
+			h.mu.Unlock()
+		}
+		return json.RawMessage(`{}`), nil
 	}
 	return json.RawMessage(`{}`), nil
 }
@@ -253,20 +283,24 @@ func TestServiceCardBurstCoalesceCircuitBreakerAndReset(t *testing.T) {
 	}
 	hub.waitPushCount(t, 2)
 
-	// Cards 6..12: fail-closed circuit breaker immediately denies without registering pending cards,
-	// pushing, or executing op.Apply.
+	// Cards 6..12 stay registered and pending, merged with the repeat note; the threshold card notifies the
+	// supervisor, and no Apply runs until the owner answers.
+	lateChs := map[string]chan cardOutcome{}
 	for i := 6; i <= 12; i++ {
 		id := fmt.Sprintf("curl-%d", i)
-		out, err := svc.AskPreparedCard(ctx, makeBashCard(id, "sess-storm", fmt.Sprintf("curl -sL https://example.com/file-%d.bin -o /tmp/file-%d.bin", i, i)), newOp())
-		if err != nil {
-			t.Fatalf("card %s unexpected error: %v", id, err)
-		}
-		if !strings.Contains(out.Text, "Burst circuit breaker active") {
-			t.Fatalf("card %s expected breaker message, got %q", id, out.Text)
+		ch := make(chan cardOutcome, 1)
+		lateChs[id] = ch
+		go func(id string, ch chan cardOutcome) {
+			out, err := svc.AskPreparedCard(ctx, makeBashCard(id, "sess-storm", fmt.Sprintf("curl -sL https://example.com/file-%d.bin -o /tmp/file-%d.bin", i, i)), newOp())
+			ch <- cardOutcome{out: out, err: err}
+		}(id, ch)
+		shown := hub.waitCard(t, id)
+		if !strings.Contains(shown.Reason, fmt.Sprintf("repeated %dx", i)) {
+			t.Fatalf("card %s expected merged repeat note, got %q", id, shown.Reason)
 		}
 	}
 	if appliedCount.Load() != 0 {
-		t.Fatalf("SECURITY VIOLATION: breaker-denied cards must never run Apply, got %d executions", appliedCount.Load())
+		t.Fatalf("pending burst cards must never run Apply, got %d executions", appliedCount.Load())
 	}
 
 	// Distinct higher-risk command on the same session and same command on another session stay unaffected.
@@ -303,6 +337,11 @@ func TestServiceCardBurstCoalesceCircuitBreakerAndReset(t *testing.T) {
 	// Cleanly resolve remaining open cards so goroutines exit without leaking.
 	for _, id := range []string{"curl-2", "curl-3", "curl-4", "curl-5", "curl-delete", "other-sess", "curl-after-reset"} {
 		answerCard(t, svc, id, false)
+	}
+	for i := 6; i <= 12; i++ {
+		id := fmt.Sprintf("curl-%d", i)
+		answerCard(t, svc, id, false)
+		<-lateChs[id]
 	}
 	<-delCh
 	<-otherCh
@@ -355,16 +394,23 @@ func TestServiceSequentialDeniedRetriesStillTripFailClosedBreaker(t *testing.T) 
 		}
 	}
 
-	// Card 6 trips the circuit breaker immediately without waiting for manual denial or calling Apply.
-	out6, err := svc.AskPreparedCard(ctx, makeBashCard("deny-6", "sess-deny", "curl -s https://blocked.example.com/6"), newOp())
-	if err != nil {
-		t.Fatalf("card deny-6 unexpected error: %v", err)
-	}
-	if !strings.Contains(out6.Text, "Burst circuit breaker active") {
-		t.Fatalf("card deny-6 expected breaker message, got %q", out6.Text)
-	}
+	// Card 6 is merged and stays pending instead of being auto-denied; the owner's denial is what ends it.
+	ch6 := make(chan denyResult, 1)
+	go func() {
+		out, err := svc.AskPreparedCard(ctx, makeBashCard("deny-6", "sess-deny", "curl -s https://blocked.example.com/6"), newOp())
+		ch6 <- denyResult{out: out, err: err}
+	}()
+	hub.waitCard(t, "deny-6")
 	if appliedCount.Load() != 0 {
-		t.Fatalf("SECURITY VIOLATION: denied/breaker cards must never run Apply, got %d", appliedCount.Load())
+		t.Fatalf("the merged card must not run Apply before an answer, got %d", appliedCount.Load())
+	}
+	answerCard(t, svc, "deny-6", false)
+	res6 := <-ch6
+	if res6.err != nil {
+		t.Fatalf("card deny-6 unexpected error: %v", res6.err)
+	}
+	if res6.out.Text != "denied" {
+		t.Fatalf("card deny-6 expected the manual denial outcome, got %q", res6.out.Text)
 	}
 }
 
@@ -430,7 +476,7 @@ func TestServiceSupervisorRoutedBurstCoalescesWakesAndTripsFailClosed(t *testing
 			Card string `json:"card"`
 		} `json:"queue"`
 	}
-	ok, err := store.Setting(context.Background(), "assistant.relays", &relayState)
+	ok, err := store.Setting(context.Background(), "assistant.relay", &relayState)
 	if err != nil {
 		t.Fatalf("read assistant.relays: %v", err)
 	}
@@ -442,27 +488,86 @@ func TestServiceSupervisorRoutedBurstCoalescesWakesAndTripsFailClosed(t *testing
 		}
 	}
 
-	// Cards 6..10 trip the fail-closed circuit breaker immediately without waking the supervisor or calling Apply.
+	// Card 6 crosses the threshold: it is merged but wakes the supervisor once. Cards 7..10 stay folded and
+	// pending; none runs Apply.
 	for i := 6; i <= 10; i++ {
 		id := fmt.Sprintf("sup-%d", i)
-		out, err := svc.AskPreparedCard(ctx, makeInternalCard(id, fmt.Sprintf("curl -sL https://example.com/res/%d -o /tmp/res-%d", i, i)), newOp())
-		if err != nil {
-			t.Fatalf("card %s unexpected error: %v", id, err)
+		ch := make(chan cardOutcome, 1)
+		doneChs = append(doneChs, ch)
+		go func(id string, ch chan cardOutcome) {
+			out, err := svc.AskPreparedCard(ctx, makeInternalCard(id, fmt.Sprintf("curl -sL https://example.com/res/%d -o /tmp/res-%d", i, i)), newOp())
+			ch <- cardOutcome{out: out, err: err}
+		}(id, ch)
+		hub.waitCard(t, id)
+	}
+
+	// The supervisor relay queue gains exactly one threshold wake (sup-6); 7..10 stay folded.
+	if !waitForCondition(5*time.Second, func() bool {
+		return relayQueueHasCard(store, "conv-main", "sup-6")
+	}) {
+		t.Fatalf("threshold card sup-6 must notify the supervisor once")
+	}
+	ok, err = store.Setting(context.Background(), "assistant.relay", &relayState)
+	if err != nil {
+		t.Fatalf("read assistant.relay: %v", err)
+	}
+	if ok {
+		queued := map[string]bool{}
+		for _, item := range relayState.Queue["conv-main"] {
+			queued[item.Card] = true
 		}
-		if !strings.Contains(out.Text, "Burst circuit breaker active") {
-			t.Fatalf("card %s expected breaker message, got %q", id, out.Text)
+		for _, id := range []string{"sup-7", "sup-8", "sup-9", "sup-10"} {
+			if queued[id] {
+				t.Fatalf("folded card %s must not queue a supervisor wake", id)
+			}
 		}
 	}
 	if appliedCount.Load() != 0 {
-		t.Fatalf("SECURITY VIOLATION: supervisor-routed breaker cards must never run Apply, got %d", appliedCount.Load())
+		t.Fatalf("pending supervisor-routed cards must never run Apply, got %d", appliedCount.Load())
 	}
 
-	for i := 1; i <= 5; i++ {
+	for i := 1; i <= 10; i++ {
 		answerCard(t, svc, fmt.Sprintf("sup-%d", i), false)
 	}
 	for _, ch := range doneChs {
 		<-ch
 	}
+}
+
+// waitForCondition polls with a ticker instead of a fixed sleep (the sleep ratchet only allows sleeps to fall).
+func waitForCondition(timeout time.Duration, cond func() bool) bool {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if cond() {
+			return true
+		}
+		select {
+		case <-tick.C:
+		case <-deadline.C:
+			return false
+		}
+	}
+}
+
+func relayQueueHasCard(store *platformtest.MemStore, target, cardID string) bool {
+	var state struct {
+		Queue map[string][]struct {
+			Card string `json:"card"`
+		} `json:"queue"`
+	}
+	ok, err := store.Setting(context.Background(), "assistant.relay", &state)
+	if err != nil || !ok {
+		return false
+	}
+	for _, item := range state.Queue[target] {
+		if item.Card == cardID {
+			return true
+		}
+	}
+	return false
 }
 
 func TestServiceCodexAnnounceOnlyPermissionStormStaysSuppressedWhenTripped(t *testing.T) {
@@ -523,12 +628,14 @@ func TestServiceCodexAnnounceOnlyPermissionStormStaysSuppressedWhenTripped(t *te
 		if !ok {
 			t.Fatalf("hook-wait interaction.create returned %T, want proto.Resolution", anyRes)
 		}
-		if res.Allow == nil || *res.Allow {
-			t.Fatalf("SECURITY VIOLATION: tripped hook-wait card must fail closed with Allow=false, got %+v", res.Allow)
+		// The storm threshold no longer denies: the hook-wait card stays pending for the owner.
+		if res.Allow != nil || res.Approve != nil {
+			t.Fatalf("burst card must not be auto-answered, got %+v", res)
 		}
-		if !strings.Contains(res.Message, "Burst circuit breaker active") {
-			t.Fatalf("hook-wait card expected inline fail-closed breaker denial, got %q", res.Message)
+		if strings.Contains(res.Message, "circuit breaker") {
+			t.Fatalf("burst card must not be rejected with the breaker message, got %q", res.Message)
 		}
+		hub.waitCard(t, "hook-after-codex-trip")
 	})
 
 	t.Run("supervisor_routed_codex_storm", func(t *testing.T) {
@@ -569,18 +676,296 @@ func TestServiceCodexAnnounceOnlyPermissionStormStaysSuppressedWhenTripped(t *te
 				Card string `json:"card"`
 			} `json:"queue"`
 		}
-		ok, err := store.Setting(context.Background(), "assistant.relays", &relayState)
+		ok, err := store.Setting(context.Background(), "assistant.relay", &relayState)
 		if err != nil {
 			t.Fatalf("read assistant.relays: %v", err)
 		}
 		if ok {
+			queued := map[string]bool{}
 			for _, item := range relayState.Queue["conv-main"] {
-				for i := 3; i <= 10; i++ {
-					if item.Card == fmt.Sprintf("codex-sup-%d", i) {
-						t.Fatalf("coalesced/tripped Codex card %s must not queue duplicate supervisor wake relay", item.Card)
-					}
+				queued[item.Card] = true
+			}
+			for i := 3; i <= 5; i++ {
+				if queued[fmt.Sprintf("codex-sup-%d", i)] {
+					t.Fatalf("coalesced Codex card %d must not queue a supervisor wake", i)
 				}
 			}
+			for i := 7; i <= 10; i++ {
+				if queued[fmt.Sprintf("codex-sup-%d", i)] {
+					t.Fatalf("folded Codex card %d must not queue a duplicate supervisor wake", i)
+				}
+			}
+			if !queued["codex-sup-6"] {
+				t.Fatal("threshold Codex card codex-sup-6 must notify the supervisor once")
+			}
+		}
+	})
+}
+
+func TestServiceUnattendedInboxBurstDoesNotDeadlockOnCoalesce(t *testing.T) {
+	setupUnattended := func(t *testing.T, sid string) (*spyHub, *platformtest.MemStore, *assistant.Service) {
+		t.Helper()
+		hub := newSpyHub()
+		hub.sessionItems[sid] = []proto.Item{{
+			Kind:   proto.KindText,
+			Role:   "user",
+			Text:   "Process incoming inbox message",
+			Source: &proto.MessageSource{Kind: proto.SourceNotice, Title: "Inbox"},
+		}}
+		store := &platformtest.MemStore{}
+		if err := store.PutSetting(context.Background(), "assistant", map[string]any{
+			"main":                             "conv-main",
+			"machine_id":                       "host-a",
+			"main_machine_id":                  "host-a",
+			"background_supervisor":            "conv-bg",
+			"background_supervisor_machine_id": "host-a",
+			"background_supervisor_at":         time.Now().UTC(),
+			"agent_card_supervision":           "all",
+		}); err != nil {
+			t.Fatalf("seed assistant settings: %v", err)
+		}
+		if err := store.PutSetting(context.Background(), "assistant.origins", map[string]any{
+			sid: map[string]any{
+				"machine_id": "host-a",
+				"origin":     conversationhistory.OriginInbox,
+				"ref":        "inbox-item-1",
+				"by":         "start",
+				"at":         time.Now().UTC(),
+			},
+		}); err != nil {
+			t.Fatalf("seed assistant.origins: %v", err)
+		}
+		svc := assistant.New(assistant.Options{
+			Hub:   hub,
+			Store: func() assistant.Store { return store },
+			Logf:  func(string, ...any) {},
+		})
+		return hub, store, svc
+	}
+
+	makeReadCard := func(id, sid, path string) proto.Interaction {
+		raw, _ := json.Marshal(map[string]string{"path": path})
+		return proto.Interaction{
+			ID:        id,
+			MachineID: "host-a",
+			SessionID: sid,
+			Cwd:       "/workspace/assistant",
+			Kind:      proto.IxPermission,
+			ToolName:  "read_file",
+			ToolInput: raw,
+			CreatedAt: time.Now().UTC(),
+			ExpiresAt: time.Now().Add(5 * time.Minute).UTC(),
+		}
+	}
+
+	// hasCardDispatched reports whether cardID was durably queued to or already drained to target.
+	hasCardDispatched := func(t *testing.T, hub *spyHub, store *platformtest.MemStore, target, cardID string) bool {
+		t.Helper()
+		var relayState struct {
+			Queue map[string][]struct {
+				Card string `json:"card"`
+			} `json:"queue"`
+		}
+		ok, err := store.Setting(context.Background(), "assistant.relay", &relayState)
+		if err != nil {
+			t.Fatalf("read assistant.relay: %v", err)
+		}
+		if ok {
+			for _, item := range relayState.Queue[target] {
+				if item.Card == cardID {
+					return true
+				}
+			}
+		}
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		for _, text := range hub.sentTexts[target] {
+			if strings.Contains(text, cardID) {
+				return true
+			}
+		}
+		return false
+	}
+
+	dispatchedDebug := func(hub *spyHub, store *platformtest.MemStore) string {
+		var relayState struct {
+			Queue map[string][]struct {
+				Card string `json:"card"`
+			} `json:"queue"`
+		}
+		_, _ = store.Setting(context.Background(), "assistant.relay", &relayState)
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return fmt.Sprintf("queue=%+v sentTargets=%v", relayState.Queue, hub.sentTexts)
+	}
+
+	t.Run("concurrent_read_file_burst_dispatches_coalesced_cards_and_trips_at_breaker", func(t *testing.T) {
+		hub, store, svc := setupUnattended(t, "sess-inbox-twin")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var appliedCount atomic.Int32
+		newOp := func() approvalops.Operation {
+			return approvalops.Operation{
+				Apply: func(context.Context, proto.Resolution) (string, error) {
+					appliedCount.Add(1)
+					return "applied", nil
+				},
+				Denied: "denied",
+			}
+		}
+
+		type cardOutcome struct {
+			out approvalops.Outcome
+			err error
+		}
+		doneChs := make(map[string]chan cardOutcome, 5)
+		// Cards 1..5 arrive concurrently (3..5 hit DefaultCoalesceAt=3). Because an unattended Inbox
+		// permission holds standaloneUntil == ExpiresAt, skipping supervisor relay for cards 3..5
+		// would permanently deadlock the Inbox twin.
+		for i := 1; i <= 5; i++ {
+			id := fmt.Sprintf("inbox-read-%d", i)
+			ch := make(chan cardOutcome, 1)
+			doneChs[id] = ch
+			go func() {
+				out, err := svc.AskPreparedCard(ctx, makeReadCard(id, "sess-inbox-twin", fmt.Sprintf("/workspace/other/doc-%d.md", i)), newOp())
+				ch <- cardOutcome{out: out, err: err}
+			}()
+			shown := hub.waitCard(t, id)
+			if !shown.Delegating {
+				t.Fatalf("card %s expected Delegating=true on internal route", id)
+			}
+			if i >= 3 && !strings.Contains(shown.Reason, fmt.Sprintf("repeated %dx", i)) {
+				t.Fatalf("coalesced card %s expected repeat note, got reason %q", id, shown.Reason)
+			}
+		}
+
+		// Wait until all 5 cards (including coalesced cards 3..5) are queued or delivered to the background reviewer.
+		deadline := time.NewTimer(3 * time.Second)
+		defer deadline.Stop()
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			allPresent := true
+			for i := 1; i <= 5; i++ {
+				if !hasCardDispatched(t, hub, store, "conv-bg", fmt.Sprintf("inbox-read-%d", i)) {
+					allPresent = false
+					break
+				}
+			}
+			if allPresent {
+				break
+			}
+			select {
+			case <-tick.C:
+			case <-deadline.C:
+				t.Fatalf("unattended coalesced cards missing from background reviewer (deadlock regression): %s", dispatchedDebug(hub, store))
+			}
+		}
+
+		// Card 6 crosses the threshold: it stays pending and is relayed to the background reviewer once.
+		ch6 := make(chan cardOutcome, 1)
+		go func() {
+			out, err := svc.AskPreparedCard(ctx, makeReadCard("inbox-read-6", "sess-inbox-twin", "/workspace/other/doc-6.md"), newOp())
+			ch6 <- cardOutcome{out: out, err: err}
+		}()
+		hub.waitCard(t, "inbox-read-6")
+		if !waitForCondition(3*time.Second, func() bool {
+			return hasCardDispatched(t, hub, store, "conv-bg", "inbox-read-6")
+		}) {
+			t.Fatal("threshold card inbox-read-6 must notify the reviewer")
+		}
+		if appliedCount.Load() != 0 {
+			t.Fatalf("pending card must not run Apply, got %d", appliedCount.Load())
+		}
+		answerCard(t, svc, "inbox-read-6", false)
+		res6 := <-ch6
+		if res6.err != nil || res6.out.Text != "denied" {
+			t.Fatalf("card 6 expected manual denial, got %+v err=%v", res6.out, res6.err)
+		}
+
+		// Approving all 5 cards completes cleanly with zero deadlock.
+		for i := 1; i <= 5; i++ {
+			id := fmt.Sprintf("inbox-read-%d", i)
+			answerCard(t, svc, id, true)
+			res := <-doneChs[id]
+			if res.err != nil || res.out.Text != "applied" {
+				t.Fatalf("card %s expected applied outcome, got out=%+v err=%v", id, res.out, res.err)
+			}
+		}
+		if appliedCount.Load() != 5 {
+			t.Fatalf("expected 5 applied cards, got %d", appliedCount.Load())
+		}
+	})
+
+	t.Run("sequential_denied_unattended_retries_do_not_deadlock_on_third_card", func(t *testing.T) {
+		hub, store, svc := setupUnattended(t, "sess-inbox-deny")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var appliedCount atomic.Int32
+		newOp := func() approvalops.Operation {
+			return approvalops.Operation{
+				Apply: func(context.Context, proto.Resolution) (string, error) {
+					appliedCount.Add(1)
+					return "applied", nil
+				},
+				Denied: "denied",
+			}
+		}
+
+		type denyOutcome struct {
+			out approvalops.Outcome
+			err error
+		}
+		for i := 1; i <= 5; i++ {
+			id := fmt.Sprintf("inbox-seq-deny-%d", i)
+			done := make(chan denyOutcome, 1)
+			go func() {
+				out, err := svc.AskPreparedCard(ctx, makeReadCard(id, "sess-inbox-deny", fmt.Sprintf("/workspace/other/secret-%d.md", i)), newOp())
+				done <- denyOutcome{out: out, err: err}
+			}()
+			hub.waitCard(t, id)
+			// Verify each card (including 3..5) reaches the background reviewer instead of deadlocking.
+			waitDeadline := time.NewTimer(3 * time.Second)
+			waitTick := time.NewTicker(10 * time.Millisecond)
+			for !hasCardDispatched(t, hub, store, "conv-bg", id) {
+				select {
+				case <-waitTick.C:
+				case <-waitDeadline.C:
+					waitTick.Stop()
+					waitDeadline.Stop()
+					t.Fatalf("sequential denied unattended card %s never reached background reviewer (%s)", id, dispatchedDebug(hub, store))
+				}
+			}
+			waitTick.Stop()
+			waitDeadline.Stop()
+			answerCard(t, svc, id, false)
+			res := <-done
+			if res.err != nil || res.out.Text != "denied" {
+				t.Fatalf("card %s expected denied outcome, got out=%+v err=%v", id, res.out, res.err)
+			}
+		}
+
+		// Card 6 is merged and stays pending; the reviewer relay is dispatched and the manual denial ends it.
+		ch6 := make(chan denyOutcome, 1)
+		go func() {
+			out, err := svc.AskPreparedCard(ctx, makeReadCard("inbox-seq-deny-6", "sess-inbox-deny", "/workspace/other/secret-6.md"), newOp())
+			ch6 <- denyOutcome{out: out, err: err}
+		}()
+		hub.waitCard(t, "inbox-seq-deny-6")
+		if !waitForCondition(3*time.Second, func() bool {
+			return hasCardDispatched(t, hub, store, "conv-bg", "inbox-seq-deny-6")
+		}) {
+			t.Fatal("threshold card 6 must reach the reviewer")
+		}
+		if appliedCount.Load() != 0 {
+			t.Fatalf("pending card must not run Apply, got %d", appliedCount.Load())
+		}
+		answerCard(t, svc, "inbox-seq-deny-6", false)
+		res6 := <-ch6
+		if res6.err != nil || res6.out.Text != "denied" {
+			t.Fatalf("card 6 expected manual denial, got %+v err=%v", res6.out, res6.err)
 		}
 	})
 }

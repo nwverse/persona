@@ -11,10 +11,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // ---- the interaction queue as the assistant's own (its interaction_answer tool, the channels) ----
@@ -44,7 +46,7 @@ func (s *Service) answerQuestion(ctx context.Context, machine, session, id strin
 	if self != "" {
 		cardreceipt.StampAttribution(s.lang(ctx), cardreceipt.KindQuestion, actor, &r)
 	}
-	sent, err := s.resolveAttributed(ctx, ix, r, true, self != "")
+	sent, err := s.resolveAttributed(ctx, ix, r, true, self != "", cardbook.Handed{})
 	if err != nil {
 		if errors.Is(err, cardanswer.ErrNotPending) {
 			return false, false, nil
@@ -129,7 +131,7 @@ func (s *Service) reconcilePhoneAsks(list []proto.Interaction, canWithdraw func(
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		q := &askedOne{cancel: cancel}
-		if ix.ToolName == sessionReviewTool {
+		if toolcaps.ForQuestion(ix.ToolName).Review() {
 			q.ready = make(chan struct{})
 		}
 		f.asked[ix.ID] = q
@@ -159,7 +161,7 @@ func (s *Service) reconcilePhoneAsks(list []proto.Interaction, canWithdraw func(
 			if r.Dismiss && ctx.Err() != nil {
 				return // withdrawn: it knows
 			}
-			if ix.ToolName == workCardTool && workResolutionSends(ix, r) {
+			if toolcaps.ForQuestion(ix.ToolName).Work() && workResolutionSends(ix, r) {
 				return // delivered in the authenticated resolve request before its outcome was recorded
 			}
 			if r.Dismiss && r.Reason == "" && r.AnsweredBy == "" && len(r.Answers) == 0 && s.ownQuestionExpired(ix) {

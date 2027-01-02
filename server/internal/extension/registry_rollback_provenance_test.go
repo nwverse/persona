@@ -2,6 +2,7 @@ package extension
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -257,18 +258,26 @@ func TestRollbackRefusesMissingOfficialPreviousDigest(t *testing.T) {
 	}
 }
 
-// An official previous package is recognized by production's market id even without a saved market key or
-// fingerprint; rollback refuses it and the detail affordance does not offer it.
+// An official previous package is recognized by production's current or legacy official market id even without a
+// saved market key or fingerprint; rollback refuses it and the detail affordance does not offer it.
 func TestRollbackRefusesOfficialMarketOriginWithoutDigest(t *testing.T) {
-	r, store := upgradedNotes(t)
-	r = rewriteRow(t, r, store, func(row *Record) {
-		row.PreviousOrigin, row.PreviousMarketKey, row.PreviousPackageDigest = MarketOrigin(officialMarketID(), "example-notes"), "", ""
-	})
-	if version, builtin, ok := r.RollbackTargetFor(r.Get("example-notes")); ok || version != "" || builtin {
-		t.Fatalf("affordance for missing official fingerprint = version %q builtin=%v ok=%v, want unavailable", version, builtin, ok)
-	}
-	if _, err := r.Rollback(t.Context(), "example-notes", "cli"); messageKey(err) != "extension-identity.rollback_digest_missing" {
-		t.Fatalf("missing official market fingerprint error = %v", err)
+	for _, rawSpec := range append([]string{Official.Spec}, Official.LegacySpecs...) {
+		t.Run(rawSpec, func(t *testing.T) {
+			spec, err := ParseMarket(rawSpec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, store := upgradedNotes(t)
+			r = rewriteRow(t, r, store, func(row *Record) {
+				row.PreviousOrigin, row.PreviousMarketKey, row.PreviousPackageDigest = MarketOrigin(MarketID(spec), "example-notes"), "", ""
+			})
+			if version, builtin, ok := r.RollbackTargetFor(r.Get("example-notes")); ok || version != "" || builtin {
+				t.Fatalf("affordance for missing official fingerprint = version %q builtin=%v ok=%v, want unavailable", version, builtin, ok)
+			}
+			if _, err := r.Rollback(t.Context(), "example-notes", "cli"); messageKey(err) != "extension-identity.rollback_digest_missing" {
+				t.Fatalf("missing official market fingerprint error = %v", err)
+			}
+		})
 	}
 }
 
@@ -292,5 +301,48 @@ func TestRollbackTargetForKeepsVerifiedAndLegacyPrevious(t *testing.T) {
 				t.Fatalf("affordance = version %q builtin=%v ok=%v, want previous package 1.2.0", version, builtin, ok)
 			}
 		})
+	}
+}
+
+// A previous package still carrying the withdrawn host_integrations key rolls back: the previous manifest is read
+// stored (ParseStored), while identity/version/fingerprint checks stay strict.
+func TestRollbackStoredPreviousManifestDropsWithdrawnHostIntegrations(t *testing.T) {
+	r, store := upgradedNotes(t)
+	prevDir := r.installedDir("example-notes", "1.2.0")
+	manifestPath := ManifestPath(prevDir)
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest map[string]any
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	manifest["host_integrations"] = map[string]any{"program": map[string]any{}}
+	raw, err = json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifestPath, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Parse(raw); err == nil {
+		t.Fatal("strict Parse must still refuse the withdrawn key")
+	}
+	if _, err := ParseStored(raw); err != nil {
+		t.Fatalf("stored Parse must drop the withdrawn key: %v", err)
+	}
+	digest, err := packageFingerprint(prevDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r = rewriteRow(t, r, store, func(row *Record) { row.PreviousPackageDigest = digest })
+
+	p, err := r.Rollback(context.Background(), "example-notes", "cli")
+	if err != nil {
+		t.Fatalf("rollback to a stored previous package with the withdrawn key failed: %v", err)
+	}
+	if p.Record.Version != "1.2.0" {
+		t.Fatalf("rolled back to %q, want 1.2.0", p.Record.Version)
 	}
 }

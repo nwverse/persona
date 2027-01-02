@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -101,14 +102,14 @@ func createStaleContinuationTarget(t *testing.T, s *assistant.Service, title str
 	return todoID
 }
 
-func staleContinuationTodo(t *testing.T, s *assistant.Service, id string) assistant.Todo {
+func staleContinuationTodo(t *testing.T, s *assistant.Service, id string) todobook.Todo {
 	t.Helper()
 	code, body := resumeHTTPJSON(t, s, http.MethodGet, "/api/v1/todos", nil)
 	if code != http.StatusOK {
 		t.Fatalf("list todos: %d %s", code, body)
 	}
 	var resp struct {
-		Todos []assistant.Todo `json:"todos"`
+		Todos []todobook.Todo `json:"todos"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
 		t.Fatalf("decode todos: %v (%s)", err, body)
@@ -119,7 +120,7 @@ func staleContinuationTodo(t *testing.T, s *assistant.Service, id string) assist
 		}
 	}
 	t.Fatalf("todo %s not found", id)
-	return assistant.Todo{}
+	return todobook.Todo{}
 }
 
 func staleContinuationPlan(t *testing.T, s *assistant.Service, id string) assistant.TaskPlan {
@@ -169,7 +170,7 @@ func createStaleContinuationPlan(t *testing.T, s *assistant.Service, todoID stri
 	return planID
 }
 
-func closeStaleContinuationTodo(t *testing.T, s *assistant.Service, todoID string) assistant.Todo {
+func closeStaleContinuationTodo(t *testing.T, s *assistant.Service, todoID string) todobook.Todo {
 	t.Helper()
 	requireCleanupHTTP(t, s, http.MethodPatch, "/api/v1/todos/"+todoID, map[string]any{"done": true})
 	closed := staleContinuationTodo(t, s, todoID)
@@ -179,7 +180,7 @@ func closeStaleContinuationTodo(t *testing.T, s *assistant.Service, todoID strin
 	return closed
 }
 
-func assertPlanCreatedBeforeClose(t *testing.T, plan assistant.TaskPlan, closed assistant.Todo) {
+func assertPlanCreatedBeforeClose(t *testing.T, plan assistant.TaskPlan, closed todobook.Todo) {
 	t.Helper()
 	if !closed.DoneAt.After(plan.CreatedAt) {
 		t.Fatalf("fixture close %v is not after plan creation %v", *closed.DoneAt, plan.CreatedAt)

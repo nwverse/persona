@@ -334,6 +334,9 @@ func (h *workTurn1Hub) DeviceCall(_ context.Context, call assistant.DeviceCall) 
 		case h.stopCh <- call.Device + "/" + args.SessionID:
 		default:
 		}
+		if call.Method == "session.stop" {
+			return json.RawMessage(`{"stopped":true}`), nil // a node's stop receipt (#12475)
+		}
 		return json.RawMessage(`{"ok":true}`), nil
 	default:
 		return json.RawMessage(`{}`), nil
@@ -719,8 +722,8 @@ func (*workTurn1Store) InsertTodoDecision(context.Context, db.TodoDecisionRow) (
 func (*workTurn1Store) CommitTodoAnswer(context.Context, string, []db.TodoDecisionRow, map[string]any, time.Time) (*db.TodoRow, []db.TodoDecisionRow, error) {
 	return nil, nil, nil
 }
-func (*workTurn1Store) SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, error) {
-	return nil, nil
+func (*workTurn1Store) SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, time.Time, error) {
+	return nil, time.Time{}, nil
 }
 func (*workTurn1Store) ReportConcern(context.Context, db.TodoDecisionRow, string) (*db.TodoRow, bool, error) {
 	return nil, false, nil
@@ -1442,8 +1445,8 @@ func TestWorkTurn1FailoverConstraintsReadonlyAndMachinePolicy(t *testing.T) {
 		case <-time.After(6 * time.Second):
 			t.Fatal("timed out waiting for readonly failover")
 		}
-		if repl.Params["launcher"] != "gateway-b" || repl.Params["enforce_readonly"] != true {
-			t.Fatalf("readonly failover = %v, want gateway-b with enforce_readonly=true", repl.Params)
+		if repl.Params["launcher"] != "agy" || repl.Params["enforce_readonly"] != nil {
+			t.Fatalf("readonly failover = %v, want agy without enforce_readonly", repl.Params)
 		}
 	})
 

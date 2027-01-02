@@ -15,6 +15,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 )
 
 // Exercise the main conversation's actual command constructor and shell resolver,
@@ -38,7 +41,7 @@ func TestMainAssistantPowerShellCommandRoundTrip(t *testing.T) {
 	want := []string{"", "two words", "中文", "quote'", `double"`, "`$&[];", `trailing\`}
 	args := append([]string{"-test.run=^TestPowerShell7HelperProcess$", "--"}, want...)
 	// The managed executable directory must be restored by the startup command.
-	env := append(withoutEnv(os.Environ(), []string{"CLAUDE_CONFIG_DIR", "PATH", "PERSONA_ASSISTANT_BIN", "PERSONA_ASSISTANT", "PERSONA_LARK_CLI_GATE"}),
+	env := append(modelswitch.WithoutEnv(os.Environ(), []string{"CLAUDE_CONFIG_DIR", "PATH", "PERSONA_ASSISTANT_BIN", "PERSONA_ASSISTANT", "PERSONA_LARK_CLI_GATE"}),
 		"PATH="+t.TempDir(), "PERSONA_ASSISTANT_BIN="+filepath.Dir(program), "PERSONA_ASSISTANT=1",
 		"CLAUDE_CONFIG_DIR="+profile, "DISABLE_AUTOUPDATER=1")
 	n := windowsScriptNode(t, program)
@@ -65,7 +68,7 @@ func TestMainAssistantPowerShellCommandRoundTrip(t *testing.T) {
 			t.Cleanup(func() { _ = cmd.Process.Kill() })
 			reader := bufio.NewReader(stdout)
 			line, err := reader.ReadString('\n')
-			if err != nil || strings.TrimSpace(line) != assistantShellReady {
+			if err != nil || strings.TrimSpace(line) != nodeassistant.ShellReadyLine {
 				t.Fatalf("shell readiness before stdin: %q, %v; stderr=%s", line, err, stderr.String())
 			}
 			input := "exact\r\n中文 ' $[]\n"
@@ -93,7 +96,7 @@ func TestMainAssistantPowerShellCommandRoundTrip(t *testing.T) {
 			failed := n.assistantCLICommand(shell, "claude", dir, itself, []string{"-test.run=^TestPowerShell7HelperProcess$", "--", "exit"}, env)
 			out, err = failed.CombinedOutput()
 			var exit *exec.ExitError
-			if !errors.As(err, &exit) || exit.ExitCode() != 23 || strings.TrimSpace(string(out)) != assistantShellReady {
+			if !errors.As(err, &exit) || exit.ExitCode() != 23 || strings.TrimSpace(string(out)) != nodeassistant.ShellReadyLine {
 				t.Fatalf("main assistant exit: %v, %s", err, out)
 			}
 		})

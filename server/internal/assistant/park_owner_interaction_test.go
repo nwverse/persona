@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -29,7 +30,7 @@ func newParkOwnerStore() *parkOwnerStore {
 	return &parkOwnerStore{fleetMem: newFleetMem(), rows: map[string]db.TodoSupervisionRow{}}
 }
 
-func newParkOwnerService(t *testing.T) (*Service, *fakeHub, Todo, *parkOwnerStore) {
+func newParkOwnerService(t *testing.T) (*Service, *fakeHub, todobook.Todo, *parkOwnerStore) {
 	t.Helper()
 	s, f, todo := newSupervisedService(t)
 	store := newParkOwnerStore()
@@ -86,7 +87,7 @@ func parkExternalInteractionArgs(kind, interactionID string) map[string]any {
 
 func releaseParkWorker(t *testing.T, s *Service, id string) {
 	t.Helper()
-	if err := s.releaseStoppedAgents(context.Background(), id, []TodoAgent{{MachineID: "box", SessionID: "s1"}}); err != nil {
+	if err := s.releaseStoppedAgents(context.Background(), id, []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -173,7 +174,7 @@ func TestParkEvidenceRecordsTheVerifiedInteractionWithoutSendingAnotherPrompt(t 
 	if evidence["interaction_id"] != ix.ID || evidence["kind"] != "external_event" || evidence["contact"] != nil {
 		t.Fatalf("park evidence did not keep the verified interaction without inventing a contact: %v", evidence)
 	}
-	if got := todoNow(s, todo.ID).Supervision; got.State != reviewParked || got.Parked == nil || got.Parked.Until.IsZero() {
+	if got := todoNow(s, todo.ID).Supervision; got.State != todobook.ReviewParked || got.Parked == nil || got.Parked.Until.IsZero() {
 		t.Fatalf("linking the prompt discarded the park or its fallback: %+v", got)
 	}
 	if len(f.pushed()) != pushes || len(f.notices()) != notices || len(sentToAgent(f)) != sends || len(s.pendingInteractions()) != cards {
@@ -184,7 +185,7 @@ func TestParkEvidenceRecordsTheVerifiedInteractionWithoutSendingAnotherPrompt(t 
 func TestParkLinksSupervisorOwnerCardWithoutExternalEvidence(t *testing.T) {
 	s, _, todo, _ := newParkOwnerService(t)
 	ix := parkOwnerPrompt()
-	ix.MachineID, ix.SessionID = "server", supervisorOf(todo)
+	ix.MachineID, ix.SessionID = "server", todobook.SupervisorOf(todo)
 	pendCard(s, cardbooktest.Card{Ix: ix}) // not told: still on its way to the owner
 	args := map[string]any{"verdict": "parked", "waiting_on": "external_event", "reason": "Waiting for your approval",
 		"evidence": map[string]any{"kind": "external_event", "interaction_id": ix.ID, "next_actor": "owner"}}
@@ -209,7 +210,7 @@ func TestParkedLinkedInteractionIsOneOwnerAskAndResolvesThroughTheExistingPath(t
 	s, f, todo, store := newParkOwnerService(t)
 	ix := parkOwnerPrompt()
 	pendCard(s, cardbooktest.Card{Ix: ix, Told: true})
-	s.record(ix)
+	s.Record(ix)
 	releaseParkWorker(t, s, todo.ID)
 	if _, err := reviewErr(s, todo.ID, parkExternalInteractionArgs("external_event", ix.ID)); err != nil {
 		t.Fatal(err)

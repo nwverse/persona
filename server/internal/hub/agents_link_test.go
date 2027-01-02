@@ -114,9 +114,26 @@ func workSession(t *testing.T, h *Hub, m *Machine, sid string) proto.Session {
 	return s
 }
 
+func pendingCardsOf(h *Hub) []proto.Interaction {
+	cards, _ := h.reported.cards.Snapshot()
+	return cards
+}
+
+func announcePending(t *testing.T, h *Hub, ix proto.Interaction) {
+	t.Helper()
+	updated, _, _ := h.reported.cards.Announce(ix)
+	if len(updated) == 0 {
+		t.Fatalf("pending card rejected: %+v", ix)
+	}
+}
+
+func replacePending(h *Hub, owner string, list []proto.Interaction) {
+	_, _ = h.reported.cards.Replace(owner, list)
+}
+
 func pendingWorkCards(h *Hub) []proto.Interaction {
 	var out []proto.Interaction
-	for _, ix := range h.pendingInteractions() {
+	for _, ix := range pendingCardsOf(h) {
 		if ix.ToolName == workCardTool {
 			out = append(out, ix)
 		}
@@ -240,7 +257,11 @@ func TestAgentStartAsksTheManager(t *testing.T) {
 	h.agentWork.mu.Unlock()
 	waited := make(chan func(string) string, 1)
 	go func() { waited <- start(`{"machine_id":"box","cwd":"/code","prompt":"修一下登录页的报错"}`) }()
-	time.Sleep(300 * time.Millisecond)
+	eventually(t, 5*time.Second, "start waiting for manager", func() bool {
+		h.agentWork.mu.RLock()
+		defer h.agentWork.mu.RUnlock()
+		return !h.agentWork.firstWait.IsZero()
+	})
 	connectAssistant(t, h)
 	select {
 	case p = <-waited:

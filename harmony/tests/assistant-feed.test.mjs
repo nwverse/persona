@@ -66,11 +66,18 @@ function fixture(handler, options = {}) {
       const call = {path, method, body, op, admit, repository: this};
       this.calls.push(call);
       return handler(call, state, admit);
+    },
+    async callWithHeaders(path, method = 'GET') {
+      const data = await this.call(path, method);
+      return {status: 200, data, headers: options.responseHeaders || {}};
     }
   };
   state.repository = repository;
   const model = {
     profile: {manager: state.manager},
+    features: options.features || [],
+    managers: options.managers || [],
+    rosterDefaultId: state.manager,
     sessions: options.sessions || [],
     machines: [],
     scope() { return 'hub:' + state.manager; },
@@ -614,6 +621,1093 @@ test('only a real failed-start receipt with the server retry facts can be retrie
     assert.equal(feed.canRetryReceipt(failedReceipt.id, failedTodo.id), false);
   }
   assert.equal(feed.canRetryReceipt('not-the-clicked-receipt', failedTodo.id), false);
+});
+
+test('assistant feed requests timeline_meta=1 on capable managers and retains page and live timeline_entries', async () => {
+  const meta1 = {
+    id: 'feed:r-pr',
+    class_id: 'supervision',
+    eligibility: 'movable',
+    anchor: { source_kind: 'feed', item_id: 'r-pr' }
+  };
+  const meta2 = {
+    id: 'feed:r-live',
+    class_id: 'supervision',
+    eligibility: 'movable',
+    anchor: { source_kind: 'feed', item_id: 'r-live' }
+  };
+  const f = fixture(async (call) => {
+    if (call.path.includes('/feed')) {
+      return {
+        items: [feedItem('r-pr', 'routed', { body: { from: 'assistant', text: 'PR update' } })],
+        plans: {},
+        timeline_entries: [meta1]
+      };
+    }
+    if (call.path.startsWith('/api/v1/todos')) return { todos: [] };
+    return {};
+  }, { features: ['assistant_timeline_v1'] });
+  const feed = new AssistantFeedModel();
+  await feed.open(f.model, f.row);
+  const feedCall = f.repository.calls.find(c => c.path.includes('/feed'));
+  assert.ok(feedCall && feedCall.path.includes('timeline_meta=1'), feedCall?.path);
+  assert.equal(feed.timelineEntries.length, 1);
+  assert.equal(feed.timelineEntries[0].id, 'feed:r-pr');
+
+  // Live assistant_feed event merges its pushed timeline_entries.
+  for (const handler of f.state.handlers) {
+    handler(JSON.stringify({
+      type: 'assistant_feed',
+      conversation: conversationId,
+      manager: managerId,
+      item: feedItem('r-live', 'routed', { body: { from: 'assistant', text: 'Rework' } }),
+      timeline_entries: [meta2]
+    }));
+  }
+  assert.deepEqual(feed.timelineEntries.map(e => e.id), ['feed:r-pr', 'feed:r-live']);
+  feed.close();
+  assert.deepEqual(feed.timelineEntries, []);
+});
+
+test('todo change events invalidate stale movable routed-receipt verdicts and force a full head reprojection', async t => {
+  const fwdItem = feedItem('r-fwd', 'routed', {
+    ref: 'todo-1',
+    body: {
+      from: 'assistant',
+      inbox_item: 'inbox-1',
+      todo_forward_status: 'forwarded',
+      text: 'Inbox auto-forward (forwarded): owner follow-up'
+    }
+  });
+  const supItem = feedItem('r-sup', 'routed', {
+    ref: 'todo-1',
+    body: { from: 'assistant', text: 'PR event: CI passed' }
+  });
+  const movableFwd = {
+    id: 'feed:r-fwd',
+    class_id: 'inbox_auto_forward',
+    eligibility: 'movable',
+    anchor: { source_kind: 'feed', item_id: 'r-fwd' }
+  };
+  const lockedFwd = {
+    id: 'feed:r-fwd',
+    class_id: 'inbox_auto_forward',
+    eligibility: 'locked_outside',
+    lock_reason: 'owner_content',
+    anchor: { source_kind: 'feed', item_id: 'r-fwd' }
+  };
+  const movableSup = {
+    id: 'feed:r-sup',
+    class_id: 'supervision',
+    eligibility: 'movable',
+    anchor: { source_kind: 'feed', item_id: 'r-sup' }
+  };
+
+  let serverMeta = [movableFwd, movableSup];
+  let inFlightGate = null;
+  let inFlightEntered = null;
+  const f = fixture(async (call) => {
+    if (call.path.includes('/feed')) {
+      const url = new URL(call.path, 'https://test.invalid');
+      const isIncremental = url.searchParams.has('since');
+      const snapshot = serverMeta;
+      if (inFlightGate) {
+        if (inFlightEntered) inFlightEntered();
+        await inFlightGate;
+      }
+      if (isIncremental) {
+        return feedPage([], {}, { timeline_entries: [] });
+      }
+      return feedPage([fwdItem, supItem], {}, { timeline_entries: snapshot });
+    }
+    if (call.path.startsWith('/api/v1/todos')) return { todos: [] };
+    return {};
+  }, { features: ['assistant_timeline_v1'] });
+
+  const feed = new AssistantFeedModel();
+  t.after(() => feed.close());
+  await feed.open(f.model, f.row);
+  assert.deepEqual(
+    feed.timelineEntries.map(e => [e.id, e.eligibility, e.lock_reason || '']),
+    [['feed:r-fwd', 'movable', ''], ['feed:r-sup', 'movable', '']]
+  );
+
+  // 1. Cross-device todo edit to audience=human / owner_requested emits {"type":"todos"}.
+  // Cached movable inbox_auto_forward verdict immediately fails closed, while supervision stays movable.
+  serverMeta = [lockedFwd, movableSup];
+  for (const handler of f.state.handlers) {
+    handler(JSON.stringify({ type: 'todos', manager: managerId }));
+  }
+  const byIdAfterEvent = new Map(feed.timelineEntries.map(e => [e.id, e]));
+  assert.equal(byIdAfterEvent.get('feed:r-fwd')?.eligibility, 'locked_outside');
+  assert.equal(byIdAfterEvent.get('feed:r-fwd')?.lock_reason, 'unknown');
+  assert.equal(byIdAfterEvent.get('feed:r-sup')?.eligibility, 'movable');
+
+  // Calling refresh (or letting the scheduled event refresh run) performs a full head reread (no since=),
+  // reconciling to the authoritative server lock_reason=owner_content.
+  const callsBeforeRefresh = f.repository.calls.length;
+  await feed.refresh(true);
+  const reprojectFeedCall = f.repository.calls.slice(callsBeforeRefresh).find(c => c.path.includes('/feed'));
+  assert.ok(reprojectFeedCall, 'expected feed reprojection call');
+  assert.ok(!new URL(reprojectFeedCall.path, 'https://test.invalid').searchParams.has('since'), reprojectFeedCall.path);
+  const byIdAfterRefresh = new Map(feed.timelineEntries.map(e => [e.id, e]));
+  assert.equal(byIdAfterRefresh.get('feed:r-fwd')?.eligibility, 'locked_outside');
+  assert.equal(byIdAfterRefresh.get('feed:r-fwd')?.lock_reason, 'owner_content');
+  assert.equal(byIdAfterRefresh.get('feed:r-sup')?.eligibility, 'movable');
+
+  // 2. An in-flight feed read that started before a todos event must not re-poison the invalidated verdict.
+  serverMeta = [movableFwd, movableSup];
+  // Force a head reread to restore movable state for the race test.
+  feed.timelineEntries = [movableFwd, movableSup];
+  const gate = deferred();
+  const entered = deferred();
+  inFlightGate = gate.promise;
+  inFlightEntered = entered.resolve;
+  const staleRefresh = feed.refresh();
+  await entered.promise;
+
+  // Todo changes while the earlier read is in flight.
+  serverMeta = [lockedFwd, movableSup];
+  for (const handler of f.state.handlers) {
+    handler(JSON.stringify({ type: 'todos', manager: managerId }));
+  }
+  assert.equal(feed.timelineEntries.find(e => e.id === 'feed:r-fwd')?.eligibility, 'locked_outside');
+
+  // Release the stale response carrying movableFwd; it must be fenced out.
+  inFlightGate = null;
+  inFlightEntered = null;
+  gate.resolve();
+  await staleRefresh;
+  assert.equal(feed.timelineEntries.find(e => e.id === 'feed:r-fwd')?.eligibility, 'locked_outside');
+
+  // 3. A cold initial feed read that started before a todos event must fail closed on arrival and
+  // request a fresh head even though timelineEntries was still empty when the event arrived.
+  serverMeta = [movableFwd, movableSup];
+  const coldFeed = new AssistantFeedModel();
+  t.after(() => coldFeed.close());
+  const coldGate = deferred();
+  const coldEntered = deferred();
+  inFlightGate = coldGate.promise;
+  inFlightEntered = coldEntered.resolve;
+  const coldOpen = coldFeed.open(f.model, f.row);
+  await coldEntered.promise;
+
+  serverMeta = [lockedFwd, movableSup];
+  for (const handler of f.state.handlers) {
+    handler(JSON.stringify({ type: 'todos', manager: managerId }));
+  }
+  inFlightGate = null;
+  inFlightEntered = null;
+  coldGate.resolve();
+  await coldOpen;
+  assert.equal(coldFeed.timelineEntries.find(e => e.id === 'feed:r-fwd')?.eligibility, 'locked_outside');
+  assert.equal(coldFeed.timelineEntries.find(e => e.id === 'feed:r-fwd')?.lock_reason, 'unknown');
+  // Next refresh performs a full head read and reconciles to authoritative owner_content.
+  const callsBeforeColdReproject = f.repository.calls.length;
+  await coldFeed.refresh(true);
+  const coldReproject = f.repository.calls.slice(callsBeforeColdReproject).find(c => c.path.includes('/feed'));
+  assert.ok(coldReproject && !new URL(coldReproject.path, 'https://test.invalid').searchParams.has('since'), coldReproject?.path);
+  assert.equal(coldFeed.timelineEntries.find(e => e.id === 'feed:r-fwd')?.lock_reason, 'owner_content');
+});
+
+test('locked and active_task_card verdicts still retrigger head reprojection on later todos events and fence delayed live pushes', async t => {
+  const fwdItem = feedItem('r-fwd-cycle', 'routed', {
+    ref: 'todo-cycle',
+    body: {
+      from: 'assistant',
+      inbox_item: 'inbox-cycle',
+      todo_forward_status: 'forwarded',
+      text: 'Inbox auto-forward (forwarded): lifecycle'
+    }
+  });
+  const dispatchItem = feedItem('r-dispatch-cycle', 'routed', {
+    ref: 'todo-cycle',
+    body: {
+      new_agent: 'sess-2',
+      new_agent_machine: 'mac-1',
+      text: 'Dispatched successor run'
+    }
+  });
+  const lockedFwd = {
+    id: 'feed:r-fwd-cycle',
+    class_id: 'inbox_auto_forward',
+    eligibility: 'locked_outside',
+    lock_reason: 'owner_content',
+    anchor: { source_kind: 'feed', item_id: 'r-fwd-cycle' }
+  };
+  const movableFwd = {
+    id: 'feed:r-fwd-cycle',
+    class_id: 'inbox_auto_forward',
+    eligibility: 'movable',
+    anchor: { source_kind: 'feed', item_id: 'r-fwd-cycle' }
+  };
+  const activeDispatch = {
+    id: 'feed:r-dispatch-cycle',
+    class_id: 'active_task_card',
+    eligibility: 'locked_outside',
+    lock_reason: 'pending',
+    anchor: { source_kind: 'feed', item_id: 'r-dispatch-cycle' }
+  };
+  const settledDispatch = {
+    id: 'feed:r-dispatch-cycle',
+    class_id: 'settled_dispatch',
+    eligibility: 'movable',
+    anchor: { source_kind: 'feed', item_id: 'r-dispatch-cycle' }
+  };
+
+  let serverMeta = [lockedFwd, activeDispatch];
+  const f = fixture(async (call) => {
+    if (call.path.includes('/feed')) {
+      const isIncremental = new URL(call.path, 'https://test.invalid').searchParams.has('since');
+      if (isIncremental) return feedPage([], {}, { timeline_entries: [] });
+      return feedPage([fwdItem, dispatchItem], {}, { timeline_entries: serverMeta });
+    }
+    if (call.path.startsWith('/api/v1/todos')) return { todos: [] };
+    return {};
+  }, { features: ['assistant_timeline_v1'] });
+
+  const feed = new AssistantFeedModel();
+  t.after(() => feed.close());
+  await feed.open(f.model, f.row);
+  assert.deepEqual(
+    feed.timelineEntries.map(e => [e.id, e.class_id, e.eligibility]),
+    [
+      ['feed:r-fwd-cycle', 'inbox_auto_forward', 'locked_outside'],
+      ['feed:r-dispatch-cycle', 'active_task_card', 'locked_outside']
+    ]
+  );
+
+  // 1. Task finishes / audience switches back to autonomous: locked inbox_auto_forward and active_task_card
+  // verdicts must still trigger a full head reread (no since=) on a subsequent todos event.
+  serverMeta = [movableFwd, settledDispatch];
+  for (const handler of f.state.handlers) {
+    handler(JSON.stringify({ type: 'todos', manager: managerId }));
+  }
+  const callsBeforeUnlock = f.repository.calls.length;
+  await feed.refresh(true);
+  const unlockCall = f.repository.calls.slice(callsBeforeUnlock).find(c => c.path.includes('/feed'));
+  assert.ok(unlockCall && !new URL(unlockCall.path, 'https://test.invalid').searchParams.has('since'), unlockCall?.path);
+  assert.deepEqual(
+    feed.timelineEntries.map(e => [e.id, e.class_id, e.eligibility]),
+    [
+      ['feed:r-fwd-cycle', 'inbox_auto_forward', 'movable'],
+      ['feed:r-dispatch-cycle', 'settled_dispatch', 'movable']
+    ]
+  );
+
+  // 2. Task changes back to human/owner-requested and a delayed pre-change live assistant_feed push arrives
+  // with stale movable settled_dispatch metadata: it must be fenced to locked_outside and force a head reread.
+  serverMeta = [lockedFwd, activeDispatch];
+  for (const handler of f.state.handlers) {
+    handler(JSON.stringify({ type: 'todos', manager: managerId }));
+  }
+  for (const handler of f.state.handlers) {
+    handler(JSON.stringify({
+      type: 'assistant_feed',
+      conversation: conversationId,
+      manager: managerId,
+      item: dispatchItem,
+      timeline_entries: [settledDispatch]
+    }));
+  }
+  const pushedEntry = feed.timelineEntries.find(e => e.id === 'feed:r-dispatch-cycle');
+  assert.equal(pushedEntry?.eligibility, 'locked_outside');
+  assert.equal(pushedEntry?.lock_reason, 'unknown');
+
+  const callsBeforeFinalReproject = f.repository.calls.length;
+  await feed.refresh(true);
+  const finalCall = f.repository.calls.slice(callsBeforeFinalReproject).find(c => c.path.includes('/feed'));
+  assert.ok(finalCall && !new URL(finalCall.path, 'https://test.invalid').searchParams.has('since'), finalCall?.path);
+  assert.deepEqual(
+    feed.timelineEntries.map(e => [e.id, e.class_id, e.eligibility, e.lock_reason || '']),
+    [
+      ['feed:r-fwd-cycle', 'inbox_auto_forward', 'locked_outside', 'owner_content'],
+      ['feed:r-dispatch-cycle', 'active_task_card', 'locked_outside', 'pending']
+    ]
+  );
+
+  // 3. While a todos reprojection to movable is still pending (before the head read completes), a delayed
+  // pre-change live push carrying a stale locked active_task_card verdict keeps head reprojection requested
+  // so it converges to authoritative settled_dispatch / movable.
+  serverMeta = [movableFwd, settledDispatch];
+  for (const handler of f.state.handlers) {
+    handler(JSON.stringify({ type: 'todos', manager: managerId }));
+  }
+  for (const handler of f.state.handlers) {
+    handler(JSON.stringify({
+      type: 'assistant_feed',
+      conversation: conversationId,
+      manager: managerId,
+      item: dispatchItem,
+      timeline_entries: [activeDispatch]
+    }));
+  }
+  assert.equal(feed.timelineEntries.find(e => e.id === 'feed:r-dispatch-cycle')?.class_id, 'active_task_card');
+  const callsBeforeLockedPushReproject = f.repository.calls.length;
+  await feed.refresh(true);
+  const lockedPushCall = f.repository.calls.slice(callsBeforeLockedPushReproject).find(c => c.path.includes('/feed'));
+  assert.ok(lockedPushCall && !new URL(lockedPushCall.path, 'https://test.invalid').searchParams.has('since'), lockedPushCall?.path);
+  assert.equal(feed.timelineEntries.find(e => e.id === 'feed:r-dispatch-cycle')?.class_id, 'settled_dispatch');
+  assert.equal(feed.timelineEntries.find(e => e.id === 'feed:r-dispatch-cycle')?.eligibility, 'movable');
+
+  // 4. Once head reprojection has cleanly reconciled, an ordinary fresh live push carrying a movable verdict
+  // must NOT be downgraded to locked_outside or force a redundant head reread.
+  const freshItem = feedItem('r-fresh-fwd', 'routed', {
+    ref: 'todo-fresh',
+    at: '2026-11-11T10:10:00.000Z',
+    body: {
+      from: 'assistant',
+      inbox_item: 'inbox-fresh',
+      todo_forward_status: 'forwarded',
+      text: 'Inbox auto-forward (forwarded): fresh post-reconcile'
+    }
+  });
+  const freshMovable = {
+    id: 'feed:r-fresh-fwd',
+    class_id: 'inbox_auto_forward',
+    eligibility: 'movable',
+    anchor: { source_kind: 'feed', item_id: 'r-fresh-fwd' }
+  };
+  for (const handler of f.state.handlers) {
+    handler(JSON.stringify({
+      type: 'assistant_feed',
+      conversation: conversationId,
+      manager: managerId,
+      item: freshItem,
+      timeline_entries: [freshMovable]
+    }));
+  }
+  const freshEntry = feed.timelineEntries.find(e => e.id === 'feed:r-fresh-fwd');
+  assert.equal(freshEntry?.eligibility, 'movable');
+  assert.equal(freshEntry?.lock_reason, undefined);
+  const callsBeforeOrdinaryRefresh = f.repository.calls.length;
+  await feed.refresh(true);
+  const ordinaryCall = f.repository.calls.slice(callsBeforeOrdinaryRefresh).find(c => c.path.includes('/feed'));
+  assert.ok(ordinaryCall && new URL(ordinaryCall.path, 'https://test.invalid').searchParams.has('since'), ordinaryCall?.path);
+});
+
+test('tail head reprojection evicts uncovered older todo-dependent timeline verdicts until their older page is re-read', async t => {
+  const recentSupItem = feedItem('r-recent-sup', 'routed', {
+    at: '2026-11-11T10:05:00.000Z',
+    body: { from: 'assistant', text: 'Recent supervision' }
+  });
+  const olderFwdItem = feedItem('r-older-fwd', 'routed', {
+    at: '2026-11-08T10:00:00.000Z',
+    ref: 'todo-older',
+    body: {
+      from: 'assistant',
+      inbox_item: 'inbox-older',
+      todo_forward_status: 'forwarded',
+      text: 'Inbox auto-forward (forwarded): older history'
+    }
+  });
+  const recentSupMeta = {
+    id: 'feed:r-recent-sup',
+    class_id: 'supervision',
+    eligibility: 'movable',
+    anchor: { source_kind: 'feed', item_id: 'r-recent-sup' }
+  };
+  const olderMovableMeta = {
+    id: 'feed:r-older-fwd',
+    class_id: 'inbox_auto_forward',
+    eligibility: 'movable',
+    anchor: { source_kind: 'feed', item_id: 'r-older-fwd' }
+  };
+  const olderLockedMeta = {
+    id: 'feed:r-older-fwd',
+    class_id: 'inbox_auto_forward',
+    eligibility: 'locked_outside',
+    lock_reason: 'owner_content',
+    anchor: { source_kind: 'feed', item_id: 'r-older-fwd' }
+  };
+
+  let olderMeta = olderMovableMeta;
+  const f = fixture(async (call) => {
+    if (call.path.includes('/feed')) {
+      const url = new URL(call.path, 'https://test.invalid');
+      if (url.searchParams.has('older_cursor')) {
+        return feedPage([olderFwdItem], {}, { older_cursor: '', timeline_entries: [olderMeta] });
+      }
+      if (url.searchParams.has('tail')) {
+        return feedPage([recentSupItem], {}, {
+          watermark: '2026-11-11T10:06:00.000Z',
+          older_cursor: 'page-older',
+          pending_items: [],
+          timeline_entries: [recentSupMeta]
+        });
+      }
+      return feedPage([], {}, { timeline_entries: [] });
+    }
+    if (call.path.startsWith('/api/v1/todos')) return { todos: [] };
+    return {};
+  }, {
+    features: ['assistant_timeline_v1'],
+    managers: [{ id: managerId, online: true, feed_tail: true, assistant_timeline_v1: true }]
+  });
+
+  const feed = new AssistantFeedModel();
+  t.after(() => feed.close());
+  await feed.open(f.model, f.row);
+  await feed.loadMore();
+  assert.deepEqual(
+    feed.timelineEntries.map(e => [e.id, e.eligibility]).sort(),
+    [['feed:r-older-fwd', 'movable'], ['feed:r-recent-sup', 'movable']]
+  );
+
+  // Todo changes: tail head reprojection does not return r-older-fwd, so its stale verdict must be retained
+  // as a fail-closed locked_outside/unknown tombstone (never deleted, so legacy policy==null mode cannot fold it),
+  // and push fencing must remain active during the gap until loadMore fetches the fresh authoritative verdict.
+  olderMeta = olderLockedMeta;
+  for (const handler of f.state.handlers) {
+    handler(JSON.stringify({ type: 'todos', manager: managerId }));
+  }
+  await feed.refresh(true);
+  const tombstonedOlder = feed.timelineEntries.find(e => e.id === 'feed:r-older-fwd');
+  assert.equal(tombstonedOlder?.eligibility, 'locked_outside');
+  assert.equal(tombstonedOlder?.lock_reason, 'unknown');
+  assert.equal(feed.timelineEntries.find(e => e.id === 'feed:r-recent-sup')?.eligibility, 'movable');
+
+  // Delayed pre-change movable push arriving before loadMore reconciles the older page must stay fenced.
+  for (const handler of f.state.handlers) {
+    handler(JSON.stringify({
+      type: 'assistant_feed',
+      conversation: conversationId,
+      manager: managerId,
+      item: olderFwdItem,
+      timeline_entries: [olderMovableMeta]
+    }));
+  }
+  const afterGapPush = feed.timelineEntries.find(e => e.id === 'feed:r-older-fwd');
+  assert.equal(afterGapPush?.eligibility, 'locked_outside');
+  assert.equal(afterGapPush?.lock_reason, 'unknown');
+
+  // Loading the older page restores the fresh authoritative owner_content lock and clears the uncovered fence.
+  await feed.loadMore();
+  const reconciledOlder = feed.timelineEntries.find(e => e.id === 'feed:r-older-fwd');
+  assert.equal(reconciledOlder?.eligibility, 'locked_outside');
+  assert.equal(reconciledOlder?.lock_reason, 'owner_content');
+});
+
+test('seeded todo timeline reprojection FSM preserves fail-closed tombstones, fences out-of-order pushes, and converges', async t => {
+  function makeRng(seed) {
+    let s = seed >>> 0;
+    return () => {
+      s = (Math.imul(1664525, s) + 1013904223) >>> 0;
+      return s / 0x100000000;
+    };
+  }
+  const olderItem = feedItem('r-older', 'routed', {
+    at: '2026-11-08T10:00:00.000Z',
+    ref: 'todo-older',
+    body: {
+      from: 'assistant',
+      inbox_item: 'inbox-older',
+      todo_forward_status: 'forwarded',
+      text: 'Inbox auto-forward (forwarded): older'
+    }
+  });
+  const recentFwdItem = feedItem('r-recent-fwd', 'routed', {
+    at: '2026-11-11T10:04:00.000Z',
+    ref: 'todo-recent',
+    body: {
+      from: 'assistant',
+      inbox_item: 'inbox-recent',
+      todo_forward_status: 'forwarded',
+      text: 'Inbox auto-forward (forwarded): recent'
+    }
+  });
+  const recentDispItem = feedItem('r-recent-disp', 'routed', {
+    at: '2026-11-11T10:05:00.000Z',
+    ref: 'todo-disp',
+    body: { new_agent: 'sess-fsm', new_agent_machine: 'mac-1', text: 'Successor dispatch' }
+  });
+  const recentSupItem = feedItem('r-recent-sup', 'routed', {
+    at: '2026-11-11T10:06:00.000Z',
+    ref: 'todo-recent',
+    body: { from: 'assistant', text: 'Routine supervision update' }
+  });
+
+  for (const tailMode of [false, true]) {
+    for (let seed = 1; seed <= 25; seed++) {
+      const rng = makeRng(seed * 997 + (tailMode ? 17 : 0));
+      let oldLocked = false;
+      let recentFwdLocked = false;
+      let dispatchActive = false;
+      const authoritative = () => ({
+        'r-older': oldLocked
+          ? { id: 'feed:r-older', class_id: 'inbox_auto_forward', eligibility: 'locked_outside', lock_reason: 'owner_content', anchor: { source_kind: 'feed', item_id: 'r-older' } }
+          : { id: 'feed:r-older', class_id: 'inbox_auto_forward', eligibility: 'movable', anchor: { source_kind: 'feed', item_id: 'r-older' } },
+        'r-recent-fwd': recentFwdLocked
+          ? { id: 'feed:r-recent-fwd', class_id: 'inbox_auto_forward', eligibility: 'locked_outside', lock_reason: 'owner_content', anchor: { source_kind: 'feed', item_id: 'r-recent-fwd' } }
+          : { id: 'feed:r-recent-fwd', class_id: 'inbox_auto_forward', eligibility: 'movable', anchor: { source_kind: 'feed', item_id: 'r-recent-fwd' } },
+        'r-recent-disp': dispatchActive
+          ? { id: 'feed:r-recent-disp', class_id: 'active_task_card', eligibility: 'locked_outside', lock_reason: 'pending', anchor: { source_kind: 'feed', item_id: 'r-recent-disp' } }
+          : { id: 'feed:r-recent-disp', class_id: 'settled_dispatch', eligibility: 'movable', anchor: { source_kind: 'feed', item_id: 'r-recent-disp' } },
+        'r-recent-sup': { id: 'feed:r-recent-sup', class_id: 'supervision', eligibility: 'movable', anchor: { source_kind: 'feed', item_id: 'r-recent-sup' } }
+      });
+
+      const inFlight = [];
+      let holdResponses = false;
+      const f = fixture(async (call) => {
+        if (call.path.includes('/feed')) {
+          const snap = authoritative();
+          const url = new URL(call.path, 'https://test.invalid');
+          if (holdResponses) {
+            const gate = deferred();
+            inFlight.push(gate);
+            await gate.promise;
+          }
+          if (url.searchParams.has('older_cursor')) {
+            return feedPage([olderItem], {}, { older_cursor: '', timeline_entries: [snap['r-older']] });
+          }
+          if (url.searchParams.has('tail')) {
+            return feedPage([recentFwdItem, recentDispItem, recentSupItem], {}, {
+              watermark: '2026-11-11T10:07:00.000Z',
+              older_cursor: 'page-older',
+              pending_items: [],
+              timeline_entries: [snap['r-recent-fwd'], snap['r-recent-disp'], snap['r-recent-sup']]
+            });
+          }
+          if (url.searchParams.has('since')) {
+            return feedPage([], {}, { timeline_entries: [] });
+          }
+          return feedPage([olderItem, recentFwdItem, recentDispItem, recentSupItem], {}, {
+            timeline_entries: [snap['r-older'], snap['r-recent-fwd'], snap['r-recent-disp'], snap['r-recent-sup']]
+          });
+        }
+        if (call.path.startsWith('/api/v1/todos')) return { todos: [] };
+        return {};
+      }, {
+        features: ['assistant_timeline_v1'],
+        managers: tailMode ? [{ id: managerId, online: true, feed_tail: true, assistant_timeline_v1: true }] : []
+      });
+
+      const feed = new AssistantFeedModel();
+      t.after(() => feed.close());
+      await feed.open(f.model, f.row);
+      if (tailMode) await feed.loadMore();
+
+      const delayedPushes = [];
+      let pendingRefresh = null;
+      let todosDeferred = false;
+
+      const checkSafety = (step) => {
+        if (todosDeferred) return;
+        const auth = authoritative();
+        const heldIds = new Set(feed.items.map(i => i.id));
+        const cached = new Map(feed.timelineEntries.map(e => [e.anchor?.item_id, e]));
+        for (const [id, want] of Object.entries(auth)) {
+          if (!heldIds.has(id)) continue;
+          if (want.eligibility === 'locked_outside') {
+            const got = cached.get(id);
+            assert.ok(
+              got && got.eligibility === 'locked_outside',
+              `seed=${seed} tail=${tailMode} step=${step}: ${id} must stay locked_outside (got ${JSON.stringify(got)})`
+            );
+          }
+        }
+      };
+
+      holdResponses = true;
+      for (let step = 0; step < 20; step++) {
+        const action = Math.floor(rng() * 5);
+        if (action === 0) {
+          const which = Math.floor(rng() * 3);
+          if (which === 0) oldLocked = !oldLocked;
+          else if (which === 1) recentFwdLocked = !recentFwdLocked;
+          else dispatchActive = !dispatchActive;
+          if (rng() < 0.7) {
+            for (const h of f.state.handlers) h(JSON.stringify({ type: 'todos', manager: managerId }));
+            todosDeferred = false;
+          } else {
+            todosDeferred = true;
+          }
+        } else if (action === 1) {
+          const snap = authoritative();
+          const pick = [olderItem, recentFwdItem, recentDispItem][Math.floor(rng() * 3)];
+          delayedPushes.push({
+            type: 'assistant_feed',
+            conversation: conversationId,
+            manager: managerId,
+            item: pick,
+            timeline_entries: [snap[pick.id]]
+          });
+        } else if (action === 2 && delayedPushes.length > 0) {
+          const ev = delayedPushes.shift();
+          for (const h of f.state.handlers) h(JSON.stringify(ev));
+        } else if (action === 3 && !pendingRefresh) {
+          pendingRefresh = feed.refresh(true);
+          await Promise.resolve();
+        } else if (inFlight.length > 0) {
+          inFlight.shift().resolve();
+          await Promise.resolve();
+          await Promise.resolve();
+        }
+        checkSafety(step);
+      }
+
+      // Quiesce: emit any deferred todos event, release all in-flight responses, run head + older reconciliation.
+      holdResponses = false;
+      if (todosDeferred) {
+        for (const h of f.state.handlers) h(JSON.stringify({ type: 'todos', manager: managerId }));
+        todosDeferred = false;
+      }
+      while (inFlight.length > 0) inFlight.shift().resolve();
+      if (pendingRefresh) { await pendingRefresh; pendingRefresh = null; }
+      await feed.refresh(true);
+      if (tailMode && feed.nextCursor) await feed.loadMore();
+
+      const finalAuth = authoritative();
+      const finalCached = new Map(feed.timelineEntries.map(e => [e.anchor?.item_id, e]));
+      for (const [id, want] of Object.entries(finalAuth)) {
+        const got = finalCached.get(id);
+        assert.equal(got?.class_id, want.class_id, `seed=${seed} tail=${tailMode} ${id} class_id`);
+        assert.equal(got?.eligibility, want.eligibility, `seed=${seed} tail=${tailMode} ${id} eligibility`);
+        assert.equal(got?.lock_reason || '', want.lock_reason || '', `seed=${seed} tail=${tailMode} ${id} lock_reason`);
+      }
+
+      // After full convergence, a fresh post-reconciliation movable push is accepted without downgrading.
+      const freshItem = feedItem(`r-fresh-${seed}`, 'routed', {
+        at: '2026-11-11T10:15:00.000Z',
+        ref: `todo-fresh-${seed}`,
+        body: {
+          from: 'assistant',
+          inbox_item: `inbox-fresh-${seed}`,
+          todo_forward_status: 'forwarded',
+          text: 'Inbox auto-forward (forwarded): fresh'
+        }
+      });
+      const freshMeta = {
+        id: `feed:${freshItem.id}`,
+        class_id: 'inbox_auto_forward',
+        eligibility: 'movable',
+        anchor: { source_kind: 'feed', item_id: freshItem.id }
+      };
+      for (const h of f.state.handlers) {
+        h(JSON.stringify({
+          type: 'assistant_feed',
+          conversation: conversationId,
+          manager: managerId,
+          item: freshItem,
+          timeline_entries: [freshMeta]
+        }));
+      }
+      assert.equal(feed.timelineEntries.find(e => e.id === freshMeta.id)?.eligibility, 'movable');
+      const callsBefore = f.repository.calls.length;
+      await feed.refresh(true);
+      const nextFeedCall = f.repository.calls.slice(callsBefore).find(c => c.path.includes('/feed'));
+      assert.ok(nextFeedCall && new URL(nextFeedCall.path, 'https://test.invalid').searchParams.has('since'), nextFeedCall?.path);
+      feed.close();
+    }
+  }
+});
+
+async function waitFor(predicate, timeoutMs = 2000) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (predicate()) return;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.ok(predicate(), 'condition was not met before timeout');
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((res) => { resolve = res; });
+  return {promise, resolve};
+}
+
+const RECOVERY_DETAIL_PATH = (id) => '/api/v1/tasks/' + id;
+const detailCalls = (repository) => repository.calls.filter(call =>
+  call.method === 'GET' && call.path.split('?')[0].startsWith('/api/v1/tasks/'));
+
+test('v0.29 sparse rows recover failed/interrupted fields from task details without /todos reads', async () => {
+  const failedId = 'task-failed';
+  const interruptedId = 'task-interrupted';
+  const failedReceipt = receipt('receipt-failed-sparse', failedId, 'failed');
+  const interruptedReceipt = receipt('receipt-interrupted-sparse', interruptedId, 'interrupted', 'pending');
+  const sparse = (id) => ({
+    id, manager: managerId, origin: conversationId, title: id, phase: 'working',
+    updated_at: '2026-12-12T09:00:00Z',
+    done_at: id === failedId ? '2026-12-12T09:00:00Z' : ''
+  });
+  const details = {
+    [failedId]: {
+      id: failedId, manager: managerId, origin: conversationId,
+      plan_id: 'plan-failed', done_at: '2026-12-12T09:00:00Z', start_error: 'Launcher unavailable', agents: []
+    },
+    [interruptedId]: {
+      id: interruptedId, manager: managerId, origin: conversationId,
+      plan_id: 'plan-interrupted', done_at: '', start_error: '',
+      agents: [{machine_id: 'machine-receipt', session_id: 'session-receipt'}]
+    }
+  };
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([failedReceipt, interruptedReceipt]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') {
+      return {tasks: [sparse(failedId), sparse(interruptedId)]};
+    }
+    if (path.startsWith('/api/v1/tasks/') && call.method === 'GET') {
+      const id = decodeURIComponent(path.split('/')[4]);
+      return {task: details[id]};
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1'], sessions: [listedSession({turn_error: 'rate_limited'})]});
+
+  await waitFor(() => detailCalls(repository).length === 2);
+  assert.equal(feed.canRetryReceipt(failedReceipt.id, failedId), true);
+  assert.equal(feed.canContinueReceipt(interruptedReceipt.id, interruptedId), true);
+  assert.deepEqual(repository.calls.filter((call) => call.path.startsWith('/api/v1/todos')).map((c) => c.path), []);
+
+  // Unchanged updated_at: the directory rebuild reuses the cache and issues no new detail read.
+  await feed.refresh();
+  await waitFor(() => feed.canRetryReceipt(failedReceipt.id, failedId));
+  assert.equal(feed.canContinueReceipt(interruptedReceipt.id, interruptedId), true);
+  assert.equal(detailCalls(repository).length, 2);
+  assert.deepEqual(repository.calls.filter((call) => call.path.startsWith('/api/v1/todos')).map((c) => c.path), []);
+});
+
+test('recovery cache is invalidated when the list row updated_at changes and list state wins', async () => {
+  const taskId = 'task-cache';
+  const failedReceipt = receipt('receipt-cache-failed', taskId, 'failed');
+  const listRows = [{
+    id: taskId, manager: managerId, origin: conversationId, phase: 'failed',
+    updated_at: '2026-12-12T09:00:00Z', done_at: '2026-12-12T09:00:00Z'
+  }];
+  let detailReads = 0;
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([failedReceipt]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') return {tasks: listRows};
+    if (path === RECOVERY_DETAIL_PATH(taskId) && call.method === 'GET') {
+      detailReads += 1;
+      return {task: detailReads === 1 ? {
+        id: taskId, plan_id: 'plan-cache', start_error: 'boom', done_at: '2026-12-12T09:00:00Z', agents: []
+      } : {
+        id: taskId, plan_id: 'plan-cache', start_error: '', done_at: '',
+        agents: [{machine_id: 'machine-new', session_id: 'session-new'}]
+      }};
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1']});
+  await waitFor(() => feed.canRetryReceipt(failedReceipt.id, taskId));
+
+  // The task was retried elsewhere: the list now shows a working row with no done_at/start_error.
+  listRows.splice(0, 1, {
+    id: taskId, manager: managerId, origin: conversationId, phase: 'working',
+    updated_at: '2026-12-12T10:00:00Z'
+  });
+  await feed.refresh();
+  await waitFor(() => detailReads === 2);
+  assert.equal(feed.canRetryReceipt(failedReceipt.id, taskId), false);
+  const row = feed.todos.find((item) => item.id === taskId);
+  assert.equal(row.done_at, undefined);
+  assert.equal(row.start_error, undefined);
+  assert.deepEqual(row.agents, [{machine_id: 'machine-new', session_id: 'session-new'}]);
+  assert.equal(feed.directoryTodos.find((item) => item.id === taskId).done_at, undefined);
+});
+
+test('only the latest receipt per task drives recovery detail reads', async () => {
+  const taskId = 'task-latest';
+  const oldFailed = receipt('receipt-old-failed', taskId, 'failed');
+  oldFailed.at = '2026-11-01T00:00:00Z';
+  const newerCompleted = receipt('receipt-new-completed', taskId, 'completed');
+  newerCompleted.at = '2026-11-02T00:00:00Z';
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([oldFailed, newerCompleted]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') {
+      return {tasks: [{id: taskId, manager: managerId, origin: conversationId, phase: 'done', done_at: '2026-11-02T00:00:00Z'}]};
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1']});
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(detailCalls(repository).length, 0);
+  assert.equal(feed.canRetryReceipt(oldFailed.id, taskId), false);
+});
+
+test('recovery detail failure is not retried on message updates but is retried on the next refresh', async () => {
+  const taskId = 'task-503';
+  const failedReceipt = receipt('receipt-503', taskId, 'failed');
+  let detailReads = 0;
+  const {feed, repository, state} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([failedReceipt]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') {
+      return {tasks: [{
+        id: taskId, manager: managerId, origin: conversationId, phase: 'failed',
+        updated_at: '2026-12-12T09:00:00Z', done_at: '2026-12-12T09:00:00Z'
+      }]};
+    }
+    if (path === RECOVERY_DETAIL_PATH(taskId) && call.method === 'GET') {
+      detailReads += 1;
+      if (detailReads === 1) throw Object.assign(new Error('unavailable'), {status: 503});
+      return {task: {id: taskId, plan_id: 'plan-503', start_error: 'boom', agents: []}};
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1']});
+
+  await waitFor(() => detailReads === 1);
+  assert.equal(feed.todosReady, true);
+
+  // A message update must not retry the failed detail request.
+  const pushReceipt = receipt('receipt-push', taskId, 'failed');
+  state.handlers[0](JSON.stringify({type: 'assistant_feed', item: pushReceipt}));
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(detailReads, 1);
+
+  // The next directory refresh resets the failure and retries once.
+  await feed.refresh();
+  await waitFor(() => detailReads === 2);
+  assert.equal(feed.canRetryReceipt(failedReceipt.id, taskId), true);
+});
+
+test('a failed detail fetch for one task does not block retrying a cached task', async () => {
+  const failedId = 'task-a';
+  const cachedId = 'task-b';
+  const failedReceipt = receipt('receipt-a', failedId, 'failed');
+  const cachedReceipt = receipt('receipt-b', cachedId, 'failed');
+  const listRow = (id) => ({
+    id, manager: managerId, origin: conversationId, phase: 'failed',
+    updated_at: '2026-12-12T09:00:00Z', done_at: '2026-12-12T09:00:00Z'
+  });
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([failedReceipt, cachedReceipt]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') return {tasks: [listRow(failedId), listRow(cachedId)]};
+    if (path === RECOVERY_DETAIL_PATH(failedId) && call.method === 'GET') {
+      throw Object.assign(new Error('unavailable'), {status: 503});
+    }
+    if (path === RECOVERY_DETAIL_PATH(cachedId) && call.method === 'GET') {
+      return {task: {id: cachedId, plan_id: 'plan-b', start_error: 'boom-b', agents: []}};
+    }
+    if (path === '/api/v1/tasks/' + cachedId + '/retry' && call.method === 'POST') {
+      return {todo: {id: cachedId, origin: conversationId, manager: managerId}};
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1']});
+  await waitFor(() => feed.canRetryReceipt(cachedReceipt.id, cachedId));
+  assert.equal(feed.canRetryReceipt(failedReceipt.id, failedId), false);
+
+  assert.equal(await feed.retryReceipt(cachedReceipt.id, cachedId, 'retry'), true);
+  const posts = repository.calls.filter(call =>
+    call.method === 'POST' && call.path.includes('/retry'));
+  assert.equal(posts.length, 1);
+});
+
+test('a changed updated_at at click time waits for the fresh detail and still posts once', async () => {
+  const taskId = 'task-changed';
+  const failedReceipt = receipt('receipt-changed', taskId, 'failed');
+  const listRows = [{
+    id: taskId, manager: managerId, origin: conversationId, phase: 'failed',
+    updated_at: '2026-12-12T09:00:00Z', done_at: '2026-12-12T09:00:00Z'
+  }];
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([failedReceipt]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') return {tasks: listRows};
+    if (path === RECOVERY_DETAIL_PATH(taskId) && call.method === 'GET') {
+      return {task: {id: taskId, plan_id: 'plan-changed', start_error: 'boom', agents: []}};
+    }
+    if (path === '/api/v1/tasks/' + taskId + '/retry' && call.method === 'POST') {
+      return {todo: {id: taskId, origin: conversationId, manager: managerId}};
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1']});
+  await waitFor(() => feed.canRetryReceipt(failedReceipt.id, taskId));
+
+  // The list row changed while still failed: the cache is stale before the click.
+  listRows[0].updated_at = '2026-12-12T10:00:00Z';
+  await feed.refresh();
+  assert.equal(await feed.retryReceipt(failedReceipt.id, taskId, 'retry'), true);
+  assert.equal(repository.calls.filter(call =>
+    call.method === 'POST' && call.path.includes('/retry')).length, 1);
+});
+
+test('an in-flight stale detail is discarded and re-read once for the newer working row', async () => {
+  const taskId = 'task-inflight';
+  const failedReceipt = receipt('receipt-inflight', taskId, 'failed');
+  const listRows = [{
+    id: taskId, manager: managerId, origin: conversationId, phase: 'failed',
+    updated_at: '2026-12-12T09:00:00Z', done_at: '2026-12-12T09:00:00Z'
+  }];
+  let detailReads = 0;
+  const gate = deferred();
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([failedReceipt]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') return {tasks: listRows};
+    if (path === RECOVERY_DETAIL_PATH(taskId) && call.method === 'GET') {
+      detailReads += 1;
+      if (detailReads === 1) {
+        await gate.promise;
+        return {task: {id: taskId, plan_id: 'plan-old', start_error: 'boom', done_at: '2026-12-12T09:00:00Z', agents: []}};
+      }
+      return {task: {
+        id: taskId, plan_id: 'plan-new', start_error: '', done_at: '',
+        agents: [{machine_id: 'machine-new', session_id: 'session-new'}]
+      }};
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1']});
+  await waitFor(() => detailReads === 1);
+
+  // Refresh while the old detail is in flight; the row is now working with a new clock.
+  listRows.splice(0, 1, {
+    id: taskId, manager: managerId, origin: conversationId, phase: 'working',
+    updated_at: '2026-12-12T11:00:00Z'
+  });
+  await feed.refresh();
+  gate.resolve();
+  await waitFor(() => detailReads === 2);
+  const row = feed.todos.find(item => item.id === taskId);
+  assert.equal(row.done_at, undefined);
+  assert.equal(row.start_error, undefined);
+  assert.deepEqual(row.agents, [{machine_id: 'machine-new', session_id: 'session-new'}]);
+  assert.equal(feed.canRetryReceipt(failedReceipt.id, taskId), false);
+  assert.equal(repository.calls.filter(call =>
+    call.method === 'POST' && call.path.includes('/retry')).length, 0);
+});
+
+test('a 503 recovery detail at click time rejects retry without a POST', async () => {
+  const taskId = 'task-click-503';
+  const failedReceipt = receipt('receipt-click-503', taskId, 'failed');
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([failedReceipt]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') {
+      return {tasks: [{
+        id: taskId, manager: managerId, origin: conversationId, phase: 'failed',
+        updated_at: '2026-12-12T09:00:00Z', done_at: '2026-12-12T09:00:00Z'
+      }]};
+    }
+    if (path === RECOVERY_DETAIL_PATH(taskId) && call.method === 'GET') {
+      throw Object.assign(new Error('unavailable'), {status: 503});
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1']});
+  await waitFor(() => detailCalls(repository).length === 1);
+  assert.equal(await feed.retryReceipt(failedReceipt.id, taskId, 'retry'), false);
+  assert.equal(repository.calls.filter(call =>
+    call.method === 'POST' && call.path.includes('/retry')).length, 0);
+});
+
+const terminalRetryCases = [
+  {name: 'cancelled_at', marker: {cancelled_at: '2026-12-12T09:05:00Z'}},
+  {name: 'phase cancelled', marker: {phase: 'cancelled'}},
+  {name: 'failed_start_superseded', marker: {failed_start_superseded: true}}
+];
+
+for (const scenario of terminalRetryCases) {
+  test('a ' + scenario.name + ' task cannot be retried and skips recovery detail reads', async () => {
+    const readyId = 'terminal-ready-' + scenario.name.replace(/\W+/g, '-');
+    const sparseId = 'terminal-sparse-' + scenario.name.replace(/\W+/g, '-');
+    const readyReceipt = receipt('receipt-ready-' + readyId, readyId, 'failed');
+    const sparseReceipt = receipt('receipt-sparse-' + sparseId, sparseId, 'failed');
+    const readyRow = {
+      id: readyId, manager: managerId, origin: conversationId, phase: 'failed',
+      updated_at: '2026-12-12T09:00:00Z', done_at: '2026-12-12T09:00:00Z',
+      plan_id: 'plan-' + readyId, start_error: 'Launcher unavailable', agents: [],
+      ...scenario.marker
+    };
+    const sparseRow = {
+      id: sparseId, manager: managerId, origin: conversationId, phase: 'failed',
+      updated_at: '2026-12-12T09:00:00Z', done_at: '2026-12-12T09:00:00Z',
+      ...scenario.marker
+    };
+    const {feed, repository} = await opened(async (call) => {
+      const path = call.path.split('?')[0];
+      if (call.path.includes('/feed')) return feedPage([readyReceipt, sparseReceipt]);
+      if (path === '/api/v1/tasks' && call.method === 'GET') return {tasks: [readyRow, sparseRow]};
+      if (path === RECOVERY_DETAIL_PATH(readyId) || path === RECOVERY_DETAIL_PATH(sparseId)) {
+        throw new Error('terminal tasks must not read recovery details');
+      }
+      return {};
+    }, {features: ['tasks_contracts_v1']});
+
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(feed.canRetryReceipt(readyReceipt.id, readyId), false, scenario.name + ' disables retry');
+    assert.equal(await feed.retryReceipt(readyReceipt.id, readyId, 'retry'), false);
+    assert.equal(await feed.todoController.ensureClickedRecoveryDetail(sparseId), true);
+    assert.equal(detailCalls(repository).length, 0, scenario.name + ' issues no detail read');
+    assert.equal(repository.calls.filter(call =>
+      call.method === 'POST' && call.path.includes('/retry')).length, 0);
+  });
+}
+
+for (const scenario of [
+  {name: 'failed_start_superseded false', extra: {failed_start_superseded: false}},
+  {name: 'failed_start_superseded absent', extra: {}}
+]) {
+  test(scenario.name + ' keeps retry enabled and posts once', async () => {
+    const taskId = 'retry-enabled-' + scenario.name.replace(/\W+/g, '-');
+    const failedReceipt = receipt('receipt-' + taskId, taskId, 'failed');
+    const row = {
+      id: taskId, manager: managerId, origin: conversationId, phase: 'failed',
+      updated_at: '2026-12-12T09:00:00Z', done_at: '2026-12-12T09:00:00Z',
+      plan_id: 'plan-' + taskId, start_error: 'Launcher unavailable', agents: [],
+      ...scenario.extra
+    };
+    const {feed, repository} = await opened(async (call) => {
+      const path = call.path.split('?')[0];
+      if (call.path.includes('/feed')) return feedPage([failedReceipt]);
+      if (path === '/api/v1/tasks' && call.method === 'GET') return {tasks: [row]};
+      if (path === '/api/v1/tasks/' + taskId + '/retry' && call.method === 'POST') {
+        return {todo: {id: taskId, origin: conversationId, manager: managerId}};
+      }
+      return {};
+    }, {features: ['tasks_contracts_v1']});
+
+    assert.equal(feed.canRetryReceipt(failedReceipt.id, taskId), true, scenario.name);
+    assert.equal(await feed.retryReceipt(failedReceipt.id, taskId, 'retry'), true);
+    assert.equal(repository.calls.filter(call =>
+      call.method === 'POST' && call.path.includes('/retry')).length, 1);
+  });
+}
+
+test('a terminal marker only present in the detail disables retry before click', async () => {
+  const taskId = 'task-detail-terminal';
+  const failedReceipt = receipt('receipt-detail-terminal', taskId, 'failed');
+  const listRow = {
+    id: taskId, manager: managerId, origin: conversationId, phase: 'failed',
+    updated_at: '2026-12-12T09:00:00Z', done_at: '2026-12-12T09:00:00Z'
+  };
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([failedReceipt]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') return {tasks: [listRow]};
+    if (path === RECOVERY_DETAIL_PATH(taskId) && call.method === 'GET') {
+      return {task: {
+        id: taskId, manager: managerId, origin: conversationId,
+        plan_id: 'plan-detail-terminal', start_error: 'Launcher unavailable', agents: [],
+        cancelled_at: '2026-12-12T09:05:00Z'
+      }};
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1']});
+
+  await waitFor(() => detailCalls(repository).length === 1);
+  const row = feed.todos.find(item => item.id === taskId);
+  assert.equal(row.cancelled_at, '2026-12-12T09:05:00Z');
+  assert.equal(feed.canRetryReceipt(failedReceipt.id, taskId), false);
+  assert.equal(await feed.retryReceipt(failedReceipt.id, taskId, 'retry'), false);
+  assert.equal(repository.calls.filter(call =>
+    call.method === 'POST' && call.path.includes('/retry')).length, 0);
+});
+
+test('no failed/interrupted receipt means no recovery detail fetch', async () => {
+  const receiptDone = receipt('receipt-done', 'task-done', 'completed');
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([receiptDone]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') {
+      return {tasks: [{id: 'task-done', manager: managerId, origin: conversationId, phase: 'done'}]};
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1']});
+  assert.equal(feed.canRetryReceipt(receiptDone.id, 'task-done'), false);
+  assert.equal(detailCalls(repository).length, 0);
 });
 
 test('Retry and Continue index a snapshot once across 2,000 receipts with equal timestamps', async (t) => {

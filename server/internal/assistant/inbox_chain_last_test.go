@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 )
 
 // getChainLast is GET /api/v1/inbox?since=&sources=all, with chain=last when lean.
@@ -50,10 +52,10 @@ func chains(t *testing.T, a inboxSince) map[string]chainOf {
 	return out
 }
 
-func entries(texts ...string) []InboxChainEntry {
-	out := make([]InboxChainEntry, len(texts))
+func entries(texts ...string) []record.InboxChainEntry {
+	out := make([]record.InboxChainEntry, len(texts))
 	for i, s := range texts {
-		out[i] = InboxChainEntry{ID: "c" + s, Kind: ChainSent, Text: s}
+		out[i] = record.InboxChainEntry{ID: "c" + s, Kind: record.ChainSent, Text: s}
 	}
 	return out
 }
@@ -64,10 +66,10 @@ func entries(texts ...string) []InboxChainEntry {
 func TestInboxChainLast(t *testing.T) {
 	now := time.Now()
 	done := now.Add(-time.Hour)
-	h := memoInbox(t, []*InboxItem{
-		{ID: "open-1", Source: "mail", Kind: KindMail, Title: "open", Last: "u1", Chain: entries("a", "b", "c")},
-		{ID: "done-1", Source: "mail", Kind: KindMail, Title: "filed", Last: "u2", DoneAt: &done, DoneBy: "user", Chain: entries("a", "b", "c")},
-		{ID: "done-2", Source: "mail", Kind: KindMail, Title: "filed", Last: "u3", DoneAt: &done, DoneBy: "user", Chain: entries("a")},
+	h := memoInbox(t, []*record.InboxItem{
+		{ID: "open-1", Source: "mail", Kind: record.KindMail, Title: "open", Last: "u1", Chain: entries("a", "b", "c")},
+		{ID: "done-1", Source: "mail", Kind: record.KindMail, Title: "filed", Last: "u2", DoneAt: &done, DoneBy: "user", Chain: entries("a", "b", "c")},
+		{ID: "done-2", Source: "mail", Kind: record.KindMail, Title: "filed", Last: "u3", DoneAt: &done, DoneBy: "user", Chain: entries("a")},
 	})
 	full := chains(t, getChainLast(t, h, "0", false))
 	leanList := getChainLast(t, h, "0", true)
@@ -88,7 +90,7 @@ func TestInboxChainLast(t *testing.T) {
 		t.Fatal("a cursor of a list with chain=last was followed for a list without it")
 	}
 
-	change(h, "done-1", func(it *InboxItem) { it.Chain = append(it.Chain, entries("d")...) })
+	change(h, "done-1", func(it *record.InboxItem) { it.Chain = append(it.Chain, entries("d")...) })
 	d := getChainLast(t, h, leanList.Cursor, true)
 	if !d.Delta || len(d.Items) != 1 {
 		t.Fatalf("delta=%v items=%d, want the changed done item alone", d.Delta, len(d.Items))

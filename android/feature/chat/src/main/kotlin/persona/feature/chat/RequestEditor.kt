@@ -1,6 +1,7 @@
 package persona.feature.chat
 
 import android.content.Context
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
@@ -19,6 +20,7 @@ import persona.core.contracts.api.*
 import persona.core.designsystem.PersonaTheme
 import persona.core.domain.sort.canAnswerInteraction
 import persona.core.domain.sort.fromSide
+import persona.core.domain.sort.named
 import persona.core.domain.answer.*
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -129,24 +131,28 @@ fun RequestEditor(
     onInterrupt: (() -> Unit)? = null,
     onStop: (() -> Unit)? = null,
     stopping: Boolean = false,
+    bodyHeader: (@Composable ColumnScope.() -> Unit)? = null,
     onAnswer: (AnswerAction, AnswerDraft, Boolean) -> Unit,
 ) {
     val context = LocalContext.current.applicationContext
-    // A side session's own card in its parent's chat (#7944) follows that side's capabilities and title.
+    // A side session's own card in its parent's chat (#7944) follows that side's capabilities and title; a bot's keeps its own title.
     val side = LocalChatChildren.current?.sides?.takeIf { request.fromSide }?.firstOrNull { it.key == request.sessionKey }
     val requestBlock = resolveRequestApprovalBlockedReason(request, blockedReason)
     val stoppedWork = requestBlock != null && request.isManagerWorkCard
-    val shown = if (!request.foldedUnder.isNullOrBlank() && request.sessionTitle.isNullOrBlank())
-        request.copy(sessionTitle = side?.displayTitle
+    val card = request.named(side)
+    val shown = if (!request.foldedUnder.isNullOrBlank() && (request.sessionTitle.isNullOrBlank() || card.bot != null))
+        request.copy(sessionTitle = (if (card.bot != null) card.sessionTitle else side?.displayTitle)
             ?: stringResource(if (request.fromSide) R.string.chat_side_session_untitled else R.string.chat_subagent_untitled)) else request
     val services = remember(context) { EntryPointAccessors.fromApplication(context, RequestEditorServices::class.java) }
     val store = remember(services) { services.requestDrafts() }
     val local by store.storage.collectAsStateWithLifecycle()
     val version by store.version.collectAsStateWithLifecycle()
     val storageScope = local?.scope
-    // Delivery-only updates keep what the user typed, including on a page without draft storage (#21607).
+    // Delivery-only updates keep what the user typed, including on a page without draft storage (#21607), and so does another
+    // name of the chat that asks or of its bot, which is no part of what is asked (RequestDraftJournal).
     val draftRequest = remember(request) {
-        request.copy(canQueueAnswer = null, answerDelivery = null, answerQueuedAt = null, answerWaitReason = null, canInterruptAnswer = null)
+        request.copy(canQueueAnswer = null, answerDelivery = null, answerQueuedAt = null, answerWaitReason = null, canInterruptAnswer = null,
+            sessionTitle = null, bot = null)
     }
     var transient by remember(storageScope, draftRequest) { mutableStateOf(AnswerDraft()) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -172,7 +178,24 @@ fun RequestEditor(
         if (storageScope != null) store.save(storageScope, request, next)
     }
     // Password, field, hand-off, supervisor-held, and terminal-only cards have no general reply draft (#1137, #4641, #3962, #17453, #41220).
-    if (storageScope == null && !request.isSupervisorHeld && !request.isTerminalOnly && request.secret != true && !request.isSecretRun && !request.isSecretHandoff && !request.hasFieldsForm) Text(stringResource(R.string.chat_request_draft_page_only), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
+    // Keep the page-only draft note inside the scrollable body so it never eats pinned card chrome (#50396).
+    val showDraftPageOnly = storageScope == null && !request.isSupervisorHeld && !request.isTerminalOnly &&
+        request.secret != true && !request.isSecretRun && !request.isSecretHandoff && !request.hasFieldsForm
+    val mergedBodyHeader: (@Composable ColumnScope.() -> Unit)? =
+        if (bodyHeader == null && !showDraftPageOnly) {
+            null
+        } else {
+            @Composable {
+                bodyHeader?.invoke(this)
+                if (showDraftPageOnly) {
+                    Text(
+                        stringResource(R.string.chat_request_draft_page_only),
+                        style = PersonaTheme.type.caption,
+                        color = PersonaTheme.palette.ink2,
+                    )
+                }
+            }
+        }
     val items by remember(services, request.sessionKey, request.kind) {
         if (request.kind == "screen") services.chats().observe(request.sessionKey) else flowOf(ChatSnapshot())
     }
@@ -194,5 +217,5 @@ fun RequestEditor(
             }
         }, onTerminal, onExpand, items.items, readOnly, linkVisible,
         blockedReason = if (request.isTerminalOnly) null else requestBlock, showTerminalHelp = terminalHelp,
-        refusal = refusal, onInterrupt = onInterrupt, onStop = onStop, stopping = stopping)
+        refusal = refusal, onInterrupt = onInterrupt, onStop = onStop, stopping = stopping, bodyHeader = mergedBodyHeader)
 }

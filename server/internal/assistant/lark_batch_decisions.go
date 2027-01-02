@@ -6,12 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/visualevidence"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -61,7 +61,7 @@ const (
 //     (decisionPushLevel != P0, failing closed on empty/unknown/acceptance/owner_action).
 //   - Reversible (a.Reversible == true), safe askRisk, not a manual terminal resume, and not
 //     an investigation finding-drop decision.
-func batchRecommendEligible(t Todo, a *acceptance.Ask) bool {
+func batchRecommendEligible(t todobook.Todo, a *acceptance.Ask) bool {
 	if a == nil || t.DoneAt != nil || !a.IsDecision() || !a.AcceptedAt.IsZero() {
 		return false
 	}
@@ -72,11 +72,11 @@ func batchRecommendEligible(t Todo, a *acceptance.Ask) bool {
 	// match (o.Label == strings.TrimSpace(label) && label == a.Recommend) cannot 400 on legacy
 	// asks with untrimmed whitespace.
 	rec := a.Recommend
-	if rec == "" || rec != strings.TrimSpace(rec) || !slices.ContainsFunc(a.Options, func(o DecisionOption) bool { return o.Label == rec }) {
+	if rec == "" || rec != strings.TrimSpace(rec) || !slices.ContainsFunc(a.Options, func(o todobook.DecisionOption) bool { return o.Label == rec }) {
 		return false
 	}
 	why := strings.TrimSpace(a.WhyOwner)
-	if acceptance.NeverDefault(why) || why == whyOnlyOwnerKnow || decisionPushLevel(why) == assistantwire.LevelP0 {
+	if acceptance.NeverDefault(why) || why == whyOnlyOwnerKnow || decisionPushLevel(why) == assistantwire.LevelP0 || grantsByPress(a.Options, rec) {
 		return false
 	}
 	if !a.Reversible || manualTerminalRecommendation(a, t.Agents) {
@@ -93,35 +93,15 @@ func batchRecommendEligible(t Todo, a *acceptance.Ask) bool {
 
 // batchIneligibleReasonKey returns the localized explanation key for why an open decision is
 // excluded from one-click batch confirmation and shown for individual review instead.
-func batchIneligibleReasonKey(t Todo, a *acceptance.Ask) string {
+func batchIneligibleReasonKey(t todobook.Todo, a *acceptance.Ask) string {
 	if a == nil {
 		return "assistant-reports.batch_reason_manual"
 	}
-	why := strings.TrimSpace(a.WhyOwner)
-	switch {
-	case why == whyIrreversible:
-		return "assistant-reports.batch_reason_irreversible"
-	case why == whyVisible:
-		return "assistant-reports.batch_reason_visible"
-	case why == whyOnlyOwnerKnow, grantsByPress(a.Options, a.Recommend):
-		return "assistant-reports.batch_reason_owner_knows"
-	case why == whyAcceptance:
-		return "assistant-reports.batch_reason_acceptance"
-	case strings.TrimSpace(a.Recommend) == "":
-		return "assistant-reports.batch_reason_no_recommend"
-	case !a.Reversible:
-		return "assistant-reports.batch_reason_not_reversible"
-	case a.VisualEvidence.HasAny():
-		return "assistant-reports.batch_reason_visual_evidence"
-	case manualTerminalRecommendation(a, t.Agents):
-		return "assistant-reports.batch_reason_manual"
-	default:
-		return "assistant-reports.batch_reason_manual"
-	}
+	return decisionformat.BatchIneligibleReasonKey(a.WhyOwner, a.Recommend, a.Options, a.Reversible, a.VisualEvidence.HasAny(), manualTerminalRecommendation(a, t.Agents))
 }
 
 type batchDecisionEntry struct {
-	todo         Todo
+	todo         todobook.Todo
 	ask          acceptance.Ask
 	headline     string
 	detail       string
@@ -147,7 +127,7 @@ type batchDecisionSection struct {
 // batchTodoPolicyBlocked reports whether task t (and optionally its pending ask a) is blocked
 // or redacted from Feishu batch decision cards under track/space isolation, private ("Just me")
 // turns, or content-level exitPolicy inspection (matching visual_evidence.go / todo_ask.go / briefing.go).
-func (s *Service) batchTodoPolicyBlocked(ctx context.Context, t Todo, a *acceptance.Ask) bool {
+func (s *Service) batchTodoPolicyBlocked(ctx context.Context, t todobook.Todo, a *acceptance.Ask) bool {
 	return s.askPolicyBlocked(ctx, t, a)
 }
 
@@ -167,7 +147,7 @@ func (s *Service) collectLarkDecisionGroups(ctx context.Context) (batchable []ba
 		var eligible []batchDecisionEntry
 		for _, wireID := range g.TodoIds {
 			id := string(wireID)
-			todo, ok := s.todoNow(id)
+			todo, ok := s.book().Now(id)
 			if !ok || todo.DoneAt != nil || s.todoPolicyBlocked(ctx, "", todo) {
 				continue
 			}
@@ -539,7 +519,7 @@ func buildIndividualReviewBlock(l i18n.Lang, items []batchDecisionEntry) rendere
 			"headline": botcard.EscapeMarkdown(shortHead),
 			"reason":   botcard.EscapeMarkdown(reason),
 		})
-		link := cmp.Or(item.evidenceLink, item.taskLink)
+		link, detailTaskLink, detailEvidenceLink := decisionformat.BatchItemLinks(item.reasonKey, item.taskLink, item.evidenceLink, i < inlineCount)
 		if botcard.MarkdownLinkOK(link) {
 			line += " · [" + botcard.EscapeMarkdown(i18n.T(l, "assistant-reports.accept_open")) + "](" + link + ")"
 		}
@@ -556,7 +536,9 @@ func buildIndividualReviewBlock(l i18n.Lang, items []batchDecisionEntry) rendere
 			fallbackText.Replace(shortTitle), fallbackText.Replace(shortHead), reason))
 
 		if i >= inlineCount || shortHead != item.headline || item.detail != "" || fullCostOfWaiting(&item.ask) != "" {
-			details = append(details, formatBatchItemDetail(l, item, false))
+			detailItem := item
+			detailItem.taskLink, detailItem.evidenceLink = detailTaskLink, detailEvidenceLink
+			details = append(details, formatBatchItemDetail(l, detailItem, false))
 		}
 	}
 
@@ -688,7 +670,7 @@ func (s *Service) batchDecisionAction(ctx context.Context, a *botcard.CardAction
 	redactedLabel := i18n.T(l, "assistant-reports.batch_item_redacted_title")
 	titles := make(map[string]string, len(items))
 	for _, it := range items {
-		if t, ok := s.todoNow(it.TodoID); ok {
+		if t, ok := s.book().Now(it.TodoID); ok {
 			ask, _ := s.askRound(ctx, it.TodoID, "")
 			if s.batchTodoPolicyBlocked(ctx, t, ask) {
 				titles[it.TodoID] = redactedLabel
@@ -702,7 +684,7 @@ func (s *Service) batchDecisionAction(ctx context.Context, a *botcard.CardAction
 		titles[it.TodoID] = it.TodoID
 	}
 
-	guard := func(ctx context.Context, t Todo, ask *acceptance.Ask, item batchDecisionItem) error {
+	guard := func(ctx context.Context, t todobook.Todo, ask *acceptance.Ask, item batchDecisionItem) error {
 		if s.batchTodoPolicyBlocked(ctx, t, ask) {
 			titles[item.TodoID] = redactedLabel
 			return errBatchDecisionIneligible
@@ -711,6 +693,9 @@ func (s *Service) batchDecisionAction(ctx context.Context, a *botcard.CardAction
 			return err
 		} else if dismissed {
 			return acceptance.ErrRoundOver
+		}
+		if decisionformat.ChoiceNeedsInAppConfirm(item.Option, ask.Recommend, ask.Options) {
+			return decisionformat.ErrConfirmInApp
 		}
 		if !batchRecommendEligible(t, ask) {
 			return errBatchDecisionIneligible
@@ -731,38 +716,15 @@ func (s *Service) batchDecisionAction(ctx context.Context, a *botcard.CardAction
 }
 
 func batchDecisionOutcomeToast(l i18n.Lang, resp batchDecisionResponse) (kind, text string) {
-	switch {
-	case resp.Succeeded > 0 && resp.Failed == 0:
-		return "success", i18n.T(l, "assistant-reports.batch_result_all_ok", i18n.Args{"count": resp.Succeeded})
-	case resp.Succeeded > 0 && resp.Failed > 0:
-		return "warning", i18n.T(l, "assistant-reports.batch_result_partial", i18n.Args{"ok": resp.Succeeded, "failed": resp.Failed})
-	default:
-		allStale := len(resp.Results) > 0
-		for _, r := range resp.Results {
-			if r.Status != http.StatusConflict && r.Status != http.StatusNotFound {
-				allStale = false
-				break
-			}
-		}
-		if allStale {
-			return "info", i18n.T(l, "assistant-reports.batch_result_none_ok", i18n.Args{"failed": resp.Failed})
-		}
-		return "warning", i18n.T(l, "assistant-reports.batch_result_none_ok", i18n.Args{"failed": resp.Failed})
+	statuses, errs := make([]int, len(resp.Results)), make([]string, len(resp.Results))
+	for i, r := range resp.Results {
+		statuses[i], errs[i] = r.Status, r.Error
 	}
+	return decisionformat.BatchOutcomeToast(l, resp.Succeeded, resp.Failed, statuses, errs)
 }
 
 func batchDecisionResultReason(l i18n.Lang, r batchDecisionResult) string {
-	switch r.Status {
-	case http.StatusConflict, http.StatusNotFound:
-		return i18n.T(l, "assistant-reports.batch_item_stale")
-	case http.StatusForbidden:
-		return i18n.T(l, "assistant-reports.batch_item_ineligible")
-	default:
-		if s := clipWordSafe(oneLine(r.Error), 120); s != "" {
-			return s
-		}
-		return i18n.T(l, "http-status.unavailable")
-	}
+	return decisionformat.BatchResultReason(l, r.Status, oneLine(r.Error), clipWordSafe)
 }
 
 func (s *Service) renderBatchDecisionResultCard(ctx context.Context, l i18n.Lang, groupLabel string, items []batchDecisionItem, titles map[string]string, resp batchDecisionResponse) *botcard.Card {

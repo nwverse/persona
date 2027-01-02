@@ -70,13 +70,31 @@ export function roundedNumber(value: string, maximumDigits = 6): string {
   const parts = decimalParts(value);
   return rationalText(reduce(parts.coefficient, 10n ** BigInt(parts.scale)), maximumDigits);
 }
+type DecimalNumberFormat = Intl.NumberFormat & { format(value: number | bigint | string): string };
+const exactDecimalFormat = (() => {
+  try {
+    return (new Intl.NumberFormat("en", { maximumFractionDigits: 2 }) as DecimalNumberFormat).format("999999999999999.99") === "999,999,999,999,999.99";
+  } catch {
+    return false;
+  }
+})();
 export function formatForDisplay(value: string, locale = "en"): string {
   const rounded = roundedNumber(value, 6);
   const [whole, fraction = ""] = rounded.split(".");
-  if (whole.replace("-", "").length > 15) return rounded;
+  const wholeDigits = whole.replace("-", "");
+  if (wholeDigits.length > 15) return rounded;
   const options = { maximumFractionDigits: Math.min(6, fraction.length) };
-  try { return new Intl.NumberFormat(locale, options).format(Number(rounded)); } catch {}
-  try { return new Intl.NumberFormat("en", options).format(Number(rounded)); } catch {}
+  const locales = locale === "en" ? ["en"] : [locale, "en"];
+  if (exactDecimalFormat) {
+    for (const tag of locales) {
+      try { return (new Intl.NumberFormat(tag, options) as DecimalNumberFormat).format(rounded); } catch {}
+    }
+    return rounded;
+  }
+  if (wholeDigits.length + fraction.length > 15) return rounded;
+  for (const tag of locales) {
+    try { return new Intl.NumberFormat(tag, options).format(Number(rounded)); } catch {}
+  }
   return rounded;
 }
 export interface Conversion { amount: string; from: string; to: string; result: string; inverse?: string }

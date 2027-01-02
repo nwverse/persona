@@ -98,21 +98,9 @@
 }
 
 .tasks-core-placeholder-bar {
-  display: flex;
   flex-wrap: nowrap;
-  align-items: center;
-  height: 56px;
   box-sizing: border-box;
-  padding: 0 20px;
-  border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
   background: transparent;
-  flex-shrink: 0;
-}
-
-@container (min-width: 36rem) {
-  .tasks-core-placeholder-bar {
-    padding-inline: 28px;
-  }
 }
 
 .tasks-split-splitter {
@@ -162,15 +150,7 @@
 }
 
 .tasks-core-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  height: 56px;
   box-sizing: border-box;
-  padding: 0 10px 0 12px;
-  border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
-  flex-shrink: 0;
   container-type: inline-size;
 }
 
@@ -194,7 +174,7 @@
 .tasks-view-switcher {
   display: inline-flex;
   align-items: center;
-  height: 30px;
+  min-height: 30px;
   padding: 2px;
   border-radius: var(--radius-control);
   box-shadow: var(--shadow-hairline);
@@ -211,7 +191,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 26px;
+  min-height: 26px;
   padding: 0 7px;
   border-radius: var(--radius-chip);
   font-size: var(--text-submeta);
@@ -490,24 +470,10 @@
   position: sticky;
   top: 0;
   z-index: 10;
-  display: flex;
   flex-wrap: nowrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  height: 56px;
   box-sizing: border-box;
-  padding: 0 20px;
-  border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
   background: color-mix(in srgb, var(--page) 92%, transparent);
   backdrop-filter: blur(8px);
-  flex-shrink: 0;
-}
-
-@container (min-width: 36rem) {
-  .tasks-core-detail-bar {
-    padding-inline: 28px;
-  }
 }
 
 .tasks-core-breadcrumb {
@@ -548,7 +514,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 30px;
+  min-height: 30px;
   padding: 0 10px;
   border-radius: var(--radius-control);
   border: 1px solid var(--line);
@@ -654,15 +620,16 @@
   min-width: 0;
 }
 
+/* A section's heading sits a step above the 13 px rows under it (the 14 px body size, semibold). */
 .tasks-core-section-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: var(--text-submeta);
+  font-size: var(--text-body);
   font-weight: 600;
-  letter-spacing: 0.02em;
-  color: var(--ink-3);
+  letter-spacing: var(--text-body--letter-spacing);
+  color: var(--ink-2);
 }
 
 .tasks-core-item-row {
@@ -754,7 +721,7 @@
 
 .tasks-core-card {
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: var(--radius-card);
   background: var(--surface);
   padding: 16px;
   min-width: 0;
@@ -800,8 +767,8 @@
   border-radius: var(--radius-control);
   background: transparent;
   color: var(--ink);
-  font-size: 1.375rem;
-  font-weight: 700;
+  font-size: var(--text-xl);
+  font-weight: 600;
   line-height: 1.35;
   padding: 2px 6px;
   margin: -2px -6px;
@@ -821,8 +788,8 @@
 
 .tasks-core-title-readonly {
   color: var(--ink);
-  font-size: 1.375rem;
-  font-weight: 700;
+  font-size: var(--text-xl);
+  font-weight: 600;
   line-height: 1.35;
 }
 
@@ -834,8 +801,8 @@
   border-radius: 0;
   background: transparent;
   color: var(--ink);
-  font-size: 1.375rem;
-  font-weight: 700;
+  font-size: var(--text-xl);
+  font-weight: 600;
   line-height: 1.35;
   padding: 2px 4px;
   margin: -2px -4px;
@@ -851,9 +818,9 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: var(--text-label);
+  font-size: var(--text-body);
   font-weight: 600;
-  letter-spacing: 0.01em;
+  letter-spacing: var(--text-body--letter-spacing);
   color: var(--ink-2);
   margin-bottom: 10px;
 }

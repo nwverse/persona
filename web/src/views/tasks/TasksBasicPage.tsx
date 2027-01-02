@@ -68,6 +68,8 @@ import { clearShownTaskAgents, useTaskPaneLayout } from "./tasks-session-layout"
 import { prefetchTaskDetail, taskRowHover, TaskRowHoverHost } from "./TaskRowHover";
 import { TasksViewSwitcher, type TasksViewMode } from "./TasksViewSwitcher";
 import { projectTasksBoardToolbar, TASKS_BOARD_FIND } from "./tasks-board-toolbar-placements";
+import { NAVIGATION_PIN_TO_SIDEBAR, projectPagePin } from "../page-pin-placements";
+import { PinPageButton } from "../PinPageButton";
 import "./tasks-core.css";
 
 export interface TasksBasicPageProps {
@@ -120,6 +122,10 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   const publicPlacements = usePublicUIPlacements();
   const boardPlacement = useMemo(
     () => projectTasksBoardToolbar(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
+  const pagePinPlacement = useMemo(
+    () => projectPagePin(publicPlacements, narrow ? "compact" : "regular"),
     [publicPlacements, narrow],
   );
   const isMultiManager = multiManager(roster);
@@ -721,7 +727,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
       data-rail-collapsed={isRailCollapsed ? "true" : "false"}
     >
       {!narrow && (
-        <header className="tasks-core-placeholder-bar" data-testid="tasks-placeholder-bar">
+        <header className="tasks-core-placeholder-bar flex h-14 shrink-0 items-center border-b border-line px-3 sm:px-4" data-testid="tasks-placeholder-bar">
           <TasksRailToggle
             collapsed={isRailCollapsed}
             onToggle={rail.toggle}
@@ -771,7 +777,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
         inert={isRailCollapsed || undefined}
         aria-label={t("tasks-core.title")}
       >
-        <header className="tasks-core-header">
+        <header className="tasks-core-header flex h-14 shrink-0 items-center justify-between gap-1.5 border-b border-line px-3 sm:px-4">
           <div className="flex min-w-0 items-center gap-1.5">
             {onToggleSidebar && (
               // keeps the sidebar reachable on narrow Tasks screens
@@ -784,6 +790,9 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
           <div className="flex shrink-0 items-center gap-1">
             {hasWorkspaceSlot && !kernelUnavailable && (
               <TasksViewSwitcher mode="basic" onChange={chooseViewMode} />
+            )}
+            {pagePinPlacement.showPin && (
+              <PinPageButton pageKey="tasks" size={26} iconSize={14} data-ui-placement={NAVIGATION_PIN_TO_SIDEBAR} />
             )}
             {/* refreshes the Core tasks list */}
             <IconButton icon="retry" size={26} iconSize={14} label={t("tasks-core.refresh")} onClick={refreshList} />

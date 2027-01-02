@@ -217,8 +217,20 @@ func SpillMode(cfg assistantwire.AdmissionSettings) string {
 	switch strings.ToLower(strings.TrimSpace(cfg.Spill)) {
 	case SpillOnRefusal:
 		return SpillOnRefusal
+	case SpillProactive:
+		return SpillProactive
 	default:
 		return SpillOff
+	}
+}
+
+// NewAdmissionView starts the read model with the stored settings and built-in defaults.
+func NewAdmissionView(cfg assistantwire.AdmissionSettings) assistantwire.AdmissionView {
+	return assistantwire.AdmissionView{
+		Revision: cfg.Revision,
+		Settings: cfg,
+		Defaults: DefaultAdmissionDefaults(),
+		Machines: []assistantwire.AdmissionMachineView{},
 	}
 }
 
@@ -354,9 +366,9 @@ func ValidateDynamic(cfg assistantwire.AdmissionSettings) error {
 		return fmt.Errorf("dynamic_slots must be one of off, shadow, on")
 	}
 	switch strings.ToLower(strings.TrimSpace(cfg.Spill)) {
-	case "", SpillOff, SpillOnRefusal:
+	case "", SpillOff, SpillOnRefusal, SpillProactive:
 	default:
-		return fmt.Errorf("spill must be off or on_refusal; proactive is not available yet")
+		return fmt.Errorf("spill must be off, on_refusal or proactive")
 	}
 	for remote, machines := range cfg.RepoPaths {
 		if strings.TrimSpace(remote) == "" {

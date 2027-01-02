@@ -1722,6 +1722,52 @@
       }
     },
     {
+      "name": "scheduled_monitor_wait",
+      "description": "A completed Antigravity turn left a scheduled Monitor. The session view carries the same background wait as a sleeping shell.",
+      "input": {
+        "sessions": [
+          {
+            "machine_id": "example",
+            "session_id": "timer",
+            "agent": "agy",
+            "title": "Check the daily report",
+            "status": "done",
+            "state": "working",
+            "background_working": true,
+            "background_waiting": true,
+            "background": [
+              {
+                "id": "timer-1",
+                "kind": "monitor",
+                "description": "Timer: 30m",
+                "started_at": "2026-11-10T07:50:00Z",
+                "expires_at": "2026-11-10T08:20:00Z"
+              }
+            ]
+          }
+        ],
+        "interactions": [],
+        "mutes": {
+          "sessions": [],
+          "spaces": [],
+          "allowed": []
+        },
+        "quiet": []
+      },
+      "expected": {
+        "views": [
+          {
+            "id": "example/timer",
+            "view": {
+              "phase": "working",
+              "reason": { "kind": "background", "waiting": true },
+              "rank": 32
+            }
+          }
+        ]
+      }
+    },
+    {
       "name": "finished_seen_and_offline",
       "description": "A finished session the owner has not seen is done, unseen; seen and finished a short while ago, done, just_finished; seen, idle, seen; no process, idle, not_running.",
       "input": {

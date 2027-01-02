@@ -334,7 +334,7 @@ struct MailDetailView: View {
     @State private var showOriginal = false
     @State private var translating = false
     @State private var translateError: String?
-    @AppStorage(TranslationPrefs.targetKey) private var target = TranslationPrefs.defaultTarget
+    @StoredValue(.translationTarget) private var target
 
     init(summary: MailSummary, accounts: [MailAccount], threadUIDs: [UInt32] = [], manager: String? = nil, embedded: Bool = false) {
         self.summary = summary
@@ -1286,7 +1286,7 @@ struct MailProviderMark: View {
             case "gmail": BrandMark(Theme.Brand.gmail, side: Theme.Size.wellXS)
             case "outlook": BrandMark(Theme.Brand.microsoft, side: Theme.Size.wellXS)
             case "feishu": BrandMark(Theme.Brand.lark, side: Theme.Size.wellXS)
-            default: Image(systemName: "envelope.circle.fill").resizable().scaledToFit().foregroundStyle(Theme.accent)
+            default: ThemedIcon("envelope.circle.fill", fitted: true).foregroundStyle(Theme.accent)
                 .scaledFrame(width: Theme.Size.wellXS, height: Theme.Size.wellXS)
             }
         }

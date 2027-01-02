@@ -3,6 +3,7 @@ package assistant
 import (
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/radar"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -62,7 +63,7 @@ const staleTodoSweepEvery = 5 * time.Minute
 // by bookkeeping such as workspace/origin/direction writes, so this first version may postpone a stale alert after a
 // non-progress edit. A dedicated real-progress ledger (last_real_progress_at) is the follow-up that can remove those
 // false negatives without a migration here.
-func staleTodoBaseline(t Todo) time.Time {
+func staleTodoBaseline(t todobook.Todo) time.Time {
 	at := t.CreatedAt
 	for _, candidate := range []*time.Time{t.ReopenedAt, t.RestoredAt} {
 		if candidate != nil && candidate.After(at) {
@@ -103,11 +104,11 @@ func staleTodoBaseline(t Todo) time.Time {
 
 // staleTodoUnplannedReason applies the deterministic exclusions that do not require extra stores. now distinguishes
 // a future/unclaimed reminder from one already pushed; open owner asks and queues are checked by the caller.
-func staleTodoUnplannedReason(t Todo, now time.Time) string {
-	if t.DoneAt != nil || t.Cancelled() || t.closedForGood() {
+func staleTodoUnplannedReason(t todobook.Todo, now time.Time) string {
+	if t.DoneAt != nil || t.Cancelled() || t.ClosedForGood() {
 		return radar.StaleSkipClosed
 	}
-	if isAskTodo(t.ID) || t.isConcern() {
+	if isAskTodo(t.ID) || t.IsConcern() {
 		if isAskTodo(t.ID) {
 			return radar.StaleSkipAsk
 		}
@@ -121,19 +122,19 @@ func staleTodoUnplannedReason(t Todo, now time.Time) string {
 		// an elapsed dated someday back when it is due; this scanner must not race that transition.
 		return radar.StaleSkipSomeday
 	}
-	if todoHasActiveAgent(t) {
+	if todobook.TodoHasActiveAgent(t) {
 		return radar.StaleSkipAgent
 	}
 	// Use the effective review state and the latest verdict, not execution_state. A stale projection can still say
 	// running after task_review raised needs_user; the review/waits ledgers are authoritative for this decision.
 	if v := t.Supervision; v != nil {
-		switch v.state(t) {
-		case reviewPending, reviewParked, reviewNeedsUser, reviewUserCheck, reviewTimedOut, reviewClosing:
+		switch v.StateOf(t) {
+		case todobook.ReviewPending, todobook.ReviewParked, todobook.ReviewNeedsUser, todobook.ReviewUserCheck, reviewTimedOut, reviewClosing:
 			// These states have an existing reviewer/owner/park/timeout path. reviewRework and ordinary "" mean the
 			// work should continue; with no Agent or next check they are exactly the stale case.
 			return radar.StaleSkipReview
 		}
-		if r := triageLatestReview(v); r != nil && r.Verdict == reviewNeedsUser && !ownerDecisionReturned(v) {
+		if r := triageLatestReview(v); r != nil && r.Verdict == todobook.ReviewNeedsUser && !ownerDecisionReturned(v) {
 			return radar.StaleSkipReview
 		}
 		if v.Waits != nil {
@@ -151,7 +152,7 @@ func staleTodoUnplannedReason(t Todo, now time.Time) string {
 		// escalation; this avoids duplicate supervision for the same dependency transition.
 		return radar.StaleSkipPrerequisite
 	}
-	if t.planPending {
+	if t.PlanPending {
 		return radar.StaleSkipReview // a live plan-approval card is a concrete next action
 	}
 	if t.StartError != "" {
@@ -177,7 +178,7 @@ func staleTodoUnplannedReason(t Todo, now time.Time) string {
 
 // staleTodoCandidate is the pure age decision after all I/O-backed exclusions (open decisions/cards, dependencies,
 // queues) have been checked.
-func staleTodoCandidate(t Todo, now time.Time, threshold time.Duration, early ...time.Duration) (key string, minutes int, ok bool) {
+func staleTodoCandidate(t todobook.Todo, now time.Time, threshold time.Duration, early ...time.Duration) (key string, minutes int, ok bool) {
 	earlyThreshold := radar.DefaultUnstartedAfter
 	if len(early) > 0 {
 		earlyThreshold = early[0]
@@ -205,7 +206,7 @@ func staleTodoCandidate(t Todo, now time.Time, threshold time.Duration, early ..
 
 // staleTodoOlderThan keeps the briefing's generic-threshold semantics: passing the same value as both bars prevents
 // the early no-due rule from lowering it.
-func staleTodoOlderThan(t Todo, now time.Time, threshold time.Duration) bool {
+func staleTodoOlderThan(t todobook.Todo, now time.Time, threshold time.Duration) bool {
 	_, _, ok := staleTodoCandidate(t, now, threshold, threshold)
 	return ok
 }

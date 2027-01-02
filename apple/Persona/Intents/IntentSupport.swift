@@ -1,5 +1,7 @@
 import AppIntents
 import Foundation
+import PersonaClientInfo
+import PersonaWire
 
 // Siri / Shortcuts entry points. Every intent talks to the hubs directly (HubStore + APIClient), so the app does not
 // have to be in the foreground; only OpenSessionIntent runs inside the app and moves its navigation. With several
@@ -119,6 +121,7 @@ nonisolated enum IntentFailure: LocalizedError {
     static func sentence(for error: Error, host: String? = nil) -> String {
         if let failure = error as? IntentFailure { return failure.sentence }
         if let senderMessage = OutboundSenderError.localizedMessage(for: error) { return senderMessage }
+        if BotBlocked.refused(error) { return BotBlocked.words } // a 403 that is no matter of the pairing's
         if let api = error as? APIError {
             switch api.status {
             case 401, 403: return String(localized: "The pairing has expired. Open Persona to pair again.")
@@ -148,7 +151,7 @@ nonisolated enum IntentSupport {
         let out = registry.groups.compactMap { g in registry.primary(g).map {
             var client = APIClient(config: $0.config, group: g)
             client.clientMetadata = RequestClientMetadata(surface: .intent)
-            TaskRouteCapabilities.apply(TaskRouteCapabilities.remembered(g), to: &client)
+            TaskRouteCapabilities.applyRemembered(TaskRouteCapabilities.remembered(g), to: &client)
             return client
         } }
         guard !out.isEmpty else { throw IntentFailure.notPaired }

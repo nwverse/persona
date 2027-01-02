@@ -2,14 +2,13 @@ package ledger
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
-
-func neverQuiet(*item) bool { return false }
 
 func waitingConversation() *item {
 	it := &item{ID: "a", Source: "chat", Title: "Example", Last: "1", Tier: record.TierAction,
@@ -20,7 +19,7 @@ func waitingConversation() *item {
 
 func nextDelivery(t *testing.T, b *Book, it *item) *Delivery {
 	t.Helper()
-	d, err := b.NextDelivery(t.Context(), it, assistantwire.InboxAgentConfig{Enabled: true}, nil, neverQuiet, func() {}, time.Now())
+	d, err := b.NextDelivery(t.Context(), b.ref(it), assistantwire.InboxAgentConfig{Enabled: true}, nil, nil, func() {}, time.Now())
 	if err != nil || d == nil {
 		t.Fatalf("nothing to deliver: %v, %v", d, err)
 	}
@@ -40,9 +39,9 @@ func TestDeliveryKeepsWhatCameMeanwhile(t *testing.T) {
 			if !d.Begin(t.Context(), 0, false) {
 				t.Fatal("the delivery did not begin")
 			}
-			b.Hold()
+			b.mu.Lock()
 			it.Tell(record.InstructedNote("second"), true, time.Now())
-			b.Release()
+			b.mu.Unlock()
 			if d.End(t.Context(), tc.end, time.Now()) {
 				t.Fatal("asked for another conversation")
 			}
@@ -68,9 +67,9 @@ func TestDeliveryDoesNotBeginOnceTheItemMoved(t *testing.T) {
 			it := waitingConversation()
 			b, _, _ := loaded(t, it)
 			d := nextDelivery(t, b, it)
-			b.Hold()
+			b.mu.Lock()
 			move(it)
-			b.Release()
+			b.mu.Unlock()
 			if d.Begin(t.Context(), 0, false) || it.Agent.ProcessingTurn != "" || len(it.Agent.Pending) != 1 {
 				t.Fatalf("began, or lost the note: turn %q, pending %v", it.Agent.ProcessingTurn, it.Agent.Pending)
 			}
@@ -100,5 +99,35 @@ func TestAutoStartNeedsItsSave(t *testing.T) {
 	}
 	if _, _, ok := b.BeginAutoStart(t.Context(), planned[0], cfg, ReplyRules{}, now, time.UTC); ok {
 		t.Fatal("started twice")
+	}
+}
+
+// NextDelivery distinguishes a removed item (ErrNoItem and the gone callback) from a same-id replacement (nil result,
+// no gone callback); it must not deliver into the replacement.
+func TestNextDeliveryDistinguishesGoneAndReplacement(t *testing.T) {
+	for name, gone := range map[string]bool{"removed": true, "replaced": false} {
+		t.Run(name, func(t *testing.T) {
+			it := waitingConversation()
+			b, _, _ := loaded(t, it)
+			called := false
+			onGone := func() { called = true }
+			if gone {
+				b.change(func() { delete(b.items, "a") })
+			} else {
+				replacement := *it
+				replacement.Title = "two"
+				b.change(func() { b.items["a"] = &replacement })
+			}
+			d, err := b.NextDelivery(t.Context(), b.ref(it), assistantwire.InboxAgentConfig{Enabled: true}, nil, nil, onGone, time.Now())
+			if gone {
+				if !errors.Is(err, ErrNoItem) || d != nil || !called {
+					t.Fatalf("removed: d=%v err=%v gone=%v", d, err, called)
+				}
+				return
+			}
+			if err != nil || d != nil || called {
+				t.Fatalf("replaced: d=%v err=%v gone=%v, want nil/nil/no gone", d, err, called)
+			}
+		})
 	}
 }

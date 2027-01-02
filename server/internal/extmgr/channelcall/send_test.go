@@ -74,15 +74,33 @@ func TestSendAgain(t *testing.T) {
 	}
 }
 
-// A channel gets only what it says it takes (#11986 for pictures).
+// A channel gets only what it says it takes (#11986 for pictures, #14462 for files).
 func TestSendGivesWhatTheChannelTakes(t *testing.T) {
-	p := channel.SendParams{Ref: "r", Text: "look", Images: []channel.Blob{{MIME: "image/png"}}, Ask: ask}
-	for _, caps := range []channel.Capabilities{{Asks: channel.AsksText}, {Asks: channel.AsksText, ImagesOut: true}, {Asks: channel.AsksButtons}, buttons} {
+	p := channel.SendParams{
+		Ref:    "r",
+		Text:   "look",
+		Images: []channel.Blob{{MIME: "image/png"}},
+		Files:  []channel.Blob{{Name: "track.mp3", MIME: "audio/mpeg", Data: []byte("ID3")}},
+		Ask:    ask,
+	}
+	all := buttons
+	all.FilesOut = true
+	for _, caps := range []channel.Capabilities{
+		{Asks: channel.AsksText},
+		{Asks: channel.AsksText, ImagesOut: true},
+		{Asks: channel.AsksText, FilesOut: true},
+		{Asks: channel.AsksButtons},
+		buttons,
+		all,
+	} {
 		f := &failing{}
 		if _, err := Send(t.Context(), f.call, caps, p); err != nil {
 			t.Fatal(err)
 		}
-		if got := f.got[0].(channel.SendParams); (len(got.Images) == 1) != caps.ImagesOut || (got.Ask != nil) != (caps.Asks == channel.AsksButtons) || got.Text != "look" {
+		if got := f.got[0].(channel.SendParams); (len(got.Images) == 1) != caps.ImagesOut ||
+			(len(got.Files) == 1) != caps.FilesOut ||
+			(got.Ask != nil) != (caps.Asks == channel.AsksButtons) ||
+			got.Text != "look" {
 			t.Errorf("%+v got %+v", caps, got)
 		}
 	}
@@ -129,5 +147,45 @@ func TestFailure(t *testing.T) {
 	}
 	if Failure(nil) != nil {
 		t.Error("no failure became one")
+	}
+}
+
+func TestPendingAnswerAndSettlement(t *testing.T) {
+	var calls []string
+	program := func(_ context.Context, method string, params, result any) error {
+		calls = append(calls, method)
+		switch method {
+		case channel.MSend:
+			if !params.(channel.SendParams).WorkPending {
+				t.Fatal("lost pending work")
+			}
+			result.(*channel.SendResult).WorkReceipt = "issued"
+		case channel.MEdit:
+			raw, _ := json.Marshal(params)
+			if string(raw) != `{"work_receipt":"issued"}` {
+				t.Fatalf("unexpected settlement data: %s", raw)
+			}
+		}
+		return nil
+	}
+	out, err := Send(t.Context(), program, channel.Capabilities{}, channel.SendParams{Kind: channel.OutAnswer, WorkPending: true, Text: "Started"})
+	if err != nil || out.WorkReceipt != "issued" {
+		t.Fatalf("send: %+v, %v", out, err)
+	}
+	if err := Edit(t.Context(), program, channel.Capabilities{}, json.RawMessage(`{"channel":"example","work_receipt":"issued"}`)); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{
+		`{"work_receipt":""}`, `{"work_receipt":null}`, `{"work_receipt":42}`,
+		`{"work_receipt":"issued","text":""}`, `{"work_receipt":"issued","message_id":null}`,
+		`{"work_receipt":"issued","reply_to":"other"}`, `{"work_receipt":"issued","contribution":"other"}`,
+		`{"work_receipt":"issued","message_id":"m","text":"edit"}`,
+	} {
+		if err := Edit(t.Context(), program, channel.Capabilities{}, json.RawMessage(raw)); err == nil {
+			t.Errorf("accepted mixed or invalid receipt: %s", raw)
+		}
+	}
+	if !slices.Equal(calls, []string{channel.MSend, channel.MEdit}) {
+		t.Fatalf("receipt validation: %v, calls %v", err, calls)
 	}
 }

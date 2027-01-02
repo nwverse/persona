@@ -6,9 +6,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // Node shim for the CLASSIC Herdr cluster, driven by node/agentexec/termhost/herdr/classic.
@@ -22,14 +25,6 @@ type herdrHost struct {
 	classic.Host
 	c *herdr.Client
 }
-
-// herdrSessions / herdrSession / herdrRoute are the moved named-session
-// tracker, its session and a resolved route.
-type (
-	herdrSessions = classic.Sessions
-	herdrSession  = classic.Session
-	herdrRoute    = classic.Route
-)
 
 var (
 	_ host.Host         = (*herdrHost)(nil)
@@ -83,7 +78,7 @@ func newTestHerdrHost(c *herdr.Client, lister hostproc.Lister) *herdrHost {
 
 // newTestHerdrHostNamed builds a classic host with an explicit named-session
 // tracker (white-box tests construct the tracker directly).
-func newTestHerdrHostNamed(c *herdr.Client, named *herdrSessions) *herdrHost {
+func newTestHerdrHostNamed(c *herdr.Client, named *classic.Sessions) *herdrHost {
 	return wrapHerdrHost(classic.NewHost(c, named, classicOptions()...))
 }
 
@@ -93,53 +88,6 @@ const (
 	herdrSessionEnv = nodeclient.HerdrSessionEnv
 	herdrSocketEnv  = nodeclient.HerdrSocketEnv
 )
-
-// herdrAgentEnv tells herdr which agent a pane runs.
-const herdrAgentEnv = classic.HerdrAgentEnv
-
-// errNoSuchSession is the sentinel for an id naming a session this node does
-// not drive.
-var errNoSuchSession = classic.ErrNoSuchSession
-
-// --- node-side free-function wrappers over the moved classic builders -------
-
-func herdrAgentName(kind string) string { return classic.HerdrAgentName(kind) }
-
-func herdrAgentFor(launch host.Launcher, kind string) string {
-	return classic.HerdrAgentFor(launch, kind)
-}
-
-func typedHerdrAgent(launch host.Launcher, kind string, shells ...string) string {
-	return classic.TypedHerdrAgent(launch, kind, shells...)
-}
-
-func withHerdrAgent(agent, cmd string) string { return classic.WithHerdrAgent(agent, cmd) }
-
-func takesAssign(shells ...string) bool { return classic.TakesAssign(shells...) }
-
-func sessionLabel(session, label string) string { return classic.SessionLabel(session, label) }
-
-const sessionLabelSep = classic.SessionLabelSep
-
-func fromHerdrAgent(session string, a herdr.Agent) host.Agent {
-	return classic.FromHerdrAgent(session, a)
-}
-
-func fromHerdrAgents(session string, agents []herdr.Agent) []host.Agent {
-	return classic.FromHerdrAgents(session, agents)
-}
-
-func fromHerdrCreated(session string, c *herdr.Created) *host.Created {
-	return classic.FromHerdrCreated(session, c)
-}
-
-func herdrProcessName(p herdr.Process) string { return classic.HerdrProcessName(p) }
-
-func herdrPaneError(err error) error { return classic.HerdrPaneError(err) }
-
-func layoutOf(ctx context.Context, c *herdr.Client, session string) (*host.Layout, error) {
-	return classic.LayoutOf(ctx, c, session)
-}
 
 // ownPane is a pane a hook, a CLI or a runtime sent — written as the default
 // server sees it — as this node's herdr host writes it.
@@ -174,4 +122,38 @@ func (n *Node) herdrPaneIn(pane, session string) string {
 		own = h.OwnSession()
 	}
 	return herdr.PaneOf(pane, session, own)
+}
+
+// herdr host wiring for the extracted execution-domain cores in
+// node/agentexec/termhost/herdr. The Herdr package must not import internal/node, so
+// the node supplies its PATH/shell/quoting resolvers through package hooks and
+// the small launcher Deps port. This file is the single adapter seam.
+
+func init() {
+	termherdr.Find = herdrBinary
+	// Extra PATH tool directories (hub extra_path + version-manager shims).
+	termherdr.ToolDirsFn = func(home string) []string { return workspace.NodePath.ToolDirs(home) }
+	// Quote a program for the clean login shell (osproc.ShellQuote).
+	termherdr.ShellQuoteFn = shellQuote
+	// Windows PowerShell 7 verification before writing a restore script.
+	termherdr.PowerShellStartShell = interactiveShell
+}
+
+// herdrBinaryDeps adapts the node's login-shell/path resolution to the binary
+// resolver port. It needs no Node state: the helpers are package functions.
+type herdrBinaryDeps struct{}
+
+func (herdrBinaryDeps) LoginShellCommand(ctx context.Context, script string) osproc.OneShot {
+	return oneShot(loginShell(ctx, script))
+}
+
+func (herdrBinaryDeps) LocalCommandPath(command string) string {
+	return localCommandPath(command)
+}
+
+var _ termherdr.BinaryDeps = herdrBinaryDeps{}
+
+// herdrBinary resolves the herdr command: PATH hit, else the login shell's.
+func herdrBinary(ctx context.Context, bin string) string {
+	return termherdr.Binary(ctx, bin, herdrBinaryDeps{})
 }

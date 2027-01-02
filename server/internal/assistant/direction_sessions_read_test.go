@@ -14,6 +14,8 @@ import (
 	"time"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -75,7 +77,7 @@ func TestDirectionReadPlacementOriginOnOwnAndNoFolder(t *testing.T) {
 	directionFilingSetSessions(e, proto.Session{MachineID: "server", SessionID: "chat-same-folder", Cwd: "/code/weather",
 		Assistant: true, Status: proto.StatusIdle, Title: "Same folder only"})
 
-	e.s.originSet(context.Background(), "server", "chat-opened", OriginSpawned, "conv_lead_a", "")
+	e.s.originSet(context.Background(), "server", "chat-opened", conversationhistory.OriginSpawned, "conv_lead_a", "")
 	before := directionMustRead(t, e.s, "", "conv_lead_a")
 	opened := directionFindSession(t, before.Sessions, "chat-opened")
 	if opened.Source == "" || opened.At == nil {
@@ -113,14 +115,12 @@ func TestDirectionReadSupervisedTaskPrecedesManualFiling(t *testing.T) {
 	e.f.setSessions("box", proto.Session{MachineID: "box", SessionID: "agent-joins-task", Agent: "claude",
 		Status: proto.StatusWorking, State: proto.StateWorking, Title: "Task agent"})
 	directionFilingMustPut(t, e.s, "box", "agent-joins-task", "conv_lead_b")
-	taskID := e.task("Task takes precedence", func(todo *Todo) {
+	taskID := e.task("Task takes precedence", func(todo *todobook.Todo) {
 		todo.DirectionID = "conv_lead_a"
-		todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
-		todo.Agents = []TodoAgent{{MachineID: "box", SessionID: "agent-joins-task"}}
+		todo.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
+		todo.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "agent-joins-task"}}
 	})
-	e.s.todos.mu.Lock()
-	e.s.todos.activeBySession[[2]string{"box", "agent-joins-task"}] = taskID
-	e.s.todos.mu.Unlock()
+	bookSetActiveKeyForTest(e.s, [2]string{"box", "agent-joins-task"}, taskID)
 
 	if got := directionMustRead(t, e.s, "", "conv_lead_b"); slices.Contains(directionSessionIDs(got.Sessions), "agent-joins-task") {
 		t.Fatalf("manual filing overrode the supervised open task: %+v", got.Sessions)
@@ -147,7 +147,7 @@ func TestDirectionReadPresenceAndFilingTimeTitle(t *testing.T) {
 	directionFilingMustPut(t, e.s, "server", "chat-a", "conv_lead_a")
 	directionFilingMustPut(t, e.s, "gone", "agent-offline", "conv_lead_a")
 	directionFilingMustPut(t, e.s, "box", "agent-not-listed", "conv_lead_a")
-	e.s.originSet(context.Background(), "server", "chat-opened", OriginSpawned, "conv_lead_a", "")
+	e.s.originSet(context.Background(), "server", "chat-opened", conversationhistory.OriginSpawned, "conv_lead_a", "")
 
 	// A later list title does not rewrite the title remembered by the filing. A quiet session remains in this read.
 	e.f.mu.Lock()
@@ -188,10 +188,8 @@ func TestDirectionReadEndedTaskKeepsOpenOwnership(t *testing.T) {
 		t.Fatalf("open task not under A: %+v", got)
 	}
 	now := time.Now().UTC()
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[taskID].DoneAt = &now
-	e.s.todos.todos[taskID].UpdatedAt = now
-	e.s.todos.mu.Unlock()
+	bookEditRow(e.s, taskID, func(t *todobook.Todo) { t.DoneAt = &now })
+	bookEditRow(e.s, taskID, func(t *todobook.Todo) { t.UpdatedAt = now })
 
 	got := directionMustRead(t, e.s, "", "conv_lead_a")
 	if len(got.EndedTasks) != 1 || got.EndedTasks[0].ID != taskID || got.EndedTasks[0].State != "done" {
@@ -206,18 +204,18 @@ func TestDirectionReadTodosV2SharesBoardAttribution(t *testing.T) {
 	e := directionFilingEnv(t, nil)
 	at := time.Now().UTC()
 	// These rows predate persisted direction ownership, so their blank direction still uses the inference rules.
-	parent := e.task("Task from a historical direction", func(todo *Todo) {
-		todo.Origin, todo.directionStored = "conv_lead_a", false
+	parent := e.task("Task from a historical direction", func(todo *todobook.Todo) {
+		todo.Origin, todo.DirectionStored = "conv_lead_a", false
 	})
-	closedChild := e.task("Closed step keeps its inherited direction", func(todo *Todo) {
-		todo.PartOf, todo.DoneAt, todo.directionStored = parent, &at, false
+	closedChild := e.task("Closed step keeps its inherited direction", func(todo *todobook.Todo) {
+		todo.PartOf, todo.DoneAt, todo.DirectionStored = parent, &at, false
 	})
-	explicit := e.task("Explicit attribution wins in history", func(todo *Todo) {
-		todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
+	explicit := e.task("Explicit attribution wins in history", func(todo *todobook.Todo) {
+		todo.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
 		todo.DirectionID, todo.DoneAt = "conv_lead_b", &at
 	})
-	openChild := e.task("Open step of a historical direction", func(todo *Todo) {
-		todo.PartOf, todo.directionStored = parent, false
+	openChild := e.task("Open step of a historical direction", func(todo *todobook.Todo) {
+		todo.PartOf, todo.DirectionStored = parent, false
 	})
 	if code, _ := doRoute(t, e.s, http.MethodPost, "/api/v1/assistant/directions/conv_lead_a/end", "", roleFull); code != http.StatusOK {
 		t.Fatalf("end direction: %d", code)
@@ -266,9 +264,9 @@ func TestDirectionReadTodosV2SharesBoardAttribution(t *testing.T) {
 func TestDirectionReadEndedTaskUsesStoredCancellation(t *testing.T) {
 	e := directionFilingEnv(t, nil)
 	now := time.Now().UTC()
-	taskID := e.task("Cancelled in review", func(todo *Todo) {
+	taskID := e.task("Cancelled in review", func(todo *todobook.Todo) {
 		todo.DirectionID = "conv_lead_a"
-		todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
+		todo.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
 		todo.DoneAt = &now
 		todo.DoneBy = "cancelled"
 	})
@@ -284,23 +282,23 @@ func TestDirectionReadEndedTaskPagingAndTitleFilter(t *testing.T) {
 	var ids []string
 	for i := range 22 {
 		at := base.Add(time.Duration(i) * time.Minute)
-		id := e.task(fmt.Sprintf("Release %02d", i), func(todo *Todo) {
+		id := e.task(fmt.Sprintf("Release %02d", i), func(todo *todobook.Todo) {
 			todo.DirectionID = "conv_lead_a"
-			todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
+			todo.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
 			todo.CreatedAt, todo.UpdatedAt = at, at
 			if i%2 == 0 {
 				todo.DoneAt = &at
 			} else {
 				todo.DoneAt, todo.CancelledAt = &at, &at
-				todo.Supervision.State = reviewCancelled
+				todo.Supervision.State = todobook.ReviewCancelled
 			}
 		})
 		ids = append(ids, id)
 	}
 	at := base.Add(23 * time.Minute)
-	e.task("Unrelated title", func(todo *Todo) {
+	e.task("Unrelated title", func(todo *todobook.Todo) {
 		todo.DirectionID = "conv_lead_a"
-		todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
+		todo.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
 		todo.CreatedAt, todo.UpdatedAt, todo.DoneAt = at, at, &at
 	})
 

@@ -54,24 +54,13 @@ import {
 } from '../core/OutboundSenders';
 import type { FeedPathOptions, PagedFeedSnapshot, TailPageLane, TailReadState } from '../core/FeedTailProtocol';
 import {
-  advanceTailReadState,
-  buildConversationFeedPath,
-  buildNextFeedSyncPath,
-  ConversationCausality,
-  ConversationFeedWindow,
-  FeedPageOrder,
-  conversationFeedWindow,
-  forgetConversationFeed,
-  latestFeedInstant,
-  mergeFeedRows,
-  createInitialTailReadState,
-  DEFAULT_FEED_TAIL_LIMIT,
-  hydrateFeedItemsWithPlans,
-  MAIN_FEED_TAIL_LIMIT,
-  parsePagedFeedSnapshot,
-  resolveFeedItemPlan,
-  shouldPrunePendingPlans,
-  supportsFeedTail
+  advanceTailReadState, buildConversationFeedPath, buildNextFeedSyncPath, collectTimelineEntryItemIds,
+  conflictsWithHeldTodoDependentTimelineEntry, ConversationCausality, ConversationFeedWindow, FeedPageOrder,
+  conversationFeedWindow, forgetConversationFeed, invalidateTodoDependentFeedTimelineEntries, latestFeedInstant,
+  mergeFeedRows, mergeFeedTimelineEntries, pruneFeedTimelineEntries, pruneUncoveredTodoTimelineIds,
+  createInitialTailReadState, DEFAULT_FEED_TAIL_LIMIT, hydrateFeedItemsWithPlans, MAIN_FEED_TAIL_LIMIT,
+  parsePagedFeedSnapshot, resolveFeedItemPlan, shouldPrunePendingPlans, supportsFeedTail,
+  supportsFeedTimelineMetaForManager, tombstoneUncoveredTodoDependentFeedTimelineEntries
 } from '../core/FeedTailProtocol';
 
 export type { FeedPathOptions, PagedFeedSnapshot, TailPageLane, TailReadState };
@@ -211,6 +200,13 @@ function briefOwned(row: Record<string,Object>, group: string, manager: string):
   return (!Wire.has(row,'group') || row['group']===group) && (!Wire.has(row,'manager') || row['manager']===manager);
 }
 
+function responseHeaderValue(headers: Record<string, string> | undefined, name: string): string {
+  if (!headers) return '';
+  const wanted = name.toLowerCase();
+  const key = Object.keys(headers).find((candidate: string): boolean => candidate.toLowerCase() === wanted);
+  return key ? headers[key] || '' : '';
+}
+
 /** Editable values kept separately from the server's immutable plan until the owner presses Start. */
 @ObservedV2
 export class PlanEditTask {
@@ -269,6 +265,7 @@ export class AssistantFeedModel {
   @Trace conversationId: string = '';
   @Trace owner: string = '';
   @Trace items: Record<string, Object>[] = [];
+  @Trace timelineEntries: Record<string, Object>[] = [];
   @Trace plans: Record<string, Object> = {};
   @Trace freshPlanIds: string[] = [];
   @Trace loadingPlanIds: string[] = [];
@@ -391,9 +388,7 @@ export class AssistantFeedModel {
   private eventRefreshDueAt: number = 0;
   private refreshAfterFlight?: Promise<void>;
   private headRecoveryAttempts: number = 0;
-  private lastEventRefreshAt: number = 0;
-  private lastTodosReadAt: number = 0;
-  private todosDirty: boolean = false;
+  private lastEventRefreshAt: number = 0; private lastTodosReadAt: number = 0; private todosDirty: boolean = false; private todoTimelineEpoch: number = 0; private todoReprojectPending: boolean = false; private todoUncoveredIds: Set<string> = new Set();
 
   private current(run: number): boolean {
     const client = this.client;
@@ -427,7 +422,7 @@ export class AssistantFeedModel {
     this.loading = false; this.loadingMore = false; this.error = ''; this.todoError = ''; this.todosReady = false; this.itemLookupStatus = '';
     this.planController.reset(); this.lastPlanPage = 0;
     this.tailState = createInitialTailReadState(false); this.tailPendingPlanIds = []; this.tailHasPendingPlanIds = false;
-    this.items = []; this.plans = {}; this.freshPlanIds = []; this.loadingPlanIds = []; this.planActionErrors = {}; this.planActionMessages = {}; this.planActionTodoIds = {}; this.taskCards = []; this.todos = []; this.directoryTodos = [];
+    this.items = []; this.timelineEntries = []; this.plans = {}; this.freshPlanIds = []; this.loadingPlanIds = []; this.planActionErrors = {}; this.planActionMessages = {}; this.planActionTodoIds = {}; this.taskCards = []; this.todos = []; this.directoryTodos = [];
     this.planPermissionPreviews = {}; this.planPermissionLoading = {}; this.planPermissionErrors = {}; this.planPermissionChanged = {}; this.planPermissionOverrides = {}; this.planOwnerConfirmed = {};
     this.views = {}; this.viewActions = {}; this.viewBlocks = []; this.surfaceStore.clear(); this.surfaceRevision++; this.nextCursor = ''; this.hasLoaded = false; this.feedUnavailable = false;
     this.serverTraySnapshot = undefined; this.serverTrayRevision++;
@@ -573,7 +568,7 @@ export class AssistantFeedModel {
     this.machineId = ''; this.owner = ''; this.conversationId = ''; this.pageRead = 0;
     this.clearEventRefreshTimer();
     this.headRecoveryAttempts = 0;
-    this.lastEventRefreshAt = 0; this.lastTodosReadAt = 0; this.todosDirty = false;
+    this.lastEventRefreshAt = 0; this.lastTodosReadAt = 0; this.todosDirty = false; this.todoTimelineEpoch = 0; this.todoReprojectPending = false; this.todoUncoveredIds = new Set();
     this.setRouteAdmission(undefined);
     this.generation++;
     this.client = undefined; this.repository = undefined; this.refreshPromise = undefined; this.refreshRun = -1;
@@ -635,6 +630,13 @@ export class AssistantFeedModel {
     const frame = Wire.parse(raw);
     if (Wire.has(frame,'manager') && Wire.text(frame,'manager')!==this.owner) return;
     const type=Wire.text(frame,'type');
+    if (type==='todo' || type==='todos' || type==='task' || type==='tasks') {
+      this.todoTimelineEpoch++;
+      const inv = invalidateTodoDependentFeedTimelineEntries(this.timelineEntries);
+      if (inv.changed) this.timelineEntries = inv.entries;
+      if (inv.hasTodoDependent) { this.todoReprojectPending = true; this.feedWindow.requestHead(); this.scheduleEventRefresh(run, true); }
+      return;
+    }
     if (type==='task_plan') {
       this.repository?.invalidateInFlightGets?.('/api/v1/todos');
       this.repository?.invalidateInFlightGets?.('/api/v1/tasks');
@@ -686,6 +688,13 @@ export class AssistantFeedModel {
       }
       this.pageOrder.pushed(Wire.text(item, 'id'), this.pageRead);
       this.mergeItems([item]);
+      const pushedMeta = Wire.rows(frame, 'timeline_entries');
+      if (pushedMeta.length) {
+        const fence = this.todoReprojectPending || this.todoUncoveredIds.size > 0 || this.feedWindow.needsHead ||
+          conflictsWithHeldTodoDependentTimelineEntry(this.timelineEntries, pushedMeta);
+        this.timelineEntries = mergeFeedTimelineEntries(this.timelineEntries, pushedMeta, this.items, fence);
+        if (fence && invalidateTodoDependentFeedTimelineEntries(pushedMeta).hasTodoDependent) { this.todoReprojectPending = true; this.feedWindow.requestHead(); }
+      }
       const view = Wire.object(Wire.object(item, 'body'), 'view'), id = Wire.text(view, 'id');
       if (id && Wire.text(item, 'ref') === id) this.mergeViews(Wire.payload([id], [view]));
       const itemKind = Wire.text(item, 'kind').toLowerCase();
@@ -717,7 +726,12 @@ export class AssistantFeedModel {
   }
 
   private feedPath(cursor: string = '', since: string = '', options?: FeedPathOptions): string {
-    return conversationFeedPath(this.conversationId, this.owner, cursor, since, options);
+    const c = this.client;
+    const withMeta: FeedPathOptions | undefined = c && supportsFeedTimelineMetaForManager(this.owner || c.profile.manager || '', c.managers, c.rosterDefaultId, c.features)
+      ? { tail: options?.tail, olderCursor: options?.olderCursor, pendingCursor: options?.pendingCursor,
+        beforeClear: options?.beforeClear, plansRef: options?.plansRef, timelineMeta: true }
+      : options;
+    return conversationFeedPath(this.conversationId, this.owner, cursor, since, withMeta);
   }
 
   private briefOwner(section: string, id: string): BriefRowOwner | undefined {
@@ -825,6 +839,10 @@ export class AssistantFeedModel {
 
   private mergeItems(incoming: Record<string, Object>[]): void {
     this.items = mergeFeedRows(this.items, incoming, this.timeline);
+    if (this.timelineEntries.length) this.timelineEntries = pruneFeedTimelineEntries(this.timelineEntries, this.items);
+    if (this.todoUncoveredIds.size) this.todoUncoveredIds = pruneUncoveredTodoTimelineIds(this.todoUncoveredIds, this.items);
+    // Receipts can arrive after the directory; enrich recovery rows when they do.
+    void this.todoController.ensureRecoveryDetails();
   }
 
   private isMainConversation(): boolean {
@@ -850,14 +868,8 @@ export class AssistantFeedModel {
     this.taskCards = mergeFeedRows(this.taskCards, scoped);
   }
 
-  private mergePage(
-    result: Record<string, Object>,
-    sequence: number,
-    complete: boolean,
-    lane: TailPageLane,
-    snapshot: PagedFeedSnapshot,
-    scoped: Record<string, Object>[]
-  ): void {
+  private mergePage(result: Record<string, Object>, sequence: number, complete: boolean, lane: TailPageLane,
+    snapshot: PagedFeedSnapshot, scoped: Record<string, Object>[], todoEpochAtStart: number = this.todoTimelineEpoch): void {
     const nextTailState = advanceTailReadState(this.tailState, snapshot, lane);
     this.tailState = nextTailState;
     if (lane === 'initial') {
@@ -891,6 +903,17 @@ export class AssistantFeedModel {
         useMergedPendingIds ? this.tailPendingPlanIds : undefined
       );
     }
+    if (snapshot.timelineEntries.length) {
+      const stale = todoEpochAtStart !== this.todoTimelineEpoch;
+      this.timelineEntries = mergeFeedTimelineEntries(this.timelineEntries, snapshot.timelineEntries, this.items, stale);
+      if (stale && invalidateTodoDependentFeedTimelineEntries(snapshot.timelineEntries).hasTodoDependent) {
+        this.todoReprojectPending = true; this.feedWindow.requestHead(); this.scheduleEventRefresh(this.generation, true);
+      } else if (!stale && this.todoUncoveredIds.size) {
+        const refreshed = new Set<string>();
+        collectTimelineEntryItemIds(snapshot.timelineEntries, refreshed);
+        this.todoUncoveredIds = pruneUncoveredTodoTimelineIds(this.todoUncoveredIds, this.items, refreshed);
+      }
+    }
     if (Wire.has(result, 'task_cards') && Array.isArray(result['task_cards'])) this.mergeTaskCards(Wire.rows(result, 'task_cards'));
     if (Wire.has(result, 'tray')) this.acceptServerTray(result['tray'] as Object | undefined);
     this.mergeViews(Wire.object(result, 'views'));
@@ -913,7 +936,7 @@ export class AssistantFeedModel {
     publish?: () => boolean
   ): Promise<Record<string, Object> | undefined> {
     if (!this.current(run) || !this.repository) return undefined;
-    const path = this.feedPath(cursor, since, options), sequence = ++this.pageRead;
+    const path = this.feedPath(cursor, since, options), sequence = ++this.pageRead, todoEpochAtStart = this.todoTimelineEpoch;
     const headIntent = lane === 'initial' ? this.feedWindow.intent : undefined, rewriteEpoch = this.feedWindow.rewriteEpoch;
     const result = await this.repository.call(path, 'GET', {}, '', undefined, false, undefined, false, undefined, { 'X-Persona-Features': ASSISTANT_FEED_FULL_FEATURE });
     if (!this.current(run)) return undefined;
@@ -931,7 +954,7 @@ export class AssistantFeedModel {
       }
       const active = this.pageOrder.select(scoped, sequence, (id: string): Record<string, Object> | undefined => this.itemById(id), this.feedWindow);
       if (this.current(run)) { if (this.feedWindow.needsHead) this.scheduleHeadRecovery(run); else this.headRecoveryAttempts = 0; }
-      this.mergePage(result, sequence, isComplete, lane, snapshot, active);
+      this.mergePage(result, sequence, isComplete, lane, snapshot, active, todoEpochAtStart);
     }
     return result;
   }
@@ -963,7 +986,15 @@ export class AssistantFeedModel {
     }
   }
 
-  private async drainPendingTailPages(run: number, initialCursor: string): Promise<boolean> {
+  private finishTodoReprojection(todoEpochBefore: number, covered: ReadonlySet<string>): void {
+    if (!this.todoReprojectPending || todoEpochBefore !== this.todoTimelineEpoch) return;
+    const res = tombstoneUncoveredTodoDependentFeedTimelineEntries(this.timelineEntries, covered);
+    if (res.changed) this.timelineEntries = res.entries;
+    this.todoUncoveredIds = pruneUncoveredTodoTimelineIds(new Set(res.uncoveredIds), this.items);
+    this.todoReprojectPending = false;
+  }
+
+  private async drainPendingTailPages(run: number, initialCursor: string, covered?: Set<string>): Promise<boolean> {
     let pendingCursor = initialCursor;
     const seen = new Set<string>();
     for (let page = 0; pendingCursor && page < 20; page++) {
@@ -971,6 +1002,7 @@ export class AssistantFeedModel {
       seen.add(pendingCursor);
       const pendingResult = await this.readPage(run, '', '', { pendingCursor, plansRef: true }, 'pending');
       if (!pendingResult || !this.current(run)) return false;
+      if (covered) collectTimelineEntryItemIds(Wire.rows(pendingResult, 'timeline_entries'), covered);
       const next = Wire.text(pendingResult, 'pending_cursor').trim();
       if (next === pendingCursor) break;
       pendingCursor = next;
@@ -980,90 +1012,69 @@ export class AssistantFeedModel {
 
   private async refreshCurrent(run: number, fromEvent: boolean = false): Promise<void> {
     try {
-      const initial = !this.hasLoaded || this.feedWindow.needsHead;
+      const initial = !this.hasLoaded || this.feedWindow.needsHead, todoEpochBefore = this.todoTimelineEpoch;
       const tailSupported = this.supportsTailRead();
       if (initial && tailSupported) {
         this.tailState = createInitialTailReadState(true);
         const tailLimit = this.isMainConversation() ? MAIN_FEED_TAIL_LIMIT : DEFAULT_FEED_TAIL_LIMIT;
         let firstResult: Record<string, Object> | undefined;
-        try {
-          firstResult = await this.readPage(run, '', '', { tail: tailLimit, plansRef: true }, 'initial');
-        } catch (error) {
-          if (this.errorKey(error as Error) === 'unsupported') {
-            if (this.current(run)) this.feedUnavailable = true;
-            return;
-          }
+        try { firstResult = await this.readPage(run, '', '', { tail: tailLimit, plansRef: true }, 'initial'); } catch (error) {
+          if (this.errorKey(error as Error) === 'unsupported') { if (this.current(run)) this.feedUnavailable = true; return; }
           throw error as Error;
         }
         if (!firstResult || !this.current(run)) return;
         const firstSnapshot = parsePagedFeedSnapshot(firstResult, this.conversationId);
+        const covered = new Set<string>();
+        collectTimelineEntryItemIds(firstSnapshot.timelineEntries, covered);
         if (firstSnapshot.usedTailLane) {
-          this.nextCursor = firstSnapshot.olderCursor;
-          this.feedUnavailable = false;
-          this.hasLoaded = true;
-          if (firstSnapshot.pendingCursor) {
-            const drained = await this.drainPendingTailPages(run, firstSnapshot.pendingCursor);
-            if (!drained || !this.current(run)) return;
-          }
+          this.nextCursor = firstSnapshot.olderCursor; this.feedUnavailable = false; this.hasLoaded = true;
+          if (firstSnapshot.pendingCursor && !(await this.drainPendingTailPages(run, firstSnapshot.pendingCursor, covered))) return;
+          this.finishTodoReprojection(todoEpochBefore, covered);
           await this.refreshTodos(run, fromEvent);
           return;
         }
         // Manager rolled back or ignored `tail`: adopt legacy response cleanly.
-        this.tailState = createInitialTailReadState(false);
-        this.nextCursor = firstSnapshot.nextCursor;
-        this.feedUnavailable = false;
-        this.hasLoaded = true;
+        this.tailState = createInitialTailReadState(false); this.nextCursor = firstSnapshot.nextCursor; this.feedUnavailable = false; this.hasLoaded = true;
         let fallbackCursor = firstSnapshot.nextCursor;
         for (let page = 1; fallbackCursor && page < 4; page++) {
           const before = fallbackCursor;
           const nextResult = await this.readPage(run, fallbackCursor, '', undefined, 'older');
           if (!nextResult || !this.current(run)) return;
-          fallbackCursor = Wire.text(nextResult, 'next_cursor');
-          this.nextCursor = fallbackCursor;
+          collectTimelineEntryItemIds(Wire.rows(nextResult, 'timeline_entries'), covered);
+          fallbackCursor = Wire.text(nextResult, 'next_cursor'); this.nextCursor = fallbackCursor;
           if (fallbackCursor === before) break;
         }
         if (!this.current(run)) return;
+        this.finishTodoReprojection(todoEpochBefore, covered);
         await this.refreshTodos(run, fromEvent);
         return;
       }
-
-      if (!initial && tailSupported && this.tailState.pendingCursor) {
-        const drained = await this.drainPendingTailPages(run, this.tailState.pendingCursor);
-        if (!drained || !this.current(run)) return;
-      }
-
+      if (!initial && tailSupported && this.tailState.pendingCursor && !(await this.drainPendingTailPages(run, this.tailState.pendingCursor))) return;
       const usePlansRef = tailSupported && this.tailState.tailSupported;
       const since = initial ? '' : (usePlansRef && this.tailState.watermark ? this.tailState.watermark : latestFeedInstant(this.items));
       const sinceOptions: FeedPathOptions | undefined = usePlansRef ? { plansRef: true } : undefined;
       let result: Record<string, Object> | undefined;
-      try {
-        result = await this.readPage(run, '', since, sinceOptions, initial ? 'initial' : 'since');
-      } catch (error) {
-        // Older Hubs provide the conversation transcript without the optional activity feed.
-        if (initial && this.errorKey(error as Error) === 'unsupported') {
-          if (this.current(run)) this.feedUnavailable = true;
-          return;
-        }
+      try { result = await this.readPage(run, '', since, sinceOptions, initial ? 'initial' : 'since'); } catch (error) {
+        if (initial && this.errorKey(error as Error) === 'unsupported') { if (this.current(run)) this.feedUnavailable = true; return; }
         throw error as Error;
       }
       if (!result || !this.current(run)) return;
+      const coveredLegacy = initial && this.todoReprojectPending ? new Set<string>() : undefined;
+      if (coveredLegacy) collectTimelineEntryItemIds(Wire.rows(result, 'timeline_entries'), coveredLegacy);
       if (initial) this.nextCursor = Wire.text(result, 'next_cursor');
       this.feedUnavailable = false; this.hasLoaded = true;
       let cursor = Wire.text(result, 'next_cursor');
-      // A refresh window can be large; bound it and continue from its newest timestamp on the next refresh.
       for (let page = 1; cursor && page < 4; page++) {
         const before = cursor;
         result = await this.readPage(run, cursor, '', sinceOptions, initial ? 'older' : 'since');
         if (!result || !this.current(run)) return;
+        if (coveredLegacy) collectTimelineEntryItemIds(Wire.rows(result, 'timeline_entries'), coveredLegacy);
         cursor = Wire.text(result, 'next_cursor');
-        // The next cursor is the boundary after the newest page actually read.
-        // Keep it only for the initial, full-history window: a later since
-        // refresh has a separate cursor and must not replace the older-history
-        // boundary exposed by Load more.
         if (initial) this.nextCursor = cursor;
         if (cursor === before) break;
       }
       if (!this.current(run)) return;
+      if (coveredLegacy) this.finishTodoReprojection(todoEpochBefore, coveredLegacy);
       await this.refreshTodos(run, fromEvent);
     } catch (error) {
       if (this.current(run)) this.error = this.errorKey(error as Error);
@@ -1288,6 +1299,7 @@ export class AssistantFeedModel {
       const caps = this.todoDomainCapabilities();
       const domains = directoryDomains(caps);
       let rows: Record<string, Object>[];
+      let originDeclared = false;
       if (domains.length === 1 && domains[0] === 'legacy') {
         // N-1 Hub or no Core contract: the wide merged ledger is already the rich row set
         // (origin/ask/agents/plan_id/start_error), so no attribution recovery read is needed.
@@ -1302,8 +1314,14 @@ export class AssistantFeedModel {
         // fetched Core pages (#38498 MA P2): degrade rather than throw and discard the Core directory.
         const pages: TodoDomainDirectoryPage[] = [];
         const tasksPath = '/api/v1/tasks' + managerQuery;
-        const tasksRead = await readCompleteCursorPages(tasksPath, (path: string): Promise<Record<string, Object>> =>
-          repository.call(path));
+        // X-Persona-Tasks-Close-Guard is emitted only by v0.28+ list pages (the same release
+        // that adds TaskSummary.origin); its absence on an older hub means the sparse rows lack
+        // conversation attribution, so the legacy ledger recovery below still runs.
+        const tasksRead = await readCompleteCursorPages(tasksPath, async (path: string): Promise<Record<string, Object>> => {
+          const page = await repository.callWithHeaders(path, 'GET');
+          if (responseHeaderValue(page.headers, 'x-persona-tasks-close-guard') === '1') originDeclared = true;
+          return page.data;
+        });
         if (!current()) return false;
         for (const raw of tasksRead.pages) pages.push({ domain: 'tasks', raw });
         if (domains.includes('personal')) {
@@ -1333,14 +1351,11 @@ export class AssistantFeedModel {
       const directory = rows.filter((todo:Record<string,Object>): boolean =>
         !!Wire.text(todo,'id') && briefOwned(todo,group,this.owner));
       this.directoryTodos = directory;
-      // The sparse Core TaskSummary omits origin/ask/agents/plan_id/start_error, so filtering it by
-      // conversation origin would empty the task directory for every real chat (#38498 MA P1). Until the
-      // server's conversation-scoped task contract (#34745 stage 1) ships, recover the rich attribution with
-      // ONE paged read of the wide ledger (server-side conversation_id filter when supported), merge it onto
-      // the sparse directory by id (rich wins), and only then filter by origin. This is a single bounded read
-      // group, not an N+1 detail fan-out; an unavailable/empty rich ledger keeps the Core directory visible and
-      // the existing on-demand detail reads continue to reconcile cards/recovery.
-      const needsRichAttribution = directory.some((todo:Record<string,Object>): boolean =>
+      // v0.28+ TaskSummary carries origin and declares the list contract via the
+      // X-Persona-Tasks-Close-Guard header, so the Core rows are sufficient. Older hubs
+      // (v0.24-v0.27 advertise tasks_contracts_v1 but omit origin) still need the rich wide
+      // ledger for conversation attribution; keep that single bounded recovery read for them.
+      const needsRichAttribution = !originDeclared && directory.some((todo:Record<string,Object>): boolean =>
         Wire.text(todo,'item_type') !== 'personal' && !Wire.text(todo,'origin'));
       let attributed = directory;
       if (needsRichAttribution) {
@@ -1370,17 +1385,21 @@ export class AssistantFeedModel {
       this.lastTodosReadAt = Date.now();
       this.todosReady = true;
       await this.refreshBriefDecisions(run,(): boolean => current() && this.routeIsCurrent(route));
+      if (current()) {
+        // Recovery detail fetching must not hold the directory refresh; failures retry on the next refresh.
+        this.todoController.beginDirectoryRecovery();
+        void this.todoController.ensureRecoveryDetails();
+      }
       return current() && this.routeIsCurrent(route);
     } catch (error) { if (current()) { this.todoError = this.errorKey(error as Error); this.todosReady = false; } }
     return false;
   }
 
   /**
-   * Rich wide-ledger fallback for conversation attribution (#38498 MA P1). The legacy `/todos` collection
-   * carries origin/ask/agents/plan_id/start_error. Use `related_conversation_id`: unlike `conversation_id`
-   * (which matches the decoupled 1:N conversation_id field), the related filter matches origin/supervisor too,
-   * exactly the client's `origin === conversationId` ownership. The caller re-filters strictly by origin.
-   * Older hubs that reject/ignore the parameter fall back to the paged whole ledger.
+   * Rich wide-ledger fallback for conversation attribution on hubs older than v0.28, whose
+   * Core TaskSummary omits origin. Use related_conversation_id (matches origin/supervisor) and
+   * fall back to the paged whole ledger if the parameter is rejected or ignored. The caller
+   * re-filters strictly by origin. v0.28+ list pages carry the CloseGuard header and never call this.
    */
   private async readRichConversationLedger(repository: HubRepository): Promise<Record<string, Object>[]> {
     const managerQuery = this.owner ? '&manager=' + segment(this.owner) : '';
@@ -1389,14 +1408,14 @@ export class AssistantFeedModel {
     try {
       const related = await readLegacyTodoPages(relatedPath, (path: string): Promise<Record<string, Object>> =>
         repository.call(path).then((page: Record<string, Object>) => { received = true; return page; }));
-      // A supported filter answers an envelope (possibly empty) with the todos/items key; an unsupported
-      // parameter is ignored and returns the whole ledger, which the origin filter handles identically.
       if (related.rows.length > 0 || related.pages.some((page: Record<string, Object>): boolean =>
         Array.isArray(page['todos']) || Array.isArray(page['items']))) {
         return related.rows;
       }
     } catch (error) {
-      if (received || routeAbsenceEvidenceFromError(error as Object)?.status !== 400) throw error instanceof Error ? error : new Error(String(error));
+      if (received || routeAbsenceEvidenceFromError(error as Object)?.status !== 400) {
+        throw error instanceof Error ? error : new Error(String(error));
+      }
       // Older hubs may reject the unknown filter parameter; fall through to the unfiltered ledger.
     }
     const wide = await readLegacyTodoPages(

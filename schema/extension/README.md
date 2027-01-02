@@ -87,7 +87,7 @@ python3 scripts/test/test_extension_schema.py     # --check, and the examples ho
 | --- | --- | --- |
 | Go | `sdk/go/wire/wire_gen.go` (its own module `github.com/nwverse/persona/sdk/go`, without dependencies) | Structs; a union is **one flat struct** (every variant's fields together, all optional, `Type` says which), like the hub's `UIElem`; an enum is string constants and a list (`Tones`); `ComponentSince` is the UI version each component came with; `Calls` is the calls and events of the extension points (below) |
 | TypeScript | `sdk/ts/src/wire.ts`; the web app has a copy without the plugin-side schemas, `web/src/lib/extension-wire.ts` | Interfaces; a union is the union of its variants (`Component = TextComponent \| …`); an enum is a union of literals plus `string & {}` (values from a newer hub still read); `CALLS` as in Go |
-| Swift | `apple/Packages/PersonaWire/Sources/PersonaWire/ExtensionWire.swift` | Type names with an `Extension` prefix (`ExtensionView`), `public nonisolated`, `Codable`, `Hashable`, `Sendable`; legacy models take zero/nil for missing or mistyped fields, while stream envelopes reject missing required and mistyped present fields; a union is an enum, an unknown or unreadable component is `.unknown(type:)`; free JSON is `JSONValue` |
+| Swift | `apple/Packages/PersonaWire/Sources/PersonaExtensionWire/ExtensionWire.swift` | Type names with an `Extension` prefix (`ExtensionView`), `public nonisolated`, `Codable`, `Hashable`, `Sendable`; legacy models take zero/nil for missing or mistyped fields, while stream envelopes reject missing required and mistyped present fields; a union is an enum, an unknown or unreadable component is `.unknown(type:)`; free JSON is `JSONValue` |
 | Kotlin | `android/core/contracts/src/main/kotlin/persona/core/contracts/generated/ExtensionWire.kt` | kotlinx.serialization data classes, also with the `Extension` prefix, every field with a default; a union is a sealed interface plus a serializer reading `type`, an unknown or unreadable one is `Unknown(type, raw)` and written back as it was. Unlike Swift, an object other than a component with a field of the wrong type does not read at all (the hub checks Views against the schema first, so what the apps get holds) |
 
 The same generator also writes the hub wire types of `schema/wire/` (TypeScript, Swift, Go and Kotlin, each where its
@@ -317,9 +317,9 @@ The generator understands only what is below; anything else stops it with an err
 - A definition is one of:
   - **A validation-only alias**: `$ref` to an existing named native type, optionally with validation overlays. The
     generator reuses that type and rejects alias cycles; no second model is generated.
-  - **A struct**: `"type": "object"` + `properties` + `required`. An object `oneOf` may contain single-field
-    `required` alternatives for exactly one payload; TS generates an exclusive union, other models rely on schema
-    validation. Validation-only `allOf`, `anyOf` and `not` overlays constrain combinations such as source versus process runtimes in both canonical validators; they do not generate additional models. Known fields keep their types. An object that says
+  - **A struct**: `"type": "object"` + `properties` + `required`. An object `oneOf` may contain disjoint
+    `required` groups for exactly one payload. TypeScript requires every field in the chosen group and forbids
+    fields from other groups. Use validation overlays to reject partial combinations at runtime. Validation-only `allOf`, `anyOf` and `not` overlays constrain combinations such as source versus process runtimes in both canonical validators; they do not generate additional models. Known fields keep their types. An object that says
     `additionalProperties: true` or a sub-schema also keeps extra keys (see "Custom contributions" below); one that
     says nothing or `false` is generated as before.
   - **A string enum**: `"type": "string"` + `enum`. The field stays a string in every language (an unknown value

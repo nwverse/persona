@@ -193,8 +193,9 @@ final class DuoOpenChromeTests: XCTestCase {
         shot("new-conversation")
     }
 
-    /// Settings covers the window, as ChatGPT's account page does there, not a sheet over half of it (#3701): one column
-    /// across, its × at the top left (#9653), which closes it.
+    /// Settings covers the window (`PadRoutes` full-screen cover, not a sheet over half of it, #3701), with its × at
+    /// the top left (#9653): portrait (where side-by-side columns do not fit) opens as a full-width single column;
+    /// landscape opens as a side-by-side two-column split with the category list on the leading side.
     @MainActor func testSettingsCoversTheWindowAndCloses() {
         let settings = element("sidebar-settings")
         XCTAssertTrue(settings.waitForExistence(timeout: 20), "no Settings at the column's foot:\n\(app.debugDescription)")
@@ -204,7 +205,14 @@ final class DuoOpenChromeTests: XCTestCase {
         shot("settings")
         let window = app.windows.firstMatch.frame, list = element("settings-v2-list")
         XCTAssertTrue(list.exists, "no settings list:\n\(app.debugDescription)")
-        XCTAssertGreaterThan(list.frame.width, window.width * 0.8, "Settings does not cover the window: \(list.frame) in \(window)")
+        let isLandscape = ProcessInfo.processInfo.environment["PERSONA_ORIENTATION"] == "landscape" || window.width >= 760
+        if isLandscape {
+            XCTAssertGreaterThanOrEqual(list.frame.width, 220, "Settings sidebar is unexpectedly narrow in landscape: \(list.frame) in \(window)")
+            XCTAssertLessThan(list.frame.width, window.width * 0.6, "Settings should show side-by-side split in landscape: \(list.frame) in \(window)")
+            XCTAssertLessThan(list.frame.minX, window.width * 0.15, "Settings sidebar is not on the leading side: \(list.frame) in \(window)")
+        } else {
+            XCTAssertGreaterThan(list.frame.width, window.width * 0.8, "Settings does not cover the window in portrait: \(list.frame) in \(window)")
+        }
         XCTAssertLessThan(close.frame.midX, window.width * 0.15, "the × is not at the window's left: \(close.frame) in \(window)")
         XCTAssertLessThan(close.frame.minY, window.minY + window.height / 4, "the × is not at the top: \(close.frame) in \(window)")
         close.tap()

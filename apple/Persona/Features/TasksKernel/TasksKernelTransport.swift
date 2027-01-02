@@ -1,6 +1,7 @@
 #if os(iOS)
 import CryptoKit
 import Foundation
+import PersonaClientInfo
 import PersonaWire
 import TasksKernel
 
@@ -85,7 +86,7 @@ nonisolated enum TasksKernelTransportAdapter {
         var request = incoming
         if let currentURL = incoming.url,
            let rewritten = Self.rewrittenURL(currentURL, to: config.url) {
-            request.url = HubTransport.resolve(rewritten, hub: config.url)
+            request.url = config.routed(rewritten)
         }
         config.authorize(&request)
         if request.value(forHTTPHeaderField: "Accept-Language") == nil {

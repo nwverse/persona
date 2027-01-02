@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/extmgr/outwardwrite"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -27,9 +28,9 @@ const (
 // hand-written rule that confirms or denies it). An extension that keeps its own lease (its schema takes
 // always_allow) gets delegated choices; any other gets this conversation, and the target for 24h, 7d or until revoked
 // when the call names one.
-func (h *Manager) autoAllowOptions(ctx context.Context, by asker, name string, args json.RawMessage, privacyReview bool) []proto.AutoAllowOption {
+func (h *Manager) autoAllowOptions(ctx context.Context, by asker, name string, args json.RawMessage, privacyReview bool, contracts ...proto.Interaction) []proto.AutoAllowOption {
 	if privacyReview || h.connectors == nil || connector.ConfirmsEach(ctx) || inSpace(h.askerCwd(by)) || !connector.OwnerCallerOf(ctx) ||
-		connector.HasRepeatedField(args) || connector.AutoAllowSensitiveArgs(args) || connector.AutoAllowKeptName(name) {
+		connector.HasRepeatedField(args) || connector.AutoAllowSensitiveArgs(args) || connector.AutoAllowKeptName(name) || !outwardwrite.AutoAllowContractAllows(ctx, h.connectors.Owner, name, args, contracts...) {
 		return nil
 	}
 	if cc, _ := connector.CallContextOf(ctx); cc.ConversationID == "" {
@@ -61,7 +62,7 @@ func (h *Manager) autoAllowOptions(ctx context.Context, by asker, name string, a
 	if h.cfg != nil && len(h.cfg.ConnectorGate) > 0 {
 		// A hand-written deny or confirm for this call wins over any rule of the user's: offer none.
 		allowCheck := append(slices.Clone(h.cfg.ConnectorGate), connector.Rule{Connector: c.ID(), Action: name, Decision: connector.Allow})
-		if connector.Decide(allowCheck, m, c.ID(), name, args) != connector.Allow {
+		if connector.DecideContext(ctx, allowCheck, m, c.ID(), name, args) != connector.Allow {
 			return nil
 		}
 	}

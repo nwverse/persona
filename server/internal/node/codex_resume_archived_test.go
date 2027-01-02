@@ -9,7 +9,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
 )
 
 func TestStoppedCodexNativeArchiveAndGuardedResume(t *testing.T) {
@@ -17,7 +23,7 @@ func TestStoppedCodexNativeArchiveAndGuardedResume(t *testing.T) {
 	n, f, cwd := codexHistoryNode(t)
 	provenanceHerdr(n)
 	withStop(t, 1, 50*time.Millisecond)
-	n.state.put(startThread, sessionState{Launcher: "cx", Cwd: cwd, Model: "gpt-7",
+	recordtest.Put(n.state, startThread, recordtest.Row{Launcher: "cx", Cwd: cwd, Model: "gpt-7",
 		AppMode: "plan", Pane: "w1:p1", StartedAt: time.Now().Add(-time.Hour)})
 	seedLiveAgent(n, startThread, host.Agent{Agent: "codex", PaneID: "w1:p1", TabID: "w1:t1",
 		WorkspaceID: "w1", AgentStatus: proto.StatusIdle})
@@ -31,7 +37,7 @@ func TestStoppedCodexNativeArchiveAndGuardedResume(t *testing.T) {
 		t.Fatalf("post-stop provenance: %v %v", info, err)
 	}
 	commands := stubCodexArchiveCommand(t)
-	if res, err := request(t, n, "session.archive", map[string]any{"session_id": startThread}); err != nil || res["native"] != nativeArchiveDone {
+	if res, err := request(t, n, "session.archive", map[string]any{"session_id": startThread}); err != nil || res["native"] != startflow.NativeArchiveDone {
 		t.Fatalf("native archive: %v %v", res, err)
 	}
 	// Its terminal has since gone too: only the archived rollout and saved node state remain.
@@ -59,7 +65,7 @@ func TestStoppedCodexNativeArchiveAndGuardedResume(t *testing.T) {
 	file := got()
 	args := strings.Join(file.Argv, " ")
 	if file.Prompt != "Continue the assigned task" || !strings.Contains(args, "resume "+startThread) ||
-		!strings.Contains(args, strings.Join(codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs(), " ")) || !strings.Contains(args, "--model gpt-7") {
+		!strings.Contains(args, strings.Join(codex.SpecFor(codex.CapabilityReadOnly).CLIReadOnlyArgs(), " ")) || !strings.Contains(args, "--model gpt-7") {
 		t.Fatalf("resume lost identity, prompt or launch constraints: %+v", file)
 	}
 }
@@ -82,17 +88,15 @@ func TestArchivedCodexResumeRestoresBeforeOpeningTerminal(t *testing.T) {
 			provenanceHerdr(n)
 			listSessions(t, n)
 			home := canonicalCodexHome(n.codexHome(), n.home)
-			n.state.put(startThread, sessionState{Launcher: "cx", Cwd: cwd, Model: "gpt-7",
+			recordtest.Put(n.state, startThread, recordtest.Row{Launcher: "cx", Cwd: cwd, Model: "gpt-7",
 				AppMode: "plan", StopCause: proto.StopTaskCompleted})
 			command := stubCodexArchiveCommand(t)
-			var server *remoteFixture
+			var server *codexdriver.Server
 			if tc.server {
 				server, _ = connectRemoteFixture(t, n, home, "resume-archive")
-				server.mu.Lock()
-				server.archive = func(method, thread string) {
-					moveCodexRollout(t, home, thread, method == "thread/archive")
-				}
-				server.mu.Unlock()
+				server.Mu.Lock()
+				server.Archive = rolloutMover{t: t, home: home}
+				server.Mu.Unlock()
 			}
 			if tc.archived {
 				moveCodexRollout(t, home, startThread, true)
@@ -100,7 +104,7 @@ func TestArchivedCodexResumeRestoresBeforeOpeningTerminal(t *testing.T) {
 			f.reset()
 			got := resumeFile(f, cwd)
 			f.after(func(c herdrCall) {
-				if c.Method == "tab.create" && codexArchived(home, n.codexPath(startThread)) {
+				if c.Method == "tab.create" && codexArchived(home, n.identityReader().Path(startThread)) {
 					t.Error("opened Codex while still archived: its confirmation would block the prompt")
 				}
 			})
@@ -121,8 +125,8 @@ func TestArchivedCodexResumeRestoresBeforeOpeningTerminal(t *testing.T) {
 			command.mu.Unlock()
 			switch {
 			case tc.server:
-				if server.count("thread/unarchive") != 1 || len(runs) != 0 {
-					t.Fatalf("did not use the existing app server: calls=%d commands=%v", server.count("thread/unarchive"), runs)
+				if server.Count("thread/unarchive") != 1 || len(runs) != 0 {
+					t.Fatalf("did not use the existing app server: calls=%d commands=%v", server.Count("thread/unarchive"), runs)
 				}
 			case tc.archived:
 				if len(runs) != 1 || runs[0][0] != "cx" || runs[0][1] != home ||
@@ -137,7 +141,7 @@ func TestArchivedCodexResumeRestoresBeforeOpeningTerminal(t *testing.T) {
 			file := got()
 			args := strings.Join(file.Argv, " ")
 			if file.Prompt != "Continue the assigned task" || !strings.Contains(args, "resume "+startThread) ||
-				!strings.Contains(args, strings.Join(codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs(), " ")) || !strings.Contains(args, "--model gpt-7") ||
+				!strings.Contains(args, strings.Join(codex.SpecFor(codex.CapabilityReadOnly).CLIReadOnlyArgs(), " ")) || !strings.Contains(args, "--model gpt-7") ||
 				strings.Contains(args, "--dangerously-bypass") {
 				t.Fatalf("resume lost its prompt, identity or original constraints: %+v", file)
 			}
@@ -160,7 +164,7 @@ func TestArchivedCodexResumeRefusesFailedUnarchive(t *testing.T) {
 			n, f, cwd := codexHistoryNode(t)
 			provenanceHerdr(n)
 			listSessions(t, n)
-			n.state.put(startThread, sessionState{Launcher: "cx", Cwd: cwd, StopCause: proto.StopTaskCompleted})
+			recordtest.Put(n.state, startThread, recordtest.Row{Launcher: "cx", Cwd: cwd, StopCause: proto.StopTaskCompleted})
 			moveCodexRollout(t, n.codexHome(), startThread, true)
 			command := stubCodexArchiveCommand(t)
 			command.move, command.fail, command.out = false, tc.fail, tc.out
@@ -169,7 +173,7 @@ func TestArchivedCodexResumeRefusesFailedUnarchive(t *testing.T) {
 			_, err := request(t, n, "session.start", map[string]any{
 				"resume_session_id": startThread, "resume_automatic": true, "prompt": "Continue",
 			})
-			if code, _ := refusalOf(t, err); code != nativeArchiveFailed {
+			if code, _ := refusalOf(t, err); code != startflow.NativeArchiveFailed {
 				t.Fatalf("did not fail closed on native unarchive: %v", err)
 			}
 			if !archiveIn(t, n.codexHome(), startThread) {
@@ -189,7 +193,7 @@ func TestArchivedCodexResumeChecksStopCauseBeforeUnarchive(t *testing.T) {
 			n, f, cwd := codexHistoryNode(t)
 			provenanceHerdr(n)
 			listSessions(t, n)
-			n.state.put(startThread, sessionState{Launcher: "cx", Cwd: cwd, StopCause: cause})
+			recordtest.Put(n.state, startThread, recordtest.Row{Launcher: "cx", Cwd: cwd, StopCause: cause})
 			moveCodexRollout(t, n.codexHome(), startThread, true)
 			command := stubCodexArchiveCommand(t)
 			f.reset()
@@ -214,13 +218,13 @@ func TestArchivedCodexResumeChecksHoldersBeforeUnarchive(t *testing.T) {
 	n, f, cwd := codexHistoryNode(t)
 	provenanceHerdr(n)
 	listSessions(t, n)
-	n.state.put(startThread, sessionState{Launcher: "cx", Cwd: cwd, StopCause: proto.StopTaskCompleted})
+	recordtest.Put(n.state, startThread, recordtest.Row{Launcher: "cx", Cwd: cwd, StopCause: proto.StopTaskCompleted})
 	moveCodexRollout(t, n.codexHome(), startThread, true)
 	command := stubCodexArchiveCommand(t)
-	n.codices.mu.Lock()
-	n.codices.checked = func() ([]codexProcess, bool) { return []codexProcess{{pid: os.Getpid()}}, true }
-	n.codices.mu.Unlock()
-	held, err := os.Open(n.codexPath(startThread))
+
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return []codexdiscovery.Process{{PID: os.Getpid()}}, true })
+
+	held, err := os.Open(n.identityReader().Path(startThread))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +233,7 @@ func TestArchivedCodexResumeChecksHoldersBeforeUnarchive(t *testing.T) {
 	_, err = request(t, n, "session.start", map[string]any{
 		"resume_session_id": startThread, "resume_automatic": true, "prompt": "Continue",
 	})
-	if code, _ := refusalOf(t, err); code != codexResumeRefused {
+	if code, _ := refusalOf(t, err); code != codexhandoff.ResumeRefused {
 		t.Fatalf("resumed a thread held open: %v", err)
 	}
 	if len(command.runs) != 0 || !archiveIn(t, n.codexHome(), startThread) {
@@ -244,10 +248,10 @@ func TestArchivedCodexResumableWithStaleCachedPath(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"cx": {"codex"}})
 	n, f, cwd := codexHistoryNode(t)
 	provenanceHerdr(n)
-	listSessions(t, n) // caches the pre-archive sessions/... path in n.codices
+	listSessions(t, n) // caches the pre-archive sessions/... path in n.codexPool
 	home := canonicalCodexHome(n.codexHome(), n.home)
 	moveCodexRollout(t, home, startThread, true)
-	if !n.codexResumable(t.Context(), startThread) {
+	if !n.handoff().Resumable(t.Context(), startThread, n.inspectList(nil)) {
 		t.Fatal("codexResumable returned false after rollout moved to archived_sessions")
 	}
 	command := stubCodexArchiveCommand(t)
@@ -271,7 +275,7 @@ func TestCodexResumePaneFailureReturnsCodexResumeRefusal(t *testing.T) {
 	n, f, cwd := codexHistoryNode(t)
 	provenanceHerdr(n)
 	listSessions(t, n)
-	n.state.put(startThread, sessionState{Launcher: "cx", Cwd: cwd})
+	recordtest.Put(n.state, startThread, recordtest.Row{Launcher: "cx", Cwd: cwd})
 	f.reset()
 	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj"}}})
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
@@ -285,7 +289,7 @@ func TestCodexResumePaneFailureReturnsCodexResumeRefusal(t *testing.T) {
 	_, err := request(t, n, "session.start", map[string]any{
 		"resume_session_id": startThread, "launcher": "cx",
 	})
-	if code, _ := refusalOf(t, err); code != codexResumeRefused {
+	if code, _ := refusalOf(t, err); code != codexhandoff.ResumeRefused {
 		t.Fatalf("want codex_resume refusal, got %v", err)
 	}
 	if time.Since(began) > 5*time.Second {

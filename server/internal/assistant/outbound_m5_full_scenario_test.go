@@ -12,8 +12,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -632,8 +637,8 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 		forgedUser.ID = "sa_forged_user"
 		forgedUser.Messages.Target = ""
 		forgedUser.Messages.Identity = "user"
-		if err := st.PutSetting(context.Background(), standingAuthorizationsKey, StandingAuthorizations{
-			Revision: 1, Authorizations: []StandingAuthorization{wildBot, forgedUser},
+		if err := st.PutSetting(context.Background(), standing.Key, standing.StandingAuthorizations{
+			Revision: 1, Authorizations: []standing.StandingAuthorization{wildBot, forgedUser},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -655,7 +660,7 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 						}},
 					}, nil
 				}
-				if !validMessageChat(req.Target) {
+				if !outboundvoice.ValidMessageChat(req.Target) {
 					return connector.OutboundPrepareResult{Supported: false}, nil
 				}
 				return connector.OutboundPrepareResult{
@@ -724,7 +729,7 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 
 		for _, tc := range mustBeManual {
 			t.Run(tc.name, func(t *testing.T) {
-				if err := st.PutSetting(context.Background(), outboundIdentityKey, tc.identity); err != nil {
+				if err := st.PutSetting(context.Background(), standing.IdentityKey, tc.identity); err != nil {
 					t.Fatal(err)
 				}
 				beforeSends := len(botConn.sentList()) + len(extPlug.sentList())
@@ -838,7 +843,7 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 				botConn := &stubSenderConnector{
 					id: "larkcli", name: "Lark via lark-cli",
 					prepareFn: func(_ context.Context, req connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
-						if !validMessageChat(req.Target) {
+						if !outboundvoice.ValidMessageChat(req.Target) {
 							return connector.OutboundPrepareResult{Supported: true, Options: []connector.OutboundOption{{
 								OptionKey: "bot", Label: "Bot", Identity: connector.OutboundIdentityBot, Disabled: true,
 							}}}, nil
@@ -937,7 +942,7 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 		botConn := &stubSenderConnector{
 			id: "larkcli", name: "Lark via lark-cli",
 			prepareFn: func(_ context.Context, req connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
-				if !validMessageChat(req.Target) {
+				if !outboundvoice.ValidMessageChat(req.Target) {
 					return connector.OutboundPrepareResult{Supported: true, Options: []connector.OutboundOption{{
 						OptionKey: "bot", Label: "Bot", Identity: connector.OutboundIdentityBot, Disabled: true,
 					}}}, nil
@@ -958,14 +963,12 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 		h.in.conns = []connector.Connector{botConn, extPlug}
 
 		// Mint one active todo + exact composite one-shot grant on the service.
-		h.Service.todos.mu.Lock()
-		if h.Service.todos.todos == nil {
-			h.Service.todos.todos = map[string]*Todo{}
+		if todoRowsForTest(h.Service) == nil {
+			replaceTodoRowsForTest(h.Service, map[string]*todobook.Todo{})
 		}
-		h.Service.todos.todos["td_1"] = &Todo{
+		putTodoAt(h.Service, "td_1", todobook.Todo{
 			ID: "td_1", Title: "Release follow-up", Origin: "s1",
-		}
-		h.Service.todos.mu.Unlock()
+		})
 		msg, err := outboundtext.Prepare(exactText, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -1003,7 +1006,8 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 			<-done
 		}
 		// Grant MUST still be intact and unconsumed!
-		if !h.Service.matchCompositeOneShot("server", "s1", "larkcli", "bot", targetGroup, approved, nil) {
+		matcher := approvaldurable.NewCompositeMatcher(&h.Service.oneShot, compositeFacts{s: h.Service, activeTodoSource: h.Service, sameMachineSource: inboxHost{s: h.Service}})
+		if !matcher.Probe("server", "s1", "larkcli", "bot", targetGroup, approved) {
 			t.Fatal("composite one-shot was prematurely consumed by non-plain-group request")
 		}
 		if len(botConn.sentList()) != 0 || len(extPlug.sentList()) != 0 {
@@ -1024,7 +1028,7 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 func TestMessageSendM5PolicyAndVisibilityGuardsIntact(t *testing.T) {
 	t.Run("OriginInbox refuses message_send for DM, feedId, and replies", func(t *testing.T) {
 		h, _, _, _ := outboundTestHub(t)
-		h.Service.originSet(context.Background(), "server", "inbox_s1", OriginInbox, "lark:f1:100", "")
+		h.Service.originSet(context.Background(), "server", "inbox_s1", conversationhistory.OriginInbox, "lark:f1:100", "")
 
 		for _, raw := range []string{
 			`{"channel":"lark","target":"ou_example_alice","text":"Hi","idempotency_key":"oi-1"}`,
@@ -1042,19 +1046,17 @@ func TestMessageSendM5PolicyAndVisibilityGuardsIntact(t *testing.T) {
 
 	t.Run("todoPolicyBlocked stops outward send for agent on isolated todo", func(t *testing.T) {
 		h, _, _, _ := outboundTestHub(t)
-		h.Service.todos.mu.Lock()
-		if h.Service.todos.todos == nil {
-			h.Service.todos.todos = map[string]*Todo{}
+		if todoRowsForTest(h.Service) == nil {
+			replaceTodoRowsForTest(h.Service, map[string]*todobook.Todo{})
 		}
-		if h.Service.todos.activeBySession == nil {
-			h.Service.todos.activeBySession = map[[2]string]string{}
+		if todoActiveForTest(h.Service) == nil {
+			replaceActiveForTest(h.Service, map[[2]string]string{})
 		}
-		h.Service.todos.todos["td_iso"] = &Todo{
-			ID: "td_iso", Title: "Isolated health work", Spaces: []TodoSpace{{Space: SpaceHealth}},
-			Agents: []TodoAgent{{MachineID: "server", SessionID: "worker_iso"}},
-		}
-		h.Service.todos.activeBySession[[2]string{"server", "worker_iso"}] = "td_iso"
-		h.Service.todos.mu.Unlock()
+		putTodoAt(h.Service, "td_iso", todobook.Todo{
+			ID: "td_iso", Title: "Isolated health work", Spaces: []todobook.TodoSpace{{Space: SpaceHealth}},
+			Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: "worker_iso"}},
+		})
+		bookSetActiveKeyForTest(h.Service, [2]string{"server", "worker_iso"}, "td_iso")
 
 		_, err := h.Service.toolMessageSend(context.Background(), "server", "worker_iso", standingJSON(t, map[string]any{
 			"channel": "lark", "target": "ou_example_alice", "text": "Leaking health info", "idempotency_key": "iso-1",
@@ -1093,7 +1095,7 @@ func TestMessageSendM5PolicyAndVisibilityGuardsIntact(t *testing.T) {
 		botConn := &stubSenderConnector{
 			id: "larkcli", name: "Lark via lark-cli",
 			prepareFn: func(_ context.Context, req connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
-				if !validMessageChat(req.Target) {
+				if !outboundvoice.ValidMessageChat(req.Target) {
 					return connector.OutboundPrepareResult{Supported: true, Options: []connector.OutboundOption{{
 						OptionKey: "bot", Label: "Bot", Identity: connector.OutboundIdentityBot, Disabled: true,
 					}}}, nil
@@ -1209,7 +1211,7 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 			t.Fatalf("cold-start standing grant err = %v, want prepare_failed", err)
 		}
 		// Manual card path (no grant) MUST ALSO fail closed without showing a card.
-		if err := st.PutSetting(context.Background(), standingAuthorizationsKey, StandingAuthorizations{Revision: 2}); err != nil {
+		if err := st.PutSetting(context.Background(), standing.Key, standing.StandingAuthorizations{Revision: 2}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := s.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
@@ -1264,7 +1266,7 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 		<-done
 
 		// Case B: prepErr != nil on manual approval MUST NEVER record owner_message_send or suggest rule.
-		if err := st.PutSetting(context.Background(), standingAuthorizationsKey, StandingAuthorizations{Revision: 2}); err != nil {
+		if err := st.PutSetting(context.Background(), standing.Key, standing.StandingAuthorizations{Revision: 2}); err != nil {
 			t.Fatal(err)
 		}
 		for i := 1; i <= 4; i++ {
@@ -1469,7 +1471,7 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 		botConn := &stubSenderConnector{
 			id: "larkcli", name: "Lark via lark-cli",
 			prepareFn: func(_ context.Context, req connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
-				if !validMessageChat(req.Target) {
+				if !outboundvoice.ValidMessageChat(req.Target) {
 					return connector.OutboundPrepareResult{
 						Supported: true,
 						Options: []connector.OutboundOption{{
@@ -1656,7 +1658,7 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 			}
 		})
 		h3.Service.inbox.Hold()
-		h3.Service.inbox.look().Items()["custom:1"] = &InboxItem{
+		h3.Service.inbox.look().Items()["custom:1"] = &record.InboxItem{
 			ID: "custom:1", Source: "customim", Last: "msg_secret_1", Summary: "Cached preview that must not refill",
 			Lark: &InboxLark{FeedID: "741234567890", ReplyTo: "msg_secret_1", IsGroup: true},
 		}
@@ -1712,31 +1714,31 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 		tOld := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 		tNew := tOld.Add(time.Minute)
 		h.Service.inbox.Hold()
-		h.Service.inbox.look().Items()["other_ch"] = &InboxItem{
+		h.Service.inbox.look().Items()["other_ch"] = &record.InboxItem{
 			ID: "other_ch", Source: "slack", Last: "m_tie", Summary: "Wrong channel family",
 			UpdatedAt: tNew.Add(time.Hour), Lark: &InboxLark{FeedID: "741234567890", ReplyTo: "m_tie", IsGroup: true},
 		}
-		h.Service.inbox.look().Items()["lark_old"] = &InboxItem{
+		h.Service.inbox.look().Items()["lark_old"] = &record.InboxItem{
 			ID: "lark_old", Source: "lark", Last: "m_tie", Summary: "Older preview",
 			UpdatedAt: tOld, Lark: &InboxLark{FeedID: "741234567890", ReplyTo: "m_tie", IsGroup: true},
 		}
-		h.Service.inbox.look().Items()["lark_tie_b"] = &InboxItem{
+		h.Service.inbox.look().Items()["lark_tie_b"] = &record.InboxItem{
 			ID: "lark_tie_b", Source: "lark", Last: "m_tie", Summary: "Tie B preview",
 			UpdatedAt: tNew, Lark: &InboxLark{FeedID: "741234567890", ReplyTo: "m_tie", IsGroup: true},
 		}
-		h.Service.inbox.look().Items()["lark_tie_a"] = &InboxItem{
+		h.Service.inbox.look().Items()["lark_tie_a"] = &record.InboxItem{
 			ID: "lark_tie_a", Source: "lark", Last: "m_tie", Summary: "Tie A preview",
 			UpdatedAt: tNew, Lark: &InboxLark{FeedID: "741234567890", ReplyTo: "m_tie", IsGroup: true},
 		}
 		h.Service.inbox.Release()
 
 		for range 20 {
-			got := h.Service.lookupInboxReplyPreview("larkcli", "741234567890", "m_tie", nil)
+			got := h.Service.inboxAccess().ReplyPreview("larkcli", "741234567890", "m_tie", nil)
 			if got != "Tie A preview" {
 				t.Fatalf("lookupInboxReplyPreview = %q, want deterministic %q", got, "Tie A preview")
 			}
 		}
-		if gotOther := h.Service.lookupInboxReplyPreview("mail", "741234567890", "m_tie", nil); gotOther != "" {
+		if gotOther := h.Service.inboxAccess().ReplyPreview("mail", "741234567890", "m_tie", nil); gotOther != "" {
 			t.Fatalf("different channel family leaked preview: %q", gotOther)
 		}
 	})

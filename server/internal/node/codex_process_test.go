@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
+
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -27,8 +29,8 @@ func TestCodexRemoteNodeProcess(t *testing.T) {
 	}
 	home := t.TempDir()
 	profile := t.TempDir()
-	f := &remoteFixture{home: profile, threads: []string{remoteRaw}}
-	server := httptest.NewServer(http.HandlerFunc(f.serve))
+	f := &codexdriver.Server{Home: profile, Threads: []string{remoteRaw}}
+	server := httptest.NewServer(http.HandlerFunc(f.Serve))
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
@@ -75,13 +77,13 @@ func TestCodexRemoteNodeProcess(t *testing.T) {
 		}
 		return false
 	})
-	if f.count("thread/resume") != 0 {
+	if f.Count("thread/resume") != 0 {
 		t.Fatal("listing resumed the real node's thread")
 	}
-	f.mu.Lock()
-	f.reject = "turn/start"
-	f.rejectMessage = "thread " + remoteRaw + " already has an active writer"
-	f.mu.Unlock()
+	f.Mu.Lock()
+	f.Reject = "turn/start"
+	f.RejectMessage = "thread " + remoteRaw + " already has an active writer"
+	f.Mu.Unlock()
 	err = peer.Call(ctx, "session.send", map[string]any{"session_id": session.SessionID, "text": "合成协议请求", "client_msg_id": "smoke-one"}, nil)
 	var refusal *rpc.Error
 	if !errors.As(err, &refusal) || refusal.Code != "codex_writer_busy" {
@@ -94,20 +96,20 @@ func TestCodexRemoteNodeProcess(t *testing.T) {
 	if json.Unmarshal(refusal.Data, &outcome) != nil || outcome.Delivered != "none" || !strings.Contains(outcome.Detail, "active writer") {
 		t.Fatalf("active writer outcome = %+v (%s)", outcome, refusal.Data)
 	}
-	f.mu.Lock()
-	f.reject = ""
-	f.mu.Unlock()
+	f.Mu.Lock()
+	f.Reject = ""
+	f.Mu.Unlock()
 	// An undelivered conflict keeps the draft: the same intentional retry has the same delivery ID and runs once now.
 	if err = peer.Call(ctx, "session.send", map[string]any{"session_id": session.SessionID, "text": "合成协议请求", "client_msg_id": "smoke-one"}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if f.count("turn/start") != 2 || f.count("thread/resume") != 1 {
+	if f.Count("turn/start") != 2 || f.Count("thread/resume") != 1 {
 		t.Fatal("conflict retry did not deliver exactly one follow-up through the same owner")
 	}
 	if err = peer.Call(ctx, "session.interrupt", map[string]any{"session_id": session.SessionID}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if f.count("turn/interrupt") != 1 || f.count("thread/backgroundTerminals/clean") != 0 {
+	if f.Count("turn/interrupt") != 1 || f.Count("thread/backgroundTerminals/clean") != 0 {
 		t.Fatal("real process interrupt scope")
 	}
 }

@@ -8,7 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/captures"
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 )
 
@@ -49,7 +51,7 @@ func TestStorageChecksMatchTheCode(t *testing.T) {
 		name string
 		want []string
 	}{
-		{"a2a_tasks_state_check", []string{a2aSubmitted, a2aWorking, a2aInput, a2aAuth, a2aComplete, a2aFailed, a2aCanceled, a2aQueued}},
+		{"a2a_tasks_state_check", []string{"submitted", a2ahop.Working, a2ahop.Input, "auth_required", a2ahop.Complete, "failed", a2ahop.Canceled, relaypriority.A2AQueued}},
 		{"urgent_calls_state_check", []string{urgentcall.CallRinging, urgentcall.CallAnswered, urgentcall.CallDeclined, urgentcall.CallMissed, urgentcall.CallEnded, urgentcall.CallFailed, urgentcall.CallCancelled}},
 		{"task_plans_state_check", []string{planOpen, planStarted, planDismissed}},
 		{"assistant_captures_kind_check", captures.StoredKinds()},

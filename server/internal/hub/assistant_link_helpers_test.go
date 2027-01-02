@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 )
 
 // assistantLink as an assistant.Hub for the tests that run the assistant in-process (assistant_link_test.go,
@@ -29,7 +30,7 @@ func (l assistantLink) NotifyRequest(_ context.Context, p assistantwire.NotifyRe
 		return assistantwire.NotifyResult{}, err
 	}
 	var res assistantwire.NotifyResult
-	raw, err := json.Marshal(notifyAnswer(out))
+	raw, err := json.Marshal(pushburst.NotifyAnswer(out))
 	if err == nil {
 		err = json.Unmarshal(raw, &res)
 	}

@@ -3,6 +3,7 @@ package cardbook
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -64,7 +65,7 @@ func (b *Book) ReportAs(a *Prepared, status string) {
 
 // Refused ends a without a card.
 func (a *Prepared) Refused(r proto.Resolution) {
-	a.result, a.outcome = r, approvalops.Outcome{Text: r.Message}
+	a.result, a.outcome = r, approvalops.Outcome{Text: r.Message, RefusedWithoutCard: true}
 }
 
 // OneShot reports whether nobody is left to talk about a with.
@@ -372,11 +373,11 @@ func (r DecideResult) Notice() *TerminalNotice { return r.notice }
 // First is the status and answer that count instead, with secrets masked.
 func (r DecideResult) First() (status string, kept proto.Resolution) { return r.status, r.first }
 
-// Decide claims approval c for answer r by who. An end being published, and a question on its way, are waited for, so
+// Decide claims approval c for answer r of who. An end being published, and a question on its way, are waited for, so
 // the answer finds what they came to. refuse is why the owner may not execute anything now, nil when they may.
-func (b *Book) Decide(ctx context.Context, c *Card, r proto.Resolution, by string, matches func(proto.Interaction) bool, refuse error) DecideResult {
+func (b *Book) Decide(ctx context.Context, c *Card, r proto.Resolution, who Answerer, refuse error) DecideResult {
 	for {
-		out, wait := b.decide(c, r, by, matches, refuse)
+		out, wait := b.decide(c, r, who, refuse)
 		if wait == nil {
 			return out
 		}
@@ -388,7 +389,7 @@ func (b *Book) Decide(ctx context.Context, c *Card, r proto.Resolution, by strin
 	}
 }
 
-func (b *Book) decide(c *Card, r proto.Resolution, by string, matches func(proto.Interaction) bool, refuse error) (DecideResult, <-chan struct{}) {
+func (b *Book) decide(c *Card, r proto.Resolution, who Answerer, refuse error) (DecideResult, <-chan struct{}) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	a, ix := c.prepared, c.ix
@@ -398,7 +399,7 @@ func (b *Book) decide(c *Card, r proto.Resolution, by string, matches func(proto
 	switch {
 	case c.handedToOwner && r.AnsweredBy == proto.AnsweredByAssistant:
 		return no(cardanswer.ErrHandedToOwner)
-	case a == nil || !matches(ix):
+	case a == nil || !who.matches(ix):
 		return no(fmt.Errorf("interaction %s is %w", ix.ID, cardanswer.ErrNotPending))
 	case b.openPreparedLocked(c) == nil:
 		if a.terminal && c.resolved != nil {
@@ -421,10 +422,13 @@ func (b *Book) decide(c *Card, r proto.Resolution, by string, matches func(proto
 	if a.detachedWaitElapsedLocked(persistent, now) || a.clarifiedElapsedLocked(persistent, now) || a.oneShotElapsedLocked(ix.ExpiresAt, persistent, now) {
 		return DecideResult{deciding: DecideExpired, gen: a.decisionGen}, nil
 	}
+	if c.handedOnLocked(who) { // only while the card is open: a former supervisor hears how an ended one ended
+		return no(cardanswer.ErrHandedOn)
+	}
 	if refuse != nil {
 		return no(refuse)
 	}
-	c.claimLocked(r, by, false)
+	c.claimLocked(r, who.by, false)
 	a.terminal = true
 	a.stopTimersLocked()
 	return DecideResult{deciding: DecideWon, decision: Decision{card: c, op: a, ix: ix, clarified: a.clarified, caller: a.caller}}, nil
@@ -441,7 +445,8 @@ func (b *Book) Decided(d Decision, status, report, text string, r proto.Resoluti
 	if err == nil && r.UserAllowed() {
 		report = cmp.Or(a.reportStatus, report)
 	}
-	a.outcome, a.err, a.result = approvalops.Outcome{Text: text}, err, r
+	notApplied := err == nil && r.Dismiss && (r.Reason == "not_applied" || r.Reason == "stale")
+	a.outcome, a.err, a.result = approvalops.Outcome{Text: text, NotApplied: notApplied}, err, r
 	a.finalStatus, a.reportStatus, a.terminalErr = status, report, notice
 	c.resolution = &r
 	c.answeredBy, c.answeredReason, c.expired = r.AnsweredBy, r.Reason, false
@@ -653,4 +658,37 @@ func (b *Book) NoteOnApproval(id string, at time.Time, note func()) (proto.Inter
 	}
 	note()
 	return c.displayLocked(), true
+}
+
+// LocalPreparedCard reports whether id is a local card or a prepared card that
+// has not reached a terminal state. The durable replay uses it to avoid
+// re-running a request this manager already owns.
+func (b *Book) LocalPreparedCard(id string) bool {
+	v, ok := b.View(id)
+	return ok && (v.Local() || v.HasPrepared() && !v.PreparedTerminal())
+}
+
+// LivePreparedCreatedAt reports the creation time of a live durable prepared card.
+func (b *Book) LivePreparedCreatedAt(id string) (time.Time, bool) {
+	v, ok := b.View(id)
+	if !ok || !v.PreparedDurable() {
+		return time.Time{}, false
+	}
+	return v.Ix().CreatedAt, true
+}
+
+// ExplanationInput returns the tool input of a told, unclaimed, plain
+// permission card the owner is allowed to explain. All privacy/shape gates are
+// evaluated here so the HTTP route only decides whether the feature is on.
+func (b *Book) ExplanationInput(id string, created time.Time) (string, json.RawMessage) {
+	v, ok := b.View(id)
+	if !ok || v.Claimed() || !v.Told() {
+		return "", nil
+	}
+	ix := v.Ix()
+	if !ix.CreatedAt.Equal(created) || ix.Kind != proto.IxPermission || ix.Private || ix.Secret ||
+		len(ix.Fields) != 0 || ix.EditableText != "" {
+		return "", nil
+	}
+	return ix.ToolName, ix.ToolInput
 }

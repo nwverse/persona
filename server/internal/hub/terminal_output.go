@@ -44,7 +44,7 @@ func (h *Hub) terminalOutputTarget(m *Machine) terminalOutputTarget {
 		owner = h.devicesOwner()
 	}
 	manager := h.busWithCapability(owner, devicewire.CapabilityTerminalOutput)
-	if manager == nil || h.machineOwner(m.cfg.ID) != owner || !h.devicesUpFor(owner) {
+	if manager == nil || h.reg().MachineOwner(m.cfg.ID) != owner || !h.devicesUpFor(owner) {
 		return terminalOutputTarget{}
 	}
 	return terminalOutputTarget{m, manager, at}
@@ -138,7 +138,7 @@ func (h *Hub) terminalSocketActive(c *client) bool {
 	case <-c.done:
 		return false
 	default:
-		return !c.stopping.Load() && !c.dropped.Load() && !h.isDeviceRevoked(c.device) &&
+		return !c.stopping.Load() && !c.dropped.Load() && !h.devtok.devices.Revoked(c.device) &&
 			(c.expiresAt.IsZero() || time.Now().Before(c.expiresAt))
 	}
 }
@@ -152,8 +152,8 @@ func (h *Hub) terminalOutputAuth(ctx context.Context, c *client, asked, session,
 		c.sendTerm(reply)
 		return
 	}
-	m := h.localMachine(asked)
-	if m == nil || h.localMachine(local) != m {
+	m := h.reg().MachineByID(asked)
+	if m == nil || h.reg().MachineByID(local) != m {
 		c.sendTerm(reply)
 		return
 	}
@@ -204,8 +204,8 @@ func (h *Hub) terminalOutputCurrent(ctx context.Context, l *terminalOutputLease)
 		return false
 	}
 	_, subscribed := l.relay.subs[c][l.sub.asked]
-	m := h.localMachine(l.sub.asked)
-	return subscribed && m == l.watch.target.machine && h.localMachine(l.local) == m &&
+	m := h.reg().MachineByID(l.sub.asked)
+	return subscribed && m == l.watch.target.machine && h.reg().MachineByID(l.local) == m &&
 		h.terminalOutputTarget(m) == l.watch.target
 }
 

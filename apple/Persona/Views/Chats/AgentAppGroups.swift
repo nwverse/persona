@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// By App (#3756): the agents as someone working in the desktop apps knows them, by the app they run in. A section per

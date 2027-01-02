@@ -14,17 +14,19 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/capabilitywire"
+	"github.com/nwverse/persona/server/internal/cliwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type outboundTargetAliasStore interface {
-	UpsertOutboundTargetAlias(ctx context.Context, edge db.OutboundTargetAlias) (connectorwire.AliasStatus, bool, error)
+	UpsertOutboundTargetAlias(ctx context.Context, edge sentstore.OutboundTargetAlias) (connectorwire.AliasStatus, bool, error)
 }
 
-var _ outboundTargetAliasStore = (*db.DB)(nil)
+var _ outboundTargetAliasStore = (*sentstore.Store)(nil)
 
 // Bounds for outbound prepare fan-out and single-channel dispatch. Variables
 // so tests can tighten timeouts deterministically without sleeping.
@@ -108,7 +110,7 @@ func (h *Manager) outboundPrepare(ctx context.Context, p assistantwire.InboxOutb
 	replyTo := strings.TrimSpace(p.ReplyTo)
 	if replyTo != "" {
 		replyTo = sanitizeOutboundReplyTo(replyTo)
-		if replyTo == "" {
+		if replyTo == "" || replyTo == outboundvoice.SourceChatReplyMarker {
 			return assistantwire.InboxOutboundPrepareResult{}, errors.New("outbound prepare received invalid reply_to")
 		}
 	}
@@ -183,17 +185,20 @@ func (h *Manager) outboundPrepare(ctx context.Context, p assistantwire.InboxOutb
 	}
 	var phase2Idx []int
 	if filterConn == "" && !conflict && canonicalTarget != "" && canonicalTarget != target && prepCtx.Err() == nil {
+		phase2Req := req
+		phase2Req.Target = canonicalTarget
+		if replyTo != "" {
+			phase2Req.ReplyTo = outboundCrossChannelReplyMarker
+		}
 		for i, r := range results {
+			if r.canonicalTarget == canonicalTarget && outboundvoice.IsReplySource(p, r.connectorID, candidates[i].conn.Manifest().Proxy, r.options) {
+				phase2Req.ReplyTo = outboundvoice.SourceChatReplyMarker
+			}
 			if r.supported && r.canonicalTarget == "" && !hasEnabledOrResolvedOption(r.options) {
 				phase2Idx = append(phase2Idx, i)
 			}
 		}
 		if len(phase2Idx) > 0 {
-			phase2Req := req
-			phase2Req.Target = canonicalTarget
-			if phase2Req.ReplyTo != "" {
-				phase2Req.ReplyTo = outboundCrossChannelReplyMarker
-			}
 			var wg2 sync.WaitGroup
 			for _, idx := range phase2Idx {
 				wg2.Add(1)
@@ -202,19 +207,13 @@ func (h *Manager) outboundPrepare(ctx context.Context, p assistantwire.InboxOutb
 					res2 := invokeOutboundPrepare(prepCtx, candidates[i], phase2Req, canonicalTarget, false)
 					res2.canonicalTarget = ""
 					res2.replyPreview = ""
-					if req.ReplyInThread {
-						for j := range res2.options {
-							if !res2.options[j].Disabled {
-								res2.options[j].Disabled = true
-								res2.options[j].UnavailableReason = "cannot reply inside the original thread across channels"
-								res2.options[j].Hint = ""
-							}
-						}
-					}
 					results[i] = res2
 				}(idx)
 			}
 			wg2.Wait()
+		}
+		for _, r := range results {
+			outboundvoice.BindPeerReply(r.options, phase2Req, req)
 		}
 	}
 	h.capturePrepareTargetAliases(ctx, target, sourceAccount, canonicalTarget, conflict, results, phase2Idx)
@@ -343,6 +342,12 @@ func (h *Manager) outboundMessageChat(ctx context.Context, p assistantwire.Inbox
 // chosen (connector, option_key). It never falls back to another connector or
 // identity on failure.
 func (h *Manager) outboundSend(ctx context.Context, p assistantwire.InboxOutboundSendParams) (assistantwire.InboxOutboundSendResult, error) {
+	if p.Connector == cliwire.ConnectorID {
+		if !h.bots.admission.TryRLock() {
+			return assistantwire.InboxOutboundSendResult{Outcome: connectorwire.OutboundOutcomeUnavailable}, nil
+		}
+		defer h.bots.admission.RUnlock()
+	}
 	if h.drQuarantined() {
 		return assistantwire.InboxOutboundSendResult{
 			Outcome: connectorwire.OutboundOutcomeRefused,
@@ -404,7 +409,7 @@ func (h *Manager) outboundSend(ctx context.Context, p assistantwire.InboxOutboun
 		}, nil
 	}
 
-	if !outboundvoice.AllowsDispatch(ctx, connID, optKey, c.Manifest().Proxy) {
+	if !outboundvoice.AllowsDispatch(ctx, connID, optKey, func(held capabilitywire.Tenure) bool { return h.groupOwner(ctx, c) == held }) {
 		return assistantwire.InboxOutboundSendResult{Outcome: connectorwire.OutboundOutcomeUnavailable}, nil
 	}
 
@@ -561,21 +566,7 @@ func resolveConnectorTargetKind(opts []assistantwire.InboxOutboundOption, accoun
 }
 
 func isNativePhase1Target(opts []assistantwire.InboxOutboundOption, accountScope, target string) bool {
-	matched := filterConnectorOptionsForAccount(opts, accountScope)
-	found := false
-	for _, opt := range matched {
-		if opt.Disabled && opt.ResolvedTarget == "" {
-			continue
-		}
-		found = true
-		if opt.DispatchTarget != "" && opt.DispatchTarget != target {
-			return false
-		}
-		if opt.ResolvedTarget != "" && opt.ResolvedTarget != target {
-			return false
-		}
-	}
-	return found
+	return outboundvoice.NativeChatTarget(filterConnectorOptionsForAccount(opts, accountScope), target)
 }
 
 func resolveConnectorResolvedTarget(opts []assistantwire.InboxOutboundOption, accountScope, target string) (string, bool) {
@@ -602,7 +593,7 @@ func (h *Manager) capturePrepareTargetAliases(ctx context.Context, target, sourc
 	if h == nil || h.store == nil {
 		return
 	}
-	if _, ok := h.store.(outboundTargetAliasStore); !ok {
+	if _, ok := h.sentLedgerStore().(outboundTargetAliasStore); !ok {
 		return
 	}
 	phase2Set := map[int]bool{}
@@ -644,14 +635,14 @@ func (h *Manager) capturePrepareTargetAliases(ctx context.Context, target, sourc
 				if srcTarget == "" || srcTarget == canonicalTarget {
 					continue
 				}
-				h.recordOutboundTargetAlias(ctx, db.OutboundTargetAlias{
+				h.recordOutboundTargetAlias(ctx, sentstore.OutboundTargetAlias{
 					AccountScope: acct,
 					Kind:         srcKind,
-					Left: db.OutboundTargetAliasEndpoint{
+					Left: sentstore.OutboundTargetAliasEndpoint{
 						Connector: src.connectorID,
 						Target:    srcTarget,
 					},
-					Right: db.OutboundTargetAliasEndpoint{
+					Right: sentstore.OutboundTargetAliasEndpoint{
 						Connector: dst.connectorID,
 						Target:    canonicalTarget,
 					},
@@ -686,14 +677,14 @@ func (h *Manager) capturePrepareTargetAliases(ctx context.Context, target, sourc
 			if !ok1 || !ok2 || nativeKind != peerKind {
 				continue
 			}
-			h.recordOutboundTargetAlias(ctx, db.OutboundTargetAlias{
+			h.recordOutboundTargetAlias(ctx, sentstore.OutboundTargetAlias{
 				AccountScope: acct,
 				Kind:         nativeKind,
-				Left: db.OutboundTargetAliasEndpoint{
+				Left: sentstore.OutboundTargetAliasEndpoint{
 					Connector: native.connectorID,
 					Target:    target,
 				},
-				Right: db.OutboundTargetAliasEndpoint{
+				Right: sentstore.OutboundTargetAliasEndpoint{
 					Connector: peer.connectorID,
 					Target:    resolvedTarget,
 				},
@@ -707,7 +698,7 @@ func (h *Manager) captureSendReceiptTargetAlias(ctx context.Context, connID, opt
 	if h == nil || h.store == nil || len(receiptTarget) == 0 {
 		return
 	}
-	if _, ok := h.store.(outboundTargetAliasStore); !ok {
+	if _, ok := h.sentLedgerStore().(outboundTargetAliasStore); !ok {
 		return
 	}
 	// Reject any plugin attempting to forge cross-connector aliasing via receipt metadata;
@@ -753,14 +744,14 @@ func (h *Manager) captureSendReceiptTargetAlias(ctx context.Context, connID, opt
 			return
 		}
 	}
-	h.recordOutboundTargetAlias(ctx, db.OutboundTargetAlias{
+	h.recordOutboundTargetAlias(ctx, sentstore.OutboundTargetAlias{
 		AccountScope: effectiveScope,
 		Kind:         kind,
-		Left: db.OutboundTargetAliasEndpoint{
+		Left: sentstore.OutboundTargetAliasEndpoint{
 			Connector: connID,
 			Target:    target,
 		},
-		Right: db.OutboundTargetAliasEndpoint{
+		Right: sentstore.OutboundTargetAliasEndpoint{
 			Connector: connID,
 			Target:    conv,
 		},
@@ -768,14 +759,14 @@ func (h *Manager) captureSendReceiptTargetAlias(ctx context.Context, connID, opt
 	})
 }
 
-func (h *Manager) recordOutboundTargetAlias(ctx context.Context, edge db.OutboundTargetAlias) {
-	st, ok := h.store.(outboundTargetAliasStore)
+func (h *Manager) recordOutboundTargetAlias(ctx context.Context, edge sentstore.OutboundTargetAlias) {
+	st, ok := h.sentLedgerStore().(outboundTargetAliasStore)
 	if !ok {
 		return
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	if _, _, err := st.UpsertOutboundTargetAlias(writeCtx, edge); err != nil && !errors.Is(err, db.ErrInvalidTargetAlias) {
+	if _, _, err := st.UpsertOutboundTargetAlias(writeCtx, edge); err != nil && !errors.Is(err, sentstore.ErrInvalidTargetAlias) {
 		h.logf("extmgr: record outbound target alias (%s/%s): %v", edge.AccountScope, edge.Kind, err)
 	}
 }

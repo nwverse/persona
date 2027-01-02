@@ -251,11 +251,14 @@ struct UnifiedSidebarColumn<Agents: View>: View {
     @Environment(\.splitShowList) private var showList
     @Environment(\.duoExpandedSafeBottom) private var duoExpandedSafeBottom
     @Environment(\.duoTrailingActionRailShown) private var duoTrailingActionRailShown
+    @Environment(\.duoFoldedCodexEdge) private var duoFoldedCodexEdge
     private var inDrawer: Bool { split?.drawer == true }
+    private var isFoldedCodexDrawer: Bool { inDrawer && duoFoldedCodexEdge != nil }
     private var isRegularColumn: Bool { duoRegularWindow && !inDrawer }
+    private var pinsSideTop: Bool { isRegularColumn && split?.sideBars == true }
     private var usesDuoExpandedBottom: Bool { isRegularColumn && duoExpandedSafeBottom != nil }
     private var hidesFooterForTrailingRail: Bool {
-        DuoTrailingActionRailLayout.hidesSidebarFooter(
+        isFoldedCodexDrawer || DuoTrailingActionRailLayout.hidesSidebarFooter(
             isRegularColumn: isRegularColumn,
             trailingActionRailShown: duoTrailingActionRailShown
         )
@@ -273,6 +276,7 @@ struct UnifiedSidebarColumn<Agents: View>: View {
             // (`rowsLeading`), measured in the list below, so a head that could widen the column moved the list, which
             // moved the line, which moved the head, round and round inside one layout pass.
             persona(.header).frame(minWidth: .zero, maxWidth: .infinity)
+                .padding(.top, pinsSideTop ? SplitTopPadState.minimum : Theme.Space.flush)
             switch state.part {
             case .whole:
                 if !isRegularColumn {
@@ -283,7 +287,13 @@ struct UnifiedSidebarColumn<Agents: View>: View {
                 // fog is the Agents list's own, under the notice it floats there.
                 list(persona(.rows))
                     .frame(minHeight: .zero, maxHeight: .infinity)
-                    .overlay(alignment: .top) { ListEdgeFog(edge: .top, color: UnifiedSidebar.columnColor) }
+                    .contentMargins(.bottom, isFoldedCodexDrawer ? Theme.Shell.codexDrawerBottomFade + Theme.Space.l : Theme.Space.flush, for: .scrollContent)
+                    .overlay(alignment: .top) {
+                        if !isFoldedCodexDrawer {
+                            ListEdgeFog(edge: .top, color: UnifiedSidebar.columnColor)
+                        }
+                    }
+                    .modifier(DuoFoldedCodexListMask(edge: isFoldedCodexDrawer ? duoFoldedCodexEdge : nil))
                 SidebarNeedsJump(state: state)
             case .persona:
                 if !isRegularColumn {
@@ -296,13 +306,14 @@ struct UnifiedSidebarColumn<Agents: View>: View {
                     .frame(minHeight: .zero, maxHeight: .infinity)
                 SidebarNeedsJump(state: state)
             }
-            SidebarUsageStrip { show(.machines) }
+            SidebarUsageStrip(columnInset: state.part == .whole ? Theme.Space.l : Theme.Space.m) { show(.machines) }
             if !hidesFooterForTrailingRail {
                 persona(.footer)
                     .fixedSize(horizontal: false, vertical: true)
                     .layoutPriority(1)
             }
         }
+        .padding(duoFoldedCodexEdge == .leading ? .leading : .trailing, isFoldedCodexDrawer ? Theme.Space.s : Theme.Space.flush)
         .padding(.bottom, hidesFooterForTrailingRail
             ? DuoExpandedBottomLayout.sidebarBottomPaddingWithoutFooter(
                 duoLandscapeSafeBottom: usesDuoExpandedBottom ? duoExpandedSafeBottom : nil
@@ -310,6 +321,7 @@ struct UnifiedSidebarColumn<Agents: View>: View {
             : Theme.Space.flush)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .coordinateSpace(.named(UnifiedSidebar.columnSpace))
+        .ignoresSafeArea(.container, edges: pinsSideTop ? .top : [])
         // Typing in the page beside it brings the keyboard up under both: the column stays where it is, its foot
         // (New Chat, Search, Settings) not riding up with the keyboard (#4206, the owner). It holds no field of its own.
         // On unfolded iPhone Duo landscape, also normalize against container bottom safe area so `shellFooter` applies
@@ -317,7 +329,7 @@ struct UnifiedSidebarColumn<Agents: View>: View {
         // column passes 0 or full bottom safe area.
         .ignoresSafeArea(usesDuoExpandedBottom ? [.container, .keyboard] : .keyboard, edges: .bottom)
         .modifier(AssistantSidebarPresenters(ui: state.ui, open: open))
-        .background { UnifiedSidebar.columnColor.ignoresSafeArea() }
+        .background { (isFoldedCodexDrawer ? Color.clear : UnifiedSidebar.columnColor).ignoresSafeArea() }
         // A container: on its own the identifier went onto every element in it, the rows' own lost.
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("unified-sidebar")
@@ -376,12 +388,12 @@ struct UnifiedSidebarColumn<Agents: View>: View {
                          shownTodoID: isRegularColumn ? state.shownTodoID : nil,
                          shownDirectionID: isRegularColumn ? state.shownDirectionID : nil,
                          shownAgentKey: isRegularColumn ? (state.shownAgent ?? state.directionAgent) : nil,
-                         part: part, shared: state.ui, shownPlace: state.shownPlace,
+                         part: part, alignedColumn: isRegularColumn && state.part == .whole, shared: state.ui, shownPlace: state.shownPlace,
                          foldColumn: inDrawer ? nil : showList?.hide)
     }
 
     private func open(_ key: SessionKey) {
-        model.assistantCurrent = key
+        model.pickAssistantConversation(key)
         show(.conversation)
     }
 
@@ -464,6 +476,7 @@ struct SidebarNeedsJump: View {
 /// - On compact width (folded Duo outer screen / ordinary iPhone): restores `origin/main` behavior verbatim — visible
 ///   only when attention accounts exist and tapping navigates straight to `onOpenMachines` (no sheet).
 struct SidebarUsageStrip: View {
+    var columnInset: CGFloat = Theme.Space.m
     @Environment(AppModel.self) private var model
     @Environment(\.duoRegularWindow) private var duoRegularWindow
     @Environment(\.splitDetail) private var split
@@ -510,7 +523,7 @@ struct SidebarUsageStrip: View {
                                     .joined(separator: String(localized: ", ", comment: "Separator between parts of an accessibility label")))
                             }
                         }
-                        .padding(.horizontal, Theme.Space.m)
+                        .padding(.horizontal, columnInset)
                         .padding(.top, Theme.Space.xs)
                         .contentShape(.rect)
                     }
@@ -538,7 +551,7 @@ struct SidebarUsageStrip: View {
                         }
                         .font(Theme.Font.label)
                         .foregroundStyle(.secondary)
-                        .padding(.horizontal, Theme.Space.m)
+                        .padding(.horizontal, columnInset)
                         .padding(.top, Theme.Space.xs)
                         .contentShape(.rect)
                     }

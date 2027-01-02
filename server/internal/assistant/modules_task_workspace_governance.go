@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -106,7 +107,7 @@ func (p workspaceGovernancePort) AnswerDecision(ctx context.Context, in modapi.W
 	return reject(status, code, err)
 }
 
-func (p workspaceGovernancePort) workspaceDecisionStillPending(ctx context.Context, t Todo, _ *acceptance.Ask, _ batchDecisionItem) error {
+func (p workspaceGovernancePort) workspaceDecisionStillPending(ctx context.Context, t todobook.Todo, _ *acceptance.Ask, _ batchDecisionItem) error {
 	if !workspaceHasTaskWork(t, false) && len(p.s.loadOpenTodoRepositories(ctx, []string{t.ID})[t.ID]) == 0 {
 		return db.ErrTodoNotFound
 	}
@@ -155,7 +156,7 @@ func (p workspaceGovernancePort) TaskTimeline(ctx context.Context, id modapi.Wor
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return modapi.WorkspaceTaskTimeline{}, false, errTodosUnavailable
 	}
-	t, found := s.todoNow(id.String())
+	t, found := s.book().Now(id.String())
 	if !found {
 		return modapi.WorkspaceTaskTimeline{}, false, nil
 	}
@@ -178,7 +179,7 @@ func (p workspaceGovernancePort) ConfirmWrite(ctx context.Context, call modapi.T
 		Summary: i18n.T(p.s.lang(ctx), "assistant-tasks.workspace_write_confirm"), ToolInput: json.RawMessage(call.Args),
 		CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
 	}
-	answer, err := p.s.ask(ctx, card)
+	answer, err := p.s.Ask(ctx, card)
 	if err != nil {
 		return err
 	}

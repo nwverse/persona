@@ -406,6 +406,13 @@ func (c publicContracts) consumerDomain(root fs.FS, file, id string) string {
 	if file == name && m.declares(id) {
 		return owner
 	}
+	if strings.HasSuffix(file, ".py") && !strings.HasSuffix(file, "_test.py") && !strings.HasPrefix(filepath.Base(file), "test_") {
+		src, err := fs.ReadFile(root, file)
+		if err != nil || !pythonHubRPCHandler(string(src), id) {
+			return ""
+		}
+		return owner
+	}
 	if !strings.HasSuffix(file, ".go") || strings.HasSuffix(file, "_test.go") {
 		return ""
 	}
@@ -418,6 +425,68 @@ func (c publicContracts) consumerDomain(root fs.FS, file, id string) string {
 		return ""
 	}
 	return owner
+}
+
+// pythonHubRPCHandler recognizes a Python extension file that binds a hub-to-program
+// RPC method in a `<namespace>_methods = { ..., "<method>": <callable>, ... }` dict
+// (never in comments). This lets Python extensions (such as larkx) serve as valid
+// second-domain evidence for rpc:hub.<namespace>.<method> without weakening the bar.
+func pythonHubRPCHandler(src, id string) bool {
+	callback, hub := strings.CutPrefix(id, "rpc:hub.")
+	if !hub {
+		return false
+	}
+	namespace, method, ok := strings.Cut(callback, ".")
+	if !ok || namespace == "" || method == "" {
+		return false
+	}
+	var cleaned strings.Builder
+	for _, line := range strings.Split(src, "\n") {
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = line[:idx]
+		}
+		cleaned.WriteString(line)
+		cleaned.WriteByte('\n')
+	}
+	text := cleaned.String()
+	marker := namespace + "_methods"
+	for {
+		pos := strings.Index(text, marker)
+		if pos < 0 {
+			return false
+		}
+		rest := text[pos+len(marker):]
+		eq := strings.IndexByte(rest, '=')
+		brace := strings.IndexByte(rest, '{')
+		if eq < 0 || brace < 0 || eq > brace {
+			text = rest
+			continue
+		}
+		if strings.TrimSpace(rest[:eq]) != "" || strings.TrimSpace(rest[eq+1:brace]) != "" {
+			text = rest
+			continue
+		}
+		body := rest[brace+1:]
+		end := strings.IndexByte(body, '}')
+		if end < 0 {
+			return false
+		}
+		dictBody := body[:end]
+		for _, quote := range []string{`"` + method + `"`, `'` + method + `'`} {
+			idx := strings.Index(dictBody, quote)
+			if idx < 0 {
+				continue
+			}
+			after := strings.TrimSpace(dictBody[idx+len(quote):])
+			if strings.HasPrefix(after, ":") {
+				val := strings.TrimSpace(after[1:])
+				if val != "" && !strings.HasPrefix(val, "None") && !strings.HasPrefix(val, ",") && !strings.HasPrefix(val, "}") {
+					return true
+				}
+			}
+		}
+		text = body[end+1:]
+	}
 }
 
 // A single direct delegation cannot establish an independent production use.
@@ -700,6 +769,15 @@ func (c publicContracts) productionCall(f *ast.File, id string) bool {
 }
 
 func twoDomainProblems(root fs.FS, current publicContracts, legacy, registered, businesses, singleConsumers []string, replacementLists ...[]string) []string {
+	return twoDomainProblemsWithExtraFrozen(root, current, legacy, registered, businesses, singleConsumers, nil, replacementLists...)
+}
+
+type extraFrozenContractList struct {
+	name string
+	rows []string
+}
+
+func twoDomainProblemsWithExtraFrozen(root fs.FS, current publicContracts, legacy, registered, businesses, singleConsumers []string, extraFrozen []extraFrozenContractList, replacementLists ...[]string) []string {
 	var rows, problems []string
 	for id, file := range current.decl {
 		rows = append(rows, file+" "+id)
@@ -772,6 +850,33 @@ func twoDomainProblems(root fs.FS, current publicContracts, legacy, registered, 
 		single = append(single, row)
 	}
 	slices.Sort(single)
+	// Extra shrink-only frozen lists (e.g. historical published contracts) follow
+	// the same stale and conflict rules as single_consumer_contract.txt.
+	var extraAccounted []string
+	for _, list := range extraFrozen {
+		seen := map[string]bool{}
+		for _, row := range list.rows {
+			if seen[row] {
+				problems = append(problems, "duplicate "+list.name+" entry: "+row)
+				continue
+			}
+			seen[row] = true
+			if !slices.Contains(rows, row) {
+				problems = append(problems, "stale "+list.name+" entry: "+row)
+				continue
+			}
+			if slices.Contains(legacy, row) || slices.Contains(single, row) || slices.Contains(extraAccounted, row) {
+				problems = append(problems, list.name+" entry already listed in another frozen contract list: "+row)
+				continue
+			}
+			if slices.Contains(listed, row) || slices.Contains(replaced, row) {
+				problems = append(problems, list.name+" entry has two-domain registration: "+row)
+				continue
+			}
+			extraAccounted = append(extraAccounted, row)
+		}
+	}
+	slices.Sort(extraAccounted)
 	for _, row := range missing(listed, newRows) {
 		problems = append(problems, "stale or duplicate two_domain.txt entry: "+row)
 	}
@@ -782,6 +887,7 @@ func twoDomainProblems(root fs.FS, current publicContracts, legacy, registered, 
 	}
 	accounted := append(slices.Clone(listed), replaced...)
 	accounted = append(accounted, single...)
+	accounted = append(accounted, extraAccounted...)
 	for _, row := range missing(newRows, accounted) {
 		problems = append(problems, "missing two_domain.txt or contract_replacements.txt entry: "+row)
 	}
@@ -800,8 +906,12 @@ func TestPublicContractTwoDomains(t *testing.T) {
 	replacements := readList(t, "contract_replacements.txt")
 	frozen := frozenContracts(t, "public_contract.txt", replacementSuccessorRows(replacements))
 	singleConsumers := frozenContracts(t, "single_consumer_contract.txt")
-	for _, problem := range twoDomainProblems(root, scanPublicContracts(t, root), frozen,
-		readList(t, "two_domain.txt"), businessIDs(t), singleConsumers, replacements) {
+	publishedTerminal := frozenContracts(t, "published_terminal_contract.txt")
+	extraFrozen := []extraFrozenContractList{
+		{name: "published_terminal_contract.txt", rows: publishedTerminal},
+	}
+	for _, problem := range twoDomainProblemsWithExtraFrozen(root, scanPublicContracts(t, root), frozen,
+		readList(t, "two_domain.txt"), businessIDs(t), singleConsumers, extraFrozen, replacements) {
 		t.Error(guardDiagnostic(t.Name(), problem, "Keep single-domain behavior in its extension. Register shared capabilities in testdata/two_domain.txt or an exact frozen-predecessor rename in testdata/contract_replacements.txt and delete stale entries"))
 	}
 }
@@ -1246,6 +1356,82 @@ func TestSingleConsumerListOnlyShrinks(t *testing.T) {
 	}
 }
 
+func TestPublishedTerminalContractListOnlyShrinksAndValidates(t *testing.T) {
+	const (
+		listName = "published_terminal_contract.txt"
+		file     = "sdk/go/ext/terminal.go"
+		id       = "sdk:ext.Hub.TerminalFrame"
+		row      = file + " " + id
+		extraRow = "sdk/go/ext/terminal.go sdk:ext.Hub.TerminalExtra"
+		a        = "extensions/alpha/"
+		b        = "extensions/beta/"
+		header   = "package work\nimport \"github.com/nwverse/persona/sdk/go/ext\"\n"
+	)
+
+	t.Run("shrink-only base comparison rejects additions and allows removals", func(t *testing.T) {
+		base := row + "\n"
+		if added := frozenListAdditions([]string{row, extraRow}, contractRows(t, listLines(base))); len(added) != 1 || added[0] != extraRow {
+			t.Fatalf("new list row must fail, got %q", added)
+		}
+		if added := frozenListAdditions(nil, contractRows(t, listLines(base))); len(added) != 0 {
+			t.Fatalf("removing rows must stay allowed: %q", added)
+		}
+	})
+
+	current := newPublicContracts()
+	current.decl[id] = file
+
+	t.Run("listed contract is exempted while unlisted contract still fails", func(t *testing.T) {
+		extra := []extraFrozenContractList{{name: listName, rows: []string{row}}}
+		if got := twoDomainProblemsWithExtraFrozen(nil, current, nil, nil, nil, nil, extra); len(got) != 0 {
+			t.Fatalf("listed published contract should pass, got %q", got)
+		}
+		withExtra := newPublicContracts()
+		withExtra.decl[id] = file
+		withExtra.decl["sdk:ext.Hub.TerminalExtra"] = file
+		got := twoDomainProblemsWithExtraFrozen(nil, withExtra, nil, nil, nil, nil, extra)
+		if len(got) != 1 || !strings.Contains(got[0], "missing two_domain.txt or contract_replacements.txt entry: "+extraRow) {
+			t.Fatalf("unlisted contract must still fail, got %q", got)
+		}
+	})
+
+	t.Run("stale entry fails when contract is retired", func(t *testing.T) {
+		extra := []extraFrozenContractList{{name: listName, rows: []string{row}}}
+		got := twoDomainProblemsWithExtraFrozen(nil, newPublicContracts(), nil, nil, nil, nil, extra)
+		if len(got) != 1 || !strings.Contains(got[0], "stale "+listName+" entry: "+row) {
+			t.Fatalf("expected stale diagnostic, got %q", got)
+		}
+	})
+
+	t.Run("duplicate or overlapping frozen entry fails", func(t *testing.T) {
+		dup := []extraFrozenContractList{{name: listName, rows: []string{row, row}}}
+		got := twoDomainProblemsWithExtraFrozen(nil, current, nil, nil, nil, nil, dup)
+		if len(got) != 1 || !strings.Contains(got[0], "duplicate "+listName+" entry: "+row) {
+			t.Fatalf("expected duplicate diagnostic, got %q", got)
+		}
+		extra := []extraFrozenContractList{{name: listName, rows: []string{row}}}
+		got = twoDomainProblemsWithExtraFrozen(nil, current, []string{row}, nil, nil, nil, extra)
+		if len(got) != 1 || !strings.Contains(got[0], "already listed in another frozen contract list: "+row) {
+			t.Fatalf("expected overlap diagnostic with public_contract.txt, got %q", got)
+		}
+	})
+
+	t.Run("promoted contract in two_domain.txt conflicts until removed from frozen list", func(t *testing.T) {
+		root := fstest.MapFS{
+			a + "persona-extension.json": {Data: []byte(`{"id":"alpha"}`)},
+			b + "persona-extension.json": {Data: []byte(`{"id":"beta"}`)},
+			a + "run.go":                 {Data: []byte(header + `func run(h *ext.Hub) { _ = h.TerminalFrame(); done() }`)},
+			b + "run.go":                 {Data: []byte(header + `func runBeta(h *ext.Hub) { print(h.TerminalFrame()) }`)},
+		}
+		line := row + " " + a + "run.go " + b + "run.go"
+		extra := []extraFrozenContractList{{name: listName, rows: []string{row}}}
+		got := twoDomainProblemsWithExtraFrozen(root, current, nil, []string{line}, nil, nil, extra)
+		if len(got) != 1 || !strings.Contains(got[0], listName+" entry has two-domain registration: "+row) {
+			t.Fatalf("expected two-domain conflict diagnostic, got %q", got)
+		}
+	})
+}
+
 // A namespace may be registered to a handler function that dispatches on its
 // method argument (extensions/deploy-release-file does this for deploy.check).
 // The registration alone does not count: the handler must actually name the
@@ -1482,5 +1668,35 @@ func (v *Verifier) handleDeploy(ctx context.Context, method string, raw json.Raw
 	if got := twoDomainProblems(root, current, nil, []string{line}, nil, nil); len(got) != 1 ||
 		!strings.Contains(got[0], "independent domains") {
 		t.Fatalf("forwarding-only registration accepted: %q", got)
+	}
+}
+
+func TestTwoDomainPythonHubRPCHandlerEvidence(t *testing.T) {
+	const (
+		id   = "rpc:hub.people_lookup.resolve"
+		file = "schema/extension/people_lookup.schema.json"
+		row  = file + " " + id
+	)
+	root := fstest.MapFS{
+		"extensions/alpha/persona-extension.json": {Data: []byte(`{"id":"alpha"}`)},
+		"extensions/beta/persona-extension.json":  {Data: []byte(`{"id":"beta"}`)},
+		"extensions/alpha/main.go": {Data: []byte(`package main
+import "github.com/nwverse/persona/sdk/go/ext"
+func program() ext.Program {
+	return ext.Program{Namespaces: map[string]ext.Handler{"people_lookup": ext.Methods{"resolve": nil}}}
+}`)},
+		"extensions/beta/src/connector.py": {Data: []byte("class C:\n    def __init__(self):\n        self.people_lookup_methods = {\n            \"resolve\": self._resolve,\n        }\n")},
+	}
+	current := newPublicContracts()
+	current.decl[id] = file
+	line := row + " extensions/alpha/main.go extensions/beta/src/connector.py"
+	if got := twoDomainProblems(root, current, nil, []string{line}, nil, nil); len(got) != 0 {
+		t.Fatalf("python hub RPC evidence rejected: %q", got)
+	}
+	// Comments or None bindings must not count.
+	root["extensions/beta/src/connector.py"] = &fstest.MapFile{Data: []byte("# self.people_lookup_methods = {\"resolve\": fn}\nself.people_lookup_methods = {\"resolve\": None}\n")}
+	if got := twoDomainProblems(root, current, nil, []string{line}, nil, nil); len(got) != 1 ||
+		!strings.Contains(got[0], "independent domains") {
+		t.Fatalf("comment/None python binding accepted: %q", got)
 	}
 }

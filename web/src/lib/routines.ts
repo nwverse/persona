@@ -124,40 +124,12 @@ export interface Task {
   run_machine_id?: string;
   run_session_id?: string;
   run_launcher?: string;
-  /** Read-only (#8045): the kinds of task this task's own runs may start without the plan card, each a trust key
-   *  ("machine|folder|read" or "…|edit", as Settings › Assistant's remembered rules). Only the owner adds to it, by
-   *  ticking it on one of its runs' cards; the editor shows it and removes kinds (DELETE …/start-grant), never saves it. */
-  start_grant?: StartGrant | null;
   /** The domain space (track slug) the task runs in (#13529): "" is the assistant's own space, "health" the health
    *  space, any other slug a track with a directory. Sent on POST/PUT as `space`; `topic_policy` (`new`/`continue`) is
    *  the write-only name for `fresh_each_run`. */
   space?: string;
 }
 
-export interface StartGrant {
-  kinds: string[];
-  granted_at?: string;
-}
-
-/** One kind of a start grant, as the editor names it: the computer, the folder (it covers the folders under it), and
- *  whether the tasks only read. A key whose computer and folder can't be told apart (one of them holds "|") keeps it
- *  whole as the place, with no computer. */
-export interface GrantKind {
-  key: string;
-  machine: string;
-  folder: string;
-  readonly: boolean;
-}
-
-export function grantKinds(task: Pick<Task, "start_grant">): GrantKind[] {
-  return (task.start_grant?.kinds ?? []).filter((key) => typeof key === "string" && key).map((key) => {
-    const parts = key.split("|");
-    const mode = parts.length > 1 ? parts[parts.length - 1] : "";
-    const readonly = mode === "read";
-    if (parts.length === 3 && (mode === "read" || mode === "edit")) return { key, machine: parts[0], folder: parts[1], readonly };
-    return { key, machine: "", folder: mode === "read" || mode === "edit" ? parts.slice(0, -1).join("|") : key, readonly };
-  });
-}
 
 export interface RunHistory {
   runs?: Run[];
@@ -171,6 +143,8 @@ export function historyRuns(reply: RunHistory): Run[] {
 
 export interface Run {
   phase?: string;
+  progress_saved?: boolean;
+  waiting_at_exit?: boolean;
   delivery_unknown?: boolean;
   origin_machine_id?: string;
   origin_session_id?: string;
@@ -773,17 +747,18 @@ export function runStatusWord(r: RunEvidence): string {
 }
 
 /** "Run manually" / the error / "On time" / "21 seconds late" / "3 minutes late" / "2 hours late". */
-export function runDetail(r: Run): string {
+export function runDetail(r: Run, statusShown = false): string {
   let detail: string;
   const phase = runPhase(r);
-  if (phase === "accepted" || phase === "running" || phase === "unconfirmed") detail = runStatusWord(r);
-  else if (phase === "failed" || phase === "skipped") detail = r.owner_skipped ? runStatusWord(r) : r.error || runStatusWord(r);
-  else if (r.quiet) detail = r.summary ? `${runStatusWord(r)} · ${r.summary}` : runStatusWord(r);
+  const status = statusShown ? "" : runStatusWord(r);
+  if (phase === "accepted" || phase === "running" || phase === "unconfirmed") detail = status;
+  else if (phase === "failed" || phase === "skipped") detail = r.owner_skipped ? status : r.error || status;
+  else if (r.quiet) detail = [status, r.summary].filter(Boolean).join(" · ");
   else if (r.summary) detail = r.summary;
   else if (r.manual) detail = t("lib-routines.run_manual");
   else {
     const at = parseTime(r.at), due = parseTime(r.due);
-    if (!at || !due) detail = runStatusWord(r);
+    if (!at || !due) detail = status;
     else {
       const late = (at.getTime() - due.getTime()) / 1000;
       if (late < 5) detail = t("lib-routines.run_on_time");
@@ -792,7 +767,7 @@ export function runDetail(r: Run): string {
       else detail = t("lib-routines.late_hours", { count: Math.floor(late / 3600) });
     }
   }
-  if (r.compatibility_fallback === "legacy_task_execution") return `${detail} · ${t("lib-routines.run_legacy_fallback")}`;
+  if (r.compatibility_fallback === "legacy_task_execution") return [detail, t("lib-routines.run_legacy_fallback")].filter(Boolean).join(" · ");
   return detail;
 }
 

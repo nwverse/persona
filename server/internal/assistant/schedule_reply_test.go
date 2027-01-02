@@ -5,7 +5,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"testing"
 	"time"
 
@@ -38,7 +37,7 @@ func scheduledReplyFleet(t *testing.T, st Store) (*Service, *fakeHub, *fleetDevs
 func TestProseReplyQuietFreshRunDoesNotBecomeBusy(t *testing.T) {
 	s, f, d := scheduledReplyFleet(t, nil)
 	x := newQuietFixture(t, s, f, func(task *schedule.Task) { task.FreshEachRun = true })
-	machine, _ := s.fleetMachine("server")
+	machine, _ := s.fleetMachineByID("server", false)
 	x.done.Cwd = machine.AssistantCwd()
 	working := x.done
 	working.Status = proto.StatusWorking
@@ -90,7 +89,7 @@ func TestInferredCardLegacyUpgradeUnblocksFreshRun(t *testing.T) {
 func inferredCardLegacyUpgrade(t *testing.T, by string) {
 	st := &scheduledReplyStore{fleetMem: newFleetMem(), workStore: &workMemStore{}}
 	s, f, d := scheduledReplyFleet(t, st)
-	machine, _ := s.fleetMachine("server")
+	machine, _ := s.fleetMachineByID("server", false)
 	now := time.Now().UTC()
 	const sid = "previous-scheduled-run"
 	done := proto.Session{SessionID: sid, Cwd: machine.AssistantCwd(), Status: proto.StatusDone, UpdatedAt: now}
@@ -136,7 +135,7 @@ func inferredCardLegacyUpgrade(t *testing.T, by string) {
 
 func TestProseReplyFreshRunStillWaitsForRealApproval(t *testing.T) {
 	s, f, d := scheduledReplyFleet(t, nil)
-	machine, _ := s.fleetMachine("server")
+	machine, _ := s.fleetMachineByID("server", false)
 	done := proto.Session{SessionID: "approval-run", Cwd: machine.AssistantCwd(), Status: proto.StatusDone, UpdatedAt: time.Now()}
 	f.setSessions("server", done)
 	d.setSessions("server", []proto.Session{done})
@@ -154,7 +153,13 @@ func TestProseReplyFreshRunStillWaitsForRealApproval(t *testing.T) {
 	if !s.schedule().SessionBusy(t.Context(), "server", done.SessionID) {
 		t.Fatal("real approval is not busy")
 	}
-	if _, err := runNow(t, s, "routine"); !errors.Is(err, schedule.ErrTaskBusy) {
-		t.Fatalf("fresh run bypassed real approval: %v", err)
+	// The unanswered approval card no longer stalls a fresh-each-run task: the occurrence starts in a new
+	// conversation, while the old card stays pending and is never answered on the owner's behalf.
+	next, err := runNow(t, s, "routine")
+	if err != nil || next.SessionID == "" || next.SessionID == done.SessionID {
+		t.Fatalf("fresh run should start a new conversation past the pending approval: %+v %v", next, err)
+	}
+	if _, ok := s.pendingIx("real-approval"); !ok {
+		t.Fatal("the old approval card must remain pending after the rerun")
 	}
 }

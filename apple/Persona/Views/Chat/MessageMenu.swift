@@ -220,6 +220,7 @@ final class MessageMenu {
         guard let lift else { return }
         // All of them then: the words move as the rest comes in.
         guard lift.bar.rest == nil else { return readLift { [weak self] _ in self?.selectInPlace(at: nil) } }
+        guard MessageActionBar.hasSelectableText(lift.bar) else { return }
         Haptics.tap()
         withAnimation(Theme.Motion.state) { inPlace = InPlaceSelect(at: point) }
     }
@@ -527,9 +528,6 @@ private struct MessageLongPress<P: View>: ViewModifier {
                 #if DEBUG
                 .modifier(LiftLinesReader { [id] in LiftLines.shared.chat[id] = $0 })
                 #endif
-                .onGeometryChange(for: LiftPlace.Frames.self) { g in
-                    LiftPlace.Frames(global: g.frame(in: .global), row: g.frame(in: .named(MessageMenu.row)))
-                } action: { place.frames = $0 }
                 .gesture(LongPressAt(changed: menu.pressChanged) { p in
                     if let opens, opens() { return } // it opened (with its own tap of the haptics), no bar
                     Haptics.tap()
@@ -541,16 +539,25 @@ private struct MessageLongPress<P: View>: ViewModifier {
                     guard on, menu.lift?.bar.id != id else { return }
                     if menu.selectAfterLift == id {
                         guard bar?.showsShortcuts == true else { return }
-                        menu.anchor = CGPoint(x: place.frames.row.midX, y: place.frames.row.midY)
                     }
                     capturing = true
                 }
                 .background {
                     if capturing {
-                        EnvironmentCapture { env in
-                            capturing = false
-                            place.environment = env
-                            lift(menu)
+                        GeometryReader { g in
+                            let frames = LiftPlace.Frames(
+                                global: g.frame(in: .global), // perf-ok: mounted only for one frame while capturing a long-pressed message
+                                row: g.frame(in: .named(MessageMenu.row))
+                            )
+                            EnvironmentCapture { env in
+                                capturing = false
+                                place.frames = frames
+                                place.environment = env
+                                if menu.selectAfterLift == id {
+                                    menu.anchor = CGPoint(x: frames.row.midX, y: frames.row.midY)
+                                }
+                                lift(menu)
+                            }
                         }
                     }
                 }
@@ -778,10 +785,18 @@ struct MessageActionBar: View {
         }
     }
 
+    /// Whether `bar` has text that can be selected in place (or deferred full text still to be loaded).
+    /// Image-only messages (`text: ""`, `rest == nil`) have no `.selectableInLift` overlay and hide Select Text.
+    static func hasSelectableText(_ bar: MessageBarInfo) -> Bool {
+        !bar.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || bar.rest != nil
+    }
+
     /// How many actions the bar has for this message.
-    static func count(id: String, isUser: Bool, menu: MessageMenu, pending: Bool = false, deletes: Bool = false, item: Item? = nil) -> Int {
-        if pending { return 3 + (deletes ? 1 : 0) }
-        return 4
+    static func count(id: String, isUser: Bool, menu: MessageMenu, pending: Bool = false, deletes: Bool = false,
+                      item: Item? = nil, selectableText: Bool = true) -> Int {
+        let select = selectableText ? 1 : 0
+        if pending { return 2 + select + (deletes ? 1 : 0) }
+        return 3 + select
             + (editAction(id: id, isUser: isUser, menu: menu, pending: pending) != nil ? 1 : 0)
             + (forks(id: id, isUser: isUser, menu: menu) ? 1 : 0)
             + (rewinds(id: id, isUser: isUser, menu: menu, item: item) ? 1 : 0)
@@ -870,7 +885,7 @@ struct MessageActionBar: View {
                 menu.copy(menu.textWithPages(copied ?? text, for: bar), asMarkdown: !isUser, to: pasteboard)
             })
         }
-        if shows(.selectText) {
+        if shows(.selectText), Self.hasSelectableText(bar) {
             all.append(Action(placement: .selectText, title: String(localized: "Select Text [Message Menu 4d8efc]"),
                               symbol: Theme.Icon.select, closes: false) {
                 if pinned {
@@ -1153,10 +1168,11 @@ private struct MessagePinnedActions: View {
                         action.perform()
                     } label: {
                         ThemedIcon(action.symbol)
-                            .font(Theme.Font.secondary)
+                            .font(Theme.MessageActionIcon.font)
+                            .imageScale(Theme.MessageActionIcon.scale)
                             .foregroundStyle(action.tint.map { AnyShapeStyle($0) }
                                 ?? AnyShapeStyle(action.dimmed ? HierarchicalShapeStyle.tertiary : .secondary))
-                            .tapTargetFrame()
+                            .tapTargetFrame(drawn: Theme.MessageActionIcon.tapTarget)
                             .contentShape(.rect)
                     }
                     .buttonStyle(.plain)

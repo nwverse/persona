@@ -44,6 +44,7 @@ extension AppModel {
     @discardableResult
     func settleSend(_ key: SessionKey, _ id: UUID, _ outcome: SendOutcome) -> SendOutcome? {
         guard !isDeletedConversation(key) else { return nil }
+        defer { if botBlocks.shuts(chat: key) { stopOutbox(key) } } // it does not wait for a blocked bot
         let store = chat(key)
         // Echo can remove the pending bubble before the HTTP response. Its acknowledgement must not disappear.
         store.settleSendFeedback(id, state: outcome.state)
@@ -184,7 +185,11 @@ extension AppModel {
     /// and after each catch-up: the hub could not be asked, or was still at it.
     func askAboutFailed() {
         for (key, store) in chats where isLive(key.group) {
-            for message in store.pending where message.state == .failed && message.wordsSeen == true { Task { await askAboutFailed(key, message.id) } }
+            // The chat of a blocked bot is not read, so no copy comes: the hub's receipt alone tells of a message there.
+            let shut = botBlocks.shuts(chat: key)
+            for message in store.pending where message.state == .failed && (message.wordsSeen == true || shut && message.mayHaveArrived == true) {
+                Task { await askAboutFailed(key, message.id) }
+            }
         }
     }
 
@@ -395,7 +400,7 @@ extension AppModel {
     }
 
     private func outboxCanFlush(_ key: SessionKey, _ store: ChatStore) -> Bool {
-        guard latest(key)?.unlisted != true, nextWaiting(key, store) != nil,
+        guard latest(key)?.unlisted != true, !botBlocks.shuts(chat: key), nextWaiting(key, store) != nil,
               effortRequests[key] == nil, latest(key)?.pendingEffort == nil else { return false }
         return !store.pending.contains { $0.state == .sending && $0.requiredEffort != nil }
     }
@@ -421,7 +426,7 @@ extension AppModel {
     /// The first dispatch and debounced saves must reach disk in order, even for a large outbox.
     func writeOutbox() {
         let list = Set(chats.keys).union(echoed.keys).flatMap { key in outboxMessages(key).map { OutboxEntry(key: key, message: $0) } }
-        StateCache.saveIfChanged(Self.outboxName, list, in: stateFolder)
+        LocalStateStore.saveIfChanged(Self.outboxName, list, in: stateFolder)
     }
 
     /// At launch: what was still going out comes back as waiting (a resend carries the same id, so one that did
@@ -430,7 +435,7 @@ extension AppModel {
     /// (#1455). One whose copy is already in the chat's cache does not come back: copies are looked for only among
     /// the items that arrive from now on, and it showed twice until its wait ran out.
     func restoreOutbox() {
-        for e in StateCache.load(Self.outboxName, as: [OutboxEntry].self, in: stateFolder) ?? [] {
+        for e in LocalStateStore.loadMigratingFromStateCache(Self.outboxName, as: [OutboxEntry].self, in: stateFolder) ?? [] {
             guard !isDeletedConversation(e.key) else { continue }
             var msg = e.message
             switch msg.state {

@@ -1,6 +1,7 @@
 package cardroute
 
 import (
+	"reflect"
 	"testing"
 	"time"
 )
@@ -204,30 +205,35 @@ func TestBindsWakeOccurrence(t *testing.T) {
 	}
 }
 
-func TestSnapshotRestoreOnlySameRungAndFullValue(t *testing.T) {
+func TestRestoreOnlyWhileTheRouteIsAsTheMoveLeftIt(t *testing.T) {
 	now := time.Now()
-	r := Ask("t", "h", []string{"h", "h2"}, []string{"a", "b"}, now)
-	r.reminders = 2
-	r.parked = true
-	snap := r.Snapshot()
-	// Mutate after the snapshot: a transfer moves the rung and changes values.
-	r.MoveRung("c", "h3")
-	r.BindTodo("other")
-	if r.RestoreAt(snap, "b") {
-		t.Fatal("restore must refuse when the route is no longer at the snapshot rung")
-	}
-	if r.At() != "c" || r.Todo() != "other" {
-		t.Fatal("refused restore must leave the moved route untouched")
-	}
-	// A route still at the moved rung but the snapshot expects that rung restores fully.
-	r2 := Ask("t", "h", []string{"h"}, []string{"a"}, now)
-	s2 := r2.Snapshot()
-	r2.MoveRung("a", "h") // same rung name, new instance shape
-	if !r2.RestoreAt(s2, "a") {
-		t.Fatal("same rung restore should apply")
-	}
-	if r2.Todo() != "t" || r2.Len() != 1 || r2.MachineAt() != "h" {
-		t.Fatal("full value not restored")
+	for name, tc := range map[string]struct {
+		since func(*Route)
+		back  bool
+	}{
+		"nothing since":          {func(*Route) {}, true},
+		"its hold paused":        {func(r *Route) { r.PauseHold(now.Add(time.Minute)) }, true},
+		"it was delivered":       {func(r *Route) { r.MarkDeliveredFor("t", "c") }, false},
+		"moved on":               {func(r *Route) { r.MoveRung("d", "h") }, false},
+		"a new stay there":       {func(r *Route) { r.Retarget("c", "other", now.Add(time.Minute)) }, false},
+		"parked and reminded":    {func(r *Route) { r.ParkAtSupervisor(now) }, false},
+		"bound to another to-do": {func(r *Route) { r.BindTodo("other") }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := Ask("t", "h", []string{"h", "h2"}, []string{"a", "b"}, now)
+			r.reminders, r.parked = 2, true
+			before := r.Snapshot()
+			r.MoveRung("c", "h3")
+			left := r.Snapshot()
+			tc.since(r)
+			want := r.Snapshot()
+			if tc.back {
+				want = before
+			}
+			if got := r.Restore(before, left); got != tc.back || !reflect.DeepEqual(r.Snapshot(), want) {
+				t.Fatalf("restored %v to %+v, want %v and %+v", got, r.Snapshot(), tc.back, want)
+			}
+		})
 	}
 }
 
@@ -254,5 +260,61 @@ func TestClimbTaskLadderExtendsAndAdvances(t *testing.T) {
 	}
 	if r.MachineAt() != "ms" {
 		t.Fatal("new rung machine wrong")
+	}
+}
+
+func TestRestoreAllowsStandalonePauseOnly(t *testing.T) {
+	now := time.Now()
+	r := Internal("", "h", "a", now.Add(5*time.Minute), now)
+	r.MarkBounded()
+	before := r.Snapshot()
+	r.MoveRung("b", "h")
+	left := r.Snapshot()
+	if !r.PauseStandalone(now.Add(2*time.Minute), time.Hour, now.Add(2*time.Hour), 2*time.Minute) {
+		t.Fatal("PauseStandalone should pause a bounded standalone route")
+	}
+	if !r.Restore(before, left) {
+		t.Fatal("Restore must accept PauseStandalone clock shift")
+	}
+
+	r2 := Internal("", "h", "a", now.Add(5*time.Minute), now)
+	r2.MarkBounded()
+	before2 := r2.Snapshot()
+	r2.MoveRung("b", "h")
+	left2 := r2.Snapshot()
+	r2.BecomeStandalone(now.Add(time.Minute))
+	if r2.Restore(before2, left2) {
+		t.Fatal("Restore must reject explicit BecomeStandalone release")
+	}
+}
+
+func TestBindsWakeUsesExtendedStandaloneUntilAndMonotonicSince(t *testing.T) {
+	now := time.Now()
+	r := Internal("", "h", "a", now.Add(5*time.Minute), now)
+	r.MarkBounded()
+
+	// Pause at +2m extends effective deadline from +5m to +7m.
+	if !r.PauseStandalone(now.Add(2*time.Minute), time.Hour, now.Add(2*time.Hour), 2*time.Minute) {
+		t.Fatal("PauseStandalone at +2m should pause")
+	}
+	if !r.BindsWake("a", now, false, now.Add(6*time.Minute)) {
+		t.Fatal("BindsWake must stay valid during extended pause window (+6m < +7m)")
+	}
+	if r.BindsWake("a", now, false, now.Add(7*time.Minute)) {
+		t.Fatal("BindsWake must expire at extended deadline (+7m)")
+	}
+
+	// Out-of-order (+1m) and duplicate (+2m) ticks must not rewind since or inflate hold.
+	if !r.PauseStandalone(now.Add(time.Minute), time.Hour, now.Add(2*time.Hour), 2*time.Minute) {
+		t.Fatal("out-of-order PauseStandalone should be idempotent")
+	}
+	if !r.PauseStandalone(now.Add(2*time.Minute), time.Hour, now.Add(2*time.Hour), 2*time.Minute) {
+		t.Fatal("duplicate PauseStandalone should be idempotent")
+	}
+	if !r.PauseStandalone(now.Add(3*time.Minute), time.Hour, now.Add(2*time.Hour), 2*time.Minute) {
+		t.Fatal("PauseStandalone at +3m should extend by 1m to +8m")
+	}
+	if want := now.Add(8 * time.Minute); !r.StandaloneUntil().Equal(want) {
+		t.Fatalf("StandaloneUntil after 2m->1m->2m->3m = %v, want %v", r.StandaloneUntil(), want)
 	}
 }

@@ -16,10 +16,17 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory/logicalhistorytest"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/sharedresources"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/chatsearch/searchtext"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
@@ -177,10 +184,8 @@ func logicalPair(t *testing.T, engine string, source ...string) (*Service, *fake
 	if err := d.AdoptConversation(ctx, "server", "side-chat", "one", src, "h1"); err != nil {
 		t.Fatal(err)
 	}
-	p, _ := json.Marshal(logicalSwitchRequest{OperationID: "operation", ExpectedEpoch: 1, MachineID: "server", Launcher: engine, Model: "target-model", Effort: "medium"})
-	if err := d.BeginConversationSwitch(ctx, "server", "side-chat", db.ConversationSwitch{OperationID: "operation", ExpectedEpoch: 1, SourceSegment: "one", Request: p}); err != nil {
-		t.Fatal(err)
-	}
+	p, _ := json.Marshal(convswitch.LogicalSwitchRequest{OperationID: "operation", ExpectedEpoch: 1, MachineID: "server", Launcher: engine, Model: "target-model", Effort: "medium"})
+	mustDo(t, d.BeginConversationSwitch(ctx, "server", "side-chat", db.ConversationSwitch{OperationID: "operation", ExpectedEpoch: 1, SourceSegment: "one", Request: p}))
 	if err := d.PutConversationHandoff(ctx, "server", "side-chat", "operation", json.RawMessage(`{"summary":"fake source summary","recent":[{"role":"user","text":"same conversation"}]}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -213,18 +218,18 @@ func activatePair(t *testing.T, d *db.DB) *db.LogicalConversation {
 
 func logicalSummaryTestTimeout(t *testing.T, d time.Duration) {
 	t.Helper()
-	old := logicalSummaryTimeout
-	logicalSummaryTimeout = d
-	t.Cleanup(func() { logicalSummaryTimeout = old })
+	old := logicalhistory.SummaryTimeout
+	logicalhistory.SummaryTimeout = d
+	t.Cleanup(func() { logicalhistory.SummaryTimeout = old })
 }
 
+type mainHandoff = logicalhistorytest.MainHandoff
+
 func logicalSummaryTestHandoff() mainHandoff {
-	h := mainHandoff{}
-	h.Recent = append(h.Recent, struct {
+	return mainHandoff{Recent: []struct {
 		Role string `json:"role"`
 		Text string `json:"text"`
-	}{Role: "user", Text: "fake recent turn"})
-	return h
+	}{{Role: "user", Text: "fake recent turn"}}}
 }
 
 // machineFallbackTestRig sets up a multi-machine conversation-switch fixture backed by real Postgres,
@@ -287,7 +292,7 @@ func newMachineFallbackRig(t *testing.T) *machineFallbackTestRig {
 		r.mu.Lock()
 		sup := r.supervisionOK[machine]
 		r.mu.Unlock()
-		return segmentTarget{Registered: true, Engine: engine, SupervisionPolicy: sup, Prepare: true}, nil
+		return devicewire.SegmentTarget{Registered: true, Engine: engine, SupervisionPolicy: sup, Prepare: true}, nil
 	})
 
 	base.f.answerNode("assistant.segment.prepare", func(machine string, raw json.RawMessage) (any, error) {
@@ -598,24 +603,21 @@ func automaticCloseout(waiting, artifact string, evidence map[string]any) string
 	return body + "</closeout>"
 }
 
-func automaticFixture(t *testing.T, reply string) (*Service, *fakeHub, Todo, proto.Session, time.Time) {
+func automaticFixture(t *testing.T, reply string) (*Service, *fakeHub, todobook.Todo, proto.Session, time.Time) {
 	t.Helper()
 	s, f, task, c, _ := mechanicalFixture(t)
 	holdDigest(s)
 	now := time.Now().UTC().Truncate(time.Second)
 	c.UpdatedAt, c.LastText = now.Add(-time.Hour), reply
 	f.setSessions("box", c)
-	task.Delivery = nil
-	task.Origin, task.PRURL = "conv1", ""
+	task.Delivery, task.Origin, task.PRURL = nil, "conv1", ""
 	task.Supervision.UpdatedAt = now.Add(-2 * time.Hour)
-	s.todos.mu.Lock()
 	copy := copyTodoLocked(&task)
-	s.todos.todos[task.ID] = &copy
-	s.todos.mu.Unlock()
+	seedTodoMap(s, map[string]*todobook.Todo{task.ID: &copy})
 	return s, f, task, c, now
 }
 
-func automaticMetadata(t *testing.T, v *Supervision) map[string]any {
+func automaticMetadata(t *testing.T, v *todobook.Supervision) map[string]any {
 	t.Helper()
 	if v == nil || len(v.Reviews) == 0 {
 		t.Fatal("automatic parking did not persist a review")
@@ -641,7 +643,7 @@ func externalPRParkArgs(source string) map[string]any {
 	evidence := testParkEvidence("external_event", "the upstream change", source, "The PR becomes terminal")
 	evidence["pr_event"] = "terminal"
 	return map[string]any{"verdict": "parked", "reason": "Waiting for the recorded external object",
-		"waiting_on": parkExternalEvent, "until": "2d",
+		"waiting_on": todobook.ParkExternalEvent, "until": "2d",
 		"evidence": evidence}
 }
 
@@ -652,7 +654,7 @@ type externalPRForge struct {
 	before   func()
 }
 
-func (f *externalPRForge) PRStatus(_ context.Context, repo string, number int) (TodoPRStatus, error) {
+func (f *externalPRForge) PRStatus(_ context.Context, repo string, number int) (stages.TodoPRStatus, error) {
 	f.calls = append(f.calls, fmt.Sprintf("%s#%d", repo, number))
 	if f.before != nil {
 		before := f.before
@@ -660,12 +662,12 @@ func (f *externalPRForge) PRStatus(_ context.Context, repo string, number int) (
 		before()
 	}
 	if repo == "example/app" && number == 12 {
-		return TodoPRStatus{State: f.terminal}, nil
+		return stages.TodoPRStatus{State: f.terminal}, nil
 	}
-	return TodoPRStatus{State: "open", HeadOID: "other-head"}, nil
+	return stages.TodoPRStatus{State: "open", HeadOID: "other-head"}, nil
 }
 
-func externalPRReceipt(t *testing.T, task Todo) map[string]any {
+func externalPRReceipt(t *testing.T, task todobook.Todo) map[string]any {
 	t.Helper()
 	raw, _ := json.Marshal(task.Supervision.Reviews)
 	var reviews []map[string]any
@@ -732,32 +734,40 @@ func personReplyObservation(now time.Time) map[string]any {
 	}
 }
 
-func parkPersonReply(t *testing.T, s *Service, todo Todo, now time.Time) {
+func parkPersonReply(t *testing.T, s *Service, todo todobook.Todo, now time.Time) {
 	t.Helper()
 	if _, err := reviewErr(s, todo.ID, personReplyParkArgs(now)); err != nil {
 		t.Fatalf("park person reply task: %v", err)
 	}
-	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
-		p := v.parking()
-		if p == nil || len(v.Reviews) == 0 {
-			return false
+	cur := mustResident(t, s, todo.ID)
+
+	ledger := todobook.Supervision{}
+	if cur.Supervision != nil {
+		ledger = *cur.Supervision
+	}
+	supChanged := true
+	p := ledger.Parking()
+	if p == nil || len(ledger.Reviews) == 0 {
+		supChanged = false
+	} else {
+		ledger.Reviews[len(ledger.Reviews)-1].At = personReplyParkAt(now)
+	}
+	if supChanged {
+		if _, _, err := seedSupervisionValue(context.Background(), s, todo.ID, ledger); err != nil {
+			t.Fatalf("set deterministic park time: %v", err)
 		}
-		v.Reviews[len(v.Reviews)-1].At = personReplyParkAt(now)
-		return true
-	}); err != nil {
-		t.Fatalf("set deterministic park time: %v", err)
 	}
 }
 
 // parkFor parks the supervised task of newSupervisedService for what, waiting on on, until until.
 func parkFor(t *testing.T, s *Service, id, what, on, until string) {
 	t.Helper()
-	if on == parkOwnerPriority {
+	if on == todobook.ParkOwnerPriority {
 		seedLegacyPark(t, s, id, what, on, until)
 	} else {
 		kind, target, sourceURL, wake := "person_reply", "the design team", "", "The design team replies with the requested decision"
 		switch on {
-		case parkExternalEvent:
+		case todobook.ParkExternalEvent:
 			kind, target, sourceURL, wake = "external_event", "the upstream release", "https://example.com/releases/next", "The upstream release is published"
 		case parkDate:
 			kind, target, sourceURL, wake = "date", "the agreed date", "https://example.com/events/agreed-window", "The recorded date arrives"
@@ -773,7 +783,7 @@ func parkFor(t *testing.T, s *Service, id, what, on, until string) {
 			t.Fatal(err)
 		}
 	}
-	if cur := todoNow(s, id); cur.Supervision.state(cur) != reviewParked {
+	if cur := todoNow(s, id); cur.Supervision.StateOf(cur) != todobook.ReviewParked {
 		t.Fatalf("not parked: %+v", cur.Supervision)
 	}
 }
@@ -812,9 +822,9 @@ func (d *ledgerDown) PutTodoSupervision(ctx context.Context, r db.TodoSupervisio
 // requireParkEnded checks the one change besides its receipt that ending a park makes to review history (#10798):
 // the park that ended records park_ended_at, no earlier than the park and no later than the wake. It returns after
 // with that field reset, so the caller still compares every other field with before.
-func requireParkEnded(t *testing.T, before *Supervision, after []TaskReview, wokeBy time.Time) []TaskReview {
+func requireParkEnded(t *testing.T, before *todobook.Supervision, after []todobook.TaskReview, wokeBy time.Time) []todobook.TaskReview {
 	t.Helper()
-	park := before.parking()
+	park := before.Parking()
 	if park == nil {
 		t.Fatal("no current park to end")
 	}
@@ -829,7 +839,7 @@ func requireParkEnded(t *testing.T, before *Supervision, after []TaskReview, wok
 			continue
 		}
 		ended++
-		if r.Verdict != reviewParked || !r.At.Equal(park.At) || !was.ParkEndedAt.IsZero() {
+		if r.Verdict != todobook.ReviewParked || !r.At.Equal(park.At) || !was.ParkEndedAt.IsZero() {
 			t.Fatalf("park_ended_at changed on review %d (%s at %v, was %v), not on the park that ended (at %v)",
 				i, r.Verdict, r.At, was.ParkEndedAt, park.At)
 		}
@@ -885,9 +895,9 @@ func seedLegacyPark(t *testing.T, s *Service, id, reason, waitingOn, until strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.updateSupervision(context.Background(), id, func(v *Supervision) bool {
-		v.State = reviewParked
-		v.Reviews = append(v.Reviews, TaskReview{At: at, Verdict: reviewParked, Reason: reason, Until: deadline, WaitingOn: waitingOn, Parks: 1})
+	if _, _, err := s.updateSupervision(context.Background(), id, func(v *todobook.Supervision) bool {
+		v.State = todobook.ReviewParked
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: at, Verdict: todobook.ReviewParked, Reason: reason, Until: deadline, WaitingOn: waitingOn, Parks: 1})
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -931,7 +941,7 @@ type spaceA2AStore struct {
 
 func (st *spaceA2AStore) Tracks(context.Context) ([]db.Track, error) { return st.rows, nil }
 
-func spaceA2AFixture(t *testing.T) (s *Service, h *a2aTestHub, st *spaceA2AStore, space, other, main, peer a2aRef) {
+func spaceA2AFixture(t *testing.T) (s *Service, h *a2aTestHub, st *spaceA2AStore, space, other, main, peer a2ahop.Ref) {
 	t.Helper()
 	st = &spaceA2AStore{memA2AStore: newMemA2AStore(), rows: []db.Track{
 		{Slug: "qa-notes", Kind: trackKindSpace, Title: "QA notes", Template: trackTemplateSpace, Revision: 1},
@@ -942,8 +952,8 @@ func spaceA2AFixture(t *testing.T) (s *Service, h *a2aTestHub, st *spaceA2AStore
 	h = &a2aTestHub{fakeHub: f}
 	f.hello.Agents.A2A = assistantwire.A2AConfig{}
 	f.hello.Assistant.MachineID, f.hello.Assistant.Machines = "mac", []string{"mac"}
-	space, other, main = a2aRef{"mac", "space-0001"}, a2aRef{"mac", "space-0002"}, a2aRef{"mac", "main-0001"}
-	peer = a2aRef{"box", "runtime.peer-0001"}
+	space, other, main = a2ahop.Ref{"mac", "space-0001"}, a2ahop.Ref{"mac", "space-0002"}, a2ahop.Ref{"mac", "main-0001"}
+	peer = a2ahop.Ref{"box", "runtime.peer-0001"}
 	f.sessions["mac"] = []proto.Session{
 		{SessionID: space.Session, Assistant: true, Space: "qa-notes", Status: proto.StatusIdle, Agent: "claude", PermissionMode: "acceptEdits"},
 		{SessionID: other.Session, Assistant: true, Space: "qa-other", Status: proto.StatusIdle, Agent: "claude"},
@@ -959,7 +969,7 @@ func spaceA2AFixture(t *testing.T) (s *Service, h *a2aTestHub, st *spaceA2AStore
 	return s, h, st, space, other, main, peer
 }
 
-func spaceA2ACall(t *testing.T, s *Service, from a2aRef, tool string, args map[string]any) proto.ToolResult {
+func spaceA2ACall(t *testing.T, s *Service, from a2ahop.Ref, tool string, args map[string]any) proto.ToolResult {
 	t.Helper()
 	raw, err := json.Marshal(args)
 	if err != nil {
@@ -968,29 +978,29 @@ func spaceA2ACall(t *testing.T, s *Service, from a2aRef, tool string, args map[s
 	return s.mcpCall(t.Context(), from.Machine, from.Session, tool, raw, false)
 }
 
-func processMemA2A(t *testing.T, s *Service, st *memA2AStore, cfg assistantwire.A2AConfig, id string) *a2aTask {
+func processMemA2A(t *testing.T, s *Service, st *memA2AStore, cfg assistantwire.A2AConfig, id string) *a2ahop.Task {
 	t.Helper()
 	return a2aProcessOne(t, s, st, cfg, id)
 }
 
-func a2aProcessOne(t *testing.T, s *Service, st a2aStore, cfg assistantwire.A2AConfig, id string) *a2aTask {
+func a2aProcessOne(t *testing.T, s *Service, st a2ahop.Store, cfg assistantwire.A2AConfig, id string) *a2ahop.Task {
 	t.Helper()
 	ctx := t.Context()
-	task, err := decodeA2A(st.A2AGet(ctx, id))
+	task, err := a2ahop.DecodeA2A(st.A2AGet(ctx, id))
 	if err != nil || task == nil {
 		t.Fatalf("get task %s: %v %v", id, task, err)
 	}
-	if err := s.a2aProcess(ctx, st, cfg, task); err != nil {
+	if err := s.a2aHop.A2AProcess(ctx, st, cfg, task); err != nil {
 		t.Fatal(err)
 	}
-	task, err = decodeA2A(st.A2AGet(ctx, id))
+	task, err = a2ahop.DecodeA2A(st.A2AGet(ctx, id))
 	if err != nil || task == nil {
 		t.Fatalf("get processed task %s: %v %v", id, task, err)
 	}
 	return task
 }
 
-func a2aAssistantWakeFixture(t *testing.T) (*Service, *a2aTestHub, *memA2AStore, assistantwire.A2AConfig, a2aCaller, a2aRef) {
+func a2aAssistantWakeFixture(t *testing.T) (*Service, *a2aTestHub, *memA2AStore, assistantwire.A2AConfig, a2ahop.Caller, a2ahop.Ref) {
 	t.Helper()
 	st := newMemA2AStore()
 	f := newFakeHub()
@@ -998,8 +1008,8 @@ func a2aAssistantWakeFixture(t *testing.T) (*Service, *a2aTestHub, *memA2AStore,
 	cfg := assistantwire.A2AConfig{Machines: []string{"mac", "box"}, PublicURL: "https://persona.example.com"}
 	f.hello.Agents.A2A = cfg
 	f.hello.Assistant.MachineID, f.hello.Assistant.Machines = "mac", []string{"mac"}
-	caller := a2aRef{"box", "agent-0001"}
-	target := a2aRef{"mac", "main-0001"}
+	caller := a2ahop.Ref{"box", "agent-0001"}
+	target := a2ahop.Ref{"mac", "main-0001"}
 	f.sessions[caller.Machine] = []proto.Session{
 		{SessionID: caller.Session, Status: proto.StatusWorking, Agent: "codex"},
 	}
@@ -1230,24 +1240,24 @@ func createdCard(s *Service, ix proto.Interaction) proto.Interaction {
 	if ix.CreatedAt.IsZero() {
 		ix.CreatedAt = time.Now().UTC()
 	}
-	return s.bindInteractionTodo(context.Background(), ix)
+	return s.BindInteractionTodo(context.Background(), ix)
 }
 
 // Agent-send wake helpers shared with the untagged supervisor_follow_up_test.go and the fleet cluster tests.
 // They live in this untagged testkit file so every shard build can resolve them (TestAssistantShardRefs).
-func pendingAgentSendWakes(s *Service) []superviseSignal {
+func pendingAgentSendWakes(s *Service) []supervisequeue.Signal {
 	s.supervise.mu.Lock()
 	defer s.supervise.mu.Unlock()
-	var wakes []superviseSignal
+	var wakes []supervisequeue.Signal
 	for _, g := range s.supervise.pending {
-		if g.Kind == sigAgentSendReplies {
+		if g.Kind == supervisequeue.SigAgentSendReplies {
 			wakes = append(wakes, g)
 		}
 	}
 	return wakes
 }
 
-func expectAgentSendWake(t *testing.T, s *Service, self, todo string, details ...string) superviseSignal {
+func expectAgentSendWake(t *testing.T, s *Service, self, todo string, details ...string) supervisequeue.Signal {
 	t.Helper()
 	wakes := pendingAgentSendWakes(s)
 	if len(wakes) != 1 || wakes[0].To != self || wakes[0].Todo != todo {
@@ -1271,23 +1281,21 @@ func itemReads(f *fakeHub) int {
 	return f.itemReads
 }
 
-// taskLedger is every todo as stored (the user's own included: todosOf leaves them out) and every item of these
-// conversations' feeds, for a before and after that a send must leave alone.
+// taskLedger is every todo as stored (the user's own included: ConversationHistory leaves them out) and every item of
+// these conversations' feeds, for a before and after that a send must leave alone.
 func taskLedger(t *testing.T, s *Service, convs ...string) string {
 	t.Helper()
-	s.todos.mu.RLock()
-	todos := make([]Todo, 0, len(s.todos.todos))
-	for _, td := range s.todos.todos {
-		copy := copyTodoLocked(td)
+	todos := s.book().TreeRows()
+	for i := range todos {
+		copy := todos[i]
 		if copy.Supervision != nil {
 			// These snapshots guard ownership and lifecycle; task_followup_test.go checks send receipts separately.
 			copy.Supervision.FollowedUpAt = nil
 		}
-		todos = append(todos, copy)
+		todos[i] = copy
 	}
-	s.todos.mu.RUnlock()
-	slices.SortFunc(todos, func(a, b Todo) int { return strings.Compare(a.ID, b.ID) })
-	feeds := map[string][]FeedItem{}
+	slices.SortFunc(todos, func(a, b todobook.Todo) int { return strings.Compare(a.ID, b.ID) })
+	feeds := map[string][]assistantwire.FeedItem{}
 	for _, c := range convs {
 		items, _, err := s.feed(t.Context(), c, time.Time{})
 		if err != nil {

@@ -23,7 +23,12 @@ func TestMachineAgentCLIRoutesGateAndInvalidate(t *testing.T) {
 	newMux := func(full bool, responder func(w http.ResponseWriter, r *http.Request, method string, params any, outdated string) (json.RawMessage, bool)) *http.ServeMux {
 		mux := http.NewServeMux()
 		RegisterMachineToolchainRoutes(mux, MachineOpsDeps{
-			FullDevice:   func(*http.Request) bool { return full },
+			Role: func(*http.Request) string {
+				if full {
+					return RoleFull
+				}
+				return RoleAnswer
+			},
 			Actor:        func(*http.Request) string { return "dev-1" },
 			MachineOwner: func(string) string { return assistantwire.AssistantID },
 			CallBus: func(_ context.Context, managerID, method string, params, _ any) error {

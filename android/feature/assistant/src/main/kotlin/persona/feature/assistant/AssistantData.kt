@@ -6,6 +6,7 @@ import androidx.compose.ui.res.stringResource
 import persona.core.contracts.Session
 import persona.core.contracts.Item
 import persona.core.contracts.AgentState
+import persona.core.contracts.CoreText
 import persona.core.contracts.SessionKey
 import persona.core.contracts.ExternalDirection
 import persona.core.contracts.api.AssistantRepository
@@ -26,6 +27,7 @@ import persona.core.designsystem.LocalizedFormats
 import persona.core.designsystem.PendingStatus
 import persona.core.designsystem.Status
 import persona.core.designsystem.StatusLineState
+import persona.core.designsystem.resolve
 import persona.core.designsystem.shownName
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -53,7 +55,6 @@ internal data class ConversationGroups(
     val externalDirections: Map<String, ExternalDirection> = emptyMap(),
     /** Active leader session ids before query filtering on [directions], so search rows know leader state too. */
     val leaderIds: Set<String> = directions.mapTo(HashSet()) { it.sessionId },
-    val conversationTreeEnabled: Boolean = false,
     val mainSession: SessionKey? = main?.key,
     /** Ordinary pinned conversations in newest-first order (#31269), resolved before Recent filtering and limit. */
     val pinned: List<Session> = emptyList(),
@@ -74,16 +75,9 @@ internal data class ConversationGroups(
     /** True where directions share the conversation lists (orthogonal pins, #32533), so a group can show them. */
     val directionsGroupable: Boolean = false,
 ) {
-    val conversationHomes get() = tree?.takeIf { conversationTreeEnabled && it.conversationHomes }
-
-    val secretary get() = conversationHomes?.secretary?.takeIf { it.id == mainSession?.sessionId }
-
     val pinnedKeys: Set<SessionKey> get() = pinned.mapTo(HashSet()) { it.key }
 
     val groupDefinitions: List<ConversationGroup> get() = effectiveGroups
-
-    fun conversationHome(session: Session) =
-        conversationHomes?.conversation(session.sessionId)?.takeUnless { session.archived }
 }
 
 /** How many chats the drawer's Recent lists (#4922, the web's `RECENT_LIMIT`, iOS). */
@@ -182,22 +176,8 @@ internal fun eligibleRecentConversations(snapshot: AssistantSnapshot): List<Sess
         .let { orderConversations(it, snapshot.conversationOrder) }
 }
 
-private fun sliceRecentConversations(
-    ordered: List<Session>,
-    snapshot: AssistantSnapshot,
-    limit: Int,
-    conversationTreeEnabled: Boolean,
-): List<Session> {
-    val tree = snapshot.directionTree?.takeIf { conversationTreeEnabled && it.conversationHomes }
-    return if (tree == null) ordered.take(limit)
-    else {
-        val running = tree.conversations.filter { it.running }.mapTo(HashSet()) { it.id }
-        ordered.filterIndexed { index, session -> index < limit || session.sessionId in running }
-    }
-}
-
-internal fun recentConversations(snapshot: AssistantSnapshot, limit: Int = RECENT_LIMIT, conversationTreeEnabled: Boolean = false): List<Session> =
-    sliceRecentConversations(eligibleRecentConversations(snapshot), snapshot, limit, conversationTreeEnabled)
+internal fun recentConversations(snapshot: AssistantSnapshot, limit: Int = RECENT_LIMIT): List<Session> =
+    eligibleRecentConversations(snapshot).take(limit)
 
 /** Saved chats first; unknown saved ids are skipped here, and new chats follow in the existing activity-time order. */
 internal fun orderConversations(activityOrdered: List<Session>, savedOrder: List<String>?): List<Session> {
@@ -213,7 +193,6 @@ internal fun conversationGroups(
     query: String,
     words: ConversationWords,
     activeTag: String? = null,
-    conversationTreeEnabled: Boolean = false,
 ): ConversationGroups {
     // Filter the source snapshot once so main, directions, Recent and All chats all use the same exact tag match,
     // and none of them lists a side chat.
@@ -279,9 +258,9 @@ internal fun conversationGroups(
         val eligible = eligibleRecentConversations(filtered)
         if (effectiveGroups.isNotEmpty()) {
             val partitioned = partitionConversationsByGroup(eligible, effectiveGroups, Session::tags)
-            partitioned.sections to sliceRecentConversations(partitioned.ungrouped, filtered, RECENT_LIMIT, conversationTreeEnabled)
+            partitioned.sections to partitioned.ungrouped.take(RECENT_LIMIT)
         } else {
-            emptyList<ConversationGroupSection<Session>>() to sliceRecentConversations(eligible, filtered, RECENT_LIMIT, conversationTreeEnabled)
+            emptyList<ConversationGroupSection<Session>>() to eligible.take(RECENT_LIMIT)
         }
     } else {
         emptyList<ConversationGroupSection<Session>>() to emptyList()
@@ -294,7 +273,6 @@ internal fun conversationGroups(
         background = background,
         externalDirections = shownExternal,
         leaderIds = leaderIds,
-        conversationTreeEnabled = conversationTreeEnabled,
         mainSession = filtered.mainSession,
         pinned = pinned,
         pinnedIds = pinnedIds,
@@ -308,11 +286,20 @@ internal fun conversationGroups(
 }
 
 /**
- * What a leader's row says in words (#4331): its tasks waiting on you, 「等你 2」, null while none do. What runs under it
- * is the row's spinner alone ([LeaderCounts.running]), never 「在做 N」 as well (#6626: one meaning, one expression).
+ * What a leader's row says in words (#4331), split by emphasis: [SidebarCountsLabel.urgent] for tasks waiting on you,
+ * 「等你 2」, and [SidebarCountsLabel.deferred] for Can wait decisions listed neutrally. What runs under it is the
+ * row's spinner alone ([LeaderCounts.running]), never 「在做 N」 as well (#6626: one meaning, one expression).
  */
+internal fun leaderCountsParts(counts: LeaderCounts?, resources: android.content.res.Resources): SidebarCountsLabel {
+    if (counts == null) return SidebarCountsLabel()
+    val urgent = counts.needsYou.takeIf { it > 0 }?.let { resources.getString(R.string.assistant_leader_needs_you, it) }
+    val deferred = counts.canWait.takeIf { it > 0 }
+        ?.let { CoreText.of(CoreText.Key.DirectionCountDeferred, it).resolve(resources) }
+    return SidebarCountsLabel(urgent = urgent, deferred = deferred)
+}
+
 internal fun leaderCountsLabel(counts: LeaderCounts?, resources: android.content.res.Resources): String? =
-    counts?.needsYou?.takeIf { it > 0 }?.let { resources.getString(R.string.assistant_leader_needs_you, it) }
+    leaderCountsParts(counts, resources).combined
 
 @StringRes
 internal fun greeting(hour: Int): Int = when (hour) {

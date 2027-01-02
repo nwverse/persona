@@ -63,12 +63,13 @@ type pendingOncallEscalation struct {
 	Attempts     int                          `json:"attempts,omitempty"`
 }
 
-// PresenceOf builds UrgentCallPresence from desktop activity, calendar, active recording, and item state.
-func PresenceOf(desktop bool, cal *prompts.SnapshotCalendar, activeRec, handled bool, now time.Time) assistantwire.UrgentCallPresence {
+// PresenceOf builds UrgentCallPresence from desktop activity, calendar, active recording, inbox read state and item state.
+func PresenceOf(desktop bool, cal *prompts.SnapshotCalendar, activeRec, handled, inboxReady bool, now time.Time) assistantwire.UrgentCallPresence {
 	return assistantwire.UrgentCallPresence{
 		DesktopActive: desktop,
 		InMeeting:     activeRec || ActiveMeeting(cal, now),
 		ItemHandled:   handled,
+		InboxReady:    inboxReady,
 	}
 }
 
@@ -93,21 +94,16 @@ func ActiveMeeting(cal *prompts.SnapshotCalendar, now time.Time) bool {
 }
 
 // NewOncallInput constructs an UrgentCallOncallInput from an inbox item's structured oncall fields.
-func NewOncallInput(key, source, title, summary, preview string, oc *connectorwire.OncallSignal, assigned, mentioned, handled bool) assistantwire.UrgentCallOncallInput {
+func NewOncallInput(key, source, title, summary, preview string, oc *connectorwire.OncallSignal, assigned, mentioned, handled, trusted bool) assistantwire.UrgentCallOncallInput {
 	if summary == "" {
 		summary = preview
 	}
 	return assistantwire.UrgentCallOncallInput{
-		ItemKey: key, Source: source, Title: title, Summary: summary,
+		ItemKey: key, Source: source, Title: title, Summary: summary, Trusted: trusted,
 		SenderApp: oc.SenderApp, SenderName: oc.SenderName, Chat: oc.Chat, ChatName: oc.ChatName, TicketRef: oc.TicketRef,
 		Severity: oc.Severity, Assigned: oc.Assigned || assigned, Mentioned: oc.Mentioned || mentioned, Handled: handled,
 		SentAt: oc.SentAt,
 	}
-}
-
-// isBuiltinLarkCLISource accepts ONLY the built-in larkcli connector (S11), never arbitrary external connectors.
-func isBuiltinLarkCLISource(source string) bool {
-	return strings.EqualFold(strings.TrimSpace(source), "larkcli")
 }
 
 func severityAllowed(sev, minSev connectorwire.OncallSeverity) bool {
@@ -157,7 +153,7 @@ func EvaluateOncall(
 	if in.Handled || presence.ItemHandled {
 		return false, SkipAlreadyHandled
 	}
-	if !isBuiltinLarkCLISource(in.Source) {
+	if !in.Trusted {
 		return false, SkipNoRule
 	}
 	if ok, reason := trustedSourceAllowed(trig, in.SenderApp, in.Chat); !ok {
@@ -245,8 +241,9 @@ func (s *Component) RecordOncallCandidates(ctx context.Context, candidates []con
 }
 
 func (s *Component) redactOncallNotice(ctx context.Context, conv, title, body string) (string, string) {
-	if space, _ := s.host.SelfSpace(ctx, conv); s.host.ExitRedacts(ctx, title+"\n"+body, conv, space) {
-		return s.host.RedactedNotice(ctx, s.host.Lang(ctx), space)
+	redTitle, redBody, redaction := s.host.RedactNotice(ctx, conv, title, body)
+	if redaction != NoticeUnredacted {
+		return redTitle, redBody
 	}
 	return title, body
 }
@@ -265,7 +262,7 @@ func (s *Component) enqueueObserveRetries(ctx context.Context, items []assistant
 	scheduled := 0
 	s.observeMu.Lock()
 	for _, in := range items {
-		if in.ItemKey == "" || in.Handled || !isBuiltinLarkCLISource(in.Source) {
+		if in.ItemKey == "" || in.Handled || !in.Trusted {
 			continue
 		}
 		if !in.Severity.Known() || (!in.Assigned && !in.Mentioned) {
@@ -360,7 +357,7 @@ func (s *Component) observeFallback(ctx context.Context, in assistantwire.Urgent
 		s.host.Logf("assistant: urgent_call oncall observe fallback skipped (severity=%s reason=%s)", in.Severity, reasonObservedMeanwhile)
 		return false
 	}
-	s.host.NorthStarNoted()
+	s.northStarNoted()
 	s.host.WorkEvent(machine, conv, SkippedEvent, map[string]any{
 		"reason": reason,
 		"rule":   string(assistantwire.UrgentTriggerOncall),
@@ -550,7 +547,7 @@ func (s *Component) observeOncall(ctx context.Context, items []assistantwire.Urg
 				}
 				continue
 			}
-			if !set.Enabled || !trig.Enabled || !isBuiltinLarkCLISource(in.Source) {
+			if !set.Enabled || !trig.Enabled || !in.Trusted {
 				continue
 			}
 			if ok, _ := trustedSourceAllowed(trig, in.SenderApp, in.Chat); !ok {
@@ -737,7 +734,8 @@ func (s *Component) removePendingEscalation(ctx context.Context, key string, mar
 // If the owner already handled the alert or another path removed it from rt.Pending concurrently, it neither
 // resurrects the entry nor sends a fallback push.
 func (s *Component) deferOrFallbackDue(ctx context.Context, p pendingOncallEscalation, reason string, now time.Time) time.Time {
-	if s.host.Presence(ctx, now, p.Key).ItemHandled {
+	presence := s.host.Presence(ctx, now, p.Key)
+	if presence.InboxReady && presence.ItemHandled {
 		s.removePendingEscalation(ctx, p.Key, false, now)
 		s.host.Logf("assistant: urgent_call oncall skipped (severity=%s reason=%s)", p.Severity, SkipAlreadyHandled)
 		return time.Time{}
@@ -774,7 +772,7 @@ func (s *Component) deferOrFallbackDue(ctx context.Context, p pendingOncallEscal
 	if err == nil && !existed {
 		return time.Time{}
 	}
-	s.host.NorthStarNoted()
+	s.northStarNoted()
 	s.host.WorkEvent(string(p.Machine), string(p.Conversation), SkippedEvent, map[string]any{
 		"reason": reason,
 		"rule":   string(assistantwire.UrgentTriggerOncall),
@@ -838,6 +836,12 @@ func (s *Component) processPendingEscalations(ctx context.Context, now time.Time
 	loc := s.host.Location(ctx)
 	for _, p := range due {
 		presence := s.host.Presence(ctx, now, p.Key)
+		if !presence.InboxReady {
+			// The inbox was not read successfully, so a missing item is not proof it was handled. Keep the escalation
+			// and retry with the existing backoff instead of deleting it (the restart missed-call bug).
+			next = earliestTime(next, s.deferOrFallbackDue(ctx, p, "inbox_unread", now))
+			continue
+		}
 		recent, rerr := st.UrgentCallsSince(ctx, s.startOfDay(ctx, now).Add(-24*time.Hour))
 		if rerr != nil {
 			next = earliestTime(next, s.deferOrFallbackDue(ctx, p, "calls_read_failed", now))
@@ -845,7 +849,7 @@ func (s *Component) processPendingEscalations(ctx context.Context, now time.Time
 		}
 		in := assistantwire.UrgentCallOncallInput{
 			ItemKey:      p.Key,
-			Source:       "larkcli",
+			Trusted:      true,
 			Title:        p.Title,
 			Summary:      p.Summary,
 			SenderApp:    p.SenderApp,
@@ -863,7 +867,7 @@ func (s *Component) processPendingEscalations(ctx context.Context, now time.Time
 		ok, reason := EvaluateOncall(set, in, presence, recent, now, loc)
 		if !ok {
 			s.removePendingEscalation(ctx, p.Key, false, now)
-			s.host.NorthStarNoted()
+			s.northStarNoted()
 			s.host.WorkEvent(string(p.Machine), string(p.Conversation), SkippedEvent, map[string]any{
 				"reason": reason,
 				"rule":   string(assistantwire.UrgentTriggerOncall),

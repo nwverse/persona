@@ -10577,6 +10577,10 @@
       "value": "{count} need you"
     },
     {
+      "name": "directions_count_deferred",
+      "value": "{count} deferred"
+    },
+    {
       "name": "directions_count_active",
       "value": "{count} active"
     },
@@ -12478,7 +12482,7 @@
     },
     {
       "name": "browser_qr_scan",
-      "value": "Scan browser sign-in code"
+      "value": "Scan to sign in on the web"
     },
     {
       "name": "browser_qr_scan_web",

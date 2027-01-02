@@ -15,6 +15,30 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 )
 
+func TestRecomputeProvenanceExpandsThreeLevelsOfAncestors(t *testing.T) {
+	st := &State{Version: Version, Entries: map[string]*entry.Entry{
+		"e-bottom": {
+			ID: "e-bottom", Facet: entry.Interaction, Grain: entry.Action, Status: entry.Stable,
+			ObservedUserWeeks: []string{"2026-W49"},
+			Evidence:          []entry.Evidence{{Source: entry.SrcAgent, Ref: "agents/host-a/ses-auto", Day: "2026-12-02", N: 1}},
+		},
+		"e-middle": {
+			ID: "e-middle", Facet: entry.Interaction, Grain: entry.Class, Status: entry.Stable,
+			Members: []string{"e-bottom"}, ObservedUserWeeks: []string{"2026-W49"},
+		},
+		"e-top": {
+			ID: "e-top", Facet: entry.Judgement, Grain: entry.Class, Status: entry.Stable,
+			Members: []string{"e-middle"}, ObservedUserWeeks: []string{"2026-W49"},
+		},
+	}}
+	rep, _, _ := RecomputeProvenanceCacheForEntries(st, map[string]bool{"e-bottom": true})
+	for _, id := range []string{"e-bottom", "e-middle", "e-top"} {
+		if got := st.Entries[id].ObservedUserWeeks; len(got) != 0 {
+			t.Fatalf("%s retained stale weeks %v; report=%+v", id, got, rep)
+		}
+	}
+}
+
 func TestEnsureProvenanceCacheRecomputesAndIsIdempotent(t *testing.T) {
 	st := &State{
 		Version: Version,
@@ -119,6 +143,13 @@ func TestEnsureProvenanceCacheRecomputesAndIsIdempotent(t *testing.T) {
 	rep2 := EnsureProvenanceCache(st)
 	if !rep2.Skipped || rep2.EntriesUpdated != 0 {
 		t.Fatalf("second EnsureProvenanceCache was not a no-op: %+v", rep2)
+	}
+
+	// A v1 cache must rerun once after the schema/provenance change.
+	st.ProvenanceCacheVersion = 1
+	rep3 := EnsureProvenanceCache(st)
+	if rep3.Skipped || rep3.VersionFrom != 1 || rep3.VersionTo != CurrentProvenanceCacheVersion || rep3.EntriesScanned == 0 {
+		t.Fatalf("v1 EnsureProvenanceCache did not recompute: %+v", rep3)
 	}
 }
 

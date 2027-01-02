@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -110,7 +111,7 @@ func seedGenericDMItem(t *testing.T, st *autoAgentMemStore, id, thread, contextT
 		"kind":       assistant.KindDM,
 		"title":      "DM " + id,
 		"sender":     "Bob",
-		"tier":       assistant.TierAction,
+		"tier":       record.TierAction,
 		"summary":    "Summary " + id,
 		"last":       "m1",
 		"triaged_at": "m1",
@@ -357,8 +358,8 @@ func TestServiceActiveChatCooldownAndManualBypass(t *testing.T) {
 		// Seed an open DM item and an item whose newest message was Persona's own send.
 		seedGenericDMItem(t, st, "example:chat:active:1", "chat:active", "Hey, are you free?", now, nil)
 		seedGenericDMItem(t, st, "example:chat:ownsend:1", "chat:ownsend", "Question from colleague", now, func(row map[string]any) {
-			row["handling"] = map[string]any{"owner": "assistant", "state": assistant.HandlingWaiting, "machine_id": "server", "session_id": "s-own"}
-			row["agent"] = map[string]any{"state": assistant.AgentSkipped, "machine_id": "server", "session_id": "s-own", "of": "m1", "sent_of": "m1"}
+			row["handling"] = map[string]any{"owner": "assistant", "state": record.HandlingWaiting, "machine_id": "server", "session_id": "s-own"}
+			row["agent"] = map[string]any{"state": record.AgentSkipped, "machine_id": "server", "session_id": "s-own", "of": "m1", "sent_of": "m1"}
 		})
 		hub := newAutoAgentHub(assistantwire.InboxConfig{
 			Agent: assistantwire.InboxAgentConfig{
@@ -471,7 +472,7 @@ func TestServiceActiveChatCooldownAndManualBypass(t *testing.T) {
 		// Seed newer open item :1 (settled by DoneReplied to arm 180s cooldown) and older failed item :2 on chat:cool-retry.
 		seedGenericDMItem(t, st, "example:chat:cool-retry:1", "chat:cool-retry", "Initial retry DM", now, nil)
 		seedGenericDMItem(t, st, "example:chat:cool-retry:2", "chat:cool-retry", "Retry me now", now.Add(-time.Minute), func(row map[string]any) {
-			row["handling"] = map[string]any{"owner": "manager", "state": assistant.HandlingFailed, "error": "previous error"}
+			row["handling"] = map[string]any{"owner": "manager", "state": record.HandlingFailed, "error": "previous error"}
 			row["agent"] = map[string]any{"state": assistant.AgentFailed, "of": "m1", "debounce_until": now.Add(2 * time.Minute)}
 		})
 		hub := newAutoAgentHub(assistantwire.InboxConfig{
@@ -600,9 +601,9 @@ func TestServiceHardBrakeOnRepliedAndMarkedDone(t *testing.T) {
 		st := newAutoAgentMemStore()
 		now := time.Now().UTC()
 		seedGenericDMItem(t, st, "example:chat:brake:1", "chat:brake", "Please check the logs", now, func(row map[string]any) {
-			row["handling"] = map[string]any{"owner": "assistant", "state": assistant.HandlingAgent, "machine_id": "server", "session_id": "twin-brake"}
+			row["handling"] = map[string]any{"owner": "assistant", "state": record.HandlingAgent, "machine_id": "server", "session_id": "twin-brake"}
 			row["agent"] = map[string]any{
-				"state":           assistant.AgentRunning,
+				"state":           record.AgentRunning,
 				"machine_id":      "server",
 				"session_id":      "twin-brake",
 				"of":              "m1",
@@ -616,10 +617,10 @@ func TestServiceHardBrakeOnRepliedAndMarkedDone(t *testing.T) {
 			}
 			row["chain"] = []map[string]any{{
 				"id":   "c1",
-				"kind": assistant.ChainAgent,
+				"kind": record.ChainAgent,
 				"at":   now,
 				"text": "Started sub-session",
-				"link": map[string]any{"type": assistant.LinkSession, "machine_id": "server", "session_id": "auto-sub-1"},
+				"link": map[string]any{"type": record.LinkSession, "machine_id": "server", "session_id": "auto-sub-1"},
 			}}
 		})
 		hub := newAutoAgentHub(assistantwire.InboxConfig{
@@ -666,7 +667,7 @@ func TestServiceHardBrakeOnRepliedAndMarkedDone(t *testing.T) {
 			chain, _ := row["chain"].([]any)
 			for _, rawEntry := range chain {
 				e, _ := rawEntry.(map[string]any)
-				if e["kind"] == assistant.ChainAgentStopped {
+				if e["kind"] == record.ChainAgentStopped {
 					if link, _ := e["link"].(map[string]any); link != nil && link["session_id"] == "auto-sub-1" {
 						return true
 					}
@@ -709,9 +710,9 @@ func TestServiceHardBrakeOnRepliedAndMarkedDone(t *testing.T) {
 		now := time.Now().UTC()
 		// Notice: auto_agent_notify is absent because this Agent was manually started by the owner!
 		seedGenericDMItem(t, st, "example:chat:manual-heavy:1", "chat:manual-heavy", "Deploy refactor", now, func(row map[string]any) {
-			row["handling"] = map[string]any{"owner": "assistant", "state": assistant.HandlingAgent, "machine_id": "server", "session_id": "twin-manual"}
+			row["handling"] = map[string]any{"owner": "assistant", "state": record.HandlingAgent, "machine_id": "server", "session_id": "twin-manual"}
 			row["agent"] = map[string]any{
-				"state":           assistant.AgentRunning,
+				"state":           record.AgentRunning,
 				"machine_id":      "server",
 				"session_id":      "twin-manual",
 				"of":              "m1",
@@ -719,10 +720,10 @@ func TestServiceHardBrakeOnRepliedAndMarkedDone(t *testing.T) {
 			}
 			row["chain"] = []map[string]any{{
 				"id":   "c-heavy",
-				"kind": assistant.ChainAgent,
+				"kind": record.ChainAgent,
 				"at":   now,
 				"text": "User confirmed heavy Agent",
-				"link": map[string]any{"type": assistant.LinkSession, "machine_id": "server", "session_id": "manual-heavy-agent"},
+				"link": map[string]any{"type": record.LinkSession, "machine_id": "server", "session_id": "manual-heavy-agent"},
 			}}
 		})
 		hub := newAutoAgentHub(assistantwire.InboxConfig{

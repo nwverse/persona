@@ -22,6 +22,7 @@ val coreInputs = files(
     coreWorkspace.file("rust-toolchain.toml"),
     fileTree(coreWorkspace.dir("crates")) { include("**/*.rs", "**/Cargo.toml", "**/*.h") },
     coreWorkspace.file("scripts/build-android.sh"),
+    coreWorkspace.file("scripts/check-android-sort-shadow.py"),
 )
 val nativeOutput = objects.directoryProperty().convention(layout.buildDirectory.dir("native/jni"))
 val nativeReports = objects.directoryProperty().convention(layout.buildDirectory.dir("reports/native"))
@@ -92,7 +93,25 @@ abstract class BuildAndroidCore : Exec() {
             val output = process.inputStream.bufferedReader().readText()
             val exit = process.waitFor()
             output.lineSequence().filter { it.isNotEmpty() }.forEach(logger::lifecycle)
-            check(exit == 0) { "Release sort-shadow native export check failed\n$output" }
+            check(exit == 0) { "Release native export check failed\n$output" }
+        }
+        // Check the built library, not just the requested Cargo features. A missing counter breaks the shared
+        // androidTest code at runtime. A one-ABI Debug build must only inspect its selected library.
+        if (cargoProfile.get() == "android-dev" || "android-attribution" in cargoFeatures.get().split(',')) {
+            for (abi in abis.get()) {
+                val library = jniDirectory.get().file("$abi/libpersona_core.so").asFile
+                val process = ProcessBuilder("$prebuilt/bin/" + NativeHost.executable("llvm-readelf"),
+                    "--dyn-syms", "--wide", library.absolutePath).redirectErrorStream(true).start()
+                val output = process.inputStream.bufferedReader().readText()
+                check(process.waitFor() == 0) { "Cannot inspect instrumentation exports for $abi" }
+                val prefix = "Java_persona_core_rustcore_NativeDiagnostics_"
+                val methods = output.lineSequence().map { it.trimEnd().substringAfterLast(' ') }
+                    .filter { it.startsWith(prefix) }.map { it.removePrefix(prefix) }.toSet()
+                check(methods == setOf("enableDiagnostics", "flushDiagnostic", "diagnostics")) {
+                    "Unexpected device timing JNI methods for $abi: $methods"
+                }
+                logger.lifecycle("$abi: instrumentation JNI verified (${methods.size} methods)")
+            }
         }
     }
 }
@@ -127,7 +146,7 @@ tasks.withType<BuildAndroidCore>().configureEach {
 }
 
 val buildAndroidReleaseCore by tasks.registering(BuildAndroidCore::class) {
-    description = "Builds Release native libraries without the DEBUG-only Agents-list sort JNI export."
+    description = "Builds both Release ABIs without DEBUG-only comparison exports."
     cargoFeatures.set("release-android")
     cargoProfile.set("release")
     abis.set(allAbis)
@@ -138,10 +157,21 @@ val buildAndroidReleaseCore by tasks.registering(BuildAndroidCore::class) {
     // Same reviewed NDK/toolchain inputs as the debug build; only this feature and output directory differ.
     outputs.cacheIf { true }
 }
+// The optimized instrumentation APK needs counters that must not ship in the release AAR or app.
+val buildAndroidAttributionCore by tasks.registering(BuildAndroidCore::class) {
+    cargoFeatures.set("release-android,android-attribution")
+    cargoProfile.set("release")
+    abis.set(allAbis)
+    cargoTargetDirectory.set(coreWorkspace.file("target/android-attribution").asFile.absolutePath)
+    jniDirectory.set(layout.buildDirectory.dir("native/attributionJni"))
+    symbolsDirectory.set(layout.buildDirectory.dir("native/attributionSymbols"))
+    reportsDirectory.set(layout.buildDirectory.dir("reports/attributionNative"))
+}
 val buildAndroidCore by tasks.registering(BuildAndroidCore::class) {
     description = "Builds stripped and symbol-retaining debug Rust libraries (arm64-v8a and x86_64, or -Ppersona.abis) with the pinned NDK."
-    cargoFeatures.set("")
-    // Debug APKs never ship and production code does not call the core yet: no optimisation or fat LTO (#10712).
+    // The shared androidTest sources call the device counters in Debug as well as in the optimized attribution APK.
+    cargoFeatures.set("android-attribution")
+    // Debug APKs never ship: no optimisation or fat LTO (#10712).
     cargoProfile.set("android-dev")
     abis.set(debugAbis)
     cargoTargetDirectory.set(coreWorkspace.file("target/android").asFile.absolutePath)
@@ -221,25 +251,38 @@ abstract class PrepareCoreLicenses : Exec() {
     @get:OutputDirectory abstract val outputDirectory: DirectoryProperty
     // Cargo.lock pins every crate's version and checksum, so the registry's location is not an input.
     @get:Internal abstract val registrySource: Property<String>
+    @get:Input abstract val release: Property<Boolean>
 
     override fun exec() {
         commandLine("python3", "-I", workingDir.resolve("scripts/android-licenses.py").absolutePath,
             "--workspace", workingDir.absolutePath, "--registry-src", registrySource.get(),
             "--output", outputDirectory.get().asFile.absolutePath)
+        if (release.get()) args("--no-default-features", "--features", "release-android")
         super.exec()
     }
 }
 val prepareCoreLicenses by tasks.registering(PrepareCoreLicenses::class) {
-    description = "Collects every locked public Cargo dependency's license notices into the Android assets."
-    inputs.files(coreWorkspace.file("Cargo.lock"), coreWorkspace.file("scripts/android-licenses.py"),
+    release.set(false)
+    outputDirectory.set(layout.buildDirectory.dir("generated/notices"))
+}
+val prepareReleaseCoreLicenses by tasks.registering(PrepareCoreLicenses::class) {
+    release.set(true)
+    outputDirectory.set(layout.buildDirectory.dir("generated/releaseNotices"))
+}
+tasks.withType<PrepareCoreLicenses>().configureEach {
+    description = "Collects notices for the dependencies built into this variant of the Android core."
+    // Changing the features of a locked dependency need not change Cargo.lock.
+    inputs.files(coreWorkspace.file("Cargo.lock"), coreWorkspace.file("Cargo.toml"),
+        fileTree(coreWorkspace.dir("crates")) { include("**/Cargo.toml") },
+        coreWorkspace.file("scripts/android-licenses.py"), coreWorkspace.file("scripts/build-android.sh"),
         rootProject.file("LICENSE"), fileTree(coreWorkspace.dir("licenses")) { include("**/*") })
         .withPropertyName("licenseSources").withPathSensitivity(PathSensitivity.RELATIVE)
-    outputDirectory.set(layout.buildDirectory.dir("generated/notices"))
     registrySource.set(providers.environmentVariable("CARGO_HOME").map { "$it/registry/src" }
         .orElse(providers.systemProperty("user.home").map { "$it/.cargo/registry/src" }))
     workingDir(coreWorkspace)
     outputs.cacheIf { true }
 }
+val attributionTest = providers.gradleProperty("persona.coreAttributionTest").orNull == "true"
 androidComponents {
     beforeVariants { variant ->
         if (variant is HasAndroidTestBuilder && variant.name == "release") {
@@ -250,8 +293,16 @@ androidComponents {
         variant.sources.jniLibs?.addGeneratedSourceDirectory(
             if (variant.name == "release") buildAndroidReleaseCore else buildAndroidCore,
         ) { task -> task.jniDirectory }
-        variant.sources.assets?.addGeneratedSourceDirectory(prepareCoreLicenses) { it.outputDirectory }
+        variant.sources.assets?.addGeneratedSourceDirectory(
+            if (variant.name == "release") prepareReleaseCoreLicenses else prepareCoreLicenses,
+        ) { it.outputDirectory }
         if (variant is HasAndroidTest) {
+            // Library instrumentation includes the tested AAR. Only the attribution suite supplies its own
+            // instrumented copy; ordinary Release builds and the benchmark above never depend on this task.
+            if (variant.name == "release" && attributionTest) {
+                variant.androidTest?.sources?.jniLibs?.addGeneratedSourceDirectory(buildAndroidAttributionCore) { it.jniDirectory }
+                variant.androidTest?.packaging?.jniLibs?.pickFirsts?.add("**/libpersona_core.so")
+            }
             variant.androidTest?.proguardFiles?.add(layout.projectDirectory.file("proguard-androidTest.pro"))
             variant.androidTest?.sources?.java?.addGeneratedSourceDirectory(prepareDeviceReplay) { it.outputDirectory }
             variant.androidTest?.sources?.assets?.addGeneratedSourceDirectory(prepareContinuityFixtures) { it.outputDirectory }
@@ -265,7 +316,7 @@ dependencies {
     // :core:rustcore rather than making NativeBridge public or adding a production diagnostic API.
     // friendPaths, not an -Xfriend-paths= argument: the argument's absolute path would be part of the cache key (#10712).
     val rustCoreJar = layout.buildDirectory.file("../../rustcore/build/libs/rustcore.jar")
-    tasks.matching { it.name == "compileReleaseAndroidTestKotlin" }.configureEach {
+    tasks.matching { it.name == "compileDebugAndroidTestKotlin" || it.name == "compileReleaseAndroidTestKotlin" }.configureEach {
         val compile = this as org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
         compile.dependsOn(":core:rustcore:jar")
         compile.inputs.file(rustCoreJar).withPropertyName("rustCoreFriendJar").withPathSensitivity(PathSensitivity.NONE)

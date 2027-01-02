@@ -220,3 +220,45 @@ func TestDirPatternMatchedWindowsNodePaths(t *testing.T) {
 		}
 	}
 }
+
+// Before a computer has said where its home is, a rule may match whatever it matches for a home that the folder is in, or that the two name
+// under different roots. It does not match a folder that no such home puts in it.
+func TestDirPatternMayMatch(t *testing.T) {
+	for _, c := range []struct {
+		pattern, dir string
+		want         bool
+	}{
+		{"~/bots", "/home/user/bots/helper", true},
+		{"~/bots", "/data/home/user/bots", true},
+		{"~/bots", "/Users/user/bots/helper", true},
+		{"~/bots", "/root/bots/helper", true},
+		{"~/bots", `C:\Users\user\bots\helper`, true},
+		{`C:\Users\Example\bots`, `D:\users\example\Bots\helper`, true},
+		{`C:\Users\Example\bots`, `D:\users\other\Bots\helper`, false},
+		{"/home/Example/bots", "/data/home/example/bots", false},
+		{"~/bots", "/srv/home/bots/helper", true}, // the home may be /srv/home
+		{"~/bots", "/home/user/work/bots", true},  // or /home/user/work
+		{"~/work/bots", "/home/user/bots", false},
+		{"~/bots", "/srv/user/work", false},
+		{"~/.orca/bots/*", "/home/user/.orca/bots/helper", true},
+		{"/home/user/bots", "/data/home/user/bots/helper", true},
+		{"/data/home/user/bots", "/home/user/bots/helper", true},
+		{"/home/*/bots", "/data/home/user/bots", true},
+		{"/home/user/bots", "/data/home/other/bots", false},
+		{"/home/user/bots", "/data/home/user/work", false},
+		{"/home/user/bots", "~/bots/helper", true},
+		{"/home/user/bots", "~/work", false},
+		{"/bots/helper", "/work/bots/helper", false},
+		{"/bots/helper", "/bots/helper/notes", true},
+		{"/bots/helper", "/home/user/bots/helper", false},
+		{"*helper*", "/work/my-helper/x", true},
+		{"~/bots", "", false},
+		{"/home/user/bots", "", false},
+		{"~/bots", "/home", false},
+		{"~/bots", "/", false},
+	} {
+		if got := DirPatternMayMatch(c.dir, []string{"/nowhere", c.pattern}); got != c.want {
+			t.Errorf("DirPatternMayMatch(%q, %q) = %t", c.dir, c.pattern, got)
+		}
+	}
+}

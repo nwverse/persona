@@ -36,10 +36,11 @@ func golden(t *testing.T, name, got string) {
 // A report its Agent makes and the end of the same turn are one entry of one message: the stop entry says what the
 // Agent reported, with its words and evidence, and the report has no entry of its own.
 func TestJoinTurnReportsMakesOneEntry(t *testing.T) {
+	work := time.Unix(1, 0)
 	list := []prompts.SuperviseEntry{
-		{ID: "todo_a", Title: "修登录", Kind: "report", Report: "done", Said: "PR 已合并", Evidence: []string{"https://example.com/pr/1"}, Session: "s1"},
+		{ID: "todo_a", Title: "修登录", Kind: "report", Report: "done", Said: "PR 已合并", Evidence: []string{"https://example.com/pr/1"}, Session: "s1", AgentID: "s1", TurnMachine: "1", TurnWork: work},
 		{ID: "todo_b", Title: "别的任务", Kind: "stalled", Minutes: 30},
-		{ID: "todo_a", Title: "修登录", Kind: "unjudged", Detail: "判定模型出错", Last: "做完了", Session: "s1", Evidence: []string{"criterion 1"}},
+		{ID: "todo_a", Title: "修登录", Kind: "unjudged", Detail: "判定模型出错", Last: "做完了", Session: "s1", AgentID: "s1", TurnMachine: "1", TurnWork: work, Evidence: []string{"criterion 1"}},
 	}
 	got := JoinTurnReports(list)
 	if len(got) != 2 || got[0].ID != "todo_b" || got[1].Kind != "unjudged" || got[1].Reported != "done" ||
@@ -99,7 +100,7 @@ func TestGoldenSupervise(t *testing.T) {
 		// #2570: a start whose tab the computer keeps, one that failed for good (its launcher could not start there, with
 		// the others it may retry with, #10365), one that started after a retry
 		{ID: "todo_7", Title: "修崩溃", Kind: "failed", Machine: "box", KeptUntil: "10:12", Question: "[oh-my-zsh] Would you like to update? [Y/n]",
-			Screen: "Last login: Mon Nov  9 22:01:13 on ttys004\n[oh-my-zsh] Would you like to update? [Y/n]", RetriesLeft: 3},
+			Screen: "Last login: Mon Nov  9 22:01:13 on ttys004\n[oh-my-zsh] Would you like to update? [Y/n]"},
 		{ID: "todo_8", Title: "跑基准", Kind: "failed", Detail: "终端运行不了「work」", RetryWith: []string{"claude"}, Machine: "box"},
 		{ID: "todo_9", Title: "整理日志", Kind: "started", Detail: "新标签里的 shell 停在一个提问上", Machine: "box"},
 		// #3618: nobody works on it any more: closed after a model error, closed, its computer away

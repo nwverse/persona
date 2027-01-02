@@ -13,6 +13,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -581,7 +582,7 @@ func TestNudgeDeadlineWaitsForResume(t *testing.T) {
 	ix := r.askExpiring(r.s, "ix_paused", 15*time.Minute)
 	ix.CanClarify = true
 	pendCard(r.s, cardbooktest.Card{Ix: ix, Prepared: cardbook.NewPrepared(t.Context(), approvalops.Operation{}, false)})
-	cardbooktest.Pause(t, &r.s.fleet.cards, ix.ID, cardSessions{r.s}, r.s.approvalWindows())
+	cardbooktest.Pause(t, &r.s.fleet.cards, ix.ID, &r.s.fleet.list, approvaldurable.Windows(resolvePortFor(r.s), approvalInitialWait, approvalStaleNoticeAfter))
 	r.tick(r.s, 8*time.Minute)
 	wantNudges(t, r, 0, "the original deadline passed during a question pause")
 

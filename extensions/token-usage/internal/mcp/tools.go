@@ -13,7 +13,11 @@ import (
 )
 
 const (
+	onDate      = "date"
+	customRange = "custom"
 	yesterday   = "yesterday"
+	weekToDate  = "week_to_date"
+	lastWeek    = "last_week"
 	monthToDate = "month_to_date"
 	lastMonth   = "last_month"
 )
@@ -25,14 +29,76 @@ var (
 )
 
 func calendarReport(name string) bool {
-	return name == yesterday || name == monthToDate || name == lastMonth
+	return name == onDate || name == customRange || name == yesterday || name == weekToDate || name == lastWeek || name == monthToDate || name == lastMonth
+}
+
+type usageSelection struct {
+	Range     string             `json:"range"`
+	Date      *string            `json:"date"`
+	StartDate *string            `json:"start_date"`
+	EndDate   *string            `json:"end_date"`
+	Filter    map[string]*string `json:"filter"`
+	byHour    bool
+}
+
+func reportingDate(raw string, loc *time.Location) (time.Time, error) {
+	date, err := time.Parse(time.DateOnly, raw)
+	if err != nil || date.Year() < 1 {
+		return time.Time{}, errors.New("provide a valid date in YYYY-MM-DD format")
+	}
+	// Local midnight can be missing. Even noon can normalize to a different
+	// date when a time zone skips a whole calendar day.
+	day := time.Date(date.Year(), date.Month(), date.Day(), 12, 0, 0, 0, loc)
+	if day.Format(time.DateOnly) != raw {
+		return time.Time{}, errors.New("date does not exist in the reporting time zone")
+	}
+	return day, nil
+}
+
+// selectedDates resolves range=date and range=custom before opening the store.
+func (q usageSelection) selectedDates(now time.Time) (time.Time, int, error) {
+	last := q.Date
+	if q.Range == customRange {
+		if q.StartDate == nil || q.EndDate == nil {
+			return time.Time{}, 0, errors.New("range=custom requires both start_date and end_date")
+		}
+		last = q.EndDate
+	} else if last == nil {
+		return time.Time{}, 0, errors.New("range=date requires a date in YYYY-MM-DD format")
+	}
+	end, err := reportingDate(*last, now.Location())
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	if *last > now.Format(time.DateOnly) {
+		return time.Time{}, 0, errors.New("date cannot be in the future in the reporting time zone")
+	}
+	if q.StartDate == nil {
+		return end, 1, nil
+	}
+	start, err := reportingDate(*q.StartDate, now.Location())
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	days := usage.CalendarDays(start, end, now.Location())
+	if days < 1 || days > 31 {
+		return time.Time{}, 0, errors.New("start_date through end_date must span 1 to 31 calendar dates")
+	}
+	return end, days, nil
 }
 
 // readUsage takes one clock reading so a rollover cannot change the end date
-// between choosing the length of the month and reading the snapshot.
-func (s *server) readUsage(name string, fields map[string]*string) (usage.Range, error) {
+// between choosing the reporting window and reading the snapshot.
+func (s *server) readUsage(q usageSelection) (usage.Range, error) {
+	if q.Date != nil && q.Range != onDate {
+		return usage.Range{}, fmt.Errorf("date can only be used with range=date")
+	}
+	if q.Range != customRange && (q.StartDate != nil || q.EndDate != nil) {
+		return usage.Range{}, errors.New("start_date and end_date can only be used with range=custom")
+	}
 	// A map preserves case. A misspelled or null field must never silently
 	// broaden the request to all computers, models or launchers.
+	fields := q.Filter
 	if fields != nil {
 		if len(fields) == 0 {
 			return usage.Range{}, fmt.Errorf("provide a model, machine or launcher, or omit filter")
@@ -51,9 +117,15 @@ func (s *server) readUsage(name string, fields map[string]*string) (usage.Range,
 
 	end := s.now().In(s.loc)
 	var days int
-	switch name {
+	switch q.Range {
 	case "today":
 		days = 1
+	case onDate, customRange:
+		var err error
+		end, days, err = q.selectedDates(end)
+		if err != nil {
+			return usage.Range{}, err
+		}
 	case yesterday:
 		// Yesterday can be 23 or 25 hours long. Anchor the local date at noon.
 		end = time.Date(end.Year(), end.Month(), end.Day()-1, 12, 0, 0, 0, s.loc)
@@ -62,6 +134,13 @@ func (s *server) readUsage(name string, fields map[string]*string) (usage.Range,
 		days = 7
 	case "30d":
 		days = 30
+	case weekToDate:
+		days = budget.DaysSinceMonday(end) + 1
+	case lastWeek:
+		// Find the Sunday before this Monday by local date, even across a clock change.
+		sunday := end.Day() - budget.DaysSinceMonday(end) - 1
+		end = time.Date(end.Year(), end.Month(), sunday, 12, 0, 0, 0, s.loc)
+		days = 7
 	case monthToDate:
 		days = end.Day()
 	case lastMonth:
@@ -70,17 +149,22 @@ func (s *server) readUsage(name string, fields map[string]*string) (usage.Range,
 		end = time.Date(end.Year(), end.Month(), 0, 12, 0, 0, 0, s.loc)
 		days = end.Day()
 	default:
-		return usage.Range{}, fmt.Errorf("range must be today, yesterday, 7d, 30d, month_to_date or last_month")
+		return usage.Range{}, errors.New("range must be today, yesterday, 7d, 30d, week_to_date, last_week, month_to_date, last_month, date or custom")
 	}
 	var r usage.Range
+	var hourlyErr error
 	err := s.st.View(func(st *store.State) error {
-		r = usage.Summarize(st, end, days, s.loc, filter)
+		if q.byHour {
+			r, hourlyErr = usage.SummarizeHours(st, end, s.loc, filter)
+		} else {
+			r = usage.Summarize(st, end, days, s.loc, filter)
+		}
 		return nil
 	})
 	if err != nil {
 		return usage.Range{}, errUsageUnavailable
 	}
-	return r, nil
+	return r, hourlyErr
 }
 
 func (s *server) period(name string, r usage.Range, fields map[string]*string, rankBy string) map[string]any {
@@ -88,7 +172,8 @@ func (s *server) period(name string, r usage.Range, fields map[string]*string, r
 	if rankBy != "" {
 		out["dim"] = rankBy
 	}
-	if calendarReport(name) || rankBy == "day" {
+	timeBreakdown := rankBy == "day" || r.Hours != nil
+	if calendarReport(name) || timeBreakdown {
 		out["start_date"] = r.Trend[0].Date
 		out["end_date"] = r.Trend[len(r.Trend)-1].Date
 		out["time_zone"] = s.loc.String()
@@ -96,7 +181,8 @@ func (s *server) period(name string, r usage.Range, fields map[string]*string, r
 	if fields != nil {
 		out["filter"] = fields
 	}
-	if name == yesterday || name == lastMonth || fields != nil || rankBy == "day" {
+	// Preserve the original month_to_date reply for unfiltered group rankings and summaries.
+	if (calendarReport(name) && name != monthToDate) || fields != nil || timeBreakdown {
 		out["recorded_days"] = r.RecordedDays
 	}
 	return out
@@ -121,9 +207,9 @@ func rankedUsage(shares []usage.Share, includeTotal bool) any {
 // summary answers usage_summary.
 func (s *server) summary(args json.RawMessage) (any, error) {
 	var p struct {
-		Range   string             `json:"range"`
-		Filter  map[string]*string `json:"filter"`
-		GroupBy *string            `json:"group_by"`
+		usageSelection
+		GroupBy         *string `json:"group_by"`
+		IncludeCoverage bool    `json:"include_coverage"`
 	}
 	if err := json.Unmarshal(args, &p); err != nil {
 		return nil, fmt.Errorf("invalid usage_summary arguments")
@@ -131,11 +217,16 @@ func (s *server) summary(args json.RawMessage) (any, error) {
 	if p.GroupBy != nil {
 		switch *p.GroupBy {
 		case "model", "machine", "launcher", "day":
+		case "hour":
+			if p.Range != "today" && p.Range != yesterday && p.Range != onDate {
+				return nil, errors.New("group_by=hour requires range=today, yesterday or date")
+			}
+			p.byHour = true
 		default:
-			return nil, fmt.Errorf("group_by 只能是 model、machine、launcher 或 day")
+			return nil, errors.New("group_by must be model, machine, launcher, day or hour")
 		}
 	}
-	r, err := s.readUsage(p.Range, p.Filter)
+	r, err := s.readUsage(p.usageSelection)
 	if err != nil {
 		return nil, err
 	}
@@ -147,6 +238,12 @@ func (s *server) summary(args json.RawMessage) (any, error) {
 		out["token_count"] = r.Total.Total()
 	} else {
 		out["before"] = r.Before
+	}
+	if p.IncludeCoverage {
+		out["coverage"] = r.Coverage(s.loc, !calendar)
+	}
+	if p.byHour {
+		out["by_hour"] = r.Hours
 	}
 	want := func(dim string) bool { return p.GroupBy == nil || *p.GroupBy == dim }
 	if want("model") {
@@ -167,11 +264,10 @@ func (s *server) summary(args json.RawMessage) (any, error) {
 // top answers usage_top.
 func (s *server) top(args json.RawMessage) (any, error) {
 	var p struct {
-		Range  string             `json:"range"`
-		Filter map[string]*string `json:"filter"`
-		Dim    string             `json:"dim"`
-		Metric *string            `json:"metric"`
-		N      int                `json:"n"`
+		usageSelection
+		Dim    string  `json:"dim"`
+		Metric *string `json:"metric"`
+		N      int     `json:"n"`
 	}
 	p.N = 8
 	if err := json.Unmarshal(args, &p); err != nil {
@@ -186,7 +282,7 @@ func (s *server) top(args json.RawMessage) (any, error) {
 	if !slices.Contains(usageDimensions(), p.Dim) {
 		return nil, fmt.Errorf("dim must be model, machine, launcher or day")
 	}
-	r, err := s.readUsage(p.Range, p.Filter)
+	r, err := s.readUsage(p.usageSelection)
 	if err != nil {
 		return nil, err
 	}
@@ -212,6 +308,9 @@ func (s *server) top(args json.RawMessage) (any, error) {
 		usage.RankShares(shares, metric)
 	}
 	if len(shares) > p.N {
+		if ties := usage.OmittedTies(shares, metric, p.N); ties > 0 {
+			out["omitted_ties"] = ties
+		}
 		shares = shares[:p.N]
 	}
 	out["top"] = rankedUsage(shares, calendarReport(p.Range) || p.Dim == "day")

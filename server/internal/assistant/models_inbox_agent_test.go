@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -75,9 +77,9 @@ func TestTraexIsOfferedForTerminalAgentsAndInboxExecution(t *testing.T) {
 	if w := modelRequest(s, http.MethodPatch, "agent.new", `{"revision":1,"permission_mode":"default"}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("terminal TRAE permission write: %d %s", w.Code, w.Body.String())
 	}
-	it := &InboxItem{ID: "event-traex", Title: "Fixture", Agent: &InboxAgent{State: AgentRunning, ProcessingTurn: "traex-model"}}
+	it := &record.InboxItem{ID: "event-traex", Title: "Fixture", Agent: &record.InboxAgent{State: record.AgentRunning, ProcessingTurn: "traex-model"}}
 	s.inbox.Hold()
-	s.inbox.look().SetItems(map[string]*InboxItem{it.ID: it})
+	s.inbox.look().SetItems(map[string]*record.InboxItem{it.ID: it})
 	s.inbox.Release()
 	before := len(f.sends)
 	if _, _, err := s.startInboxAgent(context.Background(), InboxAgentConfig{Enabled: true}, it, "TRAE Inbox fixture"); err != nil {
@@ -90,7 +92,7 @@ func TestTraexIsOfferedForTerminalAgentsAndInboxExecution(t *testing.T) {
 	}
 	params = f.sends[before]
 	f.mu.Unlock()
-	for key, want := range map[string]any{"launcher": "traex", "model": "example-fast", "effort": "xhigh", "origin": OriginInbox, "origin_known": true, "inbox_permission_mode": proto.ModeBypass} {
+	for key, want := range map[string]any{"launcher": "traex", "model": "example-fast", "effort": "xhigh", "origin": conversationhistory.OriginInbox, "origin_known": true, "inbox_permission_mode": proto.ModeBypass} {
 		if params[key] != want {
 			t.Errorf("assistant.send %s = %#v, want %#v", key, params[key], want)
 		}
@@ -104,9 +106,9 @@ func TestInboxReplyKeepsSessionLauncherAndModel(t *testing.T) {
 	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.agy"})
 	const sid = "inbox-chat"
 	f.setSessions("server", proto.Session{SessionID: sid, Assistant: true, Launcher: "traex", Agent: "traex", Model: "example-fast", Effort: "xhigh"})
-	s.originSet(t.Context(), "server", sid, OriginInbox, "", "")
+	s.originSet(t.Context(), "server", sid, conversationhistory.OriginInbox, "", "")
 	params, err := s.sendParams(t.Context(), SendParams{MachineID: "server", SessionID: sid, Params: map[string]any{"text": "Continue"}})
-	if err != nil || params["launcher"] != "traex" || params["model"] != "example-fast" || params["origin"] != OriginInbox {
+	if err != nil || params["launcher"] != "traex" || params["model"] != "example-fast" || params["origin"] != conversationhistory.OriginInbox {
 		t.Fatalf("Inbox reply: %v, %v", params, err)
 	}
 }
@@ -147,9 +149,9 @@ func TestInboxAgentModelOverrideAndReset(t *testing.T) {
 		} else if p.Override != (ModelBinding{}) || p.InheritedFrom == "" {
 			t.Fatalf("inheritance not exposed: %+v", p)
 		}
-		it := &InboxItem{ID: "event", Title: "Message", Agent: &InboxAgent{State: AgentRunning, ProcessingTurn: "model-override"}}
+		it := &record.InboxItem{ID: "event", Title: "Message", Agent: &record.InboxAgent{State: record.AgentRunning, ProcessingTurn: "model-override"}}
 		s.inbox.Hold()
-		s.inbox.look().SetItems(map[string]*InboxItem{it.ID: it})
+		s.inbox.look().SetItems(map[string]*record.InboxItem{it.ID: it})
 		s.inbox.Release()
 		before := len(f.sends)
 		machine, session, err := s.startInboxAgent(ctx, InboxAgentConfig{Enabled: true}, it, "Model configuration test only")
@@ -356,7 +358,7 @@ func TestInboxAgentModelConfigCompatibilityAndInheritance(t *testing.T) {
 			t.Fatalf("inherited %s: effective=%+v status=%q incompatible=%v, want %q / true", tc.provider, got.Effective, got.Status, got.ProviderIncompatible, wantStatus)
 		}
 		before := len(f.sends)
-		_, err := s.startOn(ctx, "server", StartParams{Text: "handle inbox", Purpose: models.PurposeAgent, Origin: OriginInbox}, false)
+		_, err := s.startOn(ctx, "server", StartParams{Text: "handle inbox", Purpose: models.PurposeAgent, Origin: conversationhistory.OriginInbox}, false)
 		var re *rpc.Error
 		if !errors.Is(err, models.ErrInboxLauncherIncompatible) || !errors.As(err, &re) || re.Code != proto.CodeLauncherIncompatible {
 			t.Fatalf("startOn inbox with %s returned %v, want CodeLauncherIncompatible", tc.provider, err)
@@ -478,9 +480,9 @@ func TestInboxAgentAgyPermissionModeGuard(t *testing.T) {
 			t.Fatalf("inboxPermissionMode(%q) with stored auto = (%q, %v), want (default, nil)", used, gotMode, err)
 		}
 	}
-	it := &InboxItem{ID: "event-agy-auto", Title: "Fixture", Agent: &InboxAgent{State: AgentRunning, ProcessingTurn: "agy-auto"}}
+	it := &record.InboxItem{ID: "event-agy-auto", Title: "Fixture", Agent: &record.InboxAgent{State: record.AgentRunning, ProcessingTurn: "agy-auto"}}
 	s.inbox.Hold()
-	s.inbox.look().SetItems(map[string]*InboxItem{it.ID: it})
+	s.inbox.look().SetItems(map[string]*record.InboxItem{it.ID: it})
 	s.inbox.Release()
 	before := len(f.sends)
 	if _, _, err := s.startInboxAgent(ctx, InboxAgentConfig{Enabled: true}, it, "AGY auto clamp fixture"); err != nil {

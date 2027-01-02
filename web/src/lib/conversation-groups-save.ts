@@ -7,11 +7,11 @@ import { isConversationPinned } from "./assistant-conversation-pins";
 import { setConversationPinned } from "./assistant-conversation-pin-actions";
 import { isBackgroundSupervisor } from "./background-supervisor";
 import { availableConversation } from "./conversation-deleted";
-import { conversationGroups, groupPreview, groupsSupported, nextGroupColor, previewGroupWrite, sameGroups, sameTags, type GroupTagChange } from "./conversation-groups";
+import { conversationGroups, derivedChatTab, groupPreview, groupsSupported, nextGroupColor, previewGroupWrite, sameGroups, sameTags, type GroupTagChange } from "./conversation-groups";
 import { movedTags, parseDropTarget, type SidebarDropTarget } from "./conversation-group-actions";
 import { groupHoldText } from "./conversation-group-hold";
 import { captureGroupWrite, groupHold, groupWriteCurrent, sameGroupChat, scopeCurrent, structuralGroupHold, type GroupHold, type GroupWriteContext, type GroupWriteScope, type SidebarGroupHoldOptions } from "./conversation-groups-scope";
-import { autoOrigin, isAside, isContinuation } from "./conversation-origin-reads";
+import { isAside } from "./conversation-origin-reads";
 import { MANAGER_HEADER, sameManager } from "./manager-choice";
 import { isNetworkFailure } from "./network-failure";
 import { apiOp } from "./ops";
@@ -184,6 +184,7 @@ export function resolveMenuGroupAction(
   if (!profile) return { hold: "loading" };
 
   const storeAhead = liveProfile !== null && liveProfile !== now.profile;
+  const currentGroups = storeAhead ? conversationGroups(profile) : now.groups;
   let liveChat = now.chats.find((c) => sameGroupChat(c, chat, now.profile));
   let target: Session = liveChat ?? chat;
   if (storeAhead) {
@@ -191,12 +192,10 @@ export function resolveMenuGroupAction(
     const listedBefore = Boolean(now.profile?.conversations.some((c) => sameGroupChat(c, chat, now.profile)));
     const candidate = freshRow ?? (!listedBefore && liveProfile.conversations === now.profile?.conversations ? liveChat : undefined);
     const isLeader = Boolean(liveProfile.leaders?.includes(candidate?.session_id ?? ""));
-    const derivedNonMine = Boolean(
-      now.holdOptions?.derived
-      && candidate
-      && ((!isLeader && autoOrigin(candidate, liveProfile.background_supervisor, now.holdOptions.taskChats) !== undefined)
-        || isContinuation(candidate)),
-    );
+    const derivedNonMine = now.holdOptions?.derived && candidate && derivedChatTab(
+      candidate, isLeader, liveProfile.background_supervisor, now.holdOptions.taskChats,
+      now.holdOptions.showTagGroups === false ? undefined : currentGroups,
+    ) !== "mine";
     if (
       !candidate
       || !availableConversation(candidate)
@@ -234,7 +233,6 @@ export function resolveMenuGroupAction(
   if (structuralHold) return { hold: structuralHold };
   if (!liveChat) return { hold: "changed" };
 
-  const currentGroups = storeAhead ? conversationGroups(profile) : now.groups;
   const currentContext = groupWriteCurrent(action)
     ? action
     : captureGroupWrite(profile, currentGroups, scope);
@@ -311,15 +309,11 @@ export function saveGroups(action: GroupWriteContext, next: readonly Conversatio
   return write(action, { path: "/assistant/conversation-groups", method: "PUT", body: { conversation_groups: groups }, groups, savesList: true });
 }
 
-/** Undo restores exactly the pre-write list, conditional on the confirmed post-write profile and list. */
-export async function ungroup(action: GroupWriteContext, tag: string) {
+/** Removes one conversation group from the saved list while keeping each chat's tags intact. */
+export async function ungroup(action: GroupWriteContext, tag: string): Promise<AssistantInfo | undefined> {
   const next = action.expected.filter(g => g.tag !== tag);
   if (next.length === action.expected.length) return;
-  const confirmed = await saveGroups(action, next);
-  const undo = confirmed && captureGroupWrite(confirmed, next, action.scope);
-  if (undo) toast(t("conversation-groups.ungrouped", { name: tag }), "info", {
-    label: t("conversation-groups.undo"), run: () => { void saveGroups(undo, action.expected); },
-  });
+  return saveGroups(action, next);
 }
 
 /** The manager renames on all chats, in the group list and in the All chats filter entries in one operation. */

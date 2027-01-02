@@ -73,7 +73,7 @@ func TestAssistantToolsBusAcceptsLegacyParams(t *testing.T) {
 func TestAssistantToolContextAndActionBusRoundTrip(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	h.machines, h.byID["box"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("box", m)
 	connectAssistant(t, h)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -91,7 +91,7 @@ func TestAssistantToolContextAndActionBusRoundTrip(t *testing.T) {
 	go func() { done <- a.Tool(ctx, call) }()
 	var question proto.Interaction
 	eventually(t, 5*time.Second, "the question from assistant.tool", func() bool {
-		for _, ix := range h.pendingInteractions() {
+		for _, ix := range pendingCardsOf(h) {
 			if ix.SessionID == call.SessionID && ix.Kind == proto.IxQuestion {
 				question = ix
 				return true

@@ -128,7 +128,8 @@ func (p personalTodoPort) deliverHandoff(ctx context.Context, store db.PersonalT
 	}
 	recorded, err := store.RecordPersonalTodoHandoff(ctx, id, op, time.Now().UTC(), ledger.HandoffsMax)
 	if recorded {
-		p.s.todoChangedSoon()
+		p.s.revision.Changed()
+		p.s.tevents.ChangedSoon()
 	}
 	return modapi.PersonalTodoHandoffResult{Session: session, Reused: reused || !recorded}, err
 }

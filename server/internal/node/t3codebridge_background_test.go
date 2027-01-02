@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -18,7 +19,7 @@ import (
 // so the transcript has them all running.
 func t3codeBackgroundTranscript(t *testing.T, n *Node, id string, at time.Time, ids ...string) {
 	t.Helper()
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 	stamp := at.UTC().Format(time.RFC3339Nano)
 	line := func(kind, uuid, msg string) string {
 		return `{"type":"` + kind + `","uuid":"` + uuid + `","sessionId":"` + id + `","entrypoint":"t3-code","cwd":"/code/demo",` +
@@ -116,7 +117,7 @@ func TestT3CodeEndsTheBackgroundWorkItNoLongerHolds(t *testing.T) {
 		}
 		return true
 	})
-	freshOffline()
+	sessionlist.ClearOfflineRows()
 	got := listed(t, n)
 	for id, want := range map[string]struct{ running, ended []string }{
 		"t3code-thr-stopped": {nil, []string{"bgtask0011"}},

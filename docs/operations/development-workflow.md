@@ -7,9 +7,10 @@ This is the complete change flow and local check reference for people and Agents
 
 - **Every change goes issue → claim → branch → PR → ready for `ma-review` / `ma-merge`** ("Development workflow" below). Code, docs and config alike;
   never commit, push, or merge directly to `main` around `ma-merge` (emergency bypasses are reserved for explicitly authorized maintainers).
-- **Persona Core is controlled**: a PR that changes a path in `schema/core-paths.txt` (tests-only changes excepted) carries the
-  `core-change` label and falsifiable Q1–Q3 answers under `## Why this must change the core`, enforced in `ma-review` / `ma-merge`
-  (`CONTRIBUTING.md`, "Changing Persona Core").
+- **Persona Core is controlled**: a PR that changes a tier-`core` path in `schema/core-paths.txt` carries the `core-change` label and
+  falsifiable Q1–Q3 answers under `## Why this must change the core`. `ma-review` / `ma-merge` enforce this for non-test changes.
+  Ordinary tests are exempt, but tests on the list's `guard` paths count as Core: add the label and answers and ask the Core owners
+  to review, even if no check asks. PR Fast Guards only reports what is missing in a notice (`CONTRIBUTING.md`, "Changing Persona Core").
 - **Old issue numbers**: `#N` in lines written up to 2026-11-07 (`git blame`) refers to the previous tracker; new text cites current numbers (`docs/operations/collaboration.md`, "Rules").
 - **TestFlight feedback**: issues from crash reports or testers' feedback get the `testflight` label (or a `[TestFlight]` title prefix),
   with a scrubbed body and a dedupe marker (`docs/operations/collaboration.md`, "TestFlight feedback").
@@ -21,8 +22,17 @@ This is the complete change flow and local check reference for people and Agents
   DEBUG launch arguments + `xcrun simctl io <udid> screenshot`, and actually look at it; compiling is not enough (`docs/operations/testing.md`).
 - **Screenshots go in the PR, never in the repository**: review evidence (light / dark, before / after, UI test captures) is shown in the
   PR body or a comment, not committed to `main`, docs included, and never pushed on a branch of their own (`artifacts/*`, `pr-assets/*`:
-  every clone fetches them; `docs/operations/collaboration.md`, "Screenshots in PRs"). Only generated README / store images
-  (`docs/assets/`) and app resources are committed. `scripts/test/test_no_committed_screenshots.py` blocks new ones.
+  every clone fetches them; `docs/operations/collaboration.md`, "Screenshots in PRs"). Do not commit images or videos under `docs/`;
+  only app resources and website assets live in Git. `scripts/test/test_no_committed_screenshots.py` blocks new ones.
+
+## Tiered pre-submit independent read-only review
+
+- **High-risk, Core, permission, security, state-machine, concurrency, cross-client or more than 3 changed files**: before handoff, an independent read-only review role checks the diff against the base `REVIEW.md` and every applicable ancestor `REVIEW.md` clause by clause. Fix every blocking finding and repeat the read-only pass; allow at most 2-3 rework rounds before stopping for maintainer guidance.
+- **Low-risk, at most 3 non-Core files, or pure docs and small tests**: a lightweight independent read-only subagent self-checks the diff and the applicable `REVIEW.md` clauses, reporting any concrete failure or gap. The author fixes findings before handoff; this lighter pass never substitutes for the high-risk independent review.
+
+## `REVIEW.md` update discipline
+
+Prefer a mechanical gate, ratchet or test over prose. Add a short `REVIEW.md` rule only when a defect class recurs or has high severity, and state its trigger condition, failure mechanism and required correction. Keep every `REVIEW.md` within its size budget, remove stale or superseded entries, and follow the root `REVIEW.md` F1/F2 anti-rot and mechanics rules.
 
 <!-- moved-from: CLAUDE.md "Development workflow" -->
 ## Development workflow

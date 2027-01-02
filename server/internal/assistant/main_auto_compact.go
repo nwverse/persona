@@ -6,10 +6,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/autocompact"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/settings/idlecompact"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -22,7 +26,14 @@ import (
 // autoCompact is automatic compaction over the Service's book. The component holds no state of its own, so it is made
 // at each call.
 func (s *Service) autoCompact() *autocompact.Component {
-	return autocompact.New(&autoCompactHost{s}, &s.mainAutoCompact)
+	return autocompact.New(&autoCompactHost{s}, &s.mainAutoCompact, autocompact.WithCollaborators(
+		func() *relay.Ledger { return s.relays },
+		func() *meetingbook.Hooks { h := s.meetingHooks(); return &h },
+		s.pendingQuestions,
+		func() ports.Devices { return s.devs },
+		s.pendingInteractions,
+		s.schedulePendingSupervision,
+	))
 }
 
 // autoCompactHost is autocompact's Host, the Service in a field.
@@ -35,12 +46,12 @@ func (h *autoCompactHost) Call(ctx context.Context, device, method string, param
 }
 func (h *autoCompactHost) Logf(format string, args ...any) { h.s.logf(format, args...) }
 
-// Settings reads the settings once: the policy, and compactRole on them for a conversation.
+// Settings reads the settings once: the policy, settle delay, and compactRole on them for a conversation.
 func (h *autoCompactHost) Settings(ctx context.Context) autocompact.View {
 	cfg := h.s.settings(ctx)
 	return autocompact.NewView(mainAutoCompactPolicyOf(cfg), func(machine, sid string) string {
 		return h.s.compactRole(ctx, cfg, machine, sid)
-	}).WithWindow(func(machine, sid string) (int, bool) {
+	}).WithSettleDelay(h.s.settleDelay(ctx)).WithWindow(func(machine, sid string) (int, bool) {
 		return h.s.models().ResolvedCompactWindow(ctx, machine, sid)
 	})
 }
@@ -48,21 +59,6 @@ func (h *autoCompactHost) Settings(ctx context.Context) autocompact.View {
 func (h *autoCompactHost) ReadSession(ctx context.Context, machine, sid string) (proto.Session, bool) {
 	return h.s.readMainSession(ctx, machine, sid)
 }
-func (h *autoCompactHost) BackgroundRunning(sess proto.Session) bool { return backgroundRunning(sess) }
-func (h *autoCompactHost) HasNonPreemptibleQueuedRelay(id string) bool {
-	return h.s.hasNonPreemptibleQueuedRelay(id)
-}
-func (h *autoCompactHost) QueuedFor(id string) int { return h.s.queuedFor(id) }
-func (h *autoCompactHost) MeetingTurnNow(machine, session string) bool {
-	return h.s.meetingHooks().TurnNow(machine, session)
-}
-func (h *autoCompactHost) PendingQuestions() []proto.Interaction    { return h.s.pendingQuestions() }
-func (h *autoCompactHost) FleetOn() bool                            { return h.s.fleetOn() }
-func (h *autoCompactHost) PendingInteractions() []proto.Interaction { return h.s.pendingInteractions() }
-func (h *autoCompactHost) SettleDelay(ctx context.Context) time.Duration {
-	return h.s.settleDelay(ctx)
-}
-func (h *autoCompactHost) SchedulePendingSupervision() { h.s.schedulePendingSupervision() }
 
 // The names service.go, start.go and the root's tests call (the component's NoteInput, NoteTurnEnded, Schedule and
 // TurnSettled).
@@ -81,7 +77,7 @@ func (s *Service) mainAutoCompactTurnSettled(ctx context.Context, machine, sid s
 }
 
 func mainAutoCompactPolicyOf(cfg Settings) maincompact.Policy {
-	return maincompact.NewPolicy(cfg.IdleCompact.On(idlecompact.OnKey), cfg.MainCompact.TurnEnd(), cfg.MainCompact.Tokens(), mainCompactWindowOf(cfg))
+	return maincompact.NewPolicy(cfg.IdleCompact.On(idlecompact.OnKey), cfg.MainCompact.TurnEnd(), cfg.MainCompact.Tokens(), cfg.MainCompact.Window())
 }
 
 // isMainSession reports whether (machine, sid) is the currently configured main conversation.
@@ -105,7 +101,7 @@ func (s *Service) compactSpaces(ctx context.Context, machine, sid string) []stri
 
 func (s *Service) compactRole(ctx context.Context, cfg Settings, machine, sid string) string {
 	leader := slices.Contains(cfg.Leaders, sid)
-	pinned := !leader && convpins.HasPin(cfg.PinnedConversations, sid)
+	pinned := !leader && cfg.Lists.Has(sid)
 	onMachine := (leader || pinned) && s.directionMachine(ctx, cfg, sid) == machine
 	isSpace := !leader && !pinned && sid != cfg.Main && len(s.compactSpaces(ctx, machine, sid)) != 0
 	return convpins.ResolveCompactRole(machine, sid, cfg.Main, cfg.BackgroundSupervisor, isMainSession(cfg, machine, sid), leader, pinned, onMachine, isSpace)
@@ -117,7 +113,7 @@ func (s *Service) mainAutoCompactSessions(ctx context.Context, machine string, l
 		return
 	}
 	sids := convpins.TrackedCompactSessions(machine, cfg.Main, cfg.BackgroundSupervisor, isMainSession(cfg, machine, cfg.Main),
-		cfg.Leaders, cfg.PinnedConversations, s.compactSpaces(ctx, machine, ""), func(id string) bool { return s.directionMachine(ctx, cfg, id) == machine })
+		cfg.Leaders, cfg.Lists.Pins(), s.compactSpaces(ctx, machine, ""), func(id string) bool { return s.directionMachine(ctx, cfg, id) == machine })
 	s.autoCompact().ObserveSessions(ctx, machine, sids, list)
 }
 
@@ -125,21 +121,12 @@ func (s *Service) mainAutoCompactInFlight(machine, sid string) bool {
 	return s.mainAutoCompact.InFlight(maincompact.NewRef(machine, sid))
 }
 
-func isMainAutoCompactPreemptibleRelay(msg relayMsg, queued bool) bool {
-	meta := maincompact.NewRelayMeta(
-		msg.Owner, msg.Withdrawn, msg.Interject, msg.Continuation,
-		!msg.TriedAt.IsZero(), !msg.DoubtedAt.IsZero(),
-		msg.standalonePermission(), msg.watchesCardWake(), msg.source() != nil, msg.Tool,
-	)
-	return maincompact.PreemptibleRelay(meta, queued, superviseTool, noticeTool, askAnswerTool)
-}
-
 // maybeCompactMainBeforeRelay checks whether an unattended wake to the main conversation should wait behind
 // automatic compaction when assistant.main_auto_compact_turn_end is enabled. It returns the fallback retry delay,
 // whether the caller should hold delivery while compaction runs, and whether compaction is tracked in-flight on
 // the manager (so a fast completion racing queue unlock can trigger an immediate re-drain).
-func (s *Service) maybeCompactMainBeforeRelay(ctx context.Context, machine, sid string, msg relayMsg, queued bool) (time.Duration, bool, bool) {
-	if machine == "" || sid == "" || !isMainAutoCompactPreemptibleRelay(msg, queued) {
+func (s *Service) maybeCompactMainBeforeRelay(ctx context.Context, machine, sid string, msg relay.Message, queued bool) (time.Duration, bool, bool) {
+	if machine == "" || sid == "" || !msg.Preemptible(queued) {
 		return 0, false, false
 	}
 	return s.autoCompact().BeforeRelay(ctx, machine, sid)
@@ -159,20 +146,20 @@ func (h *autoCompactHost) AuditWaits(ctx context.Context, machine, sid, summary 
 	if !autoSupervisionOf(cfg) || (role != "main" && role != "leader") || s.ensureTodosLoaded(ctx) != nil {
 		return
 	}
-	todos, hidden := s.recoveryTodos(ctx, sid, cfg.Main == sid, Todo{}, false)
+	todos, hidden := s.recoveryTodos(ctx, sid, cfg.Main == sid, todobook.Todo{}, false)
 	if hidden == nil {
 		return
 	}
 	waits := truth.Read(ctx, waitHost{s, todos, machine, sid, nil, hidden, nil})
 	autocompact.Correct(ctx, s.store(), waits, machine, sid, summary, string(s.lang(ctx)), func(key, text string) error {
-		_, err := s.queueRelayDurable(sid, relayMsg{OnceID: key, From: "compact_audit", FromTitle: "Persona", Tool: "compact_audit", Text: text, At: time.Now().UTC()})
+		_, err := s.queueRelayDurable(sid, relay.Message{OnceID: key, From: "compact_audit", FromTitle: "Persona", Tool: "compact_audit", Text: text, At: time.Now().UTC()})
 		return err
 	})
 }
 
 func (h *autoCompactHost) AuditConversation(ctx context.Context, machine, sid string) (*db.LogicalConversation, error) {
-	return h.s.historyLogicalConversation(ctx, machine, sid)
+	return h.s.HistoryLogicalConversation(ctx, machine, sid)
 }
 func (h *autoCompactHost) AuditRead(ctx context.Context, machine, method string, params, out any) error {
-	return h.s.physicalHistoryCall(withLiveHistoryRead(ctx), machine, method, params, out)
+	return h.s.PhysicalHistoryCall(withLiveHistoryRead(ctx), machine, method, params, out)
 }

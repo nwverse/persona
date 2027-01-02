@@ -27,7 +27,7 @@ func (r *Registry) dependencyGraph(ctx context.Context) *dependencyGraph {
 	for id, p := range r.extensions {
 		nodes[id] = snapshotExtension(p)
 	}
-	r.mu.Unlock()
+	r.mu.readUnlock()
 	return &dependencyGraph{registry: r, ctx: ctx, nodes: nodes, missing: map[string][]string{}}
 }
 
@@ -180,7 +180,9 @@ func (g *dependencyGraph) problems(id string) []string {
 	}
 	for _, point := range sortedKeys(p.Manifest.Contributes) {
 		owner, name, ok := SplitExported(point)
-		if !ok {
+		// A registration without depends is optional: a missing point or rejected schema only hides the
+		// contribution instead of blocking the contributor.
+		if !ok || !p.Full.DependsOn(owner) {
 			continue
 		}
 		exporter := g.nodes[owner]

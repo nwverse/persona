@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory/contextbudget"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -41,7 +42,7 @@ func (b *BusHub) localDeviceCall(ctx context.Context, p DeviceCall) (json.RawMes
 	if p.ShareDelegation != nil {
 		ctx = devicewire.WithShareDelegation(ctx, *p.ShareDelegation)
 	}
-	out, err := d.CallNode(ctx, p.Device, p.Method, p.Params)
+	out, err := d.CallNode(devicewire.WithBackfillCall(ctx, p.Method, p.Backfill), p.Device, p.Method, p.Params)
 	if errors.Is(err, devices.ErrNoMachine) {
 		err = beforeNodeWrite(devicewire.SessionPolicyMethod(p.Method), err)
 	}
@@ -69,14 +70,8 @@ func (s *Service) nodeAnswer(ctx context.Context, machine, method string, params
 		return nil, true, err
 	}
 	var p struct {
-		SessionID       string                           `json:"session_id"`
-		Cwd             string                           `json:"cwd"`
-		RecoveryID      string                           `json:"recovery_id"`
-		Checkpoint      string                           `json:"checkpoint,omitempty"`
-		RecoveryOnly    bool                             `json:"recovery_only"`
-		PrepareRecovery bool                             `json:"prepare_recovery"`
-		Query           string                           `json:"query"`
-		Ack             []assistantwire.ViewErrorReceipt `json:"ack"`
+		ContextParams
+		MessageSourceKind string `json:"message_source_kind"`
 	}
 	switch method {
 	case assistantwire.MethodDeploymentFailure:
@@ -108,7 +103,7 @@ func (s *Service) nodeAnswer(ctx context.Context, machine, method string, params
 		if err != nil {
 			return outsideErrorReply(err), true, nil
 		}
-		return outsideReply(&rec, inserted), true, nil
+		return s.outsideReply(ctx, &rec, inserted), true, nil
 	case assistantwire.DecisionGetMethod.Name, assistantwire.DecisionWithdrawMethod.Name:
 		var p assistantwire.OutsideDecisionIDParams
 		if err := json.Unmarshal(params, &p); err != nil || p.ID == "" {
@@ -125,7 +120,7 @@ func (s *Service) nodeAnswer(ctx context.Context, machine, method string, params
 		if err != nil {
 			return outsideErrorReply(err), true, nil
 		}
-		return outsideReply(&rec, false), true, nil
+		return s.outsideReply(ctx, &rec, false), true, nil
 	case models.NodeLaunchersPull: // a provider's secrets for this computer (models_launchers_scope.go): the connection's machine decides
 		out, err := s.models().PullLauncher(ctx, machine, params)
 		return out, true, err
@@ -157,8 +152,8 @@ func (s *Service) nodeAnswer(ctx context.Context, machine, method string, params
 		if !s.assistantCaller(ctx, machine, p.SessionID) {
 			return ContextResult{}, true, nil
 		}
-		contextbudget.AuthorizedWithStanding(ctx, func(c context.Context) string { return s.standingMemorySection(c, machine, p.SessionID) })
-		return s.Context(ctx, ContextParams{SessionID: p.SessionID, MachineID: machine, Cwd: p.Cwd, Ack: p.Ack, RecoveryID: p.RecoveryID, Checkpoint: p.Checkpoint, RecoveryOnly: p.RecoveryOnly, PrepareRecovery: p.PrepareRecovery, Query: p.Query}), true, nil
+		contextbudget.AuthorizedWithStandingLKG(ctx, func(c context.Context) string { return s.standingMemorySection(c, machine, p.SessionID) })
+		return s.Context(ctx, ContextParams{SessionID: p.SessionID, MachineID: machine, Cwd: p.Cwd, Ack: p.Ack, RecoveryID: p.RecoveryID, Checkpoint: p.Checkpoint, RecoveryOnly: p.RecoveryOnly, PrepareRecovery: p.PrepareRecovery, Query: kbtools.AutoInjectQuery(p.Query, p.MessageSourceKind, s.logf), ClientMsgID: p.ClientMsgID}), true, nil
 	}
 	return nil, false, nil
 }

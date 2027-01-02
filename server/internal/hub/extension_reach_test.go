@@ -41,12 +41,12 @@ func reachHub(t *testing.T) (*Hub, string, *guardManager, *guardManager) {
 	}
 	a := connectGuardManager(t, h, srv.URL, assistantwire.AssistantID, answer("a", false))
 	b := connectGuardManager(t, h, srv.URL, "m-0b0b0b", answer("b", true))
-	if _, err := h.moveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	a.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}})
 	b.report(t, devicewire.State{Machine: proto.Machine{ID: "mb", Name: "mb"}})
-	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.localMachine("ma") != nil && h.localMachine("mb") != nil })
+	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.reg().MachineByID("ma") != nil && h.reg().MachineByID("mb") != nil })
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "ma", Sessions: []proto.Session{{MachineID: "ma", SessionID: "s3", Title: "A-SESSION"}}})
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "mb", Sessions: []proto.Session{{MachineID: "mb", SessionID: "b1", Title: "B-SESSION"}}})
 	for _, c := range []struct {
@@ -108,6 +108,10 @@ func TestAnExtensionsTokenActsOnlyAsItsManager(t *testing.T) {
 		name, method, path, body string
 		header                   map[string]string
 	}{
+		{"names A: skydive state", "GET", "/api/v1/skydive/state", "", namesA},
+		{"names A: skydive mode", "POST", "/api/v1/skydive/mode", "{}", namesA},
+		{"names A: skydive stop", "POST", "/api/v1/skydive/emergency-stop", "{}", namesA},
+		{"A's machine: skydive batch", "POST", "/api/v1/machines/ma/skydive/batch", "{}", nil},
 		{"names A: a merged list", "GET", "/api/v1/inbox", "", namesA},
 		{"names A: a paged list", "GET", "/api/v1/inbox/done", "", namesA},
 		{"names A by query: a manager route", "GET", "/api/v1/assistant?manager=assistant", "", nil},
@@ -180,8 +184,8 @@ func TestAnExtensionsTokenActsOnlyAsItsManager(t *testing.T) {
 
 func TestTodoRepositoryRoutesStayOnTheirManager(t *testing.T) {
 	h, url, a, b := reachHub(t)
-	h.noteTodoOwner("todo-a", assistantwire.AssistantID)
-	h.noteTodoOwner("todo-b", "m-0b0b0b")
+	h.listReads.NoteTodoOwner("todo-a", assistantwire.AssistantID)
+	h.listReads.NoteTodoOwner("todo-b", "m-0b0b0b")
 	for _, route := range []struct{ method, suffix, body string }{
 		{"GET", "/repositories", ""},
 		{"PUT", "/repositories", `{}`},
@@ -259,8 +263,8 @@ func TestAssistantEntriesStayOnTokenManager(t *testing.T) {
 // The To-dos view's reads (todo_view.go): a to-do and its timeline go to its own manager (byTodo), others are refused; places are asked of the extension's own manager alone (mergedAsk), and naming another is refused.
 func TestTodoViewRoutesStayOnTheirManager(t *testing.T) {
 	h, url, a, b := reachHub(t)
-	h.noteTodoOwner("todo-a", assistantwire.AssistantID)
-	h.noteTodoOwner("todo-b", "m-0b0b0b")
+	h.listReads.NoteTodoOwner("todo-a", assistantwire.AssistantID)
+	h.listReads.NoteTodoOwner("todo-b", "m-0b0b0b")
 	beforeA, beforeB := len(reached(a)), len(reached(b))
 	for _, path := range []string{"/api/v1/todos/todo-a", "/api/v1/todos/todo-a/timeline"} {
 		if code, out := extDo(t, url, "GET", path, "", nil); code != http.StatusForbidden || !strings.Contains(out, codeOtherManager) {
@@ -406,8 +410,8 @@ func TestExtensionSelfMarketRefreshStaysOnTokenManager(t *testing.T) {
 // route checks its body/query.
 func TestEveryExtensionRouteIsBounded(t *testing.T) {
 	bounded := map[string]string{
-		"GET /api/v1/kb/{kind}": "manager", "GET /api/v1/kb/{kind}/{id}": "manager", "GET /api/v1/kb/chats/{id}/context": "manager",
-		"GET /api/v1/kb/chats/{id}/days/{day}": "manager", "GET /api/v1/kb/moments/{id}": "manager", "GET /api/v1/kb-search": "manager",
+		"GET /api/v1/kb/{kind}": "manager", "GET /api/v1/kb/{kind}/{id}": "manager", "GET /api/v1/kb/chats/{id}/context": "manager", "GET /api/v1/skydive/state": "manager", "POST /api/v1/skydive/mode": "manager", "POST /api/v1/skydive/emergency-stop": "manager", "POST /api/v1/machines/{mid}/skydive/batch": "path",
+		"GET /api/v1/kb/chats/{id}/days/{day}": "manager", "GET /api/v1/kb/moments/{id}": "manager", "GET /api/v1/kb-search": "manager", "GET /api/v1/kb/recent": "manager", // relayed to the token's own manager; kb.read gates it and the read hides restricted entries
 		"PUT /api/v1/kb/{kind}/{id}": "manager", "PUT /api/v1/kb/docs/{id}/content": "manager",
 		"GET /api/v1/inbox": "manager", "GET /api/v1/inbox/done": "manager", "GET /api/v1/inbox/done/days": "manager", "GET /api/v1/inbox/{id}": "manager", "GET /api/v1/inbox/mutes": "manager",
 		"GET /api/v1/inbox/policies": "manager", "POST /api/v1/inbox/done": "manager", "POST /api/v1/inbox/bulk": "manager",
@@ -444,15 +448,15 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"POST /api/v1/sessions/{mid}/{sid}/queue/send-now": "path",
 		"POST /api/v1/sessions/{mid}/{sid}/seen":           "path", "POST /api/v1/sessions/{mid}/{sid}/unread-promote": "path", // promote: promoted=true on extension-opened session
 		"POST /api/v1/sessions/{mid}/{sid}/rename":       "path",
-		"POST /api/v1/sessions/{mid}/{sid}/archive-idle": "path",
-		"GET /api/v1/sessions/archive-idle/audit":        "manager",
-		"POST /api/v1/sessions/{mid}/{sid}/modes":        "path", // and only of a conversation its extension opened (extensionModeRefused)
-		"POST /api/v1/interactions/{id}/choose":          "path",
-		"POST /api/v1/interactions/{id}/resolve":         "path",
-		"POST /api/v1/interactions/{id}/reanswer":        "path", // pending: its card; no longer pending: its manager
-		"POST /api/v1/agents/sessions/{id}/messages":     "manager",
-		"POST /api/v1/agents/sessions/{id}/read":         "manager",
-		"GET /api/v1/machines":                           "own",
+		"POST /api/v1/sessions/{mid}/{sid}/archive-idle": "path", "POST /api/v1/sessions/{mid}/{sid}/hide": "path", "POST /api/v1/sessions/{mid}/{sid}/unhide": "path",
+		"GET /api/v1/sessions/archive-idle/audit": "manager", "GET /api/v1/sessions/hidden": "manager",
+		"POST /api/v1/sessions/{mid}/{sid}/modes":    "path", // and only of a conversation its extension opened (extensionModeRefused)
+		"POST /api/v1/interactions/{id}/choose":      "path",
+		"POST /api/v1/interactions/{id}/resolve":     "path",
+		"POST /api/v1/interactions/{id}/reanswer":    "path", // pending: its card; no longer pending: its manager
+		"POST /api/v1/agents/sessions/{id}/messages": "manager",
+		"POST /api/v1/agents/sessions/{id}/read":     "manager",
+		"GET /api/v1/machines":                       "own",
 		// The launcher list names nothing in the path: the relay's requestManager holds the extension to its own manager, whose manager answers for its own machines, and the manager redacts the extension's answer.
 		"GET /api/v1/launchers":              "manager",
 		"GET /api/v1/machines/{id}/metrics":  "path",
@@ -592,6 +596,10 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 	}
 }
 func init() { xt.Use(newExtensionSocketHub, newHubServer, tokenDo, extTokensOf, (*fakeExt).issue) }
+func init() {
+	xt.UsePathProbe(newTestHub, newHubServer, tokenDo, extTokensOf, (*fakeExt).issue, (*fakeExt).Asked, (*fakeExt).ResetAsked)
+}
+func init() { xt.UseInvoke(newTestHub, newHubServer, invokeRealManager) }
 
 // newExtensionSocketHub is newTestHub with one computer, mac, owning session conv, so an extension's live-call report
 // names its own manager's machine and session.
@@ -600,9 +608,11 @@ func newExtensionSocketHub(t *testing.T) *Hub {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "mac", Name: "mac", Kind: "local"})
 	m.sessions = []proto.Session{{MachineID: "mac", SessionID: "conv"}}
-	h.machines, h.byID["mac"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("mac", m)
 	return h
 }
 
-func TestExtensionLiveCallsReportScope(t *testing.T)       { xt.ReportScope(t) }
-func TestExtensionEventSocketNeedsAgentsRead(t *testing.T) { xt.AgentsRead(t) }
+func TestExtensionLiveCallsReportScope(t *testing.T)        { xt.ReportScope(t) }
+func TestExtensionEventSocketNeedsAgentsRead(t *testing.T)  { xt.AgentsRead(t) }
+func TestExtensionAuthorizeSeesTheRelayedPath(t *testing.T) { xt.AuthorizePath(t) }
+func TestRealHubInvokeHTTPEmptyScopeOwner(t *testing.T)     { xt.InvokeHTTP(t) }

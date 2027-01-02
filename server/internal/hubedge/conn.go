@@ -49,6 +49,7 @@ type Slot struct {
 	activate chan struct{}
 	released chan struct{}
 
+	withdrawOffer   func() // owned by the slot startup and shutdown path
 	serving         atomic.Bool
 	explicitRelease atomic.Bool
 	actOnce         sync.Once
@@ -56,6 +57,7 @@ type Slot struct {
 	idleMu          sync.Mutex
 	idleFn          func() error
 	releaseCheck    func() error
+	refreshCheck    func(reserve bool) error
 	switchMu        sync.Mutex
 	pending         *switchReceipt // owned until its reply, even if its caller leaves
 	drain           drain          // the HTTP servers a release closes first (handover.go)
@@ -204,7 +206,36 @@ func (s *Slot) SetReleaseCheck(fn func() error) {
 	s.idleMu.Unlock()
 }
 
+// SetRefreshCheck registers what this slot answers while the edge handles its RefreshEdge, in place of the two checks
+// above: replacing the edge waits for less than an update does. reserve is the edge's last question before the release.
+func (s *Slot) SetRefreshCheck(fn func(reserve bool) error) {
+	s.idleMu.Lock()
+	s.refreshCheck = fn
+	s.idleMu.Unlock()
+}
+
+func (s *Slot) refreshReason(reserve bool) error {
+	s.idleMu.Lock()
+	fn := s.refreshCheck
+	s.idleMu.Unlock()
+	if fn == nil {
+		return errors.New("refresh check unavailable")
+	}
+	return fn(reserve)
+}
+
+// refreshing: the request the edge is handling for this slot is its RefreshEdge. An edge of any version asks the same
+// question for both requests, so the slot tells them apart.
+func (s *Slot) refreshing() bool {
+	s.switchMu.Lock()
+	defer s.switchMu.Unlock()
+	return s.pending != nil && s.pending.refresh
+}
+
 func (s *Slot) idleForRelease() error {
+	if s.refreshing() {
+		return s.refreshReason(true)
+	}
 	if err := s.idleReason(); err != nil {
 		return err
 	}
@@ -296,7 +327,7 @@ func (s *Slot) RefreshEdge(ctx context.Context, control string, ready func(conte
 	if status.T != MsgStatus || status.Proto != Proto || status.Slot != s.Name || !status.EdgeRefresh || !status.EdgeReplaced || status.ExternalSlots || status.Held || status.PID != os.Getpid() {
 		return nil
 	}
-	if err := s.idleReason(); err != nil {
+	if err := s.refreshReason(false); err != nil {
 		return fmt.Errorf("%w: %s", ErrBusy, err)
 	}
 	passed := ready != nil && ready(ctx)
@@ -365,8 +396,9 @@ func (s *Slot) SwitchRollbackHandover(ctx context.Context, binary, prev string, 
 }
 
 type switchReceipt struct {
-	done chan struct{}
-	err  error // published before done closes
+	refresh bool // for MsgRefreshEdge
+	done    chan struct{}
+	err     error // published before done closes
 }
 
 func (s *Slot) switchRequest(ctx context.Context, m Msg) error {
@@ -383,7 +415,7 @@ func (s *Slot) switchRequest(ctx context.Context, m Msg) error {
 		r := s.pending
 		var own *switchReceipt
 		if r == nil {
-			r = &switchReceipt{done: make(chan struct{})}
+			r = &switchReceipt{refresh: m.T == MsgRefreshEdge, done: make(chan struct{})}
 			s.pending, own = r, r
 		}
 		s.switchMu.Unlock()
@@ -513,10 +545,17 @@ func (s *Slot) ReleasingPID(control string) int {
 // CheckedStandby publishes a short-lived offer only after local preflight.
 // Registered external slots do not have a shared process tree.
 func (s *Slot) CheckedStandby(ctx context.Context, dir string) error {
-	if s.closeFn == nil {
-		defer osproc.OfferLocalTransfer(dir)()
+	if s.closeFn != nil {
+		return s.StandbyReady(ctx)
 	}
-	return s.StandbyReady(ctx)
+	withdraw := osproc.OfferLocalTransfer(dir)
+	if err := s.StandbyReady(ctx); err != nil {
+		withdraw()
+		return err
+	}
+	// Activation can precede shutdown of the outgoing manager's node.
+	s.withdrawOffer = withdraw
+	return nil
 }
 
 // ServingContext cancels the slot on release. Confirm a successor before
@@ -539,5 +578,12 @@ func (s *Slot) ServingContext(ctx context.Context, dir, control string) (context
 		case <-ctx.Done():
 		}
 	}()
-	return ctx, func() { cancel(); <-done; releaseLocal() }
+	return ctx, func() {
+		cancel()
+		<-done
+		if s.withdrawOffer != nil {
+			s.withdrawOffer()
+		}
+		releaseLocal()
+	}
 }

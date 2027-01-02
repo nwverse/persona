@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
+	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 type queryRecordingReader struct {
@@ -23,48 +24,57 @@ func (r *queryRecordingReader) PrimaryMemorySceneReads(_ context.Context, _ extm
 
 var _ memorySearchReader = (*queryRecordingReader)(nil)
 
-func TestMainFactsStripsQuotedReplyFromRetrievalOnly(t *testing.T) {
+func TestMainFactsKeepsInlineCommentAndFollowUp(t *testing.T) {
 	r := &queryRecordingReader{}
 	c := NewWithSync(newHost(t), r)
-	q := "> Comment on the alarm:\n> the old alert fired at night\n\nwhere is the alarm configured?"
-	c.MainFacts(WithMemoryPersonal(t.Context(), true), q, nil)
+	q := "> Comment 1\n> Selected text:\n> > The alarm fired.\n> \n> Find the previous fix.\n\n2. Undo the change."
+	c.MainFacts(WithMemoryPersonal(t.Context(), true), q)
 	if len(r.queries) != 1 {
 		t.Fatalf("primary reads=%d, want 1", len(r.queries))
 	}
-	if r.queries[0] != "where is the alarm configured?" {
+	if r.queries[0] != q {
 		t.Fatalf("retrieval query = %q", r.queries[0])
 	}
 }
 
-func TestMainFactsCredentialInQuotedReplyStillScreened(t *testing.T) {
-	r := &queryRecordingReader{}
-	c := NewWithSync(newHost(t), r)
-	q := "> quoted text with access token abcdef123456\n\nwhere is the alarm configured?"
-	c.MainFacts(WithMemoryPersonal(t.Context(), true), q, nil)
-	if len(r.queries) != 0 {
-		t.Fatalf("quoted credential reached reader: %v", r.queries)
+func TestMainFactsSendsOnlyTheQuestionAfterAContextBlock(t *testing.T) {
+	const question = "where is the alarm configured?"
+	for name, message := range map[string]string{
+		"lark bot":    prompts.RenderBotMessage(prompts.BotMessage{Persona: true, Topic: true, Language: "English", Text: question}),
+		"supervision": "<persona-context kind=\"context\" title=\"Task supervision\">Use supervision_finish.</persona-context>\n" + question,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if !strings.HasPrefix(message, "<persona-context") {
+				t.Fatalf("fixture has no context block: %q", message)
+			}
+			r := &queryRecordingReader{}
+			NewWithSync(newHost(t), r).MainFacts(WithMemoryPersonal(t.Context(), true), message)
+			if len(r.queries) != 1 || r.queries[0] != question {
+				t.Fatalf("queries = %q, want only the question", r.queries)
+			}
+		})
 	}
 }
 
-func TestSearchRecallStripsQuotedReply(t *testing.T) {
+func TestSearchRecallKeepsQuotedReply(t *testing.T) {
 	h := newHost(t)
 	r := &queryRecordingReader{}
 	c := NewWithSync(h, r)
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
 	q := "> old alarm details\n\nwhere is the alarm configured?"
 	c.searchRecall(ctx, h.e, q, "", true)
-	if len(r.queries) != 1 || r.queries[0] != "where is the alarm configured?" {
+	if len(r.queries) != 1 || r.queries[0] != q {
 		t.Fatalf("queries=%v", r.queries)
 	}
 }
 
-func TestPrepareHandoffStripsQuotedReply(t *testing.T) {
+func TestPrepareHandoffKeepsQuotedReply(t *testing.T) {
 	h := newHost(t)
 	r := &queryRecordingReader{}
 	c := NewWithSync(h, r)
 	q := "> old deployment note\n\nprepare the handoff"
 	c.PrepareHandoff(t.Context(), q, "", "", func(context.Context) bool { return true })
-	if len(r.queries) != 1 || r.queries[0] != "prepare the handoff" {
+	if len(r.queries) != 1 || r.queries[0] != q {
 		t.Fatalf("handoff queries=%v", r.queries)
 	}
 }
@@ -91,27 +101,11 @@ func TestMainFactsKeepsLongMessage(t *testing.T) {
 		<-release // never answers within the round, and ignores its deadline
 		return nil
 	})
-	var screened string
-	got := NewWithSync(h, slow).MainFacts(WithMemoryPersonal(t.Context(), true), pastedReport, func(_ context.Context, q string) bool {
-		screened = q
-		return true
-	})
+	got := NewWithSync(h, slow).MainFacts(WithMemoryPersonal(t.Context(), true), pastedReport)
 	if len(got) != 1 || !strings.Contains(got[0].Assistant("").Text, "Thursday") {
 		t.Errorf("local fact lost after a provider timeout: %v", got)
 	}
 	if sent := <-queries; sent != pastedReport {
 		t.Errorf("provider query (%d bytes) = %q", len(sent), sent)
-	}
-	if screened != pastedReport {
-		t.Errorf("privacy screen saw only %q", screened)
-	}
-}
-
-func TestMainFactsScreensTextLeftOutOfTheSearch(t *testing.T) {
-	r := &queryRecordingReader{}
-	q := strings.Replace(pastedReport, "every gallery dimmer panel", "the access token abcdef123456", 1)
-	NewWithSync(newHost(t), r).MainFacts(WithMemoryPersonal(t.Context(), true), q, nil)
-	if len(r.queries) != 0 {
-		t.Fatalf("message with a credential reached the provider: %v", r.queries)
 	}
 }

@@ -88,7 +88,6 @@ internal/assistant/channelimages legacy
 internal/assistant/channelpace legacy
 internal/assistant/channelroute legacy
 internal/assistant/checkpointfork legacy
-internal/assistant/checkup legacy
 internal/assistant/clientapps legacy
 internal/assistant/closeoutgate legacy
 internal/assistant/clubagentread legacy
@@ -374,12 +373,16 @@ internal/bgjobwire legacy
 internal/botcard legacy
 internal/botport legacy
 internal/breakerreg core-capability read-only circuit breaker snapshot registry aggregating existing breakers for deep health and hub doctor (PR-W1-3)
+internal/browsercookies core-capability pure stateless cookie and site validation, normalization, filtering, aggregation and CDP conversion rules extracted from the computer-use nodebrowser module (issue-51948)
+internal/browsercookieswire core-capability pure stdlib cookie wire records shared by internal/browsercookies and the computer-use nodebrowser module (issue-51948)
+internal/browserhost refactor-split extracted the headless Chromium discovery, isolated policy profile and authenticated loopback SSRF proxy helpers from internal/node/preview/local so the preview browser and the computer-use nodebrowser module share one leaf library
 internal/browsersite refactor-split Wave 8 P2 W8-2a (#33387) pure HTTPS-origin canonicalization and site-matching rules extracted from internal/extension so the computer-use nodebrowser module can share them through a leaf library
 internal/buildtags legacy
 internal/builtinext legacy
 internal/bus legacy
 internal/buswire legacy
 internal/cachewarm legacy
+internal/capabilitywire refactor-split domain-neutral capability-owner contract (Tenure, SuccessorDecl, ErrNotOwner) extracted from internal/larksyncwire so sync, bot and later capabilities share one owner transaction
 internal/capturetext refactor-split shared quick-capture sensitivity redaction and filed-line wording extracted from internal/assistant/captures so the Core read plane and the optional modules/captures write/push plane share one implementation (Phase A PR-C3, tracking #35361)
 internal/captureshost refactor-split Core-to-modules/captures seam (moduleswitch Port, narrow Host/Layer/Track) extracted from internal/assistant/capture_sort.go for Phase A PR-C3 (#35361)
 internal/captureswire core-capability domain-neutral quick-capture persistence contract (strong ids/enums, Reader/Writer/Store) split from internal/assistant/captures so the capture component can stop importing internal/db ahead of the Phase-A module move in tracking issue #35361 (preceding store-interface split PR-C1 #35372)
@@ -415,6 +418,7 @@ internal/devicecontrol legacy
 internal/devices legacy
 internal/devicewire legacy
 internal/dialogwire legacy
+internal/directionid core-capability domain-neutral opaque id of a direction, shared by the seat store, the module ports and the task book so that none can take a conversation id for it (issue-52733)
 internal/entityref legacy
 internal/errreport legacy
 internal/execpoolhost legacy
@@ -443,6 +447,7 @@ internal/jsonsubset legacy
 internal/kb legacy
 internal/kbcli legacy
 internal/kbwire legacy
+internal/keyqueue refactor-split per-key operation queue moved out of internal/node/sessionexec so the manager-side models package and the node share one neutral primitive (#33387)
 internal/knowledgeuihost legacy
 internal/lark legacy
 internal/larkcommentwire legacy
@@ -493,7 +498,6 @@ internal/node/clipshare legacy
 internal/node/codexapptest legacy
 internal/node/codexqueue refactor-split extracted from the node root codex queue files in PR 32591
 internal/node/codexrewrite legacy
-internal/node/codexspare legacy
 internal/node/compactbeforeinput legacy
 internal/node/compactliveness legacy
 internal/node/computerport refactor-split Wave 8 P2 W8-2a (#33387) strongly typed BrowserBridge port and fill-taker seam separating the computer-use nodebrowser module from the node core; the browser implementation moved to internal/modules/computer-use/nodebrowser
@@ -518,7 +522,6 @@ internal/node/screenport legacy
 internal/node/secgate refactor-split coarse security-gate domain (#33387 W8-1d) absorbing the read-only command classifier from node/readonlyguard, the visualization fragment guard from node/vizguard, and the pure secret-redaction engine from the node root (secretenv scrub core)
 internal/node/sessionexec refactor-split Wave 10 W10-2g (#33387) re-home the session execution root with its assistant, goal-pause and transcript-tail packages under internal/node
 internal/node/sessionsearch legacy
-internal/node/startreceipt refactor-split extracted the Agent start receipt store from the node root start_idempotency.go in issue-33341
 internal/node/steerrest legacy
 internal/node/subagentlife legacy
 internal/node/transcriptindex legacy
@@ -541,6 +544,7 @@ internal/outboundhookwire core-capability pure outbound hook DTOs, enums and Pro
 internal/outboxcli legacy
 internal/pageruntime legacy
 internal/passwordpake legacy
+internal/permissionmodel core-capability 3+1 orthogonal permission policy engine and formal model core (RFC issue-51621)
 internal/pgdocker legacy
 internal/pinneddial legacy
 internal/preview legacy
@@ -611,6 +615,7 @@ internal/tmux legacy
 internal/todocli legacy
 internal/tokenuse legacy
 internal/toolcli legacy
+internal/toolcaps refactor-split extracted cross-cutting built-in tool capability declarations from the assistant root package tools.go and card lifecycle policy
 internal/toolfold legacy
 internal/toolschema legacy
 internal/transcribejob legacy

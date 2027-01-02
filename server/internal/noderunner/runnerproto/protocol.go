@@ -4,6 +4,12 @@
 //persona:layer contract
 package runnerproto
 
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+)
+
 const Protocol = "runner_v1"
 
 type Metadata struct {
@@ -78,12 +84,81 @@ const (
 	RequestExitIdle  RequestType = "exit_idle"
 )
 
+// ReplayHold is the optional hold_replay tri-state carried on RequestHeartbeat.
+// Its zero value (ReplayHoldUnchanged) omits the field on the wire.
+type ReplayHold uint8
+
+const (
+	ReplayHoldUnchanged ReplayHold = iota
+	ReplayHoldKeep
+	ReplayHoldRelease
+)
+
+// ReplayHoldOf converts a boolean into ReplayHoldKeep or ReplayHoldRelease.
+func ReplayHoldOf(hold bool) ReplayHold {
+	if hold {
+		return ReplayHoldKeep
+	}
+	return ReplayHoldRelease
+}
+
+// Valid reports whether h is a defined ReplayHold state.
+func (h ReplayHold) Valid() bool {
+	return h == ReplayHoldUnchanged || h == ReplayHoldKeep || h == ReplayHoldRelease
+}
+
+// IsZero reports whether h is ReplayHoldUnchanged, which omitzero leaves out of the JSON.
+func (h ReplayHold) IsZero() bool { return h == ReplayHoldUnchanged }
+
+// Value returns the boolean hold setting and true when h specifies an explicit update.
+func (h ReplayHold) Value() (bool, bool) {
+	switch h {
+	case ReplayHoldKeep:
+		return true, true
+	case ReplayHoldRelease:
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+// MarshalJSON encodes ReplayHoldKeep/ReplayHoldRelease as JSON true/false and ReplayHoldUnchanged as null.
+func (h ReplayHold) MarshalJSON() ([]byte, error) {
+	switch h {
+	case ReplayHoldUnchanged:
+		return []byte("null"), nil
+	case ReplayHoldKeep:
+		return []byte("true"), nil
+	case ReplayHoldRelease:
+		return []byte("false"), nil
+	default:
+		return nil, fmt.Errorf("runnerproto: invalid ReplayHold %d", h)
+	}
+}
+
+// UnmarshalJSON decodes JSON true/false or null into ReplayHold.
+func (h *ReplayHold) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		*h = ReplayHoldUnchanged
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(data, &b); err != nil {
+		return err
+	}
+	*h = ReplayHoldOf(b)
+	return nil
+}
+
 type Request struct {
-	Type   RequestType `json:"type"`
-	Token  string      `json:"token,omitempty"`
-	Data   []byte      `json:"data,omitempty"`
-	Signal string      `json:"signal,omitempty"`
-	Idle   bool        `json:"idle,omitempty"`
+	// HoldReplay on a heartbeat reserves the journal across a resident
+	// handover. Omitted by older peers and ordinary liveness checks.
+	HoldReplay ReplayHold  `json:"hold_replay,omitzero"`
+	Type       RequestType `json:"type"`
+	Token      string      `json:"token,omitempty"`
+	Data       []byte      `json:"data,omitempty"`
+	Signal     string      `json:"signal,omitempty"`
+	Idle       bool        `json:"idle,omitempty"`
 	// Seq numbers an input of the session from 1 (sessionhost.Input). The host writes each sequence to the child at
 	// most once and drops an input at or below the last one it wrote, so a controller may replay its queue after a
 	// handover. 0 is an unnumbered input, always written (a controller from before input sequences).

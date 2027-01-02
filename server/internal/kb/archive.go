@@ -155,9 +155,21 @@ type Engine struct {
 	Retries    *Retries
 	ownRetries Retries
 
+	// Project refresh skips unchanged files. The journal remains authoritative after a restart.
+	summaryScans map[string]fileTime // guarded by Store.applyMu
+
 	// itemAliasScanNext throttles the background scan for hollow duplicate aliases (items_alias_dedup.go).
 	itemAliasScanMu   sync.Mutex
 	itemAliasScanNext time.Time
+
+	// ingestWrites serializes source resolution, admission and the resulting item writes within one engine. The
+	// knowledge component's itemWrites already covers push/pull/forget; this also makes direct engine ingestion
+	// safe and closes same-key creation races between batches.
+	ingestWrites sync.Mutex
+
+	// beforeItemAdmission is a deterministic test checkpoint between the initial item read and the locked
+	// admission reread. It is nil in production.
+	beforeItemAdmission func()
 
 	// ownerNow is how the owner is called as the knowledge base loop last read it (SetOwner); its lanes read it while
 	// it is set (#4247), so it is not the Owner field. Nil: Owner.
@@ -181,6 +193,7 @@ type Retries struct {
 	topics     retrySet // sources whose distill call failed ("<kind>/<id>") and topics whose merge failed ("topics/<slug>")
 	recordings retrySet // recordings whose summary failed, by id (SummarizeRecordings)
 	items      retrySet // documents, meetings and events whose tagging batch failed ("<kind>/<id>", TagItems)
+	docTitles  retrySet // documents whose connector DocTitle lookup returned empty (FillCollectDocTitles)
 }
 
 func (e *Engine) retries() *Retries {
@@ -417,9 +430,11 @@ func (e *Engine) archiveChat(ctx context.Context, src Source, sc SourceChat) (in
 // (name, kind, cursor, LastAt, the owner's part, the people it noted, the counters), so what a history import or a
 // compression wrote meanwhile stays. c gets the chat as written.
 func (e *Engine) saveArchived(c *Chat, cursor string, n int, listed time.Time) error {
+	e.Store.enterContextDefer()
 	e.Store.chatMu.Lock()
 	if err := e.Store.recoverIngest(c.ID); err != nil {
 		e.Store.chatMu.Unlock()
+		e.Store.leaveContextDefer()
 		return err
 	}
 	cur, ok := e.Store.Chat(c.ID)
@@ -446,12 +461,14 @@ func (e *Engine) saveArchived(c *Chat, cursor string, n int, listed time.Time) e
 	}
 	if err := e.Store.putArchivedChat(cur); err != nil {
 		e.Store.chatMu.Unlock()
+		e.Store.leaveContextDefer()
 		return err
 	}
 	*c = *cur
 	people := slices.Clone(c.People)
 	refreshGroupMembers := c.Kind == "group" && c.Name != "" && (!ok || c.Name != prevName)
 	e.Store.chatMu.Unlock()
+	e.Store.leaveContextDefer()
 	e.index(KindChat, c.ID, c.Name, c.Tagging, c.OneLine, c.LastAt)
 	if refreshGroupMembers {
 		e.refreshGroupMemberSummaries(people)

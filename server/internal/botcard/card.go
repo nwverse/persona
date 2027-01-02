@@ -547,12 +547,44 @@ func CardMarkdown(s string) string {
 func listIndent(s string) string {
 	lines := strings.Split(s, "\n")
 	var levels []int // the indent width of each open nesting level, outermost first
+	type listDelta struct {
+		col   int
+		delta int
+	}
+	var deltas []listDelta // aligned 1:1 with tracker.listCols
 	tracker := newMarkdownBlockTracker()
 	for i, line := range lines {
+		t := strings.TrimSpace(line)
+		if t != "" {
+			indent := leadingIndentColumns(line)
+			stayInFence := tracker.fenceChar != 0 &&
+				(isClosingFenceAt(line, tracker.fenceChar, tracker.fenceLen, tracker.fenceMaxClose) ||
+					tracker.fenceMinIndent == 0 || indent >= tracker.fenceMinIndent)
+			stayInIndented := tracker.inIndentedCode && indent >= tracker.indentedCodeMinIndent
+			if !stayInFence && !stayInIndented {
+				for len(deltas) > 0 && indent < deltas[len(deltas)-1].col {
+					deltas = deltas[:len(deltas)-1]
+				}
+			}
+		}
 		if tracker.step(line) {
+			if len(deltas) > len(tracker.listCols) {
+				deltas = deltas[:len(tracker.listCols)]
+			}
+			if tracker.inIndentedCode && len(deltas) > 0 {
+				if d := deltas[len(deltas)-1].delta; d > 0 {
+					lines[i] = shiftIndentedCodeLine(line, d)
+				}
+			}
 			continue
 		}
-		t := strings.TrimSpace(line)
+		if len(deltas) > len(tracker.listCols) {
+			deltas = deltas[:len(tracker.listCols)]
+		}
+		appended := len(tracker.listCols) > len(deltas)
+		for len(deltas) < len(tracker.listCols) {
+			deltas = append(deltas, listDelta{col: tracker.listCols[len(deltas)]})
+		}
 		m := listItemRe.FindStringSubmatchIndex(line)
 		if m == nil {
 			if t != "" && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
@@ -579,8 +611,24 @@ func listIndent(s string) string {
 			levels = append(levels, w)
 		}
 		lines[i] = strings.Repeat("    ", len(levels)-1) + rest
+		if appended && len(deltas) > 0 {
+			if newCol, ok := listItemContentCol(lines[i]); ok && newCol > deltas[len(deltas)-1].col {
+				deltas[len(deltas)-1].delta = newCol - deltas[len(deltas)-1].col
+			}
+		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+func shiftIndentedCodeLine(line string, delta int) string {
+	if delta <= 0 {
+		return line
+	}
+	idx, cols := leadingIndentPos(line)
+	if strings.ContainsRune(line[:idx], '\t') {
+		return strings.Repeat(" ", cols+delta) + line[idx:]
+	}
+	return strings.Repeat(" ", delta) + line
 }
 
 func alertTitle(kind string) string {
@@ -646,11 +694,24 @@ func cardProse(s string) string {
 var (
 	// A CommonMark autolink a card can open: http(s) or mailto, the scheme in any case.
 	autolinkRe = lazyre.New(`^<((?i:https?://|mailto:)[^\s<>]+)>`)
-	// Percent-encodes what would end a card link's address early. "[" and "]" stay in an http(s) host (IPv6).
-	hostEncoder = strings.NewReplacer("(", "%28", ")", "%29")
-	pathEncoder = strings.NewReplacer("(", "%28", ")", "%29", "[", "%5B", "]", "%5D")
-	// What in a link's text would end it or be read as italics / bold, as entities (the ones EscapeMarkdown uses).
-	labelEscaper = strings.NewReplacer("[", "&#91;", "]", "&#93;", "_", "&#95;", "*", "&#42;")
+	// Percent-encodes what would end or corrupt a card link's address. "[" and "]" stay in an http(s) host (IPv6).
+	// RFC 3986 unreserved "_" and "~" and sub-delim "*" stay unencoded in paths/queries to avoid SPA/git-host 404s.
+	hostEncoder = strings.NewReplacer("(", "%28", ")", "%29", "*", "%2A", "{", "%7B", "}", "%7D", "^", "%5E")
+	pathEncoder = strings.NewReplacer(
+		"(", "%28",
+		")", "%29",
+		"[", "%5B",
+		"]", "%5D",
+		"{", "%7B",
+		"}", "%7D",
+		"^", "%5E",
+		"|", "%7C",
+		`\`, "%5C",
+		`"`, "%22",
+		"`", "%60",
+	)
+	// What in a link's text would end it or be read as italics / bold / code, as entities (the ones EscapeMarkdown uses).
+	labelEscaper = strings.NewReplacer(`\`, "&#92;", "[", "&#91;", "]", "&#93;", "_", "&#95;", "*", "&#42;", "~", "&#126;", "`", "&#96;")
 )
 
 // proseText is prose outside code. Cards have no autolink form and read "<" as the start of their own tags, so an
@@ -674,6 +735,11 @@ func proseText(s string) string {
 		if strings.HasSuffix(strings.TrimRight(b.String(), " \t"), "](") { // [text](<address>): only the address goes in
 			b.WriteString(linkAddress(m[1]))
 		} else {
+			if cur := b.String(); strings.HasSuffix(cur, "!") && !escapedAt(cur[:len(cur)-1]) {
+				b.Reset()
+				b.WriteString(cur[:len(cur)-1])
+				b.WriteString(`\!`)
+			}
 			b.WriteString("[" + labelEscaper.Replace(m[1]) + "](" + linkAddress(m[1]) + ")")
 		}
 		s = s[len(m[0]):]

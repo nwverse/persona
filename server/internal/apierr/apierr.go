@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -223,7 +224,7 @@ func Body(status int, code string, err error) map[string]any {
 		body["retryable"], body["delivered"] = false, "none"
 	case "conversation_deleted", "conversation_protected", "conversation_busy":
 		body["retryable"], body["delivered"] = false, "none"
-	case "invalid_token", "forbidden", "bad_request", "not_found", "method_not_allowed", "gone", proto.CodeMachineFileBoundary:
+	case "invalid_token", "forbidden", "bad_request", "not_found", "method_not_allowed", "gone", proto.CodeMachineFileBoundary, proto.CodeBotBlocked:
 		body["retryable"] = false
 	case "approval_stale", "approval_not_applied", "approval_cancelled", "terminal_unreadable":
 		body["retryable"], body["delivered"] = false, "none"
@@ -231,7 +232,7 @@ func Body(status int, code string, err error) map[string]any {
 		body["retryable"], body["delivered"] = false, "none"
 	case "node_reconnecting", proto.CodeNodeUpdating:
 		body["retryable"], body["delivered"] = true, "none"
-	case proto.CodeCodexNotLoggedIn, proto.CodeCodexInvalidConfigModel, "codex_default_model_unavailable": // refused before anything was typed; fixing Codex auth, config.toml, or launcher catalog/model clears it
+	case proto.CodeCodexNotLoggedIn, proto.CodeCodexInvalidConfigModel, "codex_default_model_unavailable", assistantwire.CodeCodexHomeMismatch: // refused before anything was typed; fixing Codex auth, config.toml, or launcher catalog/model/home clears it
 		body["retryable"], body["delivered"] = false, "none"
 	case proto.CodeClaudeNotLoggedIn, proto.CodeClaudeMissing: // the pre-start `claude auth status` gate or missing CLI refused before anything ran (#22966)
 		body["retryable"], body["delivered"] = false, "none"
@@ -330,7 +331,7 @@ func callStatus(err error) int {
 				status = http.StatusGone
 			case proto.CodeNotFound: // no such session or file there: the client asked for something that is not (#9551)
 				status = http.StatusNotFound
-			case proto.CodeMachineFileBoundary:
+			case proto.CodeMachineFileBoundary, proto.CodeBotBlocked:
 				status = http.StatusForbidden
 			case "conversation_protected", proto.CodeDirectoryMissing, proto.CodeDirectoryUnavailable:
 				status = http.StatusBadRequest
@@ -664,6 +665,9 @@ func callUserMessage(l i18n.Lang, status int, code string, err error, body map[s
 			return i18n.T(l, key, i18n.Args{"machine": machine})
 		}
 	}
+	if key := readonlyModesKey(code, body); key != "" { // the phone apps drop any other text of a 409
+		return i18n.T(l, key)
+	}
 	if status < 500 {
 		return ""
 	}
@@ -814,6 +818,7 @@ func LocalizeErrorJSON(l i18n.Lang, body []byte) []byte {
 }
 
 var rpcFailureKeys = map[string]string{
+	proto.CodeBotBlocked:           "rpc-errors.bot_blocked",
 	"rewind_busy":                  "rpc-errors.rewind_busy",
 	"rewind_unsupported":           "rpc-errors.rewind_unsupported",
 	"rewind_mismatch":              "rpc-errors.rewind_mismatch",
@@ -885,6 +890,7 @@ var rpcFailureKeys = map[string]string{
 	"assistant_launcher_profile_switch":  "rpc-errors.assistant_launcher_profile_switch",
 	"assistant_model_unresolved":         "rpc-errors.assistant_model_unresolved",
 	"codex_default_model_unavailable":    "rpc-errors.codex_default_model_unavailable",
+	assistantwire.CodeCodexHomeMismatch:  "rpc-errors.codex_home_mismatch",
 	"assistant_service_tier_start_only":  "rpc-errors.assistant_service_tier_start_only",
 	"assistant_service_tier_unsupported": "rpc-errors.assistant_service_tier_unsupported",
 	"assistant_service_tier_refused":     "rpc-errors.assistant_service_tier_refused",
@@ -915,7 +921,11 @@ var rpcFailureKeys = map[string]string{
 	"t3code_send_now_unchecked": "rpc-errors.t3code_send_now_unchecked",
 	"t3code_send_now_access":    "rpc-errors.t3code_send_now_access",
 	// queued messages edited where no pane takes the keys: a Claude in its desktop app, a background one (#12789)
-	"queue_edit_unsupported": "rpc-errors.queue_edit_unsupported",
+	"queue_edit_unsupported":             "rpc-errors.queue_edit_unsupported",
+	"queue_reconciled":                   "rpc-errors.queue_reconciled",
+	"queue_text_ambiguous":               "rpc-errors.queue_text_ambiguous",
+	"queue_edit_in_doubt":                "rpc-errors.queue_edit_in_doubt",
+	"queue_attachment_identity_required": "rpc-errors.queue_attachment_identity_required",
 	// a new agent's worktree (#6115)
 	"not_a_repository":  "rpc-errors.not_a_repository",
 	"not_our_worktree":  "rpc-errors.not_our_worktree",
@@ -985,7 +995,7 @@ var rpcFailureKeys = map[string]string{
 	proto.CodeDirectoryUntypable:   "rpc-errors.directory_untypable",
 	proto.CodeDirectoryMissing:     "rpc-errors.directory_missing",
 	proto.CodeDirectoryUnavailable: "rpc-errors.directory_unavailable",
-	// a running Agent's switch to another launcher, picked and carried out by the next message (node/launcher_switch.go)
+	// a running Agent's switch to another launcher, picked and carried out by the next message (node/sessionexec/switchflow/launcher.go)
 	proto.CodeSwitchStale:           "rpc-errors.switch_stale",
 	proto.CodeSwitchPickModel:       "rpc-errors.switch_pick_model",
 	proto.CodeSwitchUnderWay:        "rpc-errors.switch_under_way",
@@ -1036,6 +1046,8 @@ var rpcFailureKeys = map[string]string{
 // The data's detail, engine (an id, named by proto.EngineNames), seconds, program and max fill the words (reasonArgs).
 var reasonKeys = map[string]map[string]string{
 	"agent_busy": {"terminal_changed": "rpc-errors.agent_busy_terminal_changed"},
+	// Codex resume CODEX_HOME mismatch sent on assistant_start_failed for N-1 rolling-upgrade compatibility.
+	assistantwire.CodeAssistantStartFailed: {assistantwire.ReasonCodexHomeMismatch: "rpc-errors.codex_home_mismatch"},
 	// an Antigravity send whose Persona tools did not load because agy could not reach Google (#31745)
 	proto.CodeAgyMCPUnavailable: {"google_unreachable": "rpc-errors.agy_google_unreachable"},
 	// a model or thinking effort change (each effort is a model variant) while Antigravity replies (#37054)
@@ -1055,9 +1067,15 @@ var reasonKeys = map[string]map[string]string{
 		"resume_timeout": "rpc-errors.not_running_resume_timeout",
 		"agent_exited":   "rpc-errors.not_running_agent_exited",
 	},
-	"pane_foreground_unknown":  {"unreadable": "rpc-errors.pane_foreground_unreadable"},
-	"unsupported":              {"engine_unsupported": "rpc-errors.engine_unsupported", "terminal_unsupported": "rpc-errors.terminal_unsupported"},
-	proto.CodeModesUnsupported: {"session_modes_unavailable": "rpc-errors.session_modes_unavailable"},
+	"pane_foreground_unknown": {"unreadable": "rpc-errors.pane_foreground_unreadable"},
+	"unsupported":             {"engine_unsupported": "rpc-errors.engine_unsupported", "terminal_unsupported": "rpc-errors.terminal_unsupported"},
+	proto.CodeModesUnsupported: {
+		"session_modes_unavailable": "rpc-errors.session_modes_unavailable",
+		// a permission change of an Antigravity Desktop conversation (integrations/antigravity/src/desktop-permissions.ts)
+		"desktop_modes_outdated":    "rpc-errors.desktop_modes_outdated",
+		"desktop_modes_managed":     "rpc-errors.desktop_modes_managed",
+		"desktop_modes_not_applied": "rpc-errors.desktop_modes_not_applied",
+	},
 	proto.CodeLauncherIncompatible: {
 		"agy_companion_launcher_unsupported":      "rpc-errors.agy_companion_launcher_unsupported",
 		"assistant_agent_switch_new_conversation": "rpc-errors.assistant_agent_switch_new_conversation",
@@ -1077,10 +1095,22 @@ var codexWrapperKeys = map[string]string{
 	"wrapper_hook":        "node-codex-start.wrapper_hook",
 }
 
+// readonlyModesKey words the refusal of a permission change of a session dispatched read-only (#46122); "" for any other.
+// A partial change says first what did change.
+func readonlyModesKey(code string, data map[string]any) string {
+	if code != proto.CodeModesUnsupported || data["dispatch_readonly"] != true || data["partial"] == true {
+		return ""
+	}
+	return "rpc-errors.session_modes_readonly"
+}
+
 // reasonKey is the key reasonKeys words a refusal by, its code and data reason; "" for any other. A stopped Agent's
 // terminal that holds something else names it (occupant: agent, command or shell, node/close_occupant.go, #22965).
 func reasonKey(code string, data map[string]any) string {
 	reason, _ := data["reason"].(string)
+	if key := readonlyModesKey(code, data); key != "" {
+		return key
+	}
 	if code == "agent_busy" && reason == "terminal_changed" {
 		switch occupant, _ := data["occupant"].(string); occupant {
 		case "agent":
@@ -1124,7 +1154,7 @@ var notFoundKeys = map[string]string{
 	proto.NotFoundSessionUnreadable: "apierr-apierr.session_unreadable",
 }
 
-// bridgeReasonKeys word the refusals of the node's Orca chat bridge by their reason (node/orcabridge.go): Orca is not
+// bridgeReasonKeys word bridge refusals by reason, including T3 Code queue recovery. Orca is not
 // running, turned the request down, may or may not have done it, or no longer has the chat; a chat it closed takes no
 // mode change; a permission mode the chat's provider does not take, or that this Orca changes only in its own apps; an
 // Orca that cannot rename chats; a chat Orca can't open for that provider on the computer, its chat runtime not
@@ -1132,6 +1162,9 @@ var notFoundKeys = map[string]string{
 // orcaStartErr, #17684); a waiting message that cannot be changed any more, the queue being another than the app showed
 // or the message with the agent already (#41192).
 var bridgeReasonKeys = map[string]string{
+	"t3code_queue_recovery":           "rpc-errors.t3code_queue_recovery",
+	"t3code_queue_recovery_truncated": "rpc-errors.t3code_queue_recovery_truncated",
+
 	"orca_away":                 "rpc-errors.orca_away",
 	"orca_away_page":            "rpc-errors.orca_away_page", // an inline visual asked for meanwhile (#41194)
 	"orca_refused":              "rpc-errors.orca_refused",
@@ -1269,6 +1302,27 @@ func localizeFailure(body map[string]any, status int, err error, l i18n.Lang) {
 	}
 	key := rpcFailureKeys[code]
 	args := i18n.Args{"reason": original}
+	if code == "send_now_unrecognized" && body["reason"] == "codex_head_changed" {
+		key = "rpc-errors.codex_head_changed"
+	}
+	if code == "send_now_in_doubt" {
+		switch body["reason"] {
+		case "codex_queue_pending":
+			key = "rpc-errors.codex_queue_pending"
+		case "codex_queue_departed":
+			key = "rpc-errors.codex_queue_departed"
+		case "codex_queue_web":
+			key = "rpc-errors.codex_queue_web"
+		}
+	}
+	if code == "queue_edit_in_doubt" {
+		if pos, ok := body["position"].(string); ok && pos != "" {
+			args["position"] = pos
+			if _, ok := body["queue"]; !ok {
+				key = "rpc-errors.codex_move_in_doubt"
+			}
+		}
+	}
 	if code == proto.CodeNodeOutdated && body["reason"] == nodeproto.SessionClear {
 		if machine, _ := body["machine_name"].(string); machine != "" {
 			key, args["machine"] = "rpc-errors.session_clear_node_outdated", machine
@@ -1410,8 +1464,11 @@ func localizeFailure(body map[string]any, status int, err error, l i18n.Lang) {
 	// a summary that names {reason} carries the original words (git's, for a failed pull or push)
 	body["error"] = i18n.T(l, key, args)
 	switch code {
-	case "assistant_launcher_profile_switch", "assistant_model_unresolved", "codex_default_model_unavailable", "assistant_service_tier_start_only", "assistant_service_tier_unsupported", "assistant_service_tier_refused":
+	case "assistant_launcher_profile_switch", "assistant_model_unresolved", "codex_default_model_unavailable", assistantwire.CodeCodexHomeMismatch, "assistant_service_tier_start_only", "assistant_service_tier_unsupported", "assistant_service_tier_refused":
 		// The native diagnostic is not a person-facing instruction; the stable, translated refusal says what to do.
+		return
+	}
+	if code == assistantwire.CodeAssistantStartFailed && body["reason"] == assistantwire.ReasonCodexHomeMismatch {
 		return
 	}
 	if _, hasDetail := body["detail"]; !hasDetail && original != body["error"] {

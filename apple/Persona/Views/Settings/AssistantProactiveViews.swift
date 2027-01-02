@@ -1,6 +1,7 @@
 import BeautifulUI
 import MarkdownUI
 import PersonaKit
+import PersonaWire
 import SwiftUI
 
 // Settings › Assistant: what the assistant does on its own (routines, follow-ups it scheduled), what it remembers, and what it
@@ -541,7 +542,7 @@ struct AssistantTaskRow: View {
                     Text(AssistantScheduleText.title(t)).font(Theme.Font.heading).lineLimit(1)
                     if t.createdBy == "assistant" && t.repeats != .once {
                         Text("By Persona").font(Theme.Font.labelMedium).foregroundStyle(Theme.accent)
-                            .padding(.horizontal, Theme.Space.sm).padding(.vertical, 1)
+                            .padding(.horizontal, Theme.Space.sm).padding(.vertical, Theme.Size.line)
                             .background(Theme.accent.opacity(0.12), in: .capsule)
                             .lineLimit(1)
                             .fixedSize()
@@ -713,7 +714,6 @@ struct AssistantTaskEditor: View {
     @State private var deleted = false
     @State private var runs: [APIClient.ScheduleRun] = []
     /// The kind whose Remove under Starts Without Asking is on its way (#8045).
-    @State private var ungranting: String?
     #if os(iOS) && canImport(PersonaNavigationSchedules)
     @State private var cronEditor = CronScheduleEditorModel()
     #endif
@@ -797,7 +797,6 @@ struct AssistantTaskEditor: View {
                 tagsSection
             }
             #endif
-            if let grant = saved?.startGrant, !grant.kinds.isEmpty { startGrantSection(grant) }
             if showsPush { pushSection }
             if showsInbox { inboxSection }
             conversationSection
@@ -872,10 +871,6 @@ struct AssistantTaskEditor: View {
         #if DEBUG
         .onAppear {
             if UserDefaults.standard.string(forKey: "openAssistantPage") == "bypassTask" { confirmBypass = true }
-            if StartGrantSample.on, saved != nil, saved?.startGrant == nil {
-                editor.saved?.startGrant = APIClient.StartGrant(keys: StartGrantSample.kinds)
-                Task { try? await Task.sleep(for: .milliseconds(600)); proxy.scrollTo(Self.startGrantID, anchor: .center) }
-            }
         }
         #endif
     }
@@ -986,54 +981,6 @@ struct AssistantTaskEditor: View {
             } else {
                 Text("Running now doesn't change its schedule. See the result in the chat when it's done.")
             }
-        }
-    }
-
-    /// Starts without asking (#8045): the kinds of task this task's own runs start without the plan card, each with Remove.
-    /// Not drawn while there are none: only ticking it on one of its runs' cards adds one.
-    private static let startGrantID = "task.startGrant"
-
-    private func startGrantSection(_ grant: APIClient.StartGrant) -> some View {
-        Section {
-            ForEach(grant.kinds, id: \.key) { kind in
-                let place = [kind.machine.isEmpty ? nil : TaskPlace.machineName(kind.machine), kind.folder].compactMap { $0 }.joined(separator: " · ")
-                HStack(spacing: Theme.Space.m) {
-                    VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                        Text(place).font(Theme.Font.body).lineLimit(2).truncationMode(.middle)
-                        Text(kind.readonly ? String(localized: "Read-only [Start Grant]") : String(localized: "Can edit files"))
-                            .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                    Spacer(minLength: Theme.Space.s)
-                    if ungranting == kind.key {
-                        ProgressView()
-                    } else {
-                        Button(role: .destructive) { Task { await removeGrant(kind.key) } } label: {
-                            Text("Remove [Start Grant]").lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(ungranting != nil)
-                        .accessibilityLabel(String(localized: "Remove \(place)"))
-                    }
-                }
-            }
-        } header: {
-            Text("Starts without asking").id(Self.startGrantID)
-        } footer: {
-            Text("Tasks of these kinds that this scheduled task hands out start without your OK, unless that run read mail, Inbox or web pages. Changing its instructions or where it runs clears this list.")
-        }
-    }
-
-    private func removeGrant(_ kind: String) async {
-        guard let id = saved?.id, let api = model.api, ungranting == nil else { return }
-        ungranting = kind
-        defer { ungranting = nil }
-        do {
-            let t = try await api.revokeStartGrant(task: id, kind: kind)
-            // only the grant: what is being edited stays as it is
-            withAnimation(Theme.Motion.standard) { editor.saved?.startGrant = t.startGrant }
-            Haptics.success()
-        } catch {
-            model.show(error)
         }
     }
 
@@ -1364,7 +1311,7 @@ struct AssistantWeekdayPicker: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.m) {
-            HStack(spacing: 0) {
+            HStack(spacing: Theme.Space.flush) {
                 ForEach(1...7, id: \.self) { d in
                     let on = selected.contains(d)
                     Button { toggle(d) } label: {
@@ -1522,6 +1469,7 @@ struct AssistantMemoryView: View {
     @State private var page: AssistantMemoryModel
     @State private var dreaming = MemoryDreamingModel()
     @State private var dreamHistory = MemoryDreamHistoryModel()
+    @State private var dreamProposals = MemoryDreamProposalsModel()
     /// The health space's memory (Health › Health Memory, docs/assistant/health.md) instead of the assistant's.
     private var health: Bool { page.space == Session.healthSpace }
     private var showDreaming: Bool { !health && dreaming.value != nil }
@@ -1530,6 +1478,10 @@ struct AssistantMemoryView: View {
     private nonisolated struct DreamingScope: Hashable, Sendable {
         var hub: String?
         var assistant: Int
+    }
+
+    private var proposalsScope: MemoryDreamProposalsScope {
+        MemoryDreamProposalsScope(hub: model.hub?.group, assistant: model.assistantSwitches)
     }
 
     init(space: String? = nil) { _page = State(initialValue: AssistantMemoryModel(space: space)) }
@@ -1557,6 +1509,7 @@ struct AssistantMemoryView: View {
             }
             if showDreaming {
                 MemoryDreamHistorySection(history: dreamHistory, refreshMemory: page.load)
+                MemoryDreamProposalsSection(model: dreamProposals, scope: proposalsScope, api: model.api)
             }
             if !page.entries.isEmpty {
                 Section {
@@ -1619,22 +1572,42 @@ struct AssistantMemoryView: View {
         }
         .navigationDestination(item: $debugOpen) { AssistantMemoryDetail(initial: $0, page: page) }
         .task { await load() }
+        .onAppear {
+            dreamProposals.onApprovedRun = { _ in await dreamHistory.load() }
+            dreamProposals.onMemoryChanged = { await page.load() }
+        }
+        .background {
+            MemoryDreamProposalsVisibilityWatcher(
+                proposals: dreamProposals,
+                enabled: showDreaming,
+                scope: proposalsScope,
+                api: model.api
+            )
+        }
         .refreshable {
             await load()
-            if !health { await dreamHistory.load() }
+            if !health {
+                await dreamHistory.load()
+                await dreamProposals.load(scope: proposalsScope, api: model.api)
+            }
         }
         .tabActiveTask(id: DreamingScope(hub: model.hub?.group, assistant: model.assistantSwitches)) {
             if !health { await dreamHistory.observe() }
         }
+        .tabActiveTask(id: proposalsScope) {
+            if !health { await dreamProposals.observe(scope: proposalsScope, api: model.api) }
+        }
         .onChange(of: DreamingScope(hub: model.hub?.group, assistant: model.assistantSwitches)) {
             dreamHistory.reset()
+            dreamProposals.reset()
             Task {
                 if health {
                     await page.restart()
                 } else {
                     async let memory: Void = page.restart()
                     async let dreamingState: Void = dreaming.restart()
-                    _ = await (memory, dreamingState)
+                    async let proposals: Void = dreamProposals.load(scope: proposalsScope, api: model.api)
+                    _ = await (memory, dreamingState, proposals)
                 }
             }
         }
@@ -1667,6 +1640,86 @@ struct AssistantMemoryView: View {
             debugOpen = page.entries.first
         }
         #endif
+    }
+}
+
+/// Isolates `@Environment(\.scenePhase)` and `@Environment(\.tabIsActive)` reads from `AssistantMemoryView`
+/// so tab and scene transitions only update proposal visibility without invalidating the memory `List`.
+struct MemoryDreamProposalsVisibilityWatcher: View {
+    let proposals: MemoryDreamProposalsModel
+    let enabled: Bool
+    let scope: MemoryDreamProposalsScope
+    let api: APIClient?
+
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.tabIsActive) private var tabIsActive
+    @State private var mounted = false
+
+    struct Snapshot: Equatable, Sendable {
+        var mounted: Bool
+        var tabActive: Bool
+        var sceneActive: Bool
+    }
+
+    static func snapshot(
+        mounted: Bool,
+        enabled: Bool,
+        tabActive: Bool,
+        scenePhase: ScenePhase
+    ) -> Snapshot {
+        Snapshot(
+            mounted: mounted && enabled,
+            tabActive: tabActive,
+            sceneActive: VisibleScenePolicy.permits(scenePhase)
+        )
+    }
+
+    private var proposalsVisibility: Snapshot {
+        Self.snapshot(
+            mounted: mounted,
+            enabled: enabled,
+            tabActive: tabIsActive,
+            scenePhase: scenePhase
+        )
+    }
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onAppear { mounted = true }
+            .onDisappear {
+                let wasMounted = mounted
+                mounted = false
+                if wasMounted && enabled {
+                    let hidden = Self.snapshot(
+                        mounted: false,
+                        enabled: enabled,
+                        tabActive: tabIsActive,
+                        scenePhase: scenePhase
+                    )
+                    Task {
+                        await proposals.updateVisibility(
+                            mounted: hidden.mounted,
+                            tabActive: hidden.tabActive,
+                            sceneActive: hidden.sceneActive,
+                            scope: scope,
+                            api: api
+                        )
+                    }
+                }
+            }
+            .onChange(of: proposalsVisibility, initial: true) { _, visibility in
+                Task {
+                    await proposals.updateVisibility(
+                        mounted: visibility.mounted,
+                        tabActive: visibility.tabActive,
+                        sceneActive: visibility.sceneActive,
+                        scope: scope,
+                        api: api
+                    )
+                }
+            }
     }
 }
 

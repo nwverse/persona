@@ -208,6 +208,9 @@ func (s core) botPostTo(ctx context.Context, to feishuTarget, replyTo string, ca
 	if errors.As(serr, &fenced) && fenced.SendNotStarted() {
 		return smid, serr // refused before anything was sent: the caller defers the card instead of losing it
 	}
+	if isReplyBudgetUnavailable(serr) {
+		return smid, serr // budget persistence failed before sending: let callers retry with the derived key
+	}
 	if serr != nil {
 		s.logf("bots: sensitive-content fallback failed (code=%d: %v); original rejection: %v", botcard.ErrorCode(serr), serr, err)
 		return mid, err
@@ -301,9 +304,9 @@ func cloneExt(m map[string]string) map[string]string {
 }
 
 // runLive is the module's state of one live run (Host.RunState), beside the core's: the progress card as last sent
-// and its entity, the agent message's cursor and its worker. sentCard, backoff, quietUntil, kit and, for a private
-// run, cot are used under the run's progress lock (the core holds it around TurnProgress and TurnAnswer); mu guards
-// native and cot where a topic run's worker shares them.
+// and its entity, the agent message's cursor and its worker. sentCard, backoff, quietUntil, kit,
+// notCardReplacements, progressNonCard and, for a private run, cot are used under the run's progress lock (the core
+// holds it around TurnProgress and TurnAnswer); mu guards native and cot where a topic run's worker shares them.
 type runLive struct {
 	mu     sync.Mutex
 	cot    cotProgress
@@ -313,6 +316,11 @@ type runLive struct {
 	sentCard   [32]byte
 	backoff    time.Duration
 	quietUntil time.Time
+	// notCardReplacements counts consecutive NotCard progress-card replacements since the last successful card
+	// update (or turn start); progressNonCard suppresses further progress-card posts/PATCHes for the remainder of
+	// the turn once a replacement also fails with NotCard.
+	notCardReplacements int
+	progressNonCard     bool
 	// kit is the progress card as a CardKit entity, streamed into (stream.go); nil before it is sent, or for a card
 	// sent as a message.
 	kit *cardKit
@@ -330,11 +338,13 @@ func (p *runLive) Abort() {
 	}
 }
 
-// NextTurn forgets the agent message of a held run's turn: the next turn gets its own (called under the channels'
-// lock).
+// NextTurn forgets the agent message and progress-card fallback state of a held run's turn: the next turn gets its
+// own (called under the channels' lock).
 func (p *runLive) NextTurn() {
 	p.mu.Lock()
 	p.cot, p.native = cotProgress{}, nil
+	p.notCardReplacements = 0
+	p.progressNonCard = false
 	p.mu.Unlock()
 }
 

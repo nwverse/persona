@@ -8,10 +8,16 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 )
+
+// maxAdminReasonRunes is how many characters an administrator's reason for a pause, takedown or deletion may have
+// (docs/server/web-publishing.md).
+const maxAdminReasonRunes = 500
 
 // AdminDeps binds the administrator artifact routes to the Hub's admin session, settings and notification adapters.
 // AdminSession returns the signed-in administrator session and has already written the error response when ok is
@@ -172,7 +178,7 @@ func (h *adminRoutes) listArtifacts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	storageBytes, blobCount, _ := s.ArtifactBlobStorageStats(ctx)
-	stateBytes, stateKeys, _ := s.ArtifactStateHubTotals(ctx)
+	stateBytes, stateKeys, _ := statestore.NewFromDB(s).ArtifactStateHubTotals(ctx)
 
 	labelBySub := h.d.OwnerLabels(ctx)
 
@@ -252,7 +258,7 @@ func (h *adminRoutes) setArtifactsPause(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	reason := strings.TrimSpace(in.Reason)
-	if len(reason) > 500 {
+	if utf8.RuneCountInString(reason) > maxAdminReasonRunes {
 		h.d.Err(w, r, http.StatusBadRequest, "invalid_request", "artifacts.invalid_request")
 		return
 	}
@@ -300,7 +306,7 @@ func (h *adminRoutes) revokeArtifact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reason := strings.TrimSpace(in.Reason)
-	if reason == "" || len(reason) > 500 {
+	if reason == "" || utf8.RuneCountInString(reason) > maxAdminReasonRunes {
 		h.d.ReasonRequired(w, r)
 		return
 	}
@@ -347,7 +353,7 @@ func (h *adminRoutes) permanentDeleteArtifact(w http.ResponseWriter, r *http.Req
 		return
 	}
 	reason := strings.TrimSpace(in.Reason)
-	if reason == "" || len(reason) > 500 {
+	if reason == "" || utf8.RuneCountInString(reason) > maxAdminReasonRunes {
 		h.d.DeleteReasonRequired(w, r)
 		return
 	}

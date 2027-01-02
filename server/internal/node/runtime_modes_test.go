@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -37,18 +39,18 @@ func TestRuntimeSessionModesLauncher(t *testing.T) {
 			cwd := n.home
 			if session.assistant {
 				cwd = identity.AssistantDir(n.home)
-				n.state.put(id, sessionState{Cwd: cwd, RuntimeAssistant: true, AppMode: proto.ModeDefault})
+				recordtest.Put(n.state, id, recordtest.Row{Cwd: cwd, RuntimeAssistant: true, AppMode: proto.ModeDefault})
 			}
 			if err := runtime.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{{
 				SessionID: id, Cwd: cwd, Launcher: launcher, Status: proto.StatusIdle, PaneID: session.pane,
 			}}}); err != nil {
 				t.Fatal(err)
 			}
-			waitFor(t, "runtime row", func() bool { _, _, ok := n.runtimes.rowOf(id); return ok })
+			waitFor(t, "runtime row", func() bool { _, _, ok := n.runtimes.RowOf(id); return ok })
 			if validID(id) || n.runtimeAssistant(id) != session.assistant {
 				t.Fatalf("id %q: runtimeAssistant = %v, want %v for a non-UUID", id, n.runtimeAssistant(id), session.assistant)
 			}
-			if session.pane != "" && n.runtimes.sessionInPane(session.pane, n.ownPane) != id {
+			if session.pane != "" && n.runtimes.SessionInPane(session.pane, n.ownPane) != id {
 				t.Fatal("runtime pane was not registered")
 			}
 
@@ -63,7 +65,7 @@ func TestRuntimeSessionModesLauncher(t *testing.T) {
 				{name: "no launcher"},
 			} {
 				t.Run(req.name, func(t *testing.T) {
-					before, _ := n.state.get(id)
+					before, _ := recordtest.Get(n.state, id)
 					calls := len(runtime.got("session.modes"))
 					p := map[string]any{"session_id": id, "permission_mode": proto.ModeBypass, "effort": "high"}
 					if req.launcher != "" {
@@ -73,7 +75,7 @@ func TestRuntimeSessionModesLauncher(t *testing.T) {
 						p["from"] = req.from
 					}
 					if req.leased {
-						p["route"] = proto.SessionRouteRef{Kind: proto.SessionRouteRuntime, ID: runtimeRouteID("dsh", id)}
+						p["route"] = proto.SessionRouteRef{Kind: proto.SessionRouteRuntime, ID: runtimeowner.RouteID("dsh", id)}
 					}
 					_, err := nodeCall(t, n, "session.modes", p)
 					forwarded := runtime.got("session.modes")[calls:]
@@ -83,14 +85,14 @@ func TestRuntimeSessionModesLauncher(t *testing.T) {
 					}
 					if code != "" {
 						var re *rpc.Error
-						var data struct {
-							Delivered string `json:"delivered"`
-						}
-						if !errors.As(err, &re) || re.Code != code || json.Unmarshal(re.Data, &data) != nil || data.Delivered != "none" {
+						var data map[string]any
+						if !errors.As(err, &re) || re.Code != code || json.Unmarshal(re.Data, &data) != nil || data["delivered"] != "none" {
 							t.Errorf("session.modes error = %#v, want %s with delivered none", err, code)
+						} else if _, readonly := data["dispatch_readonly"]; readonly { // these sessions may write (#46122)
+							t.Errorf("the refusal calls a session that may write a read-only dispatch: %s", re.Data)
 						}
-						after, _ := n.state.get(id)
-						if len(forwarded) != 0 || after.AppMode != before.AppMode || after.AppEffort != before.AppEffort || n.pendingSwitch(id) != nil {
+						after, _ := recordtest.Get(n.state, id)
+						if len(forwarded) != 0 || after.AppMode != before.AppMode || after.AppEffort != before.AppEffort || n.switching().Pending(id) != nil {
 							t.Errorf("refusal forwarded %s or changed session settings", forwarded)
 						}
 						return
@@ -99,7 +101,7 @@ func TestRuntimeSessionModesLauncher(t *testing.T) {
 						t.Fatalf("session.modes error = %v, runtime calls = %s, want one successful runtime call", err, forwarded)
 					}
 					if session.assistant {
-						st, _ := n.state.get(id)
+						st, _ := recordtest.Get(n.state, id)
 						if st.AppMode != proto.ModeBypass || st.AppEffort != "high" {
 							t.Fatalf("assistant settings = %q, %q, want bypassPermissions, high", st.AppMode, st.AppEffort)
 						}
@@ -130,7 +132,7 @@ func TestRuntimeQueuedModelGoesToRuntime(t *testing.T) {
 	if err := runtime.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{{SessionID: id, Cwd: n.home, Status: proto.StatusWorking}}}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "runtime row", func() bool { _, _, ok := n.runtimes.rowOf(id); return ok })
+	waitFor(t, "runtime row", func() bool { _, _, ok := n.runtimes.RowOf(id); return ok })
 	for _, p := range []map[string]any{{"model": "next-model", "queue": true}, {"cancel_queued_model": true}} {
 		p["session_id"] = id
 		if _, err := nodeCall(t, n, "session.modes", p); err != nil {
@@ -152,13 +154,13 @@ func TestRuntimeInboxAssistantWithoutModes(t *testing.T) {
 	host, conn := dialBuiltinAgyForInbox(t, n, "inbox-without-modes", map[string]any{"modes": false})
 	const id = "inbox-without-modes"
 	cwd := identity.AssistantDir(n.home)
-	n.state.put(id, sessionState{Cwd: cwd, Launcher: agyAgent, Origin: originInbox, OriginKnown: true, RuntimeAssistant: true, AppMode: proto.ModeDefault})
-	n.runtimes.setSessions(conn, []proto.Session{{SessionID: id, Cwd: cwd, Launcher: agyAgent, Status: proto.StatusIdle}})
+	recordtest.Put(n.state, id, recordtest.Row{Cwd: cwd, Launcher: agyAgent, Origin: originInbox, OriginKnown: true, RuntimeAssistant: true, AppMode: proto.ModeDefault})
+	n.runtimes.SetSessions(conn, []proto.Session{{SessionID: id, Cwd: cwd, Launcher: agyAgent, Status: proto.StatusIdle}})
 
 	_, err := nodeCall(t, n, "session.modes", map[string]any{
 		"session_id": id, "launcher": agyAgent, "permission_mode": "acceptEdits", "effort": "high",
 	})
-	st, _ := n.state.get(id)
+	st, _ := recordtest.Get(n.state, id)
 	if calls := host.got("session.modes"); err != nil || len(calls) != 1 || st.AppMode != "acceptEdits" || st.AppEffort != "high" {
 		t.Fatalf("session.modes error = %v, runtime calls = %s, saved settings = %q, %q", err, calls, st.AppMode, st.AppEffort)
 	}
@@ -180,7 +182,7 @@ func TestRuntimeInboxAssistantWithoutModes(t *testing.T) {
 	if !errors.As(err, &re) || re.Code != rejected {
 		t.Fatalf("session.modes error = %#v, want %s", err, rejected)
 	}
-	after, _ := n.state.get(id)
+	after, _ := recordtest.Get(n.state, id)
 	if calls := host.got("session.modes"); len(calls) != 2 || after.AppMode != st.AppMode || after.AppEffort != st.AppEffort {
 		t.Fatalf("runtime calls = %s, settings after refusal = %q, %q", calls, after.AppMode, after.AppEffort)
 	}
@@ -197,7 +199,7 @@ func TestRuntimeSessionModesUnknownLauncher(t *testing.T) {
 	}}}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "runtime row", func() bool { _, _, ok := n.runtimes.rowOf(id); return ok })
+	waitFor(t, "runtime row", func() bool { _, _, ok := n.runtimes.RowOf(id); return ok })
 	if own, known := n.ownLauncher(id); known {
 		t.Fatalf("session launcher = %q, want unknown", own)
 	}
@@ -213,7 +215,7 @@ func TestRuntimeSessionModesUnknownLauncher(t *testing.T) {
 			before := len(runtime.got("session.modes"))
 			_, err := nodeCall(t, n, "session.modes", map[string]any{
 				"session_id": id, "launcher": launcher, "from": req.from, "permission_mode": proto.ModeBypass,
-				"route": proto.SessionRouteRef{Kind: proto.SessionRouteRuntime, ID: runtimeRouteID("dsh", id)},
+				"route": proto.SessionRouteRef{Kind: proto.SessionRouteRuntime, ID: runtimeowner.RouteID("dsh", id)},
 			})
 			calls := len(runtime.got("session.modes")) - before
 			if req.code == "" {

@@ -106,18 +106,7 @@ func (s *Service) sessionPool(machine, session string) string {
 	if pool := s.sessionOwnerPool(canon, session); pool != "" {
 		return pool
 	}
-	s.todos.mu.RLock()
-	todoID := s.todos.activeBySession[[2]string{machine, session}]
-	if todoID == "" {
-		// The todo book keys agents by the machine id they were linked with, which may be an alias.
-		for key, id := range s.todos.activeBySession {
-			if key[1] == session && s.canonical(key[0]) == canon {
-				todoID = id
-				break
-			}
-		}
-	}
-	s.todos.mu.RUnlock()
+	todoID := s.book().SessionTodoID(machine, session, s.canonical)
 	if todoID == "" {
 		return ""
 	}
@@ -129,19 +118,11 @@ func (s *Service) sessionPool(machine, session string) string {
 // admission.mu.
 func (s *Service) refreshPoolOwners(ctx context.Context) {
 	type openTodo struct{ id, planID string }
-	var open []openTodo
-	openIDs := map[string]bool{}
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if t == nil || t.DoneAt != nil || t.Cancelled() {
-			continue
-		}
-		openIDs[t.ID] = true
-		if t.PlanID != "" {
-			open = append(open, openTodo{t.ID, t.PlanID})
-		}
+	openIDs, rows := s.book().PoolTasks()
+	open := make([]openTodo, 0, len(rows))
+	for _, t := range rows {
+		open = append(open, openTodo{t.ID, t.PlanID})
 	}
-	s.todos.mu.RUnlock()
 
 	var missing []openTodo
 	var stale [][2]string
@@ -167,7 +148,7 @@ func (s *Service) refreshPoolOwners(ctx context.Context) {
 	// The fleet lock is taken outside poolOwners.mu, so the two never nest.
 	var gone [][2]string
 	for _, key := range stale {
-		if _, listed := s.fleetPrevious(key[0])[key[1]]; !listed {
+		if !s.fleet.list.Previous(key[0]).Listed(key[1]) {
 			gone = append(gone, key)
 		}
 	}

@@ -29,6 +29,75 @@ struct ShellHostsTests {
         )
     }
 
+    @Test func runHistoryNeedsAnExplicitIPhoneMenuPlacement() {
+        let action = ConversationHeaderPlacement.runHistory
+        #expect(!action.isHosted(on: .iPad))
+        #expect(!action.isHosted(on: .mac))
+        #expect(!action.shows(in: nil))
+        #expect(AppleShellPlacements(scope: .iPhone).effectiveHeaderVisibility(action) == .hidden)
+        for choice in [UIPlacementVisibility.more, .hidden] {
+            let header = projection(ConversationHeaderPlacement.region, scope: .iPhone, entries: [(action.id, choice)])
+            #expect(action.shows(in: header) == (choice == .more))
+            #expect(!AppleShellPlacements(scope: .iPhone, header: header).namesRunHistoryInDetails)
+            #expect(AppleShellPlacements(scope: .iPhone, header: header).headerVisibility(action) == choice)
+        }
+    }
+
+    @Test func runHistoryCannotTakeTheAgentHeaderPin() {
+        typealias Action = ConversationHeaderPlacement
+        let header = projection(Action.region, scope: .iPhone, entries: [
+            (Action.runHistory.id, .pinned), (Action.files.id, .pinned),
+            (Action.rename.id, .pinned), (Action.terminal.id, .pinned)
+        ])
+        let layout = AppleShellPlacements(scope: .iPhone, header: header)
+        #expect(layout.pinnedAgentHeaderAction(canFiles: false, canRename: false, canTerminal: false) == nil)
+        #expect(layout.pinnedAgentHeaderAction(canFiles: true, canRename: true, canTerminal: true) == .files)
+        #expect(layout.pinnedAgentHeaderAction(canFiles: false, canRename: true, canTerminal: true) == .rename)
+        #expect(layout.pinnedAgentHeaderAction(canFiles: false, canRename: false, canTerminal: true) == .terminal)
+    }
+
+    /// Bot Chats is opt-in on both widths: a layout without it, an older server's too, never shows it.
+    @Test func botChatsNeedsAnExplicitPlacementOnPhoneAndPad() {
+        let action = ConversationHeaderPlacement.botChats
+        #expect(action.isHosted(on: .iPhone) && action.isHosted(on: .iPad) && !action.isHosted(on: .mac))
+        #expect(!action.shows(in: nil))
+        for scope in [AppleUIPlacementScope.iPhone, .iPad] {
+            #expect(AppleShellPlacements(scope: scope).effectiveHeaderVisibility(action) == .hidden)
+            #expect(!action.shows(in: projection(ConversationHeaderPlacement.region, scope: scope, entries: [(ConversationHeaderPlacement.files.id, .more)])))
+            for choice in [UIPlacementVisibility.pinned, .more, .hidden] {
+                let header = projection(ConversationHeaderPlacement.region, scope: scope, entries: [(action.id, choice)])
+                #expect(action.shows(in: header) == (choice != .hidden))
+                #expect(AppleShellPlacements(scope: scope, header: header).headerVisibility(action) == choice)
+            }
+        }
+    }
+
+    @Test func botChatsTakesThePinOnlyInABotsChat() {
+        typealias Action = ConversationHeaderPlacement
+        let header = projection(Action.region, scope: .iPhone, entries: [(Action.botChats.id, .pinned), (Action.terminal.id, .pinned)])
+        let layout = AppleShellPlacements(scope: .iPhone, header: header)
+        #expect(layout.pinnedAgentHeaderAction(canFiles: true, canRename: true, canTerminal: true, canBotChats: true) == .botChats)
+        #expect(layout.pinnedAgentHeaderAction(canFiles: true, canRename: true, canTerminal: true) == .terminal)
+    }
+
+    @Test func detailsNamesRunHistoryOnlyWithoutASeparateOrExplicitlyHiddenShortcut() {
+        #expect(AppleShellPlacements(scope: .iPhone).namesRunHistoryInDetails)
+        #expect(!AppleShellPlacements(scope: .iPad).namesRunHistoryInDetails)
+        #expect(!AppleShellPlacements(scope: .mac).namesRunHistoryInDetails)
+        let region = ConversationHeaderPlacement.region
+        let action = ConversationHeaderPlacement.runHistory
+        func namesHistory(_ visibility: UIPlacementVisibility, source: UIPlacementResolvedSource) -> Bool {
+            let bucket = UIPlacementResolvedBucket(scope: .init("ios:compact"), regionId: region.id,
+                entries: [.init(id: action.id, visibility: visibility, source: source)])
+            let header = UIPlacementProjection(resolved: bucket, scope: .iPhone, region: region)
+            return AppleShellPlacements(scope: .iPhone, header: header).namesRunHistoryInDetails
+        }
+        #expect(namesHistory(.hidden, source: .released))
+        #expect(namesHistory(.hidden, source: .adopted))
+        #expect(!namesHistory(.hidden, source: .override))
+        #expect(!namesHistory(.more, source: .override))
+    }
+
     @MainActor
     @Test func readerRegistersCanonicalRegionsPerScope() async {
         let data = Data(#"""
@@ -45,6 +114,12 @@ struct ShellHostsTests {
             #expect(reader.projection(in: MessageProcessBlock.regionID) != nil)
             #expect(reader.projection(in: SidebarConversationPlacement.region.id) != nil)
             #expect(reader.projection(in: SecondaryPlacementRegion.inboxList.id) != nil)
+            if scope != .mac {
+                #expect(reader.projection(in: SecondaryPlacementRegion.headerActions.id) != nil)
+                #expect(reader.projection(in: SecondaryPlacementRegion.headerOverflow.id) != nil)
+                #expect(reader.projection(in: SecondaryPlacementRegion.conversationChrome.id) != nil)
+                #expect(reader.projection(in: SecondaryPlacementRegion.sidebarFooter.id) != nil)
+            }
             #expect(reader.projection(in: SecondaryPlacementRegion.agentDirectory.id) != nil)
             #expect((reader.projection(in: MessageFooterPlacement.region.id) != nil) == (scope != .mac))
             #expect((reader.projection(in: ComposerActionPlacement.region.id) != nil) == (scope != .mac))

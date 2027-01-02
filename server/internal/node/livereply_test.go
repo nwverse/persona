@@ -17,8 +17,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/livereply"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -112,12 +116,12 @@ func replyNode(t *testing.T, watched bool) (*Node, *transcript.File, string, *li
 	t.Helper()
 	n := codexTestNode(t)
 	home := n.home
-	n.runtimes = newRuntimeRegistry()
+	n.runtimes = newRuntimeDir()
 	dir := mkdir(t, filepath.Join(home, ".claude", "projects", "-work"))
 	path := filepath.Join(dir, liveSession+".jsonl")
 	writeFile(t, path, livePromptLine("Write six lines about the sea, list the folder, then six about mountains.")+"\n")
-	n.paths[liveSession] = path
-	f, err := n.file(liveSession)
+	n.localTranscripts.Paths().SetNow(liveSession, path)
+	f, err := n.files().Open(liveSession)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +129,7 @@ func replyNode(t *testing.T, watched bool) (*Node, *transcript.File, string, *li
 		t.Fatal(err)
 	}
 	if watched {
-		n.watches[liveSession] = &watch{cancel: func() {}}
+		n.watchBook.SetActive(liveSession, stream.NewWatch[watchCLI](nil, nil, func() {}, ""))
 	}
 	return n, f, path, withLiveHub(t, n)
 }
@@ -175,14 +179,14 @@ func endLineAt(kind string, d time.Duration) string {
 
 // batch is a MessageDisplay input as Claude Code gives it.
 func batch(msg string, index int, final bool, delta string) []byte {
-	b, _ := json.Marshal(displayInput{HookEventName: "MessageDisplay", SessionID: liveSession, PromptID: livePrompt, TurnID: liveTurn, MessageID: msg, Index: index, Final: final, Delta: delta})
+	b, _ := json.Marshal(map[string]any{"hook_event_name": "MessageDisplay", "session_id": liveSession, "prompt_id": livePrompt, "turn_id": liveTurn, "message_id": msg, "index": index, "final": final, "delta": delta})
 	return b
 }
 
 func turnHook(n *Node, event string) {
-	raw, _ := json.Marshal(hookInput{SessionID: liveSession, PromptID: livePrompt, HookEventName: event,
+	raw, _ := json.Marshal(hookwire.Input{SessionID: liveSession, PromptID: livePrompt, HookEventName: event,
 		PermissionMode: "auto", LastAssistantMessage: "Mountain 1."})
-	_, _ = n.handleHook(context.Background(), sockRequest{Kind: "hook", Input: raw})
+	_, _ = n.hookRequest(context.Background(), sockRequest{Kind: "hook", Input: raw}, nil, nil)
 }
 
 // A reply that ends in a tool call: its lines stream as Claude shows them, a growing session.delta, and stay while the
@@ -202,7 +206,7 @@ func TestLiveReplyStreamsUntilTheTranscriptHasIt(t *testing.T) {
 
 	// The tool runs: nothing comes, the live text stays. Then the text, the call and its result land together.
 	appendLines(t, path, liveTextLine("ab922be1-0000-4000-8000-000000000001", "msg_01first", first), liveToolLines())
-	n.refresh(liveSession, f)
+	n.output().Refresh(liveSession, f)
 	got = ev.wait(t, 5)
 	if got[3] != "items:"+first || got[4] != "delta:" {
 		t.Fatalf("after the transcript: %q, want the items, then the live text cleared", got[3:])
@@ -215,7 +219,7 @@ func TestLiveReplyStreamsUntilTheTranscriptHasIt(t *testing.T) {
 		t.Fatalf("the message after the tool: %q", got[5:])
 	}
 	appendLines(t, path, liveTextLine("57662874-0000-4000-8000-000000000004", "msg_01second", "Mountain 1: peaks.\nMountain 2: snow."))
-	n.refresh(liveSession, f)
+	n.output().Refresh(liveSession, f)
 	turnHook(n, "Stop")
 	got = ev.wait(t, 9)
 	if got[7] != "items:Mountain 1: peaks.\nMountain 2: snow." || got[8] != "delta:" || len(got) != 9 {
@@ -253,7 +257,7 @@ func TestLiveReplyNeverShowsWhatTheTranscriptHas(t *testing.T) {
 	n, f, path, ev := replyNode(t, true)
 	whole := "Mountain 1: peaks.\nMountain 2: snow.\nMountain 3: pines."
 	appendLines(t, path, liveTextLine("57662874-0000-4000-8000-000000000004", "msg_01second", whole))
-	n.refresh(liveSession, f)
+	n.output().Refresh(liveSession, f)
 	n.displayHook(batch(liveSecond, 0, false, "Mountain 1: peaks.\n"))
 	n.displayHook(batch(liveSecond, 1, true, "Mountain 2: snow.\nMountain 3: pines."))
 	if got := ev.wait(t, 1); len(got) != 1 || got[0] != "items:"+whole {
@@ -264,8 +268,8 @@ func TestLiveReplyNeverShowsWhatTheTranscriptHas(t *testing.T) {
 // A Stop can come before the turn's last batch (a slow hook): the turn takes no more, and what it showed goes a moment
 // after the Stop even when the transcript is not read meanwhile.
 func TestLiveReplyEndsWithTheTurn(t *testing.T) {
-	defer func(e, g time.Duration) { liveCheckEvery, liveStopGrace = e, g }(liveCheckEvery, liveStopGrace)
-	liveCheckEvery, liveStopGrace = 20*time.Millisecond, 50*time.Millisecond
+	defer func(e, g time.Duration) { livereply.CheckEvery, livereply.StopGrace = e, g }(livereply.CheckEvery, livereply.StopGrace)
+	livereply.CheckEvery, livereply.StopGrace = 20*time.Millisecond, 50*time.Millisecond
 	n, _, _, ev := replyNode(t, true)
 	n.displayHook(batch(liveFirst, 0, false, "Sea 1: waves.\n"))
 	ev.wait(t, 1)
@@ -282,8 +286,8 @@ func TestLiveReplyEndsAtTheNextPrompt(t *testing.T) {
 	n, _, _, ev := replyNode(t, true)
 	n.displayHook(batch(liveFirst, 0, false, "Sea 1: waves.\n"))
 	ev.wait(t, 1)
-	raw, _ := json.Marshal(hookInput{SessionID: liveSession, PromptID: "0965f16d-0000-4000-8000-000000000009", HookEventName: "UserPromptSubmit", Prompt: "Something else."})
-	_, _ = n.handleHook(context.Background(), sockRequest{Kind: "hook", Input: raw})
+	raw, _ := json.Marshal(hookwire.Input{SessionID: liveSession, PromptID: "0965f16d-0000-4000-8000-000000000009", HookEventName: "UserPromptSubmit", Prompt: "Something else."})
+	_, _ = n.hookRequest(context.Background(), sockRequest{Kind: "hook", Input: raw}, nil, nil)
 	if got := ev.wait(t, 2); got[1] != "delta:" {
 		t.Fatalf("after the next prompt: %q", got)
 	}
@@ -298,7 +302,7 @@ func TestLiveReplyOnlyWhileWatched(t *testing.T) {
 	if got := ev.all(); len(got) != 0 {
 		t.Fatalf("an unwatched session was told: %q", got)
 	}
-	n.watches[liveSession] = &watch{cancel: func() {}}
+	n.watchBook.SetActive(liveSession, stream.NewWatch[watchCLI](nil, nil, func() {}, ""))
 	n.displayHook(batch(liveFirst, 1, false, "Sea 2: tides.\n"))
 	ev.wait(t, 1)
 	n.unwatch(liveSession)
@@ -315,7 +319,7 @@ func TestLiveReplyOnlyAnAgentsOwn(t *testing.T) {
 	sub["agent_id"] = "a1b2c3"
 	raw, _ := json.Marshal(sub)
 	n.displayHook(raw)
-	n.processes.Register(liveSession, "", &assistantProc{})
+	n.processes.Register(liveSession, "", testProc(agentexec.ProcessStart{}))
 	n.displayHook(batch(liveSecond, 0, false, "Mine.\n"))
 	time.Sleep(50 * time.Millisecond)
 	if got := ev.all(); len(got) != 0 {
@@ -328,7 +332,7 @@ func TestDisplayHookIsAnsweredAtOnce(t *testing.T) {
 	n, _, _, ev := replyNode(t, true)
 	mine, theirs := net.Pipe()
 	defer mine.Close()
-	mu := n.pushLock(liveSession)
+	mu := n.output().Lock(liveSession)
 	mu.Lock() // a transcript read under way: the batch waits for it, the hook does not
 	go n.serveSock(context.Background(), theirs)
 	line, _ := json.Marshal(map[string]any{"kind": "hook.display", "input": json.RawMessage(batch(liveFirst, 0, false, "Sea 1: waves.\n"))})
@@ -356,7 +360,7 @@ func TestLiveReplyEndsWhenTheTranscriptEndsTheTurn(t *testing.T) {
 			n.displayHook(batch(liveFirst, 0, false, "Sea 1: waves.\n"))
 			ev.wait(t, 1)
 			appendLines(t, path, endLine(end))
-			n.refresh(liveSession, f)
+			n.output().Refresh(liveSession, f)
 			got := ev.wait(t, 3)
 			if len(got) != 3 || got[2] != "delta:" {
 				t.Fatalf("after the turn ended: %q", got)
@@ -395,7 +399,7 @@ func TestLiveReplyOutlivesTheTurnBefore(t *testing.T) {
 	appendLines(t, path, endLineAt("interrupt", -2*time.Second))
 	n.displayHook(batch(liveFirst, 0, false, "Sea 1: waves.\n"))
 	ev.wait(t, 1)
-	n.refresh(liveSession, f)
+	n.output().Refresh(liveSession, f)
 	n.displayHook(batch(liveFirst, 1, false, "Sea 2: tides.\n"))
 	if got := ev.wait(t, 3); got[2] != "delta:Sea 1: waves.\nSea 2: tides.\n" {
 		t.Fatalf("got %q", got)
@@ -425,13 +429,13 @@ func TestLiveReplyDoneOnceLandedWhole(t *testing.T) {
 	n.displayHook(batch(liveFirst, 1, true, "Sea 2: tides."))
 	ev.wait(t, 2)
 	appendLines(t, path, liveTextLine("ab922be1-0000-4000-8000-000000000001", "msg_01first", whole))
-	n.refresh(liveSession, f)
+	n.output().Refresh(liveSession, f)
 	ev.wait(t, 4)
 	// the Stop of a turn the batches do not name (a wake's), then the wake
-	raw, _ := json.Marshal(hookInput{SessionID: liveSession, PromptID: "0965f16d-0000-4000-8000-00000000000a", HookEventName: "Stop"})
-	_, _ = n.handleHook(context.Background(), sockRequest{Kind: "hook", Input: raw})
+	raw, _ := json.Marshal(hookwire.Input{SessionID: liveSession, PromptID: "0965f16d-0000-4000-8000-00000000000a", HookEventName: "Stop"})
+	_, _ = n.hookRequest(context.Background(), sockRequest{Kind: "hook", Input: raw}, nil, nil)
 	appendLines(t, path, endLine("wake"))
-	n.refresh(liveSession, f)
+	n.output().Refresh(liveSession, f)
 	got := ev.wait(t, 5)
 	if len(got) != 5 || got[3] != "delta:" || !strings.HasPrefix(got[4], "items:") {
 		t.Fatalf("got %q, want the reply once, then only the wake's items", got)
@@ -447,7 +451,7 @@ func TestLiveReplyNextMessageBeginsAlike(t *testing.T) {
 	n.displayHook(batch(liveFirst, 1, true, "Then I'll run the tests."))
 	ev.wait(t, 2)
 	appendLines(t, path, liveTextLine("ab922be1-0000-4000-8000-000000000001", "msg_01first", first), liveToolLines())
-	n.refresh(liveSession, f)
+	n.output().Refresh(liveSession, f)
 	ev.wait(t, 4)
 	n.displayHook(batch(liveSecond, 0, false, "I'll update the names.\n"))
 	got := ev.wait(t, 5)
@@ -458,7 +462,7 @@ func TestLiveReplyNextMessageBeginsAlike(t *testing.T) {
 	n.displayHook(batch(liveSecond, 1, true, "The tests pass."))
 	ev.wait(t, 6)
 	appendLines(t, path, liveTextLine("57662874-0000-4000-8000-000000000004", "msg_01second", second))
-	n.refresh(liveSession, f)
+	n.output().Refresh(liveSession, f)
 	if got := ev.wait(t, 8); got[6] != "items:"+second || got[7] != "delta:" {
 		t.Fatalf("after it landed: %q", got[6:])
 	}
@@ -466,55 +470,18 @@ func TestLiveReplyNextMessageBeginsAlike(t *testing.T) {
 
 // rewatch is a watch starting again (watchFor): the transcript read, then the live text checked against it.
 func rewatch(n *Node) {
-	mu := n.pushLock(liveSession)
+	mu := n.output().Lock(liveSession)
 	mu.Lock()
 	defer mu.Unlock()
-	if f := n.files[liveSession]; f != nil {
+	if f := n.localTranscripts.Files().Get(liveSession); f != nil {
 		_, _ = f.Refresh()
 	}
 	n.mu.Lock()
-	n.watches[liveSession] = &watch{cancel: func() {}}
+	n.watchBook.SetActive(liveSession, stream.NewWatch[watchCLI](nil, nil, func() {}, ""))
 	n.mu.Unlock()
-	n.liveRecheck(liveSession)
+	n.LiveRecheck(liveSession)
 }
 
-func TestUnlanded(t *testing.T) {
-	long := strings.Repeat("Line of a long reply.\n", 30)
-	for _, c := range []struct {
-		name, live string
-		words      [][]landed
-		prev       string
-		want       string
-		over       bool
-	}{
-		{name: "nothing landed", live: "Line 1.\nLine 2.\n", want: "Line 1.\nLine 2.\n"},
-		{name: "all of it landed", live: "Line 1.\nLine 2.\n", words: [][]landed{{{text: "Line 1.\nLine 2.\nLine 3."}}}},
-		{name: "landed whole, the final batch too", live: "Line 1.\nLine 2.", words: [][]landed{{{text: "Line 1.\nLine 2."}}}},
-		{name: "an earlier message only", live: "Next 1.\n", words: [][]landed{{{text: "Line 1.\nLine 2."}}}, prev: "Line 1.\nLine 2.", want: "Next 1.\n"},
-		{name: "its first block landed", live: "Block one.\n\nBlock two.\n", words: [][]landed{{{text: "Block one."}}}, want: "Block two.\n"},
-		{name: "both blocks landed", live: "Block one.Block two.", words: [][]landed{{{text: "Block one."}, {text: "Block two."}}}},
-		{name: "a later message landed after it", live: "Line 1.\n", words: [][]landed{{{text: "Line 1.\nLine 2."}}, {{text: "Next."}}}, over: true},
-		// the message before begins alike: its words land first, and are not this one's
-		{name: "begins like the one before", live: "I'll update the names.\n", words: [][]landed{{{text: "I'll update the names.\nThen I'll run the tests."}}},
-			prev: "I'll update the names.\nThen I'll run the tests.", want: "I'll update the names.\n"},
-		{name: "the one before said the same", live: "Done.", words: [][]landed{{{text: "Done."}}}, prev: "Done.", want: "Done."},
-		{name: "the same, both landed", live: "Done.", words: [][]landed{{{text: "Done."}}, {{text: "Done."}}}, prev: "Done."},
-		// an item is the start of the live text only where a word ends
-		{name: "not in the middle of a word", live: "好的，测试已通过。\n", words: [][]landed{{{text: "好的"}}}, want: "好的，测试已通过。\n"},
-		{name: "not in the middle of a word, the one before unknown", live: "OK, the tests pass.\n", words: [][]landed{{{text: "OK"}}}, want: "OK, the tests pass.\n"},
-		// a cut item holds its whole block (size bytes): only what goes past it is still to come
-		{name: "a cut item holds what it was cut from", live: long, words: [][]landed{{{text: long[:40], size: len(long) - 1}}}},
-		{name: "past a cut item", live: long + "\nAnother block.\n", words: [][]landed{{{text: long[:40], size: len(long)}}}, want: "Another block.\n"},
-		{name: "blank", live: "\n\n"},
-		{name: "as it came while nothing landed", live: "\n\nLine 1.\n", want: "\n\nLine 1.\n"},
-	} {
-		if got, over := unlanded(c.live, c.words, c.prev); got != c.want || over != c.over {
-			t.Errorf("%s: %q over %v, want %q over %v", c.name, got, over, c.want, c.over)
-		}
-	}
-}
-
-// MessageDisplay is a plugin of its own, written beside the Agents' hooks: the hook command that passes the lines on
 // (async, a short timeout), in exec form so no shell starts for each batch. No other plugin or settings file has it:
 // the assistant streams on its own, and the settings file is for a Claude Code without the event.
 func TestLiveRepliesPlugin(t *testing.T) {
@@ -551,18 +518,18 @@ func TestLiveRepliesPlugin(t *testing.T) {
 		}
 	}
 	// The doctor finds the program of the exec-form hook, space and all.
-	if c := doctor.CheckCommandPathsIn(n.dir, i18n.Default); c.Status != DoctorOK {
+	if c := doctor.CheckCommandPathsIn(n.dir, i18n.Default); c.Status != doctor.DoctorOK {
 		t.Fatalf("command paths: %+v", c)
 	}
 	// It is part of the Agents' hooks for the doctor: current now, stale when it goes, and its command checked.
-	if c := checkGenerated(DoctorOptions{Dir: n.dir, Bin: n.bin}); c[slices.IndexFunc(c, func(c DoctorCheck) bool { return c.Name == "claude-hooks" })].Status != DoctorOK {
+	if c := checkGeneratedTest(doctor.Options{Dir: n.dir, Bin: n.bin}); c[slices.IndexFunc(c, func(c doctor.Check) bool { return c.Name == "claude-hooks" })].Status != doctor.DoctorOK {
 		t.Fatalf("doctor: %+v", c)
 	}
 	if err := os.RemoveAll(filepath.Join(n.dir, liveRepliesDir)); err != nil {
 		t.Fatal(err)
 	}
-	c := checkGenerated(DoctorOptions{Dir: n.dir, Bin: n.bin})
-	if got := c[slices.IndexFunc(c, func(c DoctorCheck) bool { return c.Name == "claude-hooks" })]; got.Status == DoctorOK ||
+	c := checkGeneratedTest(doctor.Options{Dir: n.dir, Bin: n.bin})
+	if got := c[slices.IndexFunc(c, func(c doctor.Check) bool { return c.Name == "claude-hooks" })]; got.Status == doctor.DoctorOK ||
 		!slices.Contains(got.Items, "missing "+liveRepliesDir+"/hooks/hooks.json") {
 		t.Fatalf("doctor without the plugin: %+v", got)
 	}
@@ -580,7 +547,7 @@ func TestLiveRepliesSetting(t *testing.T) {
 	}
 	hooks, live := filepath.Join(n.dir, "claude-hooks"), filepath.Join(n.dir, liveRepliesDir)
 	line := func() string {
-		return termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, claudeLaunch{Launcher: "claude", Hooks: hooks, Display: n.liveRepliesPlugin(hooks)}, "--session-id "+startID, shellQuote)
+		return n.claudeCommandLine(termherdr.Launch{Launcher: "claude", Hooks: hooks, Display: n.liveRepliesPlugin(hooks)}, "--session-id "+startID, shellQuote)
 	}
 	on := func(want bool, why string) {
 		t.Helper()
@@ -627,7 +594,7 @@ func TestLiveRepliesSettingMovesTheResumeCommand(t *testing.T) {
 	}
 	launch := n.hosts.Get(host.Herdr).(*herdrHost)
 	hooks, live := filepath.Join(n.dir, "claude-hooks"), filepath.Join(n.dir, liveRepliesDir)
-	n.holdResume(context.Background(), launch, "w1:p2", startID, claudeLaunch{Launcher: "claude", Hooks: hooks, Display: n.liveRepliesPlugin(hooks)})
+	n.holdResume(context.Background(), launch, "w1:p2", startID, termherdr.Launch{Launcher: "claude", Hooks: hooks, Display: n.liveRepliesPlugin(hooks)})
 	n.holdResume(context.Background(), launch, "w1:p4", sidB, agentLaunch{Agent: "codex", Launcher: "cx"})
 	waitCalls(t, f, "pane.report_agent_session", 2)
 	cmd := func(display bool) string {
@@ -684,11 +651,11 @@ func TestLiveRepliesSettingQuickSwitchLeavesTheNewestResumeCommand(t *testing.T)
 	}
 	launch := n.hosts.Get(host.Herdr).(*herdrHost)
 	hooks, live := filepath.Join(n.dir, "claude-hooks"), filepath.Join(n.dir, liveRepliesDir)
-	n.holdResume(context.Background(), launch, "w1:p2", startID, claudeLaunch{Launcher: "claude", Hooks: hooks, Display: n.liveRepliesPlugin(hooks)})
+	n.holdResume(context.Background(), launch, "w1:p2", startID, termherdr.Launch{Launcher: "claude", Hooks: hooks, Display: n.liveRepliesPlugin(hooks)})
 	waitCalls(t, f, "pane.report_agent_session", 1)
 	f.reset()
 
-	inFlight := n.resumes.Lock("w1:p2") // a report of the pane still waiting on herdr
+	inFlight := n.launches.Turn("w1:p2") // a report of the pane still waiting on herdr
 	for _, on := range []bool{false, true} {
 		if _, err := request(t, n, "node.configure", map[string]any{"claude_live_replies": on}); err != nil {
 			t.Fatal(err)
@@ -726,23 +693,23 @@ func TestLiveRepliesEnginesConfigure(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if n.live.agyOff.Load() {
+	if n.liveBook.AgyOff() {
 		t.Fatal("agy off before anything said it")
 	}
 	configure(map[string]any{"live_replies": map[string]bool{"agy": false}})
-	if !n.live.agyOff.Load() || n.live.off.Load() {
-		t.Fatalf("agy off=%v claude off=%v", n.live.agyOff.Load(), n.live.off.Load())
+	if !n.liveBook.AgyOff() || n.liveBook.Off() {
+		t.Fatalf("agy off=%v claude off=%v", n.liveBook.AgyOff(), n.liveBook.Off())
 	}
 	configure(map[string]any{"herdr_autostart": true})
-	if !n.live.agyOff.Load() {
+	if !n.liveBook.AgyOff() {
 		t.Fatal("a configure about something else turned agy back on")
 	}
 	configure(map[string]any{"live_replies": map[string]bool{"agy": true, "claude": false}})
-	if n.live.agyOff.Load() || !n.live.off.Load() {
-		t.Fatalf("agy off=%v claude off=%v", n.live.agyOff.Load(), n.live.off.Load())
+	if n.liveBook.AgyOff() || !n.liveBook.Off() {
+		t.Fatalf("agy off=%v claude off=%v", n.liveBook.AgyOff(), n.liveBook.Off())
 	}
 	configure(map[string]any{"claude_live_replies": true})
-	if n.live.off.Load() {
+	if n.liveBook.Off() {
 		t.Fatal("the old field no longer turns Claude on")
 	}
 }
@@ -760,7 +727,7 @@ func TestAgyActivityFromLandedStep(t *testing.T) {
 		`{"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":"`+stamp+`","content":"check it"}`+"\n"+
 			`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"`+stamp+`","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"go test ./...\"","Cwd":"\"`+dir+`\""}}]}`+"\n")
 	row := proto.Session{Status: proto.StatusWorking}
-	n.mergeAgyTranscript(&row, agyTestID)
+	n.mergeAgyTranscriptIn(&row, agyTestID, nil)
 	if row.Activity != "在跑测试" || row.ActivityAt == nil || !row.ActivityAt.Equal(at) {
 		t.Fatalf("activity %q at %v, want the landed test run at %v", row.Activity, row.ActivityAt, at)
 	}
@@ -768,18 +735,18 @@ func TestAgyActivityFromLandedStep(t *testing.T) {
 		t.Fatalf("activity parts %q / %q", summary, original)
 	}
 
-	n.live.agyOff.Store(true)
+	n.liveBook.SetAgyOff(true)
 	off := proto.Session{Status: proto.StatusWorking}
-	n.mergeAgyTranscript(&off, agyTestID)
+	n.mergeAgyTranscriptIn(&off, agyTestID, nil)
 	if off.Activity != "" || off.ActivityAt != nil {
 		t.Fatalf("activity with the switch off: %q %v", off.Activity, off.ActivityAt)
 	}
-	n.live.agyOff.Store(false)
+	n.liveBook.SetAgyOff(false)
 
 	agyTestAppend(t, filepath.Join(dir, "brain", agyTestID, agyTranscriptPath),
 		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"`+stamp+`","content":"all green"}`+"\n")
 	done := proto.Session{Status: proto.StatusWorking} // the append changed the file's size: the next read is fresh
-	n.mergeAgyTranscript(&done, agyTestID)
+	n.mergeAgyTranscriptIn(&done, agyTestID, nil)
 	if done.Activity != "" {
 		t.Fatalf("activity after the reply's words: %q", done.Activity)
 	}
@@ -795,7 +762,7 @@ func TestAgyACPDeltaHonorsSwitchAndWatch(t *testing.T) {
 		"caps": map[string]any{"send": true, "interrupt": true}})
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": acp, "status": "working"}}})
 	waitFor(t, "listed", func() bool { _, ok := listed(t, n)[acp]; return ok })
-	conn := n.runtimes.ownerOf(acp)
+	conn := n.runtimes.OwnerOf(acp)
 	send := func(text string) {
 		n.runtimeEvent(conn, "session.delta", json.RawMessage(`{"session_id":"`+acp+`","text":"`+text+`"}`))
 	}
@@ -828,10 +795,7 @@ func TestAgyACPDeltaHonorsSwitchAndWatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	send("off")
-	n.runtimes.mu.Lock()
-	_, noted := n.runtimes.agyWork[conv]
-	n.runtimes.mu.Unlock()
-	if !noted {
+	if !n.runtimes.AgyCompanionOwnsWrite(conv, time.Now(), time.Now()) {
 		t.Fatal("the turn's presence was not recorded with the switch off")
 	}
 	// On again.

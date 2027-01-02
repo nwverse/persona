@@ -130,24 +130,9 @@ struct BarFog: View {
     }
 }
 
-/// The fog under a floating bar at a known `solidHeight` and `fadeHeight`.
-struct TopFog: View {
-    var solidHeight: CGFloat
-    var fadeHeight: CGFloat
-    var opaqueSolid: Bool = false
-
-    var body: some View {
-        EdgeFog(
-            edge: .top,
-            color: Theme.pageBackground,
-            solidHeight: solidHeight,
-            fadeHeight: fadeHeight,
-            usesMaterial: !opaqueSolid
-        )
-    }
-}
-
-/// Surface-matched `EdgeFogBackdrop` extending under the top safe area strictly within its owning column.
+/// Surface-matched `EdgeFogBackdrop` extending under the top safe area strictly within its owning column,
+/// optionally spanning horizontal side safe areas (`extendsHorizontally: true`) when expanded Duo landscape
+/// content scrolls underneath the status-bar corner.
 struct DuoColumnTopFog: View {
     typealias Metrics = EdgeFog.Metrics
 
@@ -155,6 +140,7 @@ struct DuoColumnTopFog: View {
     var solid: CGFloat? = nil
     var fade: CGFloat = Theme.Space.xl
     var opaqueSolid: Bool = false
+    var extendsHorizontally: Bool = false
 
     nonisolated static func metrics(
         safeTop: CGFloat,
@@ -171,7 +157,7 @@ struct DuoColumnTopFog: View {
             solid: solid,
             fade: fade,
             opaqueSolid: opaqueSolid,
-            extendsHorizontally: false
+            extendsHorizontally: extendsHorizontally
         )
     }
 }

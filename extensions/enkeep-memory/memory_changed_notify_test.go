@@ -418,7 +418,7 @@ func TestInvalidateLocalMemoryCachesDoesNotNotify(t *testing.T) {
 	a.memoryNotify.maxWait = time.Hour
 	t.Cleanup(a.memoryNotify.close)
 
-	a.invalidateLocalMemoryCaches()
+	a.servedChanged(true, "local")
 	if got := a.memCacheGeneration(); got != 8 {
 		t.Fatalf("local generation = %d, want 8", got)
 	}
@@ -688,5 +688,17 @@ func TestMemoryChangedExtServeEmitsWireFrame(t *testing.T) {
 	}
 	if got.Contribution != "memory" || got.DataGeneration != 1 || got.Reason != "mark_wrong" {
 		t.Fatalf("unexpected wire params: %+v", got)
+	}
+}
+
+func TestMemoryChangedDeliveryFailureIsCounted(t *testing.T) {
+	n := &memoryChangedNotifier{}
+	n.setSender(func(memoryChangedParams) error { return errors.New("synthetic unavailable peer") })
+	n.deliver(n.sender, nil, memoryChangedParams{DataGeneration: 7, Reason: "test"})
+	if got := n.failures.Load(); got != 1 {
+		t.Fatalf("failures = %d, want 1", got)
+	}
+	if line := n.statusLine(); !strings.Contains(line, "failed=1") {
+		t.Fatalf("status line = %q", line)
 	}
 }

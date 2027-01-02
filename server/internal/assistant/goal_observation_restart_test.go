@@ -4,7 +4,9 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -26,18 +28,18 @@ func TestZeroCriteriaGoalProductObservationsSurviveRestart(t *testing.T) {
 			if kind == "pr" {
 				artifact = assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindPr, URL: "https://github.com/example/demo/pull/99", HeadOid: "checked"}
 			}
-			_, _, err = s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool {
+			_, _, err = s.updateSupervision(t.Context(), task.ID, func(v *todobook.Supervision) bool {
 				v.Supervisor = "conv1"
-				v.State = reviewUserCheck
+				v.State = todobook.ReviewUserCheck
 				v.DoneWhen = []string{}
-				v.Reviews = []TaskReview{{At: time.Now().UTC().Add(-time.Minute), Verdict: reviewAccepted, Checks: []ReviewCheck{{Criterion: goal, Met: true, Artifacts: []assistantwire.CriterionArtifact{artifact}}}}}
+				v.Reviews = []todobook.TaskReview{{At: time.Now().UTC().Add(-time.Minute), Verdict: todobook.ReviewAccepted, Checks: []todobook.ReviewCheck{{Criterion: goal, Met: true, Artifacts: []assistantwire.CriterionArtifact{artifact}}}}}
 				return true
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			if kind == "pr" {
-				s.observeCriterionPR(t.Context(), task.ID, TodoPRStatus{URL: artifact.URL, State: "merged", HeadOID: "current", CheckedAt: time.Now().UTC()})
+				s.observeCriterionPR(t.Context(), task.ID, stages.TodoPRStatus{URL: artifact.URL, State: "merged", HeadOID: "current", CheckedAt: time.Now().UTC()})
 			} else {
 				s.observeCriterionBuild(t.Context(), "build-2", time.Now().UTC())
 			}

@@ -3,6 +3,7 @@
 package node
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
@@ -27,19 +34,19 @@ func TestTaskInstructionsCodexStartAndRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(ran, codexTaskConfig(rules)) {
+	if !slices.Contains(ran, codexterminal.TaskConfig(rules)) {
 		t.Fatalf("argv=%q", ran)
 	}
 	s := decodeSessions(t, []any{res["session"]})[0]
-	st, ok := n.state.get(s.SessionID)
+	st, ok := recordtest.Get(n.state, s.SessionID)
 	if !ok || st.TaskInstructions != rules || st.TaskInstructionChannel != "codex" {
 		t.Fatalf("state=%+v", st)
 	}
-	argv, ok := n.agentResumeArgv(agentLaunch{Agent: "codex", Launcher: "codex", TaskInstructions: codexKeptTaskInstructions(st)}, s.SessionID)
+	argv, ok := n.agentResumeArgv(agentLaunch{Agent: "codex", Launcher: "codex", TaskInstructions: codexKeptTaskInstructions(recordtest.View(t, s.SessionID, st))}, s.SessionID)
 	if !ok || !strings.Contains(strings.Join(argv, " "), "developer_instructions=") {
 		t.Fatalf("restore=%q %v", argv, ok)
 	}
-	raw, err := os.ReadFile(n.codexPath(s.SessionID))
+	raw, err := os.ReadFile(n.identityReader().Path(s.SessionID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,12 +186,13 @@ func TestTaskInstructionsClaudeFileRestoreAndHook(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.state.put(startID, sessionState{TaskInstructions: rules, TaskInstructionFile: file, TaskInstructionChannel: "claude"})
-	argv, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "claude", TaskInstructionFile: file}, startID)
+	recordtest.Put(n.state, startID, recordtest.Row{TaskInstructions: rules, TaskInstructionFile: file, TaskInstructionChannel: "claude"})
+	argv, ok := n.claudeResumeArgv(termherdr.Launch{Launcher: "claude", TaskInstructionFile: file}, startID)
 	if !ok || !strings.Contains(strings.Join(argv, " "), "--append-system-prompt-file") || strings.Contains(strings.Join(argv, " "), rules) {
 		t.Fatalf("restore=%q %v", argv, ok)
 	}
-	if out := n.closeoutStart(t.Context(), sockRequest{Kind: "hook", Pane: "w1:p1"}, startHook(startID)); out != nil || asked.Load() != 0 {
+	rawStart, _ := json.Marshal(startHook(startID))
+	if out, err := n.hookRequest(t.Context(), sockRequest{Kind: "hook", Pane: "w1:p1", Input: rawStart}, nil, nil); err != nil || out != nil || asked.Load() != 0 {
 		t.Fatalf("duplicate guidance=%v asks=%d", out, asked.Load())
 	}
 }
@@ -216,20 +224,20 @@ func TestTaskInstructionsClaudeStartKeepsFirstMessage(t *testing.T) {
 	const rules = "Keep this assignment's scope.\nUse one closeout."
 	_, err := request(t, n, "session.start", map[string]any{"session_id": startID, "workspace_id": "w1", "async": true, "client_msg_id": "rules-echo", "cwd": cwd, "launcher": "forward", "prompt": "fix the build", "task_instructions": rules})
 	if err == nil {
-		err = n.starts.wait(t.Context(), startID)
+		err = n.sessionLaunch.Wait(t.Context(), startID)
 	}
 	if err != nil {
 		t.Fatal(err)
 	}
 	n.firstWait.Wait()
-	if rec, ok := n.echoes.record(startID, "rules-echo"); !ok || rec.Text != "fix the build" {
+	if rec, ok := n.echoes.Record(startID, "rules-echo"); !ok || rec.Text != "fix the build" {
 		t.Fatalf("dedicated instructions entered echo: %+v", rec)
 	}
-	raw, readErr := os.ReadFile(n.transcriptPath(startID))
+	raw, readErr := os.ReadFile(n.TranscriptPath(startID))
 	if readErr != nil || !strings.Contains(string(raw), "fix the build") || strings.Contains(string(raw), rules) {
 		t.Fatalf("first message=%s %v", raw, readErr)
 	}
-	st, _ := n.state.get(startID)
+	st, _ := recordtest.Get(n.state, startID)
 	if st.TaskInstructions != rules || st.TaskInstructionFile == "" || st.TaskInstructionChannel != "claude" {
 		t.Fatalf("state=%+v", st)
 	}
@@ -242,7 +250,7 @@ func TestTaskInstructionsClaudeStartKeepsFirstMessage(t *testing.T) {
 func TestTaskInstructionsFollowAnEngineSwitch(t *testing.T) {
 	n, f, home, cwd, _ := switchNode(t, "idle", longTurn)
 	const rules = "Keep the accepted task's scope. Use one closeout."
-	n.state.update(sidA, func(st *sessionState) bool {
+	recordtest.Edit(n.state, sidA, func(st *recordtest.Row) bool {
 		st.TaskInstructions = rules
 		st.TaskInstructionChannel = "claude"
 		return true
@@ -260,7 +268,7 @@ func TestTaskInstructionsFollowAnEngineSwitch(t *testing.T) {
 	if len(got) != 1 || strings.Count(got[0].Prompt, rules) != 1 {
 		t.Fatalf("switched first message=%+v", got)
 	}
-	st, _ := n.state.get(switchedThread)
+	st, _ := recordtest.Get(n.state, switchedThread)
 	if st.TaskInstructions != rules {
 		t.Fatalf("switched state=%+v", st)
 	}
@@ -268,15 +276,14 @@ func TestTaskInstructionsFollowAnEngineSwitch(t *testing.T) {
 
 func TestTaskInstructionsResumeFallbackDoesNotDropPolicy(t *testing.T) {
 	const rules = "Keep the task's rules."
-	got, err := taskResumeFallback(t.Context(), "Continue the assignment", rules, true, "claude")
+	got, err := nodekit.TaskResumeFallback(t.Context(), "Continue the assignment", rules, true, "claude")
 	if err != nil || got != "Continue the assignment\n\n"+rules {
 		t.Fatalf("continuation=%q %v", got, err)
 	}
-	if _, err = taskResumeFallback(t.Context(), "", rules, true, "claude"); rpcCode(err) != "task_instructions_resume" {
+	if _, err = nodekit.TaskResumeFallback(t.Context(), "", rules, true, "claude"); runtimeextras.RPCCode(err) != "task_instructions_resume" {
 		t.Fatalf("bare Resume=%v", err)
 	}
-	got, err = taskResumeFallback(t.Context(), "Continue", rules, true, "")
-	if err != nil || got != "Continue" {
+	if got, err = nodekit.TaskResumeFallback(t.Context(), "Continue", rules, true, ""); err != nil || got != "Continue" {
 		t.Fatalf("history policy repeated: %q %v", got, err)
 	}
 }
@@ -288,9 +295,9 @@ func TestTaskInstructionsBareResumeRefusesBeforeCreatingATerminal(t *testing.T) 
 	withScripts(t, map[string]string{"fallback": fakeexe.Script(path)})
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	writeUserLine(t, home, cwd, startID, "Original assignment")
-	n.state.put(startID, sessionState{Launcher: "fallback", Cwd: cwd, TaskInstructions: "Keep the scope", TaskInstructionChannel: "claude"})
+	recordtest.Put(n.state, startID, recordtest.Row{Launcher: "fallback", Cwd: cwd, TaskInstructions: "Keep the scope", TaskInstructionChannel: "claude"})
 	_, err := request(t, n, "session.start", map[string]any{"resume_session_id": startID, "launcher": "fallback"})
-	if rpcCode(err) != "task_instructions_resume" {
+	if runtimeextras.RPCCode(err) != "task_instructions_resume" {
 		t.Fatalf("resume=%v", err)
 	}
 	if calls := f.trace("tab.create", "workspace.create", "pane.send_input"); len(calls) != 0 {
@@ -298,7 +305,7 @@ func TestTaskInstructionsBareResumeRefusesBeforeCreatingATerminal(t *testing.T) 
 	}
 	startPane(t, f, screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi"))
 	_, err = request(t, n, "session.start", map[string]any{"resume_session_id": startID, "workspace_id": "w1", "launcher": "fallback", "client_msg_id": "resume-echo", "prompt": "Continue"})
-	if rec, ok := n.echoes.record(startID, "resume-echo"); err != nil || !ok || rec.Text != "Continue\n\nKeep the scope" {
+	if rec, ok := n.echoes.Record(startID, "resume-echo"); err != nil || !ok || rec.Text != "Continue\n\nKeep the scope" {
 		t.Fatalf("resume echo=%+v err=%v", rec, err)
 	}
 }

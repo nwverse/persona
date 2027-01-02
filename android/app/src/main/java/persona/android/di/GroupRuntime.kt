@@ -158,6 +158,7 @@ class GroupRuntime internal constructor(
             ways = ways,
             access = listener::access,
             connectOnCreation = false,
+            observer = ConnectionObservers.create(app),
         )
         // The connection owns its dispatcher scope, so cancelling the app must close it explicitly.
         job.invokeOnCompletion { connection.close() }

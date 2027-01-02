@@ -44,7 +44,6 @@ import {
   resetCompactionDraftsForTest,
   writeCompactionDraft,
 } from "../../lib/settings/compaction-drafts";
-import { writeCompactionSingleEditorLab } from "../../lib/settings/compaction-single-editor-lab";
 import { writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
 import { getState, reset as resetStore, subscribe } from "../../lib/store";
 import { productionWriteFencePolicy, useWriteFence, WriteFencePolicyProvider, type WriteFencePolicy } from "../settings/inbox-twin";
@@ -70,7 +69,7 @@ const flush = async (times = 10) => {
   }
 };
 
-const automationFoldAnchors = ["workspace-naming", "agents", "advanced-automation", "auto-compaction"] as const;
+const automationFoldAnchors = ["workspace-naming", "agents", "supervision-orchestration", "auto-compaction"] as const;
 
 function automationGroup(anchor: string) {
   const group = host.querySelector<HTMLElement>(`[data-settings-group="${anchor}"]`);
@@ -176,6 +175,7 @@ const fullAssistantProfile = {
   stale_todo_after_minutes: 1440,
   stale_todo_brief_after_minutes: 4320,
   stale_todo_owner_after_minutes: 10080,
+  direction_decisions_wait: false,
   delivery_gate: "merged",
   orchestration_policy: "guided",
   claude_interactive: false,
@@ -183,12 +183,8 @@ const fullAssistantProfile = {
   idle_auto_compact: true,
   idle_auto_compact_minutes: 30,
   idle_auto_compact_tokens: 300_000,
-  agy_idle_auto_compact: true,
-  agy_idle_auto_compact_minutes: 10,
-  agy_idle_auto_compact_tokens: 200_000,
   idle_release_minutes: 20,
   default_permission_mode: "default",
-  readonly_mode: "sandbox",
   approval_mirror_main: true,
   approval_inline_preview: true,
   rule_suggestions_enabled: true,
@@ -241,6 +237,7 @@ function installApiMock(
       watch_max_wait_minutes?: number;
       watch_stall_after_minutes?: number;
       watch_stall_escalate_minutes?: number;
+      permission_policy?: Record<string, unknown>;
     };
     onGet?: () => unknown;
   } = {},
@@ -285,7 +282,7 @@ function installApiMock(
 
 beforeAll(async () => {
   await Promise.all([loadPages(), import("../../ui/WorkspaceNaming")]);
-});
+}, 30_000);
 
 beforeEach(async () => {
   mediaState.phone = false;
@@ -463,10 +460,12 @@ describe("Settings v2 prerequisites", () => {
     expect(writes).toEqual([{ inbox_signals: false }]);
   });
 
-  it.each(["idle-auto-compact", "agy-idle-auto-compact"])("softens the two fields below %s while keeping release available", async (anchor) => {
+  it("softens the two fields below idle-auto-compact while keeping release available and omits separate Antigravity controls", async () => {
     installApiMock();
     await open();
     await expandAutomationGroup("auto-compaction");
+    const anchor = "idle-auto-compact";
+    expect(host.querySelector('[data-settings-row="agy-idle-auto-compact"]')).toBeNull();
     const minutes = row(anchor).nextElementSibling!;
     const threshold = minutes.nextElementSibling!;
     const release = row("idle-release").querySelector("input")!;
@@ -489,7 +488,7 @@ describe("Settings v2 prerequisites", () => {
   it("explains why routine briefings and batching are inactive outside All without clearing either choice", async () => {
     installApiMock(undefined, { profile: { ...fullAssistantProfile, supervision_triage: true, supervision_digest_enabled: true } });
     await open();
-    await expandAutomationGroup("advanced-automation");
+    await expandAutomationGroup("supervision-orchestration");
     const mode = row("auto-supervision-mode").querySelector("select")!;
     const switches = [toggle("supervision-triage"), toggle("supervision-digest")];
     for (const value of ["outcomes", "off", "all"]) {
@@ -567,8 +566,8 @@ describe("Settings v2 AutomationPage", () => {
     expect(host.querySelector('[data-settings-group="workspace-naming"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-row="task-trust"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-group="agents"]')).not.toBeNull();
-    expect(host.querySelector('[data-settings-group="advanced-automation"]')).not.toBeNull();
-    await expandAutomationGroup("advanced-automation");
+    expect(host.querySelector('[data-settings-group="supervision-orchestration"]')).not.toBeNull();
+    await expandAutomationGroup("supervision-orchestration");
     expect(host.querySelector('[data-settings-row="stale-todo-enabled"]')).not.toBeNull();
     expect(host.querySelector<HTMLInputElement>('[data-settings-row="stale-todo-after-minutes"] input')?.value).toBe("1440");
     expect(host.querySelector<HTMLInputElement>('[data-settings-row="stale-todo-brief-after-minutes"] input')?.value).toBe("4320");
@@ -661,88 +660,78 @@ describe("Settings v2 AutomationPage", () => {
     expect(puts.some((body) => body.stale_todo_brief_after_minutes === 0)).toBe(false);
   });
 
-  it("switches orchestration policy between the two tiers with explicit autonomous confirmation and one-click downgrade", async () => {
+  it("keeps priority and acceptance decisions waiting only once the hub confirms the switch", async () => {
     const puts: Record<string, unknown>[] = [];
-    let currentPolicy = "guided";
-    const stored: Record<string, boolean> = { prompt_runtime_slim: false, prompt_context_dedup: false, prompt_worker_slim: true,
-      schedule_conclusion_relay: false, schedule_launcher_fallback: false };
+    let confirms = false;
     installApiMock((_url, body) => {
       puts.push(body);
-      if (typeof body.orchestration_policy === "string") currentPolicy = body.orchestration_policy;
-      for (const key of Object.keys(stored)) if (typeof body[key] === "boolean") stored[key] = body[key] as boolean;
-      const effective = Object.fromEntries(Object.entries(stored).map(([key, on]) => [key, on || currentPolicy === "autonomous"]));
-      return { ...fullAssistantProfile, ...body, orchestration_policy: currentPolicy, ...effective };
+      return { ...fullAssistantProfile, ...(confirms ? body : {}) };
     });
-
-    history.replaceState(null, "", "/settings?tab=automation");
+    history.replaceState(null, "", "/settings?tab=automation#direction-decisions-wait");
     await act(async () => {
-      root.render(
-        <Suspense fallback={null}>
-          <SettingsV2Shell onToggleSidebar={() => {}} />
-        </Suspense>,
-      );
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
     });
     await act(async () => vi.dynamicImportSettled());
     await flush();
-    await expandAutomationGroup("advanced-automation");
 
-    const seg = host.querySelector('[data-testid="orchestration-policy-segmented"]');
-    expect(seg).not.toBeNull();
-    expect(host.querySelector('[data-testid="orchestration-policy-guided"]')?.getAttribute("aria-checked")).toBe("true");
-    expect(host.querySelector('[data-testid="orchestration-policy-model_led"]')).toBeNull();
+    const toggle = host.querySelector<HTMLButtonElement>('[data-settings-row="direction-decisions-wait"] [role="switch"]')!;
+    expect(toggle.getAttribute("aria-label")).toBe(t("settings-assistantsettings.direction_decisions_wait"));
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    for (const expected of ["false", "true"]) {
+      await act(async () => toggle.click());
+      await flush();
+      expect(toggle.getAttribute("aria-checked")).toBe(expected);
+      confirms = true;
+    }
+    expect(puts).toEqual([{ direction_decisions_wait: true }, { direction_decisions_wait: true }]);
+  });
 
-    // The first read comes from a hub without the prompt options, so they stay hidden until a reply reports them.
-    const slim = (field: string) => host.querySelector<HTMLButtonElement>(`[data-prompt-slim="${field}"] [role="switch"]`);
-    expect(slim("prompt_runtime_slim")).toBeNull();
+  it("shows the derived permission setting read-only and links to the Permissions home without a second write entry", async () => {
+    const puts: Record<string, unknown>[] = [];
+    installApiMock((_url, body) => {
+      puts.push(body);
+      return { ...fullAssistantProfile, ...body };
+    }, { profile: { ...fullAssistantProfile, permission_policy: { preset: "developer_velocity" } } });
 
-    // Clicking Autonomous opens confirmation dialog without writing yet.
-    await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-testid="orchestration-policy-autonomous"]')!.click();
-    });
-    await flush();
-    expect(document.body.querySelector("[data-autonomous-confirm-dialog]")).not.toBeNull();
+    await renderAutomation("/settings?tab=automation");
+    await expandAutomationGroup("supervision-orchestration");
+
+    const row = host.querySelector<HTMLButtonElement>('[data-settings-row="orchestration-policy"]');
+    expect(row).not.toBeNull();
+    expect(row!.textContent).toContain(t("settings-agent-permissions.preset_developer_velocity"));
+    expect(host.querySelector('[data-testid="orchestration-policy-segmented"]')).toBeNull();
+    expect(host.querySelector('[data-testid="orchestration-policy-guided"]')).toBeNull();
+    expect(host.querySelector('[data-testid="orchestration-policy-autonomous"]')).toBeNull();
+    expect(document.body.querySelector("[data-autonomous-confirm-dialog]")).toBeNull();
     expect(puts).toEqual([]);
 
-    // Confirming submits confirm_autonomous: true.
-    await act(async () => {
-      document.body.querySelector<HTMLButtonElement>('[data-testid="autonomous-confirm-submit"]')!.click();
+    await act(async () => row!.click());
+    await flush();
+    expect(new URLSearchParams(location.search).get("tab")).toBe("safety");
+    expect(location.hash).toBe("#permissions-home");
+    expect(puts).toEqual([]);
+  });
+
+  it("falls back to the legacy permission anchor for older managers without a canonical policy", async () => {
+    const puts: Record<string, unknown>[] = [];
+    installApiMock((_url, body) => {
+      puts.push(body);
+      return { ...fullAssistantProfile, ...body };
     });
-    await flush();
-    expect(document.body.querySelector("[data-autonomous-confirm-dialog]")).toBeNull();
-    expect(puts).toEqual([{ orchestration_policy: "autonomous", confirm_autonomous: true }]);
-    expect(host.querySelector('[data-testid="orchestration-policy-autonomous"]')?.getAttribute("aria-checked")).toBe("true");
 
-    // Under Autonomous the three prompt options read on, are disabled, say why, and never write.
-    for (const field of ["prompt_runtime_slim", "prompt_context_dedup", "prompt_worker_slim", "schedule_conclusion_relay", "schedule_launcher_fallback"]) {
-      expect(slim(field)?.getAttribute("aria-checked")).toBe("true");
-      expect(slim(field)?.disabled).toBe(true);
-      expect(host.querySelector(`[data-prompt-slim="${field}"]`)?.textContent).toContain("On with Full autonomy");
-    }
+    await renderAutomation("/settings?tab=automation");
+    await expandAutomationGroup("supervision-orchestration");
 
-    // Downgrading Autonomous -> Default works in one click with no confirmation dialog.
-    await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-testid="orchestration-policy-guided"]')!.click();
-    });
-    await flush();
-    expect(document.body.querySelector("[data-autonomous-confirm-dialog]")).toBeNull();
-    expect(puts.at(-1)).toEqual({ orchestration_policy: "guided" });
-    expect(host.querySelector('[data-testid="orchestration-policy-guided"]')?.getAttribute("aria-checked")).toBe("true");
+    const row = host.querySelector<HTMLButtonElement>('[data-settings-row="orchestration-policy"]');
+    expect(row).not.toBeNull();
+    expect(row!.textContent).toContain(t("settings-assistantsettings.orchestration_policy_guided"));
+    expect(puts).toEqual([]);
 
-    // Back under Default each option shows what is stored and toggles alone.
-    expect(["prompt_runtime_slim", "prompt_context_dedup", "prompt_worker_slim", "schedule_conclusion_relay", "schedule_launcher_fallback"].map((f) => slim(f)?.getAttribute("aria-checked"))).toEqual(["false", "false", "true", "false", "false"]);
-    await act(async () => slim("prompt_context_dedup")!.click());
+    await act(async () => row!.click());
     await flush();
-    expect(puts.at(-1)).toEqual({ prompt_context_dedup: true });
-    expect(slim("prompt_context_dedup")?.getAttribute("aria-checked")).toBe("true");
-    await act(async () => slim("schedule_conclusion_relay")!.click());
-    await flush();
-    expect(puts.at(-1)).toEqual({ schedule_conclusion_relay: true });
-    expect(slim("schedule_conclusion_relay")?.getAttribute("aria-checked")).toBe("true");
-    await act(async () => slim("schedule_launcher_fallback")!.click());
-    await flush();
-    expect(puts.at(-1)).toEqual({ schedule_launcher_fallback: true });
-    expect(slim("schedule_launcher_fallback")?.getAttribute("aria-checked")).toBe("true");
-    expect(host.textContent).not.toContain("On with Full autonomy");
+    expect(new URLSearchParams(location.search).get("tab")).toBe("safety");
+    expect(location.hash).toBe("#coding-agent-permission");
+    expect(puts).toEqual([]);
   });
 
   it.each([false, true])("always renders workspace preference and WorkspaceNaming in Core AutomationPage when task-workspace is %s", async (moduleActive) => {
@@ -1249,9 +1238,8 @@ describe("Settings v2 PermissionsPage", () => {
     expect(globalSelect?.disabled).toBe(false);
     expect(globalSelect?.value).toBe("default");
 
-    // Protection & approval routing controls
-    const readonlySelect = host.querySelector<HTMLSelectElement>('[data-settings-row="readonly-mode"] select')!;
-    expect(readonlySelect.value).toBe("sandbox");
+    // Protection & approval routing controls (read-only task protection retired)
+    expect(host.querySelector('[data-settings-row="readonly-mode"]')).toBeNull();
     expect(host.querySelector('[data-settings-row="approval-mirror-main"]')).not.toBeNull();
 
     // Local device approval confirmation
@@ -1277,14 +1265,6 @@ describe("Settings v2 PermissionsPage", () => {
     expect(tocItems).toContain(t("settings-outbound.title"));
     expect(tocItems).toContain(t("settings-standing.title"));
 
-    // Changing read-only protection sends confirmed PUT /assistant
-    await act(async () => {
-      readonlySelect.value = "prompt";
-      readonlySelect.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    await flush();
-    expect(puts).toContainEqual({ readonly_mode: "prompt" });
-
     // Inline message preview max chars validates range and saves valid value via PUT /assistant
     const maxCharsInput = host.querySelector<HTMLInputElement>('[data-settings-row="approval-inline-preview-max-chars"] input')!;
     expect(maxCharsInput.value).toBe("8000");
@@ -1297,8 +1277,10 @@ describe("Settings v2 PermissionsPage", () => {
     await act(async () => {
       maxCharsInput.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
     });
-    expect(host.querySelector('[data-settings-row="approval-inline-preview-max-chars"] [role="alert"]')?.textContent)
-      .toContain(t("settings-assistantsettings.approval_inline_preview_max_chars_invalid"));
+    const maxCharsAlert = host.querySelector('[data-settings-row="approval-inline-preview-max-chars"] [role="alert"]')!;
+    expect(maxCharsAlert.textContent).toContain(t("settings-assistantsettings.approval_inline_preview_max_chars_invalid"));
+    expect(maxCharsAlert.classList.contains("text-submeta")).toBe(true);
+    expect(maxCharsAlert.classList.contains("text-red")).toBe(true);
     expect(puts.some((p) => "approval_inline_preview_max_chars" in p)).toBe(false);
 
     await act(async () => {
@@ -1568,8 +1550,82 @@ describe("Settings v2 Automation expert folds", () => {
     await flush();
 
     expect(location.search + location.hash).toBe("?tab=automation#supervision-digest");
-    expectAutomationGroupOpen("advanced-automation", true);
-    expect(automationGroup("advanced-automation").querySelector('[data-settings-row="supervision-digest"]')!.closest("[inert]")).toBeNull();
+    expectAutomationGroupOpen("supervision-orchestration", true);
+    expect(automationGroup("supervision-orchestration").querySelector('[data-settings-row="supervision-digest"]')!.closest("[inert]")).toBeNull();
+  });
+
+  /** Searches the settings for the priority and acceptance decision switch. */
+  const searchDecisionsWait = async () => {
+    const search = host.querySelector<HTMLInputElement>("[data-settings-search-input]")!;
+    const type = async (text: string) => {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, text);
+        search.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await flush();
+    };
+    await type("");
+    await type(t("settings-assistantsettings.direction_decisions_wait"));
+    return [...host.querySelectorAll<HTMLButtonElement>(".sv2-search-result")]
+      .find((button) => button.textContent?.includes(t("settings-assistantsettings.direction_decisions_wait")));
+  };
+
+  it.each([true, false])("finds the priority and acceptance decision switch only on a hub that has it: %s", async (has) => {
+    await initI18n("zh-Hans");
+    installApiMock();
+    const { direction_decisions_wait, ...older } = fullAssistantProfile;
+    Object.assign(getState(), { assistant: has ? { ...older, direction_decisions_wait } : older });
+    await renderAutomation("/settings");
+    const result = await searchDecisionsWait();
+    expect(Boolean(result)).toBe(has);
+    if (!result) return;
+    await act(async () => result.click());
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+    expect(location.search + location.hash).toBe("?tab=automation#direction-decisions-wait");
+    expectAutomationGroupOpen("supervision-orchestration", true);
+    expect(automationGroup("supervision-orchestration").querySelector('[data-settings-row="direction-decisions-wait"]')!.closest("[inert]")).toBeNull();
+  });
+
+  it.each([true, false])("finds the decision switch of the page just read, not of an older cached profile: %s", async (has) => {
+    await initI18n("zh-Hans");
+    const { direction_decisions_wait, ...older } = fullAssistantProfile;
+    const newer = { ...older, direction_decisions_wait };
+    installApiMock(undefined, { profile: has ? newer : older });
+    Object.assign(getState(), { assistant: has ? older : newer });
+    await renderAutomation();
+    await expandAutomationGroup("supervision-orchestration");
+    expect(Boolean(host.querySelector('[data-settings-row="direction-decisions-wait"]'))).toBe(has);
+    expect(Boolean(await searchDecisionsWait())).toBe(has);
+  });
+
+  it.each([true, false])("does not find the decision switch of another assistant until its own profile has it: %s", async (has) => {
+    await initI18n("zh-Hans");
+    const { direction_decisions_wait, ...older } = fullAssistantProfile;
+    const baseFetch = installApiMock();
+    let releaseWorkProfile!: () => void;
+    const workProfileReady = new Promise<void>((resolve) => { releaseWorkProfile = resolve; });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).split("?")[0].endsWith("/assistant") && new Headers(init?.headers).get("X-Persona-Manager") === "work") {
+        await workProfileReady;
+        return json({ ...older, ...(has ? { direction_decisions_wait } : {}), manager: "work" });
+      }
+      return baseFetch(input, init);
+    }));
+    // The current assistant has the setting. The one in the address has not answered yet.
+    Object.assign(getState(), { assistant: { ...fullAssistantProfile } });
+    await renderAutomation("/settings?manager=work");
+    expect(await searchDecisionsWait()).toBeUndefined();
+    releaseWorkProfile();
+    await act(async () => navigate("/settings?tab=automation&manager=work"));
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+    const result = await searchDecisionsWait();
+    expect(Boolean(result)).toBe(has);
+    if (!result) return;
+    await act(async () => result.click());
+    await flush();
+    expect(location.search + location.hash).toBe("?tab=automation&manager=work#direction-decisions-wait");
   });
 
   it("reveals every expert fold when Modified only selects Automation", async () => {
@@ -1591,17 +1647,17 @@ describe("Settings v2 Automation expert folds", () => {
       return baseFetch(input, init);
     }));
     await renderAutomation();
-    expectAutomationGroupOpen("advanced-automation", true);
-    const alert = automationGroup("advanced-automation").querySelector('[role="alert"]')!;
+    expectAutomationGroupOpen("supervision-orchestration", true);
+    const alert = automationGroup("supervision-orchestration").querySelector('[role="alert"]')!;
     expect(alert.textContent).toContain("read failed");
     expect(alert.closest("[inert]")).toBeNull();
 
-    await act(async () => automationGroupToggle("advanced-automation").click());
+    await act(async () => automationGroupToggle("supervision-orchestration").click());
     await settleAutomationFold();
-    expectAutomationGroupOpen("advanced-automation", false);
+    expectAutomationGroupOpen("supervision-orchestration", false);
     await act(async () => host.querySelector<HTMLButtonElement>('[data-settings-row="quiet-tasks"] [role="switch"]')!.click());
     await flush();
-    expectAutomationGroupOpen("advanced-automation", false);
+    expectAutomationGroupOpen("supervision-orchestration", false);
   });
 
   it("reveals an actionable delivery authentication warning without changing its shared status semantics", async () => {
@@ -1613,17 +1669,17 @@ describe("Settings v2 Automation expert folds", () => {
       } as typeof fullAssistantProfile,
     });
     await renderAutomation();
-    expectAutomationGroupOpen("advanced-automation", true);
-    const warning = automationGroup("advanced-automation").querySelector('[data-testid="delivery-gate-github-auth-warning"]')!;
+    expectAutomationGroupOpen("supervision-orchestration", true);
+    const warning = automationGroup("supervision-orchestration").querySelector('[data-testid="delivery-gate-github-auth-warning"]')!;
     expect(warning.getAttribute("role")).toBe("status");
     expect(warning.closest("[inert]")).toBeNull();
 
-    await act(async () => automationGroupToggle("advanced-automation").click());
+    await act(async () => automationGroupToggle("supervision-orchestration").click());
     await settleAutomationFold();
-    expectAutomationGroupOpen("advanced-automation", false);
+    expectAutomationGroupOpen("supervision-orchestration", false);
     await act(async () => host.querySelector<HTMLButtonElement>('[data-settings-row="quiet-tasks"] [role="switch"]')!.click());
     await flush();
-    expectAutomationGroupOpen("advanced-automation", false);
+    expectAutomationGroupOpen("supervision-orchestration", false);
     expect(warning.getAttribute("role")).toBe("status");
   });
 
@@ -2203,10 +2259,7 @@ describe("Settings v2 Automation compaction robustness, permissions, and draft r
     expect(host.querySelector("[data-compaction-draft-recovered]")).toBeNull();
     expect(inputOf("main-compact-window").valueAsNumber).toBe(600_000);
 
-    // 3. Toggling the Labs trial + real reload (wipe in-memory cache so sessionStorage MUST back recovery).
-    await act(async () => {
-      writeCompactionSingleEditorLab(true);
-    });
+    // 3. Real reload (wipe in-memory cache so sessionStorage MUST back recovery).
     expect(sessionStorage.length).toBeGreaterThan(0);
     act(() => root.unmount());
     resetCompactionDraftMemoryForTest();
@@ -2253,44 +2306,28 @@ describe("Settings v2 Automation compaction robustness, permissions, and draft r
     expect(puts).toHaveLength(0);
   });
 
-  it("updates SettingsV2Shell search results and Modified-only live when toggling the single-editor trial", async () => {
+  it("routes SettingsV2Shell compaction search results and Modified-only to Automation", async () => {
     await initI18n("zh-Hans");
     installApiMock();
     Object.assign(getState(), { assistant: { ...fullAssistantProfile, main_compact_window: 250_000 } });
-    writeCompactionSingleEditorLab(false);
     await renderAutomation("/settings?tab=general");
 
-    // Modified-only while trial is OFF marks Models, not Automation.
+    // Modified-only marks Automation, not Models.
     await act(async () => host.querySelector<HTMLButtonElement>("[data-settings-modified-filter]")!.click());
-    await flush();
-    expect(host.querySelector('[data-settings-v2-tab="models"]')).not.toBeNull();
-    expect(host.querySelector('[data-settings-v2-tab="automation"]')).toBeNull();
-
-    // Live toggle ON updates Modified-only immediately without remounting.
-    await act(async () => {
-      writeCompactionSingleEditorLab(true);
-    });
     await flush();
     expect(host.querySelector('[data-settings-v2-tab="automation"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-v2-tab="models"]')).toBeNull();
 
-    // Live search points to Automation while ON, and switches back to Models when toggled OFF.
+    // Live search points to Automation.
     const search = host.querySelector<HTMLInputElement>("[data-settings-search-input]")!;
     await typeValue(search, t("settings-autocompact.release_title"));
     const findHit = () => [...host.querySelectorAll<HTMLButtonElement>(".sv2-search-result")].find(
       (b) => b.textContent?.includes(t("settings-autocompact.release_title")),
     );
     expect(findHit()?.textContent).toContain(t("settings-v2.cat_automation"));
-
-    await act(async () => {
-      writeCompactionSingleEditorLab(false);
-    });
-    await flush();
-    expect(findHit()?.textContent).toContain(t("settings-v2.cat_models"));
   });
 
   it("evaluates Modified only against the verified ?manager= assistant when it differs from the global selected assistant", async () => {
-    writeCompactionSingleEditorLab(true);
     const profiles: Record<string, Record<string, unknown>> = {
       assistant: { ...fullAssistantProfile, manager: "assistant", main_compact_window: 250_000 },
       work: { ...fullAssistantProfile, manager: "work", main_compact_window: 400_000, idle_release_minutes: 20 },
@@ -2322,38 +2359,6 @@ describe("Settings v2 Automation compaction robustness, permissions, and draft r
     // Modified-only on General lazily fetches & verifies "work", marking Automation modified.
     expect(host.querySelector('[data-settings-v2-tab="automation"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-v2-tab="models"]')).toBeNull();
-  });
-
-  it("carries an unsaved Models compaction draft over to Automation when enabling the single-editor trial", async () => {
-    const puts: Record<string, unknown>[] = [];
-    installApiMock((_url, body) => {
-      puts.push(body);
-      return { ...fullAssistantProfile, ...body };
-    });
-
-    // Trial OFF: edit in Models without saving.
-    writeCompactionSingleEditorLab(false);
-    await renderAutomation("/settings?tab=models&manager=assistant");
-    const modelsGroup = host.querySelector<HTMLElement>('[data-settings-group="auto-compaction"]')!;
-    const modelsToggle = modelsGroup.querySelector<HTMLButtonElement>('[data-group-title] button[aria-expanded]')!;
-    await act(async () => modelsToggle.click());
-    await flush();
-    const modelsReleaseInput = modelsGroup.querySelector<HTMLInputElement>('[data-settings-group="idle-release"] input')!;
-    await typeValue(modelsReleaseInput, "37");
-
-    // Flip trial ON: Models removes duplicate form, and Automation recovers the exact draft without auto-saving.
-    await act(async () => {
-      writeCompactionSingleEditorLab(true);
-    });
-    await flush();
-    expect(host.querySelector("[data-sv2-models-compaction]")).toBeNull();
-
-    await act(async () => navigate("/settings?tab=automation&manager=assistant"));
-    await flush();
-    expectAutomationGroupOpen("auto-compaction", true);
-    expect(inputOf("idle-release").value).toBe("37");
-    expect(host.querySelector("[data-compaction-draft-recovered]")).not.toBeNull();
-    expect(puts).toHaveLength(0);
   });
 });
 

@@ -1,4 +1,5 @@
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 extension EnvironmentValues {
@@ -489,7 +490,7 @@ struct SlotCard: View {
                         .foregroundStyle(tone.text)
                         .lineLimit(1)
                         .padding(.horizontal, Theme.Space.s)
-                        .padding(.vertical, 2.5)
+                        .padding(.vertical, Theme.Space.xxs)
                         .background(tone.tint, in: .capsule)
                     Spacer(minLength: 4)
                     StatusDot(session: session, size: 9, muted: muted)

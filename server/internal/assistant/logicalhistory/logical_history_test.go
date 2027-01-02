@@ -48,16 +48,9 @@ func (s inputStore) LogicalConversation(context.Context, string, string) (*db.Lo
 
 type conversationReadHost struct{ fakeHost }
 
-func (conversationReadHost) LogicalConversation(ctx context.Context, st ports.LogicalConversationStore, machine, session string) (*db.LogicalConversation, error) {
-	if machine != "origin" || session != "logical" {
-		return nil, errors.New("unexpected logical conversation")
-	}
-	return st.LogicalConversation(ctx, machine, session)
-}
-
 func TestReadConversationSegments(t *testing.T) {
 	base := platformtest.NewBase(t)
-	s := New(conversationReadHost{fakeHost{base}}, nil)
+	s := New(conversationReadHost{fakeHost{base}})
 	c := proto.Session{MachineID: "origin", SessionID: "logical", Agent: "codex"}
 	base.HandleCalls(func(_ context.Context, machine, method string, params any) (any, error) {
 		p := params.(map[string]any)
@@ -123,8 +116,6 @@ func (h frozenInputHost) HistoryAnswer(ctx context.Context, _, _ string, raw jso
 // goneTranscriptHost answers a retired segment only from its truncated stored rows; the transcript itself is gone.
 type goneTranscriptHost struct{ fakeHost }
 
-func (goneTranscriptHost) MissingTranscript(err error) bool { return IsMissingTranscriptErr(err) }
-
 func (goneTranscriptHost) HistoryAnswer(ctx context.Context, _, _ string, _ json.RawMessage) (json.RawMessage, bool, error) {
 	if !db.TruncatedNavigation(ctx) {
 		return nil, true, &rpc.Error{Code: codeSessionNotFound, Message: "transcript not found"}
@@ -136,7 +127,7 @@ func TestUserInputsOfARetiredSegmentWithoutItsTranscript(t *testing.T) {
 	conv := &db.LogicalConversation{Segments: []logwire.Segment{
 		{ID: "one", Ordinal: 1, State: "retired", SessionID: "old", FrozenEnd: new(2)},
 	}}
-	c := New(goneTranscriptHost{fakeHost{platformtest.NewBase(t)}}, nil)
+	c := New(goneTranscriptHost{fakeHost{platformtest.NewBase(t)}})
 	raw, err := c.logicalUserInputs(t.Context(), inputStore{conv: conv}, conv, durablehistory.Params{MetaOnly: true})
 	var got proto.UserInputIndex
 	if err != nil || json.Unmarshal(raw, &got) != nil || got.Total != 1 || got.Inputs[0].Seq != 1 {
@@ -153,7 +144,7 @@ func TestStarredInputsStopAtFrozenEnd(t *testing.T) {
 		{ID: "one", Ordinal: 1, State: "retired", FrozenEnd: new(0)},
 		{ID: "two", Ordinal: 2, State: "retired", SessionID: "old", FrozenEnd: new(2)},
 	}}
-	c := New(frozenInputHost{fakeHost{platformtest.NewBase(t)}, t}, nil)
+	c := New(frozenInputHost{fakeHost{platformtest.NewBase(t)}, t})
 	p := durablehistory.Params{Highlights: true, StarredItemIDs: []string{"legacy", "segment:two:reply"}}
 	raw, err := c.logicalUserInputs(histguard.WithLiveRead(t.Context()), inputStore{conv: conv}, conv, p)
 	if err != nil {
@@ -252,10 +243,6 @@ func logicalPageJSON(history string, from, to int, items []proto.Item) string {
 	return string(raw)
 }
 
-func (narrowPageHost) Handoff(_ string, recent []prompts.HandoffTurn, _ bool) (json.RawMessage, error) {
-	return json.Marshal(recent)
-}
-
 func TestHandoffSkipsWholeBackgroundRoundsBeforeClipping(t *testing.T) {
 	conv := &db.LogicalConversation{
 		MachineID: "server", SessionID: "main-chat", History: "logical:h1",
@@ -273,16 +260,18 @@ func TestHandoffSkipsWholeBackgroundRoundsBeforeClipping(t *testing.T) {
 		{ID: "u4", Seq: 7, Kind: proto.KindText, Role: "user", Text: "Keep @[/.persona-snapshot] here. Continue@[/.persona-snapshot]"},
 	}
 	host := narrowPageHost{fakeHost{platformtest.NewBase(t)}, map[string]string{}}
-	component, st := New(host, nil), &narrowLogicalStore{conv: conv}
+	component, st := New(host), &narrowLogicalStore{conv: conv}
 	read := func(items []proto.Item) []prompts.HandoffTurn {
 		t.Helper()
 		host.pages["live"] = logicalPageJSON("h1", 0, items[len(items)-1].Seq, items)
 		raw, err := component.Call(t.Context(), st, conv, assistantwire.DeviceAssistantHandoff, json.RawMessage(`{"skip_background":true,"reference_only":true}`))
-		var turns []prompts.HandoffTurn
-		if err != nil || json.Unmarshal(raw, &turns) != nil {
+		var handoff struct {
+			Recent []prompts.HandoffTurn `json:"recent"`
+		}
+		if err != nil || json.Unmarshal(raw, &handoff) != nil {
 			t.Fatalf("handoff: %s (%v)", raw, err)
 		}
-		return turns
+		return handoff.Recent
 	}
 	want := []prompts.HandoffTurn{{Role: "user", Text: "Check @[report.pdf]"}, {Role: "assistant", Text: "Ready"}, {Role: "user", Text: "Keep @[/.persona-snapshot] here. Continue"}}
 	if got := read(items); !slices.Equal(got, want) {
@@ -320,7 +309,7 @@ func TestHandoffHistoryFloorAndMachine(t *testing.T) {
 		{Ordinal: 6, State: "retired", MachineID: "local", SessionID: "alias", Engine: "claude"},
 		active,
 	}}
-	component := New(referenceHost{fakeHost{platformtest.NewBase(t)}, t}, nil)
+	component := New(referenceHost{fakeHost{platformtest.NewBase(t)}, t})
 	want := []prompts.EngineHandoffTranscript{
 		{Engine: "claude", Session: "native", Path: "/example/older.jsonl"},
 		{Engine: "agy", Session: "five"},
@@ -361,20 +350,23 @@ func checkAgyHandoffUserText(t *testing.T, engine string) {
 			{ID: "u2", Seq: 3, Role: "user", Kind: proto.KindText, Text: "Continue" + refs},
 		}),
 	}}
-	component, st := New(host, nil), &narrowLogicalStore{conv: conv}
+	component, st := New(host), &narrowLogicalStore{conv: conv}
 	got, err := component.Call(t.Context(), st, conv, assistantwire.DeviceAssistantHandoff, json.RawMessage(`{}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var turns []prompts.HandoffTurn
-	if err := json.Unmarshal(got, &turns); err != nil || len(turns) != 3 || turns[0].Text != "Review @[report.pdf]" || turns[1].Text != "Example "+refs || turns[2].Text != "Continue" {
+	var handoff struct {
+		Recent []prompts.HandoffTurn `json:"recent"`
+	}
+	if err := json.Unmarshal(got, &handoff); err != nil || len(handoff.Recent) != 3 || handoff.Recent[0].Text != "Review @[report.pdf]" || handoff.Recent[1].Text != "Example "+refs || handoff.Recent[2].Text != "Continue" {
 		t.Fatalf("unexpected handoff: %s (%v)", got, err)
 	}
+	turns := handoff.Recent
 	page, err := component.HandoffPage(t.Context(), st, conv, durablehistory.Params{Limit: 500, LazyImages: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if summary, partial := segmentrotate.SummaryTurns(page.Items, 120000); partial || !slices.Equal(summary, turns) {
+	if summary, truncated, incomplete := segmentrotate.SummaryTurns(page.Items, 120000); truncated || incomplete || !slices.Equal(summary, turns) {
 		t.Fatalf("summary input differs from recent turns: %+v", summary)
 	}
 }
@@ -409,7 +401,7 @@ func TestLogicalPageEquivalentSourceUpdateKeepsFrozenPrefixAndExposesRewindBound
 	stored := *conv
 	stored.Segments = append([]logwire.Segment(nil), conv.Segments...)
 	st := &narrowLogicalStore{conv: &stored}
-	component := New(host, nil)
+	component := New(host)
 
 	page, err := component.Page(t.Context(), st, conv, durablehistory.Params{SessionID: "main-chat", Turns: 2})
 	if err != nil {
@@ -491,7 +483,7 @@ func TestObserveReadSourceRotatesOnOldRevisionRewriteAndWake(t *testing.T) {
 				}},
 			}
 			st := &narrowLogicalStore{conv: stored}
-			component := New(narrowPageHost{fakeHost: fakeHost{platformtest.NewBase(t)}}, nil)
+			component := New(narrowPageHost{fakeHost: fakeHost{platformtest.NewBase(t)}})
 			if err := component.ObserveReadSource(t.Context(), st, stored.Segments[0], tc.reported); err != nil {
 				t.Fatalf("ObserveReadSource: %v", err)
 			}
@@ -548,21 +540,21 @@ func (f fakeSnapshotDevices) AtomicSessionsSnapshotState(dst []proto.Session, ma
 	return append(dst, r...), ok, f.listed[machine] || f.complete[machine], f.complete[machine]
 }
 
-type fakeProjectWritePort struct {
-	WritePort
+type fakeProjectServices struct {
+	DeviceServices
 	aliases map[string][]string
 }
 
-func (f fakeProjectWritePort) PhysicalAliases(machine string) []string {
+func (f fakeProjectServices) PhysicalAliases(machine string) []string {
 	if a := f.aliases[machine]; len(a) > 0 {
 		return a
 	}
 	return []string{machine}
 }
-func (fakeProjectWritePort) PhysicalSameMachine(a, b string) bool { return a == b }
+func (fakeProjectServices) PhysicalSameMachine(a, b string) bool { return a == b }
 
 func TestProjectSessionsCompletenessCrossMachineAndAlias(t *testing.T) {
-	c := New(fakeHost{platformtest.NewBase(t)}, fakeProjectWritePort{aliases: map[string][]string{"mac-canon": {"mac-canon", "mac-alias"}}})
+	c := New(fakeHost{platformtest.NewBase(t)}, WithDeviceServices(fakeProjectServices{aliases: map[string][]string{"mac-canon": {"mac-canon", "mac-alias"}}}))
 	devs := fakeSnapshotDevices{
 		canonical: map[string]string{"mac-alias": "mac-canon", "mac-canon": "mac-canon", "box-remote": "box-remote"},
 		has:       map[string]bool{"mac-alias": true, "mac-canon": true, "box-remote": true},

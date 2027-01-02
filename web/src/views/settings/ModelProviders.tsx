@@ -12,19 +12,51 @@ import { Icon } from "../../ui/icons";
 import { Group, Pill } from "./SettingsParts";
 import { MODELS_VIEW_PARAM } from "./models-pages";
 import { ChannelAliasNote, ChannelAliasPill, editInChannels, launcherWriteFailed } from "./ChannelAliasNote";
+import {
+  ChannelEditor,
+  ChannelHistoryDisclosure,
+  filterVisibleChannelHealth,
+  holdExecutionChannelOpen,
+  ManagedChannelRow,
+  NativeChannelsHealthGroup,
+  subscribeExecutionChannelOpener,
+  takeWaitingExecutionChannel,
+} from "./ExecutionChannelsCard";
+import {
+  resolveExtensionDetailJump,
+  useInstalledExtensionsForManager,
+  type OpenIntegrationHandler,
+} from "./extension-detail-jump";
+import { discoveryOutcome } from "../../lib/channel-discovery";
+import {
+  deleteExecutionChannel,
+  detachExecutionChannelExtension,
+  executionChannels,
+  executionHealth,
+  isRevisionConflict,
+  refreshExecutionChannelModels,
+  rollbackExecutionChannels,
+  syncExecutionChannelExtension,
+  type ChannelCatalogView,
+  type ChannelConfig,
+  type ExecutionCatalog,
+} from "../../lib/execution";
+import type { LauncherHealthRecord } from "../../lib/machine-alerts";
+import { BUILTIN_MANAGER, useChosenManager, useKnownDefault } from "../../lib/manager-choice";
+import { protocolLabel } from "./RuntimesCard";
 import { LauncherQuota } from "./LauncherQuota";
 import { hubHasExt } from "../../lib/extension-api";
-import { LAUNCHER_SCOPE_FEATURE } from "../../lib/provider-scope";
+import { harnessGroups, harnessLabel, hasCustomDeviceScope, LAUNCHER_SCOPE_FEATURE, scopeSummary } from "../../lib/provider-scope";
 import { hostOf, type ProviderView } from "../../lib/providers";
 import { referenceState } from "../../lib/secret-reference";
 import { forgetProviderNames, providerIdNote, providerTitle } from "../../lib/provider-names";
-import { harnessGroups, harnessLabel, scopeSummary } from "../../lib/provider-scope";
 import { foundAliases, type EditDraft, type FoundAlias } from "../../lib/provider-paste";
 import { localMachines, registrable, type RegisterFrom } from "../../lib/local-launcher";
 import { dropImportLink, importLinkHeld, onImportLink } from "../../lib/import-link";
 import { linkable } from "../../lib/provider-link";
 import { ProviderLinkCopy } from "./ProviderLinkCopy";
-import { builtinRows, loadLaunchers, rcFilesOf, rcGroups, syncStateText, type LauncherSync } from "../../lib/launcher-list";
+import { builtinRows, loadLaunchers, rcFilesOf, rcGroups, syncStateText, type LauncherSync, type RuntimeConnection } from "../../lib/launcher-list";
+import { matchingRuntimeConnections, RuntimeConnections } from "./RuntimeConnections";
 import { lazyDialog, lazyOverlay, useOpened } from "../LazyOverlay";
 import { lazyPage } from "../../lib/lazy-page";
 import { AgyProfilesSection } from "../machines/AgyProfilesSection";
@@ -104,13 +136,56 @@ function dropLinkParams() {
   history.replaceState(history.state, "", `${location.pathname}?${q.toString()}`);
 }
 
-export function Models() {
+export interface ModelsProps {
+  catalog?: ExecutionCatalog | null;
+  manager?: string;
+  onOpenIntegration?: OpenIntegrationHandler;
+}
+
+export function Models({ catalog, manager, onOpenIntegration }: ModelsProps = {}) {
   const machines = useStore((s) => s.machines);
+  const machinesLoaded = useStore((s) => s.loaded);
+  const pickedManager = useChosenManager();
+  const knownDefault = useKnownDefault();
+  const activeManager =
+    manager?.trim() ||
+    (pickedManager && (knownDefault || pickedManager !== BUILTIN_MANAGER) ? pickedManager : knownDefault);
   const [list, setList] = useState<LauncherView[] | null>(null);
   const [sync, setSync] = useState<LauncherSync[]>([]);
+  const [runtimeSources, setRuntimeSources] = useState<RuntimeConnection[]>([]);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [query, setQuery] = useState("");
+  // Managed execution channels (silently absent on hubs before /execution/channels) and per-computer health.
+  const [channelView, setChannelView] = useState<ChannelCatalogView | null>(null);
+  const [channelsMissing, setChannelsMissing] = useState(false);
+  const [channelHealth, setChannelHealth] = useState<LauncherHealthRecord[]>([]);
+  const [editingChannel, setEditingChannel] = useState<ChannelConfig | "new" | null>(null);
+  const [channelBusy, setChannelBusy] = useState(false);
+  const [channelRound, setChannelRound] = useState(0);
+  const channelViewRef = useRef<ChannelCatalogView | null>(null);
+  channelViewRef.current = channelView;
+  const mountedRef = useRef(true);
+  const channelBusyRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      channelBusyRef.current = false;
+    };
+  }, []);
+  const hasLiveExtensionChannels = Boolean(
+    onOpenIntegration &&
+      channelView?.channels.some(
+        (c) =>
+          c.extension_source?.mode === "live" &&
+          Boolean(c.extension_source.extension_id?.trim()) &&
+          c.extension_source.degraded_reason !== "extension_disabled" &&
+          c.extension_source.degraded_reason !== "extension_removed",
+      ),
+  );
+  const installedExtensions = useInstalledExtensionsForManager(activeManager, hasLiveExtensionChannels, channelRound);
+
   // an import link this page was opened with (#5420, lib/import-link.ts): Add opens on it. Read without taking it
   // (StrictMode runs this twice), then forgotten there once mounted; closing the wizard forgets it here too.
   const [link, setLink] = useState(importLinkHeld);
@@ -129,14 +204,15 @@ export function Models() {
   // what a stored provider opens with when a paste goes on with it
   const [editDraft, setEditDraft] = useState<EditDraft | null>(null);
   // One opened while the page is up (pasted over it) opens Add in place of a provider's details, but never over a
-  // dialog with something typed in it (the wizard, the copy dialog, the alias import): it waits, held, until that closes.
-  const busy = editing !== null || copying !== null || importing;
+  // dialog with something typed in it (the wizard, the copy dialog, the alias import, or the channel editor): it waits, held, until that closes.
+  const busy = editing !== null || editingChannel !== null || copying !== null || importing;
   const wizardOpened = useOpened(editing !== null);
   const busyNow = useRef(busy);
   busyNow.current = busy;
   const takeLink = (l: string) => {
     dropImportLink();
     setOpen(null);
+    setEditingChannel(null);
     setRegister(null);
     setImportAlias(null);
     setEditDraft(null);
@@ -153,16 +229,165 @@ export function Models() {
   }, [busy]);
 
   // the list read again; rejects when it couldn't be
-  const refresh = () => loadLaunchers<LauncherView>(undefined, true).then((r) => (setList(r.launchers), setSync(r.sync ?? []), r.launchers));
+  const refresh = () => loadLaunchers<LauncherView>(undefined, true, true).then((r) => {
+    setList(r.launchers);
+    setSync(r.sync ?? []);
+    setRuntimeSources(r.runtime_sources ?? []);
+    return r.launchers;
+  });
+  const reloadChannels = () => setChannelRound((n) => n + 1);
   const load = () => {
     setLoading(true);
     setError("");
+    reloadChannels();
     return refresh()
-      .catch((e) => setError(errorText(e)))
+      .catch((e) => { setRuntimeSources([]); setError(errorText(e)); })
       .finally(() => setLoading(false));
   };
   useEffect(() => void load(), []);
+
+  useEffect(() => {
+    let live = true;
+    executionChannels()
+      .then((v) => {
+        if (!live) return;
+        const next: ChannelCatalogView = { revision: v.revision ?? 0, channels: v.channels ?? [], rollbacks: v.rollbacks ?? [] };
+        setChannelView(next);
+        setChannelsMissing(false);
+        setEditingChannel((prev) => {
+          if (!prev || prev === "new") return prev;
+          return next.channels.find((c) => c.name === prev.name) ?? null;
+        });
+      })
+      .catch((e) => {
+        if (!live) return;
+        if (e instanceof ApiError && e.status === 404) {
+          setChannelsMissing(true);
+          setChannelView(null);
+        }
+      });
+    return () => {
+      live = false;
+    };
+  }, [channelRound]);
+
+  useEffect(() => {
+    let live = true;
+    executionHealth()
+      .then((r) => live && setChannelHealth(r.records ?? []))
+      .catch(() => live && setChannelHealth([]));
+    return () => {
+      live = false;
+    };
+  }, [channelRound]);
+
+  // openExecutionChannel / editInChannels land directly on the unified channel editor here.
+  useEffect(() => subscribeExecutionChannelOpener((channelName) => {
+    document.getElementById("settings-execution-channels")?.scrollIntoView?.({ block: "start" });
+    const c = channelViewRef.current?.channels.find((x) => x.name === channelName);
+    if (c) {
+      setOpen(null);
+      setEditingChannel(c);
+    } else {
+      holdExecutionChannelOpen(channelName);
+    }
+  }), []);
+  useEffect(() => {
+    if (!channelView) return;
+    const w = takeWaitingExecutionChannel();
+    if (!w) return;
+    const c = channelView.channels.find((x) => x.name === w);
+    if (c) {
+      setOpen(null);
+      setEditingChannel(c);
+    }
+  }, [channelView]);
+
+  // If a `?launcher=<alias>` deep link targets a channel alias (or channel name), jump straight into its ChannelEditor.
+  useEffect(() => {
+    if (!open || !channelView) return;
+    const byChannelName = channelView.channels.find((c) => c.name === open);
+    const aliasLauncher = list?.find((l) => managedProvider(l.source) && l.name === open && l.channel);
+    const target = byChannelName ?? (aliasLauncher?.channel ? channelView.channels.find((c) => c.name === aliasLauncher.channel) : undefined);
+    if (!target) return;
+    setOpen(null);
+    setEditingChannel(target);
+  }, [open, list, channelView]);
+
+  const channelMutationFailed = (e: unknown) => {
+    if (!mountedRef.current) return;
+    if (isRevisionConflict(e)) {
+      toast(t("execution.conflict"), "error");
+      void load();
+    } else toast(errorText(e), "error");
+  };
+  const runChannelMutation = async (fn: () => Promise<void>) => {
+    if (channelBusyRef.current) return;
+    channelBusyRef.current = true;
+    setChannelBusy(true);
+    try {
+      await fn();
+    } catch (e) {
+      channelMutationFailed(e);
+    } finally {
+      if (mountedRef.current) {
+        channelBusyRef.current = false;
+        setChannelBusy(false);
+      }
+    }
+  };
+  const removeChannel = (channelName: string) => runChannelMutation(async () => {
+    await deleteExecutionChannel(channelName, channelViewRef.current?.revision);
+    if (!mountedRef.current) return;
+    toast(t("execution.channel_deleted", { channel: channelName }), "ok");
+    setEditingChannel((prev) => (prev && prev !== "new" && prev.name === channelName ? null : prev));
+    void load();
+  });
+  const refreshChannelModels = (channelName: string) => runChannelMutation(async () => {
+    const res = await refreshExecutionChannelModels(channelName, channelViewRef.current?.revision);
+    if (!mountedRef.current) return;
+    const r = res?.discovery;
+    if (r && discoveryOutcome(r) === "over") {
+      toast(t("execution.models_refreshed_over_limit", { kept: r.kept, listed: r.listed, left: r.over_limit ?? 0, limit: r.limit }), "info");
+    } else if (r?.filtered) {
+      toast(t("execution.models_refreshed_filtered", { kept: r.kept, skipped: r.filtered }), "ok");
+    } else toast(t("execution.models_refreshed"), "ok");
+    void load();
+  });
+  const syncChannelExtension = (channelName: string) => runChannelMutation(async () => {
+    const res = await syncExecutionChannelExtension(channelName, channelViewRef.current?.revision);
+    if (!mountedRef.current) return;
+    toast(
+      res.health_state === "cached_degraded" ? t("execution.ext_sync_still_degraded") : t("execution.ext_synced"),
+      res.health_state === "cached_degraded" ? "error" : "ok",
+    );
+    void load();
+  });
+  const detachChannelExtension = (channelName: string) => runChannelMutation(async () => {
+    await detachExecutionChannelExtension(channelName, channelViewRef.current?.revision);
+    if (!mountedRef.current) return;
+    toast(t("execution.ext_detached", { channel: channelName }), "ok");
+    void load();
+  });
+  const rollbackChannels = (revision?: number) => runChannelMutation(async () => {
+    await rollbackExecutionChannels(revision);
+    if (!mountedRef.current) return;
+    toast(t("execution.rolled_back"), "ok");
+    void load();
+  });
+
   const found = useMemo(() => foundAliases(list ?? [], machines), [list, machines]);
+  const existingChannelNames = useMemo(() => {
+    const names = new Set<string>();
+    for (const c of channelView?.channels ?? []) names.add(c.name);
+    for (const l of list ?? []) {
+      if (managedProvider(l.source)) names.add(l.name);
+    }
+    return names;
+  }, [channelView, list]);
+  const channelSaveTarget = !channelsMissing && channelView
+    ? { revision: channelView.revision, existingNames: existingChannelNames }
+    : null;
   const closeWizard = () => (setEditing(null), setEditDraft(null), setLink(null), setRegister(null), dropLinkParams());
   // The wizard swaps to a stored provider the paste matched; one added since this list loaded is in a fresh one.
   const editWith = async (name: string, draft: EditDraft) => {
@@ -184,18 +409,64 @@ export function Models() {
   };
 
   const name = (id: string) => sync.find((s) => s.machine === id)?.name || machines.find((m) => m.id === id)?.name || id;
+  const loadedChannelNames = useMemo(() => new Set((channelView?.channels ?? []).map((c) => c.name)), [channelView]);
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!list || !q) return list ?? [];
     return list.filter((l) => [l.name, l.display_name, providerTitle(l), isTraeCli(l.name) ? "traecli" : undefined, l.model, l.small_model, l.base_url,
       ...(l.machines ?? []).map(name)].some((v) => v?.toLowerCase().includes(q)));
   }, [list, query, machines, sync]);
-  const managed = shown.filter((l) => managedProvider(l.source));
+  const shownChannels = useMemo(() => {
+    const channels = channelView?.channels ?? [];
+    const q = query.trim().toLowerCase();
+    if (!q) return channels;
+    return channels.filter((c) => [
+      c.name,
+      c.display_name,
+      c.base_url,
+      host(c.base_url),
+      c.extension_source?.extension_id,
+      ...c.endpoints.map((ep) => protocolLabel(ep.protocol)),
+      ...(c.models ?? []).map((m) => m.canonical),
+      ...(c.scope_machines ?? []).map(name),
+    ].some((v) => v?.toLowerCase().includes(q)));
+  }, [channelView, query, machines, sync]);
+  // Hide channel-derived read-only aliases when their owning channel is loaded and rendered as a unified row.
+  const managed = shown.filter((l) => managedProvider(l.source) && !(l.channel && loadedChannelNames.has(l.channel)));
   const builtin = builtinRows(shown);
   const rc = rcGroups(shown);
-  // a wrapper script on PATH or a runtime's launcher (agy, omp): a computer's, but not from an rc file
-  const onPath = shown.filter((l) => !managedProvider(l.source) && l.source !== "builtin" && l.source !== "zshrc" && !l.hidden);
+  const shownRuntimeSources = matchingRuntimeConnections(runtimeSources, query);
+  // Suppress a legacy runtime entry only when every machine is covered by the live rows in this view.
+  // Antigravity account rows keep their existing account controls.
+  const coveredRuntime = (l: LauncherView) => !isAgyAccount(l.name) && Boolean(l.machines?.length)
+    && l.machines?.every((id) => shownRuntimeSources.some((r) =>
+      r.machine_id === id && r.runtime === l.source && r.name === l.name && (!r.agent || !l.agent || r.agent === l.agent)));
+  const onPath = shown.filter((l) => !managedProvider(l.source) && l.source !== "builtin" && l.source !== "zshrc" && !l.hidden && !coveredRuntime(l));
   const hidden = shown.filter((l) => !managedProvider(l.source) && l.hidden);
+
+  const visibleHealth = useMemo(
+    () => filterVisibleChannelHealth(channelHealth, machines, machinesLoaded, catalog),
+    [channelHealth, machines, machinesLoaded, catalog],
+  );
+  const healthByChannel = (ch: string) => visibleHealth.filter((r) => (r.channel || r.launcher) === ch);
+  const nativeChannels = useMemo(
+    () =>
+      [...new Map(
+        visibleHealth
+          .filter((r) => r.channel_kind === "native" && r.channel)
+          .map((r) => [r.channel!, r.channel!]),
+      ).keys()].sort(),
+    [visibleHealth],
+  );
+  const extensionJumpFor = (c: ChannelConfig) => {
+    const ext = c.extension_source;
+    const isLiveExt = ext?.mode === "live";
+    const extJumpBlocked = ext?.degraded_reason === "extension_disabled" || ext?.degraded_reason === "extension_removed";
+    if (!isLiveExt || extJumpBlocked || !onOpenIntegration) return null;
+    return resolveExtensionDetailJump(activeManager, ext.extension_id, installedExtensions?.extensions, {
+      catalogManagerId: installedExtensions?.managerId,
+    });
+  };
   // the machines that did not answer this time, named on the entries they gave before
   const staleMark = (ids?: string[]) =>
     ids?.length ? <Pill tone="orange">{t("settings.stale", { machines: formatList(ids.map(name), { type: "conjunction", style: "narrow" }) })}</Pill> : null;
@@ -217,10 +488,8 @@ export function Models() {
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
           <span className={cx("truncate text-[13px] font-medium text-ink", !l.display_name && providerTitle(l) === l.name && "font-mono")}>{providerTitle(l)}</span>
-          {managedProvider(l.source) && <Pill tone="accent">Persona</Pill>}
           {l.local && <Pill>{t("settings-providerlocal.title")}</Pill>}
           {l.channel && <ChannelAliasPill channel={l.channel} />}
-          {managedProvider(l.source) && l.pi && <span title={t("settings.pi_too_title")}><Pill>{t("settings.pi_too")}</Pill></span>}
           {l.source === "agy" && <Pill>Antigravity Runtime</Pill>}
           {l.kind === "api" && <Pill>{t("settings.direct_api")}</Pill>}
           {staleMark(l.stale)}
@@ -241,7 +510,7 @@ export function Models() {
   return (
     <>
       <div className="mb-8">
-        <h2 className="mb-1 px-1 text-[15px] font-semibold text-ink">{t("settings-nav.tab_providers")}</h2>
+        <h2 className="mb-1 px-1 text-body font-semibold text-ink">{t("settings-nav.tab_providers")}</h2>
         <div className="mb-4 flex items-center gap-2">
         <label className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-control bg-surface px-3 shadow-btn focus-within:shadow-[inset_0_0_0_1px_var(--accent)]">
           <Icon name="search" size={13} stroke={2} className="text-ink-3" />
@@ -264,12 +533,47 @@ export function Models() {
         <p role="alert" className="min-w-0 flex-1 text-[13px] break-words text-red">{t("settings.launchers_failed", { error })}</p>
         <Button icon="retry" onClick={() => void load()} busy={loading}>{t("settings.retry")}</Button>
       </div>}
-      {list && query && shown.length === 0 && <p className="py-10 text-center text-[13px] text-ink-3">{t("settings.no_matching_providers", { query })}</p>}
-      {list && (!query || managed.length > 0) && (
-        <Group title={t("settings.managed_title")} footer={managed.length ? t("settings.managed_footer") : undefined}>
-          {managed.length ? <ManagedRows list={managed} row={row} /> : <p className="px-4 py-3 text-[12.5px] text-ink-3">{t("settings.managed_empty")}</p>}
+      {list && query && shown.length === 0 && shownChannels.length === 0 && shownRuntimeSources.length === 0 && <p className="py-10 text-center text-[13px] text-ink-3">{t("settings.no_matching_providers", { query })}</p>}
+      {list && (!query || managed.length > 0 || shownChannels.length > 0) && (
+        <Group title={t("settings.managed_title")} id="settings-execution-channels" anchor="execution-channels">
+          {managed.length > 0 || shownChannels.length > 0 ? (
+            <>
+              {shownChannels.map((c) => (
+                <ManagedChannelRow
+                  key={`channel/${c.name}`}
+                  channel={c}
+                  health={healthByChannel(c.name)}
+                  machineName={name}
+                  extensionJump={extensionJumpFor(c)}
+                  onOpenIntegration={onOpenIntegration}
+                  busy={channelBusy}
+                  onEdit={() => setEditingChannel(c)}
+                  onSyncExtension={() => void syncChannelExtension(c.name)}
+                  onDetachExtension={() => void detachChannelExtension(c.name)}
+                />
+              ))}
+              {managed.length > 0 && <ManagedRows list={managed} row={row} />}
+            </>
+          ) : (
+            <p className="px-4 py-3 text-[12.5px] text-ink-3">{t("settings.managed_empty")}</p>
+          )}
         </Group>
       )}
+      {!query && channelView && channelView.rollbacks.length > 0 && (
+        <ChannelHistoryDisclosure
+          rollbacks={channelView.rollbacks}
+          busy={channelBusy}
+          onRollback={(rev) => void rollbackChannels(rev)}
+        />
+      )}
+      {!query && (
+        <NativeChannelsHealthGroup
+          nativeChannels={nativeChannels}
+          healthByChannel={healthByChannel}
+          machineName={name}
+        />
+      )}
+      <RuntimeConnections sources={shownRuntimeSources} />
       {builtin.length > 0 && (
         <Group title={t("settings.builtin_title")} footer={t("settings.builtin_footer")}>
           {builtin.map((b) => (
@@ -344,7 +648,24 @@ export function Models() {
         }}
       />
       {wizardOpened && <ProviderWizard open={editing !== null} existing={editing} draft={editDraft} link={link} found={found} register={register} onClose={closeWizard} onSaved={() => void load()}
+        channelTarget={channelSaveTarget}
         onImportAlias={(a) => (closeWizard(), setImportAlias(a), setImporting(true))} onEditWith={(name, draft) => void editWith(name, draft)} />}
+      {editingChannel && channelView && (
+        <ChannelEditor
+          channel={editingChannel === "new" ? null : editingChannel}
+          revision={channelView.revision}
+          onClose={() => (setEditingChannel(null), dropLinkParams())}
+          onSaved={() => (setEditingChannel(null), dropLinkParams(), void load())}
+          onConflict={() => void load()}
+          onDelete={(n) => void removeChannel(n)}
+          onRefreshModels={(n) => void refreshChannelModels(n)}
+          onSyncExtension={(n) => void syncChannelExtension(n)}
+          onDetachExtension={(n) => void detachChannelExtension(n)}
+          extensionJump={editingChannel === "new" ? null : extensionJumpFor(editingChannel)}
+          onOpenIntegration={onOpenIntegration}
+          actionsBusy={channelBusy}
+        />
+      )}
       <ProviderImport open={importing} machine={importAlias?.machine} alias={importAlias?.name} onClose={() => setImporting(false)} onImported={() => void load()} />
       <ProviderLinkCopy provider={copying} onClose={() => (setCopying(null), dropLinkParams())} />
       </div>
@@ -841,6 +1162,16 @@ export function LauncherDetailDialog({ name, machine = null, onClose, onChanged,
               {l.kind === "api" && <KVRow k={t("settings.protocol")} v={l.api === "chat" ? t("settings-providerwizard.protocol_chat") : l.api === "responses" ? "Responses" : "Messages"} />}
               {l.base_url && <KVRow k="Base URL" v={l.base_url} mono />}
               {l.remote_base_url && <KVRow k={t("settings.remote_base_url")} v={l.remote_base_url} mono />}
+              {(l.kind !== "api" || !l.api || l.api === "messages") && (l.hub_relay === "all" || l.hub_relay === "selected") && (
+                <KVRow
+                  k={t("settings.hub_relay")}
+                  v={
+                    l.hub_relay === "selected" && l.hub_relay_machines?.length
+                      ? formatList(l.hub_relay_machines.map(mname), { type: "conjunction", style: "narrow" })
+                      : t("settings.hub_relay_all")
+                  }
+                />
+              )}
               {l.machine_base_urls && Object.keys(l.machine_base_urls).length > 0 && (
                 <KVRow
                   k={t("settings.machine_base_urls")}
@@ -864,8 +1195,8 @@ export function LauncherDetailDialog({ name, machine = null, onClose, onChanged,
               {l.kind !== "api" && (!l.agent || l.agent === "claude") && l.custom_model && <KVRow k={t("settings.custom_model")} v={l.custom_model} mono />}
               {l.kind !== "api" && (!l.agent || l.agent === "claude") && l.custom_model_name && <KVRow k={t("settings.custom_model_name")} v={l.custom_model_name} />}
               <KVRow k="API Key" v={l.key_reference ? referenceState(l.key_reference) : l.has_key ? t("settings.key_set_hidden") : t("settings.not_set")} />
-              {l.share && <KVRow k={t("settings.devices")} v={scopeSummary(l, mname)} />}
-              {l.share && l.key_machines?.length ? <KVRow k={t("settings.machine_keys")} v={formatList(l.key_machines.map(mname), { type: "conjunction", style: "narrow" })} /> : null}
+              {hasCustomDeviceScope(l) && <KVRow k={t("settings.devices")} v={scopeSummary(l, mname)} />}
+              {hasCustomDeviceScope(l) && l.key_machines?.length ? <KVRow k={t("settings.machine_keys")} v={formatList(l.key_machines.map(mname), { type: "conjunction", style: "narrow" })} /> : null}
               {l.api !== "responses" && l.api !== "chat" && (!l.agent || l.agent === "claude") && <KVRow k={t("settings.auth")} v={l.auth === "bearer" ? "Bearer" : "x-api-key"} />}
               {l.kind !== "api" && l.args?.length ? <KVRow k={t("settings.extra_args")} v={l.args.join(" ")} mono /> : null}
               {l.models?.length ? <KVRow k={t("settings.model_list")} v={formatList(l.models.map((m) => m.id), { type: "conjunction", style: "narrow" })} mono sub={t("settings.model_count", { count: l.models.length })} /> : null}

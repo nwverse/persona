@@ -18,25 +18,25 @@ import (
 	"github.com/nwverse/persona/server/internal/update"
 )
 
-func syncLocalNode(ctx context.Context, root string, services serviceFinder, want *update.Manifest) error {
+func syncLocalNode(ctx context.Context, root string, services serviceFinder, want update.Build) error {
 	_, err := syncLocalNodeMode(ctx, root, services, want, false)
 	return err
 }
 
-func retryLocalNode(ctx context.Context, root string, services serviceFinder, want *update.Manifest) (residentHandover, error) {
+func retryLocalNode(ctx context.Context, root string, services serviceFinder, want update.Build) (residentHandover, error) {
 	return syncLocalNodeMode(ctx, root, services, want, true)
 }
 
-func syncLocalNodeMode(ctx context.Context, root string, services serviceFinder, want *update.Manifest, repeat bool) (residentHandover, error) {
-	if want.Version == "" || want.Build <= 0 {
+func syncLocalNodeMode(ctx context.Context, root string, services serviceFinder, want update.Build, repeat bool) (residentHandover, error) {
+	if want.Version == "" || want.Number <= 0 {
 		return residentHandover{}, nil
 	}
-	binDir := resolvedPath(filepath.Join(root, "bin"))
+	binDir, seenPIDs := resolvedPath(filepath.Join(root, "bin")), map[int]bool{}
 	var got residentHandover
 	var first error
 	for _, scope := range services.Scopes() {
 		units := scope.Units()
-		for _, name := range []string{"personad-node.service", "persona-node.service", compat.HubService + "-node.service"} {
+		for _, name := range []string{"persona-node.service", "personad-node.service", compat.HubService + "-node.service"} {
 			unit, ok := units[name]
 			if !ok {
 				continue
@@ -50,9 +50,10 @@ func syncLocalNodeMode(ctx context.Context, root string, services serviceFinder,
 				continue
 			}
 			pid := activeMainPID(ctx, scope.User(), name)
-			if pid <= 1 {
+			if pid <= 1 || seenPIDs[pid] {
 				continue
 			}
+			seenPIDs[pid] = true
 			proc, err := os.FindProcess(pid)
 			if err != nil {
 				continue
@@ -79,8 +80,7 @@ func activeMainPID(ctx context.Context, user bool, name string) int {
 	if err != nil {
 		return 0
 	}
-	pid := 0
-	active := false
+	pid, active := 0, false
 	for _, line := range strings.Split(string(out), "\n") {
 		key, value, _ := strings.Cut(line, "=")
 		switch key {
@@ -96,7 +96,7 @@ func activeMainPID(ctx context.Context, user bool, name string) int {
 	return pid
 }
 
-func reloadResidentPID(ctx context.Context, root, target, program string, pid int, proc *os.Process, want *update.Manifest, repeat bool) (residentHandover, error) {
+func reloadResidentPID(ctx context.Context, root, target, program string, pid int, proc *os.Process, want update.Build, repeat bool) (residentHandover, error) {
 	start := procinfo.StartMark(pid)
 	if start == "" {
 		return residentHandover{}, nil

@@ -1,4 +1,5 @@
 import { StrictMode, createElement, useLayoutEffect, useState, type ReactElement } from "react";
+import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 // The modules with a page of their own (the live screen, /screen/<machine>): never the whole list (it says why).
 import { standalonePage } from "./modules/standalone";
@@ -9,7 +10,7 @@ import { applyLook } from "./ui/look";
 import { logCaughtError } from "./lib/caught-error";
 import { bufferEarlyErrors, discardEarlyErrors } from "./lib/error-hook";
 import { recoverStartup } from "./lib/startup-recovery";
-import { reloadForStaleChunk } from "./lib/chunk-recovery";
+import { reloadIfStaleBuild } from "./lib/chunk-recovery";
 import { deferMainRestCatalog } from "./lib/first-screen-gate";
 import { startEarlyReads } from "./lib/early-reads";
 import { settleSidebarConversationTreeMigration } from "./lib/sidebar-conversation-tree";
@@ -66,13 +67,10 @@ try {
   boot.__personaBootProgress?.("routes");
   startPWA();
 
-  // Handle Vite chunk preload errors after startup finishes (loop-guarded in chunk-recovery.ts).
+  // Handle Vite chunk preload errors after startup finishes: reload only once the server confirms the build is gone.
   window.addEventListener("vite:preloadError", (event) => {
     if (!boot.__personaAppMounted) return;
-    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-    if (new URLSearchParams(window.location.search).getAll("no_boot_reload").includes("1")) return;
-    const payload = (event as Event & { payload?: unknown }).payload ?? event;
-    if (reloadForStaleChunk(payload)) event.preventDefault();
+    reloadIfStaleBuild((event as Event & { payload?: unknown }).payload ?? event);
   });
 
   await import("./lib/back-close").then((m) => m.settleOverlayEntry()).catch(() => {});
@@ -128,6 +126,6 @@ try {
   }
 } catch (error) {
   // unmount synchronously cancels a pending shell commit before recovery takes over the DOM.
-  root?.unmount();
+  flushSync(() => root?.unmount());
   recoverStartup(mount, error);
 }

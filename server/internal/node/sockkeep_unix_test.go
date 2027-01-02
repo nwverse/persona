@@ -16,10 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
+	"golang.org/x/sys/unix"
 )
 
 func takeSocket(t *testing.T, owner *socketOwner, path string) *socketBinding {
@@ -27,7 +26,7 @@ func takeSocket(t *testing.T, owner *socketOwner, path string) *socketBinding {
 	if err := owner.check(t.Context(), path, path == nodeclient.SocketPath(), 0); err != nil {
 		t.Fatal(err)
 	}
-	return owner.binding(path)
+	return owner.Binding(path)
 }
 
 func openTestResident(t *testing.T) *ResidentTransport {
@@ -40,48 +39,6 @@ func openTestResident(t *testing.T) *ResidentTransport {
 	return tr
 }
 
-func sendLine(t *testing.T, path, line string) net.Conn {
-	t.Helper()
-	c, err := net.DialTimeout("unix", path, time.Second)
-	if err != nil {
-		t.Fatalf("dial %s: %v (refused while no owner accepts)", path, err)
-	}
-	if _, err := c.Write([]byte(line + "\n")); err != nil {
-		t.Fatal(err)
-	}
-	return c
-}
-
-func acceptLine(t *testing.T, ln net.Listener) string {
-	t.Helper()
-	type res struct {
-		line string
-		err  error
-	}
-	got := make(chan res, 1)
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			got <- res{err: err}
-			return
-		}
-		defer c.Close()
-		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
-		l, err := bufio.NewReader(c).ReadString('\n')
-		got <- res{l, err}
-	}()
-	select {
-	case r := <-got:
-		if r.err != nil {
-			t.Fatalf("accept: %v", r.err)
-		}
-		return r.line
-	case <-time.After(5 * time.Second):
-		t.Fatal("nothing accepted")
-		return ""
-	}
-}
-
 func waitAccepting(t *testing.T, binding *socketBinding) {
 	t.Helper()
 	waitFor(t, "the owner accepting", func() bool {
@@ -91,16 +48,6 @@ func waitAccepting(t *testing.T, binding *socketBinding) {
 		}
 		return true
 	})
-}
-
-// dupForExec duplicates f's descriptor as exec would hand it on (the old os.File must not own the new number).
-func dupForExec(t *testing.T, f *os.File) int {
-	t.Helper()
-	fd, err := unix.FcntlInt(f.Fd(), unix.F_DUPFD_CLOEXEC, 3)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return fd
 }
 
 // An image that cannot take the sockets (socket_handover not reported) is handed none: its ticket is the old one.
@@ -149,7 +96,7 @@ func TestHandoverWithoutOrWithABadSocketTicketStillStarts(t *testing.T) {
 			}
 			defer files.Close()
 			defer transport.Close()
-			transport.sockets.binding(transport.config.AttachPath).Close()
+			transport.sockets.Binding(transport.config.AttachPath).Close()
 			t.Setenv(residentHandoverEnv, fmt.Sprintf("%d:%d:%d", os.Getpid(), dupForExec(t, files.listener), dupForExec(t, files.lock)))
 			if sockets != "" {
 				t.Setenv(residentSocketsEnv, sockets)
@@ -159,7 +106,7 @@ func TestHandoverWithoutOrWithABadSocketTicketStillStarts(t *testing.T) {
 				t.Fatalf("start refused: %v", err)
 			}
 			defer next.Close()
-			if next.sockets.binding(next.config.HookPath) != nil || next.sockets.binding(next.config.RuntimePath) != nil {
+			if next.sockets.Binding(next.config.HookPath) != nil || next.sockets.Binding(next.config.RuntimePath) != nil {
 				t.Fatal("a socket was adopted from a bad ticket")
 			}
 			if os.Getenv(residentSocketsEnv) != "" {
@@ -243,7 +190,7 @@ func TestReceiverRejectsOnlyTheChangedSocketBinding(t *testing.T) {
 	}
 	tr.Close()
 	next := openTestResident(t)
-	if next.sockets.binding(hook.path) != nil || next.sockets.binding(runtime.path) == nil {
+	if next.sockets.Binding(hook.path) != nil || next.sockets.Binding(runtime.path) == nil {
 		t.Fatal("the receiver did not isolate the changed slot")
 	}
 	if !os.SameFile(current, socketFile(t, hook.path)) {

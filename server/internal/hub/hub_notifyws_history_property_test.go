@@ -2,27 +2,23 @@ package hub
 
 import (
 	"context"
-	"crypto/tls"
-	"encoding/json"
 	"fmt"
 	"math/rand/v2"
-	"net"
-	"net/http"
 	"strconv"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/push"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/relayproto"
 )
 
-// HUB-NOTIFYWS-OFFLINE-RING (#10873) and HUB-NOTIFYWS-RECEIPT (#21545).
-// Admission by any sibling prevents retention. Provider and socket outcomes
-// can finish in either order and produce at most one failure receipt.
+// HUB-NOTIFYWS-OFFLINE-RING (#10873). Admission by any sibling prevents
+// retention. The failure receipt (#21545) is TestDeliveryReceiptHistory's in hub/push.
 func TestHubNotifyWSHistoryAdmission(t *testing.T) {
 	rng := rand.New(rand.NewPCG(10873, 21545))
 	h := ringHub(t)
@@ -40,13 +36,13 @@ func TestHubNotifyWSHistoryAdmission(t *testing.T) {
 				}
 			}
 		}
-		payload := notifyPayload(notifyRequest{Title: strconv.Itoa(step), Level: levelActive}, "", "")
-		reach := h.notifyWSFrom("", kindAlert, func(i18n.Lang) map[string]any { return payload }, nil, quietNone)
+		payload := pushburst.NotifyPayload(extwire.NotifyRequest{Title: strconv.Itoa(step), Level: extwire.LevelActive}, "", "")
+		reach := h.notifyWSFrom("", push.KindAlert, func(i18n.Lang) map[string]any { return payload }, nil, push.QuietNone)
 		kept := 0
 		if !live {
 			kept = 1
 		}
-		if reach.reachable != len(sockets) || reach.selected != len(sockets) || reach.kept != kept || reach.liveDelivered != live {
+		if reach.Reachable != len(sockets) || reach.Selected != len(sockets) || reach.Kept != kept || reach.Delivered != live {
 			t.Fatalf("step %d: %+v", step, reach)
 		}
 		for _, c := range sockets {
@@ -57,25 +53,6 @@ func TestHubNotifyWSHistoryAdmission(t *testing.T) {
 			t.Fatal(got, kept)
 		}
 		ringDisconnect(h, c)
-		failures := 0
-		tr := h.push.newDeliveryTracker(pushTrackMeta{pushID: "sample", notificationID: "notice", manager: "manager", waitLive: true, onZeroAccepted: func(string, assistantwire.PushDeliveryFailed) { failures++ }}, 2)
-		if step%2 == 0 {
-			tr.setLiveDelivered(live)
-		}
-		tr.record(pushRefused, nil)
-		accepted := rng.IntN(2) == 0
-		if accepted {
-			tr.record(pushAccepted, nil)
-		} else {
-			tr.record(pushRefused, nil)
-		}
-		if step%2 != 0 {
-			tr.setLiveDelivered(live)
-		}
-		h.push.sends.Wait()
-		if (failures == 1) != (!accepted && !live) || failures > 1 {
-			t.Fatal(step, failures, live, accepted)
-		}
 	}
 }
 
@@ -115,7 +92,7 @@ func TestHubNotifyWSHistoryCursorGap(t *testing.T) {
 func TestHubNotifyWSHistoryGrading(t *testing.T) {
 	h, _ := gradingHub(t)
 	h.clients = make(map[*client]struct{})
-	if err := h.push.setPushGrading(t.Context(), true); err != nil {
+	if err := h.push.SetGrading(t.Context(), true); err != nil {
 		t.Fatal(err)
 	}
 	attempts := gradingAttempts(h)
@@ -127,43 +104,9 @@ func TestHubNotifyWSHistoryGrading(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if *attempts != 0 || len(c.out) != 0 || len(h.push.heldPushesView("", 0)) != 8 {
+	if *attempts != 0 || len(c.out) != 0 || len(heldPushes(t, h)) != 8 {
 		t.Fatal(*attempts, len(c.out))
 	}
-	for _, v := range []any{nil, 1, "", map[string]any{"alert": 1}} {
-		raw, _ := json.Marshal(notifyMessage("notice", map[string]any{"aps": v}))
-		if len(raw) == 0 {
-			t.Fatal("malformed alert lost its envelope")
-		}
-	}
-}
-
-// HUB-NOTIFYWS-PUSH-REUSE (#4820). Vary idle gaps above the default HTTP idle
-// timeout on the real transport under a virtual clock.
-func TestHubNotifyWSHistoryProviderReuse(t *testing.T) {
-	cert, roots := testCert(t)
-	synctest.Test(t, func(t *testing.T) {
-		l := newPipeListener()
-		var opened atomic.Int32
-		srv := &http.Server{Handler: http.HandlerFunc(okRelay), TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}}, ConnState: func(_ net.Conn, s http.ConnState) {
-			if s == http.StateNew {
-				opened.Add(1)
-			}
-		}}
-		go srv.ServeTLS(l, "", "")
-		p := newPusher(t.TempDir(), nil, t.Logf)
-		tr := redirect(p.relay, l.dial, roots)
-		defer srv.Close()
-		defer tr.CloseIdleConnections()
-		r := rand.New(rand.NewPCG(4820, 1))
-		for range 6 {
-			synctest.Sleep(time.Duration(91+r.IntN(900)) * time.Second)
-			_, status, err := p.postRelayOnce(Device{RelayURL: "https://relay.example.com", RelayGrant: "fixture"}, relayproto.PushRequest{Type: "alert", Sealed: "x"})
-			if status != 200 || err != nil || opened.Load() != 1 {
-				t.Fatal(status, err, opened.Load())
-			}
-		}
-	})
 }
 
 // HUB-NOTIFYWS-PUSH-START (#7655). Restart after the provider accepted a
@@ -184,26 +127,4 @@ func TestHubNotifyWSHistoryStartAfterRestart(t *testing.T) {
 			synctest.Sleep(3 * time.Minute)
 		}
 	})
-}
-
-// HUB-NOTIFYWS-REGISTRATION-FENCE (#9613). Re-pair the same installation,
-// then sign out stale credentials in different orders.
-func TestHubNotifyWSHistoryRegistrationFence(t *testing.T) {
-	h, _ := newPushRevokeTestHub(t)
-	for i := range 8 {
-		old, next := fmt.Sprint("credential-", i), fmt.Sprint("credential-", i+1)
-		d := Device{DeviceID: "phone", APNSToken: "fixture", Credential: old, CredentialID: old, Kind: "phone"}
-		if err := h.push.register(d); err != nil {
-			t.Fatal(err)
-		}
-		d.Credential, d.CredentialID = next, next
-		if err := h.push.register(d); err != nil {
-			t.Fatal(err)
-		}
-		h.push.signedOut(old)
-		got, ok := h.push.device("phone")
-		if !ok || got.CredentialID != next {
-			t.Fatalf("retiring %s removed %s", old, next)
-		}
-	}
 }

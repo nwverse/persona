@@ -15,7 +15,7 @@ func TestPrepareSpaceDir(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	md, err := PrepareSpaceDir(dir, SpacePrepare{Slug: "qa-plain", InitialSpaceMD: "# QA plain\n"})
+	md, err := PrepareSpaceDir(dir, "qa-plain", "# QA plain\n")
 	if err != nil || md != "# QA plain\n" {
 		t.Fatalf("first prepare: %q %v", md, err)
 	}
@@ -28,13 +28,13 @@ func TestPrepareSpaceDir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "SPACE.md"), []byte("# Mine\n\nAnswer briefly.\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if md, err := PrepareSpaceDir(dir, SpacePrepare{Slug: "qa-plain", InitialSpaceMD: "# QA plain\n"}); err != nil || md != "# Mine\n\nAnswer briefly.\n" {
+	if md, err := PrepareSpaceDir(dir, "qa-plain", "# QA plain\n"); err != nil || md != "# Mine\n\nAnswer briefly.\n" {
 		t.Errorf("the user's SPACE.md is kept: %q %v", md, err)
 	}
-	if _, err := PrepareSpaceDir(dir, SpacePrepare{Slug: "qa-other"}); err == nil {
+	if _, err := PrepareSpaceDir(dir, "qa-other", ""); err == nil {
 		t.Error("another track's slug: accepted")
 	}
-	if _, err := PrepareSpaceDir(filepath.Join(root, "assistant"), SpacePrepare{Slug: "assistant"}); err == nil {
+	if _, err := PrepareSpaceDir(filepath.Join(root, "assistant"), "assistant", ""); err == nil {
 		t.Error("the assistant's directory: accepted")
 	}
 	elsewhere := filepath.Join(t.TempDir(), "secret.md")
@@ -48,7 +48,7 @@ func TestPrepareSpaceDir(t *testing.T) {
 	if err := os.Symlink(elsewhere, filepath.Join(linked, "SPACE.md")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := PrepareSpaceDir(linked, SpacePrepare{Slug: "qa-linked"}); err == nil {
+	if _, err := PrepareSpaceDir(linked, "qa-linked", ""); err == nil {
 		t.Error("a SPACE.md that is a link: read")
 	}
 

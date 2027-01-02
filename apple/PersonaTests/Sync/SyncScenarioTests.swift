@@ -162,8 +162,10 @@ final class SyncRun {
         d.model.clock = clock
         if let cursor = cachedInitialThrough {
             // Load the seeded store before background prefetch can advance the on-disk copy.
-            #expect(d.model.chat(key).covered == cursor)
-            #expect(!d.model.chat(key).backlogBuilt)
+            let seeded = d.model.chat(key)
+            await seeded.waitForCachedHistoryLoad()
+            #expect(seeded.covered == cursor)
+            #expect(!seeded.backlogBuilt)
         }
         devices[name] = d
         d.answersSubscribe = { [hub] since in hub.backlogFrame(since: since) }
@@ -207,6 +209,7 @@ final class SyncRun {
         d.relaunch()
         d.model.clock = clock // before the outbox's sent messages start waiting on it
         d.model.restoreSaved() // as a paired app's launch does (AppModel.init), on a simulator paired or not
+        await d.model.waitForSnapshotRestore()
         d.connect()
         if d.name == first { AgentSync.shared.model = { [weak d] in d?.model ?? AppModel.shared } }
         d.model.subscribe(key, by: d.owner)

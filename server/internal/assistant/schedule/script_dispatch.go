@@ -60,7 +60,7 @@ func checkScriptTask(t *Task) error {
 	if t.Prompt != "" || t.PromptSelections || t.SessionID != "" || t.RunSessionID != "" ||
 		t.RunMachineID != "" || t.RunLauncher != "" || t.Launcher != "" || t.Model != "" ||
 		t.Effort != "" || t.Tier != "" || t.PermissionMode != "" || t.Facts || t.Report ||
-		t.PageID != "" || t.RunIf != nil || t.WakeOn != nil || t.StartGrant != nil ||
+		t.PageID != "" || t.RunIf != nil || t.WakeOn != nil ||
 		t.FreshEachRun || t.WorkoutID != "" || t.Delivery != nil || t.Inbox != InboxOff ||
 		t.TodoID != "" {
 		return errUnsupportedTaskMode
@@ -187,6 +187,10 @@ func (c *Component) AuthorizeScriptTask(ctx context.Context, callerMachine, call
 	if i := sc.IndexLocked(draft.ID); i >= 0 {
 		prev = sc.Tasks[i]
 		prevExists = true
+		if prev.hasModuleOwner() {
+			sc.Mu.Unlock()
+			return Task{}, ErrOwnedTask
+		}
 		if !prev.scriptMode() {
 			sc.Mu.Unlock()
 			return Task{}, errUnsupportedTaskMode
@@ -203,7 +207,7 @@ func (c *Component) AuthorizeScriptTask(ctx context.Context, callerMachine, call
 		return Task{}, errScriptApprovalRequired
 	}
 	cardID := "ix_" + randomHex(6)
-	waitFor := c.host.SettingCardWait()
+	waitFor := DefaultSettingCardWait
 	if waitFor <= 0 {
 		waitFor = defaultScriptCardWait
 	}
@@ -253,7 +257,7 @@ func (c *Component) AuthorizeScriptTask(ctx context.Context, callerMachine, call
 	tasks := slices.Clone(sc.Tasks)
 	i := sc.IndexLocked(draft.ID)
 	if prevExists {
-		if i < 0 || !sc.Tasks[i].scriptMode() {
+		if i < 0 || sc.Tasks[i].hasModuleOwner() || !sc.Tasks[i].scriptMode() {
 			sc.Mu.Unlock()
 			return Task{}, errTaskEditGone
 		}
@@ -393,13 +397,9 @@ func (c *Component) runScriptTaskOnce(t Task, due, now time.Time, manual, retrie
 
 	callCtx, cancel := context.WithTimeout(baseCtx, time.Duration(program.TimeoutSeconds)*time.Second+scriptCallGrace)
 	defer cancel()
-	call := c.host.Call
-	if c.host.NodeLayer() {
-		call = c.host.NodeCall
-	}
 	var result proto.ScheduledScriptResult
-	if err := call(callCtx, machine, proto.MethodScheduledScript, program, &result); err != nil {
-		outErr, unknown := classifyScriptCallError(baseCtx, callCtx, err, c.host.SendUnknown)
+	if err := c.host.NodeCall(callCtx, machine, proto.MethodScheduledScript, program, &result); err != nil {
+		outErr, unknown := classifyScriptCallError(baseCtx, callCtx, err, c.sendUnknown)
 		return c.settleScriptOutcome(cur, run, outErr, unknown, "")
 	}
 

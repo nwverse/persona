@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -17,7 +18,7 @@ import (
 // longer knows, a link that fell off the kept chain, one stop under several triggers at once, and the detail's shape.
 
 // oppStoppedHub is one open item whose processing conversation s1 started the Agent s-sub on box, the Agent settled.
-func oppStoppedHub(t *testing.T) (*inboxHub, *InboxItem) {
+func oppStoppedHub(t *testing.T) (*inboxHub, *record.InboxItem) {
 	t.Helper()
 	h, _, it := handledHub(t)
 	h.Service.inbox.handing.Lock()
@@ -29,10 +30,10 @@ func oppStoppedHub(t *testing.T) (*inboxHub, *InboxItem) {
 	return h, it
 }
 
-func oppStops(it *InboxItem) []InboxChainEntry {
-	var out []InboxChainEntry
+func oppStops(it *record.InboxItem) []record.InboxChainEntry {
+	var out []record.InboxChainEntry
 	for _, e := range it.Chain {
-		if e.Kind == ChainAgentStopped {
+		if e.Kind == record.ChainAgentStopped {
 			out = append(out, e)
 		}
 	}
@@ -54,7 +55,7 @@ func TestOppInboxAgentStopWhenTheNodeNoLongerListsTheSession(t *testing.T) {
 	state, agent := it.Handling.State, it.Agent.State
 	stops := len(oppStops(it))
 	h.Service.inbox.Release()
-	if state == HandlingAgent && agent != AgentFailed && stops == 0 {
+	if state == record.HandlingAgent && agent != AgentFailed && stops == 0 {
 		t.Fatalf("the item waits on a session the node no longer has: handling %q, agent %q, chain %+v", state, agent, it.Chain)
 	}
 }
@@ -67,8 +68,8 @@ func TestOppInboxAgentStopWhenTheLinkFellOffTheChain(t *testing.T) {
 	started := time.Now().Add(-5 * time.Hour)
 	h.Service.inbox.Hold()
 	it.Agent.StartedAt = &started
-	for range chainMax + 5 {
-		h.Service.inbox.ChainAdd(it, InboxChainEntry{Kind: ChainReceived, Count: 1, Text: "more"})
+	for range record.ChainMax + 5 {
+		h.Service.inbox.ChainAdd(it, record.InboxChainEntry{Kind: record.ChainReceived, Count: 1, Text: "more"})
 	}
 	h.Service.inbox.Release()
 	if it.LatestAgentLink() != nil {
@@ -78,7 +79,7 @@ func TestOppInboxAgentStopWhenTheLinkFellOffTheChain(t *testing.T) {
 	h.Service.inbox.Hold()
 	state, agent := it.Handling.State, it.Agent.State
 	h.Service.inbox.Release()
-	if state == HandlingAgent && agent != AgentFailed {
+	if state == record.HandlingAgent && agent != AgentFailed {
 		t.Fatalf("an item whose link fell off the chain waits forever: handling %q, agent %q", state, agent)
 	}
 }
@@ -172,8 +173,8 @@ func TestOppInboxAgentStopMarkerEvictedByTheChainCapDoesNotRepeat(t *testing.T) 
 	toldConv(t, h, "Agent 停了") // the first stop's own wake, before what this test counts
 	h.Service.inbox.Hold()
 	first := len(oppStops(it))
-	for range chainMax {
-		h.Service.inbox.ChainAdd(it, InboxChainEntry{Kind: ChainCheck, Text: "looked again"})
+	for range record.ChainMax {
+		h.Service.inbox.ChainAdd(it, record.InboxChainEntry{Kind: record.ChainCheck, Text: "looked again"})
 	}
 	h.Service.inbox.Release()
 	if first != 1 {
@@ -197,7 +198,7 @@ func TestOppInboxAgentSweepLeavesAnAgentAwaitingTheUserAlone(t *testing.T) {
 	h.Service.inbox.Hold()
 	state, stops := it.Handling.State, len(oppStops(it))
 	h.Service.inbox.Release()
-	if stops != 0 || state != HandlingAgent {
+	if stops != 0 || state != record.HandlingAgent {
 		t.Fatalf("the sweep took a parked Agent for a stopped one: handling %q, stops %d, chain %+v", state, stops, it.Chain)
 	}
 }

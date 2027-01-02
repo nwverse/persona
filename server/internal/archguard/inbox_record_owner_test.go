@@ -5,7 +5,6 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -15,10 +14,8 @@ import (
 
 // The Inbox's item is package assistant/inbox/record's (#43790): the row, how it is listed, and the decisions that need
 // that one row only. The compiler already keeps its methods and its runtime-only fields there. These checks keep the
-// rest from coming back to the assistant root by name, hold the root's aliases to plain names of the record, and keep
-// the record free of locks, storage and the Service.
-
-const inboxAliasFile = "aliases_inbox.go"
+// rest from coming back to the assistant root by name, an alias included, and keep the record free of locks, storage and
+// the Service.
 
 // inboxRecordMoved are the root's functions that moved, with their names in package record.
 var inboxRecordMoved = map[string]string{
@@ -69,37 +66,10 @@ func inboxRecordFindings(name string, f *ast.File) []string {
 			if to := inboxRecordMoved[x.Name.Name]; to != "" && x.Recv == nil {
 				out = append(out, fmt.Sprintf("%s declares %s, which is record.%s", name, x.Name.Name, to))
 			}
-			if name == inboxAliasFile {
-				out = append(out, fmt.Sprintf("%s declares func %s: it holds aliases only", name, x.Name.Name))
-			}
 		case *ast.GenDecl:
 			for _, s := range x.Specs {
-				alias, doc, plain := "", (*ast.CommentGroup)(nil), false
-				var value ast.Expr
-				switch y := s.(type) {
-				case *ast.TypeSpec:
-					alias, doc, value, plain = y.Name.Name, y.Doc, y.Type, y.Assign.IsValid()
-					if doc == nil {
-						doc = x.Doc
-					}
-				case *ast.ValueSpec:
-					alias, doc = y.Names[0].Name, y.Doc
-					if len(y.Names) == 1 && len(y.Values) == 1 && y.Type == nil && x.Tok == token.CONST {
-						value, plain = y.Values[0], true
-					}
-				default:
-					continue
-				}
-				if name != inboxAliasFile {
-					if t, ok := s.(*ast.TypeSpec); ok && !t.Assign.IsValid() && inboxRecordTypes[t.Name.Name] {
-						out = append(out, fmt.Sprintf("%s declares the type %s, which is package record's", name, alias))
-					}
-					continue
-				}
-				if !plain || !isRecordName(value) {
-					out = append(out, fmt.Sprintf("%s declares %s, which is no plain name of package record", name, alias))
-				} else if doc == nil || !slices.ContainsFunc(doc.List, func(c *ast.Comment) bool { return c.Text == "//go:fix inline" }) {
-					out = append(out, fmt.Sprintf("%s declares %s without //go:fix inline", name, alias))
+				if t, ok := s.(*ast.TypeSpec); ok && inboxRecordTypes[t.Name.Name] {
+					out = append(out, fmt.Sprintf("%s declares the type %s, which is package record's", name, t.Name.Name))
 				}
 			}
 		}
@@ -128,15 +98,6 @@ var inboxRecordTypes = map[string]bool{
 	"inboxTaskEventMark":       true,
 }
 
-func isRecordName(e ast.Expr) bool {
-	sel, ok := e.(*ast.SelectorExpr)
-	if !ok {
-		return false
-	}
-	pkg, _ := sel.X.(*ast.Ident)
-	return pkg != nil && pkg.Name == "record"
-}
-
 // inboxRecordOwnFindings lists what a file of package record does that a record does not.
 func inboxRecordOwnFindings(name string, f *ast.File) []string {
 	var out []string
@@ -154,26 +115,19 @@ func inboxRecordOwnFindings(name string, f *ast.File) []string {
 	return out
 }
 
-// inboxOwnerFiles hands each production file of dir (under internal/assistant) to visit.
+// inboxOwnerFiles hands each production file of dir (under internal/assistant) to visit. The files are the shared
+// directory index's, parsed once for every guard reading the same directory.
 func inboxOwnerFiles(t *testing.T, dir string, visit func(name string, f *ast.File)) {
 	t.Helper()
-	files, err := filepath.Glob(filepath.Join(serverDir, "internal", "assistant", dir, "*.go"))
-	if err != nil || len(files) == 0 {
-		t.Fatalf("no files in internal/assistant/%s: %v", dir, err)
+	index := productionDir(filepath.Join(serverDir, "internal", "assistant", dir))
+	if index.err != nil {
+		t.Fatal(index.err)
 	}
-	for _, path := range files {
-		if strings.HasSuffix(path, "_test.go") {
-			continue
-		}
-		src, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		f, err := parser.ParseFile(token.NewFileSet(), path, src, parser.SkipObjectResolution|parser.ParseComments)
-		if err != nil {
-			t.Fatal(err)
-		}
-		visit(filepath.Base(path), f)
+	if len(index.files) == 0 {
+		t.Fatalf("no files in internal/assistant/%s", dir)
+	}
+	for _, name := range index.order {
+		visit(name, index.files[name])
 	}
 }
 
@@ -214,13 +168,7 @@ func TestInboxRecordComingBackIsFound(t *testing.T) {
 	for _, tc := range []struct{ name, src, want string }{
 		{"inbox_events.go", "func currentSuggestion(it *InboxItem) *InboxSuggestion { return nil }", "declares currentSuggestion, which is record.CurrentSuggestion"},
 		{"another.go", "type InboxItem struct{ ID string }", "declares the type InboxItem, which is package record's"},
-		{inboxAliasFile, "//go:fix inline\ntype InboxItem struct{ ID string }", "declares InboxItem, which is no plain name of package record"},
-		{inboxAliasFile, "//go:fix inline\ntype InboxItem = other.InboxItem", "declares InboxItem, which is no plain name of package record"},
-		{inboxAliasFile, "type InboxItem = record.InboxItem", "declares InboxItem without //go:fix inline"},
-		{inboxAliasFile, "const (\n\tKindMail = record.KindMail\n)", "declares KindMail without //go:fix inline"},
-		{inboxAliasFile, "//go:fix inline\nconst KindMail = \"mail\"", "declares KindMail, which is no plain name of package record"},
-		{inboxAliasFile, "var mutableTags = record.MutableTags", "declares mutableTags, which is no plain name of package record"},
-		{inboxAliasFile, "func open(it *InboxItem) bool { return it.Open() }", "declares func open: it holds aliases only"},
+		{"another.go", "type InboxItem = record.InboxItem", "declares the type InboxItem, which is package record's"},
 	} {
 		if got := inboxRecordFindings(tc.name, parse(tc.name, tc.src)); !strings.Contains(strings.Join(got, "\n"), tc.want) {
 			t.Errorf("%s with %q: found %q, want %q", tc.name, tc.src, got, tc.want)
@@ -229,7 +177,6 @@ func TestInboxRecordComingBackIsFound(t *testing.T) {
 	for name, src := range map[string]string{
 		"inbox_book.go":  "type inboxBook struct{ items map[string]*InboxItem }\nfunc (b *inboxBook) currentSuggestion() { record.CurrentSuggestion(nil) }",
 		"inbox_mutes.go": "type InboxLark = assistantwire.InboxLark\nconst TierNoise = \"noise\"",
-		inboxAliasFile:   "//go:fix inline\ntype inboxNote = record.InboxNote\n\nconst (\n\t//go:fix inline\n\tKindMail = record.KindMail\n)",
 	} {
 		if got := inboxRecordFindings(name, parse(name, src)); len(got) != 0 {
 			t.Errorf("%s with %q: found %q, want nothing", name, src, got)

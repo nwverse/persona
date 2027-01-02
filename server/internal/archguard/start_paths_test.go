@@ -49,14 +49,14 @@ var startWrappers = map[string]string{
 	"startResolvedFrom": "the resolved launch executor named by its origin (start_host.go), called by the models' launcher repair",
 	// The A2A ports constructor carries the Host's StartResolved forward to startResolved; it only builds function
 	// values. The engine's A2ALaunch is the start entry and already says whose session starts it.
-	"newA2AHopPorts": "the A2A engine's StartResolved port forward (a2ahop_delegators.go), called by A2ALaunch",
+	"newA2AHopPorts": "the A2A engine's StartResolved port forward (a2ahop_ports.go), called by A2ALaunch",
 	// A scheduled task's run opens its conversation through the root (schedule_wire.go, #23799), which the schedule
 	// component reaches as Host.StartTaskConversation: its caller, runTaskOnce, is the entry.
 	"startTaskConversation": "a scheduled task's conversation start (schedule_wire.go), called by the schedule's runTaskOnce",
 	// runTaskOnce opens its conversation through these two since #29249 (scheduled briefing pushes): its own start, and
 	// a briefing's start in the node's native session that it then resumes with the prompt.
 	"startScheduledConversation":     "a scheduled task's run start (schedule/schedule_execution_dispatch.go), called by runTaskOnce",
-	"startBriefingInNativeSession":   "a scheduled briefing's start in a native session (schedule/schedule_execution_dispatch.go), called by startScheduledConversation",
+	"startEmptyThreadThenSend":       "a scheduled briefing or trusted round's start in an empty native thread (schedule/schedule_execution_dispatch.go), called by startScheduledConversation",
 	"launchWorkTurn1PlanReplacement": "a planned task's Turn-1 zero-progress 503/529 failover replacement start (agents_work_turns.go), called only by tryWorkTurn1Failover",
 }
 
@@ -113,6 +113,7 @@ var startOptOuts = map[string]string{
 	"startInboxAgentAuthorized": "an inbox event's policy-authorized agent: its result is the draft in the inbox, which the user reviews",
 	"draftReplyWithAgent":       "an inbox event's on-demand drafting agent: its result is the draft in the inbox, which the user reviews",
 	"runTaskOnce":               "a scheduled task's own conversation: its runs report through notify_user, and the schedule follows them (schedule/schedule.go)",
+	"startManualReview":         "the original task supervisor receives this read-only review through the reserved slot and released reviewer link",
 	"runAutoReview":             "an independent reviewer of a supervised task: the review is part of that task's supervision",
 	"startSessionReview":        "an explicit independent reviewer: its source session's owner asked for it and answers its result card",
 	"deliverSessionReview":      "the owner chose Send on a finished review card: an explicit message or resume of the source session",
@@ -125,9 +126,9 @@ var startOptOuts = map[string]string{
 	"startReviewConversation":   "the weekly review meeting's call conversation: the owner talks to it on the call they booked, and the call and the review's meeting record follow it (extensions.go)",
 	"deliverExternalWatchWake":  "an external watch rule's own wake conversation: hits are claimed by the watch store (OriginTask / watch ID) and its turns report through notify_user; the rule's stored creator mark carries non-owner provenance for tool-created rules (and a private-DM visitor root when stored directly) (inbox_external_watch.go)",
 	// Found once the start paths were scanned for in every package rather than four named ones.
-	"Fork":                                "a checkpoint fork's candidate: the owner forks a turn from the app or with workspace_fork in a Main or Direction conversation, and adopts or discards it (checkpointfork)",
-	"StartReplacement":                    "the owner's direction handoff in the app opens the direction's replacement conversation, which leads the direction from then on (convpins/handoff.go)",
-	"assistant/ownerwords/progress.begin": "the owner's progress run's own conversation: the run serves its tools and ends it, and its card shows what it found (ownerwords/progress)",
+	"Fork":             "a checkpoint fork's candidate: the owner forks a turn from the app or with workspace_fork in a Main or Direction conversation, and adopts or discards it (checkpointfork)",
+	"StartReplacement": "the owner's direction handoff in the app opens the direction's replacement conversation, which leads the direction from then on (convpins/handoff.go)",
+	"begin":            "the owner's progress run's own conversation: the run serves its tools and ends it, and its card shows what it found (ownerwords/progress)",
 	// The hub's own routes, which call the node themselves (internal/hub).
 	"startSession":       "the apps' POST /api/v1/sessions: the user started the Agent by hand (an extension's or a scoped token's start has its origin recorded by the manager)",
 	"busReplayHeldStart": "a start the owner made in the app while its computer was away, played again once it is back: the user's own Agent",
@@ -139,7 +140,7 @@ var startOptOuts = map[string]string{
 }
 
 // supervisionCalls make or keep a ledger.
-var supervisionCalls = []string{"superviseTodo", "supervisePlanTask", "updateSupervision", "adoptAgent", "adoptAgentAs", "quietAgentTask", "ensureSupervisor"}
+var supervisionCalls = []string{"superviseTodo", "supervisePlanTask", "updateSupervision", "adoptAgent", "adoptAgentAs", "quietAgentTask", "ensureSupervisor", "ClearTimedOut"}
 
 func TestEveryStartPathIsSupervisedOrOptedOut(t *testing.T) {
 	t.Parallel()
@@ -306,6 +307,14 @@ func readPackageFuncs(dir string) (map[string]pkgFunc, error) {
 						}
 						if recv, ok := fn.X.(*ast.Ident); ok && (recv.Name == "s" || recv.Name == self) {
 							f.calls[fn.Sel.Name], f.ownCalls[fn.Sel.Name] = true, true
+						}
+						// A ledger write moved to Book keeps its named supervision call visible to this guard.
+						if book, ok := fn.X.(*ast.CallExpr); ok {
+							if owner, ok := book.Fun.(*ast.SelectorExpr); ok && owner.Sel.Name == "book" {
+								if recv, ok := owner.X.(*ast.Ident); ok && (recv.Name == "s" || recv.Name == self) {
+									f.calls[fn.Sel.Name] = true
+								}
+							}
 						}
 						// A component starts through its Host (c.host.StartResolvedFrom, s.h.StartSignedIn, host.X): the
 						// Host method only forwards to the root function of that name, so the call counts as that one

@@ -36,7 +36,7 @@ func wantCrossFoldRoots(h *Hub, mac, box *Machine) map[string]string {
 	out := map[string]string{}
 	for _, s := range box.keptSessions() {
 		out[s.SessionID] = ""
-		for _, p := range h.shown("mac", mac.keptSessions()) {
+		for _, p := range h.deletions().Shown("mac", mac.keptSessions()) {
 			if p.SessionID == s.FoldedUnder() {
 				out[s.SessionID] = "mac/" + p.SessionID
 				break

@@ -9,16 +9,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const softTestWords = "Please investigate the upload retry regression in release candidate seven"
 
-func softTestItem(id string, now time.Time) *InboxItem {
-	return &InboxItem{ID: id, Source: "example", Account: "primary", Kind: KindMention, Where: "Example Review", Title: "Upload failure", Sender: "Alice Example", Tier: TierAction, Last: "message-7", UpdatedAt: now, ArrivedAt: now,
-		Chain: []InboxChainEntry{{Kind: ChainReceived, Messages: []InboxChainMessage{{Sender: "Alice Example", Text: softTestWords, At: &now}}}}}
+func softTestItem(id string, now time.Time) *record.InboxItem {
+	return &record.InboxItem{ID: id, Source: "example", Account: "primary", Kind: KindMention, Where: "Example Review", Title: "Upload failure", Sender: "Alice Example", Tier: record.TierAction, Last: "message-7", UpdatedAt: now, ArrivedAt: now,
+		Chain: []record.InboxChainEntry{{Kind: record.ChainReceived, Messages: []assistantwire.InboxChainMessage{{Sender: "Alice Example", Text: softTestWords, At: &now}}}}}
 }
-func softTestService(t *testing.T) (*Service, *fakeHub, *InboxItem) {
+func softTestService(t *testing.T) (*Service, *fakeHub, *record.InboxItem) {
 	t.Helper()
 	s, f := newTaskService(t)
 	f.inbox = newFakeInbox()
@@ -38,48 +44,48 @@ func softTestArgs(title, prompt, item string) json.RawMessage {
 func TestInboxSoftMatchBoundaries(t *testing.T) {
 	for _, tc := range []struct {
 		name, title, prompt string
-		change              func(*Service, *InboxItem)
+		change              func(*Service, *record.InboxItem)
 		want                bool
 	}{
 		{name: "independent", title: "Example Review", prompt: "Ask Alice Example to investigate", want: true},
 		{name: "normalized group", title: "  EXAMPLE   Review ", prompt: softTestWords, want: true},
 		{name: "group only", title: "Example Review", prompt: "Investigate"},
-		{name: "rewritten topic is not group identity", title: "Upload failure", prompt: "Alice Example", change: func(s *Service, it *InboxItem) { it.Where = ""; it.TitleBy = TitleByModel }},
+		{name: "rewritten topic is not group identity", title: "Upload failure", prompt: "Alice Example", change: func(s *Service, it *record.InboxItem) { it.Where = ""; it.TitleBy = record.TitleByModel }},
 		{name: "partial group", title: "Example Review Extended", prompt: "Alice Example"},
-		{name: "short public text", title: "Example Review", prompt: "Thanks everyone", change: func(s *Service, it *InboxItem) { it.Sender = "Other"; it.Preview = "Thanks everyone" }},
-		{name: "full URL", title: "Example Review", prompt: "Inspect https://example.com/issues/7", change: func(s *Service, it *InboxItem) { it.Preview = "https://example.com/issues/7" }, want: true},
-		{name: "URL path punctuation is identity", title: "Example Review", prompt: "Inspect https://example.com/issues/7", change: func(s *Service, it *InboxItem) { it.Preview = "https://example.com/issues/7)" }},
-		{name: "URL query is identity", title: "Example Review", prompt: "Inspect https://example.com/issues/7?version=2", change: func(s *Service, it *InboxItem) { it.Preview = "https://example.com/issues/7?version=1" }},
-		{name: "same domain", title: "Example Review", prompt: "Inspect https://example.com/issues/8", change: func(s *Service, it *InboxItem) { it.Preview = "https://example.com/issues/7" }},
-		{name: "two topics", title: "Example Review", prompt: "Alice Example", change: func(s *Service, it *InboxItem) {
+		{name: "short public text", title: "Example Review", prompt: "Thanks everyone", change: func(s *Service, it *record.InboxItem) { it.Sender = "Other"; it.Preview = "Thanks everyone" }},
+		{name: "full URL", title: "Example Review", prompt: "Inspect https://example.com/issues/7", change: func(s *Service, it *record.InboxItem) { it.Preview = "https://example.com/issues/7" }, want: true},
+		{name: "URL path punctuation is identity", title: "Example Review", prompt: "Inspect https://example.com/issues/7", change: func(s *Service, it *record.InboxItem) { it.Preview = "https://example.com/issues/7)" }},
+		{name: "URL query is identity", title: "Example Review", prompt: "Inspect https://example.com/issues/7?version=2", change: func(s *Service, it *record.InboxItem) { it.Preview = "https://example.com/issues/7?version=1" }},
+		{name: "same domain", title: "Example Review", prompt: "Inspect https://example.com/issues/8", change: func(s *Service, it *record.InboxItem) { it.Preview = "https://example.com/issues/7" }},
+		{name: "two topics", title: "Example Review", prompt: "Alice Example", change: func(s *Service, it *record.InboxItem) {
 			other := softTestItem("example:two", it.ArrivedAt)
 			other.Last = "message-8"
 			other.Chain[0].Messages[0].Text = "A different request about billing errors and missing account records"
 			s.inbox.look().Items()[other.ID] = other
 		}},
-		{name: "cross source equivalent", title: "Example Review", prompt: "Alice Example", change: func(s *Service, it *InboxItem) {
+		{name: "cross source equivalent", title: "Example Review", prompt: "Alice Example", change: func(s *Service, it *record.InboxItem) {
 			other := softTestItem("other:two", it.ArrivedAt)
 			other.Source = "other"
 			s.inbox.look().Items()[other.ID] = other
 		}, want: true},
-		{name: "shared context insufficient", title: "Example Review", prompt: "Alice Example", change: func(s *Service, it *InboxItem) {
+		{name: "shared context insufficient", title: "Example Review", prompt: "Alice Example", change: func(s *Service, it *record.InboxItem) {
 			other := softTestItem("other:two", it.ArrivedAt)
 			other.Source = "other"
 			other.Chain = nil
 			other.Context = softTestWords
 			s.inbox.look().Items()[other.ID] = other
 		}},
-		{name: "cross source time incompatible", title: "Example Review", prompt: "Alice Example", change: func(s *Service, it *InboxItem) {
+		{name: "cross source time incompatible", title: "Example Review", prompt: "Alice Example", change: func(s *Service, it *record.InboxItem) {
 			other := softTestItem("other:two", it.ArrivedAt.Add(-time.Hour))
 			other.Source = "other"
 			s.inbox.look().Items()[other.ID] = other
 		}},
-		{name: "bound elsewhere", title: "Example Review", prompt: "Alice Example", change: func(s *Service, it *InboxItem) { it.Agent = &InboxAgent{TodoID: "other-todo"} }},
-		{name: "expired", title: "Example Review", prompt: "Alice Example", change: func(s *Service, it *InboxItem) { it.ArrivedAt = time.Now().Add(-25 * time.Hour) }},
-		{name: "legacy updated time", title: "Example Review", prompt: "Alice Example", change: func(s *Service, it *InboxItem) { it.ArrivedAt = time.Time{} }, want: true},
-		{name: "hidden", title: "Example Review", prompt: "Alice Example", change: func(s *Service, it *InboxItem) { it.VisibilityExcluded = true }},
-		{name: "merged child", title: "Example Review", prompt: "Alice Example", change: func(s *Service, it *InboxItem) { it.MergedInto = "other" }},
-		{name: "filed", title: "Example Review", prompt: "Alice Example", change: func(s *Service, it *InboxItem) { now := time.Now(); it.DoneAt = &now }},
+		{name: "bound elsewhere", title: "Example Review", prompt: "Alice Example", change: func(s *Service, it *record.InboxItem) { it.Agent = &record.InboxAgent{TodoID: "other-todo"} }},
+		{name: "expired", title: "Example Review", prompt: "Alice Example", change: func(s *Service, it *record.InboxItem) { it.ArrivedAt = time.Now().Add(-25 * time.Hour) }},
+		{name: "legacy updated time", title: "Example Review", prompt: "Alice Example", change: func(s *Service, it *record.InboxItem) { it.ArrivedAt = time.Time{} }, want: true},
+		{name: "hidden", title: "Example Review", prompt: "Alice Example", change: func(s *Service, it *record.InboxItem) { it.VisibilityExcluded = true }},
+		{name: "merged child", title: "Example Review", prompt: "Alice Example", change: func(s *Service, it *record.InboxItem) { it.MergedInto = "other" }},
+		{name: "filed", title: "Example Review", prompt: "Alice Example", change: func(s *Service, it *record.InboxItem) { now := time.Now(); it.DoneAt = &now }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _, it := softTestService(t)
@@ -121,7 +127,7 @@ func TestInboxSoftMatchPlanAndStart(t *testing.T) {
 			if err != nil || started.Tasks[0].Error != "" {
 				t.Fatalf("start=%+v err=%v", started, err)
 			}
-			todo, _ := s.todoNow(started.Tasks[0].TodoID)
+			todo, _ := s.book().Now(started.Tasks[0].TodoID)
 			if todo.InboxItem != want {
 				t.Fatalf("todo=%+v", todo)
 			}
@@ -161,7 +167,7 @@ func TestInboxSoftMatchDelayedStart(t *testing.T) {
 				other.Chain = nil
 				s.inbox.look().Items()[other.ID] = other
 			case "claimed":
-				it.Agent = &InboxAgent{TodoID: "winner"}
+				it.Agent = &record.InboxAgent{TodoID: "winner"}
 			}
 			s.inbox.Release()
 			started, err := s.startPlan(ctx, p.ID, nil, false)
@@ -169,7 +175,7 @@ func TestInboxSoftMatchDelayedStart(t *testing.T) {
 				t.Fatalf("start=%+v err=%v", started, err)
 			}
 			got := started.Tasks[0]
-			todo, _ := s.todoNow(got.TodoID)
+			todo, _ := s.book().Now(got.TodoID)
 			if got.InboxItem != "" || todo.InboxItem != "" || got.InboxNotice == "" {
 				t.Fatalf("stale link retained or no notice: %+v", got)
 			}
@@ -193,7 +199,7 @@ func TestInboxSoftMatchConcurrentAdmission(t *testing.T) {
 	if err := s.matchPlannedInbox(ctx, "box", "chat", &task); err != nil {
 		t.Fatal(err)
 	}
-	todos := make([]Todo, 2)
+	todos := make([]todobook.Todo, 2)
 	for i := range todos {
 		var err error
 		todos[i], err = s.createTodo(ctx, "Investigate", "", "chat", "")
@@ -215,7 +221,7 @@ func TestInboxSoftMatchConcurrentAdmission(t *testing.T) {
 	wg.Wait()
 	wins := 0
 	for i, err := range errs {
-		td, _ := s.todoNow(todos[i].ID)
+		td, _ := s.book().Now(todos[i].ID)
 		if err == nil {
 			wins++
 			if td.InboxItem != it.ID {
@@ -231,7 +237,7 @@ func TestInboxSoftMatchConcurrentAdmission(t *testing.T) {
 	s.inbox.Hold()
 	winner := it.Agent.TodoID
 	s.inbox.Release()
-	td, _ := s.todoNow(winner)
+	td, _ := s.book().Now(winner)
 	task.ReservedTodoID = winner
 	if _, err := s.linkPlannedInbox(ctx, "chat", task, td); err != nil {
 		t.Fatalf("idempotent retry: %v", err)
@@ -293,7 +299,7 @@ func TestInboxSoftMatchFailedSaveRollsBack(t *testing.T) {
 	s.inbox.Hold()
 	s.inbox.look().Items()[it.ID] = it
 	s.inbox.Release()
-	if s.saveInbox(ctx, []*InboxItem{it})[it.ID] {
+	if s.inbox.Save(ctx, s.inbox.inboxRefs([]*record.InboxItem{it}))[it.ID] {
 		t.Fatal("save fixture")
 	}
 	if _, err := s.toolTaskPlanFrom(ctx, "box", conversation, softTestArgs("Example Review", "Alice Example", "")); err != nil {
@@ -360,7 +366,7 @@ func TestInboxSoftMatchMainAndVerifiedDirection(t *testing.T) {
 				item := received(t, d.f, d.mainID)
 				if entry == "forged relay" {
 					d.s.quotes.Mu.Lock()
-					d.s.quotes.M = map[string]relayQuote{}
+					d.s.quotes.M = map[string]relayfold.QuoteRecord[briefs.BriefRequest]{}
 					d.s.quotes.Mu.Unlock()
 				}
 				d.f.setItems(item)
@@ -395,7 +401,7 @@ func TestInboxSoftMatchSurvivesRestart(t *testing.T) {
 	s.inbox.Hold()
 	s.inbox.look().Items()[it.ID] = it
 	s.inbox.Release()
-	if s.saveInbox(ctx, []*InboxItem{it})[it.ID] {
+	if s.inbox.Save(ctx, s.inbox.inboxRefs([]*record.InboxItem{it}))[it.ID] {
 		t.Fatal("save fixture")
 	}
 	if _, err := s.toolTaskPlanFrom(ctx, "box", conversation, softTestArgs("Example Review", "Alice Example", "")); err != nil {
@@ -417,7 +423,7 @@ func TestInboxSoftMatchSurvivesRestart(t *testing.T) {
 	if err != nil || p.Tasks[0].Error != "" || p.Tasks[0].InboxItem != it.ID {
 		t.Fatalf("restart lost match: %+v %v", p, err)
 	}
-	todo, _ := reloaded.todoNow(p.Tasks[0].TodoID)
+	todo, _ := reloaded.book().Now(p.Tasks[0].TodoID)
 	if todo.InboxItem != it.ID {
 		t.Fatal("restart lost task source")
 	}
@@ -428,7 +434,7 @@ func TestInboxSoftMatchMuteAndUnavailableConfig(t *testing.T) {
 	ctx := context.Background()
 	s.inbox.Hold()
 	it.Lark = &InboxLark{FeedID: "example-group", IsGroup: true}
-	s.inbox.look().SetMutes([]InboxMute{{Source: it.Source, Tag: "chat", Value: "example-group"}})
+	s.inbox.look().SetMutes([]ledger.InboxMute{{Source: it.Source, Tag: "chat", Value: "example-group"}})
 	s.inbox.Release()
 	task := PlanTask{Title: "Example Review", Prompt: "Alice Example"}
 	if err := s.matchPlannedInbox(ctx, "box", "chat", &task); err != nil || task.InboxItem != "" || len(task.InboxCandidates) != 0 {
@@ -439,6 +445,30 @@ func TestInboxSoftMatchMuteAndUnavailableConfig(t *testing.T) {
 	f.inbox.mu.Unlock()
 	if err := s.matchPlannedInbox(ctx, "box", "chat", &task); err != nil || task.InboxItem != "" {
 		t.Fatal("unavailable optional lookup blocked a task or linked a source")
+	}
+}
+
+func TestInboxSoftMatchRefreshSkipsExplicitAndOrdinaryTasks(t *testing.T) {
+	s, f, _ := softTestService(t)
+	f.inbox.mu.Lock()
+	f.inbox.configErr = context.DeadlineExceeded
+	f.inbox.mu.Unlock()
+
+	for _, tc := range []struct {
+		name string
+		task PlanTask
+	}{
+		{"explicit item", PlanTask{InboxItem: "lark:f1:1", InboxHandoff: "op-1"}},
+		{"ordinary task", PlanTask{Title: "Unrelated", Prompt: "Do the work"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := tc.task
+			s.refreshSoftInbox(context.Background(), &task)
+			if task.InboxItem != tc.task.InboxItem || task.InboxHandoff != tc.task.InboxHandoff ||
+				task.InboxMatch != "" || task.InboxMatchText != "" || task.InboxNotice != "" {
+				t.Fatalf("a task without an inferred match changed under config failure: %+v", task)
+			}
+		})
 	}
 }
 
@@ -454,10 +484,8 @@ func TestInboxInferredHandoffCannotOverwriteConcurrentTaskLink(t *testing.T) {
 	if task.InboxItem != it.ID {
 		t.Fatalf("matching handoff not selected: %+v", task)
 	}
-	s.inbox.Hold()
-	defer s.inbox.Release()
-	it.Agent = &InboxAgent{TodoID: "another-task"}
-	if err := s.inbox.checkTaskInbox("chat", task); err == nil {
+	it.Agent = &record.InboxAgent{TodoID: "another-task"}
+	if err := s.inboxLinks().Check("chat", inboxPlanOf(task)); err == nil {
 		t.Fatal("inferred handoff accepted a task link acquired after matching")
 	}
 }
@@ -500,9 +528,7 @@ func TestInboxInferredHandoffKeepsEquivalentTopicSelection(t *testing.T) {
 	if task.InboxItem != it.ID || task.InboxMatch == "" {
 		t.Fatalf("matching handoff lost: %+v", task)
 	}
-	s.inbox.Hold()
-	defer s.inbox.Release()
-	if err := s.inbox.checkTaskInbox("chat", task); err != nil {
+	if err := s.inboxLinks().Check("chat", inboxPlanOf(task)); err != nil {
 		t.Fatalf("equivalent topic rejected: %v", err)
 	}
 }
@@ -510,7 +536,7 @@ func TestInboxInferredHandoffKeepsEquivalentTopicSelection(t *testing.T) {
 func TestInboxInferredHandoffDoesNotBypassCompetingClaim(t *testing.T) {
 	s, _, it := softTestService(t)
 	other := softTestItem("example:claimed", it.ArrivedAt)
-	other.Agent = &InboxAgent{TodoID: "another-task"}
+	other.Agent = &record.InboxAgent{TodoID: "another-task"}
 	s.inbox.Hold()
 	s.inbox.look().Items()[other.ID] = other
 	s.inbox.noteHandoff(it, SessionRef{MachineID: "box", SessionID: "chat"}, "confirmed-operation", time.Now())

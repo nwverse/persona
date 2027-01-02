@@ -18,8 +18,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
+	todoevents "github.com/nwverse/persona/server/internal/assistant/todo/events"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -34,10 +36,8 @@ import (
 // scopeHistory writes what to-do id's run sid was told in the main conversation.
 func scopeHistory(t *testing.T, e *todoEnv, id, sid string) {
 	t.Helper()
-	if _, err := e.s.appendFeedAt(context.Background(), "conv1", feedRouted, id, map[string]string{"text": scopeTold,
-		"machine_id": "server", "session_id": sid}, time.Now().UTC().Add(time.Minute)); err != nil {
-		t.Fatal(err)
-	}
+	keepFeed(t, e.s, "conv1", feedRouted, id, map[string]string{"text": scopeTold,
+		"machine_id": "server", "session_id": sid}, time.Now().UTC().Add(time.Minute))
 }
 
 // The probes of #10941 and of its review: an extension's list and items carry nothing of a to-do whose run works in
@@ -91,9 +91,7 @@ func TestTodoRowsToAnExtension(t *testing.T) {
 				t.Fatal(err)
 			}
 			e.must("PUT", "/api/v1/todos/"+task.ID+"/agents/server/"+sid, "")
-			e.s.todos.mu.Lock()
-			e.s.todos.todos[task.ID].Supervision = &Supervision{Supervisor: "conv1"}
-			e.s.todos.mu.Unlock()
+			bookEditFull(e.s, task.ID, func(t *todobook.Todo) { t.Supervision = &todobook.Supervision{Supervisor: "conv1"} })
 			return task.ID
 		}
 		reporting, deciding := task("Chart the readings", "h5"), task("Chart the doses", "h6")
@@ -241,7 +239,7 @@ func TestTodoWritesOfAnExtensionToAHiddenTodo(t *testing.T) {
 		}
 		// A to-do of its own: no run of the space, nor one off a to-do it is not shown, nor the space a health run came
 		// through.
-		var own struct{ Todo Todo }
+		var own struct{ Todo todobook.Todo }
 		if err := json.Unmarshal(e.doAs(roleExtension, "POST", "/api/v1/todos", `{"title":"Sync"}`).Body.Bytes(), &own); err != nil || own.Todo.ID == "" {
 			t.Fatalf("an extension's to-do: %v", err)
 		}
@@ -289,7 +287,7 @@ func TestTodoWritesOfAnExtensionToAHiddenTodo(t *testing.T) {
 		if w := e.doAs(roleExtension, "PUT", "/api/v1/todos/"+own.Todo.ID+"/spaces/server/Errands", ""); w.Code != http.StatusNotFound {
 			t.Errorf("an extension takes a space containing a run released from a hidden to-do: %d %s", w.Code, w.Body)
 		}
-		if slices.ContainsFunc(todoNow(e.s, own.Todo.ID).Agents, func(a TodoAgent) bool { return a.SessionID == "s1" }) {
+		if slices.ContainsFunc(todoNow(e.s, own.Todo.ID).Agents, func(a todobook.TodoAgent) bool { return a.SessionID == "s1" }) {
 			t.Errorf("the extension's own to-do took released hidden run s1")
 		}
 		plain := e.create("Sort mail").ID
@@ -527,10 +525,10 @@ func TestLeaderReportEventsRespectHealthSpaceVerdict(t *testing.T) {
 	untoldHealth := e.leaderTask("Check blood panel", "conv_lead_a")
 	e.linkUnlisted(untoldHealth, "server", "h9")
 
-	e.review(hiddenTask, reviewNeedsUser, scopeAsk)
-	e.review(plainTask, reviewAccepted, "All paperwork verified")
-	e.review(untoldPlain, reviewAccepted, "Invoices sorted")
-	e.review(untoldHealth, reviewNeedsUser, "Repeat the lab test?")
+	e.review(hiddenTask, todobook.ReviewNeedsUser, scopeAsk)
+	e.review(plainTask, todobook.ReviewAccepted, "All paperwork verified")
+	e.review(untoldPlain, todobook.ReviewAccepted, "Invoices sorted")
+	e.review(untoldHealth, todobook.ReviewNeedsUser, "Repeat the lab test?")
 
 	// Health-space leader progress report must also be dropped.
 	if _, err := e.s.leaderProgressReport(context.Background(), "h0", assistantwire.LeaderProgressSnapshot{Reached: scopeTold, At: time.Now().UTC()}); err != nil {
@@ -548,7 +546,7 @@ func TestLeaderReportEventsRespectHealthSpaceVerdict(t *testing.T) {
 	e.sessions("server", append(scopeListed(), lead,
 		scopeSession("u1", "Invoices", "/home/owner/invoices"),
 		scopeSession("h9", "Lab results", health))...)
-	e.clock.advance(todoRetryAfter)
+	e.clock.advance(todoevents.RetryAfter)
 	var retried []assistantwire.LeaderReportEvent
 	for _, ev := range e.told() {
 		if ev.name != assistantwire.EventLeaderReport {
@@ -885,7 +883,7 @@ func TestTodoTakeOfAnExtensionByComputer(t *testing.T) {
 	}}
 	e.f.mu.Unlock()
 
-	var own struct{ Todo Todo }
+	var own struct{ Todo todobook.Todo }
 	if err := json.Unmarshal(e.doAs(roleExtension, "POST", "/api/v1/todos", `{"title":"Sync"}`).Body.Bytes(), &own); err != nil || own.Todo.ID == "" {
 		t.Fatalf("an extension's to-do: %v", err)
 	}

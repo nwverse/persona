@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/codexinventory"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -29,9 +30,9 @@ func TestCodexInventoryKeepsBlockedHomesOut(t *testing.T) {
 
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", CodexHomes: []string{workCodex}})
 	m.info.Home = home
-	h.byID["box"] = m
-	h.machines = []*Machine{m}
-	if err := h.store.PutSetting(ctx, codexDirsBlockedKey("box"), []string{"~/multica_workspaces_*/**/codex-home", "~/.codex"}); err != nil {
+	h.reg().PutMachine("box", m)
+	h.reg().ReplaceRosterOrder([]*Machine{m})
+	if err := h.store.PutSetting(ctx, codexinventory.BlockedDirsKey("box"), []string{"~/multica_workspaces_*/**/codex-home", "~/.codex"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -92,22 +93,22 @@ func TestSelfSettingsBlocksCodexDirsThroughTheManager(t *testing.T) {
 	box.resident = true
 	mh := startTestHub(t, hubA, "Dev", []MachineConfig{{ID: "box", Name: "Box", Kind: "ssh"}}, []*meshNode{box})
 	h := mh.h
-	eventually(t, 10*time.Second, "box online", func() bool { m := h.machineByID("box"); return m != nil && m.isOnline() })
-	m := h.machineByID("box")
+	eventually(t, 10*time.Second, "box online", func() bool { m := h.reg().MachineByID("box"); return m != nil && m.isOnline() })
+	m := h.reg().MachineByID("box")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	run := func(args string) string {
 		t.Helper()
 		done := make(chan string, 1)
 		go func() {
-			out, err := h.toolPersonaSettings(ctx, assistantwire.AssistantID, m, "s1", json.RawMessage(args), nil)
+			out, err := h.selfSettings().Run(ctx, assistantwire.AssistantID, m.cfg.ID, "s1", json.RawMessage(args), nil)
 			if err != nil {
 				out = "error: " + err.Error()
 			}
 			done <- out
 		}()
 		for ctx.Err() == nil {
-			if pending := h.pendingInteractions(); len(pending) == 1 {
+			if pending := pendingCardsOf(h); len(pending) == 1 {
 				allow := true
 				_ = h.resolve(pending[0].ID, proto.Resolution{Allow: &allow})
 				break

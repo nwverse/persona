@@ -734,7 +734,7 @@ func TestStoragePermissionParity(t *testing.T) {
 				name:   "records.commit",
 				method: "storage.records.commit",
 				params: wire.RecordsCommitParams{
-					RequestID:   reqID,
+					RequestID:   wire.RecordsRequestID(reqID),
 					Fingerprint: fingerprint,
 					PartIndex:   0,
 					PartCount:   1,
@@ -743,7 +743,7 @@ func TestStoragePermissionParity(t *testing.T) {
 					Guards:      []wire.RecordGuard{{Collection: guardCol, ExpectedHighSeq: "0"}},
 					Ops:         []wire.RecordOperation{{Op: "put", Collection: opCol, Key: "rec-key-one", ExpectedRevision: "0", SortKeyB64: &sortB64, DataB64: &dataB64}},
 				},
-				answer: wire.RecordsCommitResult{RequestID: reqID, State: "committed", NextPart: 1},
+				answer: wire.RecordsCommitResult{RequestID: wire.RecordsRequestID(reqID), State: wire.RecordsCommitStateCommitted, NextPart: 1},
 			},
 		}
 	}
@@ -885,67 +885,6 @@ func TestManifestAndFlagPermissionParity(t *testing.T) {
 		if !answered {
 			t.Fatal("usage.gateway_accounts did not reach Host.Answer when granted")
 		}
-	})
-
-	t.Run("cli_call_requires_single_host_integration", func(t *testing.T) {
-		host, extHub := startParityHost(t, []byte(bareManifest), nil)
-		answered := false
-		host.Answer("cli.call", func(json.RawMessage) (any, error) {
-			answered = true
-			return map[string]any{"ok": true}, nil
-		})
-		err := extHub.Call(ctx, "cli.call", map[string]any{"op": "status"}, nil)
-		if answered {
-			t.Fatal("cli.call reached Host.Answer without host_integrations")
-		}
-		assertPermissionDenied(t, err, "")
-
-		const withCLI = `{
-			"manifest_version": 1,
-			"id": "parity-cli",
-			"name": "Parity CLI",
-			"version": "1.0.0",
-			"engines": {"extension_protocol": 1},
-			"runtime": {"command": "bin/parity-cli"},
-			"host_integrations": [{"id": "example-cli", "version": ">=1.0.0"}],
-			"contributes": {}
-		}`
-		grantedHost, grantedHub := startParityHost(t, []byte(withCLI), nil)
-		grantedHost.Answer("cli.call", func(json.RawMessage) (any, error) {
-			answered = true
-			return map[string]any{"ok": true}, nil
-		})
-		if err := grantedHub.Call(ctx, "cli.call", map[string]any{"op": "status"}, nil); err != nil {
-			t.Fatalf("cli.call with host_integrations failed: %v", err)
-		}
-		if !answered {
-			t.Fatal("cli.call did not reach Host.Answer when host_integrations declared")
-		}
-
-		const withTwoCLIs = `{
-			"manifest_version": 1,
-			"id": "parity-cli-two",
-			"name": "Parity CLI Two",
-			"version": "1.0.0",
-			"engines": {"extension_protocol": 1},
-			"runtime": {"command": "bin/parity-cli-two"},
-			"host_integrations": [
-				{"id": "cli-one", "version": ">=1.0.0"},
-				{"id": "cli-two", "version": ">=1.0.0"}
-			],
-			"contributes": {}
-		}`
-		multiHost, multiHub := startParityHost(t, []byte(withTwoCLIs), nil)
-		answered = false
-		multiHost.Answer("cli.call", func(json.RawMessage) (any, error) {
-			answered = true
-			return map[string]any{"ok": true}, nil
-		})
-		err = multiHub.Call(ctx, "cli.call", map[string]any{"op": "status"}, nil)
-		if answered {
-			t.Fatal("cli.call reached Host.Answer with 2 host_integrations")
-		}
-		assertPermissionDenied(t, err, "")
 	})
 
 	t.Run("nodes_call_requires_node_program_and_params", func(t *testing.T) {

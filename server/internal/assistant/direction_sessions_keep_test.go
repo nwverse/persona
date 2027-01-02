@@ -12,7 +12,11 @@ import (
 	"testing"
 	"time"
 
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/direction/directiontest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -58,7 +62,7 @@ func TestDirectionKeepHoldsTheCurrentDirectionsSessions(t *testing.T) {
 	ft.d.mu.Unlock()
 	ft.sessions("mac", mac...)
 	ft.f.setSessions("mac", mac...)
-	ft.s.originSet(ctx, "mac", "chat-opened", OriginSpawned, "conv_lead_a", "")
+	ft.s.originSet(ctx, "mac", "chat-opened", conversationhistory.OriginSpawned, "conv_lead_a", "")
 
 	before := directionKeepNow(t, ft.s, ft.f)
 	directionFilingMustPut(t, ft.s, "box", "agent-box", "conv_lead_a")
@@ -137,16 +141,16 @@ func TestDirectionKeepHoldsFiftyPerDirectionFilingsFirst(t *testing.T) {
 	ctx := context.Background()
 	base := time.Now().Add(-24 * time.Hour).UTC()
 	entries := map[string]directionFiling{
-		runtimeListID("box", "agent-of-b"): {Direction: "conv_lead_b", By: titleByUser, At: base, Title: "B's"},
+		archiveread.RuntimeListID("box", "agent-of-b"): {Direction: "conv_lead_b", By: titleByUser, At: base, Title: "B's"},
 	}
 	file := func(n int) {
 		for i := range n {
 			id := fmt.Sprintf("agent-%02d", i)
-			entries[runtimeListID("box", id)] = directionFiling{Direction: "conv_lead_a", By: titleByUser, At: base.Add(time.Duration(i) * time.Minute), Title: id}
+			entries[archiveread.RuntimeListID("box", id)] = directionFiling{Direction: "conv_lead_a", By: titleByUser, At: base.Add(time.Duration(i) * time.Minute), Title: id}
 		}
 		directionKeepBook(t, e.s, entries)
 	}
-	e.s.originSet(ctx, "server", "chat-opened", OriginSpawned, "conv_lead_a", "") // newer than every filing
+	e.s.originSet(ctx, "server", "chat-opened", conversationhistory.OriginSpawned, "conv_lead_a", "") // newer than every filing
 	placed := func() (filings []string, opened, ofB bool) {
 		for _, r := range directionKeepNow(t, e.s, e.f) {
 			switch {
@@ -195,7 +199,7 @@ func TestProfileLeavesKeepOutWhenPlacementsCannotBeRead(t *testing.T) {
 			s.directionFilings.loaded = false
 			s.directionFilings.mu.Unlock()
 		}},
-		{originsKey, func(s *Service) { s.origins.mu.Lock(); s.origins.loaded = false; s.origins.mu.Unlock() }},
+		{origins.Key, func(s *Service) { s.originsBook.Store(nil) }},
 		{deletedConversationsKey, func(s *Service) {
 			s.deletedConversations.mu.Lock()
 			s.deletedConversations.loaded = false
@@ -206,7 +210,7 @@ func TestProfileLeavesKeepOutWhenPlacementsCannotBeRead(t *testing.T) {
 		t.Run(tc.key, func(t *testing.T) {
 			st := &memStore{}
 			e := directionFilingEnv(t, st)
-			e.s.originSet(context.Background(), "server", "chat-opened", OriginSpawned, "conv_lead_a", "")
+			e.s.originSet(context.Background(), "server", "chat-opened", conversationhistory.OriginSpawned, "conv_lead_a", "")
 			directionFilingMustPut(t, e.s, "server", "chat-a", "conv_lead_a")
 			want := []SessionRef{{MachineID: "server", SessionID: "chat-a"}, {MachineID: "server", SessionID: "chat-opened"}}
 			if got := directionKeepNow(t, e.s, e.f); !directionKeepHas(got, want) {
@@ -254,7 +258,7 @@ func TestAutoArchiveLeavesASessionFiledUnderACurrentDirection(t *testing.T) {
 	directionFilingMustPut(t, ft.s, "box", "agent-own", "")
 	candidates := func(now time.Time) []string {
 		var out []string
-		for _, k := range ft.s.autoArchiveCandidates(ctx, now) {
+		for _, k := range ft.s.archives().Candidates(ctx, ft.s.agentArchiveHost(), now) {
 			out = append(out, k[1])
 		}
 		slices.Sort(out)
@@ -263,7 +267,7 @@ func TestAutoArchiveLeavesASessionFiledUnderACurrentDirection(t *testing.T) {
 	if got := candidates(time.Now()); !slices.Equal(got, []string{"agent-free", "agent-out", "agent-own"}) {
 		t.Fatalf("candidates while filed: %v", got)
 	}
-	if n, got := ft.s.archiveClosedSessions(ctx, time.Now()), archivedIDs(t, ft.s); n != 3 || got["agent-filed"] ||
+	if n, got := ft.s.archives().ArchiveClosed(ctx, ft.s.agentArchiveHost(), time.Now()), archivedIDs(t, ft.s); n != 3 || got["agent-filed"] ||
 		!got["agent-free"] || !got["agent-out"] || !got["agent-own"] {
 		t.Fatalf("the pass archived %d: %v", n, got)
 	}
@@ -301,7 +305,7 @@ func TestAutoArchiveLooksAgainBeforeEachWrite(t *testing.T) {
 	var mu sync.Mutex
 	var onArchive func()
 	st := &fleetOver{fleetMem: mem, putSetting: func(ctx context.Context, key string, v any) error {
-		if err := mem.PutSetting(ctx, key, v); err != nil || key != agentArchivesKey {
+		if err := mem.PutSetting(ctx, key, v); err != nil || key != agentarchive.SettingKey {
 			return err
 		}
 		mu.Lock()
@@ -322,17 +326,17 @@ func TestAutoArchiveLooksAgainBeforeEachWrite(t *testing.T) {
 	ft.f.sessions["box"] = nil
 	ft.f.mu.Unlock()
 	directionFleetComputer(t, ft, "box", directionClosedAgent("agent-x"), directionClosedAgent("agent-y"))
-	if got := ft.s.autoArchiveCandidates(ctx, time.Now()); len(got) != 2 {
+	if got := ft.s.archives().Candidates(ctx, ft.s.agentArchiveHost(), time.Now()); len(got) != 2 {
 		t.Fatalf("precondition: both are candidates: %v", got)
 	}
 	at := time.Now().UTC()
 	onArchive = func() { // the owner files both, as the book has it once that write is saved
 		directionKeepBook(t, ft.s, map[string]directionFiling{
-			runtimeListID("box", "agent-x"): {Direction: "conv_lead_a", By: titleByUser, At: at, Title: "Agent agent-x"},
-			runtimeListID("box", "agent-y"): {Direction: "conv_lead_a", By: titleByUser, At: at, Title: "Agent agent-y"},
+			archiveread.RuntimeListID("box", "agent-x"): {Direction: "conv_lead_a", By: titleByUser, At: at, Title: "Agent agent-x"},
+			archiveread.RuntimeListID("box", "agent-y"): {Direction: "conv_lead_a", By: titleByUser, At: at, Title: "Agent agent-y"},
 		})
 	}
-	n, got := ft.s.archiveClosedSessions(ctx, time.Now()), archivedIDs(t, ft.s)
+	n, got := ft.s.archives().ArchiveClosed(ctx, ft.s.agentArchiveHost(), time.Now()), archivedIDs(t, ft.s)
 	if n != 1 || len(got) != 1 {
 		t.Fatalf("the pass archived %d (%v): the one filed before its write should stay", n, got)
 	}
@@ -356,14 +360,14 @@ func TestAutoArchiveArchivesNothingWhenTheBookCannotBeRead(t *testing.T) {
 	ft.s.directionFilings.mu.Lock()
 	ft.s.directionFilings.loaded = false
 	ft.s.directionFilings.mu.Unlock()
-	if got := ft.s.autoArchiveCandidates(ctx, time.Now()); len(got) != 0 {
+	if got := ft.s.archives().Candidates(ctx, ft.s.agentArchiveHost(), time.Now()); len(got) != 0 {
 		t.Fatalf("candidates with the book unreadable: %v", got)
 	}
-	if n := ft.s.archiveClosedSessions(ctx, time.Now()); n != 0 || len(archivedIDs(t, ft.s)) != 0 {
+	if n := ft.s.archives().ArchiveClosed(ctx, ft.s.agentArchiveHost(), time.Now()); n != 0 || len(archivedIDs(t, ft.s)) != 0 {
 		t.Fatalf("archived %d with the book unreadable: %v", n, archivedIDs(t, ft.s))
 	}
 	st.FailKey(directionSessionsKey, nil)
-	if n := ft.s.archiveClosedSessions(ctx, time.Now()); n != 1 || !archivedIDs(t, ft.s)["agent-free"] {
+	if n := ft.s.archives().ArchiveClosed(ctx, ft.s.agentArchiveHost(), time.Now()); n != 1 || !archivedIDs(t, ft.s)["agent-free"] {
 		t.Fatalf("archived %d once the book reads: %v", n, archivedIDs(t, ft.s))
 	}
 }

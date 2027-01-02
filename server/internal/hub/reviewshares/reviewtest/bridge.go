@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -49,7 +49,7 @@ func CheckBridge(t *testing.T, fixture Fixture, call AppCall, key []byte) {
 	}
 
 	// Create invite and add comments with quote anchor on s1
-	inv, err := mem.CreateReviewInvite(context.Background(), db.ReviewSnapshotInvite{
+	inv, err := mem.CreateReviewInvite(context.Background(), reviewstore.ReviewSnapshotInvite{
 		ID: "inv12345", SnapshotID: s1, ReviewerLabel: "Reviewer A", BypassPasscode: true,
 	})
 	if err != nil {
@@ -123,7 +123,7 @@ func CheckBridge(t *testing.T, fixture Fixture, call AppCall, key []byte) {
 	}
 
 	// 2. reviews.get enforces owner scoping
-	if _, err := callReviews(assistantwire.AssistantID, assistantwire.ReviewsGet, assistantwire.ReviewsGetParams{ID: assistantwire.ReviewShareID(s2)}); !errors.Is(err, db.ErrReviewNotFound) {
+	if _, err := callReviews(assistantwire.AssistantID, assistantwire.ReviewsGet, assistantwire.ReviewsGetParams{ID: assistantwire.ReviewShareID(s2)}); !errors.Is(err, reviewstore.ErrReviewNotFound) {
 		t.Fatalf("expected ErrReviewNotFound for other manager's snapshot, got %v", err)
 	}
 
@@ -182,7 +182,7 @@ func CheckManagerScope(t *testing.T, fixture Fixture, call AppCall) {
 		id := fmt.Sprintf("bulk-a-%03d", i)
 		tokHash := fmt.Sprintf("%064x", i+1)
 		mem.mu.Lock()
-		mem.snapshots[id] = &db.ReviewSnapshot{
+		mem.snapshots[id] = &reviewstore.ReviewSnapshot{
 			ID:            id,
 			TokenHash:     tokHash,
 			TokenPreview:  "blk…123",
@@ -205,7 +205,7 @@ func CheckManagerScope(t *testing.T, fixture Fixture, call AppCall) {
 	}
 
 	// Secondary manager must NOT see unattached snapshots
-	if _, err := callReviews("mgr-b", assistantwire.ReviewsGet, assistantwire.ReviewsGetParams{ID: assistantwire.ReviewShareID(sUnattached)}); !errors.Is(err, db.ErrReviewNotFound) {
+	if _, err := callReviews("mgr-b", assistantwire.ReviewsGet, assistantwire.ReviewsGetParams{ID: assistantwire.ReviewShareID(sUnattached)}); !errors.Is(err, reviewstore.ErrReviewNotFound) {
 		t.Fatalf("expected ErrReviewNotFound for unattached snapshot from mgr-b, got %v", err)
 	}
 	// Secondary manager MUST still receive its older sB despite >200 newer primary snapshots

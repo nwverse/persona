@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 )
 
 // The bytes of inbox.item for the item with every stored field set.
@@ -17,7 +19,7 @@ func TestInboxItemJSONBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	it := &InboxItem{}
+	it := &record.InboxItem{}
 	if err := json.Unmarshal(stored, it); err != nil {
 		t.Fatal(err)
 	}

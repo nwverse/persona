@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaWire
 
 // The skills a chat can use, picked from its "/" and @ lists (#6171), as the web picks them
 // (`web/src/views/chat/useSkillCatalog.ts`, `web/src/lib/composer-commands.ts`, `web/src/lib/skill-mentions.ts`):

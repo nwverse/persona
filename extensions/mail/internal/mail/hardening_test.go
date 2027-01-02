@@ -178,11 +178,10 @@ func TestUIDZeroRejectedAndUnsolicitedFetchFiltered(t *testing.T) {
 		wg.Wait()
 	}()
 
-	yes := true
 	if _, err := s.GetMessage(ctx, "uid-test", 0, "INBOX", 0); err == nil || !strings.Contains(err.Error(), "invalid uid") {
 		t.Fatalf("GetMessage(0) = %v, want invalid uid", err)
 	}
-	if err := s.SetFlags(ctx, "uid-test", 0, SetFlagsRequest{Seen: &yes}); err == nil || !strings.Contains(err.Error(), "invalid uid") {
+	if err := s.SetFlags(ctx, "uid-test", 0, SetFlagsRequest{Seen: FlagSet}); err == nil || !strings.Contains(err.Error(), "invalid uid") {
 		t.Fatalf("SetFlags(0) = %v, want invalid uid", err)
 	}
 	for _, bad := range [][]uint32{{0}, {1, 0}} {
@@ -390,6 +389,11 @@ func TestWithConnWaitsForCallbackExitBeforeReleaseAndCleanup(t *testing.T) {
 				switch {
 				case strings.HasPrefix(cmd, "EXAMINE "):
 					fmt.Fprint(peer, "* 1 EXISTS\r\n")
+					fmt.Fprintf(peer, "%s OK done\r\n", tag)
+				case strings.HasPrefix(cmd, "UID FETCH 1 ") && !strings.Contains(cmd, "BODY.PEEK"):
+					prefix := "Content-Type: application/pdf\r\nContent-Disposition: attachment; filename=test.pdf\r\n\r\n"
+					total := len(prefix) + (16<<10)*4
+					fmt.Fprintf(peer, "* 1 FETCH (UID 1 RFC822.SIZE %d)\r\n", total)
 					fmt.Fprintf(peer, "%s OK done\r\n", tag)
 				case strings.HasPrefix(cmd, "UID FETCH 1 "):
 					prefix := "Content-Type: application/pdf\r\nContent-Disposition: attachment; filename=test.pdf\r\n\r\n"

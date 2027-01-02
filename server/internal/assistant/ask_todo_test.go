@@ -14,6 +14,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -227,9 +230,7 @@ func TestAsyncAskAnswersCannotCloseAReopenedRound(t *testing.T) {
 				t.Fatal(err)
 			}
 			if kind == "lark" {
-				e.s.todos.mu.Lock()
-				e.s.todos.todos[todo.ID].DoneAt = new(time.Time) // a stale reader can look done while the DB is reopened
-				e.s.todos.mu.Unlock()
+				bookEditRow(e.s, todo.ID, func(t *todobook.Todo) { t.DoneAt = new(time.Time) }) // a stale reader can look done while the DB is reopened
 			}
 			finish()
 			waitFor(t, "the stale delivery to finish", func() bool {
@@ -335,7 +336,7 @@ func TestAskTodoHandedToAnAgentIsNoTask(t *testing.T) {
 			proto.Session{SessionID: "a1", Agent: "claude", Cwd: "/code/app", Status: status, State: state, LastText: text, UpdatedAt: time.Now()})
 	}
 	agent(proto.StatusWorking, proto.StateWorking, "")
-	e.s.taskWorking(ctx, "server", "a1", startRow{})
+	e.s.taskWorking(ctx, "server", "a1", turns.StartRow{})
 	if got, ok := e.s.taskOf(ctx, "server", "a1"); ok {
 		t.Fatalf("the agent counts as working on task %+v", got)
 	}

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -19,7 +20,6 @@ import (
 // waits and after a decline the switch is as it was; an approval turns it on and tells the managers (Hello.QuietPush).
 func TestPushGradingSettingChangesTheSwitchOnlyOnApproval(t *testing.T) {
 	h := newTestHub(t)
-	h.push.store = newGradingStore()
 	a := connectAssistant(t, h)
 	m := &Machine{cfg: MachineConfig{ID: "box"}, hub: h}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -37,12 +37,12 @@ func TestPushGradingSettingChangesTheSwitchOnlyOnApproval(t *testing.T) {
 	}
 	listed := false
 	for _, s := range list.Settings {
-		if s.Key == pushGradingSelfSettingKey {
+		if s.Key == httpauth.PushGradingKey {
 			listed = strings.Join(s.Actions, ",") == "get,set" && s.Title != "" && s.About != ""
 		}
 	}
 	if !listed {
-		t.Fatalf("settings.list does not offer %s with get and set: %s", pushGradingSelfSettingKey, raw)
+		t.Fatalf("settings.list does not offer %s with get and set: %s", httpauth.PushGradingKey, raw)
 	}
 
 	mux := http.NewServeMux()
@@ -64,7 +64,7 @@ func TestPushGradingSettingChangesTheSwitchOnlyOnApproval(t *testing.T) {
 		t.Helper()
 		done := make(chan string, 1)
 		go func() {
-			out, err := h.toolPersonaSettings(ctx, assistantwire.AssistantID, m, "s1", json.RawMessage(args), nil)
+			out, err := h.selfSettings().Run(ctx, assistantwire.AssistantID, m.cfg.ID, "s1", json.RawMessage(args), nil)
 			if err != nil {
 				out = "error: " + err.Error()
 			}
@@ -72,9 +72,9 @@ func TestPushGradingSettingChangesTheSwitchOnlyOnApproval(t *testing.T) {
 		}()
 		var cards []proto.Interaction
 		for {
-			if pending := h.pendingInteractions(); answer != nil && len(cards) == 0 && len(pending) == 1 {
+			if pending := pendingCardsOf(h); answer != nil && len(cards) == 0 && len(pending) == 1 {
 				cards = pending
-				if !h.push.pushGradingOn() || !route() {
+				if !h.push.GradingOn() || !route() {
 					t.Fatal("the switch changed before the owner answered the card")
 				}
 				_ = h.resolve(pending[0].ID, proto.Resolution{Allow: answer})
@@ -96,8 +96,8 @@ func TestPushGradingSettingChangesTheSwitchOnlyOnApproval(t *testing.T) {
 		t.Fatalf("get = %q, route = %v; want both on by default", out, route())
 	}
 	no, yes := false, true
-	if out, cards := run(set, &no); !strings.Contains(out, "declined") || len(cards) != 1 || !h.push.pushGradingOn() {
-		t.Fatalf("declined: %q, cards %d, on %v", out, len(cards), h.push.pushGradingOn())
+	if out, cards := run(set, &no); !strings.Contains(out, "declined") || len(cards) != 1 || !h.push.GradingOn() {
+		t.Fatalf("declined: %q, cards %d, on %v", out, len(cards), h.push.GradingOn())
 	}
 	out, cards := run(set, &yes)
 	if len(cards) != 1 || cards[0].Kind != proto.IxPermission || cards[0].ToolName != "persona_settings" ||
@@ -105,8 +105,8 @@ func TestPushGradingSettingChangesTheSwitchOnlyOnApproval(t *testing.T) {
 			"after": i18n.T(h.userLang(), "hub-self_settings_lnmode.off"), "what": i18n.T(h.userLang(), "hub-self_settings_lnmode.when_off")}) {
 		t.Fatalf("the card: %+v", cards)
 	}
-	if h.push.pushGradingOn() || route() || !strings.Contains(out, "false") {
-		t.Fatalf("approved: %q, on %v, route %v", out, h.push.pushGradingOn(), route())
+	if h.push.GradingOn() || route() || !strings.Contains(out, "false") {
+		t.Fatalf("approved: %q, on %v, route %v", out, h.push.GradingOn(), route())
 	}
 	if got, _ := run(get, nil); got != "false" {
 		t.Fatalf("get after the change = %q, want what the route says (false)", got)

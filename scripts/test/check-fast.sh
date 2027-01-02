@@ -652,7 +652,7 @@ job_go() {  # $1 = a package dir (internal/foo, cmd/bar, scripts/tool) or ALL fo
 # once a listed test is renamed, so scripts/test/test_check_fast_guards.py fails when an entry names no func Test... of
 # those packages, or a listed package directory is gone. A guard that moves into a GO_GUARD_PKGS package leaves
 # GO_GUARD_TESTS, since its package runs whole. Every test runs with -count=1, as the other go steps do.
-GO_GUARD_PKGS=(./internal/lazyre ./internal/archguard ./internal/tzguard ./internal/i18n ./internal/prompts
+GO_GUARD_PKGS=(./internal/lazyre ./internal/archguard ./internal/archguard/portability ./internal/tzguard ./internal/i18n ./internal/prompts
   ./internal/hub/storeguard)
 GO_GUARD_TEST_PKGS=(./internal/hub ./internal/assistant ./internal/assistant/models ./internal/update ./cmd/persona-hub
   ./cmd/persona-manager ./cmd/persona-node ./internal/upgrade ./internal/hubcli)
@@ -1294,7 +1294,8 @@ if [ "$ALL" -eq 0 ]; then
     # plan was made. Each record still belongs to exactly one path.
     IFS= read -r -d '' _reader_path <&9 &&
       IFS= read -r -d '' _server_named <&9 &&
-      IFS= read -r -d '' _runtime_named <&9 || {
+      IFS= read -r -d '' _runtime_named <&9 &&
+      IFS= read -r -d '' _script_importers_named <&9 || {
       echo "check-fast: the per-path reader index ended before $_each; no plan made" >&2
       exit 2
     }
@@ -1676,8 +1677,12 @@ else
     # Through a file, not < <( ): a failed search must stop this shell, not a subshell.
     case "$f" in
       scripts/*.py)
-        script_importers "$f" > "$WORK/importers.txt"
-        while IFS= read -r _t; do script_test_add "$_t"; done < "$WORK/importers.txt" ;;
+        if [ "$EACH" -eq 1 ] && [ -f "$WORK/reader-plans.bin" ]; then
+          while IFS= read -r _t; do [ -n "$_t" ] && script_test_add "$_t"; done <<< "${_script_importers_named:-}"
+        else
+          script_importers "$f" > "$WORK/importers.txt"
+          while IFS= read -r _t; do script_test_add "$_t"; done < "$WORK/importers.txt"
+        fi ;;
     esac
     # The suites the table maps the path to, in its order (TABLE_SUITES from the first loop): the ones that guard
     # files outside scripts/, and the ones that run or read a script by its path rather than importing it.

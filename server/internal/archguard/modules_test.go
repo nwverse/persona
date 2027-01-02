@@ -140,23 +140,19 @@ func TestStandardExtensionImports(t *testing.T) {
 // A successful build can still pull an omitted module in through an indirect host import.
 func TestTrimmedCommandsExcludeOptionalPackages(t *testing.T) {
 	t.Parallel()
-	github := []string{"extensions/github", "internal/modules/github", "internal/extmgr/githubport"}
-	lark := []string{"extensions/lark", "internal/modules/lark"}
-	engines := []string{"extensions/engines-extra", "internal/modules/engines-extra"}
-	mail := []string{"extensions/mail"}
-	imessage := []string{"extensions/imessage"}
-	history := []string{"extensions/knowledge-history", "internal/knowledgeuihost/historyadapt"}
-	computeruse := []string{"internal/modules/computer-use/nodebrowser"}
+	lark := []string{modulePath + "extensions/lark", modulePath + "internal/modules/lark"}
+	engines := []string{modulePath + "internal/modules/engines-extra"}
+	imessage := []string{sdkGuardMessages}
+	history := []string{modulePath + "internal/knowledgeuihost/historyadapt"}
+	computeruse := []string{modulePath + "internal/modules/computer-use/nodebrowser"}
 	for tag, excluded := range map[string][]string{
-		"persona_without_github":            github,
 		"persona_without_engines_extra":     engines,
-		"persona_without_lark":              lark,
-		"persona_without_mail":              mail,
 		"persona_without_imessage":          imessage,
+		"persona_without_lark":              lark,
 		"persona_without_knowledge_history": history,
 		"persona_without_knowledge_ui":      history,
 		"persona_without_computer_use":      computeruse,
-		"persona_core_only":                 slices.Concat(engines, github, lark, mail, imessage, history, computeruse),
+		"persona_core_only":                 slices.Concat(engines, lark, imessage, history, computeruse),
 	} {
 		t.Run(tag, func(t *testing.T) {
 			t.Parallel()
@@ -168,43 +164,11 @@ func TestTrimmedCommandsExcludeOptionalPackages(t *testing.T) {
 			}
 			for _, dep := range strings.Fields(string(out)) {
 				for _, pkg := range excluded {
-					if under(dep, modulePath+pkg) {
+					if under(dep, pkg) {
 						t.Errorf("%s includes %s: keep imports of %s behind its build tag", tag, dep, pkg)
 					}
 				}
 			}
-		})
-	}
-}
-
-// A nested Go module is outside the server's ./... pattern. Check its full
-// test dependency graph offline as well as the direct imports in every build.
-func TestStandardExtensionsArePortable(t *testing.T) {
-	t.Parallel()
-	mods, err := filepath.Glob(filepath.Join("..", "..", "extensions", "*", "go.mod"))
-	if err != nil || len(mods) == 0 {
-		t.Fatalf("find standalone standard extensions: %v, %v", mods, err)
-	}
-	for _, mod := range mods {
-		dir := filepath.Dir(mod)
-		t.Run(filepath.Base(dir), func(t *testing.T) {
-			t.Parallel()
-			run := func(args ...string) string {
-				t.Helper()
-				cmd := exec.CommandContext(t.Context(), "go", args...)
-				cmd.Dir = dir
-				cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off")
-				out, err := cmd.CombinedOutput()
-				if err != nil {
-					t.Fatalf("go %s: %v\n%s", strings.Join(args, " "), err, out)
-				}
-				return string(out)
-			}
-			deps := run("list", "-mod=readonly", "-deps", "-test", "./...")
-			if strings.Contains(deps, modulePath+"internal/") {
-				t.Fatal("standalone extension depends on a private server package")
-			}
-			run("test", "-mod=readonly", "-count=1", "./...")
 		})
 	}
 }

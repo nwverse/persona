@@ -61,7 +61,7 @@ export interface TreeProject {
   sessions: Session[];
   folded: boolean;
   /** A pinned direction of the direction tree (#4352) in place of a project: what it has going on the title line. */
-  direction?: { counts: DirectionCounts; running: boolean; secretary: boolean };
+  direction?: { counts: DirectionCounts; running: boolean; executing?: boolean; secretary: boolean };
 }
 
 /** The group of agents on no to-do, "Not on a to-do": its agents directly under it, no repository rows (#6458). */

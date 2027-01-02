@@ -8,14 +8,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 // githubIssueItem is a Needs you comment on issue example/project#12, as the GitHub connector files it.
-func githubIssueItem(id string) *InboxItem {
-	return &InboxItem{ID: id, Source: "github", Kind: KindMention, Tier: TierAction, Title: "Panes stay idle through a running turn",
+func githubIssueItem(id string) *record.InboxItem {
+	return &record.InboxItem{ID: id, Source: "github", Kind: KindMention, Tier: record.TierAction, Title: "Panes stay idle through a running turn",
 		Sender: "reporter", Preview: "Still shows a grey dot while the agent works",
 		Context: "reporter: Still shows a grey dot while the agent works", Last: "12", TriagedAt: "12", UpdatedAt: time.Now(),
 		Connector: &InboxConnector{Thread: "example/project#12", URL: "https://github.com/example/project/issues/12",
@@ -23,15 +26,13 @@ func githubIssueItem(id string) *InboxItem {
 }
 
 // judgeTodo makes an open task with notes for the judge.
-func judgeTodo(t *testing.T, h *inboxHub, title, notes string) Todo {
+func judgeTodo(t *testing.T, h *inboxHub, title, notes string) todobook.Todo {
 	t.Helper()
 	todo, err := h.Service.createTodo(context.Background(), title, "", "conv1", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.Service.todos.mu.Lock()
-	h.Service.todos.todos[todo.ID].Notes = notes
-	h.Service.todos.mu.Unlock()
+	bookEditRow(h.Service, todo.ID, func(t *todobook.Todo) { t.Notes = notes })
 	return todo
 }
 
@@ -43,7 +44,7 @@ func TestInboxJudgeGitHubItemNeedsItsRepository(t *testing.T) {
 			ctx := context.Background()
 			h := agentHub(t)
 			other := judgeTodo(t, h, "Session coverage wrap-up", "Fix the coverage reports from the chat group: AI coding sessions")
-			var mine Todo
+			var mine todobook.Todo
 			if named {
 				mine = judgeTodo(t, h, "Fix idle status dots", "Bug in https://github.com/example/project/issues/9: the node's status")
 			}
@@ -102,7 +103,7 @@ func TestInboxJudgeNeedsEvidence(t *testing.T) {
 			h := agentHub(t)
 			h.in.setModel(fakeModel(t, `{"task_id":"todo_1","evidence":"`+c.evidence+`"}`))
 			it := actionItem("lark:f1:12", time.Now())
-			it.Agent = &InboxAgent{State: AgentQueued}
+			it.Agent = &record.InboxAgent{State: record.AgentQueued}
 			h.Service.inbox.Hold()
 			h.Service.inbox.look().Items()[it.ID] = it
 			h.Service.inbox.Release()
@@ -130,7 +131,7 @@ func TestInboxJudgeThreadNarrowsCandidates(t *testing.T) {
 			it := actionItem("larkcli:thread", time.Now())
 			it.Connector = &InboxConnector{Thread: "larkcli:chat:oc_chat456:thread:omt_thread123",
 				Tags: []connector.Tag{{Key: "chat", Value: "oc_chat456", Name: "Group"}}}
-			it.Agent = &InboxAgent{State: AgentQueued}
+			it.Agent = &record.InboxAgent{State: record.AgentQueued}
 			h.Service.inbox.Hold()
 			h.Service.inbox.look().Items()[it.ID] = it
 			h.Service.inbox.Release()
@@ -158,7 +159,7 @@ func TestInboxStaleGitHubLinkIsCleared(t *testing.T) {
 		t.Fatal(err)
 	}
 	stale, kept := githubIssueItem("github:stale"), githubIssueItem("github:kept")
-	stale.Agent, kept.Agent = &InboxAgent{State: AgentSkipped, TodoID: wrong.ID}, &InboxAgent{State: AgentSkipped, TodoID: right.ID}
+	stale.Agent, kept.Agent = &record.InboxAgent{State: record.AgentSkipped, TodoID: wrong.ID}, &record.InboxAgent{State: record.AgentSkipped, TodoID: right.ID}
 	h.Service.inbox.Hold()
 	h.Service.inbox.look().Items()[stale.ID], h.Service.inbox.look().Items()[kept.ID] = stale, kept
 	h.Service.inbox.Release()
@@ -175,10 +176,11 @@ func TestInboxStaleGitHubLinkIsCleared(t *testing.T) {
 }
 
 func TestInboxScopeOf(t *testing.T) {
-	if sc := inboxScopeOf(&InboxItem{Source: "github", Connector: &InboxConnector{Tags: []connector.Tag{{Key: "repo", Value: "Example/Project"}}}}); sc.repo != "example/project" || len(sc.keys) != 0 || len(inboxScopeOf(&InboxItem{}).keys) != 0 {
-		t.Errorf("repo tag: %+v", sc) // the cases are with taskapp.ResolveInboxScope
+	repo, keys := inboxlink.Scope(&record.InboxItem{Source: "github", Connector: &InboxConnector{Tags: []connector.Tag{{Key: "repo", Value: "Example/Project"}}}})
+	if _, none := inboxlink.Scope(&record.InboxItem{}); repo != "example/project" || len(keys) != 0 || len(none) != 0 {
+		t.Errorf("repo tag: %s %v", repo, keys) // the cases are with taskapp.ResolveInboxScope
 	}
-	if !taskOfRepo(Todo{Agents: []TodoAgent{{Cwd: "/home/u/src/project-fix-12"}}}, "example/project") || taskOfRepo(Todo{Agents: []TodoAgent{{Cwd: "/home/u/src/other"}}}, "example/project") {
+	if !taskOfRepo(todobook.Todo{Agents: []todobook.TodoAgent{{Cwd: "/home/u/src/project-fix-12"}}}, "example/project") || taskOfRepo(todobook.Todo{Agents: []todobook.TodoAgent{{Cwd: "/home/u/src/other"}}}, "example/project") {
 		t.Error("taskOfRepo by working directory")
 	}
 }

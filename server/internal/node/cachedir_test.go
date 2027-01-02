@@ -38,68 +38,6 @@ func cacheEnv(t *testing.T, cache bool) (cacheDir, tmp string) {
 	return cacheDir, tmp
 }
 
-func TestPrivateCacheDirIsTheUsersOwn(t *testing.T) {
-	cache, _ := cacheEnv(t, true)
-	dir, err := localpath.PrivateCacheDir("things")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if dir != filepath.Join(cache, "persona", "things") {
-		t.Fatalf("dir %s, want under %s", dir, cache)
-	}
-	if st, err := os.Stat(dir); err != nil || st.Mode().Perm() != 0o700 {
-		t.Fatalf("dir mode %v (%v), want 0700", st.Mode(), err)
-	}
-}
-
-// A folder others can write to, or a symlink to one, is refused rather than used.
-func TestPrivateCacheDirRefusesAnOpenFolder(t *testing.T) {
-	cache, _ := cacheEnv(t, true)
-	open := filepath.Join(cache, "persona", "things")
-	if err := os.MkdirAll(open, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(open, 0o777); err != nil {
-		t.Fatal(err)
-	}
-	if dir, err := localpath.PrivateCacheDir("things"); err == nil {
-		t.Fatalf("used %s, which others can write to", dir)
-	}
-	elsewhere := t.TempDir()
-	if err := os.Symlink(elsewhere, filepath.Join(cache, "persona", "linked")); err != nil {
-		t.Fatal(err)
-	}
-	if dir, err := localpath.PrivateCacheDir("linked"); err == nil {
-		t.Fatalf("used %s through a symlink", dir)
-	}
-}
-
-// Without a user cache folder the files go to a folder of this process's own in the temp folder, not to a fixed name
-// another user could have made first.
-func TestPrivateCacheDirFallbackIsThisProcesss(t *testing.T) {
-	_, tmp := cacheEnv(t, false)
-	planted := filepath.Join(tmp, "persona-things")
-	if err := os.Mkdir(planted, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(planted, 0o777); err != nil {
-		t.Fatal(err)
-	}
-	dir, err := localpath.PrivateCacheDir("things")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if filepath.Dir(dir) != tmp || dir == planted || !strings.HasPrefix(filepath.Base(dir), "persona-things-") {
-		t.Fatalf("fallback dir %s, want a fresh one in %s", dir, tmp)
-	}
-	if st, err := os.Stat(dir); err != nil || st.Mode().Perm() != 0o700 {
-		t.Fatalf("dir mode %v (%v), want 0700", st.Mode(), err)
-	}
-	if again, err := localpath.PrivateCacheDir("things"); err != nil || again != dir {
-		t.Fatalf("second call %s (%v), want the same %s", again, err, dir)
-	}
-}
-
 // convertFixture is a document to convert with a fake LibreOffice, which counts its runs in calls.
 func convertFixture(t *testing.T) (n *Node, req proto.FileConvertRequest, calls string) {
 	t.Helper()
@@ -119,7 +57,7 @@ func blobFixture(t *testing.T) (*Node, proto.GitBlobRequest) {
 	writeFile(t, filepath.Join(repo, "spec.pdf"), "%PDF-1.4 committed")
 	runPullGit(t, repo, "add", ".")
 	runPullGit(t, repo, "commit", "-m", "one")
-	return &Node{home: repo, state: newState()}, proto.GitBlobRequest{Cwd: repo, Path: "spec.pdf", Rev: "HEAD"}
+	return &Node{home: repo, state: newRecords()}, proto.GitBlobRequest{Cwd: repo, Path: "spec.pdf", Rev: "HEAD"}
 }
 
 // Without a user cache folder, converted copies and old versions go to folders of this process's own, never to the
@@ -141,12 +79,12 @@ func TestFileCachesWithoutUserCacheAreThisProcesss(t *testing.T) {
 	}
 
 	n, req, _ := convertFixture(t)
-	pdf, err := n.convertFile(context.Background(), req)
+	pdf, err := n.filesService().ConvertFile(context.Background(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	bn, breq := blobFixture(t)
-	blob, err := bn.gitBlob(context.Background(), breq)
+	blob, err := gitopsService(bn).GitBlob(context.Background(), breq)
 	if err != nil || blob.Missing {
 		t.Fatalf("blob %+v, %v", blob, err)
 	}
@@ -167,12 +105,12 @@ func TestFileCachesWithoutUserCacheAreThisProcesss(t *testing.T) {
 func TestFileCachesInTheUserCacheRefuseASymlink(t *testing.T) {
 	cache, _ := cacheEnv(t, true)
 	n, req, calls := convertFixture(t)
-	pdf, err := n.convertFile(context.Background(), req)
+	pdf, err := n.filesService().ConvertFile(context.Background(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	bn, breq := blobFixture(t)
-	blob, err := bn.gitBlob(context.Background(), breq)
+	blob, err := gitopsService(bn).GitBlob(context.Background(), breq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,10 +127,10 @@ func TestFileCachesInTheUserCacheRefuseASymlink(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got, err := n.convertFile(context.Background(), req); err == nil {
+	if got, err := n.filesService().ConvertFile(context.Background(), req); err == nil {
 		t.Fatalf("converted into %s through a symlink", got.Path)
 	}
-	if got, err := bn.gitBlob(context.Background(), breq); err == nil {
+	if got, err := gitopsService(bn).GitBlob(context.Background(), breq); err == nil {
 		t.Fatalf("wrote a version to %s through a symlink", got.Path)
 	}
 	if ents, err := os.ReadDir(theirs); err != nil || len(ents) != 0 {
@@ -203,18 +141,18 @@ func TestFileCachesInTheUserCacheRefuseASymlink(t *testing.T) {
 	}
 }
 
-// Opening a cached copy again leaves the revision a download in progress is pinned to alone (usedCached).
+// Opening a cached copy again leaves the revision a download in progress is pinned to alone (machineops/local usedCached).
 func TestFileCacheHitsKeepADownloadGoing(t *testing.T) {
 	cacheEnv(t, true)
 	n, req, _ := convertFixture(t)
 	bn, breq := blobFixture(t)
 	open := func() map[string]string {
 		t.Helper()
-		pdf, err := n.convertFile(context.Background(), req)
+		pdf, err := n.filesService().ConvertFile(context.Background(), req)
 		if err != nil {
 			t.Fatal(err)
 		}
-		blob, err := bn.gitBlob(context.Background(), breq)
+		blob, err := gitopsService(bn).GitBlob(context.Background(), breq)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -223,7 +161,7 @@ func TestFileCacheHitsKeepADownloadGoing(t *testing.T) {
 	paths := open()
 	revs := map[string]string{}
 	for name, path := range paths {
-		head, err := n.readFileChunk(proto.FileChunkRequest{Path: path})
+		head, err := n.filesService().ReadChunk(proto.FileChunkRequest{Path: path})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -231,7 +169,7 @@ func TestFileCacheHitsKeepADownloadGoing(t *testing.T) {
 	}
 	open() // another client opens both while the first one reads them
 	for name, path := range paths {
-		if _, err := n.readFileChunk(proto.FileChunkRequest{Path: path, Length: 4, Revision: revs[name]}); err != nil {
+		if _, err := n.filesService().ReadChunk(proto.FileChunkRequest{Path: path, Length: 4, Revision: revs[name]}); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 	}

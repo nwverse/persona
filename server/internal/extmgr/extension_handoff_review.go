@@ -59,6 +59,8 @@ func (h *Manager) handoffReview(ctx context.Context, l i18n.Lang, p *extension.E
 	switch {
 	case item.Problem != "":
 		line.Detail = item.Problem
+	case item.individual:
+		line.Detail = i18n.T(l, "hub-extension_autoupgrade.handoff_individual")
 	case !item.Upgradable && p.PendingBuiltin != nil: // its package fits once the built-in's own permissions are approved
 		line.Detail = i18n.T(l, "extension-status.pending_permissions")
 	case !item.Upgradable:
@@ -79,7 +81,7 @@ func (h *Manager) handoffReview(ctx context.Context, l i18n.Lang, p *extension.E
 func (h *Manager) saveConfirmedBuiltin(ctx context.Context, id, preview, digest, actor string) error {
 	reg := h.extensions.reg
 	p, pv := reg.SnapshotExact(id), reg.PreviewOf(preview)
-	if p == nil || !p.Record.MemoryOnlyBuiltin() || pv == nil || !pv.Upgrade || pv.UpgradeID() != id || digest == "" || pv.Digest != digest {
+	if p == nil || !p.Record.MemoryOnlyBuiltin() || !p.Record.Enabled || pv == nil || !pv.Upgrade || pv.UpgradeID() != id || digest == "" || pv.Digest != digest {
 		return nil
 	}
 	return reg.SetEnabled(ctx, id, p.Record.Enabled, actor)

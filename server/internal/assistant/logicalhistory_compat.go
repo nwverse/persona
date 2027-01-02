@@ -64,7 +64,7 @@ func (s *Service) durableHistory() *durablehistory.Component {
 				if !known {
 					return nil, false
 				}
-				if m, ok := s.fleetMachine(machine); ok {
+				if m, ok := s.fleetMachineByID(machine, false); ok {
 					for i := range list {
 						list[i].Assistant = fleetIsAssistant(m, list[i])
 					}
@@ -74,7 +74,7 @@ func (s *Service) durableHistory() *durablehistory.Component {
 			list, err := s.sessions(ctx, machine)
 			return list, err == nil
 		},
-		LogicalConversation: s.historyLogicalConversation,
+		LogicalConversation: s.HistoryLogicalConversation,
 		ObserveLogical: func(ctx context.Context, machine, sid, previous, history string, end int, revision int64) error {
 			logical, ok := s.store().(logicalhistory.LogicalConversationStore)
 			if !ok {
@@ -99,7 +99,7 @@ func (s *Service) durableHistory() *durablehistory.Component {
 			s.logicalHistory().ApplyIndexRevisions(machine, map[string]int64{sid: revision})
 			return nil
 		},
-		PhysicalAliases: s.physicalAliases,
+		PhysicalAliases: s.PhysicalAliases,
 		SameMachine:     s.physicalSameMachine,
 		Shadows: func(ctx context.Context) func(machine, sid string) bool {
 			cfg := s.settings(ctx)

@@ -15,7 +15,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -60,8 +63,10 @@ func TestProjectReviewManagerRestart(t *testing.T) {
 		}
 		turn := []proto.Item{{ID: "finished", Kind: "turn_duration", TS: reviewTestTime, TurnDuration: &proto.TurnDuration{TurnID: "turn-1"}}}
 		end, named := turnEndOf(turn)
-		s.takeTurn(ctx, todo, a, turn, end, named, reviewTestTime.Add(-time.Minute), turnDone)
-		s.takeTurn(ctx, todo, a, turn, end, named, reviewTestTime.Add(-time.Minute), turnDone)
+		for range 2 {
+			s.tasks.turns.Take(ctx, todo.ID, todo.ReopenedAt, a, turn, end, named, reviewTestTime.Add(-time.Minute), turns.Done, "", "",
+				func(end turns.TurnClose, state string) { s.projectReviewTurn(ctx, todo, a, end, state) })
+		}
 
 		a.UpdatedAt = reviewTestTime.Add(time.Minute)
 		a.Status = proto.StatusBlocked
@@ -90,10 +95,10 @@ func TestProjectReviewManagerRestart(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("new dispatch did not survive restart: %v %v", ok, err)
 	}
-	todo.Supervision = &Supervision{ExpectMinutes: 1}
+	todo.Supervision = &todobook.Supervision{ExpectMinutes: 1}
 	agents := []proto.Session{a}
 	signals := watchSignals(todo, agents, a.UpdatedAt.Add(24*time.Hour))
-	if len(signals) != 1 || signals[0].Kind != sigStalled {
+	if len(signals) != 1 || signals[0].Kind != supervisequeue.SigStalled {
 		t.Fatalf("no watchdog evidence: %+v", signals)
 	}
 	s.projectReviewStall(ctx, signals[0], agents)
@@ -179,13 +184,13 @@ func TestProjectReviewManagerRestart(t *testing.T) {
 	if _, ok, err := store.NextProjectReview(ctx, string(target)); err != nil || ok {
 		t.Fatalf("late delivery after replay: %v %v", ok, err)
 	}
-	if tsk, ok := s.todoNow(todo.ID); !ok || tsk.DoneAt != nil {
+	if tsk, ok := s.book().Now(todo.ID); !ok || tsk.DoneAt != nil {
 		t.Fatalf("delivery changed acceptance: %+v", tsk)
 	}
 	t.Log("capture subprocess exited; dynamic task state restored; four receipts matched across pages after service restart and a newer turn; transport success alone held the queue")
 }
 
-func reviewNewTask(t *testing.T, s *Service, project, id string, agent SessionRef) Todo {
+func reviewNewTask(t *testing.T, s *Service, project, id string, agent SessionRef) todobook.Todo {
 	t.Helper()
 	ctx := context.Background()
 	task, err := s.createTaskTodoAs(ctx, id, id, "", "main", "plan-test", project, "", "", "")
@@ -195,7 +200,7 @@ func reviewNewTask(t *testing.T, s *Service, project, id string, agent SessionRe
 	if err := s.linkTodoAgent(ctx, task.ID, agent.MachineID, agent.SessionID, "", "", "codex"); err != nil {
 		t.Fatal(err)
 	}
-	task, _ = s.todoNow(task.ID)
+	task, _ = s.book().Now(task.ID)
 	return task
 }
 
@@ -227,7 +232,7 @@ func TestProjectReviewDynamicScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	row := proto.Session{MachineID: reviewSource.MachineID, SessionID: reviewSource.SessionID}
-	s.projectReviewTurn(ctx, alpha, row, turnClose{Key: "old-turn", At: reviewTestTime}, turnDone)
+	s.projectReviewTurn(ctx, alpha, row, turns.TurnClose{Key: "old-turn", At: reviewTestTime}, turns.Done)
 	// The author withdraws alpha after it was queued. No previously authorized refs may leave the manager.
 	s.projectReview.Projects = nil
 	for i := 0; i < 5; i++ {
@@ -260,10 +265,10 @@ func TestProjectReviewDynamicScope(t *testing.T) {
 	if err := s.linkTodoAgent(ctx, alpha.ID, replacement.MachineID, replacement.SessionID, "", "", "codex"); err != nil {
 		t.Fatal(err)
 	}
-	alpha, _ = s.todoNow(alpha.ID)
-	s.projectReviewTurn(ctx, alpha, row, turnClose{Key: "released-agent", At: reviewTestTime}, turnDone)
+	alpha, _ = s.book().Now(alpha.ID)
+	s.projectReviewTurn(ctx, alpha, row, turns.TurnClose{Key: "released-agent", At: reviewTestTime}, turns.Done)
 	row.SessionID = replacement.SessionID
-	s.projectReviewTurn(ctx, alpha, row, turnClose{Key: "replacement-done", At: reviewTestTime}, turnDone)
+	s.projectReviewTurn(ctx, alpha, row, turns.TurnClose{Key: "replacement-done", At: reviewTestTime}, turns.Done)
 	next, ok, err := store.NextProjectReview(ctx, string(target))
 	if err != nil || !ok || !strings.Contains(string(next.Event), "replacement-done") || !strings.Contains(string(next.Event), alpha.ID) {
 		t.Fatalf("replacement's event did not retain project attribution: %+v %v", next, err)
@@ -289,13 +294,13 @@ func TestProjectReviewDynamicScope(t *testing.T) {
 	looseAgent := SessionRef{MachineID: "box", SessionID: "unassigned"}
 	loose := reviewNewTask(t, s, "", "todo_unassigned", looseAgent)
 	looseRow := proto.Session{MachineID: looseAgent.MachineID, SessionID: looseAgent.SessionID}
-	end := turnClose{Key: "unassigned-done", At: reviewTestTime}
-	s.projectReviewTurn(ctx, loose, looseRow, end, turnDone)
+	end := turns.TurnClose{Key: "unassigned-done", At: reviewTestTime}
+	s.projectReviewTurn(ctx, loose, looseRow, end, turns.Done)
 	if _, ok, err := store.NextProjectReview(ctx, string(target)); err != nil || ok {
 		t.Fatalf("unassigned task reported without opt-in: %v %v", ok, err)
 	}
 	s.projectReview.ReviewUnassigned = true
-	s.projectReviewTurn(ctx, loose, looseRow, end, turnDone)
+	s.projectReviewTurn(ctx, loose, looseRow, end, turns.Done)
 	next, ok, err = store.NextProjectReview(ctx, string(target))
 	if err != nil || !ok || !strings.Contains(string(next.Event), "unassigned-done") {
 		t.Fatalf("opted-in unassigned task did not produce triage: %s %v %v", next.Event, ok, err)
@@ -372,7 +377,7 @@ func TestProjectReviewOwnerInputAssignmentEpoch(t *testing.T) {
 	if _, err := s.editTodo(ctx, alpha.ID, db.TodoEdit{Notes: &notes}); err != nil {
 		t.Fatal(err)
 	}
-	if updated, _ := s.todoNow(alpha.ID); !linked.Before(updated.UpdatedAt) {
+	if updated, _ := s.book().Now(alpha.ID); !linked.Before(updated.UpdatedAt) {
 		t.Fatalf("fixture: the edit did not move UpdatedAt past the link: %v %v", linked, updated.UpdatedAt)
 	}
 	cases := []struct {
@@ -424,7 +429,7 @@ func TestProjectReviewDowngradeAfterReservation(t *testing.T) {
 	if !proto.PositionalItemID("line12#0") {
 		t.Fatal("fixture: not a positional item id")
 	}
-	s.projectReviewTurn(ctx, alpha, row, turnClose{Key: "line12#0", At: reviewTestTime}, turnInterrupted)
+	s.projectReviewTurn(ctx, alpha, row, turns.TurnClose{Key: "line12#0", At: reviewTestTime}, turns.Interrupted)
 	e, ok, err := store.NextProjectReview(ctx, string(target))
 	if err != nil || !ok || !strings.Contains(string(e.Event), `"reference": "line12#0"`) || !strings.Contains(string(e.Event), "execution_interrupted") {
 		t.Fatalf("interrupted Codex turn not queued: %s %v %v", e.Event, ok, err)
@@ -473,7 +478,7 @@ func TestProjectReviewNodeTimesBeforeTheLink(t *testing.T) {
 	alpha := reviewNewTask(t, s, "alpha", "todo_node_clock", reviewSource)
 	early := alpha.Agents[0].LinkedAt.Add(-30 * time.Second)
 	row := proto.Session{MachineID: reviewSource.MachineID, SessionID: reviewSource.SessionID, UpdatedAt: early}
-	s.projectReviewTurn(ctx, alpha, row, turnClose{Key: "fast-first-turn", At: early}, turnDone)
+	s.projectReviewTurn(ctx, alpha, row, turns.TurnClose{Key: "fast-first-turn", At: early}, turns.Done)
 	row.Status = proto.StatusBlocked
 	s.projectReviewSession(ctx, row, proto.StatusWorking)
 	// Its own task: a blocking episode that is already open absorbs another blocking event.
@@ -481,7 +486,7 @@ func TestProjectReviewNodeTimesBeforeTheLink(t *testing.T) {
 	still := reviewNewTask(t, s, "alpha", "todo_node_clock_stall", quiet)
 	idle := proto.Session{MachineID: quiet.MachineID, SessionID: quiet.SessionID, UpdatedAt: still.Agents[0].LinkedAt.Add(-time.Minute),
 		Status: proto.StatusWorking}
-	stall := superviseSignal{Todo: still.ID, Kind: sigStalled, Key: "stalled-since-early", Machine: quiet.MachineID, Session: quiet.SessionID}
+	stall := supervisequeue.Signal{Todo: still.ID, Kind: supervisequeue.SigStalled, Key: "stalled-since-early", Machine: quiet.MachineID, Session: quiet.SessionID}
 	s.projectReviewStall(ctx, stall, []proto.Session{idle})
 	for _, want := range [][2]string{{alpha.ID, "fast-first-turn"}, {alpha.ID, "waiting_for_owner"}, {still.ID, "stalled-since-early"}} {
 		next, ok, err := store.NextProjectReview(ctx, string(target))
@@ -495,8 +500,8 @@ func TestProjectReviewNodeTimesBeforeTheLink(t *testing.T) {
 	if err := s.releaseStoppedAgents(ctx, alpha.ID, alpha.Agents); err != nil {
 		t.Fatal(err)
 	}
-	alpha, _ = s.todoNow(alpha.ID)
-	s.projectReviewTurn(ctx, alpha, row, turnClose{Key: "after-release", At: reviewTestTime}, turnDone)
+	alpha, _ = s.book().Now(alpha.ID)
+	s.projectReviewTurn(ctx, alpha, row, turns.TurnClose{Key: "after-release", At: reviewTestTime}, turns.Done)
 	if next, ok, err := store.NextProjectReview(ctx, string(target)); err != nil || ok {
 		t.Fatalf("a released agent's turn was queued: %s %v %v", next.Event, ok, err)
 	}

@@ -18,8 +18,8 @@ func TestDeploymentMachineResponsesAndReplay(t *testing.T) {
 	rawError := i18n.T(i18n.Default, "devices-deploy.hub_changed")
 	m := newMachine(h, MachineConfig{ID: "example-deploy", Name: "Example", Kind: kindLink})
 	m.snap = &proto.Machine{ID: m.cfg.ID, Name: m.cfg.Name, DeployError: rawError, DeployReason: i18n.T(i18n.Default, "devices-deploy.node_temporary")}
-	h.machines = []*Machine{m}
-	h.byID = map[string]*Machine{m.cfg.ID: m}
+	h.reg().ReplaceRosterOrder([]*Machine{m})
+	h.reg().ReplaceRosterIndex(map[string]*Machine{m.cfg.ID: m})
 	en := &client{hub: h, role: roleFull, out: make(chan []byte, 32), acceptLang: i18n.En}
 	ja := &client{hub: h, out: make(chan []byte, 32), acceptLang: i18n.Ja}
 	h.clients = map[*client]struct{}{en: {}, ja: {}}
@@ -51,7 +51,8 @@ func TestDeploymentMachineResponsesAndReplay(t *testing.T) {
 	// An event recorded in Chinese is localized again during resume, without changing event_seq.
 	resumed := &client{hub: h, out: make(chan []byte, 8), acceptLang: i18n.Ja}
 	h.mu.Lock()
-	h.helloLocked(resumed, wsHello{Type: "hello"}, h.events.stream, 0, true)
+	stream, _, _, _ := h.replay.Resume("", 0, false, randomHex)
+	h.helloLocked(resumed, wsHello{Type: "hello"}, stream, 0, true)
 	h.mu.Unlock()
 	<-resumed.out // hello
 	read(resumed, i18n.Ja)
@@ -118,8 +119,8 @@ func TestComputerBrowserSnapshotsUseConnectionLanguage(t *testing.T) {
 	computer, _ := json.Marshal(source.Computer)
 	browser, _ := json.Marshal(source.Browser)
 	h.ext.report.Store(&extwire.Report{Machines: map[string]extwire.MachineExtras{"example": {Computer: computer, Browser: browser}}})
-	h.machines = []*Machine{m}
-	h.byID = map[string]*Machine{"example": m}
+	h.reg().ReplaceRosterOrder([]*Machine{m})
+	h.reg().ReplaceRosterIndex(map[string]*Machine{"example": m})
 	clients := map[i18n.Lang]*client{}
 	h.clients = map[*client]struct{}{}
 	for _, l := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
@@ -160,7 +161,8 @@ func TestComputerBrowserSnapshotsUseConnectionLanguage(t *testing.T) {
 	}
 	resumed := &client{hub: h, out: make(chan []byte, 8), acceptLang: i18n.Ja}
 	h.mu.Lock()
-	h.helloLocked(resumed, wsHello{Type: "hello"}, h.events.stream, 0, true)
+	stream, _, _, _ := h.replay.Resume("", 0, false, randomHex)
+	h.helloLocked(resumed, wsHello{Type: "hello"}, stream, 0, true)
 	h.mu.Unlock()
 	<-resumed.out
 	var replay struct {

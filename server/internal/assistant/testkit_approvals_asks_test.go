@@ -17,13 +17,16 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/direction/directiontest"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -78,7 +81,7 @@ func startPreparedTest(t *testing.T, ft *fleetTest, id, replacement string, appl
 		ToolName: "persona_settings", Summary: "Change the example setting", ExpiresAt: time.Now().Add(time.Hour)}
 	done := make(chan preparedTestResult, 1)
 	go func() {
-		out, err := ft.s.waitPreparedCard(context.Background(), ix, approvalops.Operation{Replacement: replacement, Apply: apply})
+		out, err := preparedFor(ft.s).Wait(context.Background(), ix, approvalops.Operation{Replacement: replacement, Apply: apply})
 		done <- preparedTestResult{out: out, err: err}
 	}()
 	ft.waitPending(1)
@@ -223,7 +226,7 @@ func startPreparedInteraction(t *testing.T, ft *fleetTest, ix proto.Interaction,
 	}
 	done := make(chan preparedTestResult, 1)
 	go func() {
-		out, err := ft.s.waitPreparedCard(context.Background(), ix, op)
+		out, err := preparedFor(ft.s).Wait(context.Background(), ix, op)
 		done <- preparedTestResult{out: out, err: err}
 	}()
 	ft.waitPending(1)
@@ -366,7 +369,7 @@ const assistantHome = "/home/u/.persona/assistant"
 // the main conversation conv1 supervises it and no leader is configured), its agents s1 and s2 on mac.
 type routeEnv struct {
 	*fleetTest
-	todo        Todo
+	todo        todobook.Todo
 	agents      []proto.Session // mac's sessions
 	raiseCtx    context.Context
 	raiseCancel context.CancelFunc
@@ -436,7 +439,7 @@ func newRouteEnvBuilt(t *testing.T, st Store, leaders bool, server func(convs []
 			v.Leaders, supervisor = []string{"lead1"}, "lead1"
 		} else {
 			off := false
-			v.MainTasksQuiet = &off // its card is pushed, as any non-quiet task's
+			v.TaskQuiet.Turn(off) // its card is pushed, as any non-quiet task's
 		}
 	})
 	todo, err := s.createTodo(ctx, "修登录崩溃", "iPad 横屏时登录页崩溃", supervisor, "")
@@ -554,7 +557,7 @@ func (e *routeEnv) noticeWith(to, want string) string {
 func (e *routeEnv) noticeIn(to, want string) string {
 	e.t.Helper()
 	n := e.noticeWith(to, want)
-	waitFor(e.t, to+"'s relay queue to empty", func() bool { return e.s.queuedFor(to) == 0 })
+	waitFor(e.t, to+"'s relay queue to empty", func() bool { return e.s.relays.QueueCount(to) == 0 })
 	return n
 }
 
@@ -696,7 +699,7 @@ func outwardReceipts(t *testing.T, st Store) []outwardReceipt {
 type outboundMemoryStore struct {
 	*inboxMemStore
 	auditMu      sync.Mutex
-	audit        []db.SentAsUser
+	audit        []connectorwire.SentAsUser
 	failAudit    bool
 	failOutcome  bool
 	claims       map[string]string
@@ -706,7 +709,7 @@ type outboundMemoryStore struct {
 
 func (st *outboundMemoryStore) Setting(ctx context.Context, key string, out any) (bool, error) {
 	found, err := st.inboxMemStore.Setting(ctx, key, out)
-	if key == outboundIdentityKey && st.identityRead != nil {
+	if key == standing.IdentityKey && st.identityRead != nil {
 		select {
 		case st.identityRead <- struct{}{}:
 		default:
@@ -714,7 +717,6 @@ func (st *outboundMemoryStore) Setting(ctx context.Context, key string, out any)
 	}
 	return found, err
 }
-
 func (st *outboundMemoryStore) ClaimSend(_ context.Context, id, _, _ string) (string, error) {
 	st.auditMu.Lock()
 	defer st.auditMu.Unlock()
@@ -727,7 +729,6 @@ func (st *outboundMemoryStore) ClaimSend(_ context.Context, id, _, _ string) (st
 	}
 	return before, nil
 }
-
 func (st *outboundMemoryStore) SendState(_ context.Context, id string) (string, error) {
 	st.auditMu.Lock()
 	defer st.auditMu.Unlock()
@@ -752,7 +753,7 @@ func (st *outboundMemoryStore) SettleSend(_ context.Context, id, state string) e
 }
 
 func (st *outboundMemoryStore) CompareSetting(ctx context.Context, key string, revision int64, value any) (bool, error) {
-	var before StandingAuthorizations
+	var before standing.StandingAuthorizations
 	_, err := st.Setting(ctx, key, &before)
 	if err != nil || before.Revision != revision {
 		return false, err
@@ -760,7 +761,7 @@ func (st *outboundMemoryStore) CompareSetting(ctx context.Context, key string, r
 	return true, st.PutSetting(ctx, key, value)
 }
 
-func (st *outboundMemoryStore) RecordSentAsUser(_ context.Context, row db.SentAsUser) (id int64, err error) {
+func (st *outboundMemoryStore) RecordSentAsUser(_ context.Context, row connectorwire.SentAsUser) (id int64, err error) {
 	defer func() {
 		if err == nil && st.afterRecord != nil {
 			err = st.afterRecord()
@@ -848,7 +849,7 @@ func (c *outboundConnector) ReplyRef(ctx context.Context, reply connector.InboxR
 	return fmt.Sprintf("om_example_sent_%d", len(c.got)), nil
 }
 
-func outboundTestHub(t *testing.T) (*inboxHub, *outboundMemoryStore, *outboundConnector, *InboxItem) {
+func outboundTestHub(t *testing.T) (*inboxHub, *outboundMemoryStore, *outboundConnector, *record.InboxItem) {
 	t.Helper()
 	h, _, it := handledHub(t)
 	st := &outboundMemoryStore{inboxMemStore: h.st}
@@ -981,13 +982,13 @@ func (q *questionFaults) store(m *fleetMem) *fleetOver {
 	}}
 }
 
-func requestTestPiece(t *testing.T, service *Service, root Todo, title string, after ...string) Todo {
+func requestTestPiece(t *testing.T, service *Service, root todobook.Todo, title string, after ...string) todobook.Todo {
 	t.Helper()
 	pieceTool(t, service, "conv1", "todo_create", map[string]any{"title": title, "part_of": root.ID, "after": after})
 	return mustTodo(t, service, title)
 }
 
-func requestTestPlan(t *testing.T, service *Service, pieces ...Todo) *TaskPlan {
+func requestTestPlan(t *testing.T, service *Service, pieces ...todobook.Todo) *TaskPlan {
 	t.Helper()
 	var tasks []PlanTask
 	for _, piece := range pieces {
@@ -1010,7 +1011,7 @@ func requestTestPlan(t *testing.T, service *Service, pieces ...Todo) *TaskPlan {
 	return readonlyFeedPlan(t, service, "conv1")
 }
 
-func requestTestSetup(t *testing.T, env *todoEnv) Todo {
+func requestTestSetup(t *testing.T, env *todoEnv) todobook.Todo {
 	t.Helper()
 	env.f.launcherList = []proto.Launcher{{Name: "claude", Agent: "claude"}}
 	setSettings(t, env.s, func(settings *Settings) { settings.Main = "conv1" })
@@ -1037,7 +1038,7 @@ func startMessageSendCard(t *testing.T, s *Service, machine, session, raw string
 }
 
 // lastAudit is the last sent-as-user row the store kept, with its let_through.
-func (st *outboundMemoryStore) lastAudit() (db.SentAsUser, map[string]string) {
+func (st *outboundMemoryStore) lastAudit() (connectorwire.SentAsUser, map[string]string) {
 	st.auditMu.Lock()
 	defer st.auditMu.Unlock()
 	var lt map[string]string
@@ -1062,9 +1063,8 @@ func claimAnswer(t testing.TB, s *Service, id string, r proto.Resolution, saving
 	return got.Card()
 }
 
-// cancelPrepared ends the approval pending under id, if there still is one, as a test that is over does.
 func cancelPrepared(s *Service, id string) {
 	if card, _ := s.fleet.cards.PinNamed(id); card != nil {
-		resolveFlow.EndApproval(resolvePortFor(s), card, cardbook.NewEnding("cancelled", "", "test cleanup"))
+		(approvaldurable.ResolveFlow{}).EndApproval(resolvePortFor(s), card, cardbook.NewEnding("cancelled", "", "test cleanup"))
 	}
 }

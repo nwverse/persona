@@ -346,3 +346,96 @@ func TestMainTrayExcludeDirectionTasks(t *testing.T) {
 		t.Fatalf("direction tray lost its own items: %+v", dirOn)
 	}
 }
+
+func TestStartFailureIgnoresStalePlanErrorOnClosedOrCancelledTodo(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	doneAt := now.Add(-2 * time.Hour)
+	plans := map[string]assistantwire.TrayPlan{
+		"plan-1": {
+			ID:           "plan-1",
+			Conversation: "main",
+			State:        "started",
+			CreatedAt:    now.Add(-3 * time.Hour),
+			Tasks: []assistantwire.TrayPlanTask{
+				{TodoID: "t-done", Error: "Codex paused on Hooks need review"},
+				{TodoID: "t-cancelled", Error: "Codex paused on Hooks need review"},
+			},
+		},
+	}
+	doneTodo := &todo{
+		ID:        "t-done",
+		Title:     "Deploy release",
+		Origin:    "main",
+		PlanID:    "plan-1",
+		DoneAt:    doneAt,
+		DoneBy:    "review",
+		CreatedAt: now.Add(-3 * time.Hour),
+		UpdatedAt: doneAt,
+	}
+	cancelledTodo := &todo{
+		ID:          "t-cancelled",
+		Title:       "Cancelled deploy",
+		Origin:      "main",
+		PlanID:      "plan-1",
+		DoneAt:      doneAt,
+		CancelledAt: doneAt,
+		DoneBy:      "cancelled",
+		CreatedAt:   now.Add(-3 * time.Hour),
+		UpdatedAt:   doneAt,
+	}
+	if startFailure(doneTodo, plans) {
+		t.Fatal("startFailure returned true for a completed todo with a stale plan task error")
+	}
+	if startFailure(cancelledTodo, plans) {
+		t.Fatal("startFailure returned true for a cancelled todo with a stale plan task error")
+	}
+	in := assistantwire.TrayInput{
+		Conversation: "main",
+		Main:         "main",
+		Now:          now,
+		Todos:        []assistantwire.TrayTodo{*doneTodo, *cancelledTodo},
+		Plans:        plans,
+	}
+	b := newBook(nil, nil, now, false)
+	split := b.splitAnalysis(&in, time.UTC, Analyze(in.Todos, now))
+	if len(split.needsYou) != 0 {
+		t.Fatalf("closed/cancelled todos with stale plan errors leaked into NeedsYou: %v", keys(split.needsYou))
+	}
+}
+
+func TestStartFailureKeepsOnlyRetryableTaskErrors(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	at := now.Add(-time.Hour)
+	// A failed launch also stamps DoneAt. The last task still needs a retry.
+	todos := []assistantwire.TrayTodo{
+		{ID: "accepted", Origin: "main", DoneAt: at, DoneBy: "review", UpdatedAt: at, StartError: "offline"},
+		{ID: "cancelled", Origin: "main", DoneAt: at, DoneBy: "cancelled", UpdatedAt: at, StartError: "offline"},
+		{ID: "marked", Origin: "main", CancelledAt: at, UpdatedAt: at, StartError: "offline"},
+		{ID: "retry", Origin: "main", DoneAt: at, UpdatedAt: at, StartError: "offline"},
+	}
+	for i := range todos {
+		td := &todos[i]
+		if got := startFailure(td, nil); got != (td.ID == "retry") {
+			t.Errorf("%s: startFailure = %v", td.ID, got)
+		}
+	}
+	for _, withView := range []bool{false, true} {
+		if withView {
+			for i := range todos {
+				todos[i].View = &assistantwire.TodoSummary{
+					Section: assistantwire.TodoListSectionNeedsYou, Reason: assistantwire.TodoReasonFailedStart,
+				}
+			}
+		}
+		in := assistantwire.TrayInput{Conversation: "main", Main: "main", Now: now, Todos: todos}
+		b := newBook(nil, nil, now, false)
+		split := b.splitAnalysis(&in, time.UTC, Analyze(in.Todos, now))
+		if got := keys(split.needsYou); !slices.Equal(got, []string{"task:retry"}) || split.needsYou[0].status != statusFailed {
+			t.Errorf("withView=%v: Needs You = %v, want only the retryable failure", withView, got)
+		}
+		finished := Sort(in, time.UTC).Finished
+		if finished.N != 1 || len(finished.Rows) != 1 || finished.Rows[0].Key != "task:accepted" {
+			t.Errorf("withView=%v: Finished = %+v, want one accepted task", withView, finished)
+		}
+	}
+}

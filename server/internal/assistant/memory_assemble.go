@@ -28,7 +28,7 @@ type assembleFor struct {
 	MemoryRole        string
 	MemoryNow         time.Time
 	MemoryLang        string
-	MemoryTodoClosed  func(string) bool
+	MemoryTodoState   func(string) int
 	renderStanding    bool
 	handoffRules      bool
 }
@@ -44,7 +44,7 @@ type assembled struct {
 // memoryAssembly projects the manager's policy into the shared memory selector.
 func memoryAssembly(f assembleFor) memoryapp.Assembly {
 	return memoryapp.NewAssembly(f.Scene, int(f.Role), f.Query).WithSource(f.Space, f.SpaceKnown, f.Topic, f.TopicKnown).
-		WithMemory(f.MemoryCheck, f.MemoryPlace, f.MemoryMain, f.MemoryRole, f.MemoryNow, f.MemoryLang, f.MemoryTodoClosed).WithBudget(f.ExtensionStanding, f.renderStanding)
+		WithMemory(f.MemoryCheck, f.MemoryPlace, f.MemoryMain, f.MemoryRole, f.MemoryNow, f.MemoryLang, f.MemoryTodoState).WithBudget(f.ExtensionStanding, f.renderStanding)
 }
 func memoryUsage(info infoUse, sc scene) usageRule { return usage(info, sc, extensionGrant{}) }
 func assembleEntries(entries []proto.AssistantEntry, f assembleFor, info func(proto.AssistantEntry) infoUse) assembled {
@@ -140,7 +140,7 @@ func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, 
 		project = p.Projects[0]
 	}
 	outward := isOutwardReader(ctx) || s.outwardReader(memoryapp.WithTrustedStartContext(ctx), s.settings(ctx).MachineID, session)
-	bg := s.isBackgroundSession(ctx, session) || s.isInboxSession(ctx, session) || s.runsScheduledTask(ctx, session) || s.schedule().CleanRoundSession(session)
+	bg := s.isBackgroundSession(ctx, session) || s.isInboxSession(ctx, session) || s.runsScheduledTask(ctx, session)
 	f.Scene = memoryapp.NewScene(sp, p.Domain, p.Projects, p.Assembly).WithQuery(f.Query).WithCallerScene(memoryapp.ResolveAssemblyCallerScene(f.Role, role, sp, spKnown, p.Domain, outward, bg)).WithRecallTopic(f.Role, f.TopicKnown, f.Topic)
 	if taskContext && f.Role == memoryapp.RoleStanding {
 		f.Scene = f.Scene.ForTask()
@@ -155,17 +155,7 @@ func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, 
 		return
 	}
 	f.MemoryNow = time.Now().In(s.location(ctx))
-	f.MemoryTodoClosed = func(ref string) bool {
-		if ref == "" {
-			return false
-		}
-		st, ok := s.store().(todoStore)
-		if !ok {
-			return false
-		}
-		row, err := st.GetTodo(ctx, ref)
-		return err == nil && row != nil && row.DoneAt != nil
-	}
+	f.MemoryTodoState = func(ref string) int { return memoryapp.TodoState(ctx, s.store(), ref, time.Now().In(s.location(ctx))) }
 }
 
 // journalMemory records one section's extension ids; off/no-DB/no-entry is a no-op and errors never change memory.

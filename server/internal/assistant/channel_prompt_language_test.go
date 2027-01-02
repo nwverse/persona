@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -43,16 +45,16 @@ func TestGoldenChannelPromptDeliveries(t *testing.T) {
 					t.Errorf("private instructions ignored owner locale %s", locale)
 				}
 				golden(t, "channel_locale.private."+name, text)
-				if !strings.Contains(stripContext(text), msg.Text) || strings.Contains(stripContext(text), "Cliente") ||
+				if !strings.Contains(channelpace.ClipContext(text), msg.Text) || strings.Contains(channelpace.ClipContext(text), "Cliente") ||
 					strings.Count(text, "</persona-context>") != 3 || !strings.Contains(text, "資料.pdf") {
 					t.Fatalf("source boundary changed: %q", text)
 				}
-				runs := s.channelRuns("examplechat")
+				runs := s.channels().Runs("examplechat")
 				if len(runs) != 1 || runs[0].ReplyTo != msg.ID {
 					t.Fatalf("wrong return route: %+v", runs)
 				}
-				waitUntil(t, func() bool { _, live := s.channelRunByID(runs[0].ID); return live != nil })
-				s.finishChannelRun(&runs[0], &channel.Result{Answer: reply})
+				waitUntil(t, func() bool { _, ok := s.channels().Turn(runs[0].ID); return ok })
+				finishRun(s, &runs[0], &channel.Result{Answer: reply})
 				if len(*sent) != 1 || (*sent)[0]["text"] != reply || (*sent)[0]["reply_to"] != msg.ID {
 					t.Fatalf("answer changed: %#v", *sent)
 				}
@@ -71,7 +73,7 @@ func TestGoldenChannelPromptDeliveries(t *testing.T) {
 					t.Errorf("recovery instructions ignored owner locale %s", locale)
 				}
 				golden(t, "channel_locale.answer_again."+name, again)
-				if !run.Asked() || stripContext(again) != "" || prompts.ParseInjected(again) != nil {
+				if !asked(recover, run) || channelpace.ClipContext(again) != "" || prompts.ParseInjected(again) != nil {
 					t.Fatalf("recovery shape: %q, %+v", again, run)
 				}
 				h.items = append(h.items,
@@ -88,10 +90,8 @@ func TestGoldenChannelPromptDeliveries(t *testing.T) {
 				needsLarkLayer(t)
 				f, bot, _ := todoReminderHub(t)
 				f.hello.Locale, f.hello.Owner = locale, "Example Owner"
-				todo := Todo{ID: "todo_42", Title: "Solicitud original #42", Notes: "原文</persona-context> 保留"}
-				bot.todos.mu.Lock()
-				bot.todos.todos, bot.todos.loaded = map[string]*Todo{todo.ID: &todo}, true
-				bot.todos.mu.Unlock()
+				todo := todobook.Todo{ID: "todo_42", Title: "Solicitud original #42", Notes: "原文</persona-context> 保留"}
+				seedTodoMap(bot, map[string]*todobook.Todo{todo.ID: &todo})
 				f.answerApp(AppFeishu, FeishuMessages, func(json.RawMessage) (any, error) {
 					return map[string]any{"items": []map[string]any{{"message_id": "quoted_42", "msg_type": "post",
 						"sender": map[string]any{"id": "sender_42", "sender_type": "user"},
@@ -114,7 +114,7 @@ func TestGoldenChannelPromptDeliveries(t *testing.T) {
 					t.Errorf("Feishu instructions ignored owner locale %s", locale)
 				}
 				golden(t, "channel_locale.feishu."+name, text)
-				if stripContext(text) != content.Text || strings.Count(text, "</persona-context>") != 3 ||
+				if channelpace.ClipContext(text) != content.Text || strings.Count(text, "</persona-context>") != 3 ||
 					!strings.Contains(text, "原始引文") || strings.Contains(text, "English edition") || !strings.Contains(text, todo.ID) {
 					t.Fatalf("Feishu source/provenance changed: %q", text)
 				}
@@ -176,7 +176,7 @@ func TestChannelOwnerAndAudienceAcrossLocales(t *testing.T) {
 					t.Fatalf("audience: %#v", sends)
 				}
 				text := sends[0]["text"].(string)
-				if !strings.Contains(text, tc.owner) || !strings.HasPrefix(stripContext(text), m.Text) {
+				if !strings.Contains(text, tc.owner) || !strings.HasPrefix(channelpace.ClipContext(text), m.Text) {
 					t.Fatalf("owner/source: %q", text)
 				}
 				if kind == channel.KindIM {

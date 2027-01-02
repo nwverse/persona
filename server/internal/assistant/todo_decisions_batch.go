@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -131,7 +132,7 @@ func cleanBatchDecisionItem(it batchDecisionItem) batchDecisionItem {
 // only_owner_knows, non-reversible, or non-recommended decisions on a Feishu batch card).
 var errBatchDecisionIneligible = i18n.ErrEnglish("assistant-reports.batch_item_ineligible")
 
-type batchDecisionGuard func(ctx context.Context, t Todo, ask *acceptance.Ask, item batchDecisionItem) error
+type batchDecisionGuard func(ctx context.Context, t todobook.Todo, ask *acceptance.Ask, item batchDecisionItem) error
 
 func (s *Service) resolveBatchDecisions(ctx context.Context, items []batchDecisionItem) batchDecisionResponse {
 	return s.resolveBatchDecisionsGuarded(ctx, items, nil)
@@ -178,7 +179,7 @@ func (s *Service) answerBatchDecision(ctx context.Context, item batchDecisionIte
 	id := item.TodoID
 	turn := s.accept.BeginTurn(id)
 	defer turn.End()
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	if !ok {
 		return db.ErrTodoNotFound
 	}
@@ -241,15 +242,15 @@ func (s *Service) batchDecisionErrText(ctx context.Context, err error) string {
 }
 
 type pendingDecisionEntry struct {
-	todo     Todo
+	todo     todobook.Todo
 	ask      todoAsk
 	blockers []db.TodoBlockerRow
 }
 
-func batchDecisionCandidate(todo Todo, ask *todoAsk) bool {
+func batchDecisionCandidate(todo todobook.Todo, ask *todoAsk) bool {
 	// A blocked round (#25490) waits for its own answer to be sent again, not for a pick among its options.
 	return todo.DoneAt == nil && ask != nil && ask.Outcome == acceptance.OutcomeDecide && len(ask.Questions) == 0 && ask.Delivery == "" &&
-		slices.ContainsFunc(ask.Options, func(o DecisionOption) bool { return strings.TrimSpace(o.Label) != "" })
+		slices.ContainsFunc(ask.Options, func(o todobook.DecisionOption) bool { return strings.TrimSpace(o.Label) != "" })
 }
 
 func (s *Service) pendingDecisionGroups(ctx context.Context, isExtension bool) assistantwire.TodoDecisionGroupsResponse {
@@ -258,16 +259,7 @@ func (s *Service) pendingDecisionGroups(ctx context.Context, isExtension bool) a
 }
 
 func (s *Service) pendingDecisionEntries(ctx context.Context, isExtension bool) ([]pendingDecisionEntry, map[string]string) {
-	s.todos.mu.RLock()
-	openTodos := make([]Todo, 0, len(s.todos.todos))
-	titlesByID := make(map[string]string, len(s.todos.todos))
-	for _, t := range s.todos.todos {
-		titlesByID[t.ID] = strings.TrimSpace(t.Title)
-		if t.DoneAt == nil {
-			openTodos = append(openTodos, copyTodoLocked(t))
-		}
-	}
-	s.todos.mu.RUnlock()
+	openTodos, titlesByID := s.book().PendingDecisionInputs()
 
 	asks := s.todoAsks(ctx)
 	pending := make([]pendingDecisionEntry, 0, len(asks))

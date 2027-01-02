@@ -1,4 +1,5 @@
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 // Components of the ChatGPT-style shell (docs/apple/ios.md「New shell」). Neutral in every style (Theme.Shell): the shell is laid
@@ -41,15 +42,13 @@ struct ShellSwitch<ChatMenu: View, WorkMenu: View>: View {
         let _ = PerfTrace.body("ShellSwitch")
         #endif
         if tabBar {
-            // iPhone Duo's tab bar (#4231): one glass capsule with a hairline edge and a faint shadow, as a tab bar down the
-            // side of the outer display looks (the owner's reference), in every style.
+            // iPhone Duo's tab bar (#4231): one glass capsule with a hairline edge, relying on `.surface`'s native
+            // Liquid Glass elevation (or theme surface) without stacking an extra drop shadow.
             row
                 .padding(axis == .vertical ? .vertical : .horizontal, Theme.Space.s)
                 .padding(axis == .vertical ? .horizontal : .vertical, Theme.Space.xs)
                 .surface(interactive: true, in: .capsule)
                 .overlay(Capsule().strokeBorder(Theme.cardStroke, lineWidth: Theme.Size.hairline))
-                .compositingGroup()
-                .shadow(color: StyleSpec.current.softShadow, radius: Theme.Space.s, y: Theme.Space.xxs)
                 .modifier(SwitchMotion(chosen: chosen, upright: true))
         } else if AppStyle.current.usesBeautifulUI {
             // BeautifulUI's pill segmented control: a field-colored track, the chosen segment a raised capsule. Its padding
@@ -580,11 +579,15 @@ private struct TabBarLens: View {
 /// The persona's face on the chosen Assistant item of iPhone Duo's tab bar (#9837): still, a `Size.well` circle.
 struct TabBarPersonaFace: View {
     @Environment(AppModel.self) private var model
+    @State private var loadedFrames: (key: String, frames: PersonaFrames)?
 
     var body: some View {
         let persona = model.persona
+        let frameKey = "\(persona.id)|\(persona.rev)|idle|\(model.personas.pictures)"
+        let cached = persona.isBuiltin ? nil : model.personas.cachedFrames(persona, .idle)
+        let frames = cached ?? (loadedFrames?.key == frameKey ? loadedFrames?.frames : nil)
         Group {
-            if !persona.isBuiltin, let frames = model.personas.frames(persona, .idle) {
+            if !persona.isBuiltin, let frames {
                 PersonaFramesView(frames: frames, animating: false, eligible: false)
             } else {
                 AssistantAvatar(size: Theme.Size.well, design: persona.avatarDesign, still: true)
@@ -593,6 +596,11 @@ struct TabBarPersonaFace: View {
         .frame(width: Theme.Size.well, height: Theme.Size.well)
         .clipShape(.circle)
         .accessibilityHidden(true)
+        .task(id: frameKey) {
+            guard !persona.isBuiltin, model.personas.cachedFrames(persona, .idle) == nil else { return }
+            guard let decoded = await model.personas.loadFrames(persona, .idle), !Task.isCancelled else { return }
+            loadedFrames = (frameKey, decoded)
+        }
     }
 }
 
@@ -1046,14 +1054,21 @@ extension EnvironmentValues {
     }
 }
 
+/// One Dynamic Type step above `base ?? size`, matching `View.shellScaled()`.
+enum ShellScale {
+    nonisolated static func steppedTypeSize(for size: DynamicTypeSize, base: DynamicTypeSize? = nil) -> DynamicTypeSize {
+        let all = DynamicTypeSize.allCases
+        let i = all.firstIndex(of: base ?? size) ?? 0
+        return all[min(i + 1, all.count - 1)]
+    }
+}
+
 private struct ShellScaled: ViewModifier {
     @Environment(\.dynamicTypeSize) private var size
     @Environment(\.shellBaseTypeSize) private var base
 
     func body(content: Content) -> some View {
-        let all = DynamicTypeSize.allCases
-        let i = all.firstIndex(of: base ?? size) ?? 0
-        content.dynamicTypeSize(all[min(i + 1, all.count - 1)])
+        content.dynamicTypeSize(ShellScale.steppedTypeSize(for: size, base: base))
     }
 }
 

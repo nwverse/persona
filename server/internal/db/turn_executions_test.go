@@ -16,7 +16,7 @@ func turnResumeTestRow(t *testing.T, d *DB, input string) (TurnExecution, TurnRe
 		t.Fatal(err)
 	}
 	hash := sha256.Sum256([]byte("owner text"))
-	if err := d.RecordOwnerTurnInput(ctx, "root-machine", "root-chat", input, 1, hash[:], nil); err != nil {
+	if err := d.RecordOwnerTurnInput(ctx, "root-machine", "root-chat", input, 1, hash[:], nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := d.RecoverableTurns(ctx, "root-machine", "root-chat", 10)
@@ -93,7 +93,7 @@ func TestFinishTurnWithNoticeRejectsObsoleteTurns(t *testing.T) {
 			var err error
 			switch mode {
 			case "new input":
-				err = d.RecordOwnerTurnInput(ctx, turn.Machine, turn.Session, "owner-2", turn.Epoch, nil, nil)
+				err = d.RecordOwnerTurnInput(ctx, turn.Machine, turn.Session, "owner-2", turn.Epoch, nil, nil, nil)
 			case "stop":
 				err = d.RecordTurnStop(ctx, turn.Machine, turn.Session)
 			case "epoch":
@@ -129,7 +129,7 @@ func TestTurnResumeNewInputAndStopRevokeClaim(t *testing.T) {
 				}
 			} else {
 				nextHash := sha256.Sum256([]byte("newer"))
-				if err := d.RecordOwnerTurnInput(ctx, turn.Machine, turn.Session, "owner-2", 1, nextHash[:], nil); err != nil {
+				if err := d.RecordOwnerTurnInput(ctx, turn.Machine, turn.Session, "owner-2", 1, nextHash[:], nil, nil); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -191,7 +191,7 @@ func TestTurnResumeSystemTurnClaimAndOwnerPreempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	hash := sha256.Sum256([]byte("supervise digest"))
-	if err := d.RecordSystemTurnInput(ctx, "root-machine", "root-chat", "sys-turn:sup-1", 1, hash[:], nil); err != nil {
+	if err := d.RecordSystemTurnInput(ctx, "root-machine", "root-chat", "sys-turn:sup-1", 1, hash[:], nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := d.RecoverableTurns(ctx, "root-machine", "root-chat", 10)
@@ -214,7 +214,7 @@ func TestTurnResumeSystemTurnClaimAndOwnerPreempt(t *testing.T) {
 	}
 	// A newer owner message revokes the active system turn claim.
 	ownerHash := sha256.Sum256([]byte("new user question"))
-	if err := d.RecordOwnerTurnInput(ctx, "root-machine", "root-chat", "owner-new", 1, ownerHash[:], nil); err != nil {
+	if err := d.RecordOwnerTurnInput(ctx, "root-machine", "root-chat", "owner-new", 1, ownerHash[:], nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := d.TurnResumeDispatchCurrent(ctx, fence, "tok-sys-1"); err != nil || ok {
@@ -227,7 +227,7 @@ func TestTurnResumeSystemTurnDoesNotCancelActiveOwnerTurn(t *testing.T) {
 	ctx := t.Context()
 	owner, fence := turnResumeTestRow(t, d, "owner-1")
 	sysHash := sha256.Sum256([]byte("cron tick"))
-	if err := d.RecordSystemTurnInput(ctx, owner.Machine, owner.Session, "sys-turn:cron-1", 1, sysHash[:], nil); err != nil {
+	if err := d.RecordSystemTurnInput(ctx, owner.Machine, owner.Session, "sys-turn:cron-1", 1, sysHash[:], nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	// The unfinished owner turn must remain the sole latest input and claimable.
@@ -242,7 +242,7 @@ func TestTurnResumeSystemTurnDoesNotCancelActiveOwnerTurn(t *testing.T) {
 	if ok, err := d.FinishTurnExecution(ctx, owner.Machine, owner.Session, owner.ClientMsgID, "tok-owner", TurnDone, "answered"); err != nil || !ok {
 		t.Fatalf("finish owner turn: ok=%v err=%v", ok, err)
 	}
-	if err := d.RecordSystemTurnInput(ctx, owner.Machine, owner.Session, "sys-turn:cron-2", 1, sysHash[:], nil); err != nil {
+	if err := d.RecordSystemTurnInput(ctx, owner.Machine, owner.Session, "sys-turn:cron-2", 1, sysHash[:], nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := d.TurnExecutionExists(ctx, owner.Machine, owner.Session, "sys-turn:cron-2"); err != nil || !ok {
@@ -283,7 +283,7 @@ func TestInterruptedTurnsPagesUnfinishedRowsBeforeStart(t *testing.T) {
 		if err := d.AdoptConversation(ctx, "m", chat, "segment-"+chat, "claude", "source-"+chat); err != nil {
 			t.Fatal(err)
 		}
-		if err := d.RecordOwnerTurnInput(ctx, "m", chat, "owner-"+chat, 1, nil, nil); err != nil {
+		if err := d.RecordOwnerTurnInput(ctx, "m", chat, "owner-"+chat, 1, nil, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -315,6 +315,134 @@ func TestInterruptedTurnsPagesUnfinishedRowsBeforeStart(t *testing.T) {
 	}
 	if rows, err := d.InterruptedTurns(ctx, time.Now().Add(-time.Hour), TurnExecution{}, 2); err != nil || len(rows) != 0 {
 		t.Fatalf("rows recorded after the start: %d err=%v", len(rows), err)
+	}
+}
+
+// Two settlements read the same row. What the slower one writes must not undo the refusal that the other one's
+// attempt left: the one retry depends on it.
+func TestStaleTurnSnapshotKeepsARefusal(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	if err := d.AdoptConversation(ctx, "m", "chat", "seg-1", "agy", "src"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RecordSystemTurnInput(ctx, "m", "chat", "sys-turn:relay", 1, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	load := func() TurnExecution {
+		t.Helper()
+		rows, err := d.RecoverableTurns(ctx, "m", "chat", 1)
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("rows=%d err=%v", len(rows), err)
+		}
+		return rows[0]
+	}
+	claim := func(token string) *TurnResumeClaim {
+		t.Helper()
+		row := load()
+		claim, err := d.ClaimTurnResume(ctx, TurnResumeFence{
+			Machine: row.Machine, Session: row.Session, ClientMsgID: row.ClientMsgID,
+			Epoch: row.Epoch, SegmentID: row.SegmentID, SegmentMachine: row.SegmentMachine, SegmentSession: row.SegmentSession,
+			OwnerGeneration: row.OwnerGeneration, StopGeneration: row.StopGeneration,
+			CheckpointSeq: 12, CheckpointRef: "item#12",
+		}, token, time.Minute)
+		if err != nil || claim == nil {
+			t.Fatalf("claim: %+v %v", claim, err)
+		}
+		return claim
+	}
+	pending := load()
+	if ok, err := d.MarkTurnCheckpoint(ctx, pending, 12, "item#12", TurnRecoverable, ""); err != nil || !ok {
+		t.Fatalf("first checkpoint: ok=%v err=%v", ok, err)
+	}
+	recoverable := load()
+	if got := claim("tok-1"); got.Reason != TurnClaimOK {
+		t.Fatalf("first claim: %+v", got)
+	}
+	if ok, err := d.ReopenRefusedTurn(ctx, load()); err != nil || !ok {
+		t.Fatalf("reopen: ok=%v err=%v", ok, err)
+	}
+	for name, stale := range map[string]TurnExecution{"pending": pending, "recoverable": recoverable} {
+		if ok, err := d.MarkTurnCheckpoint(ctx, stale, 12, "item#12", TurnRecoverable, ""); err != nil || ok {
+			t.Fatalf("checkpoint from the %s snapshot: ok=%v err=%v, want it refused", name, ok, err)
+		}
+		if ok, err := d.HoldTurn(ctx, stale, "waiting"); err != nil || ok {
+			t.Fatalf("hold from the %s snapshot: ok=%v err=%v, want it refused", name, ok, err)
+		}
+	}
+	if row := load(); row.State != TurnRecoverable || row.Reason != TurnResumeRefused {
+		t.Fatalf("state=%q reason=%q, want the refusal kept", row.State, row.Reason)
+	}
+	if ok, err := d.MarkTurnCheckpoint(ctx, load(), 12, "item#12", TurnRecoverable, TurnResumeRefused); err != nil || !ok {
+		t.Fatalf("checkpoint from the current row: ok=%v err=%v", ok, err)
+	}
+	if got := claim("tok-2"); got.Reason != TurnClaimOK {
+		t.Fatalf("retry claim: %+v", got)
+	}
+}
+
+func TestInterruptedTurnsIncludesExpiredCurrentProcessResumingRows(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	started := time.Now().Add(-10 * time.Minute)
+	for _, chat := range []string{"chat-pending", "chat-held", "chat-released", "chat-recoverable", "chat-active-claim", "chat-expired-claim"} {
+		if err := d.AdoptConversation(ctx, "m", chat, "seg-"+chat, "agy", "src-"+chat); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.RecordSystemTurnInput(ctx, "m", chat, "sys-turn:"+chat, 1, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, chat := range []string{"chat-recoverable", "chat-active-claim", "chat-expired-claim"} {
+		rows, err := d.RecoverableTurns(ctx, "m", chat, 1)
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("load %s: rows=%d err=%v", chat, len(rows), err)
+		}
+		row := rows[0]
+		ok, err := d.MarkTurnCheckpoint(ctx, row, 12, "item#12", TurnRecoverable, "")
+		if err != nil || !ok {
+			t.Fatalf("checkpoint %s: ok=%v err=%v", chat, ok, err)
+		}
+		if chat == "chat-recoverable" {
+			continue
+		}
+		ttl := 5 * time.Minute
+		if chat == "chat-expired-claim" {
+			ttl = -time.Minute
+		}
+		claim, err := d.ClaimTurnResume(ctx, TurnResumeFence{
+			Machine: row.Machine, Session: row.Session, ClientMsgID: row.ClientMsgID,
+			Epoch: row.Epoch, SegmentID: row.SegmentID, SegmentMachine: row.SegmentMachine, SegmentSession: row.SegmentSession,
+			OwnerGeneration: row.OwnerGeneration, StopGeneration: row.StopGeneration,
+			CheckpointSeq: 12, CheckpointRef: "item#12",
+		}, "tok-"+chat, ttl)
+		if err != nil || claim == nil || claim.Reason != TurnClaimOK {
+			t.Fatalf("claim %s: claim=%+v err=%v", chat, claim, err)
+		}
+	}
+	for chat, reasons := range map[string][]string{"chat-held": {"waiting"}, "chat-released": {"waiting", ""}} {
+		for _, reason := range reasons {
+			rows, err := d.RecoverableTurns(ctx, "m", chat, 1)
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("load %s: rows=%d err=%v", chat, len(rows), err)
+			}
+			if ok, err := d.HoldTurn(ctx, rows[0], reason); err != nil || !ok {
+				t.Fatalf("hold %s with %q: ok=%v err=%v", chat, reason, ok, err)
+			}
+		}
+	}
+	rows, err := d.InterruptedTurns(ctx, started, TurnExecution{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, r := range rows {
+		got = append(got, r.Session+":"+r.State)
+	}
+	slices.Sort(got)
+	want := []string{"chat-expired-claim:" + TurnResuming, "chat-held:" + TurnPending, "chat-recoverable:" + TurnRecoverable}
+	if !slices.Equal(got, want) {
+		t.Fatalf("InterruptedTurns = %v, want %v", got, want)
 	}
 }
 
@@ -498,6 +626,33 @@ func TestReviewRefusedBudgetSQL(t *testing.T) {
 			}
 		} else {
 			f.PreviousClaimToken = token
+		}
+	}
+}
+
+func TestTurnFirstOwnerInputSurvivesRegistrationRetry(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	if err := d.AdoptConversation(ctx, "box", "chat", "segment", "claude", "source"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id    string
+		first bool
+	}{{"opening", true}, {"later", false}} {
+		record := d.RecordOwnerTurnInput
+		if tc.first {
+			record = d.RecordFirstOwnerTurnInput
+		}
+		if err := record(ctx, "box", "chat", tc.id, 1, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.RecordOwnerTurnInput(ctx, "box", "chat", tc.id, 1, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := d.RecoverableTurns(ctx, "box", "chat", 10)
+		if err != nil || len(rows) != 1 || rows[0].ClientMsgID != tc.id || rows[0].FirstOwnerInput != tc.first {
+			t.Fatalf("after %s retry: rows=%+v err=%v", tc.id, rows, err)
 		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -80,30 +81,30 @@ func TestInboxVisibilityBlocksCompiledReplyPolicyClassification(t *testing.T) {
 
 	entrypoints := []struct {
 		name string
-		run  func(*testing.T, *inboxHub, *assistantwire.InboxReplyPolicyConfig, *InboxItem)
+		run  func(*testing.T, *inboxHub, *assistantwire.InboxReplyPolicyConfig, *record.InboxItem)
 	}{
 		{
 			name: "gateReplyPolicyQueue",
-			run: func(t *testing.T, h *inboxHub, cfg *assistantwire.InboxReplyPolicyConfig, _ *InboxItem) {
-				h.Service.gateReplyPolicyQueue(t.Context(), record.CompileReplyPolicy(cfg), time.Now().Add(-time.Hour))
+			run: func(t *testing.T, h *inboxHub, cfg *assistantwire.InboxReplyPolicyConfig, _ *record.InboxItem) {
+				h.Service.inbox.replyPolicy.GateQueue(t.Context(), record.CompileReplyPolicy(cfg), time.Now().Add(-time.Hour))
 			},
 		},
 	}
 
 	cases := []struct {
 		name    string
-		setup   func(*inboxHub, *InboxItem, *assistantwire.InboxReplyPolicyConfig)
+		setup   func(*inboxHub, *record.InboxItem, *assistantwire.InboxReplyPolicyConfig)
 		wantErr bool
 	}{
 		{
 			name: "persistent marker",
-			setup: func(_ *inboxHub, it *InboxItem, _ *assistantwire.InboxReplyPolicyConfig) {
+			setup: func(_ *inboxHub, it *record.InboxItem, _ *assistantwire.InboxReplyPolicyConfig) {
 				it.VisibilityExcluded = true
 			},
 		},
 		{
 			name: "fresh config exclusion before quarantine",
-			setup: func(h *inboxHub, it *InboxItem, cfg *assistantwire.InboxReplyPolicyConfig) {
+			setup: func(h *inboxHub, it *record.InboxItem, cfg *assistantwire.InboxReplyPolicyConfig) {
 				it.Lark = &InboxLark{FeedID: "synthetic-private", IsGroup: false}
 				h.setConfig(func(c *assistantwire.InboxConfig) {
 					c.ReplyPolicy = cfg
@@ -113,14 +114,14 @@ func TestInboxVisibilityBlocksCompiledReplyPolicyClassification(t *testing.T) {
 		},
 		{
 			name: "historical mixed merge",
-			setup: func(h *inboxHub, it *InboxItem, _ *assistantwire.InboxReplyPolicyConfig) {
+			setup: func(h *inboxHub, it *record.InboxItem, _ *assistantwire.InboxReplyPolicyConfig) {
 				it.Lark = &InboxLark{FeedID: "synthetic-allowed", IsGroup: true}
 				linkVisibilityTestMerge(h, it, visibilityTestMergeMember(it))
 			},
 		},
 		{
 			name: "fresh config read error fails closed without model call",
-			setup: func(h *inboxHub, _ *InboxItem, cfg *assistantwire.InboxReplyPolicyConfig) {
+			setup: func(h *inboxHub, _ *record.InboxItem, cfg *assistantwire.InboxReplyPolicyConfig) {
 				// Even if unknown is explicitly mapped to owner_draft, a visibility outage must fail closed to owner_only.
 				cfg.Categories["unknown"] = assistantwire.ReplyRouteOwnerDraft
 				h.in.mu.Lock()
@@ -181,7 +182,7 @@ func TestInboxVisibilityBlocksTodoForwardAndTaskLinks(t *testing.T) {
 	t.Run("forwardInboxToTodos blocks excluded DM and mixed merge while forwarding allowed group", func(t *testing.T) {
 		s, f, _, _ := prForwardHub(t, directVis)
 		now := time.Now()
-		dmDirect := &InboxItem{
+		dmDirect := &record.InboxItem{
 			ID:        "lark:synthetic-dm-forward",
 			Source:    "lark",
 			Kind:      KindDM,
@@ -193,7 +194,7 @@ func TestInboxVisibilityBlocksTodoForwardAndTaskLinks(t *testing.T) {
 			UpdatedAt: now,
 			Lark:      &InboxLark{FeedID: "synthetic-private-dm", IsGroup: false},
 		}
-		mixedSurvivor := &InboxItem{
+		mixedSurvivor := &record.InboxItem{
 			ID:        "lark:synthetic-mixed-forward",
 			Source:    "lark",
 			Kind:      KindGroup,
@@ -209,7 +210,7 @@ func TestInboxVisibilityBlocksTodoForwardAndTaskLinks(t *testing.T) {
 		mixedMember.MergedInto = mixedSurvivor.ID
 		mixedSurvivor.MergedFrom = []InboxMergeRef{{ID: mixedMember.ID, Source: mixedMember.Source, Title: mixedMember.Title}}
 
-		groupAllowed := &InboxItem{
+		groupAllowed := &record.InboxItem{
 			ID:        "lark:synthetic-group-forward",
 			Source:    "lark",
 			Kind:      KindGroup,
@@ -258,13 +259,11 @@ func TestInboxVisibilityBlocksTodoForwardAndTaskLinks(t *testing.T) {
 		s, _, _, todoPR := prForwardHub(t, directVis)
 		now := time.Now()
 		doneAt := now.Add(-time.Minute)
-		doneTodo := Todo{ID: "todo_finished_vis", Title: "Finished task", DoneAt: &doneAt}
-		s.todos.mu.Lock()
-		s.todos.todos[doneTodo.ID] = &doneTodo
-		s.todos.mu.Unlock()
+		doneTodo := todobook.Todo{ID: "todo_finished_vis", Title: "Finished task", DoneAt: &doneAt}
+		putTodo(s, doneTodo)
 
 		// Unquarantined excluded DM mentioning an open todo's PR URL.
-		dmUnquarantined := &InboxItem{
+		dmUnquarantined := &record.InboxItem{
 			ID:        "lark:synthetic-dm-unquarantined-link",
 			Source:    "lark",
 			Kind:      KindDM,
@@ -277,7 +276,7 @@ func TestInboxVisibilityBlocksTodoForwardAndTaskLinks(t *testing.T) {
 			Lark:      &InboxLark{FeedID: "synthetic-private-dm", IsGroup: false},
 		}
 		// Unquarantined excluded DM pre-linked to a finished todo (must not be auto-filed or signaled).
-		dmPreLinkedDone := &InboxItem{
+		dmPreLinkedDone := &record.InboxItem{
 			ID:        "lark:synthetic-dm-prelinked-done",
 			Source:    "lark",
 			Kind:      KindDM,
@@ -288,10 +287,10 @@ func TestInboxVisibilityBlocksTodoForwardAndTaskLinks(t *testing.T) {
 			Count:     1,
 			UpdatedAt: now,
 			Lark:      &InboxLark{FeedID: "synthetic-private-dm-2", IsGroup: false},
-			Agent:     &InboxAgent{State: AgentSkipped, TodoID: doneTodo.ID},
+			Agent:     &record.InboxAgent{State: record.AgentSkipped, TodoID: doneTodo.ID},
 		}
 		// Control allowed group item pre-linked to the finished todo (should be filed normally).
-		groupDone := &InboxItem{
+		groupDone := &record.InboxItem{
 			ID:        "lark:synthetic-group-done",
 			Source:    "lark",
 			Kind:      KindGroup,
@@ -301,7 +300,7 @@ func TestInboxVisibilityBlocksTodoForwardAndTaskLinks(t *testing.T) {
 			Last:      "m-gdone-1",
 			UpdatedAt: now,
 			Lark:      &InboxLark{FeedID: "synthetic-allowed-group", IsGroup: true},
-			Agent:     &InboxAgent{State: AgentSkipped, TodoID: doneTodo.ID},
+			Agent:     &record.InboxAgent{State: record.AgentSkipped, TodoID: doneTodo.ID},
 		}
 
 		s.inbox.Hold()
@@ -314,12 +313,12 @@ func TestInboxVisibilityBlocksTodoForwardAndTaskLinks(t *testing.T) {
 		s.linkInboxTaskURLs(ctx)
 
 		// Also verify superviseInbox does not alias/corrupt the caller's slice and fileTaskDone never files excluded items.
-		kept := []*InboxItem{dmPreLinkedDone, groupDone}
-		s.superviseInbox(ctx, kept, map[*InboxItem]bool{})
+		kept := []*record.InboxItem{dmPreLinkedDone, groupDone}
+		s.superviseInbox(ctx, s.inbox.inboxRefs(kept), inboxRefMap(map[*record.InboxItem]bool{}, &s.inbox))
 		if kept[0] != dmPreLinkedDone || kept[1] != groupDone {
 			t.Fatalf("superviseInbox mutated caller slice in place: %v", kept)
 		}
-		s.fileTaskDone(ctx, kept)
+		s.fileTaskDone(ctx, s.inbox.inboxRefs(kept))
 
 		s.inbox.Hold()
 		dmLinkedTodo := ""
@@ -352,7 +351,7 @@ func TestInboxVisibilityBlocksTodoForwardAndTaskLinks(t *testing.T) {
 		in.mu.Unlock()
 
 		now := time.Now()
-		it := &InboxItem{
+		it := &record.InboxItem{
 			ID:        "lark:synthetic-config-outage",
 			Source:    "lark",
 			Kind:      KindGroup,

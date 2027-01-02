@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -75,9 +76,9 @@ func switchHub(t *testing.T) (*Hub, *db.DB, *syncLog) {
 	h.cfg.PublicURL = "https://hub.example.com"
 	h.cfg.Machines = slices.Clone(switchMachines)
 	requireNoError(t, os.WriteFile(filepath.Join(h.cfg.dir, "hub.json"), []byte(switchHubJSON), 0o600))
-	h.devices.entries, h.devices.started = slices.Clone(h.cfg.Machines), true
-	h.loadMachineTrust(context.Background())
-	h.trust.pending = map[string]time.Time{} // only this test's
+	h.reg().ReplaceConfigEntries(h.cfg.Machines, true)
+	h.machineTrust().Load(context.Background())
+	pendingFixture(h) // only this test's
 	switchReport(h, time.Time{}, nil)
 	return h, database, logs
 }
@@ -142,7 +143,7 @@ func TestLinkSwitchBeginsOnAHubJSONComputer(t *testing.T) {
 	op := newSwitchOp()
 	at := time.Now().Add(-time.Minute).Truncate(time.Second)
 	switchReport(h, at, nil)
-	m := h.machineByID("lsw-bare")
+	m := h.reg().MachineByID("lsw-bare")
 	m.mu.Lock()
 	oldMux := m.streams
 	m.mu.Unlock()
@@ -161,7 +162,7 @@ func TestLinkSwitchBeginsOnAHubJSONComputer(t *testing.T) {
 	if mc := h.cfgEntry("lsw-bare"); mc == nil || mc.Kind != kindLink || mc.SSHHost != "bare.example" || mc.Name != "" {
 		t.Fatalf("the manager's entry %+v", mc)
 	}
-	cfg := h.devicesConfigFor(devicesOwner)
+	cfg := h.reg().ConfigForManager(devicesOwner)
 	handed := ""
 	for _, raw := range cfg.Machines {
 		var mc MachineConfig
@@ -177,11 +178,11 @@ func TestLinkSwitchBeginsOnAHubJSONComputer(t *testing.T) {
 
 	// The manager reports it reached the new way: the same machine, its kind link, the old connection's streams over.
 	switchReport(h, at, map[string]string{"lsw-bare": kindLink})
-	if again := h.machineByID("lsw-bare"); again != m || m.kind() != kindLink {
+	if again := h.reg().MachineByID("lsw-bare"); again != m || m.kind() != kindLink {
 		t.Fatalf("the mirror: same %v, kind %q", again == m, m.kind())
 	}
 	requireThat(t, oldMux.Open("after") != nil, "the ssh connection's streams were left open")
-	for _, s := range h.machineList() {
+	for _, s := range h.reg().MachineList() {
 		if s.ID == "lsw-bare" && (s.Route == nil || s.Route.Via != kindLink) {
 			t.Fatalf("shown reached through %+v", s.Route)
 		}
@@ -232,15 +233,13 @@ func TestLinkSwitchBeginsOnAKeptComputer(t *testing.T) {
 	h.cfg.PublicURL = "https://hub.example.com"
 	requireNoError(t, os.WriteFile(filepath.Join(h.cfg.dir, "hub.json"), []byte(`{"public_url":"https://hub.example.com","machines":[]}`), 0o600))
 	h.startDevices(ctx)
-	h.trust.pending = map[string]time.Time{}
+	pendingFixture(h)
 	srv := newHubServer(t, h)
 	far := json.RawMessage(`{"id":"lsw-far","name":"Far","kind":"ssh","ssh_host":"far.example","tailcat_addr":"tc-s3cret","note":"kept as it is"}`)
 	k := connectKeeper(t, h, srv, "m-0f0f0f", far)
-	h.devices.moving.Lock()
-	err := h.setKept(ctx, "lsw-far", k.id)
-	h.devices.moving.Unlock()
+	err := h.reg().ChangeKept(ctx, "lsw-far", k.id)
 	requireNoError(t, err)
-	h.seedMachineEntry(k.id, "lsw-far", far) // as its report says
+	h.reg().SeedMachineEntry(k.id, "lsw-far", far) // as its report says
 	c := h.busConnOf(k.id)
 
 	// Only its keeper may.
@@ -286,13 +285,13 @@ func TestLinkSwitchBeginRefusals(t *testing.T) {
 	refusedWith(t, "a link computer", begin(nil, "lsw-link", ""), devicewire.LinkSwitchCodeNotSSH)
 	refusedWith(t, "another ssh_host", begin(nil, "lsw-box", "me@old.example"), devicewire.LinkSwitchCodeChanged)
 
-	h.setPendingLocal("lsw-box", time.Now(), true)
+	pendingFixture(h, "lsw-box")
 	refusedWith(t, "not confirmed", begin(nil, "lsw-box", "me@box.example"), devicewire.LinkSwitchCodePending)
-	h.setPendingLocal("lsw-box", time.Time{}, false)
+	pendingFixture(h)
 
 	h.cfg.PublicURL = "http://hub.example.com" // no TLS port either
 	refusedWith(t, "no Persona Link", begin(nil, "lsw-box", "me@box.example"), devicewire.LinkSwitchCodeUnavailable)
-	requireThat(t, !h.devicesConfigFor(devicesOwner).LinkSwitch, "the manager is told the hub switches computers it cannot pair")
+	requireThat(t, !h.reg().ConfigForManager(devicesOwner).LinkSwitch, "the manager is told the hub switches computers it cannot pair")
 	h.cfg.PublicURL = "https://hub.example.com"
 
 	// A credential already, or a code not used yet.
@@ -376,11 +375,11 @@ func TestLinkSwitchSucceeded(t *testing.T) {
 	for range 2 {
 		requireNoError(t, busEnd(h, nil, end))
 	}
-	if _, ok := h.authenticate(ctx, out["token"].(string)); !ok || diskKind(t, h, "lsw-bare") != "link" {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, out["token"].(string), h.credentialLookupDeps()); !ok || diskKind(t, h, "lsw-bare") != "link" {
 		t.Fatal("a switch that succeeded lost its credential or its kind")
 	}
 	requireThat(t, !h.linkSwitch.live("lsw-bare", time.Now()), "still switching")
-	h.nameAfterSystem(ctx, "lsw-bare", "bare-host")
+	h.naming().NameAfterSystem(ctx, "lsw-bare", "bare-host")
 	requireEqual(t, listedName(h, "lsw-bare"), "bare-host", "not named after its system once the switch ended")
 	audits, _ := database.MachineAudits(ctx, "lsw-bare")
 	var steps []string
@@ -470,7 +469,7 @@ func TestLinkSwitchRollbackOnlyUndoesABegunSwitch(t *testing.T) {
 	// A link computer that never switched.
 	linkTok, _ := linkToken(t, h, "lsw-link")
 	requireNoError(t, rollBack("lsw-link", newSwitchOp(), ""))
-	if _, ok := h.authenticate(ctx, linkTok); !ok || diskKind(t, h, "lsw-link") != "link" {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, linkTok, h.credentialLookupDeps()); !ok || diskKind(t, h, "lsw-link") != "link" {
 		t.Fatal("a rollback on a computer that never switched revoked its credential or changed its kind")
 	}
 
@@ -482,7 +481,7 @@ func TestLinkSwitchRollbackOnlyUndoesABegunSwitch(t *testing.T) {
 	requireThat(t, code == 200, "redeem %d", code)
 	cred := out["token"].(string)
 	requireNoError(t, rollBack("lsw-bare", newSwitchOp(), ""))
-	if _, ok := h.authenticate(ctx, cred); !ok || diskKind(t, h, "lsw-bare") != "link" {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, cred, h.credentialLookupDeps()); !ok || diskKind(t, h, "lsw-bare") != "link" {
 		t.Fatal("a rollback of another operation undid this switch")
 	}
 	// This hub restarted: its memory of the switch is gone, the audit says it began.
@@ -493,8 +492,10 @@ func TestLinkSwitchRollbackOnlyUndoesABegunSwitch(t *testing.T) {
 	// Begun, but put back to ssh meanwhile and paired by its user: a rollback without the hash leaves that alone.
 	held := newSwitchOp()
 	requireNoError(t, resultError(beginFixtureSwitch(h, "lsw-bare", held)))
-	h.kindLive("lsw-bare", "ssh")
-	requireNoError(t, editHubJSON(h.cfg.dir, func(o *jsonObject) error { return setMachineField(o, "lsw-bare", "kind", "ssh") }))
+	func() {
+		defer h.reg().BeginSwitchRollback()()
+		requireNoError(t, h.machineTrust().SwapKind(ctx, "lsw-bare", "ssh", func(MachineConfig) error { return nil }))
+	}()
 	ownTok, _ := linkToken(t, h, "lsw-bare")
 	requireNoError(t, rollBack("lsw-bare", held, ""))
 	requireThat(t, switchCredentialWorks(h, ctx, ownTok), "a rollback without the hash revoked a credential of a computer no longer on Persona Link")
@@ -516,9 +517,7 @@ func TestLinkSwitchRollbackAfterTheComputerMoved(t *testing.T) {
 		t.Fatalf("redeem the other code %d", code)
 	}
 	other := out["token"].(string)
-	h.devices.mu.Lock()
-	h.devices.assign = map[string]string{"lsw-box": "m-0e0e0e"}
-	h.devices.mu.Unlock()
+	h.restoreOwner("lsw-box", "m-0e0e0e")
 	refusedWith(t, "without a hash", busEnd(h, nil, devicewire.LinkSwitchEnd{MachineID: "lsw-box", Operation: switchOp,
 		Outcome: devicewire.LinkSwitchRolledBack}), devicewire.LinkSwitchCodeNoMachine)
 	requireThat(t, switchCredentialWorks(h, ctx, cred), "a rollback without a hash revoked another manager's computer's credential")
@@ -555,7 +554,7 @@ func TestLinkSwitchRollbackAfterSuccessIsRefused(t *testing.T) {
 			refusedWith(t, c.name, busEnd(h, c.conn, devicewire.LinkSwitchEnd{MachineID: "lsw-bare", Operation: op, PairHash: c.hash,
 				Outcome: devicewire.LinkSwitchRolledBack}), c.code)
 		}
-		if _, ok := h.authenticate(ctx, cred); !ok || diskKind(t, h, "lsw-bare") != "link" || h.cfgEntry("lsw-bare").Kind != kindLink {
+		if _, ok := h.devtok.devices.Authenticate[principal](ctx, cred, h.credentialLookupDeps()); !ok || diskKind(t, h, "lsw-bare") != "link" || h.cfgEntry("lsw-bare").Kind != kindLink {
 			t.Fatal("a succeeded switch was undone")
 		}
 	}
@@ -570,7 +569,7 @@ func TestLinkSwitchHoldsTheComputer(t *testing.T) {
 	ctx := context.Background()
 	op := newSwitchOp()
 	requireNoError(t, resultError(beginFixtureSwitch(h, "lsw-box", op)))
-	requireErrorIs(t, resultError(h.moveMachine(ctx, "lsw-box", "m-0e0e0e")), errLinkSwitchInProgress)
+	requireErrorIs(t, resultError(h.reg().MoveMachine(ctx, "lsw-box", "m-0e0e0e")), errLinkSwitchInProgress)
 	mux := http.NewServeMux()
 	h.adminCore().RegisterMachineRoutes(mux, h.machineRevokeDeps)
 	w := langRecorder{httptest.NewRecorder(), i18n.Ja}
@@ -582,7 +581,7 @@ func TestLinkSwitchHoldsTheComputer(t *testing.T) {
 	}
 	requireThat(t, diskEntry(t, h, "lsw-box") != nil, "gone")
 	requireNoError(t, busEnd(h, nil, devicewire.LinkSwitchEnd{MachineID: "lsw-box", Operation: op, Outcome: devicewire.LinkSwitchRolledBack}))
-	if _, err := h.moveMachine(ctx, "lsw-box", "m-0e0e0e"); errors.Is(err, errLinkSwitchInProgress) {
+	if _, err := h.reg().MoveMachine(ctx, "lsw-box", "m-0e0e0e"); errors.Is(err, errLinkSwitchInProgress) {
 		t.Fatal("still held after the switch ended")
 	}
 	requireEqual(t, adminMachinesRequest(h, "DELETE", "/api/v1/admin/machines/lsw-box", "").Code, http.StatusOK, "machine removal status")
@@ -601,10 +600,10 @@ func TestLinkSwitchHoldsItsManager(t *testing.T) {
 	h, srv, store := managersHub(t)
 	busToken(t, h, assistantwire.AssistantID, "assistant")
 	busToken(t, h, "m-0c0c0c", "other")
-	h.devices.mu.Lock()
-	h.devices.entries, h.devices.started = []MachineConfig{{ID: "lsw-desk", Kind: kindLink}}, true
-	h.devices.assign = map[string]string{"lsw-desk": "m-0c0c0c"}
-	h.devices.mu.Unlock()
+
+	h.reg().ReplaceConfigEntries([]MachineConfig{{ID: "lsw-desk", Kind: kindLink}}, true)
+
+	h.restoreOwner("lsw-desk", "m-0c0c0c")
 	op := newSwitchOp()
 	requireNoError(t, h.linkSwitch.claim("lsw-desk", &linkSwitchRun{operation: op, by: "device", until: time.Now().Add(time.Minute)}, time.Now()))
 	var out map[string]any
@@ -636,49 +635,14 @@ func TestAPairingCodeStartsNoSwitch(t *testing.T) {
 func TestAdminLinkSwitchWaitsForTheManager(t *testing.T) {
 	for _, owner := range []string{devicesOwner, "other-manager"} {
 		t.Run(owner, func(t *testing.T) {
-			h := newTestHub(t)
-			h.cfg.Machines = []MachineConfig{{ID: "lsw-box", Kind: "ssh"}}
-			h.devices.assign = map[string]string{"lsw-box": owner}
-			h.devices.mu.Lock()
-			// Creation of the up channel proves the handler reached waitDevicesFor.
-			h.devices.up, h.devices.warmUntil = nil, time.Now().Add(5*time.Second)
-			h.devices.mu.Unlock()
-			mux := http.NewServeMux()
-			h.adminLinkSwitchRoutes(mux)
-			done := make(chan int, 1)
-			go func() {
-				w := httptest.NewRecorder()
-				mux.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/admin/machines/lsw-box/link-switch", strings.NewReader(`{}`)))
-				done <- w.Code
-			}()
-			var up chan struct{}
-			eventually(t, 5*time.Second, "the request waiting for the manager", func() bool {
-				h.devices.mu.Lock()
-				defer h.devices.mu.Unlock()
-				up = h.devices.up[owner]
-				return up != nil
-			})
-			m := newMachine(h, MachineConfig{ID: "lsw-box", Kind: "ssh"})
-			h.fleet.mu.Lock()
-			h.machines, h.byID["lsw-box"] = append(h.machines, m), m
-			h.fleet.mu.Unlock()
-			h.devices.mu.Lock()
-			h.devices.upOpen[owner] = true
-			h.devices.mu.Unlock()
-			close(up)
-			select {
-			case status := <-done:
-				requireThat(t, status != http.StatusNotFound, "answered no such computer before the manager reported")
-			case <-time.After(5 * time.Second):
-				t.Fatal("no answer")
-			}
+			checkAdminSwitchWait(t, owner, "", 5*time.Second)
 		})
 	}
 }
 
 // During startup the assigned manager must report its machine even when the carrier is already up.
 func TestAdminLinkSwitchWaitsForAssignedManagerWithCarrierUp(t *testing.T) {
-	checkAdminSwitchWait(t, "m-0e0e0e", devicesOwner, devicesWarmGrace)
+	checkAdminSwitchWait(t, "m-0e0e0e", devicesOwner, registry.DevicesWarmGrace)
 }
 
 // Rollback revokes the redeemed and cached credential and closes its live link with 4002.
@@ -694,9 +658,9 @@ func TestLinkSwitchRollbackClosesItsLink(t *testing.T) {
 	h.cfg.Machines = []MachineConfig{{ID: "lsw-desk", Name: "Desk", Kind: kindLink}, {ID: "lsw-box", Name: "Box", Kind: "ssh", SSHHost: "box.example"}}
 	requireNoError(t, os.WriteFile(filepath.Join(h.cfg.dir, "hub.json"), []byte(`{"machines":[{"id":"lsw-desk","name":"Desk","kind":"link"},`+
 		`{"id":"lsw-box","name":"Box","kind":"ssh","ssh_host":"box.example"}]}`), 0o600))
-	h.devices.entries, h.devices.started = slices.Clone(h.cfg.Machines), true
-	h.loadMachineTrust(ctx)
-	h.trust.pending = map[string]time.Time{}
+	h.reg().ReplaceConfigEntries(h.cfg.Machines, true)
+	h.machineTrust().Load(ctx)
+	pendingFixture(h)
 	srv := httptest.NewTLSServer(h.routes())
 	t.Cleanup(srv.Close)
 	port := srv.Listener.Addr().(*net.TCPAddr).Port
@@ -721,7 +685,7 @@ func TestLinkSwitchRollbackClosesItsLink(t *testing.T) {
 	code, out := redeem(t, h, pairTokenOf(t, got.Link), `{}`)
 	requireThat(t, code == 200, "redeem %d %v", code, out)
 	cred, credID := out["token"].(string), out["id"].(string)
-	if p, ok := h.authenticate(ctx, cred); !ok || p.ID != credID { // its lookup is cached now
+	if p, ok := h.devtok.devices.Authenticate[principal](ctx, cred, h.credentialLookupDeps()); !ok || p.ID != credID { // its lookup is cached now
 		t.Fatal("its credential does not work")
 	}
 	// Another credential for it, made as any pairing would while it is kind link: not this switch's.
@@ -743,7 +707,7 @@ func TestLinkSwitchRollbackClosesItsLink(t *testing.T) {
 	})
 	requireThat(t, !switchCredentialWorks(h, ctx, cred), "its credential still works (a cached lookup)")
 	for name, tok := range map[string]string{"the other credential for it": other, "another computer's": deskTok} {
-		if _, ok := h.authenticate(ctx, tok); !ok {
+		if _, ok := h.devtok.devices.Authenticate[principal](ctx, tok, h.credentialLookupDeps()); !ok {
 			t.Fatalf("%s was revoked", name)
 		}
 	}
@@ -787,7 +751,7 @@ func TestAdminLinkSwitchRoute(t *testing.T) {
 	})
 	h.cfg.Machines = []MachineConfig{{ID: "lsw-box", Kind: "ssh", SSHHost: "box.example"}}
 	mb := newMachine(h, h.cfg.Machines[0])
-	h.machines, h.byID["lsw-box"] = append(h.machines, mb), mb
+	h.reg().AddRosterMachine("lsw-box", mb)
 	signedInMux := http.NewServeMux()
 	h.adminLinkSwitchRoutes(signedInMux)
 	admin := &adminClient{t: t, h: signedInMux, remote: "127.0.0.1:1", csrf: "csrf-token", header: http.Header{assistantwire.AdminHeader: {"0"}}}
@@ -799,9 +763,7 @@ func TestAdminLinkSwitchRoute(t *testing.T) {
 		t.Fatalf("reached the manager as %+v", req)
 	}
 	// Carried by another manager (away): answered for it, the default one asked nothing.
-	h.devices.mu.Lock()
-	h.devices.assign = map[string]string{"lsw-box": "m-0e0e0e"}
-	h.devices.mu.Unlock()
+	h.restoreOwner("lsw-box", "m-0e0e0e")
 	if status, out, _ := admin.do("POST", "/api/v1/admin/machines/lsw-box/link-switch", `{}`); status != 503 || out["code"] != "assistant_offline" {
 		t.Fatalf("its manager away: %d %v", status, out)
 	}
@@ -819,7 +781,7 @@ func TestAdminMachinesCarryTheLinkSwitch(t *testing.T) {
 		{Machine: proto.Machine{ID: "lsw-box", Kind: "ssh", LinkSwitch: &proto.MachineLinkSwitch{Available: true}}},
 		{Machine: proto.Machine{ID: "lsw-bare", Kind: "ssh"}},
 		{Machine: proto.Machine{ID: "lsw-link", Kind: kindLink}}}})
-	for _, a := range h.adminMachines() {
+	for _, a := range h.adminCore().Machines() {
 		switch a.ID {
 		case "lsw-box":
 			if a.LinkSwitch == nil || !a.LinkSwitch.Available {
@@ -831,7 +793,7 @@ func TestAdminMachinesCarryTheLinkSwitch(t *testing.T) {
 			}
 		}
 	}
-	b, _ := json.Marshal(h.adminMachines())
+	b, _ := json.Marshal(h.adminCore().Machines())
 	requireThat(t, strings.Contains(string(b), `"link_switch":{"available":true`), "the admin list %s", b)
 }
 
@@ -847,9 +809,11 @@ func checkAdminSwitchWait(t *testing.T, owner, reporting string, grace time.Dura
 	h := newTestHub(t)
 	const mid = "lsw-box"
 	h.cfg.Machines = []MachineConfig{{ID: mid, Kind: "ssh"}}
-	h.devices.assign = map[string]string{mid: owner}
-	h.devices.warmUntil = time.Now().Add(grace)
-	h.applyDeviceStatesFrom(reporting, devicewire.States{})
+	h.restoreOwner(mid, owner)
+	h.reg().SetWarmUntil(time.Now().Add(grace))
+	if reporting != "" {
+		h.applyDeviceStatesFrom(reporting, devicewire.States{})
+	}
 	mux := http.NewServeMux()
 	h.adminLinkSwitchRoutes(mux)
 	r := httptest.NewRequestWithContext(t.Context(), "POST", "/api/v1/admin/machines/"+mid+"/link-switch", strings.NewReader("{}"))
@@ -862,9 +826,8 @@ func checkAdminSwitchWait(t *testing.T, owner, reporting string, grace time.Dura
 			t.Fatalf("answered before the machine's manager reported: %d %s", w.Code, w.Body)
 		default:
 		}
-		h.devices.mu.Lock()
-		defer h.devices.mu.Unlock()
-		return h.devices.up[owner] != nil
+
+		return h.reg().HasUpChannel(owner)
 	})
 	h.applyDeviceStatesFrom(owner, devicewire.States{Machines: []devicewire.State{{Machine: proto.Machine{ID: mid}}}})
 	soon(t, done, "forwarding after the manager reported")
@@ -880,6 +843,6 @@ func beginFixtureSwitch(h *Hub, mid, op string) (devicewire.LinkSwitchBegun, err
 }
 
 func switchCredentialWorks(h *Hub, ctx context.Context, credential string) bool {
-	_, ok := h.authenticate(ctx, credential)
+	_, ok := h.devtok.devices.Authenticate[principal](ctx, credential, h.credentialLookupDeps())
 	return ok
 }

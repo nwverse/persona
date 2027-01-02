@@ -325,6 +325,23 @@ class GitContinuityRegressions(CatalogFixture, unittest.TestCase):
         self.sign_candidate()
         self.assertFalse(self.check())
 
+    def test_stable_winner_must_match_the_signed_predecessor_exactly(self):
+        self.compatibility_candidate()
+        (self.repo / "persona-extensions.json").write_bytes(self.catalog_path.read_bytes())
+        previous = self.entry["releases"][0]
+        current = dict(previous["manifest"], version="3.0.0", engines={"persona": ">=202612310000"})
+        self.source_path.write_bytes(catalog.encode(dict(current, tags=self.entry["tags"])))
+        self.pr_base = self.commit("Require a Hub newer than the stable release")
+        self.entry["releases"].insert(0, dict(previous, manifest=current))
+        self.sign_candidate()
+        self.assertTrue(self.check())
+        self.entry["releases"].pop()
+        self.sign_candidate()
+        self.assertFalse(self.check())
+        self.entry["releases"].append(dict(previous, packages=self.entry["packages"]))
+        self.sign_candidate()
+        self.assertFalse(self.check())
+
     def test_current_release_must_match_trusted_source(self):
         self.compatibility_candidate()
         self.entry["releases"][0]["manifest"]["description"] = "Not in the source tree"
@@ -647,6 +664,41 @@ class DeferredFailureContinuityRegressions(CatalogFixture, unittest.TestCase):
                                     repository_id=catalog.SOURCE_REPOSITORY_ID))
         return payload, signed_path
 
+    @mock.patch.object(catalog, "WITHDRAWN", {("other", "2.1.0")})
+    def test_deferred_update_drops_only_the_withdrawn_release_before_signing(self):
+        previous = self.body["extensions"][1]
+
+        def release(version):
+            manifest = dict(previous["manifest"], version=version, engines={"persona": ">=202612250000"})
+            return {"manifest": manifest, "packages": [self.register(manifest)]}
+
+        removed, kept = release("2.1.0"), release("2.0.5")
+        previous["releases"] = [removed, kept]
+        self.write_signed(self.body)
+        self.add_source_change("demo", "demo = 1\n")
+        head = self.add_source_change("other", "other = 1\n")
+        plan, _, _ = self.push_run(1, self.initial_catalog, head, fail_id="other")
+        payload, _ = self.generate_and_sign(1, plan, self.initial_catalog, head)
+        body = catalog.loads(payload)
+        demo, other = body["extensions"]
+        self.assertEqual(demo["manifest"]["version"], "1.0.1")
+        self.assertEqual(other, dict(previous, releases=[kept]))
+        self.assertEqual(body["generation"]["deferred_extensions"], {"other": self.initial_sha})
+        other["releases"].insert(0, removed)
+        with self.assertRaisesRegex(ValueError, "withdrawn release"):
+            index.check_source(body["generation"], head, body, base_catalog=self.initial_catalog)
+
+    @mock.patch.object(catalog, "WITHDRAWN", {("other", "2.0.0")})
+    def test_withdrawal_alone_removes_a_deferred_top_level_entry(self):
+        head = self.add_source_change("other", "other = 1\n")
+        plan, _, _ = self.push_run(1, self.initial_catalog, head, fail_id="other")
+        self.assertEqual(plan["entries"], [])
+        self.assertTrue(plan["catalog_update_required"])
+        payload, _ = self.generate_and_sign(1, plan, self.initial_catalog, head)
+        body = catalog.loads(payload)
+        self.assertEqual(body["extensions"], self.body["extensions"][:1])
+        self.assertEqual(body["generation"]["deferred_extensions"], {"other": self.initial_sha})
+
     def test_failed_plugin_keeps_earliest_baseline_and_clears_after_success(self):
         # Run 1: both extensions changed; the healthy demo publishes, other fails at package.
         head_1 = self.add_source_change("demo", "demo = 1\n")
@@ -875,7 +927,7 @@ class DeferredFailureContinuityRegressions(CatalogFixture, unittest.TestCase):
         self.server.blobs[demo_blob_digest] = b"corrupted"
 
         def mixed_transport(method, url, headers=None, data=None, limit=oci.MAX_BLOB):
-            if "/nwverse/persona-extensions/other/" in url:
+            if "/" + oci.repository("other") + "/" in url:
                 return 403, {}, b""
             return self.server(method, url, headers, data, limit)
 
@@ -910,9 +962,9 @@ class DeferredFailureContinuityRegressions(CatalogFixture, unittest.TestCase):
         unchanged_args.plan, unchanged_args.refresh_metadata = str(unchanged_plan_path), False
 
         def both_private_transport(method, url, headers=None, data=None, limit=oci.MAX_BLOB):
-            if "/nwverse/persona-extensions/demo/" in url:
+            if "/" + oci.repository("demo") + "/" in url:
                 return 401, {}, b""
-            if "/nwverse/persona-extensions/other/" in url:
+            if "/" + oci.repository("other") + "/" in url:
                 return 403, {}, b""
             return self.server(method, url, headers, data, limit)
 

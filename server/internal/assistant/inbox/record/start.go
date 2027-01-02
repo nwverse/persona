@@ -24,7 +24,7 @@ func (it *InboxItem) StartQueued(policy *assistantwire.InboxReplyPolicyConfig, n
 	}
 	compiled := CompileReplyPolicy(policy)
 	pending := ReplyPolicyQueuePending(it, policy)
-	ineligible := unstarted && !inboxreconcile.ReopenLookingEligible(it.Source, it.Kind, a.SessionID, it.Context, it.ExternallyRouted(), it.VisibilityExcluded, a.Of, it.Last)
+	ineligible := unstarted && !inboxreconcile.ReopenLookingEligible(it.FromTrustedSource(), it.Kind, a.SessionID, it.Context, it.ExternallyRouted(), it.VisibilityExcluded, a.Of, it.Last)
 	if key := inboxreconcile.QueuePolicyReleaseKey(never, ReplyPolicyQueueBlocked(it, policy), pending,
 		unstarted && CompiledReplyPolicyPending(it, compiled), ReplyPolicyAllowsQueue(it, compiled), ineligible); key != "" {
 		return key, false
@@ -41,6 +41,13 @@ func (it *InboxItem) ChatKey() string {
 	return inboxautoagent.ChatCooldownKey(it.Source, it.Kind, lark.AccountID, lark.FeedID,
 		cmp.Or(it.Group, &assistantwire.InboxGroup{}).Thread, cmp.Or(it.Connector, &assistantwire.InboxConnector{}).Thread,
 		it.Lark != nil, it.Lark != nil && it.Lark.IsGroup, it.Group != nil, it.Mail != nil, it.Doc != nil, it.Moment != nil)
+}
+
+// ChatQuiet reports whether the item's chat is one to wait for at all. wait is how long it may still be waited for because
+// the user is writing in it.
+func (it *InboxItem) ChatQuiet(wait time.Duration, cfg assistantwire.InboxAgentConfig) bool {
+	return inboxautoagent.ChatDebounceDuration(it.Kind, it.Lark != nil, it.Lark != nil && it.Lark.IsGroup, it.Group != nil, it.Mail != nil,
+		it.Doc != nil, it.Moment != nil, wait, cfg) > 0
 }
 
 // StartFailed settles a start that answered without a conversation: it is queued again for retryAt, or failed for reason.

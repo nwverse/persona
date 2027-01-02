@@ -12,6 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -88,22 +90,22 @@ func TestOrcaStartNeedsEvidenceBeyondOrcasWord(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			line := startLine(file, startID, "/bin/zsh")
+			line := startfile.StartLine(file, startID, "/bin/zsh")
 			o.SetScreen(orcaFirstTab, tc.screen(line, file))
-			probe := &startProbe{anchor: startID, program: "claude", launcher: "claude", paneShell: "zsh"}
-			probe.typed(&typedStart{line: line, path: file})
+			probe := testShellProbe(startID, "claude", "claude", "zsh", nil)
+			probe.TypedLine(file, line)
 			began := time.Now()
 			a, err := n.waitReady(context.Background(), created.Pane.String(), probe)
 			took := time.Since(began)
 			var stalled *claude.Stalled
-			var rejected *startLineRejected
+			var rejected *claude.LineRejected
 			switch tc.want {
 			case "notDelivered":
-				if rpcCode(err) != proto.CodeTerminalNotReady || !strings.Contains(err.Error(), "never showed in the new tab") || took < start {
+				if runtimeextras.RPCCode(err) != proto.CodeTerminalNotReady || !strings.Contains(err.Error(), "never showed in the new tab") || took < start {
 					t.Fatalf("after %s: %v", took, err)
 				}
 			case "notRun":
-				if err == nil || rpcCode(err) != "" || errors.As(err, &stalled) || !strings.Contains(err.Error(), "had not run it yet") || took < start {
+				if err == nil || runtimeextras.RPCCode(err) != "" || errors.As(err, &stalled) || !strings.Contains(err.Error(), "had not run it yet") || took < start {
 					t.Fatalf("after %s: %v", took, err)
 				}
 			case "rejected":
@@ -111,7 +113,7 @@ func TestOrcaStartNeedsEvidenceBeyondOrcasWord(t *testing.T) {
 					t.Fatalf("after %s: %v", took, err)
 				}
 			case "missing":
-				if rpcCode(err) != proto.CodeClaudeMissing || took >= start {
+				if runtimeextras.RPCCode(err) != proto.CodeClaudeMissing || took >= start {
 					t.Fatalf("after %s: %v", took, err)
 				}
 			case "stalled":
@@ -138,8 +140,8 @@ func TestOrcaStartTrustDialogStillCounts(t *testing.T) {
 	if err := os.WriteFile(file, []byte("true\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	probe := &startProbe{anchor: startID, program: "claude", launcher: "claude", paneShell: "zsh"}
-	probe.typed(&typedStart{line: startLine(file, startID, "/bin/zsh"), path: file})
+	probe := testShellProbe(startID, "claude", "claude", "zsh", nil)
+	probe.TypedLine(file, startfile.StartLine(file, startID, "/bin/zsh"))
 	began := time.Now()
 	_, err := n.waitReady(context.Background(), created.Pane.String(), probe)
 	var stalled *claude.Stalled
@@ -168,7 +170,7 @@ func TestOrcaStartWhoseLineNeverArrivedIsNotDelivered(t *testing.T) {
 	o.SetScreen(orcaFirstTab, orcaPrompts)
 	began := time.Now()
 	_, err := request(t, n, "session.start", map[string]any{"session_id": startID, "cwd": root})
-	if took := time.Since(began); rpcCode(err) != proto.CodeTerminalNotReady || took < start {
+	if took := time.Since(began); runtimeextras.RPCCode(err) != proto.CodeTerminalNotReady || took < start {
 		t.Fatalf("after %s: %v", took, err)
 	}
 	if got := startLineIn(o); got != orcaFirstTab {
@@ -184,7 +186,7 @@ func TestOrcaStartWhoseLineNeverArrivedIsNotDelivered(t *testing.T) {
 	if _, kept := isKept(n, "orca:"+orcaFirstPane); kept {
 		t.Error("the tab was kept as a stalled start's")
 	}
-	if left, _ := filepath.Glob(filepath.Join(n.dir, startScriptPrefix+"*")); len(left) != 0 {
+	if left, _ := filepath.Glob(filepath.Join(n.dir, startfile.StartScriptPrefix+"*")); len(left) != 0 {
 		t.Errorf("start files left: %v", left)
 	}
 }

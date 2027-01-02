@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -14,23 +15,18 @@ import (
 // node/agentexec/agy (exited.go); this file supplies Node's runtime rows, presence lock sweep, pane map, and
 // transcript metadata reads.
 
-// markAgyExited lists the companion's rows whose agy CLI exited as offline, and those an agy in an unknown terminal
-// has open as view only.
-func (n *Node) markAgyExited(list []proto.Session) { n.markAgyExitedIn(list, nil) }
-
-// markAgyExitedIn is markAgyExited with the list pass's path resolutions and guest-directory memo (nil for fresh checks).
-func (n *Node) markAgyExitedIn(list []proto.Session, pass *codexListPass) {
+func (n *Node) markAgyExitedIn(list []proto.Session, pass *listRound) {
 	n.projectAgyExits(list, true, pass)
 }
 
-func (n *Node) projectAgyExits(list []proto.Session, terminalCapabilities bool, pass *codexListPass) {
-	companionRaw := n.runtimes.agyCompanionRows()
+func (n *Node) projectAgyExits(list []proto.Session, terminalCapabilities bool, pass *listRound) {
+	companionRaw := n.runtimes.AgyCompanionRows()
 	if len(companionRaw) == 0 {
 		return
 	}
 	companion := make(map[string]agy.ExitRowSource, len(companionRaw))
 	for id, src := range companionRaw {
-		companion[id] = agy.NewExitRowSource(src.native, src.acpActive, src.acpKnown, src.paneBackground)
+		companion[id] = agy.NewExitRowSource(src.Native, src.ACPActive, src.ACPKnown, src.PaneBackground)
 	}
 	var panes map[string]agyLivePane // read once, and only when a lock is held
 	now := agyPresenceNow()
@@ -43,7 +39,7 @@ func (n *Node) projectAgyExits(list []proto.Session, terminalCapabilities bool, 
 		agyConversationID,
 		n.agyRootKnownFor,
 		agyPresenceLockSweep,
-		func(s *proto.Session, conversation string) { n.agyRuntimeTaskLogs(s, conversation, pass) },
+		func(s *proto.Session, conversation string) { n.agyRuntimeTaskLogs(s, conversation, pass.agyFacts()) },
 		func(conversation string) bool {
 			if panes == nil {
 				panes = n.agyLivePanes()
@@ -51,7 +47,7 @@ func (n *Node) projectAgyExits(list []proto.Session, terminalCapabilities bool, 
 			_, ok := panes[conversation]
 			return ok
 		},
-		func(conversation string) bool { return n.runtimes.agyCompanionOwnsWrite(conversation, now, now) },
+		func(conversation string) bool { return n.runtimes.AgyCompanionOwnsWrite(conversation, now, now) },
 		n.agyOutsideReachable,
 		agyExitProcesses,
 		func(root, conversation string) agy.ExitTranscriptCheck {
@@ -62,8 +58,8 @@ func (n *Node) projectAgyExits(list []proto.Session, terminalCapabilities bool, 
 }
 
 // agyRuntimeReadRow gives per-session reads the same projection as the session list.
-func (n *Node) agyRuntimeReadRow(h *runtimeConn, row proto.Session) proto.Session {
-	if h.id() != agyRuntimeID || !n.runtimes.owns(h, row.SessionID) {
+func (n *Node) agyRuntimeReadRow(h *runtimeowner.Conn, row proto.Session) proto.Session {
+	if h.ID() != agyRuntimeID || !n.runtimes.Owns(h, row.SessionID) {
 		return row
 	}
 	rows := [1]proto.Session{row}

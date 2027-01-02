@@ -76,10 +76,24 @@ func UsageMetaResolveContextIn(d UsageMetaDeps, s *proto.Session, conversation s
 	if s.ContextTokens <= 0 {
 		return
 	}
-	// The companion may have filtered out a rewound tail that is still on disk. Pair the
-	// local category weights with companion counts only when their observed usage agrees.
-	if u, ok := d.MetaForList(conversation); ok && proto.Tokens32(u.ContextTokens()) == s.ContextTokens &&
-		(s.OutputTokensValue() == 0 || int32(u.OutputTokens()) == s.OutputTokensValue()) {
+	// The companion may have filtered out a rewound tail that is still on disk, or
+	// live streaming / ACP usage_update may lead the last flushed transcript snapshot.
+	// Pair local category weights with live counts only when disk usage is non-compacted
+	// and never ahead of the live session's context or cumulative output counts.
+	if u, ok := d.MetaForList(conversation); ok && usageMatchesLive(u, s) {
 		d.SetBreakdown(s, u.ContextStats())
 	}
+}
+
+func usageMatchesLive(u agytranscript.AgyTranscriptUsage, s *proto.Session) bool {
+	if u.Compacted() || u.ContextTokens() <= 0 {
+		return false
+	}
+	if u.ContextTokens() > int(s.ContextTokens) {
+		return false
+	}
+	if out := int(s.OutputTokensValue()); out > 0 && u.OutputTokens() > out {
+		return false
+	}
+	return true
 }

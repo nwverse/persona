@@ -85,6 +85,7 @@ function phoneBarTint(card: PhoneBarCard): ResourceColor {
 function stateDotColor(state: string): ResourceColor {
   if (state === 'needs_you') return Colors.needs;
   if (state === 'working') return Colors.working;
+  if (state === 'background_working' || state === 'background_waiting') return Colors.secondary;
   if (state === 'unread') return Colors.unread;
   return Color.Transparent;
 }
@@ -899,7 +900,7 @@ export struct PhoneChatsHistoryLayer {
         machine: row.machine || '',
         group: row.group || '',
         manager: row.manager || '',
-        title: sidebarConversationTitle(row),
+        title: sidebarConversationTitle(row, tr),
         lastText: Wire.text(data, 'last_text'),
         updatedAt: Wire.text(data, 'updated_at'),
         archived: Wire.bool(data, 'archived'),

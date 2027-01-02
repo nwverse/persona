@@ -13,12 +13,21 @@ plugins {
 android {
     namespace = "persona.core.data"
     defaultConfig { testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
+    buildFeatures { buildConfig = true }
+    buildTypes.named("debug") {
+        buildConfigField("boolean", "COMPARE_STORAGE", (providers.gradleProperty("persona.storage").orNull == "shadow").toString())
+        buildConfigField("boolean", "COMPARE_PROJECTIONS", (providers.gradleProperty("persona.projections").orNull == "shadow").toString())
+    }
 }
 
 dependencies {
     implementation(project(":core:contracts"))
     implementation(project(":core:domain"))
     implementation(project(":core:rustcore"))
+    debugImplementation(project(":core:hub"))
+    // Only the JNI integration test combines the shell parser with the headless observer.
+    add("testDebugImplementation", project(":core:navigation"))
+    debugImplementation(project(path = ":core:rustcore", configuration = "shadowRuntimeElements"))
     api(project(":core:inbox"))
     implementation(libs.androidx.core)
     implementation(libs.room.runtime)
@@ -39,6 +48,14 @@ dependencies {
     testImplementation("org.robolectric:robolectric:4.17")
     androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
+}
+
+// The hub is JVM-only. Let Debug use its existing request constructor and internal detail readers
+// without exposing them as a public API or putting callbacks in the shared jar.
+val hubReader = configurations.create("hubReader") { isTransitive = false }
+dependencies { add(hubReader.name, project(":core:hub")) }
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile>().configureEach {
+    if (name == "compileDebugKotlin" || name == "compileDebugUnitTestKotlin") friendPaths.from(hubReader)
 }
 
 // Release unit tests (src/testRelease: no native or shadow class in Release) rerun the whole suite against the release
@@ -70,5 +87,9 @@ tasks.withType<Test>().configureEach {
     systemProperty("persona.continuity", continuity.get())
     systemProperty("persona.continuity.frameScheduler", "persona.core.data.FlushContinuityFrameScheduler")
     systemProperty("persona.sort", sortShadow.get())
-    if (name == "testDebugUnitTest") forkEvery = 1
+    if (name == "testDebugUnitTest") {
+        // Keep per-class JVM isolation so static shadow diagnostics and loaded JNI/Robolectric state never leak across
+        // classes; separate worker JVMs are safe to run in parallel when CI sets -Ppersona.testMaxParallelForks.
+        forkEvery = 1
+    }
 }

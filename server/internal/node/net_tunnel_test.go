@@ -1,6 +1,9 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+
 	"context"
 	"encoding/json"
 	"fmt"
@@ -49,8 +52,8 @@ func newNetTunnelRig(t *testing.T, managerAnnouncesNetTunnel bool) *netTunnelRig
 
 	n.dir = dir
 	n.logger = log.New(io.Discard, "", 0)
-	n.runtimes = newRuntimeRegistry()
-	n.codices = newCodexRegistry()
+	n.runtimes = newRuntimeDir()
+	resetCodexPool(n)
 	n.hosts = herdrHosts(&herdr.Client{Bin: filepath.Join(dir, "no-herdr")})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -167,11 +170,11 @@ func TestServeOwnsConnectionTunnels(t *testing.T) {
 	t.Setenv("PATH", os.Getenv("PATH")) // New puts ~/.local/bin and the like in front
 	n, err := New("test")
 	mustErr(t, err)
-	t.Cleanup(n.starts.close)
+	t.Cleanup(n.sessionLaunch.Close)
 	n.logger.SetOutput(io.Discard)
-	n.cdirs.scan = func() map[int]procEnv { return nil }
-	n.codices.scan = func() []codexProcess { return nil }
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
+	testSetScan(n, func() map[int]claude.ProcEnv { return nil })
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
 	target, err := net.Listen("tcp", "127.0.0.1:0")
 	mustErr(t, err)
 	defer target.Close()
@@ -243,8 +246,8 @@ func TestServeOwnsConnectionTunnels(t *testing.T) {
 
 	_ = m2nW.Close()
 	<-served
-	if rep := sock(`{"kind":"net.list"}`); rep.OK || rep.Error == nil || rep.Error.Code != nodeproto.NetCodeOffline || rep.Error.Message != standbyAway {
-		t.Fatalf("net.list once the connection ended = %+v, want %q %q", rep, nodeproto.NetCodeOffline, standbyAway)
+	if rep := sock(`{"kind":"net.list"}`); rep.OK || rep.Error == nil || rep.Error.Code != nodeproto.NetCodeOffline || rep.Error.Message != netdiag.ManagerAway {
+		t.Fatalf("net.list once the connection ended = %+v, want %q %q", rep, nodeproto.NetCodeOffline, netdiag.ManagerAway)
 	}
 }
 
@@ -253,7 +256,7 @@ func TestStandbyAnswersNetRequests(t *testing.T) {
 	sb := newStandby(nil, func(string, ...any) {})
 	for _, kind := range []nodeproto.NetSockKind{nodeproto.SockNetDial, nodeproto.SockNetList, nodeproto.SockNetAudit} {
 		got, ok := sb.answer(sockRequest{Kind: string(kind)}).(nodeproto.NetSockReply)
-		if !ok || got.OK || got.Error == nil || got.Error.Code != nodeproto.NetCodeOffline || got.Error.Message != standbyAway {
+		if !ok || got.OK || got.Error == nil || got.Error.Code != nodeproto.NetCodeOffline || got.Error.Message != netdiag.ManagerAway {
 			t.Fatalf("standby %s = %+v, want %q", kind, got, nodeproto.NetCodeOffline)
 		}
 	}

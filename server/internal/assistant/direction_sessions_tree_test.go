@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -61,7 +64,7 @@ func TestDirectionTreeSessionsAreAdditiveActiveOnlyAndCountsUnchanged(t *testing
 
 	directionFilingMustPut(t, e.s, "server", "chat-a", "conv_lead_a")
 	directionFilingMustPut(t, e.s, "server", "chat-b", "conv_lead_a") // quiet: direction read only
-	e.s.originSet(context.Background(), "server", "chat-opened", OriginSpawned, "conv_lead_a", "")
+	e.s.originSet(context.Background(), "server", "chat-opened", conversationhistory.OriginSpawned, "conv_lead_a", "")
 	e.f.mu.Lock()
 	for i := range e.f.sessions["server"] {
 		switch e.f.sessions["server"][i].SessionID {
@@ -78,15 +81,13 @@ func TestDirectionTreeSessionsAreAdditiveActiveOnlyAndCountsUnchanged(t *testing
 	if got, want := directionSessionIDs(a.Sessions), []string{"chat-a", "chat-opened"}; !slices.Equal(got, want) {
 		t.Fatalf("active direction sessions: got %v, want %v; all=%+v", got, want, a.Sessions)
 	}
-	if a.Counts != beforeDirections[0].Counts || a.Running != beforeDirections[0].Running || !reflect.DeepEqual(a.Tasks, beforeDirections[0].Tasks) {
-		t.Fatalf("filings changed counts/running/tasks: before=%+v after=%+v", beforeDirections[0], a)
-	}
 	if got := directionMustRead(t, e.s, "", "conv_lead_a"); !slices.Contains(directionSessionIDs(got.Sessions), "chat-b") {
 		t.Fatalf("quiet session disappeared from the direction read: %+v", got.Sessions)
 	}
 
-	// Remove only the additive field: every old direction field remains byte-for-byte equivalent. A known-key
-	// decoder also accepts the new payload, as older clients do.
+	// Strip the additive sessions and executing fields before comparing the legacy shape byte-for-byte.
+	// A filed session can change both additive values without changing the legacy activity flag.
+	// The known-key decoder accepts both additions while keeping the same counts, running signal, and tasks.
 	beforeMaps, afterMaps := directionFilingTreeMaps(t, beforeRaw), directionFilingTreeMaps(t, afterRaw)
 	if len(beforeMaps) != len(afterMaps) {
 		t.Fatalf("direction count changed: %d then %d", len(beforeMaps), len(afterMaps))
@@ -101,8 +102,10 @@ func TestDirectionTreeSessionsAreAdditiveActiveOnlyAndCountsUnchanged(t *testing
 	}
 	for i := range beforeMaps {
 		additiveRaw, _ := json.Marshal(afterMaps[i])
-		delete(beforeMaps[i], "sessions")
-		delete(afterMaps[i], "sessions")
+		for _, row := range []map[string]json.RawMessage{beforeMaps[i], afterMaps[i]} {
+			delete(row, "sessions")
+			delete(row, "executing")
+		}
 		if !reflect.DeepEqual(beforeMaps[i], afterMaps[i]) {
 			t.Fatalf("old fields changed at %d:\nbefore=%v\nafter=%v", i, beforeMaps[i], afterMaps[i])
 		}
@@ -118,8 +121,8 @@ func TestDirectionTreeOwnTodoAgentNotDuplicatedButReadKeepsFiling(t *testing.T) 
 	e.f.setSessions("box", proto.Session{MachineID: "box", SessionID: "agent-own-todo", Agent: "claude",
 		Status: proto.StatusWorking, State: proto.StateWorking, Title: "Own to-do agent"})
 	directionFilingMustPut(t, e.s, "box", "agent-own-todo", "conv_lead_a")
-	todoID := e.task("Owner's own to-do", func(todo *Todo) {
-		todo.Agents = []TodoAgent{{MachineID: "box", SessionID: "agent-own-todo"}}
+	todoID := e.task("Owner's own to-do", func(todo *todobook.Todo) {
+		todo.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "agent-own-todo"}}
 	})
 
 	directions, _ := directionFilingTreeGet(t, e.s)
@@ -180,7 +183,7 @@ func TestDirectionFilingDeletedWithAssistantConversation(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("read filing book: found=%v err=%v", found, err)
 	}
-	if _, ok := book[runtimeListID("server", "chat-a")]; ok {
+	if _, ok := book[archiveread.RuntimeListID("server", "chat-a")]; ok {
 		t.Fatalf("deleted conversation kept its filing: %+v", book)
 	}
 }
@@ -188,7 +191,7 @@ func TestDirectionFilingDeletedWithAssistantConversation(t *testing.T) {
 func TestDirectionFilingDeletedLeaderOpenedConversationNotListed(t *testing.T) {
 	e := directionFilingEnv(t, nil)
 	// Origins are retained for history, but a deleted conversation must not reappear through that origin.
-	e.s.originSet(context.Background(), "server", "chat-opened", OriginSpawned, "conv_lead_a", "")
+	e.s.originSet(context.Background(), "server", "chat-opened", conversationhistory.OriginSpawned, "conv_lead_a", "")
 	code, _ := doRoute(t, e.s, http.MethodDelete, "/api/v1/assistant/conversations/chat-opened", `{"machine_id":"server"}`, roleFull)
 	if code != http.StatusOK {
 		t.Fatalf("delete leader-opened conversation: %d", code)

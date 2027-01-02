@@ -1,6 +1,7 @@
 package healthhost
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,6 +17,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 const (
@@ -29,8 +33,38 @@ var (
 	ErrMigrationDisabled     = errors.New("health migration production trigger is disabled until X5")
 	ErrMigrationPreflight    = errors.New("health migration preflight failed")
 	ErrMigrationConfirmation = errors.New("health migration owner confirmation is missing or stale")
-	ErrMigrationPaused       = errors.New("health migration batch limit reached; call Import again to resume")
+	// ErrMigrationConverter is a package from before pages. It is shown to the owner of a frozen takeover.
+	ErrMigrationConverter = i18n.ErrEnglish("hub-health.claim_package_too_old")
+	ErrMigrationPaused    = errors.New("health migration batch limit reached; call Import again to resume")
 )
+
+// migrationAdvice is a failure in the owner's words, with what to do next. The cause stays for the program and its log: it
+// may name files of this computer.
+type migrationAdvice struct {
+	i18n.Message
+	cause error
+}
+
+func (e *migrationAdvice) Unwrap() []error { return []error{&e.Message, e.cause} }
+
+func adviseMigration(key string, args i18n.Args, cause error) error {
+	return &migrationAdvice{Message: *i18n.ErrEnglish(key, args).(*i18n.Message), cause: cause}
+}
+
+// MigrationConverterStopped is a converter that did not start or stopped halfway. Trying again can help.
+func MigrationConverterStopped(cause error) error {
+	return adviseMigration("hub-health.claim_converter_stopped", nil, cause)
+}
+
+// MigrationSourceRefused is old data the converter cannot hand over.
+func MigrationSourceRefused(cause error) error {
+	return adviseMigration("hub-health.claim_source_refused", nil, cause)
+}
+
+// MigrationReportTooLarge is the workout whose report has size bytes, more than the extension reads back.
+func MigrationReportTooLarge(workoutID string, size, limit int64, cause error) error {
+	return adviseMigration("hub-health.claim_report_too_large", i18n.Args{"workout": workoutID, "size": (size + 1023) >> 10, "limit": limit >> 10}, cause)
+}
 
 // MigrationInstallation is extmgr's verified view of the exact official local package and its stable space.
 // MigrationInstallation and the report/confirmation records are aliases of adapter data shapes so this application
@@ -49,23 +83,35 @@ type MigrationWaterInspector interface {
 	WaterExtension(context.Context, bool) (*assistantwire.WaterExtension, error)
 }
 
-// MigrationConverter starts or reuses the dedicated offline conversion process. It has no hub, storage, network or
-// contribution surface and returns only normalized records plus non-data summaries.
+// MigrationConverter starts or reuses the dedicated offline conversion process of exactly the target's package. It has
+// no hub, storage, network or contribution surface and returns only normalized records.
 type MigrationConverter interface {
-	ConvertHealthLegacy(ctx context.Context, domain string, input json.RawMessage) (MigrationDomainResult, error)
+	ConvertHealthLegacy(ctx context.Context, target db.HealthMigrationTarget, page db.HealthLegacyPage) ([]MigrationRecordOp, error)
 	Close() error
 }
 
-type MigrationDomainResult = db.HealthMigrationDomainResult
 type MigrationRecordOp = db.HealthMigrationSeedOp
 
 // MigrationDrain is the Manager's controlled stop/start window. Implementations stop new legacy admissions and
 // background rounds, wait for already admitted work and reconcile uncertain outbound results before FROZEN.
 type MigrationDrain interface {
 	DrainLegacyHealth(context.Context) error
+	// ResumeLegacyHealth lets a drained program work again. None that runs is no failure.
 	ResumeLegacyHealth(context.Context) error
-	StartClaimedHealth(context.Context) error
+	// StartClaimedHealth starts the program anew, once and for who, and waits until ctx ends for it to be up.
+	StartClaimedHealth(ctx context.Context, who string) error
 }
+
+// What the owner reads about the program after a claim or an undo that is committed, as guidance codes.
+const (
+	guidanceStarting      = "extension_starting"
+	guidanceStartFailed   = "extension_start_failed"
+	guidanceOff           = "extension_off"
+	guidanceNeedsTakeover = "restore_legacy_module"
+)
+
+// ErrMigrationProgramOff is a program that was not started because the owner has it switched off.
+var ErrMigrationProgramOff = errors.New("the health extension is switched off")
 
 type migrationConfig struct {
 	managerID     string
@@ -264,13 +310,20 @@ func (s *MigrationService) Preflight(ctx context.Context, in MigrationPreflightI
 	}
 	migrationReportCheck(&report, "empty_target", pristine)
 	migrationReportCheck(&report, "recordstore_grants", installation.GrantsComplete && installation.ContributionsComplete)
-	supported := installation.ConverterSupported
-	for _, version := range installation.SupportedFormats {
-		if version == MigrationFormatVersion {
-			supported = true
+	// Ask the pinned package itself, while refusing still costs nothing: after the freeze it can no longer be replaced.
+	// Its program runs only once everything about the installation has passed.
+	formatCheck, convertible := "source_and_converter_format", installation.ConverterSupported
+	if healthInstallationReady(installation) {
+		err := s.checkConverter(ctx, installation.Target)
+		s.closeConverter()
+		if ctx.Err() != nil {
+			return report, ctx.Err()
+		}
+		if convertible = err == nil; err != nil && !errors.Is(err, ErrMigrationConverter) {
+			formatCheck = "converter_started" // it may support the format: checking again can help, updating need not
 		}
 	}
-	migrationReportCheck(&report, "source_and_converter_format", supported)
+	migrationReportCheck(&report, formatCheck, convertible)
 
 	water, err := s.legacyWaterState(ctx)
 	if err != nil {
@@ -311,6 +364,15 @@ func (s *MigrationService) Preflight(ctx context.Context, in MigrationPreflightI
 		return report, fmt.Errorf("%w: %s", ErrMigrationPreflight, strings.Join(report.FailedChecks, ","))
 	}
 	return report, nil
+}
+
+// checkConverter converts an empty page. Only a package that takes pages answers it.
+func (s *MigrationService) checkConverter(ctx context.Context, target db.HealthMigrationTarget) error {
+	if s.cfg.converter == nil {
+		return errors.New("health migration converter is unavailable")
+	}
+	_, err := s.cfg.converter.ConvertHealthLegacy(ctx, target, db.HealthLegacyPage{Domain: "intake", Rows: json.RawMessage(`{"partial":true}`)})
+	return err
 }
 
 func migrationConfirmationDigest(c MigrationConfirmation, report MigrationPreflightReport,
@@ -409,7 +471,7 @@ func (s *MigrationService) FreezeAndBegin(ctx context.Context, report MigrationP
 	}
 	run, err := s.cfg.store.BeginHealthMigration(ctx, db.HealthMigrationBegin{
 		MigrationID: migrationID, ManagerID: s.cfg.managerID, Epoch: frozenEpoch, Target: report.Target,
-		ApprovedCollections: append([]string(nil), providerRequiredRecords...),
+		ApprovedCollections: append(append([]string(nil), providerRequiredRecords...), providerImportRecords...),
 		ConfirmationDigest:  confirmationDigest, PreflightDigest: migrationReportDigest(report),
 		SourceDigest: source.Digest,
 		BackupID:     report.Backup.ID, BackupDigest: report.Backup.Digest,
@@ -441,11 +503,8 @@ type migrationConversionManifest struct {
 }
 
 type migrationConversionEvidence struct {
-	ReportedDigest string           `json:"reported_digest"`
-	OpDigest       string           `json:"op_digest"`
-	Ops            int              `json:"ops"`
-	Counts         map[string]int64 `json:"counts,omitempty"`
-	MaxSeq         int64            `json:"max_seq,omitempty"`
+	OpDigest string `json:"op_digest"`
+	Ops      int    `json:"ops"`
 }
 
 func migrationOpDigest(ops []plannedMigrationOp) [32]byte {
@@ -463,44 +522,42 @@ func migrationOpDigest(ops []plannedMigrationOp) [32]byte {
 	return out
 }
 
-func (s *MigrationService) convertPlan(ctx context.Context, run *db.HealthMigrationRun) (
-	[]plannedMigrationOp, [32]byte, json.RawMessage, error) {
+type migrationPlan struct {
+	ops      []plannedMigrationOp
+	reports  map[string][32]byte
+	digest   [32]byte
+	manifest json.RawMessage
+}
+
+// convertPlan reads the frozen source and then, with no transaction open, converts it page by page and orders the result.
+// Pages repeat the rows their own rows refer to, so the same record can come more than once; two different values for one
+// key are an error.
+func (s *MigrationService) convertPlan(ctx context.Context, run *db.HealthMigrationRun) (migrationPlan, error) {
+	var plan migrationPlan
 	water, err := s.legacyWaterState(ctx)
 	if err != nil {
-		return nil, [32]byte{}, nil, err
-	}
-	source, err := s.cfg.store.ReadHealthLegacyDomains(ctx, run.Epoch, run.SnapshotDigest,
-		run.Target.InstallationID, water)
-	if err != nil {
-		return nil, [32]byte{}, nil, err
+		return plan, err
 	}
 	if s.cfg.converter == nil {
-		return nil, [32]byte{}, nil, errors.New("health migration converter is unavailable")
+		return plan, errors.New("health migration converter is unavailable")
 	}
-	domains := []string{"archive", "devices", "intake", "strength"}
-	manifest := migrationConversionManifest{Format: MigrationFormatVersion,
-		Domains: map[string]migrationConversionEvidence{}}
+	source, pages, err := s.cfg.store.ReadHealthLegacyPages(ctx, run.Epoch, run.SnapshotDigest, run.Target.InstallationID, water)
+	if err != nil {
+		return plan, err
+	}
 	var all []plannedMigrationOp
-	for _, domain := range domains {
-		result, err := s.cfg.converter.ConvertHealthLegacy(ctx, domain, source.Domains[domain])
+	for i, page := range pages {
+		if err := ctx.Err(); err != nil {
+			return plan, err
+		}
+		pages[i] = db.HealthLegacyPage{} // a converted page is not kept
+		ops, err := s.cfg.converter.ConvertHealthLegacy(ctx, run.Target, page)
 		if err != nil {
-			return nil, [32]byte{}, nil, fmt.Errorf("convert %s: %w", domain, err)
+			return plan, err
 		}
-		if result.Version != MigrationFormatVersion {
-			return nil, [32]byte{}, nil, fmt.Errorf("convert %s: unsupported version %d", domain, result.Version)
+		for _, op := range ops {
+			all = append(all, plannedMigrationOp{domain: page.Domain, op: op})
 		}
-		domainOps := make([]plannedMigrationOp, 0, len(result.Ops))
-		for _, op := range result.Ops {
-			domainOps = append(domainOps, plannedMigrationOp{domain: domain, op: db.HealthMigrationSeedOp{
-				Collection: op.Collection, Key: op.Key, SortKey: op.SortKey, Value: op.Value, SourceSeq: op.SourceSeq,
-			}})
-		}
-		digest := migrationOpDigest(domainOps)
-		manifest.Domains[domain] = migrationConversionEvidence{
-			ReportedDigest: result.Digest, OpDigest: hex.EncodeToString(digest[:]), Ops: len(domainOps),
-			Counts: result.Counts, MaxSeq: result.MaxSeq,
-		}
-		all = append(all, domainOps...)
 	}
 	sort.Slice(all, func(i, j int) bool {
 		if all[i].op.Collection != all[j].op.Collection {
@@ -508,18 +565,49 @@ func (s *MigrationService) convertPlan(ctx context.Context, run *db.HealthMigrat
 		}
 		return all[i].op.Key < all[j].op.Key
 	})
-	for i := 1; i < len(all); i++ {
-		if all[i-1].op.Collection == all[i].op.Collection && all[i-1].op.Key == all[i].op.Key {
-			return nil, [32]byte{}, nil, fmt.Errorf("converter emitted duplicate target %s/%s",
-				all[i].op.Collection, all[i].op.Key)
+	for _, next := range all {
+		if last := len(plan.ops) - 1; last >= 0 && plan.ops[last].op.Collection == next.op.Collection && plan.ops[last].op.Key == next.op.Key {
+			if !sameMigrationOp(plan.ops[last].op, next.op) {
+				return plan, fmt.Errorf("converter emitted two values for target %s/%s", next.op.Collection, next.op.Key)
+			}
+			continue
 		}
+		plan.ops = append(plan.ops, next)
 	}
-	conversionRaw := mustMigrationJSON(manifest)
-	conversionDigest := sha256.Sum256(conversionRaw)
-	if run.HasConversion() && run.ConversionDigest != conversionDigest {
-		return nil, [32]byte{}, nil, fmt.Errorf("%w: deterministic conversion changed on resume", db.ErrHealthMigrationConflict)
+	manifest := migrationConversionManifest{Format: MigrationFormatVersion, Domains: map[string]migrationConversionEvidence{}}
+	for _, domain := range []string{"archive", "devices", "intake", "strength"} {
+		var ops []plannedMigrationOp
+		for _, planned := range plan.ops {
+			if planned.domain == domain {
+				ops = append(ops, planned)
+			}
+		}
+		digest := migrationOpDigest(ops)
+		manifest.Domains[domain] = migrationConversionEvidence{OpDigest: hex.EncodeToString(digest[:]), Ops: len(ops)}
 	}
-	return all, conversionDigest, conversionRaw, nil
+	plan.manifest, plan.reports = mustMigrationJSON(manifest), source.Reports
+	plan.digest = sha256.Sum256(plan.manifest)
+	if run.HasConversion() && run.ConversionDigest != plan.digest {
+		return plan, fmt.Errorf("%w: deterministic conversion changed on resume", db.ErrHealthMigrationConflict)
+	}
+	return plan, nil
+}
+
+func sameMigrationOp(a, b MigrationRecordOp) bool {
+	return bytes.Equal(a.SortKey, b.SortKey) && bytes.Equal(a.Value, b.Value) && a.SourceSeq == b.SourceSeq
+}
+
+// checkMigrationSpace refuses records that would outgrow the extension's space once all are in, by the same count as the
+// budget of every record write.
+func checkMigrationSpace(ops []plannedMigrationOp) error {
+	var total int64
+	for _, planned := range ops {
+		total += db.HealthMigrationRecordBytes(planned.op)
+	}
+	if total <= extension.RecordSpaceBytes {
+		return nil
+	}
+	return adviseMigration("hub-health.claim_too_much_data", i18n.Args{"size": total >> 20, "limit": extension.RecordSpaceBytes >> 20}, extension.ErrStorageQuota)
 }
 
 // Import converts the frozen source and commits globally ordered bounded batches. Each batch is atomic with its head
@@ -536,14 +624,18 @@ func (s *MigrationService) Import(ctx context.Context, migrationID string) (err 
 			s.closeConverter()
 		}
 	}()
-	plan, digest, manifest, err := s.convertPlan(ctx, run)
+	plan, err := s.convertPlan(ctx, run)
 	if err != nil {
 		return err
 	}
-	if err := s.cfg.store.SaveHealthMigrationConversion(ctx, migrationID, run.Epoch, manifest, digest); err != nil {
+	if err := checkMigrationSpace(plan.ops); err != nil {
+		_ = s.cfg.store.RecordHealthMigrationFailure(context.WithoutCancel(ctx), migrationID, run.Epoch, "import", migrationErrorClass(err))
 		return err
 	}
-	batches := splitMigrationBatches(plan, s.batchMaxOps())
+	if err := s.cfg.store.SaveHealthMigrationConversion(ctx, migrationID, run.Epoch, plan.manifest, plan.digest); err != nil {
+		return err
+	}
+	batches := splitMigrationBatches(plan.ops, s.batchMaxOps())
 	committedNew := 0
 	for index, batch := range batches {
 		ops := make([]db.HealthMigrationSeedOp, len(batch))
@@ -609,26 +701,26 @@ var migrationVerificationDomains = map[string]string{
 	"archive_progress": "archive_samples", "archive_batches": "archive_samples",
 	"archive_refs": "archive_samples", "archive_sweeps": "archive_samples",
 	"archive_parts": "archive_content", "archive_settings": "settings",
-	"devices_tells": "tells", "devices_clients": "tells", "devices_workouts": "workouts",
+	"devices_tells": "tells", "devices_clients": "tells", "devices_workouts": "workouts", "devices_workout_parts": "workouts",
 }
 
-// Verify independently reads the committed target and compares normalized facts with the frozen-source conversion.
+// Verify reads the committed target back and compares it with the conversion, and with the frozen tables themselves.
 func (s *MigrationService) Verify(ctx context.Context, migrationID string) (*db.HealthMigrationVerificationReadback, error) {
 	defer s.closeConverter()
 	run, err := s.cfg.store.HealthMigrationRun(ctx, migrationID)
 	if err != nil {
 		return nil, err
 	}
-	plan, _, _, err := s.convertPlan(ctx, run)
+	plan, err := s.convertPlan(ctx, run)
 	if err != nil {
 		return nil, err
 	}
-	expected := make([]db.HealthMigrationSeedOp, len(plan))
-	for i, planned := range plan {
+	expected := make([]db.HealthMigrationSeedOp, len(plan.ops))
+	for i, planned := range plan.ops {
 		expected[i] = planned.op
 	}
 	readback, err := s.cfg.store.VerifyHealthMigrationTarget(ctx, migrationID, expected,
-		migrationVerificationDomains, run.SourceWatermarks)
+		migrationVerificationDomains, run.SourceWatermarks, plan.reports)
 	if err != nil {
 		_ = s.cfg.store.RecordHealthMigrationFailure(context.WithoutCancel(ctx), migrationID, run.Epoch,
 			"verification", migrationErrorClass(err))
@@ -650,37 +742,55 @@ func (s *MigrationService) Verify(ctx context.Context, migrationID string) (*db.
 	return readback, nil
 }
 
-// Claim atomically flips ownership and then starts the exact trusted runtime outside the database transaction. A
-// startup failure after commit leaves CLAIMED intact; it never restores LEGACY or attempts reverse sync.
-func (s *MigrationService) Claim(ctx context.Context, migrationID string, verificationDigest [32]byte) (db.HealthAuthority, error) {
+// Claim atomically flips ownership. first says that this call did: another request may have finished the same migration
+// before it, and then only that one starts the program (StartClaimed). An error means that the claim is not known to be
+// committed for this target. A committed one is read back even when the caller has gone, and stands when it cannot be read.
+func (s *MigrationService) Claim(ctx context.Context, migrationID string, verificationDigest [32]byte) (_ db.HealthAuthority, first bool, _ error) {
 	defer s.closeConverter()
 	if err := s.requireTrigger(); err != nil {
-		return db.HealthAuthority{}, err
+		return db.HealthAuthority{}, false, err
 	}
 	run, err := s.cfg.store.HealthMigrationRun(ctx, migrationID)
 	if err != nil {
-		return db.HealthAuthority{}, err
+		return db.HealthAuthority{}, false, err
 	}
-	claimed, err := s.cfg.store.ClaimHealthMigration(ctx, migrationID, run.Epoch, verificationDigest)
+	claimed, first, err := s.cfg.store.ClaimHealthMigration(ctx, migrationID, run.Epoch, verificationDigest)
 	if err != nil {
-		return claimed, err
+		return claimed, false, err
 	}
-	authority, err := s.cfg.store.HealthAuthoritySnapshot(ctx)
+	readCtx, cancel := s.drainContext(context.WithoutCancel(ctx))
+	defer cancel()
+	authority, err := s.cfg.store.HealthAuthoritySnapshot(readCtx)
 	if err != nil {
-		return claimed, err
+		return claimed, first, nil
 	}
 	if authority.State != db.HealthAuthorityClaimed || authority.Epoch != run.Epoch+1 ||
 		authority.Target.SpaceID != run.Target.SpaceID {
-		return claimed, fmt.Errorf("health claim readback did not match committed target")
+		return claimed, false, fmt.Errorf("health claim readback did not match committed target")
 	}
-	if s.cfg.drain != nil {
-		startCtx, cancel := s.drainContext(ctx)
-		defer cancel()
-		if err := s.cfg.drain.StartClaimedHealth(startCtx); err != nil {
-			return authority, fmt.Errorf("health claimed but runtime start needs repair: %w", err)
-		}
+	return authority, first, nil
+}
+
+// StartClaimed starts the program of a committed claim once, for who. One that ran is still drained. One that was started
+// again during the freeze, or after an earlier takeover was undone, failed: its space takes no write until the claim, not
+// even that of a start, and it may have been given up on. The answer says what is left when the program is not up: the
+// claim stands whatever becomes of it.
+func (s *MigrationService) StartClaimed(ctx context.Context, who string) (guidance []string) {
+	if s.cfg.drain == nil {
+		return nil
 	}
-	return authority, nil
+	startCtx, cancel := s.drainContext(ctx)
+	defer cancel()
+	switch err := s.cfg.drain.StartClaimedHealth(startCtx, who); {
+	case err == nil:
+		return nil
+	case errors.Is(err, ErrMigrationProgramOff):
+		return []string{guidanceOff}
+	case errors.Is(err, context.DeadlineExceeded):
+		return []string{guidanceStarting}
+	default:
+		return []string{guidanceStartFailed}
+	}
 }
 
 // Resume validates the durable interrupted attempt against the current authority and installation before the owner
@@ -726,6 +836,11 @@ func (s *MigrationService) Resume(ctx context.Context, migrationID string) (*db.
 		if err != nil {
 			return nil, err
 		}
+	}
+	// A takeover frozen by an older release is pinned to a package that may not take pages. It cannot be swapped here.
+	if err := s.checkConverter(ctx, run.Target); err != nil {
+		s.closeConverter()
+		return nil, err
 	}
 	return run, nil
 }
@@ -818,12 +933,34 @@ func (s *MigrationService) Abort(ctx context.Context, migrationID string) (db.He
 	if err != nil {
 		return manifest, err
 	}
-	if s.cfg.drain != nil {
-		if err := s.cfg.drain.ResumeLegacyHealth(context.WithoutCancel(ctx)); err != nil {
-			return manifest, fmt.Errorf("health authority restored but legacy runtime resume failed: %w", err)
-		}
-	}
+	s.resumeUndone(ctx, &manifest)
 	return manifest, nil
+}
+
+// resumeUndone lets a program that runs work again after a committed undo and says in manifest what is left to know. The
+// official package commits no record without a claim, so Health stays off with it, running or not.
+func (s *MigrationService) resumeUndone(ctx context.Context, manifest *db.HealthMigrationRecoveryManifest) {
+	if s.cfg.drain == nil {
+		return
+	}
+	ctx = context.WithoutCancel(ctx)
+	directions := slices.DeleteFunc(manifest.AllowedDirections, func(code string) bool { return code == guidanceNeedsTakeover })
+	if !s.developmentPackage(ctx) {
+		directions = append([]string{guidanceNeedsTakeover}, directions...)
+	}
+	if err := s.cfg.drain.ResumeLegacyHealth(ctx); err != nil {
+		directions = append(directions, guidanceStartFailed)
+	}
+	manifest.AllowedDirections = directions
+}
+
+// developmentPackage reports an installed package that works without a claim.
+func (s *MigrationService) developmentPackage(ctx context.Context) bool {
+	if s.cfg.installations == nil {
+		return false
+	}
+	installation, _ := s.cfg.installations.InspectHealthMigrationTarget(ctx) // known even when the rest cannot be read
+	return installation.Development
 }
 
 func (s *MigrationService) abortFrozenWithoutRun(ctx context.Context) (db.HealthMigrationRecoveryManifest, error) {
@@ -852,11 +989,7 @@ func (s *MigrationService) abortFrozenWithoutRun(ctx context.Context) (db.Health
 		PackageVersion: before.Evidence.PackageVersion, PackageDigest: before.Evidence.PackageDigest,
 		Cleaned: true, AllowedDirections: []string{"legacy_authority_restored", "retry_preflight_after_fix"},
 	}
-	if s.cfg.drain != nil {
-		if err := s.cfg.drain.ResumeLegacyHealth(context.WithoutCancel(ctx)); err != nil {
-			return manifest, fmt.Errorf("health authority restored but legacy runtime resume failed: %w", err)
-		}
-	}
+	s.resumeUndone(ctx, &manifest)
 	return manifest, nil
 }
 
@@ -877,6 +1010,8 @@ func migrationErrorClass(err error) string {
 		return "authority_conflict"
 	case errors.Is(err, db.ErrWriterLeaseLost):
 		return "writer_lease_lost"
+	case errors.Is(err, extension.ErrStorageQuota):
+		return "storage_quota"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
 	default:

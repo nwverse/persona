@@ -40,7 +40,7 @@ A built-in connector of this kind can also implement `connector.ReadJSON` (found
 | `mail` | `accounts` | `accounts` | the account's id |
 | `mail` | `search` | `messages` | the Message-ID, else `account:mailbox:uid` |
 
-iMessage declares a catalog of its own (`connector.Catalog`, #6317): the three tools above as the derived catalog had them (same names, descriptions and schemas, so existing subscriptions keep theirs), and `inbox_things`, which answers the rows its `Collect` has, computed by the same function (`rows` in `server/extensions/imessage/persona.go`). `inbox_things` is a catalog tool only, not one of the assistant's. `subscriptions/imessage_inbox_things_test.go` compares the rows field by field: `Collect`'s with the tool's, and with what iMessage's default things subscription hands the Inbox once its feed is switched (P5a).
+iMessage declares a catalog of its own (`connector.Catalog`, #6317): the three tools above as the derived catalog had them (same names, descriptions and schemas, so existing subscriptions keep theirs), and `inbox_things`, which answers the rows its `Collect` has, computed by the same function (`rows` in `extensions/imessage/internal/hubconn/inbox.go`). `inbox_things` is a catalog tool only, not one of the assistant's. `subscriptions/imessage_inbox_things_test.go` compares the rows field by field: `Collect`'s with the tool's, and with what iMessage's default things subscription hands the Inbox once its feed is switched (P5a).
 
 `mail` `read` stays text: one message has no list to follow. The answers are pinned in each connector's `testdata/readjson`, and `server/internal/subscriptions/builtin_test.go` dry-runs them item by item. A snapshot subscription already made on one of these tools keeps working; its state is now the JSON.
 
@@ -388,8 +388,11 @@ Shortcuts action **Handle Notification** ([intents.md](../apple/intents.md) "Han
   an item with neither is refused. Titles are cut to 500 characters, bodies to 8000; a link that is not http(s) is
   dropped; a time more than 5 minutes ahead is now. The app is the item's sender, and the app with the title its
   thread, so one conversation's messages share an Inbox row and a knowledge-base chat. The kind is `sub_notice`.
-- **Dedup.** `key` is the item's id (`push:<key>` in `subscription_seen`); the action sends a hash of the app, title,
-  body and the minute, so a shortcut that fires twice adds one item. Without a key the manager makes the same hash.
+- **Dedup.** `key` is the item's id: `push:<key>` in `subscription_seen` for trimmed keys up to 128 Unicode code
+  points; longer trimmed keys are stored as `push-hash:<sha256>` (a lowercase-hex, domain-separated SHA-256 of the full
+  trimmed key) so distinct long keys sharing a 128-code-point prefix do not collide. The action sends a hash of the app,
+  title, body and the minute, so a shortcut that fires twice adds one item. Without a key the manager makes the same
+  hash.
 - **Limits.** At most 20 items a push and 300 a device an hour (429 `rate_limited` with `retry_after`). Pushes are one at
   a time, so the same item pushed twice at once is kept once.
 - **History.** Each push with items is a run (trigger `push`, `new` and `count`, no duration), so the runs page and the

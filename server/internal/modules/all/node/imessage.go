@@ -3,9 +3,19 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/extensions/imessage"
+	"context"
+	"encoding/json"
+
+	"github.com/nwverse/persona-extensions/extensions/imessage/legacy"
 	"github.com/nwverse/persona/server/internal/node/imessageport"
 )
 
-// The built-in fallback and the Darwin program share the same read-only handler.
-func init() { imessageport.Provide(imessage.ServeLocal) }
+// Managers restored without a package lease still need the original reader.
+func init() {
+	imessageport.Provide(func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		if via, program, ok := imessageport.Privacy(ctx); ok {
+			return legacy.ServeLocalWithPrivacy(ctx, via, program, method, params)
+		}
+		return legacy.ServeLocal(ctx, method, params)
+	})
+}

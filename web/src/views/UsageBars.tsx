@@ -1,12 +1,14 @@
 // Sidebar bottom circular quota strip (#2432, #19559, #20073, #21634, docs/server/usage-windows.md).
 // Stays single-row when items fit and wraps cleanly onto aligned rows on narrow sidebars or with many pinned items.
+// A gateway's account pool takes one item for all its seats (lib/usage-pools.ts, #50088).
 // Clicking opens a compact sidebar-flush upward popover (`UsagePopover` in the lazy chunk), keeping chat unobstructed.
 import { Fragment, useRef, useState, type ReactNode } from "react";
 import { t as tr } from "../i18n";
 import { countUse } from "../lib/ui-placement-activation";
 import { markId } from "../lib/agent-kind";
 import { useSidebarUsageMode, useUsageAlertAt } from "../lib/sidebar-usage";
-import { canonicalUsageProvider, displayUsageAccounts, isBalanceAccount, isHistoricalCodexReading, liveAccounts, protectReserve, remainingPercent, remainingTone, selectSidebarUsageItems, sidebarUsageNeedsAttention, sidebarWindowTitle, sourceNames, tightestRemaining, usedPercent, usePinnedUsageAccounts, useUsagePercentScale, useUsageWindows, type UnconnectedProvider, type UsageAccount, type UsageWindow } from "../lib/usage-windows";
+import { providerTitle, usagePools, type UsagePool } from "../lib/usage-pools";
+import { canonicalUsageProvider, displayUsageAccounts, hasCurrentUsageReading, isHistoricalCodexReading, liveAccounts, protectReserve, remainingPercent, remainingTone, selectSidebarUsageItems, sidebarUsageNeedsAttention, sidebarUsageNotices, sidebarWindowTitle, sourceNames, tightestRemaining, usageUnreadSeats, usedPercent, usePinnedUsageAccounts, useUsagePercentScale, useUsageWindows, type RemainingTone, type SidebarUsageItem, type UnconnectedProvider, type UnreadUsageSeat, type UsageAccount, type UsagePercentScale, type UsageWindow } from "../lib/usage-windows";
 import { AgentMark } from "../ui/AgentMark";
 import { cx } from "../ui/atoms";
 import { Icon } from "../ui/icons";
@@ -52,10 +54,65 @@ function collisionLabel(account: UsageAccount, w?: UsageWindow): string {
   return (stripped || raw).slice(0, 4);
 }
 
+/** What one ring of the strip says, for an account, one of its windows or a gateway's account pool. */
+interface QuotaView {
+  name: string;
+  /** Name and share in words, for the tooltip and the accessible label. */
+  words: string;
+  ringLabel: string;
+  /** A pool's count in words. The ring says it instead of a percentage where the count is all there is. */
+  seats?: string;
+  windowLabel?: string;
+  /** The figure next to the ring. */
+  text: string;
+  /** Undefined while nothing says how much is left. */
+  value?: number;
+  tone?: RemainingTone;
+  stale?: boolean;
+  sources: string;
+}
+
+/** `tightest`: name the window that decides an account's share too, where the strip has room for one item only. */
+function accountView({ account: a, ...item }: Extract<SidebarUsageItem, { kind: "account" | "window" }>, scale: UsagePercentScale, tightest = false): QuotaView {
+  const w = "window" in item ? item.window : undefined;
+  const headroom = (win: UsageWindow) => remainingPercent(win.used_percent) - (protectReserve(win.protect_percent) ?? 0);
+  const named = w ?? (tightest && a.windows.length > 0 ? a.windows.reduce((best, cur) => (headroom(cur) < headroom(best) ? cur : best)) : undefined);
+  const { remaining, reserve } = w ? { remaining: remainingPercent(w.used_percent), reserve: protectReserve(w.protect_percent) ?? 0 } : tightestRemaining(a);
+  const used = w ? usedPercent(w.used_percent) : usedPercent(100 - remaining);
+  const value = scale === "used" ? used : remaining;
+  const percent = shown(value);
+  const name = w ? sidebarWindowTitle(a, w) : a.name;
+  const fullName = named ? `${name} ${named.label}` : name;
+  return {
+    name, value, tone: remainingTone(remaining, reserve), stale: a.stale, text: percent, windowLabel: named?.label,
+    words: `${fullName} · ${scale === "used" ? tr("usage.used_short", { percent }) : tr("usage.left_short", { percent })}`,
+    ringLabel: scale === "used" ? tr("usage.used_label", { name: fullName, percent }) : tr("usage.remaining_label", { name: fullName, percent }),
+    sources: sourceNames(a).join(" · "),
+  };
+}
+
+/** A pool reads "3/4 · 70%". With no seat available the count alone says so, whichever scale is chosen; without a current
+ *  reading there is nothing to say of now. */
+function poolView(p: UsagePool, name: string, scale: UsagePercentScale): QuotaView {
+  const { available, total, average, reported } = p;
+  const view = { name, tone: p.tone, stale: p.stale, sources: p.gateway };
+  if (p.stale) return { ...view, text: "—", words: name, ringLabel: `${name} · ${tr("usage.stale_title")}` };
+  const seats = tr(reported ? "usage.composer_pool_available" : "usage.composer_pool_with_quota", { available, total });
+  const count = `${name} · ${seats}`;
+  if (!available || average === undefined) return { ...view, value: available ? undefined : 0, text: `${available}/${total}`, words: count, ringLabel: count, seats };
+  const value = scale === "used" ? usedPercent(100 - p.tight.remaining) : average;
+  const percent = shown(value);
+  const plain = tr(scale === "used" ? "usage.used_short" : "usage.left_short", { percent });
+  // The gateway's count and the readings of other seats are two facts, so the words keep them apart.
+  const share = p.readElsewhere ? tr("usage.pool_current_readings", { reading: plain }) : scale === "used" || !reported ? plain : tr("usage.composer_pool_average", { percent });
+  const words = `${count} · ${share}`;
+  return { ...view, value, text: `${available}/${total} · ${percent}`, words, ringLabel: words };
+}
+
 const EMPTY_UNCONNECTED: readonly UnconnectedProvider[] = [];
 
 /** Adaptive bottom usage strip (#19559, #20073, #21634); unconnected items render only when no live, notice, or historical rows exist. */
-export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now: fixed, attentionOnly = false, variant = "summary" }: { accounts: UsageAccount[]; unconnected?: readonly UnconnectedProvider[]; now?: number; attentionOnly?: boolean; variant?: SidebarUsageVariant }) {
+export function UsageBars({ accounts, unread, unconnected = EMPTY_UNCONNECTED, now: fixed, attentionOnly = false, variant = "summary" }: { accounts: UsageAccount[]; /** The pool seats without a reading (usageUnreadSeats). */ unread?: readonly UnreadUsageSeat[]; unconnected?: readonly UnconnectedProvider[]; now?: number; attentionOnly?: boolean; variant?: SidebarUsageVariant }) {
   const [open, setOpenState] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const setOpen = (next: boolean | ((cur: boolean) => boolean)) => {
@@ -69,11 +126,18 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now: fixe
   const pinnedIds = usePinnedUsageAccounts();
   const percentScale = useUsagePercentScale();
   const live = displayUsageAccounts(accounts, fixed);
-  const { items } = selectSidebarUsageItems(live, pinnedIds, attentionOnly);
-  const notices = live.filter((a) => !isBalanceAccount(a) && a.windows.length === 0 && Boolean(a.notice?.trim() || a.headline?.trim())).slice(0, 2);
+  const pools = usagePools(accounts, unread, fixed);
+  const { items } = selectSidebarUsageItems(live, pinnedIds, attentionOnly, pools);
+  const notices = sidebarUsageNotices(live, pinnedIds, pools).slice(0, 2);
+  // The gateway's own name tells two pools of one provider apart; else it is only in the tooltip.
+  const poolName = (p: UsagePool) => (p.gateway && pools.some((o) => o !== p && o.provider === p.provider) ? p.gateway : tr("usage.pool_name", { name: providerTitle(p.provider) }));
 
-  const showHistorical = !items.length && live.some(isHistoricalCodexReading);
-  const showUnconnected = !items.length && !notices.length && !showHistorical && unconnected.length > 0;
+  // Automatic attention filtering can remove every healthy current item. In that case neither a historical reading
+  // nor the unconnected-provider fallback may fill the empty strip: both are premises of a source-only card, not a
+  // substitute for a current account that simply does not need attention (see sidebarUsageNeedsAttention).
+  const hasCurrentUsage = live.some(hasCurrentUsageReading);
+  const showHistorical = !hasCurrentUsage && live.some(isHistoricalCodexReading);
+  const showUnconnected = !hasCurrentUsage && !items.length && !notices.length && !showHistorical && unconnected.length > 0;
   if (!items.length && !notices.length && !showUnconnected && !showHistorical) return null;
 
   // The unconnected strip names what it is and where the click goes (UX review D13): the provider list lives in the
@@ -91,8 +155,8 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now: fixe
   // Count resolved mark IDs across items so identical icons in dense mode receive a compact disambiguating tag.
   const markCounts = new Map<string, number>();
   const resolvedAgents = items.map((item) => {
-    const agent = stripMarkAgent(item.account.provider, item.kind === "window" ? item.window.model : undefined);
-    const id = markId(agent, item.account.name);
+    const agent = item.kind === "pool" ? item.pool.provider : stripMarkAgent(item.account.provider, item.kind === "window" ? item.window.model : undefined);
+    const id = markId(agent, item.kind === "pool" ? poolName(item.pool) : item.account.name);
     markCounts.set(id, (markCounts.get(id) ?? 0) + 1);
     return { agent, id };
   });
@@ -119,24 +183,16 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now: fixe
         </span>,
       ];
     }
-    const a = item.account;
-    const w = item.kind === "window" ? item.window : undefined;
-    const { remaining, reserve } = w ? { remaining: remainingPercent(w.used_percent), reserve: protectReserve(w.protect_percent) ?? 0 } : tightestRemaining(a);
-    const used = w ? usedPercent(w.used_percent) : usedPercent(100 - remaining);
-    const displayValue = percentScale === "used" ? used : remaining;
-    const tone = remainingTone(remaining, reserve);
-    const name = w ? sidebarWindowTitle(a, w) : a.name;
-    const fullName = w ? `${name} ${w.label}` : a.name;
-    const from = sourceNames(a);
-    const metricText = percentScale === "used" ? tr("usage.used_short", { percent: shown(used) }) : tr("usage.left_short", { percent: shown(remaining) });
-    const ringLabel = percentScale === "used" ? tr("usage.used_label", { name: fullName, percent: shown(used) }) : tr("usage.remaining_label", { name: fullName, percent: shown(remaining) });
-    const title = [fullName, metricText, from.length ? tr("usage.sources_title", { sources: from.join(" · ") }) : "", a.stale ? tr("usage.stale_title") : ""].filter(Boolean).join(" · ");
-    const subtag = dense && !compact && (markCounts.get(id) ?? 0) > 1 ? collisionLabel(a, w) : "";
+    const view = item.kind === "pool" ? poolView(item.pool, poolName(item.pool), percentScale) : accountView(item, percentScale);
+    const title = [view.words, view.sources && tr("usage.sources_title", { sources: view.sources }), view.stale && tr("usage.stale_title")].filter(Boolean).join(" · ");
+    const subtag = dense && !compact && (markCounts.get(id) ?? 0) > 1
+      ? item.kind === "pool" ? item.pool.gateway.slice(0, 4) : collisionLabel(item.account, item.kind === "window" ? item.window : undefined)
+      : "";
     return [
       item.key,
       <span
-        data-usage-item="quota"
-        data-usage-window={w ? item.key : undefined}
+        data-usage-item={item.kind === "pool" ? "pool" : "quota"}
+        data-usage-window={item.kind === "window" ? item.key : undefined}
         className={cx(
           "flex max-w-full items-center overflow-hidden",
           compact ? "gap-0.5" : "gap-1",
@@ -145,18 +201,19 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now: fixe
         title={title}
       >
         <StripRing
-          value={displayValue}
-          tone={tone}
-          stale={a.stale}
-          label={ringLabel}
+          value={view.value}
+          tone={view.tone}
+          stale={view.stale}
+          label={view.ringLabel}
+          valueText={view.seats}
           agent={agent}
-          markLabel={a.name}
+          markLabel={view.name}
           compact={compact}
         />
-        <span className={dense ? "sr-only" : ITEM_NAME}>{name}</span>
-        {w && <span className={dense ? "sr-only" : "shrink-0 whitespace-nowrap text-submeta text-ink-3"}>{w.label}</span>}
+        <span className={dense ? "sr-only" : ITEM_NAME}>{view.name}</span>
+        {view.windowLabel && <span className={dense ? "sr-only" : "shrink-0 whitespace-nowrap text-submeta text-ink-3"}>{view.windowLabel}</span>}
         {subtag && <span data-usage-subtag className="min-w-0 truncate whitespace-nowrap text-submeta text-ink-3">{subtag}</span>}
-        <span className={cx(ITEM_VALUE, "font-medium", a.stale ? "text-ink-2" : TONE_TEXT[tone])}>{shown(displayValue)}</span>
+        <span className={cx(ITEM_VALUE, "font-medium", view.stale || !view.tone ? "text-ink-2" : TONE_TEXT[view.tone])}>{view.text}</span>
       </span>,
     ];
   });
@@ -180,6 +237,8 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now: fixe
   const popoverProps = {
     open,
     accounts: live,
+    unlistedPools: pools.filter((p) => !live.some((a) => p.accounts.has(a.id)))
+      .map((p) => ({ id: p.id, provider: p.provider, name: poolName(p), seats: poolView(p, poolName(p), percentScale).seats ?? "" })),
     now: fixed,
     unconnected,
     anchor: triggerRef.current,
@@ -216,30 +275,16 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now: fixe
           </span>
         );
       } else {
-        const a = primary.account;
-        const w = primary.kind === "window" ? primary.window : undefined;
-        const tightestWin = w ?? (a.windows.length > 0
-          ? a.windows.reduce((best, cur) => {
-              const curHeadroom = remainingPercent(cur.used_percent) - (protectReserve(cur.protect_percent) ?? 0);
-              const bestHeadroom = remainingPercent(best.used_percent) - (protectReserve(best.protect_percent) ?? 0);
-              return curHeadroom < bestHeadroom ? cur : best;
-            })
-          : undefined);
-        const { remaining, reserve } = w ? { remaining: remainingPercent(w.used_percent), reserve: protectReserve(w.protect_percent) ?? 0 } : tightestRemaining(a);
-        const used = w ? usedPercent(w.used_percent) : usedPercent(100 - remaining);
-        const displayValue = percentScale === "used" ? used : remaining;
-        const tone = remainingTone(remaining, reserve);
-        const name = w ? sidebarWindowTitle(a, w) : a.name;
-        const fullName = w ? `${name} ${w.label}` : tightestWin ? `${a.name} ${tightestWin.label}` : a.name;
-        const metricText = percentScale === "used" ? tr("usage.used_short", { percent: shown(used) }) : tr("usage.left_short", { percent: shown(remaining) });
-        const ringLabel = percentScale === "used" ? tr("usage.used_label", { name: fullName, percent: shown(used) }) : tr("usage.remaining_label", { name: fullName, percent: shown(remaining) });
-        const alertTone = !a.stale && (tone === "red" || tone === "orange") ? tone : undefined;
-        triggerLabel = [tr("usage.title"), fullName, metricText, a.stale ? tr("usage.stale_title") : ""].filter(Boolean).join(" · ");
+        const view = primary.kind === "pool" ? poolView(primary.pool, poolName(primary.pool), percentScale) : accountView(primary, percentScale, true);
+        const { tone } = view;
+        const alertTone = !view.stale && (tone === "red" || tone === "orange") ? tone : undefined;
+        const ring = { value: view.value, tone, stale: view.stale, label: view.ringLabel, valueText: view.seats, agent, markLabel: view.name };
+        triggerLabel = [tr("usage.title"), view.words, view.stale ? tr("usage.stale_title") : ""].filter(Boolean).join(" · ");
         compactBody = (
-          <span data-usage-item="quota" data-usage-window={w ? primary.key : undefined} className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
-            <StripRing value={displayValue} tone={tone} stale={a.stale} label={ringLabel} agent={agent} markLabel={a.name} compact />
-            {tightestWin?.label && <span className="shrink-0 whitespace-nowrap text-submeta text-ink-3">{tightestWin.label}</span>}
-            <span className={cx(ITEM_VALUE, "font-medium", a.stale ? "text-ink-2" : TONE_TEXT[tone])}>{shown(displayValue)}</span>
+          <span data-usage-item={primary.kind === "pool" ? "pool" : "quota"} data-usage-window={primary.kind === "window" ? primary.key : undefined} className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+            <StripRing {...ring} compact />
+            {view.windowLabel && <span className="shrink-0 whitespace-nowrap text-submeta text-ink-3">{view.windowLabel}</span>}
+            <span className={cx(ITEM_VALUE, "font-medium", view.stale || !tone ? "text-ink-2" : TONE_TEXT[tone])}>{view.text}</span>
             {alertTone && (
               <span aria-hidden="true" data-usage-alert={alertTone} className={cx("inline-flex shrink-0", TONE_TEXT[alertTone])}>
                 <Icon name={alertTone === "red" ? "alertCircle" : "warning"} size={11} stroke={2.1} />
@@ -249,7 +294,7 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now: fixe
         );
         iconBody = (
           <span className="relative inline-flex items-center justify-center">
-            <StripRing value={displayValue} tone={tone} stale={a.stale} label={ringLabel} agent={agent} markLabel={a.name} compact />
+            <StripRing {...ring} compact />
             {alertTone && (
               <span
                 aria-hidden="true"
@@ -384,18 +429,20 @@ export function SidebarUsage({ variant, synced }: { variant?: SidebarUsageVarian
   return mode === "off" ? null : <SidebarUsageShown always={mode === "always"} variant={variant} />;
 }
 
-/** `always`: the card shows the tightest accounts whenever there is a reading, not only once one needs attention. */
+/** `always`: the card shows the tightest accounts and pools whenever there is a reading, not only once one needs attention. */
 function SidebarUsageShown({ always, variant }: { always: boolean; variant?: SidebarUsageVariant }) {
   useUsageAlertAt(); // draws again when the alert level changes: it decides the tones and whether the card shows
   const accounts = useUsageWindows();
+  const unread = usageUnreadSeats();
   const pinned = usePinnedUsageAccounts();
   const [unconnected, setUnconnected] = useState(EMPTY_UNCONNECTED);
   const hasLiveAccounts = liveAccounts(accounts).length > 0;
-  const shown = (always && hasLiveAccounts) || sidebarUsageNeedsAttention(accounts, pinned) || (!hasLiveAccounts && unconnected.length > 0);
+  const pools = usagePools(accounts, unread); // as UsageBars draws them: a pool can be all there is
+  const shown = (always && (hasLiveAccounts || pools.length > 0)) || sidebarUsageNeedsAttention(accounts, pinned, undefined, pools) || (!hasLiveAccounts && unconnected.length > 0);
   return (
     <>
       <UsageUnconnectedLoader accounts={accounts} onChange={setUnconnected} />
-      {shown && <UsageBars accounts={accounts} unconnected={unconnected} attentionOnly={!always} variant={variant} />}
+      {shown && <UsageBars accounts={accounts} unread={unread} unconnected={unconnected} attentionOnly={!always} variant={variant} />}
     </>
   );
 }

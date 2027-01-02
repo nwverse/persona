@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/codexq"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardroute"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
 	"github.com/nwverse/persona/server/internal/db"
@@ -35,17 +36,19 @@ type Card struct {
 	checkedAt time.Time
 	checking  bool
 	// receivedAt is the hub receive time (skew fallback for node-stamped CreatedAt); nativeHeard is when a listing first
-	// brought a Codex card, zero once restored from the store.
-	receivedAt, nativeHeard time.Time
-	answeredBy              string
-	answeredReason          string
-	answeredWith            map[string]string // a question's answers, never a secret
-	codex                   bool              // listed by a node for a Codex TUI; it lasts as long as the node lists it
+	// brought a Codex card, zero once restored from the store, and nativeRestoredAt is when this manager took hold of
+	// such a restored card on its own clock.
+	receivedAt, nativeHeard, nativeRestoredAt time.Time
+	answeredBy                                string
+	answeredReason                            string
+	answeredWith                              map[string]string // a question's answers, never a secret
+	codex                                     bool              // listed by a node for a Codex TUI; it lasts as long as the node lists it
 
 	answerIntent                 *db.CodexQuestionIntent
 	nativeTerminalOnly           bool
 	nativeCanSkip                bool
 	nativeUnlisted               bool // the node's latest listing left the question out
+	nativeArchived               bool // that listing also confirmed the session was archived in Codex
 	nativeSourceUnknown          bool
 	answerDelivery               proto.AnswerDelivery
 	answerWaitReason             string
@@ -54,12 +57,13 @@ type Card struct {
 	answerSlot                   chan struct{} // held by a delivery attempt, or by a skip while it saves
 	answerInterruptRequested     bool
 	claimed, graceEnded, expired bool
-	inTerminal                   bool   // dismissed as answered in the terminal: the screen is read again
-	endedBy                      string // who gave the claimed answer, for the history (interactions.ended_by)
-	announced                    bool   // a screen card that rang, carried through a detach (#4979)
-	told                         bool   // it is the user's: it was rung, or is a screen card whose predecessor was
-	pushed                       bool   // a phone push was sent; follow-up reminders fire only then
-	handedToOwner                bool   // blocks assistant answers in flight during an explicit standalone handoff
+	inTerminal                   bool                    // dismissed as answered in the terminal: the screen is read again
+	endedBy                      string                  // who gave the claimed answer, for the history (interactions.ended_by)
+	announced                    bool                    // a screen card that rang, carried through a detach (#4979)
+	told                         bool                    // it is the user's: it was rung, or is a screen card whose predecessor was
+	pushed                       bool                    // a phone push was sent; follow-up reminders fire only then
+	named                        fleetinventory.ChatName // what the apps were told last that the bot's chat it is in is called
+	handedToOwner                bool                    // blocks assistant answers in flight during an explicit standalone handoff
 	route                        *cardroute.Route
 	seenTTL                      time.Duration
 	deadlineChanged              chan struct{}

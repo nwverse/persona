@@ -122,7 +122,7 @@ func (s *Service) applyTaskPool(ctx context.Context, t *PlanTask) error {
 	sticky := ""
 	if m := strings.TrimSpace(t.Machine); m == "" || m == "auto" {
 		if cont := strings.TrimSpace(t.Continues); cont != "" {
-			if prevTodo, ok := s.todoNow(cont); ok {
+			if prevTodo, ok := s.book().Now(cont); ok {
 				for i := len(prevTodo.Agents) - 1; i >= 0; i-- {
 					if mid := strings.TrimSpace(prevTodo.Agents[i].MachineID); mid != "" {
 						sticky = mid
@@ -240,8 +240,7 @@ func (s *Service) withPoolLimit(ctx context.Context, lim admissionLimits, poolID
 	// restart lost before admission reads it under its lock.
 	s.refreshPoolOwners(ctx)
 	group := admissionline.PoolGroupCap(name, launchers, machines, scoped, capVal).OwnedBy(s.canonicalPoolID(ctx, poolID))
-	lim.Groups = append(slices.Clone(lim.Groups), group)
-	return lim
+	return lim.WithGroups(append(slices.Clone(lim.Groups()), group))
 }
 
 // execPoolHost is the core as the execution pools module reaches it (execpoolhost.Host).

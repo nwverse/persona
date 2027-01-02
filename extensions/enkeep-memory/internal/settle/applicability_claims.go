@@ -2,6 +2,7 @@ package settle
 
 import (
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -81,9 +82,7 @@ type ClaimsContext struct {
 	// lazy-evidence states validate c.Seen against the precomputed full-evidence
 	// digest without reading the evidence sidecar on disk.
 	ClaimsReadable func(*entry.Entry, *entry.Claims) (bool, string) `json:"-"`
-	// EntryEvidence, when non-nil, resolves full evidence rows on demand strictly
-	// when Claims is absent or unreadable and the legacy fallback runs (never called
-	// on the regular readable-Claims path).
+	// EntryEvidence optionally resolves full evidence rows when Claims is absent or unreadable.
 	EntryEvidence func(*entry.Entry) []entry.Evidence `json:"-"`
 	// EntrySelfFact, when non-nil, evaluates entry.SelfFact(e) in O(1) against lazy
 	// evidence metadata without reading the evidence sidecar on disk.
@@ -294,7 +293,23 @@ func claimSeedOnly(g entry.ClaimGroup) bool {
 // claimGroupDirect reports whether g carries direct-user standing for reading
 // purposes: a seed-only group never widens applicability via the direct flag.
 func claimGroupDirect(g entry.ClaimGroup) bool {
-	return g.K.D && !claimSeedOnly(g)
+	return g.K.D && !claimSeedOnly(g) && claimGroupPlaceActive(g)
+}
+
+func claimCoordCountsForPlace(p entry.ClaimCoord) bool {
+	return !strings.EqualFold(strings.TrimSpace(p.RK), "agents") || p.Ow == entry.ClaimOwnerVerified
+}
+
+func claimGroupPlaceActive(g entry.ClaimGroup) bool {
+	if len(g.P) == 0 || g.K.B != "" || claimSeedOnly(g) {
+		return true
+	}
+	for _, p := range g.P {
+		if claimCoordCountsForPlace(p) {
+			return true
+		}
+	}
+	return false
 }
 
 // ClaimGroupLegacyDefaultGlobal is the group's LegacyDefaultGlobal:
@@ -411,12 +426,14 @@ func claimGroupCorrections(g entry.ClaimGroup, cs []ClaimsCorrection) []Applicab
 	return out
 }
 
-// ClaimGroupInput builds the ComputeApplicability input of one group.
+// ClaimGroupInput builds one group's applicability input. Agent coordinates
+// participate only with Ow=1; unverified coordinates are omitted individually.
 func ClaimGroupInput(g entry.ClaimGroup, ctx ClaimsContext) ApplicabilityInput {
+	verifiedPlace := claimGroupPlaceActive(g)
 	in := ApplicabilityInput{
 		ID:                  ctx.ID + "#" + g.ID,
 		LegacyDefaultGlobal: ClaimGroupLegacyDefaultGlobal(g),
-		PersonFact:          ctx.PersonFact,
+		PersonFact:          ctx.PersonFact && verifiedPlace,
 		KnownProjects:       ctx.KnownProjects,
 		KnownProjectSet:     ctx.KnownProjectSet,
 		MainSpaceNames:      ctx.MainSpaceNames,
@@ -425,7 +442,13 @@ func ClaimGroupInput(g entry.ClaimGroup, ctx ClaimsContext) ApplicabilityInput {
 		Corrections:         claimGroupCorrections(g, ctx.Corrections),
 		Evidence:            make([]entry.Evidence, 0, len(g.P)),
 	}
+	if !verifiedPlace {
+		in.Reach = ""
+	}
 	for i, s := range g.K.Sc {
+		if !verifiedPlace {
+			break
+		}
 		name := s.N
 		if i < len(g.SN) && strings.TrimSpace(g.SN[i]) != "" {
 			name = g.SN[i]
@@ -455,6 +478,9 @@ func ClaimGroupInput(g entry.ClaimGroup, ctx ClaimsContext) ApplicabilityInput {
 		in.AddressedActors = append(in.AddressedActors, ActorRole(r))
 	}
 	for i, p := range g.P {
+		if !claimCoordCountsForPlace(p) {
+			continue
+		}
 		_, last := g.CoordDays(i)
 		in.Evidence = append(in.Evidence, entry.Evidence{
 			Source:       p.S,
@@ -635,11 +661,75 @@ func readEntryClaimsRaw(e *entry.Entry, c *entry.Claims, born string, ctx Claims
 // refused (a key value out of the domain): it is read from its own fields.
 const ClaimsFallbackEntryFields = "legacy_freeze_refused"
 
+type memberGroupMeta struct {
+	subRestricted bool
+	memberID      string
+	srcEntry      *entry.Entry
+}
+
 type memberCollectStats struct {
-	anyUserRejected bool
-	anyExpired      bool
-	anyDeadOther    bool
-	anyLiveUnstated bool
+	anyUserRejected      bool
+	anyExpired           bool
+	anyDeadOther         bool
+	anyLiveUnstated      bool
+	bailToMain           bool
+	anySubMemberUserExcl bool
+	topLevelIDs          []string
+	groupMeta            []memberGroupMeta
+}
+
+func claimGroupOwnerVerified(g ClaimGroupReading, evs []entry.Evidence) bool {
+	if g.Group.K.B == entry.ClaimBornAboutMe || g.Group.K.B == entry.ClaimBornOnboarding {
+		return true
+	}
+	if len(evs) == 0 {
+		return false
+	}
+	fallbackEntryFields := g.Group.ID == "" && len(g.Group.P) == 0 && len(g.Group.U) == 0 && len(g.Input.Evidence) > 0
+	for _, ev := range evs {
+		ref := strings.TrimSpace(ev.Ref)
+		if ref == "" || !entry.IsVerifiedOwnerEvidenceResolved(ev, entry.SessionQuoteHint{}, "", true) {
+			continue
+		}
+		if fallbackEntryFields || slices.ContainsFunc(g.Group.U, func(u entry.ClaimUnit) bool { return strings.TrimSpace(u.R) == ref }) {
+			return true
+		}
+	}
+	return false
+}
+
+// stripRestrictedSubMemberGroups drops user-excluded leaf sub-members (depth>=2)
+// only when no root/top-level/intermediate node has user-grade corrections, no
+// stripped ID also sits at depth 1, and a surviving live group has in-hand owner evidence.
+func stripRestrictedSubMemberGroups(r *ClaimsReading, entryOwn []ClaimsCorrection, stats *memberCollectStats, ctx ClaimsContext) {
+	if !stats.anySubMemberUserExcl || stats.bailToMain || len(gradeEvents(entryOwn, false)) > 0 {
+		return
+	}
+	kept := make([]ClaimGroupReading, 0, len(r.Groups))
+	anyOwner := false
+	for i, g := range r.Groups {
+		meta := stats.groupMeta[i]
+		if meta.subRestricted {
+			if meta.memberID != "" && slices.Contains(stats.topLevelIDs, meta.memberID) {
+				return
+			}
+			continue
+		}
+		kept = append(kept, g)
+		if !anyOwner && claimGroupLive(g) {
+			var evs []entry.Evidence
+			if meta.srcEntry != nil {
+				evs = meta.srcEntry.Evidence
+				if len(evs) == 0 && ctx.EntryEvidence != nil {
+					evs = ctx.EntryEvidence(meta.srcEntry)
+				}
+			}
+			anyOwner = claimGroupOwnerVerified(g, evs)
+		}
+	}
+	if anyOwner {
+		r.Groups = kept
+	}
 }
 
 // ReadClaimsMembers reads a class or abstract entry from its live members:
@@ -788,6 +878,7 @@ func writeClaimGroupReadingKey(b *strings.Builder, g ClaimGroupReading) {
 		writeKeyStr(b, p.Au)
 		writeKeyStr(b, p.Ro)
 		writeKeyStr(b, p.Era)
+		writeKeyInt(b, int(p.Ow))
 	}
 	writeKeyInt(b, len(g.Group.U))
 	for _, u := range g.Group.U {
@@ -894,6 +985,7 @@ func ReadClaimsMembers(members []ClaimsMember, ctx ClaimsContext) ClaimsReading 
 	var memo map[memberMemoKey]*memberMemoEntry
 	var seenDropped map[string]bool
 	collectMembers(&r, members, ctx, entryOwn, nil, 1, visitedBuf[:0], &stats, &memo, &seenDropped)
+	stripRestrictedSubMemberGroups(&r, entryOwn, &stats, ctx)
 	if len(r.Groups) > 1 {
 		r.Groups = dedupClaimGroupReadings(r.Groups)
 	}
@@ -983,6 +1075,13 @@ func collectMembers(
 		// entry's own (the entry's own go after on a tie).
 		kept, dropped := memberExclusions(m.Corrections)
 		own := mergeCorrectionsByAt(kept, inherited)
+		hasSub := len(m.Members) > 0
+		if depth == 1 && mid != "" {
+			stats.topLevelIDs = append(stats.topLevelIDs, mid)
+		}
+		if (depth == 1 || hasSub) && len(gradeEvents(claimResolve(m.Corrections), false)) > 0 {
+			stats.bailToMain = true
+		}
 		if len(dropped) > 0 {
 			seenDropped := *seenDroppedPtr
 			if seenDropped == nil {
@@ -999,7 +1098,6 @@ func collectMembers(
 
 		var mkey memberMemoKey
 		canMemo := mid != ""
-		hasSub := len(m.Members) > 0
 		if canMemo {
 			memoDepth := 0
 			var mPtr *ClaimsMember
@@ -1059,12 +1157,16 @@ func collectMembers(
 		baseCtx := mctx
 		baseCtx.Corrections = entryOwn
 		groups := readMember(m, mctx, r.supersede)
-		if len(own) == 0 {
-			r.Groups = append(r.Groups, groups...)
-		} else {
-			for _, g := range groups {
-				r.Groups = append(r.Groups, memberWidenWithinRange(g, baseCtx, own))
+		subRestricted := depth >= 2 && !hasSub && len(own) > 0
+		if subRestricted && len(groups) > 0 {
+			stats.anySubMemberUserExcl = true
+		}
+		for _, g := range groups {
+			if len(own) > 0 {
+				g = memberWidenWithinRange(g, baseCtx, own)
 			}
+			r.Groups = append(r.Groups, g)
+			stats.groupMeta = append(stats.groupMeta, memberGroupMeta{subRestricted: subRestricted, memberID: mid, srcEntry: m.Entry})
 		}
 		if len(groups) == 0 {
 			stats.anyLiveUnstated = true

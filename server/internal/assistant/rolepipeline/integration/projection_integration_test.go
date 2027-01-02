@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/featurechoice/choicetest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -42,7 +43,7 @@ type stubTodoWrites interface {
 	UpdateTodoAgentSnapshot(context.Context, string, string, string, string) error
 	ListTodoDecisions(context.Context, string, bool) ([]db.TodoDecisionRow, error)
 	CommitTodoAnswer(context.Context, string, []db.TodoDecisionRow, map[string]any, time.Time) (*db.TodoRow, []db.TodoDecisionRow, error)
-	SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, error)
+	SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, time.Time, error)
 	ReportConcern(context.Context, db.TodoDecisionRow, string) (*db.TodoRow, bool, error)
 	SetTodoThread(context.Context, string, db.TodoThread, time.Time) error
 	ClearTodoThread(context.Context, string, time.Time) (bool, error)
@@ -122,6 +123,8 @@ func (h *roleTestHub) DeviceCall(_ context.Context, p assistant.DeviceCall) (jso
 		return json.Marshal(map[string]any{"sessions": sessions})
 	case assistantwire.DeviceSessionItems:
 		return json.Marshal(map[string]any{"items": []proto.Item{}})
+	case proto.MethodGitStatus: // a clean checkout at the commit under review
+		return json.Marshal(map[string]any{"is_repo": true, "root": "/code/app", "head": map[string]any{"hash": strings.Repeat("a", 40)}, "files": []any{}})
 	case assistantwire.DeviceSessionSend:
 		var params struct {
 			SessionID   string `json:"session_id"`
@@ -320,11 +323,10 @@ func TestTodoListProjectsAuthoritativePipelineEffectiveState(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 	doneAt := now.Add(-time.Minute)
-	off := false
 	on := true
 	mem := &platformtest.MemStore{}
 	if err := mem.PutSetting(ctx, "assistant", assistant.Settings{
-		MachineID: "server", Main: "conv1", CollaborationRoles: &on, PromptDirect: &off,
+		MachineID: "server", Main: "conv1", Features: choicetest.Trial("collaboration_roles", on), Prompt: standardPrompt(),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +368,7 @@ func TestTodoListProjectsAuthoritativePipelineEffectiveState(t *testing.T) {
 		todos = append(todos, row)
 		sid := "sess_" + sd.id
 		agents = append(agents, db.TodoAgentRow{TodoID: sd.id, MachineID: "server", SessionID: sid, LinkedAt: now})
-		pipelines[sd.id] = toReviewPipeline(t, sd.id, sid, now)
+		pipelines[sd.id] = toReviewPipeline(t, sd.id, sid, now.Add(-time.Hour))
 		session := sd.session
 		session.MachineID, session.SessionID = "server", sid
 		session.Title, session.Cwd = "Task", "/code"
@@ -442,10 +444,10 @@ func TestTodoListProjectsNeedsUserOnlyForOpenDecisions(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 	doneAt := now.Add(-time.Minute)
-	on, off := true, false
+	on := true
 	mem := &platformtest.MemStore{}
 	if err := mem.PutSetting(ctx, "assistant", assistant.Settings{
-		MachineID: "server", Main: "conv1", CollaborationRoles: &on, PromptDirect: &off,
+		MachineID: "server", Main: "conv1", Features: choicetest.Trial("collaboration_roles", on), Prompt: standardPrompt(),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -550,10 +552,10 @@ func TestTodoListProjectsNeedsUserOnlyForOpenDecisions(t *testing.T) {
 func TestCoreTaskPipelineSummaryReconcilesOwnPlacementNotWaitingChildRollup(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
-	off, on := false, true
+	on := true
 	mem := &platformtest.MemStore{}
 	if err := mem.PutSetting(ctx, "assistant", assistant.Settings{
-		MachineID: "server", Main: "conv1", CollaborationRoles: &on, PromptDirect: &off,
+		MachineID: "server", Main: "conv1", Features: choicetest.Trial("collaboration_roles", on), Prompt: standardPrompt(),
 	}); err != nil {
 		t.Fatal(err)
 	}

@@ -1,4 +1,5 @@
 import PersonaModuleAPI
+import PersonaWire
 import SwiftUI
 
 /// Pure decisions behind an Assistant conversation's model sheet (#6542; the hub's per-conversation pick is #5033): what the next
@@ -1688,7 +1689,7 @@ struct AssistantModelSheet: View {
                         Label(problem, systemImage: Theme.Icon.error)
                             .font(Theme.Font.secondary).foregroundStyle(Theme.cautionText)
                         Button { Task { await panel.load(refresh: true) } } label: {
-                            Label(String(localized: "Retry"), systemImage: Theme.Icon.error)
+                            Label(String(localized: "Retry"), systemImage: Theme.Icon.retry)
                         }
                     }
                 }

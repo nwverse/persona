@@ -3,98 +3,29 @@ package assistant
 import (
 	"context"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
-	"github.com/nwverse/persona/server/internal/assistant/prwait"
-	"github.com/nwverse/persona/server/internal/assistant/repository"
-	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/proto"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
+	"github.com/nwverse/persona/server/internal/assistant/prwait"
+	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// nextActorExternal is the evidence.next_actor of a wait on a third party, a system or a date: no owner action.
-const nextActorExternal = "external"
-
-// ParkEvidence records the supervisor's source-backed account of an external wait. It is not a provider receipt
-// fetched by the hub: the supervisor must inspect the linked source before recording it. nil means a legacy park
-// without recorded evidence, not a verified contact. RecordedBy is set by task_review, never trusted from its input.
-type ParkEvidence struct {
-	Kind   string     `json:"kind"`
-	Watch  *parkWatch `json:"watch,omitempty"`
-	Target string     `json:"target"`
-	URL    string     `json:"url,omitempty"`
-	Wake   string     `json:"wake"`
-	// NextActor is required on admission. Old reviews can have typed evidence without it.
-	NextActor string `json:"next_actor,omitempty"`
-	// WatchFallback records a timed recheck whose command watch required approval.
-	WatchFallback assistantwire.WatchFallbackReason `json:"watch_fallback,omitempty"`
-	// InteractionID names an existing pending owner request.
-	InteractionID string                        `json:"interaction_id,omitempty"`
-	Deploy        *parkDeployment               `json:"deploy_contains,omitempty"`
-	PREvent       string                        `json:"pr_event,omitempty"`
-	Contact       *ParkContact                  `json:"contact,omitempty"`
-	Ready         bool                          `json:"ready,omitempty"`
-	RecordedBy    string                        `json:"recorded_by,omitempty"`
-	Reply         *connectorwire.LarkReplyWatch `json:"reply,omitempty"`
-	WakeOn        *schedule.TaskWakeOn          `json:"wake_on,omitempty"`
-	// SupervisorInitiated marks an explicit supervisor park (#33522); automatic parks keep the strict #15578 rule. Transient.
-	SupervisorInitiated bool `json:"-"`
-}
-
-func (e *ParkEvidence) isScheduledRecheck() bool {
-	return e != nil && e.WatchFallback == assistantwire.WatchFallbackApprovalRequired
-}
-
-// ParkContact names an already sent request, not a draft, a proposed reminder or a send whose outcome is unknown.
-type ParkContact struct {
-	Channel string    `json:"channel"`
-	URL     string    `json:"url"`
-	Sender  string    `json:"sender"`
-	SentAt  time.Time `json:"sent_at"`
-	Request string    `json:"request"`
-	Status  string    `json:"status"`
-}
-
-func (e *ParkEvidence) clone() *ParkEvidence {
-	if e == nil {
-		return nil
-	}
-	out := *e
-	if e.Watch != nil {
-		w := *e.Watch
-		w.MatchAny = slices.Clone(w.MatchAny)
-		out.Watch = &w
-	}
-	out.WakeOn = e.WakeOn.Clone()
-	if e.Contact != nil {
-		c := *e.Contact
-		out.Contact = &c
-	}
-	if e.Deploy != nil {
-		d := *e.Deploy
-		out.Deploy = &d
-	}
-	if e.Reply != nil {
-		w := *e.Reply
-		out.Reply = &w
-	}
-	return &out
-}
-
 // readParkEvidence checks structure and sent-outcome consistency, without network reads or any state changes.
-func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Time, deployAdmission parkDeploymentAdmission) (*ParkEvidence, []string) {
+func readParkEvidence(input *todobook.ParkEvidence, waitingOn, until string, now time.Time, deployAdmission parkDeploymentAdmission) (*todobook.ParkEvidence, []string) {
 	if input == nil {
 		return nil, []string{"evidence (person_reply, merge_review, external_event or date, with its source and wake condition)", taskapp.ParkEvidenceContract("")}
 	}
-	e := input.clone()
+	e := input.Clone()
 	e.Kind, e.Target, e.URL, e.Wake = strings.TrimSpace(e.Kind), strings.TrimSpace(e.Target), strings.TrimSpace(e.URL), strings.TrimSpace(e.Wake)
 	e.InteractionID = strings.TrimSpace(e.InteractionID)
 	e.NextActor = strings.TrimSpace(e.NextActor)
@@ -102,7 +33,7 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 	if e.Kind == "external_event" && e.InteractionID != "" && len(e.InteractionID) <= 200 && e.URL == "" &&
 		(e.NextActor == "" || e.NextActor == "owner") && e.PREvent == "" && e.Deploy == nil &&
 		e.Watch == nil && e.WakeOn == nil && e.Reply == nil && e.Contact == nil && !e.Ready &&
-		waitingOn == parkExternalEvent {
+		waitingOn == todobook.ParkExternalEvent {
 		e.NextActor = "owner"
 		return e, nil
 	}
@@ -115,7 +46,7 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 	text("evidence.target (the named person/reviewer or external object)", e.Target, 200)
 	text("evidence.wake (the observable change that ends this wait)", e.Wake, 600)
 	switch e.NextActor {
-	case nextActorExternal:
+	case todobook.NextActorExternal:
 	case nextActorInternal:
 		// Only a date wait can be the supervisor's own postponement. Admission turns it into an explicit owner
 		// consent card (park_delay_consent.go); it is not treated as an external dependency.
@@ -133,7 +64,7 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 	want := ""
 	switch e.Kind {
 	case "person_reply", "merge_review":
-		want = parkSomeoneElse
+		want = todobook.ParkSomeoneElse
 		if c := e.Contact; c == nil {
 			missing = append(missing, "evidence.contact (the request already sent: channel, url, sender, sent_at, request and status sent)")
 		} else {
@@ -164,12 +95,12 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 			missing = append(missing, "evidence.url and ready apply to merge_review or an external-event object, not person_reply")
 		}
 	case "external_event":
-		want = parkExternalEvent
+		want = todobook.ParkExternalEvent
 		if e.Deploy == nil && !parkwatch.SourceURL(e.URL) {
 			missing = append(missing, "evidence.url (the observable external object)")
 		}
 	case "watch":
-		want = parkExternalEvent
+		want = todobook.ParkExternalEvent
 		if err := readParkWatch(e.Watch); err != nil {
 			missing = append(missing, err.Error())
 		}
@@ -193,7 +124,7 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 	if e.InteractionID != "" && e.Kind != "external_event" {
 		missing = append(missing, "evidence.interaction_id (an existing pending owner request on an external_event only)")
 	}
-	if e.Reply != nil && (e.Kind != "person_reply" || !parkReplyBinding(e)) {
+	if e.Reply != nil && (e.Kind != "person_reply" || !todobook.ParkReplyBinding(e)) {
 		missing = append(missing, "evidence.reply (person_reply only: larkcli source, brand, app_id, account_open_id, person_open_id, chat_id, thread_id and request_message_id matching the sent topic link)")
 	}
 	if e.WakeOn != nil {
@@ -207,13 +138,13 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 			e.WakeOn = w
 		}
 	}
-	if msg := prwait.PREventIssue(e.Kind, e.PREvent, githubParkPRURL(e.URL) != "",
+	if msg := prwait.PREventIssue(e.Kind, e.PREvent, todobook.GithubParkPRURL(e.URL) != "",
 		schedule.BareMergeRequestURL(e.URL), repository.OtherReviewLink(e.URL)); msg != "" {
 		missing = append(missing, msg)
 	}
 	if d := e.Deploy; d != nil {
 		d.Commit = strings.ToLower(strings.TrimSpace(d.Commit))
-		if !deployAdmission.Allows(*d) || e.Kind != parkExternalEvent || e.URL != "" || e.PREvent != "" || e.InteractionID != "" {
+		if !deployAdmission.Allows(*d) || e.Kind != todobook.ParkExternalEvent || e.URL != "" || e.PREvent != "" || e.InteractionID != "" {
 			missing = append(missing, deployAdmission.Requirement(*d))
 		}
 	}
@@ -225,7 +156,7 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 
 // verifyParkInteraction binds a park only to a live request of its own worker. Releasing the worker does not resolve
 // its request; dismissing the link or a failed start does make it ineligible. Projection checks liveness again on every read.
-func (s *Service) verifyParkInteraction(ctx context.Context, t Todo, self string, e *ParkEvidence) error {
+func (s *Service) verifyParkInteraction(ctx context.Context, t todobook.Todo, self string, e *todobook.ParkEvidence) error {
 	if e == nil || e.InteractionID == "" {
 		return nil
 	}
@@ -239,57 +170,48 @@ func (s *Service) verifyParkInteraction(ctx context.Context, t Todo, self string
 			return nil
 		}
 	}
-	if e.NextActor == "owner" && ix.SessionID == self && (self == supervisorOf(t) || self == s.settings(ctx).Main) {
+	if e.NextActor == "owner" && ix.SessionID == self && (self == todobook.SupervisorOf(t) || self == s.settings(ctx).Main) {
 		return nil
 	}
 	return fmt.Errorf("evidence.interaction_id %q is not a pending owner request for task %s", e.InteractionID, t.ID)
 }
 
-type parkTarget struct {
-	segments []string
-	queryID  string
-	lists    machineSessions
-}
-
 // resolveParkTarget reads tab sessions outside the supervision write lock. Admission checks the current todo
 // against those lists inside the write boundary.
-func (s *Service) resolveParkTarget(ctx context.Context, t Todo, e *ParkEvidence) (parkTarget, error) {
+func (s *Service) resolveParkTarget(ctx context.Context, t todobook.Todo, e *todobook.ParkEvidence) (todobook.ParkTarget, error) {
 	if e == nil || e.Kind != "external_event" {
-		return parkTarget{}, nil
+		return todobook.ParkTarget{}, nil
 	}
 	u, err := url.Parse(e.URL)
 	if err != nil {
-		return parkTarget{}, err
+		return todobook.ParkTarget{}, err
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return parkTarget{}, nil
+		return todobook.ParkTarget{}, nil
 	}
 	path := u.EscapedPath()
 	if strings.Contains(u.RawPath, `\`) {
 		// Browsers treat literal backslashes in HTTP paths as separators and keep escaped ones in their segment.
 		path = strings.ReplaceAll(u.RawPath, `\`, "/")
 	}
-	target := parkTarget{segments: schedule.ParkPathSegments(path), queryID: u.Query().Get("id")}
+	target := todobook.NewParkTarget(schedule.ParkPathSegments(path), u.Query().Get("id"))
 	refs := parkSessionRefs(t)
-	for i, segment := range target.segments {
-		if segment != "t" || i+3 >= len(target.segments) {
+	for i, segment := range target.Segments() {
+		if segment != "t" || i+3 >= len(target.Segments()) {
 			continue
 		}
-		machine := target.segments[i+1]
+		machine := target.Segments()[i+1]
 		if !slices.ContainsFunc(refs, func(ref SessionRef) bool { return ref.MachineID == machine }) {
 			continue
 		}
-		if target.lists == nil {
-			target.lists = make(machineSessions)
-		}
-		if _, ok := target.lists[machine]; !ok {
+		if _, ok := target.Lists()[machine]; !ok {
 			list, err := s.sessions(ctx, machine)
-			target.lists[machine] = machineList{list: list, err: err}
+			target.SetList(machine, todobook.NewParkSessions(list, err))
 		}
 	}
 	return target, nil
 }
-func parkSessionRefs(t Todo) []SessionRef {
+func parkSessionRefs(t todobook.Todo) []SessionRef {
 	refs := make([]SessionRef, 0, len(t.Agents))
 	for _, a := range t.Agents {
 		refs = append(refs, SessionRef{MachineID: a.MachineID, SessionID: a.SessionID})
@@ -299,8 +221,8 @@ func parkSessionRefs(t Todo) []SessionRef {
 	}
 	return refs
 }
-func verifyParkTarget(t Todo, target parkTarget) error {
-	if len(target.segments) == 0 {
+func verifyParkTarget(t todobook.Todo, target todobook.ParkTarget) error {
+	if len(target.Segments()) == 0 {
 		return nil
 	}
 	refs := parkSessionRefs(t)
@@ -308,12 +230,12 @@ func verifyParkTarget(t Todo, target parkTarget) error {
 	if t.Supervision != nil {
 		supervisor = t.Supervision.Supervisor
 	}
-	for i, segment := range target.segments {
+	for i, segment := range target.Segments() {
 		// The hub may be served below a base path, and the web router ignores extra trailing segments.
-		p := target.segments[i:]
+		p := target.Segments()[i:]
 		switch segment {
 		case "todos":
-			if t.ID != "" && (len(p) > 1 && p[1] == t.ID || len(p) == 1 && target.queryID == t.ID) {
+			if t.ID != "" && (len(p) > 1 && p[1] == t.ID || len(p) == 1 && target.QueryID() == t.ID) {
 				return fmt.Errorf("parked is refused: evidence.url points to task %s's own page, not an observable external event; owner/internal waits cannot be parked. %s", t.ID, parkElse)
 			}
 		case "persona", "j":
@@ -330,7 +252,7 @@ func verifyParkTarget(t Todo, target parkTarget) error {
 			}
 		case "t":
 			if len(p) >= 4 {
-				if err := verifyParkTab(t.ID, refs, p, target.lists); err != nil {
+				if err := verifyParkTab(t.ID, refs, p, target.Lists()); err != nil {
 					return err
 				}
 			}
@@ -338,7 +260,7 @@ func verifyParkTarget(t Todo, target parkTarget) error {
 	}
 	return nil
 }
-func verifyParkTab(todoID string, refs []SessionRef, path []string, lists machineSessions) error {
+func verifyParkTab(todoID string, refs []SessionRef, path []string, lists map[string]todobook.ParkSessions) error {
 	machine, space, slot := path[1], path[2], path[3]
 	if !slices.ContainsFunc(refs, func(ref SessionRef) bool { return ref.MachineID == machine }) {
 		return nil
@@ -351,16 +273,16 @@ func verifyParkTab(todoID string, refs []SessionRef, path []string, lists machin
 			return parkAgentTargetError(todoID)
 		}
 	}
-	if !loaded || list.err != nil {
+	if !loaded || list.Err() != nil {
 		return fmt.Errorf("parked is refused: evidence.url's Agent tab could not be verified for task %s. %s", todoID, parkElse)
 	}
 	// resolveTab opens a known non-assistant session ID even if the tab IDs changed.
-	asked := id != "" && slices.ContainsFunc(list.list, func(c proto.Session) bool { return !c.Assistant && c.SessionID == id })
+	asked := id != "" && slices.ContainsFunc(list.List(), func(c proto.Session) bool { return !c.Assistant && c.SessionID == id })
 	for _, ref := range refs {
 		if ref.MachineID != machine {
 			continue
 		}
-		c, ok := findListedSession(list.list, ref.SessionID)
+		c, ok := findListedSession(list.List(), ref.SessionID)
 		if ok && !c.Assistant && (asked && c.SessionID == id || !asked && c.SpaceID == space && c.SlotID == slot) {
 			return parkAgentTargetError(todoID)
 		}

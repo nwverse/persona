@@ -102,8 +102,15 @@ func HideNative(tools []proto.Tool) []proto.Tool {
 	return slices.DeleteFunc(tools, func(tool proto.Tool) bool { return Alias(tool.Name) != "" })
 }
 
-func Bind(host Host, extensions func() any, appCall func(context.Context, string, string, any, any) error) *Port {
-	port := NewPort(host)
+func (p *Port) resolveHub() HubClient {
+	if p == nil || p.hubClient == nil {
+		return nil
+	}
+	return p.hubClient()
+}
+
+func Bind(host Host, extensions func() any, appCall func(context.Context, string, string, any, any) error, opts ...Option) *Port {
+	port := NewPort(host, opts...)
 	port.extensions, port.appCall = extensions, appCall
 	return port
 }

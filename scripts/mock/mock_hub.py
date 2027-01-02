@@ -1249,7 +1249,7 @@ if os.environ.get("MOCK_BYPASS_AVAILABLE") == "1":
     for _s in SESSIONS:
         if _s["session_id"] == WIDGET: _s["bypass_available"] = True
 
-# Full access by a restart (#6476, node/mode_restart.go): Allow All picked for a terminal Claude Code whose process has
+# Full access by a restart (#6476, node/sessionexec/switchflow/restart.go): Allow All picked for a terminal Claude Code whose process has
 # no bypass flag (bypass_available false) is not refused. Its row says a restart waits (bypass_pending) and keeps the
 # mode it runs in; once its turn is over (here: MOCK_BYPASS_RESTART_SECONDS, default 6, after an idle pick; a working
 # agent waits until it is idle) the "restart" comes up in it, with bypass_available. Any other mode drops it: the mode it
@@ -3116,8 +3116,8 @@ ASSISTANT_CONFIG = {"machine_id": "server", "launcher": "claude", "timezone": "A
                     "memory_dreaming": False,
                     # Task orchestration policy: guided (default) or model_led.
                     "orchestration_policy": "guided",
-                    # The manager's next-message suggestions (#4644), off by default; MOCK_NEXT_SUGGESTIONS=1 starts on.
-                    "next_suggestions": os.environ.get("MOCK_NEXT_SUGGESTIONS") == "1",
+                    # The manager's next-message suggestions (#4644, #49310), on by default; MOCK_NEXT_SUGGESTIONS=0 starts off.
+                    "next_suggestions": os.environ.get("MOCK_NEXT_SUGGESTIONS", "1") != "0",
                     # Claude chats in interactive Claude Code (#10058), off by default; MOCK_CLAUDE_INTERACTIVE=on starts on,
                     # =fallback also has the main chat's report say it fell back to print mode. Left out with MOCK_LEGACY_HUB.
                     "claude_interactive": os.environ.get("MOCK_CLAUDE_INTERACTIVE", "") in ("on", "fallback"),
@@ -4898,8 +4898,8 @@ def minutes_lang(body):
 _MINUTES_CATALOGS = {}
 # The summary card's words in the hub's catalog (kb-minutes.json), for a tree whose catalog does not have them yet.
 # The recording extension owns these labels after the minutes migration. Keep who and photo in sync with
-# server/extensions/recording/summarywriter/labels.go, and untitled with
-# server/extensions/recording/docwriter/naming.go.
+# extensions/recording/internal/recording/summarywriter/labels.go, and untitled with
+# extensions/recording/internal/recording/docwriter/naming.go.
 _MINUTES_WORDS = {  # i18n-ignore: the hub's words
     "en": {
         "untitled": "Recording {when}",
@@ -34741,6 +34741,15 @@ MOCK_HELP.append("MOCK_CODE_INTEL=1|off  File viewer code intelligence: features
                  "GET /mock/code-intel?available=&warming=&stale=&no_server=&latency=")
 
 
+class MockHTTPServer(ThreadingHTTPServer):
+    # socketserver's default listen backlog is 5. Bursty suites open dozens of connections at once
+    # (e.g. 24 concurrent recording retries); when a loaded CI runner delays the accept loop, the small
+    # queue overflows and clients time out waiting for a response (#52881). The kernel still caps this at
+    # net.core.somaxconn; threads stay daemon so shutdown never waits on request handlers.
+    request_queue_size = 128
+    daemon_threads = True
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="用于客户端测试的 mock hub")
     parser.add_argument("--tls-port", type=int, help="额外的 TLS 监听端口；0 表示自动分配")
@@ -34752,13 +34761,13 @@ if __name__ == "__main__":
     try:
         context, fp = tls_context() if args.tls_port is not None else (None, "")
         loopback = socket.inet_ntoa(bytes((127, 0, 0, 1)))
-        srv = ThreadingHTTPServer((loopback, PORT), H)
+        srv = MockHTTPServer((loopback, PORT), H)
         servers.append(srv)
         srv.daemon_threads = True
         PORT = srv.server_port
         ENDPOINTS.append(endpoint(loopback, PORT, "http", "lan"))
         if context is not None:
-            secure = ThreadingHTTPServer((loopback, args.tls_port), H)
+            secure = MockHTTPServer((loopback, args.tls_port), H)
             servers.append(secure)
             secure.daemon_threads = True
             secure.socket = context.wrap_socket(secure.socket, server_side=True)

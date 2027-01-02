@@ -4,13 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/startreceipt"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -93,50 +90,13 @@ func TestStartIdempotencyDeduplicatesLiveAndRestartedRPCs(t *testing.T) {
 	}
 	// A replacement connection shares the resident waiter table: a live key stays pending there.
 	next := &Node{dir: n.dir}
-	next.share.Store(n.switches())
+	next.carriedBooks = n.books()
 	live := proto.NewStartIdempotencyKey(time.Now())
-	if _, finish, err := n.switches().starts.Begin(t.Context(), n.dir, live); err != nil || finish == nil {
+	if _, finish, err := n.books().Starts().Begin(t.Context(), n.dir, live); err != nil || finish == nil {
 		t.Fatalf("live key: begin replayed or failed: %v", err)
 	}
-	if st, err := next.startRequestStatus(t.Context(), live); err != nil || st.State != proto.StartStatusPending {
+	if st, err := next.receipts().RequestStatus(t.Context(), live); err != nil || st.State != proto.StartStatusPending {
 		t.Fatalf("the next connection did not share the live waiter: %+v err=%v", st, err)
-	}
-}
-
-func TestStartIdempotencyPruningPreservesUncertaintyAndSessionIdentity(t *testing.T) {
-	n := &Node{dir: t.TempDir(), state: newState()}
-	now := time.Now()
-	old := proto.NewStartIdempotencyKey(now.Add(-proto.StartIdempotencyKeep - 2*time.Hour))
-	unseen := proto.NewStartIdempotencyKey(now.Add(-proto.StartIdempotencyKeep - time.Hour))
-	oldPath := filepath.Join(n.dir, startreceipt.DirName, string(old))
-	writeFile(t, oldPath, "")
-	if _, _, err := n.switches().starts.Begin(t.Context(), n.dir, proto.NewStartIdempotencyKey(now)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(oldPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expired reservation still exists: %v", err)
-	}
-	restarted := &Node{dir: n.dir, state: newState()}
-	_, err := nodeCall(t, restarted, proto.MethodStartStatus, proto.StartStatusParams{IdempotencyKey: old})
-	var coded *rpc.Error
-	if !errors.As(err, &coded) || coded.Code != proto.CodeStartOutcomeUnknown {
-		t.Fatalf("pruned reservation no longer proves absence: %v", err)
-	}
-	raw, err := nodeCall(t, restarted, proto.MethodStartStatus, proto.StartStatusParams{IdempotencyKey: unseen})
-	var status proto.StartStatus
-	if err != nil || json.Unmarshal(raw, &status) != nil || status.State != proto.StartStatusUnknown || !status.RetrySafe {
-		t.Fatalf("unseen key should still be distinguishable from the pruned key: %s, %v", raw, err)
-	}
-	fresh := proto.NewStartIdempotencyKey(now)
-	raw, err = nodeCall(t, restarted, proto.MethodStartStatus, proto.StartStatusParams{IdempotencyKey: fresh})
-	status = proto.StartStatus{}
-	if err != nil || json.Unmarshal(raw, &status) != nil || status.State != proto.StartStatusUnknown || status.RetrySafe {
-		t.Fatalf("a fresh key can still dispatch: %s, %v", raw, err)
-	}
-	restarted.state.put("original-session", sessionState{StartOpID: string(old)})
-	raw, err = nodeCall(t, restarted, proto.MethodStartStatus, proto.StartStatusParams{IdempotencyKey: old})
-	if err != nil || json.Unmarshal(raw, &status) != nil || status.State != proto.StartStatusStarted || status.SessionID != "original-session" {
-		t.Fatalf("persisted session no longer identifies the pruned operation: %s, %v", raw, err)
 	}
 }
 

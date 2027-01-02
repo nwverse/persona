@@ -508,9 +508,23 @@ func (h *HTTP) Items(ctx context.Context, machine, session string, q ItemsQuery)
 	return p.Items, err
 }
 
+// itemsPagedCacheKey names one items read, bound to the session's update time when the caller observed it.
+func itemsPagedCacheKey(ctx context.Context, ref string, q ItemsQuery) string {
+	key := fmt.Sprintf("agent.items:%s:%+v", ref, q)
+	if updated, ok := ctx.Value(itemsUpdatedKey{}).(time.Time); ok && !updated.IsZero() {
+		key += ":" + updated.UTC().Format(time.RFC3339Nano)
+	}
+	return key
+}
+
 // ItemsPaged reads a session's items and reports whether pagination hit the page cap while more items remained.
 func (h *HTTP) ItemsPaged(ctx context.Context, machine, session string, q ItemsQuery) (ItemsPage, error) {
 	ref := machine + "/" + session
+	key := itemsPagedCacheKey(ctx, ref, q)
+	var cached ItemsPage
+	if kbsrc.LoadSourceCheckpoint(ctx, key, &cached) {
+		return cached, nil
+	}
 	origin, _ := ctx.Value(itemsOriginKey{}).(ItemsOrigin)
 	before, err := h.ItemsBackoff.check(ref, origin)
 	if err != nil {
@@ -537,6 +551,9 @@ func (h *HTTP) ItemsPaged(ctx context.Context, machine, session string, q ItemsQ
 	}
 	path := "/api/v1/sessions/" + url.PathEscape(machine) + "/" + url.PathEscape(session) + "/items"
 	p, err := h.items(ctx, path, v, q)
+	if err == nil && len(p.Items) > 0 && !p.Truncated {
+		kbsrc.SaveSourceCheckpoint(ctx, key, p)
+	}
 	return p, h.ItemsBackoff.record(ref, origin, before, err)
 }
 
@@ -897,12 +914,18 @@ type hubTodo struct {
 }
 
 type hubPersonalTodo struct {
-	ID         string     `json:"id"`
-	Title      string     `json:"title"`
-	Created    time.Time  `json:"created_at"`
-	Updated    time.Time  `json:"updated_at"`
-	DoneAt     *time.Time `json:"done_at"`
-	RestoredAt *time.Time `json:"restored_at"`
+	ID              string     `json:"id"`
+	Title           string     `json:"title"`
+	Created         time.Time  `json:"created_at"`
+	Updated         time.Time  `json:"updated_at"`
+	DoneAt          *time.Time `json:"done_at"`
+	DoneBy          string     `json:"done_by"`
+	DoneReason      string     `json:"done_reason"`
+	ReopenedAt      *time.Time `json:"reopened_at"`
+	CancelledAt     *time.Time `json:"cancelled_at"`
+	CancelledReason string     `json:"cancelled_reason"`
+	Project         string     `json:"project"`
+	RestoredAt      *time.Time `json:"restored_at"`
 }
 
 // Todos lists the to-dos updated at or after since, every visible space's.
@@ -1121,11 +1144,14 @@ func todoFromHub(t hubTodo) Todo {
 }
 
 func todoFromPersonal(t hubPersonalTodo) Todo {
-	x := Todo{ID: t.ID, Title: t.Title, Updated: t.Updated, Created: t.Created}
-	if t.DoneAt != nil {
-		x.Done, x.Outcome, x.Closed = true, "done", *t.DoneAt
+	x := Todo{ID: t.ID, Title: t.Title, Project: t.Project, Updated: t.Updated, Created: t.Created}
+	switch {
+	case t.CancelledAt != nil:
+		x.Outcome, x.Closed, x.Reason = "cancelled", *t.CancelledAt, t.CancelledReason
+	case t.DoneAt != nil:
+		x.Done, x.Outcome, x.Closed, x.Reason, x.By = true, "done", *t.DoneAt, t.DoneReason, t.DoneBy
 	}
-	if t.RestoredAt != nil {
+	if t.ReopenedAt != nil || t.RestoredAt != nil {
 		x.Reopened = 1
 	}
 	return x

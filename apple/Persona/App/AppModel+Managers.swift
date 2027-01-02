@@ -104,6 +104,9 @@ extension AppModel {
                 assistantByManager[Self.managerKey(group, old)] = held
             }
             assistantByGroup[group] = roster.flatMap { assistantByManager[Self.managerKey(group, $0.defaultID)] }
+            // The copies of what the extensions declare and list, read without a manager named, were the default's: the
+            // next reader reads the new default's (#41159 review).
+            ExtensionDeclarations.changed()
         }
         managerRosters[group] = roster
         // A pick of a manager that left the roster goes with it: back to the default, also should it come back. So does
@@ -420,7 +423,7 @@ nonisolated enum AssistantPickStore {
         if let folder {
             return StateCache.load(fileName, as: [String: String].self, in: folder) ?? [:]
         }
-        return UserDefaults.standard.dictionary(forKey: key)?.compactMapValues { $0 as? String } ?? [:]
+        return UserDefaults.standard.pref(.assistantManagerPicks)
     }
 
     static func save(_ picks: [String: String], folder: URL?) {
@@ -428,9 +431,9 @@ nonisolated enum AssistantPickStore {
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try? JSONEncoder().encode(picks).write(to: file(folder), options: .atomic)
         } else if picks.isEmpty {
-            UserDefaults.standard.removeObject(forKey: key)
+            UserDefaults.standard.removePref(.assistantManagerPicks)
         } else {
-            UserDefaults.standard.set(picks, forKey: key)
+            UserDefaults.standard.setPref(picks, for: .assistantManagerPicks)
         }
     }
 }

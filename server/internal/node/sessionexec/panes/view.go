@@ -90,6 +90,36 @@ func (s *state) set(pane, session string) {
 // Session is the session bound to pane, "" for none.
 func (s *state) Session(pane string) string { return s.rows[pane].session }
 
+// IdlePaneAllowed reports whether an absent Codex pane is a confirmed exit or
+// closure rather than an empty/incomplete host answer. A pane still listed by
+// the layout proves Codex left its terminal; a non-empty pane list that no
+// longer names it proves the terminal went away. A layout with agent rows but
+// no pane inventory keeps the previous assumption, as does a host with no
+// layout at all. Only an empty layout beside no agent rows is ambiguous: the
+// host may have returned a transient empty terminal list, so it does not
+// confirm an idle exit.
+func (s *state) IdlePaneAllowed(pane string) bool {
+	kind := host.ParsePane(pane).Kind
+	layout, ok := s.layouts[kind]
+	if !ok {
+		return true
+	}
+	for p := range layout.Panes() {
+		if p.PaneID == pane {
+			return true
+		}
+	}
+	if layout.PaneCount() > 0 {
+		return true
+	}
+	for _, a := range s.hostRows[kind] {
+		if a.PaneID != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // PaneOf is the pane bound to session, "" for none. Of several (a scan's rename) it is first if that is one, else the
 // lowest.
 func (s *state) PaneOf(session, first string) (pane string) {
@@ -242,12 +272,29 @@ func (s *state) MergeGen() uint64 { return s.mergeGen }
 // CommittedGen is the generation last committed.
 func (s *state) CommittedGen() uint64 { return s.committedGen }
 
+// hostRowValue returns a value copy of a host row's mutable shared fields, so callers that change an iterated row do
+// not write through the book's agent, session, token map or argument slices. Scalar fields are copied by the struct.
+func hostRowValue(a host.Agent) host.Agent {
+	if a.AgentSession != nil {
+		session := *a.AgentSession
+		a.AgentSession = &session
+	}
+	if a.OSC7501 != nil {
+		status := *a.OSC7501
+		a.OSC7501 = &status
+	}
+	a.Tokens = maps.Clone(a.Tokens)
+	a.ForegroundArgv = slices.Clone(a.ForegroundArgv)
+	a.Dispatched = slices.Clone(a.Dispatched)
+	return a
+}
+
 // HostAgents goes through every host's kept rows.
 func (s *state) HostAgents() iter.Seq[host.Agent] {
 	return func(yield func(host.Agent) bool) {
 		for _, rows := range s.hostRows {
 			for _, a := range rows {
-				if !yield(a) {
+				if !yield(hostRowValue(a)) {
 					return
 				}
 			}
@@ -257,7 +304,13 @@ func (s *state) HostAgents() iter.Seq[host.Agent] {
 
 // HostAgentsOf goes through one host's kept rows.
 func (s *state) HostAgentsOf(kind string) iter.Seq[host.Agent] {
-	return slices.Values(s.hostRows[kind])
+	return func(yield func(host.Agent) bool) {
+		for _, a := range s.hostRows[kind] {
+			if !yield(hostRowValue(a)) {
+				return
+			}
+		}
+	}
 }
 
 // HostAnswered reports whether kind has a kept answer.

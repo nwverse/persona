@@ -28,7 +28,7 @@ func TestChannelRouteKeyPartialClassification(t *testing.T) {
 		{"chat alone", "", "chat", "", "legacy"},
 		{"future kind", "future", "chat", "", "legacy"},
 		{"topic without topic ID", channel.ChatKindTopic, "chat", "", "legacy"},
-		{"topic pair without kind", "", "chat", "topic", channelroute.TopicKey("chat", "topic")},
+		{"topic pair without kind", "", "chat", "topic", channel.TopicKey("chat", "topic")},
 	} {
 		for _, mode := range []channel.ThreadMode{channel.ThreadModePerTopic, channel.ThreadModePerGroupAndTopic} {
 			routing := channelroute.For(channel.View{}, mode)
@@ -48,13 +48,13 @@ func TestLegacyTopicsPruneExpiredAndOldestBindings(t *testing.T) {
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 	threads := map[string]*assistantwire.ChannelThreadBinding{"stale": {SessionID: "stale", At: now.Add(-channelroute.ThreadsKeepFor - time.Hour)}}
 	threads["stale-alias"] = threads["stale"]
-	for i := range channelroute.ThreadsKeep + 2 {
+	for i := range channel.ThreadsKeep + 2 {
 		threads[fmt.Sprintf("t%d", i)] = &assistantwire.ChannelThreadBinding{SessionID: wireids.SessionID(fmt.Sprintf("s%d", i)), At: now.Add(time.Duration(i) * time.Minute)}
 	}
 	topics := channelroute.RestoreTopics(threads, "seed")
 	staleID := topics.Aliases["stale"]
 	channelroute.Prune(topics, now, channelroute.ThreadsKeepFor, func(assistantwire.ChannelTopicID) bool { return false })
-	if len(topics.Entities) != channelroute.ThreadsKeep || topics.Aliases["stale"] != "" || topics.Aliases["stale-alias"] != "" ||
+	if len(topics.Entities) != channel.ThreadsKeep || topics.Aliases["stale"] != "" || topics.Aliases["stale-alias"] != "" ||
 		topics.Entities[staleID].Generation != 0 || topics.Aliases["t0"] != "" || topics.Aliases["t1"] != "" || topics.Aliases["t2"] == "" {
 		t.Fatalf("pruning kept %d entities and %d aliases with an unexpected route", len(topics.Entities), len(topics.Aliases))
 	}
@@ -70,9 +70,9 @@ func TestChannelRouteKeysPerChatAndTopic(t *testing.T) {
 		chat, topic, want string
 	}{
 		{"direct chat", channel.ChatKindDirect, "dm", "", direct},
-		{"topic in a direct chat", channel.ChatKindDirect, "dm", "root", channelroute.TopicKey("dm", "root")},
+		{"topic in a direct chat", channel.ChatKindDirect, "dm", "root", channel.TopicKey("dm", "root")},
 		{"group", channel.ChatKindGroup, "group", "", channelroute.GroupKey("group")},
-		{"group topic", channel.ChatKindTopic, "group", "root", channelroute.TopicKey("group", "root")},
+		{"group topic", channel.ChatKindTopic, "group", "root", channel.TopicKey("group", "root")},
 		{"direct without chat", channel.ChatKindDirect, " ", "", "legacy"},
 		{"topic without topic ID", channel.ChatKindTopic, "group", "", "legacy"},
 		{"future kind", "future", "chat", "", "legacy"},

@@ -5,30 +5,25 @@ import (
 	"container/list"
 	"context"
 	"crypto/rand"
-	"errors"
 	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexlivetools"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexrewrite"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
-	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/procinfo"
-	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/sqlitecli"
 )
 
 // newUUID returns a random RFC 4122 version 4 UUID string.
@@ -40,31 +35,11 @@ func newUUID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-// validID reports whether id is a valid Persona/Codex session identifier.
-func validID(id string) bool { return nodeclient.ValidSessionID(id) }
-
-// rpcCode extracts the code from an *rpc.Error, or "".
-func rpcCode(err error) string {
-	var e *rpc.Error
-	if errors.As(err, &e) {
-		return e.Code
-	}
-	return ""
-}
-
-// eachLineBack scans complete lines backward from a reader-at.
-func eachLineBack(r io.ReaderAt, lo, hi int64, maxLine int, fn func([]byte) bool) int64 {
-	return codexlivetools.BackwardLines(r, lo, hi, maxLine, fn)
-}
-
-// canonicalCodexHome canonicalizes a Codex home against base without a list
-// pass cache.
+// canonicalCodexHome is home absolute with its links resolved, as the node registers homes.
 func canonicalCodexHome(home, base string) string {
-	return codexhome.CanonicalHome(home, base, nil)
-}
-
-func codexSourceID(home, raw, legacy string) string {
-	return codexhome.SourceID(home, raw, legacy)
+	return codexhome.CanonicalHome(home, base, func(p string) string {
+		return localpath.ResolveExisting(p, filepath.EvalSymlinks)
+	})
 }
 
 // envValue returns the value of k in an environment list.
@@ -99,37 +74,6 @@ func withoutEnv(environ, clear []string) []string {
 		}
 		return false
 	})
-}
-
-// codexEffortLevels are the model-independent fallback reasoning levels.
-var codexEffortLevels = codex.EffortLevels
-
-// CodexModelEfforts is what model/list says about a model's efforts.
-type CodexModelEfforts struct {
-	levels []string
-	def    string
-	tiers  []proto.ServiceTier
-}
-
-// NewCodexModelEfforts builds the model effort descriptor from the model/list view.
-func NewCodexModelEfforts(levels []string, def string, tiers []proto.ServiceTier) CodexModelEfforts {
-	return CodexModelEfforts{levels: levels, def: def, tiers: tiers}
-}
-
-func readCodexModels(ctx context.Context, call func(context.Context, string, any, any) error) (map[string]CodexModelEfforts, error) {
-	parsed, err := codex.ReadModels(ctx, call)
-	if err != nil {
-		return nil, err
-	}
-	models := make(map[string]CodexModelEfforts, len(parsed))
-	for id, m := range parsed {
-		models[id] = NewCodexModelEfforts(m.Levels(), m.Default(), m.Tiers())
-	}
-	return models, nil
-}
-
-func reconcileCodexEffort(meta CodexModelEfforts) string {
-	return codex.ReconcileEffort(codex.NewModelEfforts(meta.levels, meta.def, meta.tiers))
 }
 
 // lru is a small generic least-recently-used cache.
@@ -209,9 +153,6 @@ func maybeDelivered(err error) bool { return MaybeDelivered(err) }
 
 func deliveredOf(e *rpc.Error) string { return DeliveredOf(e) }
 
-// errSeamNotWired is returned by node-bound seams before the node bridge installs them.
-var errSeamNotWired = errors.New("codexdesktop: node seam not wired")
-
 // ---- pure leaf ports ----
 
 func rolloutUUID(id string) bool { return codexrewrite.IsUUID(id) }
@@ -222,19 +163,9 @@ func parentPID(pid int) (int, error) { return procinfo.Parent(pid) }
 
 func codexAppNodeBin(cli string) string { return codexstart.AppNodeBin(cli) }
 
-func codexDBTarget(db string) string { return sqlitecli.Target(db) }
-
 // codexGlobalStateExists reports whether the App's global state database is
 // present for home (Windows bus availability probe).
 func codexGlobalStateExists(home string) bool { return appdb.GlobalStateExists(home) }
-
-func codexHistoryDBPath(home string) string {
-	return codexNumberedDB(home, "thread_history_")
-}
-
-func codexNumberedDB(home, prefix string) string {
-	return LatestDatabase(home, prefix, codexNumberedDBGlob)
-}
 
 // codexHeaderLineMax bounds the first session_meta line read for origin
 // classification; it mirrors usagemeter.CodexHeaderLineMax (8 MiB).
@@ -244,68 +175,36 @@ var codexLineReaders = sync.Pool{
 	New: func() any { return bufio.NewReaderSize(nil, 32<<10) },
 }
 
-// codexNumberedDBGlob is indirected so tests can count history/log Globs.
-var codexNumberedDBGlob = filepath.Glob
-
 // codexWriterLockHeldOS is the node-free flock/LockFileEx probe.
 func codexWriterLockHeldOS(src Source) bool {
 	return codextakeover.WriterLockHeld(src.home, src.thread)
 }
 
-// ---- node-bound seams (installed by the node bridge) ----
-
-// CodexStdio is the engine view of a bundled Codex CLI stdio connection.
-type CodexStdio struct {
-	callFn  func(ctx context.Context, method string, params any, out any) error
-	closeFn func()
-}
-
-// NewCodexStdio builds the stdio handle from the node bridge's call/close functions.
-func NewCodexStdio(callFn func(ctx context.Context, method string, params any, out any) error, closeFn func()) *CodexStdio {
-	return &CodexStdio{callFn: callFn, closeFn: closeFn}
-}
-
-func (s *CodexStdio) call(ctx context.Context, method string, params any, out any) error {
-	if s == nil || s.callFn == nil {
-		return errSeamNotWired
-	}
-	return s.callFn(ctx, method, params, out)
-}
-
-func (s *CodexStdio) close() {
-	if s != nil && s.closeFn != nil {
-		s.closeFn()
-	}
-}
-
-var (
-	QuerySQLite                 func(ctx context.Context, db, q string, into any) error
-	CodexSQLiteStamp            func() string
-	CodexRolloutReader          func(f *os.File) (io.Reader, func(), error)
-	StartCodexStdio             func(ctx context.Context, cli, home, dir string) (*CodexStdio, error)
-	CodexAppCLI                 func() (string, error)
-	BundledCodexCLIs            func() []string
-	ReadCodexHomeModelEfforts   func(home string) (map[string]CodexModelEfforts, bool)
-	CodexAppThreads             func(home string) map[string]AppThread
-	CodexAppThreadOf            func(src Source) (AppThread, bool)
-	CodexAppThreadOfIn          func(src Source, pass *CodexListPass) (AppThread, bool)
-	CodexPaginatedThreadOf      func(src Source) (AppThread, bool)
-	CodexDesktopProjectSnapshot func(home string) (appdb.Snapshot, error)
-	ScanCodexProcesses          func() []Process
-	ProcessExecPath             func(pid int) (string, error)
-	PrepareDesktopChild         func(cmd *exec.Cmd)
-	KillGroupOnCancel           func(cmd *exec.Cmd)
-	AgentExecutableOnDisk       func(bin string) string
-	DesktopSeedEnv              func(env []string) []string
-	WithoutGoneRollout          func(src Source, pass *CodexListPass) Source
-	InterruptForSteer           func(ctx context.Context, interrupt func(context.Context) (bool, error), settled func(context.Context) bool) error
-)
-
 // Seam constants that are pure values.
 const (
-	codexAppClient       = "persona_codex_app"
+	ClientName           = "persona_codex_app"
 	codexAssistantClient = "persona"
-	codexAppSeedWait     = 30 * time.Second
-	codexAppSidebarMax   = 2000
-	codexAppDBRefresh    = 5 * time.Second
 )
+
+// Queue probes and short-lived metadata sessions use the same environment.
+func seedEnv(env []string) []string {
+	return desktop.SeedEnv(env, modelswitch.AssistantEnvNames("PERSONA_TRACK_KIND", "PERSONA_CATEGORIES"))
+}
+
+func agentExecutableOnDisk(bin string) string {
+	return modelswitch.ExecutableOnDisk(bin, []string{"/opt/homebrew/bin", "/usr/local/bin"}, "/usr/bin")
+}
+
+var scanProcesses = func() []codexdiscovery.Process {
+	processes, _ := codexdiscovery.Scan()
+	return processes
+}
+
+type queueSession interface {
+	Call(context.Context, string, any, any) error
+	Close() error
+}
+
+var openQueueSession = func(ctx context.Context, cli, home, dir string) (queueSession, error) {
+	return openStdio(ctx, cli, home, dir)
+}

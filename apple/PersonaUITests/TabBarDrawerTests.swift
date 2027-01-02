@@ -76,14 +76,27 @@ final class TabBarDrawerTests: XCTestCase {
         XCTAssertEqual(app.buttons.matching(identifier: "sidebar-new").count, 1)
 
         let restingY = search.frame.midY
-        app.collectionViews["assistant-sidebar"].firstMatch.swipeUp(velocity: .slow)
+        let sidebar = element("assistant-sidebar")
+        let sidebarList = sidebar.collectionViews.firstMatch.exists
+            ? sidebar.collectionViews.firstMatch
+            : app.collectionViews["assistant-sidebar"].firstMatch
+        XCTAssertTrue(sidebarList.exists, "no scrollable list in the open drawer")
+        sidebarList.swipeUp(velocity: .slow)
         XCTAssertEqual(search.frame.midY, restingY, accuracy: 1, "scrolling moved the footer")
 
         search.tap()
         let keyboard = app.keyboards.firstMatch
-        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        XCTAssertTrue(waitForDockedKeyboard(keyboard), "keyboard did not settle after focusing drawer search")
+        XCTAssertLessThan(search.frame.midY, restingY)
+        XCTAssertLessThanOrEqual(max(search.frame.maxY, settings.frame.maxY, newChat.frame.maxY),
+                                 keyboard.frame.minY + 1, "the keyboard covers a footer control")
+
         search.typeText("ZebraPier")
         XCTAssertEqual(search.value as? String, "ZebraPier")
+        // On iOS 27 simulators, XCUIElement.typeText injects a transient Recap HID keyboard that
+        // briefly minimizes the software keyboard until UIKit detaches it (~1 s later). Wait for
+        // the docked software keyboard itself to return and settle before asserting clearance.
+        XCTAssertTrue(waitForDockedKeyboard(keyboard), "keyboard did not return after typing into drawer search")
         XCTAssertLessThan(search.frame.midY, restingY)
         XCTAssertLessThanOrEqual(max(search.frame.maxY, settings.frame.maxY, newChat.frame.maxY),
                                  keyboard.frame.minY + 1, "the keyboard covers a footer control")
@@ -95,6 +108,29 @@ final class TabBarDrawerTests: XCTestCase {
         openDrawer()
         XCTAssertNotEqual(search.value as? String, "ZebraPier", "the previous query survived closing the drawer")
         XCTAssertTrue(element("sidebar-place-assistant").exists)
+    }
+
+    @MainActor private func waitForDockedKeyboard(_ keyboard: XCUIElement, timeout: TimeInterval = 5) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        var lastMinY: CGFloat?
+        while Date() < deadline {
+            if keyboard.exists {
+                let frame = keyboard.frame
+                let appMaxY = app.frame.maxY
+                if frame.height > 100 && frame.minY < appMaxY - 100 {
+                    if let prev = lastMinY, abs(prev - frame.minY) <= 1 {
+                        return true
+                    }
+                    lastMinY = frame.minY
+                } else {
+                    lastMinY = nil
+                }
+            } else {
+                lastMinY = nil
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        }
+        return false
     }
 
     @MainActor func testRecentChatCanStillSwipeToArchiveAboveTheFooter() {

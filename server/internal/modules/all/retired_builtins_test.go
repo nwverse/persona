@@ -43,27 +43,35 @@ func TestRetiredBuiltinListIsWellFormed(t *testing.T) {
 			t.Fatalf("%s: frozen manifest declares no contribution the takeover can verify", id)
 		}
 		evidence, ok := extension.RetiredBuiltinEvidence(id)
+		if id == "weekly-review" || id == "cache-monitor" {
+			if !ok || len(evidence) != 0 || m.Runtime == nil {
+				t.Fatalf("%s: imports require a standard manifest and no independent backfill", id)
+			}
+			continue
+		}
 		if !ok || len(evidence) == 0 {
 			t.Fatalf("%s: retired entry has no prior-use evidence", id)
 		}
 		for _, proof := range evidence {
 			switch proof.Kind() {
 			case extension.RetiredEvidenceDefaultOnReceipt,
+				extension.RetiredEvidencePriorManager,
 				extension.RetiredEvidenceSettingKey,
 				extension.RetiredEvidenceConnectorSecret,
-				extension.RetiredEvidenceAccountTable:
+				extension.RetiredEvidenceAccountTable,
+				extension.RetiredEvidenceModuleEnabled:
 			default:
 				t.Fatalf("%s: unknown evidence kind %q", id, proof.Kind())
 			}
 		}
 	}
-	// The first retirement wave is the default-on set that left the
-	// default_on_builtin receipt in v0.26/v0.27; mail and GitHub carry their
-	// own mainline-code proofs instead.
-	for _, id := range []string{
-		"briefing", "second-opinion", "web-publishing", "knowledge-history",
-		"mail", "github",
-	} {
+	for _, id := range retiredDefaults {
+		proofs, _ := extension.RetiredBuiltinEvidence(id)
+		if len(proofs) == 0 || proofs[0].Kind() != extension.RetiredEvidenceDefaultOnReceipt {
+			t.Fatalf("%s missing the default-on receipt", id)
+		}
+	}
+	for _, id := range []string{"mail", "github", "recording"} {
 		if !known[id] {
 			t.Fatalf("retired list missing %s", id)
 		}
@@ -76,6 +84,14 @@ func TestRetiredBuiltinListIsWellFormed(t *testing.T) {
 	githubEvidence, _ := extension.RetiredBuiltinEvidence("github")
 	if len(githubEvidence) != 2 {
 		t.Fatalf("github evidence = %+v, want setting key or connector proof", githubEvidence)
+	}
+	recordingEvidence, _ := extension.RetiredBuiltinEvidence("recording")
+	if len(recordingEvidence) != 2 ||
+		recordingEvidence[0].Kind() != extension.RetiredEvidenceAccountTable ||
+		recordingEvidence[0].Ref() != "assistant_space_recordings" ||
+		recordingEvidence[1].Kind() != extension.RetiredEvidenceModuleEnabled ||
+		recordingEvidence[1].Ref() != "recording" {
+		t.Fatalf("recording evidence = %+v, want the space-recordings table and module-enabled proofs", recordingEvidence)
 	}
 }
 

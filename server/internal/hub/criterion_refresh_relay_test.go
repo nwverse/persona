@@ -26,7 +26,7 @@ func TestCriterionEvidenceRefreshReachesOwningManager(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	h.noteTodoOwner("evidence-retry", owner.id)
+	h.listReads.NoteTodoOwner("evidence-retry", owner.id)
 	const path = "/api/v1/tasks/evidence-retry/evidence/refresh"
 	code, out := ownershipGet(t, h, srv, http.MethodPost, path, map[string]string{ManagerHeader: owner.id})
 	if code != http.StatusOK || out["who"] != owner.id {

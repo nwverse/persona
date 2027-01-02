@@ -10577,6 +10577,10 @@
       "value": "{count} 项待处理"
     },
     {
+      "name": "directions_count_deferred",
+      "value": "{count} 项已暂缓"
+    },
+    {
       "name": "directions_count_active",
       "value": "{count} 进行中"
     },
@@ -12478,7 +12482,7 @@
     },
     {
       "name": "browser_qr_scan",
-      "value": "扫描网页登录码"
+      "value": "扫码登录网页"
     },
     {
       "name": "browser_qr_scan_web",

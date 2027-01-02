@@ -21,6 +21,7 @@ const maxCDPTabsPerSession = 16
 type cdpSessionState struct {
 	opMu     sync.Mutex // serializes target creation/re-creation per session to prevent TOCTOU orphan tabs
 	mu       sync.Mutex
+	session  string
 	pages    map[string]string // alias (e.g. "p1", "p2") -> Chromium targetId
 	nextPage int
 }
@@ -40,6 +41,29 @@ func (s *cdpSessionStore) reset() {
 	s.mu.Lock()
 	s.sessions = map[string]*cdpSessionState{}
 	s.mu.Unlock()
+	cdpSemanticHistory.reset()
+	cdpSnapshotLocks.reset()
+}
+
+// mappedTargetIDs returns every Chromium target ID currently tracked by any session.
+func (s *cdpSessionStore) mappedTargetIDs() map[string]struct{} {
+	s.mu.Lock()
+	states := make([]*cdpSessionState, 0, len(s.sessions))
+	for _, st := range s.sessions {
+		states = append(states, st)
+	}
+	s.mu.Unlock()
+	out := map[string]struct{}{}
+	for _, st := range states {
+		st.mu.Lock()
+		for _, tid := range st.pages {
+			if tid != "" {
+				out[tid] = struct{}{}
+			}
+		}
+		st.mu.Unlock()
+	}
+	return out
 }
 
 func (s *cdpSessionStore) get(session string) *cdpSessionState {
@@ -47,7 +71,7 @@ func (s *cdpSessionStore) get(session string) *cdpSessionState {
 	defer s.mu.Unlock()
 	st := s.sessions[session]
 	if st == nil {
-		st = &cdpSessionState{pages: map[string]string{}, nextPage: 1}
+		st = &cdpSessionState{session: session, pages: map[string]string{}, nextPage: 1}
 		s.sessions[session] = st
 	}
 	return st
@@ -67,14 +91,58 @@ func (s *cdpSessionStore) removeTarget(targetID string) {
 	}
 	s.mu.Unlock()
 	for _, st := range states {
+		var dropped []string
 		st.mu.Lock()
 		for alias, tid := range st.pages {
 			if tid == targetID {
 				delete(st.pages, alias)
+				dropped = append(dropped, cdpSemanticKey(st.session, alias))
 			}
 		}
 		st.mu.Unlock()
+		for _, key := range dropped {
+			cdpSnapshotLocks.dropKey(key)
+		}
 	}
+}
+
+// closeSession closes every tracked Chromium target for one session and drops its state.
+func (s *cdpSessionStore) closeSession(ctx context.Context, client *cdpClient, session string) (int, error) {
+	if session == "" {
+		return 0, nil
+	}
+	s.mu.Lock()
+	st := s.sessions[session]
+	if st == nil {
+		s.mu.Unlock()
+		return 0, nil
+	}
+	delete(s.sessions, session)
+	s.mu.Unlock()
+	st.opMu.Lock()
+	defer st.opMu.Unlock()
+	st.mu.Lock()
+	targets := make([]string, 0, len(st.pages))
+	for alias, tid := range st.pages {
+		cdpSnapshotLocks.dropKey(cdpSemanticKey(st.session, alias))
+		if tid != "" {
+			targets = append(targets, tid)
+		}
+	}
+	st.pages = map[string]string{}
+	st.mu.Unlock()
+	closed := 0
+	var firstErr error
+	for _, tid := range targets {
+		if err := client.call(ctx, "", "Target.closeTarget", map[string]any{"targetId": tid}, nil); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		closed++
+	}
+	return closed, firstErr
 }
 
 func mergePrunedTargets(dst, src map[string]string) map[string]string {
@@ -111,10 +179,12 @@ func (s *cdpSessionStore) pruneClosedTargetsLocked(ctx context.Context, client *
 		}
 	}
 	var pruned map[string]string
+	var dropped []string
 	st.mu.Lock()
 	for alias, tid := range st.pages {
 		if _, ok := live[tid]; !ok {
 			delete(st.pages, alias)
+			dropped = append(dropped, cdpSemanticKey(st.session, alias))
 			if pruned == nil {
 				pruned = map[string]string{}
 			}
@@ -122,6 +192,9 @@ func (s *cdpSessionStore) pruneClosedTargetsLocked(ctx context.Context, client *
 		}
 	}
 	st.mu.Unlock()
+	for _, key := range dropped {
+		cdpSnapshotLocks.dropKey(key)
+	}
 	return pruned
 }
 
@@ -178,41 +251,55 @@ func (s *cdpSessionStore) attachOrCreateTargetLocked(ctx context.Context, client
 		}
 	}
 
-	var created struct {
-		TargetID string `json:"targetId"`
-	}
-	guard.beginCreateTarget()
-	err = client.call(ctx, "", "Target.createTarget", map[string]any{"url": "about:blank"}, &created)
-	guard.endCreateTarget()
-	if err != nil {
-		return "", "", pruned, fmt.Errorf("create browser tab: %w", err)
-	}
-	if created.TargetID == "" {
-		return "", "", pruned, fmt.Errorf("create browser tab: empty targetId")
-	}
-	guard.markKnownTarget(created.TargetID)
-	var attach struct {
-		SessionID string `json:"sessionId"`
-	}
-	guard.beginAttachTarget(created.TargetID)
-	err = client.call(ctx, "", "Target.attachToTarget", map[string]any{
-		"targetId": created.TargetID,
-		"flatten":  true,
-	}, &attach)
-	guard.endAttachTarget(created.TargetID, attach.SessionID)
-	if err != nil || attach.SessionID == "" {
-		cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		_ = client.call(cleanCtx, "", "Target.closeTarget", map[string]any{"targetId": created.TargetID}, nil)
-		cleanCancel()
-		if err != nil {
-			return "", "", pruned, fmt.Errorf("attach browser tab: %w", err)
+	createAndAttach := func() (string, string, error) {
+		var created struct {
+			TargetID string `json:"targetId"`
 		}
-		return "", "", pruned, fmt.Errorf("attach browser tab: empty sessionId")
+		guard.beginCreateTarget()
+		createErr := client.call(ctx, "", "Target.createTarget", map[string]any{"url": "about:blank"}, &created)
+		guard.endCreateTarget()
+		if createErr != nil {
+			return "", "", fmt.Errorf("create browser tab: %w", createErr)
+		}
+		if created.TargetID == "" {
+			return "", "", fmt.Errorf("create browser tab: empty targetId")
+		}
+		guard.markKnownTarget(created.TargetID)
+		var attach struct {
+			SessionID string `json:"sessionId"`
+		}
+		guard.beginAttachTarget(created.TargetID)
+		attachErr := client.call(ctx, "", "Target.attachToTarget", map[string]any{
+			"targetId": created.TargetID,
+			"flatten":  true,
+		}, &attach)
+		guard.endAttachTarget(created.TargetID, attach.SessionID)
+		if attachErr != nil || attach.SessionID == "" {
+			cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			_ = client.call(cleanCtx, "", "Target.closeTarget", map[string]any{"targetId": created.TargetID}, nil)
+			cleanCancel()
+			if attachErr != nil {
+				return "", "", fmt.Errorf("attach browser tab: %w", attachErr)
+			}
+			return "", "", fmt.Errorf("attach browser tab: empty sessionId")
+		}
+		st.mu.Lock()
+		st.pages[alias] = created.TargetID
+		st.mu.Unlock()
+		return created.TargetID, attach.SessionID, nil
 	}
-	st.mu.Lock()
-	st.pages[alias] = created.TargetID
-	st.mu.Unlock()
-	return created.TargetID, attach.SessionID, pruned, nil
+	if client.tabGate != nil {
+		if gateErr := client.tabGate(ctx, func() error {
+			var callErr error
+			targetID, cdpSessionID, callErr = createAndAttach()
+			return callErr
+		}); gateErr != nil {
+			return "", "", pruned, gateErr
+		}
+		return targetID, cdpSessionID, pruned, nil
+	}
+	targetID, cdpSessionID, err = createAndAttach()
+	return targetID, cdpSessionID, pruned, err
 }
 
 // createNewPage allocates a new isolated about:blank tab inside the session, capped at maxCDPTabsPerSession.
@@ -594,6 +681,7 @@ func (g *cdpSiteGuard) attachTab(ctx context.Context, cdpSessionID string) error
 	if !g.enabled {
 		return nil
 	}
+	g.client.claimManagedSession(cdpSessionID)
 	if err := g.client.call(ctx, cdpSessionID, "Page.enable", map[string]any{}, nil); err != nil {
 		return fmt.Errorf("enable site guard (Page.enable): %w", err)
 	}
@@ -621,6 +709,7 @@ func (g *cdpSiteGuard) attachTab(ctx context.Context, cdpSessionID string) error
 		"patterns": []map[string]any{
 			{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"},
 		},
+		"handleAuthRequests": g.client.proxyAuth != nil,
 	}, nil); err != nil {
 		return fmt.Errorf("enable site guard (Fetch.enable): %w", err)
 	}
@@ -630,6 +719,39 @@ func (g *cdpSiteGuard) attachTab(ctx context.Context, cdpSessionID string) error
 		}
 	}
 	return nil
+}
+
+// resumeUnownedSharedPausedSession resumes a target paused by this guard's browser-wide autoAttach that belongs
+// to another concurrent logical handle or temporary auto-attach session. It never closes the target and only
+// detaches the temporary auto-attach session when no logical handle has claimed that session id; another handle's
+// explicit Target.attachToTarget session is left attached. Caller holds g.mu; this helper unlocks it.
+func (g *cdpSiteGuard) resumeUnownedSharedPausedSession(sessionID string) {
+	claimed := g.client.sessionClaimed(sessionID)
+	g.wg.Add(1)
+	g.mu.Unlock()
+	go func() {
+		defer g.wg.Done()
+		hctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = g.client.call(hctx, sessionID, "Runtime.runIfWaitingForDebugger", map[string]any{}, nil)
+		if !claimed && !g.client.sessionClaimed(sessionID) {
+			_ = g.client.call(hctx, "", "Target.detachFromTarget", map[string]any{"sessionId": sessionID}, nil)
+		}
+	}()
+}
+
+// detachSharedTempSession removes an unclaimed temporary auto-attach session created by this guard's browser-wide
+// Target.setAutoAttach without touching the target or any logical handle's explicit attach session. Caller holds
+// g.mu; this helper unlocks it.
+func (g *cdpSiteGuard) detachSharedTempSession(sessionID string) {
+	g.wg.Add(1)
+	g.mu.Unlock()
+	go func() {
+		defer g.wg.Done()
+		hctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = g.client.call(hctx, "", "Target.detachFromTarget", map[string]any{"sessionId": sessionID}, nil)
+	}()
 }
 
 func (g *cdpSiteGuard) onEvent(ev cdpEvent) {
@@ -815,6 +937,16 @@ func (g *cdpSiteGuard) onEvent(ev cdpEvent) {
 				g.mu.Unlock()
 				return
 			}
+			if g.client.pipe != nil {
+				// Shared pipe: detach only an unclaimed temporary auto-attach session; sessions claimed by another
+				// logical handle or the subject of its in-flight explicit Target.attachToTarget stay untouched.
+				if p.TargetInfo.TargetID != "" && !g.client.sessionClaimed(p.SessionID) && !g.client.attachInFlight(p.TargetInfo.TargetID) {
+					g.detachSharedTempSession(p.SessionID)
+					return
+				}
+				g.mu.Unlock()
+				return
+			}
 			g.wg.Add(1)
 			g.mu.Unlock()
 			go func() {
@@ -828,6 +960,10 @@ func (g *cdpSiteGuard) onEvent(ev cdpEvent) {
 
 		// Non-page/non-webview targets (workers, service workers, etc.): immediately resume and detach untouched.
 		if p.TargetInfo.Type != "page" && p.TargetInfo.Type != "webview" {
+			if g.client.pipe != nil {
+				g.resumeUnownedSharedPausedSession(p.SessionID)
+				return
+			}
 			g.wg.Add(1)
 			g.mu.Unlock()
 			go func() {
@@ -853,6 +989,13 @@ func (g *cdpSiteGuard) onEvent(ev cdpEvent) {
 		}
 		owned := fromRunnerByOpener || fromKnownOpener || hasPending
 		if !owned {
+			if g.client.pipe != nil {
+				// Shared pipe: autoAttach is browser-wide, so resume another concurrent call's paused target without
+				// closing it or detaching a session it owns. Targets opened by this guard or its own runner were
+				// classified owned above and still go through the allowlist check below.
+				g.resumeUnownedSharedPausedSession(p.SessionID)
+				return
+			}
 			g.wg.Add(1)
 			g.mu.Unlock()
 			go func() {

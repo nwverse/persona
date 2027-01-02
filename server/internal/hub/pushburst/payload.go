@@ -270,6 +270,34 @@ func DonePayloadIn(l i18n.Lang, machineID, machine, sessionID, title, text strin
 	}
 }
 
+// WithKind wraps a localized push payload builder so sealed push payloads carry the same explicit
+// event kind discriminator ("done", "reply", "assistant") as WebSocket notifications, even when
+// they share the iOS SESSION_DONE action category. Decision payloads carrying todo/todo_id are left
+// unstamped so distinct to-do decisions keep per-todo notification tags on both old and new clients.
+func WithKind(kind string, build func(i18n.Lang) map[string]any) func(i18n.Lang) map[string]any {
+	if kind == "" || build == nil {
+		return build
+	}
+	return func(l i18n.Lang) map[string]any {
+		p := build(l)
+		if p == nil {
+			return nil
+		}
+		if _, exists := p["kind"]; exists {
+			return p
+		}
+		if p["todo"] != nil || p["todo_id"] != nil {
+			return p
+		}
+		out := make(map[string]any, len(p)+1)
+		for k, v := range p {
+			out[k] = v
+		}
+		out["kind"] = kind
+		return out
+	}
+}
+
 // DecideCategory is the category of a decision's push (#2056): the app registers it with one action, OK, which takes the
 // recommendation (POST /api/v1/todos/{id}/accept with the push's todo.asked_at; apple/Persona/App/NotificationActions.swift).
 // DecideOpenCategory is the one of a decision that is answered only after a look (lockscreen open_only, #10465): no app
@@ -399,5 +427,37 @@ func NotifyMessage(kind string, payload map[string]any) map[string]any {
 			msg[key] = value
 		}
 	}
+	if kind == "interaction" {
+		msg["proactive_surface"] = "card" // a headset draws the card itself instead of a banner
+	}
 	return msg
+}
+
+// TrafficEvent names a push for the traffic counts, by what its payload is about.
+func TrafficEvent(payload map[string]any, kind string) string {
+	event := kind
+	if kind == "liveactivity" {
+		aps, _ := payload["aps"].(map[string]any)
+		name, _ := aps["event"].(string)
+		switch name {
+		case "start", "update", "end":
+			event += "_" + name
+		default:
+			event += "_unknown"
+		}
+	}
+	if kind == "background" {
+		wake, _ := payload["persona_wake"].(string)
+		switch {
+		case payload["resolved_interaction_ids"] != nil:
+			event += "_withdraw"
+		case payload["extension_widget"] != nil || strings.HasPrefix(wake, "widget"):
+			event += "_widget"
+		case payload["persona_wake"] != nil:
+			event += "_wake"
+		default:
+			event += "_other"
+		}
+	}
+	return event
 }

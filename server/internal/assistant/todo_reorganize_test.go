@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 func reorganizeRequest(s *Service, role, body string) *httptest.ResponseRecorder {
@@ -37,17 +39,13 @@ func mustReorgOK(t *testing.T, s *Service, body, label string) todoReorganizeRes
 	return resp
 }
 
-func mustCreateReorgTodo(t *testing.T, s *Service, title, notes, origin, plan, sup string, criteria []string) Todo {
+func mustCreateReorgTodo(t *testing.T, s *Service, title, notes, origin, plan, sup string, criteria []string) todobook.Todo {
 	t.Helper()
 	ctx := context.Background()
 	td, err := s.createTodo(ctx, title, notes, origin, plan)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, err)
 	if sup != "" {
-		if err := s.superviseTodo(ctx, td.ID, sup, criteria, 0); err != nil {
-			t.Fatal(err)
-		}
+		requireSupervisionOK(t, s.superviseTodo(ctx, td.ID, sup, criteria, 0))
 	}
 	return td
 }
@@ -59,16 +57,10 @@ func TestTodoReorganizeAllStatesAndValidation(t *testing.T) {
 	personal := mustCreateReorgTodo(t, s, "Personal reminder", "buy coffee", "", "", "", nil)
 	unstarted := mustCreateReorgTodo(t, s, "Unstarted task", "", "lead0001", "plan_u1", "lead0001", []string{"ready"})
 	running := mustCreateReorgTodo(t, s, "Running supervised task", "", "lead0001", "plan_r1", "", nil)
-	if err := s.linkTodoAgent(ctx, running.ID, "box", "leadw001", "Lead Worker", "/repo", "claude"); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.superviseTodo(ctx, running.ID, "lead0001", []string{"tests pass"}, 0); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, s.linkTodoAgent(ctx, running.ID, "box", "leadw001", "Lead Worker", "/repo", "claude"))
+	requireSupervisionOK(t, s.superviseTodo(ctx, running.ID, "lead0001", []string{"tests pass"}, 0))
 	completed := mustCreateReorgTodo(t, s, "Completed task", "", "lead0001", "plan_c1", "lead0001", []string{"shipped"})
-	if _, err := s.editTodo(ctx, completed.ID, todoDoneEdit(true)); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, supervisionEditError(s.editTodo(ctx, completed.ID, todoDoneEdit(true))))
 
 	for _, role := range []string{"read", "watch", "answer"} {
 		if w := reorganizeRequest(s, role, fmt.Sprintf(`{"ids":[%q],"direction_id":"lead0001"}`, personal.ID)); w.Code != http.StatusForbidden {
@@ -96,7 +88,7 @@ func TestTodoReorganizeAllStatesAndValidation(t *testing.T) {
 			t.Fatalf("%s: got %d, want %d: %s", tc.name, w.Code, tc.code, w.Body.String())
 		}
 	}
-	if got, _ := s.todoNow(personal.ID); got.DirectionID != "" {
+	if got, _ := s.book().Now(personal.ID); got.DirectionID != "" {
 		t.Fatalf("partial write leaked on 404: direction_id=%q", got.DirectionID)
 	}
 
@@ -107,22 +99,20 @@ func TestTodoReorganizeAllStatesAndValidation(t *testing.T) {
 		t.Fatalf("batch response: updated=%d transferred=%v", len(resp.Updated), resp.TransferredIDs)
 	}
 	for _, id := range []string{personal.ID, unstarted.ID, running.ID, completed.ID} {
-		if got, ok := s.todoNow(id); !ok || got.PartOf != goal.ID || got.DirectionID != "lead0002" {
+		if got, ok := s.book().Now(id); !ok || got.PartOf != goal.ID || got.DirectionID != "lead0002" {
 			t.Fatalf("todo %s: ok=%v part_of=%q direction_id=%q", id, ok, got.PartOf, got.DirectionID)
 		}
 	}
-	gotRunning, _ := s.todoNow(running.ID)
+	gotRunning, _ := s.book().Now(running.ID)
 	if gotRunning.Origin != "lead0001" || gotRunning.Supervision == nil || gotRunning.Supervision.Supervisor != "lead0001" ||
 		len(gotRunning.Agents) != 1 || gotRunning.Agents[0].SessionID != "leadw001" || gotRunning.Agents[0].ReleasedAt != nil {
 		t.Fatalf("running task mutated: %+v", gotRunning)
 	}
-	s.todos.mu.RLock()
-	activeTodo := s.todos.activeBySession[[2]string{"box", "leadw001"}]
-	s.todos.mu.RUnlock()
+	activeTodo := todoActiveForTest(s)[[2]string{"box", "leadw001"}]
 	if activeTodo != running.ID || f.sent() != sentBefore {
 		t.Fatalf("activeTodo=%q sent=%d->%d", activeTodo, sentBefore, f.sent())
 	}
-	if gotCompleted, _ := s.todoNow(completed.ID); gotCompleted.DoneAt == nil || gotCompleted.Supervision == nil || gotCompleted.Supervision.Supervisor != "lead0001" {
+	if gotCompleted, _ := s.book().Now(completed.ID); gotCompleted.DoneAt == nil || gotCompleted.Supervision == nil || gotCompleted.Supervision.Supervisor != "lead0001" {
 		t.Fatalf("completed task mutated: %+v", gotCompleted)
 	}
 	leaf := mustCreateReorgTodo(t, s, "Leaf item", "", "", "", "", nil)
@@ -134,7 +124,7 @@ func TestTodoReorganizeAllStatesAndValidation(t *testing.T) {
 		t.Fatalf("3-hop cycle: got %d, want 400: %s", w.Code, w.Body.String())
 	}
 	mustReorgOK(t, s, fmt.Sprintf(`{"ids":[%q],"part_of":"","direction_id":""}`, personal.ID), "detach personal")
-	if got, _ := s.todoNow(personal.ID); got.PartOf != "" || got.DirectionID != "" {
+	if got, _ := s.book().Now(personal.ID); got.PartOf != "" || got.DirectionID != "" {
 		t.Fatalf("detached personal: part_of=%q direction_id=%q", got.PartOf, got.DirectionID)
 	}
 }
@@ -144,36 +134,30 @@ func TestTodoReorganizeIncludeChildrenSubtreeAndTransferSupervision(t *testing.T
 	s, f := transferEnv(t)
 	root := mustCreateReorgTodo(t, s, "Initiative root", "", "lead0001", "plan_root", "lead0001", []string{"root done"})
 	childRunning := mustCreateReorgTodo(t, s, "Child running task", "", "lead0001", "plan_child", "", nil)
-	if err := s.linkTodoAgent(ctx, childRunning.ID, "box", "leadw001", "Lead Worker", "/repo", "claude"); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.superviseTodo(ctx, childRunning.ID, "lead0001", []string{"child done"}, 0); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, s.linkTodoAgent(ctx, childRunning.ID, "box", "leadw001", "Lead Worker", "/repo", "claude"))
+	requireSupervisionOK(t, s.superviseTodo(ctx, childRunning.ID, "lead0001", []string{"child done"}, 0))
 	grandPersonal := mustCreateReorgTodo(t, s, "Grandchild personal", "", "", "", "", nil)
 	childCompleted := mustCreateReorgTodo(t, s, "Child completed task", "", "lead0001", "plan_done", "lead0001", []string{"shipped"})
-	if _, err := s.editTodo(ctx, childCompleted.ID, todoDoneEdit(true)); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, supervisionEditError(s.editTodo(ctx, childCompleted.ID, todoDoneEdit(true))))
 	mustReorgOK(t, s, fmt.Sprintf(`{"ids":[%q,%q],"part_of":%q}`, childRunning.ID, childCompleted.ID, root.ID), "attach children")
 	mustReorgOK(t, s, fmt.Sprintf(`{"ids":[%q],"part_of":%q}`, grandPersonal.ID, childRunning.ID), "attach grandchild")
 
 	mustReorgOK(t, s, fmt.Sprintf(`{"ids":[%q],"direction_id":"lead0001"}`, root.ID), "root only")
-	if got, _ := s.todoNow(root.ID); got.DirectionID != "lead0001" {
+	if got, _ := s.book().Now(root.ID); got.DirectionID != "lead0001" {
 		t.Fatalf("root direction_id=%q", got.DirectionID)
 	}
-	if got, _ := s.todoNow(childRunning.ID); got.DirectionID != childRunning.DirectionID {
+	if got, _ := s.book().Now(childRunning.ID); got.DirectionID != childRunning.DirectionID {
 		t.Fatalf("child direction changed with include_children=false, got %q", got.DirectionID)
 	}
 	w := reorganizeRequest(s, "full", fmt.Sprintf(`{"ids":[%q],"direction_id":"dir_non_leader","include_children":true,"transfer_supervision":true}`, root.ID))
 	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "is not a current direction") {
 		t.Fatalf("non-leader subtree: %d %s", w.Code, w.Body.String())
 	}
-	if got, _ := s.todoNow(root.ID); got.DirectionID != "lead0001" || got.Supervision == nil || got.Supervision.Supervisor != "lead0001" {
+	if got, _ := s.book().Now(root.ID); got.DirectionID != "lead0001" || got.Supervision == nil || got.Supervision.Supervisor != "lead0001" {
 		t.Fatalf("refused reorganize changed root: dir=%q sup=%+v", got.DirectionID, got.Supervision)
 	}
-	for _, td := range []Todo{childRunning, grandPersonal, childCompleted} {
-		if got, _ := s.todoNow(td.ID); got.DirectionID != td.DirectionID {
+	for _, td := range []todobook.Todo{childRunning, grandPersonal, childCompleted} {
+		if got, _ := s.book().Now(td.ID); got.DirectionID != td.DirectionID {
 			t.Fatalf("refused reorganize wrote todo %s direction_id=%q", td.ID, got.DirectionID)
 		}
 	}
@@ -187,25 +171,23 @@ func TestTodoReorganizeIncludeChildrenSubtreeAndTransferSupervision(t *testing.T
 		t.Fatalf("transfer response: updated=%d transferred=%v want %v", len(transferResp.Updated), gotTransferred, wantTransferred)
 	}
 	for _, id := range []string{root.ID, childRunning.ID} {
-		if got, _ := s.todoNow(id); got.DirectionID != "lead0002" || got.Supervision == nil || got.Supervision.Supervisor != "lead0002" || got.Supervision.SupervisorSource != "explicit" {
+		if got, _ := s.book().Now(id); got.DirectionID != "lead0002" || got.Supervision == nil || got.Supervision.Supervisor != "lead0002" || got.Supervision.SupervisorSource != "explicit" {
 			t.Fatalf("todo %s not transferred: dir=%q sup=%+v", id, got.DirectionID, got.Supervision)
 		}
 	}
-	if got, _ := s.todoNow(grandPersonal.ID); got.DirectionID != "lead0002" || got.Supervision != nil {
+	if got, _ := s.book().Now(grandPersonal.ID); got.DirectionID != "lead0002" || got.Supervision != nil {
 		t.Fatalf("personal grandchild unexpected: dir=%q sup=%+v", got.DirectionID, got.Supervision)
 	}
-	if got, _ := s.todoNow(childCompleted.ID); got.DirectionID != "lead0002" || got.DoneAt == nil || got.Supervision == nil || got.Supervision.Supervisor != "lead0001" {
+	if got, _ := s.book().Now(childCompleted.ID); got.DirectionID != "lead0002" || got.DoneAt == nil || got.Supervision == nil || got.Supervision.Supervisor != "lead0001" {
 		t.Fatalf("completed child unexpected: dir=%q done=%v sup=%+v", got.DirectionID, got.DoneAt, got.Supervision)
 	}
-	if gotChild, _ := s.todoNow(childRunning.ID); gotChild.Origin != "lead0001" || len(gotChild.Agents) != 1 || gotChild.Agents[0].SessionID != "leadw001" || gotChild.Agents[0].ReleasedAt != nil || f.sent() != sentBefore {
+	if gotChild, _ := s.book().Now(childRunning.ID); gotChild.Origin != "lead0001" || len(gotChild.Agents) != 1 || gotChild.Agents[0].SessionID != "leadw001" || gotChild.Agents[0].ReleasedAt != nil || f.sent() != sentBefore {
 		t.Fatalf("childRunning mutated or messaged: %+v sent=%d->%d", gotChild, sentBefore, f.sent())
 	}
 	clearResp := mustReorgOK(t, s, fmt.Sprintf(`{"ids":[%q],"direction_id":"","include_children":true,"transfer_supervision":true}`, root.ID), "clear direction_id subtree")
-	if len(clearResp.TransferredIDs) != 0 {
-		t.Fatalf("clearing direction_id transferred supervision: %v", clearResp.TransferredIDs)
-	}
+	failSupervisionIf(t, len(clearResp.TransferredIDs) != 0, "clearing direction_id transferred supervision: %v", clearResp.TransferredIDs)
 	for _, id := range []string{root.ID, childRunning.ID, grandPersonal.ID, childCompleted.ID} {
-		if got, _ := s.todoNow(id); got.DirectionID != "" {
+		if got, _ := s.book().Now(id); got.DirectionID != "" {
 			t.Fatalf("todo %s direction_id=%q, want empty", id, got.DirectionID)
 		}
 	}
@@ -216,15 +198,11 @@ func TestTodoReorganizePreservesAgentAndSupervisor(t *testing.T) {
 	ctx := context.Background()
 	parent := mustCreateReorgTodo(t, s, "Parent initiative", "", "", "", "", nil)
 	child := mustCreateReorgTodo(t, s, "Child task", "", "conv1", "plan_1", "", nil)
-	if err := s.linkTodoAgent(ctx, child.ID, "box", "sess_live", "Worker", "/tmp", "claude"); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.superviseTodo(ctx, child.ID, "conv1", []string{"verified"}, 0); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, s.linkTodoAgent(ctx, child.ID, "box", "sess_live", "Worker", "/tmp", "claude"))
+	requireSupervisionOK(t, s.superviseTodo(ctx, child.ID, "conv1", []string{"verified"}, 0))
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"dir_alpha"} })
 	mustReorgOK(t, s, fmt.Sprintf(`{"ids":[%q],"part_of":%q,"direction_id":"dir_alpha"}`, child.ID, parent.ID), "reorganize")
-	if got, ok := s.todoNow(child.ID); !ok || got.PartOf != parent.ID || got.DirectionID != "dir_alpha" || got.Origin != "conv1" ||
+	if got, ok := s.book().Now(child.ID); !ok || got.PartOf != parent.ID || got.DirectionID != "dir_alpha" || got.Origin != "conv1" ||
 		got.Supervision == nil || got.Supervision.Supervisor != "conv1" || len(got.Agents) != 1 || got.Agents[0].SessionID != "sess_live" || got.Agents[0].ReleasedAt != nil {
 		t.Fatalf("child state lost after reorganization: ok=%v %+v", ok, got)
 	}

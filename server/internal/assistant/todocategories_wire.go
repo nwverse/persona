@@ -8,6 +8,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/todo/categories"
 	"github.com/nwverse/persona/server/internal/assistant/todocategory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -52,7 +54,7 @@ func (h todoCategoriesHost) Models() *models.Component { return h.s.models() }
 
 // TodoNow is to-do id from the book as the categories read it; false when there is none.
 func (h todoCategoriesHost) TodoNow(id string) (categories.Todo, bool) {
-	t, ok := h.s.todoNow(id)
+	t, ok := h.s.book().Now(id)
 	if !ok {
 		return nil, false
 	}
@@ -62,10 +64,10 @@ func (h todoCategoriesHost) TodoNow(id string) (categories.Todo, bool) {
 // categorizedTodoRow is a copy of a to-do from the book, read for its category.
 type categorizedTodoRow struct {
 	s *Service
-	t Todo
+	t todobook.Todo
 }
 
-func (r categorizedTodoRow) Concern() bool { return r.t.isConcern() }
+func (r categorizedTodoRow) Concern() bool { return r.t.IsConcern() }
 
 func (r categorizedTodoRow) Signals(ctx context.Context) (todocategory.Signals, error) {
 	return r.s.todoCategorySignals(ctx, r.t)
@@ -93,7 +95,7 @@ func newTodoCategorySignals(title, project, source string, repositories []string
 	return todocategory.NewSignals(title, project, source, repositories, fromInbox)
 }
 
-func (s *Service) todoCategorySignals(ctx context.Context, t Todo) (todocategory.Signals, error) {
+func (s *Service) todoCategorySignals(ctx context.Context, t todobook.Todo) (todocategory.Signals, error) {
 	source := "manual"
 	fromInbox := false
 	var repositories []string
@@ -105,14 +107,14 @@ func (s *Service) todoCategorySignals(ctx context.Context, t Todo) (todocategory
 		item, ok := s.workbenchItem(t.InboxItem)
 		if !ok {
 			var err error
-			item, ok, err = s.storedInboxItem(ctx, t.InboxItem)
+			item, ok, err = s.inboxOrganizer().StoredItem(ctx, t.InboxItem)
 			if err != nil {
 				return newTodoCategorySignals(t.Title, t.Project, source, repositories, fromInbox), err
 			}
 		}
 		if ok && item.Source == "github" {
 			source = "github"
-			if inboxItemNumber(&item) != 0 {
+			if inboxlink.Number(&item) != 0 {
 				repo, _, _ := strings.Cut(item.Connector.Thread, "#")
 				identity, err := repository.ParseReference("https://github.com/" + strings.TrimSpace(repo))
 				if err == nil {
@@ -152,7 +154,7 @@ func (s *Service) decorateTodoCategories(ctx context.Context, rows []listedTodo)
 	return ok
 }
 
-func (s *Service) decorateTodoCategory(ctx context.Context, todo *Todo) bool {
+func (s *Service) decorateTodoCategory(ctx context.Context, todo *todobook.Todo) bool {
 	assignments, ok := s.todoCategories().Projection(ctx, []string{todo.ID})
 	todo.TodoCategoryAssignment = assignments[todo.ID]
 	return ok

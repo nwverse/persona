@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/codexq"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
@@ -24,7 +26,7 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 	}
 	store := s.store()
 	lang := s.commandInputLang(p.Interactions)
-	listed := codexq.BuildListed(machine, p, store, reservedCard,
+	listed := codexq.BuildListed(machine, p, store, approvaldurable.ReservedCard,
 		func(ix proto.Interaction) { s.logf("[%s] codex card %s: %v", machine, ix.ID, errReservedCard) },
 		func(ix proto.Interaction, input bool) proto.Interaction {
 			ix = screencard.CleanTitle(ix)
@@ -34,16 +36,16 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 			ix.DecisionClass, ix.ReadOnlyCommand = permissionClass(ix), readOnlyCommand(ix)
 			ix.Private = ix.Private || s.meetingHooks().JustMeNow(ix.MachineID, ix.SessionID)
 			ix = s.resolveInteractionSessionTitle(context.Background(), ix)
-			if intent, at, found := s.recordedApprovalMirrorIntent(context.Background(), ix); found {
-				ix.MirrorMain, ix.CreatedAt = intent, at
-			} else if _, ok := s.mainApprovalMirror(context.Background(), ix); ok {
+			if restored, found := mirrorsFor(s).RestoreListed(context.Background(), ix); found {
+				ix = restored
+			} else if _, ok := mirrorsFor(s).Main(context.Background(), ix); ok {
 				ix.MirrorMain = true
 			}
-			return s.bindInteractionTodo(context.Background(), ix)
+			return s.BindInteractionTodo(context.Background(), ix)
 		})
 	got := s.fleet.cards.SyncListed(cardbook.NodeList{
-		Machine: machine, Evidence: p.NativeEvidence, Facts: p.Facts, Cards: listed,
-		Record: codexq.RecordLoader(store, s.runCtx, historyTimeout),
+		Machine: machine, Evidence: p.NativeEvidence, Facts: p.Facts, Cards: listed, Record: codexq.RecordLoader(store, s.runCtx, historyTimeout),
+		ArchivedSessions: p.ArchivedSessions, ArchivedThrough: p.ArchivedThrough,
 		Intent: func(rec *db.InteractionRecord, ix proto.Interaction) (*db.CodexQuestionIntent, bool) {
 			intent, skip, err := codexq.RestoreListedIntent(s.runCtx(), store, rec, ix, askround.SameDurableOccurrence, historyTimeout)
 			if err != nil {
@@ -63,27 +65,24 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 	}
 	for _, card := range got.Screens {
 		ix := s.fleet.cards.Interaction(card)
-		s.recordEndBy(ix.ID, "cancelled", db.EndedByCleared, nil)
+		s.RecordEndBy(ix.ID, "cancelled", db.EndedByCleared, nil)
 		s.finished(card)
 	}
 	for _, card := range got.Gone {
 		ix := s.fleet.cards.Interaction(card)
-		if err := s.recordEndOccurrenceStrictBy(ix, "cancelled", got.GoneReason(ix.ID), nil); err != nil {
+		if err := s.RecordEndOccurrenceStrictBy(ix, "cancelled", got.GoneReason(ix.ID), nil); err != nil {
 			s.logf("record Codex occurrence outcome: %v", err)
 		}
 		s.finished(card)
 	}
-	codexq.PublishAdded(got.Added, got.Quiet, s.fleet.codexTurn.Take, s.pendingIx, s.record, func(ix proto.Interaction) { s.tellApps(ix) }, s.show, func(ix proto.Interaction) { go s.larkModule().AskBack(ix) }, s.announce)
+	codexq.PublishAdded(got.Added, got.Quiet, s.fleet.codexTurn.Take, s.pendingIx, s.Record, func(ix proto.Interaction) { s.tellApps(ix) }, s.ShowCard, func(ix proto.Interaction) { go s.channelInteractionBack(ix) }, s.Announce)
 }
 
 // endDepartedCodexQuestions ends machine's native Codex questions whose session is over (codexq.Departed), every machine's for "". One whose answer is at the node stays for that attempt's result, and is asked about again after it.
 func (s *Service) endDepartedCodexQuestions(machine string) {
 	release := s.fleet.codexTurn.Take() // no first save of a card is being written; the evidence is read after it
-	over := codexq.Weigh(machine, s.fleet.cards.Views(), s.agentArchives.snapshot.ArchivedAt, func(ix proto.Interaction) bool {
-		row, listed := s.logicalHistory().NodeSessionNoDB(ix.MachineID, ix.SessionID)
-		return listed && screencard.Ended(row)
-	})
-	ended := s.fleet.cards.EndDeparted(over, nativeCardStore{s})
+	over := codexq.Weigh(machine, s.fleet.cards.Views(), s.agentArchives.Published().ArchivedAtSession, s.logicalHistory().NodeSessionNoDB, screencard.Ended)
+	ended := s.fleet.cards.EndDeparted(machine, over, nativeCardStore{s})
 	release()
 	for _, card := range ended {
 		s.finished(card)
@@ -109,6 +108,6 @@ func (c codexCard) MarkEnded(ended time.Time) { c.s.fleet.cards.NoteEnded(c.p, e
 
 func (c codexCard) Reopen() {
 	if c.s.fleet.cards.Reopen(c.p) {
-		c.s.show(c.ix)
+		c.s.ShowCard(c.ix)
 	}
 }

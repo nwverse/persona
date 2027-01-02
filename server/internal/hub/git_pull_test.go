@@ -42,7 +42,7 @@ func TestGitPullRouteAndPermissions(t *testing.T) {
 	go func() { _ = nodePeer.Serve(ctx, nodeSide) }()
 	m := newMachine(h, MachineConfig{ID: "mac", Name: "Sample computer"})
 	m.peer = hubPeer
-	h.byID["mac"] = m
+	h.reg().PutMachine("mac", m)
 	handler := h.routes()
 	path := "/api/v1/machines/mac/git/pull"
 	code, result := call(t, handler, "POST", path, h.cfg.Token, `{"cwd":"/work/sample"}`)

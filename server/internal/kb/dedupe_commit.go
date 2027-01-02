@@ -5,6 +5,8 @@ import "encoding/json"
 // commitDedupe checks the model's result against the user's latest split while holding the same mutation lock as
 // Unmerge. The check, verdict and merge must stay together: a queued result cannot reverse a completed unmerge.
 func (e *Engine) commitDedupe(key string, verdict dedupeVerdict, keepSlug, dropSlug string) (bool, error) {
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 	if e.Store.ReadOnly() {

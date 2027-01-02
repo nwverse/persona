@@ -12,6 +12,10 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -188,7 +192,7 @@ func TestDispatchedScheduledRetrySurvivesRestartUntilWatchCompletes(t *testing.T
 	st := withDelayedWaitCAS(&memStore{})
 	first, n, w := newDelayedRetryFixture(t, st)
 	first.schedule().SetTurnPoll(10 * time.Millisecond)
-	first.runRetry = time.Hour
+	first.schedule().SchedState().RunRetry = time.Hour
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	t.Cleanup(cancel1)
 	first.running.Store(&ctx1)
@@ -215,7 +219,7 @@ func TestDispatchedScheduledRetrySurvivesRestartUntilWatchCompletes(t *testing.T
 		Status: proto.StatusDone, State: proto.StateIdle, LastText: errText, TurnError: errText, UpdatedAt: time.Now()})
 	second := newServiceOn(t, n, st)
 	second.schedule().SetTurnPoll(10 * time.Millisecond)
-	second.runRetry = time.Hour
+	second.schedule().SchedState().RunRetry = time.Hour
 	if !second.schedule().RestoreDelayedWaits(context.Background()) {
 		t.Fatal("replacement manager could not restore the retry watcher")
 	}
@@ -265,7 +269,7 @@ func TestRecordedScheduledRetryBeforeWatchSurvivesRestart(t *testing.T) {
 
 	second := newServiceOn(t, n, st)
 	second.schedule().SetTurnPoll(10 * time.Millisecond)
-	second.runRetry = time.Hour
+	second.schedule().SchedState().RunRetry = time.Hour
 	if !second.schedule().RestoreDelayedWaits(context.Background()) {
 		t.Fatal("replacement manager could not recover the recorded retry")
 	}
@@ -511,10 +515,8 @@ func TestReceiptRecheckNewGenerationSupersedesPending(t *testing.T) {
 	now := time.Now()
 	first, f, st, _ := newReceiptWaitFixture(t, now.Add(-2*time.Second))
 	id := onlyTodo(first).ID
-	first.todos.mu.Lock()
 	reopened := now
-	first.todos.todos[id].ReopenedAt = &reopened
-	first.todos.mu.Unlock()
+	bookEditRow(first, id, func(t *todobook.Todo) { t.ReopenedAt = &reopened })
 	newer := first.newReceiptRecheck(context.Background(), "box", "s1", now.Add(-time.Second))
 	selected, arm, err := first.schedule().PersistReceiptRecheck(context.Background(), newer)
 	if err != nil || !arm {
@@ -540,10 +542,8 @@ func TestReceiptRecheckNewGenerationReplacesLocalTimer(t *testing.T) {
 	first.running.Store(&ctx)
 	first.taskTurnEndedAfter(ctx, "box", "s1", oldAt)
 	id := onlyTodo(first).ID
-	first.todos.mu.Lock()
 	reopened := time.Now()
-	first.todos.todos[id].ReopenedAt = &reopened
-	first.todos.mu.Unlock()
+	bookEditRow(first, id, func(t *todobook.Todo) { t.ReopenedAt = &reopened })
 	first.taskTurnEndedAfter(ctx, "box", "s1", oldAt.Add(150*time.Millisecond))
 	waitFor(t, "the new generation's local recheck timer", func() bool {
 		return strings.Count(feedKinds(first, "conv1"), "receipt") == 1
@@ -714,7 +714,7 @@ func newReceiptWaitFixtureOn(t *testing.T, st Store, at time.Time) (*Service, *f
 	t.Helper()
 	first, f := newTaskServiceOn(t, st)
 	startedTask(t, first, f)
-	first.taskWorking(context.Background(), "box", "s1", startRow{})
+	first.taskWorking(context.Background(), "box", "s1", turns.StartRow{})
 	f.judge = `{"verdict":"done","reason":"Delivery verified"}`
 	f.setItems(proto.Item{ID: "answer-1", Kind: proto.KindText, Role: "assistant", Text: "Delivery verified", TS: time.Now()})
 	f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Agent: "codex", Status: proto.StatusDone,
@@ -898,31 +898,31 @@ func TestRestoredReceiptRecheckRejectsStaleBinding(t *testing.T) {
 	}{
 		{name: "closed", change: func(s *Service, id string) {
 			now := time.Now()
-			s.todos.todos[id].DoneAt = &now
+			bookEditRow(s, id, func(t *todobook.Todo) { t.DoneAt = &now })
 		}},
 		{name: "deleted", change: func(s *Service, id string) {
-			delete(s.todos.todos, id)
-			for ref, todoID := range s.todos.activeBySession {
+			bookDeleteRow(s, id)
+			for ref, todoID := range todoActiveForTest(s) {
 				if todoID == id {
-					delete(s.todos.activeBySession, ref)
+					bookDeleteActiveKeyForTest(s, ref)
 				}
 			}
 		}},
 		{name: "reopened", change: func(s *Service, id string) {
 			now := time.Now()
-			s.todos.todos[id].ReopenedAt = &now
+			bookEditRow(s, id, func(t *todobook.Todo) { t.ReopenedAt = &now })
 		}},
 		{name: "relinked", change: func(s *Service, id string) {
-			for i := range s.todos.todos[id].Agents {
-				s.todos.todos[id].Agents[i].LinkedAt = s.todos.todos[id].Agents[i].LinkedAt.Add(time.Minute)
-			}
+			bookEditFull(s, id, func(t *todobook.Todo) {
+				for i := range t.Agents {
+					t.Agents[i].LinkedAt = t.Agents[i].LinkedAt.Add(time.Minute)
+				}
+			})
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			first, f, st, w := newReceiptWaitFixture(t, time.Now().Add(-time.Second))
-			first.todos.mu.Lock()
 			tc.change(first, w.Receipt.TodoID)
-			first.todos.mu.Unlock()
 			second := newServiceOn(t, f, st)
 			copyReceiptFixtureTasks(first, second)
 			second.schedule().RestoreDelayedWaits(context.Background())

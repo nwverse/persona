@@ -20,11 +20,9 @@ type exitReadHost struct {
 	*fakeHost
 }
 
-func (h *exitReadHost) InboxConfigFresh(context.Context) (assistantwire.InboxConfig, error) {
+func (h *exitReadHost) InboxConfig(context.Context, bool) (assistantwire.InboxConfig, error) {
 	return assistantwire.InboxConfig{}, nil
 }
-
-func (h *exitReadHost) Knowledge() *knowledge.Component { return new(knowledge.Component) }
 
 func serveDreamRead(t *testing.T, base *platformtest.FakeBase, pattern, role string) (int, string) {
 	t.Helper()
@@ -100,7 +98,10 @@ func TestDisabledBackgroundRestartKeepsReadsPermissionsAndProvenanceRollback(t *
 			store:    store,
 			binding:  NewBinding("server", "main", false, nil).WithManagerID("manager"),
 		}}
-		c := New(h)
+		c := New(h, WithCollaborators(
+			func() *knowledge.Component { return new(knowledge.Component) },
+			nil, nil, nil, nil, nil, nil,
+		))
 		c.Routes()
 		return c
 	}

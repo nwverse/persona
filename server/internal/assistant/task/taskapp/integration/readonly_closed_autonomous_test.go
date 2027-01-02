@@ -11,6 +11,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -461,7 +463,7 @@ func TestReadonlyClosedAutonomousCaller(t *testing.T) {
 			t.Fatal(err)
 		}
 		event := assistantwire.ExternalInboxEvent{Key: "example-event", EventID: "example-event", InboxID: "example-item", Ref: ref, Path: []assistantwire.ExternalRef{ref}, Summary: "Parser alert", WatchOnly: true}
-		item, err := json.Marshal(assistant.InboxItem{ID: string(event.InboxID), Source: string(ref.Provider), ExternalPath: event.Path})
+		item, err := json.Marshal(record.InboxItem{ID: string(event.InboxID), Source: string(ref.Provider), ExternalPath: event.Path})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -488,10 +490,10 @@ func TestReadonlyClosedAutonomousCaller(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "trusted_schedule":
-				f.setting("assistant.origins", map[string]any{"conv1": map[string]string{"origin": assistant.OriginTask, "machine_id": "server", "by": "start", "ref": "routine"}})
+				f.setting("assistant.origins", map[string]any{"conv1": map[string]string{"origin": conversationhistory.OriginTask, "machine_id": "server", "by": "start", "ref": "routine"}})
 				f.setting(schedule.TasksKey, []schedule.Task{{ID: "routine", Title: "Daily report", Enabled: true, Repeat: schedule.RepeatDaily, CreatedBy: "assistant", RunMachineID: "server", RunSessionID: "conv1"}})
 			case "owner_conversation":
-				f.setting("assistant.origins", map[string]any{"conv1": map[string]string{"origin": assistant.OriginUser, "machine_id": "server", "by": "start"}})
+				f.setting("assistant.origins", map[string]any{"conv1": map[string]string{"origin": conversationhistory.OriginUser, "machine_id": "server", "by": "start"}})
 			}
 			f.restore("", "", nil)
 			if role == "supervised_task" {

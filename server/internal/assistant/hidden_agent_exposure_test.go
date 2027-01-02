@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -180,7 +181,7 @@ func TestHiddenDirectoryColdSupervision(t *testing.T) {
 	}
 	// Finish first-load publication before the synthetic database closes.
 	published := make(chan struct{})
-	ft.s.inOrder(func() { close(published) })
+	ft.s.logicalHistory().InOrder(func() { close(published) })
 	select {
 	case <-published:
 	case <-time.After(5 * time.Second):
@@ -239,9 +240,7 @@ func TestHiddenDirectoryKeepsStandingApproval(t *testing.T) {
 			agents[0].Cwd = "/code/app"
 			e.sessions("mac", agents...)
 			e.f.setSessions("mac", agents...)
-			e.s.todos.mu.Lock()
-			e.s.todos.todos[e.todo.ID].Supervision = nil // the task is open, but no one supervises it
-			e.s.todos.mu.Unlock()
+			bookEditFull(e.s, e.todo.ID, func(t *todobook.Todo) { t.Supervision = nil }) // the task is open, but no one supervises it
 			hideExposureDirectory(e.s, "mac", "/code/app")
 			if !e.s.directoryHiddenSession("mac", agents[0].SessionID) {
 				t.Fatal("setup: the session is not directory-hidden")
@@ -251,8 +250,8 @@ func TestHiddenDirectoryKeepsStandingApproval(t *testing.T) {
 			ix.Questions[0].Options = []proto.QuestionOption{{Label: "Continue"}, {Label: "Not now"}}
 			ix.ToolInput, _ = json.Marshal(map[string]any{"questions": ix.Questions})
 			p := pendCard(e.s, cardbooktest.Card{Ix: ix})
-			e.s.record(ix)
-			e.s.announce(ix)
+			e.s.Record(ix)
+			e.s.Announce(ix)
 			record, err := database.InteractionRecord(t.Context(), ix.ID)
 			if err != nil {
 				t.Fatal(err)

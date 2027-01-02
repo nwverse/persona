@@ -52,6 +52,9 @@ func mergeStrongerQuoteHint(prev, next entry.SessionQuoteHint) entry.SessionQuot
 	if pr, nr := entry.SessionClassStrength(prev.SessionClass), entry.SessionClassStrength(next.SessionClass); nr > pr || (nr == pr && out.StickyBy == "" && next.StickyBy != "") {
 		out.SessionClass, out.StickyBy = next.SessionClass, next.StickyBy
 	}
+	if cls, reason, ok := entry.ExplicitAutomatedSessionOverride(prev, next); ok {
+		out.SessionClass, out.StickyBy = cls, reason
+	}
 	return out
 }
 

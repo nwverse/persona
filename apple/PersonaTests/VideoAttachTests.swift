@@ -3,6 +3,7 @@ import CoreMedia
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Videos sent as files (VideoAttach.swift, docs/protocol/protocol.md「Sending videos」).
 struct VideoAttachTests {

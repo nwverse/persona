@@ -25,9 +25,9 @@ type route struct {
 }
 
 // Device is one device in GET /api/v1/devices/push.
-type Device = device
+type DeviceView = deviceView
 
-type device struct {
+type deviceView struct {
 	DeviceID  string    `json:"device_id"`
 	Name      string    `json:"name"`
 	Kind      string    `json:"kind"`
@@ -42,16 +42,16 @@ type deviceDeps struct {
 	// Direct reports whether the hub has its own APNs key.
 	Direct func() bool
 	// Devices lists every registered device that may be shown, newest first.
-	Devices func() []Device
+	Devices func() []DeviceView
 	// Web lists every subscribed browser, renewed last first.
 	Web func() []Listed
 }
 
 type devicesResponse struct {
 	// Field order matches the former map body's JSON key order: devices, direct, web.
-	Devices []Device `json:"devices"`
-	Direct  bool     `json:"direct"`
-	Web     []Listed `json:"web"`
+	Devices []DeviceView `json:"devices"`
+	Direct  bool         `json:"direct"`
+	Web     []Listed     `json:"web"`
 }
 
 // RegisterRoutes mounts GET /api/v1/devices/push.

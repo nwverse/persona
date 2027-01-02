@@ -1,14 +1,15 @@
 // @vitest-environment jsdom
-// Judgment-first key result board (#42208, PR 甲): full objective, status judgments with gap/next,
-// and expansion with acceptance/reason/evidence/verification. Cycles without key_results keep the
-// legacy metric-first rendering.
+// Lightweight key result layout: title/scale/status collapsed; expansion reveals exactly criteria, progress
+// notes (paginated) and live linked tasks. Old reason/gap/next/evidence/verification/metric bindings are gone.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../../../i18n";
 import enTaskWorkspace from "../locales/en/task-workspace.json";
+import type { TaskSummary } from "../../../features/tasks";
+import { setCachedTaskDetail, setCachedTaskList } from "../../../features/tasks";
+import type { DirectionOkrSnapshot } from "../api";
 import { DirectionOkrSection } from "./DirectionOkrSection";
-import type { OkrBoard, OkrGuidanceStatus, OkrKeyResult } from "../api";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -29,160 +30,65 @@ const flush = async () => {
   }
 };
 
-const NOW_ISO = "2026-12-28T10:00:00.000Z";
+const T0 = "2026-12-20T09:00:00Z";
+const T1 = "2026-12-28T10:00:00Z";
+const T2 = "2026-12-21T09:00:00Z";
 
-const KEY_RESULTS: OkrKeyResult[] = [
-  {
-    id: "kr-1",
-    title: "Core keeps only conversation, tasks, approval and history",
-    status: "partial",
-    acceptance: "Turn off every optional feature on an isolated hub and finish a conversation, dispatch and approval.",
-    reason: "All five switches passed on the isolated hub; real-model and phone checks remain pending.",
-    gap: "Real runtimes and phone cards were not exercised.",
-    next: "Move the remaining hub rules out and re-verify after the stable release.",
-    evidence: [
-      { title: "Isolated run log", url: "https://example.com/okr/run" },
-      { title: "Task page", url: "/todos/todo_example" },
-    ],
-    verified_commit: "0123456789ab",
-    verified_at: NOW_ISO,
-    metric_ids: ["m_speed"],
-  },
-  {
-    id: "kr-2",
-    title: "Each capability has one implementation and upgrades switch automatically",
-    status: "not_met",
-    acceptance: "Upgrade from the previous stable release without manual installs.",
-    reason: "Automatic switch happened only in test and development builds.",
-    gap: "No stable user has switched yet and old built-ins remain.",
-    next: "Finish the recording package fix, then wait for the next stable release.",
-  },
-  {
-    id: "kr-3",
-    title: "A broken plugin rolls back within a minute",
-    status: "met",
-    acceptance: "Install a deliberately broken version and confirm the previous version serves traffic.",
-    reason: "Start-up and health-check failures roll back on the isolated hub.",
-  },
-  {
-    id: "kr-4",
-    title: "Core does not name a specific plugin",
-    status: "paused",
-    acceptance: "Add a plugin without touching server/internal and remove one built-in plugin.",
-    reason: "A new plugin loaded without core changes; dedicated recording code remains.",
-    gap: "Ten recording-only files remain in the host root.",
-  },
-  {
-    id: "kr-5",
-    title: "The plugin version is no worse than the built-in one",
-    status: "met",
-    acceptance: "Walk transcription, restart and speaker separation with real audio.",
-    reason: "The recording path passed on real audio.",
-  },
-];
-
-function boardWithKeyResults(): OkrBoard {
-  return {
+const SNAPSHOT: DirectionOkrSnapshot = {
+  direction_id: "dir_okr",
+  okr: {
     direction_id: "dir_okr",
-    tenure_id: "tenure_1",
-    controls: {
-      ui_visible: true,
-      target_accepted: true,
-      collection_authorized: true,
-      alerts_subscribed: true,
-    },
-    controls_revision: 1,
-    cycle: {
-      cycle: {
-        id: "cycle_kr",
-        direction_id: "dir_okr",
-        tenure_id: "tenure_1",
-        title: "Plugin decoupling objective",
-        objective:
-          "The core keeps only conversation, tasks, approval and history; every other capability can be installed, upgraded and disabled independently without breaking the core.",
-        phase: "tracking",
-        period_start: "2026-12-20T00:00:00Z",
-        period_end: "2027-01-05T00:00:00Z",
-        status: "active",
-        revision: 2,
-      },
-      key_results: KEY_RESULTS,
-      metrics: [
-        {
-          id: "m_speed",
-          direction_id: "dir_okr",
-          title: "Dispatch latency",
-          unit: "ms",
-          direction: "lower_is_better",
-          baseline: 120,
-          target: 80,
-          definition_version: "v1",
-        },
-        {
-          id: "m_other",
-          direction_id: "dir_okr",
-          title: "Other number",
-          unit: "count",
-          direction: "higher_is_better",
-          definition_version: "v1",
-        },
-      ],
-      revision: 2,
-      updated_at: NOW_ISO,
-    },
-    metrics: [
+    revision: 2,
+    enabled: true,
+    objective: "Core keeps only conversation, tasks, approval and history.",
+    guardrails: ["No new hard dependencies.", "Keep data local-first."],
+    out_of_scope: ["Cross-direction dashboards"],
+    key_results: [
       {
-        metric: {
-          id: "m_speed",
-          direction_id: "dir_okr",
-          title: "Dispatch latency",
-          unit: "ms",
-          direction: "lower_is_better",
-          baseline: 120,
-          target: 80,
-          definition_version: "v1",
-        },
-        series: [],
+        id: "kr-1",
+        title: "Each capability installs independently",
+        scale: "0–100%",
+        status: "partial",
+        criteria: ["Turn off every optional feature on an isolated hub.", "Finish one dispatch and approval."],
+        linked_task_ids: ["task-known-1", "task-gone-2"],
       },
       {
-        metric: {
-          id: "m_other",
-          direction_id: "dir_okr",
-          title: "Other number",
-          unit: "count",
-          direction: "higher_is_better",
-          definition_version: "v1",
-        },
-        series: [],
+        id: "kr-2",
+        title: "Upgrades need no manual installs",
+        status: "met",
+        criteria: ["Upgrade from the previous stable release."],
+        linked_task_ids: [],
       },
     ],
-  };
-}
-
-function guidanceFor(board: OkrBoard): OkrGuidanceStatus {
-  return {
-    direction_id: board.direction_id,
-    tenure_id: board.tenure_id,
-    state: "tracking",
-    revision: 1,
-    muted: false,
-    can_propose: true,
-    can_decide: false,
-    readiness: {
-      ready: true,
-      delivery_evidence: true,
-      baseline_evidence: true,
-      missing: [],
-      checked_at: NOW_ISO,
+    updated_at: T1,
+  },
+  notes: {
+    "kr-1": {
+      items: [
+        { id: "n3", direction_id: "dir_okr", kr_id: "kr-1", text: "Third note (newest).", at: T1 },
+        { id: "n2", direction_id: "dir_okr", kr_id: "kr-1", text: "Second note.", at: T2 },
+        { id: "n1", direction_id: "dir_okr", kr_id: "kr-1", text: "First note (oldest).", at: T0 },
+      ],
+      next_cursor: "cur-notes-1",
     },
-    review: { cycle_id: board.cycle?.cycle.id, ready: false, achieved: false, metrics: [], checked_at: NOW_ISO },
-    summary: { ...board, generated_at: NOW_ISO },
-  };
-}
+  },
+  metrics: null,
+  points: {},
+  legacy_changed: false,
+};
+
+const knownTask = {
+  id: "task-known-1",
+  manager: "assistant",
+  title: "Migrate the recording package",
+  phase: "working",
+  updated_at: T1,
+} as TaskSummary;
 
 describe("DirectionOkrSection key-result layout", () => {
   let host: HTMLDivElement;
   let root: Root;
+  let onSelectTask: (id: string, manager?: string) => void;
 
   beforeAll(async () => {
     await initI18n("en", {
@@ -199,6 +105,7 @@ describe("DirectionOkrSection key-result layout", () => {
     host = document.createElement("div");
     document.body.appendChild(host);
     root = createRoot(host);
+    onSelectTask = vi.fn();
   });
 
   afterEach(async () => {
@@ -209,133 +116,317 @@ describe("DirectionOkrSection key-result layout", () => {
     vi.restoreAllMocks();
   });
 
-  function mockBoard(board: OkrBoard) {
+  function mockFetch(handler?: (url: string) => Promise<Response>) {
     vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
       const url = String(input);
-      if (url.includes("/guidance")) return json(guidanceFor(board));
-      if (url.includes("/okr/directions/")) return json(board);
+      if (handler) return handler(url);
+      if (url.includes("/directions/dir_okr/okr")) return json(SNAPSHOT);
       return json({}, 404);
     });
   }
 
-  async function render(board: OkrBoard) {
-    mockBoard(board);
+  async function render(taskById = new Map([["task-known-1", knownTask]])) {
+    mockFetch();
     await act(async () => {
       root.render(
         <DirectionOkrSection
-          directionId={board.direction_id}
+          directionId="dir_okr"
           manager="assistant"
           owner="owner-1"
           canWrite
           refreshTick={0}
+          taskById={taskById}
+          onSelectTask={onSelectTask}
         />,
       );
     });
     await flush();
   }
 
-  it("shows the full objective, every judgment label, gap and next action without expansion", async () => {
-    await render(boardWithKeyResults());
+  it("shows objective, guardrails and collapsed KR rows with scale and status only", async () => {
+    await render();
 
-    const title = host.querySelector('[data-testid="tw-okr-cycle-title"]');
-    expect(title?.textContent).toBe("Plugin decoupling objective");
-    const objective = host.querySelector('[data-testid="tw-okr-cycle-objective"]');
-    expect(objective?.textContent).toContain("installed, upgraded and disabled independently");
-    // New layout wraps instead of truncating the objective.
-    expect(objective?.className).not.toContain("truncate");
-    expect(title?.className).not.toContain("truncate");
-
-    for (const [id, label] of [
-      ["kr-1", "Partial"],
-      ["kr-2", "Not met"],
-      ["kr-3", "Met"],
-      ["kr-4", "Paused"],
-      ["kr-5", "Met"],
-    ] as const) {
-      const row = host.querySelector(`[data-testid="tw-okr-kr-${id}"]`);
-      expect(row, `row ${id}`).toBeTruthy();
-      expect(row?.textContent).toContain(label);
-      // Status is encoded both as text and data-status, not color alone.
-      expect(row?.getAttribute("data-status")).toBeTruthy();
-    }
-
-    expect(host.querySelector('[data-testid="tw-okr-kr-gap-kr-1"]')?.textContent).toContain(
-      "Real runtimes and phone cards were not exercised.",
+    expect(host.querySelector('[data-testid="tw-okr-objective"]')?.textContent).toContain(
+      "Core keeps only conversation",
     );
-    expect(host.querySelector('[data-testid="tw-okr-kr-next-kr-1"]')?.textContent).toContain(
-      "Move the remaining hub rules out",
+    expect(host.querySelector('[data-testid="tw-okr-guardrails"]')?.textContent).toContain(
+      "No new hard dependencies.",
+    );
+    expect(host.querySelector('[data-testid="tw-okr-out-of-scope"]')?.textContent).toContain(
+      "Cross-direction dashboards",
     );
 
-    // The judgment layout has no target-completion percentage or progress bar.
+    const row1 = host.querySelector('[data-testid="tw-okr-kr-kr-1"]');
+    expect(row1).toBeTruthy();
+    expect(row1?.getAttribute("data-status")).toBe("partial");
+    expect(row1?.textContent).toContain("Partial");
+    expect(row1?.textContent).toContain("0–100%");
+    expect(row1?.textContent).toContain("Each capability installs independently");
+
+    // Old fields are gone from both collapsed and expanded views.
+    expect(host.textContent).not.toContain("Judgment basis");
+    expect(host.textContent).not.toContain("Biggest gap");
+    expect(host.textContent).not.toContain("Evidence");
+    expect(host.textContent).not.toContain("Not verified yet");
     expect(host.querySelector('[data-testid="tw-okr-ratios"]')).toBeNull();
     expect(host.querySelector('[role="progressbar"]')).toBeNull();
   });
 
-  it("expands acceptance, reason, evidence links and verification for one key result", async () => {
-    await render(boardWithKeyResults());
+  it("expands exactly three zones: criteria, progress notes and linked tasks", async () => {
+    await render();
 
-    const detail = host.querySelector('[data-testid="tw-okr-kr-detail-kr-1"]');
-    expect(detail).toBeNull();
+    expect(host.querySelector('[data-testid="tw-okr-kr-detail-kr-1"]')).toBeNull();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="tw-okr-kr-toggle-kr-1"]')!.click();
+    });
+    await flush();
+
+    const detail = host.querySelector('[data-testid="tw-okr-kr-detail-kr-1"]')!;
+    expect(detail).toBeTruthy();
+
+    const criteria = detail.querySelector('[data-testid="tw-okr-kr-criteria-kr-1"]')!;
+    expect(criteria.textContent).toContain("Turn off every optional feature");
+
+    const notes = detail.querySelector('[data-testid="tw-okr-kr-notes-kr-1"]')!;
+    const noteTexts = [...notes.querySelectorAll('[data-testid^="tw-okr-kr-note-"]')].map((el) => el.textContent);
+    expect(noteTexts).toEqual([
+      expect.stringContaining("Third note"),
+      expect.stringContaining("Second note"),
+      expect.stringContaining("First note"),
+    ]);
+
+    const tasks = detail.querySelector('[data-testid="tw-okr-kr-tasks-kr-1"]')!;
+    // Known task: live title, clickable and routed with its manager.
+    const link = tasks.querySelector('[data-testid="tw-okr-task-link-task-known-1"]') as HTMLButtonElement;
+    expect(link).toBeTruthy();
+    expect(link.textContent).toContain("Migrate the recording package");
+    await act(async () => {
+      link.click();
+    });
+    expect(onSelectTask).toHaveBeenCalledWith("task-known-1", "assistant");
+
+    // Unknown/deleted/unauthorized task: short-id placeholder only, no title and no click target.
+    const placeholder = tasks.querySelector(
+      '[data-testid="tw-okr-task-placeholder-task-gone-2"]',
+    ) as HTMLElement;
+    expect(placeholder).toBeTruthy();
+    expect(placeholder.textContent).toMatch(/^Task .{1,8}$/);
+    expect(placeholder.textContent).not.toContain("secret title");
+    expect(tasks.querySelector('[data-testid="tw-okr-task-link-task-gone-2"]')).toBeNull();
+    expect(tasks.querySelector("button")).toBe(link);
+  });
+
+  it("paginates progress notes with the embedded next_cursor, appends and de-duplicates by id", async () => {
+    const requested: string[] = [];
+    mockFetch((url) => {
+      requested.push(url);
+      if (url.includes("/directions/dir_okr/okr?")) {
+        const search = new URL(url, "http://hub.local").searchParams;
+        expect(search.get("kr_id")).toBe("kr-1");
+        // The first continuation call reuses the cursor embedded in the aggregate page.
+        expect(search.get("cursor")).toBe("cur-notes-1");
+        return json({
+          items: [
+            { id: "n3", kr_id: "kr-1", text: "Third note (newest).", at: T1 },
+            { id: "n0", kr_id: "kr-1", text: "Even older note.", at: "2026-12-19T00:00:00Z" },
+          ],
+        });
+      }
+      if (url.includes("/directions/dir_okr/okr")) return json(SNAPSHOT);
+      return json({}, 404);
+    });
+
+    await act(async () => {
+      root.render(
+        <DirectionOkrSection directionId="dir_okr" owner="owner-1" canWrite refreshTick={0} />,
+      );
+    });
+    await flush();
 
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-testid="tw-okr-kr-toggle-kr-1"]')!.click();
     });
     await flush();
 
-    const expanded = host.querySelector('[data-testid="tw-okr-kr-detail-kr-1"]');
-    expect(expanded).toBeTruthy();
-    expect(expanded?.textContent).toContain("Turn off every optional feature");
-    expect(expanded?.textContent).toContain("All five switches passed");
-    expect(expanded?.textContent).toContain("0123456789ab");
-    const links = expanded?.querySelectorAll("a[href]") ?? [];
-    const hrefs = [...links].map((a) => a.getAttribute("href"));
-    expect(hrefs).toContain("https://example.com/okr/run");
-    expect(hrefs).toContain("/todos/todo_example");
+    const loadMore = () =>
+      host.querySelector<HTMLButtonElement>('[data-testid="tw-okr-kr-notes-loadmore-kr-1"]')!;
+    expect(loadMore()).toBeTruthy();
 
-    // Linked supporting number renders in corroborating mode without completion % or bar.
-    expect(host.querySelector('[data-testid="tw-okr-ratios"]')).toBeNull();
-    expect(host.querySelector('[role="progressbar"]')).toBeNull();
-    expect(host.querySelector('[data-testid="tw-okr-current-value"]')).toBeTruthy();
+    await act(async () => {
+      loadMore().click();
+    });
+    await flush();
 
-    // Unverified result states so explicitly.
+    const notes = host.querySelectorAll('[data-testid^="tw-okr-kr-note-"]');
+    // n3 is duplicated by the page and de-duplicated; n0 is appended once.
+    expect(notes.length).toBe(4);
+    expect(
+      requested.some((url) => url.includes("kr_id=kr-1") && url.includes("cursor=cur-notes-1")),
+    ).toBe(true);
+    // No next_cursor on the page response: the button disappears.
+    expect(host.querySelector('[data-testid="tw-okr-kr-notes-loadmore-kr-1"]')).toBeNull();
+  });
+
+  it("never leaks cached/list titles when the task left taskById or the live detail is rejected", async () => {
+    const cachedTask = {
+      id: "task-known-1",
+      manager: "assistant",
+      title: "CACHED SECRET TITLE",
+      phase: "working",
+      updated_at: T1,
+    } as TaskSummary;
+    // The task exists in historical detail and list caches, but the current scope map omits it.
+    setCachedTaskDetail("assistant", "task-known-1", {
+      task: cachedTask,
+    } as never);
+    setCachedTaskList("assistant", { tasks: [cachedTask] } as never);
+
+    mockFetch();
+
+    await act(async () => {
+      root.render(
+        <DirectionOkrSection
+          directionId="dir_okr"
+          manager="assistant"
+          owner="owner-1"
+          canWrite
+          refreshTick={0}
+          taskById={new Map()}
+          onSelectTask={onSelectTask}
+        />,
+      );
+    });
+    await flush();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="tw-okr-kr-toggle-kr-1"]')!.click();
+    });
+    await flush();
+
+    const tasks = host.querySelector('[data-testid="tw-okr-kr-tasks-kr-1"]')!;
+    const placeholder = tasks.querySelector(
+      '[data-testid="tw-okr-task-placeholder-task-known-1"]',
+    ) as HTMLElement;
+    expect(placeholder).toBeTruthy();
+    expect(placeholder.textContent).toMatch(/^Task .{1,8}$/);
+    expect(tasks.textContent).not.toContain("CACHED SECRET TITLE");
+    expect(tasks.querySelector('[data-testid="tw-okr-task-link-task-known-1"]')).toBeNull();
+    expect(onSelectTask).not.toHaveBeenCalled();
+  });
+
+  describe("live detail access is re-checked for the same direction", () => {
+    const LIVE_ID = "task-gone-2";
+    const row = (testId: string) => host.querySelector(`[data-testid="tw-okr-task-${testId}-${LIVE_ID}"]`);
+    // Each entry answers one detail read of LIVE_ID, in order.
+    let detailReads: ((response: Response) => void)[];
+    const liveDetail = (title: string) =>
+      json({ task: { id: LIVE_ID, manager: "assistant", title, phase: "working", updated_at: T1 } });
+
+    async function show(refreshTick: number, taskById = new Map([["task-known-1", knownTask]])) {
+      await act(async () => {
+        root.render(
+          <DirectionOkrSection
+            directionId="dir_okr"
+            manager="assistant"
+            owner="owner-1"
+            canWrite
+            refreshTick={refreshTick}
+            taskById={taskById}
+            onSelectTask={onSelectTask}
+          />,
+        );
+      });
+      await flush();
+    }
+
+    async function answer(index: number, response: Promise<Response>) {
+      detailReads[index](await response);
+      await flush();
+    }
+
+    function expectPlaceholder() {
+      expect(row("link")).toBeNull();
+      expect(row("placeholder")?.textContent).toMatch(/^Task .{1,8}$/);
+      expect(row("placeholder")?.closest("button")).toBeNull();
+      expect(host.textContent).not.toContain("LIVE TITLE");
+    }
+
+    beforeEach(async () => {
+      detailReads = [];
+      mockFetch((url) => {
+        if (url.includes("/directions/dir_okr/okr")) return json(SNAPSHOT);
+        if (url.includes(`/tasks/${LIVE_ID}`)) {
+          return new Promise<Response>((resolve) => detailReads.push(resolve));
+        }
+        return json({}, 404);
+      });
+      await show(0);
+      await act(async () => {
+        host.querySelector<HTMLButtonElement>('[data-testid="tw-okr-kr-toggle-kr-1"]')!.click();
+      });
+      await flush();
+      expect(detailReads).toHaveLength(1);
+    });
+
+    it("drops the old title on refresh and stays a placeholder once the task is gone", async () => {
+      await answer(0, liveDetail("LIVE TITLE"));
+      expect(row("link")?.textContent).toContain("LIVE TITLE");
+
+      await show(1);
+      // The new read is still pending: the earlier authorization no longer counts.
+      expect(detailReads).toHaveLength(2);
+      expectPlaceholder();
+
+      await answer(1, json({ error: "not found" }, 404));
+      expectPlaceholder();
+    });
+
+    it("shows the title again only after the refreshed read succeeds", async () => {
+      await answer(0, liveDetail("LIVE TITLE"));
+      await show(1);
+      expectPlaceholder();
+      await answer(1, liveDetail("Renamed task"));
+      expect(row("link")?.textContent).toContain("Renamed task");
+    });
+
+    it("ignores a read that started before the refresh", async () => {
+      await show(1);
+      expect(detailReads).toHaveLength(2);
+      await answer(0, liveDetail("LIVE TITLE"));
+      expectPlaceholder();
+      await answer(1, json({ error: "forbidden" }, 403));
+      expectPlaceholder();
+    });
+
+    it("re-checks when the visible task set changes, but not when only the map is rebuilt", async () => {
+      await answer(0, liveDetail("LIVE TITLE"));
+      await show(0, new Map([["task-known-1", { ...knownTask }]]));
+      expect(detailReads).toHaveLength(1);
+      expect(row("link")?.textContent).toContain("LIVE TITLE");
+
+      await show(0, new Map());
+      expect(detailReads).toHaveLength(2);
+      expectPlaceholder();
+    });
+
+    it("re-checks after the section's own refresh button", async () => {
+      await answer(0, liveDetail("LIVE TITLE"));
+      await act(async () => {
+        host.querySelector<HTMLButtonElement>('[data-testid="tw-okr-refresh"]')!.click();
+      });
+      await flush();
+      expect(detailReads).toHaveLength(2);
+      expectPlaceholder();
+    });
+  });
+
+  it("renders an empty linked-task zone without fetching when no task ids exist", async () => {
+    await render();
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-testid="tw-okr-kr-toggle-kr-2"]')!.click();
     });
     await flush();
-    expect(host.querySelector('[data-testid="tw-okr-kr-detail-kr-2"]')?.textContent).toContain(
-      "Not verified yet",
+    expect(host.querySelector('[data-testid="tw-okr-kr-tasks-empty"]')?.textContent).toContain(
+      "No linked tasks.",
     );
-  });
-
-  it("keeps unlinked metrics under a collapsed Other numbers section", async () => {
-    await render(boardWithKeyResults());
-
-    const toggle = host.querySelector('[data-testid="tw-okr-other-numbers-toggle"]');
-    expect(toggle).toBeTruthy();
-    expect(host.textContent).toContain("Other numbers");
-    // Collapsed by default: the unlinked metric card is not mounted.
-    expect(host.querySelector('[data-testid="tw-okr-current-value"]')).toBeNull();
-
-    await act(async () => {
-      (toggle as HTMLButtonElement).click();
-    });
-    await flush();
-
-    // Both linked (kr-1) and other metric cards mount once their sections open; no completion bar.
-    expect(host.querySelectorAll('[data-testid="tw-okr-current-value"]').length).toBeGreaterThan(0);
-    expect(host.querySelector('[data-testid="tw-okr-ratios"]')).toBeNull();
-    expect(host.querySelector('[role="progressbar"]')).toBeNull();
-  });
-
-  it("keeps the metric-first board readable without target progress or attribution", async () => {
-    const board = boardWithKeyResults();
-    board.cycle!.key_results = undefined;
-    await render(board);
-
-    expect(host.querySelector('[data-testid="tw-okr-kr-list"]')).toBeNull();
-    expect(host.querySelector('[data-testid="tw-okr-current-value"]')).toBeTruthy();
-    expect(host.querySelector('[data-testid="tw-okr-ratios"]')).toBeNull();
-    expect(host.querySelector('[role="progressbar"]')).toBeNull();
-    expect(host.querySelector('[data-testid="tw-okr-attribution"]')).toBeNull();
   });
 });

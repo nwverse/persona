@@ -19,7 +19,7 @@ func TestTierCandidateStartDefaultsSource(t *testing.T) {
 		"none": {Launcher: "gone", Candidates: []models.TierCandidate{{Launcher: "gone", Model: "g0"}, {Launcher: "away", Model: "g1"}}},
 	})
 	ctx := context.Background()
-	got, err := s.candidateSource().candidates(ctx, "server", []string{"dev", "none"})
+	got, err := s.candidateSource().StartCandidates(ctx, "server", []string{"dev", "none"})
 	if err != nil || !got["dev"].Available || got["dev"].Launcher != "fast" || got["none"].Available || got["none"].Launcher != "gone" {
 		t.Fatalf("start-defaults candidates: %+v %v", got, err)
 	}

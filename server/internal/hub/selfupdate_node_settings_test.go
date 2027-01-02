@@ -99,9 +99,9 @@ func TestNodePolicySettingsFailuresStayDisabled(t *testing.T) {
 	if u.nodesEnabled() || u.h.devicesConfig().AutoUpdateNodes {
 		t.Fatal("failed save enabled deployment")
 	}
-	u.h.devices.mu.Lock()
-	due := u.h.devices.due || u.h.devices.nodeUpdateDue
-	u.h.devices.mu.Unlock()
+
+	due := u.h.reg().ConfigDue() || u.h.reg().NodeUpdateDueFlag()
+
 	if due {
 		t.Fatal("failed save scheduled a config broadcast or node update")
 	}
@@ -117,8 +117,8 @@ func TestNodePolicySettingsFailuresStayDisabled(t *testing.T) {
 // any node deployment. Two managers retain their own machine lists.
 func TestNodePolicyBroadcastAndExplicitPackageRecheck(t *testing.T) {
 	h := newTestHub(t)
-	h.devices.assignRead = true
-	h.devices.assign = map[string]string{"two": "m-two"}
+
+	h.restoreOwner("two", "m-two")
 	h.cfg.Machines = []MachineConfig{{ID: "one"}, {ID: "two"}}
 	var managers []nodePolicyManagerFixture
 	for _, id := range []string{devicesOwner, "m-two"} {
@@ -208,7 +208,7 @@ func TestNodePolicyBroadcastAndExplicitPackageRecheck(t *testing.T) {
 	}
 }
 
-func TestNodePolicyPersistedEnableKeepsBusyProtection(t *testing.T) {
+func TestNodePolicyPersistedEnableDoesNotHoldHubSwitch(t *testing.T) {
 	p := newPublisher(t, "v2-202611021700", 202611021700)
 	h, m, _, _ := updatingHub(t, p, "release")
 	h.slot = &hubedge.Slot{}
@@ -219,8 +219,8 @@ func TestNodePolicyPersistedEnableKeepsBusyProtection(t *testing.T) {
 	if w := nodePolicyRequest(t, h.upd, http.MethodPut, `{"auto_update_nodes":true}`); w.Code != http.StatusOK {
 		t.Fatalf("enable: %d %s", w.Code, w.Body)
 	}
-	if h.cfg.AutoUpdateNodes || len(h.updateBusy()) != 1 {
-		t.Fatal("persisted enable failed to protect the working remote agent")
+	if h.cfg.AutoUpdateNodes || !h.upd.nodesEnabled() || len(h.updateBusy()) != 0 {
+		t.Fatal("persisted node updates should leave the Hub free to restart")
 	}
 }
 

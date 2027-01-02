@@ -2,6 +2,28 @@
 
 Pitfalls, unusual behavior, and the trade-offs made at the time (originally in "Lessons" in `CLAUDE.md`; see the index in `docs/lessons/README.md`). Add new lessons to the relevant section, or start a section if none fits.
 
+## An edit label is not a rewind decision (#52822)
+
+A busy conversation can still show Edit, and a message with images on an older node can show Edit as new
+while allowing a conversation rewind. Check both decisions independently. Only a peer advertising any-point
+rewind can offer a stop, and only owner text goes back into the composer.
+
+Older branch payloads can omit the anchor already present in the active version group. An empty anchor is
+explicit: it precedes the first message. Missing or invalid time hints must not hide explicitly anchored cards.
+
+## A tool name must be a string (#52259)
+
+Serde can decode `{"Edit":null}` as the unit variant `Edit`. That would turn a malformed tool name into a
+successful edit in a fold. Decode from a string before selecting the variant, and test that object-shaped names
+are refused while unknown strings remain ignorable.
+
+## A pending cache write needs the last verified page (#51760)
+
+A complete page and a gapped push can arrive in one worker batch. Saving the final visible list persists a gap;
+skipping the whole batch loses the complete page. Coalesce against the last verified cursor and freeze the published
+item references before an incomplete update replaces them. A commit watermark can also advance with **no** list
+operation: save it without waking the UI. The runtime tests cover both sequences without sleeps.
+
 ## A history token must not depend on how much of the file was read
 
 A big Claude transcript is opened by its end, and the token names its branches and its latest withdrawn message. With
@@ -32,6 +54,15 @@ older, looser rule of its own. Relying on the hub's verdict instead still hid th
 catch-up and the last round of a `before_seq` page carry neither verdict nor mark. The raw items say on every path that a
 round failed, so the web now reads that from them, and shared cases hold both sides to one rule. The whole-page test had
 passed because its mock hub always sent a verdict. A mock must leave out what the real answer leaves out.
+
+When comparing a settled round across readers (#52221), check the hub's lock separately from its display mark.
+An unpaired command has no failure to mark. Compare a page using the actual timeline entry, then replay the raw
+items too: a lock can conceal a broken local failure detector, and a raw read cannot recover every page verdict.
+
+A bound delivery is not by itself permission to fold (#52456). `prompts.StructuredItemSource` recognizes
+scheduler segments that raw `ItemSource` does not. Check `FormalReplies` on the original items, not a copy with
+an inferred source: the latter would hide a difference between the readers. An unpaired owner action can also
+invalidate a later silent finish. Put a generation error after that receipt to check the mark as well as the lock.
 
 ## Inline HTML is not one Markdown node (#9420)
 
@@ -177,7 +208,7 @@ and the item-cache version bump separately.
 
 Behind a gateway the switch itself was the failure (#7319): Claude Code picks the fallback model's ID on its own, so a
 gateway without it answers 404 after two requests that cannot succeed. A gateway-shaped managed provider whose model
-list lacks one of Claude Code's fallback models (`refusalFallbackModels`, `node/launcherenv.go`) now launches with
+list lacks one of Claude Code's fallback models (`refusalFallbackModels`, `node/machineops/launchers/launcherenv.go`) now launches with
 `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`, and the refusal ends the turn instead: a `system/model_refusal_no_fallback`
 row and a synthetic `stop_reason: "refusal"` reply. Keep both endings tested: the no-fallback one must stay a
 safeguards refusal for the assistant's recovery whether the reply carries `isApiErrorMessage`, an error code or neither,
@@ -311,7 +342,7 @@ A view that fetches once per id cannot recover when the store puts the same id b
   an agent started normally must keep whatever its launcher decided.
 - Symptom to recognize: a pane whose Claude works and herdr reports an id, and a `sessions/<pid>.json` that names a session
   id whose `projects/…/<id>.jsonl` never appears. (The pid file has no transcript path; node derives it from the session id —
-  `transcriptPath` in `node/transcript_files.go` looks for `<config dir>/projects/*/<id>.jsonl`.) Check the node's own environment
+  `transcriptPath` in `node/transcriptindex/stream/paths.go` looks for `<config dir>/projects/*/<id>.jsonl`.) Check the node's own environment
   for the child flag first (`/proc/<pid>/environ`, on macOS `KERN_PROCARGS2`), then the pane shell's.
 
 ## A session's cwd follows `cd` (#2368, Claude Code 2.1.319)
@@ -486,6 +517,9 @@ A view that fetches once per id cannot recover when the store puts the same id b
 
 ## Structural tool-input clipping must count its own marker (#2907)
 
+- Count bytes in the reader's own encoding (#52736). For example `1e20` costs four bytes on the incoming wire but
+  21 after `JSON.stringify`. A line separator costs three bytes in the SDK and six in Go. Check entire outputs from
+  both readers; a matching kept count alone can hide a wrong original size in the note.
 - A size-indexed clip pass must include the appended marker, its root comma and every change in the omission counts before
   deciding to stop. Excluding the marker makes an exactly full result cross the budget only when the final JSON is encoded.
   Keep the marker as a fixed root suffix: ordinary tail removal would otherwise delete it when the root is the widest object.
@@ -671,3 +705,25 @@ nothing looked broken: every bubble had text in it.
   session was read, and remember it when the other app takes its mark away.
 - A reader that searches for an end mark from every start is quadratic on text with many starts and no end. Look for the
   one end the format allows once.
+
+## A card placed by time needs a boundary that is always there
+
+Task cards from one afternoon sat below every reply of the next morning. The merge bounded a card by the next line with a
+user message's time. After a night of background wakes and a compaction there was no such line, so every older card fell
+through to the end of the list. An earlier fix had stopped cards from outside the loaded window. These were inside it.
+
+- Ask what bounds the last item of a merge, not only the ones between two messages. Wakes, work after a recap and the first
+  row of a complete transcript start an exchange as much as a message does.
+- Read the boundaries from the transcript, not from the drawn lines. Two reviews in a row found one more line that says
+  nothing about its exchange: an error alone, a refusal drawn below later work, a late result. One pass over the items has
+  one place for each rule.
+- A list of cases proves only the cases in it. Random windows compared with the reference model found more defects on two
+  clients, one of them new in that same change. Pin what such a run finds as a shared case.
+- Build the boundaries before rows are hidden. The phone's main chat drops quiet rounds, and their times went with them.
+- A merge that places cards must move no row. The Apple merge sorted rows by place and then by time, so an opened step, which
+  has no time, left its work row and could rise above the message it answers. A row that marked the start of an exchange
+  moved the same way and took the older cards with it. Compare the rows before and after the merge as well as the cards.
+- A window's edge is a boundary only when nothing is earlier. With older pages left, the first row is the middle of
+  something, and an older card waits for its page.
+- An anchor belongs to one conversation. A context that carries one into a write for another chat makes that chat wait for
+  a row it never gets.

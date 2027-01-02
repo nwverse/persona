@@ -4,8 +4,9 @@
 // the conversation as it is now.
 import { act } from "react";
 import { writeSidebarDerivedNav } from "../lib/labs";
+import { loadPages } from "../lib/lazy-page";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
@@ -26,6 +27,7 @@ import { t } from "../i18n";
 import { connect, flushPushes, getState, refresh, reset, upsertSession } from "../lib/store";
 import type { Session } from "../lib/types";
 import { Sidebar } from "./shell/navigation/Sidebar";
+import { loadSidebarParts } from "../test/sidebar-parts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -87,8 +89,11 @@ const hubPush = (msg: Record<string, unknown>) => {
   act(() => flushPushes());
 };
 
+beforeAll(() => Promise.all([loadPages(), loadSidebarParts(), import("./ConversationRowMenu")]), 60_000);
+
 beforeEach(() => {
   localStorage.clear();
+  localStorage.setItem("sidebar.agents.always_show", "1");
   writeSidebarDerivedNav(false);
   draftReads.clear();
   vi.stubGlobal("WebSocket", FakeSocket);

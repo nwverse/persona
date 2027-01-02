@@ -102,7 +102,7 @@ func (s *Service) postTodoAskAnswer(w http.ResponseWriter, r *http.Request) {
 		writeTypedNothing(w, http.StatusServiceUnavailable, "", errTodosUnavailable)
 		return
 	}
-	if _, ok := s.todoNow(id); !ok {
+	if _, ok := s.book().Now(id); !ok {
 		writeTypedNothing(w, http.StatusNotFound, "todo_not_found", errors.New("todo not found"))
 		return
 	}
@@ -154,7 +154,7 @@ func (s *Service) ownAskOf(row, id string) (ownAsk, error) {
 	todo := row
 	if rest, ok := strings.CutPrefix(id, askStepPrefix); ok {
 		step, inner, ok := strings.Cut(rest, "/")
-		if t, found := s.todoNow(step); !ok || !found || t.PartOf != row || strings.HasPrefix(inner, askStepPrefix) {
+		if t, found := s.book().Now(step); !ok || !found || t.PartOf != row || strings.HasPrefix(inner, askStepPrefix) {
 			return ownAsk{}, errAskNotFound
 		}
 		todo, id = step, inner
@@ -317,7 +317,7 @@ func (s *Service) dismissOwnAsk(ctx context.Context, ask ownAsk, receipt string,
 	if err != nil {
 		return nil, err
 	}
-	t, ok := s.todoNow(ask.todo)
+	t, ok := s.book().Now(ask.todo)
 	if a == nil || !ok {
 		return nil, acceptance.ErrRoundOver
 	}
@@ -346,8 +346,8 @@ func (s *Service) answerRetry(ctx context.Context, ask ownAsk, in assistantwire.
 		return errAnswerNotForThis
 	}
 	at, _ := time.Parse(timeKeyLayout, ask.round) // ownAskOf checked it
-	t, ok := s.todoNow(ask.todo)
-	if !ok || !t.failedStart() || !t.DoneAt.Equal(at) {
+	t, ok := s.book().Now(ask.todo)
+	if !ok || !t.FailedStart() || !t.DoneAt.Equal(at) || s.todoSuperseded(t) {
 		return acceptance.ErrRoundOver
 	}
 	if in.Outcome == answerLater {
@@ -397,7 +397,7 @@ func (s *Service) writeAnswerError(w http.ResponseWriter, r *http.Request, id st
 		writeTypedNothing(w, http.StatusConflict, "not_declinable", err)
 	case errors.As(err, new(answerRecorded)):
 		writeTypedNothing(w, http.StatusConflict, "answer_recorded", err)
-	case errors.Is(err, errDecisionOption), errors.Is(err, errAnswerNeeded), errors.Is(err, errAnswerNotForThis):
+	case errors.Is(err, errDecisionOption), errors.Is(err, errFindingDropTextCannotDrop), errors.Is(err, errAnswerNeeded), errors.Is(err, errAnswerNotForThis):
 		writeTypedNothing(w, http.StatusBadRequest, "", err)
 	case errors.Is(err, acceptance.ErrStore):
 		writeTypedNothing(w, http.StatusServiceUnavailable, "", i18n.Err("http-status.unavailable"))

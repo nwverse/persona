@@ -1,4 +1,5 @@
 import SwiftUI
+import PersonaModuleAPI
 import PersonaWire
 
 /// A task's detail, risen from the bottom like a link (docs/assistant/unified-entry.md「Task details」): opens full, pulled down to
@@ -54,6 +55,11 @@ struct TaskDetailSheet: View {
         .confirmTaskRemoval($removing)
         .tabActiveTask(id: todoID.flatMap { store.todos[$0] } != nil) {
             guard let todo = todoID.flatMap({ store.todos[$0] }) else { return }
+            if AssistantActionBar.usesConversationTasks, todo.corePhase != nil, todo.agents.isEmpty,
+               todo.effectiveDoneAt(view: store.views[todo.id]) != nil {
+                // Core summaries do not carry Agent sessions. Fetch only the task the owner opened.
+                _ = try? await TodoStore.shared.openTodoDetail(todo.id)
+            }
             await store.loadStartRemedy(todo)
         }
         .detailPresentation(isPresented: $showTodoDetail) {
@@ -142,7 +148,8 @@ struct TaskDetailSheet: View {
                                 ReadinessCard(title: String(localized: "The agent didn't start"), detail: summary, tone: .danger,
                                               details: summary == failure ? [] : [failure])
                                 if let task = store.planTask(todo) { TaskShellQuestion(todo: todo, task: task) }
-                                TaskRetryButtons(todo: todo, remove: { store.askRemove(todo, pending: $removing) })
+                                TaskRetryButtons(todo: todo, remove: SecondaryLayout<HeaderOverflowPlacement>(AppModel.shared.hub).isVisible(.panelRemoveTask)
+                                    ? { store.askRemove(todo, pending: $removing) } : nil)
                             }
                             .padding(Theme.Space.page)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -233,7 +240,10 @@ struct TaskDetailSheet: View {
             Label("To-Do Details", systemImage: Theme.Icon.todo)
         }
         .accessibilityIdentifier("task.todo-detail")
-        if state.isRemovable { TaskRemoveMenuItem(todo: todo, state: state, pending: $removing) }
+        let overflowLayout = SecondaryLayout<HeaderOverflowPlacement>(AppModel.shared.hub)
+        if state.isRemovable, overflowLayout.isVisible(.panelRemoveTask) {
+            TaskRemoveMenuItem(todo: todo, state: state, pending: $removing)
+        }
     }
 
     /// The page's header while it has no agent's page under it (`DetailHeader`).
@@ -386,7 +396,8 @@ struct TaskBoardSheet: View {
         model: AppModel = .shared
     ) -> (rows: [(todo: TodoItem, state: TaskState)], agents: [DockAgent]) {
         let shown = model.assistantShown(for: key, itemManager: itemManager)
-        let rows = store.tasks(of: conversation, shown: shown).map { (todo: $0, state: store.state($0)) }
+        let rows = store.tasks(of: conversation, shown: shown, group: key?.group ?? model.hub?.group ?? "")
+            .map { (todo: $0, state: store.state($0)) }
         let agents = store.agents(of: conversation, shown: shown, model: model)
         return (rows, agents)
     }

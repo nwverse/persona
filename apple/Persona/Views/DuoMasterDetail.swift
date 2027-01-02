@@ -1,4 +1,3 @@
-#if os(iOS)
 import SwiftUI
 
 extension EnvironmentValues {
@@ -18,6 +17,67 @@ extension EnvironmentValues {
     @Entry var duoRegularWindow = false
 }
 
+/// Selection highlight treatment for active rows inside a `DuoMasterDetail` master column.
+enum DuoSplitRowHighlight: Equatable, Sendable {
+    /// Applies `.listRowBackground(DuoSplitRowStyle.selectionTint)` inside a grouped `List`.
+    case listRow
+    /// Applies a rounded-control `DuoSplitRowStyle.selectionTint` backdrop behind row content.
+    case roundedBackground
+}
+
+/// Canonical styling and haptic selection helpers for `DuoMasterDetail` master-column rows.
+enum DuoSplitRowStyle {
+    /// Unified selection tint (`Theme.accentTint`) shared across all split master-column rows.
+    static var selectionTint: Color { Theme.accentTint }
+
+    /// Triggers standard split-row haptic feedback before applying selection.
+    static func select(_ action: () -> Void) {
+        Haptics.tap()
+        action()
+    }
+}
+
+extension View {
+    /// Highlights an active master-column row using `DuoSplitRowStyle.selectionTint` (`Theme.accentTint`).
+    @ViewBuilder func duoSplitRowSelected(_ isSelected: Bool, style: DuoSplitRowHighlight = .listRow) -> some View {
+        switch style {
+        case .listRow:
+            self.listRowBackground(isSelected ? DuoSplitRowStyle.selectionTint : nil)
+        case .roundedBackground:
+            self.background(
+                isSelected ? DuoSplitRowStyle.selectionTint : Color.clear,
+                in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+            )
+        }
+    }
+}
+
+/// Bridges a master-column row between side-by-side `DuoMasterDetail` split mode (`inDuoSplitMaster == true`,
+/// applying `.buttonStyle(.plain)` and unified `Theme.accentTint` selection highlight) and compact navigation.
+///
+/// Callers supply the split trigger (`split`) and compact link (`compact`) so each page retains its governed
+/// navigation surface while sharing the split environment read, selection highlight, and haptic selection contract.
+struct DuoSplitRowLink<Split: View, Compact: View>: View {
+    @Environment(\.inDuoSplitMaster) private var inSplit
+    var isSelected: Bool
+    var highlight: DuoSplitRowHighlight = .listRow
+    var splitEnabled: Bool = true
+    @ViewBuilder var split: () -> Split
+    @ViewBuilder var compact: () -> Compact
+
+    var body: some View {
+        if inSplit && splitEnabled {
+            split()
+                .buttonStyle(.plain)
+                .duoSplitRowSelected(isSelected, style: highlight)
+        } else {
+            compact()
+        }
+    }
+}
+
+#if os(iOS)
+
 /// Reusable adaptive two-column master-detail container for iPhone Duo (and iPad) wide screens, modeled on
 /// `KnowledgeMapView` (`GeometryReader` width threshold instead of nested `NavigationSplitView`).
 ///
@@ -34,7 +94,7 @@ extension EnvironmentValues {
 struct DuoMasterDetail<Selection: Hashable, Master: View, Detail: View, Placeholder: View>: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Binding var selection: Selection?
-    var minSplitWidth: CGFloat = 580
+    var minSplitWidth: CGFloat = DuoSplitChromeLogic.defaultMinSplitWidth
     /// When true (default for top-level split roots), hides the cross-column outer navigation bar while split under
     /// horizontal bars (`!sideBars`) so master chrome stays scoped to the left column. Set false when embedded inside
     /// a pushed Settings detail stack (`IntegrationsView`) that retains its parent navigation bar.
@@ -45,6 +105,9 @@ struct DuoMasterDetail<Selection: Hashable, Master: View, Detail: View, Placehol
     /// Optional handler invoked when a split detail requests dismissal (e.g., item deleted or marked done). Defaults
     /// to clearing `selection`.
     var onDismissDetail: (() -> Void)? = nil
+    /// Optional callback reporting whether master and detail are currently rendered side-by-side (`true`) or collapsed
+    /// into single-stack `.navigationDestination` push navigation (`false`).
+    var onSplitChange: ((Bool) -> Void)? = nil
     @ViewBuilder var master: () -> Master
     @ViewBuilder var detail: (Selection) -> Detail
     @ViewBuilder var placeholder: () -> Placeholder
@@ -54,7 +117,11 @@ struct DuoMasterDetail<Selection: Hashable, Master: View, Detail: View, Placehol
 
     var body: some View {
         WithVerticalBars { sideBars in
-            let isSplit = sizeClass == .regular && containerWidth >= minSplitWidth
+            let isSplit = DuoSplitChromeLogic.isSideBySideSplit(
+                sizeClass: sizeClass,
+                width: containerWidth,
+                minSplitWidth: minSplitWidth
+            )
             let chromeActive = isSplit && ownsSplitChrome && !sideBars
             Group {
                 if isSplit {
@@ -112,6 +179,7 @@ struct DuoMasterDetail<Selection: Hashable, Master: View, Detail: View, Placehol
                 if abs(w - containerWidth) >= 1 { containerWidth = w }
             }
             .onChange(of: isSplit, initial: true) { oldSplit, split in
+                onSplitChange?(split)
                 if split {
                     if selection == nil, let first = firstSelection {
                         autoSelected = first
@@ -333,6 +401,19 @@ struct DuoSplitChromeReader<Content: View>: View {
 
 /// Pure testable state machine for column-scoped split search expansion and detail top-inset reservation.
 nonisolated enum DuoSplitChromeLogic {
+    /// Minimum container width required for `DuoMasterDetail` to render master and detail side-by-side.
+    static let defaultMinSplitWidth: CGFloat = 580
+
+    /// True when `DuoMasterDetail` renders master and detail side-by-side instead of falling back to
+    /// single-stack `.navigationDestination` push navigation.
+    static func isSideBySideSplit(
+        sizeClass: UserInterfaceSizeClass?,
+        width: CGFloat,
+        minSplitWidth: CGFloat = defaultMinSplitWidth
+    ) -> Bool {
+        sizeClass == .regular && width >= minSplitWidth
+    }
+
     /// Toggles the column-scoped search field open/closed, clearing the query when closing.
     static func toggleSearch(isOpen: inout Bool, query: inout String) {
         isOpen.toggle()
@@ -359,6 +440,23 @@ struct DuoSplitSearchHandle {
     var tint: Color? { isActive ? Theme.accent : nil }
 }
 
+/// Column-scoped non-searchable master container for Duo split pages without inline column search (e.g. `DirectionPage`).
+/// Owns `DuoSplitMasterHeader` and the column surface backdrop.
+struct DuoMasterColumn<Leading: View, Trailing: View, Content: View>: View {
+    var surfaceColor: Color = Theme.groupedPage
+    @ViewBuilder var leading: () -> Leading
+    @ViewBuilder var trailing: () -> Trailing
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        VStack(spacing: Theme.Space.flush) {
+            DuoSplitMasterHeader(surfaceColor: surfaceColor, leading: leading, trailing: trailing)
+            content()
+        }
+        .background { surfaceColor.ignoresSafeArea() }
+    }
+}
+
 /// Column-scoped searchable master container shared by `CoreTasksListView`, `PersonalTodosView`, `KnowledgeView`,
 /// and `InboxView`. Owns the split header, animated search toggle state machine, inline `DuoColumnSearchField`,
 /// and surface backdrop.
@@ -382,10 +480,9 @@ struct DuoSearchableMasterColumn<Leading: View, Trailing: View, Content: View>: 
     }
 
     var body: some View {
-        VStack(spacing: Theme.Space.flush) {
-            DuoSplitMasterHeader(surfaceColor: surfaceColor, leading: leading) {
-                trailing(searchHandle)
-            }
+        DuoMasterColumn(surfaceColor: surfaceColor, leading: leading, trailing: {
+            trailing(searchHandle)
+        }) {
             if DuoSplitChromeLogic.showsSearchField(showsSearch: showsSearch, isOpen: searchOpen, query: query) {
                 DuoColumnSearchField(prompt: searchPrompt, text: $query) {
                     withAnimation(Theme.Motion.state) { searchOpen = false }
@@ -393,11 +490,10 @@ struct DuoSearchableMasterColumn<Leading: View, Trailing: View, Content: View>: 
             }
             content()
         }
-        .background { surfaceColor.ignoresSafeArea() }
     }
 }
 
-/// Standard single-line title heading for `DuoSplitMasterHeader` and `DuoSearchableMasterColumn`.
+/// Standard single-line title heading for `DuoSplitMasterHeader`, `DuoMasterColumn`, and `DuoSearchableMasterColumn`.
 struct DuoSplitMasterTitle: View {
     let text: String
 
@@ -407,6 +503,20 @@ struct DuoSplitMasterTitle: View {
             .foregroundStyle(Color.primary)
             .lineLimit(1)
             .truncationMode(.tail)
+    }
+}
+
+extension DuoMasterColumn where Leading == DuoSplitMasterTitle {
+    init(
+        title: String,
+        surfaceColor: Color = Theme.groupedPage,
+        @ViewBuilder trailing: @escaping () -> Trailing,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.surfaceColor = surfaceColor
+        self.leading = { DuoSplitMasterTitle(text: title) }
+        self.trailing = trailing
+        self.content = content
     }
 }
 

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -23,8 +22,8 @@ import (
 // connects or its node says its bots changed (proto.EventOrcaBotsChanged). It keeps one Agents → Bots source per bot,
 // bound to the bot and not to a session, so a new Home Chat is followed. A bot an endpoint in manager.json already
 // registers (its bot, or its Home Chat's session) is left to that endpoint. A computer that does not answer keeps its
-// bots as they were; one whose Orca is not running has none. manager.json's bots.discovery "off" finds none. The
-// assistant's orca_bot_* tools read and send through the same node calls.
+// bots as they were; one whose Orca is not running has none. Automatic discovery is off by default; manager.json's
+// bots.discovery "on" turns it on. The assistant's orca_bot_* tools read and send through the same node calls.
 //
 // The sources make their rows from what was read last (orcabots_rows.go).
 
@@ -50,7 +49,7 @@ type orcaBotDiscovery struct {
 	mu       sync.Mutex
 	registry *agents.BotRegistry
 	found    map[string]agents.BotRegistration // the sources made for the bots found
-	held     map[orcaBotRef]orcaBotHeld        // the sources' bots as last read (orcabots_rows.go)
+	held     agents.HeldBots                   // the sources' bots as last read
 	reading  map[string]bool                   // the computers being read, each with whether to read it once more
 }
 
@@ -60,9 +59,9 @@ func (d *orcaBotDiscovery) setRegistry(r *agents.BotRegistry) {
 	d.mu.Unlock()
 }
 
-// orcaBotsOn: manager.json does not switch discovery off.
+// orcaBotsOn: manager.json explicitly switches discovery on ("on", ignoring case and surrounding whitespace).
 func (h *Manager) orcaBotsOn() bool {
-	return !strings.EqualFold(strings.TrimSpace(h.cfg.Bots.Discovery), "off")
+	return strings.EqualFold(strings.TrimSpace(h.cfg.Bots.Discovery), "on")
 }
 
 // orcaBotsCapable: m's node answers agentbot.roster (it announced nodeproto.OrcaBots).
@@ -72,9 +71,9 @@ func (m *Machine) orcaBotsCapable() bool {
 	return m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.OrcaBots)
 }
 
-// orcaBotsLoop finds the computers' bots until ctx ends.
+// orcaBotsLoop reads computers' rosters until ctx ends (for discovery, hand-registered bot_id endpoints, or blocked-folder enforcement).
 func (h *Manager) orcaBotsLoop(ctx context.Context) {
-	if !h.orcaBotsOn() && len(h.boundOrcaBots()) == 0 {
+	if !h.orcaBotsOn() && len(h.boundOrcaBots()) == 0 && h.opts.BlocksAgentFolder == nil {
 		return
 	}
 	t := time.NewTimer(orcaBotsFirst)
@@ -103,7 +102,7 @@ func (h *Manager) discoverOrcaBots(ctx context.Context) {
 		if h.readsOrcaBots(m) {
 			wg.Go(func() { h.readOrcaBots(ctx, m) })
 		} else {
-			h.holdOrcaBots(m.cfg.ID, nil, true) // offline, or its node no longer says them: they cannot be reached
+			h.holdOrcaBots(m.cfg.ID, proto.OrcaBotRoster{}, true) // offline, or its node no longer says them: they cannot be reached
 		}
 	}
 	wg.Wait()
@@ -117,7 +116,7 @@ func (h *Manager) discoverOrcaBots(ctx context.Context) {
 			delete(d.found, name)
 		}
 	}
-	maps.DeleteFunc(d.held, func(ref orcaBotRef, _ orcaBotHeld) bool { return !listed[ref.machine] })
+	d.held.Keep(func(machine string) bool { return listed[machine] })
 	d.mu.Unlock()
 	for _, name := range gone {
 		h.agents.Remove(name)
@@ -129,9 +128,11 @@ func (h *Manager) orcaRoster(ctx context.Context, m *Machine) (*proto.OrcaBotRos
 	ctx, cancel := context.WithTimeout(ctx, orcaBotsTimeout)
 	defer cancel()
 	var roster proto.OrcaBotRoster
-	if err := m.call(ctx, orcaRosterMethod, map[string]any{}, &roster); err != nil {
+	if err := m.call(ctx, orcaRosterMethod, proto.OrcaBotRosterRequest{Bound: agents.BoundChats(h.cfg.Bots.Endpoints, m.cfg.ID)}, &roster); err != nil {
 		return nil, err
 	}
+	agents.LeaveOutUnsure(h.cfg.Bots.Endpoints, m.cfg.ID, &roster)
+	h.orcaBots.held.Withhold(m.cfg.ID, &roster) // by the rules of now: it may have been on its way when they changed
 	return &roster, nil
 }
 
@@ -150,7 +151,7 @@ func (h *Manager) foundOrcaBots(machine string, roster *proto.OrcaBotRoster, com
 	want := map[string]agents.BotRegistration{}
 	if h.orcaBotsOn() {
 		for _, b := range roster.Bots {
-			if b.BotID != "" && !h.registeredByHand(machine, b) {
+			if b.BotID != "" && agents.BoundByHand(h.cfg.Bots.Endpoints, machine, b) == "" {
 				reg := agents.DiscoveredBot(machine, string(b.BotID), b.Name)
 				want["bot_"+reg.ID] = reg
 			}
@@ -181,7 +182,7 @@ func (h *Manager) foundOrcaBots(machine string, roster *proto.OrcaBotRoster, com
 		}
 	}
 	d.mu.Unlock()
-	h.holdOrcaBots(machine, roster.Bots, complete)
+	h.holdOrcaBots(machine, *roster, complete)
 	for _, name := range remove {
 		h.agents.Remove(name)
 	}
@@ -204,19 +205,6 @@ func (h *Manager) foundOrcaBots(machine string, roster *proto.OrcaBotRoster, com
 	if added {
 		h.agentsChanged([]string{})
 	}
-}
-
-// registeredByHand: an endpoint in manager.json binds the bot on machine already, by its bot or its Home Chat's session.
-func (h *Manager) registeredByHand(machine string, b proto.OrcaBot) bool {
-	for _, e := range h.cfg.Bots.Endpoints {
-		if e.MachineID != machine {
-			continue
-		}
-		if e.BotID != "" && e.BotID == string(b.BotID) || e.SessionID != "" && e.SessionID == string(b.HomeSessionID) {
-			return true
-		}
-	}
-	return false
 }
 
 // ---- the assistant's tools ----
@@ -262,6 +250,7 @@ type orcaBotRow struct {
 	NeedsYou    int    `json:"needs_you"`
 	Open        int    `json:"open_items"`
 	Session     string `json:"session"`
+	Blocked     bool   `json:"blocked,omitempty"` // handled in Orca only: nothing here reads it or sends to it
 }
 
 // callOrcaBotTool runs one of the tools for the assistant.
@@ -339,15 +328,10 @@ func (h *Manager) toolOrcaBotList(ctx context.Context, machine string) (any, err
 
 // orcaBotRowOf is b as the tools answer it.
 func (h *Manager) orcaBotRowOf(m *Machine, b proto.OrcaBot) orcaBotRow {
-	reg := agents.DiscoveredBot(m.cfg.ID, string(b.BotID), b.Name)
-	session := "bot_" + reg.ID + ":" + agents.BotSessionKey
-	for _, e := range h.cfg.Bots.Endpoints {
-		if e.MachineID == m.cfg.ID && (e.BotID == string(b.BotID) || e.SessionID != "" && e.SessionID == string(b.HomeSessionID)) {
-			session = "bot_" + e.ID + ":" + agents.BotSessionKey
-		}
-	}
+	id := cmp.Or(agents.BoundByHand(h.cfg.Bots.Endpoints, m.cfg.ID, b), agents.DiscoveredBot(m.cfg.ID, string(b.BotID), b.Name).ID)
+	session := "bot_" + id + ":" + agents.BotSessionKey
 	row := orcaBotRow{Machine: m.cfg.ID, MachineName: m.name(), Bot: string(b.BotID), Name: b.Name, Agent: b.Agent,
-		Paused: b.Paused, Specialty: b.Specialty, HomeChat: orcaHomeChat(b), NeedsYou: b.NeedsYou, Open: b.Open, Session: session}
+		Paused: b.Paused, Specialty: b.Specialty, HomeChat: orcaHomeChat(b), NeedsYou: b.NeedsYou, Open: b.Open, Session: session, Blocked: b.Blocked}
 	if b.LastActiveMs > 0 {
 		row.LastActive = time.UnixMilli(b.LastActiveMs).UTC().Format(time.RFC3339)
 	}
@@ -395,13 +379,10 @@ func (h *Manager) orcaBotTarget(ctx context.Context, machine, bot string) (*Mach
 			}
 		}
 	}
-	switch len(found) {
-	case 0:
-		return nil, proto.OrcaBot{}, errors.New("no Orca bot " + bot + " on a connected computer; orca_bot_list shows them")
-	case 1:
-		return found[0], bots[0], nil
+	if err := agents.OneBot(bot, bots); err != nil {
+		return nil, proto.OrcaBot{}, err
 	}
-	return nil, proto.OrcaBot{}, errors.New("more than one bot is called " + bot + "; name the computer (machine) or the bot's id")
+	return found[0], bots[0], nil
 }
 
 // orcaItemRow is one open item as orca_bot_read answers it.
@@ -508,7 +489,7 @@ func (h *Manager) toolOrcaBotSend(ctx context.Context, machine, bot, text string
 	h.foundOrcaBots(m.cfg.ID, &proto.OrcaBotRoster{Running: true, Bots: []proto.OrcaBot{b}}, false)
 	session := h.orcaBotRowOf(m, b).Session
 	if h.agents == nil || h.agents.Get(strings.TrimSuffix(session, ":"+agents.BotSessionKey)) == nil {
-		return nil, errors.New(b.Name + " is not one of the Agents → Bots sources (bots.discovery is off?)")
+		return nil, errors.New(b.Name + ` is not one of the Agents → Bots sources (bots.discovery is off; set bots.discovery to "on" or register it in bots.endpoints)`)
 	}
 	sctx, cancel := context.WithTimeout(ctx, orcaBotsTimeout)
 	defer cancel()

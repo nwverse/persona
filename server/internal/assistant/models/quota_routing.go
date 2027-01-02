@@ -94,7 +94,7 @@ type bucketRouting struct {
 type quotaSnapshot struct {
 	source, launcher string
 	snap             quotaroute.Snapshot
-	stale            bool
+	stale, failing   bool
 }
 
 // quotaDocumentReader is the devices' optional read of the quota documents (devices.Devices.UsageQuotaDocuments).
@@ -113,7 +113,7 @@ func (c *Component) quotaSnapshots(now time.Time) []quotaSnapshot {
 	var out []quotaSnapshot
 	for _, doc := range reader.UsageQuotaDocuments() {
 		if snap, ok := quotaroute.Parse(doc.Document(), doc.ReadAt()); ok {
-			out = append(out, quotaSnapshot{source: doc.Source(), launcher: doc.Launcher(), snap: snap, stale: snap.Stale(now)})
+			out = append(out, quotaSnapshot{source: doc.Source(), launcher: doc.Launcher(), snap: snap, stale: snap.Stale(now), failing: doc.Failing()})
 		}
 	}
 	return out

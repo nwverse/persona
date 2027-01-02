@@ -3,50 +3,37 @@ package hub
 import (
 	"context"
 	"encoding/json"
-	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/personas"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// copyDir copies the example package so a test may change it.
-func copyDir(t *testing.T, from string) string {
-	t.Helper()
+func exampleLooksDir(t *testing.T) string {
 	to := t.TempDir()
-	err := filepath.Walk(from, func(p string, fi os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, _ := filepath.Rel(from, p)
-		if fi.IsDir() {
-			return os.MkdirAll(filepath.Join(to, rel), 0o755)
-		}
-		b, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(filepath.Join(to, rel), b, 0o644)
-	})
-	if err != nil {
+	if err := os.CopyFS(to, os.DirFS(filepath.Join("..", "..", "..", "schema", "extension", "examples", "example-looks"))); err != nil {
 		t.Fatal(err)
 	}
 	return to
 }
 
-func exampleLooksDir(t *testing.T) string {
-	return copyDir(t, filepath.Join("..", "..", "..", "schema", "extension", "examples", "example-looks"))
-}
-
-func lookByID(t *testing.T, out map[string]any, id string) map[string]any {
-	t.Helper()
+func lookByID(_ *testing.T, out map[string]any, id string) map[string]any {
 	for _, l := range out["looks"].([]any) {
 		if m := l.(map[string]any); m["id"] == compat.LegacyLook(id) {
 			return m
@@ -55,176 +42,283 @@ func lookByID(t *testing.T, out map[string]any, id string) map[string]any {
 	return nil
 }
 
-// lookReport is the example extension's looks as the manager reports them (extwire.Report.Looks), SVGs cleaned.
+func customLooksDir() string { return filepath.Join("..", "..", "..", "extensions", "custom-looks") }
+
 func lookReport(t *testing.T, dir string, ids ...string) []extwire.LookPackage {
-	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(dir, extension.ManifestFile))
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw, _ := os.ReadFile(filepath.Join(dir, extension.ManifestFile))
 	m, err := extension.Parse(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out []extwire.LookPackage
-	for _, l := range m.Looks() {
-		if len(ids) > 0 && !slices.Contains(ids, l.ID) {
-			continue
-		}
-		files := map[string][]byte{}
-		for _, f := range l.Files() {
-			b, err := extension.ReadLookFile(dir, f)
-			if err == nil && strings.HasSuffix(f, ".svg") {
-				b, err = extension.CleanSVG(b)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			files[f] = b
-		}
-		item, _ := json.Marshal(l)
-		out = append(out, extwire.LookPackage{Extension: m.ID, ExtensionName: m.Name, Version: m.Version, Item: item, Files: files})
-	}
-	return out
+	return slices.DeleteFunc(extension.BuildLookPackages(&extension.Extension{Dir: dir, Record: extension.Record{ID: m.ID, Version: m.Version}, Full: m, Manifest: m}, nil), func(lp extwire.LookPackage) bool {
+		var item struct{ ID string }
+		_ = json.Unmarshal(lp.Item, &item)
+		return len(ids) > 0 && !slices.Contains(ids, item.ID)
+	})
 }
 
-// reportLooks is the manager's report of the extensions' looks as the hub takes it (extensions.report).
 func reportLooks(h *Hub, looks []extwire.LookPackage) {
-	r := extwire.Report{Looks: looks}
-	var was []extwire.LookPackage
+	r, was := extwire.Report{Looks: looks}, extwire.Report{}
 	if old := h.ext.report.Swap(&r); old != nil {
-		was = old.Looks
+		was = *old
 	}
-	h.looksReported(was, looks)
+	h.looksReported(was, r)
 }
 
-// The extensions' looks the manager reports: listed with the built-in ones, served as persona packages (only the
-// files they name), chosen for every device, the default again when no longer reported (switched off), for good when
-// removed (extmgr TestExtensionLooksReported has the manager's side).
+func waitExtReportBytes(t *testing.T, s *settingsStore) int {
+	var n int
+	eventually(t, 3*time.Second, "ext report persisted", func() bool { s.mu.Lock(); n = len(s.vals[extReportKey]); s.mu.Unlock(); return n > 0 })
+	return n
+}
+
 func TestExtensionLooks(t *testing.T) {
-	h := newTestHub(t)
-	h.store = &settingsStore{vals: map[string][]byte{}}
-	mux := h.routes()
-	master := h.cfg.Token
-	app := appClient(h)
-
+	h, store := newTestHub(t), &settingsStore{vals: map[string][]byte{}}
+	h.store = store
+	mux, master, app := h.routes(), h.cfg.Token, appClient(h)
 	_, out := call(t, mux, "GET", "/api/v1/looks", master, "")
-	if len(out["looks"].([]any)) != 1 || lookByID(t, out, "persona")["source"] != "builtin" || lookByID(t, out, "persona")["app_icon"] != "persona" {
-		t.Fatalf("before: the built-in look only: %v", out)
+	if len(out["looks"].([]any)) != 1 || lookByID(t, out, "persona")["source"] != "builtin" || lookByID(t, out, "persona")["app_icon"] != "persona" || lookByID(t, out, "persona")["name"] != "团子" || out["current"].(map[string]any)["effective"] != "persona" {
+		t.Fatalf("before: %v", out)
 	}
-	if lookByID(t, out, "persona")["name"] != "团子" {
-		t.Fatalf("Mochi must retain its identity: %v", out)
-	}
-	if cur := out["current"].(map[string]any); cur["id"] != nil || cur["effective"] != "persona" {
-		t.Fatalf("never chosen: %v", cur)
-	}
-
 	dir := exampleLooksDir(t)
 	both := lookReport(t, dir)
 	reportLooks(h, both)
-	if n := broadcasts(app, "personas"); n == 0 {
-		t.Fatal("reported: the apps are not told the list changed")
+	h.queueExtReportSave(extwire.Report{Looks: both})
+	waitExtReportBytes(t, store)
+	var persisted extwire.Report
+	if ok, err := store.Setting(context.Background(), extReportKey, &persisted); err != nil || !ok || len(persisted.Looks) != 2 || len(persisted.Looks[0].Files) != 0 || len(persisted.Looks[1].Files) != 0 || broadcasts(app, "personas") == 0 {
+		t.Fatalf("reported/persisted legacy: %v %+v", err, persisted.Looks)
 	}
-
 	_, out = call(t, mux, "GET", "/api/v1/looks", master, "")
 	aurora := lookByID(t, out, "aurora")
-	if aurora == nil || aurora["source"] != "extension" || aurora["extension"] != "example-looks" || aurora["app_icon"] != "persona" ||
-		aurora["names"].(map[string]any)["en"] != "Aurora" || aurora["rev"] == "" {
-		t.Fatalf("%v", aurora)
-	}
-	if p := lookByID(t, out, "pebble"); p == nil || p["app_icon"] != "persona" {
-		t.Fatalf("%v", p)
-	}
-	var m struct {
-		Format int    `json:"format"`
-		ID     string `json:"id"`
-		Avatar struct {
-			SVG  string            `json:"svg"`
-			Dark map[string]any    `json:"dark"`
-			Size map[string]string `json:"sizes"`
-		} `json:"avatar"`
-		Dot struct {
-			States map[string]struct{ File string } `json:"states"`
-		} `json:"dot"`
-		Source map[string]string `json:"source"`
-	}
 	raw, _ := json.Marshal(lookByID(t, out, "pebble")["manifest"])
-	if err := json.Unmarshal(raw, &m); err != nil || m.Format != 1 || m.Dot.States["idle"].File != "looks/pebble/avatar-256.png" || m.Source["extension"] != "example-looks" {
-		t.Fatalf("pebble without a dot gets its avatar as idle: %s", raw)
+	if aurora == nil || aurora["source"] != "extension" || aurora["extension"] != "example-looks" || aurora["app_icon"] != "persona" || aurora["names"].(map[string]any)["en"] != "Aurora" || aurora["rev"] == "" || lookByID(t, out, "pebble")["app_icon"] != "persona" || !strings.Contains(string(raw), `"format":1`) || !strings.Contains(string(raw), `"looks/pebble/avatar-256.png"`) || !strings.Contains(string(raw), `"example-looks"`) {
+		t.Fatalf("looks/manifest: %v %s", aurora, raw)
 	}
-
-	// The old list has them too: apps that know only packages show them.
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
-	ids := []string{}
-	for _, p := range getPersonas(t, srv, master) {
-		ids = append(ids, p.ID)
+	ps := getPersonas(t, srv, master)
+	codeSVG, bodySVG := getPersonaFile(t, srv, master, "aurora/looks/aurora/avatar.svg")
+	req := httptest.NewRequest("GET", "/api/v1/personas/aurora/looks/aurora/avatar.svg?rev="+aurora["rev"].(string), nil)
+	req.RemoteAddr, req.Header = "127.0.0.1:12345", http.Header{"Authorization": {"Bearer " + master}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	c1, _ := getPersonaFile(t, srv, master, "aurora/persona-extension.json")
+	c2, _ := getPersonaFile(t, srv, master, "aurora/persona.json")
+	codeNope, _ := call(t, mux, "PUT", "/api/v1/looks/current", master, `{"id": "nope"}`)
+	if len(ps) != 2 || ps[0].ID != "aurora" || ps[1].ID != "pebble" || codeSVG != 200 || strings.Contains(bodySVG, "script") || !strings.Contains(bodySVG, "<svg") || !strings.Contains(w.Header().Get("Content-Security-Policy"), "default-src 'none'") || !strings.Contains(w.Header().Get("Cache-Control"), "immutable") || c1 != 404 || c2 != 200 || codeNope != 404 {
+		t.Fatalf("personas/headers/files/nope: %+v %d %v %d %d %d", ps, codeSVG, w.Header(), c1, c2, codeNope)
 	}
-	if strings.Join(ids, ",") != "aurora,pebble" {
-		t.Fatalf("%v", ids)
+	codeChoose, cur := call(t, mux, "PUT", "/api/v1/looks/current", master, `{"id": "aurora"}`)
+	_, curKeep := call(t, mux, "PUT", "/api/v1/looks/current", master, `{"id": "persona", "if_unset": true}`)
+	if codeChoose != 200 || cur["id"] != "aurora" || cur["effective"] != "aurora" || cur["updated_at"] == nil || curKeep["id"] != "aurora" || broadcasts(app, "look") != 1 {
+		t.Fatalf("choose/if_unset: %d %v %v", codeChoose, cur, curKeep)
 	}
-	code, body := getPersonaFile(t, srv, master, "aurora/looks/aurora/avatar.svg")
-	if code != 200 || strings.Contains(body, "script") || !strings.Contains(body, "<svg") {
-		t.Fatalf("%d %s", code, body)
+	reportLooks(h, lookReport(t, dir, "pebble"))
+	_, outOff := call(t, mux, "GET", "/api/v1/looks", master, "")
+	reportLooks(h, both)
+	_, outOn := call(t, mux, "GET", "/api/v1/looks", master, "")
+	_ = broadcasts(app, "look")
+	reportLooks(h, nil)
+	h.looksGone(context.Background(), []string{"aurora", "pebble"})
+	_, outGone := call(t, mux, "GET", "/api/v1/looks", master, "")
+	if outOff["current"].(map[string]any)["effective"] != "persona" || lookByID(t, outOff, "aurora") != nil || outOn["current"].(map[string]any)["effective"] != "aurora" || outGone["current"].(map[string]any)["id"] != "persona" || len(outGone["looks"].([]any)) != 1 || broadcasts(app, "look") != 1 {
+		t.Fatalf("toggle/gone: off=%v on=%v gone=%v", outOff, outOn, outGone)
 	}
-	req, _ := http.NewRequest("GET", srv.URL+"/api/v1/personas/aurora/looks/aurora/avatar.svg?rev="+aurora["rev"].(string), nil)
-	req.Header = http.Header{"Authorization": {"Bearer " + master}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
-	resp, err := http.DefaultClient.Do(req)
+}
+
+func TestExtensionLookRefsPullCacheTieredAndPersistence(t *testing.T) {
+	if !(assistantLink{h: newTestHub(t)}).helloBase().LookBundles {
+		t.Fatal("helloBase().LookBundles = false")
+	}
+	ctx, store, board, wake, h := context.Background(), &settingsStore{vals: map[string][]byte{}}, newTestBoard(t), make(chan struct{}, 1), newTestHub(t)
+	h.store, h.tiers.http, h.cfg.Personas.GitHubLogin, h.tiers.wake = store, board.srv.Client(), "me", wake
+	app, bundles, fetches, mu := appClient(h), map[string]extwire.LookBundle{}, map[string]int{}, sync.Mutex{}
+	var allRefs []extwire.LookRef
+	for _, lp := range append(lookReport(t, exampleLooksDir(t)), lookReport(t, customLooksDir(), "nwverse")...) {
+		var l extension.LookItem
+		_ = json.Unmarshal(lp.Item, &l)
+		if l.ID == "nwverse" {
+			lp.Files["persona.json"] = []byte(strings.Replace(string(lp.Files["persona.json"]), "https://nwverse.github.io/contribution/data/board.json", board.url(), 1))
+		}
+		d := extension.LookPackageDigest(lp.Files)
+		allRefs = append(allRefs, extwire.LookRef{Extension: lp.Extension, ExtensionName: lp.ExtensionName, Version: lp.Version, Item: extwire.LookItemJSON(lp.Item), Digest: d, Tiered: lp.Files["persona.json"] != nil})
+		bundles[lp.Extension+"/"+l.ID] = extwire.LookBundle{Extension: lp.Extension, ExtensionName: lp.ExtensionName, Version: lp.Version, Item: extwire.LookItemJSON(lp.Item), Digest: d, Files: lp.Files}
+	}
+	extTokensOf(t, h).on(extwire.HubLookBundle, func(raw json.RawMessage) (any, error) {
+		var p struct{ Extension, ID string }
+		_ = json.Unmarshal(raw, &p)
+		mu.Lock()
+		defer mu.Unlock()
+		fetches[p.Extension+"/"+p.ID]++
+		return bundles[p.Extension+"/"+p.ID], nil
+	})
+	reportRefs := func(rs []extwire.LookRef) {
+		r, before := extwire.Report{LookRefs: rs}, h.extReport()
+		h.keepExtReport(assistantwire.AssistantID, &r)
+		h.looksReported(before, h.extReport())
+		h.queueExtReportSave(r)
+	}
+	reportRefs(allRefs)
+	if broadcasts(app, "personas") != 1 || len(wake) != 1 || len(fetches) != 0 {
+		t.Fatalf("report side-effects: wake=%d fetches=%v", len(wake), fetches)
+	}
+	mux := h.routes()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	if code, body := getPersonaFile(t, srv, h.cfg.Token, "aurora/looks/aurora/avatar.svg"); code != 200 || !strings.Contains(body, "<svg") || fetches["example-looks/aurora"] != 1 || fetches["example-looks/pebble"] != 0 {
+		t.Fatalf("single-look fetch: %d %v", code, fetches)
+	}
+	board.set(`{"login":"me","level":4,"newbie":{"status":"passed"}}`)
+	h.refreshPersonaTiers(ctx)
+	tier, _ := shownTier(t, srv, h.cfg.Token, "nwverse")
+	petCode, petBody := getPersonaFile(t, srv, h.cfg.Token, "nwverse/pet/pet.json")
+	_, out := call(t, mux, "GET", "/api/v1/looks", h.cfg.Token, "")
+	if tier != "宇宙奶蛙" || petCode != 200 || !strings.Contains(petBody, `"clips"`) || lookByID(t, out, "aurora") == nil || lookByID(t, out, "pebble") == nil || fetches["example-looks/aurora"] != 1 || fetches["example-looks/pebble"] != 1 || fetches["custom-looks/nwverse"] != 1 {
+		t.Fatalf("tiered/cache: tier=%q pet=%d fetches=%v", tier, petCode, fetches)
+	}
+	bA := bundles["example-looks/aurora"]
+	bA.Files = maps.Clone(bA.Files)
+	bA.Files["looks/aurora/avatar.svg"] = []byte(strings.Replace(string(bA.Files["looks/aurora/avatar.svg"]), "</svg>", `<circle r="2"/></svg>`, 1))
+	bA.Digest = extension.LookPackageDigest(bA.Files)
+	mu.Lock()
+	bundles["example-looks/aurora"] = bA
+	mu.Unlock()
+	upd := slices.Clone(allRefs)
+	upd[0].Digest = bA.Digest
+	reportRefs(upd)
+	code2, body2 := getPersonaFile(t, srv, h.cfg.Token, "aurora/looks/aurora/avatar.svg")
+	upd[0].Digest = strings.Repeat("0", 64)
+	reportRefs(upd)
+	codeBad, _ := getPersonaFile(t, srv, h.cfg.Token, "aurora/looks/aurora/avatar.svg")
+	if code2 != 200 || !strings.Contains(body2, `<circle r="2"`) || broadcasts(app, "personas") != 2 || fetches["example-looks/aurora"] != 3 || codeBad != 404 {
+		t.Fatalf("digest update/mismatch: code2=%d codeBad=%d fetches=%v", code2, codeBad, fetches)
+	}
+	if n := waitExtReportBytes(t, store); n >= 16<<10 {
+		t.Fatalf("persisted LookRefs too large: %d", n)
+	}
+	h2 := newTestHub(t)
+	h2.store = store
+	h2.loadExtReport(ctx)
+	extTokensOf(t, h2).on(extwire.HubLookBundle, func(json.RawMessage) (any, error) { return bundles["custom-looks/nwverse"], nil })
+	if p, err := h2.personaPackage("nwverse"); err != nil || p.files["pet/pet.json"] == 0 {
+		t.Fatalf("reloaded LookRefs: %v", err)
+	}
+}
+
+func TestManagerHelloWithColdExtensionLookRefDoesNotDeadlock(t *testing.T) {
+	ctx, h, st := t.Context(), newTestHub(t), newSignInTestStore()
+	h.store, h.bus.idents = st, st
+	tok, err := h.createBusToken(ctx, assistantwire.AssistantID, defaultBuiltinMgrName)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-	if !strings.Contains(resp.Header.Get("Content-Security-Policy"), "default-src 'none'") || !strings.Contains(resp.Header.Get("Cache-Control"), "immutable") {
-		t.Fatalf("%v", resp.Header)
+	lp := lookReport(t, exampleLooksDir(t), "aurora")[0]
+	digest := extension.LookPackageDigest(lp.Files)
+	ref := extwire.LookRef{Extension: lp.Extension, ExtensionName: lp.ExtensionName, Version: lp.Version, Item: extwire.LookItemJSON(lp.Item), Digest: digest}
+	bundle := extwire.LookBundle{Extension: lp.Extension, ExtensionName: lp.ExtensionName, Version: lp.Version, Item: extwire.LookItemJSON(lp.Item), Digest: digest, Files: lp.Files}
+	_ = st.PutSetting(ctx, extReportKey, extwire.Report{LookRefs: []extwire.LookRef{ref}})
+	_ = st.PutSetting(ctx, lookKey, lookChoice{ID: "aurora", UpdatedAt: time.Now().UTC()})
+	h.loadExtReport(ctx)
+	srv := serveTestBusHub(t, h)
+	helloed := make(chan struct{})
+	var helloOnce sync.Once
+	var hubCallsDuringHello, totalBundleCalls atomic.Int32
+	hellos, updates := make(chan busHelloReply, 4), make(chan assistantwire.Hello, 8)
+	waitHello := func(reqCtx context.Context, count bool) error {
+		select {
+		case <-helloed:
+			return nil
+		default:
+			if count {
+				hubCallsDuringHello.Add(1)
+			}
+			select {
+			case <-helloed:
+				return nil
+			case <-reqCtx.Done():
+				return reqCtx.Err()
+			}
+		}
 	}
-	if code, _ := getPersonaFile(t, srv, master, "aurora/persona-extension.json"); code != 404 {
-		t.Fatalf("the manifest: %d", code)
+	client := &bus.Client{
+		Hub: srv.URL, Token: tok, HelloMethod: assistantwire.MethodHello, Backoff: 20 * time.Millisecond, MaxBackoff: 100 * time.Millisecond,
+		HelloParams: func() any {
+			return map[string]any{"id": assistantwire.AssistantID, "host": "box", "os": "linux", "arch": "amd64", "deploy": "service", "version": "test", "capabilities": []string{assistantwire.CapabilityConfigOwn}}
+		},
+		OnHello: func(res json.RawMessage) error {
+			var reply busHelloReply
+			if err := json.Unmarshal(res, &reply); err != nil {
+				return err
+			}
+			helloOnce.Do(func() { close(helloed) })
+			hellos <- reply
+			return nil
+		},
+		OnRequest: func(reqCtx context.Context, method string, params json.RawMessage) (any, error) {
+			if err := waitHello(reqCtx, method == extwire.MethodHubCall); err != nil {
+				return nil, err
+			}
+			var hc extwire.HubCall
+			if method == extwire.MethodHubCall && json.Unmarshal(params, &hc) == nil && hc.Method == extwire.HubLookBundle {
+				totalBundleCalls.Add(1)
+				return bundle, nil
+			}
+			if method == assistantwire.MethodTools {
+				return assistantwire.ToolsResult{}, nil
+			}
+			return nil, &rpc.Error{Code: bus.CodeUnknownMethod, Message: method}
+		},
+		OnEvent: func(event string, params json.RawMessage) {
+			var u assistantwire.Hello
+			if event == assistantwire.EventUpdated && json.Unmarshal(params, &u) == nil {
+				updates <- u
+			}
+		},
 	}
-	if code, _ := getPersonaFile(t, srv, master, "aurora/persona.json"); code != 200 {
-		t.Fatalf("its made persona.json: %d", code)
+	runCtx, cancel := context.WithCancel(ctx)
+	runDone, start := make(chan struct{}), time.Now()
+	go func() { _ = client.Run(runCtx); close(runDone) }()
+	t.Cleanup(func() { cancel(); <-runDone })
+	var reply busHelloReply
+	select {
+	case reply = <-hellos:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("manager.hello deadlocked (during=%d)", hubCallsDuringHello.Load())
 	}
-
-	// Chosen: stored, every app told.
-	if code, out := call(t, mux, "PUT", "/api/v1/looks/current", master, `{"id": "nope"}`); code != 404 {
-		t.Fatalf("%d %v", code, out)
+	var item extension.LookItem
+	_ = json.Unmarshal(lp.Item, &item)
+	if want := personas.LocalizedLookName(item.Name, item.Names, h.userLang()); time.Since(start) > time.Second || hubCallsDuringHello.Load() != 0 || totalBundleCalls.Load() != 0 || reply.Hello.AssistantName != want {
+		t.Fatalf("hello took=%v during=%d bundles=%d name=%q want=%q", time.Since(start), hubCallsDuringHello.Load(), totalBundleCalls.Load(), reply.Hello.AssistantName, want)
 	}
-	code, cur := call(t, mux, "PUT", "/api/v1/looks/current", master, `{"id": "aurora"}`)
-	if code != 200 || cur["id"] != "aurora" || cur["effective"] != "aurora" || cur["updated_at"] == nil {
-		t.Fatalf("%d %v", code, cur)
+	item.Name, item.Names = "极光新版", map[string]string{"en": "Aurora Next", "ja": "オーロラ新"}
+	updatedRef := ref
+	updatedRef.Item, _ = json.Marshal(item)
+	if err := client.Notify(extwire.EventReport, extwire.Report{LookRefs: []extwire.LookRef{updatedRef}}); err != nil {
+		t.Fatalf("send extensions.report: %v", err)
 	}
-	if n := broadcasts(app, "look"); n != 1 {
-		t.Fatalf("%d look broadcasts", n)
+	wantUpdated := personas.LocalizedLookName(item.Name, item.Names, h.userLang())
+	for deadline := time.After(3 * time.Second); ; {
+		select {
+		case u := <-updates:
+			if u.AssistantName == wantUpdated {
+				goto updatedOK
+			}
+		case <-deadline:
+			t.Fatalf("missing manager.updated AssistantName=%q", wantUpdated)
+		}
 	}
-	// A device moving its old choice up does not overwrite one already on the hub.
-	if _, cur := call(t, mux, "PUT", "/api/v1/looks/current", master, `{"id": "persona", "if_unset": true}`); cur["id"] != "aurora" {
-		t.Fatalf("%v", cur)
+updatedOK:
+	// While managerHello reply is pending with cold LookCache, concurrent look fetches and resolveSignInIdentity degrade promptly without extensions.hub_call.
+	conn, pendingAt := h.busConnOf(assistantwire.AssistantID), time.Now()
+	conn.helloReplyPending.Store(1)
+	if _, err := h.fetchExtensionLookBundle(assistantwire.AssistantID, updatedRef, "aurora"); err == nil || !strings.Contains(err.Error(), errLookManagerHandshakePending.Error()) {
+		t.Fatalf("fetchExtensionLookBundle during pending hello = %v", err)
 	}
-	if n := broadcasts(app, "look"); n != 0 {
-		t.Fatal("nothing changed: no broadcast")
+	if res := h.resolveSignInIdentity(ctx, i18n.En, ""); res.identity.LookID != extension.DefaultLook || res.identity.AssistantName != defaultBrandName || totalBundleCalls.Load() != 0 || time.Since(pendingAt) > 200*time.Millisecond {
+		t.Fatalf("resolveSignInIdentity during pending hello = %+v bundles=%d elapsed=%v", res.identity, totalBundleCalls.Load(), time.Since(pendingAt))
 	}
-
-	// Switched off: the choice stays, the default shows; on again, back.
-	reportLooks(h, lookReport(t, dir, "pebble"))
-	_, out = call(t, mux, "GET", "/api/v1/looks", master, "")
-	if c := out["current"].(map[string]any); c["id"] != "aurora" || c["effective"] != "persona" || lookByID(t, out, "aurora") != nil {
-		t.Fatalf("%v", out)
-	}
-	reportLooks(h, both)
-	_, out = call(t, mux, "GET", "/api/v1/looks", master, "")
-	if c := out["current"].(map[string]any); c["effective"] != "aurora" {
-		t.Fatalf("%v", c)
-	}
-
-	// Removed: back to the default for good.
-	_ = broadcasts(app, "look")
-	reportLooks(h, nil)
-	h.looksGone(context.Background(), []string{"aurora", "pebble"}) // extensions.looks_gone
-	_, out = call(t, mux, "GET", "/api/v1/looks", master, "")
-	if c := out["current"].(map[string]any); c["id"] != "persona" || c["effective"] != "persona" || len(out["looks"].([]any)) != 1 {
-		t.Fatalf("%v", out)
-	}
-	if n := broadcasts(app, "look"); n != 1 {
-		t.Fatalf("%d look broadcasts after the removal", n)
+	conn.helloReplyPending.Store(0)
+	if res := h.resolveSignInIdentity(ctx, i18n.En, ""); res.identity.LookID != "aurora" || res.identity.AssistantName != "Aurora Next" || totalBundleCalls.Load() != 1 {
+		t.Fatalf("post-hello signIn=%+v bundles=%d", res.identity, totalBundleCalls.Load())
 	}
 }

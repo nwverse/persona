@@ -103,7 +103,7 @@ func SettingDecisionClass(key, action string, hasFields bool) DecisionClass {
 		return DecisionIrreversible
 	}
 	switch key {
-	case "assistant.delivery_gate", "assistant.done_needs_delivery", "inbox.agent.machine":
+	case "assistant.delivery_gate", "assistant.done_needs_delivery", "assistant.machine_id", "inbox.agent.machine":
 		return DecisionInPerson
 	case "assistant.recording_audio_days",
 		"assistant.recording_text_days",
@@ -164,7 +164,6 @@ func SettingDecisionClass(key, action string, hasFields bool) DecisionClass {
 		key == "assistant.interject_background",
 		strings.HasPrefix(key, "assistant.todos_v2_"),
 		strings.HasPrefix(key, "assistant.todos_v2."),
-		key == "assistant.kb_topics",
 		key == "assistant.meeting_attendance_default",
 		key == "assistant.task_workspace_preference",
 		key == "assistant.agent_reply_wake_default",
@@ -175,6 +174,7 @@ func SettingDecisionClass(key, action string, hasFields bool) DecisionClass {
 		key == "agents.blocked_claude_dirs",
 		key == "agents.blocked_codex_dirs",
 		key == "agents.op_guard",
+		key == "agents.model_run_slots",
 		strings.HasPrefix(key, "extension."):
 		return DecisionOwnerKnows
 	}

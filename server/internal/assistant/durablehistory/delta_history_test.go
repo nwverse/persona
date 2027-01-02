@@ -136,6 +136,15 @@ func (n *deltaNode) handoffCalls() int {
 	return count
 }
 
+func (n *deltaNode) checkSummaryRequest(t *testing.T) {
+	t.Helper()
+	for _, call := range n.snapshot() {
+		if call.method == assistantwire.DeviceAssistantHandoff && (call.raw["summary_only"] != true || call.raw["session_id"] != "s1") {
+			t.Fatalf("unexpected summary request: %v", call.raw)
+		}
+	}
+}
+
 func (n *deltaNode) setAnswer(fn func(context.Context, Params) (any, error)) {
 	n.mu.Lock()
 	n.fn = fn
@@ -1090,6 +1099,7 @@ func TestHistoryDeltaCompactRefreshSummary(t *testing.T) {
 	if node.handoffCalls() != 1 {
 		t.Fatalf("handoff summary calls = %d, want 1", node.handoffCalls())
 	}
+	node.checkSummaryRequest(t)
 	host.SetDevices(assistantwire.Device{ID: "pc", Online: false, Reachable: false})
 	raw, handled, err := c.Answer(t.Context(), "pc", assistantwire.DeviceAssistantHandoff, json.RawMessage(`{"session_id":"s1"}`))
 	if err != nil || !handled {
@@ -1379,7 +1389,7 @@ func TestHistorySyncEarlyExitRequiresSummaryKnown(t *testing.T) {
 		}, nil
 	})
 	node.setHandoffAnswer(func(context.Context, Params) (any, error) {
-		return map[string]any{"summary": "early sync summary"}, nil
+		return map[string]any{"summary": "early sync summary", "recent": []map[string]string{{"role": "user", "text": "legacy turn"}}}, nil
 	})
 	if err := c.Sync(t.Context(), st, "pc", proto.Session{SessionID: "s1", Assistant: true, Rev: 100}); err != nil {
 		t.Fatal(err)
@@ -1388,6 +1398,7 @@ func TestHistorySyncEarlyExitRequiresSummaryKnown(t *testing.T) {
 	if !h.SummaryKnown || h.Summary != "early sync summary" {
 		t.Fatalf("Sync early-exited with unknown summary: %+v", h)
 	}
+	node.checkSummaryRequest(t)
 	if node.handoffCalls() != 1 {
 		t.Fatalf("handoff calls = %d, want 1", node.handoffCalls())
 	}

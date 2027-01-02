@@ -122,7 +122,7 @@ func (w *weeklyRunner) commitLocked(publish bool) error {
 		return err
 	}
 	if publish {
-		w.c.Publish()
+		w.c.PublishBackground()
 		if err := w.c.truncateLiveDeltaAfterPublish(drainSeq); err != nil {
 			return err
 		}
@@ -396,7 +396,7 @@ func (c *Curator) RunWeekly(ctx context.Context, week string, dry bool) (*store.
 				if retiered, rerr := c.St.RetierIfNeededLocked(); rerr != nil {
 					c.logf("weekly pre-stage cold re-tier: %v", rerr)
 				} else if retiered {
-					c.Publish()
+					c.PublishBackground()
 				}
 			}
 			c.St.Unlock()
@@ -544,7 +544,9 @@ func (c *Curator) RunWeekly(ctx context.Context, week string, dry bool) (*store.
 					it.Status = "dormant"
 				}
 			case store.Fact:
-				if it.Status == "active" && !it.Pinned && it.LastSeen < addDays(today, -c.Config().StaleDays) {
+				if (it.Status == "active" || it.Status == "candidate" || it.Status == "stale") && itemPastDeadline(it, today) {
+					it.Status = "dormant"
+				} else if it.Status == "active" && !it.Pinned && it.LastSeen < addDays(today, -c.Config().StaleDays) {
 					it.Status = "stale"
 				}
 			}
@@ -810,6 +812,7 @@ func (c *Curator) RunWeekly(ctx context.Context, week string, dry bool) (*store.
 		owner := getOwner()
 		c.St.Lock()
 		b := c.builder(today, owner)
+		run.Counts["graph_people_excluded"] = b.ExcludeInvalidPeople()
 		run.Counts["graph_staled"] = b.Age(today, c.Config().StaleDays, addDays)
 		for _, pair := range b.SameNameCandidates() {
 			from, into := c.St.S.Graph.Nodes[pair[0]], c.St.S.Graph.Nodes[pair[1]]
@@ -1330,12 +1333,21 @@ func (c *Curator) applyItemClusterLocked(byID map[string]*store.Item, out schema
 		var ids []string
 		var ev []store.Evidence
 		for _, id := range cf.IDs {
-			if it := byID[id]; it != nil && it.Status != "merged" {
+			if it := byID[id]; it != nil && it.Status != "merged" && !slices.Contains(ids, id) {
 				ids = append(ids, id)
 				ev = append(ev, it.Evidence...)
 			}
 		}
 		if len(ids) < 2 {
+			continue
+		}
+		progress := true
+		for i, id := range ids {
+			for _, other := range ids[i+1:] {
+				progress = progress && itemStatusProgresses(byID[id], byID[other])
+			}
+		}
+		if progress {
 			continue
 		}
 		sort.Strings(ids)

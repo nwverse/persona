@@ -49,6 +49,12 @@ nonisolated extension Interaction {
     /// Whether the phone passes it to the watch: not an MCP form or link, which the watch can't fill in, and which a
     /// watch build from before the kind would fail to decode, losing the whole summary with it.
     var showsOnWatch: Bool { kind != .elicitation }
+
+    /// Under a card on the watch: the task its agent works on, else the bot and which of its chats asks, else its session's title.
+    func watchPlace(_ session: Session?) -> String {
+        if let taskTitle { return String(localized: "Task · \(taskTitle)") }
+        return botLine(session) ?? sessionTitle ?? ""
+    }
 }
 
 /// What the watch needs to render without its own WebSocket: live sessions and pending interactions.
@@ -841,7 +847,8 @@ final class WatchSync: NSObject, WCSessionDelegate {
         #if os(watchOS)
         let failed = error != nil
         if let header = RecordingDayHeader(userInfo: fileTransfer.file.metadata) {
-            Task { @MainActor in WatchDayTransfer.shared.finished(header, failed: failed) }
+            let attempt = fileTransfer.file.metadata?[RecordingDayContract.fileAttemptKey] as? Double ?? 0
+            Task { @MainActor in WatchDayTransfer.shared.finished(header, failed: failed, attempt: attempt) }
             return
         }
         guard let transfer = RecordingTransfer(dictionary: fileTransfer.file.metadata) else { return }

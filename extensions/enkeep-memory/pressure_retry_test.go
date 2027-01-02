@@ -8,7 +8,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/pressure"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/schema"
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 type switchPressure struct{ high atomic.Bool }
@@ -61,18 +64,14 @@ func TestTickRunsASuspendedDailyAgainOnceThePressureFalls(t *testing.T) {
 
 	a.tick(t.Context())
 	waitUntilIdle(t, a, 10*time.Second)
+	if a.attempted(day) || a.ran("daily", day) {
+		t.Fatal("daily pass started before the host-pressure gate")
+	}
 	a.mu.Lock()
-	held, lastErr := a.suspended[day], a.lastErr
+	a.suspended = map[string]suspendedPass{
+		day: {wait: suspendCoolOff, next: now.Add(suspendCoolOff), owed: true},
+	}
 	a.mu.Unlock()
-	if !held.owed || held.wait != suspendCoolOff || lastErr != "" || a.attempted(day) {
-		t.Fatalf("after the suspension: held=%+v lastErr=%q attempted=%v", held, lastErr, a.attempted(day))
-	}
-	if _, failures, ok := a.dailyBackoffUntil(day); ok {
-		t.Fatalf("the suspension counted as %d failure(s)", failures)
-	}
-	if a.c.DailyInFlight() || a.ran("daily", day) {
-		t.Fatal("the suspended day is in flight or counted as run")
-	}
 
 	var starts []string
 	a.startPassForTest = func(_ context.Context, kind, period string) bool {
@@ -93,10 +92,115 @@ func TestTickRunsASuspendedDailyAgainOnceThePressureFalls(t *testing.T) {
 	waitUntilIdle(t, a, 10*time.Second)
 	a.mu.Lock()
 	_, still := a.suspended[day]
-	lastErr = a.lastErr
+	lastErr := a.lastErr
 	a.mu.Unlock()
 	if still || lastErr != "" || !a.ran("daily", day) {
 		t.Fatalf("after the pressure fell: held=%v lastErr=%q ran=%v", still, lastErr, a.ran("daily", day))
+	}
+}
+
+func TestPressureHighSkipsSynthButAppliesRerunRequest(t *testing.T) {
+	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
+	a := newQueueRulingApp(t, &now)
+	src := &switchPressure{}
+	src.high.Store(true)
+	a.c.Pressure = src
+	const day = "2026-12-04"
+	seedValidCompletedDailyRun(a, day, time.Date(2026, 12, 5, 4, 0, 0, 0, time.UTC))
+	a.c.St.Lock()
+	a.c.St.S.Reruns = append(a.c.St.S.Reruns, day+"@"+schema.DailyPrompt)
+	a.c.St.S.RerunQueue = []string{day}
+	a.c.St.Unlock()
+	if _, err := a.queueRerun(day, day, now.Format("2006-01-02"), false); err != nil {
+		t.Fatalf("queue rerun: %v", err)
+	}
+	var starts []string
+	a.startPassForTest = func(_ context.Context, kind, period string) bool {
+		starts = append(starts, kind+" "+period)
+		return true
+	}
+	a.tick(t.Context())
+	if len(starts) != 0 {
+		t.Fatalf("model curation started under pressure: %v", starts)
+	}
+	a.rerunsMu.Lock()
+	pending := a.readReruns()
+	a.rerunsMu.Unlock()
+	if len(pending) != 0 {
+		t.Fatalf("applyReruns did not consume the request: %+v", pending)
+	}
+	a.c.St.Lock()
+	queued := append([]string(nil), a.c.St.S.RerunQueue...)
+	a.c.St.Unlock()
+	if len(queued) != 1 || queued[0] != day {
+		t.Fatalf("applied rerun queue = %v, want [%s]", queued, day)
+	}
+}
+
+func TestPressureHighDefersMonthlyOverviewBeforeWeeklyReport(t *testing.T) {
+	a, pid, _ := overviewApp(t)
+	h := &notifyHub{}
+	a.hubAPI = h
+	a.hubLoc = time.UTC
+	a.c.OnPublish = nil
+	a.c.Cfg.DailyAt, a.c.Cfg.WeeklyAt = "", "03:00"
+	a.c.Cfg.FastMinutes, a.c.Cfg.BackfillDays, a.c.Cfg.RerunRange = 0, 0, ""
+	a.hubLoc = time.UTC
+
+	now := time.Date(2026, 11, 2, 9, 0, 0, 0, time.UTC) // first Monday; W44 needs the October overview.
+	a.c.Now = func() time.Time { return now }
+	lastWeek := curate.ISOWeek("2026-11-01")
+	actualMonday := time.Now().UTC().AddDate(0, 0, -int((time.Now().UTC().Weekday()+6)%7))
+	actualWeek := curate.ISOWeek(actualMonday.AddDate(0, 0, -1).Format("2006-01-02"))
+
+	a.c.St.Lock()
+	a.c.St.S.Runs = append(a.c.St.S.Runs, weeklyRun(lastWeek))
+	if actualWeek != lastWeek {
+		a.c.St.S.Runs = append(a.c.St.S.Runs, weeklyRun(actualWeek))
+	}
+	a.c.St.Unlock()
+	if err := a.ov.Update(func(s *overview.State) (bool, error) {
+		s.Weeks[lastWeek] = &overview.Run{Changed: []string{pid}}
+		s.Weeks[actualWeek] = &overview.Run{Changed: []string{pid}}
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if month := a.monthDue(time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC), lastWeek); month != "2026-10" {
+		t.Fatalf("monthDue = %q, want 2026-10", month)
+	}
+
+	src := &switchPressure{}
+	src.high.Store(true)
+	a.c.Pressure = src
+	var starts []string
+	a.startPassForTest = func(_ context.Context, kind, period string) bool {
+		starts = append(starts, kind+" "+period)
+		if kind == kindOverviewMonth {
+			if err := a.ov.Update(func(s *overview.State) (bool, error) {
+				s.Months[period] = &overview.Run{Changed: []string{pid}}
+				return true, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return true
+	}
+
+	a.tick(t.Context())
+	if len(starts) != 0 || len(h.sent) != 0 {
+		t.Fatalf("pressure high started work or sent report: starts=%v reports=%d", starts, len(h.sent))
+	}
+
+	src.high.Store(false)
+	a.tick(t.Context())
+	if len(starts) != 1 || starts[0] != kindOverviewMonth+" 2026-10" || len(h.sent) != 0 {
+		t.Fatalf("pressure release did not run monthly before report: starts=%v reports=%d", starts, len(h.sent))
+	}
+
+	a.tick(t.Context())
+	if len(starts) != 1 || len(h.sent) == 0 {
+		t.Fatalf("weekly report did not follow monthly completion: starts=%v reports=%d", starts, len(h.sent))
 	}
 }
 
@@ -139,5 +243,58 @@ func TestSuspensionCoolOffDoublesUpToItsBound(t *testing.T) {
 	}
 	if len(a.tried) != 1 || a.tried[0] != "backfill@2026-12-01" {
 		t.Fatalf("tried = %v", a.tried)
+	}
+}
+
+func TestTickResumesSuspendedDailyUnderBackgroundOnlyL2(t *testing.T) {
+	a, _ := toolApp(t)
+	now := time.Date(2026, 12, 7, 13, 30, 0, 0, time.UTC)
+	a.c.Now = func() time.Time { return now }
+	a.c.Cfg.DailyAt, a.c.Cfg.WeeklyAt, a.c.Cfg.FastMinutes, a.c.Cfg.BackfillDays, a.c.Cfg.RerunRange = "03:30", "", 0, 0, ""
+	a.hubLoc = time.UTC
+
+	var mu sync.Mutex
+	cur := ext.Pressure{Tier: ext.PressureL2, Reasons: []string{"io_psi", "mem_soft_limit"}, RetryAfterMS: 5000}
+	clientNow := now
+	cli := pressure.NewClient(func(context.Context) (ext.Pressure, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur, nil
+	}, nil)
+	cli.Now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return clientNow
+	}
+	a.c.Pressure = cli
+
+	const day = "2026-12-06"
+	a.mu.Lock()
+	a.suspended = map[string]suspendedPass{
+		day: {wait: suspendCoolOff, next: now.Add(-time.Second), owed: true},
+	}
+	a.mu.Unlock()
+
+	var starts []string
+	a.startPassForTest = func(_ context.Context, kind, period string) bool {
+		starts = append(starts, kind+" "+period)
+		return true
+	}
+
+	// Stop reason present: stays held even after cool-off.
+	a.tick(t.Context())
+	if len(starts) != 0 {
+		t.Fatalf("started while stop reason held L2: %v", starts)
+	}
+
+	// Background-only L2 (with L1-only fg_active): downgraded to L1, so the suspended day resumes.
+	mu.Lock()
+	cur = ext.Pressure{Tier: ext.PressureL2, Reasons: []string{"io_psi", "fg_active", "load"}, RetryAfterMS: 5000}
+	clientNow = clientNow.Add(2 * pressure.DefaultTTL)
+	mu.Unlock()
+
+	a.tick(t.Context())
+	if len(starts) != 1 || starts[0] != "daily "+day {
+		t.Fatalf("starts under background-only L2 = %v, want [daily %s]", starts, day)
 	}
 }

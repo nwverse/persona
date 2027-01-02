@@ -12,8 +12,11 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -55,22 +58,22 @@ func TestInboxGitHubLegacyLastAliasesWithoutActivity(t *testing.T) {
 	cfg.Sources = []string{"github"}
 	b := &h.Service.inbox
 	b.Hold()
-	var original []*InboxItem
+	var original []*record.InboxItem
 	for _, seed := range legacy {
-		it := b.look().Items()[connectorInboxItemID("github", seed.Thread, seed.Last)]
+		it := b.look().Items()[source.ItemID("github", seed.Thread, seed.Last)]
 		if it == nil {
 			b.Release()
 			t.Fatalf("legacy thread %s was not admitted", seed.Thread)
 		}
 		it.Read = true
-		it.TodoForward = &InboxTodoForward{TodoID: "synthetic-task", Status: TodoForwardSent, Last: it.Last}
+		it.TodoForward = &record.InboxTodoForward{TodoID: "synthetic-task", Status: TodoForwardSent, Last: it.Last}
 		replyPolicySetReviewSnapshot(it, cfg, true)
 		it.ReplyClassifiedOf = record.ReplyPolicyContentVersion(it)
-		it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: "Thanks for the review",
+		it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestReply, Text: "Thanks for the review",
 			SourceOf: record.SuggestionReplyTarget(it), ReplyClassifiedOf: it.ReplyClassifiedOf, ReplyPolicy: record.CloneReplyPolicySnapshot(it.ReplyPolicy)}
-		it.Handoffs = []InboxHandoff{{MachineID: "box", SessionID: "sec00001", SourceOf: it.Suggestion.SourceOf}}
-		it.SuggestionAttempts = []*InboxSuggestionAttempt{
-			{Version: 1, Status: suggestionFailed, Retryable: true, ClientID: recoveryFirstID, Proposal: record.CopySuggestion(it.Suggestion),
+		it.Handoffs = []assistantwire.InboxHandoff{{MachineID: "box", SessionID: "sec00001", SourceOf: it.Suggestion.SourceOf}}
+		it.SuggestionAttempts = []*record.InboxSuggestionAttempt{
+			{Version: 1, Status: record.SuggestionFailed, Retryable: true, ClientID: recoveryFirstID, Proposal: record.CopySuggestion(it.Suggestion),
 				Target: it.Suggestion.SourceOf, ContentVersion: it.ReplyClassifiedOf, Category: it.ReplyPolicy.Category,
 				Route: it.ReplyPolicy.Route, PolicyRevision: it.ReplyPolicy.PolicyRevision, Reviewed: true},
 		}
@@ -83,7 +86,7 @@ func TestInboxGitHubLegacyLastAliasesWithoutActivity(t *testing.T) {
 		survivor.MergedFrom = append(survivor.MergedFrom, InboxMergeRef{ID: member.ID, Source: member.Source})
 	}
 	b.Release()
-	if failed := h.Service.saveInbox(ctx, original); len(failed) != 0 {
+	if failed := h.Service.inbox.Save(ctx, h.Service.inbox.inboxRefs(original)); len(failed) != 0 {
 		t.Fatalf("saving the legacy items: %v", failed)
 	}
 
@@ -186,13 +189,13 @@ func TestInboxGitHubLegacyLastPreservesOrdinaryMoves(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			b := newHeldInbox()
 			initial := thing(githubHandoffLast(now, "review:201"), now)
-			it := b.applyConnector("github", "GitHub", []connector.InboxThing{initial}, now)[0]
+			it := b.bare().ApplyConnector("github", "GitHub", []connector.InboxThing{initial}, now, false)[0]
 			it.Read = true
 			count := it.Count
 			move := initial
 			move.At = now.Add(tc.offset)
 			move.Last, move.LegacyLast = githubHandoffLast(move.At, tc.ids...), tc.legacy
-			changed := b.applyConnector("github", "GitHub", []connector.InboxThing{move}, now)
+			changed := b.bare().ApplyConnector("github", "GitHub", []connector.InboxThing{move}, now, false)
 			if len(changed) != 1 || changed[0] != it || it.Read || it.Count != count+1 || it.Last != move.Last || it.LastAlias != "" {
 				t.Fatalf("ordinary move did not update the open item: %+v", changed)
 			}
@@ -211,20 +214,20 @@ func TestInboxGitHubLegacyLastPreservesSurvivorMoves(t *testing.T) {
 	for _, action := range []string{"keep merged", "undo", "remerge"} {
 		t.Run(action, func(t *testing.T) {
 			b := newHeldInbox()
-			it := b.applyConnector("github", "GitHub", []connector.InboxThing{old}, now)[0]
+			it := b.bare().ApplyConnector("github", "GitHub", []connector.InboxThing{old}, now, false)[0]
 			memberAt := prAt.Add(-time.Minute)
-			member := &InboxItem{ID: "member", StartedAt: memberAt, UpdatedAt: memberAt, Count: 1}
+			member := &record.InboxItem{ID: "member", StartedAt: memberAt, UpdatedAt: memberAt, Count: 1}
 			b.look().Items()[member.ID] = member
-			b.Merge([]*InboxItem{it, member}, prAt)
+			b.Merge([]*record.InboxItem{it, member}, prAt)
 			it.VisibilityContentRefs = nil // Old merges predate these durable references.
 			member.UpdatedAt = now
-			b.FollowMerged([]*InboxItem{member}, now)
+			b.FollowMerged([]*record.InboxItem{member}, now)
 			switch action {
 			case "remerge":
 				later := now.Add(time.Second)
-				newSurvivor := &InboxItem{ID: "new-survivor", StartedAt: later, UpdatedAt: later, Count: 1}
+				newSurvivor := &record.InboxItem{ID: "new-survivor", StartedAt: later, UpdatedAt: later, Count: 1}
 				b.look().Items()[newSurvivor.ID] = newSurvivor
-				b.Merge([]*InboxItem{it, newSurvivor}, later)
+				b.Merge([]*record.InboxItem{it, newSurvivor}, later)
 			case "undo":
 				b.Unmerge(it, now)
 			}
@@ -236,7 +239,7 @@ func TestInboxGitHubLegacyLastPreservesSurvivorMoves(t *testing.T) {
 			}
 			it.Read = true
 			count := it.Count
-			changed := b.applyConnector("github", "GitHub", []connector.InboxThing{move}, now)
+			changed := b.bare().ApplyConnector("github", "GitHub", []connector.InboxThing{move}, now, false)
 			if len(changed) != 1 || changed[0] != it || it.Read || it.Count != count+1 || it.Last != move.Last || it.LastAlias != "" {
 				t.Fatalf("reply did not advance the survivor: %+v", it)
 			}
@@ -245,14 +248,14 @@ func TestInboxGitHubLegacyLastPreservesSurvivorMoves(t *testing.T) {
 }
 
 // seedGitHubAliasRollback sets up an alias and a separate unmuted thread to trigger the routing check.
-func seedGitHubAliasRollback(t *testing.T, tags ...connector.Tag) (*inboxHub, *InboxItem, connector.InboxThing, connector.InboxThing) {
+func seedGitHubAliasRollback(t *testing.T, tags ...connector.Tag) (*inboxHub, *record.InboxItem, connector.InboxThing, connector.InboxThing) {
 	t.Helper()
 	h := newInboxHub(t)
 	at := time.Now().UTC().Truncate(time.Second)
 	old := thing(githubHandoffLast(at, "review:201"), at)
 	old.Tags = tags
 	collectGitHubInbox(t, h.Service, old)
-	it := wakeSlotsStateTestItem(t, h.Service, connectorInboxItemID("github", old.Thread, old.Last))
+	it := wakeSlotsStateTestItem(t, h.Service, source.ItemID("github", old.Thread, old.Last))
 	move := old
 	move.LegacyLast, move.Last = old.Last, githubHandoffLast(at, "review-comment:202", "review:201")
 	other := thing("other review", at)
@@ -292,13 +295,13 @@ func TestInboxGitHubLegacyLastMuteRollback(t *testing.T) {
 	b := &h.Service.inbox
 	b.Hold()
 	arrived := it.ArrivedAt
-	b.look().SetMutes([]InboxMute{{Source: "github", Tag: tag.Key, Value: tag.Value}})
+	b.look().SetMutes([]ledger.InboxMute{{Source: "github", Tag: tag.Key, Value: tag.Value}})
 	b.Release()
 	inboxWriteFails(h.st, true)
 	collectGitHubDuringRouting(t, h, func(context.Context) {
 		b.Hold()
 		defer b.Release()
-		if it.DoneAt == nil || it.LastAlias != move.Last || !b.Held().Round().Changing(it) {
+		if it.DoneAt == nil || it.LastAlias != move.Last || !b.look().Round().Changing(it) {
 			t.Fatal("the aliased row filed by the mute must still have an open round write during routing")
 		}
 	}, move, other)
@@ -322,17 +325,17 @@ func TestInboxGitHubLegacyLastRollbackKeepsConcurrentReply(t *testing.T) {
 		it.Done(at, "replied")
 		b.Settle(w)
 		b.Release()
-		if failed := h.Service.saveWrites(ctx, []*ledger.Write{w}, "its reply"); len(failed) != 0 {
+		if failed := h.Service.inbox.SaveWrites(ctx, []*ledger.Write{w}, "its reply"); len(failed) != 0 {
 			t.Fatalf("saving the reply: %v", failed)
 		}
 		inboxWriteFails(h.st, true)
 	}, move, other)
 	b.Hold()
 	defer b.Release()
-	if it.DoneAt == nil || it.DoneBy != "replied" || it.LastAlias != move.Last || !slices.Contains(chainKinds(it), ChainSent) {
+	if it.DoneAt == nil || it.DoneBy != "replied" || it.LastAlias != move.Last || !slices.Contains(chainKinds(it), record.ChainSent) {
 		t.Fatalf("collection rollback undid the saved reply: %+v", it)
 	}
-	if b.Has(connectorInboxItemID("github", other.Thread, other.Last)) {
+	if b.Has(source.ItemID("github", other.Thread, other.Last)) {
 		t.Fatal("the collection did not roll back its failed new row")
 	}
 }
@@ -342,10 +345,10 @@ func TestInboxGitHubLegacyLastRollbackKeepsConcurrentReply(t *testing.T) {
 func TestConnectorThingsBecomeItems(t *testing.T) {
 	h := newInboxHub(t)
 	now := time.Now()
-	apply := func(things ...connector.InboxThing) []*InboxItem {
+	apply := func(things ...connector.InboxThing) []*record.InboxItem {
 		h.Service.inbox.Hold()
 		defer h.Service.inbox.Release()
-		return h.Service.inbox.applyConnector("example", "Example", things, now)
+		return h.Service.inbox.bare().ApplyConnector("example", "Example", things, now, false)
 	}
 
 	if ch := apply(thing("a", now.Add(-time.Hour))); len(ch) != 1 {
@@ -355,8 +358,8 @@ func TestConnectorThingsBecomeItems(t *testing.T) {
 	if it.Source != "example" || it.AccountName != "Example" || it.Connector.Label != "请你 review" || !it.Connector.CanReply || it.Count != 1 {
 		t.Fatalf("%+v %+v", it, it.Connector)
 	}
-	if h.Service.inbox.ruleTier(it) != TierAction {
-		t.Fatalf("rule tier %s", h.Service.inbox.ruleTier(it))
+	if h.Service.inbox.sources.RuleTier(it) != record.TierAction {
+		t.Fatalf("rule tier %s", h.Service.inbox.sources.RuleTier(it))
 	}
 	if ch := apply(thing("a", now.Add(-time.Hour))); len(ch) != 0 {
 		t.Fatal("the same move changed the item")
@@ -384,7 +387,7 @@ func TestConnectorThingsBecomeItems(t *testing.T) {
 	}
 
 	// Old or already read: never an item.
-	old := thing("e", now.Add(-inboxWindow-time.Hour))
+	old := thing("e", now.Add(-source.Window-time.Hour))
 	old.Thread = "example-org/example-repo#1"
 	read := thing("f", now)
 	read.Thread, read.Read = "example-org/example-repo#2", true
@@ -404,10 +407,10 @@ func TestConnectorOlderMoveDoesNotRewind(t *testing.T) {
 		th.Thread, th.Kind = "ci:example-org/example-app@main", "ci_failed"
 		return th
 	}
-	apply := func(things ...connector.InboxThing) []*InboxItem {
+	apply := func(things ...connector.InboxThing) []*record.InboxItem {
 		h.Service.inbox.Hold()
 		defer h.Service.inbox.Release()
-		return h.Service.inbox.applyConnector("example", "Example", things, now)
+		return h.Service.inbox.bare().ApplyConnector("example", "Example", things, now, false)
 	}
 
 	apply(ci(day.Add(15*time.Hour + 11*time.Minute)))
@@ -440,15 +443,15 @@ func TestConnectorMoveOfAHandledItemDoesNotReplaceIt(t *testing.T) {
 	moveAt := func(at time.Time) connector.InboxThing { return thing(at.Format(time.RFC3339), at) }
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
-	h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{moveAt(newer)}, now)
-	var it *InboxItem
+	h.Service.inbox.bare().ApplyConnector("example", "Example", []connector.InboxThing{moveAt(newer)}, now, false)
+	var it *record.InboxItem
 	for _, x := range h.Service.inbox.look().Items() {
 		it = x
 	}
 	it.Count, it.Last, it.UpdatedAt = 2, older.Format(time.RFC3339), older // wound back by an older build
 	it.Done(now, "read")
 
-	if ch := h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{moveAt(newer)}, now); len(ch) != 0 {
+	if ch := h.Service.inbox.bare().ApplyConnector("example", "Example", []connector.InboxThing{moveAt(newer)}, now, false); len(ch) != 0 {
 		t.Fatalf("the handled item's own move changed the inbox: %+v", ch[0])
 	}
 	if len(h.Service.inbox.look().Items()) != 1 || h.Service.inbox.look().Items()[it.ID] != it || it.Open() || it.Count != 2 {
@@ -462,12 +465,12 @@ func TestConnectorThingReadElsewhere(t *testing.T) {
 	now := time.Now()
 	h.Service.inbox.Hold()
 	fyi := thing("a", now)
-	fyi.Tier = TierFYI // the rules make it FYI
-	h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{fyi}, now)
+	fyi.Tier = record.TierFYI // the rules make it FYI
+	h.Service.inbox.bare().ApplyConnector("example", "Example", []connector.InboxThing{fyi}, now, false)
 	it := openItems(h)[0]
 	read := fyi
 	read.Read = true
-	h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{read}, now)
+	h.Service.inbox.bare().ApplyConnector("example", "Example", []connector.InboxThing{read}, now, false)
 	h.Service.inbox.Release()
 	if it.Open() || it.DoneBy != "read" {
 		t.Fatalf("an FYI read on GitHub is still open: %+v", it)
@@ -479,7 +482,7 @@ func TestConnectorThingReadElsewhere(t *testing.T) {
 // older notification read on GitHub. The item at the later run stays unread and open, whatever its tier (#2207
 // review); the same move read elsewhere still counts.
 func TestConnectorOlderThingReadLeavesTheNewerMoveUnread(t *testing.T) {
-	for _, tier := range []connector.Tier{TierAction, TierFYI} {
+	for _, tier := range []connector.Tier{record.TierAction, record.TierFYI} {
 		t.Run(string(tier), func(t *testing.T) {
 			h := newInboxHub(t)
 			now := time.Now()
@@ -491,18 +494,18 @@ func TestConnectorOlderThingReadLeavesTheNewerMoveUnread(t *testing.T) {
 			}
 			h.Service.inbox.Hold()
 			defer h.Service.inbox.Release()
-			h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{ci(notified, false)}, now)
-			h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{ci(later, false)}, now) // the follow-up folded a later run
+			h.Service.inbox.bare().ApplyConnector("example", "Example", []connector.InboxThing{ci(notified, false)}, now, false)
+			h.Service.inbox.bare().ApplyConnector("example", "Example", []connector.InboxThing{ci(later, false)}, now, false) // the follow-up folded a later run
 			it := openItems(h)[0]
 			if it.Last != ci(later, false).Last || it.Read {
 				t.Fatalf("setup: %+v", it)
 			}
-			h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{ci(notified, true)}, now) // after a restart
+			h.Service.inbox.bare().ApplyConnector("example", "Example", []connector.InboxThing{ci(notified, true)}, now, false) // after a restart
 			if it.Read || !it.Open() {
 				t.Fatalf("the item at the later run (Last %s) is read %v, open %v: an older thing read on GitHub marked it", it.Last, it.Read, it.Open())
 			}
-			h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{ci(later, true)}, now)
-			if !it.Read || it.Open() != (tier == TierAction) {
+			h.Service.inbox.bare().ApplyConnector("example", "Example", []connector.InboxThing{ci(later, true)}, now, false)
+			if !it.Read || it.Open() != (tier == record.TierAction) {
 				t.Fatalf("the later run itself read on GitHub: read %v, open %v", it.Read, it.Open())
 			}
 		})
@@ -516,28 +519,28 @@ func TestConnectorNewMoveIsUnreadAfterReadElsewhere(t *testing.T) {
 	now := time.Now()
 	first := thing("a", now.Add(-time.Minute))
 	h.Service.inbox.Hold()
-	h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{first}, now)
+	h.Service.inbox.bare().ApplyConnector("example", "Example", []connector.InboxThing{first}, now, false)
 	it := openItems(h)[0]
 	first.Read = true
-	h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{first}, now)
+	h.Service.inbox.bare().ApplyConnector("example", "Example", []connector.InboxThing{first}, now, false)
 	if !it.Read || !it.Open() {
 		h.Service.inbox.Release()
 		t.Fatal("an action read elsewhere should stay open")
 	}
 	fresh := thing("b", now)
 	fresh.Tier = "" // An ordinary comment leaves its tier to the model.
-	h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{fresh}, now)
+	h.Service.inbox.bare().ApplyConnector("example", "Example", []connector.InboxThing{fresh}, now, false)
 	h.Service.inbox.Release()
 
 	if !h.Service.triageOne(context.Background(), it) {
 		t.Fatal("the new move was not triaged")
 	}
-	if it.Read || !it.Open() || it.Tier != TierFYI {
+	if it.Read || !it.Open() || it.Tier != record.TierFYI {
 		t.Fatalf("new unread content was treated as read: read=%v done_by=%q tier=%q", it.Read, it.DoneBy, it.Tier)
 	}
 	fresh.Read = true
 	h.Service.inbox.Hold()
-	h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{fresh}, now)
+	h.Service.inbox.bare().ApplyConnector("example", "Example", []connector.InboxThing{fresh}, now, false)
 	h.Service.inbox.Release()
 	if !it.Read || it.Open() || it.DoneBy != "read" {
 		t.Fatalf("the new move read elsewhere stayed open: %+v", it)
@@ -552,7 +555,7 @@ func TestConnectorItemsListAndReply(t *testing.T) {
 	h.addConnector(c, false)
 	h.Service.inboxReady(context.Background())
 	h.Service.inbox.Hold()
-	h.Service.inbox.look().Items()["mail:1"] = &InboxItem{ID: "mail:1", Source: "mail", Kind: KindMail, UpdatedAt: time.Now()}
+	h.Service.inbox.look().Items()["mail:1"] = &record.InboxItem{ID: "mail:1", Source: "mail", Kind: record.KindMail, UpdatedAt: time.Now()}
 	h.Service.inbox.Release()
 	h.collectInbox(context.Background(), roundPoll)
 	if n := len(openItems(h)); n != 2 {
@@ -611,13 +614,13 @@ func TestConnectorRulesSettleAndTier(t *testing.T) {
 	old := thing("a", now)
 	old.Thread, old.Tier = "old:1", ""
 	h.Service.inbox.Hold()
-	h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{old}, now)
+	h.Service.inbox.bare().ApplyConnector("example", "Example", []connector.InboxThing{old}, now, false)
 	h.Service.inbox.Release()
 	modelTiered := openItems(h)[0]
-	modelTiered.Tier, modelTiered.TriagedAt = TierAction, "a" // what the model said before
+	modelTiered.Tier, modelTiered.TriagedAt = record.TierAction, "a" // what the model said before
 
 	c.things = []connector.InboxThing{thing("b", now)}
-	c.things[0].Tier, c.things[0].Why = TierFYI, "示例规则：知悉即可"
+	c.things[0].Tier, c.things[0].Why = record.TierFYI, "示例规则：知悉即可"
 	h.collectInbox(context.Background(), roundPoll)
 	if modelTiered.Open() || modelTiered.DoneBy != "read" || modelTiered.Reason != "示例：按新规则合并" {
 		t.Fatalf("old item: %+v", modelTiered)
@@ -625,17 +628,17 @@ func TestConnectorRulesSettleAndTier(t *testing.T) {
 	if _, ok := h.Service.inbox.look().Items()[modelTiered.ID]; !ok {
 		t.Fatal("the old item was deleted")
 	}
-	var fresh *InboxItem
+	var fresh *record.InboxItem
 	for _, it := range openItems(h) {
 		fresh = it
 	}
-	if fresh == nil || fresh.Tier != TierFYI || fresh.Reason != "示例规则：知悉即可" || fresh.TriagedAt != fresh.Last {
+	if fresh == nil || fresh.Tier != record.TierFYI || fresh.Reason != "示例规则：知悉即可" || fresh.TriagedAt != fresh.Last {
 		t.Fatalf("rule tier: %+v", fresh)
 	}
 	// Same move, the rule now says otherwise (other options): the open item follows.
-	c.things[0].Tier, c.things[0].Why = TierAction, "示例规则：需要你"
+	c.things[0].Tier, c.things[0].Why = record.TierAction, "示例规则：需要你"
 	h.collectInbox(context.Background(), roundPoll)
-	if fresh.Tier != TierAction || fresh.Reason != "示例规则：需要你" {
+	if fresh.Tier != record.TierAction || fresh.Reason != "示例规则：需要你" {
 		t.Fatalf("re-tiered: %+v", fresh)
 	}
 
@@ -647,25 +650,25 @@ func TestMigratedThingsWithoutABlockAreGeneric(t *testing.T) {
 	h := newInboxHub(t)
 	gh := thing("a", time.Now().Add(-time.Hour))
 	gh.Tier = ""
-	gh.Extra = &connector.ThingExtra{RuleTier: string(TierAction)}
+	gh.Extra = &connector.ThingExtra{RuleTier: string(record.TierAction)}
 	h.Service.collectSource(context.Background(), assistantwire.InboxSource{ID: "github", Name: "GitHub", Migrated: true, Extension: true,
 		Things: []connector.InboxThing{gh}})
 	items := openItems(h)
 	if len(items) != 1 || items[0].Source != "github" || items[0].Connector == nil || items[0].Connector.Label != "请你 review" {
 		t.Fatalf("%d items: %+v", len(items), items)
 	}
-	if h.Service.inbox.ruleTier(items[0]) != TierAction {
-		t.Fatalf("rule tier %s", h.Service.inbox.ruleTier(items[0]))
+	if h.Service.inbox.sources.RuleTier(items[0]) != record.TierAction {
+		t.Fatalf("rule tier %s", h.Service.inbox.sources.RuleTier(items[0]))
 	}
 }
 
 func TestRenamedConnectorRenamesItsItems(t *testing.T) {
 	h := newInboxHub(t)
 	now := time.Now()
-	apply := func(name string, things ...connector.InboxThing) []*InboxItem {
+	apply := func(name string, things ...connector.InboxThing) []*record.InboxItem {
 		h.Service.inbox.Hold()
 		defer h.Service.inbox.Release()
-		return h.Service.inbox.applyConnector("example", name, things, now)
+		return h.Service.inbox.bare().ApplyConnector("example", name, things, now, false)
 	}
 	other := thing("b1", now.Add(-time.Hour))
 	other.Thread = "example-org/example-repo#13"
@@ -694,10 +697,10 @@ func TestRenamedConnectorRenamesItsItems(t *testing.T) {
 func TestConnectorThingsPictureIsTheOpenItems(t *testing.T) {
 	h := newInboxHub(t)
 	now := time.Now()
-	apply := func(things ...connector.InboxThing) []*InboxItem {
+	apply := func(things ...connector.InboxThing) []*record.InboxItem {
 		h.Service.inbox.Hold()
 		defer h.Service.inbox.Release()
-		return h.Service.inbox.applyConnector("example", "Example", things, now)
+		return h.Service.inbox.bare().ApplyConnector("example", "Example", things, now, false)
 	}
 	pictured := func(last, avatar string, at time.Time) connector.InboxThing {
 		th := thing(last, at)
@@ -751,7 +754,7 @@ func TestConnectorThingsPictureIsTheOpenItems(t *testing.T) {
 	// A connector that sends none (older ones) leaves the block without one: listed with no "avatar" key.
 	apply(pictured("b", "a.c2.900", now))
 	h.Service.inbox.Hold()
-	var listed InboxItem
+	var listed record.InboxItem
 	for _, it := range openItems(h) {
 		listed = it.Listed()
 	}
@@ -792,7 +795,7 @@ func TestAMoveCountsWhatItBringsWhereTheSourceSaysSo(t *testing.T) {
 	now := time.Now()
 	move := func(last string, at time.Time, n int) connector.InboxThing {
 		t := thing(last, at)
-		t.Tier, t.Extra = "", &connector.ThingExtra{RuleTier: string(TierFYI), Count: n}
+		t.Tier, t.Extra = "", &connector.ThingExtra{RuleTier: string(record.TierFYI), Count: n}
 		return t
 	}
 	for _, counts := range []bool{true, false} {
@@ -818,7 +821,7 @@ func TestAMoveCountsWhatItBringsWhereTheSourceSaysSo(t *testing.T) {
 		}
 		if counts {
 			last := it.Chain[len(it.Chain)-1]
-			if last.Kind != ChainReceived || last.Count != want[1] {
+			if last.Kind != record.ChainReceived || last.Count != want[1] {
 				t.Fatalf("the merged received entry: %+v", last)
 			}
 		}
@@ -838,7 +841,7 @@ func TestAThreadARoundDoesNotHandKeepsItsItem(t *testing.T) {
 	}
 	src := assistantwire.InboxSource{ID: "example", Name: "Example", Things: []connector.InboxThing{row("x", "1"), row("y", "1")}}
 	h.Service.collectSource(ctx, src)
-	var y *InboxItem
+	var y *record.InboxItem
 	for _, it := range openItems(h) {
 		if it.Connector.Thread == "y" {
 			y = it
@@ -866,8 +869,8 @@ func TestCorrelateReleaseKeepsEstablishedSurvivor(t *testing.T) {
 		t.Fatal("invalid fixture release entity")
 	}
 	doneAt := now.Add(-time.Hour)
-	seed := func(id string, started, updated time.Time, done bool, mergedFrom []assistantwire.InboxMergeRef) *InboxItem {
-		it := &InboxItem{
+	seed := func(id string, started, updated time.Time, done bool, mergedFrom []assistantwire.InboxMergeRef) *record.InboxItem {
+		it := &record.InboxItem{
 			ID: id, Source: "github", Kind: KindBot, Title: "Release 42",
 			StartedAt: started, UpdatedAt: updated, Last: "evt-" + id,
 			Read: true, MergedFrom: mergedFrom,
@@ -881,7 +884,7 @@ func TestCorrelateReleaseKeepsEstablishedSurvivor(t *testing.T) {
 
 	cases := []struct {
 		name string
-		old  *InboxItem
+		old  *record.InboxItem
 	}{
 		{"aggregate wins", seed("agg", now.Add(-3*time.Hour), now.Add(-3*time.Hour), true,
 			[]assistantwire.InboxMergeRef{{ID: "old", Source: "github"}})},
@@ -894,7 +897,7 @@ func TestCorrelateReleaseKeepsEstablishedSurvivor(t *testing.T) {
 			h.Service.inbox.Hold()
 			h.Service.inbox.Publish(tc.old.ID, tc.old)
 			h.Service.inbox.Publish(fresh.ID, fresh)
-			changed := h.Service.inbox.correlateReleases([]*InboxItem{fresh}, now)
+			changed := h.Service.inbox.bare().CorrelateReleases([]*record.InboxItem{fresh}, now)
 			h.Service.inbox.Release()
 
 			items := h.Service.inbox.look().Items()
@@ -917,5 +920,129 @@ func TestCorrelateReleaseKeepsEstablishedSurvivor(t *testing.T) {
 				t.Fatalf("survivor missing from changed: %+v", changed)
 			}
 		})
+	}
+}
+
+func TestCollectSourceDemotesActiveAutonomousOwnedPRCI(t *testing.T) {
+	ctx := context.Background()
+	s, _, _, _ := forwardHub(t, nil)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	setSettings(t, s, func(v *Settings) {
+		on, off := true, false
+		v.InboxTodoForward = &off
+		v.PREventsRouteToAgent = &on
+	})
+
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		t.Fatal(err)
+	}
+	seedTodoMap(s, map[string]*todobook.Todo{
+		"todo_active_61": &todobook.Todo{
+			ID:          "todo_active_61",
+			Title:       "Fix PR 61",
+			Audience:    "autonomous",
+			PRURL:       "https://github.com/example/repo/pull/61",
+			Supervision: &todobook.Supervision{},
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		},
+		"todo_waiting_62": &todobook.Todo{
+			ID:          "todo_waiting_62",
+			Title:       "Waiting PR 62",
+			Audience:    "autonomous",
+			WaitingKind: "owner_decision",
+			PRURL:       "https://github.com/example/repo/pull/62",
+			Supervision: &todobook.Supervision{},
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		},
+		"todo_idle_63": &todobook.Todo{
+			ID:        "todo_idle_63",
+			Title:     "Unassigned PR 63",
+			Audience:  "human",
+			PRURL:     "https://github.com/example/repo/pull/63",
+			Agents:    []todobook.TodoAgent{{MachineID: "m1", SessionID: "s1"}},
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+	})
+
+	src := assistantwire.InboxSource{
+		ID:      "github",
+		Name:    "GitHub",
+		Trusted: true,
+		Things: []connector.InboxThing{
+			{
+				Thread: "ci:example/repo@feat-61",
+				Kind:   "ci_failed",
+				Label:  "CI 失败",
+				Title:  "repo · feat-61 的 CI 失败",
+				URL:    "https://github.com/example/repo/actions?query=branch%3Afeat-61",
+				At:     now,
+				Last:   now.Format(time.RFC3339),
+				Tier:   connector.TierAction,
+				Why:    "规则：你开着的 PR 的 CI 失败",
+				Tags:   []connector.Tag{{Key: connector.TagExternalObject, Value: "https://github.com/example/repo/pull/61"}},
+			},
+			{
+				Thread: "ci:example/repo@feat-62",
+				Kind:   "ci_failed",
+				Label:  "CI 失败",
+				Title:  "repo · feat-62 的 CI 失败",
+				URL:    "https://github.com/example/repo/actions?query=branch%3Afeat-62",
+				At:     now.Add(-time.Minute),
+				Last:   now.Add(-time.Minute).Format(time.RFC3339),
+				Tier:   connector.TierAction,
+				Why:    "规则：你开着的 PR 的 CI 失败",
+				Tags:   []connector.Tag{{Key: connector.TagExternalObject, Value: "https://github.com/example/repo/pull/62"}},
+			},
+			{
+				Thread: "ci:example/repo@feat-63",
+				Kind:   "ci_failed",
+				Label:  "CI 失败",
+				Title:  "repo · feat-63 的 CI 失败",
+				URL:    "https://github.com/example/repo/actions?query=branch%3Afeat-63",
+				At:     now.Add(-90 * time.Second),
+				Last:   now.Add(-90 * time.Second).Format(time.RFC3339),
+				Tier:   connector.TierAction,
+				Why:    "规则：你开着的 PR 的 CI 失败",
+				Tags:   []connector.Tag{{Key: connector.TagExternalObject, Value: "https://github.com/example/repo/pull/63"}},
+			},
+			{
+				Thread: "ci-billing:example",
+				Kind:   "ci_failed",
+				Label:  "Actions 受限",
+				Title:  "example · GitHub Actions 账单/额度受限",
+				URL:    "https://github.com/settings/billing",
+				At:     now.Add(-2 * time.Minute),
+				Last:   now.Add(-2 * time.Minute).Format(time.RFC3339),
+				Tier:   connector.TierAction,
+				Why:    "规则：GitHub Actions 账单或消费额度受限（非代码 CI 失败）",
+			},
+		},
+	}
+
+	if err := s.InboxCollected(ctx, assistantwire.InboxRound{Epoch: "e1", Seq: 1, Sources: []assistantwire.InboxSource{src}}); err != nil {
+		t.Fatalf("InboxCollected: %v", err)
+	}
+
+	items := map[string]*record.InboxItem{}
+	for _, it := range s.inbox.look().Items() {
+		if it.Connector != nil {
+			items[it.Connector.Thread] = it
+		}
+	}
+	if got := items["ci:example/repo@feat-61"]; got == nil || got.Tier != record.TierFYI || got.Reason != "该 PR 正由自主任务处理，CI 失败由任务跟进" {
+		t.Fatalf("expected active-autonomous PR CI failure to demote to fyi, got %+v", got)
+	}
+	if got := items["ci:example/repo@feat-62"]; got == nil || got.Tier != record.TierAction {
+		t.Fatalf("expected waiting-on-owner PR CI failure to stay action, got %+v", got)
+	}
+	if got := items["ci:example/repo@feat-63"]; got == nil || got.Tier != record.TierAction {
+		t.Fatalf("expected unsupervised human PR CI failure without handoff to stay action, got %+v", got)
+	}
+	if got := items["ci-billing:example"]; got == nil || got.Tier != record.TierAction {
+		t.Fatalf("expected account billing notice without PR link to stay action, got %+v", got)
 	}
 }

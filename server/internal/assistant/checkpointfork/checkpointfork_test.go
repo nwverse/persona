@@ -97,6 +97,7 @@ type fakeNode struct {
 	mu             sync.Mutex
 	calls          []nodeCall
 	checkpoints    map[string][]assistantwire.CheckpointTurn
+	lastSkip       map[string]*assistantwire.CheckpointSkip
 	fail           map[string]error
 	seq            int
 	sessionSeq     int
@@ -106,7 +107,11 @@ type fakeNode struct {
 }
 
 func newFakeNode() *fakeNode {
-	return &fakeNode{checkpoints: map[string][]assistantwire.CheckpointTurn{}, fail: map[string]error{}}
+	return &fakeNode{
+		checkpoints: map[string][]assistantwire.CheckpointTurn{},
+		lastSkip:    map[string]*assistantwire.CheckpointSkip{},
+		fail:        map[string]error{},
+	}
 }
 
 func (n *fakeNode) handle(ctx context.Context, target, method string, params any) (any, error) {
@@ -124,8 +129,13 @@ func (n *fakeNode) handle(ctx context.Context, target, method string, params any
 		_ = json.Unmarshal(raw, &p)
 		n.mu.Lock()
 		list := append([]assistantwire.CheckpointTurn{}, n.checkpoints[string(p.SessionID)]...)
+		skip := n.lastSkip[string(p.SessionID)]
 		n.mu.Unlock()
-		return map[string]any{"checkpoints": list}, nil
+		resp := map[string]any{"checkpoints": list}
+		if skip != nil {
+			resp["last_skip"] = skip
+		}
+		return resp, nil
 	case assistantwire.DeviceCheckpointPreview:
 		var p assistantwire.CheckpointPreviewRequest
 		_ = json.Unmarshal(raw, &p)
@@ -357,6 +367,40 @@ func TestListOfASessionOutsideGitIsEmpty(t *testing.T) {
 	}
 }
 
+func TestCheckpointsHandlerPassesThroughLastSkip(t *testing.T) {
+	h, n := fixture(t)
+	register(t, h)
+	h.rewind = true
+	list := func() *httptest.ResponseRecorder {
+		return do(t, h, assistantwire.RouteSessionCheckpoints, http.MethodGet, "/api/v1/sessions/mac/s1/checkpoints", map[string]string{"mid": "mac", "sid": "s1"}, "", nil)
+	}
+	// Without any skip, last_skip is omitted for backwards compatibility.
+	w := list()
+	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "last_skip") {
+		t.Fatalf("without skip = %d %s, want 200 without last_skip", w.Code, w.Body)
+	}
+	// When the node reports a skipped capture, GET /checkpoints passes it through intact.
+	at := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	n.mu.Lock()
+	n.lastSkip["s1"] = &assistantwire.CheckpointSkip{
+		Reason: "snapshot is too large (>= 262313449 > 262144000 bytes, stopped scanning early after 421/1800 files)",
+		At:     at,
+		Count:  5,
+	}
+	n.mu.Unlock()
+	w = list()
+	if w.Code != http.StatusOK {
+		t.Fatalf("with skip = %d %s, want 200", w.Code, w.Body)
+	}
+	var got assistantwire.CheckpointsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.LastSkip == nil || got.LastSkip.Count != 5 || !got.LastSkip.At.Equal(at) || !strings.Contains(got.LastSkip.Reason, "stopped scanning early") {
+		t.Fatalf("CheckpointsResponse.LastSkip = %+v", got.LastSkip)
+	}
+}
+
 func TestForkMaterializesAndStartsCandidate(t *testing.T) {
 	h, n := fixture(t, 1, 2)
 	register(t, h)
@@ -493,7 +537,7 @@ func TestForkUsesUnifiedRoleResolutionAndReadonlyBoundary(t *testing.T) {
 		t.Fatalf("readonly role record = %+v", resp.Fork)
 	}
 	_ = json.Unmarshal([]byte(n.callsOf(assistantwire.DeviceSessionStart)[1].Raw), &started)
-	if started.PermissionMode != "plan" || !started.ReadOnly || !started.EnforceReadonly {
+	if started.PermissionMode != "default" || !started.ReadOnly || started.EnforceReadonly || !strings.Contains(started.Prompt, "只读") {
 		t.Fatalf("readonly role params = %+v", started)
 	}
 	// Role requested while collaboration roles are off is refused before any node call.

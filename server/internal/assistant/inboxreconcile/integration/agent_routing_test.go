@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -409,20 +410,20 @@ func TestServiceInboxContinueExistingAgentAndRoundTwoStop(t *testing.T) {
 		"title":      "Release report",
 		"last":       "900",
 		"triaged_at": "900",
-		"tier":       assistant.TierAction,
+		"tier":       record.TierAction,
 		"summary":    "Update the release report",
 		"context":    "Owner colleague: can you add the latency column?",
 		"started_at": t1,
 		"updated_at": t1,
 		"handling": map[string]any{
-			"owner":      assistant.HandlingOwner,
-			"state":      assistant.HandlingLooking,
+			"owner":      record.HandlingOwner,
+			"state":      record.HandlingLooking,
 			"machine_id": "server",
 			"session_id": "s-proc",
 			"since":      t1,
 		},
 		"agent": map[string]any{
-			"state":           assistant.AgentRunning,
+			"state":           record.AgentRunning,
 			"machine_id":      "server",
 			"session_id":      "s-proc",
 			"of":              "900",
@@ -432,32 +433,32 @@ func TestServiceInboxContinueExistingAgentAndRoundTwoStop(t *testing.T) {
 			{
 				"id":   "c1",
 				"at":   t1.Add(-5 * time.Minute),
-				"kind": assistant.ChainAgent,
+				"kind": record.ChainAgent,
 				"text": "Started a sub-session: Release metrics check",
-				"link": map[string]any{"type": assistant.LinkSession, "machine_id": "server", "session_id": "ag-linked-1"},
+				"link": map[string]any{"type": record.LinkSession, "machine_id": "server", "session_id": "ag-linked-1"},
 			},
 			{
 				"id":      "c2",
 				"at":      t1,
 				"turn_at": t1,
-				"kind":    assistant.ChainAgentStopped,
+				"kind":    record.ChainAgentStopped,
 				"text":    "Agent stopped",
 				"detail":  "Round 1 output",
-				"link":    map[string]any{"type": assistant.LinkSession, "machine_id": "server", "session_id": "ag-linked-1"},
+				"link":    map[string]any{"type": record.LinkSession, "machine_id": "server", "session_id": "ag-linked-1"},
 			},
 			{
 				"id":   "c3",
 				"at":   t1.Add(-4 * time.Minute),
-				"kind": assistant.ChainAgent,
+				"kind": record.ChainAgent,
 				"text": "Started a sub-session: Stopped resumable agent",
-				"link": map[string]any{"type": assistant.LinkSession, "machine_id": "server", "session_id": "ag-stopped-resumable"},
+				"link": map[string]any{"type": record.LinkSession, "machine_id": "server", "session_id": "ag-stopped-resumable"},
 			},
 			{
 				"id":   "c4",
 				"at":   t1.Add(-3 * time.Minute),
-				"kind": assistant.ChainAgent,
+				"kind": record.ChainAgent,
 				"text": "Started a sub-session: Deleted agent",
-				"link": map[string]any{"type": assistant.LinkSession, "machine_id": "server", "session_id": "ag-deleted-1"},
+				"link": map[string]any{"type": record.LinkSession, "machine_id": "server", "session_id": "ag-deleted-1"},
 			},
 		},
 	})
@@ -501,7 +502,7 @@ func TestServiceInboxContinueExistingAgentAndRoundTwoStop(t *testing.T) {
 		t.Fatalf("valid continue suggestion failed: %+v", res)
 	}
 	stored := readStoredInboxItem(t, st, itemID)
-	if stored.Suggestion == nil || stored.Suggestion.Kind != assistant.SuggestAgent ||
+	if stored.Suggestion == nil || stored.Suggestion.Kind != record.SuggestAgent ||
 		stored.Suggestion.MachineID != "server" || stored.Suggestion.SessionID != "ag-linked-1" ||
 		stored.Suggestion.TargetTitle != "Release metrics check" {
 		t.Fatalf("unexpected stored suggestion: %+v", stored.Suggestion)
@@ -525,11 +526,11 @@ func TestServiceInboxContinueExistingAgentAndRoundTwoStop(t *testing.T) {
 		t.Fatalf("expected DeviceSessionSend to ag-linked-1, got %+v", hub.callsOf(assistant.DeviceSessionSend))
 	}
 	stored = readStoredInboxItem(t, st, itemID)
-	if stored.Handling == nil || stored.Handling.State != assistant.HandlingAgent {
+	if stored.Handling == nil || stored.Handling.State != record.HandlingAgent {
 		t.Fatalf("expected HandlingAgent after confirm, got %+v", stored.Handling)
 	}
 	lastEntry := stored.Chain[len(stored.Chain)-1]
-	if lastEntry.Kind != assistant.ChainAgent || lastEntry.Link == nil || lastEntry.Link.SessionID != "ag-linked-1" || lastEntry.TurnAt == nil || !lastEntry.TurnAt.Equal(t1) {
+	if lastEntry.Kind != record.ChainAgent || lastEntry.Link == nil || lastEntry.Link.SessionID != "ag-linked-1" || lastEntry.TurnAt == nil || !lastEntry.TurnAt.Equal(t1) {
 		t.Fatalf("unexpected continued chain entry: %+v", lastEntry)
 	}
 
@@ -541,7 +542,7 @@ func TestServiceInboxContinueExistingAgentAndRoundTwoStop(t *testing.T) {
 		return hub.configCalls >= 2
 	})
 	stored = readStoredInboxItem(t, st, itemID)
-	if stored.Handling == nil || stored.Handling.State != assistant.HandlingAgent {
+	if stored.Handling == nil || stored.Handling.State != record.HandlingAgent {
 		t.Fatalf("stale T1 sweep falsely ended HandlingAgent: %+v", stored.Handling)
 	}
 
@@ -562,7 +563,7 @@ func TestServiceInboxContinueExistingAgentAndRoundTwoStop(t *testing.T) {
 			return false
 		}
 		for i := len(it.Chain) - 1; i >= 0; i-- {
-			if it.Chain[i].Kind == assistant.ChainAgentStopped && it.Chain[i].Detail == "Round 2 output with p99 latency" {
+			if it.Chain[i].Kind == record.ChainAgentStopped && it.Chain[i].Detail == "Round 2 output with p99 latency" {
 				return true
 			}
 		}
@@ -629,20 +630,20 @@ func TestServiceInboxAgentTierModelReadonlyAndOverrides(t *testing.T) {
 		"title":      "Check Q4 numbers",
 		"last":       "901",
 		"triaged_at": "901",
-		"tier":       assistant.TierAction,
+		"tier":       record.TierAction,
 		"summary":    "Look up Q4 metrics",
 		"context":    "Colleague: what was Q4 error rate?",
 		"started_at": now,
 		"updated_at": now,
 		"handling": map[string]any{
-			"owner":      assistant.HandlingOwner,
-			"state":      assistant.HandlingLooking,
+			"owner":      record.HandlingOwner,
+			"state":      record.HandlingLooking,
 			"machine_id": "server",
 			"session_id": "s-proc",
 			"since":      now,
 		},
 		"agent": map[string]any{
-			"state":           assistant.AgentRunning,
+			"state":           record.AgentRunning,
 			"machine_id":      "server",
 			"session_id":      "s-proc",
 			"of":              "901",
@@ -652,9 +653,9 @@ func TestServiceInboxAgentTierModelReadonlyAndOverrides(t *testing.T) {
 			{
 				"id":   "c1",
 				"at":   now.Add(-time.Minute),
-				"kind": assistant.ChainAgent,
+				"kind": record.ChainAgent,
 				"text": "Started a sub-session: Prior run",
-				"link": map[string]any{"type": assistant.LinkSession, "machine_id": "server", "session_id": "ag-existing"},
+				"link": map[string]any{"type": record.LinkSession, "machine_id": "server", "session_id": "ag-existing"},
 			},
 		},
 	})

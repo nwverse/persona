@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -77,7 +78,7 @@ func TestHubOnlySlotKeepsRemoteAgentsIndependent(t *testing.T) {
 	if len(h.updateBusy()) != 1 {
 		t.Fatal("unknown remote assistant was not protected")
 	}
-	m.info.NodeUpdate = true
+	m.info.NodeUpdate, m.info.Protocol = true, nodeproto.Version
 	if len(h.updateBusy()) != 0 {
 		t.Fatal("resident node should survive transport reconnect")
 	}
@@ -89,13 +90,13 @@ func TestHubOnlySlotKeepsRemoteAgentsIndependent(t *testing.T) {
 	m.info.NodeUpdate = false
 	setSessions(m, proto.Session{SessionID: "long-task", Status: proto.StatusWorking, Host: proto.EngineHerdr})
 	h.cfg.AutoUpdateNodes = true
-	if len(h.updateBusy()) != 1 {
-		t.Fatal("fleet update did not wait for agent")
+	if len(h.updateBusy()) != 0 {
+		t.Fatal("node update policy held back the Hub")
 	}
 	h.cfg.AutoUpdateNodes = false
 	m.cfg.Kind = "local"
-	if len(h.updateBusy()) != 1 {
-		t.Fatal("local agent was not protected")
+	if len(h.updateBusy()) != 0 {
+		t.Fatal("independent local pane held back the Hub")
 	}
 }
 
@@ -110,7 +111,7 @@ func TestUpdateBusyIgnoresDisplayMirrorCards(t *testing.T) {
 	unwaited := proto.Interaction{ID: "ix_main_later", MachineID: "box", SessionID: "main", Kind: proto.IxQuestion,
 		ToolName: "ask_user", Resumable: true, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(2 * time.Hour)}
 	origin, mirror := mirrorPairForTest("ix_remote_permission")
-	h.takeFleetInteractions([]proto.Interaction{unwaited, origin, mirror})
+	h.takeFleetInteractionsFrom(assistantwire.AssistantID, []proto.Interaction{unwaited, origin, mirror})
 	if busy := h.updateBusy(); len(busy) != 0 {
 		t.Fatalf("a display copy alone made Main block a hub-only update: %+v", busy)
 	}
@@ -145,8 +146,8 @@ func TestUpdateDoesNotWaitForUnwaitedCards(t *testing.T) {
 		{"its terminal blocked", conv(1, proto.StatusBlocked), []proto.Interaction{question("ix_later1", true)}, true},
 	} {
 		setSessions(m, c.sess)
-		h.takeFleetInteractions(c.cards)
-		if allowed := h.verifyIdleRoster(true) == nil; allowed == c.busy {
+		h.takeFleetInteractionsFrom(assistantwire.AssistantID, c.cards)
+		if allowed := (hubActivity{h}).CheckIdle(true, time.Time{}) == nil; allowed == c.busy {
 			t.Errorf("%s: final release allowed=%t", c.name, allowed)
 		}
 		if busy := h.updateBusy(); (len(busy) == 1) != c.busy || len(busy) > 1 {
@@ -156,7 +157,7 @@ func TestUpdateDoesNotWaitForUnwaitedCards(t *testing.T) {
 }
 
 // Orca's terminals belong to the Orca app, not to the node, so on a remote node that is not resident an Orca session
-// does not hold a Hub-only switch, as herdr's does not (#17049); a fleet update and a local node still wait for it.
+// does not hold a Hub-only switch, as herdr's does not (#17049); node deployment happens separately.
 func TestHubOnlySlotKeepsRemoteOrcaAgentsIndependent(t *testing.T) {
 	p := newPublisher(t, "v2-202611021700", 202611021700)
 	h, m, _, _ := updatingHub(t, p, "release")
@@ -168,13 +169,13 @@ func TestHubOnlySlotKeepsRemoteOrcaAgentsIndependent(t *testing.T) {
 		t.Fatalf("remote Orca sessions held a Hub-only switch: %+v", busy)
 	}
 	h.cfg.AutoUpdateNodes = true
-	if len(h.updateBusy()) != 2 {
-		t.Fatal("fleet update did not wait for Orca's agents")
+	if len(h.updateBusy()) != 0 {
+		t.Fatal("node update policy affected Orca")
 	}
 	h.cfg.AutoUpdateNodes = false
 	m.cfg.Kind = "local"
-	if len(h.updateBusy()) != 2 {
-		t.Fatal("local Orca agents were not protected")
+	if len(h.updateBusy()) != 0 {
+		t.Fatal("independent local Orca pane held back the Hub")
 	}
 }
 
@@ -240,9 +241,9 @@ func TestUpdateWaitingIdleProjectionClearsOrNowSkipsRoster(t *testing.T) {
 			p := newPublisher(t, "v2-202611021700", 202611021700)
 			h, m, _, execs := updatingHub(t, p, "release")
 			h.upd.IdleEvery = 10 * time.Millisecond
-			h.upd.ManualIdle = 30 * time.Second
+			h.upd.IdleGrace = 30 * time.Second
 			m.info.Protocol = nodeproto.Version
-			m.info.Capabilities = []string{nodeproto.NativeIdle, nodeproto.SessionHost}
+			m.info.Capabilities = []string{nodeproto.NativeIdle}
 			setSessions(m, proto.Session{SessionID: "gate-task", Status: proto.StatusWorking})
 
 			ctx := context.Background()
@@ -274,23 +275,19 @@ func TestUpdateWaitingIdleProjectionClearsOrNowSkipsRoster(t *testing.T) {
 	}
 }
 
-// The wait is capped for automatic updates too: past the ceiling the update gives up this round with the busy notice
-// instead of waiting forever. A manual update already did this.
+// An automatic update continues at the same deadline without operator intervention.
 func TestUpdateWaitCeilingAppliesToAutomaticUpdates(t *testing.T) {
 	p := newPublisher(t, "v2-202611021700", 202611021700)
 	h, m, _, execs := updatingHub(t, p, "release")
-	h.upd.ManualIdle, h.upd.IdleEvery = 100*time.Millisecond, 10*time.Millisecond
+	h.upd.IdleGrace, h.upd.IdleEvery = 100*time.Millisecond, 10*time.Millisecond
 	setSessions(m, proto.Session{SessionID: "forever", Status: proto.StatusWorking})
 	ctx := context.Background()
 	if _, err := h.upd.Check(ctx); err != nil {
 		t.Fatal(err)
 	}
 	go h.upd.Install(ctx, true)
-	waitFor(t, "automatic update gives up at the ceiling", func() bool {
-		v := h.upd.View()
-		return v.State == "failed" && v.Error != ""
-	})
-	if n := len(execs()); n != 0 {
-		t.Fatalf("automatic update restarted past the ceiling: %d execs", n)
+	waitFor(t, "automatic restart with a working turn", func() bool { return len(execs()) == 1 })
+	if h.upd.ForceRequested() || len(h.upd.View().Busy) != 0 {
+		t.Fatal("automatic restart forged consent or left stale blockers")
 	}
 }

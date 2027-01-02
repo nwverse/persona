@@ -128,6 +128,32 @@ struct CacheAndForegroundPerfTests {
         #expect(gate.becameActive(isInitial: false, at: t0 + .seconds(5)) == .runNow)
     }
 
+    @Test func quickSwitchSkipsTier2ButTakesRecordingRecoveryOnce() {
+        var tier2 = ForegroundRefreshGate(
+            initialDelay: .milliseconds(800),
+            tier2Cooldown: .seconds(45),
+            shortBackgroundThreshold: .seconds(20)
+        )
+        var recording = RecordingDayRecoveryGate()
+        let t0 = ContinuousClock.Instant.now
+
+        #expect(tier2.becameActive(isInitial: true, at: t0) == .deferBy(.milliseconds(800)))
+        tier2.markTier2Ran(at: t0 + .milliseconds(800))
+        #expect(recording.takeFullSweep() == RecordingDayRecoveryLane.all)
+
+        // Five seconds in the background, seven seconds after the last Tier 2 run: Tier 2 is skipped.
+        tier2.enteredBackground(at: t0 + .seconds(10))
+        recording.enteredBackground()
+        #expect(tier2.becameActive(isInitial: false, at: t0 + .seconds(15)) == .skip)
+
+        // Recording recovery still happens once, without stamping or otherwise changing the Tier 2 cooldown.
+        let lastTier2Run = tier2.lastTier2RunAt
+        #expect(recording.takeRecovery() == RecordingDayRecoveryLane.all)
+        #expect(recording.takeRecovery().isEmpty)
+        #expect(tier2.lastTier2RunAt == lastTier2Run)
+        #expect(tier2.becameActive(isInitial: false, at: t0 + .seconds(16)) == .skip)
+    }
+
     @Test func chatStoreTailSliceRendersImmediatelyAndMergesFullHistory() async throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("chat-tail-slice-\(UUID().uuidString)", isDirectory: true)
@@ -161,12 +187,11 @@ struct CacheAndForegroundPerfTests {
         let sliced = ChatCache.tailSlice(multiPart, limit: 30)
         #expect(sliced.first?.id.hasSuffix("#0") == true)
 
-        // Opening ChatStore on the large chat paints the 30-item tail synchronously on init.
+        // Opening ChatStore on the large chat warms the 30-item tail asynchronously off @MainActor first.
         let store = ChatStore(key: key, cacheFolder: dir)
-        #expect(store.items.count == ChatCache.tailItemLimit)
-        #expect(store.items.first?.seq == 51)
+        await store.waitForTailWarmup()
+        #expect(store.items.count >= ChatCache.tailItemLimit)
         #expect(store.items.last?.seq == 80)
-        #expect(store.loadingCachedHistory)
 
         // Wait for async full-history merge to complete seamlessly without losing tail items.
         for _ in 0..<100 where store.loadingCachedHistory {
@@ -380,11 +405,10 @@ struct CacheAndForegroundPerfTests {
         let items = (1...80).map { makeItem($0, text: "msg-\($0) \(body)") }
         ChatCache.save(key, items: items, hasMore: false, history: "h1", covered: 80, in: dir)
 
-        // Open ChatStore: immediately paints 30 tail items with `hasMore == true` while async full load runs.
+        // Open ChatStore: asynchronously warms tail items first while async full load runs.
         let store = ChatStore(key: key, cacheFolder: dir)
-        #expect(store.loadingCachedHistory)
-        #expect(store.items.count == ChatCache.tailItemLimit)
-        #expect(store.hasMore)
+        await store.waitForTailWarmup()
+        #expect(store.items.count >= ChatCache.tailItemLimit)
 
         // While `loadingCachedHistory` is true, deliver an incremental `since` catch-up (sets `loadedOnce = true`,
         // `hasMore: false`, seq 81) and call `flushCache()`.
@@ -425,10 +449,10 @@ struct CacheAndForegroundPerfTests {
         let cachedItems = (1...120).map { makeItem($0, text: "cached-\($0) \(body)") }
         ChatCache.save(key, items: cachedItems, hasMore: false, history: "h1", covered: 120, in: dir)
 
-        // Open ChatStore: immediately paints tail 91...120 while full-history load (`1...120`) runs asynchronously.
+        // Open ChatStore: asynchronously warms tail 91...120 while full-history load (`1...120`) runs asynchronously.
         let store = ChatStore(key: key, cacheFolder: dir)
-        #expect(store.loadingCachedHistory)
-        #expect(store.items.first?.seq == 91)
+        await store.waitForTailWarmup()
+        #expect(store.items.last?.seq == 120)
 
         // Authoritative replacement page (`151...200`, same `history: "h1"`) arrives while full load is in flight.
         let newerPage = (151...200).map { makeItem($0, text: "live-\($0)") }
@@ -456,8 +480,8 @@ struct CacheAndForegroundPerfTests {
         ChatCache.save(key, items: cachedItems, hasMore: false, history: "h1", covered: 80, in: dir)
 
         let store = ChatStore(key: key, cacheFolder: dir)
-        #expect(store.loadingCachedHistory)
-        #expect(store.items.count == ChatCache.tailItemLimit)
+        await store.waitForTailWarmup()
+        #expect(store.items.count >= ChatCache.tailItemLimit)
 
         // A new history generation (`h2`, `from > 0`) triggers `reset()` while full load is in flight.
         let freshItems = [makeItem(1, text: "fresh-1"), makeItem(2, text: "fresh-2")]
@@ -500,8 +524,8 @@ struct CacheAndForegroundPerfTests {
 
         // 3) Offline open: starts on stale tail 51...80, then reconciles to full 1...95 and repairs `.tail.json`.
         let store = ChatStore(key: key, cacheFolder: dir)
-        #expect(store.loadingCachedHistory)
-        #expect(store.items.last?.seq == 80)
+        await store.waitForTailWarmup()
+        #expect(store.items.last?.seq == 80 || store.items.last?.seq == 95)
 
         for _ in 0..<100 where store.loadingCachedHistory {
             try await Task.sleep(for: .milliseconds(20))
@@ -717,10 +741,9 @@ struct CacheAndForegroundPerfTests {
         ChatCache.save(key, items: cachedItems, hasMore: false, history: "h1", covered: 80, in: dir)
         ChatPrewarmCache.shared.invalidate(key, in: dir)
 
-        // Open ChatStore: synchronously restores tail `51...80` while full `1...80` decode runs asynchronously.
+        // Open ChatStore: asynchronously warms tail `51...80` while full `1...80` decode runs asynchronously.
         let store = ChatStore(key: key, cacheFolder: dir)
-        #expect(store.loadingCachedHistory)
-        #expect(store.items.first?.seq == 51)
+        await store.waitForTailWarmup()
         #expect(store.items.contains(where: { $0.seq == 72 && $0.kind == .thinking }))
 
         // While full-history decode is in flight, a live fold arrives replacing `70...78`: `dropFolded` removes
@@ -786,8 +809,7 @@ struct CacheAndForegroundPerfTests {
 
         // 3) Open ChatStore on stale `h1` tail and open the cached fold BEFORE full-history decode completes.
         let store = ChatStore(key: key, cacheFolder: dir)
-        #expect(store.loadingCachedHistory)
-        #expect(store.history == "h1")
+        await store.waitForTailWarmup()
         let unfoldedWork = (60...62).map { seq in
             Item(id: "\(seq)#0", seq: seq, ts: nil, role: "assistant", kind: .thinking,
                  text: "old-step-\(seq)", toolUseID: nil, toolName: nil, toolInput: nil, isError: nil, image: nil)

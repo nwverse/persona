@@ -67,15 +67,15 @@ func (a *app) action(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult,
 		if err := validRepo(owner, repo); err != nil {
 			return nil, err
 		}
-		st.Owner, st.Repo, st.PRID, st.Mode = owner, repo, 0, "list"
+		st.Owner, st.Repo, st.PRID, st.Mode, st.DraftID, st.Body = owner, repo, 0, "list", "", ""
 	case "detail":
 		id, err := strconv.ParseInt(r.Values["id"], 10, 64)
 		if err != nil || id <= 0 {
 			return nil, errors.New("invalid PR number")
 		}
-		st.PRID, st.Mode = id, "detail"
+		st.PRID, st.Mode, st.DraftID, st.Body = id, "detail", "", ""
 	case "back":
-		st.Mode, st.PRID = "list", 0
+		st.Mode, st.PRID, st.DraftID, st.Body = "list", 0, "", ""
 	case "comment":
 		if st.Mode == "review-comment" {
 			st.Mode = "comment"
@@ -112,7 +112,7 @@ func (a *app) action(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult,
 
 func (a *app) page(ctx context.Context, r *ext.UIRequest, st pageState) (*wire.View, error) {
 	t := textsFor(r.Locale)
-	c, _, _, gen := a.snapshot()
+	c, _, _, gen, seq := a.snapshot()
 	if c == nil || c.base == "" || c.token == "" {
 		return &wire.View{
 			Title:    t.title,
@@ -131,11 +131,12 @@ func (a *app) page(ctx context.Context, r *ext.UIRequest, st pageState) (*wire.V
 			return reviewCommentView(r, st)
 		}
 		item, err := c.pullRequest(ctx, st.Owner, st.Repo, st.PRID)
-		a.record(gen, err)
 		if err != nil {
+			a.record(gen, seq, err)
 			return nil, err
 		}
 		comments, err := c.comments(ctx, st.Owner, st.Repo, st.PRID)
+		a.record(gen, seq, err)
 		if err != nil {
 			return nil, err
 		}
@@ -154,23 +155,32 @@ func (a *app) page(ctx context.Context, r *ext.UIRequest, st pageState) (*wire.V
 		}, nil
 	}
 	items, err := c.pullRequests(ctx, st.Owner, st.Repo, "open")
-	a.record(gen, err)
+	a.record(gen, seq, err)
 	if err != nil {
 		return nil, err
 	}
 	radar, radarErr := c.radar(ctx, st.Owner, st.Repo)
-	return listView(r, st, items, radar, radarErr == nil), nil
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	train, trainErr := c.train(ctx, st.Owner, st.Repo)
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return listView(r, st, items, radar, radarErr == nil, train, trainErr == nil), nil
 }
 
 const (
 	// maxViewItems keeps every view comfortably under the Hub's 300-component limit.
 	maxViewItems    = 240
 	maxRadarRows    = 20
+	maxDanglingRows = 8
+	maxTrainRows    = 12
 	maxOpenPRRows   = 180
 	maxCommentItems = 140
 )
 
-func listView(r *ext.UIRequest, st pageState, items []pullRequest, radar radarReport, hasRadar bool) *wire.View {
+func listView(r *ext.UIRequest, st pageState, items []pullRequest, radar radarReport, hasRadar bool, train trainReport, hasTrain bool) *wire.View {
 	t := textsFor(r.Locale)
 	v := &wire.View{
 		Title:  t.title,
@@ -181,9 +191,9 @@ func listView(r *ext.UIRequest, st pageState, items []pullRequest, radar radarRe
 		var rItems []wire.Component
 		rItems = append(rItems, wire.Component{
 			Type: wire.ComponentText,
-			Text: clipText(fmt.Sprintf("%s: %d · %s: %d · %s: %d",
+			Text: clipText(fmt.Sprintf("%s: %d · %s: %d · %s: %d · %s: %d",
 				t.activeChanges, radar.ActiveChanges, t.overlaps, len(radar.PairOverlaps),
-				t.hotspots, len(radar.HotspotContention)), 1800),
+				t.hotspots, len(radar.HotspotContention), t.danglingDeletions, len(radar.DanglingDeletions)), 1800),
 		})
 		for i, p := range radar.PairOverlaps {
 			if i >= maxRadarRows {
@@ -199,10 +209,42 @@ func listView(r *ext.UIRequest, st pageState, items []pullRequest, radar radarRe
 				Style: wire.TextStyleSecondary,
 			})
 		}
-		if len(radar.PairOverlaps) == 0 {
+		for i, d := range radar.DanglingDeletions {
+			if i >= maxDanglingRows {
+				break
+			}
+			rItems = append(rItems, wire.Component{
+				Type:  wire.ComponentText,
+				Text:  clipText(fmt.Sprintf("%s: #%d %s ← #%d", t.danglingDeletions, d.DeletedBy, d.DeletedPath, d.ReferencedBy), 1800),
+				Style: wire.TextStyleSecondary,
+			})
+		}
+		if len(radar.PairOverlaps) == 0 && len(radar.DanglingDeletions) == 0 {
 			rItems = append(rItems, wire.Component{Type: wire.ComponentText, Text: t.noOverlaps, Style: wire.TextStyleSecondary})
 		}
 		v.Sections = append(v.Sections, wire.Section{Title: t.radar, Items: rItems})
+	}
+	if hasTrain {
+		var tItems []wire.Component
+		summary := fmt.Sprintf("%s: %d · %s: %d", t.trainClean, train.CleanCount, t.trainBlocked, train.BlockedCount)
+		if train.FinalTreeOID != "" {
+			summary += " · tree=" + shortOID(train.FinalTreeOID)
+		}
+		tItems = append(tItems, wire.Component{Type: wire.ComponentText, Text: clipText(summary, 1800)})
+		for i, e := range train.Entries {
+			if i >= maxTrainRows {
+				break
+			}
+			tItems = append(tItems, wire.Component{
+				Type:  wire.ComponentText,
+				Text:  clipText(fmt.Sprintf("[%s] #%d %s", trainStatusTag(e), e.ChangeNumber, e.Title), 1800),
+				Style: wire.TextStyleSecondary,
+			})
+		}
+		if len(train.Entries) == 0 {
+			tItems = append(tItems, wire.Component{Type: wire.ComponentText, Text: t.noTrainEntries, Style: wire.TextStyleSecondary})
+		}
+		v.Sections = append(v.Sections, wire.Section{Title: t.train, Items: tItems})
 	}
 
 	section := wire.Section{Title: t.open}
@@ -285,8 +327,12 @@ func detailView(r *ext.UIRequest, st pageState, item pullRequest, comments []com
 		wire.Component{Type: wire.ComponentButton, Title: t.back, Action: &wire.Action{ID: "back"}},
 	)
 
+	prNum := int64(item.Number)
+	if prNum <= 0 {
+		prNum = st.PRID
+	}
 	v := &wire.View{
-		Title:    fmt.Sprintf("PR #%d", int64(item.Number)),
+		Title:    fmt.Sprintf("PR #%d", prNum),
 		State:    ext.EncodeState(st),
 		Sections: []wire.Section{{Title: t.summary, Items: items}},
 	}

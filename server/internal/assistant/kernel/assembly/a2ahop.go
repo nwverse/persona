@@ -47,6 +47,7 @@ type a2aHopPorts struct {
 	IsBackground                  func(ctx context.Context, id string) bool
 	ConversationModelPurpose      func(ctx context.Context, machine, sid string) string
 	ProbeUnlistedSession          func(ctx context.Context, machine, id string, matchPrefix bool) a2ahop.SessionPresenceView
+	ReceiptRoute                  func(machine, session string) a2ahop.ReceiptRouteView
 	PendingInteractionsForSession func(machine, session string) []proto.Interaction
 	MachinePending                func(ctx context.Context, machine string) bool
 	JustMeNow                     func(machine, session string) bool
@@ -255,6 +256,13 @@ func (h a2aHopHost) IsBackground(ctx context.Context, id string) bool {
 
 func (h a2aHopHost) ConversationModelPurpose(ctx context.Context, machine, sid string) string {
 	return h.a2aHopPorts.ConversationModelPurpose(ctx, machine, sid)
+}
+
+func (h a2aHopHost) ReceiptRoute(machine, session string) a2ahop.ReceiptRouteView {
+	if h.a2aHopPorts.ReceiptRoute == nil {
+		return a2ahop.ReceiptRouteView{}
+	}
+	return h.a2aHopPorts.ReceiptRoute(machine, session)
 }
 
 func (h a2aHopHost) ProbeUnlistedSession(ctx context.Context, machine, id string, matchPrefix bool) a2ahop.SessionPresenceView {

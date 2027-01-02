@@ -1,4 +1,4 @@
-// Parsing, validation and trust policy for Antigravity `<agent-embed src="file:///...html">` tags.
+// Parsing, validation and trust policy for `<agent-embed src="file:///...html">` tags.
 // Keeps `file://` parsing aligned with `integrations/antigravity/src/file-links.ts`, restricted to `.html` / `.htm`.
 
 export const AGENT_EMBED_MAX_BYTES = 2 * 1024 * 1024;
@@ -102,22 +102,22 @@ export function normalizeLocalPath(input: string): string {
   return normalizePosix(trimmed.replace(/\\/g, "/"));
 }
 
-const TRUSTED_BRAIN_PATTERNS = [
-  /^~\/\.gemini\/antigravity\/brain\/.+/,
-  /^\/Users\/([^/]+)\/\.gemini\/antigravity\/brain\/.+/,
-  /^\/home\/([^/]+)\/\.gemini\/antigravity\/brain\/.+/,
-  /^[A-Za-z]:\/Users\/([^/]+)\/\.gemini\/antigravity\/brain\/.+/i,
+const TRUSTED_AUTO_PATTERNS = [
+  /^~\/(?:\.gemini\/antigravity\/brain|\.persona\/assistant)\/.+/,
+  /^\/(?:Users|home)\/([^/]+)\/(?:\.gemini\/antigravity\/brain|\.persona\/assistant)\/.+/,
+  /^[A-Za-z]:\/Users\/([^/]+)\/(?:\.gemini\/antigravity\/brain|\.persona\/assistant)\/.+/i,
 ] as const;
 
 /**
- * Only HTML files under `~/.gemini/antigravity/brain/` (including macOS `/Users/<user>/...`,
- * Linux `/home/<user>/...`, and Windows `<drive>:/Users/<user>/...`) auto-render by default.
- * Any other path requires an explicit user click first.
+ * HTML files under trusted local assistant/agent delivery directories
+ * (`~/.gemini/antigravity/brain/` and `~/.persona/assistant/`, across POSIX and Windows home paths)
+ * auto-render by default. Any other path requires an explicit user click first (or an explicit
+ * remembered approval recorded by the user in this browser).
  */
 export function isTrustedAgentEmbedPath(path: string): boolean {
   const normalized = normalizeLocalPath(path);
   if (!normalized || !HTML_EXT_RE.test(normalized)) return false;
-  for (const re of TRUSTED_BRAIN_PATTERNS) {
+  for (const re of TRUSTED_AUTO_PATTERNS) {
     const match = re.exec(normalized);
     if (!match) continue;
     const user = match[1];

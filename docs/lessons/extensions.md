@@ -1,5 +1,82 @@
 # Lessons: extension settings lifecycle
 
+- A strict version-2 history decoder rejects new nonzero source settings (#52860).
+  Probe the optional capability before sharing the field, isolate the affected
+  source with an update hint, and retain the default wire shape for older programs.
+  Discard an entire corrupt quiet interval; a repaired zero start can manufacture
+  a persistent quiet wait. Display corruption in one source must not stop another.
+
+- A window-only history fixture needs an explicit clock and retention horizon
+  (#52860). Otherwise empty calendar years legitimately add start probes and
+  backward fallback calls, invalidating exact query-count assertions. Pin the
+  fixture inputs, keep those assertions, and retain separate year-fallback tests.
+
+- History status crosses the host/program boundary before the program can repair
+  it (#52860). Normalize known timestamp fields on the host read path as well as
+  in the program's decoder, preserve counters and unknown fields, and log only
+  repair counts. Exercise the installed program against a malformed persisted
+  status file; a fixture-only decoder test misses host-side validation failures.
+- A retired Manager registration cannot tell a test whether the standalone extension is available (#52382).
+  Run the real program for connector tests and register its old slot only on the test Manager that needs it.
+  Run the Assistant archive tests with the same fixture. Schedule both trim checks from connector metadata.
+
+- An uninstall receipt is not proof of legacy data ownership (#51181). A disabled stop shell must not inherit the compiled built-in's owner bit; a default-on Mail successor's verified true bit survives another uninstall, while default-off slots keep their rowless uninstall contract. Test these through Registry and PostgreSQL, including global mail visibility, same-process reinstall and secret writes.
+
+- A historical package can match its signed checksum and still report the wrong version
+  at initialization (#51114). Exercise the published package selected by the released Hub.
+  A source build with an overlaid manifest only tests the code being built today.
+
+- A signed package that took over a built-in keeps its installation on an in-place update (#51145). Check
+  for the same market provider and a strictly newer version. Use the data compatibility check when reconnecting
+  data kept after uninstall, where the previous version still limits what can attach it.
+
+- An extension can write data or create a managed key on its first run
+  (#50017). Ask which saved copy to reconnect before committing the install.
+  Exercise the first render and a real write. A later restore test alone
+  can miss a first-run write that blocks recovery.
+
+- Two checks of the same requirement must read the same list (#49966). The
+  Health takeover checked what the package declares (`p.Full`), the write
+  gate what is switched on (`p.Manifest`). With one shortcut off, the
+  takeover succeeded and every Health write was refused from then on, while
+  the pages still opened. Replay a takeover with each owner switch off, and
+  change a value for real: pressing Enable twice writes nothing. Before
+  removing such a check, list what only it stopped: the program had a copy
+  that left Tell messages undelivered, and the older HTTP entries had none.
+
+- An error code does not make the message fit for people (#49966). Reporting
+  every failure as a view that cannot be drawn hid a refused write for a
+  whole release, but `invalid` also carries server paths and parser errors.
+  Only `permission_denied` and `unavailable` are shown; write those two for
+  people. Everything else goes to `detail`. Log the code, never the text.
+
+- `omitempty` drops an empty map, and the reader may take a missing one for
+  something else (#49966). With all of Health's features off, the hub sent no
+  `active`, which programs read as a hub that does not say, so everything was
+  on. Use `omitzero` where empty and missing differ, and check every sender:
+  the one for computers passed an empty map that it had never filled, and
+  Messages refuses to start when it is told that its connector is off.
+
+- A retained space keeps its ID across a reinstall (#49966). An ownership
+  check also pins the installation time. Exercise a real guest write after
+  restore and check both identifiers. A bound runtime alone can still be
+  pristine. Check state, keys, collection heads and pending batches before
+  replacing its empty space.
+
+- A seeded sandbox on the second start can belong to a brand new server
+  (#38391). Freeze the old manager evidence before the first seed and
+  exercise three starts. Compare a direct upgrade with the same database
+  upgraded through the last built-in release. A default-on receipt can
+  coexist with a missing installation and the old producer's disable.
+  Remove that disable before expanding the owner's parent switches.
+
+- A frozen manifest also affects market-only uninstall receipts (#38391).
+  Exercise removal with the program compiled and with it absent. For a
+  retired importer, compare the entire transaction on an empty database.
+  A missing plugin row alone can hide a committed claim or module switch.
+  Exercise rollback after retaining an independent package's data too.
+  A stop-shell receipt can suppress a still-pending import in older builds.
+
 - A Monday overnight interval still includes Tuesday's early hours when
   Tuesday is a day off (#45078). Assign the shift by its start weekday
   and the message count by its actual date. Test the first morning of a
@@ -306,6 +383,40 @@
 - An Excel error and a string can both display `#DIV/0!` (#43990). Check the saved type and value.
   Put an unrelated cell inside an XML extension between a real error and the next implicit address.
   Verify that both error locations survive and that a text lookalike adds no warning.
+
+- Two different hours can both start at 01:00 when clocks go back (#53241).
+  Group records by the actual start instant and include the offset. Check the
+  same records before and after compaction, including a half-hour clock change.
+
+- Identical usage totals can cover one recorded date or a whole week (#52825).
+  Track matching dates in both periods after filtering. Test a day with requests
+  and zero tokens alongside a day with no matching records.
+
+- The largest daily total can belong to a different model than the leader
+  over several dates (#51338). Aggregate all matching records before ranking.
+  Test both endpoints with larger counts just outside the requested dates.
+
+- The busiest model on a peak day may have used exactly as much the day
+  before (#50794). Compare adjacent periods ending on the selected date.
+  Test a flat leader and a smaller model that accounts for the entire increase.
+
+- The busiest day can have a different leading model from the whole week
+  (#50314). Pass the ranked date back in the reporting time zone. Check
+  records on both sides of local midnight and reject calendar dates the
+  zone skipped instead of letting them roll into an adjacent day.
+
+- A stable sort can hide a tie when the user asks for a short ranking
+  (#49987). Count the omitted entries tied with the last visible row before
+  truncating. Test both a shared lead and a tie below a unique leader.
+
+- A change ranking keeps only the requested rows as it reads groups in
+  arbitrary order (#51798). Count a displaced row if it still ties with
+  the last row. Clear the count when a larger change moves the cutoff.
+
+- A rolling seven-day leader can have no usage since Monday's budget reset
+  (#49235). Share the start of the week with the budget and check the total
+  against its recorded usage. Test both sides of Monday midnight after a
+  daylight saving change.
 
 - A model with unchanged usage can still lead yesterday's ranking (#48705).
   Select the previous local date before counting. Check a query just after
@@ -758,6 +869,10 @@ checks the retired reply against the archive fence.
 - Call `pass()` before anything a stranger can slow down (#16848). The owner's messages and a guest's message share one intake, so the guest path releases the next message before it reads settings, parses content, checks the mention or starts a conversation. Anything that waits on the network or the store happens after that, or one slow stranger stalls the owner's chat.
 
 ## Delivery after an ambiguous reply
+
+An older Hub may ignore `session_id` and return a page of sessions (#52092). For WhatsApp stops, check that
+exactly one row matches both IDs before interrupting. Page totals and a retained `updated_at` say nothing
+about whether the turn ended. Keep the retry pending until the Hub confirms the outcome.
 
 An alert replacement ID is not a receipt. Record installation-scoped acceptance before dispatch, and commit an
 appointment call with its receipt after locking the current personal to-do and rechecking the runtime (#30447).

@@ -123,7 +123,7 @@ func startedTask(t *testing.T, h *Hub) Todo {
 
 // runTurn makes s1 work and then stop with text as its last words.
 func runTurn(h *Hub, text string) {
-	m := h.byID["box"]
+	m := h.reg().MachineByID("box")
 	sess := func(status, text string) proto.Session {
 		return proto.Session{SessionID: "s1", Cwd: "/code/app", Agent: "claude", Status: status, LastText: text, UpdatedAt: time.Now()}
 	}
@@ -287,7 +287,7 @@ func TestTaskDoneSkipAndCheck(t *testing.T) {
 	h, _ := newTaskHub(t)
 	stubJudge(t, h, http.StatusOK, `{"verdict":"waiting","reason":"等审核"}`)
 	todo := startedTask(t, h)
-	h.byID["box"].setSessions([]proto.Session{{SessionID: "s1", Cwd: "/code/app", Agent: "claude", Status: proto.StatusIdle,
+	h.reg().MachineByID("box").setSessions([]proto.Session{{SessionID: "s1", Cwd: "/code/app", Agent: "claude", Status: proto.StatusIdle,
 		LastText: "已提交，等待审核", UpdatedAt: time.Now()}})
 	handler := h.routes()
 	type doneCheck struct {
@@ -324,7 +324,7 @@ func TestTaskDoneSkipAndCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Its agent works and stops: no receipt, no judgment (it is no task of a conversation).
-	m := h.byID["box"]
+	m := h.reg().MachineByID("box")
 	s2 := func(status string) proto.Session {
 		return proto.Session{SessionID: "s2", Cwd: "/code/app", Agent: "claude", Status: status, LastText: "做完了", UpdatedAt: time.Now()}
 	}
@@ -399,7 +399,7 @@ func TestTaskInterruptedByAPIError(t *testing.T) {
 	if !inbox {
 		t.Fatal("an interrupted task is not going on for the inbox")
 	}
-	var today struct{ Item assistant.FeedItem }
+	var today struct{ Item assistantwire.FeedItem }
 	if code := assistantPost(h, "/api/v1/assistant/conversations/conv1/today", &today); code != http.StatusOK {
 		t.Fatalf("today: %d", code)
 	}
@@ -427,7 +427,7 @@ func TestTaskInterruptedByAPIError(t *testing.T) {
 		t.Fatalf("sends = %v", sends)
 	}
 
-	m := h.byID["box"]
+	m := h.reg().MachineByID("box")
 	m.setSessions([]proto.Session{{SessionID: "s1", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, LastText: cut, UpdatedAt: time.Now()}})
 	if line := taskLine(h, todo); !strings.Contains(line, "在做") {
 		t.Fatalf("state after 继续 = %q", line)
@@ -451,7 +451,7 @@ func TestTaskInterruptedByAPIError(t *testing.T) {
 func TestTaskContinueRefusedOrNotNeeded(t *testing.T) {
 	h, tn := newTaskHub(t)
 	todo := startedTask(t, h)
-	m := h.byID["box"]
+	m := h.reg().MachineByID("box")
 	m.setSessions([]proto.Session{{SessionID: "s1", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, UpdatedAt: time.Now()}})
 	mux := h.routes()
 	if w := retryReq(h, mux, todo.ID); w.Code != http.StatusOK {
@@ -460,13 +460,13 @@ func TestTaskContinueRefusedOrNotNeeded(t *testing.T) {
 	m.setSessions([]proto.Session{{SessionID: "s1", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone, LastText: "API Error: 529 Overloaded", UpdatedAt: time.Now()}})
 	m.mu.Lock()
 	p := m.peer
-	m.peer = nil
+	m.peer, m.online = nil, false
 	m.mu.Unlock()
 	if w := retryReq(h, mux, todo.ID); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "离线") {
 		t.Fatalf("retry offline: %d %s", w.Code, w.Body)
 	}
 	m.mu.Lock()
-	m.peer = p
+	m.peer, m.online = p, true
 	m.mu.Unlock()
 	if _, sends := tn.calls(); len(sends) != 0 {
 		t.Fatalf("sends = %v", sends)

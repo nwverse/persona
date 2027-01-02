@@ -681,11 +681,11 @@ func (r *Registry) setPlainSecret(ctx context.Context, id, name, value, actor st
 	if strings.HasPrefix(value, refMarker) {
 		return i18n.Err("extension-status.secret_size", i18n.Args{"max": SecretMost >> 10}) // never typed: refused like an empty one
 	}
-	return r.setSecret(ctx, id, name, value, actor, map[string]any{"name": name}, expected)
+	return r.setSecret(ctx, id, name, value, actor, map[string]any{"name": name}, expected, nil)
 }
 
 // setSecret keeps value (or a SealedReference) as secret name, checked first, audited with detail.
-func (r *Registry) setSecret(ctx context.Context, id, name, value, actor string, detail map[string]any, expected *Extension) error {
+func (r *Registry) setSecret(ctx context.Context, id, name, value, actor string, detail map[string]any, expected *Extension, validateLocked func(p *Extension) error) error {
 	checked, err := r.checkSettings(ctx, id, expected, name, value)
 	if err != nil {
 		return err
@@ -712,6 +712,11 @@ func (r *Registry) setSecret(ctx context.Context, id, name, value, actor string,
 	}
 	if err := r.stillChecked(p, checked); err != nil {
 		return err
+	}
+	if validateLocked != nil {
+		if err := validateLocked(p); err != nil {
+			return err
+		}
 	}
 	if r.SecretNeeds != nil {
 		if err := r.SecretNeeds(p, name, r.Config(p)); err != nil {
@@ -878,6 +883,7 @@ func (r *Registry) Secrets(ctx context.Context, id string) (map[string]string, e
 }
 
 // SecretsSet says which declared fixed and live entry secrets have a value.
+// A nil result means the store could not be read.
 func (r *Registry) SecretsSet(ctx context.Context, p *Extension) map[string]bool {
 	out := map[string]bool{}
 	if p == nil {
@@ -901,7 +907,7 @@ func (r *Registry) SecretsSet(ctx context.Context, p *Extension) map[string]bool
 	}
 	sealed, err := r.store.ExtensionSecrets(ctx, p.Record.StorageKey())
 	if err != nil {
-		return out
+		return nil
 	}
 	for name := range names {
 		_, out[name] = sealed[name]

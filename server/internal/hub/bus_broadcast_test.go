@@ -27,6 +27,8 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/netshape"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -373,7 +375,7 @@ func TestABroadcastCannotSpeakForTheHub(t *testing.T) {
 	got = append(got, broadcastsTo(t, app, a, `{"type":"assistant_feed","conversation":"s3","note":"A ABOUT ITS OWN"}`)...)
 	requireThat(t, !marked(got, "FORGED"), "the apps got a forged message: %v", got)
 	requireThat(t, marked(got, "B ABOUT ITS OWN") && marked(got, "A ABOUT ITS OWN"), "a manager's own messages did not reach the apps: %v", got)
-	if _, ok := h.pendingInteraction("ix_a"); !ok {
+	if _, ok := h.reported.cards.Find("ix_a"); !ok {
 		t.Fatal("A's card went")
 	}
 }
@@ -428,7 +430,7 @@ func TestMessageSendStateBroadcastIsHubOnly(t *testing.T) {
 			h, _, manager := pathsHub(t, quiet, quiet)
 			h.keepExtReport("m-0b0b0b", &extwire.Report{EventsDeclared: declared,
 				APIs: []extwire.APIPrefix{{Prefix: "fixture", Events: []string{"message_send_state", "hello"}}}})
-			requireThat(t, h.ownsRef("m-0b0b0b", "mb", "b1"), "fixture does not own the forged receipt's target")
+			requireThat(t, h.reg().OwnsRef("m-0b0b0b", "mb", "b1"), "fixture does not own the forged receipt's target")
 			app := wsApp(t, h)
 			got := broadcastsTo(t, app, manager,
 				`{"type":"message_send_state","machine_id":"mb","session_id":"b1","client_msg_id":"fixture-message","state":"processing","at":"2026-01-01T00:00:00Z","note":"FORGED_RECEIPT"}`,
@@ -530,13 +532,11 @@ func TestACardShownAfterAMoveIsTakenBack(t *testing.T) {
 	h := newTestHub(t)
 	app := wsApp(t, h)
 	h.dropCard("m-0b0b0b", "ix_gone") // withdrawn by the move already, then shown: taken back
-	h.reported.mu.Lock()
-	h.reported.interactions = map[string]proto.Interaction{"ix_a": {ID: "ix_a", Manager: assistantwire.AssistantID}}
-	h.reported.mu.Unlock()
+	announcePending(t, h, proto.Interaction{ID: "ix_a", Manager: assistantwire.AssistantID})
 	h.dropCard("m-0b0b0b", "ix_a") // A's: stays
 	got := appGot(app, 300*time.Millisecond)
 	requireThat(t, strings.Contains(got, `"ix_gone"`) && !strings.Contains(got, `"ix_a"`), "the apps were told: %s", got)
-	if _, ok := h.pendingInteraction("ix_a"); !ok {
+	if _, ok := h.reported.cards.Find("ix_a"); !ok {
 		t.Fatal("A's card went")
 	}
 }
@@ -620,7 +620,7 @@ func (s *broadcastOwnerStore) Setting(ctx context.Context, key string, out any) 
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
-	if key == managerDefaultKey {
+	if key == federation.ManagerDefaultKey {
 		s.calls.Add(1)
 		if s.gate != nil {
 			select {
@@ -645,8 +645,9 @@ func TestBusBroadcastBackpressureAndAdmissionOrder(t *testing.T) {
 		h.bus.current = map[string]*busConn{busAssistant: c}
 		app, scoped := wsApp(t, h), &client{role: roleScoped, out: make(chan []byte, 4)}
 		h.mu.Lock()
-		h.events, h.clients[scoped] = newEventLog(), struct{}{}
-		streamBefore := h.events.stream
+		h.replay.Rotate(socketflow.NewStream("test"))
+		h.clients[scoped] = struct{}{}
+		streamBefore, _, _, _ := h.replay.Resume("", 0, false, randomHex)
 		h.mu.Unlock()
 		declared := &extwire.Report{EventsDeclared: true, APIs: []extwire.APIPrefix{{Events: []string{"final_update"}}}}
 		h.keepExtReport(busAssistant, declared)
@@ -664,7 +665,10 @@ func TestBusBroadcastBackpressureAndAdmissionOrder(t *testing.T) {
 		var resync proto.BroadcastResyncEvent
 		requireNoError(t, json.Unmarshal(receiveWithin(t, app.out, time.Second, "first"), &first))
 		requireNoError(t, json.Unmarshal(receiveWithin(t, app.out, time.Second, "gap"), &resync))
-		requireThat(t, h.live.IntakeRevision() == 1 && h.live.ShownIntake() == 0 && first.I == 1 && resync.Type == proto.BroadcastResyncEventType && resync.Dropped == 1 && h.events.stream != streamBefore && len(app.out) == 0 && len(scoped.out) == 0 && !scoped.dropped.Load(), "intake=%d shown=%d first=%d resync=%+v", h.live.IntakeRevision(), h.live.ShownIntake(), first.I, resync)
+		h.mu.Lock()
+		streamAfter, _, _, _ := h.replay.Resume("", 0, false, randomHex)
+		h.mu.Unlock()
+		requireThat(t, h.live.IntakeRevision() == 1 && h.live.ShownIntake() == 0 && first.I == 1 && resync.Type == proto.BroadcastResyncEventType && resync.Dropped == 1 && streamAfter != streamBefore && len(app.out) == 0 && len(scoped.out) == 0 && !scoped.dropped.Load(), "intake=%d shown=%d first=%d resync=%+v", h.live.IntakeRevision(), h.live.ShownIntake(), first.I, resync)
 	})
 	h := newTestHub(t)
 	srv := newHubServer(t, h)
@@ -705,8 +709,11 @@ func TestBusBroadcastDecoupledFaultInjection30s(t *testing.T) {
 		})
 		const id = "lane-manager"
 		h.keepExtReport(id, &extwire.Report{EventsDeclared: true, APIs: []extwire.APIPrefix{{Events: []string{"ext_burst"}}}})
-		h.events = newEventLog()
-		conn, streamBefore, baseG := h.busConnOf(id), h.events.stream, runtime.NumGoroutine()
+		h.mu.Lock()
+		h.replay.Rotate(socketflow.NewStream("test"))
+		streamBefore, _, _, _ := h.replay.Resume("", 0, false, randomHex)
+		h.mu.Unlock()
+		conn, baseG := h.busConnOf(id), runtime.NumGoroutine()
 		send := func(raw string) {
 			requireNoError(t, client.Notify(assistantwire.EventBroadcast, assistantwire.Broadcast{Message: json.RawMessage(raw)}))
 		}
@@ -748,13 +755,14 @@ func TestBusBroadcastDecoupledFaultInjection30s(t *testing.T) {
 			gotResync = gotResync || bytes.Contains(raw, []byte(`"type":"broadcast_resync"`))
 		}
 		h.mu.Lock()
-		rotated := h.events.stream != streamBefore
+		streamAfter, _, _, _ := h.replay.Resume("", 0, false, randomHex)
 		h.mu.Unlock()
+		rotated := streamAfter != streamBefore
 		requireThat(t, gotTodos250 && gotSidebar && gotGeneral && gotResync && rotated, "post-unblock: %t %t %t %t %t", gotTodos250, gotSidebar, gotGeneral, gotResync, rotated)
 		h2 := newTestHub(t)
 		st := &broadcastOwnerStore{profileManagerStore: &profileManagerStore{settings: settingsStore{vals: map[string][]byte{}}, ids: map[string]bool{"m-0b0b0b": true}}}
 		h2.bus.idents = st
-		requireNoError(t, st.PutSetting(t.Context(), managerDefaultKey, "m-0b0b0b"))
+		requireNoError(t, st.PutSetting(t.Context(), federation.ManagerDefaultKey, "m-0b0b0b"))
 		o1, ok1 := h2.defaultOwnerForBroadcast(t.Context())
 		o2, ok2 := h2.defaultOwnerForBroadcast(t.Context())
 		requireThat(t, ok1 && ok2 && o1 == "m-0b0b0b" && o2 == "m-0b0b0b" && st.calls.Load() == 1, "cold/warm: %q %q %d", o1, o2, st.calls.Load())

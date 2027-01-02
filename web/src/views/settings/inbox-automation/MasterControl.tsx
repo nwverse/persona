@@ -77,7 +77,7 @@ export function MasterControl({
   return (
     <section className="flex flex-col gap-3" data-inbox-master>
       <div className="flex items-center justify-between gap-2 px-1">
-        <h2 className="text-label font-medium text-ink-3">{t("settings-inbox-automation.pipeline_title")}</h2>
+        <h2 className="text-body font-semibold text-ink">{t("settings-inbox-automation.pipeline_title")}</h2>
         <span className={cx("inline-flex items-center rounded-chip px-2 py-0.5 text-submeta font-semibold", badgeCls)}>{badge}</span>
       </div>
 

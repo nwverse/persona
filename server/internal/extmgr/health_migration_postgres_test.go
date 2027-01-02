@@ -6,22 +6,29 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
 	"github.com/nwverse/persona/server/internal/healthhost"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
+	"github.com/nwverse/persona/server/internal/testkit/claimtest"
 )
 
 const (
@@ -38,7 +45,7 @@ type e2eInspector struct {
 func (i e2eInspector) InspectHealthMigrationTarget(context.Context) (healthhost.MigrationInstallation, error) {
 	return healthhost.MigrationInstallation{
 		Target: i.target, Official: true, Signed: true, GrantsComplete: true, ContributionsComplete: true,
-		ConverterSupported: true, SupportedFormats: []int{1},
+		ConverterSupported: true,
 	}, nil
 }
 
@@ -59,33 +66,12 @@ func (d *e2eDrain) ResumeLegacyHealth(context.Context) error {
 	d.mu.Unlock()
 	return nil
 }
-func (d *e2eDrain) StartClaimedHealth(context.Context) error {
+func (d *e2eDrain) StartClaimedHealth(context.Context, string) error {
 	d.mu.Lock()
 	d.started++
 	d.mu.Unlock()
 	return nil
 }
-
-type e2eConverter struct {
-	process *OfflineMigrationProcess
-}
-
-func (c *e2eConverter) ConvertHealthLegacy(ctx context.Context, domain string,
-	input json.RawMessage) (healthhost.MigrationDomainResult, error) {
-	out, err := c.process.Convert(ctx, domain, input)
-	if err != nil {
-		return healthhost.MigrationDomainResult{}, err
-	}
-	result := healthhost.MigrationDomainResult{Version: out.Version, Counts: out.Counts, MaxSeq: out.MaxSeq, Digest: out.Digest}
-	for _, op := range out.Ops {
-		result.Ops = append(result.Ops, healthhost.MigrationRecordOp{
-			Collection: op.Collection, Key: op.Key, SortKey: op.SortKey, Value: op.Value, SourceSeq: op.SourceSeq,
-		})
-	}
-	return result, nil
-}
-
-func (c *e2eConverter) Close() error { return c.process.Close() }
 
 type e2eFixture struct {
 	t        *testing.T
@@ -111,7 +97,7 @@ func newE2EEmptyFixture(t *testing.T) *e2eFixture {
 func newE2EFixtureWithRows(t *testing.T, insertRows bool) *e2eFixture {
 	database := storagePostgres(t)
 	ctx := t.Context()
-	resetHealthMigrationE2E(t, database)
+	claimtest.ResetMigration(t, database, e2ePluginID, e2eSpaceID)
 
 	at := time.Now().UTC().Truncate(time.Microsecond)
 	grants := &extension.StoragePermission{Records: append([]string(nil), healthMigrationAllCollections...)}
@@ -146,11 +132,10 @@ func newE2EFixtureWithRows(t *testing.T, insertRows bool) *e2eFixture {
 		t.Fatal(err)
 	}
 	if insertRows {
-		insertE2ELegacyRows(t, database)
+		claimtest.InsertLegacyRows(t, database)
 	}
 	f := &e2eFixture{t: t, ctx: ctx, database: database, target: target, grants: grants,
 		drain: &e2eDrain{}}
-	t.Cleanup(resetHealthMigrationE2EBestEffort(database))
 	return f
 }
 
@@ -159,64 +144,6 @@ var healthMigrationAllCollections = []string{
 	"archive_batches", "archive_settings", "archive_refs", "archive_parts", "archive_sweeps",
 	"strength_exercises", "strength_sets", "strength_workouts", "strength_plans", "strength_drafts",
 	"strength_receipts", "devices_tells", "devices_clients", "devices_workouts",
-}
-
-func resetHealthMigrationE2E(t *testing.T, database *db.DB) {
-	t.Helper()
-	ctx := context.Background()
-	err := database.Transaction(ctx, func(tx pgx.Tx) error {
-		statements := []string{
-			`DELETE FROM health_migration_batches`,
-			`DELETE FROM health_migration_runs`,
-			`DELETE FROM extension_record_batches WHERE space_id=$1`,
-			`DELETE FROM extension_record_heads WHERE space_id=$1`,
-			`DELETE FROM extension_storage_spaces WHERE id=$1`,
-			`DELETE FROM plugins WHERE id=$1`,
-			`DELETE FROM schema_migrations WHERE version=-3 AND part='upgrade:manager'`,
-			`ALTER TABLE health_authority DISABLE TRIGGER health_authority_row_guard`,
-			`DELETE FROM health_authority`,
-			`INSERT INTO health_authority(singleton,state,epoch) VALUES(1,'LEGACY',1)`,
-			`ALTER TABLE health_authority ENABLE TRIGGER health_authority_row_guard`,
-			`TRUNCATE TABLE health_intake, health_strength_sets, health_strength_exercises, health_strength_workouts,
-				health_strength_drafts, health_tells, health_archive_samples, health_archive_batches,
-				health_archive_progress, health_archive_streams, health_archive_sources, health_archive_devices CASCADE`,
-			`DELETE FROM settings WHERE key='health.intake' OR key='health.items'
-				OR key='health.intake.water_reminder' OR key='health.intake.water_import' OR key='health.archive'
-				OR key='health.training_chat' OR key='health.main_chat'
-				OR key IN ('assistant.tasks', 'assistant.runs')
-				OR left(key,length('health.workout.receipt.'))='health.workout.receipt.'`,
-		}
-		for _, statement := range statements {
-			var args []any
-			if strings.Contains(statement, "FROM plugins") {
-				args = []any{e2ePluginID}
-			} else if strings.Contains(statement, "$1") {
-				args = []any{e2eSpaceID}
-			}
-			if _, err := tx.Exec(ctx, statement, args...); err != nil {
-				return fmt.Errorf("%s: %w", statement, err)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("reset migration e2e: %v", err)
-	}
-}
-
-func resetHealthMigrationE2EBestEffort(database *db.DB) func() {
-	return func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = database.Transaction(ctx, func(tx pgx.Tx) error {
-			_, _ = tx.Exec(ctx, `DELETE FROM health_migration_batches`)
-			_, _ = tx.Exec(ctx, `DELETE FROM health_migration_runs`)
-			_, _ = tx.Exec(ctx, `DELETE FROM extension_record_heads WHERE space_id=$1`, e2eSpaceID)
-			_, _ = tx.Exec(ctx, `DELETE FROM extension_storage_spaces WHERE id=$1`, e2eSpaceID)
-			_, _ = tx.Exec(ctx, `DELETE FROM plugins WHERE id=$1`, e2ePluginID)
-			return nil
-		})
-	}
 }
 
 func buildE2EHealthBinary(t *testing.T) (string, string) {
@@ -232,95 +159,6 @@ func buildE2EHealthBinary(t *testing.T) (string, string) {
 		t.Fatalf("build official health converter: %v\n%s", err, out)
 	}
 	return binary, dir
-}
-
-func insertE2ELegacyRows(t *testing.T, database *db.DB) {
-	t.Helper()
-	ctx := t.Context()
-	err := database.Transaction(ctx, func(tx pgx.Tx) error {
-		tables := []string{
-			"health_intake", "health_strength_sets", "health_strength_exercises", "health_strength_workouts",
-			"health_strength_drafts", "health_tells", "health_archive_samples", "health_archive_batches",
-			"health_archive_progress", "health_archive_streams", "health_archive_sources", "health_archive_devices",
-		}
-		for _, table := range tables {
-			if _, err := tx.Exec(ctx, `TRUNCATE `+table+` CASCADE`); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.Exec(ctx, `DELETE FROM settings WHERE key='health.intake' OR key='health.items'
-			OR key='health.intake.water_reminder' OR key='health.intake.water_import' OR key='health.archive'
-			OR key='health.training_chat' OR key='health.main_chat'
-			OR key IN ('assistant.tasks', 'assistant.runs')
-			OR left(key,length('health.workout.receipt.'))='health.workout.receipt.'`); err != nil {
-			return err
-		}
-		statements := []struct {
-			sql  string
-			args []any
-		}{
-			{`INSERT INTO health_intake(id,kind,amount,at,note,seq,created_at,deleted_at) VALUES
-				('11111111-1111-5111-8111-111111111111','water',250.0,'2026-12-20T01:03:04Z','tea',42,'2026-12-20T02:03:04Z',NULL),
-				('22222222-2222-5222-8222-222222222222','protein',30.7,'2026-12-19T12:00:00Z','',9,'2026-12-19T12:01:00Z','2026-12-20T00:00:00Z')`, nil},
-			{`INSERT INTO health_strength_exercises(id,name,aliases,primary_muscles,equipment,weight_rule,catalog_key,created_at,updated_at,deleted_at) VALUES
-				('bbbbbbbb-bbbb-5bbb-8bbb-bbbbbbbbbbbb','Bench Press','{bench}','{chest}','barbell','with_bar','catalog.bench','2026-12-01T09:00:00Z','2026-12-01T09:00:00Z',NULL),
-				('cccccccc-cccc-5ccc-8ccc-cccccccccccc','Deleted Row','{}','{}','','','','2026-12-01T09:00:00Z','2026-12-02T09:00:00Z','2026-12-02T09:00:00Z')`, nil},
-			{`INSERT INTO health_strength_workouts(id,start_at,end_at,report,created_at) VALUES
-				('aaaaaaaa-aaaa-5aaa-8aaa-aaaaaaaaaaaa','2026-12-01T09:00:00Z','2026-12-01T10:00:00Z',
-				'{"id":"aaaaaaaa-aaaa-5aaa-8aaa-aaaaaaaaaaaa","heart_rate":[{"minute":0,"bpm":121}]}','2026-12-01T09:00:00Z')`, nil},
-			{`INSERT INTO health_strength_sets(id,exercise_id,weight,reps,warmup,at,workout_id,draft_id,seq,created_at,deleted_at) VALUES
-				('dddddddd-dddd-5ddd-8ddd-dddddddddddd','bbbbbbbb-bbbb-5bbb-8bbb-bbbbbbbbbbbb',42.37,8,false,'2026-12-01T09:00:00Z','aaaaaaaa-aaaa-5aaa-8aaa-aaaaaaaaaaaa',NULL,77,'2026-12-01T09:00:00Z',NULL),
-				('eeeeeeee-eeee-5eee-8eee-eeeeeeeeeeee','cccccccc-cccc-5ccc-8ccc-cccccccccccc',10,5,true,'2026-12-01T09:00:00Z',NULL,NULL,78,'2026-12-01T09:00:00Z','2026-12-02T09:00:00Z')`, nil},
-			{`INSERT INTO health_strength_drafts(id,kind,status,revision,body,plan_day,conversation,machine_id,card_id,card_version,created_at,updated_at) VALUES
-				('11111111-1111-5111-8111-111111111111','plan','open',2,'{"sets":[]}'::jsonb,'2026-12-24','conv','machine','card-1',2,'2026-12-23T01:00:00Z','2026-12-23T01:00:00Z')`, nil},
-			{`INSERT INTO health_tells(id,client_id,created_at,source,text,status,attempts,error,new_session_id,machine_id,session_id,updated_at) VALUES
-				('tell-e2e','client-e2e','2026-12-22T08:00:00Z','shortcut','pending text','received',2,'','','machine-old','session-old','2026-12-22T08:00:00Z')`, nil},
-			{`INSERT INTO health_archive_streams(id,device_model,os_version,app_version,time_zone,created_at,last_batch_at) VALUES
-				('phone-1','iPhone','26.2','2.0','Asia/Shanghai','2026-12-20T04:00:00Z','2026-12-20T04:00:00Z')`, nil},
-			{`INSERT INTO health_archive_sources(id,digest,bundle_id,name,version) VALUES(7,'\x01'::bytea,'com.example.health','Watch','11')`, nil},
-			{`INSERT INTO health_archive_devices(id,digest,name,model,hardware,product_type) VALUES(9,'\x02'::bytea,'Watch','Watch7,1','h','Watch')`, nil},
-			{`INSERT INTO health_archive_batches(batch_id,stream_id,type,trigger,result,received_at) VALUES
-				('batch-1','phone-1','HKQuantityTypeIdentifierHeartRate','background_delivery',
-				'{"batch":"batch-1","inserted":1,"seq_max":101,"reconcile":"none"}','2026-12-20T04:00:00Z')`, nil},
-			{`INSERT INTO health_archive_progress(stream_id,type,kind,phase,generation,anchor,samples,reconcile,last_batch_at) VALUES
-				('phone-1','HKQuantityTypeIdentifierHeartRate','quantity','incremental',3,'anchor-token',44,'swept','2026-12-20T04:00:00Z')`, nil},
-		}
-		for _, statement := range statements {
-			if _, err := tx.Exec(ctx, statement.sql, statement.args...); err != nil {
-				return fmt.Errorf("seed legacy: %w", err)
-			}
-		}
-		largeMetadata, _ := json.Marshal(map[string]any{"HKDeviceManufacturer": "Apple", "large": strings.Repeat("x", 40000)})
-		if _, err := tx.Exec(ctx, `INSERT INTO health_archive_samples(uuid,seq,revision,type,kind,start_at,end_at,tz,tz_source,
-			value,unit,source_id,device_id,metadata,extra,associations,stream_id,generation,received_at,deleted_at,delete_reason)
-			VALUES('aaaaaaaa-aaaa-5aaa-8aaa-aaaaaaaaaaaa',101,9,'HKQuantityTypeIdentifierHeartRate','quantity',
-			'2026-12-20T03:00:00Z','2026-12-20T03:00:00Z','Asia/Shanghai','sample',72,'count/min',7,9,
-			$1::json,'{"note":"preserved"}'::json,'[]'::json,'phone-1',3,'2026-12-20T04:00:00Z',NULL,'')`, largeMetadata); err != nil {
-			return err
-		}
-		settings := []struct {
-			key   string
-			value string
-		}{
-			{"health.intake", `{"water":{"goal_ml":2200,"cup_ml":250,"remind":true,"start":"09:00","end":"21:00","interval_minutes":30,"weekends":true,"stop_when_done":true},"protein":{"goal_g":70}}`},
-			{"health.items", `{"items":["water","protein"],"revision":3}`},
-			{"health.intake.water_reminder", `{"last":"2026-12-20T01:00:00Z","snooze":"0001-01-01T00:00:00Z","reason":"held"}`},
-			{"health.intake.water_import", `{"at":"2026-12-01T00:00:00Z","records":12,"version":"1.4.0"}`},
-			{"health.archive", `{"enabled":true,"revision":2}`},
-			{"health.workout.receipt.aaaaaaaa-aaaa-5aaa-8aaa-aaaaaaaaaaaa", `true`},
-			{"health.training_chat", `{"machine_id":"machine-old","session_id":"session-training"}`},
-			{"health.main_chat", `{"machine_id":"machine-old","session_id":"session-main"}`},
-		}
-		for _, setting := range settings {
-			if _, err := tx.Exec(ctx, `INSERT INTO settings(key,value) VALUES($1,$2::jsonb)`, setting.key, setting.value); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 }
 
 func (f *e2eFixture) service(converter healthhost.MigrationConverter, limit int) *healthhost.MigrationService {
@@ -381,7 +219,7 @@ func e2eConfirmation(report healthhost.MigrationPreflightReport) healthhost.Migr
 
 func TestHealthMigrationConcurrentDistinctBeginPreservesWinner(t *testing.T) {
 	f := newE2EFixture(t)
-	service := f.service(nil, 0)
+	service := f.service(&e2eEmptyConverter{}, 0)
 	report := f.preflight(service)
 	confirmation := e2eConfirmation(report)
 	type beginResult struct {
@@ -582,8 +420,8 @@ func TestHealthMigrationRealPluginAbortAndMismatch(t *testing.T) {
 
 func TestHealthMigrationRealPluginCrashResumeVerifyClaimAndSeq(t *testing.T) {
 	f := newE2EFixture(t)
-	process1 := f.startConverter()
-	service1 := f.service(&e2eConverter{process: process1}, 1)
+	converter1 := &rebuildingE2EConverter{f: f}
+	service1 := f.service(converter1, 1)
 	report := f.preflight(service1)
 	migrationID, _ := healthhost.NewMigrationID()
 	if _, err := service1.FreezeAndBegin(f.ctx, report, e2eConfirmation(report), migrationID); err != nil {
@@ -600,7 +438,7 @@ func TestHealthMigrationRealPluginCrashResumeVerifyClaimAndSeq(t *testing.T) {
 	if err := service1.Import(f.ctx, migrationID); !errors.Is(err, healthhost.ErrMigrationPaused) {
 		t.Fatalf("first bounded import = %v, want paused", err)
 	}
-	_ = process1.Close()
+	_ = converter1.Close()
 	service2 := f.service(&rebuildingE2EConverter{f: f}, 0)
 	if err := service2.Import(f.ctx, migrationID); err != nil {
 		t.Fatalf("resume import with new process: %v", err)
@@ -639,15 +477,15 @@ func TestHealthMigrationRealPluginCrashResumeVerifyClaimAndSeq(t *testing.T) {
 		}
 	}
 	verificationDigest := healthhost.MigrationVerificationDigest(readback)
-	if _, err := service2.Claim(f.ctx, migrationID, verificationDigest); err != nil {
-		t.Fatalf("claim: %v", err)
+	if _, first, err := service2.Claim(f.ctx, migrationID, verificationDigest); err != nil || !first {
+		t.Fatalf("claim: first=%v, %v", first, err)
 	}
 	authority, err := f.database.HealthAuthoritySnapshot(f.ctx)
 	if err != nil || authority.State == db.HealthAuthorityClaimed && authority.Target.SpaceID != e2eSpaceID {
 		t.Fatalf("authority = %+v, %v", authority, err)
 	}
-	if f.drain.started != 1 {
-		t.Fatalf("claimed runtime starts = %d", f.drain.started)
+	if guidance := service2.StartClaimed(f.ctx, "owner"); guidance != nil || f.drain.started != 1 {
+		t.Fatalf("claimed runtime starts = %d, guidance %v", f.drain.started, guidance)
 	}
 
 	// Bind a normal run and commit through the ordinary public RecordStore path.
@@ -690,106 +528,13 @@ func TestHealthMigrationRealPluginCrashResumeVerifyClaimAndSeq(t *testing.T) {
 	}
 }
 
-type e2eEmptyConverter struct {
-	calls int
-}
+type e2eEmptyConverter struct{}
 
-func (c *e2eEmptyConverter) ConvertHealthLegacy(context.Context, string, json.RawMessage) (healthhost.MigrationDomainResult, error) {
-	c.calls++
-	return healthhost.MigrationDomainResult{Version: healthhost.MigrationFormatVersion}, nil
+func (c *e2eEmptyConverter) ConvertHealthLegacy(context.Context, db.HealthMigrationTarget, db.HealthLegacyPage) ([]healthhost.MigrationRecordOp, error) {
+	return nil, nil
 }
 
 func (c *e2eEmptyConverter) Close() error { return nil }
-
-func TestHealthMigrationEmptySourceClaimWithoutBackupOrFabricatedRows(t *testing.T) {
-	f := newE2EEmptyFixture(t)
-	converter := &e2eEmptyConverter{}
-	service := f.service(converter, 0)
-
-	report, err := service.Preflight(f.ctx, healthhost.MigrationPreflightInput{
-		Epoch:          1,
-		AvailableBytes: 1 << 40,
-	})
-	if err != nil || !report.OK || !report.EmptySource || report.SourceRows != 0 {
-		t.Fatalf("empty-source preflight: ok=%v empty=%v rows=%d failed=%v err=%v",
-			report.OK, report.EmptySource, report.SourceRows, report.FailedChecks, err)
-	}
-	if converter.calls != 0 {
-		t.Fatalf("converter called before freeze: %d", converter.calls)
-	}
-
-	migrationID, err := healthhost.NewMigrationID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := service.FreezeAndBegin(f.ctx, report, e2eConfirmation(report), migrationID); err != nil {
-		t.Fatalf("empty freeze/begin: %v", err)
-	}
-	if err := service.Import(f.ctx, migrationID); err != nil {
-		t.Fatalf("empty import: %v", err)
-	}
-	readback, err := service.Verify(f.ctx, migrationID)
-	if err != nil {
-		t.Fatalf("empty verify: %v", err)
-	}
-	if readback.RecordCount != 0 || len(readback.Domains) == 0 {
-		t.Fatalf("empty readback = %+v", readback)
-	}
-	authority, err := service.Claim(f.ctx, migrationID, healthhost.MigrationVerificationDigest(readback))
-	if err != nil {
-		t.Fatalf("empty claim: %v", err)
-	}
-	if authority.State != db.HealthAuthorityClaimed || authority.Epoch != 3 {
-		t.Fatalf("authority = %+v", authority)
-	}
-	retryAuthority, err := service.Claim(f.ctx, migrationID, healthhost.MigrationVerificationDigest(readback))
-	if err != nil {
-		t.Fatalf("response-loss claim retry should be idempotent: %v", err)
-	}
-	if retryAuthority.Epoch != authority.Epoch {
-		t.Fatalf("claim retry switched authority again: epoch %d -> %d", authority.Epoch, retryAuthority.Epoch)
-	}
-	afterRetry, err := f.database.HealthAuthoritySnapshot(f.ctx)
-	if err != nil || afterRetry.Epoch != authority.Epoch {
-		t.Fatalf("authority changed after retried claim: %+v err=%v", afterRetry, err)
-	}
-
-	reopened, err := db.Open(f.ctx, os.Getenv("PERSONA_TEST_DATABASE_URL"), db.ManagerSet)
-	if err != nil {
-		t.Fatalf("reopen claimed authority: %v", err)
-	}
-	defer reopened.Close()
-	if err := reopened.CheckHealthAuthorityStartup(f.ctx); err != nil {
-		t.Fatalf("claimed authority failed startup reconciliation: %v", err)
-	}
-
-	var rows int64
-	if err := f.database.Transaction(f.ctx, func(tx pgx.Tx) error {
-		return tx.QueryRow(f.ctx,
-			`SELECT count(*) FROM extension_records WHERE space_id=$1`, e2eSpaceID).Scan(&rows)
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if rows != 0 {
-		t.Fatalf("empty-space claim fabricated %d target records", rows)
-	}
-}
-
-func TestHealthMigrationPreflightRejectsInsufficientCapacity(t *testing.T) {
-	f := newE2EFixture(t)
-	service := f.service(&e2eEmptyConverter{}, 0)
-	report, err := service.Preflight(f.ctx, healthhost.MigrationPreflightInput{
-		Epoch:          1,
-		Backup:         healthhost.MigrationBackupEvidence{ID: "backup-e2e", Digest: "sha256:backup", Verified: true, Protected: true},
-		AvailableBytes: 1,
-	})
-	if err == nil {
-		t.Fatal("capacity check passed for one available byte")
-	}
-	if report.OK || !slices.Contains(report.FailedChecks, "capacity") {
-		t.Fatalf("report = %+v", report)
-	}
-}
 
 type postgresHealthClaimStore struct {
 	*db.DB
@@ -812,15 +557,14 @@ type rebuildingE2EConverter struct {
 	process *OfflineMigrationProcess
 }
 
-func (c *rebuildingE2EConverter) ConvertHealthLegacy(ctx context.Context, domain string,
-	input json.RawMessage) (healthhost.MigrationDomainResult, error) {
+func (c *rebuildingE2EConverter) ConvertHealthLegacy(ctx context.Context, _ db.HealthMigrationTarget, page db.HealthLegacyPage) ([]healthhost.MigrationRecordOp, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.process == nil {
 		c.process = c.f.startConverter()
 	}
 	process := c.process
-	result, err := process.ConvertMigrationDomain(ctx, domain, input)
+	result, err := process.ConvertMigrationPage(ctx, page.Domain, page.Rows)
 	if err != nil {
 		_ = process.Close()
 		c.process = nil
@@ -857,8 +601,8 @@ func newPostgresClaimRouteManager(t *testing.T, f *e2eFixture) (*Manager, string
 
 func TestHealthClaimAPIResumesInterruptedFrozenRun(t *testing.T) {
 	f := newE2EFixture(t)
-	process1 := f.startConverter()
-	first := f.service(&e2eConverter{process: process1}, 1)
+	converter1 := &rebuildingE2EConverter{f: f}
+	first := f.service(converter1, 1)
 	report := f.preflight(first)
 	migrationID, err := healthhost.NewMigrationID()
 	if err != nil {
@@ -870,7 +614,7 @@ func TestHealthClaimAPIResumesInterruptedFrozenRun(t *testing.T) {
 	if err := first.Import(f.ctx, migrationID); !errors.Is(err, healthhost.ErrMigrationPaused) {
 		t.Fatalf("interrupted import = %v, want paused", err)
 	}
-	_ = process1.Close()
+	_ = converter1.Close()
 
 	h, token := newPostgresClaimRouteManager(t, f)
 	h.opts.ClaimMigration = f.service(&rebuildingE2EConverter{f: f}, 0)
@@ -975,5 +719,287 @@ func TestHealthClaimAPIAbortsFrozenAuthorityWithoutRun(t *testing.T) {
 	}
 	if f.drain.resumed != 1 {
 		t.Fatalf("legacy resume calls = %d, want 1", f.drain.resumed)
+	}
+}
+
+// Use the same official-market fixture as upgrades, but persist both installations
+// and use the ordinary claim, uninstall, reinstall and record store transactions.
+func reinstalledHealth(t *testing.T, enabled bool, previousCollections []string) (*Manager, claimtest.Space, extension.Record) {
+	t.Helper()
+	f := newE2EEmptyFixture(t)
+	base, _, _, p := newClaimedUpgradeHarness(t, claimedUpgradeOptions{record: func(r *extension.Record) {
+		r.StorageID = e2ePluginID
+		r.Enabled = enabled
+		r.InstalledAt = f.target.InstalledAt.Add(time.Second)
+		r.UpdatedAt = r.InstalledAt
+	}})
+	row := p.Record
+	space := claimtest.Space{DB: f.database, ID: e2eSpaceID}
+	var old extension.Record
+	old, f.target = space.InstallOriginal(t, p, f.target, previousCollections)
+	service := f.service(&e2eEmptyConverter{}, 0)
+	report := f.preflight(service)
+	id, _ := healthhost.NewMigrationID()
+	if _, err := service.FreezeAndBegin(f.ctx, report, e2eConfirmation(report), id); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Import(f.ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	verified, err := service.Verify(f.ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := service.Claim(f.ctx, id, healthhost.MigrationVerificationDigest(verified)); err != nil {
+		t.Fatal(err)
+	}
+	space.Reinstall(t, old, &row)
+	h := newTestManagerWithModules(t, moduleswitch.Set{})
+	h.opts.Store, h.store = f.database, f.database
+	h.opts.ManagerID = report.ManagerID
+	h.opts.ClaimedModule = healthhost.ClaimedModule(f.database)
+	h.opts.ClaimMigration = service
+	h.extensions = newExtensionsWith(h.cfg.dir, nil, h.logf, h)
+	h.extensions.reg = base.extensions.reg
+	h.extensions.markets.byID = base.extensions.markets.byID
+	h.extensions.markets.loaded = true
+	h.extensions.sandboxes.noDefault = true
+	return h, space, row
+}
+
+const healthRestorePath = "/api/v1/extensions/health/-/storage/restore"
+
+func TestOrdinaryStorageStartupIsPristine(t *testing.T) {
+	database := storagePostgresFixture(t)
+	program, adapter, facade := storageAdapterProgram(t)
+	h, proc := storageProcessManager(t, &storageFaultStore{DB: database}, program, adapter, facade)
+	storageProcessID(t, proc) // Start the ordinary source adapter without writing any application data.
+	claimtest.CheckFreshStorage(t, database, h.extensions.reg.SnapshotExact("fixture-storage").Record)
+}
+
+func startReinstalledHealth(t *testing.T, h *Manager, row extension.Record) {
+	t.Helper()
+	p := h.extensions.reg.SnapshotExact(row.ID)
+	binary, _ := buildE2EHealthBinary(t)
+	cmd, _ := p.Full.Runtime.Command.For(runtime.GOOS + "-" + runtime.GOARCH)
+	path := filepath.Join(p.Dir, cmd)
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(binary, path); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if hp := h.extensions.runtimeAt(row.ID); hp != nil {
+			hp.stop()
+		}
+	})
+	relay := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(relay.Close)
+	h.extensions.hubRelay.url = relay.URL
+	h.startExtensions(t.Context())
+	waitLong(t, "reinstalled runtime", func() bool {
+		hp := h.extensions.runtimeAt(row.ID)
+		return hp != nil && hp.proc != nil && hp.proc.Ready()
+	})
+}
+
+func TestHealthReconnectPostgres(t *testing.T) {
+	h, space, row := reinstalledHealth(t, true, nil)
+	before := space.Snapshot(t)
+	old, err := space.DB.HealthAuthoritySnapshot(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := h.extensions.reg.SnapshotExact(row.ID)
+	startReinstalledHealth(t, h, row)
+	if h.moduleCallAllowed(t.Context(), p, false) {
+		t.Fatal("reinstall admitted without an owner action")
+	}
+	claimtest.CheckFreshStorage(t, space.DB, row)
+	handler := h.routes()
+	base := healthClaimPath(row.ID, "")
+	code, view := call(t, handler, http.MethodGet, base, h.cfg.Token, "")
+	offer, ok := view["reconnect"].(map[string]any)
+	if code != 200 || !ok {
+		t.Fatalf("missing reconnect offer: HTTP %d", code)
+	}
+	if code, _ := call(t, handler, http.MethodPost, healthRestorePath, h.cfg.Token, `{"source":"other","request_id":"stale"}`); code != http.StatusConflict {
+		t.Fatal("accepted an unrelated space or an out-of-date request")
+	}
+	body, _ := json.Marshal(offer)
+	for range 2 {
+		if code, out := call(t, handler, http.MethodPost, healthRestorePath, h.cfg.Token, string(body)); code != 200 {
+			t.Fatalf("reconnect: HTTP %d (%v)", code, out["code"])
+		}
+	}
+
+	after, err := space.DB.HealthAuthoritySnapshot(t.Context())
+	if err != nil || after.Epoch != old.Epoch || after.Target.SpaceID != old.Target.SpaceID || after.Target.InstallationGeneration != row.InstalledAt.UnixMicro() ||
+		after.Evidence.AuthorizationDigest != old.Evidence.AuthorizationDigest || after.Evidence.Source != old.Evidence.Source || after.Migration != old.Migration ||
+		after.Evidence.PackageDigest != row.PackageDigest || after.Evidence.PackageVersion != row.Version || before != space.Snapshot(t) {
+		t.Fatal("reconnect changed the claim subject, migration or records, or did not pin the new installation")
+	}
+	if err := space.DB.CheckHealthAuthorityStartup(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if code, view := call(t, handler, http.MethodGet, base, h.cfg.Token, ""); code != 200 || view["reconnect"] != nil || view["reconnect_blocker"] != nil || view["claim_available"] != false {
+		t.Fatal("reconnect left takeover or restore available")
+	}
+	checkReconnectedWrite(t, h, space, row.ID, len(row.Granted.Storage.Records))
+}
+
+func checkReconnectedWrite(t *testing.T, h *Manager, space claimtest.Space, id string, originalCollections int) {
+	t.Helper()
+	provider, epoch := h.extensions.reg.SnapshotExactWithSettingsEpoch(id)
+	waitLong(t, "claimed writes", func() bool { return h.moduleCallAllowed(t.Context(), provider, false) })
+	slot := Installation{host: h, provider: provider, epoch: epoch}
+	const pathSuffix = "/assistant/health/intake"
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1"+pathSuffix, strings.NewReader(
+		`{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","kind":"water","amount":1,"at":"`+time.Now().UTC().Format(time.RFC3339)+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Persona-Health-Compat", "1")
+	answer := httptest.NewRecorder()
+	if err := slot.dispatchInternalHTTP(answer, req, "/__health_compat/v1"+pathSuffix, req.Header); err != nil || answer.Code != http.StatusOK {
+		t.Fatalf("real runtime write: HTTP %d, %v", answer.Code, err)
+	}
+	space.CheckGuestWrite(t, originalCollections)
+}
+
+// Older official packages predate the optional collection for large workout imports.
+func TestHealthReconnectAdditionalStorageGrant(t *testing.T) {
+	h, space, row := reinstalledHealth(t, true, healthMigrationAllCollections)
+	startReinstalledHealth(t, h, row)
+	if len(row.Granted.Storage.Records) != len(healthMigrationAllCollections)+1 || !row.Granted.Storage.AllowsRecord("devices_workout_parts") {
+		t.Fatal("fixture must add one optional collection")
+	}
+	before := space.Snapshot(t)
+	handler := h.routes()
+	code, view := call(t, handler, http.MethodGet, healthClaimPath(row.ID, ""), h.cfg.Token, "")
+	if code != http.StatusOK || view["reconnect"] == nil {
+		t.Fatal("missing owner action")
+	}
+	body, _ := json.Marshal(view["reconnect"])
+	if code, out := call(t, handler, http.MethodPost, healthClaimPath(row.ID, "/reconnect"), h.cfg.Token, string(body)); code != http.StatusOK {
+		t.Fatalf("additional storage grant: HTTP %d (%v)", code, out["code"])
+	}
+	after, err := space.DB.HealthAuthoritySnapshot(t.Context())
+	if err != nil || after.Target.InstallationGeneration != row.InstalledAt.UnixMicro() || before != space.Snapshot(t) {
+		t.Fatal("added grant changed the original records or prevented reconnect", err)
+	}
+	checkReconnectedWrite(t, h, space, row.ID, len(healthMigrationAllCollections))
+}
+
+// Count the guest's admission probes, excluding reads by the settings UI.
+type admissionStore struct {
+	*db.DB
+	probes atomic.Int32
+}
+
+func (s *admissionStore) ExtensionStorageSpaceID(ctx context.Context, plugin string, at time.Time) (string, bool, error) {
+	id, ok, err := s.DB.ExtensionStorageSpaceID(ctx, plugin, at)
+	if host.InvocationRun(ctx) != "" {
+		s.probes.Add(1)
+	}
+	return id, ok, err
+}
+
+func TestHealthReconnectEarlierManager(t *testing.T) {
+	h, space, row := reinstalledHealth(t, true, nil)
+	handler := h.routes()
+	status := func() map[string]any {
+		code, view := call(t, handler, http.MethodGet, healthClaimPath(row.ID, ""), h.cfg.Token, "")
+		if code != 200 {
+			t.Fatalf("status: HTTP %d", code)
+		}
+		return view
+	}
+	space.Hide(t)
+	if view := status(); view["reconnect"] != nil || view["reconnect_blocker"] != i18n.T(h.contextLang(t.Context()), "extension-storage.restore_missing") {
+		t.Fatal("missing storage was offered or misreported")
+	}
+	space.Attach(t, row)
+	store := &admissionStore{DB: space.DB}
+	h.opts.Store = store
+	var background atomic.Bool
+	h.opts.Assistant = func(_ context.Context, method string, _ json.RawMessage) (json.RawMessage, error) {
+		if method == assistantwire.HealthStateMethod {
+			background.Store(true)
+		}
+		return json.RawMessage(`{}`), nil
+	}
+	startReinstalledHealth(t, h, row)
+	waitLong(t, "all five denied guest admission probes", func() bool { return store.probes.Load() == 5 })
+	if background.Load() {
+		t.Fatal("worker ran before the owner reconnected")
+	}
+	before := space.Snapshot(t)
+	offer := status()["reconnect"]
+	if offer == nil {
+		t.Fatal("no reconnect for previously restored space")
+	}
+	body, _ := json.Marshal(offer)
+	if code, _ := call(t, handler, http.MethodPost, healthClaimPath(row.ID, "/reconnect"), h.cfg.Token, string(body)); code != http.StatusOK {
+		t.Fatalf("restore: HTTP %d", code)
+	}
+	if view := status(); view["reconnect"] != nil || view["reconnect_blocker"] != nil || before != space.Snapshot(t) {
+		t.Fatal("restore changed records or did not resolve ownership")
+	}
+	waitLong(t, "background worker to request host state after reconnect", background.Load)
+}
+
+func TestHealthReconnectConcurrentOwners(t *testing.T) {
+	h, space, row := reinstalledHealth(t, false, nil)
+	// No package is running in this case. A restore must also work before first start.
+	handler := h.routes()
+	code, view := call(t, handler, http.MethodGet, healthClaimPath(row.ID, ""), h.cfg.Token, "")
+	if code != 200 || view["reconnect"] == nil {
+		t.Fatal("missing restore offer")
+	}
+	body, _ := json.Marshal(view["reconnect"])
+	before := space.Snapshot(t)
+	start := make(chan struct{})
+	results := make(chan int, 2)
+	for range 2 {
+		go func() {
+			<-start
+			code, _ := call(t, handler, http.MethodPost, healthClaimPath(row.ID, "/reconnect"), h.cfg.Token, string(body))
+			results <- code
+		}()
+	}
+	close(start)
+	first, second := <-results, <-results
+	audits := space.ReconnectAudits(t, row)
+	if first != 200 || second != 200 || audits != 1 || before != space.Snapshot(t) {
+		t.Fatalf("concurrent restore: HTTP %d, %d, audits=%d", first, second, audits)
+	}
+}
+
+func TestHealthReconnectRefusesUnverifiedInstallations(t *testing.T) {
+	verified, original, _, _ := newHealthClaimRouteTest(t, "CLAIMED")
+	original.ownership.Target.InstallationGeneration--
+	offer, err := verified.restoreOffer(t.Context(), verified.extensions.reg.SnapshotExact(healthhost.ProviderID), original.ownership)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(offer)
+	for _, tc := range []struct {
+		name   string
+		mutate func(*extension.Record)
+	}{
+		{"unofficial", func(r *extension.Record) { r.Origin = "" }},
+		{"remote", func(r *extension.Record) { r.Remote = &extension.Remote{Package: true, RPCSocket: "attach.sock"} }},
+		{"missing grant", func(r *extension.Record) { r.Granted.Storage.Records = r.Granted.Storage.Records[1:] }},
+		{"unpinned", func(r *extension.Record) { r.PackageDigest = "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, policy, _, token := newHealthClaimRouteTest(t, "CLAIMED", tc.mutate)
+			policy.ownership.Target.InstallationGeneration--
+			handler := h.routes()
+			code, out := call(t, handler, http.MethodPost, healthClaimPath(healthhost.ProviderID, "/reconnect"), token, string(body))
+			if code != http.StatusConflict || out["code"] != "restore_unverified" || out["error"] != i18n.T(h.contextLang(t.Context()), "extension-storage.restore_unverified") {
+				t.Fatalf("HTTP %d: %v", code, out["code"])
+			}
+		})
 	}
 }

@@ -354,7 +354,7 @@ func TestNodeRPCBindings(t *testing.T) {
 // nodeDispatchCallers are the functions that may call Node.handleMethod: handle, and those that still send a call through
 // the dispatch a second time (#33387). Take a name off once it calls the typed operation; never add one.
 var nodeDispatchCallers = []string{"handle", "assistantSegment", "startChannelTurn", "sideSend", "sideStart", "sideRecord",
-	"handleSessionImage", "resumeSessionOnce", "GitCall"}
+	"handleSessionImage", "resumeSessionOnce"}
 
 func nodeBindingProblems(tree *sourceTree, dir string, f *ast.File) []string {
 	r := nodeRefusalsOnce()
@@ -384,7 +384,7 @@ func nodeBindingProblems(tree *sourceTree, dir string, f *ast.File) []string {
 				}
 			}
 		}
-		if id.Name != "Bind" && id.Name != "BindSession" && id.Name != "nodeRPC" {
+		if id.Name != "Bind" && id.Name != "BindSession" && id.Name != "nodeRPC" && id.Name != "nodeRequest" {
 			return true
 		}
 		if sel, ok := parent.(*ast.SelectorExpr); ok {
@@ -411,7 +411,7 @@ func nodeBindingProblems(tree *sourceTree, dir string, f *ast.File) []string {
 			return true
 		}
 		arg := 1
-		if id.Name == "nodeRPC" {
+		if id.Name == "nodeRPC" || id.Name == "nodeRequest" {
 			arg = 0
 		}
 		pkg, err := tree.pkg(dir)
@@ -420,7 +420,7 @@ func nodeBindingProblems(tree *sourceTree, dir string, f *ast.File) []string {
 			return true
 		}
 		method, known := tree.value(pkg, f, call.Args[arg])
-		if !known && (id.Name == "nodeRPC" || dir == "internal/node" && fn != nil && fn.Name.Name == "nodeRPC" && id.Name == "Bind") {
+		if !known && (id.Name == "nodeRPC" || id.Name == "nodeRequest" || dir == "internal/node" && fn != nil && fn.Name.Name == "nodeRPC" && id.Name == "Bind") {
 			return true // the legacy adapter validates these names during init
 		}
 		allowed := r.tableMayHold(method)
@@ -444,8 +444,8 @@ func bypass() { _ = Admission{} }
 func (n *Node) handleMethod() { n.handleMethod() }
 func (h localWorkspaceHost) StartSession() { h.n.handleMethod() }
 func (h localWorkspaceHost) GitCall() { h.n.handleMethod() }`
-	if problems := nodeBindingProblems(tree, "internal/node", parseGo(t, invalid)); len(problems) != 3 {
-		t.Errorf("fabricated admission, recursive dispatch and a start that dispatches again: %v", problems)
+	if problems := nodeBindingProblems(tree, "internal/node", parseGo(t, invalid)); len(problems) != 4 {
+		t.Errorf("fabricated admission, recursive dispatch and two callers that dispatch again: %v", problems)
 	}
 	for _, call := range []string{
 		`rpcnode.Bind(t, "session."+"send", send)`,

@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // Pure Cursor pane/transcript/assistant-send helpers extracted from internal/node so node root
@@ -66,6 +67,38 @@ func readTranscriptEnded(path string, size int64) (ended, ok bool) {
 		Type string `json:"type"`
 	}
 	return json.Unmarshal(buf, &rec) == nil && rec.Type == "turn_ended", true
+}
+
+// readLastWords is the agent's last text in the end of a transcript, "" when the end has none. A line that is only
+// botmux's sentinel is not text (transcript.WithoutBotmuxSentinel).
+func readLastWords(path string, size int64) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	off := max(size-cursorWordsTail, 0)
+	buf := make([]byte, size-off)
+	n, err := f.ReadAt(buf, off)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return ""
+	}
+	lines := bytes.Split(buf[:n], []byte{'\n'})
+	if off > 0 {
+		lines = lines[1:] // it starts inside a line
+	}
+	for _, line := range slices.Backward(lines) {
+		rec, ok := parseCursorRecord(line)
+		if !ok || rec.Role != "assistant" {
+			continue
+		}
+		for _, text := range slices.Backward(rec.texts()) {
+			if words := strings.TrimSpace(transcript.WithoutBotmuxSentinel(text)); words != "" {
+				return words
+			}
+		}
+	}
+	return ""
 }
 
 // SanitizeHookTranscriptPath accepts tp only when it is an absolute path inside the Cursor home
@@ -356,12 +389,37 @@ func WithAssistantCap(ls []proto.Launcher, capable bool) []proto.Launcher {
 // assistant (WithAssistantCap). The hub has to list the launchers again when it connects, else it goes on refusing Cursor.
 func LendsAssistantCap(runtime string) bool { return runtime == cursorACPRuntimeID }
 
-// SwitchACP sets the manager's cursor_acp switch. What the launchers can run changes with it, so a change is announced
+// StartSettings are the manager's settings of new Cursor sessions on one connection. The zero value starts them through
+// ACP in bypassPermissions.
+type StartSettings struct {
+	acpOff atomic.Bool
+	mode   atomic.Pointer[string]
+}
+
+// SetACP sets the manager's cursor_acp switch. What the launchers can run changes with it, so a change is announced
 // to hub (nil: none connected) as launchers.changed.
-func SwitchACP(off *atomic.Bool, on bool, hub *rpc.Peer) {
-	if off.Swap(!on) == on && hub != nil {
+func (s *StartSettings) SetACP(on bool, hub *rpc.Peer) {
+	if s.acpOff.Swap(!on) == on && hub != nil {
 		_ = hub.Notify("launchers.changed", buswire.None{})
 	}
+}
+
+// ACP reports whether new sessions may start through ACP (off: in a terminal pane).
+func (s *StartSettings) ACP() bool { return !s.acpOff.Load() }
+
+// SetDefaultMode takes the permission mode of a session started without one, and returns it normalized.
+func (s *StartSettings) SetDefaultMode(mode string) string {
+	mode = NormalizeDefaultMode(mode)
+	s.mode.Store(&mode)
+	return mode
+}
+
+// DefaultMode is the permission mode of a session started without one.
+func (s *StartSettings) DefaultMode() string {
+	if p := s.mode.Load(); p != nil {
+		return *p
+	}
+	return proto.ModeBypass
 }
 
 // ValidateAssistantSend checks Cursor ACP assistant pre-flight constraints before starting or sending a turn.

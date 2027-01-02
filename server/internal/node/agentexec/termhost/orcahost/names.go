@@ -50,6 +50,12 @@ func ChatTitle(e orcawire.BookEntry) string {
 	return firstOf(e.Title, filepath.Base(e.Cwd))
 }
 
+// NoLongerHome is e, a Home Chat, once its bot has another: a chat like any other. Orca takes back the name it gave it.
+func NoLongerHome(e orcawire.BookEntry) orcawire.BookEntry {
+	e.Home, e.Untitled = false, e.Named == "" && (e.Title == "" || e.Title == homeTitle)
+	return e
+}
+
 // bookEntry is what the book keeps of a chat Orca has in tree, but for its name.
 func bookEntry(orca, agent, provider string, tree Worktree, updated int64) orcawire.BookEntry {
 	return orcawire.BookEntry{Orca: orca, Agent: agent, Provider: provider, Cwd: tree.Path, Space: tree.WorktreeID,
@@ -57,8 +63,10 @@ func bookEntry(orca, agent, provider string, tree Worktree, updated int64) orcaw
 }
 
 // nameSpaces gives the closed chats' rows the names their workspaces (and bots) have now, where Orca still has the
-// workspace: the book has the one from when a chat was last open, or none.
-func nameSpaces(rows []*orcawire.SessionRow, trees []Worktree, meta *botChatMeta) {
+// workspace: the book has the one from when a chat was last open, or none. Whether nobody has named a chat of a bot's is
+// what the bots' list says now, too: an earlier Home Chat was named "Home" while it was the open one. Where its owner had
+// called it so by hand the list no longer says it, but the book does. orcaOf is the Orca session of each row's.
+func nameSpaces(rows []*orcawire.SessionRow, trees []Worktree, meta *botChatMeta, orcaOf map[string]string) {
 	now := make(map[orcawire.SpaceID]string, len(trees))
 	botNow := make(map[orcawire.SpaceID]string, len(trees))
 	for _, w := range trees {
@@ -87,17 +95,23 @@ func nameSpaces(rows []*orcawire.SessionRow, trees []Worktree, meta *botChatMeta
 			if name := botNow[row.SpaceID]; name != "" {
 				cp.Name = name
 			}
+			if meta != nil {
+				orca := orcaOf[string(row.SessionID)]
+				cp.Untitled = !cp.Named && (meta.unnamed(orca, row.Agent, row.Title) || cp.Untitled && meta.untitled[orca] != "")
+			}
 			row.Bot = &cp
 		}
 	}
 }
 
 // chatName is what Orca has for an open chat's name: its own title ("" for none), the name somebody gave its tab, the
-// bot whose chat it is (id and name), and whether it is that bot's Home Chat.
+// bot whose chat it is (id and name), and whether it is that bot's Home Chat. untitled: title is only what Orca shows for
+// a chat of a bot's that it has no name for.
 type chatName struct {
 	title, named, bot string
 	botID             orcawire.BotID
-	home              bool
+	home, untitled    bool
+	nobodys           bool // it is no bot's (nobodysOf)
 }
 
 // chatNames are the open chats' names, by Orca session. A bot's workspace has one Home Chat: the one the bots' list
@@ -110,6 +124,8 @@ func chatNames(chats []orcaChat, tabTitles, customTitles map[string]string, meta
 		n := chatName{title: resolveChatTitle(c, tabTitles[c.orca], customTitles[c.orca], meta),
 			named: strings.TrimSpace(customTitles[c.orca])}
 		n.botID, n.bot, _ = c.botInfo(meta)
+		n.untitled = n.named == "" && meta.unnamed(c.orca, c.agent, n.title)
+		n.nobodys = n.botID == "" && n.bot == "" && meta.isNobodys(c.orca)
 		names[c.orca] = n
 		_, known := meta.botNameFor(c.orca)
 		space := c.tree.WorktreeID
@@ -120,6 +136,7 @@ func chatNames(chats []orcaChat, tabTitles, customTitles map[string]string, meta
 	for _, orca := range homes {
 		n := names[orca]
 		n.home = n.bot != "" || n.botID != ""
+		n.untitled = n.untitled && !n.home // it goes by the bot's name
 		names[orca] = n
 	}
 	return names

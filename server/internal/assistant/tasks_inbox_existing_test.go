@@ -11,10 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-func existingInboxArgs(name string, todo Todo, item string) map[string]any {
+func existingInboxArgs(name string, todo todobook.Todo, item string) map[string]any {
 	args := map[string]any{"inbox_item": item}
 	if name == "task_scope" {
 		args["todo_id"], args["change"], args["why"] = todo.ID, "Check the additional reported case", "The owner supplied another example"
@@ -138,7 +140,7 @@ func TestExistingTaskInboxHandoffDoesNotCrossContextOrPolicy(t *testing.T) {
 				case "bot":
 					it.Kind = KindBot
 				case "already linked":
-					it.Agent = &InboxAgent{State: AgentSkipped, TodoID: "another-task"}
+					it.Agent = &record.InboxAgent{State: record.AgentSkipped, TodoID: "another-task"}
 				}
 				s.inbox.Release()
 				before := len(sentToAgent(f))
@@ -181,7 +183,7 @@ func TestExistingTaskInboxHandoffRechecksBeforeLinkingAndKeepsProcessingConversa
 	}
 	s.inbox.Hold()
 	it.DoneAt = nil
-	it.Agent = &InboxAgent{State: AgentRunning, MachineID: "server", SessionID: "processing-conversation"}
+	it.Agent = &record.InboxAgent{State: record.AgentRunning, MachineID: "server", SessionID: "processing-conversation"}
 	s.inbox.Release()
 	if err := s.linkExistingTaskInbox(context.Background(), "conv1", source, todo.ID, todo.ID, []SessionRef{ref}); err != nil {
 		t.Fatal(err)
@@ -207,7 +209,7 @@ func TestExistingTaskInboxHandoffFailedSendDoesNotClaimAnAgent(t *testing.T) {
 		t.Fatal("failed send claimed task ownership", it.Agent)
 	}
 	for _, entry := range it.Chain {
-		if entry.Kind == ChainAgent {
+		if entry.Kind == record.ChainAgent {
 			t.Fatal("failed send claimed an Agent", entry)
 		}
 	}
@@ -231,13 +233,13 @@ func TestExistingTaskInboxHandoffSaveFailureReportsPartialSuccessAndRollsBack(t 
 			}
 			s.inbox.Hold()
 			linked := it.Agent != nil && it.Agent.TodoID != ""
-			chain := append([]InboxChainEntry(nil), it.Chain...)
+			chain := append([]record.InboxChainEntry(nil), it.Chain...)
 			s.inbox.Release()
 			if linked {
 				t.Fatal("failed save left a success backlink in memory")
 			}
 			for _, entry := range chain {
-				if entry.Kind == ChainAgent {
+				if entry.Kind == record.ChainAgent {
 					t.Fatal("failed save left an Agent entry in memory")
 				}
 			}
@@ -262,7 +264,7 @@ type postSendInboxStore struct {
 }
 
 func (s *postSendInboxStore) PutInboxItem(ctx context.Context, id string, data []byte, at time.Time, done *time.Time) error {
-	var item InboxItem
+	var item record.InboxItem
 	if err := json.Unmarshal(data, &item); err != nil {
 		return err
 	}

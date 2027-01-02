@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -71,7 +73,7 @@ func get(ctx context.Context, client *http.Client, url string, limit int64) ([]b
 		return nil, errNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: HTTP %d", url, resp.StatusCode)
+		return nil, httpStatusError{url: url, code: resp.StatusCode}
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
@@ -193,6 +195,50 @@ type shortError struct{ error }
 
 func (e shortError) Unwrap() error { return e.error }
 
+// httpStatusError preserves the upstream HTTP status code without changing the error text.
+type httpStatusError struct {
+	url  string
+	code int
+}
+
+func (e httpStatusError) Error() string { return fmt.Sprintf("%s: HTTP %d", e.url, e.code) }
+
+// IsTransientDownloadError reports whether err is a retryable network, timeout, upstream 5xx/429/408, truncated
+// transfer, or moving-release race from fetching an artifact, as opposed to a checksum mismatch, HTTP 404, invalid
+// manifest entry, or local verification failure.
+func IsTransientDownloadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var moved *MovedError
+	if errors.As(err, &moved) {
+		return true
+	}
+	var short shortError
+	if errors.As(err, &short) {
+		return true
+	}
+	if errors.Is(err, errMismatch) || errors.Is(err, errNotFound) {
+		return false
+	}
+	var statusErr httpStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.code == http.StatusRequestTimeout ||
+			statusErr.code == http.StatusTooManyRequests ||
+			(statusErr.code >= 500 && statusErr.code <= 599)
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var urlErr *url.Error
+	return errors.As(err, &urlErr)
+}
+
 const (
 	defaultMaxDownloadSize   int64 = 512 << 20
 	defaultMaxUnpackedBinary int64 = 512 << 20
@@ -242,29 +288,37 @@ func fetchFile(ctx context.Context, client *http.Client, url, path string, f Fil
 		return errNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s: HTTP %d", url, resp.StatusCode)
+		return httpStatusError{url: url, code: resp.StatusCode}
 	}
-	tmp := path + ".part"
-	out, err := os.Create(tmp)
+	out, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.part")
 	if err != nil {
 		return err
 	}
+	tmp := out.Name()
 	defer os.Remove(tmp)
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(out, h), io.LimitReader(resp.Body, f.Size+1))
+	if err == nil && (n != f.Size || hex.EncodeToString(h.Sum(nil)) != f.SHA256) {
+		if n < f.Size {
+			err = shortError{fmt.Errorf("%s: got %d of %d bytes", url, n, f.Size)} // tried again: a transfer cut short
+		} else {
+			err = fmt.Errorf("%w: %s", errMismatch, f.Name)
+		}
+	}
+	if err == nil {
+		err = out.Sync()
+	}
 	if cerr := out.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
 		return err // cut off: the next attempt starts again
 	}
-	if n != f.Size || hex.EncodeToString(h.Sum(nil)) != f.SHA256 {
-		if n < f.Size {
-			return shortError{fmt.Errorf("%s: got %d of %d bytes", url, n, f.Size)} // tried again: a transfer cut short
-		}
-		return fmt.Errorf("%w: %s", errMismatch, f.Name)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
 	}
-	return os.Rename(tmp, path)
+	syncDir(filepath.Dir(path))
+	return nil
 }
 
 func unpack(gz, bin, want string) error {
@@ -278,18 +332,19 @@ func unpack(gz, bin, want string) error {
 		return err
 	}
 	defer zr.Close()
-	tmp := bin + ".part"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
+	out, err := os.CreateTemp(filepath.Dir(bin), filepath.Base(bin)+".*.part")
 	if err != nil {
 		return err
 	}
+	tmp := out.Name()
 	defer os.Remove(tmp)
+	if err := out.Chmod(0o755); err != nil {
+		_ = out.Close()
+		return err
+	}
 	h := sha256.New()
 	limit := unpackedBinaryLimit()
 	n, err := io.Copy(io.MultiWriter(out, h), io.LimitReader(zr, limit+1))
-	if cerr := out.Close(); err == nil {
-		err = cerr
-	}
 	if err == nil && n > limit {
 		err = fmt.Errorf("%w: %s unpacked exceeds %d bytes", errMismatch, filepath.Base(gz), limit)
 	}
@@ -299,26 +354,47 @@ func unpack(gz, bin, want string) error {
 	if err == nil && hex.EncodeToString(h.Sum(nil)) != want {
 		err = fmt.Errorf("%w: %s unpacked", errMismatch, filepath.Base(gz))
 	}
+	if err == nil {
+		err = out.Sync()
+	}
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
 	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, bin)
+	if err := os.Rename(tmp, bin); err != nil {
+		return err
+	}
+	syncDir(filepath.Dir(bin))
+	return nil
 }
 
 // CheckBinary runs the new binary's `version -v`: it must say the release's version, the release channel and its
 // build number, or it is not the release's binary for this platform (or does not run here).
 func CheckBinary(ctx context.Context, bin string, m *Manifest) error {
+	return checkBinary(ctx, bin, releaseLine(m), m.Edition)
+}
+
+// CheckResidentBinary verifies an installed local program against the serving Hub.
+func CheckResidentBinary(ctx context.Context, bin, program string, hub Build) error {
+	if ProgramOf(bin) != program {
+		return errors.New("replacement does not match the resident node's program")
+	}
+	return checkBinary(ctx, bin, versionLine(hub.Version, hub.Channel, hub.Number), hub.Edition.Marker())
+}
+
+func checkBinary(ctx context.Context, bin, want, marker string) error {
 	got, err := versionOf(ctx, bin)
 	if err != nil {
 		return fmt.Errorf("the new personad does not run here: %w", err)
 	}
-	if want := releaseLine(m); got != want {
+	if got != want {
 		return fmt.Errorf("the new personad says %q, not %q", got, want)
 	}
-	// And it is the release's edition (m.Edition, which Check held to this build's own).
-	edition, ok := nodeproto.ParseEdition(m.Edition)
+	edition, ok := nodeproto.ParseEdition(marker)
 	if !ok {
-		return fmt.Errorf("the release names an unknown edition %q", m.Edition)
+		return fmt.Errorf("the release names an unknown edition %q", marker)
 	}
 	if err := CheckEdition(bin, edition, "the new personad"); err != nil {
 		return err
@@ -353,5 +429,9 @@ func (o *versionOutput) Write(p []byte) (int, error) {
 
 // releaseLine is what `version -v` says for every binary of release m.
 func releaseLine(m *Manifest) string {
-	return fmt.Sprintf("%s\nchannel %s, build %d", m.Version, Release, m.Build)
+	return versionLine(m.Version, Release, m.Build)
+}
+
+func versionLine(version, channel string, build int64) string {
+	return fmt.Sprintf("%s\nchannel %s, build %d", version, channel, build)
 }

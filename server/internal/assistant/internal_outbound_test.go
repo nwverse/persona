@@ -101,7 +101,7 @@ func TestInternalOutboundCardReturnsToApp(t *testing.T) {
 			done := make(chan proto.Resolution, 1)
 			go func() {
 				defer close(done)
-				r, _ := e.s.ask(withCard(ctx, cardConfirmOutbound), ix)
+				r, _ := e.s.Ask(withCard(ctx, cardConfirmOutbound), ix)
 				done <- r
 			}()
 			defer func() {

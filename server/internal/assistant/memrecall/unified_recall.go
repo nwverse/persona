@@ -130,10 +130,7 @@ func isExplicitLifeSpace(space, domain string) bool {
 	if space == "health" || domain == "health" || domain == "work" || domain == "workspace" {
 		return false
 	}
-	if isLifeOrPersonalTag(domain) {
-		return true
-	}
-	return isLifeOrPersonalTag(space) && domain == ""
+	return isLifeOrPersonalTag(domain)
 }
 
 func isExplicitHealthSpace(space, domain string) bool {
@@ -349,14 +346,15 @@ func hasSubstantiveQuery(query string) bool {
 // UnifiedRecallInput holds the platform-resolved request context for one
 // turn_open or phase_shift recall attempt.
 type UnifiedRecallInput struct {
-	enabled   bool
-	sessionID wire.MemoryBriefSessionID
-	query     string
-	taskType  wire.MemoryRecallTaskType
-	projects  []string
-	ownership SpaceOwnership
-	maxBytes  int
-	timeout   time.Duration
+	enabled     bool
+	sessionID   wire.MemoryBriefSessionID
+	query       string
+	taskType    wire.MemoryRecallTaskType
+	projects    []string
+	ownership   SpaceOwnership
+	maxBytes    int
+	timeout     time.Duration
+	itemAllowed func(context.Context, string, wire.MemoryRecallItemID) bool
 }
 
 // NewUnifiedRecallInput constructs a UnifiedRecallInput for turn_open or
@@ -378,6 +376,14 @@ func (in UnifiedRecallInput) WithProjects(v []string) UnifiedRecallInput { in.pr
 func (in UnifiedRecallInput) WithMaxBytes(v int) UnifiedRecallInput      { in.maxBytes = v; return in }
 func (in UnifiedRecallInput) WithTimeout(v time.Duration) UnifiedRecallInput {
 	in.timeout = v
+	return in
+}
+
+// WithItemAllowed attaches a server-side item admission predicate evaluated
+// with the authenticated recall provider ID and item ID before rendering,
+// byte budgeting, deduplication, or ledger accounting.
+func (in UnifiedRecallInput) WithItemAllowed(fn func(context.Context, string, wire.MemoryRecallItemID) bool) UnifiedRecallInput {
+	in.itemAllowed = fn
 	return in
 }
 
@@ -421,6 +427,9 @@ func ExecuteUnifiedRecall(
 ) UnifiedRecallOutcome {
 	if !in.enabled || caller == nil {
 		return UnifiedRecallOutcome{fallbackLegacy: true}
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	if in.ownership.skipUnifiedRecall() {
 		return UnifiedRecallOutcome{}
@@ -473,7 +482,16 @@ func ExecuteUnifiedRecall(
 		BudgetMs:            int(timeout / time.Millisecond),
 	}
 
-	res, err := caller.MemoryRecall(callCtx, "", params)
+	var (
+		res   wire.MemoryRecallResult
+		extID string
+		err   error
+	)
+	if pc, ok := caller.(RecallProviderCaller); ok {
+		res, extID, err = pc.MemoryRecallWithProvider(callCtx, "", params)
+	} else {
+		res, err = caller.MemoryRecall(callCtx, "", params)
+	}
 	if err != nil {
 		if isUnsupported != nil && isUnsupported(err) {
 			return UnifiedRecallOutcome{trigger: trigger, taskType: taskType, called: true, fallbackLegacy: true}
@@ -481,7 +499,7 @@ func ExecuteUnifiedRecall(
 		return UnifiedRecallOutcome{trigger: trigger, taskType: taskType, called: true, fallbackLegacy: true, degraded: true}
 	}
 
-	lines, acceptedIDs := selectUnifiedRecallLines(res.Items, callerScene, string(domain), authTiers, maxBytes, dedup, norm)
+	lines, acceptedIDs := selectUnifiedRecallLines(callCtx, res.Items, strings.TrimSpace(extID), callerScene, strings.TrimSpace(in.ownership.space), string(domain), authTiers, maxBytes, dedup, norm, in.itemAllowed)
 	ledger.CommitUnifiedRecall(session, acceptedIDs)
 	return UnifiedRecallOutcome{
 		lines:    lines,
@@ -494,13 +512,17 @@ func ExecuteUnifiedRecall(
 }
 
 func selectUnifiedRecallLines(
+	ctx context.Context,
 	items []wire.MemoryRecallItem,
+	source string,
 	callerScene wire.MemoryCallerScene,
+	callerSpace string,
 	requestedDomain string,
 	authorizedTiers []string,
 	maxBytes int,
 	dedup *TurnDedup,
 	norm func(string) string,
+	itemAllowed func(context.Context, string, wire.MemoryRecallItemID) bool,
 ) ([]string, []wire.MemoryRecallItemID) {
 	if len(items) == 0 || maxBytes <= 0 {
 		return nil, nil
@@ -513,7 +535,10 @@ func selectUnifiedRecallLines(
 	remaining := maxBytes
 	seenLine := make(map[string]bool, len(items))
 	for _, it := range items {
-		if !recallItemAllowedForScene(it, callerScene, requestedDomain, authorizedTiers) {
+		if !recallItemAllowedForScene(it, callerScene, callerSpace, requestedDomain, authorizedTiers) {
+			continue
+		}
+		if itemAllowed != nil && !itemAllowed(ctx, source, it.ID) {
 			continue
 		}
 		line := formatRecallItemLine(it)
@@ -552,13 +577,47 @@ func classifyRecallItemPrivacy(it wire.MemoryRecallItem) sceneuse.MemoryPrivacy 
 func recallItemAllowedForScene(
 	it wire.MemoryRecallItem,
 	callerScene wire.MemoryCallerScene,
+	callerSpace string,
 	requestedDomain string,
 	authorizedTiers []string,
 ) bool {
 	if it.Status != wire.MemoryRecallItemStatusActive || it.Standing {
 		return false
 	}
-	return sceneuse.AllowMemoryInScene(classifyRecallItemPrivacy(it), callerScene, requestedDomain, authorizedTiers, false)
+	privacy := classifyRecallItemPrivacy(it)
+	if sceneuse.AllowMemoryInScene(privacy, callerScene, requestedDomain, authorizedTiers, false) {
+		return true
+	}
+	// Mirror memoryapp.Scene.allowTrackOrConfirmedCategory: in work_space, allow
+	// reading back non-health items from the exact same space when their domain
+	// matches the requested domain (so unset life-like space slugs resolved to
+	// "work" by the Hub never self-filter their own memories). Health, portrait,
+	// private subkinds, cross-space items, cross-domain items, and high-risk
+	// scenes stay strictly blocked.
+	if sceneuse.NormalizeCallerScene(callerScene) != wire.MemoryCallerSceneWorkSpace || privacy.IsHealth() {
+		return false
+	}
+	sp := strings.TrimSpace(callerSpace)
+	if sp == "" || strings.TrimSpace(it.OriginSpace) != sp {
+		return false
+	}
+	if strings.Contains(strings.ToLower(string(it.SubKind)), "private") {
+		return false
+	}
+	for _, subj := range it.Subjects {
+		low := strings.ToLower(strings.TrimSpace(subj))
+		if low == "track:health" || low == "track:portrait" {
+			return false
+		}
+	}
+	itemDom := strings.ToLower(strings.TrimSpace(string(it.Domain)))
+	reqDom := strings.ToLower(strings.TrimSpace(requestedDomain))
+	switch reqDom {
+	case "work", "workspace":
+		return itemDom == "" || itemDom == "general" || itemDom == "work"
+	default:
+		return itemDom == "" || itemDom == "general" || itemDom == reqDom
+	}
 }
 
 func formatRecallItemLine(it wire.MemoryRecallItem) string {

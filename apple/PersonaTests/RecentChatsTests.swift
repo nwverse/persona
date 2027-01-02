@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Recently opened conversations (#2191): every case of spec/fixtures/recents/recent_conversations.json (the rules the
 /// web's ⌘K runs too), then the device's list as the home screen menu reads it.

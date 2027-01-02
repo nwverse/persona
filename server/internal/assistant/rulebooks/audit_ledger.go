@@ -183,7 +183,7 @@ func (h AuditHistory) Summary(since, until time.Time) *assistantwire.RuleAuditSu
 
 // AuditSummary adds only a structured readout. It never makes the daily card actionable.
 func (c *Component) AuditSummary(ctx context.Context, since, until time.Time) *assistantwire.RuleAuditSummary {
-	if c.advisor == nil || !c.host.StoreInstalled() {
+	if c.advisor == nil || !c.storeInstalled() {
 		return nil
 	}
 	h, err := ReadAudits(ctx, c.host.Store(), until)

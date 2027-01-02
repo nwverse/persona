@@ -145,7 +145,7 @@ func (c *Component) FollowStarts(ctx context.Context, d assistantwire.DeviceSess
 		key := [2]string{d.MachineID, sess.SessionID}
 		switch {
 		case sess.Starting && sess.PendingSwitchValue() != nil:
-			// A running Agent moving to another launcher (node/launcher_switch.go), listed as starting meanwhile on the
+			// A running Agent moving to another launcher (node/sessionexec/switchflow/launcher.go), listed as starting meanwhile on the
 			// launcher it moves to: not followed. The row listed after it may run on either launcher (back on its own
 			// one when the new one did not come up: a start of the own launcher that worked, but not of the one this
 			// row names), so it says nothing of the new launcher's starts; the switch's outcome goes to the message
@@ -206,8 +206,10 @@ func (c *Component) FollowStarts(ctx context.Context, d assistantwire.DeviceSess
 		c.healthSaveLocked(ctx) // counted, even when the failure says nothing of the launcher (recordStartFailure)
 	}
 	b.Mu.Unlock()
+	c.recoverTerminalReviews(ctx, d.MachineID, d.Sessions, nil, true)
 	for _, w := range worked {
-		c.RecordStartSuccess(ctx, d.MachineID, w.launcher)
+		// A watched row dropping Starting alone cannot prove a review was completed.
+		c.recordStartSuccess(ctx, d.MachineID, w.launcher, false)
 		if w.result != nil {
 			c.startModelUsed(ctx, d.MachineID, w.launcher, w.result)
 		}
@@ -249,4 +251,82 @@ func CodedStartRefusal(err error) (string, map[string]string) {
 		args = nil
 	}
 	return re.Code, args
+}
+
+// recoverTerminalReviews checks the published book once per list, without resolving
+// launchers for every session. RecordHealth rejects a superseded observation under
+// the health lock and publishes the same recovery as a successful explicit check.
+func (c *Component) recoverTerminalReviews(ctx context.Context, machine string, rows []proto.Session, previous map[string]SessionTurnOutcome, loadIfNeeded bool) {
+	if machine == "" || len(rows) == 0 {
+		return
+	}
+	records, loaded := c.LauncherHealthSnapshotNonBlocking()
+	if !loaded && loadIfNeeded {
+		records, _ = c.LauncherHealthSnapshot(ctx)
+	}
+	now := time.Now()
+	for i := range records {
+		r := &records[i]
+		if r.Machine != machine || r.Kind != ErrKindTerminalReview || r.State != HealthBlocked || r.CheckedAt.IsZero() {
+			continue
+		}
+		for j := range rows {
+			row := &rows[j]
+			if row.Launcher != r.Launcher {
+				continue
+			}
+			before := previous[row.SessionID]
+			if row.StartedAt().After(r.CheckedAt) {
+				if !healthyReviewSession(row, machine, r.CheckedAt, now) {
+					continue
+				}
+			} else if !cleanReviewSession(row, machine, r.CheckedAt, now) ||
+				row.Status == proto.StatusWorking && (before.status != proto.StatusDone && before.status != proto.StatusIdle) ||
+				row.Status != proto.StatusWorking && row.Status != proto.StatusDone && row.Status != proto.StatusIdle {
+				continue
+			}
+			out := c.RecordHealth(ctx, machine, r.Launcher, HealthResult{
+				Ok: true, Source: HealthSourceSession, At: row.UpdatedAt, Scope: row.QuotaScope(), Observed: r,
+				reviewSession: row, reviewPrevious: before,
+			})
+			if out.State == HealthOK {
+				break
+			}
+		}
+	}
+}
+
+// cleanReviewSession applies the freshness and incomplete-turn guards shared by both new and old sessions.
+func cleanReviewSession(row *proto.Session, machine string, checked, now time.Time) bool {
+	if row.SessionID == "" || row.Launcher == "" || row.MachineID != "" && row.MachineID != machine ||
+		!row.UpdatedAt.After(checked) || row.UpdatedAt.After(now) || row.StartedAt().After(row.UpdatedAt) {
+		return false
+	}
+	return reviewSessionStateClean(row)
+}
+
+func reviewSessionStateClean(row *proto.Session) bool {
+	if row.Archived || row.IsDeleted() || row.Starting || row.AwaitingFirstMessage || row.BlocksSteer() ||
+		row.ForegroundStalledSince != 0 || row.BackgroundStalledSince != 0 || row.FailureReason != "" ||
+		row.StartError != "" || row.StartErrorCode != "" || row.TurnErrorCode != "" {
+		return false
+	}
+	if text, kind := LatestTurnError(*row); text != "" || kind != "" {
+		return false
+	}
+	switch row.Status {
+	case proto.StatusWorking:
+		return true
+	case proto.StatusDone, proto.StatusIdle:
+		return true
+	default:
+		return false
+	}
+}
+
+// healthyReviewSession preserves the fresh-session fast path. Older sessions are decided by
+// terminalReviewReplyChanged under the health lock, where their durable baseline can be updated atomically.
+func healthyReviewSession(row *proto.Session, machine string, checked, now time.Time) bool {
+	return row.StartedAt().After(checked) && cleanReviewSession(row, machine, checked, now) &&
+		(row.Status == proto.StatusWorking || strings.TrimSpace(row.LastText) != "")
 }

@@ -104,14 +104,15 @@ func (n *Node) drainAgyProfile(id string) error {
 			return ctx.Err()
 		}
 	}
-	n.agyRuns().stopProfile(id)
+	n.modelAdapterTable()
+	n.adapters.agy.StopProfile(id)
 	if n.runtimes == nil {
 		return nil
 	}
 	var peers []*rpc.Peer
-	for _, host := range n.runtimes.ready() {
-		if n.isBuiltinAgyRuntime(host) || host.localAgyRuntime() {
-			peers = append(peers, host.peer)
+	for _, host := range n.runtimes.Ready() {
+		if n.isBuiltinAgyRuntime(host) || host.LocalAgyRuntime() {
+			peers = append(peers, host.Peer())
 		}
 	}
 	return profile.DrainPeers(ctx, peers, agyProfilePrefix+id)

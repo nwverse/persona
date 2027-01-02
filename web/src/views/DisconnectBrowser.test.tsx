@@ -45,10 +45,20 @@ function Probe() {
 const startButton = () => document.querySelector<HTMLButtonElement>("button[data-start]")!;
 const button = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent?.includes(label));
 const dialogText = () => [...document.querySelectorAll('[role="dialog"]')].map((d) => d.textContent).join("\n");
+const CONFIRM_DIALOG_TIMEOUT_MS = 5_000;
 /** Disconnect pressed, and its question (its own chunk, loaded on first use) shown. */
 const startAsked = async () => {
   await act(async () => startButton().click());
-  for (let i = 0; i < 50 && !button(t("disconnect-confirm.confirm")); i++) await act(() => new Promise((done) => setTimeout(done, 10)));
+  const confirmLabel = t("disconnect-confirm.confirm");
+  const deadline = Date.now() + CONFIRM_DIALOG_TIMEOUT_MS;
+  while (!button(confirmLabel)) {
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Timed out after ${CONFIRM_DIALOG_TIMEOUT_MS}ms waiting for lazy DisconnectConfirm dialog button "${confirmLabel}" (dialogText=${JSON.stringify(dialogText())})`,
+      );
+    }
+    await act(() => new Promise((done) => setTimeout(done, 10)));
+  }
 };
 /** Disconnect pressed and confirmed in the question that comes up first. */
 const startConfirmed = async () => {

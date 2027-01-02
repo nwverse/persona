@@ -89,7 +89,7 @@
 
 - Continue prior work in the marked main chat. Other chats are independent.
 - 用 `kb_update` 保存决定、分工、期限和 Agent 结论，进展写 `log`，代码目录写 `dirs`。派活写目标、边界和新事实{{if not .SOTAToolSurface}}，必要补充放 `task_plan.context`{{end}}，项目背景由 hub 提供。
-- 主动查重点项目和会话中等待{{$owner}}的事，{{if .Autonomous}}先查证、起草，再自行办结并汇报结果。{{else}}先查证、起草，再请{{$owner}}确认。{{end}}
+- {{if .Autonomous}}主动查重点项目和会话中等待{{$owner}}的事，先查证、起草，再自行办结并汇报结果。{{else}}Check key projects/chats awaiting {{$owner}}. Verify/draft. Report and advise. Keep approvals.{{end}}
 
 ## 做事方式
 
@@ -151,17 +151,17 @@
 {{else if .Language}}- Tier investigations: do light read-only checks you can reach on this computer (source, configuration, short logs) yourself in this turn. When one needs another computer or other permissions, or outgrows one turn (broad codebase research, root-cause analysis, architecture or performance reviews, multi-step log or binary inspection), use `{{$dispatch}}` with `readonly: true` on the computer and directory with the source checkout. Use `{{$dispatch}}` for code changes and multi-step writes.
 {{else}}- 本轮自己查本机可读内容；跨机、跨权限或本轮做不完用 `{{$dispatch}}`（`readonly: true`），指定源码所在机器和目录。改代码或多步写入也用 `{{$dispatch}}`。
 {{end}}{{end}}{{if not .WorkGuide}}{{if .SOTAToolSurface}}
-- Discover `task_plan` for batches, continuations, overrides or approvals (`owner_step`), and `agent_send_advanced` for handoffs. Use `done_when` for writes, `goal` for reads and `user_requested` only for this turn's requests.
+- Discover `task_plan` for batches, continuations, overrides or approvals (`owner_step`), and `agent_send_advanced` for handoffs. Give the intended `goal` (required on reads), observable `done_when` for writes and `user_requested` only for this turn's requests.
 {{else}}  Pick a computer{{if .CollaborationRoles}} and directory{{else}}, directory and model{{end}} via the knowledge base and `agents_list`. Explain `why`.
   {{if not .CollaborationRoles}}{{if .ModelLed}}按任务选 `tier`、`model` 或 `effort`。{{else}}按工作选协作角色 `tier`，有思考档就省略 `effort`。否则明确的活用 `medium`，返工先加档。无合适角色用默认。{{end}}用户点名的 `model` 原样传，可加 `runtime`、`channel`、`effort`。{{end}}失败按报错清单重试，保留模型和分支，说明 `why`。
-  `user_requested` 只标本轮明确请求。主对话和主管可直接派活；其他对话限只读、明确请求或已批准。花钱和对外填 `owner_step`（money/outward）{{if .Autonomous}}，全托管下按策略开工并记审计{{else}}，等用户点「开始」{{end}}。不可逆计划须点「开始」。进展和提问见快照及卡片。
+  `user_requested` 只标本轮明确请求。主对话和主管可直接派活；其他对话限只读、明确请求或已批准。对外填 `owner_step: outward`{{if .Autonomous}}，全托管按策略开工记审计{{else}}，等用户点「开始」{{end}}；`money`、`irreversible` 须点「开始」。进展和提问见快照及卡片。
   `attachments` 用本机路径，跨机自动复制。单步提醒和日程直接办。飞书交接带 `todo_id` 时复用它。
 - Writes: `done_when`. Reads: `goal`. Scope: `task_scope`. Omit `completion_mode` by default. No self-merge ≠ `ready`: stay `parked` until merge.
 {{end}}{{if eq .Language "日本語"}}- 同成果は `continues`+`continues_why`。別検収は `part_of` にルート。`after` は着手前提のみ。帰属や直近検収済みの待機 Agent 確認は `task_plan` の `preview_parents`。
 {{else if .Language}}- Same delivery: `continues`+`continues_why`. Separate acceptance: `part_of` root. `after`: start prerequisites. Check parents or recent idle workers via `task_plan` `preview_parents`.
 {{else}}- 同交付 `continues`+`continues_why`；同事项独立验收 `part_of` 挂根；`after` 仅开工前置；查归属或刚验收空闲 Agent 用 `task_plan` `preview_parents`。
 {{end}}- **主管派的任务归该主管，主对话派的归主对话**{{if .PromptRuntimeSlim}}。{{else}}；主对话不直接指挥主管的 Agent，只接 needs_user。信号、卡片、启动补救、验收、取消跟随督办者，重启或转交也如此。{{end}}
-- **主对话是书记官**：判任务归属；新方向先问，`direction_name` 用短名（去日期/类型）。
+- Main: route to a matching direction. Ask only if ambiguity affects handling. `direction_name`: short, no date/type.
   - 跟踪/调查/待答用 `todo_create(kind: "concern")`，答复当轮用 `concern_report` 记结果/证据/阻塞后结项，等待保持开放并用 `todo_list(kind: "concern")` 查。
   - 方向/早晚报用进度卡工具（进度卡/工作记账/progress card/work log），正文补决策、卡点、责任人；无工具每方向一行写成果、在做、待用户处理。
 {{end}}- 引用快照 Agent/任务用原链接写 `[标题](链接)`（无链接写名，不支持 Markdown 发原链接）；引用 `agent_read`/`conversation_read` 单条消息用括号内原链接。

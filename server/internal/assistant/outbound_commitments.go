@@ -12,7 +12,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -314,17 +316,15 @@ func (s *Service) attachOutboundTodo(ctx context.Context, e *outboundCommitment)
 			return err
 		}
 	}
-	_, _, err = s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
-		if v.Supervisor != "" {
-			return false
-		}
-		v.Supervisor = t.Origin
-		if v.Supervisor == "" {
-			v.Supervisor, _ = s.knownMain(ctx)
-		}
-		v.DoneWhen = []string{s.outboundText(ctx, "criterion", nil)}
-		return true
-	})
+	supervisor := t.Origin
+	if supervisor == "" {
+		supervisor, _ = s.knownMain(ctx)
+	}
+	out, _, err := s.book().AttachOutboundTodo(ctx, t.ID, supervisor, s.outboundText(ctx, "criterion", nil), s.supervisionDB(), s.todoDB() != nil)
+	if err == nil {
+		s.ledgerCommitEffects(ctx, t.ID, out)
+		s.notifyLedgerProgress(out.Progress())
+	}
 	return err
 }
 
@@ -355,7 +355,7 @@ func (s *Service) outboundFeishuSourceTopic(ctx context.Context, chat, message s
 	return fallback
 }
 
-func (s *Service) outboundInboxReply(ctx context.Context, it InboxItem, text, delivery string) outboundReply {
+func (s *Service) outboundInboxReply(ctx context.Context, it record.InboxItem, text, delivery string) outboundReply {
 	r := outboundReply{ID: delivery, Text: text, Topic: it.Source + "/" + it.Account + "/" + it.ID}
 	if it.Agent != nil {
 		r.TodoID, r.Origin = it.Agent.TodoID, it.Agent.SessionID
@@ -395,7 +395,7 @@ func (s *Service) outboundInboxReply(ctx context.Context, it InboxItem, text, de
 func (s *Service) deliverInboxReply(ctx context.Context, r inboxReplyReq, send func(context.Context) error) error {
 	replayed := false
 	ctx = context.WithValue(ctx, outboundReadbackKey{}, &replayed)
-	outward := s.outboundInboxReply(ctx, r.item, r.text, r.sendID)
+	outward := s.outboundInboxReply(ctx, r.Item(), r.Text(), r.SendID())
 	outward.replayed = &replayed
 	return s.deliverOutbound(ctx, outward, func() error { return send(ctx) })
 }
@@ -411,7 +411,7 @@ type outwardAnnotation struct {
 	Promise  *bool      `json:"promise,omitempty"`
 }
 
-func (a *outwardAnnotation) reply(t Todo, now time.Time) (outboundReply, error) {
+func (a *outwardAnnotation) reply(t todobook.Todo, now time.Time) (outboundReply, error) {
 	id, topic, err := outboundvoice.ValidateOutwardAnnotation(a.TopicURL, a.SentURL, a.Text, a.SentAt, a.DueAt, now, inboxLinkRef)
 	if err != nil {
 		return outboundReply{}, err
@@ -455,7 +455,7 @@ func (s *Service) watchOutboundCommitments(ctx context.Context, now time.Time) {
 			if now.Before(e.PreparedAt.Add(outboundFollowPeriod)) {
 				continue
 			}
-			if current, ok := s.todoNow(e.Reply.TodoID); ok && current.DoneAt != nil &&
+			if current, ok := s.book().Now(e.Reply.TodoID); ok && current.DoneAt != nil &&
 				current.DoneBy != db.DoneByAuto && current.DoneBy != db.DoneByReview {
 				continue
 			}
@@ -472,7 +472,7 @@ func (s *Service) watchOutboundCommitments(ctx context.Context, now time.Time) {
 			}
 			detail := s.outboundText(ctx, "unconfirmed_record", i18n.Args{"quote": e.Reply.Text,
 				"url": e.Reply.URL, "due": e.DueAt.Format(time.RFC3339)})
-			s.signal(superviseSignal{Todo: e.Reply.TodoID, Kind: sigReport, Report: upReportBlocked,
+			s.signal(supervisequeue.Signal{Todo: e.Reply.TodoID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked,
 				Key: "promise:" + e.Reply.ID, At: e.DueAt, Detail: detail, Evidence: []string{e.Reply.URL}})
 			continue
 		}
@@ -482,7 +482,7 @@ func (s *Service) watchOutboundCommitments(ctx context.Context, now time.Time) {
 			}
 			continue
 		}
-		if current, ok := s.todoNow(e.Reply.TodoID); ok && current.DoneAt != nil &&
+		if current, ok := s.book().Now(e.Reply.TodoID); ok && current.DoneAt != nil &&
 			current.DoneBy != db.DoneByAuto && current.DoneBy != db.DoneByReview {
 			continue // an explicit owner completion or cancellation remains authoritative
 		}
@@ -496,7 +496,7 @@ func (s *Service) watchOutboundCommitments(ctx context.Context, now time.Time) {
 				continue
 			}
 		}
-		t, ok := s.todoNow(e.Reply.TodoID)
+		t, ok := s.book().Now(e.Reply.TodoID)
 		if !ok {
 			continue
 		}
@@ -505,34 +505,29 @@ func (s *Service) watchOutboundCommitments(ctx context.Context, now time.Time) {
 		}
 		detail := s.outboundText(ctx, "overdue", i18n.Args{"quote": e.Reply.Text, "url": e.Reply.URL,
 			"due": e.DueAt.Format(time.RFC3339)})
-		s.signal(superviseSignal{Todo: t.ID, Kind: sigReport, Report: upReportBlocked, Key: "promise:" + e.Reply.ID,
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked, Key: "promise:" + e.Reply.ID,
 			Detail: detail, Evidence: []string{e.Reply.URL}, At: e.DueAt})
 		if now.Before(e.DueAt.Add(outboundFollowPeriod)) || !e.OwnerAt.IsZero() {
 			continue
 		}
-		v, changed, err := s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
-			if v.State == reviewNeedsUser {
-				return false // never replace an unrelated owner decision
-			}
-			previous := v.State
-			v.State = reviewNeedsUser
-			v.Reviews = append(v.Reviews, TaskReview{At: now.UTC(), Verdict: reviewNeedsUser, Round: v.Round,
-				OutwardPreviousState: previous,
-				Note:                 "outward-promise:" + e.Reply.ID, WhyOwner: whyVisible, Reason: detail,
-				Recommend:     s.outboundText(ctx, "review_update", nil),
-				CostOfWaiting: s.outboundText(ctx, "cost", nil),
-				Options: []DecisionOption{
-					{Label: s.outboundText(ctx, "review_update", nil), LeadsTo: s.outboundText(ctx, "review_effect", nil)},
-					{Label: s.outboundText(ctx, "keep_waiting", nil), LeadsTo: s.outboundText(ctx, "wait_effect", nil)},
-				}})
-			return true
-		})
-		ownDecision := len(v.Reviews) > 0 && v.State == reviewNeedsUser &&
+		options := []todobook.DecisionOption{
+			{Label: s.outboundText(ctx, "review_update", nil), LeadsTo: s.outboundText(ctx, "review_effect", nil)},
+			{Label: s.outboundText(ctx, "keep_waiting", nil), LeadsTo: s.outboundText(ctx, "wait_effect", nil)},
+		}
+		out, changed, err := s.book().WatchOutboundCommitments(ctx, t.ID, now, detail, e.Reply.ID, whyVisible,
+			s.outboundText(ctx, "review_update", nil), s.outboundText(ctx, "cost", nil), options,
+			s.supervisionDB(), s.todoDB() != nil)
+		if err == nil {
+			s.ledgerCommitEffects(ctx, t.ID, out)
+			s.notifyLedgerProgress(out.Progress())
+		}
+		v := out.Ledger()
+		ownDecision := len(v.Reviews) > 0 && v.State == todobook.ReviewNeedsUser &&
 			v.Reviews[len(v.Reviews)-1].Note == "outward-promise:"+e.Reply.ID
 		if err != nil || !changed && !ownDecision {
 			continue
 		}
-		t, _ = s.todoNow(t.ID)
+		t, _ = s.book().Now(t.ID)
 		review := v.Reviews[len(v.Reviews)-1]
 		if _, present := s.accept.Ask(t.ID); !present {
 			s.askConclusion(ctx, t, conclusionInput{Outcome: acceptance.OutcomeDecide, Reason: detail, Link: e.Reply.URL,
@@ -547,7 +542,7 @@ func (s *Service) watchOutboundCommitments(ctx context.Context, now time.Time) {
 		if err := s.putOutboundLocked(ctx, next); err != nil {
 			s.logf("outward commitment escalation receipt: %v", err)
 		}
-		s.signal(superviseSignal{Todo: t.ID, Kind: sigDecide, Key: "promise-owner:" + e.Reply.ID, At: now, Detail: detail})
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigDecide, Key: "promise-owner:" + e.Reply.ID, At: now, Detail: detail})
 	}
 }
 
@@ -560,7 +555,7 @@ func (s *Service) outboundRunReply(ctx context.Context, r *channel.Run, text str
 		URL: outboundTopicURL(chat, thread, r.ReplyTo), Text: text, Origin: r.SessionID}
 	if t, ok := s.taskOf(ctx, r.MachineID, r.SessionID); ok {
 		out.TodoID = t.ID
-	} else if t, ok := s.todoOfThread(TodoThread{Channel: channel.Feishu, ChatID: chat, ThreadID: thread}); ok {
+	} else if t, ok := s.book().TodoInThread(db.TodoThread{Channel: channel.Feishu, ChatID: chat, ThreadID: thread}); ok {
 		out.TodoID = t.ID
 	}
 	return out
@@ -579,20 +574,11 @@ func (s *Service) clearOutboundDecision(ctx context.Context, e outboundCommitmen
 			return fmt.Errorf("append fulfillment note: %w", err)
 		}
 	}
-	_, changed, err := s.updateSupervision(ctx, e.Reply.TodoID, func(v *Supervision) bool {
-		if v.State != reviewNeedsUser || len(v.Reviews) == 0 ||
-			v.Reviews[len(v.Reviews)-1].Note != "outward-promise:"+e.Reply.ID {
-			return false
-		}
-		last := len(v.Reviews) - 1
-		decision := v.Reviews[last]
-		v.State = decision.OutwardPreviousState
-		v.Reviews = v.Reviews[:last]
-		if parked := v.parking(); parked != nil && parked.ParkEndedAt.Equal(decision.At) {
-			parked.ParkEndedAt = time.Time{}
-		}
-		return true
-	})
+	out, changed, err := s.book().ClearOutboundDecision(ctx, e.Reply.TodoID, e.Reply.ID, s.supervisionDB(), s.todoDB() != nil)
+	if err == nil {
+		s.ledgerCommitEffects(ctx, e.Reply.TodoID, out)
+		s.notifyLedgerProgress(out.Progress())
+	}
 	if changed {
 		s.supersedeDecision(ctx, e.Reply.TodoID, "")
 	}
@@ -602,7 +588,7 @@ func (s *Service) clearOutboundDecision(ctx context.Context, e outboundCommitmen
 	return err
 }
 
-func (s *Service) outboundSignalHolds(ctx context.Context, g superviseSignal) bool {
+func (s *Service) outboundSignalHolds(ctx context.Context, g supervisequeue.Signal) bool {
 	b := &s.commitments
 	b.mu.Lock()
 	defer b.mu.Unlock()

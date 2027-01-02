@@ -2,9 +2,11 @@ package integration_test
 
 import (
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistant"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant"
+
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/extwire"
 )
 
@@ -19,7 +21,7 @@ func TestListedFeishuAvatarKeepsTheStoredPictureAndAccount(t *testing.T) {
 		{"gateway account hint", "/api/media/image-v2?ol_account=3", "image-v2", assistant.InboxLark{}, "3"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			it := assistant.InboxItem{ID: "lark:feed", Source: "lark", Avatar: tt.ref, Lark: &tt.lark}
+			it := record.InboxItem{ID: "lark:feed", Source: "lark", Avatar: tt.ref, Lark: &tt.lark}
 			raw, err := json.Marshal(it.Listed())
 			if err != nil {
 				t.Fatal(err)

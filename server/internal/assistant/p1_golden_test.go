@@ -7,6 +7,8 @@ import (
 	"time"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -62,7 +64,7 @@ func waitForLeaderStuck(t *testing.T, s *Service, id, label string) {
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		for _, g := range b.pending {
-			if g.Kind == sigLeaderStuck && g.Todo == id {
+			if g.Kind == supervisequeue.SigLeaderStuck && g.Todo == id {
 				return g.To == "conv_main" && strings.Contains(g.Detail, label)
 			}
 		}
@@ -110,7 +112,7 @@ func TestBriefLeaders(t *testing.T) {
 	b := e.leaderTask("B", "conv_lead_a")
 	c := e.leaderTask("C", "conv_lead_a")
 	_ = e.leaderTask("Main's own", "conv_main")
-	e.review(b, reviewNeedsUser, "?")
+	e.review(b, todobook.ReviewNeedsUser, "?")
 	now := time.Now()
 	tellStuck(t, e.s, now.Add(-time.Hour), b, c)
 	if _, err := e.s.leaderProgressReport(ctx, "conv_lead_a", assistantwire.LeaderProgressSnapshot{Reached: "侧栏分组上线", At: now}); err != nil {

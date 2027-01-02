@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaClientInfo
 import PersonaWire
 
 /// The in-app tunnels the app runs, one per paired hub that has one (docs/operations/network.md「Connecting to hub through an in-app tunnel」): the
@@ -96,7 +97,7 @@ final class InAppTunnels {
             guard current() else { throw CancellationError() }
             if let p = local.port { ports[id] = p }
             tunnels[id] = Open(route: route, hub: hub, local: local)
-            HubTransport.route(hub, via: local)
+            HubTransport.route(hub, via: local, pairing: id)
             routed.insert(id)
             recent.insert(id)
             states[id] = .up
@@ -104,7 +105,7 @@ final class InAppTunnels {
         } catch {
             if current(), tunnels[id]?.route == route, tunnels[id]?.hub == hub {
                 // Up before (a reopen whose connect failed): it is not the way to the hub any more.
-                if let local = tunnels.removeValue(forKey: id)?.local { HubTransport.unroute(hub, from: local) }
+                if let local = tunnels.removeValue(forKey: id)?.local { HubTransport.unroute(hub, from: local, pairing: id) }
                 routed.remove(id)
             }
             if current(), !(error is CancellationError) { states[id] = .down(error.localizedDescription) }
@@ -130,7 +131,7 @@ final class InAppTunnels {
         if forget { recent.remove(id) }
         states[id] = nil
         if let t = tunnels.removeValue(forKey: id) {
-            HubTransport.unroute(t.hub, from: t.local)
+            HubTransport.unroute(t.hub, from: t.local, pairing: id)
             let target = t.route.target
             let shared = inUse(target)
             enqueue { if !shared { await InAppTunnel.stopForward(target) } }
@@ -240,7 +241,8 @@ extension AppModel {
         guard let link = link(group), !link.isDemo, link.features.contains("extensions"), let on = link.live.currentConfig,
               let hub = registry.members(group).first(where: { $0.configs.contains(on) }) else { return }
         let api = link.api
-        guard let list = try? await api.plugins() else { return }
+        // A short shared copy (`ExtensionListCache`, #41159): every hello asked for the list.
+        guard let list = try? await ExtensionListCache.shared.plugins(api) else { return }
         guard let id = InAppTunnelRoute.extensionOn(list) else {
             setInAppTunnel(nil, hub: hub.id)
             return

@@ -5,13 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -62,8 +63,6 @@ type fakeMemoryExt struct {
 	mu      sync.Mutex
 	gen     uint64
 	reads   []extmgr.MemorySourceRead
-	onChang []func(context.Context)
-	readHit chan struct{}
 	queries []string
 }
 
@@ -71,14 +70,7 @@ func (f *fakeMemoryExt) MemorySourceReads(_ context.Context, _ extmgr.MemoryRead
 	f.mu.Lock()
 	out := make([]extmgr.MemorySourceRead, len(f.reads))
 	copy(out, f.reads)
-	hit := f.readHit
 	f.mu.Unlock()
-	if hit != nil {
-		select {
-		case hit <- struct{}{}:
-		default:
-		}
-	}
 	return out
 }
 
@@ -86,21 +78,6 @@ func (f *fakeMemoryExt) MemorySourcesGeneration() uint64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.gen
-}
-
-func (f *fakeMemoryExt) OnMemorySourcesChanged(fn func(context.Context)) {
-	f.mu.Lock()
-	f.onChang = append(f.onChang, fn)
-	f.mu.Unlock()
-}
-
-func (f *fakeMemoryExt) notify(ctx context.Context) {
-	f.mu.Lock()
-	fns := append([]func(context.Context){}, f.onChang...)
-	f.mu.Unlock()
-	for _, fn := range fns {
-		fn(ctx)
-	}
 }
 
 func (f *fakeMemoryExt) MemoryRecall(_ context.Context, _ string, p wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
@@ -144,7 +121,7 @@ func requestContextText(t *testing.T, s *assistant.Service, ctx context.Context,
 	}
 }
 
-func TestFirstTurnStandingHeadersRefreshAndCacheResilience(t *testing.T) {
+func TestFirstTurnStandingHeadersAndDirectReads(t *testing.T) {
 	const machine = "server"
 	ctx := t.Context()
 	store := &firstTurnStore{
@@ -208,8 +185,7 @@ func TestFirstTurnStandingHeadersRefreshAndCacheResilience(t *testing.T) {
 	}
 
 	memExt := &fakeMemoryExt{
-		gen:     1,
-		readHit: make(chan struct{}, 16),
+		gen: 1,
 		reads: []extmgr.MemorySourceRead{{
 			Extension: "memory-ext",
 			Pages: []wire.MemoryEntriesResult{{
@@ -219,21 +195,6 @@ func TestFirstTurnStandingHeadersRefreshAndCacheResilience(t *testing.T) {
 		}},
 	}
 	s.SetExtensions(memExt)
-
-	// Warm the memory extension cache deterministically before first-turn checks.
-	_ = requestContextText(t, s, ctx, machine, "warmup-main", "/home/user/.persona/assistant", "")
-	<-memExt.readHit
-	warmed := false
-	for range 1000 {
-		runtime.Gosched()
-		if strings.Contains(requestContextText(t, s, ctx, machine, "warmup-main", "/home/user/.persona/assistant", ""), standingKeep.Text) {
-			warmed = true
-			break
-		}
-	}
-	if !warmed {
-		t.Fatal("warmup-main did not load standing memory into cache")
-	}
 
 	// Defect A: first-turn standing memory during Start() must allow trusted starts and fail closed on untrusted/non-owner starts.
 	cases := []struct {
@@ -257,43 +218,43 @@ func TestFirstTurnStandingHeadersRefreshAndCacheResilience(t *testing.T) {
 		{
 			name:      "trusted channel topic",
 			sessionID: "start-channel-1",
-			params:    assistant.StartParams{Text: "hello", Origin: assistant.OriginChannel, OriginRef: "feishu", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-channel-1", Untitled: true},
+			params:    assistant.StartParams{Text: "hello", Origin: conversationhistory.OriginChannel, OriginRef: "feishu", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-channel-1", Untitled: true},
 			wantRule:  true,
 		},
 		{
 			name:      "trusted supervisor task",
 			sessionID: "start-task-1",
-			params:    assistant.StartParams{Text: "hello", Origin: assistant.OriginTask, OriginRef: "todo_1", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-task-1", Untitled: true},
+			params:    assistant.StartParams{Text: "hello", Origin: conversationhistory.OriginTask, OriginRef: "todo_1", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-task-1", Untitled: true},
 			wantRule:  true,
 		},
 		{
 			name:      "blocked external visitor",
 			sessionID: "start-visitor-1",
-			params:    assistant.StartParams{Text: "hello", Origin: assistant.OriginChannel, Visitor: true, MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-visitor-1", Untitled: true},
+			params:    assistant.StartParams{Text: "hello", Origin: conversationhistory.OriginChannel, Visitor: true, MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-visitor-1", Untitled: true},
 			wantRule:  false,
 		},
 		{
 			name:      "blocked dm visitor",
 			sessionID: "start-dm-visitor-1",
-			params:    assistant.StartParams{Text: "hello", Origin: assistant.OriginChannel, DMVisitor: "visitor-root", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-dm-visitor-1", Untitled: true},
+			params:    assistant.StartParams{Text: "hello", Origin: conversationhistory.OriginChannel, DMVisitor: "visitor-root", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-dm-visitor-1", Untitled: true},
 			wantRule:  false,
 		},
 		{
 			name:      "blocked inbox twin",
 			sessionID: "start-inbox-1",
-			params:    assistant.StartParams{Text: "hello", Origin: assistant.OriginInbox, OriginRef: "item-1", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-inbox-1", Untitled: true},
+			params:    assistant.StartParams{Text: "hello", Origin: conversationhistory.OriginInbox, OriginRef: "item-1", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-inbox-1", Untitled: true},
 			wantRule:  false,
 		},
 		{
 			name:      "blocked lark agent",
 			sessionID: "start-lark-agent-1",
-			params:    assistant.StartParams{Text: "hello", Origin: assistant.OriginLarkAgent, OriginRef: "lark", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-lark-agent-1", Untitled: true},
+			params:    assistant.StartParams{Text: "hello", Origin: conversationhistory.OriginLarkAgent, OriginRef: "lark", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-lark-agent-1", Untitled: true},
 			wantRule:  false,
 		},
 		{
 			name:      "blocked extension opened",
 			sessionID: "start-ext-1",
-			params:    assistant.StartParams{Text: "hello", Origin: assistant.OriginUser, OpenedBy: "ext-plugin", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-ext-1", Untitled: true},
+			params:    assistant.StartParams{Text: "hello", Origin: conversationhistory.OriginUser, OpenedBy: "ext-plugin", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-ext-1", Untitled: true},
 			wantRule:  false,
 		},
 		{
@@ -357,7 +318,7 @@ func TestFirstTurnStandingHeadersRefreshAndCacheResilience(t *testing.T) {
 		t.Fatalf("supervision header produced another enkeep query: %q", queries)
 	}
 
-	// Defect D + C: generation bump with timeout retains previous standing rules; subsequent recovery revokes removed rule immediately.
+	// Defect D + C: a failed read cannot reuse previous standing rules; subsequent recovery revokes removed rule immediately.
 	openSession := "start-main-1"
 	turn1 := requestContextText(t, s, ctx, machine, openSession, "/home/user/.persona/assistant", "")
 	if !strings.Contains(turn1, standingKeep.Text) || !strings.Contains(turn1, standingRevoke.Text) {
@@ -370,17 +331,10 @@ func TestFirstTurnStandingHeadersRefreshAndCacheResilience(t *testing.T) {
 	memExt.reads = []extmgr.MemorySourceRead{{Extension: "memory-ext", Err: errors.New("memory.entries timeout")}}
 	memExt.mu.Unlock()
 	turn2 := requestContextText(t, s, ctx, machine, openSession, "/home/user/.persona/assistant", "")
-	if !strings.Contains(turn2, standingKeep.Text) || !strings.Contains(turn2, standingRevoke.Text) {
-		t.Fatalf("generation bump + timeout wiped standing memory:\n%s", turn2)
-	}
-	<-memExt.readHit
-	// After the failed background read commits, standing memory must still be retained.
-	turn2After := requestContextText(t, s, ctx, machine, openSession, "/home/user/.persona/assistant", "")
-	if !strings.Contains(turn2After, standingKeep.Text) || !strings.Contains(turn2After, standingRevoke.Text) {
-		t.Fatalf("standing memory vanished after failed generation read committed:\n%s", turn2After)
+	if strings.Contains(turn2, standingKeep.Text) || strings.Contains(turn2, standingRevoke.Text) {
+		t.Fatal("failed read reused standing memory")
 	}
 
-	// Extension recovers with standingRevoke removed; NotifyChange refreshes cache and open conversation drops revoked rule immediately.
 	memExt.mu.Lock()
 	memExt.reads = []extmgr.MemorySourceRead{{
 		Extension: "memory-ext",
@@ -390,22 +344,11 @@ func TestFirstTurnStandingHeadersRefreshAndCacheResilience(t *testing.T) {
 		}},
 	}}
 	memExt.mu.Unlock()
-	memExt.notify(ctx)
-	<-memExt.readHit
-	var turn3 string
-	for range 1000 {
-		runtime.Gosched()
-		turn3 = requestContextText(t, s, ctx, machine, openSession, "/home/user/.persona/assistant", "")
-		if !strings.Contains(turn3, standingRevoke.Text) {
-			break
-		}
-	}
+	turn3 := requestContextText(t, s, ctx, machine, openSession, "/home/user/.persona/assistant", "")
 	if strings.Contains(turn3, standingRevoke.Text) || !strings.Contains(turn3, standingKeep.Text) {
 		t.Fatalf("revoked standing rule did not disappear on next turn:\n%s", turn3)
 	}
 
-	// Regression lock 1: post-compaction first full snapshot during a memory.entries timeout does not
-	// reuse pre-compaction empty cache and still delivers the last retained non-empty standing list.
 	hookRaw, err := json.Marshal(assistantwire.ContextParams{
 		SessionID:    openSession,
 		Cwd:          "/home/user/.persona/assistant",
@@ -450,9 +393,8 @@ func TestFirstTurnStandingHeadersRefreshAndCacheResilience(t *testing.T) {
 		}
 		postCompactText = res.Text
 	}
-	<-memExt.readHit
-	if !strings.Contains(postCompactText, standingKeep.Text) || strings.Contains(postCompactText, standingRevoke.Text) {
-		t.Fatalf("post-compaction first full snapshot during timeout lost retained standing or revived revoked rule:\n%s", postCompactText)
+	if strings.Contains(postCompactText, standingKeep.Text) || strings.Contains(postCompactText, standingRevoke.Text) {
+		t.Fatalf("post-compaction timeout reused old rules:\n%s", postCompactText)
 	}
 
 	// Regression lock 2: when base snapshot overflows livesnapshot.Fit budget (6000 runes) and truncates,
@@ -479,8 +421,7 @@ func TestFirstTurnStandingHeadersRefreshAndCacheResilience(t *testing.T) {
 	})
 	t.Cleanup(s2.Close)
 	memExt2 := &fakeMemoryExt{
-		gen:     1,
-		readHit: make(chan struct{}, 8),
+		gen: 1,
 		reads: []extmgr.MemorySourceRead{{
 			Extension: "memory-ext",
 			Pages: []wire.MemoryEntriesResult{{
@@ -490,20 +431,95 @@ func TestFirstTurnStandingHeadersRefreshAndCacheResilience(t *testing.T) {
 		}},
 	}
 	s2.SetExtensions(memExt2)
-	_ = requestContextText(t, s2, ctx, machine, openSession, "/home/user/.persona/assistant", "")
-	<-memExt2.readHit
-	var truncatedText string
-	for range 1000 {
-		runtime.Gosched()
-		truncatedText = requestContextText(t, s2, ctx, machine, openSession, "/home/user/.persona/assistant", "")
-		if strings.Contains(truncatedText, standingKeep.Text) {
-			break
-		}
-	}
+	truncatedText := requestContextText(t, s2, ctx, machine, openSession, "/home/user/.persona/assistant", "")
 	if !strings.Contains(truncatedText, prompts.SnapshotCut()) {
 		t.Fatalf("expected livesnapshot.Fit to truncate oversized base snapshot (missing %q):\nlen=%d", prompts.SnapshotCut(), len(truncatedText))
 	}
 	if !strings.Contains(truncatedText, standingKeep.Text) {
 		t.Fatalf("standing memory was dropped when livesnapshot.Fit truncated base snapshot:\n%s", truncatedText)
+	}
+}
+
+type recallSourceExt struct{ *fakeMemoryExt }
+
+func (*recallSourceExt) MemorySceneConfigured() bool   { return true }
+func (*recallSourceExt) LocalPrimaryMemory() bool      { return true }
+func (*recallSourceExt) PrimaryMemoryConfigured() bool { return true }
+func (e *recallSourceExt) PrimaryMemorySceneReads(_ context.Context, _ extmgr.MemoryReadBounds, p wire.MemoryEntriesParams, _ bool) []extmgr.MemorySourceRead {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.queries = append(e.queries, p.Query)
+	return []extmgr.MemorySourceRead{{SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true}}}}
+}
+
+func TestContextRecallByMessageSource(t *testing.T) {
+	const machine, main, leader, query = "server", "start-main-1", "direction-1", "orchard irrigation schedule"
+	ctx := t.Context()
+	store := &firstTurnStore{MemStore: &platformtest.MemStore{}}
+	must(t, store.PutSetting(ctx, settings.ProfileKey, map[string]any{"machine_id": machine, "main": main, "leaders": []string{leader}}))
+	fleet := newFleetTestHub(false, assistant.Device{ID: machine, Home: "/home/user", Online: true, Reachable: true})
+	fleet.whole = map[string]bool{machine: true}
+	for _, id := range []string{main, leader} {
+		fleet.sessions[machine] = append(fleet.sessions[machine], proto.Session{MachineID: machine, SessionID: id, Assistant: true, Cwd: "/home/user/.persona/assistant"})
+	}
+	hub := &kbVisitorHub{trustSettingsTestHub: fleet.trustSettingsTestHub, during: map[string]func(){}}
+	var mu sync.Mutex
+	var logs []string
+	s := assistant.New(assistant.Options{
+		KB:  &knowledge.Options{Dir: t.TempDir()},
+		Hub: hub, Devices: firstTurnDevices{fleetTestDevices: &fleetTestDevices{hub: fleet}, hub: hub},
+		Store: func() assistant.Store { return store }, Modules: []modapi.Module{},
+		Logf: func(format string, args ...any) {
+			if line := fmt.Sprintf(format, args...); strings.Contains(line, "memory auto_inject") {
+				mu.Lock()
+				defer mu.Unlock()
+				logs = append(logs, line)
+			}
+		},
+	})
+	t.Cleanup(s.Close)
+	ext := &recallSourceExt{&fakeMemoryExt{gen: 1}}
+	s.SetExtensions(ext)
+	for _, session := range []string{main, leader} {
+		for _, tc := range []struct {
+			name, kind string
+			reads      int
+		}{
+			{"supervision", proto.SourceSupervision, 0},
+			{"scheduled", proto.SourceScheduledTask, 0},
+			{"notice", proto.SourceNotice, 0},
+			{"user", "", 1},
+			{"interjection", "", 1},
+			{"quoted owner", proto.SourceConversation, 1},
+			{"channel user", proto.SourceExtension, 1},
+		} {
+			t.Run(session+"/"+tc.name, func(t *testing.T) {
+				body := map[string]any{"session_id": session, "query": query}
+				if tc.kind != "" {
+					body["message_source_kind"] = tc.kind
+				}
+				raw, err := json.Marshal(body)
+				must(t, err)
+				_, handled, err := s.NodeAnswer(ctx, machine, assistantwire.MethodContext, raw)
+				if !handled || err != nil {
+					t.Fatalf("handled=%v err=%v", handled, err)
+				}
+				ext.mu.Lock()
+				queries := ext.queries
+				reads := len(queries)
+				ext.queries = nil
+				ext.mu.Unlock()
+				mu.Lock()
+				defer mu.Unlock()
+				t.Logf("reads=%d logs=%v", reads, logs)
+				if reads != tc.reads || reads == 1 && queries[0] != query {
+					t.Errorf("queries = %q, want %d reads of the original query", queries, tc.reads)
+				}
+				if len(logs) != 1 || strings.Contains(logs[0], "orchard") || strings.Contains(logs[0], "reason=system_message") != (tc.reads == 0) {
+					t.Errorf("unexpected recall trace: %v", logs)
+				}
+				logs = nil
+			})
+		}
 	}
 }

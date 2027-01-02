@@ -15,6 +15,7 @@ import {
   DIRECTIONS_FOLD_KEY,
   directionFoldedCounts,
 } from "../lib/sidebar-directions";
+import { endSplitDrag, startSplitDrag } from "../lib/split-drag";
 import type { Session } from "../lib/types";
 import { usePublicUIPlacements, type PublicPlacements } from "../lib/ui-placements-client";
 import { useFolded } from "../lib/use-folded";
@@ -24,7 +25,7 @@ import { Icon } from "../ui/icons";
 import { StateTally } from "../ui/StatusMark";
 import { SECTION_ADD_BASE } from "./SectionAdd";
 import type { GoFn, RegFn } from "./SidebarParts";
-import { SubHeading, unreadShown, useSidebarConversationsPlacement } from "./shell/navigation/SidebarRows";
+import { SidebarConversationsPlacementContext, SubHeading, unreadShown, useSidebarConversationsPlacement } from "./shell/navigation/SidebarRows";
 import {
   NAV_CONVERSATION_CREATE_DIRECTION,
   NAV_CONVERSATION_DIRECTION_TODOS,
@@ -91,6 +92,8 @@ type Props = {
   reserveSlot?: boolean;
   /** Filters out filed sessions already displayed in the top-level Pinned section of this sidebar container. */
   isHiddenFiledSession?: (filed: Pick<DirectionFiledSession, "machine_id" | "session_id" | "assistant">) => boolean;
+  /** Optional controlled public UI placements snapshot (skips global store in tests). */
+  placements?: PublicPlacements;
 };
 
 /** A 常驻 row and, with the tree, its disclosure and its tasks. */
@@ -293,7 +296,7 @@ export function SidebarDirectionsSection({
   const sectionTally = sectionCounts && hasFoldedCounts(sectionCounts)
     ? <StateTally chats counts={sectionCounts} />
     : undefined;
-  return (
+  const section = (
     <div {...(dataAttr === "pinned" ? { "data-pinned-conversations": "" } : { "data-directions-section": "" })} data-arrange-group={arrangeGroup}>
       <div data-arrange-group-head={arrangeGroup} className="rounded-control">
         <SubHeading label={label} folded={sectionFolded} onToggle={toggleSection} tally={sectionTally} trailing={createAction} />
@@ -328,12 +331,31 @@ export function SidebarDirectionsSection({
               agentSessions,
               features,
               isHiddenFiledSession,
+              placements,
             };
             if (!canReorder) return renderItem ? <div key={d.id}>{renderItem(d)}</div> : <SidebarDirectionRow key={d.id} {...rowProps} />;
             const dragging = activeDrop?.from === d.id;
             const line = activeDrop && activeDrop.over === d.id && activeDrop.from !== d.id
               ? (activeDrop.after ? "after" : "before")
               : undefined;
+            const splitTarget = d.conversation
+              ? (d.conversation.machine_id && d.conversation.session_id
+                ? {
+                    kind: "session" as const,
+                    mid: d.conversation.machine_id,
+                    sid: d.conversation.session_id,
+                    ...(d.conversation.assistant ? { assistant: true as const } : {}),
+                    title: nameOf(d),
+                  }
+                : null)
+              : (d.external?.machine_id && d.external?.session_id
+                ? {
+                    kind: "session" as const,
+                    mid: d.external.machine_id,
+                    sid: d.external.session_id,
+                    title: nameOf(d),
+                  }
+                : null);
             const dragHeaderProps: DragHeaderProps = {
               draggable: true,
               onDragStart: (e) => {
@@ -344,6 +366,7 @@ export function SidebarDirectionsSection({
                   return;
                 }
                 e.stopPropagation();
+                if (splitTarget) startSplitDrag(splitTarget, e.dataTransfer);
                 if (e.dataTransfer) {
                   e.dataTransfer.effectAllowed = "move";
                   e.dataTransfer.setData(DIRECTION_DRAG_MIME, d.id);
@@ -354,6 +377,7 @@ export function SidebarDirectionsSection({
               },
               onDragEnd: () => {
                 updateDrop(null);
+                endSplitDrag();
               },
             };
             return (
@@ -386,6 +410,7 @@ export function SidebarDirectionsSection({
                   const box = e.currentTarget.getBoundingClientRect();
                   const after = current.over === d.id ? current.after : e.clientY > box.top + box.height / 2;
                   updateDrop(null);
+                  endSplitDrag();
                   if (current.from === d.id) return;
                   const allIds = directions.map((item) => item.id);
                   const next = reorderDirectionIds(allIds, current.from, d.id, after);
@@ -409,6 +434,9 @@ export function SidebarDirectionsSection({
       </Collapse>
     </div>
   );
+  return placements !== undefined
+    ? <SidebarConversationsPlacementContext.Provider value={convPlacement}>{section}</SidebarConversationsPlacementContext.Provider>
+    : section;
 }
 
 type DirectionTasksProps = Omit<Props, "directionTree" | "agentSessions"> & { node: Direction; mode?: "pinned" | "main" | "conversation" };
@@ -423,7 +451,7 @@ function StoreDirectionTasks(p: DirectionTasksProps) {
   return <DirectionTasksView agentSessions={agentSessions} {...p} />;
 }
 
-const DirectionTasksView = memo(function DirectionTasksView({ id, name, row, node, reg, hover, go, onNavigate, agentSessions, features, dragHeaderProps, reserveSlot, isHiddenFiledSession, mode = "pinned" }: DirectionTasksProps & { agentSessions: readonly Session[] }) {
+const DirectionTasksView = memo(function DirectionTasksView({ id, name, row, node, reg, hover, go, onNavigate, agentSessions, features, dragHeaderProps, reserveSlot, isHiddenFiledSession, placements, mode = "pinned" }: DirectionTasksProps & { agentSessions: readonly Session[] }) {
   // only the saved fold (or folded): an open agent under it does not unfold it. Its rows are copies of the Agents list's,
   // which owns the open row (highlight, scroll to it): these register under their own keys and are never the open one
   const [folded, toggle] = useFolded(`direction:${id}`, true);
@@ -440,7 +468,7 @@ const DirectionTasksView = memo(function DirectionTasksView({ id, name, row, nod
   const hasDisclosure = convPlacement.showDirectionTodos && Boolean(
     node.tasks?.length
     || (unified && visibleSessionCount > 0)
-    || (showFiledSessions && visibleSessionCount > 0),
+    || (showFiledSessions && (visibleSessionCount > 0 || (convPlacement.showDirectionTodoTree && Boolean(node.sessions?.length) && convPlacement.showDirectionDetails))),
   );
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || (e.key !== "ArrowRight" && e.key !== "ArrowLeft")) return;
@@ -468,7 +496,7 @@ const DirectionTasksView = memo(function DirectionTasksView({ id, name, row, nod
         <Collapse open={!folded} sidebarFold>
           <div id={unified ? panelId : undefined} data-ui-placement={NAV_CONVERSATION_DIRECTION_TODOS} data-conversation-children={unified || undefined} data-direction-children={!unified || undefined} className={cx("flex flex-col gap-px", unified ? "sidebar-conversation-children" : "sidebar-direction-children")} inert={folded || undefined}>
             <Suspense fallback={null}>
-              <SidebarDirectionContents node={node} mode={mode} agentSessions={agentSessions} showDetailLink={showFiledSessions && !folded} isHiddenFiledSession={isHiddenFiledSession} reg={reg} hover={hover} go={go} onNavigate={onNavigate} />
+              <SidebarDirectionContents node={node} mode={mode} agentSessions={agentSessions} showDetailLink={showFiledSessions && !folded} showDirectionDetails={convPlacement.showDirectionDetails} placements={placements} isHiddenFiledSession={isHiddenFiledSession} reg={reg} hover={hover} go={go} onNavigate={onNavigate} />
             </Suspense>
           </div>
         </Collapse>

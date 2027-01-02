@@ -5,11 +5,14 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
@@ -55,6 +58,7 @@ import persona.core.domain.tasks.SessionReviewPresentation
 import persona.core.designsystem.AssistantTrayEntry
 import persona.core.designsystem.AssistantTrayTone
 import persona.core.designsystem.DecisionDock
+import persona.core.designsystem.DecisionDockHeader
 import persona.core.designsystem.JIconButton
 import persona.core.designsystem.JSheet
 import persona.core.designsystem.JTextButton
@@ -74,6 +78,21 @@ internal fun ToDecideEntry(ids: List<String>, state: ToDecideState, showing: Boo
         stringResource(if (showing) R.string.chat_tray_expanded else R.string.chat_tray_collapsed),
         { if (showing) state.collapse(ids) else onShow() }, Modifier.testTag("assistant-entry-to-decide"),
         hint = stringResource(R.string.chat_tray_hint_to_decide))
+}
+
+/** A card of which nothing says yet whether it belongs here ([ToDecideCard.withheld]): its kind, and the way to the rest of it. */
+@Composable
+@OptIn(ExperimentalLayoutApi::class)
+internal fun ToDecideWithheld(card: ToDecideCard, ids: List<String>, index: Int, state: ToDecideState, onOpen: () -> Unit) {
+    Column(Modifier.testTag("to-decide-withheld")) {
+        if (ids.size > 1) ToDecidePosition(ids.size, index, { state.select(ids, index + it) }, Modifier.padding(horizontal = Tokens.Space.m))
+        DecisionDock(card.request.toDecisionKind(), card.request.headline.text(), kicker = stringResource(R.string.chat_tray_other_conversation)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
+                JTextButton(stringResource(R.string.chat_tray_review), onOpen, modifier = Modifier.testTag("to-decide-withheld-open"))
+                JTextButton(stringResource(persona.core.designsystem.R.string.designsystem_collapse), { state.collapse(ids) })
+            }
+        }
+    }
 }
 
 @Composable
@@ -106,43 +125,23 @@ internal fun ToDecidePanel(
     val canAnswer = requestBlock == null && !busy && !request.answerLocked && !request.isSupervisorHeld && !terminalOnly &&
         (!uncertain || request.answerDeliveryState != null) && !linkVisible && !RequestExpiry.expired(request.expiresAt, now)
     val skip = if (canAnswer && noSkip == null) AnswerBuilder.build(request, AnswerAction.CancelQuestion, AnswerDraft()).resolution else null
+    val cancel: () -> Unit = { skip?.let(currentAnswer) }
+    QuestionCancellationConfirmation(cancellationGuard, skip != null, request.headline.text(), cancel)
     val reviewModel = remember(request) { SessionReviewPresentation.cardOf(request) }
-    val editor: @Composable (Boolean) -> Unit = { fullPage ->
-        if (reviewModel != null) {
-            SessionReviewCard(
-                interaction = request,
-                model = reviewModel,
-                busy = busy,
-                uncertain = uncertain,
-                full = fullPage,
-                linkVisible = linkVisible,
-                blockedReason = requestBlock,
-                onResolve = currentAnswer,
-                onStop = onStop,
-                stopping = stopping,
-            )
-        } else {
-            val onInterrupt = if (requestBlock == null) ({
-                currentAnswer(Resolution(action = AnswerDelivery.INTERRUPT_AND_DELIVER_ACTION))
-            }) else null
-            RequestEditor(request, machine, busy, uncertain, full = fullPage, linkVisible = linkVisible,
-                blockedReason = requestBlock, onExpand = { full = true }, terminalHelp = false,
-                onInterrupt = onInterrupt, onStop = onStop, stopping = stopping) { action, draft, read ->
-                AnswerBuilder.build(request, action, draft, AnswerContext(fullPlanRead = read)).resolution?.let(currentAnswer)
-            }
-        }
-    }
-    val actions: @Composable (() -> Unit) -> Unit = { collapse ->
+    val actions: @Composable (Boolean, () -> Unit) -> Unit = { fullPage, collapse ->
         FlowRow(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
             if (onViewSource != null) JTextButton(stringResource(R.string.chat_to_decide_view_source), onViewSource)
             if (!terminalOnly && (skip != null || noSkip != null || request.canCancel == true)) JTextButton(
-                stringResource(R.string.chat_to_decide_skip), { skip?.let(currentAnswer) },
-                modifier = Modifier.questionCancellationTapGuard(cancellationGuard), enabled = skip != null,
+                stringResource(R.string.chat_to_decide_skip), cancel,
+                modifier = Modifier.questionCancellationTapGuard(cancellationGuard, skip != null, cancel), enabled = skip != null,
             )
             if (onDiscardLocal != null && !request.isSupervisorHeld && !terminalOnly && request.isLocalDiscard(requestBlock)) JTextButton(
                 stringResource(R.string.chat_card_discard_local), onDiscardLocal, enabled = !busy && !linkVisible && !request.answerLocked,
             )
-            JTextButton(stringResource(R.string.chat_request_collapse_full), collapse)
+            JTextButton(
+                stringResource(if (fullPage) R.string.chat_request_collapse_full else persona.core.designsystem.R.string.designsystem_collapse),
+                collapse,
+            )
         }
         noSkip?.let {
             Text(stringResource(when (it) {
@@ -161,7 +160,7 @@ internal fun ToDecidePanel(
         Text(stringResource(R.string.chat_to_decide_position, index + 1, ids.size), style = PersonaTheme.type.caption,
             color = PersonaTheme.palette.ink2)
         JTextButton(stringResource(persona.core.designsystem.R.string.designsystem_decision_open_full), { full = true })
-    } else Column(modifier.padding(horizontal = Tokens.Space.m).heightIn(max = height)
+    } else Column(modifier.heightIn(max = height)
         .onFocusChanged { dockFocused = it.hasFocus }
         .testTag("to-decide-panel").pointerInput(ids, index, direction) {
             if (ids.size < 2) return@pointerInput
@@ -185,14 +184,49 @@ internal fun ToDecidePanel(
         }
         val dockHeadline = toDecideReviewHeadline(reviewModel, fallbackTitle)
         val dockKicker = if (compactDock) null else toDecideReviewKicker(card.title, reviewKicker)
-        if (ids.size > 1 && !compactDock) ToDecidePosition(ids.size, index, select)
+        val expiresLabel = RequestExpiry.label(request.expiresAt, now)?.text()
+        if (ids.size > 1 && !compactDock) ToDecidePosition(ids.size, index, select, Modifier.padding(horizontal = Tokens.Space.m))
         key(request.id) {
-            DecisionDock(kind, dockHeadline, Modifier.weight(1f, fill = false), onExpand = { full = true },
-                expires = RequestExpiry.label(request.expiresAt, now)?.text(),
+            // Scroll the multi-line kicker, headline, and card action bar together with the body when docked so
+            // tall headers never crush the scrollable body into a 1-2 line slit on mobile (#50396). When the
+            // full-page sheet is open (`full == true`) the inline editor unmounts and DecisionDock keeps its header.
+            DecisionDock(
+                kind, dockHeadline, Modifier.weight(1f, fill = false), onExpand = { full = true },
+                expires = expiresLabel,
                 kicker = dockKicker,
-                wholeLinks = request.showsWholeCardLinks) {
-                if (!compactDock) actions { state.collapse(ids) }
-                if (!full) editor(false)
+                wholeLinks = request.showsWholeCardLinks,
+                pinHeader = full,
+            ) {
+                if (!full) {
+                    ToDecideEditor(
+                        request = request,
+                        reviewModel = reviewModel,
+                        machine = machine,
+                        busy = busy,
+                        uncertain = uncertain,
+                        fullPage = false,
+                        linkVisible = linkVisible,
+                        requestBlock = requestBlock,
+                        onExpand = { full = true },
+                        onAnswer = currentAnswer,
+                        onStop = onStop,
+                        stopping = stopping,
+                    ) {
+                        DecisionDockHeader(
+                            kind = kind,
+                            headline = dockHeadline,
+                            expires = expiresLabel,
+                            onExpand = { full = true },
+                            kicker = dockKicker,
+                            wholeLinks = request.showsWholeCardLinks,
+                        )
+                        Spacer(Modifier.height(Tokens.Space.s))
+                        if (!compactDock) {
+                            actions(false) { state.collapse(ids) }
+                            Spacer(Modifier.height(Tokens.Space.xs))
+                        }
+                    }
+                }
             }
             if (!full && !compactDock) suggestion?.invoke(request)
         }
@@ -208,9 +242,78 @@ internal fun ToDecidePanel(
         JSheet(onDismiss = { full = false }, title = fullTitle) {
             Column(Modifier.fillMaxHeight().imePadding()) {
                 if (ids.size > 1) ToDecidePosition(ids.size, index, select)
-                actions { full = false }
-                editor(true)
+                ToDecideEditor(
+                    request = request,
+                    reviewModel = reviewModel,
+                    machine = machine,
+                    busy = busy,
+                    uncertain = uncertain,
+                    fullPage = true,
+                    linkVisible = linkVisible,
+                    requestBlock = requestBlock,
+                    onExpand = { full = true },
+                    onAnswer = currentAnswer,
+                    onStop = onStop,
+                    stopping = stopping,
+                ) {
+                    actions(true) { full = false }
+                    Spacer(Modifier.height(Tokens.Space.xs))
+                }
             }
+        }
+    }
+}
+
+@Composable
+private fun ToDecideEditor(
+    request: Interaction,
+    reviewModel: SessionReviewCardModel?,
+    machine: Machine?,
+    busy: Boolean,
+    uncertain: Boolean,
+    fullPage: Boolean,
+    linkVisible: Boolean,
+    requestBlock: String?,
+    onExpand: () -> Unit,
+    onAnswer: (Resolution) -> Unit,
+    onStop: (() -> Unit)?,
+    stopping: Boolean,
+    bodyHeader: @Composable ColumnScope.() -> Unit,
+) {
+    if (reviewModel != null) {
+        SessionReviewCard(
+            interaction = request,
+            model = reviewModel,
+            busy = busy,
+            uncertain = uncertain,
+            full = fullPage,
+            linkVisible = linkVisible,
+            blockedReason = requestBlock,
+            onResolve = onAnswer,
+            onStop = onStop,
+            stopping = stopping,
+            bodyHeader = bodyHeader,
+        )
+    } else {
+        val onInterrupt = if (requestBlock == null) ({
+            onAnswer(Resolution(action = AnswerDelivery.INTERRUPT_AND_DELIVER_ACTION))
+        }) else null
+        RequestEditor(
+            request = request,
+            machine = machine,
+            busy = busy,
+            uncertain = uncertain,
+            full = fullPage,
+            linkVisible = linkVisible,
+            blockedReason = requestBlock,
+            onExpand = onExpand,
+            terminalHelp = false,
+            onInterrupt = onInterrupt,
+            onStop = onStop,
+            stopping = stopping,
+            bodyHeader = bodyHeader,
+        ) { action, draft, read ->
+            AnswerBuilder.build(request, action, draft, AnswerContext(fullPlanRead = read)).resolution?.let(onAnswer)
         }
     }
 }
@@ -229,8 +332,8 @@ internal fun toDecideReviewKicker(cardTitle: String?, reviewKicker: String?): St
 }
 
 @Composable
-private fun ToDecidePosition(count: Int, index: Int, select: (Int) -> Unit) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs, Alignment.CenterHorizontally),
+private fun ToDecidePosition(count: Int, index: Int, select: (Int) -> Unit, modifier: Modifier = Modifier) {
+    Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically) {
         JIconButton(PersonaIcons.back, stringResource(R.string.chat_to_decide_previous), { select(-1) }, enabled = index > 0)
         Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xxs), verticalAlignment = Alignment.CenterVertically) {

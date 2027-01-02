@@ -227,6 +227,7 @@ export interface TranscriptBatch {
   readonly history?: string | null;
   readonly fromSeq?: number | null;
   readonly toSeq?: number | null;
+  readonly committedToSeq?: number | null;
   readonly backlog?: boolean;
   readonly hasMore?: boolean | null;
   readonly moreAfter?: boolean;

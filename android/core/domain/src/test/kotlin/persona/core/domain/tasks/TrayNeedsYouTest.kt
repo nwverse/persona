@@ -6,6 +6,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import persona.core.contracts.Delegate
 import persona.core.contracts.FeedItem
 import persona.core.contracts.InboxSuggestion
 import persona.core.contracts.Interaction
@@ -16,6 +17,7 @@ import persona.core.contracts.SessionKey
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
 import persona.core.contracts.api.AssistantInboxDraft
+import persona.core.domain.sort.AgentPreferences
 import java.time.Instant
 
 /**
@@ -131,6 +133,48 @@ class TrayNeedsYouTest {
         assertEquals(emptyList<String>(), withoutFlag.own.map { it.id })
         val withFlag = trayNeedsYou("main", entries, cards, emptyList(), groupByOrigin = true, includeSessionlessOwnerCards = true)
         assertEquals(listOf("sessionless-approval", "sessionless-ask"), withFlag.own.map { it.id })
+    }
+
+    @Test fun aPassedUpCardATasksRowAsksIsListedOnce() {
+        val lead = Session(machineId = "box", sessionId = "lead", title = "Garden", cwd = "/", state = "idle", status = "idle", assistant = true)
+        val up = Delegate(reason = "Only the owner knows.")
+        // The task's Agent is folded under the direction that runs it; both of its rows would claim the card.
+        val inTask = Interaction("in-task", "box", "worker-live", kind = "question", foldedUnder = "lead", delegate = up, createdAt = at)
+        val leads = Interaction("leads-own", "box", "lead", kind = "question", delegate = up, createdAt = at)
+        val cards = listOf(inTask, leads)
+        val rows = listOf(lead, idle)
+        val from = passedUpFrom(otherConversations(rows, "main", "assistant", "assistant"), rows, SessionKey("box", "main"), AgentPreferences())
+        assertEquals(PassedUpFrom(setOf("lead")), from)
+        val task = NeedsYouEntry.Task(goLive, TriageStatus.NeedsYou, listOf(inTask))
+        val entries = assistantEntries("main", "main", emptyList(), listOf(idle), cards, emptyList(), emptyList(), now).copy(needsYou = listOf(task))
+        val got = trayNeedsYou("main", entries, cards, emptyList(), groupByOrigin = false, passedUpFrom = from)
+        assertEquals(listOf("leads-own"), got.own.map { it.id })
+        assertEquals(2, got.count)
+    }
+
+    /** A paged Agents window leaves out what it has no room for, and every session an Agent-folder rule hides. */
+    @Test fun aCardWhoseAskerTheWindowLeavesOutGoesByTheRowReadForIt() {
+        val namespace = "g0123abcd"
+        val main = SessionKey("box~$namespace", "main")
+        val up = Delegate(reason = "Only the owner knows.")
+        fun card(id: String, session: String, machine: String = "box~$namespace") =
+            Interaction(id, machine, session, kind = "question", foldedUnder = "lead", delegate = up, createdAt = at)
+        val cards = listOf(card("hidden", "hidden"), card("in-muted-space", "yard"), card("shown", "helper"), card("elsewhere", "other", "box"),
+            card("held", "held").copy(delegating = true), card("mains-own", "main").copy(foldedUnder = null),
+            card("by-hand", "put-away"), card("no-conversation", "loose").copy(foldedUnder = null))
+        assertEquals("only of the conversations' own", setOf("hidden", "yard", "helper", "put-away").map { SessionKey("box", it) }.toSet(),
+            passedUpAskers(cards, main, setOf("lead")))
+
+        val mutes = AgentPreferences(spaces = listOf("box~$namespace/yard"))
+        val askers = listOf(Session("box", "hidden", hiddenByDirectory = true), Session("box", "yard", spaceName = "yard"), Session("box", "helper"),
+            Session("box", "put-away", sessionHidden = true))
+        fun listed(askers: List<Session>, window: List<Session> = emptyList()) =
+            passedUpFrom(setOf("lead"), window, main, mutes, askers.associate { it.key to Asker.of(it) }).let { from -> cards.filter { it.isPassedUpFrom(from) }.map { it.id } }
+        assertEquals(listOf("shown", "elsewhere"), listed(askers))
+        // the row read for it is newer than the window's
+        val stale = Session("box~$namespace", "helper", hiddenByDirectory = true)
+        assertEquals(listOf("hidden", "in-muted-space", "elsewhere", "by-hand"), listed(emptyList(), listOf(stale)))
+        assertEquals(listOf("shown", "elsewhere"), listed(askers, listOf(stale)))
     }
 
     @Test fun draftsMoveHereUnchanged() {

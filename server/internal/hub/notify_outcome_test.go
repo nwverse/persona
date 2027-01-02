@@ -9,6 +9,8 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/push"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -23,20 +25,20 @@ func TestNotifyRequestSaysWhereThePushWent(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw, err := json.Marshal(notifyAnswer(out))
+		raw, err := json.Marshal(pushburst.NotifyAnswer(out))
 		if err != nil {
 			t.Fatal(err)
 		}
 		return string(raw)
 	}
-	push := func() assistantwire.Notification { return gradingNotification("", "", "Report ready") }
+	ask := func() assistantwire.Notification { return gradingNotification("", "", "Report ready") }
 
-	if got, want := answer(push()), `{"devices":0,"ok":true,"reason":"no_device"}`; got != want {
+	if got, want := answer(ask()), `{"devices":0,"ok":true,"reason":"no_device"}`; got != want {
 		t.Fatalf("no device: %s, want %s", got, want)
 	}
 
 	phone := ringConnect(t, h, "phone", "ws_notify")
-	if got, want := answer(push()), `{"devices":1,"ok":true}`; got != want {
+	if got, want := answer(ask()), `{"devices":1,"ok":true}`; got != want {
 		t.Fatalf("a connected phone: %s, want %s", got, want)
 	}
 	if sent := ringSent(phone); len(sent) != 1 {
@@ -45,21 +47,21 @@ func TestNotifyRequestSaysWhereThePushWent(t *testing.T) {
 
 	// Offline now: it keeps the notice for its next connection, and nothing took it yet.
 	ringDisconnect(h, phone)
-	if got, want := answer(push()), `{"devices":0,"kept":1,"ok":true,"reason":"no_device"}`; got != want {
+	if got, want := answer(ask()), `{"devices":0,"kept":1,"ok":true,"reason":"no_device"}`; got != want {
 		t.Fatalf("an offline phone: %s, want %s", got, want)
 	}
 
 	// Connected but it turned the assistant's pushes off: it could take it and chose not to.
-	if err := h.push.setPrefs("tablet", NotifyPrefs{Input: true, MutedManagers: []string{assistantwire.AssistantID}}); err != nil {
+	if err := setPrefs(h.push, "tablet", push.NotifyPrefs{Input: true, MutedManagers: []string{assistantwire.AssistantID}}); err != nil {
 		t.Fatal(err)
 	}
 	ringConnect(t, h, "tablet", "ws_notify")
-	if got, want := answer(push()), `{"devices":0,"kept":1,"ok":true,"reason":"filtered"}`; got != want {
+	if got, want := answer(ask()), `{"devices":0,"kept":1,"ok":true,"reason":"filtered"}`; got != want {
 		t.Fatalf("a device that muted the assistant: %s, want %s", got, want)
 	}
 
 	// What does not report its delivery answers as before.
-	if got, want := string(must(json.Marshal(notifyAnswer(nil)))), `{"ok":true}`; got != want {
+	if got, want := string(must(json.Marshal(pushburst.NotifyAnswer(nil)))), `{"ok":true}`; got != want {
 		t.Fatalf("not reported: %s, want %s", got, want)
 	}
 }
@@ -99,7 +101,7 @@ func TestNotifyQuestionPreviewHasNoOneTapOptionsAcrossHubVersions(t *testing.T) 
 				// An older hub does not decode the new preview.
 				pending.ContextView = nil
 				pending = pending.WithoutQuestionBodies()
-				if _, ok := askQuestion(pending); !ok {
+				if _, ok := pushburst.AskQuestion(pending); !ok {
 					t.Fatal("the older hub's pending card must be eligible for one-tap options")
 				}
 			}
@@ -122,7 +124,7 @@ func TestNotifyQuestionPreviewHasNoOneTapOptionsAcrossHubVersions(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			if out == nil || out.devices != 1 {
+			if out == nil || out.Devices != 1 {
 				t.Fatalf("allowed reminder push outcome = %+v, want one device", out)
 			}
 			var payload map[string]any
@@ -160,19 +162,14 @@ func must[T any](v T, err error) T {
 // NotifyInput, NotifyDecide, and NotifyReply always return a non-nil outcome carrying held/reason and explicit devices (#14736).
 func TestNotifyInputAndDecideReturnHeldOutcome(t *testing.T) {
 	h, f := gradingHub(t)
-	if err := h.push.setPushGrading(context.Background(), true); err != nil {
+	if err := h.push.SetGrading(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
 	attempts := gradingAttempts(h)
 
 	addPending := func(ix proto.Interaction) {
 		ix.Manager = assistantwire.AssistantID
-		h.reported.mu.Lock()
-		if h.reported.interactions == nil {
-			h.reported.interactions = map[string]proto.Interaction{}
-		}
-		h.reported.interactions[ix.ID] = ix
-		h.reported.mu.Unlock()
+		announcePending(t, h, ix)
 	}
 
 	// NotifyInput held (P1 card with grading on) -> bus reply carries held=true and reason=ln_p1_held.
@@ -203,7 +200,7 @@ func TestNotifyInputAndDecideReturnHeldOutcome(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res := notifyAnswer(outInputAllowed); outInputAllowed == nil || outInputAllowed.held != "" || outInputAllowed.devices != 1 || !res.OK || res.Held || res.Reason != "" || res.Devices == nil || *res.Devices != 1 {
+	if res := pushburst.NotifyAnswer(outInputAllowed); outInputAllowed == nil || outInputAllowed.Held != "" || outInputAllowed.Devices != 1 || !res.OK || res.Held || res.Reason != "" || res.Devices == nil || *res.Devices != 1 {
 		t.Fatalf("allowed NotifyInput outcome = %+v answer = %+v, want one device and not held", outInputAllowed, res)
 	}
 	if *attempts != 1 {
@@ -217,7 +214,7 @@ func TestNotifyInputAndDecideReturnHeldOutcome(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res := notifyAnswer(outDec1); outDec1 == nil || outDec1.held != "" || outDec1.devices != 1 || !res.OK || res.Devices == nil || *res.Devices != 1 || res.Held || res.Reason != "" {
+	if res := pushburst.NotifyAnswer(outDec1); outDec1 == nil || outDec1.Held != "" || outDec1.Devices != 1 || !res.OK || res.Devices == nil || *res.Devices != 1 || res.Held || res.Reason != "" {
 		t.Fatalf("allowed NotifyDecide outcome = %+v answer = %+v, want one device and not held", outDec1, res)
 	}
 	if *attempts != 2 {
@@ -244,7 +241,7 @@ func TestNotifyInputAndDecideReturnHeldOutcome(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res := notifyAnswer(outReplyOK); outReplyOK == nil || outReplyOK.held != "" || outReplyOK.devices != 1 || !res.OK || res.Devices == nil || *res.Devices != 1 || res.Held || res.Reason != "" {
+	if res := pushburst.NotifyAnswer(outReplyOK); outReplyOK == nil || outReplyOK.Held != "" || outReplyOK.Devices != 1 || !res.OK || res.Devices == nil || *res.Devices != 1 || res.Held || res.Reason != "" {
 		t.Fatalf("allowed NotifyReply outcome = %+v answer = %+v, want one device and not held", outReplyOK, res)
 	}
 	if *attempts != 3 {

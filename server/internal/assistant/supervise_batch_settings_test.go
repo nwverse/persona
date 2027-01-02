@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -24,37 +25,23 @@ func TestSupervisionBatchManagerConfigOverridesSavedSettings(t *testing.T) {
 		f.hello.Assistant.SupervisionBatchMinutes = minutes
 		f.mu.Unlock()
 	}
-	if got := supervisionBatchMinutesOf(s.settings(ctx)); got != 60 {
-		t.Fatalf("unset manager pin = %d, want saved setting 60", got)
-	}
+	requireSupervisionEqual(t, supervisionBatchMinutesOf(s.settings(ctx)), 60, "unset manager pin = %d, want saved setting 60")
 	pin(ptr(45))
-	if got := supervisionBatchMinutesOf(s.settings(ctx)); got != 45 {
-		t.Fatalf("manager-pinned effective setting = %d, want 45", got)
-	}
+	requireSupervisionEqual(t, supervisionBatchMinutesOf(s.settings(ctx)), 45, "manager-pinned effective setting = %d, want 45")
 	rec := httptest.NewRecorder()
 	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/assistant", nil))
 	var view map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, json.Unmarshal(rec.Body.Bytes(), &view))
 	if rec.Code != http.StatusOK || view["supervision_batch_minutes"] != float64(45) {
 		t.Fatalf("manager-pinned API view: %d %+v", rec.Code, view)
 	}
 	readback := s.Tool(ctx, ToolCall{Name: "persona_settings", Arguments: json.RawMessage(`{"action":"get","key":"assistant.supervision_batch_minutes"}`), MachineID: "server", SessionID: "conv1"})
-	if readback.IsError || len(readback.Content) != 1 || readback.Content[0].Text != "45" {
-		t.Fatalf("manager-pinned persona_settings readback: %+v", readback)
-	}
-	if len(s.pendingQuestions()) != 0 {
-		t.Fatal("reading a manager pin created an approval card")
-	}
+	failSupervisionIf(t, readback.IsError || len(readback.Content) != 1 || readback.Content[0].Text != "45", "manager-pinned persona_settings readback: %+v", readback)
+	failSupervisionIf(t, len(s.pendingQuestions()) != 0, "reading a manager pin created an approval card")
 	pin(ptr(0))
-	if got := supervisionBatchMinutesOf(s.settings(ctx)); got != 0 {
-		t.Fatalf("explicit manager zero = %d, want immediate delivery", got)
-	}
+	requireSupervisionEqual(t, supervisionBatchMinutesOf(s.settings(ctx)), 0, "explicit manager zero = %d, want immediate delivery")
 	pin(nil)
-	if got := supervisionBatchMinutesOf(s.settings(ctx)); got != 60 {
-		t.Fatalf("removing the manager pin = %d, want saved setting 60", got)
-	}
+	requireSupervisionEqual(t, supervisionBatchMinutesOf(s.settings(ctx)), 60, "removing the manager pin = %d, want saved setting 60")
 }
 
 func TestSupervisionBatchManagerConfigZeroReleasesHeldDigest(t *testing.T) {
@@ -63,12 +50,12 @@ func TestSupervisionBatchManagerConfigZeroReleasesHeldDigest(t *testing.T) {
 	f.mu.Lock()
 	f.hello.Assistant.SupervisionBatchMinutes = ptr(60)
 	f.mu.Unlock()
-	routine := superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "manager-release-on-zero", Minutes: 50}
+	routine := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStalled, Key: "manager-release-on-zero", Minutes: 50}
 	s.queueSignal(routine)
 	waitFor(t, "a manager-pinned held batch", func() bool {
 		s.supervise.mu.Lock()
 		defer s.supervise.mu.Unlock()
-		return !s.supervise.pending[routine.id()].batchUntil.IsZero()
+		return !s.supervise.pending[routine.ID()].BatchUntil.IsZero()
 	})
 	f.mu.Lock()
 	f.hello.Assistant.SupervisionBatchMinutes = ptr(0)
@@ -82,9 +69,7 @@ func TestSupervisionBatchSettingsDefaultsAndView(t *testing.T) {
 	rec := httptest.NewRecorder()
 	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/assistant", nil))
 	var view map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, json.Unmarshal(rec.Body.Bytes(), &view))
 	if rec.Code != http.StatusOK || view["supervision_batch_minutes"] != float64(0) {
 		t.Fatalf("effective default in API view: %d %+v", rec.Code, view)
 	}
@@ -102,9 +87,7 @@ func TestSupervisionBatchSettingsToolApprovalAndReadback(t *testing.T) {
 			t.Fatalf("invalid value %s: %q error=%v", value, out, isErr)
 		}
 	}
-	if len(s.pendingQuestions()) != 0 {
-		t.Fatal("invalid values unexpectedly created approval cards")
-	}
+	failSupervisionIf(t, len(s.pendingQuestions()) != 0, "invalid values unexpectedly created approval cards")
 	testGo(t, func() {
 		q, ok := awaitCard(s)
 		if !ok {
@@ -146,9 +129,7 @@ func TestSupervisionBatchSettingsPutValidationAndPersistence(t *testing.T) {
 	if rec := put(`{"supervision_batch_minutes":45}`); rec.Code != http.StatusOK {
 		t.Fatalf("valid PUT: %d %s", rec.Code, rec.Body.String())
 	}
-	if got := supervisionBatchMinutesOf(s.settings(context.Background())); got != 45 {
-		t.Fatalf("PUT readback = %d, want 45", got)
-	}
+	requireSupervisionEqual(t, supervisionBatchMinutesOf(s.settings(context.Background())), 45, "PUT readback = %d, want 45")
 	if rec := put(`{"notes":"unrelated setting"}`); rec.Code != http.StatusOK || supervisionBatchMinutesOf(s.settings(context.Background())) != 45 {
 		t.Fatal("partial PUT reset the supervision batch interval")
 	}
@@ -161,12 +142,12 @@ func TestSupervisionBatchSettingsZeroReleasesHeldDigest(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	shortSupervise(t, s)
 	setSettings(t, s, func(v *Settings) { v.SupervisionBatchMinutes = ptr(60) })
-	routine := superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "release-on-zero", Minutes: 50}
+	routine := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStalled, Key: "release-on-zero", Minutes: 50}
 	s.queueSignal(routine)
 	waitFor(t, "a held batch", func() bool {
 		s.supervise.mu.Lock()
 		defer s.supervise.mu.Unlock()
-		return !s.supervise.pending[routine.id()].batchUntil.IsZero()
+		return !s.supervise.pending[routine.ID()].BatchUntil.IsZero()
 	})
 	rec := httptest.NewRecorder()
 	s.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(`{"supervision_batch_minutes":0}`)))

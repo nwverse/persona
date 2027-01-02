@@ -1,4 +1,5 @@
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 // Settings › Channels (docs/extensions/channels.md「UI」): the list and one channel's page; the Channels row on Settings; the line on a
@@ -13,7 +14,7 @@ struct ChannelMark: View {
         if let brand = ChannelText.brand(channel.id) {
             BrandMark(brand, side: side)
         } else {
-            Image(systemName: ChannelText.symbol(channel)).resizable().scaledToFit().foregroundStyle(Theme.accent)
+            ThemedIcon(ChannelText.symbol(channel), fitted: true).foregroundStyle(Theme.accent)
                 .scaledFrame(width: side, height: side)
                 .accessibilityHidden(true)
         }
@@ -172,7 +173,7 @@ struct ChannelDetailView: View {
                 if let c = page.channel {
                     ChannelMark(channel: c, side: Theme.Size.wellM)
                 } else {
-                    Image(systemName: Theme.Icon.channels).resizable().scaledToFit().foregroundStyle(Theme.accent)
+                    ThemedIcon(Theme.Icon.channels, fitted: true).foregroundStyle(Theme.accent)
                         .scaledFrame(width: Theme.Size.wellM, height: Theme.Size.wellM)
                 }
                 VStack(alignment: .leading, spacing: Theme.Space.xxs) {

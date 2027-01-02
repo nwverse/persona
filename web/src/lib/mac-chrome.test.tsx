@@ -11,7 +11,8 @@ vi.hoisted(() => {
 import { MacBayTools, MacMainContour } from "../views/shell/overlays/MacChrome";
 import { placeEntries } from "../test/placed-entries";
 import { getLayout, setSidebarCollapsed, toggleMaximized } from "./layout";
-import { appleG2Contour, appleG2ContourAt, macHeaderInset, sidebarBayCutout, useMacChrome, useMacChromeMode } from "./mac-chrome";
+import { macHeaderInset, sidebarBayCutout, useMacChrome, useMacChromeMode } from "./mac-chrome";
+import { appleG2Contour, appleG2ContourAt } from "./mac-contour";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -186,7 +187,7 @@ describe("macOS unified titlebar bridge & Apple G2 contour", () => {
     expect(getLayout().maximized).toBe(false);
     expect(getLayout().sidebarCollapsed).toBe(false);
 
-    act(() => host.querySelectorAll("button")[1]!.click());
+    act(() => host.querySelector<HTMLButtonElement>('button[aria-label="搜索会话"]')!.click());
     expect(onSearch).toHaveBeenCalledTimes(1);
   });
 

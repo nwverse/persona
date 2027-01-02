@@ -1,4 +1,5 @@
 import PersonaKit
+import PersonaWire
 import SwiftUI
 import UIKit
 
@@ -22,24 +23,52 @@ nonisolated enum ChatImageLoader {
     }
 
     /// Settings › Storage cleared the files: drop the decoded copies too.
-    static func clearMemory() { images.removeAllObjects() }
+    static func clearMemory() {
+        images.removeAllObjects()
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { ImageRetries.shared.clearMemory() }
+        } else {
+            Task { @MainActor in ImageRetries.shared.clearMemory() }
+        }
+    }
 
     /// Already decoded: lets a row that scrolls back into view show its image without a placeholder frame.
     static func cached(_ p: ImagePayload, side: CGFloat?) -> UIImage? { images.object(forKey: key(p, side)) }
     static func cached(_ f: FileRef, side: CGFloat?) -> UIImage? { images.object(forKey: key(f, side)) }
 
+    /// Maps a requested thumbnail pixel edge into a small set of cache-friendly hub `?preview=` sizes (up to
+    /// `APIClient.imagePreviewMaxPx = 1024`). `nil` (or non-positive) requests full resolution.
+    static func previewBucket(for side: CGFloat?) -> Int? {
+        guard let side, side.isFinite, side > 0 else { return nil }
+        let px = Int(ceil(side))
+        if px <= 320 { return 320 }
+        if px <= 640 { return 640 }
+        if px <= 960 { return 960 }
+        return APIClient.imagePreviewMaxPx
+    }
+
     /// The image, scaled down to fit `side` × `side` (nil: full size). Decoding runs off the main thread.
     static func image(_ p: ImagePayload, side: CGFloat?) async -> UIImage? {
+        await image(p, side: side, api: nil, fetches: Self.fetches, useMemoryCache: true)
+    }
+
+    /// Testable entry point allowing an isolated `Fetches` directory and custom `APIClient`.
+    static func image(_ p: ImagePayload, side: CGFloat?, api: APIClient?, fetches: Fetches, useMemoryCache: Bool = false) async -> UIImage? {
         let k = key(p, side)
-        if let img = images.object(forKey: k) { return img }
+        if useMemoryCache, let img = images.object(forKey: k) { return img }
         // A Full Page strip waits for this (#1609).
         let fullPageLoad = FullPageLoads.shared.begin()
         defer { FullPageLoads.shared.end(fullPageLoad) }
-        guard let data = await data(p) else { return nil }
+        let preview = previewBucket(for: side)
+        guard let data = await Self.data(p, preview: preview, api: api, fetches: fetches) else { return nil }
         let img = await decode(data, side: side)
-        if let img { images.setObject(img, forKey: k, cost: Int(img.size.width * img.size.height * img.scale * img.scale * 4)) }
+        if let img {
+            if useMemoryCache {
+                images.setObject(img, forKey: k, cost: Int(img.size.width * img.size.height * img.scale * img.scale * 4))
+            }
+        }
         // Downloaded bytes that are not a picture (a proxy's page, a cut body) must not stay on disk: a retry fetches again.
-        else if p.data.isEmpty, let ref = p.ref { await fetches.forget(ref) }
+        else if p.data.isEmpty, let ref = p.ref { await fetches.forget(ref, preview: preview, version: p.version) }
         return img
     }
 
@@ -71,27 +100,52 @@ nonisolated enum ChatImageLoader {
         }.value
     }
 
-    /// The encoded bytes (for saving / sharing the original).
+    /// The encoded full-resolution bytes (for saving / sharing the original). Never returns a thumbnail preview.
     static func data(_ p: ImagePayload) async -> Data? {
+        await data(p, preview: nil, api: nil, fetches: Self.fetches)
+    }
+
+    static func data(_ p: ImagePayload, preview: Int?, api: APIClient?, fetches: Fetches) async -> Data? {
         if !p.data.isEmpty {
             let s = p.data
             return await Task.detached { Data(base64Encoded: s) }.value
         }
         guard let ref = p.ref else { return nil }
-        return await fetches.data(ref)
+        return await fetches.data(ref, preview: preview, version: p.version, api: api)
     }
 
-    /// One download per image however many views ask for it at once; finished ones are kept on disk.
-    private actor Fetches {
-        private var running: [String: Task<Data?, Never>] = [:]
-        private let dir: URL = {
-            let d = URL.cachesDirectory.appending(path: "chat-images")
-            try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
-            return d
-        }()
+    /// One download per image variant however many views ask for it at once; finished ones are kept on disk.
+    /// Preview variants (`preview != nil`) are stored and deduplicated under distinct keys from full-resolution
+    /// (`preview == nil`) so a thumbnail can never poison a full-resolution viewer or export request.
+    actor Fetches {
+        struct FetchKey: Hashable, Sendable {
+            var ref: String
+            var preview: Int?
+            var version: String?
+        }
 
-        private func file(_ ref: String) -> URL {
-            dir.appending(path: String(ref.map { $0.isLetter || $0.isNumber || $0 == "-" ? $0 : "_" }))
+        private var running: [FetchKey: Task<Data?, Never>] = [:]
+        private let dir: URL
+
+        init(directory: URL? = nil) {
+            let d = directory ?? URL.cachesDirectory.appending(path: "chat-images")
+            try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+            self.dir = d
+        }
+
+        private static func sanitized(_ raw: String) -> String {
+            String(raw.map { $0.isLetter || $0.isNumber || $0 == "-" ? $0 : "_" })
+        }
+
+        private func fullFile(_ ref: String) -> URL {
+            dir.appending(path: Self.sanitized(ref))
+        }
+
+        private func file(_ key: FetchKey) -> URL {
+            guard let px = key.preview else { return fullFile(key.ref) }
+            var name = Self.sanitized(key.ref) + "-p\(px)"
+            if let v = key.version, !v.isEmpty { name += "-v" + Self.sanitized(v) }
+            return dir.appending(path: name)
         }
 
         /// A picture that did not come, in its chat's Copy Diagnostics (`ChatTrace`): which item, which group's hub, why.
@@ -109,34 +163,49 @@ nonisolated enum ChatImageLoader {
             return String(describing: type(of: error))
         }
 
-        /// Drops the kept bytes of an image that did not decode.
-        func forget(_ ref: String) {
-            try? FileManager.default.removeItem(at: file(ref))
+        /// Drops the kept bytes of an image variant that did not decode.
+        func forget(_ ref: String, preview: Int? = nil, version: String? = nil) {
+            let previewPx = APIClient.clampedImagePreview(preview)
+            let normalizedVersion = (previewPx != nil && version?.isEmpty == false) ? version : nil
+            let key = FetchKey(ref: ref, preview: previewPx, version: normalizedVersion)
+            try? FileManager.default.removeItem(at: file(key))
         }
 
-        func data(_ ref: String) async -> Data? {
-            let file = file(ref)
-            if let d = try? Data(contentsOf: file) { return d }
-            if let t = running[ref] { return await t.value }
+        func data(_ ref: String, preview: Int? = nil, version: String? = nil, api overrideAPI: APIClient? = nil) async -> Data? {
+            let previewPx = APIClient.clampedImagePreview(preview)
+            let normalizedVersion = (previewPx != nil && version?.isEmpty == false) ? version : nil
+            let key = FetchKey(ref: ref, preview: previewPx, version: normalizedVersion)
+            // If full-resolution bytes are already on disk, serve a preview request locally without a network round-trip.
+            // The reverse is never allowed: a preview file can never satisfy a full-resolution (`preview == nil`) request.
+            if previewPx != nil, let fullBytes = try? Data(contentsOf: fullFile(ref)) { return fullBytes }
+            let target = file(key)
+            if let d = try? Data(contentsOf: target) { return d }
+            if let t = running[key] { return await t.value }
             let t = Task<Data?, Never> {
                 // From the hub of the chat's group, not the current one's (#1555).
                 let (group, path) = ImageRef.split(ref)
-                guard let api = await MainActor.run(body: { AppModel.shared.api(group) }) else {
+                let api: APIClient?
+                if let overrideAPI {
+                    api = overrideAPI
+                } else {
+                    api = await MainActor.run(body: { AppModel.shared.api(group) })
+                }
+                guard let api else {
                     await Self.note(ref, "no hub for its group")
                     return nil
                 }
                 do {
-                    let d = try await api.image(ref: path)
-                    try? d.write(to: file, options: .atomic)
+                    let d = try await api.image(ref: path, preview: previewPx, version: normalizedVersion)
+                    try? d.write(to: target, options: .atomic)
                     return d
                 } catch {
                     await Self.note(ref, Self.describe(error))
                     return nil
                 }
             }
-            running[ref] = t
+            running[key] = t
             let d = await t.value
-            running[ref] = nil
+            running[key] = nil
             return d
         }
     }
@@ -147,10 +216,18 @@ nonisolated enum ChatImageLoader {
 /// button in another's label leaves which one a tap reaches to chance, and VoiceOver hears only the outer one. So the
 /// thumbnail records its failure here, and the tile's own button asks again instead of opening the viewer, and says so.
 @MainActor @Observable final class ImageRetries {
+    static let defaultMaxEntries = 512
     static let shared = ImageRetries()
+
+    private let maxEntries: Int
     private var failures: Set<String> = []
     private var attempts: [String: Int] = [:]
     private var reasons: [String: String] = [:]
+    @ObservationIgnored private var entryOrder: [String] = []
+
+    init(maxEntries: Int = defaultMaxEntries) {
+        self.maxEntries = max(1, maxEntries)
+    }
 
     private func key(_ f: FileRef) -> String { "machine-file:\(f.machineRef.path):\(f.cwd ?? ""):\(f.path)" }
 
@@ -168,8 +245,10 @@ nonisolated enum ChatImageLoader {
     /// Asks it again when it can (`canRetry`); false leaves the tap to open the viewer.
     @discardableResult func retry(_ p: ImagePayload?) -> Bool {
         guard canRetry(p), let p else { return false }
-        failures.remove(p.identity)
-        attempts[p.identity, default: 0] += 1
+        let k = p.identity
+        failures.remove(k)
+        attempts[k, default: 0] += 1
+        touch(k)
         return true
     }
 
@@ -180,6 +259,7 @@ nonisolated enum ChatImageLoader {
         failures.remove(k)
         reasons[k] = nil
         attempts[k, default: 0] += 1
+        touch(k)
         return true
     }
 
@@ -189,18 +269,59 @@ nonisolated enum ChatImageLoader {
 
     /// Only a change is written: every tile on screen reads `failures`, and a write redraws them all.
     func loaded(_ p: ImagePayload, ok: Bool) {
-        guard failures.contains(p.identity) == ok else { return }
-        if ok { failures.remove(p.identity) } else { failures.insert(p.identity) }
+        let k = p.identity
+        if ok {
+            clearEntryIfPresent(k)
+        } else {
+            guard !failures.contains(k) else { return }
+            failures.insert(k)
+            touch(k)
+        }
     }
 
     func loaded(_ f: FileRef, reason: String?) {
         let k = key(f)
         if let reason {
-            failures.insert(k)
-            reasons[k] = reason
+            let hadFailure = failures.contains(k)
+            let sameReason = reasons[k] == reason
+            guard !hadFailure || !sameReason else { return }
+            if !hadFailure { failures.insert(k) }
+            if !sameReason { reasons[k] = reason }
+            touch(k)
         } else {
-            failures.remove(k)
-            reasons[k] = nil
+            clearEntryIfPresent(k)
+        }
+    }
+
+    /// Drops remembered failure/retry entries (called when Settings › Storage clears chat images).
+    func clearMemory() {
+        if !failures.isEmpty { failures.removeAll() }
+        if !attempts.isEmpty { attempts.removeAll() }
+        if !reasons.isEmpty { reasons.removeAll() }
+        entryOrder.removeAll()
+    }
+
+    private func clearEntryIfPresent(_ k: String) {
+        let hadFailure = failures.contains(k)
+        let hadAttempt = attempts[k] != nil
+        let hadReason = reasons[k] != nil
+        guard hadFailure || hadAttempt || hadReason else { return }
+        if hadFailure { failures.remove(k) }
+        if hadAttempt { attempts.removeValue(forKey: k) }
+        if hadReason { reasons.removeValue(forKey: k) }
+        entryOrder.removeAll { $0 == k }
+    }
+
+    private func touch(_ k: String) {
+        if let idx = entryOrder.firstIndex(of: k) {
+            entryOrder.remove(at: idx)
+        }
+        entryOrder.append(k)
+        while entryOrder.count > maxEntries {
+            let oldest = entryOrder.removeFirst()
+            if failures.contains(oldest) { failures.remove(oldest) }
+            if attempts[oldest] != nil { attempts.removeValue(forKey: oldest) }
+            if reasons[oldest] != nil { reasons.removeValue(forKey: oldest) }
         }
     }
 }

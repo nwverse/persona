@@ -20,6 +20,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
 import persona.core.contracts.generated.CollaborationRoleSlug
+import persona.core.contracts.generated.CoreTaskNeeds
+import persona.core.contracts.generated.CoreTaskPhase
 import persona.core.contracts.generated.RolePipelineStageKind
 import persona.core.contracts.generated.RolePipelineSummary
 import persona.core.contracts.generated.TodoDecisionOption
@@ -142,7 +144,13 @@ data class TaskPlan(
     @WireTime @SerialName("created_at") val createdAt: String? = null,
     /** The rule an open plan suggests after three Starts of its kind (#4929): the hub fills it in on every read; null otherwise. */
     val suggestion: RuleSuggestion? = null,
+    /** The assistant space the plan's conversation runs in (e.g. `"health"`); null or blank for the assistant's own or older hubs. */
+    val space: String? = null,
 ) {
+    /** True when this plan belongs to the Health space (excluded from Main's `pending_plan_ids`). */
+    val isHealth: Boolean
+        get() = space == persona.core.contracts.api.AssistantSpace.HEALTH
+
     /** True when a started plan still holds tasks deferred by a partial permission start. */
     val hasDeferredTasks: Boolean
         get() = state == "started" && tasks.any { it.permissionDeferred == true }
@@ -407,6 +415,16 @@ data class Todo(
     /** Owning direction conversation (`direction_id`) and effective direction (`effective_direction_id`); null when unset. */
     @SerialName("direction_id") val directionId: String? = null,
     @SerialName("effective_direction_id") val effectiveDirectionId: String? = null,
+    /** Task-level conversation link (`conversation_id`); null when unset or on older hubs. */
+    @SerialName("conversation_id") val conversationId: String? = null,
+    /** Server-owned decision freshness group (`current` or `recheck`); null on older hubs. */
+    val freshness: String? = null,
+    /** Core task phase (`phase` on a summary row); null on older hubs and for to-do-only rows. */
+    val phase: CoreTaskPhase? = null,
+    /** What a `needs_you` task asks of the owner (`needs`); null when absent or on older hubs. */
+    val needs: CoreTaskNeeds? = null,
+    /** Whether the task currently has an open ask awaiting the owner (`ask_pending`); null on older hubs. */
+    @SerialName("ask_pending") val askPending: Boolean? = null,
 ) {
     val isDone: Boolean get() = doneAt != null
     /** Closed by cancellation, including the legacy supervision-only representation; never counted as completed (#5732). */
@@ -449,6 +467,13 @@ sealed interface TodoDue {
     data class At(val at: Instant) : TodoDue
     data class Day(val day: LocalDate) : TodoDue
 }
+
+/**
+ * The last instant of [day] in [zone]: one second before the next calendar day starts there. Subtracting from next
+ * midnight (rather than adding 24 hours) keeps the correct wall-clock end across a DST transition.
+ */
+fun LocalDate.endOfDayInstant(zone: ZoneId): Instant =
+    plusDays(1).atStartOfDay(zone).toInstant().minusSeconds(1)
 
 /**
  * A to-do's due date, reminder and priority as the detail page sets them together (#4636, iOS `TodoPlanChange`,
@@ -565,6 +590,8 @@ data class TodoAsk(
     val card: PendingCard? = null,
     /** Optional visual evidence (screenshots, metrics, links) shown on decision cards (#38512). */
     @SerialName("visual_evidence") val visualEvidence: DecisionVisualEvidence? = null,
+    /** The conversation an ephemeral `todo_ask_*` question came from; null on ordinary asks and older hubs. */
+    @SerialName("ask_conversation") val askConversation: String? = null,
 ) {
     /** True when any decision option grants or switches execution permissions and requires full confirmation. */
     val hasExecutionOffer: Boolean
@@ -849,6 +876,21 @@ data class FeedResponse(
     @SerialName("next_cursor") val nextCursor: String? = null,
     /** The conversation's server-sorted tray (#25810); null from an older hub or manager without it. */
     val tray: persona.core.contracts.generated.ConversationTray? = null,
+    /** On a tail read: where the timeline goes on before [items]; empty at its start. */
+    @SerialName("older_cursor") val olderCursor: String? = null,
+    /** The hub's upper bound of this read's range; null from a manager that does not know tail reads. */
+    val watermark: String? = null,
+    /** On a tail read: the open plans, unanswered drafts and active tasks with their evidence, whatever their age. */
+    @SerialName("pending_items") val pendingItems: List<FeedItem> = emptyList(),
+    /** Where [pendingItems] goes on; empty at its end. */
+    @SerialName("pending_cursor") val pendingCursor: String? = null,
+    /**
+     * On the main conversation: every plan of this manager that waits for its start, whatever its conversation. Empty: none
+     * does. Null: the hub did not say (an older one, another conversation, or a later page).
+     */
+    @SerialName("pending_plan_ids") val pendingPlanIds: List<String>? = null,
+    /** Source-authoritative feed timeline display metadata returned when `timeline_meta=1` is requested (#37328). */
+    @SerialName("timeline_entries") val timelineEntries: List<persona.core.contracts.generated.TimelineEntryMeta> = emptyList(),
 ) {
     companion object {
         /**
@@ -866,7 +908,13 @@ class TodosEvent : ServerEvent
 
 @KeepGeneratedSerializer
 @Serializable(with = AssistantFeedEventSerializer::class)
-data class AssistantFeedEvent(val conversation: String = "", val item: FeedItem, val manager: String? = null) : ServerEvent
+data class AssistantFeedEvent(
+    val conversation: String = "",
+    val item: FeedItem,
+    val manager: String? = null,
+    /** Source-authoritative timeline metadata pushed alongside live feed updates when supported. */
+    @SerialName("timeline_entries") val timelineEntries: List<persona.core.contracts.generated.TimelineEntryMeta> = emptyList(),
+) : ServerEvent
 
 /** The conversation's server-sorted tray changed (`{"type":"assistant_tray","conversation":"<id>","tray":{...}}`, #25810). */
 @KeepGeneratedSerializer

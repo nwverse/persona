@@ -34,26 +34,30 @@ func (d *DB) BackfillRetiredBuiltin(ctx context.Context, id string, manifestByte
 		return false, extension.ErrIdentity
 	}
 
-	written := false
+	// Roll back a tentative prior-manager snapshot with any skipped insert.
+	skip := errors.New("no retired built-in row to write")
 	err = d.Transaction(ctx, func(tx pgx.Tx) error {
 		if err := d.checkWriterLeaseTx(ctx, tx, lease); err != nil {
 			return err
 		}
 
 		// Evidence: any of the composition root's closed-set proofs that the
-		// old server really ran the built-in. A read failure aborts the
+		// old server qualifies for the built-in. A read failure aborts the
 		// transaction and is retried at the next start.
-		evidenceHeld, err := retiredEvidenceHeld(ctx, tx, id, evidence)
+		evidenceHeld, receipt, err := retiredEvidenceHeld(ctx, tx, id, evidence)
 		if err != nil {
 			return err
 		}
 		if !evidenceHeld {
-			// No proof: a new server, or one from before the evidence existed.
-			// Leave the slot empty.
-			return nil
+			return skip
 		}
 
-		switchOff, err := retiredSwitchOff(ctx, tx, id)
+		// Only entries that declare manager history can retire a producer
+		// fence. A first install can have a receipt and a false snapshot.
+		ignoreOwn := receipt && slices.ContainsFunc(evidence, func(spec extension.RetiredEvidence) bool {
+			return spec.Kind() == extension.RetiredEvidencePriorManager
+		})
+		switchOff, err := retiredSwitchOff(ctx, tx, id, ignoreOwn)
 		if err != nil {
 			return err
 		}
@@ -63,10 +67,8 @@ func (d *DB) BackfillRetiredBuiltin(ctx context.Context, id string, manifestByte
 			builtinStopShellPrefix+id).Scan(&stopShell); err != nil {
 			return err
 		}
-		var retained bool
-		if err := tx.QueryRow(ctx,
-			`SELECT EXISTS(SELECT 1 FROM extension_retained_settings WHERE storage_id=$1 OR extension_key=$1)`,
-			id).Scan(&retained); err != nil {
+		retained, err := retainedSlotExists(ctx, tx, id)
+		if err != nil {
 			return err
 		}
 		var occupied bool
@@ -81,7 +83,7 @@ func (d *DB) BackfillRetiredBuiltin(ctx context.Context, id string, manifestByte
 		facts := extension.NewRetiredBackfillFacts(
 			evidenceHeld, switchOff, moduleOff, occupied, retained, stopShell)
 		if !extension.RetiredBackfillShouldWrite(facts) {
-			return nil
+			return skip
 		}
 
 		at := time.Now().UTC().Truncate(time.Microsecond)
@@ -98,67 +100,62 @@ func (d *DB) BackfillRetiredBuiltin(ctx context.Context, id string, manifestByte
 			UpdatedAt:       at,
 			NewInstallation: true,
 		}
-		if err := putExtension(ctx, tx, row); err != nil {
-			return err
-		}
-		written = true
-		return nil
+		return putExtension(ctx, tx, row)
 	})
-	if err != nil {
-		return false, err
+	if errors.Is(err, skip) {
+		return false, nil
 	}
-	return written, nil
+	return err == nil, err
 }
 
-// retiredAccountEvidenceTables is the fixed allowlist of account tables whose
-// non-empty rows prove the retired built-in held accounts. Table names cannot
+// retiredAccountEvidenceTables is the fixed allowlist of account/usage tables whose
+// non-empty rows prove the retired built-in held data. Table names cannot
 // be bound as query parameters, so each is a static SQL literal below; no
 // identifier is concatenated from data. The composition root names the table.
 func retiredAccountEvidenceTable(table string) (string, bool) {
 	switch table {
 	case "mail_accounts":
 		return `SELECT EXISTS(SELECT 1 FROM mail_accounts)`, true
+	case "assistant_space_recordings":
+		return `SELECT EXISTS(SELECT 1 FROM assistant_space_recordings WHERE deleted_at IS NULL)`, true
 	default:
 		return "", false
 	}
 }
 
-// retiredEvidenceHeld reports whether any listed proof holds. The composition
-// root supplies kinds and refs; the store validates every ref against a fixed
-// allowlist and never builds SQL from plugin ids or free-form names.
+// Check for a receipt even when another proof already qualified the installation.
 func retiredEvidenceHeld(ctx context.Context, tx pgx.Tx, id string,
-	specs []extension.RetiredEvidence) (bool, error) {
+	specs []extension.RetiredEvidence) (held, receipt bool, err error) {
 	for _, spec := range specs {
-		held, err := retiredEvidenceOne(ctx, tx, id, spec)
-		if err != nil {
-			return false, err
+		if spec.Kind() == extension.RetiredEvidenceDefaultOnReceipt {
+			receipt, err = retiredBoolSetting(ctx, tx, defaultOnMarker+id)
+		} else if !held {
+			held, err = retiredEvidenceOne(ctx, tx, id, spec)
 		}
-		if held {
-			return true, nil
+		if err != nil || receipt {
+			break
 		}
 	}
-	return false, nil
+	return held || receipt, receipt, err
+}
+
+func retiredBoolSetting(ctx context.Context, tx pgx.Tx, key string) (bool, error) {
+	var held bool
+	err := tx.QueryRow(ctx, `SELECT value FROM settings WHERE key=$1`, key).Scan(&held)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return held, err
 }
 
 func retiredEvidenceOne(ctx context.Context, tx pgx.Tx, id string,
 	spec extension.RetiredEvidence) (bool, error) {
 	switch spec.Kind() {
-	case extension.RetiredEvidenceDefaultOnReceipt:
-		// The receipt the old build's default-on bootstrap claimed.
-		var raw []byte
-		err := tx.QueryRow(ctx, `SELECT value FROM settings WHERE key=$1`, defaultOnMarker+id).Scan(&raw)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return false, nil
-		}
-		if err != nil {
+	case extension.RetiredEvidencePriorManager:
+		if _, err := tx.Exec(ctx, freezeBuiltinPriorManagerSQL, BuiltinPriorManagerKey, defaultOnMarker); err != nil {
 			return false, err
 		}
-		var held bool
-		if err := json.Unmarshal(raw, &held); err != nil {
-			// The receipt is unreadable; abort the transaction and retry.
-			return false, err
-		}
-		return held, nil
+		return retiredBoolSetting(ctx, tx, BuiltinPriorManagerKey)
 
 	case extension.RetiredEvidenceSettingKey:
 		// The key is composition data and is bound as a parameter; the store
@@ -192,6 +189,23 @@ func retiredEvidenceOne(ctx context.Context, tx pgx.Tx, id string,
 		err := tx.QueryRow(ctx, query).Scan(&held)
 		return held, err
 
+	case extension.RetiredEvidenceModuleEnabled:
+		// The modules row is the owner's saved switch; only its enabled list
+		// is read. A missing row means the opt-in module was never chosen.
+		name := spec.Ref()
+		if name == "" {
+			return false, errors.New("retired built-in: empty module-enabled evidence reference")
+		}
+		var saved ModuleSwitch
+		err := tx.QueryRow(ctx, `SELECT value FROM settings WHERE key=$1`, ModulesSettingKey).Scan(&saved)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return slices.Contains(saved.Enabled, name), nil
+
 	default:
 		return false, fmt.Errorf("retired built-in %s: unsupported evidence kind %q", id, spec.Kind())
 	}
@@ -200,18 +214,19 @@ func retiredEvidenceOne(ctx context.Context, tx pgx.Tx, id string,
 // retiredSwitchOff reports whether the modules setting disables the id for a
 // default-on built-in, matching the bootstrap choice predicate. A missing row
 // means the default (on).
-func retiredSwitchOff(ctx context.Context, tx pgx.Tx, id string) (bool, error) {
-	var raw []byte
-	err := tx.QueryRow(ctx, `SELECT value FROM settings WHERE key=$1`, ModulesSettingKey).Scan(&raw)
+func retiredSwitchOff(ctx context.Context, tx pgx.Tx, id string, ignoreOwn bool) (bool, error) {
+	var saved ModuleSwitch
+	err := tx.QueryRow(ctx, `SELECT value FROM settings WHERE key=$1`, ModulesSettingKey).Scan(&saved)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	var saved ModuleSwitch
-	if err := json.Unmarshal(raw, &saved); err != nil {
-		return false, err
+	// The old default-on bootstrap retired its own producer even when
+	// the enabled default lived only in memory. Keep parent choices intact.
+	if ignoreOwn {
+		saved.Disabled = slices.DeleteFunc(saved.Disabled, func(choice string) bool { return choice == id })
 	}
 	// Apply the same implied-off expansion the manager's effective switch uses
 	// (a parent module disabled withholds its child, e.g. knowledge-ui with

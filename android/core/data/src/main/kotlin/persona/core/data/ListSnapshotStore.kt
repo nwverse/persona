@@ -57,7 +57,9 @@ class ListSnapshotStore(private val directory: File) {
     private val lock = Mutex()
     suspend fun read(key: String, maxBytes: Long = Long.MAX_VALUE): String? = withContext(Dispatchers.IO) { lock.withLock {
         val file = File(directory, snapshotHash(key))
-        if (file.exists() && file.length() <= maxBytes) file.readText() else null
+        if (file.exists() && file.length() <= maxBytes) file.readText().also {
+            if (StorageAdapters.enabled) StorageAdapters.read(this@ListSnapshotStore, key, it)
+        } else null
     } }
     /** Decode only the first window, including when an older app left a full history snapshot. */
     @OptIn(ExperimentalSerializationApi::class)
@@ -66,7 +68,9 @@ class ListSnapshotStore(private val directory: File) {
             val file = File(directory, snapshotHash("sessions"))
             if (!file.exists()) null else file.inputStream().use { input ->
                 JsonCodec.decodeToSequence<persona.core.contracts.Session>(input, DecodeSequenceMode.ARRAY_WRAPPED)
-                    .take(limit).toList()
+                    .take(limit).toList().also {
+                        if (StorageAdapters.enabled) StorageAdapters.window(this@ListSnapshotStore, limit, it)
+                    }
             }
         }
     }
@@ -127,6 +131,7 @@ class ListSnapshotStore(private val directory: File) {
             FileOutputStream(temp).use { it.write(value.toByteArray()); it.fd.sync() }
             Files.move(temp.toPath(), File(directory, snapshotHash(key)).toPath(),
                 StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            if (StorageAdapters.enabled) StorageAdapters.write(this@ListSnapshotStore, key, value)
             Unit
         } finally { temp.delete() }
     } }
@@ -150,6 +155,12 @@ internal suspend inline fun <reified T> ListSnapshotStore?.restore(key: String, 
 
 internal suspend inline fun <reified T> ListSnapshotStore?.save(key: String, value: T) {
     quietly { this?.write(key, JsonCodec.encodeToString(value)) }
+}
+
+/** Which sessions of the pairing's hub keep their cards out of the main chat, erased with the pairing. */
+fun ListSnapshotStore.askerCache(): persona.core.domain.tasks.AskerCache = object : persona.core.domain.tasks.AskerCache {
+    override suspend fun read(): List<persona.core.domain.tasks.KeptAsker>? = restore("main-chat-askers")
+    override suspend fun write(askers: List<persona.core.domain.tasks.KeptAsker>) = save("main-chat-askers", askers)
 }
 
 /** The pairing's to-dos as last read from its hub, for TasksStore's first paint (#4533). */

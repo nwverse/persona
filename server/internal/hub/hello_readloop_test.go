@@ -614,8 +614,8 @@ func TestHelloSettingsLifecycle(t *testing.T) {
 		h := newTestHub(t)
 		m := newMachine(h, MachineConfig{ID: "example", Name: "Example", Kind: kindLink})
 		m.snap = &proto.Machine{ID: m.cfg.ID, Name: m.cfg.Name, DeployError: i18n.T(i18n.Default, "devices-deploy.hub_changed")}
-		h.machines = []*Machine{m}
-		h.byID = map[string]*Machine{m.cfg.ID: m}
+		h.reg().ReplaceRosterOrder([]*Machine{m})
+		h.reg().ReplaceRosterIndex(map[string]*Machine{m.cfg.ID: m})
 		store := newHelloStore()
 		h.store = store
 		t.Cleanup(store.release)

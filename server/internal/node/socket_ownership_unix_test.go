@@ -24,34 +24,6 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-func socketFile(t *testing.T, path string) os.FileInfo {
-	t.Helper()
-	fi, err := os.Lstat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return fi
-}
-
-// Hold the stale inode through unlink so a new bind cannot reuse its number.
-func holdSocketEntry(t *testing.T, path string) {
-	t.Helper()
-	if err := os.Link(path, path+".held"); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func fixtureSocket(t *testing.T, path string) *net.UnixListener {
-	t.Helper()
-	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln.SetUnlinkOnClose(false)
-	t.Cleanup(func() { _ = ln.Close() })
-	return ln
-}
-
 func TestSocketOwnerPathReplacement(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -104,7 +76,7 @@ func TestSocketOwnerPathReplacement(t *testing.T) {
 			}
 
 			err := o.check(t.Context(), path, false, 0)
-			fresh := o.binding(path)
+			fresh := o.Binding(path)
 			switch {
 			case tc.repair:
 				if err != nil || fresh == old || !fresh.matchesPath() || os.SameFile(before, socketFile(t, path)) {
@@ -168,7 +140,7 @@ func TestSocketRepairRechecksEntryAndCancellationAfterProbe(t *testing.T) {
 					return false
 				})
 			})
-			if err == nil || !os.SameFile(before, socketFile(t, path)) || o.binding(path) != nil {
+			if err == nil || !os.SameFile(before, socketFile(t, path)) || o.Binding(path) != nil {
 				t.Fatalf("obsolete check changed the endpoint: %v", err)
 			}
 		})
@@ -214,7 +186,7 @@ func TestRuntimeSocketWakeRepairsPathWithoutDroppingStreams(t *testing.T) {
 		t.Fatalf("the runtime lost its stream when the path was replaced: %v", err)
 	}
 	waitFor(t, "session from the original stream while the path is stale", func() bool {
-		return len(rh.reg.appendSessions(nil)) == 1
+		return len(rh.reg.AppendSessions(nil)) == 1
 	})
 	var calls sync.WaitGroup
 	for range 40 {
@@ -240,7 +212,7 @@ func TestRuntimeSocketWakeRepairsPathWithoutDroppingStreams(t *testing.T) {
 	callCtx, end := context.WithTimeout(ctx, 3*time.Second)
 	defer end()
 	var models map[string]string
-	if err := lookupTestRuntime(rh.reg, "agy").peer.Call(callCtx, "launchers.models", nil, &models); err != nil || models["model"] != "fixture-model" {
+	if err := rh.reg.Runtime("agy").Peer().Call(callCtx, "launchers.models", nil, &models); err != nil || models["model"] != "fixture-model" {
 		t.Fatalf("first business request on the new stream: %v, %v", models, err)
 	}
 	t.Logf("runtime path repaired at %v, agy hello at %v, first model request at %v", repaired, registered, time.Since(began))
@@ -272,14 +244,14 @@ func TestStandaloneContendersClaimWholePair(t *testing.T) {
 	if a.err != nil {
 		a, b = b, a
 	}
-	if a.err != nil || b.err == nil || b.owner.binding(config.HookPath) != nil || b.owner.binding(config.RuntimePath) != nil {
+	if a.err != nil || b.err == nil || b.owner.Binding(config.HookPath) != nil || b.owner.Binding(config.RuntimePath) != nil {
 		t.Fatalf("expected one full pair and one refusal: %v / %v", a.err, b.err)
 	}
 
 	// Starting the resident does not take the run lock away from the live pair's listeners.
 	openTestResident(t)
 	for _, path := range []string{config.HookPath, config.RuntimePath} {
-		if binding := a.owner.binding(path); binding == nil || !binding.matchesPath() {
+		if binding := a.owner.Binding(path); binding == nil || !binding.matchesPath() {
 			t.Fatalf("standalone lost %s", path)
 		}
 	}
@@ -412,54 +384,6 @@ func TestResidentRetainsRuntimeHostAfterInitialBindFails(t *testing.T) {
 }
 
 // listenAt serves node.sock as a live node would (a `node --stdio` serving by itself): every request gets {"live":true}.
-func listenAt(t *testing.T) net.Listener {
-	t.Helper()
-	path := nodeclient.SocketPath()
-	_ = os.MkdirAll(filepath.Dir(path), 0o700)
-	_ = os.Remove(path)
-	ln, err := net.Listen("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln.(*net.UnixListener).SetUnlinkOnClose(false)
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer c.Close()
-				buf := make([]byte, 4096)
-				_, _ = c.Read(buf)
-				_, _ = c.Write([]byte(`{"live":true}` + "\n"))
-			}()
-		}
-	}()
-	return ln
-}
-
-func deadAt(t *testing.T) net.Listener {
-	t.Helper()
-	path := nodeclient.SocketPath()
-	_ = os.Remove(path)
-	ln, err := net.Listen("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln.(*net.UnixListener).SetUnlinkOnClose(false)
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			defer c.Close()
-		}
-	}()
-	return ln
-}
-
 func answeredBy(t *testing.T) string {
 	t.Helper()
 	line, err := nodeclient.Dial(context.Background(), sockRequest{Kind: "ping"})
@@ -485,14 +409,14 @@ func TestResidentStartupYieldsToARespondingStandalone(t *testing.T) {
 	ctx := t.Context()
 	path := tr.config.HookPath
 	before := socketFile(t, path)
-	if err := tr.sockets.check(ctx, path, true, 0); err == nil || tr.sockets.binding(path) != nil ||
+	if err := tr.sockets.check(ctx, path, true, 0); err == nil || tr.sockets.Binding(path) != nil ||
 		!os.SameFile(before, socketFile(t, path)) || answeredBy(t) != "live" {
 		t.Fatalf("startup disturbed an answering standalone: %v", err)
 	}
 
 	_ = live.Close()
 	_ = deadAt(t) // accepts the probe but sends no node ping on its abandoned endpoint
-	if err := tr.sockets.check(ctx, path, true, 0); err != nil || tr.sockets.binding(path) == nil {
+	if err := tr.sockets.check(ctx, path, true, 0); err != nil || tr.sockets.Binding(path) == nil {
 		t.Fatalf("resident did not acquire the unresponsive hook endpoint: %v", err)
 	}
 }

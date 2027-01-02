@@ -3,6 +3,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+
 	"context"
 	"fmt"
 	"path/filepath"
@@ -35,7 +37,7 @@ func askScreen(question, body string, cursor int, choices ...string) string {
 }
 
 func theAsk() string {
-	return askScreen("Turn on the plugin persona@persona?", pluginAskBody, 1, "Not now", "Turn it on")
+	return askScreen("Turn on the plugin persona@persona?", claude.PluginAskBody, 1, "Not now", "Turn it on")
 }
 
 // fakeAskKeeper is the resident keeper as the answer sees it: this build's plugin id and what Owns says for each
@@ -76,11 +78,10 @@ func askNode(t *testing.T) (*Node, *fakeHC, *fakeAskKeeper, string) {
 	t.Helper()
 	n, hc := hcSession(t)
 	profile := filepath.Join(n.home, "profiles", "work")
-	n.cdirs = newClaudeDirs()
-	n.cdirs.scan = func() map[int]procEnv { return map[int]procEnv{4242: {Cmd: true}} }
+	testSetScan(n, func() map[int]claude.ProcEnv { return map[int]claude.ProcEnv{4242: {Cmd: true}} })
 	k := &fakeAskKeeper{id: askPlugin, owned: map[string]bool{profile: true}}
-	n.pluginAsks.keeper = k
-	n.pluginAsks.configDir = func(pid int) (string, bool) { return profile, pid == 4242 }
+	n.pluginKeeper = k
+	n.pluginConfigDir = func(pid int) (string, bool) { return profile, pid == 4242 }
 	hc.setScreen("t1", theAsk())
 	return n, hc, k, profile
 }
@@ -89,10 +90,7 @@ func askNode(t *testing.T) (*Node, *fakeHC, *fakeAskKeeper, string) {
 func settled(t *testing.T, n *Node, pane string) {
 	t.Helper()
 	eventually(t, "the answer settled", func() bool {
-		n.pluginAsks.mu.Lock()
-		defer n.pluginAsks.mu.Unlock()
-		s := n.pluginAsks.panes[pane]
-		return s != nil && !s.busy && !s.at.IsZero()
+		return n.pluginAsks.Settled(pane)
 	})
 }
 
@@ -122,7 +120,7 @@ func TestNodeLeavesPluginAskWhenUnsure(t *testing.T) {
 			return sidA, theAsk()
 		},
 		"another plugin's question": func(_ *testing.T, _ *Node, hc *fakeHC, _ *fakeAskKeeper, _ string) (string, string) {
-			other := askScreen("Turn on the plugin other@persona?", pluginAskBody, 1, "Not now", "Turn it on")
+			other := askScreen("Turn on the plugin other@persona?", claude.PluginAskBody, 1, "Not now", "Turn it on")
 			hc.setScreen("t1", other)
 			return sidA, other
 		},
@@ -138,11 +136,11 @@ func TestNodeLeavesPluginAskWhenUnsure(t *testing.T) {
 			return sidA, theAsk()
 		},
 		"no live claude runs it": func(_ *testing.T, n *Node, _ *fakeHC, _ *fakeAskKeeper, _ string) (string, string) {
-			n.cdirs.scan = func() map[int]procEnv { return nil }
+			testSetScan(n, func() map[int]claude.ProcEnv { return nil })
 			return sidA, theAsk()
 		},
 		"its config directory unknown": func(_ *testing.T, n *Node, _ *fakeHC, _ *fakeAskKeeper, _ string) (string, string) {
-			n.pluginAsks.configDir = func(int) (string, bool) { return "", false }
+			n.pluginConfigDir = func(int) (string, bool) { return "", false }
 			return sidA, theAsk()
 		},
 		"the question changed before the answer": func(_ *testing.T, _ *Node, hc *fakeHC, k *fakeAskKeeper, _ string) (string, string) {
@@ -172,7 +170,7 @@ func TestNodeLeavesPluginAskWhenUnsure(t *testing.T) {
 // A node that keeps no plugin (not the resident one) answers nothing.
 func TestNoKeeperNoPluginAsk(t *testing.T) {
 	n, hc, _, _ := askNode(t)
-	n.pluginAsks.keeper = nil
+	n.pluginKeeper = nil
 	n.seePluginAsk(sidA, askPane, theAsk())
 	n.lookForPluginAsk(sidA, host.Agent{Agent: "claude", PaneID: askPane})
 	if tr := hc.trace("terminal.read", "terminal.keys"); len(tr) != 0 {

@@ -258,6 +258,8 @@ type Machine struct {
 	claudeDirsMu sync.Mutex
 	// hiddenDirs is the machine's hidden Agent folders, cached (agentdirs.go).
 	hiddenDirs hiddenDirsCache
+	// botChats are the chats of the machine's bots (bot_chats.go).
+	botChats botChats
 	// herdrSessionsBlocked is the machine's blocked named herdr sessions, cached (herdrsessions.go).
 	herdrSessionsBlocked herdrSessionsCache
 	// nodeCmd replaces the node command (tests).
@@ -1073,11 +1075,11 @@ func isReadOnlyDeviceMethod(method string) bool {
 	}
 	switch method {
 	case "ping", proto.MethodDebugTraceQuery, "telemetry.spans",
-		"sessions.history", "sessions.exists", "session.item", "session.image",
+		"sessions.history", "sessions.exists", proto.MethodSessionsBots, "session.item", "session.image",
 		"session.skills", "session.echo_status",
 		"herdr.server.status", "herdr.sessions.list",
 		"launchers.list", "launchers.models", "start.status",
-		"machine.diagnose", "machine.storage.usage",
+		"machine.diagnose", "machine.storage.usage", proto.MethodMachineWorkDirGet,
 		"fs.list", "fs.read", "fs.stat", "fs.task.list",
 		"task.workspace.capabilities", "update.inventory", "usage.windows",
 		"agentbot.roster", "agentbot.items", "agentbot.describe", "agentbot.history",
@@ -1279,8 +1281,8 @@ func (m *Machine) setSessionsStateDelta(list []proto.Session, markInitial, compl
 	}
 	m.sessionsUnforwarded = false
 	m.lastSeen = time.Now().UTC()
+	m.d.bumpSessionsSeq(m.cfg.ID)
 	m.mu.Unlock()
-	m.d.bumpSessionsSeq()
 	m.lanes.observeSessions(list)
 	m.sendRouteFences(fences)
 	return annotated
@@ -1363,6 +1365,7 @@ func (m *Machine) takeRows(list []proto.Session) proto.SessionOffsets {
 		list[i].Title = transcript.ListTitle(list[i].Title)
 		offsets.Record(list[i].SessionID, i)
 	}
+	m.noteBotChats(list)
 	return offsets
 }
 
@@ -1419,11 +1422,21 @@ func (m *Machine) appendSessionListState(dst []proto.Session, now time.Time) ([]
 func (m *Machine) sessionsWhere(keep func(*proto.Session) bool) []proto.Session {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var out []proto.Session
-	for i := range m.sessions { // by index: a range value copies every (large) session it passes
+	// Record positions so keep runs once per row and the large result rows
+	// never need to move during slice growth under the machine lock.
+	var first [16]int
+	hits := first[:0]
+	for i := range m.sessions {
 		if keep(&m.sessions[i]) {
-			out = append(out, m.sessions[i])
+			hits = append(hits, i)
 		}
+	}
+	if len(hits) == 0 {
+		return nil
+	}
+	out := make([]proto.Session, len(hits))
+	for i, pos := range hits {
+		out[i] = m.sessions[pos]
 	}
 	return out
 }
@@ -1465,6 +1478,9 @@ func (m *Machine) decodeSessions(params json.RawMessage) (list []proto.Session, 
 func (m *Machine) onEvent(event string, params json.RawMessage) {
 	if m.onNetStreamEvent(event, params) {
 		return // tunnel stream events (net-*) stay in the manager bridge (net_bridge.go)
+	}
+	if m.onModelStreamEvent(event, params) {
+		return // model relay stream events (model-*) terminate on the manager (model_relay.go)
 	}
 	if event == "hook.event" && m.repeatHookEvent(params) {
 		return // replayed twice by a resident node (spooldedupe.go)
@@ -1557,11 +1573,9 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 			}
 			if len(changed) > 0 {
 				m.recordDeltaLocked(SessionDelta{changed: changed})
+				m.d.bumpSessionsSeq(m.cfg.ID)
 			}
 			m.mu.Unlock()
-			if len(changed) > 0 {
-				m.d.bumpSessionsSeq()
-			}
 		}
 	case "session.items":
 		var p struct {
@@ -1598,6 +1612,8 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		return // the manager's alone
 	case "claude.dirs":
 		m.rememberClaudeDirs(params)
+	case proto.EventOrcaBotsChanged:
+		m.askBotChats(true) // it may know now whose chat one is
 	case proto.EventEnginesChanged: // what the node found of its engines changed since node.info (node/orcaengine.go)
 		m.onEnginesChanged(params)
 		return
@@ -1698,6 +1714,8 @@ func (m *Machine) onRequest(ctx context.Context, method string, params json.RawM
 		return m.onNetList(ctx, params)
 	case nodeproto.MethodNetAudit:
 		return m.onNetAudit(ctx, params)
+	case nodeproto.MethodModelRelayDial:
+		return m.onModelRelayDial(ctx, params)
 	case devicewire.MethodSaveAgyIdleQuotas:
 		return m.saveAgyIdleQuotas(ctx, params)
 	case "state.load":

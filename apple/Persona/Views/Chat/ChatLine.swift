@@ -1,6 +1,7 @@
 import Foundation
 import PersonaKit
 import PersonaWire
+import PersonaExtensionWire
 #if canImport(PersonaAgentSwitch)
 import PersonaAgentSwitch
 #endif
@@ -43,6 +44,8 @@ struct ChatLine: Identifiable {
     var collaborationTrace: CollaborationCall?
     /// The first visible line of a photo-only or wake exchange (`ChatLines.flatLines`).
     var startsExchange = false
+    /// What opened this line's exchange when no message did (`ChatLines.flatLines`); nil in one a message opened.
+    var exchangeOpening: ExchangeOpening?
     /// Set on the exchange's process rows before arranging them for display.
     var processExchange: String?
     var liveReplyBefore = false
@@ -61,6 +64,15 @@ struct ChatLine: Identifiable {
     /// Explicit first/last line ids when an answer spans multiple rows (e.g. text + pages or multiple pages, #41874).
     var questionReadSpan: ChatQuestionReadSpan?
     #endif
+
+    /// A background wake, or the first step of work after a recap or a compaction, where a message would be.
+    struct ExchangeOpening: Equatable {
+        let itemID: String
+        /// Its effective causal sequence, the place of the whole exchange in the transcript.
+        let seq: Int
+        let at: Date?
+        let wake: Bool
+    }
 
     indirect enum Content {
         /// One compact header for the entire quiet round; children are flattened only when it is opened. `source`: the
@@ -106,8 +118,8 @@ struct ChatLine: Identifiable {
         case turnChanges(id: String, changes: TurnChangeSet)
         /// Declarative extension views emitted out-of-band by a turn's tool calls (`ToolViews`).
         case toolViews(id: String, views: [ExtensionView])
-        /// A part of a long finished answer, a row of its own (#4970, `AnswerParts`): the first has the answer's id.
-        case answerPart(item: Item, part: AnswerParts.Part, index: Int, count: Int)
+        /// A part of a long finished answer, a row of its own (#4970, `ChatAnswerParts`): the first has the answer's id.
+        case answerPart(item: Item, part: ChatAnswerParts.Part, index: Int, count: Int)
         /// A permission mode change the hub recorded, at the end of the exchange it happened in (#10297,
         /// `ChatLines.mergeModeChanges`); `id` from its time and kind.
         case modeChange(id: String, change: APIClient.ModeChange)
@@ -247,7 +259,7 @@ struct ChatLine: Identifiable {
     static func viewed(id: String, images: [ViewedImage]) -> Self { Self(.viewed(id: id, images: images)) }
     static func turnChanges(id: String, changes: TurnChangeSet) -> Self { Self(.turnChanges(id: id, changes: changes)) }
     static func toolViews(id: String, views: [ExtensionView]) -> Self { Self(.toolViews(id: id, views: views)) }
-    static func answerPart(item: Item, part: AnswerParts.Part, index: Int, count: Int) -> Self {
+    static func answerPart(item: Item, part: ChatAnswerParts.Part, index: Int, count: Int) -> Self {
         Self(.answerPart(item: item, part: part, index: index, count: count))
     }
     static func answerPartID(_ id: String, index: Int) -> String {

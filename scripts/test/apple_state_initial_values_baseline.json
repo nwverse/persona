@@ -4,13 +4,10 @@
   "ChatFullPage": 1,
   "ChatScratch": 1
  },
- "apple/Persona/Views/Chats/ChatsView.swift": {
+ "apple/Persona/Views/Chats/AgentsListView.swift": {
   "AgentsFeed": 1
  },
  "apple/Persona/Views/Inbox/Lark/LarkChatView.swift": {
   "LarkChatOutbox": 1
- },
- "apple/Persona/Views/Shell/ShellView.swift": {
-  "ShellState": 1
  }
 }

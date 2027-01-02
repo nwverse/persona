@@ -8,6 +8,7 @@ export interface SettingsSelectOption<T extends string = string> {
   value: T;
   label: string;
   lang?: string;
+  mono?: boolean;
   systemFont?: boolean;
   disabled?: boolean;
   hint?: string;
@@ -15,31 +16,43 @@ export interface SettingsSelectOption<T extends string = string> {
 
 /** Trigger look shared by settings dropdown controls: elevated surface button rather than an inset text field. */
 export const settingsSelectTriggerClass =
-  "button-press inline-flex h-8 min-w-0 max-w-full cursor-pointer items-center justify-between gap-2 rounded-control bg-surface px-2.5 text-left text-meta font-normal text-ink shadow-btn outline-none transition-[background-color,box-shadow] duration-120 enabled:hover:bg-hover enabled:active:scale-[0.985] focus-visible:shadow-[0_0_0_2px_var(--accent)] disabled:cursor-not-allowed disabled:opacity-55 dark:disabled:bg-transparent dark:disabled:text-ink-3 dark:disabled:shadow-hairline pointer-coarse:min-h-11";
+  "button-press inline-flex h-8 min-w-0 max-w-full cursor-pointer items-center justify-between gap-2 rounded-control bg-surface px-2.5 text-left text-meta font-normal text-ink shadow-btn outline-none transition-[background-color,box-shadow] duration-120 enabled:hover:bg-hover enabled:active:scale-[0.985] focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-55 dark:disabled:bg-transparent dark:disabled:text-ink-3 dark:disabled:shadow-hairline pointer-coarse:min-h-11";
 
 /** Default harmonized width for adjacent dropdowns inside Settings rows; full width on phones. */
 export const settingsSelectWidthClass = "w-[216px] max-sm:w-full";
 
 export function SettingsSelect<T extends string = string>({
+  id,
   value,
   options,
   onChange,
   disabled,
+  title,
   ariaLabel,
   className,
+  fullWidth,
+  mono,
   align = "right",
   menuWidth,
   testId,
+  ariaDescribedBy,
+  ariaLabelledBy,
 }: {
+  id?: string;
   value: T;
   options: readonly SettingsSelectOption<T>[];
   onChange: (value: T) => void;
   disabled?: boolean;
+  title?: string;
   ariaLabel: string;
   className?: string;
+  fullWidth?: boolean;
+  mono?: boolean;
   align?: "left" | "right";
   menuWidth?: number;
   testId?: string;
+  ariaDescribedBy?: string;
+  ariaLabelledBy?: string;
 }) {
   const menu = useMenu();
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -54,6 +67,7 @@ export function SettingsSelect<T extends string = string>({
     key: opt.value || "__empty__",
     label: opt.label,
     lang: opt.lang,
+    mono: opt.mono ?? mono,
     systemFont: opt.systemFont,
     hint: opt.hint,
     radio: true,
@@ -67,14 +81,18 @@ export function SettingsSelect<T extends string = string>({
   return (
     <>
       <button
+        id={id}
         ref={triggerRef}
         type="button"
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={ariaLabel}
+        aria-label={ariaLabelledBy ? undefined : ariaLabel}
+        aria-labelledby={ariaLabelledBy}
+        aria-describedby={ariaDescribedBy}
         data-testid={testId}
         data-settings-select=""
         data-value={value}
+        title={title}
         disabled={isDisabled}
         onClick={(e) => {
           if (isDisabled) return;
@@ -89,14 +107,14 @@ export function SettingsSelect<T extends string = string>({
         }}
         className={cx(
           settingsSelectTriggerClass,
-          settingsSelectWidthClass,
-          open && "bg-hover shadow-[0_0_0_1px_var(--line-strong)]",
+          fullWidth ? "w-full" : !className?.includes("w-") && settingsSelectWidthClass,
+          open && "bg-hover ring-1 ring-line-strong",
           className,
         )}
       >
         <span
           lang={selected?.lang}
-          className={cx("min-w-0 flex-1 truncate", selected?.systemFont && "font-system")}
+          className={cx("min-w-0 flex-1 truncate", (selected?.mono ?? mono) && "font-mono", selected?.systemFont && "font-system")}
         >
           {selected?.label ?? ""}
         </span>

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -15,11 +16,11 @@ func TestChildCompletionDelivery(t *testing.T) {
 	h, relay, privateKey := relayHub(t)
 	disablePushGradingForTest(t, h.push)
 	h.cfg.Notify.DoneDelaySeconds = 1
-	if err := h.push.setPrefs("phone", NotifyPrefs{Input: true, Done: DoneAlways}); err != nil {
+	if err := setPrefs(h.push, "phone", push.NotifyPrefs{Input: true, Done: push.DoneAlways}); err != nil {
 		t.Fatal(err)
 	}
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	h.machines, h.byID["box"] = append(h.machines, m), m
+	h.reg().AddRosterMachine("box", m)
 	connectAssistant(t, h)
 	app := &client{device: "phone", out: make(chan []byte, 1024)}
 	h.onClientMessage(context.Background(), app, []byte(`{"type":"client_hello","features":["ws_notify"]}`))

@@ -144,7 +144,7 @@ func (a *app) onLiveDeltaTombstoneLocked(ev store.LiveDeltaEvent) {
 		if err != nil {
 			a.logf("enkeep-memory: stage ledger rejection: %v", err)
 		}
-		a.invalidateLocalMemoryCaches()
+		a.servedChanged(true, "local")
 	} else {
 		a.syncLedgerRejection(ledgerRef, evIDs, textFP, by, day, ev.Reason, "")
 	}
@@ -221,7 +221,7 @@ func (a *app) onLiveDeltaRestoreLocked(ev store.LiveDeltaEvent) {
 	})
 	// Runs inside the primary drain transaction: drop local projections only. The outer caller notifies after
 	// state.json has been saved and published successfully.
-	a.invalidateLocalMemoryCaches()
+	a.servedChanged(true, "local")
 }
 
 // buildLiveDeltaTombstoneEvents resolves target lineages strictly lock-free (never acquiring c.runMu or c.St.Lock())
@@ -256,6 +256,7 @@ func (a *app) buildLiveDeltaTombstoneEvents(kind store.LiveDeltaKind, ids []stri
 			ledgerRef string
 			evIDs     []string
 			textFP    string
+			nearScope string
 			found     bool
 		)
 		addEv := func(s string) {
@@ -272,6 +273,7 @@ func (a *app) buildLiveDeltaTombstoneEvents(kind store.LiveDeltaKind, ids []stri
 				}
 				ledgerRef = strings.TrimSpace(e.LedgerRef)
 				textFP = strings.TrimSpace(e.Text)
+				nearScope = store.EntryObjectScope(e)
 			}
 		}
 		if ls != nil {
@@ -367,6 +369,7 @@ func (a *app) buildLiveDeltaTombstoneEvents(kind store.LiveDeltaKind, ids []stri
 			LedgerRef:       ledgerRef,
 			EvidenceIDs:     entry.NormalizeLineageIDs(evIDs),
 			TextFingerprint: textFP,
+			NearScope:       nearScope,
 			MarkedBy:        markedBy,
 			Reason:          strings.TrimSpace(reason),
 		})
@@ -575,7 +578,6 @@ func (a *app) drainLiveDeltaPrimaryLocked(ctx context.Context) error {
 		return err
 	}
 	a.invalidateMemoryCaches("delta")
-	a.warmMemoryPoolAsync()
 	if a.hub != nil {
 		_ = a.hub.Invalidate("enkeep-memory")
 		_ = a.hub.Invalidate("enkeep-memory-today")

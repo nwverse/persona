@@ -180,6 +180,7 @@ func TestBackgroundState(t *testing.T) {
 // a running subagent or workflow, or a turn that goes on, is work.
 func TestBackgroundWaiting(t *testing.T) {
 	shell := []proto.BackgroundTask{{ID: "b1", Kind: "shell"}}
+	timer := []proto.BackgroundTask{{ID: "timer", Kind: proto.BackgroundTaskKindMonitor, Description: "Timer: 30m"}}
 	for _, c := range []struct {
 		name  string
 		state string // the agent's own state, before the background
@@ -187,6 +188,8 @@ func TestBackgroundWaiting(t *testing.T) {
 		want  bool
 	}{
 		{"its background commands only wait", proto.StateIdle, proto.Session{Background: shell, BackgroundWaiting: true}, true},
+		{"the node confirms a scheduled wait", proto.StateUnread, proto.Session{Background: timer, BackgroundWaiting: true}, true},
+		{"an unclassified monitor is working", proto.StateUnread, proto.Session{Background: timer}, false},
 		{"they work", proto.StateIdle, proto.Session{Background: shell}, false},
 		{"its turn goes on", proto.StateWorking, proto.Session{Background: shell, BackgroundWaiting: true}, false},
 		{"a subagent runs too", proto.StateUnread, proto.Session{Background: shell, BackgroundWaiting: true,

@@ -1,6 +1,7 @@
 package supervisequeue
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"slices"
@@ -27,6 +28,63 @@ func CriteriaWords(list []string) string {
 		return "not set (judge by what the task is for; set it with task_scope)"
 	}
 	return strconv.Quote(strings.Join(list, "; "))
+}
+
+// ReportID keeps the original queue slot stable for a prepared leader request.
+// When both machine and session identify a single source agent, the slot is scoped
+// to that agent so concurrent same-kind reports on one task stay isolated.
+// A successor group retains its own slot across checkpoint, retry and compaction.
+func ReportID(todo, report, key, association, generation, machine, session string, normalize func(string) string) string {
+	id := todo + "|report:" + report
+	switch {
+	case strings.HasPrefix(key, "promise:"), strings.HasPrefix(key, "wait-until-dialog@"):
+		id = todo + "|" + key
+	case strings.HasPrefix(key, ReadonlyStopKey):
+		id += "@readonly-stop"
+	case association != "":
+		if normalize != nil {
+			association = normalize(association)
+		}
+		id += "@delivery-association:" + association
+	case strings.HasPrefix(key, "missing-delivery-pr:"):
+		id += "@missing-delivery-pr"
+	}
+	id = ScopeAgentSlot(id, machine, session)
+	return reportSlot(id, generation)
+}
+
+func reportSlot(base, generation string) string {
+	if generation == "" {
+		return base
+	}
+	return base + "@after:" + generation
+}
+
+// ReportGeneration walks past immutable members of earlier batches. A retry
+// keeps its own slot, and the first unbound successor can absorb new detail.
+func ReportGeneration(todo, base, key string, lookup func(string) (string, bool)) string {
+	var generation string
+	for {
+		id := reportSlot(base, generation)
+		previous, bound := lookup(id)
+		if !bound || previous == key {
+			return generation
+		}
+		_, generation = EventFingerprint(todo, id, previous)
+	}
+}
+
+// BoundReport also covers the gap between committing a member receipt and
+// removing its pending row. An unreadable history cannot authorize a merge.
+func BoundReport[F any](store reportStore, name string, open OpenReceipts, todo, id, key string, observed time.Time, read func(F) (string, string, time.Time)) bool {
+	var history map[string]F
+	if store != nil {
+		if _, err := store.Setting(context.Background(), name, &history); err != nil {
+			return true
+		}
+	}
+	_, _, since := read(history[AssignmentSlot(todo)])
+	return open.HoldsMember(todo, id, key, since) || MemberDelivered(history, todo, id, key, observed, since, read)
 }
 
 func JoinReportDetail(previous, next string) string {

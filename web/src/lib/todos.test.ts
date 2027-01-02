@@ -6,7 +6,8 @@ import { currentLanguage, initI18n, t } from "../i18n";
 import { repoGatePRLook } from "../features/tasks/repo-gate";
 import { hasRequestPieces } from "./request-pieces";
 import type { Interaction, Machine, Session } from "./types";
-import { failedToStart, heldDelivery, isCancelled, isClosedForHistory, isSupersededFailedStart, isAutoDone, TODO_STATUS_INFO, TODO_STATUS_RANK, todoRank, todoStatusLabel, waitsForOwner, buildTodoAgentGroups, dockAgents, findTodoForSpace, interruptedAgent, interruption, isSpacesSupported, makeSessionLookup, mostUrgentAgent, responsibleOf, runningSubagents, sortTodos, shownStatus, strikesThrough, taskNow, todoDueBy, todoStatus, todoSupervisorLabel, type Todo, type TodoAgent, type TodoSpace } from "./todos";
+import { failedToStart, heldDelivery, isCancelled, isClosedForHistory, isSupersededFailedStart, isAutoDone, TODO_STATUS_INFO, TODO_STATUS_RANK, todoRank, todoStatusLabel, waitsForOwner, buildTodoAgentGroups, dockAgents, findTodoForSpace, interruptedAgent, interruption, isSpacesSupported, makeSessionLookup, mostUrgentAgent, responsibleOf, runningSubagents, sortTodos, shownStatus, strikesThrough, taskNow, todoAgentState, todoDueBy, todoStatus, todoSupervisorLabel, type Todo, type TodoAgent, type TodoSpace } from "./todos";
+import { startFailure } from "./feed";
 import { isRemovable, isOverdue } from "./todo-lines";
 import { stoppedReason } from "./todos-ask";
 import { cancellationReason, formatAgentSource, formatTodoContext, resolveLinkCurrentTodoId, supersededSummary } from "./todo-details";
@@ -297,6 +298,49 @@ describe("Agent 没开起来的任务 (#1077 / #1142)", () => {
       ...initial,
       view: { phase: "ready", section: "just_finished", reason: "finished_unseen", rank: 0 },
     })).toBe(false);
+  });
+
+  it("never classifies completed, accepted, or cancelled tasks as failed starts", () => {
+    const accepted: Todo = {
+      ...failed,
+      done_by: "review",
+      done_reason: "accepted",
+      failed_start_superseded: false,
+      phase: "done",
+      view: { phase: "done", section: "done", reason: "completed", rank: 0 },
+    };
+    const cancelled: Todo = {
+      ...failed,
+      cancelled_at: "2026-11-04T11:00:00Z",
+      failed_start_superseded: false,
+      phase: "cancelled",
+    };
+    expect(failedToStart(accepted)).toBe(false);
+    expect(todoStatus(accepted)).toBe("done");
+    expect(isClosedForHistory(accepted)).toBe(true);
+    expect(failedToStart(cancelled)).toBe(false);
+    expect(todoStatus(cancelled)).toBe("done");
+    expect(isClosedForHistory(cancelled)).toBe(true);
+
+    const closedWithoutStartError: Todo = {
+      id: "t-closed-plan",
+      title: "Deploy release",
+      plan_id: "plan-1",
+      created_at: "2026-11-04T09:00:00Z",
+      updated_at: "2026-11-04T11:00:00Z",
+      done_at: "2026-11-04T11:00:00Z",
+      done_by: "review",
+      agents: [],
+    };
+    expect(startFailure(closedWithoutStartError, {
+      "plan-1": {
+        id: "plan-1",
+        conversation: "main",
+        state: "started",
+        created_at: "2026-11-04T09:00:00Z",
+        tasks: [{ title: "Deploy release", prompt: "deploy", machine: "mac-1", cwd: "/code/app", todo_id: "t-closed-plan", error: "Codex Hooks need review" }],
+      },
+    })).toBeUndefined();
   });
 
   it("排在在做的前面，不跟已完成一起沉底（#4896）", () => {
@@ -1478,5 +1522,91 @@ describe("superseded failed-start helpers and TodoLineKeySuperseded formatting (
     } finally {
       await initI18n(prev);
     }
+  });
+});
+
+describe("delegated questions on task cards", () => {
+  const at = "2026-11-02T10:00:00Z";
+  const session = mockSession("box", "run", "needs_you");
+  const agent = { machine_id: "box", session_id: "run", linked_at: at };
+  const todo: Todo = { id: "task", title: "Check notes", created_at: at, updated_at: at, agents: [agent] };
+  const question: Interaction = { id: "q", machine_id: "box", session_id: "run", kind: "question", delegating: true };
+  const lookup = makeSessionLookup([session], [question]);
+
+  it("uses pending ownership before the session catches up in either direction", () => {
+    expect(todoAgentState(agent, session, lookup)).toBe("working");
+    expect(todoStatus(todo, lookup)).toBe("working");
+    expect(todoSupervisorLabel(todo, "working", lookup)).toBe(t("chat-delegate.looking"));
+    const busy = mockSession("box", "run", "working");
+    const passed = makeSessionLookup([busy], [{ ...question, delegating: false }]);
+    expect(todoAgentState(agent, busy, passed)).toBe("needs_you");
+    expect(todoStatus(todo, passed)).toBe("needs_you");
+    expect(todoSupervisorLabel(todo, "working", passed)).toBeUndefined();
+  });
+
+  it("uses generic working for different handlers on the same run", () => {
+    const mixed = makeSessionLookup([session], [question, { ...question, id: "tool", kind: "permission" }]);
+    expect(todoStatus(todo, mixed)).toBe("working");
+    expect(todoSupervisorLabel(todo, "working", mixed)).toBeUndefined();
+  });
+
+  it("distinguishes a projected agent question from a separate owner decision", () => {
+    const view = { phase: "needs_you", section: "needs_you", reason: "agent_asks", rank: 0 } as const;
+    expect(todoStatus({ ...todo, view }, lookup)).toBe("working");
+    expect(todoSupervisorLabel({ ...todo, view }, "working", lookup)).toBe(t("chat-delegate.looking"));
+    expect(todoStatus({ ...todo, view: { ...view, reason: "owner_decides" } }, lookup)).toBe("needs_you");
+    expect(todoStatus({ ...todo, phase: "needs_you", needs: { kind: "decision" } }, lookup)).toBe("needs_you");
+  });
+
+  it("restores the handler or explicit wait after a dismissed verification", () => {
+    const dismissed: Todo = {
+      ...todo, supervision: { supervisor: "main", state: "user_check" },
+      decision_review: { review_at: at, dismissal_id: "dismissed" },
+      view: { phase: "needs_you", section: "needs_you", reason: "verify", rank: 0 },
+    };
+    expect(todoStatus(dismissed, lookup)).toBe("working");
+    expect(todoSupervisorLabel(dismissed, "working", lookup)).toBe(t("chat-delegate.looking"));
+    const held = makeSessionLookup([session], [{ ...question, kind: "permission" }]);
+    expect(todoSupervisorLabel(dismissed, "working", held)).toBe(t("lib-todos.supervisor_processing"));
+    expect(todoStatus({ ...dismissed, wait: { kind: "date", waiting_on: "2026-12-24" } }, held)).toBe("waiting");
+    expect(todoStatus({ ...dismissed, delivery: { state: "pr", unblock: "user" } }, held)).toBe("needs_you");
+  });
+
+  it("ignores mirrors and counts a folded question at its parent", () => {
+    const child = { ...question, session_id: "child", folded_under: "run" };
+    const folded = makeSessionLookup([session], [child, { ...question, id: "copy", mirror_of: child.id, delegating: false }]);
+    expect(folded.pendingCards?.("box", "run")).toEqual([child]);
+    expect(todoStatus(todo, folded)).toBe("working");
+    expect(todoSupervisorLabel(todo, "working", folded)).toBe(t("chat-delegate.looking"));
+  });
+
+  it("keeps another run's user request in front even when its session still says working", () => {
+    const other = { ...agent, session_id: "other" };
+    const both = { ...todo, agents: [agent, other] };
+    const mixed = makeSessionLookup([session, mockSession("box", "other", "working")],
+      [question, { ...question, id: "ask", session_id: "other", delegating: false }]);
+    expect(todoStatus(both, mixed)).toBe("needs_you");
+    expect(mostUrgentAgent(both, mixed)?.session?.session_id).toBe("other");
+    expect(todoSupervisorLabel(both, "working", mixed)).toBeUndefined();
+  });
+
+  it("keeps missing data, releases and retries distinct", () => {
+    expect(todoStatus(todo, makeSessionLookup([session]))).toBe("needs_you");
+    expect(todoStatus(todo, makeSessionLookup([session], []))).toBe("needs_you");
+    const released = { ...todo, agents: [{ ...agent, released_at: at }] };
+    expect(todoStatus(released, lookup)).toBe("not_started");
+    expect(todoSupervisorLabel(released, "working", lookup)).toBeUndefined();
+    expect(todoStatus({ ...todo, start_error: "Launch failed", failed_start_superseded: false }, lookup)).toBe("failed");
+  });
+
+  it.each<[string, Partial<Todo>]>([
+    ["decision", { ask: { outcome: "decide", verdict: "needs_user", asked_at: at } }],
+    ["delivery", { delivery: { state: "pr", unblock: "user" } }],
+    ["verification", { supervision: { state: "user_check", supervisor: "main", reviews: [] } }],
+    ["review", { supervision: { state: "needs_user", supervisor: "main", reviews: [] } }],
+  ])("keeps a task's %s ahead of the delegated question", (_, patch) => {
+    const pending = { ...todo, ...patch };
+    expect(todoStatus(pending, lookup)).toBe("needs_you");
+    expect(todoSupervisorLabel(pending, "working", lookup)).toBeUndefined();
   });
 });

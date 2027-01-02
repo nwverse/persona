@@ -201,9 +201,6 @@ func (s *meshStore) NodeSessions(_ context.Context, machine string) (map[string]
 	return out, nil
 }
 
-func (s *meshStore) MailAccounts(context.Context) ([]db.MailAccountRow, error)      { return nil, nil }
-func (s *meshStore) ReplaceMailAccounts(context.Context, []db.MailAccountRow) error { return nil }
-
 func (s *meshStore) MarkSeen(_ context.Context, machine, session string, at time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -603,8 +600,8 @@ func (s *meshStore) ListTodoDecisions(context.Context, string, bool) ([]db.TodoD
 func (s *meshStore) InsertTodoDecision(context.Context, db.TodoDecisionRow) (bool, error) {
 	return false, db.ErrTodoNotFound
 }
-func (s *meshStore) SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, error) {
-	return nil, db.ErrDecisionNotFound
+func (s *meshStore) SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, time.Time, error) {
+	return nil, time.Time{}, db.ErrDecisionNotFound
 }
 
 // Queue tests use Postgres; this unrelated fixture has no durable phone delivery store.

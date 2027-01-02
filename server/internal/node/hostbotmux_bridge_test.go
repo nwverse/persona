@@ -13,7 +13,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ultracode"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/engineport"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -339,7 +343,7 @@ func TestBotmuxOwnerConfigureSyncsHost(t *testing.T) {
 	later := &bmxStubHost{}
 	n.eng.mu.Lock()
 	n.hosts.Set(later)
-	n.syncBotmuxOwner()
+	n.eng.botmux.SyncOwner(n.hosts)
 	n.eng.mu.Unlock()
 	if got := later.ownerValue(); got != bmxOwner {
 		t.Fatalf("a new host got owner %q, want %q", got, bmxOwner)
@@ -410,11 +414,11 @@ func TestHostRemovalDuringAListBuild(t *testing.T) {
 			for range 50 {
 				held = map[string]bool{sidA: true}
 				n.hosts.Set(stub)
-				n.eng.botmux = nil
+				n.eng.botmux = scan.BotmuxChoice{}
 				seedLiveAgents(n, map[string]host.Agent{sidA: bmxAgent(sidA, "claude", proto.StatusIdle)})
 				setAgentsListMarker(n, sidA, true)
 				started, done := make(chan struct{}), make(chan struct{})
-				go func() { close(started); n.sessionList(t.Context(), false); close(done) }()
+				go func() { close(started); n.listing().List(t.Context(), false); close(done) }()
 				<-started
 				remove(n)
 				<-done
@@ -469,39 +473,20 @@ func TestBotmuxDeliveryRefusalSeams(t *testing.T) {
 	base := fmt.Errorf("%w: botmux refused", host.ErrNotDelivered)
 
 	swapBotmuxSeams(t, &bmxService{refusalKind: func(error) (string, bool) { return engineport.BotmuxCodeOwnerMismatch, true }}, true)
-	r := deliveryRefusal(base)
+	r := termflow.Botmux(botmuxRejection).Refusal(base)
 	var re *rpc.Error
-	if !errors.As(r, &re) || re.Code != notDelivered {
+	if !errors.As(r, &re) || re.Code != termflow.NotDelivered {
 		t.Fatalf("refusal = %v", r)
 	}
 	var data map[string]any
 	_ = json.Unmarshal(re.Data, &data)
-	if data["reason"] != botmuxOwnerMismatchReason {
+	if data["reason"] != termflow.BotmuxOwnerMismatchReason {
 		t.Fatalf("reason data = %v", data)
 	}
 
 	swapBotmuxSeams(t, &bmxService{daemonDown: func(error) (string, string, bool) { return "cli_test_app", "daemon offline", true }}, true)
-	if r := deliveryRefusal(base); r == nil {
+	if r := termflow.Botmux(botmuxRejection).Refusal(base); r == nil {
 		t.Fatal("daemon-down error must become a refusal")
-	}
-}
-
-// decorateBotmuxTurns is the node bridge to the shared transcript decorator; the wiring keeps its output.
-func TestBotmuxBridgeDecorateAndChanged(t *testing.T) {
-	items := []proto.Item{{Seq: 1, Kind: proto.KindText, Botmux: &proto.Botmux{Text: "old"}}}
-	turns := []transcript.BotmuxTurn{{Seq: 1, Replies: []transcript.BotmuxTurnReply{{Text: "new"}}}}
-	out := decorateBotmuxTurns(items, turns, "tid")
-	if len(out) != 1 {
-		t.Fatalf("decorate returned %d items", len(out))
-	}
-
-	before := []proto.Item{{Seq: 1, Botmux: &proto.Botmux{Text: "a"}}}
-	after := []proto.Item{{Seq: 1, Botmux: &proto.Botmux{Text: "b"}}}
-	if changed := botmuxChangedItems(before, after); len(changed) != 1 {
-		t.Fatalf("changed = %d, want 1", len(changed))
-	}
-	if changed := botmuxChangedItems(before, before); changed != nil {
-		t.Fatalf("unchanged must be nil, got %v", changed)
 	}
 }
 
@@ -539,26 +524,50 @@ func TestBotmuxNonBotmuxSessionNotDecorated(t *testing.T) {
 func TestBotmuxSendRoutesThroughPort(t *testing.T) {
 	for _, c := range []struct {
 		status string
-		opts   sendOpts
+		opts   inputwire.SendOptions
 		asks   bool // a question of the session waits: botmux queues the message behind it, no dialog takes it
-	}{{proto.StatusIdle, sendOpts{}, false}, {proto.StatusIdle, sendOpts{Steer: true}, false}, {proto.StatusWorking, sendOpts{Steer: true}, false},
-		{proto.StatusWorking, sendOpts{}, true}} {
+	}{{proto.StatusIdle, inputwire.SendOptions{}, false}, {proto.StatusIdle, inputwire.SendOptions{Steer: true}, false}, {proto.StatusWorking, inputwire.SendOptions{Steer: true}, false},
+		{proto.StatusWorking, inputwire.SendOptions{}, true}} {
 		n, stub, _, home := bmxBridgeNode(t)
 		stub.agents = []host.Agent{bmxAgent(sidA, "claude", c.status)}
 		writeTranscript(t, home, bmxCwd, sidA, time.Now().Add(-time.Minute), `{"type":"user","message":{"role":"user","content":"hi"}}`)
 		listSessions(t, n)
 		if c.asks {
-			n.activeAskTable().Enter(t.Context(), proto.Interaction{SessionID: sidA})
+			n.flow.Asks().Enter(t.Context(), proto.Interaction{SessionID: sidA})
 		}
-		if err := n.send(context.Background(), sidA, "继续", nil, c.opts); err != nil {
+		if err := n.sender().Send(context.Background(), sidA, "继续", nil, c.opts); err != nil {
 			t.Fatalf("%s steer=%v: %v", c.status, c.opts.Steer, err)
 		}
 		if got := stub.promptTexts(); !slices.Equal(got, []string{"继续"}) {
 			t.Fatalf("%s steer=%v: prompts %v", c.status, c.opts.Steer, got)
 		}
 		// A send that must read the box still cannot: refused, its read's class said (#36072).
-		if _, data := refusalOf(t, n.checkPaneFor(t.Context(), "botmux:"+sidA, "claude", sendOpts{readBox: true})); data["read_error"] != "unsupported" {
+		if _, data := refusalOf(t, n.terminalInput().Check(t.Context(), "botmux:"+sidA, n.cli("claude"), inputwire.SendOptions{ReadBox: true})); data["read_error"] != "unsupported" {
 			t.Errorf("botmux read refusal %v, want read_error unsupported", data)
 		}
+	}
+}
+
+// botmux takes messages only: the ultracode switch is refused at once, and a message still goes in.
+func TestBotmuxRefusesUltracode(t *testing.T) {
+	n, stub, _, home := bmxBridgeNode(t)
+	stub.mu.Lock()
+	stub.agents = []host.Agent{bmxAgent(sidA, "claude", proto.StatusIdle)}
+	stub.mu.Unlock()
+	writeTranscript(t, home, bmxCwd, sidA, time.Now().Add(-time.Minute), `{"type":"user","message":{"role":"user","content":"hi"}}`)
+	if s := byID(listSessions(t, n))[sidA]; s.PaneID == "" {
+		t.Fatalf("row: %+v", s)
+	}
+	if _, err := request(t, n, "session.ultracode", map[string]any{"session_id": sidA, "ultracode": true}); refusalCode(err) != ultracode.UnsupportedCode {
+		t.Fatalf("refusal: %v", err)
+	}
+	if got := stub.promptTexts(); len(got) != 0 {
+		t.Fatalf("sent to botmux before a send: %v", got)
+	}
+	if err := n.sender().Send(context.Background(), sidA, "继续", nil, inputwire.SendOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := stub.promptTexts(); len(got) != 1 || got[0] != "继续" {
+		t.Fatalf("sent: %v", got)
 	}
 }

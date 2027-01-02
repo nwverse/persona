@@ -194,7 +194,10 @@ func (s *oncallStore) dueIntake(now time.Time) ([]string, error) {
 }
 
 func (b *feishuBot) retryPendingIntake(ctx context.Context) {
-	keys, err := b.store.dueIntake(time.Now())
+	if ctx.Err() != nil {
+		return
+	}
+	keys, err := b.store.dueIntake(b.now())
 	if err != nil {
 		log.Printf("[feishu-oncall] intake recovery unavailable (%T)", err)
 		return
@@ -203,27 +206,42 @@ func (b *feishuBot) retryPendingIntake(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if _, busy := b.store.intakeLocks.Load(key); busy {
+		unlock := b.store.lockIntake(ctx, key, false)
+		if unlock == nil {
 			continue
 		}
 		done, rec, err := b.store.intakeStatus(key)
-		if err != nil || done || rec.ChatID == "" || b.isChatBlocked(rec.ChatID) {
+		if err != nil {
+			var syntaxErr *json.SyntaxError
+			var typeErr *json.UnmarshalTypeError
+			if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
+				_ = b.store.finishIntake(key, "", false)
+			}
+			unlock()
 			continue
 		}
 		switch {
+		case done:
+			err = b.store.finishIntake(key, rec.RunID, false)
+			unlock()
 		case rec.Confirmed:
 			err = b.store.finishIntake(key, rec.RunID, true)
+			unlock()
+		case rec.ChatID == "" || b.isChatBlocked(rec.ChatID):
+			err = b.store.finishIntake(key, "", false)
+			unlock()
 		case rec.RunID != "":
-			unlock := b.store.lockIntake(ctx, key, false)
-			if unlock == nil {
-				continue
-			}
 			_, _, err = b.resumeIntakeJob(ctx, key, rec)
 			unlock()
 		case strings.HasPrefix(key, "bot_added:"):
+			unlock()
 			err = b.handleBotAddedEvent(ctx, rec.Raw, rec.AddedMinute)
 		case strings.HasPrefix(key, "event:msg:"):
+			unlock()
 			err = b.HandleMessageEvent(ctx, rec.Raw)
+		default:
+			err = b.store.finishIntake(key, "", false)
+			unlock()
 		}
 		if err != nil {
 			log.Printf("[feishu-oncall] intake retry deferred (%T)", err)
@@ -299,6 +317,11 @@ func (s *oncallStore) createIntakeRun(p startRunParams) (*oncallCase, *oncallRun
 	if err != nil {
 		return nil, nil, nil, rec, err
 	}
+	if p.machine != "" {
+		if _, err = tx.Exec("INSERT INTO run_routes(run_id,machine,event_key,waiting) VALUES(?,?,?,?)", run.ID, p.machine, p.DispatchKey, p.waitForMachine); err != nil {
+			return nil, nil, nil, rec, err
+		}
+	}
 	status := "pending"
 	if p.SkipPersonaEvent {
 		status = "dispatched"
@@ -350,6 +373,11 @@ func (b *feishuBot) resumeIntakeJob(ctx context.Context, key string, rec intakeR
 		return nil, nil, errors.New("intake case scope mismatch")
 	}
 	if !rec.Confirmed && job.Status == "pending" && job.PersonaSessionID == "" && job.PersonaTodoID == "" {
+		if route, e := b.store.route(job.RunID); e != nil {
+			return nil, nil, e
+		} else if route.machine != "" && (c.Status == "closed" || !b.canReadHistory(c.ChatID, c.ChatName)) {
+			return nil, nil, errors.New("paused by case or group policy")
+		}
 		if err = b.deliverIntakeJob(ctx, key, rec, *job); err != nil {
 			return nil, nil, err
 		}
@@ -360,6 +388,10 @@ func (b *feishuBot) resumeIntakeJob(ctx context.Context, key string, rec intakeR
 }
 
 func (b *feishuBot) deliverIntakeJob(ctx context.Context, key string, rec intakeRecord, job oncallPersonaJob) error {
+	ready, err := b.readyForDispatch(ctx, job)
+	if err != nil || !ready {
+		return err
+	}
 	job.PersonaTodoID, job.PersonaSessionID = rec.TodoID, rec.SessionID
 	job.TriggerText = appendAttachmentsSection(job.TriggerText, b.filterValidAttachmentPaths(rec.Paths))
 	var prefs string

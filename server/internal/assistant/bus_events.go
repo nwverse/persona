@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -80,7 +81,7 @@ func (q *eventQueue) len() int {
 // Too many of those are counted with the rest (eventsMost) and made up for by a new connection (eventsLost).
 func eventKey(event string) string {
 	switch event {
-	case assistantwire.EventResync, assistantwire.EventMutes, assistantwire.EventPins, assistantwire.EventDeletedSessions:
+	case assistantwire.EventResync, assistantwire.EventMutes, assistantwire.EventPins, assistantwire.EventDeletedSessions, assistantwire.EventPhoneToolsChanged, assistantwire.EventDevicesChanged:
 		return event
 	}
 	return ""
@@ -115,6 +116,13 @@ func (b *BusHub) queueEventFrom(conn uint64, event string, params json.RawMessag
 		params = json.RawMessage(`"` + key + `"`) // the key: the text is taken when it comes up (takeDelta)
 	}
 	ev := busEvent{name: event, params: params, conn: conn}
+	if event == assistantwire.EventTurnEnded {
+		obs := endObservation{at: time.Now()}
+		if s := b.service(); s != nil {
+			obs = s.snapshotEnd(obs.at)
+		}
+		ev.end = &obs
+	}
 	if b.pending.Load() >= eventsRoom {
 		ev.key = eventKey(event)
 	}

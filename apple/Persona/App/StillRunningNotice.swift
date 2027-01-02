@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// The toast after the owner marks a task done or passes it in the app while its Agent still runs something (#25811;
 /// the hub's `still_running`, #25875): "Done: “…”. Agent “…” is still …", with View (the Agent's background work, in its

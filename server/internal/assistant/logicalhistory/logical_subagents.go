@@ -118,7 +118,7 @@ func (s *Component) subagentPhysical(ctx context.Context, b subagentBinding, met
 		p = map[string]any{}
 	}
 	p["session_id"] = b.session + subagentSep + agent
-	return s.w.PhysicalCall(ctx, PhysicalReadOnly, 0, nil, b.machine, method, p)
+	return s.devices.PhysicalCall(ctx, PhysicalReadOnly, 0, nil, b.machine, method, p)
 }
 
 // bindSubagent records b for key and returns the binding it superseded, which the caller releases on its node.
@@ -144,7 +144,7 @@ func (s *Component) unbindSubagent(m *map[[2]string]subagentBinding, key [2]stri
 // subagentRoot is the conversation a public subagent id names on machine: nil for an ordinary session's subagent, a
 // private_segment refusal for an id that names a physical segment.
 func (s *Component) subagentRoot(ctx context.Context, st LogicalConversationStore, machine, parent string) (*db.LogicalConversation, error) {
-	c, err := s.host.LogicalConversation(ctx, st, machine, parent)
+	c, err := s.physicalLogicalConversation(ctx, st, machine, parent)
 	if err != nil || c == nil {
 		return nil, err
 	}
@@ -172,7 +172,7 @@ func (s *Component) logicalCall(ctx context.Context, machine, method string, raw
 			}
 		}
 	}
-	return s.w.LogicalCall(ctx, machine, method, raw)
+	return s.devices.LogicalCall(ctx, machine, method, raw)
 }
 
 // SubagentCall answers a node call that names a logical conversation's subagent from the segment that has it; false
@@ -288,14 +288,14 @@ func (d *logicalDevices) followSubagent(ctx context.Context, st LogicalConversat
 func (s *Component) subagentEvent(st LogicalConversationStore, machine, event string, raw json.RawMessage, parent, agent string, p map[string]json.RawMessage) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	c, err := s.host.LogicalConversation(ctx, st, machine, parent)
+	c, err := s.physicalLogicalConversation(ctx, st, machine, parent)
 	if err != nil {
 		return false
 	}
 	if c == nil {
-		return s.w.NodeEvent(machine, event, raw)
+		return s.devices.NodeEvent(machine, event, raw)
 	}
-	from := func(m, session string) bool { return session == parent && s.w.PhysicalSameMachine(m, machine) }
+	from := func(m, session string) bool { return session == parent && s.devices.PhysicalSameMachine(m, machine) }
 	segs := HistorySegments(c, false)
 	at := slices.IndexFunc(segs, func(seg logwire.Segment) bool { return from(seg.MachineID, seg.SessionID) })
 	if c.Deleted || at < 0 {
@@ -319,8 +319,10 @@ func (s *Component) subagentEvent(st LogicalConversationStore, machine, event st
 	if err != nil {
 		return false
 	}
-	if s.w.NodeEvent(c.MachineID, event, projected) {
-		s.host.Hub().Tell(devicewire.EventNode, devicewire.NodeEvent{MachineID: c.MachineID, Event: event, Params: projected})
+	if s.devices.NodeEvent(c.MachineID, event, projected) {
+		if h := s.hub(); h != nil {
+			h.Tell(devicewire.EventNode, devicewire.NodeEvent{MachineID: c.MachineID, Event: event, Params: projected})
+		}
 	}
 	return false
 }

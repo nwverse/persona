@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // Thread (#2128, docs/assistant/inbox.md「Relationships: parents and children」), as on the web (#2352): under an opened item's summary, what it grew out of (its

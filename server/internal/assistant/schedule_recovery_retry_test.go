@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -155,8 +156,8 @@ func TestScheduledProviderFailureRetriesAtAdvertisedRecoveryTime(t *testing.T) {
 					t.Fatalf("persisted delayed waits = %+v, err=%v; want 1", doc.Waits, err)
 				}
 				w := doc.Waits[0]
-				minAt := wantRecovery.Add(limitContinueAfter)
-				maxAt := wantRecovery.Add(limitContinueAfter + limitContinueSpread)
+				minAt := wantRecovery.Add(limitwait.LimitContinueAfter)
+				maxAt := wantRecovery.Add(limitwait.LimitContinueAfter + limitwait.LimitContinueSpread)
 				if w.At.Before(minAt) || w.At.After(maxAt) {
 					t.Fatalf("delayed wait deadline = %v, want in [%v, %v]", w.At, minAt, maxAt)
 				}
@@ -178,7 +179,7 @@ func TestScheduledProviderFailureRetriesAtAdvertisedRecoveryTime(t *testing.T) {
 				}
 
 				// Advance past recovery + safety margin + spread: exactly one retry dispatches.
-				<-time.After(limitContinueAfter + limitContinueSpread + time.Second)
+				<-time.After(limitwait.LimitContinueAfter + limitwait.LimitContinueSpread + time.Second)
 				synctest.Wait()
 				select {
 				case <-done:
@@ -224,7 +225,7 @@ func testScheduledProviderRecoveryRetrySurvivesRestart(t *testing.T, st Store) {
 	t.Helper()
 	n := newFakeHub().withMachine()
 	first := newServiceOn(t, n, st)
-	first.runRetry = time.Hour
+	first.schedule().SchedState().RunRetry = time.Hour
 	first.schedule().SetTurnPoll(50 * time.Millisecond)
 
 	recovery := time.Now().UTC().Add(45 * time.Minute).Truncate(time.Minute)
@@ -317,7 +318,7 @@ func testScheduledProviderRecoveryRetrySurvivesRestart(t *testing.T, st Store) {
 	runCtx, stop := context.WithCancel(context.Background())
 	t.Cleanup(stop)
 	second := newServiceOn(t, n, st)
-	second.runRetry = time.Hour
+	second.schedule().SchedState().RunRetry = time.Hour
 	second.schedule().SetTurnPoll(20 * time.Millisecond)
 	go second.Run(runCtx)
 
@@ -354,7 +355,7 @@ func testScheduledProviderRecoveryRetrySurvivesRestart(t *testing.T, st Store) {
 
 	// Manager #3 starting from the same store must never dispatch again.
 	third := newServiceOn(t, n, st)
-	third.runRetry = time.Hour
+	third.schedule().SchedState().RunRetry = time.Hour
 	third.schedule().RestoreDelayedWaits(context.Background())
 	if got := n.sent(); got != 1 {
 		t.Fatalf("third manager dispatched again: sends=%d, want 1", got)
@@ -369,6 +370,7 @@ func TestScheduledProviderRecoveryPendingTransientWakeNeverReplays(t *testing.T)
 		st := withDelayedWaitCAS(&memStore{})
 		f := newFakeHub().withMachine()
 		s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)})
+		s.work.switches = &TriageSwitches{TransientRetry: new(true)}
 		s.schedule().SetTurnPoll(time.Second)
 		now := time.Now().UTC()
 		errText := "API Error: 503 Service Unavailable (Retry-After: 1800)"

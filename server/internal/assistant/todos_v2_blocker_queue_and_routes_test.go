@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -198,7 +200,7 @@ func TestTodosV2BlockerQueueDefersStartAndAutoStartsOnPRMerge(t *testing.T) {
 
 	// Once the external PR merges, ReconcileTodoBlockers resolves the blocker and triggers sweepAdmissionQueue
 	// which automatically launches the deferred agent.
-	summary, err := s.reconcileTodoBlockersForPR(ctx, TodoPRStatus{URL: prURL, State: "merged", CheckedAt: time.Now()})
+	summary, err := s.reconcileTodoBlockersForPR(ctx, stages.TodoPRStatus{URL: prURL, State: "merged", CheckedAt: time.Now()})
 	if err != nil {
 		t.Fatalf("ReconcileTodoBlockers: %v", err)
 	}
@@ -320,10 +322,8 @@ func TestTodosV2BlockersHTTPRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
 	doneAt := time.Now().UTC()
-	s.todos.todos[doneTodo.ID].DoneAt = &doneAt
-	s.todos.mu.Unlock()
+	bookEditFull(s, doneTodo.ID, func(t *todobook.Todo) { t.DoneAt = &doneAt })
 
 	// Read-only clients receive 403 for writes.
 	if w := doBlockerHTTP(s, http.MethodPost, "/api/v1/todos/"+openTodo.ID+"/blockers", "answer", `{"kind":"external_pr","target_ref":"https://github.com/example/repo/pull/1"}`); w.Code != http.StatusForbidden {

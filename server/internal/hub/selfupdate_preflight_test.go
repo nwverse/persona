@@ -407,7 +407,7 @@ func TestCandidateBlockIsDistinctFromMissingUpdateSource(t *testing.T) {
 			t.Fatalf("%s: missing candidate block reason: %+v", lang, v)
 		}
 	}
-	u.SetPreflightLocked(nil, preflightResult{})
+	u.SetPreflightLocked(nil, updateprogram.PreflightResult{})
 	u.Release = nil
 	h.cfg.Update.URL = ""
 	h.build = update.Make(h.version, update.Release, "202611021500", "")

@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -324,5 +326,258 @@ func TestPrecheckDecisionBulletFollowedDirectlyByTable(t *testing.T) {
 	rep := PrecheckProposalDoc(doc, nil, nil, now)
 	if rep.MissingRationaleCount() != 2 {
 		t.Fatalf("MissingRationaleCount = %d, want 2 (bullet + TBD row); findings=%+v", rep.MissingRationaleCount(), rep.Findings())
+	}
+}
+
+func TestPrecheckInlineCodeSpanBacktickParityDoesNotHideLiveProse(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	t.Run("double_backtick_span_containing_triple_backticks", func(t *testing.T) {
+		doc := "## Background\nEscape `` ``` `` in markdown, then resolve 73829104 and KRONOS before ``done``.\n## Details\nBody.\n"
+		rep := PrecheckProposalDoc(doc, []string{}, nil, now)
+		if !slices.Equal(rep.FlaggedBareIDs(), []string{"73829104"}) {
+			t.Fatalf("FlaggedBareIDs = %v, want [73829104]", rep.FlaggedBareIDs())
+		}
+		if !slices.Equal(rep.UndefinedCodenames(), []string{"KRONOS"}) {
+			t.Fatalf("UndefinedCodenames = %v, want [KRONOS]", rep.UndefinedCodenames())
+		}
+	})
+
+	t.Run("unmatched_single_backtick_before_double_backtick_spans", func(t *testing.T) {
+		doc := "## Background\nKeep a literal ` in prose, use ``code1`` here, resolve 73829104 and KRONOS before ``code2`` finishes.\n## Details\nBody.\n"
+		rep := PrecheckProposalDoc(doc, []string{}, nil, now)
+		if !slices.Equal(rep.FlaggedBareIDs(), []string{"73829104"}) {
+			t.Fatalf("FlaggedBareIDs = %v, want [73829104]", rep.FlaggedBareIDs())
+		}
+		if !slices.Equal(rep.UndefinedCodenames(), []string{"KRONOS"}) {
+			t.Fatalf("UndefinedCodenames = %v, want [KRONOS]", rep.UndefinedCodenames())
+		}
+	})
+
+	t.Run("inline_code_still_masks_ids_inside_exact_matching_span", func(t *testing.T) {
+		doc := "## Background\nIgnore `` 99887766 ` 88776655 `` and flag 73829104.\n## Details\nBody.\n"
+		rep := PrecheckProposalDoc(doc, nil, nil, now)
+		if !slices.Equal(rep.FlaggedBareIDs(), []string{"73829104"}) {
+			t.Fatalf("FlaggedBareIDs = %v, want [73829104]", rep.FlaggedBareIDs())
+		}
+	})
+}
+
+func TestPrecheckPathologicalInputsStayLinearTime(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name        string
+		doc         string
+		forbidID    string
+		expectTrail bool
+	}{
+		{"unclosed_markdown_links", "## Background\n" + strings.Repeat("[a](", 24000) + " 73829104\n", "", true},
+		{"repeated_parenthesized_ids", "## Background\n" + strings.Repeat("abc (1234567) ", 6500) + " 73829104\n", "1234567", true},
+		{"many_bare_ids_single_line", "## Background\n" + strings.Repeat("1234567 ", 12000) + "\n", "", false},
+		{"giant_parenthesized_digit_group", "## Background\n(" + strings.Repeat("1234567 ", 11000) + ")\n", "", false},
+		{"paren_long_leading_whitespace_repeated_ids", "## Background\n(" + strings.Repeat(" ", 120000) + "Billing " + strings.Repeat("1234567 ", 16000) + ") 73829104\n", "1234567", true},
+		{"paren_long_outside_whitespace_repeated_ids", "## Background\nBilling" + strings.Repeat(" ", 120000) + "(" + strings.Repeat("1234567 ", 16000) + ") 73829104\n", "1234567", true},
+		{"repeated_unmatched_backtick_runs", "## Background\n" + strings.Repeat("`a``b```c", 10000) + " 73829104\n", "", true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			rep := PrecheckProposalDoc(tc.doc, nil, nil, now)
+			elapsed := time.Since(start)
+			if elapsed > time.Second {
+				t.Fatalf("pathological input %q took %v (quadratic blowup), want linear (<1s)", tc.name, elapsed)
+			}
+			if tc.expectTrail && !slices.Contains(rep.FlaggedBareIDs(), "73829104") {
+				t.Fatalf("pathological input %q missed trailing bare ID 73829104: %v", tc.name, rep.FlaggedBareIDs())
+			}
+			if tc.forbidID != "" && slices.Contains(rep.FlaggedBareIDs(), tc.forbidID) {
+				t.Fatalf("pathological input %q falsely flagged labeled ID %s: %v", tc.name, tc.forbidID, rep.FlaggedBareIDs())
+			}
+		})
+	}
+}
+
+func referenceStripInlineCodeLine(line string) string {
+	var b strings.Builder
+	n := len(line)
+	for i := 0; i < n; {
+		if line[i] != '`' {
+			b.WriteByte(line[i])
+			i++
+			continue
+		}
+		j := i
+		for j < n && line[j] == '`' {
+			j++
+		}
+		runLen := j - i
+		closeStart := -1
+		for k := j; k < n; {
+			if line[k] != '`' {
+				k++
+				continue
+			}
+			m := k
+			for m < n && line[m] == '`' {
+				m++
+			}
+			if m-k == runLen {
+				closeStart = k
+				break
+			}
+			k = m
+		}
+		if closeStart >= 0 {
+			b.WriteByte(' ')
+			i = closeStart + runLen
+			continue
+		}
+		b.WriteString(line[i:j])
+		i = j
+	}
+	return b.String()
+}
+
+// TestPrecheckInlineCodeSpanSeededParity cross-checks the linear backtick-run
+// stripper against an independent CommonMark reference implementation across 16
+// deterministic seeds with anti-vacuity coverage counters.
+func TestPrecheckInlineCodeSpanSeededParity(t *testing.T) {
+	seeds := []uint64{
+		101, 202, 303, 404, 505, 606, 707, 808,
+		909, 1010, 1111, 1212, 1313, 1414, 1515, 1616,
+	}
+	tokens := []string{"`", "``", "```", "````", "abc", " 73829104 ", " KRONOS ", "x"}
+
+	var (
+		matchedCount      int
+		unmatchedCount    int
+		mixedLengthsCount int
+	)
+
+	for _, seed := range seeds {
+		rng := rand.New(rand.NewPCG(seed, seed^0x517cc1b727220a95))
+		for iter := 0; iter < 60; iter++ {
+			parts := 3 + rng.IntN(14)
+			var sb strings.Builder
+			sawLen := map[int]int{}
+			for p := 0; p < parts; p++ {
+				tok := tokens[rng.IntN(len(tokens))]
+				sb.WriteString(tok)
+				if tok[0] == '`' {
+					sawLen[len(tok)]++
+				}
+			}
+			line := sb.String()
+			got := stripInlineCodeSpans(line)
+			want := referenceStripInlineCodeLine(line)
+			if got != want {
+				t.Fatalf("seed=%d iter=%d stripInlineCodeSpans(%q) = %q, want %q", seed, iter, line, got, want)
+			}
+			if len(sawLen) >= 2 {
+				mixedLengthsCount++
+			}
+			if got != line {
+				matchedCount++
+			} else if strings.ContainsRune(line, '`') {
+				unmatchedCount++
+			}
+		}
+	}
+
+	for _, c := range []struct {
+		name  string
+		count int
+	}{
+		{"matchedCount", matchedCount},
+		{"unmatchedCount", unmatchedCount},
+		{"mixedLengthsCount", mixedLengthsCount},
+	} {
+		if c.count == 0 {
+			t.Fatalf("anti-vacuity failure: %s never executed", c.name)
+		}
+	}
+}
+
+// TestPrecheckBusinessLabelUsesTailWindowAdjacentToID covers parenthesized
+// snippets longer than 512 bytes whose business label sits right before the ID.
+func TestPrecheckBusinessLabelUsesTailWindowAdjacentToID(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	t.Run("ascii padding before billing label", func(t *testing.T) {
+		doc := "## Background\n(id:" + strings.Repeat(" ", 600) + "Billing 73829104)\n"
+		rep := PrecheckProposalDoc(doc, nil, nil, now)
+		if slices.Contains(rep.FlaggedBareIDs(), "73829104") {
+			t.Fatalf("labeled ID after long id: tag must not be flagged: %v", rep.FlaggedBareIDs())
+		}
+	})
+
+	t.Run("multibyte padding keeps rune boundary", func(t *testing.T) {
+		doc := "## Background\n(id:" + strings.Repeat("é", 300) + " Billing 73829104)\n"
+		rep := PrecheckProposalDoc(doc, nil, nil, now)
+		if slices.Contains(rep.FlaggedBareIDs(), "73829104") {
+			t.Fatalf("labeled ID after multibyte padding must not be flagged: %v", rep.FlaggedBareIDs())
+		}
+	})
+
+	t.Run("han label after long numeric padding", func(t *testing.T) {
+		doc := "## Background\n(id: " + strings.Repeat("1234567 ", 80) + "结算工单 73829104)\n"
+		rep := PrecheckProposalDoc(doc, nil, nil, now)
+		if slices.Contains(rep.FlaggedBareIDs(), "73829104") {
+			t.Fatalf("labeled ID after numeric padding must not be flagged: %v", rep.FlaggedBareIDs())
+		}
+	})
+
+	t.Run("no label still flags bare ID", func(t *testing.T) {
+		doc := "## Background\n(id:" + strings.Repeat(" ", 600) + "73829104)\n"
+		rep := PrecheckProposalDoc(doc, nil, nil, now)
+		if !slices.Contains(rep.FlaggedBareIDs(), "73829104") {
+			t.Fatalf("unlabeled ID must still be flagged: %v", rep.FlaggedBareIDs())
+		}
+	})
+
+	t.Run("label before a later ID in the same paren", func(t *testing.T) {
+		doc := "## Background\n(id:" + strings.Repeat(" ", 600) + "1234567 Billing 7654321)\n"
+		rep := PrecheckProposalDoc(doc, nil, nil, now)
+		if slices.Contains(rep.FlaggedBareIDs(), "7654321") {
+			t.Fatalf("ID preceded by Billing label must not be flagged: %v", rep.FlaggedBareIDs())
+		}
+		if !slices.Contains(rep.FlaggedBareIDs(), "1234567") {
+			t.Fatalf("first unlabeled ID must still be flagged: %v", rep.FlaggedBareIDs())
+		}
+	})
+
+	t.Run("after-id parenthesized label still suppressed", func(t *testing.T) {
+		doc := "## Background\n73829104 (Billing)\n"
+		rep := PrecheckProposalDoc(doc, nil, nil, now)
+		if slices.Contains(rep.FlaggedBareIDs(), "73829104") {
+			t.Fatalf("ID followed by parenthesized label must not be flagged: %v", rep.FlaggedBareIDs())
+		}
+	})
+}
+
+// TestPrecheckGenericTagBoundaryNotSplitByTailWindow covers a tail window
+// whose left edge lands inside a long generic tag such as "number " or
+// "code "; the partial word must not look like a business label and suppress
+// the bare ID.
+func TestPrecheckGenericTagBoundaryNotSplitByTailWindow(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		pad  string
+	}{
+		{"number_split_at_byte_15", strings.Repeat("number ", 75) + "  "},
+		{"code_split_at_ode", strings.Repeat("code ", 104) + "   "},
+		{"code_split_at_ode_alt", strings.Repeat("code ", 104) + "        "},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := "## Background\n(" + tc.pad + "73829104)\n"
+			rep := PrecheckProposalDoc(doc, nil, nil, now)
+			if !slices.Contains(rep.FlaggedBareIDs(), "73829104") {
+				t.Fatalf("bare ID after generic tag padding must be flagged: %v", rep.FlaggedBareIDs())
+			}
+		})
 	}
 }

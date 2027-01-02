@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -29,19 +30,6 @@ func TestTuiMode(t *testing.T) {
 	for screen, want := range cases {
 		if got := TuiMode(screen); got != want {
 			t.Errorf("TuiMode(%q) = %q, want %q", screen, got, want)
-		}
-	}
-}
-
-func TestTuiPromptEmpty(t *testing.T) {
-	for screen, want := range map[string]bool{
-		"────\n❯ \n────\n  ? for shortcuts":                                         true,
-		"────\n❯ Try \"create a util logging.py that...\"\n────\n  ? for shortcuts": true,
-		"────\n❯ half-typed draft\n────\n  ? for shortcuts":                         false,
-		"no prompt here": false,
-	} {
-		if got := TuiPromptEmpty(screen); got != want {
-			t.Errorf("TuiPromptEmpty(%q) = %v", screen, got)
 		}
 	}
 }
@@ -107,19 +95,19 @@ func TestEffortPickerAndOutcome(t *testing.T) {
 	}
 	// A launcher's CLAUDE_CODE_EFFORT_LEVEL wins over the session's: told, not claimed as done.
 	env := "❯ /effort\n  ⎿  CLAUDE_CODE_EFFORT_LEVEL=max overrides\n     this session — clear it and xhigh takes\n     over"
-	if err := EffortOutcome(env, "xhigh"); err == nil || !strings.Contains(err.Error(), "CLAUDE_CODE_EFFORT_LEVEL=max") {
+	if err := claude.EffortOutcome(env, "xhigh"); err == nil || !strings.Contains(err.Error(), "CLAUDE_CODE_EFFORT_LEVEL=max") {
 		t.Fatalf("env override: %v", err)
 	}
-	if err := EffortOutcome("  ⎿  Set effort level to high (this session)", "high"); err != nil {
+	if err := claude.EffortOutcome("  ⎿  Set effort level to high (this session)", "high"); err != nil {
 		t.Fatalf("set: %v", err)
 	}
-	if err := EffortOutcome("  ⎿  Set effort level to medium (this session only): Balanced", "auto"); err != nil {
+	if err := claude.EffortOutcome("  ⎿  Set effort level to medium (this session only): Balanced", "auto"); err != nil {
 		t.Fatalf("auto takes whichever level is the default: %v", err)
 	}
-	if err := EffortOutcome("❯ /effort\n  ⎿  Cancelled\n", "auto"); err == nil {
+	if err := claude.EffortOutcome("❯ /effort\n  ⎿  Cancelled\n", "auto"); err == nil {
 		t.Fatal("cancelled should not count as auto confirmed")
 	}
-	if err := EffortOutcome("❯ \n", "low"); err == nil {
+	if err := claude.EffortOutcome("❯ \n", "low"); err == nil {
 		t.Fatal("nothing said: should not count as changed")
 	}
 }
@@ -170,12 +158,12 @@ func TestEffortOutcome330(t *testing.T) {
 		{"  ◈ max · /effort\n────\n❯ ", "max"},
 		{"  ◐ medium · /effort\n────\n❯ ", "auto"},
 	} {
-		if err := EffortOutcome(tt.screen, tt.effort); err != nil {
+		if err := claude.EffortOutcome(tt.screen, tt.effort); err != nil {
 			t.Errorf("EffortOutcome(%q, %q) = %v", tt.screen, tt.effort, err)
 		}
 	}
 	for _, screen := range []string{"  ◐ medium · /effort\n────\n❯ ", "  ◉ xhigh · working"} {
-		if err := EffortOutcome(screen, "xhigh"); err == nil {
+		if err := claude.EffortOutcome(screen, "xhigh"); err == nil {
 			t.Errorf("EffortOutcome(%q, xhigh) accepted an unconfirmed change", screen)
 		}
 	}
@@ -279,7 +267,7 @@ func TestTerminalEffortUsesPickerLevelsAndLatestEvidence(t *testing.T) {
 		t.Fatalf("three-level slider = %v", levels)
 	}
 	for _, text := range []string{"◈ max · /effort\n◐ medium · /effort", "Set effort level to max\nSet effort level to low", "Set effort level to max\nCLAUDE_CODE_EFFORT_LEVEL=low overrides", "CLAUDE_CODE_EFFORT_LEVEL="} {
-		if err := EffortOutcome(text, "max"); err == nil {
+		if err := claude.EffortOutcome(text, "max"); err == nil {
 			t.Errorf("accepted masked effort in %q", text)
 		}
 	}

@@ -61,6 +61,13 @@ func Scope(snap prompts.Snapshot, scope string) prompts.Snapshot {
 	if snap.Scoped {
 		snap.UnacceptedTotal = accepts
 	}
+	if snap.Scoped {
+		kept, n := firstOf(snap.Plans, 5, func(p prompts.SnapshotPlan) bool { return p.Conversation == scope })
+		if n != len(snap.Plans) {
+			snap.PlansTotal = n
+		}
+		snap.Plans = kept
+	}
 	snap.OpenTodos, _ = firstOf(snap.OpenTodos, OpenTodoLimit, func(t prompts.SnapshotOpenTodo) bool {
 		return mine(t.Owner) && !skipIndex[t.ID]
 	})
@@ -70,6 +77,16 @@ func Scope(snap prompts.Snapshot, scope string) prompts.Snapshot {
 // Background keeps the task roster for supervision but leaves the owner's unread chats and Start cards to main.
 func Background(snap prompts.Snapshot) prompts.Snapshot {
 	snap.Plans, snap.PlansTotal, snap.Chats, snap.NoOverview = nil, 0, nil, true
+	return snap
+}
+
+// KeepMissed keeps already scope-filtered missed runs for a foreground conversation and drops them from background
+// supervision. Main and briefing snapshots are unfiltered; FillSnapshotForConversation has already selected a
+// non-main conversation's own runs before the detail cap. The briefing reads misses independently (today.go).
+func KeepMissed(snap prompts.Snapshot, keep bool) prompts.Snapshot {
+	if !keep {
+		snap.Missed, snap.MissedTotal = nil, 0
+	}
 	return snap
 }
 
@@ -158,7 +175,10 @@ func Visitor(snap prompts.Snapshot, visitor bool) prompts.Snapshot {
 	}
 	snap.Chats, snap.Calendar, snap.NoPhone, snap.Apps, snap.PhoneOnline, snap.KB, snap.SourceSync = nil, nil, true, nil, false, "", nil
 	snap.Followups, snap.FollowupsTotal, snap.Routines, snap.RoutinesTotal, snap.Missed, snap.MissedTotal = nil, 0, nil, 0, nil, 0
-	snap.Plans, snap.PlansTotal, snap.FollowingEnabled, snap.Following, snap.FollowingTotal = nil, 0, false, nil, 0
+	if !snap.Scoped {
+		snap.Plans, snap.PlansTotal = nil, 0
+	}
+	snap.FollowingEnabled, snap.Following, snap.FollowingTotal = false, nil, 0
 	snap.Notified, snap.NotifiedTotal, snap.NotifiedUnavailable, snap.Asked, snap.MatterHealth = nil, 0, false, nil, nil
 	return snap
 }

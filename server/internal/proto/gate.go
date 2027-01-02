@@ -69,6 +69,10 @@ func (m CommandGateMode) Valid() bool {
 type ReadOnlyCLIRule struct {
 	Prefix        []string `json:"prefix"`
 	RequiredFlags []string `json:"required_flags,omitempty"`
+	// Only these global options may precede the fixed subcommand words.
+	AllowedLeadingFlags      []string `json:"allowed_leading_flags,omitempty"`
+	AllowedLeadingValueFlags []string `json:"allowed_leading_value_flags,omitempty"`
+	AllowedEnv               []string `json:"allowed_env,omitempty"`
 }
 
 // CommandGatePolicy holds opt-in, file-only operator overrides for the assistant's Bash command gate.
@@ -150,7 +154,7 @@ type AssistantMCPServer struct {
 // as the assistant's machine gates it (node/larkgate.go): the command on the assistant's PATH runs the skill's
 // script with Env; every Bash call of it is read, and its calls go by Rules (the first match; none matching is
 // confirmed on the phone). With Auth the credentials stay in the node: BaseEnv points at its proxy, which adds them
-// and holds every request to Rules (node/gateproxy.go, #1317).
+// and holds every request to Rules (node/larkgate/gate_proxy.go, #1317).
 type CommandGate struct {
 	Plugin  string `json:"plugin,omitempty"`
 	Command string `json:"command"` // the name on the assistant's PATH

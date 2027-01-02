@@ -4,10 +4,11 @@ import { resolve } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetConversationLookupCache, setLinkPrefetcher } from "../lib/link-more";
 import { LinkManager } from "../lib/manager-choice";
 import { closePanel, getPanel } from "../lib/panel";
+import { resetPathPresence } from "../lib/path-presence";
 import { applyCompleteSessions, getState, rememberSessionRow, rowHints, updateTodoCache } from "../lib/store";
 import type { Todo } from "../lib/todos";
 import type { Session } from "../lib/types";
@@ -53,6 +54,7 @@ describe("inline Markdown links", () => {
   beforeEach(() => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     api.mockClear();
+    resetPathPresence();
     host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
@@ -63,6 +65,7 @@ describe("inline Markdown links", () => {
     host.remove();
     closePanel();
     setLinkPrefetcher(() => {});
+    resetPathPresence();
     Object.assign(getState(), { assistant: null, sessions: {}, sessionSummaries: [], machines: [] });
     updateTodoCache(() => ({ todos: [] }));
     vi.unstubAllGlobals();
@@ -161,6 +164,31 @@ describe("inline Markdown links", () => {
     const [unscoped] = await draw(`[${id}](${taskURL})`);
     expect(unscoped.textContent).toBe("Other title");
     expect(api).not.toHaveBeenCalled();
+  });
+
+  it("renders bare issue and MR references as text, with only the explicit Markdown link as an anchor", async () => {
+    const links = await draw(
+      "See !880 and #123; keep `!880` and [`0.1.825`](https://example.com/release).",
+    );
+
+    expect(links).toHaveLength(1);
+    expect(links[0]?.getAttribute("href")).toBe("https://example.com/release");
+
+    const linkedCode = links[0]?.querySelector("code");
+    expect(linkedCode?.textContent).toBe("0.1.825");
+    expect(linkedCode?.hasAttribute("data-copy-code")).toBe(false);
+    expect(linkedCode?.hasAttribute("role")).toBe(false);
+
+    const copyCode = host.querySelector("code[data-copy-code]");
+    expect(copyCode?.textContent).toBe("!880");
+    expect(copyCode?.closest("a")).toBeNull();
+
+    const paragraph = host.querySelector("p")!;
+    const textWithoutCode = paragraph.cloneNode(true) as HTMLElement;
+    textWithoutCode.querySelectorAll("code").forEach((code) => code.remove());
+    expect(textWithoutCode.textContent).toContain("!880");
+    expect(textWithoutCode.textContent).toContain("#123");
+    expect(paragraph.querySelector("a[href*='880'], a[href*='123']")).toBeNull();
   });
 
   it("keeps document prefetch, modified clicks, and the reader's title and manager", async () => {
@@ -413,6 +441,11 @@ describe("inline Markdown links", () => {
   });
 
   describe("conversation:// and persona://conversation/ Markdown links", () => {
+    beforeAll(async () => {
+      // Preload the lazy exact-lookup chunk outside individual tests so cold parallel transforms
+      // do not outlast vi.waitFor's timeout during focus prefetch.
+      await import("../lib/conversation-lookup");
+    }, 60_000);
     afterEach(() => {
       history.replaceState(null, "", "/");
       closePanel();
@@ -536,14 +569,17 @@ describe("inline Markdown links", () => {
 
         await act(async () => {
           fromLookup.focus();
-          await Promise.resolve();
+          await vi.dynamicImportSettled();
         });
-        await vi.waitFor(() => {
+        await vi.waitFor(async () => {
+          await act(async () => {
+            await Promise.resolve();
+          });
           expect(fromLookup.getAttribute("href")).toBe(`/s/computer/${pagedSid}`);
           expect(fromLookup.getAttribute("role")).toBeNull();
           expect(fromLookup.getAttribute("tabindex")).toBeNull();
           expect(fromLookup.textContent).toBe("Paged Worker");
-        });
+        }, { timeout: 4000 });
 
         let opened = true;
         act(() => {
@@ -566,7 +602,7 @@ describe("inline Markdown links", () => {
         getState().conn = prevConn;
         getState().features = prevFeatures;
         getState().agentSummaries = prevAgentSummaries;
-        resetConversationLookupCache();
+        act(() => resetConversationLookupCache());
       }
     });
   });

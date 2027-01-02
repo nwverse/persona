@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/extensions/lark/syncread"
 	"github.com/nwverse/persona/server/extensions/lark/syncrun"
+	"github.com/nwverse/persona/server/internal/capabilitywire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
@@ -214,6 +215,39 @@ func TestLarkSyncIMPollPartialWithProgressKeeps15MinuteCadence(t *testing.T) {
 	}
 }
 
+// The scheduler looks about every five minutes. Chat runs that take four minutes start 15 minutes apart, not 20.
+func TestLarkSyncChatRunsStartEvery15Minutes(t *testing.T) {
+	w := newServiceWorld(t)
+	ctx := context.Background()
+
+	w.addSyncBot(t, "bsync", "cli_sync", larksyncwire.TierFull)
+	key, acc := w.adopt(t, "bsync", "ou_full", "acc-full", "ref-full", 24*time.Hour)
+	first := w.now()
+	if _, err := w.svc.change(ctx, func(st *syncState) error {
+		b := st.binding(key)
+		b.Tier, b.LastRunAt = larksyncwire.TierFull, first.Add(-time.Hour)
+		b.NextRunAt, b.NextIMRunAt = first.Add(24*time.Hour), first
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var started []time.Duration
+	w.script("bsync", acc, func(context.Context, syncread.Binding, func(context.Context) (string, error), map[string]string, syncread.Index) (syncread.Result, error) {
+		started = append(started, w.now().Sub(first).Round(time.Minute))
+		w.advance(4 * time.Minute)
+		return syncread.Result{Partial: true, Cursors: map[string]string{"im:oc_busy": fmt.Sprint(len(started))}}, nil
+	})
+	for look := time.Duration(0); look <= time.Hour; look += tickEvery {
+		w.advance(first.Add(look - look/1000).Sub(w.now())) // a moment less than 15 minutes after the run before
+		w.svc.tickOnce(ctx)
+	}
+	want := []time.Duration{0, 15 * time.Minute, 30 * time.Minute, 45 * time.Minute, time.Hour}
+	if !slices.Equal(started, want) {
+		t.Fatalf("chat runs started %v after the first look, want %v", started, want)
+	}
+}
+
 func TestLarkSyncBackfillSenderNamesIdempotentAndScoped(t *testing.T) {
 	w := newServiceWorld(t)
 	ctx := context.Background()
@@ -238,7 +272,7 @@ func TestLarkSyncBackfillSenderNamesIdempotentAndScoped(t *testing.T) {
 		return larksyncwire.OutboxRow{Kind: larksyncwire.OutboxChat, CanonicalKey: "chat:" + cb.Chat.ID, Payload: raw}
 	}
 	at := w.now().Add(-time.Hour)
-	if err := w.store.CommitLarkSyncRun(ctx, larksyncwire.FirstTenure(), keyA, nil, []larksyncwire.IndexRecord{
+	if err := w.store.CommitLarkSyncRun(ctx, capabilitywire.FirstTenure(), keyA, nil, []larksyncwire.IndexRecord{
 		{Key: larksyncwire.KeyMessage + "om_a1", Kind: "message", Sources: []larksyncwire.SourceRef{{Binding: keyA, Entry: larksyncwire.EntryChat}}},
 		{Key: larksyncwire.KeyMessage + "om_bot", Kind: "message", Sources: []larksyncwire.SourceRef{{Binding: keyA, Entry: larksyncwire.EntryChat}}},
 		{Key: larksyncwire.KeyMessage + "om_named", Kind: "message", Sources: []larksyncwire.SourceRef{{Binding: keyA, Entry: larksyncwire.EntryChat}}},
@@ -362,7 +396,7 @@ func TestLarkSyncSenderRepairRetriesAfterReauthorization(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := w.store.CommitLarkSyncRun(ctx, larksyncwire.FirstTenure(), key, map[string]string{"im:oc_example": "100"}, nil,
+			if err := w.store.CommitLarkSyncRun(ctx, capabilitywire.FirstTenure(), key, map[string]string{"im:oc_example": "100"}, nil,
 				[]larksyncwire.OutboxRow{{Kind: larksyncwire.OutboxChat, CanonicalKey: "chat:oc_example", Payload: raw}}); err != nil {
 				t.Fatal(err)
 			}
@@ -515,7 +549,8 @@ func TestLarkSyncBackfillDroppedLinksIdempotentAndScoped(t *testing.T) {
 	w.addSyncBot(t, "bsyncA", "cli_a", larksyncwire.TierFull)
 	w.addSyncBot(t, "bsyncB", "cli_b", larksyncwire.TierFull)
 	keyA, accA := w.adopt(t, "bsyncA", "ou_owner_a", "acc-a", "ref-a", 24*time.Hour)
-	keyB, _ := w.adopt(t, "bsyncB", "ou_owner_b", "acc-b", "ref-b", 24*time.Hour)
+	keyB, accB := w.adopt(t, "bsyncB", "ou_owner_b", "acc-b", "ref-b", 24*time.Hour)
+	t.Setenv("PERSONA_LARKSYNC_SITES", fmt.Sprintf(`{%q:["personal.example.test"]}`, keyA))
 	if _, err := w.svc.change(ctx, func(st *syncState) error {
 		st.binding(keyA).Tier = larksyncwire.TierFull
 		st.binding(keyA).BackfillVersion = syncrun.NamesVersion
@@ -540,11 +575,11 @@ func TestLarkSyncBackfillDroppedLinksIdempotentAndScoped(t *testing.T) {
 		return larksyncwire.OutboxRow{Kind: larksyncwire.OutboxDoc, CanonicalKey: it.CanonicalKey, Payload: raw}
 	}
 	at := w.now().Add(-2 * time.Hour)
-	if err := w.store.CommitLarkSyncRun(ctx, larksyncwire.FirstTenure(), keyA, map[string]string{
+	if err := w.store.CommitLarkSyncRun(ctx, capabilitywire.FirstTenure(), keyA, map[string]string{
 		larksyncwire.PendingLinksCursor: `["dox000000000006xxxxxxxxxxxx"]`,
 	}, []larksyncwire.IndexRecord{
-		{Key: larksyncwire.KeyMessage + "om_a1", Kind: "message", Sources: []larksyncwire.SourceRef{{Binding: keyA, Entry: larksyncwire.EntryChat}}},
-		{Key: larksyncwire.KeyMessage + "om_b1", Kind: "message", Sources: []larksyncwire.SourceRef{{Binding: keyB, Entry: larksyncwire.EntryChat}}},
+		{Key: larksyncwire.KeyMessage + "om_a1", Kind: "message", Sources: []larksyncwire.SourceRef{{Channel: larksyncwire.ConnectorID, Binding: keyA, Account: accA, Entry: larksyncwire.EntryChat}}},
+		{Key: larksyncwire.KeyMessage + "om_b1", Kind: "message", Sources: []larksyncwire.SourceRef{{Channel: larksyncwire.ConnectorID, Binding: keyB, Account: accB, Entry: larksyncwire.EntryChat}}},
 		{Key: larksyncwire.KeyDoc + "dox000000000018xxxxxxxxxxxx", Kind: "doc", Revision: 3, BodyHash: "body-hash-1"},
 		{Key: larksyncwire.KeyDoc + "dox000000000051xxxxxxxxxxxx", Kind: "doc", Revision: 0, BodyHash: ""},
 	}, []larksyncwire.OutboxRow{
@@ -553,16 +588,16 @@ func TestLarkSyncBackfillDroppedLinksIdempotentAndScoped(t *testing.T) {
 			Messages: []kbwire.SourceMessage{
 				{
 					ID: "om_a1", SenderID: "ou_peer", SenderName: "Peer", At: at,
-					Text: "https://my.feishu.cn/docx/dox000000000018xxxxxxxxxxxx " +
-						"https://my.feishu.cn/docx/dox000000000051xxxxxxxxxxxx " +
-						"https://my.feishu.cn/docx/dox000000000014xxxxxxxxxxxx " +
-						"https://my.feishu.cn/wiki/wik000000000006xxxxxxxxxxxx " +
-						"https://my.feishu.cn/wiki/wik000000000003xxxxxxxxxxxx " +
-						"https://my.feishu.cn/docx/dox000000000006xxxxxxxxxxxx",
+					Text: "https://personal.example.test/docx/dox000000000018xxxxxxxxxxxx " +
+						"https://personal.example.test/docx/dox000000000051xxxxxxxxxxxx " +
+						"https://personal.example.test/docx/dox000000000014xxxxxxxxxxxx " +
+						"https://personal.example.test/wiki/wik000000000006xxxxxxxxxxxx " +
+						"https://personal.example.test/wiki/wik000000000003xxxxxxxxxxxx " +
+						"https://personal.example.test/docx/dox000000000006xxxxxxxxxxxx",
 				},
 				{
 					ID: "om_b1", SenderID: "ou_other", SenderName: "Other", At: at.Add(time.Minute),
-					Text: "https://my.feishu.cn/docx/dox000000000045xxxxxxxxxxxx",
+					Text: "https://personal.example.test/docx/dox000000000045xxxxxxxxxxxx",
 				},
 			},
 		}),
@@ -585,11 +620,11 @@ func TestLarkSyncBackfillDroppedLinksIdempotentAndScoped(t *testing.T) {
 		var out []syncread.PendingLinkCandidate
 		for _, field := range strings.Fields(text) {
 			switch {
-			case strings.HasPrefix(field, "https://my.feishu.cn/docx/"):
-				tok := field[len("https://my.feishu.cn/docx/"):]
+			case strings.HasPrefix(field, "https://personal.example.test/docx/"):
+				tok := field[len("https://personal.example.test/docx/"):]
 				out = append(out, syncread.PendingLinkCandidate{Token: tok, ObjType: "docx", URL: field})
-			case strings.HasPrefix(field, "https://my.feishu.cn/wiki/"):
-				tok := field[len("https://my.feishu.cn/wiki/"):]
+			case strings.HasPrefix(field, "https://personal.example.test/wiki/"):
+				tok := field[len("https://personal.example.test/wiki/"):]
 				out = append(out, syncread.PendingLinkCandidate{Token: tok, ObjType: "wiki", URL: field})
 			}
 		}
@@ -657,7 +692,7 @@ func TestLarkSyncBackfillDroppedLinksIdempotentAndScoped(t *testing.T) {
 		t.Fatalf("run 2 re-ran remediation despite LinksBackfillVersion=%d", syncrun.LinksVersion)
 	}
 
-	if err := w.store.CommitLarkSyncRun(ctx, larksyncwire.FirstTenure(), keyA, nil, []larksyncwire.IndexRecord{
+	if err := w.store.CommitLarkSyncRun(ctx, capabilitywire.FirstTenure(), keyA, nil, []larksyncwire.IndexRecord{
 		{Key: larksyncwire.KeyDoc + "dox000000000014xxxxxxxxxxxx", Kind: "doc", Revision: 1, BodyHash: "now-has-body"},
 	}, nil); err != nil {
 		t.Fatal(err)
@@ -699,7 +734,7 @@ func TestLarkSyncBackfillV2ResolvesExternalSendersAndUnnamedDMsIdempotently(t *t
 		return larksyncwire.OutboxRow{Kind: larksyncwire.OutboxChat, CanonicalKey: "chat:" + cb.Chat.ID, Payload: raw}
 	}
 	at := w.now().Add(-time.Hour)
-	if err := w.store.CommitLarkSyncRun(ctx, larksyncwire.FirstTenure(), key, map[string]string{
+	if err := w.store.CommitLarkSyncRun(ctx, capabilitywire.FirstTenure(), key, map[string]string{
 		"im:p2p_chats":                 `{"oc_dm_human":"","oc_dm_owner_only":"","oc_dm_bot":""}`,
 		larksyncwire.SenderNamesCursor: `{"ou_left":{"n":"Former Member","t":1}}`,
 	}, []larksyncwire.IndexRecord{

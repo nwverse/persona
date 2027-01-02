@@ -5,7 +5,7 @@ import { act } from "react";
 import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { todoID } from "../lib/ids-wire";
 import type { TodoBoardProjection } from "../lib/todo-board-wire";
 import { seedAgentsDisplay } from "../lib/agents-display";
@@ -27,6 +27,7 @@ import type { Machine, Session } from "../lib/types";
 import { Icon, type IconName } from "../ui/icons";
 import { Sidebar } from "./shell/navigation/Sidebar";
 import { checkedGrouping, chooseGroupingFromMenu, listMenuButton, offeredGroupings } from "./sidebar-grouping.testkit";
+import { loadSidebarParts } from "../test/sidebar-parts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -113,8 +114,11 @@ const chooseFold = async (label: string) => {
   await act(async () => { row.click(); await Promise.resolve(); });
 };
 
+beforeAll(loadSidebarParts, 60_000);
+
 beforeEach(() => {
   localStorage.clear();
+  localStorage.setItem("sidebar.agents.always_show", "1");
   writeSidebarDerivedNav(false);
   sessionStorage.clear();
   reset();
@@ -170,7 +174,7 @@ describe("按待办 before the todos have loaded", () => {
     await vi.waitFor(async () => {
       await flush();
       expect(agentsBlock().querySelector('[data-tree-branch="todo:td1"]')).not.toBeNull();
-    });
+    }, { timeout: 4000 });
     expect(v2TreeLoaded).toHaveBeenCalledTimes(1);
   });
 

@@ -14,7 +14,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -38,7 +41,7 @@ func TestSessionStartSpeedRefusalsPrecedeStartup(t *testing.T) {
 		{name: "agy work agent", speed: "fast", launcher: agyAgent, want: "agent_speed_unsupported"},
 		{name: "external adapter", speed: "fast", launcher: external, want: "agent_speed_unsupported"},
 		{name: "Claude desktop app", speed: "fast", launcher: claudeDesktopLauncher, want: "agent_speed_unsupported"},
-		{name: "Codex desktop app", speed: "fast", launcher: codexAppLauncher, want: "agent_speed_unsupported"},
+		{name: "Codex desktop app", speed: "fast", launcher: codexdesktop.Launcher, want: "agent_speed_unsupported"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, home := testNode(t)
@@ -51,7 +54,7 @@ func TestSessionStartSpeedRefusalsPrecedeStartup(t *testing.T) {
 				params["resume_session_id"] = tc.resume
 			}
 			_, err := request(t, n, "session.start", params)
-			if code := rpcCode(err); code != tc.want {
+			if code := runtimeextras.RPCCode(err); code != tc.want {
 				t.Errorf("refusal = %q (%v), want %q", code, err, tc.want)
 			}
 			n.mu.Lock()
@@ -74,11 +77,11 @@ func TestSessionStartSpeedRefusesExternalAndPaseoRuntimes(t *testing.T) {
 			}
 			return map[string]any{"ok": true}, nil
 		}
-		name := n.runtimes.launchers()[0].Name
+		name := n.runtimes.Launchers()[0].Name
 		_, err := request(t, n, "session.start", map[string]any{
 			"cwd": t.TempDir(), "launcher": name, "prompt": "hello", "speed": "fast",
 		})
-		if code := rpcCode(err); code != "agent_speed_unsupported" {
+		if code := runtimeextras.RPCCode(err); code != "agent_speed_unsupported" {
 			t.Errorf("refusal = %q (%v), want agent_speed_unsupported", code, err)
 		}
 		if got := host.got("session.start"); len(got) != 0 {
@@ -99,7 +102,7 @@ func TestSessionStartSpeedRefusesExternalAndPaseoRuntimes(t *testing.T) {
 		_, err := request(t, n, "session.start", map[string]any{
 			"cwd": t.TempDir(), "launcher": "paseo-codex", "prompt": "hello", "speed": "fast",
 		})
-		if code := rpcCode(err); code != "agent_speed_unsupported" {
+		if code := runtimeextras.RPCCode(err); code != "agent_speed_unsupported" {
 			t.Errorf("refusal = %q (%v), want agent_speed_unsupported", code, err)
 		}
 		if got := host.got("session.start"); len(got) != 0 {
@@ -204,15 +207,9 @@ func startSpeedFunction(t *testing.T, name, invocation string) {
 		t.Skip("no login shell")
 	}
 	shellLaunchers(t, name)
-	launcherCache.Lock()
-	oldSettings, oldScripts := launcherCache.settings, launcherCache.scripts
-	launcherCache.settings, launcherCache.scripts = map[string]string{}, map[string]string{}
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.settings, launcherCache.scripts = oldSettings, oldScripts
-		launcherCache.Unlock()
-	})
+	useTestDiscovery(t)
+	tkSetDiscoverySettings(map[string]string{})
+	tkSetDiscoveryScripts(map[string]string{})
 	home := os.Getenv("HOME")
 	zdotdir := os.Getenv("ZDOTDIR")
 	if zdotdir == "" {
@@ -260,7 +257,7 @@ func TestClaudeFastSpeedAllowsFunctionWithoutSettings(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("ZDOTDIR", home)
 	startSpeedFunction(t, "speedplain", `claude "$@"`)
-	path, err := n.claudeFastModeSettings(context.Background(), "speedplain", "", home)
+	path, err := n.launcherConfig(context.Background()).ClaudeFastModeSettings(context.Background(), "speedplain", "", home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +290,7 @@ func TestClaudeFastSpeedFunctionWithoutZsh(t *testing.T) {
 		t.Setenv("HOME", home)
 		t.Setenv("ZDOTDIR", home)
 		startSpeedFunction(t, "speedplain", `claude "$@"`)
-		path, err := n.claudeFastModeSettings(context.Background(), "speedplain", "", home)
+		path, err := n.launcherConfig(context.Background()).ClaudeFastModeSettings(context.Background(), "speedplain", "", home)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -307,7 +304,7 @@ func TestClaudeFastSpeedFunctionWithoutZsh(t *testing.T) {
 		t.Setenv("HOME", home)
 		t.Setenv("ZDOTDIR", home)
 		startSpeedFunction(t, "speedwork", `claude --settings "$HOME/work-settings.json" "$@"`)
-		_, err := n.claudeFastModeSettings(context.Background(), "speedwork", "", home)
+		_, err := n.launcherConfig(context.Background()).ClaudeFastModeSettings(context.Background(), "speedwork", "", home)
 		if err == nil {
 			t.Fatal("expected refusal for hidden --settings")
 		}
@@ -324,7 +321,7 @@ func TestClaudeFastSpeedFunctionWithoutZsh(t *testing.T) {
 		t.Setenv("HOME", home)
 		t.Setenv("ZDOTDIR", home)
 		shellLaunchers(t, "speedmissing")
-		_, err := n.claudeFastModeSettings(context.Background(), "speedmissing", "", home)
+		_, err := n.launcherConfig(context.Background()).ClaudeFastModeSettings(context.Background(), "speedmissing", "", home)
 		if !errors.Is(err, usagequota.ErrProbeUnseen) {
 			t.Fatalf("error = %v, want usagequota.ErrProbeUnseen", err)
 		}
@@ -352,7 +349,7 @@ func TestSessionStartSpeedRefusesCursorACPBeforeDispatch(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := request(t, n, "session.start", tc.params)
-			if code := rpcCode(err); code != "agent_speed_unsupported" {
+			if code := runtimeextras.RPCCode(err); code != "agent_speed_unsupported" {
 				t.Errorf("refusal = %q (%v), want agent_speed_unsupported", code, err)
 			}
 		})
@@ -364,4 +361,22 @@ func TestSessionStartSpeedRefusesCursorACPBeforeDispatch(t *testing.T) {
 	if list, _ := res["sessions"].([]any); len(list) != 0 {
 		t.Errorf("refused cursor starts created %d sessions", len(list))
 	}
+}
+
+func setupCursorACPQueueTest(t *testing.T, uuid string) (*Node, string) {
+	t.Helper()
+	home := t.TempDir()
+	cursorHome := filepath.Join(home, ".cursor")
+	t.Setenv("PERSONA_CURSOR_HOME", cursorHome)
+	if err := os.MkdirAll(cursorHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	workDir := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	traceFile := filepath.Join(t.TempDir(), "trace.jsonl")
+	useFakeCursorACP(t, cursorHome, "normal", uuid, traceFile)
+	n, _, _, _ := setupCursorACPTestNode(t, home, nil)
+	return n, workDir
 }

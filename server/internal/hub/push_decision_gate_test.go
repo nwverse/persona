@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -73,114 +74,6 @@ func readAssistantNotifications(t *testing.T, svc *assistant.Service) []assistan
 	return resp.Notifications
 }
 
-// When push grading is off (default), only two classes of pushes ring the phone:
-//  1. Owner decision cards (categories 1-6, ask_user, needs_user, escalated cards);
-//  2. Owner-subscribed alerts/reminders (category 7, scheduled/watch tasks, verified one-time owner_quote).
-//
-// Routine progress/result notify_user pushes (including a self-declared P0 without a verified source) do not ring
-// APNs and land in assistant.notifications with held=true and an explicit held_reason.
-func TestDecisionGateOffAllowsThreeClassesAndSuppressesRoutineNotifyUser(t *testing.T) {
-	h, f := gradingHub(t)
-	mainGradingProfile(h)
-	if err := h.push.setPushGrading(context.Background(), false); err != nil {
-		t.Fatal(err)
-	}
-	attempts := gradingAttempts(h)
-
-	// 1. Class 1: Owner decision cards (NotifyDecide + NotifyInput ask_user) ring.
-	dec := assistantwire.Notification{
-		ID:        "ntf_decide",
-		Kind:      assistantwire.NotifyDecide,
-		DeviceID:  "mac",
-		SessionID: "main-conv",
-		Title:     "Approve release",
-		Body:      "Choose option A or B",
-		Todo: &assistantwire.NotifyTodo{
-			ID:        "todo_1",
-			AskedAt:   time.Now().UTC(),
-			Recommend: "Option A",
-		},
-	}
-	out, err := h.deliverPushFrom(assistantwire.AssistantID, dec)
-	if err != nil || heldOf(out) != "" {
-		t.Fatalf("NotifyDecide with grading off: out=%+v err=%v, want pushed", out, err)
-	}
-
-	ix := proto.Interaction{
-		ID:        "ix_ask_user",
-		MachineID: "mac",
-		SessionID: "main-conv",
-		Kind:      proto.IxQuestion,
-		ToolName:  "ask_user",
-		Summary:   "Which database region?",
-	}
-	h.takeFleetInteractions([]proto.Interaction{ix})
-	out, err = h.deliverPushFrom(assistantwire.AssistantID, assistantwire.Notification{
-		ID:          "ntf_ask_user",
-		Kind:        assistantwire.NotifyInput,
-		DeviceID:    "mac",
-		SessionID:   "main-conv",
-		Level:       assistantwire.LevelP1,
-		Interaction: &ix,
-	})
-	if err != nil || heldOf(out) != "" {
-		t.Fatalf("ask_user NotifyInput with grading off: out=%+v err=%v, want pushed", out, err)
-	}
-
-	// 2. Class 2: Owner-subscribed scheduled task result (NotifyDone) rings.
-	done := gradingNotifyUserPush("briefing-conv", "")
-	done.ID = "ntf_done"
-	done.Kind = assistantwire.NotifyDone
-	done.Asked = false
-	out, err = h.deliverPushFrom(assistantwire.AssistantID, done)
-	if err != nil || heldOf(out) != "" {
-		t.Fatalf("NotifyDone with grading off: out=%+v err=%v, want pushed", out, err)
-	}
-
-	// 3. A self-declared P0 notify_user without a verified source is held by the decision gate.
-	p0 := gradingNotifyUserPush("routine-conv", assistantwire.LevelP0)
-	p0.ID = "ntf_p0"
-	out, err = h.deliverPushFrom(assistantwire.AssistantID, p0)
-	if err != nil || heldOf(out) != assistantwire.PushHeldDecisionGate {
-		t.Fatalf("unverified P0 notify_user with grading off: out=%+v err=%v, want decision gate hold", out, err)
-	}
-
-	if *attempts != 3 {
-		t.Fatalf("allowed push attempts = %d, want 3", *attempts)
-	}
-	if calls := len(f.calls(t, 3)); calls != 3 {
-		t.Fatalf("APNs calls for allowed classes = %d, want 3", calls)
-	}
-
-	// 4. Uncategorized notify_user (progress/result report from main or non-main) must NOT ring when grading is off.
-	for _, sess := range []string{"main-conv", "routine-conv", "supervisor-conv"} {
-		n := gradingNotifyUserPush(sess, "")
-		n.ID = "ntf_progress_" + sess
-		n.Title = "progress update from " + sess
-		n.Body = "still working in " + sess
-		out, err = h.deliverPushFrom(assistantwire.AssistantID, n)
-		if err != nil {
-			t.Fatalf("deliverPushFrom(%s): %v", sess, err)
-		}
-		if heldOf(out) == "" {
-			t.Fatalf("uncategorized notify_user from %s rang phone with push grading off (held=%q, want non-empty reason)", sess, heldOf(out))
-		}
-		if out.devices != 0 {
-			t.Fatalf("uncategorized notify_user from %s reported devices=%d, want 0", sess, out.devices)
-		}
-	}
-	if *attempts != 3 {
-		t.Fatalf("uncategorized notify_user triggered phone push attempts: got %d, want 3", *attempts)
-	}
-	if calls := len(f.calls(t, 3)); calls != 3 {
-		t.Fatalf("APNs calls after suppressed notify_user = %d, want still 3", calls)
-	}
-	// Held pushes under push grading off do not pollute push-grading ln_intercepts.
-	if view := h.push.heldPushesView("", 0); len(view) != 0 {
-		t.Fatalf("ln_intercepts = %+v, want empty when push grading is off", view)
-	}
-}
-
 // End-to-end Assistant + Hub with push grading off:
 //   - ordinary notify_user progress update does NOT ring and lands in GET /api/v1/assistant/notifications with held=true and held_reason;
 //   - owner-created scheduled/watch task calling notify_user STILL rings;
@@ -193,18 +86,14 @@ func TestDecisionGateEndToEndAssistantAndHub(t *testing.T) {
 	h, f := gradingHub(t)
 	mainGradingProfile(h)
 	ctx := context.Background()
-	if err := h.push.setPushGrading(ctx, false); err != nil {
+	if err := h.push.SetGrading(ctx, false); err != nil {
 		t.Fatal(err)
 	}
 	attempts := gradingAttempts(h)
 
 	now := time.Now().UTC()
 	st := &settingsStore{vals: map[string][]byte{}}
-	if err := st.PutSetting(ctx, "assistant", assistant.Settings{
-		MachineID: "mac",
-		Main:      "main-conv",
-		Timezone:  "UTC",
-	}); err != nil {
+	if err := st.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "mac", Main: "main-conv", Zone: zoneNamed("UTC")}); err != nil {
 		t.Fatal(err)
 	}
 	// Seed one owner-created watch task ("new mail alert") and one supervised to-do patrol task.
@@ -380,7 +269,7 @@ func TestDecisionGateEndToEndAssistantAndHub(t *testing.T) {
 
 	// 7. Turn push grading ON: main-conversation unrequested notify_user is held (ln_p1_held, never looser than
 	// grading off), and non-main without push_level is held with ln_p1_held.
-	if err := h.push.setPushGrading(ctx, true); err != nil {
+	if err := h.push.SetGrading(ctx, true); err != nil {
 		t.Fatal(err)
 	}
 	res = callNotify("main-conv", map[string]any{"title": "Main grading on", "body": "Main notice with grading on."})
@@ -426,17 +315,13 @@ func TestMainConversationNotifyUserGateWhenPushGradingOn(t *testing.T) {
 	attempts := gradingAttempts(h)
 
 	ctx := context.Background()
-	if err := h.push.setPushGrading(ctx, true); err != nil {
+	if err := h.push.SetGrading(ctx, true); err != nil {
 		t.Fatal(err)
 	}
 
 	now := time.Now().UTC()
 	st := &settingsStore{vals: map[string][]byte{}}
-	if err := st.PutSetting(ctx, "assistant", assistant.Settings{
-		MachineID: "mac",
-		Main:      "main-conv",
-		Timezone:  "UTC",
-	}); err != nil {
+	if err := st.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "mac", Main: "main-conv", Zone: zoneNamed("UTC")}); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.PutSetting(ctx, "assistant.tasks", []schedule.Task{
@@ -496,8 +381,8 @@ func TestMainConversationNotifyUserGateWhenPushGradingOn(t *testing.T) {
 	if *attempts != 0 {
 		t.Fatalf("unrequested main-conv notify_user rang phone with grading on: attempts=%d, want 0", *attempts)
 	}
-	if len(h.push.heldPushesView("", 0)) != 1 {
-		t.Fatalf("unrequested main-conv notify_user not recorded in Held pushes: %+v", h.push.heldPushesView("", 0))
+	if len(heldPushes(t, h)) != 1 {
+		t.Fatalf("unrequested main-conv notify_user not recorded in Held pushes: %+v", heldPushes(t, h))
 	}
 
 	// 2. Forged owner_quote in main conversation: must NOT ring; records quote_unverified reason.
@@ -616,10 +501,12 @@ func TestMainConversationNotifyUserGateWhenPushGradingOn(t *testing.T) {
 
 	// 8. Explicit owner hub.push_grading override notify_user.main="P0" takes precedence over built-in P1 default.
 	override := parseGradingTestConfig(t, `{"version":1,"enabled":true,"notify_user":{"main":"P0"}}`, false)
-	if err := writePushGradingBase(ctx, h.push.store, override); err != nil {
+	if err := pushapp.WriteBase(ctx, gradingStoreOf(h), override); err != nil {
 		t.Fatal(err)
 	}
-	h.push.invalidatePushGradingCache()
+	if err := h.push.SetGrading(ctx, true); err != nil { // the pusher reads its settings again
+		t.Fatal(err)
+	}
 	res = callNotify("main-conv", map[string]any{"title": "Main override", "body": "Owner opted main chat into P0."})
 	if res.IsError {
 		t.Fatalf("override main notify_user errored: %+v", res)

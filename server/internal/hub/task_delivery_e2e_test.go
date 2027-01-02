@@ -60,7 +60,7 @@ func TestTaskDeliveryTrackingOverTheBus(t *testing.T) {
 	n.known["main-1"], n.known["side-2"], n.items = true, true, []proto.Item{{Role: "user", Kind: proto.KindText, Text: "Verify side delivery"}}
 	taskNode := connectTaskNode(t, h, "box")
 	taskNode.nextID = "agent-old-1"
-	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: "main-1", Timezone: "Asia/Shanghai"}); err != nil {
+	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: "main-1", Zone: zoneNamed("Asia/Shanghai")}); err != nil {
 		t.Fatal(err)
 	} else if err := store.PutSetting(ctx, "assistant.origins", map[string]any{"side-2": map[string]any{"machine_id": "server", "origin": "user", "by": "start", "at": now}}); err != nil {
 		t.Fatal(err)
@@ -114,21 +114,21 @@ func TestTaskDeliveryTrackingOverTheBus(t *testing.T) {
 		return mcp("side-2", "task_plan", map[string]any{"tasks": []map[string]any{task}})
 	}
 	agent := func(todo Todo, status, text string) {
-		var current assistant.TodoAgent
+		sessionID := ""
 		for _, a := range todo.Agents {
 			if a.ReleasedAt == nil {
-				current = a
+				sessionID = a.SessionID
 				break
 			}
 		}
-		if current.SessionID == "" {
+		if sessionID == "" {
 			t.Fatalf("no current agent on %+v", todo)
 		}
 		state := proto.StateUnread
 		if status == proto.StatusWorking {
 			state = proto.StateWorking
 		}
-		h.byID["box"].setSessions([]proto.Session{{SessionID: current.SessionID, Cwd: "/code/app", Agent: "claude", Status: status, State: state,
+		h.reg().MachineByID("box").setSessions([]proto.Session{{SessionID: sessionID, Cwd: "/code/app", Agent: "claude", Status: status, State: state,
 			LastText: text, UpdatedAt: time.Now()}})
 	}
 	drainApp := func() {
@@ -249,10 +249,10 @@ pushChecked:
 	// exactly one replacement Agent. It neither creates a successor nor renames the preserved brief's card.
 	taskNode.nextID = "agent-new-1"
 	plan("按新方案接手验证", first.ID)
-	activeAgents := func(todo Todo) (out []assistant.TodoAgent) {
+	activeAgents := func(todo Todo) (out []string) {
 		for _, a := range todo.Agents {
 			if a.ReleasedAt == nil {
-				out = append(out, a)
+				out = append(out, a.SessionID)
 			}
 		}
 		return out
@@ -261,7 +261,7 @@ pushChecked:
 	eventually(t, 10*time.Second, "the same-card continuation and its replacement agent", func() bool {
 		cur := todoNow(h, first.ID)
 		active := activeAgents(cur)
-		if cur.DoneAt == nil && len(active) == 1 && active[0].SessionID == "agent-new-1" {
+		if cur.DoneAt == nil && len(active) == 1 && active[0] == "agent-new-1" {
 			continued = cur
 			return true
 		}
@@ -284,7 +284,7 @@ pushChecked:
 		t.Fatalf("continuation created a successor: %d todos", got)
 	}
 	t.Logf("continuation: todo=%s same_card=true predecessor_released=true active_agents=1 successor_todos=0", continued.ID)
-	sessionID := activeAgents(continued)[0].SessionID
+	sessionID := activeAgents(continued)[0]
 
 	// Adopting the closed card's replacement Agent is the explicit card-replacement path. It creates one linked
 	// history: the old card points forward and the new card points back.
@@ -292,7 +292,7 @@ pushChecked:
 	eventually(t, 10*time.Second, "the second cancellation before card replacement", func() bool {
 		return todoNow(h, first.ID).DoneAt != nil
 	})
-	h.byID["box"].setSessions([]proto.Session{{SessionID: sessionID, Cwd: "/code/app", Agent: "claude", Title: "按新方案接手验证",
+	h.reg().MachineByID("box").setSessions([]proto.Session{{SessionID: sessionID, Cwd: "/code/app", Agent: "claude", Title: "按新方案接手验证",
 		Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now()}})
 	mcp("main-1", "agent_supervise", map[string]any{"machine": "box", "session_id": sessionID,
 		"done_when": []string{"实现并验证"}, "expect_minutes": 10})

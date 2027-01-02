@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/federation"
@@ -35,7 +36,7 @@ func historyMember(primary *Hub) *Hub {
 	id := primary.hubID()
 	member.peerComponent().SetGroupState(federation.Group{Center: id})
 	l := historyLink(member, id, "member", "current")
-	member.setupPeerHTTP(l)
+	member.peerComponent().SetupPeerHTTP(l)
 	l.Proxy.Transport = registrationTransport(func(r *http.Request) (*http.Response, error) {
 		w := httptest.NewRecorder()
 		primary.servePeerHTTP(w, r)
@@ -155,7 +156,7 @@ func TestPeerHistory(t *testing.T) {
 	})
 	t.Run("HUB-PEER-DOUBLE-COUNT", func(t *testing.T) { // #19625 4bf438d2
 		primary := historyHub("primary", newMeshStore())
-		primary.mesh.centerAPI.Store(primary.auth(http.NotFoundHandler()))
+		primary.mesh.centerAPI.Store(primary.requestAuth().Wrap(http.NotFoundHandler()))
 		member := historyMember(primary)
 		primary.cfg.Security.AuthFailures, member.cfg.Security.AuthFailures = 100, 100
 		rng := rand.New(rand.NewPCG(0x6e400fcfd2c5093d, 1))
@@ -186,7 +187,7 @@ func TestPeerHistory(t *testing.T) {
 		direct := httptest.NewRequest(http.MethodPost, "/api/v1/auth/tokens", nil)
 		direct.RemoteAddr = "198.51.100.23:1234"
 		w := httptest.NewRecorder()
-		primary.auth(http.NotFoundHandler()).ServeHTTP(w, direct)
+		primary.requestAuth().Wrap(http.NotFoundHandler()).ServeHTTP(w, direct)
 		if w.Code != http.StatusUnauthorized || primary.devtok.failures.buckets["198.51.100.23"].failures != 1 {
 			t.Fatal("direct attempt was not charged at the primary")
 		}
@@ -239,7 +240,7 @@ func TestPeerHistory(t *testing.T) {
 		keys := make([]string, 12)
 		for i := range keys {
 			keys[i] = fmt.Sprintf("jd_example_%d", i)
-			if _, ok, err := h.lookupToken(t.Context(), keys[i]); ok || err != nil {
+			if _, ok, err := h.devtok.devices.Resolve[principal](t.Context(), keys[i], h.credentialLookupDeps()); ok || err != nil {
 				t.Fatal("unexpected initial credential")
 			}
 		}
@@ -255,7 +256,7 @@ func TestPeerHistory(t *testing.T) {
 			}
 			known[k] = true
 			for _, key := range keys {
-				_, ok, err := h.lookupToken(t.Context(), key)
+				_, ok, err := h.devtok.devices.Resolve[principal](t.Context(), key, h.credentialLookupDeps())
 				if err != nil || ok != known[key] {
 					t.Fatalf("cached import decision for %s: %v, %v", key, ok, err)
 				}
@@ -314,7 +315,7 @@ func TestPeerHistory(t *testing.T) {
 						t.Fatal(err)
 					}
 				case 1:
-					if _, ok, err := h.lookupToken(t.Context(), "jd_example_absent"); ok || err != nil {
+					if _, ok, err := h.devtok.devices.Resolve[principal](t.Context(), "jd_example_absent", h.credentialLookupDeps()); ok || err != nil {
 						t.Fatal("unexpected identity")
 					}
 				case 2:
@@ -341,7 +342,7 @@ func TestPeerHistory(t *testing.T) {
 			case 1:
 				h.peerComponent().SetPeer(db.Peer{HubID: "other", CredentialID: "new"})
 			case 2:
-				h.devtok.revokedIDs = map[string]time.Time{"current": time.Now()}
+				h.devtok.devices.Revoke("current")
 			}
 			err := h.peerComponent().RegisterLink(l)
 			if (err == nil) != (transition == 3) || (h.peerComponent().PeerLinkTo("other") == l) != (transition == 3) {

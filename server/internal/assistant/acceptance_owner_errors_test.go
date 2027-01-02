@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -73,7 +74,7 @@ func TestOwnerPassWithMergedDeliveryAndOfflineAgent(t *testing.T) {
 		t.Fatalf("offline owner Pass: %d %s", rec.Code, rec.Body.String())
 	}
 	got := todoNow(s, todo.ID)
-	if got.DoneAt == nil || got.Supervision.State != reviewAccepted {
+	if got.DoneAt == nil || got.Supervision.State != todobook.ReviewAccepted {
 		t.Fatalf("Pass did not close task: %+v", got)
 	}
 }
@@ -94,7 +95,7 @@ func TestOwnerPassRepositoryBackedRound(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.setTaskStage(ctx, todo.ID, "deploy", pr)
-			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 				v.DoneWhen = []string{"The page works", "The regression passes", "The PR is merged", "The result is documented"}
 				return true
 			}); err != nil {
@@ -105,7 +106,7 @@ func TestOwnerPassRepositoryBackedRound(t *testing.T) {
 			for range 2 {
 				reviewTask(t, s, todo.ID, map[string]any{"verdict": "accepted", "user_check": true, "checks": completeReviewChecks(todoNow(s, todo.ID))})
 			}
-			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 				at := time.Now().Add(-time.Hour).UTC()
 				v.Criteria[0].By = "user"
 				v.Criteria[0].At = &at
@@ -162,7 +163,7 @@ func TestOwnerPassRepositoryBackedRound(t *testing.T) {
 					t.Fatalf("repository-backed owner Pass: %d %s", rec.Code, rec.Body.String())
 				}
 				got := todoNow(s, todo.ID)
-				if got.DoneAt == nil || got.Supervision.State != reviewAccepted || got.Supervision.Criteria[0].By != "user" {
+				if got.DoneAt == nil || got.Supervision.State != todobook.ReviewAccepted || got.Supervision.Criteria[0].By != "user" {
 					t.Fatalf("Pass lost completion or the earlier criterion approval: %+v", got)
 				}
 			}

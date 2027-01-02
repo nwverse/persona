@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -36,7 +37,7 @@ func TestSideSessionsNameTheSessionThatStartedThem(t *testing.T) {
 		ofDetach = "eeeeeeee-0000-4000-8000-00000000000f" // a side chat of detached: under detached, which is a top row now
 	)
 	n, home := testNode(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	dir := filepath.Join(home, ".claude", "projects", "-src-app")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -70,7 +71,7 @@ func TestSideSessionsNameTheSessionThatStartedThem(t *testing.T) {
 		loopB: "", self: "", unlisted: "", detached: "", kept: parent, ofDetach: detached}
 	for round := range 2 { // the second list comes from the cached scan: the link is set again, on the row's own copy
 		rows := map[string]proto.Session{}
-		for _, s := range n.sessionList(context.Background(), false) {
+		for _, s := range n.listing().List(context.Background(), false) {
 			rows[s.SessionID] = s
 		}
 		if _, ok := rows[gone]; ok {
@@ -91,9 +92,9 @@ func TestSideSessionsNameTheSessionThatStartedThem(t *testing.T) {
 		}
 	}
 	// The cached scan's rows never carry the link: it is set on each list's copies.
-	offlineCache.Lock()
-	defer offlineCache.Unlock()
-	for _, s := range offlineCache.list {
+	sessionlist.CachedScan().Lock()
+	defer sessionlist.CachedScan().Unlock()
+	for _, s := range sessionlist.CachedScan().Rows() {
 		if s.ParentAgentID() != "" {
 			t.Errorf("the cached row %s carries parent_agent_id %q", s.SessionID, s.ParentAgentID())
 		}
@@ -121,7 +122,7 @@ func TestDesktopForksNestUnderTheSessionTheyCameFrom(t *testing.T) {
 		odd      = "f0f0f0f0-0000-4000-8000-00000000000c" // forkedFromSessionId of another shape: the entry is still read
 	)
 	n, home := testNode(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	dir := filepath.Join(home, ".claude", "projects", "-src-app")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -150,7 +151,7 @@ func TestDesktopForksNestUnderTheSessionTheyCameFrom(t *testing.T) {
 	writeDesktopEntry(t, third, odd, odd, false, nil, `,"forkedFromSessionId":{"sessionId":"local_`+parent+`"}`)
 
 	rows := map[string]proto.Session{}
-	for _, s := range n.sessionList(context.Background(), false) {
+	for _, s := range n.listing().List(context.Background(), false) {
 		rows[s.SessionID] = s
 	}
 	if _, ok := rows[gone]; ok {
@@ -187,7 +188,7 @@ func TestScheduledTaskRunsFoldUnderTheNewest(t *testing.T) {
 		spawned = "abababab-0000-4000-8000-000000000007" // a run of daily that starter started: under starter
 	)
 	n, home := testNode(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	dir := filepath.Join(home, ".claude", "projects", "-src-app")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -208,7 +209,7 @@ func TestScheduledTaskRunsFoldUnderTheNewest(t *testing.T) {
 	writeDesktopEntry(t, third, spawned, spawned, false, nil, task("daily", 500)+`,"spawnedFrom":{"sessionId":"local_`+starter+`"}`)
 
 	rows := map[string]proto.Session{}
-	for _, s := range n.sessionList(context.Background(), false) {
+	for _, s := range n.listing().List(context.Background(), false) {
 		rows[s.SessionID] = s
 	}
 	if _, ok := rows[done]; ok {
@@ -247,7 +248,7 @@ func TestSideSessionsFollowTheNewestEntryOfTheirParent(t *testing.T) {
 		tieS    = "abababab-0000-4000-8000-00000000000d"
 	)
 	n, home := testNode(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	dir := filepath.Join(home, ".claude", "projects", "-src-app")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -304,7 +305,7 @@ func TestSideSessionsFollowTheNewestEntryOfTheirParent(t *testing.T) {
 
 	want := map[string]string{earlyS: early, lateS: late, closedS: "", openedS: opened, tieS: tie}
 	rows := map[string]proto.Session{}
-	for _, s := range n.sessionList(context.Background(), false) {
+	for _, s := range n.listing().List(context.Background(), false) {
 		rows[s.SessionID] = s
 	}
 	for id, p := range want {

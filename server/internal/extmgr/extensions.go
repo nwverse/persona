@@ -2,6 +2,7 @@ package extmgr
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,17 +23,23 @@ import (
 
 	sdkmail "github.com/nwverse/persona/sdk/go/mailwire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/accountstore"
 	"github.com/nwverse/persona/server/internal/connector/proc"
 	"github.com/nwverse/persona/server/internal/connector/serve"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extmgr/botguard"
+	"github.com/nwverse/persona/server/internal/extmgr/contribsync"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
 	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
+	"github.com/nwverse/persona/server/internal/extmgr/outboundhooks"
+	"github.com/nwverse/persona/server/internal/extmgr/peoplelookup"
 	"github.com/nwverse/persona/server/internal/extmgr/sandboxmedia"
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
 	"github.com/nwverse/persona/server/internal/extmgr/syncsucc"
@@ -44,7 +51,8 @@ import (
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
-	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/outboundhookwire"
+	"github.com/nwverse/persona/server/internal/permissionmodel"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/update"
 )
@@ -53,6 +61,15 @@ import (
 // this machine — and the plugin host running them. A plugin's contributions plug into the hub where they belong: a
 // connector into the connector registry, a voice plugin into the app's voice conversation (relayed under
 // /api/v1/plugins/<id>/…).
+
+// MCPToolAudience returns the declared contributes.mcp_tools[].audience class for each offered tool by canonical name ("" when omitted).
+func (h *Manager) MCPToolAudience() map[string]string {
+	out := make(map[string]string)
+	for _, t := range h.offeredTools(context.Background()) {
+		out[string(t.item.ID)] = t.item.Audience
+	}
+	return out
+}
 
 // ExtensionConfig is hub.json's plugins[]: a process the hub runs next to itself (docs/extensions/extensions.md "Extensions in
 // hub.json"). The hub starts it, restarts it when it exits and relays /api/v1/plugins/{id}/… to the HTTP server it
@@ -167,6 +184,13 @@ const (
 
 var extensionIDPattern = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
+func errText(err error, l i18n.Lang) string {
+	if err == nil {
+		return ""
+	}
+	return i18n.Localize(err, l)
+}
+
 // hubExtension is one plugin as the hub runs it now.
 type hubExtension struct {
 	recordUpdatedAt  time.Time
@@ -191,12 +215,13 @@ type hubExtension struct {
 	// seams is the module-owned runtime the proxy uses for per-run credentials.
 	seams RuntimeSeams
 
-	pending bool         // made before the plugins start (newExtensions): startExtensions runs it
-	proc    *host.Proc   // nil while it does not run (disabled, needs setup, incompatible, nothing to run)
-	conns   []*proc.Conn // its connectors
-	links   []*proc.Link // theirs, to proc
-	status  string       // when proc is nil
-	err     string
+	pending  bool              // made before the plugins start (newExtensions): startExtensions runs it
+	proc     *host.Proc        // nil while it does not run (disabled, needs setup, incompatible, nothing to run)
+	conns    []*proc.Conn      // its connectors
+	botOwner syncsucc.RunOwner // whom its program serves the reserved channel as
+	links    []*proc.Link      // theirs, to proc
+	status   string            // when proc is nil
+	err      error
 
 	speechReady atomic.Bool
 
@@ -314,7 +339,7 @@ type extensions struct {
 	runtimeLocks map[string]*runtimeApplyLock
 	// messaging coalesces the messaging sources' changes before they reach the apps (extension_messaging.go).
 	messaging messagingChanges
-	// memory tracks per-source memory.changed invalidations and targeted single-source refreshes (memory_sources.go).
+	// memory tracks active reads and per-source backoff (memory_sources.go).
 	memory memoryhost.Tracker
 	// dropLogs folds repeated contribution-mismatch drop lines per (extension, gate, target)
 	// (drop_log_ratelimit.go); it only aggregates log output, the drop gates themselves are unchanged.
@@ -379,9 +404,9 @@ type extensions struct {
 	voiceID          string
 	voiceConfigID    string // accepted config entry for the built-in program, even with the module off
 	voiceGatewaySent string
-	// voiceVolcSent is the Volcengine upstream the built-in voice extension was last started with (voiceVolcSpec).
+	// voiceVolcSent is the Volcengine upstream the built-in voice extension was last started with (voiceSources).
 	voiceVolcSent string
-	// voiceDeepSeekSent is the DeepSeek upstream the built-in voice extension was last started with (voiceDeepSeekSpec).
+	// voiceDeepSeekSent is the DeepSeek upstream the built-in voice extension was last started with (voiceSources).
 	voiceDeepSeekSent string
 	// hubRelay is how a relayed manager's extensions reach the hub's API (hub_relay.go).
 	hubRelay hubRelay
@@ -458,8 +483,7 @@ func (ps *extensions) legacySocket(c ExtensionConfig) string {
 	return filepath.Join(ps.root, c.ID+".sock")
 }
 
-// maxSocketPath is the longest path a Unix socket can have here: sockaddr_un's sun_path less its NUL (macOS 103
-// bytes, Linux 107).
+// maxSocketPath is the longest path a Unix socket can have here: sockaddr_un's sun_path less its NUL (macOS 103 bytes, Linux 107).
 const maxSocketPath = len(syscall.RawSockaddrUnix{}.Path) - 1
 
 // checkSocketPath fails, saying what to do, when path is too long for a Unix socket here; binding it would fail with
@@ -495,9 +519,7 @@ func (ps *extensions) summaryView(ctx context.Context, p *extension.Extension) E
 	if c, ok := p.Legacy.(ExtensionConfig); ok {
 		v.Kind, v.Version = c.Kind, ""
 	}
-	ps.mu.Lock()
-	hp := ps.byID[p.Record.ID]
-	ps.mu.Unlock()
+	hp := ps.runtimeAt(p.Record.ID)
 	switch {
 	case p.Problem != "":
 		v.Status, v.Error = extensionIncompatible, p.ProblemText(l)
@@ -506,7 +528,7 @@ func (ps *extensions) summaryView(ctx context.Context, p *extension.Extension) E
 	case hp == nil:
 		v.Status = host.StateStarting
 	case hp.proc == nil:
-		v.Status, v.Error = hp.status, hp.err
+		v.Status, v.Error = hp.status, errText(hp.err, l)
 	default:
 		v.Status, v.Error = hp.proc.Status()
 	}
@@ -611,6 +633,33 @@ func (ps *extensions) runtimeAt(id string) *hubExtension {
 	return ps.byID[id]
 }
 
+// OutboundProviders returns the live outbound hook providers for the running extensions that declare an active outbound contribution. The
+// assistant re-invokes it per prepare/observe snapshot; all manifest and process rules live in extmgr/outboundhooks.
+func (h *Manager) OutboundProviders() []outboundhookwire.Provider {
+	if h == nil || !h.startedNow() || h.extensions == nil || h.extensions.reg == nil {
+		return nil
+	}
+	ps := h.extensions
+	return outboundhooks.Providers(ps.reg.Snapshots(), func(id string) (interface {
+		Call(ctx context.Context, method string, params, out any) error
+	}, bool) {
+		hp := ps.get(id)
+		if hp == nil || hp.proc == nil {
+			return nil, false
+		}
+		return hp.proc, true
+	})
+}
+
+// OutboundContributors lists every installed, enabled outbound contributor, independent of process liveness. Discovery and grant rules live
+// in extmgr/outboundhooks; the mode bridge uses this for model-route ownership.
+func (h *Manager) OutboundContributors() []outboundhookwire.Contributor {
+	if h == nil || h.extensions == nil || h.extensions.reg == nil {
+		return nil
+	}
+	return outboundhooks.Contributors(h.extensions.reg.Snapshots())
+}
+
 // lockRuntime serializes replacement of a runtime, including its socket and registrations.
 func (ps *extensions) lockRuntime(id string) func() {
 	ps.mu.Lock()
@@ -665,7 +714,7 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	if s, ok := h.store.(extension.Store); ok {
 		store = s
 	}
-	reg := extension.NewRegistry(ps.root, store, hubSealer{h}, h.build.Number, extension.WithInitialInstallEnabled(extension.InstallEnabled(h.store, db.ModulesSettingKey, h.isModuleAlias, modapi.WithImpliedOff)))
+	reg := extension.NewRegistry(ps.root, store, hubSealer{h}, h.build.Number, storage.ReconnectOption(h.opts.ManagerID), extension.WithInitialInstallEnabled(extension.InstallEnabled(h.store, db.ModulesSettingKey, h.isModuleAlias, modapi.WithImpliedOff)))
 	for _, p := range ps.reg.List() { // hub.json's
 		_ = reg.AddHubJSON(p.Manifest, p.Legacy, p.Record.Enabled)
 	}
@@ -690,7 +739,7 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	// id/shape alone is not proof of admission, so a dev directory, browser upload, remote plugin or private-market
 	// package with the same shape keeps the gate.
 	reg.TriageRulesExempt = func(m *extension.Manifest, source extension.Source, official bool) bool {
-		return imessageTriageRulesExempt(m, source, official) || (source.Kind == extension.SourceBuiltin || source.Kind == "market" && official) && githubHandoff(m)
+		return imessageTriageRulesExempt(m, source, official) || h.successorRule().FeedsInbox(m, source, official) || (source.Kind == extension.SourceBuiltin || source.Kind == "market" && official) && githubHandoff(m)
 	}
 	var own []string
 	for _, c := range h.connectors.All() {
@@ -698,39 +747,32 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 			own = append(own, c.ID())
 		}
 	}
-	reg.Reserve("connectors", own...)
+	reg.Reserve("connectors", append(own, h.successorRule().IDs("connectors")...)...)
+	reg.Reserve("channel", channel.Reserved...)
 	// Current and retired app-drawn IDs stay reserved; the hub separately gives its own packs precedence.
 	reg.Reserve("looks", extension.BuiltinLooks...)
 	reg.Reserve("looks", extension.RetiredLookIDs...)
-	// The hub's own assistant tool names are reserved under mcp_tools; the registry also refuses every family of
-	// them (extension/mcp_tools.go), so an extension cannot declare ask_more beside ask_user or kb_newthing beside
-	// kb_search.
-	reg.Reserve("mcp_tools", prompts.ToolNames()...)
-	// Reserved mcp_tools names stay host-managed offers; the same generic claim also lets a verified successor take
-	// a reserved connector (the lark sync handover). The composition supplies the declarations and source rule.
-	reg.HostClaim, reg.MayRemove = h.successorRule().HostClaim(h.hostManagedToolName), syncsucc.MayRemove(h.savedSyncOwner)
+	// Reserve the claimed host catalog even when an offer has no prompt file.
+	reg.Reserve(mcpToolsPoint, permissionmodel.BuiltinToolNames()...)
+	if policy := h.opts.ClaimedModule; policy != nil && h.opts.HostTools != nil {
+		for _, tool := range h.opts.HostTools(string(policy.Contract().ID)) {
+			reg.Reserve(mcpToolsPoint, string(tool.ID))
+		}
+	}
+	reg.HostClaim, reg.MayRemove = h.successorRule().HostClaim(h.hostManagedToolName), syncsucc.RemovalGate(h.store)
 	// No agent_sources id is reserved: the hub has no personal agents source of its own (extension_agents.go).
-	if err := reg.AddBuiltinTranslated(cuaManifest(h), "", false, cuaTranslations()); err != nil { // off until the user turns it on (computer.go)
-		h.logf("plugin cua: %v", err)
-	}
-	if err := reg.AddBuiltinTranslated(egoManifest(h), "", false, egoTranslations()); err != nil { // the same, for ego lite (browser.go)
-		h.logf("plugin ego: %v", err)
-	}
-	if err := reg.AddBuiltinTranslated(iphoneManifest(h), "", false, iphoneTranslations()); err != nil { // the same, for paired iPhones (iphone.go)
-		h.logf("plugin iphone: %v", err)
-	}
+	h.addModulePrograms(reg)             // computer, browser and iPhone control (builtin_program_registry.go)
 	h.addVoiceExtension(ctx, reg, store) // `personad voice`, taking hub.json's entry of it over (voice_extension.go)
-	// The rows of a module an installed extension may supply wait unread while nothing may serve them: a built-in's
-	// row on a build without it, or any row of a module the modules setting switched off (module_providers.go).
 	for _, m := range modapi.ExtensionModules() {
 		reg.HoldModule(string(m.ID), !h.modules().On(string(m.ID)))
 	}
-	// Hold retained connector rows on trimmed builds. Embedded connectors record their holds after registration.
-	if _, compiled := builtinext.LookupProgram(githubwire.ID); !compiled {
-		reg.HoldModule(githubwire.ID, !h.modules().On(githubwire.ID))
-	}
-	if _, compiled := builtinext.LookupProgram(mailID); !compiled {
-		reg.HoldModule(mailID, !h.modules().On(mailID))
+	// Remove producer markers before expanding parent switches, as in ModuleSwitch.OffFor.
+	off := slices.DeleteFunc(h.modules().IDs(), func(id string) bool { return slices.Contains(h.opts.BuiltinModuleAliases, id) })
+	off = modapi.WithImpliedOff(off)
+	for _, id := range slices.Concat(h.opts.BuiltinModuleAliases, []string{githubwire.ID, mailID}) {
+		if _, compiled := builtinext.LookupProgram(id); !compiled {
+			reg.HoldModule(id, slices.Contains(off, id))
+		}
 	}
 	h.addStandardBuiltins(reg)
 	reg.Bootstraps = h.opts.BuiltinBootstraps
@@ -779,11 +821,10 @@ func (h *Manager) dataDirOrTemp() string {
 	return os.TempDir()
 }
 
-// hasUnconfirmedUpgrade reports whether this Hub or Manager runtime currently has an unconfirmed upgrade
-// marker on disk (Hub pending/adoption, standalone Manager launchd activation, an unpromoted Manager
-// development worker trial, or a worker supervised by an older N-1 supervisor that does not advertise
-// reused-tool rollback support). While true, Registry stays in legacy tools/<slot>/machine-<name>-<hash>
-// layout across both Load and Install/Upgrade so N-1 watchdog, edge, or supervisor rollbacks stay usable.
+// hasUnconfirmedUpgrade reports whether this Hub or Manager runtime currently has an unconfirmed upgrade marker on disk (Hub
+// pending/adoption, standalone Manager launchd activation, an unpromoted Manager development worker trial, or a worker supervised by an
+// older N-1 supervisor that does not advertise reused-tool rollback support). While true, Registry stays in legacy
+// tools/<slot>/machine-<name>-<hash> layout across both Load and Install/Upgrade so N-1 watchdog, edge, or supervisor rollbacks stay usable.
 func hasUnconfirmedUpgrade(dir string, build update.Build) bool {
 	if dir == "" {
 		return false
@@ -958,18 +999,18 @@ func (ps *extensions) changed(c extension.Change) {
 	}
 	ps.notifyAssistantGateChange(ctx, c, p, hp)
 	ps.notifyModelChannelsLifecycle(ctx, c, p, hp)
-	if vid := ps.voiceID; vid != "" && c.ID != vid {
-		next, nextVolc := string(ps.voiceGatewaySpec(ctx)), string(ps.voiceVolcSpec(ctx, true))
-		nextDeepSeek := string(ps.voiceDeepSeekSpec(ctx, true))
+	if c.ID == ps.voiceID && !ps.isVoice(p) {
 		ps.mu.Lock()
-		changedGW := next != ps.voiceGatewaySent || nextVolc != ps.voiceVolcSent || nextDeepSeek != ps.voiceDeepSeekSent
+		ps.voiceGatewaySent, ps.voiceVolcSent, ps.voiceDeepSeekSent = "", "", ""
 		ps.mu.Unlock()
-		if changedGW {
-			// Only the built-in is given the gateway's and Volcengine's upstreams (voiceSpec); an installed official
-			// package runs its own program and is not restarted, which would drop its calls.
-			if vp := ps.reg.Get(vid); vp != nil && vp.Record.Enabled && ps.isVoice(vp) {
-				ps.apply(ctx, vid)
-			}
+	} else if vp := ps.reg.SnapshotExact(ps.voiceID); ps.isVoice(vp) && vp.Record.Enabled && c.ID != vp.Record.ID {
+		old := ps.runtimeAt(vp.Record.ID)
+		inputs, _ := ps.voiceSources(ctx, true)
+		ps.mu.Lock()
+		changed := string(inputs.Gateway) != ps.voiceGatewaySent || string(inputs.Volc) != ps.voiceVolcSent || string(inputs.DeepSeek) != ps.voiceDeepSeekSent
+		ps.mu.Unlock()
+		if changed && (old != nil || ps.isVoice(ps.reg.SnapshotExact(vp.Record.ID))) {
+			ps.applyOver(ctx, vp.Record.ID, old)
 		}
 	}
 	ps.forgetAuth(c.ID) // another version, removed, switched, set up again: ask again
@@ -1027,6 +1068,9 @@ func (ps *extensions) changed(c extension.Change) {
 	if ps.h != nil && textLookupTouched(c.Old, c.ID, ps.reg) {
 		ps.h.textLookupChanged() // the apps ask GET /api/v1/text-lookup again
 	}
+	if ps.h != nil && peoplelookup.Touched(c.Old, c.ID, ps.reg) {
+		ps.h.peopleLookupChanged()
+	}
 	if ps.h != nil && codeIntelTouched(c.Old, c.ID, ps.reg) {
 		ps.h.codeIntelChanged() // the file viewer asks GET /api/v1/machines/{mid}/code-intel/status again
 	}
@@ -1068,7 +1112,7 @@ func (ps *extensions) changed(c extension.Change) {
 		ps.forgetWriteApproval(ctx, c.Old.Record.StorageKey())
 		ps.h.extensionUpgrades().forget(ctx, c.Old.Record.StorageKey()) // installed again later, it starts afresh (extension_autoupgrade.go)
 	}
-	if c.Kind == "upgraded" && ps.h != nil && p != nil {
+	if (c.Kind == "upgraded" || c.Kind == "rolled_back") && ps.h != nil && p != nil {
 		ps.h.refreshClaimedModuleEvidenceAfterUpgrade(ctx, p, c.Actor)
 	}
 	if (c.Kind == "upgraded" || c.Kind == "renamed") && c.Old != nil && p != nil && p.Record.Source == extension.SourceInstalled {
@@ -1089,9 +1133,8 @@ func (ps *extensions) changed(c extension.Change) {
 	// statement of this hook via h.scheduleRegistryChanged; nothing scheduler-specific remains at the tail.
 }
 
-// Startup-watch outcomes. They are untyped constants (not a named primitive
-// type) because extmgr's app-named-primitive ratchet is full; the values are
-// local control-flow verdicts, not domain value objects.
+// Startup-watch outcomes. They are untyped constants (not a named primitive type) because extmgr's app-named-primitive ratchet is full; the
+// values are local control-flow verdicts, not domain value objects.
 const (
 	watchConfirmed      = iota // the new version came up (or has no program to run)
 	watchRolledBack            // the rollback commit and data restore succeeded
@@ -1129,15 +1172,11 @@ func (ps *extensions) watchUpgrade(ctx context.Context, p *extension.Extension, 
 		case extensionDisabled, extensionNeedsSetup:
 			return watchConfirmed, ""
 		case host.StateError, extensionIncompatible:
-			why := hp.err
-			if why == "" {
-				why = hp.status
-			}
 			// The unattended path rolls instance-creation failure back; an
 			// explicit owner handoff keeps the committed row and its own
 			// retry/rollback controls (pre-PR behavior, e.g. no bwrap).
 			if auto {
-				return ps.rollBackUpgrade(ctx, p, hp, backup, why)
+				return ps.rollBackUpgrade(ctx, p, hp, backup, cmp.Or(errText(hp.err, ps.h.contextLang(ctx)), hp.status))
 			}
 			return watchConfirmed, ""
 		default:
@@ -1193,10 +1232,9 @@ func (ps *extensions) watchUpgrade(ctx context.Context, p *extension.Extension, 
 	return watchUncertain, "startup did not confirm within the health window"
 }
 
-// runtimeContext is the long-lived lifecycle context for extension processes and manager-owned restarts. Once the
-// manager has started, processes follow ps.ctx (or h.ctx), never a caller's short-lived HTTP or RPC request context.
-// When no manager context has been attached (isolated unit tests), it detaches cancellation from fallback so request
-// teardown cannot kill the process.
+// runtimeContext is the long-lived lifecycle context for extension processes and manager-owned restarts. Once the manager has started,
+// processes follow ps.ctx (or h.ctx), never a caller's short-lived HTTP or RPC request context. When no manager context has been attached
+// (isolated unit tests), it detaches cancellation from fallback so request teardown cannot kill the process.
 func (ps *extensions) runtimeContext(fallback context.Context) context.Context {
 	ps.mu.Lock()
 	ctx := ps.ctx
@@ -1365,21 +1403,21 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 	var published chan struct{}
 	switch missing := ps.reg.Missing(ctx, p); {
 	case p.Problem != "":
-		hp.status, hp.err = extensionIncompatible, p.Problem
+		hp.status, hp.err = extensionIncompatible, errors.New(p.Problem)
 	case !p.Record.Enabled:
 		hp.status = extensionDisabled
 	case needsMac:
 		hp.status = extensionNeedsSetup
 	case len(missing) > 0:
 		l := ps.h.contextLang(ctx)
-		hp.status, hp.err = extensionNeedsSetup, i18n.T(l, "hub-extensions.missing", i18n.Args{"fields": strings.Join(missing, i18n.T(l, "hub-extensions.list_separator"))})
+		hp.status, hp.err = extensionNeedsSetup, errors.New(i18n.T(l, "hub-extensions.missing", i18n.Args{"fields": strings.Join(missing, i18n.T(l, "hub-extensions.list_separator"))}))
 	case p.Manifest.Runtime == nil:
 		hp.status = host.StateRunning // nothing to run: its declarations are in effect
 	default:
 		spec, err := ps.spec(ctx, p, hp)
 		if err != nil {
 			ps.logf("plugin %s: %v", id, err)
-			hp.status, hp.err = host.StateError, err.Error()
+			hp.status, hp.err = host.StateError, err
 			if hp.sandboxRetry != nil {
 				hp.status = host.StateStarting
 			}
@@ -1392,15 +1430,13 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 			if ps.h.opts.Runtime != nil {
 				ps.h.opts.Runtime.BindRun(id, &spec)
 			}
-		}
-		if ps.h != nil {
 			name := func(l i18n.Lang) string { return p.L10n.Name(l, p.Full.Name) }
 			spec.OnPaused = func(health host.RestartHealth) {
 				oom, count, signal := pausedBy(health)
 				ps.h.extensionPaused(id, name, oom, count, signal, func() bool { return ps.runtimeAt(id) == hp })
 			}
 		}
-		if spec.OnEvent != nil || spec.OnUp != nil || spec.OnPaused != nil {
+		if spec.OnEvent != nil || spec.OnUp != nil || spec.OnPaused != nil || p.Manifest.Exports != nil {
 			published = make(chan struct{})
 			if onEvent := spec.OnEvent; onEvent != nil {
 				spec.OnEvent = func(event string, params json.RawMessage) {
@@ -1410,13 +1446,12 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 					}
 				}
 			}
-			if onUp := spec.OnUp; onUp != nil {
-				spec.OnUp = func() {
-					<-published
-					if ps.runtimeAt(id) == hp {
-						onUp()
-					}
+			if onUp := spec.OnUp; onUp != nil || p.Manifest.Exports != nil {
+				var replay func()
+				if p.Manifest.Exports != nil {
+					replay = func() { ps.notifyContributions(ctx, id) }
 				}
+				spec.OnUp = contribsync.Ready(published, func() bool { return ps.runtimeAt(id) == hp }, onUp, replay)
 			}
 			if onPaused := spec.OnPaused; onPaused != nil {
 				spec.OnPaused = func(health host.RestartHealth) {
@@ -1432,11 +1467,7 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 		if p.SpeechProvider() != nil {
 			ps.bindSpeechProvider(p, hp, &spec, published)
 		}
-		processCtx := ctx
-		if ps.processCtx != nil {
-			processCtx = ps.processCtx
-		}
-		hp.proc = host.Start(processCtx, spec)
+		hp.proc = host.Start(cmp.Or(ps.processCtx, ctx), spec)
 		for _, l := range hp.links {
 			l.Proc = hp.proc
 		}
@@ -1626,7 +1657,8 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 	}
 	m := p.Manifest
 	id := p.Record.ID
-	s := host.Spec{ID: id, Name: m.Name, Logf: ps.hostLogf(), PrivateOutput: p.Record.Granted.Secrets != nil}
+	moved := func() bool { return settingsEpoch != nil && ps.reg.SettingsMoved(id, *settingsEpoch) }
+	s := host.Spec{ID: id, Name: m.Name, Logf: ps.hostLogf(), PrivateOutput: p.Record.Granted.Secrets != nil, Moved: moved}
 	if claimsMail(m) {
 		if ps.h == nil || !ps.h.trustedMail(ctx, p) {
 			return s, extension.ErrIdentity
@@ -1789,7 +1821,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		}
 		if full := p.Record.Granted.FullHub(); len(hubEnv) != 0 {
 			s.Env = append(s.Env, hubEnv...)
-		} else if (full || len(p.Record.Granted.Hub) > 0) && ps.h != nil && p.SpeechProvider() == nil {
+		} else if (full || len(p.Record.Granted.Hub) > 0 || p.Manifest.InvokeHTTP()) && ps.h != nil && p.SpeechProvider() == nil {
 			start, err := ps.hubStartEnv(&hubToken, p, full)
 			if err != nil {
 				return s, err
@@ -1801,7 +1833,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			if err != nil {
 				return s, err
 			}
-			if settingsEpoch != nil && ps.reg.SettingsMoved(id, *settingsEpoch) {
+			if moved() {
 				return s, extension.ErrSettingsMoved
 			}
 			b, _ := json.Marshal(secrets)
@@ -1814,7 +1846,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		if err != nil {
 			return extension.InitializeParams{}, err
 		}
-		if settingsEpoch != nil && ps.reg.SettingsMoved(id, *settingsEpoch) {
+		if moved() {
 			return extension.InitializeParams{}, extension.ErrSettingsMoved
 		}
 		info := extension.ExtensionInfo{ID: id, Version: p.Record.Version}
@@ -1854,7 +1886,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			if ps.h != nil {
 				managerID = ps.h.opts.ManagerID
 			}
-			params.Hub.OwnerRef, params.Hub.InstallationRef = recordInitializationRefs(managerID, p.Record.StorageKey())
+			params.Hub.OwnerRef, params.Hub.InstallationRef = storage.RecordInitializationRefs(managerID, p.Record.StorageKey())
 		}
 		if ps.h != nil && !ps.h.builtin() {
 			params.Hub.Manager = ps.h.opts.ManagerID
@@ -1862,7 +1894,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		// An attached package granted the full token the old way (hub_api) gets one of every scope instead: never the
 		// hub's own, whatever runs on its sockets. One installed from remote: gets none, as before.
 		attachedFull := p.Record.AttachedPackage() && p.Record.Granted.FullHub()
-		if g := p.Record.Granted; (attachedFull || !g.FullHub() && len(g.Hub) > 0) && ps.h != nil && p.SpeechProvider() == nil {
+		if g := p.Record.Granted; (attachedFull || !g.FullHub() && len(g.Hub) > 0 || p.Manifest.InvokeHTTP()) && ps.h != nil && p.SpeechProvider() == nil {
 			url, err := ps.hubURL()
 			if err != nil {
 				return extension.InitializeParams{}, err
@@ -1886,7 +1918,16 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			}
 		}
 		for _, c := range m.Channels() {
-			params.Active["channel"] = append(params.Active["channel"], c.ID)
+			serves := ps.h == nil
+			if !serves {
+				var err error
+				if serves, err = hp.botOwner.Start(ctx, ps.h.store, ps.h.successorRule(), c.ID, id, ps.reg); err != nil {
+					return extension.InitializeParams{}, storage.CallError(ctx, err)
+				}
+			}
+			if serves {
+				params.Active["channel"] = append(params.Active["channel"], c.ID)
+			}
 		}
 		for point := range m.Contributes { // the rest, without what the user switched off (docs/extensions/extensions.md "Turning contributions on and off")
 			if ids := m.Items(point); len(ids) > 0 && point != "connectors" && point != "channel" {
@@ -1900,7 +1941,13 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			hp.contributionsMu.Unlock()
 		}
 		if err := ps.storageStart(ctx, p); err != nil {
-			return extension.InitializeParams{}, storeError(ctx, err)
+			return extension.InitializeParams{}, storage.CallError(ctx, err)
+		}
+		if gen := hp.botOwner.Generation(host.InvocationRun(ctx)); gen != 0 {
+			channelID, _ := ps.h.successorRule().IDFor("channel")
+			if err := botguard.Publish(ctx, ps.h.store, botSettingsKey, botport.ChannelHold(channelID, gen), p.Record, host.InvocationRun(ctx)); err != nil {
+				return extension.InitializeParams{}, storage.CallError(ctx, err)
+			}
 		}
 		return params, nil
 	}
@@ -1990,11 +2037,6 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			return assistantwire.AssistantDataStatusResult{Items: items}, nil
 		case connector.MethodSentRecord:
 			return ps.extensionSentRecord(ctx, id, params)
-		case "cli.call":
-			if len(p.Manifest.HostIntegrations) != 1 || ps.h == nil {
-				return nil, &rpc.Error{Code: extension.CodePermissionDenied, Message: "host CLI: no declared integration"}
-			}
-			return ps.h.extensionHostCLICall(ctx, id, p.Manifest.HostIntegrations[0], params)
 		}
 		if rest, ok := strings.CutPrefix(method, hostCallNamespace+"."); ok {
 			// Generic, domain-neutral host-action namespace. The extension manager only authenticates the exact active
@@ -2014,7 +2056,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			return c.Handle(ctx, rest, params)
 		}
 		if rest, ok := strings.CutPrefix(method, channel.Namespace+"."); ok && ps.h != nil {
-			return ps.h.extensionChannelCall(id, rest, params)
+			return ps.h.extensionChannelCall(ctx, id, rest, params)
 		}
 		if method == "quota.http" || method == "gateway.http" || method == "usage.http" {
 			return ps.quotaHTTP(ctx, id, params)
@@ -2272,12 +2314,13 @@ func (ps *extensions) remoteManifest(ctx context.Context, r extension.Remote) (*
 	go func() { _ = peer.Serve(ctx, bufio.NewReader(conn)) }()
 	ictx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	var m extension.Manifest
-	if err := peer.Call(ictx, extension.MManifest, struct{}{}, &m); err != nil {
+	// Keep the answer's raw bytes: decoding into the struct first would drop a withdrawn key before strict parsing,
+	// accepting a socket plugin that still declares it. Parse rejects it directly.
+	var raw json.RawMessage
+	if err := peer.Call(ictx, extension.MManifest, struct{}{}, &raw); err != nil {
 		return nil, fmt.Errorf("the plugin does not answer manifest: %w", err)
 	}
-	b, _ := json.Marshal(m)
-	return extension.Parse(b)
+	return extension.Parse(raw)
 }
 
 // addExtensionConnector registers a plugin's connector: built-in ones start switched off until the user turns them on,
@@ -2286,16 +2329,17 @@ func (h *Manager) addExtensionConnector(ctx context.Context, extID string, c *pr
 	ch := h.connectorChange(c.ID())
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
-	rule := h.successorRule()
-	if rule.Matches(c.ID()) {
-		var reg *extension.Registry
-		if h.extensions != nil {
-			reg = h.extensions.reg
-		}
-		// An owner that cannot be read is not the extension: the hub's own connector stays.
-		if owner, _, _ := h.savedSyncOwner(ctx); !rule.MayRegister(c.ID(), extID, owner, reg) {
-			return nil
-		}
+	var reg *extension.Registry
+	if h.extensions != nil {
+		reg = h.extensions.reg
+	}
+	if h.successorRule().MayFeed(c.ID(), extID, reg) {
+		h.feeds.Set(c.ID(), c)
+		return nil
+	}
+	// An owner that cannot be read is not the extension: the hub's own connector stays.
+	if owns, err := syncsucc.Owns(ctx, h.store, h.successorRule(), "connectors", c.ID(), extID, reg); err != nil || !owns {
+		return nil
 	}
 	// A Messages transition leaves the drained slot visible until the
 	// replacement passes validation. Both directions use Registry.Replace.
@@ -2398,11 +2442,10 @@ func hubDirectURL(listen string) string {
 	return "http://" + net.JoinHostPort(host, port)
 }
 
-// roleChanged restarts plugins that run connectors or APIs so initialize receives the new extension.HubInfo.Role.
-// Local voice extensions are intentionally kept warm in standby: while a mesh member forwards voice traffic to the
-// primary hub when the primary is healthy, keeping the enabled local voice process running lets the member fall back
-// immediately with zero cold-start delay if the primary hub is unreachable or its voice extension is unavailable.
-// Idle `personad voice` opens no hub WebSocket, runs no background timers, and serves only local /health probes.
+// roleChanged restarts plugins that run connectors or APIs so initialize receives the new extension.HubInfo.Role. Local voice extensions
+// are intentionally kept warm in standby: while a mesh member forwards voice traffic to the primary hub when the primary is healthy,
+// keeping the enabled local voice process running lets the member fall back immediately with zero cold-start delay if the primary hub is
+// unreachable or its voice extension is unavailable. Idle `personad voice` opens no hub WebSocket, runs no background timers, and serves only local /health probes.
 func (ps *extensions) roleChanged(ctx context.Context) {
 	if ps == nil {
 		return
@@ -2422,11 +2465,10 @@ func (ps *extensions) roleChanged(ctx context.Context) {
 	}
 }
 
-// connectorSwitched restarts the extension whose connector id the user just switched on or off: its program got the
-// connectors that were on at initialize (active.connectors) and is never told again, so one that works for a connector
-// by itself (a listener, replies) would go on after the switch (docs/extensions/extensions.md "Turning contributions
-// on and off"). Only one that runs now (an extension that is off has no process and no connectors registered); the
-// hub's own connectors restart nothing. Called once the choice is kept, outside the manager's locks.
+// connectorSwitched restarts the extension whose connector id the user just switched on or off: its program got the connectors that were on
+// at initialize (active.connectors) and is never told again, so one that works for a connector by itself (a listener, replies) would go on
+// after the switch (docs/extensions/extensions.md "Turning contributions on and off"). Only one that runs now (an extension that is off has
+// no process and no connectors registered); the hub's own connectors restart nothing. Called once the choice is kept, outside the manager's locks.
 func (ps *extensions) connectorSwitched(ctx context.Context, id string, on bool) {
 	if ps == nil || ps.h == nil || ps.h.connectors == nil {
 		return
@@ -2523,8 +2565,7 @@ func (h *Manager) mailAvailable() bool {
 }
 
 func (h *Manager) startMail() {
-	_, ok := h.store.(mailStore)
-	if !ok {
+	if _, ok := accountstore.Resolve[mailStore](h.store); !ok {
 		return
 	}
 	h.mail = h.mailClient(nil)
@@ -2532,7 +2573,7 @@ func (h *Manager) startMail() {
 
 func (ps *extensions) mailStoreCall(ctx context.Context, hp *hubExtension, p *extension.Extension, method string, raw json.RawMessage) (any, error) {
 	h := ps.h
-	store, ok := h.store.(mailStore)
+	store, ok := accountstore.Resolve[mailStore](h.store)
 	if !ok || h.mail == nil || !h.trustedMail(ctx, p) {
 		return nil, extension.ErrIdentity
 	}
@@ -2551,7 +2592,7 @@ func (ps *extensions) mailStoreCall(ctx context.Context, hp *hubExtension, p *ex
 	// The compiled built-in and a verified same-install predecessor keep the legacy global rows. A fresh
 	// marketplace package gets its own host-derived scope: its empty replacement can never wipe those accounts.
 	if !mailLegacyHistory(p) {
-		provider, ok := store.(installationScopeStore)
+		provider, ok := accountstore.Resolve[installationScopeStore](h.store)
 		if !ok || p.Record.InstalledAt.IsZero() {
 			return nil, extension.ErrIdentity
 		}

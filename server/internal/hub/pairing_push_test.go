@@ -2,29 +2,21 @@ package hub
 
 import (
 	"bytes"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apns"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 )
 
 func TestPairingPushToExistingDevice(t *testing.T) {
 	h := newTestHub(t)
 	h.store = newPairStore()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
 	sent := make(chan map[string]any, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	apnsKey := apnsKeyFor(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var payload map[string]any
 		if json.NewDecoder(r.Body).Decode(&payload) == nil {
 			select {
@@ -33,10 +25,8 @@ func TestPairingPushToExistingDevice(t *testing.T) {
 			}
 		}
 	}))
-	t.Cleanup(srv.Close)
-	h.push.direct = apns.NewWithKey(apnsConfig{KeyID: "K", TeamID: "T", Topic: "app.example"}, key)
-	h.push.direct.Base = srv.URL
-	h.push.devices["existing"] = Device{DeviceID: "existing", Name: "小王的手机", APNSToken: "example-token"}
+	testPush(h, withAPNs(apnsKey))
+	requireNoError(t, register(h.push, push.Device{DeviceID: "existing", Name: "小王的手机", APNSToken: "example-token"}))
 	code, _ := call(t, h.routes(), "POST", "/api/v1/auth/tokens", h.cfg.Token, `{"name":"小王的新手机","kind":"phone"}`)
 	if code != 200 {
 		t.Fatalf("pair status %d", code)

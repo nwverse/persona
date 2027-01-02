@@ -128,7 +128,11 @@ type Item struct {
 	Fold *Fold     `json:"fold,omitempty"`
 	// Notice: what made a user-role text not the user's (injected kind, source kind, "paste", "persona"…).
 	Notice string `json:"notice,omitempty"`
-	Cut    bool   `json:"cut,omitempty"` // the text was cut by the hub (full_size): the rest is not read
+	// Origin and SenderKind are optional per-message transport credentials when the Hub exposes them.
+	// They are not inferred from the session; an absent pair leaves a user-role item unresolved.
+	Origin     string `json:"origin,omitempty"`
+	SenderKind string `json:"sender_kind,omitempty"`
+	Cut        bool   `json:"cut,omitempty"` // the text was cut by the hub (full_size): the rest is not read
 	// Call pairs a tool call with its result (the tool_use id on both).
 	Call string `json:"call,omitempty"`
 }
@@ -142,7 +146,7 @@ type Fold struct {
 	Files  []string `json:"files,omitempty"`
 	Errors int      `json:"errors,omitempty"`
 	Tools  []string `json:"tool_names,omitempty"`
-	Known  bool     `json:"-"` // Errors and Tools were given
+	Known  bool     `json:"known,omitempty"` // Errors and Tools were given
 }
 
 // InteractionsQuery pages the ask_user history. Since and Before require hub paging support: until then the hub gives only the newest

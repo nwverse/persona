@@ -29,7 +29,7 @@ type RecoveryPort interface {
 // claim wins over restart-generated delivery text; recovery then retries after
 // that claim's honest outcome is durable instead of writing a competing
 // cancellation or blocking the complete delivery batch forever.
-func (f *journalFlow) FinishRecoveredEntry(p RecoveryPort, entry JournalEntry) error {
+func (f *JournalFlow) FinishRecoveredEntry(p RecoveryPort, entry JournalEntry) error {
 	current, found, err := f.Current(p, context.Background(), entry)
 	if err != nil || !found {
 		return err
@@ -85,7 +85,7 @@ func (f *journalFlow) FinishRecoveredEntry(p RecoveryPort, entry JournalEntry) e
 // closeAbsent closes the record of a journaled approval that is not pending, or adopts the end it already has. It runs
 // under the cards' lock (cardbook.Recover), so a restore cannot bring back what it closes. finalize says the entry is
 // done with.
-func (f *journalFlow) closeAbsent(p RecoveryPort, entry JournalEntry, historyStatus, journalStatus, by string, r proto.Resolution) (JournalEntry, bool, error) {
+func (f *JournalFlow) closeAbsent(p RecoveryPort, entry JournalEntry, historyStatus, journalStatus, by string, r proto.Resolution) (JournalEntry, bool, error) {
 	candidate := entry.JournalInteraction()
 	if recorder, ok := p.Store().(interactionRecorder); ok {
 		ctx, cancel := context.WithTimeout(context.Background(), p.HistoryTimeout())

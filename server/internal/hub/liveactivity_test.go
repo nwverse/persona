@@ -3,8 +3,6 @@ package hub
 import (
 	"context"
 	"crypto/ecdh"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -21,8 +19,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apns"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/relayproto"
@@ -188,7 +186,7 @@ func TestFleetStartRechecksAfterSlowClaim(t *testing.T) {
 						h.clients[&client{out: make(chan []byte, 64), phone: true, pushDevice: "phone"}] = struct{}{}
 						h.mu.Unlock()
 					case "disabled":
-						_ = h.push.setPrefs("phone", NotifyPrefs{LiveActivity: false})
+						_ = setPrefs(h.push, "phone", push.NotifyPrefs{LiveActivity: false})
 					case "rotated_start":
 						h.live.update("phone", func(v *db.LiveActivity) { v.PushToStartToken = "rotated" })
 					}
@@ -209,12 +207,8 @@ func TestFleetStartRechecksAfterSlowClaim(t *testing.T) {
 func testLive(t *testing.T) (*Hub, *fakeAPNs) {
 	h := newTestHub(t)
 	f := &fakeAPNs{gone: map[string]bool{}}
-	srv := httptest.NewServer(f)
-	t.Cleanup(srv.Close)
-	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	h.push.direct = apns.NewWithKey(apnsConfig{KeyID: "K", TeamID: "T", Topic: "app.example"}, key)
-	h.push.direct.Base = srv.URL
-	h.push.register(Device{DeviceID: "phone", Name: "phone", APNSToken: "devtok", Topic: "app.example"})
+	testPush(h, withAPNs(apnsKeyFor(t, f)))
+	register(h.push, push.Device{DeviceID: "phone", Name: "phone", APNSToken: "devtok", Topic: "app.example"})
 	h.store = newFleetStartStore()
 	return h, f
 }
@@ -413,7 +407,7 @@ func TestLiveActivityFlush(t *testing.T) {
 
 	// The app reports the started activity's token: updates go there, the device's settings decide the details.
 	la.update("phone", func(v *db.LiveActivity) { v.ActivityID, v.PushToken, v.StartedAt = "act1", "acttok", time.Now() })
-	if err := h.push.setPrefs("phone", NotifyPrefs{Input: true, Done: DoneLong, LiveActivity: true, LockDetails: true}); err != nil {
+	if err := setPrefs(h.push, "phone", push.NotifyPrefs{Input: true, Done: push.DoneLong, LiveActivity: true, LockDetails: true}); err != nil {
 		t.Fatal(err)
 	}
 	la.flush(working, true, false)
@@ -440,7 +434,7 @@ func TestLiveActivityFlush(t *testing.T) {
 	clock = clock.Add(fleetRefresh)
 	la.flush(working, false, false)
 	f.calls(t, 4)
-	_ = h.push.setPrefs("phone", NotifyPrefs{Input: true, Done: DoneLong, LiveActivity: false})
+	_ = setPrefs(h.push, "phone", push.NotifyPrefs{Input: true, Done: push.DoneLong, LiveActivity: false})
 	la.flush(FleetState{}, false, false)
 	la.flush(working, false, false)
 	time.Sleep(50 * time.Millisecond)
@@ -508,16 +502,16 @@ func TestManualLiveActivityPush(t *testing.T) {
 	if token == "" || topic == "" {
 		t.Skip("set PERSONA_LA_TOKEN and PERSONA_LA_TOPIC")
 	}
-	p := newPusher(dataDir(), nil, t.Logf)
-	if p.direct == nil {
+	key := push.OwnAPNs(dataDir(), t.Logf)
+	if key == nil {
 		t.Skip("no APNs key here")
 	}
+	p := push.NewPusher(push.Config{APNs: key, Logf: t.Logf})
 	now := time.Now()
 	st := FleetState{Phase: "needsYou", NeedsYou: 1, Working: 1, WorkingSince: float64(now.Add(-100 * time.Second).Unix()), Details: true,
 		Items: []FleetItem{{ID: "m/s9", Title: "APNs 推送", Place: "测试", Kind: proto.IxPermission, Detail: "Bash: echo hi", Interaction: "ix9", Since: float64(now.Unix())}}}
 	done := make(chan struct{})
-	p.logf = func(f string, a ...any) { t.Logf(f, a...) }
-	p.sendLiveActivity(Device{Name: "simulator", APNSEnv: "sandbox", Topic: topic}, token, pushapp.LiveActivityPayload("update", st, now), "10", func() { t.Error("token gone") })
+	p.SendLiveActivity(push.Device{Name: "simulator", APNSEnv: "sandbox", Topic: topic}, token, pushapp.LiveActivityPayload("update", st, now), "10", func() { t.Error("token gone") })
 	go func() { time.Sleep(3 * time.Second); close(done) }()
 	<-done
 }
@@ -538,7 +532,7 @@ func TestPrefsChangeResends(t *testing.T) {
 	if !h.live.ResendPending("phone") {
 		t.Fatal("a prefs change should force the next fleet push")
 	}
-	if p := h.push.prefs("phone"); !p.LockDetails || !p.LiveActivity {
+	if p := h.push.Prefs("phone"); !p.LockDetails || !p.LiveActivity {
 		t.Fatalf("%+v", p)
 	}
 }
@@ -603,18 +597,19 @@ func localFleetLoop(t *testing.T) (*Hub, *fleetPushSink, func()) {
 
 // localFleetLoopWith is localFleetLoop with prepare run on the hub after its devices are set up and before the loop
 // starts: a test changes what the loop reads (h.store) here, not while it runs.
-func localFleetLoopWith(t *testing.T, prepare func(h *Hub)) (*Hub, *fleetPushSink, func()) {
+func localFleetLoopWith(t *testing.T, prepare func(h *Hub), wiring ...func(*push.Config)) (*Hub, *fleetPushSink, func()) {
 	t.Helper()
 	h := newTestHub(t)
 	h.store = newFleetStartStore()
 	sink := &fleetPushSink{}
-	h.push.relay = &http.Client{Transport: sink}
+	testPush(h, wiring...)
+	setRelay(h, sink)
 	key, err := ecdh.P256().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"phone", "pad"} {
-		if err := h.push.register(Device{DeviceID: id, Name: id, Kind: "iphone", APNSToken: id + "-device",
+		if err := register(h.push, push.Device{DeviceID: id, Name: id, Kind: "iphone", APNSToken: id + "-device",
 			Topic: "app.example", PushKey: base64.StdEncoding.EncodeToString(key.PublicKey().Bytes()),
 			RelayURL: "https://relay.example", RelayGrant: "grant-" + id}); err != nil {
 			t.Fatal(err)
@@ -798,9 +793,9 @@ func TestFleetPrefsPartialLookAndReenable(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, sink, stop := localFleetLoop(t)
 		defer stop()
-		prefs := defaultPrefs()
+		prefs := push.DecodePrefs(nil)
 		prefs.Look = &FleetLook{Design: "visor", Light: 1, Dark: 2}
-		if err := h.push.setPrefs("phone", prefs); err != nil {
+		if err := setPrefs(h.push, "phone", prefs); err != nil {
 			t.Fatal(err)
 		}
 		reportLive(t, h, FleetState{Phase: "working", Working: 1}, FleetStats{})
@@ -808,7 +803,7 @@ func TestFleetPrefsPartialLookAndReenable(t *testing.T) {
 		time.Sleep(fleetCoalesce)
 		synctest.Wait()
 		putFleetPrefs(t, h, "phone", `{"look":{"light":3}}`)
-		if got := h.push.prefs("phone").Look; got == nil || got.Design != "visor" || got.Light != 3 || got.Dark != 2 {
+		if got := h.push.Prefs("phone").Look; got == nil || got.Design != "visor" || got.Light != 3 || got.Dark != 2 {
 			t.Fatalf("partial look lost its other fields: %+v", got)
 		}
 		if n := sink.count("phone", "liveactivity", "update"); n != 2 {
@@ -920,22 +915,22 @@ func TestFleetMetricsKeepsNewestForegroundState(t *testing.T) {
 
 func TestIslandSides(t *testing.T) {
 	cases := []struct {
-		p           IslandPrefs
+		p           push.IslandPrefs
 		left, right string
 	}{
-		{IslandPrefs{}, SlotStatus, SlotStatus},
-		{IslandPrefs{Preset: "a"}, SlotStatus, SlotStatus},
-		{IslandPrefs{Preset: "b"}, SlotStatus, SlotTPM},
-		{IslandPrefs{Preset: "c"}, SlotStatus, SlotTokens},
-		{IslandPrefs{Preset: "custom", Left: SlotAssistant, Right: SlotLoad}, SlotAssistant, SlotLoad},
-		{IslandPrefs{Preset: "custom", Left: "cost", Right: ""}, SlotStatus, SlotStatus},
+		{push.IslandPrefs{}, push.SlotStatus, push.SlotStatus},
+		{push.IslandPrefs{Preset: "a"}, push.SlotStatus, push.SlotStatus},
+		{push.IslandPrefs{Preset: "b"}, push.SlotStatus, push.SlotTPM},
+		{push.IslandPrefs{Preset: "c"}, push.SlotStatus, push.SlotTokens},
+		{push.IslandPrefs{Preset: "custom", Left: push.SlotAssistant, Right: push.SlotLoad}, push.SlotAssistant, push.SlotLoad},
+		{push.IslandPrefs{Preset: "custom", Left: "cost", Right: ""}, push.SlotStatus, push.SlotStatus},
 	}
 	for _, c := range cases {
-		if l, r := c.p.sides(); l != c.left || r != c.right {
+		if l, r := c.p.Sides(); l != c.left || r != c.right {
 			t.Errorf("%+v: %s / %s, want %s / %s", c.p, l, r, c.left, c.right)
 		}
 	}
-	if p := devicePrefs(json.RawMessage(`{"island":{"preset":"zz"}}`)); p.Island.Preset != "a" {
+	if p := push.DecodePrefs(json.RawMessage(`{"island":{"preset":"zz"}}`)); p.Island.Preset != "a" {
 		t.Errorf("unknown preset kept: %+v", p.Island)
 	}
 }
@@ -944,19 +939,19 @@ func TestIslandSides(t *testing.T) {
 // apple/Shared/FleetState.swift decodes. One that would bloat every push is dropped.
 func TestFleetLookForDevice(t *testing.T) {
 	look := &FleetLook{Design: "circuit", Light: 0xD4643F, Dark: 0xE8837C}
-	d := forDevice(FleetState{Phase: "working", Working: 1}, NotifyPrefs{Look: look}, FleetStats{})
+	d := forDevice(FleetState{Phase: "working", Working: 1}, push.NotifyPrefs{Look: look}, FleetStats{})
 	b, _ := json.Marshal(d)
 	if want := `"look":{"design":"circuit","light":13919295,"dark":15238012}`; !strings.Contains(string(b), want) {
 		t.Fatalf("got %s, want %s in it", b, want)
 	}
-	if d := forDevice(FleetState{}, defaultPrefs(), FleetStats{}); d.Look != nil {
+	if d := forDevice(FleetState{}, push.DecodePrefs(nil), FleetStats{}); d.Look != nil {
 		t.Fatalf("a device that told nothing gets no look: %+v", d.Look)
 	}
-	p := devicePrefs(json.RawMessage(`{"look":{"design":"visor","light":1,"dark":2,"package":"mint/r1"}}`))
+	p := push.DecodePrefs(json.RawMessage(`{"look":{"design":"visor","light":1,"dark":2,"package":"mint/r1"}}`))
 	if p.Look == nil || p.Look.Package != "mint/r1" {
 		t.Fatalf("stored look: %+v", p.Look)
 	}
-	if p := devicePrefs(json.RawMessage(`{"look":{"design":"` + strings.Repeat("x", 40) + `"}}`)); p.Look != nil {
+	if p := push.DecodePrefs(json.RawMessage(`{"look":{"design":"` + strings.Repeat("x", 40) + `"}}`)); p.Look != nil {
 		t.Fatalf("an oversized look kept: %+v", p.Look)
 	}
 }
@@ -967,22 +962,22 @@ func TestFleetForDevice(t *testing.T) {
 	st := FleetState{Phase: "working", Working: 1, Assistant: true, Items: []FleetItem{{
 		ID: "m/s", Kind: proto.IxPermission, Interaction: "ix", InteractionCreatedAt: "2026-11-25T01:02:03.123456789Z",
 	}}}
-	a := forDevice(st, defaultPrefs(), stats)
-	if a.Stats != nil || a.Assistant || a.Left != SlotStatus || a.Right != SlotStatus {
+	a := forDevice(st, push.DecodePrefs(nil), stats)
+	if a.Stats != nil || a.Assistant || a.Left != push.SlotStatus || a.Right != push.SlotStatus {
 		t.Fatalf("preset a: %+v", a)
 	}
 	if len(a.Items) != 1 || a.Items[0].Interaction != "" || a.Items[0].InteractionCreatedAt != "" {
 		t.Fatalf("details-off item retains an actionable occurrence: %+v", a.Items)
 	}
-	b := forDevice(st, NotifyPrefs{Island: IslandPrefs{Preset: "b"}, LockDetails: true}, stats)
+	b := forDevice(st, push.NotifyPrefs{Island: push.IslandPrefs{Preset: "b"}, LockDetails: true}, stats)
 	if b.Stats == nil || b.Stats.TPM != 12000 || b.Stats.Tokens != 0 || !b.Details {
 		t.Fatalf("preset b: %+v %+v", b, b.Stats)
 	}
-	c := forDevice(st, NotifyPrefs{Island: IslandPrefs{Preset: "custom", Left: SlotAssistant, Right: SlotLoad}}, stats)
+	c := forDevice(st, push.NotifyPrefs{Island: push.IslandPrefs{Preset: "custom", Left: push.SlotAssistant, Right: push.SlotLoad}}, stats)
 	if !c.Assistant || c.Stats == nil || len(c.Stats.Loads) != 1 || c.Stats.Loads[0].ID != "b" {
 		t.Fatalf("custom without a machine shows the busiest: %+v %+v", c, c.Stats)
 	}
-	c = forDevice(st, NotifyPrefs{Island: IslandPrefs{Preset: "custom", Left: SlotStatus, Right: SlotLoad, Machine: "a"}}, stats)
+	c = forDevice(st, push.NotifyPrefs{Island: push.IslandPrefs{Preset: "custom", Left: push.SlotStatus, Right: push.SlotLoad, Machine: "a"}}, stats)
 	if c.Stats.Loads[0].ID != "a" {
 		t.Fatalf("chosen machine: %+v", c.Stats)
 	}
@@ -999,11 +994,11 @@ func TestLiveActivityMetrics(t *testing.T) {
 	}
 	report(25000)
 	la.update("phone", func(v *db.LiveActivity) { v.ActivityID, v.PushToken, v.StartedAt = "act1", "acttok", now })
-	_ = h.push.setPrefs("phone", NotifyPrefs{Input: true, Done: DoneLong, LiveActivity: true, Island: IslandPrefs{Preset: "b"}})
+	_ = setPrefs(h.push, "phone", push.NotifyPrefs{Input: true, Done: push.DoneLong, LiveActivity: true, Island: push.IslandPrefs{Preset: "b"}})
 	working := FleetState{Phase: "working", Working: 1}
 	la.flush(working, false, false)
 	c := f.calls(t, 1)
-	if c[0].State.Right != SlotTPM || c[0].State.Stats == nil || c[0].State.Stats.TPM == 0 {
+	if c[0].State.Right != push.SlotTPM || c[0].State.Stats == nil || c[0].State.Stats.TPM == 0 {
 		t.Fatalf("state carries the TPM: %+v", c[0].State)
 	}
 	// The assistant starting is not on this device's island: no push.
@@ -1027,7 +1022,7 @@ func fleetClock(t *testing.T) (*Hub, *fakeAPNs, *time.Time) {
 	clock := time.Unix(1_800_000_000, 0)
 	h.live.SetClock(func() time.Time { return clock })
 	h.live.update("phone", func(v *db.LiveActivity) { v.ActivityID, v.PushToken, v.StartedAt = "act1", "acttok", clock })
-	if err := h.push.setPrefs("phone", NotifyPrefs{Input: true, Done: DoneLong, LiveActivity: true}); err != nil {
+	if err := setPrefs(h.push, "phone", push.NotifyPrefs{Input: true, Done: push.DoneLong, LiveActivity: true}); err != nil {
 		t.Fatal(err)
 	}
 	return h, f, &clock
@@ -1243,10 +1238,10 @@ func TestSessionsSentOnce(t *testing.T) {
 func TestFleetRefreshPerDevice(t *testing.T) {
 	h, f, clock := fleetClock(t)
 	la := h.live
-	h.push.register(Device{DeviceID: "pad", Name: "pad", APNSToken: "padtok", Topic: "app.example"})
+	register(h.push, push.Device{DeviceID: "pad", Name: "pad", APNSToken: "padtok", Topic: "app.example"})
 	la.update("pad", func(v *db.LiveActivity) { v.ActivityID, v.PushToken, v.StartedAt = "act2", "padact", *clock })
-	if err := h.push.setPrefs("pad", NotifyPrefs{Input: true, Done: DoneLong, LiveActivity: true,
-		Island: IslandPrefs{Preset: "custom", Left: SlotStatus, Right: SlotAssistant}}); err != nil {
+	if err := setPrefs(h.push, "pad", push.NotifyPrefs{Input: true, Done: push.DoneLong, LiveActivity: true,
+		Island: push.IslandPrefs{Preset: "custom", Left: push.SlotStatus, Right: push.SlotAssistant}}); err != nil {
 		t.Fatal(err)
 	}
 	sentAt := func(device string) time.Time {
@@ -1309,10 +1304,10 @@ func TestFleetRefreshPerDevice(t *testing.T) {
 func TestFleetAssistantHoldsActivity(t *testing.T) {
 	h, f, clock := fleetClock(t)
 	la := h.live
-	h.push.register(Device{DeviceID: "pad", Name: "pad", APNSToken: "padtok", Topic: "app.example"})
+	register(h.push, push.Device{DeviceID: "pad", Name: "pad", APNSToken: "padtok", Topic: "app.example"})
 	la.update("pad", func(v *db.LiveActivity) { v.ActivityID, v.PushToken, v.StartedAt = "act2", "padact", *clock })
-	showing := NotifyPrefs{Input: true, Done: DoneLong, LiveActivity: true, Island: IslandPrefs{Preset: "custom", Left: SlotStatus, Right: SlotAssistant}}
-	if err := h.push.setPrefs("pad", showing); err != nil {
+	showing := push.NotifyPrefs{Input: true, Done: push.DoneLong, LiveActivity: true, Island: push.IslandPrefs{Preset: "custom", Left: push.SlotStatus, Right: push.SlotAssistant}}
+	if err := setPrefs(h.push, "pad", showing); err != nil {
 		t.Fatal(err)
 	}
 	// pushes counts the fake APNs calls to token with event, waiting up to 2 s for want of them (pushes go out on
@@ -1342,9 +1337,9 @@ func TestFleetAssistantHoldsActivity(t *testing.T) {
 	la.flush(FleetState{Phase: "working", Working: 1, Items: []FleetItem{{ID: "m/a", Title: "api", Kind: "working"}}}, false, false)
 	f.calls(t, 2)
 	// A device that could have one push-started: whether only the assistant should start one is not decided yet.
-	h.push.register(Device{DeviceID: "mini", Name: "mini", APNSToken: "minitok", Topic: "app.example"})
+	register(h.push, push.Device{DeviceID: "mini", Name: "mini", APNSToken: "minitok", Topic: "app.example"})
 	la.update("mini", func(v *db.LiveActivity) { v.PushToStartToken = "minip2s" })
-	if err := h.push.setPrefs("mini", showing); err != nil {
+	if err := setPrefs(h.push, "mini", showing); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1403,15 +1398,15 @@ func TestFleetAssistantHoldsActivity(t *testing.T) {
 func TestFleetClearsWhenTheLastRequestGoes(t *testing.T) {
 	h, f, clock := fleetClock(t)
 	la := h.live
-	h.push.register(Device{DeviceID: "pad", Name: "pad", APNSToken: "padtok", Topic: "app.example"})
+	register(h.push, push.Device{DeviceID: "pad", Name: "pad", APNSToken: "padtok", Topic: "app.example"})
 	la.update("pad", func(v *db.LiveActivity) { v.ActivityID, v.PushToken, v.StartedAt = "act2", "padact", *clock })
-	showing := NotifyPrefs{Input: true, Done: DoneLong, LiveActivity: true, Island: IslandPrefs{Preset: "custom", Left: SlotStatus, Right: SlotAssistant}}
-	if err := h.push.setPrefs("pad", showing); err != nil {
+	showing := push.NotifyPrefs{Input: true, Done: push.DoneLong, LiveActivity: true, Island: push.IslandPrefs{Preset: "custom", Left: push.SlotStatus, Right: push.SlotAssistant}}
+	if err := setPrefs(h.push, "pad", showing); err != nil {
 		t.Fatal(err)
 	}
 	// A device with only a push-to-start token gets no activity started to show that nothing is left.
-	h.push.register(Device{DeviceID: "mini", Name: "mini", APNSToken: "minitok", Topic: "app.example"})
-	if err := h.push.setPrefs("mini", NotifyPrefs{Input: true, Done: DoneLong, LiveActivity: true}); err != nil {
+	register(h.push, push.Device{DeviceID: "mini", Name: "mini", APNSToken: "minitok", Topic: "app.example"})
+	if err := setPrefs(h.push, "mini", push.NotifyPrefs{Input: true, Done: push.DoneLong, LiveActivity: true}); err != nil {
 		t.Fatal(err)
 	}
 	// last is the latest of the n calls (waited for) that went to token with event, and how many did.

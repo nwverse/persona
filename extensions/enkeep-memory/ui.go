@@ -23,15 +23,18 @@ const reviewPriority = "priority"
 
 // page is the main page's state.
 type page struct {
-	Tab   string `json:"tab,omitempty"`   // the v4 tabs (page_v4.go), or an older one: rules | judgement | memory | fact | knowledge | graph
-	Open  string `json:"open,omitempty"`  // a proposal (K-…), an item (i-…), a node (n-… / me), a run; v4: e:<entry>, card:<person>, types:<facet>, onboarding, rulebooks, rb:<slug>[:new|:preview|:history], rbe:<slug>/<id>
-	Class string `json:"class,omitempty"` //
-	Facet string `json:"facet,omitempty"` // the facets tab's facet
-	Check string `json:"check,omitempty"` // the check page's part: u1…u8, f1
-	Sub   string `json:"sub,omitempty"`   // the check part's card (U7) or source (U8), or list pagination offset
-	Show  string `json:"show,omitempty"`  // "reported": a card with its reported-only lines unfolded; rulebook filter, or "priority" on Review
-	Query string `json:"q,omitempty"`     // people tab or rulebook search query
-	FB    string `json:"fb,omitempty"`    // transient in-memory feedback ID for managed rulebook or review batch actions
+	Tab        string         `json:"tab,omitempty"`   // the v4 tabs (page_v4.go), or an older one: rules | judgement | memory | fact | knowledge | graph
+	Open       string         `json:"open,omitempty"`  // a proposal (K-…), an item (i-…), a node (n-… / me), a run; v4: e:<entry>, card:<person>, types:<facet>, onboarding, rulebooks, rb:<slug>[:new|:preview|:history], rbe:<slug>/<id>
+	Class      string         `json:"class,omitempty"` //
+	Facet      string         `json:"facet,omitempty"` // the facets tab's facet
+	Check      string         `json:"check,omitempty"` // the check page's part: u1…u8, f1
+	Sub        string         `json:"sub,omitempty"`   // check detail/source and review-only offsets
+	Pos        map[string]int `json:"pos,omitempty"`   // list name -> offset; each list owns its position
+	From       *page          `json:"from,omitempty"`  // previous browsing layer for old clients
+	PartFilter string         `json:"pf,omitempty"`    // person-card part filter
+	Show       string         `json:"show,omitempty"`  // "reported": a card with its reported-only lines unfolded; rulebook filter, or "priority" on Review
+	Query      string         `json:"q,omitempty"`     // people tab or rulebook search query
+	FB         string         `json:"fb,omitempty"`    // transient in-memory feedback ID for managed rulebook or review batch actions
 	// PR 2 review queue. Batch is "" (group list), "select" (multi-choice picker)
 	// or "confirm" (change list before apply). The selected ids and their content
 	// fingerprints live in an in-memory session keyed by BID: the 16 KiB state cap
@@ -303,7 +306,7 @@ func (a *app) listPage(t tr, s page) *wire.View {
 						break
 					}
 					rows = append(rows, wire.Component{Type: wire.ComponentRow, Title: short(e.Shown(), 60),
-						Subtitle: fmt.Sprintf("%s · %s · %d 次 · %d 个活跃天", f, e.Grain, e.Count, st.EntryActiveDaysCount(e)),
+						Subtitle: fmt.Sprintf("%s · %s · %d 次 · %d 个活跃天", t.facetLabel(f), t.grainLabel(e.Grain), e.Count, st.EntryActiveDaysCount(e)),
 						Badge:    &wire.Badge{Text: statusLabel[string(e.Status)]}, Action: ext.Open("open:"+e.ID, "", page{Tab: s.Tab, Open: "e:" + e.ID}, short(e.Shown(), 20))})
 				}
 			}
@@ -409,6 +412,11 @@ func (a *app) proposalPage(t tr, s page) *wire.View {
 		acts = append(acts, button("都不对", "reject", ""))
 	case p.Shadow && curate.ProposalKinds[p.Kind].KB:
 		acts = append(acts, button("对", "right", ""), button("不对", "wrong", ""))
+	case p.Kind == "not_a_person":
+		acts = append(acts, button(t.s("移出焦点名单", "Exclude from Focus Roster"), "accept", t.s(
+			"停止为这个联系人计分并移出焦点名单？可以撤销。",
+			"Exclude this contact from scoring and the Focus Roster? You can undo this.",
+		)), button("不改", "reject", ""), button("稍后", "later", ""))
 	default:
 		acts = append(acts, button("接受", "accept", "按这条改知识库？能撤销。"))
 		if ch.PinLine != "" {
@@ -599,6 +607,76 @@ func (a *app) runPage(s page) *wire.View {
 	return &wire.View{Title: "不见了", Sections: []wire.Section{{Items: []wire.Component{{Type: wire.ComponentEmpty, Title: "这次运行不见了"}}}}}
 }
 
+func pushFrom(dest, from page) page {
+	var chain []page
+	for p := &from; p != nil && len(chain) < 8; p = p.From {
+		chain = append(chain, *p)
+	}
+	if len(chain) == 8 {
+		chain = chain[:7] // keep the seven nearest layers; drop only the oldest.
+	}
+	for i := len(chain) - 1; i >= 0; i-- {
+		if i == len(chain)-1 {
+			chain[i].From = nil
+		} else {
+			chain[i].From = &chain[i+1]
+		}
+	}
+	if len(chain) > 0 {
+		dest.From = &chain[0]
+	}
+	return dest
+}
+
+func popPage(s *page) bool {
+	if s == nil || s.From == nil {
+		return false
+	}
+	prev := *s.From
+	*s = prev
+	return true
+}
+
+type browsingAction func(a *app, s *page, values map[string]string, t tr) (string, bool, error)
+
+var browsingActions = map[string]browsingAction{
+	"facet": func(_ *app, s *page, v map[string]string, _ tr) (string, bool, error) {
+		*s = page{Tab: tabFacets, Facet: v["facet"]}
+		return "", true, nil
+	},
+	"facet:chart": func(_ *app, s *page, v map[string]string, _ tr) (string, bool, error) {
+		mode := chartModeCount
+		if v["chart_mode"] == chartModeShare {
+			mode = chartModeShare
+		}
+		*s = page{Tab: tabFacets, Class: mode}
+		return "", true, nil
+	},
+	"check": func(_ *app, s *page, v map[string]string, _ tr) (string, bool, error) {
+		*s = page{Tab: tabCheck, Check: v["check"]}
+		return "", true, nil
+	},
+	"people:search": browseSearch, "entry:search": browseSearch, "card:search": browseSearch,
+	"card:filter": func(_ *app, s *page, v map[string]string, _ tr) (string, bool, error) {
+		s.PartFilter, s.Pos = v["part"], nil
+		return "", true, nil
+	},
+}
+
+func browseSearch(_ *app, s *page, values map[string]string, _ tr) (string, bool, error) {
+	s.Query = strings.TrimSpace(values["q"])
+	s.Pos, s.FB = nil, ""
+	return "", true, nil
+}
+
+func isReadOnlyPageAction(act string) bool {
+	switch act {
+	case "", "tab", "back":
+		return true
+	}
+	return browsingActions[act] != nil || browsingPageSize(pagerScope(act)) > 0 || isRulebookAction(act) || isReviewBrowseAction(act)
+}
+
 func (a *app) homeAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult, error) {
 	var s page
 	_ = r.DecodeState(&s)
@@ -621,7 +699,7 @@ func (a *app) homeAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionRes
 	popDetail := false
 	// Everything but moving around or Hub-only rulebook operations changes local state.json, which a run holds for
 	// minutes: say so instead of waiting (the hub gives up after 20 seconds), and take a new snapshot after the change.
-	changes := r.Action != "tab" && r.Action != "back" && r.Action != "facet" && r.Action != "facet:chart" && r.Action != "check" && r.Action != "people:search" && !isRulebookAction(r.Action) && !isReviewBrowseAction(r.Action)
+	changes := !isReadOnlyPageAction(r.Action)
 	if changes {
 		doneWrite := a.beginWrite()
 		defer doneWrite()
@@ -647,7 +725,8 @@ func (a *app) homeAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionRes
 		if s.Tab == tabReview && s.Show == reviewPriority {
 			s.Show = ""
 		}
-		s.Tab, s.Facet, s.Sub, s.Open, s.FB = r.Values["tab"], "", "", "", ""
+		tab := r.Values["tab"]
+		s.Tab = tab
 		if s.BID != "" {
 			a.dropReviewBatch(s.BID)
 		}
@@ -655,7 +734,11 @@ func (a *app) homeAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionRes
 			a.dropReviewTicket(s.TID)
 		}
 		s.Batch, s.BID, s.TID, s.BatchAct, s.ReturnGroup, s.BaseSub = "", "", "", "", "", ""
+		s = page{Tab: tab}
 	case act == "back":
+		if popPage(&s) {
+			break
+		}
 		switch {
 		case s.Open == "health" && legacyUI(r.UIVersion):
 			s = page{Tab: tabStart, Open: "manage"}
@@ -697,7 +780,7 @@ func (a *app) homeAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionRes
 		toast = "记下了"
 	case strings.HasPrefix(act, "own:"):
 		toast, err = c.Own(strings.TrimPrefix(s.Open, "e:"), strings.TrimPrefix(act, "own:"), r.Values["text"])
-		if err == nil && strings.HasSuffix(act, ":delete") {
+		if err == nil && strings.HasSuffix(act, ":delete") && !popPage(&s) {
 			s.Open = ""
 		}
 	case act == "ack":
@@ -1352,6 +1435,16 @@ func (a *app) healthV05Section(st *store.State) (wire.Section, bool) {
 	}
 	_, traces := a.exitTraces(st)
 	topExcl := memsrc.TopExcludedTraces(traces, 20)
+	if a.standingProfile() == memsrc.StandingProfileNucleus4K {
+		if s, ok := a.nucleus4KStandingSummary(); ok {
+			items = append(items, secondary(fmt.Sprintf(
+				"Nucleus 常驻：%d 条 / %d B（主线告警 %d B，超线=%t）；其他对话 %d 条 / %d B（告警 %d B，超线=%t）",
+				s.Count, s.Bytes, s.MainWarnBytes, s.OverMain,
+				s.OtherCount, s.OtherBytes, s.OtherWarnBytes, s.OverOther)))
+		} else {
+			items = append(items, secondary("Nucleus 常驻：读取失败，暂时无法统计。"))
+		}
+	}
 	if len(topExcl) > 0 {
 		var rows [][]string
 		for _, ti := range topExcl {

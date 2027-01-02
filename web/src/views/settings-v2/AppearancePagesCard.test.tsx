@@ -524,7 +524,36 @@ describe("AppearancePagesCard (unified SidebarPagesGroup, #44725)", () => {
     expect(row("inbox").dataset.pageState).toBe("hidden");
   });
 
-  it("supports drag-and-drop across groups and group rename/remove with Undo", async () => {
+  it("keeps extension pages visible unless omitted on an online v1-only hub", async () => {
+    const hub = await connectHub({
+      features: ["navigation_sidebar_visibility_v1"],
+      initialOmitted: ["p:demo-ext/board"],
+    });
+    await renderCard();
+
+    // Unomitted extension page stays visible without being listed in localEnabledNavPages;
+    // omitted extension page stays hidden; built-in pages still stay hidden until opted in.
+    expect(row("p:work-ext/wiki").dataset.pageState).toBe("sidebar");
+    expect(row("p:demo-ext/board").dataset.pageState).toBe("hidden");
+    expect(row("inbox").dataset.pageState).toBe("hidden");
+
+    // Hiding an extension page on a v1-only hub writes omit_page.
+    await act(async () => option("p:work-ext/wiki", "hidden").click());
+    await flush();
+    expect(hub.patchCalls).toEqual([{ op: "omit_page", page: "p:work-ext/wiki" }]);
+    expect(row("p:work-ext/wiki").dataset.pageState).toBe("hidden");
+
+    // Showing an omitted extension page on a v1-only hub writes restore_page.
+    await act(async () => option("p:demo-ext/board", "sidebar").click());
+    await flush();
+    expect(hub.patchCalls).toEqual([
+      { op: "omit_page", page: "p:work-ext/wiki" },
+      { op: "restore_page", page: "p:demo-ext/board" },
+    ]);
+    expect(row("p:demo-ext/board").dataset.pageState).toBe("sidebar");
+  });
+
+  it("supports drag-and-drop across groups and group removal without a toast", async () => {
     await renderCard();
     await act(async () => option("inbox", "sidebar").click());
     await act(async () => option("p:work-ext/wiki", "sidebar").click());
@@ -552,19 +581,18 @@ describe("AppearancePagesCard (unified SidebarPagesGroup, #44725)", () => {
     const workGroup = group().querySelector<HTMLElement>('[data-page-group="work-suite"]')!;
     expect(workGroup.contains(row("inbox"))).toBe(true);
 
-    // Remove the Work Suite group and restore it via Undo
+    // Remove the Work Suite group directly without showing a toast
+    const undoButtonsBefore = [...document.body.querySelectorAll<HTMLButtonElement>("button")]
+      .filter((b) => b.textContent?.trim() === t("settings.sidebar_groups_undo")).length;
     const removeBtn = workGroup.querySelector<HTMLButtonElement>(
       `button[aria-label="${t("settings.sidebar_groups_remove", { name: "Work Suite" })}"]`,
     )!;
     await act(async () => removeBtn.click());
     await flush();
     expect(group().querySelector('[data-page-group="work-suite"]')).toBeNull();
-
-    const undoBtn = [...document.body.querySelectorAll<HTMLButtonElement>("button")]
-      .filter((b) => b.textContent?.trim() === t("settings.sidebar_groups_undo"))
-      .at(-1)!;
-    await act(async () => undoBtn.click());
-    await flush();
-    expect(group().querySelector('[data-page-group="work-suite"]')?.contains(row("inbox"))).toBe(true);
+    expect(row("inbox")).toBeDefined();
+    const undoButtonsAfter = [...document.body.querySelectorAll<HTMLButtonElement>("button")]
+      .filter((b) => b.textContent?.trim() === t("settings.sidebar_groups_undo")).length;
+    expect(undoButtonsAfter).toBe(undoButtonsBefore);
   });
 });

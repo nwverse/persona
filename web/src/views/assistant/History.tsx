@@ -305,7 +305,7 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
         <IconButton icon="sidebar" label={t("assistant-history.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          <h1 className="min-w-0 truncate text-[14px] font-semibold text-ink">{archivedView ? t("assistant-history.archived_chip") : filter === "external" ? t("shellswitch.external") : t("sidebar.all_chats")}</h1>
+          <h1 className="min-w-0 truncate text-card-title font-semibold text-ink">{archivedView ? t("assistant-history.archived_chip") : filter === "external" ? t("shellswitch.external") : t("sidebar.all_chats")}</h1>
           {(total > 0 || assistant?.sidebar?.unarchived_chat_count === 0) && !archivedView && (
             <GroupCount n={total} label={t("sidebar.unarchived_chat_count", { count: total })} className="shrink-0" />
           )}

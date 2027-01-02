@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -81,23 +80,17 @@ func TestFacetJudgementAndWorkflowManyTypesSchemaAndPaging(t *testing.T) {
 	for _, f := range []entry.Facet{entry.Judgement, entry.Workflow} {
 		for _, locale := range []string{"zh-Hans", "en"} {
 			v0, _ := render(t, a, page{Tab: tabFacets, Facet: string(f)}, locale)
-			var nextState page
 			foundMore := false
 			for _, act := range wire.Actions(v0) {
-				if act.ID == "open:facet:more" && act.Push != nil {
+				if act.ID == "facet:next" {
 					foundMore = true
-					if err := json.Unmarshal([]byte(act.Push.State), &nextState); err != nil {
-						t.Fatalf("decode facet next state: %v", err)
-					}
 				}
 			}
 			if !foundMore {
-				t.Fatalf("expected pagination row on facet %s (%s) with 420 types", f, locale)
+				t.Fatalf("expected pager on facet %s (%s) with 420 types", f, locale)
 			}
-			if nextState.Sub == "" {
-				t.Fatalf("expected non-empty Sub offset for facet %s (%s)", f, locale)
-			}
-			render(t, a, nextState, locale)
+			_, next := act(t, a, page{Tab: tabFacets, Facet: string(f)}, "facet:next", map[string]string{"to": "40"}, locale)
+			render(t, a, next, locale)
 		}
 	}
 }

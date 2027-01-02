@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/execpoolhost"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -350,15 +351,19 @@ func TestExecutionPoolStickyContinuesAndAdmissionCap(t *testing.T) {
 	}
 
 	// 2. Sticky continuation: applyTaskPool prefers the previous todo's linked agent machine (m2).
-	s.todos.mu.Lock()
-	if s.todos.todos == nil {
-		s.todos.todos = map[string]*Todo{}
+	seedTodoMap(s, map[string]*todobook.Todo{"todo_prev": {
+		ID: "todo_prev",
+	}})
+	_, err := s.book().LinkAgent(ctx, todobook.NewAgentLinkRequest(
+		todobook.WithAgentLinkRequestTodoID("todo_prev"),
+		todobook.WithAgentLinkRequestMachineID("m2"),
+		todobook.WithAgentLinkRequestSessionID("s_prev"),
+		todobook.WithAgentLinkRequestSource("test"),
+		todobook.WithAgentLinkRequestStoreLink(func(time.Time) ([]string, error) { return nil, nil }),
+	))
+	if err != nil {
+		t.Fatalf("seed continuation agent: %v", err)
 	}
-	s.todos.todos["todo_prev"] = &Todo{
-		ID:     "todo_prev",
-		Agents: []TodoAgent{{MachineID: "m2", SessionID: "s_prev"}},
-	}
-	s.todos.mu.Unlock()
 	contTask := PlanTask{Pool: "coding", Continues: "todo_prev"}
 	if err := s.applyTaskPool(ctx, &contTask); err != nil {
 		t.Fatalf("applyTaskPool continues: %v", err)
@@ -368,8 +373,8 @@ func TestExecutionPoolStickyContinuesAndAdmissionCap(t *testing.T) {
 	}
 
 	// 3. Pool concurrency cap integrates with admission limits + claimIfAllowed.
-	lim := s.withPoolLimit(ctx, admissionLimits{DirectionCap: 8}, "coding", "gw-codex")
-	if len(lim.Groups) != 1 || lim.Groups[0].Name() != "pool:coding" || lim.Groups[0].Cap() != 1 {
+	lim := s.withPoolLimit(ctx, admissionLimits{}.WithDirectionCap(8), "coding", "gw-codex")
+	if len(lim.Groups()) != 1 || lim.Groups()[0].Name() != "pool:coding" || lim.Groups()[0].Cap() != 1 {
 		t.Fatalf("withPoolLimit = %+v", lim)
 	}
 	release1, why1 := s.claimIfAllowed(ctx, "m1", "", lim)
@@ -637,7 +642,7 @@ func TestExecutionPoolResolveMixedHeadroom(t *testing.T) {
 		f.devices = append(f.devices, Device{ID: machine, Online: true})
 		f.sessions[machine] = nil
 		seen[machine] = []proto.Launcher{{Name: "codex", Agent: "codex"}}
-		channel := proto.ChannelConfig{Name: machine, BaseURL: "https://gateway.example.com", Share: "selected", ScopeMachines: []string{machine},
+		channel := proto.ChannelConfig{Name: machine, BaseURL: "https://gateway.example.com", APIKey: fakeKey, Share: "selected", ScopeMachines: []string{machine},
 			Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolOpenAIResponses}}, Models: []proto.ChannelModel{{Canonical: "m1"}},
 			Quota: &proto.ChannelQuota{Source: machine, Provider: "codex"}}
 		if err := s.models().SaveChannel(t.Context(), channel, nil); err != nil {

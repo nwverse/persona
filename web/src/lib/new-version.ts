@@ -185,18 +185,23 @@ export function newVersionChecker(deps: NewVersionDeps) {
   let prepared = false;
   let told = false;
   let gone = false;
-  const reloadNow = () => {
+  const reloadNow = (manual = false) => {
     if (gone) return;
     gone = true;
-    setBuildWaiting(false);
-    deps.reload();
+    const reload = () => {
+      setBuildWaiting(false);
+      deps.reload();
+    };
+    // The button bypasses preparation, so the worker may still have the previous build.
+    if (manual) reloadClearingShell(reload, "new-build-ready");
+    else reload();
   };
   const tick = () => {
     if (!target || target === "unavailable" || gone || checking || clientCompatRefusal()) return;
     const calm = deps.calm();
     if (!told && (deps.gate || !mayReload(calm))) {
       told = true;
-      deps.notify(reloadNow, calm.held);
+      deps.notify(() => reloadNow(true), calm.held);
     }
     if (!prepared || gone) return;
     if (!deps.gate) {
@@ -310,6 +315,12 @@ export function webReloadPending(): boolean {
   return webVersion?.waiting() === true || compatReload?.pending() === true;
 }
 
+/** Reloads for a new build via reloadClearingShell (bounded SW update + stale shell clear). */
+export function reloadForNewVersion(running: string, reload?: () => void): void {
+  recordReloadReason("new-build-ready", `entry=${running}`);
+  reloadClearingShell(reload, "new-build-ready");
+}
+
 function begin(notify: (reloadNow: () => void, held?: string) => void) {
   if (!import.meta.env.PROD || typeof document === "undefined") return;
   const running = runningEntry(document);
@@ -326,10 +337,7 @@ function begin(notify: (reloadNow: () => void, held?: string) => void) {
     prepare: prepareShell,
     gate: readinessGate,
     calm: pageCalm,
-    reload: () => {
-      recordReloadReason("new-build-ready", `entry=${running}`);
-      location.reload();
-    },
+    reload: () => reloadForNewVersion(running),
     notify,
     now: () => Date.now(),
   });

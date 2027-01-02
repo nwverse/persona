@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/pushcrypto"
 	"github.com/nwverse/persona/server/internal/relayproto"
 )
@@ -67,17 +68,17 @@ func TestWidgetWakePushes(t *testing.T) {
 			t.Fatal(err)
 		}
 		sink := &widgetWakeSink{key: key}
-		h.push.relay = &http.Client{Transport: sink}
+		setRelay(h, sink)
 		publicKey := base64.StdEncoding.EncodeToString(key.PublicKey().Bytes())
 		for _, id := range []string{"phone", "other"} {
-			if err := h.push.register(Device{DeviceID: id, Name: id, APNSToken: id + "-token",
+			if err := register(h.push, push.Device{DeviceID: id, Name: id, APNSToken: id + "-token",
 				Topic: "app.example", PushKey: publicKey, RelayURL: "https://relay.example", RelayGrant: "grant-" + id}); err != nil {
 				t.Fatal(err)
 			}
 		}
-		prefs := devicePrefs(nil)
+		prefs := push.DecodePrefs(nil)
 		prefs.Widgets = true
-		if err := h.push.setPrefsBy("phone", "", prefs); err != nil {
+		if err := setPrefsBy(h.push, "phone", "", prefs); err != nil {
 			t.Fatal(err)
 		}
 		clock := time.Date(2026, 11, 12, 9, 0, 0, 0, time.UTC)
@@ -207,15 +208,15 @@ func TestWidgetWakeIntakeNotSentBeforePhoneLeft(t *testing.T) {
 			t.Fatal(err)
 		}
 		sink := &widgetWakeSink{key: key}
-		h.push.relay = &http.Client{Transport: sink}
-		if err := h.push.register(Device{DeviceID: "phone", Name: "phone", APNSToken: "phone-token", Topic: "app.example",
+		setRelay(h, sink)
+		if err := register(h.push, push.Device{DeviceID: "phone", Name: "phone", APNSToken: "phone-token", Topic: "app.example",
 			PushKey: base64.StdEncoding.EncodeToString(key.PublicKey().Bytes()), RelayURL: "https://relay.example",
 			RelayGrant: "grant-phone"}); err != nil {
 			t.Fatal(err)
 		}
-		prefs := devicePrefs(nil)
+		prefs := push.DecodePrefs(nil)
 		prefs.Widgets = true
-		if err := h.push.setPrefsBy("phone", "", prefs); err != nil {
+		if err := setPrefsBy(h.push, "phone", "", prefs); err != nil {
 			t.Fatal(err)
 		}
 		clock := time.Date(2026, 11, 12, 9, 0, 0, 0, time.UTC)

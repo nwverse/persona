@@ -48,17 +48,26 @@ func ownConversations(tasks []Task, runs []ScheduleRun) map[string]string {
 	return own
 }
 
-// RunsScheduledTask: session is a scheduled task's own conversation (Task.RunSessionID).
+// RunsScheduledTask: session is a scheduled task's own conversation (Task.RunSessionID), or one it is starting.
 func (s *Component) RunsScheduledTask(ctx context.Context, session string) bool {
+	scheduled, _ := s.scheduledSession(ctx, session)
+	return scheduled
+}
+
+// scheduledSession distinguishes an unreadable schedule from an ordinary conversation.
+func (s *Component) scheduledSession(ctx context.Context, session string) (bool, error) {
 	sc, err := s.LockedSchedule(ctx)
 	if err != nil {
-		return false
+		return false, err
 	}
 	defer sc.Mu.Unlock()
+	if session == "" {
+		return false, nil
+	}
 	for _, t := range sc.Tasks {
 		if t.RunSessionID == session {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return sc.startingOwnLocked(session, s.scheduleNow()), nil
 }

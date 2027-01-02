@@ -6,15 +6,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 )
 
-func legacyApprovalDraft(it *InboxItem) {
+func legacyApprovalDraft(it *record.InboxItem) {
 	g := it.Suggestion
-	it.Agent = &InboxAgent{State: AgentDrafted, Draft: g.Text, Note: g.Note, DraftedAt: &g.At}
+	it.Agent = &record.InboxAgent{State: record.AgentDrafted, Draft: g.Text, Note: g.Note, DraftedAt: &g.At}
 	it.Suggestion = nil
 }
 
@@ -29,9 +30,9 @@ func TestInboxReplyApprovalLegacyWarningSurvivesRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			now := time.Now().UTC()
-			it := &InboxItem{ID: "legacy-approval", Source: "example", Tier: TierAction, Last: "a",
-				UpdatedAt: now.Add(-20 * time.Hour), Suggestion: &InboxSuggestion{
-					Version: 1, Kind: SuggestReply, Text: "The prepared answer.", Note: "Original explanation",
+			it := &record.InboxItem{ID: "legacy-approval", Source: "example", Tier: record.TierAction, Last: "a",
+				UpdatedAt: now.Add(-20 * time.Hour), Suggestion: &record.InboxSuggestion{
+					Version: 1, Kind: record.SuggestReply, Text: "The prepared answer.", Note: "Original explanation",
 					At: now.Add(-4 * time.Hour)},
 				Connector: &InboxConnector{Thread: "legacy-thread", URL: "https://example.com/messages/legacy"}}
 			legacyApprovalDraft(it)
@@ -41,7 +42,7 @@ func TestInboxReplyApprovalLegacyWarningSurvivesRestart(t *testing.T) {
 			s.inbox.Hold()
 			s.inbox.look().Items()[it.ID] = it
 			s.inbox.Release()
-			if failed := s.saveInbox(ctx, []*InboxItem{it}); failed[it.ID] {
+			if failed := s.inbox.Save(ctx, s.inbox.inboxRefs([]*record.InboxItem{it})); failed[it.ID] {
 				t.Fatal("could not store the original legacy draft")
 			}
 			if clock == "draft time" {
@@ -57,7 +58,7 @@ func TestInboxReplyApprovalLegacyWarningSurvivesRestart(t *testing.T) {
 				!strings.Contains(it.Agent.Note, "20") {
 				t.Errorf("legacy draft lost its visible waiting-time warning: agent=%+v, current=%+v", it.Agent, g)
 			}
-			if !it.Urgent || it.NowKey() != NowConfirmReply ||
+			if !it.Urgent || it.NowKey() != record.NowConfirmReply ||
 				it.Chain[len(it.Chain)-1].Detail != it.Connector.URL {
 				t.Errorf("legacy reminder lost its existing Needs you home or source: %+v", it.Listed())
 			}
@@ -107,7 +108,7 @@ func TestInboxReplyApprovalLegacyFailedSaveProtectsNote(t *testing.T) {
 			case "new note":
 				it.Agent.Note = "New explanation"
 			case "new agent":
-				it.Agent = &InboxAgent{State: AgentDrafted, Draft: "New draft", Note: "New explanation", DraftedAt: &now}
+				it.Agent = &record.InboxAgent{State: record.AgentDrafted, Draft: "New draft", Note: "New explanation", DraftedAt: &now}
 			}
 			want, _ := json.Marshal(it)
 			s.inbox.Release()
@@ -150,18 +151,18 @@ func TestInboxReplyApprovalLegacyRepairsExistingReceipt(t *testing.T) {
 			}
 			now := time.Now().UTC()
 			const explanation = "The other person has waited 20 hours."
-			it := &InboxItem{ID: "legacy-reminded", Source: "example", Tier: TierAction, Last: "a",
+			it := &record.InboxItem{ID: "legacy-reminded", Source: "example", Tier: record.TierAction, Last: "a",
 				Urgent: true, Reason: explanation, UpdatedAt: now.Add(-20 * time.Hour),
-				Suggestion: &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: "Original draft",
+				Suggestion: &record.InboxSuggestion{Version: 1, Kind: record.SuggestReply, Text: "Original draft",
 					Note: "Original note", At: now.Add(-5 * time.Hour)},
-				ReplyApproval: &inboxReplyApproval{Version: 1, Notified: notified, Explanation: explanation},
-				Chain:         []InboxChainEntry{{ID: "original-check", Kind: ChainCheck, Text: explanation}},
+				ReplyApproval: &record.InboxReplyApproval{Version: 1, Notified: notified, Explanation: explanation},
+				Chain:         []record.InboxChainEntry{{ID: "original-check", Kind: record.ChainCheck, Text: explanation}},
 				Connector:     &InboxConnector{Thread: "legacy-thread", URL: "https://example.com/messages/legacy"}}
 			legacyApprovalDraft(it)
 			s.inbox.Hold()
 			s.inbox.look().Items()[it.ID] = it
 			s.inbox.Release()
-			if failed := s.saveInbox(ctx, []*InboxItem{it}); failed[it.ID] {
+			if failed := s.inbox.Save(ctx, s.inbox.inboxRefs([]*record.InboxItem{it})); failed[it.ID] {
 				t.Fatal("could not store the already-reminded legacy draft")
 			}
 			s.checkInboxReplyApprovals(ctx, now)
@@ -212,9 +213,9 @@ func TestInboxReplyApprovalLegacyRepairFailureRetriesWithoutChainLoss(t *testing
 			s, f, it, st, now := approvalBlockedFixture(t, 0)
 			legacyApprovalDraft(it)
 			const explanation = "The other person has waited 20 hours."
-			it.ReplyApproval = &inboxReplyApproval{Version: 1, Notified: notified, Explanation: explanation}
+			it.ReplyApproval = &record.InboxReplyApproval{Version: 1, Notified: notified, Explanation: explanation}
 			it.Urgent, it.Reason = true, explanation
-			it.Chain = []InboxChainEntry{{Kind: ChainCheck, Text: "A preexisting legacy check"}}
+			it.Chain = []record.InboxChainEntry{{Kind: record.ChainCheck, Text: "A preexisting legacy check"}}
 			it.Arrived(now)
 			before, _ := json.Marshal(it)
 			st.mem.imu.Lock()
@@ -263,9 +264,9 @@ func TestInboxReplyApprovalLegacyRepairFailedSavePreservesReplacement(t *testing
 			s, f, it, st, now := approvalBlockedFixture(t, 1)
 			legacyApprovalDraft(it)
 			const explanation = "The other person has waited 20 hours."
-			it.ReplyApproval = &inboxReplyApproval{Version: 1, Notified: true, Explanation: explanation}
+			it.ReplyApproval = &record.InboxReplyApproval{Version: 1, Notified: true, Explanation: explanation}
 			it.Urgent, it.Reason = true, explanation
-			it.Chain = []InboxChainEntry{{Kind: ChainCheck, Text: "A preexisting legacy check"}}
+			it.Chain = []record.InboxChainEntry{{Kind: record.ChainCheck, Text: "A preexisting legacy check"}}
 			done := make(chan struct{})
 			go func() {
 				s.checkInboxReplyApprovals(context.Background(), now)

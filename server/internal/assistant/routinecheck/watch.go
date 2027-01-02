@@ -5,14 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -25,22 +29,90 @@ var errInvalidWatchResult = parkwatch.ErrInvalidResult
 // ErrWatchUnavailable reports that the computer cannot run this observation.
 var ErrWatchUnavailable = parkwatch.ErrUnavailable
 
+// ErrWatchNodeOffline reports that a known computer is currently disconnected or reconnecting.
+var ErrWatchNodeOffline = parkwatch.ErrNodeOffline
+
 // errWatchUpgradeRequired identifies a node that advertised watch support but lacks a required capability.
 var errWatchUpgradeRequired = fmt.Errorf("%w: upgrade the node", ErrWatchUnavailable)
+
+const (
+	// WatchOfflineGrace bounds how long continuous transient node disconnects are tolerated
+	// before a command watch alerts its supervisor or ends an AgentWait.
+	WatchOfflineGrace = 10 * time.Minute
+	// WatchOfflineRetryShort and WatchOfflineRetryMax schedule quicker retries while a node
+	// is transiently offline so brief LAN drops recover promptly without hammering a down host.
+	WatchOfflineRetryShort = 15 * time.Second
+	WatchOfflineRetryMax   = 60 * time.Second
+)
+
+// IsTransientOffline reports whether err reflects a temporary node disconnect or reconnect
+// rather than an online node that lacks watch capability or a broken watch command.
+func IsTransientOffline(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, parkwatch.ErrNodeOffline) ||
+		errors.Is(err, apierr.ErrOffline) ||
+		errors.Is(err, apierr.ErrReconnecting) ||
+		errors.Is(err, rpc.ErrClosed) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	var remoteErr *rpc.Error
+	return errors.As(err, &remoteErr) &&
+		(remoteErr.Code == devicewire.CodeMachineOffline || remoteErr.Message == nodeproto.CodeRestarting)
+}
+
+func nodeDisconnected(machine string, devices any) bool {
+	conn, ok := devices.(interface {
+		Has(id string) bool
+		Canonical(id string) string
+		ConnectedNodeIDs() []string
+	})
+	if !ok || !conn.Has(machine) {
+		return false
+	}
+	canonical := conn.Canonical(machine)
+	if canonical == "" {
+		canonical = machine
+	}
+	return !slices.Contains(conn.ConnectedNodeIDs(), canonical)
+}
 
 // RequireWatchCapabilities checks the features needed by the condition before calling the node.
 func RequireWatchCapabilities(w *db.ParkWatchCondition, devices any) error {
 	nodes, announced := devices.(interface {
 		NodeAnnounced(id, capability string) bool
 	})
-	if !announced || !nodes.NodeAnnounced(w.Machine, nodeproto.ParkWatch) {
+	if !announced {
 		return ErrWatchUnavailable
 	}
+	if !nodes.NodeAnnounced(w.Machine, nodeproto.ParkWatch) {
+		if nodeDisconnected(w.Machine, devices) {
+			return ErrWatchNodeOffline
+		}
+		if !nodes.NodeAnnounced(w.Machine, nodeproto.ParkWatch) {
+			return ErrWatchUnavailable
+		}
+	}
 	if (w.Trigger == "match_any" || w.Trigger == "match_regex") && !nodes.NodeAnnounced(w.Machine, nodeproto.ParkWatchPatterns) {
-		return fmt.Errorf("%w for %s", errWatchUpgradeRequired, w.Trigger)
+		if nodeDisconnected(w.Machine, devices) {
+			return ErrWatchNodeOffline
+		}
+		if !nodes.NodeAnnounced(w.Machine, nodeproto.ParkWatchPatterns) {
+			return fmt.Errorf("%w for %s", errWatchUpgradeRequired, w.Trigger)
+		}
 	}
 	if strings.Contains(w.Command, ">") && !nodes.NodeAnnounced(w.Machine, nodeproto.ParkWatchSinkRedirects) {
-		return fmt.Errorf("%w for watch output redirection", errWatchUpgradeRequired)
+		if nodeDisconnected(w.Machine, devices) {
+			return ErrWatchNodeOffline
+		}
+		if !nodes.NodeAnnounced(w.Machine, nodeproto.ParkWatchSinkRedirects) {
+			return fmt.Errorf("%w for watch output redirection", errWatchUpgradeRequired)
+		}
 	}
 	return nil
 }
@@ -96,7 +168,12 @@ func ValidateStoredWatch(w *db.ParkWatchCondition) error {
 // transport failures stay retryable. A successful observation resets the streak and FailureTold so a repaired command
 // can alert on a later episode. The first changed result establishes the baseline.
 func ObserveWatch(w db.ParkWatchCondition, prev db.ParkWatchObservation, result proto.RoutineCheckResult, runErr error, now time.Time) db.ParkWatchObservation {
-	v := parkwatch.Observe(w.Trigger, w.ExitCode, prev.Baseline, result, runErr)
+	offline := IsTransientOffline(runErr)
+	observeErr := runErr
+	if offline && !errors.Is(runErr, parkwatch.ErrNodeOffline) {
+		observeErr = fmt.Errorf("%w: %w", parkwatch.ErrNodeOffline, runErr)
+	}
+	v := parkwatch.Observe(w.Trigger, w.ExitCode, prev.Baseline, result, observeErr)
 	next := prev
 	next.CheckedAt, next.Result, next.Hit = now, result, v.Hit()
 	if next.Hit {
@@ -107,10 +184,25 @@ func ObserveWatch(w db.ParkWatchCondition, prev db.ParkWatchObservation, result 
 	next.FailureTerminal = v.Terminal()
 	if v.FailureCode() != "" {
 		next.Failure = &assistantwire.TodoWaitWatchFailure{Code: v.FailureCode(), Message: v.FailureMessage()}
-		next.Failures++
+		if offline {
+			if prev.OfflineSince.IsZero() {
+				next.OfflineSince = now
+				next.Failures = 1
+			} else {
+				next.Failures++
+			}
+		} else {
+			next.OfflineSince = time.Time{}
+			if !prev.OfflineSince.IsZero() {
+				next.Failures = 1
+				next.FailureTold = false
+			} else {
+				next.Failures++
+			}
+		}
 		return next
 	}
-	next.Failure, next.Failures, next.FailureTold = nil, 0, false
+	next.Failure, next.Failures, next.FailureTold, next.OfflineSince = nil, 0, false, time.Time{}
 	if v.Baseline() != "" {
 		next.Baseline = v.Baseline()
 	}
@@ -135,7 +227,7 @@ func ObserveWatch(w db.ParkWatchCondition, prev db.ParkWatchObservation, result 
 func PreflightWatch(w db.ParkWatchCondition, result proto.RoutineCheckResult, runErr error) error {
 	if runErr != nil && !errors.Is(runErr, errWatchUpgradeRequired) && !errors.Is(runErr, errInvalidWatchResult) {
 		var remoteErr *rpc.Error
-		if !errors.As(runErr, &remoteErr) || errors.Is(runErr, context.DeadlineExceeded) || errors.Is(runErr, context.Canceled) ||
+		if !errors.As(runErr, &remoteErr) || IsTransientOffline(runErr) || errors.Is(runErr, context.DeadlineExceeded) || errors.Is(runErr, context.Canceled) ||
 			remoteErr.Message == context.DeadlineExceeded.Error() || remoteErr.Message == context.Canceled.Error() {
 			return nil
 		}
@@ -149,6 +241,7 @@ type EpisodeDecision struct {
 	terminalStop bool
 	failedWait   bool
 	wakeKey      string
+	retryDelay   time.Duration
 }
 
 // Alert reports whether the observation raises the one failure alert of its episode.
@@ -157,20 +250,36 @@ func (d EpisodeDecision) Alert() bool { return d.alert }
 // TerminalStop reports whether a terminal failure stops the watch.
 func (d EpisodeDecision) TerminalStop() bool { return d.terminalStop }
 
-// FailedWait reports whether an open AgentWait fails after the third failure.
+// FailedWait reports whether an open AgentWait fails after the failure threshold.
 func (d EpisodeDecision) FailedWait() bool { return d.failedWait }
 
 // WakeKey is the row's wake key, or "" when the observation wakes nobody.
 func (d EpisodeDecision) WakeKey() string { return d.wakeKey }
 
+// NextDelay returns the delay before the next poll. Transient node disconnects retry faster
+// than the steady-state watch interval so brief reconnects recover promptly.
+func (d EpisodeDecision) NextDelay(intervalSec int) time.Duration {
+	base := time.Duration(max(60, intervalSec)) * time.Second
+	if d.retryDelay > 0 && d.retryDelay < base {
+		return d.retryDelay
+	}
+	return base
+}
+
 // DecideEpisode maps an observation and the previous ledger to the poll row action. agentWait marks an AgentWait
-// whose outcome is still open; the fixed threshold is shared with the three-failure alert.
+// whose outcome is still open; transient node disconnects must persist across WatchOfflineGrace as well as three
+// consecutive probes before escalating.
 func DecideEpisode(o, prev db.ParkWatchObservation, agentWait bool) EpisodeDecision {
-	d := EpisodeDecision{failedWait: agentWait && o.Failures >= 3}
+	transientOffline := !o.Hit && !o.OfflineSince.IsZero()
+	thresholdMet := o.Failures >= 3
+	if transientOffline {
+		thresholdMet = thresholdMet && !o.CheckedAt.IsZero() && o.CheckedAt.Sub(o.OfflineSince) >= WatchOfflineGrace
+	}
+	d := EpisodeDecision{failedWait: agentWait && thresholdMet}
 	if o.Hit {
 		d.wakeKey = "hit@" + o.Result.OutputHash
 	}
-	if o.Failures >= 3 && !prev.FailureTold {
+	if thresholdMet && !prev.FailureTold {
 		d.alert = true
 		if d.wakeKey == "" {
 			d.wakeKey = "failures"
@@ -178,8 +287,15 @@ func DecideEpisode(o, prev db.ParkWatchObservation, agentWait bool) EpisodeDecis
 	}
 	if d.failedWait {
 		d.wakeKey = ""
-	} else if o.Failures >= 3 && o.FailureTerminal {
+	} else if thresholdMet && o.FailureTerminal {
 		d.terminalStop = true
+	}
+	if transientOffline && !d.failedWait && !d.alert && !o.FailureTold {
+		if !o.CheckedAt.IsZero() && o.CheckedAt.Sub(o.OfflineSince) >= time.Minute {
+			d.retryDelay = WatchOfflineRetryMax
+		} else {
+			d.retryDelay = WatchOfflineRetryShort
+		}
 	}
 	return d
 }
@@ -188,6 +304,12 @@ func DecideEpisode(o, prev db.ParkWatchObservation, agentWait bool) EpisodeDecis
 func FailureAlertDetail(o db.ParkWatchObservation, threshold int, limit int) string {
 	if o.Hit || o.Failures < threshold {
 		return ""
+	}
+	if !o.OfflineSince.IsZero() {
+		elapsed := o.CheckedAt.Sub(o.OfflineSince).Round(time.Minute)
+		return textfmt.Clip(fmt.Sprintf(
+			"Watch computer stayed offline across %d consecutive checks (%s) and could not run the watch. Last diagnostic: %s",
+			o.Failures, elapsed, o.FailureMessage()), limit)
 	}
 	return textfmt.Clip(fmt.Sprintf(
 		"Watch command failed %d consecutive times and cannot satisfy the wait; the command may be broken. Last diagnostic: %s",
@@ -249,13 +371,13 @@ type WatchControlHost interface {
 	Lang(context.Context) i18n.Lang
 	IsFull(*http.Request) bool
 	LoadTodos(context.Context) error
-	LockWrite() func()
 	LookupWatch(id string, parkAt time.Time) (todoID string, watch *db.ParkWatchCondition, until time.Time, ok bool)
 	HasStore() bool
 	AuthorizeCheck(ctx context.Context, id string, parkAt time.Time, watch *db.ParkWatchCondition) (allowed bool, risk, reason string, err error)
 	PutWatch(ctx context.Context, row db.ParkWatchRow) error
-	StopLedger(ctx context.Context, id string, parkAt time.Time) error
-	ControlWatch(ctx context.Context, id string, parkAt time.Time, stop bool, now time.Time) (bool, error)
+	// StopWatch stops the watch and its job as one write; active is false when it ended meanwhile.
+	StopWatch(ctx context.Context, id string, parkAt, now time.Time) (active bool, err error)
+	CheckWatch(ctx context.Context, id string, parkAt, now time.Time) (bool, error)
 	StartSweep(ctx context.Context, now time.Time)
 	Logf(string, ...any)
 }
@@ -271,10 +393,6 @@ func ServeWatchControl(w http.ResponseWriter, r *http.Request, action string, h 
 		apierr.Write(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	stopped := action == "stop"
-	if stopped {
-		defer h.LockWrite()()
-	}
 	todoID, watch, until, found := h.LookupWatch(r.PathValue("id"), parkAt)
 	if !found || watch == nil {
 		WriteWatchControlError(w, http.StatusConflict, lang, "assistant-schedule.watch_control_inactive")
@@ -285,46 +403,44 @@ func ServeWatchControl(w http.ResponseWriter, r *http.Request, action string, h 
 		return
 	}
 	now := time.Now().UTC()
-	if !stopped {
-		if !now.Before(until) {
+	if action == "stop" {
+		active, err := h.StopWatch(r.Context(), todoID, parkAt, now)
+		if err != nil {
+			apierr.Write(w, http.StatusInternalServerError, err)
+			return
+		}
+		if !active {
 			WriteWatchControlError(w, http.StatusConflict, lang, "assistant-schedule.watch_control_inactive")
 			return
 		}
-		allowed, risk, reason, authErr := h.AuthorizeCheck(r.Context(), todoID, parkAt, watch)
-		if authErr != nil {
-			h.Logf("task %s: manual watch check authorization failed (%s): %v", todoID, reason, authErr)
-			apierr.Write(w, http.StatusInternalServerError, authErr)
-			return
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if !now.Before(until) {
+		WriteWatchControlError(w, http.StatusConflict, lang, "assistant-schedule.watch_control_inactive")
+		return
+	}
+	allowed, risk, reason, authErr := h.AuthorizeCheck(r.Context(), todoID, parkAt, watch)
+	if authErr != nil {
+		h.Logf("task %s: manual watch check authorization failed (%s): %v", todoID, reason, authErr)
+		apierr.Write(w, http.StatusInternalServerError, authErr)
+		return
+	}
+	if !allowed {
+		h.Logf("task %s: manual watch check refused (%s): computer %s, command %q", todoID, reason, watch.Machine, textfmt.Clip(watch.Command, 500))
+		key := "assistant-schedule.watch_control_approval_required"
+		if risk == "forbidden" {
+			key = "assistant-schedule.watch_control_forbidden"
 		}
-		if !allowed {
-			h.Logf("task %s: manual watch check refused (%s): computer %s, command %q", todoID, reason, watch.Machine, textfmt.Clip(watch.Command, 500))
-			key := "assistant-schedule.watch_control_approval_required"
-			if risk == "forbidden" {
-				key = "assistant-schedule.watch_control_forbidden"
-			}
-			WriteWatchControlError(w, http.StatusForbidden, lang, key)
-			return
-		}
+		WriteWatchControlError(w, http.StatusForbidden, lang, key)
+		return
 	}
 	condition, _ := json.Marshal(watch)
 	if err := h.PutWatch(r.Context(), db.ParkWatchRow{TodoID: todoID, ParkAt: parkAt, Machine: watch.Machine, Command: watch.Command, Condition: condition, Until: until, NextAt: now}); err != nil {
 		apierr.Write(w, http.StatusInternalServerError, err)
 		return
 	}
-	if stopped {
-		if err := h.StopLedger(r.Context(), todoID, parkAt); err != nil {
-			apierr.Write(w, http.StatusInternalServerError, err)
-			return
-		}
-		// The ledger revokes the watch first. A failed job-row update is repaired
-		// when the scheduler sees WatchStopped; it must never revive the watch.
-		if _, err := h.ControlWatch(r.Context(), todoID, parkAt, true, now); err != nil {
-			h.Logf("task %s: stop watch job: %v", todoID, err)
-		}
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	changed, err := h.ControlWatch(r.Context(), todoID, parkAt, false, now)
+	changed, err := h.CheckWatch(r.Context(), todoID, parkAt, now)
 	if err != nil {
 		apierr.Write(w, http.StatusInternalServerError, err)
 		return

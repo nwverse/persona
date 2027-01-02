@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 )
 
 // The routes of the owner's auto-allow rules (#30587, auto_allow.go, docs/protocol/protocol.md "Auto-allow rules"):
@@ -116,7 +116,7 @@ func (h *Manager) autoAllowRoutes(api *http.ServeMux) {
 			writeErr(w, http.StatusBadRequest, errors.New(`the body is {"row": <a ledger row's id>, "scope": "conversation"|"tool_target", "duration": "conversation"|"24h"|"7d"|"forever"}`))
 			return
 		}
-		st, _ := h.store.(sentRowStore)
+		st, _ := h.sentLedgerStore().(sentRowStore)
 		if st == nil {
 			writeErrCode(w, http.StatusServiceUnavailable, "no_database", errors.New("no database: there is no ledger"))
 			return
@@ -223,7 +223,7 @@ func (h *Manager) auditAutoAllowRevoked(r *http.Request, rule connector.UserRule
 // autoAllowRuleOfRow is the auto-allow rule a ledger row gives for scope and duration, from the row's own words: its
 // connector and action, the conversation that asked (origin.session_id) for a conversation rule, the target its
 // target names for a tool_target one. An error says why it gives none.
-func (h *Manager) autoAllowRuleOfRow(row db.SentAsUser, scope, duration string) (connector.UserRule, error) {
+func (h *Manager) autoAllowRuleOfRow(row connectorwire.SentAsUser, scope, duration string) (connector.UserRule, error) {
 	if h.connectors == nil {
 		return connector.UserRule{}, errors.New("connectors are not running")
 	}

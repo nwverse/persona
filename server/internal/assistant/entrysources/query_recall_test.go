@@ -13,26 +13,23 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-type queryCapableHost struct {
-	*fakeHost
-	queryResults []proto.AssistantEntry
-	queryOmitted string
-	queryCalls   []struct {
-		machine string
-		session string
-		project string
-		q       RecallQuery
-	}
+type queryRecallCall struct {
+	machine string
+	session string
+	project string
+	q       RecallQuery
 }
 
-func (h *queryCapableHost) RecallExtensionMemoryQuery(_ context.Context, machine, session, project string, q RecallQuery) ([]proto.AssistantEntry, string) {
-	h.queryCalls = append(h.queryCalls, struct {
-		machine string
-		session string
-		project string
-		q       RecallQuery
-	}{machine, session, project, q})
-	return h.queryResults, h.queryOmitted
+type queryRecordingHost struct {
+	*fakeHost
+	queryCalls []queryRecallCall
+}
+
+func (h *queryRecordingHost) RecallExtensionMemory(ctx context.Context, machine, session, project string, q RecallQuery) ([]proto.AssistantEntry, string) {
+	if q.Query() != "" {
+		h.queryCalls = append(h.queryCalls, queryRecallCall{machine, session, project, q})
+	}
+	return h.fakeHost.RecallExtensionMemory(ctx, machine, session, project, q)
 }
 
 func TestDecisionsQuerySchemaIncludesOptionalQuery(t *testing.T) {
@@ -92,8 +89,8 @@ func TestDecisionsQueryOptionalQueryRoutingAndBounds(t *testing.T) {
 		for _, args := range []string{`{"tag":"deploy"}`, `{"tag":"deploy","query":"   \t\n  "}`} {
 			base := newRig()
 			base.host.extension = []proto.AssistantEntry{{ID: "memory-extension:legacy-1", Text: "legacy note", MemoryExtension: "qa-mem"}}
-			qh := &queryCapableHost{fakeHost: base.host}
-			c := New(qh)
+			qh := &queryRecordingHost{fakeHost: base.host}
+			c := New(qh, base.host.collaborators())
 			raw, err := c.Tool(t.Context(), "box", "conv-main", "decisions_query", json.RawMessage(args))
 			if err != nil {
 				t.Fatalf("%s: %v", args, err)
@@ -110,13 +107,11 @@ func TestDecisionsQueryOptionalQueryRoutingAndBounds(t *testing.T) {
 	t.Run("non-empty query trims caps at 1024B routes to active recall and journals", func(t *testing.T) {
 		base := newRig()
 		base.host.extension = []proto.AssistantEntry{{ID: "memory-extension:legacy-only", Text: "must not leak"}}
-		qh := &queryCapableHost{
-			fakeHost: base.host,
-			queryResults: []proto.AssistantEntry{
-				{ID: "memory-extension:act-1", Text: "active rule one", MemoryExtension: "qa-mem"},
-			},
+		base.host.queryResults = []proto.AssistantEntry{
+			{ID: "memory-extension:act-1", Text: "active rule one", MemoryExtension: "qa-mem"},
 		}
-		c := New(qh)
+		qh := &queryRecordingHost{fakeHost: base.host}
+		c := New(qh, base.host.collaborators())
 		longQuery := "  " + strings.Repeat("keyword ", 200) + "  "
 		args, err := json.Marshal(map[string]any{"query": longQuery, "project": "Alpha", "domain": "work"})
 		if err != nil {
@@ -156,8 +151,9 @@ func TestDecisionsQueryOptionalQueryRoutingAndBounds(t *testing.T) {
 		} {
 			base := newRig()
 			base.host.extension = []proto.AssistantEntry{{ID: "memory-extension:legacy-fallback", Text: "must not appear"}}
-			qh := &queryCapableHost{fakeHost: base.host, queryOmitted: reason}
-			c := New(qh)
+			base.host.queryOmitted = reason
+			qh := &queryRecordingHost{fakeHost: base.host}
+			c := New(qh, base.host.collaborators())
 			raw, err := c.Tool(t.Context(), "box", "conv-main", "decisions_query", json.RawMessage(`{"query":"deploy rule"}`))
 			if err != nil {
 				t.Fatalf("%s: %v", reason, err)
@@ -181,9 +177,10 @@ func TestDecisionsQueryOptionalQueryRoutingAndBounds(t *testing.T) {
 		}
 	})
 
-	t.Run("host without active query capability returns recall_unsupported without legacy fallback", func(t *testing.T) {
+	t.Run("host returning recall_unsupported omits memory without legacy fallback", func(t *testing.T) {
 		base := newRig()
 		base.host.extension = []proto.AssistantEntry{{ID: "memory-extension:legacy-fallback", Text: "must not appear"}}
+		base.host.queryOmitted = memrecall.ActiveRecallOmittedUnsupported
 		raw, err := base.c.Tool(t.Context(), "box", "conv-main", "decisions_query", json.RawMessage(`{"query":"deploy rule"}`))
 		if err != nil {
 			t.Fatal(err)

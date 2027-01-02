@@ -565,7 +565,7 @@ func (w *itemWorld) nodeRuns(on bool) {
 			w.takenDown(p.ID)
 		}
 	}
-	b := NewBridge(&orcart.Client{MetaPath: w.orca.Fake.MetaPath}, bridgeEnd, w.local, func(string, ...any) {})
+	b := NewBridge(&orcart.Client{MetaPath: w.orca.Fake.MetaPath}, bridgeEnd, testBridgeDeps(w.local, w.local), func(string, ...any) {})
 	b.now, b.tabsPoll, b.peer = w.now, time.Hour, rpc.New("o", bridgeEnd)
 	var served sync.WaitGroup
 	served.Go(func() { _ = hub.Serve(ctx, hubEnd) })
@@ -672,10 +672,10 @@ func (w *itemWorld) resting() bool {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	up := map[string]bool{}
-	for key, a := range st.asks {
+	for _, a := range st.asks {
 		switch {
 		case a.cancel != nil:
-			up[orcaItemCardID(key, a.attempt)] = true
+			up[a.card] = true
 		case !a.done && a.retryAt.IsZero():
 			return false
 		}

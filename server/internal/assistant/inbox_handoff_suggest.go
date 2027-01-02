@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	"strings"
 	"sync"
 	"time"
 
+	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -87,7 +91,7 @@ func (s *Service) handoffCandidates(ctx context.Context, cfg Settings, todoID st
 		add(handoffCandidate{machine: machine, session: id, role: handoffRoleLeader, title: leaderNames[id]})
 	}
 	if todoID != "" {
-		if t, ok := s.todoNow(todoID); ok && t.DoneAt == nil && !t.Cancelled() {
+		if t, ok := s.book().Now(todoID); ok && t.DoneAt == nil && !t.Cancelled() {
 			sup, isAgentLeader := "", false
 			if t.Supervision != nil && t.Supervision.Supervisor != "" {
 				sup = t.Supervision.Supervisor
@@ -132,7 +136,7 @@ func (s *Service) inboxHandoffTargets(ctx context.Context, todoID, selfSid strin
 }
 
 func (s *Service) sessionEligibleForHandoff(ctx context.Context, machine string, c proto.Session) bool {
-	return c.Assistant && !c.Archived && !c.IsDeleted() && c.Origin != OriginInbox && spaceOf(c) == "" &&
+	return c.Assistant && !c.Archived && !c.IsDeleted() && c.Origin != conversationhistory.OriginInbox && spaceOf(c) == "" &&
 		!s.isGuest(ctx, machine, c.SessionID) && !s.isBackground(ctx, c.SessionID)
 }
 
@@ -175,45 +179,46 @@ func (s *Service) validateHandoffTarget(ctx context.Context, todoID, selfSid, ra
 }
 
 func handoffTargetGone(err error) bool {
-	code, coded := relayErrCode(err)
+	code, coded := supervisequeue.ErrorCode(err)
 	return taskapp.HandoffTargetGone(err, code, coded)
 }
 
 func handoffRecoverableNotTaken(err error) bool {
-	code, coded := relayErrCode(err)
+	code, coded := supervisequeue.ErrorCode(err)
 	return taskapp.HandoffRecoverableNotTaken(err, logicalNotTaken(err), errors.Is(err, ErrNoDevice), handoffTargetGone(err), code, coded, nodeDelivered(err))
 }
 
 // confirmHandoff delivers a confirmed kind "handoff" suggestion via session.send_once, preserving the card on
 // definite recoverable non-delivery and recording ChainConfirmed + handoff only on success or ambiguous failure.
-func (s *Service) confirmHandoff(ctx context.Context, it *InboxItem, g *InboxSuggestion, text string, edited bool, clientID string) (InboxItem, error) {
+func (s *Service) confirmHandoff(ctx context.Context, r ledger.Ref, g *record.InboxSuggestion, text string, edited bool, clientID string) (record.InboxItem, error) {
 	b := &s.inbox
+	id := r.ID()
 	op := strings.ToLower(strings.TrimSpace(clientID))
 	if !validClientID(op) {
-		op = namedClientID(fmt.Sprintf("suggestion handoff\n%s\n%d", it.ID, g.Version))
+		op = namedClientID(fmt.Sprintf("suggestion handoff\n%s\n%d", id, g.Version))
 	}
-	v, _ := b.handingOff.LoadOrStore(it.ID, &sync.Mutex{})
+	v, _ := b.handingOff.LoadOrStore(id, &sync.Mutex{})
 	mu := v.(*sync.Mutex)
 	mu.Lock()
 	defer mu.Unlock()
-	h, err := b.BeginHandoff(it, op, ledger.HandoffTerms{})
+	h, err := b.BeginHandoff(r, op, ledger.HandoffTerms{})
 	if err != nil {
-		return InboxItem{}, err
+		return record.InboxItem{}, err
 	}
 	if _, out, known := h.Known(); known {
 		return out, nil
 	}
 	link := h.Link()
-	fail := func(confirmed bool) InboxItem {
+	fail := func(confirmed bool) record.InboxItem {
 		out := h.Failed(text, edited, confirmed, time.Now())
-		s.saveInbox(ctx, []*InboxItem{it})
+		s.inbox.Save(ctx, []ledger.Ref{h.Ref()})
 		return out
 	}
 	target, err := s.validateHandoffTarget(ctx, link.Todo(), link.Session(), g.MachineID, g.SessionID)
 	if err != nil {
 		return fail(false), err
 	}
-	rendered := prompts.RenderInboxHandoff(prompts.InboxHandoff{Language: answerLanguage(s.hello(ctx).Locale), ID: it.ID, Title: h.Title(), Text: text})
+	rendered := prompts.RenderInboxHandoff(prompts.InboxHandoff{Language: answerLanguage(s.hello(ctx).Locale), ID: id, Title: h.Title(), Text: text})
 	to := SessionRef{MachineID: target.MachineID, SessionID: target.SessionID}
 	if err := s.sendHandoffTo(ctx, to, rendered, op); err != nil {
 		if handoffRecoverableNotTaken(err) {
@@ -224,14 +229,14 @@ func (s *Service) confirmHandoff(ctx context.Context, it *InboxItem, g *InboxSug
 	now := time.Now().UTC()
 	var linked ledger.HandoffTask
 	if target.Role == handoffRoleTask && link.Allowed() {
-		if allowed, err := s.inboxVisibilityModelAllowed(ctx, it); err == nil && allowed {
-			todo, title := s.resolveAndPersistHandoffTask(ctx, it.ID, link.Todo(), false, to, nil, link.Source(), link.Title(), link.URL(), link.Provider(), now)
+		if allowed, err := s.inboxAccess().RefAllowed(ctx, r); err == nil && allowed {
+			todo, title := s.resolveAndPersistHandoffTask(ctx, id, link.Todo(), false, to, nil, link.Source(), link.Title(), link.URL(), link.Provider(), now)
 			linked = ledger.NewHandoffTask(todo, title, false)
 		}
 	}
 	out := h.Confirmed(to, text, edited, taskapp.HandoffTargetChainText(b.UserLang(), target.Main, target.Title), linked, now)
-	if failed := s.saveInbox(ctx, []*InboxItem{it}); failed[it.ID] {
-		s.logf("inbox: %s was handed to %s but could not be saved; the live state stays until the next save", it.ID, short(to.SessionID))
+	if failed := s.inbox.Save(ctx, []ledger.Ref{h.Ref()}); failed[id] {
+		s.logf("inbox: %s was handed to %s but could not be saved; the live state stays until the next save", id, short(to.SessionID))
 	}
 	return out, nil
 }

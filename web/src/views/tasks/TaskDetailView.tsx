@@ -49,6 +49,7 @@ import { stateName } from "../../lib/state-labels";
 import type { AgentState } from "../../lib/types";
 import { HandoverDialog } from "../../features/tasks/lazy-task-dialog";
 import { ownerDeliveryApproval } from "../../lib/todo-triage";
+import { leadPlanSteps } from "../../lib/assistant-overview";
 import { taskDecisionCue } from "./task-decision-cue";
 import { coreTaskGlance } from "../../features/tasks/glance";
 import { useReachableTask } from "../../features/tasks/todo-reads";
@@ -58,6 +59,7 @@ import { acceptanceRecheckText } from "../assistant/acceptance-recheck";
 import { TaskGlanceCard } from "../assistant/TaskGlance";
 import RolePipelineUpgradeDialog from "../assistant/RolePipelineUpgradeDialog";
 import { FindingDropScope } from "../assistant/FindingDropScope";
+import { PlanStepRows } from "../assistant/PlanStepRows";
 import { EvidenceLinks } from "../assistant/EvidenceLink";
 import { TaskStoryDiagramScene, TaskStoryJourney, TaskStoryJourneyProvider, TaskStoryServedCriteria, TaskStorySummary, taskDetailStoryTodo } from "../assistant/TaskStory";
 import { taskStory } from "../../lib/task-story";
@@ -161,6 +163,7 @@ import {
 } from "./task-external-links";
 import {
   projectTasksDetailToolbar,
+  TASKS_AGENT_STEPS,
   TASKS_DELETE,
   TASKS_DONE_CHECK,
   TASKS_HANDOFF,
@@ -1855,7 +1858,7 @@ export function TaskDetailView({
 
   const fallbackHeaderBar = (onBack || showRailToggle || showMobileSidebarToggle) && (
     <header
-      className={cx("tasks-core-detail-bar", !onBack && !showRailToggle && "lg:hidden")}
+      className={cx("tasks-core-detail-bar flex h-14 shrink-0 items-center justify-between gap-2 border-b border-line px-3 sm:px-4", !onBack && !showRailToggle && "lg:hidden")}
       data-testid="task-detail-fallback-bar"
     >
       <div className="flex min-w-0 items-center gap-2">
@@ -2051,6 +2054,7 @@ export function TaskDetailView({
   }
   const storyTodo = taskDetailStoryTodo(task);
   const legacyStory = taskStory({ todo: storyTodo, glance, now });
+  const agentSteps = detailPlacement.showAgentSteps ? leadPlanSteps(storyTodo, primaryActiveAgent, lead, agentLookup) : undefined;
   const saidWait = WAIT_SAID.has(glance.state) || (tabbed && showProgressTimeline && progress?.latest.trim() === waitReasonText);
 
   const briefWords = <>
@@ -2282,7 +2286,7 @@ export function TaskDetailView({
         data-rail-collapsed={showRailToggle ? (railCollapsed ? "true" : "false") : undefined}
       >
         {/* Sticky v2-aligned top action bar: rail toggle + clean breadcrumb on left, primary CTA + ⋯ menu on right */}
-        <header className={cx("tasks-core-detail-bar", tabbed && "task-tabbed-bar")} data-testid="task-detail-sticky-bar">
+        <header className={cx("tasks-core-detail-bar flex h-14 shrink-0 items-center justify-between gap-2 border-b border-line px-3 sm:px-4", tabbed && "task-tabbed-bar")} data-testid="task-detail-sticky-bar">
           <div className="flex min-w-0 flex-1 items-center gap-x-2 overflow-hidden text-label text-ink-2">
             {showRailToggle && onToggleRail && (
               <TasksRailToggle
@@ -2438,18 +2442,19 @@ export function TaskDetailView({
                     />
                   ) : canWrite ? (
                     // inline title click-to-edit control in task detail body
-                    <button
-                      type="button"
-                      data-testid="task-title-display"
-                      aria-label={`${t("tasks-core.title_label")}: ${task.title}`}
-                      title={t("tasks-core.click_to_edit_title")}
-                      onClick={startEditTitle}
-                      className="tasks-core-title-display min-w-0 flex-1"
-                    >
-                      <h1 className="m-0 text-inherit font-inherit leading-inherit [overflow-wrap:anywhere]">
+                    // The heading holds the button (a button may hold no heading), so the title stays the page's h1.
+                    <h1 className="m-0 min-w-0 flex-1">
+                      <button
+                        type="button"
+                        data-testid="task-title-display"
+                        aria-label={`${t("tasks-core.title_label")}: ${task.title}`}
+                        title={t("tasks-core.click_to_edit_title")}
+                        onClick={startEditTitle}
+                        className="tasks-core-title-display [overflow-wrap:anywhere]"
+                      >
                         {task.title}
-                      </h1>
-                    </button>
+                      </button>
+                    </h1>
                   ) : (
                     <h1
                       data-testid="task-title-display"
@@ -2511,6 +2516,21 @@ export function TaskDetailView({
               <TaskStorySummary todo={storyTodo} glance={glance} />
             </>}
             storyDiagram={<TaskStoryDiagramScene todo={storyTodo} />}
+            steps={agentSteps && (
+              <section className="tasks-core-section flex flex-col gap-1.5" data-ui-placement={TASKS_AGENT_STEPS} data-testid="task-agent-steps">
+                <div className="tasks-core-section-heading">
+                  <span>{t("assistant-tasks.overview_steps_heading_plan", { done: agentSteps.done, total: agentSteps.total })}</span>
+                  {agentSteps.total > agentSteps.items.length && (
+                    <span className="font-normal text-ink-3 tabular-nums" data-testid="task-agent-steps-partial">
+                      {t("tasks-core.agent_steps_partial", { shown: agentSteps.items.length, total: agentSteps.total })}
+                    </span>
+                  )}
+                </div>
+                <div>
+                  <PlanStepRows steps={agentSteps.items} stopped={agentSteps.stopped} wrap />
+                </div>
+              </section>
+            )}
             attention={<>
             {/* Keep failures and pending questions actionable above every tab. */}
             {task.start_error && (
@@ -2719,33 +2739,40 @@ export function TaskDetailView({
                         </div>
 
                         {(!expiredQuestions || expiredQuestions.length <= 1) && (
-                          <div className="flex items-center gap-2">
-                            <input
-                              type="text"
-                              value={askReplyText}
-                              placeholder={t("tasks-core.ask_reply_placeholder")}
-                              onChange={(e) => setAskReplyText(e.target.value)}
-                              {...askIme.handlers}
-                              onFocus={askIme.reset} // the last question's field may have gone mid-word
-                              onBlur={askIme.onBlur}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter" && !askIme.busy(e.nativeEvent) && askReplyText.trim()) {
-                                  e.preventDefault();
-                                  answerAskText();
-                                }
-                              }}
-                              className="tasks-core-input flex-1"
-                            />
-                            {/* sends a custom text reply to the active ask card */}
-                            <Button
-                              tone="secondary"
-                              size="sm"
-                              disabled={!askReplyText.trim()}
-                              busy={busyAction === "ask-text"}
-                              onClick={answerAskText}
-                            >
-                              {t("tasks-core.ask_send")}
-                            </Button>
+                          <div className="flex flex-col gap-1">
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="text"
+                                value={askReplyText}
+                                placeholder={t("tasks-core.ask_reply_placeholder")}
+                                onChange={(e) => setAskReplyText(e.target.value)}
+                                {...askIme.handlers}
+                                onFocus={askIme.reset} // the last question's field may have gone mid-word
+                                onBlur={askIme.onBlur}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" && !askIme.busy(e.nativeEvent) && askReplyText.trim()) {
+                                    e.preventDefault();
+                                    answerAskText();
+                                  }
+                                }}
+                                className="tasks-core-input flex-1"
+                              />
+                              {/* sends a custom text reply to the active ask card */}
+                              <Button
+                                tone="secondary"
+                                size="sm"
+                                disabled={!askReplyText.trim()}
+                                busy={busyAction === "ask-text"}
+                                onClick={answerAskText}
+                              >
+                                {t("tasks-core.ask_send")}
+                              </Button>
+                            </div>
+                            {options.some((o) => o.drops_findings?.length) && (
+                              <p data-finding-drop-reply-note className="text-label text-ink-2">
+                                {t("assistant-decisionrow.finding_drop_reply_note")}
+                              </p>
+                            )}
                           </div>
                         )}
                       </>

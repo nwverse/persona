@@ -395,6 +395,10 @@ func (h *resumeFakeHub) DeviceCall(_ context.Context, p assistant.DeviceCall) (j
 		_ = json.Unmarshal(b, &m)
 		h.sends = append(h.sends, m)
 		return json.RawMessage(`{"ok":true}`), nil // as a node answers a message it handed over; {} is no receipt
+	case "session.stop": // a node's stop receipt (#12475: an answer without it is no stop)
+		return json.RawMessage(`{"stopped":true}`), nil
+	case "session.close":
+		return json.RawMessage(`{"ok":true}`), nil
 	case "session.info":
 		var m map[string]any
 		b, _ := json.Marshal(p.Params)
@@ -815,6 +819,9 @@ func TestClosedTodoReopenResumePrecheckRefusalsBeforeCard(t *testing.T) {
 			setup: func(t *testing.T) (closedTodoEnv, string, map[string]any) {
 				env := setupClosedLeadTodo(t, proto.StopUnknown, false)
 				env.hub.setReachable("box", false)
+				// The hub's devices_changed event invalidates the service's device inventory cache, as the
+				// real hub broadcasts it after #49448; without it the cached reachable state skips the offline precheck.
+				env.svc.FleetEvent(context.Background(), assistantwire.EventDevicesChanged, nil)
 				return env, "lead0001", map[string]any{
 					"machine": "box", "session_id": "wrk00001", "text": "go",
 					"resume": true, "resume_why": "context", "todo_id": env.todoID,

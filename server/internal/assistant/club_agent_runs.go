@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/clubagentread"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -30,11 +31,9 @@ const (
 	clubAgentReadTool  = rolepipeline.ReadTool
 	clubAgentRunSource = "club_agent"
 	// clubAgentNoTodo as todo_id: do not follow this run on any to-do.
-	clubAgentNoTodo = "none"
+	clubAgentNoTodo    = "none"
+	clubAgentPollEvery = 30 * time.Second
 )
-
-// clubAgentPollEvery is how often followed personal Agent sessions are read; tests shorten it.
-var clubAgentPollEvery = 30 * time.Second
 
 func isClubAgentWrite(name string) bool {
 	return name == clubAgentStartTool || name == clubAgentSendTool
@@ -119,18 +118,6 @@ func withClubAgentTodoArgs(tools []proto.Tool) []proto.Tool {
 	return tools
 }
 
-// clubAgentRunOf is the open to-do that follows personal Agent session key.
-func (s *Service) clubAgentRunOf(key string) (Todo, bool) {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	for _, t := range s.todos.todos {
-		if t.DoneAt == nil && t.ExternalRun != nil && t.ExternalRun.Source == clubAgentRunSource && string(t.ExternalRun.RunID) == key {
-			return copyTodoLocked(t), true
-		}
-	}
-	return Todo{}, false
-}
-
 // clubAgentTracked follows a club write that went through on a to-do and returns res with a line saying which. The tool's
 // own result is never turned into a failure: a run Persona cannot follow is only logged.
 func (s *Service) clubAgentTracked(ctx context.Context, session, name string, args json.RawMessage, b clubAgentBinding, res proto.ToolResult) proto.ToolResult {
@@ -154,11 +141,11 @@ func (s *Service) clubAgentTracked(ctx context.Context, session, name string, ar
 		s.logf("club agent %s: to-dos: %v", key, err)
 		return res
 	}
-	var todo Todo
+	var todo todobook.Todo
 	created := false
-	switch linked, ok := s.clubAgentRunOf(key); {
+	switch linked, ok := s.book().ClubRun(key); {
 	case b.todoID != "":
-		t, ok := s.todoNow(b.todoID)
+		t, ok := s.book().Now(b.todoID)
 		if !ok || t.DoneAt != nil {
 			s.logf("club agent %s: no open to-do %s to follow it on", key, b.todoID)
 			return res
@@ -194,7 +181,7 @@ func (s *Service) clubAgentTracked(ctx context.Context, session, name string, ar
 // session, or another personal Agent session that finished, is unlinked first (a terminal run never moves back); a
 // different external run that is still active is left alone.
 func (s *Service) startClubAgentRun(ctx context.Context, id, key string) error {
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	if !ok {
 		return errors.New("the to-do is gone")
 	}
@@ -226,7 +213,7 @@ func (s *Service) startClubAgentRun(ctx context.Context, id, key string) error {
 // nextClubAgentRunAt is now, at the store's precision and strictly after the to-do's run's last update.
 func (s *Service) nextClubAgentRunAt(id string) time.Time {
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	if t, ok := s.todoNow(id); ok && t.ExternalRun != nil && !now.After(t.ExternalRun.UpdatedAt) {
+	if t, ok := s.book().Now(id); ok && t.ExternalRun != nil && !now.After(t.ExternalRun.UpdatedAt) {
 		now = t.ExternalRun.UpdatedAt.UTC().Truncate(time.Microsecond).Add(time.Microsecond)
 	}
 	return now
@@ -253,22 +240,14 @@ func (s *Service) pollClubAgentRuns(ctx context.Context, now time.Time) {
 	if s.ext == nil || !s.externalRunSupervisionEnabled(ctx) {
 		return
 	}
-	var ids []string
-	s.todos.mu.RLock()
-	for id, t := range s.todos.todos {
-		if t.DoneAt == nil && t.ExternalRun != nil && t.ExternalRun.Source == clubAgentRunSource {
-			ids = append(ids, id)
-		}
-	}
-	s.todos.mu.RUnlock()
-	s.clubAgents.Poll(ctx, clubAgentHost{s}, ids, now)
+	s.clubAgents.Poll(ctx, clubAgentHost{s}, s.book().ClubRunIDs(), now)
 }
 
 // clubAgentHost is the Service as the personal Agent follower sees it.
 type clubAgentHost struct{ s *Service }
 
 func (h clubAgentHost) Run(id string) (assistantwire.TodoExternalRun, bool) {
-	t, ok := h.s.todoNow(id)
+	t, ok := h.s.book().Now(id)
 	if !ok || t.DoneAt != nil || t.ExternalRun == nil || t.ExternalRun.Source != clubAgentRunSource {
 		return assistantwire.TodoExternalRun{}, false
 	}
@@ -298,5 +277,5 @@ func (h clubAgentHost) Clear(ctx context.Context, id string) error {
 }
 
 func (h clubAgentHost) At(id string) time.Time          { return h.s.nextClubAgentRunAt(id) }
-func (h clubAgentHost) Summary(reply string) string     { return clipRunesTo(oneLine(reply), 300) }
+func (h clubAgentHost) Summary(reply string) string     { return clubagentread.RunSummary(reply) }
 func (h clubAgentHost) Logf(format string, args ...any) { h.s.logf(format, args...) }

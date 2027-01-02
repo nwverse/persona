@@ -335,4 +335,217 @@ describe("pinned table scrollbar", () => {
     laidOut(folded);
     expect(FakeIntersection.all).toHaveLength(0);
   });
+
+  it("ignores ancestor WAAPI translateX during SidePanel close and clears transient transform on settlement", async () => {
+    const [table] = render(wideTable);
+    const content = table.closest<HTMLElement>("[data-chat-content]")!;
+    size(table, 1200, 974);
+    Object.defineProperty(table, "clientLeft", { configurable: true, get: () => 1 });
+    let lineLeft = 353;
+    let layoutTableLeft = 385;
+    let shift = 0;
+    table.getBoundingClientRect = () => new DOMRect(layoutTableLeft + shift, 0, 976, 400);
+
+    laidOut(table);
+    crossing(table, true);
+    act(() => vi.advanceTimersByTime(PIN_DELAY));
+    const [bar] = bars();
+    const line = bar.parentElement as HTMLElement;
+    line.getBoundingClientRect = () => new DOMRect(lineLeft, 800, 1152, 0);
+
+    // SidePanel closes: chat widens immediately so mx-auto adds 56px, while [data-chat-content] animates -56px -> none.
+    layoutTableLeft = 441;
+    shift = -56;
+    content.style.transform = "matrix(1, 0, 0, 1, -56, 0)";
+    let resolveFinished!: () => void;
+    const anim = {
+      playState: "running" as AnimationPlayState,
+      finished: new Promise<Animation>((resolve) => {
+        resolveFinished = () => resolve(anim as unknown as Animation);
+      }),
+    };
+    content.getAnimations = () => [anim as unknown as Animation];
+
+    const chatSize = FakeResize.all.find((o) => o.targets.includes(chat) && !o.targets.includes(table))!;
+    act(() => chatSize.report([], chatSize as unknown as ResizeObserver));
+
+    // Layout left strips the -56px ancestor transform (441 + 1 - 353 = 89px) instead of pinning the poisoned 33px,
+    // while transiently mirroring -56px so the bar tracks the table during the animation.
+    expect(bar.style.left).toBe("89px");
+    expect(bar.style.transform).toBe("translateX(-56.00px)");
+
+    // Animation finishes and cancels: transform clears and final left remains exact without another ResizeObserver event.
+    shift = 0;
+    content.style.transform = "none";
+    anim.playState = "finished";
+    await act(async () => {
+      resolveFinished();
+      await Promise.resolve();
+    });
+    expect(bar.style.left).toBe("89px");
+    expect(bar.style.transform).toBe("");
+  });
+
+  it("stays aligned across Sidebar collapse and SidePanel open WAAPI animations even when cancelled", async () => {
+    const [table] = render(wideTable);
+    const content = table.closest<HTMLElement>("[data-chat-content]")!;
+    size(table, 1200, 974);
+    Object.defineProperty(table, "clientLeft", { configurable: true, get: () => 1 });
+    let lineLeft = 285;
+    let layoutTableLeft = 407;
+    let shift = 0;
+    table.getBoundingClientRect = () => new DOMRect(layoutTableLeft + shift, 0, 976, 400);
+
+    laidOut(table);
+    crossing(table, true);
+    act(() => vi.advanceTimersByTime(PIN_DELAY));
+    const [bar] = bars();
+    const line = bar.parentElement as HTMLElement;
+    line.getBoundingClientRect = () => new DOMRect(lineLeft, 800, 1448, 0);
+
+    const chatSize = FakeResize.all.find((o) => o.targets.includes(chat) && !o.targets.includes(table))!;
+
+    // Sidebar collapses: chat shifts left to 57 and [data-chat-content] animates +114px -> none.
+    lineLeft = 57;
+    layoutTableLeft = 293;
+    shift = 114;
+    content.style.transform = "matrix(1, 0, 0, 1, 114, 0)";
+    let rejectCollapse!: (err: unknown) => void;
+    const collapseAnim = {
+      playState: "running" as AnimationPlayState,
+      finished: new Promise<Animation>((_resolve, reject) => {
+        rejectCollapse = reject;
+      }),
+    };
+    content.getAnimations = () => [collapseAnim as unknown as Animation];
+
+    act(() => chatSize.report([], chatSize as unknown as ResizeObserver));
+    expect(bar.style.left).toBe("237px");
+    expect(bar.style.transform).toBe("translateX(114.00px)");
+
+    // Animation is cancelled at commit: bar settles cleanly to 237px with no residual transform.
+    shift = 0;
+    content.style.transform = "none";
+    collapseAnim.playState = "idle";
+    await act(async () => {
+      rejectCollapse(new Error("cancelled"));
+      await Promise.resolve();
+    });
+    expect(bar.style.left).toBe("237px");
+    expect(bar.style.transform).toBe("");
+
+    // SidePanel opens (or reverses) mid-motion with an active negative shift, then cancels into narrowed layout.
+    lineLeft = 285;
+    layoutTableLeft = 317;
+    shift = -45;
+    content.style.transform = "translate(-45px, 0px)";
+    let rejectOpen!: (err: unknown) => void;
+    const openAnim = {
+      playState: "running" as AnimationPlayState,
+      finished: new Promise<Animation>((_resolve, reject) => {
+        rejectOpen = reject;
+      }),
+    };
+    content.getAnimations = () => [openAnim as unknown as Animation];
+    size(table, 1200, 548);
+    act(() => chatSize.report([], chatSize as unknown as ResizeObserver));
+    expect(bar.style.left).toBe("33px");
+    expect(bar.style.width).toBe("548px");
+    expect(bar.style.transform).toBe("translateX(-45.00px)");
+
+    shift = 0;
+    content.style.transform = "none";
+    openAnim.playState = "idle";
+    await act(async () => {
+      rejectOpen(new Error("cancelled"));
+      await Promise.resolve();
+    });
+    expect(bar.style.left).toBe("33px");
+    expect(bar.style.transform).toBe("");
+  });
+
+  it("does not capture a stale transform when show() triggers mid-animation after PIN_DELAY", async () => {
+    const [table] = render(wideTable);
+    const content = table.closest<HTMLElement>("[data-chat-content]")!;
+    size(table, 1200, 974);
+    Object.defineProperty(table, "clientLeft", { configurable: true, get: () => 1 });
+    let shift = -42;
+    table.getBoundingClientRect = () => new DOMRect(441 + shift, 0, 976, 400);
+
+    laidOut(table);
+    const line = [...chat.children].find((el) => el.querySelector("[data-table-scrollbar]")) as HTMLElement;
+    line.getBoundingClientRect = () => new DOMRect(353, 800, 1152, 0);
+
+    // Table starts crossing, and PIN_DELAY fires while [data-chat-content] is halfway through translateX(-42px).
+    content.style.transform = "translateX(-42px)";
+    let resolveFinished!: () => void;
+    const anim = {
+      playState: "running" as AnimationPlayState,
+      finished: new Promise<Animation>((resolve) => {
+        resolveFinished = () => resolve(anim as unknown as Animation);
+      }),
+    };
+    content.getAnimations = () => [anim as unknown as Animation];
+
+    crossing(table, true);
+    act(() => vi.advanceTimersByTime(PIN_DELAY));
+    const [bar] = bars();
+    expect(bar.style.left).toBe("89px");
+    expect(bar.style.transform).toBe("translateX(-42.00px)");
+
+    shift = 0;
+    content.style.transform = "none";
+    anim.playState = "finished";
+    await act(async () => {
+      resolveFinished();
+      await Promise.resolve();
+    });
+    expect(bar.style.left).toBe("89px");
+    expect(bar.style.transform).toBe("");
+  });
+
+  it("re-places when [data-chat-content] resizes and clears transient transform on hide()", async () => {
+    const [table] = render(wideTable);
+    const content = table.closest<HTMLElement>("[data-chat-content]")!;
+    size(table, 1200, 600);
+    let tableLeft = 408;
+    table.getBoundingClientRect = () => new DOMRect(tableLeft, 0, 600, 400);
+
+    laidOut(table);
+    crossing(table, true);
+    act(() => vi.advanceTimersByTime(PIN_DELAY));
+    const [bar] = bars();
+    const line = bar.parentElement as HTMLElement;
+    line.getBoundingClientRect = () => new DOMRect(285, 800, 1220, 0);
+
+    const observer = FakeResize.all.find((o) => o.targets.includes(chat) && !o.targets.includes(table))!;
+    expect(observer.targets).toContain(content);
+
+    // Reading width switches to focus: [data-chat-content] narrows and centers further right without chat resizing.
+    tableLeft = 548;
+    act(() => observer.report([{ target: content } as unknown as ResizeObserverEntry], observer as unknown as ResizeObserver));
+    expect(bar.style.left).toBe("263px");
+
+    // Hiding mid-animation clears transform immediately and ignores late settlement.
+    content.style.transform = "translateX(-30px)";
+    let resolveFinished!: () => void;
+    const anim = {
+      playState: "running" as AnimationPlayState,
+      finished: new Promise<Animation>((resolve) => {
+        resolveFinished = () => resolve(anim as unknown as Animation);
+      }),
+    };
+    content.getAnimations = () => [anim as unknown as Animation];
+    act(() => observer.report([], observer as unknown as ResizeObserver));
+    expect(bar.style.transform).toBe("translateX(-30.00px)");
+
+    crossing(table, false);
+    expect(bar.style.transform).toBe("");
+    await act(async () => {
+      resolveFinished();
+      await Promise.resolve();
+    });
+    expect(bars()).toHaveLength(0);
+    expect(bar.style.transform).toBe("");
+  });
 });

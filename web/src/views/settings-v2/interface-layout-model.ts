@@ -332,6 +332,7 @@ const FIXED_PLACE_REGIONS = new Set<string>([
   "core/execution.pool-studio-actions",
   "core/devices.screen-sharing-toolbar",
   "core/shell.desktop-and-spatial-chrome",
+  "core/link-routing",
 ]);
 
 export function supportsWorkbenchReorder(regionId: string): boolean {
@@ -634,7 +635,7 @@ function workbenchOrderGroups(regionId: string, ids: string[]): string[][] {
 
 function orderWorkbenchCatalog(regionId: string, items: WorkbenchItemDef[], liveById: ReadonlyMap<string, unknown>) {
   const catalog = new Map<string, WorkbenchItemDef>();
-  for (const item of items) if (!item.hostProtected) catalog.set(item.id, item);
+  for (const item of items) if (!item.hostProtected && !item.unordered) catalog.set(item.id, item);
   const replacements = new Map<string, WorkbenchItemDef>();
   for (const slots of workbenchOrderGroups(regionId, [...catalog.keys()])) {
     const ordered = orderPlacementGroup(slots, liveById);
@@ -905,6 +906,12 @@ export function buildReorderOps(
 ): UIPlacementEdit[] {
   if (!supportsWorkbenchReorder(regionId)) return [];
   const desired = reorderedIds(currentOrder, fromId, toId, position);
+  if (!desired.length) return [];
+  // Move the selected control without rewriting its neighbors. Only a move to the end lacks an anchor.
+  const before_id = desired[desired.indexOf(fromId) + 1];
+  if (before_id !== undefined) {
+    return [{ op: "move_before", target: { region_id: regionId, id: fromId }, before_id }];
+  }
   return placementOrderEdits(regionId, currentOrder, desired);
 }
 

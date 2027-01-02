@@ -217,8 +217,11 @@ describe("the Share dialog's model", () => {
   });
 
   it("edits with the same expiry choices as creation, capped at 30 days from creation, and keeps the expiry by default", async () => {
-    const created = new Date(Date.now() - 28 * 86_400_000).toISOString();
-    const { calls } = hub({ shares: [share({ created_at: created })] });
+    const now = Date.now();
+    const created = new Date(now - 28 * 86_400_000).toISOString();
+    // Anchor expires_at at the exact same `now` as `created` (28d + 2d === 30d cap); calling futureISO() on the next
+    // millisecond would put expires_at 1 ms past `created + 30d` and make policy() return null when expiry === "keep".
+    const { calls } = hub({ shares: [share({ created_at: created, expires_at: new Date(now + 2 * 86_400_000).toISOString() })] });
     const m = model();
     await m.open();
     await m.edit("share-1");

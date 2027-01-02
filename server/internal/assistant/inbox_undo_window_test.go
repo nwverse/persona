@@ -8,6 +8,9 @@ import (
 	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 )
 
 // otherSave marks the context of the concurrent save in TestInboxUndoBeforeOtherSave.
@@ -27,15 +30,15 @@ func TestInboxUndoBeforeOtherSave(t *testing.T) {
 	}{
 		{"done", func(h *inboxHub) bool {
 			_, err := h.Service.setInboxDone(context.Background(), "b", true, false)
-			return err == errInboxNotPersisted
+			return err == ledger.ErrNotPersisted
 		}},
 		{"bulk", func(h *inboxHub) bool {
 			res := h.Service.setInboxBulk(context.Background(), bulkDone, []inboxBulkTarget{{ID: "b"}}, nil, time.Time{}, time.Now())
 			return len(res.Failed) == 1 && len(res.Changed) == 0
 		}},
 		{"parent", func(h *inboxHub) bool {
-			_, _, err := h.Service.setInboxParent(context.Background(), "b", &InboxParent{Kind: ParentInbox, ID: "a"})
-			return err == errInboxNotPersisted
+			_, _, err := h.Service.inbox.organizer.SetParent(context.Background(), "b", &record.InboxParent{Kind: ledger.ParentInbox, ID: "a"})
+			return err == ledger.ErrNotPersisted
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -63,7 +66,7 @@ func TestInboxUndoBeforeOtherSave(t *testing.T) {
 					it := h.Service.inbox.look().Items()[id]
 					it.Title = "seen by triage"
 					h.Service.inbox.Release()
-					h.Service.saveInbox(context.WithValue(context.Background(), otherSave{}, true), []*InboxItem{it})
+					h.Service.inbox.Save(context.WithValue(context.Background(), otherSave{}, true), h.Service.inbox.inboxRefs([]*record.InboxItem{it}))
 				}()
 			}
 			if !tc.request(h) {

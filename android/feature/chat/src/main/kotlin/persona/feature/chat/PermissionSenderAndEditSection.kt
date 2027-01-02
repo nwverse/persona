@@ -41,7 +41,9 @@ import persona.core.domain.answer.OutboundDraftHash
 import persona.core.domain.answer.OutboundSenderRules
 import persona.core.domain.answer.OutboundSenderState
 import persona.core.domain.answer.hasEditableText
+import persona.core.domain.answer.hasFieldsForm
 import persona.core.domain.answer.hasSenderOptions
+import persona.core.domain.answer.outboundPreviewSummary
 
 /** Maps hub HTTP 400/409 sender, edited-text, and voice-gate validation errors to localized copy. */
 internal fun localizedPermissionRefusal(res: Resources, status: Int?, code: String?, rawReason: String?): String? = when {
@@ -203,6 +205,38 @@ private fun PermissionSenderOptionRow(
                 }
             }
         }
+    }
+}
+
+/**
+ * Read-only full outbound body above a permission card's fields form: when the card carries non-blank
+ * `editable_text` and no `message_preview`, [OutboundPreviewBlock] returns early and the editable editor is hidden
+ * by the form, so this renders the whole draft once. With a `message_preview` the preview block already renders the
+ * body (including the expand and truncation guards), so no second copy is emitted.
+ */
+@Composable
+internal fun PermissionFieldsOutboundBody(
+    interaction: Interaction,
+    modifier: Modifier = Modifier,
+) {
+    if (!interaction.hasFieldsForm) return
+    if (interaction.messagePreview != null || !interaction.hasEditableText) return
+    val summary = remember(interaction) { interaction.outboundPreviewSummary() }
+    val body = summary.body?.takeIf(String::isNotBlank) ?: return
+    val palette = PersonaTheme.palette
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = Tokens.Space.xs)
+            .testTag("permission-fields-outbound-body-section"),
+        verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+    ) {
+        Text(
+            text = body,
+            style = PersonaTheme.type.body,
+            color = palette.ink,
+            modifier = Modifier.fillMaxWidth().testTag("permission-fields-outbound-body"),
+        )
     }
 }
 

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -24,7 +25,7 @@ func TestPlanHookReportsSelectedMode(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			n := codexTestNode(t)
 			fh := withFakeHub(t, n)
-			n.state.put(decidedSession, sessionState{PlanThen: tc.then})
+			recordtest.Put(n.state, decidedSession, recordtest.Row{PlanThen: tc.then})
 			fh.answer = func(proto.Interaction) proto.Resolution {
 				r := proto.Resolution{Approve: &tc.approve, Mode: tc.explicit}
 				if tc.actor {
@@ -32,7 +33,7 @@ func TestPlanHookReportsSelectedMode(t *testing.T) {
 				}
 				return r
 			}
-			out, _ := runPermissionHook(t, n, hookInput{HookEventName: "PermissionRequest", SessionID: decidedSession, PermissionMode: "plan", ToolName: "ExitPlanMode", ToolInput: hookwire.Payload(`{"plan":"Inspect the project."}`)})
+			out, _ := runPermissionHook(t, n, hookwire.Input{HookEventName: "PermissionRequest", SessionID: decidedSession, PermissionMode: "plan", ToolName: "ExitPlanMode", ToolInput: hookwire.Payload(`{"plan":"Inspect the project."}`)})
 			raw, _ := json.Marshal(out)
 			if tc.approve && !strings.Contains(string(raw), `"mode":"`+tc.want+`"`) {
 				t.Fatalf("hook choice: %s", raw)

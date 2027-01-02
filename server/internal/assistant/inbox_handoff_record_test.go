@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -53,10 +54,10 @@ func recordedHandoffTarget(t *testing.T, out map[string]any) SessionRef {
 	return SessionRef{MachineID: machine, SessionID: sid}
 }
 
-func recordedChainForSession(h *inboxHub, it *InboxItem, kind, sid string) []InboxChainEntry {
+func recordedChainForSession(h *inboxHub, it *record.InboxItem, kind, sid string) []record.InboxChainEntry {
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
-	var out []InboxChainEntry
+	var out []record.InboxChainEntry
 	for _, e := range it.Chain {
 		if e.Kind == kind && e.Link != nil && e.Link.SessionID == sid {
 			out = append(out, e)
@@ -67,7 +68,7 @@ func recordedChainForSession(h *inboxHub, it *InboxItem, kind, sid string) []Inb
 
 // recordedProcessingSnapshot includes the state that recording a hand-off must leave alone. JSON gives the pointer
 // fields a deep, deterministic snapshot rather than one that would change with the item.
-func recordedProcessingSnapshot(h *inboxHub, it *InboxItem) string {
+func recordedProcessingSnapshot(h *inboxHub, it *record.InboxItem) string {
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
 	return string(rawJSON(map[string]any{
@@ -92,7 +93,7 @@ func TestInboxRecordOfferedConversationCanWriteBack(t *testing.T) {
 	d := newFleetDevs()
 	d.add("server", "Studio")
 	h.Service.devs = d
-	machine, _ := h.Service.fleetMachine("server")
+	machine, _ := h.Service.fleetMachineByID("server", false)
 	d.setSessions(machine.ID, []proto.Session{{SessionID: "side-chat", Cwd: machine.AssistantCwd(), Title: "Project notes", Status: proto.StatusIdle}})
 	offers, _ := h.Service.inboxHandoffOffers(t.Context(), it, "en", nil)
 	if len(offers.Conversations) != 1 {
@@ -123,8 +124,8 @@ func TestInboxRecordHandoffKinds(t *testing.T) {
 	tests := []struct {
 		name, kind, session, title, clientID, chainKind string
 	}{
-		{name: "agent", kind: "agent", session: "recorded-agent", title: "排查报价", clientID: "10000000-0000-4000-8000-000000000001", chainKind: ChainAgent},
-		{name: "conversation", kind: "conversation", session: "recorded-conversation", title: "报价后续", clientID: "10000000-0000-4000-8000-000000000002", chainKind: ChainHandling},
+		{name: "agent", kind: "agent", session: "recorded-agent", title: "排查报价", clientID: "10000000-0000-4000-8000-000000000001", chainKind: record.ChainAgent},
+		{name: "conversation", kind: "conversation", session: "recorded-conversation", title: "报价后续", clientID: "10000000-0000-4000-8000-000000000002", chainKind: record.ChainHandling},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -153,7 +154,7 @@ func TestInboxRecordHandoffKinds(t *testing.T) {
 			}
 
 			h.Service.inbox.Hold()
-			stored := append([]InboxHandoff(nil), it.Handoffs...)
+			stored := append([]assistantwire.InboxHandoff(nil), it.Handoffs...)
 			status, doneAt, doneBy := it.Section(), it.DoneAt, it.DoneBy
 			agent, handling, suggestion := it.Agent, it.Handling, it.Suggestion
 			h.Service.inbox.Release()
@@ -171,7 +172,7 @@ func TestInboxRecordHandoffKinds(t *testing.T) {
 				t.Fatalf("%s chain entries for %s: %+v", tt.chainKind, tt.session, entries)
 			}
 			entry := entries[0]
-			if entry.Text != recordedNamedHandoffText(tt.kind, tt.title) || entry.Via != ViaUser || entry.Link.Type != LinkSession ||
+			if entry.Text != recordedNamedHandoffText(tt.kind, tt.title) || entry.Via != record.ViaUser || entry.Link.Type != record.LinkSession ||
 				entry.Link.MachineID != "server" || entry.Link.SessionID != tt.session || entry.ID == "" || entry.At.IsZero() {
 				t.Fatalf("chain entry: %+v", entry)
 			}
@@ -190,10 +191,10 @@ func TestInboxRecordHandoffTitles(t *testing.T) {
 	tests := []struct {
 		name, kind, session, title, clientID, chainKind string
 	}{
-		{name: "agent untitled", kind: "agent", session: "untitled-agent", clientID: "10000000-0000-4000-8000-000000000003", chainKind: ChainAgent},
-		{name: "conversation untitled", kind: "conversation", session: "untitled-conversation", clientID: "10000000-0000-4000-8000-000000000004", chainKind: ChainHandling},
-		{name: "agent clipped", kind: "agent", session: "clipped-agent", title: longTitle, clientID: "10000000-0000-4000-8000-000000000005", chainKind: ChainAgent},
-		{name: "conversation clipped", kind: "conversation", session: "clipped-conversation", title: longTitle, clientID: "10000000-0000-4000-8000-000000000006", chainKind: ChainHandling},
+		{name: "agent untitled", kind: "agent", session: "untitled-agent", clientID: "10000000-0000-4000-8000-000000000003", chainKind: record.ChainAgent},
+		{name: "conversation untitled", kind: "conversation", session: "untitled-conversation", clientID: "10000000-0000-4000-8000-000000000004", chainKind: record.ChainHandling},
+		{name: "agent clipped", kind: "agent", session: "clipped-agent", title: longTitle, clientID: "10000000-0000-4000-8000-000000000005", chainKind: record.ChainAgent},
+		{name: "conversation clipped", kind: "conversation", session: "clipped-conversation", title: longTitle, clientID: "10000000-0000-4000-8000-000000000006", chainKind: record.ChainHandling},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -246,7 +247,7 @@ func TestInboxRecordHandoffReplaysNormalizedClientID(t *testing.T) {
 	if handoffs != 1 || chainAfter != chainBefore {
 		t.Fatalf("replay recorded another operation: %d hand-offs, chain %d -> %d", handoffs, chainBefore, chainAfter)
 	}
-	if entries := recordedChainForSession(h, it, ChainHandling, "replacement-target"); len(entries) != 0 {
+	if entries := recordedChainForSession(h, it, record.ChainHandling, "replacement-target"); len(entries) != 0 {
 		t.Fatalf("replay added the replacement target: %+v", entries)
 	}
 	h.Service.inbox.Hold()
@@ -296,10 +297,10 @@ func TestInboxRecordHandoffDerivesStableClientID(t *testing.T) {
 	if firstOp != derived || secondOp == derived || !validClientID(secondOp) {
 		t.Fatalf("derived ops %q and %q", firstOp, secondOp)
 	}
-	if entries := recordedChainForSession(h, it, ChainAgent, "derived-target"); len(entries) != 1 {
+	if entries := recordedChainForSession(h, it, record.ChainAgent, "derived-target"); len(entries) != 1 {
 		t.Fatalf("Agent chain: %+v", entries)
 	}
-	if entries := recordedChainForSession(h, it, ChainHandling, "derived-target"); len(entries) != 1 {
+	if entries := recordedChainForSession(h, it, record.ChainHandling, "derived-target"); len(entries) != 1 {
 		t.Fatalf("conversation chain: %+v", entries)
 	}
 }
@@ -317,7 +318,7 @@ func TestInboxRecordHandoffDeduplicatesChainBySessionAndKind(t *testing.T) {
 	if handoffs != 2 || chainAfterSecond != chainAfterFirst {
 		t.Fatalf("same kind duplicated its chain: %d hand-offs, chain %d -> %d", handoffs, chainAfterFirst, chainAfterSecond)
 	}
-	if entries := recordedChainForSession(h, it, ChainAgent, "shared-target"); len(entries) != 1 {
+	if entries := recordedChainForSession(h, it, record.ChainAgent, "shared-target"); len(entries) != 1 {
 		t.Fatalf("Agent chain: %+v", entries)
 	}
 
@@ -327,7 +328,7 @@ func TestInboxRecordHandoffDeduplicatesChainBySessionAndKind(t *testing.T) {
 	if handoffs != 3 || chainAfterConversation != chainAfterFirst+1 {
 		t.Fatalf("the other kind did not add exactly one entry: %d hand-offs, chain %d -> %d", handoffs, chainAfterFirst, chainAfterConversation)
 	}
-	if entries := recordedChainForSession(h, it, ChainHandling, "shared-target"); len(entries) != 1 {
+	if entries := recordedChainForSession(h, it, record.ChainHandling, "shared-target"); len(entries) != 1 {
 		t.Fatalf("conversation chain: %+v", entries)
 	}
 
@@ -456,14 +457,14 @@ func TestInboxRecordHandoffConversationCanSuggest(t *testing.T) {
 	agent, handling := it.Agent, it.Handling
 	entry := it.Chain[len(it.Chain)-1]
 	h.Service.inbox.Release()
-	if g == nil || g.Version != 1 || g.Kind != SuggestReply || g.Text != "可以，周五上午给你" ||
+	if g == nil || g.Version != 1 || g.Kind != record.SuggestReply || g.Text != "可以，周五上午给你" ||
 		g.Conversation == nil || g.Conversation.MachineID != "server" || g.Conversation.SessionID != session {
 		t.Fatalf("suggestion does not name the recorded conversation: %+v", g)
 	}
 	if agent != nil || handling != nil {
 		t.Fatalf("write-back created a processing conversation: agent %+v, handling %+v", agent, handling)
 	}
-	if entry.Kind != ChainHandling || entry.Link == nil || entry.Link.MachineID != "server" || entry.Link.SessionID != session ||
+	if entry.Kind != record.ChainHandling || entry.Link == nil || entry.Link.MachineID != "server" || entry.Link.SessionID != session ||
 		entry.Detail != "可以，周五上午给你" {
 		t.Fatalf("write-back chain entry: %+v", entry)
 	}
@@ -495,7 +496,7 @@ func TestInboxRecordHandoffInTheListAndTheItem(t *testing.T) {
 			t.Fatalf("listed hand-offs: %v", entry["handoffs"])
 		}
 		chain, _ := entry["chain"].([]any)
-		if len(chain) == 0 || chain[len(chain)-1].(map[string]any)["kind"] != ChainHandling {
+		if len(chain) == 0 || chain[len(chain)-1].(map[string]any)["kind"] != record.ChainHandling {
 			t.Fatalf("listed chain: %v", entry["chain"])
 		}
 	}
@@ -557,7 +558,7 @@ func TestInboxRecordHandoffKeepsTheLatest(t *testing.T) {
 	}
 	entries := 0
 	for _, e := range it.Chain {
-		if e.Kind == ChainHandling && e.Link != nil && strings.HasPrefix(e.Link.SessionID, "latest-") {
+		if e.Kind == record.ChainHandling && e.Link != nil && strings.HasPrefix(e.Link.SessionID, "latest-") {
 			entries++
 		}
 	}
@@ -584,7 +585,7 @@ func TestInboxRecordHandoffAgentWritesBack(t *testing.T) {
 	if g == nil || g.Conversation == nil || g.Conversation.MachineID != "server" || g.Conversation.SessionID != agent {
 		t.Fatalf("the suggestion does not name the Agent: %+v", g)
 	}
-	if e.Kind != ChainHandling || e.Link == nil || e.Link.SessionID != agent {
+	if e.Kind != record.ChainHandling || e.Link == nil || e.Link.SessionID != agent {
 		t.Fatalf("the write-back's chain entry: %+v", e)
 	}
 	if handling != nil {

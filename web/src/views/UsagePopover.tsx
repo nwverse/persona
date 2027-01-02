@@ -640,6 +640,7 @@ function useUsageDisclosure(persisted: boolean, save: (open: boolean) => void, i
 export function UsagePopover({
   open = true,
   accounts: given,
+  unlistedPools = [],
   unconnected = [],
   anchor,
   fitAnchor = false,
@@ -653,6 +654,8 @@ export function UsagePopover({
 }: {
   open?: boolean;
   accounts: UsageAccount[];
+  /** The gateway pools the strip shows of which no account is in `accounts`: what is known is how many seats can work. */
+  unlistedPools?: readonly { id: string; provider: string; name: string; seats: string }[];
   unconnected?: readonly UnconnectedProvider[];
   anchor?: HTMLElement | null;
   /** Pin Cards view to the anchor width directly above the sidebar strip (0px overflow into chat, #20073). */
@@ -871,7 +874,7 @@ export function UsagePopover({
       vv?.removeEventListener("resize", onResize);
       ro?.disconnect();
     };
-  }, [phase, recompute, accounts.length, unconnected.length, pinnedIds.length, effectiveViewMode, timelineOpen, unconnectedOpen, usagePlacement]);
+  }, [phase, recompute, accounts.length, unlistedPools.length, unconnected.length, pinnedIds.length, effectiveViewMode, timelineOpen, unconnectedOpen, usagePlacement]);
 
   useLayoutEffect(() => {
     if (phase === "open") updateScrollEdges(layout.availH);
@@ -999,7 +1002,7 @@ export function UsagePopover({
           }}
         >
           <div ref={bodyRef} className="usage-popover-body" data-cols={layout.cols} style={bodyStyle}>
-            {(accounts.length > 0 || unconnected.length > 0) && (
+            {(accounts.length > 0 || unlistedPools.length > 0 || unconnected.length > 0) && (
               <header data-usage-header className="usage-popover-span usage-popover-header flex flex-col gap-1 border-b border-line pb-2">
                 <div className={cx("flex min-w-0 gap-1.5", compact ? "items-center" : "items-start justify-between")}>
                   <div className="min-w-0 flex-1">
@@ -1011,7 +1014,7 @@ export function UsagePopover({
                       >
                         {tr(compact ? "usage.compact_title" : "usage.title")}
                       </h2>
-                      {!compact && accounts.length === 0 && (
+                      {!compact && accounts.length === 0 && unlistedPools.length === 0 && (
                         <span className="text-submeta text-ink-3">{tr("usage.unconnected_title")}</span>
                       )}
                     </div>
@@ -1042,6 +1045,15 @@ export function UsagePopover({
                 <ProviderCard key={g.provider} g={g} now={now} pinnedSet={pinnedSet} overlaps={overlaps} onEditAlias={editAlias} scale={percentScale} compact={compact} />
               ))
             )}
+            {unlistedPools.map((p) => (
+              <section key={p.id} data-usage-unlisted-pool className="usage-popover-span flex min-w-0 items-start gap-2 py-1">
+                <AgentMark agent={p.provider} label={p.name} size={16} decorative className="mt-0.5 shrink-0 text-ink" />
+                <div className="min-w-0 flex-1">
+                  <h3 className="text-label font-medium text-ink">{p.name}</h3>
+                  <p className="text-submeta text-ink-2">{p.seats} · {tr("usage.composer_seat_unread")}</p>
+                </div>
+              </section>
+            ))}
             {((usagePlacement.showResetTimeline && timelineRows.length > 0) || (usagePlacement.showUnconnected && unconnected.length > 0)) && (
               <div className={cx("usage-popover-span flex flex-col gap-0.5", accounts.length > 0 && "usage-popover-footer")}>
                 <UnifiedTimelineSection usagePlacement={usagePlacement} groups={groups} rows={timelineRows} open={timelineOpen} onToggle={toggleTimeline} now={now} compact={compact} />

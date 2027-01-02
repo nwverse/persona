@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,13 +24,11 @@ func TestTodoListSelfFindsPlannedAndTiedTasks(t *testing.T) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	s.todos.todos["todo_planned"] = &Todo{ID: "todo_planned", Title: "Planned by the space conversation",
-		Origin: "space-conv", Supervision: &Supervision{Supervisor: "space-conv"}}
-	s.todos.todos["todo_tied"] = &Todo{ID: "todo_tied", Title: "Tied to the space conversation", ConversationID: "space-conv"}
-	s.todos.todos["todo_other"] = &Todo{ID: "todo_other", Title: "Planned by another conversation",
-		Origin: "other-conv", Supervision: &Supervision{Supervisor: "other-conv"}}
-	s.todos.mu.Unlock()
+	putTodo(s, todobook.Todo{ID: "todo_planned", Title: "Planned by the space conversation",
+		Origin: "space-conv", Supervision: &todobook.Supervision{Supervisor: "space-conv"}})
+	putTodo(s, todobook.Todo{ID: "todo_tied", Title: "Tied to the space conversation", ConversationID: "space-conv"})
+	putTodo(s, todobook.Todo{ID: "todo_other", Title: "Planned by another conversation",
+		Origin: "other-conv", Supervision: &todobook.Supervision{Supervisor: "other-conv"}})
 	args, err := json.Marshal(map[string]string{"conversation_id": "self"})
 	if err != nil {
 		t.Fatal(err)
@@ -59,26 +58,22 @@ func TestOwnerTurnGateHoldsReportsUntilTheRoundEnds(t *testing.T) {
 	working := []proto.Session{{SessionID: "conv", MachineID: "server", Assistant: true, Status: proto.StatusWorking}}
 	done := []proto.Session{{SessionID: "conv", MachineID: "server", Assistant: true, Status: proto.StatusDone}}
 
-	s.relays.mu.Lock()
-	s.relays.ownerSpokeLocked("conv", start)
-	s.relays.ownerRoundsSeenLocked(working, start.Add(time.Second))
-	s.relays.mu.Unlock()
-	if !s.a2aOwnerTurnActive("conv", start.Add(20*time.Minute)) {
+	s.relays.OwnerSpoke("conv")
+	s.relays.ObserveOwners(working)
+	if !s.a2aHop.A2AOwnerTurnActive("conv", start.Add(20*time.Minute)) {
 		t.Error("a round still working twenty minutes on does not hold a report")
 	}
-	if s.a2aOwnerTurnActive("conv", start.Add(ownerTurnMax+time.Second)) {
+	if s.a2aHop.A2AOwnerTurnActive("conv", time.Now().Add(30*time.Minute+time.Second)) {
 		t.Error("the gate outlived its hard cap")
 	}
 
-	s.relays.mu.Lock()
-	s.relays.ownerSpokeLocked("conv", start)
-	s.relays.ownerRoundsSeenLocked(working, start.Add(time.Second))
-	s.relays.ownerRoundsSeenLocked(done, start.Add(2*time.Second))
-	s.relays.mu.Unlock()
-	if s.a2aOwnerTurnActive("conv", start.Add(3*time.Second)) {
+	s.relays.OwnerSpoke("conv")
+	s.relays.ObserveOwners(working)
+	s.relays.ObserveOwners(done)
+	if s.a2aHop.A2AOwnerTurnActive("conv", start.Add(3*time.Second)) {
 		t.Error("the gate held after the round was seen over")
 	}
-	if s.a2aOwnerTurnActive("other", start) {
+	if s.a2aHop.A2AOwnerTurnActive("other", start) {
 		t.Error("a conversation the owner did not speak in is held")
 	}
 }

@@ -13,16 +13,50 @@ type standingHook struct {
 	scope       string
 	confirmed   bool
 	recorded    bool
-	cacheSeen   bool
-	cacheHealth bool
+	readSeen    bool
+	readHealth  bool
+	deferCommit bool
+	commit      func()
 }
 
 // WithStandingTracker attaches a per-read standing-section tracker to ctx so
-// BatchCache.Cached and standing memory assembly can report the rendered standing
+// standing memory assembly can report the rendered standing
 // section, its canonical visibility scope key, and whether an empty result was
 // confirmed by a healthy read.
 func WithStandingTracker(ctx context.Context) context.Context {
 	return context.WithValue(ctx, standingHookKey{}, &standingHook{})
+}
+
+// EnsureStandingTracker returns ctx unchanged when it already carries a standing
+// tracker, or attaches a fresh tracker so callers outside ResolveStanding still
+// capture source health for the current read.
+func EnsureStandingTracker(ctx context.Context) context.Context {
+	if standingHookOf(ctx) != nil {
+		return ctx
+	}
+	return WithStandingTracker(ctx)
+}
+
+// RecordStandingReadFailure records a source read error on ctx's
+// standing tracker so an empty batch from a failed read is never treated as a
+// confirmed empty standing set.
+func RecordStandingReadFailure(ctx context.Context) {
+	RecordReadHealth(ctx, false)
+}
+
+// StandingEmptyConfirmed reports whether the standing tracker on ctx recorded an
+// empty read that is confirmed healthy (noExtension is true, no source
+// health failure was recorded, or the source reported healthy).
+func StandingEmptyConfirmed(ctx context.Context, noExtension bool) bool {
+	if noExtension {
+		return true
+	}
+	if h := standingHookOf(ctx); h != nil {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return !h.readSeen || h.readHealth
+	}
+	return false
 }
 
 func standingHookOf(ctx context.Context) *standingHook {
@@ -33,11 +67,12 @@ func standingHookOf(ctx context.Context) *standingHook {
 	return h
 }
 
-func recordCacheHealth(ctx context.Context, healthy bool) {
+// RecordReadHealth tracks whether an empty standing result is authoritative.
+func RecordReadHealth(ctx context.Context, healthy bool) {
 	if h := standingHookOf(ctx); h != nil {
 		h.mu.Lock()
-		h.cacheSeen = true
-		h.cacheHealth = healthy
+		h.readSeen = true
+		h.readHealth = healthy
 		h.mu.Unlock()
 	}
 }
@@ -62,25 +97,6 @@ func ReportStandingScoped(ctx context.Context, section, scope string, confirmedE
 	return section
 }
 
-// ReportStandingFromCache records section and visibility scope key on ctx and returns section
-// unchanged. When section is empty, confirmedEmpty is true only if noExtension is true, or
-// BatchCache reported a healthy (!failed) read, or no BatchCache was involved.
-func ReportStandingFromCache(ctx context.Context, section, scope string, noExtension bool) string {
-	if h := standingHookOf(ctx); h != nil {
-		h.mu.Lock()
-		confirmed := false
-		if section == "" {
-			confirmed = noExtension || !h.cacheSeen || h.cacheHealth
-		}
-		h.section = section
-		h.scope = scope
-		h.confirmed = confirmed
-		h.recorded = true
-		h.mu.Unlock()
-	}
-	return section
-}
-
 // ReadStandingOutcome returns the standing section, visibility scope key, and confirmedEmpty
 // state recorded on ctx.
 func ReadStandingOutcome(ctx context.Context) (section, scope string, confirmedEmpty, recorded bool) {
@@ -90,6 +106,25 @@ func ReadStandingOutcome(ctx context.Context) (section, scope string, confirmedE
 		return h.section, h.scope, h.confirmed, h.recorded
 	}
 	return "", "", false, false
+}
+
+// CommitStanding runs commit immediately for direct callers, or defers it on
+// ctx's standing tracker when deferred-commit mode is active (such as bounded
+// stand-in resolution) so pin state mutates only if the caller adopts the result.
+func CommitStanding(ctx context.Context, commit func()) {
+	if commit == nil {
+		return
+	}
+	if h := standingHookOf(ctx); h != nil {
+		h.mu.Lock()
+		if h.deferCommit {
+			h.commit = commit
+			h.mu.Unlock()
+			return
+		}
+		h.mu.Unlock()
+	}
+	commit()
 }
 
 // ResolveStanding runs render with a fresh standing tracker on ctx and returns the
@@ -103,4 +138,23 @@ func ResolveStanding(ctx context.Context, render func(context.Context) string) (
 		return sec, sc, confirmed
 	}
 	return section, "", section == ""
+}
+
+// ResolveStandingCommit runs render with a fresh deferred-commit standing tracker
+// on ctx and returns the live-filtered standing section, visibility scope key,
+// confirmedEmpty status, and any deferred commit callback. The caller must invoke
+// commit only when adopting the rendered result.
+func ResolveStandingCommit(ctx context.Context, render func(context.Context) string) (section, scope string, confirmedEmpty bool, commit func()) {
+	h := &standingHook{deferCommit: true}
+	tracked := context.WithValue(ctx, standingHookKey{}, h)
+	section = render(tracked)
+	h.mu.Lock()
+	commit = h.commit
+	if h.recorded {
+		sec, sc, confirmed := h.section, h.scope, h.confirmed
+		h.mu.Unlock()
+		return sec, sc, confirmed, commit
+	}
+	h.mu.Unlock()
+	return section, "", section == "", commit
 }

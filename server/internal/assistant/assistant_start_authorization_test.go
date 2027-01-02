@@ -4,16 +4,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/botcard"
-	"github.com/nwverse/persona/server/internal/rpc"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/rpc"
+
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -57,7 +61,7 @@ func assertAssistantDiscoveryOnly(t *testing.T, s *Service, machine string) {
 }
 
 func TestAssistantStartAuthorizesRuntimeDiscovery(t *testing.T) {
-	for _, origin := range []string{OriginUser, OriginInbox} {
+	for _, origin := range []string{conversationhistory.OriginUser, conversationhistory.OriginInbox} {
 		t.Run(origin, func(t *testing.T) {
 			s, devices, f, extensions := privacyService(t)
 			store := &memStore{}
@@ -78,11 +82,11 @@ func TestAssistantStartAuthorizesRuntimeDiscovery(t *testing.T) {
 			}})
 			var session proto.Session
 			var err error
-			if origin == OriginInbox {
+			if origin == conversationhistory.OriginInbox {
 				f.inbox = newFakeInbox()
-				f.inbox.cfg.Agent.Enabled = true
-				it := &InboxItem{ID: "event", Title: "Message", Agent: &InboxAgent{State: AgentRunning, ProcessingTurn: "runtime-discovery"}}
-				s.inbox.look().SetItems(map[string]*InboxItem{it.ID: it})
+				f.inbox.cfg.Agent = InboxAgentConfig{Enabled: true, Machine: "other"}
+				it := &record.InboxItem{ID: "event", Title: "Message", Agent: &record.InboxAgent{State: record.AgentRunning, ProcessingTurn: "runtime-discovery"}}
+				s.inbox.look().SetItems(map[string]*record.InboxItem{it.ID: it})
 				session.MachineID, session.SessionID, err = s.startInboxAgent(context.Background(),
 					InboxAgentConfig{Enabled: true, Machine: "other"}, it, "Handle this message")
 			} else {
@@ -96,13 +100,7 @@ func TestAssistantStartAuthorizesRuntimeDiscovery(t *testing.T) {
 			assertAssistantDiscoveryOnly(t, s, "other")
 			assertStartingAssistantTools(t, s, "other", "proc-starting", false)
 			assertStartingAssistantTools(t, s, "work", session.SessionID, false)
-			s.origins.mu.Lock()
-			var o convOrigin
-			if recorded := s.origins.m[session.SessionID]; recorded != nil {
-				o = *recorded
-			}
-			s.origins.mu.Unlock()
-			if o.By != originByStart || o.Origin != origin || o.MachineID != "other" {
+			if o, _ := s.origins().Of(t.Context(), session.SessionID); !o.ByStart() || !o.Is(origin) || o.Machine() != "other" {
 				t.Fatalf("recorded origin=%+v", o)
 			}
 			// A manager restart reloads the recorded grant, without a new start window.
@@ -133,10 +131,8 @@ func TestAssistantFailedStartRevokesRuntimeDiscovery(t *testing.T) {
 	}
 	assertStartingAssistantTools(t, s, "other", "", false)
 	assertStartingAssistantTools(t, s, "other", "proc-starting", false)
-	s.origins.mu.Lock()
-	defer s.origins.mu.Unlock()
-	if len(s.origins.m) != 0 {
-		t.Fatalf("failed start persisted origins=%v", s.origins.m)
+	if all, read := s.origins().All(t.Context()); !read || len(all) != 0 {
+		t.Fatalf("failed start persisted origins=%v (read=%v)", all, read)
 	}
 }
 
@@ -152,8 +148,8 @@ func TestTaskConversationFeishuFailureKeepsTheOriginalTask(t *testing.T) {
 	if route.SessionID != "s1" || route.Kind != targetPersona || e.s.larkModule().Route("", "").Kind != targetMain {
 		t.Fatalf("task intake lost its binding: %+v", route)
 	}
-	if len(e.s.todos.todos) != 1 {
-		t.Fatalf("partial start created %d tasks", len(e.s.todos.todos))
+	if len(e.s.book().TreeRows()) != 1 {
+		t.Fatalf("partial start created %d tasks", len(e.s.book().TreeRows()))
 	}
 }
 
@@ -165,7 +161,7 @@ func TestTaskConversationRetainsPrivateOriginAndRedactsEveryReminderCopy(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, ok := e.s.todoNow(taskapp.ConversationID(session))
+	task, ok := e.s.book().Now(taskapp.ConversationID(session))
 	if !ok || task.Origin != session.SessionID || task.Supervision != nil {
 		t.Fatalf("private task lost its source or gained a main supervisor: %+v", task)
 	}
@@ -240,8 +236,8 @@ func TestTaskConversationRespectsContextNone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	unknown := Todo{ID: taskapp.ConversationID(proto.Session{MachineID: "server", SessionID: "unknown-sess"}), Agents: []TodoAgent{{MachineID: "server", SessionID: "unknown-sess", Via: taskapp.ConversationVia}}}
-	if task, ok := e.s.todoNow(taskapp.ConversationID(privSess)); !ok || driftTrackPolicyBlocked(e.s.trackPolicy(t.Context(), "isolated-space")) || task.Supervision != nil || strings.Contains(feedKinds(e.s, "conv1"), feedTask) || (taskConversationHost{e.s}).Supervisor(t.Context(), proto.Session{MachineID: "server", SessionID: "unknown-sess"}) != "" || e.s.todoPolicy(t.Context(), unknown) != sceneuse.StrictPolicy() {
+	unknown := todobook.Todo{ID: taskapp.ConversationID(proto.Session{MachineID: "server", SessionID: "unknown-sess"}), Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: "unknown-sess", Via: taskapp.ConversationVia}}}
+	if task, ok := e.s.book().Now(taskapp.ConversationID(privSess)); !ok || driftTrackPolicyBlocked(e.s.trackPolicy(t.Context(), "isolated-space")) || task.Supervision != nil || strings.Contains(feedKinds(e.s, "conv1"), feedTask) || (taskConversationHost{e.s}).Supervisor(t.Context(), proto.Session{MachineID: "server", SessionID: "unknown-sess"}) != "" || e.s.todoPolicy(t.Context(), unknown) != sceneuse.StrictPolicy() {
 		t.Fatalf("space_privacy or unknown source leaked to main: %+v feed=%q", task, feedKinds(e.s, "conv1"))
 	}
 }

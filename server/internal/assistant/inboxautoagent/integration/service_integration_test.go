@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -398,19 +399,19 @@ func seedHandledItem(t *testing.T, st *autoAgentMemStore, id string, mutate func
 		"count":        1,
 		"started_at":   now,
 		"updated_at":   now,
-		"tier":         assistant.TierAction,
+		"tier":         record.TierAction,
 		"triaged_at":   "msg-100",
 		"summary":      "Bob asked for a Q4 metrics breakdown table",
 		"context":      "Bob: Can you pull the Q4 metrics and prepare a summary table?",
 		"lark":         map[string]any{"account_id": 1, "feed_id": "feed-q4", "start_position": "msg-100"},
 		"agent": map[string]any{
-			"state":      assistant.AgentRunning,
+			"state":      record.AgentRunning,
 			"machine_id": "server",
 			"session_id": "s1",
 			"of":         "msg-100",
 		},
 		"handling": map[string]any{
-			"state":      assistant.HandlingLooking,
+			"state":      record.HandlingLooking,
 			"updated_at": now,
 		},
 	}
@@ -620,16 +621,16 @@ func TestServiceAutoStartImmediateNonBlockingAndCompletionNotify(t *testing.T) {
 		t.Fatalf("suggestion should be consumed after auto-start: %+v", item["suggestion"])
 	}
 	handling, _ := item["handling"].(map[string]any)
-	if handling["state"] != assistant.HandlingAgent {
-		t.Fatalf("handling.state = %v, want %q", handling["state"], assistant.HandlingAgent)
+	if handling["state"] != record.HandlingAgent {
+		t.Fatalf("handling.state = %v, want %q", handling["state"], record.HandlingAgent)
 	}
 	var sawAutoConfirmed, sawAgentChain bool
 	for _, rawEntry := range item["chain"].([]any) {
 		e, _ := rawEntry.(map[string]any)
-		if e["kind"] == assistant.ChainConfirmed && e["via"] == assistant.ViaAssistant {
+		if e["kind"] == record.ChainConfirmed && e["via"] == record.ViaAssistant {
 			sawAutoConfirmed = true
 		}
-		if e["kind"] == assistant.ChainAgent {
+		if e["kind"] == record.ChainAgent {
 			sawAgentChain = true
 			if txt, _ := e["text"].(string); strings.Contains(txt, "NEVER send external") {
 				t.Fatalf("chain agent title leaked guardrail text: %q", txt)
@@ -761,7 +762,7 @@ func TestServiceAutoStartDelayWindowUserInterventionAndRestartRecovery(t *testin
 			row["suggest_seq"] = 1
 			row["suggestion"] = map[string]any{
 				"version":       1,
-				"kind":          assistant.SuggestAgent,
+				"kind":          record.SuggestAgent,
 				"text":          "Prepare summary",
 				"at":            past.Add(-time.Minute),
 				"auto_start_at": past,
@@ -793,7 +794,7 @@ func TestServiceAutoStartDelayWindowUserInterventionAndRestartRecovery(t *testin
 			row["suggest_seq"] = 1
 			row["suggestion"] = map[string]any{
 				"version":       1,
-				"kind":          assistant.SuggestAgent,
+				"kind":          record.SuggestAgent,
 				"text":          "Recover overdue task after restart",
 				"at":            past.Add(-5 * time.Minute),
 				"auto_start_at": past,
@@ -825,7 +826,7 @@ func TestServiceAutoStartDelayWindowUserInterventionAndRestartRecovery(t *testin
 			row["suggest_seq"] = 1
 			row["suggestion"] = map[string]any{
 				"version":       1,
-				"kind":          assistant.SuggestAgent,
+				"kind":          record.SuggestAgent,
 				"text":          "Should not run after user closes item",
 				"at":            past.Add(-5 * time.Minute),
 				"auto_start_at": past,
@@ -945,14 +946,14 @@ func TestServiceAutoStartDelayWindowUserInterventionAndRestartRecovery(t *testin
 			seedHandledItem(t, st, id, func(row map[string]any) {
 				row["suggest_seq"] = 1
 				row["agent"] = map[string]any{
-					"state":      assistant.AgentRunning,
+					"state":      record.AgentRunning,
 					"machine_id": "server",
 					"session_id": sid,
 					"of":         "msg-100",
 				}
 				row["suggestion"] = map[string]any{
 					"version":       1,
-					"kind":          assistant.SuggestAgent,
+					"kind":          record.SuggestAgent,
 					"text":          "Task " + id,
 					"at":            due.Add(-time.Minute),
 					"auto_start_at": due,
@@ -995,7 +996,7 @@ func TestServiceAutoStartDoubleAuthAndFailureNotifications(t *testing.T) {
 			row["suggest_seq"] = 1
 			row["suggestion"] = map[string]any{
 				"version":       1,
-				"kind":          assistant.SuggestAgent,
+				"kind":          record.SuggestAgent,
 				"text":          "Must be blocked by visibility",
 				"at":            past.Add(-5 * time.Minute),
 				"auto_start_at": past,
@@ -1028,7 +1029,7 @@ func TestServiceAutoStartDoubleAuthAndFailureNotifications(t *testing.T) {
 			row["suggest_seq"] = 1
 			row["suggestion"] = map[string]any{
 				"version":       1,
-				"kind":          assistant.SuggestAgent,
+				"kind":          record.SuggestAgent,
 				"text":          "Trigger failing start",
 				"at":            past.Add(-5 * time.Minute),
 				"auto_start_at": past,

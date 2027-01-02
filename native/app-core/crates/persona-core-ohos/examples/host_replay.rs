@@ -3,9 +3,13 @@
 //! `core_config`, `core_create`, `core_dispatch`, `core_flush`, `core_drain` and `core_close` do, with a `Host` that
 //! records every callback. `harmony/tests/core-host/replay.test.mjs` and `transport.test.mjs` are its clients. The
 //! transport command also decodes raw payloads directly with `persona_core::transport`. The state command projects
-//! existing session/hub fixtures through `persona_core::state`. The projection command covers answer/display,
-//! stream chunks, task indexes and turns. None loads the NAPI library or proves the NAPI glue itself (argument conversion,
-//! thread-safe functions), which only a device build links.
+//! existing session/hub fixtures through `persona_core::state`. The projection command covers entries, triage, sidebar chats,
+//! fold changes and sources, background folds, session and chat search, deep links, Inbox, side fold, pending cards,
+//! link classification, permission titles, reply language, model names, file kinds, tool names, injected messages,
+//! star prompts, navigation, usage windows, agent names, forwarding, relative time, tool input clipping, Needs You,
+//! answer/display, stream chunks, task indexes, turns, filed to-do counts, preference scope, file extensions,
+//! bot rows and chats, and attention. Only a device build
+//! links the NAPI library and exercises its argument conversion and thread-safe functions.
 //!
 //! # Framing
 //!
@@ -29,10 +33,14 @@
 //! | 10 | sort | UTF-8 JSON `sort::Input` | the `sort::Projection` as UTF-8 JSON |
 //! | 11 | state | UTF-8 JSON `{kind, input}` | the state fixture's expected-shaped JSON |
 //! | 12 | projection | UTF-8 JSON `{kind, input}` | the projection's complete result JSON |
+//! | 13 | sync | handle `i64`, `SyncCommand` bytes | the matching `SyncReply` bytes |
+//! | 14 | drain launch | handle `i64`, scope as UTF-8 | the scope's `LaunchPatch` bytes |
+//! | 15 | look colors | straight sRGB RGBA8 bytes | the primary seed as a JSON string |
+//! | 16 | file types | raw probe bytes, possibly empty | the MIME type as a JSON string, empty if unknown |
 //!
 //! Wire types for `reencode`: 1 `Action`, 2 `ChatEvent`, 3 `ChatPatch`, 4 `ChatSnapshot`, 5 `Config`, 6 `Effect`,
-//! 7 `ListOp`, 8 `Request`, 9 `WireBatch`, 10 `Payload`. It uses the decoder the worker uses for actions, which
-//! refuses trailing bytes.
+//! 7 `ListOp`, 8 `Request`, 9 `WireBatch`, 10 `Payload`, 11–25 the sync types listed in `reencode`, 26 `CoreConfig`,
+//! 27 `StorageScope`, 28 `LaunchSnapshot`, 29 `LaunchPatch`. It uses the decoder the worker uses for actions, which refuses trailing bytes.
 //!
 //! Transport kinds are 1 `Latest`, 2 `Newer`, 3 `Reloaded`, 4 `Older`, 5 `Range`, 6 `Frame`. `Latest`, `Reloaded`
 //! and `Older` all use `decode_latest`. The JSON result has `accepted`; a refused payload has `error` with only
@@ -82,7 +90,8 @@ use persona_core_ohos::registry;
 use persona_core_runtime::Host;
 use persona_core_runtime::transport::{self, Frame, LatestPage, NewerPage, RangePage};
 use persona_core_runtime::wire::{
-    self, Action, ChatEvent, ChatPatch, ChatSnapshot, Config, Effect, Item, ListOp, Payload, Request, WireBatch,
+    self, Action, ChatEvent, ChatPatch, ChatSnapshot, Config, CoreConfig, Effect, Item, LaunchPatch, LaunchSnapshot,
+    ListOp, Payload, Request, StorageScope, SyncCommand, SyncReply, WireBatch, sync,
 };
 
 const MAX_FRAME: usize = 16 * 1024 * 1024;
@@ -101,6 +110,10 @@ const TRANSPORT: u8 = 9;
 const SORT: u8 = 10;
 const STATE: u8 = 11;
 const PROJECTION: u8 = 12;
+const SYNC: u8 = 13;
+const DRAIN_LAUNCH: u8 = 14;
+const LOOK_COLORS: u8 = 15;
+const FILE_TYPES: u8 = 16;
 
 const OK: u8 = 1;
 const ERROR: u8 = 2;
@@ -253,6 +266,25 @@ fn reencode(kind: u8, bytes: &[u8]) -> Result<Result<Vec<u8>, String>, String> {
         8 => wire::decode::<Request>(bytes).map(|value| wire::encode(&value)),
         9 => wire::decode::<WireBatch>(bytes).map(|value| wire::encode(&value)),
         10 => wire::decode::<Payload>(bytes).map(|value| wire::encode(&value)),
+        11 => wire::decode::<SyncCommand>(bytes).map(|v| wire::encode(&v)),
+        12 => wire::decode::<sync::Config>(bytes).map(|v| wire::encode(&v)),
+        13 => wire::decode::<sync::Cursor>(bytes).map(|v| wire::encode(&v)),
+        14 => wire::decode::<sync::LinkDrop>(bytes).map(|v| wire::encode(&v)),
+        15 => wire::decode::<sync::SyncEffect>(bytes).map(|v| wire::encode(&v)),
+        16 => wire::decode::<sync::FrameKind>(bytes).map(|v| wire::encode(&v)),
+        17 => wire::decode::<sync::FrameMeta>(bytes).map(|v| wire::encode(&v)),
+        18 => wire::decode::<sync::SyncInput>(bytes).map(|v| wire::encode(&v)),
+        19 => wire::decode::<sync::Message>(bytes).map(|v| wire::encode(&v)),
+        20 => wire::decode::<sync::Phase>(bytes).map(|v| wire::encode(&v)),
+        21 => wire::decode::<SyncReply>(bytes).map(|v| wire::encode(&v)),
+        22 => wire::decode::<sync::Socket>(bytes).map(|v| wire::encode(&v)),
+        23 => wire::decode::<sync::State>(bytes).map(|v| wire::encode(&v)),
+        24 => wire::decode::<sync::Timer>(bytes).map(|v| wire::encode(&v)),
+        25 => wire::decode::<sync::TimerKind>(bytes).map(|v| wire::encode(&v)),
+        26 => wire::decode::<CoreConfig>(bytes).map(|value| wire::encode(&value)),
+        27 => wire::decode::<StorageScope>(bytes).map(|value| wire::encode(&value)),
+        28 => wire::decode::<LaunchSnapshot>(bytes).map(|value| wire::encode(&value)),
+        29 => wire::decode::<LaunchPatch>(bytes).map(|value| wire::encode(&value)),
         other => return Err(format!("reencode: unknown wire type {other}")),
     })
 }
@@ -372,15 +404,213 @@ fn state_json(bytes: &[u8]) -> Result<String, String> {
 /// A pure JSON projection, mirroring the NAPI export's input and result contract. `display_answer` is the exception:
 /// its NAPI export takes a bare label, so this host envelope carries that label as its string input.
 fn projection_json(bytes: &[u8]) -> Result<String, String> {
-    let input: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|_| "projection: input is not valid JSON".to_owned())?;
-    let object = input.as_object().ok_or("projection: input is not an object")?;
-    if object.len() != 2 || !object.contains_key("kind") || !object.contains_key("input") {
-        return Err("projection: expected exactly kind and input".into());
+    // Decode the frame before the open payload: a Value round trip discards repeated
+    // fields and interprets a tool argument named `$serde_json::private::RawValue`.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ProjectionFrame<'a> {
+        #[serde(borrow)]
+        kind: &'a serde_json::value::RawValue,
+        #[serde(borrow)]
+        input: &'a serde_json::value::RawValue,
     }
-    let kind = object["kind"].as_str().ok_or("projection: kind is not a string")?;
-    let input = &object["input"];
+    let raw: &serde_json::value::RawValue =
+        serde_json::from_slice(bytes).map_err(|_| "projection: input is not valid JSON")?;
+    if !raw.get().starts_with('{') {
+        return Err("projection: input is not an object".into());
+    }
+    let frame: ProjectionFrame<'_> = serde_json::from_slice(bytes).map_err(|_| {
+        // Keep the existing named errors for the display replays on duplicate frame fields.
+        let fields = serde_json::from_slice::<BTreeMap<String, &serde_json::value::RawValue>>(bytes).ok();
+        let kind = fields
+            .as_ref()
+            .and_then(|f| f.get("kind"))
+            .and_then(|raw| serde_json::from_str::<&str>(raw.get()).ok());
+        match kind {
+            Some("model_names") => "model_names: invalid request",
+            Some("file_kinds") => "file_kinds: invalid request",
+            Some("counts_views") => "counts_views: invalid request",
+            Some("token_count") => "token_count: invalid request",
+            Some("background_fold") => "background_fold: invalid request",
+            Some("agent_bots") => "agent_bots: invalid request",
+            Some("attention") => "attention: invalid request",
+            _ => "projection: expected exactly kind and input",
+        }
+    })?;
+    let kind: String = serde_json::from_str(frame.kind.get()).map_err(|_| "projection: kind is not a string")?;
+    let kind = kind.as_str();
     match kind {
+        "todo_counts" => return persona_core::todo_counts::project_json(frame.input.get()).map_err(str::to_owned),
+        "pref_scope" => return persona_core::pref_scope::project_json(frame.input.get()).map_err(str::to_owned),
+        "file_types_ext" => {
+            return persona_core::file_types::project_ext_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "injected" => return persona_core::injected::project_json(frame.input.get()).map_err(str::to_owned),
+        "star_prompt" => return persona_core::star_prompt::project_json(frame.input.get()).map_err(str::to_owned),
+        "injected_raw" | "star_prompt_raw" => {
+            // Registered hooks pass the original NAPI string, even for invalid JSON.
+            let raw: String =
+                serde_json::from_str(frame.input.get()).map_err(|_| "projection: expected a JSON string")?;
+            let project = if kind == "injected_raw" {
+                persona_core::injected::project_json
+            } else {
+                persona_core::star_prompt::project_json
+            };
+            return project(&raw).map_err(str::to_owned);
+        }
+        "forward" => return persona_core::forward::project_json(frame.input.get()).map_err(str::to_owned),
+        "time_rule" => return persona_core::time_rule::project_json(frame.input.get()).map_err(str::to_owned),
+        "input_clip" => return persona_core::input_clip::project_json(frame.input.get()).map_err(str::to_owned),
+        "rewind_edit" => return persona_core::rewind_edit::project_json(frame.input.get()).map_err(str::to_owned),
+        "graph_layout" => return persona_core::graph_layout::project_json(frame.input.get()).map_err(str::to_owned),
+        "minutes_wait" => return persona_core::minutes_wait::project_json(frame.input.get()).map_err(str::to_owned),
+        "prompt_cache" => return persona_core::prompt_cache::project_json(frame.input.get()).map_err(str::to_owned),
+        "session_info" => return persona_core::session_info::project_json(frame.input.get()).map_err(str::to_owned),
+        "provider_import_link" => {
+            return persona_core::provider_import_link::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "inbox_sources" => return persona_core::inbox_sources::project_json(frame.input.get()).map_err(str::to_owned),
+        "bot_sessions" => return persona_core::bot_sessions::project_json(frame.input.get()).map_err(str::to_owned),
+        "passed_up_cards" => {
+            return persona_core::passed_up_cards::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "chat_export" => return persona_core::chat_export::project_json(frame.input.get()).map_err(str::to_owned),
+        "due_groups" => return persona_core::due_groups::project_json(frame.input.get()).map_err(str::to_owned),
+        "attention_decay" => {
+            return persona_core::attention_decay::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "screen_input" => return persona_core::screen_input::project_json(frame.input.get()).map_err(str::to_owned),
+        "approval_policy" => {
+            return persona_core::approval_policy::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "screen_link" => return persona_core::screen_link::project_json(frame.input.get()).map_err(str::to_owned),
+        "screen_video" => return persona_core::screen_video::project_json(frame.input.get()).map_err(str::to_owned),
+        "screen_tier_ladder"
+        | "screen_tier_signals"
+        | "screen_tier_policy"
+        | "screen_tier_ladder_raw"
+        | "screen_tier_signals_raw"
+        | "screen_tier_policy_raw" => {
+            use persona_core::screen_tiers::{ladder, policy, signals};
+            // ArkTS hooks pass the original string, including invalid syntax and whitespace.
+            let raw = kind
+                .ends_with("_raw")
+                .then(|| serde_json::from_str::<String>(frame.input.get()))
+                .transpose()
+                .map_err(|_| "projection: expected a JSON string")?;
+            let input = raw.as_deref().unwrap_or(frame.input.get());
+            let project = match kind {
+                "screen_tier_ladder" | "screen_tier_ladder_raw" => ladder::project_json,
+                "screen_tier_signals" | "screen_tier_signals_raw" => signals::project_json,
+                _ => policy::project_json,
+            };
+            return project(input).map_err(str::to_owned);
+        }
+        "todo_writes" => return persona_core::todo_writes::project_json(frame.input.get()).map_err(str::to_owned),
+        "comments" => return persona_core::comments::project_json(frame.input.get()).map_err(str::to_owned),
+        "map_tiles" => return persona_core::map_tiles::project_json(frame.input.get()).map_err(str::to_owned),
+        "meeting_echo" => return persona_core::meeting_echo::project_json(frame.input.get()).map_err(str::to_owned),
+        "meeting_transcription_problems" => {
+            return persona_core::meeting_transcription_problems::project_json(frame.input.get())
+                .map_err(str::to_owned);
+        }
+        "capability_matrix" => {
+            return persona_core::capability_matrix::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "reply_language" => {
+            return persona_core::reply_language::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "navigation" => return persona_core::navigation::project_json(frame.input.get()).map_err(str::to_owned),
+        "usage_windows" => return persona_core::usage_windows::project_json(frame.input.get()).map_err(str::to_owned),
+        "agent_names" => return persona_core::agent_names::project_json(frame.input.get()).map_err(str::to_owned),
+        "tool_names" => return persona_core::tool_names::project_json(frame.input.get()).map_err(str::to_owned),
+        "model_names" => return persona_core::model_names::project_json(frame.input.get()).map_err(str::to_owned),
+        "file_kinds" => return persona_core::file_kinds::project_json(frame.input.get()).map_err(str::to_owned),
+        "counts_views" => return persona_core::counts_views::project_json(frame.input.get()).map_err(str::to_owned),
+        "token_count" => return persona_core::token_count::project_json(frame.input.get()).map_err(str::to_owned),
+        "background_fold" => {
+            return persona_core::background_fold::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "agent_bots" => return persona_core::agent_bots::project_json(frame.input.get()).map_err(str::to_owned),
+        "attention" => return persona_core::attention::project_json(frame.input.get()).map_err(str::to_owned),
+        _ => {}
+    }
+    let input = &serde_json::from_str::<serde_json::Value>(frame.input.get())
+        .map_err(|_| "projection: input is not valid JSON")?;
+    match kind {
+        "needs_you" => {
+            let input = serde_json::from_value(input.clone()).map_err(|_| "needs_you: invalid snapshot")?;
+            let projection = persona_core::needs_you::project(&input).map_err(|e| format!("needs_you: {e}"))?;
+            serde_json::to_string(&projection).map_err(|e| e.to_string())
+        }
+        "entries" => {
+            let input = serde_json::from_value(input.clone()).map_err(|_| "entries: invalid snapshot")?;
+            let projection = persona_core::entries::project(&input).map_err(|e| format!("entries: {e}"))?;
+            serde_json::to_string(&projection).map_err(|e| e.to_string())
+        }
+        "triage" => {
+            let input = serde_json::from_value(input.clone()).map_err(|_| "triage: invalid input")?;
+            let projection = persona_core::triage::project(&input).map_err(|e| format!("triage: {e}"))?;
+            serde_json::to_string(&projection).map_err(|e| format!("triage: {e}"))
+        }
+        "sidebar_chats" => {
+            let snapshot = serde_json::from_value(input.clone()).map_err(|_| "sidebar_chats: invalid snapshot")?;
+            let sections =
+                persona_core::sidebar_chats::project(&snapshot).map_err(|e| format!("sidebar_chats: {e}"))?;
+            serde_json::to_string(&sections).map_err(|e| e.to_string())
+        }
+        "fold_changes" => {
+            let run = serde_json::from_value(input.clone()).map_err(|_| "fold_changes: invalid run")?;
+            serde_json::to_string(&persona_core::fold_changes::project(&run)).map_err(|e| e.to_string())
+        }
+        "fold_sources" => {
+            let run = serde_json::from_value(input.clone()).map_err(|_| "fold_sources: invalid run")?;
+            serde_json::to_string(&persona_core::fold_sources::project(&run)).map_err(|e| e.to_string())
+        }
+        "session_search" => {
+            let input = serde_json::from_value(input.clone()).map_err(|_| "session_search: invalid snapshot")?;
+            let hits = persona_core::session_search::project(&input).map_err(|e| format!("session_search: {e}"))?;
+            serde_json::to_string(&hits).map_err(|e| e.to_string())
+        }
+        "chat_search" => {
+            // Decode from the original frame: a Value round trip sorts tool input keys.
+            #[derive(serde::Deserialize)]
+            struct Request {
+                input: persona_core::chat_search::Input,
+            }
+            let request: Request = serde_json::from_slice(bytes).map_err(|_| "chat_search: invalid item")?;
+            let projection =
+                persona_core::chat_search::project(&request.input).map_err(|e| format!("chat_search: {e}"))?;
+            serde_json::to_string(&projection).map_err(|e| e.to_string())
+        }
+        "inbox" => persona_core::inbox::project_json(&input.to_string()).map_err(str::to_owned),
+        "deep_links" => persona_core::deep_links::project_json(&input.to_string()).map_err(str::to_owned),
+        "side_fold" => persona_core::side_fold::project_json(&input.to_string()).map_err(str::to_owned),
+        "card_actions" => persona_core::card_actions::project_json(&input.to_string()).map_err(str::to_owned),
+        "link_routing" | "permission_title" | "link_routing_raw" | "permission_title_raw" => {
+            // Registered hooks pass the raw NAPI string, even if it is malformed JSON.
+            // Also accept the usual object envelope without erasing duplicate fields.
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Request<'a> {
+                #[serde(rename = "kind")]
+                _kind: String,
+                #[serde(borrow)]
+                input: &'a serde_json::value::RawValue,
+            }
+            let request: Request<'_> = serde_json::from_slice(bytes).map_err(|_| "projection: invalid request")?;
+            let raw = if kind.ends_with("_raw") {
+                input.as_str().ok_or("projection: expected a JSON string")?
+            } else {
+                request.input.get()
+            };
+            if matches!(kind, "link_routing" | "link_routing_raw") {
+                persona_core::link_routing::project_json(raw)
+            } else {
+                persona_core::permission_title::project_json(raw)
+            }
+            .map_err(str::to_owned)
+        }
         "answer" => {
             let input: persona_core::answer::Input = serde_json::from_value(input.clone())
                 .map_err(|error| format!("answer: input does not decode: {error}"))?;
@@ -487,7 +717,78 @@ fn samples() -> Vec<(&'static str, Vec<u8>)> {
     };
     let event = |event: ChatEvent| wire::encode(&event);
     let request = |request: Request| wire::encode(&request);
-    vec![
+    let scope = StorageScope {
+        id: "group/one".into(),
+        path: "/cache/group/one".into(),
+    };
+    let launch = LaunchSnapshot {
+        machines_json: "[]".into(),
+        sessions_json: r#"[ {"id":"sample"} ]"#.into(),
+        interactions_json: "[]".into(),
+        managers_json: Some("[]".into()),
+        default_manager: Some("default".into()),
+        picked_json: Some("{}".into()),
+        saved_at_unix: 4_294_967_310,
+        ..Default::default()
+    };
+    let mut values = vec![
+        ("StorageScope.full", wire::encode(&scope)),
+        (
+            "CoreConfig.scopes",
+            wire::encode(&CoreConfig {
+                scopes: vec![scope.clone()],
+            }),
+        ),
+        ("LaunchSnapshot.full", wire::encode(&launch)),
+        (
+            "LaunchPatch.hit",
+            wire::encode(&LaunchPatch {
+                version: 9,
+                snapshot: Some(launch.clone()),
+            }),
+        ),
+        (
+            "LaunchPatch.miss",
+            wire::encode(&LaunchPatch {
+                version: 10,
+                snapshot: None,
+            }),
+        ),
+        (
+            "Action.add_scope",
+            wire::encode(&Action::AddScope {
+                id: scope.id.clone(),
+                path: scope.path,
+            }),
+        ),
+        (
+            "Action.remove_scope",
+            wire::encode(&Action::RemoveScope { id: scope.id.clone() }),
+        ),
+        (
+            "Action.open_chat_stored",
+            wire::encode(&Action::OpenChatStored {
+                chat: "group/one|machine/session".into(),
+            }),
+        ),
+        (
+            "Action.save_launch",
+            wire::encode(&Action::SaveLaunch {
+                scope: scope.id.clone(),
+                snapshot: launch,
+            }),
+        ),
+        (
+            "Action.restore_launch",
+            wire::encode(&Action::RestoreLaunch { scope: scope.id }),
+        ),
+        (
+            "Action.tick",
+            wire::encode(&Action::Tick {
+                now_unix: 4_294_967_312,
+            }),
+        ),
+        ("Action.flush_storage", wire::encode(&Action::FlushStorage)),
         (
             "Action.open_chat",
             wire::encode(&Action::OpenChat {
@@ -715,6 +1016,171 @@ fn samples() -> Vec<(&'static str, Vec<u8>)> {
         ("Request.fetch_range", request(range)),
         ("WireBatch.full", wire::encode(&batch)),
         ("WireBatch.bare", wire::encode(&bare_batch)),
+    ];
+    values.extend(sync_samples());
+    values
+}
+
+fn sync_samples() -> Vec<(&'static str, Vec<u8>)> {
+    use sync::{
+        Config, FrameKind, FrameMeta, Message, Phase, Socket, SyncEffect as Out, SyncInput as In, Timer, TimerKind,
+    };
+
+    let config = Config {
+        hub: 4_294_967_301,
+        credential: 3,
+    };
+    let meta = FrameMeta {
+        kind: FrameKind::Hello,
+        stream: Some("a🌍".into()),
+        seq: Some(-7),
+        resumed: true,
+    };
+    let timer = Timer {
+        kind: TimerKind::Suspend,
+        id: 21,
+        at: 8_589_934_597,
+    };
+    let cursor = sync::Cursor {
+        stream: "b".into(),
+        seq: 4_294_967_307,
+    };
+    let drop = sync::LinkDrop {
+        origin: 2,
+        since: 31,
+        restart: true,
+        fast_tries: 3,
+        tries: 4,
+        grace_over: false,
+    };
+    let state = sync::State {
+        config: Some(config),
+        socket: Socket::Failed,
+        generation: 6,
+        cursor: Some(cursor.clone()),
+        resumed: false,
+        stalled: true,
+        rejected: false,
+        restart_notice: true,
+        backoff_ms: 7654,
+        drop: Some(drop),
+        background: true,
+        suspended: false,
+        network_up: true,
+        shown: Phase::Waiting,
+        timer_serial: 32,
+        timers: vec![timer],
+    };
+    let failed = In::SocketFailed {
+        generation: 5,
+        close_code: Some(1001),
+        http_status: Some(401),
+        closed_quiet: true,
+        jitter: sync::Jitter::try_from(0.999).unwrap(),
+    };
+    let open = Out::OpenSocket {
+        generation: 9,
+        config,
+        query: vec![("one".into(), "two".into())],
+    };
+    vec![
+        (
+            "SyncCommand.start",
+            wire::encode(&SyncCommand::Start {
+                features: "α,β".into()
+            }),
+        ),
+        (
+            "SyncCommand.step",
+            wire::encode(&SyncCommand::Step {
+                now: 42,
+                input: failed.clone(),
+                inspect: false,
+            }),
+        ),
+        ("SyncConfig.full", wire::encode(&config)),
+        ("SyncCursor.full", wire::encode(&cursor)),
+        ("SyncDrop.full", wire::encode(&drop)),
+        ("SyncFrameMeta.full", wire::encode(&meta)),
+        ("SyncTimer.full", wire::encode(&timer)),
+        ("SyncState.full", wire::encode(&state)),
+        (
+            "SyncReply.full",
+            wire::encode(&SyncReply {
+                state: Some(state),
+                actions: vec![open.clone()],
+            }),
+        ),
+        ("SyncFrameKind.hello", wire::encode(&FrameKind::Hello)),
+        ("SyncFrameKind.broadcast", wire::encode(&FrameKind::Broadcast)),
+        ("SyncFrameKind.restarting", wire::encode(&FrameKind::Restarting)),
+        (
+            "SyncFrameKind.private_extension",
+            wire::encode(&FrameKind::PrivateExtension),
+        ),
+        ("SyncMessage.client_hello", wire::encode(&Message::ClientHello)),
+        ("SyncPhase.online", wire::encode(&Phase::Online)),
+        ("SyncPhase.waiting", wire::encode(&Phase::Waiting)),
+        ("SyncPhase.connecting", wire::encode(&Phase::Connecting)),
+        ("SyncPhase.rejected", wire::encode(&Phase::Rejected)),
+        ("SyncSocket.idle", wire::encode(&Socket::Idle)),
+        ("SyncSocket.connecting", wire::encode(&Socket::Connecting)),
+        ("SyncSocket.connected", wire::encode(&Socket::Connected)),
+        ("SyncSocket.failed", wire::encode(&Socket::Failed)),
+        ("SyncTimerKind.reconnect", wire::encode(&TimerKind::Reconnect)),
+        ("SyncTimerKind.grace", wire::encode(&TimerKind::Grace)),
+        ("SyncTimerKind.phase", wire::encode(&TimerKind::Phase)),
+        ("SyncTimerKind.suspend", wire::encode(&TimerKind::Suspend)),
+        ("SyncInput.connect", wire::encode(&In::Connect { config })),
+        (
+            "SyncInput.renew_credential",
+            wire::encode(&In::RenewCredential { old: 3, new: 4 }),
+        ),
+        ("SyncInput.foreground", wire::encode(&In::Foreground)),
+        ("SyncInput.background", wire::encode(&In::Background)),
+        ("SyncInput.wake_push", wire::encode(&In::WakePush)),
+        ("SyncInput.ensure_connected", wire::encode(&In::EnsureConnected)),
+        ("SyncInput.reconnect_now", wire::encode(&In::ReconnectNow)),
+        ("SyncInput.network_path", wire::encode(&In::NetworkPath { up: true })),
+        ("SyncInput.frame", wire::encode(&In::Frame { generation: 7, meta })),
+        (
+            "SyncInput.socket_health",
+            wire::encode(&In::SocketHealth {
+                generation: 8,
+                stalled: true,
+            }),
+        ),
+        ("SyncInput.socket_failed", wire::encode(&failed)),
+        ("SyncInput.tick", wire::encode(&In::Tick { timer })),
+        ("SyncEffect.open_socket", wire::encode(&open)),
+        (
+            "SyncEffect.close_socket",
+            wire::encode(&Out::CloseSocket {
+                generation: 3,
+                code: 1001,
+            }),
+        ),
+        (
+            "SyncEffect.send_ws",
+            wire::encode(&Out::SendWs {
+                generation: 4,
+                message: Message::ClientHello,
+            }),
+        ),
+        (
+            "SyncEffect.did_connect",
+            wire::encode(&Out::DidConnect {
+                generation: 5,
+                refetch: true,
+            }),
+        ),
+        ("SyncEffect.ping", wire::encode(&Out::Ping { generation: 6 })),
+        ("SyncEffect.schedule", wire::encode(&Out::Schedule { timer })),
+        ("SyncEffect.cancel_timer", wire::encode(&Out::CancelTimer { timer })),
+        (
+            "SyncEffect.show_phase",
+            wire::encode(&Out::ShowPhase { phase: Phase::Rejected }),
+        ),
     ]
 }
 
@@ -747,6 +1213,11 @@ fn run(input: &mut impl Read, output: &mut impl Write) -> Result<(), String> {
                 let queued = registry::dispatch(handle, fields.rest());
                 write_result(output, queued.map(|queued| vec![u8::from(queued)]))?;
             }
+            SYNC => {
+                let mut fields = fields("sync");
+                let handle = fields.handle()?;
+                write_result(output, registry::sync(handle, fields.rest()))?;
+            }
             FLUSH => {
                 let mut fields = fields("flush");
                 let handle = fields.handle()?;
@@ -766,6 +1237,12 @@ fn run(input: &mut impl Read, output: &mut impl Write) -> Result<(), String> {
                     return Err("drain: the chat is not UTF-8".into());
                 };
                 write_result(output, registry::drain(handle, chat))?;
+            }
+            DRAIN_LAUNCH => {
+                let mut fields = fields("drain launch");
+                let handle = fields.handle()?;
+                let scope = std::str::from_utf8(fields.rest()).map_err(|_| "drain launch: the scope is not UTF-8")?;
+                write_result(output, registry::drain_launch(handle, scope))?;
             }
             CLOSE => {
                 let mut fields = fields("close");
@@ -818,6 +1295,20 @@ fn run(input: &mut impl Read, output: &mut impl Write) -> Result<(), String> {
             PROJECTION => {
                 let result = catch_unwind(AssertUnwindSafe(|| projection_json(fields("projection").rest())))
                     .unwrap_or_else(|_| Err("projection: projection panicked".to_owned()));
+                write_result(output, result.map(String::into_bytes))?;
+            }
+            LOOK_COLORS => {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    persona_core::look_colors::project_json(fields("look colors").rest())
+                }))
+                .unwrap_or(Err("look_colors: projection panicked"));
+                write_result(output, result.map(String::into_bytes))?;
+            }
+            FILE_TYPES => {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    persona_core::file_types::project_json(fields("file types").rest())
+                }))
+                .unwrap_or(Err("file_types: projection panicked"));
                 write_result(output, result.map(String::into_bytes))?;
             }
             other => return Err(format!("unknown command {other}")),

@@ -26,7 +26,7 @@ func TestSessionListTiedRowsKeepIDOrder(t *testing.T) {
 	slices.Sort(want)
 	for pass := range 2 {
 		var got []string
-		for _, s := range n.sessionList(context.Background(), false) {
+		for _, s := range n.listing().List(context.Background(), false) {
 			if !s.UpdatedAt.IsZero() {
 				t.Fatalf("%s has an UpdatedAt, the rows should tie", s.SessionID)
 			}

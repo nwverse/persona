@@ -40,23 +40,48 @@ nonisolated struct HeldRetryOffer: Hashable, Codable, Sendable {
 
     static let name = "held-retry-receipts"
 
-    static func read(in folder: URL?, defaults: UserDefaults = .standard) -> Set<Self> {
-        StateCacheMigration.loadOrMigrate(
-            cacheName: name,
+    static func read(
+        in folder: URL?,
+        defaults: UserDefaults = .standard,
+        legacyCacheFolder: URL? = nil
+    ) -> Set<Self> {
+        LocalStateStore.loadOrMigrate(
+            name: name,
             as: Set<Self>.self,
             legacyKeys: folder == nil ? [name] : [],
             defaults: defaults,
             folder: folder,
+            legacyCacheFolder: legacyCacheFolder,
             legacyDecoder: JSON.plainDecoder
         ) ?? []
     }
 
-    static func save(_ receipts: Set<Self>, in folder: URL?, defaults: UserDefaults = .standard) {
+    static func save(
+        _ receipts: Set<Self>,
+        in folder: URL?,
+        defaults: UserDefaults = .standard,
+        legacyCacheFolder: URL? = nil
+    ) {
         let legacy = folder == nil ? [name] : []
         if receipts.isEmpty {
-            StateCacheMigration.remove(cacheName: name, legacyKeys: legacy, defaults: defaults, folder: folder, synchronous: folder != nil)
+            LocalStateStore.remove(
+                name: name,
+                legacyKeys: legacy,
+                defaults: defaults,
+                folder: folder,
+                legacyCacheFolder: legacyCacheFolder,
+                synchronous: folder != nil
+            )
         } else {
-            StateCacheMigration.save(receipts, cacheName: name, legacyKeys: legacy, defaults: defaults, folder: folder, synchronous: folder != nil)
+            LocalStateStore.save(
+                receipts,
+                name: name,
+                legacyKeys: legacy,
+                defaults: defaults,
+                folder: folder,
+                legacyCacheFolder: legacyCacheFolder,
+                synchronous: folder != nil
+            )
         }
     }
 }
@@ -196,6 +221,10 @@ extension AppModel {
     /// the same id makes safe too.
     func sendPending(_ key: SessionKey, _ msg: PendingMessage, clearDraft: String? = nil) async -> SendOutcome {
         noteFailure(key, msg.id, nil)
+        guard !botBlocks.shuts(chat: key) else {
+            changeSending(key, msg.id) { $0.stopForBlockedBot() }
+            return .failed
+        }
         // Restored outbox entries wait for metadata; opaque IDs do not identify a writable source.
         guard let session = latest(key), !session.unlisted else { return .waiting }
         if let effort = effortRequests[key] ?? session.pendingEffort {
@@ -287,6 +316,15 @@ extension AppModel {
             return .failed
         } catch where error.isOffline || error.isTimeout || error.isGap {
             return .waiting
+        } catch where BotBlocked.refused(error) {
+            // It refuses this try alone: one that left before without an answer may have arrived (docs/protocol/protocol.md).
+            let unknown = tries > 1
+            if !unknown { markRefused(key, msg.id, code: BotBlocked.code) }
+            changeSending(key, msg.id) { $0.stopForBlockedBot(unknown: unknown) }
+            botBlocks.refuse(.chat(key))
+            if unknown { Task { await askAboutFailed(key, msg.id) } } // the hub may know by now that the first arrived
+            toast = Toast(unknown ? Self.mayHaveArrived : BotBlocked.words, style: .error)
+            return .failed
         } catch let e as APIError where e.code == "dialog_open" {
             // A dialog holds the computer's terminal (#3752): nothing was typed. Say which one, and open the terminal
             // from here: answering at the computer is no way out for someone away from it.

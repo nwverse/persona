@@ -324,6 +324,7 @@ func (r *Rule) UserRuleID() string {
 type gateCall struct {
 	conversation string
 	owner        bool
+	roles        []string
 }
 
 // matchAutoAllow reports whether auto-allow rule r matches a call to action name of connector id with args' fields.
@@ -470,7 +471,8 @@ func (r *Registry) applyDelegatedAlwaysAllow(ctx context.Context, connectorID, a
 	if err != nil {
 		return proto.TextResult(err.Error(), true), fmt.Errorf("%w: %v", ErrPrecheckFailed, err)
 	}
-	through := LetThrough{Kind: ThroughCard, Summary: card(summary)}
+	throughSummary, _ := card(summary)
+	through := LetThrough{Kind: ThroughCard, Summary: throughSummary}
 	if verifyHash {
 		return r.ApplyApprovedVerified(ctx, connectorID, action, merged, PayloadHash(connectorID, action, merged), through)
 	}

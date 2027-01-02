@@ -179,6 +179,20 @@ var overStepWeights = []string{
 // restarts, and compares every step with the model below. boot is as in CheckQueuedSkip; its managers carry a
 // Manager.
 func CheckSessionOver(t *testing.T, boot func(*testing.T) func(*Node) SkipFleet) {
+	for _, order := range []string{"connect first", "restore first"} {
+		t.Run("native archive restart "+order, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				checkNativeArchiveRestart(t, boot(t), order == "connect first")
+			})
+		})
+	}
+	for _, state := range []string{"open", "write failure", "delivered", "refused"} {
+		t.Run("native archive "+state, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				checkNativeArchive(t, boot(t), state)
+			})
+		})
+	}
 	for _, state := range []string{"open", "unconfirmed", "retrying", "write failure"} {
 		t.Run("expiry "+state, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -261,6 +275,23 @@ func CheckSessionOver(t *testing.T, boot func(*testing.T) func(*Node) SkipFleet)
 			}
 		})
 	})
+	t.Run("restored with node clock ahead then archived", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			if err := runRestoredNodeClockAheadArchived(t, boot(t)); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+	t.Run("dismiss on offline or gone session succeeds cleanly", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			if err := runDismissOfflineOrGone(t, boot(t)); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+	t.Run("force archive clears draft-blocked codex question and preserves boundaries", func(t *testing.T) {
+		CheckForceArchiveDeadlock(t, boot)
+	})
 	t.Run("sequences", func(t *testing.T) {
 		reached := map[string]int{}
 		synctest.Test(t, func(t *testing.T) {
@@ -293,6 +324,130 @@ func CheckSessionOver(t *testing.T, boot func(*testing.T) func(*Node) SkipFleet)
 }
 
 const overMachine, overSession = "mac", "s1"
+
+func checkNativeArchiveRestart(t *testing.T, start func(*Node) SkipFleet, connectFirst bool) {
+	old := NewNode()
+	defer old.Close()
+	first := start(old)
+	ix := overQuestion("cxq_restart", "call_restart")
+	first.List(proto.CodexInteractions{Interactions: []proto.Interaction{ix}, NativeEvidence: true})
+	synctest.Wait()
+	first.Stop()
+
+	node := NewNode()
+	defer node.Close()
+	var configs [][]string
+	node.onConfig = func(raw json.RawMessage) {
+		var p struct {
+			Pending []string `json:"pending_interaction_sessions"`
+		}
+		if json.Unmarshal(raw, &p) == nil && p.Pending != nil {
+			node.mu.Lock()
+			configs = append(configs, p.Pending)
+			node.mu.Unlock()
+		}
+	}
+	list := proto.CodexInteractions{Interactions: []proto.Interaction{}, NativeEvidence: true}
+	if connectFirst {
+		node.ListsFirst(list)
+	}
+	fleet := start(node)
+	defer fleet.Stop()
+	fleet.Manager.sessions(overMachine)
+	synctest.Wait()
+	if len(configs) == 0 || connectFirst && len(configs[0]) != 0 {
+		t.Fatalf("unexpected first configuration: %v", configs)
+	}
+	if last := configs[len(configs)-1]; len(last) != 1 || last[0] != overSession {
+		t.Fatalf("the new node did not learn the restored session: %v", configs)
+	}
+	list.ArchivedSessions = []proto.CodexSessionID{overSession}
+	list.ArchivedThrough = map[proto.CodexSessionID]time.Time{overSession: ix.CreatedAt.Add(-time.Second)}
+	fleet.List(list)
+	if _, ok := fleet.Pending(ix.ID); !ok {
+		t.Fatal("an archive preceding the restored question withdrew it")
+	}
+	list.ArchivedThrough[overSession] = ix.CreatedAt
+	fleet.List(list)
+	synctest.Wait()
+	if status, answer, err := fleet.Outcome(t.Context(), ix.ID); err != nil || status != "cancelled" || answer != nil {
+		t.Fatalf("restored outcome = %q %+v (%v), want withdrawn without an answer", status, answer, err)
+	}
+	if seen, _ := node.Attempts(); len(seen) != 0 {
+		t.Fatal("the manager sent an answer on restart")
+	}
+}
+
+// Codex Desktop removes an archived thread from inventory without a Persona archive record.
+// Only the question whose session the node positively identified may end.
+func checkNativeArchive(t *testing.T, start func(*Node) SkipFleet, state string) {
+	node := NewNode()
+	defer node.Close()
+	fleet := start(node)
+	defer fleet.Stop()
+	stop, err := fleet.Manager.sweeping(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	ix := overQuestion("cxq_archived", "call_archived")
+	other := overQuestion("cxq_missing", "call_missing")
+	other.SessionID = "s2"
+	first := proto.CodexInteractions{Interactions: []proto.Interaction{ix, other}, NativeEvidence: true}
+	fleet.List(first)
+	synctest.Wait()
+	atNode := state == "delivered" || state == "refused"
+	if atNode {
+		PostQueuedAnswer(t, fleet.HTTP, ix.ID, "Green", "", http.StatusAccepted)
+		synctest.Wait()
+		if _, waiting := node.Attempts(); waiting != 1 {
+			t.Fatal("expected an answer at the node")
+		}
+	}
+	fleet.Manager.sessions(overMachine)
+	if state == "write failure" {
+		fleet.FailWrites(errors.New("store unavailable"))
+	}
+	fleet.List(proto.CodexInteractions{Interactions: []proto.Interaction{}, NativeEvidence: true, ArchivedSessions: []proto.CodexSessionID{overSession}})
+	synctest.Wait()
+	if atNode || state == "write failure" {
+		if _, ok := fleet.Pending(ix.ID); !ok {
+			t.Fatal("withdrawal did not wait for the answer or a successful save")
+		}
+		switch state {
+		case "delivered":
+			node.Settle(nil)
+		case "refused":
+			node.Settle(&rpc.Error{Code: proto.CodexAnswerBusy})
+		case "write failure":
+			fleet.FailWrites(nil)
+			<-time.After(31 * time.Second)
+		}
+		synctest.Wait()
+	}
+	status, kept, err := fleet.Outcome(t.Context(), ix.ID)
+	if state == "delivered" {
+		if err != nil || status != "resolved" || kept == nil || kept.Answers[skipQuestion] != "Green" {
+			t.Fatalf("confirmed answer lost: %q %+v (%v)", status, kept, err)
+		}
+	} else if err != nil || status != "cancelled" || kept != nil {
+		t.Fatalf("want a durable withdrawal without an answer, got %q %+v (%v)", status, kept, err)
+	}
+	if _, ok := fleet.Pending(ix.ID); ok {
+		t.Fatal("the archived question is still pending")
+	}
+	if _, ok := fleet.Pending(other.ID); !ok {
+		t.Fatal("a missing session without archive evidence lost its question")
+	}
+	fleet.List(first)
+	synctest.Wait()
+	if _, ok := fleet.Pending(ix.ID); ok {
+		t.Fatal("relisting reopened the settled occurrence")
+	}
+	if seen, _ := node.Attempts(); len(seen) > 1 || !atNode && len(seen) != 0 {
+		t.Fatalf("archive sent an extra answer: %v", seen)
+	}
+}
 
 // overQuestion is a native question the session asks now.
 func overQuestion(id, call string) proto.Interaction {
@@ -410,6 +565,93 @@ func runAskedAfterArchive(t *testing.T, start func(*Node) SkipFleet, behind time
 	}
 	if _, pending := fleet.Pending(ix.ID); pending {
 		return errors.New("the later archive left the question pending")
+	}
+	return nil
+}
+
+// runRestoredNodeClockAheadArchived checks that a restored native Codex question whose node-stamped CreatedAt ran
+// ahead of the hub clock is still withdrawn immediately when its session is archived after restart, even while the
+// session is offline and the node sends no new listing.
+func runRestoredNodeClockAheadArchived(t *testing.T, start func(*Node) SkipFleet) error {
+	node1 := NewNode()
+	defer node1.Close()
+	fleet1 := start(node1)
+	stop1, err := fleet1.Manager.sweeping(t)
+	if err != nil {
+		return err
+	}
+	ix := overQuestion("cxq_ahead", "call_ahead")
+	ix.CreatedAt = time.Now().UTC().Add(5 * time.Minute)
+	row := proto.Session{MachineID: overMachine, SessionID: overSession, Agent: "codex", Status: proto.StatusIdle, PaneID: "p1"}
+	fleet1.Manager.sessions(overMachine, row)
+	fleet1.List(proto.CodexInteractions{Interactions: []proto.Interaction{ix}, NativeEvidence: true})
+	synctest.Wait()
+	stop1()
+	fleet1.Stop()
+
+	node2 := NewNode()
+	defer node2.Close()
+	fleet2 := start(node2)
+	stop2, err := fleet2.Manager.sweeping(t)
+	defer stop2()
+	if err != nil {
+		return err
+	}
+	if _, pending := fleet2.Pending(ix.ID); !pending {
+		return errors.New("the restored question was not pending after restart")
+	}
+	row.Status, row.PaneID = proto.StatusOffline, ""
+	if err := fleet2.Manager.archive(t.Context(), row, true); err != nil {
+		return err
+	}
+	synctest.Wait()
+	if _, pending := fleet2.Pending(ix.ID); pending {
+		return errors.New("archiving the offline session left the clock-ahead restored question pending")
+	}
+	if status, kept, err := fleet2.Outcome(t.Context(), ix.ID); err != nil || status != "cancelled" || kept != nil {
+		return fmt.Errorf("after archive stored outcome = %q with %+v (%v), want cancelled with no answer", status, kept, err)
+	}
+	for _, card := range fleet2.Manager.snapshot(t.Context()) {
+		if card.ID == ix.ID {
+			return errors.New("reconnect snapshot still contains archived question")
+		}
+	}
+	return nil
+}
+
+// runDismissOfflineOrGone checks that dismissing a native Codex question whose target session is already closed or
+// unreachable removes the card cleanly as dismissed instead of failing on Codex delivery.
+func runDismissOfflineOrGone(t *testing.T, start func(*Node) SkipFleet) error {
+	node := NewNode()
+	defer node.Close()
+	fleet := start(node)
+	stop, err := fleet.Manager.sweeping(t)
+	defer stop()
+	if err != nil {
+		return err
+	}
+	ix := overQuestion("cxq_dismiss_offline", "call_dismiss_offline")
+	fleet.List(proto.CodexInteractions{Interactions: []proto.Interaction{ix}, NativeEvidence: true})
+	synctest.Wait()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/interactions/"+ix.ID+"/resolve", strings.NewReader(`{"dismiss":true}`))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fleet.HTTP.ServeHTTP(rec, req)
+	}()
+	synctest.Wait()
+	node.Settle(&rpc.Error{Code: proto.CodexAnswerGone})
+	<-done
+	synctest.Wait()
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		return fmt.Errorf("dismiss on gone session returned %d %s, want 200 ok", rec.Code, strings.TrimSpace(rec.Body.String()))
+	}
+	if _, pending := fleet.Pending(ix.ID); pending {
+		return errors.New("dismissed card is still pending")
+	}
+	if status, kept, err := fleet.Outcome(t.Context(), ix.ID); err != nil || status != "dismissed" || kept == nil || !kept.Dismiss {
+		return fmt.Errorf("dismissed outcome = %q with %+v (%v), want dismissed", status, kept, err)
 	}
 	return nil
 }

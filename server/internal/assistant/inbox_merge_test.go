@@ -10,18 +10,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 )
 
 func mergeItems(h *inboxHub) {
 	now := time.Now()
 	a := mailItem("a", "ana@example.com", "Ana")
-	a.Title, a.Tier, a.Count, a.UpdatedAt, a.Last = "Budget numbers", TierFYI, 2, now.Add(-2*time.Hour), "1"
+	a.Title, a.Tier, a.Count, a.UpdatedAt, a.Last = "Budget numbers", record.TierFYI, 2, now.Add(-2*time.Hour), "1"
 	b := mailItem("b", "ana@example.com", "Ana")
-	b.Title, b.Tier, b.Count, b.UpdatedAt, b.Last = "Budget deadline", TierAction, 1, now.Add(-time.Hour), "1"
+	b.Title, b.Tier, b.Count, b.UpdatedAt, b.Last = "Budget deadline", record.TierAction, 1, now.Add(-time.Hour), "1"
 	c := mailItem("c", "li@example.com", "Li")
 	c.Title, c.Tier, c.Count, c.UpdatedAt, c.Last = "Release notes", TierNoise, 1, now.Add(-3*time.Hour), "1"
-	for _, it := range []*InboxItem{a, b, c} {
+	for _, it := range []*record.InboxItem{a, b, c} {
 		h.Service.inbox.look().Items()[it.ID] = it
 	}
 }
@@ -77,7 +79,7 @@ func TestInboxMergeAndUndo(t *testing.T) {
 		t.Fatalf("merge: %d %v", code, out)
 	}
 	item := out["item"].(map[string]any)
-	if item["id"] != "b" || item["tier"] != TierAction || item["count"].(float64) != 4 || len(item["merged_from"].([]any)) != 2 {
+	if item["id"] != "b" || item["tier"] != record.TierAction || item["count"].(float64) != 4 || len(item["merged_from"].([]any)) != 2 {
 		t.Fatalf("merged row: %v", item)
 	}
 	if fmt.Sprint(out["skipped"]) != "[map[id:gone reason:missing]]" {
@@ -99,10 +101,10 @@ func TestInboxMergeAndUndo(t *testing.T) {
 	// A message into a member (its own source collects it) reopens and updates the survivor.
 	h.Service.inbox.Hold()
 	m := h.Service.inbox.look().Items()["c"]
-	m.UpdatedAt, m.Preview, m.Tier = time.Now(), "one more", TierAction
+	m.UpdatedAt, m.Preview, m.Tier = time.Now(), "one more", record.TierAction
 	sv := h.Service.inbox.look().Items()["b"]
 	sv.Done(time.Now().Add(-time.Minute), "user")
-	changed := h.Service.inbox.FollowMerged([]*InboxItem{m}, time.Now())
+	changed := h.Service.inbox.FollowMerged([]*record.InboxItem{m}, time.Now())
 	h.Service.inbox.Release()
 	if len(changed) != 2 || !sv.Open() || sv.Preview != "one more" || sv.Count != 5 {
 		t.Fatalf("follow: %d %v %q %d", len(changed), sv.Open(), sv.Preview, sv.Count)
@@ -112,7 +114,7 @@ func TestInboxMergeAndUndo(t *testing.T) {
 	if code != 200 || listedIDs(t, h) != "a,b,c" {
 		t.Fatalf("undo: %d %v list %q", code, out, listedIDs(t, h))
 	}
-	if got := h.Service.inbox.look().Items()["b"]; got.Tier != TierAction || got.MergedFrom != nil {
+	if got := h.Service.inbox.look().Items()["b"]; got.Tier != record.TierAction || got.MergedFrom != nil {
 		t.Fatalf("survivor after undo: %+v", got)
 	}
 	if code, _ := inboxCall(t, mux, "POST", "/api/v1/inbox/merge/undo", `{"id":"b"}`); code != 404 {
@@ -155,17 +157,17 @@ func TestInboxTodoAndUndo(t *testing.T) {
 		}
 	}
 	a := h.Service.inbox.look().Items()["a"]
-	if a.Open() || a.DoneBy != doneByTodo || a.Chain[len(a.Chain)-1].Link == nil || a.Chain[len(a.Chain)-1].Link.Type != LinkTodo {
+	if a.Open() || a.DoneBy != doneByTodo || a.Chain[len(a.Chain)-1].Link == nil || a.Chain[len(a.Chain)-1].Link.Type != record.LinkTodo {
 		t.Fatalf("row a: %+v", a)
 	}
-	if _, ok := h.Service.todoNow(made[0].(map[string]any)["todo"].(map[string]any)["id"].(string)); !ok {
+	if _, ok := h.Service.book().Now(made[0].(map[string]any)["todo"].(map[string]any)["id"].(string)); !ok {
 		t.Fatal("no to-do")
 	}
 	code, out = inboxCall(t, mux, "POST", "/api/v1/inbox/todo/undo", fmt.Sprintf(`{"items":%s}`, rawJSON(out["undo"].(map[string]any)["items"])))
 	if code != 200 || !h.Service.inbox.look().Items()["a"].Open() || !h.Service.inbox.look().Items()["b"].Open() {
 		t.Fatalf("undo %d %v", code, out)
 	}
-	if _, ok := h.Service.todoNow(made[0].(map[string]any)["todo"].(map[string]any)["id"].(string)); ok {
+	if _, ok := h.Service.book().Now(made[0].(map[string]any)["todo"].(map[string]any)["id"].(string)); ok {
 		t.Fatal("to-do stays after Undo")
 	}
 }
@@ -215,7 +217,7 @@ func TestInboxTodoUndoDeleteFailureKeepsRowFiled(t *testing.T) {
 	if row := h.Service.inbox.look().Items()["a"]; row.Open() || row.DoneBy != doneByTodo {
 		t.Fatalf("the failed row must remain filed as a to-do: %+v", row)
 	}
-	if _, ok := h.Service.todoNow(todoID); !ok {
+	if _, ok := h.Service.book().Now(todoID); !ok {
 		t.Fatal("the failed deletion must retain the to-do")
 	}
 
@@ -223,44 +225,26 @@ func TestInboxTodoUndoDeleteFailureKeepsRowFiled(t *testing.T) {
 	if len(res.Changed) != 1 || len(res.Failed) != 0 || !h.Service.inbox.look().Items()["a"].Open() {
 		t.Fatalf("the retry must reopen the row once: %+v", res)
 	}
-	if _, ok := h.Service.todoNow(todoID); ok {
+	if _, ok := h.Service.book().Now(todoID); ok {
 		t.Fatal("the retry must delete the to-do")
 	}
 }
 
 // A to-do suggestion: it needs a readable due, only the processing conversation may make one, and confirming adds the
 // to-do (the user's edited due wins) and files the row.
-func TestSuggestTodoValidation(t *testing.T) {
-	for _, c := range []struct {
-		in suggestIn
-		ok bool
-	}{
-		{suggestIn{Kind: "todo", Text: "Send the numbers", Due: "2026-11-15"}, true},
-		{suggestIn{Kind: "todo", Text: "Send the numbers", Due: "2026-11-15T18:00:00+08:00"}, true},
-		{suggestIn{Kind: "todo", Text: "Send the numbers"}, true},
-		{suggestIn{Kind: "todo", Text: "Send the numbers", Due: "Friday"}, false},
-		{suggestIn{Kind: "reply", Text: "ok", Due: "2026-11-15"}, false},
-		{suggestIn{Kind: "todo", Text: "x", Item: "a"}, true},
-	} {
-		if err := c.in.check(); (err == nil) != c.ok {
-			t.Errorf("%+v: %v", c.in, err)
-		}
-	}
-}
-
 func TestConfirmTodoSuggestion(t *testing.T) {
 	h := muteHub(t)
 	mergeItems(h)
 	it := h.Service.inbox.look().Items()["b"]
-	it.Agent = &InboxAgent{State: AgentDrafted}
-	it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestTodo, Text: "Send Ana the numbers", Due: "2026-11-15T18:00:00+08:00", At: time.Now()}
+	it.Agent = &record.InboxAgent{State: record.AgentDrafted}
+	it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestTodo, Text: "Send Ana the numbers", Due: "2026-11-15T18:00:00+08:00", At: time.Now()}
 	edited := "2026-11-16"
 	out, err := h.Service.actOnSuggestion(t.Context(), "b", suggestionReq{Version: 1, Action: suggestConfirm, Due: &edited}, true)
 	if err != nil || out.DoneBy != doneByTodo || out.Suggestion != nil {
 		t.Fatalf("%v %+v", err, out)
 	}
 	last := out.Chain[len(out.Chain)-1]
-	td, ok := h.Service.todoNow(last.Link.ID)
+	td, ok := h.Service.book().Now(last.Link.ID)
 	if !ok || td.Title != "Send Ana the numbers" || td.DueDate != "2026-11-16" || td.InboxItem != "b" {
 		t.Fatalf("to-do %+v %v", td, ok)
 	}
@@ -288,8 +272,8 @@ func TestMergedTierSurvivesTriage(t *testing.T) {
 		if sv.TriagedAt != "" {
 			t.Fatalf("a merged row is judged again: %q", sv.TriagedAt)
 		}
-		h.Service.saveWrites(ctx, []*ledger.Write{h.Service.triage(ctx, sv)}, "its triage")
-		if sv.Tier != TierAction || sv.Summary != "all of it" || sv.TriagedAt != sv.Last {
+		h.Service.inbox.SaveWrites(ctx, []*ledger.Write{h.Service.inbox.triage.One(ctx, h.Service.inbox.inboxRef(sv))}, "its triage")
+		if sv.Tier != record.TierAction || sv.Summary != "all of it" || sv.TriagedAt != sv.Last {
 			t.Fatalf("after triage: tier %q summary %q triaged %q", sv.Tier, sv.Summary, sv.TriagedAt)
 		}
 	})
@@ -299,15 +283,15 @@ func TestMergedTierSurvivesTriage(t *testing.T) {
 		mergeItems(h)
 		merge(h, `{"id":"a"},{"id":"c"}`) // a (FYI) survives c (collapsed)
 		sv := h.Service.inbox.look().Items()["a"]
-		if sv.Tier != TierFYI {
+		if sv.Tier != record.TierFYI {
 			t.Fatalf("merged tier %q", sv.Tier)
 		}
 		h.Service.inbox.Hold()
 		c := h.Service.inbox.look().Items()["c"]
-		c.Tier, c.Reason, c.Urgent = TierAction, "asked for a time", true // its later verdict
+		c.Tier, c.Reason, c.Urgent = record.TierAction, "asked for a time", true // its later verdict
 		h.Service.inbox.Release()
-		h.Service.saveWrites(ctx, []*ledger.Write{h.Service.triage(ctx, sv)}, "its triage")
-		if sv.Tier != TierAction || sv.Reason != "asked for a time" || !sv.Urgent {
+		h.Service.inbox.SaveWrites(ctx, []*ledger.Write{h.Service.inbox.triage.One(ctx, h.Service.inbox.inboxRef(sv))}, "its triage")
+		if sv.Tier != record.TierAction || sv.Reason != "asked for a time" || !sv.Urgent {
 			t.Fatalf("after triage: %q %q urgent=%v", sv.Tier, sv.Reason, sv.Urgent)
 		}
 	})
@@ -317,8 +301,8 @@ func TestMergedTierSurvivesTriage(t *testing.T) {
 		mergeItems(h)
 		merge(h, `{"id":"a"},{"id":"c"}`)
 		sv := h.Service.inbox.look().Items()["a"]
-		h.Service.saveWrites(ctx, []*ledger.Write{h.Service.triage(ctx, sv)}, "its triage")
-		if sv.Tier != TierAction || sv.Reason != "r" {
+		h.Service.inbox.SaveWrites(ctx, []*ledger.Write{h.Service.inbox.triage.One(ctx, h.Service.inbox.inboxRef(sv))}, "its triage")
+		if sv.Tier != record.TierAction || sv.Reason != "r" {
 			t.Fatalf("after triage: %q %q", sv.Tier, sv.Reason)
 		}
 	})
@@ -344,9 +328,9 @@ func TestMergedRowTitle(t *testing.T) {
 		if got := out["item"].(map[string]any)["title"]; got != "Budget deadline" {
 			t.Fatalf("the reply carries the newest title before the model answers: %v", got)
 		}
-		h.Service.inbox.titling.Wait()
+		h.Service.inbox.arranging.Wait()
 		sv := h.Service.inbox.look().Items()["b"]
-		if sv.Title != "Budget for the quarter" || sv.TitleBy != TitleByMerged || sv.PreMergeTitle != "Budget deadline" {
+		if sv.Title != "Budget for the quarter" || sv.TitleBy != record.TitleByMerged || sv.PreMergeTitle != "Budget deadline" {
 			t.Fatalf("after the model: %q by %q (was %q)", sv.Title, sv.TitleBy, sv.PreMergeTitle)
 		}
 		call := onlyCall(t, calls())
@@ -367,18 +351,18 @@ func TestMergedRowTitle(t *testing.T) {
 		h := muteHub(t)
 		h.in.setModel(fakeModel(t, `{"title":"Something else"}`))
 		mergeItems(h)
-		h.Service.inbox.look().Items()["b"].TitleBy = TitleByUser
+		h.Service.inbox.look().Items()["b"].TitleBy = record.TitleByUser
 		merge(h, `{"id":"a"},{"id":"b"}`)
-		h.Service.inbox.titling.Wait()
-		if sv := h.Service.inbox.look().Items()["b"]; sv.Title != "Budget deadline" || sv.TitleBy != TitleByUser {
+		h.Service.inbox.arranging.Wait()
+		if sv := h.Service.inbox.look().Items()["b"]; sv.Title != "Budget deadline" || sv.TitleBy != record.TitleByUser {
 			t.Fatalf("the user's title: %q by %q", sv.Title, sv.TitleBy)
 		}
 		h2 := muteHub(t)
 		h2.in.setModel(fakeModel(t, `not json`))
 		mergeItems(h2)
 		merge(h2, `{"id":"a"},{"id":"b"}`)
-		h2.Service.inbox.titling.Wait()
-		if sv := h2.Service.inbox.look().Items()["b"]; sv.Title != "Budget deadline" || sv.TitleBy == TitleByMerged {
+		h2.Service.inbox.arranging.Wait()
+		if sv := h2.Service.inbox.look().Items()["b"]; sv.Title != "Budget deadline" || sv.TitleBy == record.TitleByMerged {
 			t.Fatalf("after a failed answer: %q by %q", sv.Title, sv.TitleBy)
 		}
 	})
@@ -387,8 +371,8 @@ func TestMergedRowTitle(t *testing.T) {
 		h.in.setModel(fakeModel(t, `{"title":"One matter"}`))
 		mergeItems(h)
 		merge(h, `{"id":"a"},{"id":"b"}`)
-		h.Service.inbox.titling.Wait()
-		if !keepsWords(h.Service.inbox.look().Items()["b"]) {
+		h.Service.inbox.arranging.Wait()
+		if !h.Service.inbox.look().Items()["b"].KeepsWords() {
 			t.Fatal("grouping would rewrite the merged title")
 		}
 		// a late answer: the row was undone meanwhile
@@ -396,7 +380,7 @@ func TestMergedRowTitle(t *testing.T) {
 		sv := h.Service.inbox.look().Items()["b"]
 		h.Service.inbox.Unmerge(sv, time.Now())
 		h.Service.inbox.Release()
-		h.Service.rewriteMergedTitle(context.Background(), "b")
+		assist.RewriteMergedTitle(context.Background(), h.Service.inbox.Book, organizerHost{h.Service}, "b")
 		if sv.Title != "Budget deadline" || sv.MergeTitle != "" {
 			t.Fatalf("after undo and a late answer: %q %q", sv.Title, sv.MergeTitle)
 		}

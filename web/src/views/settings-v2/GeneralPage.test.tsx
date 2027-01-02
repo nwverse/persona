@@ -81,7 +81,7 @@ function installMockObservers(scrollerWidth = 1052) {
 
 beforeAll(async () => {
   await loadPages();
-});
+}, 30_000);
 
 beforeEach(async () => {
   mediaState.phone = false;
@@ -254,6 +254,27 @@ describe("Settings v2 GeneralPage", () => {
     expect(group.querySelector('[data-settings-row="reply-motion"]')!.closest("[inert]")).toBeNull();
   });
 
+  it("opens Translation for a legacy tab route with an implicit anchor", async () => {
+    history.replaceState(null, "", "/settings?tab=translate");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+
+    const group = host.querySelector<HTMLElement>('[data-settings-group="settings-translation"]')!;
+    expect(group.querySelector('[data-group-title] button[aria-expanded]')!.getAttribute("aria-expanded")).toBe("true");
+    const autoSwitch = group.querySelector<HTMLButtonElement>('[data-settings-row="translate-auto"] [role="switch"]')!;
+    expect(autoSwitch.closest("[inert]")).toBeNull();
+    await act(async () => autoSwitch.click());
+    expect(getTranslatePrefs().enabled).toBe(true);
+    await act(async () => autoSwitch.click());
+    expect(getTranslatePrefs().enabled).toBe(false);
+  });
+
   it("expands a folded group from the right-rail TOC", async () => {
     history.replaceState(null, "", "/settings?tab=general");
     await act(async () => {
@@ -286,11 +307,45 @@ describe("Settings v2 GeneralPage", () => {
     });
     await flush();
 
-    await searchAndPick("自动翻译", "自动翻译");
+    await searchAndPick("Auto-translate", "Auto-translate");
 
     expect(location.hash).toBe("#translate-auto");
     const group = host.querySelector<HTMLElement>('[data-settings-group="settings-translation"]')!;
     expect(group.querySelector('[data-group-title] button[aria-expanded]')!.getAttribute("aria-expanded")).toBe("true");
+    expect(group.querySelector('[data-settings-row="translate-auto"]')!.closest("[inert]")).toBeNull();
+  });
+
+  it("reopens a manually folded group when the same search result is picked again", async () => {
+    history.replaceState(null, "", "/settings?tab=general");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+    await searchAndPick("Auto-translate", "Auto-translate");
+
+    const group = host.querySelector<HTMLElement>('[data-settings-group="settings-translation"]')!;
+    const toggle = group.querySelector<HTMLButtonElement>('[data-group-title] button[aria-expanded]')!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    await act(async () => toggle.click());
+    await flush();
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+
+    await searchAndPick("Auto-translate", "Auto-translate");
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect(group.querySelector('[data-settings-row="translate-auto"]')!.closest("[inert]")).toBeNull();
   });
 
@@ -329,7 +384,7 @@ describe("Settings v2 GeneralPage", () => {
       await act(async () => toggle.click());
       await flush();
     }
-    await searchAndPick("自动翻译", "自动翻译");
+    await searchAndPick("Auto-translate", "Auto-translate");
 
     toggle = host.querySelector<HTMLButtonElement>('[data-settings-group="settings-translation"] [data-group-title] button[aria-expanded]')!;
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
@@ -626,6 +681,41 @@ describe("Settings v2 GeneralPage", () => {
     expect(dialog!.textContent).toContain("Phone Console");
     expect(dialog!.textContent).toContain("This template came from a link");
     expect(dialog!.querySelector("[data-template-items]")?.textContent).toContain("Phone navigation");
+  });
+
+  it("offers New chat first (default) and Main chat second in Start & Main Chat, and normalizes 'persona-new'", async () => {
+    keepStartPage("persona-new");
+    try {
+      history.replaceState(null, "", "/settings?tab=general");
+      await act(async () => {
+        root.render(
+          <Suspense fallback={null}>
+            <SettingsV2Shell onToggleSidebar={() => {}} />
+          </Suspense>,
+        );
+      });
+      await flush();
+      await revealGroup("start-page");
+
+      const row = host.querySelector<HTMLElement>('[data-settings-row="open-on"]')!;
+      const select = row.querySelector<HTMLButtonElement>("[data-settings-select]")!;
+      expect(select.dataset.value).toBe("");
+      expect(select.textContent).toContain("New chat");
+      await act(async () => select.click());
+      const options = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')];
+      expect(options[0]!.textContent?.trim()).toBe("New chat");
+      expect(options[1]!.textContent?.trim()).toBe("Main chat");
+      expect(options.some((o) => o.disabled)).toBe(false);
+
+      // Selecting Main chat saves explicit "persona" and stays available (not gone).
+      await act(async () => options[1]!.click());
+      await flush();
+      expect(select.dataset.value).toBe("persona");
+      expect(select.textContent).toContain("Main chat");
+      expect(row.textContent).not.toContain("isn't available");
+    } finally {
+      keepStartPage("");
+    }
   });
 
   it("resolves legacy saved 'health' start page to standalone p:health/home in Settings v2 Start & Main Chat", async () => {

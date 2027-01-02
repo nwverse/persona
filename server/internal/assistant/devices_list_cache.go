@@ -9,48 +9,30 @@ import (
 	"github.com/nwverse/persona/server/internal/devices"
 )
 
-type devicesListReply struct {
-	Devices     []Device    `json:"devices"`
-	PhoneOnline bool        `json:"phone_online"`
-	Apps        []ClientApp `json:"apps"`
-}
+type devicesListReply = devicelist.InventoryReply
 
-func withCachedDevices(ctx context.Context) context.Context {
-	return devicelist.WithCachedDevices(ctx)
-}
+type requestDeviceMemoKey = devicelist.MemoKey[devicesListReply]
 
-type requestDeviceMemoKey struct{}
-
-func requestDevicesMemo(ctx context.Context) *devicelist.Memo[devicesListReply] {
-	memo, _ := ctx.Value(requestDeviceMemoKey{}).(*devicelist.Memo[devicesListReply])
-	return memo
-}
+var withCachedDevices, requestDevicesMemo = devicelist.WithCachedDevices, devicelist.MemoFrom[devicesListReply]
 
 // withRequestDeviceMemo shares the first inventory read and memoizes settings for this request (#22794).
 func withRequestDeviceMemo(ctx context.Context) context.Context {
-	return context.WithValue(models.WithSettingsMemo(ctx), requestDeviceMemoKey{}, new(devicelist.Memo[devicesListReply]))
+	return models.WithRequestDeviceMemo(ctx)
 }
 
-// withRequestDevices is ctx with a request's device memo that already holds devs: what reads the inventory under it
-// asks the hub for no list.
+// withRequestDevices is ctx with a request's device memo seeded with devs (no hub list read).
 func withRequestDevices(ctx context.Context, devs ...Device) context.Context {
-	return context.WithValue(ctx, requestDeviceMemoKey{}, devicelist.SeededMemo(devicesListReply{Devices: devs}))
+	return devicelist.WithSeededDevices(ctx, devs...)
 }
 
-// withTaskViewMemo lets a task view share its reads across rows: the hub's inventory, the settings and the
-// launchers' (#22219).
+// withTaskViewMemo shares the hub's inventory, settings, and launcher views across task rows (#22219).
 func withTaskViewMemo(ctx context.Context) context.Context {
 	return models.WithLauncherViewMemo(withRequestDeviceMemo(withCachedDevices(ctx)))
 }
 
-// withoutRequestDeviceMemo keeps caller metadata for a launcher refresh but hides its read-only snapshots.
-// context.WithoutCancel alone preserves context values.
+// withoutRequestDeviceMemo keeps caller metadata for a launcher refresh while clearing read-only snapshots.
 func withoutRequestDeviceMemo(ctx context.Context) context.Context {
-	if requestDevicesMemo(ctx) == nil {
-		return ctx
-	}
-	ctx = context.WithValue(ctx, requestDeviceMemoKey{}, nil)
-	return context.WithValue(ctx, models.SettingsMemoKey{}, nil)
+	return models.WithoutRequestDeviceMemo(ctx)
 }
 
 func (s *Service) invalidateDevicesList() {
@@ -68,10 +50,7 @@ func (s *Service) fetchDevicesList(ctx context.Context) (devicesListReply, error
 }
 
 func (s *Service) deviceInventoryWithErr(ctx context.Context) (devicesListReply, error) {
-	if memo := requestDevicesMemo(ctx); memo != nil {
-		return memo.Read(ctx, s.devicesList, s.fetchDevicesList)
-	}
-	return s.devicesList.Read(ctx, s.fetchDevicesList)
+	return devicelist.ReadWithMemo(ctx, s.devicesList, s.fetchDevicesList)
 }
 
 func (s *Service) machineReachability(ctx context.Context) map[string]bool {

@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -144,11 +145,12 @@ func TestLeaderKBMemoryAndLessonsSnapshotAndPrivacy(t *testing.T) {
 		{ID: "p1", TodoID: "t1", Type: kb.ProjectMemoryPitfall, Conclusion: "Guard nil map on cold start", Verification: kb.ProjectMemoryAccepted, RecordedAt: now},
 		{ID: "l1", TodoID: "t1", Type: kb.ProjectMemoryLesson, Kind: kb.LessonRepeatedMistake, Conclusion: "Run -race before merge", Verification: kb.ProjectMemoryAccepted, Seen: 2, FirstSeenAt: now, LastSeenAt: now, RecordedAt: now},
 	})
+	no := false
+	setSettings(t, s, func(v *Settings) { v.TaskLessons = &no })
 	if s1, s2 := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "conv_lead"}).Text, s.Context(ctx, ContextParams{MachineID: "server", SessionID: "conv_lead"}).Text; s1 != s2 || !strings.Contains(s1, "Memory LRU") || !strings.Contains(s1, "Guard nil map on cold start") || strings.Contains(s1, "Run -race before merge") {
 		t.Fatalf("leader KB memory (task_lessons=off) mismatch:\n%s", s1)
 	}
-	yes := true
-	setSettings(t, s, func(v *Settings) { v.TaskLessons = &yes })
+	setSettings(t, s, func(v *Settings) { v.TaskLessons = nil })
 	snapOn := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "conv_lead", RecoveryID: "lead-kb-rec-1"})
 	for _, want := range []string{"Memory LRU", "Guard nil map on cold start", "Run -race before merge"} {
 		if !strings.Contains(snapOn.Text, want) || !strings.Contains(snapOn.Recovery, want) {
@@ -171,15 +173,10 @@ func TestScopedLedgerUserDecisionsDirectionScopeStalenessCompletedTodoAndCountCa
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 
 	// Seed todos in memory: one open on another direction, one completed on conv_lead's project, one open on conv_lead, and one project-less main task.
-	s.todos.mu.Lock()
-	if s.todos.todos == nil {
-		s.todos.todos = map[string]*Todo{}
-	}
-	s.todos.todos["todo_other"] = &Todo{ID: "todo_other", Title: "Other task", Project: "other-app", Supervision: &Supervision{Supervisor: "conv_other"}}
-	s.todos.todos["todo_done"] = &Todo{ID: "todo_done", Title: "Finished weather task", Project: "天气-app", DoneAt: &doneAt, Supervision: &Supervision{Supervisor: "conv_lead"}}
-	s.todos.todos["todo_open_lead"] = &Todo{ID: "todo_open_lead", Title: "Active weather task", Project: "天气-app", Supervision: &Supervision{Supervisor: "conv_lead"}}
-	s.todos.todos["todo_noproj_other"] = &Todo{ID: "todo_noproj_other", Title: "Main one-off task without project", Supervision: &Supervision{Supervisor: "conv1"}}
-	s.todos.mu.Unlock()
+	seedTodoMap(s, map[string]*todobook.Todo{"todo_other": &todobook.Todo{ID: "todo_other", Title: "Other task", Project: "other-app", Supervision: &todobook.Supervision{Supervisor: "conv_other"}}})
+	seedTodoMap(s, map[string]*todobook.Todo{"todo_done": &todobook.Todo{ID: "todo_done", Title: "Finished weather task", Project: "天气-app", DoneAt: &doneAt, Supervision: &todobook.Supervision{Supervisor: "conv_lead"}}})
+	seedTodoMap(s, map[string]*todobook.Todo{"todo_open_lead": &todobook.Todo{ID: "todo_open_lead", Title: "Active weather task", Project: "天气-app", Supervision: &todobook.Supervision{Supervisor: "conv_lead"}}})
+	seedTodoMap(s, map[string]*todobook.Todo{"todo_noproj_other": &todobook.Todo{ID: "todo_noproj_other", Title: "Main one-off task without project", Supervision: &todobook.Supervision{Supervisor: "conv1"}}})
 
 	s.memoryEntries = &memEntrySource{entries: []proto.AssistantEntry{
 		// Old unscoped global decision without standing tag -> must expire (>14d) in both leader and main snapshots.

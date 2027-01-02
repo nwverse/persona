@@ -8,7 +8,7 @@ on:
         type: string
     outputs:
       commit:
-        description: 'The exact source commit tested by both shards'
+        description: 'The exact source commit tested by all shards'
         value: ${{ jobs.result.outputs.commit }}
   workflow_dispatch:
     inputs:
@@ -26,16 +26,46 @@ concurrency:
 jobs:
   android:
     name: Android ${{ matrix.lane }}
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-heavy
     # Hosted lint, tests and evidence need more than 45 minutes; a lane that loses its runner has no receipt,
     # so the independent result job records that lane as unavailable instead of inferring a pass or a test failure.
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 39
       matrix:
-        # Two lanes balanced by task time; each runs its share in one Gradle invocation (scripts/ci/android-shards.py).
-        lane: [lint-build-test-0, test-1]
+        # Thirty-nine lanes balanced by task time; each runs its share in one Gradle invocation (scripts/ci/android-shards.py).
+        lane: [lint-core-module, lint-feature-chat, lint-feature-settings, lint-feature-agents, lint-feature-assistant, lint-feature-other, lint-app, lint-platform, lint-spacepro, build-apk, build-guards, test-feature-chat-shots, test-feature-chat-core-1, test-feature-chat-core-2, test-feature-settings-shots-1, test-feature-settings-shots-2, test-feature-settings-core-1, test-feature-settings-core-2, test-feature-assistant-shots-1, test-feature-assistant-shots-2, test-feature-assistant-core, test-feature-agents, test-feature-other, test-core-hub, test-core-other, test-modules, test-app-debug-shots, test-app-debug-core-1, test-app-debug-core-2, test-app-release-shots, test-app-release-core-1, test-app-release-core-2, test-platform-spacepro, core-alone-test-shots, core-alone-test-core-1, core-alone-test-core-2, core-alone-lint, hub-edition-core-only, hub-edition-full]
+    env:
+      # Heavy self-hosted runners (9C/34Gi reserved, 30C/110Gi burst; up to 3 pods per 32C node) need bounded per-pod
+      # worker and JVM processor counts so 3 concurrent Android pods do not thrash 32 host cores with 30-thread GC/JIT
+      # pools (#52100). Keep Gradle workers at 10, Robolectric test forks at 6 (8 on dedicated heavy single-task
+      # unit-test lanes including Shots shards) with -XX:ActiveProcessorCount=2 (recycling every 80 classes under a
+      # 2 GiB heap), an 8-core Gradle/Kotlin daemon cap (keeping Kotlin JVM IR codegen on its default single-threaded
+      # backend because Kotlin 2.4.21's -Xbackend-threads > 1 has an upstream unsynchronized ArrayList.add race in
+      # JvmIrCodegenFactory.invokeCodegen$lambda$0 that crashes compilation intermittently, #52374), out-of-process
+      # 4g Android Lint workers (runLintInProcess=false so AGP 9.5 honors lint.heapSize and isolates per-component
+      # CoreApplicationEnvironment / GC heaps), and parallel UAST source sharding on large lintAnalyzeDebug tasks
+      # (8 main / 3 unitTest shards on 217k-LOC lint-spacepro, 4 main / 2 unitTest on lint-feature-settings,
+      # lint-feature-chat, lint-feature-agents, lint-feature-assistant, lint-app, core-alone-lint, and lint-platform
+      # where only 89-file :platform:phonetools crosses the 80-file sharding threshold, and 2 main / 2 unitTest on
+      # multi-module lint-feature-other plus 2 main / 1 unitTest on lint-core-module) so core-change cache misses stay
+      # under 3 minutes (#52266, #52374, #52459, #52530, #52694).
+      ANDROID_CI_MAX_WORKERS: '10'
+      ANDROID_CI_TEST_FORKS: ${{ (matrix.lane == 'test-feature-settings-shots-1' || matrix.lane == 'test-feature-settings-shots-2' || matrix.lane == 'test-feature-settings-core-1' || matrix.lane == 'test-feature-settings-core-2' || matrix.lane == 'test-feature-chat-shots' || matrix.lane == 'test-feature-chat-core-1' || matrix.lane == 'test-feature-chat-core-2' || matrix.lane == 'test-feature-assistant-shots-1' || matrix.lane == 'test-feature-assistant-shots-2' || matrix.lane == 'core-alone-test-shots' || matrix.lane == 'core-alone-test-core-1' || matrix.lane == 'core-alone-test-core-2' || matrix.lane == 'test-app-debug-shots' || matrix.lane == 'test-app-debug-core-1' || matrix.lane == 'test-app-debug-core-2' || matrix.lane == 'test-app-release-shots' || matrix.lane == 'test-app-release-core-1' || matrix.lane == 'test-app-release-core-2') && '8' || '6' }}
+      ANDROID_CI_TEST_FORK_EVERY: '80'
+      ANDROID_CI_TEST_MAX_HEAP: '2048m'
+      ANDROID_CI_TEST_JVM_CPUS: '2'
+      ANDROID_CI_LINT_IN_PROCESS: 'false'
+      ANDROID_CI_LINT_HEAP_SIZE: '4g'
+      ANDROID_CI_LINT_SHARDS: ${{ matrix.lane == 'lint-spacepro' && '8' || ((matrix.lane == 'lint-feature-settings' || matrix.lane == 'lint-feature-chat' || matrix.lane == 'lint-feature-agents' || matrix.lane == 'lint-feature-assistant' || matrix.lane == 'lint-app' || matrix.lane == 'core-alone-lint' || matrix.lane == 'lint-platform') && '4' || ((matrix.lane == 'lint-core-module' || matrix.lane == 'lint-feature-other') && '2' || '1')) }}
+      ANDROID_CI_LINT_TEST_SHARDS: ${{ matrix.lane == 'lint-spacepro' && '3' || ((matrix.lane == 'lint-feature-settings' || matrix.lane == 'lint-feature-chat' || matrix.lane == 'lint-feature-agents' || matrix.lane == 'lint-feature-assistant' || matrix.lane == 'lint-app' || matrix.lane == 'core-alone-lint' || matrix.lane == 'lint-feature-other') && '2' || '1') }}
+      ANDROID_CI_GRADLE_JVMARGS: '-Xmx12g -Xss2m -XX:ActiveProcessorCount=8 -Dfile.encoding=UTF-8'
+      ANDROID_CI_KOTLIN_JVMARGS: '-Xmx10g -Xss2m -XX:ActiveProcessorCount=8'
+      PERSONA_TERMINAL_VT_JOBS: '10'
+      # Deterministic non-secret 256-bit key so ephemeral runners decrypt main-populated public Gradle Configuration Cache
+      # entries (no secrets or signing keys are ever passed into Android CI lanes; #52694).
+      GRADLE_ENCRYPTION_KEY: 'cGVyc29uYS1wdWJsaWMtZ3JhZGxlLWNjLWtleS12MSE='
     outputs:
       commit: ${{ steps.source.outputs.commit }}
     steps:
@@ -46,19 +76,110 @@ jobs:
           set -euo pipefail
           printf '%s\n' "$REQUESTED_COMMIT" | grep -E '^[0-9a-f]{40}$' > /dev/null
           printf 'commit=%s\n' "$REQUESTED_COMMIT" >> "$GITHUB_OUTPUT"
+      # Depth 2 includes the PR merge's main parent so Git negotiates delta packs against the runner's
+      # local alternates mirror (~1-2s fetch instead of ~9-14s at depth 1) (#52459).
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.commit || github.sha }}
+          fetch-depth: 2
           persist-credentials: false
-      - uses: actions/setup-java@v4
+      - id: preinstalled
+        name: Detect preinstalled Android toolchain and caches
+        env:
+          LANE: ${{ matrix.lane }}
+        run: |
+          set -euo pipefail
+          has_jdk=false
+          for candidate in "${JAVA_HOME:-}" /usr/lib/jvm/temurin-21-jdk-amd64 /usr/lib/jvm/temurin-21-jdk-arm64; do
+            if [[ -n "$candidate" && -x "$candidate/bin/java" && -x "$candidate/bin/javac" ]] &&
+               "$candidate/bin/java" -version 2>&1 | grep -E 'version "21(\.|")' >/dev/null; then
+              printf 'JAVA_HOME=%s\n' "$candidate" >> "$GITHUB_ENV"
+              printf '%s/bin\n' "$candidate" >> "$GITHUB_PATH"
+              has_jdk=true
+              break
+            fi
+          done
+          printf 'jdk=%s\n' "$has_jdk" >> "$GITHUB_OUTPUT"
+
+          has_sdk=false
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/opt/android-sdk}}"
+          if [[ -f "$sdk/platforms/android-37.0/android.jar" &&
+                -d "$sdk/build-tools/37.0.0" &&
+                -d "$sdk/platform-tools" &&
+                -f "$sdk/ndk/29.0.14206865/source.properties" ]]; then
+            printf 'ANDROID_HOME=%s\n' "$sdk" >> "$GITHUB_ENV"
+            printf 'ANDROID_SDK_ROOT=%s\n' "$sdk" >> "$GITHUB_ENV"
+            has_sdk=true
+          fi
+          printf 'sdk=%s\n' "$has_sdk" >> "$GITHUB_OUTPUT"
+
+          has_rust=false
+          if command -v rustup >/dev/null 2>&1; then
+            installed=$(rustup target list --installed --toolchain 1.98.0 2>/dev/null || true)
+            if printf '%s\n' "$installed" | grep -Fx aarch64-linux-android >/dev/null &&
+               printf '%s\n' "$installed" | grep -Fx x86_64-linux-android >/dev/null; then
+              has_rust=true
+            fi
+          fi
+          printf 'rust=%s\n' "$has_rust" >> "$GITHUB_OUTPUT"
+
+          # Only unit-test lanes execute Robolectric. Robolectric 4.17 resolves android-all-instrumented
+          # and nativeruntime-dist-compat (not legacy android-all); require exact pinned Robolectric 4.17 jars
+          # for API 30, 31, 35, 36, and 37 (a runner image may preinstall another API 37 revision).
+          needs_robolectric=false
+          case "$LANE" in
+            test-*|core-alone-test-*|hub-edition-*) needs_robolectric=true ;;
+          esac
+          has_robolectric=false
+          if [[ "$needs_robolectric" != true ]]; then
+            has_robolectric=true
+          elif [[ -d "$HOME/.m2/repository/org/robolectric/android-all-instrumented" &&
+                  -d "$HOME/.m2/repository/org/robolectric/nativeruntime-dist-compat" ]] &&
+               find "$HOME/.m2/repository/org/robolectric/android-all-instrumented" -name 'android-all-instrumented-11-robolectric-6757853-i7.jar' -size +1M -print -quit | grep -q . &&
+               find "$HOME/.m2/repository/org/robolectric/android-all-instrumented" -name 'android-all-instrumented-12-robolectric-7732740-i7.jar' -size +1M -print -quit | grep -q . &&
+               find "$HOME/.m2/repository/org/robolectric/android-all-instrumented" -name 'android-all-instrumented-15-robolectric-13954326-i7.jar' -size +1M -print -quit | grep -q . &&
+               find "$HOME/.m2/repository/org/robolectric/android-all-instrumented" -name 'android-all-instrumented-16-robolectric-13921718-i7.jar' -size +1M -print -quit | grep -q . &&
+               find "$HOME/.m2/repository/org/robolectric/android-all-instrumented" -name 'android-all-instrumented-17-robolectric-15733970-i7.jar' -size +1M -print -quit | grep -q . &&
+               find "$HOME/.m2/repository/org/robolectric/nativeruntime-dist-compat" -name 'nativeruntime-dist-compat-*.jar' -size +1M -print -quit | grep -q .; then
+            has_robolectric=true
+          fi
+          printf 'robolectric=%s\n' "$has_robolectric" >> "$GITHUB_OUTPUT"
+
+          needs_terminal_vt=false
+          case "$LANE" in
+            build-apk|test-core-other|test-feature-other) needs_terminal_vt=true ;;
+          esac
+          printf 'needs_terminal_vt=%s\n' "$needs_terminal_vt" >> "$GITHUB_OUTPUT"
+
+          needs_hub_go=false
+          case "$LANE" in
+            hub-edition-*) needs_hub_go=true ;;
+          esac
+          printf 'needs_hub_go=%s\n' "$needs_hub_go" >> "$GITHUB_OUTPUT"
+
+          # When the runner already has the Gradle 9.8.2 wrapper and remote HTTP build-cache init script,
+          # skip setup-gradle's heavy multi-minute full-home cache restore/post-save and restore only
+          # downloaded dependency JARs + Maven metadata (~/.gradle/caches/modules-2) and generated Gradle API JARs.
+          has_remote_gradle_cache=false
+          if [[ -d "$HOME/.gradle/wrapper/dists" ]] &&
+             find "$HOME/.gradle/wrapper/dists" -name 'gradle-9.8.2-bin*' -print -quit | grep -q . &&
+             [[ -d "$HOME/.gradle/init.d" ]] &&
+             find "$HOME/.gradle/init.d" -name '*.gradle*' -print -quit | grep -q .; then
+            has_remote_gradle_cache=true
+          fi
+          printf 'remote_gradle_cache=%s\n' "$has_remote_gradle_cache" >> "$GITHUB_OUTPUT"
+      - if: steps.preinstalled.outputs.jdk != 'true'
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
-      - uses: android-actions/setup-android@v3
+      - if: steps.preinstalled.outputs.sdk != 'true'
+        uses: android-actions/setup-android@v3
         with:
           # The default also installs the legacy `tools` package, which the SDK repository no longer has.
           packages: platform-tools
       - name: Install Android SDK
+        if: steps.preinstalled.outputs.sdk != 'true'
         run: sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;29.0.14206865'
       - name: Pin the reviewed NDK for native builds
         run: |
@@ -70,13 +191,84 @@ jobs:
           printf 'ANDROID_NDK_HOME=%s\n' "$NDK_ROOT" >> "$GITHUB_ENV"
           printf 'ANDROID_NDK_ROOT=%s\n' "$NDK_ROOT" >> "$GITHUB_ENV"
       - name: Install Rust Android targets
+        if: steps.preinstalled.outputs.rust != 'true'
         run: rustup target add --toolchain 1.98.0 aarch64-linux-android x86_64-linux-android
+      - name: Restore lightweight Gradle dependency JAR cache
+        id: gradle-deps
+        if: steps.preinstalled.outputs.remote_gradle_cache == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          # Keep the exact 3-path layout while bumping to v3 (#51345, #51961, #52827): on main, build-apk and
+          # test-platform-spacepro pre-resolve every external resolvable configuration across all Android modules
+          # (compile, runtime, debug/release unitTest and androidTest, KSP, compiler plugins, Android Lint runtime
+          # tool/checks, and AAPT2) before saving so cross-runner Configuration Cache reuse never hits missing
+          # modules-2/files-2.1 artifacts. Space Pro lanes keep their own spacepro-v3 key for PICO Spatial BOM (#51464).
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+            ~/.gradle/caches/9.8.2/generated-gradle-jars
+          key: ${{ runner.os }}-gradle-deps-${{ (matrix.lane == 'test-platform-spacepro' || matrix.lane == 'lint-spacepro') && 'spacepro-v3' || 'v3' }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties', 'scripts/ci/android-prefetch-deps.init.gradle') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-deps-${{ (matrix.lane == 'test-platform-spacepro' || matrix.lane == 'lint-spacepro') && 'spacepro-v3' || 'v3' }}-
+            ${{ runner.os }}-gradle-deps-v3-
+            ${{ runner.os }}-gradle-deps-v2-
+            ${{ runner.os }}-gradle-deps-v1-
+      - name: Restore compiled Gradle Kotlin DSL script cache
+        id: gradle-kotlin-dsl
+        if: steps.preinstalled.outputs.remote_gradle_cache == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          # Cache compiled Kotlin DSL scripts/accessors (~18 MB per build, zero workspace-path references) in its
+          # own small cache entry so adding it never invalidates the gradle-deps version hash (#51961).
+          path: ~/.gradle/caches/9.8.2/kotlin-dsl
+          key: ${{ runner.os }}-gradle-kotlin-dsl-v1-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-kotlin-dsl-v1-
+      - name: Restore Gradle configuration-time base cache
+        id: gradle-cc-base
+        if: steps.preinstalled.outputs.remote_gradle_cache == 'true' && matrix.lane != 'build-guards' && matrix.lane != 'build-apk'
+        uses: actions/cache/restore@v4
+        with:
+          # Shared config-time inputs fingerprinted by Gradle 9.8.2 Configuration Cache: version-catalog accessors,
+          # build-logic convention outputs, instrumented plugin/classpath-snapshot transforms, and compiled init/applied
+          # Groovy script classes under jars-9 (including setup-gradle@v4's build-result-capture plugin `dsl` dir;
+          # ~94 MB zstd total with jars-9 adding ~56 KB, written once per build-script/build-logic hash on main by
+          # lint-spacepro; #52694, #52752, #52827, #52936). Kept separate from gradle-deps v3 and gradle-kotlin-dsl v1.
+          # Prefix fallback (`restore-keys`) warms dependencies-accessors, transforms, jars-9, and convention/build when a
+          # PR edits `*.gradle.kts`, while `actions/cache/restore@v4` still sets `outputs.cache-hit` to `'false'` on a
+          # fallback hit so per-lane `gradle-cc-v3` restoration stays strictly gated on exact primary hits and `main`
+          # still saves the new primary key.
+          path: |
+            ~/.gradle/caches/9.8.2/dependencies-accessors
+            ~/.gradle/caches/9.8.2/transforms
+            ~/.gradle/caches/jars-9
+            android/build-logic/convention/build
+          key: ${{ runner.os }}-gradle-cc-base-v3-${{ hashFiles('android/**/*.gradle.kts', 'android/build-logic/convention/src/**', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-cc-base-v3-
+      - name: Restore per-lane Gradle Configuration Cache
+        id: gradle-cc
+        if: steps.preinstalled.outputs.remote_gradle_cache == 'true' && steps.gradle-deps.outputs.cache-hit == 'true' && steps.gradle-cc-base.outputs.cache-hit == 'true' && matrix.lane != 'build-guards' && matrix.lane != 'build-apk'
+        uses: actions/cache/restore@v4
+        with:
+          # Exact-match per-lane serialized task graph (~0.7 MB zstd); only restored when BOTH gradle-deps-v3 and
+          # gradle-cc-base-v3 matched their exact primary keys so a fallback/incomplete modules-2 archive can never be
+          # paired with a deserialized Configuration Cache task graph (#52694, #52752, #52827).
+          path: android/.gradle/configuration-cache
+          key: ${{ runner.os }}-gradle-cc-v3-${{ matrix.lane }}-${{ hashFiles('android/**/*.gradle.kts', 'android/build-logic/convention/src/**', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle.properties', '.github/workflows/android-test.yml', 'scripts/ci/android.sh', 'scripts/ci/android-shards.py', 'scripts/ci/android-prefetch-deps.init.gradle') }}
       - uses: gradle/actions/setup-gradle@v4
         with:
-          # Only a manual main run may populate caches; PRs and other refs only restore.
-          cache-read-only: ${{ github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' }}
+          # When cluster-internal remote HTTP Build Cache is active, disable setup-gradle's slow full-home
+          # cache packing/cleanup and rely on the remote build cache + lightweight modules-2 JAR cache.
+          cache-disabled: ${{ steps.preinstalled.outputs.remote_gradle_cache == 'true' }}
+          # Only a main run may populate fallback setup-gradle caches; PRs and other refs only restore.
+          cache-read-only: ${{ (github.event_name != 'workflow_dispatch' && github.event_name != 'push') || github.ref != 'refs/heads/main' }}
+          # Validate committed gradle-wrapper.jar checksums once in build-guards instead of issuing 23x80 concurrent
+          # external checksum fetches against services.gradle.org on every Android CI run.
+          validate-wrappers: ${{ matrix.lane == 'build-guards' }}
       - name: Restore public Robolectric runtime dependencies
         id: robolectric
+        if: steps.preinstalled.outputs.robolectric != 'true'
         uses: actions/cache/restore@v4
         with:
           # Never cache Maven settings, credentials or unrelated/private artifacts.
@@ -84,16 +276,205 @@ jobs:
             ~/.m2/repository/org/robolectric/android-all
             ~/.m2/repository/org/robolectric/android-all-instrumented
             ~/.m2/repository/org/robolectric/nativeruntime-dist-compat
-          key: ${{ runner.os }}-robolectric-v1-${{ matrix.lane }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          key: ${{ runner.os }}-robolectric-v2-${{ matrix.lane }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties') }}
           # Another lane's entry, or one saved under an old lane name, holds the same public jars: better than a download.
           restore-keys: |
-            ${{ runner.os }}-robolectric-v1-${{ matrix.lane }}-
-            ${{ runner.os }}-robolectric-v1-
+            ${{ runner.os }}-robolectric-v2-${{ matrix.lane }}-
+            ${{ runner.os }}-robolectric-v2-
+      - name: Prefetch pinned Robolectric API 37 jar from Google Maven Central mirror when missing
+        if: steps.preinstalled.outputs.robolectric != 'true'
+        run: |
+          set -euo pipefail
+          ver='17-robolectric-15733970-i7'
+          dir="$HOME/.m2/repository/org/robolectric/android-all-instrumented/$ver"
+          jar="$dir/android-all-instrumented-$ver.jar"
+          if [[ -s "$jar" ]]; then
+            exit 0
+          fi
+          mkdir -p "$dir"
+          base="https://maven-central.storage-download.googleapis.com/maven2/org/robolectric/android-all-instrumented/$ver"
+          for ext in pom pom.sha512 jar jar.sha512; do
+            curl -fsSL --retry 3 --connect-timeout 20 --max-time 180 \
+              -o "$dir/android-all-instrumented-$ver.$ext" \
+              "$base/android-all-instrumented-$ver.$ext"
+          done
+          expected=$(tr -d ' \r\n' < "$dir/android-all-instrumented-$ver.jar.sha512")
+          actual=$(sha512sum "$jar" | awk '{print $1}')
+          [[ "$actual" == "$expected" ]]
+      - name: Restore Terminal VT artifact cache
+        id: terminal-vt-cache
+        if: steps.preinstalled.outputs.needs_terminal_vt == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          # Only content-addressed Ghostty static archives produced by build_support.py; inputs are verified by SHA-256.
+          path: ~/.cache/persona/terminal-vt/artifacts
+          key: ${{ runner.os }}-${{ runner.arch }}-terminal-vt-artifacts-v1-${{ matrix.lane == 'build-apk' && 'android' || 'host' }}-${{ hashFiles('native/terminal-vt/upstream.json', 'native/terminal-vt/patches/*.patch', 'native/terminal-vt/scripts/build_support.py') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-terminal-vt-artifacts-v1-${{ matrix.lane == 'build-apk' && 'android' || 'host' }}-
+      - id: go
+        if: steps.preinstalled.outputs.needs_hub_go == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache: false
+      - name: Restore Go module cache for hub edition checks
+        id: hub-go-mod-cache
+        if: steps.preinstalled.outputs.needs_hub_go == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/go/pkg/mod
+          key: server-go-mod-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}
+          restore-keys: |
+            server-go-mod-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-
+      - name: Restore Go build cache for hub edition checks
+        id: hub-go-build-cache
+        if: steps.preinstalled.outputs.needs_hub_go == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/go-build
+          key: android-hub-go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ matrix.lane }}-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            android-hub-go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ matrix.lane }}-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-
+            android-hub-go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ matrix.lane }}-
+            server-go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-build-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-
+            server-go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-build-
+      - name: Prepare Go build cache for trimming
+        if: steps.preinstalled.outputs.needs_hub_go == 'true' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.hub-go-build-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 5
+        run: scripts/ci/trim-go-cache.sh --prepare
       - name: Android checks
         id: checks
         run: scripts/ci/android.sh --lane '${{ matrix.lane }}' --profile
+      - name: Save Terminal VT artifact cache
+        if: success() && steps.preinstalled.outputs.needs_terminal_vt == 'true' && (matrix.lane == 'build-apk' || matrix.lane == 'test-core-other') && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.terminal-vt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/persona/terminal-vt/artifacts
+          key: ${{ steps.terminal-vt-cache.outputs.cache-primary-key }}
+      - name: Save Go module cache for hub edition checks
+        if: success() && steps.preinstalled.outputs.needs_hub_go == 'true' && matrix.lane == 'hub-edition-full' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.hub-go-mod-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/go/pkg/mod
+          key: ${{ steps.hub-go-mod-cache.outputs.cache-primary-key }}
+      - name: Drop unused Go build cache entries
+        if: success() && steps.preinstalled.outputs.needs_hub_go == 'true' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.hub-go-build-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 5
+        run: scripts/ci/trim-go-cache.sh
+      - name: Save Go build cache for hub edition checks
+        if: success() && steps.preinstalled.outputs.needs_hub_go == 'true' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.hub-go-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/go-build
+          key: ${{ steps.hub-go-build-cache.outputs.cache-primary-key }}
+      - name: Prefetch complete external Gradle dependencies before saving cache
+        if: success() && steps.preinstalled.outputs.remote_gradle_cache == 'true' && (matrix.lane == 'build-apk' || matrix.lane == 'test-platform-spacepro') && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.gradle-deps.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          # Resolve every external resolvable configuration across all Android modules (compile, runtime,
+          # debug/release unitTest & androidTest, KSP, Kotlin compiler plugins, Android Lint runtime tool & checks,
+          # and detached AGP/KSP/guard tool artifacts) so gradle-deps-v3 holds 100% of files referenced by
+          # cross-runner Configuration Cache entries (#52827).
+          REPO_ROOT="$PWD"
+          bash android/gradlew -p android \
+            --no-daemon --no-watch-fs --no-configuration-cache --console=plain \
+            --max-workers="$ANDROID_CI_MAX_WORKERS" \
+            "-Dorg.gradle.jvmargs=$ANDROID_CI_GRADLE_JVMARGS" \
+            -I "$REPO_ROOT/scripts/ci/android-prefetch-deps.init.gradle" \
+            -PpersonaApplicationId=com.example.persona \
+            -PpersonaGoogleOAuthScheme=persona.oauth.unset \
+            "-PpersonaRepoRoot=$REPO_ROOT" \
+            -PpersonaBuildCommit=unknown \
+            -Ppersona.releaseUnitTests=true \
+            personaPrefetchExternalDeps
+      - name: Clean Gradle dependency cache locks before saving
+        if: success() && steps.preinstalled.outputs.remote_gradle_cache == 'true' && (matrix.lane == 'build-apk' || matrix.lane == 'test-platform-spacepro') && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.gradle-deps.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          find "$HOME/.gradle/caches/modules-2" "$HOME/.gradle/caches/9.8.2/generated-gradle-jars" \
+            -maxdepth 3 \( -name '*.lock' -o -name 'gc.properties' \) -delete 2>/dev/null || true
+      - name: Save lightweight Gradle dependency JAR cache
+        if: success() && steps.preinstalled.outputs.remote_gradle_cache == 'true' && (matrix.lane == 'build-apk' || matrix.lane == 'test-platform-spacepro') && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.gradle-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+            ~/.gradle/caches/9.8.2/generated-gradle-jars
+          key: ${{ steps.gradle-deps.outputs.cache-primary-key }}
+      - name: Clean Gradle Kotlin DSL cache locks before saving
+        if: success() && steps.preinstalled.outputs.remote_gradle_cache == 'true' && matrix.lane == 'build-apk' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.gradle-kotlin-dsl.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          find "$HOME/.gradle/caches/9.8.2/kotlin-dsl" \
+            -maxdepth 5 \( -name '*.lock' -o -name 'gc.properties' \) -delete 2>/dev/null || true
+      - name: Save compiled Gradle Kotlin DSL script cache
+        if: success() && steps.preinstalled.outputs.remote_gradle_cache == 'true' && matrix.lane == 'build-apk' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.gradle-kotlin-dsl.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.gradle/caches/9.8.2/kotlin-dsl
+          key: ${{ steps.gradle-kotlin-dsl.outputs.cache-primary-key }}
+      - name: Prune execution-only Gradle transforms before saving configuration-time base cache
+        if: success() && steps.preinstalled.outputs.remote_gradle_cache == 'true' && matrix.lane == 'lint-spacepro' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.gradle-cc-base.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          # Keep only configuration-time transforms referenced by Gradle 9.8.2 Configuration Cache (instrumented plugin
+          # JARs, instrumentation analysis/merge metadata, markers, classpath snapshots, jdkImage output, and empty
+          # transform markers); drop execution-time AAR extractions to keep the shared base archive ~90 MB zstd (#52694).
+          python3 - <<'PY'
+          import os, shutil
+          from pathlib import Path
+
+          tr_root = Path.home() / ".gradle/caches/9.8.2/transforms"
+          if tr_root.is_dir():
+              for entry in list(tr_root.iterdir()):
+                  if not entry.is_dir():
+                      if entry.name.endswith(".lock") or entry.name == "gc.properties":
+                          entry.unlink(missing_ok=True)
+                      continue
+                  td = entry / "transformed"
+                  if not td.is_dir():
+                      shutil.rmtree(entry, ignore_errors=True)
+                      continue
+                  items = [p.name for p in td.iterdir()]
+                  keep = (
+                      not items
+                      or "instrumented" in items
+                      or "analysis" in items
+                      or "merge" in items
+                      or "output" in items
+                      or ".gradle-instrumented-classpath.marker" in items
+                      or any(name.endswith("-snapshot.bin") for name in items)
+                  )
+                  if not keep:
+                      shutil.rmtree(entry, ignore_errors=True)
+          PY
+          find "$HOME/.gradle/caches/9.8.2/dependencies-accessors" "$HOME/.gradle/caches/9.8.2/transforms" "$HOME/.gradle/caches/jars-9" \
+            -maxdepth 3 \( -name '*.lock' -o -name 'gc.properties' \) -delete 2>/dev/null || true
+      - name: Save Gradle configuration-time base cache
+        if: success() && steps.preinstalled.outputs.remote_gradle_cache == 'true' && matrix.lane == 'lint-spacepro' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.gradle-cc-base.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.gradle/caches/9.8.2/dependencies-accessors
+            ~/.gradle/caches/9.8.2/transforms
+            ~/.gradle/caches/jars-9
+            android/build-logic/convention/build
+          key: ${{ steps.gradle-cc-base.outputs.cache-primary-key }}
+      - name: Clean per-lane Gradle Configuration Cache locks before saving
+        if: success() && steps.preinstalled.outputs.remote_gradle_cache == 'true' && matrix.lane != 'build-guards' && matrix.lane != 'build-apk' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.gradle-cc.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          find android/.gradle/configuration-cache \
+            -maxdepth 3 \( -name '*.lock' -o -name 'gc.properties' \) -delete 2>/dev/null || true
+      - name: Save per-lane Gradle Configuration Cache
+        if: success() && steps.preinstalled.outputs.remote_gradle_cache == 'true' && matrix.lane != 'build-guards' && matrix.lane != 'build-apk' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.gradle-cc.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: android/.gradle/configuration-cache
+          key: ${{ runner.os }}-gradle-cc-v3-${{ matrix.lane }}-${{ hashFiles('android/**/*.gradle.kts', 'android/build-logic/convention/src/**', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle.properties', '.github/workflows/android-test.yml', 'scripts/ci/android.sh', 'scripts/ci/android-shards.py', 'scripts/ci/android-prefetch-deps.init.gradle') }}
       - name: Save public Robolectric runtime dependencies
-        if: success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && steps.robolectric.outputs.cache-hit != 'true'
+        if: success() && steps.preinstalled.outputs.robolectric != 'true' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.robolectric.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -108,11 +489,15 @@ jobs:
         with:
           name: android-source-evidence-${{ inputs.commit || github.sha }}-${{ matrix.lane }}
           retention-days: 2
+          compression-level: 1
           if-no-files-found: error
           path: |
             android/build/reports/profile/
+            android/build-logic/build/reports/profile/
+            android/build/reports/core-only-hub/
             android/**/build/reports/lint-results*
             android/**/build/reports/tests/
+            !android/app/build/reports/tests/conversation-layout-shots/
             android/**/build/test-results/
       - name: Bind the test result to the exact merge result
         if: always()
@@ -144,7 +529,7 @@ jobs:
     name: Android exact-source result
     needs: android
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-fast
     timeout-minutes: 10
     outputs:
       commit: ${{ steps.source.outputs.commit }}
@@ -156,22 +541,49 @@ jobs:
           set -euo pipefail
           printf '%s\n' "$REQUESTED_COMMIT" | grep -E '^[0-9a-f]{40}$' > /dev/null
           printf 'commit=%s\n' "$REQUESTED_COMMIT" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.commit || github.sha }}
-          persist-credentials: false
-      - name: Download run-bound lane receipts
+      # android_result.py only reads downloaded receipt JSONs and writes result.json (std-lib only).
+      # Use a minimal filter-free alternates-aware sparse checkout with --depth=2 when local alternates exist
+      # (so Git negotiates delta packs against the runner's main mirror in ~1-2s instead of downloading a full
+      # depth-1 pack), falling back to --depth=1 --filter=blob:none when alternates are absent (#52530).
+      - id: checkout
+        name: Sparse shallow checkout for exact-source verification
         env:
-          GH_TOKEN: ${{ github.token }}
-          COMMIT: ${{ steps.source.outputs.commit }}
+          CI_SERVER_URL: ${{ github.server_url }}
+          CI_REPOSITORY: ${{ github.repository }}
+          CI_SHA: ${{ inputs.commit || github.sha }}
+          CI_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/android-source-receipts"
-          pattern="android-source-receipt-$COMMIT-*-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          if ! gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern "$pattern" \
-            --dir "$RUNNER_TEMP/android-source-receipts"; then
-            printf 'One or more receipts are unavailable for %s\n' "$pattern" >&2
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          git init -q .
+          git config --local gc.auto 0
+          git remote add origin "$CI_SERVER_URL/$CI_REPOSITORY"
+          mkdir -p .git/info
+          printf '%s\n' '/scripts/ci/android_result.py' > .git/info/sparse-checkout
+          git config --local core.sparseCheckout true
+          fetch_args=(-c protocol.version=2)
+          if [ -n "${CI_TOKEN:-}" ]; then
+            auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$CI_TOKEN" | base64 | tr -d '\n')"
+            # Ephemeral per-command auth only: never write credentials into .git/config.
+            fetch_args+=(-c "http.${CI_SERVER_URL}/.extraheader=${auth_header}")
           fi
+          fetch_opts=(--depth=2)
+          if [ ! -s .git/objects/info/alternates ]; then
+            fetch_opts=(--depth=1 --filter=blob:none)
+          fi
+          git "${fetch_args[@]}" fetch --no-tags --prune --no-recurse-submodules \
+            "${fetch_opts[@]}" origin "$CI_SHA"
+          git checkout --force --quiet FETCH_HEAD
+          if [ "$(git rev-parse --verify HEAD)" != "$CI_SHA" ]; then
+            echo "Checkout HEAD mismatch: expected $CI_SHA" >&2
+            exit 1
+          fi
+      - name: Download run-bound lane receipts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: android-source-receipt-${{ steps.source.outputs.commit }}-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/android-source-receipts
+          merge-multiple: false
       - name: Verify every lane and publish one exact-source result
         if: always()
         run: |

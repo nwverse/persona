@@ -47,7 +47,7 @@ type Book struct {
 	loaded atomic.Bool // what the store keeps was read: until then nothing is taken or written
 	saving sync.Mutex  // snapshots and writes in the same order
 
-	mu         itemLock
+	mu         sync.Mutex
 	items      map[string]*record.InboxItem
 	mark       map[string]uint64  // bumped on each change of an id: a rollback's identity check
 	filing     map[string]*Filing // pending filing ownership, independent of an unrelated change
@@ -75,30 +75,6 @@ type Book struct {
 
 	countMu  sync.Mutex
 	counting counting
-}
-
-// itemLock is the items' lock. It knows when it is held, so that Held hands out the items only then.
-type itemLock struct {
-	sync.Mutex
-	held bool
-}
-
-func (l *itemLock) Lock() {
-	l.Mutex.Lock()
-	l.held = true
-}
-
-func (l *itemLock) TryLock() bool {
-	if !l.Mutex.TryLock() {
-		return false
-	}
-	l.held = true
-	return true
-}
-
-func (l *itemLock) Unlock() {
-	l.held = false
-	l.Mutex.Unlock()
 }
 
 // New is an empty book. Nothing is read until ready.
@@ -226,8 +202,8 @@ func (b *Book) holdsState(it *record.InboxItem, gen uint64, applied []byte) bool
 	return b.sameMark(it, gen) && bytes.Equal(record.StateOf(it), applied)
 }
 
-// Mutate applies mutate to item id under b.mu and settles an Write for conditional rollback on store failure.
-func (b *Book) Mutate(id string, mutate func(*record.InboxItem) error) (*Write, error) {
+// mutate applies mutate to item id under b.mu and settles an Write for conditional rollback on store failure.
+func (b *Book) mutate(id string, mutate func(*record.InboxItem) error) (*Write, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	it, ok := b.items[id]
@@ -236,7 +212,7 @@ func (b *Book) Mutate(id string, mutate func(*record.InboxItem) error) (*Write, 
 	}
 	w := BeginWrite(it)
 	if err := mutate(it); err != nil {
-		b.Restore(w)
+		b.restore(w)
 		return nil, err
 	}
 	b.Settle(w)
@@ -355,7 +331,7 @@ func (b *Book) SnapshotItemListed(id string) (record.InboxItem, bool) {
 
 // Judge asks judge about the live item (nil: none is held under id) under the lock: a flow's read-only verdict, with
 // the item as listed.
-func (b *Book) Judge(id string, judge func(*record.InboxItem) error) (record.InboxItem, error) {
+func (b *Book) judge(id string, judge func(*record.InboxItem) error) (record.InboxItem, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	it := b.items[id]

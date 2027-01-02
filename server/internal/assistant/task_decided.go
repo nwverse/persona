@@ -12,7 +12,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -67,11 +69,11 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return "", err
 	}
-	t, ok := s.todoNow(a.TodoID)
+	t, ok := s.book().Now(a.TodoID)
 	if !ok {
 		return "", fmt.Errorf("no task %q", a.TodoID)
 	}
-	supervisor := cmp.Or(supervisorOf(t), t.Origin)
+	supervisor := cmp.Or(todobook.SupervisorOf(t), t.Origin)
 	// The main conversation (where the owner talks), or the task's supervisor, as for task_scope.
 	if supervisor != self && !s.isMain(ctx, self) && !s.backgroundSupervises(ctx, self, t) {
 		return "", fmt.Errorf("task %s is supervised by another conversation: record the owner's answer from the main conversation or its supervisor", t.ID)
@@ -82,11 +84,11 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 		if err != nil {
 			return "", err
 		}
-		if quote == nil || quoteExcerpt(quote.Text, oneLine(a.Said)) == "" {
+		if quote == nil || relayfold.QuoteExcerpt(quote.Text, oneLine(a.Said)) == "" {
 			return "", errors.New("said must quote the owner's verified message")
 		}
 		s.keepQuote(ctx, self, *quote)
-		proof.SourceMessage = ownerChatDecisionPrefix + quote.reference()
+		proof.SourceMessage = ownerChatDecisionPrefix + quote.Reference()
 	}
 	ctx = context.WithValue(ctx, ownerChatDecisionContextKey{}, proof)
 	// The decision it answers: a recurring check's goes to the supervisor, not the Agent (checkDecided), and the reply
@@ -96,7 +98,7 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 	if ok && asked.OutsideID != "" {
 		return "", fmt.Errorf("task %s is an outside decision: only its owner's Needs-you answer may settle it, not task_decided", t.ID)
 	}
-	if t.DoneAt == nil && t.Supervision.state(t) == reviewUserCheck || ok && t.DoneAt != nil && !asked.IsDecision() && asked.AcceptedAt.IsZero() {
+	if t.DoneAt == nil && t.Supervision.StateOf(t) == todobook.ReviewUserCheck || ok && t.DoneAt != nil && !asked.IsDecision() && asked.AcceptedAt.IsZero() {
 		return s.toolTaskDecidedUserCheck(ctx, machine, self, t.ID, a.Option, a.Said)
 	}
 	if ok && asked.IsDecision() && asked.AcceptedAt.IsZero() {
@@ -105,7 +107,7 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 		}
 	}
 	if ok && asked.Check == "" && decisionformat.EndsTask(a.Option) && decisionformat.EndsTask(a.Said) &&
-		slices.ContainsFunc(asked.Options, func(option DecisionOption) bool { return option.Label == a.Option }) {
+		slices.ContainsFunc(asked.Options, func(option todobook.DecisionOption) bool { return option.Label == a.Option }) {
 		return s.cancelFromChatDecision(ctx, t, asked, machine, self, a.Option, a.Said)
 	}
 	var result acceptResult
@@ -155,15 +157,15 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 // verbally passed (passWords); other options are refused so the supervisor routes them to rework or agent_send.
 func (s *Service) toolTaskDecidedUserCheck(ctx context.Context, machine, self, id, option, said string) (string, error) {
 	if !passWords.MatchString(option) {
-		return "", fmt.Errorf("task %s is awaiting the owner's verification (user_check), not a multi-option decision: pass option \"Pass\" with the owner's approval words in said to pass and close it, or use task_review(verdict=%q) if they requested changes", id, reviewRework)
+		return "", fmt.Errorf("task %s is awaiting the owner's verification (user_check), not a multi-option decision: pass option \"Pass\" with the owner's approval words in said to pass and close it, or use task_review(verdict=%q) if they requested changes", id, todobook.ReviewRework)
 	}
-	policy := s.settings(ctx).OrchestrationPolicy
+	policy := s.settings(ctx).Permissions.SavedPolicy()
 	turn := s.accept.BeginTurn(id)
 	defer turn.End()
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	asked, askOK := s.accept.Ask(id)
 	closed := ok && t.DoneAt != nil // its review or the auto-judge closed it; the round may still wait (acceptAskEndedForPolicy)
-	if !ok || !closed && t.Supervision.state(t) != reviewUserCheck ||
+	if !ok || !closed && t.Supervision.StateOf(t) != todobook.ReviewUserCheck ||
 		!askOK || asked.IsDecision() || asked.Conclusion && !closed || asked.AskedAt.IsZero() || !asked.AcceptedAt.IsZero() ||
 		asked.Ended(taskFacts(t), policy) || asked.Stale(taskFacts(t)) {
 		return "", fmt.Errorf("task %s has no personal verification waiting for the owner (answered, re-asked or closed meanwhile): nothing recorded", id)
@@ -222,10 +224,10 @@ func (s *Service) decisionToldLocked(ctx context.Context, id, label, machine, se
 	if err := manualDecisionError(a, label); err != nil {
 		return acceptResult{}, err
 	}
-	if label != "" && !slices.ContainsFunc(a.Options, func(o DecisionOption) bool { return o.Label == label }) {
+	if label != "" && !slices.ContainsFunc(a.Options, func(o todobook.DecisionOption) bool { return o.Label == label }) {
 		return acceptResult{}, errDecisionOption
 	}
-	t, _ := s.todoNow(id)
+	t, _ := s.book().Now(id)
 	completeDismissal, err := s.dismissals.Answering(ctx, t.ID, currentDecisionReview(t))
 	if err != nil {
 		return acceptResult{}, err
@@ -260,7 +262,7 @@ func (s *Service) answerDecisionWords(ctx context.Context, id, asked, said strin
 	turn := s.accept.BeginTurn(id)
 	defer turn.End()
 	st := s.todoDB()
-	if t, ok := s.todoNow(id); st != nil && ok {
+	if t, ok := s.book().Now(id); st != nil && ok {
 		_, result, err := s.answerDecisionTextLocked(ctx, st, t, asked, said, true)
 		return result, err
 	}

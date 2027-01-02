@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -23,13 +24,13 @@ func TestQuietRelayFoldListsEveryRelay(t *testing.T) {
 	const machine, session = "server", "conv1"
 	at := time.Now().Add(-time.Hour)
 	titles := []string{"Release lead", "Infra duty", "Test line", "Legacy cleanup", "Search ranking"}
-	var queued []relayMsg
+	var queued []relay.Message
 	for i, title := range titles {
-		queued = append(queued, relayMsg{From: fmt.Sprintf("conv-%d", i), FromTitle: title, Tool: "conversation_send",
+		queued = append(queued, relay.Message{From: fmt.Sprintf("conv-%d", i), FromTitle: title, Tool: "conversation_send",
 			Text: fmt.Sprintf("Ask %d: update the goal page.\n", i) + strings.Repeat("背景细节。", 60) + fmt.Sprintf("\nEnd of relay %d", i),
 			At:   at.Add(time.Duration(i) * time.Minute)})
 	}
-	carry := buildRelayLaterSend(queued, s.location(ctx), answerLanguage(s.hello(ctx).Locale))
+	carry := relay.NewCarry(queued, s.location(ctx), answerLanguage(s.hello(ctx).Locale))
 	if len(carry.Text) <= eventFYIBytes {
 		t.Fatalf("fixture is %d bytes, not over the FYI budget", len(carry.Text))
 	}
@@ -67,8 +68,8 @@ func TestQuietRelayFoldListsEveryRelay(t *testing.T) {
 
 	// A relay held back by the sender's wake cap goes in whole, ahead of the folded rest; over the relay budget, or
 	// quiet with a wake_by deadline, it folds like the others (#34760).
-	fold := func(once string, first relayMsg) string {
-		out, err := s.budgetQuietRelays(ctx, machine, session, once, buildRelayLaterSend(append([]relayMsg{first}, queued[1:]...),
+	fold := func(once string, first relay.Message) string {
+		out, err := s.budgetQuietRelays(ctx, machine, session, once, relay.NewCarry(append([]relay.Message{first}, queued[1:]...),
 			s.location(ctx), answerLanguage(s.hello(ctx).Locale)))
 		if err != nil {
 			t.Fatal(err)
@@ -84,13 +85,13 @@ func TestQuietRelayFoldListsEveryRelay(t *testing.T) {
 	deadline := held
 	deadline.WakeAt = time.Now().Add(time.Hour)
 	held.Text += strings.Repeat("x", eventRelayBytes)
-	for i, m := range []relayMsg{held, deadline} {
+	for i, m := range []relay.Message{held, deadline} {
 		if out := fold(fmt.Sprintf("once-fold-%d", i), m); strings.Contains(out, "End of relay") {
 			t.Fatalf("an oversized held relay or a wake_by relay should fold:\n%s", out)
 		}
 	}
 
-	small := buildRelayLaterSend(queued[:1], s.location(ctx), answerLanguage(s.hello(ctx).Locale))
+	small := relay.NewCarry(queued[:1], s.location(ctx), answerLanguage(s.hello(ctx).Locale))
 	small.Text = strings.Replace(small.Text, strings.Repeat("背景细节。", 60), "short", 1)
 	if inline, err := s.budgetQuietRelays(ctx, machine, session, "once-2", small); err != nil || inline != small.Text {
 		t.Fatalf("relays within the budget changed: %v\n%s", err, inline)

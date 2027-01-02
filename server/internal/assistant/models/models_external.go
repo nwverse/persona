@@ -256,8 +256,8 @@ func (s *Component) SyncExternalDirectory(ctx context.Context, d assistantwire.D
 	var missing error
 	if live, cached := devicelist.LiveContext(ctx); cached {
 		ctx = live
-		if !s.host.InRequestDeviceMemo(ctx) {
-			ctx = s.host.WithRequestDeviceMemo(ctx)
+		if !devicelist.HasInventoryMemo(ctx) {
+			ctx = WithRequestDeviceMemo(ctx)
 		}
 		if fresh, ok := s.host.Device(ctx, d.ID); ok {
 			d = fresh
@@ -363,7 +363,7 @@ func ExternalModel(e *proto.ExternalLauncher, model string) (string, error) {
 }
 
 func (c *Component) ResolveExternalPick(ctx context.Context, sid string, pick ModelPick) (ModelPick, error) {
-	if !c.host.ExternalScope(ctx, pick.MachineID, sid) && !c.host.ExternalStartScope(ctx, pick.MachineID, sid, pick) {
+	if allowed, starting := c.host.ExternalScope(ctx, pick.MachineID, sid, pick); !allowed && !starting {
 		return pick, i18n.Err("external-adapter.scope_required")
 	}
 	e, err := c.ExternalTarget(ctx, pick.MachineID, pick.Launcher)
@@ -387,7 +387,10 @@ type ExternalPickScope struct {
 // Neither a request's external/source/is_main nor a carried prewarm pick is authority.
 func (c *Component) ExternalPickContext(ctx context.Context, machine, sid string, pick ModelPick) (context.Context, error) {
 	kept, ok := c.ModelPickOf(ctx, machine, sid)
-	if !ok || kept != pick || !c.host.ExternalScope(ctx, machine, sid) && !c.host.ExternalStartScope(ctx, machine, sid, pick) {
+	if !ok || kept != pick {
+		return ctx, i18n.Err("external-adapter.scope_required")
+	}
+	if allowed, starting := c.host.ExternalScope(ctx, machine, sid, pick); !allowed && !starting {
 		return ctx, i18n.Err("external-adapter.scope_required")
 	}
 	if pick.Model == "" {
@@ -412,9 +415,12 @@ func (c *Component) ExternalPickContext(ctx context.Context, machine, sid string
 // restart a live process. The node pins the actual recipe until that process ends.
 func (c *Component) applyExternalScope(ctx context.Context, id string, params map[string]any, b assistantwire.ModelBinding) error {
 	scope, ok := ctx.Value(ExternalPickKey{}).(ExternalPickScope)
-	starting := ok && c.host.ExternalStartScope(ctx, scope.Pick.MachineID, scope.Execution.SessionID, scope.Pick)
+	var allowed, starting bool
+	if ok {
+		allowed, starting = c.host.ExternalScope(ctx, scope.Pick.MachineID, scope.Execution.SessionID, scope.Pick)
+	}
 	if !ok || (id != "assistant" && id != PurposeMain) || LauncherProvider(scope.Pick.Launcher) != b.Provider || scope.Pick.Model != b.Model ||
-		!c.host.ExternalScope(ctx, scope.Pick.MachineID, scope.Execution.SessionID) && !starting {
+		!allowed && !starting {
 		return i18n.Err("external-adapter.scope_required")
 	}
 	kept, persisted := c.ModelPickOf(ctx, scope.Pick.MachineID, scope.Execution.SessionID)
@@ -486,13 +492,13 @@ func (s *Component) LaunchersChanged(machine string) {
 		c.ZshrcRefreshAgain = true
 	}
 	c.ZshrcMu.Unlock()
-	if s.host.Standalone() {
+	if s.standalone() {
 		return
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), LauncherSyncTimeout+5*time.Second)
 		defer cancel()
-		ctx = s.host.WithRequestDeviceMemo(ctx)
+		ctx = WithRequestDeviceMemo(ctx)
 		if d, ok := s.host.Device(ctx, machine); ok && d.ExternalInventory {
 			_ = s.SyncExternalDirectory(ctx, d, true)
 		}

@@ -19,9 +19,11 @@ import { projectMeetingAutoJoin } from "../settings/integrations/meeting-auto-jo
 import { tasksDetailToolbarPlacementBinding } from "../tasks/tasks-detail-toolbar-placements";
 import { tasksDirectionOkrPlacementBinding } from "../tasks/tasks-direction-okr-placements";
 import { agentsLaunchBarPlacementBinding } from "../agents/agents-launch-bar-placements";
+import { linkRoutingPlacementBinding } from "../link/link-routing-placements";
 import { WORKBENCH_REGIONS, isAdvancedItem, isAdvancedRegion } from "./interface-layout-catalog";
 import {
   applyOptimisticPlacementEdits,
+  buildReorderOps,
   buildResetRegionOps,
   buildEntryVariantOps,
   buildAdoptAndReorderOps,
@@ -95,6 +97,28 @@ describe("limit writes", () => {
 });
 
 describe("workbench catalog order", () => {
+  it("moves only the selected live control when its new position has a successor", () => {
+    const region_id = uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION);
+    const pinned = uIPlacementID(NAV_CONVERSATION_PINNED_SECTION);
+    const waiting = uIPlacementID(NAV_CONVERSATION_WAITING_SECTION);
+    const recent = uIPlacementID(NAV_CONVERSATION_RECENT_SECTION);
+    const order = [pinned, waiting, recent];
+    expect(buildReorderOps(region_id, order, waiting, pinned, "before")).toEqual([
+      { op: "move_before", target: { region_id, id: waiting }, before_id: pinned },
+    ]);
+    expect(buildReorderOps(region_id, order, pinned, waiting, "after")).toEqual([
+      { op: "move_before", target: { region_id, id: pinned }, before_id: recent },
+    ]);
+
+    const { snapshot } = resolve(SIDEBAR_CONVERSATIONS_REGION, order);
+    const end = buildReorderOps(region_id, order, pinned, recent, "after");
+    const moved = applyOptimisticPlacementEdits(snapshot, uIPlacementScope("web:regular"), end);
+    expect(moved.layout.overrides[0]?.order).toEqual([waiting, recent, pinned]);
+    expect(buildReorderOps(region_id, order, waiting, recent, "before")).toEqual([]);
+    expect(buildReorderOps(region_id, order, waiting, waiting)).toEqual([]);
+    expect(buildReorderOps(region_id, order, recent, uIPlacementID(NAV_CONVERSATION_CREATE))).toEqual([]);
+  });
+
   it("anchors ordinary unadopted and protected entries through a local move", () => {
     for (const pair of [[NAV_THEME, NAV_FULLSCREEN], [NAV_FULLSCREEN, NAV_THEME]]) {
       const { ids, resolved } = resolve(SIDEBAR_HEADER_REGION, [NAV_SEARCH_CHATS, ...pair]);
@@ -125,10 +149,11 @@ describe("workbench catalog order", () => {
     ["core/usage.popover", "core/usage.pinned-bar", "core/usage.refresh", "core/usage.scale-toggle"],
     ["core/conversation.task-tray", "core/conversation.task-tray-bar", "core/conversation.task-tray-needs", "core/conversation.task-tray-review"],
     ["core/message.process-blocks", "core/message.background-activity", "core/message.thinking-block", "core/message.turn-changes"],
+    ["core/tasks.detail-toolbar", "core/tasks.agent-steps", "core/tasks.done-check", "core/tasks.refresh"],
   ])("only permutes the independently ordered controls of %s", (region, fixed, first, last) => {
     const { ids, resolved } = resolve(region, [last, fixed, first]);
     expect(ids).toEqual(resolved.region.items.map(({ id }) => id === first ? last : id === last ? first : id));
-    if (region === "core/message.process-blocks") {
+    if (region === "core/message.process-blocks" || region === "core/tasks.detail-toolbar") {
       expect(reorderableOrderOf(resolved).order).not.toContain(fixed);
     }
   });
@@ -514,6 +539,43 @@ describe("released action bindings in Interface layout", () => {
       siblingOrder.visibilityById,
     );
     expect(siblingOps.some((op) => op.op === "set_visibility")).toBe(false);
+  });
+
+  it("exposes core/link-routing in WORKBENCH_REGIONS aligned with linkRoutingPlacementBinding", () => {
+    const scope = uIPlacementScope("web:regular");
+    const region = WORKBENCH_REGIONS.find((r) => r.id === linkRoutingPlacementBinding.region);
+    expect(region).toBeDefined();
+    expect(region).toMatchObject({
+      domain: "chat",
+      scene: "chat",
+      containerKind: "ordered_pinned",
+      owner: "ui_placements",
+      clients: ["web"],
+      common: true,
+    });
+    expect(region?.limitConfig).toBeUndefined();
+    expect(supportsIcon(region!.icon)).toBe(true);
+    expect(supportsWorkbenchReorder(region!.id)).toBe(false);
+    expect(visibilityModesFor(region!, region!.items[0])).toEqual(["pinned", "hidden"]);
+    expect(visibilityModesFor(region!, region!.items[1])).toEqual(["pinned", "hidden"]);
+    expect(region!.items.map((item) => item.id)).toEqual(Object.keys(linkRoutingPlacementBinding.entries));
+    for (const item of region!.items) {
+      expect(item).toMatchObject({ unordered: true, neverInMenu: true, common: true });
+      expect(item.defaultVisibility).toBe(
+        linkRoutingPlacementBinding.entries[item.id as keyof typeof linkRoutingPlacementBinding.entries].defaultVisibility,
+      );
+      expect(supportsIcon(item.icon), item.id).toBe(true);
+    }
+
+    const resolved = resolveWorkbenchRegion(region!, undefined, scope, "regular");
+    expect(Object.fromEntries(resolved.items.map((entry) => [entry.item.id, entry.visibility]))).toEqual({
+      "core/link-routing.choose-machine": "hidden",
+      "core/link-routing.remember-rule": "hidden",
+    });
+    expect(reorderableOrderOf(resolved).order).toEqual([]);
+    expect(
+      withNavigationPreferences([resolved], [], false, undefined, false).visibleRegions.map((r) => r.region.id),
+    ).toEqual(["core/link-routing"]);
   });
 
   it("exposes core/agents.launch-bar in WORKBENCH_REGIONS aligned with agentsLaunchBarPlacementBinding", () => {

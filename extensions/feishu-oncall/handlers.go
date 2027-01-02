@@ -143,6 +143,9 @@ func (a *extensionApp) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (ma
 		}
 	}
 	cfg.normalize()
+	if err := cfg.validateWorkflow(); err != nil {
+		return nil, err
+	}
 	policyLoader := newMentionPolicyLoader(cfg.MentionPolicyPath)
 	policyLoader.SetExtraBlockedIDs(cfg.ParsedBlockedChatIDs())
 	policyLoader.SetExtraAllowedIDs(cfg.ParsedAllowedChatIDs())
@@ -200,8 +203,10 @@ func (a *extensionApp) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (ma
 	bot := newFeishuBot(store, cfg, nil)
 	if hub != nil {
 		bot.sender = newMainAgentEventSender(hub)
+		bot.nodeCall = hub.NodesCall
 	}
 	bot.policyLoader = policyLoader
+	bot.bridge = a.currentFeishuBridge()
 	bot.disableConsumers = disableConsumers
 	bot.customLarkAPI = customBotAPI
 	bot.onCaseMutated = func(caseID string) {
@@ -1246,7 +1251,7 @@ func (a *extensionApp) mcpDescribe(ctx context.Context, req wire.MCPToolCallPara
 	return wire.MCPToolDescribeResult{}, ext.NoContribution(string(req.Contribution))
 }
 
-func (a *extensionApp) mcpDo(ctx context.Context, req wire.MCPToolDoParams) (wire.MCPToolCallResult, error) {
+func (a *extensionApp) mcpDo(ctx context.Context, req wire.MCPToolDoParams) (res wire.MCPToolCallResult, err error) {
 	reqKey := strings.TrimSpace(string(req.RequestID))
 	if reqKey == "" {
 		return wire.MCPToolCallResult{}, &ext.Error{Code: "denied", Message: "a hub-approved request ID is required"}
@@ -1265,6 +1270,10 @@ func (a *extensionApp) mcpDo(ctx context.Context, req wire.MCPToolDoParams) (wir
 			return wire.MCPToolCallResult{}, &ext.Error{Code: "canceled", Message: ctx.Err().Error()}
 		}
 	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		a.mu.Unlock()
+		return wire.MCPToolCallResult{}, &ext.Error{Code: "canceled", Message: ctxErr.Error()}
+	}
 	if a.inflightRequests == nil {
 		a.inflightRequests = map[string]*mcpInflight{}
 	}
@@ -1272,16 +1281,23 @@ func (a *extensionApp) mcpDo(ctx context.Context, req wire.MCPToolDoParams) (wir
 	a.inflightRequests[reqKey] = flight
 	a.mu.Unlock()
 
-	res, err := a.mcpDoOnce(ctx, req)
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[feishu-oncall] recovered panic in mcpDo contribution=%s: %T", req.Contribution, r)
+			res = wire.MCPToolCallResult{}
+			err = &ext.Error{Code: "failed", Message: "internal tool execution error"}
+		}
+		a.mu.Lock()
+		delete(a.inflightRequests, reqKey)
+		if err == nil {
+			a.rememberDoneRequestLocked(reqKey, res)
+		}
+		flight.result, flight.err = res, err
+		close(flight.done)
+		a.mu.Unlock()
+	}()
 
-	a.mu.Lock()
-	delete(a.inflightRequests, reqKey)
-	if err == nil {
-		a.rememberDoneRequestLocked(reqKey, res)
-	}
-	flight.result, flight.err = res, err
-	close(flight.done)
-	a.mu.Unlock()
+	res, err = a.mcpDoOnce(ctx, req)
 	return res, err
 }
 
@@ -1361,6 +1377,7 @@ func (a *extensionApp) mcpDoOnce(ctx context.Context, req wire.MCPToolDoParams) 
 
 	case "feishuoncall_bind_session":
 		var args struct {
+			Machine           string `json:"machine_id"`
 			CaseRef           string `json:"case_ref"`
 			PersonaTodoID     string `json:"persona_todo_id"`
 			PersonaSessionID  string `json:"persona_session_id"`
@@ -1377,6 +1394,7 @@ func (a *extensionApp) mcpDoOnce(ctx context.Context, req wire.MCPToolDoParams) 
 			return wire.MCPToolCallResult{}, &ext.Error{Code: "denied", Message: "Only the dispatching conversation may bind this diagnostic session"}
 		}
 		updated, err := bot.BindPersonaSession(args.CaseRef, bindSessionInput{
+			Machine:           args.Machine,
 			PersonaTodoID:     args.PersonaTodoID,
 			PersonaSessionID:  args.PersonaSessionID,
 			AgyConversationID: args.AgyConversationID,
@@ -1532,7 +1550,7 @@ func formatHealthCheckReport(h *oncallHealth, cfg extConfig, guidePath string) s
 	allChannelsReady := h.Bot.Channels.MessageReceive && h.Bot.Channels.BotAdded && h.Bot.Channels.CardCallback
 
 	setupStatus := "needs_config"
-	if effectiveAppID != "" && allChannelsReady {
+	if effectiveAppID != "" && h.Bot.Connected && allChannelsReady {
 		setupStatus = "ready"
 	}
 
@@ -1578,7 +1596,9 @@ func formatHealthCheckReport(h *oncallHealth, cfg extConfig, guidePath string) s
 	fmt.Fprintf(&b, "诊断助手状态：%s（纯 Go 单插件内置直连 · exec_mode=%s）\n", h.Status, h.ExecMode)
 	fmt.Fprintf(&b, "机器人：%s（%s，profile=%s）\n", h.BotName, h.Bot.AppID, h.Bot.Profile)
 	fmt.Fprintf(&b, "取证方式：%s\n", cfg.EvidenceMode)
-	if cfg.diagnosticEnabled() {
+	if cfg.machine() != "" {
+		fmt.Fprintln(&b, "diagnostic_reader=selected_computer · check availability in the extension page")
+	} else if cfg.diagnosticEnabled() {
 		fmt.Fprintf(&b, "诊断工具：%s\n", cfg.diagnosticHealth())
 	}
 	fmt.Fprintf(&b, "三路长连接：connected=%t message_receive=%t bot_added=%t card_callback=%t active_runs=%d queued_runs=%d\n",

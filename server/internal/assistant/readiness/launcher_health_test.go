@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -22,7 +23,7 @@ func TestUnreadableProviderListIsNotALauncherDeletion(t *testing.T) {
 	f.launcherList = []proto.Launcher{{Name: "work"}}
 	s := newServiceOnRD1(t, f, st)
 	ctx := context.Background()
-	if err := s.host.Models().PutSetting(ctx, models.LaunchersManagedKey, []models.StoredLauncher{{Name: "gw", BaseURL: "http://127.0.0.1:1", Model: "m"}}); err != nil {
+	if err := s.modelsComp().PutSetting(ctx, models.LaunchersManagedKey, []models.StoredLauncher{{Name: "gw", BaseURL: "http://127.0.0.1:1", Model: "m"}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, state := s.readinessLauncher(ctx, "server", "gw"); state != launcherThere {
@@ -96,7 +97,7 @@ func TestReadinessUsesRecordedStartClass(t *testing.T) {
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
 			_, s, _ := readyMachineRD1(t)
-			s.host.Models().RecordHealth(t.Context(), "server", "claude", models.HealthResult{
+			s.modelsComp().RecordHealth(t.Context(), "server", "claude", models.HealthResult{
 				Source: models.HealthSourceStart, Kind: tc.kind, Err: "command not found: claude, invalid API key",
 			})
 			r := getReadinessRD1(t, s, "", "")
@@ -115,10 +116,46 @@ func TestHiddenConfiguredReadiness(t *testing.T) {
 	f.launcherList = []proto.Launcher{{Name: "work", Source: "zshrc", Agent: "codex"}}
 	s := newServiceOnRD1(t, f, &platformtest.MemStore{})
 	ctx := t.Context()
-	if err := s.host.Models().PutSetting(ctx, models.LaunchersHiddenKey, []string{"work"}); err != nil {
+	if err := s.modelsComp().PutSetting(ctx, models.LaunchersHiddenKey, []string{"work"}); err != nil {
 		t.Fatal(err)
 	}
 	if agent, state := s.readinessLauncher(ctx, "server", "work"); state != launcherThere || agent != "codex" {
 		t.Fatalf("hidden launcher: agent=%q state=%d, want codex and present", agent, state)
+	}
+}
+
+func TestReadinessIgnoresUnrelatedAgyModelQuota(t *testing.T) {
+	f, s, _ := readyMachineRD1(t)
+	ctx := t.Context()
+	f.launcherList = append(f.launcherList, proto.Launcher{Name: "agy", Agent: "agy", Source: "agy", BuiltinCompanion: true, Assistant: true})
+	setModelRD1(t, s, "assistant", assistantwire.ModelBinding{Provider: "launcher.agy", Model: "gemini-4-neon-high"})
+
+	reset := time.Now().UTC().Add(72 * time.Hour)
+	s.modelsComp().RecordHealth(ctx, "server", "agy", models.HealthResult{
+		Agent:    "agy",
+		Model:    "claude-opus-4-6-thinking",
+		Kind:     models.ErrKindUsageLimit,
+		Err:      "Third-party quota reached. Resets in 72h.",
+		ResetsAt: &reset,
+		Source:   models.HealthSourceSession,
+	})
+
+	r := getReadinessRD1(t, s, "", "")
+	if m := readinessStepRD1(t, r, StepModel); m.Code == proto.TurnErrorRateLimited {
+		t.Fatalf("unrelated Claude AGY quota marked healthy Gemini main chat rate_limited: %+v", m)
+	}
+
+	// Exhausting the main chat's own model still surfaces rate_limited.
+	s.modelsComp().RecordHealth(ctx, "server", "agy", models.HealthResult{
+		Agent:    "agy",
+		Model:    "gemini-4-neon-high",
+		Kind:     models.ErrKindUsageLimit,
+		Err:      "Individual quota reached. Resets in 2h.",
+		ResetsAt: &reset,
+		Source:   models.HealthSourceSession,
+	})
+	r = getReadinessRD1(t, s, "", "")
+	if m := readinessStepRD1(t, r, StepModel); m.Code != proto.TurnErrorRateLimited {
+		t.Fatalf("exhausted main-chat AGY model did not surface rate_limited: %+v", m)
 	}
 }

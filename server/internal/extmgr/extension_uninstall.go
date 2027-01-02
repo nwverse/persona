@@ -42,6 +42,16 @@ func (h *Manager) uninstallPack(w http.ResponseWriter, r *http.Request, id strin
 		writeExtensionResponseError(w, r, http.StatusForbidden, "this_machine_only", i18n.Err("hub-extension_routes.market_only"))
 		return
 	}
+	refused := func(id string) bool {
+		err := h.checkPackageChange(r.Context(), id, !o.keepData)
+		if err != nil {
+			writeExtensionResponseError(w, r, o.failureStatus, "uninstall_failed", err)
+		}
+		return err != nil
+	}
+	if refused(p.Record.ID) {
+		return
+	}
 	if !o.members || !p.Full.IsPack() {
 		if !h.takeDependents(w, r, id, o.cascade) {
 			return
@@ -60,6 +70,9 @@ func (h *Manager) uninstallPack(w http.ResponseWriter, r *http.Request, id strin
 		cur := ps.reg.Snapshot(mid)
 		if cur != nil && !o.owner && !deviceCanUninstall(cur) {
 			writeErrCode(w, http.StatusForbidden, "this_machine_only", i18n.Err("hub-extension_uninstall.member_not_from_market", i18n.Args{"name": cur.Full.Name}))
+			return
+		}
+		if refused(mid) {
 			return
 		}
 	}
@@ -115,6 +128,9 @@ func (h *Manager) uninstallPack(w http.ResponseWriter, r *http.Request, id strin
 // added to warnings, so the answer says it is uninstalled (a retry would only find no such extension) and names
 // what to delete by hand; any other error is returned.
 func leftover(err error, warnings []string) ([]string, error) {
+	if errors.Is(err, extension.ErrClaimedStorage) {
+		return warnings, i18n.Err("extension-storage.claimed")
+	}
 	var left *extension.LeftoverError
 	if errors.As(err, &left) {
 		return append(warnings, left.Error()), nil

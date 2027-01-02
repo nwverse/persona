@@ -1,12 +1,14 @@
 package node
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -34,9 +36,9 @@ func TestAWatchedSessionFollowsItsNewestCopy(t *testing.T) {
 	if err := os.WriteFile(old, []byte(before), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.rememberTranscript(hookInput{SessionID: id, TranscriptPath: old})
+	n.RememberTranscript(hookwire.Input{SessionID: id, TranscriptPath: old})
 	hub := withHub(t, n)
-	if err := n.watch(id, 0); err != nil {
+	if err := n.WatchFor(context.Background(), id, 0); err != nil {
 		t.Fatal(err)
 	}
 	defer n.unwatch(id)
@@ -49,15 +51,15 @@ func TestAWatchedSessionFollowsItsNewestCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.mu.Lock()
-	n.pathsAt[id] = time.Now().Add(-time.Minute) // the hook's word is old: the node looks again
+	n.localTranscripts.Paths().SetTimestamp(id, time.Now().Add(-time.Minute)) // the hook's word is old: the node looks again
 	n.mu.Unlock()
 
 	waitFor(t, "the new copy's reply", func() bool {
 		return slices.ContainsFunc(hub.got(), func(it proto.Item) bool { return it.Text == "Book the museum done" })
 	})
-	listed := n.transcriptPath(id) // what the session list's rev and updated_at read
+	listed := n.TranscriptPath(id) // what the session list's rev and updated_at read
 	n.mu.Lock()
-	streamed := n.files[id].Where()
+	streamed := n.localTranscripts.Files().Get(id).Where()
 	n.mu.Unlock()
 	if listed != cur || streamed != cur {
 		t.Fatalf("the list reads %s, the stream %s; want both %s", listed, streamed, cur)

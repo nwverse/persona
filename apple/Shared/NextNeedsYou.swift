@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// Picking the next conversation that needs the user, shared by the Mac's ⌃⌘N menu and the iPhone chat's entry shown
 /// after its pending card was answered (#4348): the ones needing you, longest waiting first, muted or quiet

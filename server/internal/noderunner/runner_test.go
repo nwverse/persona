@@ -618,3 +618,30 @@ func TestStopAfterChildCompletePreservesExitError(t *testing.T) {
 		}
 	}
 }
+
+func TestHandoverReplaysFinalOutputAfterExit(t *testing.T) {
+	m, done, cancel := startHost(t, 0)
+	defer cancel()
+	c := dial(t, m, 0)
+	send(t, c, runnerproto.Request{Type: runnerproto.RequestHeartbeat, HoldReplay: runnerproto.ReplayHoldKeep})
+	if e := next(t, c); e.Type != runnerproto.EventHeartbeat {
+		t.Fatal(e)
+	}
+	send(t, c, runnerproto.Request{Type: "input", Data: []byte("last\nquit\n")})
+	if e := next(t, c); e.Seq != 1 || string(e.Data) != "last" {
+		t.Fatal(e)
+	}
+	if e := next(t, c); e.Type != "exit" {
+		t.Fatal(e)
+	}
+	c.Close() // The old controller did not apply the output.
+	reader := dial(t, m, 0)
+	if e := next(t, reader); e.Seq != 1 || string(e.Data) != "last" {
+		t.Fatal(e)
+	}
+	if e := next(t, reader); e.Type != "exit" {
+		t.Fatal(e)
+	}
+	send(t, reader, runnerproto.Request{Type: runnerproto.RequestHeartbeat, HoldReplay: runnerproto.ReplayHoldRelease})
+	waitExit(t, done)
+}

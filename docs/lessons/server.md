@@ -1,5 +1,24 @@
 # Lessons: hub / node and networking
 
+## Unknown manager capabilities are not disabled modules (#52862)
+
+A retained capability list protects reconnects only after a manager has reported once. On a fresh hub,
+wait before upgrading a realtime client until the expected default manager has a live or valid retained snapshot.
+A wait timing out must return unavailable, including on later retries. Keep manager bus admission independent,
+and treat independently supervised services and registered external managers as expected managers too.
+
+## Check the computers before taking the update snapshot (#52440)
+
+An empty restart interruption list can still leave a computer unable to confirm an idle session.
+Ask before pausing writers, then ask again because the first check leaves the computer free to start work.
+Test both refusals with an empty interruption list and verify that a late refusal reuses the snapshot.
+
+## Keep selector values in the read-only proof (#49366)
+
+Matching a CLI prefix consumes global options, but their values still need the node's path checks. Keep the original
+arguments for those checks and resolve environment selectors from the effective working directory too. A bare selector
+can be a symlink into protected state even if it contains no slash.
+
 ## Compare the individual execution import paths (#49082)
 
 The same architecture test can already fail on the base when a new dependency crosses the execution boundary.
@@ -285,6 +304,13 @@ context error. The ref stayed, its commit was gone, and every `git fetch` (`bad 
 - A `reference-transaction` hook that waits in `prepared` (lock held) or `committed` (ref written) puts a test exactly
   at either point without sleeping.
 
+## Check both ends of a compatibility move (#34278)
+
+A saved setting can round-trip correctly while the retirement guard still points to the old file.
+Scan that file explicitly even after its last target moves out. A consumer search can miss it, making
+a surviving declaration look like zero matches. Follow the [retirement checks](../protocol/rolling-upgrade-compatibility.md#retirement-checks)
+and verify the new selector still fails when its target disappears.
+
 ## Test what a rollback writer leaves behind (#31852)
 
 A successful reopen misses writes made by the previous release. Exercise its update and delete paths against
@@ -335,6 +361,13 @@ credentials with it.
 - Assert such a state after the uids are known. Right after a first connection the entries are separate anyway, so a
   test that only waits for "two machines" passes without the fix; start merged, mark one pending, and wait for the
   split.
+
+## Keep rejected computers out until their manager lets go
+
+A missing trust row means confirmed. During rejection, mark the computer as leaving before asking its keeper
+to remove it. Undo the mark if that request fails. After removal, keep the block and the pending row until
+credential revocation and trust cleanup succeed. Ordinary removal revokes credentials before deleting the entry
+so a failed revocation leaves a target for retry. Exercise the two orders separately.
 
 ## Scope requested reconnects to the peer that closed (2026-12-10, #28449)
 
@@ -587,10 +620,10 @@ has already closed the connection, so over TLS the write returns a bare `net.Err
 connection"). Retrying the whole operation on a new login sends the search again, and the server ends that connection
 too: two QQ accounts' `mail_search` failed on every try with `fetch: use of closed network connection`, and nothing
 was logged. What a try already got (the search's UIDs) has to survive into the retry, so the retry only does what
-failed (`listOne` in `server/extensions/mail/imap_list.go`). Tell a dead connection by `Client.State() ==
+failed (`listOne` in `extensions/mail/internal/mail/imap_list.go`). Tell a dead connection by `Client.State() ==
 ConnStateLogout`: the reader sets it before it fails the waiting commands, so a command that failed sees it already,
 and `Client.Close()` then returns the reader's own error, the reason to log. A proxy that closes after a chosen tagged
-answer reproduces it (`server/extensions/mail/program/closed_conn_test.go`).
+answer reproduces it (`extensions/mail/internal/program/closed_conn_test.go`).
 
 ## Under a full-tunnel VPN the default route's address is the tunnel's (#11125)
 
@@ -609,6 +642,12 @@ A direct SDK call can pass even when the devices manager or node omits the metho
 list. Keep a second probe open on the same connection to confirm that only the intended request stops.
 
 A local context cancellation only starts delivery of `rpc.cancel`; it does not prove the node has processed it. A test that releases a held file write immediately can let the operation finish as `done`, after which polling for `cancelled` times out and the original destination is not restored. Keep the write held until a following `file.operation` request on the same ordered connection has been answered, then release it. Exercise cancellation and normal completion in the same command, and keep the existing deadline, cleanup and restoration assertions.
+
+## Scope gateway credentials on each Link request (#12021)
+
+One Link client can race multiple HTTPS origins. Check the final request authority before adding gateway headers
+to a clone, including for WebSocket upgrades. Keep the credential in the live pairing comparison and probe
+snapshot so rotating it also replaces the client used for new streams.
 
 ## Connected Link status does not acknowledge the hub's initial writes (#10409)
 
@@ -1246,6 +1285,10 @@ cost is smaller than a broken image. When something has to be listed by hand in 
 
 ## Sharing frontiers and migration lanes (#3604)
 
+- A terminal can assign an app input its own record ID after a long startup
+  delay. Equal text and nearby timestamps also occur for independent inputs.
+  Correlate the receipt with the native record at submission and keep both
+  publication frontiers when showing the pair once (#5281).
 - Hand-picked migration numbers were global across the hub and manager sets, even
   though their files live in separate directories: distinct filenames with the same
   prefix collided. New migrations are named by the UTC second they are written
@@ -2160,7 +2203,7 @@ home volume (docs/operations/link.md "Without systemd").
 - `git pull --ff-only` must explicitly disable rebase and autostash, preventing `pull.rebase`, `branch.<name>.rebase`, `merge.autoStash` / `rebase.autoStash` from altering behavior. Combine clean-tree checks with Git's own protection; no reset, automatic stash, or merge.
 - New network commands mustn't reuse the default 15-second read-only timeout: pull 60 seconds, full node operation 75, hub 90, client 100. Disable terminal credential prompts and bound pipe waits after cancellation. Test with local bare remotes and isolated Git config, not users' real repositories.
 - Git's "no upstream" used nonexistent SF Symbol `cloud.slash`; registration in the design system let `everyNameIsASymbol` catch it. The correct slashed-cloud symbol is `icloud.slash`. Don't exempt icon registration or validity checks.
-- Direct node RPC `handle` tests need even minimal fixtures to initialize `state: newState()`: dispatch reads session state before Git methods, so `home` alone panics first.
+- Direct node RPC `handle` tests need even minimal fixtures to initialize `state: newRecords()`: dispatch reads session state before Git methods, so `home` alone panics first.
 - An upstream deleted on the remote and pruned (a merged pull request's branch) still prints `# branch.upstream` in `git status --porcelain=v2 --branch`,
   but no `# branch.ab` line (2026-11-09, #1884). Ahead / behind left at their zero values then read as "up to date" and "nothing to push" while the new
   commits exist only locally: report the missing `branch.ab` as `gone`, and never treat "upstream set, 0 / 0" as in sync without checking it.
@@ -2540,7 +2583,7 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
   outside. Test through Node RPC with actual temporary links and no creation.
 - **Literal checks don't stop links**: `stat` / `file` only checked whether the resolved string contained `/Library/Mobile Documents`; a `~/x` symlink into iCloud still reached `os.Stat`, hanging the batch on a locked Mac.
 - **`filepath.EvalSymlinks` isn't enough**: it `Lstat`s component by component; after following a link into iCloud it stats the next component there, so checks after return are too late.
-  Walk components ourselves (`realPath` in `node/pathguard.go`), checking `offLimits` before each `Lstat`; lowercase comparisons because macOS is case-insensitive by default.
+  Walk components ourselves (`Guard.RealPath` in `node/secgate/paths/pathguard.go`), checking `Guard.OffLimits` before each `Lstat`; lowercase comparisons because macOS is case-insensitive by default.
 - **One hung stat mustn't stall the batch**: network drives and sleeping disks hang too. `statPaths` runs 8 concurrently, waits at most 3 seconds overall, and treats nonresponses as `missing`.
 
 ## Verify saved settings on the wire (#7100)
@@ -2601,7 +2644,7 @@ and add that directory to image workflow PR paths.
 ## State surviving node connections can't belong to `Node` (2026-11-05, #1830)
 
 - `node.Node` is per connection (new on hub reconnect); `nodeupdate.Manager` is process-wide. Plugin programs on computers must survive hub reconnect (leases),
-  so store them in a process-level table keyed by node directory (`pluginHosts` in `node/plugins.go`), sending events to the newest connection peer.
+  so store them in a process-level table keyed by node directory (`node/localext/program/host.go`), sending events to the newest connection peer.
 - Change event destinations only when a real peer exists: every `plugin.node.*` request accesses the table; peerless calls (tests, local commands) mustn't clear the destination and lose events.
 
 ## "Ready" is not "loaded": the spool replay waited 2 s for a state that takes up to 20 s, or never comes (2026-11-06, #5889)
@@ -2666,7 +2709,7 @@ Official extension catalogs embed payload and signatures in one document. Reject
 - Rule: **user sessions outliving their initiating request, connection, or daemon belong in their own transient units** (Linux: `systemd-run --user --unit=…`, fallback `setsid` without user bus).
   Linux `setsid` detaches process groups, not cgroups; default `KillMode=control-group` (Persona hub/node units don't set `KillMode`) kills all same-cgroup processes on service stop/restart.
 - How Persona currently meets this (code review and real-machine checks, 2026-11-04):
-  - herdr server and all panes / Agents: `launchHerdrServer` (`server/internal/node/herdrstart_unix.go`) detects `systemd/private` under `XDG_RUNTIME_DIR` and available `systemd-run`,
+  - herdr server and all panes / Agents: `LaunchServer` (`server/internal/node/agentexec/termhost/herdr/launcher_unix.go`) detects `systemd/private` under `XDG_RUNTIME_DIR` and available `systemd-run`,
     then launches `systemd-run --user --quiet --collect --unit=persona-herdr-server` into that unit's cgroup, unaffected by hub/node stop or update;
     environments without user systemd (containers etc.) fall back to `setsid`. Real `personad.service` cgroup contained only hub, local `node --stdio`, and `assistant`, no herdr, claude, codex.
   - node self-update rollback: `nodeupdate/watch.go` uses `systemd-run --user --unit=persona-node-update-<id>` ("persona-link passive mode and node service" above).
@@ -2936,7 +2979,7 @@ Whenever an existing method gains a "write somewhere else" / "do it differently"
 ## Where a file may be written isn't what may be renamed or deleted (2026-11-06, #315)
 
 The write guard `writable()` answers "may a file go into this folder": the home itself says yes, and a path has its links followed first. Reused as is for rename / move / trash it would have let the phone
-move the whole home to the trash, and a link `~/out → /elsewhere` would be judged (and changed) as its target. `file.rename / move / trash` check the entry differently (`node/fileedit.go` `entry`): the folder it is in
+move the whole home to the trash, and a link `~/out → /elsewhere` would be judged (and changed) as its target. `file.rename / move / trash` check the entry differently (`node/machineops/local/fileedit.go` `entry`): the folder it is in
 is resolved with links followed, the entry's own name is not (a link is renamed as the link), and the home itself is refused on its own.
 Also, `os.Rename` replaces whatever has the new name without a word: a rename or move that must not overwrite uses `renameat2(RENAME_NOREPLACE)` on Linux and `renamex_np(RENAME_EXCL)` on macOS (`renameExcl`), not Lstat-then-rename.
 And an Undo id must carry everything it needs (`trash_id` holds where the file went and came from): the hub and node get redeployed between the delete and the Undo.
@@ -2977,7 +3020,8 @@ Explicit `docker.io` references use the same `registry-1.docker.io` API endpoint
 Hub self-update downloaded node binaries only for machines whose platforms were known at that moment. Later-added machines, or never-connected machines with empty os / arch during update, had platforms absent from downloads.
 The release manifest is read only during self-update, with no later fallback: `nodeBinary` in `internal/devices` searches only local `~/.persona/bin/nodes/`, returning
 "hub has no personad for `<os>/<arch>`" if absent; repeated Redeploy fails. If an old platform binary remains from the previous release, it sends that old version and mismatch persists.
-Now download every platform in the release manifest (four, matching `deploy.sh` and images); the hub platform's node binary is the same as hub itself, so reuse that download.
+The first fix downloaded every platform in the release manifest. Since the manager fetches a missing platform from the release itself (`internal/devices/packages.go`), self-update downloads only
+the deployed platforms again (#52680), and sets aside the builds of an earlier update that it does not replace: that second half of the failure does not go away with the fallback.
 For any download/build list derived from current runtime state, consider objects appearing only after update.
 
 The same applies to independent assistants in Web development builds (#30851). A live connection list misses
@@ -3469,6 +3513,8 @@ A node method that answers a refusal with a plain `errors.New` / `fmt.Errorf` ha
 
 An `os` error is no different (2026-11-29, #18227): the file reads (`file.read`, `file.chunk`, thumbnails, `fs.list`, `fs.find`, `machine.files.*`) handed back `lstat …: no such file or directory` as it was, so a file a conversation linked and someone since deleted opened as "The service couldn't complete this request. Try again later. (HTTP 502)". A read of a path that is not there, or under a folder that is not, goes out as `not_found` (`readMissing`, node/files.go), which the hub answers 404 and the apps word as a file that is gone. Tag it where the asked path is looked up, not around a whole method that also runs other programs (thumbnails, conversions): their own missing temp folder or tool is not the user's file.
 
+A code does not carry the node's sentence to an app either (2026-12-28, #46122): `apierr.Call` words a coded refusal by its code and data `reason` (`rpcFailureKeys`, `reasonKeys`). A better sentence written only on the node showed up in the node's own tests while every app still read the old one. Give the case a data field, word it in `reasonKey`, and pass the node's real error through `apierr.Call` in each language. A field beside the old `reason` suits an older hub better than a new reason: it keeps the sentence it has, where an unknown reason falls back to the code's, which may describe another case (a terminal agent's, for `modes_unsupported`).
+
 ## Hot paths: a list encoded whole for each of its readers, a handler built for each request (2026-11-10, #2997)
 
 - Every inbox change makes each app GET the whole inbox, and the manager copied every item (`listed`) and encoded all of them again each time: 4.1 ms and 1.8 MB at 400 items, 19 ms and 10 MB at 1,600, usually for no change at all. `listed` reads the item alone, so the manager keeps each item's bytes for that item pointer and encodes only the items without them (`inbox_list_memo.go`): 0.33 ms and 0.6 MB at 400, most of it the answer itself. A memo like this is only as good as its invalidation, and a struct field write can't be hooked: forget the bytes where every change already passes, here `touched` (the rollback bookkeeping's stamp) and `saveInboxPrepared` (every change is saved there), and compare against the pointer so an item replaced under its id is not listed from the old one's bytes. `saveInboxPrepared` forgets them before anything else: as it starts (it can wait for another save, and it returned early before the inbox was read), as it takes the rows and after its finish, which may undo a change.
@@ -3653,6 +3699,9 @@ computer every 2 s): the manager allocated 555 MB and used about 2.1 s of CPU a 
 
 ## A digest instead of the last bytes, a mirror without the lists (2026-11-13, #3197)
 
+- A sender guard keeps the bus up but cannot deliver a large catalog (#13466). Budget the encoded RPC envelope,
+  base64 expansion and newline. Resume only the same owner's exact revision after a new offer, and check ownership
+  again after decoding. A machine can change hands while the last page is being processed.
 - To tell a list only when it changed, `publishList` kept each machine's last `fleet.sessions` bytes for as long as the
   manager ran: 3.6 MB of 36 MB live at 20 computers of 200 sessions. Keep the length and SHA-256 of the JSON instead
   (`sentList`), encode every list into one buffer reused under the lock that orders the sends (`sentMu`), and copy out
@@ -4362,23 +4411,22 @@ under the same lock and include changes made earlier in that batch.
 The node runs two lifetimes. `resident.Resident` is built once per process and holds the L1 kernel that must survive a
 manager disconnect and a binary exec: the permission occurrence store and the approval/active-ask handles. A `Node` is
 an L2 connection generation; a reconnect or hot upgrade builds a fresh one while the Resident and the shared
-`assistantrecovery.Registry` persist. Keep that split explicit and do not reintroduce a W6-1-style `Handle[T]`/`Table[K,V]`
+`assistant.Recoveries` persist. Keep that split explicit and do not reintroduce a W6-1-style `Handle[T]`/`Table[K,V]`
 indirection around the kernel: W6-5 deleted those transitional primitives and the write-only `processHotUpgrade`
 container, and the one live handle (`runnerRecords`) is now a concrete `resident.RecordStore`.
 
 Some handover state is still a package global on purpose. `node.AdoptOrReclaimRunners` and `node.ArmRunnerHandover` run
-from `nodecmd` before any `Node` or `Resident` exists, so the eight process-scope tables (`runnerSlots`, `runnerInputs`,
-`runnerHandover`, `runnerRecords`, `handoverHerdr`, `liveAssistants`, `liveCompanions`, `codexLedgers`) remain root
-singletons. The rule is not "route everything through the Resident"; it is "route instance-reachable state through the
+from `nodecmd` before any `Node` or `Resident` exists, so the seven process-scope tables (`runnerSlots`, `runnerInputs`,
+`runnerHandover`, `runnerRecords`, `handoverHerdr`, `live`, `liveCompanions`) remain package
+singletons, the first two and `live` in `node/assistant` beside the `Runner` and `Process` they belong to and the others in the root. The rule is not "route everything through the Resident"; it is "route instance-reachable state through the
 Resident/Node and keep only genuinely process-scope, pre-construction tables as globals." Never add a second binding or a
 parallel state machine for the same table; the hot-upgrade handover has exactly one authority per row.
 
-Lock order across the generations is `Node.mu -> assistantKeeper.mu -> assistantrecovery.Registry.mu`, with
-`Output.Order.mu -> Node.mu`, `Node.mu -> state.mu` and `titleMu -> switchShare.mu` elsewhere. The cross-generation
-recovery chain field `assistantTurnRecovery.done` is guarded by the shared `Registry.mu`, **not** by the `Node.mu` of the
-generation that spawned the worker: after an upgrade the adopted Node `b` can clear the channel while a test or the old
-Node `a`'s handover waits on it, and holding `a.mu` does not exclude `b`'s clear. Read, set and clear `done` only through
-the registry helpers; a wait-loop snapshots the registry under the lock.
+Lock order across the generations is `Node.mu -> assistant.Resident.mu -> assistant.Recoveries.mu -> assistant.Owner.mu`, with
+`Output.Order.mu -> Node.mu` and `Node.mu -> state.mu` elsewhere; the lock of a book in `resident.Books` is a leaf. The cross-generation
+recovery chain (`assistant.Recovery`) is guarded by the shared `Recoveries.mu`, **not** by the `Node.mu` of the generation
+that spawned the worker: after an upgrade the adopted Node `b` can end the attempt while the old Node `a`'s handover waits
+on it, and holding `a.mu` does not exclude `b`. Its fields are private to `node/assistant`; wait with `Recoveries.Sending`.
 
 Before changing this area, run the opt-in dual-binary isolation gate
 `W64_RESIDENT_UPGRADE_E2E=1 go test -count=1 -timeout=20m -run TestResidentUpgrade ./internal/nodecmd/`. It builds and
@@ -4452,3 +4500,11 @@ rejects as a reused id — escaped earlier unit tests because the node side and 
 fakes that did not enforce each other's rules. Test restarts across the real node and the real manager over a shared
 store, and wait for reply-write completion (`rpc.AfterReplyErr`) before forgetting recovery state so a broken write does
 not drop the timestamp before the runtime hears its answer.
+
+## A dump that outlives its writer pause shares the database with a starting manager (#52587)
+
+`pg_dump` holds `ACCESS SHARE` on every table until it finishes. Once the development backup exported after writers
+resumed, the assistant started during the dump and crash-looped: `InstallHealthAuthorityGuards` ran `DROP TRIGGER IF EXISTS`
+on every start, which needs `ACCESS EXCLUSIVE` even with nothing to drop. Use `CREATE OR REPLACE TRIGGER`, and look up a
+name before dropping it. `TestManagerStartsWhileADumpHoldsItsTables` runs the startup with every table held. The reverse also
+bites: a queued exclusive lock blocks the dump behind it, so bound the dump's lock wait.

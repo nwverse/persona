@@ -10,12 +10,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -93,7 +95,7 @@ type urlGuardIntegrationStore struct {
 	*durableBatchMemStore
 	auditMu   sync.Mutex
 	nextID    int64
-	sentRows  []db.SentAsUser
+	sentRows  []connectorwire.SentAsUser
 	inboxRows [][]byte
 	claims    map[string]string
 }
@@ -126,7 +128,7 @@ func (s *urlGuardIntegrationStore) SettleSend(_ context.Context, key, state stri
 	return nil
 }
 
-func (s *urlGuardIntegrationStore) RecordSentAsUser(_ context.Context, row db.SentAsUser) (int64, error) {
+func (s *urlGuardIntegrationStore) RecordSentAsUser(_ context.Context, row connectorwire.SentAsUser) (int64, error) {
 	s.auditMu.Lock()
 	defer s.auditMu.Unlock()
 	s.nextID++
@@ -135,7 +137,7 @@ func (s *urlGuardIntegrationStore) RecordSentAsUser(_ context.Context, row db.Se
 	return row.ID, nil
 }
 
-func (s *urlGuardIntegrationStore) RecordSentAsUserIntent(ctx context.Context, row db.SentAsUser) (int64, bool, error) {
+func (s *urlGuardIntegrationStore) RecordSentAsUserIntent(ctx context.Context, row connectorwire.SentAsUser) (int64, bool, error) {
 	id, err := s.RecordSentAsUser(ctx, row)
 	return id, false, err
 }
@@ -148,7 +150,7 @@ func (s *urlGuardIntegrationStore) SetSentAsUserSettlementSeq(_ context.Context,
 	return id, true, nil
 }
 
-func (s *urlGuardIntegrationStore) QuerySendFacts(_ context.Context, _ db.SendFactQuery) ([]db.SentAsUser, error) {
+func (s *urlGuardIntegrationStore) QuerySendFacts(_ context.Context, _ sentstore.SendFactQuery) ([]connectorwire.SentAsUser, error) {
 	s.auditMu.Lock()
 	defer s.auditMu.Unlock()
 	return slices.Clone(s.sentRows), nil
@@ -407,9 +409,9 @@ func TestMessageSendURLTruncationGuardEndToEnd(t *testing.T) {
 	if err := store.PutSetting(t.Context(), "assistant.outbound_identity", "bot"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.PutSetting(t.Context(), "assistant.standing_authorizations", assistant.StandingAuthorizations{
+	if err := store.PutSetting(t.Context(), "assistant.standing_authorizations", standing.StandingAuthorizations{
 		Revision: 1,
-		Authorizations: []assistant.StandingAuthorization{
+		Authorizations: []standing.StandingAuthorization{
 			{
 				ID:         "sa_bot_group_alpha",
 				GrantedAt:  now.Add(-time.Hour),
@@ -417,7 +419,7 @@ func TestMessageSendURLTruncationGuardEndToEnd(t *testing.T) {
 				Reversible: true,
 				Quote:      "allow bot updates in alpha group",
 				Source:     "Main",
-				Messages: &assistant.MessageAuthorization{
+				Messages: &standing.MessageAuthorization{
 					Channel:  "larkcli",
 					Target:   chatTarget,
 					Scenario: "assistant_message",

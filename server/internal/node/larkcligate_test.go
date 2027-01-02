@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,7 +28,7 @@ func fakeRisk(words []string) string {
 	case "im messages delete":
 		return "high-risk-write"
 	case "im messages get":
-		return larkCLIMissing // lark-cli 1.0.98's im messages has no get (#10845)
+		return larkgate.LarkCLIMissing // lark-cli 1.0.98's im messages has no get (#10845)
 	}
 	return ""
 }
@@ -110,7 +113,7 @@ func TestLarkCLIGate(t *testing.T) {
 		{`lark-cli "$CMD" +chat-list`, "other"},
 		{`lark-cli`, "other"},
 	} {
-		v := classifyLark(tc.cmd, nil, "", fakeRisk)
+		v := larkgate.ClassifyLark(tc.cmd, nil, "", fakeRisk)
 		got := cliGateTestAction(v)
 		if got != tc.want {
 			t.Errorf("%s\n  got %s, want %s (%+v)", tc.cmd, got, tc.want, v)
@@ -128,72 +131,8 @@ func TestLarkCLIProfileEnv(t *testing.T) {
 		`read LARKSUITE_CLI_PROFILE; lark-cli im +chat-list`,
 		`printenv LARKSUITE_CLI_PROFILE; LARKSUITE_CLI_PROFILE=other lark-cli im +chat-list`,
 	} {
-		if v := classifyLark(cmd, nil, "", fakeRisk); v.Deny != "" {
+		if v := larkgate.ClassifyLark(cmd, nil, "", fakeRisk); v.Deny != "" {
 			t.Errorf("%s: %s", cmd, v.Deny)
-		}
-	}
-}
-
-// Without a way to ask lark-cli (no lark.cli in the hub's config), every lark-cli command that is not one of its own
-// printing commands or named as a read (#11193) is confirmed.
-func TestLarkCLIGateWithoutRisk(t *testing.T) {
-	needsLarkGate(t)
-	v := classifyLark(`lark-cli im +chat-create --name x`, nil, "", nil)
-	if len(v.Calls) != 1 || larkDecision(proto.AssistantLark{}, v.Calls[0]) != "confirm" {
-		t.Fatalf("unknown risk should be confirmed: %+v", v)
-	}
-	v = classifyLark(`lark-cli im +chat-list`, nil, "", nil)
-	if len(v.Calls) != 1 || larkDecision(proto.AssistantLark{}, v.Calls[0]) != "allow" {
-		t.Fatalf("a list shortcut only reads: %+v", v)
-	}
-	v = classifyLark(`lark-cli skills list`, nil, "", nil)
-	if len(v.Calls) != 1 || larkDecision(proto.AssistantLark{}, v.Calls[0]) != "allow" {
-		t.Fatalf("skills list only prints: %+v", v)
-	}
-}
-
-// hub.json's lark_gate rules decide lark-cli commands before their risk level.
-func TestLarkCLIRules(t *testing.T) {
-	needsLarkGate(t)
-	rules := []proto.LarkRule{
-		{Method: "CLI", Path: "/im/+messages-send", Action: "allow"},
-		{Method: "CLI", Path: "/docs/**", Action: "deny"},
-	}
-	for cmd, want := range map[string]string{
-		`lark-cli im +messages-send --chat-id oc_x --text hi`: "allow",
-		`lark-cli docs +fetch --doc x`:                        "deny",
-		`lark-cli im +messages-reply --message-id om_x`:       "confirm",
-		`lark-cli im +chat-list`:                              "allow",
-	} {
-		v := classifyLark(cmd, nil, "", fakeRisk)
-		if len(v.Calls) != 1 {
-			t.Fatalf("%s: %+v", cmd, v)
-		}
-		if got := larkDecision(proto.AssistantLark{Rules: rules}, v.Calls[0]); got != want {
-			t.Errorf("%s: got %s, want %s", cmd, got, want)
-		}
-	}
-}
-
-// A command the gate cannot follow that runs lark-cli is confirmed whole, unless every lark-cli call in it reads.
-func TestLarkCLIInComplexCommands(t *testing.T) {
-	for cmd, write := range map[string]bool{
-		`for c in a b; do lark-cli im +messages-send --chat-id "$c" --text hi; done`:                                                                 true,
-		`for c in a b; do lark-cli "$CMD" --chat-id "$c"; done`:                                                                                      true,
-		`for c in a b; do lark-cli im +chat-list; done`:                                                                                              false,
-		`for id in a b c; do lark-cli calendar events get --params "{\"calendar_id\":\"primary\",\"event_id\":\"$id\"}" | jq -r '.' | head -3; done`: false,
-		`lark-cli im +messages-send --chat-id oc_x --text hi | python3 -c 'print(1)'`:                                                                true,
-		`lark-cli im +chat-list | python3 -c 'print(1)'`:                                                                                             false,
-		`for m in om_a om_b; do lark-cli im messages get --params "{\"message_id\":\"$m\"}"; done`:                                                   false,
-		`lark-cli im messages get --params '{"message_id":"om_x"}' | python3 -c 'print(1)'`:                                                          false,
-	} {
-		v := classifyLark(cmd, nil, "", fakeRisk)
-		if !v.Other {
-			t.Fatalf("%s: the gate should not decide it alone: %+v", cmd, v)
-		}
-		got := v.CliWrite || v.Unparsed && larkCLIRe.MatchString(cmd)
-		if got != write {
-			t.Errorf("%s: confirm whole = %v, want %v", cmd, got, write)
 		}
 	}
 }
@@ -201,8 +140,8 @@ func TestLarkCLIInComplexCommands(t *testing.T) {
 // The phone card shows what the write does and the command as typed.
 func TestLarkCLISummary(t *testing.T) {
 	needsLarkGate(t)
-	v := classifyLark(`lark-cli im +messages-send --chat-id oc_x --text "下午三点开会" && lark-cli im messages delete --params '{"message_id":"om_x"}' && lark-cli wiki +move --node x && lark-cli im +messages-reply --as bot --message-id om_y --text 收到`, nil, "", fakeRisk)
-	s := larkSummary(nil, v.Calls)
+	v := larkgate.ClassifyLark(`lark-cli im +messages-send --chat-id oc_x --text "下午三点开会" && lark-cli im messages delete --params '{"message_id":"om_x"}' && lark-cli wiki +move --node x && lark-cli im +messages-reply --as bot --message-id om_y --text 收到`, nil, "", fakeRisk)
+	s := larkgate.LarkSummary(nil, v.Calls)
 	for _, want := range []string{"以你的身份在飞书上发消息\nlark-cli im +messages-send --chat-id oc_x --text 下午三点开会",
 		"撤回消息（lark-cli 标为高风险）", "写文档（lark-cli 没给出风险等级）\nlark-cli wiki +move --node x",
 		"以机器人身份在飞书上回复消息\nlark-cli im +messages-reply --as bot --message-id om_y --text 收到"} {
@@ -221,7 +160,7 @@ func TestLarkCLIRiskProbe(t *testing.T) {
 	bin := writeExecutable(t, filepath.Join(dir, "lark-cli"), script)
 	n := &Node{dir: t.TempDir(), logger: log.New(io.Discard, "", 0)}
 	cfg := proto.AssistantLark{CLI: &proto.LarkCLI{Bin: bin, Profile: "work"}}
-	risk := n.larkCLIRisk(cfg)
+	risk := n.commands.Lookup(larkShellOutput).Risk(cfg)
 	for range 2 {
 		if r := risk([]string{"im", "+chat-list"}); r != "read" {
 			t.Fatalf("chat-list: %q", r)
@@ -254,23 +193,23 @@ func TestAssistantLarkEnvLarkCLI(t *testing.T) {
 		{"unconfigured", user, user, "", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("PATH", tc.path)
+			installTestToolPath(t, tc.path)
 			n := &Node{dir: t.TempDir(), bin: "personad"}
 			n.setPolicy(proto.AssistantLark{CLI: tc.cli}, time.Now())
 			cwd := t.TempDir()
-			env, release := n.assistantLarkEnv(cwd, testThread)
+			env, release := n.commandLaunch().Process(cwd, testThread)
 			defer release()
-			defer n.gates().close()
+			defer n.commandLink().Proxy().Close()
 			if got, want := envValue(env, "PATH"), sep+tc.want; !strings.HasSuffix(got, want) {
 				t.Errorf("PATH = %q, want suffix %q", got, want)
 			}
-			if _, ok := lookupEnv(env, "PERSONA_LARK_CLI_GATE"); ok || n.larkCLIRuntimeSession(testThread) || strings.Contains(strings.Join(env, "\n"), "_TOKEN=") {
+			if _, ok := lookupEnv(env, "PERSONA_LARK_CLI_GATE"); ok || n.commands.Proxies().Existing().AsksLarkCLI(testThread) || strings.Contains(strings.Join(env, "\n"), "_TOKEN=") {
 				t.Error("unexpected Lark CLI lease or token")
 			}
-			if _, err := os.Lstat(filepath.Join(n.assistantBin(cwd), "lark-cli")); !os.IsNotExist(err) {
+			if _, err := os.Lstat(filepath.Join(toolgate.AssistantBin(n.dir, n.home, cwd), "lark-cli")); !os.IsNotExist(err) {
 				t.Errorf("unexpected lark-cli wrapper: %v", err)
 			}
-			if got, ok := lookupEnv(env, larkProfileEnvName); got != tc.profile || ok != (tc.profile != "") {
+			if got, ok := lookupEnv(env, larkgate.LarkProfileEnvName); got != tc.profile || ok != (tc.profile != "") {
 				t.Errorf("profile = %q, present = %v", got, ok)
 			}
 		})
@@ -292,12 +231,12 @@ func TestAssistantLarkEnvWrapperCleanup(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			n := &Node{dir: t.TempDir()}
 			n.setPolicy(proto.AssistantLark{CLI: tc.cli}, time.Now())
-			cwd := n.assistantDirOf(".persona/assistant")
-			path := filepath.Join(n.assistantBin(cwd), "lark-cli")
+			cwd := assistantguest.AssistantDirOf(n.dir, n.home, ".persona/assistant")
+			path := filepath.Join(toolgate.AssistantBin(n.dir, n.home, cwd), "lark-cli")
 			writeFile(t, path, tc.content)
-			_, release := n.assistantLarkEnv(cwd, "")
+			_, release := n.commandLaunch().Process(cwd, "")
 			release()
-			n.gates().close()
+			n.commandLink().Proxy().Close()
 			if got, err := os.ReadFile(path); tc.remove && !os.IsNotExist(err) || !tc.remove && (err != nil || string(got) != tc.content) {
 				t.Fatalf("after cleanup: %q, %v", got, err)
 			}
@@ -312,11 +251,11 @@ func TestLarkCLIRiskLive(t *testing.T) {
 		t.Skip("set PERSONA_LIVE_LARK_CLI=1 to ask the real lark-cli")
 	}
 	n := &Node{dir: t.TempDir(), logger: log.New(io.Discard, "", 0)}
-	risk := n.larkCLIRisk(proto.AssistantLark{CLI: &proto.LarkCLI{Bin: os.Getenv("PERSONA_LARK_CLI")}})
+	risk := n.commands.Lookup(larkShellOutput).Risk(proto.AssistantLark{CLI: &proto.LarkCLI{Bin: os.Getenv("PERSONA_LARK_CLI")}})
 	for cmd, want := range map[string]string{
 		"im +chat-list": "read", "im +messages-search": "read", "docs +fetch": "read", "calendar +agenda": "read",
 		"im +messages-send": "write", "im +messages-reply": "write", "im messages delete": "high-risk-write",
-		"im messages get": larkCLIMissing, // no such method in lark-cli 1.0.98 (#10845)
+		"im messages get": larkgate.LarkCLIMissing, // no such method in lark-cli 1.0.98 (#10845)
 	} {
 		if got := risk(strings.Fields(cmd)); got != want {
 			t.Errorf("%s: lark-cli says %q, the gate expects %q", cmd, got, want)
@@ -334,17 +273,17 @@ func TestParseLoginPATH(t *testing.T) {
 		{"an empty PATH is an answer", "__PERSONA_LOGIN_PATH__\n", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := strings.Join(parseLoginPATH([]byte(tc.out)), ":"); got != tc.want {
+			if got := strings.Join(larkgate.ParseLoginPATH([]byte(tc.out)), ":"); got != tc.want {
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})
 	}
-	if got := parseLoginPATH([]byte("no marker here\n")); got != nil {
+	if got := larkgate.ParseLoginPATH([]byte("no marker here\n")); got != nil {
 		t.Fatalf("no marked line: %q", got)
 	}
 }
 
-func cliGateTestAction(v larkVerdict) string {
+func cliGateTestAction(v larkgate.LarkVerdict) string {
 	switch {
 	case v.Deny != "":
 		return "deny"
@@ -353,7 +292,7 @@ func cliGateTestAction(v larkVerdict) string {
 	}
 	got := "allow"
 	for _, c := range v.Calls {
-		if larkDecision(proto.AssistantLark{}, c) == "confirm" {
+		if larkgate.LarkDecision(proto.AssistantLark{}, c) == "confirm" {
 			got = "confirm"
 		}
 	}

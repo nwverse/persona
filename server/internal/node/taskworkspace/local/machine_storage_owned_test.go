@@ -4,7 +4,6 @@ package local
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,7 +24,6 @@ type ownedWorktreeTestHost struct {
 }
 
 func (h *ownedWorktreeTestHost) RealPath(p string) (string, error)  { return realPath(p), nil }
-func (h *ownedWorktreeTestHost) VisiblePath(p string) string        { return p }
 func (h *ownedWorktreeTestHost) OffLimits(string) error             { return nil }
 func (h *ownedWorktreeTestHost) OffLimitsResolved(string) error     { return nil }
 func (h *ownedWorktreeTestHost) GuardRepoPath(string, string) error { return nil }
@@ -41,26 +39,18 @@ func (h *ownedWorktreeTestHost) AgentRunningIn(dir string) (string, string, bool
 	}
 	return "", "", false
 }
-func (h *ownedWorktreeTestHost) WorkspaceTerminalIn(dir string) bool {
-	return h.termIn != "" && realPath(dir) == realPath(h.termIn)
+func (h *ownedWorktreeTestHost) WorkspacePaneCwds() []string {
+	if h.termIn != "" {
+		return []string{h.termIn}
+	}
+	return nil
 }
-func (h *ownedWorktreeTestHost) CheckoutOwner(string) string              { return "" }
-func (h *ownedWorktreeTestHost) Refresh(context.Context) error            { return nil }
-func (h *ownedWorktreeTestHost) RuntimeSessions() []proto.Session         { return nil }
-func (h *ownedWorktreeTestHost) Sessions(context.Context) []proto.Session { return nil }
+func (h *ownedWorktreeTestHost) WorkspaceAgent(string) (string, string)         { return "", "" }
+func (h *ownedWorktreeTestHost) Refresh(context.Context) error                  { return nil }
+func (h *ownedWorktreeTestHost) RuntimeSessions() []proto.Session               { return nil }
+func (h *ownedWorktreeTestHost) Sessions(context.Context, bool) []proto.Session { return nil }
 func (h *ownedWorktreeTestHost) AgentCwd(context.Context, string, string) (string, bool) {
 	return "", false
-}
-func (h *ownedWorktreeTestHost) DesktopLauncher(string) bool { return false }
-func (h *ownedWorktreeTestHost) StartFailed(error) bool      { return false }
-func (h *ownedWorktreeTestHost) LaunchStopped(context.Context, string, string, bool, bool) bool {
-	return true
-}
-func (h *ownedWorktreeTestHost) StartSession(context.Context, json.RawMessage) (*proto.Session, any, error) {
-	return nil, nil, nil
-}
-func (h *ownedWorktreeTestHost) GitCall(context.Context, string, json.RawMessage) (any, error) {
-	return nil, nil
 }
 func (h *ownedWorktreeTestHost) LocalStatus(ctx context.Context, path string) (proto.WorktreeStatus, error) {
 	repo, err := RepoAt(ctx, path)
@@ -94,8 +84,6 @@ func (h *ownedWorktreeTestHost) RemoveWorktree(ctx context.Context, path string)
 	return proto.WorktreeRemoved{Removed: true}, nil
 }
 func (h *ownedWorktreeTestHost) WorktreeOpened(context.Context, host.Host, *host.Created) {}
-func (h *ownedWorktreeTestHost) Unsupported(host.Host) error                              { return nil }
-func (h *ownedWorktreeTestHost) PaneID(p string) string                                   { return p }
 
 func runOwnedGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
@@ -163,7 +151,7 @@ func TestOwnedWorktreeInventoryAndSafeReclaim(t *testing.T) {
 
 	th := &ownedWorktreeTestHost{home: home}
 	var state State
-	svc := New(&state, home, dataDir, nil, false, th)
+	svc := newTestService(&state, home, dataDir, nil, false, th)
 
 	report, err := svc.MachineGitStorage(ctx, struct{}{})
 	if err != nil {

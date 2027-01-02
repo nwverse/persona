@@ -9,7 +9,6 @@ import (
 	"errors"
 	"io"
 	"io/fs"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -589,7 +588,7 @@ func (e *Engine) projectDetail(d *Detail) (*Project, error) {
 	s := e.Store
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
-	raw, err := os.ReadFile(s.entityPath(KindProject, d.ID))
+	raw, err := s.readFileOpened(s.entityPath(KindProject, d.ID))
 	if err != nil {
 		return nil, ErrNotFound
 	}

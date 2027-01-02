@@ -1,5 +1,27 @@
 import Foundation
 import Observation
+import PersonaAppCore
+import PersonaWire
+
+private extension HubLink {
+    /// Take the API snapshot after capability discovery. Otherwise a complete query can fall back
+    /// to an unbounded GET and a window can miss counts and hierarchy. Keep HTTP usable if the
+    /// socket never answers. Observation wakes all waiting pages as soon as this link says hello.
+    func waitForSessionListHello() async throws {
+        guard !isDemo, isAwaitingHello else { return }
+        let (events, signal) = AsyncStream<Void>.makeStream()
+        withObservationTracking {
+            _ = isAwaitingHello
+        } onChange: { signal.finish() }
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(1))
+            signal.finish()
+        }
+        defer { timeout.cancel() }
+        for await _ in events {}
+        try Task.checkCancellation()
+    }
+}
 
 /// The Agents list's window is separate from the detail/session index. Filtering one list must not erase open chats.
 @MainActor @Observable final class RuntimeSessionLists {
@@ -27,10 +49,19 @@ import Observation
     /// before the separate counts request finishes (#13524).
     @ObservationIgnored private var unreadAtCounts: [String: (generation: UInt64, revision: String?, parents: [SessionKey: Session])] = [:]
     private var hintWindowLength: Duration { inSight.isEmpty ? HintWindow.length : HintWindow.inSight }
+    /// How far apart the sections' and the headings' counts read for hints while no Agents list is in sight. Only that
+    /// list shows them; the hub's list itself, which the Persona page's conversations and dock come from, keeps
+    /// `HintWindow.length`. With every expanded section and heading reading once a two-second window, a busy fleet's
+    /// hints kept the session requests going while the owner stayed on the Persona page. Coming into sight releases
+    /// them at once (`listInSight`).
+    nonisolated static let agentsOnlyOutOfSight: Duration = .seconds(10)
+    private var agentsOnlyWindowLength: Duration { inSight.isEmpty ? Self.agentsOnlyOutOfSight : HintWindow.inSight }
     /// Builds the hint windows of the lists, sections and counts here; a unit test builds them on a clock it moves.
     @ObservationIgnored var makeHintWindow: @MainActor (_ length: @escaping @MainActor () -> Duration) -> HintWindow = { HintWindow(length: $0) }
     /// A hint window whose length follows whether an Agents list is in sight.
     func hintWindow() -> HintWindow { makeHintWindow { [weak self] in self?.hintWindowLength ?? .zero } }
+    /// The hint window of what only the Agents list shows (its sections, its headings' counts).
+    func agentsOnlyHintWindow() -> HintWindow { makeHintWindow { [weak self] in self?.agentsOnlyWindowLength ?? .zero } }
 
     /// An Agents list came into sight or went out of it. Coming in, the reads waiting for their windows go at once: a
     /// page out of sight lands what came as soon as it is seen (docs/apple/ios-state.md "Timely").
@@ -93,25 +124,29 @@ import Observation
         if let list = lists[link.group] { return list }
         let group = link.group
         let list = SessionListModel<Session>(id: { $0.id }, removalID: { SessionListIdentity.runtime($0, group: group)?.path },
-            fetch: { [weak link] query, cursor, since in
-                guard let link else { throw CancellationError() }
+            fetch: { [weak link, weak model] query, cursor, since in
+                guard let link, let model else { throw CancellationError() }
+                if cursor == nil { try await link.waitForSessionListHello() }
                 var api = link.api
                 // A filtered root still needs every quick-filter count, not only the selected state's membership.
                 // Its separate counts read clears state below; an unfiltered root can use counts with the page.
                 api.sessionsPageCounts = api.sessionsPageCounts && query.state.isEmpty
                 // The Agents list draws its spaces in the hub's order (#19150); a section's pages need none.
                 api.sessionsSpaceOrder = link.features.contains(SpaceOrder.feature)
-                return try await api.sessionListPage(query, cursor: cursor, since: since)
+                return try await model.sessionPage(query, cursor: cursor, since: since, of: api)
             }, counts: { [weak link] query in
                 guard let link else { throw CancellationError() }
                 var query = query
                 query.state = "" // all quick-filter counts under the same machine/search scope
                 return try await link.api.sessionListCounts(query)
             }, hintWindow: hintWindow())
+        var wasPaged = false
         list.changed = { [weak model, weak list] rows in
             guard let model, let list else { return }
+            defer { wasPaged = list.paged }
             if list.paged {
                 model.landSessionSummaries(rows, group: group)
+                if !wasPaged { model.refreshHeldSessionDetails(group) }
             } else {
                 // The query's manager filter (empty: every manager). A held other-manager chat is kept only when this
                 // landing filtered it out (#8748); an unfiltered landing still drops a missing row.
@@ -127,6 +162,11 @@ import Observation
             if group == model.hub?.group { model.followNeedsYou() }
         }
         list.outside = { [weak model] rows in model?.landSessionSummaries(rows, group: group) }
+        list.changedRows = { [weak model, weak list] rows in
+            guard let model, let list else { return }
+            model.landSessionDelta(rows, of: list.rows, group: group)
+            if group == model.hub?.group { model.followNeedsYou() }
+        }
         lists[group] = list
         return list
     }
@@ -316,18 +356,23 @@ import Observation
         // Bounded independently of the hub's cursor retention.
         if sections.count >= 24 { return }
         let page = SessionListModel<Session>(id: { $0.id }, removalID: { SessionListIdentity.runtime($0, group: scope.hub)?.path },
-            fetch: { [weak link] query, cursor, since in
-                guard let link else { throw CancellationError() }
-                return try await link.api.sessionListPage(query, cursor: cursor, since: since)
+            fetch: { [weak link, weak model] query, cursor, since in
+                guard let link, let model else { throw CancellationError() }
+                if cursor == nil { try await link.waitForSessionListHello() }
+                return try await model.sessionPage(query, cursor: cursor, since: since, of: link.api)
             }, counts: { [weak link] query in
                 guard let link else { throw CancellationError() }
                 return try await link.api.sessionListCounts(query)
-            }, hintWindow: hintWindow())
+            }, hintWindow: agentsOnlyHintWindow())
         page.changed = { [weak model, weak page] rows in
             guard let model, let page else { return }
             model.landSessionSummaries(rows, group: scope.hub)
         }
         page.outside = { [weak model] rows in model?.landSessionSummaries(rows, group: scope.hub) }
+        page.changedRows = { [weak model, weak page] rows in
+            guard let model, let page else { return }
+            model.landSessionDelta(rows, of: page.rows, group: scope.hub)
+        }
         sections[scope] = page
         await page.select(scope.query)
     }
@@ -372,7 +417,7 @@ import Observation
         if let held = countsHints[group] { countsHints[group] = held == nil || revision == nil ? .some(nil) : revision }
         else { countsHints[group] = .some(revision) }
         guard countsReads[group] == nil else { return }
-        let window = countsWindows[group] ?? hintWindow()
+        let window = countsWindows[group] ?? agentsOnlyHintWindow()
         countsWindows[group] = window
         countsReads[group] = Task { [weak self] in
             do { try await window.enter() } catch { return }
@@ -408,20 +453,34 @@ extension AppModel {
     /// equal, so nothing that reads the sessions redraws (#4683).
     func landSessionSummaries(_ rows: [Session], group: String) {
         let rows = keepingUndeletedConversations(rows)
+        botBlocks.know(sessions: rows, group: group)
         // Merge against the raw unfolded rows in `sessionsByMachine`, not folded `allSessions`: otherwise a folded
         // `.unread` state from a side session would overwrite the parent's own raw state on a later page landing (#13524).
-        let old = sessionsByMachine.values.flatMap { $0 }.filter { $0.group == group }
-        let index = Dictionary(old.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
-        let incoming = rows.map { $0.preservingDetails(from: index[$0.key]) }
+        // Only the computers the rows are of: the others' lists are left as they are, not copied and compared (#50715).
+        var updates: [MachineRef: [Session]] = [:]
+        for (ref, rows) in Dictionary(grouping: rows, by: \.machineRef) {
+            let old = sessionsByMachineNow[ref] ?? []
+            let asked = Set(rows.map(\.sessionID))
+            var held: [String: Session] = [:]
+            for row in old where asked.contains(row.sessionID) && held[row.sessionID] == nil { held[row.sessionID] = row }
+            updates[ref] = Self.merging(rows.map { $0.preservingDetails(from: held[$0.sessionID]) }, into: old)
+        }
         if heldRetryRestoration != nil || !heldRetryReceipts.isEmpty {
             reconcileHeldRetries(Dictionary(grouping: rows.filter { $0.undelivered != nil }, by: \.machineRef))
         }
-        applySessions(Dictionary(grouping: Self.merging(incoming, into: old), by: \.machineRef), complete: false)
+        applySessions(updates, complete: false, summaries: true)
         // The lists' rows changed: a pending card's session they no longer hold is looked up (hidden, or off the page),
         // and the counts read the cards again.
         rememberListedRows(group)
         lookUpCardSessions()
         countBadges()
+    }
+
+    /// A window's delta: only the rows it brought (`SessionListModel.changedRows`). While held messages wait to be
+    /// settled against the lists, the whole `window` lands, as they are settled by rows that did not change too.
+    func landSessionDelta(_ rows: [Session], of window: [Session], group: String) {
+        let settling = heldRetryRestoration != nil || !heldRetryReceipts.isEmpty
+        landSessionSummaries(settling ? rows + window : rows, group: group) // the first copy of a row wins
     }
 
     /// `old` with each row `incoming` has replaced where it is (one copy), then the rows it did not have, in their order.

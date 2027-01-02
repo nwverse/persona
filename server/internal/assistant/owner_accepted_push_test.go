@@ -1,10 +1,11 @@
 package assistant
 
 import (
-	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
-	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 )
 
 func TestOwnerAcceptedPush(t *testing.T) {

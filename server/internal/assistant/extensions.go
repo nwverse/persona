@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/appointments"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/exttranscribe"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
@@ -88,7 +89,7 @@ func (s *Service) startReviewConversation(ctx context.Context, review assistantw
 	if strings.TrimSpace(brief) == "" {
 		return "", ""
 	}
-	sess, err := s.startConversation(ctx, startParams{Text: brief, Origin: OriginWeeklyReview, OriginRef: string(review),
+	sess, err := s.startConversation(ctx, startParams{Text: brief, Origin: conversationhistory.OriginWeeklyReview, OriginRef: string(review),
 		Source: &proto.MessageSource{Kind: proto.SourceWeeklyReview, Title: topic}})
 	if err != nil {
 		s.logf("assistant: the review meeting's conversation for %s: %v", review, err)
@@ -101,11 +102,11 @@ func (s *Service) startReviewConversation(ctx context.Context, review assistantw
 func (host appointmentHost) request(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	store, _ := host.service.store().(appointments.Store)
 	cfg := host.service.settings(ctx)
-	return appointments.Request(ctx, method, params, host, store, cfg.todosV2QuietHours(), zoneOf(cfg.Timezone), host.service.lang(ctx))
+	return appointments.Request(ctx, method, params, host, store, cfg.todosV2QuietHours(), cfg.Zone.Location(), host.service.lang(ctx))
 }
 
 func (host appointmentHost) Ask(ctx context.Context, summary string, raw json.RawMessage) (string, error) {
-	card, err := host.service.ownerSettingsCard(ctx, appointments.CardPrefix, summary, raw, proto.DecisionOwnerKnows)
+	card, err := host.service.OwnerSettingsCard(ctx, appointments.CardPrefix, summary, raw, proto.DecisionOwnerKnows)
 	if err == nil {
 		host.service.tellApps(card)
 	}
@@ -210,7 +211,7 @@ func (s *Service) SetExtensions(e ExtensionTools) {
 	}
 	s.transcriptionReady.Reset()
 	s.setMemorySources(e) // the memory extensions' entries (memory_extension_source.go)
-	s.approvalDurable().SetExtensions(e)
+	s.Durable().SetExtensions(e)
 }
 
 // AskCard is askHub for the extensions in this process: a card of theirs (a mail send, Cua's apps, persona_settings),
@@ -225,7 +226,7 @@ func (s *Service) AskPreparedCard(ctx context.Context, ix proto.Interaction, op 
 	ix.SenderOptions, ix.DefaultSender = nil, ""
 	outboundvoice.ScrubIngress(&ix)
 	exttools.PrepareCard(s.ext, &ix, &op, outboundVoiceGateMode(s, ctx), s.lang(ctx))
-	return s.waitPreparedCard(ctx, ix, op)
+	return preparedFor(s).Wait(ctx, ix, op)
 }
 
 func (b *BusHub) applyPreparedHub(ctx context.Context, interactionID string, r proto.Resolution) (string, error) {
@@ -273,14 +274,14 @@ func (b *BusHub) askPreparedHub(ctx context.Context, ix proto.Interaction, repla
 			b.discardPreparedHub(ctx, ix.ID, status)
 		},
 	}
-	return b.svc.waitPreparedCard(ctx, ix, op)
+	return preparedFor(b.svc).Wait(ctx, ix, op)
 }
 
 // mainMachine is where the assistant's conversations run (the extensions give only it the skills' gated commands).
 func (s *Service) mainMachine(ctx context.Context) string { return s.settings(ctx).MachineID }
 
 // userTZ is the user's time zone by name, "" while it is not known.
-func (s *Service) userTZ() string { return s.settings(context.Background()).Timezone }
+func (s *Service) userTZ() string { return s.settings(context.Background()).Zone.Name() }
 
 // toolsNow are the assistant's tools (a connector's may not shadow one).
 func (s *Service) toolsNow() []proto.Tool {

@@ -4,6 +4,7 @@ import Synchronization
 import Testing
 @testable import Persona
 import PersonaWire
+import PersonaExtensionWire
 
 @MainActor
 struct ChatStoreTests {
@@ -64,6 +65,7 @@ struct ChatStoreTests {
         model.unsubscribe(key, by: another)
         await CacheWrites.drain()
         let reopened = ChatStore(key: key, cacheFolder: folder)
+        await reopened.waitForCachedHistoryLoad()
         #expect(reopened.items == [first, second])
         #expect(reopened.covered == 3)
     }
@@ -102,6 +104,7 @@ struct ChatStoreTests {
         let file = folder.appending(path: ChatCache.folder).appending(path: "cache_reopen.json")
         let originalBytes = try Data(contentsOf: file)
         let store = model.chat(key)
+        await store.waitForCachedHistoryLoad()
         let writerGate = DispatchSemaphore(value: 0)
         CacheWrites.enqueue { _ = writerGate.wait(timeout: .now() + 5) }
         defer { writerGate.signal() }
@@ -135,6 +138,7 @@ struct ChatStoreTests {
         let second = item(2, .text, text: "Old second item")
         ChatCache.save(key, items: [first], hasMore: false, history: "old", covered: 1, in: folder)
         let store = ChatStore(key: key, cacheFolder: folder)
+        await store.waitForCachedHistoryLoad()
         if pendingOldSnapshot {
             // Leave a scheduled write that will read the store's state when it runs.
             store.apply([second], span: ItemSpan(history: "old", from: 1, to: 2))
@@ -146,6 +150,7 @@ struct ChatStoreTests {
         store.flushCache()
         await CacheWrites.drain()
         let firstReopen = ChatStore(key: key, cacheFolder: folder)
+        await firstReopen.waitForCachedHistoryLoad()
         let oldItems = pendingOldSnapshot ? [first, second] : [first]
         #expect(firstReopen.items == oldItems)
         #expect(firstReopen.history == "old" && firstReopen.covered == oldItems.count)
@@ -161,6 +166,7 @@ struct ChatStoreTests {
         store.flushCache()
         await CacheWrites.drain()
         let secondReopen = ChatStore(key: key, cacheFolder: folder)
+        await secondReopen.waitForCachedHistoryLoad()
         #expect(secondReopen.items == [replacement])
         #expect(secondReopen.history == "new" && secondReopen.covered == 5)
 
@@ -177,6 +183,7 @@ struct ChatStoreTests {
         let old = item(1, .text, text: "First")
         ChatCache.save(key, items: [old], hasMore: false, in: folder)
         let store = ChatStore(key: key, cacheFolder: folder)
+        await store.waitForCachedHistoryLoad()
         let waitForRemoval = DispatchSemaphore(value: 0)
         CacheWrites.enqueue { _ = waitForRemoval.wait(timeout: .now() + 5) }
         store.apply([item(2, .text, text: "Second")], span: ItemSpan(history: "old", from: 1, to: 2))
@@ -244,7 +251,7 @@ struct ChatStoreTests {
         #expect(Set(left) == Set(others))
     }
 
-    @Test func duplicateCachedIDsDoNotCrashWhenBacklogRepeatsThem() throws {
+    @Test func duplicateCachedIDsDoNotCrashWhenBacklogRepeatsThem() async throws {
         let key = SessionKey(machineID: "test", sessionID: UUID().uuidString)
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -252,6 +259,7 @@ struct ChatStoreTests {
         let cached = item(1, .text, text: "cached")
         ChatCache.save(key, items: [cached, cached], hasMore: false, in: folder)
         let s = ChatStore(key: key, cacheFolder: folder)
+        await s.waitForCachedHistoryLoad()
         var fresh = cached
         fresh.text = "fresh"
         #expect(s.apply([fresh], span: ItemSpan(history: "h", from: nil, to: 1), backlog: true, hasMore: false) == .none)
@@ -269,7 +277,7 @@ struct ChatStoreTests {
         #expect(s.items.first?.text == "newest")
     }
 
-    @Test func duplicateCachedIDsKeepTheNewestCopyBeforeAnEmptyMerge() throws {
+    @Test func duplicateCachedIDsKeepTheNewestCopyBeforeAnEmptyMerge() async throws {
         let key = SessionKey(machineID: "test", sessionID: UUID().uuidString)
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -281,6 +289,7 @@ struct ChatStoreTests {
         newest.supervisionUser = nil
         ChatCache.save(key, items: [old, newest], hasMore: false, in: folder)
         let s = ChatStore(key: key, cacheFolder: folder)
+        await s.waitForCachedHistoryLoad()
         s.merge([])
         #expect(s.items.count == 1)
         #expect(s.items.first?.text == "newest")
@@ -298,6 +307,7 @@ struct ChatStoreTests {
         newest.text = "newest"
         ChatCache.save(key, items: [old, answer, newest], hasMore: false, in: folder)
         let s = ChatStore(key: key, cacheFolder: folder)
+        await s.waitForCachedHistoryLoad()
         s.merge([])
         #expect(s.items.map(\.id) == ["1#0", "2#0"])
         for _ in 0..<50 where s.isRebuilding { try await Task.sleep(for: .milliseconds(20)) }
@@ -325,6 +335,7 @@ struct ChatStoreTests {
         let replay = [call, result, picture, answer]
         ChatCache.save(key, items: replay + replay, hasMore: false, in: folder)
         let s = ChatStore(key: key, cacheFolder: folder)
+        await s.waitForCachedHistoryLoad()
         let span = ItemSpan(history: "h", from: nil, to: 4)
         #expect(s.apply(replay, span: span, backlog: true, hasMore: false) == .none)
         #expect(s.apply(replay, span: span, backlog: true, hasMore: false) == .none)
@@ -1203,6 +1214,7 @@ struct TurnTests {
         let cachedItems = [dated(1, at: yesterday, role: "user", text: "Yesterday"), dated(2, at: yesterday.addingTimeInterval(30), text: "Reply")]
         ChatCache.save(cachedKey, items: cachedItems, hasMore: true, history: "hc", covered: 2, in: folder)
         let cached = ChatStore(key: cachedKey, cacheFolder: folder)
+        await cached.waitForCachedHistoryLoad()
         #expect(!cached.blocksWindow.anchored && !cached.unanchoredFeedSettled)
         #expect(feedWindow(for: cached).holdUnanchored)
 
@@ -1245,6 +1257,7 @@ struct TurnTests {
 
         // 4. Cached store whose authoritative empty replacement clears stale blocks waits for rebuild before settling.
         let cleared = ChatStore(key: cachedKey, cacheFolder: folder)
+        await cleared.waitForCachedHistoryLoad()
         cleared.replace(with: [], hasMore: false, span: ItemSpan(history: "hc2", from: nil, to: 0))
         #expect(cleared.isRebuilding && !cleared.blocksWindow.anchored && feedWindow(for: cleared).holdUnanchored)
         for _ in 0..<50 where cleared.isRebuilding { try await Task.sleep(for: .milliseconds(20)) }
@@ -1663,7 +1676,7 @@ struct CommittedWatermarkTests {
         #expect(clipped == ChatCache.Snapshot(items: Array(live.prefix(2)), hasMore: true, history: "h", covered: 40))
     }
 
-    @Test func chatCacheSelfHealsLegacyDuplicateUserProjectionsWithoutAffectingHealthyLines() throws {
+    @Test func chatCacheSelfHealsLegacyDuplicateUserProjectionsWithoutAffectingHealthyLines() async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "duplicate-repair-\(UUID())", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -1692,6 +1705,7 @@ struct CommittedWatermarkTests {
         ChatCache.save(key, items: polluted, hasMore: false, history: "h", covered: 42, in: folder)
         let restored = ChatStore(key: key, cacheFolder: folder)
         defer { restored.stopCaching() }
+        await restored.waitForCachedHistoryLoad()
         #expect(restored.items.map(\.id) == ["39#0", "40#0"])
         #expect(restored.covered == 40)
 
@@ -2415,5 +2429,135 @@ struct CommittedWatermarkTests {
             makeItem("41@tied#0", seq: 41, role: "user", kind: .text, text: "Continue", clientMsgID: tiedPending.id.uuidString),
         ], hasMore: false, span: ItemSpan(history: "h1", from: nil, to: 41))
         #expect(store.pending.isEmpty)
+    }
+
+    @Test func twoStageCacheMergePreservesLiveHasMoreUnlessContiguousEarlierItemsRestore() {
+        let key = SessionKey(machineID: "m1", sessionID: "path-a-warmup-\(UUID().uuidString)")
+        let liveItems = [
+            makeItem("2738#0", seq: 2738, role: "user", text: "tail-start"),
+            makeItem("2824#0", seq: 2824, role: "user", text: "latest"),
+        ]
+        let existingRevs = Dictionary(uniqueKeysWithValues: liveItems.map { ($0.id, 1) })
+
+        // 1. Stale `.json` with `fullHasMore == false` and NO items earlier than `liveItems.first` must NOT clobber
+        //    live `hasMore == true`.
+        let staleSameWindow = ChatStore.CachedHistoryMergeInput(
+            key: key, history: "h1", liveItems: liveItems, existingItemRevisions: existingRevs,
+            rebuildRevision: 1, existingBranchGroups: [:], droppedIDs: [], openedFoldEnds: [:],
+            clearFloorSeq: 2056, covered: 2824, hasMore: true, hasAuthoritativeStart: false,
+            loadedOnce: true, anchored: true, partial: false,
+            fullItems: [makeItem("2738#0", seq: 2738, role: "user", text: "tail-start")],
+            fullHasMore: false, fullCovered: 2820, fullClearFloorSeq: 2056
+        )
+        #expect(ChatStore.computeCachedFullHistoryMerge(staleSameWindow) == nil)
+
+        // 2. Stale `.json` with older items that leave a gap before `liveItems.first` (`fullCovered < 2737`) must also
+        //    keep `hasMore == true` so the gap can still load.
+        let gappedFull = ChatStore.CachedHistoryMergeInput(
+            key: key, history: "h1", liveItems: liveItems, existingItemRevisions: existingRevs,
+            rebuildRevision: 1, existingBranchGroups: [:], droppedIDs: [], openedFoldEnds: [:],
+            clearFloorSeq: 2056, covered: 2824, hasMore: true, hasAuthoritativeStart: false,
+            loadedOnce: true, anchored: true, partial: false,
+            fullItems: [makeItem("2600#0", seq: 2600, role: "user", text: "older-gapped")],
+            fullHasMore: false, fullCovered: 2700, fullClearFloorSeq: 2056
+        )
+        let gappedPrepared = ChatStore.computeCachedFullHistoryMerge(gappedFull)
+        #expect(gappedPrepared != nil)
+        #expect(gappedPrepared?.hasMore == true)
+
+        // 3. Contiguous `.json` genuinely restoring earlier items up to `liveItems.first` honors `fullHasMore == false`.
+        let contiguousFull = ChatStore.CachedHistoryMergeInput(
+            key: key, history: "h1", liveItems: liveItems, existingItemRevisions: existingRevs,
+            rebuildRevision: 1, existingBranchGroups: [:], droppedIDs: [], openedFoldEnds: [:],
+            clearFloorSeq: 2056, covered: 2824, hasMore: true, hasAuthoritativeStart: false,
+            loadedOnce: false, anchored: false, partial: false,
+            fullItems: [
+                makeItem("2057#0", seq: 2057, role: "user", text: "earliest"),
+                makeItem("2738#0", seq: 2738, role: "user", text: "tail-start"),
+            ],
+            fullHasMore: false, fullCovered: 2738, fullClearFloorSeq: 2056
+        )
+        let contiguousPrepared = ChatStore.computeCachedFullHistoryMerge(contiguousFull)
+        #expect(contiguousPrepared?.hasMore == false)
+        #expect(contiguousPrepared?.items.first?.seq == 2057)
+    }
+
+    @Test func mergeNativeRestoresHasMoreWhenReachingStartAfterLoadedOnceWithFewerFoldedItems() {
+        let store = ChatStore(key: SessionKey(machineID: "m1", sessionID: "path-a-merge-hasmore-\(UUID().uuidString)"))
+        defer { store.stopCaching() }
+
+        // Seed an already-loaded tail window (`loadedOnce == true`, `hasMore == false`) with 4 unfolded items.
+        let initial = [
+            makeItem("2738#0", seq: 2738, role: "user", text: "start"),
+            makeItem("2739#0", seq: 2739, kind: .thinking, text: "step 1"),
+            makeItem("2740#0", seq: 2740, kind: .thinking, text: "step 2"),
+            makeItem("2741#0", seq: 2741, text: "reply"),
+        ]
+        #expect(store.apply(initial, span: ItemSpan(history: "h1", from: nil, to: 2741), backlog: true, hasMore: false) == .none)
+        #expect(store.loadedOnce && !store.hasMore && store.items.count == 4)
+
+        // Authoritative folded tail page has fewer items (2 < 4) but reaches our oldest seq (2738) with `hasMore: true`.
+        let foldedTail = [
+            makeItem("2738#0", seq: 2738, role: "user", text: "start"),
+            makeItem("2741#0", seq: 2741, text: "reply"),
+        ]
+        #expect(store.apply(
+            foldedTail,
+            span: ItemSpan(history: "h1", from: 2737, to: 2741, clearFloorSeq: 2056),
+            backlog: true,
+            hasMore: true
+        ) == .none)
+        #expect(store.hasMore, "authoritative backlog reaching oldest item must restore hasMore == true")
+
+        // Conversely, once full history from seq 1 is loaded (`hasMore == false`), a shorter reconnect tail that does
+        // NOT reach seq 1 must keep `hasMore == false`.
+        let full = ChatStore(key: SessionKey(machineID: "m1", sessionID: "path-a-full-keep-\(UUID().uuidString)"))
+        defer { full.stopCaching() }
+        let allItems = (1...6).map { makeItem("\($0)#0", seq: $0, role: $0 % 2 == 1 ? "user" : "assistant", text: "m-\($0)") }
+        #expect(full.apply(allItems, span: ItemSpan(history: "h2", from: nil, to: 6), backlog: true, hasMore: false) == .none)
+        #expect(!full.hasMore)
+        let shortReconnect = [allItems[4], allItems[5]]
+        #expect(full.apply(shortReconnect, span: ItemSpan(history: "h2", from: nil, to: 6), backlog: true, hasMore: true) == .none)
+        #expect(!full.hasMore, "reconnect tail that does not reach oldest loaded seq must not flip hasMore back to true")
+    }
+
+    @Test func clearFlooredSubscribeBacklogRoutesAsLatestTailAndCompletesReload() {
+        let clearSpan = ItemSpan(history: "h-clear", from: 2737, to: 2824, clearFloorSeq: 2056)
+        #expect(ChatStore.isLatestTailBacklog(backlog: true, hasMore: true, span: clearSpan))
+        #expect(ChatStore.isLatestTailBacklog(backlog: true, hasMore: false, span: clearSpan))
+        #expect(!ChatStore.isLatestTailBacklog(backlog: true, hasMore: nil, span: clearSpan))
+        #expect(!ChatStore.isLatestTailBacklog(backlog: false, hasMore: true, span: clearSpan))
+
+        // 1. Degraded fallback on a cleared conversation is replaced cleanly when the clear-floored WS backlog arrives
+        //    with non-nil `from_seq` and `has_more: true`.
+        let store = ChatStore(key: SessionKey(machineID: "m1", sessionID: "path-a-clear-tail-\(UUID().uuidString)"))
+        defer { store.stopCaching() }
+        let fallbackItem = makeItem("2820#0", seq: 2820, role: "user", text: "fallback")
+        #expect(store.apply([fallbackItem], span: ItemSpan(history: "h-clear", from: 2819, to: 2820, clearFloorSeq: 2056),
+                            backlog: true, hasMore: true, fallback: true) == .none)
+        #expect(!store.anchored && store.partial)
+
+        let tailItems = [
+            makeItem("2738#0", seq: 2738, role: "user", text: "tail-start"),
+            makeItem("2824#0", seq: 2824, role: "user", text: "latest"),
+        ]
+        #expect(store.apply(tailItems, span: clearSpan, backlog: true, hasMore: true) == .none)
+        #expect(store.anchored && !store.partial && store.loadedOnce && store.hasMore)
+        #expect(store.items.map(\.seq) == [2738, 2824])
+        #expect(store.covered == 2824)
+
+        // 2. While `reloadingHistory` is pending on a cleared conversation, a clear-floored tail backlog with non-nil
+        //    `from_seq` completes the reload instead of being ignored.
+        let reloadStore = ChatStore(key: SessionKey(machineID: "m1", sessionID: "path-a-clear-reload-\(UUID().uuidString)"))
+        defer { reloadStore.stopCaching() }
+        #expect(reloadStore.apply([makeItem("10#0", seq: 10, role: "user", text: "old")],
+                                  span: ItemSpan(history: "h-old", from: nil, to: 10), backlog: true, hasMore: false) == .none)
+        // Trigger lightweight history reload to "h-clear".
+        let gap = reloadStore.apply([], span: ItemSpan(history: "h-clear", from: 0, to: 0), backlog: false, hasMore: nil, moreAfter: true)
+        #expect(gap == .reload && reloadStore.isReloadingHistory)
+        #expect(reloadStore.apply(tailItems, span: clearSpan, backlog: true, hasMore: true) == .none)
+        #expect(!reloadStore.isReloadingHistory)
+        #expect(reloadStore.history == "h-clear")
+        #expect(reloadStore.anchored && reloadStore.hasMore && reloadStore.items.map(\.seq) == [2738, 2824])
     }
 }

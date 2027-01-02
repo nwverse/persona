@@ -29,7 +29,7 @@ vi.mock("../../lib/router", async (importOriginal) => ({ ...await importOriginal
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }) }));
 
 const { ChatView } = await import("../shell/chat/ChatView");
-const { getState, reset, upsertSession } = await import("../../lib/store");
+const { getState, reset, saveMutes, upsertSession } = await import("../../lib/store");
 const { t } = await import("../../i18n");
 const { ago } = await import("../../lib/format");
 const { loadPages } = await import("../../lib/lazy-page");
@@ -272,7 +272,7 @@ describe("a Persona conversation's own approval card (#4883)", () => {
     await flush();
     expect(host.querySelector("[data-decision-pager]")).toBeNull();
     expect(card(workerBash.id)).toBeNull();
-    expect(tray()?.querySelector('[data-tray-entry="needs"] [data-tray-entry-count]')).toBeNull();
+    expect(tray()?.querySelector('[data-tray-entry="needs"]')).toBeNull();
     act(() => tray()!.querySelector<HTMLButtonElement>('[data-tray-entry="running"]')!.click());
     await flush();
     expect(tray()?.querySelector('[data-task-slot="task:review"]')?.textContent).toContain(task.title);
@@ -457,7 +457,6 @@ describe("cards the chat's own turn waits on", () => {
   });
 
   const above = () => host.querySelector("[data-decision-pager]");
-  const before = (a: Element, b: Element) => Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
 
   it("opens the selected Bash card in the assistant decision pager", async () => {
     const second = { ...bash, id: "second-bash", tool_input: { command: "npm run build" } };
@@ -488,20 +487,16 @@ describe("cards the chat's own turn waits on", () => {
     expect(host.querySelector("[data-chat-cards-position]")).toBeNull();
     expect(host.querySelector("[data-chat-cards-fold]")).toBeNull();
     // above the capsules, and the tray is closed
-    const needs = host.querySelector<HTMLButtonElement>('[data-tray-entry="needs"]')!;
-    expect(before(above()!, needs)).toBe(true);
+    // The turn's cards live in the pager above and are not counted behind a Needs you capsule: none is drawn.
+    expect(host.querySelectorAll("[data-tray-entry]")).toHaveLength(0);
     expect(tray()?.contains(above())).toBe(true);
     expect(host.querySelector("[data-tray-list]")).toBeNull();
     // the cards give up their height and scroll in their own box; the capsules under them never shrink out of view
     expect(above()?.querySelector("[data-scroll-box]")?.className).toContain("overflow-y-auto");
     // answerable in place, and not counted or listed behind the capsule as well
     expect(card(question.id)!.querySelector("button")).not.toBeNull();
-    expect(needs.textContent).toBe(t("lib-state-labels.needs_you"));
     expect(nextOwn()).toBeNull();
-    act(() => needs.click());
     expect(host.querySelector(`[data-own-ask="${bash.id}"]`)).toBeNull();
-    expect(above()).toBeNull();
-    expect(host.querySelectorAll(`[data-card="${bash.id}"]`)).toHaveLength(0);
   });
 
   it("leave the other cards folded as before", async () => {
@@ -531,7 +526,7 @@ describe("the Assistant decision pager while reading the transcript", () => {
   const panel = () => host.querySelector("[data-decision-pager]");
   const capsule = () => host.querySelector<HTMLButtonElement>("[data-decision-entry]")!;
   const jump = () => host.querySelector<HTMLButtonElement>("[data-jump-pill]")!;
-  const field = () => panel()?.querySelector<HTMLInputElement>("input") ?? null;
+  const field = () => panel()?.querySelector<HTMLTextAreaElement>("textarea") ?? null;
   const draw = () => act(() => root.render(<ChatView mid="hub" sid="c1" assistant onToggleSidebar={() => {}} />));
 
   async function chat(interactions: Interaction[] = [question]) {
@@ -580,7 +575,7 @@ describe("the Assistant decision pager while reading the transcript", () => {
     const input = field()!;
     act(() => {
       input.focus();
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "Try the smaller example first");
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Try the smaller example first");
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
     wheel(-480);
@@ -638,10 +633,10 @@ describe("the Assistant decision pager while reading the transcript", () => {
     const plan = { ...bash, id: "ix_plan", kind: "plan", plan: "First proposal" } as Interaction;
     await chat([plan, question]);
     const navigate = (direction: "next" | "previous") => act(() => panel()!.querySelector<HTMLButtonElement>(`[aria-label="${t(`assistant-tasks.${direction}_decision`)}"]`)!.click());
-    const feedback = () => panel()?.querySelector<HTMLInputElement>(`input[placeholder="${t("chat-interactions.feedback_placeholder")}"]`);
+    const feedback = () => panel()?.querySelector<HTMLTextAreaElement>(`textarea[placeholder="${t("chat-interactions.feedback_placeholder")}"]`);
     act(() => button(t("chat-interactions.request_changes"))!.click());
     act(() => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(feedback(), "Keep the simpler proposal");
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(feedback(), "Keep the simpler proposal");
       feedback()!.dispatchEvent(new Event("input", { bubbles: true }));
     });
     navigate("next");
@@ -769,5 +764,74 @@ describe("background supervisor interactions in main chat", () => {
     act(() => root.render(<ChatView mid="hub" sid="other" assistant onToggleSidebar={() => {}} />));
     await flush();
     expect(card(bgBash.id)).toBeNull();
+  });
+});
+
+describe("a card passed up from another conversation in main chat", () => {
+  const passedUp = {
+    id: "ix_passed_up",
+    machine_id: "hub",
+    session_id: "lead1",
+    session_title: "Garden",
+    kind: "question",
+    tool_name: "ask_user",
+    questions: [{ question: "Which budget?", options: [{ label: "Small" }, { label: "Large" }] }],
+    delegate: { reason: "Only you know the budget.", recommend: "Small" },
+    created_at: "2020-01-01T00:00:00Z",
+  } as unknown as Interaction;
+  const lead = { machine_id: "hub", session_id: "lead1", title: "Garden", status: "blocked", state: "needs_you", assistant: true, agent: "claude" } as Session;
+  const show = async (sid: string, interactions: Interaction[]) => {
+    upsertSession({ machine_id: "hub", session_id: "c1", title: "Persona", status: "idle", state: "idle", assistant: true, agent: "claude" } as Session);
+    upsertSession({ machine_id: "hub", session_id: "other", title: "Other", status: "idle", state: "idle", assistant: true, agent: "claude" } as Session);
+    upsertSession(lead);
+    Object.assign(getState(), { assistant: { machine_id: "hub", main: "c1", leaders: ["lead1"], conversations: [lead] }, interactions, answered: {} });
+    act(() => root.render(<ChatView mid="hub" sid={sid} assistant onToggleSidebar={() => {}} />));
+    await flush();
+  };
+
+  it("shows a direction's passed-up question above the composer, counts it, and answers it there", async () => {
+    await show("c1", [passedUp]);
+    const docked = card(passedUp.id);
+    expect(docked).not.toBeNull();
+    expect(docked!.textContent).toContain(t("lib-elicitation.from_conversation", { agent: "Garden" }));
+    expect(docked!.textContent).not.toContain(t("lib-elicitation.from_subagent", { agent: "Garden" }));
+    expect(docked!.textContent).toContain("Which budget?");
+    expect(tray()!.querySelector('[data-tray-entry="needs"] [data-tray-entry-count]')?.textContent).toBe("1");
+    const option = [...docked!.querySelectorAll<HTMLElement>("button, [role=radio], label")].find((el) => el.textContent?.includes("Small"))!;
+    act(() => option.click());
+    await flush();
+    if (!resolves(passedUp.id).length) {
+      act(() => [...card(passedUp.id)!.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === t("chat-interactions.submit"))!.click());
+      await flush();
+    }
+    expect(JSON.parse(String((resolves(passedUp.id)[0][1] as RequestInit).body))).toMatchObject({ answers: { "Which budget?": "Small" } });
+  });
+
+  it("leaves out a held question, one asked of the user there, and every other conversation", async () => {
+    await show("c1", [{ ...passedUp, id: "ix_direct", delegate: undefined }, { ...passedUp, id: "ix_held", kind: "permission", tool_name: "Bash", delegating: true }]);
+    expect(card("ix_direct")).toBeNull();
+    expect(card("ix_held")).toBeNull();
+    await show("other", [passedUp]);
+    expect(card(passedUp.id)).toBeNull();
+  });
+
+  it("takes the card out while the direction is muted or hidden, and keeps it in the direction", async () => {
+    const entry = () => tray()?.querySelector('[data-tray-entry="needs"] [data-tray-entry-count]')?.textContent;
+    const mute = async (...sessions: string[]) => { act(() => void saveMutes({ spaces: [], sessions })); await flush(); };
+    await show("c1", [passedUp]);
+    await mute("hub/lead1");
+    expect(card(passedUp.id)).toBeNull();
+    expect(entry()).toBeUndefined();
+    await mute();
+    expect(card(passedUp.id)).not.toBeNull();
+    expect(entry()).toBe("1");
+    act(() => upsertSession({ ...lead, hidden_by_directory: true }));
+    await flush();
+    expect(card(passedUp.id)).toBeNull();
+    await mute("hub/lead1");
+    act(() => root.render(<ChatView mid="hub" sid="lead1" assistant onToggleSidebar={() => {}} />));
+    await flush();
+    expect(card(passedUp.id)).not.toBeNull();
+    await mute();
   });
 });

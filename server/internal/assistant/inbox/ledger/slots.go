@@ -16,8 +16,8 @@ import (
 // Only so many items are processed at once. What wakes a conversation on its own waits for a place, the oldest first;
 // the user's own words do not.
 
-// RunningLocked is how many conversations take a place. The caller holds mu.
-func (b *Book) RunningLocked() int {
+// runningLocked is how many conversations take a place. The caller holds mu.
+func (b *Book) runningLocked() int {
 	n := 0
 	for _, it := range b.items {
 		if b.closing.Held(it) || it.ConversationRunning() {
@@ -37,13 +37,13 @@ func (b *Book) wakesLocked(due []*record.InboxItem) []inboxreconcile.Wake[*recor
 		func(it *record.InboxItem) string { return it.ID })
 }
 
-// AdmitFreshWakesLocked lets the held wakes of the items in fresh go at once, but only while none overtakes an older
+// admitFreshWakesLocked lets the held wakes of the items in fresh go at once, but only while none overtakes an older
 // one or a due look. The caller holds mu.
-func (b *Book) AdmitFreshWakesLocked(cfg assistantwire.InboxAgentConfig, now time.Time, fresh map[*record.InboxItem]bool) {
+func (b *Book) admitFreshWakesLocked(cfg assistantwire.InboxAgentConfig, now time.Time, fresh map[*record.InboxItem]bool) {
 	if !cfg.Enabled || len(fresh) == 0 {
 		return
 	}
-	running := b.RunningLocked()
+	running := b.runningLocked()
 	for _, c := range b.wakesLocked(b.dueChecksLocked(now)) {
 		it, source, check := c.Parts()
 		if check || !source || !fresh[it] || running >= cfg.EffectiveConcurrency() {
@@ -63,7 +63,7 @@ func (b *Book) CheckFollowUps(ctx context.Context, cfg assistantwire.InboxAgentC
 	var changed []*Write
 	taken := map[*record.InboxItem]bool{}
 	b.mu.Lock()
-	due, running := b.dueChecksLocked(now), b.RunningLocked()
+	due, running := b.dueChecksLocked(now), b.runningLocked()
 	if cfg.Enabled {
 		for _, c := range b.wakesLocked(due) {
 			it, source, check := c.Parts()
@@ -163,7 +163,7 @@ func (b *Book) ReconcileAutoStarts(ctx context.Context, cfg assistantwire.InboxA
 		}
 		g := it.Suggestion
 		allowed, pause := inboxautoagent.AllowsAutoStartForTierAt(cfg, b.policyAutoAgentLocked(it), it.ResponseTier, now, loc)
-		drop, paused, changed := inboxautoagent.ReconcileSuggestionAutoStart(allowed, b.PolicyTwinLocked(it) == TwinNever, pause, g.AutoStartAt != nil, g.AutoStartPaused)
+		drop, paused, changed := inboxautoagent.ReconcileSuggestionAutoStart(allowed, b.policyTwinLocked(it) == TwinNever, pause, g.AutoStartAt != nil, g.AutoStartPaused)
 		if !changed {
 			return nil
 		}
@@ -177,12 +177,18 @@ func (b *Book) ReconcileAutoStarts(ctx context.Context, cfg assistantwire.InboxA
 	}), "reconciled auto-start deadlines")
 }
 
-// EndQuiet lets the chats go that need not be waited for any more. quiet says whether an item's chat still may be; it
-// only reads the item. among limits it to some items, by id and newest message; nil for all.
-func (b *Book) EndQuiet(ctx context.Context, now time.Time, quiet func(*record.InboxItem) bool, among func(id, last string) bool) {
+// chatWait is how long the item's chat may still be waited for, because the user is writing in it. The tracker has its own
+// lock, inside the items'.
+func chatWait(it *record.InboxItem, chats *inboxautoagent.ActiveChatTracker, cfg assistantwire.InboxAgentConfig, now time.Time) time.Duration {
+	return chats.Remaining(it.ChatKey(), inboxautoagent.EffectiveActiveChatCooldown(cfg), now)
+}
+
+// EndQuiet lets the chats go that need not be waited for any more, by cfg and where the user is writing. among limits it to
+// some items, by id and newest message; nil for all.
+func (b *Book) EndQuiet(ctx context.Context, now time.Time, cfg assistantwire.InboxAgentConfig, chats *inboxautoagent.ActiveChatTracker, among func(id, last string) bool) {
 	b.SaveWrites(ctx, b.changeEach(func(it *record.InboxItem) *Write {
 		if it.Agent == nil || it.Agent.DebounceUntil.IsZero() || among != nil && !among(it.ID, it.Last) ||
-			!inboxautoagent.ChatDebounceExpired(it.Agent.DebounceUntil, now, quiet(it)) {
+			!inboxautoagent.ChatDebounceExpired(it.Agent.DebounceUntil, now, it.ChatQuiet(chatWait(it, chats, cfg, now), cfg)) {
 			return nil
 		}
 		w := BeginWrite(it)
@@ -193,14 +199,14 @@ func (b *Book) EndQuiet(ctx context.Context, now time.Time, quiet func(*record.I
 	}), "cleared chat debounce deadlines")
 }
 
-// OwedNotes are the items whose conversations are due a delivery; quiet is EndQuiet's.
-func (b *Book) OwedNotes(now time.Time, quiet func(*record.InboxItem) bool) []*record.InboxItem {
+// OwedNotes are the items whose conversations are due a delivery; cfg and chats are EndQuiet's.
+func (b *Book) OwedNotes(now time.Time, cfg assistantwire.InboxAgentConfig, chats *inboxautoagent.ActiveChatTracker) []Ref {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	var out []*record.InboxItem
+	var out []Ref
 	for _, it := range b.items {
-		if it.Agent != nil && it.OwesNotes(now, quiet(it)) {
-			out = append(out, it)
+		if it.Agent != nil && it.OwesNotes(now, it.ChatQuiet(chatWait(it, chats, cfg, now), cfg)) {
+			out = append(out, b.ref(it))
 		}
 	}
 	return out
@@ -244,7 +250,7 @@ func (b *Book) Retry(ctx context.Context, id string, on bool, policy record.Repl
 		err = ErrRetryStale
 	case !on:
 		err = ErrRetryOff
-	case b.PolicyTwinLocked(it) == TwinNever:
+	case b.policyTwinLocked(it) == TwinNever:
 		err = ErrRetryNever
 	case policy.Enabled() && !record.ReplyPolicyAllowsQueue(it, policy):
 		err = record.ErrReplyPolicyBlocked
@@ -304,15 +310,15 @@ func (s SpawnedTodos) Others() (items, todos, sessions map[string]bool) {
 // ConversationStartedAgent records that the conversation self started an Agent for its item; todo is the to-do it added
 // for it, "" for none. It returns the item to save, or, for one that was filed while its Agent started on its own, the
 // id of the item whose Agent is to be stopped.
-func (b *Book) ConversationStartedAgent(self, machine, session, title, todo string, on bool, now time.Time) (it *record.InboxItem, stop string) {
+func (b *Book) ConversationStartedAgent(self, machine, session, title, todo string, on bool, now time.Time) (r Ref, stop string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	it = record.OfAgentSession(b.items, self)
+	it := record.OfAgentSession(b.items, self)
 	if it == nil || !it.Open() {
 		if it != nil && b.acting[it.ID] {
-			return nil, it.ID
+			return Ref{}, it.ID
 		}
-		return nil, ""
+		return Ref{}, ""
 	}
 	if todo != "" {
 		it.Agent.SpawnedTodoIDs = inboxcontext.AppendSpawnedTodoID(it.Agent.SpawnedTodoIDs, todo)
@@ -324,5 +330,5 @@ func (b *Book) ConversationStartedAgent(self, machine, session, title, todo stri
 		it.Agent.StartedAt = &t
 		it.SetHandling(record.HandlingAgent, "", now)
 	}
-	return it, ""
+	return b.ref(it), ""
 }

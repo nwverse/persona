@@ -143,7 +143,7 @@ export function TerminalPage({ route, onToggleSidebar, onNewAgent, detail, onWor
   return (
     <div className="flex h-full min-w-0 flex-col">
       <header className={cx("flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4", hasDetail && "max-lg:hidden")}>
-        <h1 className="hidden min-w-0 flex-1 truncate text-[14px] font-semibold text-ink lg:block">{t("work-entry.title")}</h1>
+        <h1 className="hidden min-w-0 flex-1 truncate text-card-title font-semibold text-ink lg:block">{t("work-entry.title")}</h1>
         <ShellHeaderSlots page="agents" onToggleSidebar={onToggleSidebar} endWide end={
           // host-owned new-agent launcher in history page header
           <IconButton icon="plus" label={t("agentspage.new_agent")} onClick={onNewAgent} />

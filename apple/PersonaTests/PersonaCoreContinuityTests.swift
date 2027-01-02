@@ -2,6 +2,7 @@ import XCTest
 import Synchronization
 @testable import Persona
 import PersonaCoreTestSupport
+import PersonaWire
 
 @MainActor
 final class PersonaCoreContinuityTests: XCTestCase {
@@ -45,6 +46,7 @@ final class PersonaCoreContinuityTests: XCTestCase {
         let model = AppModel(stateFolder: folder)
         model.linksUpForTests = false
         let store = model.chat(key)
+        await store.waitForCachedHistoryLoad()
         store.setContinuityShadowEnabledForFixtureReplay(true)
         XCTAssertEqual(store.covered, 1)
         let requests = Mutex<[String]>([])

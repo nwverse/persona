@@ -521,7 +521,7 @@ func tcpDial() func(context.Context, string, string) (net.Conn, error) {
 	if hook := testDial.Load(); hook != nil {
 		return *hook
 	}
-	return (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext
+	return (&net.Dialer{Timeout: tcpDialTimeout, KeepAlive: 30 * time.Second}).DialContext
 }
 
 // directDial dials the hub straight; onConn sees each new connection.
@@ -565,9 +565,9 @@ func hubClient(c *Config, p *url.URL, onConn func(net.Conn)) *http.Client {
 func hubClientLive(c *Config, p *url.URL, onConn func(net.Conn), pins *livePins) *http.Client {
 	cfg := hubTLSConfigLive(c, pins)
 	if p != nil {
-		return tlsClient(cfg, proxyDial(p, onConn), nil)
+		return c.withAccess(tlsClient(cfg, proxyDial(p, onConn), nil))
 	}
-	return tlsClient(cfg, directDial(onConn), nil)
+	return c.withAccess(tlsClient(cfg, directDial(onConn), nil))
 }
 
 // trustOf is Status.Trust for c.
