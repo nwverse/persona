@@ -927,7 +927,7 @@ func (b *portalInput) TypeText(ctx context.Context, text string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var keysym uint32
+		var keysym int32
 		switch r {
 		case '\r':
 			continue
@@ -937,9 +937,9 @@ func (b *portalInput) TypeText(ctx context.Context, text string) error {
 			keysym = 0xff09
 		default:
 			if r >= 0x20 && r <= 0x7e {
-				keysym = uint32(r)
+				keysym = int32(r)
 			} else {
-				keysym = 0x01000000 | uint32(r)
+				keysym = int32(0x01000000 | uint32(r))
 			}
 		}
 		if err := b.call(ctx, "NotifyKeyboardKeysym", b.session, map[string]dbus.Variant{}, keysym, uint32(1)); err != nil {
@@ -1023,7 +1023,7 @@ func portalButtonCode(button string) (uint32, bool) {
 	}
 }
 
-func keyToKeysym(name string) (uint32, bool) {
+func keyToKeysym(name string) (int32, bool) {
 	key := strings.ToLower(strings.TrimSpace(name))
 	switch key {
 	case "ctrl", "control":
@@ -1071,9 +1071,9 @@ func keyToKeysym(name string) (uint32, bool) {
 	if len(runes) == 1 {
 		r := runes[0]
 		if r < 0x80 {
-			return uint32(r), true
+			return int32(r), true
 		}
-		return 0x01000000 | uint32(r), true
+		return int32(0x01000000 | uint32(r)), true
 	}
 	return 0, false
 }

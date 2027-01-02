@@ -287,6 +287,24 @@ func TestATSPIRoleInteractiveAliases(t *testing.T) {
 	}
 }
 
+func TestPortalKeysymValues(t *testing.T) {
+	cases := map[string]int32{
+		"ctrl":   0xffe3,
+		"return": 0xff0d,
+		"a":      int32('a'),
+		"\u00e9": int32(0x01000000 | 0xe9),
+	}
+	for name, want := range cases {
+		got, ok := keyToKeysym(name)
+		if !ok || got != want {
+			t.Errorf("keyToKeysym(%q) = %d ok=%v, want %d", name, got, ok, want)
+		}
+	}
+	if _, ok := keyToKeysym("not-a-key"); ok {
+		t.Error("unknown key reported valid")
+	}
+}
+
 func TestX11ParsingRejectsPartialOrTruncatedWindows(t *testing.T) {
 	ids, err := parseWindowIDs("11\n22\n33\n", 3)
 	if err != nil || len(ids) != 3 || ids[0] != 11 || ids[2] != 33 {
