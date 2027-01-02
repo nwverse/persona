@@ -13,10 +13,10 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 )
 
-func WriteAsset(w http.ResponseWriter, r *http.Request, asset *db.ReviewSnapshotAsset) bool {
+func WriteAsset(w http.ResponseWriter, r *http.Request, asset *reviewstore.ReviewSnapshotAsset) bool {
 	data := asset.Data
 	if asset.MimeType == "image/svg+xml" {
 		cleaned, err := sanitizeSVGBytes(asset.Data)

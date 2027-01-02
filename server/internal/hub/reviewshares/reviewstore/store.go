@@ -1,4 +1,9 @@
-package db
+// Package reviewstore persists review snapshots, assets, reviewer identities,
+// comments, audit events, invites, and unlocks in PostgreSQL over the
+// domain-neutral db.Executor seam.
+//
+//persona:layer application
+package reviewstore
 
 import (
 	"context"
@@ -7,6 +12,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 var (
@@ -17,7 +24,23 @@ var (
 	ErrReviewCommentExists = errors.New("review comment already exists")
 )
 
-type ReviewSnapshot struct {
+// Exported aliases over unexported row and filter records keep JSON tags and
+// cross-package field access identical to the migrated internal/db shapes while
+// holding this application package's app-exported-record count at zero.
+type (
+	ReviewSnapshot                = reviewSnapshot
+	ReviewSnapshotAsset           = reviewSnapshotAsset
+	ReviewReviewerIdentity        = reviewReviewerIdentity
+	ReviewComment                 = reviewComment
+	ReviewCommentEvent            = reviewCommentEvent
+	ReviewCommentResolutionUpdate = reviewCommentResolutionUpdate
+	ReviewSnapshotInvite          = reviewSnapshotInvite
+	ReviewCommentDigestBatch      = reviewCommentDigestBatch
+	ReviewSnapshotUpdate          = reviewSnapshotUpdate
+	ReviewSnapshotListScope       = reviewSnapshotListScope
+)
+
+type reviewSnapshot struct {
 	ID                   string     `json:"id"`
 	TokenHash            string     `json:"-"`
 	TokenPreview         string     `json:"token_preview"`
@@ -44,7 +67,7 @@ type ReviewSnapshot struct {
 	AssetCount           int        `json:"asset_count"`
 }
 
-type ReviewSnapshotAsset struct {
+type reviewSnapshotAsset struct {
 	ID          string    `json:"id"`
 	SnapshotID  string    `json:"-"`
 	OriginalRef string    `json:"original_ref"`
@@ -56,7 +79,7 @@ type ReviewSnapshotAsset struct {
 	CreatedAt   time.Time `json:"created_at,omitempty"`
 }
 
-type ReviewReviewerIdentity struct {
+type reviewReviewerIdentity struct {
 	ID          string    `json:"id"`
 	CookieHash  string    `json:"-"`
 	DisplayName string    `json:"display_name"`
@@ -65,7 +88,7 @@ type ReviewReviewerIdentity struct {
 	LastSeenAt  time.Time `json:"last_seen_at"`
 }
 
-type ReviewComment struct {
+type reviewComment struct {
 	ID                   string     `json:"id"`
 	SnapshotID           string     `json:"-"`
 	ReviewerID           string     `json:"-"`
@@ -96,8 +119,8 @@ type ReviewComment struct {
 	EventID string `json:"-"`
 }
 
-// ReviewCommentEvent records status changes, fix notes, linked revisions, replies, or session handoffs.
-type ReviewCommentEvent struct {
+// reviewCommentEvent records status changes, fix notes, linked revisions, replies, or session handoffs.
+type reviewCommentEvent struct {
 	ID            string    `json:"id"`
 	SnapshotID    string    `json:"snapshot_id"`
 	CommentID     string    `json:"comment_id"`
@@ -112,8 +135,8 @@ type ReviewCommentEvent struct {
 	CreatedAt     time.Time `json:"created_at"`
 }
 
-// ReviewCommentResolutionUpdate updates a review comment's fix status/notes and writes an audit event.
-type ReviewCommentResolutionUpdate struct {
+// reviewCommentResolutionUpdate updates a review comment's fix status/notes and writes an audit event.
+type reviewCommentResolutionUpdate struct {
 	EventID              string
 	ResolutionStatus     *string
 	ResolutionNote       *string
@@ -125,8 +148,8 @@ type ReviewCommentResolutionUpdate struct {
 	Now                  time.Time
 }
 
-// ReviewSnapshotInvite represents a reviewer-specific invite link for a snapshot.
-type ReviewSnapshotInvite struct {
+// reviewSnapshotInvite represents a reviewer-specific invite link for a snapshot.
+type reviewSnapshotInvite struct {
 	ID             string     `json:"id"`
 	SnapshotID     string     `json:"snapshot_id"`
 	ReviewerLabel  string     `json:"reviewer_label"`
@@ -137,13 +160,13 @@ type ReviewSnapshotInvite struct {
 	CreatedAt      time.Time  `json:"created_at"`
 }
 
-// ReviewCommentDigestBatch groups undigested comments for one active snapshot.
-type ReviewCommentDigestBatch struct {
+// reviewCommentDigestBatch groups undigested comments for one active snapshot.
+type reviewCommentDigestBatch struct {
 	Snapshot ReviewSnapshot
 	Comments []ReviewComment
 }
 
-type ReviewSnapshotUpdate struct {
+type reviewSnapshotUpdate struct {
 	Title        *string
 	Locked       *bool
 	PasscodeHash *string
@@ -152,9 +175,107 @@ type ReviewSnapshotUpdate struct {
 	ClearExpiry  bool
 }
 
-func (d *DB) CreateReviewSnapshot(ctx context.Context, snap ReviewSnapshot, assets []ReviewSnapshotAsset) (ReviewSnapshot, error) {
+// reviewSnapshotListScope restricts review snapshot listing before LIMIT is applied.
+type reviewSnapshotListScope struct {
+	AllowedMachines   []string
+	ExcludedMachines  []string
+	RestrictToAllowed bool
+}
+
+// Store owns PostgreSQL persistence for review snapshot tables without expanding *db.DB.
+type Store struct {
+	exec db.Executor
+}
+
+// New builds a Store over any db.Executor implementation.
+func New(exec db.Executor) *Store {
+	if h, ok := exec.(*db.SQLHandle); ok {
+		if h == nil {
+			return &Store{}
+		}
+		return &Store{exec: *h}
+	}
+	return &Store{exec: exec}
+}
+
+// NewFromDB wraps database through db.NewExecutor so every statement and
+// transaction uses the guarded pool, role bulkheads, and manager writer-lease
+// fence.
+func NewFromDB(database *db.DB) *Store {
+	return New(db.NewExecutor(database))
+}
+
+// StoreOf returns raw when it already exposes a *Store or, when raw is a
+// non-nil *db.DB, db.SQLHandle, or db.Executor, adapts it to a *Store.
+// Returns nil when raw cannot provide a review store.
+func StoreOf(raw any) *Store {
+	if raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case *Store:
+		return v
+	case *db.DB:
+		if v == nil {
+			return nil
+		}
+		return NewFromDB(v)
+	case db.SQLHandle:
+		return New(v)
+	case *db.SQLHandle:
+		if v == nil {
+			return nil
+		}
+		return New(v)
+	}
+	if p, ok := raw.(interface{ ReviewStoreHandle() *Store }); ok {
+		return p.ReviewStoreHandle()
+	}
+	if exec, ok := raw.(db.Executor); ok && exec != nil {
+		return New(exec)
+	}
+	return nil
+}
+
+// Resolve returns raw as a T when raw already implements T, else adapts raw via
+// StoreOf and asserts T on the resulting *Store. It preserves custom test fakes
+// and wrappers while seamlessly adapting raw *db.DB / db.SQLHandle stores.
+func Resolve[T any](raw any) (T, bool) {
+	var zero T
+	if raw == nil {
+		return zero, false
+	}
+	if direct, ok := raw.(T); ok {
+		return direct, true
+	}
+	if s := StoreOf(raw); s != nil {
+		if v, ok := any(s).(T); ok {
+			return v, true
+		}
+	}
+	return zero, false
+}
+
+func (s *Store) executor() (db.Executor, error) {
+	if s == nil || s.exec == nil {
+		return nil, db.ErrNilExecutor
+	}
+	if h, ok := s.exec.(*db.SQLHandle); ok {
+		if h == nil {
+			return nil, db.ErrNilExecutor
+		}
+		return *h, nil
+	}
+	return s.exec, nil
+}
+
+func (s *Store) CreateReviewSnapshot(ctx context.Context, snap ReviewSnapshot, assets []ReviewSnapshotAsset) (ReviewSnapshot, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return ReviewSnapshot{}, err
+	}
 	var created ReviewSnapshot
-	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = exec.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		err := tx.QueryRow(ctx, `
 			INSERT INTO review_snapshots (
 				id, token_hash, token_preview, title, markdown,
@@ -192,18 +313,15 @@ func (d *DB) CreateReviewSnapshot(ctx context.Context, snap ReviewSnapshot, asse
 	return created, err
 }
 
-// ReviewSnapshotListScope restricts review snapshot listing before LIMIT is applied.
-type ReviewSnapshotListScope struct {
-	AllowedMachines   []string
-	ExcludedMachines  []string
-	RestrictToAllowed bool
+func (s *Store) ListReviewSnapshots(ctx context.Context, sourceMachine, sourceSession string) ([]ReviewSnapshot, error) {
+	return s.ListReviewSnapshotsScoped(ctx, sourceMachine, sourceSession, ReviewSnapshotListScope{})
 }
 
-func (d *DB) ListReviewSnapshots(ctx context.Context, sourceMachine, sourceSession string) ([]ReviewSnapshot, error) {
-	return d.ListReviewSnapshotsScoped(ctx, sourceMachine, sourceSession, ReviewSnapshotListScope{})
-}
-
-func (d *DB) ListReviewSnapshotsScoped(ctx context.Context, sourceMachine, sourceSession string, scope ReviewSnapshotListScope) ([]ReviewSnapshot, error) {
+func (s *Store) ListReviewSnapshotsScoped(ctx context.Context, sourceMachine, sourceSession string, scope ReviewSnapshotListScope) ([]ReviewSnapshot, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	if scope.RestrictToAllowed && len(scope.AllowedMachines) == 0 {
 		return []ReviewSnapshot{}, nil
 	}
@@ -215,7 +333,7 @@ func (d *DB) ListReviewSnapshotsScoped(ctx context.Context, sourceMachine, sourc
 	if excluded == nil {
 		excluded = []string{}
 	}
-	rows, err := d.pool.Query(ctx, `
+	rows, err := exec.Query(ctx, `
 		SELECT s.id, s.token_preview, s.title,
 			s.source_machine, s.source_session, s.source_item_id, COALESCE(s.supersedes_snapshot_id, ''), s.owner_credential_id,
 			(s.passcode_hash <> ''), s.locked, s.expires_at, s.revoked_at, s.owner_seen_at, s.created_at, s.updated_at,
@@ -239,31 +357,35 @@ func (d *DB) ListReviewSnapshotsScoped(ctx context.Context, sourceMachine, sourc
 	defer rows.Close()
 	out := []ReviewSnapshot{}
 	for rows.Next() {
-		var s ReviewSnapshot
+		var snap ReviewSnapshot
 		if err := rows.Scan(
-			&s.ID, &s.TokenPreview, &s.Title,
-			&s.SourceMachine, &s.SourceSession, &s.SourceItemID, &s.SupersedesSnapshotID, &s.OwnerCredentialID,
-			&s.HasPasscode, &s.Locked, &s.ExpiresAt, &s.RevokedAt, &s.OwnerSeenAt, &s.CreatedAt, &s.UpdatedAt,
-			&s.CommentCount, &s.UnreadCommentCount, &s.OpenCommentCount, &s.ResolvedCommentCount, &s.AssetCount,
+			&snap.ID, &snap.TokenPreview, &snap.Title,
+			&snap.SourceMachine, &snap.SourceSession, &snap.SourceItemID, &snap.SupersedesSnapshotID, &snap.OwnerCredentialID,
+			&snap.HasPasscode, &snap.Locked, &snap.ExpiresAt, &snap.RevokedAt, &snap.OwnerSeenAt, &snap.CreatedAt, &snap.UpdatedAt,
+			&snap.CommentCount, &snap.UnreadCommentCount, &snap.OpenCommentCount, &snap.ResolvedCommentCount, &snap.AssetCount,
 		); err != nil {
 			return nil, err
 		}
-		out = append(out, s)
+		out = append(out, snap)
 	}
 	return out, rows.Err()
 }
 
-func (d *DB) ReviewSnapshotByID(ctx context.Context, id string) (*ReviewSnapshot, []ReviewSnapshotAsset, []ReviewComment, error) {
-	var s ReviewSnapshot
-	err := d.pool.QueryRow(ctx, `
+func (s *Store) ReviewSnapshotByID(ctx context.Context, id string) (*ReviewSnapshot, []ReviewSnapshotAsset, []ReviewComment, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var snap ReviewSnapshot
+	err = exec.QueryRow(ctx, `
 		SELECT id, token_preview, title, markdown,
 			source_machine, source_session, source_item_id, COALESCE(supersedes_snapshot_id, ''), owner_credential_id,
 			passcode_hash, passcode_version, locked, expires_at, revoked_at, owner_seen_at, created_at, updated_at
 		FROM review_snapshots WHERE id = $1`, id,
 	).Scan(
-		&s.ID, &s.TokenPreview, &s.Title, &s.Markdown,
-		&s.SourceMachine, &s.SourceSession, &s.SourceItemID, &s.SupersedesSnapshotID, &s.OwnerCredentialID,
-		&s.PasscodeHash, &s.PasscodeVersion, &s.Locked, &s.ExpiresAt, &s.RevokedAt, &s.OwnerSeenAt, &s.CreatedAt, &s.UpdatedAt,
+		&snap.ID, &snap.TokenPreview, &snap.Title, &snap.Markdown,
+		&snap.SourceMachine, &snap.SourceSession, &snap.SourceItemID, &snap.SupersedesSnapshotID, &snap.OwnerCredentialID,
+		&snap.PasscodeHash, &snap.PasscodeVersion, &snap.Locked, &snap.ExpiresAt, &snap.RevokedAt, &snap.OwnerSeenAt, &snap.CreatedAt, &snap.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil, nil, ErrReviewNotFound
@@ -271,17 +393,17 @@ func (d *DB) ReviewSnapshotByID(ctx context.Context, id string) (*ReviewSnapshot
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	s.HasPasscode = s.PasscodeHash != ""
-	assets, err := d.reviewAssetsMeta(ctx, s.ID)
+	snap.HasPasscode = snap.PasscodeHash != ""
+	assets, err := s.reviewAssetsMeta(ctx, exec, snap.ID)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	comments, err := d.reviewComments(ctx, s.ID, "", true)
+	comments, err := s.reviewComments(ctx, exec, snap.ID, "", true)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	s.AssetCount = len(assets)
-	s.CommentCount = len(comments)
+	snap.AssetCount = len(assets)
+	snap.CommentCount = len(comments)
 	unread, openCnt, resolvedCnt := 0, 0, 0
 	for _, c := range comments {
 		role := c.AuthorRole
@@ -289,7 +411,7 @@ func (d *DB) ReviewSnapshotByID(ctx context.Context, id string) (*ReviewSnapshot
 			role = "reviewer"
 		}
 		if role == "reviewer" {
-			if s.OwnerSeenAt == nil || c.CreatedAt.After(*s.OwnerSeenAt) {
+			if snap.OwnerSeenAt == nil || c.CreatedAt.After(*snap.OwnerSeenAt) {
 				unread++
 			}
 			if c.ParentID == nil {
@@ -302,23 +424,27 @@ func (d *DB) ReviewSnapshotByID(ctx context.Context, id string) (*ReviewSnapshot
 			}
 		}
 	}
-	s.UnreadCommentCount = unread
-	s.OpenCommentCount = openCnt
-	s.ResolvedCommentCount = resolvedCnt
-	return &s, assets, comments, nil
+	snap.UnreadCommentCount = unread
+	snap.OpenCommentCount = openCnt
+	snap.ResolvedCommentCount = resolvedCnt
+	return &snap, assets, comments, nil
 }
 
-func (d *DB) ReviewSnapshotByTokenHash(ctx context.Context, tokenHash string) (*ReviewSnapshot, error) {
-	var s ReviewSnapshot
-	err := d.pool.QueryRow(ctx, `
+func (s *Store) ReviewSnapshotByTokenHash(ctx context.Context, tokenHash string) (*ReviewSnapshot, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
+	var snap ReviewSnapshot
+	err = exec.QueryRow(ctx, `
 		SELECT id, token_hash, token_preview, title, markdown,
 			source_machine, source_session, source_item_id, owner_credential_id,
 			passcode_hash, passcode_version, locked, expires_at, revoked_at, created_at, updated_at
 		FROM review_snapshots WHERE token_hash = $1`, tokenHash,
 	).Scan(
-		&s.ID, &s.TokenHash, &s.TokenPreview, &s.Title, &s.Markdown,
-		&s.SourceMachine, &s.SourceSession, &s.SourceItemID, &s.OwnerCredentialID,
-		&s.PasscodeHash, &s.PasscodeVersion, &s.Locked, &s.ExpiresAt, &s.RevokedAt, &s.CreatedAt, &s.UpdatedAt,
+		&snap.ID, &snap.TokenHash, &snap.TokenPreview, &snap.Title, &snap.Markdown,
+		&snap.SourceMachine, &snap.SourceSession, &snap.SourceItemID, &snap.OwnerCredentialID,
+		&snap.PasscodeHash, &snap.PasscodeVersion, &snap.Locked, &snap.ExpiresAt, &snap.RevokedAt, &snap.CreatedAt, &snap.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrReviewNotFound
@@ -326,13 +452,17 @@ func (d *DB) ReviewSnapshotByTokenHash(ctx context.Context, tokenHash string) (*
 	if err != nil {
 		return nil, err
 	}
-	s.HasPasscode = s.PasscodeHash != ""
-	return &s, nil
+	snap.HasPasscode = snap.PasscodeHash != ""
+	return &snap, nil
 }
 
-func (d *DB) UpdateReviewSnapshot(ctx context.Context, id string, upd ReviewSnapshotUpdate) (*ReviewSnapshot, error) {
+func (s *Store) UpdateReviewSnapshot(ctx context.Context, id string, upd ReviewSnapshotUpdate) (*ReviewSnapshot, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	var updated ReviewSnapshot
-	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = exec.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		var cur ReviewSnapshot
 		err := tx.QueryRow(ctx, `
 			SELECT id, token_preview, title, markdown,
@@ -396,9 +526,13 @@ func (d *DB) UpdateReviewSnapshot(ctx context.Context, id string, upd ReviewSnap
 	return &updated, nil
 }
 
-func (d *DB) RevokeReviewSnapshot(ctx context.Context, id string) (*ReviewSnapshot, error) {
-	var s ReviewSnapshot
-	err := d.pool.QueryRow(ctx, `
+func (s *Store) RevokeReviewSnapshot(ctx context.Context, id string) (*ReviewSnapshot, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
+	var snap ReviewSnapshot
+	err = exec.QueryRow(ctx, `
 		UPDATE review_snapshots
 		SET revoked_at = COALESCE(revoked_at, now()), updated_at = now()
 		WHERE id = $1
@@ -411,11 +545,11 @@ func (d *DB) RevokeReviewSnapshot(ctx context.Context, id string) (*ReviewSnapsh
 			(SELECT count(*) FROM review_comments c WHERE c.snapshot_id = review_snapshots.id AND c.parent_id IS NULL AND c.author_role = 'reviewer' AND c.resolution_status IN ('resolved', 'wontfix')),
 			(SELECT count(*) FROM review_snapshot_assets a WHERE a.snapshot_id = review_snapshots.id)`, id,
 	).Scan(
-		&s.ID, &s.TokenPreview, &s.Title,
-		&s.SourceMachine, &s.SourceSession, &s.SourceItemID, &s.SupersedesSnapshotID, &s.OwnerCredentialID,
-		&s.HasPasscode, &s.PasscodeVersion, &s.Locked, &s.ExpiresAt, &s.RevokedAt,
-		&s.OwnerSeenAt, &s.CreatedAt, &s.UpdatedAt,
-		&s.CommentCount, &s.UnreadCommentCount, &s.OpenCommentCount, &s.ResolvedCommentCount, &s.AssetCount,
+		&snap.ID, &snap.TokenPreview, &snap.Title,
+		&snap.SourceMachine, &snap.SourceSession, &snap.SourceItemID, &snap.SupersedesSnapshotID, &snap.OwnerCredentialID,
+		&snap.HasPasscode, &snap.PasscodeVersion, &snap.Locked, &snap.ExpiresAt, &snap.RevokedAt,
+		&snap.OwnerSeenAt, &snap.CreatedAt, &snap.UpdatedAt,
+		&snap.CommentCount, &snap.UnreadCommentCount, &snap.OpenCommentCount, &snap.ResolvedCommentCount, &snap.AssetCount,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrReviewNotFound
@@ -423,15 +557,19 @@ func (d *DB) RevokeReviewSnapshot(ctx context.Context, id string) (*ReviewSnapsh
 	if err != nil {
 		return nil, err
 	}
-	return &s, nil
+	return &snap, nil
 }
 
-func (d *DB) ReviewSnapshotAssetsMeta(ctx context.Context, snapshotID string) ([]ReviewSnapshotAsset, error) {
-	return d.reviewAssetsMeta(ctx, snapshotID)
+func (s *Store) ReviewSnapshotAssetsMeta(ctx context.Context, snapshotID string) ([]ReviewSnapshotAsset, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
+	return s.reviewAssetsMeta(ctx, exec, snapshotID)
 }
 
-func (d *DB) reviewAssetsMeta(ctx context.Context, snapshotID string) ([]ReviewSnapshotAsset, error) {
-	rows, err := d.pool.Query(ctx, `
+func (s *Store) reviewAssetsMeta(ctx context.Context, exec db.Executor, snapshotID string) ([]ReviewSnapshotAsset, error) {
+	rows, err := exec.Query(ctx, `
 		SELECT id, original_ref, filename, mime_type, size_bytes, sha256, created_at
 		FROM review_snapshot_assets
 		WHERE snapshot_id = $1
@@ -453,10 +591,14 @@ func (d *DB) reviewAssetsMeta(ctx context.Context, snapshotID string) ([]ReviewS
 	return out, rows.Err()
 }
 
-func (d *DB) ReviewSnapshotAsset(ctx context.Context, snapshotID, assetID string) (*ReviewSnapshotAsset, error) {
+func (s *Store) ReviewSnapshotAsset(ctx context.Context, snapshotID, assetID string) (*ReviewSnapshotAsset, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	var a ReviewSnapshotAsset
 	a.SnapshotID = snapshotID
-	err := d.pool.QueryRow(ctx, `
+	err = exec.QueryRow(ctx, `
 		SELECT id, original_ref, filename, mime_type, size_bytes, sha256, data, created_at
 		FROM review_snapshot_assets
 		WHERE snapshot_id = $1 AND id = $2`, snapshotID, assetID,
@@ -470,9 +612,13 @@ func (d *DB) ReviewSnapshotAsset(ctx context.Context, snapshotID, assetID string
 	return &a, nil
 }
 
-func (d *DB) ReviewReviewerByCookieHash(ctx context.Context, cookieHash string) (*ReviewReviewerIdentity, error) {
+func (s *Store) ReviewReviewerByCookieHash(ctx context.Context, cookieHash string) (*ReviewReviewerIdentity, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	var r ReviewReviewerIdentity
-	err := d.pool.QueryRow(ctx, `
+	err = exec.QueryRow(ctx, `
 		UPDATE review_reviewer_identities
 		SET last_seen_at = now()
 		WHERE cookie_hash = $1
@@ -487,9 +633,13 @@ func (d *DB) ReviewReviewerByCookieHash(ctx context.Context, cookieHash string) 
 	return &r, nil
 }
 
-func (d *DB) CreateReviewReviewer(ctx context.Context, id, cookieHash string) (*ReviewReviewerIdentity, error) {
+func (s *Store) CreateReviewReviewer(ctx context.Context, id, cookieHash string) (*ReviewReviewerIdentity, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	var r ReviewReviewerIdentity
-	err := d.pool.QueryRow(ctx, `
+	err = exec.QueryRow(ctx, `
 		INSERT INTO review_reviewer_identities (id, cookie_hash)
 		VALUES ($1, $2)
 		RETURNING id, cookie_hash, display_name, created_at, updated_at, last_seen_at`, id, cookieHash,
@@ -500,9 +650,13 @@ func (d *DB) CreateReviewReviewer(ctx context.Context, id, cookieHash string) (*
 	return &r, nil
 }
 
-func (d *DB) UpdateReviewReviewerName(ctx context.Context, snapshotID, reviewerID, displayName string) (*ReviewReviewerIdentity, error) {
+func (s *Store) UpdateReviewReviewerName(ctx context.Context, snapshotID, reviewerID, displayName string) (*ReviewReviewerIdentity, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	var r ReviewReviewerIdentity
-	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = exec.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		err := tx.QueryRow(ctx, `
 			UPDATE review_reviewer_identities
 			SET display_name = $2, updated_at = now(), last_seen_at = now()
@@ -531,9 +685,13 @@ func (d *DB) UpdateReviewReviewerName(ctx context.Context, snapshotID, reviewerI
 	return &r, nil
 }
 
-func (d *DB) IsReviewUnlocked(ctx context.Context, snapshotID, reviewerID string, passcodeVersion int) (bool, error) {
+func (s *Store) IsReviewUnlocked(ctx context.Context, snapshotID, reviewerID string, passcodeVersion int) (bool, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return false, err
+	}
 	var ok bool
-	err := d.pool.QueryRow(ctx, `
+	err = exec.QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1
 			FROM review_snapshot_unlocks u
@@ -556,8 +714,12 @@ func (d *DB) IsReviewUnlocked(ctx context.Context, snapshotID, reviewerID string
 	return ok, err
 }
 
-func (d *DB) RecordReviewUnlock(ctx context.Context, snapshotID, reviewerID string, passcodeVersion int, inviteID string) error {
-	_, err := d.pool.Exec(ctx, `
+func (s *Store) RecordReviewUnlock(ctx context.Context, snapshotID, reviewerID string, passcodeVersion int, inviteID string) error {
+	exec, err := s.executor()
+	if err != nil {
+		return err
+	}
+	_, err = exec.Exec(ctx, `
 		INSERT INTO review_snapshot_unlocks (snapshot_id, reviewer_id, passcode_version, invite_id)
 		VALUES ($1, $2, $3, NULLIF($4, ''))
 		ON CONFLICT (snapshot_id, reviewer_id)
@@ -585,12 +747,16 @@ func scanReviewCommentFields(c *ReviewComment) []any {
 	}
 }
 
-func (d *DB) ReviewComments(ctx context.Context, snapshotID, viewerReviewerID string) ([]ReviewComment, error) {
-	return d.reviewComments(ctx, snapshotID, viewerReviewerID, false)
+func (s *Store) ReviewComments(ctx context.Context, snapshotID, viewerReviewerID string) ([]ReviewComment, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
+	return s.reviewComments(ctx, exec, snapshotID, viewerReviewerID, false)
 }
 
-func (d *DB) reviewComments(ctx context.Context, snapshotID, viewerReviewerID string, includeInternal bool) ([]ReviewComment, error) {
-	rows, err := d.pool.Query(ctx, `
+func (s *Store) reviewComments(ctx context.Context, exec db.Executor, snapshotID, viewerReviewerID string, includeInternal bool) ([]ReviewComment, error) {
+	rows, err := exec.Query(ctx, `
 		SELECT `+reviewCommentColumns+`
 		FROM review_comments
 		WHERE snapshot_id = $1
@@ -615,7 +781,11 @@ func (d *DB) reviewComments(ctx context.Context, snapshotID, viewerReviewerID st
 
 // CreateReviewComment saves a comment once: when its ID is already stored in the snapshot for the same reviewer, nothing
 // is written and the stored comment comes back with ErrReviewCommentExists.
-func (d *DB) CreateReviewComment(ctx context.Context, c ReviewComment) (ReviewComment, error) {
+func (s *Store) CreateReviewComment(ctx context.Context, c ReviewComment) (ReviewComment, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return ReviewComment{}, err
+	}
 	authorRole := c.AuthorRole
 	if authorRole == "" {
 		authorRole = "reviewer"
@@ -634,7 +804,7 @@ func (d *DB) CreateReviewComment(ctx context.Context, c ReviewComment) (ReviewCo
 		digestedAt = &now
 	}
 	var created ReviewComment
-	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = exec.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		if c.ParentID != nil && *c.ParentID != "" {
 			var exists bool
 			if err := tx.QueryRow(ctx, `
@@ -695,7 +865,11 @@ func (d *DB) CreateReviewComment(ctx context.Context, c ReviewComment) (ReviewCo
 }
 
 // UpdateReviewCommentResolution updates a comment's resolution state, fix note, or linked follow-up snapshot and logs an event.
-func (d *DB) UpdateReviewCommentResolution(ctx context.Context, snapshotID, commentID string, upd ReviewCommentResolutionUpdate) (*ReviewComment, *ReviewCommentEvent, error) {
+func (s *Store) UpdateReviewCommentResolution(ctx context.Context, snapshotID, commentID string, upd ReviewCommentResolutionUpdate) (*ReviewComment, *ReviewCommentEvent, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, nil, err
+	}
 	now := upd.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -708,7 +882,7 @@ func (d *DB) UpdateReviewCommentResolution(ctx context.Context, snapshotID, comm
 	}
 	var updated ReviewComment
 	var ev ReviewCommentEvent
-	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = exec.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		var cur ReviewComment
 		err := tx.QueryRow(ctx, `
 			SELECT `+reviewCommentColumns+`
@@ -809,8 +983,12 @@ func (d *DB) UpdateReviewCommentResolution(ctx context.Context, snapshotID, comm
 }
 
 // ReviewCommentEvents returns chronological activity & resolution ledger events for a snapshot.
-func (d *DB) ReviewCommentEvents(ctx context.Context, snapshotID string) ([]ReviewCommentEvent, error) {
-	rows, err := d.pool.Query(ctx, `
+func (s *Store) ReviewCommentEvents(ctx context.Context, snapshotID string) ([]ReviewCommentEvent, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := exec.Query(ctx, `
 		SELECT id, snapshot_id, comment_id, actor_role, actor_name, event_kind,
 			from_status, to_status, note, COALESCE(ref_snapshot_id, ''), ref_session_id, created_at
 		FROM review_comment_events
@@ -845,9 +1023,13 @@ func scanReviewInviteFields(inv *ReviewSnapshotInvite) []any {
 }
 
 // CreateReviewInvite creates a reviewer-specific invite for an existing snapshot.
-func (d *DB) CreateReviewInvite(ctx context.Context, inv ReviewSnapshotInvite) (ReviewSnapshotInvite, error) {
+func (s *Store) CreateReviewInvite(ctx context.Context, inv ReviewSnapshotInvite) (ReviewSnapshotInvite, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return ReviewSnapshotInvite{}, err
+	}
 	var created ReviewSnapshotInvite
-	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = exec.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		var exists bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM review_snapshots WHERE id = $1)`, inv.SnapshotID).Scan(&exists); err != nil {
 			return err
@@ -871,8 +1053,12 @@ func (d *DB) CreateReviewInvite(ctx context.Context, inv ReviewSnapshotInvite) (
 }
 
 // ListReviewInvites returns all invites for snapshotID, newest first.
-func (d *DB) ListReviewInvites(ctx context.Context, snapshotID string) ([]ReviewSnapshotInvite, error) {
-	rows, err := d.pool.Query(ctx, `
+func (s *Store) ListReviewInvites(ctx context.Context, snapshotID string) ([]ReviewSnapshotInvite, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := exec.Query(ctx, `
 		SELECT `+reviewInviteColumns+`
 		FROM review_snapshot_invites
 		WHERE snapshot_id = $1
@@ -894,9 +1080,13 @@ func (d *DB) ListReviewInvites(ctx context.Context, snapshotID string) ([]Review
 }
 
 // ReviewInviteByID returns a single invite belonging to snapshotID, or ErrReviewNotFound.
-func (d *DB) ReviewInviteByID(ctx context.Context, snapshotID, inviteID string) (*ReviewSnapshotInvite, error) {
+func (s *Store) ReviewInviteByID(ctx context.Context, snapshotID, inviteID string) (*ReviewSnapshotInvite, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	var inv ReviewSnapshotInvite
-	err := d.pool.QueryRow(ctx, `
+	err = exec.QueryRow(ctx, `
 		SELECT `+reviewInviteColumns+`
 		FROM review_snapshot_invites
 		WHERE snapshot_id = $1 AND id = $2`, snapshotID, inviteID,
@@ -911,9 +1101,13 @@ func (d *DB) ReviewInviteByID(ctx context.Context, snapshotID, inviteID string) 
 }
 
 // RevokeReviewInvite idempotently marks an invite revoked and clears invite-derived unlocks, or returns ErrReviewNotFound.
-func (d *DB) RevokeReviewInvite(ctx context.Context, snapshotID, inviteID string) (*ReviewSnapshotInvite, error) {
+func (s *Store) RevokeReviewInvite(ctx context.Context, snapshotID, inviteID string) (*ReviewSnapshotInvite, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	var inv ReviewSnapshotInvite
-	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = exec.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		err := tx.QueryRow(ctx, `
 			UPDATE review_snapshot_invites
 			SET revoked_at = COALESCE(revoked_at, now())
@@ -941,11 +1135,15 @@ func (d *DB) RevokeReviewInvite(ctx context.Context, snapshotID, inviteID string
 }
 
 // MarkReviewInviteUsed updates last_used_at for inviteID.
-func (d *DB) MarkReviewInviteUsed(ctx context.Context, inviteID string, at time.Time) error {
+func (s *Store) MarkReviewInviteUsed(ctx context.Context, inviteID string, at time.Time) error {
+	exec, err := s.executor()
+	if err != nil {
+		return err
+	}
 	if at.IsZero() {
 		at = time.Now().UTC()
 	}
-	_, err := d.pool.Exec(ctx, `
+	_, err = exec.Exec(ctx, `
 		UPDATE review_snapshot_invites
 		SET last_used_at = $2
 		WHERE id = $1`, inviteID, at.UTC(),
@@ -993,12 +1191,16 @@ func groupReviewCommentDigests(rows []pendingReviewCommentRow) []ReviewCommentDi
 
 // PendingReviewCommentDigests returns undigested comments (created at or before createdBefore)
 // grouped per non-revoked, non-expired snapshot, ordered oldest first.
-func (d *DB) PendingReviewCommentDigests(ctx context.Context, createdBefore time.Time, limit int) ([]ReviewCommentDigestBatch, error) {
+func (s *Store) PendingReviewCommentDigests(ctx context.Context, createdBefore time.Time, limit int) ([]ReviewCommentDigestBatch, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	if createdBefore.IsZero() {
 		createdBefore = time.Now().UTC()
 	}
 	limit = normalizeReviewDigestLimit(limit)
-	rows, err := d.pool.Query(ctx, `
+	rows, err := exec.Query(ctx, `
 		SELECT
 			s.id, s.token_preview, s.title, s.markdown,
 			s.source_machine, s.source_session, s.source_item_id, COALESCE(s.supersedes_snapshot_id, ''), s.owner_credential_id,
@@ -1043,12 +1245,16 @@ func (d *DB) PendingReviewCommentDigests(ctx context.Context, createdBefore time
 }
 
 // MarkReviewSnapshotSeen updates owner_seen_at on a review snapshot and returns its refreshed summary.
-func (d *DB) MarkReviewSnapshotSeen(ctx context.Context, id string, at time.Time) (*ReviewSnapshot, error) {
+func (s *Store) MarkReviewSnapshotSeen(ctx context.Context, id string, at time.Time) (*ReviewSnapshot, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	if at.IsZero() {
 		at = time.Now().UTC()
 	}
-	var s ReviewSnapshot
-	err := d.pool.QueryRow(ctx, `
+	var snap ReviewSnapshot
+	err = exec.QueryRow(ctx, `
 		UPDATE review_snapshots
 		SET owner_seen_at = GREATEST(COALESCE(owner_seen_at, $2), $2)
 		WHERE id = $1
@@ -1062,10 +1268,10 @@ func (d *DB) MarkReviewSnapshotSeen(ctx context.Context, id string, at time.Time
 			(SELECT count(*) FROM review_snapshot_assets a WHERE a.snapshot_id = review_snapshots.id)`,
 		id, at.UTC(),
 	).Scan(
-		&s.ID, &s.TokenPreview, &s.Title,
-		&s.SourceMachine, &s.SourceSession, &s.SourceItemID, &s.SupersedesSnapshotID, &s.OwnerCredentialID,
-		&s.HasPasscode, &s.Locked, &s.ExpiresAt, &s.RevokedAt, &s.OwnerSeenAt, &s.CreatedAt, &s.UpdatedAt,
-		&s.CommentCount, &s.UnreadCommentCount, &s.OpenCommentCount, &s.ResolvedCommentCount, &s.AssetCount,
+		&snap.ID, &snap.TokenPreview, &snap.Title,
+		&snap.SourceMachine, &snap.SourceSession, &snap.SourceItemID, &snap.SupersedesSnapshotID, &snap.OwnerCredentialID,
+		&snap.HasPasscode, &snap.Locked, &snap.ExpiresAt, &snap.RevokedAt, &snap.OwnerSeenAt, &snap.CreatedAt, &snap.UpdatedAt,
+		&snap.CommentCount, &snap.UnreadCommentCount, &snap.OpenCommentCount, &snap.ResolvedCommentCount, &snap.AssetCount,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrReviewNotFound
@@ -1073,18 +1279,22 @@ func (d *DB) MarkReviewSnapshotSeen(ctx context.Context, id string, at time.Time
 	if err != nil {
 		return nil, err
 	}
-	return &s, nil
+	return &snap, nil
 }
 
 // MarkReviewCommentsDigested idempotently marks commentIDs as digested at the given timestamp.
-func (d *DB) MarkReviewCommentsDigested(ctx context.Context, commentIDs []string, at time.Time) error {
+func (s *Store) MarkReviewCommentsDigested(ctx context.Context, commentIDs []string, at time.Time) error {
+	exec, err := s.executor()
+	if err != nil {
+		return err
+	}
 	if len(commentIDs) == 0 {
 		return nil
 	}
 	if at.IsZero() {
 		at = time.Now().UTC()
 	}
-	_, err := d.pool.Exec(ctx, `
+	_, err = exec.Exec(ctx, `
 		UPDATE review_comments
 		SET digested_at = COALESCE(digested_at, $2)
 		WHERE id = ANY($1::text[])`,

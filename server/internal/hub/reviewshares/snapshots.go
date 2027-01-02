@@ -17,9 +17,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewsections"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 )
 
 const (
@@ -35,19 +35,19 @@ const (
 
 type Store interface {
 	DigestStore
-	ReviewSnapshotAsset(ctx context.Context, snapshotID, assetID string) (*db.ReviewSnapshotAsset, error)
-	CreateReviewSnapshot(ctx context.Context, snap db.ReviewSnapshot, assets []db.ReviewSnapshotAsset) (db.ReviewSnapshot, error)
-	ListReviewSnapshots(ctx context.Context, sourceMachine, sourceSession string) ([]db.ReviewSnapshot, error)
-	ReviewSnapshotByID(ctx context.Context, id string) (*db.ReviewSnapshot, []db.ReviewSnapshotAsset, []db.ReviewComment, error)
-	UpdateReviewSnapshot(ctx context.Context, id string, upd db.ReviewSnapshotUpdate) (*db.ReviewSnapshot, error)
-	RevokeReviewSnapshot(ctx context.Context, id string) (*db.ReviewSnapshot, error)
-	CreateReviewComment(ctx context.Context, c db.ReviewComment) (db.ReviewComment, error)
-	CreateReviewInvite(ctx context.Context, inv db.ReviewSnapshotInvite) (db.ReviewSnapshotInvite, error)
-	ListReviewInvites(ctx context.Context, snapshotID string) ([]db.ReviewSnapshotInvite, error)
-	RevokeReviewInvite(ctx context.Context, snapshotID, inviteID string) (*db.ReviewSnapshotInvite, error)
-	MarkReviewSnapshotSeen(ctx context.Context, id string, at time.Time) (*db.ReviewSnapshot, error)
-	UpdateReviewCommentResolution(ctx context.Context, snapshotID, commentID string, upd db.ReviewCommentResolutionUpdate) (*db.ReviewComment, *db.ReviewCommentEvent, error)
-	ReviewCommentEvents(ctx context.Context, snapshotID string) ([]db.ReviewCommentEvent, error)
+	ReviewSnapshotAsset(ctx context.Context, snapshotID, assetID string) (*reviewstore.ReviewSnapshotAsset, error)
+	CreateReviewSnapshot(ctx context.Context, snap reviewstore.ReviewSnapshot, assets []reviewstore.ReviewSnapshotAsset) (reviewstore.ReviewSnapshot, error)
+	ListReviewSnapshots(ctx context.Context, sourceMachine, sourceSession string) ([]reviewstore.ReviewSnapshot, error)
+	ReviewSnapshotByID(ctx context.Context, id string) (*reviewstore.ReviewSnapshot, []reviewstore.ReviewSnapshotAsset, []reviewstore.ReviewComment, error)
+	UpdateReviewSnapshot(ctx context.Context, id string, upd reviewstore.ReviewSnapshotUpdate) (*reviewstore.ReviewSnapshot, error)
+	RevokeReviewSnapshot(ctx context.Context, id string) (*reviewstore.ReviewSnapshot, error)
+	CreateReviewComment(ctx context.Context, c reviewstore.ReviewComment) (reviewstore.ReviewComment, error)
+	CreateReviewInvite(ctx context.Context, inv reviewstore.ReviewSnapshotInvite) (reviewstore.ReviewSnapshotInvite, error)
+	ListReviewInvites(ctx context.Context, snapshotID string) ([]reviewstore.ReviewSnapshotInvite, error)
+	RevokeReviewInvite(ctx context.Context, snapshotID, inviteID string) (*reviewstore.ReviewSnapshotInvite, error)
+	MarkReviewSnapshotSeen(ctx context.Context, id string, at time.Time) (*reviewstore.ReviewSnapshot, error)
+	UpdateReviewCommentResolution(ctx context.Context, snapshotID, commentID string, upd reviewstore.ReviewCommentResolutionUpdate) (*reviewstore.ReviewComment, *reviewstore.ReviewCommentEvent, error)
+	ReviewCommentEvents(ctx context.Context, snapshotID string) ([]reviewstore.ReviewCommentEvent, error)
 }
 
 type Host interface {
@@ -149,7 +149,7 @@ func (owner Owner) Create(w http.ResponseWriter, r *http.Request) {
 		expiresAt = &t
 	}
 
-	assets := make([]db.ReviewSnapshotAsset, 0, len(req.Assets))
+	assets := make([]reviewstore.ReviewSnapshotAsset, 0, len(req.Assets))
 	totalAssetBytes := 0
 	for _, in := range req.Assets {
 		ref := strings.TrimSpace(in.OriginalRef)
@@ -182,7 +182,7 @@ func (owner Owner) Create(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sum := sha256.Sum256(cleanData)
-		assets = append(assets, db.ReviewSnapshotAsset{
+		assets = append(assets, reviewstore.ReviewSnapshotAsset{
 			ID:          aid,
 			OriginalRef: ref,
 			Filename:    publicshare.SanitizeAssetFilename(in.Filename, ref),
@@ -209,7 +209,7 @@ func (owner Owner) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	supersedesID := strings.TrimSpace(req.SupersedesSnapshotID)
 	if supersedesID != "" {
-		if _, _, _, err := owner.store.ReviewSnapshotByID(r.Context(), supersedesID); errors.Is(err, db.ErrReviewNotFound) {
+		if _, _, _, err := owner.store.ReviewSnapshotByID(r.Context(), supersedesID); errors.Is(err, reviewstore.ErrReviewNotFound) {
 			apierr.WriteCode(w, http.StatusBadRequest, "invalid_supersedes", errors.New("superseded snapshot not found"))
 			return
 		} else if err != nil {
@@ -217,7 +217,7 @@ func (owner Owner) Create(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	created, err := owner.store.CreateReviewSnapshot(r.Context(), db.ReviewSnapshot{
+	created, err := owner.store.CreateReviewSnapshot(r.Context(), reviewstore.ReviewSnapshot{
 		ID:                   snapID,
 		TokenHash:            tokHash,
 		TokenPreview:         tokPreview,
@@ -278,19 +278,19 @@ type reviewListResponse struct {
 }
 
 type reviewGetResponse struct {
-	Review        reviewOwnerSummaryPayload    `json:"review"`
-	Assets        []db.ReviewSnapshotAsset     `json:"assets"`
-	Comments      []db.ReviewComment           `json:"comments"`
-	Events        []db.ReviewCommentEvent      `json:"events"`
-	Invites       []reviewInviteSummaryPayload `json:"invites"`
-	SectionTitles map[string]string            `json:"section_titles"`
+	Review        reviewOwnerSummaryPayload         `json:"review"`
+	Assets        []reviewstore.ReviewSnapshotAsset `json:"assets"`
+	Comments      []reviewstore.ReviewComment       `json:"comments"`
+	Events        []reviewstore.ReviewCommentEvent  `json:"events"`
+	Invites       []reviewInviteSummaryPayload      `json:"invites"`
+	SectionTitles map[string]string                 `json:"section_titles"`
 }
 
 type reviewMutationResponse struct {
 	Review reviewOwnerSummaryPayload `json:"review"`
 }
 
-func reviewOwnerSummary(s db.ReviewSnapshot, now time.Time) reviewOwnerSummaryPayload {
+func reviewOwnerSummary(s reviewstore.ReviewSnapshot, now time.Time) reviewOwnerSummaryPayload {
 	return reviewOwnerSummaryPayload{
 		ID:                   s.ID,
 		TokenPreview:         s.TokenPreview,
@@ -333,7 +333,7 @@ func (owner Owner) List(w http.ResponseWriter, r *http.Request) {
 func (owner Owner) Get(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	snap, assets, comments, err := owner.store.ReviewSnapshotByID(r.Context(), id)
-	if errors.Is(err, db.ErrReviewNotFound) {
+	if errors.Is(err, reviewstore.ErrReviewNotFound) {
 		apierr.WriteCode(w, http.StatusNotFound, "not_found", errors.New("review snapshot not found"))
 		return
 	}
@@ -373,7 +373,7 @@ func (owner Owner) Asset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	asset, err := owner.store.ReviewSnapshotAsset(r.Context(), id, assetID)
-	if errors.Is(err, db.ErrReviewNotFound) {
+	if errors.Is(err, reviewstore.ErrReviewNotFound) {
 		apierr.WriteCode(w, http.StatusNotFound, "not_found", errors.New("review asset not found"))
 		return
 	}
@@ -390,7 +390,7 @@ func (owner Owner) MarkSeen(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	now := time.Now().UTC()
 	updated, err := owner.store.MarkReviewSnapshotSeen(r.Context(), id, now)
-	if errors.Is(err, db.ErrReviewNotFound) {
+	if errors.Is(err, reviewstore.ErrReviewNotFound) {
 		apierr.WriteCode(w, http.StatusNotFound, "not_found", errors.New("review snapshot not found"))
 		return
 	}
@@ -418,7 +418,7 @@ func (owner Owner) Update(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteCode(w, http.StatusBadRequest, "invalid_request", err)
 		return
 	}
-	var upd db.ReviewSnapshotUpdate
+	var upd reviewstore.ReviewSnapshotUpdate
 	if req.Title != nil {
 		t := strings.TrimSpace(*req.Title)
 		if t == "" || utf8.RuneCountInString(t) > reviewMaxTitleLen {
@@ -465,7 +465,7 @@ func (owner Owner) Update(w http.ResponseWriter, r *http.Request) {
 	}
 
 	updated, err := owner.store.UpdateReviewSnapshot(r.Context(), id, upd)
-	if errors.Is(err, db.ErrReviewNotFound) {
+	if errors.Is(err, reviewstore.ErrReviewNotFound) {
 		apierr.WriteCode(w, http.StatusNotFound, "not_found", errors.New("review snapshot not found"))
 		return
 	}
@@ -479,7 +479,7 @@ func (owner Owner) Update(w http.ResponseWriter, r *http.Request) {
 func (owner Owner) Revoke(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	revoked, err := owner.store.RevokeReviewSnapshot(r.Context(), id)
-	if errors.Is(err, db.ErrReviewNotFound) {
+	if errors.Is(err, reviewstore.ErrReviewNotFound) {
 		apierr.WriteCode(w, http.StatusNotFound, "not_found", errors.New("review snapshot not found"))
 		return
 	}

@@ -460,6 +460,22 @@ var movedClusters = []struct {
 		"A2ACreate", "A2ARequest", "A2AGet", "A2AList", "A2AUpdate", "A2ACount",
 		"A2AReady", "A2AClaim", "A2ALaunchesForTargets", "A2ADispatches", "A2AWaitingParticipants",
 	}},
+	// Review snapshot persistence (#34788, #53040): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d).
+	{"db", "hub/reviewshares/reviewstore", []string{"review_snapshots.go"}, []string{
+		"ErrReviewNotFound", "ErrReviewCommentNotFound", "ErrReviewCommentParent", "ErrReviewCommentExists",
+		"ReviewSnapshot", "ReviewSnapshotAsset", "ReviewReviewerIdentity", "ReviewComment",
+		"ReviewCommentEvent", "ReviewCommentResolutionUpdate", "ReviewSnapshotInvite",
+		"ReviewCommentDigestBatch", "ReviewSnapshotUpdate", "ReviewSnapshotListScope",
+		"CreateReviewSnapshot", "ListReviewSnapshots", "ListReviewSnapshotsScoped",
+		"ReviewSnapshotByID", "ReviewSnapshotByTokenHash", "UpdateReviewSnapshot", "RevokeReviewSnapshot",
+		"ReviewSnapshotAssetsMeta", "ReviewSnapshotAsset",
+		"ReviewReviewerByCookieHash", "CreateReviewReviewer", "UpdateReviewReviewerName",
+		"IsReviewUnlocked", "RecordReviewUnlock",
+		"ReviewComments", "CreateReviewComment", "UpdateReviewCommentResolution", "ReviewCommentEvents",
+		"CreateReviewInvite", "ListReviewInvites", "ReviewInviteByID", "RevokeReviewInvite", "MarkReviewInviteUsed",
+		"PendingReviewCommentDigests", "MarkReviewSnapshotSeen", "MarkReviewCommentsDigested",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

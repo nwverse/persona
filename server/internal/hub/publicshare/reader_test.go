@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 	"pgregory.net/rapid"
 )
 
@@ -16,12 +16,12 @@ type fakeReviewerStore struct {
 	Store
 }
 
-func (fakeReviewerStore) ReviewReviewerByCookieHash(context.Context, string) (*db.ReviewReviewerIdentity, error) {
+func (fakeReviewerStore) ReviewReviewerByCookieHash(context.Context, string) (*reviewstore.ReviewReviewerIdentity, error) {
 	return nil, nil
 }
 
-func (fakeReviewerStore) CreateReviewReviewer(_ context.Context, id, _ string) (*db.ReviewReviewerIdentity, error) {
-	return &db.ReviewReviewerIdentity{ID: id}, nil
+func (fakeReviewerStore) CreateReviewReviewer(_ context.Context, id, _ string) (*reviewstore.ReviewReviewerIdentity, error) {
+	return &reviewstore.ReviewReviewerIdentity{ID: id}, nil
 }
 
 func TestEnsureReviewerIdentityCookieSecureFlag(t *testing.T) {
