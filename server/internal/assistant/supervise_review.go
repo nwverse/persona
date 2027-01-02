@@ -564,19 +564,10 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 	}
 	acceptDisposition := func(ownerDecision string) codereview.AcceptDisposition {
-		followUp, _, notice := inspectFollowUpDisposition(s, t, a.FollowUpTodoID, a.FollowUpMode)
-		if notice != "" {
-			followUp.ID = "" // a follow-up with something to note about it does not carry the review's findings
-		}
+		followUp := findingsCarrier(s, t, a.FollowUpTodoID, a.FollowUpMode)
 		d := codereview.NewAcceptDisposition(a.Outcome, followUp.ID, a.DeferredScope, a.CoveredByTodoID, ownerDecision, codereview.WaiverReason(a.AutoReviewWaiver), a.UserCheck).
-			WithReviewTarget(autoTargetReviewID, autoTargetReviewRound, autoTargetTaskRound)
-		if followUp.ID != "" {
-			var criteria []string
-			if followUp.Supervision != nil {
-				criteria = followUp.Supervision.DoneWhen
-			}
-			d = d.WithFollowUp(followUp.Title, followUp.Notes, criteria...)
-		}
+			WithReviewTarget(autoTargetReviewID, autoTargetReviewRound, autoTargetTaskRound).
+			WithFollowUp(followUp.Title, followUp.Notes, doneWhenOf(followUp)...)
 		if coverReg.targetID != "" {
 			target, _ := s.book().Now(coverReg.targetID)
 			var criteria []string
@@ -690,10 +681,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	decisionPiece := verdict == todobook.ReviewNeedsUser && t.Supervision == nil &&
 		followUpDecisionPiece(s, ctx, self, t)
 	ledger := t.Supervision != nil || isMain && verdict == todobook.ReviewAccepted || a.UserCheck || decisionPiece || ownerDelivery != nil
+	followUpLinkNotice := ""
 	if !ledger && (a.DeferredScope != "" || a.FollowUpTodoID != "" || a.FollowUpMode != "") {
 		if a.FollowUpTodoID != "" {
-			_, _, notice := inspectFollowUpDisposition(s, t, a.FollowUpTodoID, a.FollowUpMode)
-			deferredScopeAdvisory += notice
+			_, _, followUpLinkNotice = inspectFollowUpDisposition(s, t, a.FollowUpTodoID, a.FollowUpMode)
+			deferredScopeAdvisory += followUpLinkNotice
 		}
 		deferredScopeAdvisory += " Note: follow-up details were not stored because this task has no review ledger."
 	}
@@ -859,7 +851,6 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			}
 		}
 	}
-	var followUpLinkNotice string
 	if ledger {
 		var ownerResultChanged bool
 		var coverTargetErr error
@@ -1448,6 +1439,16 @@ func inspectFollowUpDisposition(s *Service, parent todobook.Todo, followUpID, mo
 		ok && followUp.DoneAt != nil, ok && followUp.Cancelled(), ok && followUp.StartError != "",
 		hasOpenDecision, hasAnsweredDecision, hasActiveAgent, ok && followUp.PlanID != "", hasActiveSup, hasSchedule, hasPark)
 	return followUp, liveCarrier, notice
+}
+
+// findingsCarrier is the follow-up that may carry a blocking auto-review's findings past acceptance, or none when there is
+// anything to note about its link.
+func findingsCarrier(s *Service, parent todobook.Todo, followUpID, mode string) todobook.Todo {
+	followUp, _, notice := inspectFollowUpDisposition(s, parent, followUpID, mode)
+	if notice != "" {
+		return todobook.Todo{}
+	}
+	return followUp
 }
 
 // feedReview is a review in the conversation's feed: ref the todo id, body reviewFeedBody.

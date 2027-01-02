@@ -468,7 +468,7 @@ func (b *Book) applyLeaderReview(ctx context.Context, tx *ledgerTx, in ReviewInp
 	verdict := f.verdict
 	if verdict == ReviewAccepted && v.AutoReview != nil {
 		inView := v.AutoReview.ViewInput(t.ID, time.Now().UTC())
-		disposition := f.acceptDisposition
+		disposition := b.acceptDisposition(in, out)
 		if err := codereview.AcceptQualityRefusal(inView, v.AutoReview.Round, v.Round, disposition, f.reviewFallback); err != nil {
 			out.autoReviewErr = err
 			return false

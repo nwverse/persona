@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/acceptgap"
-	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -92,7 +91,6 @@ type ReviewFacts struct {
 	reversible             *bool
 	pipelinePlannedVerdict string
 	autoReviewWaiver       *assistantwire.AutoReviewWaiver
-	acceptDisposition      codereview.AcceptDisposition
 	delivery               *ReviewDelivery
 
 	park              Parked
@@ -779,11 +777,6 @@ func (v ReviewClose) OwnerDelivery() *OwnerResultDelivery { return v.ownerDelive
 
 // Reason returns Reason without exposing request storage.
 func (v ReviewClose) Reason() string { return v.reason }
-
-// WithAcceptDisposition sets AcceptDisposition on a new ReviewFacts.
-func WithReviewFactsAcceptDisposition(v codereview.AcceptDisposition) func(*ReviewFacts) {
-	return func(o *ReviewFacts) { o.acceptDisposition = v }
-}
 
 // WithAcceptedGaps sets AcceptedGaps on a new ReviewFacts.
 func WithReviewFactsAcceptedGaps(v acceptgap.AcceptedGapCheck) func(*ReviewFacts) {
