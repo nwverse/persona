@@ -21,6 +21,7 @@ import persona.core.contracts.generated.MeetingCalendarAccess
 import persona.core.contracts.generated.MeetingJoin
 import persona.core.contracts.generated.MeetingJoinRequest
 import persona.core.contracts.generated.MeetingJoinState
+import persona.core.contracts.generated.MeetingRuleKind
 import persona.core.contracts.generated.MeetingRuleSet
 import persona.core.contracts.generated.MeetingRuleSets
 import persona.core.contracts.generated.MeetingsError
@@ -118,6 +119,19 @@ class MeetingsWireTest {
         check(decoded)
         val reencoded = JsonCodec.encodeToString(serializer, decoded)
         assertEquals(decoded, JsonCodec.decodeFromString(serializer, reencoded))
+    }
+
+    @Test fun aRuleSetKeepsWhatIsTurnedOffAndTheKindsOnlyTheHubKnows() {
+        val set = JsonCodec.decodeFromString(
+            MeetingRuleSet.serializer(),
+            """{"provider":"feishu","rules":[{"kind":"organizer","on":true},{"kind":"room_v2","on":true}],"include_private":true}""",
+        )
+        assertEquals(MeetingRuleKind.Unknown("room_v2"), set.rules[1].kind)
+        // The set is sent whole: an explicit false must reach the hub, and a kind this app cannot name goes back as it came.
+        val sent = Json.parseToJsonElement(JsonCodec.encodeToString(MeetingRuleSet.serializer(),
+            set.copy(rules = set.rules.map { if (it.kind == MeetingRuleKind.Organizer) it.copy(on = false) else it }, includePrivate = false)))
+        assertEquals(Json.parseToJsonElement(
+            """{"provider":"feishu","rules":[{"kind":"organizer","on":false},{"kind":"room_v2","on":true}],"include_private":false}"""), sent)
     }
 
     @Test fun unknownFutureEnumValuesDecodeSafelyAndPreserveRawWireValue() {

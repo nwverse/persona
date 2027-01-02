@@ -713,6 +713,24 @@ object UIPlacementsReleasedGen {
                 ),
             ),
         ),
+        "core/settings.meeting-auto-join" to mapOf(
+            "android:compact" to UIPlacementReleasedRegion(
+                regionId = "core/settings.meeting-auto-join",
+                scope = "android:compact",
+                countRule = UIPlacementCountRule.None,
+                entries = listOf(
+                    UIPlacementReleasedEntry(id = "module/lark/meeting-auto-join", visibility = UIPlacementVisibility.Hidden),
+                ),
+            ),
+            "android:regular" to UIPlacementReleasedRegion(
+                regionId = "core/settings.meeting-auto-join",
+                scope = "android:regular",
+                countRule = UIPlacementCountRule.None,
+                entries = listOf(
+                    UIPlacementReleasedEntry(id = "module/lark/meeting-auto-join", visibility = UIPlacementVisibility.Hidden),
+                ),
+            ),
+        ),
         "core/conversation.delivery-actions" to mapOf(
             "android:compact" to UIPlacementReleasedRegion(
                 regionId = "core/conversation.delivery-actions",

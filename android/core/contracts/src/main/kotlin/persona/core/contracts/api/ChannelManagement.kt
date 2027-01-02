@@ -27,6 +27,9 @@ interface ChannelManagement {
      */
     val conversations: Flow<List<Session>> get() = flowOf(emptyList())
 
+    /** The owner's auto-join rules for the meetings a channel's bot joins ([MeetingRulesSettings]); null where this client has none. */
+    val meetingRules: MeetingRulesSettings? get() = null
+
     /** `GET /api/v1/channels`; a hub without the feature is a [ChannelsUnsupported]. */
     suspend fun channels(): List<HubChannel>
 

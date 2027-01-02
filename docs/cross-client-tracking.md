@@ -93,7 +93,7 @@
 | [new-conversation-call](#new-conversation-call) | `P2` | `feature` | `shipped` | `experiment` | `shipped` | `gap` | `shipped` |
 | [lark-bot-token-source](#lark-bot-token-source) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [meetings-booking](#meetings-booking) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
-| [meetings-auto-join-rules](#meetings-auto-join-rules) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
+| [meetings-auto-join-rules](#meetings-auto-join-rules) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `experiment` | `experiment` |
 | [lark-meeting-join](#lark-meeting-join) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `gap` | `experiment` |
 | [live-swarm-board](#live-swarm-board) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `shipped` |
 | [long-picture-slices](#long-picture-slices) | `P2` | `feature` | `n/a` | `shipped` | `gap` | `shipped` | `shipped` |
@@ -1649,12 +1649,12 @@
    - **Server** (`experiment`): Rule sets per provider account in the bookings store, evaluated by the meetings sweep into rule bookings; owner bookings win overlaps; skips and cancels stick (#34154).
    - **Web** (`experiment`): Rules, exclusions and the coming-up list with Skip in the Feishu bot's Advanced tuning, behind the optional placement module/lark/meeting-auto-join (hidden by default, turned on in Settings › Labs); en, zh-Hans and ja strings (#34154).
    - **iOS** (`gap`): Not started.
-   - **Android** (`gap`): Not started (#34164).
+   - **Android** (`experiment`): Rules, exclusions and the coming-up list with Skip under Join online meetings in Settings › Channels › Lark bot, behind the optional placement module/lark/meeting-auto-join (hidden by default, shown in Settings › Interface layout); a rule kind only the hub knows is sent back unchanged; en, zh-Hans and ja strings (#34164).
    - **Harmony** (`experiment`): Recordings supports organizer, title and acceptance rules, exclusions and skipping a match (#34165, #35367). The placement is web-only. Harmony hides unavailable rules, disables edits for unknown rule kinds and rolls back failed saves. The suite enabled the organizer rule, checked the PUT payload and read the saved rule back. `ohosTest` against live `mock_hub.py` on the API 26 Mate 90 Pro emulator (#37919) passed 2/2 (`VISUAL_PASS`).
 5. **Exit bar**: Every client sets the rules and skips a match against the generic API.
 6. **Evidence**:
    - Issues: [#34154](https://github.com/nwverse/persona/issues/34154), [#34164](https://github.com/nwverse/persona/issues/34164), [#34165](https://github.com/nwverse/persona/issues/34165), [#35367](https://github.com/nwverse/persona/issues/35367), [#37919](https://github.com/nwverse/persona/issues/37919)
-   - Paths: `schema/wire/meetings.schema.json`, `server/internal/meetings/rules.go`, `web/src/views/settings/integrations/MeetingRules.tsx`, `harmony/entry/src/main/ets/core/MeetingsAutoJoinRules.ts`, `harmony/entry/src/main/ets/models/MeetingsAutoJoinRulesModel.ets`, `harmony/entry/src/main/ets/components/KnowledgeWorkspacePage.ets`, `harmony/entry/src/ohosTest/ets/test/MeetingsAutoJoinBotE2E.test.ets`
+   - Paths: `schema/wire/meetings.schema.json`, `server/internal/meetings/rules.go`, `web/src/views/settings/integrations/MeetingRules.tsx`, `android/core/hub/src/main/kotlin/persona/core/hub/HttpMeetingRules.kt`, `android/feature/settings/src/main/kotlin/persona/feature/settings/MeetingRulesState.kt`, `android/feature/settings/src/main/kotlin/persona/feature/settings/MeetingRulesItems.kt`, `harmony/entry/src/main/ets/core/MeetingsAutoJoinRules.ts`, `harmony/entry/src/main/ets/models/MeetingsAutoJoinRulesModel.ets`, `harmony/entry/src/main/ets/components/KnowledgeWorkspacePage.ets`, `harmony/entry/src/ohosTest/ets/test/MeetingsAutoJoinBotE2E.test.ets`
 
 ### lark-meeting-join
 

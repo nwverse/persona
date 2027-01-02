@@ -89,6 +89,7 @@ import persona.feature.chat.ComposerFixedSlot
 import persona.feature.chat.LocalSavedPromptPlacements
 import persona.feature.chat.LocalSavedPrompts
 import persona.feature.chat.MessageFooterAction
+import persona.feature.chat.MeetingAutoJoinEntry
 import persona.feature.chat.MessageProcessBlock
 import persona.feature.chat.SavedPromptPlacement
 import persona.feature.chat.SavedPromptPlacementSource
@@ -569,6 +570,50 @@ class ConversationPlacementSettingsTest {
             UIPlacementLayout(revision = UIPlacementRevision("legacy-receipt"), baseline = catalog, overrides = overrides),
             UIPlacementRecommendation("process-catalog", catalog),
         )
+    }
+
+    private fun meetingRulesSnapshot(hosts: List<String> = listOf("web", "android"), shown: Boolean = false): UIPlacementSnapshot {
+        val region = MeetingAutoJoinEntry.region.id
+        val id = MeetingAutoJoinEntry.Rules.id
+        val catalog = listOf(UIPlacementBucket(global, region,
+            entries = listOf(UIPlacementEntry(id, UIPlacementBinding(hosts = hosts), UIPlacementVisibility.Hidden))))
+        val overrides = if (shown) listOf(UIPlacementBucket(phone, region,
+            entries = listOf(UIPlacementEntry(id, visibility = UIPlacementVisibility.More)))) else emptyList()
+        return UIPlacementSnapshot(
+            UIPlacementLayout(revision = UIPlacementRevision("rules"), baseline = catalog, overrides = overrides),
+            UIPlacementRecommendation("rules-catalog", catalog),
+        )
+    }
+
+    @Test fun meetingRulesAreShownAndHiddenForThisWindow() {
+        editor.state.value = UIPlacementEditorState(meetingRulesSnapshot(), UIPlacementAccess.Ready)
+        show { MeetingAutoJoinPlacementSettings(editor) }
+        open("Lark bot")
+        row("Auto-join rules for meetings", "Hide").assertIsEnabled()
+        select("Auto-join rules for meetings", "Show")
+        rule.runOnIdle {
+            val change = editor.visibilityEdits.single().second
+            assertEquals(UIPlacementTarget(phone, MeetingAutoJoinEntry.region.id, MeetingAutoJoinEntry.Rules.id), change.target)
+            // The region has no pinned budget: Show writes More.
+            assertEquals(UIPlacementVisibility.More, change.visibility)
+            editor.complete(meetingRulesSnapshot(shown = true))
+        }
+        row("Auto-join rules for meetings", "Show").assertIsEnabled()
+        select("Auto-join rules for meetings", "Hide")
+        rule.runOnIdle {
+            assertEquals(UIPlacementVisibility.Hidden, editor.visibilityEdits.last().second.visibility)
+            editor.complete(meetingRulesSnapshot())
+        }
+        row("Auto-join rules for meetings", "Hide").assertIsEnabled()
+    }
+
+    @Test fun meetingRulesCannotBeShownOnAHubThatOffersThemToTheWebOnly() {
+        editor.state.value = UIPlacementEditorState(meetingRulesSnapshot(hosts = listOf("web")), UIPlacementAccess.Ready)
+        show { MeetingAutoJoinPlacementSettings(editor) }
+        open("Lark bot")
+        row("Auto-join rules for meetings", "Hide").assertIsNotEnabled()
+        rule.onNodeWithText("Update the hub to edit this layout.").assertExists()
+        assertTrue(editor.edits.isEmpty())
     }
 
     private fun processBlocksSnapshot(

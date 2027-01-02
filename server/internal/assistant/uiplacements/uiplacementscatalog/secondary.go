@@ -304,7 +304,7 @@ func secondaryPageRegionDecls() []regionDecl {
 		{
 			id: "core/settings.meeting-auto-join", domain: "secondary", countRule: CountRuleNone,
 			entries: []entryDecl{
-				webEntry("module/lark/meeting-auto-join", hidden),
+				hostedEntry("module/lark/meeting-auto-join", hidden, "web", "android"),
 			},
 		},
 		{

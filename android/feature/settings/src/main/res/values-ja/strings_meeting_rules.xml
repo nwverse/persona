@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Settings › Channels › Lark bot: the auto-join rules for online meetings; words shared with the web (settings-feishubot rules_*). -->
+<resources>
+    <string name="settings_meeting_rules_title">会議に自動で参加</string>
+    <string name="settings_meeting_rules_needs_join">Persona をルールで会議に参加させるには、上の「オンライン会議に参加」をオンにしてください。</string>
+    <string name="settings_meeting_rules_loading">ルールを読み込み中…</string>
+    <string name="settings_meeting_rules_failed">自動参加ルールを読み込めませんでした。</string>
+    <string name="settings_meeting_rules_retry">再試行</string>
+    <string name="settings_meeting_rules_intro">Persona は、選んだ会議のほかに、カレンダーでこれらのルールに合う Feishu 会議にも 1 週間先まで参加します。どのルールもオンにするまではオフです。</string>
+    <string name="settings_meeting_rules_organizer">自分が主催する会議</string>
+    <string name="settings_meeting_rules_organizer_hint">Feishu カレンダーで自分が作成したすべての会議です。</string>
+    <string name="settings_meeting_rules_by_title">タイトルにこれらの語を含む会議</string>
+    <string name="settings_meeting_rules_by_title_hint">タイトルにいずれかの語を含む会議です。</string>
+    <string name="settings_meeting_rules_accepted">承諾したすべての会議</string>
+    <string name="settings_meeting_rules_accepted_hint">Feishu カレンダーで「承諾」と返信したすべての会議です。</string>
+    <string name="settings_meeting_rules_words">語句</string>
+    <string name="settings_meeting_rules_words_hint">複数の語句はカンマで区切ります。大文字と小文字は区別しません。</string>
+    <string name="settings_meeting_rules_words_needed">このルールをオンにするには、語句を 1 つ以上追加して保存してください。</string>
+    <string name="settings_meeting_rules_words_placeholder">例：レビュー, 定例</string>
+    <string name="settings_meeting_rules_save">保存</string>
+    <string name="settings_meeting_rules_never">自動では参加しない</string>
+    <string name="settings_meeting_rules_declined">辞退した会議には自動で参加しません。以下はすべてのルールに適用されます：</string>
+    <string name="settings_meeting_rules_exclude">タイトルに含む語句</string>
+    <string name="settings_meeting_rules_exclude_hint">タイトルにいずれかの語句を含む会議です。</string>
+    <string name="settings_meeting_rules_exclude_placeholder">例：1on1, 面接</string>
+    <string name="settings_meeting_rules_skip_private">非公開の予定をスキップ</string>
+    <string name="settings_meeting_rules_skip_private_hint">カレンダーで非公開に設定された予定です。</string>
+    <string name="settings_meeting_rules_skip_unanswered">未返信の会議をスキップ</string>
+    <string name="settings_meeting_rules_skip_unanswered_hint">承諾・辞退・未定のいずれも返信していない招待です。</string>
+    <string name="settings_meeting_rules_coming_up">今後の参加予定</string>
+    <string name="settings_meeting_rules_coming_up_hint">スキップすると Persona は参加せず、ルールで再び追加されることもありません。</string>
+    <string name="settings_meeting_rules_no_matches">今後 1 週間にルールに合う会議はまだありません。Persona は 15 分ごとにカレンダーを確認します。</string>
+    <string name="settings_meeting_rules_calendar_needed">Persona はまだ Feishu カレンダーを読めません。「会議」ページの「オンライン会議」から許可してください。</string>
+    <string name="settings_meeting_rules_calendar_unavailable">この Persona サーバーでは Feishu カレンダーを読めないため、ルールはまだ会議を予約できません。</string>
+    <string name="settings_meeting_rules_why_organizer">自分が主催</string>
+    <string name="settings_meeting_rules_why_title">タイトルが一致</string>
+    <string name="settings_meeting_rules_why_accepted">承諾済み</string>
+    <string name="settings_meeting_rules_unnamed">会議</string>
+    <string name="settings_meeting_rules_skip">スキップ</string>
+    <string name="settings_meeting_rules_skip_named">%1$sをスキップ</string>
+    <string name="settings_meeting_rules_show_all">すべて表示</string>
+    <string name="settings_meeting_rules_save_failed">ルールを保存できませんでした：%1$s</string>
+    <string name="settings_meeting_rules_skip_failed">会議をスキップできませんでした：%1$s</string>
+    <plurals name="settings_meeting_rules_words_too_many">
+        <item quantity="other">語句は %1$d 個までにしてください。</item>
+    </plurals>
+    <plurals name="settings_meeting_rules_words_too_long">
+        <item quantity="other">各語句は %1$d 文字以内にしてください。</item>
+    </plurals>
+    <plurals name="settings_meeting_rules_more">
+        <item quantity="other">ほかに %1$d 件の会議</item>
+    </plurals>
+</resources>

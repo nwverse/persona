@@ -3227,8 +3227,8 @@ items:
         status: gap
         note: "Not started."
       android:
-        status: gap
-        note: "Not started (#34164)."
+        status: experiment
+        note: "Rules, exclusions and the coming-up list with Skip under Join online meetings in Settings › Channels › Lark bot, behind the optional placement module/lark/meeting-auto-join (hidden by default, shown in Settings › Interface layout); a rule kind only the hub knows is sent back unchanged; en, zh-Hans and ja strings (#34164)."
       harmony:
         status: experiment
         note: "Recordings supports organizer, title and acceptance rules, exclusions and skipping a match (#34165, #35367). The placement is web-only. Harmony hides unavailable rules, disables edits for unknown rule kinds and rolls back failed saves. The suite enabled the organizer rule, checked the PUT payload and read the saved rule back. `ohosTest` against live `mock_hub.py` on the API 26 Mate 90 Pro emulator (#37919) passed 2/2 (`VISUAL_PASS`)."
@@ -3239,6 +3239,9 @@ items:
         - schema/wire/meetings.schema.json
         - server/internal/meetings/rules.go
         - web/src/views/settings/integrations/MeetingRules.tsx
+        - android/core/hub/src/main/kotlin/persona/core/hub/HttpMeetingRules.kt
+        - android/feature/settings/src/main/kotlin/persona/feature/settings/MeetingRulesState.kt
+        - android/feature/settings/src/main/kotlin/persona/feature/settings/MeetingRulesItems.kt
         - harmony/entry/src/main/ets/core/MeetingsAutoJoinRules.ts
         - harmony/entry/src/main/ets/models/MeetingsAutoJoinRulesModel.ets
         - harmony/entry/src/main/ets/components/KnowledgeWorkspacePage.ets

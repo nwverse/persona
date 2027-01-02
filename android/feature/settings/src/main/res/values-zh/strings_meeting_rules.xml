@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Settings › Channels › Lark bot: the auto-join rules for online meetings; words shared with the web (settings-feishubot rules_*). -->
+<resources>
+    <string name="settings_meeting_rules_title">自动参加会议</string>
+    <string name="settings_meeting_rules_needs_join">先打开上方的「加入线上会议」，Persona 才能按你的规则参加会议。</string>
+    <string name="settings_meeting_rules_loading">正在读取你的规则…</string>
+    <string name="settings_meeting_rules_failed">无法读取自动参会规则。</string>
+    <string name="settings_meeting_rules_retry">重试</string>
+    <string name="settings_meeting_rules_intro">除了你选的会议，Persona 还会参加日历中符合这些规则的飞书会议，最多提前一周。每条规则都默认关闭，打开后才生效。</string>
+    <string name="settings_meeting_rules_organizer">我组织的会议</string>
+    <string name="settings_meeting_rules_organizer_hint">你在飞书日历中发起的每个会议。</string>
+    <string name="settings_meeting_rules_by_title">标题含有这些词的会议</string>
+    <string name="settings_meeting_rules_by_title_hint">标题中含有任一个词的会议。</string>
+    <string name="settings_meeting_rules_accepted">我接受的所有会议</string>
+    <string name="settings_meeting_rules_accepted_hint">你在飞书日历中回复了「接受」的每个会议。</string>
+    <string name="settings_meeting_rules_words">词语</string>
+    <string name="settings_meeting_rules_words_hint">多个词用逗号分隔，不区分大小写。</string>
+    <string name="settings_meeting_rules_words_needed">至少添加一个词并保存，这条规则才会打开。</string>
+    <string name="settings_meeting_rules_words_placeholder">例如：评审, 周会</string>
+    <string name="settings_meeting_rules_save">保存</string>
+    <string name="settings_meeting_rules_never">从不自动参加</string>
+    <string name="settings_meeting_rules_declined">你拒绝的会议不会被自动参加。以下设置对每条规则都生效：</string>
+    <string name="settings_meeting_rules_exclude">标题含有</string>
+    <string name="settings_meeting_rules_exclude_hint">标题中含有任一个词的会议。</string>
+    <string name="settings_meeting_rules_exclude_placeholder">例如：1:1, 面试</string>
+    <string name="settings_meeting_rules_skip_private">跳过私密日程</string>
+    <string name="settings_meeting_rules_skip_private_hint">日历中标为私密的日程。</string>
+    <string name="settings_meeting_rules_skip_unanswered">跳过我还没回复的会议</string>
+    <string name="settings_meeting_rules_skip_unanswered_hint">你还没接受、拒绝或回复「待定」的邀请。</string>
+    <string name="settings_meeting_rules_coming_up">即将参加</string>
+    <string name="settings_meeting_rules_coming_up_hint">跳过某一场，Persona 就不会参加，规则也不会再把它加回来。</string>
+    <string name="settings_meeting_rules_no_matches">未来一周还没有符合规则的会议。Persona 每 15 分钟检查一次你的日历。</string>
+    <string name="settings_meeting_rules_calendar_needed">Persona 还不能读取你的飞书日历。请在「会议」页面的「线上会议」中授权。</string>
+    <string name="settings_meeting_rules_calendar_unavailable">这台 Persona 服务器暂时无法读取你的飞书日历，规则还不能预约会议。</string>
+    <string name="settings_meeting_rules_why_organizer">你组织的</string>
+    <string name="settings_meeting_rules_why_title">标题符合</string>
+    <string name="settings_meeting_rules_why_accepted">你已接受</string>
+    <string name="settings_meeting_rules_unnamed">会议</string>
+    <string name="settings_meeting_rules_skip">跳过</string>
+    <string name="settings_meeting_rules_skip_named">跳过%1$s</string>
+    <string name="settings_meeting_rules_show_all">全部显示</string>
+    <string name="settings_meeting_rules_save_failed">无法保存规则：%1$s</string>
+    <string name="settings_meeting_rules_skip_failed">无法跳过这场会议：%1$s</string>
+    <plurals name="settings_meeting_rules_words_too_many">
+        <item quantity="other">最多 %1$d 个词。</item>
+    </plurals>
+    <plurals name="settings_meeting_rules_words_too_long">
+        <item quantity="other">每个词不超过 %1$d 个字。</item>
+    </plurals>
+    <plurals name="settings_meeting_rules_more">
+        <item quantity="other">还有 %1$d 场会议</item>
+    </plurals>
+</resources>

@@ -18,9 +18,12 @@ import persona.core.contracts.api.FeishuBotSettings
 import persona.core.contracts.api.HubSent
 import persona.core.contracts.api.LarkSyncSettings
 import persona.core.contracts.api.ManagerPins
+import persona.core.contracts.api.MeetingRulesSettings
 import persona.core.contracts.api.RequestManager
 import persona.core.contracts.api.forManager
 import persona.core.contracts.api.pinned
+import persona.core.contracts.generated.MeetingBookingID
+import persona.core.contracts.generated.MeetingRuleSet
 import java.lang.reflect.Proxy
 
 /**
@@ -77,6 +80,21 @@ class ManagerScopedApisTest {
         val _ = runCatching { scoped.finishOAuth("s", "c") }
         val _ = runCatching { scoped.oauthRedirectUri() }
         assertEquals(listOf("getSync" to null, "view" to "m-2", "runBinding" to "m-2", "finishOAuth" to "m-2", "oauthRedirectUri" to "m-2"), seen)
+    }
+
+    @Test fun aChannelsMeetingRulesNameTheirManagerToo() = runBlocking {
+        val seen = mutableListOf<Pair<String, String?>>()
+        val rules = recorder(MeetingRulesSettings::class.java, seen)
+        val channels = recorder(ChannelManagement::class.java, seen) { name -> if (name == "getMeetingRules") rules else null }
+        val scoped = channels.forManager("m-2").meetingRules!!
+        val _ = runCatching { scoped.rules() }
+        val _ = runCatching { scoped.setRules(MeetingRuleSet()) }
+        val _ = runCatching { scoped.bookings() }
+        val _ = runCatching { scoped.skip(MeetingBookingID("b-1")) }
+        val _ = runCatching { scoped.calendars() }
+        assertEquals(listOf("getMeetingRules" to null) + listOf("rules", "setRules", "bookings", "skip", "calendars").map {
+            seen.first { call -> call.first.startsWith(it) }.first to "m-2"
+        }, seen)
     }
 
     @Test fun pinnedExtensionManagementPinsNotificationCategoriesAndContributionWrites() = runBlocking {

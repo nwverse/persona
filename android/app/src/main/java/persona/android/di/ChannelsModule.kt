@@ -13,6 +13,7 @@ import persona.core.hub.HttpChannelManagement
 import persona.core.hub.HttpFeishuBotSettings
 import persona.core.hub.HttpFeishuGroupAccess
 import persona.core.hub.HttpLarkSync
+import persona.core.hub.HttpMeetingRules
 import persona.core.hub.HubError
 import persona.core.hub.HubFailure
 import kotlinx.coroutines.CancellationException
@@ -51,6 +52,10 @@ object ChannelsModule {
             override suspend fun bind(id: String, step: String?, values: Map<String, String>?) = api().bind(id, step, values)
             override suspend fun unbind(id: String) = api().unbind(id)
             override suspend fun test(id: String) = api().test(id)
+            override val meetingRules: MeetingRulesSettings = HttpMeetingRules {
+                runtime.connectionFor(runtime.scopedData.value
+                    ?: throw HubFailure(HubError.NoNetwork, AppText.get(R.string.app_error_pair_first), retryable = false))
+            }
         }
 
     @Provides @Singleton fun directory(store: ChannelStore): ChannelDirectory = store

@@ -112,6 +112,7 @@
     <string name="settings_layout_action_device_events">スマートフォンの予定を表示</string>
     <string name="settings_layout_action_page_data">ページデータを管理</string>
     <string name="settings_layout_action_page_delete">ページを完全に削除</string>
+    <string name="settings_layout_action_meeting_rules">会議の自動参加ルール</string>
     <string name="settings_layout_action_stop_background">バックグラウンドタスクを停止して送信</string>
     <string name="settings_layout_action_chat_agent_share_title">会話を共有</string>
     <string name="settings_layout_action_chat_menu_fork">新しいチャットに分岐</string>
