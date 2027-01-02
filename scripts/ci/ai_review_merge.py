@@ -677,32 +677,111 @@ def run_trusted_public_gates(
 
         wire_script = root / "scripts" / "ci" / "merge_wire_types.py"
         if wire_script.is_file():
-            if which_fn("go") is not None:
-                proc = run_cmd(
-                    [
-                        sys.executable,
-                        "-B",
-                        str(wire_script),
-                        "--root",
-                        str(root),
-                        "--base",
-                        base_sha,
-                        "--head",
-                        head_sha,
-                    ],
-                    cwd=str(root),
-                    env=base_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                )
-                if proc.returncode != 0:
-                    detail = (proc.stderr or proc.stdout).strip()[-1000:]
-                    failures.append(f"merge_wire_types failed (exit {proc.returncode}): {detail}")
-            else:
-                log("Note: Go toolchain unavailable on runner; skipping optional merge_wire_types check")
+            # Always invoke merge_wire_types.py when present: it returns 0 immediately when no Go/wire
+            # file changed, and fails closed (exit 1) when Go files changed on a runner lacking Go.
+            proc = run_cmd(
+                [
+                    sys.executable,
+                    "-B",
+                    str(wire_script),
+                    "--root",
+                    str(root),
+                    "--base",
+                    base_sha,
+                    "--head",
+                    head_sha,
+                ],
+                cwd=str(root),
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout).strip()[-1000:]
+                failures.append(f"merge_wire_types failed (exit {proc.returncode}): {detail}")
 
     return (len(failures) == 0), failures
+
+
+def check_core_admission_metadata(
+    root: Path,
+    *,
+    base_sha: str,
+    head_sha: str,
+    pr: dict[str, Any],
+) -> tuple[bool, str]:
+    """Enforce mandatory `core-change` label and non-placeholder Q1-Q3 section on tier-core changes.
+
+    Reads the trusted base checkout's `schema/core-paths.txt` via `scripts/test/core_paths.py`
+    and `scripts/hooks/core-change-check.py` (when present in the trusted repository) and lists
+    changed paths via `git diff --no-renames --name-only -z <base>...<head>` so renames inspect
+    both old and new names. Returns `(True, ...)` for repositories without `schema/core-paths.txt`.
+    """
+    core_paths_file = Path(root) / "schema" / "core-paths.txt"
+    core_paths_mod_file = Path(root) / "scripts" / "test" / "core_paths.py"
+    core_check_file = Path(root) / "scripts" / "hooks" / "core-change-check.py"
+    if not (core_paths_file.is_file() and core_paths_mod_file.is_file() and core_check_file.is_file()):
+        return True, "no core-paths governance in this repository"
+
+    proc = subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+            str(root),
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            f"{base_sha}...{head_sha}",
+        ],
+        capture_output=True,
+        timeout=120,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()[:300]
+        return False, f"could not list changed paths for core admission check: {err}"
+
+    changed_files = [
+        name for name in proc.stdout.decode("utf-8", "surrogateescape").split("\0") if name
+    ]
+    if not changed_files:
+        return True, "no changed files"
+
+    import importlib.util
+
+    test_dir = str(Path(root) / "scripts" / "test")
+    if test_dir not in sys.path:
+        sys.path.insert(0, test_dir)
+    spec_cp = importlib.util.spec_from_file_location("_trusted_core_paths", core_paths_mod_file)
+    spec_cc = importlib.util.spec_from_file_location("_trusted_core_change_check", core_check_file)
+    if spec_cp is None or spec_cp.loader is None or spec_cc is None or spec_cc.loader is None:
+        return False, "could not load trusted core-change-check modules"
+    cp_mod = importlib.util.module_from_spec(spec_cp)
+    spec_cp.loader.exec_module(cp_mod)
+    cc_mod = importlib.util.module_from_spec(spec_cc)
+    spec_cc.loader.exec_module(cc_mod)
+
+    touched_core = cp_mod.core_files(changed_files)
+    if not touched_core:
+        return True, "no tier-core files changed"
+
+    labels = {str(lbl.get("name") or "") for lbl in pr.get("labels") or [] if isinstance(lbl, dict)}
+    body = str(pr.get("body") or "")
+    missing: list[str] = []
+    if cc_mod.LABEL not in labels:
+        missing.append(f"label '{cc_mod.LABEL}'")
+    if cc_mod.reason(body) is None:
+        missing.append(f"non-placeholder '{cc_mod.HEADING}' section")
+    if missing:
+        return (
+            False,
+            f"PR touches {len(touched_core)} tier-core path(s) ({', '.join(touched_core[:5])}) "
+            f"but is missing: {', '.join(missing)}",
+        )
+    return True, f"core admission metadata present for {len(touched_core)} tier-core path(s)"
 
 
 def check_merge_eligibility(
@@ -865,6 +944,7 @@ def run_exact_head_merge(
     gh_factory: Callable[..., GitHubMergeClient] = GitHubMergeClient,
     object_fetcher: Callable[..., tuple[str, str]] = fetch_pr_objects_for_gates,
     gate_runner: Callable[..., tuple[bool, list[str]]] = run_trusted_public_gates,
+    core_admission_checker: Callable[..., tuple[bool, str]] = check_core_admission_metadata,
 ) -> dict[str, Any]:
     """Evaluate exact-head merge gates and execute update-branch, direct squash merge, or native auto-merge."""
     if not config.enable_auto_merge:
@@ -905,7 +985,10 @@ def run_exact_head_merge(
     mergeable = pr.get("mergeable")
     mergeable_state = str(pr.get("mergeable_state") or "").lower()
     same_repo = is_same_repo_pr(pr)
-    can_update_branch = same_repo or bool(pr.get("maintainer_can_modify"))
+    # Only auto-update same-repo branches where we can explicitly dispatch ci.yml on the updated head;
+    # updating a fork branch via GITHUB_TOKEN suppresses pull_request synchronize events and cannot
+    # dispatch ci.yml against a cross-repo fork ref, which would strand CI required indefinitely.
+    can_update_branch = same_repo
 
     if mergeable_state == "dirty" or mergeable is False:
         if not same_repo:
@@ -945,9 +1028,12 @@ def run_exact_head_merge(
                 "head_sha": config.expected_head_sha,
                 "dispatched_workflows": dispatched_after_update,
             }
-        reason = f"PR #{config.pr_number} is behind base and cannot be updated by maintainers"
+        reason = (
+            f"PR #{config.pr_number} is behind base on a cross-repository fork; deferring branch update "
+            "because GITHUB_TOKEN updates do not trigger fork PR CI workflows"
+        )
         log(f"Not merging PR #{config.pr_number}: {reason}")
-        return {"action": "blocked", "reason": reason}
+        return {"action": "deferred", "reason": reason}
 
     if mergeable is None and mergeable_state in ("", "unknown"):
         reason = f"PR #{config.pr_number} mergeability is still computing (unknown); deferring"
@@ -989,6 +1075,18 @@ def run_exact_head_merge(
     if not ok_again:
         log(f"TOCTOU recheck blocked PR #{config.pr_number}: {reason_again}")
         return {"action": "blocked", "reason": reason_again}
+
+    # Enforce Persona Core admission metadata (`core-change` label + non-placeholder Q1-Q3 section)
+    # on the verified exact-head diff using the trusted default branch's `schema/core-paths.txt`.
+    core_ok, core_reason = core_admission_checker(
+        config.root,
+        base_sha=fetched_base_sha,
+        head_sha=fetched_head_sha,
+        pr=latest_pr,
+    )
+    if not core_ok:
+        log(f"Core admission blocked PR #{config.pr_number}: {core_reason}")
+        return {"action": "blocked", "reason": core_reason}
 
     latest_base_sha = str(((latest_pr.get("base") or {}).get("sha")) or "")
     if latest_base_sha and latest_base_sha != fetched_base_sha:

@@ -2,7 +2,7 @@
 
 This maintainer-side service watches explicitly configured GitHub repositories, performs an independent semantic code review, runs the configured lightweight or repository checks, and can squash-merge a passing exact head. It is not part of the Persona hub, does not add an Assistant or Agents UI, and does not change hosted CI or repository rulesets.
 
-**Local-runner evidence is required before an automatic merge of this repository.** The watcher may use `semantic_only` for its own verification, but a repository writer must separately attest the dedicated runner result on the exact PR head (see below). Post-merge `main` verification by `main-verify-fix-loop` (`docs/operations/main-verification.md`) is an additional check. Other repositories retain their configured full-verification profiles.
+**Local-runner evidence is required before an automatic merge of this repository by `pr_watch.py`** (for CI-native automatic merges under `.github/workflows/ai-review.yml`, where the branch ruleset enforces hosted `CI required` alongside the review check, see "CI-native AI Review, exact-head auto-merge, and scheduled PR maintenance" below). The watcher may use `semantic_only` for its own verification, but a repository writer must separately attest the dedicated runner result on the exact PR head (see below). Post-merge `main` verification by `main-verify-fix-loop` (`docs/operations/main-verification.md`) is an additional check. Other repositories retain their configured full-verification profiles.
 
 The implementation is `scripts/operations/pr_watch.py`. It replaces a local focused-test-only watcher whose comments explicitly disclaimed semantic review. A pre-existing GitHub comment or review is **not** a verification credential: only this service's versioned record for `(repository, PR number, head SHA)` can satisfy its own gates. The sole exception is the opt-in `respect_human_reviews` policy described below, which accepts only a real human user's review on the exact head as an alternative *semantic* evidence source and leaves every other gate intact.
 
@@ -33,8 +33,8 @@ Before publishing a fork continuation, the watcher checks GitHub again. It match
 
 ### Dedicated local-runner merge evidence
 
-Automatic merges of this repository additionally require the latest GitHub commit status with context
-`persona/local-gate` on the exact PR head. The status must be `success`, created by a user who currently has
+Automatic merges of this repository performed by the local maintainer watcher (`scripts/operations/pr_watch.py`) additionally require the latest GitHub commit status with context
+`persona/local-gate` on the exact PR head. (CI-native automatic merges in `.github/workflows/ai-review.yml` require the branch ruleset's hosted `CI required` check and support `persona/local-gate` via `AI_REVIEW_REQUIRE_LOCAL_GATE=true`.) The status must be `success`, created by a user who currently has
 repository write, maintain or admin permission. A human review, hosted check, cached semantic pass or the
 privacy merge wrapper cannot substitute for this evidence. Missing, pending, failed, unreadable or malformed
 statuses block merging with a stored diagnostic and a deduplicated PR comment. A newer failure supersedes an

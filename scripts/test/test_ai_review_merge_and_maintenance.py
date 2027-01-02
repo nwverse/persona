@@ -259,6 +259,10 @@ class FakeMaintenanceGitHubClient:
         self.dispatched.append((workflow_file, ref, dict(inputs)))
 
 
+def _pass_core_admission(*_args, **_kwargs) -> tuple[bool, str]:
+    return True, "core admission ok"
+
+
 def make_merge_config(**overrides) -> ai_review_merge.MergeConfig:
     defaults = dict(
         repo="example/repo",
@@ -341,6 +345,7 @@ class ExactHeadMergeGateTests(unittest.TestCase):
             gh_factory=lambda *a, **kw: gh,
             object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
             gate_runner=lambda *a, **kw: (True, []),
+            core_admission_checker=_pass_core_admission,
         )
         self.assertEqual(result["action"], "merged")
         self.assertEqual(len(gh.squash_merges), 1)
@@ -362,6 +367,7 @@ class ExactHeadMergeGateTests(unittest.TestCase):
             gh_factory=lambda *a, **kw: gh,
             object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
             gate_runner=lambda *a, **kw: (True, []),
+            core_admission_checker=_pass_core_admission,
         )
         self.assertEqual(result["action"], "auto_merge_enabled")
         self.assertEqual(gh.squash_merges, [])
@@ -384,6 +390,7 @@ class ExactHeadMergeGateTests(unittest.TestCase):
             gh_factory=lambda *a, **kw: gh_cr,
             object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
             gate_runner=lambda *a, **kw: (True, []),
+            core_admission_checker=_pass_core_admission,
         )
         self.assertEqual(res["action"], "blocked")
         self.assertIn("CHANGES_REQUESTED", res["reason"])
@@ -420,6 +427,7 @@ class ExactHeadMergeGateTests(unittest.TestCase):
             gh_factory=lambda *a, **kw: gh_fail,
             object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
             gate_runner=lambda *a, **kw: (True, []),
+            core_admission_checker=_pass_core_admission,
         )
         self.assertEqual(res["action"], "blocked")
         self.assertEqual(gh_fail.squash_merges, [])
@@ -461,6 +469,7 @@ class ExactHeadMergeGateTests(unittest.TestCase):
             gh_factory=lambda *a, **kw: gh,
             object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
             gate_runner=lambda *a, **kw: (True, []),
+            core_admission_checker=_pass_core_admission,
         )
         self.assertEqual(res["action"], "merged")
         self.assertEqual(
@@ -547,6 +556,7 @@ class ExactHeadMergeGateTests(unittest.TestCase):
             gh_factory=lambda *a, **kw: gh_base,
             object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
             gate_runner=lambda *a, **kw: (True, []),
+            core_admission_checker=_pass_core_admission,
         )
         self.assertEqual(res["action"], "blocked")
         self.assertIn("base moved", res["reason"])
@@ -567,6 +577,7 @@ class ExactHeadMergeGateTests(unittest.TestCase):
             gh_factory=lambda *a, **kw: gh_rev,
             object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
             gate_runner=lambda *a, **kw: (True, []),
+            core_admission_checker=_pass_core_admission,
         )
         self.assertEqual(res["action"], "blocked")
         self.assertIn("CHANGES_REQUESTED", res["reason"])
@@ -586,6 +597,7 @@ class ExactHeadMergeGateTests(unittest.TestCase):
             gh_factory=lambda *a, **kw: gh,
             object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
             gate_runner=lambda *a, **kw: (True, []),
+            core_admission_checker=_pass_core_admission,
         )
         self.assertEqual(res["action"], "deferred")
         self.assertIn("does not enforce required check", res["reason"])
@@ -606,6 +618,7 @@ class ExactHeadMergeGateTests(unittest.TestCase):
             gh_factory=lambda *a, **kw: gh_missing,
             object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
             gate_runner=lambda *a, **kw: (True, []),
+            core_admission_checker=_pass_core_admission,
         )
         self.assertEqual(res["action"], "blocked")
         self.assertIn("persona/local-gate", res["reason"])
@@ -632,6 +645,7 @@ class ExactHeadMergeGateTests(unittest.TestCase):
             gh_factory=lambda *a, **kw: gh_non_writer,
             object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
             gate_runner=lambda *a, **kw: (True, []),
+            core_admission_checker=_pass_core_admission,
         )
         self.assertEqual(res["action"], "blocked")
         self.assertIn("lacks write permission", res["reason"])
@@ -658,6 +672,7 @@ class ExactHeadMergeGateTests(unittest.TestCase):
             gh_factory=lambda *a, **kw: gh_ok,
             object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
             gate_runner=lambda *a, **kw: (True, []),
+            core_admission_checker=_pass_core_admission,
         )
         self.assertEqual(res["action"], "merged")
 
@@ -678,7 +693,7 @@ class ExactHeadMergeGateTests(unittest.TestCase):
         self.assertEqual(second["action"], "conflict_already_notified")
         self.assertEqual(len(gh.created_comments), 1)
 
-    def test_trusted_public_gates_adapt_when_optional_scripts_absent(self):
+    def test_trusted_public_gates_adapt_when_optional_scripts_absent_and_fail_closed_on_wire_types(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo_root = Path(tmp)
             (repo_root / "scripts").mkdir(parents=True)
@@ -701,6 +716,72 @@ class ExactHeadMergeGateTests(unittest.TestCase):
             self.assertTrue(ok, failures)
             self.assertEqual(len(seen_cmds), 1)
             self.assertTrue(seen_cmds[0][3].endswith("scripts/privacy_check.py"))
+
+            # When merge_wire_types.py exists, invoke it even if `go` is absent so it fails closed on Go changes.
+            (repo_root / "scripts" / "ci").mkdir(parents=True)
+            (repo_root / "scripts" / "ci" / "merge_wire_types.py").write_text("# stub\n", encoding="utf-8")
+            seen_cmds.clear()
+
+            def fake_run_wire_fail(cmd, *args, **kwargs):
+                seen_cmds.append(list(cmd))
+                if any(str(part).endswith("merge_wire_types.py") for part in cmd):
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="go is not on PATH")
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+            ok, failures = ai_review_merge.run_trusted_public_gates(
+                repo_root,
+                base_sha=BASE_SHA,
+                head_sha=HEAD_SHA,
+                squash_message="feat: test (#1)\n\nFixes #2",
+                repo_kind="auto",
+                run_cmd=fake_run_wire_fail,
+                which_fn=lambda _: None,
+            )
+            self.assertFalse(ok)
+            self.assertTrue(any("merge_wire_types failed" in msg for msg in failures))
+
+    def test_behind_maintainer_editable_fork_is_deferred_not_updated_silently(self):
+        gh = FakeMergeGitHubClient(
+            pr=make_pr(mergeable_state="behind", same_repo=False, maintainer_can_modify=True),
+            check_runs=[
+                {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+            ],
+        )
+        res = ai_review_merge.run_exact_head_merge(
+            make_merge_config(),
+            gh_factory=lambda *a, **kw: gh,
+            object_fetcher=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not fetch when deferred")),
+        )
+        self.assertEqual(res["action"], "deferred")
+        self.assertIn("cross-repository fork", res["reason"])
+        self.assertEqual(gh.updated_branches, [])
+
+    def test_core_admission_metadata_blocks_missing_label_or_rationale(self):
+        # Mock git diff returning a real tier-core file from schema/core-paths.txt.
+        fake_diff = subprocess.CompletedProcess(
+            ["git"], 0, stdout=b"server/internal/proto/proto.go\x00", stderr=b""
+        )
+        with mock.patch.object(ai_review_merge.subprocess, "run", return_value=fake_diff):
+            ok, reason = ai_review_merge.check_core_admission_metadata(
+                ROOT,
+                base_sha=BASE_SHA,
+                head_sha=HEAD_SHA,
+                pr=make_pr(labels=[], body="Fixes #1\n\nNo core section."),
+            )
+            self.assertFalse(ok)
+            self.assertIn("core-change", reason)
+            self.assertIn("## Why this must change the core", reason)
+
+            ok_good, _ = ai_review_merge.check_core_admission_metadata(
+                ROOT,
+                base_sha=BASE_SHA,
+                head_sha=HEAD_SHA,
+                pr=make_pr(
+                    labels=["core-change"],
+                    body="Fixes #1\n\n## Why this must change the core\n\nQ1: Shared protocol field.\n",
+                ),
+            )
+            self.assertTrue(ok_good)
 
 
 class PRMaintenanceTests(unittest.TestCase):
