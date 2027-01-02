@@ -49,6 +49,7 @@ vi.mock("../lib/usage-windows", async (original) => ({
 
 vi.mock("../lib/usage-history", async (original) => ({
   ...(await original<typeof import("../lib/usage-history")>()),
+  fetchUsageDays: () => Promise.resolve({ days: [] }),
   fetchUsageHours: () => Promise.reject(new Error("unused in test")),
 }));
 
@@ -78,6 +79,7 @@ import type { UsageAccount } from "../lib/usage-windows";
 import { ComposerQuotaRing } from "./chat/ComposerQuotaRing";
 import { QuotaLine } from "./chat/UltracodeControls";
 import { ResourcesSummary } from "./machines/ResourcesSummary";
+import { Tokens as OverviewTokens } from "./overview/MorningSystem";
 import { UsageBars } from "./UsageBars";
 import { UsagePanel, UsagePopover } from "./UsagePopover";
 import {
@@ -575,5 +577,48 @@ describe("usage account email masking across all quota surfaces", () => {
     expect(noticeTitles).toContain("Session expired for Account hidden");
     expect(noticeTitles).toContain("Sign in again for Account hidden");
     expect(host.querySelectorAll("[data-usage-mosaic]").length).toBeGreaterThan(0);
+  });
+
+  it("masks email account names in Overview MorningSystem Tokens quota rows", async () => {
+    const freshNow = Date.now();
+    placementsState.usageAccounts = [
+      {
+        id: `codex:${EMAIL_ALICE}`,
+        provider: "codex",
+        name: EMAIL_ALICE,
+        account_label: EMAIL_ALICE,
+        sampled_at: new Date(freshNow - 30_000).toISOString(),
+        windows: [{ label: "5h", window_minutes: 300, used_percent: 35, resets_at: new Date(freshNow + 3600_000).toISOString() }],
+      },
+      {
+        id: `claude:${EMAIL_BOB}`,
+        provider: "claude",
+        name: `Team ${EMAIL_BOB}`,
+        account_label: EMAIL_BOB,
+        sampled_at: new Date(freshNow - 30_000).toISOString(),
+        windows: [{ label: "7d", window_minutes: 10080, used_percent: 55 }],
+      },
+      {
+        id: "claude:alias-only",
+        provider: "claude",
+        name: "Claude Max",
+        account_label: EMAIL_CHARLIE,
+        sampled_at: new Date(freshNow - 30_000).toISOString(),
+        windows: [{ label: "7d", window_minutes: 10080, used_percent: 20 }],
+      },
+    ];
+
+    await act(async () => {
+      root.render(<OverviewTokens />);
+    });
+    expect(host.textContent).toContain(EMAIL_ALICE);
+    expect(host.textContent).toContain(EMAIL_BOB);
+    expect(host.textContent).toContain("Claude Max");
+
+    await act(async () => setUsageAccountsHidden(true));
+    expect(host.textContent).toContain("Claude Max");
+    expect(host.textContent).toContain("Account hidden");
+    expect(host.querySelectorAll("[data-usage-mosaic]").length).toBe(2);
+    assertNoEmailsInDom(host, [EMAIL_ALICE, EMAIL_BOB, EMAIL_CHARLIE]);
   });
 });
