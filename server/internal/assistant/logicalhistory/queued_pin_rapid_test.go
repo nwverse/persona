@@ -29,7 +29,7 @@ type queuedPinCase struct {
 	Deleted bool   // the segment's launcher was deleted
 	Model   string // the segment's own model
 	First   string // what the segment still waits for before its first turn: "" nothing, "switch", or a "handoff" alone
-	Pin     string // "", "runs", "other engine", "unlisted", "external" or "refused"
+	Pin     string // "", "runs", "other engine", "unlisted", "external", or "refused": its launcher would do, its model would not
 }
 
 const pinnedModel, pinnedEffort = "model-pinned", "low"
@@ -141,9 +141,13 @@ func (tc queuedPinCase) drain(t *testing.T, fail func(string, ...any)) map[strin
 	st := &queuedPinStore{MemStore: &platformtest.MemStore{}, conv: conv, first: tc.First != "", input: &db.ConversationInput{ClientMsgID: "waited", Payload: payload}}
 	pins := map[string]assistantwire.ModelDirectionPin{}
 	if tc.Pin != "" {
-		pinned := map[string]string{"runs": tc.Engine + "-pinned", "refused": tc.Engine + "-unfit", "unlisted": "not-there", "external": proto.ExternalLauncherName("example", "agent"),
+		pinned := map[string]string{"runs": tc.Engine + "-pinned", "refused": tc.Engine + "-pinned", "unlisted": "not-there", "external": proto.ExternalLauncherName("example", "agent"),
 			"other engine": map[string]string{"claude": "codex", "codex": "claude"}[tc.Engine] + "-pinned"}[tc.Pin]
-		pins["chat"] = assistantwire.ModelDirectionPin{DirectionID: "chat", Provider: models.LauncherProvider(pinned), Model: pinnedModel, Effort: pinnedEffort}
+		model := pinnedModel
+		if tc.Pin == "refused" {
+			model = "not a model"
+		}
+		pins["chat"] = assistantwire.ModelDirectionPin{DirectionID: "chat", Provider: models.LauncherProvider(pinned), Model: model, Effort: pinnedEffort}
 	}
 	optIn := []proto.DiscoveredOptInEntry{}
 	for _, name := range []string{"claude-pinned", "codex-pinned"} {
@@ -355,11 +359,10 @@ type queuedPinLead struct{ models.DirectionPort }
 
 func (queuedPinLead) IsDirectionLead(_ context.Context, sid string) bool { return sid == "chat" }
 
-// queuedPinLaunchers are what the computer lists. An unfit one is a runtime that can't be the assistant: a message is refused there.
+// queuedPinLaunchers are what the computer lists.
 var queuedPinLaunchers = []proto.Launcher{
 	{Name: "claude", Source: "builtin", Agent: "claude", Assistant: true}, {Name: "codex", Source: "builtin", Agent: "codex", Assistant: true},
 	{Name: "claude-pinned", Source: "zshrc", Agent: "claude", Assistant: true}, {Name: "codex-pinned", Source: "zshrc", Agent: "codex", Assistant: true},
-	{Name: "claude-unfit", Source: "adapter", Agent: "claude"}, {Name: "codex-unfit", Source: "adapter", Agent: "codex"},
 }
 
 // restOfModelsHost is the rest of models.Host, nil, one level down: what FakeBase answers comes first.
