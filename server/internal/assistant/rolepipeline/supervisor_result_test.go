@@ -43,7 +43,15 @@ func (d supervisorDelivery) StageSessions(context.Context, *assistantwire.RolePi
 	return d.h.sessions, !d.h.unlisted
 }
 
+func (d supervisorDelivery) Call(_ context.Context, _, method string, _, out any) error {
+	err, _ := cleanCheckout(d.h.load, method, out)
+	return err
+}
+
 func newSupervisorHost(p *assistantwire.RolePipeline) *supervisorHost {
+	if _, ok := latestWriter(p); !ok && LastProducedHead(p) != "" { // the work under review was made somewhere
+		p.StageSessions = append([]assistantwire.RolePipelineStageSession{{StageIndex: 1, MachineID: "box", SessionID: "s_writer", Cwd: "/code"}}, p.StageSessions...)
+	}
 	return &supervisorHost{testCASStore: newTestCASStore(p)}
 }
 func (h *supervisorHost) On(context.Context) bool { return !h.off }
@@ -63,7 +71,7 @@ func (h *supervisorHost) Dispatch(ctx context.Context, _ string, p *assistantwir
 	}
 	// As HandoffStage does: what kept the stage from starting is on record before the caller hears of it.
 	p = Clone(p)
-	_, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: p.Current, Kind: assistantwire.RoleReceiptBlocked, Summary: h.dispatchErr.Error(),
+	_, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: p.Current, Kind: assistantwire.RoleReceiptBlocked, Summary: h.dispatchErr.Error(),
 		NotStarted: assistantwire.RolePipelineStartRefused}, time.Now())
 	if err == nil {
 		_, err = h.Save(ctx, p, p.Revision, time.Now())
@@ -102,7 +110,7 @@ func reviewNotStarted(t *testing.T) *assistantwire.RolePipeline {
 		{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: devHead},
 		{StageIndex: 2, Kind: assistantwire.RoleReceiptBlocked, Summary: "refused", NotStarted: assistantwire.RolePipelineNoReadonlyAgent},
 	} {
-		if _, err := Decide(p, in, now); err != nil {
+		if _, err := decideClean(p, in, now); err != nil {
 			t.Fatal(err)
 		}
 		now = now.Add(time.Second)
@@ -353,7 +361,7 @@ func TestSupervisorResultWaitsForTheOwner(t *testing.T) {
 		t.Fatalf("beside a personal Agent that works: %v", err)
 	}
 	p = h.doc(t)
-	if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptBlocked, Summary: "it needs a file"}, time.Now()); err != nil || p.PersonalTurn != nil {
+	if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptBlocked, Summary: "it needs a file"}, time.Now()); err != nil || p.PersonalTurn != nil {
 		t.Fatalf("its answer did not end the turn: %+v, %v", p.PersonalTurn, err)
 	}
 	p.PersonalTurn = &assistantwire.RolePersonalTurn{} // not sent: it waits for the owner's tap
@@ -448,7 +456,7 @@ func TestReviewerOutOfRoundsKeepsItsStage(t *testing.T) {
 		if p.State == assistantwire.RolePipelineNeedsUser {
 			p.State = assistantwire.RolePipelineRunning // the owner's retry
 		}
-		if _, err := Decide(p, in, now); err != nil {
+		if _, err := decideClean(p, in, now); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -603,7 +611,7 @@ func TestSupervisorResultAmongOtherWriters(t *testing.T) {
 			switch rapid.SampledFrom([]string{"refused start", "bind", "agent", "blocked", "retry", "handoff", "supervisor", "supervisor"}).Draw(rt, "op") {
 			case "refused start":
 				if active && !p.HandedOffToSupervisor {
-					if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: p.Current, Kind: assistantwire.RoleReceiptBlocked, Summary: "refused",
+					if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: p.Current, Kind: assistantwire.RoleReceiptBlocked, Summary: "refused",
 						NotStarted: assistantwire.RolePipelineStartRefused}, now); err == nil {
 						put(p)
 						refused = true
@@ -611,7 +619,7 @@ func TestSupervisorResultAmongOtherWriters(t *testing.T) {
 				}
 			case "bind":
 				if active && !p.HandedOffToSupervisor && BindStageSession(p, assistantwire.RolePipelineStageSession{StageIndex: p.Current, MachineID: "box",
-					SessionID: assistantwire.RolePipelineSessionID("s_" + p.Stages[p.Current].ID)}, now) {
+					SessionID: assistantwire.RolePipelineSessionID("s_" + p.Stages[p.Current].ID), Cwd: "/code"}, now) {
 					put(p)
 					had[[2]int{p.Current, p.ReworkRounds + 1}] = true
 				}
@@ -619,7 +627,7 @@ func TestSupervisorResultAmongOtherWriters(t *testing.T) {
 				if session, ok := StageSessionFor(p, p.Current); active && ok {
 					if _, err := Reporter(p, "box", string(session.SessionID)); err == nil {
 						in := rapidValidReceipt(rt, p)
-						if _, err := Decide(p, in, now); err == nil {
+						if _, err := decideClean(p, in, now); err == nil {
 							put(p)
 							refused = false
 						}

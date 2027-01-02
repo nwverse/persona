@@ -53,6 +53,11 @@ type Operation struct {
 	// and skipped autonomous-only privacy screening). Never serialized.
 	OwnerOnly bool `json:"-"`
 
+	// OutwardUserConfirmable marks an OwnerOnly outward extension write (audience: human_external)
+	// whose owner-only hold follows assistant.outbound_user_confirm under autonomous orchestration
+	// (while assistant.approval_inline_preview is enabled and every hard boundary passes). Never serialized.
+	OutwardUserConfirmable bool `json:"-"`
+
 	// Replacement identifies equivalent proposals within a conversation. A new
 	// operation replaces an older one only after that older card is Clarifying.
 	Replacement string
@@ -82,8 +87,12 @@ func (o Operation) InitialWaitOr(def time.Duration) time.Duration {
 // same card and prepared operation remain pending for a later genuine Allow or
 // Deny. Text is the tool result in either phase.
 type Outcome struct {
-	Clarifying bool   `json:"clarifying,omitempty"`
-	Text       string `json:"text"`
+	Clarifying              bool   `json:"clarifying,omitempty"`
+	Text                    string `json:"text"`
+	RefusedWithoutCard      bool   `json:"-"`
+	NotApplied              bool   `json:"-"`
+	CardRegistered          bool   `json:"-"`
+	CardRegistrationUnknown bool   `json:"-"`
 }
 
 // ClarifyingText explicitly prevents the model from issuing an equivalent card.

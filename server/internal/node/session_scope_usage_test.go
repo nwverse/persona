@@ -11,6 +11,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
+	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
 
 type scopeCountingReader struct {
@@ -38,7 +42,7 @@ func TestNodeSessionScopeCwdReadsOnlyBoundedHeader(t *testing.T) {
 		}
 	}
 	for _, body := range []string{
-		strings.Repeat(" ", scopeTranscriptHeaderLimit) + "\n" + `{"cwd":"/work"}`,
+		strings.Repeat(" ", usagemeterlocal.TranscriptHeaderLimit) + "\n" + `{"cwd":"/work"}`,
 		`{"type":"user","cwd":"/work"`,
 		`{"type":"event_msg","payload":{"cwd":"/work"}}`,
 	} {
@@ -46,7 +50,7 @@ func TestNodeSessionScopeCwdReadsOnlyBoundedHeader(t *testing.T) {
 		if got := scopeTranscriptCwd(r); got != "" {
 			t.Fatalf("invalid or out-of-bound metadata accepted: %q", got)
 		}
-		if r.read > scopeTranscriptHeaderLimit {
+		if r.read > usagemeterlocal.TranscriptHeaderLimit {
 			t.Fatalf("header bound exceeded: %d bytes", r.read)
 		}
 	}
@@ -70,9 +74,9 @@ func TestNodeSessionScopeUsageRejectsOtherCwdsAndSymlinkEscapes(t *testing.T) {
 	if err := os.Rename(filepath.Join(fixture, ".codex", "sessions"), filepath.Join(n.sessionScope.codex, "sessions")); err != nil {
 		t.Fatal(err)
 	}
-	ownCodex := rolloutPath(n.sessionScope.codex, ownID)
+	ownCodex := codexhistory.RolloutPath(n.sessionScope.codex, ownID)
 	writeRollout(t, n.home, externalID, n.sessionScope.dir, now, now)
-	externalCodex := rolloutPath(filepath.Join(n.home, ".codex"), externalID)
+	externalCodex := codexhistory.RolloutPath(filepath.Join(n.home, ".codex"), externalID)
 	if err := os.Symlink(externalCodex, filepath.Join(filepath.Dir(ownCodex), filepath.Base(externalCodex))); err != nil {
 		t.Fatal(err)
 	}

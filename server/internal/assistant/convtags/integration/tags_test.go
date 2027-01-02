@@ -160,7 +160,7 @@ func healthManager(t *testing.T, st assistant.Store, groups []w.ConversationGrou
 	n.Rows[1].Title = "1105 | 研究 | 工作的事"
 	n.Rows[2].Cwd, n.Rows[2].Space = "/home/u/.persona/health", "health"
 	n.Rows[3].Cwd = "/home/u/.persona/health"
-	g.Put(t, st, settings.ProfileKey, assistant.Settings{MachineID: "server", Main: n.Rows[0].SessionID, ConversationGroups: groups})
+	g.Put(t, st, settings.ProfileKey, assistant.Settings{MachineID: "server", Main: n.Rows[0].SessionID, Groups: g.Grouped(groups, nil)})
 	return manager(st, n, nil), n
 }
 
@@ -247,6 +247,8 @@ func TestConversationTagsToolCommitsOnlyTheConfirmedProposal(t *testing.T) {
 			}
 			switch name {
 			case "group changed":
+				// No member of this conversation carries the renamed group, so the Hub-visible
+				// Profile and SessionViews are unchanged; apps re-read groups from settings_changed.
 				new(g.Trace).Edit(t, s, http.MethodPost, g.Rename, `{"from":"trip","to":"travel","expected_conversation_groups":`+groups+`}`, 200, true)
 			case "tags changed", "unchanged proposal overtaken":
 				new(g.Trace).Do(t, s, http.MethodPut, path, `{"tags":["elsewhere"]}`, 200)

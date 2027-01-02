@@ -16,11 +16,14 @@ import (
 // RenderEntries is the dispatched-task memory block in the answer language.
 // It never prints entry ids; each body is trimmed and its newlines indented
 // inside the context block.
+func handoffEntryText(e proto.AssistantEntry) string {
+	return strings.ReplaceAll(strings.TrimSpace(prompts.ContextBody(e.Text)), "\n", "\n      ")
+}
+
 func RenderEntries(entries []proto.AssistantEntry, language string) string {
 	d := prompts.MemoryEntries{Language: language}
 	for i, e := range entries {
-		text := strings.ReplaceAll(strings.TrimSpace(prompts.ContextBody(e.Text)), "\n", "\n      ")
-		d.Entries = append(d.Entries, prompts.MemoryEntry{N: i + 1, Text: text})
+		d.Entries = append(d.Entries, prompts.MemoryEntry{N: i + 1, Text: handoffEntryText(e)})
 	}
 	return prompts.RenderMemoryEntries(d)
 }
@@ -30,6 +33,20 @@ func EntryIDs(entries []proto.AssistantEntry) []string {
 	out := make([]string, 0, len(entries))
 	for _, e := range entries {
 		out = append(out, string(e.ID))
+	}
+	return out
+}
+
+// FilterDeliveredIDs keeps only ids that were actually delivered, preserving order.
+func FilterDeliveredIDs(ids, delivered []string) []string {
+	if len(ids) == 0 || len(delivered) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if slices.Contains(delivered, id) {
+			out = append(out, id)
+		}
 	}
 	return out
 }

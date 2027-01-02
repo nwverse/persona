@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -116,7 +117,7 @@ func TestLongPrerequisiteQueueNoticeUsesOneEpisodeKey(t *testing.T) {
 	defer b.mu.Unlock()
 	var keys []string
 	for _, signal := range b.pending {
-		if signal.Todo == todo.ID && signal.Kind == sigAdmissionWait {
+		if signal.Todo == todo.ID && signal.Kind == supervisequeue.SigAdmissionWait {
 			keys = append(keys, signal.Key)
 			if !strings.Contains(signal.Detail, "queued: waiting for") || !strings.Contains(signal.Detail, "dep_1") {
 				t.Fatalf("notice detail = %q", signal.Detail)
@@ -283,9 +284,7 @@ func TestSupervisorPlanStartsAtOnceInScheduledFollowup(t *testing.T) {
 			if strings.Contains(res, "without asking") || !strings.Contains(res, "needs the user's Start") {
 				t.Fatalf("expected Start card for unauthorized conversation, got: %s", res)
 			}
-			s.todos.mu.RLock()
-			started := len(s.todos.todos)
-			s.todos.mu.RUnlock()
+			started := len(s.book().TreeRows())
 			if started != 0 {
 				t.Fatalf("unauthorized conversation started %d task(s) without Start", started)
 			}
@@ -331,9 +330,7 @@ func TestSupervisorFollowupPlanPreservesGuardrails(t *testing.T) {
 				if strings.Contains(res, "without asking") || !strings.Contains(res, "needs the user's Start") {
 					t.Fatalf("%s %s: expected Start card, got: %s", self, step, res)
 				}
-				s.todos.mu.RLock()
-				started := len(s.todos.todos)
-				s.todos.mu.RUnlock()
+				started := len(s.book().TreeRows())
 				if started != 0 {
 					t.Fatalf("%s %s: started %d task(s) despite owner_step", self, step, started)
 				}
@@ -366,9 +363,7 @@ func TestSupervisorFollowupPlanPreservesGuardrails(t *testing.T) {
 		if strings.Contains(res, "without asking") || !strings.Contains(res, "needs the user's Start") {
 			t.Fatalf("health leader followup must wait for Start, got: %s", res)
 		}
-		s.todos.mu.RLock()
-		started := len(s.todos.todos)
-		s.todos.mu.RUnlock()
+		started := len(s.book().TreeRows())
 		if started != 0 {
 			t.Fatalf("health leader started %d task(s) without Start", started)
 		}
@@ -394,9 +389,7 @@ func TestSupervisorFollowupPlanPreservesGuardrails(t *testing.T) {
 		if !errors.As(err, &re) || re.Code != "readonly_unsupported" {
 			t.Fatalf("expected readonly_unsupported refusal, got: %v", err)
 		}
-		s.todos.mu.RLock()
-		started := len(s.todos.todos)
-		s.todos.mu.RUnlock()
+		started := len(s.book().TreeRows())
 		if started != 0 {
 			t.Fatalf("refused readonly plan started %d task(s)", started)
 		}
@@ -417,9 +410,7 @@ func TestSupervisorFollowupPlanPreservesGuardrails(t *testing.T) {
 		if _, err := s.toolTaskPlanFrom(ctx, "server", "lead1", planArgsWithOverrides(t, map[string]any{"launcher": "missing-launcher"})); err == nil {
 			t.Fatal("expected unavailable launcher error, got nil")
 		}
-		s.todos.mu.RLock()
-		started := len(s.todos.todos)
-		s.todos.mu.RUnlock()
+		started := len(s.book().TreeRows())
 		if started != 0 {
 			t.Fatalf("refused plans started %d task(s)", started)
 		}

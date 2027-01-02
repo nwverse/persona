@@ -435,6 +435,19 @@ class RepositoryTests(unittest.TestCase):
         self.assertTrue(tokens)
         self.assertEqual({name: ios.get(name) for name in tokens}, tokens, "a size in spec/tokens differs from Theme.Size")
 
+    def test_ios_sidebar_tokens_delegate_to_the_design_package(self):
+        # These sizes are Apple-only. Keep the host mapping separate from the package's numeric tests.
+        source = (gen.ROOT / "apple/Packages/PersonaDesign/Sources/PersonaDesign/SidebarMetrics.swift").read_text()
+        host = (gen.ROOT / "apple/Shared/Design/SidebarMetrics.swift").read_text()
+        values = dict(re.findall(r'public let (\w+): Double = ([0-9.]+)$', source, re.M))
+        properties = dict(re.findall(r'static var (\w+): CGFloat \{ CGFloat\(metrics\.(\w+)\) \}', host))
+        self.assertEqual(properties, {"row": "row", "rowPadding": "padding", "glyph": "glyph", "glyphColumn": "column",
+                                      "gap": "gap", "mark": "mark", "radius": "radius"})
+        self.assertEqual(set(properties.values()), set(values))
+        tap = re.search(r'static let tapTarget: CGFloat = ([0-9.]+)$', self.swift_enum("Size"), re.M)
+        self.assertIsNotNone(tap)
+        self.assertGreaterEqual(float(values["row"]), float(tap[1]))
+
     def test_ios_split_page_min_matches(self):
         match = re.search(r'static let splitPageMin: CGFloat = ([0-9.]+)$', self.swift_enum("Size"), re.M)
         self.assertIsNotNone(match, "Theme.Size.splitPageMin not found")

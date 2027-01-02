@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 #if canImport(PersonaAgentSwitch)
 import PersonaAgentSwitch
 #endif

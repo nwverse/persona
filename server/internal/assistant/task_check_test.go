@@ -5,23 +5,28 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistant/repository"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/repositorywire"
 	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/repositorywire"
 )
 
 // judgedTask starts an agent turn on box/s1 that stops with text and judge answer.
-func judgedTask(t *testing.T, s *Service, f *fakeHub, text, judge string) (Todo, time.Time) {
+func judgedTask(t *testing.T, s *Service, f *fakeHub, text, judge string) (todobook.Todo, time.Time) {
 	t.Helper()
 	todo := startedTask(t, s, f)
-	s.taskWorking(context.Background(), "box", "s1", startRow{})
+	s.taskWorking(context.Background(), "box", "s1", turns.StartRow{})
 	s.tasks.mu.Lock()
 	work := s.tasks.working[todo.ID]
 	s.tasks.mu.Unlock()
@@ -35,8 +40,8 @@ func judgedTask(t *testing.T, s *Service, f *fakeHub, text, judge string) (Todo,
 	return todoNow(s, todo.ID), work
 }
 
-func keptCheck(s *Service, id string) *TodoCheck {
-	return s.todoStages(context.Background())[id].Check
+func keptCheck(s *Service, id string) *todobook.TodoCheck {
+	return s.taskStage(context.Background(), id).Check
 }
 
 // TestAutoFinishKeepsTheCheck verifies automatic judgments persist on the todo without closing it (#5732).
@@ -50,7 +55,7 @@ func TestAutoFinishKeepsTheCheck(t *testing.T) {
 		{name: "done without a reason", locale: "en", text: "Merged", judge: `{"verdict":"done","reason":""}`, verdict: verdictDone, reason: "Done"},
 		{name: "not done", text: "还差两处", judge: `{"verdict":"not_done","reason":"还差两处没改"}`, verdict: verdictNotDone, reason: "还差两处没改"},
 		{name: "waiting", locale: "en", text: "Waiting for CI", judge: `{"verdict":"waiting","reason":"Waiting for CI"}`, verdict: verdictWaiting, reason: "Waiting for CI"},
-		{name: "needs the user", text: "要你选", judge: `{"verdict":"needs_user","reason":"等你选方案"}`, verdict: verdictNeedsUser, reason: "等你选方案"},
+		{name: "needs the user", text: "要你选", judge: `{"verdict":"needs_user","reason":"等你选方案"}`, verdict: turns.VerdictNeedsUser, reason: "等你选方案"},
 		{name: "a made-up verdict", text: "嗯", judge: `{"verdict":"maybe","reason":"看不出"}`, verdict: verdictUnsure, reason: "看不出"},
 		{name: "undelivered", text: "开了 PR https://github.com/o/r/pull/7", delivery: true, judge: `{"verdict":"done","reason":"开了 PR","delivery":"pr","gate":"等合并","unblock":"user"}`, verdict: verdictUndelivered, reason: "开了 PR"},
 		{name: "no reply", locale: "ja", verdict: verdictUnsure, reason: "エージェントの返信を読めませんでした"},
@@ -80,12 +85,12 @@ func TestAutoFinishKeepsTheCheck(t *testing.T) {
 
 func TestEnsureDeliveryEvidenceReusesCurrentBinding(t *testing.T) {
 	report := &assistantwire.DeliveryVerification{SchemaVersion: 1, Binding: "review:current"}
-	if got := ensureDeliveryEvidence(context.Background(), &Service{}, Todo{Check: &TodoCheck{DeliveryVerification: report}}, "review:current", "", ""); got != report {
+	if got := ensureDeliveryEvidence(context.Background(), &Service{}, todobook.Todo{Check: &todobook.TodoCheck{DeliveryVerification: report}}, "review:current", "", ""); got != report {
 		t.Fatalf("fresh report = %p, want reused %p", got, report)
 	}
 }
 
-func newDeliveryVerifyFixture(t *testing.T, prURL, sha string) (*Service, *fakeHub, Todo, *fakeForge, *atomic.Int32, *atomic.Int32) {
+func newDeliveryVerifyFixture(t *testing.T, prURL, sha string) (*Service, *fakeHub, todobook.Todo, *fakeForge, *atomic.Int32, *atomic.Int32) {
 	t.Helper()
 	st := newMemRepoStore()
 	s, f, todo := newSupervisedServiceOn(t, st)
@@ -132,7 +137,7 @@ func TestEnsureDeliveryEvidenceApplyTaskDoneAndReviewReuse(t *testing.T) {
 	agentTurn(s, f, proto.StatusDone, "finished\ncommit: "+sha, 0)
 	waitFor(t, "review pending with delivery evidence", func() bool {
 		cur := todoNow(s, todo.ID)
-		return cur.Supervision.State == reviewPending && cur.Check != nil && cur.Check.DeliveryVerification != nil && len(f.notices()) >= 1
+		return cur.Supervision.State == todobook.ReviewPending && cur.Check != nil && cur.Check.DeliveryVerification != nil && len(f.notices()) >= 1
 	})
 	cur := todoNow(s, todo.ID)
 	wantBinding := "review:" + reviewKey(cur.Supervision)
@@ -144,7 +149,7 @@ func TestEnsureDeliveryEvidenceApplyTaskDoneAndReviewReuse(t *testing.T) {
 			t.Fatalf("notice missing %q:\n%s", want, f.notices()[0])
 		}
 	}
-	entry, ok, _ := s.digestEntryRecheck(ctx, superviseSignal{Todo: todo.ID, Kind: sigReview, Key: reviewKey(cur.Supervision), Detail: "done"}, "", false)
+	entry, ok, _ := s.digestEntryRecheck(ctx, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: reviewKey(cur.Supervision), Detail: "done"}, "", false)
 	if !ok || !strings.Contains(entry.DeliveryEvidence, "pr: verified") || !strings.Contains(entry.DeliveryEvidence, "gate: verified") {
 		t.Fatalf("digest entry = %+v, ok=%v", entry, ok)
 	}
@@ -156,8 +161,8 @@ func TestEnsureDeliveryEvidenceReportDonePersistsAndReviewReuses(t *testing.T) {
 	s, f, todo, forge, commitCalls, gateCalls := newDeliveryVerifyFixture(t, "https://github.com/o/r/pull/77", sha)
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Status: proto.StatusDone})
 	now, detail := time.Now().UTC().Truncate(time.Microsecond), "shipped, compare https://github.com/o/r/pull/9"
-	s.noteProgress(ctx, todo.ID, TaskProgress{Kind: upReportDone, Text: detail, Evidence: []string{"commit: " + sha}, At: now})
-	sig := superviseSignal{Todo: todo.ID, Kind: sigReport, Report: upReportDone, Key: now.Format(time.RFC3339Nano), At: now, Detail: detail, Evidence: []string{"commit: " + sha}}
+	s.noteProgress(ctx, todo.ID, todobook.TaskProgress{Kind: supervisequeue.UpReportDone, Text: detail, Evidence: []string{"commit: " + sha}, At: now})
+	sig := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportDone, Key: now.Format(time.RFC3339Nano), At: now, Detail: detail, Evidence: []string{"commit: " + sha}}
 	entry, ok, _ := s.digestEntryRecheck(ctx, sig, "", false)
 	if !ok || !strings.Contains(entry.DeliveryEvidence, "pr: verified") || !strings.Contains(entry.DeliveryEvidence, "commit: verified") {
 		t.Fatalf("report digest entry = %+v, ok=%v", entry, ok)
@@ -183,16 +188,16 @@ func TestDeliveryEvidenceRespectsExcludedAndForgottenPR(t *testing.T) {
 		t.Fatalf("expected only %s verified: report=%+v calls=%d", right, got, forge.calls)
 	}
 	stale := &assistantwire.DeliveryVerification{SchemaVersion: 1, Binding: "review:" + reviewKey(todo.Supervision)}
-	s.storeTaskCheck(ctx, todo.ID, &TodoCheck{Verdict: verdictDone, Reason: "done", DeliveryVerification: stale})
+	s.storeTaskCheck(ctx, todo.ID, &todobook.TodoCheck{Verdict: verdictDone, Reason: "done", DeliveryVerification: stale})
 	if err := s.forgetTaskPR(ctx, todo.ID, wrong, right); err != nil || todoNow(s, todo.ID).Check == nil || keptCheck(s, todo.ID) == nil || todoNow(s, todo.ID).Check.Verdict != verdictDone || todoNow(s, todo.ID).Check.DeliveryVerification != nil || keptCheck(s, todo.ID).DeliveryVerification != nil || reviewDeliveryEvidence(ctx, s, todoNow(s, todo.ID), false) != nil {
 		t.Fatalf("forgetTaskPR kept stale evidence or dropped verdict: err=%v mem=%+v kept=%+v", err, todoNow(s, todo.ID).Check, keptCheck(s, todo.ID))
 	}
 	saveDeliveryEvidence(ctx, s, todo.ID, stale)
-	if err := s.pruneTaskStagePRs(ctx, todo.ID, map[string]bool{normalizePRKey(right): true}); err != nil || todoNow(s, todo.ID).Check == nil || todoNow(s, todo.ID).Check.DeliveryVerification != nil || keptCheck(s, todo.ID) == nil || keptCheck(s, todo.ID).DeliveryVerification != nil {
+	if err := s.pruneTaskStagePRs(ctx, todo.ID, map[string]bool{taskapp.NormalizePRURL(right): true}); err != nil || todoNow(s, todo.ID).Check == nil || todoNow(s, todo.ID).Check.DeliveryVerification != nil || keptCheck(s, todo.ID) == nil || keptCheck(s, todo.ID).DeliveryVerification != nil {
 		t.Fatalf("pruneTaskStagePRs kept stale evidence: err=%v mem=%+v kept=%+v", err, todoNow(s, todo.ID).Check, keptCheck(s, todo.ID))
 	}
 	_, _ = st.SetTodoRepositoryLinks(ctx, todo.ID, "repo_o_r", repository.LinksInput{})
-	s.storeTaskCheck(ctx, todo.ID, &TodoCheck{DeliveryVerification: stale})
+	s.storeTaskCheck(ctx, todo.ID, &todobook.TodoCheck{DeliveryVerification: stale})
 	s.setTaskStage(ctx, todo.ID, "review", wrong)
 	if err := s.forgetTaskPR(ctx, todo.ID, wrong, ""); err != nil || todoNow(s, todo.ID).Check != nil || keptCheck(s, todo.ID) != nil {
 		t.Fatalf("evidence-only check survived forgetTaskPR: err=%v mem=%+v kept=%+v", err, todoNow(s, todo.ID).Check, keptCheck(s, todo.ID))
@@ -215,7 +220,7 @@ func TestAutoFinishKeepsNoStaleCheck(t *testing.T) {
 	f.hookReads(receiptHooks{before: func(int) {
 		if !turned {
 			turned = true
-			s.taskWorking(context.Background(), "box", "s1", startRow{})
+			s.taskWorking(context.Background(), "box", "s1", turns.StartRow{})
 		}
 	}})
 	s.autoFinishTask(todo, work, true)
@@ -232,7 +237,7 @@ func TestTaskCheckClearedByANewTurnAndAReopen(t *testing.T) {
 	if todoNow(s, todo.ID).Check == nil {
 		t.Fatal("no check")
 	}
-	s.taskWorking(ctx, "box", "s1", startRow{})
+	s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 	if got := todoNow(s, todo.ID); got.Check != nil || keptCheck(s, todo.ID) != nil || got.Stage != "develop" {
 		t.Fatalf("after a new turn: %+v %+v", got.Check, keptCheck(s, todo.ID))
 	}
@@ -269,7 +274,7 @@ func TestSupervisedTaskKeepsTheCheck(t *testing.T) {
 		t.Fatalf("a new turn kept the check: %+v", c)
 	}
 	agentTurn(s, f, proto.StatusDone, "PR 已合并", 0)
-	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	if got := todoNow(s, todo.ID); got.DoneAt != nil || got.Check == nil || got.Check.Verdict != verdictDone {
 		t.Fatalf("todo = %+v %+v", got, got.Check)
 	}

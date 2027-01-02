@@ -144,10 +144,10 @@ func (s *Component) modelRunOnce(ctx context.Context, c ai.Config, r ai.Request)
 	// Fence both outcomes against newer checks or account changes while the RPC runs.
 	observed, native := s.nativeRunHealth(ctx, c)
 	var out json.RawMessage
-	if s.host.DeviceLayer() == nil {
+	if s.deviceLayer() == nil {
 		err = devices.ErrNoMachine
 	} else {
-		out, err = s.host.DeviceLayer().CallNode(ctx, c.ViaMachine, proto.MethodModelRun, raw)
+		out, err = s.deviceLayer().CallNode(ctx, c.ViaMachine, proto.MethodModelRun, raw)
 	}
 	if err != nil {
 		// Only trust the node's refusal code. modelRunAnswerErr also translates

@@ -7,6 +7,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import merge_docs_checks  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test"))
+import fake_exe  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -18,7 +20,7 @@ class ChangesDocsTests(unittest.TestCase):
             self.assertTrue(merge_docs_checks.changes_docs([path]), path)
 
     def test_other_files_do_not(self):
-        for path in ("README.md", "web/src/App.tsx", "docs/assets/shot.png", "server/internal/hub/hub.go",
+        for path in ("README.md", "web/src/App.tsx", "site/public/img/recording.webp", "server/internal/hub/hub.go",
                      "scripts/ci/guards.sh"):
             self.assertFalse(merge_docs_checks.changes_docs([path]), path)
 
@@ -126,11 +128,10 @@ class MergeDocsChecksTests(unittest.TestCase):
         for hook_name in ("post-checkout", "pre-merge-commit", "post-merge"):
             hook_path = self.repo / "scripts/hooks" / hook_name
             hook_path.parent.mkdir(parents=True, exist_ok=True)
-            hook_path.write_text(
+            fake_exe.write(
+                hook_path,
                 f"#!/bin/sh\necho {hook_name} >> \"{marker}\"\nexit 1\n",
-                encoding="utf-8",
             )
-            hook_path.chmod(0o755)
         self.git("config", "core.hooksPath", "scripts/hooks")
         self.git("config", "commit.gpgSign", "true")
         self.git("config", "gpg.program", "/nonexistent/gpg-must-not-run")

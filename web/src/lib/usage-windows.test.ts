@@ -3,8 +3,9 @@ import { initI18n } from "../i18n";
 import { balanceAccounts, balanceEmpty, balanceText } from "./usage-balance";
 import { accountPace, pace } from "./usage-pace";
 import { formatPlanLabel, groupByProvider, planNote, providerTitle, remainingText, sortedWindows, sortForCard, timelinePosition } from "./usage-popover";
+import { usagePools } from "./usage-pools";
 import { isAccountPaused, isWindowPaused, providerTimeline, stripProviderPrefix, unifiedTimeline, windowHeadroom } from "./usage-timeline";
-import { countdown, fullest, getUsagePercentScale, isBalanceAccount, isPinnableUsageAccount, liveAccounts, parsePinnedUsageAccounts, parseUsagePercentScale, parseUsageWindowPinId, PINNED_USAGE_ACCOUNTS_KEY, protectReserve, remainingPercent, remainingTone, resetLabel, resetPinnedUsageAccounts, resetUsagePercentScale, sampleAge, selectSidebarUsageAccounts, selectSidebarUsageItems, setPinnedUsageAccounts, setUsagePercentScale, sidebarUsageAccountNeedsAttention, sidebarUsageNeedsAttention, sidebarWindowTitle, sourceNames, tightestRemaining, togglePinnedUsageAccount, topAccounts, USAGE_PERCENT_SCALE_KEY, usageWindowPinId, usedPercent, windowKey, windowMinutes, type UsageAccount, type UsageWindow } from "./usage-windows";
+import { countdown, fullest, getUsagePercentScale, isBalanceAccount, isPinnableUsageAccount, liveAccounts, parsePinnedUsageAccounts, parseUsagePercentScale, parseUsageWindowPinId, PINNED_USAGE_ACCOUNTS_KEY, protectReserve, remainingPercent, remainingTone, resetLabel, resetPinnedUsageAccounts, resetUsagePercentScale, sampleAge, selectSidebarUsageAccounts, selectSidebarUsageItems, setPinnedUsageAccounts, setUsagePercentScale, sidebarUsageAccountNeedsAttention, sidebarUsageNeedsAttention, sidebarUsageNotices, sidebarWindowTitle, sourceNames, tightestRemaining, togglePinnedUsageAccount, topAccounts, USAGE_PERCENT_SCALE_KEY, usageWindowPinId, usedPercent, windowKey, windowMinutes, type UnreadUsageSeat, type UsageAccount, type UsageWindow } from "./usage-windows";
 
 const NOW = new Date(2026, 10, 5, 10, 0, 0).getTime(); // local time, so same-day checks do not depend on the zone
 const at = (ms: number) => new Date(NOW + ms).toISOString();
@@ -185,6 +186,18 @@ describe("which accounts show", () => {
     expect(selectSidebarUsageItems([calm, calmer], ["calm"], true).items.map((item) => item.account.id)).toEqual(["calm"]);
     expect(sidebarUsageNeedsAttention([calm, calmer], ["calm"], NOW)).toBe(true);
   });
+  it("does not promote a historical Codex reading when healthy current accounts are filtered out", () => {
+    const healthy = account("healthy", 30);
+    const historical = {
+      ...account("old", 70),
+      reading_source: "rollout" as const,
+      stale: true,
+      sampled_at: at(-2 * H),
+    };
+    expect(selectSidebarUsageItems([healthy, historical], [], true).items).toEqual([]);
+    expect(sidebarUsageNeedsAttention([healthy, historical], [], NOW)).toBe(false);
+    expect(sidebarUsageNeedsAttention([healthy, historical], ["removed-pin"], NOW)).toBe(false);
+  });
   it("keeps tied sidebar percentages in provider and ID order across polls", () => {
     const first = [
       account("third", 38.1),
@@ -200,6 +213,123 @@ describe("which accounts show", () => {
       expect(topAccounts(poll).map((a) => a.id)).toEqual(["first", "second"]);
     }
     expect(topAccounts([account("low", 38), account("high", 39)]).map((a) => a.id)).toEqual(["high", "low"]);
+  });
+});
+
+describe("a gateway's account pool in the sidebar (#50088)", () => {
+  const seat = (id: string, left: number, more: Partial<UsageAccount> = {}): UsageAccount => ({
+    id, provider: "claude", name: id, sampled_at: at(-60_000), windows: [win("7d", 10080, 100 - left, 48 * H)], seats: [{ source: "src-1", state: "available" }], ...more,
+  });
+  const alone = (id: string, left: number, more: Partial<UsageAccount> = {}) => seat(id, left, { seats: undefined, ...more });
+  const old = { stale: true, sampled_at: at(-9 * H) };
+  const notice = (id: string, more: Partial<UsageAccount> = {}) => alone(id, 0, { windows: [], notice: "No current quota reading", ...more });
+  const drawn = (accounts: UsageAccount[], pins: string[] = [], attentionOnly = true, unread: UnreadUsageSeat[] = []): string[] => {
+    const pools = usagePools(accounts, unread, NOW);
+    const items = selectSidebarUsageItems(accounts, pins, attentionOnly, pools).items.map((i) => (i.kind === "pool" ? `${i.pool.provider} ${i.pool.available}/${i.pool.total}` : i.account.id));
+    const notices = sidebarUsageNotices(accounts, pins, pools).map((a) => a.id);
+    // The card shows for exactly what attention mode draws.
+    expect(sidebarUsageNeedsAttention(accounts, pins, NOW, pools)).toBe(attentionOnly ? items.length + notices.length > 0 : drawn(accounts, pins, true, unread).length > 0);
+    return [...items, ...notices];
+  };
+  const healthy = [seat("max-1", 60), seat("max-2", 80)];
+
+  it("does not alert for a resting seat while the others keep the pool healthy", () => {
+    for (const resting of [
+      seat("pro", 0), seat("pro", 90, { seats: [{ source: "src-1", state: "cooling" }] }), seat("pro", 90, { seats: [{ source: "src-1", state: "paused" }] }),
+      seat("pro", 0, { seats: [{ source: "src-1", state: "disabled" }] }), seat("pro", 3, { ...old, problem: "error" }),
+      seat("pro", 0, { headline: "Used up" }), seat("pro", 0, { windows: [], notice: "Cooldown", seats: [{ source: "src-1", state: "cooling" }] }),
+    ]) {
+      expect(drawn([resting, ...healthy])).toEqual([]);
+    }
+  });
+
+  it("keeps what a seat says is wrong now next to healthy ones, unless its gateway confirms it only rests", () => {
+    const says = (more: Partial<UsageAccount> = {}) => seat("denied", 0, { windows: [], notice: "Not visible to this key", ...more });
+    expect(drawn([says(), ...healthy])).toEqual(["denied"]);
+    expect(drawn([says(), ...healthy], [], false)).toEqual(["claude 3/3", "denied"]);
+    expect(drawn([says({ seats: [{ source: "src-1", state: "paused" }] }), ...healthy])).toEqual(["denied"]);
+    expect(drawn([says({ problem: "rejected", seats: [{ source: "src-1", state: "cooling" }] }), ...healthy])).toEqual(["denied"]);
+    expect(drawn([says(old), ...healthy])).toEqual([]);
+  });
+
+  it("does not fold an out-of-date row of words for seats that have no reading either", () => {
+    const stale = seat("Ultra", 0, { ...old, windows: [], notice: "No current quota reading" });
+    expect(drawn([stale], [], true, [{ source: "src-1", provider: "claude", state: "available" }, { source: "src-1", provider: "claude", state: "available" }])).toEqual(["Ultra"]);
+    expect(drawn([{ ...stale, provider: "codex", seats: undefined }, alone("rollout", 80, { ...old, provider: "codex", reading_source: "rollout" })])).toEqual(["Ultra"]);
+  });
+
+  it("alerts for an account that also works outside the pool, whatever the pool has left", () => {
+    const rest = seat("b", 80);
+    expect(drawn([seat("a", 0, { local: true }), rest])).toEqual(["a"]);
+    expect(drawn([seat("a", 0, { local: true }), rest], [], false)).toEqual(["a", "claude 1/2"]);
+    const both = { seats: [{ source: "src-1", state: "available" }, { source: "src-2", state: "cooling" }] };
+    expect(drawn([seat("a", 0, both), rest])).toEqual(["a"]);
+    expect(drawn([seat("a", 60, { local: true }), rest])).toEqual([]);
+  });
+
+  it("draws a lone seat as the account it is, and nothing for one that was taken out of the pool", () => {
+    const off = seat("off", 0, { seats: [{ source: "src-1", state: "disabled" }] });
+    expect(drawn([seat("a", 60), off], [], false)).toEqual(["a"]);
+    expect(drawn([seat("a", 60), off])).toEqual([]);
+    expect(drawn([seat("a", 9), { ...off, problem: "error" }])).toEqual(["a"]);
+    expect(drawn([off])).toEqual([]);
+    expect(drawn([{ ...off, ...old, windows: [], notice: "No current quota reading" }])).toEqual([]);
+    expect(drawn([off], [], false)).toEqual(["off"]);
+    expect(drawn([off, seat("a", 60)], ["off"])).toEqual(["off"]);
+    expect(drawn([{ ...off, local: true }, seat("a", 60)])).toEqual(["off"]);
+  });
+
+  it("alerts for the pool as one row once it is short as a whole", () => {
+    expect(drawn([seat("a", 0), seat("b", 0)])).toEqual(["claude 0/2"]);
+    expect(drawn([seat("a", 0), seat("b", 12)])).toEqual(["claude 1/2"]);
+    expect(drawn([seat("a", 10), seat("b", 20)])).toEqual(["claude 2/2"]);
+    expect(drawn([seat("a", 50, { ...old, problem: "unreachable" }), seat("b", 60, { ...old, problem: "unreachable" })])).toEqual(["claude 0/2"]);
+  });
+
+  it("keeps an account of its own alerting next to a healthy pool, and one that no hub places in a pool", () => {
+    expect(drawn([alone("mine", 10), seat("pro", 0), ...healthy])).toEqual(["mine"]);
+    expect(drawn([alone("a", 0), alone("b", 80)])).toEqual(["a"]);
+    expect(drawn([seat("solo", 0), alone("b", 80)])).toEqual(["solo"]);
+  });
+
+  it("ranks the pool among the accounts by its average instead of by its lowest seat", () => {
+    expect(drawn([seat("pro", 0), ...healthy, alone("codex", 40, { provider: "codex" }), alone("other", 90, { provider: "codex" })], [], false)).toEqual(["codex", "claude 2/3"]);
+    expect(drawn([seat("a", 0), seat("b", 0), alone("codex", 3, { provider: "codex" })], [], false)).toEqual(["claude 0/2", "codex"]);
+  });
+
+  it("shows what the user pinned, a resting seat included, and nothing in its place", () => {
+    const pro = seat("pro", 0);
+    expect(drawn([pro, ...healthy], ["pro"])).toEqual(["pro"]);
+    expect(drawn([pro, ...healthy], [usageWindowPinId("pro", pro.windows[0]), "max-1"], false)).toEqual(["pro", "max-1"]);
+  });
+
+  it("folds an out-of-date row of words beside a current reading of its provider", () => {
+    const live = alone("Pro", 73, { provider: "antigravity" });
+    const stale = notice("Ultra", { ...old, provider: "agy" });
+    expect(drawn([live, stale])).toEqual([]);
+    expect(drawn([live, stale], [], false)).toEqual(["Pro"]);
+    expect(drawn([{ ...stale, problem: "unreachable" }, live])).toEqual([]);
+    expect(drawn([alone("ds", 0, { provider: "agy", windows: [], balance: { amount: "5.00", currency: "CNY" } }), stale])).toEqual([]);
+    // The low reading is what alerts, not the words beside it.
+    expect(drawn([alone("Pro", 8, { provider: "antigravity" }), stale])).toEqual(["Pro"]);
+  });
+
+  it("keeps those words while nothing current replaces them, and always when they are current or pinned", () => {
+    const stale = notice("Ultra", { ...old, provider: "agy" });
+    expect(drawn([stale])).toEqual(["Ultra"]);
+    expect(drawn([stale, alone("cx", 80, { provider: "codex" })])).toEqual(["Ultra"]);
+    expect(drawn([stale, alone("Pro", 73, { ...old, provider: "agy" })])).toEqual(["Ultra"]);
+    expect(drawn([notice("cool"), alone("Pro", 73)])).toEqual(["cool"]);
+    expect(drawn([stale, alone("Pro", 73, { provider: "agy" })], ["Ultra"])).toEqual(["Ultra"]);
+    expect(drawn([stale, alone("Pro", 73, { provider: "agy" })], [usageWindowPinId("Ultra", win("7d", 10080, 0))])).toEqual(["Ultra"]);
+  });
+
+  it("alerts for a failed source unless another current account of the provider is healthy", () => {
+    const failed = alone("gw", 50, { ...old, problem: "unreachable" });
+    expect(drawn([failed, alone("mine", 60)])).toEqual([]);
+    expect(drawn([failed])).toEqual(["gw"]);
+    expect(drawn([failed, alone("cx", 60, { provider: "codex" })])).toEqual(["gw"]);
+    expect(drawn([failed, alone("mine", 9)])).toEqual(["mine", "gw"]);
   });
 });
 

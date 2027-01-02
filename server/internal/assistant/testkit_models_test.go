@@ -22,8 +22,10 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
@@ -345,7 +347,7 @@ func newProfileTaskService(t *testing.T) (*Service, *fakeHub, *profileTaskStore)
 	f := newFakeHub().withMachine()
 	f.sessions["box"] = nil
 	f.ownModels = true
-	f.settings = &Settings{MachineID: "server", Timezone: "UTC"}
+	f.settings = &Settings{MachineID: "server", Zone: timezone.Named("UTC")}
 	st := &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}
 	s := newServiceOn(t, f, st)
 	d := profileToolsDevices(s)
@@ -847,7 +849,7 @@ func (m *memLogicalStore) LogicalConversations(_ context.Context) ([]db.LogicalC
 	}
 	return out, nil
 }
-func (m *memLogicalStore) AdoptConversationAliases(context.Context, string, string, string, string, string, []string) error {
+func (m *memLogicalStore) AdoptConversationAliases(context.Context, string, string, string, string, string, string, []string) error {
 	return nil
 }
 func (m *memLogicalStore) CheckConversationEpoch(ctx context.Context, machine, session string, _ int64) (*db.LogicalConversation, error) {
@@ -904,9 +906,9 @@ func (m *memLogicalStore) ClaimConversationInput(context.Context, string, string
 }
 
 var (
-	_ logicalConversationStore = (*memLogicalStore)(nil)
-	_ logicalPickStore         = (*memLogicalStore)(nil)
-	_ logicalSegmentInputStore = (*memLogicalStore)(nil)
+	_ logicalConversationStore        = (*memLogicalStore)(nil)
+	_ logicalhistory.LogicalPickStore = (*memLogicalStore)(nil)
+	_ logicalSegmentInputStore        = (*memLogicalStore)(nil)
 )
 
 func (m *memLogicalStore) ResolveConversationInput(context.Context, string, string, string, string) error {

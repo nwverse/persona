@@ -3,6 +3,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,125 +14,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold/quoteverify"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// Every try of a queued message goes under one once_id (the node sends an id once), and no client_msg_id; another message
-// has its own id.
-func TestRelayTriesShareOneMessageID(t *testing.T) {
-	s, f := newQuietService(t)
-	gap := relayRetryGap
-	relayRetryGap = 0 // the second try right away; the gap has its own test
-	t.Cleanup(func() { relayRetryGap = gap })
-	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-	at := time.Now().UTC()
-	s.queueRelay("conv1", relayMsg{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "first", At: at})
-	tries := relayTries(f, "conv1")
-	f.mu.Lock()
-	f.failAssistant = errors.New("the launcher did not start")
-	f.mu.Unlock()
-	s.drainRelays("server", []proto.Session{idle})
-	waitFor(t, "the failed try", func() bool { return len(triesOf(f, tries)) == 1 && !drainingNow(s, "conv1") })
-	f.mu.Lock()
-	f.failAssistant = nil
-	f.mu.Unlock()
-	s.drainRelays("server", []proto.Session{idle})
-	waitFor(t, "the second try", func() bool { return f.sentTo("conv1") == 1 && !drainingNow(s, "conv1") })
-	got := triesOf(f, tries)
-	failSupervisionIf(t, len(got) != 2 || got[0] == "" || got[0] != got[1], "the tries went under %q, want one id twice", got)
-	other := relayMsgID("conv1", relayMsg{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "second", At: at})
-	if other == got[0] || relayMsgID("conv3", relayMsg{From: "conv2", Tool: "conversation_send", Text: "first", At: at}) == got[0] {
-		t.Fatalf("another message or conversation shares the id %q", got[0])
-	}
-}
-
-// The node took the message and wrote it, but answered after the manager stopped waiting (a node slower than the
-// send's 90 s): the message is in the conversation, so it is taken as delivered and never sent again. Before, it
-// stayed queued and went in once more on every drain while the node stayed slow.
-func TestRelayInDoubtButInTheConversationIsNotSentAgain(t *testing.T) {
-	s, f := newQuietService(t)
-	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-	msg := relayMsg{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "please register the lanes", At: time.Now().UTC()}
-	s.queueRelay("conv1", msg)
-	tries := relayTries(f, "conv1")
-	f.mu.Lock()
-	f.failAssistant = context.DeadlineExceeded // written, then no answer in time
-	f.mu.Unlock()
-	f.answerNode(DeviceSessionItems, func(_ string, raw json.RawMessage) (any, error) {
-		var p historyParams
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, err
-		}
-		if p.Before != nil && *p.Before == 2 {
-			text := prompts.MessageSourceText(relayDeliveryText(msg, quoteWords{}), msg.source())
-			return historyPage{Items: []proto.Item{{Seq: 1, Role: "user", Kind: proto.KindText, Text: text, TS: msg.At}}}, nil
-		}
-		return historyPage{Items: []proto.Item{{Seq: 2, TS: msg.At}}, HasMore: ptr(true)}, nil
-	})
-
-	drainRelayTest(t, s, idle)
-	requireSupervisionEqual(t, s.queuedFor("conv1"), 0, "a message found in the conversation is still queued (%d)")
-	drainRelayTest(t, s, idle)
-	requireSupervisionEqual(t, len(triesOf(f, tries)), 1, "sent %d times, want once")
-}
-
-// A try in doubt whose line is not in the conversation stays queued, and the message behind it is not held up by it:
-// the next drain sends that one first. The doubtful one is retried under the same id after the look budget.
-func TestRelayInDoubtNotFoundStaysQueuedWithoutBlocking(t *testing.T) {
-	s, f := newQuietService(t)
-	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
-	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-	at := time.Now().UTC()
-	s.queueRelay("conv1", relayMsg{From: "conv2", Tool: "conversation_send", Text: "first", At: at})
-	s.queueRelay("conv1", relayMsg{From: "conv3", Tool: "conversation_send", Text: "second", At: at.Add(time.Second)})
-	tries := relayTries(f, "conv1")
-	f.mu.Lock()
-	f.failAssistant = context.DeadlineExceeded // nothing written: the conversation has no such line
-	f.mu.Unlock()
-	s.drainRelays("server", []proto.Session{idle})
-	waitFor(t, "the try in doubt to settle", func() bool { return len(triesOf(f, tries)) == 1 && !drainingNow(s, "conv1") })
-	requireSupervisionEqual(t, s.queuedFor("conv1"), 2, "after a try in doubt not found: %d queued, want 2")
-	f.mu.Lock()
-	f.failAssistant = nil
-	f.mu.Unlock()
-	drainRelayTest(t, s, idle)
-	for look := 1; look < relayLookLimit; look++ {
-		if got := f.sentTo("conv1"); got != 1 {
-			t.Fatalf("after %d checks, %d sends succeeded, want one", look, got)
-		}
-		advanceRelayLook(t, s, "conv1", look)
-		drainRelayTest(t, s, idle)
-	}
-	n := f.notices()
-	failSupervisionIf(t, len(n) != 2 || !strings.Contains(n[0], "second") || !strings.Contains(n[1], "first"), "went in as %q, want the one behind first, then the doubtful one", n)
-	got := triesOf(f, tries)
-	failSupervisionIf(t, len(got) != 3 || got[0] != got[2] || got[0] == got[1], "tries went under %q, want first, second, then first's id again", got)
-}
-
-// An older line with the same words is another message: a try in doubt stays queued when only such a line is there.
-func TestRelayInDoubtOlderLineWithTheSameWordsIsNotIt(t *testing.T) {
-	s, f := newQuietService(t)
-	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
-	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-	msg := relayMsg{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "please register the lanes", At: time.Now().UTC()}
-	s.queueRelay("conv1", msg)
-	tries := relayTries(f, "conv1")
-	f.mu.Lock()
-	prev := f.onAssistantSend
-	f.onAssistantSend = func(f *fakeHub, p map[string]any) {
-		prev(f, p)
-		text, _ := p["text"].(string)
-		f.items = append(f.items, proto.Item{Seq: len(f.items) + 1, Role: "user", Kind: proto.KindText, Text: text, TS: time.Now().Add(-10 * time.Minute)})
-	}
-	f.failAssistant = context.DeadlineExceeded
-	f.mu.Unlock()
-	s.drainRelays("server", []proto.Session{idle})
-	waitFor(t, "the try in doubt to settle", func() bool { return len(triesOf(f, tries)) == 1 && !drainingNow(s, "conv1") })
-	requireSupervisionEqual(t, s.queuedFor("conv1"), 1, "an older line with its words was taken as the message: %d queued, want 1")
-}
 
 // A supervision message in doubt keeps the conversation's pushes held while its line is found (its turn is a side
 // exchange), and lets them go when it is not.
@@ -141,7 +31,7 @@ func TestSupervisionRelayInDoubtKeepsItsHoldOnlyWhenItWentIn(t *testing.T) {
 			s, f := newQuietService(t)
 			t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 			idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-			s.queueRelay("conv1", relayMsg{Tool: superviseTool, Text: "a task waits for your review", At: time.Now().UTC()})
+			s.queueRelay("conv1", relay.Message{Tool: relay.SuperviseTool, Text: "a task waits for your review", At: time.Now().UTC()})
 			tries := relayTries(f, "conv1")
 			f.mu.Lock()
 			prev := f.onAssistantSend
@@ -173,8 +63,8 @@ func TestLogicalSupervisionFinishAfterUnconfirmedSend(t *testing.T) {
 				ctx := context.Background()
 				at := time.Now()
 				text := prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{Kind: "review", Title: "Example task"}}})
-				msg := relayMsg{Tool: superviseTool, Text: text, At: at}
-				relayID := relayMsgID("conv1", msg)
+				msg := relay.Message{Tool: relay.SuperviseTool, Text: text, At: at}
+				relayID := relay.MessageID("conv1", msg)
 				var sentText string
 				f.mu.Lock()
 				f.onAssistantSend = func(_ *fakeHub, params map[string]any) {
@@ -207,9 +97,9 @@ func TestLogicalSupervisionFinishAfterUnconfirmedSend(t *testing.T) {
 				case "legacy_echo":
 					clientID = proto.SegmentOnceIDPrefix + relayID
 				case "other_id":
-					delivered = prompts.RelayMessageText(text, msg.source(), relayID+"-different")
+					delivered = prompts.RelayMessageText(text, msg.Source(), relayID+"-different")
 				case "no_id":
-					delivered = prompts.MessageSourceText(text, msg.source())
+					delivered = prompts.MessageSourceText(text, msg.Source())
 				case "owner_paste":
 					delivered = prompts.ProtectUserMessage(delivered)
 				}
@@ -267,7 +157,7 @@ func TestQueuedOwnerInputSupervisionRelayRetry(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			s, f := newQuietServiceOn(t, &memStore{})
-			msg := relayMsg{Tool: superviseTool, Text: "Check the example task.", At: time.Now()}
+			msg := relay.Message{Tool: relay.SuperviseTool, Text: "Check the example task.", At: time.Now()}
 			f.mu.Lock()
 			f.failAssistant = context.DeadlineExceeded
 			f.mu.Unlock()
@@ -278,7 +168,7 @@ func TestQueuedOwnerInputSupervisionRelayRetry(t *testing.T) {
 			if tc.confirm {
 				f.mu.Lock()
 				f.items = []proto.Item{{Seq: 1, Role: "user", Kind: proto.KindText,
-					Text: prompts.RelayMessageText(msg.Text, msg.source(), msg.OnceID)}}
+					Text: prompts.RelayMessageText(msg.Text, msg.Source(), msg.OnceID)}}
 				f.mu.Unlock()
 				if _, err := s.toolSupervisionFinish(ctx, session, silentSupervisionFinish); err != nil {
 					t.Fatalf("late transcript echo should restore the hold: %v", err)
@@ -288,12 +178,11 @@ func TestQueuedOwnerInputSupervisionRelayRetry(t *testing.T) {
 				requireSupervisionOK(t, s.promoteSupervision(session))
 			}
 			if tc.fresh {
-				msg = relayMsg{Tool: superviseTool, Text: "Check a separate example task.", At: time.Now()}
+				msg = relay.Message{Tool: relay.SuperviseTool, Text: "Check a separate example task.", At: time.Now()}
 			}
 			requireSupervisionEqual(t, s.queueRelay(session, msg), 1, "queued deliveries = %d, want 1")
-			s.relays.mu.Lock()
-			head := s.relays.st.Queue[session][0]
-			s.relays.mu.Unlock()
+			rs := relayNow(t, s)
+			head := rs.Queue[session][0]
 			f.mu.Lock()
 			f.failAssistant = nil
 			f.mu.Unlock()
@@ -327,252 +216,6 @@ func TestQueuedOwnerInputSupervisionRelayRetry(t *testing.T) {
 	}
 }
 
-// The same words from another conversation are not this relay's line: a try in doubt stays queued.
-func TestRelayInDoubtSameWordsFromAnotherConversationIsNotIt(t *testing.T) {
-	s, f := newQuietService(t)
-	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
-	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-	msg := relayMsg{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "please register the lanes", At: time.Now().UTC()}
-	other := msg
-	other.From, other.FromTitle = "conv9", "Other"
-	s.queueRelay("conv1", msg)
-	tries := relayTries(f, "conv1")
-	f.mu.Lock()
-	prev := f.onAssistantSend
-	f.onAssistantSend = func(f *fakeHub, p map[string]any) {
-		prev(f, p)
-		f.items = append(f.items, proto.Item{Seq: len(f.items) + 1, Role: "user", Kind: proto.KindText,
-			Text: prompts.MessageSourceText(relayText(other, quoteWords{}), other.source()), TS: time.Now()})
-	}
-	f.failAssistant = context.DeadlineExceeded
-	f.mu.Unlock()
-	s.drainRelays("server", []proto.Session{idle})
-	waitFor(t, "the try in doubt to settle", func() bool { return len(triesOf(f, tries)) == 1 && !drainingNow(s, "conv1") })
-	requireSupervisionEqual(t, s.queuedFor("conv1"), 1, "another conversation's line with the same words was taken as the message: %d queued, want 1")
-}
-
-// A try in doubt whose line came only after the look is not sent again: the next drain looks first (a node restarted in
-// between no longer knows the once_id, so its guard would not hold).
-func TestRelayInDoubtLooksAgainBeforeSendingAgain(t *testing.T) {
-	s, f := newQuietService(t)
-	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
-	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-	msg := relayMsg{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "please register the lanes", At: time.Now().UTC()}
-	s.queueRelay("conv1", msg)
-	tries := relayTries(f, "conv1")
-	var sent string
-	f.mu.Lock()
-	prev := f.onAssistantSend
-	f.onAssistantSend = func(f *fakeHub, p map[string]any) {
-		prev(f, p)
-		sent, _ = p["text"].(string) // written, but its line is not in the transcript yet
-	}
-	f.failAssistant = context.DeadlineExceeded
-	f.mu.Unlock()
-	s.drainRelays("server", []proto.Session{idle})
-	waitFor(t, "the first try in doubt", func() bool { return len(triesOf(f, tries)) == 1 && !drainingNow(s, "conv1") })
-	requireSupervisionEqual(t, s.queuedFor("conv1"), 1, "not found yet, it stays queued: %d queued, want 1")
-	f.mu.Lock()
-	f.items = append(f.items, proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, Text: sent, TS: time.Now()}) // the line lands late
-	f.failAssistant = nil
-	f.mu.Unlock()
-	advanceRelayLook(t, s, "conv1", 1)
-	s.drainRelays("server", []proto.Session{idle})
-	waitFor(t, "the next drain", func() bool { return s.queuedFor("conv1") == 0 && !drainingNow(s, "conv1") })
-	requireSupervisionEqual(t, len(triesOf(f, tries)), 1, "sent %d times, want once: the late line was not looked for first")
-}
-
-func TestRelayInDoubtSurvivesManagerAndNodeRestart(t *testing.T) {
-	for _, name := range []string{"node restarted", "once_id expired"} {
-		t.Run(name, func(t *testing.T) {
-			store := &memStore{}
-			s, f := newQuietServiceOn(t, store)
-			idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-			s.queueRelay("conv1", relayMsg{From: "conv2", Tool: "conversation_send", Text: "check the schedule", At: time.Now().UTC()})
-			tries := relayTries(f, "conv1")
-			f.mu.Lock()
-			f.failAssistant = context.DeadlineExceeded
-			f.mu.Unlock()
-			drainRelayTest(t, s, idle)
-			stopRelayTimer(s, "conv1")
-			msg := savedRelay(t, store, "conv1")
-			if got := triesOf(f, tries); len(got) != 1 || msg.TriedAt.IsZero() || msg.Looks != 1 || msg.LookAfter.IsZero() {
-				t.Fatalf("want one send and its saved attempt and check schedule, got %v and %+v", got, msg)
-			}
-			written := msg.TriedAt.Add(time.Second)
-			if name == "once_id expired" {
-				// Advance the age of the saved attempt and the transcript together past the node's TTL.
-				const elapsed = 11 * time.Minute
-				msg.TriedAt = msg.TriedAt.Add(-elapsed)
-				msg.LookAfter = msg.LookAfter.Add(-elapsed)
-				written = written.Add(-elapsed)
-				requireSupervisionOK(t, store.PutSetting(t.Context(), relayKey, relayState{Queue: map[string][]relayMsg{"conv1": {msg}}}))
-			}
-			restarted, node := newQuietServiceOn(t, store)
-			t.Cleanup(func() { stopRelayTimer(restarted, "conv1") })
-			node.mu.Lock()
-			node.items = []proto.Item{{Role: "user", Kind: proto.KindText, Text: relayDeliveryText(msg, quoteWords{}), TS: written}}
-			node.mu.Unlock()
-			if name == "node restarted" {
-				drainRelayTest(t, restarted, idle)
-				requireSupervisionEqual(t, savedRelay(t, store, "conv1"), msg, "restart changed a relay before its scheduled check: %+v")
-				advanceRelayLook(t, restarted, "conv1", 1)
-			}
-			// This fake node would accept a resend. The transcript must settle the relay first.
-			drainRelayTest(t, restarted, idle)
-			if sent, queued := node.sentTo("conv1"), restarted.queuedFor("conv1"); sent != 0 || queued != 0 {
-				t.Fatalf("after restart: %d new sends and %d queued, want neither", sent, queued)
-			}
-		})
-	}
-}
-
-func TestRelayAttemptIsSavedBeforeSend(t *testing.T) {
-	store := &memStore{}
-	s, f := newQuietServiceOn(t, store)
-	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-	s.queueRelay("conv1", relayMsg{From: "conv2", Tool: "conversation_send", Text: "check the schedule", At: time.Now().UTC()})
-	entered := make(chan string, 1)
-	finish := make(chan struct{})
-	f.mu.Lock()
-	f.onAssistantSend = func(_ *fakeHub, p map[string]any) {
-		entered <- p["text"].(string)
-		<-finish
-	}
-	f.mu.Unlock()
-	s.drainRelays("server", []proto.Session{idle})
-	var line string
-	select {
-	case line = <-entered:
-	case <-time.After(5 * time.Second):
-		close(finish)
-		t.Fatal("the send did not start")
-	}
-	var atStop relayState
-	ok, err := store.Setting(t.Context(), relayKey, &atStop)
-	close(finish)
-	waitFor(t, "the old manager's send to finish", func() bool { return !drainingNow(s, "conv1") })
-	q := atStop.Queue["conv1"]
-	failSupervisionIf(t, !ok || err != nil || len(q) != 1 || q[0].TriedAt.IsZero() || q[0].Looks != 0, "send started without a saved pre-send attempt: found %v, err %v, queue %+v", ok, err, q)
-	// Start from the saved state at the interruption, without any of the old manager's later writes.
-	afterStop := &memStore{}
-	requireSupervisionOK(t, afterStop.PutSetting(t.Context(), relayKey, atStop))
-	restarted, node := newQuietServiceOn(t, afterStop)
-	node.mu.Lock()
-	node.items = []proto.Item{{Role: "user", Kind: proto.KindText, Text: line, TS: q[0].TriedAt}}
-	node.mu.Unlock()
-	drainRelayTest(t, restarted, idle)
-	if sent, queued := node.sentTo("conv1"), restarted.queuedFor("conv1"); sent != 0 || queued != 0 {
-		t.Fatalf("after stopping mid-send: %d new sends and %d queued, want neither", sent, queued)
-	}
-}
-
-func TestRelayUnsavedAttemptDoesNotSend(t *testing.T) {
-	store := &memStore{}
-	s, f := newQuietServiceOn(t, store)
-	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
-	s.queueRelay("conv1", relayMsg{Tool: superviseTool, Text: "review the schedule", At: time.Now().UTC()})
-	tries := relayTries(f, "conv1")
-	store.FailPuts(errors.New("settings write failed"))
-	drainRelayTest(t, s, idle)
-	if got := triesOf(f, tries); len(got) != 0 || !savedRelay(t, store, "conv1").TriedAt.IsZero() {
-		t.Fatalf("an unsaved attempt was made: %v", got)
-	}
-	store.FailPuts(nil)
-	drainRelayTest(t, s, idle)
-	if got := triesOf(f, tries); len(got) != 1 || s.queuedFor("conv1") != 0 {
-		t.Fatalf("relay did not go after settings recovered: tries %v, queue depth %d", got, s.queuedFor("conv1"))
-	}
-}
-
-func TestRelayFailedReadWaitsForLateTranscript(t *testing.T) {
-	s, f := newQuietService(t)
-	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
-	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-	msg := relayMsg{From: "conv2", Tool: "conversation_send", Text: "check the schedule", At: time.Now().UTC()}
-	s.queueRelay("conv1", msg)
-	tries := relayTries(f, "conv1")
-	f.mu.Lock()
-	f.failAssistant = context.DeadlineExceeded
-	f.itemsFail = 1
-	f.mu.Unlock()
-	drainRelayTest(t, s, idle)
-
-	// An early session list must neither read again ahead of schedule nor resend.
-	f.mu.Lock()
-	f.failAssistant = nil
-	f.mu.Unlock()
-	drainRelayTest(t, s, idle)
-	f.mu.Lock()
-	reads := f.itemReads
-	f.mu.Unlock()
-	if got := triesOf(f, tries); len(got) != 1 || reads != 1 {
-		t.Fatalf("before the scheduled check: tries %v, transcript reads %d, want one of each", got, reads)
-	}
-	advanceRelayLook(t, s, "conv1", 0)
-	drainRelayTest(t, s, idle) // readable now, but the line has not been written yet
-	if got := triesOf(f, tries); len(got) != 1 {
-		t.Fatalf("retried after an early transcript miss: %v", got)
-	}
-	f.setItems([]proto.Item{{Role: "user", Kind: proto.KindText, Text: relayDeliveryText(msg, quoteWords{}), TS: time.Now()}}...)
-	advanceRelayLook(t, s, "conv1", 1)
-	drainRelayTest(t, s, idle)
-	if got := triesOf(f, tries); len(got) != 1 || s.queuedFor("conv1") != 0 {
-		t.Fatalf("late line did not settle the relay: tries %v, queue depth %d", got, s.queuedFor("conv1"))
-	}
-}
-
-func TestRelayRetriesAfterBoundedUnreadableTranscript(t *testing.T) {
-	s, f := newQuietService(t)
-	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
-	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-	s.queueRelay("conv1", relayMsg{Tool: superviseTool, Text: "review the schedule", At: time.Now().UTC()})
-	tries := relayTries(f, "conv1")
-	f.mu.Lock()
-	f.failAssistant = context.DeadlineExceeded
-	f.itemsFail = relayLookLimit
-	f.mu.Unlock()
-	drainRelayTest(t, s, idle)
-	f.mu.Lock()
-	f.failAssistant = nil
-	f.mu.Unlock()
-	for _, misses := range []int{0, 0, 0, 1, 2} { // two more failed reads, then three complete misses
-		failSupervisionIf(t, len(triesOf(f, tries)) != 1, "unreadable transcript counted as a miss")
-		advanceRelayLook(t, s, "conv1", misses)
-		drainRelayTest(t, s, idle)
-	}
-	if got := triesOf(f, tries); len(got) != 2 || got[0] == "" || got[0] != got[1] || s.queuedFor("conv1") != 0 {
-		t.Fatalf("fallback should send once under the same id: tries %v, queue depth %d", got, s.queuedFor("conv1"))
-	}
-}
-
-func TestRelayContextOnlyMatchesItsOwnPayload(t *testing.T) {
-	s, f := newQuietService(t)
-	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
-	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-	msg := relayMsg{From: "conv2", Tool: "conversation_send", At: time.Now().UTC(),
-		Text: `<persona-context kind="context">The relay's only content.</persona-context>`}
-	other := msg
-	other.Text = `<persona-context kind="context">An unrelated message from the same chat.</persona-context>`
-	s.queueRelay("conv1", msg)
-	tries := relayTries(f, "conv1")
-	f.mu.Lock()
-	f.failAssistant = context.DeadlineExceeded
-	f.items = []proto.Item{{Role: "user", Kind: proto.KindText, Text: relayDeliveryText(other, quoteWords{}), TS: time.Now()}}
-	f.mu.Unlock()
-	drainRelayTest(t, s, idle)
-	advanceRelayLook(t, s, "conv1", 1) // another context-only line from the same sender did not match
-	f.mu.Lock()
-	line := prompts.MessageSourceText(relayDeliveryText(msg, quoteWords{}), msg.source())
-	f.items = append(f.items, proto.Item{Role: "user", Kind: proto.KindText, Text: line, TS: time.Now()})
-	f.mu.Unlock()
-	drainRelayTest(t, s, idle)
-	if got := triesOf(f, tries); len(got) != 1 || s.queuedFor("conv1") != 0 {
-		t.Fatalf("context-only line did not settle the relay: tries %v, queue depth %d", got, s.queuedFor("conv1"))
-	}
-}
-
 func TestRelayContextOnlySurvivesTranscriptParsing(t *testing.T) {
 	for _, codex := range []bool{false, true} {
 		t.Run(fmt.Sprintf("codex=%v", codex), func(t *testing.T) {
@@ -580,7 +223,7 @@ func TestRelayContextOnlySurvivesTranscriptParsing(t *testing.T) {
 			t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 			idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 			const body = "The only content was in this block."
-			msg := relayMsg{From: "conv2", Tool: "conversation_send", At: time.Now().UTC(),
+			msg := relay.Message{From: "conv2", Tool: "conversation_send", At: time.Now().UTC(),
 				Text: "<persona-context>" + body + "</persona-context>"}
 			s.queueRelay("conv1", msg)
 			tries := relayTries(f, "conv1")
@@ -606,8 +249,8 @@ func TestRelayContextOnlySurvivesTranscriptParsing(t *testing.T) {
 			f.mu.Unlock()
 			advanceRelayLook(t, s, "conv1", 1)
 			drainRelayTest(t, s, idle)
-			if got := triesOf(f, tries); len(got) != 1 || s.queuedFor("conv1") != 0 {
-				t.Fatalf("parsed transcript did not settle the relay: tries %v, queue depth %d", got, s.queuedFor("conv1"))
+			if got := triesOf(f, tries); len(got) != 1 || s.relays.QueueCount("conv1") != 0 {
+				t.Fatalf("parsed transcript did not settle the relay: tries %v, queue depth %d", got, s.relays.QueueCount("conv1"))
 			}
 		})
 	}
@@ -658,12 +301,12 @@ func TestConversationSendReportsNodeReceipt(t *testing.T) {
 			ids := triesOf(f, tries)
 			failSupervisionIf(t, len(ids) != 1, "sends = %q, want one", ids)
 			if tc.queued || tc.err != nil {
-				msg := savedRelay(t, store, "conv2")
-				if msg.Interject || msg.DeliveryQueued != tc.queued || relayMsgID("conv2", msg) != ids[0] ||
-					((tc.queued || relayInDoubt(tc.err)) && msg.TriedAt.IsZero()) {
+				msg := storedMessage(t, store, "conv2")
+				if msg.Interject || msg.DeliveryQueued != tc.queued || relay.MessageID("conv2", msg) != ids[0] ||
+					((tc.queued || supervisequeue.RelayInDoubt(tc.err)) && msg.TriedAt.IsZero()) {
 					t.Fatalf("saved relay = %+v", msg)
 				}
-				failSupervisionIf(t, relayInDoubt(tc.err) && !msg.LookAfter.IsZero(), "a lost reply should be eligible for an immediate transcript check")
+				failSupervisionIf(t, supervisequeue.RelayInDoubt(tc.err) && !msg.LookAfter.IsZero(), "a lost reply should be eligible for an immediate transcript check")
 			} else if len(q) != 0 {
 				t.Fatalf("delivered relay still queued: %+v", q)
 			}
@@ -680,9 +323,9 @@ func TestRelayMixedNodeReceiptsReconcileByID(t *testing.T) {
 	sent := map[string]proto.Item{}
 	pending := map[string]bool{}
 	for i := range 9 {
-		tool := [3]string{"conversation_send", extensionEventTool, noticeTool}[i/3]
-		msg := relayMsg{From: "conv2", Tool: tool, Text: "Same words for every delivery", At: at.Add(time.Duration(i))}
-		id := relayMsgID(idle.SessionID, msg)
+		tool := [3]string{"conversation_send", relay.ExtensionEventTool, relay.NoticeTool}[i/3]
+		msg := relay.Message{From: map[bool]string{true: "conv3", false: "conv2"}[i == 2], Tool: tool, Text: "Same words for every delivery", At: at.Add(time.Duration(i))}
+		id := relay.MessageID(idle.SessionID, msg)
 		index[id] = i
 		if i%3 != 0 {
 			pending[id] = i%3 == 1 // queued downstream or an ambiguous send
@@ -715,12 +358,12 @@ func TestRelayMixedNodeReceiptsReconcileByID(t *testing.T) {
 	})
 	verifyQueue := func() {
 		t.Helper()
-		var st relayState
-		requireSupervisionOK(t, supervisionEditError(store.Setting(t.Context(), relayKey, &st)))
+		var st savedRelay
+		requireSupervisionOK(t, supervisionEditError(store.Setting(t.Context(), relayStateKey, &st)))
 		q := st.Queue[idle.SessionID]
 		failSupervisionIf(t, len(q) != len(pending), "durable queue has %d relays, want %d", len(q), len(pending))
 		for _, m := range q {
-			id := relayMsgID(idle.SessionID, m)
+			id := relay.MessageID(idle.SessionID, m)
 			if queued, ok := pending[id]; !ok || m.DeliveryQueued != queued || m.TriedAt.IsZero() || m.LookAfter.IsZero() {
 				t.Fatalf("unexpected queue state for %s: %+v", id, m)
 			}
@@ -734,24 +377,29 @@ func TestRelayMixedNodeReceiptsReconcileByID(t *testing.T) {
 		f.mu.Lock()
 		f.items = append(f.items, sent[id])
 		f.mu.Unlock()
-		s.relays.mu.Lock()
-		for i := range s.relays.st.Queue[idle.SessionID] {
-			m := &s.relays.st.Queue[idle.SessionID][i]
-			if relayMsgID(idle.SessionID, *m) == id {
-				m.LookAfter = time.Time{}
+		editRelay(t, s, func(rs *savedRelay) {
+			for i := range rs.Queue[idle.SessionID] {
+				m := &rs.Queue[idle.SessionID][i]
+				if relay.MessageID(idle.SessionID, *m) == id {
+					m.LookAfter = time.Time{}
+				}
 			}
-		}
-		s.relays.mu.Unlock()
+		})
 		drainRelayTest(t, s, idle)
 		delete(pending, id)
 		verifyQueue()
 	}
 }
 
-func retireRelay(s *Service, id string, msg relayMsg, again, ended bool) (bool, []superviseSignal, error) {
-	sent := s.sentRelay(id, msg, again, ended)
-	left, _, err := relay.Retire(id, msg, sent, sent, &s.relays.tries, &s.relays.sending)
-	return left, sent.replay, err
+// settleRelay has s settle msg, the copy of conv1's head that a drain had, as one that leaves the queue. again: it is to be
+// said again.
+func settleRelay(t *testing.T, s *Service, msg relay.Message, again bool) (left bool, replay []supervisequeue.Signal) {
+	t.Helper()
+	settled, news, ok := s.relays.SettlePicked(relay.Sent{Row: relay.ListedSession{Session: proto.Session{SessionID: "conv1"}}, Machine: "server",
+		Msg: msg, Outcome: relay.Tried(msg, msg).Leaves(), Leaves: true, Again: again})
+	stopRelayTimer(s, "conv1")
+	failSupervisionIf(t, !ok, "the relay state could not be read")
+	return settled.Left(), news.Replay
 }
 
 // A second exact confirmation can rewrite a withdrawn head while its earlier copy is being drained. The old copy must
@@ -759,33 +407,25 @@ func retireRelay(s *Service, id string, msg relayMsg, again, ended bool) (bool, 
 // and a landed check that could not remove that changed head, or a later drain replays delivered signals (#5732).
 func TestWithdrawnRelayReplayRequiresRemovingSameHead(t *testing.T) {
 	s, f := newQuietServiceOn(t, &memStore{})
-	start := superviseSignal{Todo: "todo-b", Kind: sigUnjudged, Key: "start-unknown@todo-b", At: time.Now()}
-	other := superviseSignal{Todo: "todo-c", Kind: sigStalled, Key: "still-pending", At: time.Now()}
-	oldSignals := []superviseSignal{start, other}
-	msg := relayMsg{Tool: superviseTool, Text: "mixed supervision", At: time.Now(), Withdrawn: true, DoubtedAt: time.Now().Add(-time.Second), Signals: encodeDigestSignals(oldSignals)}
+	start := supervisequeue.Signal{Todo: "todo-b", Kind: supervisequeue.SigUnjudged, Key: "start-unknown@todo-b", At: time.Now()}
+	other := supervisequeue.Signal{Todo: "todo-c", Kind: supervisequeue.SigStalled, Key: "still-pending", At: time.Now()}
+	oldSignals := []supervisequeue.Signal{start, other}
+	msg := relay.Message{Tool: relay.SuperviseTool, Text: "mixed supervision", At: time.Now(), Withdrawn: true, DoubtedAt: time.Now().Add(-time.Second), Signals: supervisequeue.EncodeSignals(oldSignals)}
 	failSupervisionIf(t, s.queueRelay("conv1", msg) != 1, "the withdrawn head was not queued")
 	f.setItems(append(f.items, proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, Text: msg.Text, TS: time.Now()})...)
-	newSignals := []superviseSignal{other}
+	newSignals := []supervisequeue.Signal{other}
 	updated := msg
-	updated.Signals = encodeDigestSignals(newSignals) // the second confirmation removed start from the durable head, retaining its doubt time
-	r := &s.relays
-	r.mu.Lock()
-	r.st.Queue["conv1"][0] = updated
-	r.tries.Settled(relayMsgID("conv1", msg)) // only the durable head survives a real restart
-	r.mu.Unlock()
+	updated.Signals = supervisequeue.EncodeSignals(newSignals) // the second confirmation removed start from the durable head, retaining its doubt time
+	editRelay(t, s, func(rs *savedRelay) { rs.Queue["conv1"][0] = updated })
+	editRelayMemory(t, s, func(m *relayMemory) { m.Doubted = nil }) // only the durable head survives a real restart
 	failSupervisionIf(t, !s.relayLanded("server", "conv1", msg), "the persisted in-doubt original was not recognized after restart")
-	r.mu.Lock()
-	_, replay, _ := retireRelay(s, "conv1", msg, true, false)
-	queued := len(r.st.Queue["conv1"])
-	restored := r.st.SupervisePending[start.id()]
-	r.mu.Unlock()
+	_, replay := settleRelay(t, s, msg, true)
+	queued, restored := s.relays.QueueCount("conv1"), relayNow(t, s).SupervisePending[start.ID()]
 	failSupervisionIf(t, len(replay) != 0 || restored.Key != "", "a stale head copy replayed confirmed signals: replay=%+v restored=%+v", replay, restored)
 	failSupervisionIf(t, queued != 1, "the changed queue head was removed by an older copy: %d queued", queued)
 	failSupervisionIf(t, !s.relayLanded("server", "conv1", updated), "the changed-head check discarded the durable delivery evidence before removal")
-	r.mu.Lock()
-	_, replay, _ = retireRelay(s, "conv1", updated, false, false)
-	queued = len(r.st.Queue["conv1"])
-	r.mu.Unlock()
+	_, replay = settleRelay(t, s, updated, false)
+	queued = s.relays.QueueCount("conv1")
 	failSupervisionIf(t, len(replay) != 0 || queued != 0, "the landed updated head was replayed or retained: replay=%+v queued=%d", replay, queued)
 }
 
@@ -793,35 +433,33 @@ func TestWithdrawnRelayReplayRequiresRemovingSameHead(t *testing.T) {
 // both its queue head and durable outbox entry even when the narrowed head is withdrawn (#5732).
 func TestSuccessfulRelayRemovalRejectsUncoveredSupervisionSignals(t *testing.T) {
 	s, _ := newQuietServiceOn(t, &memStore{})
-	start := superviseSignal{Todo: "todo-a", Kind: sigUnjudged, Key: "start", At: time.Now()}
-	other := superviseSignal{Todo: "todo-b", Kind: sigStalled, Key: "other", At: time.Now()}
-	sent := relayMsg{Tool: superviseTool, Text: "mixed supervision", At: time.Now(), Signals: encodeDigestSignals([]superviseSignal{start, other})}
+	start := supervisequeue.Signal{Todo: "todo-a", Kind: supervisequeue.SigUnjudged, Key: "start", At: time.Now()}
+	other := supervisequeue.Signal{Todo: "todo-b", Kind: supervisequeue.SigStalled, Key: "other", At: time.Now()}
+	sent := relay.Message{Tool: relay.SuperviseTool, Text: "mixed supervision", At: time.Now(), Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{start, other})}
 	failSupervisionIf(t, s.queueRelay("conv1", sent) != 1, "the mixed digest was not queued")
-	newSignal := superviseSignal{Todo: "todo-c", Kind: sigReview, Key: "new-after-send", At: time.Now()}
-	r := &s.relays
-	r.mu.Lock()
-	r.st.Queue["conv1"][0].Withdrawn = true
-	r.st.Queue["conv1"][0].Signals = encodeDigestSignals([]superviseSignal{newSignal})
-	r.st.SupervisePending = map[string]superviseSignal{newSignal.id(): newSignal}
-	left, replay, err := retireRelay(s, "conv1", sent, true, false)
-	queued := len(r.st.Queue["conv1"])
-	retained := r.st.SupervisePending[newSignal.id()]
-	r.mu.Unlock()
-	failSupervisionIf(t, left || err != nil || len(replay) != 0 || queued != 1 || retained.Key != newSignal.Key, "an uncovered new signal was acknowledged: replay=%+v queued=%d retained=%+v", replay, queued, retained)
+	newSignal := supervisequeue.Signal{Todo: "todo-c", Kind: supervisequeue.SigReview, Key: "new-after-send", At: time.Now()}
+	editRelay(t, s, func(rs *savedRelay) {
+		rs.Queue["conv1"][0].Withdrawn = true
+		rs.Queue["conv1"][0].Signals = supervisequeue.EncodeSignals([]supervisequeue.Signal{newSignal})
+		rs.SupervisePending = map[string]supervisequeue.Signal{newSignal.ID(): newSignal}
+	})
+	left, replay := settleRelay(t, s, sent, true)
+	queued, retained := s.relays.QueueCount("conv1"), relayNow(t, s).SupervisePending[newSignal.ID()]
+	failSupervisionIf(t, left || len(replay) != 0 || queued != 1 || retained.Key != newSignal.Key, "an uncovered new signal was acknowledged: replay=%+v queued=%d retained=%+v", replay, queued, retained)
 }
 
 // A manager can stop after the original send lands but before it removes a withdrawn durable head. That head has no
 // in-doubt marker, yet its original line is already in the conversation: the remaining signals must not be replayed.
 func TestWithdrawnRelayLandedBeforeRestartDoesNotReplayWithoutDoubt(t *testing.T) {
 	s, f := newQuietServiceOn(t, &memStore{})
-	start := superviseSignal{Todo: "todo-b", Kind: sigUnjudged, Key: "start-unknown@todo-b", At: time.Now()}
-	other := superviseSignal{Todo: "todo-c", Kind: sigStalled, Key: "already-delivered", At: time.Now()}
-	signals := []superviseSignal{start, other}
-	msg := relayMsg{Tool: superviseTool, Text: "mixed supervision", At: time.Now(), Withdrawn: true, Signals: encodeDigestSignals(signals)}
+	start := supervisequeue.Signal{Todo: "todo-b", Kind: supervisequeue.SigUnjudged, Key: "start-unknown@todo-b", At: time.Now()}
+	other := supervisequeue.Signal{Todo: "todo-c", Kind: supervisequeue.SigStalled, Key: "already-delivered", At: time.Now()}
+	signals := []supervisequeue.Signal{start, other}
+	msg := relay.Message{Tool: relay.SuperviseTool, Text: "mixed supervision", At: time.Now(), Withdrawn: true, Signals: supervisequeue.EncodeSignals(signals)}
 	failSupervisionIf(t, s.queueRelay("conv1", msg) != 1, "the withdrawn head was not queued")
 	f.setItems(append(f.items, proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, Text: msg.Text, TS: time.Now()})...)
 	s.drainRelays("server", []proto.Session{{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}})
-	waitFor(t, "the landed withdrawn head to leave the queue", func() bool { return s.queuedFor("conv1") == 0 })
+	waitFor(t, "the landed withdrawn head to leave the queue", func() bool { return s.relays.QueueCount("conv1") == 0 })
 	if got := storedSupervisePending(t, s); len(got) != 0 {
 		t.Fatalf("the landed original left signals for a duplicate after restart: %+v", got)
 	}
@@ -834,7 +472,7 @@ func TestStopDoubtfulMixedDigestDoesNotResendStoppedTask(t *testing.T) {
 	var failing atomic.Bool
 	var refused atomic.Int32
 	st.putSetting = func(ctx context.Context, key string, v any) error {
-		if key == relayKey && failing.Load() {
+		if key == relayStateKey && failing.Load() {
 			refused.Add(1)
 			return errors.New("save failed")
 		}
@@ -842,10 +480,10 @@ func TestStopDoubtfulMixedDigestDoesNotResendStoppedTask(t *testing.T) {
 	}
 	s, f := newQuietServiceOn(t, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-	stopped := superviseSignal{Todo: "stopped-task", Kind: sigReview, Key: "stopped-review", At: time.Now()}
-	other := superviseSignal{Todo: "other-task", Kind: sigReview, Key: "other-review", At: time.Now()}
-	signals := []superviseSignal{stopped, other}
-	msg := relayMsg{Tool: superviseTool, Text: "stopped task\nremaining task", At: time.Now(), DoubtedAt: time.Now().Add(-time.Second), Signals: encodeDigestSignals(signals)}
+	stopped := supervisequeue.Signal{Todo: "stopped-task", Kind: supervisequeue.SigReview, Key: "stopped-review", At: time.Now()}
+	other := supervisequeue.Signal{Todo: "other-task", Kind: supervisequeue.SigReview, Key: "other-review", At: time.Now()}
+	signals := []supervisequeue.Signal{stopped, other}
+	msg := relay.Message{Tool: relay.SuperviseTool, Text: "stopped task\nremaining task", At: time.Now(), DoubtedAt: time.Now().Add(-time.Second), Signals: supervisequeue.EncodeSignals(signals)}
 	s.queueRelay("conv1", msg)
 	n, taken := s.dropQueuedSupervisionTasks("conv1", map[string]bool{stopped.Todo: true}, nil)
 	failSupervisionIf(t, n != 0 || len(taken) != 1 || taken[0].Key != stopped.Key, "selective stop of a doubtful head = %d, %+v", n, taken)
@@ -856,14 +494,102 @@ func TestStopDoubtfulMixedDigestDoesNotResendStoppedTask(t *testing.T) {
 	s.supervise.mu.Lock()
 	again := len(s.supervise.pending)
 	s.supervise.mu.Unlock()
-	if again != 0 || s.queuedFor("conv1") != 1 {
-		t.Fatalf("after refused removals %d signals are to be said again and %d messages are queued, want 0 and 1", again, s.queuedFor("conv1"))
+	if again != 0 || s.relays.QueueCount("conv1") != 1 {
+		t.Fatalf("after refused removals %d signals are to be said again and %d messages are queued, want 0 and 1", again, s.relays.QueueCount("conv1"))
 	}
 	failing.Store(false)
 	s.drainRelays("server", []proto.Session{idle})
-	waitFor(t, "the doubtful stopped head to settle", func() bool { return s.queuedFor("conv1") == 0 })
+	waitFor(t, "the doubtful stopped head to settle", func() bool { return s.relays.QueueCount("conv1") == 0 })
 	requireSupervisionText(t, strings.Join(f.noticesTo("conv1"), "\n"), "stopped task", false, "the failed original resent a stopped task: %q")
-	if got := storedSupervisePending(t, s)[other.id()]; got.Key != other.Key {
+	if got := storedSupervisePending(t, s)[other.ID()]; got.Key != other.Key {
 		t.Fatalf("the other mixed signal was not replayed after the doubtful head failed: %+v", got)
 	}
+}
+
+// echoLostReplies has every assistant.send land in the chat as the user's item (at seq; 0: the next one) and still
+// fail with context.DeadlineExceeded: the message went in, its reply was lost.
+func echoLostReplies(f *fakeHub, seq int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	prev := f.onAssistantSend
+	f.onAssistantSend = func(f *fakeHub, p map[string]any) {
+		if prev != nil {
+			prev(f, p)
+		}
+		text, _ := p["text"].(string)
+		f.items = append(f.items, proto.Item{Seq: cmp.Or(seq, len(f.items)+1), Role: "user", Kind: proto.KindText, Text: text, TS: time.Now()})
+	}
+	f.failAssistant = context.DeadlineExceeded
+}
+
+func TestRelayCASChangedHeadBacksOff(t *testing.T) {
+	st := newCASTestStore()
+	s, f := newQuietServiceOn(t, st)
+	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
+	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+	s.queueRelay("conv1", relay.Message{From: "source", Tool: "conversation_send", Text: "original", At: time.Now().UTC(), Quote: &quoteverify.Request{}})
+	f.mu.Lock()
+	prev := f.onAssistantSend
+	f.onAssistantSend = func(f *fakeHub, p map[string]any) {
+		if prev != nil {
+			prev(f, p)
+		}
+		competingRelay(st, func(rs *savedRelay) { rs.Queue["conv1"][0].Quote.Text = "replacement" })
+		f.calls = nil // count only work scheduled after the in-flight send
+	}
+	f.mu.Unlock()
+	drainRelayTest(t, s, idle)
+	replacement := queuedRelays(s, "conv1")
+	failSupervisionIf(t, len(replacement) != 1 || replacement[0].Quote.Text != "replacement", "replacement head lost")
+	// Give an immediate callback enough time to fire.
+	<-time.After(75 * time.Millisecond)
+	f.mu.Lock()
+	lists := 0
+	for _, call := range f.calls {
+		if call.Method == DeviceSessionsList {
+			lists++
+		}
+	}
+	f.mu.Unlock()
+	failSupervisionIf(t, lists != 0, "replacement immediately reselected through %d session-list RPCs", lists)
+	// A single completed RPC must not immediately select the replacement again.
+	failSupervisionIf(t, relay.ResaveAfter <= 0, "replacement retry is immediate")
+}
+
+func TestRelayCASConfirmationFailureRetainsHead(t *testing.T) {
+	st, failReceipt := newCASTestStore(), false
+	st.update = func(key string) error {
+		if failReceipt && strings.HasPrefix(key, "assistant.todo_outbox/") {
+			return errors.New("synthetic receipt write failure")
+		}
+		return nil
+	}
+	s, f := newQuietServiceOn(t, st)
+	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
+	key := todoruntime.NewKey("synthetic-todo", "round", todoruntime.PRStatusWake())
+	box := todoruntime.NewOutbox(st)
+	e, _, err := box.Enqueue(t.Context(), key, "synthetic wake")
+	requireSupervisionOK(t, err)
+	if _, _, err = box.Dispatch(t.Context(), e, todoRelayTransport("delivery")); err != nil {
+		t.Fatal(err)
+	}
+	g := supervisequeue.Signal{Todo: "synthetic-todo", Kind: supervisequeue.SigReview, Key: "round", Deliveries: []todoruntime.Key{key}}
+	s.queueRelay("conv1", relay.Message{From: "source", Tool: "conversation_send", Text: "synthetic report", At: time.Now().UTC(), Quote: &quoteverify.Request{}, TodoDeliveryID: "delivery", Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{g})})
+	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+	tries := relayTries(f, "conv1")
+	echoLostReplies(f, 1)
+	failReceipt = true
+	drainRelayTest(t, s, idle)
+	stopRelayTimer(s, "conv1")
+	var durable savedRelay
+	_, _ = st.Setting(t.Context(), relayStateKey, &durable)
+	failSupervisionIf(t, len(durable.Queue["conv1"]) != 1 || s.relays.QueueCount("conv1") != 1, "failed confirmation deleted head")
+	failReceipt = false
+	editRelay(t, s, func(rs *savedRelay) {
+		rs.Queue["conv1"][0].LookAfter = time.Time{}
+	})
+	drainRelayTest(t, s, idle)
+	failSupervisionIf(t, s.relays.QueueCount("conv1") != 0 || len(triesOf(f, tries)) != 1, "confirmation recovery lost or resent message")
+	e, _, err = box.Lookup(t.Context(), key)
+	failSupervisionIf(t, err != nil || e.State() != todoruntime.Acked(), "receipt not acked: %v", err)
 }

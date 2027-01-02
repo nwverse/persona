@@ -27,11 +27,17 @@ type RecordID string
 // at.
 type MeetingRefID string
 
-// MachineID identifies a machine in an attendance session reference.
-type MachineID string
+// AttendanceMachineID identifies a machine in an attendance session reference.
+type AttendanceMachineID string
 
-// SessionID identifies a chat session in an attendance reference.
-type SessionID string
+// MachineID preserves the attendance reference's existing name.
+type MachineID = AttendanceMachineID
+
+// AttendanceSessionID identifies a chat session in an attendance reference.
+type AttendanceSessionID string
+
+// SessionID preserves the attendance reference's existing name.
+type SessionID = AttendanceSessionID
 
 // SpeakerID is the canonical speaker handle ("s1", "s2", ...).
 type SpeakerID string
@@ -78,10 +84,25 @@ type RecordingCalendar struct {
 	Location  string   `json:"location,omitempty"`
 }
 
+// DayWatch is the last content-free watch status reported for this day.
+// Missing counts and builds are distinct from a known empty queue.
+type DayWatch struct {
+	State         DayCaptureState  `json:"state"`
+	Build         *int             `json:"build,omitempty"`
+	Pending       *int             `json:"pending,omitempty"`
+	TransferError DayTransferError `json:"transfer_error"`
+	StopSource    DayStopSource    `json:"stop_source"`
+}
+
+type DayCaptureState string
+type DayTransferError string
+type DayStopSource string
+
 // RecordingCoverage is the phone's whole coverage view of an all-day recording.
 type RecordingCoverage struct {
-	To   float64        `json:"to"`
-	Gaps []RecordingGap `json:"gaps,omitempty"`
+	Watch *DayWatch      `json:"watch,omitempty"`
+	To    float64        `json:"to"`
+	Gaps  []RecordingGap `json:"gaps,omitempty"`
 }
 
 // RecordingGap is a stretch of an all-day recording with no text.

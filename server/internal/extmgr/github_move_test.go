@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"runtime"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/githubwire"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
 // installGitHubExtension is one install of a GitHub extension whose settings have proxy and host, installed at `at`
@@ -119,4 +122,71 @@ func TestGitHubConfigMovesIntoEachInstall(t *testing.T) {
 			t.Fatalf("an install holding none of the keys did not get them: %v", cfg)
 		}
 	})
+}
+
+func TestGitHubMigrationLeavesUninstallStopShellUntouched(t *testing.T) {
+	for _, stopped := range []bool{false, true} {
+		name := "genuine_builtin_without_receipt"
+		if stopped {
+			name = "uninstall_stop_shell"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			h := newTestManager(t)
+			h.SyncModules(moduleswitch.Off(slices.DeleteFunc(h.modules().IDs(), func(id string) bool { return id == githubwire.ID })...))
+			store := newExtensionStore()
+			h.store = store
+			h.cfg.GitHub = &githubwire.Config{Proxy: "http://proxy.example:3128", Auth: githubwire.AuthConfig{Host: "github.example.com"}}
+			h.extensions = newExtensionsWith(h.cfg.dir, nil, h.logf, h)
+			reg := extension.NewRegistry(h.extensions.root, store, nil, h.build.Number)
+			h.addStandardBuiltins(reg)
+			if err := reg.Load(ctx); err != nil {
+				t.Fatal(err)
+			}
+			p := reg.SnapshotExact(githubwire.ID)
+			if p == nil {
+				t.Skip("GitHub is absent from this build")
+			}
+			at := time.Date(2026, 12, 31, 1, 2, 3, 0, time.UTC)
+			row := p.Record
+			row.Enabled, row.Config, row.InstalledAt, row.UpdatedAt = false, json.RawMessage(`{}`), at, at
+			row.NewInstallation = true
+			if err := store.PutExtension(ctx, row); err != nil {
+				t.Fatal(err)
+			}
+			if stopped {
+				if err := store.PutSetting(ctx, "migrations.builtin_stop_shell."+githubwire.ID, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			reg = extension.NewRegistry(h.extensions.root, store, nil, h.build.Number)
+			h.addStandardBuiltins(reg)
+			if err := reg.Load(ctx); err != nil {
+				t.Fatal(err)
+			}
+			h.extensions.reg = reg
+			if moved := h.migrateGitHubConfig(ctx); moved == stopped {
+				t.Fatalf("migrateGitHubConfig moved=%v, want %v", moved, !stopped)
+			}
+			got := reg.SnapshotExact(githubwire.ID).Record
+			if stopped {
+				if !got.UpdatedAt.Equal(at) || !sameValue(got.Config, json.RawMessage(`{}`)) {
+					t.Fatalf("startup migration changed the stop shell: %+v", got)
+				}
+			} else if sameValue(got.Config, json.RawMessage(`{}`)) {
+				t.Fatal("a genuine built-in without a receipt lost its legacy config migration")
+			}
+
+			key := newMarketKey(t)
+			useOfficialMarket(t, "github:example/plugins", key.text)
+			dir := declarativePackage(t, string(providerManifest(t, githubwire.ID)))
+			writePackageFile(t, dir, "bin/github-"+runtime.GOOS+"-"+runtime.GOARCH, "#!/bin/sh\nexit 0\n")
+			setVersion(t, dir, "9.9.9")
+			installed := installSignedDir(t, h, key, githubwire.ID, dir)
+			if installed.Record.Source != extension.SourceInstalled || installed.Record.LegacyDataOwner != !stopped {
+				t.Fatalf("reinstall ownership = %v, want %v: %+v", installed.Record.LegacyDataOwner, !stopped, installed.Record)
+			}
+		})
+	}
 }

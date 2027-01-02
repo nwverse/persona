@@ -21,6 +21,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/breakerreg"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/netproxy"
 )
 
 // Upstream limits (docs/assistant/model-config.md "Upstream rate limits"). A relay answering "the account's quota is used up" (HTTP 429
@@ -653,7 +654,7 @@ func ShortTimeoutBudget(ctx context.Context) bool {
 	return bounded && time.Until(deadline) < MinNormalTimeoutBudget
 }
 
-func (g *gate) run(ctx context.Context, r Request, run func(context.Context, Request) (Reply, error)) (reply Reply, err error) {
+func (g *gate) run(ctx context.Context, cfg Config, r Request, run func(context.Context, Request) (Reply, error)) (reply Reply, err error) {
 	if err := ctx.Err(); err != nil {
 		return Reply{}, err
 	}
@@ -663,6 +664,13 @@ func (g *gate) run(ctx context.Context, r Request, run func(context.Context, Req
 			return Reply{}, context.Canceled
 		}
 		return Reply{}, err
+	}
+	if a := admissionFor(cfg); a != nil {
+		if err := a.acquire(ctx); err != nil {
+			// No launcher outcome to count toward or against the timeout streak.
+			return Reply{}, g.doneRun(t, false, true, err)
+		}
+		defer a.release()
 	}
 	normalBudget := !ShortTimeoutBudget(ctx)
 	err = errUnwound // also return the slot and release probe ownership if the callback panics
@@ -852,6 +860,7 @@ func redactValues(text string, secrets []string) string {
 
 func (c *Client) secretValues(key string) []string {
 	secrets := []string{key}
+	secrets = append(secrets, netproxy.ProxySecrets(c.cfg.Proxy)...)
 	for _, value := range c.cfg.Headers {
 		secrets = append(secrets, value)
 	}
@@ -860,6 +869,8 @@ func (c *Client) secretValues(key string) []string {
 
 // redactError covers failures reported inside a 200 stream as well as HTTP errors. Typed errors keep their unwrap
 // chain and limit/model classification; the streamLimit's own message is scrubbed too because the gate logs it directly.
+// A Chat/Responses stream error keeps its message on streamFailureText, which GatewayErrorMessage reads directly, so
+// that field is scrubbed as well (#51042).
 func (c *Client) redactError(err error, key string) error {
 	if err == nil {
 		return nil
@@ -872,6 +883,10 @@ func (c *Client) redactError(err error, key string) error {
 	var stream *streamFailure
 	if errors.As(err, &stream) {
 		stream.msg = redactValues(stream.msg, secrets)
+	}
+	var streamText *streamFailureText
+	if errors.As(err, &streamText) {
+		streamText.msg = redactValues(streamText.msg, secrets)
 	}
 	var httpFailure *httpError
 	if errors.As(err, &httpFailure) {

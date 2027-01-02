@@ -10,6 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -24,19 +27,19 @@ func TestRoutineSignalUnchangedIsNotToldAgainWhileTheTaskIsOpen(t *testing.T) {
 	st := &memStore{}
 	s, _ := newQuietServiceOn(t, st)
 	ctx, now := context.Background(), time.Now()
-	reserve := func(e prompts.SuperviseEntry, g superviseSignal, at time.Time) int {
+	reserve := func(e prompts.SuperviseEntry, g supervisequeue.Signal, at time.Time) int {
 		t.Helper()
-		out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []superviseSignal{g}, at)
+		out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []supervisequeue.Signal{g}, at)
 		requireSupervisionOK(t, err)
 		return len(out)
 	}
-	for _, kind := range []string{sigIdle, sigUnjudged, sigStalled, sigNoProgress, sigReview, sigReport, sigOrphaned, sigInterrupted, sigOverdue} {
+	for _, kind := range []string{supervisequeue.SigIdle, supervisequeue.SigUnjudged, supervisequeue.SigStalled, supervisequeue.SigNoProgress, supervisequeue.SigReview, supervisequeue.SigReport, supervisequeue.SigOrphaned, supervisequeue.SigInterrupted, supervisequeue.SigOverdue} {
 		e := prompts.SuperviseEntry{ID: "todo_" + kind, Last: "Stopped: waiting for the build."}
-		g := superviseSignal{Todo: e.ID, Kind: kind, Key: "turn-a"}
+		g := supervisequeue.Signal{Todo: e.ID, Kind: kind, Key: "turn-a"}
 		first := reserve(e, g, now)
 		failSupervisionIf(t, first != 1, "%s: first signal told %d times", kind, first)
 		g.Key = "turn-b" // a later sweep, or a turn that ended with the same words
-		if kind == sigOverdue {
+		if kind == supervisequeue.SigOverdue {
 			g.Key = "turn-a" // overdue keys name scope clocks, not sweeps
 		}
 		repeated := reserve(e, g, now.Add(3*time.Hour))
@@ -48,12 +51,12 @@ func TestRoutineSignalUnchangedIsNotToldAgainWhileTheTaskIsOpen(t *testing.T) {
 	}
 	// Restarted, the same history still holds (it lives in the store).
 	again, _ := newQuietServiceOn(t, st)
-	e := prompts.SuperviseEntry{ID: "todo_" + sigIdle, Last: "Stopped: the build failed."}
-	retry, _, _, retryErr := again.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []superviseSignal{{Todo: e.ID, Kind: sigIdle, Key: "turn-c"}}, now.Add(5*time.Hour))
+	e := prompts.SuperviseEntry{ID: "todo_" + supervisequeue.SigIdle, Last: "Stopped: the build failed."}
+	retry, _, _, retryErr := again.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []supervisequeue.Signal{{Todo: e.ID, Kind: supervisequeue.SigIdle, Key: "turn-c"}}, now.Add(5*time.Hour))
 	failSupervisionIf(t, retryErr != nil || len(retry) != 0, "after a restart the unchanged state was told again: %v, %v", retry, retryErr)
 	// A question waiting for an answer keeps the 30-minute window: it is told again if still unanswered.
 	q := prompts.SuperviseEntry{ID: "todo_question", Last: "Which branch?", Ask: "Which branch should I use?"}
-	needs := superviseSignal{Todo: q.ID, Kind: sigNeedsYou, Key: "card-1"}
+	needs := supervisequeue.Signal{Todo: q.ID, Kind: supervisequeue.SigNeedsYou, Key: "card-1"}
 	sent := reserve(q, needs, now)
 	failSupervisionIf(t, sent != 1, "needs_you not told")
 	early := reserve(q, needs, now.Add(10*time.Minute))
@@ -65,13 +68,13 @@ func TestRoutineSignalUnchangedIsNotToldAgainWhileTheTaskIsOpen(t *testing.T) {
 func TestOverdueDedupAllowsANewScopeClock(t *testing.T) {
 	s, _ := newQuietServiceOn(t, &memStore{})
 	e := prompts.SuperviseEntry{ID: "todo_overdue", Last: "Waiting for evidence."}
-	g := superviseSignal{Todo: e.ID, Kind: sigOverdue, Key: "brief@clock-one"}
+	g := supervisequeue.Signal{Todo: e.ID, Kind: supervisequeue.SigOverdue, Key: "brief@clock-one"}
 	now := time.Now()
 	for i, want := range []int{1, 0, 1} {
 		if i == 2 {
 			g.Key = "brief@clock-two"
 		}
-		out, _, _, err := s.reserveSupervision(context.Background(), []prompts.SuperviseEntry{e}, []superviseSignal{g}, now.Add(time.Duration(i)*time.Hour))
+		out, _, _, err := s.reserveSupervision(context.Background(), []prompts.SuperviseEntry{e}, []supervisequeue.Signal{g}, now.Add(time.Duration(i)*time.Hour))
 		failSupervisionIf(t, err != nil || len(out) != want, "clock %s: %d entries, %v; want %d", g.Key, len(out), err, want)
 	}
 }
@@ -83,26 +86,26 @@ func TestRoutineSignalsForOneConversationWaitOutTheCooldownTogether(t *testing.T
 	const cooldown = 10 * time.Minute
 	s := withKnowledge(&Service{})
 	s.supervise.init()
-	first := map[string][]superviseSignal{"lead": {{Todo: "todo_a", Kind: sigNoProgress, Key: "a1", At: now}}}
+	first := map[string][]supervisequeue.Signal{"lead": {{Todo: "todo_a", Kind: supervisequeue.SigNoProgress, Key: "a1", At: now}}}
 	order := s.gateDigestBatches([]string{"lead"}, first, now, 0, cooldown)
 	failSupervisionIf(t, !slices.Equal(order, []string{"lead"}), "a conversation told nothing recently was held: %v", order)
 	s.toldRecipient("lead", now)
 
 	at := now.Add(2 * time.Minute)
-	groups := map[string][]superviseSignal{
-		"lead":  {{Todo: "todo_b", Kind: sigNoProgress, Key: "b1", At: at}},
-		"other": {{Todo: "todo_c", Kind: sigReport, Key: "c1", At: at}},
+	groups := map[string][]supervisequeue.Signal{
+		"lead":  {{Todo: "todo_b", Kind: supervisequeue.SigNoProgress, Key: "b1", At: at}},
+		"other": {{Todo: "todo_c", Kind: supervisequeue.SigReport, Key: "c1", At: at}},
 	}
 	order = s.gateDigestBatches([]string{"lead", "other"}, groups, at, 0, cooldown)
 	failSupervisionIf(t, !slices.Equal(order, []string{"other"}), "released %v, want only the conversation not told recently", order)
 	at = at.Add(time.Minute)
-	groups = map[string][]superviseSignal{"lead": {{Todo: "todo_d", Kind: sigStalled, Key: "d1", At: at}}}
+	groups = map[string][]supervisequeue.Signal{"lead": {{Todo: "todo_d", Kind: supervisequeue.SigStalled, Key: "d1", At: at}}}
 	nextOrder := s.gateDigestBatches([]string{"lead"}, groups, at, 0, cooldown)
 	failSupervisionIf(t, len(nextOrder) != 0, "a second routine signal within the cooldown went out: %v", nextOrder)
 	due := now.Add(cooldown)
-	var held []superviseSignal
+	var held []supervisequeue.Signal
 	for _, g := range s.supervise.pending {
-		failSupervisionIf(t, g.batchTo != "lead" || !g.batchUntil.Equal(due), "held signal without the cooldown deadline: %+v", g)
+		failSupervisionIf(t, g.BatchTo != "lead" || !g.BatchUntil.Equal(due), "held signal without the cooldown deadline: %+v", g)
 		held = append(held, g)
 	}
 	failSupervisionIf(t, len(held) != 2, "held %d signals, want 2", len(held))
@@ -110,7 +113,7 @@ func TestRoutineSignalsForOneConversationWaitOutTheCooldownTogether(t *testing.T
 	wait, ok := digestWait(at, time.Time{}, held, shortSuperviseTimings)
 	failSupervisionIf(t, !ok || wait != due.Sub(at), "digest due in %v (%v), want %v", wait, ok, due.Sub(at))
 	// At the deadline both go as one message.
-	groups = map[string][]superviseSignal{"lead": held}
+	groups = map[string][]supervisequeue.Signal{"lead": held}
 	order = s.gateDigestBatches([]string{"lead"}, groups, due, 0, cooldown)
 	failSupervisionIf(t, !slices.Equal(order, []string{"lead"}) || len(groups["lead"]) != 2, "at the deadline: order %v, group %v", order, groups["lead"])
 	failSupervisionIf(t, len(s.supervise.pending) != 0 || !s.supervise.batch["lead"].IsZero(), "released conversation still holds: pending=%v batch=%v", s.supervise.pending, s.supervise.batch)
@@ -129,8 +132,8 @@ func TestRoutineCooldownDefault(t *testing.T) {
 func TestRoutineBatchSchedulingPreservesDeliveryRetry(t *testing.T) {
 	s := withKnowledge(&Service{})
 	s.supervise.init()
-	g := superviseSignal{Todo: "todo_retry", Kind: sigIdle, Key: "idle", At: time.Now().Add(-time.Hour)}
-	s.supervise.pending[g.id()] = g
+	g := supervisequeue.Signal{Todo: "todo_retry", Kind: supervisequeue.SigIdle, Key: "idle", At: time.Now().Add(-time.Hour)}
+	s.supervise.pending[g.ID()] = g
 	s.supervise.mu.Lock()
 	s.retryDigestLocked(time.Hour)
 	deadline := s.supervise.timerAt
@@ -144,12 +147,12 @@ func TestDisablingOptionalBatchReleasesPendingRoutineSignals(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	shortSupervise(t, s)
 	setSettings(t, s, func(v *Settings) { v.SupervisionBatchMinutes = ptr(60) })
-	g := superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "optional", Detail: "routine detail", Minutes: 50}
+	g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStalled, Key: "optional", Detail: "routine detail", Minutes: 50}
 	s.queueSignal(g)
 	waitFor(t, "the optional batch", func() bool {
 		s.supervise.mu.Lock()
 		defer s.supervise.mu.Unlock()
-		return !s.supervise.pending[g.id()].batchUntil.IsZero()
+		return !s.supervise.pending[g.ID()].BatchUntil.IsZero()
 	})
 	setSettings(t, s, func(v *Settings) { v.SupervisionBatchMinutes = ptr(0) })
 	s.rescheduleSupervision()
@@ -161,21 +164,21 @@ func TestRoutineSignalsMergeIntoOneWakeEndToEnd(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	shortSupervise(t, s)
 	s.superviseTimes.cooldown = time.Hour
-	s.queueSignal(superviseSignal{Todo: todo.ID, Kind: sigFailed, Key: "start-1", Detail: "start failed once"})
+	s.queueSignal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigFailed, Key: "start-1", Detail: "start failed once"})
 	waitFor(t, "the first message", func() bool { return len(assistantSendsTo(f, "conv1")) == 1 })
-	routine := superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "stall", Detail: "routine detail", Minutes: 50}
+	routine := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStalled, Key: "stall", Detail: "routine detail", Minutes: 50}
 	s.queueSignal(routine)
 	waitFor(t, "the second routine signal to be held", func() bool {
 		s.supervise.mu.Lock()
 		defer s.supervise.mu.Unlock()
-		return !s.supervise.pending[routine.id()].batchUntil.IsZero()
+		return !s.supervise.pending[routine.ID()].BatchUntil.IsZero()
 	})
 	sends := len(assistantSendsTo(f, "conv1"))
 	failSupervisionIf(t, sends != 1, "a routine signal within the cooldown woke the supervisor: %d sends", sends)
-	s.queueSignal(superviseSignal{Todo: todo.ID, Kind: sigFailed, Key: "start-2", Detail: "start failed again"})
+	s.queueSignal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigFailed, Key: "start-2", Detail: "start failed again"})
 	waitFor(t, "the urgent message", func() bool { return len(assistantSendsTo(f, "conv1")) == 2 })
 	text, _ := lastSendTo(f, "conv1")["text"].(string)
-	for _, want := range []string{"signal=" + sigFailed, "signal=" + sigStalled, "start failed again", "routine detail"} {
+	for _, want := range []string{"signal=" + supervisequeue.SigFailed, "signal=" + supervisequeue.SigStalled, "start failed again", "routine detail"} {
 		checkSupervisionIf(t, !strings.Contains(text, want), "the urgent message lacks %q:\n%s", want, text)
 	}
 }
@@ -185,49 +188,49 @@ func TestRoutineSignalsMergeIntoOneWakeEndToEnd(t *testing.T) {
 func TestDecisionSignalsBypassTheCooldown(t *testing.T) {
 	now := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
 	const cooldown = 10 * time.Minute
-	for _, kind := range []string{sigReview, sigIdle, sigAllStopped, sigTimedOut, sigInterrupted, sigNeedsYou, sigFailed, sigAsk, sigDecide, sigDecisionReply, sigParkDecided, sigOwnerCannot, sigRecheck, sigUndecidable, sigEscalated, sigParkedDue} {
+	for _, kind := range []string{supervisequeue.SigReview, supervisequeue.SigIdle, supervisequeue.SigAllStopped, supervisequeue.SigTimedOut, supervisequeue.SigInterrupted, supervisequeue.SigNeedsYou, supervisequeue.SigFailed, supervisequeue.SigAsk, supervisequeue.SigDecide, supervisequeue.SigDecisionReply, supervisequeue.SigParkDecided, supervisequeue.SigOwnerCannot, supervisequeue.SigRecheck, supervisequeue.SigUndecidable, supervisequeue.SigEscalated, supervisequeue.SigParkedDue} {
 		s := withKnowledge(&Service{})
 		s.supervise.init()
 		s.toldRecipient("lead", now)
-		routine := map[string][]superviseSignal{"lead": {{Todo: "todo_routine", Kind: sigNoProgress, Key: "r", At: now.Add(time.Minute)}}}
+		routine := map[string][]supervisequeue.Signal{"lead": {{Todo: "todo_routine", Kind: supervisequeue.SigNoProgress, Key: "r", At: now.Add(time.Minute)}}}
 		firstOrder := s.gateDigestBatches([]string{"lead"}, routine, now.Add(time.Minute), 0, cooldown)
 		failSupervisionIf(t, len(firstOrder) != 0, "%s: the routine signal was not held", kind)
 		at := now.Add(2 * time.Minute)
-		urgent := map[string][]superviseSignal{"lead": {{Todo: "todo_urgent", Kind: kind, Key: "u", At: at}}}
+		urgent := map[string][]supervisequeue.Signal{"lead": {{Todo: "todo_urgent", Kind: kind, Key: "u", At: at}}}
 		order := s.gateDigestBatches([]string{"lead"}, urgent, at, 0, cooldown)
 		failSupervisionIf(t, !slices.Equal(order, []string{"lead"}), "%s waited for the cooldown", kind)
 		kinds := []string{}
 		for _, g := range urgent["lead"] {
 			kinds = append(kinds, g.Kind)
 		}
-		failSupervisionIf(t, !slices.Contains(kinds, kind) || !slices.Contains(kinds, sigNoProgress), "%s: the message carries %v, want it and the held notice", kind, kinds)
+		failSupervisionIf(t, !slices.Contains(kinds, kind) || !slices.Contains(kinds, supervisequeue.SigNoProgress), "%s: the message carries %v, want it and the held notice", kind, kinds)
 		// Nor does the scheduler delay it.
-		g := superviseSignal{Todo: "todo_urgent", Kind: kind, At: at, batchUntil: at.Add(time.Hour)}
-		wait, ok := digestWait(at, at, []superviseSignal{g}, shortSuperviseTimings)
+		g := supervisequeue.Signal{Todo: "todo_urgent", Kind: kind, At: at, BatchUntil: at.Add(time.Hour)}
+		wait, ok := digestWait(at, at, []supervisequeue.Signal{g}, shortSuperviseTimings)
 		failSupervisionIf(t, !ok || wait > shortSuperviseTimings.gather, "%s due in %v", kind, wait)
 	}
 }
 
 func TestQuestionAndBlockedReportsRemainImmediateAndRepeatAfterTheShortWindow(t *testing.T) {
-	for _, report := range []string{upReportQuestion, upReportBlocked} {
+	for _, report := range []string{supervisequeue.UpReportQuestion, supervisequeue.UpReportBlocked} {
 		t.Run(report, func(t *testing.T) {
 			s, _ := newQuietServiceOn(t, &memStore{})
 			s.supervise.init()
 			now := time.Now()
 			e := prompts.SuperviseEntry{ID: "todo_report", Said: "Waiting for an answer."}
-			g := superviseSignal{Todo: e.ID, Kind: sigReport, Report: report, Key: "report-one", At: now}
+			g := supervisequeue.Signal{Todo: e.ID, Kind: supervisequeue.SigReport, Report: report, Key: "report-one", At: now}
 			for _, c := range []struct {
 				after time.Duration
 				want  int
 			}{{0, 1}, {10 * time.Minute, 0}, {31 * time.Minute, 1}} {
-				out, _, _, err := s.reserveSupervision(context.Background(), []prompts.SuperviseEntry{e}, []superviseSignal{g}, now.Add(c.after))
+				out, _, _, err := s.reserveSupervision(context.Background(), []prompts.SuperviseEntry{e}, []supervisequeue.Signal{g}, now.Add(c.after))
 				failSupervisionIf(t, err != nil || len(out) != c.want, "after %v: %d entries, %v; want %d", c.after, len(out), err, c.want)
 			}
 			s.toldRecipient("lead", now)
-			groups := map[string][]superviseSignal{"lead": {g}}
+			groups := map[string][]supervisequeue.Signal{"lead": {g}}
 			order := s.gateDigestBatches([]string{"lead"}, groups, now, 0, 10*time.Minute)
 			failSupervisionIf(t, !slices.Equal(order, []string{"lead"}), "decision report waited for cooldown: %v", order)
-			wait, ok := digestWait(now, now, []superviseSignal{g}, shortSuperviseTimings)
+			wait, ok := digestWait(now, now, []supervisequeue.Signal{g}, shortSuperviseTimings)
 			failSupervisionIf(t, !ok || wait != shortSuperviseTimings.gather, "decision report waited for shared spacing: %v, %v", wait, ok)
 		})
 	}
@@ -242,7 +245,7 @@ func TestSpawnedConversationQuietReportDoesNotWakeItsParent(t *testing.T) {
 	requireSupervisionOK(t, sendErr)
 	child.Status = proto.StatusDone
 	h.ended(child)
-	failSupervisionIf(t, h.f.sentTo("parent-1") != 0 || h.s.queuedFor("parent-1") != 0 || len(h.noticesToParent()) != 0, "a quiet report triggered an unreported-child wake")
+	failSupervisionIf(t, h.f.sentTo("parent-1") != 0 || h.s.relays.QueueCount("parent-1") != 0 || len(h.noticesToParent()) != 0, "a quiet report triggered an unreported-child wake")
 	failSupervisionIf(t, len(laterFor(h.s, "parent-1")) != 1, "the quiet report was not kept")
 }
 
@@ -260,9 +263,9 @@ func TestConversationSendWithoutWake(t *testing.T) {
 	failSupervisionIf(t, err != nil || !strings.Contains(out, "without waking it"), "wake false: %q, %v", out, err)
 	sent := f.sentTo("conv1")
 	failSupervisionIf(t, sent != 0, "wake false started %d turns", sent)
-	queued := s.queuedFor("conv1")
+	queued := s.relays.QueueCount("conv1")
 	failSupervisionIf(t, queued != 0, "wake false went into the delivery queue (%d)", queued)
-	labels, ok := s.queuedRelays()
+	labels, ok := s.relays.WaitingSenders(context.Background())
 	failSupervisionIf(t, !ok || len(labels["conv1"]) != 1 || !strings.Contains(labels["conv1"][0], "Got it, thanks."), "the kept message is not shown waiting: %v", labels)
 	_, quoteErr := s.toolConversationSend(ctx, "conv2", []byte(`{"id":"conv1","text":"from the owner","quote":"latest","wake":false}`))
 	failSupervisionIf(t, quoteErr == nil, "a quote was kept without waking its receiver")
@@ -289,7 +292,7 @@ func TestConversationSendWithoutWake(t *testing.T) {
 		strings.Index(last, "Got it, thanks.") > strings.Index(last, "Please check the build.") {
 		t.Fatalf("the next message does not carry the kept one in front:\n%s", last)
 	}
-	words := relayWords(last)
+	words := agentdelivery.RelayWords(last)
 	failSupervisionIf(t, strings.Contains(words, "Got it, thanks.") || !strings.HasSuffix(strings.TrimSpace(words), "Please check the build."), "the kept block is not a context block in front (the delivery check reads the words):\n%s", words)
 	remainingCount := len(laterFor(s, "conv1"))
 	failSupervisionIf(t, remainingCount != 0, "%d kept after the message carrying them went in", remainingCount)
@@ -298,7 +301,7 @@ func TestConversationSendWithoutWake(t *testing.T) {
 func TestConversationSendWithoutWakeSurvivesRestartAndFailedSave(t *testing.T) {
 	st := &memStore{}
 	s, _ := newQuietServiceOn(t, st)
-	msg := relayMsg{From: "conv2", FromTitle: "Research", Text: "Acknowledged.", At: time.Now()}
+	msg := relay.Message{From: "conv2", FromTitle: "Research", Text: "Acknowledged.", At: time.Now()}
 	n, ok := s.keepRelayLater("conv1", msg)
 	failSupervisionIf(t, !ok || n != 1, "keep = %d, %v", n, ok)
 	st.FailPuts(errors.New("database unavailable"))
@@ -307,28 +310,28 @@ func TestConversationSendWithoutWakeSurvivesRestartAndFailedSave(t *testing.T) {
 	failSupervisionIf(t, ok, "a failed save was acknowledged")
 	st.FailPuts(nil)
 	// The failed write must not leak an unacknowledged message into the next delivery.
-	text, _ := s.relayLaterFor(context.Background(), "conv1")
+	text, _ := carriedText(s, "conv1")
 	failSupervisionIf(t, !strings.Contains(text, "Acknowledged.") || strings.Contains(text, "Not saved."), "after failed save: %s", text)
 	again, _ := newQuietServiceOn(t, st)
-	text, done := again.relayLaterFor(context.Background(), "conv1")
+	text, done := carriedText(again, "conv1")
 	failSupervisionIf(t, !strings.Contains(text, "Acknowledged."), "restart lost the kept message: %s", text)
 	// A message arriving during delivery stays for the following delivery.
 	msg.Text = "Later update."
 	_, kept := again.keepRelayLater("conv1", msg)
 	failSupervisionIf(t, !kept, "could not keep concurrent update")
 	done(true)
-	remaining, _ := again.relayLaterFor(context.Background(), "conv1")
+	remaining, _ := carriedText(again, "conv1")
 	failSupervisionIf(t, strings.Contains(remaining, "Acknowledged.") || !strings.Contains(remaining, "Later update."), "delivery cleared the wrong messages: %s", remaining)
 }
 
 func TestConversationSendWithoutWakeDropsExpiredBeforeDelivery(t *testing.T) {
 	s, _ := newQuietService(t)
-	_, kept := s.keepRelayLater("conv1", relayMsg{Text: "Expired update.", At: time.Now()})
+	_, kept := s.keepRelayLater("conv1", relay.Message{Text: "Expired update.", At: time.Now()})
 	failSupervisionIf(t, !kept, "could not keep message")
-	s.relays.mu.Lock()
-	s.relays.st.Later["conv1"][0].QueuedAt = time.Now().Add(-relayLaterKeep - time.Hour)
-	s.relays.mu.Unlock()
-	text, _ := s.relayLaterFor(context.Background(), "conv1")
+	editRelay(t, s, func(rs *savedRelay) {
+		rs.Later["conv1"][0].QueuedAt = time.Now().Add(-relay.KeptFor - time.Hour)
+	})
+	text, _ := carriedText(s, "conv1")
 	failSupervisionIf(t, text != "", "expired message carried to delivery: %s", text)
 }
 
@@ -349,7 +352,7 @@ func TestQuietRelayRetryKeepsItsOriginalCarryAcrossRestart(t *testing.T) {
 			s, _ := newQuietServiceOn(t, st)
 			ctx := context.Background()
 			if !tc.initiallyEmpty {
-				_, kept := s.keepRelayLater("conv1", relayMsg{Text: "Original acknowledgement.", At: time.Now().UTC()})
+				_, kept := s.keepRelayLater("conv1", relay.Message{Text: "Original acknowledgement.", At: time.Now().UTC()})
 				failSupervisionIf(t, !kept, "could not keep original")
 			}
 			params := func() map[string]any {
@@ -359,7 +362,7 @@ func TestQuietRelayRetryKeepsItsOriginalCarryAcrossRestart(t *testing.T) {
 			done, err := s.withRelayLater(ctx, "server", first)
 			requireSupervisionOK(t, err)
 			done(false) // the send may have landed; its answer was lost
-			_, added := s.keepRelayLater("conv1", relayMsg{Text: "New acknowledgement.", At: time.Now().UTC()})
+			_, added := s.keepRelayLater("conv1", relay.Message{Text: "New acknowledgement.", At: time.Now().UTC()})
 			failSupervisionIf(t, !added, "could not keep concurrent update")
 			again, _ := newQuietServiceOn(t, st)
 			retry := params()

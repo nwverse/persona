@@ -218,9 +218,9 @@ struct HorizontalPrimitivesConsolidationTests {
         let chatsSource = try Self.read("Persona/Views/Chats/ChatsView.swift")
         #expect(chatsSource.contains("AgentRouteDestinations("))
 
-        let assistantSource = try Self.read("Persona/Views/Assistant/AssistantView.swift")
-        #expect(assistantSource.contains("AgentRouteDestinations("))
-        #expect(!assistantSource.contains("private struct ClassicDestinations:"))
+        let assistantRouteSource = try Self.read("Persona/Views/Assistant/AssistantRouteCoordinators.swift")
+        #expect(assistantRouteSource.contains("AgentRouteDestinations("))
+        #expect(!assistantRouteSource.contains("private struct ClassicDestinations:"))
     }
 
     // MARK: - Commit 3: TopBar/Composer cleanup & twins (P1-5)
@@ -245,11 +245,31 @@ struct HorizontalPrimitivesConsolidationTests {
         let withoutCapture = PromptItems.attachments(camera: false, scan: false).map(\.id)
         #expect(withoutCapture == ["photo", "file"])
 
-        let assistantSource = try Self.read("Persona/Views/Assistant/AssistantView.swift")
-        #expect(assistantSource.contains("StarterAttachmentHost("))
-        #expect(assistantSource.contains("StarterAttachmentsStrip(draft: draft)"))
-        #expect(assistantSource.contains("StarterComposerDeck.fallback("))
-        #expect(!assistantSource.contains("PromptItems.attachments(camera: false)"))
+        let starterSource = try Self.read("Persona/Views/Assistant/StarterComposerViews.swift")
+        let homeSource = try Self.read("Persona/Views/Assistant/AssistantHomeViews.swift")
+        let routeSource = try Self.read("Persona/Views/Assistant/AssistantRouteCoordinators.swift")
+        #expect(starterSource.contains("StarterAttachmentHost("))
+        #expect(starterSource.contains("StarterAttachmentsStrip(draft: draft)"))
+        #expect(starterSource.contains("struct StarterDraftHost"))
+        #expect(!starterSource.contains("typealias Body = AnyView"))
+        #expect(routeSource.contains("struct AssistantRootDestinationsModifier"))
+        #expect(routeSource.contains("struct AssistantTaskRoutesModifier"))
+        #expect(routeSource.contains("struct AssistantRequestRoutesModifier"))
+        #expect(routeSource.contains("struct AssistantNavigationRoutesModifier"))
+        #expect(routeSource.contains("struct AssistantDebugRoutesModifier"))
+        #expect(homeSource.contains("StarterComposerDeck.fallback("))
+        #expect(!starterSource.contains("PromptItems.attachments(camera: false)"))
+
+        // StarterDraftHost.promptModels maps loaded launchers and falls back to currentLauncher when empty.
+        let fallbackModels = StarterDraftHost.promptModels(launchers: [], currentLauncher: "claude")
+        #expect(fallbackModels.map(\.id) == ["claude"])
+        #expect(StarterDraftHost.promptModels(launchers: [], currentLauncher: nil).isEmpty)
+        let decodedLauncher = try JSONDecoder().decode(
+            Launcher.self,
+            from: Data(#"{"name":"codex","model":"gpt-5.4","kind":"codex"}"#.utf8)
+        )
+        let mappedModels = StarterDraftHost.promptModels(launchers: [decodedLauncher], currentLauncher: "claude")
+        #expect(mappedModels.map(\.id) == ["codex"])
 
         let spaceSource = try Self.read("Persona/Views/Spaces/SpaceHomeView.swift")
         #expect(spaceSource.contains("StarterComposerDeck("))
@@ -277,8 +297,8 @@ struct HorizontalPrimitivesConsolidationTests {
 
         let compactSource = try Self.read("Persona/Views/Chat/CompactFloatingChrome.swift")
         let dotStart = try #require(compactSource.range(of: "struct CompactFloatingWaitingDot:"))
-        let ringStart = try #require(compactSource.range(of: "struct CompactContextRingButton:"))
-        let dotBody = String(compactSource[dotStart.lowerBound..<ringStart.lowerBound])
+        let offlineStart = try #require(compactSource.range(of: "struct CompactFloatingOfflineStatus:"))
+        let dotBody = String(compactSource[dotStart.lowerBound..<offlineStart.lowerBound])
         #expect(dotBody.contains("SidebarWaitingBadge.dot()"))
         #expect(!dotBody.contains("model.agentsWaiting"))
 

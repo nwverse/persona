@@ -23,7 +23,9 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -253,10 +255,9 @@ func TestAgyPaneSessionList(t *testing.T) {
 		secondRow  = "agy-w1-p2"
 		model      = "gemini-test"
 	)
-	n.runtimes = newRuntimeRegistry()
-	runtime := n.runtimes.add(nil)
-	runtime.ready, runtime.hello.Runtime = true, agyAgent
-	n.runtimes.setSessions(runtime, []proto.Session{
+	n.runtimes = newRuntimeDir()
+	runtime := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent})
+	n.runtimes.SetSessions(runtime, []proto.Session{
 		{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle, Title: "ACP conversation", Model: model},
 		{SessionID: otherRow, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle, Model: "other-model"},
 		{SessionID: desktopRow, Agent: agyAgent, Cwd: home, Status: proto.StatusOffline},
@@ -453,7 +454,7 @@ func TestAgyPaneWatchFromTheEndPastAnInvisibleStep(t *testing.T) {
 	agyTestCall(t, n, "session.watch", agyTestRow, map[string]any{"since_seq": page["to_seq"]})
 	t.Cleanup(func() { n.unwatch(agyTestRow) })
 	n.mu.Lock()
-	w := n.watches[agyTestRow]
+	w := n.watchBook.ActiveValue(agyTestRow)
 	n.mu.Unlock()
 
 	agyTestAppend(t, file, `{"step_index":2,"type":"USER_INPUT","source":"SYSTEM","content":"hidden"}`+"\n")
@@ -574,7 +575,7 @@ func TestAgyPaneWatchAppendPartialAndRewrites(t *testing.T) {
 	}
 	agyTestAppend(t, file, record[len(record)-1:]) // Valid JSON is still incomplete until the newline.
 	n.mu.Lock()
-	w := n.watches[agyTestRow]
+	w := n.watchBook.ActiveValue(agyTestRow)
 	n.mu.Unlock()
 	n.pollAgyPane(w) // one read after the append, as the pump's next tick would do
 	if got, _ := agyTestItems(t, n, agyTestRow, nil); len(got) != 1 || len(hub.spans()) != 0 {
@@ -622,7 +623,7 @@ func TestAgyPaneWatchAppendPartialAndRewrites(t *testing.T) {
 	agyTestCall(t, n, "session.unwatch", agyTestRow, nil)
 	agyTestAppend(t, file, `{"step_index":3,"type":"PLANNER_RESPONSE","content":"After unwatch"}`+"\n")
 	n.mu.Lock()
-	_, watched := n.watches[agyTestRow]
+	_, watched := n.watchBook.Active(agyTestRow)
 	n.mu.Unlock()
 	n.pollAgyPane(w) // a read the pump had already started for the ended watch pushes nothing
 	if got := hub.spans(); watched || len(got) != 5 {
@@ -814,9 +815,8 @@ func TestAgyPaneResumeBackfillTracksConversation(t *testing.T) {
 	const effort = "high"
 	n.noteWorkAgent(context.Background(), n.hosts.Get(host.Herdr).(*herdrHost), agyTestPane, agyTestRow, home, agyAgent, agyAgent, model, effort, "")
 	assertAgyResumeReport(t, f, 0, model, effort, agyTestID)
-	n.mu.Lock()
-	kept := n.launches[agyTestPane].AgyConversation
-	n.mu.Unlock()
+	launch, _ := n.launches.Of(agyTestPane)
+	kept := launch.AgyConversation
 	if kept != agyTestID { // what was reported is what the launch keeps (review on #10364)
 		t.Fatalf("launch keeps conversation %q, reported %q", kept, agyTestID)
 	}
@@ -861,7 +861,7 @@ func TestAgyPaneKeepsCursorTerminalBehavior(t *testing.T) {
 	}
 	agyTestCall(t, n, "session.watch", cursorPaneRow, nil)
 	n.mu.Lock()
-	w := n.watches[cursorPaneRow]
+	w := n.watchBook.ActiveValue(cursorPaneRow)
 	n.mu.Unlock()
 	if w != nil {
 		t.Fatal("Cursor unexpectedly started a transcript watch")
@@ -901,8 +901,8 @@ func TestAgySubagentDetection(t *testing.T) {
 	if !info.hasInvoke || !info.children[subConv] || !info.children[refTrunc] || info.children[otherID] {
 		t.Fatalf("agyParentSubagents = %+v", info)
 	}
-	if meta, ok := n.agyTranscriptMetaIn(root, parentID, time.Date(2026, 12, 15, 10, 5, 0, 0, time.UTC), agyTranscriptPath); !ok || len(meta.subagents) == 0 || !strings.HasPrefix(meta.subagents[0].ToolUseID, "call_2@") {
-		t.Fatalf("meta subagents missing tool_use_id: ok=%v subs=%+v", ok, meta.subagents)
+	if meta, ok := n.agyTranscriptMetaIn(root, parentID, time.Date(2026, 12, 15, 10, 5, 0, 0, time.UTC), agyTranscriptPath); !ok || len(meta.subagents.Subagents()) == 0 || !strings.HasPrefix(meta.subagents.Subagents()[0].ToolUseID, "call_2@") {
+		t.Fatalf("meta subagents missing tool_use_id: ok=%v subs=%+v", ok, meta.subagents.Subagents())
 	}
 	compSubID := agyAgent + "-" + parentID + "@" + subConv
 	res, err, handled := n.agySubagentCall(context.Background(), "session.items", compSubID, json.RawMessage(`{}`))
@@ -963,7 +963,7 @@ func TestAgyPaneWatchIgnoresSubagentConversation(t *testing.T) {
 	agyTestCall(t, n, "session.watch", agyTestRow, map[string]any{"since_seq": initialPage["to_seq"]})
 	t.Cleanup(func() { n.unwatch(agyTestRow) })
 	n.mu.Lock()
-	w := n.watches[agyTestRow]
+	w := n.watchBook.ActiveValue(agyTestRow)
 	n.mu.Unlock()
 
 	// 1. Subagent PreInvocation overwrites herdr's reported conversation with subSysID.
@@ -993,9 +993,8 @@ func TestAgyPaneWatchIgnoresSubagentConversation(t *testing.T) {
 			t.Fatalf("session list row switched to subagent usage: %+v", row)
 		}
 	}
-	n.mu.Lock()
-	keptResume := n.launches[agyTestPane].AgyConversation
-	n.mu.Unlock()
+	launch, _ := n.launches.Of(agyTestPane)
+	keptResume := launch.AgyConversation
 	if keptResume != parentID {
 		t.Fatalf("launch AgyConversation = %q, want %q", keptResume, parentID)
 	}
@@ -1034,8 +1033,8 @@ func TestAgyPaneWatchIgnoresSubagentConversation(t *testing.T) {
 	if spans := hub.spans(); len(spans) != 1 {
 		t.Fatalf("returning to parent triggered unexpected reset: %+v", spans)
 	}
-	if w.agy.conversation != parentID || w.agy.history != baseHistory {
-		t.Fatalf("watch drifted from parent: conv=%q history=%q", w.agy.conversation, w.agy.history)
+	if w.Local().agy.conversation != parentID || w.Local().agy.history != baseHistory {
+		t.Fatalf("watch drifted from parent: conv=%q history=%q", w.Local().agy.conversation, w.Local().agy.history)
 	}
 }
 
@@ -1071,7 +1070,7 @@ func TestAgyPaneLegitimateConversationSwitches(t *testing.T) {
 	agyTestCall(t, n, "session.watch", agyTestRow, map[string]any{"since_seq": page["to_seq"]})
 	t.Cleanup(func() { n.unwatch(agyTestRow) })
 	n.mu.Lock()
-	w := n.watches[agyTestRow]
+	w := n.watchBook.ActiveValue(agyTestRow)
 	n.mu.Unlock()
 
 	// Subagent report while bound is ignored.
@@ -1241,7 +1240,7 @@ func TestAgyPaneResetSendsLightweightHistorySignalWithoutFullReplay(t *testing.T
 
 	// Polling again on the unchanged file must not emit any extra batches.
 	n.mu.Lock()
-	w := n.watches[agyTestRow]
+	w := n.watchBook.ActiveValue(agyTestRow)
 	n.mu.Unlock()
 	n.pollAgyPane(w)
 
@@ -1310,13 +1309,8 @@ func TestAgyPaneSessionItemsNotBlockedBySlowWatchPush(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	w := &watch{
-		cancel: cancel,
-		ctx:    ctx,
-		parent: ctx,
-		id:     agyTestRow,
-		agy:    &agyWatch{pane: agyTestPane, since: page["to_seq"].(int), history: page["history"].(string)},
-	}
+	w := stream.NewWatch[watchCLI](ctx, ctx, cancel, agyTestRow)
+	w.Local().agy = &agyWatch{pane: agyTestPane, since: page["to_seq"].(int), history: page["history"].(string)}
 
 	agyTestAppend(t, file, `{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-29T00:00:02Z","content":"Slow push"}`+"\n")
 	pollDone := make(chan struct{})
@@ -1346,8 +1340,8 @@ func TestAgyPaneSessionItemsNotBlockedBySlowWatchPush(t *testing.T) {
 			return
 		}
 		base := n.agyEchoBase(agyTestRow, agyTestPane)
-		if base.seq < 3 {
-			readDone <- fmt.Errorf("agyEchoBase seq = %d, want >= 3", base.seq)
+		if base.Seq() < 3 {
+			readDone <- fmt.Errorf("agyEchoBase seq = %d, want >= 3", base.Seq())
 			return
 		}
 		readDone <- nil
@@ -1430,7 +1424,7 @@ func TestAgyPaneWatchRebuildInitialPushesInPlaceUpdate(t *testing.T) {
 
 	// Subsequent unchanged poll must not re-push the same step.
 	n.mu.Lock()
-	w := n.watches[agyTestRow]
+	w := n.watchBook.ActiveValue(agyTestRow)
 	n.mu.Unlock()
 	n.pollAgyPane(w)
 	if got := hub.spans(); len(got) != 1 {
@@ -1501,7 +1495,7 @@ func TestAgyPaneColdInitialWatchWithSincePushesBoundedLastTurn(t *testing.T) {
 
 	// Polling again with no changes must emit nothing further.
 	n.mu.Lock()
-	w := n.watches[agyTestRow]
+	w := n.watchBook.ActiveValue(agyTestRow)
 	n.mu.Unlock()
 	n.pollAgyPane(w)
 	if len(hub.spans()) != 1 {
@@ -1649,7 +1643,7 @@ func TestAgySubagentHookAndHerdrDisagreementKeepsPaneBound(t *testing.T) {
 	agyTestCall(t, n, "session.watch", agyTestRow, map[string]any{"since_seq": page["to_seq"]})
 	t.Cleanup(func() { n.unwatch(agyTestRow) })
 	n.mu.Lock()
-	w := n.watches[agyTestRow]
+	w := n.watchBook.ActiveValue(agyTestRow)
 	n.mu.Unlock()
 
 	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, subA))

@@ -100,7 +100,7 @@ func (e *setupEnv) finish(ctx context.Context, cfg *setupConfig) error {
 	if e.o.json {
 		done := map[string]any{"done": true, "pair_url": p.PairURL, "admin_url": adminURL, "admin_local_only": localOnly,
 			"setup_code": code, "expires_at": expires.UTC().Format(time.RFC3339)}
-		b, _ := marshalNoEscape(done)
+		b, _ := managerconf.MarshalNoEscape(done)
 		_, _ = e.out.Write(append(b, '\n'))
 		return nil
 	}

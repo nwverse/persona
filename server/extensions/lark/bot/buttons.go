@@ -34,8 +34,16 @@ type cardActionEvent struct {
 // renderCard builds Card JSON 2.0 with the host's actions in the same order. The card only carries the
 // token and action id; the plugin decides nothing about the approval.
 func renderCard(text string, ask *wire.ChannelAsk) (string, error) {
-	elements := []any{
-		map[string]any{"tag": "markdown", "content": text},
+	return cardWithImages(text, ask, nil)
+}
+
+func cardWithImages(text string, ask *wire.ChannelAsk, images []string) (string, error) {
+	var elements []any
+	if text != "" {
+		elements = append(elements, map[string]any{"tag": "markdown", "content": text})
+	}
+	for _, key := range images {
+		elements = append(elements, map[string]any{"tag": "img", "img_key": key, "alt": map[string]string{"tag": "plain_text", "content": "Image"}})
 	}
 	if ask != nil && len(ask.Actions) > 0 {
 		columns := make([]any, 0, len(ask.Actions))
@@ -87,15 +95,17 @@ func (s *Service) handleCardAction(ctx context.Context, payload []byte) ([]byte,
 		return nil, nil
 	}
 	operator := ev.Event.Operator.OpenID
-	ownerID := s.cfg.identity.OwnerOpenID()
+	who, err := s.cfg.identity(ctx, ev.Event.Context.OpenMessageID)
+	if err != nil {
+		return nil, err
+	}
+	ownerID := who.Owner
 	chatID := ev.Event.Context.OpenChatID
 	if operator == "" || ownerID == "" || operator != ownerID || chatID == "" {
 		// The clicker is not the paired owner, or the card chat is missing: do not report a press.
 		return toast("warning", s.message("owner_only")), nil
 	}
-	if !s.chatAllowsPress(chatID) {
-		// Not the owner's private chat and not an enabled group. Missing host projection denies
-		// rather than guessing whether a group is allowed.
+	if chatID != who.Chat {
 		return toast("warning", s.message("chat_not_allowed")), nil
 	}
 
@@ -147,20 +157,6 @@ func (s *Service) handleCardAction(ctx context.Context, payload []byte) ([]byte,
 	default:
 		return toast("info", text), nil
 	}
-}
-
-// chatAllowsPress verifies the card's chat against the host projection. The owner DM is identified by
-// the host-provided chat id; every other chat is a group and must be enabled by the host policy. The card
-// callback has no documented chat-type field, so without the owner chat id or an enabled-group projection
-// the plugin denies and never guesses.
-func (s *Service) chatAllowsPress(chatID string) bool {
-	if s.cfg.identity == nil {
-		return false
-	}
-	if ownerChat := s.cfg.identity.OwnerChatID(); ownerChat != "" && chatID == ownerChat {
-		return true
-	}
-	return s.cfg.identity.GroupAllowed(chatID)
 }
 
 // press bounds the host call like receive, so a stuck host cannot hold the event loop or block later messages.

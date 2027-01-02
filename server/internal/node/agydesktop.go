@@ -6,6 +6,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -17,10 +19,7 @@ const (
 
 func isAgyDesktopRow(s proto.Session) bool { return runtimeextras.IsAgyDesktopRow(s) }
 func agyDesktopConversation(sessionID string) (string, bool) {
-	return runtimeextras.AgyDesktopConversation(sessionID, uuidRe.MatchString)
-}
-func isAgyDesktopSessionID(sessionID string) bool {
-	return runtimeextras.IsAgyDesktopSessionID(sessionID, uuidRe.MatchString)
+	return runtimeextras.AgyDesktopConversation(sessionID, sessionassistant.UUIDPattern.MatchString)
 }
 
 // enrichAgyDesktopSession backfills missing cwd, space metadata, stand-in titles, and context windows for
@@ -60,7 +59,7 @@ func (n *Node) enrichAgyDesktopSession(s *proto.Session, runtimeRows []proto.Ses
 	if hasMeta {
 		first, sysPrompt = meta.First(), meta.SystemPrompt()
 	}
-	runtimeextras.ApplyAgyDesktopSpaceAndTitle(s, needTitle, first, sysPrompt, hasMeta, promptTitle)
+	runtimeextras.ApplyAgyDesktopSpaceAndTitle(s, needTitle, first, sysPrompt, hasMeta, metadata.PromptTitle)
 
 	n.resolveAgyDesktopContext(s, meta, hasMeta)
 }

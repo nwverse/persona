@@ -71,9 +71,14 @@ care; the panel and modules do not.
 
 A change that touches only tests inside a core path (`*_test.go`, `*.test.ts(x)`, test source sets, `testdata`, and under
 `native/app-core` only: Cargo integration-test directories `tests/**/*.rs` and `crates/<crate>/tests/**/*.rs`, or
-`src/**/tests.rs` declared `#[cfg(test)] mod tests;`) is not a core change: add tests freely. `Cargo.toml`, `Cargo.lock`,
-`build.rs`, production `.rs` files, `tests/` directories under `src/`, `scripts/`, `examples/` or `benches/`, the C ABI
-smoke test and the packaging test scripts stay core. `python3 scripts/test/core_paths.py --tiers` counts the files.
+`src/**/tests.rs` declared `#[cfg(test)] mod tests;`) is not a core change: add tests freely, except on `guard` paths (below).
+`Cargo.toml`, `Cargo.lock`, `build.rs`, production `.rs` files, `tests/` directories under `src/`, `scripts/`, `examples/` or
+`benches/`, the C ABI smoke test and the packaging test scripts stay core. `python3 scripts/test/core_paths.py --tiers` counts
+the files.
+
+**Exception: tests on `guard` paths.** A `guard` line in [`schema/core-paths.txt`](schema/core-paths.txt) names a check that
+protects Core, or a file or directory such a check relies on. Tests and `testdata` there count as Core changes too. For
+example, follow the steps below even when you change only a `*_test.go` file under `server/internal/archguard`.
 
 **What to do when your PR touches it:**
 
@@ -84,10 +89,16 @@ smoke test and the packaging test scripts stay core. `python3 scripts/test/core_
    a branch setting the repository administrator controls. Core changes get strict review (wire/protocol compatibility,
    no module references, no UI dependency, typed core values, careful data-model changes).
 
-**Checks.** PR Fast Guards checks the label and explanation against the merge parent’s Core paths. Editing the
-description or adding a label reruns the check. The local `scripts/hooks/core-change-check.py <PR number>` stays advisory
-for visibility (#17195), while `ma-review` and `ma-merge` enforce the Extension-First ladder and Q1–Q3 admission rules
-semantically before merging. `scripts/test/test_core_paths.py`,
+**Checks.** PR Fast Guards checks the label and explanation against the merge parent’s Core paths, `guard` tests included.
+It reports what is missing in a notice and does not fail for it. Editing the description or adding a label reruns the check.
+The local `scripts/hooks/core-change-check.py <PR number>` stays advisory for visibility (#17195), while `ma-review` and
+`ma-merge` enforce the Extension-First ladder and Q1–Q3 admission rules semantically before merging non-test Core changes.
+
+The `ma-review` and `ma-merge` instructions currently exempt pure-test changes without singling out `guard` paths. Do not rely
+on them to ask for anything on a PR that changes only `guard` tests: add the label and falsifiable Q1–Q3 answers
+yourself, and ask the Core owners to review it. Whether GitHub requires that review before a merge is the separate branch setting in step 4.
+
+`scripts/test/test_core_paths.py`,
 `scripts/test/test_codeowners.py` (regenerate the block with `python3 scripts/hooks/codeowners.py --write` after editing the
 list) and `scripts/test/test_core_references_no_module.py` (core and panel never import a module) run in `scripts/ci/scripts.sh`.
 Run any of them locally with `python3 scripts/test/<name>.py`.
@@ -97,11 +108,15 @@ Run any of them locally with `python3 scripts/test/<name>.py`.
 Run the privacy scan for every change and the checks for each area you touched.
 [Build and verify](docs/operations/development-workflow.md#build-and-verify) lists the portable CI scripts and the full set of local docs checks.
 
-`git config core.hooksPath scripts/hooks` runs the privacy scan on every commit and push. UI changes need screenshots in
-light and dark, which you actually looked at ([`docs/operations/testing.md`](docs/operations/testing.md)), shown in the PR and
-never committed ([`docs/operations/collaboration.md`](docs/operations/collaboration.md), "Screenshots in PRs"), plus the
-"UI change self-check" from [`docs/design/DESIGN_SYSTEM.md`](docs/design/DESIGN_SYSTEM.md). Say in the PR which checks you
-couldn't run (a missing toolchain, no device) rather than leaving them out.
+`git config core.hooksPath scripts/hooks` runs the privacy scan on every commit and push. List skipped checks in the PR.
+
+For UI changes, complete the [UI change self-check](docs/design/DESIGN_SYSTEM.md#ui-change-self-check) and
+[verify each affected client, OS and form factor](docs/review/ux-invariants.md#ui-acceptance-by-platform-p1).
+Headless Linux cannot replace [real OS or device checks](docs/operations/testing.md). Inspect and
+[attach scrubbed light and dark screenshots](docs/operations/collaboration.md#screenshots-in-prs) for each target
+in the PR body or comments, never in git. Include before and after for existing UI and both CJK and Latin for
+typography, spacing or copy changes. **Block merge (P1) if verification or screenshots are missing.** If you lack a
+device, ask a contributor or maintainer to verify that target and attach the missing screenshots on the PR.
 
 ## Rules that catch most first PRs
 

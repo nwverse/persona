@@ -1,4 +1,5 @@
 import PersonaModuleAPI
+import PersonaWire
 import SwiftUI
 
 /// Every hit region of a worktree shares these commands and the exact host-owned creation target.

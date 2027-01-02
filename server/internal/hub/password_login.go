@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"net/http"
 	"sync"
 	"time"
@@ -45,7 +46,7 @@ func (s *passwordLoginState) put(f passwordFlow) (string, bool) {
 	if s.flows == nil {
 		s.flows = make(map[string]passwordFlow)
 	}
-	id := randomToken()
+	id := httpauth.RandomToken()
 	f.until = time.Now().Add(passwordFlowLifetime)
 	s.flows[id] = f
 	return id, true
@@ -118,26 +119,30 @@ func (h *Hub) passwordDeps() httpauth.PasswordDeps {
 			s, _ := h.store.(httpauth.PasswordStore)
 			return s
 		},
-		Limited:             h.passwordLimited,
-		PutFlow:             h.putPasswordFlow,
-		TakeFlow:            h.takePasswordFlow,
-		HubID:               h.hubID,
-		HubName:             h.hubName,
-		RandomHex:           randomHex,
-		RandomToken:         randomToken,
-		HashToken:           hashToken,
-		ReplaceToken:        h.replaceDeviceToken,
-		NotifyPairing:       h.notifyPairing,
-		Revoked:             h.revoked,
-		CurrentAdminSession: h.currentAdminSession,
-		MemberRefuses:       h.memberRefuses,
+		Limited:     h.passwordLimited,
+		PutFlow:     h.putPasswordFlow,
+		TakeFlow:    h.takePasswordFlow,
+		HubID:       h.hubID,
+		HubName:     h.hubName,
+		RandomHex:   randomHex,
+		RandomToken: httpauth.RandomToken,
+		HashToken:   hashToken,
+		ReplaceToken: func(ctx context.Context, newID, kind, old string) string {
+			return h.devtok.devices.ReplaceDeviceToken(ctx, h.revocationDeps(), newID, kind, old)
+		},
+		NotifyPairing: h.notifyPairing,
+		Revoked: func(id string) {
+			h.devtok.devices.RevokeCredential(id, h.revocationDeps())
+		},
+		CurrentAdminSession: h.adminCore().CurrentSession,
+		MemberRefuses:       h.adminCore().MemberRefuses,
 		Forwarded: func(r *http.Request) bool {
 			_, forwarded := forwardedOf(r)
 			return forwarded
 		},
 		PlainLinkAllowed: h.plainLinkAllowed,
-		AdminWriteCheck:  adminWriteCheck,
-		DRQuarantined:    h.drQuarantined,
+		AdminWriteCheck:  httpauth.AdminWriteCheck,
+		DRQuarantined:    h.admin.dr.Quarantined,
 		DRErrorCode:      func() string { return h.admin.dr.ErrorCode() },
 		QuiesceBegin:     func() bool { return h.quiesce.begin() },
 		QuiesceEnd:       func() { h.quiesce.end() },

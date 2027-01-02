@@ -123,7 +123,7 @@ func TestLaunchWithoutANodeIsNotATimeout(t *testing.T) {
 }
 
 // `launch --ticket <t> <launcher>`, `launch --ticket <t> -- <claude or a script> …` and `launch --ticket <t> --shell --
-// <function or alias> …` (node/secretenv.go); without the flag, as before.
+// <function or alias> …` (node/secgate/secrets); without the flag, as before.
 func TestLaunchTicket(t *testing.T) {
 	for _, c := range []struct {
 		args         []string

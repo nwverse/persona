@@ -29,7 +29,6 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/federation/voice/voicetest"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/link"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type voiceMeshHub struct {
@@ -50,13 +49,10 @@ func startVoiceMeshHub(t *testing.T, id, name string, machines []MachineConfig, 
 		cfg:     cfg,
 		version: "test",
 		logger:  log.New(io.Discard, "", 0),
-		byID:    map[string]*Machine{},
 		clients: map[*client]struct{}{},
-		calls:   map[string]chan proto.ToolResult{},
-		push:    newPusher(cfg.dir, nil, func(string, ...any) {}),
 	}
+	testPush(h)
 	h.live = newLiveActivities(h)
-	h.push.hubID = h.hubID
 	h.store = st
 	h.public.id = id
 	h.bus.idents = &memIdents{}

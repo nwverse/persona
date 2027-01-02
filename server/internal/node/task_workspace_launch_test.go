@@ -13,7 +13,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -118,12 +124,9 @@ func TestOrcaBackendWorkspaceLaunchCwd(t *testing.T) {
 				if got := n.sessionFor(retryID, *a); got.Cwd != container {
 					t.Fatalf("ordinary Orca session reports %q, want %q", got.Cwd, container)
 				}
-				st, _ := n.state.get(startID)
-				st.OrcaBackendWorkspace = false // the hub carries no copy of the marker
-				restored := map[string]sessionState{startID: st, retryID: st}
-				n.restoreBackendOrcaStarts(restored)
-				if !restored[startID].OrcaBackendWorkspace || restored[retryID].OrcaBackendWorkspace {
-					t.Fatalf("restored Orca directory scope: %v", restored)
+				bound := recordtest.Of(n.state, startID).Pane // the hub carries no copy of the marker
+				if !n.localWorkspace().BackendOrcaStart(startID, bound) || n.localWorkspace().BackendOrcaStart(retryID, bound) {
+					t.Fatalf("restored Orca directory scope of %q", bound)
 				}
 				assertSession(start(retryID), startID)
 				if o.Count("terminal.create") != 1 || o.Count("terminal.close") != 0 {
@@ -284,7 +287,7 @@ func TestBackendWorkspaceLaunchAndRepositoryRouting(t *testing.T) {
 			if _, err := request(t, n, "git.backend.status", map[string]any{"backend_workspace_id": req.WorkspaceID, "repo_id": "absent", "cwd": root}); err == nil {
 				t.Fatal("fell back to first repository")
 			}
-			n.state.stopped(startID, proto.StopTaskCompleted)
+			n.state.Stopped(startID, proto.StopTaskCompleted)
 			if r := workspaceCall(t, n, "release", req); r.Error != nil || r.Launch != nil {
 				t.Fatal("confirmed stop did not release", r.Error, r.Launch)
 			}
@@ -413,7 +416,7 @@ func TestBackendWorkspaceSameUseRetryRecoversConfirmedStop(t *testing.T) {
 
 	// Once the prior launch is positively confirmed stopped, retrying the same use clears the stale Launch
 	// receipt and launches a fresh session instead of looping on task_workspace_operation_unknown.
-	n.state.stopped(startID, proto.StopTaskCompleted)
+	n.state.Stopped(startID, proto.StopTaskCompleted)
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	f.reply("workspace.create", map[string]any{"workspace": map[string]any{"workspace_id": "w-task-2", "label": "Example 2"}, "tab": map[string]any{"tab_id": "w-task-2:t1"}, "root_pane": map[string]any{"pane_id": "w-task-2:p1"}})
 	startHerdr(f, "w-task-2:p1", proto.StatusIdle)
@@ -427,7 +430,7 @@ func TestBackendWorkspaceSameUseRetryRecoversConfirmedStop(t *testing.T) {
 	}
 
 	// Simulate an unconfirmed Launch receipt with only ExpectedSessionID (e.g. failure after BeforeDispatch).
-	n.state.stopped(retryID, proto.StopTaskCompleted)
+	n.state.Stopped(retryID, proto.StopTaskCompleted)
 	if r := workspaceCall(t, n, "release", req); r.Error != nil || r.Launch != nil {
 		t.Fatalf("release after stop: %+v", r)
 	}
@@ -449,7 +452,7 @@ func TestBackendWorkspaceSameUseRetryRecoversConfirmedStop(t *testing.T) {
 	}
 
 	// Once ExpectedSessionID is positively confirmed stopped, release succeeds cleanly.
-	n.state.put(expectedOnly, sessionState{StopCause: proto.StopTaskCompleted})
+	recordtest.Put(n.state, expectedOnly, recordtest.Row{StopCause: proto.StopTaskCompleted})
 	if r := workspaceCall(t, n, "release", req); r.Error != nil || r.Launch != nil {
 		t.Fatalf("confirmed stopped ExpectedSessionID did not release: %+v", r)
 	}
@@ -476,7 +479,7 @@ func TestBackendWorkspaceCodexStartupFailureRecoveryAndFailClosed(t *testing.T) 
 		})
 		f.after(func(c herdrCall) {
 			if c.Method == "pane.send_input" && str(c.Params["pane_id"]) == "w-codex:p1" {
-				f.setScreen("w-codex:p1", codexStartError+" codex not found in PATH\n$ ")
+				f.setScreen("w-codex:p1", codexstart.StartErrorPrefix+" codex not found in PATH\n$ ")
 			}
 		})
 
@@ -560,7 +563,7 @@ func TestBackendWorkspaceCodexStartupFailureRecoveryAndFailClosed(t *testing.T) 
 		f.reply("tab.close", herdrFail{Code: "unavailable", Message: "terminal unavailable"})
 		f.after(func(c herdrCall) {
 			if c.Method == "pane.send_input" && str(c.Params["pane_id"]) == "w-codex-fc:p1" {
-				f.setScreen("w-codex-fc:p1", codexStartError+" codex not found in PATH\n$ ")
+				f.setScreen("w-codex-fc:p1", codexstart.StartErrorPrefix+" codex not found in PATH\n$ ")
 			}
 		})
 
@@ -675,19 +678,19 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 
 	t.Run("rework after a short Codex stage", func(t *testing.T) {
 		n, f, _, req := setupWorkspace(t, "ws_rework", "op_rework", "launch_writer")
-		n.codices = newCodexRegistry()
-		n.codices.scan = func() []codexProcess { return nil }
+		resetCodexPool(n)
+		setProcesses(n, func() []codexdiscovery.Process { return nil })
 		complete := true
-		n.codices.checked = func() ([]codexProcess, bool) { return nil, complete }
-		fixtureCodexIndex(n.codices)
-		n.configureCodex(proto.CodexConfig{})
-		n.codexHanded()
+		setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, complete })
+		fixtureCodexIndex(n)
+		n.codexPool.Configure(proto.CodexConfig{})
+		n.codexPool.Handed()
 		f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 		now := time.Now()
 		writeRollout(t, n.home, startThread, req.Plan.RootPath, now, now)
-		n.state.put(startThread, sessionState{Cwd: req.Plan.RootPath, Launcher: "codex", StartedAt: now.Add(-time.Second)})
+		recordtest.Put(n.state, startThread, recordtest.Row{Cwd: req.Plan.RootPath, Launcher: "codex", StartedAt: now.Add(-time.Second)})
 		writeLaunch(t, n, req, &taskworkspace.Launch{UseID: req.UseID, SessionID: startThread, TaskDispatch: true})
-		if s := byID(listSessions(t, n))[startThread]; s.SourceKind != "codex_history" || s.ReadOnlyReason != stoppedReason {
+		if s := byID(listSessions(t, n))[startThread]; s.SourceKind != "codex_history" || s.ReadOnlyReason != startflow.StoppedReason {
 			t.Fatalf("expected stopped Codex history, got %+v", s)
 		}
 		blocked := func() {
@@ -696,19 +699,19 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 				t.Fatal("released without proof of a stopped writer", r)
 			}
 		}
-		n.takeovers.lockHeld = func(codexSource) bool { return true }
+		n.writerSystem = lockFixture{n.handoff().OS, func(codexdaemon.Source) bool { return true }}
 		blocked()
-		n.takeovers.lockHeld = nil
-		n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return []codexWriter{{}}, nil }
+		n.writerSystem = nil
+		n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return []codexhandoff.Writer{{}}, nil }}
 		blocked()
-		n.takeovers.writers = nil
+		n.writerSystem = nil
 		complete = false
 		blocked()
 		complete = true
-		codexResumes.Store(startThread, now)
-		t.Cleanup(func() { codexResumes.Delete(startThread) })
+		codexhandoff.MarkUnconfirmed(startThread, now)
+		t.Cleanup(func() { codexhandoff.ClearUnconfirmed(startThread) })
 		blocked()
-		codexResumes.Delete(startThread)
+		codexhandoff.ClearUnconfirmed(startThread)
 		if r := workspaceCall(t, n, "release", req); r.Error != nil || r.Launch != nil {
 			t.Fatal("stopped Codex stage blocked rework", r.Error)
 		}
@@ -761,7 +764,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 		if err := rt.peer.Notify("runtime.sessions", map[string]any{"sessions": []any{}}); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "runtime listed sessions", func() bool { return n.runtimes.hasListedRuntimePrefix(sid) })
+		waitFor(t, "runtime listed sessions", func() bool { return n.runtimes.HasListedRuntimePrefix(sid) })
 
 		// Aged-out session still answered by runtime must stay fail-closed.
 		probeResult = nil
@@ -804,11 +807,11 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 					t.Fatal(err)
 				}
 				waitFor(t, "runtime session list", func() bool {
-					h, _, known := n.runtimes.belongs(sid)
+					h, _, known := n.runtimes.Belongs(sid)
 					if !known || h == nil {
 						return false
 					}
-					row, listed := h.row(sid)
+					row, listed := h.Row(sid)
 					return !listed && len(rows) == 0 || listed && len(rows) == 1 && row.Status == rows[0].Status
 				})
 			}
@@ -853,21 +856,21 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 
 		// Host snapshot clean, but records still loading from hub: must fail closed.
 		f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
-		n.state.beginLoad()
+		n.state.BeginLoad()
 		if r := workspaceCall(t, n, "release", req); r.Error == nil || r.Error.Code != "worktree_in_use" {
-			n.state.endLoad()
+			n.state.EndLoad()
 			t.Fatalf("loading state released checkout: %+v", r)
 		}
-		n.state.endLoad()
+		n.state.EndLoad()
 
 		// Recent StartedAt (still within startWait): must fail closed.
-		n.state.put(vanishedID, sessionState{Launcher: "claude", Cwd: req.Plan.RootPath, StartedAt: time.Now().UTC()})
+		recordtest.Put(n.state, vanishedID, recordtest.Row{Launcher: "claude", Cwd: req.Plan.RootPath, StartedAt: time.Now().UTC()})
 		if r := workspaceCall(t, n, "release", req); r.Error == nil || r.Error.Code != "worktree_in_use" {
 			t.Fatalf("fresh starting session released checkout: %+v", r)
 		}
 
 		// Expired state record with no transcript and no live agent: releases cleanly.
-		n.state.put(vanishedID, sessionState{Launcher: "claude", Cwd: req.Plan.RootPath, StartedAt: time.Now().Add(-2 * time.Hour).UTC()})
+		recordtest.Put(n.state, vanishedID, recordtest.Row{Launcher: "claude", Cwd: req.Plan.RootPath, StartedAt: time.Now().Add(-2 * time.Hour).UTC()})
 		if r := workspaceCall(t, n, "release", req); r.Error != nil || r.Launch != nil || len(r.Uses) != 0 {
 			t.Fatalf("expired vanished session did not release: %+v", r)
 		}
@@ -941,7 +944,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 		f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 		const sid = "agy-c-c5265163-568d-43dc-8f57-820e6674f5fb"
 		writeLaunch(t, n, req, &taskworkspace.Launch{UseID: req.UseID, SessionID: sid, TaskDispatch: true})
-		n.state.put(sid, sessionState{Launcher: "agy-c", Cwd: req.Plan.RootPath, StartedAt: time.Now().Add(-10 * time.Minute).UTC()})
+		recordtest.Put(n.state, sid, recordtest.Row{Launcher: "agy-c", Cwd: req.Plan.RootPath, StartedAt: time.Now().Add(-10 * time.Minute).UTC()})
 
 		rt := dialRuntimeAt(t, rh.path, map[string]any{
 			"runtime": "agy-c",
@@ -969,11 +972,11 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "runtime lists done session", func() bool {
-			h, _, known := n.runtimes.belongs(sid)
+			h, _, known := n.runtimes.Belongs(sid)
 			if !known || h == nil {
 				return false
 			}
-			_, ok := h.row(sid)
+			_, ok := h.Row(sid)
 			return ok
 		})
 
@@ -989,11 +992,11 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 		if got := n.stopCause(sid); got != proto.StopUser {
 			t.Fatalf("stopCause after direct session.close = %q, want %q", got, proto.StopUser)
 		}
-		h, _, known := n.runtimes.belongs(sid)
+		h, _, known := n.runtimes.Belongs(sid)
 		if !known || h == nil {
 			t.Fatal("runtime ownership lost after session.close")
 		}
-		if _, stillListed := h.row(sid); stillListed {
+		if _, stillListed := h.Row(sid); stillListed {
 			t.Fatal("stale row remained listed immediately after session.close")
 		}
 
@@ -1008,7 +1011,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "pre-close snapshot re-inserted done row", func() bool {
-			_, ok := h.row(sid)
+			_, ok := h.Row(sid)
 			return ok
 		})
 		if r := workspaceCall(t, n, "release", req); r.Error != nil || r.Launch != nil || len(r.Uses) != 0 {
@@ -1030,8 +1033,8 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "working row cleared closed state", func() bool {
-			row, ok := h.row(sid)
-			return ok && row.Status == proto.StatusWorking && !h.isClosed(sid)
+			row, ok := h.Row(sid)
+			return ok && row.Status == proto.StatusWorking && !h.IsClosed(sid)
 		})
 		if r := workspaceCall(t, n, "release", req); r.Error == nil || r.Error.Code != "worktree_in_use" {
 			t.Fatalf("resumed working runtime session released checkout: %+v", r)
@@ -1097,7 +1100,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 		if err := rtC.peer.Notify("runtime.sessions", map[string]any{"sessions": []any{}}); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "both prefix runtimes listed", func() bool { return len(n.runtimes.listedByPrefix(sid)) == 2 })
+		waitFor(t, "both prefix runtimes listed", func() bool { return len(n.runtimes.ListedByPrefix(sid)) == 2 })
 
 		// Aged-out open session (items returned without closed:true) must stay fail-closed.
 		if r := workspaceCall(t, n, "release", req); r.Error == nil || r.Error.Code != "worktree_in_use" {
@@ -1139,7 +1142,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 		if err := rtLock.peer.Notify("runtime.sessions", map[string]any{"sessions": []any{}}); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "agy listed sessions", func() bool { return n2.runtimes.hasListedRuntimePrefix(agySID) })
+		waitFor(t, "agy listed sessions", func() bool { return n2.runtimes.HasListedRuntimePrefix(agySID) })
 		if r := workspaceCall(t, n2, "release", req2); r.Error == nil || r.Error.Code != "worktree_in_use" {
 			t.Fatalf("locally held presence lock released checkout on closed:true items: %+v", r)
 		}
@@ -1171,7 +1174,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "other todo runtime session listed", func() bool {
-			for _, s := range n.sessionList(t.Context(), false) {
+			for _, s := range n.listing().List(t.Context(), false) {
 				if s.SessionID == "agy-other-todo" {
 					return true
 				}
@@ -1211,7 +1214,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "holder runtime session listed", func() bool {
-			for _, s := range n.sessionList(t.Context(), false) {
+			for _, s := range n.listing().List(t.Context(), false) {
 				if s.SessionID == "agy-holder-1" {
 					return true
 				}

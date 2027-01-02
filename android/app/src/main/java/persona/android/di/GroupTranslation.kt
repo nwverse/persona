@@ -145,6 +145,8 @@ internal fun ChatAppBindings.inGroup(names: GroupNames): ChatAppBindings {
         skillCatalog = skillCatalog?.inGroup(names),
         swarmBoard = swarmBoard?.inGroup(names),
         artifacts = artifacts?.inGroup(names),
+        bots = bots?.inGroup(names),
+        botChats = botChats?.inGroup(names),
     )
 }
 
@@ -622,6 +624,11 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
                     machineId = names.rawMachine(request.machineId),
                 ),
             )
+        override suspend fun clearDirection(session: SessionKey, request: DirectionClearRequest) =
+            source.clearDirection(
+                names.raw(session),
+                request.copy(machineId = names.rawMachine(request.machineId)),
+            )
         override suspend fun endConversation(session: SessionKey) = source.endConversation(names.raw(session))
         override suspend fun compactConversation(session: SessionKey) = source.compactConversation(names.raw(session))
         override suspend fun deliverQuietRelays(session: SessionKey) = source.deliverQuietRelays(names.raw(session))
@@ -687,7 +694,6 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
         override suspend fun runTask(id: String) = names.key(source.runTask(id))
         override suspend fun freshTask(id: String) = source.freshTask(id).local()
         override suspend fun previewCron(expression: String) = source.previewCron(expression)
-        override suspend fun revokeTaskStartGrant(id: String, kind: String?) = source.revokeTaskStartGrant(id, kind).local()
         override suspend fun skipNextTask(id: String, at: String) = source.skipNextTask(id, at).local()
         override suspend fun clearSkipNextTask(id: String, at: String, token: String) = source.clearSkipNextTask(id, at, token).local()
         override suspend fun runs() = source.runs().map {

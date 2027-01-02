@@ -38,6 +38,10 @@ func (v searchEvidence) read(kind, id string, out any) bool {
 	if !ok || err != nil {
 		return false
 	}
+	raw, err = v.e.Store.openFileIfSealed(p, raw)
+	if err != nil {
+		return false
+	}
 	raw = searchableReplayText(p, raw)
 	return visibleSearchMetadata(rel, string(raw), v.skips) != "" && json.Unmarshal(raw, out) == nil
 }
@@ -199,6 +203,12 @@ func (v searchEvidence) text(rel string) bool {
 	raw, ok, err := readRegularFileStrict(path)
 	if err != nil {
 		return false
+	}
+	if ok {
+		raw, err = v.e.Store.openFileIfSealed(path, raw)
+		if err != nil {
+			return false
+		}
 	}
 	if ok && len(v.skips) > 0 {
 		for line := range strings.SplitSeq(string(searchableReplayText(path, raw)), "\n") {

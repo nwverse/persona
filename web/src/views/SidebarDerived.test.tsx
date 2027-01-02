@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PublicPlacements } from "../lib/ui-placements-client";
 import {
   uIPlacementID,
@@ -56,6 +56,7 @@ import { Icon } from "../ui/icons";
 import { POPOVER_POINTER_LEAVE_MS } from "./assistant/usePopoverPointerLeave";
 import { NAV_CONVERSATION_VIEW_ALL, SIDEBAR_CONVERSATIONS_REGION } from "./sidebar-placements";
 import { Sidebar } from "./shell/navigation/Sidebar";
+import { loadSidebarParts } from "../test/sidebar-parts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -64,6 +65,8 @@ function flush() {
     await vi.dynamicImportSettled();
   });
 }
+
+beforeAll(loadSidebarParts, 60_000);
 
 describe("Sidebar Labs gating (sidebar-derived-nav)", () => {
   let host: HTMLDivElement;
@@ -75,6 +78,7 @@ describe("Sidebar Labs gating (sidebar-derived-nav)", () => {
   beforeEach(() => {
     sidebar = undefined;
     localStorage.clear();
+    localStorage.setItem("sidebar.agents.always_show", "1");
     reset();
     profile = {};
     conv = {
@@ -440,6 +444,7 @@ describe("SidebarDerived pinned directions and expansion", () => {
 
   beforeEach(() => {
     localStorage.clear();
+    localStorage.setItem("sidebar.agents.always_show", "1");
     reset();
     resetDirectionNames();
     resetDirectionTree();
@@ -730,6 +735,7 @@ describe("SidebarDerived click-popover preference", () => {
 
   beforeEach(() => {
     localStorage.clear();
+    localStorage.setItem("sidebar.agents.always_show", "1");
     reset();
     resetDirectionNames();
     resetDirectionTree();
@@ -963,6 +969,7 @@ describe("SidebarDerived View all chats footer", () => {
     testEnv.narrow = false;
     testEnv.placements = undefined;
     localStorage.clear();
+    localStorage.setItem("sidebar.agents.always_show", "1");
     reset();
     resetDirectionNames();
     resetDirectionTree();

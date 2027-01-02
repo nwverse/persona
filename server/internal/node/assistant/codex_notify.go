@@ -50,7 +50,7 @@ func CodexMethodNotesActivity(method string, hasID bool) bool {
 // CodexNotificationActivityTurn returns the turn ID used to record activity
 // for a Codex notification. turn/completed carries the turn ID inside the
 // nested turn object rather than the top-level turnId field.
-func CodexNotificationActivityTurn(method string, ev W123CodexNotification) string {
+func CodexNotificationActivityTurn(method string, ev CodexNotification) string {
 	if method == "turn/completed" {
 		return ev.TurnObjectID()
 	}

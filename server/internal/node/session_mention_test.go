@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -96,9 +98,9 @@ func TestOnlyAgentsGetTheSessionMentionNote(t *testing.T) {
 	}
 	const assistant, guest = "11111111-2222-3333-4444-000000000021", "11111111-2222-3333-4444-000000000022"
 	n.mu.Lock()
-	n.processes.Register(assistant, "", &assistantProc{id: assistant, agent: "claude", exited: make(chan struct{})})
+	n.processes.Register(assistant, "", testProc(agentexec.ProcessStart{ID: assistant, Agent: "claude"}))
 	n.mu.Unlock()
-	n.state.put(guest, sessionState{Guest: []string{"meeting_lines"}})
+	recordtest.Put(n.state, guest, recordtest.Row{Guest: []string{"meeting_lines"}})
 	for _, id := range []string{assistant, guest} {
 		if got := n.withSessionMentions(ctx, id, text); got != text {
 			t.Fatalf("%s got the note:\n%s", id, got)
@@ -140,8 +142,8 @@ func TestSendNotesASessionQuoteBeforeItsEcho(t *testing.T) {
 		!strings.HasSuffix(got, "</persona-context>\n\nWhat did it change?") {
 		t.Fatalf("typed:\n%s", got)
 	}
-	if check := n.checkEcho(context.Background(), sidA, "msg-quote"); check.state != proto.EchoSeen {
-		t.Fatalf("the noted line was not tied to its client_msg_id: %v", check.state)
+	if check := n.messages().Check(context.Background(), sidA, "msg-quote"); check.State() != proto.EchoSeen {
+		t.Fatalf("the noted line was not tied to its client_msg_id: %v", check.State())
 	}
 }
 

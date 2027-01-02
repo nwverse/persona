@@ -66,7 +66,7 @@ func (s *Component) persistedItems(ctx context.Context, st ports.LogicalConversa
 		}}
 	} else if logical.Deleted {
 		return nil, "", db.ErrConversationDeleted
-	} else if logical.SessionID != c.SessionID || logical.MachineID != c.MachineID && !s.w.PhysicalSameMachine(logical.MachineID, c.MachineID) {
+	} else if logical.SessionID != c.SessionID || logical.MachineID != c.MachineID && !s.devices.PhysicalSameMachine(logical.MachineID, c.MachineID) {
 		// LogicalConversation also resolves private segments. Only the public root was authorized.
 		return nil, "", s.host.Refusal(ctx, "private_segment")
 	}
@@ -152,7 +152,7 @@ func (s *Component) persistedItems(ctx context.Context, st ports.LogicalConversa
 		if err := s.CheckRead(ctx, st, logical); err != nil {
 			return nil, "", err
 		}
-	} else if latest, err := s.host.LogicalConversation(ctx, st, c.MachineID, c.SessionID); err != nil {
+	} else if latest, err := s.physicalLogicalConversation(ctx, st, c.MachineID, c.SessionID); err != nil {
 		return nil, "", err
 	} else if latest != nil {
 		return nil, "", db.ErrConversationHistoryChanged

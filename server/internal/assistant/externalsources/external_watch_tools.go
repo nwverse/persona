@@ -40,37 +40,42 @@ func (c *Component) WatchTools(ctx context.Context, machine, session string) []p
 	if _, ok := c.host.Store().(WatchStore); !ok {
 		return nil
 	}
-	if c.host.IsPageRoutineConversation(ctx, machine, session) || c.host.IsGuest(ctx, machine, session) {
+	if c.isPageRoutineConversation(ctx, machine, session) || c.isGuest(ctx, machine, session) {
 		return nil
 	}
-	return c.host.ToolsNamed(ctx, WatchTool)
+	return c.toolsNamed(ctx, WatchTool)
 }
 
 type watchSourceInput struct {
-	Action          string                `json:"action"`
-	WatchID         w.ExternalWatchID     `json:"watch_id,omitempty"`
-	Title           string                `json:"title,omitempty"`
-	Ref             *w.ExternalRef        `json:"external_ref,omitempty"`
-	Kinds           []string              `json:"kinds,omitempty"`
-	Senders         []string              `json:"senders,omitempty"`
-	Keywords        []string              `json:"keywords,omitempty"`
-	Mentions        []string              `json:"mentions,omitempty"`
-	ExcludeBots     bool                  `json:"exclude_bots,omitempty"`
-	MatchBodyOnly   bool                  `json:"match_body_only,omitempty"`
-	DelaySeconds    int                   `json:"delay_seconds,omitempty"`
-	RunIf           *w.ExternalWatchRunIf `json:"run_if,omitempty"`
-	OnMatch         w.ExternalWatchAction `json:"on_match,omitempty"`
-	OneShot         bool                  `json:"one_shot,omitempty"`
-	Instruction     string                `json:"instruction,omitempty"`
-	NewConversation bool                  `json:"new_conversation,omitempty"`
-	Status          w.ExternalWatchStatus `json:"status,omitempty"`
-	UserRequested   bool                  `json:"user_requested,omitempty"`
-	AckText         string                `json:"ack_text,omitempty"`
+	Action          string                   `json:"action"`
+	WatchID         w.ExternalWatchID        `json:"watch_id,omitempty"`
+	Title           string                   `json:"title,omitempty"`
+	Ref             *w.ExternalRef           `json:"external_ref,omitempty"`
+	Kinds           []string                 `json:"kinds,omitempty"`
+	Senders         []string                 `json:"senders,omitempty"`
+	Keywords        []string                 `json:"keywords,omitempty"`
+	Mentions        []string                 `json:"mentions,omitempty"`
+	Tags            map[string][]string      `json:"tags,omitempty"`
+	ExcludeBots     bool                     `json:"exclude_bots,omitempty"`
+	MatchBodyOnly   bool                     `json:"match_body_only,omitempty"`
+	DelaySeconds    int                      `json:"delay_seconds,omitempty"`
+	DebounceSeconds int                      `json:"debounce_seconds,omitempty"`
+	CooldownSeconds int                      `json:"cooldown_seconds,omitempty"`
+	RunIf           *w.ExternalWatchRunIf    `json:"run_if,omitempty"`
+	OnMatch         w.ExternalWatchAction    `json:"on_match,omitempty"`
+	OneShot         bool                     `json:"one_shot,omitempty"`
+	Instruction     string                   `json:"instruction,omitempty"`
+	TargetMachineID w.ExternalWatchMachineID `json:"target_machine_id,omitempty"`
+	TargetSessionID w.ExternalWatchSessionID `json:"target_session_id,omitempty"`
+	NewConversation bool                     `json:"new_conversation,omitempty"`
+	Status          w.ExternalWatchStatus    `json:"status,omitempty"`
+	UserRequested   bool                     `json:"user_requested,omitempty"`
+	AckText         string                   `json:"ack_text,omitempty"`
 }
 
 // RunWatchTool runs watch_source for call.
 func (c *Component) RunWatchTool(ctx context.Context, call w.ToolCall, raw json.RawMessage) proto.ToolResult {
-	if c.host.IsPageRoutineConversation(ctx, call.MachineID, call.SessionID) || c.host.IsGuest(ctx, call.MachineID, call.SessionID) {
+	if c.isPageRoutineConversation(ctx, call.MachineID, call.SessionID) || c.isGuest(ctx, call.MachineID, call.SessionID) {
 		return proto.TextResult("watch_source is not available in this conversation.", true)
 	}
 	if err := c.host.DispatchScheduleGuard(ctx, call.MachineID, call.SessionID); err != nil {
@@ -91,9 +96,15 @@ func (c *Component) RunWatchTool(ctx context.Context, call w.ToolCall, raw json.
 	if in.RunIf != nil && slices.Contains([]string{"pause", "resume", "delete"}, in.Action) {
 		return proto.TextResult("run_if can only be set when creating a rule; to change it, delete the rule and create it again", true)
 	}
+	if (in.CooldownSeconds != 0 || in.TargetSessionID != "" || in.TargetMachineID != "") && slices.Contains([]string{"pause", "resume", "delete"}, in.Action) {
+		return proto.TextResult("target_machine_id, target_session_id, and cooldown_seconds can only be set when creating a rule; to change them, delete the rule and create it again", true)
+	}
+	if (in.Tags != nil || in.DebounceSeconds != 0) && slices.Contains([]string{"pause", "resume", "delete"}, in.Action) {
+		return proto.TextResult("tags and debounce_seconds can only be set when creating a rule; to change them, delete the rule and create it again", true)
+	}
 	switch in.Action {
 	case "list":
-		if in.WatchID != "" || in.Ref != nil || len(in.Kinds) != 0 || len(in.Senders) != 0 || len(in.Keywords) != 0 || len(in.Mentions) != 0 || in.ExcludeBots || in.MatchBodyOnly || in.DelaySeconds != 0 || in.RunIf != nil || in.OnMatch != "" || in.AckText != "" {
+		if in.WatchID != "" || in.Ref != nil || len(in.Kinds) != 0 || len(in.Senders) != 0 || len(in.Keywords) != 0 || len(in.Mentions) != 0 || in.Tags != nil || in.ExcludeBots || in.MatchBodyOnly || in.DelaySeconds != 0 || in.DebounceSeconds != 0 || in.CooldownSeconds != 0 || in.TargetMachineID != "" || in.TargetSessionID != "" || in.RunIf != nil || in.OnMatch != "" || in.AckText != "" {
 			return proto.TextResult("list accepts only an optional status filter", true)
 		}
 		var status w.ExternalWatchStatus
@@ -130,7 +141,7 @@ func (c *Component) RunWatchTool(ctx context.Context, call w.ToolCall, raw json.
 		if err != nil {
 			return proto.TextResult(err.Error(), true)
 		}
-		c.host.WatchesChanged(ctx)
+		c.watchesChanged(ctx)
 		return watchToolJSONResult(map[string]any{"watch": saved})
 	case "resume":
 		text, err := c.resumeExternalWatchTool(ctx, call, store, space, in)
@@ -152,7 +163,7 @@ func (c *Component) RunWatchTool(ctx context.Context, call w.ToolCall, raw json.
 		if err := store.DeleteExternalWatch(ctx, in.WatchID); err != nil {
 			return proto.TextResult(err.Error(), true)
 		}
-		c.host.WatchesChanged(ctx)
+		c.watchesChanged(ctx)
 		return watchToolJSONResult(map[string]any{"deleted": true, "watch_id": in.WatchID})
 	default:
 		return proto.TextResult("action must be create, list, pause, resume, or delete", true)
@@ -166,6 +177,13 @@ func (c *Component) createExternalWatchTool(ctx context.Context, call w.ToolCall
 	if strings.TrimSpace(string(in.OnMatch)) == "" {
 		return "", errors.New("create requires explicit on_match: notify or wake")
 	}
+	if in.Tags != nil && len(in.Tags) == 0 {
+		return "", errors.New("tags must contain at least one tag key and value")
+	}
+	targetMachine := in.TargetMachineID
+	if strings.TrimSpace(string(in.TargetSessionID)) != "" && strings.TrimSpace(string(targetMachine)) == "" {
+		targetMachine = w.ExternalWatchMachineID(call.MachineID)
+	}
 	spec := w.ExternalWatchInput{
 		Title:       in.Title,
 		ExternalRef: *in.Ref,
@@ -174,6 +192,7 @@ func (c *Component) createExternalWatchTool(ctx context.Context, call w.ToolCall
 			Senders:       in.Senders,
 			Keywords:      in.Keywords,
 			Mentions:      in.Mentions,
+			Tags:          in.Tags,
 			ExcludeBots:   in.ExcludeBots,
 			MatchBodyOnly: in.MatchBodyOnly,
 		},
@@ -182,11 +201,15 @@ func (c *Component) createExternalWatchTool(ctx context.Context, call w.ToolCall
 		Instruction:     in.Instruction,
 		MachineID:       w.ExternalWatchMachineID(call.MachineID),
 		SessionID:       w.ExternalWatchSessionID(call.SessionID),
+		TargetMachineID: targetMachine,
+		TargetSessionID: in.TargetSessionID,
 		NewConversation: in.NewConversation,
 		Space:           space,
 		AckText:         in.AckText,
 		RunIf:           in.RunIf,
 		DelaySeconds:    in.DelaySeconds,
+		DebounceSeconds: in.DebounceSeconds,
+		CooldownSeconds: in.CooldownSeconds,
 	}
 	normalized, err := externalbindingadapt.WatchInput(spec)
 	if err != nil {
@@ -201,6 +224,9 @@ func (c *Component) createExternalWatchTool(ctx context.Context, call w.ToolCall
 	// the wake opens the same non-owner/visitor tree.
 	normalized.CreatorDMVisitor = requestrole.Visitor(ctx)
 	normalized.CreatorVisitor = normalized.CreatorDMVisitor != "" || requestrole.NotOwner(ctx)
+	if normalized.TargetSessionID != "" && (normalized.CreatorVisitor || normalized.CreatorDMVisitor != "") {
+		return "", errors.New("explicit target_session_id is only allowed for owner conversations")
+	}
 	l := c.host.Lang(ctx)
 	if normalized.Title == "" {
 		normalized.Title = inboxview.WatchSourceLabel(l, normalized.ExternalRef)
@@ -211,12 +237,12 @@ func (c *Component) createExternalWatchTool(ctx context.Context, call w.ToolCall
 		if err != nil {
 			return "", err
 		}
-		c.host.WatchesChanged(ctx)
+		c.watchesChanged(ctx)
 		raw, err := json.Marshal(map[string]any{"watch": saved})
 		return string(raw), err
 	}
 	autoReply := normalized.AckText != ""
-	requiresOwnerCard := autoReply || normalized.RunIf != nil
+	requiresOwnerCard := autoReply || normalized.RunIf != nil || normalized.TargetSessionID != ""
 	if !requiresOwnerCard && c.watchOwnerConsentVerified(ctx, call.MachineID, call.SessionID, in.UserRequested, false, "", normalized.Title) {
 		return apply(ctx)
 	}
@@ -238,7 +264,7 @@ func (c *Component) createExternalWatchTool(ctx context.Context, call w.ToolCall
 		return "", err
 	}
 	now := time.Now().UTC()
-	outcome, err := c.host.WaitPreparedCard(ctx, proto.Interaction{
+	outcome, err := c.waitPreparedCard(ctx, proto.Interaction{
 		ID:            "ix_" + randomHex(6),
 		MachineID:     call.MachineID,
 		SessionID:     call.SessionID,
@@ -250,7 +276,7 @@ func (c *Component) createExternalWatchTool(ctx context.Context, call w.ToolCall
 		DecisionClass: watchCardClass(normalized.AckText),
 		OutwardWrite:  autoReply,
 		CreatedAt:     now,
-		ExpiresAt:     now.Add(c.host.CardWait()),
+		ExpiresAt:     now.Add(c.cardWaitDuration()),
 	}, approvalops.Operation{
 		Replacement: call.MachineID + "\x00" + call.SessionID + "\x00watch\x00new\x00" + normalized.Title,
 		Denied:      i18n.T(l, "assistant-external_watches.declined"),
@@ -288,7 +314,7 @@ func (c *Component) resumeExternalWatchTool(ctx context.Context, call w.ToolCall
 			}
 			return "", err
 		}
-		c.host.WatchesChanged(ctx)
+		c.watchesChanged(ctx)
 		raw, err := json.Marshal(map[string]any{"watch": saved})
 		return string(raw), err
 	}
@@ -298,7 +324,7 @@ func (c *Component) resumeExternalWatchTool(ctx context.Context, call w.ToolCall
 		}
 	}
 	autoReply := existing.AckText != ""
-	requiresOwnerCard := autoReply || existing.RunIf != nil
+	requiresOwnerCard := autoReply || existing.RunIf != nil || existing.TargetSessionID != ""
 	if !requiresOwnerCard && c.watchOwnerConsentVerified(ctx, call.MachineID, call.SessionID, in.UserRequested, true, string(existing.ID), existing.Title) {
 		return apply(ctx)
 	}
@@ -321,7 +347,7 @@ func (c *Component) resumeExternalWatchTool(ctx context.Context, call w.ToolCall
 		return "", err
 	}
 	now := time.Now().UTC()
-	outcome, err := c.host.WaitPreparedCard(ctx, proto.Interaction{
+	outcome, err := c.waitPreparedCard(ctx, proto.Interaction{
 		ID:            "ix_" + randomHex(6),
 		MachineID:     call.MachineID,
 		SessionID:     call.SessionID,
@@ -333,7 +359,7 @@ func (c *Component) resumeExternalWatchTool(ctx context.Context, call w.ToolCall
 		DecisionClass: watchCardClass(existing.AckText),
 		OutwardWrite:  autoReply,
 		CreatedAt:     now,
-		ExpiresAt:     now.Add(c.host.CardWait()),
+		ExpiresAt:     now.Add(c.cardWaitDuration()),
 	}, approvalops.Operation{
 		Replacement: call.MachineID + "\x00" + call.SessionID + "\x00watch\x00" + string(existing.ID),
 		Denied:      i18n.T(l, "assistant-external_watches.declined"),
@@ -354,7 +380,7 @@ func (c *Component) watchOwnerConsentVerified(ctx context.Context, machine, sess
 	if !userRequested {
 		return false
 	}
-	texts, ok := c.host.OwnerTurnTexts(ctx, machine, session)
+	texts, ok := c.ownerTurnTexts(ctx, machine, session)
 	if !ok {
 		return false
 	}

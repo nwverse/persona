@@ -146,6 +146,12 @@ func (h *intTestHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) 
 			stats = append(stats, stat{Path: p, Kind: "dir"})
 		}
 		return json.Marshal(map[string]any{"stats": stats})
+	case "workspace.resolve":
+		var req struct {
+			Path string `json:"path"`
+		}
+		_ = json.Unmarshal(call.Params, &req)
+		return json.RawMessage(fmt.Sprintf(`{"available":true,"cwd":%q}`, req.Path)), nil
 	default:
 		return json.RawMessage(`{}`), nil
 	}
@@ -352,6 +358,9 @@ func (d *intTestDevices) SessionsWhere(id string, keep func(*proto.Session) bool
 func (d *intTestDevices) Session(id, session string) (proto.Session, bool) {
 	d.hub.mu.Lock()
 	defer d.hub.mu.Unlock()
+	if _, known := d.hub.sessions[id]; known && d.hub.dispatchOn && session == "caller-1" {
+		return proto.Session{MachineID: id, SessionID: session, Agent: "codex", Status: proto.StatusWorking, Cwd: "/work/repo", PermissionMode: "default"}, true
+	}
 	for _, row := range d.hub.sessions[id] {
 		if row.SessionID == session {
 			return row, true
@@ -480,6 +489,11 @@ func (st *intMemStore) PutPlacement(_ context.Context, row db.PlacementRow) erro
 
 func newIntegrationService(t *testing.T, adm map[string]any, health ...models.LauncherHealth) (*assistant.Service, *intTestHub, *intTestDevices, *intMemStore) {
 	t.Helper()
+	return newIntegrationServiceSeeded(t, adm, nil, health...)
+}
+
+func newIntegrationServiceSeeded(t *testing.T, adm map[string]any, seed func(*intMemStore), health ...models.LauncherHealth) (*assistant.Service, *intTestHub, *intTestDevices, *intMemStore) {
+	t.Helper()
 	ctx := context.Background()
 	st := &intMemStore{
 		MemStore:       &platformtest.MemStore{},
@@ -504,6 +518,9 @@ func newIntegrationService(t *testing.T, adm map[string]any, health ...models.La
 		if err := st.PutSetting(ctx, "assistant.admission", adm); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if seed != nil {
+		seed(st)
 	}
 	hub := newIntTestHub()
 	devs := newIntTestDevices(hub)
@@ -800,7 +817,8 @@ func TestAutomaticPlacementPrefersHealthyDiskAndRecordsConcreteReason(t *testing
 
 func dispatchNodeResult(t *testing.T, svc *assistant.Service, machine, session, args string) proto.ToolResult {
 	t.Helper()
-	raw, err := json.Marshal(map[string]any{"session_id": session, "name": "dispatch_start", "args": json.RawMessage(args)})
+	proof := proto.SourcePermission{At: time.Now().UTC(), Session: session, Generation: "test-caller", Class: "prompting", Digest: proto.SourceCallDigest("dispatch_start", json.RawMessage(args))}
+	raw, err := json.Marshal(map[string]any{"session_id": session, "name": "dispatch_start", "args": json.RawMessage(args), "source_permission": proof})
 	if err != nil {
 		t.Fatal(err)
 	}

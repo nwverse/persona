@@ -17,6 +17,7 @@ import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.datastore.core.DataStore
@@ -77,6 +78,7 @@ import persona.core.contracts.api.MainConversationSender
 import persona.core.contracts.api.MessageSender
 import persona.core.contracts.api.OutboxMessage
 import persona.core.contracts.api.SessionsRepository
+import persona.core.contracts.api.UsageHistoryApi
 import persona.core.designsystem.AppFeedback
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.LocalReduceMotion
@@ -192,6 +194,7 @@ class ShellTasksPaneTest {
         }
         val management = object : AssistantManagement by unused() {
             override fun forManager(manager: String?) = this
+            override val usageHistory: UsageHistoryApi? = null
             override suspend fun warm() = Unit
         }
         val composer = object : ChatComposerService {
@@ -229,6 +232,7 @@ class ShellTasksPaneTest {
                 override suspend fun refresh(scope: String) = Unit
             }
             override fun assistantRepository() = assistant
+            override fun hubPreferences() = hubPrefs
         }
 
         val shellSession = ShellSession(hubScope.path, connection, sessionsRepo, chats, interactions, sender, assistant, inbox, preferences)
@@ -271,8 +275,12 @@ class ShellTasksPaneTest {
                     }
                 }
             }
-            rule.waitForIdle()
-            rule.onNodeWithText("Hello from agent A").assertIsDisplayed()
+            // The transcript is worked out off the main thread, which being idle does not wait for.
+            fun shows(words: String) {
+                rule.waitUntil(10_000) { rule.onAllNodesWithText(words).fetchSemanticsNodes().isNotEmpty() }
+                rule.onNodeWithText(words).assertIsDisplayed()
+            }
+            shows("Hello from agent A")
             rule.onNodeWithTag("tasks-toggle-detail").assertIsDisplayed().assertIsNotSelected().performClick()
             rule.waitForIdle()
             assertEquals(1, toggles)
@@ -284,8 +292,7 @@ class ShellTasksPaneTest {
             assertTrue("Expected markSeen for sessionA, got $markedSeen", markedSeen.any { it.first == sessionA.key })
 
             rule.runOnIdle { currentKey = sessionB.key }
-            rule.waitForIdle()
-            rule.onNodeWithText("Hello from agent B").assertIsDisplayed()
+            shows("Hello from agent B")
         }
     }
 }

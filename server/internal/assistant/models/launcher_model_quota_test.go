@@ -214,7 +214,7 @@ func TestAGYQuotaProbeRequestsTheFailedModel(t *testing.T) {
 		}
 		return proto.LauncherCheck{OK: true, Agent: "agy", Model: p.Model}, nil
 	})
-	result, ok := s.ProbeLauncherHealth(t.Context(), "l4", "agy")
+	result, ok := s.ProbeLauncherHealth(t.Context(), "l4", "agy", "gemini-4-carbon")
 	if !ok || !result.Ok {
 		t.Fatal("probe failed")
 	}
@@ -1039,6 +1039,95 @@ func TestAGYPartialQuotaDoesNotDragDownHealthySiblingPaths(t *testing.T) {
 		}
 		if len(failed) != 1 || len(failingNames) != 1 || failingNames[0] != "work" {
 			t.Fatalf("MachineHealthSummary = (failed=%d, names=%v), want only [work]", len(failed), failingNames)
+		}
+	})
+
+	t.Run("MachineHealthSummary keeps account-wide AGY quota as a whole-channel failure", func(t *testing.T) {
+		s, _ := launcherHealthHub(t)
+		s.RecordHealth(ctx, "l4", "agy", HealthResult{
+			Agent: "agy", Kind: ErrKindUsageLimit,
+			Err: "Third-party quota reached. Resets in 72h.", ResetsAt: &reset, Source: HealthSourceSession,
+		})
+		failed, failingNames, _, loaded := s.MachineHealthSummary(ctx, "l4")
+		if !loaded || len(failed) != 1 || len(failingNames) != 1 || failingNames[0] != "agy" {
+			t.Fatalf("account-wide AGY quota was hidden: failed=%+v names=%v loaded=%v", failed, failingNames, loaded)
+		}
+	})
+
+	t.Run("MachineHealthSummary does not infer model evidence from an Opus error when LimitModels is empty", func(t *testing.T) {
+		s, _ := launcherHealthHub(t)
+		h := s.RecordHealth(ctx, "l4", "agy", HealthResult{
+			Agent: "agy", Kind: ErrKindUsageLimit,
+			Err: "Third-party quota reached", ResetsAt: &reset, Source: HealthSourceSession,
+		})
+		editHealth(s, "l4", "agy", func(r *LauncherHealth) {
+			r.Error = "You've hit your Opus limit"
+			r.LimitModels = nil
+		})
+		h = healthState(s, "l4", "agy")
+		if h.LimitModels != nil || h.AgyModelScopedQuota() {
+			t.Fatalf("error-text family must not become structured model evidence: %+v", h)
+		}
+		failed, failingNames, _, loaded := s.MachineHealthSummary(ctx, "l4")
+		if !loaded || len(failed) != 1 || len(failingNames) != 1 || failingNames[0] != "agy" {
+			t.Fatalf("text-only Opus quota was hidden: failed=%+v names=%v loaded=%v", failed, failingNames, loaded)
+		}
+	})
+
+	t.Run("MachineHealthSummary requires every active endpoint to be model-scoped", func(t *testing.T) {
+		s, _ := launcherHealthHub(t)
+		ctx := t.Context()
+		now := time.Now().UTC()
+		seed := func(endpoints []assistantwire.EndpointHealth) {
+			s.RecordHealth(ctx, "l4", "agy", HealthResult{
+				Agent: "agy", Kind: ErrKindUsageLimit,
+				Err: "Third-party quota reached. Resets in 72h.", Source: HealthSourceSession,
+			})
+			editHealth(s, "l4", "agy", func(r *LauncherHealth) {
+				r.State = HealthFailing
+				r.Kind = ErrKindUsageLimit
+				r.CheckedAt = now
+				r.LimitModels = []string{"model:gemini-4-carbon"}
+				r.Endpoints = endpoints
+			})
+		}
+		authEp := assistantwire.EndpointHealth{
+			Protocol: "anthropic_messages", Runtime: "claude", Launcher: "agy",
+			State: assistantwire.LauncherHealthFailing, Kind: assistantwire.LauncherErrorKind(ErrKindAuth),
+			CheckedAt: now,
+		}
+		quotaEp := func(model string) assistantwire.EndpointHealth {
+			return assistantwire.EndpointHealth{
+				Protocol: "openai_responses", Runtime: "codex", Launcher: "agy-codex",
+				State: assistantwire.LauncherHealthFailing, Kind: assistantwire.LauncherErrorKind(ErrKindUsageLimit),
+				LimitModels: []string{model}, CheckedAt: now,
+			}
+		}
+
+		seed([]assistantwire.EndpointHealth{quotaEp("model:gemini-4-carbon"), authEp})
+		failed, names, _, loaded := s.MachineHealthSummary(ctx, "l4")
+		if !loaded || len(failed) != 1 || len(names) != 1 || names[0] != "agy" {
+			t.Fatalf("non-quota endpoint failure was hidden: failed=%+v names=%v loaded=%v", failed, names, loaded)
+		}
+
+		seed([]assistantwire.EndpointHealth{quotaEp("model:gemini-4-carbon"), quotaEp("model:gemini-4-neon-high")})
+		failed, names, _, loaded = s.MachineHealthSummary(ctx, "l4")
+		if !loaded || len(failed) != 0 || len(names) != 0 {
+			t.Fatalf("all model-scoped endpoints should suppress channel alert: failed=%+v names=%v loaded=%v", failed, names, loaded)
+		}
+
+		seed([]assistantwire.EndpointHealth{quotaEp("model:"), quotaEp("model:gemini-4-neon-high")})
+		failed, names, _, loaded = s.MachineHealthSummary(ctx, "l4")
+		if !loaded || len(failed) != 1 || names[0] != "agy" {
+			t.Fatalf("blank model: endpoint was treated as model-scoped: failed=%+v names=%v loaded=%v", failed, names, loaded)
+		}
+
+		staleAuth := authEp
+		staleAuth.CheckedAt = now.Add(-HealthStale - time.Minute)
+		seed([]assistantwire.EndpointHealth{quotaEp("model:gemini-4-carbon"), staleAuth})
+		failed, names, _, loaded = s.MachineHealthSummary(ctx, "l4")
+		if !loaded || len(failed) != 0 || len(names) != 0 {
+			t.Fatalf("stale non-quota endpoint should not block model-scoped suppression: failed=%+v names=%v loaded=%v", failed, names, loaded)
 		}
 	})
 

@@ -11,8 +11,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -34,7 +37,7 @@ func (s *Service) chatReplyMutedChatsSetting() ownSetting {
 func normalizeChatReplyFeed(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if strings.HasPrefix(s, "chat:") {
-		feed, ok := larkChatFeed(s)
+		feed, ok := outboundvoice.LarkChatFeed(s)
 		if !ok {
 			return "", errors.New("invalid Lark chat ID")
 		}
@@ -108,7 +111,7 @@ func (s *Service) getChatReplyMutedChats(ctx context.Context) (string, error) {
 		}
 	}
 
-	ledger, ok := s.store().(chatSentStore)
+	ledger, ok := sentstore.Resolve[chatSentStore](s.store())
 	if !ok || cfg.MachineID == "" {
 		return strings.TrimRight(b.String(), "\n"), nil
 	}

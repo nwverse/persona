@@ -33,18 +33,43 @@ type fakeHost struct {
 	lark        bool   // LarkAgentConversation's answer
 	larkx       bool   // LarkxChannelOrigin's answer
 	engine      string // LogicalEngine's identity; "" answers that the launcher prepares no segment
-	segmentsOff bool   // SegmentsEnabled's answer is its opposite
+	segmentsOff bool   // writes assistant.segments=false into the memory store
 	asked       []string
 	sent        []map[string]any // a copy of the params each LogicalSendModel was handed
 }
+
+type fakeHistoryWaker struct {
+	note func(string)
+}
+
+func (w fakeHistoryWaker) Wake() { w.note("HistoryWake") }
+
+type fakeLogicalObserver struct {
+	note func(string)
+}
+
+func (o fakeLogicalObserver) LogicalChanged() { o.note("LogicalChanged") }
 
 func newFakeHost(t *testing.T) *fakeHost {
 	t.Helper()
 	b := platformtest.NewBase(t)
 	h := &fakeHost{FakeBase: b, mem: b.MemStore()}
 	h.models = models.New(&modelsHost{FakeBase: b})
-	h.book = convswitch.New(&bookHost{FakeBase: b})
+	h.book = newTestBook(b)
 	return h
+}
+
+func (h *fakeHost) newComponent() *Component {
+	if h.segmentsOff {
+		enabled := false
+		_ = h.mem.PutSetting(context.Background(), convswitch.SegmentsKey, map[string]any{"enabled": enabled})
+	}
+	return New(h, WithCollaborators(
+		func() *convswitch.Component { return h.book },
+		func() *models.Component { return h.models },
+		func() HistoryWaker { return fakeHistoryWaker{note: h.note} },
+		func() LogicalObserver { return fakeLogicalObserver{note: h.note} },
+	))
 }
 
 func (h *fakeHost) note(method string) {
@@ -67,26 +92,6 @@ func (h *fakeHost) askedOf(method string) int {
 
 func (h *fakeHost) Store() platform.Store { return &switchStore{MemStore: h.mem} }
 
-func (h *fakeHost) ConversationExecutionNow(machine string, row proto.Session, _ *db.LogicalConversation) models.ConversationExecution {
-	return executionOf(machine, row)
-}
-
-func (h *fakeHost) ConversationSwitchResolver(defaultMachine string) convswitch.Resolver {
-	return func(ctx context.Context, targetMachine, id string) (proto.Session, error) {
-		machine := cmp.Or(targetMachine, defaultMachine)
-		row, ok := h.Session(ctx, machine, id)
-		if !ok {
-			return proto.Session{}, errors.New("conversation not found")
-		}
-		row.MachineID = machine
-		return row, nil
-	}
-}
-
-func (h *fakeHost) Convswitch() *convswitch.Component { return h.book }
-
-func (h *fakeHost) HistoryWake() { h.note("HistoryWake") }
-
 func (h *fakeHost) LarkAgentConversation(context.Context, string, string) bool {
 	h.note("LarkAgentConversation")
 	return h.lark
@@ -96,8 +101,6 @@ func (h *fakeHost) LarkxChannelOrigin(context.Context, string, string) bool {
 	h.note("LarkxChannelOrigin")
 	return h.larkx
 }
-
-func (h *fakeHost) LogicalChanged() { h.note("LogicalChanged") }
 
 func (h *fakeHost) LogicalEngine(context.Context, string, string) (string, bool, error) {
 	h.note("LogicalEngine")
@@ -111,12 +114,6 @@ func (h *fakeHost) LogicalSendModel(_ context.Context, _ string, _ string, p map
 	h.sent = append(h.sent, maps.Clone(p))
 	return true, nil
 }
-
-func (h *fakeHost) Models() *models.Component { return h.models }
-
-func (h *fakeHost) SegmentsEnabled(context.Context) bool { return !h.segmentsOff }
-
-func (h *fakeHost) SessionEngineAgent(row proto.Session) string { return row.Agent }
 
 // executionOf is what a conversation at its first segment runs on: what its row says.
 func executionOf(machine string, row proto.Session) models.ConversationExecution {
@@ -146,13 +143,21 @@ type nilBookHost struct{ convswitch.Host }
 type bookModels struct{ convswitch.SwitchModels }
 
 func (bookModels) ExecDecl(context.Context) models.ExecDecl { return models.ExecDecl{} }
-func (*bookHost) Models() convswitch.SwitchModels           { return bookModels{} }
 
-func (h *bookHost) ConversationSwitchBlocked(string, string, proto.Session, bool) (bool, bool) {
+type busyObserver struct{}
+
+func (busyObserver) ConversationSwitchBlocked(string, string, proto.Session, bool) (bool, bool) {
 	return true, false
 }
+func (busyObserver) LogicalChanged() {}
 
-func (*bookHost) ConversationSwitch() convswitch.ConversationSwitch { return busySwitch{} }
+func newTestBook(b *platformtest.FakeBase) *convswitch.Component {
+	return convswitch.New(&bookHost{FakeBase: b},
+		convswitch.WithModels(func() convswitch.SwitchModels { return bookModels{} }),
+		convswitch.WithConversationSwitch(func() convswitch.ConversationSwitch { return busySwitch{} }),
+		convswitch.WithExecutionObserver(func() convswitch.ExecutionObserver { return busyObserver{} }),
+	)
+}
 
 type busySwitch struct{ convswitch.ConversationSwitch }
 
@@ -207,7 +212,7 @@ func bindLarkAgent(t *testing.T, h *fakeHost, b assistantwire.ModelBinding) {
 // New builds the component on a fake Host alone, so its tests compile and run without the assistant's root package,
 // which is what a component is for (docs/server/architecture.md "The assistant root package").
 func TestNewTakesNoService(t *testing.T) {
-	c := New(newFakeHost(t))
+	c := newFakeHost(t).newComponent()
 	if _, ok := c.host.Store().(ports.LogicalSwitchStore); !ok {
 		t.Fatal("the fake's store is no logical switch store")
 	}
@@ -225,7 +230,7 @@ func TestAnExplicitLauncherOrModelIsLeftAlone(t *testing.T) {
 		h := newFakeHost(t)
 		h.lark = true
 		want := maps.Clone(params)
-		handled, err := New(h).FollowsCurrentModel(ctx, "server", larkChat.SessionID, params)
+		handled, err := h.newComponent().FollowsCurrentModel(ctx, "server", larkChat.SessionID, params)
 		if handled || err != nil || !maps.Equal(params, want) {
 			t.Fatalf("%v: handled=%v err=%v params=%v", want, handled, err, params)
 		}
@@ -235,7 +240,7 @@ func TestAnExplicitLauncherOrModelIsLeftAlone(t *testing.T) {
 	}
 	h := newFakeHost(t)
 	params := map[string]any{"model": "  "}
-	if handled, err := New(h).FollowsCurrentModel(ctx, "server", larkChat.SessionID, params); handled || err != nil {
+	if handled, err := h.newComponent().FollowsCurrentModel(ctx, "server", larkChat.SessionID, params); handled || err != nil {
 		t.Fatalf("a blank model on no Lark /agent conversation: handled=%v err=%v", handled, err)
 	}
 	if h.askedOf("LarkAgentConversation") != 1 {
@@ -250,7 +255,7 @@ func TestTheChannelOriginWithNoOverrideIsLeftAlone(t *testing.T) {
 	h := newFakeHost(t)
 	h.lark, h.larkx = true, true
 	h.SetSessions("server", larkChat)
-	c := New(h)
+	c := h.newComponent()
 	if c.OverrideSaved(ctx) {
 		t.Fatal("an override is saved before any was")
 	}
@@ -287,7 +292,7 @@ func TestTheSameEngineAppliesTheBinding(t *testing.T) {
 		h.SetSessions("server", larkChat)
 		bindLarkAgent(t, h, assistantwire.ModelBinding{Provider: "launcher." + launcher, Model: "selected-new", Effort: "low"})
 		params := map[string]any{"text": "continue", "model_fingerprint": "stale"}
-		handled, err := New(h).FollowsCurrentModel(ctx, "server", larkChat.SessionID, params)
+		handled, err := h.newComponent().FollowsCurrentModel(ctx, "server", larkChat.SessionID, params)
 		if !handled || err != nil {
 			t.Fatalf("%s: handled=%v err=%v", launcher, handled, err)
 		}
@@ -322,7 +327,7 @@ func TestADifferentEngineQueuesOneSwitch(t *testing.T) {
 	h.engine = "codex"
 	h.SetSessions("server", larkChat)
 	bindLarkAgent(t, h, assistantwire.ModelBinding{Provider: "launcher.codex", Model: "new-model", Effort: "high"})
-	c := New(h)
+	c := h.newComponent()
 	for i := 0; i < 2; i++ {
 		params := map[string]any{"text": "continue in the existing topic"}
 		handled, err := c.FollowsCurrentModel(ctx, "server", larkChat.SessionID, params)
@@ -372,7 +377,7 @@ func TestRowsNotTheAssistantsAreLeftAlone(t *testing.T) {
 		}
 		bindLarkAgent(t, h, assistantwire.ModelBinding{Provider: "launcher.codex", Model: "new-model", Effort: "high"})
 		params := map[string]any{"text": "continue"}
-		handled, err := New(h).FollowsCurrentModel(ctx, "server", larkChat.SessionID, params)
+		handled, err := h.newComponent().FollowsCurrentModel(ctx, "server", larkChat.SessionID, params)
 		if handled || err != nil || len(params) != 1 {
 			t.Fatalf("%s: handled=%v err=%v params=%v", name, handled, err, params)
 		}
@@ -409,7 +414,7 @@ func TestWhatCannotFollowIsRefused(t *testing.T) {
 		h.segmentsOff = tc.segmentsOff
 		h.SetSessions("server", larkChat)
 		bindLarkAgent(t, h, tc.binding)
-		handled, err := New(h).FollowsCurrentModel(ctx, "server", larkChat.SessionID, map[string]any{"text": "continue"})
+		handled, err := h.newComponent().FollowsCurrentModel(ctx, "server", larkChat.SessionID, map[string]any{"text": "continue"})
 		if handled != tc.handled || err == nil || err.Error() != tc.err {
 			t.Fatalf("%s: handled=%v err=%v, want handled=%v err=%q", tc.name, handled, err, tc.handled, tc.err)
 		}
@@ -420,4 +425,96 @@ func TestWhatCannotFollowIsRefused(t *testing.T) {
 			t.Fatalf("%s: a switch was queued: %+v %v", tc.name, state, err)
 		}
 	}
+}
+
+// TestNilCollaboratorsFailClosed verifies that omitting construction-time collaborator options or supplying getters
+// that return nil fails closed cleanly without panicking.
+func TestNilCollaboratorsFailClosed(t *testing.T) {
+	ctx := context.Background()
+	target := models.ConversationExecution{Machine: "server", Launcher: "codex", Model: "new-model", Effort: "high"}
+
+	for _, mode := range []string{"no_options", "nil_getters"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newFakeHost(t)
+			h.lark = true
+			h.engine = "codex"
+			h.SetSessions("server", larkChat)
+			bindLarkAgent(t, h, assistantwire.ModelBinding{Provider: "launcher.codex", Model: "new-model", Effort: "high"})
+
+			var c *Component
+			if mode == "no_options" {
+				c = New(h, nil)
+			} else {
+				c = New(h, WithCollaborators(
+					func() *convswitch.Component { return nil },
+					func() *models.Component { return nil },
+					func() HistoryWaker { return nil },
+					func() LogicalObserver { return nil },
+				))
+			}
+
+			if c.OverrideSaved(ctx) {
+				t.Fatal("OverrideSaved should fail closed to false when models collaborator is nil")
+			}
+			handled, err := c.FollowsCurrentModel(ctx, "server", larkChat.SessionID, map[string]any{"text": "continue"})
+			if !handled || !errors.Is(err, errModelsUnavailable) {
+				t.Fatalf("FollowsCurrentModel with nil models = (%v, %v), want (true, errModelsUnavailable)", handled, err)
+			}
+			if err := c.larkAgentApplyCurrentModel(ctx, map[string]any{"text": "continue"}, assistantwire.ModelBinding{}, "lark-custom"); !errors.Is(err, errModelsUnavailable) {
+				t.Fatalf("larkAgentApplyCurrentModel with nil models = %v, want errModelsUnavailable", err)
+			}
+			if _, err := c.larkAgentExecutionIdentity(ctx, "server", "codex"); !errors.Is(err, errModelsUnavailable) {
+				t.Fatalf("larkAgentExecutionIdentity with nil convswitch+models = %v, want errModelsUnavailable", err)
+			}
+			if err := c.larkAgentStartSwitch(ctx, "server", larkChat.SessionID, target); !errors.Is(err, errConvswitchUnavailable) {
+				t.Fatalf("larkAgentStartSwitch with nil convswitch = %v, want errConvswitchUnavailable", err)
+			}
+			// Optional notification collaborators must be safe no-ops when omitted or nil.
+			c.logicalChanged()
+			c.historyWake()
+		})
+	}
+
+	t.Run("nil_convswitch_with_wired_models_fails_closed_on_switch", func(t *testing.T) {
+		h := newFakeHost(t)
+		h.lark = true
+		h.SetSessions("server", larkChat)
+		bindLarkAgent(t, h, assistantwire.ModelBinding{Provider: "launcher.codex", Model: "new-model", Effort: "high"})
+		c := New(h, WithCollaborators(
+			func() *convswitch.Component { return nil },
+			func() *models.Component { return h.models },
+			nil,
+			nil,
+		))
+		if c.segmentsEnabled(ctx) {
+			t.Fatal("segmentsEnabled should be false when convswitch collaborator is nil")
+		}
+		// Without convswitch, segmentsEnabled is false so execution identity falls back to models.LauncherAgent (codex != claude)
+		// and switch start fails closed with errConvswitchUnavailable.
+		handled, err := c.FollowsCurrentModel(ctx, "server", larkChat.SessionID, map[string]any{"text": "continue"})
+		if handled || !errors.Is(err, errConvswitchUnavailable) {
+			t.Fatalf("FollowsCurrentModel with nil convswitch = (%v, %v), want (false, errConvswitchUnavailable)", handled, err)
+		}
+	})
+
+	t.Run("nil_history_and_observer_still_queue_switch_safely", func(t *testing.T) {
+		h := newFakeHost(t)
+		h.lark = true
+		h.engine = "codex"
+		h.SetSessions("server", larkChat)
+		bindLarkAgent(t, h, assistantwire.ModelBinding{Provider: "launcher.codex", Model: "new-model", Effort: "high"})
+		c := New(h, WithCollaborators(
+			func() *convswitch.Component { return h.book },
+			func() *models.Component { return h.models },
+			func() HistoryWaker { return nil },
+			func() LogicalObserver { return nil },
+		))
+		if err := c.larkAgentStartSwitch(ctx, "server", larkChat.SessionID, target); err != nil {
+			t.Fatalf("larkAgentStartSwitch with nil history/observer failed: %v", err)
+		}
+		state, _, err := h.book.Load(ctx)
+		if err != nil || len(state.Batches) != 1 {
+			t.Fatalf("expected 1 queued batch, got %+v err=%v", state, err)
+		}
+	})
 }

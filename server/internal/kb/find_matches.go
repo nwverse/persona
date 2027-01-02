@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
@@ -48,7 +49,7 @@ func (e *Engine) Matches(kind, id, query string, limit int) []Match {
 				return
 			}
 		} else {
-			raw, err = os.ReadFile(p)
+			raw, err = e.Store.readFileOpened(p)
 		}
 		if err != nil {
 			return
@@ -127,7 +128,7 @@ func (e *Engine) Matches(kind, id, query string, limit int) []Match {
 						}
 					}
 				}
-				if t, _, ok := e.find.text(p, gen); !ok || !t.matchesWords(t.raw, ws, false) {
+				if t, _, ok := e.find.textWithStore(e.Store, p, gen); !ok || !t.matchesWords(t.raw, ws, false) {
 					continue
 				}
 				look(p, true)
@@ -187,6 +188,15 @@ func (e *Engine) Day(chatID, day string) (msgs []DayMessage, prev, next string, 
 	if _, perr := time.Parse("2006-01-02", day); perr != nil {
 		return nil, "", "", ErrNotFound
 	}
+	revision := memorypurge.Revision()
+	defer func() {
+		if revision != memorypurge.Revision() {
+			msgs, prev, next, err = nil, "", "", memorypurge.ErrRevoked
+		}
+	}()
+	if e.ArchiveHidden(KindChat, chatID) {
+		return nil, "", "", ErrNotFound
+	}
 	s := e.Store
 	s.lockArchive()
 	defer s.unlockArchive()
@@ -201,7 +211,7 @@ func (e *Engine) Day(chatID, day string) (msgs []DayMessage, prev, next string, 
 		return msgs, prev, next, err
 	}
 	var c Chat
-	ok, err := readJSON(s.entityPath(KindChat, chatID), &c)
+	ok, err := s.readCodecJSON(s.entityPath(KindChat, chatID), &c)
 	if err != nil || !ok {
 		return msgs, prev, next, nil
 	}

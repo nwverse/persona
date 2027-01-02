@@ -4,8 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
-	"github.com/nwverse/persona/server/internal/proto"
 	"net"
 	"os"
 	"os/exec"
@@ -14,6 +12,11 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Universal inbox helpers for every node compile shard. Mechanically split from the former
@@ -31,7 +34,6 @@ func (f *fakeInbox) users() []map[string]any {
 	}
 	return out
 }
-
 func (f *fakeInbox) conn(c net.Conn) {
 	defer c.Close()
 	f.mu.Lock()
@@ -74,7 +76,7 @@ func (f *fakeInbox) conn(c net.Conn) {
 		switch {
 		case mode == "discard":
 			continue // refused, dropped or expired: nothing written
-		case mode == "take" || (mode == peerModeBypass || mode == peerModePrompting) && claudeTakes(mode, content):
+		case mode == "take" || (mode == peerModeBypass || mode == peerModePrompting) && peer.Takes(mode, content):
 			line, _ = json.Marshal(map[string]any{"type": "queue-operation", "operation": "enqueue",
 				"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "content": "Another Claude session sent a message:\n" + content})
 		default: // held for approval: Claude Code's notice in the transcript (peerHeldSeen)
@@ -139,7 +141,7 @@ type fakeInbox struct {
 	transcript string // where a taken message is written
 
 	mu    sync.Mutex
-	mode  string           // "take" (default), "hold" (its notice written), "discard" (nothing written), "drop-auth" (close at once, like a bad auth line), or a session's class, "bypass" / "prompting" (claudeTakes, else hold); setMode
+	mode  string           // "take" (default), "hold" (its notice written), "discard" (nothing written), "drop-auth" (close at once, like a bad auth line), or a session's class, "bypass" / "prompting" (peer.Takes, else hold); setMode
 	lines []map[string]any // every line read, auth lines included
 }
 
@@ -179,22 +181,16 @@ func writeInboxKey(t *testing.T, home string, pid int, socket, token string) {
 	}
 }
 
-func dialBuiltinAgyForInbox(t *testing.T, n *Node, instance string, capOverrides map[string]any) (*fakeRuntime, *runtimeConn) {
+func dialBuiltinAgyForInbox(t *testing.T, n *Node, instance string, capOverrides map[string]any) (*fakeRuntime, *runtimeowner.Conn) {
 	t.Helper()
-	n.runtimeHost.agy().mu.Lock()
-	n.runtimeHost.agy().instance = instance
-	n.runtimeHost.agy().mu.Unlock()
-	fr := dialRuntime(t, n, builtinAgyInboxHello(instance, capOverrides))
-	var conn *runtimeConn
+	stageAgy(t, n.runtimeHost, instance, 0, "")
+	// Use serveStream with the test runner's PID so spawnTestWorkerChild(t) is verified as a strict descendant.
+	fr := dialRuntimeAs(t, n, "", os.Getpid(), true, builtinAgyInboxHello(instance, capOverrides))
+	var conn *runtimeowner.Conn
 	waitFor(t, "built-in agy registered", func() bool {
 		conn = n.runtimeOf(agyAgent)
-		return conn != nil && conn.ready
+		return conn != nil && conn.Facts().Ready()
 	})
-	// dialRuntime dials from the test process itself, so serveConn zeros h.pid as a same-process relay; assign the
-	// test runner's PID as the companion PID so spawnTestWorkerChild(t) is verified as a real strict descendant.
-	conn.mu.Lock()
-	conn.pid = os.Getpid()
-	conn.mu.Unlock()
 	return fr, conn
 }
 
@@ -311,17 +307,17 @@ func newInboxReadOnlyFixture(t *testing.T, enabled bool, mode string) inboxReadO
 	n.home = home
 	n.dir = personaDir
 	n.setPolicy(cfg, time.Now().Add(time.Hour))
-	n.larkRisks = map[string]string{
+	knowsRisks(t, n, map[string]string{
 		"\x00im +messages-send":               "write",
 		"\x00im +chat-messages-list":          "read",
 		"\x00im +chat-search":                 "read",
 		"\x00im +messages-resources-download": "write",
-	}
-	n.processes.Register(testThread, "", &assistantProc{id: testThread, agent: "claude", origin: originInbox, cwd: repo, exited: make(chan struct{})})
+	})
+	n.processes.Register(testThread, "", testProc(agentexec.ProcessStart{ID: testThread, Agent: "claude", Origin: originInbox, Cwd: repo}))
 	if mode == "" {
 		mode = proto.ModeDefault
 	}
-	n.persistModes(testThread, mode, "")
+	n.writeModes(testThread, "", mode, "", false, false)
 	fh.answer = func(proto.Interaction) proto.Resolution {
 		no := false
 		return proto.Resolution{Allow: &no}

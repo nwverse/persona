@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -37,7 +39,7 @@ func TestAssistantSendOverlapsContextAndAcknowledgedModes(t *testing.T) {
 	f.fh.mu.Unlock()
 	done := make(chan error, 1)
 	go func() {
-		_, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "unique user prompt", nil, "plan", "", cliExec())
+		_, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "unique user prompt", mode: "plan"}, cliExec())
 		done <- err
 	}()
 	select {
@@ -66,7 +68,7 @@ func TestAssistantSendOverlapsContextAndAcknowledgedModes(t *testing.T) {
 	}
 	cliWait(t, "acknowledged mode", func() bool {
 		f.n.mu.Lock()
-		var p *assistantProc
+		var p *nodeassistant.Process
 		for _, candidate := range f.n.processes.Active() {
 			p = candidate
 		}
@@ -74,9 +76,7 @@ func TestAssistantSendOverlapsContextAndAcknowledgedModes(t *testing.T) {
 		if p == nil {
 			return false
 		}
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		return p.mode == "plan"
+		return nowOf(p).Mode == "plan"
 	})
 	if strings.Contains(f.file("stdin.jsonl"), "unique user prompt") {
 		t.Fatal("permission ACK bypassed the pending snapshot")
@@ -106,7 +106,7 @@ func TestAssistantPublicSendSkipsOwnerSnapshot(t *testing.T) {
 	f.fh.mu.Lock()
 	f.fh.onContext = func(context.Context) { calls++ }
 	f.fh.mu.Unlock()
-	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "public mention request", nil, "", "", modelExecution{Public: true})
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "public mention request"}, modelExecution{Public: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +161,7 @@ done
 	}
 	fh.mu.Unlock()
 	start := time.Now()
-	id, err := n.assistantSend(context.Background(), "", t.TempDir(), "claude", "hello", nil, "plan", "")
+	id, err := n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello", mode: "plan"})
 	elapsed := time.Since(start)
 	if id != "" {
 		defer n.stopAssistant(id)
@@ -209,7 +209,7 @@ done
 	if err := os.MkdirAll(mainDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	n.state.put(mainID, sessionState{Cwd: mainDir, Launcher: "claude", AppMode: "plan"})
+	recordtest.Put(n.state, mainID, recordtest.Row{Cwd: mainDir, Launcher: "claude", AppMode: "plan"})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	peer := rpc.New("probe-node", os.Stdout)

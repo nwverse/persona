@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -18,7 +19,7 @@ import (
 // session.stop; continues must fall back to session.close (matching supervise_leader.go) while staying fail-closed
 // on any close or non-no_terminal refusal and never relaxing #16119's taskapp.StopErrSaysSessionGone guards.
 func TestStopContinuedTaskAgentsNoTerminalCloseFallback(t *testing.T) {
-	newFixture := func(t *testing.T, sid, agent string, listed []proto.Session, nodeFn func(method string, params json.RawMessage) (any, error)) (*threadEnv, Todo) {
+	newFixture := func(t *testing.T, sid, agent string, listed []proto.Session, nodeFn func(method string, params json.RawMessage) (any, error)) (*threadEnv, todobook.Todo) {
 		t.Helper()
 		e := newThreadEnv(t, nil)
 		ctx := context.Background()
@@ -96,7 +97,7 @@ func TestStopContinuedTaskAgentsNoTerminalCloseFallback(t *testing.T) {
 			{"codex_read_only", &rpc.Error{Code: "codex_read_only", Message: "read-only session"}},
 			{"agent_busy", &rpc.Error{Code: "agent_busy", Message: "agent is busy"}},
 			{"plain_non_rpc_error", errors.New("close failed")},
-			{"not_found_while_listed_live", &rpc.Error{Code: codeSessionNotFound, Message: "session not found"}},
+			{"not_found_while_listed_live", &rpc.Error{Code: codeSessionNotFound, Message: "session not found"}}, {"close_without_receipt", nil}, // #12475
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

@@ -1,4 +1,5 @@
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 /// Pure testable presentation configuration shared by `ShellHome` (iPhone / unfolded Duo) and `AssistantHome`
@@ -38,7 +39,10 @@ struct NewConversationHome<FallbackComposer: View>: View {
     @Environment(\.statusBarRow) private var statusRow
     @Environment(\.shell) private var shell
     #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.duoExpandedSafeBottom) private var duoExpandedSafeBottom
+    @Environment(\.duoSideBarEdge) private var duoSideBarEdge
+    @Environment(\.duoTrailingActionRailShown) private var duoTrailingActionRailShown
     #endif
     let layout: NewConversationHomeLayout
     var pending: PendingStart?
@@ -85,6 +89,28 @@ struct NewConversationHome<FallbackComposer: View>: View {
         layout.isShell ? Theme.pageBackground : Theme.groupedPage
     }
 
+    private var isCompactWidth: Bool {
+        #if os(iOS)
+        horizontalSizeClass == .compact
+        #else
+        false
+        #endif
+    }
+
+    private var usesPhoneReading: Bool {
+        #if os(iOS)
+        ChatLayout.usesReading(
+            on: layout.isShell,
+            backgroundActivity: false,
+            shellChat: layout.isShell,
+            usesPhoneChats: model.usesPhoneChats,
+            shellPhoneChats: shell?.phoneChats == true
+        )
+        #else
+        false
+        #endif
+    }
+
     /// What the page shows: the start error, or under `-showHomeState error` a sample one on shell (screenshots).
     private var shownError: String? {
         #if DEBUG
@@ -104,6 +130,27 @@ struct NewConversationHome<FallbackComposer: View>: View {
         #endif
     }
 
+    #if os(iOS)
+    private var duoExpandedSideEdge: HorizontalEdge? {
+        guard layout.isShell else { return nil }
+        return DuoExpandedReadingAreaLayout.expandedHorizontalEdge(
+            duoSideBarEdge: duoSideBarEdge,
+            trailingActionRailShown: duoTrailingActionRailShown
+        )
+    }
+    #endif
+
+    private var homeReadingMeasure: CGFloat {
+        #if os(iOS)
+        DuoExpandedReadingAreaLayout.homeReadingMeasure(
+            isShell: layout.isShell,
+            expandedEdge: duoExpandedSideEdge
+        )
+        #else
+        ChatView.readableWidth
+        #endif
+    }
+
     private var footerBottomPadding: CGFloat {
         if layout.isShell {
             return DuoExpandedBottomLayout.chatFooterBottomPadding(
@@ -120,7 +167,10 @@ struct NewConversationHome<FallbackComposer: View>: View {
                 homeFooter()
             }
             #if os(iOS)
-            .ignoresSafeArea(.container, edges: duoLandscapeBottomClearance != nil ? .bottom : [])
+            .ignoresSafeArea(.container, edges: DuoExpandedReadingAreaLayout.ignoredContainerEdges(
+                ignoresBottom: duoLandscapeBottomClearance != nil,
+                expandedEdge: duoExpandedSideEdge
+            ))
             #endif
             .keepsHeightUnderUndockedKeyboard() // the composer stays at the bottom under a floating keyboard (#2565)
             .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
@@ -139,7 +189,8 @@ struct NewConversationHome<FallbackComposer: View>: View {
     }
 
     @inline(never) private func homeScroll() -> AnyView {
-        let chatLayout = ChatLayout(on: true, reading: shell?.phoneChats == true)
+        let reading = usesPhoneReading
+        let chatLayout = ChatLayout(on: true, reading: reading)
         let bottomMargin: CGFloat = pending == nil
             ? NewConversationHomeLayout.fade
             : (layout.isShell ? ChatView.newestGap(for: chatLayout) : ChatView.newestGap)
@@ -156,6 +207,7 @@ struct NewConversationHome<FallbackComposer: View>: View {
                 // The page's height inside its margins, the message at its bottom (a long one runs up out of it, as the
                 // chat shows its newest end).
                 .containerRelativeFrame(.vertical, alignment: .bottom)
+                .environment(\.chatLayout, reading ? chatLayout : .off)
             } else if cleared {
                 Color.clear
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -173,7 +225,7 @@ struct NewConversationHome<FallbackComposer: View>: View {
                 }
                 .padding(.horizontal, layout.welcomeHorizontalPadding)
                 .padding(.bottom, layout.welcomeBottomPadding)
-                .frame(maxWidth: ChatView.readableWidth)
+                .frame(maxWidth: homeReadingMeasure)
                 .frame(maxWidth: .infinity)
             }
         }
@@ -239,7 +291,13 @@ struct NewConversationHome<FallbackComposer: View>: View {
                     call: call,
                     send: send
                 )
-                .environment(\.phoneChatComposer, layout.isShell && shell?.phoneChats == true)
+                .environment(\.phoneChatComposer, ChatLayout.usesPhoneComposer(
+                    reading: usesPhoneReading,
+                    shellChat: layout.isShell,
+                    viewingChild: false,
+                    inSpace: false,
+                    isCompactWidth: isCompactWidth
+                ))
                 .environment(\.mentionRoom, listRoom)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                     if layout.tracksMentionAndNeedsRoom { room.composerAtRest($0, typeSize: typeSize) }
@@ -250,12 +308,12 @@ struct NewConversationHome<FallbackComposer: View>: View {
                 }
             }
         }
-        .padding(.horizontal, layout.isShell && shell?.phoneChats == true ? Theme.PhoneChats.inset : Theme.Space.m)
+        .padding(.horizontal, usesPhoneReading ? Theme.PhoneChats.inset : Theme.Space.m)
         .padding(.bottom, footerBottomPadding)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
             if layout.tracksMentionAndNeedsRoom, abs(listRoom.mentionFooter - h) >= 1 { listRoom.mentionFooter = h }
         }
-        .frame(maxWidth: ChatView.readableWidth)
+        .frame(maxWidth: homeReadingMeasure)
         .frame(maxWidth: .infinity)
         // The welcome reaches down here: back what needs the user and the field with the page, or the cards read
         // through them; above them the welcome fades out (a hard edge cut the cards in two).
@@ -442,8 +500,7 @@ struct ShellNeedsYou: View {
         #if os(iOS)
         if model.hiddenNavigationPages.contains(.inbox) { return agents }
         #endif
-        let inbox = InboxStore.shared.scopedItems
-            .filter { !$0.isDone && $0.triage == .action }
+        let inbox = InboxStore.shared.scopedNeedsYou
             .sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
             .map(Line.inbox)
         return agents + inbox
@@ -651,6 +708,7 @@ struct ShellNeedsYou: View {
     }
 
     private func agentName(_ ix: Interaction) -> String {
+        if let bot = ix.botName { return bot }
         if let t = ix.sessionTitle, !t.isEmpty { return t }
         return ix.cwd.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Agent"
     }

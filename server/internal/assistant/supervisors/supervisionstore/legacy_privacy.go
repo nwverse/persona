@@ -35,12 +35,12 @@ func RedactLegacyGroups[G any](groups []G, hiddenTasks map[string]bool, hiddenSe
 			return nil, err
 		}
 		visible := make([]json.RawMessage, 0, len(tasks))
-		counts, running := wire.SupervisorProjectionCounts{}, false
+		counts, activity := wire.SupervisorProjectionCounts{}, legacyActivity{}
 		for _, task := range tasks {
 			var view struct {
-				ID     string                           `json:"id"`
-				State  string                           `json:"state"`
-				Agents []wire.SupervisorProjectionAgent `json:"agents"`
+				ID     string            `json:"id"`
+				State  string            `json:"state"`
+				Agents []json.RawMessage `json:"agents"`
 			}
 			if err = json.Unmarshal(task, &view); err != nil {
 				return nil, err
@@ -48,7 +48,10 @@ func RedactLegacyGroups[G any](groups []G, hiddenTasks map[string]bool, hiddenSe
 			if hiddenTasks[view.ID] {
 				continue
 			}
-			agents, changed := visibleAgents(view.Agents, hiddenSession)
+			agents, changed, agentActivity, err := redactLegacyAgents(view.Agents, hiddenSession)
+			if err != nil {
+				return nil, err
+			}
 			if changed {
 				var fields map[string]json.RawMessage
 				if err = json.Unmarshal(task, &fields); err != nil {
@@ -67,12 +70,40 @@ func RedactLegacyGroups[G any](groups []G, hiddenTasks map[string]bool, hiddenSe
 			if view.State == "review" && userCheck(view.ID) {
 				counts.UserCheck++
 			}
-			running = running || agentsRunning(agents)
+			activity.include(agentActivity)
 			visible = append(visible, task)
 		}
 		row["tasks"], err = json.Marshal(visible)
 		if err != nil {
 			return nil, err
+		}
+		if rawDeferred, ok := row["deferred_tasks"]; ok {
+			var deferred []json.RawMessage
+			if err = json.Unmarshal(rawDeferred, &deferred); err != nil {
+				return nil, err
+			}
+			shown := make([]json.RawMessage, 0, len(deferred))
+			for _, task := range deferred {
+				var view struct {
+					ID string `json:"id"`
+				}
+				if err = json.Unmarshal(task, &view); err != nil {
+					return nil, err
+				}
+				if hiddenTasks[view.ID] {
+					continue
+				}
+				shown = append(shown, task)
+			}
+			counts.CanWait = len(shown)
+			if len(shown) == 0 {
+				delete(row, "deferred_tasks")
+			} else {
+				row["deferred_tasks"], err = json.Marshal(shown)
+				if err != nil {
+					return nil, err
+				}
+			}
 		}
 		row["counts"], err = json.Marshal(counts)
 		if err != nil {
@@ -85,17 +116,13 @@ func RedactLegacyGroups[G any](groups []G, hiddenTasks map[string]bool, hiddenSe
 			}
 			shown := make([]json.RawMessage, 0, len(sessions))
 			for _, session := range sessions {
-				var view struct {
-					ID    string `json:"session_id"`
-					State string `json:"state"`
-				}
+				var view legacySessionView
 				if err = json.Unmarshal(session, &view); err != nil {
 					return nil, err
 				}
-				if !hiddenSession(view.ID) {
+				if !hiddenSession(view.SessionID) {
 					shown = append(shown, session)
-					// A visible direct session at work keeps its home running, as the tree's setSessions marks it.
-					running = running || view.State == "working"
+					activity.include(view.activity())
 				}
 			}
 			if len(shown) == 0 {
@@ -107,7 +134,11 @@ func RedactLegacyGroups[G any](groups []G, hiddenTasks map[string]bool, hiddenSe
 				}
 			}
 		}
-		row["running"], err = json.Marshal(running)
+		row["running"], err = json.Marshal(activity.running)
+		if err != nil {
+			return nil, err
+		}
+		row["executing"], err = json.Marshal(activity.executing)
 		if err != nil {
 			return nil, err
 		}
@@ -122,29 +153,68 @@ func RedactLegacyGroups[G any](groups []G, hiddenTasks map[string]bool, hiddenSe
 	return out, err
 }
 
-func visibleAgents(agents []wire.SupervisorProjectionAgent, hidden func(string) bool) ([]wire.SupervisorProjectionAgent, bool) {
-	out := make([]wire.SupervisorProjectionAgent, 0, len(agents))
-	changed := false
+type legacySessionView struct {
+	SessionID         string `json:"session_id"`
+	State             string `json:"state"`
+	BackgroundWaiting bool   `json:"background_waiting"`
+}
+
+type legacyActivity struct {
+	running, executing bool
+}
+
+func (a *legacyActivity) include(b legacyActivity) {
+	a.running = a.running || b.running
+	a.executing = a.executing || b.executing
+}
+
+func (v legacySessionView) activity() legacyActivity {
+	running := v.State == "working"
+	return legacyActivity{running: running, executing: running && !v.BackgroundWaiting}
+}
+
+// redactLegacyAgents inspects only the fields needed for visibility and activity.
+// Keep the raw row unless a descendant is removed, and then replace only children.
+func redactLegacyAgents(agents []json.RawMessage, hidden func(string) bool) (rows []json.RawMessage, changed bool, activity legacyActivity, err error) {
+	rows = make([]json.RawMessage, 0, len(agents))
 	for _, agent := range agents {
-		if hidden(string(agent.SessionID)) {
+		var view struct {
+			legacySessionView
+			Children []json.RawMessage `json:"children"`
+		}
+		if err := json.Unmarshal(agent, &view); err != nil {
+			return nil, false, legacyActivity{}, err
+		}
+		if hidden(view.SessionID) {
 			changed = true
 			continue
 		}
-		children, nested := visibleAgents(agent.Children, hidden)
+		children, nested, childActivity, err := redactLegacyAgents(view.Children, hidden)
+		if err != nil {
+			return nil, false, legacyActivity{}, err
+		}
 		if nested {
-			agent.Children = children
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(agent, &fields); err != nil {
+				return nil, false, legacyActivity{}, err
+			}
+			if len(children) == 0 {
+				delete(fields, "children")
+			} else {
+				fields["children"], err = json.Marshal(children)
+				if err != nil {
+					return nil, false, legacyActivity{}, err
+				}
+			}
+			agent, err = json.Marshal(fields)
+			if err != nil {
+				return nil, false, legacyActivity{}, err
+			}
 			changed = true
 		}
-		out = append(out, agent)
+		activity.include(view.activity())
+		activity.include(childActivity)
+		rows = append(rows, agent)
 	}
-	return out, changed
-}
-
-func agentsRunning(agents []wire.SupervisorProjectionAgent) bool {
-	for _, agent := range agents {
-		if agent.State == "working" || agentsRunning(agent.Children) {
-			return true
-		}
-	}
-	return false
+	return rows, changed, activity, nil
 }

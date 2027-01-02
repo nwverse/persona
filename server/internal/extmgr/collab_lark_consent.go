@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/collabport"
 	"github.com/nwverse/persona/server/internal/collabwire"
+	"github.com/nwverse/persona/server/internal/extmgr/botguard"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -102,7 +103,7 @@ func newCollabLarkRequest(ctx context.Context, eng collabport.Engine, template c
 	if err != nil {
 		return req, err
 	}
-	req.ID, req.Topic = feishuSendUUID(), topic
+	req.ID, req.Topic = botguard.SendUUID(), topic
 	chair, order, members, roster, err := collabport.BuildLarkRequestPlan(seats, names)
 	if err != nil {
 		return req, err
@@ -171,6 +172,9 @@ func (h *Manager) collabLarkDecide(ctx context.Context, st collabLarkState, in c
 		if req.ID == "" || req.ID != in.Approve && req.ID != in.Reject {
 			continue
 		}
+		if in.Reject == "" && h.collabLarkClient(ctx, req.Pair, req.ChatID) == nil {
+			return errCollabLarkDecision // the bot is away: the request stays, to be approved again
+		}
 		l.mu.Lock()
 		next := l.state
 		next.Requests = slices.Delete(slices.Clone(next.Requests), i, i+1)
@@ -217,9 +221,6 @@ func (h *Manager) collabLarkDecide(ctx context.Context, st collabLarkState, in c
 }
 
 func (h *Manager) collabLarkApprove(ctx context.Context, template collabwire.GroupID, req collabLarkRequest) error {
-	if h.collabLarkClient(ctx, req.Pair, req.ChatID) == nil {
-		return errCollabLarkDecision
-	}
 	eng, _, _, err := h.collabEngine(ctx)
 	if err != nil {
 		return err

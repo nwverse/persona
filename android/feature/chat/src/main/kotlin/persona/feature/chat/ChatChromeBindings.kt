@@ -4,6 +4,7 @@ import persona.core.contracts.SessionKey
 import persona.core.contracts.api.ChatActions
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.SessionFiles
+import persona.core.domain.sort.AgentPreferences
 import persona.core.domain.sort.SessionRenamer
 import persona.core.navigation.DecisionSource
 import dagger.hilt.EntryPoint
@@ -29,6 +30,8 @@ data class ChatChromeBindings(
      */
     val stoppedResume: persona.core.domain.sort.StoppedAgentResumeCoordinator? = null,
     val onOpenSession: ((SessionKey) -> Unit)? = null,
+    /** The bots of this chat's hub, for a chat of one of them; null where there is no hub. */
+    val bots: ChatBotBindings? = null,
     /** Opens a subagent's full detail view without redirecting back to its parent. */
     val onOpenSubagent: ((SessionKey) -> Unit)? = null,
     /** Opens Session Overview focused on its Subagents section (e.g. from parent-row rollup tap). */
@@ -89,6 +92,8 @@ data class ChatChromeBindings(
      * rounds fold like the main conversation's. Empty from an older hub or a non-assistant surface.
      */
     val leaderConversations: Set<String> = emptySet(),
+    /** The owner's muted sessions and spaces: a card a muted conversation passed up stays out of the main chat. */
+    val mutes: AgentPreferences = AgentPreferences(),
     /** Parent/child rows resolved for a cold link outside the root page; not list membership. */
     val lookupRows: List<persona.core.contracts.Session> = emptyList(),
     /** Fork copies into a new session without mutating the source, so a stopped history preview may still provide it. */
@@ -132,6 +137,15 @@ data class ChatChromeBindings(
      * open that assistant chat. The app resolves the session's machine and navigation; null when unavailable.
      */
     val onAskDecisionInChat: ((targetSessionId: String, quote: String) -> Unit)? = null,
+    /** Pairing-scoped `people_lookup` store for inline person pills and profile cards; null when unavailable. */
+    val peopleLookup: persona.core.contracts.api.PeopleLookupStore? = null,
+    /**
+     * Navigates to a messaging conversation opened by a person card's `open_chat` action.
+     * Return whether Android has a native destination for [messagingSource]; callers also filter via
+     * [canOpenMessagingSource] so unsupported sources are never offered or misrouted.
+     */
+    val canOpenMessagingSource: (persona.core.contracts.api.MessagingSourceID) -> Boolean = { false },
+    val onOpenMessagingChat: ((messagingSource: persona.core.contracts.api.MessagingSourceID, conversationId: String) -> Unit)? = null,
 )
 
 /** Where a branch made by "Branch to new chat" opens: an assistant's branch is an assistant conversation, an agent's an agent chat. */

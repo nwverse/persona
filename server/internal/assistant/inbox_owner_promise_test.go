@@ -10,11 +10,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 type ownerPromiseTestStore struct {
@@ -31,7 +34,7 @@ func TestOwnerPromisePrivateReminderAndActions(t *testing.T) {
 	h := newInboxHub(t)
 	st := &ownerPromiseTestStore{inboxMemStore: h.st, echo: map[string]bool{"om_example_echo": true}}
 	serviceOnStore := func() *Service {
-		return New(Options{Hub: h.f, Store: func() Store { return st }, Logf: testLogf(t)})
+		return newRuled(Options{Hub: h.f, Store: func() Store { return st }, Logf: testLogf(t)})
 	}
 	s := serviceOnStore()
 	h.in.svc = s
@@ -44,7 +47,7 @@ func TestOwnerPromisePrivateReminderAndActions(t *testing.T) {
 		OwnerPromise: p, Tags: []connectorwire.Tag{{Key: connectorwire.TagChat, Value: string(p.ChatID)}},
 	}
 	makeRound := func(extension bool, things ...connector.InboxThing) assistantwire.InboxRound {
-		return assistantwire.InboxRound{Sources: []assistantwire.InboxSource{{ID: "larkcli", Name: "Example Lark", Extension: extension, Things: things}}}
+		return assistantwire.InboxRound{Sources: []assistantwire.InboxSource{{ID: "larkcli", Trusted: !extension, Name: "Example Lark", Extension: extension, Things: things}}}
 	}
 	collect := func(r assistantwire.InboxRound) {
 		t.Helper()
@@ -70,26 +73,26 @@ func TestOwnerPromisePrivateReminderAndActions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	s.todos.todos[unrelated.ID].Thread = &TodoThread{Channel: "feishu", ChatID: string(p.ChatID), ThreadID: string(p.TopicID)}
-	s.todos.mu.Unlock()
+	bookEditFull(s, unrelated.ID, func(t *todobook.Todo) {
+		t.Thread = &db.TodoThread{Channel: "feishu", ChatID: string(p.ChatID), ThreadID: string(p.TopicID)}
+	})
 	collect(makeRound(false, candidate))
 	collect(makeRound(false, candidate))
 	s.inbox.Hold()
 	item := s.inbox.look().Items()[id]
-	if len(s.inbox.look().Items()) != 1 || item == nil || item.Section() != StatusAction || item.Connector.CanReply ||
-		item.Suggestion == nil || item.Suggestion.Kind != SuggestTodo || s.inbox.PolicyTwinLocked(item) != TwinNever {
+	if len(s.inbox.look().Items()) != 1 || item == nil || item.Section() != record.StatusAction || item.Connector.CanReply ||
+		item.Suggestion == nil || item.Suggestion.Kind != record.SuggestTodo || s.inbox.PolicyTwinLocked(item) != TwinNever {
 		t.Fatalf("wanted one owner-controlled card: %+v", item)
 	}
 	s.inbox.Release()
 
 	// The task write can succeed just before a restart. The second action
 	// recovers that exact task and can finish filing the reminder.
-	task, created, err := s.createTodoForInbox(ctx, id, "Check the import", candidate.OpenURL, db.TodoEdit{}, db.PersonalTodoFieldsEdit{}, p, candidate.Last)
+	task, created, err := s.createTodoForInbox(ctx, "larkcli", id, "Check the import", candidate.OpenURL, db.TodoEdit{}, db.PersonalTodoFieldsEdit{}, p, candidate.Last)
 	if err != nil || !created {
 		t.Fatalf("first action: created=%v err=%v", created, err)
 	}
-	taskAgain, created, err := s.createTodoForInbox(ctx, id, "Check again", "", db.TodoEdit{}, db.PersonalTodoFieldsEdit{}, p, candidate.Last)
+	taskAgain, created, err := s.createTodoForInbox(ctx, "larkcli", id, "Check again", "", db.TodoEdit{}, db.PersonalTodoFieldsEdit{}, p, candidate.Last)
 	if err != nil || created || taskAgain.ID != task.ID {
 		t.Fatalf("repeat action created another task: %+v created=%v err=%v", taskAgain, created, err)
 	}
@@ -121,11 +124,21 @@ func TestOwnerPromiseUsesOnlyVerifiedTaskCoverage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !h.Service.ownerPromiseCovered(p, "om_example_owner", "item") {
+	if items, _ := h.Service.inbox.sources.PromiseRequestItems("larkcli", p); !h.Service.ownerPromiseCovered(items, p, "om_example_owner", "item") {
 		t.Fatal("a linked open request did not cover the promise")
 	}
-	if _, _, err := h.Service.createTodoForInbox(ctx, "item", "Duplicate", "", db.TodoEdit{}, db.PersonalTodoFieldsEdit{}, p, "om_example_owner"); err == nil {
-		t.Fatalf("the click did not recheck coverage: %v", err)
+	if items, ok := h.Service.inbox.sources.PromiseRequestItems("example", p); ok || h.Service.ownerPromiseCovered(items, p, "om_example_owner", "item") {
+		t.Fatal("another source's request of the same message id covered the promise")
+	}
+	h.Service.inbox.Publish("item", &record.InboxItem{ID: "item", Source: "larkcli", Kind: connectorwire.OwnerPromiseKind, Last: "om_example_owner",
+		Connector: &assistantwire.InboxConnector{Thread: "owner-promise:example", OwnerPromise: p}})
+	ref, _ := h.Service.inbox.HandoffTarget("item")
+	_, confirmErr := h.Service.confirmTodo(ctx, ref, "Duplicate", "", db.PersonalTodoFieldsEdit{}, nil)
+	_, _, handErr := h.Service.handOff(ctx, "item", handoffReq{Text: "Duplicate"})
+	for click, err := range map[string]error{"to-do": confirmErr, "hand-off": handErr} {
+		if want := i18n.Err("assistant-owner_promise.covered"); err == nil || err.Error() != want.Error() {
+			t.Errorf("the %s click did not recheck coverage: %v", click, err)
+		}
 	}
 	if err := h.Service.deleteTodo(ctx, request.ID); err != nil && !errors.Is(err, db.ErrTodoNotFound) {
 		t.Fatal(err)
@@ -138,7 +151,7 @@ func TestOwnerPromiseOneClickOnPostgres(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.inbox = newFakeInbox()
 	start := func() *Service {
-		s := New(Options{Hub: f, Store: func() Store { return database }, Logf: testLogf(t)})
+		s := newRuled(Options{Hub: f, Store: func() Store { return database }, Logf: testLogf(t)})
 		f.inbox.svc = s
 		return s
 	}
@@ -150,7 +163,7 @@ func TestOwnerPromiseOneClickOnPostgres(t *testing.T) {
 		At: time.Now().Add(-17 * time.Minute), Tags: []connectorwire.Tag{{Key: connectorwire.TagChat, Value: string(p.ChatID)}}}
 	ignored := thing
 	ignored.Last, ignored.Thread = "om_example_ignore", "owner-promise:ignore"
-	round := assistantwire.InboxRound{Sources: []assistantwire.InboxSource{{ID: "larkcli", Things: []connector.InboxThing{thing, ignored}}}}
+	round := assistantwire.InboxRound{Sources: []assistantwire.InboxSource{{ID: "larkcli", Trusted: true, Things: []connector.InboxThing{thing, ignored}}}}
 	if err := s.InboxCollected(ctx, round); err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +203,7 @@ func TestOwnerPromiseBorderlineClassificationUsesBoundedInput(t *testing.T) {
 	ctx := context.Background()
 	h := newInboxHub(t)
 	st := &ownerPromiseTestStore{inboxMemStore: h.st}
-	s := New(Options{Hub: h.f, Store: func() Store { return st }, Logf: testLogf(t)})
+	s := newRuled(Options{Hub: h.f, Store: func() Store { return st }, Logf: testLogf(t)})
 	h.in.svc = s
 	model, calls := captureModel(t, `{"status":"none"}`)
 	h.in.model = model
@@ -198,7 +211,7 @@ func TestOwnerPromiseBorderlineClassificationUsesBoundedInput(t *testing.T) {
 	thing := connector.InboxThing{Thread: "owner-promise:example", Kind: connectorwire.OwnerPromiseKind,
 		Last: "om_example_promise", OwnerPromise: p, Preview: "I've asked my AI to check.", Context: "Could you check this?",
 		At: time.Now().Add(-17 * time.Minute), Tags: []connectorwire.Tag{{Key: connectorwire.TagChat, Value: string(p.ChatID)}}}
-	round := assistantwire.InboxRound{Sources: []assistantwire.InboxSource{{ID: "larkcli", Things: []connector.InboxThing{thing}}}}
+	round := assistantwire.InboxRound{Sources: []assistantwire.InboxSource{{ID: "larkcli", Trusted: true, Things: []connector.InboxThing{thing}}}}
 	for range 2 {
 		if err := s.InboxCollected(ctx, round); err != nil {
 			t.Fatal(err)

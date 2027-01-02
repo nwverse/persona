@@ -6,16 +6,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inboxtranslate"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
-	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/workouts"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -24,7 +21,6 @@ import (
 type WorkoutsPorts = workoutsPorts
 
 type workoutsPorts struct {
-	HealthWorkoutReceived func(ctx context.Context, w assistantwire.StrengthWorkout) error
 	HealthWorkoutReport   func(ctx context.Context, id, language string) (assistantwire.StrengthReportPrompt, bool, error)
 	HealthClaimed         func(ctx context.Context) bool
 	HealthWorkoutsBlocked func(ctx context.Context) bool
@@ -45,7 +41,6 @@ func requireWorkoutsPorts(base platform.Base, routes platform.Routes, p Workouts
 	requirePorts("NewWorkouts",
 		portCheck{"Base", base != nil},
 		portCheck{"Routes", routes != nil},
-		portCheck{"HealthWorkoutReceived", p.HealthWorkoutReceived != nil},
 		portCheck{"HealthWorkoutReport", p.HealthWorkoutReport != nil},
 		portCheck{"HealthClaimed", p.HealthClaimed != nil},
 		portCheck{"HealthWorkoutsBlocked", p.HealthWorkoutsBlocked != nil},
@@ -66,9 +61,6 @@ var (
 	_ workouts.AuthorityPort = workoutsHost{}
 )
 
-func (h workoutsHost) HealthWorkoutReceived(ctx context.Context, w assistantwire.StrengthWorkout) error {
-	return h.workoutsPorts.HealthWorkoutReceived(ctx, w)
-}
 func (h workoutsHost) HealthWorkoutReport(ctx context.Context, id, language string) (assistantwire.StrengthReportPrompt, bool, error) {
 	return h.workoutsPorts.HealthWorkoutReport(ctx, id, language)
 }
@@ -78,23 +70,18 @@ func (h workoutsHost) HealthClaimed(ctx context.Context) bool {
 func (h workoutsHost) HealthWorkoutsBlocked(ctx context.Context) bool {
 	return h.workoutsPorts.HealthWorkoutsBlocked != nil && h.workoutsPorts.HealthWorkoutsBlocked(ctx)
 }
-func (h workoutsHost) ClaimedWorkoutReceipt(ctx context.Context, workoutID string) (bool, error) {
-	receipts, ok := h.workoutsPorts.HealthExtensions().(interface {
-		ClaimedWorkoutReceipt(context.Context, string) (bool, error)
+func (h workoutsHost) SubmitClaimedWorkout(ctx context.Context, report []byte) error {
+	submit, ok := h.workoutsPorts.HealthExtensions().(interface {
+		SubmitClaimedWorkout(context.Context, []byte) error
 	})
 	if !ok {
-		return false, errors.New("claimed Health workout receipts are unavailable")
+		return errors.New("claimed Health workouts are unavailable")
 	}
-	return receipts.ClaimedWorkoutReceipt(ctx, workoutID)
-}
-func (h workoutsHost) CommitClaimedWorkout(ctx context.Context, report []byte, taskID string) (bool, error) {
-	commit, ok := h.workoutsPorts.HealthExtensions().(interface {
-		CommitClaimedWorkout(context.Context, []byte, string) (bool, error)
-	})
-	if !ok {
-		return false, errors.New("claimed Health workout receipt is unavailable")
+	err := submit.SubmitClaimedWorkout(ctx, report)
+	if errors.Is(err, healthhost.ErrWorkoutRefused) {
+		return workouts.ErrInvalidReport
 	}
-	return commit.CommitClaimedWorkout(ctx, report, taskID)
+	return err
 }
 func (h workoutsHost) LockedSchedule(ctx context.Context) (*schedule.Schedule, error) {
 	return h.workoutsPorts.LockedSchedule(ctx)
@@ -152,33 +139,18 @@ func (h inboxTranslateHost) StoredMailTranslation(ctx context.Context, ref assis
 type MemoryDreamPorts = memoryDreamPorts
 
 type memoryDreamPorts struct {
-	Binding                 func(ctx context.Context) memorydream.Binding
-	ConversationAvailable   func(ctx context.Context, machine, id string) error
-	ConversationIDAvailable func(ctx context.Context, id string) error
-	ConversationRowSpace    func(ctx context.Context, row proto.Session) (string, bool)
-	HasBotInboxItem         func(ctx context.Context, target ownerstyle.Target, chats []*kb.Chat, targetIDs map[string]bool) bool
-	HistorySession          func(ctx context.Context, machine, sid string) (proto.Session, bool)
-	HoldDeletes             func() func()
-	InboxConfigFresh        func(ctx context.Context) (assistantwire.InboxConfig, error)
-	IsAssistantRow          func(c proto.Session) bool
-	JustMeNow               func(machine, session string) bool
-	KBWriteAllowed          func(ctx context.Context, text, session string) bool
-	Knowledge               func() *knowledge.Component
-	LogicalIndex            func() (map[[2]string]*db.LogicalConversation, error)
-	Models                  func() *models.Component
-	OriginBlocked           func(ctx context.Context, machine, session string, vis *assistantwire.InboxVisibilityConfig, devices []assistantwire.Device) bool
-	OwnerStyle              func() *ownerstyle.Component
-	PhysicalLogicalIndex    func(index map[[2]string]*db.LogicalConversation, machine, session string) (*db.LogicalConversation, error)
-	QueryInboxConfig        func(ctx context.Context) (assistantwire.InboxConfig, error)
-	ReadNotedSpaces         func(ctx context.Context, ids []string) (map[string]string, error)
-	ShadowedAssistant       func(ctx context.Context, machine, id string) bool
+	Binding               func(ctx context.Context) memorydream.Binding
+	ConversationAvailable func(ctx context.Context, machine, id string) (error, bool)
+	HistorySession        func(ctx context.Context, machine, sid string) (proto.Session, bool, bool)
+	KBWriteFacts          func(ctx context.Context, text, session string) (bool, bool, bool, bool, string)
+	OriginSpace           func(ctx context.Context, session string, direction func(string) string) (string, string, string)
 }
 
-// NewMemoryDream constructs memory dreaming on the root's narrow ports. Required platform and collaborator ports are
+// NewMemoryDream constructs memory dreaming on the root's narrow ports. Required platform and root ports are
 // verified at construction time so none can be silently dropped.
-func NewMemoryDream(base platform.Base, routes platform.Routes, p MemoryDreamPorts) *memorydream.Component {
+func NewMemoryDream(base platform.Base, routes platform.Routes, p MemoryDreamPorts, opts ...memorydream.Option) *memorydream.Component {
 	requireMemoryDreamPorts(base, routes, p)
-	return memorydream.New(memoryDreamHost{Base: base, Routes: routes, memoryDreamPorts: p})
+	return memorydream.New(memoryDreamHost{Base: base, Routes: routes, memoryDreamPorts: p}, opts...)
 }
 
 func requireMemoryDreamPorts(base platform.Base, routes platform.Routes, p MemoryDreamPorts) {
@@ -187,24 +159,9 @@ func requireMemoryDreamPorts(base platform.Base, routes platform.Routes, p Memor
 		portCheck{"Routes", routes != nil},
 		portCheck{"Binding", p.Binding != nil},
 		portCheck{"ConversationAvailable", p.ConversationAvailable != nil},
-		portCheck{"ConversationIDAvailable", p.ConversationIDAvailable != nil},
-		portCheck{"ConversationRowSpace", p.ConversationRowSpace != nil},
-		portCheck{"HasBotInboxItem", p.HasBotInboxItem != nil},
 		portCheck{"HistorySession", p.HistorySession != nil},
-		portCheck{"HoldDeletes", p.HoldDeletes != nil},
-		portCheck{"InboxConfigFresh", p.InboxConfigFresh != nil},
-		portCheck{"IsAssistantRow", p.IsAssistantRow != nil},
-		portCheck{"JustMeNow", p.JustMeNow != nil},
-		portCheck{"KBWriteAllowed", p.KBWriteAllowed != nil},
-		portCheck{"Knowledge", p.Knowledge != nil},
-		portCheck{"LogicalIndex", p.LogicalIndex != nil},
-		portCheck{"Models", p.Models != nil},
-		portCheck{"OriginBlocked", p.OriginBlocked != nil},
-		portCheck{"OwnerStyle", p.OwnerStyle != nil},
-		portCheck{"PhysicalLogicalIndex", p.PhysicalLogicalIndex != nil},
-		portCheck{"QueryInboxConfig", p.QueryInboxConfig != nil},
-		portCheck{"ReadNotedSpaces", p.ReadNotedSpaces != nil},
-		portCheck{"ShadowedAssistant", p.ShadowedAssistant != nil},
+		portCheck{"KBWriteFacts", p.KBWriteFacts != nil},
+		portCheck{"OriginSpace", p.OriginSpace != nil},
 	)
 }
 
@@ -219,54 +176,17 @@ var _ memorydream.Host = memoryDreamHost{}
 func (h memoryDreamHost) Binding(ctx context.Context) memorydream.Binding {
 	return h.memoryDreamPorts.Binding(ctx)
 }
-func (h memoryDreamHost) ConversationAvailable(ctx context.Context, machine, id string) error {
+func (h memoryDreamHost) ConversationAvailable(ctx context.Context, machine, id string) (error, bool) {
 	return h.memoryDreamPorts.ConversationAvailable(ctx, machine, id)
 }
-func (h memoryDreamHost) ConversationIDAvailable(ctx context.Context, id string) error {
-	return h.memoryDreamPorts.ConversationIDAvailable(ctx, id)
-}
-func (h memoryDreamHost) ConversationRowSpace(ctx context.Context, row proto.Session) (string, bool) {
-	return h.memoryDreamPorts.ConversationRowSpace(ctx, row)
-}
-func (h memoryDreamHost) HasBotInboxItem(ctx context.Context, target ownerstyle.Target, chats []*kb.Chat, targetIDs map[string]bool) bool {
-	return h.memoryDreamPorts.HasBotInboxItem(ctx, target, chats, targetIDs)
-}
-func (h memoryDreamHost) HistorySession(ctx context.Context, machine, sid string) (proto.Session, bool) {
+func (h memoryDreamHost) HistorySession(ctx context.Context, machine, sid string) (proto.Session, bool, bool) {
 	return h.memoryDreamPorts.HistorySession(ctx, machine, sid)
 }
-func (h memoryDreamHost) HoldDeletes() func() { return h.memoryDreamPorts.HoldDeletes() }
-func (h memoryDreamHost) InboxConfigFresh(ctx context.Context) (assistantwire.InboxConfig, error) {
-	return h.memoryDreamPorts.InboxConfigFresh(ctx)
+func (h memoryDreamHost) KBWriteFacts(ctx context.Context, text, session string) (bool, bool, bool, bool, string) {
+	return h.memoryDreamPorts.KBWriteFacts(ctx, text, session)
 }
-func (h memoryDreamHost) IsAssistantRow(c proto.Session) bool {
-	return h.memoryDreamPorts.IsAssistantRow(c)
-}
-func (h memoryDreamHost) JustMeNow(machine, session string) bool {
-	return h.memoryDreamPorts.JustMeNow(machine, session)
-}
-func (h memoryDreamHost) KBWriteAllowed(ctx context.Context, text, session string) bool {
-	return h.memoryDreamPorts.KBWriteAllowed(ctx, text, session)
-}
-func (h memoryDreamHost) Knowledge() *knowledge.Component { return h.memoryDreamPorts.Knowledge() }
-func (h memoryDreamHost) LogicalIndex() (map[[2]string]*db.LogicalConversation, error) {
-	return h.memoryDreamPorts.LogicalIndex()
-}
-func (h memoryDreamHost) Models() *models.Component { return h.memoryDreamPorts.Models() }
-func (h memoryDreamHost) OriginBlocked(ctx context.Context, machine, session string, vis *assistantwire.InboxVisibilityConfig, devices []assistantwire.Device) bool {
-	return h.memoryDreamPorts.OriginBlocked(ctx, machine, session, vis, devices)
-}
-func (h memoryDreamHost) OwnerStyle() *ownerstyle.Component { return h.memoryDreamPorts.OwnerStyle() }
-func (h memoryDreamHost) PhysicalLogicalIndex(index map[[2]string]*db.LogicalConversation, machine, session string) (*db.LogicalConversation, error) {
-	return h.memoryDreamPorts.PhysicalLogicalIndex(index, machine, session)
-}
-func (h memoryDreamHost) QueryInboxConfig(ctx context.Context) (assistantwire.InboxConfig, error) {
-	return h.memoryDreamPorts.QueryInboxConfig(ctx)
-}
-func (h memoryDreamHost) ReadNotedSpaces(ctx context.Context, ids []string) (map[string]string, error) {
-	return h.memoryDreamPorts.ReadNotedSpaces(ctx, ids)
-}
-func (h memoryDreamHost) ShadowedAssistant(ctx context.Context, machine, id string) bool {
-	return h.memoryDreamPorts.ShadowedAssistant(ctx, machine, id)
+func (h memoryDreamHost) OriginSpace(ctx context.Context, session string, direction func(string) string) (string, string, string) {
+	return h.memoryDreamPorts.OriginSpace(ctx, session, direction)
 }
 
 // RegisterWorkouts registers workout upload routes. It is called only while the Health module is enabled, matching

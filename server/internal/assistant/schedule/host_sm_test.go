@@ -191,7 +191,7 @@ func newServiceOnSM(t testing.TB, f *hubSM, st platform.Store) *Component {
 	l4.HandleCalls(f.call)
 	l4.HandleAppCalls(f.appCall)
 	mh := &modelsHostSM{&modelsHostST{tagsModelHost: &tagsModelHost{&modelsTestHost{base: l4.FakeBase}}, FakeBase: l4.FakeBase, schedule: c}}
-	m := models.New(mh)
+	m := models.New(mh, models.WithSchedule(func() models.ScheduleCollaborator { return mh }))
 	m.SetModelsSecret(secretkey.NewWithFallback(""))
 	m.ModelPickRoutes()
 	m.LastGoodRoutes()
@@ -325,9 +325,9 @@ func hideTestHubOnSM(t *testing.T, st platform.Store, aliases []models.ZshrcAlia
 			return aliases, nil
 		}
 		// No node is asked while the configuration lock is held (the import asks before it takes the lock).
-		free := s.host.Models().ModelsConfigState().Mu.TryLock()
+		free := s.modelsComp().ModelsConfigState().Mu.TryLock()
 		if free {
-			s.host.Models().UnlockModels()
+			s.modelsComp().UnlockModels()
 		}
 		mu.Lock()
 		asked = append(asked, machine)
@@ -397,14 +397,14 @@ func importWatchedSM(t *testing.T, s *Component) string {
 	ctx := context.Background()
 	var b strings.Builder
 	for _, id := range append(slices.Clone(models.ModelConfigIDs), "task.t1") {
-		r, err := s.host.Models().ModelRecord(ctx, id)
+		r, err := s.modelsComp().ModelRecord(ctx, id)
 		if err != nil {
 			t.Fatal(err)
 		}
 		raw, _ := json.Marshal(r)
 		b.WriteString(id + " " + string(raw) + "\n")
 	}
-	ps, _, err := s.host.Models().ReadModelProfiles(ctx)
+	ps, _, err := s.modelsComp().ReadModelProfiles(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

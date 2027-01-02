@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
@@ -20,6 +21,12 @@ import (
 // The tests below moved out of the assistant root package so their coverage lives with the placement component.
 // They drive the Service through the same MCP tool and HTTP surface external schedulers use.
 
+type queuePlanReroute struct {
+	FromMachine string `json:"from_machine"`
+	ToMachine   string `json:"to_machine"`
+	Reason      string `json:"reason"`
+}
+
 type queuePlanTask struct {
 	Machine              string                              `json:"machine"`
 	Cwd                  string                              `json:"cwd"`
@@ -27,6 +34,7 @@ type queuePlanTask struct {
 	Queue                *queuePlanQueue                     `json:"queue"`
 	PlacementConstraints *assistantwire.PlacementConstraints `json:"placement_constraints"`
 	Placement            *queuePlanAudit                     `json:"placement,omitempty"`
+	Reroute              *queuePlanReroute                   `json:"reroute,omitempty"`
 }
 
 type queuePlanQueue struct {
@@ -51,7 +59,12 @@ type queuePlacementRecord struct {
 
 func newQueuePlacementService(t *testing.T, health ...models.LauncherHealth) (*assistant.Service, *intTestHub, *intTestDevices, *intMemStore) {
 	t.Helper()
-	svc, hub, devs, st := newIntegrationService(t, map[string]any{"enabled": true}, health...)
+	return newQueuePlacementServiceAdm(t, map[string]any{"enabled": true}, nil, health...)
+}
+
+func newQueuePlacementServiceAdm(t *testing.T, adm map[string]any, seed func(*intMemStore), health ...models.LauncherHealth) (*assistant.Service, *intTestHub, *intTestDevices, *intMemStore) {
+	t.Helper()
+	svc, hub, devs, st := newIntegrationServiceSeeded(t, adm, seed, health...)
 	home := map[string]string{
 		"linux-idle":  "/home/linux",
 		"linux-heavy": "/home/linux",
@@ -357,6 +370,221 @@ func newQueuePlacementServiceFromStore(t *testing.T, hub *intTestHub, devs *intT
 	})
 }
 
+func TestProactiveSpillBeforeRefusalHonorsPlacementPins(t *testing.T) {
+	for _, tc := range []struct {
+		name, spill, policy, workspace, want                                  string
+		smallGap, dedicatedTarget, dedicatedSource, sourceOnly, sourceRefused bool
+	}{
+		{name: "clear winner moves", spill: "proactive", want: "linux-idle"},
+		{name: "small gap stays", spill: "proactive", want: "hub-box", smallGap: true},
+		{name: "fixed stays", spill: "proactive", policy: "fixed", want: "hub-box"},
+		{name: "existing workspace stays", spill: "proactive", workspace: "existing", want: "hub-box"},
+		{name: "off stays", spill: "off", want: "hub-box"},
+		{name: "on refusal stays before refusal", spill: "on_refusal", want: "hub-box"},
+		{name: "dedicated target stays isolated", spill: "proactive", want: "hub-box", dedicatedTarget: true},
+		{name: "dedicated source cannot spill", spill: "proactive", want: "hub-box", dedicatedSource: true, sourceRefused: true},
+		{name: "source only candidate list stays", spill: "proactive", want: "hub-box", sourceOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			adm := map[string]any{"enabled": true, "dynamic_slots": "on", "spill": tc.spill}
+			if tc.dedicatedTarget || tc.dedicatedSource {
+				id := "linux-idle"
+				if tc.dedicatedSource {
+					id = "hub-box"
+				}
+				adm["machines"] = map[string]any{id: map[string]any{"dedicated_capabilities": []string{"gpu"}}}
+			}
+			svc, hub, devs, st := newQueuePlacementServiceAdm(t, adm, nil)
+			devs.samples["hub-box"] = makeSample(6.5, 32, 12, 1)
+			if tc.smallGap {
+				devs.samples["linux-idle"] = makeSample(6.5, 32, 12, 1)
+			} else {
+				devs.samples["linux-idle"] = makeSample(0.5, 32, 12, 0)
+			}
+			task := map[string]any{
+				"title": "Portable admission check", "prompt": "Run the requested checks", "cwd": "/home/linux/repo",
+				"machine": "hub-box", "role": "worker", "readonly": true,
+				"goal": "Verify admission placement", "user_requested": true, "why": "Exercise dynamic spill",
+				"placement_constraints": map[string]any{"candidate_machines": []string{"hub-box", "linux-idle"}},
+			}
+			if tc.sourceOnly {
+				task["placement_constraints"] = map[string]any{"candidate_machines": []string{"hub-box"}}
+			}
+			if tc.dedicatedTarget {
+				delete(task, "placement_constraints")
+				for i := range hub.devices {
+					id := hub.devices[i].ID
+					if id != "hub-box" && id != "linux-idle" {
+						hub.devices[i].Reachable = false
+					}
+				}
+			}
+			if tc.policy != "" {
+				task["machine_policy"] = tc.policy
+			}
+			if tc.workspace == "existing" {
+				task["workspace"] = map[string]any{"existing": "/home/linux/repo"}
+			} else {
+				task["workspace"] = "none"
+			}
+			raw, err := json.Marshal(map[string]any{"tasks": []any{task}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			planID := startQueueTask(t, svc, st, string(raw))
+			if tc.sourceRefused {
+				tasks := queuePlanTasks(t, st, planID)
+				if len(tasks) != 1 || tasks[0].Machine != tc.want {
+					t.Fatalf("dedicated source moved: %+v", tasks)
+				}
+				return
+			}
+			waitQueueStart(t, hub, tc.want)
+			tasks := queuePlanTasks(t, st, planID)
+			if len(tasks) != 1 || tasks[0].Machine != tc.want {
+				t.Fatalf("persisted placement = %+v, want machine %q", tasks, tc.want)
+			}
+		})
+	}
+}
+
+func TestAdmissionSpillSameOSGuardAndRerouteTrail(t *testing.T) {
+	t.Run("linux target refuses cross-OS spill to darwin and stays queued", func(t *testing.T) {
+		svc, hub, devs, st := newQueuePlacementServiceAdm(t, map[string]any{
+			"enabled":       true,
+			"dynamic_slots": "on",
+			"spill":         "on_refusal",
+		}, nil)
+		// Overload linux-heavy and make all other Linux machines unreachable, leaving only darwin mac-1 healthy.
+		devs.samples["linux-heavy"] = makeSample(99.0, 32, 31, 16)
+		devs.samples["mac-1"] = makeSample(0.2, 32, 4, 0)
+		for i := range hub.devices {
+			if hub.devices[i].ID != "linux-heavy" && hub.devices[i].ID != "mac-1" {
+				hub.devices[i].Reachable = false
+			}
+		}
+		planID := startQueueTask(t, svc, st, `{"tasks":[{"title":"Linux build","prompt":"Run linux toolchain","machine":"linux-heavy","cwd":"~/repo","role":"worker","readonly":true,"goal":"Build","user_requested":true,"why":"Linux target"}]}`)
+		assertNoQueueStart(t, hub)
+		tasks := queuePlanTasks(t, st, planID)
+		if len(tasks) != 1 || tasks[0].Machine != "linux-heavy" || tasks[0].Reroute != nil {
+			t.Fatalf("linux task must not spill to darwin: %+v", tasks)
+		}
+	})
+
+	t.Run("darwin target refuses cross-OS spill to linux", func(t *testing.T) {
+		svc, hub, devs, st := newQueuePlacementServiceAdm(t, map[string]any{
+			"enabled":       true,
+			"dynamic_slots": "on",
+			"spill":         "on_refusal",
+		}, nil)
+		// Exhaust mac-1 memory so it refuses while linux-idle has plenty of headroom.
+		devs.samples["mac-1"] = makeSample(0.2, 16, 15, 4)
+		devs.samples["linux-idle"] = makeSample(0.2, 32, 4, 0)
+		for i := range hub.devices {
+			if hub.devices[i].ID != "mac-1" && hub.devices[i].ID != "linux-idle" {
+				hub.devices[i].Reachable = false
+			}
+		}
+		planID := startQueueTask(t, svc, st, `{"tasks":[{"title":"macOS build","prompt":"Run xcodebuild","machine":"mac-1","cwd":"~/repo","role":"worker","readonly":true,"goal":"Build","user_requested":true,"why":"macOS target"}]}`)
+		assertNoQueueStart(t, hub)
+		tasks := queuePlanTasks(t, st, planID)
+		if len(tasks) != 1 || tasks[0].Machine != "mac-1" || tasks[0].Reroute != nil {
+			t.Fatalf("darwin task must not spill to linux: %+v", tasks)
+		}
+	})
+
+	t.Run("linux target spills to same-OS linux candidate and persists reroute trail", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, policy string
+		}{
+			{"unset policy", ""},
+			{"explicit flexible", "flexible"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				svc, hub, devs, st := newQueuePlacementServiceAdm(t, map[string]any{
+					"enabled":       true,
+					"dynamic_slots": "on",
+					"spill":         "on_refusal",
+				}, nil)
+				devs.samples["linux-heavy"] = makeSample(99.0, 32, 31, 16)
+				devs.samples["linux-idle"] = makeSample(0.2, 32, 4, 0)
+				// mac-1 has even more headroom than linux-idle, proving the OS guard excludes it rather than luck.
+				devs.samples["mac-1"] = makeSample(0.1, 64, 4, 0)
+				for i := range hub.devices {
+					id := hub.devices[i].ID
+					if id != "linux-heavy" && id != "linux-idle" && id != "mac-1" {
+						hub.devices[i].Reachable = false
+					}
+				}
+				task := map[string]any{
+					"title": "Linux build", "prompt": "Run checks", "machine": "linux-heavy", "cwd": "~/repo",
+					"role": "worker", "readonly": true, "goal": "Build", "user_requested": true, "why": "Linux target",
+				}
+				if tc.policy != "" {
+					task["machine_policy"] = tc.policy
+				}
+				raw, err := json.Marshal(map[string]any{"tasks": []any{task}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				planID := startQueueTask(t, svc, st, string(raw))
+				waitQueueStart(t, hub, "linux-idle")
+				waitQueuePlacementChoice(t, st, planID, "linux-idle")
+				tasks := queuePlanTasks(t, st, planID)
+				if len(tasks) != 1 || tasks[0].Machine != "linux-idle" {
+					t.Fatalf("expected same-OS spill to linux-idle, got %+v", tasks)
+				}
+				if r := tasks[0].Reroute; r == nil || r.FromMachine != "linux-heavy" || r.ToMachine != "linux-idle" || r.Reason == "" {
+					t.Fatalf("persisted reroute trail missing or wrong: %+v", r)
+				}
+			})
+		}
+	})
+
+	t.Run("proactive spill skips higher-headroom darwin machine for linux task", func(t *testing.T) {
+		svc, hub, devs, st := newQueuePlacementServiceAdm(t, map[string]any{
+			"enabled":       true,
+			"dynamic_slots": "on",
+			"spill":         "proactive",
+		}, nil)
+		devs.samples["linux-heavy"] = makeSample(6.5, 32, 12, 1)
+		devs.samples["mac-1"] = makeSample(0.1, 64, 4, 0)
+		for i := range hub.devices {
+			if hub.devices[i].ID != "linux-heavy" && hub.devices[i].ID != "mac-1" {
+				hub.devices[i].Reachable = false
+			}
+		}
+		planID := startQueueTask(t, svc, st, `{"tasks":[{"title":"Linux proactive check","prompt":"Run checks","machine":"linux-heavy","cwd":"~/repo","role":"worker","readonly":true,"goal":"Verify","user_requested":true,"why":"Linux target"}]}`)
+		waitQueueStart(t, hub, "linux-heavy")
+		tasks := queuePlanTasks(t, st, planID)
+		if len(tasks) != 1 || tasks[0].Machine != "linux-heavy" || tasks[0].Reroute != nil {
+			t.Fatalf("proactive spill crossed OS boundary: %+v", tasks)
+		}
+	})
+
+	t.Run("explicit placement_constraints.os allows cross-OS spill when requested", func(t *testing.T) {
+		svc, hub, devs, st := newQueuePlacementServiceAdm(t, map[string]any{
+			"enabled":       true,
+			"dynamic_slots": "on",
+			"spill":         "on_refusal",
+		}, nil)
+		devs.samples["linux-heavy"] = makeSample(99.0, 32, 31, 16)
+		devs.samples["mac-1"] = makeSample(0.2, 32, 4, 0)
+		for i := range hub.devices {
+			if hub.devices[i].ID != "linux-heavy" && hub.devices[i].ID != "mac-1" {
+				hub.devices[i].Reachable = false
+			}
+		}
+		planID := startQueueTask(t, svc, st, `{"tasks":[{"title":"Explicit darwin fallback","prompt":"Run checks","machine":"linux-heavy","cwd":"~/repo","role":"worker","readonly":true,"goal":"Verify","user_requested":true,"why":"Allow macOS","placement_constraints":{"os":"darwin"}}]}`)
+		waitQueueStart(t, hub, "mac-1")
+		waitQueuePlacementChoice(t, st, planID, "mac-1")
+		tasks := queuePlanTasks(t, st, planID)
+		if len(tasks) != 1 || tasks[0].Machine != "mac-1" || tasks[0].Reroute == nil || tasks[0].Reroute.FromMachine != "linux-heavy" || tasks[0].Reroute.ToMachine != "mac-1" {
+			t.Fatalf("explicit placement_constraints.os did not allow spill to mac-1: %+v", tasks)
+		}
+	})
+}
+
 func TestPlacementAssignHardConstraintsAdmissionCASAndAudit(t *testing.T) {
 	svc, hub, devs, st := newQueuePlacementService(t)
 	activatePlacementLease(t, svc)
@@ -495,4 +723,170 @@ func TestPlacementAssignUnhealthyDefaultLauncherNamesResolvedLauncher(t *testing
 	if !strings.Contains(body, "claude") || strings.Contains(body, "Launcher  is") {
 		t.Fatalf("error must name the resolved claude launcher, got %q", body)
 	}
+}
+
+// These cases cover the two round-4 capacity classification fixes. They drive the real
+// placement fallback loop inside a synctest bubble so the 30-second retry cadence advances
+// without wall-clock sleeps.
+
+func queueTaskJSON(t *testing.T, st *intMemStore, planID string) []map[string]any {
+	t.Helper()
+	row, err := st.TaskPlan(context.Background(), planID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tasks []map[string]any
+	if err := json.Unmarshal(row.Tasks, &tasks); err != nil {
+		t.Fatal(err)
+	}
+	return tasks
+}
+
+func backdatePlacementQueue(t *testing.T, st *intMemStore, planID string, age time.Duration) {
+	t.Helper()
+	tasks := queueTaskJSON(t, st, planID)
+	q, ok := tasks[0]["queue"].(map[string]any)
+	if !ok {
+		t.Fatalf("queue missing before backdate: %+v", tasks[0])
+	}
+	q["queued_at"] = time.Now().Add(-age).UTC().Format(time.RFC3339Nano)
+	raw, err := json.Marshal(tasks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	row := st.plans[planID]
+	row.Tasks = raw
+	st.plans[planID] = row
+}
+
+func queueCapacityOnly(t *testing.T, st *intMemStore, planID string) (present, capacityOnly bool) {
+	t.Helper()
+	tasks := queueTaskJSON(t, st, planID)
+	q, ok := tasks[0]["queue"].(map[string]any)
+	if !ok {
+		return false, false
+	}
+	pw, _ := q["placement_wait"].(map[string]any)
+	capacityOnly, _ = pw["capacity_only"].(bool)
+	return true, capacityOnly
+}
+
+func runPlacementLoop(t *testing.T, svc *assistant.Service) (context.CancelFunc, <-chan struct{}) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		svc.Run(ctx)
+	}()
+	return cancel, done
+}
+
+func stopPlacementLoop(cancel context.CancelFunc, done <-chan struct{}) {
+	cancel()
+	<-done
+}
+
+// A physical total-memory floor (admission_memory_total) cannot free up, so a sole candidate
+// rejected for it keeps the ordinary 30-minute cap and fails the queue.
+func TestPlacementTotalMemoryFloorStillBounded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		adm := map[string]any{
+			"enabled":          true,
+			"min_memory_bytes": 2 * testGiB,
+			"adaptive_placement": map[string]any{
+				"enabled":                     true,
+				"heavy_min_total_bytes":       24 * testGiB,
+				"heavy_preferred_total_bytes": 48 * testGiB,
+			},
+		}
+		svc, hub, devs, st := newQueuePlacementServiceAdm(t, adm, nil)
+		devs.mu.Lock()
+		devs.samples["linux-idle"] = makeSample(0.2, 4, 1, 0)
+		devs.mu.Unlock()
+		_ = hub
+
+		planID := startQueueTask(t, svc, st, `{"tasks":[{"title":"Heavy build","prompt":"Run tests","cwd":"~/repo","role":"worker","readonly":true,"goal":"Build","user_requested":true,"why":"Heavy workload","placement_constraints":{"os":"linux","workload":"HEAVY","candidate_machines":["linux-idle"]}}]}`)
+		synctest.Wait()
+		if present, capacityOnly := queueCapacityOnly(t, st, planID); !present || capacityOnly {
+			t.Fatalf("total-memory refusal must not be capacity-only: present=%v capacity=%v", present, capacityOnly)
+		}
+
+		backdatePlacementQueue(t, st, planID, 31*time.Minute)
+		cancel, done := runPlacementLoop(t, svc)
+		defer stopPlacementLoop(cancel, done)
+		synctest.Wait()
+
+		if present, _ := queueCapacityOnly(t, st, planID); present {
+			t.Fatal("total-memory floor wait must fail at the ordinary 30m cap")
+		}
+	})
+}
+
+// When every machine lacks the default launcher, the relaxed second pass replaces it with an
+// installed launcher; first-pass launcher_missing hits must not make a later full-capacity
+// second pass look like a hard miss. The wait then stays open past 30m and starts once on recovery.
+func TestPlacementMissingDefaultLauncherSecondRoundCapacityWaits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		seed := func(st *intMemStore) {
+			if err := st.PutSetting(context.Background(), models.ModelRecordKey("agent.new"), models.ModelRecord{
+				Revision: 1,
+				Binding:  assistantwire.ModelBinding{Provider: "launcher.codex"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		svc, hub, devs, st := newQueuePlacementServiceAdm(t, map[string]any{"enabled": true}, seed)
+		// The configured default launcher (codex) is absent from every machine; claude remains the swap target.
+		hub.launchers["linux-idle"] = []proto.Launcher{{Name: "claude", Agent: "claude", Source: "persona"}}
+		hub.launchers["linux-heavy"] = []proto.Launcher{{Name: "claude", Agent: "claude", Source: "persona"}}
+		overloaded := func() {
+			devs.mu.Lock()
+			defer devs.mu.Unlock()
+			devs.samples["linux-idle"] = makeSample(99.0, 32, 4, 0)
+			devs.samples["linux-heavy"] = makeSample(99.0, 32, 4, 0)
+		}
+		healthy := func() {
+			devs.mu.Lock()
+			defer devs.mu.Unlock()
+			devs.samples["linux-idle"] = makeSample(0.5, 32, 6, 0)
+			devs.samples["linux-heavy"] = makeSample(0.5, 32, 6, 0)
+		}
+		overloaded()
+
+		planID := startQueueTask(t, svc, st, `{"tasks":[{"title":"Auto placed task","prompt":"Run the job","cwd":"~/repo","role":"worker","readonly":true,"goal":"Check","user_requested":true,"why":"Any Linux worker","placement_constraints":{"os":"linux","candidate_machines":["linux-idle","linux-heavy"]}}]}`)
+		synctest.Wait()
+		present, capacityOnly := queueCapacityOnly(t, st, planID)
+		if !present || !capacityOnly {
+			t.Fatalf("second-round capacity must classify capacity-only: present=%v capacity=%v", present, capacityOnly)
+		}
+
+		backdatePlacementQueue(t, st, planID, 31*time.Minute)
+		cancel, done := runPlacementLoop(t, svc)
+		defer stopPlacementLoop(cancel, done)
+		synctest.Wait()
+		if present, capacityOnly := queueCapacityOnly(t, st, planID); !present || !capacityOnly {
+			t.Fatalf("capacity wait must survive the old deadline: present=%v capacity=%v", present, capacityOnly)
+		}
+
+		healthy()
+		synctest.Wait()
+
+		select {
+		case <-hub.sessionStartCh:
+		case <-time.After(60 * time.Second):
+			t.Fatal("recovered capacity must start the task")
+		}
+		hub.mu.Lock()
+		starts := len(hub.sessionStarts)
+		hub.mu.Unlock()
+		if starts != 1 {
+			t.Fatalf("session.start calls = %d, want exactly 1", starts)
+		}
+		if present, _ := queueCapacityOnly(t, st, planID); present {
+			t.Fatal("task must leave the placement queue after recovery")
+		}
+	})
 }

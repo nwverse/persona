@@ -44,6 +44,7 @@ extension AppModel {
     @discardableResult
     func settleSend(_ key: SessionKey, _ id: UUID, _ outcome: SendOutcome) -> SendOutcome? {
         guard !isDeletedConversation(key) else { return nil }
+        defer { if botBlocks.shuts(chat: key) { stopOutbox(key) } } // it does not wait for a blocked bot
         let store = chat(key)
         // Echo can remove the pending bubble before the HTTP response. Its acknowledgement must not disappear.
         store.settleSendFeedback(id, state: outcome.state)
@@ -184,7 +185,11 @@ extension AppModel {
     /// and after each catch-up: the hub could not be asked, or was still at it.
     func askAboutFailed() {
         for (key, store) in chats where isLive(key.group) {
-            for message in store.pending where message.state == .failed && message.wordsSeen == true { Task { await askAboutFailed(key, message.id) } }
+            // The chat of a blocked bot is not read, so no copy comes: the hub's receipt alone tells of a message there.
+            let shut = botBlocks.shuts(chat: key)
+            for message in store.pending where message.state == .failed && (message.wordsSeen == true || shut && message.mayHaveArrived == true) {
+                Task { await askAboutFailed(key, message.id) }
+            }
         }
     }
 
@@ -395,7 +400,7 @@ extension AppModel {
     }
 
     private func outboxCanFlush(_ key: SessionKey, _ store: ChatStore) -> Bool {
-        guard latest(key)?.unlisted != true, nextWaiting(key, store) != nil,
+        guard latest(key)?.unlisted != true, !botBlocks.shuts(chat: key), nextWaiting(key, store) != nil,
               effortRequests[key] == nil, latest(key)?.pendingEffort == nil else { return false }
         return !store.pending.contains { $0.state == .sending && $0.requiredEffort != nil }
     }

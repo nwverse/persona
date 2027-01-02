@@ -2,7 +2,7 @@ package relaypriority
 
 import "encoding/json"
 
-// digestSignalsShape is the subset of a superviseSignal the relay parameter layer needs from an encoded digest.
+// digestSignalsShape is the subset of a supervisequeue.Signal the relay parameter layer needs from an encoded digest.
 type digestSignalsShape struct {
 	InterruptAttempted bool `json:"interrupt_attempted"`
 }

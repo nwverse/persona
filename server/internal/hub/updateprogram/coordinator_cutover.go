@@ -2,6 +2,7 @@ package updateprogram
 
 import (
 	"context"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
@@ -30,7 +31,7 @@ func (u *coordinator) switchControlled(p update.Pending) error {
 		ForceRequested:   u.ForceRequested,
 		RequestStop:      u.hub.Stop(),
 		StartWatch:       u.StartWatch,
-		VerifyIdleRoster: func() error { return u.hub.Activity.CheckIdle(true) },
+		VerifyIdleRoster: func() error { return u.hub.Activity.CheckIdle(true, time.Time{}) },
 		BusyErr:          ErrUpdateBusy,
 	}, p)
 }

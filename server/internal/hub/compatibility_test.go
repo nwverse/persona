@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/hub/push"
 )
 
 // compat.TestCleanHeaders covers the values; this covers that both entry points clean every contract header.
@@ -32,18 +33,22 @@ func TestContractHeaderAdmissionAndConflict(t *testing.T) {
 
 func TestPushStartUsesPersistedDeviceCapability(t *testing.T) {
 	p := startPayload(FleetState{NeedsYou: 1}, time.Unix(1, 0), false)
-	old := compatibleStartPayload(Device{}, p)
+	old := compatibleStartPayload(push.Device{}, p)
 	if old["aps"].(map[string]any)["attributes-type"] != "JarvisActivityAttributes" {
 		t.Fatal(old)
 	}
 	if p["aps"].(map[string]any)["attributes-type"] != "PersonaActivityAttributes" {
 		t.Fatal("shared payload mutated")
 	}
-	current := compatibleStartPayload(Device{Features: []string{compat.Feature}}, p)
+	current := compatibleStartPayload(push.Device{Features: []string{compat.Feature}}, p)
 	if current["aps"].(map[string]any)["attributes-type"] != "PersonaActivityAttributes" {
 		t.Fatal(current)
 	}
-	if got := cleanFeatures([]string{compat.Feature, "unknown"}); len(got) != 1 || got[0] != compat.Feature {
-		t.Fatal(got)
+	h := newTestHub(t)
+	if err := register(h.push, push.Device{DeviceID: "phone", APNSToken: "token", Features: []string{compat.Feature, "unknown"}}); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := h.push.DeviceByID("phone"); len(d.Features) != 1 || d.Features[0] != compat.Feature {
+		t.Fatal(d.Features)
 	}
 }

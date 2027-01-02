@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -27,7 +28,12 @@ var invalidGrantCodes = map[int]bool{20037: true, 20064: true, 20073: true, 2007
 var tokenRefusedCodes = map[int]bool{99991661: true, 99991663: true, 99991664: true, 99991668: true, 99991677: true}
 
 // codeRateLimited is the gateway's "too many requests" code, which older endpoints answer with HTTP 400.
-const codeRateLimited = 99991400
+const (
+	codeRateLimited           = 99991400
+	codeMonthlyQuotaExceeded  = 99991403
+	codeOpRateLimited         = 230429
+	codePlatformInternalError = 99991500
+)
 
 // answerLimit bounds what is read of any answer: token and user-info answers are small.
 const answerLimit = 1 << 20
@@ -40,6 +46,18 @@ var userInfoBackoff = []time.Duration{300 * time.Millisecond, time.Second}
 
 // userInfoMostWait is the longest wait a rate limit may ask for before a user-info read gives up.
 const userInfoMostWait = 30 * time.Second
+
+// tenantTokenAttempts, tenantTokenBackoff, and tenantTokenMostWait bound retries for transient
+// TenantToken failures (5xx, 429, 99991400, 230429, 99991500, transport errors).
+const (
+	tenantTokenAttempts = 3
+	tenantTokenMostWait = 30 * time.Second
+)
+
+var (
+	tenantTokenBackoff = []time.Duration{200 * time.Millisecond, 500 * time.Millisecond}
+	tenantTokenSleep   = sleepCtx
+)
 
 type tokenAnswer struct {
 	Credentials
@@ -218,14 +236,16 @@ func (u *Client) tokenError(op string, status int, h http.Header, a tokenAnswer)
 func (u *Client) statusError(op string, status int, h http.Header, code int) *Error {
 	e := &Error{Kind: wire.ErrKindOther, Op: op, Code: code, Msg: fmt.Sprintf("HTTP %d, code %d", status, code)}
 	switch {
-	case status == http.StatusTooManyRequests || code == codeRateLimited:
+	case status == http.StatusTooManyRequests || code == codeRateLimited || code == codeOpRateLimited:
 		e.Kind = wire.ErrKindRateLimited
 		e.RetryAfter = retryAfter(h, u.now())
-	case status >= 500:
+	case status >= 500 || code == codePlatformInternalError:
 		e.Kind = wire.ErrKindTransient
 	}
 	return e
 }
+
+const maxDurationSeconds = math.MaxInt64 / int64(time.Second)
 
 // retryAfter is the wait a throttled answer asks for: the gateway's x-ogw-ratelimit-reset (seconds until its window
 // resets) or a standard Retry-After (seconds or HTTP-date), whichever is longer; 0 when neither says.
@@ -236,8 +256,8 @@ func retryAfter(h http.Header, now time.Time) time.Duration {
 		if v == "" {
 			continue
 		}
-		if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
-			after = max(after, time.Duration(secs)*time.Second)
+		if d, ok := parseDeltaSeconds(v); ok {
+			after = max(after, d)
 			continue
 		}
 		if k == "Retry-After" {
@@ -247,6 +267,27 @@ func retryAfter(h http.Header, now time.Time) time.Duration {
 		}
 	}
 	return after
+}
+
+func parseDeltaSeconds(v string) (time.Duration, bool) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0, false
+	}
+	secs, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(v, "-") {
+			return time.Duration(math.MaxInt64), true
+		}
+		return 0, false
+	}
+	if secs <= 0 {
+		return 0, true
+	}
+	if secs >= maxDurationSeconds {
+		return time.Duration(math.MaxInt64), true
+	}
+	return time.Duration(secs) * time.Second, true
 }
 
 // identify reads whose token tok is (user_info) into it. A transient failure or a rate limit is tried again after a

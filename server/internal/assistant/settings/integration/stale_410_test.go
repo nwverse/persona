@@ -13,19 +13,35 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/convpins/pintest"
 	g "github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/featurechoice/choicetest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+// skipWithoutLarkLayer guards the Feishu card-callback assertions: in the persona_core_only build the lark module is
+// compiled out and the assistant serves larkhost.None, so those callbacks cannot exist. The same cases run fully in
+// the normal build.
+func skipWithoutLarkLayer(t *testing.T) {
+	t.Helper()
+	if !larkhost.InBuild(moduleswitch.Set{}) {
+		t.Skip("lark module is not in this build")
+	}
+}
 
 type stale410Outcome struct {
 	status string
@@ -46,7 +62,7 @@ func newStale410Store(t *testing.T) *stale410Store {
 		outcomes:     map[string]stale410Outcome{},
 	}
 	auto := false
-	g.Put(t, st, settings.ProfileKey, assistant.Settings{PinnedDirectionsMigrated: true, AutoApproveReversibleSettings: &auto})
+	g.Put(t, st, settings.ProfileKey, assistant.Settings{Permissions: savedtest.With(permissions.Settings{}, "auto_approve_reversible_settings", &auto), Lists: pintest.Migrated()})
 	return st
 }
 
@@ -311,7 +327,7 @@ func TestStaleResolveHTTP410ConcurrentDoubleClickAndPostFinish(t *testing.T) {
 		close(enteredApply)
 		<-releaseApply
 		// Mutate profile while Click 1 is inside op.Apply so CAS loses with ErrStale.
-		g.Put(t, st, settings.ProfileKey, assistant.Settings{PinnedDirectionsMigrated: true, UILabs: w.UILabs{MainContextMenu: w.LabOff}})
+		g.Put(t, st, settings.ProfileKey, assistant.Settings{Features: choicetest.Labs(w.UILabs{MainContextMenu: w.LabOff}), Lists: pintest.Migrated()})
 	}
 
 	type httpRes struct {
@@ -368,12 +384,13 @@ func TestStaleResolveHTTP410ConcurrentDoubleClickAndPostFinish(t *testing.T) {
 }
 
 func TestStaleResolveChannelCallbackAndPostFinishSecondClick(t *testing.T) {
+	skipWithoutLarkLayer(t)
 	st := newStale410Store(t)
 	env := newStale410BusEnv(t, st)
 	card, done := env.pendingMenu(t, t.Context(), menuSet)
 
 	// Make the pending approval stale before the channel callback runs.
-	g.Put(t, st, settings.ProfileKey, assistant.Settings{PinnedDirectionsMigrated: true, UILabs: w.UILabs{MainContextMenu: w.LabOff}})
+	g.Put(t, st, settings.ProfileKey, assistant.Settings{Features: choicetest.Labs(w.UILabs{MainContextMenu: w.LabOff}), Lists: pintest.Migrated()})
 
 	ev, err := json.Marshal(map[string]any{
 		"action":  map[string]any{"value": map[string]any{"a": "ix", "id": card.ID, "allow": "1"}},
@@ -443,22 +460,25 @@ func TestCallerGoneOutcomePreservesReasonAndNoCheckmark(t *testing.T) {
 	code, body := env.httpResolve(t, card.ID, "zh-Hans", `{"allow":true}`)
 	assertGone410Body(t, "late caller_gone HTTP", code, body, "approval_cancelled", "caller_gone", "未执行（发起方已停止等待）")
 
-	// A late channel callback also surfaces caller_gone warning without checkmark.
-	ev, _ := json.Marshal(map[string]any{
-		"action":  map[string]any{"value": map[string]any{"a": "ix", "id": card.ID, "allow": "1"}},
-		"context": map[string]any{"open_message_id": "om_cg_cb", "open_chat_id": "oc_cg"},
+	t.Run("late channel callback after caller gone", func(t *testing.T) {
+		skipWithoutLarkLayer(t)
+		// A late channel callback also surfaces caller_gone warning without checkmark.
+		ev, _ := json.Marshal(map[string]any{
+			"action":  map[string]any{"value": map[string]any{"a": "ix", "id": card.ID, "allow": "1"}},
+			"context": map[string]any{"open_message_id": "om_cg_cb", "open_chat_id": "oc_cg"},
+		})
+		resp, err := env.svc.FeishuAction(t.Context(), assistant.FeishuAction{Event: ev, Action: "owner_cg"})
+		if err != nil || resp == nil || resp.Toast == nil || resp.Card == nil {
+			t.Fatalf("FeishuAction caller_gone = (%+v, %v)", resp, err)
+		}
+		if resp.Toast.Type != "warning" || resp.Toast.Content != "Not applied (caller stopped waiting)" {
+			t.Fatalf("caller_gone toast = %+v", resp.Toast)
+		}
+		rawCard, _ := json.Marshal(resp.Card.Data)
+		if cs := string(rawCard); strings.Contains(cs, "✓") || strings.Contains(cs, "Dismissed") || !strings.Contains(cs, "Not applied (caller stopped waiting)") {
+			t.Fatalf("caller_gone card = %s", cs)
+		}
 	})
-	resp, err := env.svc.FeishuAction(t.Context(), assistant.FeishuAction{Event: ev, Action: "owner_cg"})
-	if err != nil || resp == nil || resp.Toast == nil || resp.Card == nil {
-		t.Fatalf("FeishuAction caller_gone = (%+v, %v)", resp, err)
-	}
-	if resp.Toast.Type != "warning" || resp.Toast.Content != "Not applied (caller stopped waiting)" {
-		t.Fatalf("caller_gone toast = %+v", resp.Toast)
-	}
-	rawCard, _ := json.Marshal(resp.Card.Data)
-	if cs := string(rawCard); strings.Contains(cs, "✓") || strings.Contains(cs, "Dismissed") || !strings.Contains(cs, "Not applied (caller stopped waiting)") {
-		t.Fatalf("caller_gone card = %s", cs)
-	}
 }
 
 func TestConcurrentDoubleClickSuccessReturnsIdempotent200(t *testing.T) {
@@ -547,7 +567,7 @@ func TestOneShotPreparedApprovalRefusesStaleAndExpiredAllow(t *testing.T) {
 				t.Fatalf("session %q card.CanClarify = %v, want %v", session, card.CanClarify, wantClarify)
 			}
 			// Mutate profile while the card is pending so Apply fails with ErrStale.
-			g.Put(t, st, settings.ProfileKey, assistant.Settings{PinnedDirectionsMigrated: true, UILabs: w.UILabs{MainContextMenu: w.LabOff}})
+			g.Put(t, st, settings.ProfileKey, assistant.Settings{Features: choicetest.Labs(w.UILabs{MainContextMenu: w.LabOff}), Lists: pintest.Migrated()})
 
 			code, body := env.httpResolve(t, card.ID, "en", `{"allow":true}`)
 			assertGone410Body(t, session+" stale allow", code, body, "approval_stale", "stale", "Not applied (request is no longer current)")

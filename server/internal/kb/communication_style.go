@@ -365,8 +365,13 @@ func (s *Store) noteCommunicationStyle(kind, id string, hasStyle bool) {
 }
 
 func (s *Store) probeEntityCommunicationStyle(kind, id string) bool {
-	raw, ok, err := readRegularFileStrict(s.path(kind, id, "meta.json"))
-	if err != nil || !ok || !maybeHasCommStyleJSON(raw) {
+	path := s.path(kind, id, "meta.json")
+	raw, ok, err := readRegularFileStrict(path)
+	if err != nil || !ok {
+		return false
+	}
+	raw, err = s.openFileIfSealed(path, raw)
+	if err != nil || !maybeHasCommStyleJSON(raw) {
 		return false
 	}
 	var probe struct {
@@ -499,6 +504,8 @@ func (e *Engine) ApplyCommunicationStyle(kind, id, expectedCurrent, style string
 		return false, nil
 	}
 	wantCur := SanitizeCommunicationStyle(expectedCurrent)
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 

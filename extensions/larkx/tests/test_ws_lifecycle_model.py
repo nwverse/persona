@@ -88,6 +88,9 @@ class TaskTracker:
         class Proxy:
             CancelledError = real_asyncio.CancelledError
             FIRST_COMPLETED = real_asyncio.FIRST_COMPLETED
+            Queue = real_asyncio.Queue
+            QueueEmpty = real_asyncio.QueueEmpty
+            QueueFull = real_asyncio.QueueFull
 
             def create_task(self, coro, *args, **kwargs):
                 task = real_asyncio.create_task(coro, *args, **kwargs)
@@ -144,30 +147,36 @@ class TaskTracker:
 
 
 class ScriptedWebSocket:
-    def __init__(self, script, clock, stop, client):
+    def __init__(self, script, clock, stop, client, on_failure=None):
         self.script = script
         self.clock = clock
         self.stop = stop
         self.client = client
+        self.on_failure = on_failure
         self.last_spec = {}
         self.exited = False
         self._index = 0
 
     async def __aenter__(self):
-        self.client.ws = self
-        mode = self.script.get("connect", "ok")
-        if self.script.get("connect_advance"):
-            self.clock.advance(self.script["connect_advance"])
-        if mode == "stop":
-            self.stop.set()
-        elif mode == "error":
-            raise ConnectionError("SECRET_CONNECT_FAILED")
-        elif mode == "auth_error":
-            raise FakeAuthExpired("connect expired")
-        elif mode == "stop_error":
-            self.stop.set()
-            raise ConnectionError("SECRET_CONNECT_STOP_FAILED")
-        return self
+        try:
+            self.client.ws = self
+            mode = self.script.get("connect", "ok")
+            if self.script.get("connect_advance"):
+                self.clock.advance(self.script["connect_advance"])
+            if mode == "stop":
+                self.stop.set()
+            elif mode == "error":
+                raise ConnectionError("SECRET_CONNECT_FAILED")
+            elif mode == "auth_error":
+                raise FakeAuthExpired("connect expired")
+            elif mode == "stop_error":
+                self.stop.set()
+                raise ConnectionError("SECRET_CONNECT_STOP_FAILED")
+            return self
+        except BaseException as error:
+            if self.on_failure is not None:
+                self.on_failure(isinstance(error, FakeAuthExpired))
+            raise
 
     async def __aexit__(self, *exc):
         self.exited = True
@@ -280,14 +289,60 @@ class ScriptedClient:
     def spec(self):
         return getattr(self.ws, "last_spec", {}) or {}
 
-    def mode(self, key):
-        return self.spec().get(key, self.script.get(key, "ok"))
+    def _frames(self):
+        return self.script.get("frames") or []
+
+    def _spec_for_sid(self, sid):
+        # ACKs run in the receive task, but resolve the frame by sid so the mode stays correct even if processing
+        # lags behind while the consumer queue is drained.
+        sid = str(sid or "")
+        for spec in self._frames():
+            if str(spec.get("sid") or "") == sid:
+                return spec
+        return self.spec()
+
+    def _spec_for_api(self, name, payload):
+        # HTTP pulls run in the consumer task after later frames were read; associate the call with its own frame.
+        payload = payload or {}
+        if name == "improto.PullPacketsBySidsRequest":
+            ids = {str(s) for s in payload.get("sids") or []}
+            for spec in self._frames():
+                # The scripted pull frame carries the inner improto sid "s_pull" while the outer packet sid differs.
+                if str(spec.get("sid") or "") in ids or spec.get("kind") == "pull":
+                    return spec
+        elif name == "messages.PullMessagesByIdsRequest":
+            ids = {str(i) for i in payload.get("messageIds") or []}
+            for spec in self._frames():
+                kind = spec.get("kind")
+                if kind == "batch_last" and "201" in ids:
+                    return spec
+                if kind == "batch_pull" and "202" in ids:
+                    return spec
+        return self.spec()
+
+    def _spec_for_message(self, message_id):
+        mid = str(message_id or "")
+        for spec in self._frames():
+            if str(spec.get("msg_id") or "") == mid:
+                return spec
+            kind = spec.get("kind")
+            if kind == "batch_last" and mid == "201":
+                return spec
+            if kind == "batch_pull" and mid in ("201", "202"):
+                return spec
+            if kind == "pull" and mid == "m_pulled":
+                return spec
+        return self.spec()
+
+    def _mode_of(self, spec, key):
+        return spec.get(key, self.script.get(key, "ok"))
 
     async def send_ack(self, ws, sid):
         self.acks.append(sid)
-        for _ in range(int(self.spec().get("ack_yield", 0))):
+        spec = self._spec_for_sid(sid)
+        for _ in range(int(spec.get("ack_yield", 0))):
             await asyncio.sleep(0)
-        mode = self.mode("ack_mode")
+        mode = self._mode_of(spec, "ack_mode")
         if mode == "stop":
             self.stop.set()
         elif mode == "error":
@@ -297,7 +352,8 @@ class ScriptedClient:
 
     def api(self, name, payload):
         self.api_calls.append(name)
-        mode = self.mode("api_mode")
+        spec = self._spec_for_api(name, payload)
+        mode = self._mode_of(spec, "api_mode")
         if mode == "stop":
             self.stop.set()
         elif mode == "error":
@@ -361,10 +417,11 @@ class ModelRunner:
         self.tracker = TaskTracker(asyncio, self.stop)
         self.states = []
         self.delivered = []
-        self.durations = []
-        self.stop_at_down = []
-        self.attempt_index = -1
         self.up_times = []
+        # (duration, stop_set_at_end) for every attempt that reached the backoff wait, including connect failures.
+        self.attempt_records = []
+        self.attempt_began = None
+        self.attempt_index = -1
         self.stderr = io.StringIO()
         self.escaped = None
         self.cancelled_error = None
@@ -372,21 +429,27 @@ class ModelRunner:
     def on_link(self, state):
         self.states.append(state)
         if state == "up":
-            self.attempt_index += 1
-            attempts = self.scenario["attempts"]
-            self.client.script = attempts[min(self.attempt_index, len(attempts) - 1)]
+            # Script selection happens in connect() now: "up" is reported only after the handshake succeeded.
             self.up_times.append(self.clock.now)
             if self.client.script.get("stop_on_up"):
                 self.stop.set()
         elif state == "down":
-            self.durations.append(self.clock.now - self.up_times[-1])
+            duration = self.clock.now - (self.attempt_began if self.attempt_began is not None else self.up_times[-1])
             if self.client.script.get("stop_on_down"):
                 self.stop.set()
-            self.stop_at_down.append(self.stop.is_set())
+            self.attempt_records.append((duration, self.stop.is_set()))
+
+    def _record_connect_failure(self, auth_expired=False):
+        # An auth failure terminates listen without a backoff wait, so it is not part of the sleep sequence.
+        if auth_expired:
+            return
+        began = self.attempt_began if self.attempt_began is not None else self.clock.now
+        self.attempt_records.append((self.clock.now - began, self.stop.is_set()))
 
     def on_message(self, message):
         self.delivered.append(message["id"])
-        mode = self.client.mode("deliver_mode")
+        spec = self.client._spec_for_message(message["id"])
+        mode = self.client._mode_of(spec, "deliver_mode")
         if mode == "stop":
             self.stop.set()
         elif mode == "error":
@@ -395,8 +458,15 @@ class ModelRunner:
             raise FakeAuthExpired("deliver expired")
 
     def connect(self, url):
-        ws = ScriptedWebSocket(self.client.script, self.clock, self.stop, self.client)
-        if self.client.script.get("connect", "ok") in ("ok", "stop"):
+        # Select the script before the handshake: on_link("up") now fires only after __aenter__ succeeds.
+        self.attempt_index += 1
+        attempts = self.scenario["attempts"]
+        script = attempts[min(self.attempt_index, len(attempts) - 1)]
+        self.client.script = script
+        self.attempt_began = self.clock.now
+        ws = ScriptedWebSocket(script, self.clock, self.stop, self.client,
+                               on_failure=self._record_connect_failure)
+        if script.get("connect", "ok") in ("ok", "stop"):
             self.client.connected += 1
         return ws
 
@@ -430,16 +500,24 @@ class ModelRunner:
             tc.assertNotIsInstance(report["error"], asyncio.CancelledError)
         tc.assertTrue(all(task.done() for task in self.tracker.tasks), "a tracked task is not done")
         tc.assertEqual(sum(report["tasks"] for report in reports),
-                       len(reports) + 2 * self.client.connected,
-                       "task accounting mismatch (receive+heartbeat per connection, one runner task per attempt)")
+                       len(reports) + 3 * self.client.connected,
+                       "task accounting mismatch (receive+heartbeat+process per connection, one runner task per attempt)")
         states = self.states
-        tc.assertEqual(len(states) % 2, 0, "on_link must pair up with down/expired: %r" % (states,))
-        tc.assertTrue(all(state == "up" for state in states[0::2]), "on_link must start each pair with up: %r" % (states,))
-        toggles = states[1::2]
-        tc.assertTrue(all(state in ("down", "expired") for state in toggles), "bad on_link state: %r" % (states,))
-        if "expired" in toggles:
-            tc.assertEqual(toggles[-1], "expired", "state reported after expired: %r" % (states,))
-            tc.assertEqual(toggles.count("expired"), 1)
+        # Each "up" starts a pair ended by "down"/"expired; a lone terminal "expired" means auth failed during connect.
+        index = 0
+        while index < len(states):
+            state = states[index]
+            if state == "up":
+                tc.assertTrue(index + 1 < len(states), "on_link up must terminate: %r" % (states,))
+                tc.assertIn(states[index + 1], ("down", "expired"), "bad on_link state: %r" % (states,))
+                index += 2
+            else:
+                tc.assertEqual(state, "expired", "only up/expired may be unpaired: %r" % (states,))
+                tc.assertEqual(index, len(states) - 1, "expired must be terminal: %r" % (states,))
+                index += 1
+        if "expired" in states:
+            tc.assertEqual(states[-1], "expired", "state reported after expired: %r" % (states,))
+            tc.assertEqual(states.count("expired"), 1)
         if expect_expired:
             tc.assertTrue(states and states[-1] == "expired", "AuthExpired must report expired last: %r" % (states,))
             tc.assertFalse(self.stop.is_set(), "expired path must terminate listen without stop")
@@ -449,7 +527,7 @@ class ModelRunner:
         tc.assertLessEqual(self.client.connected, len(reports))
         wait = 1
         expected_sleeps = []
-        for duration, stopped in zip(self.durations, self.stop_at_down):
+        for duration, stopped in self.attempt_records:
             if duration > real.STEADY_SECONDS:
                 wait = 1
             if not stopped:
@@ -677,7 +755,8 @@ class WsLifecycleModelTest(unittest.TestCase):
         runner = self.run_scenario(scenario)
         runner.check(self, False, [])
         self.assertEqual(runner.stop.slept, [1, 2, 4, 8, 16, 32, 60, 60, 1, 2])
-        self.assertEqual(runner.states, ["up", "down"] * len(attempts))
+        # The eight failed handshakes and the final failed connect emit no link event; the one steady connection pairs.
+        self.assertEqual(runner.states, ["up", "down"])
 
     def test_stop_injection_at_every_stage_cleans_up(self):
         stages = ["before_start", "up", "connect", "frame", "ack", "pull", "deliver",
@@ -690,9 +769,8 @@ class WsLifecycleModelTest(unittest.TestCase):
                 runner.check(self, expect_expired, expected)
                 self.assertTrue(runner.stop.is_set(), "stop must be set for stage %s" % stage)
                 if stage != "before_start":
-                    self.assertEqual(runner.states[-1], "down")
-                    self.assertEqual(runner.states.count("up"), len(runner.stop.slept) + 1,
-                                     "no reconnect may start after stop")
+                    # Earlier attempts fail the handshake and emit no link event; only the final connection is up then down.
+                    self.assertEqual(runner.states, ["up", "down"], stage)
                 else:
                     self.assertEqual(runner.states, [])
                     self.assertEqual(runner.stop.slept, [])
@@ -714,7 +792,7 @@ class WsLifecycleModelTest(unittest.TestCase):
         self.assertEqual(found, BAD_FRAME_STAGES, output)
         self.assertEqual(runner.client.api_calls.count("improto.PullPacketsBySidsRequest"), 1)
         self.assertEqual(runner.client.api_calls.count("messages.PullMessagesByIdsRequest"), 1)
-        self.assertEqual(runner.tracker.run_reports[0]["tasks"], 3)
+        self.assertEqual(runner.tracker.run_reports[0]["tasks"], 4)
         self.assertEqual(runner.client.heartbeat_stopped, 1)
 
     def test_heartbeat_auth_expired_terminates_without_reconnect(self):

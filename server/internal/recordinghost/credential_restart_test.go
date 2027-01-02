@@ -45,13 +45,16 @@ func TestCredentialRebindsAfterTheProgramCrashes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	instances := &procHost{}
+	instances := &procHost{fakeHost: fakeHost{pkg: recordingPackage(t, extension.SourceBuiltin)}}
 	svc := New(moduleID, shortTempDir(t), WithInstances(instances), WithLogf(t.Logf))
 	spec := host.Spec{ID: moduleID, Name: moduleID, Command: self, RPC: true, Startup: true, Env: []string{"PERSONA_TEST_PLUGIN=credential"},
 		Init: func(context.Context) (extension.InitializeParams, error) {
 			return extension.InitializeParams{Extension: extension.ExtensionInfo{ID: moduleID, Version: "1.0.0"}}, nil
 		}}
 	svc.BindRun(moduleID, &spec)
+	restartFirst := host.RestartFirst
+	host.RestartFirst = 50 * time.Millisecond // how long the crash waits is not what is tested
+	t.Cleanup(func() { host.RestartFirst = restartFirst })
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	proc := host.Start(ctx, spec)

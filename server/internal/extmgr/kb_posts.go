@@ -113,7 +113,7 @@ func (k kbPosts) PutItems(ctx context.Context, items []kbwire.Item) (connector.P
 		return connector.PutItemsResult{}, errors.New("too many items in one call")
 	}
 	out, err := callKBItemsPut(ctx, k, assistantwire.KBItemsPutParams{Items: items})
-	return connector.PutItemsResult{Written: out.Written, Updated: out.Updated, Skipped: out.Skipped}, err
+	return out, err
 }
 
 func (k kbPosts) PutComments(ctx context.Context, id string, count int, comments []connector.PostComment) error {

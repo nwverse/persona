@@ -1115,6 +1115,28 @@ func TestUnconfirmedStartAtAcceptWrite(t *testing.T) {
 	}
 }
 
+func TestSetStringFlagCASClear(t *testing.T) {
+	var markers map[string]string
+	SetStringFlag(&markers, "t1", "u-A", true)
+	SetStringFlag(&markers, "t1", "u-B", true)
+	if SetStringFlag(&markers, "t1", "u-A", false) {
+		t.Fatal("stale key u-A must not clear newer value u-B")
+	}
+	if got := markers["t1"]; got != "u-B" {
+		t.Fatalf("markers[t1] = %q, want u-B", got)
+	}
+	if !SetStringFlag(&markers, "t1", "u-B", false) {
+		t.Fatal("matching key u-B must clear entry")
+	}
+	if _, ok := markers["t1"]; ok {
+		t.Fatal("entry remained after matching CAS clear")
+	}
+	SetStringFlag(&markers, "t1", "u-C", true)
+	if !SetStringFlag(&markers, "t1", "", false) {
+		t.Fatal("empty expected key must still clear unconditionally")
+	}
+}
+
 func TestAcceptWriteRefusalProperty(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		open := rapid.Bool().Draw(t, "open")

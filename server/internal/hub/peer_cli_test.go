@@ -124,7 +124,8 @@ func TestPeerListAndAdminSplitFoldedAndDerived(t *testing.T) {
 	direct.paths = []devicewire.PathInfo{{Via: "link", HubID: "center", ID: "shared", OK: true, Active: true}, {Via: viaHub, HubID: "hub-m", ID: "shared", OK: true}, {Via: viaHub, HubID: "hub-f", ID: "only-direct", OK: true}}
 	derived := newMachine(h, MachineConfig{ID: "relayed", Kind: viaHub})
 	derived.derived, derived.paths = true, []devicewire.PathInfo{{Via: viaHub, HubID: "hub-m", ID: "relayed", OK: true, Active: true}}
-	h.machines, h.byID = []*Machine{direct, derived}, map[string]*Machine{"shared": direct, "relayed": derived}
+	h.reg().ReplaceRosterOrder([]*Machine{direct, derived})
+	h.reg().ReplaceRosterIndex(map[string]*Machine{"shared": direct, "relayed": derived})
 
 	mux := http.NewServeMux()
 	h.registerPeerAdmin(mux)

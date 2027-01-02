@@ -299,6 +299,7 @@ internal fun pillContent(view: PillView, pending: PillSetup?, ultracode: Boolean
     val runtimeName = shown.provider.takeIf { runtime && it.isNotBlank() }
     val normalizedEffort = persona.core.domain.models.ModelPanel.normalizeEffort(shown.effort)
     val model = ModelVariantGroups.pillDisplayName(shown.model, normalizedEffort, shown.engine)
+    if (persona.core.data.ProjectionAdapters.enabled && model != null) persona.core.data.ProjectionAdapters.modelCompact(model)
     val mark = engineMark(shown.engine, names[shown.engine], res.getString(DesignR.string.designsystem_modelpanel_direct_api))
     val handoff = pending != null && pending.engine != view.setup.engine
     val provider = if (handoff) mark.name else shown.provider
@@ -597,7 +598,7 @@ private fun QueuedModelBanner(queued: QueuedModelView, targetName: String, curre
         verticalAlignment = Alignment.Top,
         horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
     ) {
-        JIcon(if (failed) PhIcons.Warning else PhIcons.Clock, null, size = Tokens.Size.markXS,
+        JIcon(if (failed) persona.core.designsystem.icons.PersonaIcons.error else persona.core.designsystem.icons.PersonaIcons.schedule, null, size = Tokens.Size.markXS,
             tint = if (failed) palette.cautionText else palette.ink3)
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
             Text(

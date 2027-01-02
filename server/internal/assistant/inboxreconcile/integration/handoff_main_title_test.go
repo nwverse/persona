@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -117,7 +119,7 @@ func (s *handoffMainTestStore) LogicalConversations(context.Context) ([]db.Logic
 	return out, nil
 }
 
-func (s *handoffMainTestStore) AdoptConversationAliases(context.Context, string, string, string, string, string, []string) error {
+func (s *handoffMainTestStore) AdoptConversationAliases(context.Context, string, string, string, string, string, string, []string) error {
 	return nil
 }
 func (s *handoffMainTestStore) AcquireConversationLease(context.Context, db.ConversationLeaseRequest) (*db.ConversationLease, *db.LogicalConversation, error) {
@@ -286,7 +288,7 @@ func TestInboxHandoffMainTargetTitleWritePathAcrossLocales(t *testing.T) {
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		t.Run("locale="+string(lang), func(t *testing.T) {
 			sessions := []proto.Session{
-				{MachineID: "server", SessionID: "proc-1", Cwd: "/data/assistant", Assistant: true, Origin: assistant.OriginInbox, Status: proto.StatusWorking},
+				{MachineID: "server", SessionID: "proc-1", Cwd: "/data/assistant", Assistant: true, Origin: conversationhistory.OriginInbox, Status: proto.StatusWorking},
 				{MachineID: "server", SessionID: "m1-seg-active", Cwd: "/data/assistant", Assistant: true, Title: "stale physical auto title", Status: proto.StatusIdle},
 				{MachineID: "server", SessionID: "lead-1", Cwd: "/data/assistant", Assistant: true, Title: "Leader session fallback", Status: proto.StatusIdle},
 				{MachineID: "server", SessionID: "lead-2", Cwd: "/data/assistant", Assistant: true, Title: "Login fix chat", Status: proto.StatusIdle},
@@ -304,7 +306,7 @@ func TestInboxHandoffMainTargetTitleWritePathAcrossLocales(t *testing.T) {
 				Last:      "uid1",
 				StartedAt: now.Add(-10 * time.Minute),
 				UpdatedAt: now.Add(-5 * time.Minute),
-				Handling:  &assistant.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "server", SessionID: "proc-1"},
+				Handling:  &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "server", SessionID: "proc-1"},
 				Agent:     &record.InboxAgent{State: record.AgentRunning, MachineID: "server", SessionID: "proc-1", ProcessingTurn: "turn-1"},
 			}
 			st := &handoffMainTestStore{
@@ -323,7 +325,7 @@ func TestInboxHandoffMainTargetTitleWritePathAcrossLocales(t *testing.T) {
 							"m1": map[string]any{"machine_id": "server", "title": "stale shown title", "by": "auto", "started": now},
 						}),
 						"assistant.origins": mustMarshalRaw(t, map[string]any{
-							"proc-1": map[string]any{"machine_id": "server", "origin": assistant.OriginInbox, "ref": item.ID, "at": now},
+							"proc-1": map[string]any{"machine_id": "server", "origin": conversationhistory.OriginInbox, "ref": item.ID, "at": now},
 						}),
 					},
 				},
@@ -350,7 +352,7 @@ func TestInboxHandoffMainTargetTitleWritePathAcrossLocales(t *testing.T) {
 				t.Helper()
 				args := mustMarshalRaw(t, map[string]any{
 					"processing_turn": "turn-1",
-					"kind":            assistant.SuggestHandoff,
+					"kind":            record.SuggestHandoff,
 					"machine":         "server",
 					"session":         session,
 					"text":            "Please take over",
@@ -377,7 +379,7 @@ func TestInboxHandoffMainTargetTitleWritePathAcrossLocales(t *testing.T) {
 			callSuggest("m1", "Route to main")
 
 			detail := httpGetJSON[record.InboxItem](t, svc, "/api/v1/inbox/"+item.ID)
-			if detail.Suggestion == nil || detail.Suggestion.Kind != assistant.SuggestHandoff ||
+			if detail.Suggestion == nil || detail.Suggestion.Kind != record.SuggestHandoff ||
 				detail.Suggestion.SessionID != "m1" || detail.Suggestion.TargetTitle != wantMain {
 				t.Fatalf("detail suggestion = %+v, want target_title %q", detail.Suggestion, wantMain)
 			}
@@ -434,16 +436,16 @@ func TestInboxPersistedMainHandoffSuggestionSelfHealsAcrossRoutesAndLocaleChange
 	}
 
 	openItems := []record.InboxItem{
-		makeItem("item-main", assistant.SuggestHandoff, "server", "m1", "stale physical auto title", nil),
-		makeItem("item-rotated-seg", assistant.SuggestHandoff, "server", "m1-seg-retired", "stale retired segment title", nil),
-		makeItem("item-former-main", assistant.SuggestHandoff, "server", "m0-former", "stale former main title", nil),
-		makeItem("item-promoted-leader", assistant.SuggestHandoff, "server", "m0-promoted", "Promoted Ops", nil),
-		makeItem("item-later-main", assistant.SuggestHandoff, "server", "m2", "stale later main title", nil),
-		makeItem("item-leader", assistant.SuggestHandoff, "server", "lead-1", "Release Ops", nil),
-		makeItem("item-other-machine", assistant.SuggestHandoff, "other-box", "m1", "Other box main", nil),
-		makeItem("item-agent", assistant.SuggestAgent, "server", "m1", "Existing agent", nil),
+		makeItem("item-main", record.SuggestHandoff, "server", "m1", "stale physical auto title", nil),
+		makeItem("item-rotated-seg", record.SuggestHandoff, "server", "m1-seg-retired", "stale retired segment title", nil),
+		makeItem("item-former-main", record.SuggestHandoff, "server", "m0-former", "stale former main title", nil),
+		makeItem("item-promoted-leader", record.SuggestHandoff, "server", "m0-promoted", "Promoted Ops", nil),
+		makeItem("item-later-main", record.SuggestHandoff, "server", "m2", "stale later main title", nil),
+		makeItem("item-leader", record.SuggestHandoff, "server", "lead-1", "Release Ops", nil),
+		makeItem("item-other-machine", record.SuggestHandoff, "other-box", "m1", "Other box main", nil),
+		makeItem("item-agent", record.SuggestAgent, "server", "m1", "Existing agent", nil),
 	}
-	doneItem := makeItem("item-done-history", assistant.SuggestHandoff, "server", "m1", "stale done history title", &oldDone)
+	doneItem := makeItem("item-done-history", record.SuggestHandoff, "server", "m1", "stale done history title", &oldDone)
 
 	rawItems := map[string][]byte{}
 	for _, it := range openItems {

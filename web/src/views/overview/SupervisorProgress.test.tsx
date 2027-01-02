@@ -54,6 +54,23 @@ describe("global supervisor progress", () => {
     expect(host.querySelector('[data-supervisor-group="spaces"]')).not.toBeNull();
   });
 
+  it.each([false, true, undefined])("shows the Space activity for executing=%s after normalization", (executing) => {
+    const host = draw(normalizeTree(tree([space({ executing })])));
+    const heading = host.querySelector('[data-supervisor-group="spaces"] article > div:first-child > span:last-child');
+    expect(heading?.textContent).toBe(executing === false ? t("supervisor-progress.idle") : stateName("working"));
+  });
+
+  it("renders valid fields from partially malformed Space progress", () => {
+    const host = draw(normalizeTree(tree([space({
+      progress: { at: "2026-12-14T10:00:00Z", reached: "Ready", doing: {}, links: [null, "https://example.com/report"] },
+    })])));
+    const progress = host.querySelector('[data-supervisor-group="spaces"] dl')!;
+    expect(progress.textContent).toContain("Ready");
+    expect(progress.textContent).not.toContain("[object Object]");
+    expect(progress.querySelectorAll("a")).toHaveLength(1);
+    expect(progress.querySelector("a")?.href).toBe("https://example.com/report");
+  });
+
   it("shows private spaces as state-only even when accidental details reach the view", () => {
     const host = draw(tree([space({ private: true })]));
     const group = host.querySelector('[data-supervisor-group="spaces"]')!;

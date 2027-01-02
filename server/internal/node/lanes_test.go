@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
+
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -32,7 +34,7 @@ func TestNodeServesLanes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(n.starts.close)
+		t.Cleanup(n.sessionLaunch.Close)
 		n.logger.SetOutput(io.Discard)
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -61,7 +63,7 @@ func TestNodeServesLanes(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		var read FileContent
+		var read filelocal.FileContent
 		if err := hub.Call(cctx, "file.read", map[string]any{"path": file}, &read); err != nil {
 			t.Fatal(err)
 		}

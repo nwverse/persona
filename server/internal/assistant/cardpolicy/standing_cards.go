@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 var (
@@ -158,7 +159,7 @@ func StandingCardCandidate(ix proto.Interaction) bool {
 	if ix.Kind != proto.IxQuestion && ix.Kind != proto.IxPlan || CodexObserverCard(ix) {
 		return false
 	}
-	if ix.Kind == proto.IxQuestion && (len(ix.Questions) == 0 || ix.ToolName == "ask_user" || proto.HasDuplicateQuestionText(ix.Questions)) {
+	if ix.Kind == proto.IxQuestion && (len(ix.Questions) == 0 || toolcaps.ForQuestion(ix.ToolName).Ask() || proto.HasDuplicateQuestionText(ix.Questions)) {
 		return false
 	}
 	if ix.Kind == proto.IxPlan && strings.TrimSpace(ix.Plan) == "" {
@@ -218,7 +219,7 @@ func StandingInteractionAction(ix proto.Interaction) (action, target, question s
 	}
 	switch ix.Kind {
 	case proto.IxQuestion:
-		if len(ix.Questions) != 1 || ix.Questions[0].MultiSelect || ix.ToolName == "ask_user" {
+		if len(ix.Questions) != 1 || ix.Questions[0].MultiSelect || toolcaps.ForQuestion(ix.ToolName).Ask() {
 			return
 		}
 		q := ix.Questions[0]

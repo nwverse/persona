@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/extmgr/resultjson"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/mailwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -273,7 +274,7 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 			}
 			var raw json.RawMessage
 			if raw, err = g.GroupTool(ctx, a.Call); err == nil {
-				out = map[string]any{"result": compactJSON(raw, groupToolMost)}
+				out = map[string]any{"result": resultjson.CompactJSON(raw, groupToolMost)}
 			}
 		}
 	case assistantwire.AppInbox + " " + assistantwire.InboxGroupFallback:

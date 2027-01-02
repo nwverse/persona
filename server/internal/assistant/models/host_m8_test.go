@@ -13,9 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // What the model-configuration, tier, pick, provider and agent tests that moved here from fifteen root test files
@@ -216,21 +214,9 @@ func withRootHostM8(f *serviceHost) {
 	defer f.mu.Unlock()
 	switch inner := f.serviceHostStub.Host.(type) {
 	case rootHostM8:
-	case nil:
-		f.serviceHostStub.Host = rootHostM8{Host: deviceSessionsHostT5{h: f}, h: f}
 	default:
 		f.serviceHostStub.Host = rootHostM8{Host: inner, h: f}
 	}
-}
-
-// LogicalRefusal is the root's logicalRefusal (logical_calls.go): a bad request carrying the non-delivery receipt, and
-// for explicit_switch_required its reason, which the apps answer with a switch.
-func (r rootHostM8) LogicalRefusal(ctx context.Context, code string) error {
-	data := json.RawMessage(`{"delivered":"none"}`)
-	if code == "explicit_switch_required" {
-		data = json.RawMessage(`{"delivered":"none","reason":"explicit_switch_required"}`)
-	}
-	return &rpc.Error{Code: assistantwire.CodeBadRequest, Message: i18n.T(i18n.From(ctx), "assistant-conversation_segments."+code), Data: data}
 }
 
 // logicalStoreM8 is what the root's logical conversation stores (ports.LogicalConversationStore, and the
@@ -256,52 +242,20 @@ func (r rootHostM8) ConversationMachine(ctx context.Context, sid, machine string
 	return r.Host.ConversationMachine(ctx, sid, machine)
 }
 
-// LogicalExecutionMachine is the root's logicalExecutionMachine (logical_pick.go) on a store that keeps no logical
-// conversations: machine itself.
-func (r rootHostM8) LogicalExecutionMachine(ctx context.Context, machine, session string) string {
-	if _, ok := r.h.Store().(logicalStoreM8); !ok {
-		return machine
-	}
-	return r.Host.LogicalExecutionMachine(ctx, machine, session)
-}
-
 // LogicalUpdatePick is the root's logicalUpdatePick (logical_pick.go) on a store that keeps no logical conversations:
 // the pick is not a logical conversation's, so the component's own book takes it.
 func (r rootHostM8) LogicalUpdatePick(ctx context.Context, session string, change func(ModelPick, bool) (*ModelPick, bool)) (bool, error) {
-	if _, ok := r.h.Store().(logicalStoreM8); !ok {
-		return false, nil
-	}
-	return r.Host.LogicalUpdatePick(ctx, session, change)
-}
-
-// LogicalPickConversation is the root's logicalPickConversation (logical_pick.go) on a store that keeps no logical
-// conversations: the conversation is no logical one, so its pick is the component's own.
-func (r rootHostM8) LogicalPickConversation(ctx context.Context, machine, session string) (*db.LogicalConversation, error) {
-	if _, ok := r.h.Store().(logicalStoreM8); !ok {
-		return nil, nil
-	}
-	return r.Host.LogicalPickConversation(ctx, machine, session)
+	return false, nil
 }
 
 // LogicalIndex is the root's logicalIndex (logical_devices.go) on a store that keeps no logical conversations: none.
-func (r rootHostM8) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
-	if _, ok := r.h.Store().(logicalStoreM8); !ok {
-		return nil, nil, nil
-	}
-	return r.Host.LogicalIndex()
+func (r rootHostM8) LogicalIndex(useLastGood bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	return nil, nil, nil
 }
 
 // StoreInstalled is the root's storeInstalled (service.go) for a Service made by New, as every one here is: New
 // installs the store accessor even when it hands out no store.
 func (r rootHostM8) StoreInstalled() bool { return true }
-
-// WithRequestDevices is the root's withRequestDevices (devices_list_cache.go): ctx carries a request's device memo
-// that holds the devices given, so reads under it ask the hub for no list. serviceHost reads its devices without
-// asking a hub, and every caller here hands in the list it just read from the host, so the memo is serviceHost's
-// marker (requestDeviceMemoKey) with no settings memo, as the root's has none.
-func (r rootHostM8) WithRequestDevices(ctx context.Context, _ ...assistantwire.Device) context.Context {
-	return context.WithValue(ctx, requestDeviceMemoKey{}, true)
-}
 
 // pickFixtureM8 is the root's pickFixture (testkit_models): pickFixture on a host with the root's answers
 // (withRootHostM8).

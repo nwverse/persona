@@ -46,6 +46,7 @@ type (
 // Ask is a task's round, as stored: a "Please verify" of deployed work, a conclusion, or a decision. The book gives out
 // copies; only its operations change the round itself.
 type Ask struct {
+	Depth string `json:"depth,omitempty"`
 	// prepared is the complete conclusion behind an in-flight claim. Saves keep it instead of the empty claim,
 	// while this process still excludes the claim from retries and duplicate initial posts.
 	prepared  *Ask
@@ -128,6 +129,11 @@ type Ask struct {
 	// Answer is the durable delivery receipt for a round recorded after this change. Its presence makes retries of
 	// the same round idempotent; nil on older answered rounds.
 	Answer *decisionAnswerReceipt `json:"answer_receipt,omitempty"`
+	// PriorAgents snapshots active healthy task members when the answer was recorded so refreshing a pre-answer
+	// helper is not misread as a new continuation session (#51106). PriorAgentsKnown distinguishes a recorded
+	// (possibly empty) snapshot from pre-upgrade asks persisted before this field existed.
+	PriorAgents      []sessionRef `json:"prior_agents,omitempty"`
+	PriorAgentsKnown bool         `json:"prior_agents_known,omitempty"`
 	// Unsettled are the answers of the task's ended rounds that are still on their way, as saved (Book.replaced).
 	Unsettled []decisionAnswerReceipt `json:"unsettled_answers,omitempty"`
 	// Feedback is the owner feedback round currently being recovered for a user_check task. It carries the round key,

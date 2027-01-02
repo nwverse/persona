@@ -18,7 +18,7 @@ import { readV6 } from "./extension-ui-v6-read";
 import { readAction, readPush } from "./extension-ui-read";
 import { isHttps } from "./https-url";
 import { isObject } from "./is-object";
-import type { ConversationIntent, UIParams, View } from "./extension-wire";
+import type { ConversationIntent, UIConversation, UIParams, View } from "./extension-wire";
 import { decodeSettingsPrefill } from "./settings-prefill";
 import { currentLanguage, t } from "../i18n";
 import type { Comment, Hunk, Thread, TreeEntry } from "./code-view";
@@ -39,7 +39,8 @@ export { TONES, toneOf } from "./extension-tone";
  * multi-column form fields with component spans, collapsible sections and sheet navigation, plus v17 chart
  * annotations, dual axes and missing points, v16 header thumbnails, v15 visibility and sortable tables.
  */
-export const UI_VERSION = 18;
+// UI 19 adds knowledge entry and conversation links.
+export const UI_VERSION = 19;
 
 export interface UIAction {
   id: string;
@@ -48,6 +49,7 @@ export interface UIAction {
   /** Send every field's value along. */
   submit?: boolean;
   /** A full extension page may open an https URL or a persona session/task target in the app (#14617). */
+  // The hub restricts extension destinations. UI 19 adds knowledge entries and conversations.
   open?: string;
   /** UI version 3: open another page of the extension on top of this one, without asking the extension first. */
   push?: UIPush;
@@ -517,6 +519,8 @@ export interface UIContext {
   machine?: string;
   item?: string;
   size?: "compact" | "full";
+  /** The conversation a side panel is shown beside (lib/shown-conversation.ts). */
+  conversation?: UIConversation;
   /** The assistant's name as the composer shows it ("Ask {name}…"), sent only to the manager's own subscription pages,
    *  which name their Set Up with … after it (docs/extensions/subscriptions.md "Pages"). */
   assistant?: string;
@@ -554,6 +558,7 @@ export function uiContext(context?: UIContext): UIContextSent {
   if (context?.item) out.item = context.item;
   if (context?.size) out.size = context.size;
   if (context?.assistant) out.assistant = context.assistant;
+  if (context?.conversation) out.conversation = context.conversation;
   return out;
 }
 

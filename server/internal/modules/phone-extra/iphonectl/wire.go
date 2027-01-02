@@ -120,6 +120,7 @@ func (w *Wire) DeviceInfo(ctx context.Context, _ string) (DeviceInfo, error) {
 func (w *Wire) Screenshot(ctx context.Context, _ string) (Image, error) {
 	args := map[string]any{"format": "jpeg", "quality": 85}
 	file := ""
+	kept := false
 	if w.TempDir != "" {
 		// A name of its own, so phones and calls sharing the directory never write over each other's.
 		f, err := os.CreateTemp(w.TempDir, "screenshot-*.jpg")
@@ -128,6 +129,11 @@ func (w *Wire) Screenshot(ctx context.Context, _ string) (Image, error) {
 		}
 		file = f.Name()
 		_ = f.Close()
+		defer func() {
+			if !kept {
+				_ = os.Remove(file)
+			}
+		}()
 		args["out_file"] = file
 	}
 	var r struct {
@@ -142,6 +148,7 @@ func (w *Wire) Screenshot(ctx context.Context, _ string) (Image, error) {
 	img := Image{Mime: r.Mime, Data: r.Data, Width: r.Width, Height: r.Height}
 	if file != "" && len(r.Data) == 0 {
 		img.File = file
+		kept = true
 	}
 	return img, nil
 }

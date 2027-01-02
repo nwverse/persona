@@ -8,14 +8,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// sigOwnerPresent wakes a supervisor when the user becomes present (an app connects online or the
-// user speaks in any conversation) while a task or supervisor conversation is waiting on an
-// owner-only action, so the supervisor can issue a fresh card on the spot.
-const sigOwnerPresent = "owner_present"
 
 type ownerActionWait struct {
 	CardID     string
@@ -120,7 +118,7 @@ func (s *Service) clearOwnerActionCardWait(ix proto.Interaction) {
 
 // hasPendingOwnerOnlyCard reports whether there is already an active (unclaimed) owner-only timed
 // card pending for todo or sessionID, in which case the user already has a card to act on.
-func (s *Service) hasPendingOwnerOnlyCard(todo *Todo, sessionID string) bool {
+func (s *Service) hasPendingOwnerOnlyCard(todo *todobook.Todo, sessionID string) bool {
 	for _, v := range s.fleet.cards.Views() {
 		if v.Claimed() {
 			continue
@@ -142,7 +140,7 @@ func (s *Service) hasPendingOwnerOnlyCard(todo *Todo, sessionID string) bool {
 				return true
 			}
 			for _, a := range todo.Agents {
-				if a.active() && a.MachineID == v.MachineID() && a.SessionID == v.SessionID() {
+				if a.Active() && a.MachineID == v.MachineID() && a.SessionID == v.SessionID() {
 					return true
 				}
 			}
@@ -152,7 +150,7 @@ func (s *Service) hasPendingOwnerOnlyCard(todo *Todo, sessionID string) bool {
 }
 
 // The acceptance book and fleet track different kinds of pending owner cards.
-func (s *Service) ownerCardAlreadyPending(t Todo) bool {
+func (s *Service) ownerCardAlreadyPending(t todobook.Todo) bool {
 	return s.accept.DecisionPending(t.ID, taskFacts(t)) || s.hasPendingOwnerOnlyCard(&t, t.Supervision.Supervisor)
 }
 
@@ -182,9 +180,9 @@ func (s *Service) ownerAppeared(ctx context.Context, source, excludeConv string)
 		if excludeConv != "" && w.Supervisor == excludeConv {
 			continue
 		}
-		var todoPtr *Todo
+		var todoPtr *todobook.Todo
 		if w.TodoID != "" {
-			t, ok := s.todoNow(w.TodoID)
+			t, ok := s.book().Now(w.TodoID)
 			if !ok || t.DoneAt != nil {
 				s.ownerWaits.mu.Lock()
 				delete(s.ownerWaits.cards, w.MatterKey)
@@ -202,7 +200,7 @@ func (s *Service) ownerAppeared(ctx context.Context, source, excludeConv string)
 		}
 		detail := ownerPresentCardDetail(w)
 		if w.TodoID != "" && todoPtr != nil && todoPtr.Supervision != nil {
-			s.signal(superviseSignal{Todo: w.TodoID, Kind: sigOwnerPresent, Key: w.MatterKey, Detail: detail, At: now})
+			s.signal(supervisequeue.Signal{Todo: w.TodoID, Kind: supervisequeue.SigOwnerPresent, Key: w.MatterKey, Detail: detail, At: now})
 			continue
 		}
 		if !s.nudgeSupervisorOwnerPresent(ctx, w, now) {
@@ -211,9 +209,10 @@ func (s *Service) ownerAppeared(ctx context.Context, source, excludeConv string)
 	}
 
 	// 2. Open supervised tasks waiting on an owner-only action.
-	todos := s.todosWhere(ctx, "*", func(t *Todo) bool {
-		return t.DoneAt == nil && t.Supervision != nil
-	})
+	var todos []todobook.Todo
+	if s.ensureTodosLoaded(ctx) == nil {
+		todos = s.book().OpenSupervised(ctx)
+	}
 
 	for _, t := range todos {
 		sup := cmp.Or(t.Supervision.Supervisor, t.Origin)
@@ -221,7 +220,7 @@ func (s *Service) ownerAppeared(ctx context.Context, source, excludeConv string)
 			continue
 		}
 		key, detail, ok := ownerPresentTodoWait(t)
-		if !ok || s.relays.timings().recentOwnerInput(t, now) {
+		if !ok || recentOwnerInput(s.relays.Timings(), t, now) {
 			continue
 		}
 		if s.ownerCardAlreadyPending(t) {
@@ -230,7 +229,7 @@ func (s *Service) ownerAppeared(ctx context.Context, source, excludeConv string)
 		if !s.ownerWaits.claimNotify(key, now) {
 			continue
 		}
-		s.signal(superviseSignal{Todo: t.ID, Kind: sigOwnerPresent, Key: key, Detail: detail, At: now})
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigOwnerPresent, Key: key, Detail: detail, At: now})
 	}
 }
 
@@ -244,9 +243,9 @@ func ownerPresentCardDetail(w ownerActionWait) string {
 
 // ownerPresentTodoWait reports whether supervised task t is currently waiting on an owner-only
 // action, returning its deduplication key and a short detail line.
-func ownerPresentTodoWait(t Todo) (key, detail string, ok bool) {
+func ownerPresentTodoWait(t todobook.Todo) (key, detail string, ok bool) {
 	v := t.Supervision
-	if v == nil || t.DoneAt != nil || t.Cancelled() || v.state(t) == reviewUserCheck {
+	if v == nil || t.DoneAt != nil || t.Cancelled() || v.StateOf(t) == todobook.ReviewUserCheck {
 		return "", "", false
 	}
 	if v.Waits != nil {
@@ -254,9 +253,9 @@ func ownerPresentTodoWait(t Todo) (key, detail string, ok bool) {
 		detail = clip(oneLine(v.Waits.Reason), 160)
 		return key, detail, true
 	}
-	if v.state(t) == reviewNeedsUser && len(v.Reviews) > 0 {
+	if v.StateOf(t) == todobook.ReviewNeedsUser && len(v.Reviews) > 0 {
 		r := v.Reviews[len(v.Reviews)-1]
-		if r.Verdict == reviewNeedsUser && r.WhyOwner == whyOnlyOwnerKnow {
+		if r.Verdict == todobook.ReviewNeedsUser && r.WhyOwner == whyOnlyOwnerKnow {
 			key = "todo:" + t.ID + ":only_owner:" + r.At.UTC().Format(time.RFC3339Nano)
 			detail = clip(oneLine(cmp.Or(r.Reason, r.Note)), 160)
 			return key, detail, true
@@ -265,9 +264,9 @@ func ownerPresentTodoWait(t Todo) (key, detail string, ok bool) {
 	return "", "", false
 }
 
-// ownerPresentStillHolds revalidates a sigOwnerPresent signal at digest delivery time.
-func (s *Service) ownerPresentStillHolds(t Todo, g superviseSignal) bool {
-	if t.DoneAt != nil || t.Cancelled() || t.Supervision == nil || t.Supervision.state(t) == reviewUserCheck {
+// ownerPresentStillHolds revalidates a supervisequeue.SigOwnerPresent signal at digest delivery time.
+func (s *Service) ownerPresentStillHolds(t todobook.Todo, g supervisequeue.Signal) bool {
+	if t.DoneAt != nil || t.Cancelled() || t.Supervision == nil || t.Supervision.StateOf(t) == todobook.ReviewUserCheck {
 		return false
 	}
 	if s.ownerCardAlreadyPending(t) {
@@ -299,16 +298,16 @@ func (s *Service) nudgeSupervisorOwnerPresent(ctx context.Context, w ownerAction
 		"📋 督办：用户已经在线或刚发来消息\n（这是 Persona 的督办消息，不是用户发的。）\n<persona-supervision level=\"triage\" />\n你之前发起的「%s」操作卡片在用户未查看时已过期，用户现在已出现，请立即当场重新发卡让用户处理。", // i18n-ignore: supervisor prompt
 		cmp.Or(w.Summary, w.ToolName, "需要用户本人操作"),
 	)
-	msg := relayMsg{
-		From:      superviseTool,
+	msg := relay.Message{
+		From:      relay.SuperviseTool,
 		FromTitle: "督办", // i18n-ignore: supervisor prompt
-		Tool:      superviseTool,
+		Tool:      relay.SuperviseTool,
 		Text:      text,
 		Urgent:    true,
 		At:        now.UTC(),
 	}
 	c, ok := s.session(ctx, machine, to)
-	if ok && (c.Starting || c.Status == proto.StatusWorking || s.relayWaits(to, msg)) {
+	if ok && (c.Starting || c.Status == proto.StatusWorking || s.relays.Waits(to, msg, false)) {
 		n, err := s.queueRelayDurable(to, msg)
 		if err != nil || n == 0 {
 			return false

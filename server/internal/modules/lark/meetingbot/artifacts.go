@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/lark/meetingcore"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/larkmeetingwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
@@ -22,8 +23,44 @@ import (
 const (
 	materialFetchTimeout   = 10 * time.Second
 	materialPersistTimeout = 5 * time.Second
-	epochSecThreshold      = int64(1_000_000_000)
 )
+
+type captionClock struct {
+	core *meetingcore.CaptionClock
+}
+
+func newCaptionClock(joinedAt time.Time) *captionClock {
+	return &captionClock{core: meetingcore.NewCaptionClock(joinedAt)}
+}
+
+func (c *captionClock) SetAudioAnchor(at time.Time) bool { return c.core.SetAudioAnchor(at) }
+func (c *captionClock) RawSeconds(ms int64) (float64, bool) {
+	return c.core.RawSeconds(ms)
+}
+func (c *captionClock) CaptionSpan(startMs, endMs int64, seenAt time.Time) (float64, float64) {
+	return c.core.CaptionSpan(startMs, endMs, seenAt)
+}
+func (c *captionClock) ObserveHubLine(line recordingwire.CaptureLine) {
+	c.core.ObserveHubLine(line.Start, line.End, line.Text)
+}
+func (c *captionClock) MaybeCalibrate(now time.Time, captions []captionEntry) bool {
+	return c.core.MaybeCalibrate(now, toCaptionSamples(captions))
+}
+func (c *captionClock) CalibrateFinal(now time.Time, captions []captionEntry) bool {
+	return c.core.CalibrateFinal(now, toCaptionSamples(captions))
+}
+func (c *captionClock) offsetSec() float64        { return c.core.OffsetSec() }
+func (c *captionClock) arrivalOffsetSec() float64 { return c.core.ArrivalOffsetSec() }
+
+func roundMillis(v float64) float64 { return meetingcore.RoundMillis(v) }
+
+func toCaptionSamples(captions []captionEntry) []meetingcore.CaptionSample {
+	out := make([]meetingcore.CaptionSample, len(captions))
+	for i, cap := range captions {
+		out[i] = meetingcore.NewCaptionSample(cap.text, cap.startTimeMs, cap.seenAt)
+	}
+	return out
+}
 
 type pendingMaterial struct {
 	isChat bool
@@ -418,40 +455,11 @@ func (sess *session) upsertArtifactBestEffort(ctx context.Context, recID string,
 }
 
 func eventTimestamp(raw int64, seenAt time.Time, clock *captionClock, startedAt time.Time) (float64, time.Time) {
-	seenUTC := seenAt.UTC()
-	if raw > epochMsThreshold {
-		wall := time.UnixMilli(raw).UTC()
-		if clock != nil {
-			at, _ := clock.CaptionSpan(raw, raw, seenUTC)
-			return at, wall
-		}
-		return max(0, roundMillis(wall.Sub(startedAt).Seconds())), wall
+	var core *meetingcore.CaptionClock
+	if clock != nil {
+		core = clock.core
 	}
-	if raw >= epochSecThreshold {
-		ms := raw * 1000
-		wall := time.UnixMilli(ms).UTC()
-		if clock != nil {
-			at, _ := clock.CaptionSpan(ms, ms, seenUTC)
-			return at, wall
-		}
-		return max(0, roundMillis(wall.Sub(startedAt).Seconds())), wall
-	}
-	if raw > 0 {
-		var at float64
-		if clock != nil {
-			at, _ = clock.CaptionSpan(raw, raw, seenUTC)
-		} else {
-			at = roundMillis(float64(raw) / 1000.0)
-		}
-		if !startedAt.IsZero() {
-			return at, startedAt.Add(time.Duration(at * float64(time.Second))).UTC()
-		}
-		return at, seenUTC
-	}
-	if !startedAt.IsZero() {
-		return max(0, roundMillis(seenUTC.Sub(startedAt).Seconds())), seenUTC
-	}
-	return 0, seenUTC
+	return meetingcore.EventTimestamp(raw, seenAt, core, startedAt)
 }
 
 func validateImageBytes(data []byte) (mime string, width, height int, err error) {
@@ -482,32 +490,7 @@ func classifyChatError(kind string, err error) string {
 	if err == nil {
 		return ""
 	}
-	if errors.Is(err, botcard.ErrTooLarge) {
-		return "file exceeds size limit"
-	}
-	code := botcard.ErrorCode(err)
-	switch code {
-	case 99991672:
-		if kind == "im" {
-			return "missing Feishu app permission (im:resource)"
-		}
-		return "missing Feishu app permission"
-	case 99991663, 99991664, 99991668, 99991671, 1770032, 131006, 1254302, 230002, 403:
-		if kind == "im" {
-			return "bot does not have permission to download this chat image"
-		}
-		return "bot does not have access to this document"
-	case 1770002, 131005, 1254040, 230011, 404:
-		if kind == "im" {
-			return "meeting chat image is not downloadable via IM resource API"
-		}
-		return "document not found or inaccessible"
-	default:
-		if code > 0 {
-			return fmt.Sprintf("could not read content (Feishu API code %d)", code)
-		}
-		return "could not read content (request failed)"
-	}
+	return meetingcore.ClassifyChatError(kind, botcard.ErrorCode(err), errors.Is(err, botcard.ErrTooLarge))
 }
 
 func canonicalURL(raw string) string {

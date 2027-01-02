@@ -60,7 +60,7 @@ type RoutePort interface {
 	// MainSetting is the configured main conversation id.
 	MainSetting(ctx context.Context) string
 	// ConversationLabel renders a conversation's label for its main setting.
-	ConversationLabel(sess proto.Session, main string) string
+	ConversationLabel(ctx context.Context, sess proto.Session, main string) string
 	// ThreadSessionGet asks the hub for one thread-bound session; ok is the hub's own ok flag.
 	ThreadSessionGet(ctx context.Context, machine, session string) (sess proto.Session, ok bool, err error)
 	// ThreadBinding returns the active thread binding's machine/session for the ref.
@@ -78,6 +78,7 @@ type Binding struct {
 	channelGeneration uint64
 	generation        uint64
 	idleTTL           time.Duration
+	main              bool
 }
 
 // NewBinding builds a Binding.
@@ -100,6 +101,24 @@ func (b Binding) ChannelGeneration() uint64 { return b.channelGeneration }
 // Generation is the binding entity generation.
 func (b Binding) Generation() uint64 { return b.generation }
 
+// At is b at generation of its topic.
+func (b Binding) At(generation uint64) Binding {
+	if generation != b.generation {
+		b.main = false
+	}
+	b.generation = generation
+	return b
+}
+
+// OnMain keeps the thread's queue but resolves the main conversation at delivery.
+func (b Binding) OnMain() Binding {
+	b.main = true
+	return b
+}
+
+// FollowsMain reports whether a successful turn must leave this target dynamic.
+func (b Binding) FollowsMain() bool { return b.main }
+
 // IdleTTL is the binding's idle lifetime.
 func (b Binding) IdleTTL() time.Duration { return b.idleTTL }
 
@@ -119,7 +138,7 @@ func resolveTarget(ctx context.Context, p RoutePort, id string, t channel.Target
 		}
 		sess.SessionID, sess.MachineID = t.SessionID, dID
 		main := p.MainSetting(ctx)
-		return NewTarget(dID, dName, p.ConversationLabel(sess, main), sess, t.SessionID == main, false), nil
+		return NewTarget(dID, dName, p.ConversationLabel(ctx, sess, main), sess, t.SessionID == main, false), nil
 	}
 	return p.MainTarget(ctx)
 }
@@ -147,6 +166,9 @@ func Route(ctx context.Context, p RoutePort, b Binding, v channel.View, m channe
 	if !b.IsThread() {
 		return TargetFor(ctx, p, b.Channel(), v, m)
 	}
+	if b.FollowsMain() {
+		return p.MainTarget(ctx)
+	}
 	if machine, session, ok := p.ThreadBinding(b); ok {
 		if dID, dName, dok := p.DeviceName(ctx, machine); dok {
 			watchContext(ctx, dID)
@@ -157,7 +179,7 @@ func Route(ctx context.Context, p RoutePort, b Binding, v channel.View, m channe
 			if ok {
 				sess.SessionID, sess.MachineID = session, dID
 				main := p.MainSetting(ctx)
-				return NewTarget(dID, dName, p.ConversationLabel(sess, main), sess, session == main, false), nil
+				return NewTarget(dID, dName, p.ConversationLabel(ctx, sess, main), sess, session == main, false), nil
 			}
 		}
 	}

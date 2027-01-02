@@ -33,7 +33,7 @@ func (s *Store) publishPrivateEdit(kind, id string, u UserUpdate) error {
 		Name string
 		Note string
 	}
-	ok, err := readRegularJSONStrict(s.entityPath(kind, id), &current)
+	ok, err := s.readCodecJSONStrict(s.entityPath(kind, id), &current)
 	if err != nil || !ok || (u.Note != "" && current.Note != oneLine(u.Note)) || (kind == KindTopic && u.Name != "" && current.Name != oneLine(u.Name)) {
 		return err
 	}
@@ -110,7 +110,7 @@ func (s *Store) privateSummaryLocked(kind, id string, ref kbwire.DurableSourceRe
 		stamp = info.ModTime()
 	case KindTopic:
 		var t Topic
-		ok, err := readRegularJSONStrict(s.entityPath(kind, id), &t)
+		ok, err := s.readCodecJSONStrict(s.entityPath(kind, id), &t)
 		if err != nil || !ok || t.Slug != id || len(t.SensitiveCategories) > 0 {
 			return empty, err
 		}
@@ -148,7 +148,7 @@ func (s *Store) privateSummaryLocked(kind, id string, ref kbwire.DurableSourceRe
 			}
 		}
 		var r Recording
-		ok, err := readRegularJSONStrict(s.entityPath(kind, id), &r)
+		ok, err := s.readCodecJSONStrict(s.entityPath(kind, id), &r)
 		if err != nil || !ok || string(r.ID) != id || !r.Complete || r.Trimmed() || len(r.SensitiveCategories) > 0 {
 			return empty, err
 		}
@@ -174,7 +174,7 @@ func (s *Store) privateSummaryLocked(kind, id string, ref kbwire.DurableSourceRe
 	}
 	ref.ChatID = kbwire.ArchiveChatID("kb-summary-" + sourceDigest([]byte(ref.SourceID)))
 	ref.ObservedAt = stamp.UTC()
-	return summaryRevision(kbwire.RetainMaterial{ArchiveSource: kbwire.SourceSummary, Context: kbwire.RetainContext(label, title)}, ref, []byte(content)), nil
+	return summaryRevision(kbwire.RetainMaterial{ArchiveSource: string(kbwire.SourceSummary), Context: kbwire.RetainContext(label, title)}, ref, []byte(content)), nil
 }
 
 func (s *Store) privateSummaryFiles(kind, id string, files []string) (string, time.Time, error) {
@@ -182,7 +182,14 @@ func (s *Store) privateSummaryFiles(kind, id string, files []string) (string, ti
 	var stamp time.Time
 	for _, name := range files {
 		path := s.path(kind, id, name)
-		raw, ok, err := readRegularFileStrict(path)
+		var raw []byte
+		var ok bool
+		var err error
+		if name == "summary.md" {
+			raw, ok, err = s.readSummaryBytesStrict(kind, id)
+		} else {
+			raw, ok, err = readRegularFileStrict(path)
+		}
 		if err != nil {
 			return "", stamp, err
 		}
@@ -210,7 +217,7 @@ func (s *Store) withdrawPrivateSummaryLocked(kind, id string) error {
 	if privateSummaryKind(prefix) != kind || !s.recordEvents() {
 		return nil
 	}
-	ref, err := s.lastPrivateSummary(kbwire.SourceID(prefix + ":" + SafeID(id)))
+	ref, err := s.lastSummary(kbwire.SourceID(prefix + ":" + SafeID(id)))
 	if err != nil || ref.SourceID == "" || strings.HasPrefix(string(ref.SourceRevision), "withdraw-") {
 		return err
 	}
@@ -219,18 +226,18 @@ func (s *Store) withdrawPrivateSummaryLocked(kind, id string) error {
 	return s.publishSummaryRef(ref)
 }
 
-func (s *Store) lastPrivateSummary(source kbwire.SourceID) (kbwire.DurableSourceRef, error) {
+func (s *Store) lastSummary(source kbwire.SourceID) (kbwire.DurableSourceRef, error) {
 	j := &s.sourceEvents
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if err := s.loadSourceEventsLocked(); err != nil {
 		return kbwire.DurableSourceRef{}, err
 	}
-	if j.privateLatest == nil {
-		j.privateLatest = make(map[kbwire.SourceID]kbwire.DurableSourceRef)
+	if j.summaryLatest == nil {
+		j.summaryLatest = make(map[kbwire.SourceID]kbwire.DurableSourceRef)
 	}
-	for j.privateThrough < kbwire.EventPosition(len(j.files)) {
-		event, err := s.readSourceEventLocked(j.privateThrough + 1)
+	for j.summaryThrough < kbwire.EventPosition(len(j.files)) {
+		event, err := s.readSourceEventLocked(j.summaryThrough + 1)
 		if err != nil {
 			return kbwire.DurableSourceRef{}, err
 		}
@@ -239,11 +246,14 @@ func (s *Store) lastPrivateSummary(source kbwire.SourceID) (kbwire.DurableSource
 				continue
 			}
 			prefix, _, _ := strings.Cut(string(ref.SourceID), ":")
-			if privateSummaryKind(prefix) != "" {
-				j.privateLatest[ref.SourceID] = ref
+			// Project logs and decisions share the summary source ID.
+			rev := string(ref.SourceRevision)
+			if privateSummaryKind(prefix) != "" || (prefix == "project" &&
+				!strings.HasPrefix(rev, "log-") && !strings.HasPrefix(rev, "decision-")) {
+				j.summaryLatest[ref.SourceID] = ref
 			}
 		}
-		j.privateThrough = event.Position
+		j.summaryThrough = event.Position
 	}
-	return j.privateLatest[source], nil
+	return j.summaryLatest[source], nil
 }

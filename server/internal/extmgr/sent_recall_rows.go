@@ -3,7 +3,7 @@ package extmgr
 import (
 	"context"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 )
 
 // What a row of the ledger tells a screen about taking its message back (docs/protocol.md "Connector API"): whether it
@@ -14,7 +14,7 @@ import (
 // sentItem is a row of the ledger as the routes give it: the row, and whether a recall of it is offered now. The field
 // is extra to the row's own, so a client that does not know it reads the row as before.
 type sentItem struct {
-	db.SentAsUser
+	connectorwire.SentAsUser
 	// CanRecall: the message can be taken back now (recallCheck finds nothing against it).
 	CanRecall bool `json:"can_recall"`
 	// ChatRule: what the row offers of the user's per-chat rules, and whether its chat has one (chat_rules_routes.go).
@@ -22,7 +22,7 @@ type sentItem struct {
 }
 
 // sentItems are rows as the routes give them, judged at the one moment now.
-func (h *Manager) sentItems(ctx context.Context, rows []db.SentAsUser) []sentItem {
+func (h *Manager) sentItems(ctx context.Context, rows []connectorwire.SentAsUser) []sentItem {
 	now := sentLedgerNow()
 	states := h.chatRuleStates(ctx, rows) // once for the page: the rules and the Lark gates' commands are read once
 	out := make([]sentItem, len(rows))

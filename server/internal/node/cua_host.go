@@ -13,6 +13,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/computerport"
+	"github.com/nwverse/persona/server/internal/node/machineops/inputhelper"
+	"github.com/nwverse/persona/server/internal/node/screenport"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -33,11 +35,11 @@ var errCuaUnavailable = errors.New("cua computer control is unavailable on this 
 type cuaHost struct{}
 
 func (cuaHost) ScreenVideo(ctx context.Context) *proto.ScreenVideo { return screenVideoStatus(ctx) }
-func (cuaHost) ScreenInput(ctx context.Context) *proto.ScreenInput { return screenInputStatus(ctx) }
+func (cuaHost) ScreenInput(ctx context.Context) *proto.ScreenInput { return personaInput.Status(ctx) }
 func (cuaHost) PhoneScreen(ctx context.Context) *proto.PhoneScreen { return phoneScreenStatus(ctx) }
 func (cuaHost) ScreenSharing(ctx context.Context) bool             { return termhost.ScreenSharing(ctx) }
 func (cuaHost) AwakeOperated()                                     { awake.operated() }
-func (cuaHost) Clipboard(ctx context.Context, params json.RawMessage) (any, error) {
+func (cuaHost) Clipboard(ctx context.Context, params json.RawMessage) (proto.ComputerClipboardResult, error) {
 	return macClipboard(ctx, params)
 }
 func (cuaHost) LockScreen(ctx context.Context) error { return lockScreen(ctx) }
@@ -46,7 +48,14 @@ func (cuaHost) SetNoLock(on bool) bool {
 	return noLock.held()
 }
 
-func init() { computerport.ProvideCuaHost(cuaHost{}) }
+// personaInput is this machine's Persona Input helper, shared by screen_input and the module's Phone Screen.
+var personaInput = inputhelper.New(nodeModules)
+
+func init() {
+	computerport.ProvideCuaHost(cuaHost{})
+	inputhelper.WireSigning()
+	screenport.SetInputHost(personaInput)
+}
 
 // cuaBridgeFor returns the active computer-use module's CUA bridge. It is a package variable so tests can replace it,
 // mirroring browserBridgeFor.

@@ -47,5 +47,18 @@
   "message_preview_to": "To",
   "message_preview_mentions": "Mentions",
   "message_preview_body": "Message",
-  "message_preview_truncated": "Showing the first part of a long message. The full text is in Details."
+  "message_preview_truncated": "The message body is incomplete and can't be allowed. Prepare the full content again.",
+  "message_preview_missing": "No message body was received, so this can't be allowed.",
+  "message_preview_subject": "Subject",
+  "message_preview_reply": "Reply",
+  "message_preview_attachments": "Attachments",
+  "message_preview_no_body": "No text body; only the subject and attachments are sent.",
+  "message_preview_truncated_meta": "Preview truncated ({reason}); the full message is {original} characters.",
+  "message_preview_truncated_meta_unknown_length": "Preview truncated ({reason}); the full message length is unknown.",
+  "message_preview_truncated_editable": "The edited text will be sent.",
+  "message_preview_truncated_reason_transport_cap": "over the message length limit",
+  "message_preview_truncated_reason_preview_cap": "over the preview length limit",
+  "message_preview_truncated_reason_summary_cap": "over the summary length limit",
+  "message_preview_truncated_reason_card_cap": "over the card length limit",
+  "message_preview_truncated_reason_unknown": "length limit"
 }

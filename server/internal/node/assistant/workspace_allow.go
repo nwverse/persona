@@ -64,6 +64,32 @@ func InWorkspace(path, dir string) bool {
 	return identity.SpaceAt(path) == identity.SpaceAt(dir)
 }
 
+// AllowOwnWorkspace reports whether a PermissionRequest of an assistant conversation for a file in its own start
+// directory may proceed without an approval card. Plan mode, guest conversations, and Inbox conversations always ask.
+func AllowOwnWorkspace(permissionMode, toolName string, toolInput json.RawMessage, isGuest bool, origin, cwd string) bool {
+	if permissionMode == "plan" || isGuest || origin == "inbox" {
+		return false
+	}
+	path := WorkspaceToolPath(toolName, toolInput)
+	if path == "" {
+		return false
+	}
+	return InWorkspace(path, cwd)
+}
+
+// AllowReadOutside reports whether a PermissionRequest of an assistant conversation to read outside its own directory
+// may proceed without an approval card. Guest and Inbox conversations always ask.
+func AllowReadOutside(toolName string, toolInput json.RawMessage, isGuest bool, origin, cwd, home string, stateDirs []string) bool {
+	if isGuest || origin == "inbox" {
+		return false
+	}
+	path := WorkspaceToolPath(toolName, toolInput)
+	if path == "" {
+		return false
+	}
+	return ReadOutsideAllowed(toolName, path, cwd, home, stateDirs)
+}
+
 // HealthReportRules let a health conversation write the records of the reports uploaded to it (reports/,
 // docs/assistant/health.md "checkup reports") without the phone asking each time; nil outside the health space, and
 // for a path the comma-joined --allowedTools could not carry.

@@ -80,7 +80,7 @@ class OCITests(unittest.TestCase):
         self.assertEqual(len(obj["layers"]), 1)
         self.assertEqual(obj["layers"][0]["mediaType"], "application/vnd.persona.extension.package.v1+gzip")
         self.assertEqual(obj["layers"][0]["annotations"]["org.opencontainers.image.title"], "demo-1.2.3.tar.gz")
-        self.assertEqual(obj["annotations"]["org.opencontainers.image.source"], "https://github.com/nwverse/persona-extensions")
+        self.assertEqual(obj["annotations"]["org.opencontainers.image.source"], "https://github.com/nwverse/persona")
 
     def test_publish_and_rerun_do_not_write_existing_tag(self):
         first = self.client.push_once("demo", "1.2.3", b"archive")
@@ -124,10 +124,26 @@ class OCITests(unittest.TestCase):
         token_request = self.server.calls[0]
         self.assertNotIn("Authorization", token_request[2])
         self.assertEqual(dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(token_request[1]).query))["scope"],
-                         "repository:nwverse/persona-extensions/demo:pull")
+                         "repository:nwverse/persona/extensions/demo:pull")
         self.server.blobs[obj["layers"][0]["digest"]] = b"corrupt"
         with self.assertRaisesRegex(ValueError, "checksum"):
             oci.verify_package(anon, "demo", "1.2.3", package)
+
+    def test_legacy_oci_namespace_verifies_historical_package_descriptors(self):
+        archive = b"legacy archive"
+        legacy_obj = oci.manifest("demo", "1.0.0", oci.digest(archive), len(archive), source=oci.LEGACY_SOURCE)
+        data = oci.manifest_bytes(legacy_obj)
+        ref = oci.digest(data)
+        self.server.blobs.update({oci.digest(archive): archive, oci.digest(oci.EMPTY_CONFIG): oci.EMPTY_CONFIG})
+        self.server.manifests[ref] = data
+        package = {"url": oci.package_url("demo", ref, prefix=oci.LEGACY_PREFIX),
+                   "sha256": oci.digest(archive)[7:], "size": len(archive)}
+        legacy_client = oci.Registry(oci.repository("demo", prefix=oci.LEGACY_PREFIX), transport=self.server)
+        self.assertEqual(oci.verify_package(legacy_client, "demo", "1.0.0", package), ref)
+        # Registry client bound to the new namespace must reject a legacy package URL (and vice versa).
+        new_client = oci.Registry(oci.repository("demo"), transport=self.server)
+        with self.assertRaisesRegex(ValueError, "differs from registry client"):
+            oci.verify_package(new_client, "demo", "1.0.0", package)
 
     def test_private_package_fails_anonymous_gate(self):
         self.server.failure = 403
@@ -602,6 +618,52 @@ class OCITests(unittest.TestCase):
         anon = self.server.client(None, None)
         with self.assertRaisesRegex(ValueError, "does not match"):
             oci.verify_package(anon, "demo", "1.2.3", package)
+
+    def test_fetch_sanitizes_body_read_and_http_exception_and_handles_null_error_headers(self):
+        import http.client
+
+        class TruncatedResponse:
+            status = 200
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, size=-1):
+                raise http.client.IncompleteRead(b"partial-secret-fragment", 64)
+
+        class TimeoutResponse(TruncatedResponse):
+            def read(self, size=-1):
+                raise TimeoutError("timed out reading https://example.com/signed-token")
+
+        for label, opener_effect in (
+            ("open BadStatusLine", lambda _self, _req, timeout=60: (_ for _ in ()).throw(
+                http.client.BadStatusLine("secret-status-line"))),
+            ("read IncompleteRead", lambda _self, _req, timeout=60: TruncatedResponse()),
+            ("read TimeoutError", lambda _self, _req, timeout=60: TimeoutResponse()),
+        ):
+            with self.subTest(label=label):
+                with mock.patch.object(oci.urllib.request.OpenerDirector, "open", opener_effect):
+                    with self.assertRaises(ValueError) as caught:
+                        oci.fetch("GET", "https://ghcr.io/v2/nwverse/persona-extensions/demo/blobs/sha256:" + "1" * 64)
+                self.assertEqual(str(caught.exception), "OCI transport failed")
+
+        # HTTPError with headers=None must still close cleanly and return empty headers.
+        closed = []
+
+        class NullHeadersHTTPError(urllib.error.HTTPError):
+            def close(self):
+                closed.append(True)
+                super().close()
+
+        err = NullHeadersHTTPError("https://ghcr.io/v2/test", 502, "Bad Gateway", None, io.BytesIO(b""))
+        with mock.patch.object(oci.urllib.request.OpenerDirector, "open", side_effect=err):
+            status, headers, body = oci.fetch("GET", "https://ghcr.io/v2/test")
+        self.assertEqual((status, headers, body), (502, {}, b""))
+        self.assertEqual(closed, [True])
 
 
 if __name__ == "__main__":

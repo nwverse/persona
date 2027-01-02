@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 )
 
 func TestHookConnVerifiesPIDNamespace(t *testing.T) {
@@ -28,7 +29,7 @@ func TestHookConnVerifiesPIDNamespace(t *testing.T) {
 			n, _, _ := herdrNode(t)
 			// New wires a hookTurns store; the shared test Node leaves it nil, which is safe for callers but drops
 			// every recorded identity. Install the same store construction uses so the translated identity is stored.
-			n.hooks = newHookTurns()
+			n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 			oldPeer, oldArgv := hookPeerPID, processArgv
 			hookPeerPID = func(net.Conn) (int, error) { return tc.peer, tc.err }
 			reads := 0
@@ -57,7 +58,7 @@ func TestHookConnVerifiesPIDNamespace(t *testing.T) {
 			if tc.peer > 0 {
 				wantStart, wantReads = req.AgentStart, 1
 			}
-			if pid, start := n.hooks.Process(reportSession); pid != tc.peer || start != wantStart {
+			if pid, start := n.flow.Turns().Process(reportSession); pid != tc.peer || start != wantStart {
 				t.Fatalf("stored identity (%d, %q), want (%d, %q)", pid, start, tc.peer, wantStart)
 			}
 			if reads != wantReads {
@@ -92,7 +93,7 @@ func TestTranslatedHookPIDChecksReportedStart(t *testing.T) {
 		if hostPID != pid || gotStart != reported {
 			t.Fatalf("translated identity = (%d, %q), want (%d, %q)", hostPID, gotStart, pid, reported)
 		}
-		h := newHookTurns()
+		h := hooks.NewTurns(canBypassHook)
 		h.Agent("session", hostPID, gotStart, time.Now())
 		want := reported == start
 		if h.CanBypass("session") != want || (reads == 1) != want {

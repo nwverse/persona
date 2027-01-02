@@ -113,8 +113,8 @@ func TestLogicalHandoffSummaryFallsBackAtOnce(t *testing.T) {
 			if out.Summary != "fake earlier summary" || source != proto.HandoffSummaryPrevious || !out.Partial || len(out.Recent) != 1 || out.Recent[0].Text != "fake recent turn" {
 				t.Fatalf("fallback handoff lost the recent turns, earlier summary, or source metadata: %+v", out)
 			}
-			if text := RenderSegment(out); !strings.Contains(text, "fake recent turn") || !strings.Contains(text, "Some history is unavailable.") {
-				t.Fatalf("fallback handoff renders without the recent turns or the partial note: %q", text)
+			if text := RenderSegment(out); !strings.Contains(text, "fake recent turn") || !strings.Contains(text, "compact excerpt") || strings.Contains(text, "Some history is unavailable.") {
+				t.Fatalf("fallback handoff renders the recent turns with the bounded-excerpt note, not a history-unavailable alarm: %q", text)
 			}
 		})
 	}

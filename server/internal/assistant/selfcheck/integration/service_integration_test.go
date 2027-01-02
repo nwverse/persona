@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/repositorywire"
@@ -109,7 +110,7 @@ type integrationStore struct {
 	agentRows  []db.TodoAgentRow
 	supRows    []db.TodoSupervisionRow
 	listErr    error
-	usageSpans []db.UsageSpan
+	usageSpans []usagestore.UsageSpan
 	usageErr   error
 	repoByTodo map[string][]repository.TaskRepository
 	board      workspaceboard.State
@@ -138,18 +139,18 @@ func (s *integrationStore) ListTodoThreads(context.Context) (map[string]db.TodoT
 func (s *integrationStore) ListTodoSources(context.Context) (map[string]db.TodoSource, error) {
 	return nil, nil
 }
-func (s *integrationStore) UsageSpans(_ context.Context, bounds []time.Time, by db.UsageBy) ([]db.UsageSpan, error) {
+func (s *integrationStore) UsageSpans(_ context.Context, bounds []time.Time, by usagestore.UsageBy) ([]usagestore.UsageSpan, error) {
 	if s.usageErr != nil {
 		return nil, s.usageErr
 	}
 	if len(bounds) < 2 {
 		return nil, nil
 	}
-	var out []db.UsageSpan
+	var out []usagestore.UsageSpan
 	for _, sp := range s.usageSpans {
-		if by == db.UsageByMachine && sp.Machine != "" {
+		if by == usagestore.UsageByMachine && sp.Machine != "" {
 			out = append(out, sp)
-		} else if by == db.UsageByAgent && sp.Agent != "" {
+		} else if by == usagestore.UsageByAgent && sp.Agent != "" {
 			out = append(out, sp)
 		}
 	}
@@ -279,7 +280,7 @@ func TestSelfCheckHTTPEfficiencyAndInstructionBloatIntegration(t *testing.T) {
 				},
 			},
 		},
-		usageSpans: []db.UsageSpan{
+		usageSpans: []usagestore.UsageSpan{
 			{Span: 0, Machine: "m1", Input: 200_000, Output: 100_000, Requests: 30},
 			{Span: 0, Agent: "claude", Input: 200_000, Output: 100_000, Requests: 30},
 		},
@@ -542,7 +543,7 @@ func TestSelfCheckHTTPEfficiencyFailOpenOnTodoStoreError(t *testing.T) {
 	st := &integrationStore{
 		MemStore: &platformtest.MemStore{},
 		listErr:  errors.New("todos table unavailable"),
-		usageSpans: []db.UsageSpan{
+		usageSpans: []usagestore.UsageSpan{
 			{Span: 0, Machine: "m1", Input: 1000, Requests: 5},
 			{Span: 0, Agent: "claude", Input: 1000, Requests: 5},
 		},

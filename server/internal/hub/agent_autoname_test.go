@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 func autonameCapability(t *testing.T, manager *guardManager, supported bool) {
@@ -63,7 +64,7 @@ func TestAgentAutonameRelaysToACapableOwner(t *testing.T) {
 		}
 	}
 	for _, role := range []string{roleAnswer, roleLink} {
-		if allowed(principal{Role: role}, http.MethodPost, "/api/v1/sessions/mb/same/autoname") {
+		if httpauth.Allowed(role, http.MethodPost, "/api/v1/sessions/mb/same/autoname") {
 			t.Fatalf("%s may rename agents", role)
 		}
 	}

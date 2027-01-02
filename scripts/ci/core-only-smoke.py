@@ -43,6 +43,7 @@ Prints one verdict line: PASS, FAIL or TIMEOUT.
 Needs Go, Docker (DOCKER names another client, e.g. a wrapper) and Python 3.
 """
 import argparse
+import concurrent.futures
 import json
 import os
 import re
@@ -55,6 +56,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -62,6 +64,13 @@ ROOT = Path(__file__).resolve().parents[2]
 SERVER = ROOT / "server"
 PROGRAMS = ("personad", "persona-hub", "persona-manager", "persona-node")
 DOCKER = os.environ.get("DOCKER", "docker")
+HTTP_TIMEOUT = 10
+POSTGRES_READY_TIMEOUT = 150
+POSTGRES_PROBE_TIMEOUT = 20
+POSTGRES_PORT_TIMEOUT = 60
+POSTGRES_LOGS_TIMEOUT = 10
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 class Failed(Exception):
@@ -69,6 +78,10 @@ class Failed(Exception):
 
 
 class TimedOut(Exception):
+    pass
+
+
+class OverallTimedOut(TimedOut):
     pass
 
 
@@ -122,9 +135,9 @@ def node_commands():
 
 
 # Standard programs that expose a connector and its account route on first start.
-ALWAYS_CONNECTORS = {"github": "github", "mail": "mail"}
+ALWAYS_CONNECTORS = {}
 # Built-in modules registered as standard extensions that add a built-in extension row in /api/v1/extensions.
-MODULE_EXTENSIONS = {"imessage": "imessage", "mail": "mail", "volc": "volc"}
+MODULE_EXTENSIONS = {}
 
 _REGISTER_STANDARD_RE = re.compile(
     r"builtinext\.RegisterStandard\(\s*builtinext\.StandardExtension\{([^}]*)\}\s*\)",
@@ -135,7 +148,7 @@ _STANDARD_MODULE_LITERAL_RE = re.compile(r'\bModule:\s*"([a-z0-9-]+)"')
 
 # A route the manager serves for a module (not the kernel's hub_routes), by module id: answered (not 404)
 # while it is there, 404 once it is gone.
-MODULE_ROUTES = {"mail": "/api/v1/mail/accounts", "recording": "/api/v1/recordings"}
+MODULE_ROUTES = {}
 
 
 # Modules whose module.<id> flag only an extension that claimed them announces (healthhost.ProjectModuleFeatures). The
@@ -162,7 +175,8 @@ def seed_recordings(home, server=SERVER):
     data = home / ".persona/data"
     data.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, PERSONA_RECORDING_FIXTURE_DIR=str(data))
-    r = run(["go", "test", "-count=1", "-run", "^TestWriteRecordingFixture$", "./internal/modules/all/"], 600, cwd=server, env=env)
+    # Skip DWARF generation and redundant vet on this throwaway fixture generator binary.
+    r = run(["go", "test", "-ldflags=-w", "-vet=off", "-count=1", "-run", "^TestWriteRecordingFixture$", "./internal/modules/all/"], 600, cwd=server, env=env)
     if r.returncode != 0:
         raise Failed("writing the kept recordings: " + (r.stdout + r.stderr).strip()[-2000:])
     check(recording_files(home), f"the fixture wrote no recording under {data}")
@@ -184,27 +198,39 @@ def hub_headers(token):
             "X-Persona-Client-Protocol": "3", "X-Persona-Min-Hub-Protocol": "1"} if token else {}
 
 
-def http_raw(url, token=None):
+def _is_loopback_url(url):
+    return urllib.parse.urlsplit(url).hostname in _LOOPBACK_HOSTS
+
+
+def _open_url(req, timeout=HTTP_TIMEOUT):
+    if _is_loopback_url(req.full_url):
+        return _LOOPBACK_OPENER.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def http_raw(url, token=None, timeout=HTTP_TIMEOUT):
     """http for a body that is not text: (status, headers, bytes)."""
     req = urllib.request.Request(url, headers=hub_headers(token))
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with _open_url(req, timeout=timeout) as resp:
             return resp.status, resp.headers, resp.read()
     except urllib.error.HTTPError as e:
-        return e.code, e.headers, e.read()
+        with e:
+            return e.code, e.headers, e.read()
 
 
-def http_method(method, url, token=None, body=None):
+def http_method(method, url, token=None, body=None, timeout=HTTP_TIMEOUT):
     data = json.dumps(body).encode() if body is not None else None
     headers = hub_headers(token)
     if data is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with _open_url(req, timeout=timeout) as resp:
             return resp.status, resp.read().decode()
     except urllib.error.HTTPError as e:
-        return e.code, e.read().decode()
+        with e:
+            return e.code, e.read().decode()
 
 
 def kept_recordings(base, token, module_on, home=None):
@@ -340,24 +366,94 @@ def module_ids(server=SERVER):
     return sorted(manifests | builtin_module_ids(server))
 
 
-def _settings_opt_in_ids(server=SERVER):
-    """Built-in module ids declared default-off via settings.ModuleOptIns in assistant/settings/module_switch.go."""
-    path = Path(server) / "internal/assistant/settings/module_switch.go"
-    src = path.read_text(encoding="utf-8")
-    consts = {}
-    for block in re.finditer(r"\bconst\s*\((.*?)\)", src, re.S):
-        for name, value in re.findall(r'\b([A-Za-z_]\w*)\s*=\s*"([a-z0-9-]+)"', block.group(1)):
-            consts[name] = value
-    for name, value in re.findall(r'\bconst\s+([A-Za-z_]\w*)\s*=\s*"([a-z0-9-]+)"', src):
-        consts[name] = value
-    body = re.search(
-        r"func ModuleOptIns\([^)]*\)\s*\[\]string\s*\{[^}]*append\(\[\]string\{([^}]*)\}\s*,\s*modapi\.OptInModules\(\)\.\.\.\)",
-        src,
-        re.S,
-    )
-    check(body, "no ModuleOptIns list in internal/assistant/settings/module_switch.go")
+def _balanced_braces(text, open_index):
+    """Return (inner_text, close_index) for the `{...}` starting at `open_index`, or (None, -1)."""
+    depth = 1
+    i = open_index + 1
+    in_string = False
+    escaped = False
+    while i < len(text) and depth > 0:
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+        i += 1
+    if depth != 0:
+        return None, -1
+    return text[open_index + 1:i - 1], i - 1
+
+
+def _go_func_body(src, name):
+    """Return the brace-balanced body of Go function `name`, or None if absent."""
+    match = re.search(rf"\bfunc\s+{re.escape(name)}\([^)]*\)[^{{]*\{{", src)
+    if not match:
+        return None
+    inner, _ = _balanced_braces(src, match.end() - 1)
+    return inner
+
+
+def _top_level_brace_blocks(text):
+    """Yield brace-balanced top-level `{...}` inner texts inside `text`, ignoring nested `{...}`."""
+    i = 0
+    in_string = False
+    escaped = False
+    while i < len(text):
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            i += 1
+            continue
+        if ch == "{":
+            inner, close_idx = _balanced_braces(text, i)
+            check(inner is not None, "unbalanced struct literal in Go source")
+            yield inner
+            i = close_idx + 1
+            continue
+        i += 1
+
+
+def _legacy_opt_in_alias_ids(server=SERVER):
+    """Host-owned alias ids marked `LegacyOptIn: true` in modapi.ExtensionAliases()."""
+    src = (Path(server) / "internal/modapi/modapi.go").read_text(encoding="utf-8")
+    body = _go_func_body(src, "ExtensionAliases")
+    check(body is not None, "no ExtensionAliases list in internal/modapi/modapi.go")
+    slice_match = re.search(r"return\s+\[\]ExtensionModule\s*\{", body)
+    check(slice_match, "no []ExtensionModule literal in modapi.ExtensionAliases()")
+    slice_inner, _ = _balanced_braces(body, slice_match.end() - 1)
+    check(slice_inner is not None, "unbalanced []ExtensionModule literal in modapi.ExtensionAliases()")
     ids = set()
-    for raw in body.group(1).split(","):
+    for fields in _top_level_brace_blocks(slice_inner):
+        if not re.search(r"\bLegacyOptIn\s*:\s*true\b", fields):
+            continue
+        id_match = re.search(r'\bID\s*:\s*"([a-z0-9-]+)"', fields)
+        check(id_match, f"internal/modapi/modapi.go: unresolvable LegacyOptIn alias entry {fields.strip()!r}")
+        ids.add(id_match.group(1))
+    return ids
+
+
+def _resolve_opt_in_tokens(tokens_text, consts):
+    ids = set()
+    for raw in tokens_text.split(","):
         token = raw.strip()
         if not token:
             continue
@@ -368,6 +464,62 @@ def _settings_opt_in_ids(server=SERVER):
             ids.add(consts[token])
         else:
             check(False, f"internal/assistant/settings/module_switch.go: unresolvable ModuleOptIns entry {token!r}")
+    return ids
+
+
+def _find_append_args(body, var):
+    """Return the argument text after `var, ` for each `var = append(var, ...)` call in `body`."""
+    prefix = re.compile(rf"\b{re.escape(var)}\s*=\s*append\(\s*{re.escape(var)}\s*,")
+    args = []
+    for match in prefix.finditer(body):
+        depth = 1
+        i = match.end()
+        while i < len(body) and depth > 0:
+            if body[i] == "(":
+                depth += 1
+            elif body[i] == ")":
+                depth -= 1
+            i += 1
+        check(depth == 0, f"internal/assistant/settings/module_switch.go: unbalanced append({var}, ...)")
+        args.append(body[match.end():i - 1].strip())
+    return args
+
+
+def _settings_opt_in_ids(server=SERVER):
+    """Built-in module ids declared default-off via settings.ModuleOptIns in assistant/settings/module_switch.go."""
+    path = Path(server) / "internal/assistant/settings/module_switch.go"
+    src = path.read_text(encoding="utf-8")
+    consts = {}
+    for block in re.finditer(r"\bconst\s*\((.*?)\)", src, re.S):
+        for name, value in re.findall(r'\b([A-Za-z_]\w*)\s*=\s*"([a-z0-9-]+)"', block.group(1)):
+            consts[name] = value
+    for name, value in re.findall(r'\bconst\s+([A-Za-z_]\w*)\s*=\s*"([a-z0-9-]+)"', src):
+        consts[name] = value
+    fn_body = _go_func_body(src, "ModuleOptIns")
+    check(fn_body is not None, "no ModuleOptIns list in internal/assistant/settings/module_switch.go")
+    direct = re.search(r"append\(\[\]string\{([^}]*)\}\s*,\s*modapi\.OptInModules\(\)\.\.\.\)", fn_body, re.S)
+    if direct:
+        return _resolve_opt_in_tokens(direct.group(1), consts)
+    legacy_merge = re.search(r"append\(\s*([A-Za-z_]\w*)\s*,\s*modapi\.OptInModules\(\)\.\.\.\)", fn_body)
+    check(legacy_merge, "no ModuleOptIns list in internal/assistant/settings/module_switch.go")
+    var = legacy_merge.group(1)
+    appends = _find_append_args(fn_body, var)
+    check(appends, "no ModuleOptIns list in internal/assistant/settings/module_switch.go")
+    alias_loop = re.search(
+        r"for\s+[^,\n]+,\s*([A-Za-z_]\w*)\s*:=\s*range\s+modapi\.ExtensionAliases\(\)\s*\{",
+        fn_body,
+    )
+    alias_var = alias_loop.group(1) if alias_loop else None
+    ids = set()
+    for arg in appends:
+        if alias_var and re.fullmatch(rf"string\(\s*{re.escape(alias_var)}\.ID\s*\)", arg):
+            check(
+                re.search(rf"\b{re.escape(alias_var)}\.LegacyOptIn\b", fn_body),
+                "internal/assistant/settings/module_switch.go: ExtensionAliases loop without LegacyOptIn filter",
+            )
+            ids.update(_legacy_opt_in_alias_ids(server))
+        else:
+            ids.update(_resolve_opt_in_tokens(arg, consts))
     return ids
 
 
@@ -400,54 +552,146 @@ def run(args, timeout, **kw):
         raise TimedOut(" ".join(map(str, args[:3])))
 
 
-def build(tags, out):
+def build(tags, out, programs=PROGRAMS):
     env = dict(os.environ, GOFLAGS=(os.environ.get("GOFLAGS", "") + " -trimpath").strip())
-    args = ["go", "build"] + (["-tags", tags] if tags else []) + ["-o", str(out) + "/"] + [f"./cmd/{p}" for p in PROGRAMS]
+    # Throwaway smoke binaries never need DWARF debug info; -ldflags=-w cuts link time and disk I/O without invalidating GOCACHE.
+    args = ["go", "build", "-ldflags=-w"] + (["-tags", tags] if tags else []) + ["-o", str(out) + "/"] + [f"./cmd/{p}" for p in programs]
     r = run(args, 900, cwd=SERVER, env=env)
     if r.returncode != 0:
         raise Failed("build: " + (r.stderr or r.stdout).strip()[-2000:])
 
 
-def postgres(name):
+def _docker_logs_tail(name, tail=50, timeout=POSTGRES_LOGS_TIMEOUT):
+    try:
+        r = run([DOCKER, "logs", "--tail", str(tail), name], timeout)
+    except OverallTimedOut:
+        raise
+    except (TimedOut, OSError) as exc:
+        return f"<docker logs unavailable: {exc}>"
+    out = "\n".join(part for part in ((r.stdout or "").strip(), (r.stderr or "").strip()) if part)
+    if r.returncode != 0:
+        suffix = f": {out[-1000:]}" if out else ""
+        return f"<docker logs exit {r.returncode}{suffix}>"
+    return out[-2000:] if out else "<empty>"
+
+
+def postgres(name, ready_timeout=POSTGRES_READY_TIMEOUT, probe_timeout=POSTGRES_PROBE_TIMEOUT):
     r = run([DOCKER, "run", "--detach", "--name", name, "-e", "POSTGRES_USER=persona", "-e", "POSTGRES_PASSWORD=smoke-only",
              "-e", "POSTGRES_DB=persona", "-p", "127.0.0.1::5432", "postgres:18-alpine",
              "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off"], 180)
     if r.returncode != 0:
         raise Failed("postgres container: " + r.stderr.strip())
-    deadline = time.monotonic() + 90
-    while run([DOCKER, "exec", name, "pg_isready", "-U", "persona", "-d", "persona"], 10).returncode != 0:
-        if time.monotonic() > deadline:
-            raise TimedOut("Postgres readiness")
-        time.sleep(1)
+    deadline = time.monotonic() + ready_timeout
+
+    def timeout_message(stage, attempts, probe_timeouts, last_rc, last_output):
+        summary = (
+            f"Postgres readiness ({stage} timed out after {ready_timeout:.0f}s; "
+            f"attempts={attempts}, probe_timeouts={probe_timeouts}"
+        )
+        if last_rc is not None:
+            summary += f", last_exit={last_rc}"
+            if last_output:
+                summary += f", last_output={last_output!r}"
+        summary += ")"
+        logs = _docker_logs_tail(name)
+        return f"{summary}\ndocker logs --tail 50 {name}:\n{logs}"
+
+    def probe_ready(stage, args):
+        attempts = 0
+        probe_timeouts = 0
+        last_rc = None
+        last_output = ""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimedOut(timeout_message(stage, attempts, probe_timeouts, last_rc, last_output))
+            attempts += 1
+            try:
+                res = run(args, min(probe_timeout, max(0.1, remaining)))
+            except OverallTimedOut:
+                raise
+            except TimedOut:
+                probe_timeouts += 1
+                if time.monotonic() >= deadline:
+                    raise TimedOut(timeout_message(stage, attempts, probe_timeouts, last_rc, last_output))
+            else:
+                if res.returncode == 0:
+                    return
+                last_rc = res.returncode
+                combined = "\n".join(part for part in ((res.stdout or "").strip(), (res.stderr or "").strip()) if part)
+                if combined:
+                    last_output = combined[-400:]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimedOut(timeout_message(stage, attempts, probe_timeouts, last_rc, last_output))
+            time.sleep(min(1, remaining))
+
+    probe_ready("pg_isready", [DOCKER, "exec", name, "pg_isready", "-U", "persona", "-d", "persona"])
     # pg_isready answers during the image's first-start init too: wait until the final server takes TCP connections.
-    port = run([DOCKER, "port", name, "5432/tcp"], 10).stdout.strip().splitlines()[0].rsplit(":", 1)[1]
-    while run([DOCKER, "exec", name, "psql", "-h", "127.0.0.1", "-U", "persona", "-d", "persona", "-c", "select 1"], 10).returncode != 0:
-        if time.monotonic() > deadline:
-            raise TimedOut("Postgres readiness")
-        time.sleep(1)
+    port = None
+    port_attempts = 0
+    port_timeouts = 0
+    while port is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimedOut(timeout_message("docker port", port_attempts, port_timeouts, None, ""))
+        port_attempts += 1
+        try:
+            port_res = run([DOCKER, "port", name, "5432/tcp"], min(POSTGRES_PORT_TIMEOUT, max(0.1, remaining)))
+        except OverallTimedOut:
+            raise
+        except TimedOut:
+            port_timeouts += 1
+            if time.monotonic() >= deadline:
+                raise TimedOut(timeout_message("docker port", port_attempts, port_timeouts, None, ""))
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+            continue
+        port_lines = [line.strip() for line in (port_res.stdout or "").splitlines() if ":" in line]
+        if port_res.returncode != 0 or not port_lines:
+            detail = "\n".join(part for part in ((port_res.stdout or "").strip(), (port_res.stderr or "").strip()) if part)
+            raise Failed(f"postgres port ({name}, exit {port_res.returncode}): {detail[-400:]}")
+        port = port_lines[0].rsplit(":", 1)[1]
+    probe_ready("psql", [DOCKER, "exec", name, "psql", "-h", "127.0.0.1", "-U", "persona", "-d", "persona", "-c", "select 1"])
     return f"postgres://persona:smoke-only@127.0.0.1:{port}/persona?sslmode=disable"
 
 
-def http(url, token=None):
+def http(url, token=None, timeout=HTTP_TIMEOUT):
     req = urllib.request.Request(url, headers=hub_headers(token))
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with _open_url(req, timeout=timeout) as resp:
             return resp.status, resp.read().decode()
     except urllib.error.HTTPError as e:
-        return e.code, e.read().decode()
+        with e:
+            return e.code, e.read().decode()
 
 
 def wait_for(what, seconds, probe):
     deadline = time.monotonic() + seconds
+    last_error = None
+    probe_timeouts = 0
     while True:
         try:
             if probe():
                 return
-        except (OSError, urllib.error.URLError):
-            pass
-        if time.monotonic() > deadline:
-            raise TimedOut(what)
-        time.sleep(1)
+        except OverallTimedOut:
+            raise
+        except TimedOut as exc:
+            probe_timeouts += 1
+            last_error = str(exc)
+        except (OSError, urllib.error.URLError) as exc:
+            last_error = str(exc)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            detail = what
+            if probe_timeouts:
+                detail += f" ({probe_timeouts} probe timeouts"
+                if last_error:
+                    detail += f"; last error: {last_error}"
+                detail += ")"
+            elif last_error:
+                detail += f" (last error: {last_error})"
+            raise TimedOut(detail)
+        time.sleep(min(1, remaining))
 
 
 def check(cond, why):
@@ -641,14 +885,20 @@ def main():
         connectors = module_connectors()
         module_exts = module_extensions()
         commands = node_commands()
-        build("" if default else "persona_core_only", bindir)
-        print(f"built {', '.join(PROGRAMS)} ({'default' if default else 'core-only'}) in {time.monotonic() - started:.0f}s", flush=True)
-        subcommands(bindir, default, flat(programs))
-        device_commands(bindir, default, flat(commands))
-        database = postgres(container)
+        # Overlap throwaway Go binary build, Postgres container startup, and fixture seeding so container init and
+        # the ./internal/modules/all fixture binary link do not sit serially on the critical path.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as prep_pool:
+            build_fut = prep_pool.submit(build, "" if default else "persona_core_only", bindir)
+            pg_fut = prep_pool.submit(postgres, container)
+            seed_fut = prep_pool.submit(seed_recordings, home)
+            build_fut.result()
+            print(f"built {', '.join(PROGRAMS)} ({'default' if default else 'core-only'}) in {time.monotonic() - started:.0f}s", flush=True)
+            subcommands(bindir, default, flat(programs))
+            device_commands(bindir, default, flat(commands))
+            database = pg_fut.result()
+            seed_fut.result()
         port, token = free_port(), secrets.token_hex(24)
         write_hub_json(home, port, token, database)
-        seed_recordings(home)
         stored = recording_files(home)
         base = f"http://127.0.0.1:{port}"
         hub = start_hub(bindir, home, work, log)

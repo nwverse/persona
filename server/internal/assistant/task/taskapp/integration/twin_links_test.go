@@ -17,10 +17,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/task/links"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
@@ -324,7 +326,7 @@ func TestTwinContextSuggestedLinksAndSuggestTaskLinkActions(t *testing.T) {
 		Tier: record.TierAction, TriagedAt: "100", Last: "100", StartedAt: now, UpdatedAt: now,
 		Lark:     &assistant.InboxLark{AccountID: 1, FeedID: "chat_twin", StartPosition: "100"},
 		Agent:    &record.InboxAgent{State: assistant.AgentFailed, Error: "retry setup"},
-		Handling: &assistant.InboxHandling{Owner: record.HandlingOwner, State: assistant.HandlingFailed, Error: "retry setup"},
+		Handling: &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingFailed, Error: "retry setup"},
 	})
 	// Second item (separate inbox item) and a third item handed off to a main session to verify strict scope isolation.
 	seedItem(record.InboxItem{
@@ -332,7 +334,7 @@ func TestTwinContextSuggestedLinksAndSuggestTaskLinkActions(t *testing.T) {
 		Summary: "Unrelated question", Context: "Unrelated content",
 		Tier: record.TierAction, TriagedAt: "200", Last: "200", StartedAt: now, UpdatedAt: now,
 		Lark: &assistant.InboxLark{AccountID: 1, FeedID: "chat_other", StartPosition: "200"},
-		Handoffs: []assistant.InboxHandoff{
+		Handoffs: []assistantwire.InboxHandoff{
 			{MachineID: "dev-box", SessionID: "main_chat", Op: "op-1", At: now},
 		},
 	})
@@ -457,7 +459,7 @@ func TestTwinContextSuggestedLinksAndSuggestTaskLinkActions(t *testing.T) {
 
 	// 2. Standalone confirm promotes suggested -> confirmed without requiring kind/follow/recap,
 	//    and MUST keep HandlingLooking / AgentRunning / ProcessingTurn / Back / Wake untouched.
-	res := callSuggest(twinSession, assistant.OriginInbox, map[string]any{
+	res := callSuggest(twinSession, conversationhistory.OriginInbox, map[string]any{
 		"processing_turn": turn,
 		"task_link":       map[string]any{"action": "confirm", "task_id": "task_sugg"},
 	})
@@ -517,7 +519,7 @@ func TestTwinContextSuggestedLinksAndSuggestTaskLinkActions(t *testing.T) {
 	}
 
 	// 2b. Standalone task_link accompanied only by metadata (title/summary) also preserves HandlingLooking.
-	res = callSuggest(twinSession, assistant.OriginInbox, map[string]any{
+	res = callSuggest(twinSession, conversationhistory.OriginInbox, map[string]any{
 		"processing_turn": turn,
 		"task_link":       map[string]any{"action": "confirm", "task_id": "task_sugg"},
 		"title":           "Rollout status",
@@ -532,13 +534,13 @@ func TestTwinContextSuggestedLinksAndSuggestTaskLinkActions(t *testing.T) {
 	}
 
 	// 2c. AI twin MUST NOT revive an owner-rejected tombstone via confirm or rebind (zero side effects on from_task_id and to_task_id).
-	if r := callSuggest(twinSession, assistant.OriginInbox, map[string]any{
+	if r := callSuggest(twinSession, conversationhistory.OriginInbox, map[string]any{
 		"processing_turn": turn,
 		"task_link":       map[string]any{"action": "confirm", "task_id": "task_rej"},
 	}); !r.IsError || !strings.Contains(resultText(r), "owner") {
 		t.Fatalf("AI twin confirm on owner tombstone should be refused: err=%t text=%s", r.IsError, resultText(r))
 	}
-	if r := callSuggest(twinSession, assistant.OriginInbox, map[string]any{
+	if r := callSuggest(twinSession, conversationhistory.OriginInbox, map[string]any{
 		"processing_turn": turn,
 		"task_link":       map[string]any{"action": "rebind", "task_id": "task_sugg", "to_task_id": "task_rej"},
 	}); !r.IsError || !strings.Contains(resultText(r), "owner") {
@@ -567,7 +569,7 @@ func TestTwinContextSuggestedLinksAndSuggestTaskLinkActions(t *testing.T) {
 
 	// 3. Standalone reject (via compatible alias "unlink") writes tombstone, clears Agent.TodoID,
 	//    preserves HandlingLooking, and blocks subsequent judge/URL resurrection.
-	res = callSuggest(twinSession, assistant.OriginInbox, map[string]any{
+	res = callSuggest(twinSession, conversationhistory.OriginInbox, map[string]any{
 		"processing_turn": turn,
 		"task_link":       map[string]any{"action": "unlink", "task_id": "task_sugg"},
 	})
@@ -602,7 +604,7 @@ func TestTwinContextSuggestedLinksAndSuggestTaskLinkActions(t *testing.T) {
 	); err != nil || !applied {
 		t.Fatalf("seed task_old link: applied=%t err=%v", applied, err)
 	}
-	res = callSuggest(twinSession, assistant.OriginInbox, map[string]any{
+	res = callSuggest(twinSession, conversationhistory.OriginInbox, map[string]any{
 		"processing_turn": turn,
 		"task_link":       map[string]any{"action": "rebind", "task_id": "task_old", "to_task_id": "task_target"},
 		"kind":            "reply",
@@ -638,14 +640,14 @@ func TestTwinContextSuggestedLinksAndSuggestTaskLinkActions(t *testing.T) {
 	}
 
 	// Rebind with deleted source task and with empty source task both succeed cleanly.
-	res = callSuggest(twinSession, assistant.OriginInbox, map[string]any{
+	res = callSuggest(twinSession, conversationhistory.OriginInbox, map[string]any{
 		"processing_turn": turn,
 		"task_link":       map[string]any{"action": "rebind", "task_id": "task_deleted", "to_task_id": "task_target"},
 	})
 	if res.IsError || strings.Contains(resultText(res), `"tombstone":true`) {
 		t.Fatalf("rebind from deleted source task: err=%t text=%s", res.IsError, resultText(res))
 	}
-	res = callSuggest(twinSession, assistant.OriginInbox, map[string]any{
+	res = callSuggest(twinSession, conversationhistory.OriginInbox, map[string]any{
 		"processing_turn": turn,
 		"task_link":       map[string]any{"action": "rebind", "to_task_id": "task_target"},
 	})
@@ -663,7 +665,7 @@ func TestTwinContextSuggestedLinksAndSuggestTaskLinkActions(t *testing.T) {
 		{"processing_turn": turn, "task_link": map[string]any{"action": "rebind", "task_id": "task_target", "to_task_id": "task_missing"}},
 		{"processing_turn": turn, "task_link": map[string]any{"action": "rebind", "task_id": "task_target", "to_task_id": "task_target"}},
 	} {
-		if r := callSuggest(twinSession, assistant.OriginInbox, payload); !r.IsError {
+		if r := callSuggest(twinSession, conversationhistory.OriginInbox, payload); !r.IsError {
 			t.Fatalf("expected error for invalid task_link %+v, got: %s", payload, resultText(r))
 		}
 	}
@@ -674,7 +676,7 @@ func TestTwinContextSuggestedLinksAndSuggestTaskLinkActions(t *testing.T) {
 	}
 
 	// 5b. Cross-item attempt from the OriginInbox session is refused and leaves the other item untouched.
-	if r := callSuggest(twinSession, assistant.OriginInbox, map[string]any{
+	if r := callSuggest(twinSession, conversationhistory.OriginInbox, map[string]any{
 		"processing_turn": turn,
 		"item":            "lark:chat_other:200",
 		"task_link":       map[string]any{"action": "confirm", "task_id": "task_target"},
@@ -694,7 +696,7 @@ func TestTwinContextSuggestedLinksAndSuggestTaskLinkActions(t *testing.T) {
 	}
 
 	// 5d. Stale processing_turn is refused.
-	if r := callSuggest(twinSession, assistant.OriginInbox, map[string]any{
+	if r := callSuggest(twinSession, conversationhistory.OriginInbox, map[string]any{
 		"processing_turn": "stale-turn-token",
 		"task_link":       map[string]any{"action": "reject", "task_id": "task_target"},
 	}); !r.IsError {
@@ -703,7 +705,7 @@ func TestTwinContextSuggestedLinksAndSuggestTaskLinkActions(t *testing.T) {
 
 	// 5e. Filed item refuses task_link.
 	request[record.InboxItem](t, svc, "POST", "/api/v1/inbox/lark:chat_twin:100/done", "full", map[string]any{"done": true}, 200)
-	if r := callSuggest(twinSession, assistant.OriginInbox, map[string]any{
+	if r := callSuggest(twinSession, conversationhistory.OriginInbox, map[string]any{
 		"processing_turn": turn,
 		"task_link":       map[string]any{"action": "reject", "task_id": "task_target"},
 	}); !r.IsError || !strings.Contains(resultText(r), "already filed") {
@@ -742,7 +744,7 @@ func TestTwinStandaloneTaskLinkPreservesExistingSuggestionFollowBackWake(t *test
 	const sessID = "sess_keep_1"
 	const turn = "turn_keep_1"
 	if err := store.PutSetting(ctx, "assistant.origins", map[string]any{
-		sessID: map[string]any{"machine_id": "dev-box", "origin": assistant.OriginInbox, "ref": itemID, "by": "start", "at": now},
+		sessID: map[string]any{"machine_id": "dev-box", "origin": conversationhistory.OriginInbox, "ref": itemID, "by": "start", "at": now},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -755,11 +757,11 @@ func TestTwinStandaloneTaskLinkPreservesExistingSuggestionFollowBackWake(t *test
 			State: record.AgentRunning, MachineID: "dev-box", SessionID: sessID,
 			ProcessingTurn: turn, Back: record.HandlingWaiting, Wake: true,
 		},
-		Handling: &assistant.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "dev-box", SessionID: sessID},
+		Handling: &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "dev-box", SessionID: sessID},
 		Suggestion: &record.InboxSuggestion{
 			Version: 3, Kind: record.SuggestReply, Text: "Existing draft kept intact", At: now,
 		},
-		Follow: &assistant.InboxFollow{Who: "Counterpart", Next: "Ping again", CheckAt: &checkAt},
+		Follow: &assistantwire.InboxFollow{Who: "Counterpart", Next: "Ping again", CheckAt: &checkAt},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -850,7 +852,7 @@ func TestTwinTaskLinkCombinedHandoffAtomicityAndSessionMismatch(t *testing.T) {
 				State: record.AgentRunning, MachineID: "dev-box", SessionID: sessID,
 				ProcessingTurn: turn, TodoID: todoID,
 			},
-			Handling: &assistant.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "dev-box", SessionID: sessID},
+			Handling: &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "dev-box", SessionID: sessID},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -862,8 +864,8 @@ func TestTwinTaskLinkCombinedHandoffAtomicityAndSessionMismatch(t *testing.T) {
 	seedOpenItem("lark:ho:1", "sess_ho_1", "turn_1", "")
 	seedOpenItem("lark:ho:2", "sess_ho_2", "turn_2", "task_t1")
 	if err := store.PutSetting(ctx, "assistant.origins", map[string]any{
-		"sess_ho_1": map[string]any{"machine_id": "dev-box", "origin": assistant.OriginInbox, "ref": "lark:ho:1", "by": "start", "at": now},
-		"sess_ho_2": map[string]any{"machine_id": "dev-box", "origin": assistant.OriginInbox, "ref": "lark:ho:2", "by": "start", "at": now},
+		"sess_ho_1": map[string]any{"machine_id": "dev-box", "origin": conversationhistory.OriginInbox, "ref": "lark:ho:1", "by": "start", "at": now},
+		"sess_ho_2": map[string]any{"machine_id": "dev-box", "origin": conversationhistory.OriginInbox, "ref": "lark:ho:2", "by": "start", "at": now},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -945,7 +947,7 @@ func TestTwinTaskLinkCombinedHandoffAtomicityAndSessionMismatch(t *testing.T) {
 		t.Fatalf("positive combined handoff missing confirmed link: found=%t row=%+v err=%v", found, row, err)
 	}
 	got := request[record.InboxItem](t, svc, "GET", "/api/v1/inbox/lark:ho:1", "full", nil, 200)
-	if got.Suggestion == nil || got.Suggestion.Kind != assistant.SuggestHandoff || got.Suggestion.SessionID != "chat_t1" {
+	if got.Suggestion == nil || got.Suggestion.Kind != record.SuggestHandoff || got.Suggestion.SessionID != "chat_t1" {
 		t.Fatalf("positive combined handoff missing handoff suggestion: %+v", got.Suggestion)
 	}
 
@@ -971,7 +973,7 @@ func TestTwinTaskLinkCombinedHandoffAtomicityAndSessionMismatch(t *testing.T) {
 			sessID := "sess_race_" + tc.name
 			turn := "turn_race_" + tc.name
 			if err := store.PutSetting(ctx, "assistant.origins", map[string]any{
-				sessID: map[string]any{"machine_id": "dev-box", "origin": assistant.OriginInbox, "ref": itemID, "by": "start", "at": now},
+				sessID: map[string]any{"machine_id": "dev-box", "origin": conversationhistory.OriginInbox, "ref": itemID, "by": "start", "at": now},
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -981,7 +983,7 @@ func TestTwinTaskLinkCombinedHandoffAtomicityAndSessionMismatch(t *testing.T) {
 				TriagedAt: "1", Last: "1", StartedAt: now, UpdatedAt: now,
 				Lark:     &assistant.InboxLark{AccountID: 1, FeedID: "chat_race", StartPosition: "1"},
 				Agent:    &record.InboxAgent{State: record.AgentRunning, MachineID: "dev-box", SessionID: sessID, ProcessingTurn: turn},
-				Handling: &assistant.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "dev-box", SessionID: sessID},
+				Handling: &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "dev-box", SessionID: sessID},
 			})
 			if err := store.PutInboxItem(ctx, itemID, raw, now, nil); err != nil {
 				t.Fatal(err)
@@ -1057,10 +1059,10 @@ func TestTwinTaskLinkOriginFailClosedBeforeReplyPolicyLLM(t *testing.T) {
 	validCase := originCase{"origin_valid", "lark:orig:valid", "sess_origin_valid"}
 
 	originsSetting := map[string]any{
-		"sess_origin_user":      map[string]any{"machine_id": "dev-box", "origin": assistant.OriginUser, "ref": "lark:orig:user", "by": "start", "at": now},
-		"sess_origin_task":      map[string]any{"machine_id": "dev-box", "origin": assistant.OriginTask, "ref": "lark:orig:task", "by": "start", "at": now},
-		"sess_origin_wrong_ref": map[string]any{"machine_id": "dev-box", "origin": assistant.OriginInbox, "ref": "lark:orig:someone_else", "by": "start", "at": now},
-		"sess_origin_valid":     map[string]any{"machine_id": "dev-box", "origin": assistant.OriginInbox, "ref": "lark:orig:valid", "by": "start", "at": now},
+		"sess_origin_user":      map[string]any{"machine_id": "dev-box", "origin": conversationhistory.OriginUser, "ref": "lark:orig:user", "by": "start", "at": now},
+		"sess_origin_task":      map[string]any{"machine_id": "dev-box", "origin": conversationhistory.OriginTask, "ref": "lark:orig:task", "by": "start", "at": now},
+		"sess_origin_wrong_ref": map[string]any{"machine_id": "dev-box", "origin": conversationhistory.OriginInbox, "ref": "lark:orig:someone_else", "by": "start", "at": now},
+		"sess_origin_valid":     map[string]any{"machine_id": "dev-box", "origin": conversationhistory.OriginInbox, "ref": "lark:orig:valid", "by": "start", "at": now},
 	}
 	if err := store.PutSetting(ctx, "assistant.origins", originsSetting); err != nil {
 		t.Fatal(err)
@@ -1072,7 +1074,7 @@ func TestTwinTaskLinkOriginFailClosedBeforeReplyPolicyLLM(t *testing.T) {
 			TriagedAt: "1", Last: "1", StartedAt: now, UpdatedAt: now,
 			Lark:     &assistant.InboxLark{AccountID: 1, FeedID: "chat_" + tc.name, StartPosition: "1"},
 			Agent:    &record.InboxAgent{State: record.AgentRunning, MachineID: "dev-box", SessionID: tc.sessID, ProcessingTurn: "turn_1"},
-			Handling: &assistant.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "dev-box", SessionID: tc.sessID},
+			Handling: &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "dev-box", SessionID: tc.sessID},
 		})
 		if err != nil {
 			t.Fatal(err)

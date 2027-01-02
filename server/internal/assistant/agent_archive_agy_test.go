@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/nativearchive"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -48,13 +49,13 @@ func TestAgyCloseArchivesItsConversation(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/?close=1", nil)
 	r.SetPathValue("sid", pane.SessionID)
 	r.Header.Set(RoleHeader, roleFull)
-	ft.s.setAgentSessionArchive(w, r, "mac", true)
+	ft.s.archives().SetHTTP(w, r, "mac", true)
 	var body struct {
 		Archived bool                 `json:"archived"`
 		Native   *proto.NativeArchive `json:"native"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &body); w.Code != http.StatusOK || err != nil || !body.Archived ||
-		body.Native == nil || body.Native.State != nativeArchiveUnsupported {
+		body.Native == nil || body.Native.State != nativearchive.Unsupported {
 		t.Fatalf("close: %d %s", w.Code, w.Body)
 	}
 	if got := retiredOf(ft); len(got) != 1 || got[0] != pane.SessionID {
@@ -71,7 +72,7 @@ func TestAgyCloseArchivesItsConversation(t *testing.T) {
 	ft.d.setSessions("mac", []proto.Session{agyTestConversationRow(time.Now().Add(-time.Minute))})
 	rows := archiveRows(t, ft.s)
 	if len(rows) != 1 || rows[0].SessionID != agyTestConversation || rows[0].NativeArchive == nil ||
-		rows[0].NativeArchive.State != nativeArchiveUnsupported {
+		rows[0].NativeArchive.State != nativearchive.Unsupported {
 		t.Fatalf("Archived after the close: %+v", rows)
 	}
 	for _, row := range ft.s.decorated("mac") {
@@ -108,8 +109,8 @@ func TestAgyCloseOnTheConversationsRowSticks(t *testing.T) {
 		closed = append(closed, params["session_id"])
 		return map[string]any{"ok": true}, nil
 	})
-	res, err := ft.s.archiveAndCloseAgentSession(t.Context(), "mac", row.SessionID)
-	if err != nil || !res.Closed || len(closed) != 1 || closed[0] != agyTestConversation || len(retiredOf(ft)) != 0 {
+	res, err := ft.s.archives().ArchiveAndClose(t.Context(), "mac", row.SessionID)
+	if err != nil || !res.Closed() || len(closed) != 1 || closed[0] != agyTestConversation || len(retiredOf(ft)) != 0 {
 		t.Fatalf("close: %+v %v, closed %v, retired %v", res, err, closed, retiredOf(ft))
 	}
 
@@ -205,22 +206,5 @@ func TestAgyWorkRestoresARowArchivedUnderItsPanesID(t *testing.T) {
 	ft.d.setSessions("mac", rows)
 	if got := archivedIDs(t, s); !got[unknown.SessionID] || len(got) != 1 {
 		t.Fatalf("the record under the pane's id once no row names it: %v", got)
-	}
-}
-
-// Force archive's fence for a confirmation-blocked pane's row is kept under the conversation's id as well.
-func TestAgyForceArchiveFenceIsTheConversations(t *testing.T) {
-	ft, pane := closeTestService(t, func(s *proto.Session) {
-		*s = agyTestPaneRow("agy-w1-p1", "w1:p1")
-		s.Status, s.State = proto.StatusBlocked, proto.StateNeedsYou
-	})
-	if _, err := ft.s.confirmationArchiveFenceAt(t.Context(), pane, true); err != nil {
-		t.Fatal(err)
-	}
-	records := *ft.s.agentArchives.snapshot.Load()
-	_, conversation := records[runtimeListID("mac", agyTestConversation)]
-	_, paneID := records[runtimeListID("mac", pane.SessionID)]
-	if !conversation || paneID {
-		t.Fatalf("fence under the conversation %v, under the pane %v", conversation, paneID)
 	}
 }

@@ -40,7 +40,7 @@ const (
 	AreaIntake AreaID = "intake"
 	// AreaStrength covers sets, workouts, catalogs and reports (the S slice).
 	AreaStrength AreaID = "strength"
-	// AreaActivity covers activity and trend summaries. A later slice may own it.
+	// AreaActivity covers phone activity and synced workout trends.
 	AreaActivity AreaID = "activity"
 	// AreaArchive covers raw samples, import batches and change history (the A slice).
 	AreaArchive AreaID = "archive"
@@ -81,6 +81,8 @@ const (
 	CapabilityStrengthWrite Capability = "strength.write"
 	CapabilityArchiveWrite  Capability = "archive.write"
 	CapabilityDeviceWrite   Capability = "device.write"
+
+	CapabilityConversationPreferencesWrite Capability = "conversation_preferences.write"
 )
 
 // Access fails closed. The integration sheet constructs it from actual host

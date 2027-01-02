@@ -678,7 +678,7 @@ func wireErrors(t *testing.T, add wireAdder) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest("GET", "/api/v1/sessions", nil)
 	r.RemoteAddr = "127.0.0.1:1234" // from the LAN, so the answer is the plain 401 every client sees
-	newTestHub(t).auth(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("unauthenticated request reached handler") })).ServeHTTP(w, r)
+	newTestHub(t).requestAuth().Wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("unauthenticated request reached handler") })).ServeHTTP(w, r)
 	add("errors", "unauthorized", "未鉴权响应保持字符串 error 字段。", "error", wireBody(t, w, 401), map[string]any{"/error": "invalid token"}, "server/internal/hub/http.go: Hub.auth", "apple/Shared/APIClient.swift: APIError.fields(in:)")
 	for _, code := range []string{"input_draft", "dialog_open", "prompt_changed"} {
 		data := json.RawMessage(`{"delivered":"none"}`)
@@ -754,7 +754,7 @@ func wireFeed(t *testing.T, add func(file, name, description, decoder string, in
 	ix.MachineID, ix.SessionID = "box", "s1"
 	h.asst().InteractionResolved(context.Background(), assistantwire.InteractionResolved{Interaction: ix, Resolution: r, Status: "resolved"})
 	settleAssistant(h)
-	var written []assistant.FeedItem
+	var written []assistantwire.FeedItem
 	all, _ := feed(h, "conv_example")
 	for _, f := range all {
 		if f.Kind == "answered" {
@@ -766,7 +766,7 @@ func wireFeed(t *testing.T, add func(file, name, description, decoder string, in
 	}
 	full := written[0].Body
 	legacy, _ := json.Marshal(map[string]string{"question": "使用 Bash", "answer": "批准了"})
-	items := []assistant.FeedItem{
+	items := []assistantwire.FeedItem{
 		{ID: "feed_1", Conversation: "conv_example", At: now, Kind: "answered", Ref: "todo_example", Body: full},
 		{ID: "feed_2", Conversation: "conv_example", At: now, Kind: "answered", Ref: "todo_example", Body: legacy},
 	}

@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -70,7 +72,7 @@ func reconcileHub(t *testing.T, inBubble bool, machines ...string) (*Service, *f
 		devs = append(devs, Device{ID: id, Name: id, Home: "/home/me", Online: true, Reachable: true})
 	}
 	f.devices = devs
-	f.settings, f.ownModels = &Settings{Timezone: "Asia/Shanghai"}, true // no model server: its accept loop would hold a bubble's clock
+	f.settings, f.ownModels = &Settings{Zone: timezone.Named("Asia/Shanghai")}, true // no model server: its accept loop would hold a bubble's clock
 	f.slowStart = true
 	if !inBubble { // the fake's own slowStart, which holds every device call until the start's context ends
 		return newStorelessService(t, f), f
@@ -95,7 +97,7 @@ func ctxStartHub(f Hub) *hubOver {
 	}}
 }
 
-func startReconcileTask(t *testing.T, s *Service, machine, policy string) Todo {
+func startReconcileTask(t *testing.T, s *Service, machine, policy string) todobook.Todo {
 	t.Helper()
 	ctx := context.Background()
 	todo, err := s.createTodo(ctx, "超时对账", "把活干完", "conv1", "plan_x")
@@ -159,7 +161,7 @@ func TestTaskStartAdoptionLinksOnADetachedContext(t *testing.T) {
 	f := newFakeHub()
 	f.sessions["box"] = nil
 	f.devices = []Device{{ID: "box", Name: "box", Home: "/home/me", Online: true, Reachable: true}}
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	f.slowStart = true
 	st := newCtxAwareLinkStore()
 	s := newServiceOn(t, f, st)

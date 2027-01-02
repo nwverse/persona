@@ -25,6 +25,15 @@ func ReadonlyIntent(readonly bool, permission, capability string) bool {
 	return strings.TrimSpace(permission) == "plan" && !IsPlanCapability(capability) && !NamedWriteCapability(capability)
 }
 
+// AskedPermission is the permission a task's launch asks for: what its caller named, unless the settled one is kept or an
+// older record does not say.
+func AskedPermission(caller *string, settled string, kept bool) string {
+	if caller != nil && !kept {
+		return *caller
+	}
+	return settled
+}
+
 // NamedWriteCapability reports whether capability explicitly names a ceiling above readonly.
 func NamedWriteCapability(capability string) bool {
 	switch strings.ToLower(strings.TrimSpace(capability)) {
@@ -206,7 +215,7 @@ func DisplayCapability(capability, deliveredMode string) string {
 //   - the task is not read-only (`!readonly`),
 //   - the owner's explicitly persisted global tier is Full access (`explicitGlobalTier == TierFullAccess`),
 //   - the caller's verified capability ceiling is `"full"`,
-//   - the caller has no guest, meeting, inbox, outward/external, external-watch-wake, taint, or trust-check restriction,
+//   - the caller has no guest, meeting, inbox, non-owner-channel outward/external, external-watch-wake, taint, or trust-check restriction,
 //   - no continuation execution grant or read-only scope-change gate binds the task (`!boundContinuation`).
 func InheritFullAccessOverBareWorkspace(capability, permission string, readonly bool, explicitGlobalTier, callerCeiling string, callerRestricted, boundContinuation bool) string {
 	if readonly || boundContinuation || callerRestricted ||

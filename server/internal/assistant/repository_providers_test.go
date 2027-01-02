@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -170,7 +172,7 @@ func TestTodoRepositoryLinksThroughAProvider(t *testing.T) {
 	const app = "https://code.acme.test/team/app"
 	// A new to-do binds the provider's repository; its link comes from the provider, the missing title from describe.
 	w := placeDo(s, "", "POST", "/api/v1/todos", fmt.Sprintf(`{"title":"Provider work","repository_bindings":{"catalog_revision":1,"repositories":[{"repo_id":%q,"links":[{"kind":"pull_request","number":"12"}]}]}}`, repo.ID))
-	var created struct{ Todo Todo }
+	var created struct{ Todo todobook.Todo }
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &created) != nil {
 		t.Fatal(w.Code, w.Body)
 	}
@@ -312,7 +314,7 @@ func TestTodoRepositoryLegacyImportNeverAsksAProvider(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := database.PutSetting(t.Context(), reportStagesKey, map[string]todoStage{todo.ID: {Stage: "review", PR: "https://code.acme.test/team/app/pull/30",
+	if err := database.PutSetting(t.Context(), stages.Key, map[string]stages.TodoStage{todo.ID: {Stage: "review", PR: "https://code.acme.test/team/app/pull/30",
 		PRs: []string{"https://github.com/example/web/pull/7"}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -333,7 +335,7 @@ func TestTodoRepositoryBuiltinLinksNeverAskAProvider(t *testing.T) {
 	f.asked()
 	f.looked()
 	w := placeDo(s, "", "POST", "/api/v1/todos", fmt.Sprintf(`{"title":"Built-in work","repository_bindings":{"catalog_revision":1,"repositories":[{"repo_id":%q,"links":[{"kind":"pull_request","number":"7"}]}]}}`, repo.ID))
-	var created struct{ Todo Todo }
+	var created struct{ Todo todobook.Todo }
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &created) != nil {
 		t.Fatal(w.Code, w.Body)
 	}
@@ -363,7 +365,7 @@ func TestTodoRepositoryBuiltinRowOnAClaimedHost(t *testing.T) {
 	repo := savedRepository(t, s, `{"url":"https://code.acme.test/team/web","provider":"gitlab"}`)
 	const web = "https://code.acme.test/team/web/-/merge_requests/"
 	w := placeDo(s, "", "POST", "/api/v1/todos", fmt.Sprintf(`{"title":"GitLab work","repository_bindings":{"catalog_revision":1,"repositories":[{"repo_id":%q,"links":[{"kind":"pull_request","number":"3"}]}]}}`, repo.ID))
-	var created struct{ Todo Todo }
+	var created struct{ Todo todobook.Todo }
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &created) != nil {
 		t.Fatal(w.Code, w.Body)
 	}
@@ -407,7 +409,7 @@ func TestTodoRepositoryCatalogHostWithoutItsProvider(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := database.PutSetting(t.Context(), reportStagesKey, map[string]todoStage{todo.ID: {Stage: "review", PR: "https://code.acme.test/team/app/pull/5"}}); err != nil {
+	if err := database.PutSetting(t.Context(), stages.Key, map[string]stages.TodoStage{todo.ID: {Stage: "review", PR: "https://code.acme.test/team/app/pull/5"}}); err != nil {
 		t.Fatal(err)
 	}
 	s, f, _ = acmeService(t, database)
@@ -436,7 +438,7 @@ func TestTodoRepositoryLinksWaitForTheProviders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := database.PutSetting(t.Context(), reportStagesKey, map[string]todoStage{todo.ID: {Stage: "review", PR: "https://code.acme.test/team/app/pull/30",
+	if err := database.PutSetting(t.Context(), stages.Key, map[string]stages.TodoStage{todo.ID: {Stage: "review", PR: "https://code.acme.test/team/app/pull/30",
 		PRs: []string{"https://github.com/example/web/pull/7"}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -561,7 +563,7 @@ func TestProviderLinksSendOnlyPlainLinks(t *testing.T) {
 	s, f, _ := acmeService(t, database)
 	repo := savedRepository(t, s, `{"url":"https://code.acme.test/team/app"}`)
 	w := placeDo(s, "", "POST", "/api/v1/todos", fmt.Sprintf(`{"title":"Provider work","repository_bindings":{"catalog_revision":1,"repositories":[{"repo_id":%q,"links":[]}]}}`, repo.ID))
-	var created struct{ Todo Todo }
+	var created struct{ Todo todobook.Todo }
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &created) != nil {
 		t.Fatal(w.Code, w.Body)
 	}
@@ -887,7 +889,7 @@ func TestTodoRepositoryLinksSayTheProvidersAreStarting(t *testing.T) {
 	s, f, _ := acmeService(t, database)
 	repo := savedRepository(t, s, `{"url":"https://code.acme.test/team/app"}`)
 	w := placeDo(s, "", "POST", "/api/v1/todos", fmt.Sprintf(`{"title":"Provider work","repository_bindings":{"catalog_revision":1,"repositories":[{"repo_id":%q,"links":[]}]}}`, repo.ID))
-	var created struct{ Todo Todo }
+	var created struct{ Todo todobook.Todo }
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &created) != nil {
 		t.Fatal(w.Code, w.Body)
 	}

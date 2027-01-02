@@ -10,10 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/extensions/briefing"
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/modulevalues"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/db"
@@ -31,12 +32,7 @@ func needsBriefingModule(t testing.TB) {
 	}
 }
 func testBriefing(context.Context) briefingadapt.Call {
-	return func(ctx context.Context, data json.RawMessage, result any) error {
-		request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/prepare", strings.NewReader(string(data)))
-		response := httptest.NewRecorder()
-		briefing.Program().HTTP.ServeHTTP(response, request)
-		return json.Unmarshal(response.Body.Bytes(), result)
-	}
+	return nil
 }
 func TestBuildWithoutBriefingLoadsNone(t *testing.T) {
 	if briefingCompiled() {
@@ -86,7 +82,7 @@ func TestSwitchedOffBriefingModuleIsAbsent(t *testing.T) {
 	st := &memStore{}
 	mustDo(t, st.PutSetting(ctx, modulesKey, ModuleSwitch{Disabled: []string{"briefing"}}))
 	stored := json.RawMessage(`{"stalled_minutes":25,"silent_minutes":150,"orphan_minutes":12,"card_minutes":4,"max_rows":7}`)
-	mustDo(t, st.PutSetting(ctx, settingsKey, Settings{BriefingWaits: moduleValue(stored)}))
+	mustDo(t, st.PutSetting(ctx, settingsKey, Settings{Modules: savedtest.BriefingWaits(string(stored))}))
 	off := ReadModuleSwitch(ctx, st, t.Logf)
 	if !slices.Equal(off, withOptIn()) {
 		t.Fatalf("switch read as %v", off)
@@ -99,7 +95,7 @@ func TestSwitchedOffBriefingModuleIsAbsent(t *testing.T) {
 	if _, err := s.updateSettings(ctx, func(v *Settings) error { note := "kept apart"; v.Notes = &note; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.settings(ctx).BriefingWaits; string(got) != string(stored) {
+	if got := s.settings(ctx).Modules.Of(modulevalues.BriefingWaitsKey); string(got) != string(stored) {
 		t.Fatalf("the switched-off module's setting was not kept: %s", got)
 	}
 }
@@ -128,7 +124,7 @@ func assertBriefingAbsent(t *testing.T, s *Service) {
 		}
 	}
 	// The filtered Hub catalog is available even with a stored Labs opt-out.
-	setSettings(t, s, func(v *Settings) { v.SettingsV2.state = labsOff })
+	setSettings(t, s, func(v *Settings) { v.Retired = savedtest.Retired("settings_v2", false) })
 	f := s.hub.(*fakeHub)
 	f.answerAppBlocking(AppSettings, assistantwire.SettingsListFiltered, func(json.RawMessage) (any, error) {
 		return map[string]any{"settings": []Setting{{Key: "notifications.low_distraction"}}}, nil
@@ -199,7 +195,7 @@ func TestHistoricalBriefingReadableWithoutModule(t *testing.T) {
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/conversations/chat/feed", nil))
 	var out struct {
-		Items []FeedItem `json:"items"`
+		Items []assistantwire.FeedItem `json:"items"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != http.StatusOK || len(out.Items) != 1 ||
 		out.Items[0].ID != "old" || out.Items[0].Kind != "brief" || string(out.Items[0].Body) != string(body) {

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -151,7 +152,7 @@ func TestGoldenInboxTask(t *testing.T) {
 	b := newInbox()
 	task := prompts.InboxTask{ID: "todo_1", Title: "修登录崩溃", State: "在做", Last: "测试通过 42/42"}
 	golden(t, "inbox_judge_input.with_task", prompts.RenderInboxJudgeInput(prompts.InboxJudgeInput{Summary: "张三问修复进度",
-		Item: b.promptItem(items["dm"]), Tasks: []prompts.InboxTask{task}}))
+		Item: b.sorter.PromptItemIn(items["dm"], answerLanguage(string(b.UserLang()))), Tasks: []prompts.InboxTask{task}}))
 	golden(t, "inbox_agent.with_task", b.inboxAgentPromptFor(items["dm"], "示例用户", nil, &task, 1, time.UTC))
 }
 
@@ -191,7 +192,7 @@ func TestGoldenInboxFolders(t *testing.T) {
 			h.Service.inbox.look().Items()["lark:f2:1"] = &record.InboxItem{ID: "lark:f2:1", Kind: KindBot, Title: "告警机器人", Last: "1", UpdatedAt: at,
 				Folder: "work/alerts", FolderBy: record.FolderByModel}
 		}
-		h.Service.fileFolders(ctx)
+		assist.FileFolders(ctx, h.Service.inbox.Book, organizerHost{h.Service})
 		goldenCall(t, "inbox_folders."+name, onlyCall(t, calls()))
 	}
 }

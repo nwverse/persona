@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -39,9 +40,24 @@ type Result struct {
 
 // dialTargets are the addresses to reach a listener bound to addr, from this machine.
 func dialTargets(port int, addr string) []string {
+	return DialTargetsFor(runtime.GOOS, port, addr)
+}
+
+// macScreenSharingPort is macOS Screen Sharing's RFB port. Its unspecified listener can accept on 127.0.0.1 and
+// send the RFB greeting, then drop the session before authentication, while [::1] completes the handshake (#17923).
+const macScreenSharingPort = 5900
+
+// DialTargetsFor is dialTargets for the platform goos (runtime.GOOS values), so the screen availability probe and
+// tests share the relay's loopback order. A listener on an unspecified address is tried on 127.0.0.1 first, then
+// [::1], except macOS Screen Sharing, which is tried on [::1] first and keeps 127.0.0.1 as the fallback. An
+// explicit address is dialled as bound.
+func DialTargetsFor(goos string, port int, addr string) []string {
 	p := strconv.Itoa(port)
 	switch addr {
 	case "", "0.0.0.0", "*":
+		if goos == "darwin" && port == macScreenSharingPort {
+			return []string{"[::1]:" + p, "127.0.0.1:" + p}
+		}
 		return []string{"127.0.0.1:" + p, "[::1]:" + p}
 	case "::", "[::]":
 		return []string{"[::1]:" + p, "127.0.0.1:" + p}

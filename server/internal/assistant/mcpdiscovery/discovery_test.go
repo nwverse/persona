@@ -103,19 +103,35 @@ func (h *fakeHost) GuardDeniedForDiscovery(ctx context.Context, machine, session
 	return map[string]bool{"agent_send": true}
 }
 
-func (h *fakeHost) ToolsSnapshot() (string, <-chan struct{}) {
-	i := h.record("ToolsSnapshot")
-	return next(h.cursors, i), h.changed
+type fakeChanges struct{ h *fakeHost }
+
+func (f fakeChanges) Snapshot() (string, <-chan struct{}) {
+	i := f.h.record("ToolsSnapshot")
+	return next(f.h.cursors, i), f.h.changed
 }
 
-func (h *fakeHost) CaptureModules(ctx context.Context) context.Context {
-	h.record("CaptureModules" + where(ctx))
+type fakeModules struct{ h *fakeHost }
+
+func (f fakeModules) Capture(ctx context.Context) context.Context {
+	f.h.record("CaptureModules" + where(ctx))
 	return context.WithValue(ctx, capturedKey{}, true)
 }
 
-func (h *fakeHost) ToolLanguage(ctx context.Context) string {
-	h.record("ToolLanguage" + where(ctx))
-	return "en"
+func newTestComponent(h *fakeHost) *Component {
+	return New(h, WithCollaborators(
+		fakeChanges{h},
+		fakeModules{h},
+		func() time.Duration {
+			h.record("Heartbeat")
+			return h.heartbeat
+		},
+		func(event string) {
+			h.record("WatchEvent " + event)
+			if h.events != nil {
+				h.events <- event
+			}
+		},
+	))
 }
 
 func (h *fakeHost) VisibleTools(ctx context.Context, machine, session string, assistant, guest bool, visibility assistantwire.ToolVisibilityDecision, language string, watch bool) ([]proto.Tool, TrackWatch, error) {
@@ -141,21 +157,9 @@ func (h *fakeHost) GuardDiscoveryCursor(ctx context.Context, machine, session st
 	return base + ":guard", nil
 }
 
-func (h *fakeHost) Heartbeat() time.Duration {
-	h.record("Heartbeat")
-	return h.heartbeat
-}
-
-func (h *fakeHost) WatchEvent(event string) {
-	h.record("WatchEvent " + event)
-	if h.events != nil {
-		h.events <- event
-	}
-}
-
-func (h *fakeHost) Lang(ctx context.Context) i18n.Lang {
-	h.record("Lang" + where(ctx))
-	return i18n.En
+func (h *fakeHost) Languages(ctx context.Context) (string, i18n.Lang) {
+	h.record("Languages" + where(ctx))
+	return "en", i18n.En
 }
 
 var (
@@ -211,7 +215,7 @@ func listingCalls(n int, session, cursor string, visibility assistantwire.ToolVi
 		"DiscoveryContext mac/" + session + " false" + marks,
 		fmt.Sprintf("CaptureModules listing%d%s", n, marks),
 		fmt.Sprintf("ToolVisibilityDecision mac/%s true listing%d captured%s", session, n, marks),
-		fmt.Sprintf("ToolLanguage listing%d captured%s", n, marks),
+		fmt.Sprintf("Languages listing%d captured%s", n, marks),
 		fmt.Sprintf("VisibleTools mac/%s false false %+v en listing%d captured%s", session, visibility, n, marks),
 		fmt.Sprintf("GuardDiscoveryCursor mac/%s false %s listing%d captured%s", session, cursor, n, marks),
 	}
@@ -223,7 +227,7 @@ func join(parts ...[]string) []string { return slices.Concat(parts...) }
 func discoverAsync(t *testing.T, h *fakeHost, ctx context.Context, since string, between func()) map[string]any {
 	t.Helper()
 	done := make(chan map[string]any, 1)
-	go func() { done <- New(h).Discover(ctx, "mac", "s1", false, false, since) }()
+	go func() { done <- newTestComponent(h).Discover(ctx, "mac", "s1", false, false, since) }()
 	if between != nil {
 		between()
 	}
@@ -238,7 +242,7 @@ func discoverAsync(t *testing.T, h *fakeHost, ctx context.Context, since string,
 
 func TestDiscoverListsTheToolsWithTheirRevision(t *testing.T) {
 	h := newFakeHost([]string{"c1"}, []assistantwire.ToolVisibilityDecision{open}, twoTools)
-	out := New(h).Discover(t.Context(), "mac", "", false, true, "")
+	out := newTestComponent(h).Discover(t.Context(), "mac", "", false, true, "")
 	digest := digestOf(t, twoTools)
 	same(t, "answer", out, map[string]any{
 		"revision":       "c1:guard:catalog_digest=" + digest,
@@ -253,7 +257,7 @@ func TestDiscoverListsTheToolsWithTheirRevision(t *testing.T) {
 		"DiscoveryContext mac/ false",
 		"CaptureModules listing2",
 		"ToolVisibilityDecision mac/ true listing2 captured",
-		"ToolLanguage listing2 captured",
+		"Languages listing2 captured",
 		fmt.Sprintf("VisibleTools mac/ false true %+v en listing2 captured", open),
 		"GuardDiscoveryCursor mac/ false c1 listing2 captured",
 	})
@@ -273,7 +277,7 @@ func TestDiscoverNamesTheVisibilityOfASessionOrAPolicy(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newFakeHost([]string{"c1"}, []assistantwire.ToolVisibilityDecision{tc.decision}, tools)
-			same(t, "answer", New(h).Discover(t.Context(), "mac", tc.session, false, false, ""), map[string]any{
+			same(t, "answer", newTestComponent(h).Discover(t.Context(), "mac", tc.session, false, false, ""), map[string]any{
 				"revision":        tc.revision,
 				"catalog_digest":  digest,
 				"tools":           tools,
@@ -290,8 +294,8 @@ func TestDiscoverRevisionFollowsASchemaOnlyChange(t *testing.T) {
 	after := slices.Clone(before)
 	after[0].InputSchema = json.RawMessage(`{"type":"integer"}`)
 	h := newFakeHost([]string{"c1"}, []assistantwire.ToolVisibilityDecision{open}, before, after)
-	first := New(h).Discover(t.Context(), "mac", "s1", false, false, "")
-	second := New(h).Discover(t.Context(), "mac", "s1", false, false, first["revision"].(string))
+	first := newTestComponent(h).Discover(t.Context(), "mac", "s1", false, false, "")
+	second := newTestComponent(h).Discover(t.Context(), "mac", "s1", false, false, first["revision"].(string))
 	if first["catalog_digest"] == second["catalog_digest"] || first["revision"] == second["revision"] {
 		t.Fatalf("schema-only change did not rotate discovery: first=%+v second=%+v", first, second)
 	}
@@ -302,7 +306,7 @@ func TestDiscoverRevisionFollowsASchemaOnlyChange(t *testing.T) {
 
 func TestDiscoverForTheAssistantSamplesTheGuardAtAdmission(t *testing.T) {
 	h := newFakeHost([]string{"c1"}, []assistantwire.ToolVisibilityDecision{open}, twoTools[:1])
-	out := New(h).Discover(t.Context(), "mac", "s1", true, false, "")
+	out := newTestComponent(h).Discover(t.Context(), "mac", "s1", true, false, "")
 	digest := digestOf(t, twoTools[:1])
 	same(t, "answer", out, map[string]any{
 		"revision":        "c1:guard:catalog_digest=" + digest,
@@ -319,7 +323,7 @@ func TestDiscoverForTheAssistantSamplesTheGuardAtAdmission(t *testing.T) {
 		"DiscoveryContext mac/s1 true",
 		"CaptureModules listing2",
 		"ToolVisibilityDecision mac/s1 true listing2 captured",
-		"ToolLanguage listing2 captured",
+		"Languages listing2 captured",
 		fmt.Sprintf("VisibleTools mac/s1 true false %+v en listing2 captured", open),
 		"GuardDiscoveryCursor mac/s1 true c1 listing2 captured",
 	})
@@ -327,7 +331,7 @@ func TestDiscoverForTheAssistantSamplesTheGuardAtAdmission(t *testing.T) {
 
 func TestDiscoverWithAnOldRevisionMarksEveryContextAndLists(t *testing.T) {
 	h := newFakeHost([]string{"c2"}, []assistantwire.ToolVisibilityDecision{open}, twoTools[:1])
-	out := New(h).Discover(t.Context(), "mac", "s1", false, false, "c1:guard:catalog_digest=old")
+	out := newTestComponent(h).Discover(t.Context(), "mac", "s1", false, false, "c1:guard:catalog_digest=old")
 	digest := digestOf(t, twoTools[:1])
 	same(t, "answer", out, map[string]any{
 		"revision":        "c2:guard:catalog_digest=" + digest,
@@ -342,19 +346,19 @@ func TestDiscoverWithAnOldRevisionMarksEveryContextAndLists(t *testing.T) {
 func TestDiscoverFailsClosed(t *testing.T) {
 	t.Run("at admission", func(t *testing.T) {
 		h := newFakeHost([]string{"c1"}, []assistantwire.ToolVisibilityDecision{failed}, twoTools)
-		same(t, "answer", New(h).Discover(t.Context(), "mac", "s1", true, false, "c1"), map[string]any{
+		same(t, "answer", newTestComponent(h).Discover(t.Context(), "mac", "s1", true, false, "c1"), map[string]any{
 			"error":           unavailable,
 			"tool_visibility": failed,
 		})
 		same(t, "calls", h.recorded(), []string{
 			"DiscoveryContext mac/s1 true revision",
 			"ToolVisibilityDecision mac/s1 true listing1 revision",
-			"Lang listing1 revision",
+			"Languages listing1 revision",
 		})
 	})
 	t.Run("when listing", func(t *testing.T) {
 		h := newFakeHost([]string{"c1"}, []assistantwire.ToolVisibilityDecision{open, failed}, twoTools)
-		same(t, "answer", New(h).Discover(t.Context(), "mac", "s1", false, false, ""), map[string]any{
+		same(t, "answer", newTestComponent(h).Discover(t.Context(), "mac", "s1", false, false, ""), map[string]any{
 			"error":           unavailable,
 			"tool_visibility": failed,
 		})
@@ -365,24 +369,24 @@ func TestDiscoverFailsClosed(t *testing.T) {
 			"DiscoveryContext mac/s1 false",
 			"CaptureModules listing2",
 			"ToolVisibilityDecision mac/s1 true listing2 captured",
-			"Lang listing2 captured",
+			"Languages listing2 captured",
 		})
 	})
 }
 
 func TestVisibilityFailureSpeaksTheUsersLanguage(t *testing.T) {
 	h := newFakeHost(nil, nil)
-	same(t, "answer", New(h).VisibilityFailure(t.Context(), checked), map[string]any{
+	same(t, "answer", newTestComponent(h).VisibilityFailure(t.Context(), checked), map[string]any{
 		"error":           unavailable,
 		"tool_visibility": checked,
 	})
-	same(t, "calls", h.recorded(), []string{"Lang"})
+	same(t, "calls", h.recorded(), []string{"Languages"})
 }
 
 func TestDiscoverAnswersAFailedListingWithItsError(t *testing.T) {
 	h := newFakeHost([]string{"c1"}, []assistantwire.ToolVisibilityDecision{open}, twoTools)
 	h.toolsErr = errors.New("state unavailable")
-	same(t, "answer", New(h).Discover(t.Context(), "mac", "s1", false, false, ""), map[string]any{"error": "state unavailable"})
+	same(t, "answer", newTestComponent(h).Discover(t.Context(), "mac", "s1", false, false, ""), map[string]any{"error": "state unavailable"})
 	same(t, "calls", h.recorded(), join(admissionCalls("s1", ""), listingCalls(2, "s1", "c1", open, "")[:6]))
 }
 
@@ -406,7 +410,7 @@ func TestDiscoverPageRoutineIdentityFailureIsNotCacheable(t *testing.T) {
 				if attested {
 					ctx = sessionauth.WithPageRoutineAttestation(ctx, true, "routine")
 				}
-				out := New(h).Discover(ctx, "mac", "s1", true, false, "")
+				out := newTestComponent(h).Discover(ctx, "mac", "s1", true, false, "")
 				if attested {
 					same(t, "answer", out, map[string]any{"error": "identity unavailable"})
 					return
@@ -422,7 +426,7 @@ func TestDiscoverPageRoutineIdentityFailureIsNotCacheable(t *testing.T) {
 
 func TestDiscoverAnswersNoToolsAsAnEmptyList(t *testing.T) {
 	h := newFakeHost([]string{"c1"}, []assistantwire.ToolVisibilityDecision{open}, nil)
-	out := New(h).Discover(t.Context(), "mac", "", false, false, "")
+	out := newTestComponent(h).Discover(t.Context(), "mac", "", false, false, "")
 	digest := digestOf(t, []proto.Tool{})
 	same(t, "answer", out, map[string]any{
 		"revision":       "c1:guard:catalog_digest=" + digest,
@@ -448,7 +452,7 @@ func TestDiscoverListsUnderTheListingsOwnDecision(t *testing.T) {
 	digest := digestOf(t, tools)
 	t.Run("a policy set after admission", func(t *testing.T) {
 		h := newFakeHost([]string{"c1"}, []assistantwire.ToolVisibilityDecision{open, checked}, tools)
-		same(t, "answer", New(h).Discover(t.Context(), "mac", "", false, false, ""), map[string]any{
+		same(t, "answer", newTestComponent(h).Discover(t.Context(), "mac", "", false, false, ""), map[string]any{
 			"revision":        "c1:guard:catalog_digest=" + digest + visibilityOf(t, checked),
 			"catalog_digest":  digest,
 			"tools":           tools,
@@ -459,7 +463,7 @@ func TestDiscoverListsUnderTheListingsOwnDecision(t *testing.T) {
 	})
 	t.Run("a policy lifted after admission", func(t *testing.T) {
 		h := newFakeHost([]string{"c1"}, []assistantwire.ToolVisibilityDecision{checked, open}, tools)
-		same(t, "answer", New(h).Discover(t.Context(), "mac", "", false, false, ""), map[string]any{
+		same(t, "answer", newTestComponent(h).Discover(t.Context(), "mac", "", false, false, ""), map[string]any{
 			"revision":       "c1:guard:catalog_digest=" + digest,
 			"catalog_digest": digest,
 			"tools":          tools,
@@ -550,7 +554,7 @@ func TestDiscoverTrackChangeRelistsUnderFreshAuthority(t *testing.T) {
 			if !tc.wantWatch {
 				cancel()
 			}
-			out := New(h).Discover(ctx, "mac", tc.session, tc.assistant, tc.guest, first)
+			out := newTestComponent(h).Discover(ctx, "mac", tc.session, tc.assistant, tc.guest, first)
 			if slices.Contains(h.recorded(), "watch track") != tc.wantWatch {
 				t.Fatalf("watch admission: %v", h.recorded())
 			}

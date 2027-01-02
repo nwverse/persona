@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agentdesc"
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/models/fallback"
+	"github.com/nwverse/persona/server/internal/assistant/models/pace"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -366,13 +367,21 @@ func (s *Component) apiConfig(ctx context.Context, b assistantwire.ModelBinding,
 				if err := checkAPITransport(l.Kind, l.API, l.Proxy, l.NoProxy, l.HeadersSealed != ""); err != nil {
 					return c, err
 				}
-				c = ai.Config{API: l.API, BaseURL: l.LaunchBaseURL(), Model: l.Model, ReasoningEffort: l.Effort, Bearer: l.BearerAuth(), ViaMachine: strings.TrimSpace(l.ViaMachine)}
+				base, err := s.directBase(ctx, l, l.ViaMachine)
+				if err != nil {
+					return c, err
+				}
+				c = ai.Config{API: l.API, BaseURL: base, Model: l.Model, ReasoningEffort: l.Effort, Bearer: l.BearerAuth(),
+					ViaMachine: strings.TrimSpace(l.ViaMachine), Proxy: strings.TrimSpace(l.Proxy), NoProxy: strings.TrimSpace(l.NoProxy)}
 				providerModels = resolvedProviderModels(l)
 				model, err := resolveAPITierAlias(l, cmp.Or(b.Model, l.Model))
 				if err != nil {
 					return c, err
 				}
 				c.Model, b.Model = model, ""
+				if err := checkViaProxy(c.ViaMachine, c.Proxy, c.NoProxy); err != nil {
+					return c, err
+				}
 				if connect {
 					if err := s.openAPIConfig(ctx, l, &c); err != nil {
 						return c, err
@@ -426,6 +435,16 @@ func (s *Component) apiConfig(ctx context.Context, b assistantwire.ModelBinding,
 	}
 	if c.API != "" && c.API != "messages" && c.API != "responses" && c.API != "chat" {
 		return c, i18n.Err("assistant-models.err_api_protocol")
+	}
+	// Match the concrete leaf after fallback expansion and tier alias resolution.
+	if policy := s.host.Hello(ctx).Agents.Triage.Channel429; policy != nil && pace.PolicyEnabled(policy) {
+		for _, limit := range policy.ModelLimits {
+			if limit.Provider == b.Provider && strings.TrimSpace(limit.Model) != "" &&
+				strings.EqualFold(strings.TrimSpace(limit.Model), strings.TrimSpace(c.Model)) {
+				c.ModelLimit = limit
+				break
+			}
+		}
 	}
 	c.ModelEfforts, c.ModelNoEffort = ai.ProviderModelCapabilities(providerModels, c.Model)
 	c.ModelMaxOutputTokens = ai.ProviderModelMaxOutputTokens(providerModels, c.Model)

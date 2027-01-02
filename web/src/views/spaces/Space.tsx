@@ -30,7 +30,7 @@ import { SectionTitle, Tag } from "../assistant/parts";
 import { Empty } from "../assistant/empty";
 import { spaceEntry } from "./entry";
 import { useSpaceConversations } from "./conversations";
-import { HEALTH_TRACK, healthReadOnly } from "../../lib/health-archive";
+import { HEALTH_TRACK, useHealthServed } from "../../lib/health-archive";
 import { healthReadOnlyTrack } from "../../lib/health-archive-track";
 import { HealthReadOnlyData } from "./HealthReadOnlyData";
 import { ConversationCategories } from "./ConversationCategories";
@@ -53,9 +53,10 @@ const trackIcon = (track?: Track): IconName => track?.slug === HEALTH_TRACK ? "h
 
 export function Space({ slug, sid, fresh, at, onToggleSidebar }: { slug: string; sid?: string; fresh?: boolean; at?: string; onToggleSidebar: () => void }) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
-  const readOnly = healthReadOnly(slug);
+  const healthServed = useHealthServed();
+  const readOnly = slug === HEALTH_TRACK && !healthServed;
   const { tracks, supported } = useTracks();
-  const track = readOnly ? healthReadOnlyTrack(tracks?.find((x) => x.slug === slug)) : tracks?.find((x) => x.slug === slug);
+  const track = readOnly || slug === HEALTH_TRACK ? healthReadOnlyTrack(tracks?.find((x) => x.slug === slug)) : tracks?.find((x) => x.slug === slug);
   // known once the tracks are read: an unknown or archived space says so, with the way back. Health predates that
   // optional API and keeps its built-in archive metadata instead.
   if (!readOnly && tracks && (!track || track.archived) && !sid) return <SpaceGone slug={slug} archived={track?.archived === true} onToggleSidebar={onToggleSidebar} />;

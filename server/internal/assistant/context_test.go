@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot/snapshottest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -26,7 +28,7 @@ func TestSnapshotIsNowAndDoesNotWait(t *testing.T) {
 			t.Fatalf("snapshotWait %s, snapshotSlowest %s, want 1.5s and 5s", snapshotWait, snapshotSlowest)
 		}
 		f := newFakeHub()
-		f.settings, f.ownModels = &Settings{Timezone: "Asia/Shanghai"}, true // no model server: its accept loop would hold a bubble's clock
+		f.settings, f.ownModels = &Settings{Zone: timezone.Named("Asia/Shanghai")}, true // no model server: its accept loop would hold a bubble's clock
 		f.slowSnapshots = 4 * time.Second
 		s := newStorelessService(t, f)
 		s.live.wait = testSnapshotWait // the slow source still comes far later than the bound below
@@ -55,7 +57,7 @@ func TestSnapshotTaskListHintUsesGraduatedKernel(t *testing.T) {
 	e := newTodoEnv(t, nil)
 	e.create("Review the plan")
 	s := e.s
-	setSettings(t, s, func(cfg *Settings) { cfg.TasksKernel.state = labsOff })
+	setSettings(t, s, func(cfg *Settings) { cfg.Retired = savedtest.Retired("tasks_kernel", false) })
 	cached := &prompts.Snapshot{OpenTodosLoaded: true, OpenTodosTotal: 2,
 		OpenTodos: []prompts.SnapshotOpenTodo{{ID: "todo_first", Title: "Review the plan"}}}
 	s.live.cache.Publish(cached, nil, false, 0, time.Now())
@@ -74,7 +76,7 @@ func TestSnapshotTaskListHintUsesGraduatedKernel(t *testing.T) {
 // meetings from that answer: each ask has every connector program build its whole state (#2885).
 func TestSnapshotAsksTheConnectorsOnce(t *testing.T) {
 	f := newFakeHub()
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	now := time.Now()
 	f.liveStates = []any{connector.SnapshotData{
 		Chats:    &connector.SnapshotChats{AtMe: []connector.SnapshotChat{{Name: "发布群", Unread: 2, Preview: "明天上线"}}},
@@ -173,7 +175,7 @@ func TestGoldenSnapshotAndAgentsListUltracode(t *testing.T) {
 
 func TestContextSnapshotIncludesDefaultCodingAgent(t *testing.T) {
 	f := newFakeHub()
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	s := newServiceOn(t, f, &memStore{})
 	ctx := context.Background()
 	loc := s.location(ctx)
@@ -449,7 +451,7 @@ const testSnapshotWait, testSnapshotSlowest = 500 * time.Millisecond, 2 * time.S
 func snapshotWaitTest(t *testing.T, took, lastRead, delay time.Duration, chat string) (*Service, *fakeHub) {
 	t.Helper()
 	f := newFakeHub()
-	f.settings, f.ownModels = &Settings{Timezone: "Asia/Shanghai"}, true // no model server: its accept loop would hold a bubble's clock
+	f.settings, f.ownModels = &Settings{Zone: timezone.Named("Asia/Shanghai")}, true // no model server: its accept loop would hold a bubble's clock
 	f.liveStates = []any{connector.SnapshotData{Chats: &connector.SnapshotChats{AtMe: []connector.SnapshotChat{{Name: chat, Unread: 1}}}}}
 	f.liveDelay = delay
 	s := newStorelessService(t, f)
@@ -537,29 +539,29 @@ func (d *usageDevs) UsageAccounts(context.Context) []proto.UsageAccount {
 	return d.accounts
 }
 
-// The snapshot reads the accounts once per read and fills the line in at the message's own time, one Antigravity
-// allowance in one row (#44062); a slow usage refresh never holds the read up: the last accounts stay, folded as well.
+// A timed-out refresh keeps the live snapshot's Claude quota and single folded Antigravity row (#44062).
 func TestSnapshotQuotaFromDevices(t *testing.T) {
-	f := newFakeHub()
-	f.settings = &Settings{Timezone: "UTC"}
-	s := newStorelessService(t, f)
-	resets := time.Now().Add(3 * time.Hour)
-	devs := &usageDevs{fakeDevices: &fakeDevices{}, accounts: append(snapshottest.AntigravityUsage(time.Now(), resets), proto.UsageAccount{
-		ID: "c", Name: "Claude", SampledAt: time.Now(), Windows: []proto.UsageWindow{{Label: "5h", UsedPercent: 50, ResetsAt: &resets}}})}
-	s.devs = devs
-	check := func(read string) {
-		start, done := time.Now(), make(chan struct{})
-		s.takeSnapshot(done)
-		if d := time.Since(start); d > snapshotQuotaWait+500*time.Millisecond {
-			t.Fatalf("%s: waited %v for the usage accounts", read, d)
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeHub()
+		f.settings, f.ownModels = &Settings{Zone: timezone.Named("UTC")}, true // Keep the model server's accept loop out of the bubble.
+		s := newStorelessService(t, f)
+		resets := time.Now().Add(3 * time.Hour)
+		devs := &usageDevs{fakeDevices: &fakeDevices{}, accounts: append(snapshottest.AntigravityUsage(time.Now(), resets), proto.UsageAccount{
+			ID: "c", Name: "Claude", SampledAt: time.Now(), Windows: []proto.UsageWindow{{Label: "5h", UsedPercent: 50, ResetsAt: &resets}}})}
+		s.devs = devs
+		check := func(read string, wantWait time.Duration) {
+			start, done := time.Now(), make(chan struct{})
+			s.takeSnapshot(done)
+			if d := time.Since(start); d != wantWait {
+				t.Fatalf("%s: waited %v for the usage accounts, want %v", read, d, wantWait)
+			}
+			if got := s.contextSnapshot(context.Background(), "", false, nil); !strings.Contains(got, "Claude 5h 50%, resets ") || strings.Count(got, "Antigravity") != 1 {
+				t.Fatalf("%s: want Claude and one Antigravity row:\n%s", read, got)
+			}
 		}
-		got := s.contextSnapshot(context.Background(), "", false, nil)
-		if !strings.Contains(got, "Claude 5h 50%, resets ") || strings.Count(got, "Antigravity") != 1 {
-			t.Fatalf("%s: want Claude and one Antigravity row:\n%s", read, got)
-		}
-	}
-	check("live")
-	devs.wait = make(chan struct{})
-	t.Cleanup(func() { close(devs.wait) })
-	check("cached")
+		check("live", 0)
+		devs.wait = make(chan struct{})
+		defer close(devs.wait)
+		check("cached", snapshotQuotaWait)
+	})
 }

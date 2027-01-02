@@ -177,7 +177,7 @@ func digestHighPriority(priority string) bool {
 	return false
 }
 
-// Notice is one supervision signal as the digest policy reads it; the root's superviseSignal answers it
+// Notice is one supervision signal as the digest policy reads it; a supervisequeue.Signal answers it
 // (supervision_wire.go). SetUrgency records the policy's verdict on the signal itself.
 type Notice interface {
 	// Todo is the id of the to-do the signal is about, "" for none.

@@ -42,6 +42,22 @@ describe("first-screen code loaded on demand", () => {
     }
   });
 
+  it("keeps the rare lines of a chat and the words of a model error's fix in the after-paint chunks", () => {
+    expect(read("../views/chat/SegmentView.tsx")).not.toMatch(valueImport("EngineSwitchDivider"));
+    expect(read("../views/chat/SegmentView.tsx")).not.toMatch(valueImport("CardReplyNote"));
+    for (const file of ["../views/chat/Lines.tsx", "../views/chat/ModelPill.tsx", "../views/after-paint.tsx", "./readiness.ts"]) {
+      expect(read(file), file).not.toMatch(valueImport("turn-error-help"));
+    }
+    expect(read("../views/shell/chat/Composer.tsx")).not.toMatch(valueImport("loop-hint"));
+  });
+
+  it("keeps the whole table of page colors out of the look code's imports, which read its backgrounds alone", () => {
+    for (const file of ["../ui/extension-theme.ts", "../ui/tone.ts", "../ui/look.ts"]) {
+      expect(read(file), file).not.toMatch(valueImport("page-token"));
+      expect(read(file), file).not.toContain(".css?page-tokens");
+    }
+  });
+
   it("keeps the single Agent menu's layout out of the row's and the chat header's imports", () => {
     for (const file of ["../views/AgentMenus.tsx", "../views/shell/chat/ChatView.tsx"]) {
       expect(read(file), file).not.toMatch(valueImport("agent-menu-layout"));
@@ -93,5 +109,70 @@ describe("first-screen code loaded on demand", () => {
     expect(todosGate).not.toMatch(valueImport("TodosSplitGateBody"));
     expect(todosGate).not.toMatch(/from\s+["']\.\.\/features\/tasks\/target-capability["']/);
     expect(todosGate).toContain('import("./TodosSplitGateBody")');
+  });
+
+  it("keeps connection pill details, full supervision digest parser and snoozed sidebar section off the first screen", () => {
+    expect(read("../views/ConnectionPill.tsx")).not.toMatch(valueImport("ConnectionDetailsPopover"));
+    expect(read("../views/ConnectionPill.tsx")).toContain('import("./ConnectionDetailsPopover")');
+    expect(read("./connection.ts")).not.toMatch(valueImport("connection-details"));
+    expect(read("../views/chat/background-round-summary.ts")).not.toMatch(valueImport("supervision-prompt"));
+    expect(read("../views/shell/navigation/Sidebar.tsx")).not.toMatch(valueImport("SnoozedAgentsSection"));
+    expect(read("../views/shell/navigation/Sidebar.tsx")).toContain('import("../../agents/SnoozedAgentsSection")');
+    expect(read("./mac-chrome.ts")).not.toMatch(valueImport("mac-contour"));
+    expect(read("../views/shell/overlays/MacChrome.tsx")).toMatch(valueImport("mac-contour"));
+  });
+
+  it("keeps rare chat rows, forward bubble body, and collapsed model summary off the first screen", () => {
+    const segment = read("../views/chat/SegmentView.tsx");
+    for (const mod of ["ModelChangeDivider", "SideRequestLabel", "ForwardCard"]) {
+      expect(segment, mod).not.toMatch(valueImport(mod));
+    }
+    expect(read("../views/shell/chat/Composer.tsx")).not.toMatch(valueImport("ForwardCard"));
+    expect(read("../views/shell/chat/Messages.tsx")).not.toMatch(valueImport("FoldedReport"));
+    expect(read("../views/shell/chat/ChatView.tsx")).not.toMatch(valueImport("CollapsedComposerModel"));
+    expect(read("../views/shell/chat/ChatView.tsx")).not.toMatch(valueImport("forward"));
+    expect(read("../views/shell/chat/ForwardHost.tsx")).not.toMatch(valueImport("forward"));
+    const afterPaint = read("../views/after-paint.tsx");
+    for (const spec of ['import("./chat/ModelChangeDivider")', 'import("./chat/SideRequestLabel")', 'import("./chat/CollapsedComposerModel")', 'import("./chat/PeerMessages")', 'import("./chat/ForwardCard")']) {
+      expect(afterPaint, spec).toContain(spec);
+    }
+  });
+
+  it("keeps quote/context/reply-model rows, compaction divider, and SentLine off the first screen", () => {
+    const segment = read("../views/chat/SegmentView.tsx");
+    for (const mod of ["ContextGroup", "Quote", "ReplyModel"]) {
+      expect(segment, mod).not.toMatch(valueImport(mod));
+    }
+    expect(read("../views/shell/chat/Messages.tsx")).not.toMatch(valueImport("Quote"));
+    expect(read("../views/assistant/Tasks.tsx")).not.toMatch(valueImport("Sent"));
+    expect(read("../views/chat/Lines.tsx")).not.toMatch(valueImport("CompactDivider"));
+    const afterPaint = read("../views/after-paint.tsx");
+    for (const spec of ['import("./chat/ContextGroup")', 'import("./chat/Quote")', 'import("./chat/ReplyModel")', 'import("./assistant/Sent")', 'import("./chat/CompactDivider")']) {
+      expect(afterPaint, spec).toContain(spec);
+    }
+  });
+
+  it("keeps heavy chat, assistant, and sidebar secondary modules off the cold app-first closure", () => {
+    const chatView = read("../views/shell/chat/ChatView.tsx");
+    for (const mod of ["ModelPill", "PermissionPicker", "Tasks", "session-models", "compact-resend"]) {
+      expect(chatView, `ChatView -> ${mod}`).not.toMatch(valueImport(mod));
+    }
+
+    const segmentView = read("../views/chat/SegmentView.tsx");
+    for (const mod of ["ContextGroup", "Quote", "Messages", "turn-changes"]) {
+      expect(segmentView, `SegmentView -> ${mod}`).not.toMatch(valueImport(mod));
+    }
+
+    expect(read("../views/chat/Lines.tsx")).not.toMatch(valueImport("background-round-summary"));
+
+    const sidebar = read("../views/shell/navigation/Sidebar.tsx");
+    for (const mod of ["SidebarTree", "SidebarDirections", "SidebarPageList", "AssistantSwitcher", "SectionAdd", "AgentsAdd", "smart-agent-sort"]) {
+      expect(sidebar, `Sidebar -> ${mod}`).not.toMatch(valueImport(mod));
+    }
+
+    expect(read("../views/shell/navigation/SidebarRows.tsx")).not.toMatch(valueImport("background-wait-detail"));
+    expect(read("./start-page.ts")).not.toMatch(valueImport("overview-cards"));
+    expect(read("./start-page.ts")).not.toMatch(valueImport("navigation-sync"));
+    expect(read("./sidebar-transition.ts")).not.toMatch(valueImport("sidebar-frames"));
   });
 });

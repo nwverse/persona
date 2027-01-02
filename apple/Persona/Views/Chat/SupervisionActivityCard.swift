@@ -1,4 +1,5 @@
 import MarkdownUI
+import PersonaWire
 import SwiftUI
 
 /// The card as a message of the chat, with its actions. A digest the page cut is read whole before they take its words.

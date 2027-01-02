@@ -91,3 +91,37 @@ func TestHoldOrphan(t *testing.T) {
 		}
 	})
 }
+
+// HoldOrphanConsent adds the explicit-confirmation declaration only to an
+// orphan HoldOrphan would release: every fail-closed reason still wins, and an
+// entry without the marker is byte-for-byte unchanged.
+func TestHoldOrphanConsent(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		enabled        bool
+		conflict       bool
+		retained       bool
+		requireConsent bool
+		want           string
+	}{
+		{"on, clean, consent required", true, false, false, true, autohandoff.NeedsPermission},
+		{"on, clean, no marker", true, false, false, false, ""},
+		{"off, consent required still disabled", false, false, false, true, autohandoff.Disabled},
+		{"off, consent not required", false, false, false, false, autohandoff.Disabled},
+		{"conflict, consent required still blocked", true, true, false, true, autohandoff.Blocked},
+		{"retained, consent required still not saved", true, false, true, true, autohandoff.NotSaved},
+		{"conflict and retained, blocked wins", true, true, true, true, autohandoff.Blocked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := autohandoff.HoldOrphanConsent(tc.enabled, tc.conflict, tc.retained, tc.requireConsent)
+			if got != tc.want {
+				t.Fatalf("HoldOrphanConsent(%v,%v,%v,%v) = %q, want %q",
+					tc.enabled, tc.conflict, tc.retained, tc.requireConsent, got, tc.want)
+			}
+			// The marker never changes the ordinary decision.
+			if plain := autohandoff.HoldOrphan(tc.enabled, tc.conflict, tc.retained); !tc.requireConsent && got != plain {
+				t.Fatalf("marker-free result %q differs from HoldOrphan %q", got, plain)
+			}
+		})
+	}
+}

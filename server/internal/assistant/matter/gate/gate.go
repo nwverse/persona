@@ -82,48 +82,6 @@ func Accept(ctx context.Context, h Host, root string, carried, leader bool, clos
 		"Use verdict=needs_user with why_owner, reason, recommend, options, cost_of_waiting, prior_decision and new_context for an owner decision.")
 }
 
-// RequireReport distinguishes an omitted field (also JSON null) from [].
-func RequireReport(readonly, investigation, declared bool) error {
-	return requireReport(readonly, investigation, declared,
-		"Call report_to_supervisor(kind=done) with findings, using findings: [] for a clean report.")
-}
-
-// RequireSupervisorReport enforces RequireReport during supervisor task_review acceptance,
-// additionally naming the controlled supervisor supplement path when a finished read-only
-// worker lacked a working report_to_supervisor channel.
-func RequireSupervisorReport(readonly, investigation, declared bool) error {
-	return requireReport(readonly, investigation, declared,
-		"Call report_to_supervisor(kind=done) with findings, using findings: [] for a clean report.",
-		"If the worker finished without a working report channel, record supervisor-verified findings with task_review(verdict=\"findings\", findings_review={version: 1, report_channel_unavailable_reason, findings: [...]}) before accepting.")
-}
-
-func requireReport(readonly, investigation, declared bool, alternatives ...string) error {
-	f := contract.FindingsOrdinary()
-	if readonly || investigation {
-		f = contract.FindingsMissing()
-		if declared {
-			f = contract.FindingsClean()
-		}
-	}
-	if !f.CanClose() {
-		return autonomy.Refuse("findings_required", false, alternatives...)
-	}
-	return nil
-}
-
-// Disposed checks the result of validating every stored disposition against
-// live evidence, including decisions and replacement tasks.
-func Disposed(total, missing int) bool {
-	f := contract.FindingsResolved()
-	if total == 0 {
-		f = contract.FindingsClean()
-	}
-	if missing > 0 {
-		f = contract.FindingsUnresolved()
-	}
-	return f.CanClose()
-}
-
 // Decisions only lists the decisions still in effect on this task.
 type Decisions interface {
 	ListTodoDecisions(context.Context, string, bool) ([]db.TodoDecisionRow, error)

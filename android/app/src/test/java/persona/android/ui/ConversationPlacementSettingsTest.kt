@@ -85,6 +85,7 @@ import persona.core.moduleapi.SecondaryAction
 import persona.core.moduleapi.SecondaryPlacementRegion
 import persona.feature.chat.ConversationHeaderAction as Action
 import persona.feature.chat.ComposerTool
+import persona.feature.chat.ComposerFixedSlot
 import persona.feature.chat.LocalSavedPromptPlacements
 import persona.feature.chat.LocalSavedPrompts
 import persona.feature.chat.MessageFooterAction
@@ -677,7 +678,8 @@ class ConversationPlacementSettingsTest {
             editor.complete(both, UIPlacementEditResult.Failed)
         }
         rule.onNodeWithText("Compact").assertIsSelected().assertIsEnabled()
-        open("Restore defaults for this section")
+        // The added fixed-slot rows push the section reset below the small Robolectric viewport.
+        rule.onNodeWithText("Restore defaults for this section").performScrollTo().performClick()
         rule.runOnIdle {
             val (preview, edit) = editor.edits.last()
             val clears = edit.patch(preview).operations.map { it as UIPlacementClearOverride }
@@ -758,6 +760,80 @@ class ConversationPlacementSettingsTest {
         }
     }
 
+    @Test fun composerFixedSlotRowsShowToolbarSelectionBeforeAdoption() {
+        val host = UIPlacementBinding(hosts = listOf("android"))
+        val composerEntries = (ComposerTool.entries + ComposerFixedSlot.entries).map {
+            UIPlacementEntry(it.id, host, it.defaultVisibility)
+        }
+        val composerBucket = UIPlacementBucket(
+            UIPlacementScope("global"), ComposerTool.region.id, composerEntries,
+        )
+        // Before adoption the accepted layout is empty; the recommendation only offers the hidden defaults.
+        val composerSnapshot = UIPlacementSnapshot(
+            UIPlacementLayout(revision = UIPlacementRevision("catalog")),
+            UIPlacementRecommendation("rec", listOf(composerBucket)),
+        )
+        showChatSections(UIPlacementEditorState(composerSnapshot, UIPlacementAccess.Ready))
+        open("Composer tools")
+        for (title in listOf("Voice call", "Permission mode")) {
+            rule.onNodeWithText(title).performScrollTo()
+            row(title, "Show in toolbar").assertExists()
+            open(title)
+            choice("Show in toolbar").assertIsSelected()
+            choice("Move to More").assertDoesNotExist()
+            choice("Hide").performClick()
+            rule.waitForIdle()
+            editor.complete(composerSnapshot)
+        }
+    }
+
+    @Test fun searchRowShowsSelectedShowAndSavesMoreBeforeAdoption() {
+        showSecondaryPages(secondarySnapshot("pre-adoption", accepted = false))
+        open("Navigation")
+        open("Sidebar header")
+        rule.onNodeWithText("Search chats").performScrollTo()
+        row("Search chats", "Show").assertExists()
+        open("Search chats")
+        choice("Show").assertIsSelected()
+        choice("Hide").assertExists()
+        choice("Move to More").assertDoesNotExist()
+
+        choice("Show").performClick()
+        rule.runOnIdle {
+            val edit = editor.visibilityEdits.single().second
+            assertEquals(SecondaryAction.SidebarSearch.id, edit.target.id)
+            assertEquals(UIPlacementVisibility.More, edit.visibility)
+            assertTrue(edit.adoptBinding)
+        }
+    }
+
+    @Test fun savedPinnedSearchStillAppearsAsSelectedShow() {
+        val region = SecondaryPlacementRegion.SidebarHeader.region.id
+        val pinned = UIPlacementBucket(
+            phone, region,
+            listOf(UIPlacementEntry(
+                SecondaryAction.SidebarSearch.id,
+                UIPlacementBinding(hosts = listOf("android")),
+                UIPlacementVisibility.Pinned,
+            )),
+        )
+        showSecondaryPages(secondarySnapshot("pinned", overrides = listOf(pinned)))
+        open("Navigation")
+        open("Sidebar header")
+        rule.onNodeWithText("Search chats").performScrollTo()
+        row("Search chats", "Show").assertExists()
+        open("Search chats")
+        choice("Show").assertIsSelected()
+        choice("Move to More").assertDoesNotExist()
+
+        choice("Hide").performClick()
+        rule.runOnIdle {
+            val edit = editor.visibilityEdits.single().second
+            assertEquals(UIPlacementVisibility.Hidden, edit.visibility)
+            assertEquals(phone, edit.target.scope)
+        }
+    }
+
     private fun showChatSections(state: UIPlacementEditorState) {
         editor.state.value = state
         val prompts = listOf(review)
@@ -810,6 +886,22 @@ class ConversationPlacementSettingsTest {
             assertEquals(phone, change.target.scope)
             assertEquals(UIPlacementVisibility.Pinned, change.visibility)
             assertTrue(change.adoptBinding)
+        }
+    }
+
+    // Web's existing placement (#50400), not a switch of Android's own: the same edit as every other inline row mark.
+    @Test fun originMarkReusesTheSharedPlacementInline() {
+        showSecondaryPages(secondarySnapshot("old", accepted = false))
+        open("Conversation list")
+        row("Source icon", "Hide").assertIsEnabled()
+        open("Source icon")
+        choice("Move to More").assertDoesNotExist()
+        choice("Show").performClick()
+        rule.runOnIdle {
+            val (_, change) = editor.visibilityEdits.single()
+            assertEquals("core/navigation.conversation-row-origin", change.target.id?.raw)
+            assertEquals(phone, change.target.scope)
+            assertEquals(UIPlacementVisibility.Pinned, change.visibility)
         }
     }
 

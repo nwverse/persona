@@ -11,30 +11,10 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func TestCriteriaLegacyAndReordering(t *testing.T) {
-	v := supervisionFromRow(db.TodoSupervisionRow{DoneWhen: []string{"build", "test"}, Reviews: json.RawMessage("[]")})
-	if len(v.Criteria) != 2 || v.Criteria[0].State != "pending" || v.Criteria[0].At != nil || v.Criteria[0].By != "" {
-		t.Fatalf("legacy criteria: %+v", v.Criteria)
-	}
-	at := time.Now().UTC()
-	v.applyChecks([]ReviewCheck{{Criterion: "test", Met: true, Evidence: "go test: PASS"}}, at, "supervisor:main")
-	v.DoneWhen = []string{"test", "deploy", "build"}
-	v = v.clone()
-	if v.Criteria[0].Criterion != "test" || v.Criteria[0].State != "met" || v.Criteria[0].Evidence != "go test: PASS" ||
-		!v.Criteria[0].At.Equal(at) || v.Criteria[1].State != "pending" || v.Criteria[2].State != "pending" {
-		t.Fatalf("reordered criteria: %+v", v.Criteria)
-	}
-	copy := v.clone()
-	copy.Criteria[0].Evidence = "changed clone"
-	*copy.Criteria[0].At = at.Add(time.Hour)
-	if v.Criteria[0].Evidence != "go test: PASS" || !v.Criteria[0].At.Equal(at) {
-		t.Fatal("clone aliases the ledger")
-	}
-}
 
 func TestCriteriaReportRejectsChangedTask(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
@@ -58,13 +38,13 @@ func TestCriteriaReviewAndDecisionDigest(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	waitsForReview(t, s, f, todo.ID, "两种走法")
 	args := rolloutDecision()
-	args["checks"] = []ReviewCheck{{Criterion: todo.Supervision.DoneWhen[0], Met: true, Evidence: "PR merged before rollout"}}
+	args["checks"] = []todobook.ReviewCheck{{Criterion: todo.Supervision.DoneWhen[0], Met: true, Evidence: "PR merged before rollout"}}
 	if _, err := reviewErr(s, todo.ID, args); err != nil {
 		t.Fatal(err)
 	}
 	v := todoNow(s, todo.ID).Supervision
 	r, c := v.Reviews[len(v.Reviews)-1], v.Criteria[0]
-	if v.State != reviewNeedsUser || r.WhyOwner != "priority" || r.Reason != args["reason"] ||
+	if v.State != todobook.ReviewNeedsUser || r.WhyOwner != "priority" || r.Reason != args["reason"] ||
 		r.Recommend != args["recommend"] || len(r.Options) != 2 || r.CostOfWaiting != args["cost_of_waiting"] ||
 		c.State != "met" || c.Evidence != "PR merged before rollout" || c.By != "supervisor:conv1" || c.At == nil || !c.At.Equal(r.At) {
 		t.Fatalf("decision or criterion lost: review %+v, criterion %+v", r, c)
@@ -128,7 +108,7 @@ func TestCriteriaReportAndReview(t *testing.T) {
 			// A review changes only what it checked, including a later correction to an agent's report.
 			_, err := runJSON(t, s, "conv1", "task_review", map[string]any{
 				"todo_id": todo.ID, "verdict": "rework",
-				"checks": []ReviewCheck{{Criterion: todo.Supervision.DoneWhen[1], Evidence: "dark screenshot missing"}},
+				"checks": []todobook.ReviewCheck{{Criterion: todo.Supervision.DoneWhen[1], Evidence: "dark screenshot missing"}},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -178,7 +158,7 @@ func TestCriteriaReportAndReview(t *testing.T) {
 			// A final review confirms every current entry without relying on an earlier agent report.
 			_, err = runJSON(t, s, "conv1", "task_review", map[string]any{
 				"todo_id": todo.ID, "verdict": "accepted",
-				"checks": []ReviewCheck{
+				"checks": []todobook.ReviewCheck{
 					{Criterion: todo.Supervision.DoneWhen[0], Met: true, Evidence: "PR merged"},
 					{Criterion: todo.Supervision.DoneWhen[1], Met: true, Evidence: "both screenshots verified"},
 				},
@@ -228,7 +208,7 @@ func TestAcceptedReviewRequiresCompleteCurrentCriteria(t *testing.T) {
 			}
 
 			ctx := context.Background()
-			newTask := func(title string, criteria []string) Todo {
+			newTask := func(title string, criteria []string) todobook.Todo {
 				t.Helper()
 				created, err := s.createTaskTodo(ctx, title, "", "conv1", "", "")
 				if err != nil {
@@ -239,7 +219,7 @@ func TestAcceptedReviewRequiresCompleteCurrentCriteria(t *testing.T) {
 			}
 			cannot := newTask("cannot be done", []string{"first", "second"})
 			if res, err := reviewErr(s, cannot.ID, map[string]any{"verdict": "accepted", "outcome": "cannot",
-				"checks": []ReviewCheck{{Criterion: "first", Evidence: "not possible"}}}); err != nil ||
+				"checks": []todobook.ReviewCheck{{Criterion: "first", Evidence: "not possible"}}}); err != nil ||
 				!strings.Contains(res, "accepted and closed") || todoNow(s, cannot.ID).DoneAt == nil {
 				t.Fatalf("outcome cannot: %s, %v", res, err)
 			}
@@ -283,17 +263,17 @@ func TestAcceptedReviewCriterionSelectors(t *testing.T) {
 	s, _, todo := newSupervisedService(t)
 	criteria := []string{"Check preview screen", "Check preview logs", "Record the deployed build", "Leave a note...", "Leave a note for the owner"}
 	s.superviseTodo(t.Context(), todo.ID, "conv1", criteria, 0)
-	check := func(criterion string, evidence string) ReviewCheck {
-		return ReviewCheck{Criterion: criterion, Met: true, Evidence: evidence}
+	check := func(criterion string, evidence string) todobook.ReviewCheck {
+		return todobook.ReviewCheck{Criterion: criterion, Met: true, Evidence: evidence}
 	}
-	indexed := ReviewCheck{Index: new(2), Met: true, Evidence: "indexed proof"}
-	if _, err := acceptReview(s, todo.ID, map[string]any{"checks": []ReviewCheck{check("Check preview…", "proof")}}); err == nil || !strings.Contains(err.Error(), "is ambiguous") {
+	indexed := todobook.ReviewCheck{Index: new(2), Met: true, Evidence: "indexed proof"}
+	if _, err := acceptReview(s, todo.ID, map[string]any{"checks": []todobook.ReviewCheck{check("Check preview…", "proof")}}); err == nil || !strings.Contains(err.Error(), "is ambiguous") {
 		t.Fatalf("ambiguous selector error: %v", err)
 	}
 	if got := todoNow(s, todo.ID); got.DoneAt != nil || len(got.Supervision.Reviews) != 0 {
 		t.Fatal("invalid selector wrote a review or closed the task")
 	}
-	checks := []ReviewCheck{
+	checks := []todobook.ReviewCheck{
 		indexed, check("Check preview sc…", "unicode prefix proof"), check("Record the deployed...", "ASCII prefix proof"),
 		check(criteria[3], "literal ellipsis proof"), check(criteria[4], "exact proof"),
 	}

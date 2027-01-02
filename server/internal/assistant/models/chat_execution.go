@@ -31,7 +31,7 @@ func (c *Component) chatDefault(ctx context.Context, d ExecDecl, machine string,
 			s.Model, s.Effort = cmp.Or(s.Model, b.Model), cmp.Or(s.Effort, b.Effort)
 		}
 		if l == "" {
-			l = c.host.AssistantDefaultLauncher(ctx)
+			l = c.assistantDefaultLauncher(ctx)
 		}
 	}
 	if a, ok := d.Alias(l); ok {
@@ -73,7 +73,7 @@ func (c *Component) SessionExecutionView(ctx context.Context, q assistantwire.Ch
 		if !fixed {
 			p = ModelPick{}
 		}
-		if _, index, err := c.host.LogicalIndex(); err == nil {
+		if _, index, err := c.logicalIndex(true); err == nil {
 			if logical := index[[2]string{machine, sid}]; logical != nil {
 				if logical.Deleted {
 					return out, unavailable
@@ -95,7 +95,7 @@ func (c *Component) SessionExecutionView(ctx context.Context, q assistantwire.Ch
 		}
 		out.Launcher = l
 		out.Current = proto.ExecutionSpec{Runtime: p.Runtime, Channel: p.Channel, Model: cmp.Or(p.Model, m), Effort: cmp.Or(p.Effort, e)}
-		machine = c.host.LogicalExecutionMachine(ctx, machine, sid)
+		machine = c.logicalExecutionMachine(ctx, machine, sid)
 	}
 	var d ExecDecl
 	if sid == "" {

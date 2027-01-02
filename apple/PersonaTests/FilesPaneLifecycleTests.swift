@@ -2,6 +2,7 @@ import SwiftUI
 import Testing
 import UIKit
 @testable import Persona
+import PersonaWire
 
 /// FilesPane on a real window (#6113 review): Control Center, a call or the app switcher only pause progress polling;
 /// a download, a file waiting in Save to Files and an "already exists" question stay for the user. Leaving the page

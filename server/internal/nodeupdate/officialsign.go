@@ -36,24 +36,22 @@ func preserveOfficial(ctx context.Context, path string) bool {
 	return OfficialSigned(ctx, path)
 }
 
-// InAppBundle reports whether path resides inside a macOS .app bundle directory.
-func InAppBundle(path string) bool {
-	return inAppBundle(path)
-}
-
 // inAppBundle reports whether path resides inside a macOS .app bundle directory.
-func inAppBundle(path string) bool {
+func inAppBundle(path string) bool { return enclosingAppBundle(path) != "" }
+
+// enclosingAppBundle is the innermost .app bundle directory path resides in, "" when there is none.
+func enclosingAppBundle(path string) string {
 	if path == "" {
-		return false
+		return ""
 	}
 	for dir := filepath.Dir(filepath.Clean(path)); ; {
 		base := filepath.Base(dir)
 		if len(base) > len(".app") && strings.HasSuffix(strings.ToLower(base), ".app") {
-			return true
+			return dir
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return false
+			return ""
 		}
 		dir = parent
 	}

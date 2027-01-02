@@ -22,7 +22,7 @@ func reclaimLocalFixture(t *testing.T) (*Service, string, taskworkspace.Record, 
 	t.Helper()
 	home := workspaceTemp(t)
 	s := testService(&Service{home: home, dir: filepath.Join(home, ".persona")})
-	s.host = reclaimHost{}
+	bindTestHost(s, reclaimHost{})
 	repo := initLocalTestRepo(t, "trunk")
 	ready, req := executeLocalPrepare(t, t.Context(), s, repo)
 	if ready.Error != nil || ready.State != "ready" {
@@ -133,8 +133,38 @@ type leaseHost struct {
 
 func (h *leaseHost) RuntimeSessions() []proto.Session { return []proto.Session{h.row} }
 
-func (h *leaseHost) LaunchStopped(_ context.Context, root, id string, _, _ bool) bool {
-	return h.stopped && root == h.row.Cwd && id == h.row.SessionID
+type leaseRuntimeSession struct{ h *leaseHost }
+
+func (r leaseRuntimeSession) StopFacts(id string) (proto.Session, bool, bool, bool, proto.StopCause, bool) {
+	var row proto.Session
+	rowOK := false
+	if id == r.h.row.SessionID {
+		row, rowOK = r.h.row, true
+	}
+	return row, rowOK, true, r.h.stopped, proto.StopUnknown, false
+}
+func (r leaseRuntimeSession) ConfirmClosed(context.Context, string) (bool, bool, bool, bool, proto.Session, bool, error) {
+	return false, false, false, false, proto.Session{}, false, nil
+}
+
+type leaseLaunchSource struct{ h *leaseHost }
+
+func (s leaseLaunchSource) Route(id string) (RuntimeSession, bool, bool) {
+	var rt RuntimeSession
+	known := id == s.h.row.SessionID
+	if known {
+		rt = leaseRuntimeSession{s.h}
+	}
+	return rt, known, false
+}
+func (s leaseLaunchSource) OwnersByPrefix(string) []RuntimeSession { return nil }
+func (s leaseLaunchSource) Held(string) bool                       { return false }
+func (s leaseLaunchSource) AgentLive(string) bool                  { return false }
+func (s leaseLaunchSource) CompanionStarting(string) bool          { return false }
+func (s leaseLaunchSource) PendingByPrefix(string) bool            { return false }
+
+func bindLeaseLaunch(s *Service, h *leaseHost) {
+	s.WithLaunchEvidence(leaseLaunchSource{h}, noopLaunchRecords{}, nil, "")
 }
 
 func (h *leaseHost) ProcessBusy(context.Context, string) (bool, error) { return h.busy, nil }
@@ -142,7 +172,8 @@ func (h *leaseHost) ProcessBusy(context.Context, string) (bool, error) { return 
 func TestReclaimLaunchUnderReceiptLock(t *testing.T) {
 	s, _, ready, req := reclaimLocalFixture(t)
 	h := &leaseHost{row: proto.Session{SessionID: "session", Cwd: ready.Plan.RootPath, Status: proto.StatusDone}}
-	s.host = h
+	bindTestHost(s, h)
+	bindLeaseLaunch(s, h)
 	req.UseID = "launch_example"
 	if got := reclaimCall(t, s, "acquire", req); got.Error != nil {
 		t.Fatal(got.Error)
@@ -218,12 +249,13 @@ func TestSelectedReclaimRechecksStoppedLeaseAndReplays(t *testing.T) {
 	req.Reclaim.Targets[0] = preview.StoragePreview[0].StorageTarget
 	req.Reclaim.Attempt = 11
 	h := &leaseHost{row: proto.Session{SessionID: "active", Cwd: ready.Plan.RootPath, Status: proto.StatusWorking}}
-	s.host = h
+	bindTestHost(s, h)
+	bindLeaseLaunch(s, h)
 	refused := reclaimCall(t, s, taskworkspace.ReclaimSelectedMethod, req)
 	if refused.Error == nil || refused.Error.Code != "worktree_in_use" || len(refused.Uses) != 1 {
 		t.Fatalf("active session lost its lease: %+v", refused)
 	}
-	s.host = reclaimHost{}
+	bindTestHost(s, reclaimHost{})
 	req.Reclaim.Attempt++
 	changed := reclaimCall(t, s, taskworkspace.ReclaimSelectedMethod, req)
 	if changed.Error == nil || changed.Error.Code != "resource_changed" || len(changed.Uses) != 1 {
@@ -252,7 +284,7 @@ func TestReclaimLocalSourceBoundaries(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			home := workspaceTemp(t)
 			s := testService(&Service{home: home, dir: filepath.Join(home, ".persona")})
-			s.host = reclaimHost{}
+			bindTestHost(s, reclaimHost{})
 			repo := initLocalTestRepo(t, "trunk")
 			in := taskworkspace.LocalSourceRequest{Cwd: repo}
 			switch tc.name {
@@ -290,7 +322,8 @@ func TestReclaimLocalSourceBoundaries(t *testing.T) {
 			}
 			defer lock.Close()
 			h := &leaseHost{row: proto.Session{SessionID: "stopped", Cwd: ready.Plan.RootPath, Status: proto.StatusInterrupted}, stopped: true}
-			s.host = h
+			bindTestHost(s, h)
+			bindLeaseLaunch(s, h)
 			if err := e.Launch(req.UseID, true, false).BeforeDispatch(h.row.SessionID); err != nil {
 				t.Fatal(err)
 			}
@@ -353,6 +386,7 @@ func TestReclaimRetainsLocalBranchAfterSquash(t *testing.T) {
 
 type refreshLeaseHost struct {
 	reclaimHost
+	root                   string
 	cached, live, terminal bool
 	scans                  int
 }
@@ -366,7 +400,12 @@ func (h *refreshLeaseHost) Refresh(context.Context) error {
 	return nil
 }
 
-func (h *refreshLeaseHost) WorkspaceTerminalIn(string) bool { return h.terminal }
+func (h *refreshLeaseHost) WorkspacePaneCwds() []string {
+	if h.terminal {
+		return []string{h.root}
+	}
+	return nil
+}
 
 func (h *refreshLeaseHost) ProcessBusy(context.Context, string) (bool, error) {
 	h.scans++
@@ -379,8 +418,8 @@ func TestReclaimRefreshesCachedOwnerAndRechecksLateProcess(t *testing.T) {
 	if got := reclaimCall(t, s, "acquire", req); got.Error != nil {
 		t.Fatal(got.Error)
 	}
-	h := &refreshLeaseHost{live: true}
-	s.host = h
+	h := &refreshLeaseHost{live: true, root: ready.Plan.RootPath}
+	bindTestHost(s, h)
 	req.Reclaim = &taskworkspace.ReclaimRequest{ReconcileLaunches: true}
 	retain := func(want string) {
 		t.Helper()
@@ -406,7 +445,8 @@ func TestReclaimRefreshesCachedOwnerAndRechecksLateProcess(t *testing.T) {
 func TestReclaimMissingCheckoutWithOutstandingLaunchProtectsReceiptAndRecovers(t *testing.T) {
 	s, _, ready, req := reclaimLocalFixture(t)
 	h := &leaseHost{row: proto.Session{SessionID: "session", Cwd: ready.Plan.RootPath, Status: proto.StatusDone}, stopped: false}
-	s.host = h
+	bindTestHost(s, h)
+	bindLeaseLaunch(s, h)
 	req.UseID = "launch_old"
 	if got := reclaimCall(t, s, "acquire", req); got.Error != nil {
 		t.Fatal(got.Error)

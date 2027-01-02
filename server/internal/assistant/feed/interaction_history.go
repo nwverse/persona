@@ -42,7 +42,7 @@ var errTodosUnread = errors.New("todos service unavailable")
 // ServeInteractionHistory is GET /api/v1/interactions/history (above), which the root's fleet_routes.go registers.
 func (s *Component) ServeInteractionHistory(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	st, mid := s.host.InteractionStore(q.Get("machine_id"))
+	st, mid := s.interactionStore(q.Get("machine_id"))
 	if st == nil {
 		apierr.WriteJSON(w, map[string]any{"interactions": []any{}})
 		return
@@ -110,6 +110,13 @@ func (s *Component) ServeInteractionHistory(w http.ResponseWriter, r *http.Reque
 		if ext {
 			rec.AnsweredVia = cardanswer.ForExtension(rec.AnsweredVia)
 		}
+		// Once a non-resumable question loses its caller there is no
+		// destination for an answer. Show that in history while keeping
+		// the recorded withdrawal and any explicit cancellation intact.
+		if rec.Status == "cancelled" && rec.Resolution == nil && rec.Interaction.Kind == proto.IxQuestion &&
+			!rec.Interaction.Resumable && (rec.EndedBy == db.EndedByWithdrawn || rec.EndedBy == db.EndedByCleared) {
+			rec.Status = "expired"
+		}
 		list = append(list, historyRecord{InteractionRecord: rec, Reanswerable: reanswerable(rec)})
 	}
 	out["interactions"] = list
@@ -138,7 +145,7 @@ func (s *Component) ExtensionHidesInteraction(ctx context.Context, rec db.Intera
 		return true
 	}
 	if sid := rec.Interaction.SessionID; sid != "" {
-		if space, ok := s.host.NotedSpaces(ctx, []string{sid})[sid]; ok && s.host.ExtensionHides(ctx, space) {
+		if space, ok := s.host.ConversationSpace(ctx, sid, true); ok && s.extensionHides(ctx, space) {
 			return true
 		}
 	}
@@ -183,14 +190,14 @@ func (s *Component) withoutTodos(ctx context.Context, recs []db.InteractionRecor
 		if err := s.host.EnsureTodosLoaded(ctx); err != nil {
 			return nil, err
 		}
-		hidden = s.host.TodosHidden(ctx, todos)
+		hidden = s.todosHidden(ctx, todos)
 	}
 	shown := func(id wireids.TodoID) bool {
 		hide, judged := hidden[id.String()]
 		return judged && !hide
 	}
 	stays := func(id wireids.TodoID) bool {
-		kept, _ := s.host.Todo(id.String())
+		kept, _ := s.todo(id.String())
 		return kept || shown(id)
 	}
 	for i := range recs {
@@ -220,7 +227,7 @@ func (s *Component) hiddenCards(ctx context.Context, ext bool, recs []db.Interac
 	}
 	for i, rec := range recs {
 		ix := rec.Interaction
-		if ix.Private || s.host.ExtensionHides(ctx, identity.SpaceAt(ix.Cwd)) {
+		if ix.Private || s.extensionHides(ctx, identity.SpaceAt(ix.Cwd)) {
 			hidden[i] = true
 			continue
 		}
@@ -231,8 +238,8 @@ func (s *Component) hiddenCards(ctx context.Context, ext bool, recs []db.Interac
 				l.ok = true
 				for _, c := range list {
 					l.title[c.SessionID] = transcript.Title(c.Title) // as a card has it
-					l.hide[c.SessionID] = s.host.ExtensionHides(ctx, spaceOf(c)) ||
-						s.host.ExtensionHides(ctx, identity.SpaceAt(c.Cwd))
+					l.hide[c.SessionID] = s.extensionHides(ctx, spaceOf(c)) ||
+						s.extensionHides(ctx, identity.SpaceAt(c.Cwd))
 				}
 			}
 			machines[ix.MachineID] = l

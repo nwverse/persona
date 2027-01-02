@@ -41,9 +41,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import persona.core.contracts.ExternalDirection
 import persona.core.contracts.GroupKeys
+import persona.core.contracts.OrcaOnly
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.archiveReason
+import persona.core.contracts.inOrcaOnly
 import persona.core.contracts.localizedArchiveLabel
 import persona.core.contracts.api.AgentSearchResult
 import persona.core.contracts.api.AssistantManagement
@@ -66,6 +68,7 @@ import persona.core.designsystem.rowTitleStart
 import persona.core.designsystem.text
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.navigation.MessageJumps
+import persona.core.data.ProjectionAdapters
 import persona.core.domain.sort.AgentQuery
 import persona.core.domain.sort.admits
 import persona.core.domain.sort.displayTitle
@@ -141,13 +144,15 @@ internal fun mergeUnifiedAgentSearchRows(
     val trimmed = query.trim()
     val filter = AgentQuery.parse(query)
     if (trimmed.isEmpty()) {
-        return localAgents.asSequence().distinctBy { it.key }
+        val recent = localAgents.asSequence().distinctBy { it.key }
             .filter { !it.assistant && !it.isSubagent && !it.archived }
             .map { it to it.updated }
             .sortedByDescending { it.second }
             .take(limit)
             .map { it.first }
             .toList()
+        if (ProjectionAdapters.enabled) ProjectionAdapters.search(query, localAgents, emptySet(), agentMachines, pinnedAgents, now, recent, limit)
+        return recent
     }
     val covered = remote?.coveredNamespaces.orEmpty()
     val remoteRows = remote?.sessions.orEmpty().filter { !it.assistant && !it.isSubagent }
@@ -161,6 +166,7 @@ internal fun mergeUnifiedAgentSearchRows(
         .sortedByDescending { it.second }
         .map { it.first }
         .toList()
+    if (ProjectionAdapters.enabled) ProjectionAdapters.search(query, localAgents, covered, agentMachines, pinnedAgents, now, localFallback, Int.MAX_VALUE)
     return (remoteRows + localFallback).distinctBy { it.key }.take(limit)
 }
 
@@ -197,6 +203,7 @@ internal fun AssistantFullSearch(
     onOpenAgent: ((SessionKey) -> Unit)? = null,
     agentSearch: (suspend (query: String, limit: Int) -> AgentSearchResult?)? = null,
     onOpenAgentSession: ((Session) -> Unit)? = null,
+    agentsInOrca: OrcaOnly = OrcaOnly(),
 ) {
     var query by rememberSaveable { mutableStateOf(initialQuery) }
     var agentScope by remember(agentsFirst) { mutableStateOf(agentsFirst) }
@@ -221,7 +228,10 @@ internal fun AssistantFullSearch(
         }
         rankedAgents = result?.let { trimmedAgentQuery to it }
     }
-    val activeRanked = rankedAgents?.takeIf { it.first == trimmedAgentQuery }?.second
+    // The answer stays while the query does, also when a bot in it is handled in Orca only from now on.
+    val activeRanked = remember(rankedAgents, trimmedAgentQuery, agentsInOrca) {
+        rankedAgents?.takeIf { it.first == trimmedAgentQuery }?.second?.let { it.copy(sessions = it.sessions.inOrcaOnly(agentsInOrca)) }
+    }
     val agentRows = remember(searchingAgents, agents, query, activeRanked, agentMachines, pinnedAgents) {
         if (!searchingAgents) emptyList() else mergeUnifiedAgentSearchRows(
             query = query,

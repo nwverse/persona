@@ -8,6 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -37,7 +41,7 @@ func writePersonaTranscript(t *testing.T, projects, project, id, cwd, entrypoint
 func TestAnotherPersonasAssistantConversationsAreNotListed(t *testing.T) {
 	t.Setenv("PERSONA_HOME", "")
 	n, _ := claudeHome(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	other := filepath.Join(t.TempDir(), "dev-home")
 	projects := filepath.Join(n.home, ".claude", "projects")
 	ownDir, otherDir := filepath.Join(n.home, ".persona", "assistant"), filepath.Join(other, ".persona", "assistant")
@@ -80,7 +84,7 @@ func TestAnotherPersonasAssistantConversationsAreNotListed(t *testing.T) {
 func TestForeignAssistantRow(t *testing.T) {
 	t.Setenv("PERSONA_HOME", "")
 	n, _ := claudeHome(t)
-	n.state = newState()
+	n.state = newRecords()
 	own := n.lazyOwnPersona()
 	other := filepath.Join(t.TempDir(), "dev-home", ".persona")
 	for name, c := range map[string]struct {
@@ -101,7 +105,7 @@ func TestForeignAssistantRow(t *testing.T) {
 			t.Errorf("%s: foreignAssistantRow = %v, want %v", name, got, c.want)
 		}
 	}
-	n.state.updateOrCreate("s8", sessionState{Cwd: filepath.Join(other, "assistant")}, func(*sessionState) bool { return true })
+	recordtest.Put(n.state, "s8", recordtest.Row{Cwd: filepath.Join(other, "assistant")})
 	if n.foreignAssistantRow("s8", "", filepath.Join(other, "assistant"), own) {
 		t.Error("a conversation this node keeps a record of is taken for another Persona's")
 	}
@@ -126,15 +130,14 @@ func TestAnotherPersonasProfileIsNotScanned(t *testing.T) {
 		t.Fatal(err)
 	}
 	var reported []string
-	n.cdirs.report = func(dirs []string) { reported = dirs }
-	n.cdirs.scan = func() map[int]procEnv {
-		return map[int]procEnv{4242: {ConfigDir: profile}, 4243: {ConfigDir: other}, 4244: {ConfigDir: otherCustom},
+	testReport(n, func(dirs []string) { reported = dirs })
+	testSetScan(n, func() map[int]claude.ProcEnv {
+		return map[int]claude.ProcEnv{4242: {ConfigDir: profile}, 4243: {ConfigDir: other}, 4244: {ConfigDir: otherCustom},
 			4245: {ConfigDir: ownProfile}}
-	}
-	n.cdirs.mu.Lock()
-	n.cdirs.known = []string{other} // remembered by the hub from an older node
-	n.cdirs.mu.Unlock()
-	dirs := n.claudeConfigDirs()
+	})
+	testSetKnown(n, []string{other}) // remembered by the hub from an older node
+
+	dirs := n.claudeDirsOwner().ConfigDirs()
 	for _, dir := range []string{other, otherCustom} {
 		if slices.Contains(dirs, dir) || slices.Contains(reported, dir) {
 			t.Errorf("another Persona's profile %s is scanned (%v) or reported (%v)", dir, dirs, reported)
@@ -152,12 +155,12 @@ func TestAnotherPersonasProfileIsNotScanned(t *testing.T) {
 
 // Offline assistant conversations of a non-default manager (<data dir>/assistant-m-<hex> and health-m-<hex>)
 // belong to this node's Persona stack, so scanOffline keeps them in the assistant bucket, isAssistantSession
-// recognizes them, and markStopped leaves them writable rather than marking them as stopped terminal agents.
+// recognizes them, and MarkStoppedIn leaves them writable rather than marking them as stopped terminal agents.
 // Another Persona's non-default manager directory under a different home stays excluded (#22961).
 func TestOtherManagerOfflineAssistantNotMarkedStopped(t *testing.T) {
 	t.Setenv("PERSONA_HOME", "")
 	n, _, _ := herdrNode(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	other := filepath.Join(t.TempDir(), "dev-home")
 	projects := filepath.Join(n.home, ".claude", "projects")
 	ownMgrDir := filepath.Join(n.home, ".persona", "assistant-m-0123456789ab")
@@ -174,10 +177,10 @@ func TestOtherManagerOfflineAssistantNotMarkedStopped(t *testing.T) {
 	writePersonaTranscript(t, projects, projectName(otherMgrDir), foreign, otherMgrDir, "sdk-cli")
 	writePersonaTranscript(t, projects, "-src-app", agent, "/src/app", "cli")
 
-	offlineCache.Lock()
-	offlineCache.at = time.Time{}
-	offlineCache.Unlock()
-	rows := byID(n.sessionList(t.Context(), false))
+	sessionlist.CachedScan().Lock()
+	sessionlist.CachedScan().Restamp(time.Time{})
+	sessionlist.CachedScan().Unlock()
+	rows := byID(n.listing().List(t.Context(), false))
 	for _, id := range []string{ownMgr, ownHealth} {
 		row, ok := rows[id]
 		if !ok {
@@ -196,12 +199,12 @@ func TestOtherManagerOfflineAssistantNotMarkedStopped(t *testing.T) {
 	if n.isAssistantSession(foreign) {
 		t.Errorf("isAssistantSession(%s) = true, want false for another Persona", foreign)
 	}
-	// Ordinary stopped terminal agent is still marked read-only by markStopped.
+	// Ordinary stopped terminal agent is still marked read-only by MarkStoppedIn.
 	agentRow, ok := rows[agent]
 	if !ok {
 		t.Fatalf("ordinary agent %s missing from sessionList", agent)
 	}
-	if agentRow.Capabilities == nil || agentRow.Capabilities.Send || !agentRow.Capabilities.Terminal || agentRow.ReadOnlyReason != stoppedReason {
+	if agentRow.Capabilities == nil || agentRow.Capabilities.Send || !agentRow.Capabilities.Terminal || agentRow.ReadOnlyReason != startflow.StoppedReason {
 		t.Errorf("ordinary stopped agent must stay read-only: caps=%+v reason=%q", agentRow.Capabilities, agentRow.ReadOnlyReason)
 	}
 }

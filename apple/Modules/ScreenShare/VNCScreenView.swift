@@ -1,4 +1,5 @@
 import AVFoundation
+import PersonaWire
 import SwiftUI
 
 /// How touches on the Mac's screen work (#1343), kept per Mac on this device: Mouse Mode (the default) points where
@@ -11,9 +12,11 @@ enum VNCMode: String, CaseIterable {
     /// The touch acts where the finger is (Mouse Mode, Phone Screen), not at the pointer (Trackpad Mode).
     var underFinger: Bool { self != .trackpad }
 
-    private static func key(_ ref: MachineRef) -> String { "vnc.mode." + ScreenCredentials.key(ref) }
-    static func of(_ ref: MachineRef) -> VNCMode { VNCMode(rawValue: UserDefaults.standard.string(forKey: key(ref)) ?? "") ?? .mouse }
-    static func set(_ mode: VNCMode, for ref: MachineRef) { UserDefaults.standard.set(mode.rawValue, forKey: key(ref)) }
+    private static func pref(_ ref: MachineRef) -> PrefKey<VNCMode> {
+        PrefKey("vnc.mode." + ScreenCredentials.key(ref), default: .mouse)
+    }
+    static func of(_ ref: MachineRef) -> VNCMode { UserDefaults.standard.pref(pref(ref)) }
+    static func set(_ mode: VNCMode, for ref: MachineRef) { UserDefaults.standard.setPref(mode, for: pref(ref)) }
 }
 
 /// The Mac's screen in a layer, aspect-fit and zoomable, its pointer drawn over it, and, when interactive, touches turned

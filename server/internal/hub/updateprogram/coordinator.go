@@ -25,13 +25,14 @@ import (
 )
 
 const (
-	UpdateFirstCheck   = time.Minute
-	updateConfirmIn    = 2 * time.Minute
-	updateIdleEvery    = 30 * time.Second
-	updateManualIdle   = 2 * time.Hour
-	updateHistoryKeep  = 50
-	UpdateSettingsKey  = "hub_update"
-	UpdateRequestLimit = 30 * time.Second
+	UpdateFirstCheck    = time.Minute
+	updateConfirmIn     = 2 * time.Minute
+	updateIdleEvery     = 30 * time.Second
+	updateGrace         = 30 * time.Second
+	controlledIdleLimit = 2 * time.Hour
+	updateHistoryKeep   = 50
+	UpdateSettingsKey   = "hub_update"
+	UpdateRequestLimit  = 30 * time.Second
 	// androidSyncLimit bounds reading android.json and downloading the APK it names (about 20 MB) at each check.
 	androidSyncLimit = 10 * time.Minute
 	// DevelopmentQuiesceWait bounds waiting for an in-flight write or the manager's shutdown; a snapshot never waits
@@ -106,8 +107,10 @@ type updateState struct {
 
 	developmentProgress *update.DevelopmentProgress
 	developmentStarted  time.Time
+	waitingAfterBackup  bool
 	UpgradeStatus       *proto.HubUpgradeStatus // immutable snapshot
 	upgradeFor          *update.Published       // the selection the checks belong to
+	preflightFor        *update.Published       // the selection that completed a full preflight (including 0-finding pass)
 	upgradeBridge       *string                 // nil for ordinary checks, empty for a bridge without a verified version
 	upgradeProblem      string                  // localized key for a declared check that could not run
 	ClientConfirmation  *Approval
@@ -126,9 +129,10 @@ type updateState struct {
 // coordinator checks for updates, installs and confirms them. It reaches the hub through its ports only.
 type coordinator struct {
 	updateState
-	hub    HubPorts
-	Dir    string
-	Client *http.Client
+	hub            HubPorts
+	Dir            string
+	Client         *http.Client
+	preflightCache *preflightCache
 	// Hooks the tests replace: run another binary in this process, start the watchdog, find the running binary,
 	// alert the phones.
 	Exec func(path string) error
@@ -145,10 +149,10 @@ type coordinator struct {
 	Self func() (string, error)
 	// Services finds what runs a program beside personad: a release that would leave one a service runs as it was is
 	// not installed (unreplaced).
-	Services                         Finder
-	Notify                           func(title, body string)
-	ConfirmIn, IdleEvery, ManualIdle time.Duration
-	DevRun                           func(context.Context, *update.DevelopmentConfig, string, string, map[string]any, any, func(), func(update.DevelopmentProgress)) error
+	Services                        Finder
+	Notify                          func(title, body string)
+	ConfirmIn, IdleEvery, IdleGrace time.Duration
+	DevRun                          func(context.Context, *update.DevelopmentConfig, string, string, map[string]any, any, update.DevelopmentPause, func(update.DevelopmentProgress)) error
 
 	// TestAfterBackupRecoveryCheck runs in tests right after UnrecoveredSnapshot
 	// and before re-acquiring u.Mu in PUT /api/v1/hub/update/settings.
@@ -167,7 +171,7 @@ func (u *coordinator) Connect(hub HubPorts) {
 	*u = coordinator{hub: hub, Dir: update.Dir(), Client: &http.Client{Timeout: UpdateDownloadLimit, Transport: transport},
 		updateState: updateState{checkScheduleCh: make(chan struct{}, 1), State: "idle"},
 		DevRun:      update.DevelopmentRequest, StartWatch: StartWatchdog, Target: ResolveServerBinary, Self: RunningBinary,
-		Services: SystemServices(), ConfirmIn: updateConfirmIn, IdleEvery: updateIdleEvery, ManualIdle: updateManualIdle, Notify: hub.Notifier.Push}
+		Services: SystemServices(), ConfirmIn: updateConfirmIn, IdleEvery: updateIdleEvery, IdleGrace: updateGrace, Notify: hub.Notifier.Push}
 	u.Confirmed.Store(true)
 	// hub.json's update.proxy, for this client alone (proxyFor).
 	transport.Proxy = u.proxyFor
@@ -179,9 +183,14 @@ func (u *updateState) ForceRequested() bool {
 	return u.Running && u.Now
 }
 
-// CanHandoverIdle answers the edge's last-moment idle recheck before releasing this slot for an update.
-func (u *coordinator) CanHandoverIdle() error {
-	if u.ForceRequested() {
+// CanHandoverIdle answers both the Edge's activity check and its final
+// request to reserve admission. A separate refresh has no deadline.
+func (u *coordinator) CanHandoverIdle(reserve bool) error {
+	until := u.FrontWait.Deadline()
+	if reserve {
+		return u.checkIdle(true, until)
+	}
+	if u.ForceRequested() || graceOver(until) {
 		return nil
 	}
 	return BusyRefusal(u.hub.Activity.Busy())
@@ -224,9 +233,11 @@ func (u *coordinator) Start(ctx context.Context, controlled bool) {
 	}
 	if ok && p.ToBuild == u.hub.Build().Number {
 		u.PruneDownloads(p.ToBuild)
+		PrunePreflightCache(u.Dir, u.hub.Build().Number, u.hub.Logf)
 		go finish(ctx, p)
 	} else {
 		u.PruneDownloads(0)
+		PrunePreflightCache(u.Dir, u.hub.Build().Number, u.hub.Logf)
 		if !ok && u.EdgeRefresh != nil && u.hub.Slot() != nil && u.hub.Slot().Serving() && (loadErr != nil || u.hasRefreshProof()) {
 			go u.refreshEdgeWhenIdle(ctx, true)
 		}
@@ -444,7 +455,7 @@ func (u *coordinator) applyUpdateSettings(ctx context.Context, body SettingsBody
 			u.OpGen++
 			u.discardDevelopmentStageLocked(nil)
 			u.Release, u.blocked, u.LastCheck = nil, nil, time.Time{}
-			u.upgradeFor, u.upgradeProblem = nil, ""
+			u.upgradeFor, u.preflightFor, u.upgradeProblem, u.upgradeBridge = nil, nil, "", nil
 			u.ReleaseRead, u.RefreshTried = time.Time{}, time.Time{}
 			u.setLocked("idle", "", "")
 			u.androidNote, u.behindNote = "", ""
@@ -711,7 +722,8 @@ func (u *coordinator) refreshEdgeWhenIdle(ctx context.Context, resume bool) {
 	if u.hub.Slot() != nil {
 		slot = u.hub.Slot().Name
 	}
-	attempt := RefreshAttempt(ctx, resume, u.Dir, u.hub.ControlPath(), slot, u.hub.Build(), u.Self, u.FrontWait.Watch(u.CanHandoverIdle), u.EdgeConfirmed, u.EdgeRefresh)
+	attempt := RefreshAttempt(ctx, resume, u.Dir, u.hub.ControlPath(), slot, u.hub.Build(), u.Self,
+		u.FrontWait.Watch(func() error { return u.hub.Activity.CheckRefreshIdle(false) }), u.EdgeConfirmed, u.EdgeRefresh)
 	if err := WaitForRefresh(ctx, u.IdleEvery, resume, u.Load, u.reserveEdgeRefresh, attempt, u.FrontWait); err != nil && ctx.Err() == nil {
 		u.hub.Logf("update: edge refresh: %v", err)
 	}
@@ -796,6 +808,7 @@ func (u *coordinator) BroadcastStatus() {
 
 func (u *updateState) setLocked(state, progress, errText string) {
 	u.State, u.Progress = state, progress
+	u.waitingAfterBackup = false
 	u.developmentProgress, u.developmentStarted = nil, time.Time{}
 	if errText != "" || state != "rolled_back" {
 		u.ErrText = errText
@@ -818,7 +831,8 @@ func (u *coordinator) viewLocked(l i18n.Lang, managers []updatelayers.ManagerInp
 	in := ViewInput{
 		Lang: l, Version: u.hub.Version(), Build: u.hub.Build(), SelfUpdates: u.hub.SelfUpdates(), Source: u.hub.Source(),
 		Settings: settings, Confirmed: u.Confirmed.Load(), State: u.State, Progress: u.Progress, Error: u.ErrText, Busy: u.Busy,
-		Attempt: u.attempt != nil, Cancelling: u.attempt != nil && u.attempt.cancelling,
+		WaitingAfterBackup: u.waitingAfterBackup,
+		Attempt:            u.attempt != nil, Cancelling: u.attempt != nil && u.attempt.cancelling,
 		LastCheck: u.LastCheck, NewestImage: u.newestImage, NodesEnabled: u.nodesEnabledLocked(), Process: u.hub.Process(time.Now()),
 		DevelopmentProgress: u.developmentProgress, DevelopmentStarted: u.developmentStarted,
 		BackupConfig: u.DevelopmentBackupConfigLocked, ConfigPresent: u.hub.Config().Present, ConfigDir: u.hub.Config().Dir,

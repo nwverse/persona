@@ -3,12 +3,14 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"io"
 	"testing"
 )
 
-func newPipeRuntimeConn(t *testing.T, handler func(ctx context.Context, method string, params json.RawMessage) (any, error)) *runtimeConn {
+func newPipeRuntimeConn(t *testing.T, handler func(ctx context.Context, method string, params json.RawMessage) (any, error)) *runtimeowner.Conn {
 	t.Helper()
 	c2sR, c2sW := io.Pipe()
 	s2cR, s2cW := io.Pipe()
@@ -38,8 +40,5 @@ func newPipeRuntimeConn(t *testing.T, handler func(ctx context.Context, method s
 		<-serverDone
 	})
 
-	return &runtimeConn{
-		peer:  clientPeer,
-		hello: runtimeHello{Runtime: "fake-rt", Name: "FakeRT"},
-	}
+	return linkRuntime(t, newRuntimeDir(), clientPeer, 0, runtimewire.Hello{Runtime: "fake-rt", Name: "FakeRT"})
 }

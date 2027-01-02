@@ -119,7 +119,7 @@ the same functions. Changes to the rule are made with #22324, not here.
 ### 5.3 The node's private report
 
 A new node-to-manager report, sent only to the manager and never in the session events the apps receive (today
-`node/hooks.go` `promptSource` sends no text for exactly that reason):
+`node/hooks/hook.go` `HookPromptSource` sends no text for exactly that reason):
 
 - computer, session id, runtime, herdr workspace and tab title, directory, session title;
 - time, text, the transcript item id;
@@ -133,7 +133,7 @@ the owner already excluded stay excluded; text that looks like a secret or token
 The node saves queue changes and new copy keys immediately in `owner-lines.json`. Reader positions are saved with
 those changes, at most once a minute on their own, or when the node shuts down cleanly.
 
-**As built (#22405)**: `agents.owner_lines` (docs/protocol/protocol.md, its row; `server/internal/node/ownerlines.go`);
+**As built (#22405)**: `agents.owner_lines` (docs/protocol/protocol.md, its row; `server/internal/node/resident/ownerlines/report.go`);
 the manager's intake joins it in the assistant's `ownerwords` subpackage with the queue (#22402).
 The text comes from the transcript, not the `UserPromptSubmit` hook: the hook's event reaches the apps, fires only where
 Persona's or the global hooks run, and comes before the line has an item id; the transcript has every runtime's lines

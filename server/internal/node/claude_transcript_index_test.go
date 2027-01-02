@@ -3,6 +3,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+
 	"os"
 	"path/filepath"
 	"testing"
@@ -33,11 +35,12 @@ func TestClaudeTranscriptIndexMatchesGlob(t *testing.T) {
 		t.Skipf("symlinks: %v", err)
 	}
 
-	n := &Node{home: home, dir: filepath.Join(home, "node"), paths: map[string]string{}, cdirs: newClaudeDirs()}
-	n.cdirs.scan = func() map[int]procEnv { return map[int]procEnv{} }
+	n := &Node{home: home, dir: filepath.Join(home, "node")}
 
-	pass := newCodexListPass()
-	idx := n.claudeTranscriptIndexIn(pass)
+	testSetScan(n, func() map[int]claude.ProcEnv { return map[int]claude.ProcEnv{} })
+
+	pass := newListRound()
+	idx := n.claudeTranscriptIndexIn(pass.claudeFacts())
 	got := idx[id]
 	want := n.globProjects("*", id+".jsonl")
 	if len(got) != len(want) {
@@ -54,7 +57,7 @@ func TestClaudeTranscriptIndexMatchesGlob(t *testing.T) {
 	}
 
 	// The index is built once and reused.
-	if n.claudeTranscriptIndexIn(pass) == nil {
+	if n.claudeTranscriptIndexIn(pass.claudeFacts()) == nil {
 		t.Fatal("index not cached on pass")
 	}
 }
@@ -73,22 +76,22 @@ func TestFindOwnTranscriptPathUsesIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	uncached := n.findOwnTranscriptPath(id, nil)
+	uncached := n.paths().Find(id, nil)
 	if uncached == "" {
 		t.Fatal("uncached lookup found nothing")
 	}
 	// The first lookup populated the node-level path cache; drop it so the pass
 	// lookup reaches the index path.
 	n.mu.Lock()
-	delete(n.paths, id)
-	delete(n.pathsAt, id)
+	n.localTranscripts.Paths().Delete(id)
+	n.localTranscripts.Paths().ForgetFresh(id)
 	n.mu.Unlock()
-	pass := newCodexListPass()
-	cached := n.findOwnTranscriptPath(id, pass)
+	pass := newListRound()
+	cached := n.paths().Find(id, pass)
 	if cached != uncached {
 		t.Fatalf("pass/index lookup %q != uncached %q", cached, uncached)
 	}
-	if pass.claudeTranscriptIndex == nil {
+	if pass.claude.claudeTranscriptIndex == nil {
 		t.Fatal("expected the pass index to be built")
 	}
 }

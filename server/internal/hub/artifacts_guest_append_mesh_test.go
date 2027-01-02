@@ -19,7 +19,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/hub/artifactrules"
+	artifactowner "github.com/nwverse/persona/server/internal/hub/artifacts"
+	artifactapp "github.com/nwverse/persona/server/internal/hub/artifacts/app"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -40,7 +44,7 @@ type artifactStateMeshFixture struct {
 func newArtifactStateMeshFixture(t *testing.T) *artifactStateMeshFixture {
 	t.Helper()
 	store := setupTestDB(t)
-	center, member, _ := startArtifactMeshPair(t, store, &ArtifactsConfig{
+	center, member, _ := startArtifactMeshPair(t, store, &artifactowner.ArtifactsConfig{
 		PublicOrigin: "https://pages.example.com",
 	})
 	ctx := t.Context()
@@ -52,7 +56,7 @@ func newArtifactStateMeshFixture(t *testing.T) *artifactStateMeshFixture {
 		t.Fatalf("CreateOwnerSubject: %v", err)
 	}
 	devID := "dev_" + randomHex(6)
-	ownerTok := "jd_" + randomToken()
+	ownerTok := "jd_" + httpauth.RandomToken()
 	if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: devID, Name: "web", Kind: "web", Role: roleFull}, hashToken(ownerTok)); err != nil {
 		t.Fatalf("CreateDeviceToken: %v", err)
 	}
@@ -113,7 +117,7 @@ func newArtifactStateMeshFixture(t *testing.T) *artifactStateMeshFixture {
 			"asst-entry-1": {MachineID: "machine-entry", SessionID: "asst-entry-1", Title: "Main Chat", Assistant: true},
 		},
 	}
-	p := webpublishadapt.NewPort(host)
+	p := webpublishadapt.NewPort(host, host.portOptions()...)
 	portMu.Lock()
 	port = p
 	portMu.Unlock()
@@ -152,7 +156,7 @@ func newArtifactStateMeshFixture(t *testing.T) *artifactStateMeshFixture {
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("member publish %s = %d %s", title, resp.StatusCode, raw)
 		}
-		var out artifactSingleResponse
+		var out artifactapp.SingleResponse
 		_ = json.Unmarshal(raw, &out)
 		return assistantwire.ArtifactID(out.Artifact.ArtifactID)
 	}
@@ -173,7 +177,7 @@ func TestArtifactsTwoHubGuestAppend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := center.h.openArtifactLinkToken(art.TokenSealed)
+	raw, err := center.h.artifactOwner().OpenArtifactLinkToken(art.TokenSealed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +285,7 @@ func TestArtifactsTwoHubGuestAppend(t *testing.T) {
 	if w := visit(addrB, http.MethodPost, "__state/guest-append/append", `{"value":"another visitor"}`); w.Code != http.StatusCreated {
 		t.Fatalf("another address via entry = %d %s", w.Code, w.Body.String())
 	}
-	big := `{"value":"` + strings.Repeat("x", artifactGuestAppendMaxValue) + `"}`
+	big := `{"value":"` + strings.Repeat("x", artifactrules.GuestAppendMaxValue) + `"}`
 	if w := visit("192.0.2.43:1000", http.MethodPost, "__state/guest-append/append", big); w.Code != http.StatusRequestEntityTooLarge || codeOf(w) != "VALUE_TOO_LARGE" {
 		t.Fatalf("oversized entry via entry = %d %s", w.Code, w.Body.String())
 	}
@@ -307,7 +311,7 @@ func TestArtifactsTwoHubGuestAppend(t *testing.T) {
 
 	// The assistant on the entry hub reads and deletes entries directly, and never writes one.
 	listRes, err := fx.port.Execute(ctx, caller, assistantwire.WebPublishRequest{Action: assistantwire.WebPublishActionStateList, TargetArtifactID: artID, Scope: assistantwire.ArtifactStateScopeGuestAppend, IncludeValues: true})
-	if err != nil || listRes.DataTrust != assistantwire.ArtifactStateDataTrust || len(listRes.StateItems) != int(artifactrules.RateGuestAppend.Burst())+1 || listRes.StateItems[0].UpdatedBy != db.ArtifactStateByGuest {
+	if err != nil || listRes.DataTrust != assistantwire.ArtifactStateDataTrust || len(listRes.StateItems) != int(artifactrules.RateGuestAppend.Burst())+1 || listRes.StateItems[0].UpdatedBy != statestore.ArtifactStateByGuest {
 		t.Fatalf("state_list guest-append via entry = %+v %v", listRes, err)
 	}
 	if getRes, err := fx.port.Execute(ctx, caller, assistantwire.WebPublishRequest{Action: assistantwire.WebPublishActionStateGet, TargetArtifactID: artID, Scope: assistantwire.ArtifactStateScopeGuestAppend, Key: key}); err != nil || getRes.Status != assistantwire.WebPublishOutcomeStateRead || getRes.StateItem == nil || !strings.Contains(string(getRes.StateItem.Value), "entry") {
@@ -316,7 +320,7 @@ func TestArtifactsTwoHubGuestAppend(t *testing.T) {
 	if delRes, err := fx.port.Execute(ctx, caller, assistantwire.WebPublishRequest{Action: assistantwire.WebPublishActionStateDelete, TargetArtifactID: artID, Scope: assistantwire.ArtifactStateScopeGuestAppend, Key: key}); err != nil || delRes.Status != assistantwire.WebPublishOutcomeStateDeleted {
 		t.Fatalf("state_delete guest-append via entry = %+v %v", delRes, err)
 	}
-	if _, found, _ := fx.store.GetArtifactState(ctx, fx.issuer, fx.sub.Subject, string(artID), db.ArtifactStateGuestAppend, key); found {
+	if _, found, _ := statestore.NewFromDB(fx.store).GetArtifactState(ctx, fx.issuer, fx.sub.Subject, string(artID), statestore.ArtifactStateGuestAppend, key); found {
 		t.Fatal("deleted entry still on the center")
 	}
 	if _, err := fx.host.hubClient.ArtifactsStateSet(ctx, assistantwire.ArtifactStateSetParams{

@@ -2,11 +2,16 @@ package repositorystore
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/startops"
+	"github.com/nwverse/persona/server/internal/assistant/startops/startopstore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/stoploss"
+	"github.com/nwverse/persona/server/internal/stoploss/stoplossstore"
 )
 
 // TestMain gives this package an isolated database so concurrent server test lanes do not share state.
@@ -33,4 +38,60 @@ func open(t testing.TB) *Store {
 		t.Fatal(err)
 	}
 	return d
+}
+
+func TestStoreExposesStopLossStoreHandle(t *testing.T) {
+	rawDB := &db.DB{}
+	repoStore := New(rawDB)
+	handle := repoStore.StopLossStoreHandle()
+	if handle == nil {
+		t.Fatal("StopLossStoreHandle() = nil, want non-nil *stoplossstore.Store")
+	}
+	if got := stoplossstore.StoreOf(repoStore); got != handle {
+		t.Fatalf("stoplossstore.StoreOf(repoStore) = %p, want %p", got, handle)
+	}
+	resolved, ok := stoplossstore.Resolve[stoploss.Store](repoStore)
+	if !ok || resolved == nil {
+		t.Fatalf("stoplossstore.Resolve[stoploss.Store](repoStore) = (%v, %v), want non-nil true", resolved, ok)
+	}
+	var nilStore *Store
+	if got := stoplossstore.StoreOf(nilStore); got != nil {
+		t.Fatalf("stoplossstore.StoreOf((*Store)(nil)) = %v, want nil", got)
+	}
+	if _, ok := stoplossstore.Resolve[stoploss.Store](nilStore); ok {
+		t.Fatal("stoplossstore.Resolve[stoploss.Store]((*Store)(nil)) succeeded, want false")
+	}
+}
+
+func TestStartOpStoreHandleAndResolve(t *testing.T) {
+	var nilStore *Store
+	if got := nilStore.StartOpStoreHandle(); got != nil {
+		t.Fatalf("nil Store.StartOpStoreHandle() = %v, want nil", got)
+	}
+	if got := startopstore.StoreOf(nilStore); got != nil {
+		t.Fatalf("startopstore.StoreOf((*repositorystore.Store)(nil)) = %v, want nil", got)
+	}
+	if got := startops.StoreOf(nilStore); got != nil {
+		t.Fatalf("startops.StoreOf((*repositorystore.Store)(nil)) = %v, want nil", got)
+	}
+
+	raw := &db.DB{}
+	s := New(raw)
+	handle := s.StartOpStoreHandle()
+	if handle == nil {
+		t.Fatal("StartOpStoreHandle() = nil, want non-nil *startopstore.Store")
+	}
+	if got := startopstore.StoreOf(s); got != handle {
+		t.Fatalf("startopstore.StoreOf(s) = %p, want %p", got, handle)
+	}
+	resolved, ok := startopstore.Resolve[startops.Store](s)
+	if !ok || resolved == nil {
+		t.Fatalf("startopstore.Resolve[startops.Store](s) = (%v, %v), want non-nil", resolved, ok)
+	}
+	if got := startops.StoreOf(s); got == nil {
+		t.Fatal("startops.StoreOf(s) = nil, want non-nil")
+	}
+	if _, err := resolved.AssistantStartOp(context.Background(), "op-detached"); !errors.Is(err, db.ErrNilExecutor) {
+		t.Fatalf("detached AssistantStartOp err = %v, want db.ErrNilExecutor", err)
+	}
 }

@@ -92,13 +92,16 @@ func automaticPromptContext(attrs, body string) bool {
 			strings.HasPrefix(instruction, "ほかの会話や外部ソースが静かに残したメモです。") // i18n-ignore: match the saved relay prompt.
 	case "Conversation continuity":
 		return instruction == "This is a new execution session of the same conversation. Use the following as background and continue with the current message." ||
-			instruction == "This is a new execution session of the same conversation. Use the following as background and continue with the current message. Verify unsupported user waits with todo_list and agents_list before treating them as blocked."
+			instruction == "This is a new execution session of the same conversation. Use the following as background and continue with the current message. Verify unsupported user waits with todo_list and agents_list before treating them as blocked." ||
+			instruction == "This is a new execution session of the same conversation. Use the following as background and continue with the current message. Verify unsupported user waits with task_list and agents_list before treating them as blocked."
 	case "接续对话": // i18n-ignore: match the saved segment handoff prompt.
 		return instruction == "这是同一个对话的新运行会话。以下内容只作背景，请按本次消息继续处理。" || // i18n-ignore: match the saved segment handoff prompt.
-			instruction == "这是同一个对话的新运行会话。以下内容只作背景，请按本次消息继续处理。对缺少依据的等用户事项，先用 todo_list 和 agents_list 核实再判断是否受阻。" // i18n-ignore: match the saved segment handoff prompt.
+			instruction == "这是同一个对话的新运行会话。以下内容只作背景，请按本次消息继续处理。对缺少依据的等用户事项，先用 todo_list 和 agents_list 核实再判断是否受阻。" || // i18n-ignore: match the saved segment handoff prompt.
+			instruction == "这是同一个对话的新运行会话。以下内容只作背景，请按本次消息继续处理。对缺少依据的等用户事项，先用 task_list 和 agents_list 核实再判断是否受阻。" // i18n-ignore: match the saved segment handoff prompt.
 	case "会話の続き": // i18n-ignore: match the saved segment handoff prompt.
 		return instruction == "同じ会話の別の実行セッションです。以下の内容を背景として、今回のメッセージに沿って続けてください。" || // i18n-ignore: match the saved segment handoff prompt.
-			instruction == "同じ会話の別の実行セッションです。以下の内容を背景として、今回のメッセージに沿って続けてください。根拠のないユーザー待ちは todo_list と agents_list で確認してから判断してください。" // i18n-ignore: match the saved segment handoff prompt.
+			instruction == "同じ会話の別の実行セッションです。以下の内容を背景として、今回のメッセージに沿って続けてください。根拠のないユーザー待ちは todo_list と agents_list で確認してから判断してください。" || // i18n-ignore: match the saved segment handoff prompt.
+			instruction == "同じ会話の別の実行セッションです。以下の内容を背景として、今回のメッセージに沿って続けてください。根拠のないユーザー待ちは task_list と agents_list で確認してから判断してください。" // i18n-ignore: match the saved segment handoff prompt.
 	}
 	return false
 }

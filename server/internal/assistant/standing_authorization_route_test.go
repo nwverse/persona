@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -67,8 +68,8 @@ func TestStandingAuthorizationCards(t *testing.T) {
 				ix.ToolInput, _ = json.Marshal(map[string]any{"questions": ix.Questions})
 			}
 			p := pendCard(e.s, cardbooktest.Card{Ix: ix})
-			e.s.record(ix)
-			e.s.announce(ix)
+			e.s.Record(ix)
+			e.s.Announce(ix)
 			record, err := database.InteractionRecord(t.Context(), ix.ID)
 			if err != nil {
 				t.Fatal(err)
@@ -135,9 +136,7 @@ func TestStandingAuthorizationFailureAndRevocation(t *testing.T) {
 			saveDispatchAuthorizations(t, database, grant)
 			switch test {
 			case "different_task_repository":
-				e.s.todos.mu.Lock()
-				e.s.todos.todos[e.todo.ID].Agents[0].Cwd = "/code/unrelated"
-				e.s.todos.mu.Unlock()
+				bookEditRow(e.s, e.todo.ID, func(t *todobook.Todo) { t.Agents[0].Cwd = "/code/unrelated" })
 			case "task_decision_limit":
 				_, err := database.InsertTodoDecision(t.Context(), db.TodoDecisionRow{ID: "user-stop", TodoID: e.todo.ID, Question: "Delivery", Choice: "Do not merge; stop at a PR.", Source: db.DecisionManual, CreatedAt: decisionNow()})
 				if err != nil {
@@ -167,7 +166,7 @@ func TestStandingAuthorizationFailureAndRevocation(t *testing.T) {
 				card.Local = func(context.Context, proto.Resolution) error { t.Fatal("local side effect"); return nil }
 			}
 			p := pendCard(e.s, card)
-			e.s.record(ix)
+			e.s.Record(ix)
 			if e.s.approveStandingInteraction(ix) {
 				t.Fatal("unsafe or failed answer approved")
 			}
@@ -180,47 +179,6 @@ func TestStandingAuthorizationFailureAndRevocation(t *testing.T) {
 			}
 			if _, heard := cardbooktest.Heard(t, &e.s.fleet.cards, p); heard {
 				t.Fatal("failed approval reached hook")
-			}
-		})
-	}
-}
-
-func TestStandingAuthorizationConditions(t *testing.T) {
-	for _, test := range []string{"pass", "pending", "empty", "incomplete", "conflict", "unknown", "wrong_pr", "unavailable", "draft", "closed"} {
-		t.Run(test, func(t *testing.T) {
-			s, f := newQuietService(t)
-			f.answerNode("git.pr", func(_ string, _ json.RawMessage) (any, error) {
-				if test == "unavailable" {
-					return nil, errors.New("offline")
-				}
-				pr := map[string]any{"url": "https://github.com/example/app/pull/12", "head_oid": "abc123", "state": "OPEN", "mergeable": "MERGEABLE", "checks_complete": true, "checks": []map[string]string{{"state": "pass"}}}
-				switch test {
-				case "pending":
-					pr["checks"] = []map[string]string{{"state": "pending"}}
-				case "empty":
-					pr["checks"] = []any{}
-				case "incomplete":
-					pr["checks_complete"] = false
-				case "conflict":
-					pr["mergeable"] = "CONFLICTING"
-				case "draft":
-					pr["draft"] = true
-				case "closed":
-					pr["state"] = "MERGED"
-				}
-				return map[string]any{"pr": pr}, nil
-			})
-			conditions := []string{"ci_green", "no_conflicts"}
-			if test == "unknown" {
-				conditions = append(conditions, "trust me")
-			}
-			target := "https://github.com/example/app/pull/12"
-			if test == "wrong_pr" {
-				target = "https://github.com/example/another/pull/12"
-			}
-			got := s.standingConditions(t.Context(), "box", "/code/app", "merge", target, conditions)
-			if got != (test == "pass") {
-				t.Fatalf("verified=%v", got)
 			}
 		})
 	}
@@ -243,7 +201,7 @@ func TestStandingAuthorizationConcurrentTaskDecision(t *testing.T) {
 	ix := askQuestion("concurrent-stop", "worker-1")
 	ix.Questions[0] = proto.Question{Question: "Merge?"}
 	p := pendCard(e.s, cardbooktest.Card{Ix: ix})
-	e.s.record(ix)
+	e.s.Record(ix)
 	if e.s.approveStandingInteraction(ix) {
 		t.Fatal("condition read raced past the user's task decision")
 	}
@@ -275,7 +233,7 @@ func TestStandingAuthorizationAuditTransactionRollsBack(t *testing.T) {
 	ix := askQuestion("rollback-answer", "worker-1")
 	ix.Questions[0] = proto.Question{Question: "Merge?"}
 	p := pendCard(e.s, cardbooktest.Card{Ix: ix})
-	e.s.record(ix)
+	e.s.Record(ix)
 	if e.s.approveStandingInteraction(ix) || !e.s.fleet.cards.IsCurrent(p) || cardbooktest.Claimed(&e.s.fleet.cards, ix.ID) {
 		t.Fatal("failed audit was approved")
 	}

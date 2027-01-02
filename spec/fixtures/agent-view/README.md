@@ -15,6 +15,7 @@ deriving their own. These cases pin the view, so every client and the hub agree 
 | A session whose host does not say (`state: unknown`, or a state this hub does not know) is `idle`, `host_unknown` (D-B). | `unknown_is_idle` |
 | Awaiting your reply (`awaits_reply`) is `done`, `asks`, with the question, never counted (D-A). | `awaiting_reply_is_done_and_not_counted` |
 | Working, background work and work that only waits; a muted one sorts last among the working. | `working_and_background` |
+| A completed turn with only a scheduled Monitor uses the existing background wait reason. | `scheduled_monitor_wait` |
 | Unseen, just finished, seen and not running. | `finished_seen_and_offline` |
 | A model error, a usage limit (with when it resets; after the others when it resumes by itself), a refused start; Persona's own Stop is no error. | `errors` |
 

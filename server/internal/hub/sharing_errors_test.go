@@ -148,12 +148,12 @@ func TestHubSharingErrorClassificationAndLocalization(t *testing.T) {
 		},
 	}
 	h.cfg.Machines = []MachineConfig{m.cfg} // only direct machine is in hub.json/knownEntries
-	h.machines = []*Machine{m, meshM}
-	h.byID[mid] = m
-	h.byID[meshMid] = meshM
+	h.reg().ReplaceRosterOrder([]*Machine{m, meshM})
+	h.reg().PutMachine(mid, m)
+	h.reg().PutMachine(meshMid, meshM)
 
 	// Verify the root cause: devicesConfigFor issues ShareAuthorities only for direct known entries, not derived mesh-carried machines.
-	cfgFor := h.devicesConfigFor(devicesOwner)
+	cfgFor := h.reg().ConfigForManager(devicesOwner)
 	if _, ok := cfgFor.ShareAuthorities[mid]; !ok {
 		t.Fatalf("direct machine %q missing from devicesConfigFor ShareAuthorities", mid)
 	}

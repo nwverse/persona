@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -139,7 +140,7 @@ func TestNodeDoctorRoutesAreFullCredentialsOnly(t *testing.T) {
 	for _, tc := range [][2]string{{http.MethodGet, "doctor"}, {http.MethodPost, "doctor/fix"}} {
 		url := "/api/v1/machines/m1/" + tc[1]
 		for _, p := range []principal{{ID: "dev_watch", Role: roleAnswer}, {ID: "dev_link", Role: roleLink}} {
-			if allowed(p, tc[0], url) {
+			if httpauth.Allowed(p.Role, tc[0], url) {
 				t.Errorf("%s may %s %s", p.Role, tc[0], url)
 			}
 		}

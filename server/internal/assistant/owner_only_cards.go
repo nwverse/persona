@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
@@ -27,12 +29,12 @@ func ownerOnlyApproval() ownerOnlyCard  { return newOwnerOnlyCard(ownercard.Only
 func (c ownerOnlyCard) ownerOnly() bool { return c.reason != "" }
 
 func ownerOnlyCardOf(ix proto.Interaction) ownerOnlyCard {
-	return newOwnerOnlyCard(ownercard.ClassifyOnly(ix, ownerSettingsCardID(ix.ID), extmgr.UIConfirmTool))
+	return newOwnerOnlyCard(ownercard.ClassifyOnly(ix, approvaldurable.OwnerCardID(ix.ID), extmgr.UIConfirmTool))
 }
 
 // extensionAnswerRefused says whether an extension's answer may not settle card ix, and why.
 func extensionAnswerRefused(ix proto.Interaction, r proto.Resolution) ownerOnlyCard {
-	return newOwnerOnlyCard(ownercard.ExtensionAnswerRefused(ix, r, ownerSettingsCardID(ix.ID), extmgr.UIConfirmTool))
+	return newOwnerOnlyCard(ownercard.ExtensionAnswerRefused(ix, r, approvaldurable.OwnerCardID(ix.ID), extmgr.UIConfirmTool))
 }
 
 // ownerOnlyReanswer is reanswerFor's refusal of an extension's changed answer to owner-only card ix.
@@ -63,7 +65,9 @@ type ownerOnlyAuditDetail struct {
 
 func (s *Service) auditOwnerOnly(ctx context.Context, extension string, ix proto.Interaction, card ownerOnlyCard, route string) {
 	extension = strings.TrimSpace(extension)
-	w, ok := s.store().(extensionAuditWriter)
+	w, ok := s.store().(interface {
+		AddExtensionAudit(context.Context, string, string, string, json.RawMessage) error
+	})
 	if extension == "" { // a scoped device credential: no extension's audit to keep it in
 		s.logf("scoped credential: answer to owner-only card %s refused (%s)", ix.ID, card.reason)
 		return

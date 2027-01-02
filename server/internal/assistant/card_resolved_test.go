@@ -5,6 +5,7 @@ package assistant
 import (
 	"testing"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -13,7 +14,7 @@ func TestAFailedStartsPushLeavesOnceTheTaskStartsAgain(t *testing.T) {
 	id := e.create("Rebuild the index").ID
 	mustDo(t, e.s.failTodo(t.Context(), id, "did not start"))
 	before := len(e.f.pushed())
-	e.s.notifyTaskFailed(t.Context(), Todo{ID: id, Title: "Rebuild the index", Origin: "conv9"}, "box", "did not start")
+	e.s.notifyTaskFailed(t.Context(), todobook.Todo{ID: id, Title: "Rebuild the index", Origin: "conv9"}, "box", "did not start")
 	if pushes := e.f.pushed(); len(pushes) != before+1 || pushes[before].CardID != taskFailedCardID(id) {
 		t.Fatalf("the failed start's push does not stand for its card: %+v", pushes[before:])
 	}

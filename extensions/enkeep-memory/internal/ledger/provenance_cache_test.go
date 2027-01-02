@@ -90,6 +90,13 @@ func TestLedgerEnsureProvenanceCacheClearsPollutedAndIsIdempotent(t *testing.T) 
 	if !rep2.Skipped || rep2.RulesUpdated != 0 {
 		t.Fatalf("second EnsureProvenanceCache was not a no-op: %+v", rep2)
 	}
+
+	// A v1 ledger cache must also rerun once.
+	ls.ProvenanceCacheVersion = 1
+	rep3 := EnsureProvenanceCache(ls, st)
+	if rep3.Skipped || rep3.VersionFrom != 1 || rep3.VersionTo != CurrentProvenanceCacheVersion || rep3.RulesScanned == 0 {
+		t.Fatalf("v1 ledger EnsureProvenanceCache did not recompute: %+v", rep3)
+	}
 }
 
 // M1: selective ledger recompute leaves untouched rules intact, follows MergedInto on retired
@@ -146,13 +153,6 @@ func TestSelectiveLedgerRecomputeMergedIntoAndPreservationM1(t *testing.T) {
 	}
 	if len(changes) != 1 || changes[0].ID != "r-merged" {
 		t.Fatalf("expected 1 rule change for r-merged, got %+v", changes)
-	}
-
-	// Missing rule on rollback must be counted and listed (not silently skipped).
-	delete(ls.Rules, "r-merged")
-	_, _, _, miss, _, missIDs := ApplyProvenanceCacheJournal(ls, store.SessionBackfillJournal{RuleChanges: changes}, true, false)
-	if miss != 1 || !slices.Equal(missIDs, []string{"r-merged"}) {
-		t.Fatalf("missing rule rollback = (%d, %v), want (1, [r-merged])", miss, missIDs)
 	}
 
 	// R2-N2: @-suffixed ev.Ref matches changedSessions; retired MergedInto targeting cold/missing

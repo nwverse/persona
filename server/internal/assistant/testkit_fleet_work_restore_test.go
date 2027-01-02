@@ -16,9 +16,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/codexq/codexqtest"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
-	"github.com/nwverse/persona/server/internal/assistant/donealert"
+	"github.com/nwverse/persona/server/internal/assistant/donealert/donealerttest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -96,11 +97,11 @@ func (m *workMemStore) WorkEvents(context.Context, time.Time) ([]db.WorkEvent, e
 	return append([]db.WorkEvent(nil), m.events...), nil
 }
 
-// transientService is a manager whose user never turned the triage on: only transient_retry's default is in force.
+// transientService is a manager with only transient retries enabled.
 func transientService(t *testing.T) (*Service, *fakeHub) {
 	t.Helper()
 	s, f := workService(t)
-	s.work.switches = &TriageSwitches{}
+	s.work.switches = &TriageSwitches{TransientRetry: new(true)}
 	// Any model call would settle the turn as the model read it: none may happen with the triage off.
 	f.triage = `{"phase":"blocked","on":"user","line":"选哪个"}`
 	return s, f
@@ -109,10 +110,10 @@ func transientService(t *testing.T) (*Service, *fakeHub) {
 func modelRetryService(t *testing.T) (*Service, *fakeHub) {
 	t.Helper()
 	f := newFakeHub()
+	f.hello.Agents.Triage.TransientRetry = new(true)
 	f.sessions["box"] = nil
 	st := &memStore{}
-	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)})
-	return s, f
+	return New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}), f
 }
 
 // failAgain: s1 went on (the manager's "Continue", or the user) and its next turn, the i-th, ended on errText.
@@ -644,7 +645,7 @@ func newSupervisedEnv(t *testing.T, background bool) *supervisedEnv {
 
 // task is a to-do opened from conversation origin with the Agent supAgent on it, its ledger naming supervisor ("": none), as
 // the start of a planned task writes it (tasks_start.go: superviseTodo, then the Agent linked).
-func (e *supervisedEnv) task(origin, supervisor string) Todo {
+func (e *supervisedEnv) task(origin, supervisor string) todobook.Todo {
 	e.t.Helper()
 	ctx := context.Background()
 	todo, err := e.s.createTodo(ctx, "修登录崩溃", "iPad 横屏时登录页崩溃", origin, "")
@@ -686,7 +687,7 @@ func (e *supervisedEnv) finishNow() {
 	gen := 0
 	waitFor(e.t, "the turn's end tracked", func() bool {
 		var ok bool
-		gen, ok = donealert.TurnGen(&e.s.fleet.done, "mac/"+supAgent)
+		gen, ok = donealerttest.HandoverGen(e.t, &e.s.fleet.done, "mac/"+supAgent)
 		return ok
 	})
 	e.s.notifyFinishedNow("mac", supAgent, gen, e.s.notifyTimings(), supervisionEnd{})
@@ -872,10 +873,8 @@ func (a historyAnswer) ids() string {
 }
 
 // changeTodo changes todo id in memory, as cancelling, closing or linking it does, and tells the apps.
-func changeTodo(s *Service, id string, change func(*Todo)) {
-	s.todos.mu.Lock()
-	change(s.todos.todos[id])
-	s.todos.mu.Unlock()
+func changeTodo(s *Service, id string, change func(*todobook.Todo)) {
+	bookEditFull(s, id, change)
 	s.todosChanged(context.Background())
 }
 
@@ -1033,8 +1032,8 @@ func (s *logicalRouteMemStore) LogicalConversations(ctx context.Context) ([]db.L
 	return s.logical.LogicalConversations(ctx)
 }
 
-func (s *logicalRouteMemStore) AdoptConversationAliases(ctx context.Context, m, id, seg, eng, hist string, aliases []string) error {
-	return s.logical.AdoptConversationAliases(ctx, m, id, seg, eng, hist, aliases)
+func (s *logicalRouteMemStore) AdoptConversationAliases(ctx context.Context, m, id, seg, eng, launcher, hist string, aliases []string) error {
+	return s.logical.AdoptConversationAliases(ctx, m, id, seg, eng, launcher, hist, aliases)
 }
 
 func (s *logicalRouteMemStore) AcquireConversationLease(ctx context.Context, req db.ConversationLeaseRequest) (*db.ConversationLease, *db.LogicalConversation, error) {
@@ -1272,7 +1271,7 @@ func (st *logicalSpaceMemStore) LogicalConversation(_ context.Context, machine, 
 	return nil, nil
 }
 
-func (st *logicalSpaceMemStore) AdoptConversationAliases(context.Context, string, string, string, string, string, []string) error {
+func (st *logicalSpaceMemStore) AdoptConversationAliases(context.Context, string, string, string, string, string, string, []string) error {
 	return nil
 }
 

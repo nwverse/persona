@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/serve"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 func TestWebBundlePrivilegedBackendProcess(t *testing.T) {
@@ -106,12 +107,12 @@ func testWebBundlePrivilegedActionRoutes(t *testing.T, personal bool) {
 	h.cfg.Token = "fixture-master-token"
 	if personal {
 		h.public.mu.Lock()
-		h.public.id = randomToken()
+		h.public.id = httpauth.RandomToken()
 		h.public.mu.Unlock()
 	} else if err := h.initHubID(ctx); err != nil {
 		t.Fatal(err)
 	}
-	ownerToken := randomToken()
+	ownerToken := httpauth.RandomToken()
 	device := "dev_" + hashToken(ownerToken)[:12]
 	if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: device, Role: roleFull, Name: "Fixture device", Kind: "ios"}, hashToken(ownerToken)); err != nil {
 		t.Fatal(err)

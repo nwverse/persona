@@ -33,20 +33,21 @@ func (d *subagentDevices) Follow(_ context.Context, _, session string, on bool) 
 	return nil
 }
 
-type subagentHost struct {
-	fakeHost
+type subagentStore struct {
+	ports.LogicalConversationStore
 	c *db.LogicalConversation
 }
 
-func (h subagentHost) LogicalConversation(_ context.Context, _ ports.LogicalConversationStore, _, session string) (*db.LogicalConversation, error) {
-	if session == h.c.SessionID || slices.ContainsFunc(h.c.Segments, func(s logwire.Segment) bool { return s.SessionID == session }) {
-		return h.c, nil
+func (s subagentStore) LogicalConversation(_ context.Context, _, session string) (*db.LogicalConversation, error) {
+	if session == s.c.SessionID || slices.ContainsFunc(s.c.Segments, func(seg logwire.Segment) bool { return seg.SessionID == session }) {
+		return s.c, nil
 	}
 	return nil, nil
 }
 
-type subagentWritePort struct {
-	WritePort
+type subagentServices struct {
+	DeviceServices
+	HistoryFeedServices
 	devs    ports.Devices
 	missing map[string]bool // subagents a node does not have
 	calls   *[]string
@@ -54,10 +55,10 @@ type subagentWritePort struct {
 	replay  map[string]any
 }
 
-func (w *subagentWritePort) DeviceLayer() ports.Devices                    { return w.devs }
-func (w *subagentWritePort) PhysicalSameMachine(a, b string) bool          { return a == b }
-func (w *subagentWritePort) HistorySignal(string, string, json.RawMessage) {}
-func (w *subagentWritePort) LogicalCall(_ context.Context, _, method string, raw json.RawMessage) (json.RawMessage, bool, error) {
+func (w *subagentServices) DeviceLayer() ports.Devices                    { return w.devs }
+func (w *subagentServices) PhysicalSameMachine(a, b string) bool          { return a == b }
+func (w *subagentServices) HistorySignal(string, string, json.RawMessage) {}
+func (w *subagentServices) LogicalCall(_ context.Context, _, method string, raw json.RawMessage) (json.RawMessage, bool, error) {
 	var p struct {
 		SessionID string `json:"session_id"`
 	}
@@ -65,7 +66,7 @@ func (w *subagentWritePort) LogicalCall(_ context.Context, _, method string, raw
 	*w.calls = append(*w.calls, "port "+method+" "+p.SessionID)
 	return nil, true, nil
 }
-func (w *subagentWritePort) NodeEvent(_, _ string, raw json.RawMessage) bool {
+func (w *subagentServices) NodeEvent(_, _ string, raw json.RawMessage) bool {
 	var p struct {
 		SessionID string `json:"session_id"`
 		History   string `json:"history"`
@@ -75,7 +76,7 @@ func (w *subagentWritePort) NodeEvent(_, _ string, raw json.RawMessage) bool {
 	return false
 }
 
-func (w *subagentWritePort) PhysicalCall(_ context.Context, _ PhysicalBasis, _ int64, _ *HeldLease, _, method string, params any) (json.RawMessage, error) {
+func (w *subagentServices) PhysicalCall(_ context.Context, _ PhysicalBasis, _ int64, _ *HeldLease, _, method string, params any) (json.RawMessage, error) {
 	p := params.(map[string]any)
 	id := p["session_id"].(string)
 	*w.calls = append(*w.calls, method+" "+id)
@@ -90,7 +91,7 @@ func (w *subagentWritePort) PhysicalCall(_ context.Context, _ PhysicalBasis, _ i
 
 // subagentFixture is a conversation switched from Claude (first) to another agent (second) and back (third), each
 // Claude segment with its own subagents, and one abandoned segment.
-func subagentFixture(t *testing.T) (*Component, *logicalDevices, *subagentWritePort, *db.LogicalConversation) {
+func subagentFixture(t *testing.T) (*Component, *logicalDevices, *subagentServices, *db.LogicalConversation) {
 	t.Helper()
 	seg := func(id string, ordinal int, session, state string) logwire.Segment {
 		return logwire.Segment{ID: id, Ordinal: ordinal, MachineID: "m", SessionID: session, State: state}
@@ -112,12 +113,13 @@ func subagentFixture(t *testing.T) (*Component, *logicalDevices, *subagentWriteP
 		"lost":   row("lost", proto.Subagent{ID: "secret"}),
 	}}
 	base := platformtest.NewBase(t)
+	st := subagentStore{c: conv}
 	base.SetStore(&struct {
 		*platformtest.MemStore
 		ports.LogicalConversationStore
-	}{base.MemStore(), nil})
-	w := &subagentWritePort{calls: calls, missing: map[string]bool{"third@old": true, "second@old": true, "third@gone": true, "second@gone": true, "first@gone": true}}
-	c := New(subagentHost{fakeHost{base}, conv}, w)
+	}{base.MemStore(), st})
+	w := &subagentServices{calls: calls, missing: map[string]bool{"third@old": true, "second@old": true, "third@gone": true, "second@gone": true, "first@gone": true}}
+	c := New(fakeHost{base}, WithDeviceServices(w), WithHistoryFeedServices(w))
 	ld := NewLogicalDevices(devs, c)
 	w.devs = ld
 	return c, ld, w, conv
@@ -151,10 +153,11 @@ func TestSubagentsAreListedUnderTheirConversation(t *testing.T) {
 
 func TestSubagentCallReachesTheSegmentThatHasIt(t *testing.T) {
 	c, _, w, conv := subagentFixture(t)
+	st := subagentStore{c: conv}
 	call := func(method, id string) (string, bool, error) {
 		*w.calls = nil
 		raw, _ := json.Marshal(map[string]any{"session_id": id})
-		out, handled, err := c.SubagentCall(t.Context(), nil, "m", method, id, raw)
+		out, handled, err := c.SubagentCall(t.Context(), st, "m", method, id, raw)
 		var p struct {
 			SessionID string `json:"session_id"`
 			History   string `json:"history"`
@@ -243,10 +246,11 @@ func TestSubagentEventsCarryThePublicID(t *testing.T) {
 
 func TestSubagentWatchAndFollowMoveWithASwitch(t *testing.T) {
 	c, ld, w, conv := subagentFixture(t)
+	st := subagentStore{c: conv}
 	ctx := t.Context()
 	watch := func(agent string) {
 		id := "first@" + agent
-		if _, _, err := c.SubagentCall(ctx, nil, "m", "session.watch", id, json.RawMessage(`{"session_id":"`+id+`","since_seq":7}`)); err != nil {
+		if _, _, err := c.SubagentCall(ctx, st, "m", "session.watch", id, json.RawMessage(`{"session_id":"`+id+`","since_seq":7}`)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -287,7 +291,7 @@ func TestSubagentWatchAndFollowMoveWithASwitch(t *testing.T) {
 	if want := []string{"session.watch fifth@new", "session.watch third@new", "session.unwatch fifth@new"}; !slices.Contains(*w.calls, want[2]) {
 		t.Fatalf("rewatch did %q, want %q released", *w.calls, want[2])
 	}
-	if _, _, err := c.SubagentCall(ctx, nil, "m", "session.unwatch", "first@new", json.RawMessage(`{"session_id":"first@new"}`)); err != nil {
+	if _, _, err := c.SubagentCall(ctx, st, "m", "session.unwatch", "first@new", json.RawMessage(`{"session_id":"first@new"}`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := ld.Follow(ctx, "m", "first@new", false); err != nil {

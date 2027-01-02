@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -24,7 +25,7 @@ func scheduledCatalogFixture(t *testing.T, assistantEfforts []string) (*Service,
 	f := newFakeHub().withMachine()
 	f.ownModels = true // No HTTP model server: every exercised boundary is the fake node RPC.
 	f.launcherList = []proto.Launcher{{Name: "shared", Source: "zshrc", Agent: "claude"}}
-	s := newTestService(t, f)
+	s := newServiceOn(t, f, &healthTellMemStore{}) // its send receipts
 	newClaimedHealthExt(s)
 	// Workout admission appends to the schedule; unrelated default routines must not dispatch in this fixture.
 	setTasks(s)
@@ -59,11 +60,7 @@ func TestScheduledAssistantUsesExecutionCatalog(t *testing.T) {
 				task := schedule.Task{ID: "report", Title: "Report", Prompt: "Give the report", Repeat: schedule.RepeatOnce, At: time.Now(), Enabled: true}
 				if entry == "workout" {
 					v := sampleWorkout()
-					raw, _ := json.Marshal(v)
-					r := request(s, http.MethodPost, "/api/v1/assistant/health/workouts", string(raw))
-					if r.Code != http.StatusOK {
-						t.Fatalf("workout admission: %d %s", r.Code, r.Body)
-					}
+					platformtest.UploadWorkout(t, s, v)
 					var ok bool
 					task, ok = taskByID(s, "workout-"+v.ID)
 					if !ok {
@@ -156,21 +153,19 @@ func TestScheduledConfigurationFailureIsNotRetried(t *testing.T) {
 				initBriefFallbackState(s)
 				setSettings(t, s, func(v *Settings) { v.Main = "main" })
 				setModel(t, s, "assistant", ModelBinding{Provider: "launcher.shared", Effort: "xhigh"})
-				s.runRetry = time.Minute
+				s.schedule().SchedState().RunRetry = time.Minute
 				task := schedule.Task{ID: "report", Title: "Report", Prompt: "Report", Repeat: schedule.RepeatOnce, Enabled: true, At: time.Now(), Facts: kind == "facts", Report: kind == "report"}
 				if task.Facts || task.Report {
 					task.Repeat, task.EveryMinutes = schedule.RepeatInterval, 30
 				}
 				if kind == "workout" {
-					if err := s.workouts().AcceptForTest(t.Context(), sampleWorkout()); err != nil {
-						t.Fatal(err)
-					}
+					platformtest.UploadWorkout(t, s, sampleWorkout())
 				} else {
 					setTasks(s, task)
 				}
 				s.schedule().RunDue(t.Context(), time.Now().Add(time.Second))
 				synctest.Wait()
-				time.Sleep(2 * s.runRetry) // sleep-ok: advances synctest's virtual clock beyond the retry deadline
+				time.Sleep(2 * s.schedule().SchedState().RunRetry) // sleep-ok: advances synctest's virtual clock beyond the retry deadline
 				synctest.Wait()
 				runs := waitRuns(t, s, 1)
 				if len(runs) != 1 || runs[0].Status != schedule.RunFailed || runs[0].Retried || runs[0].SessionID != "" || f.sent() != 0 {
@@ -200,11 +195,11 @@ func TestScheduledTransientFailureStillRetries(t *testing.T) {
 		// Similar provider prose is not a typed pre-dispatch configuration refusal.
 		failure := i18n.Err("assistant-models.err_effort_unsupported").Error()
 		f.failAssistant = errors.New(failure)
-		s.runRetry = time.Minute
+		s.schedule().SchedState().RunRetry = time.Minute
 		setTasks(s, schedule.Task{ID: "report", Prompt: "Report", Repeat: schedule.RepeatOnce, Enabled: true, At: time.Now()})
 		s.schedule().RunDue(context.Background(), time.Now().Add(time.Second))
 		synctest.Wait()
-		time.Sleep(2 * s.runRetry) // sleep-ok: advances synctest's virtual clock through the permitted retry
+		time.Sleep(2 * s.schedule().SchedState().RunRetry) // sleep-ok: advances synctest's virtual clock through the permitted retry
 		synctest.Wait()
 		runs := waitRuns(t, s, 2)
 		if len(runs) != 2 || !runs[1].Retried || slices.ContainsFunc(runs, func(r schedule.ScheduleRun) bool { return r.Error != failure }) {

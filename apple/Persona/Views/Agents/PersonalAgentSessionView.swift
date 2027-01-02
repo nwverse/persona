@@ -39,10 +39,28 @@ struct PersonalAgentSessionView: View {
         var text: String
         var sentAt: Date
         var state: State
+        /// A try ended without a word of what became of it: sending it again says nothing of that one.
+        var unknown = false
         enum State: Hashable { case sending, sent, failed(String) }
     }
 
     var body: some View {
+        if model.botBlocks.shuts(row: session.id, group: forwardGroup) {
+            BotBlockedPage(name: session.title, words: unsent) // the page stays, with what was written on it (#50237)
+        } else {
+            conversation
+        }
+    }
+
+    private var unsent: [BotUnsentWords] {
+        let draft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (draft.isEmpty ? [] : [BotUnsentWords(id: "draft", text: draft, state: .draft)]) + pending.compactMap {
+            guard case .failed = $0.state else { return nil }
+            return BotUnsentWords(id: $0.id, text: $0.text, state: $0.unknown ? .unknown : .unsent)
+        }
+    }
+
+    private var conversation: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: Theme.Space.m) {
@@ -201,7 +219,9 @@ struct PersonalAgentSessionView: View {
             if r.outbox.status == "failed" { set(p.id, .failed(r.outbox.error ?? String(localized: "Send failed"))) } else { set(p.id, .sent) }
             await reload(markRead: false)
         } catch {
-            set(p.id, .failed(error.localizedDescription))
+            if !BotChatRequests.refused(error), let i = pending.firstIndex(where: { $0.id == p.id }) { pending[i].unknown = true }
+            let blocked = BotBlocked.refused(error) && pending.first { $0.id == p.id }?.unknown == true
+            set(p.id, .failed(blocked ? AppModel.mayHaveArrived : error.localizedDescription))
         }
     }
 

@@ -398,10 +398,10 @@ func FormatMessageScopeText(l i18n.Lang, channel, target, scenario, identity str
 // CheckBasicMessageAuthorization validates a non-delegation standing message grant.
 func CheckBasicMessageAuthorization(channel, target, scenario, identity, machineID, directory string, actions, conditions []string, reversible bool) error {
 	validID := identity == "bot" || identity == "user"
-	if channel != hostGroupBot.Connector || !validID ||
+	if channel != groupGrant.Connector || !validID ||
 		!slices.Contains([]string{"inbox_reply", "assistant_message"}, scenario) ||
 		(target != "" && !ValidMessageChat(target)) {
-		return fmt.Errorf("message scope needs channel %s, an exact oc_ chat (or empty for all chats), scenario inbox_reply or assistant_message, and identity bot or user", hostGroupBot.Connector)
+		return fmt.Errorf("message scope needs channel %s, an exact oc_ chat (or empty for all chats), scenario inbox_reply or assistant_message, and identity bot or user", groupGrant.Connector)
 	}
 	if machineID != "" || directory != "" || len(actions) != 1 || actions[0] != "send" ||
 		len(conditions) != 0 || !reversible {
@@ -614,7 +614,7 @@ func PrepareMessageSendValidated(
 		err = errors.New("a valid channel, target, text (1–16000 bytes), and stable idempotency_key are required")
 		return
 	}
-	standingBotGroup = channel == hostGroupBot.Connector && validGroupRequest(target, sourceAccount, replyTo, replyInThread)
+	standingBotGroup = channel == groupGrant.Connector && validGroupRequest(target, sourceAccount, replyTo, replyInThread)
 	plainBotGroup = standingBotGroup && replyTo == ""
 	return
 }
@@ -974,26 +974,27 @@ func BuildMessageSendInteraction(
 		preview = previews[0]
 	}
 	ix := proto.Interaction{
-		ID:             cardID,
-		MachineID:      machine,
-		SessionID:      session,
-		Kind:           proto.IxPermission,
-		ToolName:       "message_send",
-		SessionTitle:   "Persona",
-		OutwardWrite:   true,
-		Private:        needsPrivacyReview,
-		DecisionClass:  proto.DecisionOutward,
-		Summary:        summary,
-		EditableText:   editableText,
-		SenderOptions:  protoOpts,
-		DefaultSender:  defaultSender,
-		LintReport:     lintReport,
-		DraftSHA256:    draftSHA,
-		Suggestion:     suggestion,
-		MessagePreview: &preview,
-		RequiresReview: true,
-		CreatedAt:      createdAt,
-		ExpiresAt:      expiresAt,
+		ID:                  cardID,
+		MachineID:           machine,
+		SessionID:           session,
+		Kind:                proto.IxPermission,
+		ToolName:            "message_send",
+		SessionTitle:        "Persona",
+		OutwardWrite:        true,
+		OutboundReviewState: proto.OutboundReviewStateMessage,
+		Private:             needsPrivacyReview,
+		DecisionClass:       proto.DecisionOutward,
+		Summary:             summary,
+		EditableText:        editableText,
+		SenderOptions:       protoOpts,
+		DefaultSender:       defaultSender,
+		LintReport:          lintReport,
+		DraftSHA256:         draftSHA,
+		Suggestion:          suggestion,
+		MessagePreview:      &preview,
+		RequiresReview:      true,
+		CreatedAt:           createdAt,
+		ExpiresAt:           expiresAt,
 	}
 	// Outward preview absence/truncation also keeps the prepared outward card review floor set.
 	if preview.Truncated || strings.TrimSpace(preview.Body) == "" || strings.TrimSpace(editableText) == "" {
@@ -1029,10 +1030,10 @@ func ValidateCompositeBotMessageFields(channel, identity, target, text string) (
 	ch := strings.TrimSpace(channel)
 	id := strings.TrimSpace(identity)
 	tgt := strings.TrimSpace(target)
-	if ch != hostGroupBot.Connector {
-		return "", prepared, nil, fmt.Errorf("follow_up_message only supports channel %q", hostGroupBot.Connector)
+	if ch != groupGrant.Connector {
+		return "", prepared, nil, fmt.Errorf("follow_up_message only supports channel %q", groupGrant.Connector)
 	}
-	if id != string(hostGroupBot.Identity) {
+	if id != string(groupGrant.Identity) {
 		return "", prepared, nil, errors.New("follow_up_message only supports identity \"bot\" (never \"user\" or send-as-user)")
 	}
 	if !ValidMessageChat(tgt) {

@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -34,9 +36,9 @@ func TestBlockedAgentDirMatchesSymlinkedHome(t *testing.T) {
 		t.Fatal(err)
 	}
 	n := &Node{home: link, logger: log.New(io.Discard, "", 0)}
-	n.setBlockedAgentDirs([]string{"~/.bots/runs/*", " ~/.bots/runs/* ", "relative"})
-	if !slices.Equal(n.agentDirsBlocked, []string{"~/.bots/runs/*"}) {
-		t.Fatalf("patterns kept %v", n.agentDirsBlocked)
+	testSetBlockedAgent(n, []string{"~/.bots/runs/*", " ~/.bots/runs/* ", "relative"})
+	if !n.claudeDirsOwner().AgentPathBlocked(work) {
+		t.Fatal("configured blocked Agent pattern did not match")
 	}
 	for dir, want := range map[string]bool{
 		work: true, // the link followed
@@ -45,11 +47,11 @@ func TestBlockedAgentDirMatchesSymlinkedHome(t *testing.T) {
 		filepath.Join(real, "code", "app"):                       false,
 		"":                                                       false,
 	} {
-		if got := n.agentDirBlocked(dir); got != want {
+		if got := n.claudeDirsOwner().AgentPathBlocked(dir); got != want {
 			t.Errorf("%q blocked=%v", dir, got)
 		}
 	}
-	if !n.cwdBlocked(work) {
+	if !n.claudeDirsOwner().CwdBlocked(work) {
 		t.Fatal("the list's check leaves a blocked Agent folder in")
 	}
 }
@@ -58,15 +60,16 @@ func TestBlockedAgentDirMatchesSymlinkedHome(t *testing.T) {
 func TestBlockedAgentDirsKeptAcrossRestart(t *testing.T) {
 	dir := t.TempDir()
 	n := &Node{dir: dir, logger: log.New(io.Discard, "", 0)}
-	n.setBlockedAgentDirs([]string{"/work/bot"})
+	testSetBlockedAgent(n, []string{"/work/bot"})
 	again := &Node{dir: dir, logger: log.New(io.Discard, "", 0)}
+	newTestClaudeDirs(again)
 	again.loadBlockedAgentDirs()
-	if !again.agentDirBlocked("/work/bot/run-1") {
-		t.Fatalf("after a restart: %v", again.agentDirsBlocked)
+	if !again.claudeDirsOwner().AgentPathBlocked("/work/bot/run-1") {
+		t.Fatal("after a restart: blocked pattern missing")
 	}
-	n.setBlockedAgentDirs(nil)
+	testSetBlockedAgent(n, nil)
 	again.loadBlockedAgentDirs()
-	if again.agentDirBlocked("/work/bot/run-1") {
+	if again.claudeDirsOwner().AgentPathBlocked("/work/bot/run-1") {
 		t.Fatal("unblocking is kept too")
 	}
 }
@@ -75,7 +78,7 @@ func TestBlockedAgentDirsKeptAcrossRestart(t *testing.T) {
 // decision at once (dismiss: handed back to the computer), without asking the hub.
 func TestBlockedAgentDirRuntimeSession(t *testing.T) {
 	n, hub := runtimeNode(t)
-	n.setBlockedAgentDirs([]string{"/w/bot"})
+	testSetBlockedAgent(n, []string{"/w/bot"})
 	host := dialRuntime(t, n, dshHello())
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{
 		{"session_id": "bot-1", "title": "bot", "cwd": "/w/bot/run-1"},
@@ -120,13 +123,13 @@ func TestBlockedAgentDirRuntimeSession(t *testing.T) {
 // reaches the hub.
 func TestBlockedAgentDirClaudeHook(t *testing.T) {
 	n, hub := runtimeNode(t)
-	n.setBlockedAgentDirs([]string{"/w/bot"})
+	testSetBlockedAgent(n, []string{"/w/bot"})
 	hook := func(sid, cwd string) (any, error) {
-		raw, _ := json.Marshal(hookInput{HookEventName: "PermissionRequest", SessionID: wireids.SessionID(sid), Cwd: cwd, ToolName: "Bash",
+		raw, _ := json.Marshal(hookwire.Input{HookEventName: "PermissionRequest", SessionID: wireids.SessionID(sid), Cwd: cwd, ToolName: "Bash",
 			ToolInput: hookwire.Payload(`{"command":"rm -rf build"}`)})
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		return n.handleHook(ctx, sockRequest{Input: raw, Attempt: "a-" + sid})
+		return n.hookRequest(ctx, sockRequest{Input: raw, Attempt: "a-" + sid}, nil, nil)
 	}
 	start := time.Now()
 	if out, err := hook("11111111-0000-0000-0000-00000000b0b1", "/w/bot/run-1"); err != nil || out != nil || time.Since(start) > time.Second {
@@ -150,19 +153,19 @@ func TestBlockedAgentDirClaudeHook(t *testing.T) {
 // leaves the node's blocks as they are; a list, the empty one included, replaces them.
 func TestBlockedAgentDirsConfigureNullKeepsBlocks(t *testing.T) {
 	n, _ := testNode(t)
-	n.setBlockedAgentDirs([]string{"/w/bot"})
+	testSetBlockedAgent(n, []string{"/w/bot"})
 	for _, params := range []map[string]any{{"agent_dirs_blocked": nil}, {"machine_id": "m1"}} {
 		if _, err := request(t, n, "node.configure", params); err != nil {
 			t.Fatal(err)
 		}
-		if !n.agentDirBlocked("/w/bot/run-1") {
+		if !n.claudeDirsOwner().AgentPathBlocked("/w/bot/run-1") {
 			t.Fatalf("node.configure %v unblocked the node", params)
 		}
 	}
 	if _, err := request(t, n, "node.configure", map[string]any{"agent_dirs_blocked": []string{}}); err != nil {
 		t.Fatal(err)
 	}
-	if n.agentDirBlocked("/w/bot/run-1") {
+	if n.claudeDirsOwner().AgentPathBlocked("/w/bot/run-1") {
 		t.Fatal("an empty list did not clear the blocks")
 	}
 }
@@ -173,6 +176,7 @@ func TestBlockedAgentDirsConfigureNullKeepsBlocks(t *testing.T) {
 func TestBlockedAgentDirKeepsAssistantAndKeptSessionsAtRest(t *testing.T) {
 	t.Setenv("PERSONA_HOME", "")
 	n, _, home := herdrNode(t)
+	newTestClaudeDirs(n)
 	assistant := identity.AssistantDir(home)
 	work := filepath.Join(home, "work", "bots")
 	for _, d := range []string{assistant, work} {
@@ -194,11 +198,11 @@ func TestBlockedAgentDirKeepsAssistantAndKeptSessionsAtRest(t *testing.T) {
 	if _, err := request(t, n, "node.configure", map[string]any{"keep_sessions": []string{kept}, "agent_dirs_blocked": []string{assistant, work}}); err != nil {
 		t.Fatal(err)
 	}
-	offlineCache.Lock()
-	offlineCache.at = time.Time{}
-	offlineCache.Unlock()
+	sessionlist.CachedScan().Lock()
+	sessionlist.CachedScan().Restamp(time.Time{})
+	sessionlist.CachedScan().Unlock()
 	got := map[string]bool{}
-	for _, s := range n.sessionList(context.Background(), false) {
+	for _, s := range n.listing().List(context.Background(), false) {
 		got[s.SessionID] = true
 	}
 	if !got[mine] || !got[kept] || got[other] {
@@ -208,7 +212,7 @@ func TestBlockedAgentDirKeepsAssistantAndKeptSessionsAtRest(t *testing.T) {
 	// conversations are never history rows).
 	history := func() map[string]bool {
 		t.Helper()
-		ans, err := n.sessionsHistory(t.Context(), mustHistoryJSON(t, map[string]any{"since": time.Now().Add(-90 * 24 * time.Hour).UTC().Format(time.RFC3339Nano), "source": "claude"}))
+		ans, err := n.history().Page(t.Context(), mustHistoryJSON(t, map[string]any{"since": time.Now().Add(-90 * 24 * time.Hour).UTC().Format(time.RFC3339Nano), "source": "claude"}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -222,9 +226,8 @@ func TestBlockedAgentDirKeepsAssistantAndKeptSessionsAtRest(t *testing.T) {
 		t.Fatalf("history: kept %v, other %v", h[kept], h[other])
 	}
 	// A blocked Claude config folder still takes a kept session out of history, as it does of the list at rest.
-	n.cdirs = newClaudeDirs()
-	n.cdirs.scan = func() map[int]procEnv { return nil }
-	n.cdirs.blocked = []string{work}
+	testSetScan(n, func() map[int]claude.ProcEnv { return nil })
+	testSetBlocked(n, []string{work})
 	if h := history(); h[kept] {
 		t.Fatal("history: a kept session under a blocked Claude config folder is listed")
 	}

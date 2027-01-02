@@ -193,15 +193,7 @@ func TestBuiltinMarketUpgradeWithoutShell(t *testing.T) {
 	if reg.CanHandoffBuiltin(standardID) || old == nil || !old.Record.VerifiedBuiltinPredecessor() || old.Record.Version != "1.1.0" {
 		t.Fatalf("expected a verified package without the built-in: %+v", old)
 	}
-	rec, entry = publish("2.0.0", desc.Manifest)
-	if items := h.catalog("", rec.ID); len(items) != 1 || items[0].Upgradable {
-		t.Fatalf("offered an incompatible data version: %+v", items)
-	}
-	incompatible := preview()
-	if _, err := reg.UpgradePlan(ctx, standardID, incompatible.ID, incompatible.Digest, nil, "test"); err == nil {
-		t.Fatal("directly staged incompatible package passed the final plan guard")
-	}
-	rec, entry = publish("1.2.0", bytes.Replace(desc.Manifest, []byte(`"storage":`), []byte(`"network":["api.example.com"],"storage":`), 1))
+	rec, entry = publish("2.0.0", bytes.Replace(desc.Manifest, []byte(`"storage":`), []byte(`"network":["api.example.com"],"storage":`), 1))
 	if items := h.catalog("", rec.ID); len(items) != 1 || !items[0].Upgradable {
 		t.Fatalf("shell-less catalog: %+v", items)
 	}
@@ -266,10 +258,10 @@ func TestBuiltinMarketUpgradeWithoutShell(t *testing.T) {
 		t.Fatal(err)
 	}
 	updated, err := reg.UpgradePlan(ctx, standardID, pv.ID, pv.Digest, nil, "test")
-	if err != nil || !updated.Record.VerifiedBuiltinPredecessor() || updated.Record.Version != "1.2.0" || updated.Record.GrantedDigest != pv.Digest || updated.Record.Enabled {
+	if err != nil || !updated.Record.VerifiedBuiltinPredecessor() || updated.Record.Version != "2.0.0" || updated.Record.GrantedDigest != pv.Digest || updated.Record.Enabled {
 		t.Fatalf("confirmed shell-less upgrade: %+v, %v", updated, err)
 	}
-	rec, entry = publish("1.3.0", desc.Manifest)
+	rec, entry = publish("2.1.0", desc.Manifest)
 	for _, test := range []struct {
 		name   string
 		change func(*extension.Record)

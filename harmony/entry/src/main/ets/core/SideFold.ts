@@ -1,6 +1,7 @@
 // Pure logic for Side Sessions Fold (`SideFold`), Side Unread summary, and foldable split posture.
 // Ported from apple/Shared/SideFold.swift and web/src/lib/side-fold.ts; strict ArkTS compatible.
 import type { FoldPostureKind } from './FoldPosture';
+import { SideFoldRun, SidePlan } from './SideFoldProjection.ts';
 
 export const SESSIONS_SIDE_FOLD_FEATURE: string = 'sessions_side_fold';
 export const FOLDED_AS_SIDE: string = 'side';
@@ -195,6 +196,39 @@ function parentLookupKey(group: string, manager: string, machineId: string, sess
   return JSON.stringify([group, manager, machineId, sessionId]);
 }
 
+function localSidePlan(sessions: readonly SideFoldSession[], candidateIndices: number[]): SidePlan {
+  const plan = new SidePlan();
+  const indexByIdentity = new Map<string, number>();
+  for (let i = 0; i < sessions.length; i++) {
+    const s = sessions[i];
+    const id = parentLookupKey(s.group, s.manager, s.machineId, s.sessionId);
+    if (!indexByIdentity.has(id)) indexByIdentity.set(id, i);
+  }
+  for (const idx of candidateIndices) {
+    const s = sessions[idx];
+    const targetMachine = s.foldedUnderMachineId || s.machineId;
+    let pIdx = indexByIdentity.get(parentLookupKey(s.group, s.manager, targetMachine, s.foldedUnder));
+    if (pIdx === undefined && targetMachine === s.machineId) {
+      // Fall back across empty manager if single-manager host snapshot
+      for (let k = 0; k < sessions.length; k++) {
+        const candidate = sessions[k];
+        if (candidate.group === s.group && candidate.machineId === targetMachine && candidate.sessionId === s.foldedUnder) {
+          pIdx = k;
+          break;
+        }
+      }
+    }
+    if (pIdx === undefined || pIdx === idx) continue;
+    const parentRow = sessions[pIdx];
+    if (parentRow.assistant || isSideRow(parentRow)) continue;
+    plan.add(idx, pIdx);
+  }
+  for (let i = 0; i < sessions.length; i++) {
+    if (!plan.folded.has(i)) plan.roots.push(i);
+  }
+  return plan;
+}
+
 export function foldSideSessions(
   sessions: readonly SideFoldSession[],
   groupsWithFold: ReadonlySet<string>
@@ -236,39 +270,10 @@ export function foldSideSessions(
     };
   }
 
-  const indexByIdentity = new Map<string, number>();
-  for (let i = 0; i < sessions.length; i++) {
-    const s = sessions[i];
-    const id = parentLookupKey(s.group, s.manager, s.machineId, s.sessionId);
-    if (!indexByIdentity.has(id)) indexByIdentity.set(id, i);
-  }
-
-  const parentOfIndex: number[] = new Array<number>(sessions.length).fill(-1);
-  const membersByParentIndex = new Map<number, number[]>();
-
-  for (const idx of candidateIndices) {
-    const s = sessions[idx];
-    const targetMachine = s.foldedUnderMachineId || s.machineId;
-    let pIdx = indexByIdentity.get(parentLookupKey(s.group, s.manager, targetMachine, s.foldedUnder));
-    if (pIdx === undefined && targetMachine === s.machineId) {
-      // Fall back across empty manager if single-manager host snapshot
-      for (let k = 0; k < sessions.length; k++) {
-        const candidate = sessions[k];
-        if (candidate.group === s.group && candidate.machineId === targetMachine && candidate.sessionId === s.foldedUnder) {
-          pIdx = k;
-          break;
-        }
-      }
-    }
-    if (pIdx === undefined || pIdx === idx) continue;
-    const parentRow = sessions[pIdx];
-    if (parentRow.assistant || isSideRow(parentRow)) continue;
-    parentOfIndex[idx] = pIdx;
-    const list = membersByParentIndex.get(pIdx) || [];
-    list.push(idx);
-    membersByParentIndex.set(pIdx, list);
-  }
-
+  const run = SideFoldRun.start(sessions, groupsWithFold, candidateIndices);
+  const cached = run?.cached();
+  const plan = cached ?? localSidePlan(sessions, candidateIndices);
+  const membersByParentIndex = plan.members;
   membersByParentIndex.forEach((memberIndices: number[], pIdx: number) => {
     const parentRow = sessions[pIdx];
     const collectedSides: SideFoldSession[] = [];
@@ -279,7 +284,7 @@ export function foldSideSessions(
     for (const mIdx of memberIndices) {
       const member = sessions[mIdx];
       homeByRow.set(member.key, parentRow.key);
-      const chatSid = sideChatTargetSessionId(member.sessionId, member.foldedAs, member.foldedSide);
+      const chatSid = plan.chats.get(mIdx) ?? sideChatTargetSessionId(member.sessionId, member.foldedAs, member.foldedSide);
       chatByRow.set(member.key, parentLookupKey(member.group, member.manager, member.machineId, chatSid));
       if (member.countedState === 'needs_you') needsYou++;
       if (member.countedState === 'working') working++;
@@ -295,8 +300,7 @@ export function foldSideSessions(
   });
 
   const listed: SideFoldSession[] = [];
-  for (let i = 0; i < sessions.length; i++) {
-    if (parentOfIndex[i] >= 0) continue;
+  for (const i of plan.roots) {
     const raw = sessions[i];
     const members = membersByParentIndex.get(i);
     if (members && rollupsByParent.has(raw.key)) {
@@ -360,7 +364,7 @@ export function foldSideSessions(
     } else if (groupsWithFold.has(raw.group) && raw.children && raw.children.sides > 0 && !rollupsByParent.has(raw.key)) {
       const rollup = rollupFromChildren(raw.children);
       rollupsByParent.set(raw.key, rollup);
-      const nextState = foldedSideState(raw.state, raw.awaitsReply, rollup);
+      const nextState = plan.states.get(i) ?? foldedSideState(raw.state, raw.awaitsReply, rollup);
       const summary = buildSideUnreadSummary(raw.key, nextState, raw.state, undefined, raw.children);
       if (summary) unreadByParent.set(raw.key, summary);
       listed.push({
@@ -393,14 +397,9 @@ export function foldSideSessions(
     }
   }
 
-  return {
-    listed,
-    sidesByParent,
-    homeByRow,
-    chatByRow,
-    rollupsByParent,
-    unreadByParent
-  };
+  const result: SideFoldResult = { listed, sidesByParent, homeByRow, chatByRow, rollupsByParent, unreadByParent };
+  if (run && !cached) run.submit(result);
+  return result;
 }
 
 export function unreadClearedBySeen(

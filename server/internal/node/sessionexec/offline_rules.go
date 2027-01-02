@@ -84,6 +84,14 @@ func HealthSpaceProject(base string) bool {
 	return strings.HasSuffix(base, "-health") || strings.Contains(base, "-health-m-")
 }
 
+// OfflineAssistantSpace reports whether an encoded project base belonging to
+// this node's own assistant directories is a Health/Space project rather than
+// the ordinary assistant bucket.
+func OfflineAssistantSpace(home, base string) bool {
+	dir := AssistantProjectOf(home, base)
+	return !(dir == "" && !HealthSpaceProject(base) || dir != "" && !identity.InSpace(dir))
+}
+
 // OfflineBucket classifies a non-kept, non-desktop offline transcript candidate before sorting and capping:
 // -1 means drop, 0 means ordinary workspace bucket, 1 means Space bucket, and 2 means the caller must inspect
 // transcript metadata (via metaQuick) to determine whether the working directory lies inside a Space.

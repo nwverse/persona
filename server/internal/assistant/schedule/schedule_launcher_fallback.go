@@ -8,12 +8,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -42,8 +42,8 @@ const (
 
 // LauncherFallbackHost is what the fallback needs from the root. It is optional: a host without it never falls back.
 type LauncherFallbackHost interface {
-	// ScheduleLauncherFallback is the tier and the stored switch, for autonomy.ScheduleLauncherFallbackSetting.
-	ScheduleLauncherFallback(ctx context.Context) (policy string, stored *bool)
+	// ScheduleLauncherFallback is the switch in effect (Settings.LauncherFallback).
+	ScheduleLauncherFallback(ctx context.Context) bool
 	// FallbackLaunchers lists what tier ("" for the assistant's current default launcher followed by the default
 	// collaboration role) can start on machine for a scheduled conversation, in order, without launchers whose health
 	// or gateway catalog says they cannot start now.
@@ -80,7 +80,7 @@ func (b *fallbackBook) first(id string) bool {
 // launcherFallbackHost is the host when the switch is in effect.
 func (c *Component) launcherFallbackHost(ctx context.Context) (LauncherFallbackHost, bool) {
 	h, ok := c.host.(LauncherFallbackHost)
-	if !ok || !autonomy.ScheduleLauncherFallbackSetting(h.ScheduleLauncherFallback(ctx)) {
+	if !ok || !h.ScheduleLauncherFallback(ctx) {
 		return nil, false
 	}
 	return h, true
@@ -103,6 +103,7 @@ func isLauncherFallbackTurnFailure(sess proto.Session, sessionCode, textCode, te
 	for _, code := range [...]string{sessionCode, textCode, rawCode} {
 		switch code {
 		case proto.TurnErrorImagesTooLarge,
+			proto.TurnErrorAccountRestricted,
 			proto.TurnErrorMediaBudgetExceeded,
 			proto.TurnErrorContextTooLong,
 			proto.TurnErrorContextStalled,
@@ -116,7 +117,7 @@ func isLauncherFallbackTurnFailure(sess proto.Session, sessionCode, textCode, te
 		}
 	}
 	effectiveCode := cmp.Or(sessionCode, textCode, rawCode)
-	if safetyrefusal.BlocksAutoRetry(sess, effectiveCode) || safetyrefusal.Text(text) || scheduledrun.IsLauncherFallbackDeniedText(text) {
+	if modelretry.AccountRestricted(text) || safetyrefusal.BlocksAutoRetry(sess, effectiveCode) || safetyrefusal.Text(text) || scheduledrun.IsLauncherFallbackDeniedText(text) {
 		return false
 	}
 	switch effectiveCode {
@@ -182,7 +183,7 @@ func (c *Component) fallbackRerun(ctx context.Context, h LauncherFallbackHost, t
 	rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	cur, ok := c.RetryStillDue(rctx, t.ID, run)
 	cancel()
-	if !ok || c.host.IsStopping() {
+	if !ok || c.isStopping() {
 		return true // the owner acted on the task meanwhile: nothing more runs for this failure
 	}
 	next := list[i]
@@ -224,8 +225,8 @@ func (c *Component) escalateFailure(ctx context.Context, h LauncherFallbackHost,
 	}
 	body := i18n.T(lang, "assistant-schedule.fallback_escalated_text", i18n.Args{"title": title, "task": t.ID, "run": run.ID,
 		"why": why, "error": textfmt.Clip(strings.TrimSpace(text), fallbackErrorMax)})
-	if main, known := c.host.KnownMain(ctx); known && main != "" {
-		if _, kept := c.host.KeepNoticeLater(main, cardScheduleFailed, title, body); !kept {
+	if main, known := c.knownMain(ctx); known && main != "" {
+		if _, kept := c.keepNoticeLater(main, cardScheduleFailed, title, body); !kept {
 			c.host.Logf("task %s run %s: escalation not kept for the main conversation", t.ID, run.ID)
 		}
 	}
@@ -237,7 +238,10 @@ func (c *Component) escalateFailure(ctx context.Context, h LauncherFallbackHost,
 // configured order. When tier is empty, the assistant's current default launcher ("assistant" purpose) is preferred
 // first, followed by deduplicated candidates from the default collaboration role.
 func (c *Component) FallbackLaunchers(ctx context.Context, tier, machine string) []assistantwire.ModelBinding {
-	m := c.host.Models()
+	m := c.modelsComp()
+	if m == nil {
+		return nil
+	}
 	var candidates []models.TierCandidate
 	roleName := tier
 	if tier == "" {
@@ -249,7 +253,7 @@ func (c *Component) FallbackLaunchers(ctx context.Context, tier, machine string)
 					Effort:         b.Effort,
 					PermissionMode: b.PermissionMode,
 				}
-				if machine != "" && machine != c.host.SettingsMachineID(ctx) {
+				if machine != "" && machine != c.settingsMachineID(ctx) {
 					if managed, ok := m.ManagedNamed(ctx, launcher); !ok || !m.UsableOn(ctx, managed, machine) {
 						cand.Model = ""
 						cand.Effort = ""
@@ -280,7 +284,8 @@ func (c *Component) FallbackLaunchers(ctx context.Context, tier, machine string)
 	if len(candidates) == 0 {
 		return nil
 	}
-	list, err := c.TaskTierCandidates(models.WithLauncherPurpose(ctx, "assistant"), cmp.Or(roleName, "assistant"), machine, candidates, false)
+	// A replacement needs a verified scheduled-task route even if the original launcher's catalog was unavailable.
+	list, err := c.TaskTierCandidates(models.WithLauncherPurpose(ctx, "assistant"), cmp.Or(roleName, "assistant"), machine, candidates, true)
 	if err != nil {
 		return nil
 	}

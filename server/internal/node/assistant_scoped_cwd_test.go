@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -78,13 +80,13 @@ func TestScopedNodeListsAConversationRecordedInTheBuiltinDirectory(t *testing.T)
 	const id = "dddddddd-0000-0000-0000-0000000000a1"
 	// Started in its own directory, resumed later in the built-in one (the transcript's lines say so, as the record).
 	writeDrift(t, home, id, own, builtin)
-	n.state.put(id, sessionState{Launcher: "claude", Cwd: builtin})
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: "claude", Cwd: builtin})
 	listed := func() (proto.Session, bool) {
 		t.Helper()
-		offlineCache.Lock()
-		offlineCache.at = time.Time{}
-		offlineCache.Unlock()
-		for _, s := range n.sessionList(context.Background(), false) {
+		sessionlist.CachedScan().Lock()
+		sessionlist.CachedScan().Restamp(time.Time{})
+		sessionlist.CachedScan().Unlock()
+		for _, s := range n.listing().List(context.Background(), false) {
 			if s.SessionID == id {
 				return s, true
 			}
@@ -100,7 +102,7 @@ func TestScopedNodeListsAConversationRecordedInTheBuiltinDirectory(t *testing.T)
 	}
 
 	// A record of its own directory is kept as it is.
-	n.state.put(id, sessionState{Launcher: "claude", Cwd: own})
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: "claude", Cwd: own})
 	if s, ok := listed(); !ok || s.Cwd != own {
 		t.Errorf("recorded in its own directory: listed %v in %q", ok, s.Cwd)
 	}
@@ -118,9 +120,9 @@ func TestScopedAssistantResumesInItsOwnDirectory(t *testing.T) {
 	withFakeHub(t, n)
 	own, builtin, _ := scopedAssistantDirs(t, n, root)
 	id := newUUID()
-	n.state.put(id, sessionState{Launcher: "claude", Cwd: builtin})
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: "claude", Cwd: builtin})
 
-	if _, err := n.assistantSend(context.Background(), id, "", "claude", "hello", nil, "", ""); err != nil {
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{id: id, launcher: "claude", text: "hello"}); err != nil {
 		t.Fatal(err)
 	}
 	defer n.stopAssistant(id)
@@ -134,7 +136,7 @@ func TestScopedAssistantResumesInItsOwnDirectory(t *testing.T) {
 	if ran != want {
 		t.Fatalf("the conversation ran in %q, want %q", ran, want)
 	}
-	if st, _ := n.state.get(id); st.Cwd != own {
+	if st, _ := recordtest.Get(n.state, id); st.Cwd != own {
 		t.Fatalf("stored folder %q, want it corrected to %q", st.Cwd, own)
 	}
 }

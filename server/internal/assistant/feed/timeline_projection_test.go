@@ -24,7 +24,7 @@ type timelineTestPlan struct {
 }
 
 func timelineTaskCard(todoID, planID string, index int, state string) assistantwire.TaskCard {
-	return assistantwire.TaskCard{ID: "card:" + todoID + planID, TodoID: todoID, PlanID: planID, Index: &index, State: state, Audience: "autonomous"}
+	return assistantwire.TaskCard{ID: "card:" + todoID + planID, TodoID: todoID, PlanID: planID, Index: &index, State: state, Audience: assistantwire.TaskAudienceAutonomous}
 }
 
 func timelineProject(t *testing.T, item assistantwire.FeedItem, plans map[string]timelineTestPlan,
@@ -81,7 +81,7 @@ func TestTimelineDispatchAndPlanEvidenceFailsClosed(t *testing.T) {
 		wantLock  timelinewire.TimelineLockReason
 	}{
 		{
-			name: "settled task", item: taskItem, cards: []assistantwire.TaskCard{{TodoID: "todo-1", State: "done", Audience: "autonomous"}},
+			name: "settled task", item: taskItem, cards: []assistantwire.TaskCard{{TodoID: "todo-1", State: "done", Audience: assistantwire.TaskAudienceAutonomous}},
 			wantClass: timelinewire.TimelineEntryClassSettledDispatch, wantElig: timelinewire.TimelineEligibilityMovable,
 		},
 		{
@@ -151,6 +151,7 @@ func TestTimelineEvidenceKinds(t *testing.T) {
 	tests := []struct {
 		name      string
 		item      assistantwire.FeedItem
+		cards     []assistantwire.TaskCard
 		wantClass timelinewire.TimelineEntryClass
 		wantElig  timelinewire.TimelineEligibility
 		wantLock  timelinewire.TimelineLockReason
@@ -191,6 +192,12 @@ func TestTimelineEvidenceKinds(t *testing.T) {
 		},
 		{
 			name: "confirmed forward", item: card("forward", feedRouted, "todo", at,
+				map[string]any{"inbox_item": "inbox-1", "todo_forward_status": "forwarded"}),
+			cards:     []assistantwire.TaskCard{{TodoID: "todo", State: "working", Audience: assistantwire.TaskAudienceAutonomous}},
+			wantClass: timelinewire.TimelineEntryClassInboxAutoForward, wantElig: timelinewire.TimelineEligibilityMovable,
+		},
+		{
+			name: "confirmed forward without card stays movable", item: card("forward", feedRouted, "todo", at,
 				map[string]any{"inbox_item": "inbox-1", "todo_forward_status": "forwarded"}),
 			wantClass: timelinewire.TimelineEntryClassInboxAutoForward, wantElig: timelinewire.TimelineEligibilityMovable,
 		},
@@ -292,7 +299,7 @@ func TestTimelineEvidenceKinds(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := timelineProject(t, tc.item, noPlans, nil)
+			got := timelineProject(t, tc.item, noPlans, tc.cards)
 			if got.ClassID != tc.wantClass || got.Eligibility != tc.wantElig || got.LockReason != tc.wantLock {
 				t.Fatalf("got class/eligibility/reason %q/%q/%q, want %q/%q/%q",
 					got.ClassID, got.Eligibility, got.LockReason, tc.wantClass, tc.wantElig, tc.wantLock)
@@ -330,6 +337,193 @@ func TestTimelineRoutedOwnerWordsStayProtected(t *testing.T) {
 	got := timelineProject(t, item, map[string]timelineTestPlan{}, []assistantwire.TaskCard{{TodoID: "todo", State: "done"}})
 	if got.ClassID != timelinewire.TimelineEntryClassProtected || got.LockReason != timelinewire.TimelineLockReasonOwnerContent {
 		t.Fatalf("owner routed words = %+v", got)
+	}
+}
+
+func TestTimelineAssistantRoutedSupervisionClassification(t *testing.T) {
+	at := time.Date(2026, 12, 22, 9, 30, 0, 0, time.UTC)
+	noPlans := map[string]timelineTestPlan{}
+	activeOwnerCard := []assistantwire.TaskCard{{TodoID: "todo-1", State: "rework", Audience: assistantwire.TaskAudienceHuman, OwnerRequested: true}}
+
+	tests := []struct {
+		name      string
+		item      assistantwire.FeedItem
+		cards     []assistantwire.TaskCard
+		wantClass timelinewire.TimelineEntryClass
+		wantElig  timelinewire.TimelineEligibility
+		wantLock  timelinewire.TimelineLockReason
+	}{
+		{
+			name:      "PR event routed on active owner task projects to movable supervision",
+			item:      card("pr-ev", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "text": "[Persona PR Event — automated hub notification, not a user instruction]"}),
+			cards:     activeOwnerCard,
+			wantClass: timelinewire.TimelineEntryClassSupervision, wantElig: timelinewire.TimelineEligibilityMovable,
+		},
+		{
+			name:      "supervision rework routed on active owner task projects to movable supervision",
+			item:      card("rework", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "text": "(Supervision: acceptance failed, rework round 1/10)"}),
+			cards:     activeOwnerCard,
+			wantClass: timelinewire.TimelineEntryClassSupervision, wantElig: timelinewire.TimelineEligibilityMovable,
+		},
+		{
+			name:      "assistant routed answer relay stays protected",
+			item:      card("ans", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "relay": "answer", "text": "Owner chose option A"}),
+			cards:     activeOwnerCard,
+			wantClass: timelinewire.TimelineEntryClassProtected, wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonOwnerContent,
+		},
+		{
+			name:      "interrupted assistant routed stays locked failure",
+			item:      card("int", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "interrupted": true, "text": "Stopped and sent new instruction"}),
+			cards:     activeOwnerCard,
+			wantClass: timelinewire.TimelineEntryClassSupervision, wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonFailureOrAlert,
+		},
+		{
+			name:      "still_running assistant routed stays locked pending",
+			item:      card("run", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "still_running": true, "text": "Still running"}),
+			cards:     activeOwnerCard,
+			wantClass: timelinewire.TimelineEntryClassSupervision, wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonPending,
+		},
+		{
+			name:      "owner_quoted assistant routed stays locked owner_content",
+			item:      card("quoted", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "owner_quoted": true, "text": "Quoted owner"}),
+			cards:     activeOwnerCard,
+			wantClass: timelinewire.TimelineEntryClassSupervision, wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonOwnerContent,
+		},
+		{
+			name:      "owner_subscribed assistant routed stays locked owner_content",
+			item:      card("sub", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "owner_subscribed": true, "text": "Subscribed update"}),
+			cards:     activeOwnerCard,
+			wantClass: timelinewire.TimelineEntryClassSupervision, wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonOwnerContent,
+		},
+		{
+			name:      "owner_referenced assistant routed stays locked owner_content",
+			item:      card("ref", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "owner_referenced": true, "text": "Referenced update"}),
+			cards:     activeOwnerCard,
+			wantClass: timelinewire.TimelineEntryClassSupervision, wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonOwnerContent,
+		},
+		{
+			name:      "empty text assistant routed stays locked unknown",
+			item:      card("empty", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "text": "   "}),
+			cards:     activeOwnerCard,
+			wantClass: timelinewire.TimelineEntryClassSupervision, wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonUnknown,
+		},
+		{
+			name:      "new_agent successor dispatch keeps active task card lock while running",
+			item:      card("succ", feedRouted, "todo-1", at, map[string]any{"new_agent": "sess-2", "new_agent_machine": "mac-1", "text": "Continue on successor"}),
+			cards:     activeOwnerCard,
+			wantClass: timelinewire.TimelineEntryClassActiveTaskCard, wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonOwnerContent,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := timelineProject(t, tc.item, noPlans, tc.cards)
+			if got.ClassID != tc.wantClass || got.Eligibility != tc.wantElig || got.LockReason != tc.wantLock {
+				t.Fatalf("got %q/%q/%q, want %q/%q/%q",
+					got.ClassID, got.Eligibility, got.LockReason, tc.wantClass, tc.wantElig, tc.wantLock)
+			}
+		})
+	}
+}
+
+func TestTimelineInboxAutoForwardClassification(t *testing.T) {
+	at := time.Date(2026, 12, 22, 9, 30, 0, 0, time.UTC)
+	noPlans := map[string]timelineTestPlan{}
+	activeOwnerCard := []assistantwire.TaskCard{{TodoID: "todo-1", State: "working", Audience: assistantwire.TaskAudienceHuman, OwnerRequested: true}}
+
+	tests := []struct {
+		name     string
+		item     assistantwire.FeedItem
+		cards    []assistantwire.TaskCard
+		wantElig timelinewire.TimelineEligibility
+		wantLock timelinewire.TimelineLockReason
+	}{
+		{
+			name:     "forwarded on active owner-requested human task is movable",
+			item:     card("fwd-ok", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-1", "todo_forward_status": "forwarded", "text": "Inbox auto-forward (forwarded): PR #1 from Alice (in-1)"}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityMovable,
+		},
+		{
+			name:     "queued on active owner-requested human task is movable",
+			item:     card("fwd-q", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-2", "todo_forward_status": "queued", "text": "Inbox auto-forward (queued): PR #1 from Alice (in-2)"}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityMovable,
+		},
+		{
+			name:     "resumed on active owner-requested human task is movable",
+			item:     card("fwd-r", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-3", "todo_forward_status": "resumed", "text": "Inbox auto-forward (resumed): PR #1 from Alice (in-3)"}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityMovable,
+		},
+		{
+			name:     "legacy text-only queued forward is movable",
+			item:     card("fwd-legacy-text", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "text": "Inbox auto-forward (queued): PR #1 from Alice"}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityMovable,
+		},
+		{
+			name:     "failed stays locked failure_or_alert",
+			item:     card("fwd-fail", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-4", "todo_forward_status": "failed"}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonFailureOrAlert,
+		},
+		{
+			name:     "fallback stays locked unconfirmed",
+			item:     card("fwd-fb", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-5", "todo_forward_status": "fallback"}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonUnconfirmed,
+		},
+		{
+			name:     "uncertain stays locked unconfirmed",
+			item:     card("fwd-unc", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-6", "todo_forward_status": "uncertain"}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonUnconfirmed,
+		},
+		{
+			name:     "empty status with inbox_item stays locked unconfirmed",
+			item:     card("fwd-empty", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-7", "todo_forward_status": ""}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonUnconfirmed,
+		},
+		{
+			name:     "unknown status stays locked unknown",
+			item:     card("fwd-unk", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-8", "todo_forward_status": "future_state"}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonUnknown,
+		},
+		{
+			name:     "confirmed forward with owner_quoted body stays locked owner_content",
+			item:     card("fwd-owner", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-9", "todo_forward_status": "forwarded", "owner_quoted": true}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonOwnerContent,
+		},
+		{
+			name:     "confirmed forward with interrupted body stays locked failure_or_alert",
+			item:     card("fwd-int", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-10", "todo_forward_status": "forwarded", "interrupted": true}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonFailureOrAlert,
+		},
+		{
+			name:     "confirmed forward with still_running body stays locked pending",
+			item:     card("fwd-run", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-11", "todo_forward_status": "queued", "still_running": true}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonPending,
+		},
+		{
+			name:     "confirmed forward with relay answer stays locked owner_content",
+			item:     card("fwd-relay-ans", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-12", "todo_forward_status": "forwarded", "relay": "answer"}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonOwnerContent,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := timelineProject(t, tc.item, noPlans, tc.cards)
+			if got.ClassID != timelinewire.TimelineEntryClassInboxAutoForward || got.Eligibility != tc.wantElig || got.LockReason != tc.wantLock {
+				t.Fatalf("got %q/%q/%q, want %q/%q/%q",
+					got.ClassID, got.Eligibility, got.LockReason, timelinewire.TimelineEntryClassInboxAutoForward, tc.wantElig, tc.wantLock)
+			}
+		})
 	}
 }
 
@@ -377,7 +571,7 @@ func TestTimelineEntriesOmitExtensionHiddenItemsAndCards(t *testing.T) {
 		card("hidden-item", feedTask, "hidden", at, nil),
 	}
 	plans := map[string]*testPlan{}
-	filtered, shownPlans, cardShown := ExtensionFeed(New(h), context.Background(), items, plans, planTasks, h.said)
+	filtered, shownPlans, cardShown := ExtensionFeed(h.component(), context.Background(), items, plans, planTasks, h.said)
 	cards := []assistantwire.TaskCard{{TodoID: "shown", State: "done"}, {TodoID: "hidden", State: "done"}}
 	cards = slices.DeleteFunc(cards, func(c assistantwire.TaskCard) bool { return !cardShown(c) })
 	entries := TimelineEntries(filtered, shownPlans, cards)

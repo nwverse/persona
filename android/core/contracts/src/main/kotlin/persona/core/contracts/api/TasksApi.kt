@@ -28,7 +28,22 @@ class TodoReportTooLargeException : IOException("Todo report is too large")
 /** One bounded feed range, with its request owner captured before the first page. */
 fun interface FeedPageReader {
     suspend fun read(since: String?, cursor: String?): FeedResponse
+
+    /** Whose feed this reads; null: the transport does not tell. */
+    val owner: String? get() = null
+
+    /**
+     * The newest cards and the first page of all open ones; null: [owner] is not known to have such a read. With [cursor],
+     * the page's `pending_cursor`, the next page of the open ones: each is for the caller to weigh before it asks for more.
+     */
+    suspend fun tail(cursor: String? = null): FeedTail? = null
 }
+
+/**
+ * One page of [FeedPageReader.tail]. [oldest] is the time of the timeline's oldest card in it, null when the timeline has none
+ * before those, and on a later page.
+ */
+data class FeedTail(val page: FeedResponse, val oldest: String?)
 
 /** The default To-dos window and the Hub's projections for the complete list. */
 data class TodoListSnapshot(
@@ -75,6 +90,8 @@ interface TasksApi {
     suspend fun pushIntercepts(): PushInterceptsResponse = PushInterceptsResponse(emptyList())
     /** Exact metadata for a bound agent, independent of the Agents list filter and page. */
     suspend fun taskAgent(key: persona.core.contracts.SessionKey): persona.core.contracts.Session? = null
+    /** [taskAgent], and an Agent's archived row too where the hub gives one: put away is something else than not found. */
+    suspend fun knownAgent(key: persona.core.contracts.SessionKey): persona.core.contracts.Session? = taskAgent(key)
     /**
      * The sessions changed or gone after [since], a revision an earlier answer gave; with no [since], only the current
      * revision. Bound agents follow `sessions_list` hints with this one changes-only read, re-reading exactly only the

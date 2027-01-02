@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -72,7 +73,7 @@ func extTokensOf(t *testing.T, h *Hub) *fakeExt {
 
 // issue makes a token for extension id with scopes, as the manager makes one when it starts its program.
 func (f *fakeExt) issue(id, name string, scopes []string) string {
-	tok := extTokenPrefix + randomToken()
+	tok := extTokenPrefix + httpauth.RandomToken()
 	f.mu.Lock()
 	f.tokens[hashToken(tok)] = extwire.Authorized{Extension: id, Name: name, Scopes: slices.Clone(scopes)}
 	f.mu.Unlock()
@@ -85,6 +86,16 @@ func (f *fakeExt) on(method string, fn func(json.RawMessage) (any, error)) {
 	f.calls[method] = fn
 	f.mu.Unlock()
 }
+
+// Asked returns a clone of the authorize records the hub asked of the fake manager.
+func (f *fakeExt) Asked() []extwire.Authorize {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.asked)
+}
+
+// ResetAsked clears the authorize records.
+func (f *fakeExt) ResetAsked() { f.mu.Lock(); defer f.mu.Unlock(); f.asked = nil }
 
 func (f *fakeExt) Hello(json.RawMessage) {}
 func (f *fakeExt) BusUp()                {}

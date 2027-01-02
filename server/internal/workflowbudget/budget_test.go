@@ -15,9 +15,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/breakerreg"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
+	"github.com/nwverse/persona/server/internal/workflowbudget/budgetstore"
 )
 
 type memDigestStore struct {
@@ -119,14 +121,15 @@ func TestControllerEndToEndWithRealPostgres(t *testing.T) {
 		t.Skip("PERSONA_TEST_DATABASE_URL not set")
 	}
 	ctx := context.Background()
-	store, err := db.Open(ctx, url, db.AllSets)
+	database, err := db.Open(ctx, url, db.AllSets)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(store.Close)
-	if err := store.TruncateForTest(ctx); err != nil {
+	t.Cleanup(database.Close)
+	if err := database.TruncateForTest(ctx); err != nil {
 		t.Fatal(err)
 	}
+	store := budgetstore.NewFromDB(database)
 
 	t0 := time.Now().UTC()
 	// 1) Shadow mode: non-blocking across all 6 dimensions, StateDegraded in breakerreg, 0 digest entries.
@@ -447,8 +450,8 @@ func TestDigestBackwardClockAndConcurrentSameTimestampRecord(t *testing.T) {
 
 type fakeBreakerStore struct{}
 
-func (fakeBreakerStore) ReserveWorkflowBudget(_ context.Context, p db.WorkflowBudgetReserveParams) (db.WorkflowBudgetResult, error) {
-	return db.WorkflowBudgetResult{
+func (fakeBreakerStore) ReserveWorkflowBudget(_ context.Context, p budgetstore.WorkflowBudgetReserveParams) (budgetstore.WorkflowBudgetResult, error) {
+	return budgetstore.WorkflowBudgetResult{
 		Allowed: true, ShadowBreached: true, BreachedDimension: assistantwire.BudgetDimTokens,
 		Snapshot: assistantwire.WorkflowBudgetSnapshot{
 			WorkflowID: p.Scope.WorkflowID, State: assistantwire.BudgetStateActive,
@@ -456,11 +459,11 @@ func (fakeBreakerStore) ReserveWorkflowBudget(_ context.Context, p db.WorkflowBu
 		},
 	}, nil
 }
-func (fakeBreakerStore) RecordWorkflowUsage(context.Context, db.WorkflowUsageParams) (db.WorkflowBudgetResult, error) {
-	return db.WorkflowBudgetResult{Allowed: true}, nil
+func (fakeBreakerStore) RecordWorkflowUsage(context.Context, budgetstore.WorkflowUsageParams) (budgetstore.WorkflowBudgetResult, error) {
+	return budgetstore.WorkflowBudgetResult{Allowed: true}, nil
 }
-func (fakeBreakerStore) ReconcileWorkflowSessionUsage(context.Context, db.WorkflowUsageParams) (db.WorkflowBudgetResult, error) {
-	return db.WorkflowBudgetResult{Allowed: true}, nil
+func (fakeBreakerStore) ReconcileWorkflowSessionUsage(context.Context, budgetstore.WorkflowUsageParams) (budgetstore.WorkflowBudgetResult, error) {
+	return budgetstore.WorkflowBudgetResult{Allowed: true}, nil
 }
 func (fakeBreakerStore) ReleaseWorkflowReservation(context.Context, assistantwire.WorkflowID, int64) (assistantwire.WorkflowBudgetSnapshot, bool, error) {
 	return assistantwire.WorkflowBudgetSnapshot{}, false, nil
@@ -473,4 +476,74 @@ func (fakeBreakerStore) ListWorkflowBudgets(context.Context, assistantwire.Budge
 }
 func (fakeBreakerStore) ResumeWorkflowBudget(context.Context, assistantwire.WorkflowID, assistantwire.WorkflowBudgetResumeRequest) (assistantwire.WorkflowBudgetSnapshot, bool, error) {
 	return assistantwire.WorkflowBudgetSnapshot{}, false, nil
+}
+
+func TestUsageDeltaAndTranscriptSumSaturateOnInt64Overflow(t *testing.T) {
+	// 1. NewUsageDelta + TotalTokens must saturate at math.MaxInt64 instead of wrapping negative or zero.
+	d1 := workflowbudget.NewUsageDelta(math.MaxInt64-5, 10, 0, 0, 1.25, 0)
+	if got := d1.TotalTokens(); got != math.MaxInt64 {
+		t.Fatalf("NewUsageDelta(MaxInt64-5, 10).TotalTokens() = %d, want %d", got, int64(math.MaxInt64))
+	}
+	dZeroMod := workflowbudget.NewUsageDelta(math.MaxInt64, math.MaxInt64, 2, 0, 0, 0)
+	if got := dZeroMod.TotalTokens(); got != math.MaxInt64 {
+		t.Fatalf("NewUsageDelta(MaxInt64, MaxInt64, 2, 0).TotalTokens() = %d, want %d", got, int64(math.MaxInt64))
+	}
+
+	pricer := func(model string) *proto.ModelPrice {
+		if model == "test-model" {
+			return &proto.ModelPrice{Input: 1.0, Output: 2.0}
+		}
+		return nil
+	}
+
+	// 2. SumTranscriptUsage must not skip items whose 4 token fields sum to 0 mod 2^64,
+	// and must saturate both per-component sums and TotalTokens() at math.MaxInt64.
+	items := []proto.Item{
+		{
+			Usage: []proto.TokenUsage{
+				{ID: "u1", Model: "test-model", Input: math.MaxInt64 - 5, Output: 1},
+				{ID: "u2", Model: "test-model", Input: 20, Output: math.MaxInt64 - 1},
+			},
+			Fold: &proto.Fold{
+				Usage: []proto.TokenUsage{
+					{ID: "u3", Model: "test-model", Input: math.MaxInt64, Output: math.MaxInt64, CacheRead: 2},
+				},
+			},
+		},
+	}
+	summed := workflowbudget.SumTranscriptUsage(items, pricer)
+	if got := summed.TotalTokens(); got != math.MaxInt64 {
+		t.Fatalf("SumTranscriptUsage.TotalTokens() = %d, want %d", got, int64(math.MaxInt64))
+	}
+
+	// Verify an isolated 0-mod-2^64 item is not treated as empty.
+	zeroModItems := []proto.Item{
+		{
+			Usage: []proto.TokenUsage{
+				{ID: "zm", Model: "test-model", Input: math.MaxInt64, Output: math.MaxInt64, CacheRead: 2},
+			},
+		},
+	}
+	zeroModDelta := workflowbudget.SumTranscriptUsage(zeroModItems, pricer)
+	if got := zeroModDelta.TotalTokens(); got != math.MaxInt64 {
+		t.Fatalf("SumTranscriptUsage(0 mod 2^64).TotalTokens() = %d, want %d", got, int64(math.MaxInt64))
+	}
+
+	// 3. SessionUsageDeltaByModel must saturate across models and not skip 0-mod-2^64 model entries.
+	byModel := map[string]proto.UsageCounts{
+		"m1": {Input: math.MaxInt64 - 5, Output: 1},
+		"m2": {Input: 20, CacheRead: math.MaxInt64},
+		"m3": {Input: math.MaxInt64, Output: math.MaxInt64, CacheRead: 2},
+	}
+	sessDelta := workflowbudget.SessionUsageDeltaByModel(byModel, pricer)
+	if got := sessDelta.TotalTokens(); got != math.MaxInt64 {
+		t.Fatalf("SessionUsageDeltaByModel.TotalTokens() = %d, want %d", got, int64(math.MaxInt64))
+	}
+
+	sessZeroMod := workflowbudget.SessionUsageDeltaByModel(map[string]proto.UsageCounts{
+		"zm": {Input: math.MaxInt64, Output: math.MaxInt64, CacheRead: 2},
+	}, pricer)
+	if got := sessZeroMod.TotalTokens(); got != math.MaxInt64 {
+		t.Fatalf("SessionUsageDeltaByModel(0 mod 2^64).TotalTokens() = %d, want %d", got, int64(math.MaxInt64))
+	}
 }

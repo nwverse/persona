@@ -2,6 +2,7 @@ package node
 
 import (
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,18 +45,18 @@ func traexHistoryRevisionSQL(t *testing.T, db, sql string) {
 func traexHistoryRevisionSession(t *testing.T, n *Node, id, last string) proto.Session {
 	t.Helper()
 	// History is refreshed by a conversation read/watch, never the global list.
-	if err := n.refreshCodexAppHistory(id); err != nil {
+	if err := n.RefreshCodexAppHistory(id); err != nil {
 		t.Fatal(err)
 	}
 	// Model the next summary poll without sleeping through the list's existing metadata throttle.
-	p := n.codexAppHistoryFile(codexSource{home: n.traexHome(), thread: id})
+	p := n.codexAppHistoryFile(codexdaemon.NewSource(n.traexHome(), id, ""))
 	n.mu.Lock()
-	if m, ok := n.metas[p]; ok {
-		m.readAt = time.Time{}
-		n.metas[p] = m
+	if m, ok := n.transcriptMetaCache.Metas().Get(p); ok {
+		m = m.WithReadAt(time.Time{})
+		n.transcriptMetaCache.Metas().Put(p, m)
 	}
 	n.mu.Unlock()
-	for _, s := range n.traexSessions(map[string]bool{}) {
+	for _, s := range (traexCLI{plainCLI{n}}).TraexSessionsIn(map[string]bool{}, nil) {
 		if s.SessionID == id {
 			if s.Agent != traexAgent || s.Title != "Inspect the export" || s.Status != proto.StatusOffline || s.LastText != last {
 				t.Fatalf("conversation %s: agent %q, title %q, status %q, last %q; want last %q", id, s.Agent, s.Title, s.Status, s.LastText, last)
@@ -81,13 +82,13 @@ func TestTraexHistoryRevisionKeepsUnchangedThreads(t *testing.T) {
 				fmt.Sprintf(`UPDATE threads SET archived = 0 WHERE id = '%s';`, threadOld))
 			invalidateCodexPaginated(n.traexHome())
 			for _, id := range []string{threadMain, threadOld} {
-				if err := n.refreshCodexAppHistory(id); err != nil {
+				if err := n.RefreshCodexAppHistory(id); err != nil {
 					t.Fatal(err)
 				}
 			}
 			paths := map[string]string{}
 			for _, id := range []string{threadMain, threadOld} {
-				paths[id] = n.codexAppHistoryFile(codexSource{home: n.traexHome(), thread: id})
+				paths[id] = n.codexAppHistoryFile(codexdaemon.NewSource(n.traexHome(), id, ""))
 			}
 			beforeA, beforeB := statOf(t, paths[threadMain]), statOf(t, paths[threadOld])
 			markB, _ := codexhistory.ReadMark(paths[threadOld])
@@ -101,7 +102,7 @@ func TestTraexHistoryRevisionKeepsUnchangedThreads(t *testing.T) {
 				t.Fatal("fixture did not change the history database stamp")
 			}
 			// Refresh B before A, then read A and its cached summary.
-			if err := n.refreshCodexAppHistory(threadOld); err != nil {
+			if err := n.RefreshCodexAppHistory(threadOld); err != nil {
 				t.Fatal(err)
 			}
 			traexHistoryRevisionSession(t, n, threadMain, "")
@@ -123,26 +124,26 @@ func TestTraexListingDoesNotRebuildChangedHistory(t *testing.T) {
 	n := remoteTestNode(t)
 	db := traexHistoryRevisionFixture(t, n, []historyTurn{{thread: threadMain, id: "turn-a", status: "completed", ordinal: 0,
 		items: [][2]string{userItem("ua", "Inspect the export"), answerItem("aa", "The export is correct.")}}})
-	f, err := n.file(threadMain)
+	f, err := n.files().Open(threadMain)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.Refresh(); err != nil {
 		t.Fatal(err)
 	}
-	p := n.codexAppHistoryFile(codexSource{home: n.traexHome(), thread: threadMain})
+	p := n.codexAppHistoryFile(codexdaemon.NewSource(n.traexHome(), threadMain, ""))
 	before := statOf(t, p)
 	traexHistoryRevisionSQL(t, db, `UPDATE thread_items SET item_json = REPLACE(item_json, 'correct', 'ready');
 		UPDATE thread_history_projection_state SET next_rollout_ordinal = next_rollout_ordinal + 1;`)
 	for range 4 {
-		if rows := n.traexSessions(map[string]bool{}); len(rows) != 1 {
+		if rows := (traexCLI{plainCLI{n}}).TraexSessionsIn(map[string]bool{}, nil); len(rows) != 1 {
 			t.Fatalf("listing lost the conversation: %+v", rows)
 		}
 		if !os.SameFile(before, statOf(t, p)) {
 			t.Fatal("a global list rebuilt the changed history")
 		}
 	}
-	f, err = n.file(threadMain)
+	f, err = n.files().Open(threadMain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +163,7 @@ func TestTraexHistoryRevisionSkipsProjectionContext(t *testing.T) {
 		SELECT thread_id, next_rollout_ordinal, active_turn_id,
 			json_extract('synthetic invalid context', '$') AS projection_context_json FROM projection_markers;`)
 	traexHistoryRevisionSession(t, n, threadMain, "")
-	p := n.codexAppHistoryFile(codexSource{home: n.traexHome(), thread: threadMain})
+	p := n.codexAppHistoryFile(codexdaemon.NewSource(n.traexHome(), threadMain, ""))
 	before := statOf(t, p)
 	traexHistoryRevisionSQL(t, db, `CREATE TABLE unrelated (value INTEGER); INSERT INTO unrelated VALUES (1);`)
 	traexHistoryRevisionSession(t, n, threadMain, "")
@@ -176,14 +177,14 @@ func TestTraexHistoryRevisionFollowsActiveChanges(t *testing.T) {
 	db := traexHistoryRevisionFixture(t, n, []historyTurn{{thread: threadMain, id: "turn-a", status: "inProgress", ordinal: 0,
 		items: [][2]string{userItem("ua", "Inspect the export")}}})
 	traexHistoryRevisionSession(t, n, threadMain, "")
-	f, err := n.file(threadMain)
+	f, err := n.files().Open(threadMain)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.Refresh(); err != nil {
 		t.Fatal(err)
 	}
-	p := n.codexAppHistoryFile(codexSource{home: n.traexHome(), thread: threadMain})
+	p := n.codexAppHistoryFile(codexdaemon.NewSource(n.traexHome(), threadMain, ""))
 	initial, _ := codexhistory.ReadMark(p)
 	for _, step := range []struct {
 		sql, last string
@@ -245,7 +246,7 @@ func TestTraexHistoryRevisionFallsBackAfterProjectionReadFailure(t *testing.T) {
 					'{"type":"agentMessage","id":"aa","text":"%s","phase":"final_answer"}'
 					WHERE thread_id = '%s' AND item_type = 'agentMessage';`, last, threadMain))
 				traexHistoryRevisionSession(t, n, threadMain, last)
-				p := n.codexAppHistoryFile(codexSource{home: n.traexHome(), thread: threadMain})
+				p := n.codexAppHistoryFile(codexdaemon.NewSource(n.traexHome(), threadMain, ""))
 				if mark, _ := codexhistory.ReadMark(p); mark.History != fileStamp(db)+fileStamp(db+"-wal") {
 					t.Fatalf("fallback did not use the whole database stamp: %+v", mark)
 				}
@@ -301,7 +302,7 @@ exec "$TRAEX_REVISION_TEST_SQLITE" "$@"
 				// Concurrent readers and repeated lists share one projection query, including a cached failed read.
 				errs := make(chan error, 4)
 				for _, id := range []string{threadMain, threadOld, threadMain, threadOld} {
-					go func() { errs <- n.refreshCodexAppHistory(id) }()
+					go func() { errs <- n.RefreshCodexAppHistory(id) }()
 				}
 				for range 4 {
 					if err := <-errs; err != nil {
@@ -309,7 +310,7 @@ exec "$TRAEX_REVISION_TEST_SQLITE" "$@"
 					}
 				}
 				for range 3 {
-					if rows := n.traexSessions(map[string]bool{}); len(rows) != 2 {
+					if rows := (traexCLI{plainCLI{n}}).TraexSessionsIn(map[string]bool{}, nil); len(rows) != 2 {
 						t.Fatalf("listed %d conversations, want 2", len(rows))
 					}
 				}

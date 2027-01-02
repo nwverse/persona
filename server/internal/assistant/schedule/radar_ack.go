@@ -22,16 +22,16 @@ func (s *Component) ackRadarAlert(ctx context.Context, self string, args json.Ra
 	if occurrence.After(now.Add(5 * time.Minute)) {
 		return "", errors.New("ack_alert occurrence is in the future")
 	}
-	callerSpace, _ := s.host.SelfSpace(ctx, self)
+	callerSpace, _ := s.selfSpace(ctx, self)
 	// Resolve the supervisor without the schedule lock, then reject a concurrent rebind or space change.
 	task, ok := s.PeekTask(ctx, taskID)
 	if !ok {
 		return "", errTaskNotFound
 	}
-	if s.host.CrossSpaceDenied(ctx, callerSpace, task.Space) {
+	if s.crossSpaceDenied(ctx, callerSpace, task.Space) {
 		return "", errors.New("this routine belongs to another space")
 	}
-	if target, ok := s.host.ScheduleFailureTarget(ctx, task); !ok || target == "" || target != self {
+	if target, ok := s.scheduleFailureTarget(ctx, task); !ok || target == "" || target != self {
 		return "", errors.New("only the supervisor responsible for this routine may acknowledge its alert")
 	}
 	sc, err := s.LockedSchedule(ctx)
@@ -55,7 +55,7 @@ func (s *Component) ackRadarAlert(ctx context.Context, self string, args json.Ra
 	if err != nil {
 		return "", err
 	}
-	s.host.SnapshotOld()
+	s.snapshotOld()
 	s.BroadcastSchedule()
 	return "The current radar alert is acknowledged and cleared. A later occurrence can still alert.", nil
 }

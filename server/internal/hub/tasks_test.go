@@ -129,9 +129,9 @@ func assistantGet(h *Hub, path string, out any) int {
 }
 
 // feed is a conversation's feed and the plans it names, as the app reads them.
-func feed(h *Hub, conv string) ([]assistant.FeedItem, map[string]*assistant.TaskPlan) {
+func feed(h *Hub, conv string) ([]assistantwire.FeedItem, map[string]*assistant.TaskPlan) {
 	var got struct {
-		Items []assistant.FeedItem
+		Items []assistantwire.FeedItem
 		Plans map[string]*assistant.TaskPlan
 	}
 	assistantGet(h, "/api/v1/assistant/conversations/"+conv+"/feed", &got)
@@ -203,8 +203,7 @@ func TestTaskPlanReadOnlyStartsAtOnce(t *testing.T) {
 		t.Fatalf("todo = %+v", todo)
 	}
 	starts, _ := tn.calls()
-	wantPrompt := "iPad 横屏时登录页崩溃，修好并补测试\n\n本任务只读：不改项目文件、不提交、不对外写入；向监督者做内部汇报（report_to_supervisor）是允许的，不算对外写入。\n\n" +
-		prompts.RenderTaskInvestigation() + "\n\nPersona task handoffs:"
+	wantPrompt := "iPad 横屏时登录页崩溃，修好并补测试\n\n本任务只读：不改项目文件、不提交、不对外写入；向监督者做内部汇报（report_to_supervisor）是允许的，不算对外写入。\n\nPersona task handoffs:"
 	if prompt, _ := starts[0]["prompt"].(string); len(starts) != 1 ||
 		!strings.HasPrefix(prompt, wantPrompt) ||
 		!strings.Contains(prompt, "file: <这台电脑上的绝对路径>") ||
@@ -464,7 +463,7 @@ func TestTaskRetryWithTheMachineOffline(t *testing.T) {
 	}
 	todo := failedStart(t, h, "did not become ready")
 	waitForTaskLauncherRecovery(t, h)
-	m := h.byID["box"]
+	m := h.reg().MachineByID("box")
 	m.mu.Lock()
 	tnPeer := m.peer
 	m.peer, m.online = nil, false
@@ -624,7 +623,7 @@ func TestTaskAnsweredAndRouted(t *testing.T) {
 	}
 	waitFor(t, "the link", func() bool { ts := taskTodos(h); return len(ts) == 1 && len(ts[0].Agents) == 1 })
 	todo := taskTodos(h)[0]
-	h.byID["box"].setSessions([]proto.Session{{SessionID: "s1", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, UpdatedAt: time.Now()}})
+	h.reg().MachineByID("box").setSessions([]proto.Session{{SessionID: "s1", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, UpdatedAt: time.Now()}})
 
 	yes := true
 	// The manager tells its own Agents business a card was answered (fleet_ix.go there), as the hub did.
@@ -668,7 +667,7 @@ func TestTaskAnsweredAndRouted(t *testing.T) {
 	w = httptest.NewRecorder()
 	mux.ServeHTTP(w, r)
 	var got struct {
-		Items []assistant.FeedItem
+		Items []assistantwire.FeedItem
 		Plans map[string]*assistant.TaskPlan
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &got)

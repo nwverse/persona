@@ -59,7 +59,7 @@ func waitForModel(until, now time.Time) error {
 // Use the turn timestamp for an unadvertised reset. A queue retry must never
 // extend its own cooldown. A later successful check can clear old evidence.
 func (c *Component) supervisionTurnWait(ctx context.Context, machine, model string, sess proto.Session, now time.Time) error {
-	lim := c.host.LimitOfTurn(sess)
+	lim := LimitOfTurn(sess)
 	// Older nodes could report a gateway quota as transient and omit its reset.
 	quota := lim.TurnErrorKind == proto.TurnErrorUsageLimit || assistantwire.GatewayQuotaText(lim.TurnError)
 	if lim.TurnError == "" || !quota && !modelretry.RateLimited(lim.TurnError) {
@@ -163,13 +163,18 @@ func Relaying(ctx context.Context) bool {
 	return ok
 }
 
-// Asked is err, what came of asking a computer for a launcher's engine. When the computer did not answer, a relayed message
-// waits for it: nothing is known of its launchers.
+// Asked is err, what came of asking a computer for a launcher's engine or for its list. When the computer did not answer, a
+// relayed message waits for it: nothing is known of its launchers. It stays so when the computer answers the next question,
+// or the message would go to a launcher that only takes the place of the one that was not answered for.
 func Asked(ctx context.Context, err error) error {
-	if r, ok := ctx.Value(relayingKey{}).(*relaying); ok && err != nil && !definiteRefusal(err) {
+	r, ok := ctx.Value(relayingKey{}).(*relaying)
+	if !ok {
+		return err
+	}
+	if err != nil && !definiteRefusal(err) {
 		r.unreachable = err
 	}
-	return err
+	return cmp.Or(err, r.unreachable)
 }
 
 // definiteRefusal reports whether err is an answer: of the hub, or of a computer that was reached.
@@ -178,18 +183,37 @@ func definiteRefusal(err error) bool {
 	return ok && !slices.Contains([]string{"", "internal", assistantwire.CodeMachineOffline, assistantwire.CodeNodeClosed, devicewire.CodeNodeReconnecting, devicewire.CodeDeadline, "node_restarting"}, re.Code)
 }
 
+type relayedSendKey struct{}
+
+// WithRelayedSend marks ctx as the send of a message whose launcher Relay or ApplyRelay chose. The switch queue keeps the
+// mark with the message, which looks there like one its owner typed (RelayedAsTyped).
+func WithRelayedSend(ctx context.Context) context.Context {
+	return context.WithValue(ctx, relayedSendKey{}, true)
+}
+
+// RelayedSend reports whether ctx is marked by WithRelayedSend.
+func RelayedSend(ctx context.Context) bool { return ctx.Value(relayedSendKey{}) == true }
+
+// RelayedAsTyped reports whether a message relayed to a switched conversation whose segment runs launcher goes where one
+// its owner types would, its direction pin included: the launcher was deleted. Otherwise it stays on the segment. Both a
+// direct relay and one that leaves the switch queue ask it.
+func (c *Component) RelayedAsTyped(ctx context.Context, launcher string) bool {
+	_, removed := c.launcherRemoved(ctx, launcher)
+	return removed
+}
+
 // Relay is ApplyRelay for a message relayed to a conversation, except where the launcher the conversation was switched to
 // was deleted: there it runs on what a typed message would.
 func (c *Component) Relay(ctx context.Context, machine, sid, purpose string, supervision, followsDefault bool, params map[string]any, typed TypedSend) error {
 	pick, kept, err := c.ReadModelPick(ctx, machine, sid)
 	if err == nil && kept && pick.Source == assistantwire.ModelPickSourceSwitch {
-		if _, removed := c.launcherRemoved(ctx, pick.Launcher); removed {
+		if c.RelayedAsTyped(ctx, pick.Launcher) {
 			next := maps.Clone(params)
 			follows := purpose == PurposeMain || purpose == PurposeSupervise || followsDefault || c.FollowsDefaults(ctx, machine, sid)
 			look := &relaying{}
 			handled, err := typed(context.WithValue(WithLauncherPurpose(ctx, "assistant"), relayingKey{}, look), machine, sid, next, c.host.Lang(ctx), true, follows)
-			if err != nil && look.unreachable != nil {
-				return rpc.NotSent(look.unreachable) // nothing is known of the launchers there
+			if look.unreachable != nil {
+				return rpc.NotSent(look.unreachable) // whatever was chosen: nothing is known of the launchers there
 			}
 			if err != nil {
 				return c.relayHeld(ctx, pick.Launcher, err)

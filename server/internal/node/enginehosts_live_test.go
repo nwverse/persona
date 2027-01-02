@@ -26,8 +26,8 @@ import (
 const liveRounds = 40
 
 func latencyNode(home string, hs ...host.Host) *Node {
-	n := &Node{home: home, paths: map[string]string{}, panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil),
-		panePIDs: map[string]panePID{}, state: newState(), cdirs: newClaudeDirs()}
+	n := &Node{home: home, panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil),
+		panePIDs: map[string]panePID{}, state: newRecords()}
 	n.hosts = host.NewRegistry(hs...)
 	return n
 }
@@ -106,7 +106,7 @@ func TestEngineHostsLiveLatency(t *testing.T) {
 			_ = n.refreshHosts(ctx)
 			full = append(full, time.Since(t0))
 			t0 = time.Now()
-			if err := n.sendText(ctx, pane, fmt.Sprintf("probe %d", i)); err != nil {
+			if err := n.paneIO().SendText(ctx, pane, fmt.Sprintf("probe %d", i)); err != nil {
 				t.Fatalf("%s: send: %v", name, err)
 			}
 			send = append(send, time.Since(t0))

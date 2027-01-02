@@ -10,9 +10,11 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -44,22 +46,22 @@ type taskDetailRow struct {
 	RetryWith      []string                         `json:"retry_with,omitempty"`
 	PlannedRun     *assistantwire.TaskPlannedRun    `json:"planned_run,omitempty"`
 	Quiet          bool                             `json:"quiet"` // always present: strict detail decoders require the key, even when false
-	Agents         []TodoAgent                      `json:"agents"`
-	Images         []TodoImage                      `json:"images,omitempty"`
+	Agents         []todobook.TodoAgent             `json:"agents"`
+	Images         []todobook.TodoImage             `json:"images,omitempty"`
 	Brief          *briefs.TaskBrief                `json:"brief,omitempty"`
-	Supervision    *Supervision                     `json:"supervision,omitempty"`
+	Supervision    *todobook.Supervision            `json:"supervision,omitempty"`
 	Ask            *todoAsk                         `json:"ask,omitempty"`
 	DecisionReview *projection.DecisionReview       `json:"decision_review,omitempty"`
 	DecisionLater  *assistantwire.TodoDecisionLater `json:"decision_later,omitempty"`
-	Delivery       *TodoDelivery                    `json:"delivery,omitempty"`
-	Check          *TodoCheck                       `json:"check,omitempty"`
-	ResultReport   *taskResultReport                `json:"result_report,omitempty"`
+	Delivery       *stages.TodoDelivery             `json:"delivery,omitempty"`
+	Check          *todobook.TodoCheck              `json:"check,omitempty"`
+	ResultReport   *assistantwire.TaskResultReport  `json:"result_report,omitempty"`
 	Stage          string                           `json:"stage,omitempty"`
 	StageKind      string                           `json:"stage_kind,omitempty"`
 	// Keep the pull request facts and ending flag available to existing clients.
 	PRURL        string                         `json:"pr_url,omitempty"`
-	PRStatus     *TodoPRStatus                  `json:"pr_status,omitempty"`
-	OtherPRs     []TodoPRStatus                 `json:"other_prs,omitempty"`
+	PRStatus     *stages.TodoPRStatus           `json:"pr_status,omitempty"`
+	OtherPRs     []stages.TodoPRStatus          `json:"other_prs,omitempty"`
 	StageDone    bool                           `json:"stage_done,omitempty"`
 	RuntimePhase assistantwire.TaskPhase        `json:"runtime_phase,omitempty"`
 	WaitState    *assistantwire.TaskWaitState   `json:"wait_state,omitempty"`
@@ -83,7 +85,7 @@ func (s *Service) waitingCard(ctx context.Context, row listedTodo) (taskDetailRo
 }
 
 // taskStartFailureOf is t's start failure for the task page (startfailure) and the launchers suggested instead, or nil.
-func (s *Service) taskStartFailureOf(ctx context.Context, t Todo) (*startfailure.Failure, []string) {
+func (s *Service) taskStartFailureOf(ctx context.Context, t todobook.Todo) (*startfailure.Failure, []string) {
 	if t.StartError == "" {
 		return nil, nil
 	}
@@ -91,13 +93,13 @@ func (s *Service) taskStartFailureOf(ctx context.Context, t Todo) (*startfailure
 	if p, i, err := s.currentPlanAssignment(ctx, t); err == nil && p != nil && i >= 0 && i < len(p.Tasks) {
 		pt = p.Tasks[i]
 	}
-	f, with := startfailure.Of(t.StartError, pt.ErrorCode, pt.ErrorArgs, s.machineName(pt.Machine), pt.RetryWith, t.failedStart(), t.Origin != "")
+	f, with := startfailure.Of(t.StartError, pt.ErrorCode, pt.ErrorArgs, s.machineName(pt.Machine), pt.RetryWith, t.FailedStart(), t.Origin != "")
 	return f.SignedInAgain(ctx, s.models(), pt.Machine, t.DoneAt), with // Retry once signed in there again (#24471)
 }
 
 // taskPlannedRun is who t's started plan names for it while no Agent has worked on it (TaskPlannedRun), or nil.
-func (s *Service) taskPlannedRun(ctx context.Context, t Todo) *assistantwire.TaskPlannedRun {
-	worked := func(a TodoAgent) bool { return a.StartError == "" && a.DismissedAt == nil }
+func (s *Service) taskPlannedRun(ctx context.Context, t todobook.Todo) *assistantwire.TaskPlannedRun {
+	worked := func(a todobook.TodoAgent) bool { return a.StartError == "" && a.DismissedAt == nil }
 	if t.Cancelled() || t.DoneAt != nil && t.StartError == "" || slices.ContainsFunc(t.Agents, worked) {
 		return nil
 	}
@@ -112,7 +114,7 @@ func writeTaskNotFound(w http.ResponseWriter) {
 	apierr.WriteCode(w, http.StatusNotFound, assistantwire.CodeTaskNotFound, i18n.Err("assistant-task_reads.not_found"))
 }
 
-func (s *Service) extensionTaskAllowed(w http.ResponseWriter, r *http.Request, task Todo, sessions []proto.Session) bool {
+func (s *Service) extensionTaskAllowed(w http.ResponseWriter, r *http.Request, task todobook.Todo, sessions []proto.Session) bool {
 	if r.Header.Get(RoleHeader) != roleExtension {
 		return true
 	}
@@ -169,7 +171,7 @@ func (s *Service) readTaskDetail(w http.ResponseWriter, r *http.Request) {
 	apierr.WriteJSON(w, result)
 }
 
-func taskCriteria(t Todo) []briefs.BriefCriterion {
+func taskCriteria(t todobook.Todo) []briefs.BriefCriterion {
 	switch {
 	case t.Brief != nil:
 		return nonNilSlice(briefCriteriaFrom(t, *t.Brief))
@@ -245,7 +247,7 @@ func (s *Service) readTaskBlocks(ctx context.Context, id string) []assistantwire
 		s.logf("task %s: what waits for it: %v", id, err)
 	}
 	return taskview.Dependents(len(rows), func(i int) (string, string) { return rows[i].TodoID, rows[i].Kind }, func(id string) (string, bool) {
-		t, ok := s.todoNow(id)
+		t, ok := s.book().Now(id)
 		return t.Title, ok && t.DoneAt == nil
 	})
 }

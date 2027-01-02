@@ -56,6 +56,18 @@ type serviceHostStub struct{ Host }
 // PhysicalDeviceLayer is absent from this lightweight test host.
 func (serviceHostStub) PhysicalDeviceLayer() DeviceLayer { return nil }
 
+func (serviceHostStub) LogicalAdapterPick(context.Context, string, proto.Session, string) error {
+	return nil
+}
+
+func (serviceHostStub) LogicalUpdatePick(context.Context, string, func(ModelPick, bool) (*ModelPick, bool)) (bool, error) {
+	return false, nil
+}
+
+func (serviceHostStub) ReadLogicalIndex(bool, ...bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	return nil, nil, nil
+}
+
 type serviceHost struct {
 	serviceHostStub
 	*platformtest.FakeBase
@@ -156,6 +168,123 @@ func newServiceOn(t *testing.T, f *serviceHost, st platform.Store) *Component {
 // stay those of the first one's test. The new component serves its routes in place of the first one's, so no request
 // may be in flight while it is made, and it reads its settings into a cache of its own, as the root's new Service
 // does (the swap is atomic: a goroutine of the first one reads one cache or the other).
+// serviceHostLogicalAdapter bridges a test Host that may override LogicalIndex(bool), LogicalAdapterPick,
+// or LogicalUpdatePick (without having to redeclare ReadLogicalIndex on every embedded subclass). When the
+// active test host is a thin wrapper embedding the Host interface (not *serviceHost), unimplemented methods
+// fall back to the underlying *serviceHost.
+type serviceHostLogicalAdapter struct {
+	h        Host
+	fallback *serviceHost
+}
+
+func (a serviceHostLogicalAdapter) LogicalAdapterPick(ctx context.Context, machine string, row proto.Session, launcher string) error {
+	if p, ok := a.h.(interface {
+		LogicalAdapterPick(context.Context, string, proto.Session, string) error
+	}); ok {
+		return p.LogicalAdapterPick(ctx, machine, row, launcher)
+	}
+	if a.fallback != nil {
+		return a.fallback.LogicalAdapterPick(ctx, machine, row, launcher)
+	}
+	return nil
+}
+
+func (a serviceHostLogicalAdapter) ReadLogicalIndex(useLastGood bool, coalesce ...bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	if idx, ok := a.h.(interface {
+		LogicalIndex(bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error)
+	}); ok {
+		return idx.LogicalIndex(useLastGood)
+	}
+	if r, ok := a.h.(interface {
+		ReadLogicalIndex(bool, ...bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error)
+	}); ok {
+		return r.ReadLogicalIndex(useLastGood, coalesce...)
+	}
+	if a.fallback != nil {
+		return a.fallback.LogicalIndex(useLastGood)
+	}
+	return nil, nil, nil
+}
+
+func (a serviceHostLogicalAdapter) LogicalUpdatePick(ctx context.Context, session string, change func(ModelPick, bool) (*ModelPick, bool)) (bool, error) {
+	if u, ok := a.h.(interface {
+		LogicalUpdatePick(context.Context, string, func(ModelPick, bool) (*ModelPick, bool)) (bool, error)
+	}); ok {
+		return u.LogicalUpdatePick(ctx, session, change)
+	}
+	if a.fallback != nil {
+		return a.fallback.LogicalUpdatePick(ctx, session, change)
+	}
+	return false, nil
+}
+
+// testHostCollaboratorOptions binds all lazy collaborator options dynamically to c.host at call time, so
+// tests built on newComponentOn that replace c.host = wrapperHost{...} after construction automatically
+// dispatch LogicalIndex/ReadLogicalIndex, LogicalAdapterPick, LogicalUpdatePick, PhysicalDeviceLayer,
+// DeviceLayer, TaskViews, ProfileChanged, and StartEventWrite to the active test host without being
+// shadowed by the initial *serviceHost or Go's embedded-method static dispatch.
+func testHostCollaboratorOptions(cPtr **Component, fallback *serviceHost) []Option {
+	activeHost := func() Host {
+		if cPtr != nil && *cPtr != nil && (*cPtr).host != nil {
+			return (*cPtr).host
+		}
+		return fallback
+	}
+	return []Option{
+		WithLogicalHistory(
+			func() LogicalHistoryCollaborator {
+				h := activeHost()
+				if h == nil && fallback == nil {
+					return nil
+				}
+				return serviceHostLogicalAdapter{h: h, fallback: fallback}
+			},
+			func() DeviceLayer {
+				if p, ok := activeHost().(interface{ PhysicalDeviceLayer() DeviceLayer }); ok {
+					return p.PhysicalDeviceLayer()
+				}
+				if fallback != nil {
+					return fallback.PhysicalDeviceLayer()
+				}
+				return nil
+			},
+		),
+		WithSchedule(func() ScheduleCollaborator {
+			if sc, ok := activeHost().(ScheduleCollaborator); ok {
+				return sc
+			}
+			return fallback
+		}),
+		WithDevices(func() DeviceLayer {
+			if d, ok := activeHost().(interface{ DeviceLayer() DeviceLayer }); ok {
+				return d.DeviceLayer()
+			}
+			if fallback != nil {
+				return fallback.DeviceLayer()
+			}
+			return nil
+		}),
+		WithProfileChanged(func(ctx context.Context) {
+			if pc, ok := activeHost().(interface{ ProfileChanged(context.Context) }); ok {
+				pc.ProfileChanged(ctx)
+				return
+			}
+			if fallback != nil {
+				fallback.ProfileChanged(ctx)
+			}
+		}),
+		WithStartEventWrite(func(write func()) {
+			if sw, ok := activeHost().(interface{ StartEventWrite(func()) }); ok {
+				sw.StartEventWrite(write)
+				return
+			}
+			if fallback != nil {
+				fallback.StartEventWrite(write)
+			}
+		}),
+	}
+}
+
 func newComponentOn(tb testing.TB, f *serviceHost, st platform.Store) *Component {
 	tb.Helper()
 	if f.FakeBase == nil {
@@ -164,7 +293,20 @@ func newComponentOn(tb testing.TB, f *serviceHost, st platform.Store) *Component
 	f.SetStore(st)
 	f.mux = http.NewServeMux()
 	f.prefs.Store(&settingsBook{})
-	c := New(f)
+	var c *Component
+	opts := append([]Option{
+		WithRuntimeConfig(
+			f.AssistantID,
+			f.Standalone,
+			nil,
+			func() (time.Duration, time.Duration, time.Duration) { return f.HistoryTimeout(), 0, 0 },
+			f.SecretRefs,
+			nil,
+			f.SavedLauncher,
+			f.AssistantDefaultLauncher,
+		),
+	}, testHostCollaboratorOptions(&c, f)...)
+	c = New(f, opts...)
 	liveComponents.add(c)
 	tb.Cleanup(func() {
 		waitGatewayRefreshes(c)
@@ -604,14 +746,6 @@ func (h *serviceHost) AppCall(_ context.Context, app, method string, params any,
 
 // The models' own Host methods, as the root's modelsHost answers them for its tests' Service.
 
-func (*serviceHost) AgyNodeConfigureCall(context.Context, string) (devicewire.NodeCall, bool) {
-	return devicewire.NodeCall{}, false
-}
-
-func (*serviceHost) BotmuxOwnerNodeCall(context.Context, string) (devicewire.NodeCall, bool) {
-	return devicewire.NodeCall{}, false
-}
-
 func (h *serviceHost) AssistantID() string { return "" }
 
 func (h *serviceHost) DeviceLayer() DeviceLayer {
@@ -622,32 +756,17 @@ func (h *serviceHost) DeviceLayer() DeviceLayer {
 
 func (h *serviceHost) PhysicalDeviceLayer() DeviceLayer { return h.DeviceLayer() }
 
-func (h *serviceHost) FleetOn() bool { return h.DeviceLayer() != nil }
-
 func (h *serviceHost) Standalone() bool { return false }
-
-func (h *serviceHost) Canonical(machine string) string {
-	if d := h.DeviceLayer(); d != nil {
-		return d.Canonical(machine)
-	}
-	return machine
-}
-
-func (h *serviceHost) SameMachine(a, b string) bool {
-	if a == "" || b == "" {
-		return false
-	}
-	if d := h.DeviceLayer(); d != nil {
-		return d.Canonical(a) == d.Canonical(b)
-	}
-	return a == b
-}
 
 func (h *serviceHost) MachinePending(context.Context, string) bool { return false }
 
 // LogicalIndex: no conversation of these tests ever switched.
-func (h *serviceHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+func (h *serviceHost) LogicalIndex(bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 	return nil, nil, nil
+}
+
+func (h *serviceHost) ReadLogicalIndex(useLastGood bool, _ ...bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	return h.LogicalIndex(useLastGood)
 }
 
 func (h *serviceHost) SecretRefs() LauncherSecrets {
@@ -767,14 +886,6 @@ func (h *serviceHost) SavedLauncher(ctx context.Context) (string, bool) {
 	return v.Launcher, ok
 }
 
-func (h *serviceHost) SavedEffectiveLauncher(ctx context.Context) (string, bool) {
-	v, ok := h.savedSettings(ctx)
-	if !ok {
-		return "", false
-	}
-	return h.effective(ctx, v).Launcher, true
-}
-
 // AssistantDefaultLauncher is the root's assistantDefaultLauncher: the cached settings while fresh, else one read that
 // does not refresh the cache.
 func (h *serviceHost) AssistantDefaultLauncher(ctx context.Context) string {
@@ -791,30 +902,6 @@ func (h *serviceHost) AssistantDefaultLauncher(ctx context.Context) string {
 		_, _ = st.Setting(ctx, rootSettingsKey, &v)
 	}
 	return h.effective(ctx, v).Launcher
-}
-
-func (h *serviceHost) MainMachine(ctx context.Context) string { return h.Settings(ctx).machineID }
-
-func (h *serviceHost) LauncherNow(ctx context.Context) string {
-	if rec, err := h.c.ModelRecord(ctx, "assistant"); err == nil && rec.Binding.Provider != "" {
-		return strings.TrimPrefix(rec.Binding.Provider, "launcher.")
-	}
-	return h.Settings(ctx).launcher
-}
-
-func (h *serviceHost) MachineByName(ctx context.Context, id string) (assistantwire.Device, bool) {
-	list := h.DeviceList(ctx)
-	for _, m := range list {
-		if m.ID == id {
-			return m, true
-		}
-	}
-	for _, m := range list {
-		if strings.EqualFold(m.Name, id) || strings.EqualFold(m.SSHHost, id) {
-			return m, true
-		}
-	}
-	return assistantwire.Device{}, false
 }
 
 // AdmissionLauncherGroups is the root's admissionLauncherGroups: the launcher groups of the admission setting as
@@ -849,15 +936,6 @@ func (h *serviceHost) TaskViews(ctx context.Context) []assistantwire.TaskView {
 	}
 }
 
-// NodeSessionsWhere is the root's nodeSessionsWhere: the device layer's cached sessions, none without one (Service.devs
-// nil, as the root's tests' Service has). A device layer's sessions are left to the nil Host: no moved test reads them.
-func (h *serviceHost) NodeSessionsWhere(machine string, keep func(*proto.Session) bool) ([]proto.Session, int) {
-	if h.DeviceLayer() == nil {
-		return nil, 0
-	}
-	return h.serviceHostStub.NodeSessionsWhere(machine, keep)
-}
-
 // ProfileChanged: of what the root does when the profile changes, the launcher lists are the models'.
 func (h *serviceHost) ProfileChanged(context.Context) { h.c.InvalidateLauncherListCache("") }
 
@@ -865,29 +943,6 @@ func (h *serviceHost) ProfileChanged(context.Context) { h.c.InvalidateLauncherLi
 func (h *serviceHost) StartEventWrite(write func()) { go write() }
 
 func (h *serviceHost) HistoryTimeout() time.Duration { return 5 * time.Second }
-
-// The root's per-request device list memo (devices_list_cache.go): the fake keeps no list, only the marks the models
-// read, and the models' settings memo the root's memo turns on with it. The fake has no WithRequestDevices: the root's
-// seeds the memo with the devices it is given; the tests that reach it get rootHostM8's (host_m8_test.go).
-
-type requestDeviceMemoKey struct{}
-
-func (h *serviceHost) WithRequestDeviceMemo(ctx context.Context) context.Context {
-	return context.WithValue(WithSettingsMemo(ctx), requestDeviceMemoKey{}, true)
-}
-
-func (h *serviceHost) WithoutRequestDeviceMemo(ctx context.Context) context.Context {
-	if !h.InRequestDeviceMemo(ctx) {
-		return ctx
-	}
-	ctx = context.WithValue(ctx, requestDeviceMemoKey{}, nil)
-	return context.WithValue(ctx, SettingsMemoKey{}, nil)
-}
-
-func (h *serviceHost) InRequestDeviceMemo(ctx context.Context) bool {
-	on, _ := ctx.Value(requestDeviceMemoKey{}).(bool)
-	return on
-}
 
 // The root's test helpers the moved tests use, for the component on serviceHost.
 
@@ -1225,6 +1280,9 @@ func (d *viaDevs) Canonical(id string) string             { return id }
 func (d *viaDevs) List() []devices.Summary                { return nil }
 func (d *viaDevs) Summary(string) (devices.Summary, bool) { return devices.Summary{}, false }
 func (d *viaDevs) ConnectedAt(string) time.Time           { return time.Time{} }
+func (d *viaDevs) SessionsWhere(string, func(*proto.Session) bool) ([]proto.Session, bool) {
+	return nil, false
+}
 func (d *viaDevs) CallNode(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
 	d.calls.Add(1)
 	if method != proto.MethodModelHTTP || id != "server" {

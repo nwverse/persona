@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +16,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
@@ -381,11 +383,11 @@ func TestMessageSendExternalPluginEditMentionsPruningAndSettlement(t *testing.T)
 
 	t.Run("edited allow preserves edited_text when outboundIdentity read fails", func(t *testing.T) {
 		defer func() {
-			_ = st.PutSetting(context.Background(), outboundIdentityKey, "bot")
+			_ = st.PutSetting(context.Background(), standing.IdentityKey, "bot")
 		}()
 		card, done := startMessageSendCard(t, h.Service, "server", "s1",
 			`{"channel":"larkcli","target":"oc_example_group","text":"Draft before identity corruption.","idempotency_key":"plug-edit-iderr-1"}`)
-		if err := st.PutSetting(context.Background(), outboundIdentityKey, "corrupt"); err != nil {
+		if err := st.PutSetting(context.Background(), standing.IdentityKey, "corrupt"); err != nil {
 			t.Fatal(err)
 		}
 		yes := true
@@ -642,7 +644,7 @@ func TestMessageSendIdempotencyKeyAcrossSendersAndTransitions(t *testing.T) {
 			t.Fatalf("legacy grant sends = %d, want 1", len(legacyConn.got))
 		}
 		// Revoke grant and attach an OutboundSender plugin; retrying same key on card must hit ClaimSend dedup.
-		if err := st.PutSetting(context.Background(), standingAuthorizationsKey, StandingAuthorizations{Revision: 2}); err != nil {
+		if err := st.PutSetting(context.Background(), standing.Key, standing.StandingAuthorizations{Revision: 2}); err != nil {
 			t.Fatal(err)
 		}
 		plugConn := &stubSenderConnector{
@@ -1272,12 +1274,12 @@ func TestMessageSendNumericUserIDDualConnectorParityAndReplay(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				h, larkPlug, larkCLI := newDualHub(t, false)
-				in := messageSendInput{
+				in := approvaldurable.MessageSendInput{
 					Channel: "lark", Target: "oc_synthetic_group", Text: "@Alice Chen @Bob please check",
 					Key:      "durable-restart-" + string(tc.selectedSender),
 					Mentions: []outboundtext.Mention{{UserID: "7000000000000000001", Name: "Alice Chen"}, {UserID: "ou_synthetic_bob", Name: "Bob"}},
 				}
-				meta := messageSendDurableMeta{
+				meta := approvaldurable.MessageSendDurableMeta{
 					SendID: "send-" + string(tc.selectedSender), Scenario: "assistant_message", Identity: "bot", ToneCard: proto.ToneCardRef{ID: "tc_00000000000000e5", Version: 6},
 					PrepOptions: []assistantwire.InboxOutboundOption{
 						{Key: "lark:acct:1:user", Connector: "lark", OptionKey: "acct:1:user", Label: "Me (Alice)", Identity: connectorwire.OutboundIdentityUser, ChatScope: connectorwire.OutboundChatScopeGroup, DispatchTarget: "oc_synthetic_group", ResolvedTarget: "700123456"},
@@ -1285,11 +1287,11 @@ func TestMessageSendNumericUserIDDualConnectorParityAndReplay(t *testing.T) {
 					},
 				}
 				now := time.Now().UTC()
-				durable := buildMessageSendDurable("server", "s1", in, meta, proto.Interaction{
+				durable := approvaldurable.BuildMessageSendDurable("server", "s1", in, meta, proto.Interaction{
 					ID: "ix_restart_" + string(tc.selectedSender), DecisionClass: proto.DecisionOutward, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
 				}, "replaced", "denied", "unanswered")
 				yes := true
-				if _, err := h.Service.executeDurableMessageSend(context.Background(), *durable, proto.Resolution{
+				if _, err := approvaldurable.NewMessageExecutor(messageSendPortFor(h.Service), nil).ExecuteMessageSend(context.Background(), *durable, proto.Resolution{
 					Allow: &yes, SelectedSender: tc.selectedSender, EditedText: "\u8bf7@Alice Chen\u4eca\u5929\u770b\u4e0b\uff0c\u6284\u9001 @Bob", ApprovedTextSHA256: proto.DraftSHA256("\u8bf7@Alice Chen\u4eca\u5929\u770b\u4e0b\uff0c\u6284\u9001 @Bob"),
 				}); err != nil {
 					t.Fatalf("executeDurableMessageSend: %v", err)
@@ -1335,7 +1337,7 @@ func TestMessageSendAndInboxSendersRealLarkCLIConnectorHintParity(t *testing.T) 
 set -eu
 [ "${1:-}" = "--profile" ] && shift 2
 case "${1:-}:${2:-}:${3:-}" in
-  auth:status:*) printf '%s\n' '{"appId":"cli_example","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_synthetic_owner","userName":"Synthetic Owner","tokenStatus":"valid","scopes":["im:chat:read","im:message:readonly","im:message:send_as_user","im:chat.members:read"]}}}' ;;
+  auth:status:*) printf '%s\n' '{"appId":"cli_example","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_synthetic_owner","userName":"Synthetic Owner","tokenStatus":"valid","scopes":["im:chat:read","im:message:readonly","im:message","im:message.send_as_user","im:chat.members:read"]}}}' ;;
   im:chats:get) printf '%s\n' '{"ok":true,"data":{"chat_id":"oc_synthetic_group","name":"Synthetic Team","chat_mode":"group","chat_type":"group"}}' ;;
   im:+chat-members-list:*) printf '%s\n' '{"ok":true,"data":{"chat_id":"oc_synthetic_group","users":[{"member_id":"ou_synthetic_alice","name":"Alice Chen"},{"member_id":"ou_synthetic_carol1","name":"Carol"},{"member_id":"ou_synthetic_carol2","name":"Carol"}],"bots":[{"member_id":"ou_synthetic_helper_bot","app_id":"cli_syn_helper","name":"Helper Bot"}],"user_total":3,"bot_total":1,"has_more":false}}' ;;
   im:+messages-send:*|im:+messages-reply:*)
@@ -1423,7 +1425,7 @@ esac
 				Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
 				Suggestion: &record.InboxSuggestion{
 					Version: 1, Kind: record.SuggestReply, Text: "@Alice Chen @Carol please check",
-					Mentions: []InboxMention{{ID: "7000000000000000001", Name: "Alice Chen"}, {ID: "7000000000000000002", Name: "Carol"}},
+					Mentions: []connector.InboxMention{{ID: "7000000000000000001", Name: "Alice Chen"}, {ID: "7000000000000000002", Name: "Carol"}},
 				},
 			}
 			h.Service.inbox.Release()
@@ -1457,9 +1459,20 @@ esac
 			"idempotency_key": "real-cli-all-resolved",
 		})
 		card, done := startOutboundSendForTest(t, h, raw)
+		wantUserAppHint := i18n.T(i18n.En, "assistant-outbound.sender_user_app_badge_hint")
 		for _, opt := range card.SenderOptions {
-			if opt.Connector == "larkcli" && !opt.Disabled && opt.Hint != "" {
-				t.Fatalf("all-resolved larkcli option %s got false hint %q", opt.Key, opt.Hint)
+			if opt.Connector != "larkcli" || opt.Disabled {
+				continue
+			}
+			wantHint := ""
+			if opt.Identity == proto.OutboundIdentityUser {
+				wantHint = wantUserAppHint
+				if opt.Label != "Me (Synthetic Owner · via app)" {
+					t.Fatalf("larkcli user label = %q, want distinct via-app label", opt.Label)
+				}
+			}
+			if opt.Hint != wantHint {
+				t.Fatalf("all-resolved larkcli option %s hint = %q, want %q", opt.Key, opt.Hint, wantHint)
 			}
 		}
 		if !strings.Contains(card.Summary, "Mentions: @Alice Chen, @Bob") || strings.Contains(card.Summary, "Plain-text @") {
@@ -1509,7 +1522,7 @@ esac
 			Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
 			Suggestion: &record.InboxSuggestion{
 				Version: 1, Kind: record.SuggestReply, Text: "请@Alice Chen看下",
-				Mentions: []InboxMention{{ID: "7000000000000000001", Name: "Alice Chen"}},
+				Mentions: []connector.InboxMention{{ID: "7000000000000000001", Name: "Alice Chen"}},
 			},
 		}
 		h.Service.inbox.look().Items()["larkcli:native_reply"] = &record.InboxItem{
@@ -1517,7 +1530,7 @@ esac
 			Connector: &InboxConnector{Thread: "larkcli:chat:oc_synthetic_group", CanReply: true},
 			Suggestion: &record.InboxSuggestion{
 				Version: 1, Kind: record.SuggestReply, Text: "请@Alice Chen、@Bob 和 @Helper Bot确认",
-				Mentions: []InboxMention{{ID: "7000000000000000001", Name: "Alice Chen"}, {ID: "ou_synthetic_bob_direct", Name: "Bob"}},
+				Mentions: []connector.InboxMention{{ID: "7000000000000000001", Name: "Alice Chen"}, {ID: "ou_synthetic_bob_direct", Name: "Bob"}},
 			},
 		}
 		h.Service.inbox.Release()

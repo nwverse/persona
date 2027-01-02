@@ -476,7 +476,9 @@ func (c *Component) effectiveBaseURL(l StoredLauncher) string {
 	if l.EnvSealed != "" {
 		if env, err := c.OpenKey(l.EnvSealed); err == nil {
 			if v, ok := EnvValue(env, "ANTHROPIC_BASE_URL"); ok {
-				base = v
+				if l.ChannelAlias == "" || strings.TrimSpace(v) != "" {
+					base = v
+				}
 			}
 		}
 	}
@@ -491,7 +493,7 @@ func (c *Component) effectiveBaseURL(l StoredLauncher) string {
 func EnvValue(env, name string) (string, bool) {
 	value, found := "", false
 	for _, line := range strings.Split(env, "\n") {
-		line = exportPrefix.ReplaceAllString(strings.TrimSpace(line), "")
+		line = exportPrefix.ReplaceAllString(trimEnvLine(line), "")
 		k, v, ok := strings.Cut(line, "=")
 		if !ok || strings.TrimSpace(k) != name {
 			continue

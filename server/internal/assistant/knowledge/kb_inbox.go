@@ -62,7 +62,14 @@ func ChatConnector(c *kb.Chat) string {
 // kbChatInbox is chat c's items as the Inbox lists them (inboxOfKBChat), each with the rows of recent, the page's
 // recent messages read in zone, that it holds. nil when the Inbox has none of c's, or cannot be read.
 func (s *Component) kbChatInbox(ctx context.Context, c *kb.Chat, recent string, zone *time.Location) []assistantwire.KBChatInboxItem {
-	out := s.host.InboxOfKBChat(ctx, c)
+	if s.inboxChatsFn == nil {
+		return nil
+	}
+	lookup := s.inboxChatsFn()
+	if lookup == nil {
+		return nil
+	}
+	out := lookup.OfChat(ctx, c)
 	if len(out) == 0 {
 		return nil
 	}

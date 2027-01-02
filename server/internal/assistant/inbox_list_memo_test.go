@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
@@ -34,7 +35,7 @@ func memoItems(now time.Time) []*record.InboxItem {
 			Translations: map[string]*InboxTranslation{"en": {Subject: "S", Preview: "P", Text: "body", Of: "uid9"}, "ja": {Subject: "old", Of: "uid1"}}},
 		{ID: "gh-1", Source: "github", Kind: "pr", Title: "Fix", Last: "n1", Tier: record.TierFYI,
 			Connector: &InboxConnector{Thread: "t", Tags: []connector.Tag{{Key: connector.TagRepo, Value: "r", Name: "repo"}}},
-			Chain:     []record.InboxChainEntry{{Kind: record.ChainConcluded, Text: "done"}}, Handoffs: []InboxHandoff{{SessionID: "s", Op: "op"}}},
+			Chain:     []record.InboxChainEntry{{Kind: record.ChainConcluded, Text: "done"}}, Handoffs: []assistantwire.InboxHandoff{{SessionID: "s", Op: "op"}}},
 		{ID: "done-1", Source: "mail", Kind: record.KindMail, Title: "filed", Last: "u1", DoneAt: &done, DoneBy: "user"},
 		{ID: "gone-1", Source: "mail", Kind: record.KindMail, Title: "filed long ago", Last: "u2", DoneAt: &old, DoneBy: "user"},
 	}
@@ -57,6 +58,15 @@ func memoInbox(t *testing.T, items []*record.InboxItem) *inboxHub {
 	return h
 }
 
+// This independent shape also pins the member order of the response.
+type listReference struct {
+	AsOf          time.Time                         `json:"as_of"`
+	Items         []record.InboxItem                `json:"items"`
+	StoredSources *assistantwire.InboxStoredSources `json:"stored_sources,omitempty"`
+	Triage        assist.TriageStatus               `json:"triage"`
+	AIVisible     bool                              `json:"ai_visible,omitempty"`
+}
+
 // getInbox is GET /api/v1/inbox's body, and the body apierr.WriteJSON wrote of the same list at the same as_of.
 func getInbox(t *testing.T, h *inboxHub, query string) (got, want []byte) {
 	t.Helper()
@@ -72,13 +82,13 @@ func getInbox(t *testing.T, h *inboxHub, query string) (got, want []byte) {
 		t.Fatal(err)
 	}
 	items, _ := h.Service.inboxListAt(query == "?sources=all")
-	stored, known := h.Service.inboxStoredSources(context.Background())
+	stored, known := h.Service.inbox.organizer.StoredSources(context.Background())
 	var presence *assistantwire.InboxStoredSources
 	if known {
 		presence = &stored
 	}
 	ref := httptest.NewRecorder()
-	apierr.WriteJSON(ref, inboxListResponse{AsOf: head.AsOf, Items: items, StoredSources: presence, Triage: h.Service.inboxTriage()})
+	apierr.WriteJSON(ref, listReference{AsOf: head.AsOf, Items: items, StoredSources: presence, Triage: h.Service.inboxTriage()})
 	return w.Body.Bytes(), ref.Body.Bytes()
 }
 
@@ -137,7 +147,7 @@ func TestInboxListEncodesOnlyChangedItems(t *testing.T) {
 	it := b.look().Items()["lark-1"]
 	it.Summary = "changed"
 	b.Release()
-	h.Service.inbox.Save(context.Background(), []*record.InboxItem{it})
+	h.Service.inbox.Save(context.Background(), h.Service.inbox.inboxRefs([]*record.InboxItem{it}))
 	if body := get(1); !bytes.Contains(body, []byte(`"summary":"changed"`)) {
 		t.Fatalf("the saved change is not listed: %s", body)
 	}
@@ -191,11 +201,11 @@ func TestInboxChangesAreListedBeforeTheirSave(t *testing.T) {
 				listed()
 			}
 			out, err := h.Service.replyInboxAs(context.Background(), it.ID, "looked", "")
-			if err != nil || out.DoneAt != nil || !chained(ChainSent, "")(out) {
+			if err != nil || out.DoneAt != nil || !chained(record.ChainSent, "")(out) {
 				t.Fatalf("the reply: %v, %+v", err, out)
 			}
 			return listed()
-		}, chained(ChainSent, "")},
+		}, chained(record.ChainSent, "")},
 		{"event moved by a group append", func(t *testing.T, h *inboxHub, c *replyRacingConnector, it *record.InboxItem, listed func() record.InboxItem) record.InboxItem {
 			listed()
 			moved := thing("b", time.Now())
@@ -207,7 +217,7 @@ func TestInboxChangesAreListedBeforeTheirSave(t *testing.T) {
 			listed()
 			h.Service.handoffAgentStarted(&handoffStart{item: it.ID}, "m1", "sess-handed", "look into it")
 			return listed()
-		}, chained(ChainAgent, "sess-handed")},
+		}, chained(record.ChainAgent, "sess-handed")},
 		{"event's conversation being started", func(t *testing.T, h *inboxHub, c *replyRacingConnector, it *record.InboxItem, listed func() record.InboxItem) record.InboxItem {
 			// Like a handling pass, own starts while observing them; collection can now queue a pass with the twin off.
 			h.Service.inbox.handing.Lock()
@@ -216,7 +226,7 @@ func TestInboxChangesAreListedBeforeTheirSave(t *testing.T) {
 			h.Service.inbox.Hold()
 			it.Agent = &record.InboxAgent{State: record.AgentQueued, Task: "look"}
 			h.Service.inbox.Release()
-			h.Service.inbox.Save(context.Background(), []*record.InboxItem{it})
+			h.Service.inbox.Save(context.Background(), h.Service.inbox.inboxRefs([]*record.InboxItem{it}))
 			listed()
 			var during record.InboxItem
 			hook := func(*fakeHub, map[string]any) {

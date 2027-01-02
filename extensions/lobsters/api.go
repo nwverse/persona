@@ -452,6 +452,24 @@ func redactURLUserinfo(s string) string {
 		}
 
 		authority := s[authStart:authEnd]
+		if len(authority) > 0 && atAfterHdr {
+			// When '@' also appears after an intervening auth header marker
+			// inside the URL span (e.g. "http://user:p@frag,Authorization:c@host/"),
+			// an earlier '@' inside authority may be part of the password rather
+			// than the host delimiter. Fail closed over the entire authority and
+			// leave the trailing wrapper/header intact for the header pass.
+			b.WriteString(s[i:authStart])
+			b.WriteString("[REDACTED]")
+			trail := authEnd
+			for trail > authStart && isWrapperPunctuation(s[trail-1]) {
+				if s[trail-1] == ']' && s[authStart] == '[' && strings.Count(s[authStart:trail], "]") == 1 {
+					break
+				}
+				trail--
+			}
+			i = trail
+			continue
+		}
 		if at := strings.LastIndexByte(authority, '@'); at >= 0 {
 			b.WriteString(s[i:authStart])
 			b.WriteString("[REDACTED]")
@@ -459,7 +477,7 @@ func redactURLUserinfo(s string) string {
 			i = authEnd
 			continue
 		}
-		if len(authority) > 0 && (atAfterHdr || hasAmbiguousUserinfo(authority)) {
+		if len(authority) > 0 && hasAmbiguousUserinfo(authority) {
 			// Fail closed on ambiguous userinfo: if '@' appears later on the
 			// same line before '/', '?', '#', or an intervening auth header
 			// marker, redact up to that '@'; otherwise redact the ambiguous
@@ -541,11 +559,346 @@ func matchAuthHeader(s string, pos int) (prefixEnd int, outerQuote byte, ok bool
 	return 0, 0, false
 }
 
+func canOpenHeaderQuote(s string, pos, start int) bool {
+	if pos <= start {
+		return true
+	}
+	switch s[pos-1] {
+	case ' ', '\t', '=', ',', ';', ':', '(', '[', '{':
+		return true
+	default:
+		return false
+	}
+}
+
+func isHTTPHeaderNameByte(b byte) bool {
+	if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+		return true
+	}
+	switch b {
+	case '-', '_', '.', '!', '#', '$', '%', '&', '*', '+', '^', '`', '|', '~':
+		return true
+	default:
+		return false
+	}
+}
+
+// scanHTTPHeaderNameColon scans an RFC 9110 HTTP header field name starting at
+// pos (beginning with an ASCII letter or '_') and returns the index of the
+// terminating ':', or -1 if s[pos:] does not begin with a valid header name.
+func scanHTTPHeaderNameColon(s string, pos int) int {
+	if pos >= len(s) {
+		return -1
+	}
+	c := s[pos]
+	if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
+		return -1
+	}
+	k := pos + 1
+	for k < len(s) && isHTTPHeaderNameByte(s[k]) {
+		k++
+	}
+	if k >= len(s) || s[k] != ':' {
+		return -1
+	}
+	return k
+}
+
+func normalizeAuthFieldName(name string) (string, bool) {
+	if len(name) == 0 || len(name) > 24 {
+		return "", false
+	}
+	var buf [24]byte
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		} else if c == '-' {
+			c = '_'
+		}
+		buf[i] = c
+	}
+	return string(buf[:len(name)]), true
+}
+
+// isColonCredentialFieldName reports whether name (ASCII case-insensitive with
+// '-' normalized to '_') is a credential or auth-secret key that can appear in
+// colon-delimited auth continuations (e.g. `user: secret`, `password: ...`,
+// `response: <hash>`).
+func isColonCredentialFieldName(name string) bool {
+	norm, ok := normalizeAuthFieldName(name)
+	if !ok {
+		return false
+	}
+	switch norm {
+	case "user", "username", "pass", "password", "passwd", "passphrase", "pass_phrase", "pwd",
+		"secret", "token", "auth_token", "access_token", "refresh_token", "id_token",
+		"api_key", "apikey", "client_secret", "credential", "credentials",
+		"bearer", "basic", "digest", "signature",
+		"nonce", "cnonce", "response",
+		"oauth_token", "oauth_signature", "oauth_consumer_key", "oauth_nonce":
+		return true
+	default:
+		return false
+	}
+}
+
+// isEqualsAuthParamFieldName reports whether name is a credential or RFC 7616
+// Digest/OAuth `key=value` auth-parameter name.
+func isEqualsAuthParamFieldName(name string) bool {
+	if isColonCredentialFieldName(name) {
+		return true
+	}
+	norm, ok := normalizeAuthFieldName(name)
+	if !ok {
+		return false
+	}
+	switch norm {
+	case "realm", "opaque", "qop", "nc", "algorithm", "userhash", "uri":
+		return true
+	default:
+		return false
+	}
+}
+
+// isHTTPStatusDiagnosticValue reports whether s[pos:] starts with an HTTP
+// status diagnostic such as "503 Service Unavailable", "401 Unauthorized", or
+// "HTTP/1.1 503 Service Unavailable" (optional horizontal whitespace, optional
+// HTTP/<version> prefix, a 3-digit status code 100-599, followed by whitespace
+// or end-of-line).
+func isHTTPStatusDiagnosticValue(s string, pos int) bool {
+	for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
+		pos++
+	}
+	if pos+6 <= len(s) && strings.EqualFold(s[pos:pos+5], "http/") && s[pos+5] >= '0' && s[pos+5] <= '9' {
+		p := pos + 6
+		for p < len(s) && ((s[p] >= '0' && s[p] <= '9') || s[p] == '.') {
+			p++
+		}
+		if p < len(s) && (s[p] == ' ' || s[p] == '\t') {
+			pos = p
+			for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
+				pos++
+			}
+		}
+	}
+	if pos+3 > len(s) {
+		return false
+	}
+	c0, c1, c2 := s[pos], s[pos+1], s[pos+2]
+	if c0 < '1' || c0 > '5' || c1 < '0' || c1 > '9' || c2 < '0' || c2 > '9' {
+		return false
+	}
+	end := pos + 3
+	return end == len(s) || s[end] == ' ' || s[end] == '\t' || s[end] == '\r' || s[end] == '\n'
+}
+
+// isResponseStatusDiagnosticLine reports whether s[pos:] begins a standalone
+// HTTP response status diagnostic line using either ':' or '=' (for example
+// "Response: 503 Service Unavailable", "Response: HTTP/1.1 503 ...", or
+// "response=503 Service Unavailable").
+func isResponseStatusDiagnosticLine(s string, pos int) bool {
+	const name = "response"
+	if pos+len(name)+1 > len(s) || !strings.EqualFold(s[pos:pos+len(name)], name) {
+		return false
+	}
+	m := pos + len(name)
+	for m < len(s) && (s[m] == ' ' || s[m] == '\t') {
+		m++
+	}
+	return m < len(s) && (s[m] == ':' || s[m] == '=') && isHTTPStatusDiagnosticValue(s, m+1)
+}
+
+// isColonCredentialHeader reports whether s[pos:nameEnd] followed by ':' at
+// colonIdx is a colon-delimited credential field (excluding HTTP status
+// diagnostics like "Response: 503 Service Unavailable").
+func isColonCredentialHeader(s string, pos, nameEnd, colonIdx int) bool {
+	name := s[pos:nameEnd]
+	if !isColonCredentialFieldName(name) {
+		return false
+	}
+	if strings.EqualFold(name, "response") && isHTTPStatusDiagnosticValue(s, colonIdx+1) {
+		return false
+	}
+	return true
+}
+
+// authParamContinuationDelim reports whether s[pos:] begins a non-obs-fold
+// auth-parameter continuation line such as `response="second_secret"`,
+// `cnonce=abc`, `,response="second_secret"`, `user: secret`, or `user:"secret"`,
+// returning its assignment delimiter ('=' or ':'), or 0 if it does not.
+func authParamContinuationDelim(s string, pos int) byte {
+	if pos >= len(s) || startsAuthHeaderAt(s, pos) {
+		return 0
+	}
+	if s[pos] == ',' || s[pos] == ';' {
+		pos++
+		for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
+			pos++
+		}
+		if pos >= len(s) || startsAuthHeaderAt(s, pos) {
+			return 0
+		}
+	}
+	c := s[pos]
+	if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
+		return 0
+	}
+	k := pos + 1
+	for k < len(s) && isHTTPHeaderNameByte(s[k]) {
+		k++
+	}
+	m := k
+	for m < len(s) && (s[m] == ' ' || s[m] == '\t') {
+		m++
+	}
+	if m >= len(s) {
+		return 0
+	}
+	if s[m] == '=' {
+		if isEqualsAuthParamFieldName(s[pos:k]) && !(strings.EqualFold(s[pos:k], "response") && isHTTPStatusDiagnosticValue(s, m+1)) {
+			return '='
+		}
+		return 0
+	}
+	if s[m] == ':' {
+		if isColonCredentialHeader(s, pos, k, m) {
+			return ':'
+		}
+		return 0
+	}
+	return 0
+}
+
+// lineHasBalancedQuotes reports whether the single line starting at pos
+// contains a positive even number of unescaped openQuote bytes (ignoring
+// word-flanked apostrophes when openQuote is '\”), as in
+// `response="first_secret"` or `user:"first_secret"`.
+func lineHasBalancedQuotes(s string, pos int, openQuote byte) bool {
+	if openQuote == 0 {
+		return false
+	}
+	quotes := 0
+	escaped := false
+	for j := pos; j < len(s) && s[j] != '\r' && s[j] != '\n'; j++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if s[j] == '\\' {
+			escaped = true
+			continue
+		}
+		if s[j] == openQuote {
+			if openQuote == '\'' && j > pos && j+1 < len(s) && isASCIIWordByte(s[j-1]) && isASCIIWordByte(s[j+1]) {
+				continue
+			}
+			quotes++
+		}
+	}
+	return quotes > 0 && quotes%2 == 0
+}
+
+// hasSpacedHTTPHeaderPrefix reports whether s[pos:] begins an independent
+// non-auth-parameter header line whose colon is followed by whitespace or
+// end-of-line (e.g. "Host: example.com", "X_Request_ID: abc123", or "Empty:").
+func hasSpacedHTTPHeaderPrefix(s string, pos int) bool {
+	k := scanHTTPHeaderNameColon(s, pos)
+	if k < 0 || isColonCredentialHeader(s, pos, k, k) {
+		return false
+	}
+	return k+1 == len(s) || s[k+1] == ' ' || s[k+1] == '\t' || s[k+1] == '\r' || s[k+1] == '\n'
+}
+
+// hasUnmatchedClosingQuoteAhead scans line-by-line from pos (stopping before a
+// blank line, auth header, or spaced HTTP header) to detect whether openQuote
+// has an unmatched closing quote on the current line or a subsequent
+// continuation line (for example "user:secret_tok_99\n\""). Embedded word
+// apostrophes (e.g. "don't") are ignored when openQuote is '\”.
+func hasUnmatchedClosingQuoteAhead(s string, pos int, openQuote byte) bool {
+	for lineStart := pos; lineStart < len(s); {
+		if s[lineStart] == '\r' || s[lineStart] == '\n' {
+			return false
+		}
+		if startsAuthHeaderAt(s, lineStart) || hasSpacedHTTPHeaderPrefix(s, lineStart) || isResponseStatusDiagnosticLine(s, lineStart) {
+			return false
+		}
+		quotes := 0
+		escaped := false
+		j := lineStart
+		for ; j < len(s) && s[j] != '\r' && s[j] != '\n'; j++ {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if s[j] == '\\' {
+				escaped = true
+				continue
+			}
+			if s[j] == openQuote {
+				if openQuote == '\'' && j > lineStart && j+1 < len(s) && isASCIIWordByte(s[j-1]) && isASCIIWordByte(s[j+1]) {
+					continue
+				}
+				quotes++
+			}
+		}
+		if (lineStart == pos && quotes > 0) || quotes%2 != 0 {
+			return true
+		}
+		if j >= len(s) {
+			return false
+		}
+		if s[j] == '\r' && j+1 < len(s) && s[j+1] == '\n' {
+			j += 2
+		} else {
+			j++
+		}
+		lineStart = j
+	}
+	return false
+}
+
+// looksLikeHTTPHeaderLine reports whether s[pos:] begins an independent HTTP
+// header or labeled diagnostic line (such as "X-Keep: ok", "X_Request_ID: abc",
+// compact "Host:example.com", or a quoted auth header marker) rather than a
+// continuation of an unclosed quoted auth value.
+func looksLikeHTTPHeaderLine(s string, pos int, openQuote byte) bool {
+	if pos >= len(s) {
+		return false
+	}
+	if startsAuthHeaderAt(s, pos) {
+		return true
+	}
+	k := scanHTTPHeaderNameColon(s, pos)
+	if k < 0 {
+		return false
+	}
+	if openQuote != 0 && isColonCredentialHeader(s, pos, k, k) {
+		return false
+	}
+	if k+1 == len(s) || s[k+1] == ' ' || s[k+1] == '\t' || s[k+1] == '\r' || s[k+1] == '\n' {
+		return true
+	}
+	// Reject URL schemes such as "https://..." inside a multiline quoted value.
+	if strings.HasPrefix(s[k:], "://") {
+		return false
+	}
+	// For compact token:value lines with zero whitespace after ':', keep
+	// redacting if openQuote is closed on this line or a following continuation
+	// line (e.g. "user:secret_tok_99\n\"").
+	if openQuote != 0 && hasUnmatchedClosingQuoteAhead(s, pos, openQuote) {
+		return false
+	}
+	return true
+}
+
 // skipHeaderValueEnd consumes an HTTP header value fail-closed through quoted
-// strings, comma/semicolon-separated parameters (e.g. Digest auth), and RFC
-// 7230 obs-fold continuation lines. When the entire header was wrapped in
-// outerQuote, consumption stops before the matching unescaped closing quote so
-// following independent lines remain intact.
+// strings, comma/semicolon-separated parameters (e.g. Digest auth), RFC 7230
+// obs-fold continuation lines, and malformed unclosed multiline quoted auth
+// continuations while stopping before blank lines or independent HTTP headers.
+// When the entire header was wrapped in outerQuote, consumption stops before
+// the matching unescaped closing quote so following independent lines remain
+// intact.
 func skipHeaderValueEnd(s string, start int, outerQuote byte) int {
 	if outerQuote != 0 {
 		escaped := false
@@ -567,6 +920,7 @@ func skipHeaderValueEnd(s string, start int, outerQuote byte) int {
 	}
 	var quote byte
 	escaped := false
+	var continuedDelim byte
 	for j := start; j < len(s); j++ {
 		c := s[j]
 		if c == '\r' || c == '\n' {
@@ -575,9 +929,31 @@ func skipHeaderValueEnd(s string, start int, outerQuote byte) int {
 				next++
 			}
 			if next < len(s) && (s[next] == ' ' || s[next] == '\t') {
+				continuedDelim = 0
 				j = next
 				escaped = false
 				continue
+			}
+			if next < len(s) && s[next] != '\r' && s[next] != '\n' {
+				if isResponseStatusDiagnosticLine(s, next) {
+					return j
+				}
+				if quote != 0 && !looksLikeHTTPHeaderLine(s, next, quote) {
+					delim := authParamContinuationDelim(s, next)
+					if delim != 0 && lineHasBalancedQuotes(s, next, quote) {
+						continuedDelim = delim
+					} else {
+						continuedDelim = 0
+					}
+					j = next - 1
+					escaped = false
+					continue
+				}
+				if continuedDelim != 0 && authParamContinuationDelim(s, next) == continuedDelim {
+					j = next - 1
+					escaped = false
+					continue
+				}
 			}
 			return j
 		}
@@ -599,7 +975,7 @@ func skipHeaderValueEnd(s string, start int, outerQuote byte) int {
 			j++
 			continue
 		}
-		if c == '"' || c == '\'' {
+		if (c == '"' || c == '\'') && canOpenHeaderQuote(s, j, start) {
 			quote = c
 		}
 	}

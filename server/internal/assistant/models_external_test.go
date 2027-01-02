@@ -14,8 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -664,7 +666,7 @@ func TestExternalRelaysFailClosedBeforeTheOldOrdinaryConversationRuns(t *testing
 					changed.External.CredentialState = "missing"
 					setExternalAdvertisement(f, changed)
 				}
-				msg := relayMsg{From: "side", FromTitle: "Sample", Tool: "conversation_send", Text: "sample relay", At: time.Now().UTC()}
+				msg := relay.Message{From: "side", FromTitle: "Sample", Tool: "conversation_send", Text: "sample relay", At: time.Now().UTC()}
 				switch entry {
 				case "conversation tool":
 					out, err := s.toolConversationSend(t.Context(), "side", json.RawMessage(`{"id":"main","text":"sample relay"}`))
@@ -676,16 +678,16 @@ func TestExternalRelaysFailClosedBeforeTheOldOrdinaryConversationRuns(t *testing
 						t.Fatal("an internal relay silently used the old ordinary connection")
 					}
 				case "quiet task notice":
-					s.quiet.pending = map[string]*quietNotice{"sample-task": {todo: Todo{ID: "sample-task", Title: "Sample task", Origin: "main", Quiet: true}, state: "done"}}
+					s.quiet.pending = map[string]*quietNotice{"sample-task": {todo: todobook.Todo{ID: "sample-task", Title: "Sample task", Origin: "main", Quiet: true}, state: "done"}}
 					s.sendQuietNotice("sample-task")
-					if s.queuedFor("main") != 1 {
+					if s.relays.QueueCount("main") != 1 {
 						t.Fatal("a refused quiet task notice did not remain queued")
 					}
 				case "queued relay":
 					s.queueRelay("main", msg)
 					s.drainRelays("server", []proto.Session{{SessionID: "main", Assistant: true, Status: proto.StatusIdle}})
 					waitFor(t, "the refused relay to settle", func() bool { return !drainingNow(s, "main") })
-					if s.queuedFor("main") != 1 {
+					if s.relays.QueueCount("main") != 1 {
 						t.Fatal("a refused queued relay was consumed")
 					}
 				}

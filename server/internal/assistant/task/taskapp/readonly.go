@@ -2,7 +2,6 @@ package taskapp
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -41,21 +40,35 @@ func CheckReadonlyReuse(id, continuesWhy string, askedMode *string, capability s
 	return true, nil
 }
 
-// OwnerReadonlyApproval returns the time of an explicit execute grant made after the read-only dispatch.
-// Ordinary owner engagement is not permission to widen a task: only a live decision row marked grants_execute can
-// authorize the supervisor's writable continuation. Scoped execution decisions are usable only through the matching
-// scope and target check.
+// OwnerReadonlyApproval returns the time of an explicit unscoped owner execute grant made after the read-only
+// dispatch. Ordinary owner engagement is not permission to widen a task: only a live decision row from an owner source
+// (manual, card, thread) marked grants_execute with no execution target or provenance fields may authorize the
+// supervisor's writable continuation. SourceMachine, SourceSession and SourceMessage remain allowed because owner
+// card and relayed decisions record them. Scoped execution decisions authorize only the bound continuation whose
+// scope and target are checked against that grant, never a separate writable task.
 func OwnerReadonlyApproval(rows []db.TodoDecisionRow, readonlyAt time.Time) (time.Time, bool) {
 	if readonlyAt.IsZero() {
 		return time.Time{}, false
 	}
 	for _, row := range rows {
-		if !row.GrantsExecute || row.ExecutionMode != "" || row.SupersededBy != "" || !row.CreatedAt.UTC().After(readonlyAt) {
+		if !row.GrantsExecute || row.SupersededBy != "" || !row.CreatedAt.UTC().After(readonlyAt) || !unscopedOwnerGrant(row) {
 			continue
 		}
 		return row.CreatedAt, true
 	}
 	return time.Time{}, false
+}
+
+// unscopedOwnerGrant reports whether row is an owner-authored execute grant with no execution target or source
+// fields. SourceMachine/SourceSession/SourceMessage identify where an owner answer was recorded and do not scope it.
+func unscopedOwnerGrant(row db.TodoDecisionRow) bool {
+	switch row.Source {
+	case db.DecisionManual, db.DecisionCard, db.DecisionThread:
+	default:
+		return false
+	}
+	return row.ExecutionMode == "" && row.ExecutionSource == "" && row.ExecutionRole == "" &&
+		row.ExecutionLauncher == "" && row.ExecutionHost == "" && row.ExecutionAgent == "" && row.ExecutionWorkspace == ""
 }
 
 // InternalClosedReadonlyEligible only accepts original, internally commissioned reviews.
@@ -191,52 +204,54 @@ func PermissionRank(mode string, readonly bool) int {
 	return 1
 }
 
-// CheckPlanBrief validates a task's brief and fills the defaults used in model-led planning.
-func CheckPlanBrief(title string, goal, continuesWhy *string, continues bool, doneWhen []string, readonly, modelLed bool) (string, error) {
+// CheckPlanBrief fills missing brief fields from the task title and reports non-blocking advisories. Missing
+// description fields never prevent planning or dispatch; no acceptance criteria are invented.
+func CheckPlanBrief(title string, goal, continuesWhy *string, continues bool, doneWhen []string, readonly bool) (string, error) {
 	if continues {
 		if *continuesWhy == "" {
-			if modelLed {
-				*continuesWhy = "continuation"
-				return "", nil
-			}
-			return "", errors.New("continues needs continues_why: one line on why the earlier task stopped and this one takes over")
+			*continuesWhy = "continuation"
 		}
 		return "", nil
 	}
-	if modelLed {
-		if readonly {
-			if *goal == "" {
-				*goal = textfmt.Clip(textfmt.OneLine(title), 200)
-			}
-			return "", nil
-		}
-		if len(doneWhen) == 0 {
-			return fmt.Sprintf("Task %q was planned without done_when criteria (open acceptance); verify results against the prompt before accepting.", title), nil
-		}
-		return "", nil
+	var notes []string
+	if readonly && *goal == "" {
+		*goal = textfmt.Clip(textfmt.OneLine(title), 200)
 	}
-	var missing []string
-	if readonly {
-		if *goal == "" {
-			missing = append(missing, "goal (what the owner gets from it, in one sentence)")
-		}
-	} else if len(doneWhen) == 0 {
-		missing = append(missing, "done_when (at least one result that can be checked)")
+	if *goal == "" {
+		notes = append(notes, "goal was empty; the task title is used as the goal")
 	}
-	if len(missing) == 0 {
-		return "", nil
+	if !readonly && len(doneWhen) == 0 {
+		notes = append(notes, fmt.Sprintf("Task %q was planned without done_when criteria (open acceptance); verify results against the prompt before accepting.", title))
 	}
-	kind := "a writable task"
-	if readonly {
-		kind = "a read-only task"
-	}
-	return "", fmt.Errorf("%s needs %s; nothing was planned. Add them and call task_plan again (a task that takes over from another "+
-		"gives continues and continues_why instead and keeps that task's brief)", kind, strings.Join(missing, " and "))
+	return strings.Join(notes, " "), nil
 }
 
 // ReadonlyContinuationMode applies only to fresh dispatch. A running sandbox never changes mode.
 func ReadonlyContinuationMode(stopped, independent, supervisorWithinCeiling, trusted bool) bool {
 	return stopped && independent && supervisorWithinCeiling && trusted
+}
+
+// AllowReadonlyContinuation reports whether a read-only task may transition to a fresh writable
+// continuation without an owner Start card: either under a clean autonomous supervisor (which may
+// replace an idle predecessor on the same machine within its capability ceiling), or via guided
+// ReadonlyContinuationMode after confirming the predecessor is stopped.
+func AllowReadonlyContinuation(
+	autonomousAllowed, independent, supervisorWithinCeiling, hasActiveAgent bool,
+	stopPresence func() (proto.Session, bool, bool, error),
+	trusted func() bool,
+) bool {
+	if autonomousAllowed && independent && supervisorWithinCeiling {
+		return true
+	}
+	_, stopped, listed, err := stopPresence()
+	return ReadonlyContinuationMode(listed && stopped && err == nil && !hasActiveAgent, independent, supervisorWithinCeiling, trusted())
+}
+
+// ReadonlyPlanAutoStartAllowed reports whether a task_plan containing a read-only to writable scope
+// change may proceed to audited automatic start: either through guided fleet autonomy (eligible) or
+// through a clean autonomous supervisor whose read-only continuations are all approved (!hardGate && fresh).
+func ReadonlyPlanAutoStartAllowed(readonlyChange, eligible, hardGate, fresh, autonomousAllowed bool) bool {
+	return !readonlyChange || eligible || (!hardGate && fresh && autonomousAllowed)
 }
 
 type auditedStartKey struct{}
@@ -270,6 +285,38 @@ func RecordNoReportChannel(existing []string, machine, session string, hasChanne
 		return existing
 	}
 	return append(slices.Clone(existing), key)
+}
+
+// RecordVerifiedReportChannel updates the set of worker session keys ("<machine>/<session>")
+// positively verified at dispatch to have a scoped reporting entry (MCP or a verified CLI
+// executable). When hasChannel is false, the session is removed from the positive set.
+// Omitted or unmarked sessions remain unverified (fail-closed).
+func RecordVerifiedReportChannel(existing []string, machine, session string, hasChannel bool) []string {
+	if machine == "" || session == "" {
+		return existing
+	}
+	key := machine + "/" + session
+	if !hasChannel {
+		out := slices.DeleteFunc(slices.Clone(existing), func(s string) bool { return s == key })
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	}
+	if slices.Contains(existing, key) {
+		return existing
+	}
+	return append(slices.Clone(existing), key)
+}
+
+// HasVerifiedReportChannel reports whether (machine, session) has positive dispatch-time
+// verification of a scoped reporting channel and is not marked as lacking one.
+func HasVerifiedReportChannel(verifiedSessions, noReportSessions []string, machine, session string) bool {
+	if machine == "" || session == "" {
+		return false
+	}
+	key := machine + "/" + session
+	return slices.Contains(verifiedSessions, key) && !slices.Contains(noReportSessions, key)
 }
 
 // AllWorkersConfirmedNoReportChannel reports whether a read-only task's non-review
@@ -338,75 +385,6 @@ func HasPriorNonReviewWorker(n int, at func(int) (sessionID string, dismissed, s
 		}
 	}
 	return false
-}
-
-// ValidateSupervisorFindingsSupplement validates a controlled supervisor-verified
-// findings supplement on task_review(verdict="findings") when a read-only worker
-// finished without a working report_to_supervisor channel (#39513). Version 0 or 1
-// (without dispositions) is accepted so callers conform to task_review's pinned
-// findings_review JSON schema (minimum: 1). It returns supplement=false when neither
-// supplement field is set so normal disposition review runs unchanged.
-func ValidateSupervisorFindingsSupplement(reason string, hasFindings bool, version uint64, hasDispositions bool, closed, readonly, hasSupervision, hasPriorWorker, hasExistingReport bool) (supplement bool, cleanReason string, err error) {
-	cleanReason = textfmt.Clip(textfmt.OneLine(reason), 500)
-	if cleanReason == "" && !hasFindings {
-		return false, "", nil
-	}
-	if version > 1 || hasDispositions {
-		return true, "", errors.New("supplementing findings for an unavailable report channel cannot be combined with dispositions or version > 1; record findings first, then review them if non-empty")
-	}
-	if cleanReason == "" {
-		return true, "", errors.New("report_channel_unavailable_reason is required when recording supervisor-verified findings")
-	}
-	if !hasFindings {
-		return true, "", errors.New("findings is required when recording supervisor-verified findings (use findings: [] for a clean report)")
-	}
-	if closed {
-		return true, "", errors.New("cannot record findings on a closed task")
-	}
-	if !readonly {
-		return true, "", errors.New("supervisor findings supplement is allowed only for read-only tasks")
-	}
-	if !hasSupervision {
-		return true, "", errors.New("task has no supervision ledger")
-	}
-	if hasExistingReport {
-		return true, "", errors.New("this task already has a findings report; review its current version instead")
-	}
-	if !hasPriorWorker {
-		return true, "", errors.New("cannot supplement findings before a worker has run on this task")
-	}
-	return true, cleanReason, nil
-}
-
-// EnsureWorkersNotExecuting checks that no active non-review, non-failed worker is
-// currently executing or has queued input before supervisor findings supplementation.
-// Fails closed when live session inspection fails.
-func EnsureWorkersNotExecuting(n int, at func(int) (isReview, startFailed bool, machine, session string),
-	queued func(session string) int,
-	sessions func(machine string) ([]proto.Session, error),
-	reportedDone func(machine string, c proto.Session) (time.Time, bool),
-	shortID func(string) string,
-) error {
-	for i := range n {
-		isReview, startFailed, machine, session := at(i)
-		if isReview || startFailed || session == "" {
-			continue
-		}
-		if queued(session) > 0 {
-			return fmt.Errorf("cannot supplement findings while worker %s has queued input; wait for it to finish", shortID(session))
-		}
-		list, err := sessions(machine)
-		if err != nil {
-			return fmt.Errorf("cannot supplement findings: unable to confirm worker %s is not executing (%v)", shortID(session), err)
-		}
-		_, executing := ParkPresence(list, session, func(c proto.Session) (time.Time, bool) {
-			return reportedDone(machine, c)
-		})
-		if executing {
-			return fmt.Errorf("cannot supplement findings while worker %s on %s is still executing; wait for it to stop", shortID(session), machine)
-		}
-	}
-	return nil
 }
 
 // SharedChildLeader resolves a unique non-ambiguous direction leader across children.
@@ -494,119 +472,6 @@ func DeleteKeysCopy[V any](existing map[string]V, keys []string) (map[string]V, 
 		delete(next, k)
 	}
 	return next, next != nil
-}
-
-// StaleReportFloor computes the minimum ReportedAt timestamp when re-confirming a stale
-// investigation report across a reopen and any active linked agents.
-func StaleReportFloor(reportedAt time.Time, reopenedAt *time.Time, n int, activeAt func(int) (active bool, linkedAt time.Time)) time.Time {
-	if reopenedAt != nil && reportedAt.Before(*reopenedAt) {
-		reportedAt = *reopenedAt
-	}
-	for i := range n {
-		if active, linkedAt := activeAt(i); active && linkedAt.After(reportedAt) {
-			reportedAt = linkedAt
-		}
-	}
-	return reportedAt
-}
-
-// InvestigationReportCurrentGeneration reports whether a recorded investigation report
-// matches the current supervision round, reopen timestamp, and active agents.
-func InvestigationReportCurrentGeneration(version uint64, reportRound, supRound int, reportedAt, restartAt time.Time, reopenedAt *time.Time, workerMachine, workerSession string, n int, agentAt func(int) (active bool, linkedAt time.Time, machine, session string)) bool {
-	if version == 0 || reportRound != supRound {
-		return false
-	}
-	if reopenedAt != nil && reportedAt.Before(*reopenedAt) && !reopenedAt.Equal(restartAt) && !reopenedAt.Equal(restartAt.Truncate(time.Microsecond)) {
-		return false
-	}
-	for i := range n {
-		active, linkedAt, machine, session := agentAt(i)
-		if active && linkedAt.After(reportedAt) && (machine != workerMachine || session != workerSession) {
-			return false
-		}
-	}
-	return true
-}
-
-// HasLaterWorkerAgent reports whether any agent record (including released or dismissed
-// replacement workers) was linked after reportedAt by a different session.
-func HasLaterWorkerAgent(reportedAt time.Time, workerMachine, workerSession string, n int, agentAt func(int) (linkedAt time.Time, machine, session string)) bool {
-	for i := range n {
-		linkedAt, machine, session := agentAt(i)
-		if linkedAt.After(reportedAt) && (machine != workerMachine || session != workerSession) {
-			return true
-		}
-	}
-	return false
-}
-
-// ReviewFindingDispositions validates and cleans submitted finding dispositions against
-// the recorded finding IDs, returning the wait-bound IDs and any undisposed finding IDs.
-func ReviewFindingDispositions(itemIDs []string, nDisp int,
-	dispAt func(int) (id, followUp string, followUps []string, waitTarget, done, drop, needsUser string),
-	storeAt func(itemIdx int, followUp string, followUps []string, waitTarget, done, drop, needsUser string),
-) (waitIDs, missing []string, err error) {
-	seen := make(map[string]bool, nDisp)
-	explicitDisposed := make(map[string]bool, nDisp)
-	waitByItem := make([]string, len(itemIDs))
-	for i := range nDisp {
-		id, followUp, followUps, waitTarget, done, drop, needsUser := dispAt(i)
-		idx := slices.Index(itemIDs, id)
-		if idx < 0 || seen[id] {
-			return nil, nil, fmt.Errorf("unknown or repeated investigation finding %q", id)
-		}
-		seen[id] = true
-		var explicit bool
-		followUp, followUps, waitTarget, done, drop, needsUser, explicit, err = CleanFindingDisposition(
-			id, followUp, followUps, waitTarget, done, drop, needsUser,
-		)
-		if err != nil {
-			return nil, nil, err
-		}
-		if explicit {
-			explicitDisposed[id] = true
-		}
-		waitByItem[idx] = waitTarget
-		storeAt(idx, followUp, followUps, waitTarget, done, drop, needsUser)
-	}
-	for i, id := range itemIDs {
-		if waitByItem[i] != "" {
-			waitIDs = append(waitIDs, id)
-		}
-		if !explicitDisposed[id] {
-			missing = append(missing, id)
-		}
-	}
-	return waitIDs, missing, nil
-}
-
-// CollectUndisposedFindings returns undisposed finding labels and whether a single external park target covered one.
-func CollectUndisposedFindings(n int, hasExternalPark bool, parkTarget string,
-	at func(int) (id, summary, waitTarget string, covered bool),
-) (missing []string, parkCoversOne bool) {
-	waitUsed := false
-	for i := range n {
-		id, summary, waitTarget, covered := at(i)
-		if covered {
-			continue
-		}
-		if waitTarget != "" && hasExternalPark && !waitUsed && waitTarget == parkTarget {
-			waitUsed, parkCoversOne = true, true
-			continue
-		}
-		missing = append(missing, id+" ("+summary+")")
-	}
-	return missing, parkCoversOne
-}
-
-// SupervisorFindingsSupplementReply formats the supervisor confirmation message after
-// recording supervisor-verified findings for a read-only task whose worker lacked a
-// working report channel.
-func SupervisorFindingsSupplementReply(version uint64, count int) string {
-	if count == 0 {
-		return fmt.Sprintf("Recorded and confirmed supervisor-verified clean findings (version %d) after an unavailable worker report channel. You may now proceed with task_review(verdict=\"accepted\").", version)
-	}
-	return fmt.Sprintf("Recorded %d supervisor-verified finding(s) as version %d after an unavailable worker report channel. Review and dispose of every finding with task_review(verdict=\"findings\", findings_review={version: %d, dispositions: [...]}) before closing.", count, version, version)
 }
 
 // ParentCloseoutKey builds the canonical idempotency key for a parent's terminal child set,

@@ -73,6 +73,10 @@ type LaunchDraftInput struct {
 	// ReadonlyElsewhere lets read-only work whose role has no Agent that enforces it on this computer run on another one
 	// there that does (ReadonlyFallbackOutsideRole). It never makes the work writable. Never read from a request.
 	ReadonlyElsewhere bool `json:"-"`
+	// PipelineReview marks the review or verification of a trusted collaboration pipeline. It runs on the Agent it is
+	// configured with: held to read-only where that Agent can be, else by its instructions alone (ReadonlyModeInstructions).
+	// The caller decides it, never a request: a visitor's, an inbox's or an explicitly read-only task keeps the hard guard.
+	PipelineReview bool `json:"-"`
 }
 
 // LaunchDefaultsInput carries one defaults layer (SpaceDefault, ModelConfig, or parent Custody) into launchadapt.Facts.
@@ -210,8 +214,13 @@ type ResolvedLaunchWire struct {
 	ReadonlyFallback    *ReadonlyFallbackWire      `json:"readonly_fallback,omitempty"`
 	Sources             LaunchSourcesWire          `json:"sources"`
 	Notices             []LaunchNoticeWire         `json:"notices,omitempty"`
-	// ReadonlyMode records the assistant policy at launch resolution. Empty and unknown values retain sandbox enforcement.
+	// ReadonlyMode records the assistant policy at launch resolution, or for a pipeline review what really holds its Agent
+	// back. Empty and unknown values retain sandbox enforcement.
 	ReadonlyMode string `json:"readonly_mode,omitempty"`
+	// PipelineReview is the draft's: a computer that refuses to enforce read-only leaves the review to its instructions.
+	PipelineReview bool `json:"-"`
+	// ReviewModeLimit is the most a review on instructions alone may start in, the mode of the work it reviews.
+	ReviewModeLimit string `json:"-"`
 }
 
 // TaskCardBody carries a task wake or the launch binding recorded before its session exists.
@@ -462,52 +471,52 @@ func claudeModelMatchesTier(model, tier string) bool {
 	return matched
 }
 
+// ReadonlyModeInstructions is the ReadonlyMode of a pipeline review whose own Agent cannot be held to read-only on its
+// computer: only its instructions keep it from writing. A hub from before this value reads it as enforced.
+const ReadonlyModeInstructions = "instructions"
+
 // WithReadonlyMode records the assistant policy without changing the other resolved choices.
+// Deprecated: assistant.readonly_mode is retired; read-only tasks always use prompt constraints.
 func (r ResolvedLaunchWire) WithReadonlyMode(mode string) ResolvedLaunchWire {
 	r.ReadonlyMode = mode
 	return r
 }
 
-// FollowReadonlyMode records the policy for an Agent that replaces or resumes the one launched as prior (zero: nothing
-// recorded). Only work that already ran on instructions alone follows the setting. Every other launch keeps an empty
-// mode, which is enforced. A session that resumes although its launch could not be resolved again names no capability,
-// and keeps the guard that prior needs.
-func (r ResolvedLaunchWire) FollowReadonlyMode(prior ResolvedLaunchWire, setting string) ResolvedLaunchWire {
-	if prior.PromptOnlyReadonly() {
-		r, prior = r.WithReadonlyMode(setting), prior.WithReadonlyMode(setting)
+// FollowReadonlyMode preserves compatibility for callers replacing or resuming an Agent launched as prior.
+// Hard read-only enforcement is retired, so follow-ups keep prompt-based read-only constraints without enforcing
+// node-side hard read-only guards.
+func (r ResolvedLaunchWire) FollowReadonlyMode(prior ResolvedLaunchWire, _ string) ResolvedLaunchWire {
+	if prior.ReadonlyMode == ReadonlyModeInstructions && r.ReadonlyMode == "" {
+		r.ReadonlyMode = ReadonlyModeInstructions
 	}
-	if r.Capability == "" && prior.EnforcesReadonly() {
+	if r.Capability == "" && prior.Capability == "readonly" {
 		r.Capability = prior.Capability
 	}
 	return r
 }
 
-// PromptOnlyReadonly reports whether a read-only Claude Code or Codex launch explicitly uses instructions alone.
-// Other read-only launches require hard protection.
+// PromptOnlyReadonly reports whether a resolved read-only launch uses prompt instructions without hard runtime
+// enforcement. Every read-only launch is now prompt-constrained.
 func (r ResolvedLaunchWire) PromptOnlyReadonly() bool {
-	return r.Capability == "readonly" && r.ReadonlyMode == "prompt" && (r.Runtime == "claude" || r.Runtime == "codex")
+	return r.Capability == "readonly"
 }
 
 // EnforcesReadonly reports whether the resolved readonly capability requires the node's hard dispatch guard.
+// Hard read-only dispatch enforcement is retired; read-only work uses prompt instructions and normal permissions.
 func (r ResolvedLaunchWire) EnforcesReadonly() bool {
-	return r.Capability == "readonly" && !r.PromptOnlyReadonly()
+	return false
 }
 
-// TaskEnforcesReadonly keeps a missing resolved snapshot fail closed and shares launch and card policy.
-func TaskEnforcesReadonly(readonly bool, r *ResolvedLaunchWire) bool {
-	return readonly && (r == nil || r.EnforcesReadonly())
+// TaskEnforcesReadonly reports whether a task requires the node's hard read-only dispatch guard.
+// Hard read-only dispatch enforcement is retired; read-only work uses prompt instructions and normal permissions.
+func TaskEnforcesReadonly(_ bool, _ *ResolvedLaunchWire) bool {
+	return false
 }
 
 // ApplyToParams writes r onto node session.start params (exec turn + legacy compat fields)
 // and returns the effective legacy launcher name for fingerprint stamping.
 func (r ResolvedLaunchWire) ApplyToParams(params map[string]any, modeSupported bool) string {
-	// The legacy permission mode does not express the capability: a readonly Claude task may deliberately start in
-	// bypassPermissions while the hub still holds a readonly ceiling. Clear stale markers before resumes too.
-	if r.EnforcesReadonly() {
-		params["enforce_readonly"] = true
-	} else {
-		delete(params, "enforce_readonly")
-	}
+	delete(params, "enforce_readonly")
 	if resume, _ := params["resume_session_id"].(string); resume != "" {
 		if r.Runtime != "" {
 			params["exec"] = proto.ExecTurn{Spec: r.ExecSpec()}

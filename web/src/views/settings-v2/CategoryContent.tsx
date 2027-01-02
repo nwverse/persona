@@ -53,6 +53,7 @@ export interface CategoryNavigationOptions {
 export interface CategoryContentProps {
   category: V2CategoryId;
   sub: string | null;
+  anchor?: string;
   isRecoverySubpage: boolean;
   isAdmissionSubpage?: boolean;
   modelsPage: ModelsPage;
@@ -76,6 +77,7 @@ export interface CategoryContentProps {
 function CategoryPage({
   category,
   sub,
+  anchor,
   isRecoverySubpage,
   isAdmissionSubpage = false,
   modelsPage,
@@ -101,10 +103,11 @@ function CategoryPage({
     case "general":
       return <GeneralPage onModel={() => onNavigate("models", { sub: "translate", view: "uses" })} />;
     case "appearance":
-      return <AppearancePage onOpenInterfaceLayout={() => onNavigate("interface-layout")} />;
+      return <AppearancePage manager={linkedManager} onOpenInterfaceLayout={() => onNavigate("interface-layout")} />;
     case "interface-layout":
       return (
         <InterfaceLayoutPage
+          targetAnchor={anchor}
           onNavigate={(route: SettingsV2Route, opts) =>
             onNavigate(route.category, {
               sub: route.integrationSub,
@@ -202,7 +205,7 @@ function CategoryPage({
         />
       );
     case "labs":
-      return <LabsPage />;
+      return <LabsPage manager={linkedManager} />;
     default:
       return null;
   }

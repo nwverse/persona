@@ -252,7 +252,7 @@ func TestSessionsPatchOnlyOnWhatTheManagerHolds(t *testing.T) {
 				case "notify":
 					n.notifyList(s.list, false)
 				case "publish":
-					n.publish(s.list, false)
+					n.publisher().Publish(s.list, false)
 				case "list":
 					list()
 				case "reconnect":
@@ -291,16 +291,12 @@ func TestSessionsPatchOnlyOnWhatTheManagerHolds(t *testing.T) {
 // resync hands the node the manager's sessions.resync and waits for the list push it starts.
 func resync(t *testing.T, n *Node) {
 	t.Helper()
-	n.listPush.mu.Lock()
-	before := n.listPush.pushed
-	n.listPush.mu.Unlock()
+	before := n.listPush.Pushed()
 	if !n.onSessionsResync(nodeproto.EventSessionsResync) {
 		t.Fatal("sessions.resync not taken")
 	}
 	waitFor(t, "the list pushed after the resync", func() bool {
-		n.listPush.mu.Lock()
-		defer n.listPush.mu.Unlock()
-		return n.listPush.pushed > before && !n.listPush.building
+		return n.listPush.Pushed() > before && !n.listPush.Building()
 	})
 }
 
@@ -347,11 +343,11 @@ func BenchmarkSendSessionsPatch(b *testing.B) {
 			n.peer = rpc.New("n", io.Discard)
 			n.managerListPatch.Store(true)
 			list := sentRows(rows)
-			n.sendSessions(list, false, false, 0)
+			n.sent.Send(n.peer, list, false, n.managerListPatch.Load(), false, &n.outsideListGen, 0)
 			b.ReportAllocs()
 			for b.Loop() {
 				list[0].Rev++
-				n.sendSessions(list, false, false, 0)
+				n.sent.Send(n.peer, list, false, n.managerListPatch.Load(), false, &n.outsideListGen, 0)
 			}
 		})
 	}

@@ -165,13 +165,15 @@ func TestFeedRoutedOnlyPageLiveCardAndForwardRetention(t *testing.T) {
 		}
 	}
 
-	routedBody := []byte(`{"from":"assistant","text":"Routed update to task"}`)
+	routedBody := []byte(`{"new_agent":"sess-1","new_agent_machine":"mac-1","text":"Routed update to task"}`)
+	assistantRoutedBody := []byte(`{"from":"assistant","text":"[Persona PR Event — automated hub notification, not a user instruction]"}`)
 	fwdBody := []byte(`{"inbox_item":"inbox-1","todo_forward_status":"forwarded","text":"Inbox auto-forward (forwarded)"}`)
 	feedRows := []db.FeedRow{
 		{ID: "routed_auto", Conversation: "conv_routed", At: now.Add(-60 * time.Second), Kind: "routed", Ref: "todo_auto", Body: routedBody},
 		{ID: "routed_human", Conversation: "conv_routed", At: now.Add(-50 * time.Second), Kind: "routed", Ref: "todo_human", Body: routedBody},
 		{ID: "routed_owner_req", Conversation: "conv_routed", At: now.Add(-40 * time.Second), Kind: "routed", Ref: "todo_owner_req", Body: routedBody},
 		{ID: "routed_legacy", Conversation: "conv_routed", At: now.Add(-30 * time.Second), Kind: "routed", Ref: "todo_legacy", Body: routedBody},
+		{ID: "routed_assistant_owner", Conversation: "conv_routed", At: now.Add(-25 * time.Second), Kind: "routed", Ref: "todo_owner_req", Body: assistantRoutedBody},
 		{ID: "fwd_auto", Conversation: "conv_routed", At: now.Add(-20 * time.Second), Kind: "routed", Ref: "todo_auto", Body: fwdBody},
 		{ID: "fwd_human", Conversation: "conv_routed", At: now.Add(-15 * time.Second), Kind: "routed", Ref: "todo_human", Body: fwdBody},
 		{ID: "fwd_owner_req", Conversation: "conv_routed", At: now.Add(-10 * time.Second), Kind: "routed", Ref: "todo_owner_req", Body: fwdBody},
@@ -198,10 +200,11 @@ func TestFeedRoutedOnlyPageLiveCardAndForwardRetention(t *testing.T) {
 		{"routed_human", timelinewire.TimelineEntryClassActiveTaskCard, timelinewire.TimelineEligibilityLockedOutside, timelinewire.TimelineLockReasonOwnerContent},
 		{"routed_owner_req", timelinewire.TimelineEntryClassActiveTaskCard, timelinewire.TimelineEligibilityLockedOutside, timelinewire.TimelineLockReasonOwnerContent},
 		{"routed_legacy", timelinewire.TimelineEntryClassActiveTaskCard, timelinewire.TimelineEligibilityLockedOutside, timelinewire.TimelineLockReasonUnknown},
+		{"routed_assistant_owner", timelinewire.TimelineEntryClassSupervision, timelinewire.TimelineEligibilityMovable, ""},
 		{"fwd_auto", timelinewire.TimelineEntryClassInboxAutoForward, timelinewire.TimelineEligibilityMovable, ""},
-		{"fwd_human", timelinewire.TimelineEntryClassInboxAutoForward, timelinewire.TimelineEligibilityLockedOutside, timelinewire.TimelineLockReasonOwnerContent},
-		{"fwd_owner_req", timelinewire.TimelineEntryClassInboxAutoForward, timelinewire.TimelineEligibilityLockedOutside, timelinewire.TimelineLockReasonOwnerContent},
-		{"fwd_legacy", timelinewire.TimelineEntryClassInboxAutoForward, timelinewire.TimelineEligibilityLockedOutside, timelinewire.TimelineLockReasonUnknown},
+		{"fwd_human", timelinewire.TimelineEntryClassInboxAutoForward, timelinewire.TimelineEligibilityMovable, ""},
+		{"fwd_owner_req", timelinewire.TimelineEntryClassInboxAutoForward, timelinewire.TimelineEligibilityMovable, ""},
+		{"fwd_legacy", timelinewire.TimelineEntryClassInboxAutoForward, timelinewire.TimelineEligibilityMovable, ""},
 	}
 	for _, tc := range checks {
 		got := findTimelineEntry(t, resp.TimelineEntries, tc.id)
@@ -291,7 +294,7 @@ func TestFeedHistoryAndLivePresentedPlanRecoveryParity(t *testing.T) {
 		t.Fatalf("lazy-loaded task entry = %+v, want settled_dispatch/movable after planPresentation", gotLazy)
 	}
 
-	// Creating a plan via the real task_plan tool triggers appendFeed -> broadcastFeedItem, proving real live
+	// Creating a plan via the real task_plan tool appends the feed item -> broadcastFeedItem, proving real live
 	// push metadata matches a negotiated HTTP history read byte-for-byte.
 	if _, err := runToolJSON(t, s, "conv_live", "task_plan", map[string]any{
 		"tasks": []map[string]any{{
@@ -411,5 +414,91 @@ func TestLiveBroadcastTimeoutPreservesOriginalContextAndConservativeMeta(t *test
 	}
 	if len(taskCap.ev.TimelineEntries) != 1 || taskCap.ev.TimelineEntries[0].Eligibility != timelinewire.TimelineEligibilityLockedOutside {
 		t.Fatalf("timed-out live projection must fail closed: %+v", taskCap.ev.TimelineEntries)
+	}
+}
+
+func TestFeedRoutedAndForwardApplyPlanEvidenceAndLockMissingTodo(t *testing.T) {
+	store, _, s := newProjectionTestService(t)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Second)
+	doneAt := now.Add(-2 * time.Minute)
+
+	// Plan-linked autonomous done todo whose plan carries owner_started=true must lock both routed and forward rows.
+	if err := store.CreateTodo(ctx, db.TodoRow{
+		ID: "todo_plan_owner", Title: "Owner started plan task", Origin: "conv_plan_routed", PlanID: "plan_owner_ev",
+		ItemType: db.ItemTypeTask, Audience: db.AudienceAutonomous,
+		CreatedAt: doneAt.Add(-time.Minute), UpdatedAt: doneAt, DoneAt: &doneAt, DoneBy: db.DoneByAuto,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	planTasks, err := json.Marshal([]map[string]any{{
+		"todo_id":       "todo_plan_owner",
+		"title":         "Owner started plan task",
+		"audience":      "autonomous",
+		"owner_started": true,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateTaskPlan(ctx, db.TaskPlanRow{
+		ID: "plan_owner_ev", Conversation: "conv_plan_routed", State: "started",
+		Tasks: planTasks, CreatedAt: doneAt.Add(-time.Minute), UpdatedAt: doneAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	routedBody := []byte(`{"new_agent":"sess-1","new_agent_machine":"mac-1","text":"Routed update to plan task"}`)
+	assistantRoutedBody := []byte(`{"from":"assistant","text":"(Supervision: acceptance failed, rework round 1/10)"}`)
+	fwdBody := []byte(`{"inbox_item":"inbox-1","todo_forward_status":"forwarded","text":"Inbox auto-forward (forwarded)"}`)
+	queuedBody := []byte(`{"inbox_item":"inbox-2","todo_forward_status":"queued","text":"Inbox auto-forward (queued)"}`)
+	resumedBody := []byte(`{"inbox_item":"inbox-3","todo_forward_status":"resumed","text":"Inbox auto-forward (resumed)"}`)
+	failedBody := []byte(`{"inbox_item":"inbox-4","todo_forward_status":"failed","text":"Inbox auto-forward (failed)"}`)
+	fallbackBody := []byte(`{"inbox_item":"inbox-5","todo_forward_status":"fallback","text":"Inbox auto-forward (fallback)"}`)
+	uncertainBody := []byte(`{"inbox_item":"inbox-6","todo_forward_status":"uncertain","text":"Inbox auto-forward (uncertain)"}`)
+	emptyBody := []byte(`{"inbox_item":"inbox-7","todo_forward_status":""}`)
+	unknownBody := []byte(`{"inbox_item":"inbox-8","todo_forward_status":"future_status"}`)
+	feedRows := []db.FeedRow{
+		{ID: "routed_plan_owner", Conversation: "conv_plan_routed", At: now.Add(-40 * time.Second), Kind: "routed", Ref: "todo_plan_owner", Body: routedBody},
+		{ID: "routed_plan_assistant", Conversation: "conv_plan_routed", At: now.Add(-35 * time.Second), Kind: "routed", Ref: "todo_plan_owner", Body: assistantRoutedBody},
+		{ID: "fwd_plan_owner", Conversation: "conv_plan_routed", At: now.Add(-30 * time.Second), Kind: "routed", Ref: "todo_plan_owner", Body: fwdBody},
+		{ID: "fwd_missing_todo", Conversation: "conv_plan_routed", At: now.Add(-20 * time.Second), Kind: "routed", Ref: "todo_does_not_exist", Body: fwdBody},
+		{ID: "fwd_empty_ref", Conversation: "conv_plan_routed", At: now.Add(-10 * time.Second), Kind: "routed", Ref: "", Body: queuedBody},
+		{ID: "fwd_resumed_owner", Conversation: "conv_plan_routed", At: now.Add(-9 * time.Second), Kind: "routed", Ref: "todo_plan_owner", Body: resumedBody},
+		{ID: "fwd_failed", Conversation: "conv_plan_routed", At: now.Add(-8 * time.Second), Kind: "routed", Ref: "todo_plan_owner", Body: failedBody},
+		{ID: "fwd_fallback", Conversation: "conv_plan_routed", At: now.Add(-7 * time.Second), Kind: "routed", Ref: "todo_plan_owner", Body: fallbackBody},
+		{ID: "fwd_uncertain", Conversation: "conv_plan_routed", At: now.Add(-6 * time.Second), Kind: "routed", Ref: "todo_plan_owner", Body: uncertainBody},
+		{ID: "fwd_empty_status", Conversation: "conv_plan_routed", At: now.Add(-5 * time.Second), Kind: "routed", Ref: "todo_plan_owner", Body: emptyBody},
+		{ID: "fwd_unknown_status", Conversation: "conv_plan_routed", At: now.Add(-4 * time.Second), Kind: "routed", Ref: "todo_plan_owner", Body: unknownBody},
+	}
+	for _, row := range feedRows {
+		if err := store.AppendFeed(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	resp := readFeedTimelineMeta(t, s, "conv_plan_routed")
+	checks := []struct {
+		id        string
+		wantClass timelinewire.TimelineEntryClass
+		wantElig  timelinewire.TimelineEligibility
+		wantLock  timelinewire.TimelineLockReason
+	}{
+		{"routed_plan_owner", timelinewire.TimelineEntryClassActiveTaskCard, timelinewire.TimelineEligibilityLockedOutside, timelinewire.TimelineLockReasonOwnerContent},
+		{"routed_plan_assistant", timelinewire.TimelineEntryClassSupervision, timelinewire.TimelineEligibilityMovable, ""},
+		{"fwd_plan_owner", timelinewire.TimelineEntryClassInboxAutoForward, timelinewire.TimelineEligibilityMovable, ""},
+		{"fwd_missing_todo", timelinewire.TimelineEntryClassInboxAutoForward, timelinewire.TimelineEligibilityMovable, ""},
+		{"fwd_empty_ref", timelinewire.TimelineEntryClassInboxAutoForward, timelinewire.TimelineEligibilityMovable, ""},
+		{"fwd_resumed_owner", timelinewire.TimelineEntryClassInboxAutoForward, timelinewire.TimelineEligibilityMovable, ""},
+		{"fwd_failed", timelinewire.TimelineEntryClassInboxAutoForward, timelinewire.TimelineEligibilityLockedOutside, timelinewire.TimelineLockReasonFailureOrAlert},
+		{"fwd_fallback", timelinewire.TimelineEntryClassInboxAutoForward, timelinewire.TimelineEligibilityLockedOutside, timelinewire.TimelineLockReasonUnconfirmed},
+		{"fwd_uncertain", timelinewire.TimelineEntryClassInboxAutoForward, timelinewire.TimelineEligibilityLockedOutside, timelinewire.TimelineLockReasonUnconfirmed},
+		{"fwd_empty_status", timelinewire.TimelineEntryClassInboxAutoForward, timelinewire.TimelineEligibilityLockedOutside, timelinewire.TimelineLockReasonUnconfirmed},
+		{"fwd_unknown_status", timelinewire.TimelineEntryClassInboxAutoForward, timelinewire.TimelineEligibilityLockedOutside, timelinewire.TimelineLockReasonUnknown},
+	}
+	for _, tc := range checks {
+		got := findTimelineEntry(t, resp.TimelineEntries, tc.id)
+		if got.ClassID != tc.wantClass || got.Eligibility != tc.wantElig || got.LockReason != tc.wantLock {
+			t.Fatalf("%s = %q/%q/%q, want %q/%q/%q", tc.id, got.ClassID, got.Eligibility, got.LockReason, tc.wantClass, tc.wantElig, tc.wantLock)
+		}
 	}
 }

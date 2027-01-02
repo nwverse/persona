@@ -3,10 +3,12 @@ package assistant
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/watchstall"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -24,45 +26,41 @@ import (
 const (
 	// parkCoveredBy is the waiting_on value for a parked task whose wait is the covering task's terminal state.
 	parkCoveredBy = "covered_by"
-
-	coveredByWakesKey = "assistant.covered_by_wakes"
 )
-
-type coveredByWakeMarker = db.CoveredByWakeMarker
 
 // validateCoveredByTarget checks a task_review covered_by_todo_id argument against current state. The target must
 // exist, differ from the source and be open (not done, cancelled or start-failed). A live Agent is expected in the
 // product case but is not a hard refusal: a covering task can be between turns when the supervisor registers it.
 // Cycles through existing covered_by edges are refused.
-func (s *Service) validateCoveredByTarget(sourceID, targetID string) (Todo, error) {
+func (s *Service) validateCoveredByTarget(sourceID, targetID string) (todobook.Todo, error) {
 	targetID = strings.TrimSpace(targetID)
 	if targetID == "" {
-		return Todo{}, fmt.Errorf("covered_by_todo_id requires a task id")
+		return todobook.Todo{}, fmt.Errorf("covered_by_todo_id requires a task id")
 	}
 	if targetID == sourceID {
-		return Todo{}, fmt.Errorf("covered_by_todo_id %q must name another task, not the task being reviewed", targetID)
+		return todobook.Todo{}, fmt.Errorf("covered_by_todo_id %q must name another task, not the task being reviewed", targetID)
 	}
-	target, ok := s.todoNow(targetID)
+	target, ok := s.book().Now(targetID)
 	if !ok {
-		return Todo{}, fmt.Errorf("covered_by_todo_id %q does not exist", targetID)
+		return todobook.Todo{}, fmt.Errorf("covered_by_todo_id %q does not exist", targetID)
 	}
 	if target.DoneAt != nil || target.Cancelled() || target.StartError != "" {
-		return Todo{}, fmt.Errorf("covered_by_todo_id %q (%q) is already closed; name an open task that is carrying the remaining work", targetID, target.Title)
+		return todobook.Todo{}, fmt.Errorf("covered_by_todo_id %q (%q) is already closed; name an open task that is carrying the remaining work", targetID, target.Title)
 	}
 	// The product case is work actually being carried by another task with a live Agent binding. A task with no
 	// unreleased Agent is not "in progress"; the supervisor should start/continue it first.
-	if !todoHasActiveAgent(target) {
-		return Todo{}, fmt.Errorf("covered_by_todo_id %q (%q) has no active Agent; start or continue that task before registering it as covering work", targetID, target.Title)
+	if !todobook.TodoHasActiveAgent(target) {
+		return todobook.Todo{}, fmt.Errorf("covered_by_todo_id %q (%q) has no active Agent; start or continue that task before registering it as covering work", targetID, target.Title)
 	}
 	// Refuse a cycle A -> B -> ... -> A through existing edges.
 	seen := map[string]bool{sourceID: true}
 	cur := targetID
 	for cur != "" {
 		if seen[cur] {
-			return Todo{}, fmt.Errorf("covered_by relation would cycle through task %q", cur)
+			return todobook.Todo{}, fmt.Errorf("covered_by relation would cycle through task %q", cur)
 		}
 		seen[cur] = true
-		next, ok := s.todoNow(cur)
+		next, ok := s.book().Now(cur)
 		if !ok {
 			break
 		}
@@ -74,11 +72,11 @@ func (s *Service) validateCoveredByTarget(sourceID, targetID string) (Todo, erro
 // coveredByRegistration is the resolved argument for one review call.
 type coveredByRegistration struct {
 	targetID    string
-	target      Todo
+	target      todobook.Todo
 	fingerprint string
 }
 
-func coveredByScopeFingerprint(target Todo) string {
+func coveredByScopeFingerprint(target todobook.Todo) string {
 	var dw []string
 	if target.Supervision != nil {
 		dw = target.Supervision.DoneWhen
@@ -91,7 +89,7 @@ func coveredByScopeFingerprint(target Todo) string {
 // an unknown JSON field was on older hubs, so behavior is unchanged (#31238).
 func (s *Service) resolveCoveredByRegistration(ctx context.Context, sourceID, id string) (coveredByRegistration, error) {
 	id = strings.TrimSpace(id)
-	if id == "" || !coveredByTaskOn(s.settings(ctx)) {
+	if id == "" || !s.settings(ctx).Features.On(featurechannel.FeatureCoveredByTask()) {
 		return coveredByRegistration{}, nil
 	}
 	target, err := s.validateCoveredByTarget(sourceID, id)
@@ -102,21 +100,8 @@ func (s *Service) resolveCoveredByRegistration(ctx context.Context, sourceID, id
 }
 
 // coveredBySources returns open-or-closed source tasks whose covered_by names targetID.
-func (s *Service) coveredBySources(targetID string) []Todo {
-	targetID = strings.TrimSpace(targetID)
-	if targetID == "" {
-		return nil
-	}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	var out []Todo
-	for _, t := range s.todos.todos {
-		if strings.TrimSpace(t.CoveredBy) == targetID {
-			out = append(out, copyTodoLocked(t))
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out
+func (s *Service) coveredBySources(targetID string) []todobook.Todo {
+	return s.book().CoveredBySources(targetID)
 }
 
 // evaluateCoveredByForTarget is the terminal hook: when targetID just reached a terminal state, emit one durable
@@ -128,7 +113,7 @@ func (s *Service) evaluateCoveredByForTarget(ctx context.Context, targetID strin
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return
 	}
-	target, ok := s.todoNow(targetID)
+	target, ok := s.book().Now(targetID)
 	if !ok {
 		return
 	}
@@ -147,7 +132,7 @@ func (s *Service) evaluateCoveredByForTarget(ctx context.Context, targetID strin
 	}
 	for _, src := range sources {
 		markerKey := watchstall.TerminalMarkerKey(targetID, generation, src.ID)
-		recorded, err := s.coveredByWakeRecorded(ctx, src.ID, markerKey)
+		recorded, err := s.book().CoveredRecorded(ctx, markerKey)
 		if err != nil {
 			s.logf("covered_by: load wake marker for %s: %v", src.ID, err)
 			continue
@@ -156,25 +141,23 @@ func (s *Service) evaluateCoveredByForTarget(ctx context.Context, targetID strin
 			continue
 		}
 		to := s.coveredByLookbackRecipient(ctx, src)
-		g := superviseSignal{Todo: src.ID, Kind: sigCoveredByDone, Key: markerKey, To: to,
-			CoveredByDone: &coveredByDoneSignal{TargetID: targetID, Outcome: outcome}}
+		g := supervisequeue.Signal{Todo: src.ID, Kind: supervisequeue.SigCoveredByDone, Key: markerKey, To: to,
+			CoveredByDone: &db.CoveredByDoneSignal{TargetID: targetID, Outcome: outcome}}
 		if err := s.enqueueTodoWake(ctx, g); err != nil {
 			s.logf("covered_by: queue look-back for source %s: %v", src.ID, err)
 			continue
 		}
-		_ = s.recordCoveredByWake(ctx, src.ID, coveredByWakeMarker{Key: markerKey, Target: targetID, At: time.Now().UTC()})
+		_ = s.book().RememberCovered(ctx, db.CoveredByWakeMarker{Key: markerKey, Target: targetID, At: time.Now().UTC()})
 	}
 }
 
-type coveredByDoneSignal = db.CoveredByDoneSignal
-
-func coveredByParkChainStart(t Todo) (time.Time, bool) {
-	if t.Supervision == nil || t.Supervision.parking() == nil {
+func coveredByParkChainStart(t todobook.Todo) (time.Time, bool) {
+	if t.Supervision == nil || t.Supervision.Parking() == nil {
 		return time.Time{}, false
 	}
 	steps := make([]watchstall.ParkStep, len(t.Supervision.Reviews))
 	for i, r := range t.Supervision.Reviews {
-		steps[i] = watchstall.NewParkStep(r.At, r.Verdict == reviewParked)
+		steps[i] = watchstall.NewParkStep(r.At, r.Verdict == todobook.ReviewParked)
 	}
 	return watchstall.ContinuousParkStart(steps), true
 }
@@ -184,7 +167,7 @@ func (s *Service) evaluateCoveredByHealthForTarget(ctx context.Context, targetID
 	if s == nil || targetID == "" || s.ensureTodosLoaded(ctx) != nil {
 		return
 	}
-	target, ok := s.todoNow(targetID)
+	target, ok := s.book().Now(targetID)
 	if !ok || target.DoneAt != nil || target.Cancelled() || target.StartError != "" {
 		return
 	}
@@ -199,7 +182,7 @@ func (s *Service) evaluateCoveredByHealthForTarget(ctx context.Context, targetID
 	}
 	plans := watchstall.PlansForSources(targetID, staleTodoBaseline(target), parkAt, now, parked, false, ids,
 		func(key string) bool {
-			recorded, err := s.coveredByWakeRecorded(ctx, "", key)
+			recorded, err := s.book().CoveredRecorded(ctx, key)
 			if err != nil {
 				s.logf("covered_by: load health marker %s: %v", key, err)
 				return true
@@ -207,73 +190,23 @@ func (s *Service) evaluateCoveredByHealthForTarget(ctx context.Context, targetID
 			return recorded
 		}, watchstall.DefaultHealthAfter)
 	for _, p := range plans {
-		src, ok := s.todoNow(p.SourceID())
-		if !ok || watchstall.SourceGone(src.DoneAt != nil, src.failedStart()) {
+		src, ok := s.book().Now(p.SourceID())
+		if !ok || watchstall.SourceGone(src.DoneAt != nil, src.FailedStart()) {
 			continue
 		}
-		g := superviseSignal{Todo: src.ID, Kind: sigCoveredByDone, Key: p.Key(), To: s.coveredByLookbackRecipient(ctx, src),
-			CoveredByDone: &coveredByDoneSignal{TargetID: targetID, HealthReason: p.Reason(), HealthHours: p.Hours()}}
+		g := supervisequeue.Signal{Todo: src.ID, Kind: supervisequeue.SigCoveredByDone, Key: p.Key(), To: s.coveredByLookbackRecipient(ctx, src),
+			CoveredByDone: &db.CoveredByDoneSignal{TargetID: targetID, HealthReason: p.Reason(), HealthHours: p.Hours()}}
 		if err := s.enqueueTodoWake(ctx, g); err != nil {
 			s.logf("covered_by: queue health revisit for source %s: %v", src.ID, err)
 			continue
 		}
-		_ = s.recordCoveredByWake(ctx, src.ID, coveredByWakeMarker{Key: p.Key(), Target: targetID, At: now})
+		_ = s.book().RememberCovered(ctx, db.CoveredByWakeMarker{Key: p.Key(), Target: targetID, At: now})
 	}
 }
 
-func (s *Service) coveredByLookbackRecipient(ctx context.Context, src Todo) string {
+func (s *Service) coveredByLookbackRecipient(ctx context.Context, src todobook.Todo) string {
 	cfg := s.settings(ctx)
-	return watchstall.Recipient(supervisorOf(src), src.Origin, cfg.BackgroundSupervisor, cfg.Main, s.isLeaderRef(supervisorOf(src)))
-}
-
-// ---- durable idempotency markers (same KV pattern as parent closeout) ----
-
-func (s *Service) loadCoveredByWakesLocked(ctx context.Context) (map[string]coveredByWakeMarker, error) {
-	b := &s.todos
-	if b.coveredByWakes == nil {
-		b.coveredByWakes = map[string]coveredByWakeMarker{}
-	}
-	if b.coveredByWakesLoaded {
-		return b.coveredByWakes, nil
-	}
-	if st := s.store(); st != nil {
-		var loaded map[string]coveredByWakeMarker
-		if _, err := st.Setting(ctx, coveredByWakesKey, &loaded); err != nil {
-			return nil, err
-		}
-		if loaded != nil {
-			b.coveredByWakes = loaded
-		}
-	}
-	b.coveredByWakesLoaded = true
-	return b.coveredByWakes, nil
-}
-
-func (s *Service) coveredByWakeRecorded(ctx context.Context, _ string, key string) (bool, error) {
-	b := &s.todos
-	b.coveredByMu.Lock()
-	defer b.coveredByMu.Unlock()
-	m, err := s.loadCoveredByWakesLocked(ctx)
-	if err != nil {
-		return false, err
-	}
-	_, ok := m[key]
-	return ok, nil
-}
-
-func (s *Service) recordCoveredByWake(ctx context.Context, sourceID string, marker coveredByWakeMarker) error {
-	b := &s.todos
-	b.coveredByMu.Lock()
-	defer b.coveredByMu.Unlock()
-	m, err := s.loadCoveredByWakesLocked(ctx)
-	if err != nil {
-		return err
-	}
-	m[marker.Key] = marker
-	if st := s.store(); st != nil {
-		return st.PutSetting(ctx, coveredByWakesKey, m)
-	}
-	return nil
+	return watchstall.Recipient(todobook.SupervisorOf(src), src.Origin, cfg.BackgroundSupervisor, cfg.Main, s.isLeaderRef(todobook.SupervisorOf(src)))
 }
 
 // sweepCoveredByLookbacks recovers look-back wakes lost before delivery on startup/sweeps.
@@ -281,14 +214,7 @@ func (s *Service) sweepCoveredByLookbacks(ctx context.Context) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return
 	}
-	s.todos.mu.RLock()
-	targets := map[string]bool{}
-	for _, t := range s.todos.todos {
-		if id := strings.TrimSpace(t.CoveredBy); id != "" {
-			targets[id] = true
-		}
-	}
-	s.todos.mu.RUnlock()
+	targets := s.book().CoveredTargets()
 	now := time.Now().UTC()
 	for id := range targets {
 		s.evaluateCoveredByForTarget(ctx, id)
@@ -297,9 +223,9 @@ func (s *Service) sweepCoveredByLookbacks(ctx context.Context) {
 }
 
 // coveredByDoneDigestEntry builds the covered_by family entry; the component classifies terminal vs health.
-func (s *Service) coveredByDoneDigestEntry(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
-	src, ok := s.todoNow(g.Todo)
-	if !ok || watchstall.SourceGone(src.DoneAt != nil, src.failedStart()) {
+func (s *Service) coveredByDoneDigestEntry(ctx context.Context, g supervisequeue.Signal, web string) (prompts.SuperviseEntry, bool, bool) {
+	src, ok := s.book().Now(g.Todo)
+	if !ok || watchstall.SourceGone(src.DoneAt != nil, src.FailedStart()) {
 		return prompts.SuperviseEntry{}, false, false
 	}
 	targetID, healthReason, healthHours := "", "", 0
@@ -309,7 +235,7 @@ func (s *Service) coveredByDoneDigestEntry(ctx context.Context, g superviseSigna
 	if targetID == "" {
 		targetID = strings.TrimSpace(src.CoveredBy) // older signals derive the relation
 	}
-	target, exists := s.todoNow(targetID)
+	target, exists := s.book().Now(targetID)
 	if !exists {
 		return prompts.SuperviseEntry{}, false, false
 	}

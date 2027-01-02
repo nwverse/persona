@@ -58,6 +58,7 @@ func (h *Manager) kbSourcesCall(ctx context.Context, p assistantwire.AppCall) (j
 		Limit        int    `json:"limit"`
 		Ref          string `json:"ref"`
 		URL          string `json:"url"`
+		Account      string `json:"account"`
 		FenceVersion int    `json:"fence_version"`
 	}
 	if len(p.Params) > 0 {
@@ -123,14 +124,12 @@ func (h *Manager) kbSourcesCall(ctx context.Context, p assistantwire.AppCall) (j
 			return nil, true, errArchiveOff
 		}
 		if p.Method == assistantwire.ConnectorsDocTitle {
-			out = map[string]any{"title": is.ItemSource().DocTitle(ctx, a.URL)}
+			out = map[string]any{"title": kbwire.DocTitle(ctx, is.ItemSource(), a.URL, a.Account)}
 			break
 		}
 		var items []kbwire.Item
 		items, err = is.ItemSource().Items(ctx)
-		if items == nil {
-			items = []kbwire.Item{}
-		}
+		items = append([]kbwire.Item{}, items...)
 		out = assistantwire.KBItems{Items: items}
 	}
 	if err != nil {

@@ -25,13 +25,14 @@ import { RuntimesCard } from "./RuntimesCard";
 
 const toast = vi.hoisted(() => vi.fn());
 const fakeStore = vi.hoisted(() => ({ loaded: false, machines: [] as Machine[] }));
+const hubFeatures = vi.hoisted(() => [] as string[]);
 vi.mock("../../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../../ui/atoms")>()), toast }));
 vi.mock("../../lib/store", async (importOriginal) => {
   const real = await importOriginal<typeof import("../../lib/store")>();
   return {
     ...real,
     useStore: <T,>(select: (s: ReturnType<typeof real.getState>) => T) =>
-      select({ ...real.getState(), loaded: fakeStore.loaded, machines: fakeStore.machines }),
+      select({ ...real.getState(), loaded: fakeStore.loaded, machines: fakeStore.machines, features: hubFeatures }),
   };
 });
 
@@ -52,6 +53,7 @@ beforeEach(async () => {
   toast.mockClear();
   fakeStore.loaded = false;
   fakeStore.machines = [];
+  hubFeatures.length = 0;
   calls = [];
   writeStatus = 200;
   view = {
@@ -203,6 +205,44 @@ describe("Channels", () => {
     for (const k of ["api_key", "headers", "has_key", "has_headers"]) expect(put.body).not.toHaveProperty(k);
     expect(toast).toHaveBeenCalledWith(t("execution.channel_saved", { channel: "gw" }), "ok");
     expect(document.querySelector("[data-channel-editor]")).toBeNull();
+  });
+
+  it("sends an unchanged masked proxy for old hubs and explicit edits with changed=true", async () => {
+    view.channels[0].proxy = "http://proxy.example:8080";
+    view.channels[0].proxy_masked = true;
+    hubFeatures.push("channel_proxy_preserve_v1");
+    await card();
+    await click(testId("channel-edit-gw"));
+    expect(testId<HTMLInputElement>("channel-proxy")?.value).toBe("http://proxy.example:8080");
+
+    await type("channel-display", "Renamed gateway");
+    await click(testId("channel-save"));
+    expect(writes().at(-1)?.body).toMatchObject({ proxy: "http://proxy.example:8080", proxy_changed: false });
+
+    await card();
+    await click(testId("channel-edit-gw"));
+    await type("channel-proxy", "");
+    await click(testId("channel-save"));
+    expect(writes().at(-1)?.body).toMatchObject({ proxy: "", proxy_changed: true });
+
+    await card();
+    await click(testId("channel-edit-gw"));
+    await type("channel-proxy", "http://new-proxy.example:8080");
+    await click(testId("channel-save"));
+    expect(writes().at(-1)?.body).toMatchObject({ proxy: "http://new-proxy.example:8080", proxy_changed: true });
+  });
+
+  it("blocks unrelated proxy saves on an old manager even before it can return a mask marker", async () => {
+    view.channels[0].proxy = "http://proxy.example:8080";
+    // An older manager has neither proxy_masked nor the capability. The unchanged proxy may be its only visible
+    // host-only representation, so the Web's N-1 guard must fail closed without waiting for the new marker.
+    view.channels[0].proxy_masked = undefined;
+    await card();
+    await click(testId("channel-edit-gw"));
+    await type("channel-display", "Renamed gateway");
+    await click(testId("channel-save"));
+    expect(writes().filter((c) => c.method === "PUT")).toHaveLength(0);
+    expect(document.body.textContent).toContain(t("execution.channel_proxy_upgrade_required"));
   });
 
   it("opts into hourly refresh alongside filters and allows switching back to manual", async () => {
@@ -404,8 +444,8 @@ describe("Channels", () => {
             { machine: "offline-mac", launcher: "claude", channel: "native:claude", channel_kind: "native", state: "not_logged_in", kind: "not_logged_in", checked_at: staleAt },
             // Active usage limit past 6h with future resets_at stays visible.
             { machine: "win-box", launcher: "codex", channel: "native:codex", channel_kind: "native", state: "failing", kind: "usage_limit", error: "usage limit reached", checked_at: staleAt, resets_at: futureReset },
-            // Active AGY quota past 6h stays visible.
-            { machine: "win-box", launcher: "agy", channel: "native:agy", channel_kind: "native", agent: "agy", state: "failing", kind: "usage_limit", error: "RESOURCE_EXHAUSTED", checked_at: staleAt },
+            // Active AGY model quota past 6h stays visible as a model limit, not a whole-channel error.
+            { machine: "win-box", launcher: "agy", channel: "native:agy", channel_kind: "native", agent: "agy", state: "failing", kind: "usage_limit", error: "Third-party quota reached. Please switch to Gemini models.", checked_at: staleAt, fails: 221, limit_models: ["model:claude-opus-5-5-high"], limit_resets: { "model:claude-opus-5-5-high": futureReset } },
           ],
         });
       }
@@ -428,7 +468,12 @@ describe("Channels", () => {
     const codexSection = document.querySelector('[data-native-channel="native:codex"]')!;
     expect(codexSection.querySelector('[data-machine-health="win-box"]')?.getAttribute("data-state")).toBe("failing");
     const agySection = document.querySelector('[data-native-channel="native:agy"]')!;
-    expect(agySection.querySelector('[data-machine-health="win-box"]')?.getAttribute("data-state")).toBe("failing");
+    const agyPill = agySection.querySelector('[data-machine-health="win-box"]')!;
+    expect(agyPill.getAttribute("data-state")).toBe("failing");
+    expect(agyPill.textContent).toContain(t("execution.health_model_limited"));
+    expect(agyPill.textContent).not.toContain(t("execution.health_failing"));
+    expect(agySection.querySelector('[data-testid="model-quota-note"]')?.textContent).toContain("Third-party quota reached");
+    expect(agySection.querySelector(".text-red")).toBeNull();
   });
 
   it("is not there on a hub without channels", async () => {

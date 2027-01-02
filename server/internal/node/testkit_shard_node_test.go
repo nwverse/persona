@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"io"
 	"sync"
@@ -101,11 +102,10 @@ func hubPipe(t *testing.T, n *Node) <-chan hubPush {
 }
 
 // boundedTestNode returns a remoteTestNode with the production Codex home index wait budgets
-// (codexHomeScanWait and codexHomeListWait), for tests that deliberately block a home's scan.
+// (codexhome.DefaultScanWait and DefaultListWait), for tests that deliberately block a home's scan.
 func boundedTestNode(t *testing.T) *Node {
 	t.Helper()
 	n := remoteTestNode(t)
-	n.codices.index.scanWait = 0
-	n.codices.index.listWait = 0
+	fixtureIndex(n, codexhome.NewHomeIndex(0, 0, 0))
 	return n
 }

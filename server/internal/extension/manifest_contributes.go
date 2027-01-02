@@ -318,6 +318,19 @@ func (m *Manifest) TextLookups() []TextLookupItem {
 	return out
 }
 
+// PeopleLookups are the manifest's contributions to people_lookup that hold to the point's rules.
+func (m *Manifest) PeopleLookups() []PeopleLookupItem {
+	var items []PeopleLookupItem
+	_ = json.Unmarshal(m.Contributes["people_lookup"], &items)
+	out := items[:0]
+	for _, it := range items {
+		if checkPeopleLookup(it) == nil {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
 // CodeIntelligences are the manifest's contributions to code_intelligence that hold to the point's rules.
 func (m *Manifest) CodeIntelligences() []CodeIntelligenceItem {
 	var items []CodeIntelligenceItem
@@ -440,7 +453,7 @@ var catalogCategoryRules = []struct {
 	{"apps", "byApp", []string{"ui", "web_surfaces", "track_kinds"}},
 	{skillsToolsCategory, "skills", []string{
 		"skills", "prompts", "mcp_tools", "mcp_servers", "prompt_sections", "shortcuts", "triage_templates",
-		"agent_filters", "routine_facts", "schedules", "code_intelligence", "assistant", "text_lookup", "api", "events",
+		"agent_filters", "routine_facts", "schedules", "code_intelligence", "assistant", "text_lookup", "people_lookup", "api", "events",
 	}},
 	{"voice_media", "recording", []string{"voice", "speech", "transcription", "meeting_audio"}},
 	{"models_engines", "model", []string{"providers", "model_channels", "agent_sources"}},

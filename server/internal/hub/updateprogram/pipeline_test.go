@@ -8,7 +8,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -36,6 +39,7 @@ type installing struct {
 	cancel      context.CancelFunc
 
 	shown    [][]BusyItem
+	waits    []bool
 	record   HistoryRecord
 	failure  error
 	retained bool
@@ -69,7 +73,7 @@ func newInstalling(t *testing.T, source string) *installing {
 	}
 	s.deps = InstallDeps{
 		Prepare: s.staging.deps, Version: "1.0.0", Lang: func() i18n.Lang { return i18n.En }, IdleEvery: time.Millisecond, MaxWait: time.Minute,
-		Switch: func(started time.Time, auto bool) SwitchDeps {
+		Switch: func(started time.Time, auto bool, _ time.Time) SwitchDeps {
 			d := s.switching.deps
 			d.From.Started, d.From.Auto = started, auto
 			return d
@@ -89,7 +93,10 @@ func newInstalling(t *testing.T, source string) *installing {
 		},
 		ShowBusy: func(shown []BusyItem) (bool, bool) { s.shown = append(s.shown, shown); return s.now, s.autoOn },
 		AutoOn:   func() bool { return s.autoOn },
-		Status:   func(state string) { _ = s.step(state) },
+		Waiting: func(afterBackup bool) {
+			s.waits = append(s.waits, afterBackup)
+			_ = s.step("waiting_idle")
+		},
 		Failed: func(_ context.Context, _ *update.Published, record HistoryRecord, err error, retained bool) {
 			s.record, s.failure, s.retained = record, err, retained
 			_ = s.step("failed")
@@ -106,7 +113,7 @@ func newInstalling(t *testing.T, source string) *installing {
 		RefusalBusy: func(refusal error, _ []BusyItem) []BusyItem {
 			return []BusyItem{{MachineID: "box", Machine: "Box", Title: refusal.Error()}}
 		},
-		CheckIdle: func() error { return s.step("idle") },
+		CheckIdle: func(time.Time) error { return s.step("idle") },
 		Backup: func(ctx context.Context, _ *update.Published, target string) (*update.DevelopmentBackup, error) {
 			if target != s.target {
 				t.Errorf("snapshot of %s", target)
@@ -160,8 +167,8 @@ func TestInstallGoesFromTheFilesToTheHandover(t *testing.T) {
 	}{
 		{source: "stable", want: "busy target admit check admit idle"},
 		{source: "beta", waits: true, want: "busy waiting_idle busy target admit check admit idle"},
-		{source: "development", want: "built busy target admit check snapshot check admit idle"},
-		{source: "saved", waits: true, want: "built busy check waiting_idle busy target admit check snapshot check admit idle"},
+		{source: "development", want: "built busy target admit check idle snapshot check admit idle"},
+		{source: "saved", waits: true, want: "built busy check waiting_idle busy target admit check idle snapshot check admit idle"},
 		{source: "stable", want: "busy target admit check idle", edit: func(_ *testing.T, s *installing) { s.release.Manifest.MinClientProtocol = 0 }},
 	} {
 		t.Run(fmt.Sprintf("%s, waits %t", tc.source, tc.waits), func(t *testing.T) {
@@ -204,7 +211,7 @@ func TestInstallStopsWaiting(t *testing.T) {
 		handOver bool
 	}{
 		"cancelled":                           {onWait: func(s *installing) { s.cancel() }, want: context.Canceled},
-		"too long for a conversation":         {edit: func(s *installing) { s.deps.MaxWait = 0 }, want: ErrUpdateBusy},
+		"too long for a conversation":         {edit: func(s *installing) { s.deps.MaxWait = 0 }, handOver: true},
 		"automatic updates went off":          {auto: true, onWait: func(s *installing) { s.autoOn = false }, want: errAutoOff},
 		"they were off for a manual one":      {edit: func(s *installing) { s.autoOn = false }, onWait: func(s *installing) { s.busy = nil }, handOver: true},
 		"the user does not want to wait":      {onWait: func(s *installing) { s.now = true }, handOver: true},
@@ -235,6 +242,67 @@ func TestInstallStopsWaiting(t *testing.T) {
 	}
 }
 
+// The restart list can be empty even though a computer refuses the planned switch.
+func TestInstallWaitsForComputersBeforeSnapshot(t *testing.T) {
+	s := newInstalling(t, "development")
+	s.hooks["idle"] = func(n int) error {
+		if n == 1 {
+			return IdleRefusal("box", "session_busy_or_unknown")
+		}
+		return nil
+	}
+	s.install(t, "built", "busy", "target", "admit", "check", "idle", "busy", "waiting_idle",
+		"busy", "target", "admit", "check", "idle", "snapshot", "check", "admit", "idle", "hand over")
+	if !slices.Equal(s.waits, []bool{false}) {
+		t.Errorf("waits after backup: %v", s.waits)
+	}
+}
+
+func TestInstallWaitStatusTracksOnlyThisSnapshot(t *testing.T) {
+	h := newConfirmingHub(t, update.Build{Channel: update.Release})
+	u := &h.u
+	u.Settings.Source = "web-dev"
+	u.Settings.DevelopmentBackup = &update.DevelopmentBackup{ID: "snapshot-previous"}
+	waiting := u.InstallDeps().Waiting
+	for _, completed := range []bool{false, true} {
+		waiting(completed)
+		view := u.View()
+		if view.State != "waiting_idle" || view.WaitingAfterBackup != completed || PublicUpdateView(view, i18n.En).WaitingAfterBackup != completed {
+			t.Fatalf("wait after backup %t: %+v", completed, view)
+		}
+	}
+	u.Set("idle", "", "")
+	if u.View().WaitingAfterBackup {
+		t.Fatal("the completed backup carried over to the next update")
+	}
+}
+
+// Any number of refusals on either side of the snapshot must leave exactly one snapshot for the switch.
+func TestRapidInstallSnapshotAcrossRefusals(t *testing.T) {
+	s := newInstalling(t, "development")
+	selected, artifacts, err := s.staging.prepare(false)
+	check(t, err)
+	rapid.Check(t, func(rt *rapid.T) {
+		before := rapid.IntRange(0, 10).Draw(rt, "before")
+		after := rapid.IntRange(0, 10).Draw(rt, "after")
+		p := pipeline{deps: s.deps, parent: t.Context(), ctx: t.Context(), selected: selected, policy: PolicyFor(selected), artifacts: artifacts}
+		s.counts = map[string]int{}
+		s.hooks["idle"] = func(n int) error {
+			if n <= before || (n > before+1 && n <= before+1+after) {
+				return hubedge.ErrBusy
+			}
+			return nil
+		}
+		for i := 0; i <= before+after; i++ {
+			_, end := p.recheck()
+			if (end != nil) != (i < before+after) || (end != nil && end.how != waitsAgain) ||
+				(p.backup != nil) != (i >= before) || s.counts["snapshot"] > 1 {
+				rt.Fatalf("try %d: ending %v, backup %v, steps %v", i, end, p.backup, s.counts)
+			}
+		}
+	})
+}
+
 // A computer that is busy at the last look, or at the handover, sends the update back to waiting. The status names it
 // until every computer is idle; the check is made again, the snapshot is not.
 func TestInstallWaitsAgainForALateRefusal(t *testing.T) {
@@ -242,8 +310,8 @@ func TestInstallWaitsAgainForALateRefusal(t *testing.T) {
 		t.Run(at, func(t *testing.T) {
 			s := newInstalling(t, "development")
 			refusal := IdleRefusal("box", "session_busy_or_unknown")
-			s.hooks[at] = func(n int) error {
-				if n > 2 {
+			s.hooks[at] = func(int) error {
+				if s.counts["snapshot"] == 0 || len(s.waits) == 2 {
 					return nil
 				}
 				if at == "hand over" {
@@ -252,7 +320,7 @@ func TestInstallWaitsAgainForALateRefusal(t *testing.T) {
 				return refusal
 			}
 			round := []string{"waiting_idle", "busy", "target", "admit", "check", "admit", "idle"}
-			first := []string{"built", "busy", "target", "admit", "check", "snapshot", "check", "admit", "idle"}
+			first := []string{"built", "busy", "target", "admit", "check", "idle", "snapshot", "check", "admit", "idle"}
 			if at == "hand over" {
 				first, round = append(first, at), append(round, at)
 			}
@@ -261,6 +329,9 @@ func TestInstallWaitsAgainForALateRefusal(t *testing.T) {
 				want = append(want, "hand over")
 			}
 			s.install(t, want...)
+			if !slices.Equal(s.waits, []bool{true, true}) {
+				t.Errorf("waits after backup: %v", s.waits)
+			}
 			named := 0
 			for _, shown := range s.shown {
 				if len(shown) == 1 && shown[0].Title == refusal.Error() {
@@ -276,18 +347,91 @@ func TestInstallWaitsAgainForALateRefusal(t *testing.T) {
 
 func TestInstallCancelledAfterARefusalDoesNotLookAgain(t *testing.T) {
 	s := newInstalling(t, "development")
-	s.hooks["idle"] = func(int) error { s.cancel(); return hubedge.ErrBusy }
-	s.install(t, "built", "busy", "target", "admit", "check", "snapshot", "check", "admit", "idle", "failed")
+	s.hooks["snapshot"] = func(int) error {
+		s.hooks["idle"] = func(int) error { s.cancel(); return hubedge.ErrBusy }
+		return nil
+	}
+	s.install(t, "built", "busy", "target", "admit", "check", "idle", "snapshot", "check", "admit", "idle", "failed")
 	s.requireFailed(t, context.Canceled, false)
 }
 
-// Time spent on tries counts: a hub that is always busy at the last moment does not keep the update waiting forever.
-func TestInstallGivesUpOnRefusals(t *testing.T) {
-	s := newInstalling(t, "stable")
+// Waiting on either side of the snapshot and a refusal from the Edge
+// all consume the same budget, including the time spent taking the snapshot.
+func TestInstallSharesOneDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		before, backup time.Duration
+		late           bool
+	}{
+		{"offline throughout", time.Minute, time.Second, false},
+		{"slow snapshot", 0, 35 * time.Second, false},
+		{"busy before and after", 10 * time.Second, 7 * time.Second, false},
+		{"busy at handover", 10 * time.Second, 7 * time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newInstalling(t, "development") // keep the release server outside the virtual clock
+			synctest.Test(t, func(t *testing.T) {
+				s.deps.MaxWait, s.deps.IdleEvery = updateGrace, 2*time.Second
+				u := &coordinator{}
+				start := time.Now()
+				checkDeadline := func(until time.Time) {
+					if !until.Equal(start.Add(updateGrace)) {
+						t.Fatalf("activity deadline %v, want %v", until, start.Add(updateGrace))
+					}
+				}
+				s.deps.CheckIdle = func(until time.Time) error {
+					checkDeadline(until)
+					return u.idleCheck(until, func(time.Time) error {
+						if time.Since(start) < tc.before {
+							return IdleRefusal("box", "device_offline")
+						}
+						if s.counts["snapshot"] != 0 && !tc.late {
+							return IdleRefusal("box", "session_busy_or_unknown")
+						}
+						return nil
+					})
+				}
+				s.hooks["snapshot"] = func(int) error {
+					<-time.After(tc.backup)
+					return nil
+				}
+				switchDeps := s.deps.Switch
+				s.deps.Switch = func(at time.Time, auto bool, until time.Time) SwitchDeps {
+					checkDeadline(until)
+					return switchDeps(at, auto, until)
+				}
+				s.hooks["hand over"] = func(int) error {
+					if tc.late && time.Since(start) < updateGrace {
+						return hubedge.ErrBusy
+					}
+					return nil
+				}
+				Install(t.Context(), s.deps, s.release, false, nil)
+				want := max(updateGrace, min(tc.before, updateGrace)+tc.backup)
+				if s.failure != nil || time.Since(start) != want || s.counts["snapshot"] != 1 || s.counts["hand over"] == 0 {
+					t.Fatalf("elapsed %v, want %v, steps %q, failure %v", time.Since(start), want, s.steps, s.failure)
+				}
+				if slices.Contains(s.waits, true) != (tc.before+tc.backup < updateGrace) || s.now {
+					t.Fatalf("waits after backup: %v, forced: %v", s.waits, s.now)
+				}
+			})
+		})
+	}
+}
+
+func TestMigrationStillNeedsProofAfterGrace(t *testing.T) {
+	s := newInstalling(t, "development")
 	s.deps.MaxWait = 0
-	s.hooks["idle"] = func(int) error { return errors.New("fixture refusal") }
-	s.install(t, "busy", "target", "admit", "check", "admit", "idle", "busy", "failed")
-	s.requireFailed(t, i18n.Err("hub-selfupdate.err_waited_computer", i18n.Args{"computer": i18n.Verbatim("Box"), "reason": "fixture refusal"}), false)
+	s.found = PreflightResult{}.WithPlan(seedCutoverPlan(t))
+	s.deps.CheckIdle = func(until time.Time) error {
+		if !until.IsZero() {
+			t.Fatal("ordinary update deadline reached a migration")
+		}
+		s.cancel()
+		return IdleRefusal("box", "device_offline")
+	}
+	Install(t.Context(), s.deps, s.release, false, nil)
+	s.requireFailed(t, context.Canceled, false)
 }
 
 // The switch follows the last check, not an earlier one.

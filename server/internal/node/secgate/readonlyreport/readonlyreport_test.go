@@ -10,7 +10,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -87,33 +86,7 @@ func TestPlatformReasonAndConfig(t *testing.T) {
 		t.Fatal("thread enabled tools")
 	}
 	AddThreadConfig(params, peerBinary, "", "") // empty token is a no-op
-	if err := LaunchHookGuard([]string{"PATH=/bin", nodeclient.ReadonlyReportTokenEnv + "=" + strings.Repeat("a", 64)}); err == nil {
-		t.Fatal("LaunchHookGuard accepted a token")
-	} else {
-		var ee *codexstart.ReadonlyReportStartError
-		if !errorsAs(err, &ee) || ee.Reason() != "launch_hook_active" {
-			t.Fatalf("LaunchHookGuard error = %v", err)
-		}
-	}
-	if err := LaunchHookGuard([]string{"PATH=/bin"}); err != nil {
-		t.Fatalf("LaunchHookGuard without token = %v", err)
-	}
-}
 
-func errorsAs(err error, target **codexstart.ReadonlyReportStartError) bool {
-	for err != nil {
-		if v, ok := err.(*codexstart.ReadonlyReportStartError); ok {
-			*target = v
-			return true
-		}
-		type unwrapper interface{ Unwrap() error }
-		u, ok := err.(unwrapper)
-		if !ok {
-			return false
-		}
-		err = u.Unwrap()
-	}
-	return false
 }
 
 func statusReplyJSON(runtimeStatus, toolsError string, tools ...string) []byte {
@@ -289,7 +262,7 @@ func TestGrantLifecycleDiscoveryAndLiveness(t *testing.T) {
 	if !strings.HasPrefix(token, reg.Epoch()) || len(token) != 64 {
 		t.Fatalf("token %q does not carry epoch %q", token, reg.Epoch())
 	}
-	if !reg.Bind(token, testPane, testSess1, false) {
+	if !reg.bind(token, testPane, testSess1, false, 0) {
 		t.Fatal("bind failed")
 	}
 	view, status = reg.Check(token, presence)
@@ -301,7 +274,7 @@ func TestGrantLifecycleDiscoveryAndLiveness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reg.Bind(next, testPane, testSess1, false) {
+	if !reg.bind(next, testPane, testSess1, false, 0) {
 		t.Fatal("rebind failed")
 	}
 	if reg.Has(token) {
@@ -314,7 +287,7 @@ func TestGrantLifecycleDiscoveryAndLiveness(t *testing.T) {
 	// Different identified Codex session in the pane kills liveness immediately; the
 	// old grant is revoked on check.
 	reused := readyPresence(map[string]string{testPane: testSess2}, map[string]host.Agent{testSess2: codexAgent(testPane, testSess2)})
-	_ = reg.Bind(next, testPane, testSess1, false)
+	_ = reg.bind(next, testPane, testSess1, false, 0)
 	if _, status := reg.Check(next, reused); status != StatusDead {
 		t.Fatalf("pane reused by another session status = %s", status)
 	}
@@ -359,7 +332,7 @@ func TestGrantWaitingPendingAndPrune(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reg.Bind(token, testPane, testSess1, true) {
+	if !reg.bind(token, testPane, testSess1, true, 0) {
 		t.Fatal("waiting bind failed")
 	}
 	if view, status := reg.Check(token, presence); status != StatusLive || view.Ready() == nil {
@@ -403,7 +376,7 @@ func TestRegistryCarryAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	shared.Bind(token, testPane, testSess1, false)
+	shared.bind(token, testPane, testSess1, false, 0)
 	// A new Node generation in the same resident process adopts the same Registry.
 	nextPresence := readyPresence(map[string]string{testPane: testSess1}, map[string]host.Agent{testSess1: codexAgent(testPane, testSess1)})
 	if view, status := shared.Check(token, nextPresence); status != StatusLive || view.Session() != testSess1 {
@@ -434,7 +407,7 @@ func TestRegistryCarryAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	standalone.Bind(tok, testPane, testSess1, false)
+	standalone.bind(tok, testPane, testSess1, false, 0)
 	if standalone.RevokeAllOwned() != 1 || standalone.Has(tok) {
 		t.Fatal("standalone Serve end kept grants")
 	}
@@ -463,7 +436,7 @@ func TestPeerTrustBinaryIdentityAndSubcommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reg.Bind(token, testPane, testSess1, false)
+	reg.bind(token, testPane, testSess1, false, 0)
 	peer := func(execPath string, argv []string) bool {
 		return reg.PeerTrusted(token, 4242, newBin, Peer{
 			execPath: func(int) (string, error) { return execPath, nil },
@@ -536,7 +509,7 @@ func (h *reportHost) Discover(context.Context, json.RawMessage, string, bool) (a
 	return assistantwire.MCPToolsReply{Tools: h.tools, ToolVisibility: &assistantwire.ToolVisibilityDecision{}}, nil
 }
 func (h *reportHost) GuestOf(string) bool { return false }
-func (h *reportHost) AcceptReport(_ context.Context, session, pane, opID string, args json.RawMessage, guest bool) any {
+func (h *reportHost) AcceptReport(_ context.Context, session, pane, opID string, args json.RawMessage, guest bool) proto.ToolResult {
 	h.calls = append(h.calls, "report_to_supervisor:"+session+":"+pane+":"+opID+":"+string(args))
 	return proto.TextResult("accepted", false)
 }
@@ -552,7 +525,7 @@ func TestHandleRPCToolGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reg.Bind(token, testPane, testSess1, false) {
+	if !reg.bind(token, testPane, testSess1, false, 0) {
 		t.Fatal("bind failed")
 	}
 	h := &reportHost{reg: reg, presence: presence, answer: proto.TextResult("recorded", false)}
@@ -628,7 +601,7 @@ func TestGrantStartupWindowSurvivesCheckAndPrune(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reg.Bind(token, testPane, testSess1, false) {
+	if !reg.bind(token, testPane, testSess1, false, 0) {
 		t.Fatal("bind failed")
 	}
 	if _, status := reg.Check(token, presence); status != StatusLive || !reg.Has(token) {

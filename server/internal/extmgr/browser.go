@@ -1,27 +1,22 @@
 package extmgr
 
-// The assistant driving a browser on the user's Macs through ego lite: the built-in plugin ego, off until the user
-// turns it on, then Mac by Mac (docs/plans/plan-ego-browser.md). While it is off no node is asked about ego, the assistant
-// has no browser_* tools and the machines carry no Browser. Like the plugin cua (computer.go), whose settings, switch
-// and tool results it shares.
+// The assistant driving a browser on the user's computers through ego lite: the built-in plugin ego, off until the
+// user turns it on (docs/plans/plan-ego-browser.md). While off no node is asked about ego, browser_* tools and Browser stay absent.
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicecontrol"
-	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/agentbrowser"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -33,60 +28,25 @@ func jsonString(value string) string {
 	return string(raw)
 }
 
-// egoConfigSchema is the settings form's canonical (English) schema; egoTranslations supplies zh-Hans/ja field text.
-func egoConfigSchema() json.RawMessage {
-	ct := func(key string) string { return i18n.T(i18n.En, "hub-browser.cfg_"+key) }
-	return json.RawMessage(`{"type":"object","properties":{` +
-		`"machines":{"type":"array","title":` + jsonString(ct("machines_title")) + `,"description":` + jsonString(ct("machines_description")) +
-		`,"items":{"type":"string","format":"machine","x-os":["darwin","linux"]},"uniqueItems":true},` +
-		`"confirm":{"type":"boolean","title":` + jsonString(ct("confirm_title")) + `,"description":` + jsonString(ct("confirm_description")) + `,"default":false}}}`)
-}
-
-// egoManifest is the built-in Browser (ego lite) extension's manifest in English; egoTranslations carries its name
-// and description in the other languages. The Chinese text stays the zh-Hans translation.
-func egoManifest(h *Manager) *extension.Manifest {
-	items, _ := json.Marshal([]extension.ComputerItem{{ID: egoExtensionID, Name: "ego lite"}})
-	return &extension.Manifest{ManifestVersion: extension.ManifestVersion, ID: egoExtensionID,
-		Name:        i18n.T(i18n.En, "hub-browser.manifest_name"),
-		Version:     h.version,
-		Description: i18n.T(i18n.En, "hub-browser.manifest_description"),
-		Homepage:    "https://lite.ego.app", Contributes: map[string]json.RawMessage{"browser": items},
-		Configuration: egoConfigSchema(), Node: builtinNode("machines")}
-}
-
-// egoTranslations are the manifest's name, description and settings-form text in every language but English.
-func egoTranslations() extension.Translations {
-	out := extension.Translations{}
-	for _, l := range []i18n.Lang{i18n.ZhHans, i18n.Ja} {
-		t := func(key string) string { return i18n.T(l, "hub-browser."+key) }
-		ct := func(key string) string { return i18n.T(l, "hub-browser.cfg_"+key) }
-		out[l] = &extension.Translation{
-			Name:        t("manifest_name"),
-			Description: t("manifest_description"),
-			Configuration: map[string]*extension.FieldText{
-				"machines": {Title: ct("machines_title"), Description: ct("machines_description")},
-				"confirm":  {Title: ct("confirm_title"), Description: ct("confirm_description")},
-			},
-		}
-	}
-	return out
-}
-
-// browserSupported reports whether the built-in browser plugin may probe m: on macOS (ego lite) and Linux (explicit
-// loopback Chromium CDP), while the extension and computer-use module are on and the node advertises ego.
+// browserSupported reports whether the built-in ego plugin may probe m: macOS, Linux, or capable Windows while extension and module are on.
 func (h *Manager) browserSupported(m *Machine) bool {
 	s := h.machineExtension(egoExtensionID)
-	m.mu.Lock()
-	goos := m.info.OS
-	m.mu.Unlock()
-	return s.On && (goos == "darwin" || goos == "linux") &&
+	return s.On && devicecontrol.SupportsOS(m.browserOS(), m.hasCapability) &&
 		h.programModuleOn(egoExtensionID) && h.nodeAdvertisesBuiltin(m, egoExtensionID)
 }
 
-// browserOf is m's proto.Machine.Browser:
-//   - nil unless the plugin is on and m is a Mac or an explicitly configured Linux CDP computer;
-//   - on Linux, unconfigured nodes stay hidden (returning nil) so no client ever shows a macOS "Install ego lite" prompt;
-//   - on Linux with desktop VNC up, ScreenPath points to the hub's existing "/screen/<mid>" takeover route.
+// browserOS returns m's node-reported OS under m.mu; a nil machine or unreported info returns "".
+func (m *Machine) browserOS() string {
+	if m == nil {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.info.OS
+}
+
+// browserOf is m's proto.Machine.Browser: nil unless plugin is on and m is a Mac, Linux CDP computer, or capable
+// Windows node; on Linux unconfigured nodes stay hidden and desktop VNC points ScreenPath at /screen/<mid>.
 func (h *Manager) browserOf(m *Machine) *proto.Browser {
 	if !h.browserSupported(m) {
 		return nil
@@ -119,21 +79,19 @@ func (h *Manager) browserOf(m *Machine) *proto.Browser {
 				Note:      i18n.T(i18n.En, "hub-browser.rpc_linux_cdp_unconfigured"),
 			}
 		} else {
-			b.Backend = CDPBrowserBackend
+			b.Backend, b.Desktop = CDPBrowserBackend, ""
 		}
 		if opensScreen(h.desktopOf(m)) {
 			b.ScreenPath = "/screen/" + url.PathEscape(m.cfg.ID)
 		}
 	} else {
-		// Clamp macOS node status so a node cannot spoof Backend or ScreenPath.
-		b.Backend = ""
+		b = devicecontrol.ClampStatus(goos, b)
 	}
 	return &b
 }
 
 // refreshBrowser asks m's node what it has of the browser now, while supported and m is online; the machine list goes
-// out again when that changed. On an unconfigured Linux node, browser.status returns zero immediately and browserOf
-// stays nil.
+// out again when it changed (an unconfigured Linux node returns zero and stays nil).
 func (h *Manager) refreshBrowser(ctx context.Context, m *Machine) *proto.Browser {
 	if !h.browserSupported(m) || !m.isOnline() {
 		return h.browserOf(m)
@@ -219,6 +177,9 @@ func (h *Manager) putBrowser(w http.ResponseWriter, r *http.Request, m *Machine)
 	if err := h.deviceSettings(egoExtensionID).put(r.Context(), "machines", m.cfg.ID, in.Enabled); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
+	}
+	if !in.Enabled {
+		h.agentBrowserRevokeMachine(r.Context(), m.cfg.ID)
 	}
 	status := h.refreshBrowser(r.Context(), m)
 	if status == nil {
@@ -316,6 +277,9 @@ func (h *Manager) callBrowserTool(ctx context.Context, callerMachine, sessionID,
 	if err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
+	if why := h.browserDesktopRefusal(ctx, m); why != "" {
+		return proto.TextResult(why, true)
+	}
 	in := map[string]any{"session": "persona-" + convID(sessionID)}
 	if name == "browser_look" {
 		in["look"], in["full"] = true, a.Full
@@ -325,8 +289,8 @@ func (h *Manager) callBrowserTool(ctx context.Context, callerMachine, sessionID,
 		}
 		in["script"], in["screenshot"], in["timeout_ms"] = a.Script, true, a.TimeoutMS
 		if refs := h.scriptSecretRefs(a.Script); len(refs) > 0 { // browser_secrets.go
-			if b := h.browserOf(m); b != nil && b.Backend == CDPBrowserBackend {
-				return proto.TextResult("browser_run: op:// secret fill is only supported on macOS ego lite; on Linux complete sign-in via the machine's VNC screen or synced browser cookies", true)
+			if refusal := devicecontrol.SecretFillRefusal(m.browserOS(), h.browserOf(m)); refusal != "" {
+				return proto.TextResult(refusal, true)
 			}
 			return h.callBrowserWithSecrets(ctx, callerMachine, m, sessionID, a.Script, in, refs)
 		}
@@ -352,37 +316,25 @@ func (h *Manager) callBrowserTool(ctx context.Context, callerMachine, sessionID,
 	return browserResult(&res)
 }
 
-// enrichLinuxTakeover appends the existing hub VNC screen path when a Linux CDP call reports needs_login and the
-// machine already exposes desktop VNC (desktop.go), avoiding any duplicate noVNC proxy.
+// browserDesktopRefusal refuses ego calls before launching ego when the computer's desktop is unavailable.
+func (h *Manager) browserDesktopRefusal(ctx context.Context, m *Machine) string {
+	m.mu.Lock()
+	goos := m.info.OS
+	m.mu.Unlock()
+	return devicecontrol.RefuseAwayBrowser(ctx, goos, m.name(), h.browserOf(m), h.computerOf(m),
+		func(ctx context.Context) *proto.Browser { return h.refreshBrowser(ctx, m) },
+		func(ctx context.Context) *proto.Computer { return h.refreshComputer(ctx, m) })
+}
+
+// enrichLinuxTakeover appends the hub VNC screen path when a Linux CDP call reports needs_login and desktop VNC is up.
 func (h *Manager) enrichLinuxTakeover(m *Machine, res *proto.ComputerResult) {
-	if res == nil || len(res.Output) == 0 {
-		return
-	}
 	m.mu.Lock()
 	isLinux := m.info.OS == "linux"
 	m.mu.Unlock()
 	if !isLinux || !opensScreen(h.desktopOf(m)) {
 		return
 	}
-	var obj map[string]any
-	dec := json.NewDecoder(bytes.NewReader(res.Output))
-	dec.UseNumber()
-	if err := dec.Decode(&obj); err != nil || obj == nil {
-		return
-	}
-	needsLogin, _ := obj["needs_login"].(bool)
-	if !needsLogin {
-		return
-	}
-	screenPath := "/screen/" + url.PathEscape(m.cfg.ID)
-	obj["takeover_screen"] = screenPath
-	obj["takeover_hint"] = fmt.Sprintf(
-		"Manual sign-in, 2FA, or CAPTCHA completion is required. Ask the user to open %s (Web) or the Desktop VNC screen for %s in the Persona app to complete login, then continue.",
-		screenPath, m.name(),
-	)
-	if raw, err := json.Marshal(obj); err == nil {
-		res.Output = json.RawMessage(raw)
-	}
+	devicecontrol.EnrichLinuxTakeover(m.cfg.ID, m.name(), res)
 }
 
 func (h *Manager) fetchBrowserDownload(ctx context.Context, callerMachine, sessionID string, args json.RawMessage) proto.ToolResult {
@@ -396,8 +348,7 @@ func (h *Manager) fetchBrowserDownload(ctx context.Context, callerMachine, sessi
 	if strings.TrimSpace(a.Machine) == "" {
 		return proto.TextResult("give the name or id of the browser machine", true)
 	}
-	if a.Filename == "" || a.Filename == "." || a.Filename == ".." ||
-		strings.ContainsAny(a.Filename, "/\\\x00") || filepath.Base(a.Filename) != a.Filename {
+	if !agentbrowser.ValidDownloadFilename(a.Filename) {
 		return proto.TextResult("give the exact filename in Persona browser downloads, without a directory", true)
 	}
 	src, err := h.browserMachine(a.Machine)
@@ -426,12 +377,8 @@ func (h *Manager) fetchBrowserDownload(ctx context.Context, callerMachine, sessi
 	if err := src.callBuiltin(ctx, "browser.download_info", map[string]string{"filename": a.Filename}, &info); err != nil {
 		return proto.TextResult(fmt.Sprintf("read download info from %s: %v", src.name(), err), true)
 	}
-	if info.Name != a.Filename || info.Path == "" || info.Size < 0 || info.Size > proto.MaxTerminalUploadBytes ||
-		len(info.SHA256) != sha256.Size*2 {
-		return proto.TextResult("the browser machine returned invalid download metadata", true)
-	}
-	if _, err := hex.DecodeString(info.SHA256); err != nil {
-		return proto.TextResult("the browser machine returned an invalid download SHA-256", true)
+	if err := agentbrowser.ValidateBrowserDownloadInfo(info, a.Filename); err != nil {
+		return proto.TextResult(err.Error(), true)
 	}
 	path, copied := info.Path, src.cfg.ID != dst.cfg.ID
 	if copied {
@@ -490,9 +437,8 @@ func (h *Manager) copyBrowserDownload(ctx context.Context, src, dst *Machine, in
 		}, &chunk); err != nil {
 			return "", fmt.Errorf("read download at byte %d from %s: %w", offset, src.name(), err)
 		}
-		if chunk.Name != info.Name || chunk.Offset != offset || chunk.Size != info.Size ||
-			int64(len(chunk.Data)) != length || chunk.EOF != (offset+length == info.Size) {
-			return "", fmt.Errorf("invalid download chunk at byte %d from %s", offset, src.name())
+		if apiErr := agentbrowser.ValidateDownloadChunk(chunk, info, offset, length); apiErr != nil {
+			return "", fmt.Errorf("%w from %s", apiErr, src.name())
 		}
 		if err := dst.call(ctx, "file.upload.chunk", map[string]any{
 			"upload_id": begin.UploadID, "offset": offset, "data": chunk.Data,
@@ -502,7 +448,7 @@ func (h *Manager) copyBrowserDownload(ctx context.Context, src, dst *Machine, in
 		digest.Write(chunk.Data)
 		offset += int64(len(chunk.Data))
 	}
-	if offset != info.Size || !strings.EqualFold(hex.EncodeToString(digest.Sum(nil)), info.SHA256) {
+	if offset != info.Size || agentbrowser.VerifyDownloadDigest(digest.Sum(nil), info) != nil {
 		return "", fmt.Errorf("download changed during the transfer: size or SHA-256 mismatch")
 	}
 	var uploaded proto.UploadedFile

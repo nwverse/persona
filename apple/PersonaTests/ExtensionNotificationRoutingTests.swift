@@ -3,6 +3,7 @@ import Testing
 import UserNotifications
 @testable import Persona
 import PersonaWire
+import PersonaExtensionWire
 
 @MainActor struct ExtensionNotificationRoutingTests {
     private func event(_ action: String = "reply", hub: String? = "hub-b", text: String? = "收到") throws -> ExtensionNotificationEvent {
@@ -147,7 +148,7 @@ import PersonaWire
         #expect(sent.modes == ["discovery", "prepare", "execute", "receipt"])
         #expect(Set(sent.operationIDs).count == 1)
         #expect(sent.occurrenceRefs == [occurrence, occurrence, occurrence])
-        #expect(reports == [String(localized: "Confirming the action…"), String(localized: "Received by Health")])
+        #expect(reports == [String(localized: "Confirming the action…"), String(localized: "Action received")])
     }
 
     @Test func deepLinksRoundTripTheGroupAndOpaqueStateButRejectAmbiguity() throws {

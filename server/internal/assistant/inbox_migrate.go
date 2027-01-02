@@ -28,19 +28,19 @@ func sameTime(a, b *time.Time) bool { return inboxview.SameJSONTime(a, b) }
 // replyMigrated sends the reply (and a document's status moves) of a Feishu item through the plugin. The client id
 // is the one the hub would have used itself, so a retry across the move is still dropped by the Lark gateway.
 func (s *Service) replyMigrated(ctx context.Context, r inboxReplyReq) (bool, error) {
-	it := r.item
+	it := r.Item()
 	clientID := ""
 	if it.Lark != nil {
-		clientID = r.clientID
+		clientID = r.ClientID()
 		if !validClientID(clientID) {
-			clientID = namedClientID(r.id + "\n" + r.text)
+			clientID = namedClientID(r.ID() + "\n" + r.Text())
 		}
-		if s.repeatedReply(ctx, r, clientID) {
+		if s.inbox.replyFlow.Repeated(ctx, r, clientID) {
 			return true, nil
 		}
 	}
 	var changes []connector.StatusChange
-	for _, ch := range r.changes {
+	for _, ch := range r.Changes() {
 		changes = append(changes, connector.StatusChange{Ref: ch.Ref, Field: ch.Field, Value: ch.Value})
 	}
 	if len(changes) > 0 && it.Doc == nil {
@@ -51,14 +51,14 @@ func (s *Service) replyMigrated(ctx context.Context, r inboxReplyReq) (bool, err
 			inThread := it.Lark.IsTopic || it.Lark.ThreadKind == LarkThreadTopic || it.Lark.ThreadKind == LarkThreadThread
 			ctx = approvaldurable.WithInboxReplyScope(ctx, max(it.Lark.AccountID, 1), it.Kind, it.Lark.ReplyTo, inThread)
 		}
-		_, err := s.connectorReply(ctx, migratedConnectorID, connector.InboxReply{Thread: record.MigratedThread(&it), ItemID: it.ID, Last: it.Last,
-			Text: r.text, Mentions: r.mentions, ClientID: clientID, Changes: changes}, r.sendID)
+		_, err := s.ConnectorReply(ctx, migratedConnectorID, connector.InboxReply{Thread: record.MigratedThread(&it), ItemID: it.ID, Last: it.Last,
+			Text: r.Text(), Mentions: r.Mentions(), ClientID: clientID, Changes: changes}, r.SendID())
 		return err
 	}); err != nil {
 		return false, err
 	}
 	if clientID != "" {
-		r.once.SetClientID(clientID)
+		r.Once().SetClientID(clientID)
 	}
 	return false, nil
 }
@@ -66,7 +66,7 @@ func (s *Service) replyMigrated(ctx context.Context, r inboxReplyReq) (bool, err
 // migratedDocStatus moves a document row's status through the plugin; the item's rows come back with its next things.
 // was is a copy of the item.
 func (s *Service) migratedDocStatus(ctx context.Context, was *record.InboxItem, ch DocChange) (record.InboxItem, error) {
-	if _, err := s.connectorReply(ctx, migratedConnectorID, connector.InboxReply{Thread: record.MigratedThread(was), ItemID: was.ID, Last: was.Last,
+	if _, err := s.ConnectorReply(ctx, migratedConnectorID, connector.InboxReply{Thread: record.MigratedThread(was), ItemID: was.ID, Last: was.Last,
 		Changes: []connector.StatusChange{{Ref: ch.Ref, Field: ch.Field, Value: ch.Value}}}, ""); err != nil {
 		return record.InboxItem{}, err
 	}

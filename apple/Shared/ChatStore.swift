@@ -12,14 +12,25 @@ final class ChatStore {
     @ObservationIgnored var initialContinuitySnapshot: NativeContinuitySnapshot?
     @ObservationIgnored var continuityShadowEnabled = true
     #endif
-    var items: [Item] = []
+    var items: [Item] = [] {
+        didSet { itemsRevision &+= 1 }
+    }
+    /// Monotonic revision bumped whenever `items` mutates, so cached line projections can pre-check without copying `items`.
+    var itemsRevision = 0
     var rows: [ChatRow] = []
     var blocks: [ChatBlock] = []
     /// Every image in the conversation (the viewer pages through them), rebuilt with `blocks`: a view that derived it
     /// from `items` in its body redrew on every item.
     var images: [ImagePayload] = []
     /// Background tasks and their calls (`TaskIndex`), rebuilt with `blocks`.
-    var tasks = TaskIndex()
+    var tasks = TaskIndex() {
+        didSet {
+            if tasks.started != oldValue.started || tasks.notes.keys != oldValue.notes.keys { backgroundCallsRevision &+= 1 }
+        }
+    }
+    /// Moves when a call is first known to run in the background: such a call has a row of its own
+    /// (`ChatView.foldsIntoRun`), also in a chat whose lines are not keyed by `version`.
+    private(set) var backgroundCallsRevision = 0
     /// Latest computer tool call in the trailing window, derived in `blocks` pipeline so `ChatView.body` never scans `items`.
     var latestComputerCall: ChatComputerCall?
     /// Fold items and present tool-use IDs, derived incrementally in `blocks` pipeline for workflow-call unfolding.
@@ -29,6 +40,10 @@ final class ChatStore {
     /// Resolved newest plan (`latestPlanSource` combined with synced `sessionChecklist`), derived once per change
     /// so `ChatView.body` never re-maps checklist items during streaming or scroll-driven redraws (#48751).
     var latestPlan: ChatPlan?
+    /// Authoritative foreground turn-end boundary and open-tool state derived in `blocks` pipeline so `ChatView.body`
+    /// never scans `store.items` (P4/P5).
+    var lastTurnClosed = false
+    var hasPendingForegroundTool = false
     @ObservationIgnored var sessionChecklist: SessionChecklist?
     /// Bumped when the items start over (another history, or the latest page replacing what was here): a frozen view
     /// of the old items (`ChatView.Frozen`) means nothing any more.
@@ -40,7 +55,7 @@ final class ChatStore {
     /// True while a history-switch reload is in flight and the previous visible items remain on screen.
     var isReloadingHistory = false
     /// Bumped whenever `blocks` is rebuilt: views key derived data (the chat's lines) on it instead of diffing blocks.
-    @ObservationIgnored var version = 0
+    var version = 0
     @ObservationIgnored lazy var directionClear = DirectionClearAction()
     var clearFloorSeq: Int?
     var clearGeneration = 0
@@ -108,7 +123,15 @@ final class ChatStore {
     /// Never set by disk cache, degraded fallback snapshots, or single incremental WebSocket pushes.
     var anchored = false
     /// Session-memory expansion of server background folds keyed by `fold.id` (never written to the chat cache).
-    var backgroundFoldStates: [String: BackgroundFoldLoadState] = [:]
+    var backgroundFoldStates: [String: BackgroundFoldLoadState] = [:] {
+        didSet {
+            if backgroundFoldStates != oldValue {
+                backgroundFoldStatesVersion &+= 1
+            }
+        }
+    }
+    /// Monotonic version bumped whenever `backgroundFoldStates` changes, avoiding per-render sorting/formatting in `ChatView`.
+    var backgroundFoldStatesVersion = 0
     /// Session-memory authoritative timeline display metadata keyed by `TimelineEntryMeta.id` (never cached on disk).
     var timelineEntries: [TimelineEntryMeta] = []
     var timelineEntriesVersion = 0
@@ -127,7 +150,7 @@ final class ChatStore {
 
     /// Whether the pinned `/items` error banner should stay visible above the chat transcript.
     var shouldShowItemsLoadError: Bool {
-        pageErrorKind != nil && !historyNotFound && (items.isEmpty || !anchored)
+        pageErrorKind != nil && (items.isEmpty || !anchored)
     }
 
     /// True when an unanchored initial read has settled into an offline/failure or degraded-fallback state with no
@@ -160,13 +183,10 @@ final class ChatStore {
         error = failure.summary
         self.historyNotFound = historyNotFound
         retryingItems = false
-        if historyNotFound {
-            pageError = nil
-            pageErrorKind = nil
+        pageError = failure.detail
+        pageErrorKind = failure.kind
+        if historyNotFound || !failure.retryable {
             autoRetryPending = false
-        } else {
-            pageError = failure.detail
-            pageErrorKind = failure.kind
         }
     }
 
@@ -401,10 +421,17 @@ final class ChatStore {
     /// what is here (`span.from <= covered`) — one that does not reveals a hole, which `fill` fetches; its items are
     /// kept meanwhile. A page counted back from the end that does not reach what is here replaces it (an old disk
     /// cache, several exchanges behind). Without a span (an older hub) batches are trusted, as before.
+    /// Subscribe backlogs from the tail omit `span.from`, except on cleared conversations where the server includes
+    /// `from_seq` (the tail window's start) alongside `has_more` and `clear_floor_seq`.
+    nonisolated static func isLatestTailBacklog(backlog: Bool, hasMore: Bool?, span: ItemSpan) -> Bool {
+        backlog && (span.from == nil || (hasMore != nil && span.clearFloorSeq != nil))
+    }
+
     @discardableResult
     func apply(_ new: [Item], span: ItemSpan, backlog: Bool = false, hasMore: Bool? = nil, moreAfter: Bool = false,
                fallback: Bool = false, authoritativeTail: Bool? = nil, batchMore: Bool = false) -> Gap {
-        let kind: NativeContinuityInput.Kind = (authoritativeTail ?? (backlog && span.from == nil)) ? .latest : .pushed
+        let isLatestTail = Self.isLatestTailBacklog(backlog: backlog, hasMore: hasMore, span: span)
+        let kind: NativeContinuityInput.Kind = (authoritativeTail ?? isLatestTail) ? .latest : .pushed
         return apply(.batch(kind, items: new, span: span,
                             backlog: backlog, hasMore: hasMore, moreAfter: moreAfter,
                             fallback: fallback, batchMore: batchMore)) ?? .none
@@ -485,6 +512,7 @@ final class ChatStore {
         // Old rows and streaming text must leave in this pass, ahead of the asynchronous rebuild.
         rows = []
         blocks = []
+        version += 1
         blocksWindow = BlocksWindowSnapshot()
         images = []
         tasks = TaskIndex()
@@ -630,7 +658,9 @@ final class ChatStore {
     func applyNative(_ new: [Item], span: ItemSpan, backlog: Bool = false, hasMore: Bool? = nil, moreAfter: Bool = false,
                      fallback: Bool = false, authoritativeTail: Bool = false, batchMore: Bool = false) -> Gap {
         guard acceptsClearBoundary(span) else { return .none }
-        if warmingCachedTail, items.isEmpty, (span.from == 0 || span.from == nil) { cancelCachedFullHistoryLoad() }
+        let isTailPage = span.from == nil || (hasMore != nil && span.clearFloorSeq != nil)
+        let isLatestTail = Self.isLatestTailBacklog(backlog: backlog, hasMore: hasMore, span: span)
+        if warmingCachedTail, items.isEmpty, (span.from == 0 || isTailPage) { cancelCachedFullHistoryLoad() }
         adoptClearBoundary(span)
         let new = new.publicRefusals()
         if let floor = span.clearFloorSeq, let to = span.to, to == floor,
@@ -646,7 +676,7 @@ final class ChatStore {
             if let h = span.history, h != pending {
                 // Another history change arrived before the reload finished; re-target below.
                 clearPendingReload()
-            } else if span.history == pending, span.from == nil, !moreAfter, hasMore != nil || backlog {
+            } else if span.history == pending, isTailPage, !moreAfter, hasMore != nil || backlog {
                 let nextFrom = reloadingPrefixNextFrom
                 clearPendingReload()
                 replaceNative(with: new, hasMore: hasMore ?? true, span: span, fallback: fallback)
@@ -696,11 +726,13 @@ final class ChatStore {
             }
             scheduleRebuild()
         }
-        if !fallback, span.from == 0 || (span.from == nil && (backlog || span.to != nil)) { awaitsCacheBaseline = false }
+        if !fallback, span.from == 0 || (span.from == nil && (backlog || span.to != nil)) || isLatestTail {
+            awaitsCacheBaseline = false
+        }
         if let h = span.history { history = h }
         let endOfStream = !moreAfter && !batchMore
         guard let to = span.to else {
-            if span.from == nil, authoritativeTail, !fallback, endOfStream, hasFallbackItems || (partial && !anchored) {
+            if isTailPage, authoritativeTail, !fallback, endOfStream, hasFallbackItems || (partial && !anchored) {
                 replaceNative(with: new, hasMore: hasMore ?? true, span: span, fallback: false)
                 if backlog { loadedOnce = true }
                 return .none
@@ -715,7 +747,7 @@ final class ChatStore {
             }
             return moreAfter ? .reload : .none
         }
-        if let from = span.from, !(backlog && hasMore != nil && span.clearFloorSeq != nil) {
+        if let from = span.from, !isLatestTail {
             func shouldReloadShrunkReplay(fromActivePrefixReplay: Bool) -> Bool {
                 guard !fallback, endOfStream, let prevCommitted = committedToSeq, to < covered else { return false }
                 return from <= prevCommitted || rereadThrough == from || fromActivePrefixReplay
@@ -906,6 +938,7 @@ final class ChatStore {
             timelineEntries = []
             timelineEntriesVersion &+= 1
         }
+        applyDerived(.empty)
         syncPromptMarkers()
         scheduleRebuild()
     }
@@ -1064,9 +1097,12 @@ final class ChatStore {
             withdrawn = withdrawn.filter { seen.insert($0.uppercased()).inserted }
         }
         // "Nothing older" only counts from a page that reaches our oldest item: a catch-up batch (newer items only)
-        // saying so had the list stop at its oldest loaded message with no way further up.
+        // saying so had the list stop at its oldest loaded message with no way further up. Conversely, a backlog page
+        // reaching our oldest item with `hasMore == true` must still restore upward paging even after `loadedOnce`
+        // when the live transcript has more items than the folded tail page.
         let reachesStart = new.map(\.seq).min().map { $0 <= (items.first?.seq ?? .max) } ?? false
-        if let hasMore, backlog, !loadedOnce || items.count <= new.count, hasMore || reachesStart {
+        if let hasMore, backlog,
+           (!loadedOnce || items.count <= new.count) ? (hasMore || reachesStart) : (hasMore && reachesStart) {
             if fallback {
                 // Never lock upward paging on a degraded fallback snapshot.
                 self.hasMore = self.hasMore || hasMore
@@ -1256,7 +1292,7 @@ final class ChatStore {
 
     func invalidateSettled() {
         settled = nil
-        prefixRevision = rebuildRevision + 1
+        prefixRevision &+= 1 // a count of its own: two edits with no rebuild between them are two revisions (#53195)
     }
 
     @ObservationIgnored var settled: SettledRows?
@@ -1301,7 +1337,8 @@ final class ChatStore {
             let derived = ChatStoreDerived(
                 latestComputerCall: latestComputerCall,
                 workflowFoldIndex: WorkflowFoldIndex.build(items),
-                latestPlanSource: ChatPlan.newest(in: items)
+                latestPlanSource: ChatPlan.newest(in: items),
+                foregroundState: ChatBlock.foregroundState(in: ordered)
             )
             return RebuildOutput(rows: rows, blocks: ChatBlock.build(rows, ended: ChatBlock.inputsAfterTurnEnd(ordered)), settled: nil, derived: derived)
         }
@@ -1359,7 +1396,8 @@ final class ChatStore {
         let derived = ChatStoreDerived(
             latestComputerCall: latestComputerCall,
             workflowFoldIndex: WorkflowFoldIndex.make(folds: allFolds, presentToolUseIDs: allToolUseIDs),
-            latestPlanSource: latestPlanSource
+            latestPlanSource: latestPlanSource,
+            foregroundState: ChatBlock.foregroundState(in: tailSlice)
         )
         return RebuildOutput(
             rows: rows + tail,
@@ -1390,6 +1428,12 @@ final class ChatStore {
         if derived.latestPlanSource != latestPlanSource {
             latestPlanSource = derived.latestPlanSource
             updateLatestPlan()
+        }
+        if derived.foregroundState.lastTurnClosed != lastTurnClosed {
+            lastTurnClosed = derived.foregroundState.lastTurnClosed
+        }
+        if derived.foregroundState.hasPendingForegroundTool != hasPendingForegroundTool {
+            hasPendingForegroundTool = derived.foregroundState.hasPendingForegroundTool
         }
     }
 
@@ -1656,7 +1700,18 @@ final class ChatStore {
         self.hasMore = hasMore
         hasAuthoritativeStart = true
         if older.isEmpty {
-            if changed { scheduleSave() }
+            if changed {
+                if !rebuildScheduled {
+                    blocksWindow = makeBlocksWindow(
+                        items: self.items,
+                        hasMore: self.hasMore,
+                        loadedOnce: self.loadedOnce,
+                        anchored: self.anchored,
+                        partial: self.partial
+                    )
+                }
+                scheduleSave()
+            }
             return
         }
         mergeNative(older)
@@ -1750,6 +1805,9 @@ final class ChatStore {
         var results: [String: [Item]] = [:]
         var images: [String: [ImagePayload]] = [:]
         var unpairedPlans: Set<String> = []
+        var terminalTaskToolUses: Set<String> = []
+        var terminalTaskIDs: Set<String> = []
+        var taskToToolUse: [String: String] = [:]
         var uses = Set<String>()
         var ambiguous = Set<String>()
         var open = Set<String>()
@@ -1765,6 +1823,14 @@ final class ChatStore {
             if it.kind == .toolResult, let opening, it.toolUseID.map(open.contains) != true {
                 incomplete.insert(opening)
             }
+            if it.kind == .notice, let task = it.task, task.isTerminal {
+                if let tid = task.toolUseID ?? it.toolUseID, !tid.isEmpty {
+                    terminalTaskToolUses.insert(tid)
+                }
+                if let taskID = task.taskID, !taskID.isEmpty {
+                    terminalTaskIDs.insert(taskID)
+                }
+            }
             guard let tid = it.toolUseID else { continue }
             if it.kind == .toolUse {
                 if !uses.insert(tid).inserted { ambiguous.insert(tid) }
@@ -1773,9 +1839,18 @@ final class ChatStore {
             if it.kind == .toolResult {
                 if open.remove(tid) == nil { ambiguous.insert(tid) }
                 results[tid, default: []].append(it)
+                if let task = it.task {
+                    if task.isTerminal { terminalTaskToolUses.insert(tid) }
+                    if let taskID = task.taskID, !taskID.isEmpty { taskToToolUse[taskID] = tid }
+                } else if let text = it.text, let taskID = TaskIndex.launchedTaskID(in: text) {
+                    taskToToolUse[taskID] = tid
+                }
                 if it.planSnapshot != nil { unpairedPlans.insert(tid) }
             }
             if it.kind == .image, let img = it.image { images[tid, default: []].append(img) }
+        }
+        for taskID in terminalTaskIDs {
+            if let tid = taskToToolUse[taskID] { terminalTaskToolUses.insert(tid) }
         }
         if !unpairedPlans.isEmpty {
             unpairedPlans.subtract(items.lazy.filter { $0.kind == .toolUse }.compactMap(\.toolUseID))
@@ -1800,7 +1875,8 @@ final class ChatStore {
                 let deliveries = it.toolUseID.flatMap { results[$0] } ?? []
                 let agent = it.toolName == "Agent" || it.toolName == "Task"
                 var call = ToolCall(use: it, result: deliveries.last, results: agent ? deliveries : [],
-                                    agentStatus: deliveries.last(where: { $0.task?.kind == "agent" }).map { $0.task?.status ?? "" })
+                                    agentStatus: deliveries.last(where: { $0.task?.kind == "agent" }).map { $0.task?.status ?? "" },
+                                    taskTerminal: it.toolUseID.map(terminalTaskToolUses.contains) ?? false)
                 if let id = it.toolUseID, ambiguous.contains(id) { call.use.ambiguousReactionPair = true }
                 call.images = it.toolUseID.flatMap { images[$0] } ?? []
                 call.toolViews = deliveries.flatMap { $0.toolViews ?? [] }

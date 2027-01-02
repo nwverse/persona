@@ -49,6 +49,12 @@ final class TasksKernelSession {
     private(set) var personalStore: PersonalTodosStore? = nil
     private(set) var workspaceStore: TaskWorkspaceStore? = nil
     private(set) var workspaceTaskSummaries: [TaskID: TaskSummary] = [:]
+    /// Monotonic revision of `workspaceTaskSummaries`; views use it to rebuild derived indexes only when the
+    /// task projection changes (P4: no collection mapping in `body`).
+    private(set) var workspaceTaskRevision = 0
+    /// Bumped whenever `coreStore.list` changes (rows, phase, pagination, filter/search) even when the Hub omits
+    /// `X-Persona-Tasks-Revision`; the board's task-info index keys off this plus the workspace revision.
+    private(set) var coreListRevision = 0
 
     private(set) var coreTimeline: TaskLoadState<CoreTaskTimeline> = .idle
     private(set) var personalCalendar: TaskLoadState<PersonalTodoCalendar> = .idle
@@ -76,6 +82,27 @@ final class TasksKernelSession {
     @ObservationIgnored private var timelineGeneration = 0
     @ObservationIgnored private var calendarGeneration = 0
     @ObservationIgnored private var workspaceHydrateGeneration = 0
+    /// Whether the hosting `DuoMasterDetail` is currently rendering master and detail side-by-side (`true`) rather
+    /// than collapsing to single-stack `.navigationDestination` push navigation (`false`). Read only in lifecycle
+    /// teardown checks so width transitions never trigger extra SwiftUI redraws (P5).
+    @ObservationIgnored var isSideBySideSplit = false
+    /// Active stack pushes originating inside a detail view (blocker task, delegated task, or linked agent chat)
+    /// that cover `TasksKernelPlacePage` even when `DuoMasterDetail` is side-by-side.
+    @ObservationIgnored private var nestedStackPushes: Set<String> = []
+
+    var hasNestedStackPush: Bool { !nestedStackPushes.isEmpty }
+
+    func setNestedStackPush(_ key: String, active: Bool) {
+        if active {
+            nestedStackPushes.insert(key)
+        } else {
+            nestedStackPushes.remove(key)
+        }
+    }
+
+    func clearNestedStackPushes() {
+        nestedStackPushes.removeAll()
+    }
 
     /// The longest a page waits for the phone's own copy before it says that the assistant cannot be asked.
     @ObservationIgnored private let waitsForDisk: Duration
@@ -271,11 +298,11 @@ final class TasksKernelSession {
         if nextCoreAccess.canRead {
             if coreStore == nil || coreStore?.scope != scopeKey.scope {
                 await coreStore?.send(.reset)
-                coreStore = CoreTasksStore(client: client, scope: scopeKey.scope, filter: TasksKernelFormat.rememberedTaskFilter)
+                setCoreStore(CoreTasksStore(client: client, scope: scopeKey.scope, filter: TasksKernelFormat.rememberedTaskFilter))
             }
         } else if coreStore != nil {
             await coreStore?.send(.reset)
-            coreStore = nil
+            setCoreStore(nil)
         }
 
         for side in side == .personal ? [TasksKernelSurface.personal, .core] : [.core, .personal] {
@@ -291,14 +318,14 @@ final class TasksKernelSession {
                 await existing.send(.setDiscovery(nextDiscovery))
             } else {
                 await workspaceStore?.send(.reset)
-                workspaceTaskSummaries = [:]
+                setWorkspaceTaskSummaries([:])
                 let wClient = TaskWorkspaceClient(transport: transport, manager: manager)
                 workspaceStore = TaskWorkspaceStore(client: wClient, discovery: nextDiscovery)
             }
         } else if workspaceStore != nil {
             await workspaceStore?.send(.reset)
             workspaceStore = nil
-            workspaceTaskSummaries = [:]
+            setWorkspaceTaskSummaries([:])
         }
     }
 
@@ -323,9 +350,13 @@ final class TasksKernelSession {
 
     /// Releases all retained store data when leaving the page (P9, P11). What the page opens with next time is the one
     /// bounded copy in `PersonalTodosKept`, not these stores.
+    ///
+    /// Detaches store references and resets session flags synchronously before awaiting `.reset` on the detached
+    /// stores so a fast return / concurrent `activate` can never observe stale `discoveryLoaded == true` or be
+    /// overwritten when `teardown` resumes after suspension.
     func teardown() async {
         activationGeneration &+= 1
-        await teardownStoresOnly()
+        let detached = detachStores()
         scopeKey = nil
         opened = nil
         asked = nil
@@ -339,28 +370,58 @@ final class TasksKernelSession {
         workspaceAccess = .unannounced
         state = .capabilityUnknown
         discoveryLoaded = false
+        nestedStackPushes.removeAll()
+        await resetDetachedStores(detached)
+    }
+
+    private struct DetachedStores {
+        var personal: PersonalTodosStore?
+        var core: CoreTasksStore?
+        var workspace: TaskWorkspaceStore?
+    }
+
+    private func detachStores() -> DetachedStores {
+        let detached = DetachedStores(
+            personal: personalStore,
+            core: coreStore,
+            workspace: workspaceStore
+        )
+        personalStore = nil
+        personalClient = nil
+        setCoreStore(nil)
+        workspaceStore = nil
+        setWorkspaceTaskSummaries([:])
+        coreTimeline = .idle
+        personalCalendar = .idle
+        calendarGeneration &+= 1
+        timelineGeneration &+= 1
+        workspaceHydrateGeneration &+= 1
+        return detached
+    }
+
+    private func resetDetachedStores(_ detached: DetachedStores) async {
+        await detached.personal?.send(.reset)
+        await detached.core?.send(.reset)
+        await detached.workspace?.send(.reset)
     }
 
     private func teardownStoresOnly() async {
-        let personal = personalStore
-        personalStore = nil
-        personalClient = nil
-        calendarGeneration &+= 1
-        personalCalendar = .idle
-        await personal?.send(.reset)
-        await teardownCoreOnly()
+        let detached = detachStores()
+        await resetDetachedStores(detached)
     }
 
     /// The Core Tasks side and its board.
     private func teardownCoreOnly() async {
         timelineGeneration &+= 1
         workspaceHydrateGeneration &+= 1
-        await coreStore?.send(.reset)
-        await workspaceStore?.send(.reset)
-        coreStore = nil
+        let core = coreStore
+        let workspace = workspaceStore
+        setCoreStore(nil)
         workspaceStore = nil
-        workspaceTaskSummaries = [:]
+        setWorkspaceTaskSummaries([:])
         coreTimeline = .idle
+        await core?.send(.reset)
+        await workspace?.send(.reset)
     }
 
     private func ensureTransport(for scopeKey: TasksKernelScopeKey) -> TaskTransport? {
@@ -405,6 +466,39 @@ final class TasksKernelSession {
         return TaskWorkspaceClient(transport: transport, manager: manager)
     }
 
+    /// Shares the session's Core Tasks client (same transport) for on-demand task detail reads such as OKR linked tasks.
+    func makeCoreTasksClient() -> CoreTasksClient? {
+        guard let transport else { return nil }
+        return ensureCoreClient(transport: transport)
+    }
+
+    /// Replaces the hydrated task summaries and advances their projection revision. Views derive indexes from
+    /// `workspaceTaskSummaries` once per revision instead of mapping the dictionary in `body` (P4).
+    func setWorkspaceTaskSummaries(_ summaries: [TaskID: TaskSummary]) {
+        workspaceTaskSummaries = summaries
+        workspaceTaskRevision &+= 1
+    }
+
+    /// Single write path for `coreStore`: bumps the list revision on replacement/removal and observes list
+    /// mutations (including in-place title/phase updates when the Hub sends no revision header).
+    func setCoreStore(_ store: CoreTasksStore?) {
+        coreStore = store
+        coreListRevision &+= 1
+        if let store { observeCoreList(store) }
+    }
+
+    private func observeCoreList(_ store: CoreTasksStore) {
+        withObservationTracking {
+            _ = store.list
+        } onChange: { [weak self, weak store] in
+            Task { @MainActor [weak self, weak store] in
+                guard let self, let store, self.coreStore === store else { return }
+                self.coreListRevision &+= 1
+                self.observeCoreList(store)
+            }
+        }
+    }
+
     /// Hydrates open Core `TaskSummary` rows for tasks referenced by the Task Workspace board when the active
     /// `CoreTasksStore` window does not already include them (for example when the list is filtered to Closed).
     func hydrateWorkspaceTasksIfNeeded(for board: TodoBoardProjection, manager: TaskManagerID) async {
@@ -430,7 +524,7 @@ final class TasksKernelSession {
                 for task in page.tasks where task.manager == manager {
                     merged[task.id] = task
                 }
-                workspaceTaskSummaries = merged
+                setWorkspaceTaskSummaries(merged)
             }
         } catch {
             // Board cards remain navigable and degrade cleanly if hydration is cancelled or unavailable.

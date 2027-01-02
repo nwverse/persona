@@ -6,26 +6,20 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/builtinext"
-	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
 func init() { wantStandards = append(wantStandards, "knowledge-history") }
 
-func TestKnowledgeHistoryHasOneStandardProducer(test *testing.T) {
-	count := 0
-	for _, program := range builtinext.StandardExtensions(moduleswitch.Set{}) {
-		if program.Module != "knowledge-history" {
-			continue
-		}
-		count++
-		manifest, err := extension.Parse(program.Manifest)
-		if err != nil || manifest.ID != program.Module || program.Subcommand != manifest.ID || program.Run == nil || !program.EnabledByDefault || len(program.Locales) != 3 {
-			test.Fatalf("invalid standard history program: %v", err)
-		}
+func TestKnowledgeHistoryHostBindingWithoutBundledProducer(test *testing.T) {
+	if !knowledgeuihost.InBuild(moduleswitch.Set{}) {
+		test.Fatal("knowledgeuihost provider missing")
 	}
-	if count != 1 {
-		test.Fatalf("got %d standard history producers", count)
+	for _, program := range builtinext.StandardExtensions(moduleswitch.Set{}) {
+		if program.Module == "knowledge-history" {
+			test.Fatal("knowledge-history bundled standard producer should be retired")
+		}
 	}
 	for _, module := range Builtin() {
 		if module.Info().ID == "knowledge-history" {

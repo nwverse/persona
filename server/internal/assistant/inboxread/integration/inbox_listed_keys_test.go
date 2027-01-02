@@ -1,8 +1,9 @@
 package integration_test
 
 import (
-	"github.com/nwverse/persona/server/internal/assistant"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview/inboxviewtest"
@@ -22,7 +23,7 @@ func TestListedKeys(t *testing.T) {
 	stale.DoneAt, stale.MergedInto = nil, ""
 	stale.Mail, stale.Suggestion.MailTarget = nil, nil
 	stale.Suggestion.Kind, stale.Suggestion.Handback = record.SuggestReply, false
-	mailReply := []string{"suggestion.target_stale"}
+	mailReply := []string{"suggestion.target_stale", "suggestion.target_token"}
 	for _, c := range []struct {
 		name  string
 		it    *record.InboxItem

@@ -121,10 +121,13 @@ func TestInboxExplicitGlobalMuteIgnoresConcurrentReplayScope(t *testing.T) {
 	h.Service.inbox.look().Items()[one.ID], h.Service.inbox.look().Items()[two.ID] = one, two
 	h.Service.inbox.look().SetMutes([]ledger.InboxMute{{ID: "mute-1", Source: "example", Tag: connector.TagRepo, Value: "org/private", Name: "org/private"}})
 	h.Service.inbox.BeginRound(true).Select(one.ID)
-	writes := h.Service.inbox.ApplyMutesLocked(now, nil)
 	h.Service.inbox.Release()
-	if len(writes) != 2 || one.Open() || two.Open() {
-		t.Fatalf("explicit global mute only filed the replay-selected item: writes=%d first=%v second=%v", len(writes), one.Open(), two.Open())
+	_, applied, err := h.Service.inbox.AddMute(context.Background(), ledger.InboxMute{ID: "mute-1", Source: "example", Tag: connector.TagRepo, Value: "org/private", Name: "org/private"})
+	if err != nil {
+		t.Fatalf("add global mute: %v", err)
+	}
+	if applied != 2 || one.Open() || two.Open() {
+		t.Fatalf("explicit global mute only filed the replay-selected item: writes=%d first=%v second=%v", applied, one.Open(), two.Open())
 	}
 }
 
@@ -140,7 +143,7 @@ func TestInboxReplayOnlyHandsSelectedLarkBotMentionToMain(t *testing.T) {
 	h.Service.inbox.Release()
 
 	err := h.Service.InboxCollected(context.Background(), assistantwire.InboxRound{Round: roundPoll, Replay: true,
-		Sources: []assistantwire.InboxSource{{ID: "larkcli", Name: "Lark", Things: []connector.InboxThing{{
+		Sources: []assistantwire.InboxSource{{ID: "larkcli", Trusted: true, Name: "Lark", Things: []connector.InboxThing{{
 			Thread: "thread:selected", Last: "last:selected", At: now,
 		}}}},
 	})
@@ -268,7 +271,7 @@ func TestRecoveredReplayDoesNothingWhenTwinIsDisabled(t *testing.T) {
 }
 
 func replayScopeItem(id, source, thread, last, name string, at time.Time) *record.InboxItem {
-	return &record.InboxItem{ID: id, Source: source, Account: source, AccountName: name, Kind: "build", Last: last,
+	return &record.InboxItem{ID: id, Source: source, Account: source, AccountName: name, Kind: "build", Last: last, SourceTrusted: boolPtr(source == "larkcli"),
 		StartedAt: at, UpdatedAt: at, Count: 1, Tier: record.TierAction,
 		Connector: &InboxConnector{Thread: thread, Tags: []connector.Tag{{Key: connector.TagRepo, Value: "org/private", Name: "org/private"}}}}
 }

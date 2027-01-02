@@ -5,6 +5,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,30 +13,26 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/codexapptest"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/sessionhistory/historywire"
 )
 
-// B4: the assistant history window (sessions.history with assistant:true) must list the Codex assistant
-// conversation the live at-rest scan hard-skips after the Codex app moves its rollout to archived_sessions,
-// with the archived mark and its real (old) timestamp. The default Agent history still excludes the assistant
-// conversation.
+// B4: assistant history lists archived Codex assistant rollouts without per-ID globs for non-Codex rows.
 func TestAssistantHistoryIncludesArchivedCodexAssistant(t *testing.T) {
 	n := remoteAssistantTestNode(t)
-	cwd := identity.AssistantDir(n.home)
-	const id = "019a0000-2000-7000-8000-333333333310"
-
+	cwd, id := identity.AssistantDir(n.home), "019a0000-2000-7000-8000-333333333310"
 	path := writeOfflineAssistantHeader(t, n.home, id, cwd, nil)
 	old := time.Now().Add(-30 * 24 * time.Hour)
 	if err := os.Chtimes(path, old, old); err != nil {
 		t.Fatal(err)
 	}
-	n.registerCodex(n.codexHome(), id, path)
-	// The node persisted the assistant cwd while the conversation was active (the stored-Cwd path the live
-	// scan reaches before its archived/window skip).
-	n.state.put(id, sessionState{Cwd: cwd, Launcher: "codex"})
-
-	// The Codex app archives the rollout: move it under archived_sessions and re-register the new path.
+	n.codexPool.Register(n.codexHome(), id, path)
+	recordtest.Put(n.state, id, recordtest.Row{Cwd: cwd, Launcher: "codex"})
 	archDir := filepath.Join(n.codexHome(), "archived_sessions")
 	if err := os.MkdirAll(archDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -44,41 +41,42 @@ func TestAssistantHistoryIncludesArchivedCodexAssistant(t *testing.T) {
 	if err := os.Rename(path, archPath); err != nil {
 		t.Fatal(err)
 	}
-	n.registerCodex(n.codexHome(), id, archPath)
+	n.codexPool.Register(n.codexHome(), id, archPath)
 	if err := os.Chtimes(archPath, old, old); err != nil {
 		t.Fatal(err)
 	}
-
+	for i := range 60 {
+		recordtest.Put(n.state, fmt.Sprintf("11111111-1111-4111-8111-%012x", i), recordtest.Row{Cwd: cwd, Launcher: "claude"})
+	}
+	codexapptest.AgeDirs(t, n.codexHome())
+	perID, _ := codexapptest.CountRolloutGlobs(t, n.codexHome())
 	since := time.Now().Add(-120 * 24 * time.Hour).UTC().Format(time.RFC3339Nano)
 	ans := historyCall(t, n, map[string]any{"assistant": true, "since": since, "limit": 200})
+	codexhistory.Expire(n.codexHome(), true)
+	if (codexCLI{plainCLI{n}}).CodexAssistantsAtRestIn(map[string]bool{}, newListRound()); perID.Load() != 0 {
+		t.Fatalf("assistant history + at-rest scan triggered %d per-ID globs, want 0", perID.Load())
+	}
+	if n.transcriptMetaCache.Scans().Len() != 0 {
+		t.Fatalf("codex assistant history triggered bgScan: %d scans", n.transcriptMetaCache.Scans().Len())
+	}
 	at := slices.IndexFunc(ans.Rows, func(r historywire.Row) bool { return r.Session.SessionID == id })
 	if at < 0 {
 		t.Fatalf("archived Codex assistant missing from assistant history: %+v", ans.Rows)
 	}
-	row := ans.Rows[at]
-	if !row.Session.Archived {
-		t.Error("the archived rollout must carry archived:true")
+	if row := ans.Rows[at]; !row.Session.Archived || !row.Session.Assistant || row.Session.UpdatedAt.Before(old.Add(-time.Minute)) || row.Session.UpdatedAt.After(old.Add(time.Minute)) {
+		t.Errorf("unexpected archived Codex row: %+v (want ~%v)", row.Session, old)
 	}
-	if !row.Session.Assistant {
-		t.Error("the row must be marked Assistant")
-	}
-	if row.Session.UpdatedAt.Before(old.Add(-time.Minute)) || row.Session.UpdatedAt.After(old.Add(time.Minute)) {
-		t.Errorf("real mtime not preserved: updated=%v want ~%v", row.Session.UpdatedAt, old)
-	}
-
-	agent := historyCall(t, n, map[string]any{"since": since, "limit": 200})
-	for _, r := range agent.Rows {
+	for _, r := range historyCall(t, n, map[string]any{"since": since, "limit": 200}).Rows {
 		if r.Session.SessionID == id {
 			t.Fatal("the assistant Codex conversation leaked into the default Agent history")
 		}
 	}
 }
 
-// B4: Claude Code assistant transcripts in this node's assistant project directory are listed by the assistant
-// history window whatever their age, with the Assistant mark.
+// B4: Claude assistant transcripts in this node's project dir are listed by assistant history without bgScan.
 func TestAssistantHistoryListsClaudeAssistantTranscripts(t *testing.T) {
 	n, _ := claudeHome(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	dir := filepath.Join(n.home, ".claude", "projects", projectName(identity.AssistantDir(n.home)))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -90,12 +88,15 @@ func TestAssistantHistoryListsClaudeAssistantTranscripts(t *testing.T) {
 	writeHistoryTranscript(t, dir, id+"3", "Before the window", since.Add(-time.Second))
 
 	ans := historyCall(t, n, map[string]any{"assistant": true, "since": since.Format(time.RFC3339Nano), "limit": 200})
-	if _, stale := n.metas[filepath.Join(dir, id+"3.jsonl")]; stale || len(ans.Rows) != 2 ||
+	if n.transcriptMetaCache.Scans().Len() != 0 {
+		t.Fatalf("claude assistant history triggered bgScan: %d scans", n.transcriptMetaCache.Scans().Len())
+	}
+	if _, stale := n.transcriptMetaCache.Metas().Get(filepath.Join(dir, id+"3.jsonl")); stale || len(ans.Rows) != 2 ||
 		ans.Rows[0].Session.SessionID != id+"2" || ans.Rows[1].Session.SessionID != id {
 		t.Fatalf("read stale metadata=%v, history=%+v", stale, ans.Rows)
 	}
 	for _, r := range ans.Rows {
-		if !r.Session.Assistant || r.Source != historywire.SourceClaude || r.Session.Cwd != identity.AssistantDir(n.home) {
+		if !r.Session.Assistant || r.Source != historywire.SourceClaude || r.Session.Cwd != identity.AssistantDir(n.home) || r.Session.Title == "" {
 			t.Errorf("unexpected assistant row: %+v", r)
 		}
 	}
@@ -128,12 +129,12 @@ func TestAssistantHistoryFiltersRuntimeRowsToAssistants(t *testing.T) {
 		}
 		host.mu.Unlock()
 	}
-	waitFor(t, "runtimes ready", func() bool { return len(n.runtimes.ready()) == 3 })
+	waitFor(t, "runtimes ready", func() bool { return len(n.runtimes.Ready()) == 3 })
 
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(t.Context(), budget)
 	defer cancel()
-	ans, err := n.sessionsHistory(ctx, mustHistoryJSON(t, map[string]any{"assistant": true, "limit": 200,
+	ans, err := n.history().Page(ctx, mustHistoryJSON(t, map[string]any{"assistant": true, "limit": 200,
 		"since": now.Add(-30 * 24 * time.Hour).Format(time.RFC3339Nano), "until": now.Add(time.Hour).Format(time.RFC3339Nano)}))
 	if err != nil {
 		t.Fatal(err)

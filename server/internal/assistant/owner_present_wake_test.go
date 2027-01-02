@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -72,9 +74,9 @@ func TestOwnerPresentWakesSupervisedTaskOnUserSpokeAndDedupes(t *testing.T) {
 	ownerTurnTimes(t, 0, 0)
 	ctx := context.Background()
 	now := time.Now().UTC()
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-		v.State = reviewNeedsUser
-		v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: reviewNeedsUser, WhyOwner: whyOnlyOwnerKnow,
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
+		v.State = todobook.ReviewNeedsUser
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: now, Verdict: todobook.ReviewNeedsUser, WhyOwner: whyOnlyOwnerKnow,
 			Reason: "Need owner sudo password to finish install"})
 		return true
 	}); err != nil {
@@ -109,8 +111,8 @@ func TestOwnerPresentSkipsWhenLiveOwnerCardAlreadyPending(t *testing.T) {
 	ownerTurnTimes(t, 0, 0)
 	ctx := context.Background()
 
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-		v.Waits = &OwnerWait{Work: time.Now().UTC(), At: time.Now().UTC(), Reason: "Waiting on password"}
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
+		v.Waits = &todobook.OwnerWait{Work: time.Now().UTC(), At: time.Now().UTC(), Reason: "Waiting on password"}
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -156,9 +158,9 @@ func TestOwnerPresentAndIdleKeepTheCurrentDecisionCard(t *testing.T) {
 	if notified {
 		t.Fatal("presence claimed another wake for the current decision")
 	}
-	for _, g := range []superviseSignal{
-		{Todo: todo.ID, Kind: sigOwnerPresent, Key: key},
-		{Todo: todo.ID, Kind: sigIdle, Key: "old-stop"},
+	for _, g := range []supervisequeue.Signal{
+		{Todo: todo.ID, Kind: supervisequeue.SigOwnerPresent, Key: key},
+		{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "old-stop"},
 	} {
 		if _, ok, _ := s.digestEntryRecheck(t.Context(), g, "", true); ok {
 			t.Fatalf("queued %s can still wake the supervisor", g.Kind)

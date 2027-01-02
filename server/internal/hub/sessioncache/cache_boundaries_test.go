@@ -3,6 +3,7 @@ package sessioncache
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"runtime"
 	"slices"
@@ -422,6 +423,81 @@ func TestIndexStateZeroMarkIndexedShortReuseAndDeterministicCrossFold(t *testing
 	for range 20 {
 		if got := book.Dependents("parent", nil); !slices.Equal(got, want) {
 			t.Fatalf("Dependents = %v, want deterministic sorted %v", got, want)
+		}
+	}
+}
+
+// Pages are frozen when the first one is read. Those with a row that nobody is given any more are not read further, of a list, of a search
+// in the archive and of a search that found it folded under another row. A page given while the machine's rows still have it ends with
+// the pass that takes it out, one with other rows alone never.
+func TestPagesOfAWithheldRowEnd(t *testing.T) {
+	row := func(id string) proto.Session {
+		return proto.Session{MachineID: "m1", SessionID: id, Title: "Kept title of " + id, UpdatedAt: time.Unix(int64(len(id)), 0)}
+	}
+	side := row("side")
+	side.SetFold("home", proto.FoldedAsSide, "", nil)
+	live, old := []proto.Session{row("chat"), row("home"), side, row("plain")}, row("old")
+	old.Archived = true
+	var s IndexState
+	s.EnableTold()
+	pass := func(rows ...proto.Session) {
+		in := IndexPass{Mid: "m1", List: rows}
+		for i := range rows {
+			raw, _ := json.Marshal(rows[i])
+			in.Encoded = append(in.Encoded, SentRow{ID: rows[i].SessionID, Raw: raw})
+		}
+		plan := PlanIndexPass(in)
+		s.TransportIndex().ReplaceOwned("m1", plan.Manager, plan.Items)
+		s.IndexTold(in, plan, Told{})
+	}
+	withhold := func(ids ...wireids.SessionID) { s.ArchivedTold("m1", nil, &ids) }
+	document := func(item sessionlist.Item) (sessionlist.SearchDocument, error) {
+		if item.ID == sessionlist.ListID("m1", "home") {
+			return sessionlist.SearchDocument{Title: "Found by its side session alone"}, nil
+		}
+		return sessionlist.SearchDocument{Title: "Kept title"}, nil
+	}
+	search := sessionlist.Options{Limit: 1, Search: "Kept", SearchContext: &sessionlist.SearchContext{Document: document}}
+	inArchive, roots := search, search
+	inArchive.IncludeArchived, roots.Roots = true, true
+	inArchive.SearchContext = &sessionlist.SearchContext{Document: document, ArchivedItems: ArchivedSearchItems([]ArchiveSource{{MachineID: "m1", Rows: func() ([]proto.Session, []proto.Session, func(proto.Session) bool) {
+		return []proto.Session{old}, nil, func(proto.Session) bool { return false }
+	}}}, "", nil, nil)}
+	for of, index := range map[string]*sessionlist.Index{"apps": s.TransportIndex(), "extensions": s.ToldIndex()} {
+		for _, tc := range []struct {
+			what     string
+			query    sessionlist.Options
+			withheld wireids.SessionID
+			ended    bool
+		}{
+			{"a list with it", sessionlist.Options{Limit: 1}, "chat", true},
+			{"a list without the archived one", sessionlist.Options{Limit: 1}, "old", false},
+			{"a search in the archive", inArchive, "old", true},
+			{"a search that did not ask for the archive", search, "old", false},
+			{"a search that found it in another row", roots, "side", true},
+			{"the same id elsewhere", sessionlist.Options{Limit: 1}, "nowhere", false},
+		} {
+			withhold()
+			pass(live...)
+			first, err := index.Query(tc.query)
+			if err != nil || first.NextCursor == "" {
+				t.Fatalf("%s: the first page: %+v, %v", tc.what, first, err)
+			}
+			withhold(tc.withheld)
+			again := tc.query
+			again.Cursor = first.NextCursor
+			_, err = index.Query(again)
+			var said *sessionlist.Error
+			if ended := errors.As(err, &said) && said.Code == "cursor_expired"; ended != tc.ended || !tc.ended && err != nil {
+				t.Errorf("%s, to %s: the next page: %v", tc.what, of, err)
+			}
+		}
+		withhold("chat")
+		pass(live...)
+		between, err := index.Query(sessionlist.Options{Limit: 1}) // told, and its rows are still to be replaced
+		pass(live[1:]...)
+		if _, later := index.Query(sessionlist.Options{Limit: 1, Cursor: between.NextCursor}); err != nil || later == nil {
+			t.Errorf("to %s: a page from between goes on: %v", of, err)
 		}
 	}
 }

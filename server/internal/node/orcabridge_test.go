@@ -12,6 +12,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/cindy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -66,7 +68,7 @@ func TestOrcaBridgeListsChats(t *testing.T) {
 	}
 }
 
-// Both bridges shorten the preview before sending a runtime snapshot. Preserve line boundaries
+// Both bridges doctor.Shorten the preview before sending a runtime snapshot. Preserve line boundaries
 // long enough to distinguish the delivery marker from a mention in ordinary text.
 func TestBridgeReportedBotmuxPreview(t *testing.T) {
 	const marker = "BOTMUX_NOTHING_TO_SEND"
@@ -87,7 +89,8 @@ func TestBridgeReportedBotmuxPreview(t *testing.T) {
 		}
 	})
 	t.Run("Cindy", func(t *testing.T) {
-		h := &runtimeConn{}
+		reg := newRuntimeDir()
+		h := linkRuntime(t, reg, nil, 0, runtimewire.Hello{Runtime: "cindy"})
 		for _, step := range steps {
 			result, _ := cindy.MapSessionRow(cindy.DBRow{ID: "sample", ListPreview: step.reply}, false, false, nil)
 			raw, err := json.Marshal(result)
@@ -98,8 +101,8 @@ func TestBridgeReportedBotmuxPreview(t *testing.T) {
 			if err := json.Unmarshal(raw, &row); err != nil {
 				t.Fatal(err)
 			}
-			h.sessions = normalizeRuntimeSessions(h, []proto.Session{row})
-			if got := h.sessions[0].LastText; got != step.want {
+			reg.SetSessions(h, normalizeRuntimeSessions(h, []proto.Session{row}))
+			if got := h.Rows()[0].LastText; got != step.want {
 				t.Fatalf("preview for %q: got %q, want %q", step.reply, got, step.want)
 			}
 		}
@@ -171,7 +174,7 @@ func TestOrcaBridgeCodexChat(t *testing.T) {
 	}
 	call("session.watch", `{"since_seq":2,"history":"orca:ep-1.items4"}`, &struct{}{})
 	waitFor(t, "what the hub missed", func() bool { hub.mu.Lock(); defer hub.mu.Unlock(); return len(hub.items) > 0 })
-	if n.runtimes.resetWatches(); (orcaBridgeLocal{runtime: n.runtimeHost}).Watched(orcaisotest.CodexID) {
+	if n.runtimes.RenewWatches(); (orcaBridgeLocal{runtime: n.runtimeHost}).Watched(orcaisotest.CodexID) {
 		t.Fatal("the chat is open without a hub")
 	}
 	if bad := o.Fake.Invalid(); len(bad) > 0 {
@@ -205,7 +208,7 @@ func TestOrcaBridgeListsANewChatBeforeItsFirstMessage(t *testing.T) {
 	sdkTranscript(t, n, orcaisotest.ChatUUID, "Done: tests pass.")
 	o.With(func(o *orcaisotest.Chats) { o.Claude, o.Provider = true, orcaisotest.ChatUUID })
 	waitFor(t, "the row naming its transcript", func() bool {
-		freshOffline()
+		sessionlist.ClearOfflineRows()
 		rows := listed(t, n)
 		s, ok := rows[orcaisotest.ChatID]
 		_, twice := rows[orcaisotest.ChatUUID]
@@ -270,12 +273,15 @@ func TestOrcaChatPageComesFromOrca(t *testing.T) {
 		_ = json.Unmarshal(raw, &html)
 		return fmt.Sprint(html[strings.LastIndex(html, "</style>")+1:], err)
 	}
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 	writeTranscript(t, n.home, "/w/app", orcaisotest.ChatUUID, time.Now().Add(-time.Minute),
 		`{"type":"user","uuid":"u1","timestamp":"2026-11-04T10:00:00Z","cwd":"/w/app","message":{"role":"user","content":"draw it"}}`,
 		`{"type":"assistant","uuid":"a1","entrypoint":"orca","timestamp":"2026-11-04T10:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"::orca-visual{file=\"latency.html\"}\n::orca-visual{file=\"gone.html\"}"}]}}`)
 	o.With(func(o *orcaisotest.Chats) { o.Title = "Latency" }) // the bridge names the transcript again
-	waitFor(t, "the page", func() bool { freshOffline(); return strings.HasSuffix(page("a1#1"), "<h1>Latency</h1><nil>") })
+	waitFor(t, "the page", func() bool {
+		sessionlist.ClearOfflineRows()
+		return strings.HasSuffix(page("a1#1"), "<h1>Latency</h1><nil>")
+	})
 	if got := page("a1#2"); !strings.Contains(got, "not_found") {
 		t.Errorf("a page that is gone: %s", got)
 	}
@@ -293,11 +299,11 @@ func TestOrcaBridgeDoesNotClaimOtherSessions(t *testing.T) {
 	n, _, _ := orcaBridgeNode(t)
 	const other = "5d2c7a10-3b4e-4f6a-8c9d-0e1f2a3b4c5d"
 	_, _ = nodeCall(t, n, "session.items", map[string]any{"session_id": other})
-	h, _, known := n.runtimes.belongs(other)
+	h, _, known := n.runtimes.Belongs(other)
 	if h != nil || known {
 		t.Fatalf("the bridge claimed %s", other)
 	}
-	if n.runtimes.ownerOf(orcaisotest.ChatUUID) == nil {
+	if n.runtimes.OwnerOf(orcaisotest.ChatUUID) == nil {
 		t.Fatal("the bridge's own chat lost its owner")
 	}
 }

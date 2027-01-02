@@ -55,7 +55,7 @@ func (h *Hub) managerCircuit(id string) *hubhealth.Circuit {
 }
 
 func (h *Hub) healthMonitorLoop(ctx context.Context) {
-	alerts := hubhealth.StartOwnerAlerts(ctx, h.push.dir, h.cfg.DatabaseURL, h.store, h.push.sentKeys(), h.push.sendOwnerAlert, h.logf)
+	alerts := hubhealth.StartOwnerAlerts(ctx, h.cfg.dir, h.cfg.DatabaseURL, h.store, h.push.SentKeys(), h.push.SendOwnerAlert, h.logf)
 	t := time.NewTicker(hubhealth.DefaultConfig().ProbeInterval())
 	defer t.Stop()
 	for {

@@ -18,6 +18,9 @@
         var t = localStorage.getItem("persona.theme") || "system";
         var dark = t === "dark" || (t === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
         document.documentElement.classList.toggle("dark", dark);
+        // The text size too (src/ui/look.ts, same key as index.html), so the admin page follows the user's choice.
+        var size = localStorage.getItem("persona.text-size");
+        if (size === "small" || size === "large") document.documentElement.dataset.textSize = size;
       } catch (e) {}
     </script>
   </head>

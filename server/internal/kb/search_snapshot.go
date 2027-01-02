@@ -19,6 +19,13 @@ const (
 	maxSearchDirty         = 2048
 	maxSearchSnapshotBytes = 48 << 20
 	maxSourceHints         = 32768
+
+	// searchWatchMaxBytes caps the in-memory watch descriptor table (map[int32]string + cloned paths).
+	// A Go map[int32]string bucket holds 8 entries (~24 bytes/entry overhead including load factor),
+	// so 64 bytes per directory plus len(rel) conservatively bounds heap while supporting ~200k directories
+	// within 16 MiB.
+	searchWatchEntryOverhead = 64
+	searchWatchMaxBytes      = 16 << 20
 )
 
 type searchWatch struct {
@@ -36,9 +43,11 @@ func (w *searchWatch) close() {
 }
 
 // The writer publishes physical facts only. The view is usable only with
-// the very same immutable segment/log snapshot and a live change stream.
+// the very same immutable segment/log snapshot, the same resolved root
+// directory identity, and a live change stream.
 type searchDirectory struct {
 	snap            *searchSnap
+	rootInfo        os.FileInfo
 	mutation, epoch uint64
 	order           searchOrder
 	hints           map[string]sourceHint
@@ -51,7 +60,7 @@ func (s *searchSnap) stamp(name string) fileTime {
 	if d := s.log[name]; d != nil {
 		return fileTime{mod: d.mod, size: d.size, ok: true}
 	}
-	if r, ok := s.where[name]; ok {
+	if r, ok := s.where.lookup(name); ok {
 		return fileTime{mod: r.mod, size: r.size, ok: true}
 	}
 	return fileTime{}
@@ -106,10 +115,14 @@ func (o *searchOrder) sortRanked() {
 }
 
 func (u *indexUpdate) publishDirectory(ents []*dirEnt, stats []fileTime) {
-	if u.watch == nil || u.watch.file == nil || !u.man.Complete {
+	if u.watch == nil || u.watch.file == nil || !u.man.Complete || u.rootInfo == nil {
 		return
 	}
-	v := &searchDirectory{snap: u.snap, epoch: u.epoch, mutation: u.e.Store.MutationVersion(), watch: u.watch, dirty: make(map[string]bool), hints: u.hints}
+	curRoot, err := os.Stat(u.e.Store.Dir)
+	if err != nil || !curRoot.IsDir() || !os.SameFile(u.rootInfo, curRoot) {
+		return
+	}
+	v := &searchDirectory{snap: u.snap, rootInfo: u.rootInfo, epoch: u.epoch, mutation: u.e.Store.MutationVersion(), watch: u.watch, dirty: make(map[string]bool), hints: u.hints}
 	used := 0
 	for i, d := range ents {
 		used += 128 + len(d.rel)
@@ -146,7 +159,7 @@ func (s *Store) verifiedDirectory(snap *searchSnap) (*searchDirectory, map[strin
 	ix := &s.search
 	v := ix.directory.Load()
 	state := ix.state.Load()
-	if v == nil || v.snap != snap || state == nil || state.snap != snap || !state.man.Complete || !s.SearchIndexReadyCached() ||
+	if v == nil || v.snap != snap || v.rootInfo == nil || state == nil || state.snap != snap || !state.man.Complete || !s.SearchIndexReadyCached() ||
 		s.readOnly || v.epoch != ix.purgeEpoch.Load() || v.mutation != s.MutationVersion() || state.man.Format != indexFormat || state.man.Tables != indexTables ||
 		statFile(filepath.Join(s.searchDir(), indexManifest)) != state.manStat {
 		return nil, nil, 0
@@ -157,15 +170,23 @@ func (s *Store) verifiedDirectory(snap *searchSnap) (*searchDirectory, map[strin
 		v.watch.close()
 		return nil, nil, 0
 	}
+	curRoot, err := os.Stat(s.Dir)
+	if err != nil || !curRoot.IsDir() || !os.SameFile(v.rootInfo, curRoot) {
+		v.watch.close()
+		return nil, nil, 0
+	}
 	return v, maps.Clone(v.dirty), v.watch.change
 }
 
 // Enumerate set bits only. Stale segments cannot reintroduce paths shadowed
-// by newer segments or the log. Unsettled and changed files always survive.
-func (f *searchFilter) candidates(kind string, messages bool, dirty map[string]bool) searchOrder {
+// by newer segments or the log. Changed files still have to pass the walk's
+// regular-file check for project log shards.
+func (f *searchFilter) candidates(root, kind string, messages bool, dirty map[string]bool) searchOrder {
 	var o searchOrder
 	for name := range dirty {
-		o.addRanked(rankedEntry(name), kind, messages)
+		if !skipDirtyLogShard(root, name) {
+			o.addRanked(rankedEntry(name), kind, messages)
+		}
 	}
 	for name, d := range f.snap.log {
 		if !dirty[name] && !f.skip(name, fileTime{mod: d.mod, size: d.size, ok: true}) {
@@ -181,7 +202,7 @@ func (f *searchFilter) candidates(kind string, messages bool, dirty map[string]b
 					break
 				}
 				name := docs[id].name
-				r, ok := f.snap.where[name]
+				r, ok := f.snap.where.lookup(name)
 				if ok && int(r.seg) == i && int(r.id) == id && f.snap.log[name] == nil && !dirty[name] {
 					o.addRanked(rankedEntry(name), kind, messages)
 				}
@@ -288,8 +309,47 @@ func (r *searchRequest) indexedOrder(filter *searchFilter) bool {
 	}
 	recordDirectoryUse(r.ctx, v, revision)
 	r.directory, r.dirty = v, dirty
-	r.order = filter.candidates(r.kindFilter, r.messages, dirty)
+	r.order = filter.candidates(r.engine.Store.Dir, r.kindFilter, r.messages, dirty)
 	return true
+}
+
+func willAddRanked(d *dirEnt, kind string, messages bool) bool {
+	if d == nil || kind != "" && !strings.HasPrefix(d.rel, kind+"/") {
+		return false
+	}
+	switch {
+	case d.day:
+		return messages && d.kind() == KindChat
+	case d.moment:
+		return kind == "" && strings.HasSuffix(d.name, ".md")
+	case d.file:
+		return true
+	}
+	return false
+}
+
+func searchOrderHas(o *searchOrder, rel string) bool {
+	i := strings.LastIndexByte(rel, '/')
+	dir, name := rel[:i+1], rel[i+1:]
+	switch {
+	case under(rel, "/messages/") && strings.HasPrefix(rel, KindChat+"/"):
+		_, found := slices.BinarySearchFunc(o.days, rel, func(d *dirEnt, target string) int {
+			return cmp.Or(cmp.Compare(name, d.name), cmp.Compare(d.rel, target))
+		})
+		return found
+	case under(rel, "/moments/posts/") && strings.HasSuffix(name, ".md"):
+		_, found := slices.BinarySearchFunc(o.moments, rel, func(d *dirEnt, target string) int {
+			return cmp.Compare(d.rel, target)
+		})
+		return found
+	default:
+		dirDepth := strings.Count(dir, "/")
+		_, found := slices.BinarySearchFunc(o.files, rel, func(d *dirEnt, target string) int {
+			dd := d.rel[:len(d.rel)-len(d.name)]
+			return cmp.Or(cmp.Compare(strings.Count(dd, "/"), dirDepth), cmp.Compare(dd, dir), cmp.Compare(d.name, name))
+		})
+		return found
+	}
 }
 
 // Hybrid lexical statistics depend on the entire visible corpus. Reuse
@@ -300,34 +360,102 @@ func (s *tieredScan) hybridOrder(messages bool) searchOrder {
 	if !allowDirectory(s.ctx) {
 		return s.engine.rankedFilesContext(s.ctx, s.kindFilter, messages)
 	}
-	if v, dirty, revision := store.verifiedDirectory(snap); v != nil && len(dirty) == 0 {
+	if v, dirty, revision := store.verifiedDirectory(snap); v != nil {
 		recordDirectoryUse(s.ctx, v, revision)
 		s.req.directory = v
 		s.req.snap = snap
-		if s.kindFilter == "" && messages {
-			return v.order
-		}
+		s.req.dirty = dirty
 		var o searchOrder
-		for _, d := range v.order.files {
-			o.addRanked(d, s.kindFilter, messages)
+		if s.kindFilter == "" && messages {
+			o = v.order
+		} else {
+			for _, d := range v.order.files {
+				o.addRanked(d, s.kindFilter, messages)
+			}
+			if messages && (s.kindFilter == "" || s.kindFilter == KindChat) {
+				o.days = v.order.days
+			}
+			if s.kindFilter == "" {
+				o.moments = v.order.moments
+			}
 		}
-		if messages && (s.kindFilter == "" || s.kindFilter == KindChat) {
-			o.days = v.order.days
-		}
-		if s.kindFilter == "" {
-			o.moments = v.order.moments
+		if len(dirty) > 0 {
+			added := false
+			removed := make(map[string]bool)
+			for rel := range dirty {
+				if s.kindFilter != "" && !strings.HasPrefix(rel, s.kindFilter+"/") {
+					continue
+				}
+				present := searchOrderHas(&v.order, rel)
+				if skipDirtyLogShard(store.Dir, rel) {
+					if present {
+						removed[rel] = true
+					}
+					continue
+				}
+				if present {
+					continue
+				}
+				d := rankedEntry(rel)
+				if !willAddRanked(d, s.kindFilter, messages) {
+					continue
+				}
+				if !added {
+					if s.kindFilter == "" && messages {
+						o.files = slices.Clone(o.files)
+					}
+					o.days = slices.Clone(o.days)
+					o.moments = slices.Clone(o.moments)
+					added = true
+				}
+				o.addRanked(d, s.kindFilter, messages)
+			}
+			if len(removed) != 0 {
+				// Only the unfiltered order can still share its files with v.
+				if !added && s.kindFilter == "" && messages {
+					o.files = slices.Clone(o.files)
+				}
+				o.files = slices.DeleteFunc(o.files, func(d *dirEnt) bool { return removed[d.rel] })
+			}
+			if added {
+				o.sortRanked()
+			}
 		}
 		return o
 	}
 	return s.engine.rankedFilesContext(s.ctx, s.kindFilter, messages)
 }
 
+// cannotRank reports that no strict hit of an unread file can enter its
+// bucket, and whether the file is a bodyless item. Kept hits only improve
+// during a scan, so a file that is out now stays out.
+func (s *tieredScan) cannotRank(d *dirEnt, st fileTime) (excluded, bodyless bool) {
+	kind, entity := searchEntity(d.rel)
+	layer := searchLayerOf(d.rel)
+	b := s.buckets[bucketKey{kind, layer}]
+	if b == nil {
+		return false, false
+	}
+	// Until the page is full a pending handoff wants every text that is read,
+	// also those of an entity that has all the hits it may keep.
+	if len(b.hits) < s.limit && (b.counts[entity] < s.entityCap || s.req.handoff != nil) {
+		return false, false
+	}
+	score, at, bodyless := s.scoreBound(d, st)
+	if score <= 0 {
+		return false, false
+	}
+	best := tieredHit{Hit: Hit{Path: d.rel}, entity: entity, Layer: layer, Recency: at, Score: score}
+	return b.replacement(best, s.limit, s.entityCap) < 0, bodyless
+}
+
+// scoreBound is the highest score a file can reach and the date it ranks by.
 // A zero bound means "read". Dates are useful only for the same bytes
 // that supplied the postings. Scrubbing or hiding a field can replace a
 // source date with mtime, so a restricted projection cannot use that hint.
-func (s *tieredScan) scoreBound(d *dirEnt, st fileTime) (float64, bool) {
+func (s *tieredScan) scoreBound(d *dirEnt, st fileTime) (float64, time.Time, bool) {
 	if !st.ok || d.kind() == KindRecording || s.scrubText != nil || s.alias != nil || s.req.dirty[d.rel] {
-		return 0, false
+		return 0, time.Time{}, false
 	}
 	at := time.Unix(0, st.mod)
 	weight := fieldWeight(d.rel, "", s.ws)
@@ -337,16 +465,16 @@ func (s *tieredScan) scoreBound(d *dirEnt, st fileTime) (float64, bool) {
 		if sourceItem(d.rel) {
 			v := s.req.directory
 			if v == nil || s.filter == nil || v.snap != s.filter.snap || len(s.skips) != 0 || v.snap.stamp(d.rel) != st {
-				return 0, false
+				return 0, time.Time{}, false
 			}
 			hint, ok := v.hints[d.rel]
 			if !ok || hint.stamp != st || hint.at.IsZero() || hint.checksum != hint.check(d.rel) {
-				return 0, false
+				return 0, time.Time{}, false
 			}
 			at, bodyless = hint.at, hint.bodyless
 		}
 	}
-	return weight * searchDecay(s.now, at), bodyless
+	return weight * searchDecay(s.now, at), at, bodyless
 }
 
 // A write while candidates are being verified can invalidate an exclusion.

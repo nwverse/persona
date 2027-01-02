@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -23,8 +24,8 @@ func (s *Service) agedDecisionBrief(ctx context.Context, now time.Time) string {
 		if a.WhyOwner != whyIrreversible || !agedTaskDecision(a, now) {
 			continue
 		}
-		t, ok := s.todoNow(w.todo)
-		if !ok || t.Supervision.state(t) != reviewNeedsUser || !a.Open(taskFacts(t)) {
+		t, ok := s.book().Now(w.todo)
+		if !ok || t.Supervision.StateOf(t) != todobook.ReviewNeedsUser || !a.Open(taskFacts(t)) {
 			continue
 		}
 		if dismissed, err := s.dismissals.Dismissed(ctx, t.ID, currentDecisionReview(t)); dismissed || err != nil {

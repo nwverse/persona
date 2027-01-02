@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // MARK: - A new agent's own worktree (#6115)

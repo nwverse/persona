@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -38,7 +40,7 @@ func TestDeployedCommitsWithoutGitHub(t *testing.T) {
 	agentTurn(s2, f2, proto.StatusDone, deployedReply, 0)
 	waitFor(t, "held", func() bool { return todoNow(s2, todo2.ID).Delivery != nil })
 	got := todoNow(s2, todo2.ID)
-	if got.Delivery.State != deliveryPR || got.Stage != "review" || !strings.Contains(got.Delivery.Gate, "还没有这个 PR") {
+	if got.Delivery.State != stages.DeliveryPR || got.Stage != "review" || !strings.Contains(got.Delivery.Gate, "还没有这个 PR") {
 		t.Fatalf("%q %+v", got.Stage, got.Delivery)
 	}
 	if askOf(s2, todo2.ID) != nil {
@@ -52,7 +54,7 @@ func TestDeployedCommitsWithoutGitHub(t *testing.T) {
 	hub2.deploy(newHub)
 	writeDeployed(t, s2, newHub, mergeSHA+" fix: the task's PR (#9)", oldHub+" the one before")
 	s2.sweepDeploys(time.Now())
-	if got := todoNow(s2, todo2.ID); got.Delivery.State != deliveryLive || got.Stage != "verify" {
+	if got := todoNow(s2, todo2.ID); got.Delivery.State != stages.DeliveryLive || got.Stage != "verify" {
 		t.Fatalf("after the deploy: %q %+v", got.Stage, got.Delivery)
 	}
 }
@@ -67,7 +69,7 @@ func TestStaleDeployedCommitsIgnored(t *testing.T) {
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, deployedReply, 0)
 	waitFor(t, "held", func() bool { return todoNow(s, todo.ID).Delivery != nil })
-	if got := todoNow(s, todo.ID); got.Delivery.State != deliveryPR || !strings.Contains(got.Delivery.Gate, "等确认部署") {
+	if got := todoNow(s, todo.ID); got.Delivery.State != stages.DeliveryPR || !strings.Contains(got.Delivery.Gate, "等确认部署") {
 		t.Fatalf("%+v", got.Delivery)
 	}
 }
@@ -79,12 +81,12 @@ func TestSweepPRsWithDeployedCommits(t *testing.T) {
 	forge.err = errors.New("unreachable")
 	writeDeployed(t, s, oldHub, mergeSHA+" fix: progress for every task (#9)")
 	ctx := t.Context()
-	putTodo(s, Todo{ID: "todo_in", Title: "主对话任务栏显示全部进度", Origin: "conv1", CreatedAt: time.Now().Add(-time.Hour)})
+	putTodo(s, todobook.Todo{ID: "todo_in", Title: "主对话任务栏显示全部进度", Origin: "conv1", CreatedAt: time.Now().Add(-time.Hour)})
 	s.setTaskStage(ctx, "todo_in", "review", "https://github.com/o/r/pull/9")
-	putTodo(s, Todo{ID: "todo_open", Title: "开着的", Origin: "conv1", CreatedAt: time.Now().Add(-time.Hour)})
+	putTodo(s, todobook.Todo{ID: "todo_open", Title: "开着的", Origin: "conv1", CreatedAt: time.Now().Add(-time.Hour)})
 	s.setTaskStage(ctx, "todo_open", "review", "https://github.com/o/r/pull/31")
 	s.sweepDeploys(time.Now())
-	if got := todoNow(s, "todo_in"); got.Delivery == nil || got.Delivery.State != deliveryLive || got.Stage != "deploy" {
+	if got := todoNow(s, "todo_in"); got.Delivery == nil || got.Delivery.State != stages.DeliveryLive || got.Stage != "deploy" {
 		t.Fatalf("named: %q %+v", got.Stage, got.Delivery)
 	}
 	if got := todoNow(s, "todo_open"); got.Delivery != nil || got.Stage != "review" {
@@ -107,7 +109,7 @@ func TestDeployedBeforeTheUpstreamMerge(t *testing.T) {
 		a := askOf(s, todo.ID)
 		return a != nil && !a.AcceptedAt.IsZero() && todoNow(s, todo.ID).Stage == "verify"
 	})
-	if got := todoNow(s, todo.ID); got.Delivery != nil && got.Delivery.State != deliveryLive || forge.calls != 0 {
+	if got := todoNow(s, todo.ID); got.Delivery != nil && got.Delivery.State != stages.DeliveryLive || forge.calls != 0 {
 		t.Fatalf("%+v, %d GitHub calls", got.Delivery, forge.calls)
 	}
 
@@ -118,7 +120,7 @@ func TestDeployedBeforeTheUpstreamMerge(t *testing.T) {
 	agentTurn(s2, f2, proto.StatusWorking, "", 0)
 	agentTurn(s2, f2, proto.StatusDone, deployedReply, 0)
 	waitFor(t, "held", func() bool { return todoNow(s2, todo2.ID).Delivery != nil })
-	if got := todoNow(s2, todo2.ID); got.Delivery.State != deliveryPR || got.Stage != "review" || askOf(s2, todo2.ID) != nil {
+	if got := todoNow(s2, todo2.ID); got.Delivery.State != stages.DeliveryPR || got.Stage != "review" || askOf(s2, todo2.ID) != nil {
 		t.Fatalf("%q %+v", got.Stage, got.Delivery)
 	}
 }
@@ -148,7 +150,7 @@ func TestCloseoutReportsLocalDeploymentAndUpstreamMergeIndependently(t *testing.
 				writeDeployed(t, s, oldHub, mergeSHA+" change (#9)")
 			}
 			pr := "https://github.com/o/r/pull/9"
-			if r := s.checkDeployed(t.Context(), pr); r.State != deployIn || forge.calls != 0 {
+			if r := s.checkDeployed(t.Context(), pr); r.State != stages.DeployIn || forge.calls != 0 {
 				t.Fatalf("deployment gate did not use its receipt: %+v, %d upstream calls", r, forge.calls)
 			}
 			var c proto.Closeout

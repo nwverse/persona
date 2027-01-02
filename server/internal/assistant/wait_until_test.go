@@ -15,6 +15,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol/waitcheck"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -49,28 +52,28 @@ func TestWaitUntilExternalDeploymentWakesExactWorker(t *testing.T) {
 	if r := s.agentTool(t.Context(), "box", "s1", "wait_until", args); !r.IsError || !strings.Contains(resultText(r), "local_hub, nwverse/persona") {
 		t.Fatalf("external deployment did not get the default local-only refusal: %+v", r)
 	}
-	setSettings(t, s, func(v *Settings) { v.ExternalDeployVerifiers = ptr(true) })
+	setSettings(t, s, func(v *Settings) { v.DeployVerify.Turn(true) })
 	if r := s.agentTool(t.Context(), "box", "s1", "wait_until", args); r.IsError {
 		t.Fatalf("external wait: %s", resultText(r))
 	}
 	now := time.Now()
 	s.sweepDeploys(now)
 	s.sweepAgentWaits(t.Context(), now)
-	if p := todoNow(s, task.ID).Supervision.parking(); p == nil || p.AgentWait.Outcome != "" {
+	if p := todoNow(s, task.ID).Supervision.Parking(); p == nil || p.AgentWait.Outcome != "" {
 		t.Fatalf("out ended the wait: %+v", p)
 	}
-	mustUpdateSup(t, s, task.ID, func(v *Supervision) bool { v.parking().Until = time.Time{}; return true })
+	mustUpdateSup(t, s, task.ID, func(v *todobook.Supervision) bool { v.Parking().Until = time.Time{}; return true })
 	ext.state = wire.DeployStateIn
 	s.sweepDeploys(now.Add(2 * time.Minute))
 	s.sweepAgentWaits(t.Context(), time.Now())
 	got := todoNow(s, task.ID)
 	r := latestAgentWaitReview(got)
-	if r == nil || r.AgentWait.Outcome != agentWaitOutcomeHit || r.AgentWait.WakeSentAt.IsZero() || len(sentWakes(hub, "wait_until")) != 1 {
+	if r == nil || r.AgentWait.Outcome != todobook.AgentWaitHit || r.AgentWait.WakeSentAt.IsZero() || len(sentWakes(hub, "wait_until")) != 1 {
 		t.Fatalf("deployment was not delivered to the exact waiting worker: %+v", r)
 	}
 }
 
-func newWaitUntilFixture(t *testing.T, devs Devices) (*Service, *fakeHub, Todo) {
+func newWaitUntilFixture(t *testing.T, devs Devices) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f, task := newSupervisedServiceWithOpts(t, nil, Options{Devices: devs})
 	holdDigest(s)
@@ -82,18 +85,42 @@ func newWaitUntilFixture(t *testing.T, devs Devices) (*Service, *fakeHub, Todo) 
 	return s, f, task
 }
 
-func mustUpdateSup(t *testing.T, s *Service, id string, fn func(*Supervision) bool) {
+func mustUpdateSup(t *testing.T, s *Service, id string, fn func(*todobook.Supervision) bool) {
 	t.Helper()
-	if _, _, err := s.updateSupervision(context.Background(), id, fn); err != nil {
+	cur := mustResident(t, s, id)
+
+	ledger := todobook.Supervision{}
+	if cur.Supervision != nil {
+		ledger = *cur.Supervision
+	}
+	if !fn(&ledger) {
+		return
+	}
+	if _, _, err := seedSupervisionValue(context.Background(), s, id, ledger); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func expireWaitUntil(t *testing.T, s *Service, id string) {
 	t.Helper()
-	p := todoNow(s, id).Supervision.parking()
-	if _, _, err := s.updateAgentWait(context.Background(), id, p.At, func(r *TaskReview) bool { r.Until = time.Now().Add(-time.Minute); return true }); err != nil {
-		t.Fatal(err)
+	p := todoNow(s, id).Supervision.Parking()
+	cur := mustResident(t, s, id)
+
+	ledger := todobook.Supervision{}
+	if cur.Supervision != nil {
+		ledger = *cur.Supervision
+	}
+	supChanged := true
+	r := todobook.AgentWaitReviewAt(&ledger, p.At)
+	if r == nil {
+		supChanged = false
+	} else {
+		r.Until = time.Now().Add(-time.Minute)
+	}
+	if supChanged {
+		if _, _, err := seedSupervisionValue(context.Background(), s, id, ledger); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -135,7 +162,7 @@ func TestWaitUntilDisabledAndCallerBound(t *testing.T) {
 		t.Fatalf("own wait: %+v", res)
 	}
 	got := todoNow(s, task.ID)
-	p := got.Supervision.parking()
+	p := got.Supervision.Parking()
 	if p == nil || p.AgentWait == nil || p.AgentWait.Session != "s1" || got.WaitingKind != db.WaitingKindExternal {
 		t.Fatalf("wait was not persisted: %+v", got)
 	}
@@ -178,7 +205,7 @@ func TestWaitUntilRejectsAmbiguousCondition(t *testing.T) {
 func TestWaitUntilDefaultsTimeoutAndExplainsRegistrationErrors(t *testing.T) {
 	s, _, task := newSupervisedService(t)
 	waitcheck.Defaults(t, waitSubmit(t, s), resultText, func() time.Time {
-		if park := todoNow(s, task.ID).Supervision.parking(); park != nil {
+		if park := todoNow(s, task.ID).Supervision.Parking(); park != nil {
 			return park.Until
 		}
 		return time.Time{}
@@ -202,7 +229,7 @@ func TestDispatchBackgroundRealProbePollToAgentSend(t *testing.T) {
 	waitcheck.Probe(t, database, task.ID, reg, history, withToolCaller(t.Context(), "server", "conv1"),
 		waitSubmit(t, s), s.agentWaitWg.Wait, waitFor, func() bool {
 			r := todoNow(s, task.ID).Supervision
-			return r == nil || r.parking() == nil
+			return r == nil || r.Parking() == nil
 		}, func() []map[string]any {
 			return sentWakes(f, "ended (hit)")
 		}, func() int {
@@ -213,18 +240,18 @@ func TestDispatchBackgroundRealProbePollToAgentSend(t *testing.T) {
 }
 
 func TestWaitUntilDialogRetryKeepsOriginalWake(t *testing.T) {
-	for _, outcome := range []string{agentWaitOutcomeHit, agentWaitOutcomeTimeout} {
+	for _, outcome := range []string{todobook.AgentWaitHit, todobook.AgentWaitTimeout} {
 		t.Run(outcome, func(t *testing.T) {
 			s, f, task := newWaitUntilFixture(t, nil)
 			f.setSessions("box", reviewWorker(proto.StatusDone))
-			if outcome == agentWaitOutcomeHit {
-				mustUpdateSup(t, s, task.ID, func(v *Supervision) bool {
+			if outcome == todobook.AgentWaitHit {
+				mustUpdateSup(t, s, task.ID, func(v *todobook.Supervision) bool {
 					p := &v.Reviews[len(v.Reviews)-1]
-					p.ExternalPR = &externalPRObservation{URL: p.Evidence.URL, State: "merged", CheckedAt: time.Now()}
-					v.State = reviewPending
+					p.ExternalPR = &todobook.ExternalPRObservation{URL: p.Evidence.URL, State: "merged", CheckedAt: time.Now()}
+					v.State = todobook.ReviewPending
 					return true
 				})
-				if !s.interceptAgentWaitReview(superviseSignal{Todo: task.ID, Kind: sigReview}) {
+				if !s.interceptAgentWaitReview(supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigReview}) {
 					t.Fatal("provider wake not intercepted")
 				}
 			} else {
@@ -243,7 +270,7 @@ func TestWaitUntilDialogRetryKeepsOriginalWake(t *testing.T) {
 				t.Fatalf("pending wake: %+v", wait)
 			}
 			s.supervise.mu.Lock()
-			var notice superviseSignal
+			var notice supervisequeue.Signal
 			count := 0
 			for _, g := range s.supervise.pending {
 				if strings.HasPrefix(g.Key, "wait-until-dialog@") {
@@ -274,10 +301,10 @@ func TestWaitUntilDialogRetryKeepsOriginalWake(t *testing.T) {
 			if latestAgentWaitReview(got).AgentWait.WakeSentAt.IsZero() {
 				t.Fatal("receipt did not settle wake")
 			}
-			if outcome == agentWaitOutcomeHit && (got.WaitingKind != "" || got.Supervision.State == reviewPending) {
+			if outcome == todobook.AgentWaitHit && (got.WaitingKind != "" || got.Supervision.State == todobook.ReviewPending) {
 				t.Fatal("hit left waiting state")
 			}
-			if outcome == agentWaitOutcomeTimeout {
+			if outcome == todobook.AgentWaitTimeout {
 				if _, ok := parkedDueSignal(got, time.Now()); !ok {
 					t.Fatal("timeout lost parked_due")
 				}
@@ -330,7 +357,7 @@ func TestWaitUntilDiscoveryIsOptInAndSessionBound(t *testing.T) {
 	if !strings.Contains(check("box", "s1", false, true), `"const":"local_hub"`) {
 		t.Fatal("default discovery lost the local-only deployment schema")
 	}
-	setSettings(t, s, func(v *Settings) { v.ExternalDeployVerifiers = ptr(true) })
+	setSettings(t, s, func(v *Settings) { v.DeployVerify.Turn(true) })
 	if !strings.Contains(check("box", "s1", false, true), `"pattern":"^[a-z][a-z0-9_-]{0,63}$"`) {
 		t.Fatal("external deployment setting did not expose external wait targets")
 	}
@@ -360,7 +387,7 @@ func TestAgentWaitCancelledByOtherWork(t *testing.T) {
 	if r := latestAgentWaitReview(got); r != nil {
 		t.Fatalf("cancelled wait still scannable: %+v", r.AgentWait)
 	}
-	if p := got.Supervision.parking(); p == nil || p.AgentWait.Outcome != agentWaitOutcomeCancelled || !p.WatchStopped {
+	if p := got.Supervision.Parking(); p == nil || p.AgentWait.Outcome != todobook.AgentWaitCancelled || !p.WatchStopped {
 		t.Fatalf("cancelled park = %+v", p)
 	}
 }
@@ -368,13 +395,13 @@ func TestAgentWaitCancelledByOtherWork(t *testing.T) {
 func TestAgentWaitExpiredBelowNewerReviewStillWakes(t *testing.T) {
 	s, f, task := newWaitUntilFixture(t, nil)
 	expireWaitUntil(t, s, task.ID)
-	mustUpdateSup(t, s, task.ID, func(v *Supervision) bool {
-		v.State = reviewRework
-		v.Reviews = append(v.Reviews, TaskReview{At: time.Now(), Verdict: reviewRework})
+	mustUpdateSup(t, s, task.ID, func(v *todobook.Supervision) bool {
+		v.State = todobook.ReviewRework
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: time.Now(), Verdict: todobook.ReviewRework})
 		return true
 	})
 	now := time.Now()
-	if pendingAgentWaitReview(todoNow(s, task.ID), now) == nil {
+	if todobook.PendingAgentWaitReview(todoNow(s, task.ID), now) == nil {
 		t.Fatal("expired wait below a newer review was not scan-selected")
 	}
 	s.sweepAgentWaits(context.Background(), now)
@@ -387,9 +414,9 @@ func TestAgentWaitExpiredBelowNewerReviewStillWakes(t *testing.T) {
 func TestAgentWaitCancelledByOtherWorkStillWakesOriginalSession(t *testing.T) {
 	s, f, task := newWaitUntilFixture(t, nil)
 	s.cancelAgentWaitOnWork(context.Background(), todoNow(s, task.ID))
-	mustUpdateSup(t, s, task.ID, func(v *Supervision) bool {
-		v.State = reviewRework
-		v.Reviews = append(v.Reviews, TaskReview{At: time.Now(), Verdict: reviewRework})
+	mustUpdateSup(t, s, task.ID, func(v *todobook.Supervision) bool {
+		v.State = todobook.ReviewRework
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: time.Now(), Verdict: todobook.ReviewRework})
 		return true
 	})
 	s.sweepAgentWaits(context.Background(), time.Now())
@@ -399,7 +426,7 @@ func TestAgentWaitCancelledByOtherWorkStillWakesOriginalSession(t *testing.T) {
 		t.Fatalf("cancellation notices = %d: %v", len(sent), sent)
 	}
 	reviews := todoNow(s, task.ID).Supervision.Reviews
-	if r := reviews[len(reviews)-2]; r.AgentWait.Outcome != agentWaitOutcomeCancelled || r.AgentWait.WakeSentAt.IsZero() {
+	if r := reviews[len(reviews)-2]; r.AgentWait.Outcome != todobook.AgentWaitCancelled || r.AgentWait.WakeSentAt.IsZero() {
 		t.Fatalf("cancelled wake not committed on older review: %+v", r.AgentWait)
 	}
 }
@@ -407,7 +434,7 @@ func TestAgentWaitCancelledByOtherWorkStillWakesOriginalSession(t *testing.T) {
 func TestAgentWaitSkipsGenericPRRouter(t *testing.T) {
 	s, _, task := newWaitUntilFixture(t, nil)
 	cur := todoNow(s, task.ID)
-	routes, err := s.routePREvents(context.Background(), cur, todoStage{}, cur.Supervision.parking(), TodoPRStatus{URL: "https://github.com/acme/widgets/pull/42", State: "closed", Conflicts: true})
+	routes, err := s.routePREvents(context.Background(), cur, stages.TodoStage{}, cur.Supervision.Parking(), stages.TodoPRStatus{URL: "https://github.com/acme/widgets/pull/42", State: "closed", Conflicts: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,11 +452,11 @@ func TestSweepAgentWaitsReleasesWakeMutexOnStoreError(t *testing.T) {
 			s, f, task := newWaitUntilFixture(t, nil)
 			ctx := context.Background()
 			if tc.hit {
-				mustUpdateSup(t, s, task.ID, func(v *Supervision) bool {
+				mustUpdateSup(t, s, task.ID, func(v *todobook.Supervision) bool {
 					p := &v.Reviews[len(v.Reviews)-1]
-					p.ExternalPR = &externalPRObservation{URL: p.Evidence.URL, State: "merged", CheckedAt: time.Now()}
-					p.AgentWait.Outcome = agentWaitOutcomeHit
-					v.State = reviewPending
+					p.ExternalPR = &todobook.ExternalPRObservation{URL: p.Evidence.URL, State: "merged", CheckedAt: time.Now()}
+					p.AgentWait.Outcome = todobook.AgentWaitHit
+					v.State = todobook.ReviewPending
 					return true
 				})
 			} else {
@@ -447,7 +474,7 @@ func TestSweepAgentWaitsReleasesWakeMutexOnStoreError(t *testing.T) {
 	}
 }
 
-func runWaitWakeRefusal(t *testing.T, sendErr error) (*TaskReview, int) {
+func runWaitWakeRefusal(t *testing.T, sendErr error) (*todobook.TaskReview, int) {
 	t.Helper()
 	s, f, task := newWaitUntilFixture(t, nil)
 	expireWaitUntil(t, s, task.ID)
@@ -457,7 +484,7 @@ func runWaitWakeRefusal(t *testing.T, sendErr error) (*TaskReview, int) {
 		s.sweepAgentWaits(context.Background(), at)
 		s.agentWaitWg.Wait()
 	}
-	return todoNow(s, task.ID).Supervision.parking(), sends
+	return todoNow(s, task.ID).Supervision.Parking(), sends
 }
 
 // A wake refused for a permanent cause is reported once and not replayed (#32334, #42881).
@@ -495,18 +522,18 @@ func TestAgentWaitTransientWakeRefusalKeepsRetrying(t *testing.T) {
 func TestWaitUntilAfterTimeoutRegistersANewRound(t *testing.T) {
 	s, _, task := newWaitUntilFixture(t, nil)
 	ctx := context.Background()
-	first := todoNow(s, task.ID).Supervision.parking()
+	first := todoNow(s, task.ID).Supervision.Parking()
 	expireWaitUntil(t, s, task.ID)
 	s.sweepAgentWaits(ctx, time.Now())
 	s.sweepAgentWaits(ctx, time.Now())
-	if got := todoNow(s, task.ID).Supervision.parking(); got.AgentWait.WakeSentAt.IsZero() {
+	if got := todoNow(s, task.ID).Supervision.Parking(); got.AgentWait.WakeSentAt.IsZero() {
 		t.Fatalf("timeout wake was not committed: %+v", got.AgentWait)
 	}
 	s.deploy.forge = &externalPRForge{terminal: "closed"} // re-registering the wait on the now closed PR is not refused (#30524)
 	if res := s.agentTool(ctx, "box", "s1", "wait_until", waitUntilTestArgs("2h")); res.IsError {
 		t.Fatalf("new wait after timeout: %s", resultText(res))
 	}
-	second := todoNow(s, task.ID).Supervision.parking()
+	second := todoNow(s, task.ID).Supervision.Parking()
 	if second.At.Equal(first.At) || second.AgentWait.ID == first.AgentWait.ID || second.AgentWait.Outcome != "" {
 		t.Fatalf("new wait did not start a fresh round: first=%+v second=%+v", first.AgentWait, second.AgentWait)
 	}
@@ -517,7 +544,7 @@ func TestWaitUntilSupersedingDecidedWaitFencesOldWake(t *testing.T) {
 	ctx := context.Background()
 	expireWaitUntil(t, s, task.ID)
 	s.sweepAgentWaits(ctx, time.Now()) // outcome=timeout, wake not committed yet
-	if got := todoNow(s, task.ID).Supervision.parking(); got.AgentWait.Outcome != agentWaitOutcomeTimeout || !got.AgentWait.WakeSentAt.IsZero() {
+	if got := todoNow(s, task.ID).Supervision.Parking(); got.AgentWait.Outcome != todobook.AgentWaitTimeout || !got.AgentWait.WakeSentAt.IsZero() {
 		t.Fatalf("test setup did not stop between outcome and wake: %+v", got.AgentWait)
 	}
 	if res := s.agentTool(ctx, "box", "s1", "wait_until", waitUntilTestArgs("2h")); res.IsError {
@@ -529,7 +556,7 @@ func TestWaitUntilSupersedingDecidedWaitFencesOldWake(t *testing.T) {
 		t.Fatalf("superseded timeout still woke the worker: %d", len(wakes))
 	}
 	cur := todoNow(s, task.ID)
-	if p := cur.Supervision.parking(); p.AgentWait.Outcome != "" || !p.AgentWait.WakeSentAt.IsZero() {
+	if p := cur.Supervision.Parking(); p.AgentWait.Outcome != "" || !p.AgentWait.WakeSentAt.IsZero() {
 		t.Fatalf("new round was fenced instead of old round: %+v", p.AgentWait)
 	}
 }
@@ -539,9 +566,9 @@ func TestWaitUntilWorkerAdoptsSupervisorPark(t *testing.T) {
 	enableWaitUntilForTest(t, s)
 	ctx := context.Background()
 	supervisorAt := time.Now().UTC().Add(-time.Minute)
-	mustUpdateSup(t, s, task.ID, func(v *Supervision) bool {
-		v.State = reviewParked
-		v.Reviews = []TaskReview{{At: supervisorAt, Verdict: reviewParked, Until: time.Now().Add(-time.Minute), Reason: "deployment"}}
+	mustUpdateSup(t, s, task.ID, func(v *todobook.Supervision) bool {
+		v.State = todobook.ReviewParked
+		v.Reviews = []todobook.TaskReview{{At: supervisorAt, Verdict: todobook.ReviewParked, Until: time.Now().Add(-time.Minute), Reason: "deployment"}}
 		return true
 	})
 	if res := s.agentTool(ctx, "box", "s2", "wait_until", waitUntilTestArgs("1h")); !res.IsError {
@@ -551,7 +578,7 @@ func TestWaitUntilWorkerAdoptsSupervisorPark(t *testing.T) {
 		t.Fatalf("bound worker could not adopt supervisor park: %s", resultText(res))
 	}
 	cur := todoNow(s, task.ID)
-	var old *TaskReview
+	var old *todobook.TaskReview
 	for i := range cur.Supervision.Reviews {
 		if cur.Supervision.Reviews[i].At.Equal(supervisorAt) {
 			old = &cur.Supervision.Reviews[i]
@@ -560,17 +587,17 @@ func TestWaitUntilWorkerAdoptsSupervisorPark(t *testing.T) {
 	if old == nil || old.ParkEndedAt.IsZero() {
 		t.Fatalf("supervisor park was not closed: %+v", old)
 	}
-	if p := cur.Supervision.parking(); p == nil || p.AgentWait == nil || p.AgentWait.Session != "s1" || !p.AgentWait.NotifySupervisor {
+	if p := cur.Supervision.Parking(); p == nil || p.AgentWait == nil || p.AgentWait.Session != "s1" || !p.AgentWait.NotifySupervisor {
 		t.Fatalf("adopted wait = %+v", p)
 	}
 }
 
 func TestLinkedAgentWaitNotifiesSupervisorOnce(t *testing.T) {
 	s, f, task := newWaitUntilFixture(t, nil)
-	mustUpdateSup(t, s, task.ID, func(v *Supervision) bool {
-		p := v.parking()
+	mustUpdateSup(t, s, task.ID, func(v *todobook.Supervision) bool {
+		p := v.Parking()
 		p.AgentWait.NotifySupervisor = true
-		p.ExternalPR = &externalPRObservation{URL: p.Evidence.URL, State: "merged", CheckedAt: time.Now()}
+		p.ExternalPR = &todobook.ExternalPRObservation{URL: p.Evidence.URL, State: "merged", CheckedAt: time.Now()}
 		return true
 	})
 	ctx := context.Background()
@@ -582,7 +609,7 @@ func TestLinkedAgentWaitNotifiesSupervisorOnce(t *testing.T) {
 		defer svc.supervise.mu.Unlock()
 		n := 0
 		for _, g := range svc.supervise.pending {
-			if g.Kind == sigReport && strings.HasPrefix(g.Key, "agent-wait-linked@") {
+			if g.Kind == supervisequeue.SigReport && strings.HasPrefix(g.Key, "agent-wait-linked@") {
 				n++
 			}
 		}
@@ -594,9 +621,9 @@ func TestLinkedAgentWaitNotifiesSupervisorOnce(t *testing.T) {
 
 	// An ordinary worker-owned wait keeps the existing silent-on-hit behavior.
 	s2, _, task2 := newWaitUntilFixture(t, nil)
-	mustUpdateSup(t, s2, task2.ID, func(v *Supervision) bool {
-		p := v.parking()
-		p.ExternalPR = &externalPRObservation{URL: p.Evidence.URL, State: "merged", CheckedAt: time.Now()}
+	mustUpdateSup(t, s2, task2.ID, func(v *todobook.Supervision) bool {
+		p := v.Parking()
+		p.ExternalPR = &todobook.ExternalPRObservation{URL: p.Evidence.URL, State: "merged", CheckedAt: time.Now()}
 		return true
 	})
 	s2.sweepAgentWaits(ctx, time.Now())
@@ -628,14 +655,14 @@ func TestWaitUntilCanonicalMachineAndConcurrentSupervisorGuard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, next := range map[string]Supervision{
-		"supervisor_park":   {State: reviewParked, Reviews: []TaskReview{{At: time.Now(), Verdict: reviewParked, Until: time.Now().Add(time.Hour)}}},
-		"review_pending":    {State: reviewPending},
-		"review_needs_user": {State: reviewNeedsUser},
+	for name, next := range map[string]todobook.Supervision{
+		"supervisor_park":   {State: todobook.ReviewParked, Reviews: []todobook.TaskReview{{At: time.Now(), Verdict: todobook.ReviewParked, Until: time.Now().Add(time.Hour)}}},
+		"review_pending":    {State: todobook.ReviewPending},
+		"review_needs_user": {State: todobook.ReviewNeedsUser},
 	} {
 		t.Run(name, func(t *testing.T) {
-			mustUpdateSup(t, s, task.ID, func(v *Supervision) bool { v.State, v.Reviews = next.State, next.Reviews; return true })
-			if err := s.admitAgentWait(ctx, todoNow(s, task.ID), p, &agentWaitState{ID: "w-" + name, Machine: "box", Session: "s1"}, time.Now().UTC(), time.Time{}); err == nil {
+			mustUpdateSup(t, s, task.ID, func(v *todobook.Supervision) bool { v.State, v.Reviews = next.State, next.Reviews; return true })
+			if err := s.admitAgentWait(ctx, todoNow(s, task.ID), p, &todobook.AgentWaitState{ID: "w-" + name, Machine: "box", Session: "s1"}, time.Now().UTC(), time.Time{}); err == nil {
 				t.Fatalf("admitAgentWait clobbered %s", name)
 			}
 		})

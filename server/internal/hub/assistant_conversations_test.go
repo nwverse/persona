@@ -26,7 +26,7 @@ func conversationsHub(t *testing.T) (*Hub, *assistantNode) {
 	h.store = &settingsStore{vals: map[string][]byte{}}
 	n := newAssistantNode(t, h)
 	n.m.info.Home = "/home/me"
-	if err := h.store.PutSetting(context.Background(), "assistant", assistant.Settings{MachineID: "server", Main: "main-0001", Timezone: "Asia/Shanghai"}); err != nil {
+	if err := h.store.PutSetting(context.Background(), "assistant", assistant.Settings{MachineID: "server", Main: "main-0001", Zone: zoneNamed("Asia/Shanghai")}); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
@@ -388,10 +388,9 @@ func TestCrossMachineAssistantConversationsDeduped(t *testing.T) {
 	h, n := conversationsHub(t)
 	remote := newMachine(h, MachineConfig{ID: "remote-old", Name: "OldBox", Kind: "link"})
 	remote.info.Home = "/home/me"
-	h.fleet.mu.Lock()
-	h.machines = append(h.machines, remote)
-	h.byID["remote-old"] = remote
-	h.fleet.mu.Unlock()
+
+	h.reg().AddRosterMachine("remote-old", remote)
+
 	// The former host is an older node: its assistant lives under the former state directory.
 	legacyDir := "/home/me/" + compat.StateDir + "/assistant"
 	now := time.Now().UTC()

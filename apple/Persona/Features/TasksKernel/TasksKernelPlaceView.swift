@@ -36,6 +36,7 @@ struct TasksKernelPlacePage: View {
     @State private var coreViewMode: CoreTasksViewMode = .list
     @State private var visitToken = 0
     @State private var visited = false
+    @State private var teardownTask: Task<Void, Never>? = nil
     /// Which split side navigation or a deep link asked for (`TodosSplit`).
     @State private var requested = TodosSurfaceRequest.shared
 
@@ -91,23 +92,48 @@ struct TasksKernelPlacePage: View {
             applyDebugLaunchTarget()
             #endif
         }
-        .onChange(of: effectiveSurface) { _, side in Task { await session.shows(side) } }
+        .onChange(of: effectiveSurface) { _, side in
+            session.clearNestedStackPushes()
+            Task { await session.shows(side) }
+        }
         .onChange(of: requested.surface) { _, side in Task { await session.shows(side) } } // also while neither can be drawn
         .onTabVisibility(
             appear: {
+                teardownTask?.cancel()
+                teardownTask = nil
                 session.kept?.warm()
                 if visited, !session.discoveryLoaded { visitToken &+= 1 } // the first visit's task starts by itself
                 visited = true
             },
             disappear: {
-                // Keep stores alive while a detail view is pushed on top of a compact single-stack;
-                // on regular split (where master and detail live side-by-side) or when no detail is pushed,
-                // truly leaving the page resets and releases retained data (P9, P11, P0-9 #4). The next visit
-                // opens with the bounded copy `PersonalTodosKept` holds.
-                let pushedOnCompactStack = horizontalSizeClass != .regular
-                    && (pushedCoreTask != nil || pushedPersonalTodo != nil)
-                guard !pushedOnCompactStack else { return }
-                Task { await session.teardown() }
+                // Keep stores alive whenever disappearing is caused by pushing a detail view onto the enclosing
+                // NavigationStack (compact single-stack, regular-width DuoMasterDetail single-stack fallback when
+                // column width < minSplitWidth such as unfolded Duo landscape beside an expanded sidebar, full-width
+                // Board mode, or nested detail pushes). Truly leaving the page resets and releases retained data
+                // (P9, P11, P0-9 #4); the next visit opens with the bounded copy `PersonalTodosKept` holds.
+                let workspaceAvailable = TasksKernelRouting.showsWorkspaceBoard(
+                    workspaceAccess: session.workspaceAccess,
+                    hasWorkspaceStore: session.workspaceStore != nil
+                )
+                let effectiveCoreMode = TasksKernelRouting.effectiveCoreViewMode(
+                    coreViewMode,
+                    workspaceAvailable: workspaceAvailable
+                )
+                let keepsSession = TasksKernelRouting.keepsSessionOnDisappear(
+                    horizontalSizeClass: horizontalSizeClass,
+                    isSideBySideSplit: session.isSideBySideSplit,
+                    effectiveSurface: effectiveSurface,
+                    effectiveCoreMode: effectiveCoreMode,
+                    hasPushedCoreTask: pushedCoreTask != nil,
+                    hasPushedPersonalTodo: pushedPersonalTodo != nil,
+                    hasNestedStackPush: session.hasNestedStackPush
+                )
+                guard !keepsSession else { return }
+                teardownTask?.cancel()
+                teardownTask = Task {
+                    guard !Task.isCancelled else { return }
+                    await session.teardown()
+                }
             }
         )
     }
@@ -143,6 +169,10 @@ struct TasksKernelPlacePage: View {
                             } else {
                                 pushedPersonalTodo = nil
                             }
+                        },
+                        onSplitChange: { split in
+                            session.isSideBySideSplit = split
+                            if !split { session.clearNestedStackPushes() }
                         }
                     ) {
                         PersonalTodosView(
@@ -227,6 +257,10 @@ struct TasksKernelPlacePage: View {
                             } else {
                                 pushedCoreTask = nil
                             }
+                        },
+                        onSplitChange: { split in
+                            session.isSideBySideSplit = split
+                            if !split { session.clearNestedStackPushes() }
                         }
                     ) {
                         CoreTasksListView(

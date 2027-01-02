@@ -67,7 +67,7 @@ const failedLater = failedRound.map((it): Item => ({
 /** One transcript read as the hub answers it (durablehistory FinalizePage): only a page asked for with `timeline_meta`
  *  has verdicts, only one asked for with folding has marks, a catch-up (`after_seq`) has neither, and neither covers the
  *  last round of an older page (`before_seq`), which may go on after it. */
-function readItems(transcript: readonly Item[], query: URLSearchParams) {
+function readItems(transcript: readonly Item[], query: URLSearchParams, extraRoundMeta: readonly unknown[] = []) {
   const common = { history: "h1", to_seq: transcript.at(-1)!.seq };
   if (query.has("after_seq")) return { ...common, items: transcript.filter((it) => it.seq > Number(query.get("after_seq"))) };
   const before = Number(query.get("before_seq") ?? Infinity);
@@ -81,13 +81,23 @@ function readItems(transcript: readonly Item[], query: URLSearchParams) {
     return { open, last: it };
   }).filter(({ open }) => before === Infinity || open.seq !== tail);
   const marked = query.has("fold_background") || query.has("fold_classes") ? failures.map(({ last }) => last.id) : [];
+  const pageSeqs = new Set(page.map((it) => it.seq));
+  const roundMeta = extraRoundMeta.filter((entry) => {
+    const anchor = (entry as { anchor?: { seq?: number } }).anchor;
+    return anchor?.seq !== undefined && pageSeqs.has(anchor.seq);
+  });
+  const hasMore = page[0]?.seq !== transcript[0].seq;
+  if (!hasMore) historyExhausted = true;
   return {
-    ...common, has_more: page[0]?.seq !== transcript[0].seq,
+    ...common, has_more: hasMore,
     items: page.map((it) => marked.includes(it.id) ? { ...it, supervision_user: true } : it),
-    ...(query.get("timeline_meta") === "1" ? { timeline_entries: failures.map(({ open, last }) => ({
-      id: `transcript:round:${open.id}`, class_id: "patrol_followup", eligibility: "locked_outside", lock_reason: "failure_or_alert",
-      anchor: { source_kind: "transcript", seq: open.seq, through_seq: last.seq, at: open.ts, source_rank: 10 },
-    })) } : {}),
+    ...(query.get("timeline_meta") === "1" ? { timeline_entries: [
+      ...failures.map(({ open, last }) => ({
+        id: `transcript:round:${open.id}`, class_id: "patrol_followup", eligibility: "locked_outside", lock_reason: "failure_or_alert",
+        anchor: { source_kind: "transcript", seq: open.seq, through_seq: last.seq, at: open.ts, source_rank: 10 },
+      })),
+      ...roundMeta,
+    ] } : {}),
   };
 }
 const today = (extra: Record<string, unknown> = {}) => ({ date: "2026-12-21", done: [{ id: "t1", title: "Weekly backup" }], ...extra });
@@ -104,9 +114,53 @@ const everyClassInside = {
   recommendation: { digest: "d", baseline: [] }, effective: [],
   effective_timeline: [{ scope: "global", grouping: "adjacent", entries: TIMELINE_ENTRY_CLASSES.map((class_id) => ({ class_id, position: "inside" })) }],
 };
+const layoutWithOutside = (...outsideClasses: string[]) => {
+  const outside = new Set(outsideClasses);
+  return {
+    ...everyClassInside,
+    effective_timeline: [{
+      scope: "global",
+      grouping: "adjacent",
+      entries: TIMELINE_ENTRY_CLASSES.map((class_id) => ({
+        class_id,
+        position: outside.has(class_id) ? "outside" : "inside",
+      })),
+    }],
+  };
+};
+const quietSupervision: Item[] = [
+  { id: "sup1#0", seq: 31, ts: "2026-12-21T08:51:00Z", role: "user", kind: "text", text: "Check background tasks.", source: { kind: "supervision" }, injected: { kind: "system", state: "supervise", line: "Supervision" } },
+  { id: "sup2#0", seq: 32, ts: "2026-12-21T08:51:10Z", role: "assistant", kind: "tool_use", tool_use_id: "sup-call-2", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: "All clear." } },
+  { id: "sup3#0", seq: 33, ts: "2026-12-21T08:51:15Z", role: "user", kind: "tool_result", tool_use_id: "sup-call-2", text: '{"visibility":"silent"}' },
+];
+const quietScheduledTask: Item[] = [
+  { id: "st1#0", seq: 34, ts: "2026-12-21T08:52:00Z", role: "user", kind: "text", text: "Run morning check.", source: { kind: "scheduled_task", title: "Morning check" } },
+  { id: "st2#0", seq: 35, ts: "2026-12-21T08:52:10Z", role: "assistant", kind: "tool_use", tool_use_id: "st-call-2", tool_name: "Bash", tool_input: { command: "date" } },
+  { id: "st3#0", seq: 36, ts: "2026-12-21T08:52:15Z", role: "user", kind: "tool_result", tool_use_id: "st-call-2", text: "ok" },
+];
+const quietRelay: Item[] = [
+  { id: "cr1#0", seq: 37, ts: "2026-12-21T08:53:00Z", role: "user", kind: "text", text: "Relay update from side chat.", source: { kind: "conversation", title: "Release desk" } },
+  { id: "cr2#0", seq: 38, ts: "2026-12-21T08:53:10Z", role: "assistant", kind: "tool_use", tool_use_id: "cr-call-2", tool_name: "Read", tool_input: { file_path: "README.md" } },
+  { id: "cr3#0", seq: 39, ts: "2026-12-21T08:53:15Z", role: "user", kind: "tool_result", tool_use_id: "cr-call-2", text: "ok" },
+];
+const pendingQuestion: Item[] = [
+  { id: "pq1#0", seq: 40, ts: "2026-12-21T08:54:00Z", role: "user", kind: "text", text: "Check pending decision.", source: { kind: "supervision" }, injected: { kind: "system", state: "supervise", line: "Supervision" } },
+  { id: "pq2#0", seq: 41, ts: "2026-12-21T08:54:10Z", role: "assistant", kind: "tool_use", tool_use_id: "pq-call-2", tool_name: "mcp__persona__ask_user", tool_input: { questions: [{ question: "Keep the old route?" }] } },
+];
+const patrolTaskReview: Item[] = [
+  { id: "ptr1#0", seq: 42, ts: "2026-12-21T08:55:00Z", role: "user", kind: "text", text: "Review nightly patrol output.", source: { kind: "patrol", title: "Nightly review" }, injected: { kind: "followup", state: "daily", title: "Nightly review", line: "Nightly review" } },
+  { id: "ptr2#0", seq: 43, ts: "2026-12-21T08:55:10Z", role: "assistant", kind: "tool_use", tool_use_id: "ptr-call-2", tool_name: "mcp__persona__task_review", tool_input: { verdict: "accepted", note: "Looks good." } },
+  { id: "ptr3#0", seq: 44, ts: "2026-12-21T08:55:15Z", role: "user", kind: "tool_result", tool_use_id: "ptr-call-2", text: '{"ok":true}' },
+];
+const relayAskEscalate: Item[] = [
+  { id: "rae1#0", seq: 45, ts: "2026-12-21T08:56:00Z", role: "user", kind: "text", text: "Escalate task internally.", source: { kind: "conversation", title: "Release desk" } },
+  { id: "rae2#0", seq: 46, ts: "2026-12-21T08:56:10Z", role: "assistant", kind: "tool_use", tool_use_id: "rae-call-2", tool_name: "mcp__persona__ask_escalate", tool_input: { todo_id: "t1", reason: "needs a rung up" } },
+  { id: "rae3#0", seq: 47, ts: "2026-12-21T08:56:15Z", role: "user", kind: "tool_result", tool_use_id: "rae-call-2", text: '{"background":true,"message":"1 card went one level up"}' },
+];
 
-let host: HTMLDivElement, root: Root, answer: { feed: FeedItem[]; feedMeta: unknown[]; items: Item[]; watermark?: string }, reads: URLSearchParams[];
+let host: HTMLDivElement, root: Root, answer: { feed: FeedItem[]; feedMeta: unknown[]; items: Item[]; itemMeta: unknown[]; watermark?: string }, reads: URLSearchParams[];
 let feedRequests: string[];
+let historyExhausted = false;
 
 beforeEach(() => {
   setToken("tok");
@@ -114,9 +168,10 @@ beforeEach(() => {
   forgetExpanded();
   reset();
   placements.value = undefined;
-  answer = { feed: [], feedMeta: [], items: [...failedRound, ...answered], watermark: "2026-12-21T09:00:00Z" };
+  answer = { feed: [], feedMeta: [], items: [...failedRound, ...answered], itemMeta: [], watermark: "2026-12-21T09:00:00Z" };
   reads = [];
   feedRequests = [];
+  historyExhausted = false;
   setRoster(roster);
   Object.assign(getState(), { loaded: true, pushGrading: true, features: ["assistant_timeline_v1"], assistant });
   applyCompleteSessions([row]);
@@ -125,6 +180,10 @@ beforeEach(() => {
     const url = new URL(input, "http://localhost");
     if (url.pathname.endsWith("/api/v1/managers")) return Response.json(roster);
     if (url.pathname.endsWith("/api/v1/assistant")) return Response.json(assistant);
+    if (url.pathname.endsWith("/api/v1/todos") || url.pathname.endsWith("/api/v1/tasks")) {
+      // Preserve seeded store todos when feed arrival triggers todosPushed() -> refreshTodos().
+      return Response.json({ todos: getState().todos });
+    }
     if (url.pathname.endsWith("/feed")) {
       feedRequests.push(url.search);
       // The hub's incremental read only returns rows newer than `since` (the Today card is dated at midnight);
@@ -143,7 +202,7 @@ beforeEach(() => {
     }
     if (url.pathname.endsWith(`/${MAIN}/items`) && !url.searchParams.has("user_inputs")) {
       reads.push(url.searchParams);
-      return Response.json(readItems(answer.items, url.searchParams));
+      return Response.json(readItems(answer.items, url.searchParams, answer.itemMeta));
     }
     return Response.json({});
   }));
@@ -164,7 +223,26 @@ afterEach(async () => {
 });
 
 const settle = async () => { for (let i = 0; i < 8; i++) await act(async () => { await vi.dynamicImportSettled(); }); };
+const waitForPageComplete = async () => {
+  await act(async () => {
+    await vi.waitFor(() => {
+      expect(reads.length).toBeGreaterThan(0);
+      expect(historyExhausted).toBe(true);
+    }, { timeout: 5_000 });
+  });
+  await settle();
+};
+const waitForEarlierPages = async ({ exhausted = true }: { exhausted?: boolean } = {}) => {
+  await act(async () => {
+    await vi.waitFor(() => {
+      expect(reads.some((q) => q.has("before_seq"))).toBe(true);
+      if (exhausted) expect(historyExhausted).toBe(true);
+    }, { timeout: 5_000 });
+  });
+  await settle();
+};
 async function open() {
+  historyExhausted = false;
   await act(async () => { root.render(<ChatView mid={MID} sid={MAIN} assistant />); });
   await settle();
 }
@@ -187,7 +265,8 @@ describe.each(SETTINGS)("a failed round with %s", (_name, layout) => {
 
   it("shows its text at the end of an older page, before what came after it", async () => {
     await open();
-    expect(reads.some((query) => query.get("before_seq") === "10")).toBe(true);
+    await act(async () => { await vi.waitFor(() => expect(reads.some((query) => query.get("before_seq") === "10")).toBe(true), { timeout: 3_000 }); });
+    await settle();
     shown();
     const order = [FAILURE, "Answer to First", "Answer to Second"].map((text) => host.textContent!.indexOf(text));
     expect(order).toEqual([...order].sort((a, b) => a - b));
@@ -354,4 +433,866 @@ it("does not let a stale verdict response overwrite a newer failed push", async 
   await settle();
   expect(host.textContent).toContain("Build artifacts are corrupt.");
   expect(groups()).toHaveLength(0);
+});
+
+describe("per-class timeline outside placement (#45548)", () => {
+  it("keeps patrol_followup rounds on the timeline when only patrol_followup is set outside, while folding inside classes", async () => {
+    placements.value = layoutWithOutside("patrol_followup");
+    answer.items = [...quietRound, ...owner(10, 10, "First"), ...quietSupervision];
+    await open();
+
+    const latestRead = reads.findLast((query) => query.get("timeline_meta") === "1" && query.has("fold_classes"));
+    expect(latestRead).toBeDefined();
+    const requestedClasses = latestRead!.get("fold_classes")!.split(",");
+    expect(requestedClasses).not.toContain("patrol_followup");
+    expect(requestedClasses).toContain("supervision");
+
+    // Only the supervision round (inside) folds into the background group; patrol_followup (outside) stays on the timeline.
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("1");
+    expect(host.querySelector('[data-message-source="patrol"]')).not.toBeNull();
+    expect(host.querySelector('[data-background-fold-group] [data-message-source="patrol"]')).toBeNull();
+    expect(host.textContent).toContain("Answer to First");
+  });
+
+  it("keeps other movable classes on the timeline when set outside while folding patrol_followup when set inside", async () => {
+    placements.value = layoutWithOutside("scheduled_task", "conversation_relay");
+    answer.items = [...quietRound, ...owner(10, 10, "First"), ...quietScheduledTask, ...quietRelay];
+    await open();
+
+    // patrol_followup (inside) folds; scheduled_task and conversation_relay (outside) stay directly on the timeline.
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("1");
+    expect(host.querySelector('[data-message-source="scheduled_task"]')).not.toBeNull();
+    expect(host.querySelector('[data-message-source="conversation"]')).not.toBeNull();
+    expect(host.querySelector('[data-background-fold-group] [data-message-source="scheduled_task"]')).toBeNull();
+    expect(host.querySelector('[data-background-fold-group] [data-message-source="conversation"]')).toBeNull();
+    expect(host.textContent).toContain("Answer to First");
+  });
+
+  it("keeps every round on the timeline when all timeline classes are set outside", async () => {
+    placements.value = layoutWithOutside(...TIMELINE_ENTRY_CLASSES);
+    answer.items = [...quietRound, ...owner(10, 10, "First"), ...quietSupervision, ...quietScheduledTask];
+    await open();
+
+    expect(groups()).toHaveLength(0);
+    expect(host.querySelector('[data-message-source="patrol"]')).not.toBeNull();
+    expect(host.querySelector('[data-message-source="scheduled_task"]')).not.toBeNull();
+    expect(host.textContent).toContain("Answer to First");
+  });
+
+  it("keeps failures, pending decisions, and owner content outside the background group even when their class is inside", async () => {
+    placements.value = everyClassInside;
+    Object.assign(getState(), {
+      interactions: [{
+        id: "ix-pending-1",
+        machine_id: MID,
+        session_id: MAIN,
+        tool_use_id: "pq-call-2",
+        kind: "question",
+        questions: [{
+          question: "Keep the old route?",
+          header: "Route",
+          options: [
+            { label: "Keep", description: "Keep old route" },
+            { label: "Switch", description: "Switch route" },
+          ],
+        }],
+        created_at: "2026-12-21T08:54:10Z",
+      }],
+    });
+    answer.items = [...owner(10, 10, "First"), ...failedLater, ...pendingQuestion];
+    await open();
+
+    expect(groups()).toHaveLength(0);
+    expect(host.textContent).toContain(FAILURE);
+    expect(host.textContent).toContain("Answer to First");
+    expect(host.textContent).toContain("Keep the old route?");
+    const cardEl = host.querySelector("[data-card]");
+    expect(cardEl).not.toBeNull();
+    expect(cardEl!.textContent).toContain("Keep the old route?");
+    expect(cardEl!.closest("[data-background-fold-group]")).toBeNull();
+  });
+
+  it("treats settled task_review and ask_escalate rounds as settled_approval across origin class layouts", async () => {
+    const roundMeta = [
+      {
+        id: `transcript:round:${patrolTaskReview[0].id}`,
+        class_id: "settled_approval",
+        eligibility: "movable",
+        anchor: { source_kind: "transcript", seq: patrolTaskReview[0].seq, through_seq: patrolTaskReview[2].seq, at: patrolTaskReview[0].ts, source_rank: 10 },
+      },
+      {
+        id: `transcript:round:${relayAskEscalate[0].id}`,
+        class_id: "settled_approval",
+        eligibility: "movable",
+        anchor: { source_kind: "transcript", seq: relayAskEscalate[0].seq, through_seq: relayAskEscalate[2].seq, at: relayAskEscalate[0].ts, source_rank: 10 },
+      },
+    ];
+    // settled_approval outside while patrol_followup and conversation_relay are inside -> stays outside on the timeline.
+    placements.value = layoutWithOutside("settled_approval");
+    answer.items = [...owner(10, 10, "First"), ...patrolTaskReview, ...relayAskEscalate];
+    answer.itemMeta = roundMeta;
+    await open();
+    expect(groups()).toHaveLength(0);
+    expect(host.querySelector('[data-message-source="patrol"]')).not.toBeNull();
+    expect(host.querySelector('[data-message-source="conversation"]')).not.toBeNull();
+
+    // settled_approval inside while patrol_followup and conversation_relay are outside -> folds into background group.
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    placements.value = layoutWithOutside("patrol_followup", "conversation_relay");
+    await open();
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("2");
+  });
+
+  it("keeps user routed messages, interrupted receipts, and settled task cards outside when pushGrading is off and settled_dispatch is outside", async () => {
+    Object.assign(getState(), {
+      pushGrading: false,
+      todos: [{
+        id: "todo-done-1",
+        title: "Finished deploy task",
+        done_at: "2026-12-21T08:52:12Z",
+        created_at: "2026-12-21T08:00:00Z",
+        updated_at: "2026-12-21T08:52:12Z",
+      }],
+    });
+    placements.value = {
+      ...everyClassInside,
+      effective_timeline: [{
+        scope: "global",
+        grouping: "adjacent",
+        entries: TIMELINE_ENTRY_CLASSES.map((class_id) => ({
+          class_id,
+          position: class_id === "scheduled_task" ? "inside" : "outside",
+        })),
+      }],
+    };
+    const userRouted = cardAt("routed-user", "2026-12-21T08:52:05Z", "routed", { text: "Owner routed follow-up" });
+    const interruptedReceipt = cardAt("routed-interrupted", "2026-12-21T08:52:08Z", "routed", {
+      from: "assistant",
+      interrupted: true,
+      text: "Routed work was interrupted",
+    });
+    const settledTaskCard: FeedItem = {
+      ...cardAt("task-done-card", "2026-12-21T08:52:12Z", "task", { title: "Finished deploy task" }),
+      ref: "todo-done-1",
+    };
+    answer.items = [...quietScheduledTask, ...owner(50, 55, "Later")];
+    answer.feed = [userRouted, interruptedReceipt, settledTaskCard];
+    answer.feedMeta = [
+      meta(userRouted, "protected", "owner_content"),
+      meta(interruptedReceipt, "settled_dispatch", "failure_or_alert"),
+      meta(settledTaskCard, "settled_dispatch"),
+    ];
+    await open();
+
+    // Only the scheduled_task round folds; all three feed cards stay visible outside any background group.
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("1");
+    expect(host.textContent).toContain("Owner routed follow-up");
+    expect(host.textContent).toContain("Routed work was interrupted");
+    expect(host.textContent).toContain("Finished deploy task");
+    expect(groups()[0]!.textContent).not.toContain("Owner routed follow-up");
+    expect(groups()[0]!.textContent).not.toContain("Routed work was interrupted");
+    expect(groups()[0]!.textContent).not.toContain("Finished deploy task");
+  });
+
+  it("preserves legacy folding when the timeline layout is not adopted", async () => {
+    placements.value = {
+      ...layoutWithOutside("patrol_followup"),
+      layout: {
+        ...everyClassInside.layout,
+        timeline: { adopted: false, baseline: [], overrides: [] },
+      },
+    };
+    answer.items = [...quietRound, ...owner(10, 10, "First")];
+    await open();
+
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("1");
+  });
+
+  it("keeps a task_plan-only patrol round in patrol_followup across after_seq catch-up without timeline_entries", async () => {
+    const base = owner(10, 10, "First");
+    const patrolTaskPlan: Item[] = [
+      { id: "tp1#0", seq: 20, ts: "2026-12-21T08:20:00Z", role: "user", kind: "text", text: "Plan nightly job", source: { kind: "patrol", title: "Nightly plan" }, injected: { kind: "followup", state: "daily", title: "Nightly plan", line: "Nightly plan" } },
+      { id: "tp2#0", seq: 21, ts: "2026-12-21T08:20:10Z", role: "assistant", kind: "tool_use", tool_use_id: "tp-call", tool_name: "mcp__persona__task_plan", tool_input: { tasks: [{ title: "Run backup" }] } },
+      { id: "tp3#0", seq: 22, ts: "2026-12-21T08:20:15Z", role: "user", kind: "tool_result", tool_use_id: "tp-call", text: '{"plan_id":"plan-started-1","state":"started"}' },
+    ];
+    // patrol_followup=outside + settled_approval=inside: after_seq catch-up keeps task_plan patrol round outside.
+    placements.value = layoutWithOutside("patrol_followup");
+    answer.items = base;
+    await open();
+    answer.items = [...base, ...patrolTaskPlan];
+    await act(async () => { for (const push of live) push({ machine_id: MID, session_id: MAIN, history: "h1", items: [], from_seq: 22, to_seq: 22 }); });
+    await act(async () => { await vi.waitFor(() => expect(reads.at(-1)!.get("after_seq")).toBe("11"), { timeout: 5_000 }); });
+    await settle();
+    expect(groups()).toHaveLength(0);
+    expect(host.querySelector('[data-message-source="patrol"]')).not.toBeNull();
+
+    // Reverse: patrol_followup=inside + settled_approval=outside: after_seq catch-up folds the task_plan patrol round.
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    reads = [];
+    placements.value = layoutWithOutside("settled_approval");
+    answer.items = base;
+    await open();
+    answer.items = [...base, ...patrolTaskPlan];
+    await act(async () => { for (const push of live) push({ machine_id: MID, session_id: MAIN, history: "h1", items: [], from_seq: 22, to_seq: 22 }); });
+    await act(async () => { await vi.waitFor(() => expect(reads.at(-1)!.get("after_seq")).toBe("11"), { timeout: 5_000 }); });
+    await settle();
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("1");
+  });
+
+  it("keeps missing/unknown-verdict task_review visible on after_seq catch-up while folding accepted review as settled_approval", async () => {
+    const base = owner(10, 10, "First");
+    const unknownReview: Item[] = [
+      { id: "ur1#0", seq: 20, ts: "2026-12-21T08:20:00Z", role: "user", kind: "text", text: "Review with empty input", source: { kind: "patrol", title: "Empty verdict review" }, injected: { kind: "followup", state: "daily", title: "Empty verdict review", line: "Empty verdict review" } },
+      { id: "ur2#0", seq: 21, ts: "2026-12-21T08:20:10Z", role: "assistant", kind: "tool_use", tool_use_id: "ur-call", tool_name: "mcp__persona__task_review", tool_input: {} },
+      { id: "ur3#0", seq: 22, ts: "2026-12-21T08:20:15Z", role: "user", kind: "tool_result", tool_use_id: "ur-call", text: '{"ok":true}' },
+    ];
+    const futureReview: Item[] = [
+      { id: "fr1#0", seq: 23, ts: "2026-12-21T08:21:00Z", role: "user", kind: "text", text: "Review with unknown verdict", source: { kind: "patrol", title: "Unknown verdict review" }, injected: { kind: "followup", state: "daily", title: "Unknown verdict review", line: "Unknown verdict review" } },
+      { id: "fr2#0", seq: 24, ts: "2026-12-21T08:21:10Z", role: "assistant", kind: "tool_use", tool_use_id: "fr-call", tool_name: "mcp__persona__task_review", tool_input: { verdict: "future_verdict" } },
+      { id: "fr3#0", seq: 25, ts: "2026-12-21T08:21:15Z", role: "user", kind: "tool_result", tool_use_id: "fr-call", text: '{"ok":true}' },
+    ];
+    const acceptedReview: Item[] = [
+      { id: "ar1#0", seq: 26, ts: "2026-12-21T08:22:00Z", role: "user", kind: "text", text: "Review accepted", source: { kind: "patrol", title: "Accepted review" }, injected: { kind: "followup", state: "daily", title: "Accepted review", line: "Accepted review" } },
+      { id: "ar2#0", seq: 27, ts: "2026-12-21T08:22:10Z", role: "assistant", kind: "tool_use", tool_use_id: "ar-call", tool_name: "mcp__persona__task_review", tool_input: { verdict: "accepted" } },
+      { id: "ar3#0", seq: 28, ts: "2026-12-21T08:22:15Z", role: "user", kind: "tool_result", tool_use_id: "ar-call", text: '{"ok":true}' },
+    ];
+
+    // Even with every class inside, missing/unknown-verdict task_review stays fail-visible on after_seq catch-up.
+    placements.value = everyClassInside;
+    answer.items = base;
+    await open();
+    answer.items = [...base, ...unknownReview, ...futureReview];
+    await act(async () => { for (const push of live) push({ machine_id: MID, session_id: MAIN, history: "h1", items: [], from_seq: 25, to_seq: 25 }); });
+    await act(async () => { await vi.waitFor(() => expect(reads.at(-1)!.get("after_seq")).toBe("11"), { timeout: 5_000 }); });
+    await settle();
+    expect(groups()).toHaveLength(0);
+    expect(host.querySelectorAll('[data-message-source="patrol"]')).toHaveLength(2);
+
+    // Positive control: settled accepted task_review folds as settled_approval even with patrol_followup=outside.
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    reads = [];
+    placements.value = layoutWithOutside("patrol_followup");
+    answer.items = base;
+    await open();
+    answer.items = [...base, ...acceptedReview];
+    await act(async () => { for (const push of live) push({ machine_id: MID, session_id: MAIN, history: "h1", items: [], from_seq: 28, to_seq: 28 }); });
+    await act(async () => { await vi.waitFor(() => expect(reads.at(-1)!.get("after_seq")).toBe("11"), { timeout: 5_000 }); });
+    await settle();
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("1");
+  });
+
+  it.each([
+    ["unadopted default", undefined],
+    ["adopted default adjacent", "adjacent"],
+    ["adopted default same_class", "same_class"],
+  ] as const)("coalesces supervision review round + automated routed receipts + routine supervision rounds into one BackgroundFoldGroup (%s)", async (_label, grouping) => {
+    const defaultInside = new Set([
+      "supervision", "conversation_relay", "patrol_followup", "scheduled_task",
+      "settled_approval", "extension_info", "task_done_notice",
+    ]);
+    placements.value = grouping
+      ? {
+        ...everyClassInside,
+        effective_timeline: [{
+          scope: "global",
+          grouping,
+          entries: TIMELINE_ENTRY_CLASSES.map((class_id) => ({
+            class_id,
+            position: defaultInside.has(class_id) ? "inside" : "outside",
+          })),
+        }],
+      }
+      : undefined;
+
+    const supOpening = (id: string, seq: number, ts: string): Item => ({
+      id, seq, ts, role: "user", kind: "text", text: "Supervise task",
+      source: { kind: "supervision", title: "Supervision" },
+      injected: { kind: "system", state: "supervise", level: "triage", title: "Supervision", line: "Supervision" },
+    });
+    const reviewRound: Item[] = [
+      supOpening("sr1#0", 20, "2026-12-21T08:20:00Z"),
+      { id: "sr2#0", seq: 21, ts: "2026-12-21T08:20:02Z", role: "assistant", kind: "tool_use", tool_use_id: "rv-rework", tool_name: "mcp__persona__task_review", tool_input: { verdict: "rework", task_title: "Fix pipeline" } },
+      { id: "sr3#0", seq: 22, ts: "2026-12-21T08:20:03Z", role: "user", kind: "tool_result", tool_use_id: "rv-rework", text: '{"background":true,"task_title":"Fix pipeline"}' },
+    ];
+    const routine1: Item[] = [
+      supOpening("rt1-1#0", 23, "2026-12-21T08:25:00Z"),
+      { id: "rt1-2#0", seq: 24, ts: "2026-12-21T08:25:02Z", role: "assistant", kind: "tool_use", tool_use_id: "sf-1", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: "Patrol check 1 ok" } },
+      { id: "rt1-3#0", seq: 25, ts: "2026-12-21T08:25:03Z", role: "user", kind: "tool_result", tool_use_id: "sf-1", text: '{"visibility":"silent"}' },
+    ];
+    const routine2: Item[] = [
+      supOpening("rt2-1#0", 26, "2026-12-21T08:30:00Z"),
+      { id: "rt2-2#0", seq: 27, ts: "2026-12-21T08:30:02Z", role: "assistant", kind: "tool_use", tool_use_id: "sf-2", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: "Patrol check 2 ok" } },
+      { id: "rt2-3#0", seq: 28, ts: "2026-12-21T08:30:03Z", role: "user", kind: "tool_result", tool_use_id: "sf-2", text: '{"visibility":"silent"}' },
+    ];
+    const prRouted = cardAt("routed-pr", "2026-12-21T08:21:00Z", "routed", {
+      from: "assistant",
+      text: "[Persona PR Event — automated hub notification, not a user instruction]",
+    });
+    const reworkRouted = cardAt("routed-rework", "2026-12-21T08:22:00Z", "routed", {
+      from: "assistant",
+      text: "(Supervision: acceptance failed, rework round 1/10)",
+    });
+
+    answer.items = [...owner(10, 10, "First"), ...reviewRound, ...routine1, ...routine2, ...owner(40, 40, "Second")];
+    answer.feed = [prRouted, reworkRouted];
+    answer.feedMeta = [
+      meta(prRouted, "supervision"),
+      meta(reworkRouted, "supervision"),
+    ];
+    await open();
+
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("3");
+    expect(host.textContent).not.toContain("[Persona PR Event");
+    expect(host.textContent).not.toContain("rework round 1/10");
+
+    await act(async () => { groups()[0]!.querySelector("button")!.click(); });
+    await settle();
+    const expandedBody = host.querySelector("[data-background-fold-body]");
+    expect(expandedBody).not.toBeNull();
+    expect(expandedBody!.querySelectorAll("[data-background-fold-item]")).toHaveLength(3);
+    expect(expandedBody!.querySelectorAll('[data-activity-feed="routed"]')).toHaveLength(2);
+    const routedItems = [...expandedBody!.querySelectorAll('[data-activity-feed="routed"]')];
+    expect(routedItems[0]!.textContent).toContain("PR event");
+    expect(routedItems[1]!.textContent).toContain("Acceptance failed · Rework 1/10");
+    expect(host.textContent!.indexOf("PR event")).toBeLessThan(host.textContent!.indexOf("Acceptance failed · Rework 1/10"));
+    expect(host.textContent!.indexOf("Acceptance failed · Rework 1/10")).toBeLessThan(host.textContent!.indexOf("Patrol check 1 ok"));
+  });
+
+  it("keeps user-authored routed, answer relay, interrupted, still_running, and failed/fallback inbox forwards outside while folding automated supervision routed receipts", async () => {
+    const defaultInside = new Set([
+      "supervision", "conversation_relay", "patrol_followup", "scheduled_task",
+      "settled_approval", "extension_info", "task_done_notice",
+    ]);
+    placements.value = {
+      ...everyClassInside,
+      effective_timeline: [{
+        scope: "global",
+        grouping: "same_class",
+        entries: TIMELINE_ENTRY_CLASSES.map((class_id) => ({
+          class_id,
+          position: defaultInside.has(class_id) ? "inside" : "outside",
+        })),
+      }],
+    };
+    const supOpening = (id: string, seq: number, ts: string): Item => ({
+      id, seq, ts, role: "user", kind: "text", text: "Supervise task",
+      source: { kind: "supervision", title: "Supervision" },
+      injected: { kind: "system", state: "supervise", level: "triage", title: "Supervision", line: "Supervision" },
+    });
+    const round1: Item[] = [
+      supOpening("g1-1#0", 20, "2026-12-21T08:20:00Z"),
+      { id: "g1-2#0", seq: 21, ts: "2026-12-21T08:20:02Z", role: "assistant", kind: "tool_use", tool_use_id: "g-sf-1", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: "Check ok" } },
+      { id: "g1-3#0", seq: 22, ts: "2026-12-21T08:20:03Z", role: "user", kind: "tool_result", tool_use_id: "g-sf-1", text: '{"visibility":"silent"}' },
+    ];
+    const autoRouted = cardAt("r-auto", "2026-12-21T08:21:00Z", "routed", { from: "assistant", text: "[Persona PR Event — automated hub notification]" });
+    const userRouted = cardAt("r-user", "2026-12-21T08:22:00Z", "routed", { text: "Owner manual follow-up" });
+    const answerRelay = cardAt("r-answer", "2026-12-21T08:23:00Z", "routed", { relay: "answer", answer: "Approve rollout", text: "User chose: Approve rollout" });
+    const interrupted = cardAt("r-int", "2026-12-21T08:24:00Z", "routed", { from: "assistant", interrupted: true, text: "Interrupted worker" });
+    const stillRunning = cardAt("r-run", "2026-12-21T08:25:00Z", "routed", { from: "assistant", still_running: true, text: "Worker still running" });
+    const failedInbox = cardAt("r-fail-inbox", "2026-12-21T08:26:00Z", "routed", { from: "assistant", inbox_item: "in-1", todo_forward_status: "failed", text: "Inbox auto-forward (failed): PR #1" });
+
+    answer.items = [...owner(10, 10, "First"), ...round1, ...owner(40, 40, "Second")];
+    answer.feed = [autoRouted, userRouted, answerRelay, interrupted, stillRunning, failedInbox];
+    answer.feedMeta = [
+      meta(autoRouted, "supervision"),
+      meta(userRouted, "protected", "owner_content"),
+      meta(answerRelay, "protected", "owner_content"),
+      meta(interrupted, "supervision", "failure_or_alert"),
+      meta(stillRunning, "supervision", "pending"),
+      meta(failedInbox, "inbox_auto_forward", "failure_or_alert"),
+    ];
+    await open();
+
+    expect(groups()).toHaveLength(1);
+    expect(host.textContent).not.toContain("[Persona PR Event");
+    expect(host.textContent).toContain("Owner manual follow-up");
+    expect(host.textContent).toContain("Approve rollout");
+    expect(host.textContent).toContain("Interrupted worker");
+    expect(host.textContent).toContain("Worker still running");
+    expect(host.textContent).toContain("Failed");
+    expect(groups()[0]!.textContent).not.toContain("Owner manual follow-up");
+    expect(groups()[0]!.textContent).not.toContain("Approve rollout");
+    expect(groups()[0]!.textContent).not.toContain("Interrupted worker");
+    expect(groups()[0]!.textContent).not.toContain("Worker still running");
+    expect(groups()[0]!.textContent).not.toContain("Failed");
+  });
+
+  it("folds 7 supervision rounds + 2 PR event receipts + 2 supervision rounds into one BackgroundFoldGroup in a non-leader assistant chat (#53150)", async () => {
+    const SIDE = "okr-direction-chat";
+    const sideRow: Session = {
+      machine_id: MID, session_id: SIDE, title: "OKR direction", cwd: "/example", status: "idle", state: "idle", assistant: true,
+    };
+    const sideAssistant = { ...assistant, leaders: [], conversations: [row, sideRow] };
+    Object.assign(getState(), { assistant: sideAssistant });
+    applyCompleteSessions([row, sideRow]);
+    history.replaceState(null, "", `/persona/${SIDE}`);
+
+    const supRound = (n: number, seqBase: number, minute: number): Item[] => [
+      {
+        id: `s${n}-u#0`, seq: seqBase, ts: `2026-12-21T08:${String(minute).padStart(2, "0")}:00Z`, role: "user", kind: "text",
+        text: `Supervise OKR task ${n}`, source: { kind: "supervision", title: "Supervision" },
+        injected: { kind: "system", state: "supervise", level: "triage", title: "Supervision", line: "Supervision" },
+      },
+      {
+        id: `s${n}-tu#0`, seq: seqBase + 1, ts: `2026-12-21T08:${String(minute).padStart(2, "0")}:05Z`, role: "assistant", kind: "tool_use",
+        tool_use_id: `okr-sf-${n}`, tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: `Patrol ${n} ok` },
+      },
+      {
+        id: `s${n}-tr#0`, seq: seqBase + 2, ts: `2026-12-21T08:${String(minute).padStart(2, "0")}:10Z`, role: "user", kind: "tool_result",
+        tool_use_id: `okr-sf-${n}`, text: '{"visibility":"silent"}',
+      },
+    ];
+
+    const firstSeven = Array.from({ length: 7 }, (_, i) => supRound(i + 1, 20 + i * 3, 12 + i)).flat();
+    const lastTwo = Array.from({ length: 2 }, (_, i) => supRound(i + 8, 50 + i * 3, 25 + i)).flat();
+    const pr1: FeedItem = {
+      id: "okr-pr-1", conversation: SIDE, at: "2026-12-21T08:21:00Z", kind: "routed", ref: "todo-okr-1",
+      body: { from: "assistant", text: "[Persona PR Event — automated hub notification]\nCheck 1 passed" },
+    };
+    const pr2: FeedItem = {
+      id: "okr-pr-2", conversation: SIDE, at: "2026-12-21T08:22:00Z", kind: "routed", ref: "todo-okr-1",
+      body: { from: "assistant", text: "[Persona PR Event — automated hub notification]\nCheck 2 passed" },
+    };
+    answer.items = [...owner(10, 10, "Start OKR work"), ...firstSeven, ...lastTwo, ...owner(70, 40, "Status check")];
+    answer.feed = [pr1, pr2];
+    answer.feedMeta = [meta(pr1, "supervision"), meta(pr2, "supervision")];
+
+    const baseFetch = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/api/v1/assistant")) return Response.json(getState().assistant ?? sideAssistant);
+      if (url.pathname.endsWith(`/${SIDE}/items`) && !url.searchParams.has("user_inputs")) {
+        reads.push(url.searchParams);
+        return Response.json(readItems(answer.items, url.searchParams, answer.itemMeta));
+      }
+      return baseFetch(input, init);
+    });
+
+    historyExhausted = false;
+    await act(async () => { root.render(<ChatView mid={MID} sid={SIDE} assistant />); });
+    await waitForEarlierPages({ exhausted: false });
+
+    // All 7 supervision + 2 PR event (attached to round 7) + 2 supervision items coalesce into one collapsed BackgroundFoldGroup.
+    expect(reads.some((q) => q.get("fold_background") === "1")).toBe(true);
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("9");
+    expect(host.textContent).not.toContain("Patrol 1 ok");
+    expect(host.textContent).not.toContain("[Persona PR Event");
+    expect(host.textContent).toContain("Answer to Status check");
+
+    await act(async () => { groups()[0]!.querySelector("button")!.click(); });
+    await settle();
+    const body = host.querySelector("[data-background-fold-body]");
+    expect(body).not.toBeNull();
+    expect(body!.querySelectorAll("[data-background-fold-item]")).toHaveLength(9);
+    expect(body!.querySelectorAll('[data-activity-feed="routed"]')).toHaveLength(2);
+
+    // Master switch off disables folding in the non-leader assistant chat too.
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    const expandedAssistant = { ...sideAssistant, main_background_folded: false };
+    Object.assign(getState(), { assistant: expandedAssistant });
+    await act(async () => { root.render(<ChatView mid={MID} sid={SIDE} assistant />); });
+    await settle();
+    expect(groups()).toHaveLength(0);
+    expect(host.textContent).toContain("Patrol 9 ok");
+
+    // An assistant session mounted without the assistant prop (e.g. TeamPanel / TaskPanel relying on session.assistant)
+    // still requests fold_background=1 and folds patrol background rounds; a coding Agent session does neither.
+    const patrolAndOwner: Item[] = [
+      {
+        id: "emb-p1#0", seq: 10, ts: "2026-12-21T08:15:00Z", role: "user", kind: "text",
+        text: "Run quiet patrol", source: { kind: "patrol", title: "Quiet patrol" },
+        injected: { kind: "followup", state: "daily", title: "Quiet patrol", line: "Scheduled patrol" },
+      },
+      { id: "emb-p2#0", seq: 11, ts: "2026-12-21T08:15:05Z", role: "assistant", kind: "text", text: "Patrol narration only.", narration: true },
+      ...owner(20, 40, "Latest"),
+    ];
+    answer.items = patrolAndOwner;
+    answer.feed = [];
+    answer.feedMeta = [];
+
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    reads = [];
+    Object.assign(getState(), { assistant: sideAssistant });
+    applyCompleteSessions([row, sideRow]);
+    await act(async () => { root.render(<ChatView mid={MID} sid={SIDE} />); });
+    await settle();
+    expect(reads.some((q) => q.get("fold_background") === "1")).toBe(true);
+    expect(groups()).toHaveLength(1);
+    await act(async () => { groups()[0]!.querySelector("button")!.click(); });
+    await settle();
+    expect(host.querySelectorAll('[data-background-fold-body] [data-background-round="patrol"]')).toHaveLength(1);
+
+    // A coding Agent session (neither assistant prop nor session.assistant) never enables assistant background folding.
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    reads = [];
+    const AGENT = "coding-agent-1";
+    const agentRow: Session = {
+      machine_id: MID, session_id: AGENT, title: "Coding Agent", cwd: "/example", status: "idle", state: "idle",
+    };
+    Object.assign(getState(), { assistant: sideAssistant });
+    applyCompleteSessions([row, sideRow, agentRow]);
+    const prevFetch = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith(`/${AGENT}/items`) && !url.searchParams.has("user_inputs")) {
+        reads.push(url.searchParams);
+        return Response.json(readItems(answer.items, url.searchParams, answer.itemMeta));
+      }
+      return prevFetch(input, init);
+    });
+    await act(async () => { root.render(<ChatView mid={MID} sid={AGENT} />); });
+    await settle();
+    expect(reads.some((q) => q.get("fold_background") === "1")).toBe(false);
+    expect(groups()).toHaveLength(0);
+    expect(host.querySelectorAll('[data-background-round="patrol"]')).toHaveLength(0);
+    expect(host.textContent).toContain("Patrol narration only.");
+  });
+
+  it.each([
+    ["unadopted default", undefined],
+    ["adopted with inbox_auto_forward inside", everyClassInside],
+  ] as const)("coalesces PR event + confirmed queued inbox auto-forward + 2 supervision rounds + 1 auto-routed receipt into one BackgroundFoldGroup (%s, #53150)", async (_label, layout) => {
+    placements.value = layout;
+    const supOpening = (id: string, seq: number, ts: string): Item => ({
+      id, seq, ts, role: "user", kind: "text", text: "Supervise task",
+      source: { kind: "supervision", title: "Supervision" },
+      injected: { kind: "system", state: "supervise", level: "triage", title: "Supervision", line: "Supervision" },
+    });
+    const sup1: Item[] = [
+      supOpening("m-s1-u#0", 20, "2026-12-21T08:23:00Z"),
+      { id: "m-s1-tu#0", seq: 21, ts: "2026-12-21T08:23:05Z", role: "assistant", kind: "tool_use", tool_use_id: "m-sf-1", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: "Main check 1 ok" } },
+      { id: "m-s1-tr#0", seq: 22, ts: "2026-12-21T08:23:10Z", role: "user", kind: "tool_result", tool_use_id: "m-sf-1", text: '{"visibility":"silent"}' },
+    ];
+    const sup2: Item[] = [
+      supOpening("m-s2-u#0", 23, "2026-12-21T08:25:00Z"),
+      { id: "m-s2-tu#0", seq: 24, ts: "2026-12-21T08:25:05Z", role: "assistant", kind: "tool_use", tool_use_id: "m-sf-2", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: "Main check 2 ok" } },
+      { id: "m-s2-tr#0", seq: 25, ts: "2026-12-21T08:25:10Z", role: "user", kind: "tool_result", tool_use_id: "m-sf-2", text: '{"visibility":"silent"}' },
+    ];
+    const prEvent = cardAt("m-pr-1", "2026-12-21T08:20:00Z", "routed", {
+      from: "assistant",
+      text: "[Persona PR Event — automated hub notification]\nPR opened",
+    });
+    const queuedForward = cardAt("m-fwd-q", "2026-12-21T08:21:00Z", "routed", {
+      from: "assistant",
+      inbox_item: "in-owner-task",
+      todo_forward_status: "queued",
+      sender: "Alex",
+      text: "Inbox auto-forward (queued): https://example.com/pr/9 from Alex (in-owner-task)",
+    });
+    const tailRouted = cardAt("m-pr-2", "2026-12-21T08:27:00Z", "routed", {
+      from: "assistant",
+      text: "[Persona PR Event — automated hub notification]\nChecks green",
+    });
+
+    answer.items = [...owner(10, 10, "First"), ...sup1, ...sup2, ...owner(40, 40, "Second")];
+    answer.feed = [prEvent, queuedForward, tailRouted];
+    answer.feedMeta = [
+      meta(prEvent, "supervision"),
+      meta(queuedForward, "inbox_auto_forward"),
+      meta(tailRouted, "supervision"),
+    ];
+    await open();
+    await waitForEarlierPages();
+
+    // PR event + queued forward (entries) + sup1 + sup2 (with tailRouted attached to sup2) form one collapsed group.
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("4");
+    expect(host.querySelector('[data-testid="inbox-forward-line"]')).toBeNull();
+    expect(host.textContent).not.toContain("[Persona PR Event");
+    expect(host.textContent).not.toContain("Alex");
+
+    await act(async () => { groups()[0]!.querySelector("button")!.click(); });
+    await settle();
+    const expandedBody = host.querySelector("[data-background-fold-body]");
+    expect(expandedBody).not.toBeNull();
+    expect(expandedBody!.querySelectorAll('[data-background-fold-feed="routed"]')).toHaveLength(2);
+    expect(expandedBody!.querySelectorAll('[data-activity-feed="routed"]')).toHaveLength(1);
+    expect(expandedBody!.querySelector('[data-testid="inbox-forward-line"]')).not.toBeNull();
+  });
+
+  it("keeps failed/fallback/uncertain/empty/unknown inbox auto-forwards outside and splits the preceding PR event receipt (#53150)", async () => {
+    const supOpening = (id: string, seq: number, ts: string): Item => ({
+      id, seq, ts, role: "user", kind: "text", text: "Supervise task",
+      source: { kind: "supervision", title: "Supervision" },
+      injected: { kind: "system", state: "supervise", level: "triage", title: "Supervision", line: "Supervision" },
+    });
+    const sup1: Item[] = [
+      supOpening("f-s1-u#0", 20, "2026-12-21T08:23:00Z"),
+      { id: "f-s1-tu#0", seq: 21, ts: "2026-12-21T08:23:05Z", role: "assistant", kind: "tool_use", tool_use_id: "f-sf-1", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: "Main check 1 ok" } },
+      { id: "f-s1-tr#0", seq: 22, ts: "2026-12-21T08:23:10Z", role: "user", kind: "tool_result", tool_use_id: "f-sf-1", text: '{"visibility":"silent"}' },
+    ];
+    const sup2: Item[] = [
+      supOpening("f-s2-u#0", 23, "2026-12-21T08:25:00Z"),
+      { id: "f-s2-tu#0", seq: 24, ts: "2026-12-21T08:25:05Z", role: "assistant", kind: "tool_use", tool_use_id: "f-sf-2", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: "Main check 2 ok" } },
+      { id: "f-s2-tr#0", seq: 25, ts: "2026-12-21T08:25:10Z", role: "user", kind: "tool_result", tool_use_id: "f-sf-2", text: '{"visibility":"silent"}' },
+    ];
+    const prEvent = cardAt("f-pr-1", "2026-12-21T08:20:00Z", "routed", {
+      from: "assistant",
+      text: "[Persona PR Event — automated hub notification]\nPR opened",
+    });
+    const failedForward = cardAt("f-fwd-fail", "2026-12-21T08:21:00Z", "routed", {
+      from: "assistant",
+      inbox_item: "in-owner-task",
+      todo_forward_status: "failed",
+      sender: "Alex",
+      text: "Inbox auto-forward (failed): https://example.com/pr/9 from Alex (in-owner-task)",
+    });
+    const tailRouted = cardAt("f-pr-2", "2026-12-21T08:27:00Z", "routed", {
+      from: "assistant",
+      text: "[Persona PR Event — automated hub notification]\nChecks green",
+    });
+    answer.items = [...owner(10, 10, "First"), ...sup1, ...sup2, ...owner(40, 40, "Second")];
+    answer.feed = [prEvent, failedForward, tailRouted];
+    answer.feedMeta = [
+      meta(prEvent, "supervision"),
+      meta(failedForward, "inbox_auto_forward", "failure_or_alert"),
+      meta(tailRouted, "supervision"),
+    ];
+    await open();
+    await waitForEarlierPages();
+    expect(host.querySelector('[data-testid="inbox-forward-line"]')).not.toBeNull();
+    expect(host.textContent).toContain("Failed");
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("2");
+  });
+
+  it("renders external Inbox deliveries with inbox_item and no todo_forward_status via SentLine with body text visible and keeps them outside when server-locked (#53150)", async () => {
+    const supOpening = (id: string, seq: number, ts: string): Item => ({
+      id, seq, ts, role: "user", kind: "text", text: "Supervise task",
+      source: { kind: "supervision", title: "Supervision" },
+      injected: { kind: "system", state: "supervise", level: "triage", title: "Supervision", line: "Supervision" },
+    });
+    const sup1: Item[] = [
+      supOpening("e-s1-u#0", 20, "2026-12-21T08:23:00Z"),
+      { id: "e-s1-tu#0", seq: 21, ts: "2026-12-21T08:23:05Z", role: "assistant", kind: "tool_use", tool_use_id: "e-sf-1", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: "Check 1 ok" } },
+      { id: "e-s1-tr#0", seq: 22, ts: "2026-12-21T08:23:10Z", role: "user", kind: "tool_result", tool_use_id: "e-sf-1", text: '{"visibility":"silent"}' },
+    ];
+    const sup2: Item[] = [
+      supOpening("e-s2-u#0", 23, "2026-12-21T08:25:00Z"),
+      { id: "e-s2-tu#0", seq: 24, ts: "2026-12-21T08:25:05Z", role: "assistant", kind: "tool_use", tool_use_id: "e-sf-2", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: "Check 2 ok" } },
+      { id: "e-s2-tr#0", seq: 25, ts: "2026-12-21T08:25:10Z", role: "user", kind: "tool_result", tool_use_id: "e-sf-2", text: '{"visibility":"silent"}' },
+    ];
+    const externalUpdate = cardAt("ext-upd-1", "2026-12-21T08:21:00Z", "routed", {
+      from: "assistant",
+      inbox_item: "github:external-update-1",
+      text: "External reviewer posted follow-up notes",
+    });
+    answer.items = [...owner(10, 10, "First"), ...sup1, ...sup2, ...owner(40, 40, "Second")];
+    answer.feed = [externalUpdate];
+    answer.feedMeta = [meta(externalUpdate, "inbox_auto_forward", "unknown")];
+    await open();
+    await waitForEarlierPages();
+
+    // Must render via SentLine with body.text visible (never hijacked into InboxForwardLine / Unknown) and stay outside the fold.
+    const sentLine = host.querySelector('[data-testid="sent-line"]');
+    expect(sentLine).not.toBeNull();
+    expect(sentLine!.textContent).toContain("External reviewer posted follow-up notes");
+    expect(host.querySelector('[data-testid="inbox-forward-line"]')).toBeNull();
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("2");
+    expect(groups()[0]!.textContent).not.toContain("External reviewer posted follow-up notes");
+  });
+});
+
+describe("session-derived assistant chats without explicit assistant prop (#53150)", () => {
+  const DERIVED = "derived-assistant-chat";
+  const AGENT = "coding-agent-control";
+  const derivedRow: Session = {
+    machine_id: MID, session_id: DERIVED, title: "Derived Assistant", cwd: "/example", status: "idle", state: "idle", assistant: true,
+  };
+  const agentRow: Session = {
+    machine_id: MID, session_id: AGENT, title: "Coding Agent", cwd: "/example", status: "idle", state: "idle",
+  };
+  const derivedAssistant = { ...assistant, main_background_folded: true, leaders: [], conversations: [row, derivedRow] };
+  const supRound = (n: number, baseSeq: number, minute: number, summary: string): Item[] => [
+    {
+      id: `drv-s${n}-u#0`, seq: baseSeq, ts: `2026-12-21T08:${String(minute).padStart(2, "0")}:00Z`, role: "user", kind: "text",
+      text: `Supervise task ${n}`, source: { kind: "supervision", title: "Supervision" },
+      injected: { kind: "system", state: "supervise", level: "triage", title: "Supervision", line: "Supervision" },
+    },
+    {
+      id: `drv-s${n}-tu#0`, seq: baseSeq + 1, ts: `2026-12-21T08:${String(minute).padStart(2, "0")}:05Z`, role: "assistant", kind: "tool_use",
+      tool_use_id: `drv-sf-${n}`, tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary },
+    },
+    {
+      id: `drv-s${n}-tr#0`, seq: baseSeq + 2, ts: `2026-12-21T08:${String(minute).padStart(2, "0")}:10Z`, role: "user", kind: "tool_result",
+      tool_use_id: `drv-sf-${n}`, text: '{"visibility":"silent"}',
+    },
+  ];
+
+  function setupSessionFetch(
+    sid: string,
+    pageItems: readonly Item[],
+    expandedRangeItems: readonly Item[] = [],
+  ) {
+    historyExhausted = false;
+    const baseFetch = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/api/v1/assistant")) return Response.json(derivedAssistant);
+      if (url.pathname.endsWith(`/${sid}/items`) && !url.searchParams.has("user_inputs")) {
+        reads.push(url.searchParams);
+        if (url.searchParams.has("from_seq") && url.searchParams.has("through_seq")) {
+          const from = Number(url.searchParams.get("from_seq"));
+          const through = Number(url.searchParams.get("through_seq"));
+          return Response.json({
+            history: "h1",
+            to_seq: pageItems.at(-1)?.seq ?? through,
+            items: expandedRangeItems.filter((it) => it.seq >= from && it.seq <= through),
+          });
+        }
+        return Response.json(readItems(pageItems, url.searchParams, answer.itemMeta));
+      }
+      return baseFetch(input, init);
+    });
+  }
+
+  beforeEach(() => {
+    Object.assign(getState(), { assistant: derivedAssistant });
+    applyCompleteSessions([row, derivedRow, agentRow]);
+    history.replaceState(null, "", `/s/${MID}/${DERIVED}`);
+  });
+
+  it("renders and expands server background_fold items without losing the folded round", async () => {
+    const bgFold: Item = {
+      id: "bg:10:15",
+      seq: 10,
+      ts: "2026-12-21T08:15:00Z",
+      role: "assistant",
+      kind: "fold",
+      fold: {
+        scope: "background",
+        through_seq: 15,
+        items: 6,
+        tools: 2,
+        thoughts: 0,
+        rounds: 2,
+        until: "2026-12-21T08:16:10Z",
+        categories: [{ kind: "supervision", count: 2 }],
+      },
+    };
+    const expandedItems: Item[] = [
+      ...supRound(1, 10, 15, "Server fold check 1 ok"),
+      ...supRound(2, 13, 16, "Server fold check 2 ok"),
+    ];
+    setupSessionFetch(DERIVED, [bgFold, ...owner(20, 40, "Latest")], expandedItems);
+
+    await act(async () => { root.render(<ChatView mid={MID} sid={DERIVED} />); });
+    await waitForPageComplete();
+
+    expect(reads.some((q) => q.get("fold_background") === "1")).toBe(true);
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("2");
+    expect(groups()[0]!.querySelector('[data-testid="background-fold-toggle"]')).not.toBeNull();
+    expect(host.textContent).toContain("Answer to Latest");
+    expect(host.textContent).not.toContain("Supervise task 1");
+
+    await act(async () => { groups()[0]!.querySelector("button")!.click(); });
+    await settle();
+    await act(async () => {
+      await vi.waitFor(() => expect(host.querySelector('[data-server-fold-body="bg:10:15"]')).not.toBeNull(), { timeout: 3_000 });
+    });
+    await settle();
+
+    const rangeRead = reads.find((q) => q.get("from_seq") === "10" && q.get("through_seq") === "15");
+    expect(rangeRead).toBeDefined();
+    expect(rangeRead!.has("fold_background")).toBe(false);
+    const expanded = host.querySelector('[data-server-fold-body="bg:10:15"]');
+    expect(expanded).not.toBeNull();
+    expect(expanded!.querySelectorAll("[data-background-fold-item]")).toHaveLength(2);
+    expect(expanded!.textContent).toContain("Server fold check 1 ok");
+    expect(expanded!.textContent).toContain("Server fold check 2 ok");
+    const firstRoundToggle = expanded!.querySelector("[data-background-fold-item] button") as HTMLButtonElement | null;
+    expect(firstRoundToggle).not.toBeNull();
+    await act(async () => { firstRoundToggle!.click(); });
+    await settle();
+    expect(expanded!.textContent).toContain("Supervise task 1");
+  });
+
+  it("coalesces consecutive supervision rounds into one BackgroundFoldGroup", async () => {
+    const items: Item[] = [
+      ...supRound(1, 10, 11, "Derived check 1 ok"),
+      ...supRound(2, 13, 12, "Derived check 2 ok"),
+      ...supRound(3, 16, 13, "Derived check 3 ok"),
+      ...owner(20, 40, "Status"),
+    ];
+    setupSessionFetch(DERIVED, items);
+
+    await act(async () => { root.render(<ChatView mid={MID} sid={DERIVED} />); });
+    await waitForEarlierPages();
+
+    expect(reads.some((q) => q.get("fold_background") === "1")).toBe(true);
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("3");
+    expect(host.textContent).not.toContain("Derived check 1 ok");
+    expect(host.textContent).toContain("Answer to Status");
+
+    await act(async () => { groups()[0]!.querySelector("button")!.click(); });
+    await settle();
+    const body = host.querySelector("[data-background-fold-body]");
+    expect(body).not.toBeNull();
+    expect(body!.querySelectorAll("[data-background-fold-item]")).toHaveLength(3);
+  });
+
+  it("requests timeline_meta and fold_classes (without legacy fold_background) when a timeline policy is adopted", async () => {
+    placements.value = everyClassInside;
+    const items: Item[] = [
+      ...supRound(1, 10, 11, "Adopted check 1 ok"),
+      ...supRound(2, 13, 12, "Adopted check 2 ok"),
+      ...owner(20, 40, "Adopted status"),
+    ];
+    setupSessionFetch(DERIVED, items);
+
+    await act(async () => { root.render(<ChatView mid={MID} sid={DERIVED} />); });
+    await waitForEarlierPages();
+
+    const pageReads = reads.filter((q) => q.has("turns"));
+    expect(pageReads.length).toBeGreaterThan(0);
+    expect(pageReads.some((q) => q.get("timeline_meta") === "1" && Boolean(q.get("fold_classes")))).toBe(true);
+    expect(pageReads.some((q) => q.has("fold_background"))).toBe(false);
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("2");
+  });
+
+  it("keeps ordinary coding Agent sessions unfolded on the regular chatRows path", async () => {
+    placements.value = everyClassInside;
+    const items: Item[] = [
+      {
+        id: "ag-p1#0", seq: 10, ts: "2026-12-21T08:15:00Z", role: "user", kind: "text",
+        text: "Run quiet patrol", source: { kind: "patrol", title: "Quiet patrol" },
+        injected: { kind: "followup", state: "daily", title: "Quiet patrol", line: "Scheduled patrol" },
+      },
+      { id: "ag-p2#0", seq: 11, ts: "2026-12-21T08:15:05Z", role: "assistant", kind: "text", text: "Coding agent narration stays visible.", narration: true },
+      ...owner(20, 40, "Agent task"),
+    ];
+    history.replaceState(null, "", `/s/${MID}/${AGENT}`);
+    setupSessionFetch(AGENT, items);
+
+    await act(async () => { root.render(<ChatView mid={MID} sid={AGENT} />); });
+    await waitForPageComplete();
+
+    expect(reads.length).toBeGreaterThan(0);
+    expect(reads.some((q) => q.has("fold_background"))).toBe(false);
+    expect(reads.some((q) => q.has("timeline_meta"))).toBe(false);
+    expect(reads.some((q) => q.has("fold_classes"))).toBe(false);
+    expect(groups()).toHaveLength(0);
+    expect(host.querySelectorAll('[data-background-round="patrol"]')).toHaveLength(0);
+    expect(host.textContent).toContain("Coding agent narration stays visible.");
+    expect(host.textContent).toContain("Answer to Agent task");
+  });
 });

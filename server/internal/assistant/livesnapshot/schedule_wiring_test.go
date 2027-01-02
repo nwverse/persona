@@ -20,9 +20,9 @@ func TestScheduleContextWiringKeepsRealSupervisionFacts(t *testing.T) {
 		t.Fatal("general to-do updates must not clear scheduled 502 failures")
 	}
 	for _, want := range []string{
-		"Supervisor: supervisorOf(t)",
-		"facts.FollowedUpAt, facts.ResumedAt = v.FollowedUpAt, v.ResumedAt",
-		"facts.ProgressAt = &v.Progress.At",
+		"Supervisor: todobook.SupervisorOf(t)",
+		"facts.FollowedUpAt, facts.ResumedAt = assistantwire.OptionalTimeFromPtr(v.FollowedUpAt), assistantwire.OptionalTimeFromPtr(v.ResumedAt)",
+		"facts.ProgressAt = assistantwire.OptionalTimeOf(v.Progress.At)",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("context wiring missing %q", want)

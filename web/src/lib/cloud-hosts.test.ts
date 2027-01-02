@@ -6,12 +6,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { formatDate, t } from "../i18n";
 import { ApiError } from "./api";
 import {
+  accountLabel,
   actionLabel,
   actionRequest,
   bindingOf,
   bindRequest,
   cloudFailure,
   cloudRelevant,
+  cloudStateLine,
   confirmBody,
   consoleUrl,
   currentCloud,
@@ -284,5 +286,20 @@ describe("the store", () => {
     answer(1, "stopped");
     await older;
     expect(bindingOf(currentCloud(), "build")?.state).toBe("running");
+  });
+});
+
+describe("what a list says of a server", () => {
+  const now = Date.parse("2027-01-01T12:00:00Z");
+  it("names when an older state was read, and not a fresh one's", () => {
+    expect(cloudStateLine({ state: "running", seen_at: "2027-01-01T11:58:00Z" }, now)).toBe(t("machines-cloud.state_running"));
+    expect(cloudStateLine({ state: "running" }, now)).toBe(t("machines-cloud.state_running"));
+    const old = cloudStateLine({ state: "running", seen_at: "2027-01-01T09:00:00Z" }, now);
+    expect(old).toContain(t("machines-cloud.state_running"));
+    expect(old).not.toBe(t("machines-cloud.state_running"));
+  });
+  it("leaves out an account name that says nothing", () => {
+    const b = (account: string) => ({ account, vendor: "custom", provider: "custom" }) as Parameters<typeof accountLabel>[0];
+    expect([accountLabel(b("default")), accountLabel(b("custom")), accountLabel(b("my-project"))]).toEqual(["", "", "my-project"]);
   });
 });

@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -202,7 +204,7 @@ func TestOutsideClaudeSendNotTaken(t *testing.T) {
 	writeOutsideClaude(t, home, sidA, "cli", "idle", inbox, nil)
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	_, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "still there?", "client_msg_id": "m-1"})
-	if !maybeDelivered(err) || !strings.Contains(err.Error(), "还没有收下") || refusalCode(err) != peerUnconfirmed {
+	if !sessionexec.MaybeDelivered(err) || !strings.Contains(err.Error(), "还没有收下") || refusalCode(err) != peerUnconfirmed {
 		t.Fatalf("held message: %v", err)
 	}
 	if len(inbox.users()) != 1 {
@@ -228,7 +230,7 @@ func TestOutsideClaudeSendHeldInBypassMode(t *testing.T) {
 	writeOutsideClaude(t, home, sidA, "claude-desktop-3p", "idle", inbox, nil)
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	_, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "still there?", "client_msg_id": "m-1"})
-	if !maybeDelivered(err) || refusalCode(err) != peerHeld {
+	if !sessionexec.MaybeDelivered(err) || refusalCode(err) != peerHeld {
 		t.Fatalf("held in bypass mode: %v (code %q)", err, refusalCode(err))
 	}
 	// The same session taking it (approved at once, or crossSessionInbound accept): an ordinary success.
@@ -264,6 +266,7 @@ func TestOutsideClaudeStatesBypassOnlyForTheOwner(t *testing.T) {
 	if h := envelopeHead(t, inbox, 0); h != owner {
 		t.Errorf("the owner's message to a bypass session: %q", h)
 	}
+	shortPeerWait(t, 500*time.Millisecond) // the next ones are held: each waits all of it
 	for i, params := range []map[string]any{
 		{"text": "a worker's report"},
 		{"text": "claims bypass", "from_mode": "bypass"},
@@ -282,6 +285,7 @@ func TestOutsideClaudeStatesBypassOnlyForTheOwner(t *testing.T) {
 	if h := envelopeHead(t, inbox, 6); h != bare || refusalCode(err) != peerHeld {
 		t.Errorf("unmarked Stop: %q, %v", h, err)
 	}
+	shortPeerWait(t, 2*time.Second)
 	_, err = request(t, n, nodeproto.OwnerInterrupt, map[string]any{"session_id": sidA})
 	if h := envelopeHead(t, inbox, 7); h != owner || err != nil {
 		t.Errorf("owner Stop: %q, %v", h, err)
@@ -306,7 +310,7 @@ func TestOutsideClaudeOwnerClassFromNewestCopy(t *testing.T) {
 	n, _, home := herdrNode(t)
 	noPaneEnv(t)
 	old := modeTranscript(t, home, filepath.Join(home, "old"), "default")
-	if got := n.transcriptPath(sidA); got != old {
+	if got := n.TranscriptPath(sidA); got != old {
 		t.Fatalf("old path %q, got %q", old, got)
 	}
 	current := modeTranscript(t, home, filepath.Join(home, "current"), "bypassPermissions")
@@ -335,7 +339,7 @@ func TestOutsideClaudeDiscardedIsNotHeld(t *testing.T) {
 	writeOutsideClaude(t, home, sidA, "cli", "idle", inbox, nil)
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	_, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "dropped there", "owner_input": true})
-	if !maybeDelivered(err) || refusalCode(err) != peerUnconfirmed {
+	if !sessionexec.MaybeDelivered(err) || refusalCode(err) != peerUnconfirmed {
 		t.Fatalf("a dropped message: %v (code %q)", err, refusalCode(err))
 	}
 }
@@ -429,9 +433,9 @@ func TestOutsideClaudeSendRefusals(t *testing.T) {
 // client_msg_id, while another Claude session's message with the same words is not.
 func TestEchoTiesAPeerSend(t *testing.T) {
 	t0 := time.Now()
-	var l echoLog
-	l.expect(echoRecord{SessionID: "s", ClientMsgID: "P", Text: "reply with OK", SentAt: t0, AfterSeq: 1})
-	l.expect(echoRecord{SessionID: "s", ClientMsgID: "Q", Text: "and then stop", SentAt: t0, AfterSeq: 1})
+	var l transcriptindex.EchoLog
+	l.Expect(transcriptindex.EchoRecord{SessionID: "s", ClientMsgID: "P", Text: "reply with OK", SentAt: t0, AfterSeq: 1})
+	l.Expect(transcriptindex.EchoRecord{SessionID: "s", ClientMsgID: "Q", Text: "and then stop", SentAt: t0, AfterSeq: 1})
 	peer := func(uuid, from, body string) string {
 		return `{"type":"user","uuid":"` + uuid + `","timestamp":"` + t0.Add(time.Second).UTC().Format(time.RFC3339Nano) +
 			`","isMeta":true,"message":{"role":"user","content":"Another Claude session sent a message:\n<cross-session-message from-name=\"` +
@@ -445,8 +449,8 @@ func TestEchoTiesAPeerSend(t *testing.T) {
 		peer("p1", "Persona", "reply with OK"),
 		queued,
 	)
-	l.match("s", echoInTranscript, items)
-	sameTags(t, l.tag("s", echoInTranscript, items), map[string]string{"p1#0": "P", "q1#0": "Q"})
+	l.Match("s", transcriptindex.EchoInTranscript, items)
+	sameTags(t, l.Tag("s", transcriptindex.EchoInTranscript, items), map[string]string{"p1#0": "P", "q1#0": "Q"})
 }
 
 // A mode or effort change for a Claude outside Persona's terminals is refused with a reason that says where to change

@@ -324,3 +324,88 @@ func TestVerifyReadonlyReportBoundMatrix(t *testing.T) {
 		t.Fatal("wrong worker PID must fail closed")
 	}
 }
+
+type fakeAssistantBridgeRuntime struct {
+	bin, dir        string
+	preCompactPath  string
+	preCompactStore *PreCompactStore
+	rootStore       *AssistantRootStore
+	contextWindow   int
+}
+
+func (r *fakeAssistantBridgeRuntime) NodeInfo() (string, string)        { return r.bin, r.dir }
+func (r *fakeAssistantBridgeRuntime) PreCompactPath() string            { return r.preCompactPath }
+func (r *fakeAssistantBridgeRuntime) PreCompactStore() *PreCompactStore { return r.preCompactStore }
+func (r *fakeAssistantBridgeRuntime) AssistantRootStore() *AssistantRootStore {
+	return r.rootStore
+}
+func (r *fakeAssistantBridgeRuntime) ContextWindowLookup(string, int, int) int {
+	return r.contextWindow
+}
+
+func TestWireAssistantBridgeBindings(t *testing.T) {
+	if got := NewAssistantBridgeBindings(nil, nil, nil, nil); got != nil {
+		t.Fatalf("empty NewAssistantBridgeBindings = %v, want nil", got)
+	}
+	if got := (*AssistantBridgeBindings)(nil).ReadonlyPolicy(); got != nil {
+		t.Fatalf("nil bindings ReadonlyPolicy = %v, want nil", got)
+	}
+
+	dir := t.TempDir()
+	sid := IDPrefix + "44444444-5555-4666-8777-888888888888"
+	restore := &fakeAssistantRestoreHost{
+		enabled:       true,
+		rootsPath:     filepath.Join(dir, "run", AssistantRootsFile),
+		authoritative: map[string]bool{sid: true},
+		cwds:          map[string]string{sid: dir},
+	}
+	readonly := &fakeReadonlyHost{
+		enabled:           true,
+		dispatchReadonly:  map[string]bool{sid: true},
+		runtimePIDSession: map[int]string{7777: sid},
+	}
+	runtime := &fakeAssistantBridgeRuntime{
+		bin:           "/usr/local/bin/persona",
+		dir:           dir,
+		rootStore:     &AssistantRootStore{},
+		contextWindow: 200000,
+	}
+	policy := &cursorTestReadonlyPolicy{allowAllPaths: true}
+
+	bindings := NewAssistantBridgeBindings(restore, readonly, runtime, policy)
+	if bindings.ReadonlyPolicy() != policy {
+		t.Fatal("ReadonlyPolicy did not return bound policy")
+	}
+
+	var cur *AssistantBridgeBindings = bindings
+	b := &ACPBridge{}
+	WireAssistantBridge(b, func() *AssistantBridgeBindings { return cur })
+
+	if bin, gotDir := b.nodeInfo(); bin != runtime.bin || gotDir != runtime.dir {
+		t.Fatalf("nodeInfo = (%q, %q), want (%q, %q)", bin, gotDir, runtime.bin, runtime.dir)
+	}
+	if !b.asstEnabled() || !b.isRuntimeAssistant(sid) {
+		t.Fatal("assistant enabled / runtime assistant check failed")
+	}
+	if !b.verifyReadonlyReportCaller(sid, "", 7777, false) {
+		t.Fatal("verifyReadonlyReportCaller rejected valid caller")
+	}
+	if got := b.contextWindowLookup("opus", 0, 0); got != 200000 {
+		t.Fatalf("contextWindowLookup = %d, want 200000", got)
+	}
+	if !b.readonlyPolicy.PathAllowed(dir, filepath.Join(dir, "a.go"), dir, false) {
+		t.Fatal("readonlyPolicy did not forward to bound policy")
+	}
+
+	// Unbound bridge fails closed.
+	cur = nil
+	if b.asstEnabled() || b.isRuntimeAssistant(sid) || b.verifyReadonlyReportCaller(sid, "", 7777, true) {
+		t.Fatal("unbound bridge did not fail closed")
+	}
+	if b.readonlyPolicy.PathAllowed(dir, filepath.Join(dir, "a.go"), dir, false) {
+		t.Fatal("unbound readonlyPolicy did not fail closed")
+	}
+	if err := b.bindAssistantRoot(7777, sid, dir, func() bool { return true }); !errors.Is(err, errAssistantDisabled) {
+		t.Fatalf("unbound bindAssistantRoot = %v, want errAssistantDisabled", err)
+	}
+}

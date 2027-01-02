@@ -6,6 +6,7 @@ import type { SessionClearSupport } from "./session-clear-support-wire";
 import type { UsageCard } from "./tokens";
 import type { RuleSuggestion } from "./rule-suggestion";
 import type { VoiceLintReport } from "./voice-lint-wire";
+import type { PermissionMigrationView, PermissionPolicyProjection } from "./permission-policy";
 // The hub's wire types (docs/protocol/protocol.md). Only the fields the web client reads.
 
 /** Frozen Session.state and the host-state filters on older paging endpoints. */
@@ -37,6 +38,12 @@ export interface Machine {
   herdr_version?: string;
   node_version?: string;
   session_image_preview?: boolean;
+  /** The node's in-app remote URL browser (preview_url_v1). Older hubs omit it. */
+  preview_url?: boolean;
+  /** The node manages cookies for the remote URL browser profiles (remote_browser_cookies_v1). Older hubs omit it. */
+  remote_browser_cookies?: boolean;
+  /** The node's preview WebRTC media path (preview_webrtc_v1). Older hubs omit the field. */
+  preview_webrtc?: boolean;
   /** Clear Context support on this computer. Older hubs omit the field. */
   session_clear?: SessionClearSupport;
   node_mismatch?: boolean;
@@ -79,7 +86,7 @@ export interface Machine {
     enabled: boolean; installed?: boolean; daemon?: boolean; ready?: boolean; accessibility?: string; screen_recording?: string;
     desktop?: string; screen_sharing?: boolean; note?: string;
   };
-  /** ego lite (the hub's extension ego, docs/plans/plan-ego-browser.md): only while the extension is on and it is a Mac. */
+  /** ego lite (the hub's extension ego, docs/plans/plan-ego-browser.md): while the extension is on for a Mac, a Linux CDP computer or a capable Windows computer. */
   browser?: import("./browser").MachineBrowser;
   /** iPhone control (the hub's extension iphone, docs/extensions/iphone.md): only while the extension is on and the bridge runs on its system (macOS, Linux). */
   iphone?: import("./iphone").MachineIPhone;
@@ -90,6 +97,16 @@ export interface Machine {
   /** Switching this ssh computer to Persona Link (#10662): set by a manager that can, for its ssh computers and for an
    *  hour after a switch ended; absent from older hubs, which then offer nothing. */
   link_switch?: MachineLinkSwitch;
+  /** File transfer switch (docs/protocol/file-transfer.md): off until the user turns it on; `inbox` is its receive
+   *  folder while on. Absent from older managers, which clients read as off. */
+  file_transfer?: MachineFileTransfer;
+}
+
+/** A computer's file transfer switch (`proto.MachineFileTransfer`): off until turned on; `inbox` is its receive
+ *  folder while enabled. */
+export interface MachineFileTransfer {
+  enabled?: boolean;
+  inbox?: string;
 }
 
 /** `Machine.orca_chat_starts` (#17650, `proto.OrcaChatStarts`): a closed set; a later value reads as absent. */
@@ -115,7 +132,11 @@ export interface MeshHub {
   name: string;
   online?: boolean;
   self?: boolean;
+  center?: boolean;
   endpoints?: string[];
+  tls_port?: number;
+  fp?: string;
+  fp_next?: string;
 }
 
 /** A plan or task list a folded call wrote (the hub keeps it with the fold, transcript.foldTaskSnapshots): `replace:
@@ -214,6 +235,9 @@ export interface SessionCapabilities {
   approve?: boolean;
   /** A queue edit is refused (queue_changed) when the queue is not its expected_queue, with nothing changed. */
   queue_expected?: boolean;
+  queue_revision?: string;
+  /** A failed queue read cannot confirm dequeue. */
+  queue_unverified?: boolean;
   /** This session can receive replies to its native async questions. */
   answer_questions?: boolean;
   /** Native async question capability hint; absent falls back to descriptor/legacy Codex predicate. */
@@ -298,7 +322,7 @@ export interface Closeout {
   checked?: { merged?: string; deployed?: string };
 }
 
-/** Settings › Session triage (GET / PUT /agents/triage): all off until the user turns them on. */
+/** Settings › Session triage (GET / PUT /agents/triage): most switches are off until enabled. */
 export interface TriageSwitches {
   enabled: boolean;
   auto_continue: boolean;
@@ -315,6 +339,8 @@ export interface TriageSwitches {
   reply_reminder?: boolean;
   /** How long after the user saw it the reminder goes out, in minutes (the hub's default when absent). */
   reply_reminder_minutes?: number;
+  /** Independent of `enabled`. New managers send false by default. Omission on older managers means true. */
+  transient_retry?: boolean;
 }
 
 /** A port an agent's processes listen on that answers HTTP (docs/operations/ports.md): its dev server. */
@@ -680,8 +706,13 @@ export interface Session {
 
 export interface SessionBot {
   id: string;
+  /** Its owner keeps it to Orca (lib/bot-blocked.ts). Absent says nothing. */
+  blocked?: boolean;
   name?: string;
   home?: boolean;
+  /** Nobody has named this chat (#50238): the title is only the word its app shows for one, "Home" or "Grok Chat". Never
+   *  told by the words themselves, which can be a name somebody gave. Absent from an older hub. */
+  untitled?: boolean;
 }
 
 /** Lightweight Conversation Topics rollup attached to an assistant conversation row when a durable board exists
@@ -1365,13 +1396,28 @@ export interface SenderOption {
 
 /** The outgoing message of one send/reply call, as the node's gate read it. Every field is optional. */
 export interface ApprovalMessagePreview {
+  channel?: string;
+  operation?: string;
   target_name?: string;
   target_id?: string;
   target_kind?: "group" | "dm" | "topic" | "";
+  subject?: string;
+  reply_to?: string;
+  reply_preview?: string;
   mentions?: string[];
+  attachments?: string[];
+  sender_key?: string;
+  sender_label?: string;
+  sender_identity?: string;
+  body_format?: string;
   body?: string;
+  body_sha256?: string;
+  editable?: boolean;
   /** True only when `body` was cut at the transport cap. */
   truncated?: boolean;
+  truncation_reason?: string;
+  /** Original rune count when known; absent when extraction was incomplete. */
+  original_runes?: number;
 }
 
 /** Static display facts from the node's examination of the submitted command. */
@@ -1384,7 +1430,13 @@ export interface GatedCommandSummary {
   local_files?: boolean;
 }
 
+/** Closed set of server-authenticated outward review states (proto.OutboundReviewState). Every non-message state
+ *  stays fail-closed: `message` needs a canonical preview or editable draft, `external_operation_complete` needs a
+ *  non-blank summary, and the remaining states never allow. */
+export type OutboundReviewState = "message" | "external_operation_complete" | "external_operation_incomplete" | "opaque_agent_proxy" | "unknown";
+
 export interface Interaction {
+  bot?: SessionBot;
   native_question_indices?: number[];
   question_source_unavailable?: boolean;
   /** A card to read: only the place that asked takes its answer. */
@@ -1435,6 +1487,9 @@ export interface Interaction {
   outward_write?: boolean;
   /** The decision class from a trusted server-produced card. Older servers can omit it. */
   decision_class?: string;
+  /** Server-authenticated outward review state (proto.OutboundReviewState); absent on older hubs. Explicit null and
+   *  unrecognized values decode to `unknown` and fail closed. */
+  outbound_review_state?: OutboundReviewState | string | null;
   /** The outgoing text the server lets the user edit before Allow, only for an eligible outbound send/reply card. */
   editable_text?: string;
   /** Manager-prepared sender choices for an outbound approval card, and the initial default matching the owner's configured channel identity (never auto-promoted from bot to user or to another connector's personal option). */
@@ -1553,8 +1608,22 @@ export interface Delegate {
   deadline?: string;
 }
 
+/** Whose subscription quota a launcher's sessions draw on, resolved by the hub's manager as dispatch does. Empty: a paid
+ *  API, or a gateway no usage source reads. Absent: a manager that does not say. */
+export interface LauncherQuotaRoute {
+  /** The usage source of its gateway (`UsageAccount.seats[].source`). */
+  source?: string;
+  /** The provider whose accounts serve it; "auto": the launcher's own. */
+  provider?: string;
+  /** A model ID → the name its use is counted under: a window's `model`, or a provider. */
+  model_pools?: Record<string, string>;
+  /** The accounts the computer itself is signed in to. */
+  local?: boolean;
+}
+
 export interface Launcher {
   name: string;
+  quota_route?: LauncherQuotaRoute;
   /** A verified separate runtime channel, independent of ordinary Assistant support. */
   supervision_policy?: boolean;
   /** A verified built-in companion enforcing Persona's Inbox origin attestation and isolation policy. */
@@ -1858,13 +1927,23 @@ export interface AssistantInfo extends TodoReadMetadata {
   permission_tier_explicit?: boolean;
   /** Supported canonical permission tiers advertised by the manager (omitted on older 3-tier managers). */
   permission_tiers?: string[];
+  /** Canonical 3 + 1 permission policy projected by the server (omitted by older managers). */
+  permission_policy?: PermissionPolicyProjection;
+  /** Migration projection beside the canonical policy (omitted by older managers). */
+  permission_migration?: PermissionMigrationView;
+  /** Derived legacy fields the server keeps consistent beside the canonical policy. */
+  default_permission_mode?: string;
+  orchestration_policy?: string;
+  permission_tier_migration_hint?: string;
+  legacy_mixed?: boolean;
+  reconciliation_required?: boolean;
   verify_drawer?: UILabChoice;
   review_report?: UILabChoice;
-  health_main_chat?: UILabChoice;
   sidebar_keep_place?: UILabChoice;
   code_projects?: UILabChoice;
   kb_topic_tree?: UILabChoice;
   side_workspace?: UILabChoice;
+  extension_conversation?: UILabChoice;
   session_insights?: UILabChoice;
   selection_menu?: UILabChoice;
   /** Hide the pinned Focused/Full log switch bar in direction conversations (#33228); null until a choice is saved. */

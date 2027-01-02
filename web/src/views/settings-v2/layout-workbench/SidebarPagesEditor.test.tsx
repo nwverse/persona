@@ -4,7 +4,7 @@
 // protection, legacy Hub degradation, and PreviewSidebar synchronization).
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../../../i18n";
 import { setPairedToken } from "../../../lib/api";
 import * as extensionSlots from "../../../lib/extension-slots";
@@ -209,6 +209,9 @@ async function connectHub(opts: {
   await flush();
   return { fetchSpy, patchCalls, putCalls, getOmitted: () => omitted, getEnabled: () => enabled };
 }
+
+// What sends a page's change to the hub is a chunk of its own, loaded with the first change.
+beforeAll(() => import("../../../lib/navigation-sync"), 60_000);
 
 beforeEach(async () => {
   localStorage.clear();

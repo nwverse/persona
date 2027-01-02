@@ -197,33 +197,27 @@ func (c *Component) AdoptChannelStart(machine, session, contribution, replyTo, t
 	return machine, session, "", true
 }
 
-// AdoptFeishuStart is the one-line replacement for the legacy built-in Feishu
-// new-conversation binding; it keeps the assistant root line ratchet flat while
-// vouching the first turn in the recovery ledger.
-func (c *Component) AdoptFeishuStart(machine, session, messageID, text, targetKind string, owner bool) (m, s, kind, probe string) {
-	if owner {
-		go c.RecordChannelFirstTurn(context.Background(), machine, session, channel.ClientMsgID(channel.Feishu, messageID), text)
-	}
-	return machine, session, targetKind, ""
-}
-
 // RecordChannelFirstTurn vouches a channel conversation's first message in the
 // recovery ledger. Start can return before the node lists the new session, so the
 // idempotent RecordOwner/adopt path is retried briefly and the durable row is
 // verified before stopping. It runs detached so dispatch is not delayed.
 func (c *Component) RecordChannelFirstTurn(ctx context.Context, machine, session, clientID, text string) {
-	c.recordFirstTurn(ctx, machine, session, clientID, text, nil, false)
+	c.recordFirstTurn(ctx, machine, session, clientID, text, db.TurnExecutionConfig{}, false)
 }
 
-func (c *Component) recordFirstTurn(ctx context.Context, machine, session, clientID, text string, params map[string]any, system bool) {
+func (c *Component) recordFirstTurn(ctx context.Context, machine, session, clientID, text string, config db.TurnExecutionConfig, system bool) {
 	if c.ledger() == nil || machine == "" || session == "" || clientID == "" {
 		return
+	}
+	record := Ledger.RecordFirstOwnerTurnInput
+	if system {
+		record = Ledger.RecordSystemTurnInput
 	}
 	deadline := time.Now().Add(20 * time.Second)
 	delay := 500 * time.Millisecond
 	for {
 		recordCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		c.recordTurn(recordCtx, machine, session, clientID, text, params, system)
+		c.recordTurn(recordCtx, machine, session, clientID, text, config, record)
 		cancel()
 		store, ok := c.host.Store().(turnExecutionExistence)
 		if ok {

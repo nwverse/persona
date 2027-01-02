@@ -5,11 +5,11 @@ import { parse, type Route } from "../router";
 import type { LongFrameEntry } from "./frames";
 import { FLUSH_MS } from "./sender";
 import type { SendReply, WebSpan } from "./sender";
-import { CLOCK_DRIFT_MS, NAME_WINDOW_MS, PROBE_MS, startRum, SWITCH_MAX_MS, TYPING_PAUSE_MS, type RumDeps } from "./rum";
+import { CLOCK_DRIFT_MS, NAME_WINDOW_MS, PROBE_MS, startRum, SWITCH_MAX_MS, TYPING_PAUSE_MS, type RumDeps, type SdkTraceBridge } from "./rum";
 
 type HubMsg = Record<string, unknown>;
 
-function harness(opts: { ratio?: number; reply?: SendReply; build?: string; sdk?: boolean; idle?: boolean; link?: RumDeps["link"]; status?: (url: string) => number } = {}) {
+function harness(opts: { ratio?: number; reply?: SendReply; build?: string; sdk?: boolean; sdkTrace?: SdkTraceBridge; idle?: boolean; link?: RumDeps["link"]; status?: (url: string) => number } = {}) {
   let t = 1_000;
   let slept = 0; // how far the wall clock got ahead of the page's
   let ids = 0;
@@ -87,6 +87,7 @@ function harness(opts: { ratio?: number; reply?: SendReply; build?: string; sdk?
     pathPattern,
     build: opts.build,
     sdk: () => opts.sdk ?? false,
+    sdkTrace: opts.sdkTrace,
     link: opts.link,
     crumb: (op, status) => crumbs.push(`${op} ${status}`),
     errorContext: (fn) => (context = fn),
@@ -439,5 +440,203 @@ describe("the layout probe", () => {
     const quiet = harness({ idle: false });
     await quiet.advance(2 * PROBE_MS + FLUSH_MS);
     expect(quiet.spans().filter((s) => s.kind === "probe")).toHaveLength(0);
+  });
+});
+
+describe("dual-stack Sentry + RUM trace linking", () => {
+  it("links chat.send, chat.reply, and long_frame to Sentry's captureFetch trace_id and avoids duplicate traceparent/http spans", async () => {
+    const el = page(`<main><button data-testid="composer-send" id="send">Send</button></main>`);
+    const initialTrace = "1".repeat(32);
+    const requestTrace = "2".repeat(32);
+    const sentryRouteSpan = "a".repeat(16);
+    const h = harness({
+      sdk: true,
+      sdkTrace: {
+        trace: (kind) => (kind === "view" ? { traceId: initialTrace, parentSpanId: sentryRouteSpan, sampled: true } : { traceId: initialTrace, sampled: true }),
+        captureFetch: (run) => ({ result: run(), trace: { traceId: requestTrace, sampled: true } }),
+      },
+    });
+    await h.advance(0);
+    await h.press(el("send"));
+    await h.fetch("/api/v1/sessions/mac-1/sess-1/messages", { method: "POST" });
+    h.longFrame({ startTime: h.now() - 5, duration: 90, blockingDuration: 40 });
+    await h.advance(40);
+    h.hub("message_send_state", { machine_id: "mac-1", session_id: "sess-1", client_msg_id: "c-1", state: "processing" });
+    await h.advance(120);
+    h.hub("delta", { machine_id: "mac-1", session_id: "sess-1" });
+    await h.advance(FLUSH_MS);
+
+    const spans = h.spans();
+    const send = spans.find((s) => s.name === "chat.send")!;
+    const reply = spans.find((s) => s.name === "chat.reply")!;
+    const lf = spans.find((s) => s.kind === "long_frame")!;
+    expect(send).toMatchObject({ kind: "op", trace_id: requestTrace, status: "ok" });
+    expect(send.parent_id).toBeUndefined();
+    expect(reply).toMatchObject({ kind: "op", trace_id: requestTrace, parent_id: send.span_id, status: "ok" });
+    expect(lf).toMatchObject({ kind: "long_frame", trace_id: requestTrace, parent_id: send.span_id });
+    expect(spans.filter((s) => s.kind === "http" || s.kind === "page")).toEqual([]);
+    expect(h.requests[0]!.headers.get("traceparent")).toBeNull();
+    expect(h.requests[0]!.headers.get("X-Client-Request-Id")).toBeNull();
+  });
+
+  it("rebinds reused chat.switch to the new Sentry navigation trace and links composer.input to sdkTrace", async () => {
+    const el = page(`<aside data-sidebar-root><a href="/s/mac-1/sess-2" id="row">Chat</a></aside><main><textarea data-composer-input id="c"></textarea></main>`);
+    let activeTrace = "3".repeat(32);
+    let activeParent: string | undefined = "b".repeat(16);
+    const h = harness({
+      sdk: true,
+      sdkTrace: {
+        trace: () => ({ traceId: activeTrace, parentSpanId: activeParent, sampled: true }),
+      },
+    });
+    await h.advance(0);
+
+    // Pointer down starts under old route trace; route change switches to new Sentry navigation trace.
+    await h.press(el("row"));
+    activeTrace = "4".repeat(32);
+    activeParent = "c".repeat(16);
+    h.go("/s/mac-1/sess-2", "view=chat");
+    h.hub("items", { machine_id: "mac-1", session_id: "sess-2", items: [] });
+    await h.advance(200);
+
+    // Composer typing has no HTTP request, yet shares Sentry's active trace context.
+    activeTrace = "5".repeat(32);
+    activeParent = undefined;
+    h.fire(el("c"), "keydown", { key: "a" });
+    await h.advance(TYPING_PAUSE_MS + FLUSH_MS);
+
+    const spans = h.spans();
+    const sw = spans.find((s) => s.name === "chat.switch")!;
+    const typing = spans.find((s) => s.name === "composer.input")!;
+    expect(sw).toMatchObject({ trace_id: "4".repeat(32), parent_id: "c".repeat(16), status: "ok" });
+    expect(typing).toMatchObject({ trace_id: "5".repeat(32), status: "ok" });
+    expect(typing.parent_id).toBeUndefined();
+  });
+
+  it("parents unowned long_frame and layout probe to Sentry's reported route span without emitting a duplicate page span", async () => {
+    page(`<main><div><textarea data-composer-input></textarea></div></main>`);
+    const sentryRouteTrace = "6".repeat(32);
+    const sentryRouteSpan = "d".repeat(16);
+    const h = harness({
+      sdk: true,
+      idle: true,
+      sdkTrace: {
+        trace: (kind) => (kind === "view" ? { traceId: sentryRouteTrace, parentSpanId: sentryRouteSpan, sampled: true } : { traceId: "7".repeat(32), sampled: true }),
+      },
+    });
+    await h.advance(0);
+    h.longFrame({ startTime: h.now(), duration: 95, blockingDuration: 45 });
+    await h.advance(PROBE_MS + FLUSH_MS);
+    h.go("/s/mac-1/sess-2", "view=chat");
+    await h.advance(FLUSH_MS);
+
+    const spans = h.spans();
+    expect(spans.filter((s) => s.kind === "page")).toEqual([]);
+    const lf = spans.find((s) => s.kind === "long_frame")!;
+    const probe = spans.find((s) => s.kind === "probe")!;
+    expect(lf).toMatchObject({ trace_id: sentryRouteTrace, parent_id: sentryRouteSpan });
+    expect(probe).toMatchObject({ trace_id: sentryRouteTrace, parent_id: sentryRouteSpan, name: "layout" });
+  });
+
+  it("promotes a reported fallback page span so long_frame and probe always carry a valid parent_id when Sentry has no reported route span", async () => {
+    page(`<main><div><textarea data-composer-input></textarea></div></main>`);
+    const h = harness({ sdk: true, idle: true });
+    // Fire a long_frame BEFORE hello/ratioKnown resolves to cover view.buffer flushing in decideView().
+    h.longFrame({ startTime: h.now(), duration: 85, blockingDuration: 35 });
+    await h.advance(0);
+    h.longFrame({ startTime: h.now(), duration: 90, blockingDuration: 40 });
+    await h.advance(PROBE_MS + FLUSH_MS);
+    // Navigating ends the view and flushes the promoted fallback page span.
+    h.go("/s/mac-1/sess-2", "view=chat");
+    await h.advance(FLUSH_MS);
+
+    const spans = h.spans();
+    const pages = spans.filter((s) => s.kind === "page");
+    const lfs = spans.filter((s) => s.kind === "long_frame");
+    const probes = spans.filter((s) => s.kind === "probe");
+    expect(pages).toHaveLength(1);
+    expect(lfs).toHaveLength(2);
+    expect(probes).toHaveLength(1);
+    const fallbackPage = pages[0]!;
+    expect(fallbackPage.trace_id).toMatch(/^[0-9a-f]{32}$/);
+    expect(fallbackPage.span_id).toMatch(/^[0-9a-f]{16}$/);
+    for (const s of [...lfs, ...probes]) {
+      expect(s.trace_id).toBe(fallbackPage.trace_id);
+      expect(s.parent_id).toBe(fallbackPage.span_id);
+    }
+  });
+
+  it("adopts Sentry traceId on the fallback page span when sdkTrace has no parentSpanId, and flushes it on pagehide", async () => {
+    page(`<main><div><textarea data-composer-input></textarea></div></main>`);
+    const sentryTrace = "9".repeat(32);
+    const h = harness({
+      sdk: true,
+      idle: true,
+      sdkTrace: {
+        trace: () => ({ traceId: sentryTrace, sampled: true }),
+      },
+    });
+    await h.advance(0);
+    h.longFrame({ startTime: h.now(), duration: 92, blockingDuration: 42 });
+    await h.advance(PROBE_MS + FLUSH_MS);
+    window.dispatchEvent(new Event("pagehide"));
+    await h.advance(0);
+
+    const spans = h.spans();
+    const pages = spans.filter((s) => s.kind === "page");
+    const lfs = spans.filter((s) => s.kind === "long_frame");
+    const probes = spans.filter((s) => s.kind === "probe");
+    expect(pages).toHaveLength(1);
+    expect(lfs).toHaveLength(1);
+    expect(probes).toHaveLength(1);
+    expect(pages[0]!.trace_id).toBe(sentryTrace);
+    expect(pages[0]!.status).toBe("hidden");
+    expect(lfs[0]).toMatchObject({ trace_id: sentryTrace, parent_id: pages[0]!.span_id });
+    expect(probes[0]).toMatchObject({ trace_id: sentryTrace, parent_id: pages[0]!.span_id });
+  });
+
+  it("ignores malformed or all-zero IDs from sdkTrace so emitted spans always satisfy hub OTel hex rules", async () => {
+    page(`<main><div><textarea data-composer-input></textarea></div></main>`);
+    const validTrace = "e".repeat(32);
+    const h = harness({
+      sdk: true,
+      idle: true,
+      sdkTrace: {
+        trace: () => ({ traceId: validTrace, parentSpanId: "0".repeat(16), sampled: true }),
+      },
+    });
+    await h.advance(0);
+    h.longFrame({ startTime: h.now(), duration: 88, blockingDuration: 38 });
+    await h.advance(FLUSH_MS);
+    h.go("/s/mac-1/sess-2", "view=chat");
+    await h.advance(FLUSH_MS);
+
+    const spans = h.spans();
+    const fallbackPage = spans.find((s) => s.kind === "page")!;
+    const lf = spans.find((s) => s.kind === "long_frame")!;
+    expect(fallbackPage.trace_id).toBe(validTrace);
+    expect(lf.trace_id).toBe(validTrace);
+    expect(lf.parent_id).toBe(fallbackPage.span_id);
+    expect(lf.parent_id).not.toBe("0".repeat(16));
+  });
+
+  it("drops view-scoped spans and operations when sdkTrace marks the active Sentry trace unsampled", async () => {
+    const el = page(`<main><button data-testid="composer-send" id="send">Send</button></main>`);
+    const h = harness({
+      sdk: true,
+      idle: true,
+      sdkTrace: {
+        trace: () => ({ traceId: "8".repeat(32), sampled: false }),
+        captureFetch: (run) => ({ result: run(), trace: { traceId: "8".repeat(32), sampled: false } }),
+      },
+    });
+    await h.advance(0);
+    await h.press(el("send"));
+    await h.fetch("/api/v1/sessions/mac-1/sess-1/messages", { method: "POST" });
+    h.hub("message_send_state", { machine_id: "mac-1", session_id: "sess-1", client_msg_id: "c-1", state: "processing" });
+    await h.advance(200);
+    h.longFrame({ startTime: h.now(), duration: 95, blockingDuration: 45 });
+    await h.advance(PROBE_MS + FLUSH_MS);
+    expect(h.spans()).toEqual([]);
   });
 });

@@ -2,8 +2,8 @@ package assistant
 
 import (
 	"context"
-	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
@@ -89,39 +89,36 @@ func (s *Service) spaceSlugAt(ctx context.Context, m Device, cwd string) string 
 	return cat.OwnerSpaceSlug(identity.NodePath(cwd)).Slug
 }
 
-// checkPlanDirectory checks the submitted directory before saving a plan. An
-// offline computer can be the only candidate when the task should wait for
-// it to reconnect. Automatic placement cannot verify directories there.
+// checkPlanDirectory collects the task's placement and directory facts; managedworkspace owns the decision.
 func (s *Service) checkPlanDirectory(ctx context.Context, t PlanTask) error {
-	if t.Cwd == "" || t.Workspace != nil && t.Workspace.Mode != workspaceNone {
-		return nil
+	mode := ""
+	if t.Workspace != nil {
+		mode = t.Workspace.Mode
 	}
-	var target Device
-	if t.Machine != "" {
-		target, _ = s.machineByName(ctx, t.Machine)
-	} else {
-		for _, d := range s.devices(ctx) {
-			if !d.Reachable {
-				continue
-			}
-			if _, _, err := s.machineMatchesPlacementConstraints(ctx, t, d); err != nil {
-				continue
-			}
-			if target.ID != "" {
-				return nil // another online computer could have the directory
-			}
-			target = d
-		}
-	}
-	if !target.Reachable || (strings.HasPrefix(t.Cwd, "~") && target.Home == "") {
-		return nil
-	}
-	dir := proto.ExpandHome(t.Cwd, target.Home)
-	// An inferred container uses its prepared directory instead of the submitted cwd.
-	if s.taskDirectoryStatus(ctx, target.ID, dir) == "directory_missing" && !s.canInferContainerWorkspace(ctx, t) {
-		return i18n.Err("assistant-tasks.placement_directory_missing", i18n.Args{
-			"directory": dir, "machine": firstNonEmpty(target.Name, target.ID),
-		})
-	}
-	return nil
+	return managedworkspace.CheckPlanDirectory(ctx, t.Cwd, t.Machine, mode, t.Workspace != nil, planDirectoryFacts{s: s, t: t})
+}
+
+// planDirectoryFacts is one plan-directory check's read-only view of the root's device and placement state.
+type planDirectoryFacts struct {
+	s *Service
+	t PlanTask
+}
+
+func (f planDirectoryFacts) PlanMachineByName(ctx context.Context, machine string) (Device, bool) {
+	return f.s.machineByName(ctx, machine)
+}
+
+func (f planDirectoryFacts) PlanOnlineDevices(ctx context.Context) []Device { return f.s.devices(ctx) }
+
+func (f planDirectoryFacts) PlanPlacementMatches(ctx context.Context, d Device) bool {
+	_, _, err := f.s.machineMatchesPlacementConstraints(ctx, f.t, d)
+	return err == nil
+}
+
+func (f planDirectoryFacts) PlanDirectoryMissing(ctx context.Context, machine, dir string) bool {
+	return f.s.taskDirectoryStatus(ctx, machine, dir) == "directory_missing"
+}
+
+func (f planDirectoryFacts) PlanCanInferContainer(ctx context.Context) bool {
+	return f.s.canInferContainerWorkspace(ctx, f.t)
 }

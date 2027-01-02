@@ -4,13 +4,17 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -36,7 +40,7 @@ func newFanoutTestService(t *testing.T, st Store, f *fakeHub, ids ...string) (*S
 		f = newFakeHub().withMachine()
 	}
 	q := newFakeHub() // newQuietServiceOn's hub, with no model server: its accept loop would hold a bubble's clock
-	q.sessions["box"], q.settings, q.ownModels = nil, &Settings{Timezone: "Asia/Shanghai"}, true
+	q.sessions["box"], q.settings, q.ownModels = nil, &Settings{Zone: timezone.Named("Asia/Shanghai")}, true
 	s := newQuietServiceOnHub(t, q, st, shortSuperviseTimings, Options{})
 	s.hub = f
 	ctx, cancel := context.WithCancel(context.Background())
@@ -48,13 +52,15 @@ func newFanoutTestService(t *testing.T, st Store, f *fakeHub, ids ...string) (*S
 	f.mu.Lock()
 	f.hello.Assistant.MachineID = "server"
 	f.known["main"] = true
+	f.known["fanout-sender"] = true
 	for _, id := range ids {
 		f.known[id] = true
 	}
 	f.mu.Unlock()
 	setSettings(t, s, func(v *Settings) { v.MachineID = "server"; v.Main = "main" })
-	sessions := make([]proto.Session, 0, len(ids)+1)
+	sessions := make([]proto.Session, 0, len(ids)+2)
 	sessions = append(sessions, proto.Session{SessionID: "main", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
+	sessions = append(sessions, proto.Session{SessionID: "fanout-sender", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Title: "sender"})
 	for _, id := range ids {
 		sessions = append(sessions, proto.Session{SessionID: id, MachineID: "server", Assistant: true, Status: proto.StatusIdle, Title: id})
 	}
@@ -108,7 +114,7 @@ func TestConversationSendDeferredWakeFiresOnceAndCountsAgainstCap(t *testing.T) 
 		f.mu.Unlock()
 
 		for _, id := range []string{"lead1", "lead2"} {
-			out, err := s.toolConversationSend(ctx, "main", []byte(`{"id":"`+id+`","text":"immediate `+id+`"}`))
+			out, err := s.toolConversationSend(ctx, "fanout-sender", []byte(`{"id":"`+id+`","text":"immediate `+id+`"}`))
 			if err != nil {
 				t.Fatalf("send %s: %v", id, err)
 			}
@@ -118,7 +124,7 @@ func TestConversationSendDeferredWakeFiresOnceAndCountsAgainstCap(t *testing.T) 
 		}
 
 		// 3rd, 4th, and 5th targets exceed the cap and get deferred wakes at the back of the queue.
-		out3, err := s.toolConversationSend(ctx, "main", []byte(`{"id":"lead3","text":"deferred lead3 task"}`))
+		out3, err := s.toolConversationSend(ctx, "fanout-sender", []byte(`{"id":"lead3","text":"deferred lead3 task"}`))
 		if err != nil {
 			t.Fatalf("send lead3: %v", err)
 		}
@@ -128,10 +134,10 @@ func TestConversationSendDeferredWakeFiresOnceAndCountsAgainstCap(t *testing.T) 
 		if strings.Contains(out3, "send it again after the window") || strings.Contains(out3, "No reply will come") {
 			t.Fatalf("tool answer still carries obsolete wake:false copy: %q", out3)
 		}
-		if _, err := s.toolConversationSend(ctx, "main", []byte(`{"id":"lead4","text":"deferred lead4 task"}`)); err != nil {
+		if _, err := s.toolConversationSend(ctx, "fanout-sender", []byte(`{"id":"lead4","text":"deferred lead4 task"}`)); err != nil {
 			t.Fatalf("send lead4: %v", err)
 		}
-		if _, err := s.toolConversationSend(ctx, "main", []byte(`{"id":"lead5","text":"deferred lead5 task"}`)); err != nil {
+		if _, err := s.toolConversationSend(ctx, "fanout-sender", []byte(`{"id":"lead5","text":"deferred lead5 task"}`)); err != nil {
 			t.Fatalf("send lead5: %v", err)
 		}
 
@@ -141,7 +147,7 @@ func TestConversationSendDeferredWakeFiresOnceAndCountsAgainstCap(t *testing.T) 
 		if waits := fanoutWaitsOf(t, s); len(waits) != 3 {
 			t.Fatalf("persisted deferred wakes = %d, want 3", len(waits))
 		}
-		if labels, ok := s.queuedRelays(); !ok || len(labels["lead3"]) != 1 || !strings.Contains(labels["lead3"][0], "deferred lead3 task") {
+		if labels, ok := s.relays.WaitingSenders(context.Background()); !ok || len(labels["lead3"]) != 1 || !strings.Contains(labels["lead3"][0], "deferred lead3 task") {
 			t.Fatalf("queuedRelays for lead3 = %v, %v", labels["lead3"], ok)
 		}
 
@@ -159,7 +165,7 @@ func TestConversationSendDeferredWakeFiresOnceAndCountsAgainstCap(t *testing.T) 
 		if got5 := f.sentTo("lead5"); got5 != 0 {
 			t.Fatalf("lead5 woke in the same window as lead3/lead4 (%d sends): deferred wakes did not count against the cap", got5)
 		}
-		out6, err := s.toolConversationSend(ctx, "main", []byte(`{"id":"lead6","text":"deferred lead6 task"}`))
+		out6, err := s.toolConversationSend(ctx, "fanout-sender", []byte(`{"id":"lead6","text":"deferred lead6 task"}`))
 		if err != nil {
 			t.Fatalf("send lead6: %v", err)
 		}
@@ -215,7 +221,7 @@ func TestConversationSendDeferredWakeDroppedWhenReceiverWakesEarlier(t *testing.
 			f.mu.Unlock()
 
 			for _, id := range []string{"lead1", "lead2", "lead3"} {
-				if _, err := s.toolConversationSend(ctx, "main", []byte(`{"id":"`+id+`","text":"from main to `+id+`"}`)); err != nil {
+				if _, err := s.toolConversationSend(ctx, "fanout-sender", []byte(`{"id":"`+id+`","text":"from main to `+id+`"}`)); err != nil {
 					t.Fatalf("send %s: %v", id, err)
 				}
 			}
@@ -266,7 +272,7 @@ func TestConversationSendDeferredWakeDroppedWhenReceiverWakesEarlier(t *testing.
 			f.mu.Unlock()
 
 			for _, id := range []string{"lead1", "lead2", "lead3"} {
-				if _, err := s.toolConversationSend(ctx, "main", []byte(`{"id":"`+id+`","text":"kept for owner read `+id+`"}`)); err != nil {
+				if _, err := s.toolConversationSend(ctx, "fanout-sender", []byte(`{"id":"`+id+`","text":"kept for owner read `+id+`"}`)); err != nil {
 					t.Fatalf("send %s: %v", id, err)
 				}
 			}
@@ -282,7 +288,7 @@ func TestConversationSendDeferredWakeDroppedWhenReceiverWakesEarlier(t *testing.
 			if text, _ := params["text"].(string); !strings.Contains(text, "kept for owner read lead3") {
 				t.Fatalf("owner send did not carry kept message: %q", text)
 			}
-			s.relayLaterOwnerOutcome(ctx, "lead3", "owner-msg-1", true)
+			s.relays.OwnerOutcome(ctx, "lead3", "owner-msg-1", true)
 
 			waitFor(t, "deferred wake dropped after owner send", func() bool { return len(fanoutWaitsOf(t, s)) == 0 })
 			if left := laterFor(s, "lead3"); len(left) != 0 {
@@ -312,17 +318,17 @@ func TestConversationSendExplicitWakeFalseNeverWakesLater(t *testing.T) {
 		f.mu.Unlock()
 
 		// Explicit wake: false while under cap.
-		out4, err := s.toolConversationSend(ctx, "main", []byte(`{"id":"lead4","text":"quiet under cap","wake":false}`))
+		out4, err := s.toolConversationSend(ctx, "fanout-sender", []byte(`{"id":"lead4","text":"quiet under cap","wake":false}`))
 		if err != nil || !strings.Contains(out4, "without waking it") {
 			t.Fatalf("explicit wake:false under cap = %q, %v", out4, err)
 		}
 		// Fill cap, then send explicit wake: false.
 		for _, id := range []string{"lead1", "lead2"} {
-			if _, err := s.toolConversationSend(ctx, "main", []byte(`{"id":"`+id+`","text":"wake `+id+`"}`)); err != nil {
+			if _, err := s.toolConversationSend(ctx, "fanout-sender", []byte(`{"id":"`+id+`","text":"wake `+id+`"}`)); err != nil {
 				t.Fatalf("send %s: %v", id, err)
 			}
 		}
-		out3, err := s.toolConversationSend(ctx, "main", []byte(`{"id":"lead3","text":"quiet over cap","wake":false}`))
+		out3, err := s.toolConversationSend(ctx, "fanout-sender", []byte(`{"id":"lead3","text":"quiet over cap","wake":false}`))
 		if err != nil || !strings.Contains(out3, "without waking it") {
 			t.Fatalf("explicit wake:false over cap = %q, %v", out3, err)
 		}
@@ -376,7 +382,7 @@ func TestConversationSendDeferredWakeSurvivesHubRestart(t *testing.T) {
 	fanoutBubble(t, 2*time.Second, func(t *testing.T, st Store, f *fakeHub) {
 		first, ctx1, cancel1 := newFanoutTestService(t, st, f, "lead1", "lead2", "lead3", "lead4")
 		for _, id := range []string{"lead1", "lead2", "lead3"} {
-			if _, err := first.toolConversationSend(ctx1, "main", []byte(`{"id":"`+id+`","text":"restart check `+id+`"}`)); err != nil {
+			if _, err := first.toolConversationSend(ctx1, "fanout-sender", []byte(`{"id":"`+id+`","text":"restart check `+id+`"}`)); err != nil {
 				t.Fatalf("first send %s: %v", id, err)
 			}
 		}
@@ -412,7 +418,7 @@ func TestConversationSendDeferredWakeSurvivesHubRestart(t *testing.T) {
 		}
 
 		// Sending to lead4 right after restart still sees lead1 & lead2 in the persisted fanout window and is also deferred.
-		out4, err := second.toolConversationSend(ctx2, "main", []byte(`{"id":"lead4","text":"post-restart lead4"}`))
+		out4, err := second.toolConversationSend(ctx2, "fanout-sender", []byte(`{"id":"lead4","text":"post-restart lead4"}`))
 		if err != nil {
 			t.Fatalf("second send lead4: %v", err)
 		}
@@ -463,7 +469,7 @@ func TestConversationSendDeferredWakeCrashWhileClaimedRecovery(t *testing.T) {
 		st := withDelayedWaitCAS(&memStore{})
 		f := newFakeHub().withMachine()
 		first, ctx1, cancel1 := newFanoutTestService(t, st, f, "lead3")
-		if _, ok := first.keepRelayLater("lead3", relayMsg{
+		if _, ok := first.keepRelayLater("lead3", relay.Message{
 			From: "main", FromTitle: "主对话", Tool: "conversation_send",
 			Text: "claimed before crash", At: time.Now().UTC(), DeferredWake: true,
 		}); !ok {
@@ -535,17 +541,17 @@ func TestConversationSendMultipleCappedToSameTargetCoalesce(t *testing.T) {
 		f.mu.Unlock()
 
 		for _, id := range []string{"lead1", "lead2"} {
-			if _, err := s.toolConversationSend(ctx, "main", []byte(`{"id":"`+id+`","text":"immediate `+id+`"}`)); err != nil {
+			if _, err := s.toolConversationSend(ctx, "fanout-sender", []byte(`{"id":"`+id+`","text":"immediate `+id+`"}`)); err != nil {
 				t.Fatalf("send %s: %v", id, err)
 			}
 		}
 		if _, err := s.toolConversationSend(ctx, "lead2", []byte(`{"id":"lead3","text":"quiet side note","wake":false}`)); err != nil {
 			t.Fatalf("quiet note: %v", err)
 		}
-		if _, err := s.toolConversationSend(ctx, "main", []byte(`{"id":"lead3","text":"part one"}`)); err != nil {
+		if _, err := s.toolConversationSend(ctx, "fanout-sender", []byte(`{"id":"lead3","text":"part one"}`)); err != nil {
 			t.Fatalf("part one: %v", err)
 		}
-		if _, err := s.toolConversationSend(ctx, "main", []byte(`{"id":"lead3","text":"part two"}`)); err != nil {
+		if _, err := s.toolConversationSend(ctx, "fanout-sender", []byte(`{"id":"lead3","text":"part two"}`)); err != nil {
 			t.Fatalf("part two: %v", err)
 		}
 		if waits := fanoutWaitsOf(t, s); len(waits) != 1 {
@@ -577,7 +583,7 @@ func TestConversationSendDeferredWakeWaitsForInFlightOwnerSend(t *testing.T) {
 		s, ctx, _ := newFanoutTestService(t, st, f, "lead1", "lead2", "lead3")
 
 		for _, id := range []string{"lead1", "lead2", "lead3"} {
-			if _, err := s.toolConversationSend(ctx, "main", []byte(`{"id":"`+id+`","text":"msg `+id+`"}`)); err != nil {
+			if _, err := s.toolConversationSend(ctx, "fanout-sender", []byte(`{"id":"`+id+`","text":"msg `+id+`"}`)); err != nil {
 				t.Fatalf("send %s: %v", id, err)
 			}
 		}
@@ -596,7 +602,7 @@ func TestConversationSendDeferredWakeWaitsForInFlightOwnerSend(t *testing.T) {
 		}
 
 		// Confirm the owner send; the deferred wake must now drop without waking lead3 again.
-		s.relayLaterOwnerOutcome(ctx, "lead3", "owner-inflight-1", true)
+		s.relays.OwnerOutcome(ctx, "lead3", "owner-inflight-1", true)
 		waitFor(t, "deferred wake dropped after in-flight owner send settles", func() bool {
 			return len(fanoutWaitsOf(t, s)) == 0
 		})
@@ -626,7 +632,7 @@ func TestConversationSendDeferredWakeStoreless(t *testing.T) {
 	f.mu.Unlock()
 
 	for _, id := range []string{"lead1", "lead2", "lead3"} {
-		if _, err := s.toolConversationSend(ctx, "main", []byte(`{"id":"`+id+`","text":"storeless `+id+`"}`)); err != nil {
+		if _, err := s.toolConversationSend(ctx, "fanout-sender", []byte(`{"id":"`+id+`","text":"storeless `+id+`"}`)); err != nil {
 			t.Fatalf("send %s: %v", id, err)
 		}
 	}
@@ -648,10 +654,10 @@ func TestConversationSendDeferredWakeStoreless(t *testing.T) {
 func TestRefusedDeferredWakeIsToldToItsSender(t *testing.T) {
 	f, now := newFakeHub().withMachine(), time.Now()
 	s, ctx, _ := newFanoutTestService(t, nil, f, "worker", "lead3")
-	s.keepRelayLater("lead3", relayMsg{From: "worker", Tool: "conversation_send", Text: "Please rebase.", At: now.UTC(), DeferredWake: true})
-	s.relays.mu.Lock()
-	s.relays.st.Hops = map[string]relayHop{"worker": {Hop: relayMaxHops, At: now}}
-	s.relays.mu.Unlock()
+	editRelay(t, s, func(rs *savedRelay) {
+		rs.Hops = map[string]savedHop{"worker": {Hop: autonomy.DefaultRelayMaxHops, At: now}}
+	})
+	s.keepRelayLater("lead3", relay.Message{From: "worker", Tool: "conversation_send", Text: "Please rebase.", At: now.UTC(), DeferredWake: true})
 	if woken := s.promoteFanoutWake(ctx, "worker", "lead3", now); woken.Refused() == nil {
 		t.Fatalf("wake = %+v; want a permanent refusal", woken)
 	}
@@ -663,4 +669,63 @@ func TestRefusedDeferredWakeIsToldToItsSender(t *testing.T) {
 	if text, _ := lastSendTo(f, "worker")["text"].(string); f.sentTo("lead3") != 0 || !strings.Contains(text, "Please rebase.") {
 		t.Fatalf("the receiver was woken, or the notice does not name the message:\n%s", text)
 	}
+}
+
+// The wake cap exists to stop one broadcast waking every conversation. The owner's main conversation and a
+// direction leader fan out by role and are exempt; ordinary conversations keep the cap.
+func TestFanoutCapExemptsMainAndDirectionLeader(t *testing.T) {
+	fanoutBubble(t, time.Minute, func(t *testing.T, st Store, f *fakeHub) {
+		s, ctx, _ := newFanoutTestService(t, st, f, "lead", "lead1", "lead2", "lead3")
+		change, err := s.setLeaders(ctx, json.RawMessage(`["lead"]`))
+		if err != nil {
+			t.Fatalf("set leaders: %v", err)
+		}
+		if change.apply != nil {
+			if _, err := change.apply(ctx); err != nil {
+				t.Fatalf("apply leaders: %v", err)
+			}
+		}
+
+		send := func(sender, target string) string {
+			out, err := s.toolConversationSend(ctx, sender, []byte(`{"id":"`+target+`","text":"ping `+target+`"}`))
+			if err != nil {
+				t.Fatalf("%s -> %s: %v", sender, target, err)
+			}
+			return out
+		}
+
+		// Main wakes three distinct conversations immediately, without a deferred cap wait.
+		for _, id := range []string{"lead1", "lead2", "lead3"} {
+			if out := send("main", id); !strings.Contains(out, "Sent to") {
+				t.Fatalf("main send to %s was held by the cap: %q", id, out)
+			}
+		}
+		if waits := fanoutWaitsOf(t, s); len(waits) != 0 {
+			t.Fatalf("main must not queue fanout waits: %+v", waits)
+		}
+
+		// A direction leader is exempt as well.
+		for _, id := range []string{"lead1", "lead2", "lead3"} {
+			if out := send("lead", id); !strings.Contains(out, "Sent to") {
+				t.Fatalf("leader send to %s was held by the cap: %q", id, out)
+			}
+		}
+		if waits := fanoutWaitsOf(t, s); len(waits) != 0 {
+			t.Fatalf("a leader must not queue fanout waits: %+v", waits)
+		}
+
+		// An ordinary conversation still hits the cap at the third distinct target.
+		if out := send("fanout-sender", "lead1"); !strings.Contains(out, "Sent to") {
+			t.Fatalf("ordinary first target should go immediately: %q", out)
+		}
+		if out := send("fanout-sender", "lead2"); !strings.Contains(out, "Sent to") {
+			t.Fatalf("ordinary second target should go immediately: %q", out)
+		}
+		if out := send("fanout-sender", "lead3"); !strings.Contains(out, "Kept for") {
+			t.Fatalf("ordinary third target must be kept by the cap: %q", out)
+		}
+		if waits := fanoutWaitsOf(t, s); len(waits) != 1 {
+			t.Fatalf("the ordinary sender keeps one deferred wait, got %d", len(waits))
+		}
+	})
 }

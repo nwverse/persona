@@ -12,7 +12,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
@@ -139,7 +143,7 @@ func (s *Service) refreshDurableConversationDeletion(ctx context.Context, machin
 			if rows == nil {
 				rows = map[string]deletedConversation{}
 			}
-			key := runtimeListID(machine, id)
+			key := archiveread.RuntimeListID(machine, id)
 			if _, ok := rows[key]; !ok {
 				rows[key] = row
 			}
@@ -151,13 +155,13 @@ func (s *Service) refreshDurableConversationDeletion(ctx context.Context, machin
 	for k, v := range b.rows {
 		next[k] = v
 	}
-	next[runtimeListID(machine, id)] = row
+	next[archiveread.RuntimeListID(machine, id)] = row
 	b.rows, b.loaded, b.loadedAt = next, false, time.Time{}
 }
 
 func (s *Service) deletedConversation(ctx context.Context, machine, id string) (deletedConversation, bool, error) {
 	if st, ok := s.store().(durableConversationDeletions); ok {
-		for _, alias := range s.physicalAliases(machine) {
+		for _, alias := range s.PhysicalAliases(machine) {
 			raw, found, err := st.ConversationDeletion(ctx, alias, id)
 			if err != nil {
 				return deletedConversation{}, false, err
@@ -182,8 +186,8 @@ func (s *Service) deletedConversation(ctx context.Context, machine, id string) (
 	if len(b.rows) == 0 {
 		return deletedConversation{}, false, nil
 	}
-	for _, alias := range s.physicalAliases(machine) {
-		if row, ok := lookupRuntimeListID(b.rows, alias, id); ok {
+	for _, alias := range s.PhysicalAliases(machine) {
+		if row, ok := archiveread.LookupRuntimeListID(b.rows, alias, id); ok {
 			return row, true, nil
 		}
 	}
@@ -233,7 +237,7 @@ func (s *Service) deletionRows(ctx context.Context, machine string, list []proto
 	if len(rows) == 0 {
 		return list
 	}
-	aliases := s.physicalAliases(machine)
+	aliases := s.PhysicalAliases(machine)
 	var seen map[string]bool
 	w := 0
 	for i := range list {
@@ -243,7 +247,7 @@ func (s *Service) deletionRows(ctx context.Context, machine string, list []proto
 			deleted bool
 		)
 		for _, alias := range aliases {
-			if r, ok := lookupRuntimeListID(rows, alias, sid); ok {
+			if r, ok := archiveread.LookupRuntimeListID(rows, alias, sid); ok {
 				r.Machine = machine
 				row, deleted = r, true
 				break
@@ -346,11 +350,11 @@ func (s *Service) deleteConversationWithOptions(ctx context.Context, machine, id
 	cfg := s.settings(ctx)
 	seat, _ := s.activeSupervisor(ctx, id)
 	isLead := seat.IsDirection() || s.isLeader(ctx, id)
-	isGrouped, err := s.tags.GroupedForDelete(ctx, s, cfg.ConversationGroups, cfg.ConversationTagFilters, id, s.archive().Has(id))
+	isGrouped, err := s.tags.GroupedForDelete(ctx, s, cfg.Groups.SavedGroups(), cfg.Groups.Filters(), id, s.archive().Has(id))
 	if err != nil {
 		return false, err
 	}
-	if key := convpins.DeleteProtectionKeyForWithGroup(cfg.Main == id || s.isBackground(ctx, id), isLead, convpins.HasPin(cfg.PinnedConversations, id), isGrouped, endDirection); key != "" {
+	if key := convpins.DeleteProtectionKeyForWithGroup(cfg.Main == id || s.isBackground(ctx, id), isLead, cfg.Lists.Has(id), isGrouped, endDirection); key != "" {
 		return false, &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), key)}
 	}
 	var d directionowner.Direction
@@ -371,22 +375,20 @@ func (s *Service) deleteConversationWithOptions(ctx context.Context, machine, id
 			c = row
 		}
 	}
-	waiting, readable := s.relayWaitingFor(id)
+	waiting, readable := s.relays.WaitingFor(id)
 	if !readable {
 		return false, i18n.Err("assistant-conversation_delete.queue_unavailable")
 	}
-	if c.Starting || c.Status == proto.StatusWorking || c.Status == proto.StatusBlocked || c.PendingInteractions > 0 || backgroundRunning(c) ||
-		(c.Compaction != nil && c.Compaction.State == proto.CompactionRunning) || len(c.Queued) > 0 || waiting {
+	if c.Starting || c.Status == proto.StatusWorking || c.Status == proto.StatusBlocked || c.PendingInteractions > 0 || todoruntime.BackgroundRunning(c) ||
+		(c.Compaction != nil && c.Compaction.State == proto.CompactionRunning) || proto.HasQueuedInput(c) || waiting {
 		return false, &rpc.Error{Code: "conversation_busy", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.busy")}
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return false, err
 	}
 	visitOpenTodos := func(yield func(origin, supervisor string) bool) {
-		s.todos.mu.RLock()
-		defer s.todos.mu.RUnlock()
-		for _, task := range s.todos.todos {
-			if task.DoneAt == nil && !task.Cancelled() && !yield(task.Origin, supervisorOf(*task)) {
+		for _, p := range s.book().PartyFacts() {
+			if p.Open && !p.Cancelled && !yield(p.Origin, p.Supervisor) {
 				return
 			}
 		}
@@ -433,7 +435,7 @@ func (s *Service) searchIndex() *searchindex.Component {
 			return s.settings(ctx).MachineID
 		},
 		OwnerLines:      s.searchOwnerLines,
-		PhysicalAliases: s.physicalAliases,
+		PhysicalAliases: s.PhysicalAliases,
 		StoreDurable:    func() bool { return s.todoDB() != nil },
 	}))
 	return s.search.Load()
@@ -450,11 +452,11 @@ func (s *Service) searchDeletionLedger(ctx context.Context) func(machine, sessio
 	return func(machine, session string) bool {
 		aliases, ok := aliasesByMachine[machine]
 		if !ok {
-			aliases = s.physicalAliases(machine)
+			aliases = s.PhysicalAliases(machine)
 			aliasesByMachine[machine] = aliases
 		}
 		for _, alias := range aliases {
-			if _, found := lookupRuntimeListID(rows, alias, session); found {
+			if _, found := archiveread.LookupRuntimeListID(rows, alias, session); found {
 				return true
 			}
 		}
@@ -468,7 +470,7 @@ func (s *Service) finishDeletedConversation(ctx context.Context, machine, id str
 	if err := s.supervisors(ctx).EndSpaceConversation(ctx, id, "deleted"); err != nil {
 		return err
 	}
-	if pins, placed := slices.Clone(s.settings(ctx).PinnedConversations), slices.Clone(s.settings(ctx).AgentConversations); convpins.DropPin(&pins, id) || convpins.DropPlacement(&placed, id) { // no pin/placement: profile and cache stay as they are
+	if lists := s.settings(ctx).Lists; lists.Drop(id) || lists.DropPlacement(id) { // no pin/placement: profile and cache stay as they are
 		if _, err := s.editPin(ctx, convpins.Cleanup(id)); errors.Is(err, settings.ErrProfileConflict) {
 			return &rpc.Error{Code: "cleanup_conflict", Message: i18n.T(s.lang(ctx), "extension-status.settings_moved")}
 		} else if err != nil {
@@ -503,11 +505,11 @@ func (s *Service) commitConversationDeletion(ctx context.Context, row deletedCon
 	machine, id := row.Machine, row.ID
 	cfg := s.settings(ctx)
 	isLead := s.isLeader(ctx, id)
-	isGrouped, err := s.tags.GroupedForDelete(ctx, s, cfg.ConversationGroups, cfg.ConversationTagFilters, id, s.archive().Has(id))
+	isGrouped, err := s.tags.GroupedForDelete(ctx, s, cfg.Groups.SavedGroups(), cfg.Groups.Filters(), id, s.archive().Has(id))
 	if err != nil {
 		return err
 	}
-	if key := convpins.DeleteProtectionKeyWithGroup(false, isLead, convpins.HasPin(cfg.PinnedConversations, id), isGrouped); key != "" {
+	if key := convpins.DeleteProtectionKeyWithGroup(false, isLead, cfg.Lists.Has(id), isGrouped); key != "" {
 		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), key)}
 	}
 	st := s.store()
@@ -542,7 +544,7 @@ func (s *Service) commitConversationDeletion(ctx context.Context, row deletedCon
 	for key, row := range b.rows {
 		next[key] = row
 	}
-	next[runtimeListID(machine, id)] = row
+	next[archiveread.RuntimeListID(machine, id)] = row
 	if err := st.PutSetting(ctx, deletedConversationsKey, next); err != nil {
 		b.mu.Unlock()
 		return err
@@ -640,7 +642,7 @@ func (s *Service) writeConversationJSON(ctx context.Context, w http.ResponseWrit
 }
 
 func conversationWrite(method string) bool {
-	if a2aDeliveryMethod(method) {
+	if a2ahop.DeliveryMethod(method) {
 		return true
 	}
 	switch method {

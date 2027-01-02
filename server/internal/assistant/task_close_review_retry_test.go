@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"reflect"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -24,7 +26,7 @@ func TestLeaderReviewActivityRefusalPreservesJudgedTurn(t *testing.T) {
 
 func testReviewActivityRetry(t *testing.T, worker bool) {
 	t.Helper()
-	for _, verdict := range []string{reviewAccepted, reviewCancelled} {
+	for _, verdict := range []string{todobook.ReviewAccepted, todobook.ReviewCancelled} {
 		for _, activity := range []string{"message", "view"} {
 			for _, boundary := range []string{"guard", "ledger", "closure"} {
 				if !worker && activity == "view" {
@@ -34,17 +36,24 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 					shortTurnRetries(t, time.Nanosecond)
 					ctx := context.Background()
 					var st Store
-					if boundary == "closure" {
-						st = todoTestDB(t)
+					var serviceStore Store
+					var activityStore *reviewActivityStore
+					if boundary != "guard" {
+						database := todoTestDB(t)
+						activityStore = &reviewActivityStore{DB: database}
+						serviceStore = overrideDB(database, activityStore)
+						if boundary == "closure" {
+							st = database
+						}
 					}
-					s, f := newQuietServiceOn(t, st)
+					s, f := newQuietServiceOn(t, serviceStore)
 					// Inspect queued review effects, without a digest timer racing the assertions.
 					s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 					f.mu.Lock()
 					f.judge = `{"verdict":"done","reason":"The result is checked."}`
 					f.mu.Unlock()
-					var todo Todo
-					var lead TodoAgent
+					var todo todobook.Todo
+					var lead todobook.TodoAgent
 					if worker {
 						leader := startTaskLeader(t, s, f)
 						lead = leader.Agents[0]
@@ -60,12 +69,6 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 						}
 						waitFor(t, "the task's Agent", func() bool { return len(onlyTodo(s).Agents) == 1 })
 						todo = onlyTodo(s)
-						if verdict == reviewAccepted {
-							if _, err := s.recordInvestigationFindings(ctx, todo, SessionRef{MachineID: todo.Agents[0].MachineID, SessionID: todo.Agents[0].SessionID}, []investigationFinding{}, time.Now()); err != nil {
-								t.Fatal(err)
-							}
-							todo = onlyTodo(s)
-						}
 					}
 					agent := todo.Agents[0]
 					if !worker {
@@ -75,9 +78,9 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 					}
 					review := func(v, note string) error {
 						args := map[string]any{"todo_id": todo.ID, "verdict": v, "note": note}
-						var checks []ReviewCheck
+						var checks []todobook.ReviewCheck
 						for _, criterion := range todo.Supervision.DoneWhen {
-							checks = append(checks, ReviewCheck{Criterion: criterion, Met: true, Evidence: "Checked"})
+							checks = append(checks, todobook.ReviewCheck{Criterion: criterion, Met: true, Evidence: "Checked"})
 						}
 						args["checks"] = checks
 						raw, _ := json.Marshal(args)
@@ -89,8 +92,8 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 						}
 						return err
 					}
-					if verdict == reviewCancelled {
-						if err := review(reviewRework, "Check the revised result."); err != nil {
+					if verdict == todobook.ReviewCancelled {
+						if err := review(todobook.ReviewRework, "Check the revised result."); err != nil {
 							t.Fatal(err)
 						}
 						todo = todoNow(s, todo.ID)
@@ -106,13 +109,13 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 							Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now()})
 					}
 					f.setSessions(agent.MachineID, rows...)
-					s.setSessions(agent.MachineID, rows)
+					listRows(s, agent.MachineID, rows)
 					end, _ := turnEndOf(items)
 					work := time.Now()
-					s.takeTurn(ctx, todo, row, items, end, true, work, turnDone)
-					s.applyTaskDone(ctx, todo, work, true, taskDoneCheck{Verdict: verdictDone, WouldClose: true, Reason: "Checked"}, nil)
+					s.tasks.turns.Take(ctx, todo.ID, todo.ReopenedAt, row, items, end, true, work, turns.Done, "", "", nil)
+					s.applyTaskDone(ctx, todo, work, true, turns.TaskDoneCheck{Verdict: verdictDone, WouldClose: true, Reason: "Checked"}, nil)
 					before := todoNow(s, todo.ID)
-					if e, _ := s.turnOf(ctx, todo.ID); e.Judged == nil || before.Supervision.State != reviewPending {
+					if e, _, _ := s.tasks.turns.Lookup(ctx, todo.ID); e.Judged == nil || before.Supervision.State != todobook.ReviewPending {
 						t.Fatalf("the fixture did not reach a judged review: %+v", e)
 					}
 					if _, ok := reviewSignal(s, todo.ID); !ok {
@@ -129,28 +132,25 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 					if boundary == "guard" {
 						markActive()
 					}
-					var lock *sync.Mutex
-					method := "updateSupervisionGuardedWithClose"
-					if boundary == "ledger" {
-						lock = &s.supervise.writeMu
-					} else if boundary == "closure" {
-						lock = &s.todos.writing
-					}
-					if lock != nil {
-						lock.Lock()
-					}
-					unlock := sync.OnceFunc(func() {
-						if lock != nil {
-							lock.Unlock()
+					var gate *commitGate
+					if activityStore != nil {
+						gate = newCommitGate(t)
+						if boundary == "ledger" {
+							activityStore.beforeLedger = gate.enter
+							activityStore.beforeCommit = gate.enter
+						} else {
+							activityStore.beforeCommit = gate.enter
 						}
-					})
+					}
 					finished := make(chan error, 1)
 					go func() {
 						finished <- review(verdict, "Review the checked result.")
 						close(finished)
 					}()
 					defer func() {
-						unlock()
+						if gate != nil {
+							gate.unlock()
+						}
 						select {
 						case <-finished:
 						case <-time.After(5 * time.Second):
@@ -158,20 +158,11 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 						}
 						turnsQuiet(t, s, todo.ID)
 					}()
-					if lock != nil {
-						waitFor(t, "the review's write boundary", func() bool {
-							for _, stack := range goroutineStacks() {
-								if strings.Contains(stack, "[sync.Mutex.Lock]") &&
-									strings.Contains(stack, "(*Service)."+method) &&
-									strings.Contains(stack, "testReviewActivityRetry") {
-									return true
-								}
-							}
-							return false
-						})
+					if gate != nil {
+						gate.waitEntered(t)
 						markActive()
+						gate.unlock()
 					}
-					unlock()
 					select {
 					case err := <-finished:
 						if err == nil || !strings.Contains(err.Error(), "cannot be closed") {
@@ -182,13 +173,13 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 					}
 					sweeps(t, s, todo.ID, turnJudgeTries+1)
 					held := todoNow(s, todo.ID)
-					if e, _ := s.turnOf(ctx, todo.ID); e.Judged == nil || e.Signal == nil || held.DoneAt != nil ||
+					if e, _, _ := s.tasks.turns.Lookup(ctx, todo.ID); e.Judged == nil || e.Signal == nil || held.DoneAt != nil ||
 						!reflect.DeepEqual(held.Supervision, before.Supervision) || feedKinds(s, todo.Origin) != feed {
 						t.Fatalf("blocked closure changed the reported result or review: turn=%+v supervision=%+v", e, held.Supervision)
 					}
 					if st != nil {
-						var saved taskTurnsDoc
-						if found, err := st.Setting(ctx, taskTurnsKey, &saved); err != nil || !found {
+						var saved turns.TaskTurnsDoc
+						if found, err := st.Setting(ctx, turns.Key, &saved); err != nil || !found {
 							t.Fatalf("read the completed turn: %v %v", found, err)
 						}
 						if e := saved.Turns[todo.ID]; e.Judged == nil || e.Signal == nil {
@@ -205,12 +196,12 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 						setTaskViewer(t, s, agent.MachineID, agent.SessionID, false)
 					}
 					s.taskActivity.mu.Lock()
-					s.taskActivity.times[runtimeListID(agent.MachineID, agent.SessionID)] = time.Now().Add(-taskUserIdle - time.Second)
+					s.taskActivity.times[archiveread.RuntimeListID(agent.MachineID, agent.SessionID)] = time.Now().Add(-taskUserIdle - time.Second)
 					s.taskActivity.mu.Unlock()
 					sweeps(t, s, todo.ID, 2)
 					resumed := todoNow(s, todo.ID)
-					if e, _ := s.turnOf(ctx, todo.ID); e.Judged == nil || e.Key != end.Key || !e.Work.Equal(work) ||
-						resumed.DoneAt != nil || resumed.Supervision.State != reviewPending || resumed.Supervision.PendingSince == nil ||
+					if e, _, _ := s.tasks.turns.Lookup(ctx, todo.ID); e.Judged == nil || e.Key != end.Key || !e.Work.Equal(work) ||
+						resumed.DoneAt != nil || resumed.Supervision.State != todobook.ReviewPending || resumed.Supervision.PendingSince == nil ||
 						resumed.Supervision.Round != before.Supervision.Round ||
 						!reflect.DeepEqual(resumed.Supervision.Reviews, before.Supervision.Reviews) {
 						t.Fatalf("the original review changed after the close protection expired: turn=%+v supervision=%+v", e, resumed.Supervision)

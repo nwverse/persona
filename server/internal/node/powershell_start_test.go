@@ -7,9 +7,12 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+
 	"github.com/nwverse/persona/server/internal/host"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
 )
 
 const powerShellTestBash = `C:\Program Files\Git\bin\bash.exe`
@@ -29,9 +32,9 @@ const (
 
 func withWindowsAdoptedPanes(t *testing.T) {
 	t.Helper()
-	old := adoptedPaneShells
-	adoptedPaneShells = hostproc.WindowsAdoptedPaneShells
-	t.Cleanup(func() { adoptedPaneShells = old })
+	old := termherdr.AdoptedPaneShells
+	termherdr.AdoptedPaneShells = hostproc.WindowsAdoptedPaneShells
+	t.Cleanup(func() { termherdr.AdoptedPaneShells = old })
 }
 
 func TestAdoptedPowerShellOffWindowsUsesMainBytes(t *testing.T) {
@@ -46,18 +49,18 @@ func TestAdoptedPowerShellOffWindowsUsesMainBytes(t *testing.T) {
 		t.Fatalf("adopted shells = %q, want main's raw stack", shells)
 	}
 	cmd := n.agentStartCommand(r3MainDirect, shellQuote, shells...)
-	useStartFile := n.typesStartFile(&herdrHost{}, shells...)
+	useStartFile := n.startShell(&herdrHost{}).UsesFile(shells...)
 	if useStartFile {
 		t.Fatal("adopted pwsh stack moved to a start file off Windows")
 	}
-	if got := startLineChoice(cmd, r3MainStartPath, r3MainAnchor, powerShellTestBash, useStartFile, shells...); got != r3MainDirect {
+	if got := startfile.StartLineChoice(cmd, r3MainStartPath, r3MainAnchor, powerShellTestBash, useStartFile, shells...); got != r3MainDirect {
 		t.Fatalf("typed = %q, want main %q", got, r3MainDirect)
 	}
 }
 
 func TestStartLineChoiceKeepsPosixBytes(t *testing.T) {
 	const cmd = "claude --session-id 0e000000-0000-4000-8000-0000000000aa"
-	if got := startLineChoice(cmd, "unused", "anchor", powerShellTestBash, false, "/bin/zsh"); got != cmd {
+	if got := startfile.StartLineChoice(cmd, "unused", "anchor", powerShellTestBash, false, "/bin/zsh"); got != cmd {
 		t.Fatalf("direct command = %q", got)
 	}
 	for _, tc := range []struct{ shell, want string }{
@@ -65,7 +68,7 @@ func TestStartLineChoiceKeepsPosixBytes(t *testing.T) {
 		{"-fish", `source '/tmp/node dir/agent start.sh' && true 'session id'`},
 		{"/bin/tcsh", `. '/tmp/node dir/agent start.sh' && true 'session id'`},
 	} {
-		if got := startLineChoice(cmd, `/tmp/node dir/agent start.sh`, "session id", powerShellTestBash, true, tc.shell); got != tc.want {
+		if got := startfile.StartLineChoice(cmd, `/tmp/node dir/agent start.sh`, "session id", powerShellTestBash, true, tc.shell); got != tc.want {
 			t.Errorf("%s: %q, want %q", tc.shell, got, tc.want)
 		}
 	}
@@ -80,8 +83,8 @@ func TestStartLineChoiceKeepsPosixBytes(t *testing.T) {
 
 func TestPowerShellStartParseErrorIsRetyped(t *testing.T) {
 	line := powerShellStartLine(powerShellTestBash, `C:\node dir\agent-start.sh`, startID)
-	probe := &startProbe{anchor: startID}
-	probe.typed(&typedStart{line: line})
+	probe := testShellProbe(startID, "", "", "", nil)
+	probe.TypedLine("", line)
 	for _, tc := range []struct{ name, screen, want string }{
 		{"PowerShell 5.1", "PS> " + line + "\r\nAt line:1 char:72\r\n" +
 			"+ CategoryInfo          : ParserError: (:) [], ParentContainsErrorRecordException\r\n" +
@@ -93,35 +96,35 @@ func TestPowerShellStartParseErrorIsRetyped(t *testing.T) {
 			"\n     | The string is missing the terminator: '.\n     + FullyQualifiedErrorId : TerminatorExpectedAtEndOfString\n", "ParserError:"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if !probe.mayBeRejected(tc.screen) {
+			if !probe.MayBeRejected(tc.screen) {
 				t.Fatal("the parser error did not trigger a full-screen check")
 			}
-			if got := probe.rejectedLine(tc.screen); got != tc.want {
+			if got := probe.RejectedLine(tc.screen); got != tc.want {
 				t.Fatalf("rejected line = %q, want %q", got, tc.want)
 			}
 		})
 	}
-	if got := probe.rejectedLine("ParserError:\nPS> " + line); got != "" {
+	if got := probe.RejectedLine("ParserError:\nPS> " + line); got != "" {
 		t.Fatalf("an error before the typed line was accepted: %q", got)
 	}
 }
 
 func TestPowerShellParseTriggerIsLimitedToPowerShellStarts(t *testing.T) {
 	for _, screen := range []string{"SyntaxError: Unexpected token }", "ParserError: ordinary agent output"} {
-		if mayBeRejected(screen) {
+		if nodekit.MayBeRejected(screen, "") {
 			t.Fatalf("main's POSIX predicate changed for %q", screen)
 		}
-		probe := &startProbe{anchor: startID}
-		probe.typed(&typedStart{line: `. '/tmp/agent start.sh' && true '` + startID + `'`})
-		if probe.mayBeRejected(screen) {
+		probe := testShellProbe(startID, "", "", "", nil)
+		probe.TypedLine("", `. '/tmp/agent start.sh' && true '`+startID+`'`)
+		if probe.MayBeRejected(screen) {
 			t.Fatalf("a POSIX start would make an extra full-screen read for %q", screen)
 		}
-		probe.typed(&typedStart{line: powerShellStartLine(powerShellTestBash, `C:\start.sh`, startID)})
-		if !probe.mayBeRejected(screen) {
+		probe.TypedLine("", powerShellStartLine(powerShellTestBash, `C:\start.sh`, startID))
+		if !probe.MayBeRejected(screen) {
 			t.Fatalf("a PowerShell start did not recognize its parser error %q", screen)
 		}
 	}
-	if !mayBeRejected("zsh: parse error near `done'") {
+	if !nodekit.MayBeRejected("zsh: parse error near `done'", "") {
 		t.Fatal("the existing POSIX parse-error predicate was lost")
 	}
 }
@@ -138,12 +141,12 @@ func TestTypeStartWindowsCmdIsRefusedBeforeFileOrInput(t *testing.T) {
 			n, f, _ := herdrNode(t)
 			n.dir = t.TempDir()
 			created := &host.Created{Pane: host.PaneRef{Kind: host.Herdr, ID: "w1:p2"}, SlotID: "w1:t2", SpaceID: "w1"}
-			typed, err := n.typeStartMode(context.Background(), n.hosts.Get(host.Herdr).(*herdrHost), created, "w1", startID, "claude", false, tc.shells...)
+			typed, err := n.starter(context.Background(), n.hosts.Get(host.Herdr).(*herdrHost)).Type(context.Background(), created, "w1", startID, "claude", false, tc.shells...)
 			const want = "the Windows terminal must run PowerShell 7 (pwsh.exe); configure its default shell before starting an Agent"
 			if err == nil || err.Error() != want || typed != nil {
 				t.Fatalf("typed = %#v, err = %v, want %q", typed, err, want)
 			}
-			if left, _ := filepath.Glob(filepath.Join(n.dir, startScriptPrefix+"*")); len(left) != 0 {
+			if left, _ := filepath.Glob(filepath.Join(n.dir, startfile.StartScriptPrefix+"*")); len(left) != 0 {
 				t.Fatalf("cmd.exe created a start file: %v", left)
 			}
 			if calls := f.trace("pane.send_input"); len(calls) != 0 {

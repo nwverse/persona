@@ -57,8 +57,9 @@ import (
 
 const (
 	// DailyCheckpointRoot is the directory under the data directory that holds the per-day checkpoints.
-	DailyCheckpointRoot = "checkpoints"
-	dailyStage1Sources  = "stage1-sources.json"
+	DailyCheckpointRoot  = "checkpoints"
+	dailyStage1Sources   = "stage1-sources.json"
+	dailyStage1SourceLog = "stage1-sources.jsonl"
 	// DailyCheckpointVersion is the on-disk format of meta.json and the stage files.
 	DailyCheckpointVersion = 1
 	// dailyCheckpointKeepDays bounds how long a completed day's checkpoint is kept.
@@ -317,63 +318,172 @@ func (cp *dailyCheckpoint) writeSignalsFrame(f *signals.Frame) {
 	}
 }
 
+var maxDailyStage1SourceBytes int64 = 64 << 20
+
 type stage1SourceCache struct {
-	cp            *dailyCheckpoint
-	reused        int
-	Day           string                     `json:"day"`
-	Since         string                     `json:"since"`
-	Until         string                     `json:"until"`
-	PromptVersion string                     `json:"prompt_version"`
-	Ruleset       string                     `json:"ruleset"`
-	Sources       map[string]json.RawMessage `json:"sources"`
+	cp    *dailyCheckpoint
+	Day   string `json:"day"`
+	Since string `json:"since"`
+	Until string `json:"until"`
+	Bind  string `json:"bind"`
+	idx   map[string]int64
+	size  int64 // -1 disables appends after an unsafe or oversized log
+	file  *os.File
+	write func(*os.File, []byte) (int, error)
 }
 
-func (cp *dailyCheckpoint) openStage1Sources(since, until time.Time, promptVersion, ruleset string) *stage1SourceCache {
-	if cp == nil {
-		return nil
+func stage1SourceSum(key string, payload []byte) string {
+	sum := sha256.Sum256(append([]byte(key+"\x00"), payload...))
+	return hex.EncodeToString(sum[:])
+}
+
+func stage1SourceLine(key string, payload []byte) []byte {
+	enc := hex.EncodeToString([]byte(key))
+	return append(append([]byte(stage1SourceSum(enc, payload)+" "+enc+" "), payload...), '\n')
+}
+
+func parseStage1SourceLine(line []byte) (string, []byte, bool) {
+	parts := bytes.SplitN(bytes.TrimSuffix(line, []byte("\n")), []byte(" "), 3)
+	if len(parts) != 3 {
+		return "", nil, false
 	}
-	sc := &stage1SourceCache{
-		cp:            cp,
-		Day:           cp.day,
-		Since:         since.UTC().Format(time.RFC3339),
-		Until:         until.UTC().Format(time.RFC3339),
-		PromptVersion: promptVersion,
-		Ruleset:       ruleset,
-		Sources:       map[string]json.RawMessage{},
-	}
-	path := filepath.Join(cp.dir, dailyStage1Sources)
-	if b, err := os.ReadFile(path); err == nil {
-		var got stage1SourceCache
-		if json.Unmarshal(b, &got) == nil && got.Day == sc.Day && got.Since == sc.Since &&
-			got.Until == sc.Until && got.PromptVersion == sc.PromptVersion && got.Ruleset == sc.Ruleset && got.Sources != nil {
-			sc.Sources = got.Sources
-		} else {
-			_ = os.Remove(path)
+	key, payload := string(parts[1]), parts[2]
+	return key, payload, key != "" && strings.EqualFold(string(parts[0]), stage1SourceSum(key, payload))
+}
+
+func (cp *dailyCheckpoint) openStage1Sources(since, until time.Time, promptVersion, ruleset, configHash string, hubBuild ...string) *stage1SourceCache {
+	build := ""
+	if len(hubBuild) > 0 {
+		build = hubBuild[0]
+		if build == "" {
+			build = "unknown"
+			cp.logf("daily %s stage1 sources: Hub build empty; using unknown binding", cp.day)
 		}
 	}
+	bind, _ := json.Marshal([]string{"source-log-v5", promptVersion, ruleset, configHash, build})
+	sc := &stage1SourceCache{
+		cp: cp, Day: cp.day, Since: since.UTC().Format(time.RFC3339), Until: until.UTC().Format(time.RFC3339), Bind: stage1SourceSum("", bind),
+		idx: map[string]int64{},
+	}
+	metaPath := filepath.Join(cp.dir, dailyStage1Sources)
+	var got stage1SourceCache
+	if b, err := os.ReadFile(metaPath); err != nil || len(b) > 64<<10 || json.Unmarshal(b, &got) != nil ||
+		got.Day != sc.Day || got.Since != sc.Since || got.Until != sc.Until || got.Bind != sc.Bind {
+		_ = os.Remove(metaPath)
+		if err := os.Remove(filepath.Join(cp.dir, dailyStage1SourceLog)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			sc.size = -1
+		}
+		return sc
+	}
+	sc.Bind = ""
+	sc.scan()
 	return sc
 }
 
+func (sc *stage1SourceCache) scan() {
+	path := filepath.Join(sc.cp.dir, dailyStage1SourceLog)
+	fi, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err != nil || !fi.Mode().IsRegular() || fi.Sys().(*syscall.Stat_t).Nlink != 1 ||
+		os.Chmod(path, 0o600) != nil || fi.Size() > maxDailyStage1SourceBytes {
+		sc.size = -1
+		return
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0)
+	if err != nil {
+		sc.size = -1
+		return
+	}
+	sc.file = f
+	s := bufio.NewScanner(f)
+	s.Buffer(nil, int(maxDailyStage1SourceBytes)+1)
+	off := int64(0)
+	for s.Scan() {
+		next := off + int64(len(s.Bytes())) + 1
+		if next > fi.Size() {
+			break
+		}
+		key, _, ok := parseStage1SourceLine(s.Bytes())
+		_, exists := sc.idx[key]
+		if ok && (exists || len(sc.idx) < 12000) {
+			sc.idx[key] = off
+		}
+		off = next
+	}
+	if off < fi.Size() && (f.Truncate(off) != nil || f.Sync() != nil) {
+		sc.size = -1
+		return
+	}
+	sc.size = off
+}
+
 func (sc *stage1SourceCache) load(key string, dst any) bool {
+	enc := hex.EncodeToString([]byte(key))
 	sc.cp.mu.Lock()
 	defer sc.cp.mu.Unlock()
-	if raw := sc.Sources[key]; len(raw) == 0 || json.Unmarshal(raw, dst) != nil {
+	off, ok := sc.idx[enc]
+	if !ok || sc.file == nil {
 		return false
 	}
-	sc.reused++
+	line, err := bufio.NewReader(io.NewSectionReader(sc.file, off, maxDailyStage1SourceBytes+1)).ReadBytes('\n')
+	gotKey, payload, ok := parseStage1SourceLine(line)
+	if err != nil || !ok || gotKey != enc || json.Unmarshal(payload, dst) != nil {
+		return false
+	}
 	return true
 }
 
 func (sc *stage1SourceCache) save(key string, val any) {
-	raw, err := json.Marshal(val)
+	payload, err := json.Marshal(val)
 	if err != nil {
 		return
 	}
+	line := stage1SourceLine(key, payload)
+	enc := hex.EncodeToString([]byte(key))
 	sc.cp.mu.Lock()
 	defer sc.cp.mu.Unlock()
-	sc.Sources[key] = raw
-	if !sc.cp.closed {
-		_ = store.WriteJSONAtomic(filepath.Join(sc.cp.dir, dailyStage1Sources), sc)
+	if sc.cp.closed || sc.size < 0 || len(sc.idx) >= 12000 || sc.size+int64(len(line)) > maxDailyStage1SourceBytes {
+		return
+	}
+	if sc.Bind != "" && store.WriteJSONAtomic(filepath.Join(sc.cp.dir, dailyStage1Sources), sc) != nil {
+		return
+	}
+	sc.Bind = ""
+	if sc.file == nil {
+		f, err := os.OpenFile(filepath.Join(sc.cp.dir, dailyStage1SourceLog), os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+		if err != nil {
+			return
+		}
+		sc.file = f
+	}
+	write := func(f *os.File, p []byte) (int, error) { return f.Write(p) }
+	if sc.write != nil {
+		write = sc.write
+	}
+	n, err := write(sc.file, line)
+	if err != nil || n != len(line) {
+		if sc.file.Truncate(sc.size) == nil {
+			_ = sc.file.Sync()
+		} else {
+			sc.size = -1
+		}
+		return
+	}
+	sc.idx[enc], sc.size = sc.size, sc.size+int64(n)
+	if sc.size>>20 != (sc.size-int64(n))>>20 {
+		_ = sc.file.Sync()
+	}
+}
+
+func (sc *stage1SourceCache) flush() {
+	sc.cp.mu.Lock()
+	defer sc.cp.mu.Unlock()
+	if sc.file != nil {
+		_ = sc.file.Sync()
+		_ = sc.file.Close()
+		sc.file = nil
 	}
 }
 
@@ -462,6 +572,9 @@ func openDailyCheckpoint(dataDir, day string, forced bool, now func() time.Time,
 	cp := &dailyCheckpoint{dir: DailyCheckpointDir(dataDir, day), day: day, now: now, logf: logf,
 		replies: map[string]dailyReply{}, occ: map[string]int{},
 		priorStepReplies: map[string]int{}, priorStepMatched: map[string]int{}, priorCompleted: map[string]bool{}}
+	if err := verifyCheckpointDirSafe(cp.dir); err != nil {
+		return nil, err
+	}
 	meta, err := readDailyMeta(cp.dir)
 	switch {
 	case err == nil && meta.Version == DailyCheckpointVersion && meta.Day == day && meta.PromptVer == schema.DailyPrompt &&
@@ -494,11 +607,14 @@ func openDailyCheckpoint(dataDir, day string, forced bool, now func() time.Time,
 	default:
 		cp.reset(forced)
 	}
-	if err := os.MkdirAll(cp.dir, 0o700); err != nil {
+	if err := ensureRealPrivateDir(cp.dir); err != nil {
 		return nil, err
 	}
-	_ = os.Chmod(cp.dir, 0o700)
 	ensureDailyCheckpointCacheTag(filepath.Dir(cp.dir))
+	if !cp.resumed {
+		// A fresh or reset checkpoint must never inherit an orphan refusal-retry snapshot.
+		cp.removeStage1RefusalRetrySnapshot()
+	}
 	if cp.resumed {
 		cp.meta.Resumes++
 		cp.meta.GracefulStop = false
@@ -1126,11 +1242,18 @@ func (cp *dailyCheckpoint) finish() {
 		return
 	}
 	cp.mu.Lock()
+	if err := verifyCheckpointDirSafe(cp.dir); err != nil {
+		cp.closed = true
+		cp.logf("daily %s checkpoint skipped removal: directory is not safe", cp.day)
+		cp.mu.Unlock()
+		return
+	}
 	cp.meta.Finished = true
 	_ = cp.writeMetaLocked()
 	// The frozen read material is removed before the directory itself so a
 	// failure to remove the directory still does not retain it.
 	cp.removeStage1Snapshot()
+	cp.removeStage1RefusalRetrySnapshot()
 	cp.closed = true
 	if err := os.RemoveAll(cp.dir); err != nil {
 		// Do not log the directory path or filesystem error here.
@@ -1140,6 +1263,17 @@ func (cp *dailyCheckpoint) finish() {
 	pruneDailyCheckpoints(root, cp.now(), cp.logf)
 	_ = os.Remove(root) // only when no other day's checkpoint is left
 	cp.mu.Unlock()
+}
+
+func (cp *dailyCheckpoint) removeStage1Sources() {
+	if cp == nil {
+		return
+	}
+	if err := verifyCheckpointDirSafe(cp.dir); err != nil {
+		return
+	}
+	_ = os.Remove(filepath.Join(cp.dir, dailyStage1Sources))
+	_ = os.Remove(filepath.Join(cp.dir, dailyStage1SourceLog))
 }
 
 // signalsSideFile is the signals package's side ledger in the data directory.
@@ -1736,12 +1870,40 @@ func forgetInDailyCheckpoints(dataDir string, needles [][]byte, from func(ref st
 	return errors.Join(errs...)
 }
 
+// isCompressedStage1File identifies every gzip-compressed Stage-1 snapshot file
+// (both the frozen S1 snapshot and the refusal-retry snapshot, plus any orphan
+// atomic-write temp files left behind by a crash).
+func isCompressedStage1File(name string) bool {
+	return name == dailyStage1SnapshotFile ||
+		name == dailyStage1RefusalRetryFile ||
+		strings.HasPrefix(name, dailyStage1SnapshotTempPrefix) ||
+		strings.HasPrefix(name, dailyStage1RefusalRetryTempPrefix)
+}
+
 // forgetInCommittedCheckpoint drops the stance units from or about a forgotten source from a committed day's
 // stage1-triage.json, and Stage 6's replies; whatever else still names the source goes with them.
 func forgetInCommittedCheckpoint(dir string, from func(ref string) bool) error {
+	if err := verifyCheckpointDirSafe(dir); err != nil {
+		return errors.New("checkpoint directory is not a real directory")
+	}
 	// A committed day no longer needs its frozen read material, whatever it held.
 	if err := os.Remove(filepath.Join(dir, dailyStage1SnapshotFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return errors.New("frozen stage-1 snapshot removal failed")
+	}
+	if err := os.Remove(filepath.Join(dir, dailyStage1RefusalRetryFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errors.New("stage-1 refusal-retry snapshot removal failed")
+	}
+	ents, rerr := os.ReadDir(dir)
+	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		return errors.New("stage-1 snapshot directory scan failed")
+	}
+	for _, ent := range ents {
+		if strings.HasPrefix(ent.Name(), dailyStage1SnapshotTempPrefix) ||
+			strings.HasPrefix(ent.Name(), dailyStage1RefusalRetryTempPrefix) {
+			if err := os.Remove(filepath.Join(dir, ent.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return errors.New("stage-1 snapshot temp removal failed")
+			}
+		}
 	}
 	path := filepath.Join(dir, dailyStage1File)
 	b, err := os.ReadFile(path)
@@ -1780,7 +1942,7 @@ func dirContainsAny(dir string, needles [][]byte) (bool, error) {
 		if err != nil || hit || d.IsDir() {
 			return err
 		}
-		if d.Name() == dailyStage1SnapshotFile && !d.Type().IsRegular() {
+		if isCompressedStage1File(d.Name()) && !d.Type().IsRegular() {
 			// Never follow a symlink or another non-regular snapshot entry. An
 			// unauthentic snapshot is treated as containing the forgotten source so
 			// the whole uncommitted checkpoint is removed.
@@ -1790,7 +1952,7 @@ func dirContainsAny(dir string, needles [][]byte) (bool, error) {
 		if !d.Type().IsRegular() {
 			return nil
 		}
-		if d.Name() == dailyStage1SnapshotFile {
+		if isCompressedStage1File(d.Name()) {
 			f, oerr := os.Open(path)
 			if oerr != nil {
 				hit = true // fail closed: an unreadable snapshot must not preserve the source

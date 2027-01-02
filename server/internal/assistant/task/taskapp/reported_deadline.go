@@ -11,7 +11,7 @@ import (
 // A bare clock needs explicit wait language. Never guess tomorrow for a past time,
 // accept multiple times, or interpret an observation duration as a deadline.
 var reportWaitClock = lazyre.New(`\b([01][0-9]|2[0-3]):([0-5][0-9])\b`)
-var reportWaitDate = lazyre.New(`\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2}))?\b`)
+var reportWaitDate = lazyre.New(`\b\d{4}-\d{2}-\d{2}(?:[Tt]\d{2}:\d{2}(?::\d{2}(?:\.\d*)?)?(?:[Zz]|[+-]\d{2}:?\d{2})*[A-Za-z0-9_]*)?\b`)
 
 func ReportedWaitDeadline(text string, now time.Time, loc *time.Location) (time.Time, bool) {
 	if loc == nil {
@@ -19,7 +19,7 @@ func ReportedWaitDeadline(text string, now time.Time, loc *time.Location) (time.
 	}
 	dates := reportWaitDate.FindAllString(text, -1)
 	if len(dates) == 1 {
-		at, err := time.Parse(time.RFC3339, dates[0])
+		at, err := time.Parse(time.RFC3339Nano, dates[0])
 		if len(dates[0]) == len(time.DateOnly) {
 			if reportWaitClock.MatchString(text) {
 				return time.Time{}, false
@@ -36,12 +36,17 @@ func ReportedWaitDeadline(text string, now time.Time, loc *time.Location) (time.
 	if !containsAny(lower, []string{"wait", "after", "until", "等", "后", "待", "以降", "まで"}) {
 		return time.Time{}, false
 	}
-	clocks := reportWaitClock.FindAllStringSubmatch(text, -1)
-	if len(clocks) != 1 || strings.Contains(text, clocks[0][0]+":") {
+	clocks := reportWaitClock.FindAllStringIndex(text, -1)
+	if len(clocks) != 1 {
+		return time.Time{}, false
+	}
+	start, end := clocks[0][0], clocks[0][1]
+	if end < len(text) && text[end] == ':' ||
+		start > 0 && text[start-1] == ':' && (start == 1 || text[start-2] >= '0' && text[start-2] <= '9') {
 		return time.Time{}, false
 	}
 	local := now.In(loc)
-	clock, err := time.Parse("15:04", clocks[0][1]+":"+clocks[0][2])
+	clock, err := time.Parse("15:04", text[start:end])
 	if err != nil {
 		return time.Time{}, false
 	}

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 	"pgregory.net/rapid"
 )
 
@@ -34,9 +35,16 @@ func TestReadonlyReuseNeedsExplicitScopeChange(t *testing.T) {
 
 func TestOwnerReadonlyApproval(t *testing.T) {
 	at := time.Now().UTC()
-	scoped := db.TodoDecisionRow{Source: db.DecisionCard, CreatedAt: at.Add(time.Minute), ExecutionMode: "default"}
-	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{scoped}, at); ok {
-		t.Fatal("a scoped permission cannot authorize an unrelated writable assignment")
+	for _, scoped := range []db.TodoDecisionRow{
+		{Source: db.DecisionCard, CreatedAt: at.Add(time.Minute), ExecutionMode: "default"},
+		{Source: db.DecisionCard, Choice: "Repair", GrantsExecute: true, ExecutionMode: "bypassPermissions",
+			SourceMachine: "box", ExecutionWorkspace: "/code/app", ExecutionRole: "dev", CreatedAt: at.Add(time.Minute)},
+		{Source: db.DecisionCard, Choice: "Repair", GrantsExecute: true, ExecutionMode: "bypassPermissions",
+			SourceMachine: "mac", ExecutionWorkspace: "/code/other", ExecutionRole: "review", CreatedAt: at.Add(time.Minute)},
+	} {
+		if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{scoped}, at); ok {
+			t.Fatalf("a scoped permission grant cannot authorize an unrelated writable assignment: %+v", scoped)
+		}
 	}
 	for _, tc := range []struct {
 		name           string
@@ -72,6 +80,39 @@ func TestOwnerReadonlyApproval(t *testing.T) {
 	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{{Source: db.DecisionManual, Choice: "Approve writable Agent",
 		CreatedAt: at.Add(time.Minute)}}, time.Time{}); ok {
 		t.Fatal("legacy read-only start without a timestamp must fail closed")
+	}
+}
+
+func TestOwnerReadonlyApprovalRequiresOwnerSourceAndUnscopedExecution(t *testing.T) {
+	at := time.Now().UTC()
+	created := at.Add(time.Minute)
+	for _, row := range []db.TodoDecisionRow{
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, SourceMachine: "box", SourceSession: "s1", SourceMessage: "m1", CreatedAt: created},
+		{Source: db.DecisionCard, Choice: "Apply fix", GrantsExecute: true, SourceMachine: "box", SourceSession: "s2", SourceMessage: "m2", CreatedAt: created},
+		{Source: db.DecisionThread, Choice: "Apply fix", GrantsExecute: true, SourceMachine: "box", SourceSession: "s3", SourceMessage: "m3", CreatedAt: created},
+	} {
+		if got, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{row}, at); !ok || !got.Equal(created) {
+			t.Fatalf("owner unscoped grant with provenance rejected: %+v -> (%v, %v)", row, got, ok)
+		}
+	}
+	for _, row := range []db.TodoDecisionRow{
+		{Source: db.DecisionAgent, Choice: "Apply fix", GrantsExecute: true, CreatedAt: created},
+		{Source: db.DecisionOutcome, Choice: "Apply fix", GrantsExecute: true, CreatedAt: created},
+		{Source: "", Choice: "Apply fix", GrantsExecute: true, CreatedAt: created},
+		{Source: "unknown", Choice: "Apply fix", GrantsExecute: true, CreatedAt: created},
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, ExecutionMode: proto.ModeBypass, CreatedAt: created},
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, ExecutionSource: "verified", CreatedAt: created},
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, ExecutionRole: "dev", CreatedAt: created},
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, ExecutionLauncher: "claude", CreatedAt: created},
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, ExecutionHost: "herdr", CreatedAt: created},
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, ExecutionAgent: "claude", CreatedAt: created},
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, ExecutionWorkspace: "/code/app", CreatedAt: created},
+		{Source: db.DecisionCard, Choice: "Apply fix", GrantsExecute: true, SupersededBy: "dec_next", CreatedAt: created},
+		{Source: db.DecisionCard, Choice: "Apply fix", GrantsExecute: true, CreatedAt: at},
+	} {
+		if got, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{row}, at); ok {
+			t.Fatalf("non-owner or scoped row authorized writable work: %+v -> (%v, %v)", row, got, ok)
+		}
 	}
 }
 
@@ -247,6 +288,46 @@ func TestRecordAndCheckNoReportChannel(t *testing.T) {
 	}
 }
 
+func TestRecordAndHasVerifiedReportChannel(t *testing.T) {
+	if HasVerifiedReportChannel(nil, nil, "box", "s1") {
+		t.Fatal("nil lists must stay unverified (fail-closed)")
+	}
+	if got := RecordVerifiedReportChannel(nil, "", "s1", true); len(got) != 0 {
+		t.Fatalf("empty machine should be ignored: %v", got)
+	}
+	if got := RecordVerifiedReportChannel(nil, "box", "", true); len(got) != 0 {
+		t.Fatalf("empty session should be ignored: %v", got)
+	}
+
+	verified := RecordVerifiedReportChannel(nil, "box", "s1", true)
+	if len(verified) != 1 || verified[0] != "box/s1" {
+		t.Fatalf("RecordVerifiedReportChannel add = %v, want [box/s1]", verified)
+	}
+	if again := RecordVerifiedReportChannel(verified, "box", "s1", true); len(again) != 1 {
+		t.Fatalf("duplicate add grew slice: %v", again)
+	}
+	verified2 := RecordVerifiedReportChannel(verified, "box", "s2", true)
+	if len(verified) != 1 {
+		t.Fatalf("RecordVerifiedReportChannel mutated caller slice: %v", verified)
+	}
+	if !HasVerifiedReportChannel(verified2, nil, "box", "s1") || !HasVerifiedReportChannel(verified2, nil, "box", "s2") {
+		t.Fatalf("positively recorded sessions should verify: %v", verified2)
+	}
+	if HasVerifiedReportChannel(verified2, nil, "box", "s3") {
+		t.Fatal("unmarked session must remain unverified (fail-closed)")
+	}
+	if HasVerifiedReportChannel(verified2, []string{"box/s1"}, "box", "s1") {
+		t.Fatal("negative no-report record must override contradictory positive record")
+	}
+	cleared := RecordVerifiedReportChannel(verified2, "box", "s1", false)
+	if len(cleared) != 1 || cleared[0] != "box/s2" {
+		t.Fatalf("removing s1 = %v, want [box/s2]", cleared)
+	}
+	if empty := RecordVerifiedReportChannel(cleared, "box", "s2", false); empty != nil {
+		t.Fatalf("removing last verified session = %v, want nil", empty)
+	}
+}
+
 func TestAllWorkersConfirmedNoReportChannelRapid(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		type worker struct {
@@ -330,84 +411,6 @@ func TestHasPriorAgentRoundAndNonReviewWorker(t *testing.T) {
 	if !checkRound(agent{sid: "w1"}) || !checkWorker(agent{sid: "w1"}) {
 		t.Fatal("completed worker must count for both prior round and non-review worker")
 	}
-}
-
-func TestValidateSupervisorFindingsSupplement(t *testing.T) {
-	// Neither field set -> ordinary findings disposition review.
-	sup, clean, err := ValidateSupervisorFindingsSupplement("", false, 1, true, false, true, true, true, true)
-	if sup || clean != "" || err != nil {
-		t.Fatalf("ordinary review returned sup=%v clean=%q err=%v", sup, clean, err)
-	}
-
-	// Valid supplement succeeds with version 0 or 1 (conforming to pinned task_review JSON schema) and clips/flattens whitespace.
-	for _, ver := range []uint64{0, 1} {
-		sup, clean, err := ValidateSupervisorFindingsSupplement("  Codex sandbox\nblocked CLI report channel  ", true, ver, false, false, true, true, true, false)
-		if !sup || err != nil || clean != "Codex sandbox blocked CLI report channel" {
-			t.Fatalf("valid supplement (version=%d) returned sup=%v clean=%q err=%v", ver, sup, clean, err)
-		}
-	}
-
-	// Every boundary / anti-bypass condition must fail closed.
-	for _, tc := range []struct {
-		name                                                          string
-		reason                                                        string
-		hasFindings                                                   bool
-		version                                                       uint64
-		hasDispositions                                               bool
-		closed, readonly, hasSupervision, hasPriorWorker, hasExisting bool
-		wantSubstr                                                    string
-	}{
-		{"combined_with_version_gt_1", "no channel", true, 2, false, false, true, true, true, false, "cannot be combined"},
-		{"combined_with_dispositions", "no channel", true, 1, true, false, true, true, true, false, "cannot be combined"},
-		{"missing_reason", "   ", true, 1, false, false, true, true, true, false, "report_channel_unavailable_reason"},
-		{"missing_findings", "no channel", false, 1, false, false, true, true, true, false, "findings is required"},
-		{"closed_task", "no channel", true, 1, false, true, true, true, true, false, "closed task"},
-		{"writable_task", "no channel", true, 1, false, false, false, true, true, false, "read-only tasks"},
-		{"no_supervision", "no channel", true, 1, false, false, true, false, true, false, "supervision ledger"},
-		{"existing_report", "no channel", true, 1, false, false, true, true, true, true, "already has a findings report"},
-		{"no_prior_worker", "no channel", true, 1, false, false, true, true, false, false, "before a worker has run"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			sup, _, err := ValidateSupervisorFindingsSupplement(
-				tc.reason, tc.hasFindings, tc.version, tc.hasDispositions,
-				tc.closed, tc.readonly, tc.hasSupervision, tc.hasPriorWorker, tc.hasExisting,
-			)
-			if !sup || err == nil || !strings.Contains(err.Error(), tc.wantSubstr) {
-				t.Fatalf("got sup=%v err=%v, want error containing %q", sup, err, tc.wantSubstr)
-			}
-		})
-	}
-}
-
-func TestValidateSupervisorFindingsSupplementRapid(t *testing.T) {
-	rapid.Check(t, func(t *rapid.T) {
-		reason := rapid.SampledFrom([]string{"", "   ", "sandbox blocked CLI"}).Draw(t, "reason")
-		hasFindings := rapid.Bool().Draw(t, "hasFindings")
-		version := rapid.SampledFrom([]uint64{0, 1, 2}).Draw(t, "version")
-		hasDispositions := rapid.Bool().Draw(t, "hasDispositions")
-		closed := rapid.Bool().Draw(t, "closed")
-		readonly := rapid.Bool().Draw(t, "readonly")
-		hasSup := rapid.Bool().Draw(t, "hasSup")
-		hasWorker := rapid.Bool().Draw(t, "hasWorker")
-		hasExisting := rapid.Bool().Draw(t, "hasExisting")
-
-		sup, _, err := ValidateSupervisorFindingsSupplement(reason, hasFindings, version, hasDispositions, closed, readonly, hasSup, hasWorker, hasExisting)
-		hasReason := strings.TrimSpace(reason) != ""
-		wantSup := hasReason || hasFindings
-		if sup != wantSup {
-			t.Fatalf("supplement=%v want=%v", sup, wantSup)
-		}
-		if !wantSup {
-			if err != nil {
-				t.Fatalf("non-supplement unexpectedly failed: %v", err)
-			}
-			return
-		}
-		wantOK := version <= 1 && !hasDispositions && hasReason && hasFindings && !closed && readonly && hasSup && hasWorker && !hasExisting
-		if (err == nil) != wantOK {
-			t.Fatalf("err=%v wantOK=%v", err, wantOK)
-		}
-	})
 }
 
 func TestParentCloseoutReadyRespectsFollowUpStartFailure(t *testing.T) {

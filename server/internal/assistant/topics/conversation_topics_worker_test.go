@@ -17,10 +17,7 @@ import (
 
 type topicModelHost struct {
 	Host
-	model JSONModel
 }
-
-func (h topicModelHost) KnowledgeModel() JSONModel { return h.model }
 
 // Store and Logf answer New's memory bridge (#38941), which reads them when the component is built; this test reads no
 // memory and logs nothing.
@@ -29,7 +26,8 @@ func (topicModelHost) Logf(string, ...any)   {}
 
 func TestConversationTopicsModelOverride(t *testing.T) {
 	configured, override := &conversationTopicIntegrationModelTP1{}, &conversationTopicIntegrationModelTP1{}
-	c := New(topicModelHost{model: configured})
+	c := New(topicModelHost{})
+	c.knowledgeHook = func() JSONModel { return configured }
 	c.SetJSONModel(override)
 	if c.conversationTopicModel() != override {
 		t.Fatal("model override was ignored")

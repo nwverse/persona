@@ -39,6 +39,7 @@ func TestClassifyCodedStarts(t *testing.T) {
 		{proto.CodeLauncherIncompatible, KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{"codex_takeover_busy", KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{"codex_writable_symlink", KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
+		{assistantwire.CodeCodexHomeMismatch, KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{proto.CodeCodexEffortTerminal, KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{"task_workspace_busy", KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{"bad_request", KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
@@ -109,6 +110,35 @@ func TestClassifyTerminalDiagnostics(t *testing.T) {
 		if got.kind != KindLauncherMissing() || got.kind.scope != ScopeLauncher() {
 			t.Errorf("no terminal evidence: %+v", got)
 		}
+	}
+}
+
+func TestClassifyCodexHooksReview(t *testing.T) {
+	newFact := func() Fact {
+		f := codedFact(proto.CodeAgentStartStalled, "", "")
+		f.kind, f.command = KindTerminalReview(), CommandCodex()
+		return f
+	}
+	err := &rpc.Error{Code: proto.CodeAgentStartStalled, Message: "Hooks need review", Data: json.RawMessage(`{"delivered":"none","reason":"hooks_review"}`)}
+	session := &proto.Session{StartErrorCode: proto.CodeAgentStartStalled, StartError: "Hooks need review", StartErrorArgs: map[string]string{"reason": "hooks_review"}}
+	for name, got := range map[string]Fact{
+		"rpc":     Classify(Observe(err, nil, "")),
+		"session": Classify(Observe(nil, session, "")),
+	} {
+		if want := newFact(); got != want {
+			t.Fatalf("%s: got %+v, want %+v", name, got, want)
+		}
+		if !got.RetainsStartSite() || KindString(got) != "terminal_review" {
+			t.Fatalf("%s lost terminal-only semantics: %+v kind=%s", name, got, KindString(got))
+		}
+	}
+	ordinary := Classify(Observe(&rpc.Error{Code: proto.CodeAgentStartStalled, Data: json.RawMessage(`{"reason":"timeout"}`)}, nil, ""))
+	if ordinary.Is(KindTerminalReview()) || !ordinary.Is(KindAgentStalled()) {
+		t.Fatalf("ordinary stalled start misclassified: %+v", ordinary)
+	}
+	generic := Classify(Observe(&rpc.Error{Code: proto.CodeAgentStartStalled, Data: json.RawMessage(`{"reason":"terminal_action_review","terminal_action":"review"}`)}, nil, ""))
+	if !generic.Is(KindTerminalReview()) || KindString(generic) != "terminal_review" {
+		t.Fatalf("generic terminal review was not classified: %+v", generic)
 	}
 }
 
@@ -310,5 +340,29 @@ func TestClassifySignInEvidence(t *testing.T) {
 	compat := Classify(ObserveLauncher("agy 1.6.0 is not compatible with this Persona Antigravity runtime: native: GetCascadeTrajectory: unauthenticated: missing CSRF token."))
 	if compat.Is(KindAuth()) || compat.Is(KindSignedOut()) {
 		t.Fatalf("runtime compatibility failure misclassified as auth/sign-out: %+v", compat)
+	}
+}
+
+func TestClassifyCodexHomeMismatchReasonAndPlainStartFailed(t *testing.T) {
+	wireErr := &rpc.Error{
+		Code: assistantwire.CodeAssistantStartFailed,
+		Data: json.RawMessage(`{"reason":"codex_home_mismatch","delivered":"none","retryable":false}`),
+	}
+	if got := Classify(Observe(wireErr, nil, "")); !got.Is(KindRequestRejected()) || got.evidence != EvidenceStructured() {
+		t.Fatalf("wire codex_home_mismatch = %+v, want structured RequestRejected", got)
+	}
+	fromSession := &proto.Session{
+		StartErrorCode: assistantwire.CodeAssistantStartFailed,
+		StartErrorArgs: map[string]string{"reason": assistantwire.ReasonCodexHomeMismatch},
+	}
+	if got := Classify(Observe(nil, fromSession, "")); !got.Is(KindRequestRejected()) || got.evidence != EvidenceStructured() {
+		t.Fatalf("session codex_home_mismatch = %+v, want structured RequestRejected", got)
+	}
+	plain := &rpc.Error{
+		Code: assistantwire.CodeAssistantStartFailed,
+		Data: json.RawMessage(`{"delivered":"none"}`),
+	}
+	if got := Classify(Observe(plain, nil, "")); !got.Is(KindUnknown()) {
+		t.Fatalf("plain assistant_start_failed = %+v, want Unknown", got)
 	}
 }

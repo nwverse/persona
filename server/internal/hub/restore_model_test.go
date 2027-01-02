@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"io"
 	"log"
 	"net/http"
@@ -26,10 +27,10 @@ func TestRestoreModelNeedsAFullDevice(t *testing.T) {
 			t.Errorf("%s was let through: %d", role, w.Code)
 		}
 	}
-	if allowed(principal{ID: "dev", Role: roleAnswer}, http.MethodPost, "/api/v1/sessions/m1/s1/restore-model") {
+	if httpauth.Allowed(principal{ID: "dev", Role: roleAnswer}.Role, http.MethodPost, "/api/v1/sessions/m1/s1/restore-model") {
 		t.Error("an answer-only device may POST the route")
 	}
-	if allowed(principal{ID: "dev_link", Role: roleLink}, http.MethodPost, "/api/v1/sessions/m1/s1/restore-model") {
+	if httpauth.Allowed(principal{ID: "dev_link", Role: roleLink}.Role, http.MethodPost, "/api/v1/sessions/m1/s1/restore-model") {
 		t.Error("a link may POST the route")
 	}
 	if w := rn.post(roleFull, "pane:w1:p2", ``); w.Code != http.StatusBadRequest {
@@ -174,9 +175,9 @@ func (rn *sessionNode) calls() ([]string, []string) {
 
 func sessionTestHub(t *testing.T, request func(context.Context, string, json.RawMessage) (any, error)) *Hub {
 	t.Helper()
-	h := &Hub{byID: map[string]*Machine{}, logger: log.New(io.Discard, "", 0)}
+	h := withHubRoster(&Hub{logger: log.New(io.Discard, "", 0)}, map[string]*Machine{}, nil)
 	m := newMachine(h, MachineConfig{ID: "m1", Name: "m1"})
 	m.peer = setuproutestest.SessionPeer(t, request)
-	h.byID["m1"] = m
+	h.reg().PutMachine("m1", m)
 	return h
 }

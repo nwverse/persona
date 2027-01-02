@@ -3,6 +3,7 @@ package link
 import (
 	"cmp"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -325,7 +326,16 @@ func (l *link) serve(ctx context.Context, c *Config, o Options, rep *reporter, m
 			go func(id string) {
 				if err := l.forward(ctx, id, o.Target); err != nil && ctx.Err() == nil {
 					o.Logf("link: stream %s: %s", id, ErrorText(i18n.En, err))
-					_ = l.send(ctx, Message{Type: "open_failed", ID: id, Error: err.Error()})
+					var streamErr *streamOpenError
+					retryable := errors.As(err, &streamErr)
+					var retryAfterMS int64
+					if retryable {
+						retryAfterMS = streamErr.retry.Milliseconds()
+					}
+					_ = l.send(ctx, Message{
+						Type: "open_failed", ID: id, Error: err.Error(),
+						Retryable: retryable, RetryAfterMS: retryAfterMS,
+					})
 					rep.streamFailure(ctx, l.gen, err.Error())
 				}
 			}(m.ID)
@@ -411,6 +421,7 @@ func (l *link) monitor(ctx context.Context, cancel context.CancelCauseFunc, c *C
 			Machine:     c.Machine,
 			Trust:       c.Trust,
 			Token:       c.Token,
+			Access:      c.Access,
 			SSH:         c.SSH,
 			Proxy:       c.Proxy,
 			ProxyFirst:  c.ProxyFirst,
@@ -423,7 +434,7 @@ func (l *link) monitor(ctx context.Context, cancel context.CancelCauseFunc, c *C
 	}
 	probeCfg := func() Config {
 		snap := currentCfg()
-		return Config{Hub: snap.Hub, FP: snap.FP, FPNext: snap.FPNext, Trust: snap.Trust, Token: snap.Token}
+		return Config{Hub: snap.Hub, FP: snap.FP, FPNext: snap.FPNext, Trust: snap.Trust, Token: snap.Token, Access: snap.Access}
 	}
 	var beating, checking bool
 	defer func() {
@@ -775,7 +786,7 @@ func (l *link) updatePairing(path, token string, change func(*Config)) bool {
 
 func (c *Config) sameActivePairing(other *Config) bool {
 	return c.Hub == other.Hub && c.Machine == other.Machine && PinsIntersect(c.FP, c.FPNext, other.FP, other.FPNext) &&
-		c.Trust == other.Trust && c.Token == other.Token && c.SSH.Equal(other.SSH)
+		c.Trust == other.Trust && c.Token == other.Token && c.Access == other.Access && c.SSH.Equal(other.SSH)
 }
 
 // A changed pairing, tunnel or effective proxy policy ends the old link. Transient read errors keep it up.
@@ -890,6 +901,58 @@ func (l *link) localGone(memory *routeMemory) bool {
 	return true
 }
 
+// streamOpenError marks a failure after the local node socket was reached while dialing the Hub stream.
+type streamOpenError struct {
+	err   error
+	retry time.Duration
+}
+
+func (e *streamOpenError) Error() string { return e.err.Error() }
+func (e *streamOpenError) Unwrap() error { return e.err }
+
+// streamDialRetryable distinguishes lossy new connections from deterministic HTTP, credential and TLS failures.
+func streamDialRetryable(err error, he *httpError) (bool, time.Duration) {
+	retryAfter := time.Duration(0)
+	relevant := false
+	if he != nil && (he.status >= http.StatusInternalServerError || he.status == http.StatusTooManyRequests) {
+		relevant = true
+		retryAfter = he.retry
+	}
+	forEachError(err, func(child error) bool {
+		var he *httpError
+		if errors.As(child, &he) {
+			if he.status >= http.StatusInternalServerError || he.status == http.StatusTooManyRequests {
+				relevant = true
+				retryAfter = max(retryAfter, he.retry)
+			}
+			return false
+		}
+		if retryable, hint := transientRelayError(child); retryable {
+			relevant = true
+			retryAfter = max(retryAfter, hint)
+			return false
+		}
+		if errors.Is(child, errPin) || errors.Is(child, errCredentialRefused) {
+			return false
+		}
+		var certErr *tls.CertificateVerificationError
+		if errors.As(child, &certErr) {
+			return false
+		}
+		var urlErr *url.Error
+		if errors.As(child, &urlErr) {
+			child = urlErr.Err
+		}
+		var netErr net.Error
+		if errors.As(child, &netErr) || errors.Is(child, context.DeadlineExceeded) ||
+			errors.Is(child, io.EOF) || errors.Is(child, io.ErrUnexpectedEOF) {
+			relevant = true
+		}
+		return false
+	})
+	return relevant, retryAfter
+}
+
 // forward opens only the resident node socket and bridges it to the hub's stream.
 func (l *link) forward(ctx context.Context, id, target string) error {
 	node, err := dialNode(ctx, target)
@@ -900,12 +963,19 @@ func (l *link) forward(ctx context.Context, id, target string) error {
 		return nodeMissing(runtime.GOOS, target)
 	}
 	defer node.Close()
-	dctx, dcancel := context.WithTimeout(ctx, dialTimeout) // the handshake only: the stream lives as long as the link
+	dctx, dcancel := context.WithTimeout(ctx, dialTimeout) // TCP has its own short dial budget; TLS/WS keep this one
 	defer dcancel()
 	ws, resp, err := diagnosticDial(dctx, wsURL(cmp.Or(l.baseURL, l.ep.URL), StreamPath+"?id="+id), &websocket.DialOptions{
 		HTTPClient: l.streams, HTTPHeader: bearer(l.token), CompressionMode: StreamCompression}, "stream", l.ep.Kind, 1)
 	if err != nil {
-		return NewTextError("link-errors.stream_open_failed", handshakeError(resp, err))
+		handshakeErr := handshakeError(resp, err)
+		he, _ := handshakeErr.(*httpError)
+		textErr := NewTextError("link-errors.stream_open_failed", handshakeErr)
+		retryable, retryAfter := streamDialRetryable(err, he)
+		if retryable {
+			return &streamOpenError{err: textErr, retry: retryAfter}
+		}
+		return textErr
 	}
 	nc := websocket.NetConn(ctx, ws, websocket.MessageBinary)
 	defer nc.Close()

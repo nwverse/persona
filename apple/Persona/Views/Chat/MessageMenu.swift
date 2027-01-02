@@ -220,6 +220,7 @@ final class MessageMenu {
         guard let lift else { return }
         // All of them then: the words move as the rest comes in.
         guard lift.bar.rest == nil else { return readLift { [weak self] _ in self?.selectInPlace(at: nil) } }
+        guard MessageActionBar.hasSelectableText(lift.bar) else { return }
         Haptics.tap()
         withAnimation(Theme.Motion.state) { inPlace = InPlaceSelect(at: point) }
     }
@@ -501,10 +502,11 @@ extension View {
     /// delete: one only on this phone ends in Delete (#4626), on the bar and in the plain context menu alike.
     func messageActionBar(id: String, text: String, isUser: Bool, date: Date? = nil, pending: Bool = false, from: String? = nil,
                           delete: MessageBarDelete? = nil, starItem: Item? = nil, showsStar: Bool = true,
-                          showsShortcuts: Bool = true, quiet: Bool = false, rest: MessageRest? = nil) -> some View {
+                          showsShortcuts: Bool = true, quiet: Bool = false, rest: MessageRest? = nil,
+                          footerItem: Item? = nil) -> some View {
         let bar = MessageBarInfo(id: id, text: text, isUser: isUser, date: date, pending: pending, from: from,
                                  delete: delete, starItem: starItem, showsShortcuts: showsShortcuts, quiet: quiet, rest: rest)
-        return modifier(MessageActionBarHost(bar: bar, showsStar: showsStar))
+        return modifier(MessageActionBarHost(bar: bar, showsStar: showsStar, footerItem: footerItem))
     }
 }
 
@@ -527,9 +529,6 @@ private struct MessageLongPress<P: View>: ViewModifier {
                 #if DEBUG
                 .modifier(LiftLinesReader { [id] in LiftLines.shared.chat[id] = $0 })
                 #endif
-                .onGeometryChange(for: LiftPlace.Frames.self) { g in
-                    LiftPlace.Frames(global: g.frame(in: .global), row: g.frame(in: .named(MessageMenu.row)))
-                } action: { place.frames = $0 }
                 .gesture(LongPressAt(changed: menu.pressChanged) { p in
                     if let opens, opens() { return } // it opened (with its own tap of the haptics), no bar
                     Haptics.tap()
@@ -541,16 +540,25 @@ private struct MessageLongPress<P: View>: ViewModifier {
                     guard on, menu.lift?.bar.id != id else { return }
                     if menu.selectAfterLift == id {
                         guard bar?.showsShortcuts == true else { return }
-                        menu.anchor = CGPoint(x: place.frames.row.midX, y: place.frames.row.midY)
                     }
                     capturing = true
                 }
                 .background {
                     if capturing {
-                        EnvironmentCapture { env in
-                            capturing = false
-                            place.environment = env
-                            lift(menu)
+                        GeometryReader { g in
+                            let frames = LiftPlace.Frames(
+                                global: g.frame(in: .global), // perf-ok: mounted only for one frame while capturing a long-pressed message
+                                row: g.frame(in: .named(MessageMenu.row))
+                            )
+                            EnvironmentCapture { env in
+                                capturing = false
+                                place.frames = frames
+                                place.environment = env
+                                if menu.selectAfterLift == id {
+                                    menu.anchor = CGPoint(x: frames.row.midX, y: frames.row.midY)
+                                }
+                                lift(menu)
+                            }
                         }
                     }
                 }
@@ -629,6 +637,7 @@ private struct MessageActionBarHost: ViewModifier {
     #endif
     let bar: MessageBarInfo
     let showsStar: Bool
+    let footerItem: Item?
     #if os(iOS)
     @Environment(\.messagePlacementHub) private var hub
     #endif
@@ -655,11 +664,19 @@ private struct MessageActionBarHost: ViewModifier {
                 .coordinateSpace(.named(MessageMenu.row))
                 .zIndex(menu.selected == bar.id ? 1 : 0)
         } else {
-            content.contextMenu {
+            let plain = content.contextMenu {
                 CopyButton(text: bar.text, asMarkdown: !bar.isUser)
                 if let delete = bar.delete, MessageFooterPlacement.delete.visibility(in: placement) != .hidden {
                     Button(role: .destructive, action: delete.run) { Label(delete.title, systemImage: Theme.Icon.delete) }
                 }
+            }
+            if let footerItem {
+                VStack(alignment: bar.isUser ? .trailing : .leading, spacing: Theme.Space.flush) {
+                    plain
+                    ReplyUsageFooter(item: footerItem)
+                }
+            } else {
+                plain
             }
         }
     }
@@ -670,11 +687,20 @@ private struct MessageActionBarHost: ViewModifier {
             swipeable(content, menu)
                 .modifier(ReactionRow(bar: bar))
             if bar.showsShortcuts, let placement, !placement.pinnedDeviceEntries.isEmpty {
-                MessagePinnedActions(bar: bar, menu: menu, placement: placement)
+                MessagePinnedActions(bar: bar, menu: menu, placement: placement, footerItem: footerItem)
+            } else if let footerItem {
+                ReplyUsageFooter(item: footerItem)
             }
         }
         #else
-        swipeable(content, menu)
+        if let footerItem {
+            VStack(alignment: bar.isUser ? .trailing : .leading, spacing: Theme.Space.flush) {
+                swipeable(content, menu)
+                ReplyUsageFooter(item: footerItem)
+            }
+        } else {
+            swipeable(content, menu)
+        }
         #endif
     }
 
@@ -778,10 +804,18 @@ struct MessageActionBar: View {
         }
     }
 
+    /// Whether `bar` has text that can be selected in place (or deferred full text still to be loaded).
+    /// Image-only messages (`text: ""`, `rest == nil`) have no `.selectableInLift` overlay and hide Select Text.
+    static func hasSelectableText(_ bar: MessageBarInfo) -> Bool {
+        !bar.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || bar.rest != nil
+    }
+
     /// How many actions the bar has for this message.
-    static func count(id: String, isUser: Bool, menu: MessageMenu, pending: Bool = false, deletes: Bool = false, item: Item? = nil) -> Int {
-        if pending { return 3 + (deletes ? 1 : 0) }
-        return 4
+    static func count(id: String, isUser: Bool, menu: MessageMenu, pending: Bool = false, deletes: Bool = false,
+                      item: Item? = nil, selectableText: Bool = true) -> Int {
+        let select = selectableText ? 1 : 0
+        if pending { return 2 + select + (deletes ? 1 : 0) }
+        return 3 + select
             + (editAction(id: id, isUser: isUser, menu: menu, pending: pending) != nil ? 1 : 0)
             + (forks(id: id, isUser: isUser, menu: menu) ? 1 : 0)
             + (rewinds(id: id, isUser: isUser, menu: menu, item: item) ? 1 : 0)
@@ -870,7 +904,7 @@ struct MessageActionBar: View {
                 menu.copy(menu.textWithPages(copied ?? text, for: bar), asMarkdown: !isUser, to: pasteboard)
             })
         }
-        if shows(.selectText) {
+        if shows(.selectText), Self.hasSelectableText(bar) {
             all.append(Action(placement: .selectText, title: String(localized: "Select Text [Message Menu 4d8efc]"),
                               symbol: Theme.Icon.select, closes: false) {
                 if pinned {
@@ -1109,16 +1143,21 @@ extension EnvironmentValues {
     @Entry var messagePlacementHub: HubLink?
 }
 
-private struct MessagePinnedActions: View {
+struct MessagePinnedActions: View {
     @Environment(\.replyUsage) private var usage
     @Environment(\.replyAnswers) private var answers
     @Environment(\.replyTranslationGroup) private var translationGroup
     @Environment(\.rowMemoScope) private var rowScope
     @Environment(\.reactionStore) private var reactions
     @Environment(\.starredChat) private var starred
+    @Environment(\.chatLayout) private var layout
     let bar: MessageBarInfo
     let menu: MessageMenu
     let placement: UIPlacementProjection
+    var footerItem: Item? = nil
+    #if DEBUG
+    var probeSpace: String? = nil
+    #endif
 
     var body: some View {
         let translate = pins(.translate) ? ReplyTranslations.shared.menuAction(
@@ -1129,12 +1168,51 @@ private struct MessagePinnedActions: View {
         let actions = MessageActionBar.actions(for: bar, menu: menu, placement: placement, memoScope: rowScope, pinned: true,
                                                translate: translate, usage: pins(.turnUsage) ? usage[bar.id] : nil,
                                                star: pins(.star) ? starred?.action(for: bar) : nil)
-        if !actions.isEmpty || picker != nil {
-            ViewThatFits(in: .horizontal) {
-                buttons(actions, picker: picker).fixedSize(horizontal: true, vertical: false)
-                ScrollView(.horizontal) { buttons(actions, picker: picker) }.scrollIndicators(.hidden)
+        let hasActions = !actions.isEmpty || picker != nil
+        let showsTranslate = placement.deviceVisibility(of: MessageFooterPlacement.translate.id) == nil
+        let showsUsage = placement.deviceVisibility(of: MessageFooterPlacement.turnUsage.id) == nil
+        let resolvedFooter = footerItem.map {
+            ReplyUsageFooter.resolve(
+                item: $0,
+                usage: usage,
+                layout: layout,
+                answers: answers,
+                group: translationGroup,
+                memoScope: rowScope,
+                showsTranslate: showsTranslate,
+                showsUsage: showsUsage
+            )
+        }
+        if hasActions, let footerItem, let resolvedFooter, resolvedFooter.hasAnyContent {
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                if let translation = resolvedFooter.translation {
+                    ReplyTranslationStatus(row: translation.row, text: translation.text)
+                }
+                if resolvedFooter.hasInlineRow {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .center, spacing: Theme.MessageActionIcon.metadataSpacing) {
+                            alignedButtons(actions, picker: picker)
+                            inlineFooter(for: footerItem)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                            actionStrip(actions, picker: picker)
+                            inlineFooter(for: footerItem)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    actionStrip(actions, picker: picker)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
-            .frame(maxWidth: .infinity, alignment: bar.isUser ? .trailing : .leading)
+            .padding(.top, Theme.MessageActionIcon.topSpacing)
+        } else if hasActions {
+            actionStrip(actions, picker: picker)
+                .padding(.top, Theme.MessageActionIcon.topSpacing)
+                .frame(maxWidth: .infinity, alignment: bar.isUser ? .trailing : .leading)
+        } else if let footerItem {
+            ReplyUsageFooter(item: footerItem, placement: placement)
         }
     }
 
@@ -1142,8 +1220,28 @@ private struct MessagePinnedActions: View {
         placement.deviceVisibility(of: action.id) == .pinned
     }
 
+    private func alignedButtons(_ actions: [MessageActionBar.Action], picker: ReactionTarget?) -> some View {
+        buttons(actions, picker: picker)
+            .padding(bar.isUser ? .trailing : .leading, -Theme.MessageActionIcon.edgeInset)
+    }
+
+    private func actionStrip(_ actions: [MessageActionBar.Action], picker: ReactionTarget?) -> some View {
+        ViewThatFits(in: .horizontal) {
+            alignedButtons(actions, picker: picker).fixedSize(horizontal: true, vertical: false)
+            ScrollView(.horizontal) { buttons(actions, picker: picker) }.scrollIndicators(.hidden)
+        }
+    }
+
+    private func inlineFooter(for footerItem: Item) -> some View {
+        #if DEBUG
+        ReplyUsageFooter(item: footerItem, inline: true, placement: placement, probeSpace: probeSpace)
+        #else
+        ReplyUsageFooter(item: footerItem, inline: true, placement: placement)
+        #endif
+    }
+
     private func buttons(_ actions: [MessageActionBar.Action], picker: ReactionTarget?) -> some View {
-        HStack(spacing: Theme.Space.flush) {
+        HStack(spacing: Theme.MessageActionIcon.spacing) {
             ForEach(placement.pinnedDeviceEntries, id: \.self) { id in
                 if id == MessageFooterPlacement.react.id, let picker {
                     PinnedReactionPicker(target: picker)
@@ -1153,13 +1251,17 @@ private struct MessagePinnedActions: View {
                         action.perform()
                     } label: {
                         ThemedIcon(action.symbol)
-                            .font(Theme.Font.secondary)
+                            .font(Theme.MessageActionIcon.font)
+                            .imageScale(Theme.MessageActionIcon.scale)
                             .foregroundStyle(action.tint.map { AnyShapeStyle($0) }
                                 ?? AnyShapeStyle(action.dimmed ? HierarchicalShapeStyle.tertiary : .secondary))
-                            .tapTargetFrame()
-                            .contentShape(.rect)
+                            .messageActionButtonLabel()
+                            #if DEBUG
+                            .messageFooterFrameProbe(id: "message-shortcut-" + action.id, space: probeSpace)
+                            #endif
                     }
                     .buttonStyle(.plain)
+                    .messageActionButtonLayoutCompensation()
                     .accessibilityLabel(action.title)
                     .accessibilityShowsLargeContentViewer { ThemedIcon(action.symbol); Text(action.title) }
                     .accessibilityIdentifier("message-shortcut-" + action.id)
@@ -1168,6 +1270,27 @@ private struct MessagePinnedActions: View {
         }
     }
 }
+
+#if DEBUG
+struct MessageFooterFramesKey: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+extension View {
+    @ViewBuilder func messageFooterFrameProbe(id: String, space: String?) -> some View {
+        if let space {
+            background(GeometryReader { proxy in
+                Color.clear.preference(key: MessageFooterFramesKey.self, value: [id: proxy.frame(in: .named(space))])
+            })
+        } else {
+            self
+        }
+    }
+}
+#endif
 #endif
 
 extension View {

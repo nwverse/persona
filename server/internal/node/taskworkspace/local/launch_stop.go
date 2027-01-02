@@ -64,6 +64,9 @@ func (s LaunchStateStamp) Equal(other LaunchStateStamp) bool {
 		s.stopCause == other.stopCause && s.stopCauseAt == other.stopCauseAt
 }
 
+// Stopped reports whether the saved record carries authoritative stop provenance.
+func (s LaunchStateStamp) Stopped() bool { return s.stopCause != proto.StopUnknown }
+
 // EvaluateRuntimeLaunchStopped decides whether a runtime-owned launch session
 // is positively stopped and safe to clear.
 func EvaluateRuntimeLaunchStopped(
@@ -75,7 +78,7 @@ func EvaluateRuntimeLaunchStopped(
 	listedSessions func() bool,
 	isClosed func() bool,
 	runtimeStopCause func() (proto.StopCause, bool),
-	nodeStopCause func() proto.StopCause,
+	nodeStopped func() bool,
 	confirmStopped func(context.Context, *proto.Session) bool,
 	locallyHeld func() bool,
 ) bool {
@@ -95,7 +98,7 @@ func EvaluateRuntimeLaunchStopped(
 		if r.Status != proto.StatusOffline {
 			return false
 		}
-		if r.Archived || r.StartError != "" || r.ReadOnlyReason == stoppedReason || nodeStopCause() != proto.StopUnknown {
+		if r.Archived || r.StartError != "" || r.ReadOnlyReason == stoppedReason || nodeStopped() {
 			return true
 		}
 		cause, hasCause := runtimeStopCause()
@@ -107,7 +110,7 @@ func EvaluateRuntimeLaunchStopped(
 	if cause, hasCause := runtimeStopCause(); hasCause && cause != proto.StopUnknown {
 		return true
 	}
-	if nodeStopCause() != proto.StopUnknown {
+	if nodeStopped() {
 		return true
 	}
 	if !confirmedStarted || !confirmStopped(ctx, nil) {
@@ -122,7 +125,7 @@ func EvaluateUnregisteredRuntimeLaunchStopped(
 	ctx context.Context,
 	confirmedStarted bool,
 	companionStarting, pendingByPrefix bool,
-	nodeStopCause proto.StopCause,
+	nodeStopped bool,
 	listedCount int,
 	hasRowAt func(int) bool,
 	evaluateAt func(context.Context, int) bool,
@@ -132,7 +135,7 @@ func EvaluateUnregisteredRuntimeLaunchStopped(
 	if companionStarting || pendingByPrefix {
 		return false
 	}
-	if nodeStopCause != proto.StopUnknown {
+	if nodeStopped {
 		return true
 	}
 	if !confirmedStarted || listedCount == 0 {

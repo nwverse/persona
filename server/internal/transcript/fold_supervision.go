@@ -125,7 +125,7 @@ func legacyFoldMayHideOwnerAlert(f *proto.Fold) bool {
 			return true
 		}
 		switch PersonaToolName(raw) {
-		case "notify_user", "ask_user", "urgent_call", "ask_escalate", "task_review", "supervision_finish", "task_plan", "persona_call", "persona_tool_call":
+		case "notify_user", "phone_notify", "ask_user", "urgent_call", "ask_escalate", "task_review", "supervision_finish", "interaction_answer", "task_plan", "persona_call", "persona_tool_call":
 			return true
 		}
 	}
@@ -237,7 +237,7 @@ func parseInternalReviewJSON(body string) bool {
 
 func isPotentialOwnerToolName(name string) bool {
 	switch name {
-	case "notify_user", "ask_user", "urgent_call", "ask_escalate", "task_review", "supervision_finish", "task_plan", "persona_call", "persona_tool_call":
+	case "notify_user", "phone_notify", "ask_user", "urgent_call", "ask_escalate", "task_review", "supervision_finish", "interaction_answer", "task_plan", "persona_call", "persona_tool_call":
 		return true
 	}
 	return false
@@ -307,6 +307,9 @@ func hasOwnerAlertAttemptInRange(items []proto.Item, start, end int, paired map[
 		if it.Kind != proto.KindToolUse {
 			continue
 		}
+		if toolInputCarriesOwnerQuote(it) {
+			return true
+		}
 		incomplete := isIncompleteToolItem(it)
 		// Unresolved, clipped, or incomplete Persona dispatch envelopes cannot prove the inner tool was non-owner.
 		if compat.IsFoldMetaTool(it.ToolName) {
@@ -328,6 +331,15 @@ func hasOwnerAlertAttemptInRange(items []proto.Item, start, end int, paired map[
 		switch name {
 		case "notify_user", "ask_user", "urgent_call":
 			return true
+		case "phone_notify":
+			trimmed := bytes.TrimSpace(input)
+			if len(trimmed) == 0 || trimmed[0] != '{' || bytes.Contains(trimmed, []byte(`"zz_persona_clipped"`)) {
+				return true
+			}
+			var args map[string]json.RawMessage
+			if json.Unmarshal(trimmed, &args) != nil {
+				return true
+			}
 		case "task_plan":
 			if res == nil || (!res.IsError && taskPlanNeedsStart(*res)) {
 				return true
@@ -347,6 +359,19 @@ func hasOwnerAlertAttemptInRange(items []proto.Item, start, end int, paired map[
 				return true
 			}
 			if res != nil && !res.IsError && supervisionFinishVisibility(*res) == "user" {
+				return true
+			}
+			if res == nil || !silentSupervisionFinish(name, *res) {
+				return true
+			}
+		case "interaction_answer":
+			if res == nil || res.IsError {
+				return true
+			}
+			if vis, noop, downgraded, ok := supervisionFinishReceipt(*res); ok && (vis != "silent" || noop || downgraded) {
+				return true
+			}
+			if interactionAnswerRequestsSilentFinish(it, input) && !silentSupervisionFinish(name, *res) {
 				return true
 			}
 		case "task_review":
@@ -438,8 +463,8 @@ func silentSupervisionRoundHasToolError(items []proto.Item) bool {
 }
 
 // silentSupervisionRoundHasInvalidReceipt reports a noop/downgraded
-// supervision_finish receipt in the round. Such a receipt is not a clean silent
-// completion even if a later valid receipt is also present.
+// supervision_finish or atomic interaction_answer finish receipt in the round.
+// Such a receipt is not a clean silent completion even if a later valid receipt is also present.
 func silentSupervisionRoundHasInvalidReceipt(items []proto.Item, uses map[string]proto.Item) bool {
 	for _, it := range items {
 		if it.Kind != proto.KindToolResult || it.IsError || it.ToolUseID == "" {
@@ -450,7 +475,7 @@ func silentSupervisionRoundHasInvalidReceipt(items []proto.Item, uses map[string
 			continue
 		}
 		name, _ := supervisionToolCall(use)
-		if supervisionToolName(name) != "supervision_finish" {
+		if !isSupervisionFinishTool(supervisionToolName(name)) {
 			continue
 		}
 		_, noop, downgraded, ok := supervisionFinishReceipt(it)
@@ -537,7 +562,11 @@ func promotedSupervisionRound(items []proto.Item, uses map[string]proto.Item) bo
 	return false
 }
 
-var supervisionTools = []string{"notify_user", "ask_user", "urgent_call", "supervision_finish", "task_review", "ask_escalate", "message_react"}
+var supervisionTools = []string{"notify_user", "ask_user", "urgent_call", "supervision_finish", "interaction_answer", "task_review", "ask_escalate", "message_react"}
+
+func isSupervisionFinishTool(name string) bool {
+	return name == "supervision_finish" || name == "interaction_answer"
+}
 
 // ToolUseMayAffectSupervision reports whether a call can affect a supervision
 // round's visibility, including a dispatcher call with an incomplete stored item.
@@ -627,7 +656,7 @@ func supervisionFinishVisibility(result proto.Item) string {
 }
 
 func silentSupervisionFinish(toolName string, result proto.Item) bool {
-	if result.IsError || toolName != "supervision_finish" {
+	if result.IsError || isIncompleteToolItem(result) || !isSupervisionFinishTool(toolName) {
 		return false
 	}
 	visibility, noop, downgraded, ok := supervisionFinishReceipt(result)
@@ -727,7 +756,7 @@ func hasSuccessfulUserAction(run []proto.Item, uses map[string]proto.Item, revie
 			if !internalAskEscalateResult(result) {
 				return true
 			}
-		case "supervision_finish":
+		case "supervision_finish", "interaction_answer":
 			if supervisionFinishVisibility(result) == "user" {
 				return true
 			}

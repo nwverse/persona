@@ -36,6 +36,8 @@ registerHooks({
    export const nativeMemoryOptimizer={handleMemoryLevel(level,evictFiles,evictModules){if(level>=1 && evictFiles)evictFiles(['libpersona_core_ohos.so','libpersona_ssh.so','libpersona_ssh_core.so']).catch(()=>{});if(level>=2 && evictModules)evictModules(['entry']).catch(()=>{});}};
    export function registerNativeCoreProjections(){s.nativeCoreRegistered=(s.nativeCoreRegistered||0)+1;return [];}
    export function registerNativeCoreContinuity(){s.nativeCoreContinuityRegistered=(s.nativeCoreContinuityRegistered||0)+1;return true;}
+   export function registerNativeCoreSync(){s.nativeSyncRegistered=(s.nativeSyncRegistered||0)+1;return true;}
+   export function registerNativeCoreStorage(){s.storageRegistered=(s.storageRegistered||0)+1;return true;}
    export function registerNativeScreenVideoDecoder(){s.nativeScreenVideoRegistered=(s.nativeScreenVideoRegistered||0)+1;}
    export function clearNativeCoreCaches(){s.nativeCoreCachesCleared=(s.nativeCoreCachesCleared||0)+1;}
    export const rpc={};
@@ -110,7 +112,7 @@ registerHooks({
 const {default:EntryAbility}=await import('../entry/src/main/ets/entryability/EntryAbility.ets');
 const turn=()=>new Promise(resolve=>setTimeout(resolve,0));
 function reset(){Object.assign(state,{
- foreground:true,telemetry:[],initializations:0,shortcutSyncs:0,floatSyncs:0,mockAnnouncements:0,keepTransport:undefined,requestingPermission:false,
+ foreground:true,nativeSyncRegistered:0,telemetry:[],initializations:0,shortcutSyncs:0,floatSyncs:0,mockAnnouncements:0,keepTransport:undefined,requestingPermission:false,
  deviceBackgrounds:[],deviceForegrounds:0,clipboardStops:0,clipboardStarts:0,scanStops:0,handStops:0,handStarts:0,
  ready:true,connected:false,profile:{id:'',manager:''},profiles:[],generation:0,scope:'',directoryReady:false,directorySessions:[],sessions:[],pulseSummaries:[],desktopActionHandler:null,peekReconcileFlag:null,clearReconcileImpl:null,clearReconcileCalls:[],reconcileWrites:null,reportedErrors:[],stopCalls:[],toastErrors:[],stopFailure:null,foregrounded:0,background:0,activated:0,recordingStops:0,dictationStops:0,lookUnbinds:0,localeAnnouncements:0,language:'default',notifications:[],xiaoYiRoutes:[],scheduledSuggestions:[],suggestionsScheduleReset:0,harmonyShareSuspended:0,harmonyShareResumed:0,harmonyShareUnregistered:0,forgetHooks:[],statusHooks:[],modelSyncHooks:[],query:Promise.resolve(),init:Promise.resolve()});}
 test('fresh mock Wants replace the window without stale callbacks or paired startup taking it back', async () => {
@@ -123,7 +125,9 @@ test('fresh mock Wants replace the window without stale callbacks or paired star
    getOverrideResourceManager(config) { locales.push(config.locale); return this; } };
   const want = (mode, locale) => ({ parameters: { mockHubUrl: 'http://127.0.0.1:18088', mode, locale } });
   const light = want(1, 'en-US');
+  const registrations = state.storageRegistered || 0;
   ability.onCreate(coldMock ? light : {}, {});
+  assert.equal(state.storageRegistered, registrations + 1);
   ability.onWindowStageCreate({ getMainWindowSync() {}, loadContent(page, done) { loads.push(done); } });
   if (!coldMock) ability.onNewWant(light, {});
   ability.onNewWant(want(2, 'zh-CN'), {});
@@ -448,6 +452,7 @@ test('EntryAbility registers XiaoYi forget/status hooks onCreate and resets sugg
  reset();
  const ability = new EntryAbility();
  ability.onCreate({}, {});
+ assert.equal(state.nativeSyncRegistered, 1);
  assert.equal(typeof state.forgetHook, 'function');
  assert.equal(typeof state.statusHook, 'function');
  const ctx = { tag: 'ctx' };

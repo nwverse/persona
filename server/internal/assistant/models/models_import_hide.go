@@ -79,7 +79,7 @@ func (c *Component) ImportHideFacts(ctx context.Context, machine string, rc []Zs
 		return f, err
 	}
 	f.profiles = ps.Profiles
-	tasks := c.host.TaskViews(ctx)
+	tasks := c.taskViews(ctx)
 	if tasks == nil {
 		return f, i18n.Err("assistant-models.err_read_tasks")
 	}
@@ -197,7 +197,7 @@ func (c *Component) aliasElsewhere(ctx context.Context, f importHideFacts, alias
 			out = append(out, name)
 		}
 	}
-	mine := func(id string) bool { return id == f.machine || c.host.SameMachine(id, f.machine) }
+	mine := func(id string) bool { return id == f.machine || c.samePhysicalMachine(id, f.machine) }
 	stays := func(id string) bool {
 		return c.ScopeReason(l, id) != "" || l.SkipsOwnService() || !c.sameKeyOn(f, l, id, key)
 	}

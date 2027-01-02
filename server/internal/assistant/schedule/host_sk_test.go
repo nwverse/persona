@@ -19,7 +19,7 @@ import (
 )
 
 // The root's Service as the schedule tests that moved here from the root's schedule_test.go,
-// schedule_execution_test.go, schedule_until_test.go, schedule_grant_test.go, schedule_state_api_test.go and
+// schedule_execution_test.go, schedule_until_test.go, schedule_rounds_test.go, schedule_state_api_test.go and
 // writer_lease_cas_drain_test.go (#7891) reach it, beyond what hostST (host_st_test.go) answers: the schedule Host
 // methods their runs and saves ask that hostST leaves to the nil Host, the schedule's tasks the models read, the
 // grant's route, and the launcher presets of the hub's apps. Each answer is the root's, for what these tests set up;
@@ -34,9 +34,16 @@ func newServiceOnSK(t testing.TB, f *hubST, st platform.Store) *Component {
 	t.Helper()
 	c := newServiceOnST(t, f, st)
 	h := c.host.(*hostST)
-	h.serviceHostStub = serviceHostStub{&hostSK{}}
-	mh := &modelsHostST{tagsModelHost: &tagsModelHost{&modelsTestHost{base: h.FakeBase}}, FakeBase: h.FakeBase, schedule: c}
-	h.models = models.New(&modelsHostSK{mh})
+	sk := &hostSK{}
+	h.serviceHostStub = serviceHostStub{Host: sk}
+	c.keepWorkoutReceiptFn = h.KeepWorkoutReceipt
+	c.prepareWorkoutRunFn = sk.PrepareWorkoutRun
+	c.taskKnowledgeFn = sk.TaskKnowledge
+	c.retargetFormerMainTaskFn = sk.RetargetFormerMainTask
+	c.spaceCwdFn = sk.SpaceCwd
+	c.missingAssistantMachFn = sk.MissingAssistantMachine
+	mh := &modelsHostSK{&modelsHostST{tagsModelHost: &tagsModelHost{&modelsTestHost{base: h.FakeBase}}, FakeBase: h.FakeBase, schedule: c}}
+	h.models = models.New(mh, models.WithSchedule(func() models.ScheduleCollaborator { return mh }))
 	// As newServiceOnST (the root's withSettings): the fake hub's launchers are each taken as opted in.
 	h.models.AllowAllDiscovered(true)
 	h.HandleAppCalls(func(ctx context.Context, app, method string, params any) (any, error) {
@@ -46,7 +53,6 @@ func newServiceOnSK(t testing.TB, f *hubST, st platform.Store) *Component {
 		}
 		return f.appCall(ctx, app, method, params)
 	})
-	c.ScheduleGrantRoutes() // the root's New serves the grant's route beside the tasks' (ScheduleRoutes)
 	return c
 }
 
@@ -154,7 +160,7 @@ func waitRuns(t *testing.T, c *Component, n int) []ScheduleRun {
 // modelRecordOf is the root's: what c's model configuration has purpose set to.
 func modelRecordOf(t *testing.T, c *Component, purpose string) models.ModelRecord {
 	t.Helper()
-	r, err := c.host.Models().ModelRecord(context.Background(), purpose)
+	r, err := c.modelsComp().ModelRecord(context.Background(), purpose)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +170,7 @@ func modelRecordOf(t *testing.T, c *Component, purpose string) models.ModelRecor
 // putLaunchers is the root's: the managed launchers saved as list.
 func putLaunchers(t *testing.T, c *Component, list ...models.StoredLauncher) {
 	t.Helper()
-	if err := c.host.Models().PutSetting(context.Background(), models.LaunchersManagedKey, list); err != nil {
+	if err := c.modelsComp().PutSetting(context.Background(), models.LaunchersManagedKey, list); err != nil {
 		t.Fatal(err)
 	}
 }

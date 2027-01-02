@@ -3,6 +3,7 @@ package a2ahop
 import (
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop/a2astore"
 	"github.com/nwverse/persona/server/internal/assistant/inturn"
 	"github.com/nwverse/persona/server/internal/devicewire"
 )
@@ -45,6 +46,7 @@ func New(d Deps, wakes *a2aWakeBook, inTurn *inturn.Book[inTurnNote]) *Engine {
 // engine's record types without crossing the package boundary into fields.
 type (
 	Ref             = a2aRef
+	Participant     = a2astore.A2AParticipant
 	Event           = a2aEvent
 	Task            = a2aTask
 	Body            = a2aBody

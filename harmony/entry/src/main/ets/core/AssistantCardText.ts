@@ -1,4 +1,5 @@
 import { canonicalPersonaLink } from './WireCompatibility.ts';
+import { projectedTodoKeys } from './TriageProjection.ts';
 
 export interface AssistantCardSpan {
   key: string;
@@ -452,6 +453,10 @@ function normalizeWorkTitle(title: string): string {
  * failed task in the same plan (`#25898`).
  */
 export function todoWorkIdentityKeys(todo: Object): string[] {
+  return projectedTodoKeys(todo, false, () => identityKeysTS(todo, false));
+}
+
+function identityKeysTS(todo: Object, includePlan: boolean): string[] {
   const obj = asObj(todo);
   if (!obj) return [];
   const keys: string[] = [];
@@ -465,16 +470,16 @@ export function todoWorkIdentityKeys(todo: Object): string[] {
   if (issue) keys.push('issue:' + issue);
   const norm = normalizeWorkTitle(title);
   if (Array.from(norm).length >= 6) keys.push('title:' + norm);
+  if (includePlan) {
+    const planId = asStr(obj['plan_id']).trim();
+    if (planId) keys.push('plan:' + planId);
+  }
   return keys;
 }
 
 /** Related keys within a row/closed group, including `plan_id`. */
 export function todoRelatedKeys(todo: Object): string[] {
-  const keys = todoWorkIdentityKeys(todo);
-  const obj = asObj(todo);
-  const planId = asStr(obj?.['plan_id']).trim();
-  if (planId) keys.push('plan:' + planId);
-  return keys;
+  return projectedTodoKeys(todo, true, () => identityKeysTS(todo, true));
 }
 
 function viewIsSuperseded(viewObj: Record<string, Object> | null): boolean {
@@ -536,9 +541,10 @@ function betterSupersedingTodo(
 
 function buildTodoUnion(
   todos: readonly Record<string, Object>[],
-  keysOf: (td: Record<string, Object>) => string[],
+  includePlan: boolean,
   include: (td: Record<string, Object>) => boolean
 ): Map<string, string> {
+  const keysOf = includePlan ? todoRelatedKeys : todoWorkIdentityKeys;
   const parent = new Map<string, string>();
   for (let i = 0; i < todos.length; i++) {
     const id = asStr(todos[i]['id']).trim();
@@ -555,7 +561,8 @@ function buildTodoUnion(
     const td = todos[i];
     const id = asStr(td['id']).trim();
     if (!id || !include(td)) continue;
-    const keys = keysOf(td);
+    // Bound snapshot construction across the entire join, not just per worker request.
+    const keys = i < 16 ? keysOf(td) : identityKeysTS(td, includePlan);
     for (let k = 0; k < keys.length; k++) {
       const key = keys[k];
       const existing = owner.get(key);
@@ -596,7 +603,7 @@ export function findSupersededFailedStartTargets(
     return views && id ? asObj(views[id]) : null;
   };
 
-  const workRoots = buildTodoUnion(list, todoWorkIdentityKeys, (td) => {
+  const workRoots = buildTodoUnion(list, false, (td) => {
     const viewObj = viewOf(td);
     return !isCancelledForSupersede(td, viewObj) &&
       !(!asStr(td['done_at']).trim() && asStr(td['kind']) === 'concern') &&
@@ -626,7 +633,7 @@ export function findSupersededFailedStartTargets(
     return isOpenReplacement(td, v, nowMs) || isFinishedReplacement(td, v);
   });
 
-  const closedRoots = buildTodoUnion(list, todoRelatedKeys, (td) => {
+  const closedRoots = buildTodoUnion(list, true, (td) => {
     const v = viewOf(td);
     return !isCancelledForSupersede(td, v) &&
       (Boolean(asStr(td['done_at']).trim()) || isFinishedReplacement(td, v));

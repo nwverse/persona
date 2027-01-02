@@ -86,7 +86,7 @@ func TestTaskConversationFollowupKeepsSourceModel(t *testing.T) {
 				schedule.Task{ID: "next", MachineID: "server", SessionID: "chat", Repeat: schedule.RepeatOnce, Prompt: "continue",
 					PermissionMode: "plan", Enabled: true, At: time.Now().Add(-time.Minute)})
 			setModel(t, s, "assistant", ModelBinding{Provider: "launcher." + target, Model: "other", Effort: "medium"})
-			s.runRetry = 15 * time.Millisecond
+			s.schedule().SchedState().RunRetry = 15 * time.Millisecond
 			f.failAssistant = rpc.ErrNotSent
 			var attempts atomic.Int32
 			f.onAssistantSend = func(_ *fakeHub, p map[string]any) {

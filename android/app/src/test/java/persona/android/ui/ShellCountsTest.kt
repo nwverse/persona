@@ -154,6 +154,25 @@ class ShellCountsTest {
         assertTrue((lines[1] as persona.feature.assistant.NeedsYouLine.Agent).terminal)
     }
 
+    @Test fun supervisorHeldCardsStayOutOfRowsAndCounts() {
+        val heldOnly = Session("box", "held", state = "needs_you")
+        val mixed = Session("box", "mixed", state = "needs_you")
+        val delegating = Session("box", "delegating", state = "needs_you")
+        val sessions = listOf(heldOnly, mixed, delegating)
+        val cards = listOf(
+            Interaction("held-screen", "box", "held", kind = "screen", delegating = true, createdAt = "2026-11-10T08:00:00Z"),
+            Interaction("held-permission", "box", "mixed", kind = "permission", delegating = true, createdAt = "2026-11-10T08:00:00Z"),
+            Interaction("open-question", "box", "mixed", kind = "question", createdAt = "2026-11-10T08:01:00Z"),
+            Interaction("held-question", "box", "delegating", kind = "question", delegating = true, createdAt = "2026-11-10T08:02:00Z"),
+        )
+        val counts = ShellCounts(on(null), sessions, AgentPreferences())
+        // The held-only session is no row; the mixed one keeps only its open question; the held question is listed but
+        // counts nowhere, so the badge's rows hold the mixed session alone.
+        assertEquals(listOf("agent:box/mixed" to listOf("open-question")),
+            counts.agentRows(cards).map { it.id to it.cards.map(Interaction::id) })
+        assertEquals(1, counts.agentsWaiting(cards))
+    }
+
     @Test fun theBadgesCountEachAgentOnceAndTheDotIsAnotherAssistantsBadge() {
         val default = ShellCounts(on(null), sessions, mutes)
         // 助手: s1 (its quiet s4 not); 工作: s2 once for two cards, s3 in Needs you, its inbox's 2 (the muted s5 not).

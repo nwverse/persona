@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
+
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -163,8 +164,7 @@ func TestNewShellHomeThroughTheMiddleware(t *testing.T) {
 	m := newMachine(h, MachineConfig{ID: "m1", Name: "m1"})
 	m.peer = tn.where.peer
 	m.info = tn.where.info
-	h.byID["m1"] = m
-	h.machines = append(h.machines, m)
+	h.reg().AddRosterMachine("m1", m)
 	ctx := t.Context()
 	later := time.Now().Add(time.Hour)
 	for tok, dt := range map[string]db.DeviceToken{
@@ -181,12 +181,12 @@ func TestNewShellHomeThroughTheMiddleware(t *testing.T) {
 	if ok, err := h.store.RevokeDeviceToken(ctx, "dev_old"); !ok || err != nil {
 		t.Fatalf("revoke: %v %v", ok, err)
 	}
-	h.revoked("dev_old")
+	h.devtok.devices.RevokeCredential("dev_old", h.revocationDeps())
 	extTok := extTokensOf(t, h).issue("example-reader", "Example reader", []string{extension.ScopeAgentsRead})
 
 	api := http.NewServeMux()
 	h.paneRoutes(api)
-	handler := h.auth(api)
+	handler := h.requestAuth().Wrap(api)
 	do := func(method, token, body string) *httptest.ResponseRecorder {
 		t.Helper()
 		return securityRequest(handler, method, "/api/v1/machines/m1/panes", token, body, "127.0.0.1:1", false)

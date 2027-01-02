@@ -11,8 +11,6 @@ type pageTurnHost struct {
 	*fakeHub
 }
 
-func (pageTurnHost) CanonicalMachine(machine string) string { return machine }
-
 type stubPageTurnStore struct {
 	PageStore
 	fn func(ctx context.Context) ([]db.AssistantPageTurnTarget, error)

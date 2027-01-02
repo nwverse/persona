@@ -33,6 +33,8 @@ var (
 	ErrHandoffBusy     = errors.New("direction conversation is currently working or compacting")
 	ErrHandoffNotFound = errors.New("no active conversation-backed direction with this id")
 	ErrHandoffConflict = errors.New("target conversation cannot take over this direction")
+	// ErrHandoffSpace keeps a direction in the space of its lead: the next one is given its history.
+	ErrHandoffSpace = fmt.Errorf("%w: a direction cannot move to another space", ErrHandoffConflict)
 )
 
 type handoffTurn struct {
@@ -60,6 +62,8 @@ type HandoffHost interface {
 	Lang(ctx context.Context) i18n.Lang
 	Location(ctx context.Context) *time.Location
 	ConversationAvailable(ctx context.Context, machine, id string) error
+	// ConversationSpace is the space conversation id is in ("" none), and whether it could be told.
+	ConversationSpace(ctx context.Context, id string) (space string, known bool)
 	ValidateSource(ctx context.Context, oldID string) (machine, name, project string, hasHistory bool, err error)
 	ReadContext(ctx context.Context, machine, oldID string) (summary string, recent []prompts.HandoffTurn, err error)
 	ValidateTarget(ctx context.Context, oldID, targetID string) (convID, machine, agent string, err error)
@@ -179,6 +183,11 @@ func (d *DirectionHandoff) Run(ctx context.Context, host HandoffHost, oldID stri
 	if err != nil {
 		return assistantwire.DirectionHandoffResponse{}, err
 	}
+	// A replacement is started outside every space.
+	space, known := host.ConversationSpace(ctx, oldID)
+	if !known || targetID == "" && space != "" {
+		return assistantwire.DirectionHandoffResponse{}, ErrHandoffSpace
+	}
 	now := time.Now().UTC()
 	carry := req.Carry != assistantwire.DirectionHandoffCarryNone
 	handoff := handoffRecord{
@@ -204,6 +213,9 @@ func (d *DirectionHandoff) Run(ctx context.Context, host HandoffHost, oldID stri
 		newID, newMachine, _, err = host.ValidateTarget(ctx, oldID, targetID)
 		if err != nil {
 			return assistantwire.DirectionHandoffResponse{}, err
+		}
+		if to, known := host.ConversationSpace(ctx, newID); !known || to != space {
+			return assistantwire.DirectionHandoffResponse{}, ErrHandoffSpace
 		}
 		deliverLater = carry
 	} else {

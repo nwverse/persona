@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -104,14 +106,14 @@ func TestInboxRetryDeliversPendingNotes(t *testing.T) {
 	h.f.failSend = errors.New("delivery refused")
 	h.f.mu.Unlock()
 	h.Service.deliverPending(ctx)
-	failedAt := now.Add(agentTimeout(cfg) + time.Second)
+	failedAt := now.Add(inboxreconcile.AgentTimeout(cfg.TimeoutMinutes) + time.Second)
 	h.Service.sweepInboxAgents(ctx, cfg, failedAt)
 	// A source read can join the deferred queue after handling has failed.
 	h.Service.inbox.Hold()
 	it.QueueWake(record.InboxNote{Name: prompts.NoteSelfRead}, false, failedAt)
 	h.Service.inbox.Release()
 	row := inboxAgentStoppedSnapshot(t, h, it)
-	if row.Handling.State != HandlingFailed || row.Agent.Of != row.Last || len(row.Agent.Pending) != 20 || len(h.f.sentToAgents()) != 0 {
+	if row.Handling.State != record.HandlingFailed || row.Agent.Of != row.Last || len(row.Agent.Pending) != 20 || len(h.f.sentToAgents()) != 0 {
 		t.Fatalf("failed delivery did not leave a full pending queue: %s, of=%q, last=%q, pending=%d", row.Handling.State, row.Agent.Of, row.Last, len(row.Agent.Pending))
 	}
 
@@ -152,7 +154,7 @@ func TestInboxRetryStartsWithRecapAndChain(t *testing.T) {
 				h.f.mu.Lock()
 				h.f.made = 1
 				h.f.mu.Unlock()
-				h.Service.originSet(context.Background(), "server", "s1", OriginInbox, it.ID, "")
+				h.Service.originSet(context.Background(), "server", "s1", conversationhistory.OriginInbox, it.ID, "")
 			}
 			failInboxForRetry(h, it)
 			starts := inboxProcessingStarts(h)
@@ -277,7 +279,7 @@ func TestInboxRetryRefusesIneligibleItemsAndRollsBackFailedSave(t *testing.T) {
 		t.Fatalf("failed save: %d %v", code, out)
 	}
 	h.Service.deliverPending(context.Background())
-	if row := inboxAgentStoppedSnapshot(t, h, it); row.Handling.State != HandlingFailed || len(row.Agent.Pending) != 0 || len(h.f.sentToAgents()) != 0 {
+	if row := inboxAgentStoppedSnapshot(t, h, it); row.Handling.State != record.HandlingFailed || len(row.Agent.Pending) != 0 || len(h.f.sentToAgents()) != 0 {
 		t.Fatalf("failed write left retry work behind: %+v, %+v", row.Handling, row.Agent)
 	}
 	h.st.imu.Lock()

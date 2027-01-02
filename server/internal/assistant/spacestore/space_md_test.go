@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/spacestore/spacedocstore"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
@@ -104,19 +105,23 @@ func fixture(t *testing.T) (*Store, *fleet) {
 		t.Fatal(err)
 	}
 	f := &fleet{template: initial, devices: []w.Device{{ID: "node-a", Online: true}}, trusted: []string{"node-a"}, files: map[string]string{"node-a": original}}
-	s := New(t.Context(), d, f, t.Logf)
+	repo, ok := ResolveRepository(d)
+	if !ok {
+		t.Fatal("ResolveRepository(*db.DB) returned false")
+	}
+	s := New(t.Context(), repo, f, t.Logf)
 	t.Cleanup(func() { s.Wait(context.Background(), slug) })
 	return s, f
 }
-func seed(t *testing.T, s *Store, text, machine string) db.SpaceDoc {
+func seed(t *testing.T, s *Store, text, machine string) spacedocstore.SpaceDoc {
 	t.Helper()
-	v, err := s.db.InitSpaceDoc(t.Context(), db.SpaceDoc{Slug: slug, Content: text, Digest: doc.Read(text).Digest, Machine: machine, Source: "imported_node"})
+	v, err := s.db.InitSpaceDoc(t.Context(), spacedocstore.SpaceDoc{Slug: slug, Content: text, Digest: doc.Read(text).Digest, Machine: machine, Source: "imported_node"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return v
 }
-func change(t *testing.T, s *Store, v db.SpaceDoc, text string) db.SpaceDoc {
+func change(t *testing.T, s *Store, v spacedocstore.SpaceDoc, text string) spacedocstore.SpaceDoc {
 	t.Helper()
 	next := v
 	next.Content, next.Digest = text, doc.Read(text).Digest
@@ -126,7 +131,7 @@ func change(t *testing.T, s *Store, v db.SpaceDoc, text string) db.SpaceDoc {
 	}
 	return next
 }
-func read(t *testing.T, s *Store) db.SpaceDoc {
+func read(t *testing.T, s *Store) spacedocstore.SpaceDoc {
 	t.Helper()
 	v, err := s.db.SpaceDoc(t.Context(), slug)
 	if err != nil {

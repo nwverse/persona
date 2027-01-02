@@ -159,7 +159,7 @@ func fleetAutonomyActor(p principal) string {
 func (h *Hub) fleetAutonomyDeps() httpauth.FleetAutonomyDeps {
 	return httpauth.FleetAutonomyDeps{
 		OwnerDevice: func(r *http.Request) bool {
-			return userDeviceWrite(principalOf(r.Context()))
+			return principalOf(r.Context()).facts().UserDeviceWrite()
 		},
 		Actor: func(r *http.Request) (string, string) {
 			p := principalOf(r.Context())

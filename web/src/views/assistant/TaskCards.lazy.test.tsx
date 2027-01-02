@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// Plan and Today load on their first render. A delayed or rejected chunk stays in the card's slot, and Retry must not
+// Plan, Today and a new Agent's hand-off load on their first render. A delayed or rejected chunk stays in the card's slot, and Retry must not
 // reset the stateful wrapper or replace the conversation around it.
 import { act, Component, type ComponentType, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -32,7 +32,7 @@ const chunks = vi.hoisted(() => {
       reset() { current = make(); },
     };
   };
-  return { plan: deferred(), today: deferred() };
+  return { plan: deferred(), today: deferred(), handoff: deferred() };
 });
 
 vi.mock("./AssistantPlanCard", () => {
@@ -44,16 +44,19 @@ vi.mock("./TodayCard", () => {
   return chunks.today.promise;
 });
 
+vi.mock("./HandoffGroup", () => {
+  chunks.handoff.requests++;
+  return chunks.handoff.promise;
+});
+
 const { AssistantCardBoundary, FeedLineView, PlanCard } = await import("./Tasks");
 
 type PlanViewProps = {
   remember: boolean;
-  scheduleGrant: boolean;
   editing: boolean;
   ultraChoice: Record<number, boolean>;
   workspaceChoice: Record<number, TaskWorkspace>;
   setRemember: Dispatch<SetStateAction<boolean>>;
-  setScheduleGrant: Dispatch<SetStateAction<boolean>>;
   setEditing: Dispatch<SetStateAction<boolean>>;
   setUltraChoice: Dispatch<SetStateAction<Record<number, boolean>>>;
   setWorkspaceChoice: Dispatch<SetStateAction<Record<number, TaskWorkspace>>>;
@@ -68,7 +71,6 @@ function PlanView(props: PlanViewProps) {
   if (chunks.plan.renderError) throw chunks.plan.renderError;
   const state = {
     remember: props.remember,
-    scheduleGrant: props.scheduleGrant,
     editing: props.editing,
     ultraChoice: props.ultraChoice,
     workspaceChoice: props.workspaceChoice,
@@ -77,7 +79,6 @@ function PlanView(props: PlanViewProps) {
     <span data-plan-state>{JSON.stringify(state)}</span>
     <button type="button" data-plan-set onClick={() => {
       props.setRemember(true);
-      props.setScheduleGrant(true);
       props.setEditing(true);
       props.setUltraChoice({ 0: true });
       props.setWorkspaceChoice({ 0: "none" });
@@ -117,7 +118,6 @@ const todayItem = (date: string): FeedItem => ({
 });
 const allPlanChoices = JSON.stringify({
   remember: true,
-  scheduleGrant: true,
   editing: true,
   ultraChoice: { 0: true },
   workspaceChoice: { 0: "none" },
@@ -248,4 +248,27 @@ it("keeps a rejected Today chunk local and retries it", async () => {
   await retry();
   expect(host.querySelector("[data-today-date]")?.textContent).toBe("2026-12-02");
   expect(chunks.today.requests).toBe(2);
+});
+
+it("keeps a new Agent's rejected card under the message that started it, and retries it (#50577)", async () => {
+  const item = { id: "routed", conversation: "c", at: "2026-12-01T08:00:00Z", kind: "routed", ref: "todo", body: { text: "Go on", new_agent: "next", new_agent_machine: "computer" } } as unknown as FeedItem;
+  expect(chunks.handoff.requests).toBe(0);
+  await draw(<FeedLineView item={item} />);
+  expect(chunks.handoff.requests).toBe(1);
+
+  chunks.handoff.reject(new TypeError("Failed to fetch dynamically imported module"));
+  await flush();
+  expect(host.querySelector("[data-page-error]")).toBeNull();
+  expect(host.querySelector("[data-sibling]")).not.toBeNull();
+  expect(host.textContent).toContain("Go on");
+  expect(host.querySelector('[role="alert"]')).not.toBeNull();
+  expect(reported).toHaveBeenCalledWith(expect.anything(), "assistant_handoff_card", expect.anything(), expect.anything());
+
+  chunks.handoff.reset();
+  await retry();
+  expect(chunks.handoff.requests).toBe(2);
+  chunks.handoff.resolve({ HandoffCard: ({ handoff }: { handoff: { sid?: string } }) => <span data-handoff-view>{handoff.sid}</span>, HandoffFeedRun: () => null, PlanHandoffs: () => null });
+  await flush();
+  expect(host.querySelector("[data-handoff-view]")?.textContent).toBe("next");
+  expect(host.querySelector('[role="alert"]')).toBeNull();
 });

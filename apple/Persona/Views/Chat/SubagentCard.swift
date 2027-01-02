@@ -1,4 +1,5 @@
 import PersonaKit
+import PersonaWire
 import SwiftUI
 
 /// The same dispatch calls that Hub history retains outside its pre-folded work ranges.

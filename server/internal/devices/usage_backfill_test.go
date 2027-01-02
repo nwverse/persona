@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -14,8 +14,8 @@ import (
 // the others by agent).
 type usageBackfillMemStore struct {
 	*memStore
-	record  db.UsageBackfill
-	records map[string]db.UsageBackfill
+	record  usagestore.UsageBackfill
+	records map[string]usagestore.UsageBackfill
 	puts    []usageBackfillPut
 }
 
@@ -26,8 +26,8 @@ type usageBackfillPut struct {
 	done    bool
 }
 
-func (s *usageBackfillMemStore) UsageBackfill(_ context.Context, _, agent string) (db.UsageBackfill, error) {
-	if rec := db.UsageBackfillRecord(agent); rec != "" {
+func (s *usageBackfillMemStore) UsageBackfill(_ context.Context, _, agent string) (usagestore.UsageBackfill, error) {
+	if rec := usagestore.UsageBackfillRecord(agent); rec != "" {
 		return s.records[rec], nil
 	}
 	return s.record, nil
@@ -99,8 +99,8 @@ func TestPutUsageBackfill(t *testing.T) {
 // any other agent's a record of its own, from the history's start or after its last hour stored.
 func TestUsageBackfillStatusByAgent(t *testing.T) {
 	now := time.Date(2026, 11, 17, 9, 30, 0, 0, time.UTC)
-	st := &usageBackfillMemStore{memStore: newMemStore(), record: db.UsageBackfill{Done: now.Add(-time.Hour)},
-		records: map[string]db.UsageBackfill{"omp": {Through: time.Date(2026, 11, 1, 5, 0, 0, 0, time.UTC)}}}
+	st := &usageBackfillMemStore{memStore: newMemStore(), record: usagestore.UsageBackfill{Done: now.Add(-time.Hour)},
+		records: map[string]usagestore.UsageBackfill{"omp": {Through: time.Date(2026, 11, 1, 5, 0, 0, 0, time.UTC)}}}
 	d := New(Options{Hub: &fakeHost{}, Store: st})
 	out, err := d.usageBackfillStatus(context.Background(), "a", json.RawMessage(`{"agents":["claude","codex","pi","omp"]}`), now)
 	if err != nil || out["done"] != true {
@@ -168,8 +168,8 @@ func TestUsageBackfillZstStatusAndCompat(t *testing.T) {
 	now := time.Date(2026, 11, 17, 9, 30, 0, 0, time.UTC)
 	base := &usageBackfillMemStore{
 		memStore: newMemStore(),
-		record:   db.UsageBackfill{Done: now.Add(-time.Hour)},
-		records: map[string]db.UsageBackfill{
+		record:   usagestore.UsageBackfill{Done: now.Add(-time.Hour)},
+		records: map[string]usagestore.UsageBackfill{
 			"codex": {Done: now.Add(-time.Hour)},
 			"traex": {Done: now.Add(-time.Hour)},
 			"pi":    {Done: now.Add(-time.Hour)},
@@ -212,8 +212,8 @@ func TestUsageBackfillZstStatusAndCompat(t *testing.T) {
 
 	// 3. Partial progress on codex:zst resumes from through + 1h; once done, stays done.
 	resume := time.Date(2026, 11, 5, 4, 0, 0, 0, time.UTC)
-	base.records["codex:zst"] = db.UsageBackfill{Through: resume}
-	base.records["traex:zst"] = db.UsageBackfill{Done: now}
+	base.records["codex:zst"] = usagestore.UsageBackfill{Through: resume}
+	base.records["traex:zst"] = usagestore.UsageBackfill{Done: now}
 	zstOut2, err := d.usageBackfillStatus(context.Background(), "a", json.RawMessage(`{"agents":["codex","traex"],"zst":true}`), now)
 	if err != nil {
 		t.Fatal(err)

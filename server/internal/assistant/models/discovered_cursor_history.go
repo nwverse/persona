@@ -49,12 +49,12 @@ func (c *Component) CursorHistoryNodeCall(ctx context.Context, machine string) (
 // history, after the opt-in changed. A computer waiting to be confirmed gets nothing; one that misses it is told on
 // its next connection.
 func (c *Component) pushCursorHistory(ctx context.Context, machine string) {
-	layer := c.host.DeviceLayer()
+	layer := c.deviceLayer()
 	if layer == nil {
 		return
 	}
 	for _, d := range c.host.DeviceList(ctx) {
-		if !d.Online || (machine != "" && d.ID != machine && !c.host.SameMachine(d.ID, machine)) || c.host.MachinePending(ctx, d.ID) {
+		if !d.Online || (machine != "" && d.ID != machine && !c.samePhysicalMachine(d.ID, machine)) || c.host.MachinePending(ctx, d.ID) {
 			continue
 		}
 		go func() {

@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/hub/push"
 )
 
 func TestTrafficFastRequestsAndPrivacy(t *testing.T) {
@@ -140,7 +142,10 @@ func TestTrafficAttributionAliasesAndFallback(t *testing.T) {
 		t.Fatal("ambiguous alias was trusted", a)
 	}
 	r.Header = nil
-	h := &Hub{push: &Pusher{devices: map[string]Device{"test": {Kind: "iphone", CredentialID: "test", APNSToken: "fixture-only"}}}}
+	h := &Hub{push: newPusher(nil, nil)}
+	if err := register(h.push, push.Device{DeviceID: "test", Kind: "iphone", CredentialID: "test", APNSToken: "fixture-only"}); err != nil {
+		t.Fatal(err)
+	}
 	a = h.requestTrafficAttribution(r, principal{ID: "test"})
 	if a.platform != "ios" || a.platformBasis != "push-registration" || a.sourceBasis != "platform-default" {
 		t.Fatal(a)

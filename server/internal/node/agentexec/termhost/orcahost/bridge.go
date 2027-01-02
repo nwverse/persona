@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -91,35 +92,6 @@ type rewindReply struct {
 	InputCleared bool   `json:"input_cleared"`
 }
 
-type BridgeLocal interface {
-	// NoteChat records an open chat in the book and answers its entry: the Persona session it has, or gets now.
-	NoteChat(entry orcawire.BookEntry, now time.Time) orcawire.BookEntry
-	// NameChat records the name somebody gave a chat in Persona.
-	NameChat(orca, name string)
-	AppendClosed([]*orcawire.SessionRow, map[string]bool, map[string]string, map[string]bool, time.Time) []*orcawire.SessionRow
-	ChatAgent(string) string
-	Flush()
-	ForgetChat(string)
-	BotQuestions() []orcawire.BotQuestion // as KeepBotQuestions had them last, before a restart too
-	KeepBotQuestions([]orcawire.BotQuestion)
-	PublishChats(map[string]string)
-	PublishBotHomes(*BotHomes)
-	// BotsChanged tells the manager that what BotRoster answers changed.
-	BotsChanged()
-	Watched(session string) bool // whether the hub watches the session
-	Preview(string) string
-	Images([]proto.Image) ([]string, error)
-	Pictures(paths []string) []proto.Image
-	ToolSummary(string, json.RawMessage) string
-	ReadonlyStartUnsupported() error
-	// PicturePreview is a picture drawn again with its long side at most size (session.image's previews).
-	PicturePreview(img *proto.Image, size int) (*proto.Image, error)
-	RealPath(string) string
-	LauncherModelLimit() int
-	StartPrefix() string
-	StartID(string) string
-}
-
 var (
 	// orcaHeadRetry: how long a session whose history could not be read waits before the next try.
 	orcaHeadRetry = 10 * time.Second
@@ -135,7 +107,11 @@ type Bridge struct {
 	conn               io.ReadWriteCloser
 	peer               *rpc.Peer
 	logf               func(format string, args ...any)
-	local              BridgeLocal
+	book               ChatBook
+	runtime            BridgeRuntime
+	picturePreview     PicturePreviewFunc
+	writeImagesFn      func([]proto.Image) ([]string, error)
+	readPicturesFn     func([]string) []proto.Image
 	tabsPoll, botsPoll time.Duration
 	now                func() time.Time // the clock of the bots' questions (bots.go), the queues (bridge_queue.go) and the open chats (bridge_follow.go); time.Now by default
 
@@ -184,7 +160,10 @@ type Bridge struct {
 	left map[string]bool      // the ones everybody has left since
 
 	bots orcaBotsState
-	told botsTold // what the manager was told of the bots (roster.go)
+	// of is the node's part of the bots' calls and began when the bridge was made (bots_only_orca.go).
+	of    atomic.Pointer[NodeBots]
+	began time.Time
+	told  botsTold // what the manager was told of the bots (roster.go)
 }
 
 // orcaHead is what the bridge knows of one Orca session beyond its worktree.ps row.
@@ -216,12 +195,29 @@ type orcaAsk struct {
 	byReply bool // an asynchronous question answered with an owner message
 	toRead  bool // its card is one to read: this Orca takes the answer only in its own apps (answers.go)
 	atOnce  int  // how many times in a row its card to read ended at once
+	back    bool // its card was handed back or ran out: Orca's own window has it, and it is not put up again
 }
 
-func NewBridge(c *orcart.Client, conn io.ReadWriteCloser, local BridgeLocal, logf func(string, ...any)) *Bridge {
-	return &Bridge{c: c, conn: conn, logf: logf, local: local, now: time.Now, orcaOf: map[string]string{}, closed: map[string]bool{},
-		heads: map[string]*orcaHead{}, rests: map[string]restEnd{}, asks: map[string]*orcaAsk{}, sends: map[string]orcaSend{}, queues: map[string]*orcaQueue{},
-		queueGone: map[string]time.Time{}, wake: make(chan struct{}, 1), readChanged: make(chan struct{}, 1)}
+func NewBridge(c *orcart.Client, conn io.ReadWriteCloser, deps BridgeDeps, logf func(string, ...any)) *Bridge {
+	return &Bridge{c: c, conn: conn, logf: logf, book: deps.book, runtime: deps.runtime, picturePreview: deps.picturePreview,
+		writeImagesFn: deps.images, readPicturesFn: deps.pictures, now: time.Now, began: time.Now(), orcaOf: map[string]string{},
+		closed: map[string]bool{}, heads: map[string]*orcaHead{}, rests: map[string]restEnd{}, asks: map[string]*orcaAsk{},
+		sends: map[string]orcaSend{}, queues: map[string]*orcaQueue{}, queueGone: map[string]time.Time{},
+		wake: make(chan struct{}, 1), readChanged: make(chan struct{}, 1)}
+}
+
+func (b *Bridge) writeImages(images []proto.Image) ([]string, error) {
+	if b.writeImagesFn != nil {
+		return b.writeImagesFn(images)
+	}
+	return WriteImages(images)
+}
+
+func (b *Bridge) readPictures(paths []string) []proto.Image {
+	if b.readPicturesFn != nil {
+		return b.readPicturesFn(paths)
+	}
+	return ReadPictures(paths)
 }
 
 // clock returns the bridge's current time, falling back to time.Now when no test clock is set.
@@ -239,7 +235,7 @@ func (b *Bridge) Run(ctx context.Context, version, instance string, poll, tabsPo
 	defer b.conn.Close()
 	defer cancel()
 	b.tabsPoll, b.botsPoll = tabsPoll, botsPoll
-	defer b.local.Flush()
+	defer b.book.Flush()
 	b.peer = rpc.New("o", b.conn)
 	b.peer.OnRequest = b.request
 	served := make(chan error, 1)
@@ -300,9 +296,18 @@ func (b *Bridge) refresh(ctx context.Context) {
 	trees = b.trees
 	snapshot := b.treesID
 	b.mu.Unlock()
+	if b.botChatsMoved(trees) {
+		b.mu.Lock()
+		b.tabsAt = time.Time{}
+		b.mu.Unlock()
+	}
 	tabs, tabTitles, tabCustomTitles := b.chatTabs(ctx, running)
 	chats := orcaOpenChats(trees, tabs)
-	names := chatNames(chats, tabTitles, tabCustomTitles, b.bots.botMeta())
+	if running {
+		b.recheckBots(ctx, chats)
+	}
+	meta := b.bots.botMeta()
+	names := chatNames(chats, tabTitles, tabCustomTitles, meta)
 	var st *orcart.Status
 	var agents []string // the agents Orca found installed and runs as chats (bridge_start.go)
 	if running {
@@ -327,6 +332,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 	orcaOf := map[string]string{}
 	waiting := map[string]waitingChat{}    // by Orca session id, sessions with a prompt pending
 	open := map[string]bool{}              // Orca session ids of the chats open in Orca
+	nobodys := map[string]bool{}           // by Persona session, whether an open chat was seen to be no bot's
 	opts := map[string][]*orcart.Options{} // the open chats' options, by provider: their launchers' models
 	for _, c := range chats {
 		open[c.orca] = true
@@ -336,9 +342,14 @@ func (b *Bridge) refresh(ctx context.Context) {
 			continue
 		}
 		entry, name := bookEntry(c.orca, c.agent, h.provider, c.tree, c.rev), names[c.orca]
-		entry.Title, entry.Named, entry.BotID, entry.Bot, entry.Home = name.title, name.named, name.botID, name.bot, name.home
-		entry = b.local.NoteChat(entry, now)
+		entry.Title, entry.Named, entry.BotID, entry.Bot, entry.Home, entry.Untitled = name.title, name.named, name.botID, name.bot, name.home, name.untitled
+		entry.Nobodys = name.nobodys
+		if meta != nil {
+			_, entry.OwnershipChecked = meta.nobodys[c.orca]
+		}
+		entry = b.book.NoteChat(entry, now)
 		persona := entry.Persona
+		nobodys[persona] = entry.Nobodys
 		if orcaOf[persona] != "" {
 			continue // two chats on one conversation (Orca opened it again): the first listed
 		}
@@ -354,7 +365,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 		if launches && slices.Contains(agents, c.agent) && slices.Contains(orcaChatProviders, c.agent) {
 			row.Launcher = orcaLauncherPrefix + c.agent // its model picker lists Orca's models (orcaLaunchers)
 		}
-		if strings.HasPrefix(c.orca, b.local.StartPrefix()) {
+		if strings.HasPrefix(c.orca, StartPrefix) {
 			row.StartedByPersona = true
 		}
 		rows = append(rows, row)
@@ -370,10 +381,10 @@ func (b *Bridge) refresh(ctx context.Context) {
 		rows = append(rows, row)
 		orcaOf[string(row.SessionID)] = startedOrca[i]
 	}
-	b.pushLaunchers(orcaLaunchers(agents, st, opts, b.local.LauncherModelLimit()))
+	b.pushLaunchers(orcaLaunchers(agents, st, opts, launcherModelLimit))
 	closed, stillOpen := map[string]bool{}, len(rows)
-	rows = b.local.AppendClosed(rows, open, orcaOf, closed, now)
-	nameSpaces(rows[stillOpen:], trees, b.bots.botMeta())
+	rows = b.book.AppendClosed(rows, open, orcaOf, closed, now)
+	nameSpaces(rows[stillOpen:], trees, b.bots.botMeta(), orcaOf)
 	b.mu.Lock()
 	changed := !maps.Equal(b.orcaOf, orcaOf)
 	b.mu.Unlock()
@@ -382,7 +393,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 		for persona, orca := range orcaOf {
 			chats[orca] = persona
 		}
-		b.local.PublishChats(chats)
+		b.runtime.PublishChats(chats)
 	}
 	nowQueue := b.clock()
 	b.mu.Lock()
@@ -412,6 +423,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 	}
 	b.mu.Unlock()
 	b.noteRows(rows)
+	b.keepOwn()
 	if raw, err := json.Marshal(rows); err == nil && string(raw) != b.pushed {
 		// unlisted_transcripts: none. The bridge lists the chats Orca closed itself (orcaClosedRow), so none of their
 		// Claude transcripts is left to the node as an ordinary session, which a Resume would open in a terminal.
@@ -421,6 +433,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 	}
 	b.prompts(ctx, waiting, takes)
 	b.tellBots(chats, orcaOf)
+	b.tellNobodys(nobodys)
 	b.botsTick(ctx, chats, orcaOf, closed)
 }
 
@@ -637,7 +650,7 @@ func (b *Bridge) orcaRow(c orcaChat, h *orcaHead, e orcawire.BookEntry) *orcawir
 		rev = e.Updated // a chat with no turn yet: when the bridge first saw it
 	}
 	updated := time.UnixMilli(rev).UTC()
-	status := proto.StatusIdle
+	status := orcawire.SessionStatus(proto.StatusIdle)
 	if c.row != nil {
 		status = orcaChatStatus(*c.row)
 	}
@@ -645,7 +658,7 @@ func (b *Bridge) orcaRow(c orcaChat, h *orcaHead, e orcawire.BookEntry) *orcawir
 		Status: status, UpdatedAt: updated, Rev: rev, SpaceID: orcawire.SpaceID(c.tree.WorktreeID),
 		SpaceName: spaceName(c.tree)}
 	if e.BotID != "" || e.Bot != "" {
-		row.Bot = &orcawire.BotRef{ID: e.BotID, Name: e.Bot, Home: e.Home}
+		row.Bot = &orcawire.BotRef{ID: e.BotID, Name: e.Bot, Home: e.Home, Untitled: e.Untitled}
 	}
 	AgentFields(row, c.agent, h.provider)
 	if p := parent(c.tree.WorktreeID, c.tree.ParentWorktreeID); p != "" {
@@ -657,7 +670,7 @@ func (b *Bridge) orcaRow(c orcaChat, h *orcaHead, e orcawire.BookEntry) *orcawir
 			words = visualNames(pages)
 		}
 		if words != "" {
-			row.LastText = b.local.Preview(words)
+			row.LastText = bridgePreview(words)
 		}
 	}
 	if o := h.opts; o != nil {
@@ -679,7 +692,7 @@ func (b *Bridge) orcaRow(c orcaChat, h *orcaHead, e orcawire.BookEntry) *orcawir
 
 // orcaChatStatus is a chat's status from its row (AgentRow.PaneState): its main agent's own state (the row's folds in
 // its subagents), blocked while one of its subagents waits on the user.
-func orcaChatStatus(a orcart.AgentRow) string {
+func orcaChatStatus(a orcart.AgentRow) orcawire.SessionStatus {
 	switch a.PaneState() {
 	case "working":
 		return proto.StatusWorking
@@ -833,10 +846,12 @@ func (b *Bridge) ask(ctx context.Context, mine *orcaAsk, persona string, prompt 
 			again(func(a *orcaAsk) { a.retryAt = b.now().Add(orcaAskRetry) })
 			return
 		}
-		if res.Dismiss || toRead {
+		if res.Dismiss || toRead || b.refusesChat(orca) { // a folder blocked meanwhile: the answer is left to Orca
 			if toRead { // nobody can answer or hand it back: it ran out, or the hub did not put it up
 				_ = b.peer.Notify("interaction.cancel", interactionCancelParams{ID: ix.ID})
 				again(func(a *orcaAsk) { a.readAgain(b.now().Sub(up), b.now()) })
+			} else {
+				again(func(a *orcaAsk) { a.back = true })
 			}
 			return // else handed back to the computer: Orca's own window answers it
 		}
@@ -928,7 +943,7 @@ func (b *Bridge) orcaInteraction(persona string, p orcart.Prompt) *proto.Interac
 			var input map[string]json.RawMessage
 			if d := strings.TrimSpace(*body.Detail); strings.HasPrefix(d, "{") && json.Unmarshal([]byte(d), &input) == nil {
 				ix.ToolInput = json.RawMessage(d)
-				ix.Summary = b.local.ToolSummary(ix.ToolName, ix.ToolInput)
+				ix.Summary = bridgeToolSummary(ix.ToolName, ix.ToolInput)
 			}
 		}
 		if ix.Summary == "" {
@@ -1174,7 +1189,7 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 			}
 		}
 		var paths []string
-		if paths, err = b.local.Images(p.Images); err == nil {
+		if paths, err = b.writeImages(p.Images); err == nil {
 			key := p.ClientMsgID
 			if key != "" {
 				key = orca + "/" + key
@@ -1196,7 +1211,7 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 		err = b.c.CancelSession(ctx, b.write(orca, ""))
 	case "session.close":
 		if closed { // already closed in Orca: closing it in Persona takes it off the list
-			b.local.ForgetChat(orca)
+			b.book.ForgetChat(orca)
 			return ok, nil
 		}
 		err = b.c.CloseSession(ctx, orca)
@@ -1204,7 +1219,7 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 		if closed {
 			return nil, orcaChatErr("unsupported", "orca_closed", nil, "")
 		}
-		agent := b.local.ChatAgent(orca)
+		agent := b.book.ChatAgent(orca)
 		err = b.setModes(ctx, orca, agent, p.PermissionMode, p.Effort, p.Model)
 	case "session.rename":
 		if strings.TrimSpace(p.Title) == "" {
@@ -1236,7 +1251,7 @@ func (b *Bridge) reopen(ctx context.Context, orca string) error {
 	if err := b.c.Reveal(ctx, orca); err != nil {
 		var e *orcart.Error
 		if errors.As(err, &e) && strings.HasPrefix(e.Code, "agent_session_") && e.Code != "agent_session_operation_unknown" {
-			b.local.ForgetChat(orca)
+			b.book.ForgetChat(orca)
 			return orcaChatErr("session_gone", "orca_session_gone", &chatErrorData{Delivered: "none"}, "")
 		}
 		return err
@@ -1310,7 +1325,7 @@ func firstOf(s ...string) string {
 }
 
 // firstLine is the first line of s, cut to 200 bytes on a whole character. It is the local copy of
-// node/nodekit.FirstLine: this package must not import internal/node under the execution-domain guard.
+// textfmt.DiagnosticFirstLine: this package must not import internal/node under the execution-domain guard.
 func firstLine(s string) string {
 	s, _, _ = strings.Cut(strings.TrimSpace(s), "\n")
 	return textfmt.Cut(s, 200)

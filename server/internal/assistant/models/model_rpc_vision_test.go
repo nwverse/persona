@@ -40,7 +40,7 @@ func newVisionTestComponent(t *testing.T) (*Component, *visionTestHost) {
 	h := &visionTestHost{
 		FakeBase: platformtest.NewBase(t),
 	}
-	c := New(h)
+	c := New(h, WithStartEventWrite(h.StartEventWrite))
 	c.SetModelsSecret(secretkey.New(filepath.Join(t.TempDir(), "secret.key")))
 	return c, h
 }

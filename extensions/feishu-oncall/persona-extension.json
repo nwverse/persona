@@ -2,8 +2,8 @@
   "manifest_version": 1,
   "id": "feishu-oncall",
   "name": "Feishu On-Call",
-  "version": "0.1.0",
-  "description": "Route Feishu incidents to Persona, review evidence and deliver follow-up cards.",
+  "version": "0.2.1",
+  "description": "接收飞书群里的告警和 @ 求助，按问题跟进排障进度。排查完成后，可将结论和关键证据以卡片形式发回原群。",
   "permissions": {
     "hub": [
       "assistant.events"
@@ -16,7 +16,8 @@
   },
   "engines": {
     "extension_protocol": 1,
-    "plugin_protocol": 1
+    "plugin_protocol": 1,
+    "persona": ">=202611250000"
   },
   "runtime": {
     "env": {
@@ -435,6 +436,10 @@
             "run_id": {
               "type": "string",
               "description": "Use the current run ID. Never reuse one from a prior investigation."
+            },
+            "machine_id": {
+              "type": "string",
+              "description": "Required when pinned. Use the actual machine ID returned by Persona for this task."
             }
           },
           "required": [
@@ -972,14 +977,94 @@
         "title": "[Optional] Additional read-only guidance",
         "description": "Additional read-only investigation steps. Keep confidential data out.",
         "default": ""
+      },
+      "test_chat_id": {
+        "type": "string",
+        "default": "",
+        "title": "[Core] Test group",
+        "description": "Use one allowed group ID for read-only setup checks. This does not restrict incoming events."
+      },
+      "diagnostic_machines": {
+        "type": "array",
+        "maxItems": 1,
+        "default": [],
+        "items": {
+          "type": "string",
+          "format": "machine",
+          "x-os": [
+            "darwin",
+            "linux"
+          ]
+        },
+        "x-confirm": "Run the configured read-only readers on this computer using your account. Only enable trusted executables with read-only access.",
+        "title": "[Optional] Diagnostic computer",
+        "description": "Select one computer for read-only evidence, or leave empty to keep local readers. Use only trusted executables."
+      },
+      "trace_directory": {
+        "type": "string",
+        "default": "",
+        "title": "[Archive] Trace handoff directory",
+        "description": "Use an existing private directory shared with Trace Collector. Each exported round stays for 14 days."
+      },
+      "trace_chat_ids": {
+        "type": "string",
+        "default": "",
+        "title": "[Archive] Groups to export",
+        "description": "Exact group IDs separated by commas. Empty disables exports. Also allow them in Trace Collector."
+      },
+      "owner_join_mode": {
+        "type": "string",
+        "default": "off",
+        "enum": [
+          "off",
+          "observe",
+          "confirm",
+          "auto"
+        ],
+        "title": "[Optional] When I join a group",
+        "description": "Start with observe. Confirm asks before inviting the bot. Auto invites only in listed groups for listed operators."
+      },
+      "owner_join_profile": {
+        "type": "string",
+        "default": "",
+        "title": "[Optional] Membership listener profile",
+        "description": "Use a CLI bot profile already in the group and subscribed to user joins. Set your Union ID and authorize your user profile."
+      },
+      "owner_join_chats": {
+        "type": "string",
+        "default": "",
+        "title": "[Optional] Invitation groups",
+        "description": "Comma-separated on-call group IDs. Empty permits none. Exclusions still apply."
+      },
+      "owner_join_inviters": {
+        "type": "string",
+        "default": "",
+        "title": "[Optional] Allowed operators",
+        "description": "Comma-separated operator Union IDs. Unknown operators never trigger an invitation."
       }
     }
   },
   "publisher": "nwverse",
-  "icon": "assets/icon.svg",
+  "icon": "assets/icon.png",
   "tags": [
     "Feishu",
     "On-call",
     "Alerts"
-  ]
+  ],
+  "node": {
+    "command": {
+      "linux-amd64": "bin/feishu-oncall-linux-amd64",
+      "linux-arm64": "bin/feishu-oncall-linux-arm64",
+      "darwin-amd64": "bin/feishu-oncall-darwin-amd64",
+      "darwin-arm64": "bin/feishu-oncall-darwin-arm64"
+    },
+    "args": [
+      "node"
+    ],
+    "machines": "diagnostic_machines",
+    "keep_running": "lease",
+    "permissions": {
+      "files": true
+    }
+  }
 }

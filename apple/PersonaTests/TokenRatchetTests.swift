@@ -8,8 +8,8 @@ import Testing
 struct TokenRatchetTests {
     private static let here = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
     private static let baselineURL = here.appending(path: "TokenBaseline.json")
-    /// The token tables themselves (and Shared/Design, the styles), and pictures with fixed layouts.
-    private static let exempt: Set<String> = ["Theme.swift", "Icons.swift", "StatusPalette.swift", "ShareCard.swift"]
+    /// The token tables themselves (and Shared/Design, the styles), infrastructure icon/probe wrappers, and pictures with fixed layouts.
+    private static let exempt: Set<String> = ["Theme.swift", "Icons.swift", "StatusPalette.swift", "ShareCard.swift", "ThemedIcon.swift", "PerfSignpost.swift"]
 
     static let metrics: [(name: String, pattern: String)] = [
         ("padding", #"\.padding\((?:[^()\n]*,\s*)?-?[0-9]"#),
@@ -27,7 +27,7 @@ struct TokenRatchetTests {
         let ios = here.deletingLastPathComponent()
         var out: [String: [String: Int]] = [:]
         let res = try metrics.map { ($0.name, try NSRegularExpression(pattern: $0.pattern)) }
-        for dir in ["Persona", "Modules", "PersonaWatch", "Shared"] {
+        for dir in ["Persona", "Modules", "PersonaWatch", "Shared", "Packages/PersonaDesign/Sources"] {
             let files = FileManager.default.enumerator(at: ios.appending(path: dir), includingPropertiesForKeys: nil)?
                 .compactMap { $0 as? URL }
                 .filter { $0.pathExtension == "swift" && !exempt.contains($0.lastPathComponent) && !$0.path.contains("/Shared/Design/") } ?? []

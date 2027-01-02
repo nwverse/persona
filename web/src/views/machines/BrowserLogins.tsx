@@ -1,12 +1,19 @@
-// "Browser sign-ins" on a Mac's page (#1304, docs/plans/plan-ego-browser.md "Importing cookies"; iOS BrowserLoginsSection): the sites
-// whose sign-ins ego lite keeps (how many cookies, until when, never what), clearing some of them, and importing a
-// cookie file (cookies.txt, or an extension's JSON). The file is read here, its sites ticked by the user (none at first),
-// and only the ticked ones go to the hub, which passes them to the Mac and keeps nothing. The Mac must be online.
-// A few sites are listed in place; more fold behind one summary row that opens the whole list here, with a search, an
-// order and checkboxes (#5821, docs/design/DESIGN_SYSTEM.md ("Long lists on a detail page")).
+// "Browser sign-ins" on a computer's page (#1304, docs/plans/plan-ego-browser.md "Importing cookies"; iOS BrowserLoginsSection): the sites
+// whose sign-ins the assistant browser keeps (how many cookies, until when, never what), clearing some of them, and
+// importing a cookie file (cookies.txt, or an extension's JSON). The file is read here, its sites ticked by the user
+// (none at first), and only the ticked ones go to the hub, which passes them to the computer and keeps nothing. The
+// computer must be online. A few sites are listed in place; more fold behind one summary row that opens the whole list
+// here, with a search, an order and checkboxes (#5821, docs/design/DESIGN_SYSTEM.md ("Long lists on a detail page")).
+// Copy follows the machine's OS: macOS (and an omitted or blank os from older hubs) keeps the ego lite wording, while
+// Windows, Linux and a reported unrecognized OS use the neutral assistant browser wording.
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, enc, errorText, isAbort, pastHub } from "../../lib/api";
-import { parseCookies, picked, siteExpired, siteList, sitesOf, siteSummary, SITES_IN_PLACE, type CookieSite, type CookieSiteNow, type SiteOrder } from "../../lib/cookies";
+import { browserOS } from "../../lib/browser";
+import {
+  browserCookieImportBody, browserCookiesPath, isRemoteBrowserCookieProfile, parseCookies, picked, REMOTE_BROWSER_COOKIE_PROFILES,
+  siteExpired, siteList, sitesOf, siteSummary, SITES_IN_PLACE, type BrowserCookieProfile, type CookieSite, type CookieSiteNow,
+  type RemoteBrowserCookieProfile, type SiteOrder,
+} from "../../lib/cookies";
 import { Button, Collapse, cx, Dialog, IconButton, Loading, Menu, toast, useMenu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { SearchField } from "../../ui/SearchField";
@@ -25,6 +32,25 @@ const text = (key: string, vars?: Record<string, string | number>) => t(`machine
 /** The search settles this long after the last key before the list is filtered again. */
 const SEARCH_SETTLE_MS = 150;
 
+const COOKIE_PROFILES: readonly BrowserCookieProfile[] = ["", ...REMOTE_BROWSER_COOKIE_PROFILES];
+const PROFILE_LABEL: Record<BrowserCookieProfile, string> = {
+  "": "profile_default",
+  remote_strict: "profile_remote_strict",
+  remote_private_allowed: "profile_remote_private_allowed",
+};
+
+function initialProfileFor(remoteBrowserCookies: boolean, assistantAvailable: boolean, requested?: RemoteBrowserCookieProfile): BrowserCookieProfile {
+  if (!remoteBrowserCookies) return "";
+  if (isRemoteBrowserCookieProfile(requested)) return requested;
+  return assistantAvailable ? "" : "remote_strict";
+}
+
+function activeProfileFor(profile: BrowserCookieProfile, remoteBrowserCookies: boolean, assistantAvailable: boolean): BrowserCookieProfile {
+  if (!remoteBrowserCookies) return "";
+  if (isRemoteBrowserCookieProfile(profile)) return profile;
+  return assistantAvailable ? "" : "remote_strict";
+}
+
 function useSettled<T>(value: T, ms: number): T {
   const [settled, setSettled] = useState(value);
   useEffect(() => {
@@ -34,7 +60,17 @@ function useSettled<T>(value: T, ms: number): T {
   return settled;
 }
 
-export function BrowserLogins({ mid, online }: { mid: string; online: boolean }) {
+export function BrowserLogins({ mid, online, remoteBrowserCookies = false, assistantAvailable = true, initialProfile, os }: {
+  mid: string;
+  online: boolean;
+  remoteBrowserCookies?: boolean;
+  assistantAvailable?: boolean;
+  initialProfile?: RemoteBrowserCookieProfile;
+  /** Machine.os: "darwin", "linux", "windows", or anything else as unknown. Absent or blank reads as macOS (older hubs). */
+  os?: string;
+}) {
+  const initial = initialProfileFor(remoteBrowserCookies, assistantAvailable, initialProfile);
+  const [profile, setProfile] = useState<BrowserCookieProfile>(initial);
   const [sites, setSites] = useState<CookieSiteNow[] | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -53,6 +89,8 @@ export function BrowserLogins({ mid, online }: { mid: string; online: boolean })
   const input = useRef<HTMLInputElement>(null);
   const orderAt = useRef<HTMLSpanElement>(null);
   const mountedRef = useRef(true);
+  const scopeRef = useRef({ mid, initialProfile });
+  const userPickedRef = useRef(false);
   const scopeEpochRef = useRef(0);
   const dataEpochRef = useRef(0);
   const busyRef = useRef(false);
@@ -62,7 +100,11 @@ export function BrowserLogins({ mid, online }: { mid: string; online: boolean })
     rowMenu.close();
     orderMenu.close();
   };
-  const path = `/machines/${enc(mid)}/browser/cookies`;
+  const activeProfile = activeProfileFor(profile, remoteBrowserCookies, assistantAvailable);
+  // A reported OS other than macOS uses the neutral assistant browser copy; an omitted or blank os reads as macOS for older hubs.
+  const nonMac = (os ?? "").trim() ? browserOS(os) !== "darwin" : false;
+  const path = browserCookiesPath(mid, activeProfile);
+  const profiles: readonly BrowserCookieProfile[] = remoteBrowserCookies && !assistantAvailable ? REMOTE_BROWSER_COOKIE_PROFILES : COOKIE_PROFILES;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -75,6 +117,21 @@ export function BrowserLogins({ mid, online }: { mid: string; online: boolean })
       getCtrlRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    const prevScope = scopeRef.current;
+    if (prevScope.mid !== mid || prevScope.initialProfile !== initialProfile) {
+      scopeRef.current = { mid, initialProfile };
+      userPickedRef.current = false;
+      setProfile(initialProfileFor(remoteBrowserCookies, assistantAvailable, initialProfile));
+      return;
+    }
+    if (!userPickedRef.current && isRemoteBrowserCookieProfile(initialProfile) && remoteBrowserCookies) {
+      setProfile(initialProfile);
+      return;
+    }
+    setProfile((prev) => activeProfileFor(prev, remoteBrowserCookies, assistantAvailable));
+  }, [mid, remoteBrowserCookies, assistantAvailable, initialProfile]);
 
   useEffect(() => {
     scopeEpochRef.current += 1;
@@ -90,7 +147,7 @@ export function BrowserLogins({ mid, online }: { mid: string; online: boolean })
     setChosen(new Set());
     setMenuSite("");
     closeMenusRef.current();
-  }, [mid]);
+  }, [mid, activeProfile]);
 
   useEffect(() => {
     if (!online) {
@@ -155,10 +212,11 @@ export function BrowserLogins({ mid, online }: { mid: string; online: boolean })
     const cookies = picked(file.sites, ticked);
     const epoch = scopeEpochRef.current;
     const targetPath = path;
+    const targetProfile = activeProfile;
     busyRef.current = true;
     setBusy(true);
     try {
-      const a = await api<Answer>(targetPath, { method: "POST", json: { cookies } });
+      const a = await api<Answer>(targetPath, { method: "POST", json: browserCookieImportBody(targetProfile, cookies) });
       if (!mountedRef.current || scopeEpochRef.current !== epoch) return;
       getCtrlRef.current?.abort();
       getCtrlRef.current = null;
@@ -261,7 +319,7 @@ export function BrowserLogins({ mid, online }: { mid: string; online: boolean })
   const count = file ? picked(file.sites, ticked).length : 0;
   const allChosen = shown.length > 0 && chosenShown.length === shown.length;
   return (
-    <section data-browser-logins="">
+    <section id="browser-signins" tabIndex={-1} data-browser-logins="" className="outline-none">
       <div className="mb-2.5 flex min-h-7 items-center gap-2 px-1">
         <h2 className="text-meta font-medium text-ink">{text("title")}</h2>
         {sites && <span className="text-label text-ink-3 tabular-nums">{sites.length}</span>}
@@ -271,9 +329,38 @@ export function BrowserLogins({ mid, online }: { mid: string; online: boolean })
         </Button>
         <input ref={input} type="file" accept=".txt,.json,text/plain,application/json" className="hidden" onChange={(e) => void pick(e.target.files?.[0])} />
       </div>
+      {remoteBrowserCookies && (
+        <div className="mb-2.5 rounded-card bg-surface px-4 py-2.5 shadow-card" data-browser-logins-profile="">
+          <div className="flex items-center gap-3">
+            <label htmlFor={`browser-logins-profile-${mid}`} className="shrink-0 text-label font-medium text-ink-2">
+              {text("profile_label")}
+            </label>
+            <select
+              id={`browser-logins-profile-${mid}`}
+              data-browser-logins-profile-select=""
+              value={activeProfile}
+              disabled={busy}
+              onChange={(e) => {
+                userPickedRef.current = true;
+                setProfile(isRemoteBrowserCookieProfile(e.target.value) ? e.target.value : "");
+              }}
+              className="h-8 min-w-0 flex-1 rounded-control bg-field px-2.5 text-meta text-ink shadow-inset-field outline-none focus:ring-2 focus:ring-accent disabled:opacity-60"
+            >
+              {profiles.map((p) => (
+                <option key={p || "assistant"} value={p}>{text(PROFILE_LABEL[p])}</option>
+              ))}
+            </select>
+          </div>
+          {activeProfile && (
+            <p className="mt-1.5 text-submeta leading-relaxed text-ink-3" data-browser-logins-profile-hint="">
+              {text(activeProfile === "remote_private_allowed" ? "remote_hint_private" : "remote_hint_strict")}
+            </p>
+          )}
+        </div>
+      )}
       <div className="overflow-hidden rounded-card bg-surface shadow-card">
         {!online ? (
-          <p className="px-4 py-5 text-tree-row text-ink-3">{text("offline")}</p>
+          <p className="px-4 py-5 text-tree-row text-ink-3">{text(activeProfile || nonMac ? "offline_remote" : "offline")}</p>
         ) : error ? (
           <div className="flex items-center gap-3 px-4 py-4">
             <p className="min-w-0 flex-1 text-tree-row text-red">{error}</p>
@@ -284,7 +371,7 @@ export function BrowserLogins({ mid, online }: { mid: string; online: boolean })
             <Loading label={text("loading")} />
           </div>
         ) : sites.length === 0 ? (
-          <p className="px-4 py-5 text-tree-row text-ink-3">{text("empty")}</p>
+          <p className="px-4 py-5 text-tree-row text-ink-3">{text(activeProfile || nonMac ? "empty_remote" : "empty")}</p>
         ) : !folded ? (
           <ul>{shown.map((s) => row(s, false))}</ul>
         ) : (
@@ -351,7 +438,7 @@ export function BrowserLogins({ mid, online }: { mid: string; online: boolean })
           </>
         )}
       </div>
-      <p className="mt-2 px-1 text-submeta leading-relaxed text-ink-3">{text("privacy")}</p>
+      <p className="mt-2 px-1 text-submeta leading-relaxed text-ink-3">{text(activeProfile || nonMac ? "privacy_remote" : "privacy")}</p>
 
       {rowMenu.anchor && (
         <Menu
@@ -429,7 +516,7 @@ export function BrowserLogins({ mid, online }: { mid: string; online: boolean })
                 );
               })}
             </ul>
-            <p className="text-submeta leading-relaxed text-ink-3">{text("import_note")}</p>
+            <p className="text-submeta leading-relaxed text-ink-3">{text(activeProfile ? "import_note_remote" : nonMac ? "import_note_generic" : "import_note")}</p>
           </div>
         )}
       </Dialog>
@@ -449,7 +536,7 @@ export function BrowserLogins({ mid, online }: { mid: string; online: boolean })
           </div>
         }
       >
-        <p className="text-meta leading-relaxed text-ink-2">{clearing?.length === 1 ? text("clear_site_body") : text("clear_sites_body")}</p>
+        <p className="text-meta leading-relaxed text-ink-2">{clearing?.length === 1 ? text(activeProfile ? "clear_site_body_remote" : nonMac ? "clear_site_body_generic" : "clear_site_body") : text(activeProfile ? "clear_sites_body_remote" : nonMac ? "clear_sites_body_generic" : "clear_sites_body")}</p>
       </Dialog>
     </section>
   );

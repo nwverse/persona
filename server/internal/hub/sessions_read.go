@@ -37,10 +37,6 @@ type historyMeta = sessioncache.HistoryMeta
 
 // historyMode reports whether a list request asks for history; an include_inactive that is neither on nor off is an
 // error, as the indexed list refuses a malformed parameter rather than answering something else.
-func historyMode(r *http.Request) (bool, error) {
-	return sessioncache.HistoryModeValues(r.URL.Query()["include_inactive"])
-}
-
 func (h *Hub) historySessions(w http.ResponseWriter, r *http.Request, named string) {
 	q, err := sessioncache.ParseHistoryQuery(r.URL.Query(), time.Now())
 	if err != nil {
@@ -50,14 +46,14 @@ func (h *Hub) historySessions(w http.ResponseWriter, r *http.Request, named stri
 	window := q.Window
 	mid := q.Machine
 	em := extensionManager(r) // an extension's token: its manager's machines only
-	if em != "" && mid != "" && h.machineOwner(mid) != em {
+	if em != "" && mid != "" && h.reg().MachineOwner(mid) != em {
 		writeErrCode(w, http.StatusForbidden, codeOtherManager, errOtherManager)
 		return
 	}
-	noSpaces := h.spacesHidden(r)
+	noSpaces := h.sessionAccess().HideSpaces(r)
 	var machines []historyread.Machine
-	for _, m := range h.machinesNow() {
-		owner := h.machineOwner(m.cfg.ID)
+	for _, m := range h.reg().MachinesNow() {
+		owner := h.reg().MachineOwner(m.cfg.ID)
 		if !sessioncache.HistoryInScope(m.cfg.ID, owner, mid, em, named) {
 			continue
 		}
@@ -69,7 +65,7 @@ func (h *Hub) historySessions(w http.ResponseWriter, r *http.Request, named stri
 		row := &ans.Rows[i].Session
 		row.AttentionReason = sessioncache.AttentionReason(lang, row.AttentionReason)
 	}
-	if restrictedAgentData(r) {
+	if principalOf(r.Context()).facts().Restricted() {
 		now := time.Now()
 		for _, r := range ans.Rows {
 			h.historyReads.Remember(r.Session.MachineID, r.Session.SessionID, now)
@@ -84,7 +80,7 @@ func (h *Hub) historySessions(w http.ResponseWriter, r *http.Request, named stri
 // historyMachine applies the caller's visibility rules before paging. Deleted sessions are absent from all history.
 // Extensions and scoped clients cannot see space conversations either (extension_private.go).
 func (h *Hub) historyMachine(m *Machine, manager string, noSpaces bool) historyread.Machine {
-	deleted := h.deletedAt(m.cfg.ID)
+	deleted := h.deletions().For(m.cfg.ID)
 	return historyread.NewMachine(m.cfg.ID, func(ctx context.Context, params map[string]any) (historywire.Answer, error) {
 		ctx, cancel := context.WithTimeout(ctx, historyMachineTimeout)
 		defer cancel()
@@ -93,8 +89,8 @@ func (h *Hub) historyMachine(m *Machine, manager string, noSpaces bool) historyr
 			return historywire.Answer{}, err
 		}
 		ans.Rows = sessioncache.FilterHistoryRows(ans.Rows,
-			func(s proto.Session) bool { return sessionHiddenByDeletion(s, deleted) },
-			noSpaces, manager, spaceSession, transcript.ListTitle)
+			func(s proto.Session) bool { return deleted.Hides(s) },
+			noSpaces, manager, sessionlist.SpaceSession, transcript.ListTitle)
 		return ans, nil
 	})
 }
@@ -105,34 +101,32 @@ func (h *Hub) decoratedArchivedSession(m *Machine, sid string) (proto.Session, b
 		return proto.Session{}, false
 	}
 	s, ok := h.decoratedSession(m, sid)
-	if !ok || !sessioncache.ArchivedRowVisible(s, func(row proto.Session) bool { return sessionHiddenByDeletion(row, h.deletedAt(m.cfg.ID)) }) {
+	if !ok || !sessioncache.ArchivedRowVisible(s, func(row proto.Session) bool { return h.deletions().For(m.cfg.ID).Hides(row) }) {
 		return proto.Session{}, false
 	}
 	return s, true
 }
 
 func (h *Hub) exactFallbackRow(r *http.Request, opts sessionlist.Options, sid string) (any, bool) {
-	m := h.localMachine(opts.Machine)
+	m := h.reg().MachineByID(opts.Machine)
 	if m == nil {
 		return nil, false
 	}
-	mid, owner := m.cfg.ID, h.machineOwner(m.cfg.ID)
-	if row, ok := h.listCache.RecentStarts().ResolveExact(opts, mid, owner, sid, time.Now(),
-		func(row proto.Session) bool {
-			return m.conversationDeleted(sid) || sessionHiddenByDeletion(row, h.deletedAt(mid))
-		},
-		func() bool { _, listed := m.session(sid); return listed },
-		func(row proto.Session) proto.Session { return h.toldTo(r).Row(mid, row) }); ok {
-		return row, true
-	}
-	row, ok := h.decoratedArchivedSession(m, sid)
-	return sessioncache.ResolveArchivedExact(opts, mid, owner, sid, h.toldTo(r).Row(mid, row), ok)
+	mid, owner := m.cfg.ID, h.reg().MachineOwner(m.cfg.ID)
+	return m.exactLookup.Resolve(r.Context(), opts, mid, owner, sid, sessioncache.ExactSource{
+		Recent: h.listCache.RecentStarts(), Caller: h.managerCaller(owner), Notify: h.notifyBusContext,
+		Archived: func() (proto.Session, bool) { return h.decoratedArchivedSession(m, sid) },
+		Deleted:  func() bool { return m.conversationDeleted(sid) || h.reg().MachineOwner(mid) != owner },
+		Hidden:   func(row proto.Session) bool { return h.deletions().For(mid).Hides(row) },
+		Listed:   func() bool { _, listed := m.session(sid); return listed },
+		Told:     func(row proto.Session) proto.Session { return h.toldTo(r).Row(mid, row) },
+	})
 }
 
 func (h *Hub) rememberRecentStart(mid, manager string, row proto.Session) {
-	if m := h.localMachine(mid); m != nil {
+	if m := h.reg().MachineByID(mid); m != nil {
 		_, listed := m.session(row.SessionID)
-		h.listCache.RecentStarts().RecordIfUnlisted(m.cfg.ID, h.machineOwner(m.cfg.ID), manager, row, time.Now(), m.conversationDeleted(row.SessionID) || sessionHiddenByDeletion(row, h.deletedAt(m.cfg.ID)), listed)
+		h.listCache.RecentStarts().RecordIfUnlisted(m.cfg.ID, h.reg().MachineOwner(m.cfg.ID), manager, row, time.Now(), m.conversationDeleted(row.SessionID) || h.deletions().For(m.cfg.ID).Hides(row), listed)
 	}
 }
 
@@ -144,15 +138,15 @@ func (h *Hub) observeConversationStartReply(manager string, r *http.Request, res
 
 func (h *Hub) archivedSearchItems(r *http.Request, manager string, allowedMachines []string) []sessionlist.ArchivedItem {
 	sources := make([]sessioncache.ArchiveSource, 0)
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		mid := m.cfg.ID
 		sources = append(sources, sessioncache.ArchiveSource{
 			MachineID: mid,
-			Owner:     h.machineOwner(mid),
+			Owner:     h.reg().MachineOwner(mid),
 			Rows: func() (archived, kept []proto.Session, hidden func(proto.Session) bool) {
 				list, archived := m.keptWhole()
-				del := h.deletedAt(mid)
-				return archived, list, func(row proto.Session) bool { return sessionHiddenByDeletion(row, del) }
+				del := h.deletions().For(mid)
+				return archived, list, func(row proto.Session) bool { return del.Hides(row) }
 			},
 		})
 	}
@@ -174,7 +168,7 @@ func (h *Hub) sessionInfo(w http.ResponseWriter, r *http.Request, m *Machine) {
 	row, listed := m.session(sid)
 	// The archive overlay and the offline fallback both use the hub row.
 	told := h.toldTo(r)
-	out, err = sessioncache.ResolveInfo(out, err, told.Row(mid, row), listed, mid, sid, h.machineOwner(mid), h.deletedAt(mid))
+	out, err = h.deletions().For(mid).ResolveInfo(out, err, told.Row(mid, row), listed, mid, sid, h.reg().MachineOwner(mid))
 	if status, code, msgKey, ok := sessioncache.InfoHTTPError(err); ok {
 		writeErrCode(w, status, code, i18n.Err(msgKey))
 		return
@@ -188,33 +182,25 @@ func (h *Hub) sessionInfo(w http.ResponseWriter, r *http.Request, m *Machine) {
 	writeRawJSON(w, told.Info(out))
 }
 
-// The catalog of a paged runtime list (catalog=1, featureSessionsCatalog): the projects and the spaces its sessions
-// are in, counted over the same filtered rows as counts=1. The pure aggregation, naming and origin book live in
-// hub/sessioncache; this file keeps the *Hub orchestration: the index counts, machine/session reads, the node
-// git.status calls and the request predicate.
-
-// Root type aliases keep the HTTP DTO names and the white-box catalog tests naming the old shapes; the records stay
-// unexported in sessioncache so no exported-field record is added there.
+// The catalog counts projects and spaces over the same filtered rows as counts=1.
 type sessionCatalog = sessioncache.Catalog
 type catalogProject = sessioncache.CatalogProject
 type catalogPlace = sessioncache.CatalogPlace
 type catalogSpace = sessioncache.CatalogSpace
 type spaceAttr = sessioncache.SpaceAttr
 
-// The origin cache tuning constants stay reachable under their old root names for the white-box tests.
 const (
 	originFresh      = sessioncache.OriginFresh
 	originRetry      = sessioncache.OriginRetry
 	originAskTimeout = sessioncache.OriginAskTimeout
 	originAsks       = sessioncache.OriginAsks
+	originUnanswered = sessioncache.OriginUnanswered
 )
-
-const originUnanswered = sessioncache.OriginUnanswered
 
 // repositoryOrigin asks p's computer for the directory's repository identity. Only a network remote is an origin:
 // a remote that is a local path names a directory of that one computer.
 func (h *Hub) repositoryOrigin(p sessionlist.Place) (string, int) {
-	m := h.machineByID(p.Machine)
+	m := h.reg().MachineByID(p.Machine)
 	if m == nil || p.Key == "" {
 		return "", originUnanswered
 	}
@@ -256,7 +242,7 @@ func (h *Hub) sessionCatalogOf(ctx context.Context, index *sessionlist.Index, op
 // machines in the hub's current fleet and each machine's listed then archived rows.
 func (h *Hub) spaceAttrs(machines map[string]bool, counted map[sessionlist.Place]sessionlist.PlaceCount) map[sessionlist.Place]spaceAttr {
 	var rows []sessioncache.SpaceRow
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		if !machines[m.cfg.ID] {
 			continue
 		}

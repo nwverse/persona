@@ -11,6 +11,8 @@ android {
 
 dependencies {
     implementation(project(":core:contracts"))
+    debugImplementation(project(":core:data"))
+    releaseCompileOnly(project(":core:data"))
     implementation(project(":core:designsystem"))
     implementation(project(":core:hub"))
     implementation(project(":core:navigation"))

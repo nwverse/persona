@@ -11,9 +11,13 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 )
 
@@ -34,17 +38,17 @@ func herdrCoreClaudeVersion(ctx context.Context) string {
 	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		return ""
 	}
-	return parseClaudeVersion(string(out))
+	return nodekit.ParseClaudeVersion(string(out))
 }
 
 // command is Persona's generated launcher line, before any shell-only prefixes.
 // Split removes its quoting without expanding or executing it. Launcher functions
 // are resolved by the PowerShell profile; POSIX rc functions must be migrated there.
 func (n *Node) prepareHerdrCoreProgram(ctx context.Context, launch host.Launcher, command, expectedSessionID string) (context.Context, error) {
-	if _, ok := launch.(*herdrCoreHost); !ok {
+	if _, ok := launch.(*herdr.CoreHost); !ok {
 		return ctx, nil
 	}
-	if adoptedPane(ctx) != nil || keptClaimOf(ctx) != nil {
+	if adoptedPane(ctx) != nil || startflow.ClaimOf(ctx) != nil {
 		return ctx, errors.New("native Herdr App starts require a new terminal; start or resume in a new tab")
 	}
 	ps, err := windowsPowerShell()
@@ -55,7 +59,7 @@ func (n *Node) prepareHerdrCoreProgram(ctx context.Context, launch host.Launcher
 	if backend := localws.LaunchFrom(ctx); backend != nil {
 		command = localDirectoryCommand(backend.Root(), command)
 	}
-	path, content, err := writeStartScriptContent(n.dir, command, "", windowsPowerShellPane)
+	path, content, err := startfile.WriteStartScriptContent(n.dir, command, "", agentUnsetNames(), windowsPowerShellPane)
 	if err != nil {
 		return ctx, err
 	}

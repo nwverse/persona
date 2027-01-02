@@ -10,7 +10,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 )
 
 func TestOfflineCodexAssistantNegativeCache(t *testing.T) {
@@ -18,7 +23,7 @@ func TestOfflineCodexAssistantNegativeCache(t *testing.T) {
 		t.Run(initial, func(t *testing.T) {
 			n := remoteAssistantTestNode(t)
 			id := "6ba86554-c244-4d44-903c-536053727a6d"
-			n.state.put(id, sessionState{Launcher: "codex"})
+			recordtest.Put(n.state, id, recordtest.Row{Launcher: "codex"})
 			home := canonicalCodexHome(n.codexHome(), n.home)
 			date := time.Now().Format("2006/01/02")
 			dir := filepath.Join(home, "sessions", filepath.FromSlash(date))
@@ -46,28 +51,28 @@ func TestOfflineCodexAssistantNegativeCache(t *testing.T) {
 			case "ordinary":
 				write(n.home)
 			}
-			if got := n.codexAssistantsAtRestIn(nil, newCodexListPass()); len(got) != 0 {
+			if got := (codexCLI{plainCLI{n}}).CodexAssistantsAtRestIn(nil, newListRound()); len(got) != 0 {
 				t.Fatalf("unexpected offline rows: %+v", got)
 			}
-			cache := rolloutCacheFor(home)
-			cache.lock("test-expire-offline-cache")
-			pass := newCodexListPass()
-			rows := n.codexAssistantsAtRestIn(nil, pass)
-			cache.unlock()
-			if pass.homeUnavailable(home) || len(rows) != 0 {
+			cache := codexhistory.CacheFor(home)
+			cache.Acquire("test-expire-offline-cache")
+			pass := newListRound()
+			rows := (codexCLI{plainCLI{n}}).CodexAssistantsAtRestIn(nil, pass)
+			cache.Release()
+			if pass.rolloutFacts().reads().HomeUnavailable(home) || len(rows) != 0 {
 				t.Fatalf("second poll reached the filesystem cache or returned rows: %+v", rows)
 			}
-			n.codices.mu.Lock()
-			miss, ok := n.codices.assistantMisses.peek(id)
-			miss.until = time.Now().Add(-time.Second)
-			n.codices.assistantMisses.put(id, miss)
-			n.codices.mu.Unlock()
+
+			miss, ok := n.codexPool.AssistantMiss(id)
+			miss = codexhome.NewAssistantMiss(miss.Source(), miss.Manager(), time.Now().Add(-time.Second))
+			n.codexPool.RecordAssistantMiss(id, miss)
+
 			if !ok {
 				t.Fatal("first failed lookup was not cached")
 			}
 			cwd := identity.AssistantDir(n.home)
 			write(cwd)
-			got := n.resolvedCodexAssistantDir(id, sessionState{}, nil)
+			got := n.resolvedCodexAssistantDir(id, "", nil)
 			if got != cwd {
 				t.Fatalf("directory after the rollout became valid: %q, want %q", got, cwd)
 			}
@@ -80,14 +85,10 @@ func TestOfflineCodexAssistantBackfillKeepsConcurrentState(t *testing.T) {
 	id := "75b82392-d04a-4fc6-84d0-8359a1338ba5"
 	cwd := identity.HealthDir(n.home)
 	writeOfflineAssistantHeader(t, n.home, id, cwd, nil)
-	n.state.put(id, sessionState{Launcher: "codex", Tasks: []string{"previous task"}})
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: "codex", Tasks: []string{"previous task"}})
 	changedCwd := filepath.Join(n.home, "new-workspace")
-	n.takeovers.lockHeld = func(codexSource) bool {
-		if !n.state.mu.TryLock() {
-			t.Fatal("rollout validation held the state lock")
-		}
-		n.state.mu.Unlock()
-		n.state.update(id, func(st *sessionState) bool {
+	n.writerSystem = lockFixture{n.handoff().OS, func(codexdaemon.Source) bool { // hangs if the validation holds the records
+		recordtest.Edit(n.state, id, func(st *recordtest.Row) bool {
 			st.Cwd = changedCwd
 			st.Tasks = []string{"current task"}
 			st.AppMode = "plan"
@@ -95,11 +96,11 @@ func TestOfflineCodexAssistantBackfillKeepsConcurrentState(t *testing.T) {
 			return true
 		})
 		return false
-	}
-	if got := n.resolvedCodexAssistantDir(id, sessionState{}, nil); got != "" {
+	}}
+	if got := n.resolvedCodexAssistantDir(id, "", nil); got != "" {
 		t.Fatalf("restored the previous directory despite a concurrent update: %q", got)
 	}
-	got, ok := n.state.get(id)
+	got, ok := recordtest.Get(n.state, id)
 	if !ok || got.Cwd != changedCwd || !slices.Equal(got.Tasks, []string{"current task"}) ||
 		got.AppMode != "plan" || got.SegmentOperation != "retained-operation" {
 		t.Fatalf("backfill overwrote state: %+v", got)

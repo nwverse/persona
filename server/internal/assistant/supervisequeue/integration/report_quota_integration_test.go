@@ -216,11 +216,6 @@ func TestReportToSupervisorRejectedCallsDoNotBurnQuotaAndRateLimitIsStructured(t
 			wantParts: []string{"criteria: number must be between"},
 		},
 		{
-			name:      "late rejection findings on ordinary task",
-			payload:   `{"kind":"done","text":"found issue","findings":[{"id":"f1","summary":"bug","next":"fix","source":"log"}]}`,
-			wantParts: []string{"multi_issue_report"},
-		},
-		{
 			name:      "late rejection unlinked delivery_pr",
 			payload:   `{"kind":"done","text":"opened PR","delivery_pr":"https://github.com/example/repo/pull/99"}`,
 			wantParts: []string{"delivery_pr association failed"},
