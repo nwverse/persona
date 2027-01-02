@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { personalAgentDraftKey, refreshAgentSessions, useAgentRows, type Outgoing } from "../../lib/agents";
-import { botIn, checkChat, checkRow, isRow, seen } from "../../lib/bot-blocked";
+import { botIn, checkChat, checkRow, isOwn, isRow, seen, voided } from "../../lib/bot-blocked";
 import { again, shut, useShut } from "../../lib/bot-shut";
 import { handledInApp } from "../../lib/bot-rows";
 import { storedPageDraft } from "../../lib/drafts";
@@ -46,7 +46,7 @@ export function BlockedBot({ mid = "", sid = "", row = "", out = NOTHING }: { mi
   const kept = useKept(mid, sid, row, out);
   const open = useShut(() => again.has(`${mid}/${sid}`));
   const [busy, setBusy] = useState(false);
-  const [voided, setVoided] = useState(0);
+  const [tries, setTries] = useState(0);
   /** The last try: one before it, or for what was drawn here before, goes on no more and changes nothing here. */
   const last = useRef(0);
   useEffect(() => () => {
@@ -56,7 +56,7 @@ export function BlockedBot({ mid = "", sid = "", row = "", out = NOTHING }: { mi
   // the bot's rows say whether it is open, the chat's own row whether the chat is: reading them asks for nothing in it
   const retry = useCallback(async () => {
     const mine = ++last.current, login = seen, chat = `${mid}/${sid}`;
-    const anew = () => { if (last.current === mine) setVoided((n) => n + 1); };
+    const anew = () => { if (last.current === mine) setTries((n) => n + 1); };
     /** Whether this try ends here. Under another sign-in the chat can wait as well, and is asked for from the start. */
     const over = () => last.current !== mine || (seen !== login && (anew(), true));
     setBusy(true);
@@ -65,9 +65,10 @@ export function BlockedBot({ mid = "", sid = "", row = "", out = NOTHING }: { mi
       if (over()) return;
       // by the id of the row that said so, as the list can have it on a page that is not loaded
       const of = botIn(shut.get(chat)), own = row || (of && [...shut].find(([what, bot]) => botIn(bot) === of && isRow(what))?.[0]);
-      // void by a new block, it has the chat closed as well. A chat that waits all the same is open as far as its bot goes
-      const counted = !own || await checkRow(own);
-      if (over() || !sid || (!counted && !again.has(chat))) return;
+      // void by a new block, it has the chat closed as well. A chat that waits all the same is open as far as its bot goes, and
+      // one that was told of alone is not closed by word of that row alone
+      const block = voided.get(chat), counted = !own || await checkRow(own);
+      if (over() || !sid || (!counted && !again.has(chat) && (!isOwn(shut.get(chat)) || (voided.get(chat) ?? block) !== block))) return;
       if (!(await checkChat(mid, sid))) anew();
     } catch {
       // still refused, or out of reach: it stays as it is
@@ -77,7 +78,7 @@ export function BlockedBot({ mid = "", sid = "", row = "", out = NOTHING }: { mi
   }, [mid, sid, row]);
   // once its bot is open again a chat only waits for a row of its own, also when that was before this was drawn. Of a bot that
   // no row called blocked, nothing says that it is open. One that still waits when its read was void has nobody else to ask.
-  useEffect(() => { if (open) void retry(); }, [open, retry, voided]);
+  useEffect(() => { if (open) void retry(); }, [open, retry, tries]);
   return (
     <div data-bot-blocked className="flex min-h-0 flex-1 flex-col overflow-y-auto px-5 pb-6">
       <div role="status" className="flex flex-1 flex-col justify-center py-6">

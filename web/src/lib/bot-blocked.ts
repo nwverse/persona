@@ -89,7 +89,7 @@ export const checkChat = (mid: string, sid: string) => check(keyOf(mid, sid), (s
 /** Before the bot in `shut`: what is shut was told of itself alone, a chat by its card or a refusal, a row by a refusal or by the mark
  *  without the bot's id. Its bot can be open, and the end of its bot's block does not open it. */
 const OWN = "!";
-const isOwn = (of?: string) => Boolean(of?.startsWith(OWN));
+export const isOwn = (of?: string) => Boolean(of?.startsWith(OWN));
 /** The bot that is told of there, "" for none. */
 export const botIn = (of = "") => (isOwn(of) ? of.slice(1) : of);
 
@@ -193,8 +193,8 @@ function readChat(ix?: Interaction): void {
   }
 }
 /** The chats that were said to be blocked, until something says that they are open. Their rows are not read meanwhile: what is read
- *  inside a block says nothing about its end. */
-const voided = new Set<string>();
+ *  inside a block says nothing about its end. Each time it is said is another one. */
+export const voided = new Map<string, object>();
 /** Those of them that the piece of news at hand is the first to say it of. More of the same changes nothing: the cards are asked for. */
 const doubted = new Set<string>();
 let ask = false;
@@ -209,7 +209,7 @@ function voidRead(chat: string) {
   drop(chat);
   dropRead(chat);
   if (!voided.has(chat)) doubted.add(chat);
-  voided.add(chat);
+  voided.set(chat, {});
 }
 /** Something else than a card said it, and a card of such a chat still waits, or was open (closeCards). That can be a new block or a late
  *  word on the one before, as the refusal of what was asked in it, and nothing else may come for that card: the hub's cards say which. */

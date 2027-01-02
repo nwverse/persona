@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { personalAgentDraftKey, type AgentSession } from "../../lib/agents";
 import { handleUnauthorized, setToken } from "../../lib/api";
-import { checkRow, resetBotBlockedForTests } from "../../lib/bot-blocked";
+import { checkRow, resetBotBlockedForTests, voided } from "../../lib/bot-blocked";
 import { again, botNews, bots, shut, shutChanged } from "../../lib/bot-shut";
 import { storedPageDraft, storePageDraft } from "../../lib/drafts";
 import { exactSession } from "../../lib/runtime-session";
@@ -503,6 +503,81 @@ describe("the row of its bot, which is read before a blocked chat", () => {
     await of(ROW)[0].answer({ error: "no", code: "bot_blocked" }, 403);
     expect([notice(), count(ROW), count(LOOKUP)]).toEqual([1, 1, 1]);
   });
+});
+
+// A chat that was told of by itself (`!`) is not closed by what makes the read of its bot's row void, unless that is a new block of the bot
+// or of the chat. Every order of up to three such words, at once while that row is out, against a plain model.
+describe("a chat closed by its own refusal, whose bot's row is read first", () => {
+  const REFUSED = { refused: `/agents/sessions/${encodeURIComponent(ID)}/messages` }, OWN = { refused: "/sessions/m1/side/items" };
+  const WORDS = {
+    "a refusal of that row": REFUSED,
+    "that row without the mark": { rows: [row()] },
+    "a block of the bot": { rows: [row(true, TWIN)] },
+    "its end": { rows: [row(false, TWIN)] },
+    "a refusal of the chat": OWN,
+    "a block of another bot": { rows: [row(true, "bot_b:endpoint", "b2")] },
+  } as const;
+  type Word = keyof typeof WORDS;
+  const news = (word: Word) => { const what = WORDS[word]; return "rows" in what ? { rows: what.rows.map((r) => ({ ...r })) } : what; }; // a row says something once
+  const start = async (blocked: boolean) => {
+    botNews({ chats: [chat()] });
+    botNews({ rows: [row(true)] });
+    if (!blocked) { botNews(REFUSED); botNews({ rows: [row(false, TWIN)] }); } // the bot is open, that row is not
+    botNews(OWN);
+    await draw(<DeletedConversation mid="m1" sid="side" />);
+    await tryAgain();
+    expect([shut.get(CHAT), again.has(CHAT), shut.has(ID), bots.has("m1/b1"), count(ROW), count(LOOKUP)]).toEqual(["!m1/b1", false, true, blocked, 1, 0]);
+  };
+
+  it.each((["a refusal of that row", "that row without the mark"] as const).flatMap((word) => [[word, "open", false], [word, "blocked", true]] as const))("is asked for after %s, with its bot %s, and opens with it", async (word, _, blocked) => {
+    await start(blocked);
+    await tell(news(word));
+    expect([notice(), count(ROW), count(LOOKUP)]).toEqual([1, 1, 1]);
+    await of(LOOKUP)[0].answer(found(chat()));
+    // what was told of it alone is over; while its bot is blocked it is closed with that, and with nothing else
+    expect([notice(), shut.get(CHAT)]).toEqual(blocked && word === "a refusal of that row" ? [1, "m1/b1"] : [0, undefined]);
+    await tell(news("its end"));
+    expect([notice(), shut.has(CHAT), count(LOOKUP)]).toEqual([0, false, 1]);
+  });
+
+  it("is asked for too when a card of it said meanwhile that it is open, which is no new block", async () => {
+    await start(true);
+    voided.delete(CHAT); // as askOpened has it (lib/bot-blocked.ts)
+    await tell(REFUSED);
+    expect([notice(), count(LOOKUP)]).toEqual([1, 1]);
+  });
+
+  it.each([["open", false], ["blocked", true]] as const)("is asked for unless one of them is a new block, in any order, with its bot %s", async (_, blockedFirst) => {
+    const words = Object.keys(WORDS) as Word[], orders = [1, 2, 3].reduce<Word[][]>((all, n) => [...all, ...all.filter((o) => o.length === n - 1).flatMap((o) => words.map((w) => [...o, w]))], [[]]).slice(1);
+    const hits = { stops: 0, waits: 0, "goes on": 0 };
+    for (const order of orders) {
+      close();
+      reset();
+      localStorage.clear();
+      setToken("t1");
+      resetBotBlockedForTests();
+      [asked, reads] = [[], []];
+      mount();
+      await start(blockedFirst);
+      // `own`: that row was told of by itself, so the end of the block does not open it
+      let blocked = blockedFirst, own = !blockedFirst, out = true, waits = false, anew = false;
+      for (const word of order) {
+        if (word === "a refusal of that row") [out, own] = [false, true];
+        else if (word === "a block of the bot") [out, waits, anew, blocked] = [false, waits && blocked, true, true];
+        else if (word === "a refusal of the chat") [waits, anew] = [false, true];
+        else if (word === "that row without the mark") [out, waits, blocked] = [false, waits || blocked, false];
+        else if (word === "its end") [out, waits, blocked] = [out && !(blocked && !own), waits || blocked, false];
+      }
+      await act(async () => order.forEach((word) => botNews(news(word))));
+      await settle();
+      const stops = !out && anew && !waits;
+      hits[stops ? "stops" : waits ? "waits" : "goes on"]++;
+      // a chat that waits has the rows that are still shut read first: each such read ends here, and says nothing
+      for (const read of of(ROW)) await read.answer({ error: "no", code: "not_found" }, 404);
+      expect([notice(), again.has(CHAT), count(LOOKUP), button().disabled], order.join(", ")).toEqual([1, waits, stops ? 0 : 1, !stops]);
+    }
+    for (const [name, n] of Object.entries(hits)) expect(n, name).toBeGreaterThan(5);
+  }, 60_000);
 });
 
 describe("a chat that was asked for inside a block", () => {
