@@ -58,6 +58,8 @@ func CheckArgs(family Family, prompt string, quote func(string) string) CheckArg
 		return CheckArgv{Before: ` -p ` + q, NoSave: "--no-session"}
 	case FamilyCursor:
 		return CheckArgv{Before: ` -p ` + q + ` --trust`}
+	case Family("kiro"):
+		return CheckArgv{Before: ` chat --no-interactive`, After: ` ` + q}
 	default:
 		return CheckArgv{Before: ` -p ` + q}
 	}
