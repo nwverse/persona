@@ -574,6 +574,16 @@ var movedClusters = []struct {
 		"CreateArtifactProvenanceStaged", "GetArtifactProvenanceStaged", "ListArtifactProvenanceStaged",
 		"DecideArtifactProvenanceStaged", "ApproveAndAppendArtifactProvenanceStaged",
 	}},
+	// Overview direction question outline persistence (#34788, #53267): extracted out of internal/db
+	// onto db.Executor / db.NewExecutor(d).
+	{"db", "assistant/overviewoutline/outlinestore", []string{"overview_outline.go"}, []string{
+		"OutlineNodeRow", "OutlinePromptConfigRow",
+		"ErrOutlineNodeNotFound", "ErrInvalidOutlineNode", "ErrOutlineNodeProtected",
+		"ListOutlineNodes", "GetOutlineNode", "GetOutlineNodeBySourceKey",
+		"InsertOutlineNode", "EditOutlineNode", "UpdateOutlineNodeAuto",
+		"SetOutlineSubtreeCleared", "ClearReadOutlineNodes",
+		"GetOutlinePromptConfig", "PutOutlinePromptConfig", "DeleteOutlinePromptConfig",
+	}},
 	// Space document persistence (#34788, #53283): extracted out of internal/db onto
 	// db.Executor / db.NewExecutor(d).
 	{"db", "assistant/spacestore/spacedocstore", []string{"space_docs.go"}, []string{

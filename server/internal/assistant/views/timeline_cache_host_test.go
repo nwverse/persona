@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -37,13 +39,17 @@ func (h *timelineCacheHost) newComponent() *Component {
 	return New(h,
 		WithTimelineModels(func() TimelineModels { return h }),
 		WithTimelineHistory(func(context.Context) TimelineHistoryStore { return h.hist }),
+		WithLogicalHistory(func() LogicalHistory { return h }),
 	)
 }
 
-// LogicalTimelinePage serves the fixture's items as one page for tests that adopt a logical conversation.
-func (h *timelineCacheHost) LogicalTimelinePage(context.Context, *db.LogicalConversation, *int, int) ([]proto.Item, bool, error) {
-	return h.items, false, nil
+// Page serves the fixture's items as one logical-history page for tests that adopt a logical conversation.
+func (h *timelineCacheHost) Page(context.Context, ports.LogicalConversationStore, *db.LogicalConversation, durablehistory.Params) (durablehistory.Page, error) {
+	return durablehistory.Page{Items: h.items}, nil
 }
+
+func (h *timelineCacheHost) CanonicalMachine(machine string) string { return machine }
+func (h *timelineCacheHost) PhysicalDevices() ports.Devices         { return nil }
 func (h *timelineCacheHost) Chat(ctx context.Context, r ai.Request) (ai.Reply, error) {
 	h.calls++
 	var in TimelineBatchInput

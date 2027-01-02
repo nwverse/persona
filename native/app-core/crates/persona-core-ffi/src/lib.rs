@@ -919,6 +919,20 @@ export_replay!(persona_core_project_speakers_align, speakers_align, REPLAY_LIMIT
 export_replay!(persona_core_project_agent_highlights, agent_highlights, REPLAY_LIMIT);
 #[cfg(feature = "snapshot-replay")]
 export_replay!(persona_core_project_todo_push, todo_push, REPLAY_LIMIT);
+#[cfg(feature = "lookup-background-presets")]
+export_replay!(
+    persona_core_project_people_lookup_bounds,
+    people_lookup_bounds,
+    REPLAY_LIMIT
+);
+#[cfg(feature = "lookup-background-presets")]
+export_replay!(
+    persona_core_project_main_chat_background,
+    main_chat_background,
+    REPLAY_LIMIT
+);
+#[cfg(feature = "lookup-background-presets")]
+export_replay!(persona_core_project_onboard_presets, onboard_presets, REPLAY_LIMIT);
 
 /// Compute slot geometry and reading order from a normalized graph.
 ///

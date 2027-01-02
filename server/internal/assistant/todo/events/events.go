@@ -20,7 +20,7 @@ import (
 // deleted, or its title, whether it is done, its supervisor (#3484) or its chat thread changes (each carries its kind:
 // concern for one of the owner's concerns, #3561), and todo.decision for every decision written on
 // one. The hub hands them only to the extensions that subscribed and were granted todos.read (extmgr/todo_events.go);
-// this side only says what happened, and nothing is sent while the hub carries no extensions (todoEventPublisher), nor
+// this side only says what happened, and nothing is sent while the hub carries no extensions (Publisher), nor
 // of a todo an extension is not shown (changedFlush, sendEvents, #10941). One whose verdict cannot be told yet
 // (todoUntold) is not dropped: it is judged again a while later (RetryAfter), and told once it can be.
 
@@ -141,16 +141,18 @@ type queuedNotice struct {
 // Outbox is what the todos have waiting to be told to the hub. marks is the todos as the extensions were last told
 // of them (nil until the todos are loaded: nothing is told of the todos as they were found).
 type Outbox struct {
-	book     *todobook.Book
-	bookMu   sync.RWMutex
-	store    Settings
-	storeMu  sync.RWMutex // store: BindStore may replace it while the worker and the timers read it (storeNow)
-	host     Host
-	mu       sync.Mutex // marks, armed, gone, retryArmed, retries, changedSaved, changedRetryPending
-	marks    map[string]savedTodoMark
-	armed    bool                     // a flush is scheduled
-	gone     map[string]todobook.Todo // the todos deleted since the last flush read the todos, as they last were (Gone)
-	flushing sync.Mutex
+	book        *todobook.Book
+	bookMu      sync.RWMutex
+	store       Settings
+	storeMu     sync.RWMutex // store: BindStore may replace it while the worker and the timers read it (storeNow)
+	host        Host
+	publisherFn func() Publisher
+	after       func(time.Duration, func())
+	mu          sync.Mutex // marks, armed, gone, retryArmed, retries, changedSaved, changedRetryPending
+	marks       map[string]savedTodoMark
+	armed       bool                     // a flush is scheduled
+	gone        map[string]todobook.Todo // the todos deleted since the last flush read the todos, as they last were (Gone)
+	flushing    sync.Mutex
 
 	// retryArmed: a flush is scheduled for the todos left untold (retried), retries the ones in a row so far
 	// (RetryDelay); a change in between is still told after ChangedSettle.
@@ -175,17 +177,14 @@ type Outbox struct {
 	heldSaveMu sync.Mutex // serializes PutSetting writes to NoticesHeldKey
 }
 
-// Later schedules a timer. A zero Service or test outbox without a Host still gets a real timer rather than a panic.
+// Later schedules a timer. A zero Service or test outbox without an After collaborator still gets a real timer rather
+// than a panic.
 func (o *Outbox) Later(d time.Duration, f func()) {
-	if o == nil {
+	if o == nil || o.after == nil {
 		time.AfterFunc(d, f)
 		return
 	}
-	if o.host == nil {
-		time.AfterFunc(d, f)
-		return
-	}
-	o.host.After(d, f)
+	o.after(d, f)
 }
 
 // BindBook keeps a test-installed replacement book authoritative after Service assembly.
@@ -237,8 +236,40 @@ func (o *Outbox) bookNow() *todobook.Book {
 	return o.book
 }
 
+func (o *Outbox) publisher() Publisher {
+	if o == nil || o.publisherFn == nil {
+		return nil
+	}
+	return o.publisherFn()
+}
+
 func (o *Outbox) enabled() bool {
-	return o != nil && o.host != nil && o.host.Enabled()
+	return o != nil && o.host != nil && o.publisher() != nil
+}
+
+func (o *Outbox) runCtx() context.Context {
+	if o == nil || o.host == nil {
+		return context.Background()
+	}
+	if ctx := o.host.RunCtx(); ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+func (o *Outbox) publish(event string, params any) error {
+	pub := o.publisher()
+	if pub == nil {
+		return nil
+	}
+	return pub.TodoEvent(event, params)
+}
+
+func (o *Outbox) logf(format string, args ...any) {
+	if o == nil || o.host == nil {
+		return
+	}
+	o.host.Logf(format, args...)
 }
 
 // Drain waits until no event is queued and the worker has finished its synchronous hold/persistence work, or ctx ends.
@@ -276,7 +307,7 @@ func (o *Outbox) MarksBaseline(todos map[string]todobook.TodoMark) {
 		changedSaved bool
 		retryPending bool
 	)
-	if saved := o.loadHeldChanged(o.host.RunContext()); len(saved) > 0 {
+	if saved := o.loadHeldChanged(o.runCtx()); len(saved) > 0 {
 		changedSaved = true
 		for _, h := range saved {
 			if h.ID == "" {
@@ -352,7 +383,7 @@ func (o *Outbox) loadHeldChanged(ctx context.Context) []savedChanged {
 	var saved []savedChanged
 	ok, err := st.Setting(ctx, ChangedHeldKey, &saved)
 	if err != nil {
-		o.host.Logf("todos: load held todo.changed: %v", err)
+		o.logf("todos: load held todo.changed: %v", err)
 		return nil
 	}
 	if !ok || len(saved) == 0 {
@@ -412,10 +443,10 @@ func (o *Outbox) saveHeldChanged(held []savedChanged) {
 	if !needWrite {
 		return
 	}
-	ctx, cancel := context.WithTimeout(o.host.RunContext(), noticeTimeout)
+	ctx, cancel := context.WithTimeout(o.runCtx(), noticeTimeout)
 	defer cancel()
 	if err := st.PutSetting(ctx, ChangedHeldKey, snap); err != nil {
-		o.host.Logf("todos: save held todo.changed: %v", err)
+		o.logf("todos: save held todo.changed: %v", err)
 		return
 	}
 	e.mu.Lock()
@@ -447,10 +478,10 @@ func (o *Outbox) GonePersist(gone *todobook.Todo) {
 	e.heldChanged[gone.ID] = item
 	snap := sortedHeldTodoChangedLocked(e.heldChanged)
 	e.mu.Unlock()
-	ctx, cancel := context.WithTimeout(o.host.RunContext(), noticeTimeout)
+	ctx, cancel := context.WithTimeout(o.runCtx(), noticeTimeout)
 	defer cancel()
 	if err := st.PutSetting(ctx, ChangedHeldKey, snap); err != nil {
-		o.host.Logf("todos: save held todo.changed: %v", err)
+		o.logf("todos: save held todo.changed: %v", err)
 		return
 	}
 	e.mu.Lock()
@@ -502,12 +533,15 @@ func (o *Outbox) ChangedFlush() {
 	e.mu.Lock()
 	e.armed = false // before the todos are read: a change from here on schedules the next flush
 	e.mu.Unlock()
+	if !o.enabled() {
+		return
+	}
 	o.flush()
 }
 
 // flush tells the extensions what differs from what they were told (changedFlush, and retried's retry).
 func (o *Outbox) flush() {
-	if o == nil || o.host == nil {
+	if !o.enabled() {
 		return
 	}
 	e := o
@@ -556,7 +590,7 @@ func (o *Outbox) flush() {
 		o.retried(false)
 		return
 	}
-	ctx, cancel := context.WithTimeout(o.host.RunContext(), noticeTimeout)
+	ctx, cancel := context.WithTimeout(o.runCtx(), noticeTimeout)
 	hidden, untoldVerdicts := o.host.Visibility(ctx, tell, gone)
 	cancel()
 	untold, dropped, shown := 0, 0, []string(nil) // shown: of the deleted
@@ -616,13 +650,13 @@ func (o *Outbox) flush() {
 		}
 	}
 	e.mu.Unlock()
-	ctx, cancel = context.WithTimeout(o.host.RunContext(), noticeTimeout)
+	ctx, cancel = context.WithTimeout(o.runCtx(), noticeTimeout)
 	defer cancel()
-	if err := o.host.TellDeleted(ctx, shown); err != nil {
-		o.host.Logf("todos: what names %d deleted todos stays untold: %v", len(shown), err)
+	if err := book.TellDeleted(ctx, o.host.Store(), shown); err != nil {
+		o.logf("todos: what names %d deleted todos stays untold: %v", len(shown), err)
 	}
 	if dropped > 0 {
-		o.host.Logf("todos: %d todos wait for their verdict: what changed of %d more is dropped", Limit, dropped)
+		o.logf("todos: %d todos wait for their verdict: what changed of %d more is dropped", Limit, dropped)
 	}
 	o.saveHeldChanged(heldChanged)
 	o.retried(untold > 0)
@@ -650,7 +684,7 @@ func (o *Outbox) retried(untold bool) {
 		e.mu.Lock()
 		e.retryArmed = false
 		e.mu.Unlock()
-		if o.host.RunContext().Err() == nil { // a manager that stopped judges nothing again
+		if o.runCtx().Err() == nil { // a manager that stopped judges nothing again
 			o.flush()
 		}
 	})
@@ -684,7 +718,7 @@ func (o *Outbox) Decision(row db.TodoDecisionRow) {
 // is at most one a todo; past Limit the oldest is dropped, and the log says so (once, until the queue is empty
 // again). Like the other extension events these are best effort.
 func (o *Outbox) Queue(event string, params any) {
-	if o == nil || o.host == nil {
+	if !o.enabled() {
 		return
 	}
 	o.queue(notice{event: event, params: params})
@@ -712,7 +746,7 @@ func (o *Outbox) queue(n notice) {
 		e.pending = e.pending[1:]
 		if !e.dropped {
 			e.dropped = true
-			o.host.Logf("todos: the extensions are behind: the oldest of %d waiting todo events is dropped", Limit)
+			o.logf("todos: the extensions are behind: the oldest of %d waiting todo events is dropped", Limit)
 		}
 	}
 	e.pending = append(e.pending, queuedNotice{notice: n})
@@ -756,8 +790,8 @@ func (o *Outbox) sendEvents() {
 			e.qmu.Unlock()
 			n.params = o.host.Redact(n.params)
 		}
-		if o.host.Publish(n.event, n.params) != nil {
-			o.host.Logf("todos: %s could not be told to the extensions", n.event)
+		if o.publish(n.event, n.params) != nil {
+			o.logf("todos: %s could not be told to the extensions", n.event)
 		}
 		if q.held {
 			o.saveHeldNotices()
@@ -769,14 +803,14 @@ func (o *Outbox) sendEvents() {
 // RetryDelay: back at the head of the queue, in the order they were held. Past Limit the oldest held is
 // dropped.
 func (o *Outbox) hold(n notice) {
-	ctx, cancel := context.WithTimeout(o.host.RunContext(), noticeTimeout)
+	ctx, cancel := context.WithTimeout(o.runCtx(), noticeTimeout)
 	o.loadHeldNotices(ctx)
 	cancel()
 	e := o
 	e.qmu.Lock()
 	if len(e.held) >= Limit {
 		e.held = e.held[1:]
-		o.host.Logf("todos: %d todo events wait for their verdict: the oldest is dropped", Limit)
+		o.logf("todos: %d todo events wait for their verdict: the oldest is dropped", Limit)
 	}
 	e.held = append(e.held, n)
 	arm := !e.heldArmed
@@ -794,7 +828,7 @@ func (o *Outbox) releaseHeld() {
 	e := o
 	e.qmu.Lock()
 	e.heldArmed = false
-	if len(e.held) == 0 || o.host.RunContext().Err() != nil {
+	if len(e.held) == 0 || o.runCtx().Err() != nil {
 		e.qmu.Unlock()
 		return
 	}
@@ -867,16 +901,16 @@ func (o *Outbox) saveHeldNotices() {
 	if len(snap) > Limit {
 		snap = snap[len(snap)-Limit:]
 	}
-	ctx, cancel := context.WithTimeout(o.host.RunContext(), noticeTimeout)
+	ctx, cancel := context.WithTimeout(o.runCtx(), noticeTimeout)
 	defer cancel()
 	if err := st.PutSetting(ctx, NoticesHeldKey, snap); err != nil {
-		o.host.Logf("todos: save held todo notices: %v", err)
+		o.logf("todos: save held todo notices: %v", err)
 	}
 }
 
 func (o *Outbox) loadHeldNotices(ctx context.Context) bool {
 	st := o.storeNow()
-	if st == nil || !o.host.Enabled() {
+	if st == nil || !o.enabled() {
 		return false
 	}
 	e := o
@@ -899,7 +933,7 @@ func (o *Outbox) loadHeldNotices(ctx context.Context) bool {
 	var saved []savedNotice
 	ok, err := st.Setting(ctx, NoticesHeldKey, &saved)
 	if err != nil {
-		o.host.Logf("todos: load held todo notices: %v", err)
+		o.logf("todos: load held todo notices: %v", err)
 		return false
 	}
 	var restored []notice
