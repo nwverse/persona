@@ -45,6 +45,8 @@ func TestMultiEnginePipelineInvariantsAcrossSeeds(t *testing.T) {
 		dedupChecks       int
 		toolOverlapHits   int64
 		reasoningActive   int64
+		reasonEstSamples  int64
+		thinkMsSamples    int64
 		estimateSamples   int64
 		multiMachineRows  int
 		distinctTimezones = map[string]bool{}
@@ -260,10 +262,12 @@ func TestMultiEnginePipelineInvariantsAcrossSeeds(t *testing.T) {
 					frag0Time = evTime.Add(time.Duration(rng.IntN(3)) * time.Second)
 				}
 				writeJSONL(&claudeBuf, map[string]any{
-					"type":       "assistant",
-					"sessionId":  sess,
-					"requestRef": reqID,
-					"timestamp":  frag0Time.Format(time.RFC3339Nano),
+					"type":               "assistant",
+					"sessionId":          sess,
+					"requestRef":         reqID,
+					"apiBlockIndex":      0,
+					"thinkingDurationMs": 800 + rng.IntN(2000),
+					"timestamp":          frag0Time.Format(time.RFC3339Nano),
 					"message": map[string]any{
 						"id":    msgID,
 						"model": model,
@@ -470,6 +474,8 @@ func TestMultiEnginePipelineInvariantsAcrossSeeds(t *testing.T) {
 			}
 			toolOverlapHits += r.Overlap
 			reasoningActive += r.Active
+			reasonEstSamples += r.ReasonEstN
+			thinkMsSamples += r.ThinkMsN
 			estimateSamples += r.EstimateN
 		}
 		badLinesObserved += merged.Errors
@@ -486,12 +492,12 @@ func TestMultiEnginePipelineInvariantsAcrossSeeds(t *testing.T) {
 	if codexSteps == 0 || claudeSteps == 0 || agySteps == 0 {
 		t.Fatalf("anti-vacuity: missing runtime coverage codex=%d claude=%d agy=%d", codexSteps, claudeSteps, agySteps)
 	}
-	if badLinesObserved == 0 || dedupChecks != numSeeds || toolOverlapHits == 0 || reasoningActive == 0 || estimateSamples == 0 || multiMachineRows == 0 {
-		t.Fatalf("anti-vacuity: insufficient signal coverage bad=%d dedup=%d overlap=%d reasonActive=%d est=%d mergedRows=%d",
-			badLinesObserved, dedupChecks, toolOverlapHits, reasoningActive, estimateSamples, multiMachineRows)
+	if badLinesObserved == 0 || dedupChecks != numSeeds || toolOverlapHits == 0 || reasoningActive == 0 || reasonEstSamples == 0 || thinkMsSamples == 0 || estimateSamples == 0 || multiMachineRows == 0 {
+		t.Fatalf("anti-vacuity: insufficient signal coverage bad=%d dedup=%d overlap=%d reasonActive=%d reasonEst=%d thinkMs=%d est=%d mergedRows=%d",
+			badLinesObserved, dedupChecks, toolOverlapHits, reasoningActive, reasonEstSamples, thinkMsSamples, estimateSamples, multiMachineRows)
 	}
-	t.Logf("property coverage: seeds=%d zones=%d codexSteps=%d claudeSteps=%d agySteps=%d badLines=%d dedupChecks=%d overlaps=%d reasonActive=%d estSamples=%d mergedRows=%d",
-		seedsRun, len(distinctTimezones), codexSteps, claudeSteps, agySteps, badLinesObserved, dedupChecks, toolOverlapHits, reasoningActive, estimateSamples, multiMachineRows)
+	t.Logf("property coverage: seeds=%d zones=%d codexSteps=%d claudeSteps=%d agySteps=%d badLines=%d dedupChecks=%d overlaps=%d reasonActive=%d reasonEst=%d thinkMs=%d estSamples=%d mergedRows=%d",
+		seedsRun, len(distinctTimezones), codexSteps, claudeSteps, agySteps, badLinesObserved, dedupChecks, toolOverlapHits, reasoningActive, reasonEstSamples, thinkMsSamples, estimateSamples, multiMachineRows)
 }
 
 func writeJSONL(buf *bytes.Buffer, obj map[string]any) {
@@ -530,6 +536,12 @@ func assertSnapshotInvariants(t *testing.T, seed uint64, snap Snapshot) {
 		}
 		if c.VisibleN > c.Steps || c.Visible > c.VisibleN {
 			t.Fatalf("seed %d visible invariant violated: %+v", seed, c)
+		}
+		if c.ReasonEstN > c.Steps || (c.ReasonEstN > 0 && c.ReasonEst <= 0) || (c.ReasonEstN == 0 && c.ReasonEst != 0) {
+			t.Fatalf("seed %d reason_est invariant violated: %+v", seed, c)
+		}
+		if c.ThinkMsN > c.Steps || (c.ThinkMsN > 0 && c.ThinkMs <= 0) || (c.ThinkMsN == 0 && c.ThinkMs != 0) {
+			t.Fatalf("seed %d think_ms invariant violated: %+v", seed, c)
 		}
 		if c.ToolN > c.Steps || c.ToolSteps > c.ToolN || c.Multi > c.ToolSteps || c.TimedMulti > c.Multi || c.Overlap > c.TimedMulti || c.Peak > c.Tools {
 			t.Fatalf("seed %d tool invariant violated: %+v", seed, c)

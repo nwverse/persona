@@ -1380,6 +1380,60 @@ func TestReadGitHubPRStatusReviewerBotCaseDeletedAndOrder(t *testing.T) {
 			t.Fatalf("Review() = %q, want changes_requested", got.Review())
 		}
 	})
+
+	t.Run("submittedReview filters self-COMMENTED and empty-body bot COMMENTED", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			reviews   string
+			wantID    int64
+			wantState string
+		}{
+			{
+				name:    "PR author self-COMMENTED ignored regardless of case or body",
+				reviews: `[{"id":31,"state":"COMMENTED","body":"Addressed feedback","commit_id":"deadbeef","submitted_at":"2026-12-27T10:00:00Z","user":{"login":"author","type":"User"}}]`,
+			},
+			{
+				name:    "bot empty-body COMMENTED ignored (e.g. auto-resolved thread reply)",
+				reviews: `[{"id":32,"state":"COMMENTED","body":"   ","commit_id":"deadbeef","submitted_at":"2026-12-27T10:00:00Z","user":{"login":"personaside-bot[bot]","type":"Bot"}}]`,
+			},
+			{
+				name: "later non-qualifying COMMENTED does not overwrite earlier qualifying review",
+				reviews: `[
+					{"id":33,"state":"APPROVED","body":"","commit_id":"deadbeef","submitted_at":"2026-12-27T10:00:00Z","user":{"login":"alice","type":"User"}},
+					{"id":34,"state":"COMMENTED","body":"","commit_id":"deadbeef","submitted_at":"2026-12-27T10:05:00Z","user":{"login":"personaside-bot[bot]","type":"Bot"}},
+					{"id":35,"state":"COMMENTED","body":"Thanks","commit_id":"deadbeef","submitted_at":"2026-12-27T10:06:00Z","user":{"login":"Author","type":"User"}}
+				]`,
+				wantID:    33,
+				wantState: "APPROVED",
+			},
+			{
+				name:      "bot non-empty COMMENTED still qualifies",
+				reviews:   `[{"id":36,"state":"COMMENTED","body":"MA Review found 1 issue(s) on deadbeef","commit_id":"deadbeef","submitted_at":"2026-12-27T10:00:00Z","user":{"login":"personaside-bot[bot]","type":"Bot"}}]`,
+				wantID:    36,
+				wantState: "COMMENTED",
+			},
+			{
+				name:      "bot CHANGES_REQUESTED with empty body still qualifies",
+				reviews:   `[{"id":37,"state":"CHANGES_REQUESTED","body":"","commit_id":"deadbeef","submitted_at":"2026-12-27T10:00:00Z","user":{"login":"personaside-bot[bot]","type":"Bot"}}]`,
+				wantID:    37,
+				wantState: "CHANGES_REQUESTED",
+			},
+			{
+				name:      "human reviewer empty-body COMMENTED still qualifies for inline findings",
+				reviews:   `[{"id":38,"state":"COMMENTED","body":"","commit_id":"deadbeef","submitted_at":"2026-12-27T10:00:00Z","user":{"login":"alice","type":"User"}}]`,
+				wantID:    38,
+				wantState: "COMMENTED",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := serve(t, tc.reviews)
+				sr := got.SubmittedReview()
+				if sr.ID() != tc.wantID || sr.State() != tc.wantState {
+					t.Fatalf("SubmittedReview() = {id:%d state:%q}, want {id:%d state:%q}", sr.ID(), sr.State(), tc.wantID, tc.wantState)
+				}
+			})
+		}
+	})
 }
 
 func TestReadGitHubChecksWorkflowRunIDFromQueryFragmentAndPathCollisionURLs(t *testing.T) {
@@ -1436,6 +1490,7 @@ func TestRapidReadGitHubPRStatusReviewPermutationInvariance(t *testing.T) {
 	type reviewRow struct {
 		ID          int64  `json:"id"`
 		State       string `json:"state"`
+		Body        string `json:"body"`
 		CommitID    string `json:"commit_id"`
 		SubmittedAt string `json:"submitted_at"`
 		User        struct {
@@ -1450,13 +1505,15 @@ func TestRapidReadGitHubPRStatusReviewPermutationInvariance(t *testing.T) {
 		n := rapid.IntRange(1, 8).Draw(rt, "n")
 		rows := make([]reviewRow, n)
 		for i := range rows {
-			loginBase := rapid.SampledFrom([]string{"alice", "ALICE", "bob", "Bob", "helper[bot]", ""}).Draw(rt, "login")
+			loginBase := rapid.SampledFrom([]string{"alice", "ALICE", "bob", "Bob", "author", "Author", "helper[bot]", ""}).Draw(rt, "login")
 			state := rapid.SampledFrom([]string{"APPROVED", "CHANGES_REQUESTED", "DISMISSED", "COMMENTED"}).Draw(rt, "state")
 			userType := rapid.SampledFrom([]string{"User", "Bot", "bot", ""}).Draw(rt, "type")
-			offsetSec := rapid.IntRange(0, 60).Draw(rt, "offsetSec")
+			body := rapid.SampledFrom([]string{"", "  ", "Looks good", "MA Review found 1 issue(s)"}).Draw(rt, "body")
+			offsetSec := rapid.IntRange(0, 5).Draw(rt, "offsetSec")
 			r := reviewRow{
 				ID:          int64(i + 1),
 				State:       state,
+				Body:        body,
 				CommitID:    head,
 				SubmittedAt: baseTime.Add(time.Duration(offsetSec) * time.Second).Format(time.RFC3339),
 			}
@@ -1501,6 +1558,39 @@ func TestRapidReadGitHubPRStatusReviewPermutationInvariance(t *testing.T) {
 		}
 		if a.ActionableReview() != b.ActionableReview() {
 			rt.Fatalf("ActionableReview() depended on order: forward=%+v reverse=%+v", a.ActionableReview(), b.ActionableReview())
+		}
+		if a.SubmittedReview() != b.SubmittedReview() {
+			rt.Fatalf("SubmittedReview() depended on order: forward=%+v reverse=%+v", a.SubmittedReview(), b.SubmittedReview())
+		}
+
+		var wantID int64
+		var wantState string
+		var wantAt time.Time
+		for _, r := range rows {
+			login := strings.TrimSpace(r.User.Login)
+			if login == "" || (r.State != "APPROVED" && r.State != "CHANGES_REQUESTED" && r.State != "COMMENTED") {
+				continue
+			}
+			if r.State == "COMMENTED" {
+				if strings.EqualFold(login, "author") {
+					continue
+				}
+				if prfacts.BotReviewAuthor(login, r.User.Type) && strings.TrimSpace(r.Body) == "" {
+					continue
+				}
+			}
+			at, err := time.Parse(time.RFC3339, r.SubmittedAt)
+			if err != nil {
+				rt.Fatal(err)
+			}
+			if at.After(wantAt) || (at.Equal(wantAt) && r.ID > wantID) {
+				wantID, wantState, wantAt = r.ID, r.State, at.UTC()
+			}
+		}
+		gotSR := a.SubmittedReview()
+		if gotSR.ID() != wantID || gotSR.State() != wantState || !gotSR.SubmittedAt().Equal(wantAt) {
+			rt.Fatalf("SubmittedReview() = {id:%d state:%q at:%v}, want {id:%d state:%q at:%v}",
+				gotSR.ID(), gotSR.State(), gotSR.SubmittedAt(), wantID, wantState, wantAt)
 		}
 	})
 }

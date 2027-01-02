@@ -7,6 +7,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -14,16 +15,25 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+type roleCheckStore struct {
+	platform.Store
+	switched *db.LogicalConversation
+}
+
+func (s roleCheckStore) LogicalConversation(_ context.Context, machine, sid string) (*db.LogicalConversation, error) {
+	if machine == "owner" && sid == "main" {
+		return s.switched, nil
+	}
+	return nil, nil
+}
+
 type roleCheckHost struct {
 	*serviceHost
 	switched *db.LogicalConversation
 }
 
-func (h *roleCheckHost) LogicalPickConversation(_ context.Context, machine, sid string) (*db.LogicalConversation, error) {
-	if machine == "owner" && sid == "main" {
-		return h.switched, nil
-	}
-	return nil, nil
+func (h *roleCheckHost) Store() platform.Store {
+	return roleCheckStore{Store: h.serviceHost.Store(), switched: h.switched}
 }
 
 func TestOrchestratorRoleCheckBeforeSave(t *testing.T) {

@@ -322,7 +322,7 @@ func (c *Component) RecordQuietRun(run ScheduleRun, call quietRunCall, machine s
 	sc.Mu.Unlock()
 	c.host.Logf("task %s run %s: nothing to report: %s", run.RefID, run.ID, call.Summary)
 	c.BroadcastSchedule()
-	c.host.PublishSessions(machine) // the row reads the mark (applyQuietRunUnread)
+	c.publishSessions(machine) // the row reads the mark (applyQuietRunUnread)
 
 	if !shouldAutoArchiveQuietRun(t, run, sess) {
 		return false, nil
@@ -335,7 +335,7 @@ func (c *Component) RecordQuietRun(run ScheduleRun, call quietRunCall, machine s
 		return false, err
 	}
 	if archived {
-		c.host.PublishSessions(machine)
+		c.publishSessions(machine)
 	}
 	return archived, nil
 }

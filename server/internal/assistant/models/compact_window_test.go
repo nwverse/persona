@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -200,16 +201,25 @@ func TestCompactWindowModelSwitchPreservationAndPutResolution(t *testing.T) {
 	}
 }
 
+type logicalPickTestStore struct {
+	platform.Store
+	conv *db.LogicalConversation
+}
+
+func (s logicalPickTestStore) LogicalConversation(_ context.Context, machine, session string) (*db.LogicalConversation, error) {
+	if s.conv != nil && s.conv.MachineID == machine && s.conv.SessionID == session {
+		return s.conv, nil
+	}
+	return nil, nil
+}
+
 type logicalPickTestHost struct {
 	Host
 	conv *db.LogicalConversation
 }
 
-func (h logicalPickTestHost) LogicalPickConversation(_ context.Context, machine, session string) (*db.LogicalConversation, error) {
-	if h.conv != nil && h.conv.MachineID == machine && h.conv.SessionID == session {
-		return h.conv, nil
-	}
-	return nil, nil
+func (h logicalPickTestHost) Store() platform.Store {
+	return logicalPickTestStore{Store: h.Host.Store(), conv: h.conv}
 }
 
 func TestCompactWindowSegmentSwitchAndHandoffInheritance(t *testing.T) {

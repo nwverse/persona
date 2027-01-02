@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -23,19 +24,22 @@ type multiStageFollowHost struct {
 	resetFlags   []bool
 }
 
+type multiStageFollowStore struct {
+	platform.Store
+	byKey map[[2]string]*db.LogicalConversation
+}
+
+func (s multiStageFollowStore) LogicalConversation(_ context.Context, machine, sid string) (*db.LogicalConversation, error) {
+	return s.byKey[[2]string{machine, sid}], nil
+}
+
+func (h *multiStageFollowHost) Store() platform.Store {
+	return multiStageFollowStore{Store: h.roleLaunchTestHost.Store(), byKey: h.byKey}
+}
 func (h *multiStageFollowHost) FollowAcrossAgents(context.Context) bool { return h.acrossAgents }
 func (h *multiStageFollowHost) StoreInstalled() bool                    { return true }
-func (h *multiStageFollowHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+func (h *multiStageFollowHost) LogicalIndex(bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 	return h.logical, h.byKey, nil
-}
-func (h *multiStageFollowHost) LogicalPickConversation(_ context.Context, machine, sid string) (*db.LogicalConversation, error) {
-	return h.byKey[[2]string{machine, sid}], nil
-}
-func (h *multiStageFollowHost) LogicalExecutionMachine(_ context.Context, machine, sid string) string {
-	if m := h.execMachines[[2]string{machine, sid}]; m != "" {
-		return m
-	}
-	return machine
 }
 func (h *multiStageFollowHost) LogicalUpdatePick(ctx context.Context, sid string, change func(ModelPick, bool) (*ModelPick, bool)) (bool, error) {
 	for i := range h.logical {

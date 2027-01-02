@@ -1,17 +1,41 @@
-package feishubot
+package meetingcore
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/larkmeetingwire"
 )
+
+// CalendarMeeting is one non-cancelled timed occurrence read from the owner's primary Feishu calendar.
+type CalendarMeeting struct {
+	event         string
+	title         string
+	start         time.Time
+	end           time.Time
+	feishuVideo   bool
+	meetingURL    string
+	ownOrganized  bool
+	organizerName string
+	private       bool
+	series        string
+	rsvp          string
+}
+
+func (m CalendarMeeting) Event() string         { return m.event }
+func (m CalendarMeeting) Title() string         { return m.title }
+func (m CalendarMeeting) Start() time.Time      { return m.start }
+func (m CalendarMeeting) End() time.Time        { return m.end }
+func (m CalendarMeeting) FeishuVideo() bool     { return m.feishuVideo }
+func (m CalendarMeeting) MeetingURL() string    { return m.meetingURL }
+func (m CalendarMeeting) OwnOrganized() bool    { return m.ownOrganized }
+func (m CalendarMeeting) OrganizerName() string { return m.organizerName }
+func (m CalendarMeeting) Private() bool         { return m.private }
+func (m CalendarMeeting) Series() string        { return m.series }
+func (m CalendarMeeting) RSVP() string          { return m.rsvp }
 
 // Joining a meeting the owner picks (docs/protocol/protocol.md "Joining a Feishu meeting the owner picks"): the bot
 // joins by the meeting's number without an invite, reads the owner's calendar for the meetings to pick from, and tells
@@ -105,7 +129,7 @@ func (t calendarTime) at() (time.Time, bool) {
 // repeating event expanded into its occurrences (GET /open-apis/calendar/v4/calendars/:calendar_id/events/instance_view,
 // a window under 40 days, fewer than 1000 occurrences, one page), asked with the user's access token. Scope
 // calendar:calendar.event:read or calendar:calendar:readonly. All-day and cancelled occurrences are left out.
-func (c *Client) CalendarMeetingsAsUser(ctx context.Context, userToken, calendarID string, from, to time.Time) ([]larkmeetingwire.CalendarMeeting, error) {
+func (c *Client) CalendarMeetingsAsUser(ctx context.Context, userToken, calendarID string, from, to time.Time) ([]CalendarMeeting, error) {
 	calendarID = strings.TrimSpace(calendarID)
 	if calendarID == "" {
 		return nil, errors.New("feishu calendar view: calendar_id is required")
@@ -135,9 +159,9 @@ const calendarSeriesPage = 50
 // CalendarMeetingsAsUser's. All-day and cancelled occurrences are left out, so a page may hold none while later pages
 // do. A series that was deleted or that the user left answers Feishu's error (193001 event not found, 193002 no
 // permission, 193003 event deleted).
-func (c *Client) CalendarSeriesAsUser(ctx context.Context, userToken, calendarID string, series larkmeetingwire.LarkCalendarSeriesID, from, to time.Time, pageToken string) ([]larkmeetingwire.CalendarMeeting, string, error) {
+func (c *Client) CalendarSeriesAsUser(ctx context.Context, userToken, calendarID, seriesID string, from, to time.Time, pageToken string) ([]CalendarMeeting, string, error) {
 	calendarID = strings.TrimSpace(calendarID)
-	id := strings.TrimSpace(string(series))
+	id := strings.TrimSpace(seriesID)
 	if calendarID == "" || id == "" {
 		return nil, "", errors.New("feishu calendar instances: calendar_id and event_id are required")
 	}
@@ -160,8 +184,8 @@ func (c *Client) CalendarSeriesAsUser(ctx context.Context, userToken, calendarID
 	}
 	meetings := calendarMeetings(out.Items, calendarID)
 	for i := range meetings {
-		if meetings[i].Series == "" {
-			meetings[i].Series = larkmeetingwire.LarkCalendarSeriesID(id) // asked by the series: every one is of it
+		if meetings[i].series == "" {
+			meetings[i].series = id // asked by the series: every one is of it
 		}
 	}
 	next := ""
@@ -175,24 +199,24 @@ func (c *Client) CalendarSeriesAsUser(ctx context.Context, userToken, calendarID
 // calendar) by its id, wherever it is now (GET /open-apis/calendar/v4/calendars/:calendar_id/events/:event_id), asked
 // with the user's access token. false: it was cancelled, or it is not a timed event any more. Feishu's errors for one
 // deleted or no longer the user's are answered as they are (193001, 193002, 193003).
-func (c *Client) CalendarEventAsUser(ctx context.Context, userToken, calendarID, eventID string) (larkmeetingwire.CalendarMeeting, bool, error) {
+func (c *Client) CalendarEventAsUser(ctx context.Context, userToken, calendarID, eventID string) (CalendarMeeting, bool, error) {
 	calendarID, eventID = strings.TrimSpace(calendarID), strings.TrimSpace(eventID)
 	if calendarID == "" || eventID == "" {
-		return larkmeetingwire.CalendarMeeting{}, false, errors.New("feishu calendar event: calendar_id and event_id are required")
+		return CalendarMeeting{}, false, errors.New("feishu calendar event: calendar_id and event_id are required")
 	}
 	path := "/open-apis/calendar/v4/calendars/" + url.PathEscape(calendarID) + "/events/" + url.PathEscape(eventID) + "?user_id_type=open_id"
 	var out struct {
 		Event calendarInstance `json:"event"`
 	}
 	if err := c.callAsUser(ctx, userToken, "calendar event", http.MethodGet, path, nil, &out); err != nil {
-		return larkmeetingwire.CalendarMeeting{}, false, err
+		return CalendarMeeting{}, false, err
 	}
 	if strings.TrimSpace(out.Event.EventID) == "" {
 		out.Event.EventID = eventID
 	}
 	meetings := calendarMeetings([]calendarInstance{out.Event}, calendarID)
 	if len(meetings) == 0 {
-		return larkmeetingwire.CalendarMeeting{}, false, nil
+		return CalendarMeeting{}, false, nil
 	}
 	return meetings[0], true, nil
 }
@@ -218,8 +242,8 @@ type calendarInstance struct {
 }
 
 // calendarMeetings is the timed occurrences of items that are not cancelled, in calendarID (the user's primary).
-func calendarMeetings(items []calendarInstance, calendarID string) []larkmeetingwire.CalendarMeeting {
-	meetings := make([]larkmeetingwire.CalendarMeeting, 0, len(items))
+func calendarMeetings(items []calendarInstance, calendarID string) []CalendarMeeting {
+	meetings := make([]CalendarMeeting, 0, len(items))
 	for _, it := range items {
 		start, okStart := it.StartTime.at()
 		end, okEnd := it.EndTime.at()
@@ -227,18 +251,18 @@ func calendarMeetings(items []calendarInstance, calendarID string) []larkmeeting
 			continue
 		}
 		organizer := strings.TrimSpace(it.OrganizerCalendarID)
-		meetings = append(meetings, larkmeetingwire.CalendarMeeting{
-			Event:         larkmeetingwire.LarkCalendarEventID(strings.TrimSpace(it.EventID)),
-			Title:         strings.TrimSpace(it.Summary),
-			Start:         start,
-			End:           end,
-			FeishuVideo:   strings.EqualFold(strings.TrimSpace(it.Vchat.VCType), "vc"),
-			MeetingURL:    strings.TrimSpace(it.Vchat.MeetingURL),
-			OwnOrganized:  organizer != "" && organizer == calendarID,
-			OrganizerName: strings.TrimSpace(it.EventOrganizer.DisplayName),
-			Private:       strings.EqualFold(strings.TrimSpace(it.Visibility), "private"),
-			Series:        seriesOf(it.EventID, it.RecurringEventID),
-			RSVP:          it.SelfRSVPStatus,
+		meetings = append(meetings, CalendarMeeting{
+			event:         strings.TrimSpace(it.EventID),
+			title:         strings.TrimSpace(it.Summary),
+			start:         start,
+			end:           end,
+			feishuVideo:   strings.EqualFold(strings.TrimSpace(it.Vchat.VCType), "vc"),
+			meetingURL:    strings.TrimSpace(it.Vchat.MeetingURL),
+			ownOrganized:  organizer != "" && organizer == calendarID,
+			organizerName: strings.TrimSpace(it.EventOrganizer.DisplayName),
+			private:       strings.EqualFold(strings.TrimSpace(it.Visibility), "private"),
+			series:        SeriesOf(it.EventID, it.RecurringEventID),
+			rsvp:          it.SelfRSVPStatus,
 		})
 	}
 	return meetings
@@ -247,15 +271,14 @@ func calendarMeetings(items []calendarInstance, calendarID string) []larkmeeting
 // minOccurrenceSuffix is the fewest digits an occurrence's original start (Unix seconds) has.
 const minOccurrenceSuffix = 9
 
-// seriesOf is the repeating event an occurrence is of, "" for one that does not repeat: an exception's
+// SeriesOf is the repeating event an occurrence is of, "" for one that does not repeat: an exception's
 // recurring_event_id, else the series an occurrence id names. Feishu names an occurrence of a repeating event by the
 // event's id with the occurrence's original start as its suffix ("<uid>_1713168000", the instances and
 // instance_start_time_admin documentation; the suffix stays when the occurrence is moved) and the event itself, as one
-// that does not repeat, with the suffix 0 ("<uid>_0"). That the calendar view always names occurrences this way is not
-// verified against a live calendar yet.
-func seriesOf(eventID, recurringEventID string) larkmeetingwire.LarkCalendarSeriesID {
+// that does not repeat, with the suffix 0 ("<uid>_0").
+func SeriesOf(eventID, recurringEventID string) string {
 	if id := strings.TrimSpace(recurringEventID); id != "" {
-		return larkmeetingwire.LarkCalendarSeriesID(id)
+		return id
 	}
 	id := strings.TrimSpace(eventID)
 	i := strings.LastIndexByte(id, '_')
@@ -271,22 +294,5 @@ func seriesOf(eventID, recurringEventID string) larkmeetingwire.LarkCalendarSeri
 	if strings.TrimLeft(suffix, "0") == "" || len(suffix) < minOccurrenceSuffix {
 		return "" // "<uid>_0": an event that does not repeat (or the repeating event itself); no start that short
 	}
-	return larkmeetingwire.LarkCalendarSeriesID(id[:i] + "_0")
-}
-
-// callAsUser is call with a user's access token handed in as it is (never refreshed here: the caller asks its grant for
-// a fresh one when Feishu refuses it). Neither the token nor a URL that carries one is ever in an error.
-func (c *Client) callAsUser(ctx context.Context, userToken, op, method, path string, in, out any) error {
-	userToken = strings.TrimSpace(userToken)
-	if userToken == "" {
-		return errors.New("feishu " + op + ": a user token is required")
-	}
-	var payload []byte
-	if in != nil {
-		payload, _ = json.Marshal(in)
-	} else if method == http.MethodPost {
-		payload = []byte("{}")
-	}
-	return c.callBodyAs(ctx, func(context.Context, bool) (string, error) { return userToken, nil }, false, op, method, path,
-		payload, "application/json; charset=utf-8", out, method != http.MethodPost)
+	return id[:i] + "_0"
 }

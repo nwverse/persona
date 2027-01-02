@@ -7,10 +7,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::projection_input::{Record, finite_number, nullable, record, replay_request, word};
+use crate::projection_input::{Record, encode_sized, finite_number, nullable, record, replay_request, word};
 use crate::reply_language::script::han;
 use timeline::{
-    Cluster, Interval, Member, Pairing, Roster, StableId, Timed, duration, index, overlap, pair, trim, union,
+    Cluster, Interval, Member, Pairing, Roster, StableId, Timed, duration, index, overlap_line, pair, trim, union,
 };
 
 const INVALID: &str = "speakers_align: invalid timeline or request";
@@ -32,9 +32,9 @@ enum Operation {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FirstTimeline {
-    #[serde(default, deserialize_with = "nullable")]
-    raw_turns: Vec<Timed<Cluster>>,
+struct FirstTimeline<'a> {
+    #[serde(default, borrow, deserialize_with = "nullable")]
+    raw_turns: Vec<Timed<Cluster<'a>>>,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
@@ -97,7 +97,7 @@ impl Line {
                     .iter()
                     .any(|s| self.start + EPS >= s.0 && self.start <= s.1 + EPS)
             } else {
-                overlap(&[Interval(self.start, self.end)], coverage) + EPS < (self.end - self.start) * 0.5
+                overlap_line(Interval(self.start, self.end), coverage) + EPS < (self.end - self.start) * 0.5
             };
         hole.then_some(Skip::Hole)
     }
@@ -138,9 +138,22 @@ type Shares = BTreeMap<StableId, f64>;
 
 #[derive(Serialize)]
 struct Attribution {
+    // The old JSON object sorted string keys (s10 before s2), unlike the numeric
+    // order required for choosing a winner. Retain that wire order for mixed tracks.
+    #[serde(serialize_with = "serialize_shares")]
     over: Shares,
     #[serde(flatten)]
     label: Label,
+}
+
+fn serialize_shares<S: serde::Serializer>(over: &Shares, serializer: S) -> Result<S::Ok, S::Error> {
+    // Equal-width positive IDs already compare lexically in numeric order.
+    if over.len() <= 1 || over.keys().next().map(|id| id.digits()) == over.keys().next_back().map(|id| id.digits()) {
+        return over.serialize(serializer);
+    }
+    serde_json::to_value(over)
+        .map_err(serde::ser::Error::custom)?
+        .serialize(serializer)
 }
 
 #[derive(Serialize)]
@@ -152,10 +165,8 @@ enum Label {
 
 // Both layers visit IDs in numeric order. Within epsilon the earlier ID stays
 // ahead; unlike pairing, this is a single scan and not a sort predicate.
-fn winner(over: &Shares) -> Option<(StableId, f64)> {
-    over.iter()
-        .map(|(&k, &v)| (k, v))
-        .reduce(|a, b| if b.1 > a.1 + EPS { b } else { a })
+fn prefer(a: (StableId, f64), b: (StableId, f64)) -> (StableId, f64) {
+    if b.1 > a.1 + EPS { b } else { a }
 }
 
 fn label(over: &Shares, roster: &Roster, quality: &Confidence) -> Option<Label> {
@@ -168,7 +179,7 @@ fn label(over: &Shares, roster: &Roster, quality: &Confidence) -> Option<Label> 
     if !total.is_finite() {
         return None;
     }
-    let (speaker, best) = winner(&merged)?;
+    let (speaker, best) = merged.into_iter().reduce(prefer)?;
     let sure = *quality == Confidence::Ok && best > total * 0.70 + EPS && best + EPS >= 1.0 && !roster.minor(speaker);
     Some(Label::Assigned {
         speaker,
@@ -199,7 +210,7 @@ fn verdict(
         Some(LowReason::TooManyAttendees)
     } else if total + EPS < 60.0 {
         Some(LowReason::TooLittleSpeech)
-    } else if overlap(&[Interval(0.0, duration)], coverage) + EPS < duration * 0.5 {
+    } else if overlap_line(Interval(0.0, duration), coverage) + EPS < duration * 0.5 {
         Some(LowReason::LowCoverage)
     } else if missing * 5 > eligible {
         Some(LowReason::TooManyUnlabelled)
@@ -232,28 +243,37 @@ fn analyze(operation: Operation, input: Timeline) -> Option<String> {
         original.insert(id, (duration(spans), 0));
     }
     let (mut eligible, mut missing, mut cells) = (0, 0, 0);
-    let mut results = Vec::new();
+    let mut results = if input.quality.is_some() {
+        Vec::with_capacity(input.segments.len())
+    } else {
+        Vec::new()
+    };
     for line in &input.segments {
         if line.start < 0.0 || line.end < line.start {
             return None;
         }
         let mut skip = line.skip(input.timing, &covered);
         let mut over = Shares::new();
+        let mut best = None;
         if skip.is_none() {
             for (&&id, spans) in &tracks {
-                let seconds = overlap(&[Interval(line.start, line.end)], spans);
+                let seconds = overlap_line(Interval(line.start, line.end), spans);
                 if seconds > 0.0 {
-                    over.insert(id, seconds);
+                    if input.quality.is_some() {
+                        over.insert(id, seconds);
+                    }
+                    let candidate = (id, seconds);
+                    best = Some(best.map_or(candidate, |previous| prefer(previous, candidate)));
                 }
             }
-            if let Some((id, _)) = winner(&over) {
+            if let Some((id, _)) = best {
                 original.get_mut(&id)?.1 += 1;
             } else {
                 skip = Some(Skip::NoOverlap);
             }
             if line.substantive() {
                 eligible += 1;
-                missing += usize::from(over.is_empty());
+                missing += usize::from(best.is_none());
             }
         }
         if let Some(quality) = &input.quality {
@@ -269,7 +289,12 @@ fn analyze(operation: Operation, input: Timeline) -> Option<String> {
         }
     }
     if input.quality.is_some() {
-        return encode(serde_json::json!({"results":results}));
+        #[derive(Serialize)]
+        struct Aligned {
+            results: Vec<Attribution>,
+        }
+        let capacity = 16 + results.len() * 72;
+        return encode_sized(&Aligned { results }, capacity);
     }
     let mut merged = Totals::new();
     for (&id, &(seconds, lines)) in &original {
@@ -307,11 +332,17 @@ pub fn project_json(json: &str) -> Result<String, &'static str> {
                 next: 1,
                 people: vec![],
             })
-            .and_then(encode)
         }
-        Operation::Pair => pair(record(raw).ok_or(INVALID)?).and_then(encode),
+        Operation::Pair => pair(record(raw).ok_or(INVALID)?),
         Operation::Trim => {
-            trim(record(raw).ok_or(INVALID)?).and_then(|turns| encode(serde_json::json!({"turns":turns})))
+            #[derive(Serialize)]
+            struct Trimmed {
+                turns: Vec<Timed<StableId>>,
+            }
+            trim(record(raw).ok_or(INVALID)?).and_then(|turns| {
+                let capacity = 12 + turns.len() * 24;
+                encode_sized(&Trimmed { turns }, capacity)
+            })
         }
         _ => analyze(op, record(raw).ok_or(INVALID)?),
     }

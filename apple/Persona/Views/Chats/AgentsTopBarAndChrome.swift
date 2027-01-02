@@ -471,7 +471,51 @@ struct AgentsTopBar: View, Equatable {
 
     /// The bar holds the list's options menu: built again with the page (a new `newSession` each time), an open menu
     /// went back to its top (see `ShellSwitch`).
-    nonisolated static func == (a: Self, b: Self) -> Bool { a.shell === b.shell && a.menuActions === b.menuActions }
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.shell === b.shell && a.menuActions === b.menuActions
+    }
+
+    var usesPhoneChatBar: Bool {
+        #if os(iOS)
+        Self.usesPhoneChatBar(railEdge: railEdge, tabBar: shell.tabBar, phoneChats: shell.phoneChats)
+        #else
+        false
+        #endif
+    }
+
+    nonisolated static func usesPhoneChatBar(
+        railEdge: HorizontalEdge?,
+        tabBar: Bool,
+        phoneChats: Bool
+    ) -> Bool {
+        #if os(iOS)
+        railEdge == nil && tabBar && phoneChats
+        #else
+        _ = (railEdge, tabBar, phoneChats)
+        return false
+        #endif
+    }
+
+    /// Keep the capture mark hidden whenever the Agents list is not at rest (`AgentsTopBarFade` during search
+    /// rise/cancel, a pager slide, or a pushed chat route); fading a capture host does not composite its secure cover
+    /// as a group (`docs/lessons/ios.md` "What a screenshot leaves out").
+    nonisolated static func showsPhoneStatusBarMark(
+        atRoot: Bool = true,
+        tabIsActive: Bool,
+        searching: Bool,
+        headerFloating: Bool = false,
+        headerUp: Bool = false,
+        moreShown: Bool,
+        pinShown: Bool,
+        drawerIsOut: Bool,
+        pagerMoving: Bool = false,
+        pagerLingering: Bool = false,
+        standIn: Bool = false,
+        onAgentsSlot: Bool = true
+    ) -> Bool {
+        atRoot && tabIsActive && !searching && !headerFloating && !headerUp && !moreShown && !pinShown && !drawerIsOut
+            && !pagerMoving && !pagerLingering && !standIn && onAgentsSlot
+    }
 
     var body: some View {
         #if DEBUG || PERF_SIGNPOST
@@ -491,28 +535,44 @@ struct AgentsTopBar: View, Equatable {
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("agents-top-bar")
             .modifier(ShellBarAtRest(page: 1)) // ShellMovingBar stands in while the strip slides
+        } else if usesPhoneChatBar {
+            // Conversation-first iPhone layout (`phoneChats`): match AssistantTopBar.phoneChatRow and PhoneMorePage
+            // button sizing (`Theme.PhoneChats.doneHeight` + `Theme.Size.icon` / roomy `HistoryMark`) without
+            // shell top-bar scaling enlargement.
+            tabBarButtons(phoneChats: true)
+                .padding(.horizontal, Theme.Space.l)
+                .frame(maxWidth: .infinity, minHeight: AssistantTopBar.height, alignment: .top)
+                .dynamicTypeSize(...Theme.Shell.topBarLargestTypeSize)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("agents-top-bar")
+                .modifier(ShellBarAtRest(page: 1))
         } else if shell.tabBar {
             // The Tab Bar layout (#24480): no switch, the places are along the foot. ⋯ and New Session stay.
-            HStack(alignment: .top, spacing: Theme.Space.s) {
-                topBarDrawerTrigger
-                Spacer(minLength: 0)
-                Menu { AgentsListMenu(actions: menuActions, inline: true) } label: {
-                    ShellCircleLabel(symbol: Theme.Icon.more)
-                }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .accessibilityLabel(String(localized: "agents.options", defaultValue: "Display", comment: "The Agents list's options on the tab bar layout: grouping, what it shows, the computers"))
-                .accessibilityIdentifier("agents-options")
-                topBarNewTrigger
-            }
-            .padding(.horizontal, Theme.Space.l)
-            .padding(.top, Theme.Space.xxs)
-            .shellTopBarScaled()
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("agents-top-bar")
-            .modifier(ShellBarAtRest(page: 1))
+            tabBarButtons(phoneChats: false)
+                .padding(.horizontal, Theme.Space.l)
+                .padding(.top, Theme.Space.xxs)
+                .shellTopBarScaled()
+                .frame(maxWidth: .infinity, alignment: .top)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("agents-top-bar")
+                .modifier(ShellBarAtRest(page: 1))
         } else {
             row($model.selectedTab)
+        }
+    }
+
+    private func tabBarButtons(phoneChats: Bool) -> some View {
+        HStack(alignment: .top, spacing: Theme.Space.s) {
+            topBarDrawerTrigger
+            Spacer(minLength: 0)
+            Menu { AgentsListMenu(actions: menuActions, inline: true) } label: {
+                ShellCircleLabel(symbol: Theme.Icon.more, phoneChats: phoneChats)
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .accessibilityLabel(String(localized: "agents.options", defaultValue: "Display", comment: "The Agents list's options on the tab bar layout: grouping, what it shows, the computers"))
+            .accessibilityIdentifier("agents-options")
+            topBarNewTrigger
         }
     }
 
@@ -530,9 +590,64 @@ struct AgentsTopBar: View, Equatable {
         .padding(.horizontal, Theme.Space.l)
         .padding(.top, Theme.Space.xxs)
         .shellTopBarScaled()
+        .frame(maxWidth: .infinity, alignment: .top)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("agents-top-bar") // ShellSearchTests: nothing of it over the search field
         .modifier(ShellBarAtRest(page: 1)) // ShellMovingBar stands in while the strip slides
+    }
+}
+
+/// Dedicated non-fading status-bar screenshot mark host for the Agents page (`ChatsView`):
+/// - Mounted outside `AgentsTopBar`'s `.transition(.opacity)`, `AgentsTopBarFade`, and `ShellBarAtRest` opacity
+///   modifiers so the capture host's secure cover is never faded (`docs/lessons/ios.md` "What a screenshot leaves out");
+/// - Isolates `ShellPager` / `AgentsHeader` / `ScreenshotBannerPrefs` observation from `AgentsTopBar` (`docs/apple/performance.md` P5)
+///   and short-circuits before reading `pager.page` (`position`) while moving or when the screenshot banner is disabled.
+struct AgentsStatusBarScreenshotMark: View {
+    @Environment(\.shellRailEdge) private var railEdge
+    @Environment(\.tabIsActive) private var tabIsActive
+    @StoredValue(ScreenshotBannerPrefs.enabledKey) private var bannerEnabled = ScreenshotBannerPrefs.enabledByDefault
+    let shell: ShellState
+    var header: AgentsHeader? = nil
+    var atRoot: Bool
+    var searching: Bool
+
+    private var visible: Bool {
+        guard railEdge == nil, atRoot, tabIsActive, !searching,
+              header?.floating != true, header?.up != true,
+              !shell.moreShown, shell.pinShown == nil, !shell.drawer.isOut
+        else { return false }
+        let pager = shell.pager
+        let standIn = !shell.tabBar && pager.standsIn(rail: false)
+        guard !pager.moving, !pager.lingering, !standIn else { return false }
+        return AgentsTopBar.showsPhoneStatusBarMark(
+            atRoot: atRoot,
+            tabIsActive: tabIsActive,
+            searching: searching,
+            headerFloating: false,
+            headerUp: false,
+            moreShown: false,
+            pinShown: false,
+            drawerIsOut: false,
+            pagerMoving: false,
+            pagerLingering: false,
+            standIn: false,
+            onAgentsSlot: shell.page == 1 && pager.page == shell.slot(for: 1)
+        )
+    }
+
+    var body: some View {
+        #if os(iOS)
+        if ScreenshotBanner.wrapsPhoneStatusBar(bannerEnabled), railEdge == nil {
+            Color.clear
+                .frame(maxWidth: .infinity, height: Theme.Size.line)
+                .phoneScreenshotStatusBarMark(visible: visible) {
+                    Theme.groupedPage
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .transaction { $0.animation = nil }
+        }
+        #endif
     }
 }
 
