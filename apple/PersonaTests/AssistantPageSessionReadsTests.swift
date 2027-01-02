@@ -262,6 +262,35 @@ struct AssistantPageSessionReadsTests {
         #expect(list.rows.map(\.sessionID) == ["s0", "s1", "s2", "s3", "s5", "new"] && list.total == 6)
     }
 
+    /// The hub's own list, wired as the app wires it, over its HTTP answers: one row's step on "mac" changes that row, and
+    /// "nas" keeps what the app holds for it until a delta touches it.
+    @Test func theHubsCompleteListLandsOneComputersDelta() async throws {
+        let hub = FakeHub()
+        let model = await app()
+        let link = HubLink(group: "", config: hub.client.config, pins: PinsStore(deps: .init(api: { nil }, report: { _ in }, suffix: "")))
+        link.transportForTests = hub.client.transport
+        link.received(HubHello(features: ["sessions_list"]))
+        func row(_ id: String, _ machine: String, _ text: String) -> String {
+            #"{"machine_id":"\#(machine)","session_id":"\#(id)","title":"\#(id)","status":"working","state":"working","last_text":"\#(text)"}"#
+        }
+        hub.on("GET", "/api/v1/sessions") { request in
+            let rows = request.query["since"] == nil ? [row("a0", "mac", "old"), row("a1", "mac", "old"), row("b0", "nas", "old")]
+                : [row("a1", "mac", "new")]
+            let revision = request.query["since"] == nil ? "r0" : "r1"
+            return Data(#"{"sessions":[\#(rows.joined(separator: ","))],"remove":[],"has_more":false,"revision":"\#(revision)","total":3}"#.utf8)
+        }
+        let list = model.sessionLists.list(link, model: model)
+        defer { list.cancel() }
+        await list.select(SessionListQuery(legacy: true))
+        #expect(list.complete && model.sessionsByMachine[mac]?.count == 2 && model.sessionsByMachine[nas]?.count == 1)
+        model.patchSession(SessionKey(group: "", machineID: "nas", sessionID: "b0")) { $0.lastText = "mine" }
+
+        await list.synchronize()
+        #expect(list.revision == "r1" && hub.sent("GET", "/api/v1/sessions").count == 2)
+        #expect(model.sessionsByMachine[mac]?.map(\.lastText) == ["old", "new"])
+        #expect(model.sessionsByMachine[nas]?.map(\.lastText) == ["mine"], "no row of it was looked at")
+    }
+
     /// Landing the computers a delta touched ends where landing the whole collection does, and leaves the others alone.
     @Test func landingTheTouchedComputersEndsWhereLandingEveryOneWould() async throws {
         let macs = (0..<8).map { Self.session("a\($0)") } + [Self.session("chat", extra: #","assistant":true"#)]
