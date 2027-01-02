@@ -34,39 +34,20 @@ type Host interface {
 	platform.Base
 	platform.Routes
 
-	// CachedFeed is the conversation's feed cards with these ids, copied out of the feed the assistant keeps without a
-	// database, in its order.
-	CachedFeed(conversation string, ids []proto.FeedID) []assistantwire.FeedItem
 	// ConversationAvailable refuses a conversation that is deleted or protected.
 	ConversationAvailable(ctx context.Context, machine string, id string) error
-	// HiddenFromExtension says whether conversation id is hidden from an extension's requests (its space or its
-	// directory is one extensions may not see).
-	HiddenFromExtension(ctx context.Context, id string) bool
 	// HistoryAnswer is durable history's answer to a read of machine's conversation; false when it does not answer it.
 	HistoryAnswer(ctx context.Context, machine string, method string, raw json.RawMessage) (json.RawMessage, bool, error)
-	// IsMain says whether machine's session sid is the main conversation (machine "": on any machine).
-	IsMain(ctx context.Context, machine string, sid string) bool
 	// ListedSession is machine's session sid as it lists it, marked an assistant's by its machine; false when the
 	// machine lists none.
 	ListedSession(ctx context.Context, machine string, sid string) (proto.Session, bool)
 	// LogicalRewind hands a rewind to the logical conversation the call names, through its own transport; false when
 	// the call is not a logical conversation's.
 	LogicalRewind(ctx context.Context, machine string, call devicewire.NodeCall) (json.RawMessage, bool, error)
-	// PresentFeed makes a branch's feed cards what the feed shows, in place: each presented (a task's notice read),
-	// then settled and filed.
-	PresentFeed(ctx context.Context, items []assistantwire.FeedItem)
-	// RawFeed is a conversation's feed cards since a time, as stored, with nothing worked out on reading.
-	RawFeed(ctx context.Context, conversation string, since time.Time) ([]assistantwire.FeedItem, error)
 	// ReadPhysical reads one physical source of a logical conversation on machine, without writing to it.
 	ReadPhysical(ctx context.Context, machine string, method string, params any) (json.RawMessage, error)
 	// Refusal is a logical conversation's refusal with its code, in the request's language.
 	Refusal(ctx context.Context, code string) error
-	// SupersedeQuotes marks the cached quotes of a conversation's items a rewind or an edit truncated as superseded,
-	// so later relays cannot pass the replaced text on.
-	SupersedeQuotes(ctx context.Context, conversation string, truncatedIDs []string)
-	// Supervises says whether conversation id hands out tasks rather than being a worker: the main conversation or a
-	// leader.
-	Supervises(ctx context.Context, id string) bool
 }
 
 // PendingInteractionsFunc enumerates the live fleet interactions for one session. The root supplies it from its
@@ -152,30 +133,76 @@ func WithCollaborators(durableHistory func() *durablehistory.Component, hub func
 	}
 }
 
+// WithBranchFeed wires branch feed collaborators onto Component without routing them through Host:
+// cached copies feed cards from the in-memory feed without a database, raw reads a conversation's stored feed cards
+// since a time, and present transforms a branch's feed cards in place before returning them. Nil callbacks are no-ops.
+func WithBranchFeed(
+	cached func(conversation string, ids []proto.FeedID) []assistantwire.FeedItem,
+	raw func(ctx context.Context, conversation string, since time.Time) ([]assistantwire.FeedItem, error),
+	present func(ctx context.Context, items []assistantwire.FeedItem),
+) Option {
+	return func(c *Component) {
+		c.cachedFeedFn = cached
+		c.rawFeedFn = raw
+		c.presentFeedFn = present
+	}
+}
+
+// WithSupersedeQuotes wires quote invalidation for items truncated by a rewind or in-place edit.
+// A nil callback is a no-op.
+func WithSupersedeQuotes(f func(ctx context.Context, conversation string, truncatedIDs []string)) Option {
+	return func(c *Component) { c.supersedeQuotesFn = f }
+}
+
+// WithHiddenFromExtension wires extension-visibility gating for branch reads.
+// When unset or nil, extension requests fail closed (treated as hidden) so privacy boundaries never weaken.
+func WithHiddenFromExtension(f func(ctx context.Context, id string) bool) Option {
+	return func(c *Component) { c.hiddenFromExtensionFn = f }
+}
+
+// WithConversationRoles wires main-conversation and supervisor-role predicates onto Component.
+// Nil predicates fail closed (returning false).
+func WithConversationRoles(
+	isMain func(ctx context.Context, machine, sid string) bool,
+	supervises func(ctx context.Context, id string) bool,
+) Option {
+	return func(c *Component) {
+		c.isMainFn = isMain
+		c.supervisesFn = supervises
+	}
+}
+
 // Component is logical history and the logical write core, with the branches' book: the edit groups a send names for a
 // while, the branches kept in memory when the assistant runs without a database, and the logical device state (the
 // cached index, running switches, watches and follow handoffs) this component alone writes.
 type Component struct {
-	host                Host
-	devices             DeviceServices
-	delivery            DeliveryServices
-	historyFeed         HistoryFeedServices
-	models              ModelServices
-	supervision         SupervisionServices
-	spaces              SpaceDirectionServices
-	schedule            ScheduleServices
-	platform            SwitchPlatformServices
-	durableHistory      func() *durablehistory.Component
-	hubOf               func() ports.Hub
-	branches            branchBook
-	rewound             rewoundMessages
-	logical             LogicalDeviceState
-	pendingInteractions PendingInteractionsFunc
-	openPlanIDs         OpenPlanIDsFunc
-	replyMarksOn        OwnerSettingFunc
-	replyMarks          replyMarkBook
-	contexts            contextbudget.Book // each conversation's last assistant.context answer
-	events              eventQueue
+	host                  Host
+	devices               DeviceServices
+	delivery              DeliveryServices
+	historyFeed           HistoryFeedServices
+	models                ModelServices
+	supervision           SupervisionServices
+	spaces                SpaceDirectionServices
+	schedule              ScheduleServices
+	platform              SwitchPlatformServices
+	durableHistory        func() *durablehistory.Component
+	hubOf                 func() ports.Hub
+	cachedFeedFn          func(conversation string, ids []proto.FeedID) []assistantwire.FeedItem
+	rawFeedFn             func(ctx context.Context, conversation string, since time.Time) ([]assistantwire.FeedItem, error)
+	presentFeedFn         func(ctx context.Context, items []assistantwire.FeedItem)
+	supersedeQuotesFn     func(ctx context.Context, conversation string, truncatedIDs []string)
+	hiddenFromExtensionFn func(ctx context.Context, id string) bool
+	isMainFn              func(ctx context.Context, machine, sid string) bool
+	supervisesFn          func(ctx context.Context, id string) bool
+	branches              branchBook
+	rewound               rewoundMessages
+	logical               LogicalDeviceState
+	pendingInteractions   PendingInteractionsFunc
+	openPlanIDs           OpenPlanIDsFunc
+	replyMarksOn          OwnerSettingFunc
+	replyMarks            replyMarkBook
+	contexts              contextbudget.Book // each conversation's last assistant.context answer
+	events                eventQueue
 }
 
 // New is logical history on h with empty books; write/switch ports are injected per domain via With*Services options.
@@ -226,7 +253,59 @@ func (c *Component) hub() ports.Hub {
 	return c.hubOf()
 }
 
+func (c *Component) cachedFeed(conversation string, ids []proto.FeedID) []assistantwire.FeedItem {
+	if c == nil || c.cachedFeedFn == nil {
+		return nil
+	}
+	return c.cachedFeedFn(conversation, ids)
+}
+
+func (c *Component) rawFeed(ctx context.Context, conversation string, since time.Time) ([]assistantwire.FeedItem, error) {
+	if c == nil || c.rawFeedFn == nil {
+		return nil, nil
+	}
+	return c.rawFeedFn(ctx, conversation, since)
+}
+
+func (c *Component) presentFeed(ctx context.Context, items []assistantwire.FeedItem) {
+	if c == nil || c.presentFeedFn == nil {
+		return
+	}
+	c.presentFeedFn(ctx, items)
+}
+
+func (c *Component) supersedeQuotes(ctx context.Context, conversation string, truncatedIDs []string) {
+	if c == nil || c.supersedeQuotesFn == nil {
+		return
+	}
+	c.supersedeQuotesFn(ctx, conversation, truncatedIDs)
+}
+
+func (c *Component) hiddenFromExtension(ctx context.Context, id string) bool {
+	if c == nil || c.hiddenFromExtensionFn == nil {
+		return true
+	}
+	return c.hiddenFromExtensionFn(ctx, id)
+}
+
+func (c *Component) isMain(ctx context.Context, machine, sid string) bool {
+	if c == nil || c.isMainFn == nil {
+		return false
+	}
+	return c.isMainFn(ctx, machine, sid)
+}
+
+func (c *Component) supervises(ctx context.Context, id string) bool {
+	if c == nil || c.supervisesFn == nil {
+		return false
+	}
+	return c.supervisesFn(ctx, id)
+}
+
 func (sw *Component) switchStore() LogicalSwitchStore {
+	if sw == nil || sw.host == nil {
+		return nil
+	}
 	st, _ := sw.host.Store().(LogicalSwitchStore)
 	return st
 }

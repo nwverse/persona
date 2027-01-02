@@ -76,13 +76,15 @@ func newSettling(t *testing.T) *settling {
 
 // manager is one that starts now: it knows the store alone.
 func (s *settling) manager(host rewindHost) *logicalhistory.Component {
-	return logicalhistory.New(host, logicalhistory.WithDeviceServices(host), logicalhistory.WithRewound(&sync.Mutex{}, func(_ context.Context, to string, signal json.RawMessage, told time.Time) bool {
+	opts := append([]logicalhistory.Option{logicalhistory.WithDeviceServices(host)}, s.host.branchOptions()...)
+	opts = append(opts, logicalhistory.WithRewound(&sync.Mutex{}, func(_ context.Context, to string, signal json.RawMessage, told time.Time) bool {
 		s.did = append(s.did, fmt.Sprintf("raise %s of %s", signal, to))
 		return s.keep && !told.IsZero()
 	}, func(_ context.Context, sender, to, id string, sent time.Time) bool {
 		s.did = append(s.did, fmt.Sprintf("tell %s of %s in %s", sender, id, to))
 		return s.keep && !sent.IsZero()
 	}))
+	return logicalhistory.New(host, opts...)
 }
 
 func (s *settling) rewind(devices ports.Devices, target string) error {
