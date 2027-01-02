@@ -20,9 +20,11 @@ import (
 // each. callStall counts those calls: stallMissLimit written read calls in a row that ran out of time with nothing
 // at all received on the connection meanwhile open the stall, and read calls on that connection then fail at once
 // as offline (not sent) until stallBackoff has passed. Then one read goes out as a trial while the others keep
-// failing fast; its answer, any answer on the connection (a ping's pong included: the ping loop keeps probing on its
-// own, outside this gate), or a new connection that answers ends the stall. A trial that runs out of time opens it
-// again for twice as long, up to stallBackoffMax. Calls that change something are never refused here: they keep
+// failing fast. Any reply the connection receives after the stall opened ends it at the next read: the trial's
+// answer, a send's or start's answer (callStalled also ends it directly), a late answer, a ping's pong (the ping loop
+// keeps probing outside this gate, and a probe goes out when a stall opens). A new connection starts without one. A
+// trial that runs out of time opens it again for twice as long, up to stallBackoffMax; reads that were already out
+// when it opened and time out later change nothing. Calls that change something are never refused here: they keep
 // their own timeouts, so a send is never turned away by a guess about the link.
 var (
 	stallMissLimit  = 2
@@ -34,81 +36,97 @@ var (
 // limits it as offline (one line a minute, calllog.go) and the hub serves its cached tail as it does offline.
 var errStalled = fmt.Errorf("no answer on the connection (a half-open link?): %w", errOffline)
 
-// callStall is a machine's stall state; its zero value is a connection with no stall.
+// callStall is a machine's stall state; its zero value is a connection with no stall. Its methods take the
+// connection's last reply time (rpc.Peer.PingActivity) and the clock as arguments, so the state machine depends on
+// nothing else (stall_rapid_test.go checks it against a model).
 type callStall struct {
-	mu      sync.Mutex
-	peer    *rpc.Peer     // the connection the misses and the stall belong to
-	misses  int           // read calls in a row on peer that ran out of time with nothing received meanwhile
-	until   time.Time     // the stall holds reads until then; zero while there is none
-	backoff time.Duration // the next stall's length; kept across connections until a call is answered
-	trial   bool          // a trial read is out
+	mu       sync.Mutex
+	peer     *rpc.Peer     // the connection the misses and the stall belong to
+	misses   int           // read calls in a row on peer that ran out of time with nothing received meanwhile
+	until    time.Time     // the stall holds reads until then; zero while there is none
+	openedAt time.Time     // when the stall last opened: a reply after it ends the stall
+	backoff  time.Duration // the next stall's length; kept across connections until a call is answered
+	trial    uint64        // the outstanding trial read's number; zero while none is out
+	trials   uint64        // trial numbers handed out so far
 }
 
-// admit says whether a read on peer may go out now. trial: it is the one read let through after a stall ran out,
-// whose outcome note must report.
-func (s *callStall) admit(peer *rpc.Peer, now time.Time) (ok, trial bool) {
+// admit says whether a read on peer may go out now, given when peer last received a reply. trial is nonzero for the
+// one read let through after a stall ran out; its outcome must be passed back to note. A reply received since the
+// stall opened (a non-read call's answer, a late answer, a pong) ends the stall before anything is refused.
+func (s *callStall) admit(peer *rpc.Peer, activity, now time.Time) (ok bool, trial uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.peer != peer || s.until.IsZero() {
-		return true, false
+		return true, 0
 	}
-	if now.Before(s.until) || s.trial {
-		return false, false
+	if activity.After(s.openedAt) {
+		s.clearLocked()
+		return true, 0
 	}
-	s.trial = true
-	return true, true
+	if now.Before(s.until) || s.trial != 0 {
+		return false, 0
+	}
+	s.trials++
+	s.trial = s.trials
+	return true, s.trial
 }
 
-// note records a read's outcome on peer, begun at start. A miss is a call that was written and ran out of time with
-// nothing received on peer since it began. Anything the node answered, an error included, ends the misses and a
-// stall; a call that never went out, a canceled one, or one whose connection closed counts neither way.
-func (s *callStall) note(peer *rpc.Peer, start time.Time, trial bool, err error, now time.Time) (opened bool, backoff time.Duration) {
+// note records a read's outcome on peer, begun at start, with activity the connection's last reply time afterwards.
+// A miss is a call that was written and ran out of time with nothing received on peer since it began. Anything the
+// node answered, an error included, ends the misses and a stall; a call that never went out, a canceled one, or one
+// whose connection closed counts neither way. Only two misses change the stall: the one that opens it from none,
+// and the outstanding trial's, which opens it again for twice as long. A read that was already out when the stall
+// opened and runs out of time afterwards is ignored, so a batch of them neither stretches the stall nor sends probes.
+// opened reports a stall (re)opened by this call, for backoff.
+func (s *callStall) note(peer *rpc.Peer, start time.Time, trial uint64, err error, activity, now time.Time) (opened bool, backoff time.Duration) {
 	if peer == nil {
 		return false, 0
 	}
-	missed := errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, rpc.ErrNotSent) && !errors.Is(err, rpc.ErrNotWritten)
-	if missed {
-		if at := peer.PingActivity(); !at.IsZero() && !at.Before(start) {
-			missed = false // a reply arrived meanwhile: the node is alive, this method is just slow
-		}
-	}
+	missed := errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, rpc.ErrNotSent) && !errors.Is(err, rpc.ErrNotWritten) &&
+		(activity.IsZero() || activity.Before(start)) // a reply arrived meanwhile: the node is alive, this method is just slow
 	answered := err == nil || isNodeAnswer(err)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.peer != peer {
-		s.peer, s.misses, s.until, s.trial = peer, 0, time.Time{}, false
+		s.peer, s.misses, s.until, s.openedAt, s.trial = peer, 0, time.Time{}, time.Time{}, 0
 	}
-	if trial {
-		s.trial = false
+	isTrial := trial != 0 && trial == s.trial
+	if isTrial {
+		s.trial = 0
 	}
 	switch {
 	case answered:
-		s.misses, s.until, s.backoff = 0, time.Time{}, 0
+		s.clearLocked()
 		return false, 0
 	case !missed:
 		return false, 0
+	case !s.until.IsZero() && !isTrial:
+		return false, 0 // out before the stall opened, or a stale trial: the stall already accounts for it
 	}
 	s.misses++
-	if s.misses < stallMissLimit && !trial {
+	if s.misses < stallMissLimit && !isTrial {
 		return false, 0
 	}
 	if s.backoff <= 0 {
 		s.backoff = stallBackoff
 	}
 	d := s.backoff
-	s.until = now.Add(d)
+	s.until, s.openedAt = now.Add(d), now
 	s.backoff = min(2*s.backoff, max(stallBackoffMax, stallBackoff))
 	return true, d
 }
 
-// answered ends the misses and any stall on peer: something came back on it (a ping's pong).
+// answered ends the misses and any stall on peer: something came back on it (a pong, a non-read call's answer).
 func (s *callStall) answered(peer *rpc.Peer) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.peer == peer {
-		s.misses, s.until, s.trial = 0, time.Time{}, false
+		s.clearLocked()
 	}
-	s.backoff = 0
+}
+
+func (s *callStall) clearLocked() {
+	s.misses, s.until, s.openedAt, s.trial, s.backoff = 0, time.Time{}, time.Time{}, 0, 0
 }
 
 // stalled says whether reads on peer are being refused now.
@@ -129,19 +147,23 @@ func stallGated(method string) bool {
 	return method != "ping" && isReadOnlyDeviceMethod(method)
 }
 
-// callStalled is the stall gate around one read on p: it refuses the read at once while p is stalled, and otherwise
-// runs call and notes how it went.
+// callStalled is the stall gate around one call on p. A read is refused at once while p is stalled; otherwise it
+// runs and its outcome is noted. Any other call runs ungated, and its answer ends a stall on p: the link works.
 func (m *Machine) callStalled(p *rpc.Peer, method string, call func() error) error {
 	if !stallGated(method) {
-		return call()
+		err := call()
+		if err == nil || isNodeAnswer(err) {
+			m.stall.answered(p)
+		}
+		return err
 	}
-	ok, trial := m.stall.admit(p, time.Now())
+	ok, trial := m.stall.admit(p, p.PingActivity(), time.Now())
 	if !ok {
 		return rpc.NotSent(fmt.Errorf("%s: %w", m.name(), errStalled))
 	}
 	start := time.Now()
 	err := call()
-	if opened, d := m.stall.note(p, start, trial, err, time.Now()); opened {
+	if opened, d := m.stall.note(p, start, trial, err, p.PingActivity(), time.Now()); opened {
 		m.d.logf("[%s] %s ran out of time with nothing received over %s: refusing reads on this connection for %s", m.cfg.ID, method, m.transportNow(), d)
 		go m.probeStall(p, pingWait)
 	}

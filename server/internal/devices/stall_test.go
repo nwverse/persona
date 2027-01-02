@@ -119,25 +119,28 @@ func TestStallLetsOneTrialThroughAndBacksOff(t *testing.T) {
 	old, oldMax := stallBackoff, stallBackoffMax
 	stallBackoff, stallBackoffMax = time.Second, 4*time.Second
 	t.Cleanup(func() { stallBackoff, stallBackoffMax = old, oldMax })
+	var quiet time.Time // nothing ever received on the connection
 	now := time.Unix(1000, 0)
 	for i := 0; i < stallMissLimit; i++ {
-		s.note(peer, now, false, context.DeadlineExceeded, now)
+		s.note(peer, now, 0, context.DeadlineExceeded, quiet, now)
 	}
 	if !s.stalled(peer, now) {
 		t.Fatal("not stalled")
 	}
-	if ok, _ := s.admit(peer, now.Add(500*time.Millisecond)); ok {
+	if ok, _ := s.admit(peer, quiet, now.Add(500*time.Millisecond)); ok {
 		t.Fatal("admitted during the stall")
 	}
 	after := now.Add(1100 * time.Millisecond)
 	var admitted, trials atomic.Int32
+	var trial atomic.Uint64
 	var wg sync.WaitGroup
 	for range 32 {
 		wg.Go(func() {
-			if ok, trial := s.admit(peer, after); ok {
+			if ok, n := s.admit(peer, quiet, after); ok {
 				admitted.Add(1)
-				if trial {
+				if n != 0 {
 					trials.Add(1)
+					trial.Store(n)
 				}
 			}
 		})
@@ -146,30 +149,93 @@ func TestStallLetsOneTrialThroughAndBacksOff(t *testing.T) {
 	if admitted.Load() != 1 || trials.Load() != 1 {
 		t.Fatalf("admitted %d reads (%d trials) after the stall, want exactly one trial", admitted.Load(), trials.Load())
 	}
-	opened, d := s.note(peer, after, true, context.DeadlineExceeded, after)
+	opened, d := s.note(peer, after, trial.Load(), context.DeadlineExceeded, quiet, after)
 	if !opened || d != 2*time.Second {
 		t.Fatalf("failed trial reopened=%v for %s, want 2s", opened, d)
 	}
 	// The next trial is answered: the stall and its backoff end.
 	next := after.Add(2100 * time.Millisecond)
-	ok, trial := s.admit(peer, next)
-	if !ok || !trial {
+	ok, n := s.admit(peer, quiet, next)
+	if !ok || n == 0 {
 		t.Fatal("no trial after the longer stall")
 	}
-	s.note(peer, next, true, nil, next)
+	s.note(peer, next, n, nil, quiet, next)
 	if s.stalled(peer, next) || s.backoff != 0 {
 		t.Fatalf("answered trial left stall=%v backoff=%s", s.stalled(peer, next), s.backoff)
 	}
 	// A coded refusal is an answer too; a canceled or never-sent call counts neither way.
-	s.note(peer, next, false, context.DeadlineExceeded, next)
-	s.note(peer, next, false, rpc.NotSent(errOffline), next)
-	s.note(peer, next, false, context.Canceled, next)
+	s.note(peer, next, 0, context.DeadlineExceeded, quiet, next)
+	s.note(peer, next, 0, rpc.NotSent(errOffline), quiet, next)
+	s.note(peer, next, 0, context.Canceled, quiet, next)
 	if s.misses != 1 {
 		t.Fatalf("misses = %d, want 1", s.misses)
 	}
-	s.note(peer, next, false, &rpc.Error{Code: "not_found"}, next)
+	s.note(peer, next, 0, &rpc.Error{Code: "not_found"}, quiet, next)
 	if s.misses != 0 {
 		t.Fatalf("coded refusal left misses = %d", s.misses)
+	}
+}
+
+// Review on #53332: reads already out when a stall opens and timing out afterwards must not re-arm it. Before the
+// fix each of them stretched the stall, doubled its backoff up to the cap and sent another probe.
+func TestStallIgnoresLateTimeoutsOfReadsOutBeforeItOpened(t *testing.T) {
+	var s callStall
+	peer := rpc.New("h", io.Discard)
+	old, oldMax := stallBackoff, stallBackoffMax
+	stallBackoff, stallBackoffMax = 5*time.Second, time.Minute
+	t.Cleanup(func() { stallBackoff, stallBackoffMax = old, oldMax })
+	var quiet time.Time
+	start := time.Unix(1000, 0)
+	opens := 0
+	for i := range 20 { // a batch of reads all sent at start, timing out one after another
+		if opened, _ := s.note(peer, start, 0, context.DeadlineExceeded, quiet, start.Add(time.Duration(i)*time.Millisecond)); opened {
+			opens++
+		}
+	}
+	if opens != 1 {
+		t.Fatalf("a batch of late timeouts opened the stall %d times, want once", opens)
+	}
+	if got := s.until.Sub(start); got > 5*time.Second+20*time.Millisecond {
+		t.Fatalf("stall runs %s, want its first 5s", got)
+	}
+	if s.backoff != 10*time.Second {
+		t.Fatalf("next backoff %s, want 10s", s.backoff)
+	}
+	// A stale trial number (from a stall that was cleared since) is a straggler too.
+	if opened, _ := s.note(peer, start, 99, context.DeadlineExceeded, quiet, start.Add(time.Second)); opened {
+		t.Fatal("a stale trial re-armed the stall")
+	}
+}
+
+// Review on #53332: an answered non-read call (a send, a start) shows the link works and must end a stall; so does
+// any reply the connection received after the stall opened.
+func TestStallEndsWhenAnotherCallIsAnswered(t *testing.T) {
+	shortStall(t, time.Hour)
+	peer := rpc.New("h", io.Discard)
+	_, m := pingMachine(t, peer)
+	for i := 0; i < stallMissLimit; i++ {
+		_, _ = readOnce(m, 20*time.Millisecond)
+	}
+	if !m.stall.stalled(peer, time.Now()) {
+		t.Fatal("not stalled")
+	}
+	if err := m.callStalled(peer, "session.send", func() error { return &rpc.Error{Code: "busy"} }); err == nil {
+		t.Fatal("the fake send did not return its refusal")
+	}
+	if m.stall.stalled(peer, time.Now()) {
+		t.Fatal("a coded answer to a send left the stall open")
+	}
+	// Reopen it; then a reply recorded on the connection after it opened ends it at the next admission.
+	for i := 0; i < stallMissLimit; i++ {
+		_, _ = readOnce(m, 20*time.Millisecond)
+	}
+	var s callStall
+	now := time.Unix(1000, 0)
+	for i := 0; i < stallMissLimit; i++ {
+		s.note(peer, now, 0, context.DeadlineExceeded, time.Time{}, now)
+	}
+	if ok, _ := s.admit(peer, now.Add(time.Millisecond), now.Add(2*time.Millisecond)); !ok || s.stalled(peer, now) {
+		t.Fatal("a reply after the stall opened did not end it")
 	}
 }
 
