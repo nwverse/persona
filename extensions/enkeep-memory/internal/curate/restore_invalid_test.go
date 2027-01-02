@@ -38,7 +38,7 @@ func TestRestoreClearsVtTAndSurvivesAnotherSettlement(t *testing.T) {
 	c.St.Unlock()
 	e = c.St.S.Entries[e.ID]
 	if status != settleClosureApplied || e.Vt == nil || e.Vt.T != "2026-12-05" {
-		t.Fatalf("closure setup status=%s entry=%+v", status, e)
+		t.Fatalf("closure setup status=%v entry=%+v", status, e)
 	}
 
 	c.Now = func() time.Time { return time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC) }
