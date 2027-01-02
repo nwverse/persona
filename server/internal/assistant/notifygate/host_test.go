@@ -98,7 +98,7 @@ type fakeOriginsHost struct {
 func (h fakeOriginsHost) OriginStore() origins.Store {
 	return fakeOriginsStore{unread: h.unread, entries: h.entries}
 }
-func (fakeOriginsHost) Logf(string, ...any)         {}
+func (fakeOriginsHost) Logf(string, ...any)          {}
 func (fakeOriginsHost) SameMachine(a, b string) bool { return a == b }
 
 type fakeOriginsStore struct {
