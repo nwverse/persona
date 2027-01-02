@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
@@ -826,10 +827,11 @@ func (s *Service) tryWorkTurn1Failover(ctx context.Context, machine string, c pr
 				return s.launchWorkTurn1PlanReplacement(ctx, linkCtx, todo, plan, idx, *pt, effectivePreset, upstreamClass, machine, targetMachine, failedL, failedM, toL, toM, toEff)
 			}
 			backupWire.Todo, backupWire.Workdir = todo.ID, cwd
-			if custodyWire.DelegatedReadScopes != nil {
-				backupWire.DelegatedReadScopes = custodyWire.DelegatedReadScopes
-			}
+			backupWire.DelegatedReadScopes = cmp.Or(custodyWire.DelegatedReadScopes, backupWire.DelegatedReadScopes)
 			params := agentdelivery.BuildWorkTurn1AgentStartParams(todo.ID, todo.Title, cwd, prompt, readonly, custodyWire, c, backupWire, s.models().StartAgentForResolved(linkCtx, backupWire))
+			if err := s.holdToPlan(rolepipeline.WithStart(linkCtx), todo, nil, backupWire, s.models().StartAgentForResolved(linkCtx, backupWire), params); err != nil {
+				return "", "", "", "", err
+			}
 			sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), agentStartTimeout)
 			newSess, err := s.startResolved(sctx, backupWire, params, launchCustodyMeta{ParentKind: db.CustodyParentConversation, ParentSession: cmp.Or(todobook.SupervisorOf(todo), todo.Origin), Origin: "assistant_start", TodoID: todo.ID})
 			scancel()

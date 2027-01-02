@@ -509,6 +509,21 @@ var movedClusters = []struct {
 		"CreateArtifactOwnerClaim", "ClaimArtifactOwnerSession", "LookupArtifactOwnerSession",
 		"RevokeArtifactOwnerSession", "RevokeAllArtifactOwnerSessions",
 	}},
+	// Prepared approval lifecycle persistence (#34788, #53109): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d) and db.FencedWriteTx.
+	{"db", "assistant/approvaldurable/approvalstore", []string{"prepared_approvals.go"}, []string{
+		"PreparedApprovalComposing", "PreparedApprovalPending", "PreparedApprovalExecuting",
+		"PreparedApprovalCompleted", "PreparedApprovalDenied", "PreparedApprovalCancelled",
+		"PreparedApprovalWithdrawn", "PreparedApprovalExpired", "PreparedApprovalFailed",
+		"PreparedApprovalUncertain", "PreparedApprovalLifecycle",
+		"SavePreparedApproval", "SavePreparedApprovalTracked",
+		"ReservePreparedApprovalComposing", "CancelComposingPreparedApproval",
+		"ReservePreparedApprovalComposingChecked", "PromotePreparedApprovalFromComposing",
+		"WithdrawPreparedApproval", "GetPreparedApprovalLifecycle",
+		"FindActiveMessageSendByOrigin", "ListActiveMessageSendApprovalsForOrigin",
+		"UpdatePreparedApprovalExpiry", "GetPreparedApproval",
+		"ClaimPreparedApprovalExecution", "FinishPreparedApproval", "ScanPreparedApprovalsByState",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::fmt::Write;
 
 use crate::ids_wire::ClientMsgID;
-use crate::projection_input::{Record, web_whitespace, word};
+use crate::projection_input::{Record, Text, web_whitespace, word};
 use crate::{compat::CONTEXT_TAGS, forward, state::utc_timestamp, turns};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -22,9 +22,9 @@ pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
-    #[serde(deserialize_with = "retained")]
-    items: Vec<Record<Message>>,
+struct Input<'a> {
+    #[serde(borrow, deserialize_with = "retained")]
+    items: Vec<Record<Message<'a>>>,
     meta: Record<Meta>,
     words: Record<Words>,
     work: bool,
@@ -114,14 +114,16 @@ enum Kind {
 struct ItemId(String);
 
 #[derive(Deserialize)]
-struct Message {
+struct Message<'a> {
     id: ItemId,
     #[serde(deserialize_with = "word")]
     role: Role,
     #[serde(deserialize_with = "word")]
     kind: Kind,
-    text: Option<String>,
-    ts: Option<String>,
+    #[serde(borrow)]
+    text: Option<Text<'a>>,
+    #[serde(borrow)]
+    ts: Option<Text<'a>>,
     from: Option<String>,
     client_msg_id: Option<ClientMsgID>,
     injected: Option<Record<Injection>>,
@@ -129,7 +131,8 @@ struct Message {
     full_size: Option<u64>,
     tool_use_id: Option<CallId>,
     tool_name: Option<String>,
-    tool_input: Option<Box<RawValue>>,
+    #[serde(borrow)]
+    tool_input: Option<&'a RawValue>,
     #[serde(default)]
     is_error: bool,
     #[serde(default)]
@@ -138,7 +141,7 @@ struct Message {
 
 // Filter once, before partial-history timestamps, duplicate-ID checks and tool
 // indices. A withdrawn draft is not a sent message or part of a retained result.
-fn retained<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Record<Message>>, D::Error> {
+fn retained<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Record<Message<'de>>>, D::Error> {
     let mut items = Vec::<Record<Message>>::deserialize(d)?;
     items.retain(|m| !m.withdrawn);
     Ok(items)
@@ -160,11 +163,19 @@ fn trim(text: &str) -> &str {
     text.trim_matches(web_whitespace)
 }
 
-fn one_line(text: &str) -> String {
-    text.split(web_whitespace)
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+fn one_line(text: &str) -> Cow<'_, str> {
+    let text = trim(text);
+    if !text.contains("  ") && !text.contains(|c| c != ' ' && web_whitespace(c)) {
+        return Cow::Borrowed(text);
+    }
+    let mut line = String::with_capacity(text.len());
+    for word in text.split(web_whitespace).filter(|s| !s.is_empty()) {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    Cow::Owned(line)
 }
 
 // Preserve the original wire text of quotes, including quotes with a checkpoint.
@@ -244,7 +255,7 @@ fn without_recovery(text: &str) -> Cow<'_, str> {
     Cow::Owned(result)
 }
 
-impl Message {
+impl Message<'_> {
     fn server_cut(&self) -> bool {
         self.full_size.unwrap_or_default() > 0
     }
@@ -253,13 +264,26 @@ impl Message {
         self.tool_use_id.as_ref().filter(|id| !id.0.is_empty())
     }
 
-    fn prose(&self, words: &Words) -> String {
-        let raw = self.text.as_deref().unwrap_or_default();
+    fn text(&self) -> &str {
+        self.text.as_ref().map_or("", |s| &s.0)
+    }
+
+    fn timestamp(&self) -> Option<&str> {
+        self.ts.as_ref().map(|s| s.0.as_ref())
+    }
+
+    fn prose(&self, words: &Words) -> Cow<'_, str> {
+        let raw = self.text();
         let body = if self.role == Role::User && self.kind == Kind::Text {
             without_recovery(raw)
         } else {
             Cow::Borrowed(raw)
         };
+        if let Cow::Borrowed(text) = body
+            && !self.server_cut()
+        {
+            return Cow::Borrowed(trim(text));
+        }
         let mut body = trim(&body).to_owned();
         if self.server_cut() {
             if !body.is_empty() {
@@ -267,21 +291,24 @@ impl Message {
             }
             write!(body, "_{}_", words.cut_unknown).unwrap();
         }
-        body
+        Cow::Owned(body)
     }
 
-    fn user_body(&self, words: &Words) -> String {
+    fn user_body(&self, words: &Words) -> Cow<'_, str> {
         if self.kind == Kind::Image {
-            return format!("_[{}]_", words.image);
+            return Cow::Owned(format!("_[{}]_", words.image));
         }
         if let Some(injected) = &self.injected {
-            return [injected.line.as_deref(), injected.detail.as_deref()]
+            let mut parts = [injected.line.as_deref(), injected.detail.as_deref()]
                 .into_iter()
                 .flatten()
                 .map(trim)
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n\n");
+                .filter(|s| !s.is_empty());
+            let first = parts.next().unwrap_or_default();
+            return match parts.next() {
+                Some(last) => Cow::Owned(format!("{first}\n\n{last}")),
+                None => Cow::Borrowed(first),
+            };
         }
         self.prose(words)
     }
@@ -309,7 +336,7 @@ enum Speaker<'a> {
     User { label: Cow<'a, str>, message: &'a str },
 }
 
-impl Input {
+impl Input<'_> {
     fn header(&self) -> Result<String, &'static str> {
         let (m, w) = (&self.meta, &self.words);
         let mut out = format!("# {}\n\n", one_line(&m.title));
@@ -326,7 +353,7 @@ impl Input {
         out.push('\n');
         if self.partial {
             // Use the first usable instant in retained order, even on omitted work.
-            let first = self.items.iter().find_map(|m| self.time.display(m.ts.as_deref()));
+            let first = self.items.iter().find_map(|m| self.time.display(m.timestamp()));
             let warning = match first {
                 Some(at) => w.partial.replacen("{from}", &at, 1),
                 None => w.partial_unknown.clone().ok_or(INVALID)?,
@@ -340,6 +367,7 @@ impl Input {
         let w = &self.words;
         let mut out = self.header()?;
         let mut tools = Tools::new(&self.items, self.work)?;
+        let mut block = String::new();
         let mut previous = None;
         for item in &self.items {
             if out.len() > MAX_BYTES {
@@ -368,7 +396,7 @@ impl Input {
                     .map_or(item.id.0.as_str(), ClientMsgID::as_str);
                 (Speaker::User { label, message }, body)
             } else if item.kind == Kind::Notice || item.role == Role::System {
-                let line = trim(item.text.as_deref().unwrap_or_default());
+                let line = trim(item.text());
                 if !line.is_empty() {
                     previous = None;
                     writeln!(out, "_{}_\n", pattern!(r"\n+").replace_all(line, " ")).unwrap();
@@ -377,9 +405,12 @@ impl Input {
             } else {
                 let body = match item.kind {
                     Kind::Text => item.prose(w),
-                    Kind::Image if item.call().is_none() => format!("_[{}]_", w.image),
-                    Kind::Visualization => item.visualization(w),
-                    _ if self.work => tools.block(item, w)?,
+                    Kind::Image if item.call().is_none() => Cow::Owned(format!("_[{}]_", w.image)),
+                    Kind::Visualization => Cow::Owned(item.visualization(w)),
+                    _ if self.work => {
+                        tools.block(item, w, &mut block)?;
+                        Cow::Borrowed(block.as_str())
+                    }
                     _ => continue,
                 };
                 (Speaker::Agent, body)
@@ -393,7 +424,7 @@ impl Input {
                     Speaker::Agent => &self.meta.agent,
                 };
                 write!(out, "## {label}").unwrap();
-                if let Some(at) = self.time.display(item.ts.as_deref()) {
+                if let Some(at) = self.time.display(item.timestamp()) {
                     write!(out, " · {at}").unwrap();
                 }
                 out.push_str("\n\n");
