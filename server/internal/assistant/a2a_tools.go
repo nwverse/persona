@@ -154,7 +154,7 @@ func (s *Service) a2aToolCall(ctx context.Context, st a2ahop.Store, cfg assistan
 				// Let admission validate target, recognize retries, and verify launch policy before
 				// resolving the launch plan, granting read scopes, and asking for confirmation.
 				opts.PrepareLaunch = func(dev Device, launch *a2ahop.Launch) error {
-					if err := s.resolveA2ALaunch(ctx, c.Ref, dev, launch); err != nil {
+					if err := s.resolveA2ALaunch(ctx, c.Ref, dev, launch, args); err != nil {
 						return err
 					}
 					var grantErr error
@@ -408,14 +408,20 @@ func (s *Service) a2aDiscover(ctx context.Context, cfg assistantwire.A2AConfig, 
 	return out
 }
 
-func (s *Service) resolveA2ALaunch(ctx context.Context, caller a2ahop.Ref, dev Device, launch *a2ahop.Launch) error {
+func (s *Service) resolveA2ALaunch(ctx context.Context, caller a2ahop.Ref, dev Device, launch *a2ahop.Launch, args json.RawMessage) error {
 	callerSpace := ""
 	if row, ok := s.a2aHop.A2ASessionRow(ctx, caller); ok {
 		callerSpace = runSpace(row)
 	}
+	draft := assistantwire.LaunchDraftInput{Machine: dev.ID, Workdir: launch.CWD, Branch: launch.Branch, Preset: launch.Tier, Runtime: launch.Runtime, Channel: launch.Channel, Launcher: launch.Launcher, Model: launch.Model, Effort: launch.Effort, Speed: launch.Speed, Capability: launch.Capability, LegacyPermissionMode: launch.PermissionMode}
+	limits, bc, err := s.deriveLaunch(ctx, caller.Machine, caller.Session, "a2a_send", args, &draft)
+	if err != nil {
+		return fmt.Errorf("%w: %v; nothing was started", a2ahop.ErrA2AInvalid, err)
+	}
+	launch.CallerCeiling, launch.CallerCeilingSource = limits.Ceiling, limits.CeilingSource
 	resolved, _, err := s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
-		Draft:   assistantwire.LaunchDraftInput{Machine: dev.ID, Workdir: launch.CWD, Branch: launch.Branch, Preset: launch.Tier, Runtime: launch.Runtime, Channel: launch.Channel, Launcher: launch.Launcher, Model: launch.Model, Effort: launch.Effort, Speed: launch.Speed, Capability: launch.Capability, LegacyPermissionMode: launch.PermissionMode},
-		DraftFn: launchadapt.DraftFromA2ASend, EntryPoint: "a2a_send", Space: callerSpace, Target: &dev, IgnorePresetPermission: true, AllowUnlistedExplicitLauncher: true, AllowManagedAgyReadonly: true, FailClosedReadonly: true, Caller: assistantwire.LaunchCallerInput{Ceiling: launch.CallerCeiling, CeilingSource: launch.CallerCeilingSource, ParentMachine: caller.Machine, ParentSession: caller.Session, Outbound: "allowed"},
+		Draft:   draft,
+		DraftFn: launchadapt.DraftFromA2ASend, EntryPoint: "a2a_send", Space: callerSpace, Target: &dev, IgnorePresetPermission: true, AllowUnlistedExplicitLauncher: true, AllowManagedAgyReadonly: true, FailClosedReadonly: true, Caller: limits,
 	})
 	if err != nil {
 		var re *rpc.Error
@@ -424,6 +430,7 @@ func (s *Service) resolveA2ALaunch(ctx context.Context, caller a2ahop.Ref, dev D
 		}
 		return fmt.Errorf("%w; nothing was started", err)
 	}
+	resolved.BoundaryConstraints, resolved.PlanThen, resolved.ReadonlyMode = bc, draft.PlanThen, ""
 	launch.Resolved = &resolved
 	return nil
 }

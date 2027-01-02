@@ -31,7 +31,7 @@ func askRyokanDecision(t *testing.T, s *Service, f *fakeHub, id string) {
 	waitsForReview(t, s, f, id, "Three ryokan fit the dates.")
 	reviewTask(t, s, id, ryokanDecision())
 }
-func recordedDecisionFixture(t *testing.T) (*Service, *fakeHub, Todo, *db.DB, acceptance.Ask) {
+func recordedDecisionFixture(t *testing.T) (*Service, *fakeHub, todobook.Todo, *db.DB, acceptance.Ask) {
 	t.Helper()
 	database := todoTestDB(t)
 	s, f, todo := newDecisionAnswerServiceOn(t, database)
@@ -270,15 +270,11 @@ func TestRecordedDecisionConfirmedWriteNeverRedelivers(t *testing.T) {
 // stored link stays in t.Agents (a released link is kept, the task's history).
 func releaseTodoAgent(t *testing.T, s *Service, id string) {
 	t.Helper()
-	s.todos.mu.Lock()
-	defer s.todos.mu.Unlock()
-	cur, ok := s.todos.todos[id]
+	cur, ok := s.book().Resident(id)
 	if !ok || len(cur.Agents) != 1 {
 		t.Fatalf("task %s's links: %+v", id, cur)
 	}
-	released := time.Now()
-	cur.Agents[0].ReleasedAt = &released
-	delete(s.todos.activeBySession, [2]string{cur.Agents[0].MachineID, cur.Agents[0].SessionID})
+	_, _ = s.book().UnlinkAgent(context.Background(), id, cur.Agents[0].MachineID, cur.Agents[0].SessionID)
 }
 
 // A receipt may have reached the Agent and needs reconciling before another send. Its task's only agent was released
@@ -386,14 +382,14 @@ func TestRecordedDecisionAGYIdentityAcrossRestart(t *testing.T) {
 		s, f := newQuietServiceTimed(t, overrideDB(database, store), superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour})
 		s.stopSuperviseTimers()
 		todo := onBoxTask(t, s, pane, "conv1", false, "The change is reviewed")
-		_, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true })
+		_, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewPending; return true })
 		mustDo(t, err)
 		reviewTask(t, s, todo.ID, ryokanDecision())
 		setLink := func(t *testing.T, id, session string, add bool) {
 			if add {
 				mustDo(t, s.linkTodoAgent(t.Context(), id, "box", session, todo.Title, "/code/example", "agy"))
 			} else if a, ok := ownerAnswerLink(todoNow(s, id), proto.Session{MachineID: "box", SessionID: session}); ok {
-				mustDo(t, s.releaseStoppedAgents(t.Context(), id, []TodoAgent{a}))
+				mustDo(t, s.releaseStoppedAgents(t.Context(), id, []todobook.TodoAgent{a}))
 			} else {
 				t.Fatalf("no link to release for %s", session)
 			}
@@ -434,9 +430,7 @@ func TestRecordedDecisionAGYIdentityAcrossRestart(t *testing.T) {
 			OtherTask:    func(t *testing.T) string { return mustCreateTodo(t, t.Context(), s, "Other task", "").ID },
 			SetTaskLink:  setLink,
 			ClaimTaskLink: func(t *testing.T, id, sid string) {
-				s.todos.writing.Lock()
 				err := s.writeTodoAgentMembership(t.Context(), id, "box", sid, todo.Title, "/code/example", "agy", "", "manual", "", todoAgentLinkMode{})
-				s.todos.writing.Unlock()
 				mustDo(t, err)
 			},
 			StaleRelinkAttempt: func(t *testing.T, _ string, stopped proto.Session, mutate func()) error {
@@ -466,7 +460,7 @@ func TestRecordedDecisionAGYResumableOfflinePreparedEntersResume(t *testing.T) {
 	s, f := newQuietServiceTimed(t, nil, superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour})
 	s.stopSuperviseTimers()
 	todo := onBoxTask(t, s, entity, "conv1", false, "The change is reviewed")
-	_, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true })
+	_, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewPending; return true })
 	mustDo(t, err)
 	reviewTask(t, s, todo.ID, ryokanDecision())
 	a := askOf(s, todo.ID)

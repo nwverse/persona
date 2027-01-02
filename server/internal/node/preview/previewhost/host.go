@@ -12,11 +12,12 @@ import (
 )
 
 type nodeScreenHost struct {
-	logf    func(string, ...any)
-	streams func() screenport.StreamHost
-	awake   func() func()
-	session func(string) screenport.Session
-	bridge  screenport.PreviewInputBridge
+	logf        func(string, ...any)
+	streams     func() screenport.StreamHost
+	awake       func() func()
+	session     func(string) screenport.Session
+	bridge      screenport.PreviewInputBridge
+	videoBridge screenport.PreviewVideoFrameBridge
 }
 
 // New builds the screen-share module's Host adapter for one node.
@@ -35,7 +36,11 @@ func New(logger *log.Logger, streams func() screenport.StreamHost, awake func() 
 	if session == nil {
 		session = func(string) screenport.Session { return nil }
 	}
-	return nodeScreenHost{logf: logf, streams: streams, awake: awake, session: session, bridge: bridge}
+	var videoBridge screenport.PreviewVideoFrameBridge
+	if vb, ok := bridge.(screenport.PreviewVideoFrameBridge); ok {
+		videoBridge = vb
+	}
+	return nodeScreenHost{logf: logf, streams: streams, awake: awake, session: session, bridge: bridge, videoBridge: videoBridge}
 }
 
 func (h nodeScreenHost) Logf() func(string, ...any) { return h.logf }
@@ -47,3 +52,7 @@ func (h nodeScreenHost) AwakeWatch() func() { return h.awake() }
 func (h nodeScreenHost) Session(pair string) screenport.Session { return h.session(pair) }
 
 func (h nodeScreenHost) PreviewInputBridge() screenport.PreviewInputBridge { return h.bridge }
+
+func (h nodeScreenHost) PreviewVideoFrameBridge() screenport.PreviewVideoFrameBridge {
+	return h.videoBridge
+}

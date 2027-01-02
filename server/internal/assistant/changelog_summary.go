@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 
 	"github.com/nwverse/persona/server/internal/ai"

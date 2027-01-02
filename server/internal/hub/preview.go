@@ -6,9 +6,6 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/previeworigin"
 )
 
-// init registers the live screen-share node module feature so a runtime switch pushes node.configure.
-func init() { RegisterLiveNodeModuleFeature(previeworigin.PreviewScreenShareModuleFeature) }
-
 func (h *Hub) previewDeps() previeworigin.Deps {
 	return previeworigin.Deps{
 		WithMachine: func(next func(http.ResponseWriter, *http.Request, previeworigin.Machine)) http.HandlerFunc {
@@ -18,7 +15,7 @@ func (h *Hub) previewDeps() previeworigin.Deps {
 		},
 		Grant:           h.withMachine(h.previewGrant),
 		Full:            func(r *http.Request) bool { return principalOf(r.Context()).Role == roleFull },
-		UserDeviceWrite: func(r *http.Request) bool { return userDeviceWrite(principalOf(r.Context())) },
+		UserDeviceWrite: func(r *http.Request) bool { return principalOf(r.Context()).facts().UserDeviceWrite() },
 		TrackRelayed:    h.trackRelayed,
 		CallErr:         callErr,
 		StreamID:        func() string { return hubStreamIDs.next("v") },

@@ -97,7 +97,7 @@ func (n *Node) sessionManagedLauncher(id, explicit string) (proto.ManagedLaunche
 			}
 		}
 		if name == "" {
-			if s, _, listed := n.runtimes.rowOf(id); listed && s.Launcher != "" {
+			if s, _, listed := n.runtimes.RowOf(id); listed && s.Launcher != "" {
 				name = s.Launcher
 			}
 		}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -29,7 +30,7 @@ const foldHookAssistantSession = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb"
 
 func foldHookInput(t *testing.T, session, toolName string, toolInput json.RawMessage, attempt string) sockRequest {
 	t.Helper()
-	raw, err := json.Marshal(hookInput{
+	raw, err := json.Marshal(hookwire.Input{
 		HookEventName: "PermissionRequest", SessionID: wireids.SessionID(session), ToolName: toolName,
 		ToolUseID: hookwire.ToolUseID("toolu_" + session[:4] + attempt), ToolInput: hookwire.Payload(toolInput),
 	})
@@ -43,7 +44,7 @@ func runFoldHook(t *testing.T, n *Node, req sockRequest) map[string]any {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := n.handleHook(ctx, req)
+	out, err := n.hookRequest(ctx, req, nil, nil)
 	if err != nil {
 		t.Fatalf("handleHook: %v", err)
 	}
@@ -145,7 +146,7 @@ func TestFoldAlwaysGrantsInnerNameWithoutMetaRules(t *testing.T) {
 	if strings.Contains(body1, "addRules") || strings.Contains(body1, compat.FoldCallTool) {
 		t.Fatalf("fold Always must not write a meta-tool addRules rule: %s", body1)
 	}
-	if !n.foldGrants.Allow(foldHookAgentSession, "mail_send") {
+	if !n.flow.Folds().Allow(foldHookAgentSession, "mail_send") {
 		t.Fatal("Always must record the session × original-name grant")
 	}
 	ixs := fh.interactions()
@@ -181,11 +182,11 @@ func TestFoldAlwaysGrantsInnerNameWithoutMetaRules(t *testing.T) {
 	if len(ixs) != 2 || ixs[1].ToolName != "mcp__persona__todo_list" {
 		t.Fatalf("different inner name must still card with the real name: %+v", ixs)
 	}
-	if !n.foldGrants.Allow(foldHookAgentSession, "todo_list") {
+	if !n.flow.Folds().Allow(foldHookAgentSession, "todo_list") {
 		t.Fatal("the second Always must grant the distinct inner name")
 	}
-	if n.foldGrants.Len() != 1 || len(n.foldGrants.Names(foldHookAgentSession)) != 2 {
-		t.Fatalf("grants must be two names under one session: %d sessions", n.foldGrants.Len())
+	if n.flow.Folds().Len() != 1 || len(n.flow.Folds().Names(foldHookAgentSession)) != 2 {
+		t.Fatalf("grants must be two names under one session: %d sessions", n.flow.Folds().Len())
 	}
 
 	// A fourth call for the now-granted todo_list is auto-allowed without a card.
@@ -202,7 +203,7 @@ func TestFoldGrantRevokedForGuest(t *testing.T) {
 	fh.mu.Lock()
 	fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: new(false)} }
 	fh.mu.Unlock()
-	n.foldGrants.Grant(foldHookAgentSession, "todo_list")
+	n.flow.Folds().Grant(foldHookAgentSession, "todo_list")
 	recordtest.Put(n.state, foldHookAgentSession, recordtest.Row{GuestKind: "guest", Guest: []string{"todo_list"}})
 	if guest, _, _, _, _ := n.guests(nil).Resolve(foldHookAgentSession, ""); !guest || n.isAssistantSession(foldHookAgentSession) {
 		t.Fatal("expected a restricted Agent session")
@@ -212,7 +213,7 @@ func TestFoldGrantRevokedForGuest(t *testing.T) {
 	if got := hookDecisionBody(t, runFoldHook(t, n, req)); got["behavior"] != "deny" {
 		t.Fatalf("guest bypassed the permission decision: %v", got)
 	}
-	if n.foldGrants.Allow(foldHookAgentSession, "todo_list") {
+	if n.flow.Folds().Allow(foldHookAgentSession, "todo_list") {
 		t.Fatal("guest retained a previous grant")
 	}
 }
@@ -233,7 +234,7 @@ func TestFoldHookLegacyAliasPersonaCall(t *testing.T) {
 	if strings.Contains(body, "addRules") {
 		t.Fatalf("legacy alias fold Always must not addRules: %s", body)
 	}
-	if !n.foldGrants.Allow(foldHookAgentSession, "todo_create") {
+	if !n.flow.Folds().Allow(foldHookAgentSession, "todo_create") {
 		t.Fatal("persona_call Always must grant the inner name")
 	}
 	ixs := fh.interactions()
@@ -259,7 +260,7 @@ func TestFoldHookMalformedEnvelopeNeverAddsMetaRule(t *testing.T) {
 	if strings.Contains(body, "addRules") {
 		t.Fatalf("malformed fold Always must not write any rule: %s", body)
 	}
-	if n.foldGrants.Len() != 0 {
+	if n.flow.Folds().Len() != 0 {
 		t.Fatal("malformed envelope must not create a grant")
 	}
 	ixs := fh.interactions()
@@ -294,7 +295,7 @@ func TestFoldHookAssistantSessionUnchanged(t *testing.T) {
 	if strings.Contains(body, "addRules") || strings.Contains(body, "updatedPermissions") {
 		t.Fatalf("assistant fold card must keep the no-addRules path: %s", body)
 	}
-	if n.foldGrants.Len() != 0 {
+	if n.flow.Folds().Len() != 0 {
 		t.Fatal("assistant sessions must not use the node fold-grant table")
 	}
 	ixs := fh.interactions()
@@ -324,18 +325,18 @@ func TestFoldHookPlainAgentToolStillAddsRules(t *testing.T) {
 	if !strings.Contains(body, `"type":"addRules"`) || !strings.Contains(body, `"toolName":"mcp__computer__click"`) {
 		t.Fatalf("plain Agent tool must keep its addRules rule: %s", body)
 	}
-	if n.foldGrants.Len() != 0 {
+	if n.flow.Folds().Len() != 0 {
 		t.Fatal("plain tools must not touch fold grants")
 	}
 }
 
 func TestFoldGrantsPersistAcrossNodeRestartAndBlockSensitiveTools(t *testing.T) {
 	dir := t.TempDir()
-	grantsPath := filepath.Join(dir, foldGrantsFile)
+	grantsPath := filepath.Join(dir, hooks.FoldGrantsFile)
 
 	n1 := codexTestNode(t)
 	n1.dir = dir
-	if err := n1.foldGrants.BindFile(grantsPath); err != nil {
+	if err := n1.flow.Folds().BindFile(grantsPath); err != nil {
 		t.Fatalf("BindFile n1: %v", err)
 	}
 	fh1 := withFakeHub(t, n1)
@@ -354,14 +355,14 @@ func TestFoldGrantsPersistAcrossNodeRestartAndBlockSensitiveTools(t *testing.T) 
 	if _, err := os.Stat(grantsPath); err != nil {
 		t.Fatalf("expected persisted %s: %v", grantsPath, err)
 	}
-	if n1.foldGrants.Allow(foldHookAgentSession, "secret_run") {
+	if n1.flow.Folds().Allow(foldHookAgentSession, "secret_run") {
 		t.Fatal("secret_run must never be stored in foldGrants")
 	}
 
 	// Simulate node restart binding the same fold-grants.json file.
 	n2 := codexTestNode(t)
 	n2.dir = dir
-	if err := n2.foldGrants.BindFile(grantsPath); err != nil {
+	if err := n2.flow.Folds().BindFile(grantsPath); err != nil {
 		t.Fatalf("BindFile n2: %v", err)
 	}
 	fh2 := withFakeHub(t, n2)
@@ -386,13 +387,13 @@ func TestFoldGrantsPersistAcrossNodeRestartAndBlockSensitiveTools(t *testing.T) 
 	}
 
 	// ClearSession drops persisted grant so a third node asks again.
-	n2.foldGrants.ClearSession(foldHookAgentSession)
+	n2.flow.Folds().ClearSession(foldHookAgentSession)
 	n3 := codexTestNode(t)
 	n3.dir = dir
-	if err := n3.foldGrants.BindFile(grantsPath); err != nil {
+	if err := n3.flow.Folds().BindFile(grantsPath); err != nil {
 		t.Fatalf("BindFile n3: %v", err)
 	}
-	if n3.foldGrants.Allow(foldHookAgentSession, "todo_list") {
+	if n3.flow.Folds().Allow(foldHookAgentSession, "todo_list") {
 		t.Fatal("cleared session grant came back after restart")
 	}
 }

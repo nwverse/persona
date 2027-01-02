@@ -1,4 +1,5 @@
 #if os(iOS)
+import PersonaWire
 import SwiftUI
 
 /// The actual transcript behind this chat's rows. Menu actions keep this context across their async work.

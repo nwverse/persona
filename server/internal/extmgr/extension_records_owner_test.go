@@ -1,7 +1,6 @@
 package extmgr
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extwire"
 )
 
 func ownerRecordsMux(m *Manager) *http.ServeMux {
@@ -79,9 +78,9 @@ func TestOwnerExportsAnExtensionsRecordsAfterDisableAndUninstallPostgres(t *test
 		for {
 			w = ownerRecordsGet(mux, recordsOwner, base+"?collection=captures&limit=2&after="+after)
 			var page struct {
-				Records []ownerRecord `json:"records"`
-				Next    string        `json:"next"`
-				HasMore bool          `json:"has_more"`
+				Records []extwire.OwnerRecord `json:"records"`
+				Next    string                `json:"next"`
+				HasMore bool                  `json:"has_more"`
 			}
 			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &page) != nil {
 				t.Fatalf("%s: page = %d %s", when, w.Code, w.Body.String())
@@ -112,7 +111,7 @@ func TestOwnerExportsAnExtensionsRecordsAfterDisableAndUninstallPostgres(t *test
 		}
 		collections := map[string]int{}
 		for line := range strings.Lines(w.Body.String()) {
-			var record ownerRecord
+			var record extwire.OwnerRecord
 			if err := json.Unmarshal([]byte(line), &record); err != nil {
 				t.Fatalf("%s: line %q: %v", when, line, err)
 			}
@@ -163,38 +162,11 @@ func TestOwnerExportsAnExtensionsRecordsAfterDisableAndUninstallPostgres(t *test
 	}
 }
 
-func TestOwnerRecordQueriesAreChecked(t *testing.T) {
+func TestOwnerRecordExportQueriesAreChecked(t *testing.T) {
 	_, _, mux := storageRouteManager(t)
-	for _, path := range []string{"records/space", "records/space?collection=No", "records/space?collection=entries&limit=0",
-		"records/space?collection=entries&limit=201", "records/space?collection=entries&after=-1", "records/space?collection=entries&after=01",
-		"records/space/export?collection=No", "records/" + strings.Repeat("s", 81) + "/export"} {
+	for _, path := range []string{"records/space/export?collection=No", "records/" + strings.Repeat("s", 81) + "/export"} {
 		if w := ownerRecordsGet(mux, recordsOwner, "fixture-storage-ui/-/storage/"+path); w.Code != http.StatusBadRequest {
 			t.Errorf("%s = %d %s, want 400", path, w.Code, w.Body.String())
-		}
-	}
-}
-
-// The store keeps bytes, not JSON: what is not JSON text is exported as base64, never dropped or altered.
-func TestOwnerRecordKeepsEveryValue(t *testing.T) {
-	for _, value := range []string{`{"a":"<b> & c"}`, `12345678901234567890`, `null`, ``, "plain text", "\"\xff\"", "\x00\x01"} {
-		raw, err := encodeOwnerRecord("entries", extension.StorageRecord{Key: "k", Seq: 7, SortKey: []byte{1}, Data: []byte(value)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		var record ownerRecord
-		if err := json.Unmarshal(raw, &record); err != nil || record.Seq != "7" || record.SortKeyB64 != "AQ==" {
-			t.Fatalf("%q: %s %v", value, raw, err)
-		}
-		got := string(record.Data)
-		if record.DataB64 != nil {
-			decoded, err := base64.StdEncoding.DecodeString(*record.DataB64)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got = string(decoded)
-		}
-		if got != value {
-			t.Fatalf("%q came back as %q in %s", value, got, raw)
 		}
 	}
 }

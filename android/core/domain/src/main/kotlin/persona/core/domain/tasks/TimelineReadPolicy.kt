@@ -54,6 +54,7 @@ data class TimelineReadPolicy(
     val scope: UIPlacementScope,
     val insideClasses: Set<TimelineEntryClass>,
     val valid: Boolean = true,
+    val grouping: UIPlacementTimelineGrouping? = null,
 ) {
     fun includes(classId: TimelineEntryClass?): Boolean =
         valid && classId != null && classId in insideClasses
@@ -106,6 +107,7 @@ internal fun resolveTimelineBucket(bucket: UIPlacementTimelineBucket): TimelineR
         scope = bucket.scope,
         insideClasses = inside,
         valid = true,
+        grouping = bucket.grouping,
     )
 }
 

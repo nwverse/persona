@@ -54,3 +54,11 @@ type Input struct {
 	ElicitationID   ElicitationID `json:"elicitation_id"`
 	RequestedSchema Payload       `json:"requested_schema"`
 }
+
+// ServerName prefers the structured MCP identity when the hook supplies both forms.
+func (in Input) ServerName() string {
+	if in.MCPServer != nil && in.MCPServer.Name != "" {
+		return in.MCPServer.Name
+	}
+	return in.MCPServerName
+}

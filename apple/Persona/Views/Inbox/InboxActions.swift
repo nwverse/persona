@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // What can be done with one inbox item besides reading it (docs/assistant/inbox.md): AI Draft Reply (a reply in the user's voice,

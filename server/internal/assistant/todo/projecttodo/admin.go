@@ -10,15 +10,15 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
-	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
 // AdminRoutes registers the admin commands through handle.
-func AdminRoutes(h Host, handle func(pattern string, fn http.HandlerFunc)) {
-	c := &server{h: h}
+func AdminRoutes(h Host, work *book.Book, handle func(pattern string, fn http.HandlerFunc)) {
+	c := &server{h: h, work: work}
 	for pattern, fn := range c.adminTable() {
 		handle(pattern, c.admin(fn))
 	}
@@ -145,11 +145,7 @@ func (c *server) adminTable() map[string]adminFn {
 			if err != nil {
 				return nil, err
 			}
-			var out db.VerifyResult
-			err = c.boundToMemory(ctx, d, scope(r), func(vis map[string]db.ProjectTodoSnap) error {
-				out, err = d.VerifyProjectTodoScope(ctx, scope(r), in.Ledger, in.Seal, vis, actor)
-				return err
-			})
+			out, err := c.work.VerifyProjectScope(ctx, d, scope(r), in.Ledger, in.Seal, actor, c.h)
 			return out, err
 		},
 		"POST " + adminBase + "/{scope}/verify/{seq}/approve": func(ctx context.Context, d *db.DB, r *http.Request, actor string) (any, error) {
@@ -174,9 +170,7 @@ func (c *server) adminTable() map[string]adminFn {
 			if err != nil {
 				return nil, err
 			}
-			if err := c.boundToMemory(ctx, d, scope(r), func(vis map[string]db.ProjectTodoSnap) error {
-				return d.EnableProjectTodoScope(ctx, scope(r), in.Ledger, in.FSha, in.Seal, vis, actor)
-			}); err != nil {
+			if err := c.work.EnableProjectScope(ctx, d, scope(r), in.Ledger, in.FSha, in.Seal, actor, c.h); err != nil {
 				return nil, err
 			}
 			return scopeOut(d.ProjectTodoScopeByID(ctx, scope(r)))
@@ -237,11 +231,7 @@ func (c *server) adminTable() map[string]adminFn {
 			if err != nil {
 				return nil, err
 			}
-			var out *db.HandoverExport
-			err = c.boundToMemory(ctx, d, scope(r), func(vis map[string]db.ProjectTodoSnap) error {
-				out, err = d.ExportHandover(ctx, scope(r), in.Kind, vis, actor)
-				return err
-			})
+			out, err := c.work.ExportHandover(ctx, d, scope(r), in.Kind, actor, c.h)
 			return out, err
 		},
 		"POST " + adminBase + "/{scope}/approvals": func(ctx context.Context, d *db.DB, r *http.Request, actor string) (any, error) {
@@ -360,30 +350,6 @@ func (c *server) adminTable() map[string]adminFn {
 	}
 }
 
-// boundToMemory runs fn holding the to-do writer with the memory snapshots of the scope's to-dos: fn's transaction
-// binds each row to its snapshot; a snapshot_moved is retried once, a verdict that cannot be told refused.
-func (c *server) boundToMemory(ctx context.Context, d *db.DB, scopeID string, fn func(map[string]db.ProjectTodoSnap) error) error {
-	c.h.Writer().Lock()
-	defer c.h.Writer().Unlock()
-	for try := 0; ; try++ {
-		ids, err := d.ProjectTodoIDsOfScope(ctx, scopeID)
-		if err != nil {
-			return err
-		}
-		vis, untold, err := c.snaps(ctx, ids)
-		if err != nil {
-			return err
-		}
-		if untold {
-			return ptErr(http.StatusServiceUnavailable, "visibility_unknown", "admin", true)
-		}
-		err = fn(vis)
-		if pe, ok := db.AsProjectTodoError(err); !ok || pe.Code != "snapshot_moved" || try == 1 {
-			return err
-		}
-	}
-}
-
 // claimCall is a catchup-window resume or close.
 type claimCall struct {
 	ClaimID     string `json:"claim_id"`
@@ -412,15 +378,12 @@ func scopeOut(s *db.ProjectTodoScope, err error) (any, error) {
 		"scope_digest": s.Digest, "enabled_once": s.EnabledOnce}, nil
 }
 
-// adopt is the owner's adopt of one frozen entry: the to-do writer → the store's single adopt transaction → memory →
-// projection → refresh.
+// adopt is the owner's adopt of one frozen entry: the Book's write boundary runs the store's single adopt
+// transaction and memory projection; the projection and refresh follow after release.
 func (c *server) adopt(ctx context.Context, d *db.DB, scopeID, key, title, fSha, sSha, actor string) (any, error) {
-	c.h.Writer().Lock()
-	now := time.Now().UTC()
-	res, err := d.CreateProjectTodo(ctx, db.ProjectTodoCreate{SourceKey: key, Title: title, Row: db.TodoRow{ID: "todo_" + randomHex(8),
-		CreatedAt: now, UpdatedAt: now}, Adopt: &db.ProjectTodoAdopt{ScopeID: scopeID, FSha: fSha, SSha: sSha, Actor: actor}})
+	res, err := c.work.AdoptProject(ctx, d, db.ProjectTodoCreate{SourceKey: key, Title: title,
+		Adopt: &db.ProjectTodoAdopt{ScopeID: scopeID, FSha: fSha, SSha: sSha, Actor: actor}})
 	if err != nil {
-		c.h.Writer().Unlock()
 		return nil, err
 	}
 	opKey := ""
@@ -434,12 +397,10 @@ func (c *server) adopt(ctx context.Context, d *db.DB, scopeID, key, title, fSha,
 		}); err != nil {
 			c.h.Logf("project todo: projection adopt:%s: %v", key, err)
 		}
-		c.h.AddRow(context.WithoutCancel(ctx), *res.Created)
 		if opKey != "" {
 			c.register(ctx, d, opKey, "projected")
 		}
 	}
-	c.h.Writer().Unlock()
 	if opKey != "" {
 		c.ptScheduleRefresh(ctx, d, opKey)
 	}

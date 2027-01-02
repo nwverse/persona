@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"image"
 	"image/color"
 	"image/png"
@@ -21,6 +20,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
@@ -172,7 +174,7 @@ func followupRows(t *testing.T, s *Service) []repository.PRFollowup {
 }
 
 // newLinkedDeliveryTask is a supervised task whose stage names no PR: its delivery PRs are only repository links.
-func newLinkedDeliveryTask(t *testing.T, links ...repository.TaskLink) (*Service, *fakeHub, *todoReadyRepoStore, Todo) {
+func newLinkedDeliveryTask(t *testing.T, links ...repository.TaskLink) (*Service, *fakeHub, *todoReadyRepoStore, todobook.Todo) {
 	t.Helper()
 	st := &todoReadyRepoStore{memStore: &memStore{}}
 	s, f := newQuietServiceOn(t, st)
@@ -308,7 +310,7 @@ func prWorker(id string, stopped ...proto.StopCause) proto.Session {
 	return c
 }
 
-func newBoundPRTask(t *testing.T, st Store, agentSession proto.Session) (*Service, *fakeHub, Todo) {
+func newBoundPRTask(t *testing.T, st Store, agentSession proto.Session) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := newQuietServiceOn(t, st)
 	holdDigest(s)
@@ -350,7 +352,7 @@ func feedbackTestSendReceipt(f *fakeHub, reply agentSendReply) {
 	})
 }
 
-func feedbackTestCursors(t *testing.T, st Store, task Todo) map[string]prFeedbackCursor {
+func feedbackTestCursors(t *testing.T, st Store, task todobook.Todo) map[string]prFeedbackCursor {
 	t.Helper()
 	var saved prFeedbackCursors
 	if _, err := st.Setting(t.Context(), prFeedbackCursorsKey, &saved); err != nil {
@@ -417,7 +419,7 @@ func pendingReviewSignal(s *Service, id string) bool {
 	return false
 }
 
-func newPRConflictTask(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
+func newPRConflictTask(t *testing.T, st Store) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := newQuietServiceOn(t, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
@@ -640,9 +642,8 @@ func linkPRs(t *testing.T, store *repositorystore.Store, id, role string, urls .
 
 // waitOnPR puts task id's Agent in its own wait on pr, from since.
 func waitOnPR(s *Service, id, pr string, since time.Time) {
-	s.todos.mu.Lock()
-	defer s.todos.mu.Unlock()
-	w := s.todos.todos[id]
-	w.Phase, w.RuntimeAt = assistantwire.TaskPhaseWaiting, since
-	w.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Kind: "pr", Ref: pr}}
+	bookEditRuntime(s, id, func(st *stages.TodoStage) {
+		st.Phase, st.RuntimeAt = assistantwire.TaskPhaseWaiting, since
+		st.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Kind: "pr", Ref: pr}}
+	})
 }

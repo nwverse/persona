@@ -23,7 +23,7 @@ func replyPolicyDenied(err error) bool {
 	return errors.As(err, &refusal) && strings.Contains(refusal.msg, "reply policy")
 }
 
-const replyPolicyIndependentReviewPrompt = independentReplyPolicyReviewPrompt
+const replyPolicyIndependentReviewPrompt = "independent reply-policy review prompt"
 
 func checkReplyPolicyReleased(t *testing.T, it *record.InboxItem, lang i18n.Lang) {
 	t.Helper()

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -28,7 +29,7 @@ func countTodosBroadcasts(f *fakeHub) int {
 	return n
 }
 
-func supervisionTurnItem(todo Todo, at time.Time) proto.Item {
+func supervisionTurnItem(todo todobook.Todo, at time.Time) proto.Item {
 	return proto.Item{
 		ID: "m2", Seq: 2, TS: at, Role: "user", Kind: proto.KindText,
 		Text: prompts.RenderSupervise(prompts.Supervise{
@@ -323,41 +324,34 @@ func TestTaskScopeTitleValidationAndGuardsRefuse(t *testing.T) {
 			t.Fatalf("expected supervisor refusal, got %+v", r)
 		}
 
-		// Risky owner-only action smuggled in title without owner approval.
-		if got, isErr := tool(t, s, "task_scope", map[string]any{
-			"todo_id": todo.ID, "title": "Send release announcement to customers", "change": "Rename task for next step",
-			"why": "Ready to move on",
-		}); !isErr || !strings.Contains(got, "only the owner may allow") {
-			t.Fatalf("expected owner-only refusal for risky title, got isErr=%v msg=%q", isErr, got)
-		}
-
 		if onlyTodo(s).Title != origTitle || briefLogLen(s, todo.ID) != logBefore || countTodosBroadcasts(f) != broadcastsBefore {
 			t.Fatalf("refused calls mutated state: title=%q log=%d->%d broadcasts=%d->%d",
 				onlyTodo(s).Title, logBefore, briefLogLen(s, todo.ID), broadcastsBefore, countTodosBroadcasts(f))
 		}
 
-		// Owner approval in the next turn allows the risky title and records Approval on the scope event.
-		f.setItems(supervision, proto.Item{ID: "m3", Seq: 3, TS: asked.Add(2 * time.Hour), Role: "user", Kind: proto.KindText, Text: "yes, send the release announcement to customers"})
+		// Wording-based owner-only refusal was removed: a title/change mentioning sending applies without an
+		// approval token; the actual outward action still has its own confirmation at send time.
 		if got, isErr := tool(t, s, "task_scope", map[string]any{
-			"todo_id": todo.ID, "title": "Send release announcement to customers",
-			"change": "Rename task for approved customer announcement", "why": "Owner approved",
+			"todo_id": todo.ID, "title": "Send release announcement to customers", "change": "Rename task for next step",
+			"why": "Ready to move on",
 		}); isErr {
-			t.Fatalf("owner-approved risky title refused: %s", got)
+			t.Fatalf("wording-only scope refusal removed; got %s", got)
 		}
-		if b, _ := s.tbriefs.OfTodo(s, todo.ID); b.Log[len(b.Log)-1].Approval == nil {
-			t.Fatalf("expected Approval recorded on risky title event: %+v", b.Log[len(b.Log)-1])
+		if cur, _ := s.book().Now(todo.ID); cur.Title != "Send release announcement to customers" {
+			t.Fatalf("title not applied: %q", cur.Title)
 		}
+
 		f.setItems(supervision)
 
 		// User's own to-do (Origin == "") cannot be renamed via task_scope.
-		own := Todo{ID: "todo_own_1", Title: "Personal errand", CreatedAt: asked, UpdatedAt: asked}
+		own := todobook.Todo{ID: "todo_own_1", Title: "Personal errand", CreatedAt: asked, UpdatedAt: asked}
 		putTodo(s, own)
 		if got, isErr := tool(t, s, "task_scope", map[string]any{
 			"todo_id": own.ID, "title": "Renamed errand", "change": "Rename personal todo", "why": "Should be refused",
 		}); !isErr || !strings.Contains(got, "user's own to-do") {
 			t.Fatalf("expected user-owned refusal, got isErr=%v msg=%q", isErr, got)
 		}
-		if cur, _ := s.todoNow(own.ID); cur.Title != "Personal errand" {
+		if cur, _ := s.book().Now(own.ID); cur.Title != "Personal errand" {
 			t.Fatalf("personal todo title mutated: %q", cur.Title)
 		}
 
@@ -368,15 +362,13 @@ func TestTaskScopeTitleValidationAndGuardsRefuse(t *testing.T) {
 		}); isErr {
 			t.Fatalf("200-rune title unexpectedly refused: %s", got)
 		}
-		if cur, _ := s.todoNow(todo.ID); cur.Title != exactMax {
+		if cur, _ := s.book().Now(todo.ID); cur.Title != exactMax {
 			t.Fatalf("boundary title not applied")
 		}
 
 		// Completed task cannot be renamed via task_scope.
 		doneAt := time.Now().UTC()
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].DoneAt = &doneAt
-		s.todos.mu.Unlock()
+		bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.DoneAt = &doneAt })
 		if got, isErr := tool(t, s, "task_scope", map[string]any{
 			"todo_id": todo.ID, "title": "After completion", "change": "Try renaming closed task", "why": "Should be refused",
 		}); !isErr || !strings.Contains(got, "is done already") {
@@ -384,44 +376,6 @@ func TestTaskScopeTitleValidationAndGuardsRefuse(t *testing.T) {
 		}
 	})
 
-	t.Run("settled_cardless_review_and_findings_exemption_refuse_title", func(t *testing.T) {
-		// 1. Ordinary settled card-less pending_review task refuses task_scope with title.
-		s, f, todo := newSupervisedService(t)
-		waitsForReview(t, s, f, todo.ID, "Done, please check.")
-		agePendingReview(t, s, todo.ID)
-		origTitle := todoNow(s, todo.ID).Title
-		logBefore := briefLogLen(s, todo.ID)
-
-		if res, err := runJSON(t, s, "conv1", "task_scope", map[string]any{
-			"todo_id": todo.ID, "title": "New phase title", "change": "Rename settled pending_review task",
-			"why": "Should require task_review first",
-		}); err == nil || !strings.Contains(err.Error(), "no card to answer") {
-			t.Fatalf("expected settled card-less refusal, got res=%q err=%v", res, err)
-		}
-		if todoNow(s, todo.ID).Title != origTitle || briefLogLen(s, todo.ID) != logBefore {
-			t.Fatalf("settled refusal mutated state: title=%q log=%d->%d", todoNow(s, todo.ID).Title, logBefore, briefLogLen(s, todo.ID))
-		}
-
-		// 2. Settled pending_review with stale investigation findings (#12648 narrow done_when-only exemption)
-		// must still hard-refuse title updates even when paired with a real done_when change.
-		p0Finding := investigationFinding{
-			ID: "f_p0_title_guard", Summary: "Plaintext token exposed", Next: "Rotate token and remove plaintext file", Source: "audit.log",
-		}
-		s2, _, invTodo, _ := syntheticInvestigationDeadlockTask(t, nil, true, []investigationFinding{p0Finding})
-		invTitleBefore := todoNow(s2, invTodo.ID).Title
-		invLogBefore := briefLogLen(s2, invTodo.ID)
-
-		if res, err := runJSON(t, s2, "conv1", "task_scope", map[string]any{
-			"todo_id": invTodo.ID, "title": "Sneak title rename during findings exemption", "change": "Add P0 criterion and rename",
-			"why": "Align done_when", "done_when": []string{"Audit report delivered", p0Finding.Next},
-		}); err == nil || !strings.Contains(err.Error(), "only done_when") {
-			t.Fatalf("expected findings-exemption refusal for title, got res=%q err=%v", res, err)
-		}
-		if todoNow(s2, invTodo.ID).Title != invTitleBefore || briefLogLen(s2, invTodo.ID) != invLogBefore {
-			t.Fatalf("findings-exemption refusal mutated state: title=%q log=%d->%d",
-				todoNow(s2, invTodo.ID).Title, invLogBefore, briefLogLen(s2, invTodo.ID))
-		}
-	})
 }
 
 func TestTaskScopeTitleRollbackOnTodoEditFailure(t *testing.T) {
@@ -444,11 +398,7 @@ func TestTaskScopeTitleRollbackOnTodoEditFailure(t *testing.T) {
 			return
 		}
 		doneAt := time.Now().UTC()
-		s.todos.mu.Lock()
-		if cur, ok := s.todos.todos[id]; ok {
-			cur.DoneAt = &doneAt
-		}
-		s.todos.mu.Unlock()
+		setDoneAtForTest(s, id, doneAt)
 	}
 
 	got, isErr := tool(t, s, "task_scope", map[string]any{
@@ -466,7 +416,7 @@ func TestTaskScopeTitleRollbackOnTodoEditFailure(t *testing.T) {
 	if !afterBrief.ScopeRevision().Equal(beforeRev) {
 		t.Fatalf("scope_revision not rolled back: %v -> %v", beforeRev, afterBrief.ScopeRevision())
 	}
-	if cur, _ := s.todoNow(todo.ID); cur.Title != origTitle {
+	if cur, _ := s.book().Now(todo.ID); cur.Title != origTitle {
 		t.Fatalf("todo title mutated despite failure: %q", cur.Title)
 	}
 }

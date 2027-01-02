@@ -14,6 +14,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -44,12 +47,12 @@ func TestShellSettlesOnWindowsGitBash(t *testing.T) {
 
 // A new Windows pane at its Windows PowerShell or cmd.exe prompt is a shell at rest once its screen is quiet, as a pwsh
 // or Git Bash pane is: herdr's default PowerShell pane no longer waits out shellSettleWait before a start types, and a
-// cmd.exe pane's refusal comes at once (#8107). Windows' paneShellProgram stands in on every OS; a program that is no
+// cmd.exe pane's refusal comes at once (#8107). Windows' termherdr.PaneShellProgram stands in on every OS; a program that is no
 // shell still holds the wait to its end.
 func TestShellSettlesOnWindowsPowerShellAndCmd(t *testing.T) {
-	old := paneShellProgram
-	paneShellProgram = termhost.IsWindowsShellProgram
-	t.Cleanup(func() { paneShellProgram = old })
+	old := termherdr.PaneShellProgram
+	termherdr.PaneShellProgram = termhost.IsWindowsShellProgram
+	t.Cleanup(func() { termherdr.PaneShellProgram = old })
 	for _, tc := range []struct {
 		name, argv0, screen string
 		shell               bool
@@ -92,8 +95,8 @@ func TestPaneShellProgramByPlatform(t *testing.T) {
 		"pwsh": true, "/bin/bash": true, "-zsh": true,
 		"claude.exe": false, "node": false, "bash.exe.bak": false, "": false,
 	} {
-		if got := paneShellProgram(name); got != want {
-			t.Errorf("paneShellProgram(%q) on %s = %t, want %t", name, runtime.GOOS, got, want)
+		if got := termherdr.PaneShellProgram(name); got != want {
+			t.Errorf("termherdr.PaneShellProgram(%q) on %s = %t, want %t", name, runtime.GOOS, got, want)
 		}
 	}
 }
@@ -191,7 +194,7 @@ func TestStartLeavesAStartupQuestionAndKeepsTheTab(t *testing.T) {
 	f.setScreen("w1:p2", "Last login: Mon Nov  9 22:01:13 on ttys004\n[oh-my-zsh] Would you like to update? [Y/n] ")
 	began := time.Now()
 	_, err := request(t, n, "session.start", map[string]any{"cwd": home, "workspace_id": "w1", "launcher": "claude", "prompt": "hi"})
-	if rpcCode(err) != proto.CodeShellWaiting {
+	if runtimeextras.RPCCode(err) != proto.CodeShellWaiting {
 		t.Fatalf("start: %v", err)
 	}
 	if d := time.Since(began); d > 5*time.Second {
@@ -199,7 +202,7 @@ func TestStartLeavesAStartupQuestionAndKeepsTheTab(t *testing.T) {
 	}
 	data := startData(t, err)
 	if data["line"] != "[oh-my-zsh] Would you like to update? [Y/n]" || !strings.Contains(data["screen"], "Last login") ||
-		data["pane"] != "w1:p2" || data["delivered"] != deliveredNone {
+		data["pane"] != "w1:p2" || data["delivered"] != sessionexec.DeliveredNone {
 		t.Errorf("data %v", data)
 	}
 	until, perr := time.Parse(time.RFC3339, data["kept_until"])
@@ -238,7 +241,7 @@ func TestKeptStartTabWithAnAgentStays(t *testing.T) {
 	n.shellAsk = 300 * time.Millisecond
 	newShellTab(f, "zsh")
 	f.setScreen("w1:p2", "Press Enter to continue")
-	if _, err := request(t, n, "session.start", map[string]any{"cwd": home, "workspace_id": "w1", "launcher": "claude"}); rpcCode(err) != proto.CodeShellWaiting {
+	if _, err := request(t, n, "session.start", map[string]any{"cwd": home, "workspace_id": "w1", "launcher": "claude"}); runtimeextras.RPCCode(err) != proto.CodeShellWaiting {
 		t.Fatalf("start: %v", err)
 	}
 	n.mu.Lock()
@@ -266,7 +269,7 @@ func TestStartTypesOnceTheQuestionIsAnswered(t *testing.T) {
 	answered := time.Now().Add(700 * time.Millisecond)
 	time.AfterFunc(700*time.Millisecond, func() { f.setScreen("w1:p2", "[oh-my-zsh] Would you like to update? [Y/n] n\n% ") })
 	_, err := request(t, n, "session.start", map[string]any{"cwd": home, "workspace_id": "w1", "launcher": "claude"})
-	if err == nil || rpcCode(err) == proto.CodeShellWaiting {
+	if err == nil || runtimeextras.RPCCode(err) == proto.CodeShellWaiting {
 		t.Fatalf("start: %v", err) // claude never comes here: the start times out after typing
 	}
 	at := typed()
@@ -400,7 +403,7 @@ func TestStartLineRejectedTwiceClosesTheTab(t *testing.T) {
 	eatenHead(f, "w1:p2", func(int) bool { return true })
 	began := time.Now()
 	_, err := request(t, n, "session.start", map[string]any{"cwd": home, "workspace_id": "w1", "launcher": "claude", "prompt": "hi"})
-	if rpcCode(err) != proto.CodeStartLineRejected {
+	if runtimeextras.RPCCode(err) != proto.CodeStartLineRejected {
 		t.Fatalf("start: %v", err)
 	}
 	if d := time.Since(began); d > 15*time.Second {

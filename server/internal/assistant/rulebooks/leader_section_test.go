@@ -51,10 +51,15 @@ func (h leaderHost) IsLeader(_ context.Context, id string) bool {
 	return h.leaders[id]
 }
 
-func (h leaderHost) DirectionProject(_ context.Context, id string) (string, bool) {
-	h.kept.asked = append(h.kept.asked, "direction "+id)
-	d := h.directions[id]
-	return d.project, d.open
+func (h leaderHost) newComponent() *Component {
+	return New(h,
+		withTestInstalled(func() bool { return h.installed }),
+		withTestDirectionProject(func(_ context.Context, id string) (string, bool) {
+			h.kept.asked = append(h.kept.asked, "direction "+id)
+			d := h.directions[id]
+			return d.project, d.open
+		}),
+	)
 }
 
 // leaderStore is the ledger as the section reads it: each rulebook's rules by slug, and a slug in fail fails. It records
@@ -184,7 +189,7 @@ func TestLeaderSectionReadsTheLeadersRulebooks(t *testing.T) {
 				return machine == "own-box"
 			}
 			dedup := memrecall.NewTurnDedup()
-			text := New(h).LeaderSection(ctx, c.machine, c.session, dedup, owners, normalize)
+			text := h.newComponent().LeaderSection(ctx, c.machine, c.session, dedup, owners, normalize)
 			got.logged = base.Logs()
 
 			now := time.Now()
@@ -217,7 +222,7 @@ func TestLeaderSectionReadsTheLeadersRulebooks(t *testing.T) {
 			if !reflect.DeepEqual(*got, c.want) {
 				t.Errorf("asked and read:\n%+v\nwant:\n%+v", *got, c.want)
 			}
-			if again := New(h).LeaderSection(ctx, c.machine, c.session, nil, owners, normalize); again != text {
+			if again := h.newComponent().LeaderSection(ctx, c.machine, c.session, nil, owners, normalize); again != text {
 				t.Errorf("without a turn's dedup:\n%s\nwant:\n%s", again, text)
 			}
 		})
@@ -234,7 +239,7 @@ func TestWriterRoleReadsAnEndedDirectionsProject(t *testing.T) {
 		kept := &leaderKept{}
 		h := leaderHost{fakeHost: fakeHost{FakeBase: platformtest.NewBase(t)}, kept: kept,
 			leaders: map[string]bool{"lead-1": true}, directions: map[string]leaderDirection{"lead-1": d}}
-		if !New(h).rulebookWriterRole(ctx, cfg, "box/lead-1") {
+		if !h.newComponent().rulebookWriterRole(ctx, cfg, "box/lead-1") {
 			t.Errorf("direction %+v: the leader of project alpha is not its writer", d)
 		}
 		if want := []string{"leader lead-1", "direction lead-1"}; !reflect.DeepEqual(kept.asked, want) {

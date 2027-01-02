@@ -1,6 +1,8 @@
 package hub
 
 import (
+	"github.com/nwverse/persona/server/internal/assistantwire"
+
 	"context"
 	"encoding/json"
 	"net/http"
@@ -22,16 +24,11 @@ func callStorageRoute(h *Hub, role, method, path, body string) *httptest.Respons
 	r.SetPathValue("mid", "m1")
 	r = r.WithContext(context.WithValue(r.Context(), principalKey{}, principal{Role: role, ID: "dev"}))
 	w := httptest.NewRecorder()
-	switch {
-	case method == http.MethodGet && path == "storage":
-		h.getMachineStorage(w, r)
-	case method == http.MethodGet && strings.HasPrefix(path, "storage/hotspots"):
-		h.getMachineStorageHotspots(w, r)
-	case method == http.MethodPost && path == "storage/cleanup":
-		h.postMachineStorageCleanup(w, r)
-	case path == "storage/git" || path == "storage/reclaim":
-		h.forwardMachineGitStorage()(w, r)
-	}
+	mux := http.NewServeMux()
+	h.machineStorageRoutes(mux)
+	mux.HandleFunc(assistantwire.RouteMachineGitStorage, h.forwardMachineGitStorage())
+	mux.HandleFunc(assistantwire.RouteMachineReclaim, h.forwardMachineGitStorage())
+	mux.ServeHTTP(w, r)
 	return w
 }
 

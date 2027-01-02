@@ -26,13 +26,12 @@ func (s *Service) withToolFolding(ctx context.Context, machine, self string, sce
 func (s *Service) loadToolPlan(ctx context.Context, machine, self string, tools []proto.Tool, deferring, folding bool, scene toolfold.Scene) ([]proto.Tool, bool) {
 	cfg := s.settings(ctx)
 	guide := deferring && cfg.Prompt.WorkGuide() && toolSetOf(ctx) == ""
-	cleanRound := guide && s.schedule().CleanRoundSession(self)
 	loadAll := cfg.Tools.LoadsAll()
 	deferring = deferring && !loadAll
 	opts := []toolfold.Option{
 		toolfold.WithDeferring(deferring), toolfold.WithLeader(deferring && s.supervisionRoleOf(ctx, self).IsLeader()),
 		toolfold.WithPageRoutine(deferring && s.isPageRoutineSession(ctx, self)), toolfold.WithGuide(guide),
-		toolfold.WithCleanRound(cleanRound), toolfold.WithTaskKernel(true),
+		toolfold.WithTaskKernel(true),
 	}
 	if folding {
 		peerComm := scene == toolfold.SceneAgent && foldadapt.HasTool(tools, toolfold.AgentCommunicationToolName) && (foldadapt.HasA2ATools(tools) || messageSendPortFor(s).Sender.HasDelegated(ctx, s.canonical(machine), self))

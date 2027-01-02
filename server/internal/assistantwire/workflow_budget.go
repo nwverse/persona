@@ -14,32 +14,42 @@ const (
 )
 
 type (
-	WorkflowID      string
-	BudgetMode      string
-	BudgetState     string
-	BudgetDimension string
-	BudgetScopeKind string
+	WorkflowID          string
+	BudgetMode          string
+	BudgetState         string
+	BudgetDimension     string
+	BudgetScopeKind     string
+	WorkflowUsageSource string
 )
 
 const (
-	BudgetModeShadow          BudgetMode      = "shadow"
-	BudgetModeEnforce         BudgetMode      = "enforce"
-	BudgetModeOff             BudgetMode      = "off"
-	BudgetStateActive         BudgetState     = "active"
-	BudgetStatePaused         BudgetState     = "paused"
-	BudgetStateCompleted      BudgetState     = "completed"
-	BudgetDimNone             BudgetDimension = ""
-	BudgetDimTokens           BudgetDimension = "tokens"
-	BudgetDimCostUSD          BudgetDimension = "cost_usd"
-	BudgetDimDeadline         BudgetDimension = "deadline"
-	BudgetDimAttempts         BudgetDimension = "attempts"
-	BudgetDimDepth            BudgetDimension = "depth"
-	BudgetDimChildren         BudgetDimension = "children"
-	BudgetDimGlobalDailySpend BudgetDimension = "global_daily_spend"
-	BudgetScopeTodoTree       BudgetScopeKind = "todo_tree"
-	BudgetScopeA2ATree        BudgetScopeKind = "a2a_tree"
-	BudgetScopeLineage        BudgetScopeKind = "lineage"
+	BudgetModeShadow                     BudgetMode          = "shadow"
+	BudgetModeEnforce                    BudgetMode          = "enforce"
+	BudgetModeOff                        BudgetMode          = "off"
+	BudgetStateActive                    BudgetState         = "active"
+	BudgetStatePaused                    BudgetState         = "paused"
+	BudgetStateCompleted                 BudgetState         = "completed"
+	BudgetDimNone                        BudgetDimension     = ""
+	BudgetDimTokens                      BudgetDimension     = "tokens"
+	BudgetDimCostUSD                     BudgetDimension     = "cost_usd"
+	BudgetDimDeadline                    BudgetDimension     = "deadline"
+	BudgetDimAttempts                    BudgetDimension     = "attempts"
+	BudgetDimDepth                       BudgetDimension     = "depth"
+	BudgetDimChildren                    BudgetDimension     = "children"
+	BudgetDimGlobalDailySpend            BudgetDimension     = "global_daily_spend"
+	BudgetScopeTodoTree                  BudgetScopeKind     = "todo_tree"
+	BudgetScopeA2ATree                   BudgetScopeKind     = "a2a_tree"
+	BudgetScopeLineage                   BudgetScopeKind     = "lineage"
+	WorkflowUsageSourceNone              WorkflowUsageSource = ""
+	WorkflowUsageSourceNodeSession       WorkflowUsageSource = "node_session"
+	WorkflowUsageSourceTranscriptSession WorkflowUsageSource = "transcript_session"
 )
+
+// ValidSession reports whether s is one of the closed session watermark sources
+// accepted by workflow_budget_watermarks.
+func (s WorkflowUsageSource) ValidSession() bool {
+	return s == WorkflowUsageSourceNodeSession || s == WorkflowUsageSourceTranscriptSession
+}
 
 type WorkflowBudgetPolicy struct {
 	Mode                   BudgetMode `json:"mode,omitempty"`
@@ -99,6 +109,51 @@ type WorkflowBudgetResumeRequest struct {
 type WorkflowBudgetListResponse struct {
 	Policy WorkflowBudgetPolicy     `json:"policy"`
 	Items  []WorkflowBudgetSnapshot `json:"items"`
+}
+
+// WorkflowBudgetScope identifies a durable workflow budget ledger row and its
+// root limits for reservation and usage reconciliation.
+type WorkflowBudgetScope struct {
+	WorkflowID         WorkflowID
+	LineageID          rpc.LineageID
+	RootTodoID         wireids.TodoID
+	OriginConversation wireids.ConversationID
+	ScopeKind          BudgetScopeKind
+	Policy             WorkflowBudgetPolicy
+	DeadlineAt         time.Time
+}
+
+// WorkflowBudgetReserveParams describes an atomic pre-dispatch budget
+// reservation against a workflow budget scope and optional tighter child
+// override.
+type WorkflowBudgetReserveParams struct {
+	Scope                           WorkflowBudgetScope
+	Override                        WorkflowBudgetPolicy
+	OverrideDeadline                time.Time
+	HasOverride                     bool
+	ReserveTokens                   int64
+	AddAttempts, Depth, AddChildren int
+}
+
+// WorkflowUsageParams carries post-turn model or session usage deltas for
+// workflow budget accounting and watermark reconciliation.
+type WorkflowUsageParams struct {
+	Scope                                                                                     WorkflowBudgetScope
+	Source                                                                                    WorkflowUsageSource
+	MachineID                                                                                 wireids.MachineID
+	SessionID                                                                                 wireids.SessionID
+	Incremental                                                                               bool
+	InputTokens, OutputTokens, CacheReadTokens, CacheWriteTokens, CostMicroUSD, ReleaseTokens int64
+}
+
+// WorkflowBudgetResult reports the outcome of a workflow budget reservation or
+// usage recording mutation.
+type WorkflowBudgetResult struct {
+	Allowed, ShadowBreached, JustPaused bool
+	AppliedTokens, AppliedCostMicroUSD  int64
+	BreachedDimension                   BudgetDimension
+	Reason                              string
+	Snapshot                            WorkflowBudgetSnapshot
 }
 
 var workflowBudgetRoutes = []string{

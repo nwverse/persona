@@ -5,12 +5,13 @@ package assistant
 import (
 	"context"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"runtime"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"

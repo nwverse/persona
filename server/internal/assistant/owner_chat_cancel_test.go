@@ -16,11 +16,11 @@ import (
 
 const ownerStopWords = "Please stop this follow-up."
 
-func ownerChatCancelFixture(t *testing.T) (*Service, *fakeHub, *db.DB, Todo, Todo) {
+func ownerChatCancelFixture(t *testing.T) (*Service, *fakeHub, *db.DB, todobook.Todo, todobook.Todo) {
 	t.Helper()
 	st := taskRecoveryDatabase(t)
 	s, f, parent := findingTaskWithHub(t, st)
-	report := reportFindings(t, s, parent, []investigationFinding{investigateLogs})
+	report := reportFindings(t, s, parent, []todobook.InvestigationFinding{investigateLogs})
 	receiver, err := s.newTodo(t.Context(), investigateLogs.Next, "", "conv1", "", false)
 	if err != nil {
 		t.Fatal(err)
@@ -28,7 +28,7 @@ func ownerChatCancelFixture(t *testing.T) (*Service, *fakeHub, *db.DB, Todo, Tod
 	if err := s.superviseTodo(t.Context(), receiver.ID, "conv1", []string{investigateLogs.Next}, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := confirmTestFindings(s, parent.ID, report.Version, findingDisposition{ID: investigateLogs.ID, FollowUp: receiver.ID}); err != nil {
+	if _, err := confirmTestFindings(s, parent.ID, report.Version, todobook.FindingDisposition{ID: investigateLogs.ID, FollowUp: receiver.ID}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := reviewErr(s, receiver.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": todobook.ReviewNeedsUser, "why_owner": whyPriority, "reason": "Continue the recovery?", "recommend": "Continue", "options": []map[string]string{{"label": "Stop work", "leads_to": "Abandon recovery"}, {"label": "Continue", "leads_to": "Keep investigating"}}, "cost_of_waiting": "No dependent work is blocked"}); err != nil {

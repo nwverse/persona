@@ -174,6 +174,8 @@ func (e *Engine) organizeNewGroup(slug string, o TopicOrganize, writer string, l
 	}
 	call := organizeCall{writer: writer, lock: lock && writer != PipelineWriter, dryRun: o.DryRun, pending: o.Pending, now: now.UTC()}
 	s := e.Store
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	s.topicMu.Lock()
@@ -371,6 +373,7 @@ func (e *Engine) putBackGroup(t *Topic, u topicUndo, index int) ([]TopicOpResult
 	e.Store.SearchIndexPurge() // what is taken away leaves the search index at its next update (as forgetting does)
 	e.Store.bumpCountsVersion()
 	e.Store.notify(KindTopic, t.Slug, "metadata")
+	e.Store.notifyContextDelete(KindTopic, t.Slug)
 	return []TopicOpResult{{Topic: u.Topic, Op: kbwire.TopicOpNewGroup, Index: index, Outcome: kbwire.TopicOpUndone}}, nil
 }
 

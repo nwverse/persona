@@ -29,8 +29,7 @@ func TestWaitWorkAgentAgyRegisterDeadlineRefusesStartTimeout(t *testing.T) {
 	const pane = "w1:p2"
 	// The pane shows an ordinary idle shell: no trust dialog and no startup error line.
 	f.setScreen(pane, agyIdleScreen) // The supervised bridge recorded the deterministic root cause: the embedded runtime package was not built.
-	n.runtimeHost = &RuntimeHost{}
-	n.runtimeHost.agy().setLastError(errors.New("this personad carries no Antigravity runtime package (built without go generate ./internal/runtimepkg)"))
+	n.runtimeHost = failedAgy(t, "this personad carries no Antigravity runtime package (built without go generate ./internal/runtimepkg)")
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -84,17 +83,17 @@ func TestWaitWorkAgentOtherKindRegisterDeadlineBounded(t *testing.T) {
 
 // The bridge keeps its latest startup reason under its mutex and clears it once a companion is healthy.
 func TestAgyBridgeLastErrorHolder(t *testing.T) {
-	var b agyBridge
-	if got := b.lastError(); got != "" {
-		t.Fatalf("zero bridge last error = %q", got)
+	rh := failedAgy(t, "boom")
+	if got := rh.companions.AgyFailure(); got != "boom" {
+		t.Fatalf("launch failure = %q", got)
 	}
-	b.setLastError(errors.New("boom"))
-	if got := b.lastError(); got != "boom" {
-		t.Fatalf("last error = %q, want boom", got)
+	client, hello := startAgyHello(t, t.Context(), rh, "healthy")
+	defer client.Close()
+	if err := <-hello; err != nil {
+		t.Fatal(err)
 	}
-	b.setLastError(nil)
-	if got := b.lastError(); got != "" {
-		t.Fatalf("last error not cleared: %q", got)
+	if got := rh.companions.AgyFailure(); got != "" {
+		t.Fatalf("stale failure after connection: %q", got)
 	}
 }
 
@@ -115,8 +114,7 @@ func TestSessionStartAgyNeverRegistersReturnsCodedStartTimeout(t *testing.T) {
 	f.setScreen(pane, agyIdleScreen)
 	// No pane.send_input hook answers with a registered agy agent: the start types the command but discovery never
 	// reports the agent, reproducing the missing-runtime-package hang.
-	n.runtimeHost = &RuntimeHost{}
-	n.runtimeHost.agy().setLastError(errors.New("this personad carries no Antigravity runtime package"))
+	n.runtimeHost = failedAgy(t, "this personad carries no Antigravity runtime package")
 
 	raw, err := nodeCall(t, n, "session.start", map[string]any{
 		"cwd": home, "launcher": agyAgent, "workspace_id": "w1", "async": true,

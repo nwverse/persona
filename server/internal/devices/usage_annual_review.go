@@ -64,10 +64,10 @@ func parseAnnualReviewYear(raw string, now time.Time, loc *time.Location, inWind
 }
 
 // annualReviewDayBounds returns strictly ascending day start boundaries in loc covering
-// [year-01-01 00:00:00, min((year+1)-01-01 00:00:00, now)). Returns nil when the range is empty.
+// [year-01-01, min((year+1)-01-01, now)). Returns nil when the range is empty.
 func annualReviewDayBounds(year int, now time.Time, loc *time.Location) []time.Time {
-	start := time.Date(year, time.January, 1, 0, 0, 0, 0, loc)
-	end := time.Date(year+1, time.January, 1, 0, 0, 0, 0, loc)
+	start := usageDayStart(year, time.January, 1, loc)
+	end := usageDayStart(year+1, time.January, 1, loc)
 	if now.Before(end) {
 		end = now
 	}
@@ -76,9 +76,12 @@ func annualReviewDayBounds(year int, now time.Time, loc *time.Location) []time.T
 	}
 	bounds := make([]time.Time, 0, 367)
 	for day := 0; ; day++ {
-		t := time.Date(year, time.January, 1+day, 0, 0, 0, 0, loc)
+		t := usageDayStart(year, time.January, 1+day, loc)
 		if !t.Before(end) {
 			break
+		}
+		if len(bounds) > 0 && !t.After(bounds[len(bounds)-1]) {
+			continue
 		}
 		bounds = append(bounds, t)
 	}
@@ -184,7 +187,7 @@ func (d *Devices) annualReview(ctx context.Context, year int, now time.Time) (de
 
 	bounds := annualReviewDayBounds(year, now, loc)
 	if len(bounds) < 2 {
-		_, out.Stored = d.opts.Store.(usageProjectStore)
+		_, out.Stored = d.usageProjectStore()
 		return out, nil
 	}
 
@@ -217,10 +220,10 @@ func (d *Devices) annualReview(ctx context.Context, year int, now time.Time) (de
 		mIdx := int(bounds[s.Span].In(loc).Month()) - 1
 		addTokens(&monthTotals[mIdx], t)
 		agents.add(annualReviewAgentKey(s.Agent), t)
-		machines.add(s.Machine, t)
+		machines.add(string(s.Machine), t)
 		models.add(usageModelKey(s.Model), t)
 
-		key, res, ok := dirs.projectOf(s.Machine, s.Dir)
+		key, res, ok := dirs.projectOf(string(s.Machine), s.Dir)
 		if key == "" || projectKind(key) == usageProjectUnknown {
 			continue
 		}
@@ -229,7 +232,7 @@ func (d *Devices) annualReview(ctx context.Context, year int, now time.Time) (de
 			p = &projectSum{key: key}
 			projects[key] = p
 		}
-		p.add(s.Machine, res, ok, t)
+		p.add(string(s.Machine), res, ok, t)
 	}
 
 	out.TotalTokens = tokensTotal(out.Total)

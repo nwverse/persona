@@ -23,6 +23,10 @@ const (
 // logs. The lexical checks are followed by symlink containment and a regular-file check; missing data is an error,
 // never permission to search more widely.
 func readProjectSummaries(root, kind string, slugs []string) ([]prompts.LarkxDMGuestSource, error) {
+	return readProjectSummariesWithDecoder(root, kind, slugs, nil)
+}
+
+func readProjectSummariesWithDecoder(root, kind string, slugs []string, decode func(path string, raw []byte) ([]byte, error)) ([]prompts.LarkxDMGuestSource, error) {
 	if kind != "projects" && kind != "topics" {
 		return nil, fmt.Errorf("invalid summary kind")
 	}
@@ -55,6 +59,16 @@ func readProjectSummaries(root, kind string, slugs []string) ([]prompts.LarkxDMG
 		if err != nil || !info.Mode().IsRegular() {
 			return nil, fmt.Errorf("selected %s summary is not a regular file", kind)
 		}
+		if decode != nil {
+			decoded, decErr := decode(path, b)
+			if decErr != nil {
+				return nil, fmt.Errorf("selected %s summary is unavailable", kind)
+			}
+			b = decoded
+		}
+		if !isReadableSummaryMarkdown(b) {
+			return nil, fmt.Errorf("selected %s summary is unreadable or sealed", kind)
+		}
 		text, n := clipText(string(b), contextFileMax, total)
 		if n == 0 && total >= contextTotalMax {
 			break
@@ -66,6 +80,20 @@ func readProjectSummaries(root, kind string, slugs []string) ([]prompts.LarkxDMG
 		}
 	}
 	return out, nil
+}
+
+// isReadableSummaryMarkdown rejects binary or non-UTF-8 payloads (such as raw sealed envelopes
+// read without an active codec decoder) so guest prompts never receive opaque ciphertext.
+func isReadableSummaryMarkdown(b []byte) bool {
+	if !utf8.Valid(b) {
+		return false
+	}
+	for _, ch := range b {
+		if ch == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func validSlug(slug string) bool {
@@ -149,11 +177,21 @@ func (s *Service) loadReference(ctx context.Context, turn assistantwire.LarkxDMG
 	if root == "" && (len(turn.ProjectSlugs) > 0 || len(turn.TopicSlugs) > 0) {
 		return referenceBundle{}, fmt.Errorf("knowledge base unavailable")
 	}
-	projects, err := readProjectSummaries(root, "projects", turn.ProjectSlugs)
+	var decode func(path string, raw []byte) ([]byte, error)
+	if decoder := s.summaryDecoder; decoder != nil {
+		decode = func(path string, raw []byte) ([]byte, error) {
+			return decoder.DecodeKnowledgeSummary(ctx, path, raw)
+		}
+	} else if decoder, ok := s.host.(SummaryDecoder); ok {
+		decode = func(path string, raw []byte) ([]byte, error) {
+			return decoder.DecodeKnowledgeSummary(ctx, path, raw)
+		}
+	}
+	projects, err := readProjectSummariesWithDecoder(root, "projects", turn.ProjectSlugs, decode)
 	if err != nil {
 		return referenceBundle{}, err
 	}
-	topics, err := readProjectSummaries(root, "topics", turn.TopicSlugs)
+	topics, err := readProjectSummariesWithDecoder(root, "topics", turn.TopicSlugs, decode)
 	if err != nil {
 		return referenceBundle{}, err
 	}

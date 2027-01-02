@@ -23,8 +23,8 @@ type StopEffects interface {
 	// Stopping returns the conversation's current process under the Node's mutex and marks a Codex turn stopping; nil
 	// when there is none.
 	Stopping(id string) *Process
-	// LetGo removes the current process from the tables, keeps its launch strategy and retires its authority under the
-	// Node's mutex; nil when there was none.
+	// LetGo retires the current process under its owner's lock. The caller
+	// clears that process's task inventory exactly once.
 	LetGo(id string) *Process
 	// TurnStopped commits how a Codex interrupt ended; failed additionally retires the keeper's authority for p.
 	TurnStopped(p *Process, failed bool)

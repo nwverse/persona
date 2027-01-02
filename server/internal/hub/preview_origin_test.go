@@ -1094,7 +1094,7 @@ func TestPreviewOriginUnreachableFallbackSignals(t *testing.T) {
 	m := newMachine(h, MachineConfig{ID: "m1", Name: "dev box"})
 	m.peer, m.online, m.streams = hubSide, true, hubMux
 	m.sessions = []proto.Session{{SessionID: "s1", Ports: []proto.Port{{Port: livePort}, {Port: closedPort}, {Port: stallPort}}}}
-	h.byID["m1"] = m
+	h.reg().PutMachine("m1", m)
 
 	srv := httptest.NewServer(h.routes())
 	t.Cleanup(srv.Close)
@@ -1398,7 +1398,7 @@ runProbes().catch((err) => {
 	defer evilSrv.Close()
 	evilPort := evilSrv.Listener.Addr().(*net.TCPAddr).Port
 
-	h := &Hub{
+	h := withHubRoster(&Hub{
 		cfg: &Config{
 			Listen:    "127.0.0.1:0",
 			PublicURL: "https://hub.example.test",
@@ -1414,9 +1414,9 @@ runProbes().catch((err) => {
 		store:   store,
 		logger:  log.New(io.Discard, "", 0),
 		version: "e2e",
-		byID:    map[string]*Machine{},
+
 		clients: map[*client]struct{}{},
-	}
+	}, map[string]*Machine{}, nil)
 	portNode(t, h, []proto.Session{{SessionID: "s1", Ports: []proto.Port{{Port: devPort, Title: "Dev"}, {Port: stoppedPort, Title: "Stopped"}}}})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

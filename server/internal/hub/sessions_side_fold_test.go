@@ -17,7 +17,7 @@ func sideFoldHub(t *testing.T) *Hub {
 	t.Helper()
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo", Name: "Studio"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	row := func(id, state string, n int, under, as, side string, kids *proto.SessionChildren) proto.Session {
 		s := proto.Session{MachineID: "demo", SessionID: id, Title: id, State: state, Cwd: "/demo/app", UpdatedAt: time.Unix(int64(1000+n), 0)}
 		s.SetFold(under, as, side, kids)

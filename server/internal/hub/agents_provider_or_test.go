@@ -75,7 +75,7 @@ func TestRuntimeProviderSingletonAndRepetitionCompatibility(t *testing.T) {
 		{MachineID: "demo", SessionID: "lower", Agent: "provider-a", UpdatedAt: time.Unix(2, 0)},
 		{MachineID: "demo", SessionID: "upper", Agent: "Provider-A", UpdatedAt: time.Unix(1, 0)},
 	}
-	h.machines, h.byID["demo"] = []*Machine{machine}, machine
+	h.reg().SetRosterMachine("demo", machine)
 	if page := runtimePage(t, h, "summary=1&provider=provider-a"); page.Total != 1 || len(page.Sessions) != 1 || page.Sessions[0].SessionID != "lower" {
 		t.Fatalf("runtime scalar provider compatibility changed: %+v", page)
 	}

@@ -12,7 +12,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/relayfold"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,7 +22,7 @@ const softTestWords = "Please investigate the upload retry regression in release
 
 func softTestItem(id string, now time.Time) *record.InboxItem {
 	return &record.InboxItem{ID: id, Source: "example", Account: "primary", Kind: KindMention, Where: "Example Review", Title: "Upload failure", Sender: "Alice Example", Tier: record.TierAction, Last: "message-7", UpdatedAt: now, ArrivedAt: now,
-		Chain: []record.InboxChainEntry{{Kind: record.ChainReceived, Messages: []InboxChainMessage{{Sender: "Alice Example", Text: softTestWords, At: &now}}}}}
+		Chain: []record.InboxChainEntry{{Kind: record.ChainReceived, Messages: []assistantwire.InboxChainMessage{{Sender: "Alice Example", Text: softTestWords, At: &now}}}}}
 }
 func softTestService(t *testing.T) (*Service, *fakeHub, *record.InboxItem) {
 	t.Helper()
@@ -48,7 +50,7 @@ func TestInboxSoftMatchBoundaries(t *testing.T) {
 		{name: "independent", title: "Example Review", prompt: "Ask Alice Example to investigate", want: true},
 		{name: "normalized group", title: "  EXAMPLE   Review ", prompt: softTestWords, want: true},
 		{name: "group only", title: "Example Review", prompt: "Investigate"},
-		{name: "rewritten topic is not group identity", title: "Upload failure", prompt: "Alice Example", change: func(s *Service, it *record.InboxItem) { it.Where = ""; it.TitleBy = TitleByModel }},
+		{name: "rewritten topic is not group identity", title: "Upload failure", prompt: "Alice Example", change: func(s *Service, it *record.InboxItem) { it.Where = ""; it.TitleBy = record.TitleByModel }},
 		{name: "partial group", title: "Example Review Extended", prompt: "Alice Example"},
 		{name: "short public text", title: "Example Review", prompt: "Thanks everyone", change: func(s *Service, it *record.InboxItem) { it.Sender = "Other"; it.Preview = "Thanks everyone" }},
 		{name: "full URL", title: "Example Review", prompt: "Inspect https://example.com/issues/7", change: func(s *Service, it *record.InboxItem) { it.Preview = "https://example.com/issues/7" }, want: true},
@@ -125,7 +127,7 @@ func TestInboxSoftMatchPlanAndStart(t *testing.T) {
 			if err != nil || started.Tasks[0].Error != "" {
 				t.Fatalf("start=%+v err=%v", started, err)
 			}
-			todo, _ := s.todoNow(started.Tasks[0].TodoID)
+			todo, _ := s.book().Now(started.Tasks[0].TodoID)
 			if todo.InboxItem != want {
 				t.Fatalf("todo=%+v", todo)
 			}
@@ -173,7 +175,7 @@ func TestInboxSoftMatchDelayedStart(t *testing.T) {
 				t.Fatalf("start=%+v err=%v", started, err)
 			}
 			got := started.Tasks[0]
-			todo, _ := s.todoNow(got.TodoID)
+			todo, _ := s.book().Now(got.TodoID)
 			if got.InboxItem != "" || todo.InboxItem != "" || got.InboxNotice == "" {
 				t.Fatalf("stale link retained or no notice: %+v", got)
 			}
@@ -197,7 +199,7 @@ func TestInboxSoftMatchConcurrentAdmission(t *testing.T) {
 	if err := s.matchPlannedInbox(ctx, "box", "chat", &task); err != nil {
 		t.Fatal(err)
 	}
-	todos := make([]Todo, 2)
+	todos := make([]todobook.Todo, 2)
 	for i := range todos {
 		var err error
 		todos[i], err = s.createTodo(ctx, "Investigate", "", "chat", "")
@@ -219,7 +221,7 @@ func TestInboxSoftMatchConcurrentAdmission(t *testing.T) {
 	wg.Wait()
 	wins := 0
 	for i, err := range errs {
-		td, _ := s.todoNow(todos[i].ID)
+		td, _ := s.book().Now(todos[i].ID)
 		if err == nil {
 			wins++
 			if td.InboxItem != it.ID {
@@ -235,7 +237,7 @@ func TestInboxSoftMatchConcurrentAdmission(t *testing.T) {
 	s.inbox.Hold()
 	winner := it.Agent.TodoID
 	s.inbox.Release()
-	td, _ := s.todoNow(winner)
+	td, _ := s.book().Now(winner)
 	task.ReservedTodoID = winner
 	if _, err := s.linkPlannedInbox(ctx, "chat", task, td); err != nil {
 		t.Fatalf("idempotent retry: %v", err)
@@ -421,7 +423,7 @@ func TestInboxSoftMatchSurvivesRestart(t *testing.T) {
 	if err != nil || p.Tasks[0].Error != "" || p.Tasks[0].InboxItem != it.ID {
 		t.Fatalf("restart lost match: %+v %v", p, err)
 	}
-	todo, _ := reloaded.todoNow(p.Tasks[0].TodoID)
+	todo, _ := reloaded.book().Now(p.Tasks[0].TodoID)
 	if todo.InboxItem != it.ID {
 		t.Fatal("restart lost task source")
 	}
@@ -443,6 +445,30 @@ func TestInboxSoftMatchMuteAndUnavailableConfig(t *testing.T) {
 	f.inbox.mu.Unlock()
 	if err := s.matchPlannedInbox(ctx, "box", "chat", &task); err != nil || task.InboxItem != "" {
 		t.Fatal("unavailable optional lookup blocked a task or linked a source")
+	}
+}
+
+func TestInboxSoftMatchRefreshSkipsExplicitAndOrdinaryTasks(t *testing.T) {
+	s, f, _ := softTestService(t)
+	f.inbox.mu.Lock()
+	f.inbox.configErr = context.DeadlineExceeded
+	f.inbox.mu.Unlock()
+
+	for _, tc := range []struct {
+		name string
+		task PlanTask
+	}{
+		{"explicit item", PlanTask{InboxItem: "lark:f1:1", InboxHandoff: "op-1"}},
+		{"ordinary task", PlanTask{Title: "Unrelated", Prompt: "Do the work"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := tc.task
+			s.refreshSoftInbox(context.Background(), &task)
+			if task.InboxItem != tc.task.InboxItem || task.InboxHandoff != tc.task.InboxHandoff ||
+				task.InboxMatch != "" || task.InboxMatchText != "" || task.InboxNotice != "" {
+				t.Fatalf("a task without an inferred match changed under config failure: %+v", task)
+			}
+		})
 	}
 }
 

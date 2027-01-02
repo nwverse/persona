@@ -14,6 +14,14 @@ import (
 func okrRoutes(store *okrStore) []workspaceRoute {
 	return []workspaceRoute{
 		{
+			// Cross-direction summary for the default all-directions overview. It lists only active directions with
+			// OKR enabled and never reads per-direction notes, observations or task details.
+			"GET", "/okr/overview",
+			serveWorkspace(store, func(r *http.Request) (any, error) {
+				return store.overview(r.Context())
+			}),
+		},
+		{
 			"GET", "/directions/{id}/okr",
 			serveWorkspace(store, func(r *http.Request) (any, error) {
 				directionID, err := okrPathDirection(r, "")

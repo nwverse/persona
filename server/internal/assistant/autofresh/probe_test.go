@@ -87,13 +87,6 @@ func (h probeHistoryHost) ReadPhysical(_ context.Context, machine, method string
 	return json.Marshal(h.page)
 }
 
-type probeHost struct {
-	fakeHost
-	history *logicalhistory.Component
-}
-
-func (h probeHost) LogicalHistory() *logicalhistory.Component { return h.history }
-
 func TestLiveProbeCountsPastThePageLimit(t *testing.T) {
 	for _, tt := range []struct {
 		name  string
@@ -105,8 +98,8 @@ func TestLiveProbeCountsPastThePageLimit(t *testing.T) {
 		{"older unpositioned items", durablehistory.Page{Items: []proto.Item{{}, {}}}, 2},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			host := probeHost{fakeHost: fakeHost{FakeBase: platformtest.NewBase(t)}, history: logicalhistory.New(probeHistoryHost{t: t, page: tt.page})}
-			component := New(&host)
+			host := fakeHost{FakeBase: platformtest.NewBase(t), history: logicalhistory.New(probeHistoryHost{t: t, page: tt.page})}
+			component := host.component()
 			seg := segmentrotate.NewActiveSegment(segmentrotate.NewRef("server", "physical"), 0, time.Now())
 			policy := (segmentrotate.Config{}).Resolve()
 			if _, items, ok := component.ProbeMetrics(t.Context(), seg, policy); !ok || items != tt.items {

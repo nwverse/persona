@@ -89,7 +89,7 @@ func TestPersonalStageReviewChecksProducedCommit(t *testing.T) {
 	if got == nil {
 		t.Fatal("no review result")
 	}
-	if _, err := Decide(p, *got, time.Now()); err == nil {
+	if _, err := decideClean(p, *got, time.Now()); err == nil {
 		t.Fatal("approved a different commit")
 	}
 }

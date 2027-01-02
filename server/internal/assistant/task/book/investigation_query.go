@@ -24,7 +24,7 @@ func HasChildren(rows map[string]*Todo, id string) bool {
 }
 
 // FollowUpFact projects the closeout facts for a parent/child pair.
-func FollowUpFact(parent, target Todo, hasChildren bool) closeoutgate.FollowUp {
+func FollowUpFact(parent, target Todo, HasChildren bool) closeoutgate.FollowUp {
 	doneWhen, criteria := []string(nil), []db.TodoCriterion(nil)
 	var resumedAt *time.Time
 	if target.Supervision != nil {
@@ -36,7 +36,7 @@ func FollowUpFact(parent, target Todo, hasChildren bool) closeoutgate.FollowUp {
 		target.DoneBy, target.StartError, doneWhen, criteria, target.After, target.DoneAt,
 		target.Cancelled(), target.IsConcern(),
 		target.Supervision != nil && target.Supervision.Supervisor != "").
-		WithBindRoot(parent.PartOf).WithCycleTimes(target.ReopenedAt, resumedAt).WithHasChildren(hasChildren)
+		WithBindRoot(parent.PartOf).WithCycleTimes(target.ReopenedAt, resumedAt).WithHasChildren(HasChildren)
 }
 
 // FindingDoneCovered reports whether a criterion is met or a follow-up row completes it.

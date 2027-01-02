@@ -747,6 +747,7 @@ Without Docker, use system Postgres (Ubuntu postgresql, version 16 tested, local
 | `phone_tools` | iPhone's last declared phone_* tools, visible to Claude even offline |
 | `node_sessions` | Persona-started sessions per machine: pane, launcher, directory. Node uses hub `state.load` / `state.put`, Mac no direct DB. `state.load` reads last 60 days via `node_sessions_started` index (machine_id, started_at), not entire machine history |
 | `mail_accounts` | Nonsensitive JSONB + AES-GCM ciphertext; the manager's `secret.key` excluded from DB |
+| `mail_name_recovery` | Per-installation old Mail display name, normalized mailbox/provider and package provenance for explicit same-account owner recovery; no account ID, credentials, sync or execution settings |
 | interactions | Questions / plans / permissions / terminal interactions and outcomes resolved / dismissed / expired / cancelled. Hub restart cancels leftover pending through partial `interactions_pending` index, no history scan. Completed rows currently retained indefinitely; retention #2615 |
 | `hub_settings` | The hub's own settings: persistent `hub_id`, the user's locale, look, mutes and pins, the managers' default and machine owners (and the machines it took away from a manager that has not let them go yet), mesh records, update settings, the event log and machines handed to the next process |
 | settings | A manager's settings (the assistant, inbox rules, models and launchers, extensions, the computers' engines and warm start) |

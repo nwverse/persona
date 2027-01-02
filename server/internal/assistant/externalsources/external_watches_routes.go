@@ -148,7 +148,7 @@ func (x externalWatchRoutes) pause(rw http.ResponseWriter, r *http.Request, stor
 			x.writeStoreError(rw, err)
 			return
 		}
-		x.service.host.WatchesChanged(ctx)
+		x.service.watchesChanged(ctx)
 	}
 	rw.Header().Set("Cache-Control", "private, no-store")
 	apierr.WriteJSON(rw, assistantwire.ExternalWatchResponse{Watch: x.service.externalWatchView(ctx, x.service.host.RequestLang(r), saved)})
@@ -181,7 +181,7 @@ func (x externalWatchRoutes) resume(rw http.ResponseWriter, r *http.Request, sto
 			x.writeStoreError(rw, err)
 			return
 		}
-		x.service.host.WatchesChanged(ctx)
+		x.service.watchesChanged(ctx)
 	}
 	rw.Header().Set("Cache-Control", "private, no-store")
 	apierr.WriteJSON(rw, assistantwire.ExternalWatchResponse{Watch: x.service.externalWatchView(ctx, x.service.host.RequestLang(r), saved)})
@@ -198,7 +198,7 @@ func (x externalWatchRoutes) delete(rw http.ResponseWriter, r *http.Request, sto
 		x.writeStoreError(rw, err)
 		return
 	}
-	x.service.host.WatchesChanged(ctx)
+	x.service.watchesChanged(ctx)
 	rw.WriteHeader(http.StatusNoContent)
 }
 
@@ -221,6 +221,7 @@ func (c *Component) externalWatchView(ctx context.Context, l i18n.Lang, watch as
 	keywords := slices.Clone(watch.PreFilter.Keywords)
 	mentions := formatWatchMentions(l, watch.PreFilter.Mentions)
 	kinds := slices.Clone(watch.PreFilter.Kinds)
+	tags := cloneWatchTags(watch.PreFilter.Tags)
 	return assistantwire.ExternalWatchView{
 		ID:               watch.ID,
 		Title:            title,
@@ -231,11 +232,13 @@ func (c *Component) externalWatchView(ctx context.Context, l i18n.Lang, watch as
 		Keywords:         keywords,
 		Mentions:         mentions,
 		Kinds:            kinds,
-		MatchSummary:     externalWatchMatchSummary(l, sourceLabel, kinds, senders, keywords, mentions),
+		Tags:             tags,
+		MatchSummary:     externalWatchMatchSummary(l, sourceLabel, kinds, tags, senders, keywords, mentions),
 		OnMatch:          watch.OnMatch,
 		OnMatchLabel:     externalWatchActionLabel(l, watch.OnMatch),
 		Instruction:      strings.TrimSpace(watch.Instruction),
 		AckText:          watch.AckText,
+		DebounceSeconds:  watch.DebounceSeconds,
 		CooldownSeconds:  watch.CooldownSeconds,
 		HasTargetSession: watch.TargetSessionID != "",
 		OneShot:          watch.OneShot,
@@ -339,13 +342,17 @@ func externalWatchPlainSource(l i18n.Lang, ref assistantwire.ExternalRef) (label
 	return base, ""
 }
 
-func externalWatchMatchSummary(l i18n.Lang, sourceLabel string, kinds, senders, keywords, mentions []string) string {
+func externalWatchMatchSummary(l i18n.Lang, sourceLabel string, kinds []string, tags map[string][]string, senders, keywords, mentions []string) string {
 	const prefix = "assistant-external_watches."
 	parts := []string{sourceLabel}
 	hasFilter := false
 	if len(kinds) > 0 {
 		hasFilter = true
 		parts = append(parts, i18n.T(l, prefix+"match_kinds", i18n.Args{"value": strings.Join(kinds, ", ")}))
+	}
+	if formattedTags := formatWatchTags(tags); formattedTags != "" {
+		hasFilter = true
+		parts = append(parts, i18n.T(l, prefix+"match_tags", i18n.Args{"value": formattedTags}))
 	}
 	if len(senders) > 0 {
 		hasFilter = true
@@ -363,6 +370,36 @@ func externalWatchMatchSummary(l i18n.Lang, sourceLabel string, kinds, senders, 
 		parts = append(parts, i18n.T(l, prefix+"match_any"))
 	}
 	return strings.Join(parts, " · ")
+}
+
+func cloneWatchTags(in map[string][]string) map[string][]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(in))
+	for k, vals := range in {
+		out[k] = slices.Clone(vals)
+	}
+	return out
+}
+
+func formatWatchTags(tags map[string][]string) string {
+	if len(tags) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(tags))
+	for k := range tags {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if len(tags[k]) == 0 {
+			continue
+		}
+		parts = append(parts, k+"="+strings.Join(tags[k], "|"))
+	}
+	return strings.Join(parts, ", ")
 }
 
 func externalWatchActionLabel(l i18n.Lang, action assistantwire.ExternalWatchAction) string {

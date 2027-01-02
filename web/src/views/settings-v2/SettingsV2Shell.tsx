@@ -150,6 +150,7 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
   const targetManager = useShownManager();
   const assistantStore = useStore((s) => s.assistant);
   const hubFeatures = useStore((s) => s.features);
+  const readOnlySession = useStore((s) => s.readOnlySession);
   const [verifiedProfile, setVerifiedProfile] = useState<{
     manager: string;
     owner: string;
@@ -568,9 +569,10 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     () =>
       searchV2Settings(query, hasInboxSources, hasWebShells, taskWorkspace, shownFeatures, hasDirectionDecisionsWait, {
         hubFeatures,
+        readOnlySession,
         manager: shownManager,
       }),
-    [query, hasInboxSources, hasWebShells, taskWorkspace, moduleStates, shownFeatures, hasDirectionDecisionsWait, hubFeatures, shownManager],
+    [query, hasInboxSources, hasWebShells, taskWorkspace, moduleStates, shownFeatures, hasDirectionDecisionsWait, hubFeatures, readOnlySession, shownManager],
   );
 
   // When "Modified only" or Settings search is active on an explicit ?manager= that differs from the global

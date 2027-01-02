@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>录演示：示例页面</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f8fafc; --card:#fff; --ink:#0f172a; --dim:#64748b; --line:#e2e8f0; --blue:#2563eb; --soft:#eff6ff; --ok:#15803d }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0b1220; --card:#111c30; --ink:#f1f5f9; --dim:#94a3b8; --line:#263449; --blue:#60a5fa; --soft:#172642; --ok:#4ade80 } }
+  * { box-sizing:border-box }
+  body { margin:0; background:var(--bg); color:var(--ink); font:18px/1.6 system-ui,"PingFang SC","Noto Sans CJK SC","Noto Sans SC",sans-serif }
+  header { position:sticky; top:0; z-index:2; display:flex; align-items:center; gap:28px; padding:14px 56px; background:var(--card); border-bottom:1px solid var(--line) }
+  header b { font-size:20px; margin-right:auto }
+  header a { color:var(--dim); text-decoration:none }
+  main { max-width:1120px; margin:0 auto; padding:36px 24px 80px }
+  h1 { font-size:38px; line-height:1.25; margin:0 0 6px } h2 { font-size:26px; margin:56px 0 14px }
+  p { margin:0 0 14px; color:var(--dim) }
+  .two { display:grid; grid-template-columns:1fr 1fr; gap:24px; align-items:start }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:22px }
+  label { display:block; font-weight:600; margin-bottom:6px }
+  input { width:100%; font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:9px; padding:10px 12px; margin-bottom:16px }
+  input:focus { outline:3px solid color-mix(in srgb, var(--blue) 35%, transparent); border-color:var(--blue) }
+  button { font:inherit; font-weight:600; border:1px solid var(--line); background:var(--card); color:var(--ink); border-radius:9px; padding:9px 18px; cursor:pointer }
+  button:hover { border-color:var(--blue) } button.main { background:#2563eb; border-color:#2563eb; color:#fff } button:disabled { opacity:.45; cursor:default }
+  button[aria-pressed=true] { background:var(--soft); border-color:var(--blue); color:var(--blue) }
+  .row { display:flex; gap:10px; flex-wrap:wrap }
+  pre { margin:0; font:15px/1.65 ui-monospace,Menlo,"DejaVu Sans Mono",monospace; white-space:pre-wrap }
+  pre i { font-style:normal; color:var(--blue) }
+  .bar { height:10px; border-radius:5px; background:var(--line); overflow:hidden; margin:14px 0 } .bar i { display:block; height:100%; width:0; background:#2563eb }
+  .done { color:var(--ok); font-weight:600 }
+  .grid { display:grid; grid-template-columns:repeat(4,1fr); gap:12px }
+  .shot { border:1px solid var(--line); border-radius:9px; overflow:hidden; font-size:14px; background:var(--card) } .shot div { height:74px; background:var(--soft); display:grid; place-items:center; font-size:22px; font-weight:700; color:var(--blue) } .shot span { display:block; padding:5px 9px; color:var(--dim) }
+  [hidden] { display:none !important }
+</style>
+<header><b>录演示</b><a href="#write">写脚本</a><a href="#check">检查</a><a href="#where">在哪录</a></header>
+<main>
+  <h1>一条命令，录一段网页演示</h1>
+  <p>下面都是编出来的示例数据，不连任何网站。</p>
+  <div class="two" id="write">
+    <form class="card" onsubmit="return false">
+      <label for="title">演示标题</label>
+      <input id="title" autocomplete="off" placeholder="这段演示讲什么">
+      <label for="say">这一步的字幕</label>
+      <input id="say" autocomplete="off" placeholder="观众会在画面下方读到">
+      <label>要录的动作</label>
+      <div class="row" id="acts"><button type="button">打开</button><button type="button">点击</button><button type="button">输入</button><button type="button">滚动</button></div>
+    </form>
+    <div class="card"><pre id="code"></pre></div>
+  </div>
+  <div class="card" style="margin-top:24px">
+    <div class="row" style="align-items:center"><button class="main" id="run">开始录制</button><span id="state">按 Ctrl + Enter 也可以</span></div>
+    <div class="bar"><i id="bar"></i></div>
+    <div id="done" class="done" hidden>录好了：74 秒，4.1 MB，没有扫到敏感文字</div>
+  </div>
+  <section id="check"><h2>录完先检查</h2><p>拼图从成片里取，每一步一张。</p><div class="grid" id="sheet"></div></section>
+  <section id="where"><h2>换一台电脑录</h2><p>同一个脚本，步骤和字幕都一样。</p>
+    <div class="two"><div class="card"><label>选一台电脑</label><div class="row" id="pcs"><button type="button">书房的 Mac</button><button type="button">机房的 Linux</button></div></div>
+    <div class="card"><pre id="pc">还没有选电脑</pre></div></div></section>
+</main>
+<script>
+  const $ = id => document.getElementById(id), esc = s => s.replace(/[&<]/g, c => ({'&': '&amp;', '<': '&lt;'})[c]);
+  let act = '打开';
+  const kinds = {'打开': ['open', 'https://example.com/'], '点击': ['click', 'text=保存'], '输入': ['type', '春季计划'], '滚动': ['scroll', '#list']};
+  const show = () => { const [k, v] = kinds[act]; $('code').innerHTML = `{\n  <i>"title"</i>: "${esc($('title').value)}",\n  <i>"size"</i>: "1280x800",\n  <i>"steps"</i>: [\n    { <i>"${k}"</i>: "${v}",\n      <i>"say"</i>: "${esc($('say').value)}" }\n  ]\n}`; };
+  for (const b of $('acts').children) b.onclick = () => { act = b.textContent; for (const o of $('acts').children) o.ariaPressed = o === b; show(); };
+  $('title').oninput = $('say').oninput = show; show();
+  let running = false;
+  const go = () => {
+    if (running) return; running = true; $('run').disabled = true; $('state').textContent = '正在录制…'; $('done').hidden = true;
+    const t0 = performance.now();
+    const step = t => { const p = Math.min(1, (t - t0) / 2500); $('bar').style.width = p * 100 + '%'; if (p < 1) return requestAnimationFrame(step); running = false; $('run').disabled = false; $('state').textContent = '完成'; $('done').hidden = false; };
+    requestAnimationFrame(step);
+  };
+  $('run').onclick = go;
+  addEventListener('keydown', e => { if (e.ctrlKey && e.key === 'Enter') go(); });
+  ['打开网页', '写标题', '写字幕', '选动作', '开始录', '等它完成', '看拼图', '选电脑'].forEach((n, i) => $('sheet').insertAdjacentHTML('beforeend', `<div class="shot"><div>${i + 1}</div><span>${n}</span></div>`));
+  for (const b of $('pcs').children) b.onclick = () => { for (const o of $('pcs').children) o.ariaPressed = o === b; $('pc').textContent = `在「${b.textContent}」上录\ndemo-recorder record demo.json\n视频自动回到对话里`; };
+</script>
+</html>

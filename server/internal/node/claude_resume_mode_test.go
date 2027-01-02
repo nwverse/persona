@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -30,7 +31,7 @@ func TestClaudeResumeArgvKeepsPermissionMode(t *testing.T) {
 		{"plan then acceptEdits", proto.ModePlan, "acceptEdits", " --resume " + startID + " --permission-mode plan --settings"},
 		{"no mode", "", "", " --resume " + startID + " --settings"},
 	} {
-		argv, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "claude", Settings: "/s.json", Mode: tc.mode, PlanThen: tc.planThen}, startID)
+		argv, ok := n.claudeResumeArgv(termherdr.Launch{Launcher: "claude", Settings: "/s.json", Mode: tc.mode, PlanThen: tc.planThen}, startID)
 		if !ok || !strings.Contains(argv[1], tc.want) {
 			t.Errorf("%s: argv %q, want it to contain %q", tc.name, argv, tc.want)
 		}
@@ -38,7 +39,7 @@ func TestClaudeResumeArgvKeepsPermissionMode(t *testing.T) {
 			t.Errorf("%s: a mode no one picked: %q", tc.name, argv)
 		}
 	}
-	for _, bad := range []claudeLaunch{{Launcher: "claude", Mode: "bypassPermissions; id"}, {Launcher: "claude", Mode: "plan", PlanThen: "x y"}} {
+	for _, bad := range []termherdr.Launch{{Launcher: "claude", Mode: "bypassPermissions; id"}, {Launcher: "claude", Mode: "plan", PlanThen: "x y"}} {
 		if argv, ok := n.claudeResumeArgv(bad, startID); ok {
 			t.Errorf("unknown mode %+v accepted: %q", bad, argv)
 		}
@@ -92,7 +93,7 @@ func TestRunningPersonaClaudeResumesWithItsLiveReplies(t *testing.T) {
 	hooks, live := filepath.Join(n.dir, "claude-hooks"), filepath.Join(n.dir, liveRepliesDir)
 	for id, skip := range map[string]bool{startID: true, sidB: false} {
 		recordtest.Put(n.state, id, recordtest.Row{Pane: "w1:p2", Launcher: "claude", Cwd: home, StartedAt: time.Now(), DispatchReadonly: true, SkipLiveReplies: skip})
-		u := n.claimResumes([]host.Agent{{Agent: "claude", PaneID: "w1:p2", Cwd: home, AgentSession: &host.AgentSession{Kind: "id", Value: id}}}).Starts()[0]
+		u := n.browser().ClaimResumes([]host.Agent{{Agent: "claude", PaneID: "w1:p2", Cwd: home, AgentSession: &host.AgentSession{Kind: "id", Value: id}}}, &n.launches, n.agyConversation).Starts()[0]
 		spec, _ := u.Launch()
 		spec, err := n.resolveClaudeResume(context.WithValue(t.Context(), claudePluginsChecked{}, "2.1.150"), u, spec)
 		mustNoErr(t, err)
@@ -112,7 +113,7 @@ func TestClaudeResumeFollowsItsMode(t *testing.T) {
 	n, f, home := herdrNode(t)
 	launch := n.hosts.Get(host.Herdr).(*herdrHost)
 	recordtest.Put(n.state, startID, recordtest.Row{Pane: "w1:p2", Launcher: "work_claude", Cwd: home, StartedAt: time.Now(), AppMode: proto.ModeBypass, AppModeExplicit: true})
-	spec := claudeLaunch{Launcher: "work_claude", Settings: filepath.Join(personaDir(home), "claude-settings.json"), Mode: proto.ModeBypass}
+	spec := termherdr.Launch{Launcher: "work_claude", Settings: filepath.Join(personaDir(home), "claude-settings.json"), Mode: proto.ModeBypass}
 	n.holdResume(context.Background(), launch, "w1:p2", startID, spec)
 	waitCalls(t, f, "pane.report_agent_session", 1)
 	waitReports(n, "w1:p2")
@@ -121,12 +122,12 @@ func TestClaudeResumeFollowsItsMode(t *testing.T) {
 	}
 
 	f.reset()
-	n.followClaudeResumeMode(startID, proto.ModeBypass, false) // the same mode: nothing to say
+	n.FollowClaudeResumeMode(startID, proto.ModeBypass, false) // the same mode: nothing to say
 	waitReports(n, "w1:p2")
 	if got := f.trace("pane.report_agent_session"); len(got) != 0 {
 		t.Fatalf("reported the same mode again: %v", got)
 	}
-	n.followClaudeResumeMode(startID, "acceptEdits", false) // shift+tab at the computer, seen by a hook
+	n.FollowClaudeResumeMode(startID, "acceptEdits", false) // shift+tab at the computer, seen by a hook
 	waitCalls(t, f, "pane.report_agent_session", 1)
 	waitReports(n, "w1:p2")
 	if got := f.trace("pane.report_agent_session"); len(got) != 1 || !strings.Contains(got[0], "--permission-mode acceptEdits") ||
@@ -136,8 +137,8 @@ func TestClaudeResumeFollowsItsMode(t *testing.T) {
 	if st, _ := recordtest.Get(n.state, startID); st.AppMode != "acceptEdits" || !st.AppModeExplicit {
 		t.Fatalf("record %+v, want acceptEdits kept for a node restart", st)
 	}
-	n.followClaudeResumeMode(startID, "not-a-mode", true)
-	n.followClaudeResumeMode(sidB, proto.ModeBypass, true) // no launch of Persona's
+	n.FollowClaudeResumeMode(startID, "not-a-mode", true)
+	n.FollowClaudeResumeMode(sidB, proto.ModeBypass, true) // no launch of Persona's
 	waitReports(n, "w1:p2")
 	if got := f.trace("pane.report_agent_session"); len(got) != 1 {
 		t.Fatalf("an unknown mode or another session reported: %v", got)
@@ -146,11 +147,11 @@ func TestClaudeResumeFollowsItsMode(t *testing.T) {
 	// A Claude started without a mode: a hook does not give it one, the owner's pick from Persona does.
 	const plain = "33333333-2222-4333-8444-555555555555"
 	recordtest.Put(n.state, plain, recordtest.Row{Pane: "w1:p4", Launcher: "work_claude", Cwd: home, StartedAt: time.Now()})
-	n.holdResume(context.Background(), launch, "w1:p4", plain, claudeLaunch{Launcher: "work_claude", Settings: spec.Settings})
+	n.holdResume(context.Background(), launch, "w1:p4", plain, termherdr.Launch{Launcher: "work_claude", Settings: spec.Settings})
 	waitCalls(t, f, "pane.report_agent_session", 2)
 	waitReports(n, "w1:p4")
 	f.reset()
-	n.followClaudeResumeMode(plain, proto.ModeBypass, false)
+	n.FollowClaudeResumeMode(plain, proto.ModeBypass, false)
 	waitReports(n, "w1:p4")
 	if got := f.trace("pane.report_agent_session"); len(got) != 0 {
 		t.Fatalf("a hook escalated a launch without a mode: %v", got)
@@ -158,7 +159,7 @@ func TestClaudeResumeFollowsItsMode(t *testing.T) {
 	if st, _ := recordtest.Get(n.state, plain); st.AppMode != "" || st.AppModeExplicit {
 		t.Fatalf("record %+v escalated", st)
 	}
-	n.followClaudeResumeMode(plain, "acceptEdits", true)
+	n.FollowClaudeResumeMode(plain, "acceptEdits", true)
 	waitCalls(t, f, "pane.report_agent_session", 1)
 	waitReports(n, "w1:p4")
 	if got := f.trace("pane.report_agent_session"); len(got) != 1 || !strings.Contains(got[0], "--permission-mode acceptEdits") {
@@ -171,7 +172,7 @@ func TestClaudeResumeFollowsItsMode(t *testing.T) {
 func TestClaudeResumeRecordLeavesTheTranscriptMode(t *testing.T) {
 	n, home := testNode(t)
 	recordtest.Put(n.state, startID, recordtest.Row{Pane: "w1:p2", Launcher: "work_claude", Cwd: home, AppMode: proto.ModeBypass, AppModeExplicit: true})
-	n.bindPaneSeen("w1:p2", sidB, time.Now) // also once another session has its pane
+	n.BindPaneSeen("w1:p2", sidB, time.Now) // also once another session has its pane
 	if mode, _ := n.currentModes(startID, quickMeta{mode: "acceptEdits", modeAt: time.Now()}); mode != "acceptEdits" {
 		t.Fatalf("mode %q, want the transcript's", mode)
 	}

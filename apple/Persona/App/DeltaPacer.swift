@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// How often a chat draws its streamed reply. The hub sends a delta every 80 ms with the whole text so far; drawing
 /// each one re-laid the reply 12 times a second while it streamed. The first delta of a pause draws at once, then at

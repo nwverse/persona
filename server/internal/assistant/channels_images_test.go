@@ -107,7 +107,7 @@ func TestChannelAnswerSendsPicturesFromThisComputer(t *testing.T) {
 			answer, ctx := strings.ReplaceAll(cmp.Or(c.answer, "图在下面。\n\n![图表](PATH)"), "PATH", path), context.Background()
 			var err error
 			if c.push {
-				err = s.channelSend(ctx, "examplechat", "push-1", answer, channel.OutPush, "")
+				err = (channelPorts{s}).Send(ctx, "examplechat", "push-1", answer, channel.OutPush, "")
 			} else {
 				ext := channel.Message{ID: "m1", ChatID: string(c.kind), ChatKind: c.kind}.PluginRunExt(channel.View{Kind: c.chat})
 				err = extensionSink{s: s, id: "examplechat"}.answer(ctx, &channel.Run{ID: "r1", MachineID: "server", Ext: ext}, answer, "", 0, false, false, "")

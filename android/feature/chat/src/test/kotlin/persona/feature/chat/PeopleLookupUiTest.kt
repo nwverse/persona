@@ -46,6 +46,7 @@ import persona.core.contracts.api.PeopleLookupActionKind
 import persona.core.contracts.api.PeopleLookupCard
 import persona.core.contracts.api.PeopleLookupField
 import persona.core.contracts.api.PeopleLookupPersonID
+import persona.core.contracts.api.PeopleLookupPrefix
 import persona.core.contracts.api.PeopleLookupStore
 import persona.core.contracts.api.PeopleLookupUserID
 import persona.core.contracts.api.ResolvedPerson
@@ -67,6 +68,7 @@ class PeopleLookupUiTest {
         initial: Map<String, ResolvedPerson>,
         private val cardResult: PeopleLookupCard? = null,
         private val openedConversationId: String = "conv_99",
+        private val declaredPrefixes: Set<PeopleLookupPrefix> = emptySet(),
     ) : PeopleLookupStore {
         override val scopeKey: String = "test-hub"
         override val revision = MutableStateFlow(1L)
@@ -74,6 +76,8 @@ class PeopleLookupUiTest {
         val openedChats = mutableListOf<Pair<MessagingSourceID, PeopleLookupUserID>>()
         val cardRequests = mutableListOf<PeopleLookupPersonID>()
         private val entries = LinkedHashMap(initial)
+
+        override fun prefixes(): Set<PeopleLookupPrefix> = declaredPrefixes
 
         override fun ask(queries: Collection<String>) {
             askedBatches += queries.toList()
@@ -158,11 +162,15 @@ class PeopleLookupUiTest {
     )
 
     @Test fun doesNotQueryWhileStreamingAndRendersPillsOnceSettled() {
-        val store = FakePeopleStore(mapOf("alice_chen" to alice, "@bob.42" to bob))
+        val dirPerson = alice.copy(query = "dir:octocat", id = PeopleLookupPersonID("u_dir_octo"), name = "Dir Octocat")
+        val store = FakePeopleStore(
+            initial = mapOf("alice_chen" to alice, "@bob.42" to bob, "dir:octocat" to dirPerson),
+            declaredPrefixes = setOf(PeopleLookupPrefix.parse("dir")),
+        )
         val openedPeople = mutableListOf<ResolvedPerson>()
         val host = PeopleLookupHost(store = store, onOpenPerson = { openedPeople += it })
         var streaming by mutableStateOf(true)
-        val md = "Please review with `alice_chen` and @bob.42 while keeping `useState` as code."
+        val md = "Please review with `alice_chen`, `dir:octocat`, and @bob.42 while keeping `useState` and `localhost:8080` as code."
 
         rule.setContent {
             PersonaTheme(darkTheme = false, reduceMotion = true, style = AppStyle.Brief) {
@@ -179,12 +187,13 @@ class PeopleLookupUiTest {
         streaming = false
         rule.waitForIdle()
         assertTrue("Expected lookup after streaming ends", store.askedBatches.isNotEmpty())
-        assertTrue(store.askedBatches.flatten().containsAll(listOf("alice_chen", "@bob.42")))
-        assertTrue(store.askedBatches.flatten().none { it == "useState" })
+        assertTrue(store.askedBatches.flatten().containsAll(listOf("alice_chen", "dir:octocat", "@bob.42")))
+        assertTrue(store.askedBatches.flatten().none { it == "useState" || it == "localhost:8080" })
 
         // Alternate text carries display name rather than raw handle.
         rule.waitUntil(5_000) {
             rule.onAllNodesWithText("Alice Chen", substring = true).fetchSemanticsNodes().isNotEmpty() &&
+                rule.onAllNodesWithText("Dir Octocat", substring = true).fetchSemanticsNodes().isNotEmpty() &&
                 rule.onAllNodesWithText("Bob Lin", substring = true).fetchSemanticsNodes().isNotEmpty()
         }
         // Tapping an inline person pill must invoke onOpenPerson with the resolved person.

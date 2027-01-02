@@ -83,7 +83,7 @@ func catalogMachine(h *Hub, mid string, node *catalogNode, sessions ...proto.Ses
 		node.done = make(chan struct{})
 		m.peer = node
 	}
-	h.machines, h.byID[mid] = append(h.machines, m), m
+	h.reg().AddRosterMachine(mid, m)
 	return m
 }
 

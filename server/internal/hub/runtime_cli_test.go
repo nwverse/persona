@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"io"
 	"log"
 	"net/http"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -139,7 +139,7 @@ func postCLI(t *testing.T, srv *httptest.Server, body string) (int, map[string]a
 // command and caller, never with its arguments.
 func TestRuntimeCLIGoesToThePhone(t *testing.T) {
 	h, srv, logs := runtimeCLIServer(t)
-	phone := dialPhone(t, h, srv, false, []string{"phone_contacts", runtimeCLITool}, func(args map[string]any) (string, bool) {
+	phone := dialPhone(t, h, srv, false, []string{"phone_contacts", httpauth.RuntimeCLITool}, func(args map[string]any) (string, bool) {
 		b, _ := json.Marshal(map[string]any{"ok": true, "cmd": args["cmd"], "args": args["args"], "tab": "chats"})
 		return string(b), false
 	})
@@ -151,7 +151,7 @@ func TestRuntimeCLIGoesToThePhone(t *testing.T) {
 		t.Fatalf("args did not reach the phone: %v", got)
 	}
 	call := <-phone.calls
-	if call["name"] != runtimeCLITool {
+	if call["name"] != httpauth.RuntimeCLITool {
 		t.Fatalf("tool_call %v", call)
 	}
 	l := logs.String()
@@ -167,19 +167,19 @@ func TestRuntimeCLIGoesToThePhone(t *testing.T) {
 func TestRuntimeCLIIsNotAnAgentTool(t *testing.T) {
 	h, srv, _ := runtimeCLIServer(t)
 	called := make(chan bool, 1)
-	dialPhone(t, h, srv, false, []string{"phone_contacts", runtimeCLITool}, func(map[string]any) (string, bool) {
+	dialPhone(t, h, srv, false, []string{"phone_contacts", httpauth.RuntimeCLITool}, func(map[string]any) (string, bool) {
 		called <- true
 		return `{"ok":true}`, false
 	})
 	for _, tool := range h.mcpTools(true) {
-		if tool.Name == runtimeCLITool {
+		if tool.Name == httpauth.RuntimeCLITool {
 			t.Fatal("phone_runtime_cli is in the agents' tool list")
 		}
 	}
 	if !hasTool(h.mcpTools(false), "phone_contacts") {
 		t.Fatal("the phone's other tools are still there")
 	}
-	res := h.callTool(context.Background(), "server", runtimeCLITool, json.RawMessage(`{"cmd":"state"}`))
+	res := h.callTool(context.Background(), "server", httpauth.RuntimeCLITool, json.RawMessage(`{"cmd":"state"}`))
 	if !res.IsError {
 		t.Fatalf("an agent's call went through: %+v", res)
 	}
@@ -210,14 +210,16 @@ func TestRuntimeCLIPhoneOffline(t *testing.T) {
 // general rule for answer-only writes.
 func TestRuntimeCLIAnswerOnlyRefused(t *testing.T) {
 	h, srv, _ := runtimeCLIServer(t)
-	dialPhone(t, h, srv, false, []string{runtimeCLITool}, func(map[string]any) (string, bool) { return `{"ok":true}`, false })
+	dialPhone(t, h, srv, false, []string{httpauth.RuntimeCLITool}, func(map[string]any) (string, bool) { return `{"ok":true}`, false })
 	if httpauth.Allowed(principal{ID: "dev_watch", Role: roleAnswer}.Role, http.MethodPost, "/api/v1/phone/runtime-cli") {
 		t.Fatal("an answer-only device may post to the runtime CLI")
 	}
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/phone/runtime-cli", strings.NewReader(`{"cmd":"state"}`))
 	req = req.WithContext(context.WithValue(req.Context(), principalKey{}, principal{ID: "dev_watch", Role: roleAnswer}))
 	w := httptest.NewRecorder()
-	h.runtimeCLI(w, req)
+	mux := http.NewServeMux()
+	h.runtimeCLIRoutes(mux)
+	mux.ServeHTTP(w, req)
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("answer-only: %d %s", w.Code, w.Body)
 	}
@@ -226,7 +228,7 @@ func TestRuntimeCLIAnswerOnlyRefused(t *testing.T) {
 // A phone that does not answer in time: 504; one whose app says the call failed: 502.
 func TestRuntimeCLITimeoutAndFailure(t *testing.T) {
 	h, srv, _ := runtimeCLIServer(t)
-	dialPhone(t, h, srv, false, []string{runtimeCLITool}, nil)
+	dialPhone(t, h, srv, false, []string{httpauth.RuntimeCLITool}, nil)
 	start := time.Now()
 	code, got := postCLI(t, srv, `{"cmd":"settle","timeout":0.3}`)
 	if code != http.StatusGatewayTimeout || got["ok"] != false || time.Since(start) > 3*time.Second {
@@ -234,7 +236,7 @@ func TestRuntimeCLITimeoutAndFailure(t *testing.T) {
 	}
 
 	h2, srv2, _ := runtimeCLIServer(t)
-	dialPhone(t, h2, srv2, false, []string{runtimeCLITool}, func(map[string]any) (string, bool) { return "the CLI is off", true })
+	dialPhone(t, h2, srv2, false, []string{httpauth.RuntimeCLITool}, func(map[string]any) (string, bool) { return "the CLI is off", true })
 	if code, got := postCLI(t, srv2, `{"cmd":"state"}`); code != http.StatusBadGateway || got["error"] != "the CLI is off" {
 		t.Fatalf("app error: %d %v", code, got)
 	}
@@ -243,11 +245,11 @@ func TestRuntimeCLITimeoutAndFailure(t *testing.T) {
 // With a real iPhone and a simulator both offering it, the real iPhone takes the call.
 func TestRuntimeCLIPrefersTheRealPhone(t *testing.T) {
 	h, srv, _ := runtimeCLIServer(t)
-	dialPhone(t, h, srv, true, []string{runtimeCLITool}, func(map[string]any) (string, bool) { return `{"ok":true,"who":"sim"}`, false })
+	dialPhone(t, h, srv, true, []string{httpauth.RuntimeCLITool}, func(map[string]any) (string, bool) { return `{"ok":true,"who":"sim"}`, false })
 	if _, got := postCLI(t, srv, `{"cmd":"state"}`); got["who"] != "sim" {
 		t.Fatalf("only a simulator: %v", got)
 	}
-	dialPhone(t, h, srv, false, []string{runtimeCLITool}, func(map[string]any) (string, bool) { return `{"ok":true,"who":"phone"}`, false })
+	dialPhone(t, h, srv, false, []string{httpauth.RuntimeCLITool}, func(map[string]any) (string, bool) { return `{"ok":true,"who":"phone"}`, false })
 	if _, got := postCLI(t, srv, `{"cmd":"state"}`); got["who"] != "phone" {
 		t.Fatalf("with a real iPhone: %v", got)
 	}
@@ -257,7 +259,7 @@ func TestRuntimeCLIPrefersTheRealPhone(t *testing.T) {
 // (no agent's phone_* call goes to it, as before, when the app is launched for automation).
 func TestRuntimeCLIAloneIsNotThePhone(t *testing.T) {
 	h, srv, _ := runtimeCLIServer(t)
-	dialPhone(t, h, srv, true, []string{runtimeCLITool}, func(map[string]any) (string, bool) { return `{"ok":true}`, false })
+	dialPhone(t, h, srv, true, []string{httpauth.RuntimeCLITool}, func(map[string]any) (string, bool) { return `{"ok":true}`, false })
 	if h.phoneClient() != nil {
 		t.Fatal("a runtime-CLI-only app became the phone")
 	}

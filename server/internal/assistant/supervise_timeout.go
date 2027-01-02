@@ -4,10 +4,11 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"slices"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 )
 
 // supervisorRelayEscalateAfter bounds how long an actionable supervision relay waits for an assigned Assistant

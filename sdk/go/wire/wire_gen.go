@@ -7298,6 +7298,9 @@ type ConnectorAction struct {
 	Format string `json:"format,omitempty"`
 	// Optional canonical outbound message preview for the approval card.
 	Preview *ApprovalMessagePreview `json:"preview,omitempty"`
+	// Optional additive declaration of the write's outbound review state. The server authenticates the declaration and
+	// resolves the final state; absent or unrecognized values decode as unknown and fail closed.
+	OutboundReviewState OutboundReviewState `json:"outbound_review_state,omitempty"`
 }
 
 // ConnectorDescribeResult: actions.describe: the card's action and its full content. No network; an error refuses the
@@ -7310,6 +7313,37 @@ type ConnectorDescribeResult struct {
 	// Optional short-lived single-use credential returned only when approval_protocol was negotiated and the extension's
 	// own guard checks passed. Ignored unless the hub also authorizes guarded auto-confirm for this call.
 	AutoConfirm *ConnectorAutoConfirm `json:"auto_confirm,omitempty"`
+	// Optional additive declaration of the write's outbound review state. The server authenticates the declaration and
+	// resolves the final state; absent or unrecognized values decode as unknown and fail closed.
+	OutboundReviewState OutboundReviewState `json:"outbound_review_state,omitempty"`
+}
+
+// OutboundReviewState: the outbound review state of a connector write. message means the body must come from the
+// canonical message preview; external_operation_complete means a complete non-message operation whose untruncated
+// summary describes it; external_operation_incomplete means the summary omits or truncates approval-critical details;
+// opaque_agent_proxy wraps an opaque agent or proxy; unknown is any absent or unrecognized declaration. Every
+// non-message state fails closed.
+// A value this side does not know keeps its raw string and is not Valid.
+type OutboundReviewState string
+
+const (
+	OutboundReviewStateMessage                     OutboundReviewState = "message"
+	OutboundReviewStateExternalOperationComplete   OutboundReviewState = "external_operation_complete"
+	OutboundReviewStateExternalOperationIncomplete OutboundReviewState = "external_operation_incomplete"
+	OutboundReviewStateOpaqueAgentProxy            OutboundReviewState = "opaque_agent_proxy"
+	OutboundReviewStateUnknown                     OutboundReviewState = "unknown"
+)
+
+// OutboundReviewStates are the values of OutboundReviewState, in order.
+var OutboundReviewStates = []OutboundReviewState{OutboundReviewStateMessage, OutboundReviewStateExternalOperationComplete, OutboundReviewStateExternalOperationIncomplete, OutboundReviewStateOpaqueAgentProxy, OutboundReviewStateUnknown}
+
+// Valid reports whether v is one of OutboundReviewStates.
+func (v OutboundReviewState) Valid() bool {
+	switch v {
+	case OutboundReviewStateMessage, OutboundReviewStateExternalOperationComplete, OutboundReviewStateExternalOperationIncomplete, OutboundReviewStateOpaqueAgentProxy, OutboundReviewStateUnknown:
+		return true
+	}
+	return false
 }
 
 // ApprovalMessagePreview: canonical preview of the message an outward write sends; all fields are optional and an
@@ -10316,10 +10350,12 @@ type KBUpdateParams struct {
 	// Confirmed facts automatic writes cannot replace; an empty string clears them.
 	Pinned *string `json:"pinned,omitempty"`
 	// Whether an importance / relevance given here is kept from automatic tagging (default true).
-	Lock           *bool    `json:"lock,omitempty"`
-	RemovePeople   []string `json:"remove_people,omitempty"`
-	RemoveChats    []string `json:"remove_chats,omitempty"`
-	RemoveAliases  []string `json:"remove_aliases,omitempty"`
+	Lock          *bool    `json:"lock,omitempty"`
+	RemovePeople  []string `json:"remove_people,omitempty"`
+	RemoveChats   []string `json:"remove_chats,omitempty"`
+	RemoveAliases []string `json:"remove_aliases,omitempty"`
+	// A project's code directories to take off, as in dirs.
+	RemoveDirs     []string `json:"remove_dirs,omitempty"`
 	RemoveProjects []string `json:"remove_projects,omitempty"`
 	Name           string   `json:"name,omitempty"`
 	// A project's: short or long.
@@ -14235,6 +14271,12 @@ type MemoryEntriesResult struct {
 	// section is limited to 4096 bytes, including when this field is omitted or zero. Entries past it are left out, the
 	// most important kept.
 	StandingBytes int `json:"standing_bytes,omitempty"`
+	// Optional ordering promise for this page: true means every standing entry on this page precedes every non-standing
+	// entry and all earlier pages contained only standing entries. The manager may then stop following cursors at the
+	// first non-standing row, or at the end of the entries, because later pages cannot add a standing row. Omitted or
+	// false gives no such promise and the manager keeps the normal full pagination. Older hubs ignore this unknown
+	// field.
+	StandingFirst bool `json:"standing_first,omitempty"`
 }
 
 // MemoryEntry: one entry as the program keeps it. Only an active entry is carried; the others may be answered (so a

@@ -54,6 +54,7 @@ func (c *Component) archivedAgyChanged(ctx context.Context, st PageStore, h *db.
 // the old generation. Subsequent writes are fenced against the replacement. A stopped repair
 // leaves only the coverage actually read, so later ordinary reads can fill the remaining ranges.
 func (c *Component) RetainArchived(ctx context.Context, st PageStore, h *db.ConversationHistory, generation string) error {
+	ctx = withHistoryBackgroundRead(ctx)
 	previous := *h
 	after := 0
 	for ctx.Err() == nil {

@@ -47,7 +47,8 @@ type publicState struct {
 	// testPlaintext is an already-bound listener injected by a test. serveHTTP takes ownership of it as it does of a
 	// listener it opened itself; nil keeps the production bind unchanged.
 	testPlaintext net.Listener
-	proxy         *proxyPolicy // security.proxy_protocol, read by startPublic
+	proxy         *httpauth.ProxyProtocolPolicy    // security.proxy_protocol, read by startPublic
+	trustedProxy  *httpauth.ProxyAssertionVerifier // security.trusted_proxy, compiled by startPublic
 	proxyLog      proxyLog
 	addresses     addressSource
 	endpoints     []Endpoint
@@ -101,16 +102,26 @@ func (h *Hub) startPublic(ctx context.Context) error {
 	if err := artifactowner.ValidateConfig(h.cfg.Artifacts, artifactHost{h: h}.ConfigView()); err != nil {
 		return err
 	}
-	proxy, err := h.cfg.Security.ProxyProtocol.policy()
+	proxy, err := h.cfg.Security.ProxyProtocol.Policy()
 	if err != nil {
 		return err
 	}
 	h.public.proxy = proxy
 	if proxy != nil {
 		h.logf("hub: PROXY protocol %s", proxy)
-		if proxy.tls && !proxy.http && h.cfg.Public.TLSListen == "" {
+		if proxy.OnTLS() && !proxy.OnHTTP() && h.cfg.Public.TLSListen == "" {
 			h.logf("hub: security.proxy_protocol is for the TLS listener, and public.tls_listen is not set: no header is read")
 		}
+	}
+	trustedProxy, err := httpauth.NewProxyAssertionVerifier(h.cfg.Security.TrustedProxy, h.proofNow)
+	if err != nil {
+		return err
+	}
+	h.public.mu.Lock()
+	h.public.trustedProxy = trustedProxy
+	h.public.mu.Unlock()
+	if trustedProxy != nil {
+		h.logf("hub: trusted proxy assertions enabled (%s)", trustedProxy)
 	}
 	var ln net.Listener
 	var activated bool
@@ -146,7 +157,7 @@ func (h *Hub) startPublic(ctx context.Context) error {
 			}
 		}
 		// The PROXY header comes before the TLS handshake: the TLS server reads through it.
-		ln = h.proxyListener(ln, func(p *proxyPolicy) bool { return p.tls })
+		ln = h.proxyListener(ln, func(p *httpauth.ProxyProtocolPolicy) bool { return p.OnTLS() })
 		h.public.listener = ln
 		h.public.server = newHubHTTPServer(h.cfg.Public.TLSListen, nil)
 		h.public.server.ErrorLog = log.New(&handshakeNoise{logf: h.logf}, "", 0)
@@ -380,7 +391,7 @@ func (h *Hub) serveHTTP(ctx context.Context) error {
 	handler := hubedge.IdleBodies(h.routes()) // a body that stops coming is answered and let go (bodyidle.go)
 	plain := newHubHTTPServer(h.cfg.Listen, handler)
 	plain.BaseContext = func(net.Listener) context.Context { return requestCtx }
-	if p := h.public.proxy; p != nil && p.public {
+	if p := h.public.proxy; p != nil && p.IsPublic() {
 		plain.ConnContext = publicProxyConnContext
 	}
 	errs := make(chan error, 2)
@@ -403,7 +414,7 @@ func (h *Hub) serveHTTP(ctx context.Context) error {
 	if activated {
 		h.logf("hub: listening on the socket systemd passed (%s): restarts refuse no connection", ln.Addr())
 	}
-	ln = h.proxyListener(ln, func(p *proxyPolicy) bool { return p.http })
+	ln = h.proxyListener(ln, func(p *httpauth.ProxyProtocolPolicy) bool { return p.OnHTTP() })
 	servers = append(servers, plain)
 	h.slot.Serve(plain)
 	listeners = append(listeners, ln)
@@ -601,12 +612,12 @@ func addressNotLocal(addr string, interfaceAddrs func() ([]net.Addr, error)) (st
 var containerHost = lazyre.New(`^[0-9a-f]{12}([0-9a-f]{52})?$`)
 
 // hubName is what people see this hub as (docs/archive/operations/plan-hub-mesh.md 2.6; the link sends it to the Mac menu bar,
-// docs/operations/link.md): hub.json's name (as the admin UI last set it: configuredHubName, live); else defaultHubName.
+// docs/operations/link.md): hub.json's name (as the admin UI last set it: Admin.ConfiguredName, live); else defaultHubName.
 func (h *Hub) hubName() string {
 	if h.cfg == nil { // a bare hub in unit tests
 		return "hub"
 	}
-	if n := oneLine(h.configuredHubName()); n != "" {
+	if n := oneLine(h.adminCore().ConfiguredName()); n != "" {
 		return clip(n, 64)
 	}
 	return h.defaultHubName()

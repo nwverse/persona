@@ -18,6 +18,7 @@ func TestPathGuardAgentCredentials(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	n := &Node{home: home, codexPool: codexdaemon.NewRegistry()}
 	n.bindCodex()
+	n.codexPool.AllowTemporaryHomes(true)
 	testSetKnown(n, []string{"~/.claude-work"})
 	testSeedFound(n, []string{filepath.Join(home, "profiles/claude-team")})
 	n.codexPool.Configure(proto.CodexConfig{Homes: []string{"~/codex-work"}})
@@ -109,7 +110,7 @@ func TestPathGuardManagedAgyProfileSecrets(t *testing.T) {
 		if _, _, _, err := n.filesService().OpenRegular(p, ""); !errors.Is(err, localpath.ErrOffLimits) {
 			t.Errorf("download %s: %v, want off limits", p, err)
 		}
-		if !n.agentSecret(p) {
+		if !n.pathGuard().AgentSecret(p) {
 			t.Errorf("agentSecret(%s) = false, want true", p)
 		}
 	}

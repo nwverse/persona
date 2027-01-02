@@ -4,13 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec/usageledger"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usageledger"
 )
 
 // globProjectFiles is what walkProjects stands in for: the globs the usage meter would run over a projects directory,
@@ -411,8 +413,8 @@ func TestUsageSweepReportMatchesGlobbedFiles(t *testing.T) {
 	// What usageFiles listed before the walk, each scanned with its own stat.
 	var want []string
 	paths := append(n.globProjects("*", "*.jsonl"), n.globProjects("*", "*", "subagents", "*.jsonl")...)
-	for _, r := range rollouts(n.codexHome()) {
-		paths = append(paths, r.path)
+	for _, r := range codexhistory.Rollouts(n.codexHome()) {
+		paths = append(paths, r.Path)
 	}
 	before := usageledger.NewLiveMeter()
 	for _, p := range paths {

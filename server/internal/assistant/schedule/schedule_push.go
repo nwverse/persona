@@ -109,7 +109,7 @@ func (c *Component) QuietScheduledInput(ctx context.Context, machine string, ses
 	if !known || !assistantwire.QuietTaskFinish(sess, main) {
 		return false
 	}
-	items, read := c.host.LastTurnItems(ctx, machine, sess.SessionID)
+	items, read := c.lastTurnItems(ctx, machine, sess.SessionID)
 	if !read || !quietTurnItems(items) {
 		return false // an old or unavailable node cannot prove this answer belongs to a quiet input
 	}

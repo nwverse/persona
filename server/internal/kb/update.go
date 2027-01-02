@@ -45,6 +45,8 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 	// Reserve live ingestion through attachment preparation too: a replay must
 	// not overwrite the first version's files. History and compression can still
 	// run while a connector downloads, so reread their metadata before commit.
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.ingestMu.Lock()
 	defer e.Store.ingestMu.Unlock()
 	// After every other deferred unlock (chatMu below), still under ingestMu: gateway lines a fuller sync message
@@ -483,6 +485,8 @@ func mergeWindowReactionMessage(base, incoming SourceMessage) SourceMessage {
 // receiveOnly records the IDs of dups (messages another source already archived) in a stored chat's receipts without
 // writing a line, so they are not aligned again. The caller holds ingestMu.
 func (e *Engine) receiveOnly(src Source, sc SourceChat, cut time.Time, dups map[string]time.Time) error {
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.chatMu.Lock()
 	defer e.Store.chatMu.Unlock()
 	c, exists, rv, err := e.Store.ingestStateView(src.Name(), sc)
@@ -557,7 +561,7 @@ func (e *Engine) Get(kind, id string, recentChars int) (detail *Detail, err erro
 		project, err = e.projectDetail(d)
 		raw = d.Meta
 	} else {
-		raw, err = os.ReadFile(meta)
+		raw, err = e.Store.readFileOpened(meta)
 	}
 	if err != nil {
 		return nil, ErrNotFound
@@ -895,7 +899,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			applySensitiveCategories(uu.SensitiveCategories, &p.Tagging)
 			protectUpdate(u, &p.Tagging, le)
 			p.Aliases = addUnique(p.Aliases, u.Aliases...)
-			p.Dirs = addUnique(p.Dirs, u.Dirs...)
+			p.Dirs = addProjectDirs(p.Dirs, u.Dirs)
 			if _, err := e.Store.createProjectEntity(p, uu.OpID, uu.replayPayload); err != nil {
 				return "", err
 			}
@@ -964,7 +968,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		applySensitiveCategories(uu.SensitiveCategories, &p.Tagging)
 		protectUpdate(u, &p.Tagging, le)
 		p.Aliases = addUnique(p.Aliases, u.Aliases...)
-		p.Dirs = addUnique(p.Dirs, u.Dirs...)
+		p.Dirs = addProjectDirs(p.Dirs, u.Dirs)
 		if !keyed {
 			p.People = addUnique(p.People, u.People...)
 			le.linked(&p.Tagging, "people", u.People...)
@@ -1023,6 +1027,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			p.askRewrite()
 		}
 		p.Aliases = removeStrings(p.Aliases, u.RemoveAliases)
+		p.Dirs = removeProjectDirs(p.Dirs, u.RemoveDirs)
 		if keyed {
 			if uu.hasTreeEdit() {
 				tree := treeFields{Parent: p.Parent, Milestones: p.Milestones, LockedFields: p.LockedFields}
@@ -1364,6 +1369,8 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		if u.Summary != "" {
 			return "", errors.New("a topic's summary is written from its points: correct it with pinned facts")
 		}
+		e.Store.enterContextDefer()
+		defer e.Store.leaveContextDefer()
 		e.Store.topicMu.Lock()
 		defer e.Store.topicMu.Unlock()
 		t, ok := e.Store.Topic(id)
@@ -1417,6 +1424,8 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 	case KindRecording:
 		id, _ = RecordingID(id)
 		// The phone owns the content (PutRecording); by hand only the tags, the pinned facts and the projects.
+		e.Store.enterContextDefer()
+		defer e.Store.leaveContextDefer()
 		e.Store.recMu.Lock()
 		defer e.Store.recMu.Unlock()
 		r, ok := e.Store.Recording(id)
@@ -1533,27 +1542,6 @@ func (e *Engine) projectForUpdate(id string, update UserUpdate, now time.Time) (
 		return existing, nil
 	}
 	return &Project{Slug: slug, Name: name, Kind: "short", Status: "active", Created: now}, nil
-}
-
-// ProjectsForDir returns the projects whose code directories contain dir on machine (Agents working there).
-func (e *Engine) ProjectsForDir(machine, dir string) []*Project {
-	var out []*Project
-	for _, p := range e.Store.Projects() {
-		if !p.Live() {
-			continue
-		}
-		for _, d := range p.Dirs {
-			m, path, ok := strings.Cut(d, ":")
-			if !ok {
-				m, path = "", d
-			}
-			if (m == "" || m == machine) && (dir == path || strings.HasPrefix(dir, strings.TrimRight(path, "/")+"/")) {
-				out = append(out, p)
-				break
-			}
-		}
-	}
-	return out
 }
 
 // entries names and ranks linked entities (at most 30 chats and 30 people).

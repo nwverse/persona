@@ -78,10 +78,9 @@ func TestNotifyPushSessionOnlyReferenceHonorsMutes(t *testing.T) {
 			m.mu.Lock()
 			m.sessions = []proto.Session{{MachineID: "m1", SessionID: "s1", SpaceName: "team"}}
 			m.mu.Unlock()
-			h.fleet.mu.Lock()
-			h.machines = []*Machine{m}
-			h.byID = map[string]*Machine{"m1": m}
-			h.fleet.mu.Unlock()
+
+			h.reg().ReplaceRosterOrder([]*Machine{m})
+			h.reg().ReplaceRosterIndex(map[string]*Machine{"m1": m})
 
 			for _, machine := range []string{"m1", ""} {
 				out, err := h.deliverPushFrom(assistantwire.AssistantID, keylessNotify(machine, "s1", "Done", machine))

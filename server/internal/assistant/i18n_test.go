@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -91,7 +92,7 @@ func TestTaskFailureNoticePreservesReasonAndLocalizesAdvice(t *testing.T) {
 			{" .。 ", ""},
 		} {
 			before := len(f.pushed())
-			s.notifyTaskFailed(context.Background(), Todo{Title: "Demo task", Origin: "conv9"}, "box", reason.raw)
+			s.notifyTaskFailed(context.Background(), todobook.Todo{Title: "Demo task", Origin: "conv9"}, "box", reason.raw)
 			pushes := f.pushed()
 			if len(pushes) != before+1 {
 				t.Fatalf("locale=%q reason=%q: got %d pushes, want %d", tc.locale, reason.raw, len(pushes), before+1)

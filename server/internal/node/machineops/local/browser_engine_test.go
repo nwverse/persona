@@ -56,7 +56,7 @@ func leafSetup(t *testing.T) (home, root string, eng *BrowserEngine) {
 		t.Fatal(err)
 	}
 	h := newBrowserTestHost(home)
-	eng = NewBrowserEngine(h)
+	eng = h.newEngine()
 	return home, root, eng
 }
 
@@ -200,7 +200,7 @@ func TestBrowserPathBoundaryEscapesRefused(t *testing.T) {
 		t.Skip("symlinks unsupported:", err)
 	}
 	h := newBrowserTestHost(home)
-	eng := NewBrowserEngine(h)
+	eng := h.newEngine()
 
 	// A direct ../ escape is refused by the root boundary.
 	_, err := eng.List(proto.MachineFileListRequest{Path: filepath.Join(root, "..", "..", "outside"), Root: root})
@@ -221,7 +221,7 @@ func TestBrowserWritePreRenameSwapRefusedAndCleansTemp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := eng.host.(*browserTestHost)
+	h := eng.guard.(*browserTestHost)
 	h.writeBeforeVerify = func() {
 		other := filepath.Join(root, "plain-other.txt")
 		if err := os.WriteFile(other, []byte("DIFF-LEN!\n"), 0o644); err != nil {
@@ -301,7 +301,7 @@ func TestBrowserPreviewConcurrentMutationRetries(t *testing.T) {
 	}
 	t0 := time.Now().UTC().Add(-10 * time.Second).Truncate(time.Second)
 	_ = os.Chtimes(target, t0, t0)
-	h := eng.host.(*browserTestHost)
+	h := eng.guard.(*browserTestHost)
 	calls := 0
 	h.previewAfterRead = func() {
 		calls++

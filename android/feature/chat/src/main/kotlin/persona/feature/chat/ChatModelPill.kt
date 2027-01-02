@@ -299,6 +299,7 @@ internal fun pillContent(view: PillView, pending: PillSetup?, ultracode: Boolean
     val runtimeName = shown.provider.takeIf { runtime && it.isNotBlank() }
     val normalizedEffort = persona.core.domain.models.ModelPanel.normalizeEffort(shown.effort)
     val model = ModelVariantGroups.pillDisplayName(shown.model, normalizedEffort, shown.engine)
+    if (persona.core.data.ProjectionAdapters.enabled && model != null) persona.core.data.ProjectionAdapters.modelCompact(model)
     val mark = engineMark(shown.engine, names[shown.engine], res.getString(DesignR.string.designsystem_modelpanel_direct_api))
     val handoff = pending != null && pending.engine != view.setup.engine
     val provider = if (handoff) mark.name else shown.provider

@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// #4315: the node's `<persona-view-errors>` feedback before an assistant message is for the model. An older hub gave
 /// it as a user item of its own (the line's block #0) or at the start of the message, and the bubble showed its tags.

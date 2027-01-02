@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // Owner-only timed cards (secret_run password cards, secret_env / secret_handoff / secret_store
@@ -25,20 +26,17 @@ var (
 // ownerOnlyTimedCard reports whether ix can only be completed by the user themselves and should
 // defer its short expiry countdown until the user actually views the card in an app.
 func ownerOnlyTimedCard(ix proto.Interaction) bool {
-	return ix.ToolName == proto.SecretRunTool ||
-		ix.ToolName == proto.SecretHandoffTool ||
-		ix.Secret ||
-		hasSecretField(ix)
+	return toolcaps.ForTool(ix.ToolName).OwnerTimed() != toolcaps.OwnerTimedNone() || ix.Secret || hasSecretField(ix)
 }
 
 // ownerCardSeenTTL returns the exact post-view countdown duration for an owner-only card.
 func ownerCardSeenTTL(ix proto.Interaction) time.Duration {
-	switch ix.ToolName {
-	case proto.SecretRunTool:
+	switch toolcaps.ForTool(ix.ToolName).OwnerTimed() {
+	case toolcaps.OwnerTimedSecretRun():
 		if secretRunCardWait > 0 {
 			return secretRunCardWait
 		}
-	case proto.SecretHandoffTool:
+	case toolcaps.OwnerTimedSecretHandoff():
 		if handoffCardWait > 0 {
 			return handoffCardWait
 		}

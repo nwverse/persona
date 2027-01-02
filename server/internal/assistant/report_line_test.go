@@ -14,11 +14,12 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/reportline"
 	"github.com/nwverse/persona/server/internal/assistant/reportline/reportlinetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
 // reportingTask is a supervised task of conversation conv1 whose agent is box/s1abcdef.
-func reportingTask(t *testing.T, s *Service) Todo {
+func reportingTask(t *testing.T, s *Service) todobook.Todo {
 	t.Helper()
 	ctx := context.Background()
 	todo, err := s.createTodo(ctx, "Migrate the database", "x", "conv1", "")
@@ -39,7 +40,7 @@ func reportAs(t *testing.T, s *Service, args string) {
 	}
 }
 
-func progressOf(t *testing.T, s *Service, id string) TaskProgress {
+func progressOf(t *testing.T, s *Service, id string) todobook.TaskProgress {
 	t.Helper()
 	v := todoNow(s, id).Supervision
 	if v == nil || v.Progress == nil {

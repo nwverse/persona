@@ -51,7 +51,7 @@ func (a *archiveNode) connect(h *Hub) {
 	a.cut = func() { cancel(); toNode.Close(); toHub.Close(); hubPeer.Close(rpc.ErrClosed) }
 	a.m = newMachine(h, MachineConfig{ID: "m1", Name: "box"})
 	a.m.peer = hubPeer
-	h.byID["m1"] = a.m
+	h.reg().PutMachine("m1", a.m)
 }
 
 func (a *archiveNode) handle(_ context.Context, method string, params json.RawMessage) (any, error) {

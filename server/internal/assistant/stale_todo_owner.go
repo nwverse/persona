@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -15,7 +16,7 @@ const staleOwnerEscalationsKey = "assistant.stale_todo_owner_escalations"
 // supervisor, so task_review(needs_user) would reject many of them; a stable notification plus the to-do link avoids
 // inventing custody or writing a review state. A separate durable phase map prevents repeat notices across scans and
 // manager replacement without changing the to-do, dispatching an Agent or closing it.
-func (s *Service) escalateStaleTodoOwner(ctx context.Context, t Todo, phase string) {
+func (s *Service) escalateStaleTodoOwner(ctx context.Context, t todobook.Todo, phase string) {
 	if s.store() == nil {
 		return
 	}

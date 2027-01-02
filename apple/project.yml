@@ -61,7 +61,8 @@ packages:
   # Vision apps, not the watch or widgets.
   PersonaKit:
     path: Packages/PersonaKit
-  # JSONValue, the JSON date codec and the generated extension wire types (#7895): every app target, the watch and the extensions too.
+  # Link PersonaWire (including MachineRef and SessionKey) directly, alongside the separate PersonaExtensionWire product.
+  # Shared is compiled into the apps, Watch and both share extensions; PersonaTests also names the identity types.
   PersonaWire:
     path: Packages/PersonaWire
   # Bundle version and request headers shared by apps, share extensions and widgets (#48778).
@@ -79,6 +80,9 @@ packages:
   # First-message completion decisions for the iOS and Vision apps and the iOS integration tests (#49349).
   PersonaAssistant:
     path: Packages/PersonaAssistant
+  # The apps and both share extensions compile Theme.Sidebar. Widgets select other Shared files (#50991).
+  PersonaDesign:
+    path: Packages/PersonaDesign
   # The shared Rust core: the iOS app and its tests only. No Shared/ source imports it, so watch, widgets, Vision and
   # Persona Link never link the XCFramework.
   PersonaCore:
@@ -172,6 +176,7 @@ targets:
       - package: PersonaSettings
       - package: PersonaChat
       - package: PersonaAssistant
+      - package: PersonaDesign
       # The watch app and the share extension are in watch-and-share.yml, which a development build can leave out.
       - target: PersonaWidgets
       - target: PersonaNotify
@@ -382,6 +387,7 @@ targets:
       - package: PersonaSettings
       - package: PersonaChat
       - package: PersonaAssistant
+      - package: PersonaDesign
       - target: PersonaVisionShare
       - target: PersonaVisionNotify
       - target: PersonaVisionWidgets
@@ -574,6 +580,7 @@ targets:
       - package: PersonaWire
         product: PersonaExtensionWire
       - package: PersonaClientInfo
+      - package: PersonaDesign
     platform: iOS
     sources:
       - path: PersonaShare
@@ -609,6 +616,7 @@ targets:
       - package: PersonaWire
         product: PersonaExtensionWire
       - package: PersonaClientInfo
+      - package: PersonaDesign
     platform: visionOS
     sources:
       - path: PersonaShare
@@ -678,6 +686,7 @@ targets:
       - package: PersonaWire
         product: PersonaExtensionWire
       - package: PersonaClientInfo
+      - package: PersonaDesign
       - target: PersonaWatchWidgets
     entitlements:
       path: PersonaWatch/PersonaWatch.entitlements

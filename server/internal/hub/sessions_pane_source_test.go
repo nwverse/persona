@@ -85,7 +85,7 @@ func TestRuntimePaneSource8000(t *testing.T) {
 	for n := range 4 {
 		mid := fmt.Sprintf("machine-%d", n)
 		m := newMachine(h, MachineConfig{ID: mid})
-		h.machines, h.byID[mid] = append(h.machines, m), m
+		h.reg().AddRosterMachine(mid, m)
 	}
 	var all []originRow
 	for n := range 8000 {
@@ -103,7 +103,7 @@ func TestRuntimePaneSource8000(t *testing.T) {
 		// The origin domain intentionally includes assistant rows; it is not the
 		// clients' preference-dependent Agents membership contract.
 		s.Assistant = n%101 == 0
-		m := h.byID[s.MachineID]
+		m := h.reg().MachineByID(s.MachineID)
 		m.sessions = append(m.sessions, s)
 		all = append(all, originRow{Session: s, PaneSource: c.Want})
 	}
@@ -208,7 +208,7 @@ func TestRuntimePaneSource8000(t *testing.T) {
 func TestRuntimePaneSourceFrozenAndDelta(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	m.sessions = []proto.Session{
 		{MachineID: "demo", SessionID: "a", SourceKind: "runtime", PaneID: "orca:tab:a"},
 		{MachineID: "demo", SessionID: "b", SourceKind: "runtime", PaneID: "orca:tab:b"},
@@ -334,12 +334,12 @@ func TestRuntimePaneSourceExtensionScope(t *testing.T) {
 	h := newTestHub(t)
 	h.cfg.Machines = []MachineConfig{{ID: "own-a"}, {ID: "own-b"}, {ID: "foreign"}}
 	for mid, owner := range map[string]string{"own-a": "manager-a", "own-b": "manager-a", "foreign": "manager-b"} {
-		_ = h.devices.owners.Transfer(context.Background(), nil, mid, owner, "")
+		h.restoreOwner(mid, owner)
 	}
 	for _, cfg := range h.cfg.Machines {
 		m := newMachine(h, cfg)
 		m.sessions = []proto.Session{{MachineID: cfg.ID, SessionID: "same", PaneID: "w1:p1"}, {MachineID: cfg.ID, SessionID: "second", PaneID: "w1:p2"}}
-		h.machines, h.byID[cfg.ID] = append(h.machines, m), m
+		h.reg().AddRosterMachine(cfg.ID, m)
 	}
 	request := func(q string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest("GET", "/api/v1/sessions?"+q, nil)
@@ -362,7 +362,7 @@ func TestRuntimePaneSourceExtensionScope(t *testing.T) {
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &first) != nil || first.Total != 2 || len(first.Sessions) != 1 || first.Sessions[0].MachineID != "own-a" {
 		t.Fatalf("authorized page: %d %s", w.Code, w.Body)
 	}
-	m := h.byID["own-a"]
+	m := h.reg().MachineByID("own-a")
 	m.mu.Lock()
 	m.sessions[1].SpaceKind = "codex_app"
 	m.mu.Unlock()

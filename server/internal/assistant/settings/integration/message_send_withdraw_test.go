@@ -39,7 +39,7 @@ type withdrawMemStore struct {
 	recs    map[string]*db.InteractionRecord
 	logical map[[2]string]*db.LogicalConversation
 	sends   map[string]string
-	sent    []db.SentAsUser
+	sent    []connectorwire.SentAsUser
 	nextSeq int64
 }
 
@@ -353,7 +353,7 @@ func (st *withdrawMemStore) SettleSend(_ context.Context, id, state string) erro
 	return nil
 }
 
-func (st *withdrawMemStore) RecordSentAsUser(_ context.Context, s db.SentAsUser) (int64, error) {
+func (st *withdrawMemStore) RecordSentAsUser(_ context.Context, s connectorwire.SentAsUser) (int64, error) {
 	st.lcMu.Lock()
 	defer st.lcMu.Unlock()
 	st.nextSeq++
@@ -366,10 +366,10 @@ func (st *withdrawMemStore) SetSentAsUserOutcome(_ context.Context, _ int64, _ s
 	return nil
 }
 
-func (st *withdrawMemStore) SentAsUsersForInteractions(_ context.Context, ids []string, _ time.Time) ([]db.SentAsUser, error) {
+func (st *withdrawMemStore) SentAsUsersForInteractions(_ context.Context, ids []string, _ time.Time) ([]connectorwire.SentAsUser, error) {
 	st.lcMu.Lock()
 	defer st.lcMu.Unlock()
-	var out []db.SentAsUser
+	var out []connectorwire.SentAsUser
 	for _, row := range st.sent {
 		for _, id := range ids {
 			if strings.Contains(string(row.LetThrough), id) {

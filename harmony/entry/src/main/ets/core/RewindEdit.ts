@@ -1,4 +1,6 @@
 import { utf8Bytes } from './TranscriptCache.ts';
+import { projectedEdit } from './RewindEditProjection.ts';
+import { projectedBranchView } from './BranchViewProjection.ts';
 import type { JsonObject, JsonValue, TranscriptItem } from './Domain';
 import { DRIVER_FAMILY_CLAUDE, parseDriverDescriptor, resolveDriver } from './DriverDescriptor.ts';
 import type { DriverDescriptorWire } from './DriverDescriptor.ts';
@@ -220,6 +222,15 @@ export function isTerminalClaudeSession(session: RewindEligibilitySession): bool
  * (`spec/fixtures/rewind-edit/eligibility.json`, #18238).
  */
 export function evaluateRewindEligibility(
+  viewerRole: ViewerRole,
+  session: RewindEligibilitySession,
+  item: RewindEligibilityItem,
+): RewindEligibility {
+  return projectedEdit(viewerRole, session, item, localRewindEligibility);
+}
+
+// A cold point must evaluate the original edit rule without submitting a second job.
+export function localRewindEligibility(
   viewerRole: ViewerRole,
   session: RewindEligibilitySession,
   item: RewindEligibilityItem,
@@ -540,6 +551,10 @@ function itemTimestamp(item: TranscriptItem): number {
  * (`spec/fixtures/rewind-edit/branch_view.json`, #18238).
  */
 export function projectBranchView(input: BranchViewInput): BranchViewProjection {
+  return projectedBranchView(input, localBranchView);
+}
+
+function localBranchView(input: BranchViewInput): BranchViewProjection {
   const activeItems = input.active_items;
   const activeFeed = input.active_feed;
   const tailBranches = input.tail_branches;

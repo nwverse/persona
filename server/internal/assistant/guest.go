@@ -236,7 +236,7 @@ func (s *Service) withVisitorOrigin(ctx context.Context, origin string) context.
 // visitorTodo is whose visitor's tree what a call hands an Agent for to-do id is: the call's, or the to-do's origin's.
 func (s *Service) visitorTodo(ctx context.Context, id any) string {
 	name, _ := id.(string)
-	t, _ := s.todoNow(name)
+	t, _ := s.book().Now(name)
 	return cmp.Or(requestrole.Visitor(ctx), s.visitor(ctx, "", t.Origin))
 }
 

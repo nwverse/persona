@@ -14,6 +14,7 @@ import type { InboxHandoffMachineInput, InboxHandoffSessionInput } from './Inbox
 import type { OutboundMention } from './OutboundSenders.ts';
 import { isDeliveredUnknown, outboundSenderErrorKey } from './OutboundSenders.ts';
 import type { TasksKernelManagerEntry } from './TasksKernel.ts';
+export { coreInboxSections } from './InboxSectionProjection.ts';
 
 export const INBOX_MAX_MESSAGE_PAGE: number = 50;
 export const INBOX_MAX_UPLOAD_BYTES: number = 32 * 1024 * 1024;

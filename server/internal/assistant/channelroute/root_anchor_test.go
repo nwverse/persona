@@ -105,8 +105,8 @@ func seedChatTopic(t *testing.T, topics *assistantwire.ChannelTopics, chatKey, m
 	return topics
 }
 
-func rootAnchors(chatID, rootID, machine, session string) Anchors {
-	return Anchors(nil).With(machine, session, assistantwire.ChannelAnchor{
+func rootAnchors(chatID, rootID, machine, session string) channel.Anchors {
+	return channel.Anchors(nil).With(machine, session, assistantwire.ChannelAnchor{
 		Contribution: "examplechat",
 		ChatID:       assistantwire.ChannelChatID(chatID),
 		ReplyTo:      rootID,
@@ -137,14 +137,14 @@ func TestRootBindingFailsClosed(t *testing.T) {
 	cases := []struct {
 		name    string
 		topics  *assistantwire.ChannelTopics
-		anchors Anchors
+		anchors channel.Anchors
 		ttl     time.Duration
 	}{
 		{"no chat route", nil, rootAnchors(chatID, rootID, "server", "root-session"), ThreadsKeepFor},
 		{"expired chat route", seedChatTopic(t, nil, DirectKey(chatID), "server", "root-session", now.Add(-48*time.Hour)),
 			rootAnchors(chatID, rootID, "server", "root-session"), 24 * time.Hour},
 		{"missing anchor", seedChatTopic(t, nil, DirectKey(chatID), "server", "root-session", now),
-			Anchors(nil), ThreadsKeepFor},
+			channel.Anchors(nil), ThreadsKeepFor},
 		{"other chat anchor", seedChatTopic(t, nil, DirectKey(chatID), "server", "root-session", now),
 			rootAnchors("dm-b", rootID, "server", "root-session"), ThreadsKeepFor},
 		{"other channel anchor", seedChatTopic(t, nil, DirectKey(chatID), "server", "root-session", now),
@@ -154,7 +154,7 @@ func TestRootBindingFailsClosed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			anchors := tc.anchors
 			if tc.name == "other channel anchor" {
-				anchors = Anchors(nil).With("server", "root-session", assistantwire.ChannelAnchor{
+				anchors = channel.Anchors(nil).With("server", "root-session", assistantwire.ChannelAnchor{
 					Contribution: "other", ChatID: assistantwire.ChannelChatID(chatID), ReplyTo: rootID, Sequence: 1,
 				})
 			}
@@ -168,7 +168,7 @@ func TestRootBindingFailsClosed(t *testing.T) {
 func TestBindKeysWithRootDoesNotOverwriteExistingTopic(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0).UTC()
 	chatID, rootID := "dm-a", "root-1"
-	topicKey := TopicKey(chatID, rootID)
+	topicKey := channel.TopicKey(chatID, rootID)
 	keys := rootAnchorKeys(channel.ThreadModePerChatAndTopic, channel.PrivatePolicy{}, channel.GroupPolicy{},
 		channel.Message{ChatID: chatID, TopicID: rootID, ChatKind: channel.ChatKindDirect, Thread: chatID + ":" + rootID})
 
@@ -205,7 +205,7 @@ func TestRootBindingRejectsRewrittenPrimaryKey(t *testing.T) {
 	chatID, rootID := "dm-a", "root-1"
 	keys := rootAnchorKeys(channel.ThreadModePerChatAndTopic, channel.PrivatePolicy{}, channel.GroupPolicy{},
 		channel.Message{ChatID: chatID, TopicID: rootID, ChatKind: channel.ChatKindDirect, Thread: chatID + ":" + rootID})
-	// Simulate key rewriting by clearing the topic primary: the caller checks Primary against TopicKey.
+	// Simulate key rewriting by clearing the topic primary: the caller checks Primary against channel.TopicKey.
 	keys.primary = DirectKey(chatID)
 	topics := seedChatTopic(t, nil, DirectKey(chatID), "server", "root-session", now)
 	anchors := rootAnchors(chatID, rootID, "server", "root-session")

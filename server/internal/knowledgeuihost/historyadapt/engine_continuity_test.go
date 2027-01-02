@@ -113,10 +113,31 @@ func TestHistoryMissingSearchSource(t *testing.T) {
 	}
 }
 
+type coveredYearAssets struct {
+	assistantwire.KBHistoryAssets
+	start time.Time
+}
+
+func (a coveredYearAssets) CutoffFor(int) time.Time { return a.start }
+
 func TestHistoryWholeChatYear(t *testing.T) {
 	a := datedChat("a", "dm", true)
+	b := datedChat("b", "group", false)
+	now := time.Now()
+	// This fixture checks one covered year, rather than empty-year fallback.
+	// Use one instant for all rows so it also holds at the new-year boundary.
+	for _, chat := range []*pairChat{a, b} {
+		for i := range chat.rows {
+			chat.rows[i].at = now.UTC()
+		}
+		for i := range chat.hits {
+			chat.hits[i].at = now.UTC()
+		}
+	}
 	a.hits = append(a.hits, a.hits[0])
-	p := newPairFeeds(t, t.TempDir(), 1, 1, &pairFeed{chats: []*pairChat{a, datedChat("b", "group", false)}, limit: 1, searches: true})
+	p := newPairFeeds(t, t.TempDir(), 1, 1, &pairFeed{chats: []*pairChat{a, b}, limit: 1, searches: true})
+	zone := p.h.assets.Zone()
+	p.h.assets = coveredYearAssets{p.h.assets, time.Date(now.In(zone).Year(), 1, 1, 0, 0, 0, 0, zone)}
 	approvePair(t, p, 1)
 
 	p.h.config.Sources[0].PageLimit = 1

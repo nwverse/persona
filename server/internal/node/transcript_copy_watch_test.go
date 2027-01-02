@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -34,7 +35,7 @@ func TestAWatchedSessionFollowsItsNewestCopy(t *testing.T) {
 	if err := os.WriteFile(old, []byte(before), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.rememberTranscript(hookInput{SessionID: id, TranscriptPath: old})
+	n.RememberTranscript(hookwire.Input{SessionID: id, TranscriptPath: old})
 	hub := withHub(t, n)
 	if err := n.watch(id, 0); err != nil {
 		t.Fatal(err)
@@ -55,7 +56,7 @@ func TestAWatchedSessionFollowsItsNewestCopy(t *testing.T) {
 	waitFor(t, "the new copy's reply", func() bool {
 		return slices.ContainsFunc(hub.got(), func(it proto.Item) bool { return it.Text == "Book the museum done" })
 	})
-	listed := n.transcriptPath(id) // what the session list's rev and updated_at read
+	listed := n.TranscriptPath(id) // what the session list's rev and updated_at read
 	n.mu.Lock()
 	streamed := n.localTranscripts.Files().Get(id).Where()
 	n.mu.Unlock()

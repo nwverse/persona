@@ -178,7 +178,7 @@ func TestInboxPollAndDetailsWaitForPause(t *testing.T) {
 	if err := json.Unmarshal([]byte(f.notifications), &ns); err != nil {
 		t.Fatal(err)
 	}
-	_, _, moreDetails := c.applyNotifications(context.Background(), ns, true, time.Now(), c.authGeneration(), c.inbox.optionsGen)
+	_, _, moreDetails := c.applyNotifications(context.Background(), ns, true, true, time.Now(), c.authGeneration(), c.inbox.optionsGen)
 	if !moreDetails {
 		t.Fatal("skipped details were not left for the next poll")
 	}

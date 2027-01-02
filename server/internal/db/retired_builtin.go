@@ -189,6 +189,23 @@ func retiredEvidenceOne(ctx context.Context, tx pgx.Tx, id string,
 		err := tx.QueryRow(ctx, query).Scan(&held)
 		return held, err
 
+	case extension.RetiredEvidenceModuleEnabled:
+		// The modules row is the owner's saved switch; only its enabled list
+		// is read. A missing row means the opt-in module was never chosen.
+		name := spec.Ref()
+		if name == "" {
+			return false, errors.New("retired built-in: empty module-enabled evidence reference")
+		}
+		var saved ModuleSwitch
+		err := tx.QueryRow(ctx, `SELECT value FROM settings WHERE key=$1`, ModulesSettingKey).Scan(&saved)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return slices.Contains(saved.Enabled, name), nil
+
 	default:
 		return false, fmt.Errorf("retired built-in %s: unsupported evidence kind %q", id, spec.Kind())
 	}

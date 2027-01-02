@@ -4,10 +4,10 @@ import (
 	"context"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -19,82 +19,53 @@ import (
 // that moves after it comes back to Just finished.
 
 // seeTodo marks todo id seen now, or with seen false takes the mark off (Undo); db.ErrTodoNotFound when it is not there.
-func (s *Service) seeTodo(ctx context.Context, id string, seen bool) (Todo, error) {
-	var at *time.Time
-	if seen {
-		at = new(time.Now().UTC())
+func (s *Service) seeTodo(ctx context.Context, id string, seen bool) (todobook.Todo, error) {
+	if err := s.book().Warm(ctx, id); err != nil {
+		return todobook.Todo{}, err
 	}
-	return s.markTodo(ctx, id, func(st todoStore) (*db.TodoRow, error) { return st.SeeTodo(ctx, id, at) },
-		func(r *db.TodoRow) error {
-			r.SeenAt = at
-			if at == nil {
-				r.AutoSeenUndone = true
-			}
-			r.StateRevision++
-			return nil
-		})
-
-}
-
-// todoCompletion is one completion of a to-do as the writer that closed it saw it: the to-do, when it was closed and
-// when it was last reopened before that. Auto-seen settles that completion only, never a later one.
-type todoCompletion struct {
-	id                 string
-	doneAt, reopenedAt *time.Time
+	effects, applied, err := s.book().See(ctx, id, seen)
+	if err != nil {
+		return todobook.Todo{}, err
+	}
+	return s.publishMark(ctx, effects, applied)
 }
 
 // completionOf is t's completion as t holds it.
-func completionOf(t Todo) todoCompletion {
-	return todoCompletion{id: t.ID, doneAt: t.DoneAt, reopenedAt: t.ReopenedAt}
+func completionOf(t todobook.Todo) todobook.TodoCompletion {
+	return todobook.NewTodoCompletion(todobook.WithTodoCompletionID(t.ID), todobook.WithTodoCompletionDoneAt(t.DoneAt), todobook.WithTodoCompletionReopenedAt(t.ReopenedAt))
 }
 
 // committedCompletion is the completion row, the committed close of to-do id, records.
-func committedCompletion(id string, row db.TodoRow) todoCompletion {
-	return todoCompletion{id: id, doneAt: row.DoneAt, reopenedAt: row.ReopenedAt}
+func committedCompletion(id string, row db.TodoRow) todobook.TodoCompletion {
+	return todobook.NewTodoCompletion(todobook.WithTodoCompletionID(id), todobook.WithTodoCompletionDoneAt(row.DoneAt), todobook.WithTodoCompletionReopenedAt(row.ReopenedAt))
 }
 
 // autoSeeTodo writes only the completion the caller observed. Keep the check, commit and cache update
 // in the same writer order as reopen and manual Undo.
-func (s *Service) autoSeeTodo(ctx context.Context, completed todoCompletion) (bool, error) {
-	now := time.Now().UTC()
-	s.todos.writing.Lock()
-	cur, ok := s.todoNow(completed.id)
-	if !ok || !sameTodoCompletion(cur, completed) || cur.AutoSeenUndone {
-		s.todos.writing.Unlock()
-		return false, nil
+func (s *Service) autoSeeTodo(ctx context.Context, completed todobook.TodoCompletion) (bool, error) {
+	effects, applied, err := s.book().AutoSee(ctx, completed)
+	if err != nil {
+		return false, err
 	}
-	var row *db.TodoRow
-	if st := s.todoDB(); st != nil {
-		r, updated, err := st.AutoSeeTodo(ctx, cur.ID, *completed.doneAt, completed.reopenedAt, now)
-		if err != nil || !updated {
-			s.todos.writing.Unlock()
-			return false, err
-		}
-		row = r
-	} else {
-		r := todoRowOf(cur)
-		r.SeenAt = &now
-		r.StateRevision++
-		row = &r
-	}
-	_, _, applied := s.setTodoRow(cur.ID, *row, nil)
-	s.todos.writing.Unlock()
 	if applied {
+		out := formatOwnedTodo(effects.Out())
+		effects.SetOut(out)
+		s.runTodoRowEffects(effects)
 		s.todosChanged(ctx)
 	}
 	return applied, nil
 }
 
-func sameTodoCompletion(current Todo, completed todoCompletion) bool {
-	return current.DoneAt != nil && sameTime(current.DoneAt, completed.doneAt) &&
-		sameTime(current.ReopenedAt, completed.reopenedAt)
+func sameTodoCompletion(current todobook.Todo, completed todobook.TodoCompletion) bool {
+	return current.DoneAt != nil && sameTime(current.DoneAt, completed.DoneAt()) &&
+		sameTime(current.ReopenedAt, completed.ReopenedAt())
 }
 
 // autoSeeAcceptedTodo settles an accepted autonomous to-do (#14639, #16098):
 // it sets seen_at on the to-do and marks its finished linked worker sessions as read according to
 // todos_v2_auto_seen ("off", "subtasks", or "all_autonomous"). The to-do must be done in the current
 // completion round, with no user check or Undo for that round.
-func (s *Service) autoSeeAcceptedTodo(ctx context.Context, completed todoCompletion, outcome string, userCheck bool) {
+func (s *Service) autoSeeAcceptedTodo(ctx context.Context, completed todobook.TodoCompletion, outcome string, userCheck bool) {
 	cfg := s.settings(ctx)
 	if userCheck || outcome != acceptance.OutcomeDone {
 		return
@@ -103,8 +74,8 @@ func (s *Service) autoSeeAcceptedTodo(ctx context.Context, completed todoComplet
 	if mode == todosV2AutoSeenOff {
 		return
 	}
-	id := completed.id
-	cur, ok := s.todoNow(id)
+	id := completed.ID()
+	cur, ok := s.book().Now(id)
 	if !ok || cur.Audience != db.AudienceAutonomous || cur.AutoSeenUndone || !sameTodoCompletion(cur, completed) {
 		return
 	}
@@ -138,7 +109,7 @@ func (s *Service) autoSeeAcceptedTodo(ctx context.Context, completed todoComplet
 			}
 			if lifecycleapi.WorkerSessionFinishedForAutoSeen(c) {
 				// Session lookup can outlast a reopen or an Undo.
-				if live, ok := s.todoNow(id); !ok || !sameTodoCompletion(live, completed) || live.AutoSeenUndone {
+				if live, ok := s.book().Now(id); !ok || !sameTodoCompletion(live, completed) || live.AutoSeenUndone {
 					return
 				}
 				s.markSeen(ctx, a.MachineID, a.SessionID)

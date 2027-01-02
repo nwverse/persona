@@ -80,12 +80,12 @@ func TestMCPWaitReporterChecksMachineOwnership(t *testing.T) {
 		peer: rpc.New("manager", &notices), presence: busPresence{Capabilities: []string{assistantwire.CapabilityMCPWait}},
 	}}
 	const callID = "99999999-9999-4999-8999-999999999999"
-	h.devices.kept = map[string]string{"computer": "other-manager"}
+	h.restoreKeepers(map[string]string{"computer": "other-manager"})
 	if report := h.mcpWaitReporter(assistantwire.AssistantID, "computer", callID); report != nil {
 		t.Fatal("a manager received a reporter for another manager's machine")
 	}
 
-	h.devices.kept["computer"] = assistantwire.AssistantID
+	h.restoreKeepers(map[string]string{"computer": assistantwire.AssistantID})
 	report := h.mcpWaitReporter(assistantwire.AssistantID, "computer", callID)
 	if report == nil {
 		t.Fatal("the owning manager did not get a reporter")
@@ -96,7 +96,7 @@ func TestMCPWaitReporterChecksMachineOwnership(t *testing.T) {
 		t.Fatalf("the owning manager's relay is missing: %v", err)
 	}
 
-	h.devices.kept["computer"] = "other-manager"
+	h.restoreKeepers(map[string]string{"computer": "other-manager"})
 	report(proto.MCPWaitComputer)
 	var extra json.RawMessage
 	if err := json.NewDecoder(&notices).Decode(&extra); err == nil {

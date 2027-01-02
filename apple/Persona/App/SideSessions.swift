@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaWire
 
 /// A parent's side sessions as its chat shows them (#7944, `AppModel.sides(of:)`): one row per side, in the sheet's order
 /// (`SideFold.ordered`), and the rollup its chip counts and dots by. Equatable on what the chip and the sheet draw, so a

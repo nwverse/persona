@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -152,11 +153,7 @@ func TestAgentStartReportsStartedWhenTaskClosesDuringLaunch(t *testing.T) {
 	f.onStart = func(f *fakeHub, a map[string]any) {
 		id, _ := a["creation_id"].(string)
 		now := time.Now().UTC()
-		s.todos.mu.Lock()
-		if todo := s.todos.todos[id]; todo != nil {
-			todo.DoneAt = &now
-		}
-		s.todos.mu.Unlock()
+		setDoneAtForTest(s, id, now)
 	}
 	res, err := s.runTool(context.Background(), "server", "conv1", "agent_start",
 		json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"看看 CI"}`))
@@ -518,9 +515,7 @@ func TestToldOutboxRetractedBeforeDigest(t *testing.T) {
 			resetTaskTurns(s)
 			idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 			if tc.startup {
-				s.todos.mu.Lock()
-				s.todos.loaded = false
-				s.todos.mu.Unlock()
+				resetColdBookForTest(s)
 				// Service.Run calls this before superviseLoop and before the first SessionsChanged.
 				if err := s.recoverTaskStarts(ctx, time.Now()); err != nil {
 					t.Fatal(err)
@@ -585,12 +580,11 @@ func TestDelayedCreationRecognitionWithoutUnknownDoesNotWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	s.todos.mu.Lock()
-	stored := s.todos.todos[todo.ID]
+	stored, _ := s.book().Resident(todo.ID)
 	stored.DoneAt = &now
-	stored.Agents = []TodoAgent{{MachineID: "box", SessionID: "s-known", LinkedAt: now.Add(-time.Hour)}}
-	s.todos.activeBySession[[2]string{"box", "s-known"}] = todo.ID
-	s.todos.mu.Unlock()
+	stored.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "s-known", LinkedAt: now.Add(-time.Hour)}}
+	bookSetActiveSession(s, "box", "s-known", todo.ID)
+	seedTodoMap(s, map[string]*todobook.Todo{todo.ID: &stored})
 	session := proto.Session{SessionID: "s-known", MachineID: "box", Hierarchy: &proto.SessionHierarchy{CreationID: todo.ID}}
 	before := len(st.writes)
 	for range 2 {
@@ -655,11 +649,7 @@ func TestAgentStartUnknownReportsStartedWhenTaskClosesDuringLaunch(t *testing.T)
 			f.onStart = func(f *fakeHub, a map[string]any) {
 				id, _ := a["creation_id"].(string)
 				now := time.Now().UTC()
-				s.todos.mu.Lock()
-				if todo := s.todos.todos[id]; todo != nil {
-					todo.DoneAt = &now
-				}
-				s.todos.mu.Unlock()
+				setDoneAtForTest(s, id, now)
 				// fakeHub invokes onStart with its mutex held. The production batch scheduler reads settings through Hello,
 				// so let that nested hub call take the mutex while the signal is still raised synchronously during this start.
 				f.mu.Unlock()
@@ -703,11 +693,7 @@ func TestAgentStartUnknownDoesNotRearmTaskClosedDuringLaunch(t *testing.T) {
 	f.onStart = func(f *fakeHub, a map[string]any) {
 		id, _ := a["creation_id"].(string)
 		now := time.Now().UTC()
-		s.todos.mu.Lock()
-		if todo := s.todos.todos[id]; todo != nil {
-			todo.DoneAt = &now
-		}
-		s.todos.mu.Unlock()
+		setDoneAtForTest(s, id, now)
 	}
 	res, err := s.runTool(context.Background(), "server", "conv1", "agent_start",
 		json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"看看 CI"}`))
@@ -789,9 +775,7 @@ func TestAgentStartUnknownLinksDelayedCreationIDAfterTaskClosed(t *testing.T) {
 	todo := onlyTodo(s)
 	requireStartUnknownState(t, s, todo.ID, true)
 	now := time.Now().UTC()
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].DoneAt = &now
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.DoneAt = &now })
 
 	linked := s.autoLinkTodos("box", []proto.Session{
 		{SessionID: "s-late", MachineID: "box", Cwd: "/code/app", Agent: "claude", StartedByPersona: true, Status: proto.StatusWorking,
@@ -805,7 +789,7 @@ func TestAgentStartUnknownLinksDelayedCreationIDAfterTaskClosed(t *testing.T) {
 	if got.DoneAt == nil || len(got.Agents) != 1 || got.Agents[0].SessionID != "s-late" || got.Agents[0].Source != "assistant_start" {
 		t.Fatalf("the delayed creation-id session is not retained on the closed card: %+v", got)
 	}
-	if active := s.todos.activeBySession[[2]string{"box", "s-late"}]; active != "" {
+	if active, _ := s.book().ActiveTodoForSession("box", "s-late"); active != "" {
 		t.Fatalf("the done card became active again as %q", active)
 	}
 	for _, a := range got.Agents {
@@ -900,15 +884,12 @@ func TestDelayedCreationRecognitionRetractsUnknown(t *testing.T) {
 				t.Fatal(err)
 			}
 			now := time.Now().UTC()
-			key := [2]string{"box", "s-late"}
-			s.todos.mu.Lock()
-			current := s.todos.todos[todo.ID]
+			current, _ := s.book().Resident(todo.ID)
 			current.DoneAt = &now
 			if tc.dismissed {
 				current.Agents[0].DismissedAt = &now
-				delete(s.todos.activeBySession, key)
 			}
-			s.todos.mu.Unlock()
+			seedTodoMap(s, map[string]*todobook.Todo{todo.ID: &current})
 			s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigUnjudged, Key: "start-unknown@" + todo.ID, Detail: "provisional start"})
 			requireStartUnknownState(t, s, todo.ID, true)
 

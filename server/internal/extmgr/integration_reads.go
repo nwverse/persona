@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/moduleslot"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/modapi"
 )
 
 func (h *Manager) IntegrationExtensions(ctx context.Context) ([]assistantwire.IntegrationExtensionRead, error) {
@@ -199,15 +198,13 @@ func (h *Manager) integrationModuleProvider(ctx context.Context, p *extension.Ex
 }
 
 func (h *Manager) installedModuleProvider(ctx context.Context, p *extension.Extension) assistantwire.IntegrationModuleProvider {
-	spec := func(id string) (string, bool) { return h.marketSpecFor(ctx, id) }
-	for _, module := range modapi.ExtensionModules() {
-		if approvedModuleProvider(module, p.Record, spec) {
-			// A held record has no loaded manifest and cannot serve yet.
-			loaded := p.Full != nil && p.Problem == "" && h.moduleProviderOn(module, p)
-			return assistantwire.IntegrationModuleProvider{Module: assistantwire.CapabilityModuleID(module.ID), Official: true, Loaded: loaded}
-		}
+	module, ok := moduleslot.InstalledProviderModule(p.Record.ID)
+	if !ok || !approvedModuleProvider(module, p.Record, func(id string) (string, bool) { return h.marketSpecFor(ctx, id) }) {
+		return assistantwire.IntegrationModuleProvider{}
 	}
-	return assistantwire.IntegrationModuleProvider{}
+	// A held record has no loaded manifest and cannot serve yet.
+	loaded := p.Full != nil && p.Problem == "" && h.moduleProviderOn(module, p)
+	return assistantwire.IntegrationModuleProvider{Module: assistantwire.CapabilityModuleID(module.ID), Official: true, Loaded: loaded}
 }
 
 // IntegrationConfiguration reads the group hints of one readable settings form.

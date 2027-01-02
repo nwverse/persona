@@ -32,10 +32,8 @@ func (c *Component) kbRecordingRoutes(engine func(http.ResponseWriter, *http.Req
 			return
 		}
 		if deleted {
-			// With the module: its room, audio socket and job go with it, as after the module's own delete (both are
-			// no-ops without the module).
-			go c.host.MeetingRoomsSweep(context.WithoutCancel(r.Context()), e)
-			c.host.HubSweep(e)
+			// With the module: its room goes with it, as after the module's own delete (a no-op without the module).
+			go c.sweepMeetingRooms(context.WithoutCancel(r.Context()), e)
 		}
 		apierr.WriteJSON(w, map[string]any{"deleted": deleted})
 	})

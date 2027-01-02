@@ -13,6 +13,7 @@ import (
 	"time"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -86,9 +87,7 @@ func TestLeaderChangedTellsTheProjectOfItsTasks(t *testing.T) {
 	}
 	for _, p := range []string{"infra", "infra", "skills"} {
 		id := e.create("task " + p).ID
-		e.s.todos.mu.Lock()
-		e.s.todos.todos[id].Project = p
-		e.s.todos.mu.Unlock()
+		bookEditRow(e.s, id, func(t *todobook.Todo) { t.Project = p })
 		e.s.superviseTodo(context.Background(), id, "conv_lead_a", nil, 0)
 	}
 	got := e.syncLeaders()
@@ -154,14 +153,15 @@ func TestTodoChangedTellsTheSupervisor(t *testing.T) {
 	if len(got) != 1 || changedOf(t, got[0]).Supervisor != "conv_lead_a" || changedOf(t, got[0]).What != "updated" {
 		t.Fatalf("supervised: %+v", got)
 	}
-	if _, _, err := e.s.updateSupervision(context.Background(), a, func(v *Supervision) bool { v.Supervisor = "conv_lead_b"; return true }); err != nil {
+	if _, _, err := e.s.updateSupervision(context.Background(), a, func(v *todobook.Supervision) bool { v.Supervisor = "conv_lead_b"; return true }); err != nil {
 		t.Fatal(err)
 	}
+	e.s.todosChanged(context.Background())
 	if got = e.settle(); len(got) != 1 || changedOf(t, got[0]).Supervisor != "conv_lead_b" {
 		t.Fatalf("moved: %+v", got)
 	}
 	// The supervision changing otherwise (a review's state) is not a todo.changed.
-	if _, _, err := e.s.updateSupervision(context.Background(), a, func(v *Supervision) bool { v.Round++; return true }); err != nil {
+	if _, _, err := e.s.updateSupervision(context.Background(), a, func(v *todobook.Supervision) bool { v.Round++; return true }); err != nil {
 		t.Fatal(err)
 	}
 	if got = e.settle(); len(got) != 0 {

@@ -46,6 +46,7 @@ import org.intellij.markdown.ast.ASTNode
 import org.intellij.markdown.ast.findChildOfType
 import org.intellij.markdown.ast.getTextInNode
 import org.intellij.markdown.flavours.gfm.GFMTokenTypes
+import persona.core.contracts.api.PeopleLookupPrefix
 import persona.core.contracts.api.PeopleLookupStore
 import persona.core.contracts.api.ResolvedPerson
 import persona.core.designsystem.PersonaFonts
@@ -183,6 +184,7 @@ internal fun scanRichTextInlines(
     root: ASTNode?,
     content: String,
     resolvePerson: ((String) -> ResolvedPerson?)? = null,
+    allowedPersonPrefixes: Set<PeopleLookupPrefix> = emptySet(),
 ): RichTextInlineScan {
     if (root == null || content.isEmpty()) return RichTextInlineScan(content.length, emptyMap(), emptyMap())
     val chips = LinkedHashMap<Int, FileChipInlineSpec>()
@@ -342,7 +344,7 @@ internal fun scanRichTextInlines(
             MarkdownElementTypes.CODE_SPAN -> {
                 if (!insideLink && resolvePerson != null) {
                     val words = codeSpanWords(node.getTextInNode(content).toString())
-                    val cand = PersonRefs.codePersonCandidate(words)
+                    val cand = PersonRefs.codePersonCandidate(words, allowedPersonPrefixes)
                     val matched = cand?.let { resolvePerson(it.query) }
                     if (cand != null && matched != null) {
                         personPills[node.startOffset] = PersonPillInlineSpec(
@@ -500,16 +502,24 @@ internal fun rememberPreparedRichTextInlines(
         (containerWidthPx - horizontalMarginPx).coerceAtLeast(floorPx)
     }
     val store: PeopleLookupStore? = peopleHost?.store
-    val candidates = remember(source, store != null) {
-        if (store == null) emptyList() else PersonRefs.extractMarkdownCandidates(source)
-    }
-    val peopleRevision = if (store != null && candidates.isNotEmpty()) {
+    val peopleRevision = if (store != null) {
         store.revision.collectAsState().value
     } else 0L
-    // Never fire resolution requests while a reply is actively streaming; re-ask after cache invalidation too.
-    if (store != null && !streaming && candidates.isNotEmpty()) {
-        LaunchedEffect(store, candidates, peopleRevision) {
-            store.ask(candidates)
+    val allowedPrefixes = remember(store, peopleRevision) {
+        store?.prefixes() ?: emptySet()
+    }
+    val candidates = remember(source, store != null, allowedPrefixes) {
+        if (store == null) emptyList() else PersonRefs.extractMarkdownCandidates(source, allowedPrefixes)
+    }
+    // Never fire resolution or state-probe requests while a reply is actively streaming.
+    if (store != null && !streaming) {
+        LaunchedEffect(store, peopleRevision) {
+            store.prefetchState()
+        }
+        if (candidates.isNotEmpty()) {
+            LaunchedEffect(store, candidates, peopleRevision) {
+                store.ask(candidates)
+            }
         }
     }
     val peopleSignature = remember(store, candidates, peopleRevision) {
@@ -529,11 +539,11 @@ internal fun rememberPreparedRichTextInlines(
             }
         }
     }
-    val scan = remember(root, source, peopleSignature, store) {
+    val scan = remember(root, source, peopleSignature, allowedPrefixes, store) {
         val resolver: ((String) -> ResolvedPerson?)? = if (store != null && peopleSignature.isNotEmpty()) {
             store::resolved
         } else null
-        scanRichTextInlines(root, source, resolver)
+        scanRichTextInlines(root, source, resolver, allowedPrefixes)
     }
     val linkStyles = remember(palette.link) {
         TextLinkStyles(SpanStyle(color = palette.link, fontWeight = FontWeight.Medium, textDecoration = TextDecoration.Underline))

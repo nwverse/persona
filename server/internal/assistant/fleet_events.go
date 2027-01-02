@@ -4,13 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
-	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	agentbrowser "github.com/nwverse/persona/server/internal/assistant/autonomy/agentbrowser"
+	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
@@ -132,7 +136,7 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 				if p["report_only"] != true {
 					s.fleet.list.NoteHook(machine, sid)
 				}
-				s.resetIdleObservation(machine, sid)
+				s.idleArchives().ResetObservation(machine, sid)
 				event, _ := p["event"].(string)
 				stopSig, _ := p["stop_sig"].(string)
 				s.fleet.done.NoteHook(machine, sid, event, stopSig)
@@ -158,7 +162,7 @@ func handleCompactDeliveryEvent(s *Service, machine string, params json.RawMessa
 	matched := false
 	for _, origin := range matchingParkedHandoffs(s, ctx, machine, sid, msgID) {
 		s.tasks.reviews.acquire(origin.ID)
-		cur, exists := s.todoNow(origin.ID)
+		cur, exists := s.book().Now(origin.ID)
 		p := cur.Supervision.Parking()
 		if exists && p != nil && p.Handoff != nil {
 			changed, _ := s.finishTaskHandoff(ctx, origin.ID, p.Handoff.ID, "failed", detail, now, true)
@@ -314,10 +318,21 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 		s.FinishInteraction(p.ID)
 	}
 }
+func (s *Service) agentBrowserNodeRequest(ctx context.Context, machine string, raw json.RawMessage) (any, bool, error) {
+	canon := s.canonical(machine)
+	res := agentbrowser.Handle(ctx, canon, raw, agentbrowser.NewHost(
+		func(ctx context.Context) agentbrowser.Policy { return s.settings(ctx).Permissions.CurrentPolicy() },
+		s.autonomousCaller, s.guestOf, s.nodeSession,
+		func() (agentbrowser.Bridge, bool) { b, ok := s.ext.(agentbrowser.Bridge); return b, ok },
+	))
+	return res, true, nil
+}
 
 // NodeRequest answers a node's requests that are the manager's (devices.Options.Answer); no tombstone check of their ids.
 func (s *Service) nodeRequest(ctx context.Context, machine, method string, params json.RawMessage) (any, bool, error) {
 	switch method {
+	case agentbrowser.NodeMethod:
+		return s.agentBrowserNodeRequest(ctx, machine, params)
 	case assistantwire.NodeVisitorBind:
 		out, err := larkxComponent(s).BindVisitor(ctx, machine, params)
 		return out, true, err
@@ -350,7 +365,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return nil, true, err
 		}
-		t, ok := s.todos.activeTodo([2]string{machine, q.SessionID.String()})
+		t, ok := s.book().ActiveTodo([2]string{machine, q.SessionID.String()})
 		waiting, _ := s.sessionGoalWait(t, s.canonical(machine), q.SessionID.String())
 		return assistantwire.GoalWaitReply{Waiting: ok && waiting}, true, nil
 	case "direction.create":
@@ -450,7 +465,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			return nil, true, err
 		}
 		p.Interaction.MachineID = machine
-		s.resetIdleObservation(machine, p.Interaction.SessionID)
+		s.idleArchives().ResetObservation(machine, p.Interaction.SessionID)
 		s.placeCard(&p.Interaction)
 		if sum, ok := s.assistantSummary(ctx, p.Interaction.ToolName, p.Interaction.Summary); ok {
 			p.Interaction.Summary = sum
@@ -573,7 +588,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		listCtx, listed, side := s.toolListingSource(ctx, machine, session, p.Assistant && !guest)
 		effectiveAssistant := p.Assistant && s.assistantDiscovery(listCtx, machine, listed)
 		compact := p.WithSOTASurface && effectiveAssistant && !guest && !side && s.sotaToolSurfaceOn(ctx)
-		var workerTask Todo
+		var workerTask todobook.Todo
 		if !effectiveAssistant && !guest && session != "" {
 			if task, ok := s.taskOf(ctx, s.canonical(machine), session); ok {
 				workerTask, folding = task, folding || (task.Supervision != nil && task.Supervision.Supervisor != "")

@@ -3,6 +3,7 @@
 package assistant
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,18 +27,15 @@ func TestTodoManageGuardCoversEveryTodoPrivacyBoundary(t *testing.T) {
 	s, _ := newQuietServiceOn(t, st)
 	ctx := t.Context()
 	now := time.Now().UTC()
-	s.todos.mu.Lock()
-	s.todos.loaded = true
-	if s.todos.todos == nil {
-		s.todos.todos = map[string]*Todo{}
+	seedTodoMap(s, map[string]*todobook.Todo{
+		"todo_plain":      {ID: "todo_plain", Title: "Water the plants", CreatedAt: now},
+		"todo_linked":     {ID: "todo_linked", Title: "Clinic follow-up", CreatedAt: now, Spaces: []todobook.TodoSpace{{MachineID: "server", Space: SpaceHealth, LinkedAt: now}}},
+		"todo_supervised": {ID: "todo_supervised", Title: "Sleep tracking", CreatedAt: now, Supervision: &todobook.Supervision{Supervisor: "lead-offline"}},
+		"todo_origin":     {ID: "todo_origin", Title: "Lab results", CreatedAt: now, Origin: "lead-offline"},
+	})
+	if _, err := s.book().AttachSpace(context.Background(), "todo_linked", "server", SpaceHealth); err != nil {
+		t.Fatal(err)
 	}
-	s.todos.todos["todo_plain"] = &Todo{ID: "todo_plain", Title: "Water the plants", CreatedAt: now}
-	s.todos.todos["todo_linked"] = &Todo{ID: "todo_linked", Title: "Clinic follow-up", CreatedAt: now,
-		Spaces: []TodoSpace{{MachineID: "server", Space: SpaceHealth, LinkedAt: now}}}
-	s.todos.todos["todo_supervised"] = &Todo{ID: "todo_supervised", Title: "Sleep tracking", CreatedAt: now,
-		Supervision: &Supervision{Supervisor: "lead-offline"}}
-	s.todos.todos["todo_origin"] = &Todo{ID: "todo_origin", Title: "Lab results", CreatedAt: now, Origin: "lead-offline"}
-	s.todos.mu.Unlock()
 
 	card := func(id string) proto.Interaction {
 		return proto.Interaction{ID: "ix_" + id, MachineID: "server", SessionID: "main-1", Kind: proto.IxPermission,
@@ -72,10 +71,7 @@ func TestTodoManageGuardCoversEveryTodoPrivacyBoundary(t *testing.T) {
 
 	// A noted space that cannot be read fails closed for a supervisor the book has not seen.
 	st.spacesErr = errors.New("the database is down")
-	s.todos.mu.Lock()
-	s.todos.todos["todo_unread"] = &Todo{ID: "todo_unread", Title: "Unread supervisor", CreatedAt: now,
-		Supervision: &Supervision{Supervisor: "lead-unseen"}}
-	s.todos.mu.Unlock()
+	putTodo(s, todobook.Todo{ID: "todo_unread", Title: "Unread supervisor", CreatedAt: now, Supervision: &todobook.Supervision{Supervisor: "lead-unseen"}})
 	if g := autonomy.EvaluateTodoManage(trusted, card("todo_unread"), "todo_unread", noBoundary, guard); g.Allowed() || g.Reason() != "privacy_space_outbound_protected" {
 		t.Fatalf("unreadable noted space: allowed=%v reason=%q, want the card kept", g.Allowed(), g.Reason())
 	}

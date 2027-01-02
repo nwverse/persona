@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import PersonaWire
 
 /// One of the Mac's displays on its Screen Sharing picture (#80): an id that stays the same across connections, and
 /// where the display is on the framebuffer, in pixels.

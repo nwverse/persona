@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -113,6 +114,17 @@ func seedRetiredEvidence(t *testing.T, d *db.DB, id string, proofs []extension.R
 				}
 			default:
 				t.Fatalf("unexpected account table %q", proof.Ref())
+			}
+		case extension.RetiredEvidenceModuleEnabled:
+			var sw db.ModuleSwitch
+			if _, err := d.Setting(ctx, db.ModulesSettingKey, &sw); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(sw.Enabled, proof.Ref()) {
+				sw.Enabled = append(sw.Enabled, proof.Ref())
+			}
+			if err := d.PutSetting(ctx, db.ModulesSettingKey, sw); err != nil {
+				t.Fatal(err)
 			}
 		default:
 			t.Fatalf("unknown evidence kind %q", proof.Kind())

@@ -438,19 +438,19 @@ func TestBotmuxOwnerUnionIDOnConnect(t *testing.T) {
 	_ = s.botmuxOwner().Save(ctx, "on_mine")
 
 	h.Hub.(*fakeHub).answerApp(assistantwire.AppSettings, assistantwire.AgentsDisplayGet, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
-	if got, ok := ownerOf(s.models().NodeConnectCalls(ctx, "m1")); !ok || got != "on_mine" {
+	if got, ok := ownerOf(s.nodeConnectCalls(ctx, "m1")); !ok || got != "on_mine" {
 		t.Fatalf("default manager: %q %v", got, ok)
 	}
 	h.Hub.(*fakeHub).answerApp(assistantwire.AppSettings, assistantwire.AgentsDisplayGet, func(json.RawMessage) (any, error) {
 		return map[string]any{"show_botmux": true, "botmux_owner_union_id": "on_shared"}, nil
 	})
-	if got, ok := ownerOf(s.models().NodeConnectCalls(ctx, "m1")); !ok || got != "on_shared" {
+	if got, ok := ownerOf(s.nodeConnectCalls(ctx, "m1")); !ok || got != "on_shared" {
 		t.Fatalf("another manager: %q %v", got, ok)
 	}
 	h.Hub.(*fakeHub).answerApp(assistantwire.AppSettings, assistantwire.AgentsDisplayGet, func(json.RawMessage) (any, error) {
 		return nil, errors.New("the default manager is away")
 	})
-	if got, ok := ownerOf(s.models().NodeConnectCalls(ctx, "m1")); ok {
+	if got, ok := ownerOf(s.nodeConnectCalls(ctx, "m1")); ok {
 		t.Fatalf("an unreadable id must hand nothing, got %q", got)
 	}
 }

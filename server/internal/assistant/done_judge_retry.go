@@ -15,7 +15,7 @@ import (
 
 const taskDoneRecoveryInterval = 15 * time.Minute
 
-func (s *Service) retryFailedTaskJudgment(ctx context.Context, t Todo, e turns.TaskTurn, row proto.Session) {
+func (s *Service) retryFailedTaskJudgment(ctx context.Context, t todobook.Todo, e turns.TaskTurn, row proto.Session) {
 	if !s.failedJudgmentCurrent(ctx, t, e) {
 		return
 	}
@@ -29,13 +29,13 @@ func (s *Service) retryFailedTaskJudgment(ctx context.Context, t Todo, e turns.T
 	s.autoFinishTaskMode(ctx, t, e.Work, true, false, &e)
 }
 
-func (s *Service) failedJudgmentCurrent(ctx context.Context, t Todo, expected turns.TaskTurn) bool {
+func (s *Service) failedJudgmentCurrent(ctx context.Context, t todobook.Todo, expected turns.TaskTurn) bool {
 	if !s.judgmentRunCurrent(ctx, t.ID, expected.Judged.Run) {
 		return false
 	}
-	current, ok := s.todoNow(t.ID)
+	current, ok := s.book().Now(t.ID)
 	if !ok || current.Supervision == nil || current.DoneAt != nil ||
-		current.Phase == assistantwire.TaskPhaseWaiting || !sameTaskRuntime(t, current) ||
+		current.Phase == assistantwire.TaskPhaseWaiting || !todobook.SameTaskRuntime(t, current) ||
 		current.Supervision.Supervisor != t.Supervision.Supervisor {
 		return false
 	}
@@ -65,7 +65,7 @@ func (s *Service) failedJudgmentCurrent(ctx context.Context, t Todo, expected tu
 	return s.tasks.turns.JudgmentCurrent(ctx, t.ID, expected)
 }
 
-func (s *Service) completionFallbackReport(ctx context.Context, t Todo, work time.Time) (string, []string) {
+func (s *Service) completionFallbackReport(ctx context.Context, t todobook.Todo, work time.Time) (string, []string) {
 	v := t.Supervision
 	if v.UpdatedAt.After(work) {
 		work = v.UpdatedAt

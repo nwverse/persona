@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kb/eventstore"
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
@@ -41,9 +42,6 @@ func (f *kbEventTestHub) KBEvent(event string, params any) error {
 	return nil
 }
 
-// EventPublisher is the test hub itself: it takes the typed kb events.
-func (f *kbEventTestHub) EventPublisher() EventPublisher { return f }
-
 func (f *kbEventTestHub) eventsNow() []recordedKBEvent {
 	f.muEvents.Lock()
 	defer f.muEvents.Unlock()
@@ -67,7 +65,7 @@ func TestKBEventsFollowSuccessfulWritesAndForget(t *testing.T) {
 	f := &kbEventTestHub{fakeHub: newFakeHub()}
 	f.hello.KB = &assistantwire.KBSettings{}
 	f.setZone(t, "UTC")
-	s := newComponent(t, f, nil, Options{Dir: t.TempDir()})
+	s := newComponent(t, f, nil, Options{Dir: t.TempDir(), EventPublisher: func() EventPublisher { return f }})
 	e := kbEng(t, s)
 	if err := e.Store.PutChat(&kb.Chat{ID: "example-chat", Source: "example", Name: "示例会话"}); err != nil {
 		t.Fatal(err)
@@ -109,7 +107,7 @@ func TestKBForgottenWaitsForIndexCleanup(t *testing.T) {
 	f.hello.KB = &assistantwire.KBSettings{}
 	st := &failingKBIndex{newKBStore()}
 	f.setZone(t, "UTC")
-	s := newComponent(t, f, st, Options{Dir: t.TempDir()})
+	s := newComponent(t, f, st, Options{Dir: t.TempDir(), EventPublisher: func() EventPublisher { return f }})
 	_ = kbEng(t, s)
 	if _, err := s.Forget(context.Background(), "example"); err == nil {
 		t.Fatal("failed index deletion reported success")
@@ -125,7 +123,7 @@ func TestKBForgottenWaitsForIndexCleanup(t *testing.T) {
 func TestKBEventsDoNotBlockWritesAndQueueIsBounded(t *testing.T) {
 	block := make(chan struct{})
 	f := &kbEventTestHub{fakeHub: newFakeHub(), block: block}
-	s := New(f, Options{})
+	s := New(f, Options{EventPublisher: func() EventPublisher { return f }})
 	defer close(block)
 	done := make(chan struct{})
 	go func() {
@@ -147,8 +145,42 @@ func TestKBEventsDoNotBlockWritesAndQueueIsBounded(t *testing.T) {
 	}
 }
 
+func TestKBEventsRecoverAfterNilPublisherTransition(t *testing.T) {
+	pub1 := &kbEventTestHub{fakeHub: newFakeHub()}
+	pub2 := &kbEventTestHub{fakeHub: newFakeHub()}
+	var mu sync.Mutex
+	var current EventPublisher = pub1
+	s := New(pub1, Options{EventPublisher: func() EventPublisher {
+		mu.Lock()
+		defer mu.Unlock()
+		p := current
+		if p == pub1 {
+			// Simulate the publisher disappearing right after kbQueueEvent checks it.
+			current = nil
+		}
+		return p
+	}})
+
+	s.kbChanged(kb.Change{Kind: kb.KindChat, ID: "first", What: "metadata"})
+	settleKBEvents(t, s)
+	if got := pub1.eventsNow(); len(got) != 1 {
+		t.Fatalf("first publisher events = %+v, want 1", got)
+	}
+
+	mu.Lock()
+	current = pub2
+	mu.Unlock()
+
+	s.kbChanged(kb.Change{Kind: kb.KindChat, ID: "second", What: "summary"})
+	settleKBEvents(t, s)
+	if got := pub2.eventsNow(); len(got) != 1 {
+		t.Fatalf("second publisher events = %+v, want 1", got)
+	}
+}
+
 type sourceEventTestStore struct {
 	*db.DB
+	*eventstore.Store
 	failAppend bool
 	failAck    bool
 }
@@ -157,14 +189,14 @@ func (s *sourceEventTestStore) AppendKBDurableEvents(ctx context.Context, stream
 	if s.failAppend {
 		return errors.New("database append unavailable")
 	}
-	return s.DB.AppendKBDurableEvents(ctx, stream, events)
+	return s.Store.AppendKBDurableEvents(ctx, stream, events)
 }
 
 func (s *sourceEventTestStore) AdvanceKBEventCheckpoint(ctx context.Context, stream kbwire.EventStreamID, consumer kbwire.EventConsumer, position kbwire.EventPosition) error {
 	if s.failAck {
 		return errors.New("checkpoint write unavailable")
 	}
-	return s.DB.AdvanceKBEventCheckpoint(ctx, stream, consumer, position)
+	return s.Store.AdvanceKBEventCheckpoint(ctx, stream, consumer, position)
 }
 
 func newSourceEventHarness(t *testing.T) (*Component, *kb.Engine, *sourceEventTestStore, *fakeHub) {
@@ -174,7 +206,7 @@ func newSourceEventHarness(t *testing.T) (*Component, *kb.Engine, *sourceEventTe
 		t.Fatal(err)
 	}
 	t.Cleanup(database.Close)
-	store := &sourceEventTestStore{DB: database}
+	store := &sourceEventTestStore{DB: database, Store: eventstore.NewFromDB(database)}
 	f := newFakeHub()
 	f.hello.KB = &assistantwire.KBSettings{}
 	f.setZone(t, "UTC")

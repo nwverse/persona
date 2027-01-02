@@ -7,7 +7,7 @@
 // shrank, before that clamped scroll event is dispatched, as browsers order them.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Item, Session } from "../../lib/types";
 
 vi.hoisted(() => {
@@ -61,6 +61,11 @@ let host: HTMLDivElement;
 let root: Root;
 let size = { scrollHeight: 0, clientHeight: 0 };
 let top = 0;
+
+// Opening at a message loads these two on demand. A first load can outlast a case's own wait on a busy host (#52631).
+beforeAll(async () => {
+  await Promise.all([import("./land-message"), import("../../lib/chat-search-history")]);
+}, 60_000);
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -268,7 +273,7 @@ describe("ChatView stays at the end while content shrinks", () => {
     expect(host.textContent).toContain(jumpLabel(false));
   });
 
-  it("resumes bottom following after UNFOLD_PAUSE when an AgentEmbed resize stays near the end", () => {
+  it("keeps scrollTop anchored with 0px drift after UNFOLD_PAUSE and quiet timers on small AgentEmbed growth near the bottom, and silently resumes following when collapsed back to the end", () => {
     const scroller = openAtEnd();
     const embed = document.createElement("div");
     embed.setAttribute("data-agent-embed", "ready");
@@ -280,22 +285,111 @@ describe("ChatView stays at the end while content shrinks", () => {
       return new DOMRect();
     });
 
-    // Small +40px growth near the bottom (gap = 40 <= REPIN_NEAR 100).
+    // Small +90px growth at the bottom (gap = 90 <= REPIN_NEAR 100): must stay anchored at 1200 through 300ms, 600ms, and 1000ms.
+    act(() => {
+      embed.dispatchEvent(new CustomEvent("persona:html-card-resize", { bubbles: true }));
+    });
+    size.scrollHeight = 2090;
+    act(() => sizesChanged());
+    expect(scroller.scrollTop).toBe(1200);
+
+    // After UNFOLD_PAUSE (300ms), compensate quiet (600ms), and anchor quiet (1000ms): 0px scrollTop drift and Jump-to-bottom pill visible.
+    for (const stepMs of [350, 300, 500]) {
+      act(() => {
+        vi.advanceTimersByTime(stepMs);
+      });
+      expect(scroller.scrollTop).toBe(1200);
+    }
+    expect(host.textContent).toContain(jumpLabel(false));
+
+    // Expanding a second small section (+84px) also keeps scrollTop anchored with 0px drift.
+    act(() => {
+      embed.dispatchEvent(new CustomEvent("persona:html-card-resize", { bubbles: true }));
+    });
+    size.scrollHeight = 2174;
+    act(() => sizesChanged());
+    act(() => {
+      vi.advanceTimersByTime(1200);
+    });
+    expect(scroller.scrollTop).toBe(1200);
+    expect(host.textContent).toContain(jumpLabel(false));
+
+    // Collapsing both sections back to the original bottom (gap = 0 <= REPIN_AT_BOTTOM) silently resumes following without jumping.
+    act(() => {
+      embed.dispatchEvent(new CustomEvent("persona:html-card-resize", { bubbles: true }));
+    });
+    size.scrollHeight = 2000;
+    act(() => sizesChanged());
+    act(() => {
+      vi.advanceTimersByTime(350);
+    });
+    expect(scroller.scrollTop).toBe(1200);
+    expect(host.textContent).not.toContain(jumpLabel(false));
+
+    // Once back in following mode, subsequent streaming growth tracks the end naturally.
+    size.scrollHeight = 2300;
+    act(() => sizesChanged());
+    expect(scroller.scrollTop).toBe(1500);
+  });
+
+  it("does not snap scrollTop or hijack following when compensate quiet timer fires after a small embedded resize", () => {
+    const scroller = openAtEnd();
+    const embed = document.createElement("div");
+    embed.setAttribute("data-agent-embed", "ready");
+    scroller.append(embed);
+
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this === scroller) return new DOMRect(0, 0, 800, size.clientHeight);
+      if (this === embed) return new DOMRect(0, 180, 800, 320);
+      return new DOMRect();
+    });
+
+    // Small +40px growth triggers resize + repeated ResizeObserver ticks that push the 600ms quiet timer past UNFOLD_PAUSE.
     act(() => {
       embed.dispatchEvent(new CustomEvent("persona:html-card-resize", { bubbles: true }));
     });
     size.scrollHeight = 2040;
     act(() => sizesChanged());
-    expect(scroller.scrollTop).toBe(1200);
-
-    // After UNFOLD_PAUSE without user movement, ChatView resumes following and tracks subsequent streaming growth.
     act(() => {
-      vi.advanceTimersByTime(350);
+      vi.advanceTimersByTime(150);
     });
-    expect(scroller.scrollTop).toBe(1240);
-    size.scrollHeight = 2300;
+    // Another layout tick while anchored keeps the 600ms quiet timer armed.
     act(() => sizesChanged());
-    expect(scroller.scrollTop).toBe(1500);
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(scroller.scrollTop).toBe(1200);
+    expect(host.textContent).toContain(jumpLabel(false));
+  });
+
+  it("does not let a pending embedded-resize settle timer hijack a navigation started during UNFOLD_PAUSE", () => {
+    const scroller = openAtEnd();
+    const embed = document.createElement("div");
+    embed.setAttribute("data-agent-embed", "ready");
+    scroller.append(embed);
+
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this === scroller) return new DOMRect(0, 0, 800, size.clientHeight);
+      if (this === embed) return new DOMRect(0, 180, 800, 320);
+      return new DOMRect();
+    });
+
+    // Start an embedded resize at the bottom (gap = 0), arming UNFOLD_PAUSE (300ms) and quiet (1000ms) timers.
+    act(() => {
+      embed.dispatchEvent(new CustomEvent("persona:html-card-resize", { bubbles: true }));
+    });
+    // Before 300ms elapses, user scrolls up to history and stays away from the bottom.
+    act(() => {
+      scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -400, bubbles: true }));
+      scroller.scrollTop = 200;
+      scroller.dispatchEvent(new Event("scroll"));
+    });
+    // Even if timers fire later, scrollTop stays at 200 and Jump-to-bottom stays visible.
+    act(() => {
+      vi.advanceTimersByTime(1200);
+    });
+    expect(scroller.scrollTop).toBe(200);
+    expect(host.textContent).toContain(jumpLabel(false));
   });
 
   it("ignores persona:html-card-resize from an off-screen AgentEmbed above the viewport and preserves atEnd following and shiftAbove compensation", () => {

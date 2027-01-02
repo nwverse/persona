@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import PersonaModuleAPI
+import PersonaWire
 import SwiftUI
 import UIKit
 

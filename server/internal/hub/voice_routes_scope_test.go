@@ -220,11 +220,11 @@ func voiceHub(t *testing.T) (*Hub, string, *guardManager, *guardManager) {
 	}
 	a := connectGuardManager(t, h, srv.URL, assistantwire.AssistantID, answer(false))
 	b := connectGuardManager(t, h, srv.URL, "m-0b0b0b", answer(true))
-	if _, err := h.moveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	b.report(t, devicewire.State{Machine: proto.Machine{ID: "mb", Name: "mb"}})
-	eventually(t, 5*time.Second, "mb", func() bool { return h.localMachine("mb") != nil })
+	eventually(t, 5*time.Second, "mb", func() bool { return h.reg().MachineByID("mb") != nil })
 	return h, srv.URL, a, b
 }
 
@@ -240,7 +240,7 @@ func TestVoiceProgramOnAnExtensionsToken(t *testing.T) {
 		{MachineID: "mb", SessionID: "bh", Title: "SPACE-SESSION", Cwd: "/home/me/.persona/health", Assistant: true, Space: "health"},
 		{MachineID: "mb", SessionID: "br", Title: "ROOM-SESSION", Cwd: "/home/me/.persona/guest-meeting/" + room, Origin: "meeting", OriginRef: room},
 	}})
-	eventually(t, 5*time.Second, "mb's sessions", func() bool { _, ok := h.localMachine("mb").session("br"); return ok })
+	eventually(t, 5*time.Second, "mb's sessions", func() bool { _, ok := h.reg().MachineByID("mb").session("br"); return ok })
 	for _, ix := range []proto.Interaction{
 		{ID: "ix_ok", MachineID: "mb", SessionID: "b1", Cwd: "/work/project", Kind: proto.IxQuestion, Summary: "OK-CARD"},
 		{ID: "ix_private", MachineID: "mb", SessionID: "b1", Cwd: "/work/project", Kind: proto.IxQuestion, Private: true, Summary: "PRIVATE-CARD"},

@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -90,7 +91,7 @@ func (n *Node) worktreeDelete(ctx context.Context, kind, id string, raw json.Raw
 		return nil, localws.ComposerError(ctx, "preview_stale")
 	}
 	if dirty > 0 && !in.Force {
-		return nil, refusal("worktree_dirty", i18n.T(i18n.From(ctx), "worktree-composer.dirty"), map[string]any{"dirty": dirty})
+		return nil, sessionexec.Refusal("worktree_dirty", i18n.T(i18n.From(ctx), "worktree-composer.dirty"), map[string]any{"dirty": dirty})
 	}
 	if orcahost.FolderWorkspace(w) && in.DeleteBranch {
 		return nil, localws.ComposerError(ctx, "folder_branch")
@@ -156,7 +157,7 @@ func (n *Node) worktreeDelete(ctx context.Context, kind, id string, raw json.Raw
 
 func (n *Node) reconcileComposerDeletion(ctx context.Context, w orcahost.Worktree) proto.WorktreeDeleteResult {
 	res := proto.WorktreeDeleteResult{WorkspaceID: proto.PaneWorkspaceID(w.WorktreeID), State: proto.WorktreeDeleteResultStateUnknown}
-	h, err := n.hostOfKind("orca")
+	h, err := n.browser().HostOfKind("orca", n.defaultKind)
 	if err != nil {
 		return res
 	}

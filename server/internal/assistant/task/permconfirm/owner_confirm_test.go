@@ -210,7 +210,7 @@ func TestOwnerConfirmedRowStartsAtItsRequestedModeOnTheSameTarget(t *testing.T) 
 		func(tk *task) bool { return tk.deferred }, func(*task) bool { return false }, nil,
 		func(i int) { excluded[i] = true }, func(tk *task, d bool) { tk.deferred = d },
 		func(int, *task, assistantwire.RolePipelineStage) {},
-		func(tk *task, fresh assistantwire.TaskPermissionPreview) { tk.kept = &fresh })
+		func(tk *task, fresh assistantwire.TaskPermissionPreview, _ bool) { tk.kept = &fresh })
 	if err != nil {
 		t.Fatalf("confirm: %v", err)
 	}

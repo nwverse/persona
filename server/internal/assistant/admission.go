@@ -420,7 +420,7 @@ func rankedAdmissionCandidatesWithCtx(ctx context.Context, s *Service, except st
 	evalProbes := func(list []localSurvivor) []bool {
 		res := placementrank.EvaluateCandidates(ctx, placementrank.DefaultProbeConcurrency, list, func(probeCtx context.Context, _ int, item localSurvivor) bool {
 			if item.child != nil {
-				probeCtx = context.WithValue(probeCtx, placementKey{}, item.child)
+				probeCtx = withPlacement(probeCtx, item.child)
 			}
 			return suitable(probeCtx, item.d)
 		})
@@ -667,24 +667,7 @@ func (s *Service) resourceLockCountLocked(machineID, lock string) int {
 	if lock == "" {
 		return 0
 	}
-	return s.todos.resourceLockCount(s.canonical(machineID), lock, s.canonical)
-}
-
-func (b *todoBook) resourceLockCount(machineID, lock string, canonical func(string) string) int {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	count := 0
-	for _, t := range b.todos {
-		if t == nil || t.DoneAt != nil || t.Cancelled() || !strings.EqualFold(t.ResourceLock, lock) {
-			continue
-		}
-		if slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
-			return a.Active() && canonical(a.MachineID) == machineID
-		}) {
-			count++
-		}
-	}
-	return count
+	return s.book().ResourceLockCount(s.canonical(machineID), lock, s.canonical)
 }
 
 func (s *Service) resourceLockViolationLocked(p *placement, machineID, lock string) *i18n.Message {
@@ -772,7 +755,7 @@ func (s *Service) groupViolationLocked(lim admissionLimits) *i18n.Message {
 // direction cap is not evaluated for this start.
 func (s *Service) taskDirection(ctx context.Context, t *PlanTask) string {
 	if t.TodoID != "" {
-		if todo, ok := s.todoNow(t.TodoID); ok && todo.Supervision != nil && todo.Supervision.Supervisor != "" {
+		if todo, ok := s.book().Now(t.TodoID); ok && todo.Supervision != nil && todo.Supervision.Supervisor != "" {
 			return todo.Supervision.Supervisor
 		}
 	}
@@ -786,27 +769,10 @@ func (s *Service) taskDirection(ctx context.Context, t *PlanTask) string {
 // never the admission lock, so it is safe to call while admission.mu is held. The fleet snapshot is read after the
 // todo lock is released, so this never nests the fleet lock under the todo lock.
 func (s *Service) directionCountLocked(direction string) int {
-	type linkedAgent struct{ machine, session string }
-	var candidates []linkedAgent
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if t.DoneAt != nil || t.Cancelled() || t.Supervision == nil || t.Supervision.Supervisor != direction {
-			continue
-		}
-		if directionIdle(t) {
-			continue
-		}
-		for _, a := range t.Agents {
-			if a.Active() {
-				candidates = append(candidates, linkedAgent{a.MachineID, a.SessionID})
-				break // one slot per task, however many agents it links
-			}
-		}
-	}
-	s.todos.mu.RUnlock()
+	candidates := s.book().DirectionSlots(direction)
 	n := 0
 	for _, a := range candidates {
-		if s.seenWorking(a.machine, a.session) {
+		if s.seenWorking(a.MachineID, a.SessionID) {
 			n++
 		}
 	}
@@ -822,38 +788,20 @@ func (s *Service) groupCountLocked(g admissionline.GroupCap) int {
 	if m.Empty() {
 		return 0
 	}
-	type linkedAgent struct{ machine, session string }
-	var tasks [][]linkedAgent
-	var taskIDs []string
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if t.DoneAt != nil || t.Cancelled() || directionIdle(t) {
-			continue
-		}
-		var agents []linkedAgent
-		for _, a := range t.Agents {
-			if a.Active() {
-				agents = append(agents, linkedAgent{a.MachineID, a.SessionID})
-			}
-		}
-		if len(agents) > 0 {
-			tasks = append(tasks, agents)
-			taskIDs = append(taskIDs, t.ID)
-		}
-	}
-	s.todos.mu.RUnlock()
+	slots := s.book().GroupSlots()
 	n := 0
-	for i, agents := range tasks {
+	for taskID, agents := range slots {
 		owner := ""
 		if g.Pool() != "" {
-			owner = s.todoPool(taskIDs[i])
+			owner = s.todoPool(taskID)
 		}
 		for _, a := range agents {
-			if canon := s.canonical(a.machine); m.AllowsMachine(canon) {
-				if g.Pool() != "" && !m.AllowsOwner(cmp.Or(owner, s.sessionOwnerPool(canon, a.session))) {
+			canon := s.canonical(a.MachineID)
+			if m.AllowsMachine(canon) {
+				if g.Pool() != "" && !m.AllowsOwner(cmp.Or(owner, s.sessionOwnerPool(canon, a.SessionID))) {
 					continue // another pool started this work: it holds that pool's slot, not this one
 				}
-				if launcher, working := s.fleet.list.Previous(canon).WorkingLauncher(a.session); working && m.AllowsLauncher(launcher) {
+				if launcher, working := s.fleet.list.Previous(canon).WorkingLauncher(a.SessionID); working && m.AllowsLauncher(launcher) {
 					n++
 					break // one slot per task
 				}
@@ -873,7 +821,7 @@ func (s *Service) groupInFlight(g models.LauncherGroup) int {
 // directionIdle says an open task's linked agent is not consuming a direction slot: parked tasks, tasks waiting for
 // the owner to decide (a needs_user review or the done judge's owner wait), and tasks whose work is finished and held
 // short of live (stopped at a PR, merged but not deployed, or deployed off by default).
-func directionIdle(t *Todo) bool {
+func directionIdle(t *todobook.Todo) bool {
 	if v := t.Supervision; v != nil {
 		if v.Parking() != nil || v.State == todobook.ReviewNeedsUser || v.Waits != nil {
 			return true

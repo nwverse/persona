@@ -124,6 +124,7 @@ func (a WatchAckText) Wire() string { return a.watchAckText }
 
 const (
 	watchDelayMaxSeconds    = 3600
+	watchDebounceMaxSeconds = 3600
 	watchCooldownMaxSeconds = 86400
 	watchTargetMaxBytes     = 256
 	watchRunIfMaxCommand    = 4096
@@ -145,6 +146,20 @@ func ParseWatchDelay(seconds int) (out outcome.Of[WatchDelay, Fail]) {
 
 // Wire is the delay in seconds. Adapters only.
 func (d WatchDelay) Wire() int { return d.watchDelay }
+
+// WatchDebounce is the optional trailing-edge coalescing window in seconds per (watch, source/account/container). The zero WatchDebounce is no debounce.
+type WatchDebounce struct{ watchDebounce int }
+
+// ParseWatchDebounce accepts a non-negative trailing debounce window up to one hour.
+func ParseWatchDebounce(seconds int) (out outcome.Of[WatchDebounce, Fail]) {
+	if seconds < 0 || seconds > watchDebounceMaxSeconds {
+		return out.Err(wrong("watch.debounce_seconds.invalid", "debounceSeconds"))
+	}
+	return out.Ok(WatchDebounce{watchDebounce: seconds})
+}
+
+// Wire is the debounce window in seconds. Adapters only.
+func (d WatchDebounce) Wire() int { return d.watchDebounce }
 
 // WatchCooldown is the minimum interval in seconds between consecutive triggers of the same watch rule.
 // The zero WatchCooldown is no cooldown.

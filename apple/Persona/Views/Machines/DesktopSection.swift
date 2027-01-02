@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// Desktop on a Linux computer's page (#18142): its own desktop over VNC, through the same live screen and authorized

@@ -1,4 +1,5 @@
 import AVKit
+import PersonaWire
 import SwiftUI
 
 /// The files a sent message carries (`AttachedFile`), above its text: one card each, a video or a recording to play,

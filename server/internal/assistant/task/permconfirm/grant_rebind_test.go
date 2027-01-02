@@ -2,6 +2,7 @@ package permconfirm_test
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -152,31 +153,31 @@ func TestCheckAdmittedWorkspaceRequiresAuthorizedTarget(t *testing.T) {
 	grant := db.TodoDecisionRow{ID: "dec_ws", SourceMachine: "box", ExecutionMode: proto.ModeBypass,
 		ExecutionWorkspace: wt, ExecutionRole: "dev", ExecutionLauncher: "claude", ExecutionAgent: "claude"}
 	resolved := &assistantwire.TaskWorkspaceResolved{Machine: "box", Path: wt}
-	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, resolved, grant, true, false, false); err != nil {
+	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, resolved, grant, true, false, false, nil); err != nil {
 		t.Fatalf("matching admitted worktree refused: %v", err)
 	}
 	other := &assistantwire.TaskWorkspaceResolved{Machine: "box", Path: "/wt/app/task/other"}
-	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, other, grant, true, false, false); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, other, grant, true, false, false, nil); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
 		t.Fatalf("mismatched admitted worktree accepted: %v", err)
 	}
-	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, nil, grant, true, false, false); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, nil, grant, true, false, false, nil); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
 		t.Fatalf("missing admitted workspace accepted: %v", err)
 	}
-	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, resolved, grant, false, false, false); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, resolved, grant, false, false, false, nil); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
 		t.Fatalf("missing grant accepted: %v", err)
 	}
 	confirmation := &assistantwire.TaskPermissionPreview{Workspace: wt, Effective: proto.ModeBypass}
-	if err := permconfirm.CheckAdmittedWorkspace("", confirmation, resolved, db.TodoDecisionRow{}, false, false, false); err != nil {
+	if err := permconfirm.CheckAdmittedWorkspace("", confirmation, resolved, db.TodoDecisionRow{}, false, false, false, nil); err != nil {
 		t.Fatalf("matching confirmed worktree refused: %v", err)
 	}
-	if err := permconfirm.CheckAdmittedWorkspace("", confirmation, other, db.TodoDecisionRow{}, false, false, false); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+	if err := permconfirm.CheckAdmittedWorkspace("", confirmation, other, db.TodoDecisionRow{}, false, false, false, nil); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
 		t.Fatalf("mismatched confirmed worktree accepted: %v", err)
 	}
-	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, confirmation, resolved, grant, true, false, false); err != nil {
+	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, confirmation, resolved, grant, true, false, false, nil); err != nil {
 		t.Fatalf("matching grant and confirmation refused: %v", err)
 	}
 	drifted := &assistantwire.TaskPermissionPreview{Workspace: "/wt/app/other", Effective: proto.ModeBypass}
-	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, drifted, resolved, grant, true, false, false); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, drifted, resolved, grant, true, false, false, nil); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
 		t.Fatalf("drifted confirmation accepted: %v", err)
 	}
 	cwd := wt
@@ -244,41 +245,41 @@ func TestCheckAdmittedWorkspaceReadonlyRebindFailsClosed(t *testing.T) {
 		ExecutionLauncher: "claude", ExecutionHost: "herdr", ExecutionAgent: "claude",
 	}
 	resolved := &assistantwire.TaskWorkspaceResolved{Machine: "box", Path: "/wt/app/todo_1"}
-	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, resolved, grant, true, true, true); err != nil {
+	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, resolved, grant, true, true, true, nil); err != nil {
 		t.Fatalf("admitted isolated rebind refused: %v", err)
 	}
 	confirmation := &assistantwire.TaskPermissionPreview{Workspace: "/wt/app/todo_1", Effective: proto.ModeBypass}
-	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, confirmation, resolved, grant, true, true, true); err != nil {
+	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, confirmation, resolved, grant, true, true, true, nil); err != nil {
 		t.Fatalf("admitted isolated rebind with matching confirmation refused: %v", err)
 	}
 	oldConfirmation := &assistantwire.TaskPermissionPreview{Workspace: "/code/app", Effective: proto.ModeBypass}
-	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, oldConfirmation, resolved, grant, true, true, true); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, oldConfirmation, resolved, grant, true, true, true, nil); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
 		t.Fatalf("old confirmation accepted for isolated rebind: %v", err)
 	}
-	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, nil, grant, true, true, true); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, nil, grant, true, true, true, nil); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
 		t.Fatalf("missing resolved accepted for isolated rebind: %v", err)
 	}
 	relative := &assistantwire.TaskWorkspaceResolved{Machine: "box", Path: "wt/app/todo_1"}
-	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, relative, grant, true, true, true); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, relative, grant, true, true, true, nil); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
 		t.Fatalf("relative resolved accepted for isolated rebind: %v", err)
 	}
-	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, resolved, grant, false, true, true); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, resolved, grant, false, true, true, nil); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
 		t.Fatalf("missing grant accepted for isolated rebind: %v", err)
 	}
 	badGrant := grant
 	badGrant.ExecutionWorkspace = "code/app"
-	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, resolved, badGrant, true, true, true); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, resolved, badGrant, true, true, true, nil); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
 		t.Fatalf("relative grant workspace accepted for isolated rebind: %v", err)
 	}
 	emptyGrant := grant
 	emptyGrant.ExecutionWorkspace = ""
-	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, resolved, emptyGrant, true, true, true); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, resolved, emptyGrant, true, true, true, nil); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
 		t.Fatalf("empty grant workspace accepted for isolated rebind: %v", err)
 	}
-	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, resolved, grant, true, true, false); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, resolved, grant, true, true, false, nil); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
 		t.Fatalf("readonly non-isolated rebind accepted: %v", err)
 	}
-	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, resolved, grant, true, false, true); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, resolved, grant, true, false, true, nil); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
 		t.Fatalf("ordinary isolated rebind accepted: %v", err)
 	}
 }
@@ -309,7 +310,7 @@ func TestCheckAdmittedWorkspaceRejectsMachineMismatch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			g := grant
 			g.SourceMachine = tc.sourceMachine
-			err := permconfirm.CheckAdmittedWorkspace(g.ID, nil, tc.resolved, g, true, tc.readonly, tc.isoSep)
+			err := permconfirm.CheckAdmittedWorkspace(g.ID, nil, tc.resolved, g, true, tc.readonly, tc.isoSep, nil)
 			if (err == nil) != tc.wantOK {
 				t.Fatalf("CheckAdmittedWorkspace = %v, wantOK=%v", err, tc.wantOK)
 			}
@@ -350,5 +351,82 @@ func TestBindWorkspaceRejectsMachineMismatch(t *testing.T) {
 				t.Fatalf("unexpected error kind: %v", err)
 			}
 		})
+	}
+}
+
+func TestCheckAdmittedWorkspaceAcceptsPhysicalMachineAlias(t *testing.T) {
+	grant := db.TodoDecisionRow{ID: "dec_alias", SourceMachine: "box", ExecutionMode: proto.ModeBypass,
+		ExecutionWorkspace: "/code/app", ExecutionRole: "review", ExecutionLauncher: "claude", ExecutionAgent: "claude"}
+	alias := func(a, b string) bool {
+		return a != "" && b != "" && strings.TrimSuffix(a, "-renamed") == strings.TrimSuffix(b, "-renamed")
+	}
+	renamed := &assistantwire.TaskWorkspaceResolved{Machine: "box-renamed", Path: "/wt/app/todo_1"}
+	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, renamed, grant, true, true, true, alias); err != nil {
+		t.Fatalf("physical machine alias refused: %v", err)
+	}
+	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, renamed, grant, true, true, true, nil); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+		t.Fatalf("nil sameMachine did not fall back to exact machine equality: %v", err)
+	}
+	other := &assistantwire.TaskWorkspaceResolved{Machine: "mac", Path: "/wt/app/todo_1"}
+	if err := permconfirm.CheckAdmittedWorkspace(grant.ID, nil, other, grant, true, true, true, alias); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+		t.Fatalf("different physical machine accepted: %v", err)
+	}
+	always := func(a, b string) bool { return true }
+	for _, tc := range []struct{ name, source, machine string }{
+		{name: "empty grant machine", source: "", machine: "box-renamed"},
+		{name: "empty resolved machine", source: "box", machine: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := grant
+			g.SourceMachine = tc.source
+			r := *renamed
+			r.Machine = tc.machine
+			if err := permconfirm.CheckAdmittedWorkspace(g.ID, nil, &r, g, true, true, true, always); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+				t.Fatalf("one-sided empty machine accepted: %v", err)
+			}
+		})
+	}
+}
+
+func TestBindWorkspaceAcceptsPhysicalMachineAlias(t *testing.T) {
+	grant := db.TodoDecisionRow{ID: "dec_alias", SourceMachine: "box", ExecutionMode: proto.ModeBypass,
+		ExecutionWorkspace: "/code/app", ExecutionRole: "review", ExecutionLauncher: "claude", ExecutionHost: "herdr", ExecutionAgent: "claude"}
+	alias := func(a, b string) bool {
+		return a != "" && b != "" && strings.TrimSuffix(a, "-renamed") == strings.TrimSuffix(b, "-renamed")
+	}
+	cwd := "/wt/app/todo_1"
+	workspace := &assistantwire.TaskWorkspace{Mode: assistantwire.WorkspaceModeNew}
+	resolved := &assistantwire.TaskWorkspaceResolved{Machine: "box-renamed", Path: cwd}
+	if err := permconfirm.BindWorkspace(grant, "/home/user", "", "claude", "herdr", "dev", cwd, "box-renamed",
+		proto.ModeBypass, "", alias, &cwd, &workspace, true, resolved); err != nil {
+		t.Fatalf("physical machine alias refused by BindWorkspace: %v", err)
+	}
+	cwdExact, wsExact := cwd, &assistantwire.TaskWorkspace{Mode: assistantwire.WorkspaceModeNew}
+	if err := permconfirm.BindWorkspace(grant, "/home/user", "", "claude", "herdr", "dev", cwdExact, "box-renamed",
+		proto.ModeBypass, "", nil, &cwdExact, &wsExact, true, resolved); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+		t.Fatalf("nil sameMachine accepted alias: %v", err)
+	}
+	cwdOther, wsOther := cwd, &assistantwire.TaskWorkspace{Mode: assistantwire.WorkspaceModeNew}
+	other := &assistantwire.TaskWorkspaceResolved{Machine: "mac", Path: cwd}
+	if err := permconfirm.BindWorkspace(grant, "/home/user", "", "claude", "herdr", "dev", cwdOther, "mac",
+		proto.ModeBypass, "", alias, &cwdOther, &wsOther, true, other); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+		t.Fatalf("different physical machine accepted by BindWorkspace: %v", err)
+	}
+}
+
+func TestBindWorkspaceRejectsEmptyGrantMachineWithoutResolved(t *testing.T) {
+	always := func(a, b string) bool { return true }
+	grant := db.TodoDecisionRow{ID: "dec_alias", SourceMachine: "", ExecutionMode: proto.ModeBypass,
+		ExecutionWorkspace: "/code/app", ExecutionRole: "dev", ExecutionLauncher: "claude", ExecutionHost: "herdr", ExecutionAgent: "claude"}
+	cwd := "/code/app"
+	workspace := &assistantwire.TaskWorkspace{Mode: assistantwire.WorkspaceModeExisting, Existing: "/code/app"}
+	if err := permconfirm.BindWorkspace(grant, "/home/user", "", "claude", "herdr", "dev", cwd, "box",
+		proto.ModeBypass, "full", always, &cwd, &workspace, false, nil); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+		t.Fatalf("empty grant machine accepted without resolved workspace: %v", err)
+	}
+	grant.SourceMachine = "box"
+	if err := permconfirm.BindWorkspace(grant, "/home/user", "", "claude", "herdr", "dev", cwd, "box",
+		proto.ModeBypass, "full", always, &cwd, &workspace, false, nil); err != nil {
+		t.Fatalf("matching machines refused without resolved workspace: %v", err)
 	}
 }

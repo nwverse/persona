@@ -4,15 +4,18 @@ package node
 
 import (
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"slices"
 	"testing"
 	"time"
+
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
 type agyLiveDeltaFixture struct {
 	n    *Node
 	hub  *runtimeHub
-	conn *runtimeConn
+	conn *runtimeowner.Conn
 	id   string
 }
 
@@ -24,8 +27,8 @@ func newAgyLiveDeltaFixture(t *testing.T) *agyLiveDeltaFixture {
 	host := dialRuntime(t, n, map[string]any{"runtime": "agy", "name": "Antigravity", "agent": "agy", "launcher": "agy",
 		"caps": map[string]any{"send": true, "interrupt": true}})
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": id, "status": "working"}}})
-	waitFor(t, "AGY runtime session listed", func() bool { return n.runtimes.ownerOf(id) != nil })
-	return &agyLiveDeltaFixture{n: n, hub: hub, conn: n.runtimes.ownerOf(id), id: id}
+	waitFor(t, "AGY runtime session listed", func() bool { return n.runtimes.OwnerOf(id) != nil })
+	return &agyLiveDeltaFixture{n: n, hub: hub, conn: n.runtimes.OwnerOf(id), id: id}
 }
 
 func (f *agyLiveDeltaFixture) send(t *testing.T, text string) {
@@ -122,10 +125,11 @@ func TestAgyACPDeltaClearsPreviouslyWatchedText(t *testing.T) {
 }
 
 func TestAgyLiveRepliesPokesWatchersOnChange(t *testing.T) {
-	n := &Node{hostSig: map[string]*watcherSignals{"one": newWatcherSignals(), "two": newWatcherSignals()}}
+	n := &Node{}
+	n.eng.watchers = termherdr.NewWatchers("one", "two")
 	assertPokes := func(want bool) {
 		t.Helper()
-		for kind, sig := range n.hostSig {
+		for kind, sig := range n.signalSnapshot() {
 			select {
 			case <-sig.KickChan():
 				if !want {

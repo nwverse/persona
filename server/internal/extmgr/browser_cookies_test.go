@@ -15,30 +15,26 @@ import (
 	"testing"
 )
 
-func cookieHTTP(t *testing.T, h *Manager, mid, method, query, body string, p *principal) (int, map[string]any) {
-	path := "/api/v1/machines/" + mid + "/browser/cookies" + query
+func cookieHTTP(t *testing.T, h *Manager, mid, method, path, body string, p *principal) (int, map[string]any) {
 	if strings.HasSuffix(method, " sync") {
-		method, path = http.MethodPost, "/api/v1/machines/"+mid+"/browser/cookies/sync"
+		method, path = http.MethodPost, "/browser/cookies/sync"
 	}
-	req := httptest.NewRequest(method, path, strings.NewReader(body))
-	req.SetPathValue("mid", mid)
+	if path == "" || strings.HasPrefix(path, "?") {
+		path = "/browser/cookies" + path
+	}
+	mux := http.NewServeMux()
+	h.registerRoutes(mux)
+	req := httptest.NewRequest(method, "/api/v1/machines/"+mid+path, strings.NewReader(body))
 	if p != nil {
 		req = req.WithContext(context.WithValue(req.Context(), principalKey{}, *p))
 	}
 	rec := httptest.NewRecorder()
-	if strings.HasSuffix(req.URL.Path, "/sync") {
-		h.syncBrowserCookies(rec, req, h.localMachine(mid))
-	} else {
-		h.browserCookies(rec, req, h.localMachine(mid))
-	}
+	mux.ServeHTTP(rec, req)
 	var out map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &out)
 	return rec.Code, out
 }
 func cookieNode(t *testing.T, h *Manager, id string, export []proto.BrowserCookie) (*Machine, func() []browserCallSeen) {
-	if export == nil {
-		export = []proto.BrowserCookie{{Name: "sid", Value: "remote-s3cr3t-value", Domain: ".example.com", Path: "/", Secure: true}}
-	}
 	return fakeBrowserNode(t, h, id, "darwin", func(method string, _ json.RawMessage, p map[string]any) (any, error) {
 		cs, _ := p["cookies"].([]any)
 		switch method {
@@ -52,18 +48,15 @@ func cookieNode(t *testing.T, h *Manager, id string, export []proto.BrowserCooki
 		return nil, nil
 	})
 }
+func importedValue(seen func() []browserCallSeen, value string) bool {
+	return slices.ContainsFunc(seen(), func(c browserCallSeen) bool {
+		return c.Method == "browser.cookies.import" && len(c.Params["cookies"].([]any)) == 1 && c.Params["cookies"].([]any)[0].(map[string]any)["value"] == value
+	})
+}
 func withoutRemoteCookieCapability(m *Machine) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.info.Capabilities = slices.DeleteFunc(slices.Clone(m.info.Capabilities), func(c string) bool { return c == nodeproto.RemoteBrowserCookiesV1 })
-}
-func importedValue(seen func() []browserCallSeen, value string) bool {
-	for _, c := range seen() {
-		if cs, _ := c.Params["cookies"].([]any); c.Method == "browser.cookies.import" && len(cs) == 1 && cs[0].(map[string]any)["value"] == value {
-			return true
-		}
-	}
-	return false
 }
 func assertNoSecretInHub(t *testing.T, h *Manager, store *extensionStore, secret string) {
 	store.mu.Lock()
@@ -92,19 +85,22 @@ func TestBrowserCookies(t *testing.T) {
 	var logged bytes.Buffer
 	logTo(h, &logged)
 	own := &principal{ID: "dev_phone", Name: "iPhone", Role: roleFull}
-	do := func(method, query, body string, p *principal) (int, map[string]any) {
-		return cookieHTTP(t, h, "mac", method, query, body, p)
+	do := func(method, path, body string, p *principal) (int, map[string]any) {
+		return cookieHTTP(t, h, "mac", method, path, body, p)
 	}
 	if code, _ := do("GET", "", "", own); code != 404 {
 		t.Fatalf("plugin off: %d", code)
 	}
-	if code, out := do("GET", "?profile=remote_strict", "", own); code != 200 || out["profile"] != "remote_strict" {
+	if code, out := do("GET", "/browser/profiles/remote_strict/cookies", "", own); code != 200 || out["profile"] != "remote_strict" {
 		t.Fatalf("remote profile with extension off: %d %v", code, out)
 	}
-	for _, bad := range []struct{ method, query, body string }{
-		{"GET", "?profile=bogus", ""}, {"POST", "", `{"profile":"bogus","cookies":[{"name":"a","value":"v","domain":"example.com"}]}`}, {"POST", "?profile=remote_strict", `{"profile":"remote_private_allowed","cookies":[]}`},
+	for _, bad := range [][3]string{
+		{"GET", "/browser/cookies?profile=remote_strict", ""}, {"POST", "/browser/cookies", `{"profile":"remote_strict","cookies":[{"name":"a","value":"v","domain":"example.com"}]}`}, {"POST", "/browser/cookies", `{"profile":null,"cookies":[{"name":"a","value":"v","domain":"example.com"}]}`},
+		{"GET", "/browser/profiles/bogus/cookies", ""}, {"GET", "/browser/profiles/assistant/cookies", ""},
+		{"POST", "/browser/profiles/remote_strict/cookies", `{"profile":"bogus","cookies":[{"name":"a","value":"v","domain":"example.com"}]}`}, {"POST", "/browser/profiles/remote_strict/cookies", `{"profile":null,"cookies":[]}`},
+		{"POST", "/browser/profiles/remote_strict/cookies?profile=remote_private_allowed", `{"cookies":[]}`},
 	} {
-		if code, _ := do(bad.method, bad.query, bad.body, own); code != 400 {
+		if code, _ := do(bad[0], bad[1], bad[2], own); code != 400 {
 			t.Fatalf("invalid profile %+v: %d", bad, code)
 		}
 	}
@@ -114,17 +110,14 @@ func TestBrowserCookies(t *testing.T) {
 	if err := h.extensions.reg.SetConfig(context.Background(), egoExtensionID, json.RawMessage(`{"machines":["mac"]}`), "test"); err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct {
-		name string
-		p    *principal
-	}{
-		{"no principal", nil}, {"pairing", &principal{Role: roleFull}}, {"paired full", &principal{ID: "dev_cli", Name: "cli", Role: roleFull, Paired: true}},
-		{"assistant/mcp", &principal{ID: "assistant", Name: "assistant", Role: roleAnswer}}, {"guest", &principal{ID: "guest", Name: "guest", Role: "guest"}},
-		{"extension", &principal{ID: "ext_1", Name: "ext", Role: roleExtension, Extension: "demo"}},
-	} {
-		for _, method := range []string{"GET", "POST", "DELETE"} {
-			if code, _ := do(method, "?all=1&profile=remote_strict", `{"profile":"remote_strict","cookies":[{"name":"a","value":"v","domain":"example.com"}]}`, tc.p); code != 403 {
-				t.Fatalf("%s by %s: %d, want 403", method, tc.name, code)
+	for _, tc := range map[string]*principal{"no principal": nil, "pairing": {Role: roleFull}, "paired full": {ID: "dev_cli", Name: "cli", Role: roleFull, Paired: true},
+		"assistant/mcp": {ID: "assistant", Name: "assistant", Role: roleAnswer}, "guest": {ID: "guest", Name: "guest", Role: "guest"},
+		"extension": {ID: "ext_1", Name: "ext", Role: roleExtension, Extension: "demo"}} {
+		for _, path := range []string{"/browser/cookies?all=1", "/browser/profiles/remote_strict/cookies?all=1"} {
+			for _, method := range []string{"GET", "POST", "DELETE"} {
+				if code, _ := do(method, path, `{"profile":"remote_strict","cookies":[{"name":"a","value":"v","domain":"example.com"}]}`, tc); code != 403 {
+					t.Fatalf("%s %s: %d, want 403", method, path, code)
+				}
 			}
 		}
 	}
@@ -144,7 +137,7 @@ func TestBrowserCookies(t *testing.T) {
 	if code, _ := do("POST", "", `{"cookies":[]}`, own); code != 400 {
 		t.Fatalf("import nothing: %d", code)
 	}
-	if code, out := do("POST", "?profile=remote_private_allowed", `{"cookies":[{"name":"rsid","value":"remote-s3cr3t","domain":".example.com"}]}`, own); code != 200 || out["profile"] != "remote_private_allowed" {
+	if code, out := do("POST", "/browser/profiles/remote_private_allowed/cookies", `{"cookies":[{"name":"rsid","value":"remote-s3cr3t","domain":".example.com"}]}`, own); code != 200 || out["profile"] != "remote_private_allowed" {
 		t.Fatalf("remote import: %d %v", code, out)
 	}
 	var imported []any
@@ -168,7 +161,7 @@ func TestBrowserCookies(t *testing.T) {
 	assertNoSecretInHub(t, h, store, "remote-s3cr3t")
 	old, oldSeen := cookieNode(t, h, "old", nil)
 	withoutRemoteCookieCapability(old)
-	if code, out := cookieHTTP(t, h, "old", "GET", "?profile=remote_strict", "", own); code != 409 || out["error"] == "" {
+	if code, out := cookieHTTP(t, h, "old", "GET", "/browser/profiles/remote_strict/cookies", "", own); code != 409 || out["error"] == "" {
 		t.Fatalf("old node remote profile: %d %v", code, out)
 	}
 	for _, c := range oldSeen() {
@@ -198,18 +191,29 @@ func TestBrowserCookiesCrossProfileSync(t *testing.T) {
 	if err := h.extensions.reg.SetEnabled(context.Background(), egoExtensionID, true, "test"); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.extensions.reg.SetConfig(context.Background(), egoExtensionID, json.RawMessage(`{"machines":["mac"]}`), "test"); err != nil {
+	if err := h.extensions.reg.SetConfig(context.Background(), egoExtensionID, json.RawMessage(`{"machines":["mac","linux"]}`), "test"); err != nil {
 		t.Fatal(err)
 	}
 	syncDo := func(mid, body string, p *principal) (int, map[string]any) {
+		return cookieHTTP(t, h, mid, http.MethodPost, "/browser/profiles/cookies/sync", body, p)
+	}
+	legacySync := func(mid, body string, p *principal) (int, map[string]any) {
 		return cookieHTTP(t, h, mid, "POST sync", "", body, p)
+	}
+	if code, out := legacySync("linux", `{"source_machine_id":"mac","sites":["example.com"]}`, own); code != 200 || out["imported"] != 1.0 {
+		t.Fatalf("legacy assistant sync: %d %v", code, out)
+	}
+	for _, body := range []string{`{"source_machine_id":"mac","target_profile":"remote_strict","sites":["example.com"]}`, `{"source_machine_id":"mac","source_profile":null,"sites":["example.com"]}`, `{"source_machine_id":"mac","target_profile":null,"sites":["example.com"]}`} {
+		if code, _ := legacySync("linux", body, own); code != 400 {
+			t.Fatalf("legacy sync with profile %s: %d, want 400", body, code)
+		}
 	}
 	for _, tc := range []struct {
 		mid, body string
 		want      int
 	}{
 		{"mac", `{"source_machine_id":"mac","target_profile":"remote_strict","sites":["example.com"]}`, 200}, {"mac", `{"source_machine_id":"mac","sites":["example.com"]}`, 400},
-		{"linux", `{"source_machine_id":"mac","target_profile":"remote_private_allowed","sites":["example.com"]}`, 200}, {"mac", `{"source_machine_id":"linux","source_profile":"remote_strict","sites":["example.com"]}`, 200},
+		{"linux", `{"source_machine_id":"mac","target_profile":"remote_private_allowed","sites":["example.com"]}`, 200}, {"mac", `{"source_machine_id":"linux","source_profile":"remote_strict","sites":["example.com"]}`, 200}, {"linux", `{"source_machine_id":"mac","sites":["example.com"]}`, 400}, {"linux", `{"source_machine_id":"mac","source_profile":null,"sites":["example.com"]}`, 400}, {"linux", `{"source_machine_id":"mac","target_profile":null,"sites":["example.com"]}`, 400},
 	} {
 		code, out := syncDo(tc.mid, tc.body, own)
 		if code != tc.want || (tc.want == 200 && out["imported"] != 1.0) {
@@ -230,22 +234,18 @@ func TestBrowserCookiesCrossProfileSync(t *testing.T) {
 	if !sawImport || !sawExport || !sawMacImport {
 		t.Fatalf("profiles not forwarded: import=%v export=%v macImport=%v", sawImport, sawExport, sawMacImport)
 	}
-	if strings.Contains(logged.String(), "s3cr3t") ||
-		!strings.Contains(logged.String(), "profiles=assistant->remote_strict") ||
-		!strings.Contains(logged.String(), "profiles=assistant->remote_private_allowed") ||
-		!strings.Contains(logged.String(), "profiles=remote_strict->assistant") {
+	if strings.Contains(logged.String(), "s3cr3t") || !strings.Contains(logged.String(), "profiles=assistant->remote_strict") ||
+		!strings.Contains(logged.String(), "profiles=assistant->remote_private_allowed") || !strings.Contains(logged.String(), "profiles=remote_strict->assistant") {
 		t.Fatalf("sync log: %s", logged.String())
 	}
 	assertNoSecretInHub(t, h, store, "sync-s3cr3t-value")
 	assertNoSecretInHub(t, h, store, "linux-s3cr3t-value")
-	for _, tc := range []struct {
-		name string
-		p    *principal
-	}{
-		{"no principal", nil}, {"assistant/mcp", &principal{ID: "assistant", Role: roleAnswer}}, {"guest", &principal{ID: "guest", Role: "guest"}}, {"extension", &principal{ID: "ext_1", Role: roleExtension, Extension: "demo"}},
-	} {
-		if code, _ := syncDo("linux", `{"source_machine_id":"mac","target_profile":"remote_strict","sites":["example.com"]}`, tc.p); code != 403 {
-			t.Fatalf("sync by %s: %d, want 403", tc.name, code)
+	for _, tc := range map[string]*principal{"no principal": nil, "assistant/mcp": {ID: "assistant", Role: roleAnswer}, "guest": {ID: "guest", Role: "guest"},
+		"extension": {ID: "ext_1", Role: roleExtension, Extension: "demo"}} {
+		for _, path := range []string{"/browser/profiles/cookies/sync", "/browser/cookies/sync"} {
+			if code, _ := cookieHTTP(t, h, "linux", http.MethodPost, path, `{"source_machine_id":"mac","target_profile":"remote_strict","sites":["example.com"]}`, tc); code != 403 {
+				t.Fatalf("sync %s: %d, want 403", path, code)
+			}
 		}
 	}
 	for _, body := range []string{
