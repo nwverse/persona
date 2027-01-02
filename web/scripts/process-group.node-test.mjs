@@ -10,16 +10,21 @@ import { test } from "node:test";
 const runner = fileURLToPath(new URL("./process-group.mjs", import.meta.url));
 const linux = process.platform === "linux";
 const workerSource = `import { setInterval } from "node:timers";
-import { writeFileSync } from "node:fs";
+import { renameSync, writeFileSync } from "node:fs";
+function writeAtomic(path, content) {
+  const temp = path + ".tmp." + process.pid;
+  writeFileSync(temp, content);
+  renameSync(temp, path);
+}
 process.on("SIGTERM", () => {
-  if (process.env.PERSONA_TEST_TERM_FILE) writeFileSync(process.env.PERSONA_TEST_TERM_FILE, "cleanup started");
+  if (process.env.PERSONA_TEST_TERM_FILE) writeAtomic(process.env.PERSONA_TEST_TERM_FILE, "cleanup started");
 });
-if (process.env.PERSONA_TEST_WORKER_READY_FILE) writeFileSync(process.env.PERSONA_TEST_WORKER_READY_FILE, "ready");
+if (process.env.PERSONA_TEST_WORKER_READY_FILE) writeAtomic(process.env.PERSONA_TEST_WORKER_READY_FILE, "ready");
 setInterval(() => {}, 1_000);`;
 const controlSource = `${workerSource}
 process.on("disconnect", () => process.exit(0));`;
 const fixtureSource = `import { spawn } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 const [mode, ready, workerSource, release] = process.argv.slice(2);
 const sessionStat = readFileSync("/proc/" + process.ppid + "/stat", "utf8");
 const watchdog = Number(sessionStat.slice(sessionStat.lastIndexOf(")") + 2).split(" ")[1]);
@@ -28,7 +33,9 @@ const workers = Array.from({ length: 3 }, (_, index) => spawn(process.execPath, 
   env: { ...process.env, PERSONA_TEST_WORKER_READY_FILE: ready + ".worker-" + index },
 }));
 while (!workers.every((_, index) => existsSync(ready + ".worker-" + index))) await new Promise((resolve) => setTimeout(resolve, 5));
-writeFileSync(ready, JSON.stringify({ pgid: process.ppid, session: process.ppid, watchdog, fixture: process.pid, workers: workers.map((child) => child.pid) }));
+const readyTemp = ready + ".tmp." + process.pid;
+writeFileSync(readyTemp, JSON.stringify({ pgid: process.ppid, session: process.ppid, watchdog, fixture: process.pid, workers: workers.map((child) => child.pid) }));
+renameSync(readyTemp, ready);
 if (mode === "normal") {
   const hold = setInterval(() => { if (existsSync(release)) { clearInterval(hold); process.exit(0); } }, 10);
 } else setInterval(() => {}, 1_000);`;
@@ -52,10 +59,14 @@ function awaitStat(pid) {
 }
 
 function groupPid(pid) {
-  return Number(execFileSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8" }).trim());
+  if (linux) {
+    const text = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return Number(text.slice(text.lastIndexOf(")") + 2).trim().split(/\s+/)[2]);
+  }
+  return Number(execFileSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8", timeout: 5_000 }).trim());
 }
 
-async function until(check, description, timeout = 5_000) {
+async function until(check, description, timeout = 15_000) {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
     if (await check()) return;
@@ -64,13 +75,35 @@ async function until(check, description, timeout = 5_000) {
   throw new Error(`timed out waiting for ${description}`);
 }
 
-function stopped(child, timeout = 5_000) {
-  return new Promise((resolve, reject) => {
-    const finish = (code, signal) => { clearTimeout(timer); resolve({ code, signal }); };
-    const timer = setTimeout(() => reject(new Error("timed out waiting for the supervised parent to close")), timeout);
-    if (child.exitCode !== null || child.signalCode) finish(child.exitCode, child.signalCode);
-    else child.once("close", finish);
+// Observe close immediately upon spawn so an early exit never races pipe
+// draining or leaves a child closing before stopped() is awaited.
+function watchClose(child) {
+  let settled = null;
+  const promise = new Promise((resolve) => {
+    const done = (value) => { if (!settled) { settled = value; resolve(value); } };
+    child.once("error", (error) => done({ code: null, signal: null, error }));
+    child.once("close", (code, signal) => done({ code, signal, error: null }));
   });
+  return { promise, current: () => settled };
+}
+
+async function stopped(watched, timeout = 15_000, context = () => "") {
+  let timer;
+  try {
+    const result = await Promise.race([
+      watched.promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const detail = context();
+          reject(new Error(`timed out waiting for the supervised parent to close${detail ? `: ${detail}` : ""}`));
+        }, timeout);
+      }),
+    ]);
+    if (result.error) throw result.error;
+    return result;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function controlProcess() {
@@ -92,14 +125,21 @@ async function exercise(mode, control) {
   let state;
   let watchdog;
   try {
-    child = spawn(process.execPath, [runner, "--timeout-ms", mode === "timeout" ? "0" : "5000", "--", process.execPath, fixture, mode, ready, source, release], {
+    // Keep cold startup of the nested Node tree (parent -> watchdog -> session ->
+    // fixture -> 3 workers) decoupled from a tight startup deadline under CI load.
+    child = spawn(process.execPath, [runner, "--timeout-ms", mode === "timeout" ? "0" : "20000", "--", process.execPath, fixture, mode, ready, source, release], {
       detached: true, stdio: ["ignore", "pipe", "pipe", "ipc"],
       env: { ...process.env, PERSONA_TEST_TERM_FILE: term },
     });
+    const closed = watchClose(child);
     let output = "";
     child.stdout.on("data", (chunk) => { output += chunk; });
     child.stderr.on("data", (chunk) => { output += chunk; });
     await until(async () => {
+      const early = closed.current();
+      if (early) {
+        throw new Error(`${mode} runner exited before fixture readiness (code=${early.code}, signal=${early.signal}, error=${early.error?.message ?? "none"}): ${output}`);
+      }
       try { state = JSON.parse(await readFile(ready, "utf8")); return true; } catch { return false; }
     }, `${mode} fixture readiness`);
     watchdog = state.watchdog;
@@ -125,10 +165,10 @@ async function exercise(mode, control) {
     if (mode === "timeout") child.send({ type: "deadline", timeout: 150 });
     if (mode === "abrupt") {
       process.kill(child.pid, "SIGKILL");
-      result = await stopped(child);
+      result = await stopped(closed, 15_000, () => output);
       assert.equal(result.signal, "SIGKILL");
     } else {
-      result = await stopped(child);
+      result = await stopped(closed, 15_000, () => output);
       assert.equal(result.code, mode === "timeout" ? 124 : 0, output);
       if (mode === "timeout") assert.match(output, /exceeded 150 ms; .*\(PERSONA_WEB_TEST_TIMEOUT_MS sets the deadline\)/);
     }
@@ -149,14 +189,16 @@ async function exercise(mode, control) {
     }
     if (child?.pid) { try { process.kill(-child.pid, "SIGKILL"); } catch {} }
     if (watchdog && alive(watchdog)) {
-      const command = readFileSync(`/proc/${watchdog}/cmdline`, "utf8");
-      if (command.includes(runner) && command.includes("--watchdog")) process.kill(watchdog, "SIGKILL");
+      try {
+        const command = readFileSync(`/proc/${watchdog}/cmdline`, "utf8");
+        if (command.includes(runner) && command.includes("--watchdog")) process.kill(watchdog, "SIGKILL");
+      } catch {}
     }
     await rm(dir, { recursive: true, force: true });
   }
 }
 
-test("normal completion, timeout, and abrupt parent death reap only their own workers", { skip: !linux, timeout: 30_000 }, async (t) => {
+test("normal completion, timeout, and abrupt parent death reap only their own workers", { skip: !linux, timeout: 90_000 }, async (t) => {
   const control = await controlProcess();
   try {
     for (const mode of ["normal", "timeout", "abrupt"]) {
@@ -179,7 +221,7 @@ test("empty and overflowing deadlines fail before starting the command", async (
       const child = spawn(process.execPath, [runner, "--", process.execPath, "-e", "require('node:fs').writeFileSync(process.argv[1], 'started')", marker], {
         stdio: "ignore", env: { ...process.env, PERSONA_WEB_TEST_TIMEOUT_MS: value },
       });
-      const result = await stopped(child);
+      const result = await stopped(watchClose(child));
       assert.notEqual(result.code, 0, `deadline ${JSON.stringify(value)} was accepted`);
       await assert.rejects(access(marker), "an invalid deadline must not start the command");
     }
