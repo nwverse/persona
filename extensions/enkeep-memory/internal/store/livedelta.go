@@ -967,43 +967,35 @@ func ApplyLiveDeltaOverlay(base *State, snap *LiveDeltaSnapshot) (*State, []entr
 			if by == "" {
 				by = "user"
 			}
-			at := ev.At
-			if at == "" {
-				at = time.Now().UTC().Format(time.RFC3339)
-			}
-			verdict := entry.Verdict{Mark: "right", At: at, By: by, Note: ev.Reason}
+			verdict := entry.Verdict{Mark: "right", At: ev.At, By: by, Note: ev.Reason}
+			var removed []entry.LineageTombstone
 			for _, spec := range out.EventWrongLineages(ev) {
-				out.ClearWrongLineages(spec)
+				removed = append(removed, out.ClearWrongLineages(spec)...)
 			}
-			seen := map[string]bool{}
-			for _, rawID := range ev.TargetIDs {
-				id := stripDeltaIDPrefix(rawID)
-				if id == "" || seen[id] {
-					continue
+			for id, e := range out.Entries {
+				if e != nil && IsEntrySuppressedByTombstones(e, id, removed) &&
+					!IsEntrySuppressedByTombstones(e, id, out.WrongLineages) {
+					mutableEntry(id).RestoreWrong(verdict)
 				}
-				seen[id] = true
-				e := mutableEntry(id)
-				if e == nil {
-					continue
-				}
-				changed := false
-				if e.Deleted {
+			}
+			restoreEntry := func(id string) {
+				if e := mutableEntry(id); e != nil {
 					e.Deleted = false
-					changed = true
+					if !IsEntrySuppressedByTombstones(e, id, out.WrongLineages) {
+						e.RestoreWrong(verdict)
+					}
+					e.Updated = ev.At
 				}
-				replacement, restored := entry.RestoreInvalid(e, verdict)
-				if !restored && entry.MarkedWrong(e) && e.RestoreWrong(verdict) {
-					changed = true
+			}
+			for _, rawID := range append(slices.Clone(ev.TargetIDs), ev.EvidenceIDs...) {
+				if id := stripDeltaIDPrefix(rawID); id != "" {
+					restoreEntry(id)
 				}
-				if restored {
-					changed = true
-				}
-				if changed {
-					e.Updated = at
-				}
-				if restored && replacement != "" {
-					if current := mutableEntry(replacement); current != nil {
-						entry.RetireAsReplacement(current, id, at)
+			}
+			if ref := strings.TrimSpace(ev.LedgerRef); ref != "" {
+				for id, e := range out.Entries {
+					if e != nil && strings.TrimSpace(e.LedgerRef) == ref {
+						restoreEntry(id)
 					}
 				}
 			}

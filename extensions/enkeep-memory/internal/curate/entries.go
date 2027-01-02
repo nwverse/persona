@@ -2367,20 +2367,6 @@ func (c *Curator) UserAct(id, act, value string) error {
 		}
 	}
 	e := c.mutateEntry(id)
-	restoreChanged := false
-	if act == ActRestore {
-		if len(s.WrongLineages) > 0 {
-			// Remove only this entry's correction shield. Other entries that shared
-			// the lineage stay exactly as they were; this restore touches only id.
-			s.ClearWrongLineages(store.WrongLineageForEntry(e))
-		}
-		verdict := entry.Verdict{Mark: ActRight, At: now, By: "user"}
-		replacement, changed := entry.RestoreInvalid(e, verdict)
-		restoreChanged = changed
-		if changed && replacement != "" {
-			c.retireRestoreReplacement(replacement, id, now)
-		}
-	}
 	switch act {
 	case ActEdit:
 		e.User = &entry.UserEdit{Text: value, At: now}
@@ -2412,23 +2398,10 @@ func (c *Curator) UserAct(id, act, value string) error {
 	}
 	e.Updated = now
 	c.commitFullAt(entry.EvUser, e, "", act, "", now)
-	if (act == ActRight || (act == ActRestore && restoreChanged)) && e.Facet == entry.Tools {
+	if act == ActRight && e.Facet == entry.Tools {
 		c.supersedeEnvironmentSlots(c.now().In(c.loc()).Format(time.DateOnly), "")
 	}
 	return nil
-}
-
-func (c *Curator) retireRestoreReplacement(id, restoredID, at string) {
-	_ = c.St.EnsureColdFor(id)
-	current := c.St.S.Entries[id]
-	if current == nil || !current.Live() {
-		return
-	}
-	current = c.mutateEntry(id)
-	if !entry.RetireAsReplacement(current, restoredID, at) {
-		return
-	}
-	c.commitFullAt(entry.EvInvalid, current, restoredID, "restore replaced entry", "", at)
 }
 
 // MarkWrongBy marks an entry wrong on behalf of the assistant or an agent (enkeep_mark_wrong, 0.2.0-beta.37): the

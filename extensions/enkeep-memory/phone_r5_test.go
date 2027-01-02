@@ -79,16 +79,15 @@ func TestR5InvalidFilterDetailRestoreAndEditOnDemand(t *testing.T) {
 	}
 	s, v = r3Push(t, a, v, "open:e-invalid-r5")
 	raw := r5JSON(t, v)
-	for _, want := range []string{"已失效", "看看替代它的那条", "恢复使用", "如果替代它的那条还在用，会同时停用"} {
+	for _, want := range []string{"已失效", "看看替代它的那条"} {
 		if !strings.Contains(raw, want) {
 			t.Errorf("invalid detail misses %q", want)
 		}
 	}
-	if findActionComponent(v, "act:restore:e-invalid-r5") == nil {
-		t.Fatal("invalid detail does not expose the restore action")
-	}
-	if strings.Contains(raw, "重新使用") {
-		t.Error("invalid detail uses the superseded recovery wording")
+	for _, gone := range []string{"重新使用", "恢复后"} {
+		if strings.Contains(raw, gone) {
+			t.Errorf("view-only invalid detail still offers recovery %q", gone)
+		}
 	}
 	if hasNamedField(v, "text") {
 		t.Fatal("entry body starts in edit mode")
@@ -113,12 +112,8 @@ func TestR5InvalidFilterDetailRestoreAndEditOnDemand(t *testing.T) {
 		t.Fatalf("wrong-marked entry was mislabelled as invalid: %s", raw)
 	}
 	v, _ = render(t, a, page{Tab: tabFacets, Facet: string(entry.World), Open: "e:e-invalid-r5"}, "zh-Hans")
-	if raw := r5JSON(t, v); !strings.Contains(raw, "没有记录失效日期") || !strings.Contains(raw, "恢复使用") {
-		t.Fatalf("retired entry without a date lacks the plain explanation and restore action: %s", raw)
-	}
-	act(t, a, page{Tab: tabFacets, Facet: string(entry.World), Open: "e:e-invalid-r5"}, "act:restore:e-invalid-r5", nil, "zh-Hans")
-	if e := a.c.St.S.Entries["e-invalid-r5"]; !e.Live() || e.Status != entry.Stable {
-		t.Fatalf("restore action did not return the retired entry to normal use: %+v", e)
+	if raw := r5JSON(t, v); !strings.Contains(raw, "没有记录失效日期") || strings.Contains(raw, "重新使用") {
+		t.Fatalf("retired entry without a date lacks the plain invalid explanation: %s", raw)
 	}
 }
 
