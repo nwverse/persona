@@ -815,3 +815,125 @@ func TestReadMessagesLogicalRootReceiptMatchesLaterSegment(t *testing.T) {
 		t.Fatalf("root receipt did not match later-segment projection: %+v", res.Messages)
 	}
 }
+
+// claimReceiptStore emulates the production conditional item_id claim: the first write wins and the row is then
+// visible to the next read as numbered.
+type claimReceiptStore struct {
+	*fakeOwnerReceiptStore
+	mu     sync.Mutex
+	claims []string
+}
+
+func (s *claimReceiptStore) ClaimOwnerReceiptItemID(_ context.Context, machine, session, clientMsgID, itemID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, rows := range s.rows {
+		for i := range rows {
+			r := &rows[i]
+			if r.MachineID != machine || r.SessionID != session || r.ClientMsgID != clientMsgID {
+				continue
+			}
+			if r.ItemID != "" {
+				return false, nil
+			}
+			r.ItemID = itemID
+			s.claims = append(s.claims, itemID)
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// TestReadMessagesFallbackEdgeRespectsSegmentScope ensures a later-segment item cannot window-claim an earlier
+// segment's unnumbered receipt.
+func TestReadMessagesFallbackEdgeRespectsSegmentScope(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	seg1 := fallbackReceipt(t, "app-seg1", "Shared phrase.", created)
+	seg1.MachineID, seg1.SessionID = "mac", "seg1"
+	store := &fakeOwnerReceiptStore{rows: map[[2]string][]db.AssistantShareReceipt{
+		{"mac", "seg1"}: {seg1},
+	}}
+	lc := &db.LogicalConversation{
+		MachineID: "mac", SessionID: "root",
+		Segments: []logwire.Segment{
+			{ID: "seg1", Ordinal: 1, MachineID: "mac", SessionID: "seg1"},
+			{ID: "seg2", Ordinal: 2, MachineID: "mac", SessionID: "seg2"},
+		},
+	}
+	it := proto.Item{
+		Seq: 1, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindText,
+		ID: "segment:seg2:line-other#0", Text: "Shared phrase.",
+	}
+	call := func(_ context.Context, _, _ string, _ any, out any) error {
+		res := out.(*struct {
+			Items     []proto.Item `json:"items"`
+			MoreAfter bool         `json:"more_after"`
+		})
+		res.Items = []proto.Item{it}
+		return nil
+	}
+	opts := conversationhistory.NewOptions(true, []string{"mac"}, func(m string) string { return m }, call, time.Now).
+		Logical(func(_, _ string) (*db.LogicalConversation, error) { return lc, nil }, nil)
+	res, err := opts.ReadMessages(context.Background(), store, proto.Session{MachineID: "mac", SessionID: "root"}, 0, time.Time{}, time.Time{}, 20, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Messages) != 1 || res.Messages[0].Origin != "" {
+		t.Fatalf("cross-segment fallback = %+v, want unclaimed (empty origin)", res.Messages)
+	}
+}
+
+// TestReadMessagesFallbackClaimIsDurableAcrossReads proves the one-to-one claim survives pagination: after the first
+// read binds item_id, a later same-text item cannot reuse the receipt, including a Botmux group item.
+func TestReadMessagesFallbackClaimIsDurableAcrossReads(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	rcpt := fallbackReceipt(t, "app-1", "Same phrase.", created)
+	store := &claimReceiptStore{fakeOwnerReceiptStore: &fakeOwnerReceiptStore{rows: map[[2]string][]db.AssistantShareReceipt{
+		{"mac", "sess-1"}: {rcpt},
+	}}}
+	item1 := proto.Item{Seq: 1, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindText, ID: "line-1#0", Text: "Same phrase."}
+	item2 := proto.Item{
+		Seq: 2, TS: created.Add(2 * time.Minute), Role: "user", Kind: proto.KindText, ID: "line-2#0", Text: "Same phrase.",
+		Botmux: &proto.Botmux{Kind: proto.BotmuxMessage, SenderType: proto.BotmuxSenderUser},
+	}
+	call := func(_ context.Context, _, _ string, params any, out any) error {
+		after := params.(map[string]any)["after_seq"].(int)
+		res := out.(*struct {
+			Items     []proto.Item `json:"items"`
+			MoreAfter bool         `json:"more_after"`
+		})
+		if after == 0 {
+			res.Items = []proto.Item{item1}
+		} else {
+			res.Items = []proto.Item{item2}
+		}
+		return nil
+	}
+	opts := conversationhistory.NewOptions(true, []string{"mac"}, func(m string) string { return m }, call, time.Now)
+	sess := proto.Session{MachineID: "mac", SessionID: "sess-1"}
+
+	first, err := opts.ReadMessages(context.Background(), store, sess, 0, time.Time{}, time.Time{}, 20, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Messages) != 1 || first.Messages[0].Origin != assistantwire.AssistantMessageOriginHumanDirect {
+		t.Fatalf("first read = %+v, want human_direct claim", first.Messages)
+	}
+	if len(store.claims) != 1 || store.claims[0] != "line-1" {
+		t.Fatalf("claims = %v, want [line-1]", store.claims)
+	}
+
+	second, err := opts.ReadMessages(context.Background(), store, sess, 1, time.Time{}, time.Time{}, 20, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Messages) != 1 {
+		t.Fatalf("second read messages = %d, want 1", len(second.Messages))
+	}
+	if second.Messages[0].Origin == assistantwire.AssistantMessageOriginHumanDirect {
+		t.Fatalf("Botmux group item reused the bound receipt: %+v", second.Messages[0])
+	}
+	if second.Messages[0].Origin != assistantwire.AssistantMessageOriginChannelHuman {
+		t.Fatalf("second origin = %q, want channel_human", second.Messages[0].Origin)
+	}
+}

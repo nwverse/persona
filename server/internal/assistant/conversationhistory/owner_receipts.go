@@ -31,6 +31,12 @@ type OwnerReceiptStore interface {
 	AssistantShareReceipts(ctx context.Context, machine, session string) ([]db.AssistantShareReceipt, error)
 }
 
+// OwnerReceiptClaimStore durably binds a uniquely fallback-claimed receipt to the transcript item stem. The
+// conditional UPDATE only wins while item_id is empty, so a later paginated/read call can never reuse the receipt.
+type OwnerReceiptClaimStore interface {
+	ClaimOwnerReceiptItemID(ctx context.Context, machine, session, clientMsgID, itemID string) (bool, error)
+}
+
 // OwnerReceipts is an immutable, read-only lookup built from durable assistant_share_receipts rows for one
 // conversation read. It performs no locking or write side effects and fails closed when empty or unmatched.
 type OwnerReceipts struct {
@@ -57,6 +63,8 @@ const (
 // ownerReceiptRow is one durable receipt as the fallback matcher needs it. scope is one of the scope* values or a
 // strict logical segment id.
 type ownerReceiptRow struct {
+	machineID   string
+	sessionID   string
 	clientMsgID string
 	itemID      string
 	scope       string
@@ -88,6 +96,8 @@ func newOwnerReceipts(rows []db.AssistantShareReceipt, pairSeg map[[2]string]str
 			}
 		}
 		out.rows = append(out.rows, ownerReceiptRow{
+			machineID:   r.MachineID,
+			sessionID:   r.SessionID,
 			clientMsgID: r.ClientMsgID,
 			itemID:      r.ItemID,
 			scope:       scope,
@@ -127,26 +137,31 @@ func newOwnerReceipts(rows []db.AssistantShareReceipt, pairSeg map[[2]string]str
 // segment prefix. The logical root scope (scopeAny) matches every segment; the first/independent segment scope matches
 // only unprefixed ids; ordinal>1 physical segments match their own prefix.
 func (r OwnerReceipts) itemRows(it proto.Item) []int {
+	stem := canonicalItemID(it.ID)
+	var out []int
+	for _, ri := range r.itemRowIdx[stem] {
+		if rowScopeAccepts(r.rows[ri].scope, it) {
+			out = append(out, ri)
+		}
+	}
+	return out
+}
+
+// rowScopeAccepts applies the same three-state scope to exact item-id matches and fallback receipt edges.
+func rowScopeAccepts(scope string, it proto.Item) bool {
 	segID := ""
 	prefixed := false
 	if seg, _, ok := proto.ParseSegmentItemID(it.ID); ok {
 		segID, prefixed = seg, true
 	}
-	stem := canonicalItemID(it.ID)
-	var out []int
-	for _, ri := range r.itemRowIdx[stem] {
-		switch scope := r.rows[ri].scope; {
-		case scope == scopeAny:
-			out = append(out, ri)
-		case scope == scopeRootOnly:
-			if !prefixed {
-				out = append(out, ri)
-			}
-		case scope == segID:
-			out = append(out, ri)
-		}
+	switch scope {
+	case scopeAny:
+		return true
+	case scopeRootOnly:
+		return !prefixed
+	default:
+		return scope == segID
 	}
-	return out
 }
 
 // clientRows returns the receipt rows for a client_msg_id.
@@ -351,6 +366,8 @@ func (o Options) ReadMessages(
 	var pending []pendingItem
 	flush := func() assistantwire.AssistantMessagesResult {
 		batch.Resolve()
+		// Persist each unique fallback binding before projecting so the claim is cross-read one-to-one.
+		batch.Claim(ctx, store)
 		for _, p := range pending {
 			claim := batch.FallbackDigest(p.claimIndex)
 			msg, ok := projectMessage(p.it, receipts, p.allowFirstTurn, true, claim)

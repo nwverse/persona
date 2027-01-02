@@ -1,6 +1,7 @@
 package conversationhistory
 
 import (
+	"context"
 	"strings"
 	"time"
 
@@ -36,6 +37,7 @@ type receiptObservation struct {
 	candidate      bool
 	digest         string
 	claim          string
+	claimRow       int
 }
 
 // NewReceiptBatch starts a whole-read batch over immutable receipts. cardAnswers must match the projection path
@@ -156,6 +158,11 @@ func (b *ReceiptBatch) Resolve() {
 			if !b.fallbackRowAvailable(ri, row) || row.digest != ob.digest {
 				continue
 			}
+			// Fallback edges obey the same logical-segment scope as exact item-id matches, so a later segment's
+			// item cannot window-claim an earlier segment's unnumbered receipt.
+			if !rowScopeAccepts(row.scope, ob.it) {
+				continue
+			}
 			if !receiptInWindow(ob.it.TS, row.createdAt) {
 				continue
 			}
@@ -178,6 +185,38 @@ func (b *ReceiptBatch) Resolve() {
 			continue
 		}
 		b.obs[i].claim = b.receipts.rows[ri].digest
+		b.obs[i].claimRow = ri
+	}
+}
+
+// Claim durably binds each unique fallback claim to the transcript item stem through the conditional
+// item_id write. A lost race (another read already bound the receipt), a write error, or an item without a stable
+// id clears the claim so the message is not promoted. This makes the one-to-one guarantee hold across after_seq and
+// paginated reads, not only within one batch. It is a no-op when the store has no claim seam (e.g. trackapi).
+func (b *ReceiptBatch) Claim(ctx context.Context, store any) {
+	cs, ok := store.(OwnerReceiptClaimStore)
+	if !ok || cs == nil {
+		return
+	}
+	for i := range b.obs {
+		ob := &b.obs[i]
+		if ob.claim == "" {
+			continue
+		}
+		if ob.claimRow < 0 || ob.claimRow >= len(b.receipts.rows) {
+			ob.claim = ""
+			continue
+		}
+		row := b.receipts.rows[ob.claimRow]
+		itemID := canonicalItemID(ob.it.ID)
+		if itemID == "" {
+			ob.claim = ""
+			continue
+		}
+		won, err := cs.ClaimOwnerReceiptItemID(ctx, row.machineID, row.sessionID, row.clientMsgID, itemID)
+		if err != nil || !won {
+			ob.claim = ""
+		}
 	}
 }
 
