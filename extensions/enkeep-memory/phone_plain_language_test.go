@@ -55,6 +55,9 @@ func TestPhonePagesUsePlainLanguage(t *testing.T) {
 		"稳定", "正在攒", "休眠", "废弃", "防误读边界", "硬红线", "通用召回", "自动写回",
 		"飞书 agent", "推断的侧写", "折叠摘要", "总账映射", "日跑", "周跑", "live delta",
 		"focus roster", "k16", "v4 之前", "u7", "u8", "f1",
+		"助手会用", "助手每次对话都会看到", "助手查到相关内容时会用", "不保存结果",
+		"the assistant sees this in every conversation", "the assistant uses this when it looks up related things",
+		"used by the assistant", "without writing to the knowledge base or saving results",
 	}
 	for _, p := range pages {
 		for _, locale := range []string{"zh-Hans", "en"} {
@@ -62,13 +65,31 @@ func TestPhonePagesUsePlainLanguage(t *testing.T) {
 			assertPlainLanguage(t, raw, tokens, p, locale)
 		}
 	}
-	r := &ext.UIRequest{UIParams: wire.UIParams{Locale: "zh-Hans", UIVersion: 6}}
-	v, err := a.health(context.Background(), r)
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct{ locale, want string }{
+		{"zh-Hans", "不写知识库，不改已有的记忆，会留一份试跑报告"},
+		{"en", "no changes to existing memories, and a trial report is saved"},
+	} {
+		r := &ext.UIRequest{UIParams: wire.UIParams{Locale: tc.locale, UIVersion: 6}}
+		v, err := a.health(context.Background(), r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(v)
+		assertPlainLanguage(t, string(raw), tokens, page{Open: "health"}, tc.locale)
+		if !strings.Contains(string(raw), tc.want) {
+			t.Errorf("health trial footer (%s) misses %q", tc.locale, tc.want)
+		}
 	}
-	raw, _ := json.Marshal(v)
-	assertPlainLanguage(t, string(raw), tokens, page{Open: "health"}, "zh-Hans")
+}
+
+func TestAssistantExitSubtitleDescribesWrittenContent(t *testing.T) {
+	e := &entry.Entry{ID: "e-exit-copy", Facet: entry.World, Text: "Synthetic exit copy", Count: 1}
+	if got := entrySub(tr{}, e, []string{"A"}); !strings.Contains(got, "已放进助手资料") {
+		t.Fatalf("Chinese exit subtitle = %q", got)
+	}
+	if got := entrySub(tr{en: true}, e, []string{"A"}); !strings.Contains(got, "written for the assistant") {
+		t.Fatalf("English exit subtitle = %q", got)
+	}
 }
 
 var internalProposalID = regexp.MustCompile(`(?i)\bK-\d{3,}\b`)

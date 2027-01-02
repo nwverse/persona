@@ -905,7 +905,7 @@ func (a *app) health(ctx context.Context, r *ext.UIRequest) (*wire.View, error) 
 		trialItems = append(trialItems, secondary(failed))
 	}
 	v.Sections = append(v.Sections, wire.Section{Title: t.s("试跑", "Trial run"),
-		Footer: t.s("用你给这个扩展选的模型跑一天，不写知识库、不保存结果。", "Run one day with the selected model without writing to the knowledge base or saving results."), Items: trialItems})
+		Footer: t.s("用你给这个扩展选的模型跑一天：不写知识库，不改已有的记忆，会留一份试跑报告。", "Run one day with the selected model: no knowledge-base writes, no changes to existing memories, and a trial report is saved."), Items: trialItems})
 	if snap := c.Live.Snapshot(); snap != nil && snap.Daily != nil && len(snap.Daily.Refusals) > 0 {
 		v.Sections = append(v.Sections, refusalSections(snap.Daily)...)
 	}
@@ -949,7 +949,7 @@ func (a *app) healthAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionR
 		if !a.startTrial(context.WithoutCancel(ctx), day) {
 			return &wire.ActionResult{Toast: "已经有一次在跑了"}, nil
 		}
-		return &wire.ActionResult{Toast: "开始试跑 " + day + "：不写知识库、不保存结果，跑完结果显示在这里"}, nil
+		return &wire.ActionResult{Toast: "开始试跑 " + day + "：不写知识库，不改已有的记忆，会留一份试跑报告"}, nil
 	}
 	if !ok {
 		return &wire.ActionResult{Toast: "已经有一次在跑了"}, nil

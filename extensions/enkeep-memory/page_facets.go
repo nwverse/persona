@@ -52,7 +52,7 @@ func entrySub(t tr, e *entry.Entry, exits []string) string {
 		parts = append(parts, t.s("分类：", "categories: ")+t.categoryLabels(cs))
 	}
 	if len(exits) > 0 {
-		parts = append(parts, t.s("助手会用", "used by the assistant"))
+		parts = append(parts, t.s("已放进助手资料", "written for the assistant"))
 	}
 	if e.User != nil {
 		parts = append(parts, t.s("你改过", "edited by you"))
@@ -431,9 +431,9 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 	}
 	usage := t.s("只在这里能看到", "Only visible on this page")
 	if slices.Contains(exits, "A") {
-		usage = t.s("助手每次对话都会看到", "The assistant sees this in every conversation")
+		usage = t.s("已放进给助手每次对话看的内容里", "Written to what the assistant reads in every conversation")
 	} else if len(exits) > 0 {
-		usage = t.s("助手查到相关内容时会用", "The assistant uses this when it looks up related things")
+		usage = t.s("已放进助手能查到的资料里", "Written to what the assistant can look up")
 	}
 	info = append(info, secondary(usage))
 	var detail []string

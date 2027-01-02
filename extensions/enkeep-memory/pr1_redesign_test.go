@@ -707,7 +707,7 @@ func TestPR1LegacyHealthRoundTrip(t *testing.T) {
 		a.SetPauseBackground(false)
 		toast := c.tap(t, "试跑这一天", map[string]string{"day": "2026-11-03"})
 		waitUntilIdle(t, a, 20*time.Second)
-		if !strings.Contains(toast, "开始试跑 2026-11-03") || !strings.Contains(a.lastTrial, "试跑 2026-11-03") {
+		if !strings.Contains(toast, "开始试跑 2026-11-03") || !strings.Contains(toast, "不写知识库，不改已有的记忆，会留一份试跑报告") || !strings.Contains(a.lastTrial, "试跑 2026-11-03") {
 			t.Fatalf("v%d trial: %q, %q, %q", version, toast, a.lastTrial, a.lastErr)
 		}
 		c.want(t, page{Tab: tabStart, Open: "health"})
