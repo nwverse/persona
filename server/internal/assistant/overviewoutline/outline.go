@@ -11,25 +11,27 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/overviewoutline/outlinestore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// Store is the outline's persistence; *db.DB implements it.
+// Store is the outline's persistence; *outlinestore.Store implements it.
 type Store interface {
-	ListOutlineNodes(ctx context.Context, direction *string) ([]db.OutlineNodeRow, error)
-	GetOutlineNode(ctx context.Context, id string) (db.OutlineNodeRow, error)
-	GetOutlineNodeBySourceKey(ctx context.Context, direction, key string) (db.OutlineNodeRow, bool, error)
-	InsertOutlineNode(ctx context.Context, r db.OutlineNodeRow) error
-	EditOutlineNode(ctx context.Context, id string, edit func(*db.OutlineNodeRow) error) (db.OutlineNodeRow, error)
-	UpdateOutlineNodeAuto(ctx context.Context, r db.OutlineNodeRow) error
+	ListOutlineNodes(ctx context.Context, direction *string) ([]outlinestore.OutlineNodeRow, error)
+	GetOutlineNode(ctx context.Context, id string) (outlinestore.OutlineNodeRow, error)
+	GetOutlineNodeBySourceKey(ctx context.Context, direction, key string) (outlinestore.OutlineNodeRow, bool, error)
+	InsertOutlineNode(ctx context.Context, r outlinestore.OutlineNodeRow) error
+	EditOutlineNode(ctx context.Context, id string, edit func(*outlinestore.OutlineNodeRow) error) (outlinestore.OutlineNodeRow, error)
+	UpdateOutlineNodeAuto(ctx context.Context, r outlinestore.OutlineNodeRow) error
 	SetOutlineSubtreeCleared(ctx context.Context, id string, at *time.Time, now time.Time) (int64, error)
 	ClearReadOutlineNodes(ctx context.Context, direction *string, now time.Time) (int64, error)
-	GetOutlinePromptConfig(ctx context.Context, scope string) (db.OutlinePromptConfigRow, bool, error)
-	PutOutlinePromptConfig(ctx context.Context, r db.OutlinePromptConfigRow) error
+	GetOutlinePromptConfig(ctx context.Context, scope string) (outlinestore.OutlinePromptConfigRow, bool, error)
+	PutOutlinePromptConfig(ctx context.Context, r outlinestore.OutlinePromptConfigRow) error
 	DeleteOutlinePromptConfig(ctx context.Context, scope string) error
 }
+
+var _ Store = (*outlinestore.Store)(nil)
 
 var (
 	// ErrInvalid is a request the outline refuses (unknown vocabulary, empty title, too long, wrong level).
@@ -88,7 +90,9 @@ func cleanRef(name, s string) (string, error) {
 
 // read reports whether the owner acknowledged the node at its current revision. A later substantive conclusion
 // raises the revision and makes it unread again.
-func read(r db.OutlineNodeRow) bool { return r.AckedAt != nil && r.AckedRevision >= r.Revision }
+func read(r outlinestore.OutlineNodeRow) bool {
+	return r.AckedAt != nil && r.AckedRevision >= r.Revision
+}
 
 // timeOf is a stored nullable time as the wire carries it: the zero time when unset.
 func timeOf(t *time.Time) time.Time {
@@ -99,7 +103,7 @@ func timeOf(t *time.Time) time.Time {
 }
 
 // inView is the five tabs' leaf rule.
-func inView(view string, r db.OutlineNodeRow) bool {
+func inView(view string, r outlinestore.OutlineNodeRow) bool {
 	cleared := r.ClearedAt != nil
 	switch view {
 	case assistantwire.OutlineViewCleared:
@@ -136,7 +140,7 @@ func NormalizeGroupBy(v string, oneDirection bool) string {
 	return assistantwire.OutlineGroupByDirection
 }
 
-func toWire(r db.OutlineNodeRow) assistantwire.OutlineNode {
+func toWire(r outlinestore.OutlineNodeRow) assistantwire.OutlineNode {
 	n := assistantwire.OutlineNode{
 		ID: assistantwire.OutlineNodeID(r.ID), DirectionID: wireids.ConversationID(r.DirectionID), ParentID: assistantwire.OutlineNodeID(r.ParentID), SortOrder: r.SortOrder,
 		ActivityDate: r.ActivityDate.Format(time.DateOnly), Kind: assistantwire.OutlineNodeKind(r.Kind),
@@ -177,7 +181,7 @@ type query struct {
 // build turns stored rows into the answer: sections (directions or day buckets), each a tree in sort order. A leaf
 // shows when it matches the view; a group or subgroup shows when it holds a shown leaf, and in the all and cleared
 // views also when it is empty and itself in that view, so a new empty group the owner made stays visible.
-func build(rows []db.OutlineNodeRow, q query) assistantwire.OutlineAnswer {
+func build(rows []outlinestore.OutlineNodeRow, q query) assistantwire.OutlineAnswer {
 	zone := q.Zone
 	if zone == nil {
 		zone = time.UTC
@@ -189,7 +193,7 @@ func build(rows []db.OutlineNodeRow, q query) assistantwire.OutlineAnswer {
 	if q.Direction != nil {
 		ans.DirectionID = wireids.ConversationID(*q.Direction)
 	}
-	byID := make(map[string]db.OutlineNodeRow, len(rows))
+	byID := make(map[string]outlinestore.OutlineNodeRow, len(rows))
 	children := map[string][]string{}
 	var roots []string
 	for _, r := range rows {
@@ -213,7 +217,7 @@ func build(rows []db.OutlineNodeRow, q query) assistantwire.OutlineAnswer {
 		ans.Counts.ActiveBlocked += btoi(inView(assistantwire.OutlineViewActiveBlocked, r))
 	}
 	// keyOf names the section a leaf falls in.
-	keyOf := func(r db.OutlineNodeRow) string {
+	keyOf := func(r outlinestore.OutlineNodeRow) string {
 		if groupBy == assistantwire.OutlineGroupByDay {
 			return dayBucket(r.ActivityDate, today)
 		}
@@ -286,7 +290,7 @@ func btoi(b bool) int {
 }
 
 // nextSortOrder places a new node after its last sibling.
-func nextSortOrder(rows []db.OutlineNodeRow, direction, parent string) int64 {
+func nextSortOrder(rows []outlinestore.OutlineNodeRow, direction, parent string) int64 {
 	var max int64 = -1
 	for _, r := range rows {
 		if r.DirectionID == direction && r.ParentID == parent && r.SortOrder > max {

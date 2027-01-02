@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/overviewoutline"
+	"github.com/nwverse/persona/server/internal/assistant/overviewoutline/outlinestore"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -325,12 +326,13 @@ func TestIngestMergesIncrementallyAndNeverTouchesOwnerNodes(t *testing.T) {
 func TestStoreRefusesAutomaticWritesToOwnerNodes(t *testing.T) {
 	x := newHarness(t)
 	n := x.add(assistantwire.OutlineNodeAdd{DirectionID: "dir-a", Title: "Owner item: kept"})
-	row, err := x.h.st.GetOutlineNode(context.Background(), string(n.ID))
+	st := outlinestore.NewFromDB(x.h.st)
+	row, err := st.GetOutlineNode(context.Background(), string(n.ID))
 	if err != nil {
 		t.Fatal(err)
 	}
 	row.Title = "overwritten"
-	if err := x.h.st.UpdateOutlineNodeAuto(context.Background(), row); err != db.ErrOutlineNodeProtected {
+	if err := st.UpdateOutlineNodeAuto(context.Background(), row); err != outlinestore.ErrOutlineNodeProtected {
 		t.Fatalf("auto write to owner node = %v", err)
 	}
 }

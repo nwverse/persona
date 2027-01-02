@@ -7,8 +7,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/overviewoutline/outlinestore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -60,7 +60,7 @@ func Add(ctx context.Context, st Store, in assistantwire.OutlineNodeAdd, now tim
 			}
 		}
 		if parent == "" {
-			g := db.OutlineNodeRow{ID: newNodeID(), DirectionID: direction, SortOrder: nextSortOrder(rows, direction, ""),
+			g := outlinestore.OutlineNodeRow{ID: newNodeID(), DirectionID: direction, SortOrder: nextSortOrder(rows, direction, ""),
 				ActivityDate: day, Kind: string(assistantwire.OutlineKindGroup), SourceKind: string(source), Title: group,
 				Status: string(assistantwire.OutlineStatusInProgress), Revision: 1, UserAdded: true, UserLocked: true, UpdatedAt: at}
 			if err := st.InsertOutlineNode(ctx, g); err != nil {
@@ -74,12 +74,12 @@ func Add(ctx context.Context, st Store, in assistantwire.OutlineNodeAdd, now tim
 	// a node under an item would never be drawn, since the tree read stops at items.
 	if parent != "" {
 		if p, ok := find(rows, parent); !ok {
-			return assistantwire.OutlineNode{}, db.ErrOutlineNodeNotFound
+			return assistantwire.OutlineNode{}, outlinestore.ErrOutlineNodeNotFound
 		} else if isLeaf(p.Kind) {
 			return assistantwire.OutlineNode{}, invalidf("a node goes under a group or subgroup")
 		}
 	}
-	r := db.OutlineNodeRow{ID: newNodeID(), DirectionID: direction, ParentID: parent, SortOrder: nextSortOrder(rows, direction, parent),
+	r := outlinestore.OutlineNodeRow{ID: newNodeID(), DirectionID: direction, ParentID: parent, SortOrder: nextSortOrder(rows, direction, parent),
 		ActivityDate: day, Kind: string(kind), SourceKind: string(source), Title: title, Summary: summary, Status: string(status),
 		SourceConversationID: refs[0], SourceMessageAnchor: refs[1], SourceTodoID: refs[2], Revision: 1,
 		UserAdded: true, UserLocked: true, UpdatedAt: at}
@@ -98,13 +98,13 @@ func orDefault[T ~string](v, def T) T {
 	return def
 }
 
-func find(rows []db.OutlineNodeRow, id string) (db.OutlineNodeRow, bool) {
+func find(rows []outlinestore.OutlineNodeRow, id string) (outlinestore.OutlineNodeRow, bool) {
 	for _, r := range rows {
 		if r.ID == id {
 			return r, true
 		}
 	}
-	return db.OutlineNodeRow{}, false
+	return outlinestore.OutlineNodeRow{}, false
 }
 
 // Edit renames, re-summarizes, moves or reorders a node of any level. Every edit locks the node, so the owner's
@@ -146,7 +146,7 @@ func Edit(ctx context.Context, st Store, id string, in assistantwire.OutlineNode
 		}
 		parentKind = p.Kind
 	}
-	out, err := st.EditOutlineNode(ctx, id, func(r *db.OutlineNodeRow) error {
+	out, err := st.EditOutlineNode(ctx, id, func(r *outlinestore.OutlineNodeRow) error {
 		if in.Title != nil {
 			r.Title = title
 		}
@@ -189,7 +189,7 @@ func Ack(ctx context.Context, st Store, id string, ack bool, now time.Time) (ass
 	if st == nil {
 		return assistantwire.OutlineNode{}, ErrStoreUnavailable
 	}
-	out, err := st.EditOutlineNode(ctx, id, func(r *db.OutlineNodeRow) error {
+	out, err := st.EditOutlineNode(ctx, id, func(r *outlinestore.OutlineNodeRow) error {
 		if !isLeaf(r.Kind) {
 			return invalidf("only items are acknowledged")
 		}
@@ -249,7 +249,7 @@ func Ingest(ctx context.Context, st Store, in assistantwire.OutlineIngest, now t
 	}
 	at := now.UTC()
 	today := dateIn(now, zone)
-	byKey := map[string]db.OutlineNodeRow{}
+	byKey := map[string]outlinestore.OutlineNodeRow{}
 	for _, r := range rows {
 		if r.SourceKey != "" {
 			byKey[r.SourceKey] = r
@@ -266,7 +266,7 @@ func Ingest(ctx context.Context, st Store, in assistantwire.OutlineIngest, now t
 			byKey[key] = g
 			return g.ID, nil
 		}
-		g := db.OutlineNodeRow{ID: newNodeID(), DirectionID: direction, ParentID: parent, SortOrder: nextSortOrder(rows, direction, parent),
+		g := outlinestore.OutlineNodeRow{ID: newNodeID(), DirectionID: direction, ParentID: parent, SortOrder: nextSortOrder(rows, direction, parent),
 			ActivityDate: today, Kind: string(kind), SourceKind: string(source), Title: title, Status: string(assistantwire.OutlineStatusInProgress),
 			SourceKey: key, Revision: 1, UpdatedAt: at}
 		if err := st.InsertOutlineNode(ctx, g); err != nil {
@@ -319,7 +319,7 @@ func Ingest(ctx context.Context, st Store, in assistantwire.OutlineIngest, now t
 					}
 				}
 			}
-			r := db.OutlineNodeRow{ID: newNodeID(), DirectionID: direction, ParentID: parent, SortOrder: nextSortOrder(rows, direction, parent),
+			r := outlinestore.OutlineNodeRow{ID: newNodeID(), DirectionID: direction, ParentID: parent, SortOrder: nextSortOrder(rows, direction, parent),
 				ActivityDate: day, Kind: string(kind), SourceKind: string(source), Title: title, Summary: summary, Status: string(c.Status),
 				SourceConversationID: strings.TrimSpace(string(c.SourceConversationID)), SourceMessageAnchor: strings.TrimSpace(c.SourceMessageAnchor),
 				SourceTodoID: strings.TrimSpace(string(c.SourceTodoID)), SourceKey: itemKey, Revision: 1, UpdatedAt: at}
@@ -351,7 +351,7 @@ func Ingest(ctx context.Context, st Store, in assistantwire.OutlineIngest, now t
 			next.ActivityDate = day
 			next.ClearedAt = nil
 		}
-		if err := st.UpdateOutlineNodeAuto(ctx, next); errors.Is(err, db.ErrOutlineNodeProtected) {
+		if err := st.UpdateOutlineNodeAuto(ctx, next); errors.Is(err, outlinestore.ErrOutlineNodeProtected) {
 			res.Protected++
 			continue
 		} else if err != nil {
@@ -369,14 +369,14 @@ func Ingest(ctx context.Context, st Store, in assistantwire.OutlineIngest, now t
 
 // liveGroupByTitle finds a direction's uncleared group or subgroup of kind under parent whose title matches title,
 // ignoring case and runs of white space.
-func liveGroupByTitle(rows []db.OutlineNodeRow, kind assistantwire.OutlineNodeKind, parent, title string) (db.OutlineNodeRow, bool) {
+func liveGroupByTitle(rows []outlinestore.OutlineNodeRow, kind assistantwire.OutlineNodeKind, parent, title string) (outlinestore.OutlineNodeRow, bool) {
 	want := strings.Join(strings.Fields(title), " ")
 	for _, r := range rows {
 		if r.Kind == string(kind) && r.ParentID == parent && r.ClearedAt == nil && strings.EqualFold(strings.Join(strings.Fields(r.Title), " "), want) {
 			return r, true
 		}
 	}
-	return db.OutlineNodeRow{}, false
+	return outlinestore.OutlineNodeRow{}, false
 }
 
 // PromptConfig answers a scope's effective prompt configuration: its own row, else the global row (for a direction),
@@ -392,7 +392,7 @@ func PromptConfig(ctx context.Context, st Store, scope, language, directionLabel
 	if err != nil {
 		return out, err
 	}
-	var global db.OutlinePromptConfigRow
+	var global outlinestore.OutlinePromptConfigRow
 	globalFound := false
 	if scope != assistantwire.OutlinePromptScopeGlobal {
 		if global, globalFound, err = st.GetOutlinePromptConfig(ctx, assistantwire.OutlinePromptScopeGlobal); err != nil {
@@ -431,7 +431,7 @@ func PutPromptConfig(ctx context.Context, st Store, in assistantwire.OutlineProm
 	if utf8.RuneCountInString(text) > maxPromptRunes {
 		return invalidf("custom_instructions is longer than %d characters", maxPromptRunes)
 	}
-	return st.PutOutlinePromptConfig(ctx, db.OutlinePromptConfigRow{Scope: normalizeScope(in.Scope), CustomInstructions: text,
+	return st.PutOutlinePromptConfig(ctx, outlinestore.OutlinePromptConfigRow{Scope: normalizeScope(in.Scope), CustomInstructions: text,
 		RequireExplicitSubject: in.RequireExplicitSubject, UpdatedAt: now.UTC()})
 }
 
