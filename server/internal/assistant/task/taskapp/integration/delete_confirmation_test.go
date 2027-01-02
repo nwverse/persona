@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -48,7 +49,7 @@ func testDeleteConfirmation(t *testing.T, tool, outcome string) {
 	s := newService(assistant.Options{Hub: hub, Store: func() assistant.Store { return store }})
 	create := func(title string) string {
 		t.Helper()
-		return request[struct{ Todo assistant.Todo }](t, s, "POST", "/api/v1/todos", "full", map[string]string{"title": title}, 200).Todo.ID
+		return request[struct{ Todo todobook.Todo }](t, s, "POST", "/api/v1/todos", "full", map[string]string{"title": title}, 200).Todo.ID
 	}
 	first, second := create("Clean the desk"), create("Return books")
 	args := fmt.Sprintf(`{"ids":[%q,%q,%q]}`, first, second, first)
@@ -138,7 +139,7 @@ func testDeleteConfirmation(t *testing.T, tool, outcome string) {
 			}
 		}
 	}
-	listed := request[struct{ Todos []assistant.Todo }](t, s, "GET", "/api/v1/todos", "full", nil, 200)
+	listed := request[struct{ Todos []todobook.Todo }](t, s, "GET", "/api/v1/todos", "full", nil, 200)
 	remaining := make(map[string]bool)
 	for _, todo := range listed.Todos {
 		remaining[todo.ID] = true

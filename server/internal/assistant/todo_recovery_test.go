@@ -21,7 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func setupSupervisedRecoveryTask(t *testing.T, s *Service, f *fakeHub, title, sessionID, source string, doneWhen []string) Todo {
+func setupSupervisedRecoveryTask(t *testing.T, s *Service, f *fakeHub, title, sessionID, source string, doneWhen []string) todobook.Todo {
 	t.Helper()
 	ctx := context.Background()
 	task, err := s.createTodo(ctx, title, "Verify restart recovery behavior.", "conv1", "")
@@ -79,7 +79,7 @@ func TestRestartAutoResumeSettingDefaultsOffAndPersists(t *testing.T) {
 	}
 }
 
-func restartRecoveryFixture(t *testing.T) (*Service, *fakeHub, *db.DB, Todo, time.Time) {
+func restartRecoveryFixture(t *testing.T) (*Service, *fakeHub, *db.DB, todobook.Todo, time.Time) {
 	t.Helper()
 	db := taskRecoveryDatabase(t)
 	s, f := newQuietServiceTimed(t, db, heldSuperviseTimings())
@@ -94,7 +94,7 @@ func restartRecoveryFixture(t *testing.T) (*Service, *fakeHub, *db.DB, Todo, tim
 	return s, f, db, task, now
 }
 
-func seedRecoveryCheckpoint(t *testing.T, database *db.DB, task Todo, fromBoot string) {
+func seedRecoveryCheckpoint(t *testing.T, database *db.DB, task todobook.Todo, fromBoot string) {
 	t.Helper()
 	if err := database.RecordTodoActiveCheckpoint(t.Context(), db.TodoRecoveryState{
 		TodoID: task.ID, MachineID: "mac", SessionID: "s-recovery", LastActiveBootEpoch: fromBoot,
@@ -211,7 +211,7 @@ func TestRestartRecoveryPostgresEligibility(t *testing.T) {
 			seedRecoveryCheckpoint(t, database, task, "boot-before")
 			switch reason {
 			case "pending review", "needs user", "parked":
-				s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+				s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 					v.State = map[string]string{"pending review": todobook.ReviewPending, "needs user": todobook.ReviewNeedsUser, "parked": todobook.ReviewParked}[reason]
 					return true
 				})
@@ -220,16 +220,14 @@ func TestRestartRecoveryPostgresEligibility(t *testing.T) {
 					ID: "card", MachineID: "mac", SessionID: "s-recovery", Kind: proto.IxQuestion,
 				}})
 			case "concluded":
-				s.storeTaskCheck(ctx, task.ID, &TodoCheck{Verdict: verdictDone, At: now})
+				s.storeTaskCheck(ctx, task.ID, &todobook.TodoCheck{Verdict: verdictDone, At: now})
 			case "closed":
 				w := todoHandoffHTTPReq(t, s, "PATCH", "/api/v1/todos/"+task.ID, `{"done":true}`, "full")
 				if w.Code != http.StatusOK {
 					t.Fatalf("finish to-do: %d %s", w.Code, w.Body.String())
 				}
 			case "manual":
-				s.todos.mu.Lock()
-				s.todos.todos[task.ID].Agents[0].Source = "manual"
-				s.todos.mu.Unlock()
+				bookEditFull(s, task.ID, func(t *todobook.Todo) { t.Agents[0].Source = "manual" })
 			case "user stopped":
 				f.mu.Lock()
 				f.sessions["mac"][0].Capabilities.StopCause = proto.StopUser

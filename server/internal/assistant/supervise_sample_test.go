@@ -204,7 +204,7 @@ func TestJudgeLeavesAReopenedTaskToTheSupervisor(t *testing.T) {
 func TestMisalignedChecksDoNotPass(t *testing.T) {
 	criteria := []string{"PR merged", "deployed"}
 	ok := func(c string) turns.AutoCheckItem {
-		return turns.AutoCheckItem{ReviewCheck: ReviewCheck{Criterion: c, Met: true, Evidence: "e"}, Checkable: true}
+		return turns.AutoCheckItem{ReviewCheck: todobook.ReviewCheck{Criterion: c, Met: true, Evidence: "e"}, Checkable: true}
 	}
 	for name, got := range map[string][]turns.AutoCheckItem{
 		"one more":  {ok("something else"), ok("PR merged"), ok("deployed")},

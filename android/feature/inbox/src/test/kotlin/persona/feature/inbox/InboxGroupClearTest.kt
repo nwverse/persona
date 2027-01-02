@@ -25,6 +25,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.io.IOException
 import java.time.Instant
+import java.time.ZoneId
 import java.time.temporal.ChronoUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -322,10 +323,12 @@ class InboxGroupClearTest {
     }
 
     @Test fun sourceFilteredTimeGroupsHaveTheSameMenuAndExactTargets() {
+        val zone = ZoneId.systemDefault()
+        val startOfToday = now.atZone(zone).toLocalDate().atStartOfDay(zone).toInstant()
         val records = listOf(
-            record("t1", "Today one", at = ago(5)),
-            record("t2", "Today two", at = ago(10)),
-            record("t3", "Yesterday", at = ago(24 * 60)),
+            record("t1", "Today one", at = now.toString()),
+            record("t2", "Today two", at = startOfToday.toString()),
+            record("t3", "Yesterday", at = startOfToday.minusSeconds(1).toString()),
             record("m1", "Filtered out mail", source = "mail"),
         )
         val inbox = RecordingInbox(records, InboxPreferences(source = "feishu", grouping = InboxGroups.TIME))

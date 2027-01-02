@@ -76,7 +76,7 @@ func testGatewayStoppedProvenance(t *testing.T) {
 			}
 			// A later stop always wins, even while the same gateway error remains in history. A later unknown one stays unknown,
 			// and the old error does not authorize a second start while the last one is uncertain.
-			n.uncertainResumes.BeginResume(sidA, time.Now())
+			n.sessionLaunch.Resumes().BeginResume(sidA, time.Now())
 			for _, cause := range []proto.StopCause{proto.StopUser, proto.StopExit, proto.StopUnknown} {
 				n.state.Stopped(sidA, cause)
 				row.Capabilities = nil

@@ -239,14 +239,14 @@ func TestManagerWriterLeaseTakeBackRollbackAndExpiry(t *testing.T) {
 	}
 	assertResume := func(parent, restored *ManagerWriterLease) {
 		t.Helper()
-		_, _, _, signal := p1.SpendCapWriter()
+		_, _, _, signal := WriterLeaseInfo(NewExecutor(p1))
 		p1.SetWriterLease(restored)
 		select {
 		case <-signal:
 		default:
 			t.Fatal("takeback did not wake the parent writer")
 		}
-		epoch, from, expiry, _ := p1.SpendCapWriter()
+		epoch, from, expiry, _ := WriterLeaseInfo(NewExecutor(p1))
 		if epoch != restored.Epoch || from != parent.Epoch || expiry.IsZero() {
 			t.Fatalf("unexpected takeback binding from %d to %d", from, epoch)
 		}

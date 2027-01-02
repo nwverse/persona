@@ -33,9 +33,10 @@ const TriggerOwnerDirect = permissionmodel.TriggerOwnerDirect
 
 var idRe = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
 
-// Bridge is the extension manager's guarded read-only browser execution seam.
+// Bridge is the extension manager's guarded browser execution and revocation seam.
 type Bridge interface {
-	AgentBrowserReadOnly(ctx context.Context, req extbrowser.Request) proto.ToolResult
+	AgentBrowser(ctx context.Context, req extbrowser.Request) proto.ToolResult
+	AgentBrowserRevoke(ctx context.Context, rev extbrowser.Revocation) proto.ToolResult
 }
 
 // Host supplies authoritative live state. None of these values come from the Agent.
@@ -84,6 +85,11 @@ type callParams struct {
 	Slot         string   `json:"slot,omitempty"`
 	Full         bool     `json:"full,omitempty"`
 	AllowedSites []string `json:"allowed_sites,omitempty"`
+	Script       string   `json:"script,omitempty"`
+	TimeoutMS    int      `json:"timeout_ms,omitempty"`
+	Filename     string   `json:"filename,omitempty"`
+	Reason       string   `json:"reason,omitempty"`
+	TaskSpaces   []string `json:"task_spaces,omitempty"`
 }
 
 func deny(message string) proto.ToolResult { return proto.TextResult(message, true) }
@@ -158,17 +164,56 @@ func Handle(ctx context.Context, callerMachine string, raw json.RawMessage, host
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		return deny("bad agent browser request: trailing data")
 	}
-	if !idRe.MatchString(p.SessionID) || !idRe.MatchString(p.RuntimeID) || !idRe.MatchString(callerMachine) {
+	if !idRe.MatchString(callerMachine) {
+		return deny("agent browser requires a verified runtime and session")
+	}
+	if p.Action == extbrowser.RevokeAction {
+		if p.SessionID != "" && !idRe.MatchString(p.SessionID) {
+			return deny("agent browser revocation requires a valid session")
+		}
+		if p.RuntimeID != "" && !idRe.MatchString(p.RuntimeID) {
+			return deny("agent browser revocation requires a valid runtime")
+		}
+		if p.Reason == "" || !extbrowser.ValidRevocationReason(p.Reason) {
+			return deny("agent browser revocation reason is invalid")
+		}
+		bridge, ok := host.Bridge()
+		if !ok || bridge == nil {
+			return deny("agent browser bridge is unavailable")
+		}
+		rev, err := extbrowser.NewRevocation(p.Reason, p.SessionID, p.Machine, slices.Clone(p.TaskSpaces))
+		if err != nil {
+			return deny(err.Error())
+		}
+		return bridge.AgentBrowserRevoke(ctx, rev)
+	}
+	if !idRe.MatchString(p.SessionID) || !idRe.MatchString(p.RuntimeID) {
 		return deny("agent browser requires a verified runtime and session")
 	}
 	switch p.Action {
-	case permissionmodel.AgentBrowserActionMachines, permissionmodel.AgentBrowserActionLook:
+	case permissionmodel.AgentBrowserActionMachines, permissionmodel.AgentBrowserActionLook,
+		permissionmodel.AgentBrowserActionRun, permissionmodel.AgentBrowserActionDownload:
 	default:
 		return deny("agent browser action is not available")
 	}
+	revokeClosed := func() {
+		if bridge, found := host.Bridge(); found && bridge != nil {
+			if rev, err := extbrowser.NewRevocation(extbrowser.RevokeReasonSessionClosed, p.SessionID, "", nil); err == nil {
+				_ = bridge.AgentBrowserRevoke(ctx, rev)
+			}
+		}
+	}
 	sess, ok := host.Session(callerMachine, p.SessionID)
-	if !ok || sess.Assistant {
+	if !ok {
+		revokeClosed()
 		return deny("agent browser tools are only available to standalone coding Agent sessions")
+	}
+	if sess.Assistant {
+		return deny("agent browser tools are only available to standalone coding Agent sessions")
+	}
+	if sess.Archived {
+		revokeClosed()
+		return deny("agent browser tools are not available for closed sessions")
 	}
 	if _, guest, err := host.Guest(ctx, callerMachine, p.SessionID); err != nil || guest {
 		return deny("agent browser tools are not available in guest sessions")
@@ -192,8 +237,19 @@ func Handle(ctx context.Context, callerMachine string, raw json.RawMessage, host
 		WithSlot(strings.TrimSpace(p.Slot)).
 		WithFull(p.Full).
 		WithAllowedSites(slices.Clone(p.AllowedSites)).
+		WithScript(p.Script).
+		WithTimeoutMS(p.TimeoutMS).
+		WithFilename(p.Filename).
+		WithWorkspaceRoot(workspaceRoot(sess)).
 		WithInheritedCeiling(ceiling)
-	return bridge.AgentBrowserReadOnly(ctx, req)
+	return bridge.AgentBrowser(ctx, req)
+}
+
+func workspaceRoot(sess proto.Session) string {
+	if root := strings.TrimSpace(sess.WorkspaceCwd); root != "" {
+		return root
+	}
+	return strings.TrimSpace(sess.Cwd)
 }
 
 var registryValue = sync.OnceValue(func() *permissionmodel.CapabilityRegistry {

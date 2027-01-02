@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,11 +30,11 @@ func TestWorkSessionNativeCatalogAndStart(t *testing.T) {
 	n, herdr, cwd := herdrNode(t)
 	startHerdr(herdr, "w1:p2", proto.StatusUnknown)
 	ctx := context.Background()
-	opts, err := n.workSessionOptions(ctx, "mine", "", "", false, true)
+	opts, err := n.workPlan(ctx, "mine", "", "", false, true)
 	if err != nil || opts.AgentType != "claude" || opts.ModelMode != "selectable" || !opts.Attachments || len(opts.Models) != 1 || opts.Models[0].ID != "model-of-mine" {
 		t.Fatalf("native options %+v: %v", opts, err)
 	}
-	fixed, err := n.workSessionOptions(ctx, "fixed", "", "", false, true)
+	fixed, err := n.workPlan(ctx, "fixed", "", "", false, true)
 	if err != nil || fixed.ModelMode != "fixed" || fixed.FixedModel != "fixed-model" || len(fixed.Models) != 0 {
 		t.Fatalf("fixed options %+v: %v", fixed, err)
 	}
@@ -69,11 +71,11 @@ func TestWorkSessionRuntimeDoesNotAcceptModelOverride(t *testing.T) {
 	rt := dialRuntime(t, n, dshHello())
 	name := n.runtimes.Launchers()[0].Name
 	ctx := context.Background()
-	opts, err := n.workSessionOptions(ctx, name, "", "", false, true)
+	opts, err := n.workPlan(ctx, name, "", "", false, true)
 	if err != nil || opts.ModelMode != "default" || !opts.InlinePrompt || len(opts.Models) != 0 {
 		t.Fatalf("runtime options %+v: %v", opts, err)
 	}
-	raw, _ := json.Marshal(map[string]string{"cwd": n.home, "launcher": name, "agent_type": opts.AgentType, "model": "override", "prompt": "Start work"})
+	raw, _ := json.Marshal(map[string]string{"cwd": n.home, "launcher": name, "agent_type": string(opts.AgentType), "model": "override", "prompt": "Start work"})
 	_, err = n.handle(ctx, "session.start.work", raw)
 	if code, data := refusalOf(t, err); code != "work_model_unavailable" || data["delivered"] != "none" {
 		t.Fatalf("%q %v", code, data)
@@ -102,7 +104,7 @@ func TestWorkSessionOffersPlainClaudeTheListLeavesOut(t *testing.T) {
 		return err
 	}
 	out, err := options()
-	if opts, _ := out.(workStartOptions); err != nil || opts.AgentType != "claude" || !opts.Attachments {
+	if opts, _ := out.(inputwire.WorkOptions); err != nil || opts.AgentType != "claude" || !opts.Attachments {
 		t.Fatalf("plain claude's options: %+v: %v", out, err)
 	}
 	for i, method := range []string{"session.start.work", "session.start"} {

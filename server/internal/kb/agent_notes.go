@@ -175,39 +175,47 @@ func readAgentNoteIn(category *os.Root, id string) (string, error) {
 }
 
 func readAgentPublication(category *os.Root, id, name string) (string, time.Time, error) {
+	b, updated, err := readAgentPublicationRaw(category, id, name)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	if !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
+		return "", time.Time{}, errAgentNote
+	}
+	return string(b), updated, nil
+}
+
+func readAgentPublicationRaw(category *os.Root, id, name string) ([]byte, time.Time, error) {
 	var zero time.Time
 	dir, err := openAgentNoteDir(category, id)
 	if err != nil {
-		return "", zero, ErrSearchIncomplete
+		return nil, zero, ErrSearchIncomplete
 	}
 	defer dir.Close()
 	info, err := dir.Lstat(name)
 	// Absent and unpublished files are outside the search domain. An I/O
 	// failure after identifying a publication invalidates the entire page.
 	if errors.Is(err, fs.ErrNotExist) || err == nil && !info.Mode().IsRegular() {
-		return "", zero, errAgentNote
+		return nil, zero, errAgentNote
 	}
 	if err != nil {
-		return "", zero, ErrSearchIncomplete
+		return nil, zero, ErrSearchIncomplete
 	}
 	file, err := openAgentNoteFile(dir, name)
 	if err != nil {
-		return "", zero, ErrSearchIncomplete
+		return nil, zero, ErrSearchIncomplete
 	}
 	defer file.Close()
 	opened, err := file.Stat()
 	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
-		return "", zero, ErrSearchIncomplete
+		return nil, zero, ErrSearchIncomplete
 	}
 	if !singleAgentNoteLink(file, opened) {
-		return "", zero, errAgentNote
+		return nil, zero, errAgentNote
 	}
 	b, err := io.ReadAll(io.LimitReader(file, agentNoteBytes+1))
 	if err != nil || len(b) > agentNoteBytes {
-		return "", zero, ErrSearchIncomplete
+		return nil, zero, ErrSearchIncomplete
 	}
-	if !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
-		return "", zero, errAgentNote
-	}
-	return string(b), opened.ModTime().UTC(), nil
+	return b, opened.ModTime().UTC(), nil
 }

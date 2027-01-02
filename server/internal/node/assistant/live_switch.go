@@ -1,7 +1,11 @@
 package assistant
 
 import (
+	"context"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/machineops"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -44,4 +48,57 @@ func (p *Process) LiveChange(launcher string, execution modelswitch.Execution, c
 		setModel = claude && before.Model != execution.Model
 	}
 	return before, setModel, allowed, reason
+}
+
+type modelResolver interface {
+	ResolveClaudeModelArg(context.Context, string, string) (string, error)
+}
+
+// Resolve launcher-specific model names only after the process accepts a live change.
+func (p *Process) SwitchLive(ctx context.Context, launcher string, execution modelswitch.Execution, managed *machineops.ManagedLaunchers, resolver modelResolver) bool {
+	catalog, known := managed.Catalog(launcher)
+	before, setModel, allowed, reason := p.LiveChange(launcher, execution, catalog, known)
+	if !allowed {
+		if reason != "" {
+			if reason == "procKey mismatch" {
+				reason += ": " + ProcessKeyDiff(managed, launcher, before, execution)
+			}
+			p.log("assistant %s: live switch skipped (%s): %s/%s -> %s/%s", shortID(p.ID()), reason, before.Model, before.Effort, execution.Model, execution.Effort)
+		}
+		return false
+	}
+	if setModel {
+		targetModel := execution.Model
+		if targetModel == "" {
+			if l, ok := managed.Launcher(launcher); ok && l.Model != "" {
+				targetModel = l.Model
+			}
+		}
+		wire, err := resolver.ResolveClaudeModelArg(ctx, launcher, targetModel)
+		if err != nil || wire == "" {
+			p.log("assistant %s: live switch skipped (wire empty for %q: %v)", shortID(p.ID()), execution.Model, err)
+			return false // the launcher's default has no name to switch to: a new process starts on it
+		}
+		if err := p.Control(ctx, map[string]any{"subtype": "set_model", "model": wire}); err != nil {
+			p.log("assistant %s: live model switch to %s refused: %v; restarting instead", shortID(p.ID()), execution.Model, err)
+			return false
+		}
+	}
+	applied := p.SwitchedTo(execution)
+	catalog, known = managed.Catalog(launcher)
+	p.Fingerprinted(modelswitch.FingerprintBytes(modelswitch.FingerprintFields(applied, true), applied.Model, catalog, known))
+	p.log("assistant %s: live switch to %s/%s", shortID(p.ID()), execution.Model, execution.Effort)
+	return true
+}
+
+func ProcessKeyDiff(managed *machineops.ManagedLaunchers, launcher string, before, after modelswitch.Execution) string {
+	b, a := modelswitch.FingerprintFields(before, false), modelswitch.FingerprintFields(after, false)
+	if b.Fingerprint != a.Fingerprint {
+		return "proc_fingerprint"
+	}
+	if names, changed := nodekit.ChangedFields(b, a); changed {
+		return "execution_fields" + names
+	}
+	l, ok := managed.Catalog(launcher)
+	return modelswitch.ProcessKeyDiffCategory(b, a, b.Fingerprint, a.Fingerprint, "", l, ok)
 }

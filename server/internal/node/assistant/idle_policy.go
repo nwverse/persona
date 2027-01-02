@@ -1,6 +1,8 @@
 package assistant
 
 import (
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -8,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 )
 
 // IdleTimeout is how long an idle process is kept, unless the main
@@ -135,28 +138,51 @@ func (p *Process) LookIdle(now time.Time, release ReleaseWindow, subagentRunning
 
 // IdleRelease is p's last look before it is let go.
 type IdleRelease struct {
-	letGo, attributable bool
-	idle                time.Duration
+	letGo bool
+	idle  time.Duration
 }
 
 // LetGo: p may end.
 func (r IdleRelease) LetGo() bool { return r.letGo }
 
-// Attributable is Process.Attributable at the look.
-func (r IdleRelease) Attributable() bool { return r.attributable }
-
 // Idle is how long p did nothing.
 func (r IdleRelease) Idle() time.Duration { return r.idle }
 
-// ReleaseIdle looks again at p, found idle, before it is let go. skipped: its conversation is not worth the compaction p
-// was up for, so p counts as compacted. Node.mu is held, so nothing takes p between this look and it leaving the tables.
-func (p *Process) ReleaseIdle(now time.Time, subagentRunning, held, skipped bool) IdleRelease {
+// ReleaseIdle retires the process only while this connection still owns
+// the observed idle generation. A turn or replacement wins up to the recheck.
+func (s Seat) ReleaseIdle(id string, p *Process, now time.Time, subagentRunning, held, skipped bool) IdleRelease {
+	if s.at != nil {
+		s.at.mu.Lock()
+		defer s.at.mu.Unlock()
+	}
+	o := s.owner
+	rs := o.Recoveries()
+	rs.mu.Lock()
+	o.mu.Lock()
+	if on := p.Connection(); o.bySession[id] != p || on != nil && on != s.on {
+		o.mu.Unlock()
+		rs.mu.Unlock()
+		return IdleRelease{}
+	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	r := IdleRelease{attributable: p.Attributable(), idle: p.idleForLocked(now)}
-	r.letGo = reapable(p, now, subagentRunning) && (!r.attributable || !held)
-	if r.letGo && skipped {
-		p.compacted = true
+	attributable := p.Attributable()
+	r := IdleRelease{idle: p.idleForLocked(now)}
+	r.letGo = reapable(p, now, subagentRunning) && (!attributable || !held && rs.byID[id] == nil)
+	if r.letGo {
+		// Retiring a dead process must not cancel a later process's retry.
+		if !attributable {
+			rs.dropLocked(id)
+		}
+		if skipped {
+			p.compacted = true
+		}
+		s.retireLocked(p, retirement{})
+	}
+	p.mu.Unlock()
+	o.mu.Unlock()
+	rs.mu.Unlock()
+	if r.letGo {
+		s.forgetLocked(id, p, false)
 	}
 	return r
 }
@@ -193,4 +219,42 @@ func (p *Process) RecyclesNow(subagentRunning bool) (now bool, failure, kind str
 		failure, kind = "", ""
 	}
 	return !p.Alive() || !working, failure, kind
+}
+
+// ReleaseWindows keeps release policy specific to managed conversations.
+func ReleaseWindows(rows *record.Store, ids []string) map[string]ReleaseWindow {
+	out := map[string]ReleaseWindow{}
+	for _, id := range ids {
+		st, ok := rows.Get(id)
+		if !ok || (!st.IsMain() && !st.IsLeader()) || st.IdleCompaction() == nil {
+			continue
+		}
+		if r := ReleaseOf(st.IdleCompaction().Policy); r != (ReleaseWindow{}) {
+			out[id] = r
+		}
+	}
+	return out
+}
+
+// PlanIdle chooses a first action per conversation. Reaping or compaction
+// takes the session life lock and rechecks that the same process is idle.
+func (o *Owner) PlanIdle(now time.Time, rows *record.Store, subagents map[string]bool, reloading, mainLeadsOnly bool, inFlight func(string) bool) (timedOut []string, compact []*Process, idle map[string]*Process) {
+	active := o.Active()
+	release := ReleaseWindows(rows, slices.Collect(maps.Keys(active)))
+	idle = map[string]*Process{}
+	for id, p := range active {
+		st, known := rows.Get(id)
+		skip := known && compactbeforeinput.ReleaseCompactionSuppressed(mainLeadsOnly, st.IsMain(), st.IsLeader(), st.TaskID() != "")
+		look := p.LookIdle(now, release[id], subagents[id], o.Recoveries().Of(id) != nil || inFlight(id), !reloading && !skip)
+		for range look.Expired() {
+			timedOut = append(timedOut, id)
+		}
+		switch {
+		case look.CompactFirst():
+			compact = append(compact, p)
+		case look.LetGo():
+			idle[id] = p
+		}
+	}
+	return
 }

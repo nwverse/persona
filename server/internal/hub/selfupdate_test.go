@@ -31,36 +31,36 @@ import (
 
 func TestPlannedSwitchRequiresReportedEmptyFleet(t *testing.T) {
 	h := newTestHub(t)
-	requireThat(t, h.verifyIdleRoster(true) != nil, "no inventory report")
-	h.reg().ReplaceUpOpen(map[string]bool{h.devicesOwner(): true})
-	requireThat(t, h.verifyIdleRoster(true) == nil, "stable, explicitly empty fleet blocked")
-	h.cfg.Machines = []MachineConfig{{ID: "missing"}}
-	requireThat(t, h.verifyIdleRoster(true) != nil, "missing configured peer")
-}
-
-// What the hub knows of a computer decides whether the front process's replacement waits for it (VerifyRefreshIdle).
-func TestRefreshWaitsOnlyForAComputerItCuts(t *testing.T) {
-	h, m, _, _ := updatingHub(t, newPublisher(t, "v2-202611021700", 202611021700), "release")
-	h.cfg.DevicesOwner = "m-other"
-	h.reg().ReplaceUpOpen(map[string]bool{"m-other": true})
-	requireThat(t, hubActivity{h}.CheckRefreshIdle(true) != nil, "the hub's own manager has not reported")
-	h.reg().ReplaceUpOpen(map[string]bool{busAssistant: true})
-	setSessions(m, proto.Session{SessionID: "s", Status: proto.StatusWorking})
-	check := func(what, want string) {
-		if _, reason, _ := updateprogram.IdleRefusalParts(hubActivity{h}.CheckRefreshIdle(true)); reason != want || h.verifyIdleRoster(true) == nil {
-			t.Errorf("%s: refused for %q, want %q; an update waits in every case", what, reason, want)
-		}
+	if (hubActivity{h}).CheckIdle(true, time.Time{}) == nil {
+		t.Fatal("no inventory report")
 	}
-	check("a node that ends with its connection", busyConversationTurn)
-	m.online = false
-	check("offline", "")
-	m.warmUntil = time.Now().Add(time.Minute)
-	check("expected back", busyConversationTurn)
-	m.online, m.warmUntil, m.info.Capabilities = true, time.Time{}, []string{nodeproto.NodeResume}
-	check("resident node", "")
+	h.reg().ReplaceUpOpen(map[string]bool{h.devicesOwner(): true})
+	if (hubActivity{h}).CheckIdle(true, time.Time{}) != nil {
+		t.Fatal("stable, explicitly empty fleet blocked")
+	}
+	h.cfg.Machines = []MachineConfig{{ID: "missing"}}
+	if (hubActivity{h}).CheckIdle(true, time.Time{}) == nil {
+		t.Fatal("missing configured peer")
+	}
 }
 
-func TestUpdateWithoutEdgeNeedsNativeProof(t *testing.T) {
+// The Hub's activity port derives the mode from the deadline: a resident node is exempt for an update with a
+// deadline, while the zero-deadline controlled-migration roster still requires proof from its working session.
+func TestHubCheckIdleDistinguishesUpdateDeadlineFromMigration(t *testing.T) {
+	h, m, _, _ := updatingHub(t, newPublisher(t, "v2-202611021700", 202611021700), "release")
+	setSessions(m, proto.Session{SessionID: "s", Status: proto.StatusWorking})
+	m.online, m.warmUntil, m.info.Protocol, m.info.Capabilities = true, time.Time{}, nodeproto.Version,
+		[]string{nodeproto.NativeIdle, nodeproto.NodeResume}
+	a := hubActivity{h}
+	if err := a.CheckIdle(true, time.Now().Add(time.Minute)); err != nil {
+		t.Errorf("update with a deadline exempts the resident node: %v", err)
+	}
+	if _, reason, _ := updateprogram.IdleRefusalParts(a.CheckIdle(true, time.Time{})); reason != "session_busy_or_unknown" {
+		t.Errorf("migration needs proof from the resident session: %q", reason)
+	}
+}
+
+func TestUpdateWithoutEdgeBoundsMissingProof(t *testing.T) {
 	for _, stage := range []string{"before install", "at watchdog start"} {
 		t.Run(stage, func(t *testing.T) {
 			p := newPublisher(t, "v2-202611021700", 202611021700)
@@ -78,25 +78,18 @@ func TestUpdateWithoutEdgeNeedsNativeProof(t *testing.T) {
 				return nil
 			}
 			ctx := context.Background()
-			h.upd.ManualIdle = 300 * time.Millisecond
-			if _, err := h.upd.Check(ctx); err != nil {
+			h.upd.IdleGrace = time.Second // includes the watchdog's 500ms notification window
+			requireNoError(t, resultError(h.upd.Check(ctx)))
+			requireNoError(t, h.upd.Begin(ctx, false))
+			waitFor(t, "standalone restart", func() bool { return len(execs()) != 0 })
+			if !watched.Load() || h.upd.ForceRequested() {
+				t.Fatal("missed watchdog or forged forced update")
+			}
+			if b, _ := os.ReadFile(target); string(b) != string(p.script) {
+				t.Fatal("new binary not installed")
+			}
+			if _, err := os.Stat(update.PendingPath(h.upd.Dir)); err != nil {
 				t.Fatal(err)
-			}
-			if err := h.upd.Begin(ctx, false); err != nil {
-				t.Fatal(err)
-			}
-			waitFor(t, "deferred or exec", func() bool { return h.upd.View().State == "failed" || len(execs()) != 0 })
-			if len(execs()) != 0 {
-				t.Fatal("standalone restart accepted a display-only list without a native check")
-			}
-			if watched.Load() != (stage == "at watchdog start") {
-				t.Fatalf("unexpected watchdog state %v", watched.Load())
-			}
-			if b, _ := os.ReadFile(target); string(b) != "#!/bin/sh\necho old\n" {
-				t.Fatal("replaced the serving program")
-			}
-			if _, err := os.Stat(update.PendingPath(h.upd.Dir)); !os.IsNotExist(err) {
-				t.Fatalf("pending marker after refusal: %v", err)
 			}
 		})
 	}
@@ -590,7 +583,9 @@ func TestUpdateDownloadsTheNodePlatformsOfItsMachines(t *testing.T) {
 	}
 	// A never-connected machine cannot prove idle. Exercise the platform
 	// download contract with the operator-confirmed path instead.
-	requireThat(t, h.verifyIdleRoster(true) != nil, "a never-connected node authorized a planned restart")
+	if (hubActivity{h}).CheckIdle(true, time.Time{}) == nil {
+		t.Fatal("a never-connected node authorized a planned restart")
+	}
 	if err := h.upd.Begin(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}

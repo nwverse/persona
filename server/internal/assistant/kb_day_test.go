@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/recordingwire"
@@ -225,8 +226,8 @@ func TestDayRecapAskTodosAndPush(t *testing.T) {
 	// Confirming: a todo_day_ to-do once, however often; its notes name the day and when it was said there.
 	todos := path + "/minutes/todos"
 	var out struct {
-		Todos []Todo      `json:"todos"`
-		Recap kb.DayRecap `json:"recap"`
+		Todos []todobook.Todo `json:"todos"`
+		Recap kb.DayRecap     `json:"recap"`
 	}
 	conf := func(version int, actions ...string) {
 		t.Helper()

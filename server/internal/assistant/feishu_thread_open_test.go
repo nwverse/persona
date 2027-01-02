@@ -130,7 +130,7 @@ func TestTopicRootOpensATodo(t *testing.T) {
 	if todo.Title != "发天气 App 1.3 版" || todo.Notes != "发天气 App 1.3 版" || todo.Origin != "m1" || todo.DoneAt != nil || todo.PlanID != "" {
 		t.Fatalf("todo %+v", todo)
 	}
-	if want := (TodoThread{Channel: channel.Feishu, ChatID: testChat, ThreadID: testThread, Title: todo.Title}); todo.Thread == nil || *todo.Thread != want {
+	if want := (db.TodoThread{Channel: channel.Feishu, ChatID: testChat, ThreadID: testThread, Title: todo.Title}); todo.Thread == nil || *todo.Thread != want {
 		t.Fatalf("thread %+v, want %+v", todo.Thread, want)
 	}
 	if todo.Supervision == nil || todo.Supervision.Supervisor != "m1" {
@@ -444,7 +444,7 @@ func TestTakenTopicLeavesNoTodoBehind(t *testing.T) {
 	if err := database.CreateTodo(ctx, db.TodoRow{ID: "todo_other", Title: "别的待办", CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.SetTodoThread(ctx, "todo_other", TodoThread{Channel: channel.Feishu, ChatID: testChat, ThreadID: testThread}, now); err != nil {
+	if err := database.SetTodoThread(ctx, "todo_other", db.TodoThread{Channel: channel.Feishu, ChatID: testChat, ThreadID: testThread}, now); err != nil {
 		t.Fatal(err)
 	}
 	e.deliver(rootEvent("om_t1", "发版"))

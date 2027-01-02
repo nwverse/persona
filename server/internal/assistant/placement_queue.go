@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -21,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -194,7 +194,7 @@ func (t *PlanTask) normalizeToolEnv() error {
 }
 
 // inheritTodoDispatchIsolation carries host resource_lock and tool_env overrides from prevTodo onto continuation task t.
-func inheritTodoDispatchIsolation(prevTodo Todo, t *PlanTask) {
+func inheritTodoDispatchIsolation(prevTodo todobook.Todo, t *PlanTask) {
 	if t == nil {
 		return
 	}
@@ -213,22 +213,7 @@ func (s *Service) setTodoDispatchIsolation(todoID string, pc *assistantwire.Plac
 	if todoID == "" || (lock == "" && len(toolEnv) == 0) {
 		return
 	}
-	s.todos.setDispatchIsolation(todoID, lock, toolEnv)
-}
-
-func (b *todoBook) setDispatchIsolation(todoID, lock string, toolEnv map[string]string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	t := b.todos[todoID]
-	if t == nil {
-		return
-	}
-	if lock != "" {
-		t.ResourceLock = lock
-	}
-	if len(toolEnv) > 0 {
-		t.ToolEnv = maps.Clone(toolEnv)
-	}
+	s.book().SetDispatchIsolation(todoID, lock, toolEnv)
 }
 
 func (s *Service) isHubDevice(ctx context.Context, d Device) bool {
@@ -427,7 +412,7 @@ func (s *Service) placementWaitReason(ctx context.Context, task *PlanTask) strin
 	return i18n.T(s.lang(ctx), "assistant-tasks.placement_waiting")
 }
 
-func (s *Service) pendingPlacementPending(ctx context.Context, t Todo) bool {
+func (s *Service) pendingPlacementPending(ctx context.Context, t todobook.Todo) bool {
 	if t.ID == "" {
 		return false
 	}
@@ -523,7 +508,7 @@ func (s *Service) sweepPendingPlacement(ctx context.Context) time.Duration {
 		plan *TaskPlan
 		idx  int
 		pt   PlanTask
-		todo Todo
+		todo todobook.Todo
 	}
 	var entries []placementEntry
 	for _, p := range s.queueCandidatePlans(cctx) {
@@ -532,7 +517,7 @@ func (s *Service) sweepPendingPlacement(ctx context.Context) time.Duration {
 		}
 		for i := range p.Tasks {
 			if q := p.Tasks[i].Queue; q != nil && q.Key == pendingPlacementQueueKey {
-				td, _ := s.todoNow(p.Tasks[i].TodoID)
+				td, _ := s.book().Now(p.Tasks[i].TodoID)
 				entries = append(entries, placementEntry{plan: p, idx: i, pt: p.Tasks[i], todo: td})
 			}
 		}
@@ -548,7 +533,7 @@ func (s *Service) sweepPendingPlacement(ctx context.Context) time.Duration {
 		func() {
 			p, i, pt := e.plan, e.idx, e.pt
 			q := pt.Queue
-			todo, ok := s.todoNow(pt.TodoID)
+			todo, ok := s.book().Now(pt.TodoID)
 			if !ok || todo.DoneAt != nil || todo.Cancelled() || db.TodoPutOff(todo.SomedayUntil) {
 				s.placementSched.cooldowns.ClearTask(pt.TodoID)
 				placementrank.WithWriteContext(ctx, func(wctx context.Context) {
@@ -1073,7 +1058,7 @@ func (s *Service) assignPendingPlacementChecked(ctx context.Context, planID, con
 	}
 	candidate.Placement = pl
 
-	todo, _ := s.todoNow(pt.TodoID)
+	todo, _ := s.book().Now(pt.TodoID)
 	readiness, readinessErr := s.taskTodoReadiness(ctx, todo, pt)
 	if readinessErr != nil {
 		s.logf("task %s: placement queue: read prerequisites: %v", pt.TodoID, readinessErr)
@@ -1195,7 +1180,7 @@ func (s *Service) findPendingPlacementTask(ctx context.Context, todoID string) (
 			}
 		}
 	}
-	if todo, ok := s.todoNow(todoID); ok {
+	if todo, ok := s.book().Now(todoID); ok {
 		if p, i, err := s.currentPlanAssignment(ctx, todo); err == nil {
 			return p, i, p.Tasks[i], true
 		}
@@ -1273,7 +1258,7 @@ func (s *Service) placementRoutes() {
 		type pendingCandidate struct {
 			planID string
 			pt     PlanTask
-			todo   Todo
+			todo   todobook.Todo
 		}
 		var raw []pendingCandidate
 		var todoIDs []string
@@ -1285,7 +1270,7 @@ func (s *Service) placementRoutes() {
 				if pt.TodoID == "" || pt.Queue == nil || pt.Queue.Key != pendingPlacementQueueKey {
 					continue
 				}
-				todo, exists := s.todoNow(pt.TodoID)
+				todo, exists := s.book().Now(pt.TodoID)
 				if !exists || todo.DoneAt != nil || todo.Cancelled() {
 					continue
 				}
@@ -1391,7 +1376,7 @@ func (s *Service) resolvePendingPlacementTarget(w http.ResponseWriter, ctx conte
 		apierr.WriteCode(w, http.StatusNotFound, "todo_not_found", i18n.Err("assistant-todos.not_found"))
 		return nil, 0, PlanTask{}, false
 	}
-	todo, exists := s.todoNow(todoID)
+	todo, exists := s.book().Now(todoID)
 	if !exists {
 		apierr.WriteCode(w, http.StatusNotFound, "todo_not_found", i18n.Err("assistant-todos.not_found"))
 		return nil, 0, PlanTask{}, false

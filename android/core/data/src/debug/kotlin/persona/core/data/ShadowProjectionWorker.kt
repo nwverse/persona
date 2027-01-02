@@ -17,6 +17,8 @@ internal enum class ProjectionKind {
     SideFold, SidePanel, CardRoutes, CardActions, DecisionCards, ModelDisplay, ModelCompact, ModelSame,
     CountsViews, CountsRoster, ToolHumanize, ToolLabel, ToolSubject, ToolCommand, ToolArguments, LinkRouting, PermissionTitle,
     SidebarAliases, SidebarVisibility, UsageWindows, ReplyLanguage,
+    Injected, StarPrompt, ExecutionName, SessionName,
+    EditEligibility, BranchView, ForwardWrite, ForwardRead, ChatTime, AgentTime,
 }
 internal enum class ProjectionRule {
     Match, Unsupported, Rejected, Failure, Rows, BadgeRows, Badge, SearchMembership, SearchOrder, Groups, Counts, Bar,
@@ -27,6 +29,9 @@ internal enum class ProjectionRule {
     CommandLine, ArgumentKeys, ArgumentLabel, ArgumentPreview, ArgumentClip, ArgumentNested, ArgumentStyle,
     LinkClass, LinkMetadata, PermissionKey, PermissionFallback,
     SidebarAlias, SidebarMask, UsageAccounts, UsageStale, UsageResets, ReplyHintAbsent, ReplyFamily, TranslationOffer,
+    NoticeRecognition, NoticeFields, NoticeLine, PromptState, PromptVisibility, PromptToast, AgentSpelling, AgentName,
+    EditAction, EditBlock, RewindRights, BranchSelection, BranchRows, BranchControls,
+    ForwardXml, ForwardBlocks, ForwardOrigin, ForwardGroups, ForwardRest, TimeForm, TimeCount, TimeCalendar,
 }
 
 internal const val MAX_PROJECTION_RECORDS = 4096

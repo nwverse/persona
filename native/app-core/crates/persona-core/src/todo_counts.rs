@@ -137,17 +137,18 @@ impl TodoFiled {
         (parent != &self.id && !self.id.as_str().starts_with("todo_od_")).then_some(parent)
     }
 
-    fn needs_attention(&self, step_alert: bool) -> bool {
+    fn needs_attention(&self, step_alert: impl FnOnce() -> bool) -> bool {
         if self.quiet || self.section != Section::NeedsYou {
             return false;
         }
         // Missing is not an explicit release. Only the row's own held decision is suppressed.
         let held = self.reason == Reason::CanWait && self.for_briefing != Some(false);
-        step_alert
-            || !held
+        // Consult the step index only if this row cannot alert on its own.
+        !held
             || !(self.ask_present || self.supervision_needs_user)
             || self.delivery_owner
             || self.independent_ask
+            || step_alert()
     }
 }
 
@@ -274,6 +275,15 @@ impl Serialize for Project<'_> {
     }
 }
 
+struct Sections<'a>(&'a Projection<'a>);
+
+impl Serialize for Sections<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // ALL is already in the Section order used by the former sorted map.
+        serializer.collect_map(Section::ALL.map(|s| (s, self.0.section(s))))
+    }
+}
+
 struct Totals<'a>(&'a Projection<'a>);
 
 impl Serialize for Totals<'_> {
@@ -283,10 +293,7 @@ impl Serialize for Totals<'_> {
         totals.serialize_field("open", &self.0.open)?;
         totals.serialize_field("needs_you", &self.0.alerts)?;
         totals.serialize_field("in_progress", &self.0.in_progress())?;
-        totals.serialize_field(
-            "sections",
-            &BTreeMap::from(Section::ALL.map(|s| (s, self.0.section(s)))),
-        )?;
+        totals.serialize_field("sections", &Sections(self.0))?;
         totals.end()
     }
 }
@@ -304,29 +311,44 @@ impl Serialize for Projection<'_> {
 /// Scope both the parent index and the project totals to one manager. A non-closed Someday
 /// parent can carry a step even though neither contributes to the open count.
 fn add_list<'a>(list: &'a List, out: &mut Projection<'a>) -> Result<(), &'static str> {
-    let mut closed = BTreeMap::new();
+    let mut by_id = Vec::with_capacity(list.rows.len());
     let mut alerted_parents = BTreeSet::new();
     for row in &list.rows {
-        if row.id.as_str().trim().is_empty() || closed.insert(&row.id, row.closed).is_some() {
+        if row.id.as_str().trim().is_empty() {
             return Err("todo_counts: missing or duplicate row id");
         }
+        by_id.push(row);
         // RowAttention tests direct, open steps independently of the carrier's own hold.
         // A set keeps this independent of list order and coalesces multiple sibling alerts.
         if list.reader == Reader::Hub
             && !row.closed
             && let Some(parent) = row.step_parent()
-            && row.needs_attention(false)
+            && row.needs_attention(|| false)
         {
             alerted_parents.insert(parent);
         }
     }
+    // One flat index handles validation and parent lookups. It never changes row order.
+    by_id.sort_unstable_by_key(|row| &row.id);
+    if by_id.windows(2).any(|pair| pair[0].id == pair[1].id) {
+        return Err("todo_counts: missing or duplicate row id");
+    }
     let mut projects = BTreeMap::new();
     for row in &list.rows {
-        if row.step_parent().is_some_and(|id| closed.get(id) == Some(&false)) {
+        if row.step_parent().is_some_and(|parent| {
+            // A short scan costs less than several ordered string comparisons on small lists.
+            if by_id.len() <= 16 {
+                by_id.iter().any(|p| p.id == *parent && !p.closed)
+            } else {
+                by_id
+                    .binary_search_by_key(&parent, |p| &p.id)
+                    .is_ok_and(|i| !by_id[i].closed)
+            }
+        }) {
             continue;
         }
         out.sections[row.section as usize] += 1;
-        let needs = usize::from(row.needs_attention(!row.closed && alerted_parents.contains(&row.id)));
+        let needs = usize::from(row.needs_attention(|| !row.closed && alerted_parents.contains(&row.id)));
         out.alerts += needs;
         if !row.closed && row.section != Section::Someday {
             out.open += 1;
@@ -338,6 +360,7 @@ fn add_list<'a>(list: &'a List, out: &mut Projection<'a>) -> Result<(), &'static
         }
     }
     // String order is UTF-8 byte order. A project with no immediate alerts still has a place.
+    out.projects.reserve(projects.len());
     for (slug, needs_you) in projects {
         let title = list.projects.0.get(slug).filter(|t| !t.is_empty()).unwrap_or(&slug.0);
         out.projects.push(Project {
@@ -379,6 +402,16 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
 }
 
 pub fn project_json(json: &str) -> Result<String, &'static str> {
-    let input: Input = serde_json::from_str(json).map_err(|_| "todo_counts: invalid filed list")?;
-    serde_json::to_string(&project(&input)?).map_err(|_| "todo_counts: invalid result")
+    // Decode straight into the same two closed variants in declaration order. The
+    // untagged derive otherwise buffers every field of every row before trying
+    // either shape. A merge starts with `managers`, rejected by List at the key.
+    let request = serde_json::from_str(json)
+        .map(Request::Single)
+        .or_else(|_| serde_json::from_str(json).map(Request::Merge))
+        .map_err(|_| "todo_counts: invalid filed list")?;
+    let input = Input(request);
+    let output = project(&input)?;
+    let mut bytes = Vec::with_capacity(384 + output.projects.len() * 96);
+    serde_json::to_writer(&mut bytes, &output).map_err(|_| "todo_counts: invalid result")?;
+    String::from_utf8(bytes).map_err(|_| "todo_counts: invalid result")
 }

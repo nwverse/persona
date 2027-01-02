@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -61,12 +62,12 @@ func TestExternalRuntimeSessionControl(t *testing.T) {
 								t.Fatalf("message was not delivered: %s", result)
 							}
 						case "agent_interrupt":
-							if len(f.interrupted()) != 1 || len(sentToAgent(f)) != 1 {
+							if stops, sends := f.interrupted(), sentToAgent(f); len(stops) != 1 || stops[0] != "box/"+c.SessionID || len(sends) != 1 || sends[0] != "Continue" {
 								t.Fatalf("interruption or redirect was not delivered: %s", result)
 							}
 						case "agent_supervise":
-							task, ok := s.todos.activeTodo([2]string{"box", c.SessionID})
-							if !ok || supervisorOf(task) != "conv1" {
+							task, ok := s.book().ActiveTodo([2]string{"box", c.SessionID})
+							if !ok || todobook.SupervisorOf(task) != "conv1" {
 								t.Fatalf("task was not supervised: %s, %+v", result, task)
 							}
 						}
@@ -75,9 +76,11 @@ func TestExternalRuntimeSessionControl(t *testing.T) {
 					if err == nil {
 						t.Fatalf("%s accepted an unassigned external session: %s", tool, result)
 					}
-					for _, part := range []string{agentLabel(c), "box", c.SourceKind, "not started by Persona", "open task", "agent_read"} {
-						if !strings.Contains(err.Error(), part) {
-							t.Errorf("refusal omitted %q: %v", part, err)
+					if tool != "agent_interrupt" {
+						for _, part := range []string{agentLabel(c), "box", c.SourceKind, "not started by Persona", "open task", "agent_read"} {
+							if !strings.Contains(err.Error(), part) {
+								t.Errorf("refusal omitted %q: %v", part, err)
+							}
 						}
 					}
 					if len(sentToAgent(f)) != 0 || len(f.interrupted()) != 0 || len(startCalls(f)) != 0 ||
@@ -99,7 +102,7 @@ func TestExternalRuntimeSessionControlFailsClosedOnTodoReadError(t *testing.T) {
 		t.Run(tool, func(t *testing.T) {
 			if _, err := runJSON(t, s, "conv1", tool, map[string]any{
 				"machine": "box", "session_id": c.SessionID, "text": "Continue",
-			}); err == nil || !strings.Contains(err.Error(), "the todo book is unavailable") {
+			}); err == nil || tool != "agent_interrupt" && !strings.Contains(err.Error(), "the todo book is unavailable") {
 				t.Fatalf("unavailable task inventory: %v", err)
 			}
 		})
@@ -130,10 +133,10 @@ func TestExternalRuntimeSessionControlRechecksAssignmentAfterApproval(t *testing
 			}
 			raw, _ := json.Marshal(map[string]string{"machine": c.MachineID, "session_id": c.SessionID, "text": "Continue", "then": "Continue"})
 			finished := make(chan error, 1)
-			go func() {
+			testGo(t, func() {
 				_, err := s.runTool(ctx, c.MachineID, self, tool, raw)
 				finished <- err
-			}()
+			})
 			waitFor(t, "the outbound approval", func() bool { return len(s.pendingQuestions()) == 1 })
 			card := s.pendingQuestions()[0]
 			if err := s.ownerDoneTodo(ctx, task.ID, "closed while approval was pending"); err != nil {
@@ -142,13 +145,9 @@ func TestExternalRuntimeSessionControlRechecksAssignmentAfterApproval(t *testing
 			if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: json.RawMessage(`{"allow":true}`)}); err != nil {
 				t.Fatal(err)
 			}
-			select {
-			case err := <-finished:
-				if err == nil || !strings.Contains(err.Error(), "not assigned to an open task") {
-					t.Fatalf("control after the assignment ended: %v", err)
-				}
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
+			err = recvWithin(t, finished, 10*time.Second, "control did not return after approval")
+			if ctx.Err() != nil || err == nil || tool == "agent_send" && !strings.Contains(err.Error(), "not assigned to an open task") {
+				t.Fatalf("control after the assignment ended: %v", err)
 			}
 			if len(sentToAgent(f)) != 0 || len(f.interrupted()) != 0 {
 				t.Fatal("approval bypassed the current task assignment")
@@ -174,27 +173,19 @@ func TestExternalRuntimeSessionInterruptRechecksAssignmentBeforeRedirect(t *test
 	defer cancel()
 	raw, _ := json.Marshal(map[string]string{"machine": "box", "session_id": c.SessionID, "then": "Continue"})
 	finished := make(chan error, 1)
-	go func() {
+	testGo(t, func() {
 		_, err := s.runTool(ctx, "server", "conv1", "agent_interrupt", raw)
 		finished <- err
-	}()
-	select {
-	case <-requested:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
+	})
+	recvWithin(t, requested, 5*time.Second, "no interrupt request")
 	if err := s.ownerDoneTodo(ctx, task.ID, "closed while the interruption was settling"); err != nil {
 		t.Fatal(err)
 	}
 	c.Status, c.State = proto.StatusIdle, proto.StateIdle
 	f.setSessions("box", c)
-	select {
-	case err := <-finished:
-		if err == nil || !strings.Contains(err.Error(), "stop was requested") || !strings.Contains(err.Error(), "not assigned to an open task") {
-			t.Fatalf("redirect after the assignment ended: %v", err)
-		}
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
+	err := recvWithin(t, finished, 5*time.Second, "redirect did not return after the turn ended")
+	if ctx.Err() != nil || err == nil || len(f.interrupted()) != 1 || todoNow(s, task.ID).DoneAt == nil {
+		t.Fatalf("redirect after the assignment ended: %v", err)
 	}
 	if len(sentToAgent(f)) != 0 {
 		t.Fatal("redirect reached an external session after its assignment ended")

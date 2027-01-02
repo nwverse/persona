@@ -152,7 +152,7 @@ func (s *Service) directionsSync(ctx context.Context) {
 	if !ok {
 		return
 	}
-	projects := s.todos.leaderProjects()
+	projects := s.book().LeaderProjects()
 	pnames, pok := s.projectNames(ctx, s.directions().Projects(ctx, slices.Collect(maps.Values(projects))...)...)
 	at := time.Now().UTC()                 // before the lookups below: what the owner edits meanwhile is newer than a record made here
 	var events directionowner.LeaderEvents // none: the extensions hear of nothing now, and of all of it later
@@ -239,12 +239,6 @@ func (s *Service) reconcileDirectionProjects(ctx context.Context) {
 
 // leaderProjects is, for each conversation that supervises tasks, the knowledge-base project most of its tasks are
 // filed under (ties: the most recent task's); "" when none is. A direction the hub files itself starts there.
-func (b *todoBook) leaderProjects() map[string]string {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.LeaderProjects(b.todos)
-}
-
 // leaderView is a leader as GET /api/v1/assistant/leaders lists it: what leader.changed says of it, and its record.
 type leaderView struct {
 	assistantwire.LeaderChangedEvent
@@ -328,7 +322,7 @@ func (s *Service) directionList(ctx context.Context) ([]leaderView, error) {
 }
 
 // todoDirectionPolicy returns the auto-review policy configured on the direction supervising t (or inherit "").
-func (s *Service) todoDirectionPolicy(_ context.Context, t Todo) assistantwire.AutoReviewPolicy {
+func (s *Service) todoDirectionPolicy(_ context.Context, t todobook.Todo) assistantwire.AutoReviewPolicy {
 	if t.Supervision == nil {
 		return assistantwire.AutoReviewPolicyInherit
 	}

@@ -156,7 +156,7 @@ func offlineCodexWithHub(t *testing.T, raw string) (*Node, string, *fakeHub) {
 	if _, err := request(t, n, "node.configure", map[string]any{"machine_id": "box", "manager_id": "assistant"}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(n.stopAllAssistants)
+	t.Cleanup(func() { n.seat().ReapConnection(n.execution(), restartRecords{}, keeperStopGrace, keeperKillWait) })
 	return n, trace, hub
 }
 

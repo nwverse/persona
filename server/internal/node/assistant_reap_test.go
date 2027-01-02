@@ -196,7 +196,7 @@ func TestStopLossSweepStopsTheCurrentOfTwoKeyedGenerations(t *testing.T) {
 		current := testProc(agentexec.ProcessStart{ID: id, Agent: "codex", Launcher: "codex-work"})
 		n.processes.Register(id, "proc-old", old)
 		n.processes.Register(id, "proc-new", current)
-		n.stopLoss.ApplySync(proto.StopLossSnapshot{Revision: 1, Directives: []proto.StopLossDirective{{
+		n.processes.StopLoss().ApplySync(proto.StopLossSnapshot{Revision: 1, Directives: []proto.StopLossDirective{{
 			ID: "sl-1", Scope: proto.StopLossScopeLauncher, Target: "codex-work",
 			Action: proto.StopLossActionCancel, State: proto.StopLossStateActive, Revision: 1,
 		}}})

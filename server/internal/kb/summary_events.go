@@ -245,7 +245,7 @@ func (s *Store) readSummaryLocked(source string) (kbwire.RetainMaterial, error) 
 		return s.privateSummaryLocked(kind, id, ref)
 	}
 	path := s.path(kind, id, "summary.md")
-	raw, ok, err := readRegularFileStrict(path)
+	raw, ok, err := s.readSummaryBytesStrict(kind, id)
 	if err != nil || !ok {
 		return kbwire.RetainMaterial{}, err
 	}

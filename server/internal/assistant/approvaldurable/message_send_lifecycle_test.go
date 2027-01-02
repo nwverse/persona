@@ -14,6 +14,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -25,7 +26,7 @@ type lifecycleMemStore struct {
 	rows           map[string]db.PreparedApprovalLifecycle
 	records        map[string]*db.InteractionRecord
 	logical        map[[2]string]*db.LogicalConversation
-	sent           []db.SentAsUser
+	sent           []connectorwire.SentAsUser
 	finishedRoutes []string
 	getLCErr       error
 	getRecErr      error
@@ -244,8 +245,8 @@ func (s *lifecycleMemStore) FinishConversationInteraction(_ context.Context, id 
 	return nil
 }
 
-func (s *lifecycleMemStore) SentAsUsersForInteractions(_ context.Context, ids []string, _ time.Time) ([]db.SentAsUser, error) {
-	var out []db.SentAsUser
+func (s *lifecycleMemStore) SentAsUsersForInteractions(_ context.Context, ids []string, _ time.Time) ([]connectorwire.SentAsUser, error) {
+	var out []connectorwire.SentAsUser
 	for _, row := range s.sent {
 		for _, id := range ids {
 			if strings.Contains(string(row.LetThrough), id) {
@@ -261,7 +262,7 @@ func TestLogicalOriginAuthAcrossRotationAliasesAndDeleted(t *testing.T) {
 	h := newFakeHost(t)
 	st := newLifecycleMemStore()
 	h.SetStore(st)
-	c := New(h)
+	c := newTestComponent(h)
 	ctx := context.Background()
 
 	conv := &db.LogicalConversation{
@@ -307,7 +308,7 @@ func TestComposingAntiResurrectionClaimWithdrawnAndReconcile(t *testing.T) {
 	h := newFakeHost(t)
 	st := newLifecycleMemStore()
 	h.SetStore(st)
-	c := New(h)
+	c := newTestComponent(h)
 	ctx := context.Background()
 
 	created := time.Now().UTC().Truncate(time.Microsecond)
@@ -360,12 +361,12 @@ func TestClassifyEndedMessageSendAndCoalescingAndSelfView(t *testing.T) {
 	h := newFakeHost(t)
 	st := newLifecycleMemStore()
 	h.SetStore(st)
-	c := New(h)
+	c := newTestComponent(h)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Microsecond)
 
 	// Already sent reads outbound_event_id from row, envelope fallback, or SentAsUsersForInteractions fallback.
-	st.sent = []db.SentAsUser{{
+	st.sent = []connectorwire.SentAsUser{{
 		LetThrough: json.RawMessage(`{"interaction_id":"ix_sent_ledger","outbound_event_id":"obe_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`),
 	}}
 	for _, tc := range []struct {
@@ -485,7 +486,7 @@ func TestPersistTrackedPrefersBaselineDraftHashAndNonMessageSendNoToolDisclosure
 	h := newFakeHost(t)
 	st := newLifecycleMemStore()
 	h.SetStore(st)
-	c := New(h)
+	c := newTestComponent(h)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Microsecond)
 
@@ -556,7 +557,7 @@ func TestWithdrawMessageSendSettledTimeoutAndDBErrorPropagation(t *testing.T) {
 	h := newFakeHost(t)
 	st := newLifecycleMemStore()
 	h.SetStore(st)
-	c := New(h)
+	c := newTestComponent(h)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Microsecond)
 
@@ -630,7 +631,7 @@ func TestHandleAsyncReserveFailureConflictAndBoundaryFailClosedAndAliasLock(t *t
 	h := newFakeHost(t)
 	baseSt := newLifecycleMemStore()
 	h.SetStore(baseSt)
-	c := New(h)
+	c := newTestComponent(h)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	tk := MessageSendTargetKey("larkcli", "oc_group", "", false, "")
@@ -772,7 +773,7 @@ func TestWithdrawNonLiveMaterializedPendingCardFinalizesInteractionRouteAndTellR
 	h := newFakeHost(t)
 	st := newLifecycleMemStore()
 	h.SetStore(st)
-	c := New(h)
+	c := newTestComponent(h)
 
 	ix, d := sendCard(t, "ix_nonlive_pending", now, now.Add(time.Hour))
 	ix.Summary = "Release Group"
@@ -821,7 +822,7 @@ func TestWithdrawNonLiveMaterializedPendingCardFinalizesInteractionRouteAndTellR
 	h2 := newFakeHost(t)
 	st2 := newLifecycleMemStore()
 	h2.SetStore(st2)
-	c2 := New(h2)
+	c2 := newTestComponent(h2)
 	compIx, _ := sendCard(t, "ix_nonlive_composing", now, now.Add(time.Hour))
 	st2.rows[compIx.ID] = db.PreparedApprovalLifecycle{
 		InteractionID: compIx.ID, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
@@ -856,7 +857,7 @@ func TestFinalizeUnrestoredAndRetainWaitingAbortWithdrawnJournal(t *testing.T) {
 	h := newFakeHost(t)
 	st := newLifecycleMemStore()
 	h.SetStore(st)
-	c := New(h)
+	c := newTestComponent(h)
 
 	ix, d := sendCard(t, "ix_crash_withdrawn", now, now.Add(time.Hour))
 	envBytes, err := json.Marshal(d)
@@ -907,7 +908,7 @@ func TestFinalizeUnrestoredAndRetainWaitingAbortWithdrawnJournal(t *testing.T) {
 	h2 := newFakeHost(t)
 	st2 := newLifecycleMemStore()
 	h2.SetStore(st2)
-	c2 := New(h2)
+	c2 := newTestComponent(h2)
 	ix2, d2 := sendCard(t, "ix_crash_withdrawn_2", now, now.Add(time.Hour))
 	envBytes2, _ := json.Marshal(d2)
 	st2.rows[ix2.ID] = db.PreparedApprovalLifecycle{
@@ -984,7 +985,7 @@ func TestWithdrawnRecoveryTransientWriteFailureKeepsJournalRetryable(t *testing.
 	h := newFakeHost(t)
 	st := &occurrenceMemStore{lifecycleMemStore: newLifecycleMemStore(), finishErr: dbDown}
 	h.SetStore(st)
-	c := New(h)
+	c := newTestComponent(h)
 
 	ix, d := sendCard(t, "ix_retry_retain", now, now.Add(time.Hour))
 	envBytes, err := json.Marshal(d)
@@ -1060,7 +1061,7 @@ func TestWithdrawnRecoveryTransientWriteFailureKeepsJournalRetryable(t *testing.
 	h2.recordEndErr = dbDown
 	st2 := newLifecycleMemStore()
 	h2.SetStore(st2)
-	c2 := New(h2)
+	c2 := newTestComponent(h2)
 	ix2, d2 := sendCard(t, "ix_retry_unrestored", now, now.Add(time.Hour))
 	env2, _ := json.Marshal(d2)
 	st2.rows[ix2.ID] = db.PreparedApprovalLifecycle{
@@ -1104,7 +1105,7 @@ func TestWithdrawnRecoveryTransientWriteFailureKeepsJournalRetryable(t *testing.
 	h3 := newFakeHost(t)
 	st3 := &occurrenceMemStore{lifecycleMemStore: newLifecycleMemStore(), finishErr: dbDown}
 	h3.SetStore(st3)
-	c3 := New(h3)
+	c3 := newTestComponent(h3)
 	ix3, d3 := sendCard(t, "ix_nonlive_transient", now, now.Add(time.Hour))
 	env3, _ := json.Marshal(d3)
 	st3.rows[ix3.ID] = db.PreparedApprovalLifecycle{
@@ -1138,7 +1139,7 @@ func TestWithdrawnRecoveryAndNonLivePreserveReplacedOccurrence(t *testing.T) {
 		h := newFakeHost(t)
 		st := &occurrenceMemStore{lifecycleMemStore: newLifecycleMemStore()}
 		h.SetStore(st)
-		c := New(h)
+		c := newTestComponent(h)
 
 		oldIx, oldD := sendCard(t, id, t1, t1.Add(time.Hour))
 		newIx, _ := sendCard(t, id, t2, t2.Add(time.Hour))
@@ -1261,7 +1262,7 @@ func TestMessageSendLifecyclePrefersDBNowUnderSkewedGoClock(t *testing.T) {
 	}
 	h := newFakeHost(t)
 	h.SetStore(newLifecycleMemStore())
-	c := New(h)
+	c := newTestComponent(h)
 	out, err := c.ClassifyEndedMessageSend(ctx, expRow.InteractionID, expRow, nil, slowGoNow)
 	if err != nil || !strings.Contains(out, `"status":"expired"`) {
 		t.Fatalf("ClassifyEndedMessageSend(-10m slow Go, DBNow expired) = (%q, %v), want expired", out, err)

@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -1017,13 +1018,15 @@ func TestLarkBatchDecisionRedactedAndHealthTitleLeakBlocked(t *testing.T) {
 		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "health-sess-1", MachineID: "server", Cwd: "/home/u/.persona/health", Assistant: true, Space: SpaceHealth, Status: proto.StatusIdle},
 	)
-	s.todos.mu.Lock()
-	s.todos.todos[todos[0].ID].Title = healthSecretTitle
-	s.todos.todos[todos[0].ID].Spaces = []TodoSpace{{Space: SpaceHealth}}
-	s.todos.todos[todos[1].ID].Title = originSecretTitle
-	s.todos.todos[todos[1].ID].Origin = "health-sess-1"
-	s.todos.todos[todos[2].ID].Title = "Normal staging check"
-	s.todos.mu.Unlock()
+	bookEditRow(s, todos[0].ID, func(t *todobook.Todo) {
+		t.Title = healthSecretTitle
+		t.Spaces = []todobook.TodoSpace{{Space: SpaceHealth}}
+	})
+	if _, err := s.book().AttachSpace(context.Background(), todos[0].ID, "server", SpaceHealth); err != nil {
+		t.Fatal(err)
+	}
+	bookEditRow(s, todos[1].ID, func(t *todobook.Todo) { t.Title = originSecretTitle; t.Origin = "health-sess-1" })
+	bookEditRow(s, todos[2].ID, func(t *todobook.Todo) { t.Title = "Normal staging check" })
 
 	raiseDecision(t, s, f, todos[0], todos, safePriorityDecision("Share clinic summary?", "", "Share", "Hold", "", ""))
 	raiseDecision(t, s, f, todos[1], todos, safePriorityDecision("Adjust nightly tracking?", "", "Adjust", "Keep", "", ""))
@@ -1247,9 +1250,7 @@ func TestLarkBatchDecisionReloadFailureNotAllClear(t *testing.T) {
 		failList:         true,
 	}
 	s.setStore(func() Store { return st })
-	s.todos.mu.Lock()
-	s.todos.loaded = false
-	s.todos.mu.Unlock()
+	resetBookForStore(s)
 
 	card := s.renderBatchDecisionResultCard(
 		ctx,

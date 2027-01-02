@@ -5,20 +5,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"slices"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logread"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
-	"slices"
-	"strings"
-	"time"
 )
 
 // Automatic cross-machine failover (#15119): moves main, leaders, and default routines when a computer stays offline.
@@ -309,22 +308,8 @@ func (s *Service) wakeRelaysFor(machine, sid string) {
 // ---- assistant.machine_fallbacks and assistant.machine_fallback_minutes in persona_settings ----
 
 func (s *Service) getMachineFallbacks(ctx context.Context) (string, error) {
-	var b strings.Builder
 	cfg := s.settings(ctx)
-	if now := cfg.Fallbacks.Machines(); len(now) == 0 {
-		b.WriteString("now: [] (off: automatic cross-machine failover is disabled)\n")
-	} else {
-		raw, _ := json.Marshal(now)
-		fmt.Fprintf(&b, "now: %s (threshold: %d minutes)\n", raw, cfg.Fallbacks.MachineMinutes())
-	}
-	devs := s.devices(ctx)
-	if len(devs) > 0 {
-		b.WriteString("available computers:\n")
-		for _, d := range devs {
-			fmt.Fprintf(&b, "- %s (%s, %s)\n", d.ID, cmp.Or(d.Name, d.ID), assistantwire.ConnectionState(d))
-		}
-	}
-	return b.String(), nil
+	return settings.FormatMachineFallbacksGet(cfg.Fallbacks.Machines(), cfg.Fallbacks.MachineMinutes(), s.devices(ctx)), nil
 }
 
 func (s *Service) setMachineFallbacks(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
@@ -391,27 +376,12 @@ func (s *Service) setMachineFallbacks(ctx context.Context, raw json.RawMessage) 
 }
 
 func (s *Service) setMachineFallbackMinutes(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-	var minutes *int
-	if err := json.Unmarshal(raw, &minutes); err != nil || minutes == nil || !models.ValidMachineMinutes(*minutes) {
-		return nil, i18n.Err("assistant-settings_tool.bad_machine_fallback_minutes")
-	}
-	value := *minutes
-	before := s.settings(ctx).Fallbacks.MachineMinutes()
-	if before == value {
-		return &ownChange{summary: i18n.T(s.lang(ctx), "assistant-settings_tool.machine_fallback_minutes_unchanged")}, nil
-	}
-	if s.store() == nil {
-		return nil, errors.New("no database on this hub")
-	}
-	savedMsg := i18n.T(s.lang(ctx), "assistant-settings_tool.machine_fallback_minutes_saved", i18n.Args{"value": value})
-	return &ownChange{cardText: func(l i18n.Lang) string {
-		return i18n.T(l, "assistant-settings_tool.change_machine_fallback_minutes", i18n.Args{"before": before, "after": value})
-	}, apply: func(ctx context.Context) (string, error) {
-		if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Fallbacks.SetMachineMinutes(value); return nil }); err != nil {
-			return "", err
-		}
-		s.settingsChanged(ctx)
-		return savedMsg, nil
-	}, reversible: s.settingsReversible(ctx, before, value, func(v Settings) any { return v.Fallbacks.MachineMinutesImage() },
-		func(v *Settings) error { v.Fallbacks.SetMachineMinutes(value); return nil }, savedMsg, nil)}, nil
+	return settings.PrepareMachineFallbackMinutes(ctx, raw, models.ValidMachineMinutes, s.settings(ctx).Fallbacks.MachineMinutes(), s.store() != nil, s.lang(ctx),
+		func(v *Settings, n int) { v.Fallbacks.SetMachineMinutes(n) }, s.updatePreparedSetting, s.settingsChanged,
+		func(sum string, ct func(i18n.Lang) string, apply func(context.Context) (string, error), before, after int, assign func(*Settings) error, savedMsg string) *ownChange {
+			if apply == nil {
+				return &ownChange{summary: sum}
+			}
+			return &ownChange{cardText: ct, apply: apply, reversible: s.settingsReversible(ctx, before, after, func(v Settings) any { return v.Fallbacks.MachineMinutesImage() }, assign, savedMsg, nil)}
+		})
 }

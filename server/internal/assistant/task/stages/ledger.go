@@ -162,7 +162,7 @@ func (b *Book) Follows(id, url string) bool {
 	return taskapp.PRAmong(append([]string{st.PR}, st.PRs...), url) != ""
 }
 
-// Return puts the stages of to-dos back that left the memory with SweepSection.Forget, as publish puts the to-dos
+// Return puts the stages of to-dos back that left the memory with HistoryRetire.Forget, as publish puts the to-dos
 // back. It never waits: false, with nothing changed, while the book is busy or publish declines.
 func (b *Book) Return(stages map[string]TodoStage, publish func() bool) bool {
 	if !b.mu.TryLock() {
@@ -178,17 +178,38 @@ func (b *Book) Return(stages map[string]TodoStage, publish func() bool) bool {
 	return true
 }
 
-// SweepSection is the book's state lock as the to-do history's sweep holds it for one batch, last of its locks.
-type SweepSection struct{ b *Book }
+// HistoryRetire is one sweep batch's stage section. RetireCurrent acquires the state lock non-blockingly; Forget
+// deletes only the bound batch's stages while the section is held, and Unlock releases the lock.
+type HistoryRetire struct {
+	b    *Book
+	ids  []string
+	held bool
+}
 
-// SweepSection returns the section a sweep passes in its lock list.
-func (b *Book) SweepSection() SweepSection { return SweepSection{b} }
+// RetireCurrent tries the state lock for one to-do history sweep batch and binds the batch ids.
+func (b *Book) RetireCurrent(ids []string) (*HistoryRetire, bool) {
+	if !b.mu.TryLock() {
+		return nil, false
+	}
+	return &HistoryRetire{b: b, ids: ids, held: true}, true
+}
 
-// TryLock takes the state lock unless another holds it.
-func (s SweepSection) TryLock() bool { return s.b.mu.TryLock() }
+// Forget drops the bound batch's stages from memory alone, inside the section: their rows stay. It takes no lock.
+func (r *HistoryRetire) Forget() {
+	if r == nil || !r.held {
+		// The sweep window only calls this after RetireCurrent acquired the section.
+		panic("stages.HistoryRetire.Forget called without the sweep lock")
+	}
+	for _, id := range r.ids {
+		delete(r.b.stages, id)
+	}
+}
 
-// Unlock ends the section.
-func (s SweepSection) Unlock() { s.b.mu.Unlock() }
-
-// Forget drops task id's stage from memory alone, inside the section: its row stays.
-func (s SweepSection) Forget(id string) { delete(s.b.stages, id) }
+// Unlock releases the state lock.
+func (r *HistoryRetire) Unlock() {
+	if r == nil || !r.held {
+		return
+	}
+	r.held = false
+	r.b.mu.Unlock()
+}

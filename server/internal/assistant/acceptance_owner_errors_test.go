@@ -95,7 +95,7 @@ func TestOwnerPassRepositoryBackedRound(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.setTaskStage(ctx, todo.ID, "deploy", pr)
-			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 				v.DoneWhen = []string{"The page works", "The regression passes", "The PR is merged", "The result is documented"}
 				return true
 			}); err != nil {
@@ -106,7 +106,7 @@ func TestOwnerPassRepositoryBackedRound(t *testing.T) {
 			for range 2 {
 				reviewTask(t, s, todo.ID, map[string]any{"verdict": "accepted", "user_check": true, "checks": completeReviewChecks(todoNow(s, todo.ID))})
 			}
-			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 				at := time.Now().Add(-time.Hour).UTC()
 				v.Criteria[0].By = "user"
 				v.Criteria[0].At = &at

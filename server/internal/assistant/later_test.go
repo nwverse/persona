@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -19,7 +20,7 @@ import (
 
 // laterTask is a task of conv1 that conv1 supervises, with the agent s1abcdef on box working for it. The service has the
 // default morning briefing (enabled, facts on).
-func laterTask(t *testing.T) (*Service, *fakeHub, Todo) {
+func laterTask(t *testing.T) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := newQuietService(t)
 	ctx := context.Background()
@@ -83,13 +84,13 @@ func TestLaterQuestionIsQueuedAndShownInTheChat(t *testing.T) {
 // The queue is in settings: a hub that starts again has it.
 func TestLaterQueueSurvivesARestart(t *testing.T) {
 	e := newBriefEnv(t)
-	e.s.todos.todos["todo_a"] = &Todo{ID: "todo_a", Title: "迁移数据库", Origin: "conv1"}
+	putTodo(e.s, todobook.Todo{ID: "todo_a", Title: "迁移数据库", Origin: "conv1"})
 	ctx := context.Background()
 	if _, ok, _ := e.s.laterQueue(ctx, "todo_a", "box", "ag1", "要不要先停写？", e.clk.Now()); !ok {
 		t.Fatal("not queued")
 	}
 	again := newBoardEnvOn(t, e.st) // the same database, a new process
-	again.s.todos.todos["todo_a"] = &Todo{ID: "todo_a", Title: "迁移数据库", Origin: "conv1"}
+	putTodo(again.s, todobook.Todo{ID: "todo_a", Title: "迁移数据库", Origin: "conv1"})
 	open := again.s.laterOpen(ctx, again.clk.Now())
 	if len(open) != 1 || open[0].Text != "要不要先停写？" || open[0].SessionID != "ag1" {
 		t.Fatalf("after the restart: %+v", open)
@@ -175,7 +176,7 @@ func TestLaterQueueIsBounded(t *testing.T) {
 // A question older than 7 days is dropped, one a minute younger is kept; the queue is written again without it.
 func TestLaterQuestionsExpireAfterSevenDays(t *testing.T) {
 	e := newBriefEnv(t)
-	e.s.todos.todos["todo_a"] = &Todo{ID: "todo_a", Title: "迁移数据库", Origin: "conv1"}
+	putTodo(e.s, todobook.Todo{ID: "todo_a", Title: "迁移数据库", Origin: "conv1"})
 	ctx := context.Background()
 	now := e.clk.Now()
 	e.s.laterQueue(ctx, "todo_a", "box", "ag1", "旧的问题", now.Add(-laterKeep))
@@ -195,12 +196,12 @@ func TestLaterQuestionsGoWithTheirTodo(t *testing.T) {
 	e := newBriefEnv(t)
 	ctx := context.Background()
 	for _, id := range []string{"todo_open", "todo_closed", "todo_deleted"} {
-		e.s.todos.todos[id] = &Todo{ID: id, Title: id, Origin: "conv1"}
+		putTodo(e.s, todobook.Todo{ID: id, Title: id, Origin: "conv1"})
 		e.s.laterQueue(ctx, id, "box", "ag1", "问题 "+id, e.clk.Now())
 	}
 	done := e.clk.Now()
-	e.s.todos.todos["todo_closed"].DoneAt = &done
-	delete(e.s.todos.todos, "todo_deleted")
+	bookEditRow(e.s, "todo_closed", func(t *todobook.Todo) { t.DoneAt = &done })
+	bookDeleteRow(e.s, "todo_deleted")
 	open := e.s.laterOpen(ctx, e.clk.Now())
 	if len(open) != 1 || open[0].TodoID != "todo_open" {
 		t.Fatalf("queue: %+v", open)
@@ -210,7 +211,7 @@ func TestLaterQuestionsGoWithTheirTodo(t *testing.T) {
 // Marking a question handled takes it out of the queue, and out of the stored one; again, it is not there.
 func TestLaterHandledLeavesTheQueue(t *testing.T) {
 	e := newBriefEnv(t)
-	e.s.todos.todos["todo_a"] = &Todo{ID: "todo_a", Title: "迁移数据库", Origin: "conv1"}
+	putTodo(e.s, todobook.Todo{ID: "todo_a", Title: "迁移数据库", Origin: "conv1"})
 	ctx := context.Background()
 	first, _, _ := e.s.laterQueue(ctx, "todo_a", "box", "ag1", "第一个", e.clk.Now())
 	e.s.laterQueue(ctx, "todo_a", "box", "ag1", "第二个", e.clk.Now().Add(time.Second))
@@ -239,7 +240,7 @@ func TestLaterHandledLeavesTheQueue(t *testing.T) {
 // queue that can't be read (a fresh service on an unreadable store) is an error too.
 func TestLaterHandledStoreFailureIsNotHandled(t *testing.T) {
 	e := newBriefEnv(t)
-	e.s.todos.todos["todo_a"] = &Todo{ID: "todo_a", Title: "迁移数据库", Origin: "conv1"}
+	putTodo(e.s, todobook.Todo{ID: "todo_a", Title: "迁移数据库", Origin: "conv1"})
 	ctx := context.Background()
 	a, _, _ := e.s.laterQueue(ctx, "todo_a", "box", "ag1", "要不要先停写？", e.clk.Now())
 
@@ -293,12 +294,12 @@ func TestLaterHandledIsRefusedForAQuestionThatIsOver(t *testing.T) {
 	e := newBriefEnv(t)
 	ctx := context.Background()
 	now := e.clk.Now()
-	e.s.todos.todos["todo_a"] = &Todo{ID: "todo_a", Title: "迁移数据库", Origin: "conv1"}
-	e.s.todos.todos["todo_b"] = &Todo{ID: "todo_b", Title: "改设置页", Origin: "conv1"}
+	putTodo(e.s, todobook.Todo{ID: "todo_a", Title: "迁移数据库", Origin: "conv1"})
+	putTodo(e.s, todobook.Todo{ID: "todo_b", Title: "改设置页", Origin: "conv1"})
 	old, _, _ := e.s.laterQueue(ctx, "todo_a", "box", "ag1", "旧的问题", now.Add(-laterKeep-time.Minute))
 	ended, _, _ := e.s.laterQueue(ctx, "todo_b", "box", "ag2", "待办结束了的问题", now)
 	done := now
-	e.s.todos.todos["todo_b"].DoneAt = &done
+	bookEditRow(e.s, "todo_b", func(t *todobook.Todo) { t.DoneAt = &done })
 	for _, a := range []laterAsk{old, ended} {
 		if ok, err := e.s.laterHandled(ctx, a.ID, now); ok || err != nil {
 			t.Errorf("%q: %v %v", a.Text, ok, err)

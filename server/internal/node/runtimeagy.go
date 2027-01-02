@@ -9,11 +9,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexrewrite"
-
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexrewrite"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
@@ -209,11 +209,12 @@ func (agyRuntime) localPromptFiles(n *Node, h *runtimeowner.Conn) bool {
 		at := h.Facts()
 		inst := at.Hello().Instance
 		peer := at.PID()
-		cur := n.runtimeHost.builtinAgyInstance()
+		status := n.runtimeHost.companions.AgyStatus()
+		cur := status.Instance()
 		if cur == "" || cur != inst {
 			return false
 		}
-		if spawned := n.runtimeHost.builtinAgyPID(); spawned > 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
+		if spawned := status.PID(); spawned > 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
 			if peer <= 0 || (peer != spawned && !toolgate.StrictDescendant(peer, spawned, parentPID)) {
 				return false
 			}
@@ -235,7 +236,7 @@ func (agyRuntime) startOptions(ctx context.Context, n *Node, h *runtimeowner.Con
 	}
 	sandbox, _ := params["readonly_sandbox"].([]string)
 	account.sandboxed = len(sandbox) > 0
-	if ch, ok := params["channel"].(*agyChannelSpec); ok && ch != nil {
+	if ch, ok := params["channel"].(*panebind.ChannelSpec); ok && ch != nil {
 		account.scope = ch.Scope
 	}
 	return account, nil
@@ -247,7 +248,7 @@ func (agyRuntime) limitTurn(ctx context.Context, n *Node, h *runtimeowner.Conn, 
 		return termflow.ReadonlyStartUnsupported()
 	}
 	ctx = n.withSessionAgySource(ctx, sid)
-	var ch *agyChannelSpec
+	var ch *panebind.ChannelSpec
 	if launcher != "" && (setChannel || enforceRO) {
 		if ch, err = n.agyChannelForRuntime(ctx, h, launcher); err != nil {
 			return err
@@ -312,10 +313,10 @@ func (n *Node) agyUnlistedInfoDeps(h *runtimeowner.Conn) agy.UnlistedInfoDeps {
 		n.sessionScope != nil, h != nil && h.AgyDataDir() != "", listed,
 		n.startWait(), agyPresenceNow, sessionassistant.UUIDPattern.MatchString, runtimeowner.IsAgyDesktopSessionID, agyHasConversation, n.agyDesktopRootFor,
 		func(id, conv string) bool {
-			r := n.starts.get(id)
+			starting := n.sessionLaunch.Starting(id)
 			_, liveAgent := n.agent(id)
-			if n.switching().UnderWay(id) || n.processes.ExternalStartPending(id) || n.startsBegun.within(id, n.startWait()) ||
-				(r != nil && r.ended.IsZero()) || liveAgent ||
+			if n.switching().UnderWay(id) || n.processes.ExternalStartPending(id) || n.sessionLaunch.Recent().Within(id, time.Now(), n.startWait(), 0) ||
+				starting || liveAgent ||
 				(h != nil && n.runtimes != nil && (n.runtimes.MayBeStarting(h, id) || n.runtimes.AgyTurnActive(h, id))) {
 				return true
 			}

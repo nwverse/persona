@@ -1,9 +1,10 @@
 package settings
 
 import (
-	"github.com/nwverse/persona/server/internal/compat"
 	"slices"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/compat"
 )
 
 // DefaultApprovalMirrorTools limits the two new routes to operations that can change something. Read-only runtime tools

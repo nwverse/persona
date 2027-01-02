@@ -30,6 +30,7 @@ import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantConfigUpdate
 import persona.core.contracts.api.AutoSupervisionMode
 import persona.core.contracts.api.OrchestrationPolicy
+import persona.core.contracts.api.PermissionPolicyProjection
 import persona.core.contracts.api.PermissionTier
 import persona.core.contracts.api.StandingMemoryBytes
 import persona.core.designsystem.GroupPosition
@@ -48,10 +49,12 @@ import persona.core.designsystem.JSheet
 import persona.core.designsystem.JSwitch
 import persona.core.designsystem.JTextField
 import persona.core.designsystem.PersonaTheme
+import persona.core.designsystem.PermissionPolicyCopy
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.stableAlpha
 import persona.core.designsystem.icons.PersonaIcons
 import persona.feature.assistant.R
+import persona.core.designsystem.R as DsR
 
 /** An older hub's retired `model_led` reads by its old name (Balanced); a newer hub's tier as it is. */
 @Suppress("DEPRECATION")
@@ -160,25 +163,42 @@ internal class OrchestrationNoticeSeen(context: Context) {
 }
 
 /**
- * Read-only summary card for task orchestration policy on managers that support the unified
- * global `permission_tier` (#41305 / #41534), preserving orthogonal prompt slimming switches
- * while guiding the user to Settings → Permissions for permission-tier edits.
+ * Read-only summary card for task autonomy on managers that support either the canonical 3+1
+ * `permission_policy` (RFC #51621) or the older unified `permission_tier` (#41305 / #41534). The
+ * card never writes the policy: it shows the derived status and jumps to Settings -> Permissions,
+ * while preserving the orthogonal prompt slimming switches.
  */
 @Composable
 internal fun AssistantOrchestrationPolicyManagedCard(
-    unifiedTier: PermissionTier,
+    unifiedTier: PermissionTier? = null,
+    policy: PermissionPolicyProjection? = null,
     autonomous: Boolean,
     enabled: Boolean,
     onOpenPermissions: (() -> Unit)? = null,
     slims: List<Pair<PromptSlimSwitch, Boolean>> = emptyList(),
     onSlim: (PromptSlimSwitch, Boolean) -> Unit = { _, _ -> },
 ) {
+    val value = when {
+        policy != null -> PermissionPolicyCopy.presetTitle(policy.preset)
+        unifiedTier != null -> assistantPermissionTierLabel(unifiedTier)
+        else -> stringResource(DsR.string.designsystem_perm_summary_not_set)
+    }
+    val subtitle = if (policy != null) {
+        val trigger = policy.policy.trigger
+        listOf(
+            stringResource(DsR.string.designsystem_perm_trigger_automation_rules) + ": " + PermissionPolicyCopy.automationTierTitle(trigger.automationTier),
+            stringResource(DsR.string.designsystem_perm_trigger_external_input) + ": " + PermissionPolicyCopy.externalTierTitle(trigger.externalTier),
+            stringResource(DsR.string.designsystem_perm_automation_managed),
+        ).joinToString("\n")
+    } else {
+        stringResource(R.string.assistant_settings_permission_unified_managed_hint)
+    }
     JCard(Modifier.testTag("assistant-orchestration-policy-managed")) {
         JRow(
             title = stringResource(R.string.assistant_settings_orchestration_policy),
-            value = assistantPermissionTierLabel(unifiedTier),
-            subtitle = stringResource(R.string.assistant_settings_permission_unified_managed_hint),
-            subtitleLines = 3,
+            value = value,
+            subtitle = subtitle,
+            subtitleLines = Int.MAX_VALUE,
             titleLines = 2,
             chevron = onOpenPermissions != null,
             onClick = onOpenPermissions,

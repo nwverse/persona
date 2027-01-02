@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -220,7 +222,7 @@ func TestColdCompactionFailureDropsStartOfRefusedOnlyConversation(t *testing.T) 
 		}
 	}
 	cliWait(t, "the failed process to be forgotten", func() bool { return f.proc(id) == nil })
-	if f.n.startsBegun.within(id, f.n.startWait()) {
+	if f.n.sessionLaunch.Recent().Within(id, time.Now(), f.n.startWait(), 0) {
 		t.Error("the failed compaction left a startsBegun note")
 	}
 	res, err := f.n.handle(context.Background(), "session.items", json.RawMessage(`{"session_id":"`+id+`","turns":2}`))
@@ -282,7 +284,7 @@ func TestExternalCancelCompletedStartupDoesNotOwnProcessLifetime(t *testing.T) {
 	defer finish()
 	// The shared startup lifecycle (kill until detached) is what the hosted
 	// external path uses too; drive it with a real short-lived command here instead of the removed direct wrapper.
-	startup := nodeassistant.ExternalStartupOf(ctx)
+	startup := startflow.ExternalStartupOf(ctx)
 	cmd := exec.Command("/bin/sh", "-c", "/bin/sleep 0.1")
 	kill := func() { _ = osproc.StopGroup(cmd.Process.Pid, true) }
 	if err := cmd.Start(); err != nil {
@@ -377,7 +379,7 @@ func TestExternalCancelAsTheAdapterStartsFreesItsSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hosting, err := f.n.hostExternal(ctx, runner, id, launcher)
+	hosting, err := startflow.HostExternal(ctx, f.n.external, runner, id, launcher)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,7 +389,7 @@ func TestExternalCancelAsTheAdapterStartsFreesItsSlot(t *testing.T) {
 		cliWait(t, "the adapter's first line", func() bool { return f.file("printed") != "" })
 		f.n.processes.CancelExternalStarts(id)
 	}}
-	p, err := f.n.startPrepared(ctx, id, f.dir, launcher, nodeassistant.NewLaunch(agentexec.ProcessStart{Agent: "claude", Cmd: cmd}, execution.Execution, nil, runner, effects))
+	p, err := f.n.seat().StartPrepared(ctx, id, f.dir, launcher, false, nodeassistant.NewLaunch(agentexec.ProcessStart{Agent: "claude", Cmd: cmd}, execution.Execution, nil, runner, effects))
 	if err == nil || p == nil {
 		t.Fatalf("a start cancelled once its program ran: process %v, %v", p, err)
 	}

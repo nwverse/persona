@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/db"
@@ -180,12 +181,11 @@ func TestKBOwnerAliasesFromTheSettings(t *testing.T) {
 func TestKBProjectBusyFollowsOpenTodos(t *testing.T) {
 	s := withKnowledge(&Service{})
 	done := time.Now()
-	s.todos.loaded = true
-	s.todos.todos = map[string]*Todo{
+	seedTodoMap(s, map[string]*todobook.Todo{
 		"t1": {ID: "t1", Project: "open-work"},
 		"t2": {ID: "t2", Project: "finished-work", DoneAt: &done},
 		"t3": {ID: "t3"},
-	}
+	})
 	busy := s.knowledge.ProjectBusy(context.Background(), nil)
 	if !busy("open-work") || busy("finished-work") || busy("other") || busy("") {
 		t.Fatalf("busy: open-work %v, finished-work %v, other %v", busy("open-work"), busy("finished-work"), busy("other"))

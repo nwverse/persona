@@ -107,7 +107,7 @@ var readTools = []tool{
 	{Name: "enkeep_rule_list", Description: "List managed rulebooks configured on the hub, or list active/archived/review-due " +
 		"rules and budget status for one rulebook directly from the hub assistant_entries ledger. Read-only.",
 		InputSchema: ruleListSchema()},
-	{Name: "enkeep_correction_list", Description: "List unresolved or decided user corrections with direct quotes, age, destination and operation ids; pending items include an advisory destination suggestion when available and a reason when it is unavailable. Also query ordinary ledger rules by id for their current text, status, confirmer, revision and user-edit state. Read-only.",
+	{Name: "enkeep_correction_list", Description: "List unresolved or decided user corrections with direct quotes, age, destination and operation ids; pending items include an advisory destination suggestion when available and a reason when it is unavailable, plus a separate proposed_rules group of safety-passing proposed rules with at least three verified owner days. Also query ordinary ledger rules by id for their current text, status, confirmer, revision and user-edit state. Read-only.",
 		InputSchema: correctionListSchema()},
 	{Name: "enkeep_rulebook_render", Description: "Deterministically group, sort, and render a managed rulebook's active " +
 		"rules (and optional archived history) into Markdown along with exact line/byte budget counts and SHA-256 digest. Read-only.",

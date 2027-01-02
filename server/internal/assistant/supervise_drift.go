@@ -434,7 +434,7 @@ func (b *driftDigestBudget) consumeCheck() {
 	b.mu.Unlock()
 }
 
-func todoReopenedAt(t Todo) time.Time {
+func todoReopenedAt(t todobook.Todo) time.Time {
 	if t.ReopenedAt == nil {
 		return time.Time{}
 	}
@@ -513,7 +513,7 @@ func (s *Service) driftRecipientPolicyBlocked(ctx context.Context, to string) bo
 //  2. recipient to, t.Origin, Supervisor, g.Session, e.AgentID (live sessions + noted spaces, fail-closed);
 //  3. every worker in t.Agents (identity.SpaceAt(a.Cwd) + live session + noted space);
 //  4. when payloadText is non-empty, s.exitPolicy on the serialized payload before calling the model.
-func (s *Service) driftCheckPolicyBlocked(ctx context.Context, to string, t Todo, e prompts.SuperviseEntry, g supervisequeue.Signal, payloadText string) bool {
+func (s *Service) driftCheckPolicyBlocked(ctx context.Context, to string, t todobook.Todo, e prompts.SuperviseEntry, g supervisequeue.Signal, payloadText string) bool {
 	if s.todoPolicyBlocked(ctx, "", t) || driftTrackPolicyBlocked(s.todoPolicy(ctx, t)) {
 		return true
 	}
@@ -604,7 +604,7 @@ func (s *Service) driftCheckPolicyBlocked(ctx context.Context, to string, t Todo
 
 // driftCheckStillValid reports whether a persisted DriftCheck advisory on a queued signal
 // remains valid for the task's current policy, round, reopen generation, state, and privacy boundary.
-func (s *Service) driftCheckStillValid(ctx context.Context, to string, t Todo, e prompts.SuperviseEntry, g supervisequeue.Signal) bool {
+func (s *Service) driftCheckStillValid(ctx context.Context, to string, t todobook.Todo, e prompts.SuperviseEntry, g supervisequeue.Signal) bool {
 	if g.DriftCheck == "" || !s.autonomousOrchestration(ctx) {
 		return false
 	}
@@ -642,7 +642,7 @@ func driftCheckStateEligible(state string) bool {
 	}
 }
 
-func driftActiveDuration(t Todo, now time.Time) time.Duration {
+func driftActiveDuration(t todobook.Todo, now time.Time) time.Duration {
 	if t.Supervision == nil {
 		return 0
 	}
@@ -660,7 +660,7 @@ func driftActiveDuration(t Todo, now time.Time) time.Duration {
 	return d
 }
 
-func countCurrentStretchReviews(t Todo) int {
+func countCurrentStretchReviews(t todobook.Todo) int {
 	v := t.Supervision
 	if v == nil || len(v.Reviews) == 0 {
 		return 0
@@ -682,7 +682,7 @@ func countCurrentStretchReviews(t Todo) int {
 	return count
 }
 
-func isNonCodeOrNoDiffPhase(t Todo, brief *briefs.TaskBrief) bool {
+func isNonCodeOrNoDiffPhase(t todobook.Todo, brief *briefs.TaskBrief) bool {
 	state, errText := "", ""
 	if v := t.Supervision; v != nil && v.AutoReview != nil {
 		state, errText = v.AutoReview.State, v.AutoReview.Error
@@ -694,7 +694,7 @@ func isNonCodeOrNoDiffPhase(t Todo, brief *briefs.TaskBrief) bool {
 	return codereview.NonCodeOrNoDiffPhase(t.StageKind, workMode, t.PRURL, len(t.PRs) > 0, state, errText)
 }
 
-func driftExpectMinutes(v *Supervision, brief *briefs.TaskBrief) int {
+func driftExpectMinutes(v *todobook.Supervision, brief *briefs.TaskBrief) int {
 	briefExpect := 0
 	if brief != nil {
 		briefExpect = brief.ExpectNow
@@ -705,7 +705,7 @@ func driftExpectMinutes(v *Supervision, brief *briefs.TaskBrief) int {
 	return cmp.Or(briefExpect, v.ExpectMinutes)
 }
 
-func hasFreshCleanAutoReview(v *Supervision) bool {
+func hasFreshCleanAutoReview(v *todobook.Supervision) bool {
 	if v == nil || v.AutoReview == nil {
 		return false
 	}
@@ -714,7 +714,7 @@ func hasFreshCleanAutoReview(v *Supervision) bool {
 
 // shouldTriggerDriftCheck applies objective thresholds to decide whether task t warrants
 // a read-only stage drift audit during supervision.
-func shouldTriggerDriftCheck(t Todo, brief *briefs.TaskBrief, g supervisequeue.Signal, now time.Time) (bool, string) {
+func shouldTriggerDriftCheck(t todobook.Todo, brief *briefs.TaskBrief, g supervisequeue.Signal, now time.Time) (bool, string) {
 	v := t.Supervision
 	if v == nil || t.DoneAt != nil || t.Cancelled() {
 		return false, ""
@@ -779,12 +779,12 @@ func shouldTriggerDriftCheck(t Todo, brief *briefs.TaskBrief, g supervisequeue.S
 	return false, ""
 }
 
-func driftRecentReviews(t Todo) []driftCheckReviewNote {
+func driftRecentReviews(t todobook.Todo) []driftCheckReviewNote {
 	v := t.Supervision
 	if v == nil || len(v.Reviews) == 0 {
 		return nil
 	}
-	var stretch []TaskReview
+	var stretch []todobook.TaskReview
 	for i := len(v.Reviews) - 1; i >= 0; i-- {
 		r := v.Reviews[i]
 		if t.ReopenedAt != nil && r.At.Before(*t.ReopenedAt) {
@@ -815,7 +815,7 @@ func driftRecentReviews(t Todo) []driftCheckReviewNote {
 	return out
 }
 
-func driftProgressSummary(v *Supervision) string {
+func driftProgressSummary(v *todobook.Supervision) string {
 	if v == nil {
 		return ""
 	}
@@ -868,7 +868,7 @@ func driftCloseoutGap(c *prompts.SuperviseCloseout) string {
 	return outboundtext.SingleLine(strings.Join(parts, "; "), driftCheckCloseoutMaxRunes)
 }
 
-func buildDriftCheckInput(t Todo, brief *briefs.TaskBrief, e prompts.SuperviseEntry, g supervisequeue.Signal, trigger string, now time.Time) driftCheckInput {
+func buildDriftCheckInput(t todobook.Todo, brief *briefs.TaskBrief, e prompts.SuperviseEntry, g supervisequeue.Signal, trigger string, now time.Time) driftCheckInput {
 	v := t.Supervision
 	in := driftCheckInput{
 		Trigger:       trigger,
@@ -914,7 +914,7 @@ func buildDriftCheckInput(t Todo, brief *briefs.TaskBrief, e prompts.SuperviseEn
 // driftProgressFingerprint hashes the task's observable supervision and progress state
 // (excluding wall-clock elapsed minutes/timestamps) so unchanged states do not trigger
 // redundant drift audits across sweeps or after cooldowns expire.
-func driftProgressFingerprint(t Todo, e prompts.SuperviseEntry, g supervisequeue.Signal) string {
+func driftProgressFingerprint(t todobook.Todo, e prompts.SuperviseEntry, g supervisequeue.Signal) string {
 	v := t.Supervision
 	var latestReview string
 	if v != nil && len(v.Reviews) > 0 {
@@ -998,7 +998,7 @@ func (s *Service) evaluateTaskDriftCheck(ctx context.Context, budget *driftDiges
 	if !s.autonomousOrchestration(ctx) || strings.TrimSpace(g.Todo) == "" {
 		return "", 0, time.Time{}, false
 	}
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	if !ok || t.Supervision == nil || t.DoneAt != nil || t.Cancelled() {
 		return "", 0, time.Time{}, false
 	}
@@ -1073,7 +1073,7 @@ func (s *Service) evaluateTaskDriftCheck(ctx context.Context, budget *driftDiges
 		return "", 0, time.Time{}, true
 	}
 	// Re-verify live task state, round/reopen generation, policy, and privacy after the async API call.
-	cur, exists := s.todoNow(t.ID)
+	cur, exists := s.book().Now(t.ID)
 	if !exists || cur.DoneAt != nil || cur.Cancelled() || cur.Supervision == nil ||
 		cur.Supervision.Round != startRound || !todoReopenedAt(cur).Equal(startReopened) ||
 		!driftCheckStateEligible(cur.Supervision.State) || !driftCheckStateEligible(cur.Supervision.StateOf(cur)) ||

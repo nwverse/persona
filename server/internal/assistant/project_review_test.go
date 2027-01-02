@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
@@ -94,7 +95,7 @@ func TestProjectReviewManagerRestart(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("new dispatch did not survive restart: %v %v", ok, err)
 	}
-	todo.Supervision = &Supervision{ExpectMinutes: 1}
+	todo.Supervision = &todobook.Supervision{ExpectMinutes: 1}
 	agents := []proto.Session{a}
 	signals := watchSignals(todo, agents, a.UpdatedAt.Add(24*time.Hour))
 	if len(signals) != 1 || signals[0].Kind != supervisequeue.SigStalled {
@@ -183,13 +184,13 @@ func TestProjectReviewManagerRestart(t *testing.T) {
 	if _, ok, err := store.NextProjectReview(ctx, string(target)); err != nil || ok {
 		t.Fatalf("late delivery after replay: %v %v", ok, err)
 	}
-	if tsk, ok := s.todoNow(todo.ID); !ok || tsk.DoneAt != nil {
+	if tsk, ok := s.book().Now(todo.ID); !ok || tsk.DoneAt != nil {
 		t.Fatalf("delivery changed acceptance: %+v", tsk)
 	}
 	t.Log("capture subprocess exited; dynamic task state restored; four receipts matched across pages after service restart and a newer turn; transport success alone held the queue")
 }
 
-func reviewNewTask(t *testing.T, s *Service, project, id string, agent SessionRef) Todo {
+func reviewNewTask(t *testing.T, s *Service, project, id string, agent SessionRef) todobook.Todo {
 	t.Helper()
 	ctx := context.Background()
 	task, err := s.createTaskTodoAs(ctx, id, id, "", "main", "plan-test", project, "", "", "")
@@ -199,7 +200,7 @@ func reviewNewTask(t *testing.T, s *Service, project, id string, agent SessionRe
 	if err := s.linkTodoAgent(ctx, task.ID, agent.MachineID, agent.SessionID, "", "", "codex"); err != nil {
 		t.Fatal(err)
 	}
-	task, _ = s.todoNow(task.ID)
+	task, _ = s.book().Now(task.ID)
 	return task
 }
 
@@ -264,7 +265,7 @@ func TestProjectReviewDynamicScope(t *testing.T) {
 	if err := s.linkTodoAgent(ctx, alpha.ID, replacement.MachineID, replacement.SessionID, "", "", "codex"); err != nil {
 		t.Fatal(err)
 	}
-	alpha, _ = s.todoNow(alpha.ID)
+	alpha, _ = s.book().Now(alpha.ID)
 	s.projectReviewTurn(ctx, alpha, row, turns.TurnClose{Key: "released-agent", At: reviewTestTime}, turns.Done)
 	row.SessionID = replacement.SessionID
 	s.projectReviewTurn(ctx, alpha, row, turns.TurnClose{Key: "replacement-done", At: reviewTestTime}, turns.Done)
@@ -376,7 +377,7 @@ func TestProjectReviewOwnerInputAssignmentEpoch(t *testing.T) {
 	if _, err := s.editTodo(ctx, alpha.ID, db.TodoEdit{Notes: &notes}); err != nil {
 		t.Fatal(err)
 	}
-	if updated, _ := s.todoNow(alpha.ID); !linked.Before(updated.UpdatedAt) {
+	if updated, _ := s.book().Now(alpha.ID); !linked.Before(updated.UpdatedAt) {
 		t.Fatalf("fixture: the edit did not move UpdatedAt past the link: %v %v", linked, updated.UpdatedAt)
 	}
 	cases := []struct {
@@ -499,7 +500,7 @@ func TestProjectReviewNodeTimesBeforeTheLink(t *testing.T) {
 	if err := s.releaseStoppedAgents(ctx, alpha.ID, alpha.Agents); err != nil {
 		t.Fatal(err)
 	}
-	alpha, _ = s.todoNow(alpha.ID)
+	alpha, _ = s.book().Now(alpha.ID)
 	s.projectReviewTurn(ctx, alpha, row, turns.TurnClose{Key: "after-release", At: reviewTestTime}, turns.Done)
 	if next, ok, err := store.NextProjectReview(ctx, string(target)); err != nil || ok {
 		t.Fatalf("a released agent's turn was queued: %s %v %v", next.Event, ok, err)

@@ -59,7 +59,7 @@ func (h taskWorkspaceHost) RunSessions(ctx context.Context, machine string, want
 }
 
 // decisionStoryNoticeFor projects a's just-prepared round as the owner's list does (projectTodoAsk), so the card's story and the Web's keep one revision before and after the round's claim is saved.
-func (s *Service) decisionStoryNoticeFor(ctx context.Context, t Todo, a *acceptance.Ask) *workspace.StoryNotice {
+func (s *Service) decisionStoryNoticeFor(ctx context.Context, t todobook.Todo, a *acceptance.Ask) *workspace.StoryNotice {
 	round := awaitingAccept{todo: t.ID, title: t.Title, machine: a.MachineID, session: a.SessionID,
 		since: a.AskedAt, ask: *a, delivery: currentDelivery(t)}
 	if r := triageLatestReview(t.Supervision); t.Supervision.StateOf(t) == todobook.ReviewUserCheck && r != nil && r.Verdict == todobook.ReviewAccepted {
@@ -70,7 +70,7 @@ func (s *Service) decisionStoryNoticeFor(ctx context.Context, t Todo, a *accepta
 }
 
 // prepareAskCard persists the current story before the privacy gate can permit any visual read or upload.
-func (s *Service) prepareAskCard(ctx context.Context, t Todo, a *acceptance.Ask) (bool, error) {
+func (s *Service) prepareAskCard(ctx context.Context, t todobook.Todo, a *acceptance.Ask) (bool, error) {
 	s.prepareDecisionTodoImages(t, a)
 	if a.IsDecision() {
 		a.Story = s.decisionStoryNoticeFor(ctx, t, a)
@@ -84,14 +84,14 @@ func (s *Service) prepareAskCard(ctx context.Context, t Todo, a *acceptance.Ask)
 // withReviewsNow is t with its reviews as they stand. Who raises a decision read t before the review that raised it, and
 // by an old park still on top there the new question would be stale (acceptance.Ask.Stale). The reviews alone: a question of a
 // to-do closed or reopened meanwhile is kept, and over for whoever reads it (its Ended and Stale).
-func (s *Service) withReviewsNow(t Todo) Todo {
-	if cur, ok := s.todoNow(t.ID); ok {
+func (s *Service) withReviewsNow(t todobook.Todo) todobook.Todo {
+	if cur, ok := s.book().Now(t.ID); ok {
 		t.Supervision = cur.Supervision
 	}
 	return t
 }
 
-type mergeTrainTodo struct{ t Todo }
+type mergeTrainTodo struct{ t todobook.Todo }
 
 func (m mergeTrainTodo) ID() string { return m.t.ID }
 
@@ -99,7 +99,7 @@ func (m mergeTrainTodo) Entries(excluded map[string]bool) []mergetrain.Entry {
 	return mergeTrainTaskEntries(m.t, excluded)
 }
 func (h taskWorkspaceHost) MergeTrainTasks() []workspace.MergeTrainTask {
-	rows := h.s.todos.mergeTrainRows()
+	rows := h.s.book().MergeTrainRows()
 	todos := make([]workspace.MergeTrainTask, 0, len(rows))
 	for _, row := range rows {
 		todos = append(todos, mergeTrainTodo{t: row})
@@ -107,11 +107,6 @@ func (h taskWorkspaceHost) MergeTrainTasks() []workspace.MergeTrainTask {
 	return todos
 }
 
-func (b *todoBook) mergeTrainRows() []Todo {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.MergeTrainRows(b.todos)
-}
 func (h taskWorkspaceHost) PRExclusions(ctx context.Context, ids []string) (map[string]map[string]bool, error) {
 	s := h.s
 	out := make(map[string]map[string]bool)
@@ -140,7 +135,7 @@ func (h taskWorkspaceHost) PRExclusions(ctx context.Context, ids []string) (map[
 	return out, nil
 }
 
-func mergeTrainTaskEntries(todo Todo, excluded map[string]bool) []mergetrain.Entry {
+func mergeTrainTaskEntries(todo todobook.Todo, excluded map[string]bool) []mergetrain.Entry {
 	var entries []mergetrain.Entry
 	add := func(status stages.TodoPRStatus) {
 		if status.State != "open" || excluded[taskapp.NormalizePRURL(status.URL)] {
@@ -172,7 +167,7 @@ func mergeTrainTaskEntries(todo Todo, excluded map[string]bool) []mergetrain.Ent
 }
 
 type journeyTodo struct {
-	t             Todo
+	t             todobook.Todo
 	categoryKnown bool
 }
 
@@ -181,23 +176,27 @@ func (j journeyTodo) Title() string { return j.t.Title }
 func (j journeyTodo) DTO() any {
 	j.t.Stage = j.t.DisplayStage(currentDelivery(j.t))
 	return struct {
-		Todo
+		todobook.Todo
 		CategoryKnown bool `json:"category_known"`
 	}{j.t, j.categoryKnown}
 }
 
 // todoJourneyInput builds a journey snapshot, with lifecycle and graph when lifecycleAndGraph and visible neighbors when extension.
-func (s *Service) todoJourneyInput(ctx context.Context, todo Todo, lifecycleAndGraph, extension bool) (journey.Input, error) {
+func (s *Service) todoJourneyInput(ctx context.Context, todo todobook.Todo, lifecycleAndGraph, extension bool) (journey.Input, error) {
 	todo.Agents = s.taskRunLinks(ctx, todo.Agents)
 	return taskWorkspaceOf(s).JourneyInput(ctx, journeyTodo{t: todo}, lifecycleAndGraph, extension)
 }
 func (h taskWorkspaceHost) TaskNow(ctx context.Context, id string, full bool) (workspace.TraceTask, bool, error) {
 	if !full {
-		todo, ok := h.s.todoNow(id)
-		todo.Agents = h.s.taskRunLinks(ctx, todo.Agents)
+		todo, ok := h.s.book().Now(id)
 		return journeyTodo{t: todo}, ok, nil
 	}
-	todo, ok, err := h.s.todo(ctx, id)
+	todo, ok, err := func() (todobook.Todo, bool, error) {
+		if err := h.s.ensureTodosLoaded(ctx); err != nil {
+			return todobook.Todo{}, false, err
+		}
+		return h.s.book().Detail(ctx, id)
+	}()
 	if !ok || err != nil {
 		return nil, ok, err
 	}
@@ -226,11 +225,11 @@ func (h taskWorkspaceHost) QueueOf(ctx context.Context, id string) []journey.Que
 }
 
 // todoOf reads a host-provided journeyTodo directly, else the current book copy.
-func (h taskWorkspaceHost) todoOf(task workspace.TraceTask) (Todo, bool) {
+func (h taskWorkspaceHost) todoOf(task workspace.TraceTask) (todobook.Todo, bool) {
 	if j, ok := task.(journeyTodo); ok {
 		return j.t, true
 	}
-	return h.s.todoNow(task.ID())
+	return h.s.book().Now(task.ID())
 }
 
 // AskWaiting preserves the next-action wait and returns full answerable details only when asked, plus whether the waiting ask is a cannot conclusion; known covers both ask stores.
@@ -270,12 +269,6 @@ func (h taskWorkspaceHost) Neighbors(task workspace.TraceTask) []workspace.Trace
 	return out
 }
 
-func (h taskWorkspaceHost) todoJourneyNeighbors(todo Todo) []Todo {
-	return h.s.todos.journeyNeighbors(todo)
-}
-
-func (b *todoBook) journeyNeighbors(todo Todo) []Todo {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.JourneyNeighbors(b.todos, todo)
+func (h taskWorkspaceHost) todoJourneyNeighbors(todo todobook.Todo) []todobook.Todo {
+	return h.s.book().JourneyNeighbors(todo)
 }

@@ -15,11 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// mainHost is the fake Host whose main conversation is main-1.
-type mainHost struct{ fakeHost }
-
-func (mainHost) MainConversation(context.Context) string { return "main-1" }
-
 func mainSectionRule(book, id string, priority int, text string) proto.AssistantEntry {
 	return proto.AssistantEntry{ID: proto.AssistantEntryID(id), Type: "rule", Text: text, Status: "active",
 		Rule: &proto.AssistantEntryRule{Rulebook: book, Key: id, Priority: priority}}
@@ -33,7 +28,8 @@ func mainSection(t *testing.T, session string, owner bool, books []assistantwire
 	base.SetHello(assistantwire.Hello{Locale: "en"})
 	base.SetStore(leaderStore{MemStore: &platformtest.MemStore{}, kept: got, rules: rules, fail: fail})
 	dedup := memrecall.NewTurnDedup()
-	text := New(mainHost{fakeHost{FakeBase: base, installed: true, rulebooks: books}}).MainSection(t.Context(), "own-box", session, dedup,
+	h := fakeHost{FakeBase: base, installed: true, rulebooks: books, main: "main-1"}
+	text := New(h, withTestInstalled(func() bool { return h.installed })).MainSection(t.Context(), "own-box", session, dedup,
 		func(context.Context, string, string) bool { return owner }, strings.ToLower)
 	got.logged = base.Logs()
 	return text, dedup, got
@@ -130,7 +126,8 @@ func TestApprovedGlobalRulesExcludePersonalAndScopedEntries(t *testing.T) {
 	rules := map[string][]proto.AssistantEntry{"general": {rule}}
 	base.SetStore(leaderStore{MemStore: &platformtest.MemStore{}, kept: &leaderKept{}, rules: rules})
 	book := assistantwire.RulebookConfig{Slug: "general", Title: "General", Audience: assistantwire.RulebookAudience{Roles: []string{"main"}, InjectSnapshot: true}}
-	c := New(mainHost{fakeHost{FakeBase: base, installed: true, rulebooks: []assistantwire.RulebookConfig{book}}})
+	h := fakeHost{FakeBase: base, installed: true, rulebooks: []assistantwire.RulebookConfig{book}, main: "main-1"}
+	c := New(h, withTestInstalled(func() bool { return h.installed }))
 	owner := func(context.Context, string, string) bool { return true }
 	if !c.ApprovedGlobalRule(t.Context(), rule.Text) || c.ApprovedGlobalRule(t.Context(), rule.Text+" extra") || c.MainWorkingText(t.Context(), "own-box", "main-1", owner) != rule.Text || c.MainWorkingText(t.Context(), "own-box", "side", owner) != "" {
 		t.Fatal("approved scope or text mismatch")

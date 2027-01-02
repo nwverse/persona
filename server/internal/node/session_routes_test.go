@@ -208,7 +208,7 @@ func TestSessionRoutesMultipleRuntimesSameSession(t *testing.T) {
 		{"session_id": "pi-shared", "agent": "pi", "title": "Shared", "cwd": "/w/app", "status": "offline", "updated_at": tB},
 	}})
 	waitFor(t, "both runtimes registered", func() bool {
-		peers := n.runtimes.Peers()
+		peers := n.runtimes.Candidates()
 		listedCount := 0
 		for _, p := range peers {
 			if len(p.Conn().Rows()) > 0 {

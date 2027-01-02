@@ -430,7 +430,7 @@ func (s *Service) placementVerdictRoutes() {
 			}
 			hidden := s.todosHidden(r.Context(), ids, nil)
 			for _, id := range ids {
-				_, exists := s.todoNow(id)
+				_, exists := s.book().Now(id)
 				visible[id] = exists && !hidden[id]
 			}
 		}

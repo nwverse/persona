@@ -718,7 +718,7 @@ func TestServiceTurnRetryBackoffAndExhaustion(t *testing.T) {
 
 		waitUntil(t, 5*time.Second, "exhausted item settles to HandlingFailed", func() bool {
 			it := readStoredInboxItem(t, st, itemID)
-			return it.Handling != nil && it.Handling.State == assistant.HandlingFailed
+			return it.Handling != nil && it.Handling.State == record.HandlingFailed
 		})
 
 		// Trigger another pass to confirm zero infinite loop.
@@ -737,7 +737,7 @@ func TestServiceTurnRetryBackoffAndExhaustion(t *testing.T) {
 		}
 		it := readStoredInboxItem(t, st, itemID)
 		wantErr := i18n.T(i18n.En, "assistant-inbox_agent.turn_interrupted")
-		if it.Handling == nil || it.Handling.State != assistant.HandlingFailed || it.Handling.Error != wantErr {
+		if it.Handling == nil || it.Handling.State != record.HandlingFailed || it.Handling.Error != wantErr {
 			t.Fatalf("expected turn_interrupted (%q), got handling=%+v", wantErr, it.Handling)
 		}
 		if it.Agent == nil || it.Agent.State != assistant.AgentFailed || it.Agent.Error != wantErr || it.Agent.TurnRetries != 0 {
@@ -847,7 +847,7 @@ func TestServiceNonRetryableTurnErrorFailsImmediatelyWithoutNoDraft(t *testing.T
 
 			waitUntil(t, 5*time.Second, "non-retryable turn error settles immediately", func() bool {
 				it := readStoredInboxItem(t, st, itemID)
-				return it.Handling != nil && it.Handling.State == assistant.HandlingFailed
+				return it.Handling != nil && it.Handling.State == record.HandlingFailed
 			})
 
 			hub.mu.Lock()
@@ -1035,7 +1035,7 @@ func TestServiceTurnRetriesResetsRollbackAndGenuineNoDraft(t *testing.T) {
 			"updated_at": now.Add(-5 * time.Minute),
 			"handling": map[string]any{
 				"owner":      record.HandlingOwner,
-				"state":      assistant.HandlingFailed,
+				"state":      record.HandlingFailed,
 				"machine_id": "server",
 				"session_id": sid,
 				"error":      i18n.T(i18n.En, "assistant-inbox_agent.turn_interrupted"),
@@ -1103,7 +1103,7 @@ func TestServiceTurnRetriesResetsRollbackAndGenuineNoDraft(t *testing.T) {
 			"updated_at": now.Add(-10 * time.Second),
 			"handling": map[string]any{
 				"owner":      record.HandlingOwner,
-				"state":      assistant.HandlingFailed,
+				"state":      record.HandlingFailed,
 				"machine_id": "server",
 				"session_id": sid,
 				"error":      i18n.T(i18n.En, "assistant-inbox_agent.turn_interrupted"),
@@ -1382,7 +1382,7 @@ func TestServiceTurnRetriesResetsRollbackAndGenuineNoDraft(t *testing.T) {
 
 		waitUntil(t, 5*time.Second, "genuine silent idle fails with no_draft", func() bool {
 			it := readStoredInboxItem(t, st, itemID)
-			return it.Handling != nil && it.Handling.State == assistant.HandlingFailed
+			return it.Handling != nil && it.Handling.State == record.HandlingFailed
 		})
 
 		hub.mu.Lock()
@@ -1445,11 +1445,11 @@ func TestServiceFreshRoundsResetTurnRetriesAndClearStaleContinue(t *testing.T) {
 				"since":      now.Add(-2 * time.Minute),
 			},
 			"chain": []map[string]any{{
-				"kind": assistant.ChainAgent,
+				"kind": record.ChainAgent,
 				"at":   now.Add(-2 * time.Minute),
 				"text": "Started Agent",
 				"link": map[string]any{
-					"type":       assistant.LinkSession,
+					"type":       record.LinkSession,
 					"machine_id": "server",
 					"session_id": childSID,
 				},
@@ -1909,7 +1909,7 @@ func TestServiceTurnRetryDeliveryWakeFiresPromptlyAndStopsOnDisable(t *testing.T
 
 		waitUntil(t, 3*time.Second, "disabling twin releases backed-off item and stops deliveryWake", func() bool {
 			it := readStoredInboxItem(t, st, itemID)
-			return it.Handling != nil && it.Handling.State == assistant.HandlingFailed &&
+			return it.Handling != nil && it.Handling.State == record.HandlingFailed &&
 				it.Agent != nil && it.Agent.TurnRetries == 0 && len(it.Agent.Pending) == 0
 		})
 		hub.mu.Lock()

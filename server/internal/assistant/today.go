@@ -81,15 +81,15 @@ func (h todayHost) TodayLocal(ctx context.Context, conversation string, now time
 		})
 	}
 	if s.ensureTodosLoaded(ctx) == nil {
-		mine := s.todosWhere(ctx, conversation, func(t *Todo) bool { return t.Origin == conversation && t.DoneAt == nil })
-		slices.SortFunc(mine, func(a, b Todo) int { return a.CreatedAt.Compare(b.CreatedAt) })
+		mine := s.book().ConversationOpen(ctx, conversation)
+		slices.SortFunc(mine, func(a, b todobook.Todo) int { return a.CreatedAt.Compare(b.CreatedAt) })
 		lists := machineSessions{}
 		for _, t := range mine {
 			if t.Supervision.StateOf(t) == todobook.ReviewPending {
 				body.PendingReview = append(body.PendingReview, assistantwire.TodayTask{ID: wireids.TodoID(t.ID), Title: t.Title, At: taskapp.ReviewSince(t.Supervision.PendingSince, t.Supervision.UpdatedAt).In(now.Location())})
 				continue
 			}
-			switch agents := s.taskAgentsIn(ctx, t, lists); taskState(t, agents) {
+			switch agents := s.taskAgentsIn(ctx, t, lists); t.TaskState(agents) {
 			case "needs_you", "interrupted":
 				body.Waiting = append(body.Waiting, assistantwire.TodayTask{ID: wireids.TodoID(t.ID), Title: t.Title, At: taskapp.WaitingSince(agents, now).In(now.Location())})
 			case "working", "waiting": // waiting on its background work or a wake-up is still under way (#3274)
@@ -109,9 +109,9 @@ func (h todayHost) TodayDue(ctx context.Context, conversation string, now time.T
 		return nil, err
 	}
 	date := now.Format(todobook.DayLayout)
-	rows, err := s.todos.read(records.ForLiveWork(ctx), nil, func(t *Todo) bool {
+	rows, err := s.book().ReadSelected(records.ForLiveWork(ctx), nil, func(t todobook.Todo) bool {
 		if t.DoneAt != nil || t.Origin != "" || t.DueDate == "" && t.DueAt == nil || isAskTodo(t.ID) || t.IsConcern() ||
-			t.ConversationID != "" && t.ConversationID != conversation || workspaceHasTaskWork(*t, false) {
+			t.ConversationID != "" && t.ConversationID != conversation || workspaceHasTaskWork(t, false) {
 			return false
 		}
 		return t.DueDate == date || t.DueAt != nil && t.DueAt.In(now.Location()).Format(todobook.DayLayout) == date
@@ -134,7 +134,11 @@ func (h todayHost) TodayDue(ctx context.Context, conversation string, now time.T
 // how many there were in all.
 func (s *Service) todayFailures(ctx context.Context, conversation string, since time.Time, loc *time.Location) ([]assistantwire.TodayFailed, int) {
 	var out []assistantwire.TodayFailed
-	for _, t := range s.todosWhere(ctx, conversation, func(t *Todo) bool { return t.DoneAt != nil && t.StartError != "" && !t.DoneAt.Before(since) }) {
+	var failedTasks []todobook.Todo
+	if s.ensureTodosLoaded(ctx) == nil {
+		failedTasks = s.book().ConversationOutcomes(ctx, conversation, since, true)
+	}
+	for _, t := range failedTasks {
 		out = append(out, assistantwire.TodayFailed{Kind: assistantwire.TodayFailureKindTask, ID: assistantwire.TodayFailureID(t.ID), Title: t.Title, At: t.DoneAt.In(loc),
 			Why: clip(oneLine(t.StartError), 60)})
 	}
@@ -153,7 +157,11 @@ func (s *Service) todayFailures(ctx context.Context, conversation string, since 
 // conversation's): the finished side of todayFailures, read from the tasks themselves.
 func (s *Service) todayFinished(ctx context.Context, conversation string, since time.Time, loc *time.Location) []todayDone {
 	var out []todayDone
-	for _, t := range s.todosWhere(ctx, conversation, func(t *Todo) bool { return t.DoneAt != nil && t.StartError == "" && !t.DoneAt.Before(since) }) {
+	var finishedTasks []todobook.Todo
+	if s.ensureTodosLoaded(ctx) == nil {
+		finishedTasks = s.book().ConversationOutcomes(ctx, conversation, since, false)
+	}
+	for _, t := range finishedTasks {
 		out = append(out, todayDone{ID: t.ID, Title: t.Title, At: t.DoneAt.In(loc)})
 	}
 	slices.SortStableFunc(out, func(a, b todayDone) int {

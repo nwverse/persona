@@ -49,12 +49,6 @@ func (s *Service) previewPlanParents(ctx context.Context, machine, self string, 
 		})
 }
 
-func (b *todoBook) planParentCandidates(currentID, self string, isLeader bool, recentSince time.Time) (book map[string]Todo, owned []string, recent []Todo, openAgents map[[2]string]bool, latestDone map[[2]string]time.Time) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.PlanParentCandidates(b.todos, b.activeBySession, currentID, self, isLeader, recentSince)
-}
-
 func (s *Service) findPlanParents(ctx context.Context, machine, self string, tasks []PlanTask, refs []map[string]bool, needsLinks bool, result []assistantwire.ParentPreview) error {
 	if self == "" {
 		return nil
@@ -62,7 +56,7 @@ func (s *Service) findPlanParents(ctx context.Context, machine, self string, tas
 	now, wantParents := time.Now(), slices.ContainsFunc(refs, func(r map[string]bool) bool { return r != nil })
 	current, _ := s.todoOfSession(ctx, machine, self)
 	isHost, isLeader := s.hostDirs(ctx), s.supervisionRoleOf(ctx, self).IsLeader()
-	book, matchIDs, recentTodos, openAgents, latestDone := s.todos.planParentCandidates(current.ID, self, isLeader, now.Add(-dispatchRecentClose))
+	book, matchIDs, recentTodos, openAgents, latestDone := s.book().PlanParentCandidates(current.ID, self, isLeader, now.Add(-dispatchRecentClose))
 	var request *briefs.BriefRequest
 	var selected map[string]bool
 	var batch map[string]*briefs.Entry
@@ -172,7 +166,7 @@ func (s *Service) scanPlanRepositoryDuplicates(ctx context.Context, tasks []Plan
 	return todobook.RepositoryWarnings(len(tasks), skip, func(i int) todobook.RepositoryTask {
 		t := &tasks[i]
 		return todobook.NewRepositoryTask(t.Title, t.Continues, t.ReuseTodo, t.Skipped, &t.RepositoryDuplicateWarnings)
-	}, func(i int) (map[string]bool, error) { return planRepositoryReferences(tasks[i]) }, func() []Todo { return s.todos.openWork(true) }, func(id string) ([]string, error) { return s.savedPlanRepositoryLinks(ctx, id) }, s.logf)
+	}, func(i int) (map[string]bool, error) { return planRepositoryReferences(tasks[i]) }, func() []todobook.Todo { return s.book().OpenWork(true) }, func(id string) ([]string, error) { return s.savedPlanRepositoryLinks(ctx, id) }, s.logf)
 }
 
 func (s *Service) savedPlanRepositoryLinks(ctx context.Context, id string) ([]string, error) {

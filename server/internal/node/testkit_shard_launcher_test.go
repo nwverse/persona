@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,8 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -177,4 +181,140 @@ func hideMachineAgents(t *testing.T) {
 	agentSystemDirs, distroNodeDir = []string{t.TempDir()}, t.TempDir()
 	agentPrograms = launchers.NewPrograms(agentSystemDirs, distroNodeDir)
 	t.Cleanup(func() { agentPrograms = oldPrograms; agentSystemDirs, distroNodeDir = systemDirs, distroDir })
+}
+
+// switchNode is a node with Claude session sidA in herdr pane w1:p1 with status (Persona started it on plain claude in
+// ~/proj, its transcript in ~/.claude: finishedTurn when transcript is nil), the managed launchers work (a gateway
+// running Claude Code on its own model), bare (one that names no model), cx (Codex) and elsewhere (another Claude
+// profile), no shell launchers, a login shell with no $CLAUDE_CONFIG_DIR and an empty input box on the pane. persisted
+// collects what the record writes through.
+func switchNode(t *testing.T, status string, transcript func(cwd string) []string) (n *Node, f *fakeHerdr, home, cwd string, persisted func() []recordtest.Row) {
+	t.Helper()
+	n, f, home = herdrNode(t)
+	withLoginShellConfigDir(t, "", true)
+	withShellLaunchers(t)
+	cwd = mkdir(t, filepath.Join(home, "proj"))
+	if transcript == nil {
+		transcript = finishedTurn
+	}
+	writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour), transcript(cwd)...)
+	persisted = recordtest.Saves(n.state, sidA)
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: cwd, StartedAt: time.Now().Add(-2 * time.Hour).UTC()})
+	knownProbes(t, "work", "bare", "elsewhere")
+	n.setManaged([]proto.ManagedLauncher{
+		{Name: "work", BaseURL: "https://gateway.example.com", Model: "glm-5"},
+		{Name: "bare", BaseURL: "https://bare.example.com"},
+		{Name: "cx", Agent: "codex", BaseURL: "https://codex.example.com"},
+		{Name: "elsewhere", BaseURL: "https://gateway.example.com", Model: "glm-5", Env: "CLAUDE_CONFIG_DIR=" + filepath.Join(home, ".claude-work")},
+	})
+	f.reply("session.snapshot", snapshot(nil, nil, []any{claudeAgent(sidA, status, "w1:p1", "w1:t1", "w1", cwd, "")}, nil))
+	f.reply("pane.process_info", map[string]any{"process_info": map[string]any{"foreground_processes": []any{
+		map[string]any{"pid": 1, "name": "zsh", "argv0": "-zsh"}}}})
+	f.setScreens("w1:p1", screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi"))
+	listSessions(t, n)
+	// Persona started it: the refresh gives herdr its resume command in the background, once (backfillResume).
+	waitCalls(t, f, "pane.report_agent_session", 1)
+	f.reset()
+	return n, f, home, cwd, persisted
+}
+
+// pick is POST …/modes with params for sidA.
+func pick(t *testing.T, n *Node, params map[string]any) error {
+	t.Helper()
+	p := map[string]any{"session_id": sidA}
+	for k, v := range params {
+		p[k] = v
+	}
+	_, err := request(t, n, "session.modes", p)
+	return err
+}
+
+// tell is the user's message from the chat (apply_switch) to sidA; others false is any other sender's.
+func tell(t *testing.T, n *Node, text string, user bool) error {
+	t.Helper()
+	p := map[string]any{"session_id": sidA, "text": text}
+	if user {
+		p["apply_switch"] = true
+	}
+	_, err := request(t, n, "session.send", p)
+	return err
+}
+
+// tellNow is the assistant's message to sidA with switch_now (apply_switch left out: switch_now implies it).
+func tellNow(t *testing.T, n *Node, id, text string) error {
+	t.Helper()
+	_, err := request(t, n, "session.send", map[string]any{"session_id": id, "text": text, "switch_now": true})
+	return err
+}
+
+func excludesOf(s map[string]any) []string {
+	var out []string
+	list, _ := s["claudeMdExcludes"].([]any)
+	for _, v := range list {
+		f, _ := v.(string)
+		out = append(out, f)
+	}
+	return out
+}
+
+// homeSpellings is home as written and, when it differs, as its symlinks resolve (t.TempDir is below one on macOS).
+func homeSpellings(t *testing.T, home string) []string {
+	t.Helper()
+	real, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if real != home {
+		return []string{home, real}
+	}
+	return []string{home}
+}
+
+func (h *fakeHub) ackCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.acks)
+}
+
+func readSettings(t *testing.T, path string) map[string]any {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v map[string]any
+	if err := json.Unmarshal(b, &v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func scopedTestNode(t *testing.T) *Node {
+	t.Helper()
+	n, home := testNode(t)
+	n.dir = filepath.Join(home, "work-node")
+	n.logger = log.New(io.Discard, "", 0)
+	n.transcriptMetaCache.ClearMetaAndScans()
+	scope := filepath.Join(n.dir, "assistant-m-work")
+	claude, codex := filepath.Join(n.dir, "claude"), filepath.Join(n.dir, "codex")
+	for _, p := range []string{scope, claude, codex} {
+		if err := os.MkdirAll(p, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PERSONA_HOME", n.dir)
+	t.Setenv("PERSONA_NODE_SESSION_DIR", scope)
+	t.Setenv("CLAUDE_CONFIG_DIR", claude)
+	t.Setenv("CODEX_HOME", codex)
+	var err error
+	n.sessionScope, err = readNodeSessionScope(home, n.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.claudeDirs = newTestClaudeDirs(n)
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{})
+	setFatalClaudeScan(n, t)
+	setProcesses(n, func() []codexdiscovery.Process { t.Fatal("scoped node scanned the user's Codex processes"); return nil })
+	return n
 }

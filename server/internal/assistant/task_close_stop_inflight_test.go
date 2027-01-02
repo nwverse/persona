@@ -6,6 +6,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 func TestClosedTaskRetirementCancelsBeforeStopOnOwnerActivity(t *testing.T) {
@@ -25,10 +27,8 @@ func TestClosedTaskRetirementCancelsBeforeStopOnOwnerActivity(t *testing.T) {
 			if ok, err := s.reviewDoneTodo(ctx, todo.ID, "Closed", true); err != nil || !ok {
 				t.Fatalf("close: %v %v", ok, err)
 			}
-			s.todos.mu.Lock()
 			old := time.Now().Add(-time.Hour)
-			s.todos.todos[todo.ID].DoneAt = &old
-			s.todos.mu.Unlock()
+			bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.DoneAt = &old })
 			finished := make(chan struct{})
 			go func() {
 				defer close(finished)

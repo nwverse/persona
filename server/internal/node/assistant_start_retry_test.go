@@ -36,7 +36,7 @@ func TestAssistantSendRetriesWhileClaudeIsMissing(t *testing.T) {
 	n := codexTestNode(t)
 	tries := nodeassistant.NewStartTries(3, 300*time.Millisecond)
 	withFakeHub(t, n)
-	id, err := n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello", startTries: tries})
+	id, err := n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello", input: nodeassistant.NewSendInput(nil, tries)})
 	if err := <-back; err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestAssistantSendSaysTheCommandIsMissing(t *testing.T) {
 	tries := nodeassistant.NewStartTries(3, 100*time.Millisecond)
 	withFakeHub(t, n)
 	start := time.Now()
-	_, err := n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello", startTries: tries})
+	_, err := n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello", input: nodeassistant.NewSendInput(nil, tries)})
 	if err == nil {
 		t.Fatal("a launcher whose command is missing answered ok")
 	}

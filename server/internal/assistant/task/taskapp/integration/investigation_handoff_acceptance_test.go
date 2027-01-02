@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -837,10 +838,10 @@ func TestPieceFindingAutoBindTargetsRequestRoot(t *testing.T) {
 		t.Fatalf("report finding: %v", err)
 	}
 
-	read := func(id string) assistant.Todo {
+	read := func(id string) todobook.Todo {
 		t.Helper()
 		return httpJSON[struct {
-			Todo assistant.Todo `json:"todo"`
+			Todo todobook.Todo `json:"todo"`
 		}](t, s, http.MethodGet, "/api/v1/todos/"+id, nil, http.StatusOK).Todo
 	}
 	if before := read(follow); before.PartOf != "" || strings.Contains(before.Notes, next) {

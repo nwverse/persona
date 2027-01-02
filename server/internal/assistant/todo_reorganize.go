@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -30,8 +31,8 @@ type todoReorganizeRequest struct {
 
 // todoReorganizeResponse is the answer of POST /api/v1/todos/reorganize (#14704).
 type todoReorganizeResponse struct {
-	Updated        []Todo   `json:"updated"`
-	TransferredIDs []string `json:"transferred_ids,omitempty"`
+	Updated        []todobook.Todo `json:"updated"`
+	TransferredIDs []string        `json:"transferred_ids,omitempty"`
 }
 
 type reorganizeBadRequestError struct{ err error }
@@ -136,15 +137,15 @@ func (s *Service) reorganizeTodos(ctx context.Context, in todoReorganizeRequest)
 		if err := w.lockTodos(ctx, checkIDs); err != nil {
 			return err
 		}
-		w.ledgers = make(map[string]*Supervision)
+		w.ledgers = make(map[string]*todobook.Supervision)
 		var command topology.RelationCommand
 		for _, tid := range affected {
-			cur, _ := s.todos.resident(tid)
+			cur, _ := s.book().Resident(tid)
 			edit := db.TodoEdit{DirectionID: targetDirection}
 			if targetPartOf != nil && slices.Contains(ids, tid) {
 				edit.PartOf = targetPartOf
 			}
-			command.Edit(todoRowOf(cur), edit)
+			command.Edit(todobook.RowFromTodo(cur), edit)
 			if lead == "" || cur.ClosedForGood() || cur.Origin == "" || cur.Supervision == nil {
 				continue
 			}
@@ -173,7 +174,7 @@ func (s *Service) reorganizeTodos(ctx context.Context, in todoReorganizeRequest)
 
 	// The ledger is durable. These effects retarget work already in the supervision queues.
 	for i, tid := range slices.Concat(transferred, repairs) {
-		if cur, ok := s.todoNow(tid); ok && !cur.ClosedForGood() && cur.Supervision != nil && cur.Supervision.Supervisor == lead {
+		if cur, ok := s.book().Now(tid); ok && !cur.ClosedForGood() && cur.Supervision != nil && cur.Supervision.Supervisor == lead {
 			if i < len(transferred) {
 				s.taskCard(ctx, lead, tid, wakeActive)
 			}

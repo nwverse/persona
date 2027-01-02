@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 )
 
 // The routes of the user's per-chat rules (#5278, chat_rules.go, docs/protocol/protocol.md "Connector API"), under
@@ -40,7 +40,7 @@ import (
 
 // sentRowStore reads one row of the ledger.
 type sentRowStore interface {
-	SentAsUserByID(ctx context.Context, id int64) (db.SentAsUser, bool, error)
+	SentAsUserByID(ctx context.Context, id int64) (connectorwire.SentAsUser, bool, error)
 }
 
 // chatRuleView is a rule as the app shows it. id is what DELETE takes: opaque and safe in a path.
@@ -82,7 +82,7 @@ type chatRuleState struct {
 // chatRuleStates is the chat_rule of each row of a page (sentItems puts it on the row): what the row could give, and whether
 // its chat has a rule already. A rule store that cannot be read says no row has one; the gate does not know them either
 // then.
-func (h *Manager) chatRuleStates(ctx context.Context, rows []db.SentAsUser) []chatRuleState {
+func (h *Manager) chatRuleStates(ctx context.Context, rows []connectorwire.SentAsUser) []chatRuleState {
 	now := connector.UserRuleNow()
 	have := map[string]connector.UserRule{}
 	if rules, err := h.chatRules(ctx); err == nil {
@@ -180,10 +180,10 @@ func (h *Manager) chatRuleRoutes(api *http.ServeMux) {
 
 		var (
 			rule connector.UserRule
-			row  db.SentAsUser
+			row  connectorwire.SentAsUser
 		)
 		if fromRow {
-			st, _ := h.store.(sentRowStore)
+			st, _ := h.sentLedgerStore().(sentRowStore)
 			if st == nil {
 				writeErrCode(w, http.StatusServiceUnavailable, "no_database", errors.New("no database: there is no ledger"))
 				return
