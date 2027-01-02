@@ -152,7 +152,7 @@ func (s *Component) persistedItems(ctx context.Context, st ports.LogicalConversa
 		if err := s.CheckRead(ctx, st, logical); err != nil {
 			return nil, "", err
 		}
-	} else if latest, err := s.host.LogicalConversation(ctx, st, c.MachineID, c.SessionID); err != nil {
+	} else if latest, err := s.physicalLogicalConversation(ctx, st, c.MachineID, c.SessionID); err != nil {
 		return nil, "", err
 	} else if latest != nil {
 		return nil, "", db.ErrConversationHistoryChanged
