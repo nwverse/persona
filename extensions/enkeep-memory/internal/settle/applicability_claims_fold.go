@@ -426,6 +426,11 @@ func CheckFoldNoSend(r ClaimsReading, corrections []ClaimsCorrection, hubReinclu
 	if len(r.Groups) == 0 {
 		return true, FoldNoSendNoGroups
 	}
+	var strippedBlocked bool
+	r, strippedBlocked, _ = effectiveClaimsReading(r)
+	if strippedBlocked {
+		return true, FoldNoSendExcludedEverywhere
+	}
 	anyLive := false
 	for _, g := range r.Groups {
 		if claimGroupLive(g) {

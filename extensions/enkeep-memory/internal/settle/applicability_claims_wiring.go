@@ -538,6 +538,7 @@ func ReadingHasUserPartialExclusion(r ClaimsReading, corrections []ClaimsCorrect
 // ReadingHasUserGradeDeadline reports whether any live group in r carries a
 // user-grade bounded time window (direct statement, about_me, or onboarding).
 func ReadingHasUserGradeDeadline(r ClaimsReading) bool {
+	r, _ = EffectiveClaimsReading(r)
 	live := claimLiveGroups(r)
 	for _, g := range live.Groups {
 		if claimGroupRestrictionGrade(g.Group, claimDimWhen) == claimGradeUser &&
@@ -552,11 +553,10 @@ func ReadingHasUserGradeDeadline(r ClaimsReading) bool {
 // dimensions (where, who, when) independently and returns every active
 // user-grade partial exclusion or pure-seed limited place scope reason code
 // in deterministic order without stopping at the first hit:
-//   - where: own user-grade place exclusions, or member-inherited ones when
-//     remaining unrestricted owner-backed groups cannot support the place scope,
-//     plus SeedLimitedScopeWhere when no unrestricted group is unlimited;
-//   - who: own user-grade actor exclusions, or member-inherited ones when
-//     remaining unrestricted owner-backed groups cannot support the actor scope;
+//   - where: any active user-grade place exclusion (own log or member-inherited),
+//     plus a separate SeedLimitedScopeWhere when a pure seed group is limited
+//     to concrete places and no live group makes place unlimited;
+//   - who: any active user-grade actor exclusion (own log or member-inherited);
 //   - when: any user-grade group (direct statement, about_me, or onboarding)
 //     carrying an unresolved to-do close event bound, OR differing effective
 //     user-grade windows at `now` where at least one counting occasion is
@@ -564,8 +564,9 @@ func ReadingHasUserGradeDeadline(r ClaimsReading) bool {
 //     (differing windows that are all currently active at `now` can be decided
 //     locally by the extension and emit normally).
 func ReadingUserPartialExclusionReasons(r ClaimsReading, corrections []ClaimsCorrection, now string) []string {
-	live := claimLiveGroups(r)
-	if len(live.Groups) == 0 {
+	eff, strippedBlocked, strippedMask := effectiveClaimsReading(r)
+	live := claimLiveGroups(eff)
+	if len(live.Groups) == 0 && !strippedBlocked {
 		return nil
 	}
 	var user, all correctionState
@@ -580,48 +581,79 @@ func ReadingUserPartialExclusionReasons(r ClaimsReading, corrections []ClaimsCor
 			reasons = append(reasons, reason)
 		}
 	}
-
-	// 1 & 2. Where / Who: own user-grade exclusions constrain the whole entry;
-	// member-inherited ones only disqualify those members' groups if remaining
-	// unrestricted owner-backed groups still support the folded scope.
-	ownUserWhere := len(user.placeExcluded) > 0 || user.placeExcludeAll
-	ownUserWho := len(user.actorExcluded) > 0 || user.actorExcludeAll
-	memberExcl := func(g ClaimGroupReading) (bool, bool) {
-		mw := !ownUserWhere && ((g.App.Place.ExcludeAll && !all.placeExcludeAll) ||
-			slices.ContainsFunc(g.App.Place.NotApplicableAt, func(p Place) bool {
-				_, ok := all.placeExcluded[placeKey(cleanPlace(p))]
-				return !ok
-			}))
-		ma := !ownUserWho && ((g.App.Actor.ExcludeAll && !all.actorExcludeAll) ||
-			slices.ContainsFunc(g.App.Actor.Excluded, func(r ActorRole) bool { return !all.actorExcluded[r] }))
-		return mw, ma
+	if strippedBlocked {
+		if len(user.placeExcluded) > 0 || user.placeExcludeAll || strippedMask&memberExclWhere != 0 {
+			addReason(UserPartialExclusionWhere)
+		}
+		if len(user.actorExcluded) > 0 || user.actorExcludeAll || strippedMask&memberExclActor != 0 {
+			addReason(UserPartialExclusionWho)
+		}
+		return reasons
 	}
-	anyMemberWhere, anyMemberWho, anyUnlimitedPlace, hasSeedLimitedPlace := false, false, false, false
+
+	// 1. Where: any active user-grade place exclusion (own log or member-
+	// inherited), plus pure seed group limited to concrete places when no live
+	// group makes the reading unlimited.
+	hasUserWhere := len(user.placeExcluded) > 0 || user.placeExcludeAll
+	var readingOnlyPlaces map[string]bool
+	if len(all.placeExcluded) > 0 {
+		readingOnlyPlaces = make(map[string]bool, len(all.placeExcluded))
+		for k := range all.placeExcluded {
+			if _, isUser := user.placeExcluded[k]; !isUser {
+				readingOnlyPlaces[k] = true
+			}
+		}
+	}
+	readingOnlyPlaceAll := all.placeExcludeAll && !user.placeExcludeAll
+	anyUnlimitedPlace := false
+	hasSeedLimitedPlace := false
 	for _, g := range live.Groups {
-		mw, ma := memberExcl(g)
-		anyMemberWhere, anyMemberWho = anyMemberWhere || mw, anyMemberWho || ma
-		if !mw && !ma && g.App.Place.Value == TriUnlimited {
+		if g.App.Place.ExcludeAll && !readingOnlyPlaceAll {
+			hasUserWhere = true
+		}
+		for _, p := range g.App.Place.NotApplicableAt {
+			if !readingOnlyPlaces[placeKey(cleanPlace(p))] {
+				hasUserWhere = true
+			}
+		}
+		if g.App.Place.Value == TriUnlimited {
 			anyUnlimitedPlace = true
 		} else if claimGroupRestrictionGrade(g.Group, claimDimWhere) == claimGradeSeedScope &&
 			g.App.Place.Value == TriLimited && len(g.App.Place.LimitedTo) > 0 {
 			hasSeedLimitedPlace = true
 		}
 	}
-	var keep []ClaimGroupReading
-	if anyMemberWhere || anyMemberWho {
-		for _, g := range live.Groups {
-			if mw, ma := memberExcl(g); !mw && !ma && claimGroupHasOwnerEvidence(g) {
-				keep = append(keep, g)
-			}
-		}
-	}
-	if ownUserWhere || (anyMemberWhere && !unrestrictedSupportsWhere(live.Groups, keep)) {
+	if hasUserWhere {
 		addReason(UserPartialExclusionWhere)
 	}
 	if hasSeedLimitedPlace && !anyUnlimitedPlace {
 		addReason(SeedLimitedScopeWhere)
 	}
-	if ownUserWho || (anyMemberWho && !unrestrictedSupportsWho(live.Groups, keep)) {
+
+	// 2. Who: any active user-grade actor exclusion (own log or member-
+	// inherited). Group keys carry no actor exclusions.
+	hasUserWho := len(user.actorExcluded) > 0 || user.actorExcludeAll
+	var readingOnlyActors map[ActorRole]bool
+	if len(all.actorExcluded) > 0 {
+		readingOnlyActors = make(map[ActorRole]bool, len(all.actorExcluded))
+		for role := range all.actorExcluded {
+			if !user.actorExcluded[role] {
+				readingOnlyActors[role] = true
+			}
+		}
+	}
+	readingOnlyActorAll := all.actorExcludeAll && !user.actorExcludeAll
+	for _, g := range live.Groups {
+		if g.App.Actor.ExcludeAll && !readingOnlyActorAll {
+			hasUserWho = true
+		}
+		for _, role := range g.App.Actor.Excluded {
+			if !readingOnlyActors[role] {
+				hasUserWho = true
+			}
+		}
+	}
+	if hasUserWho {
 		addReason(UserPartialExclusionWho)
 	}
 
@@ -734,52 +766,6 @@ func ReadingUserPartialExclusionReasons(r ClaimsReading, corrections []ClaimsCor
 	return reasons
 }
 
-func claimGroupHasOwnerEvidence(g ClaimGroupReading) bool {
-	if len(g.Group.P) > 0 {
-		return claimGroupPlaceActive(g.Group)
-	}
-	return g.Group.Tr > 0 || g.Group.K.B != "" || len(g.Input.Evidence) > 0
-}
-
-func wirePlacesCovered(want, cover []WirePlace) bool {
-	for _, p := range want {
-		pn := explicitPlaceNode(wireNodePlace(p))
-		if !slices.ContainsFunc(cover, func(k WirePlace) bool {
-			return placeCovers(explicitPlaceNode(wireNodePlace(k)), pn)
-		}) {
-			return false
-		}
-	}
-	return true
-}
-
-func unrestrictedSupportsWhere(all, keep []ClaimGroupReading) bool {
-	if len(keep) == 0 {
-		return false
-	}
-	var wAll, wKeep WireApplicability
-	foldWhere(&wAll, ClaimsReading{Groups: all}, nil, false)
-	foldWhere(&wKeep, ClaimsReading{Groups: keep}, nil, false)
-	if wAll.Where.Mode != wKeep.Where.Mode {
-		return false
-	}
-	if wAll.Where.Mode != WireModeLimited {
-		return true
-	}
-	return wirePlacesCovered(wAll.Where.Places, wKeep.Where.Places) &&
-		wirePlacesCovered(wKeep.Where.Places, wAll.Where.Places)
-}
-
-func unrestrictedSupportsWho(all, keep []ClaimGroupReading) bool {
-	if len(keep) == 0 {
-		return false
-	}
-	var wAll, wKeep WireApplicability
-	foldWho(&wAll, ClaimsReading{Groups: all}, nil)
-	foldWho(&wKeep, ClaimsReading{Groups: keep}, nil)
-	return wAll.Who.Mode == wKeep.Who.Mode && slices.Equal(wAll.Who.Executors, wKeep.Who.Executors)
-}
-
 // ExportAllowsReadingAtSession evaluates a claims reading for an occasion-aware
 // static file exit (such as instructions.md or projects/<slug>.md):
 //   - globally dead entries (no groups, excluded everywhere, >32 user
@@ -821,6 +807,10 @@ func ExportPrecheckReading(r ClaimsReading, corrections []ClaimsCorrection, now 
 // ExportAllowsReadingAtSessionPrechecked evaluates the per-session part of
 // ExportAllowsReadingAtSession after ExportPrecheckReading returned blocked=false.
 func ExportAllowsReadingAtSessionPrechecked(r ClaimsReading, corrections []ClaimsCorrection, sess SessionFacts) (bool, string) {
+	r, blocked, _ := effectiveClaimsReading(r)
+	if blocked {
+		return false, FoldNoSendExcludedEverywhere
+	}
 	m := MatchClaims(r, sess)
 	if m.Shown {
 		return true, ""
@@ -1612,6 +1602,9 @@ func newContractMemberBuilder(
 //     yet and at least one is waiting for its start date.
 func ClaimsEffectiveValidTime(r ClaimsReading, corrections []ClaimsCorrection, now string) (vt *entry.ValidTime, expired, notYetStarted bool) {
 	now = strings.TrimSpace(now)
+	if eff, blocked := EffectiveClaimsReading(r); !blocked {
+		r = eff
+	}
 	if len(r.Groups) == 0 {
 		return nil, false, false
 	}

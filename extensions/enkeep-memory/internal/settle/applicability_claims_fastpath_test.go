@@ -349,8 +349,20 @@ func readClaimsMembersUnmemoizedRef(members []ClaimsMember, ctx ClaimsContext) C
 			}
 			baseCtx := mctx
 			baseCtx.Corrections = entryOwn
+			var mask uint8
+			if len(own) > 0 {
+				mst := replayApplicabilityCorrections(gradeEvents(own, false))
+				if len(mst.placeExcluded) > 0 || mst.placeExcludeAll {
+					mask |= memberExclWhere
+				}
+				if len(mst.actorExcluded) > 0 || mst.actorExcludeAll {
+					mask |= memberExclActor
+				}
+			}
 			for _, g := range readMember(m, mctx, r.supersede) {
-				r.Groups = append(r.Groups, memberWidenWithinRange(g, baseCtx, own))
+				g = memberWidenWithinRange(g, baseCtx, own)
+				g.MemberUserExcl |= mask
+				r.Groups = append(r.Groups, g)
 			}
 			if len(m.Members) > 0 {
 				walk(m.Members, own, depth+1)

@@ -3030,9 +3030,14 @@ func evaluateItem(it Item, opts Options, lang string) evaluatedItem {
 	}
 
 	if opts.Session != nil {
-		mr := settle.MatchClaims(r, *opts.Session)
-		if !mr.Shown {
-			ev.hideReason = string(mr.Reason)
+		eff, blocked := settle.EffectiveClaimsReading(r)
+		mr := settle.MatchClaims(eff, *opts.Session)
+		if blocked || !mr.Shown {
+			if blocked {
+				ev.hideReason = settle.FoldNoSendExcludedEverywhere
+			} else {
+				ev.hideReason = string(mr.Reason)
+			}
 			if !opts.KeepHidden {
 				ev.active = false
 				return ev
@@ -3047,7 +3052,7 @@ func evaluateItem(it Item, opts Options, lang string) evaluatedItem {
 
 		// Collect condition variants from the groups that count at this session.
 		var matchedGroups []settle.ClaimGroupReading
-		for _, g := range r.Groups {
+		for _, g := range eff.Groups {
 			gm := settle.Match(g.App, *opts.Session)
 			if !gm.Shown && !opts.KeepHidden {
 				continue
@@ -3674,6 +3679,7 @@ func splitClauseParts(s string) []string {
 }
 
 func liveClaimGroups(r settle.ClaimsReading) []settle.ClaimGroupReading {
+	r, _ = settle.EffectiveClaimsReading(r)
 	out := make([]settle.ClaimGroupReading, 0, len(r.Groups))
 	for _, g := range r.Groups {
 		if g.App.Place.ExcludeAll && len(g.App.Place.WidenedTo) == 0 {
