@@ -3,7 +3,6 @@ package gate_test
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -13,56 +12,15 @@ import (
 )
 
 type fixture struct {
-	state     string
 	decisions []db.TodoDecisionRow
 	err       error
 }
 
-func (f fixture) MatterContract(context.Context, string) (string, bool, error) {
-	return f.state, false, f.err
-}
-func (f fixture) BindMatterSteps(context.Context, string) error { return f.err }
 func (f fixture) ListTodoDecisions(context.Context, string, bool) ([]db.TodoDecisionRow, error) {
 	return f.decisions, f.err
 }
 
-func TestMatterRecovery(t *testing.T) {
-	ctx := t.Context()
-	for _, raw := range []string{"ok", "violation", "escalated", ""} {
-		h := fixture{state: raw}
-		if err := gate.Accept(ctx, h, "root", true, false, "step"); err != nil {
-			t.Fatal(err)
-		}
-		err := gate.Accept(ctx, h, "root", false, false, "step")
-		var body struct {
-			Status       int
-			Code         string
-			Recover      bool `json:"can_self_recover"`
-			Card         bool `json:"needs_owner_card"`
-			Alternatives []string
-		}
-		if err == nil || json.Unmarshal([]byte(err.Error()), &body) != nil || body.Status != 422 || body.Code != "continuation_required" || !body.Recover || body.Card {
-			t.Fatal(err)
-		}
-		paths := strings.Join(body.Alternatives, " ")
-		for _, option := range []string{"todo_id=root", "close the root first", "follow_up_todo_id", "deferred_scope", "parked", "until", "needs_user"} {
-			if !strings.Contains(paths, option) {
-				t.Fatal(paths)
-			}
-		}
-		for _, invalid := range []string{"covered_by", "matter_disposition", "next_step"} {
-			if strings.Contains(paths, invalid) {
-				t.Fatal(paths)
-			}
-		}
-	}
-	if err := gate.Accept(ctx, nil, "root", false, true, "step"); err == nil || strings.Contains(err.Error(), "parked") || strings.Contains(err.Error(), "follow_up_todo_id") {
-		t.Fatalf("restricted leader recovery: %v", err)
-	}
-	outage := errors.New("offline")
-	if !errors.Is(gate.Accept(ctx, fixture{err: outage}, "root", true, false, "step"), outage) {
-		t.Fatal("lost database error")
-	}
+func TestMatterLinked(t *testing.T) {
 	if !gate.Linked("step", "root", "root", nil) || !gate.Linked("step", "root", "step", nil) || !gate.Linked("step", "root", "other", []string{"step"}) || gate.Linked("step", "", "", nil) || gate.Linked("step", "root", "other", nil) {
 		t.Fatal("invalid linkage")
 	}
@@ -118,23 +76,6 @@ func TestMatterParkRefusalOnlyShowsCurrentStreak(t *testing.T) {
 	for _, part := range []string{"park_streak_exceeded", "first", "second", "third", "needs_user"} {
 		if !strings.Contains(err.Error(), part) {
 			t.Fatalf("missing %q in %v", part, err)
-		}
-	}
-}
-
-type jobHost struct {
-	fixture
-	live bool
-}
-
-func (h jobHost) MatterJobContinues(_ context.Context, root, closing string) (bool, error) {
-	return h.live && root == "root" && closing == "step", nil
-}
-func TestMatterJobContinuation(t *testing.T) {
-	for _, live := range []bool{false, true} {
-		h := jobHost{fixture{state: "violation"}, live}
-		if err := gate.Accept(t.Context(), h, "root", false, false, "step"); (err == nil) != live {
-			t.Fatalf("live=%v: %v", live, err)
 		}
 	}
 }

@@ -2,7 +2,6 @@ package taskapp
 
 import (
 	"cmp"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -27,7 +26,7 @@ func NormalizeFollowUpMode(raw string) string {
 }
 
 // ValidFollowUpMode reports whether mode is empty (legacy unspecified) or one of the
-// explicit investigation follow-up dispositions.
+// explicit follow-up disposition modes.
 func ValidFollowUpMode(mode string) bool {
 	switch mode {
 	case "", FollowUpModeDone, FollowUpModeFixNow, FollowUpModeDecide, FollowUpModeScheduled, FollowUpModeDropped:
@@ -43,120 +42,95 @@ func FollowUpAllowsNoTodo(mode string) bool {
 	return mode == FollowUpModeDone || mode == FollowUpModeDropped
 }
 
-// ValidateFollowUpArgs checks the argument-level contract for deferred_scope,
-// follow_up_todo_id, and follow_up_mode before looking up any task state.
-func ValidateFollowUpArgs(verdict, deferredScope, followUpID, mode, note, reason string) error {
-	if !ValidFollowUpMode(mode) {
-		return fmt.Errorf("follow_up_mode must be %s, %s, %s, %s, or %s",
-			FollowUpModeDone, FollowUpModeFixNow, FollowUpModeDecide, FollowUpModeScheduled, FollowUpModeDropped)
-	}
-	if (deferredScope != "" || followUpID != "" || mode != "") && verdict != "accepted" {
-		return errors.New("deferred_scope, follow_up_todo_id, and follow_up_mode apply to accepted only")
-	}
-	if followUpID != "" && deferredScope == "" {
-		return errors.New("follow_up_todo_id requires deferred_scope")
-	}
-	if mode != "" && deferredScope == "" {
-		return errors.New("follow_up_mode requires deferred_scope")
-	}
-	switch mode {
-	case FollowUpModeDecide:
-		if followUpID == "" {
-			return errors.New("follow_up_mode decide requires follow_up_todo_id pointing to a linked to-do with an answerable needs_user decision, or review this task itself as needs_user")
+// NormalizeOptionalFollowUp cleans optional deferred_scope, follow_up_todo_id, and follow_up_mode
+// arguments without refusing the review. Non-accepted verdicts and unrecognized modes are cleared
+// so invalid states are never stored, and incomplete combinations produce a factual receipt note.
+func NormalizeOptionalFollowUp(verdict, deferredScope, followUpID, rawMode string) (scope, id, mode, advisory string) {
+	scope = textfmt.Clip(textfmt.OneLine(deferredScope), 600)
+	id = strings.TrimSpace(followUpID)
+	mode = NormalizeFollowUpMode(rawMode)
+	if verdict != "accepted" {
+		if scope != "" || id != "" || mode != "" {
+			advisory = " Note: deferred_scope, follow_up_todo_id, and follow_up_mode apply to accepted reviews only and were ignored."
 		}
-	case FollowUpModeFixNow:
-		if followUpID == "" {
-			return errors.New("follow_up_mode fix_now requires follow_up_todo_id pointing to a linked repair task with an active Agent, task plan, or completed repair, or use verdict=rework")
-		}
-	case FollowUpModeScheduled:
-		if followUpID == "" {
-			return errors.New("follow_up_mode scheduled requires follow_up_todo_id pointing to an open linked to-do with a reminder/due time or active park/watch wait")
-		}
-	case FollowUpModeDone:
-		if followUpID == "" && strings.TrimSpace(note) == "" && strings.TrimSpace(reason) == "" {
-			return errors.New("follow_up_mode done without follow_up_todo_id requires completion evidence in note or reason")
-		}
-	case FollowUpModeDropped:
-		if followUpID == "" && strings.TrimSpace(note) == "" && strings.TrimSpace(reason) == "" {
-			return errors.New("follow_up_mode dropped without follow_up_todo_id requires a no-action rationale in note or reason")
+		return "", "", "", advisory
+	}
+	var notes []string
+	if mode != "" && !ValidFollowUpMode(mode) {
+		notes = append(notes, fmt.Sprintf(" Note: unrecognized follow_up_mode %q was ignored.", mode))
+		mode = ""
+	}
+	if id == "" && !FollowUpAllowsNoTodo(mode) {
+		if scope != "" {
+			notes = append(notes, " Note: deferred_scope was recorded without a linked follow_up_todo_id.")
+		} else if mode != "" {
+			notes = append(notes, fmt.Sprintf(" Note: follow_up_mode %q was recorded without a linked follow_up_todo_id.", mode))
 		}
 	}
-	return nil
+	return scope, id, mode, strings.Join(notes, "")
 }
 
-// ValidateFollowUpDisposition verifies inside the review write boundary that followUpID
-// satisfies structural linkage and, when mode is specified, is not an inert bare to-do.
-func ValidateFollowUpDisposition(
-	mode, parentID, followUpID string,
-	found, linked, closed, cancelled, failedStart bool,
+// FollowUpLinkAdvisory inspects an optional follow_up_todo_id inside the review write boundary
+// and returns a factual receipt note when the referenced to-do is missing, unlinked, or incomplete
+// for the recorded follow_up_mode. It never refuses the review.
+func FollowUpLinkAdvisory(
+	mode, taskID, followUpID string,
+	found, linked, isParent, closed, cancelled, failedStart bool,
 	hasOpenDecision, hasAnsweredDecision bool,
 	hasActiveAgent, hasPlan, hasActiveSupervision bool,
 	hasScheduleTime, hasActiveParkWait bool,
-) error {
-	if !found || followUpID == parentID || !linked {
-		return DeferredScopeError(followUpID)
+) string {
+	if followUpID == "" {
+		return ""
+	}
+	if followUpID == taskID {
+		return fmt.Sprintf(" Note: follow_up_todo_id %q points to this task itself.", followUpID)
+	}
+	if !found {
+		return fmt.Sprintf(" Note: follow_up_todo_id %q was not found.", followUpID)
+	}
+	if !linked && !isParent {
+		return fmt.Sprintf(" Note: follow_up_todo_id %q is not linked to %s via part_of or after.", followUpID, taskID)
 	}
 	switch mode {
 	case "":
 		if closed {
-			return DeferredScopeError(followUpID)
+			return fmt.Sprintf(" Note: follow_up_todo_id %q is already closed.", followUpID)
 		}
-		return nil
+		return ""
 	case FollowUpModeDecide:
 		if hasOpenDecision || hasAnsweredDecision {
-			return nil
+			return ""
 		}
-		return fmt.Errorf(
-			"accepted: follow_up_mode %q requires linked follow-up %q to carry an answerable (or owner-answered) needs_user decision, not a bare open to-do. Review %q with verdict=needs_user (for example Fix / Don't fix now / Already handled) or choose fix_now, scheduled, done, or dropped. Nothing was written.",
-			mode, followUpID, followUpID,
-		)
+		return fmt.Sprintf(" Note: follow_up_todo_id %q has no needs_user decision yet.", followUpID)
 	case FollowUpModeFixNow:
 		if cancelled || failedStart {
-			return fmt.Errorf(
-				"accepted: follow_up_mode %q cannot use cancelled or failed-start follow-up %q. Link an active or completed repair task, or use follow_up_mode dropped/decide. Nothing was written.",
-				mode, followUpID,
-			)
+			return fmt.Sprintf(" Note: follow_up_todo_id %q is cancelled or failed to start.", followUpID)
 		}
 		if hasActiveAgent || hasPlan || hasActiveSupervision || closed {
-			return nil
+			return ""
 		}
-		return fmt.Errorf(
-			"accepted: follow_up_mode %q requires linked follow-up %q to have an active Agent, task plan, active supervision, or completed repair, not an inert open to-do. Dispatch it with task_plan or choose decide/scheduled. Nothing was written.",
-			mode, followUpID,
-		)
+		return fmt.Sprintf(" Note: follow_up_todo_id %q has no active Agent, plan, or supervision yet.", followUpID)
 	case FollowUpModeScheduled:
 		if closed {
-			return fmt.Errorf(
-				"accepted: follow_up_mode %q requires linked follow-up %q to remain open with a next-review time or active park/watch wait. Nothing was written.",
-				mode, followUpID,
-			)
+			return fmt.Sprintf(" Note: follow_up_todo_id %q is already closed.", followUpID)
 		}
 		if hasScheduleTime || hasActiveParkWait {
-			return nil
+			return ""
 		}
-		return fmt.Errorf(
-			"accepted: follow_up_mode %q requires linked follow-up %q to have a reminder/due/someday time or an active parked/watch/event wait, not an unscheduled open to-do. Nothing was written.",
-			mode, followUpID,
-		)
+		return fmt.Sprintf(" Note: follow_up_todo_id %q has no reminder/due time or active wait yet.", followUpID)
 	case FollowUpModeDone:
 		if closed && !cancelled && !failedStart {
-			return nil
+			return ""
 		}
-		return fmt.Errorf(
-			"accepted: follow_up_mode %q requires linked follow-up %q to be completed (not open, cancelled, or failed-start). Nothing was written.",
-			mode, followUpID,
-		)
+		return fmt.Sprintf(" Note: follow_up_todo_id %q is not completed yet.", followUpID)
 	case FollowUpModeDropped:
 		if cancelled || (closed && hasAnsweredDecision) {
-			return nil
+			return ""
 		}
-		return fmt.Errorf(
-			"accepted: follow_up_mode %q requires linked follow-up %q to be cancelled or closed with an owner decision, not left open. Nothing was written.",
-			mode, followUpID,
-		)
+		return fmt.Sprintf(" Note: follow_up_todo_id %q is still open.", followUpID)
 	default:
-		return fmt.Errorf("follow_up_mode must be %s, %s, %s, %s, or %s",
-			FollowUpModeDone, FollowUpModeFixNow, FollowUpModeDecide, FollowUpModeScheduled, FollowUpModeDropped)
+		return ""
 	}
 }
 
@@ -169,24 +143,6 @@ func FollowUpDecisionPieceAllowed(
 ) bool {
 	return parentFound && !parentClosed && parentSupervised && canReviewParent &&
 		!childClosed && !childHasSupervision && childLinkedToParent
-}
-
-// DeferredScopeLedgerError refuses recording deferred_scope on a task review without a ledger.
-func DeferredScopeLedgerError(ledger bool, deferredScope string) error {
-	if !ledger && deferredScope != "" {
-		return errors.New("accepted: deferred scope requires a review ledger. Ask the main conversation to review it or use accepted with user_check: true. Nothing was written.")
-	}
-	return nil
-}
-
-// DeferredScopeError builds the standard refusal for an invalid or missing deferred-scope follow-up.
-func DeferredScopeError(followUpTodoID string) error {
-	detail := ""
-	if followUpTodoID != "" {
-		detail = fmt.Sprintf(" Follow-up %q must be open and linked through part_of or after.", followUpTodoID)
-	}
-	return fmt.Errorf("accepted: deferred scope has no owner action.%s Use needs_user for a decision or "+
-		"name an open linked follow-up to-do in follow_up_todo_id. Nothing was written.", detail)
 }
 
 // ReviewReply joins a review's note and check evidence into the reply text read by acceptance asks.

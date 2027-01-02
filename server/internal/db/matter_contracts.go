@@ -20,30 +20,6 @@ func (d *DB) MatterContract(ctx context.Context, root string) (state string, sin
 	return
 }
 
-// BindMatterSteps repairs a missing or stale projection after an older
-// manager attached a child. Only the database can attest the live link.
-// No review is written here and the owner's deadline is never replaced.
-func (d *DB) BindMatterSteps(ctx context.Context, root string) error {
-	lease := d.WriterLease()
-	return d.Transaction(ctx, func(tx pgx.Tx) error {
-		if err := d.checkWriterLeaseTx(ctx, tx, lease); err != nil {
-			return err
-		}
-		tag, err := tx.Exec(ctx, `INSERT INTO matter_contracts(todo_id,self_contained)
- SELECT t.id,false FROM `+todosTable+` t
- WHERE t.id=$1 AND t.part_of='' AND t.done_at IS NULL AND t.kind<>'concern'
- AND NOT starts_with(t.id,'todo_ask_') AND NOT starts_with(t.id,'todo_od_')
- AND t.item_type IS DISTINCT FROM 'personal'
- AND EXISTS (SELECT 1 FROM `+todosTable+` c WHERE c.part_of=t.id AND c.done_at IS NULL)
- ON CONFLICT (todo_id) DO UPDATE SET self_contained=false,updated_at=CASE WHEN matter_contracts.invariant_state IN ('violation','escalated') THEN matter_contracts.updated_at ELSE now() END
- WHERE matter_contracts.invariant_state<>'closed'`, root)
-		if err == nil && tag.RowsAffected() == 0 {
-			return ErrTodoStateConflict
-		}
-		return err
-	})
-}
-
 // RegisterMatterHandoff retries the same transfer without losing its receipt.
 // A change of destination must be acknowledged by the new recipient.
 func (d *DB) RegisterMatterHandoff(ctx context.Context, step, from, to string) error {

@@ -34,15 +34,6 @@ const matterFacts = `WITH RECURSIVE nodes AS (` + matterNodes + `),
  FROM tree t LEFT JOIN supervised_jobs j ON j.todo_id=t.id AND ` + activeJob + `
  WHERE t.done_at IS NULL GROUP BY root)`
 
-func (d *DB) MatterJobContinues(ctx context.Context, root, closing string) (bool, error) {
-	var ok bool
-	err := d.QueryRow(ctx, `WITH RECURSIVE nodes AS (`+matterNodes+`),
- tree(root,id,done_at) AS (SELECT id,id,done_at FROM nodes WHERE id=$1 AND part_of='' AND done_at IS NULL`+matterDescendants+`
- SELECT EXISTS(SELECT FROM tree JOIN supervised_jobs j ON j.todo_id=tree.id
- WHERE tree.done_at IS NULL AND tree.id<>$2 AND `+activeJob+`)`, root, closing).Scan(&ok)
-	return ok, err
-}
-
 type MatterTransition struct {
 	ID, Supervisor, State string
 	At                    time.Time

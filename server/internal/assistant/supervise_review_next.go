@@ -2,9 +2,9 @@ package assistant
 
 import (
 	"context"
-	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
@@ -28,7 +28,10 @@ func (s *Service) reviewNextStepAdvisory(ctx context.Context, parent todobook.To
 	}
 	var openFollowUpTexts []string
 	for _, t := range s.treeTodos() {
-		if t.ID == parent.ID || t.DoneAt != nil || t.Cancelled() || (t.PartOf != parent.ID && !slices.Contains(t.After, parent.ID)) {
+		if t.ID == parent.ID || t.DoneAt != nil || t.Cancelled() {
+			continue
+		}
+		if t.ID != followUpID && t.ID != parent.PartOf && !gate.Linked(parent.ID, parent.PartOf, t.PartOf, t.After) {
 			continue
 		}
 		covered := t.Title + "\n" + t.Notes

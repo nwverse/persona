@@ -1,4 +1,4 @@
-Review tasks. follow_up_mode/follow_up_todo_id require accepted + deferred_scope. user_check Pass. evidence.wake_on. Rules: persona-work references/task-review.md{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
+Review tasks. Optional deferred_scope/follow_up_todo_id/follow_up_mode note follow-ups on accepted. user_check Pass. evidence.wake_on. Rules: persona-work references/task-review.md{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
 
 ```json
 {

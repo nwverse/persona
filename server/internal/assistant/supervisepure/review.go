@@ -79,8 +79,7 @@ func MissingNextStepAdvisory(recommendations []string, note, reason string, open
 	if len(missing) == 0 {
 		return ""
 	}
-	return " Follow-up needed for suggested next steps: " + textfmt.Clip(strings.Join(missing, "; "), 600) +
-		". Link each open to-do via part_of or after and record deferred_scope with follow_up_todo_id, or explicitly record No follow-up: <action>."
+	return " Suggested next steps noted without an open linked to-do: " + textfmt.Clip(strings.Join(missing, "; "), 600) + "."
 }
 
 // ValidateReviewDeadline validates a parsed task_review deadline against decision and reversibility rules.

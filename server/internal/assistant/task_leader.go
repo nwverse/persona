@@ -766,13 +766,16 @@ func (s *Service) leaderReview(ctx context.Context, lead todobook.TodoAgent, arg
 		Headline          string                    `json:"headline"`
 		Options           []todobook.DecisionOption `json:"options"`
 		Recommend         string                    `json:"recommend"`
+		DeferredScope     string                    `json:"deferred_scope"`
+		FollowUpTodoID    string                    `json:"follow_up_todo_id"`
+		FollowUpMode      string                    `json:"follow_up_mode"`
 		// FindingsReview is the retired investigation-findings parameter. Strict decoding accepts the old key and ignores it.
 		FindingsReview   json.RawMessage                        `json:"findings_review,omitempty"`
 		AutoReviewWaiver *assistantwire.AutoReviewWaiver        `json:"auto_review_waiver"`
 		StageResult      *assistantwire.RolePipelineStageResult `json:"stage"`
 	}
 	if err := reqbody.DecodeTaskArgsWithAlias(args, &a, "todo_id", "id", ""); err != nil {
-		return "", reqbody.FormatTaskArgsError("a task leader's task_review takes only the fields its schema lists", err, "todo_id*, verdict*, delivery_review_key, rework_kind, quality_defect, checks, note, headline, reason, recommend, options, stage")
+		return "", reqbody.FormatTaskArgsError("a task leader's task_review takes only the fields its schema lists", err, "todo_id*, verdict*, delivery_review_key, rework_kind, quality_defect, checks, note, headline, reason, recommend, options, deferred_scope, follow_up_todo_id, follow_up_mode, stage")
 	}
 	a.Note = strings.TrimSpace(a.Note)
 	a.ReworkKind = strings.TrimSpace(a.ReworkKind)
@@ -780,6 +783,8 @@ func (s *Service) leaderReview(ctx context.Context, lead todobook.TodoAgent, arg
 	if err := taskapp.ValidateLeaderVerdict(a.Verdict, a.ReworkKind, cmp.Or(a.Note, reworkescalation.RetryKey(a.Verdict, a.DeliveryReviewKey)), a.QualityDefect, unmet); err != nil {
 		return "", err
 	}
+	var followUpAdvisory string
+	a.DeferredScope, a.FollowUpTodoID, a.FollowUpMode, followUpAdvisory = taskapp.NormalizeOptionalFollowUp(a.Verdict, a.DeferredScope, a.FollowUpTodoID, a.FollowUpMode)
 	if err := codereview.NormalizeAutoReviewWaiver(a.Verdict, a.AutoReviewWaiver); err != nil {
 		return "", err
 	}
@@ -834,6 +839,7 @@ func (s *Service) leaderReview(ctx context.Context, lead todobook.TodoAgent, arg
 	}
 	leaderDisposition := codereview.NewAcceptDisposition("", "", "", "", "", codereview.WaiverReason(a.AutoReviewWaiver), false).
 		WithReviewTarget(leaderReviewID, leaderReviewRound, leaderTaskRound)
+	leaderGapDisposition := s.acceptanceGapDisposition(t, doneWhenOf(t), a.DeferredScope, a.FollowUpTodoID)
 	var acceptedGaps acceptedGapCheck
 	if a.Verdict == todobook.ReviewAccepted {
 		if t.Supervision != nil && t.Supervision.AutoReview != nil {
@@ -843,7 +849,7 @@ func (s *Service) leaderReview(ctx context.Context, lead todobook.TodoAgent, arg
 		}
 		if t.DoneAt == nil || t.FollowUpStartFailed() {
 			var gapErr error
-			if acceptedGaps, gapErr = s.acceptedGapError(ctx, t, a.Checks, a.Note, a.Reason, s.acceptanceGapDisposition(doneWhenOf(t), "", "")); gapErr != nil {
+			if acceptedGaps, gapErr = s.acceptedGapError(ctx, t, a.Checks, a.Note, a.Reason, leaderGapDisposition); gapErr != nil {
 				return "", gapErr
 			}
 		}
@@ -903,12 +909,13 @@ func (s *Service) leaderReview(ctx context.Context, lead todobook.TodoAgent, arg
 	}
 	var v todobook.Supervision
 	var changed bool
-	hasGuard := verdict == todobook.ReviewAccepted || verdict == todobook.ReviewCancelled
-	leaderReviewInput := todobook.NewReviewInput(todobook.WithReviewInputID(t.ID), todobook.WithReviewInputAt(time.Now().UTC()), todobook.WithReviewInputSG(leaderGuard), todobook.WithReviewInputClose(reviewCloseToBook(closing)), todobook.WithReviewInputStore(s.supervisionDB()), todobook.WithReviewInputPersisted(s.supervisionDB() != nil && s.todoDB() != nil), todobook.WithReviewInputHasStore(s.store() != nil), todobook.WithReviewInputNeedsWrite(hasGuard || leaderGuard.DirectionID != nil || leaderGuard.ClearStartFailureAt != nil), todobook.WithReviewInputHasGuard(hasGuard), todobook.WithReviewInputTool(false), todobook.WithReviewInputHost(s), todobook.WithReviewInputFacts(todobook.NewReviewFacts(todobook.WithReviewFactsBefore(t), todobook.WithReviewFactsVerdict(verdict), todobook.WithReviewFactsNote(note), todobook.WithReviewFactsReason(a.Reason), todobook.WithReviewFactsChecks(checks), todobook.WithReviewFactsGiven(a.Checks, a.Note), todobook.WithReviewFactsReworkKind(a.ReworkKind), todobook.WithReviewFactsQualityDefect(a.QualityDefect), todobook.WithReviewFactsModelLed(modelLed), todobook.WithReviewFactsReworkCap(reworkCap), todobook.WithReviewFactsReviewFallback(reviewFallback), todobook.WithReviewFactsAutoReviewID(leaderReviewID), todobook.WithReviewFactsAutoReviewRound(leaderReviewRound), todobook.WithReviewFactsAutoTaskRound(leaderTaskRound), todobook.WithReviewFactsAcceptDisposition(leaderDisposition), todobook.WithReviewFactsDelivery(delivery), todobook.WithReviewFactsReviewEvidence(reviewEvidence), todobook.WithReviewFactsAcceptedGaps(acceptedGaps), todobook.WithReviewFactsReviewer(lead.SessionID), todobook.WithReviewFactsStopCheck(reviewStopCheck(stillStopped)))))
+	hasGuard := a.FollowUpTodoID != "" || verdict == todobook.ReviewAccepted || verdict == todobook.ReviewCancelled
+	leaderReviewInput := todobook.NewReviewInput(todobook.WithReviewInputID(t.ID), todobook.WithReviewInputAt(time.Now().UTC()), todobook.WithReviewInputSG(leaderGuard), todobook.WithReviewInputClose(reviewCloseToBook(closing)), todobook.WithReviewInputStore(s.supervisionDB()), todobook.WithReviewInputPersisted(s.supervisionDB() != nil && s.todoDB() != nil), todobook.WithReviewInputHasStore(s.store() != nil), todobook.WithReviewInputNeedsWrite(hasGuard || leaderGuard.DirectionID != nil || leaderGuard.ClearStartFailureAt != nil), todobook.WithReviewInputHasGuard(hasGuard), todobook.WithReviewInputTool(false), todobook.WithReviewInputHost(s), todobook.WithReviewInputFacts(todobook.NewReviewFacts(todobook.WithReviewFactsBefore(t), todobook.WithReviewFactsVerdict(verdict), todobook.WithReviewFactsNote(note), todobook.WithReviewFactsReason(a.Reason), todobook.WithReviewFactsChecks(checks), todobook.WithReviewFactsGiven(a.Checks, a.Note), todobook.WithReviewFactsReworkKind(a.ReworkKind), todobook.WithReviewFactsQualityDefect(a.QualityDefect), todobook.WithReviewFactsDeferredScope(a.DeferredScope), todobook.WithReviewFactsFollowUpID(a.FollowUpTodoID), todobook.WithReviewFactsFollowUpMode(a.FollowUpMode), todobook.WithReviewFactsGapDisposition(leaderGapDisposition), todobook.WithReviewFactsModelLed(modelLed), todobook.WithReviewFactsReworkCap(reworkCap), todobook.WithReviewFactsReviewFallback(reviewFallback), todobook.WithReviewFactsAutoReviewID(leaderReviewID), todobook.WithReviewFactsAutoReviewRound(leaderReviewRound), todobook.WithReviewFactsAutoTaskRound(leaderTaskRound), todobook.WithReviewFactsAcceptDisposition(leaderDisposition), todobook.WithReviewFactsDelivery(delivery), todobook.WithReviewFactsReviewEvidence(reviewEvidence), todobook.WithReviewFactsAcceptedGaps(acceptedGaps), todobook.WithReviewFactsReviewer(lead.SessionID), todobook.WithReviewFactsStopCheck(reviewStopCheck(stillStopped)))))
 
 	leaderOutcome, err := s.commitTaskReview(ctx, leaderReviewInput)
 	v = leaderOutcome.Ledger()
 	changed = leaderOutcome.Changed()
+	followUpAdvisory += leaderOutcome.FollowUpNotice()
 	if closing != nil {
 		closing.expected = leaderOutcome.Expected()
 		closing.closed = leaderOutcome.Closed()
@@ -978,10 +985,10 @@ func (s *Service) leaderReview(ctx context.Context, lead todobook.TodoAgent, arg
 			s.oneShot.RevokeTodo(t.ID)
 			settleCancelledTask(ctx, s, t, lead.SessionID, note)
 			return fmt.Sprintf("Worker task %s is cancelled and closed; its conversation stays usable until its Agent is idle "+
-				"and the user has been inactive for 10 minutes, then it is stopped and archived (its terminal stays).", t.ID), nil
+				"and the user has been inactive for 10 minutes, then it is stopped and archived (its terminal stays).", t.ID) + followUpAdvisory, nil
 		}
 		return fmt.Sprintf("Worker task %s is accepted and closed; its agent is stopped once it stays still (its terminal stays).", t.ID) +
-			deliveryverify.UncheckedNotice(s.lang(ctx), reviewEvidence) + acceptedGaps.SkippedNote() + s.reworkReceipts(ctx, t, true), nil
+			followUpAdvisory + deliveryverify.UncheckedNotice(s.lang(ctx), reviewEvidence) + acceptedGaps.SkippedNote() + s.reworkReceipts(ctx, t, true), nil
 	case todobook.ReviewNeedsUser:
 		why := cmp.Or(clip(oneLine(a.Headline), 200), clip(oneLine(a.Reason), 200), clip(oneLine(note), 200))
 		if len(a.Options) > 0 {
@@ -1001,15 +1008,19 @@ func (s *Service) leaderReview(ctx context.Context, lead todobook.TodoAgent, arg
 		if over {
 			if overSafetyCap {
 				return fmt.Sprintf("Worker task %s was sent back %d times already (overall rework safety cap %d): it now waits for a decision, which went up to whoever handed "+
-					"you your task. Review it again once the answer reaches you.", t.ID, n, todobook.MaxTotalReworkRounds), nil
+					"you your task. Review it again once the answer reaches you.", t.ID, n, todobook.MaxTotalReworkRounds) + followUpAdvisory, nil
 			}
 			return fmt.Sprintf("Worker task %s was sent back %d times already: it now waits for a decision, which went up to whoever handed "+
-				"you your task. Review it again once the answer reaches you.", t.ID, n), nil
+				"you your task. Review it again once the answer reaches you.", t.ID, n) + followUpAdvisory, nil
 		}
 		return fmt.Sprintf("Worker task %s waits for a decision, which went up to whoever handed you your task. You are told what "+
-			"they decide; no card went to the user.", t.ID), nil
+			"they decide; no card went to the user.", t.ID) + followUpAdvisory, nil
 	}
-	return s.sendReviewRework(ctx, turn, t, v, "", true, note, checks)
+	reworkRes, reworkErr := s.sendReviewRework(ctx, turn, t, v, "", true, note, checks)
+	if reworkErr != nil {
+		return "", reworkErr
+	}
+	return reworkRes + followUpAdvisory, nil
 }
 
 // agentSupervisedSession: the open task agent machine/session works for is supervised by a task leader's agent.

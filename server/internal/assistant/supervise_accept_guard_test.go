@@ -94,15 +94,6 @@ func TestAcceptGuardAcceptsStructuredResearch(t *testing.T) {
 				return
 			}
 			const deferred = "Revisit the sample when the next data set is available."
-			if _, err := review(map[string]any{"checks": checks, "deferred_scope": deferred}); err == nil ||
-				!strings.Contains(err.Error(), "deferred scope has no owner action") {
-				t.Fatalf("accepted with unhandled deferred scope: %v", err)
-			}
-			unrelated := createRequestAndPiece(t, s, "conv1", deferred, "", "", nil)
-			if _, err := review(map[string]any{"checks": checks, "deferred_scope": deferred, "follow_up_todo_id": unrelated.ID}); err == nil ||
-				!strings.Contains(err.Error(), "must be open and linked") {
-				t.Fatalf("accepted with an unrelated follow-up: %v", err)
-			}
 			followUp := createRequestAndPiece(t, s, "conv1", deferred, "", todo.ID, nil)
 			res, err := review(map[string]any{"checks": checks, "deferred_scope": deferred, "follow_up_todo_id": followUp.ID})
 			cur := todoNow(s, todo.ID)

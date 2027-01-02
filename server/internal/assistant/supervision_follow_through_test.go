@@ -29,7 +29,7 @@ func TestReviewAdvisesOnUntrackedNextSteps(t *testing.T) {
 		{name: "reason", field: "reason", text: "建议下一步：" + batches, want: batches},             // i18n-ignore: captured report wording
 		{name: "agent final with unrelated follow-up", reply: "## Suggested next steps\n- " + shadow + "\n- " + batches, disposition: "link", want: batches, absent: shadow},
 		{name: "closed follow-up", field: "note", text: "Next step: " + shadow, disposition: "closed", want: shadow},
-		{name: "explicit decline", reply: "Next step: " + shadow, field: "note", text: "No follow-up: " + shadow, absent: "Follow-up needed"},
+		{name: "explicit decline", reply: "Next step: " + shadow, field: "note", text: "No follow-up: " + shadow, absent: "Suggested next steps"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			answer := "The report is ready.\n\n" + tc.reply
@@ -54,8 +54,8 @@ func TestReviewAdvisesOnUntrackedNextSteps(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tc.want != "" && (!strings.Contains(got, "Follow-up needed") || !strings.Contains(got, tc.want)) {
-				t.Fatalf("acceptance missed untracked next step %q: %s", tc.want, got)
+			if tc.want != "" && (!strings.Contains(got, "Suggested next steps noted") || !strings.Contains(got, tc.want) || strings.Contains(got, "No follow-up:")) {
+				t.Fatalf("acceptance next-step note mismatch for %q: %s", tc.want, got)
 			}
 			if tc.absent != "" && strings.Contains(got, tc.absent) {
 				t.Fatalf("recorded disposition was flagged: %s", got)

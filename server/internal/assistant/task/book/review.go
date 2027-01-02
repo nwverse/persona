@@ -45,8 +45,7 @@ type ReviewHost interface {
 	CanReviewLedger(context.Context, Todo, string, *Supervision) bool
 	VerifiedOwnerAutoReviewDecision(context.Context, Todo, string, time.Time) string
 	DeliveryHoldAcceptError(Todo, string, bool, bool, bool, string, string) error
-	AcceptMatterStep(context.Context, Todo, acceptgap.Disposition, bool, bool) error
-	ValidateFollowUpDisposition(context.Context, Todo, string, string) (Todo, error)
+	InspectFollowUpDisposition(context.Context, Todo, string, string) (Todo, bool, string)
 	ValidateCoveredByTarget(string, string) (Todo, error)
 	TaskWorkCurrent(string, time.Time) bool
 	TaskStartOnWay(string) bool
@@ -202,7 +201,7 @@ type ReviewOutcome struct {
 	carryFindings      bool
 	refusedErr         error
 	criteriaErr        error
-	followUpErr        error
+	followUpNotice     string
 	coverTargetErr     error
 	parkTargetErr      error
 	autoReviewErr      error
@@ -627,8 +626,8 @@ func (v ReviewOutcome) Expected() db.TodoReviewGuard { return v.expected }
 // RefusedErr is why the review was not recorded.
 func (v ReviewOutcome) RefusedErr() error { return v.refusedErr }
 
-// FollowUpErr returns FollowUpErr without exposing request storage.
-func (v ReviewOutcome) FollowUpErr() error { return v.followUpErr }
+// FollowUpNotice returns any non-blocking receipt reminder for optional follow-up arguments.
+func (v ReviewOutcome) FollowUpNotice() string { return v.followUpNotice }
 
 // JudgedDone returns JudgedDone without exposing request storage.
 func (v ReviewOutcome) JudgedDone() bool { return v.judgedDone }

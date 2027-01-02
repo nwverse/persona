@@ -8,283 +8,243 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-func TestValidateFollowUpArgs(t *testing.T) {
+func TestNormalizeOptionalFollowUp(t *testing.T) {
 	tests := []struct {
-		name      string
-		verdict   string
-		scope     string
-		followUp  string
-		mode      string
-		note      string
-		reason    string
-		wantError string
+		name         string
+		verdict      string
+		scope        string
+		followUp     string
+		mode         string
+		wantScope    string
+		wantFollowUp string
+		wantMode     string
+		wantAdvisory string
 	}{
 		{
-			name:    "legacy_unspecified_without_follow_up",
-			verdict: "accepted",
-			scope:   "Track later",
+			name:         "deferred_scope_alone_allowed_with_note",
+			verdict:      "accepted",
+			scope:        "Track later",
+			wantScope:    "Track later",
+			wantAdvisory: "without a linked follow_up_todo_id",
 		},
 		{
-			name:     "legacy_unspecified_with_follow_up",
-			verdict:  "accepted",
-			scope:    "Track later",
-			followUp: "todo_child",
+			name:         "follow_up_id_alone_allowed_without_deferred_scope",
+			verdict:      "accepted",
+			followUp:     " todo_child ",
+			wantFollowUp: "todo_child",
 		},
 		{
-			name:      "invalid_mode_rejected",
-			verdict:   "accepted",
-			scope:     "Fix display bug",
-			followUp:  "todo_child",
-			mode:      "later",
-			wantError: "follow_up_mode must be",
+			name:         "mode_alone_allowed_with_note",
+			verdict:      "accepted",
+			mode:         " Scheduled ",
+			wantMode:     taskapp.FollowUpModeScheduled,
+			wantAdvisory: `follow_up_mode "scheduled" was recorded without a linked follow_up_todo_id`,
 		},
 		{
-			name:      "mode_on_non_accepted_rejected",
-			verdict:   "parked",
-			scope:     "Fix display bug",
-			followUp:  "todo_child",
-			mode:      taskapp.FollowUpModeDecide,
-			wantError: "apply to accepted only",
-		},
-		{
-			name:      "mode_requires_deferred_scope",
-			verdict:   "accepted",
-			mode:      taskapp.FollowUpModeDecide,
-			wantError: "follow_up_mode requires deferred_scope",
-		},
-		{
-			name:      "decide_requires_follow_up_id",
-			verdict:   "accepted",
-			scope:     "Decide whether to fix model label bug",
-			mode:      taskapp.FollowUpModeDecide,
-			wantError: "follow_up_mode decide requires follow_up_todo_id",
-		},
-		{
-			name:      "fix_now_requires_follow_up_id",
-			verdict:   "accepted",
-			scope:     "Repair model label bug",
-			mode:      taskapp.FollowUpModeFixNow,
-			wantError: "follow_up_mode fix_now requires follow_up_todo_id",
-		},
-		{
-			name:      "scheduled_requires_follow_up_id",
-			verdict:   "accepted",
-			scope:     "Re-check after release",
-			mode:      taskapp.FollowUpModeScheduled,
-			wantError: "follow_up_mode scheduled requires follow_up_todo_id",
-		},
-		{
-			name:      "done_without_follow_up_requires_evidence",
+			name:      "done_mode_without_follow_up_needs_no_note",
 			verdict:   "accepted",
 			scope:     "Verify fix",
 			mode:      taskapp.FollowUpModeDone,
-			wantError: "requires completion evidence",
+			wantScope: "Verify fix",
+			wantMode:  taskapp.FollowUpModeDone,
 		},
 		{
-			name:    "done_without_follow_up_with_note_passes",
-			verdict: "accepted",
-			scope:   "Verify fix",
-			mode:    taskapp.FollowUpModeDone,
-			note:    "Resolved and verified in the same run.",
-		},
-		{
-			name:      "dropped_without_follow_up_requires_rationale",
+			name:      "dropped_mode_without_follow_up_needs_no_note",
 			verdict:   "accepted",
 			scope:     "Optional cleanup",
 			mode:      taskapp.FollowUpModeDropped,
-			wantError: "requires a no-action rationale",
+			wantScope: "Optional cleanup",
+			wantMode:  taskapp.FollowUpModeDropped,
 		},
 		{
-			name:    "dropped_without_follow_up_with_reason_passes",
-			verdict: "accepted",
-			scope:   "Optional cleanup",
-			mode:    taskapp.FollowUpModeDropped,
-			reason:  "No follow-up: out of scope for this release.",
+			name:         "unknown_mode_cleared_and_noted",
+			verdict:      "accepted",
+			scope:        "Fix display bug",
+			followUp:     "todo_child",
+			mode:         "later",
+			wantScope:    "Fix display bug",
+			wantFollowUp: "todo_child",
+			wantMode:     "",
+			wantAdvisory: `unrecognized follow_up_mode "later" was ignored`,
 		},
 		{
-			name:     "decide_with_scope_and_id_passes_arg_check",
-			verdict:  "accepted",
-			scope:    "Decide whether to fix Web model label",
-			followUp: "todo_child",
-			mode:     taskapp.FollowUpModeDecide,
+			name:         "non_accepted_clears_follow_up_fields_and_notes",
+			verdict:      "parked",
+			scope:        "Fix display bug",
+			followUp:     "todo_child",
+			mode:         taskapp.FollowUpModeDecide,
+			wantAdvisory: "apply to accepted reviews only and were ignored",
+		},
+		{
+			name:         "complete_decide_combination_has_no_note",
+			verdict:      "accepted",
+			scope:        "Decide whether to fix Web model label",
+			followUp:     "todo_child",
+			mode:         taskapp.FollowUpModeDecide,
+			wantScope:    "Decide whether to fix Web model label",
+			wantFollowUp: "todo_child",
+			wantMode:     taskapp.FollowUpModeDecide,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := taskapp.ValidateFollowUpArgs(tc.verdict, tc.scope, tc.followUp, tc.mode, tc.note, tc.reason)
-			if tc.wantError == "" {
-				if err != nil {
-					t.Fatalf("unexpected error: %v", err)
+			scope, id, mode, advisory := taskapp.NormalizeOptionalFollowUp(tc.verdict, tc.scope, tc.followUp, tc.mode)
+			if scope != tc.wantScope || id != tc.wantFollowUp || mode != tc.wantMode {
+				t.Fatalf("got (%q, %q, %q), want (%q, %q, %q)", scope, id, mode, tc.wantScope, tc.wantFollowUp, tc.wantMode)
+			}
+			if tc.wantAdvisory == "" {
+				if advisory != "" {
+					t.Fatalf("unexpected advisory: %q", advisory)
 				}
 				return
 			}
-			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
-				t.Fatalf("err = %v, want substring %q", err, tc.wantError)
+			if !strings.Contains(advisory, tc.wantAdvisory) {
+				t.Fatalf("advisory = %q, want substring %q", advisory, tc.wantAdvisory)
 			}
 		})
 	}
 }
 
-func TestValidateFollowUpDisposition(t *testing.T) {
+func TestFollowUpLinkAdvisory(t *testing.T) {
 	type state struct {
-		found, linked, closed, cancelled, failedStart bool
-		openDecision, answeredDecision                bool
-		activeAgent, hasPlan, activeSup               bool
-		scheduleTime, activeParkWait                  bool
+		found, linked, isParent, closed, cancelled, failedStart bool
+		openDecision, answeredDecision                          bool
+		activeAgent, hasPlan, activeSup                         bool
+		scheduleTime, activeParkWait                            bool
 	}
 	bareOpen := state{found: true, linked: true}
 
 	tests := []struct {
-		name      string
-		mode      string
-		s         state
-		wantError string
+		name       string
+		followUpID string
+		mode       string
+		s          state
+		wantNote   string
 	}{
 		{
-			name: "legacy_open_linked_passes",
-			mode: "",
-			s:    bareOpen,
+			name:       "empty_follow_up_id_has_no_note",
+			followUpID: "",
+			s:          bareOpen,
 		},
 		{
-			name:      "legacy_closed_refused",
-			mode:      "",
-			s:         state{found: true, linked: true, closed: true},
-			wantError: "must be open and linked",
+			name:       "self_reference_notes",
+			followUpID: "todo_parent",
+			s:          bareOpen,
+			wantNote:   "points to this task itself",
 		},
 		{
-			name:      "unlinked_always_refused",
-			mode:      taskapp.FollowUpModeDecide,
-			s:         state{found: true, linked: false, openDecision: true},
-			wantError: "must be open and linked",
+			name:       "missing_todo_notes",
+			followUpID: "todo_missing",
+			s:          state{found: false},
+			wantNote:   "was not found",
 		},
 		{
-			name:      "decide_refuses_bare_open_inert_todo",
-			mode:      taskapp.FollowUpModeDecide,
-			s:         bareOpen,
-			wantError: "not a bare open to-do",
+			name:       "parent_link_accepted_without_unlinked_note",
+			followUpID: "todo_root",
+			s:          state{found: true, isParent: true},
 		},
 		{
-			name:      "decide_refuses_schedule_only_without_decision",
-			mode:      taskapp.FollowUpModeDecide,
-			s:         state{found: true, linked: true, scheduleTime: true},
-			wantError: "needs_user decision",
+			name:       "unlinked_todo_notes",
+			followUpID: "todo_other",
+			mode:       taskapp.FollowUpModeDecide,
+			s:          state{found: true, linked: false, openDecision: true},
+			wantNote:   "not linked",
 		},
 		{
-			name: "decide_accepts_open_answerable_decision",
-			mode: taskapp.FollowUpModeDecide,
-			s:    state{found: true, linked: true, openDecision: true},
+			name:       "legacy_open_linked_has_no_note",
+			followUpID: "todo_child",
+			s:          bareOpen,
 		},
 		{
-			name: "decide_accepts_owner_answered_decision",
-			mode: taskapp.FollowUpModeDecide,
-			s:    state{found: true, linked: true, answeredDecision: true},
+			name:       "legacy_closed_notes",
+			followUpID: "todo_child",
+			s:          state{found: true, linked: true, closed: true},
+			wantNote:   "already closed",
 		},
 		{
-			name:      "fix_now_refuses_bare_open_todo",
-			mode:      taskapp.FollowUpModeFixNow,
-			s:         bareOpen,
-			wantError: "not an inert open to-do",
+			name:       "decide_without_decision_notes",
+			followUpID: "todo_child",
+			mode:       taskapp.FollowUpModeDecide,
+			s:          bareOpen,
+			wantNote:   "no needs_user decision yet",
 		},
 		{
-			name: "fix_now_accepts_active_agent",
-			mode: taskapp.FollowUpModeFixNow,
-			s:    state{found: true, linked: true, activeAgent: true},
+			name:       "decide_with_open_decision_clean",
+			followUpID: "todo_child",
+			mode:       taskapp.FollowUpModeDecide,
+			s:          state{found: true, linked: true, openDecision: true},
 		},
 		{
-			name: "fix_now_accepts_linked_plan",
-			mode: taskapp.FollowUpModeFixNow,
-			s:    state{found: true, linked: true, hasPlan: true},
+			name:       "fix_now_without_work_notes",
+			followUpID: "todo_child",
+			mode:       taskapp.FollowUpModeFixNow,
+			s:          bareOpen,
+			wantNote:   "no active Agent, plan, or supervision yet",
 		},
 		{
-			name: "fix_now_accepts_active_supervision",
-			mode: taskapp.FollowUpModeFixNow,
-			s:    state{found: true, linked: true, activeSup: true},
+			name:       "fix_now_with_active_agent_clean",
+			followUpID: "todo_child",
+			mode:       taskapp.FollowUpModeFixNow,
+			s:          state{found: true, linked: true, activeAgent: true},
 		},
 		{
-			name: "fix_now_accepts_completed_repair",
-			mode: taskapp.FollowUpModeFixNow,
-			s:    state{found: true, linked: true, closed: true},
+			name:       "scheduled_without_time_notes",
+			followUpID: "todo_child",
+			mode:       taskapp.FollowUpModeScheduled,
+			s:          bareOpen,
+			wantNote:   "no reminder/due time or active wait yet",
 		},
 		{
-			name:      "fix_now_refuses_cancelled_todo",
-			mode:      taskapp.FollowUpModeFixNow,
-			s:         state{found: true, linked: true, closed: true, cancelled: true},
-			wantError: "cancelled or failed-start",
+			name:       "scheduled_with_due_time_clean",
+			followUpID: "todo_child",
+			mode:       taskapp.FollowUpModeScheduled,
+			s:          state{found: true, linked: true, scheduleTime: true},
 		},
 		{
-			name:      "scheduled_refuses_unscheduled_open_todo",
-			mode:      taskapp.FollowUpModeScheduled,
-			s:         bareOpen,
-			wantError: "not an unscheduled open to-do",
+			name:       "done_on_open_todo_notes",
+			followUpID: "todo_child",
+			mode:       taskapp.FollowUpModeDone,
+			s:          bareOpen,
+			wantNote:   "not completed yet",
 		},
 		{
-			name: "scheduled_accepts_reminder_or_due_time",
-			mode: taskapp.FollowUpModeScheduled,
-			s:    state{found: true, linked: true, scheduleTime: true},
+			name:       "done_on_completed_todo_clean",
+			followUpID: "todo_child",
+			mode:       taskapp.FollowUpModeDone,
+			s:          state{found: true, linked: true, closed: true},
 		},
 		{
-			name: "scheduled_accepts_active_park_wait",
-			mode: taskapp.FollowUpModeScheduled,
-			s:    state{found: true, linked: true, activeParkWait: true},
+			name:       "dropped_on_open_todo_notes",
+			followUpID: "todo_child",
+			mode:       taskapp.FollowUpModeDropped,
+			s:          bareOpen,
+			wantNote:   "still open",
 		},
 		{
-			name:      "scheduled_refuses_closed_todo",
-			mode:      taskapp.FollowUpModeScheduled,
-			s:         state{found: true, linked: true, closed: true, scheduleTime: true},
-			wantError: "remain open",
-		},
-		{
-			name:      "done_refuses_open_todo",
-			mode:      taskapp.FollowUpModeDone,
-			s:         bareOpen,
-			wantError: "to be completed",
-		},
-		{
-			name:      "done_refuses_cancelled_todo",
-			mode:      taskapp.FollowUpModeDone,
-			s:         state{found: true, linked: true, closed: true, cancelled: true},
-			wantError: "to be completed",
-		},
-		{
-			name: "done_accepts_completed_follow_up",
-			mode: taskapp.FollowUpModeDone,
-			s:    state{found: true, linked: true, closed: true},
-		},
-		{
-			name:      "dropped_refuses_open_todo",
-			mode:      taskapp.FollowUpModeDropped,
-			s:         bareOpen,
-			wantError: "not left open",
-		},
-		{
-			name: "dropped_accepts_cancelled_follow_up",
-			mode: taskapp.FollowUpModeDropped,
-			s:    state{found: true, linked: true, closed: true, cancelled: true},
-		},
-		{
-			name: "dropped_accepts_closed_with_owner_decision",
-			mode: taskapp.FollowUpModeDropped,
-			s:    state{found: true, linked: true, closed: true, answeredDecision: true},
+			name:       "dropped_on_cancelled_todo_clean",
+			followUpID: "todo_child",
+			mode:       taskapp.FollowUpModeDropped,
+			s:          state{found: true, linked: true, closed: true, cancelled: true},
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := taskapp.ValidateFollowUpDisposition(
-				tc.mode, "todo_parent", "todo_child",
-				tc.s.found, tc.s.linked, tc.s.closed, tc.s.cancelled, tc.s.failedStart,
+			got := taskapp.FollowUpLinkAdvisory(
+				tc.mode, "todo_parent", tc.followUpID,
+				tc.s.found, tc.s.linked, tc.s.isParent, tc.s.closed, tc.s.cancelled, tc.s.failedStart,
 				tc.s.openDecision, tc.s.answeredDecision,
 				tc.s.activeAgent, tc.s.hasPlan, tc.s.activeSup,
 				tc.s.scheduleTime, tc.s.activeParkWait,
 			)
-			if tc.wantError == "" {
-				if err != nil {
-					t.Fatalf("unexpected error: %v", err)
+			if tc.wantNote == "" {
+				if got != "" {
+					t.Fatalf("unexpected note: %q", got)
 				}
 				return
 			}
-			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
-				t.Fatalf("err = %v, want substring %q", err, tc.wantError)
+			if !strings.Contains(got, tc.wantNote) {
+				t.Fatalf("got = %q, want substring %q", got, tc.wantNote)
 			}
 		})
 	}

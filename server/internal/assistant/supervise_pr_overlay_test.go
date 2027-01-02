@@ -617,17 +617,16 @@ func TestAcceptedReviewDeferredScope(t *testing.T) {
 			cur := todoNow(s, todo.ID)
 			ask, hasAsk := s.accept.Ask(todo.ID)
 			switch route {
-			case "bare", "unlinked", "closed", "user_check":
-				if err == nil {
-					t.Fatalf("accepted with deferred scope and no owner action: %s", result)
+			case "bare", "unlinked", "closed":
+				if err != nil || cur.DoneAt == nil || cur.Supervision.State != todobook.ReviewAccepted {
+					t.Fatalf("%s optional follow-up was refused: %s, %v", route, result, err)
 				}
-				for _, want := range []string{"deferred scope", "needs_user", "linked follow-up to-do"} {
-					if !strings.Contains(err.Error(), want) {
-						t.Errorf("refusal omits %q: %v", want, err)
-					}
+				if !strings.Contains(result, "Note:") {
+					t.Fatalf("%s optional follow-up missed receipt reminder: %s", route, result)
 				}
-				if cur.DoneAt != nil || cur.Supervision.State != todobook.ReviewPending || len(cur.Supervision.Reviews) != 0 || hasAsk {
-					t.Fatalf("refusal changed the to-do or created an ask: %+v, %+v", cur.Supervision, ask)
+			case "user_check":
+				if err != nil || cur.DoneAt != nil || cur.Supervision.State != todobook.ReviewUserCheck || !strings.Contains(result, "without a linked follow_up_todo_id") {
+					t.Fatalf("user_check deferred scope failed: %s, %v", result, err)
 				}
 			case "follow-up", "after-only":
 				if err != nil || cur.DoneAt == nil || cur.Supervision.State != todobook.ReviewAccepted {

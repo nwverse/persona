@@ -766,24 +766,6 @@ func TestMatterWatchPostgres(t *testing.T) {
 	heldBack(supervisequeue.SigOrphaned, "", "violation", "escalated")
 }
 
-func TestMatterAcceptancePostgres(t *testing.T) {
-	e, st := topologyPostgres(t)
-	s, ctx := e.s, t.Context()
-	root := createRequestAndPiece(t, s, "lead", "Work", "", "", nil)
-	step := createRequestAndPiece(t, s, "lead", "Step", "", root.ID, nil)
-	accept := func() error { return s.acceptMatterStep(ctx, step, acceptanceGapDisposition{}, false, false) }
-	if accept() == nil {
-		t.Fatal("missing continuation")
-	}
-	var id string
-	mustDo(t, st.QueryRow(ctx, `INSERT INTO supervised_jobs(id,supervisor_id,todo_id,title,probe_kind,probe_target,dedup_key,observed_state)
- VALUES ('job','lead',$1,'Sync','builtin','target','key','running') RETURNING id`, root.ID).Scan(&id))
-	mustDo(t, accept())
-	if err := st.QueryRow(ctx, "UPDATE supervised_jobs SET shadow=true WHERE id=$1 RETURNING id", id).Scan(&id); err != nil || accept() == nil {
-		t.Fatal("shadow job", err)
-	}
-}
-
 func TestMatterContextPostgres(t *testing.T) {
 	e, st := topologyPostgres(t)
 	s, ctx := e.s, t.Context()

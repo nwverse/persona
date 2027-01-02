@@ -93,6 +93,17 @@ Review your direct task_plan workers. accepted requires one met check with evide
     "recommend": {
       "type": "string",
       "description": "needs_user: the option you recommend"
+    },
+    "deferred_scope": {
+      "type": "string",
+      "maxLength": 600
+    },
+    "follow_up_todo_id": {
+      "type": "string"
+    },
+    "follow_up_mode": {
+      "type": "string",
+      "enum": ["done", "fix_now", "decide", "scheduled", "dropped"]
     }
   }
 }
