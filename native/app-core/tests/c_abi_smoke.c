@@ -4436,6 +4436,67 @@ static void check_chat_projections(const char *fixtures, const char *manifest_pa
     jfree(manifest);
 }
 
+/* The host resolves local days before it invokes this client. The manifest pins fixture
+ * names separately from those expanded requests; none of the answers cross the ABI. */
+static void check_due_decay_scroll(const char *path) {
+    static const struct {
+        const char *suite, *key;
+        size_t count;
+        Projection project;
+    } suites[] = {
+        {"due_board", "due", 9, persona_core_project_due_groups},
+        {"due_personal", "due", 9, persona_core_project_due_groups},
+        {"due_calendar", "due", 9, persona_core_project_due_groups},
+        {"due_join", "due", 9, persona_core_project_due_groups},
+        {"due_fallback", "due", 9, persona_core_project_due_groups},
+        {"due_wait", "wait", 9, persona_core_project_due_groups},
+        {"stats", "stats", 4, persona_core_project_attention_decay},
+        {"policy", "policy", 11, persona_core_project_attention_decay},
+        {"decode", "valid", 9, persona_core_project_screen_input},
+        {"encode", "valid", 9, persona_core_project_screen_input},
+        {"invalid", "invalid", 6, persona_core_project_screen_input},
+    };
+    JValue *doc = load_json(path);
+    const JValue *all = jget(doc, "cases"), *manifest = jget(doc, "manifest");
+    if (jcount(doc) != 2 || jcount(all) != sizeof(suites) / sizeof(*suites) || jcount(manifest) != 6)
+        fail("due_decay_scroll", "manifest", "wrong suite set");
+    for (size_t s = 0; s < sizeof(suites) / sizeof(*suites); ++s) {
+        const char *suite = suites[s].suite;
+        const JValue *rows = jget(all, suite), *names = jget(manifest, suites[s].key);
+        if (!ordered_manifest_matches(rows, names, suites[s].count)) {
+            fail("due_decay_scroll", suite, "incomplete or reordered manifest");
+            continue;
+        }
+        reject_swapped_names("due_decay_scroll", suite, rows, names);
+        Projection project = suites[s].project;
+        size_t matched = 0;
+        for (size_t i = 0; i < jcount(rows); ++i) {
+            const JValue *row = jat(rows, i), *want = jget(row, "expected");
+            JValue *got = project_case(project, jget(row, "input"));
+            const char *name = jstr(jat(names, i));
+            if (!got || !want || !jequal(got, want)) fail(suite, name, "complete result mismatch");
+            else matched++;
+            if (i == 0 && got && want) {
+                JValue *wrong = want->kind == J_OBJECT ? jclone(want) : jstring("not the expected scalar");
+                if (!wrong || (wrong->kind == J_OBJECT && !jset(wrong, "unexpected", jbool_value(1))) || jequal(got, wrong))
+                    fail(suite, name, "wrong answer not detected");
+                jfree(wrong);
+            }
+            jfree(got);
+        }
+        printf("c-abi: %s %zu/%zu complete results\n", suite, matched, suites[s].count);
+        if (s > 0 && suites[s-1].project == project) continue;
+        check_display_errors(project, suite);
+        PersonaCoreBytes bad = project(NULL, 1);
+        if (bad.data || bad.length || bad.capacity) fail(suite, "null", "accepted null with nonzero length");
+        persona_core_bytes_free(bad);
+    }
+    expect_empty(persona_core_project_due_groups, "due", "missing clock", "{\"operation\":\"wait\",\"tried\":1}");
+    expect_empty(persona_core_project_attention_decay, "policy", "missing notice", "{\"policy\":{\"config\":{},\"stats\":[]}}");
+    expect_empty(persona_core_project_screen_input, "scroll", "invalid hex", "{\"operation\":\"decode\",\"hex\":\"xx\"}");
+    jfree(doc);
+}
+
 static void check_todo_comments_map(const char *manifest_path) {
     static const ReplaySuite suites[] = {
         {"outcome", 24, persona_core_project_todo_writes},
@@ -4455,7 +4516,7 @@ static void check_todo_comments_map(const char *manifest_path) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 28) {
+    if (argc != 29) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
@@ -4465,6 +4526,7 @@ int main(int argc, char **argv) {
                         "<to-do counts, preference scope and file types manifest> <rewind edit manifest> "
                         "<graph layout, minutes wait and prompt cache manifest> <agent summaries manifest> "
                         "<session, provider and Inbox sources manifest> <chat projections manifest> "
+                        "<due, decay and scroll manifest> "
                         "<to-do writes, comments and map tiles manifest>\n");
         return 2;
     }
@@ -4493,6 +4555,7 @@ int main(int argc, char **argv) {
         "todo-counts/todo_counts.json", "pref-scope/cases.json",
         "rewind-edit/eligibility.json", "rewind-edit/rewind_points.json", "rewind-edit/branch_view.json",
         "graph-layout/cases.json", "minutes-wait/cases.json", "prompt-cache/cases.json",
+        "due-groups/cases.json", "attention-decay/cases.json", "attention-decay-policy/cases.json", "screen-input/records.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
         "agent-bots/rows.json", "agent-bots/order.json", "agent-bots/chats.json", "attention/cases.json",
@@ -4544,7 +4607,8 @@ int main(int argc, char **argv) {
     check_agent_summaries(argv[1], argv[24]);
     check_session_provider_inbox(argv[25]);
     check_chat_projections(argv[1], argv[26]);
-    check_todo_comments_map(argv[27]);
+    check_due_decay_scroll(argv[27]);
+    check_todo_comments_map(argv[28]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();

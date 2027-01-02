@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -52,7 +53,7 @@ func (s *matterIntegrationStore) OpenTaskPlans(context.Context) ([]db.TaskPlanRo
 	return nil, nil
 }
 
-func (s *matterIntegrationStore) A2AWaitingParticipants(context.Context, []db.A2AParticipant) ([]db.A2AParticipant, error) {
+func (s *matterIntegrationStore) A2AWaitingParticipants(context.Context, []assistantwire.A2AParticipant) ([]assistantwire.A2AParticipant, error) {
 	return nil, nil
 }
 

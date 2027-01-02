@@ -20,7 +20,7 @@ func TestMigrationStartKeepsBatchAfterAdvanceWriteFailure(t *testing.T) {
 		base.MemStore().FailPuts(injected)
 		return key.Accepted(proto.SwitchHandoff)
 	}}
-	component := New(chatHost{fakeHost{base}, switches})
+	component := New(fakeHost{base}, testOpts(switches)...)
 	report, err := component.Start(t.Context(), ConversationsSwitchArgs{
 		Machine: "server", TargetMachine: "box", ConversationIDs: []string{"side"},
 		Launcher: proto.ExternalLauncherPrefix + strings.Repeat("a", 32),
@@ -45,7 +45,7 @@ func TestMigrationStartAndNativeRestoreUseProductionResolver(t *testing.T) {
 		SessionID: "side", Assistant: true, MachineID: "server", Status: proto.StatusIdle,
 	})
 	switches := newStatefulSingleSwitch()
-	component := New(chatHost{fakeHost: fakeHost{FakeBase: base}, switches: switches})
+	component := New(fakeHost{FakeBase: base}, testOpts(switches)...)
 	var calls atomic.Int32
 	resolver := func(_ context.Context, machine, id string) (proto.Session, error) {
 		calls.Add(1)

@@ -44,7 +44,7 @@ func TestBatchParallelStatus(t *testing.T) {
 				return k.CancelLost()
 			}
 		}}
-		c := New(chatHost{fakeHost{platformtest.NewBase(t)}, observer})
+		c := New(fakeHost{platformtest.NewBase(t)}, testOpts(observer)...)
 		var state ConversationSwitchState
 		original := queuedBatch("original", "one")
 		original.Items[0].Outcome = Switching
@@ -116,7 +116,7 @@ func TestBatchPolicyReentry(t *testing.T) {
 			}
 			return k.CancelLost()
 		}}
-		c = New(chatHost{fakeHost{platformtest.NewBase(t)}, observer}, policy)
+		c = New(fakeHost{platformtest.NewBase(t)}, testOpts(observer, WithPolicies(policy))...)
 		var state ConversationSwitchState
 		submit(t, c, &state, queuedBatch("first", "one"))
 		if err := c.Advance(t.Context(), &state); err != nil {
@@ -153,7 +153,7 @@ func TestBatchWakeAfterDelayedCommit(t *testing.T) {
 		base := platformtest.NewBase(t)
 		store := delayedCommit{base.MemStore(), make(chan struct{}), make(chan struct{})}
 		observer := batchObserver{observe: func(k OperationKey) Receipt { return k.Accepted(proto.SwitchHandoff) }}
-		c := New(chatHost{fakeHost{base}, observer})
+		c := New(fakeHost{base}, testOpts(observer)...)
 		var original ConversationSwitchState
 		submit(t, c, &original, queuedBatch("first", "one"))
 		base.SetStore(store)
@@ -181,7 +181,7 @@ func TestBatchWakeAfterDelayedCommit(t *testing.T) {
 func TestBatchAdvanceWriteFailure(t *testing.T) {
 	base := platformtest.NewBase(t)
 	observer := batchObserver{observe: func(k OperationKey) Receipt { return k.Accepted(proto.SwitchHandoff) }}
-	c := New(chatHost{fakeHost{base}, observer})
+	c := New(fakeHost{base}, testOpts(observer)...)
 	var state ConversationSwitchState
 	submit(t, c, &state, queuedBatch("first", "one"))
 	injected := errors.New("commit failed")
@@ -226,7 +226,7 @@ func TestBatchConcurrentRotationStart(t *testing.T) {
 		base := platformtest.NewBase(t)
 		base.SetSessions("server", proto.Session{SessionID: "one", Assistant: true})
 		r := &rotationSwitch{started: make(chan struct{}), resume: make(chan struct{})}
-		c := New(chatHost{fakeHost{base}, r})
+		c := New(fakeHost{base}, testOpts(r)...)
 		batch := queuedBatch("rotate", "one")
 		batch.AutoFresh = &ConversationSwitchAutoFresh{}
 		batch.Items[0].FreshSegment = true
@@ -382,7 +382,7 @@ func TestLogicalRoutesBeginThroughConversationSwitch(t *testing.T) {
 
 	base2 := platformtest.NewBase(t)
 	sw := newStatefulSingleSwitch()
-	comp := New(chatHost{fakeHost: fakeHost{base2}, switches: sw})
+	comp := New(fakeHost{base2}, testOpts(sw)...)
 	comp.LogicalRoutes()
 	mux := http.NewServeMux()
 	for _, pattern := range base2.Patterns() {
@@ -449,7 +449,7 @@ func TestSingleConversationConcurrentSwitchCancelAndObserveRecovery(t *testing.T
 		base := platformtest.NewBase(t)
 		base.SetSessions("server", proto.Session{SessionID: "one", Assistant: true, Launcher: "claude", Status: proto.StatusIdle})
 		sw := newStatefulSingleSwitch()
-		c := New(chatHost{fakeHost: fakeHost{base}, switches: sw})
+		c := New(fakeHost{base}, testOpts(sw)...)
 
 		forward := ConversationSwitchBatch{
 			ID: "fwd",
@@ -515,7 +515,7 @@ func TestSingleConversationConcurrentSwitchCancelAndObserveRecovery(t *testing.T
 		wg.Wait()
 
 		// Simulate crash-restart: a brand-new Component on the same store and ConversationSwitch recovers via Observe.
-		restarted := New(chatHost{fakeHost: fakeHost{base}, switches: sw})
+		restarted := New(fakeHost{base}, testOpts(sw)...)
 		recovered, err := restarted.Refresh(ctx)
 		if err != nil {
 			t.Fatalf("iter %d: restarted refresh: %v", iter, err)

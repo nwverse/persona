@@ -29,7 +29,7 @@ func TestConversationSwitchFreshSegmentToolSchema(t *testing.T) {
 }
 
 func TestFreshSegmentRechecksTheTurnBeforeHandoff(t *testing.T) {
-	c := New(fakeHost{})
+	c := New(fakeHost{}, WithExecutionObserver(func() ExecutionObserver { return fakeObserver{} }))
 	item := ConversationSwitchItem{FreshSegment: true, Outcome: Queued}
 	row := proto.Session{Status: proto.StatusWorking, State: proto.StateWorking}
 	if got, _ := c.readiness(&item, row); got != Queued {
@@ -49,22 +49,12 @@ func TestFreshSegmentRechecksTheTurnBeforeHandoff(t *testing.T) {
 	}
 }
 
-type blockedReadinessHost struct {
-	fakeHost
-	blocked  bool
-	needsYou bool
-}
-
-func (h blockedReadinessHost) ConversationSwitchBlocked(string, string, proto.Session, bool) (bool, bool) {
-	return h.blocked, h.needsYou
-}
-
 func TestFreshSegmentReadinessReasons(t *testing.T) {
 	base := proto.Session{Status: proto.StatusIdle, State: proto.StateIdle}
 	for _, tc := range []struct {
 		name   string
 		row    proto.Session
-		host   blockedReadinessHost
+		obs    fakeObserver
 		want   string
 		reason string
 	}{
@@ -77,15 +67,14 @@ func TestFreshSegmentReadinessReasons(t *testing.T) {
 			return r
 		}(), want: Refused, reason: ReasonPendingSwitch},
 		{name: "unknown state", row: func() proto.Session { r := base; r.State = proto.StateUnknown; return r }(), want: Refused, reason: ReasonUnknown},
-		{name: "pending interaction from host", row: base, host: blockedReadinessHost{blocked: true, needsYou: true}, want: Refused, reason: ReasonNeedsYou},
-		{name: "blocked", row: base, host: blockedReadinessHost{blocked: true}, want: Refused, reason: ReasonBlocked},
+		{name: "pending interaction from host", row: base, obs: fakeObserver{blocked: true, needsYou: true}, want: Refused, reason: ReasonNeedsYou},
+		{name: "blocked", row: base, obs: fakeObserver{blocked: true}, want: Refused, reason: ReasonBlocked},
 		{name: "offline state with stale working status", row: proto.Session{Status: proto.StatusWorking, State: proto.StateOffline}, want: Ready},
 		{name: "unavailable status", row: proto.Session{Status: proto.StatusInterrupted, State: proto.StateIdle}, want: Refused, reason: ReasonStateUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := tc.host
-			h.fakeHost = fakeHost{}
-			c := New(h)
+			obs := tc.obs
+			c := New(fakeHost{}, WithExecutionObserver(func() ExecutionObserver { return obs }))
 			item := ConversationSwitchItem{FreshSegment: true}
 			got, reason := c.readiness(&item, tc.row)
 			if got != tc.want || reason != tc.reason {
