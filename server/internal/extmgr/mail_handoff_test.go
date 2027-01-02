@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/accountstore"
 	"github.com/nwverse/persona/server/internal/connector/conformance/mailtest"
 	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/db"
@@ -190,7 +191,7 @@ func TestMailStandardHandoffPostgres(t *testing.T) {
 	must(err)
 	pw, err := h.secret.Seal("secret")
 	must(err)
-	must(store.ReplaceMailAccounts(ctx, []mailwire.AccountRow{{ID: "acc1", Email: "me@example.com", Data: data, PasswordEnc: pw}}))
+	must(accountstore.NewFromDB(store).ReplaceMailAccounts(ctx, []mailwire.AccountRow{{ID: "acc1", Email: "me@example.com", Data: data, PasswordEnc: pw}}))
 	must(store.PutSetting(ctx, connectorSettingsKey, connectorSettings{Archive: map[string]bool{id: true}, Inbox: map[string]bool{id: false}}))
 	lease, err := store.AcquireManagerWriterLease(ctx, "retired-backfill-test", 15*time.Minute)
 	must(err)
@@ -248,7 +249,7 @@ func TestMailStandardHandoffPostgres(t *testing.T) {
 		if code, out := call(t, h.routes(), "GET", "/api/v1/mail/accounts", h.cfg.Token, ""); code != 200 || !strings.Contains(fmt.Sprint(out), "acc1") || strings.Contains(fmt.Sprint(out), "secret") {
 			t.Fatalf("old route %d", code)
 		}
-		rows, err := store.MailAccounts(ctx)
+		rows, err := accountstore.NewFromDB(store).MailAccounts(ctx)
 		must(err)
 		if len(rows) != 1 || rows[0].PasswordEnc != pw {
 			t.Fatal("changed sealed credential")
@@ -489,7 +490,7 @@ func TestMailFreshOfficialRuntimeAdmissionIsScoped(t *testing.T) {
 	must(err)
 	connEnc, err := h.secret.Seal(connectorSecret)
 	must(err)
-	must(store.ReplaceMailAccounts(ctx, []mailwire.AccountRow{{
+	must(accountstore.NewFromDB(store).ReplaceMailAccounts(ctx, []mailwire.AccountRow{{
 		ID: "legacy", Email: "legacy@example.com", Data: json.RawMessage(`{"id":"legacy","email":"legacy@example.com"}`),
 		PasswordEnc: pw, OAuthEnc: oauthEnc,
 	}}))
@@ -571,19 +572,19 @@ func TestMailFreshOfficialRuntimeAdmissionIsScoped(t *testing.T) {
 
 	// The scope-bound store is empty even though the legacy table, Microsoft setting and connector secret exist.
 	scope := db.ExtensionInstallationScope(p.Record.StorageKey(), p.Record.InstalledAt)
-	scoped, err := store.ForInstallation(scope)
+	scoped, err := accountstore.NewFromDB(store).ForInstallation(scope)
 	must(err)
 	scopedRows, err := scoped.MailAccounts(ctx)
 	must(err)
 	if len(scopedRows) != 0 {
 		t.Fatalf("fresh scope saw legacy accounts: %+v", scopedRows)
 	}
-	found, enc, err := store.MailClientSettingScoped(ctx, scope)
+	found, enc, err := accountstore.NewFromDB(store).MailClientSettingScoped(ctx, scope)
 	must(err)
 	if found || enc != "" {
 		t.Fatalf("fresh scope saw the legacy Microsoft setting: %q", enc)
 	}
-	legacyRows, err := store.MailAccounts(ctx)
+	legacyRows, err := accountstore.NewFromDB(store).MailAccounts(ctx)
 	must(err)
 	if len(legacyRows) != 1 || legacyRows[0].ID != "legacy" || legacyRows[0].PasswordEnc != pw || legacyRows[0].OAuthEnc != oauthEnc {
 		t.Fatalf("legacy rows changed: %+v", legacyRows)
@@ -618,17 +619,16 @@ func TestMailStandardCredentialsAndUnknownSendPostgres(t *testing.T) {
 	client, err := h.secret.Seal("fixture-client")
 	must(err)
 	must(db.PutSetting(ctx, mailwire.MicrosoftClientSetting, map[string]string{"enc": client}))
-	must(db.ReplaceMailAccounts(ctx, []mailwire.AccountRow{{ID: "two", Email: "two@example.com", Data: json.RawMessage(`{"id":"two","email":"two@example.com","auth":"oauth2","provider":"outlook"}`), OAuthEnc: enc}}))
+	must(accountstore.NewFromDB(db).ReplaceMailAccounts(ctx, []mailwire.AccountRow{{ID: "two", Email: "two@example.com", Data: json.RawMessage(`{"id":"two","email":"two@example.com","auth":"oauth2","provider":"outlook"}`), OAuthEnc: enc}}))
 	writeMailBinHint(t, h)
 	startHostedMail(h)
 	t.Cleanup(func() { stopHostedMail(h) })
 	ready := func() { waitLong(t, "Mail ready", func() bool { return h.connectors.Offers(mailwire.ToolSend) }) }
 	ready()
-	code, config := call(t, h.routes(), "GET", "/api/v1/mail/oauth/microsoft/config", h.cfg.Token, "")
-	if code != 200 || config["client_id"] != "fixture-client" {
+	if code, config := call(t, h.routes(), "GET", "/api/v1/mail/oauth/microsoft/config", h.cfg.Token, ""); code != 200 || config["client_id"] != "fixture-client" {
 		t.Fatal("missing Microsoft setting")
 	}
-	rows, err := db.MailAccounts(ctx)
+	rows, err := accountstore.NewFromDB(db).MailAccounts(ctx)
 	must(err)
 	if len(rows) != 1 || rows[0].OAuthEnc != enc {
 		t.Fatal("grant changed on load")
@@ -646,7 +646,7 @@ func TestMailStandardCredentialsAndUnknownSendPostgres(t *testing.T) {
 			t.Fatal("account isolation lost")
 		}
 	}
-	rows, err = db.MailAccounts(ctx)
+	rows, err = accountstore.NewFromDB(db).MailAccounts(ctx)
 	must(err)
 	if len(rows) != 2 {
 		t.Fatal("missing account")

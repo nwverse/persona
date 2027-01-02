@@ -137,18 +137,6 @@ func (n *movingNode) CallNode(_ context.Context, _, method string, raw json.RawM
 	return json.RawMessage(`{}`), nil
 }
 
-type movingHost struct {
-	fakeHost
-	superseded *[]string
-}
-
-func (movingHost) IsMain(context.Context, string, string) bool                 { return true }
-func (h movingHost) SupersedeQuotes(_ context.Context, _ string, ids []string) { *h.superseded = ids }
-func (movingHost) RawFeed(context.Context, string, time.Time) ([]assistantwire.FeedItem, error) {
-	at := time.Date(2026, 1, 2, 10, 0, 2, 0, time.UTC)
-	return []assistantwire.FeedItem{{ID: "first", At: at}, {ID: "refused", At: at.Add(time.Minute)}, {ID: "next", At: at.Add(2 * time.Minute)}}, nil
-}
-
 // A rewind the computer moves to an earlier item archives everything that goes, with its cards and quotes, not only what lies after
 // the item asked for, and says that it moved. An edit is not moved, nor is a rewind on a computer that says nothing of it.
 func TestRewindArchivesTheActualCut(t *testing.T) {
@@ -164,7 +152,16 @@ func TestRewindArchivesTheActualCut(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			node, superseded := &movingNode{old: tc.old}, []string(nil)
-			c := New(movingHost{fakeHost{platformtest.NewBase(t)}, &superseded}, withTestDevices(node))
+			c := New(
+				fakeHost{platformtest.NewBase(t)},
+				withTestDevices(node),
+				WithConversationRoles(func(context.Context, string, string) bool { return true }, nil),
+				WithSupersedeQuotes(func(_ context.Context, _ string, ids []string) { superseded = ids }),
+				WithBranchFeed(nil, func(context.Context, string, time.Time) ([]assistantwire.FeedItem, error) {
+					at := time.Date(2026, 1, 2, 10, 0, 2, 0, time.UTC)
+					return []assistantwire.FeedItem{{ID: "first", At: at}, {ID: "refused", At: at.Add(time.Minute)}, {ID: "next", At: at.Add(2 * time.Minute)}}, nil
+				}, nil),
+			)
 			out, err := c.Rewind(t.Context(), "server", devicewire.NodeCall{MachineID: "server", Method: assistantwire.DeviceSessionRewind,
 				Params: json.RawMessage(`{"session_id":"chat","target_item_id":"u3#0","restore":"conversation","reason":"` + tc.reason + `"}`)})
 			if err != nil {

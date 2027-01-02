@@ -1,7 +1,7 @@
 //! Quality steps before and after the display and encoding limits are applied.
 
-use crate::projection_input::word;
-use serde::{Deserialize, Serialize};
+use crate::projection_input::{Text, word};
+use serde::{Deserialize, Deserializer, Serialize};
 
 const MIN_KBPS: u32 = 200;
 const MAX_KBPS: u32 = 50_000;
@@ -25,22 +25,22 @@ impl Bias {
     }
 }
 
-#[derive(Clone, Copy, Default, Deserialize)]
-#[serde(try_from = "String")]
+#[derive(Clone, Copy, Default)]
 pub(super) enum Codec {
     #[default]
     Hevc,
     H264,
 }
 
-impl TryFrom<String> for Codec {
-    type Error = &'static str;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        match value.to_ascii_lowercase().as_str() {
-            "hevc" => Ok(Self::Hevc),
-            "h264" => Ok(Self::H264),
-            _ => Err("unknown codec"),
+impl<'de> Deserialize<'de> for Codec {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let Text(value) = Text::deserialize(d)?;
+        if value.eq_ignore_ascii_case("hevc") {
+            Ok(Self::Hevc)
+        } else if value.eq_ignore_ascii_case("h264") {
+            Ok(Self::H264)
+        } else {
+            Err(serde::de::Error::custom("unknown codec"))
         }
     }
 }
@@ -53,7 +53,7 @@ pub(super) struct Display {
     max_size: i32,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Tier {
     scale: f64,
@@ -68,6 +68,49 @@ pub(super) struct Tier {
 impl Tier {
     pub fn pixel_rate(self) -> f64 {
         f64::from(self.width) * f64::from(self.height) * f64::from(self.fps)
+    }
+}
+
+// Exactly STEPS candidates exist before filtering. A policy can rebuild this list on every step.
+#[derive(Default)]
+pub(super) struct Ladder {
+    steps: [Tier; STEPS],
+    len: usize,
+}
+
+impl std::ops::Deref for Ladder {
+    type Target = [Tier];
+
+    fn deref(&self) -> &[Tier] {
+        &self.steps[..self.len]
+    }
+}
+
+impl Ladder {
+    fn push(&mut self, tier: Tier) {
+        self.steps[self.len] = tier;
+        self.len += 1;
+    }
+
+    pub fn retain_or_last(&mut self, keep: impl Fn(&Tier) -> bool) {
+        let last = self.steps[self.len - 1];
+        let n = self.len;
+        self.len = 0;
+        for i in 0..n {
+            let tier = self.steps[i];
+            if keep(&tier) {
+                self.push(tier);
+            }
+        }
+        if self.len == 0 {
+            self.push(last);
+        }
+    }
+}
+
+impl Serialize for Ladder {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self[..].serialize(s)
     }
 }
 
@@ -104,7 +147,7 @@ impl Display {
         f64::from(width) * f64::from(height) * f64::from(max_fps.clamp(1, fps))
     }
 
-    pub fn make(self, bias: Bias, cap_kbps: i32, max_fps: i32, codec: Codec) -> Vec<Tier> {
+    pub fn make(self, bias: Bias, cap_kbps: i32, max_fps: i32, codec: Codec) -> Ladder {
         let cap = if cap_kbps <= 0 {
             MAX_KBPS
         } else {
@@ -114,7 +157,7 @@ impl Display {
         let (floor, ceiling) = match codec {
             Codec::Hevc | Codec::H264 => (0.02, 0.08),
         };
-        let mut tiers = Vec::<Tier>::with_capacity(STEPS);
+        let mut tiers = Ladder::default();
         for (scale, step_fps) in bias.steps() {
             let [width, height] = self.size(scale);
             let fps = max_fps.clamp(1, step_fps);
@@ -141,9 +184,8 @@ impl Display {
             });
         }
         // The last distinct step always survives, even if its calculated floor exceeds the cap.
-        let last = tiers.last_mut().expect("each bias has at least one step");
-        last.min_kbps = MIN_KBPS;
-        tiers.retain(|t| t.min_kbps <= cap);
+        tiers.steps[tiers.len - 1].min_kbps = MIN_KBPS;
+        tiers.retain_or_last(|t| t.min_kbps <= cap);
         tiers
     }
 }
@@ -164,11 +206,13 @@ pub fn project_json(json: &str) -> Result<String, &'static str> {
         codec: Codec,
     }
     super::project(json, "screen_tier_ladder: invalid input", |q: LadderInput| {
-        Display {
+        let tiers = Display {
             points: q.points,
             pixels: q.pixels,
             max_size: q.max_size,
         }
-        .make(q.bias, q.cap_kbps, q.max_fps, q.codec)
+        .make(q.bias, q.cap_kbps, q.max_fps, q.codec);
+        let estimate = tiers.len() * 128;
+        (tiers, estimate)
     })
 }

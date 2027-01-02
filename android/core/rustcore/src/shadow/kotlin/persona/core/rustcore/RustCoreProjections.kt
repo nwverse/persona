@@ -3,6 +3,9 @@ package persona.core.rustcore
 /** Only the separate observer jar can reach these debug/test JNI exports from the data layer. */
 object RustCoreProjections {
     fun needsYou(input: String): String = NativeBridge.projectNeedsYou(input)
+    fun sidebarChats(input: String): String = NativeBridge.projectSidebarChats(input)
+    fun chatSearch(input: String): String = NativeBridge.projectChatSearch(input)
+    fun fileKinds(input: String): String = NativeBridge.projectFileKinds(input)
     fun sessionSearch(input: String): String = NativeBridge.projectSessionSearch(input)
     fun inbox(input: String): String = NativeBridge.projectInbox(input)
     fun entries(input: String): String = NativeBridge.projectEntries(input)
@@ -30,4 +33,10 @@ object RustCoreProjections {
     fun agentBots(input: String): String = NativeBridge.projectAgentBots(input)
     fun passedUpCards(input: String): String = NativeBridge.projectPassedUpCards(input)
     fun dueGroups(input: String): String = NativeBridge.projectDueGroups(input)
+    fun approvalPolicy(input: String): String = NativeBridge.projectApprovalPolicy(input)
+    fun todoWrites(input: String): String = NativeBridge.projectTodoWrites(input)
+    fun tokenCount(input: String): String = NativeBridge.projectTokenCount(input)
+    fun speakersAlign(input: String): String = NativeBridge.projectSpeakersAlign(input)
+    fun agentHighlights(input: String): String = NativeBridge.projectAgentHighlights(input)
+    fun todoPush(input: String): String = NativeBridge.projectTodoPush(input)
 }

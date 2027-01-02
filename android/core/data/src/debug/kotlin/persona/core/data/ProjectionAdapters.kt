@@ -18,11 +18,19 @@ import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
+import persona.core.contracts.TodoSendStateEvent
 import persona.core.contracts.api.AgentBot
 import persona.core.contracts.api.AssistantManagerChoice
 import persona.core.contracts.api.PersonalTodoItem
+import persona.core.contracts.api.HubCodedFailure
+import persona.core.contracts.api.TaskAddress
+import persona.core.contracts.api.TaskAnswerDelivery
 import persona.core.contracts.api.TasksApi
+import persona.core.contracts.api.TodoAnswerDeliveryRecord
+import persona.core.contracts.generated.TodoAskAnswered
 import persona.core.contracts.generated.TodoBoardDue
+import persona.core.domain.answer.AnswerEntry
+import persona.core.domain.answer.AvailableAction
 import persona.core.domain.sort.AgentBotLine
 import persona.core.domain.tasks.PassedUpFrom
 import persona.core.domain.tasks.TodoDueSection
@@ -83,6 +91,29 @@ object ProjectionAdapters {
     private val bots = ShadowAgentBotsAdapter(worker)
     private val passedUp = ShadowPassedUpCardsAdapter(worker)
     private val due = ShadowDueGroupsAdapter(worker)
+    private val approvals = ShadowApprovalPolicyAdapter(worker)
+    private val writes = ShadowTodoWritesAdapter(worker)
+    private val tokens = ShadowTokenCountAdapter(worker)
+    private val sidebar = ShadowSidebarChatsAdapter(worker)
+    private val fields = ShadowChatSearchAdapter(worker)
+    private val icons = ShadowFileKindsAdapter(worker)
+
+    fun sidebarChats(snapshot: persona.core.contracts.api.AssistantSnapshot, filtered: Boolean, orthogonal: Boolean,
+        main: Session?, directions: List<Session>, pinned: List<Session>, others: List<Session>,
+        groups: List<persona.core.domain.ConversationGroupSection<Session>>, recent: List<Session>, limit: Int) =
+        sidebar.observe(snapshot, filtered, orthogonal, main, directions, pinned, others, groups, recent, limit)
+    fun chatSearch(item: Item, local: List<Pair<String, String>>) = fields.observe(item, local)
+    fun fileIcon(name: String, attachment: Boolean, icon: String) = icons.sample(name, attachment, icon)
+
+    fun approvalPolicy(entry: AnswerEntry, kind: String, locked: Boolean, actions: List<AvailableAction>) =
+        approvals.observe(entry, kind, locked, actions)
+    fun tokenCount(count: Long, label: String) = tokens.sample(count, label)
+    fun todoReply(op: String, reply: TodoAskAnswered, local: TaskAnswerDelivery) = writes.reply(op, reply, local)
+    fun todoRefusal(op: String, error: HubCodedFailure?, local: TodoAnswerDeliveryRecord) = writes.refusal(op, error, local)
+    fun todoPending(address: TaskAddress, op: String, ref: String?, local: TodoAnswerDeliveryRecord?) =
+        writes.settlement(address, op, ref, local)
+    fun todoSettlement(event: TodoSendStateEvent, local: TodoAnswerDeliveryRecord) =
+        writes.settlement(null, event.clientOpId, null, local)
 
     fun botLine(bot: AgentBot, local: AgentBotLine?) = bots.line(bot, local)
     fun botOrder(input: List<AgentBot>, rows: List<AgentBot>) = bots.order(input, rows)

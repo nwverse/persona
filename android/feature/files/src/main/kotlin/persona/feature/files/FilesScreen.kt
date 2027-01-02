@@ -976,15 +976,19 @@ private fun FileRow(
 }
 
 /** The icon of a file by its kind: archives, documents, images, code and config, anything else. */
-internal fun fileIcon(name: String): PhIcon = when {
-    ArchiveFileType.matches(name) -> PersonaIcons.archive
-    FilesPaths.extension(name) in setOf("md", "markdown", "mdx", "txt", "rtf", "pdf") -> PhIcons.FileText
-    FilesPaths.extension(name) in setOf("png", "jpg", "jpeg", "gif", "webp", "heic", "bmp", "svg") -> PhIcons.Image
-    FilesPaths.extension(name) in setOf(
-        "kt", "kts", "java", "go", "rs", "swift", "ts", "tsx", "js", "jsx", "py", "rb", "c", "h", "cpp", "m", "sh", "zsh",
-        "json", "yaml", "yml", "toml", "xml", "html", "css", "sql", "gradle", "plist",
-    ) -> PhIcons.Code
-    else -> PhIcons.File
+internal fun fileIcon(name: String): PhIcon {
+    val icon = when {
+        ArchiveFileType.matches(name) -> PersonaIcons.archive
+        FilesPaths.extension(name) in setOf("md", "markdown", "mdx", "txt", "rtf", "pdf") -> PhIcons.FileText
+        FilesPaths.extension(name) in setOf("png", "jpg", "jpeg", "gif", "webp", "heic", "bmp", "svg") -> PhIcons.Image
+        FilesPaths.extension(name) in setOf(
+            "kt", "kts", "java", "go", "rs", "swift", "ts", "tsx", "js", "jsx", "py", "rb", "c", "h", "cpp", "m", "sh", "zsh",
+            "json", "yaml", "yml", "toml", "xml", "html", "css", "sql", "gradle", "plist",
+        ) -> PhIcons.Code
+        else -> PhIcons.File
+    }
+    if (persona.core.data.ProjectionAdapters.enabled) persona.core.data.ProjectionAdapters.fileIcon(name, false, icon.name)
+    return icon
 }
 
 @Composable internal fun OneLine(text: String) { Text(text, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }

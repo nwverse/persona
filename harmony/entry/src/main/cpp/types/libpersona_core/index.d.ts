@@ -68,6 +68,15 @@ export interface PersonaCoreNative {
   coreProjectTodoWrites(input: string): string;
   coreProjectComments(input: string): string;
   coreProjectMapTiles(input: string): string;
+  coreProjectMeetingEcho(input: string): string;
+  coreProjectMeetingTranscriptionProblems(input: string): string;
+  coreProjectCapabilityMatrix(input: string): string;
+  coreProjectSpeakersAlign(input: string): string;
+  coreProjectAgentHighlights(input: string): string;
+  coreProjectTodoPush(input: string): string;
+  coreProjectPeopleLookupBounds(input: string): string;
+  coreProjectMainChatBackground(input: string): string;
+  coreProjectOnboardPresets(input: string): string;
   coreProjectTodoCounts(input: string): string;
   coreProjectPrefScope(input: string): string;
   coreProjectFileTypesExt(input: string): string;

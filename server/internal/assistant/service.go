@@ -127,6 +127,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistant/todo/categories"
+	todoevents "github.com/nwverse/persona/server/internal/assistant/todo/events"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistant/toolnodewait"
@@ -588,7 +589,7 @@ type Service struct {
 	channelBook        atomic.Pointer[channelbook.Book]  // what the channels are set to and wait for, made on first use (channels.go)
 	tposts             threadPoster                      // the lark module's thread_posts.go: what a todo tells its chat thread
 	lark               larkLayer                         // lark.go: the lark module's layer, the outbound channel port (s.chat())
-	tevents            todoEvents                        // todo_events.go: what the extensions are told of the todos
+	tevents            *todoevents.Outbox                // todo/events: what the extensions are told of the todos
 	tpush              todosPush                         // todos.go: the {"type":"todos"} waiting for the rest of its write
 	outbound           atomic.Pointer[outboundonce.Gate] // info_use.go, made at first use
 	dtree              directionTreeBook                 // direction_tree.go: the direction tree the apps were last told of
@@ -689,6 +690,11 @@ func (s *Service) topics() *topics.Component {
 	}
 	s.topicsComponent.CompareAndSwap(nil, assembly.NewTopics(s, s, newTopicsPorts(s),
 		topics.WithCollaborators(s.logicalHistory, s.models, func() *meetingbook.Port { p := s.guestBook(); return &p }, func() string { return s.id }),
+		topics.WithDefaultLauncher(func(ctx context.Context) string { return s.settings(ctx).Launcher }),
+		topics.WithTodoProjections(s.conversationTopicTodoOpen, s.conversationTopicTodoJourney, s.conversationTopicTodoViews),
+		topics.WithBoardPolicy(s.conversationTopicRequestMachine, s.conversationTopicBoardPersistent),
+		topics.WithRecoverySpace(s.conversationTopicsRecoverySpace),
+		topics.WithBackgroundSession(s.isBackgroundSession),
 		topics.WithExtensionSource(func() any { return s.ext }),
 		topics.WithSpaceHidden(s.extensionHides),
 		topics.WithSpaceDomain(func(ctx context.Context, space string) string { return s.spaceProfile(ctx, space).Domain }),
@@ -698,29 +704,12 @@ func (s *Service) topics() *topics.Component {
 
 func newTopicsPorts(s *Service) assembly.TopicsPorts {
 	return assembly.TopicsPorts{
-		Settings:            s.conversationTopicsSettings,
-		ConversationEvent:   s.conversationEvent,
-		HistoryEligible:     s.historyEligible,
-		HistorySession:      s.historySession,
-		IsBackgroundSession: s.isBackgroundSession,
-		NoteSpace:           s.conversationTopicNoteSpace,
-		Persistent:          s.conversationTopicBoardPersistent,
-		RecoverySpace:       s.conversationTopicsRecoverySpace,
-		RequestMachine:      s.conversationTopicRequestMachine,
-		SourceExecutionIdentity: func(ctx context.Context, machine string, row proto.Session, listed bool) (string, string) {
-			if agent := proto.SessionEngineAgent(row); listed && models.AssistantKind(agent) != "" {
-				if id := proto.AssistantExecutionIdentity(agent, row.SourceKind, row.SourceInstanceID, row.Launcher); id != "" {
-					return id, row.Launcher
-				}
-			}
-			launcher := s.settings(ctx).Launcher
-			agent := s.models().LauncherAgent(ctx, machine, launcher)
-			return proto.AssistantExecutionIdentity(cmp.Or(models.AssistantKind(agent), "claude"), "", "", launcher), ""
-		},
+		Settings:                   s.conversationTopicsSettings,
+		ConversationEvent:          s.conversationEvent,
+		HistoryEligible:            s.historyEligible,
+		HistorySession:             s.historySession,
+		NoteSpace:                  s.conversationTopicNoteSpace,
 		SpaceConversationOnMachine: s.spaceConversationOnMachine,
-		TodoJourney:                s.conversationTopicTodoJourney,
-		TodoOpen:                   s.conversationTopicTodoOpen,
-		TodoViews:                  s.conversationTopicTodoViews,
 	}
 }
 
@@ -822,6 +811,13 @@ func New(o Options) *Service {
 	s.recoveryBootEpoch.Store(&bootEpoch)
 	s.tasks.timings = o.TaskTimings
 	s.setStore(o.Store)
+	s.tevents = todoevents.New(s.book(), s.currentStore(), todoEventsHost{Base: s, s: s},
+		todoevents.WithPublisher(func() todoevents.Publisher {
+			p, _ := s.currentHub().(todoevents.Publisher)
+			return p
+		}),
+		todoevents.WithAfter(s.tposts.later),
+	)
 	s.dismissals = newDismissals(s)
 	s.accept = newAcceptance(s)
 	s.writerLease.SetFence(o.WriterLeaseFence)
@@ -1102,6 +1098,9 @@ func (s *Service) setStore(fn func() Store) {
 		database.UseTodoState(statestore.Machine{})
 	}
 	s.storeFn.Store(&fn)
+	if s.tevents != nil {
+		s.tevents.BindStore(s.currentStore())
+	}
 	s.bindRelayBooks()
 	traytell.Invalidate()
 }

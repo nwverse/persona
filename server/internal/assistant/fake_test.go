@@ -1991,6 +1991,9 @@ func installBookForTest(s *Service, b *todobook.Book) {
 		b.RefreshSupervision(context.Background(), "", fixtureLedgerRows{{}})
 	}
 	s.workBook.Store(b)
+	if s.tevents != nil {
+		s.tevents.BindBook(b)
+	}
 	if sent, ok := tokenSyncs.Load(s); ok {
 		b.WireTokens(sent.(*tokens.Sync))
 	} else {
@@ -2080,7 +2083,7 @@ func (fixtureTodoDeleteStore) DeletePersonalTodo(context.Context, string) error 
 
 // bookDeleteRow removes a resident row through the book's eviction path without deleting stored data.
 func bookDeleteRow(s *Service, id string) {
-	_, _, _ = s.book().Remove(context.Background(), todobook.NewRemoveRequest(todobook.WithRemoveRequestID(id), todobook.WithRemoveRequestCurrent(func(got string) (todobook.Todo, bool) { return s.book().Resident(got) }), todobook.WithRemoveRequestPersonal(fixtureTodoDeleteStore{})))
+	_, _ = s.book().Remove(context.Background(), todobook.NewRemoveRequest(todobook.WithRemoveRequestID(id), todobook.WithRemoveRequestCurrent(func(got string) (todobook.Todo, bool) { return s.book().Resident(got) }), todobook.WithRemoveRequestPersonal(fixtureTodoDeleteStore{})))
 }
 
 // bookReleaseFirstAgent marks the first linked agent released; the session owners stay as they are.

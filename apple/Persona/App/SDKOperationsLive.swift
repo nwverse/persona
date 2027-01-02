@@ -162,11 +162,12 @@ extension SDKOperations {
             let t0: Double
             let generation: Int
             var data: [String: Any] = [:]
-            var intervals: [Double] = []
+            var frames: FrameIntervals
             var keys: [Double] = []
             var pendingKey: Double?
-            init(name: String, tx: any Span, t0: Double, generation: Int) {
+            init(name: String, tx: any Span, t0: Double, generation: Int, counted: Bool) {
                 self.name = name; self.tx = tx; self.t0 = t0; self.generation = generation
+                frames = FrameIntervals(counted: counted)
             }
         }
 
@@ -250,7 +251,7 @@ extension SDKOperations {
             guard let skipped = allowed(name) else { return nil }
             generation += 1
             let op = Op(name: name, tx: SentrySDK.startTransaction(name: name, operation: "ui.action"), t0: CACurrentMediaTime(),
-                        generation: generation)
+                        generation: generation, counted: counted)
             op.data["page"] = SDKOperations.currentPage
             if skipped > 0 { op.data["skipped"] = skipped }
             if counted { frames(on: true) }
@@ -260,7 +261,7 @@ extension SDKOperations {
         private func finish(_ op: Op, cancelled: Bool = false) {
             var data = op.data
             data["status"] = cancelled ? "cancelled" : "ok"
-            for (k, v) in SDKOperations.frameStats(op.intervals) { data[k] = v }
+            for (k, v) in SDKOperations.frameStats(op.frames.values) { data[k] = v }
             if op.name == "composer.input" { for (k, v) in SDKOperations.keyStats(op.keys) { data[k] = v } }
             // Sentry writes each finished transaction (and its profile) to disk before sending it, on the thread that
             // finishes it: finished here, that write ran on the main thread as every scroll came to rest and every switch
@@ -385,14 +386,22 @@ extension SDKOperations {
             }
         }
 
-        @objc private func frame(_ link: CADisplayLink) {
-            let t = link.timestamp
+        @objc private func frame(_ link: CADisplayLink) { frame(at: link.timestamp) }
+
+        /// One display frame, at `t`. Runs on every frame of a scroll: it must not allocate (`FrameIntervals`).
+        func frame(at t: Double) {
             if let last = lastFrame {
                 let ms = (t - last) * 1000
-                for op in [switching, scrolling].compactMap({ $0 }) where op.intervals.count < 2000 { op.intervals.append(ms) }
+                switching?.frames.add(ms)
+                scrolling?.frames.add(ms)
             }
             lastFrame = t
         }
+
+        #if DEBUG
+        /// The intervals recorded so far by the switch and the scroll in progress (tests).
+        var framesForTests: (switching: [Double]?, scrolling: [Double]?) { (switching?.frames.values, scrolling?.frames.values) }
+        #endif
 
         // MARK: Data landing
 
@@ -412,6 +421,8 @@ extension SDKOperations {
         /// SwiftUI update before it) is written on the last landing of the pass, whole: while the main thread stays busy
         /// for a few seconds, every landing meanwhile is in that pass, and only their own work (`mainMS`) is theirs.
         private func idle() {
+            // Every wait of the main thread comes here, each frame of a scroll too, and nearly all with nothing to record.
+            guard !pending.isEmpty || typing?.pendingKey != nil else { return }
             let now = CACurrentMediaTime()
             if let op = typing, let k = op.pendingKey { op.keys.append((now - k) * 1000); op.pendingKey = nil }
             guard !pending.isEmpty else { return }

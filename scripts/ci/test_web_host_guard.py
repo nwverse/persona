@@ -1200,7 +1200,7 @@ function projectTurnDisplay(opts) {
         view_source = (ROOT / view).read_text(encoding="utf-8")
 
         # Removing the ChatView projection call and hard-coding the fold is a bypass.
-        direct_call = "  const { foldBackground } = useMessageDisplayMode({ assistantInfo, sid, isMain }, fullLog);"
+        direct_call = "  const { foldBackground } = useMessageDisplayMode({ assistantInfo, sid, isMain, assistant: isAssistantChat }, fullLog);"
         bypass = view_source.replace(direct_call, "  const foldBackground = true;", 1)
         self.assertNotEqual(bypass, view_source)
         self.assertTrue(self.page_diff({view: view_source}, {view: bypass}))
@@ -1208,7 +1208,7 @@ function projectTurnDisplay(opts) {
         # Retaining the call behind a logical override is still a bypass.
         override = view_source.replace(
             direct_call,
-            "  const { foldBackground } = (override ?? useMessageDisplayMode({ assistantInfo, sid, isMain }, fullLog));", 1)
+            "  const { foldBackground } = (override ?? useMessageDisplayMode({ assistantInfo, sid, isMain, assistant: isAssistantChat }, fullLog));", 1)
         self.assertNotEqual(override, view_source)
         self.assertTrue(self.page_diff({view: view_source}, {view: override}))
 

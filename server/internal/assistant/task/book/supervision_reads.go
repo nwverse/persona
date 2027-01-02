@@ -28,28 +28,22 @@ func (b *Book) PromiseCovered(requestID string, requestItems map[string]bool, me
 	return PromiseCovered(b.rows, requestID, requestItems, message, itemID, chatID)
 }
 
+func HasChildren(rows map[string]*Todo, id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, row := range rows {
+		if row != nil && row.PartOf == id {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *Book) HasChildren(id string) bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return HasChildren(b.rows, id)
-}
-
-func (b *Book) FindingDoneCovered(parent Todo, v *Supervision, next string) bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return FindingDoneCovered(b.rows, parent, v, next)
-}
-
-func (b *Book) ReceivedFindings(id string) []ReceivedFinding {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return ReceivedFindings(b.rows, b.history, id)
-}
-
-func (b *Book) FindingTargets() map[string]bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return FindingTargets(b.rows, b.history)
 }
 
 // ParkedSession reports whether the open task this session works for is parked.

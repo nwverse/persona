@@ -108,7 +108,12 @@ var egoHome = func() string { h, _ := os.UserHomeDir(); return h }
 // installOS is the OS ego installs on (tests say darwin); a package var so tests can exercise the macOS gate on Linux.
 var installOS = runtime.GOOS
 
-func browserDownloadsDir() string { return filepath.Join(egoHome(), ".persona", "browser-downloads") }
+func browserDownloadsDir() string {
+	if browserOS == "windows" {
+		return windowsBrowserDownloadsDir()
+	}
+	return filepath.Join(egoHome(), ".persona", "browser-downloads")
+}
 
 func ensureBrowserDownloadsDir() (string, error) {
 	dir := browserDownloadsDir()
@@ -220,6 +225,9 @@ func validDownloadFilename(filename string) bool {
 		if filename[i] < 0x20 || filename[i] == 0x7f {
 			return false
 		}
+	}
+	if browserOS == "windows" && !windowsSafeDownloadFilename(filename) {
+		return false
 	}
 	return true
 }
@@ -389,6 +397,9 @@ var egoApp = func() string {
 
 // egoBin is the ego-browser CLI its first-run setup registers, "" before that.
 func egoBin() string {
+	if browserOS == "windows" {
+		return windowsEgoBin()
+	}
 	p := filepath.Join(egoHome(), ".local", "bin", "ego-browser")
 	if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
 		return p
@@ -397,6 +408,9 @@ func egoBin() string {
 }
 
 func egoData() string {
+	if browserOS == "windows" {
+		return windowsEgoDataDir()
+	}
 	return filepath.Join(egoHome(), "Library", "Application Support", "Citro Labs", egoName)
 }
 
@@ -418,6 +432,9 @@ var egoProbe struct {
 func Status(ctx context.Context) proto.Browser {
 	if browserOS == "linux" {
 		return cdpStatus(ctx)
+	}
+	if browserOS == "windows" {
+		return windowsStatus(ctx)
 	}
 	b := proto.Browser{}
 	app := egoApp()
@@ -446,6 +463,9 @@ func Status(ctx context.Context) proto.Browser {
 func egoSetUp() (setUp, imported bool, analytics string) {
 	analytics = "unknown"
 	data := egoData()
+	if data == "" {
+		return false, false, analytics
+	}
 	raw, err := os.ReadFile(filepath.Join(data, "Local State"))
 	if err != nil {
 		return false, false, analytics
@@ -483,7 +503,13 @@ func probeEgo(ctx context.Context) (bool, string) {
 		return false, ""
 	}
 	note := ""
-	if !ok {
+	if !ok && browserOS == "windows" {
+		note = "ego-browser did not run successfully: " + osproc.OutputLine(string(out), 2)
+		if ctx.Err() != nil {
+			return false, ""
+		}
+	}
+	if !ok && browserOS != "windows" {
 		note = "ego-browser 没跑通：" + osproc.OutputLine(string(out), 2)
 		timedOut := errors.Is(pctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil && strings.TrimSpace(string(out)) == ""
 		if why := egoUnreachable(ctx, string(out), timedOut); why != "" {
@@ -711,6 +737,9 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 	}
 	bin := egoBin()
 	if bin == "" {
+		if browserOS == "windows" {
+			return nil, errors.New(windowsEgoBrowserMissingMsg)
+		}
 		return nil, errors.New("ego-browser 不在：先装 ego lite 并做完首次设置")
 	}
 	if p.Session == "" || (!p.Look && !p.Probe && strings.TrimSpace(p.Script) == "") {
@@ -721,6 +750,9 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 	}
 	if p.ReadOnly && p.Secrets != nil {
 		return nil, errors.New("browser.call: read_only scripts cannot fill secrets")
+	}
+	if p.Secrets != nil && browserOS == "windows" {
+		return nil, errors.New(windowsSecretFillMessage)
 	}
 	switch p.SitePolicy {
 	case "", "legacy":
@@ -745,6 +777,11 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 	}
 	if browserOS == "darwin" && consoleDesktop(ctx) == "away" {
 		return nil, errors.New(egoDesktopAwayCallErr)
+	}
+	if browserOS == "windows" {
+		if state := windowsDesktop(ctx); state != "active" {
+			return nil, windowsDesktopCallRefusal(state)
+		}
 	}
 	var dlDir string
 	if !p.Look {

@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef } from "react";
-import { closeGuardOf } from "../../lib/close-guard";
 import { t } from "../../i18n";
 import { api, credentialOwner, enc, errorText } from "../../lib/api";
 import { currentHeaders, noteItemManager, sameManager } from "../../lib/manager-choice";
@@ -52,15 +51,6 @@ export function useTodoCompletion(owner: string, setReportingConcern?: (todo: To
     let saved: Todo;
     let stillRunning: TodoStillRunning | null | undefined;
     try {
-      if (open && closeGuardOf(todo)?.code === "investigation_handoff_open") {
-        const { cancelFollowUp } = await import("../../lib/owner-cancel");
-        if (owner !== credentialOwner()) return;
-        const cancelled = await cancelFollowUp(todo, "PATCH");
-        if (owner !== credentialOwner() || !cancelled) return;
-        toast(t("task-story.event_cancelled"), "ok");
-        await refreshTodos();
-        return;
-      }
       ({ todo: saved, stillRunning } = await updateTodoReply(todo.id, { done: open }, todo.manager));
     } catch (error) {
       if (owner === credentialOwner()) toast(t("todos.action_failed", { error: errorText(error) }), "error");

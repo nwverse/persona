@@ -89,7 +89,7 @@ func TestManagerStorageChecks(t *testing.T) {
 			"held_operations_kind_check",
 			`INSERT INTO held_operations (op_id, machine_id, kind, call) VALUES ($1, 'machine', $2, '{}')`,
 			`UPDATE held_operations SET kind = $2 WHERE op_id = $1`,
-			[]string{HeldKindMessage, HeldKindStart}, []string{"", "unknown"},
+			[]string{"message", "start"}, []string{"", "unknown"},
 		},
 		{
 			"held_operations_call_shape",

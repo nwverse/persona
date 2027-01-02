@@ -271,6 +271,12 @@ Components live in `Agents.kt` in `core:designsystem` (`MachineChip`, `AgentTree
   The visible root selects at most one row across the column. A root's leading button opens the sidebar and
   drill-down pages keep their existing Back. See the Android guide's "Sidebar presentation" for the available pages.
   When the device-local Lark switch is on, Messages follows Health and precedes Computers and extension pages, as on the web.
+- A chat's single-line row in the phone drawer ends with one thing, as on the web (#50400): the count that waits on the
+  user, what can wait or an undelivered message when there is one, otherwise when the chat last moved. Where both counts
+  leave the title less than four characters, what can wait steps aside. The mark of what
+  opened an automatic chat follows the web's `core/navigation.conversation-row-origin` placement and is hidden by default,
+  so a short name stays readable. iOS draws that mark by default: its row has no time and no overflow button beside it.
+  `SidebarRowTrailingTest` covers the row in every style.
 - In Separate, Assistant and Agents are selected above the page through `HomeNavigation` in all three styles (#2589).
   The avatar opens one shared history sidebar from either page; its bottom gear opens Settings. Inbox, To-dos, Computers,
   Knowledge, extension pages and, while its device-local Lark switch is on, Messages are secondary sidebar destinations.

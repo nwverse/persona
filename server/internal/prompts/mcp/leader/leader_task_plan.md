@@ -99,7 +99,6 @@ Hand part of your own task to workers. Only delegated leaders have this tool. Ea
             ],
             "description": "explicit mode; empty: default"
           },
-          "multi_issue_report": {"type":"boolean","description":"Only for a report investigating several issues; requires a findings list before park or close."},
           "readonly": {
             "type": "boolean",
             "description": "true when the worker only reads (no project file edits), whatever access is named; false when it writes files"

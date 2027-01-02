@@ -66,15 +66,6 @@ func (b *Book) checkToolReviewGuard(ctx context.Context, tx *ledgerTx, in Review
 	if f.verdict == ReviewAccepted && f.ownerClaimID != "" && cur.Supervision != nil && cur.Supervision.AutoReview != nil {
 		out.ownerDecisionID = h.VerifiedOwnerAutoReviewDecision(ctx, cur, f.ownerClaimID, cur.Supervision.AutoReview.StartedAt)
 	}
-	out.carryFindings = f.restartUserCheck && out.curOpen && cur.Supervision != nil &&
-		cur.Supervision.StateOf(cur) == ReviewUserCheck && cur.Supervision.Investigation != nil &&
-		cur.Supervision.Investigation.Current(cur, cur.Supervision)
-	if f.structuredDrop {
-		if err := h.ValidateFindingDropOptions(cur, f.decision.options, time.Time{}); err != nil {
-			out.findingErr = err
-			return false
-		}
-	}
 	if f.terminating && !terminationRoundCurrent(cur, f.terminationAt) {
 		out.criteriaErr = acceptance.ErrRoundOver
 		return false
@@ -146,34 +137,15 @@ func (b *Book) checkToolReviewGuard(ctx context.Context, tx *ledgerTx, in Review
 		return false
 	}
 	if f.verdict == ReviewAccepted {
-		if f.outcome != acceptance.OutcomeCannot {
-			out.findingErr = h.RequireMatterReport(ctx, cur)
+		out.refusedErr = h.DeliveryHoldAcceptError(cur, f.outcome, f.userCheck, f.withdraw, false, f.note, f.reason)
+		if out.refusedErr == nil && !f.userCheck {
+			out.refusedErr = h.AcceptMatterStep(ctx, cur, out.gapDisposition, f.coverTargetID != "", false)
 		}
-		if out.findingErr == nil {
-			out.findingErr = h.DeliveryHoldAcceptError(cur, f.outcome, f.userCheck, f.withdraw, false, f.note, f.reason)
-		}
-		if out.findingErr == nil && !f.userCheck {
-			out.findingErr = h.AcceptMatterStep(ctx, cur, out.gapDisposition, f.coverTargetID != "", false)
-		}
-		if out.findingErr != nil {
+		if out.refusedErr != nil {
 			return false
 		}
 	}
-	if !(f.verdict == ReviewCancelled && h.InvestigationCancelAllowed(cur, f.cancelChecked, f.cancelGone, false)) {
-		out.findingErr = h.InvestigationTransitionError(ctx, cur, cur.Supervision, f.park.Evidence, f.staleChecked, f.staleGone)
-	}
-	if out.findingErr == nil && f.verdict != ReviewParked {
-		var acceptedChecks []ReviewCheck
-		if f.verdict == ReviewAccepted && f.outcome != acceptance.OutcomeCannot {
-			acceptedChecks = f.checks
-		}
-		if f.verdict == ReviewCancelled {
-			out.findingErr = h.ReceivedFindingsCancelError(ctx, cur)
-		} else {
-			out.findingErr = h.ReceivedFindingsCloseError(cur, acceptedChecks)
-		}
-	}
-	return out.findingErr == nil
+	return true
 }
 
 func (b *Book) checkLeaderReviewGuard(ctx context.Context, tx *ledgerTx, in ReviewInput, out *ReviewOutcome) bool {
@@ -182,28 +154,15 @@ func (b *Book) checkLeaderReviewGuard(ctx context.Context, tx *ledgerTx, in Revi
 	f := in.facts
 	out.curOpen = cur.DoneAt == nil || cur.FollowUpStartFailed()
 	if out.curOpen && f.verdict == ReviewAccepted {
-		out.findingErr = h.RequireMatterReport(ctx, cur)
-		if out.findingErr == nil {
-			out.findingErr = h.DeliveryHoldAcceptError(cur, "", false, false, true, f.note, f.reason)
+		out.refusedErr = h.DeliveryHoldAcceptError(cur, "", false, false, true, f.note, f.reason)
+		if out.refusedErr == nil {
+			out.refusedErr = h.AcceptMatterStep(ctx, cur, acceptgap.Disposition{}, false, true)
 		}
-		if out.findingErr == nil {
-			out.findingErr = h.AcceptMatterStep(ctx, cur, acceptgap.Disposition{}, false, true)
-		}
-		if out.findingErr != nil {
+		if out.refusedErr != nil {
 			return false
 		}
 	}
-	if !(f.verdict == ReviewCancelled && h.InvestigationCancelAllowed(cur, f.cancelChecked, f.cancelGone, true)) {
-		out.findingErr = h.InvestigationTransitionError(ctx, cur, cur.Supervision, nil, f.staleChecked, f.staleGone)
-	}
-	if out.findingErr == nil {
-		var acceptedChecks []ReviewCheck
-		if f.verdict == ReviewAccepted {
-			acceptedChecks = f.checks
-		}
-		out.findingErr = h.ReceivedFindingsCloseError(cur, acceptedChecks)
-	}
-	return out.findingErr == nil
+	return out.refusedErr == nil
 }
 
 func coveredByGapDisposition(d acceptgap.Disposition, t Todo) acceptgap.Disposition {
@@ -290,7 +249,7 @@ func (b *Book) applyToolReview(ctx context.Context, tx *ledgerTx, in ReviewInput
 		pending := PendingDeliveryRecheck(v)
 		if pending == nil || pending.Key != f.deliveryReviewKey ||
 			h.DeliveryRecheckKey(OwnerDeliveryReview(v).At, f.delivery) != pending.Key {
-			out.findingErr = db.ErrTodoDeliveryChanged
+			out.refusedErr = db.ErrTodoDeliveryChanged
 			return false
 		}
 	}
@@ -314,9 +273,6 @@ func (b *Book) applyToolReview(ctx context.Context, tx *ledgerTx, in ReviewInput
 			close.expected.CheckTx = taskapp.AutoReviewAcceptTxCheck(out.ownerDecisionID, t.ID, t.CreatedAt, t.ReopenedAt,
 				f.autoStartedAt, string(f.autoReviewID), f.autoReviewRound, f.autoTaskRound)
 		}
-	}
-	if verdict == ReviewCancelled && close != nil {
-		close.expected = h.ChainCancelHandoffGuard(close.expected, t)
 	}
 	if verdict == ReviewAccepted {
 		if err := h.AcceptWriteRefusal(ctx, t, out.curOpen, v.ResumedAt, f.stopCheck); err != nil {
@@ -405,9 +361,6 @@ func (b *Book) applyToolReview(ctx context.Context, tx *ledgerTx, in ReviewInput
 	if f.userCheck {
 		r.Reason, r.Link = strings.TrimSpace(f.reason), textfmt.ValidWebURL(f.link)
 	}
-	if out.carryFindings && (verdict == ReviewNeedsUser || verdict == ReviewParked) {
-		v.Investigation.RestartAt = out.reviewedAt
-	}
 	v.ApplyChecks(f.checks, r.At, "supervisor:"+f.self)
 	if verdict == ReviewNeedsUser {
 		r.DecisionKey = f.decision.key
@@ -421,11 +374,11 @@ func (b *Book) applyToolReview(ctx context.Context, tx *ledgerTx, in ReviewInput
 		if f.parkDelayConsent {
 			r.ParkDelay = &ParkDelayState{Reason: park.Reason, Until: park.Until, WaitingOn: park.WaitingOn, Evidence: park.Evidence.Clone(), Supervisor: f.self}
 		}
-		if !f.findingDrop && !f.deadline.IsZero() {
+		if !f.deadline.IsZero() {
 			at := f.deadline.UTC()
 			r.Deadline = &at
 		}
-		if !f.findingDrop && f.reversible != nil {
+		if f.reversible != nil {
 			rev := *f.reversible
 			r.Reversible = &rev
 		}
@@ -545,9 +498,7 @@ func (b *Book) applyLeaderReview(ctx context.Context, tx *ledgerTx, in ReviewInp
 		r.Round, r.ReworkKind, r.StalledReworkRounds, r.QualityDefect = round, f.reworkKind, stalled, f.qualityDefect
 		r.Delivery = assistantwire.ManualRework{Attempt: newProjectHex(12), State: assistantwire.ReworkNotSent}
 	}
-	if verdict == ReviewAccepted && h.HasReceivedFindings(t.ID) {
-		v.ApplyChecks(f.checks, r.At, "supervisor:"+f.reviewer)
-	}
+	v.ApplyChecks(f.checks, r.At, "supervisor:"+f.reviewer)
 	v.State = verdict
 	if verdict == ReviewAccepted || verdict == ReviewCancelled {
 		v.ResumedAt = nil

@@ -37,6 +37,7 @@ type Target = interface {
 	PairedAt() time.Time
 	Blocked(chatID string) bool
 	Topic(chatID string) bool
+	SourceName() string
 }
 
 // Grants matches botport.OwnerTokenGrants structurally.
@@ -101,7 +102,7 @@ func toTarget(target Target) mentions.Target {
 	var chats mentions.ChatLister
 	var history mentions.HistoryReader
 	if api != nil && !nilClient(api) {
-		client = &botClient{Client: api}
+		client = &botClient{Client: api, sourceName: target.SourceName()}
 		if lister, ok := api.(botChatLister); ok {
 			chats = &chatLister{inner: lister}
 		}
@@ -121,7 +122,8 @@ func nilClient(api Client) bool {
 }
 
 type botClient struct {
-	Client Client
+	Client     Client
+	sourceName string
 }
 
 func (c *botClient) AppID() string { return c.Client.AppID() }
@@ -199,13 +201,20 @@ func (h *portableHost) Accept(ctx context.Context, api mentions.Client, ownerID 
 	event mentions.Event, request mentions.Request, now time.Time) error {
 	ev := convertEventToCard(event)
 	raw, _ := json.Marshal(ev)
+	// The source name is host-supplied (the installed extension's manifest), carried on the
+	// per-attempt target; it is never read from the request payload.
+	sourceName := ""
+	if client, ok := api.(*botClient); ok {
+		sourceName = client.sourceName
+	}
 	wake := &assistantwire.FeishuMentionWake{
-		Question:    request.Question(),
-		LarkxChatID: assistantwire.FeishuChatID(request.SourceChatID()),
-		ThreadID:    assistantwire.FeishuThreadID(request.ThreadID()),
-		Quote:       request.Quote(),
-		Context:     request.Context(),
-		Images:      convertImages(request.Images()),
+		Question:     request.Question(),
+		SourceChatID: assistantwire.FeishuChatID(request.SourceChatID()),
+		SourceName:   sourceName,
+		ThreadID:     assistantwire.FeishuThreadID(request.ThreadID()),
+		Quote:        request.Quote(),
+		Context:      request.Context(),
+		Images:       convertImages(request.Images()),
 	}
 	message := assistantwire.FeishuMessage{
 		Event: raw, From: assistantwire.FeishuFromMentionWake, Wake: wake,

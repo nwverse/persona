@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -19,8 +20,8 @@ import (
 type Option func(*Component)
 
 // Host is what external sources ask of the root Service beyond platform.Base and platform.Request. Independent
-// collaborators (directions, owner-turn verifier, guest book, page routines, prepared cards, card wait duration) are
-// wired at construction via Options.
+// collaborators (directions, owner-turn verifier, guest book, page routines, prepared cards, to-do book, saved-leader
+// / main-conversation / track-title readers, change notifiers, card wait duration) are wired at construction via Options.
 type Host interface {
 	platform.Base
 	platform.Request
@@ -30,11 +31,6 @@ type Host interface {
 	EnsureTodosLoaded(ctx context.Context) error
 	InternalFleetAutonomyCallerOK(ctx context.Context, machine, session string) bool
 	KnownSpace(ctx context.Context, self string) (string, error)
-	Leaders(ctx context.Context) ([]string, bool)
-	MainOn(ctx context.Context, machine, session string) bool
-	TodoTitle(id string) (string, bool)
-	TodosChanged(ctx context.Context)
-	TrackTitle(ctx context.Context, slug string) (string, bool)
 }
 
 // Component is the external sources on a Host. It holds no state of its own: bindings, policies and watch rules live in
@@ -47,6 +43,11 @@ type Component struct {
 	guestsOf                   func() *meetingbook.Port
 	pageRoutineOf              func() PageRoutineChecker
 	preparedCardOf             func() PreparedCardWaiter
+	todoBookOf                 func() *todobook.Book
+	trackTitleOf               func(context.Context, string) (string, bool)
+	mainOn                     func(context.Context, string, string) bool
+	savedLeaders               func(context.Context) ([]string, bool)
+	onTodosChanged             func(context.Context)
 	onWatchesChanged           func(context.Context)
 	onSendFact                 func(connectorwire.SentAsUser, int64)
 	isLeaderCaller             func(context.Context, string, string) bool
@@ -88,6 +89,31 @@ func WithPageRoutine(fn func() PageRoutineChecker) Option {
 // WithPreparedCard wires the prepared approval card waiter; nil fails closed with approval.ErrNotApplied.
 func WithPreparedCard(fn func() PreparedCardWaiter) Option {
 	return func(c *Component) { c.preparedCardOf = fn }
+}
+
+// WithTodoBook wires the to-do book used to check existence and resolve titles; nil or returning nil fails closed ("", false).
+func WithTodoBook(fn func() *todobook.Book) Option {
+	return func(c *Component) { c.todoBookOf = fn }
+}
+
+// WithTrackTitle wires the registered-track title reader; nil fails closed ("", false).
+func WithTrackTitle(fn func(context.Context, string) (string, bool)) Option {
+	return func(c *Component) { c.trackTitleOf = fn }
+}
+
+// WithMainOn wires the predicate identifying the owner's main conversation on its configured machine; nil fails closed (false).
+func WithMainOn(fn func(context.Context, string, string) bool) Option {
+	return func(c *Component) { c.mainOn = fn }
+}
+
+// WithSavedLeaders wires the saved-settings leader list reader used before the direction book reconciles; nil fails closed (nil, false).
+func WithSavedLeaders(fn func(context.Context) ([]string, bool)) Option {
+	return func(c *Component) { c.savedLeaders = fn }
+}
+
+// WithTodosChanged registers the notifier invoked when a binding deletion affects to-dos; nil is a safe no-op.
+func WithTodosChanged(fn func(context.Context)) Option {
+	return func(c *Component) { c.onTodosChanged = fn }
 }
 
 // WithWatchesChanged registers the typed-event broadcaster invoked when watch rules change.

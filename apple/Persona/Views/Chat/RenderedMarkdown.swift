@@ -8,8 +8,9 @@ import WebKit
 
 /// Formulas (KaTeX) and diagrams (Mermaid) drawn into pictures for Markdown (docs/apple/ios.md「Math and diagrams」): one hidden web
 /// view loads the bundled `render.html` (no network: its content security policy and a rule list block everything
-/// but the bundle), draws one thing at a time and snapshots it; pictures are kept in memory and on disk by what was
-/// drawn. Formulas are drawn black and shown as template images, so they take the text's color in both appearances;
+/// but the bundle), draws one thing at a time and snapshots it, or the formulas waiting for lines of text together
+/// (`drawTogether`); pictures are kept in memory and on disk by what was drawn. Nothing is begun while a chat is being
+/// scrolled (`setScrolling`), and the formulas of messages just loaded are drawn ahead (`warm`). Formulas are drawn black and shown as template images, so they take the text's color in both appearances;
 /// a diagram is drawn once per appearance in Mermaid's light or dark theme.
 @MainActor
 final class MarkdownRenderer {
@@ -56,15 +57,22 @@ final class MarkdownRenderer {
     private var jobs: [String: Job] = [:]
     /// The keys of those not begun, oldest first: the web view draws one thing at a time.
     private var waiting: [String] = []
+    /// Formulas asked for ahead (`warm`), drawn when nothing that shows waits. Not in `waiting`.
+    private var ahead: [String] = []
     private var drawing = false
+    /// Nothing is begun until the list stops, or this ends (`setScrolling`).
+    private var scrollHold: Task<Void, Never>?
+    private let longestHold: Duration
     private let dir: URL
 
     init(
         timeout: Duration = .seconds(15),
+        longestHold: Duration = .seconds(1),
         cacheDirectory: URL = URL.cachesDirectory.appending(path: "markdown-render", directoryHint: .isDirectory),
         makePage: @escaping () throws -> any MarkdownRenderPage = { try WebKitMarkdownRenderPage() }
     ) {
         self.timeout = timeout
+        self.longestHold = longestHold
         self.dir = cacheDirectory
         self.makePage = makePage
         images.totalCostLimit = 48 << 20
@@ -89,7 +97,8 @@ final class MarkdownRenderer {
 
     /// Part of every key: bumped when the drawing changes (the bundled scripts, the template), so old pictures go.
     /// 10: inline formulas cropped to themselves and carrying their baseline (`InlineFormula`).
-    nonisolated static let version = "10"
+    /// 11: formulas with a root or a stretched brace as wide as they are, not 2048 pt (`render.js`, `size`).
+    nonisolated static let version = "11"
 
     nonisolated static func key(_ kind: Kind, _ source: String, dark: Bool, points: CGFloat) -> String {
         let id = [version, kind.rawValue, source, kind == .mermaid && dark ? "dark" : "", String(Int(points * 10))].joined(separator: "\n")
@@ -146,6 +155,10 @@ final class MarkdownRenderer {
                 let job: Job
                 if let queued = jobs[key] {
                     job = queued
+                    if let i = ahead.firstIndex(of: key) { // asked for ahead, and now something shows it
+                        ahead.remove(at: i)
+                        waiting.append(key)
+                    }
                 } else {
                     job = Job(kind: kind, source: source, dark: dark, points: points)
                     jobs[key] = job
@@ -172,22 +185,147 @@ final class MarkdownRenderer {
         }
     }
 
-    /// Draws the oldest drawing waiting, once the one before is done: the web view draws one thing.
+    /// A chat's list is being scrolled (`scrolling`), or came to rest. While it moves no drawing is begun: the snapshot of
+    /// each takes the main thread and the render server in the middle of a scroll's frames, and its picture lays the row out
+    /// again. A hold ends by itself after `longestHold` (a list gone mid-glide never says it stopped; a long slow drag still
+    /// gets its formulas), and starts again with the next phase of the scroll.
+    func setScrolling(_ scrolling: Bool) {
+        scrollHold?.cancel()
+        scrollHold = nil
+        guard scrolling else { return drawNext() }
+        scrollHold = Task { [weak self, longestHold] in
+            do { try await Task.sleep(for: longestHold) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.scrollHold = nil
+            self.drawNext()
+        }
+    }
+
+    /// Gets `formulas` of messages just loaded into memory before their rows show them: read from the disk, or drawn when
+    /// nothing else waits. Nobody waits for them (`FullPageLoads` neither), and one that fails is drawn when it shows.
+    func warm(_ formulas: [String], points: CGFloat) async {
+        let keys = formulas.map { Self.key(.inlineMath, $0, dark: false, points: points) }
+        let dir = dir, scale = Self.screenScale
+        let missing = zip(formulas, keys).filter { _, key in
+            images.object(forKey: key as NSString) == nil && failures.object(forKey: key as NSString) == nil && jobs[key] == nil
+        }
+        guard !missing.isEmpty else { return }
+        let kept = await Task.detached(priority: .utility) {
+            missing.map { _, key in Self.decode(dir.appending(path: key + ".png"), scale: scale, template: true) }
+        }.value
+        guard !Task.isCancelled else { return }
+        var added: [String] = []
+        for ((source, key), image) in zip(missing, kept) {
+            if let image {
+                store(image, key)
+            } else if jobs[key] == nil, images.object(forKey: key as NSString) == nil {
+                jobs[key] = Job(kind: .inlineMath, source: source, dark: false, points: points)
+                added.append(key)
+            }
+        }
+        // The chat just opened goes first; what an earlier one still has to draw waits, or is left for when it shows.
+        ahead.insert(contentsOf: added, at: 0)
+        while ahead.count > Self.mostAhead { jobs[ahead.removeLast()] = nil }
+        drawNext()
+    }
+
+    /// The most formulas waiting to be drawn ahead, and the most one chat asks for (`ChatView.warmFormulas`).
+    nonisolated static let mostAhead = 240
+
+    /// The most formulas drawn together: about the page's height of ordinary ones (`WebKitMarkdownRenderPage`'s frame).
+    nonisolated static let together = 12
+
+    /// What to draw next: the oldest drawing waiting, with the inline formulas of its size waiting behind it when it is one;
+    /// what was asked for ahead only when nothing waits.
+    private func nextDrawings() -> [(key: String, job: Job)] {
+        func take(_ queue: inout [String]) -> [(key: String, job: Job)] {
+            guard let first = queue.first, let oldest = jobs[first] else { return [] }
+            guard oldest.kind == .inlineMath else {
+                queue.removeFirst()
+                return [(first, oldest)]
+            }
+            var taken: [(key: String, job: Job)] = []
+            queue.removeAll { key in
+                guard taken.count < Self.together, let job = jobs[key], job.kind == .inlineMath, job.points == oldest.points else { return false }
+                taken.append((key, job))
+                return true
+            }
+            return taken
+        }
+        waiting.removeAll { jobs[$0] == nil }
+        let shown = take(&waiting)
+        return shown.isEmpty ? take(&ahead) : shown
+    }
+
+    /// Begins the next drawing once the one before is done and no list is moving: the web view draws one thing.
     private func drawNext() {
-        guard !drawing, !waiting.isEmpty else { return }
-        let key = waiting.removeFirst()
-        guard let job = jobs[key] else { return drawNext() }
+        guard !drawing, scrollHold == nil else { return }
+        let next = nextDrawings()
+        guard !next.isEmpty else { return }
         drawing = true
         Task {
-            let result: Result<UIImage, Failure>
-            do {
-                result = .success(try await self.draw(job.kind, job.source, dark: job.dark, points: job.points))
-            } catch {
-                result = .failure(error as? Failure ?? .unavailable)
+            var alone = next
+            if next.count > 1, let results = await self.drawTogether(next.map(\.job)) {
+                alone = []
+                for (drawing, result) in zip(next, results) {
+                    if let result { self.finish(drawing.job, drawing.key, result) } else { alone.append(drawing) }
+                }
             }
-            self.finish(job, key, result)
+            for (key, job) in alone {
+                let result: Result<UIImage, Failure>
+                do {
+                    result = .success(try await self.draw(job.kind, job.source, dark: job.dark, points: job.points))
+                } catch {
+                    result = .failure(error as? Failure ?? .unavailable)
+                }
+                self.finish(job, key, result)
+            }
             self.drawing = false
             self.drawNext()
+        }
+    }
+
+    /// Several inline formulas in one pass of the page and one snapshot, cut apart off the main thread. Alone, each waited
+    /// for about four frames of the display and took a snapshot of its own, so a paragraph of ten kept the page busy for
+    /// most of a second (#53195). Nil when this page draws one at a time or the pass failed as a whole, and nil for a
+    /// formula it could not draw: those are drawn alone, as before.
+    private func drawTogether(_ jobs: [Job]) async -> [Result<UIImage, Failure>?]? {
+        #if os(iOS) || os(visionOS)
+        guard let points = jobs.first?.points else { return nil }
+        let start = Date()
+        let coldLoad = !loaded
+        var ok = false
+        defer { noteSlow(.inlineMath, length: jobs.map(\.source.count).max() ?? 0, start: start, coldLoad: coldLoad, ok: ok) }
+        do {
+            let page = try await loadedPage()
+            guard let rows = page as? any MarkdownRenderRowsPage else { return nil }
+            let drawings = try await step(on: page) { complete in
+                rows.renderRows(jobs.map(\.source), points: points, completion: complete)
+            }
+            guard drawings.count == jobs.count else { return nil }
+            let boxes = drawings.compactMap { try? $0.get().rect }
+            guard let first = boxes.first else { ok = true; return Self.sourceErrors(drawings) }
+            let sheet = boxes.dropFirst().reduce(first) { $0.union($1) }
+            let snapshot = try await snapshot(sheet, of: page)
+            let pictures = await Task.detached(priority: .userInitiated) {
+                drawings.map { drawing in (try? drawing.get()).flatMap { InlineFormula.cut($0, from: snapshot, of: sheet) } }
+            }.value
+            ok = true
+            return zip(Self.sourceErrors(drawings), pictures).map { error, picture in error ?? picture.map { .success($0) } }
+        } catch {
+            if let failure = error as? Failure, failure.isRetryable, let web { reset(web, because: failure) }
+            return nil
+        }
+        #else
+        return nil
+        #endif
+    }
+
+    /// The sources KaTeX cannot read among `drawings`; nil for the others.
+    private static func sourceErrors(_ drawings: [Result<Drawing, Failure>]) -> [Result<UIImage, Failure>?] {
+        drawings.map { drawing in
+            if case .failure(let failure) = drawing, !failure.isRetryable { return .failure(failure) }
+            return nil
         }
     }
 
@@ -212,6 +350,19 @@ final class MarkdownRenderer {
         job.waiters = [:]
     }
 
+    #if DEBUG
+    /// How many snapshots were taken (tests).
+    private(set) var snapshotsForTests = 0
+    #endif
+
+    /// A picture of `rect` of the page.
+    private func snapshot(_ rect: CGRect, of page: any MarkdownRenderPage) async throws -> UIImage {
+        #if DEBUG
+        snapshotsForTests += 1
+        #endif
+        return try await step(on: page) { complete in page.snapshot(rect, completion: complete) }
+    }
+
     private func store(_ image: UIImage, _ key: String) {
         images.setObject(image, forKey: key as NSString, cost: Int(image.size.width * image.size.height * 4 * 4))
     }
@@ -219,55 +370,15 @@ final class MarkdownRenderer {
     private func draw(_ kind: Kind, _ source: String, dark: Bool, points: CGFloat) async throws -> UIImage {
         let renderStart = Date()
         let coldLoad = !loaded
-        let kindLabel: String = switch kind {
-        case .inlineMath: "inline_math"
-        case .displayMath: "display_math"
-        case .mermaid: "mermaid"
-        }
         var renderSucceeded = false
-        defer {
-            let renderEnd = Date()
-            let durationMS = renderEnd.timeIntervalSince(renderStart) * 1000
-            if durationMS >= SDKTelemetry.slowOperationFloorMS {
-                SDKTelemetry.recordSlowOperation(
-                    op: "render.markdown",
-                    start: renderStart,
-                    end: renderEnd,
-                    words: [
-                        "render_kind": kindLabel,
-                        "len_bucket": SDKOperations.bucket(source.count, SDKOperations.lengthEdges),
-                        "page": SDKOperations.currentPage,
-                    ],
-                    numbers: ["duration_ms": durationMS],
-                    flags: ["cold_load": coldLoad, "ok": renderSucceeded],
-                    failed: !renderSucceeded
-                )
-            }
-        }
-        let page: any MarkdownRenderPage
-        if let web {
-            page = web
-        } else {
-            page = try makePage()
-            web = page
-            page.onTermination = { [weak self, weak page] in
-                guard let page else { return }
-                self?.reset(page, because: .unavailable)
-            }
-        }
-
+        defer { noteSlow(kind, length: source.count, start: renderStart, coldLoad: coldLoad, ok: renderSucceeded) }
         do {
-            if !loaded {
-                try await step(on: page, start: page.load)
-                loaded = true
-            }
+            let page = try await loadedPage()
             // Draw twice as large on the Mac's offscreen window so the result is sharp on Retina displays.
             let drawing = try await step(on: page) { complete in
                 page.render(kind, source, dark: dark, points: points * Self.density, completion: complete)
             }
-            let image = try await step(on: page) { complete in
-                page.snapshot(drawing.rect, completion: complete)
-            }
+            let image = try await snapshot(drawing.rect, of: page)
             #if os(iOS) || os(visionOS)
             renderSucceeded = true
             if kind == .mermaid { return image }
@@ -293,9 +404,55 @@ final class MarkdownRenderer {
             return sharp
             #endif
         } catch let failure as Failure {
-            if failure.isRetryable { reset(page, because: failure) }
+            if failure.isRetryable, let web { reset(web, because: failure) }
             throw failure
         }
+    }
+
+    /// The page, made and loaded when there is none.
+    private func loadedPage() async throws -> any MarkdownRenderPage {
+        let page: any MarkdownRenderPage
+        if let web {
+            page = web
+        } else {
+            page = try makePage()
+            web = page
+            page.onTermination = { [weak self, weak page] in
+                guard let page else { return }
+                self?.reset(page, because: .unavailable)
+            }
+        }
+        if !loaded {
+            try await step(on: page, start: page.load)
+            loaded = true
+        }
+        return page
+    }
+
+    /// Records a pass of the page that took a while (`render.markdown`): one drawing, or several formulas together (`length`: the longest
+    /// source's), which takes about as long as one.
+    private func noteSlow(_ kind: Kind, length: Int, start: Date, coldLoad: Bool, ok: Bool) {
+        let end = Date()
+        let durationMS = end.timeIntervalSince(start) * 1000
+        guard durationMS >= SDKTelemetry.slowOperationFloorMS else { return }
+        let label: String = switch kind {
+        case .inlineMath: "inline_math"
+        case .displayMath: "display_math"
+        case .mermaid: "mermaid"
+        }
+        SDKTelemetry.recordSlowOperation(
+            op: "render.markdown",
+            start: start,
+            end: end,
+            words: [
+                "render_kind": label,
+                "len_bucket": SDKOperations.bucket(length, SDKOperations.lengthEdges),
+                "page": SDKOperations.currentPage,
+            ],
+            numbers: ["duration_ms": durationMS],
+            flags: ["cold_load": coldLoad, "ok": ok],
+            failed: !ok
+        )
     }
 
     /// WebKit can abandon a callback altogether. The first callback, timeout, or reset settles this continuation
@@ -389,10 +546,18 @@ protocol MarkdownRenderPage: AnyObject {
     func discard()
 }
 
+/// A page that can also draw several inline formulas in one pass, each in a row of its own.
+@MainActor
+protocol MarkdownRenderRowsPage: MarkdownRenderPage {
+    /// One answer per source, in order: where it was drawn in the page, or why it was not.
+    func renderRows(_ sources: [String], points: CGFloat,
+                    completion: @escaping (Result<[Result<MarkdownRenderer.Drawing, MarkdownRenderer.Failure>], MarkdownRenderer.Failure>) -> Void)
+}
+
 /// The hidden page lives in a window so WebKit can paint snapshots. The renderer retains this delegate for the
 /// lifetime of the page, including after navigation finishes.
 @MainActor
-final class WebKitMarkdownRenderPage: NSObject, MarkdownRenderPage, WKNavigationDelegate {
+final class WebKitMarkdownRenderPage: NSObject, MarkdownRenderRowsPage, WKNavigationDelegate {
     private typealias Failure = MarkdownRenderer.Failure
 
     let webView: WKWebView
@@ -492,6 +657,18 @@ final class WebKitMarkdownRenderPage: NSObject, MarkdownRenderPage, WKNavigation
         }
         web.callAsyncJavaScript(script, arguments: arguments, in: nil, in: .page, completionHandler: { result in
             completion(result.mapError { _ in Failure.unavailable }.flatMap { Self.bounds(from: $0) })
+        })
+    }
+
+    func renderRows(_ sources: [String], points: CGFloat,
+                    completion: @escaping (Result<[Result<MarkdownRenderer.Drawing, MarkdownRenderer.Failure>], MarkdownRenderer.Failure>) -> Void) {
+        guard web.window != nil else { completion(.failure(.unavailable)); return }
+        web.callAsyncJavaScript("return await renderMathRows(sources, points)", arguments: ["sources": sources, "points": points],
+                                in: nil, in: .page, completionHandler: { result in
+            completion(result.mapError { _ in Failure.unavailable }.flatMap { answer in
+                guard let rows = answer as? [Any], rows.count == sources.count else { return .failure(.unavailable) }
+                return .success(rows.map { Self.bounds(from: $0) })
+            })
         })
     }
 
