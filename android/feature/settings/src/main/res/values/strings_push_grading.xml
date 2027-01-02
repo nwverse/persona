@@ -63,9 +63,9 @@
     <string name="settings_push_grading_auto_seen_off">Off</string>
     <string name="settings_push_grading_auto_seen_subtasks">Subtasks only</string>
     <string name="settings_push_grading_auto_seen_all">All autonomous</string>
-    <string name="settings_push_grading_pending_review_label">Wait before asking you to review</string>
-    <string name="settings_push_grading_pending_review_hint">Finished tasks stay in Working for this long before moving to Needs you for review.</string>
-    <string name="settings_push_grading_pending_review_off">Off (immediate)</string>
+    <string name="settings_push_grading_pending_review_label">Remind main chat about unreviewed tasks</string>
+    <string name="settings_push_grading_pending_review_hint">Finished tasks stay in Working. If a review is still unhandled after this long, remind the main chat once.</string>
+    <string name="settings_push_grading_pending_review_off">Off</string>
     <string name="settings_push_grading_can_wait_label">Delay reminders for decisions that can wait</string>
     <string name="settings_push_grading_can_wait_hint">Wait this long before moving a decision that can wait to Needs you.</string>
     <string name="settings_push_grading_can_wait_off">Off (keep in Can wait)</string>

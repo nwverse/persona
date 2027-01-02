@@ -674,18 +674,6 @@ func (r *reading) ownerDecides() (placement, bool) {
 			p.Line, p.Since = line(assistantwire.TodoLineKeyDecision, "text", d.Gate), utc(d.At)
 			return p, true
 		}
-		if r.pendingReviewWaiting() {
-			since := pendingReviewSince(r.f)
-			d, ok := pendingReviewSLADuration(r.f)
-			if !ok {
-				p.Line, p.Since = line(assistantwire.TodoLineKeyDecision), utc(since)
-				return p, true
-			}
-			if !since.IsZero() && !r.now.Before(since.Add(d)) {
-				p.Line, p.Since = line(assistantwire.TodoLineKeyDecision), utc(since)
-				return p, true
-			}
-		}
 		return placement{}, false
 	case a != nil && r.canWaitAsk(a): // row 4
 		return placement{}, false
@@ -1282,13 +1270,6 @@ func moments(f *Facts, now time.Time) []time.Time {
 	add(lastActivity(f, now).Add(inactiveAfter))
 	if due, ok := dueEnd(f); ok {
 		add(due)
-	}
-	if reviewState(f) == reviewPending {
-		if since := pendingReviewSince(f); !since.IsZero() {
-			if duration, ok := pendingReviewSLADuration(f); ok {
-				add(since.Add(duration))
-			}
-		}
 	}
 	if ask := openAsk(f); ask != nil && canWaitDecision(ask) {
 		if _, until := CanWaitHeld(ask.AskedAt, now, f.CanWaitSLAHours, f.CanWaitSLADisabled); !until.IsZero() {

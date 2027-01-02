@@ -186,8 +186,12 @@ rule below. Native clients keep their existing two-entry presentation until they
 - **A supervisor's review is not the owner's.** A supervised task judged finished waits in `pending_review` for its
   supervisor (the background supervisor, a leader, or the conversation that handed it out; "Supervision" and
   "Background supervisor" below), who closes it with `task_review`. That review is Persona's to do, so the Needs you
-  badge does not count it. It comes to the owner only when something of it is theirs: its agent asks, it has an open
-  `ask` (please verify), or the review ends in `needs_user`. Unchanged by this: the To-dos page's sections, the
+  badge and list never count it regardless of age or `todos_v2_pending_review_sla_hours` (0 disables reminders without
+  escalating to Needs you). While unhandled, the supervision watch sends the supervisor one light `review_nudge` after
+  2 hours and reminds the main conversation once when `todos_v2_pending_review_sla_hours` (default 24 hours) elapses,
+  without pushing the user; when the main conversation is already the supervisor, it is reminded at most once per
+  review round. It comes to the owner only when something of it is theirs: its agent asks, it has an open
+  `ask` (please verify), a delivery waits on the owner, or the review ends in `needs_user`. Unchanged by this: the To-dos page's sections, the
   direction tree's `review` state, the Today card's "Waiting for your review" and pushes. Before 2026-11-15 every
   `pending_review` task was listed under Needs you, a rule older than the background supervisor (#4927): most of what
   the owner was shown there was a review Persona finished on its own minutes later.

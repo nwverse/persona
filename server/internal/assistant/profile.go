@@ -294,8 +294,8 @@ type Settings struct {
 	// TodosV2AutoSeen controls whether autonomously completed to-dos auto-clear unseen badges under todos_v2=true (#16098):
 	// "off", "subtasks" (part_of children only), or "all_autonomous" (default when empty).
 	TodosV2AutoSeen string `json:"todos_v2_auto_seen,omitempty"`
-	// TodosV2PendingReviewSLAHours controls how many hours pending_review stays quiet in working under todos_v2=true
-	// before escalating to needs_you (#16098): 0 (off — immediate needs_you), 12, 24 (default when nil), or 48.
+	// TodosV2PendingReviewSLAHours controls how many hours an unhandled pending_review task waits before reminding
+	// the main conversation once (#16098): 0 (off — no reminder, never moves to needs_you), 12, 24 (default when nil), or 48.
 	TodosV2PendingReviewSLAHours *int `json:"todos_v2_pending_review_sla_hours,omitempty"`
 	// TodosV2CanWaitSLAHours controls how many hours non-critical can_wait decisions wait under todos_v2=true
 	// before aging into active needs_you (#16098): 0 (off — never auto-escalate), 24, 48 (default when nil), or 72.

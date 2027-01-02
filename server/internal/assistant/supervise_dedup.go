@@ -53,7 +53,7 @@ func digestFingerprint(e prompts.SuperviseEntry, g supervisequeue.Signal) (strin
 		// Keep the latest episode in each slot. Rendered wording can change on retries.
 		return supervisequeue.EpisodeFingerprint(g.ID(), g.Key)
 	}
-	if g.Kind == supervisequeue.SigStaleTodo || g.Kind == supervisequeue.SigAcceptanceRecheck || g.Kind == supervisequeue.SigAdmissionWait || g.Kind == supervisequeue.SigTodoReady || g.Kind == supervisequeue.SigParentCloseout || g.Kind == supervisequeue.SigCoveredByDone || g.Kind == supervisequeue.SigOutageRecovery || g.Kind == supervisequeue.SigTopicFollowup || g.Kind == supervisequeue.SigOrphaned && g.WorkerSet != "" {
+	if g.Kind == supervisequeue.SigStaleTodo || g.Kind == supervisequeue.SigReviewNudge || g.Kind == supervisequeue.SigAcceptanceRecheck || g.Kind == supervisequeue.SigAdmissionWait || g.Kind == supervisequeue.SigTodoReady || g.Kind == supervisequeue.SigParentCloseout || g.Kind == supervisequeue.SigCoveredByDone || g.Kind == supervisequeue.SigOutageRecovery || g.Kind == supervisequeue.SigTopicFollowup || g.Kind == supervisequeue.SigOrphaned && g.WorkerSet != "" {
 		// One durable wake per to-do and source episode, independent of restarts, sweeps or rendered wording.
 		return supervisequeue.SourceFingerprint(g.Key, g.Todo, g.Kind)
 	}
@@ -267,14 +267,14 @@ func (s *Service) reserveBatch(ctx context.Context, entries []prompts.SuperviseE
 			}
 			resumingIDs = append(resumingIDs, id)
 		}
-		fingerprint := superviseFingerprint{Hash: hash, At: now.UTC(), Key: signals[i].Key, Permanent: signals[i].MatterWake() || signals[i].Kind == bgjob.Completed || signals[i].Kind == supervisequeue.SigAcceptanceRecheck || signals[i].Kind == supervisequeue.SigAdmissionWait || signals[i].Kind == supervisequeue.SigParkContactDue || signals[i].Kind == supervisequeue.SigParkPRReviewDue || signals[i].Kind == supervisequeue.SigPRConflict ||
+		fingerprint := superviseFingerprint{Hash: hash, At: now.UTC(), Key: signals[i].Key, Permanent: signals[i].MatterWake() || signals[i].Kind == bgjob.Completed || signals[i].Kind == supervisequeue.SigReviewNudge || signals[i].Kind == supervisequeue.SigAcceptanceRecheck || signals[i].Kind == supervisequeue.SigAdmissionWait || signals[i].Kind == supervisequeue.SigParkContactDue || signals[i].Kind == supervisequeue.SigParkPRReviewDue || signals[i].Kind == supervisequeue.SigPRConflict ||
 			signals[i].Kind == supervisequeue.SigDraftPR || signals[i].Kind == supervisequeue.SigParkedSummary || signals[i].Kind == supervisequeue.SigPREvent || signals[i].Kind == supervisequeue.SigPRMerged || signals[i].Kind == supervisequeue.SigNeedsUserExternalInfo,
 			Routine: policy.Enabled && signals[i].StalledShell == "" && !relay.DigestAtOnce(signals[i]),
 			Stale:   signals[i].Kind == supervisequeue.SigStaleTodo}
 		if signals[i].Kind == supervisequeue.SigParkContactDue || signals[i].Kind == supervisequeue.SigParkPRReviewDue || signals[i].Kind == supervisequeue.SigAllStopped || signals[i].Kind == supervisequeue.SigParkedSummary || signals[i].Kind == supervisequeue.SigPREvent || signals[i].Kind == supervisequeue.SigPRMerged || signals[i].Kind == supervisequeue.SigNeedsUserExternalInfo || signals[i].Kind == supervisequeue.SigRecovered || keptUntilChange(signals[i]) || signals[i].Kind == supervisequeue.SigStaleTodo {
 			fingerprint.Todo = signals[i].Todo
 		}
-		if g := signals[i]; g.Kind == supervisequeue.SigAcceptanceRecheck || g.Kind == supervisequeue.SigAdmissionWait || g.Kind == supervisequeue.SigTodoReady || g.Kind == supervisequeue.SigParentCloseout || g.Kind == supervisequeue.SigCoveredByDone || g.Kind == supervisequeue.SigOutageRecovery || g.Kind == supervisequeue.SigTopicFollowup ||
+		if g := signals[i]; g.Kind == supervisequeue.SigReviewNudge || g.Kind == supervisequeue.SigAcceptanceRecheck || g.Kind == supervisequeue.SigAdmissionWait || g.Kind == supervisequeue.SigTodoReady || g.Kind == supervisequeue.SigParentCloseout || g.Kind == supervisequeue.SigCoveredByDone || g.Kind == supervisequeue.SigOutageRecovery || g.Kind == supervisequeue.SigTopicFollowup ||
 			g.TodoV2Wake() || g.ExternalPRReview() || g.Kind == supervisequeue.SigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" || g.InboxForwardFailed() {
 			fingerprint.Todo = g.Todo
 		}

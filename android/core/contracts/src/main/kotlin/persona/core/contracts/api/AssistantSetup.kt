@@ -246,7 +246,7 @@ data class AssistantConfig(
     @SerialName("kb_topics") val kbTopics: Boolean? = null,
     /** Auto-clear unseen badge policy under `todos_v2` (`off` / `subtasks` / `all_autonomous`); null on older hubs. */
     @SerialName("todos_v2_auto_seen") val todosV2AutoSeen: String? = null,
-    /** Pending review quiet window in hours (`0`, `12`, `24`, `48`); null on older hubs. */
+    /** Hours an unhandled pending review waits before reminding the main chat once (`0`, `12`, `24`, `48`); null on older hubs. */
     @SerialName("todos_v2_pending_review_sla_hours") val todosV2PendingReviewSlaHours: Int? = null,
     /** Non-urgent decision deferral window in hours (`0`, `24`, `48`, `72`); null on older hubs. */
     @SerialName("todos_v2_can_wait_sla_hours") val todosV2CanWaitSlaHours: Int? = null,
@@ -546,7 +546,7 @@ data class AssistantConfigUpdate(
     @SerialName("kb_topics") val kbTopics: Boolean? = null,
     /** Auto-clear unseen badge policy (`off` / `subtasks` / `all_autonomous`); null leaves unchanged. */
     @SerialName("todos_v2_auto_seen") val todosV2AutoSeen: String? = null,
-    /** Pending review quiet window in hours (`0`, `12`, `24`, `48`); null leaves unchanged. */
+    /** Hours an unhandled pending review waits before reminding the main chat once (`0`, `12`, `24`, `48`); null leaves unchanged. */
     @SerialName("todos_v2_pending_review_sla_hours") val todosV2PendingReviewSlaHours: Int? = null,
     /** Non-urgent decision deferral window in hours (`0`, `24`, `48`, `72`); null leaves unchanged. */
     @SerialName("todos_v2_can_wait_sla_hours") val todosV2CanWaitSlaHours: Int? = null,

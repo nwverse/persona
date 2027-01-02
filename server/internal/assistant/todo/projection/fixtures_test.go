@@ -218,10 +218,9 @@ func holdsTo(t *testing.T, def string, raw []byte) string {
 
 func TestProjectionFollowsTheViewCases(t *testing.T) {
 	nextChange := map[string]string{
-		"can_wait_decision":                          "2026-11-12T10:00:00Z",
-		"step_and_parent_both_ask":                   "2026-11-12T09:00:00Z",
-		"can_wait_with_agent_asks":                   "2026-11-12T10:00:00Z",
-		"stopped_unfinished_closeout_needs_followup": "2026-11-19T10:00:00Z",
+		"can_wait_decision":        "2026-11-12T10:00:00Z",
+		"step_and_parent_both_ask": "2026-11-12T09:00:00Z",
+		"can_wait_with_agent_asks": "2026-11-12T10:00:00Z",
 	}
 	for _, c := range readCases[viewInput](t, "todo-view/todo_view.json") {
 		t.Run(c.Name, func(t *testing.T) {
@@ -230,9 +229,9 @@ func TestProjectionFollowsTheViewCases(t *testing.T) {
 			want := c.Expected.View
 			switch c.Name {
 			case "review_pending":
-				want = json.RawMessage(`{"phase":"working","section":"working","reason":"persona_working","line":{"key":"persona_working"},"since":"2026-11-10T11:30:00Z","next_change_at":"2026-11-11T11:30:00Z","rank":0}`)
+				want = json.RawMessage(`{"phase":"working","section":"working","reason":"persona_working","line":{"key":"persona_working"},"since":"2026-11-10T11:30:00Z","rank":0}`)
 			case "reported_done_seen_awaits_acceptance":
-				want = json.RawMessage(`{"phase":"working","section":"working","reason":"persona_working","line":{"key":"persona_working"},"since":"2026-11-18T10:00:00Z","next_change_at":"2026-11-19T10:00:00Z","rank":0}`)
+				want = json.RawMessage(`{"phase":"working","section":"working","reason":"persona_working","line":{"key":"persona_working"},"since":"2026-11-18T10:00:00Z","rank":0}`)
 			}
 			if at := nextChange[c.Name]; at != "" {
 				var fields map[string]any

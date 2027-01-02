@@ -72,7 +72,8 @@ describe("Settings › Labs copy", () => {
   it("uses consistent terms in task views and attention settings (#18345)", () => {
     expect(jaTodos.v2_header_needs_you).toContain("要対応");
     expect(ja.todos_v2_pending_review_sla_hint).toContain("要対応");
-    expect(ja.todos_v2_pending_review_sla_off).toContain("要対応");
+    expect(ja.todos_v2_pending_review_sla_hint).toContain("メイン会話");
+    expect(ja.todos_v2_pending_review_sla_off).toBe("オフ");
     expect(ja.todos_v2_can_wait_sla_hint).toContain("要対応");
     expect(ja.todos_v2_fold_children_hint).toContain("要対応");
 

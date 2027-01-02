@@ -276,21 +276,12 @@ func TestTodosV2AttentionPrefsPendingReviewSLA(t *testing.T) {
 		return p.byID()[td.ID].Section
 	}
 
-	// 15h old pending_review:
-	// - todos_v2=true, SLA=24 -> working
-	setSLA(24)
-	if got := sectionOf(); got != assistantwire.TodoListSectionWorking {
-		t.Fatalf("todos_v2=true SLA=24 15h pending_review section = %q, want working", got)
-	}
-	// - todos_v2=true, SLA=12 -> needs_you
-	setSLA(12)
-	if got := sectionOf(); got != assistantwire.TodoListSectionNeedsYou {
-		t.Fatalf("todos_v2=true SLA=12 15h pending_review section = %q, want needs_you", got)
-	}
-	// - todos_v2=true, SLA=0 -> needs_you immediately
-	setSLA(0)
-	if got := sectionOf(); got != assistantwire.TodoListSectionNeedsYou {
-		t.Fatalf("todos_v2=true SLA=0 pending_review section = %q, want needs_you", got)
+	// 15h old pending_review stays in working regardless of SLA (24, 12, or 0/off).
+	for _, hours := range []int{24, 12, 0} {
+		setSLA(hours)
+		if got := sectionOf(); got != assistantwire.TodoListSectionWorking {
+			t.Fatalf("SLA=%d 15h pending_review section = %q, want working", hours, got)
+		}
 	}
 }
 

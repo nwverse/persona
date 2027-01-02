@@ -1464,7 +1464,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g supervisequeue.Signa
 	if driftCheck != "" && !triedQueued && !s.driftCheckStillValid(ctx, "", t, prompts.SuperviseEntry{}, g) {
 		driftCheck = ""
 	}
-	if g.Kind == supervisequeue.SigEscalated || g.Kind == supervisequeue.SigLeaderStuck || g.Unreachable || g.Kind == supervisequeue.SigStuckEscalated {
+	if g.Kind == supervisequeue.SigEscalated || g.Kind == supervisequeue.SigLeaderStuck || g.Unreachable || g.Kind == supervisequeue.SigStuckEscalated || g.PendingReviewMain() {
 		seat, _ := s.activeSupervisor(ctx, v.Supervisor)
 		if s.privateSupervisor(ctx, cmp.Or(g.SpaceSlug, seat.Space)) || (g.Kind == supervisequeue.SigLeaderStuck || g.Unreachable && g.Recipient != "") && s.noticePrivate(ctx, g.SpaceSlug, g.RaisedBy) {
 			return prompts.SuperviseEntry{ID: t.ID, Kind: g.Kind, Title: s.privateSpaceName(ctx), Detail: g.Kind, SupervisorGone: g.Unreachable}, true, false

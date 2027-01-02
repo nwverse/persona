@@ -50,7 +50,7 @@ import persona.core.designsystem.Tokens
  * Progressive-disclosure attention & display preferences panel aligned 1:1 with
  * `web/src/views/settings/TodosV2AttentionPrefs.tsx`:
  * - Auto-clear unseen badge (`todos_v2_auto_seen`)
- * - Pending review quiet window (`todos_v2_pending_review_sla_hours`)
+ * - Pending review main-chat reminder threshold (`todos_v2_pending_review_sla_hours`)
  * - Non-urgent decision deferral window (`todos_v2_can_wait_sla_hours`)
  * - Task quiet hours (`todos_v2_quiet_hours`, 24h HH:MM-HH:MM with distinct start/end)
  * - Digest batch window (`todos_v2_digest_window_minutes`, synced via `/attention-prefs` with `/assistant` fallback)

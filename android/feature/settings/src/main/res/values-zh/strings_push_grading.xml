@@ -63,9 +63,9 @@
     <string name="settings_push_grading_auto_seen_off">关闭</string>
     <string name="settings_push_grading_auto_seen_subtasks">仅子任务</string>
     <string name="settings_push_grading_auto_seen_all">全部自主任务</string>
-    <string name="settings_push_grading_pending_review_label">多久后提醒你验收</string>
-    <string name="settings_push_grading_pending_review_hint">任务完成后先留在「进行中」，到时再移到「需要你」，请你验收。</string>
-    <string name="settings_push_grading_pending_review_off">关闭（立即进入「需要你」）</string>
+    <string name="settings_push_grading_pending_review_label">待验收超时提醒主对话</string>
+    <string name="settings_push_grading_pending_review_hint">任务待验收时留在「进行中」，不会进入「需要你」；超过这个时间未处理，提醒主对话一次。</string>
+    <string name="settings_push_grading_pending_review_off">关闭</string>
     <string name="settings_push_grading_can_wait_label">多久后提醒你处理不紧急的决定</string>
     <string name="settings_push_grading_can_wait_hint">不紧急的决定等到这个时间，再移到「需要你」。</string>
     <string name="settings_push_grading_can_wait_off">关闭（继续等候）</string>

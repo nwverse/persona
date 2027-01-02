@@ -258,7 +258,7 @@ func (s *Service) digestTo(ctx context.Context, cfg Settings, g supervisequeue.S
 	}
 	// Explicit escalations keep their destination; needs_user alone is not an escalation.
 	if t, ok := s.book().Now(g.Todo); ok && t.Supervision != nil && t.Supervision.Assigned() &&
-		g.Kind != supervisequeue.SigAsk && g.Kind != supervisequeue.SigEscalated && g.Kind != supervisequeue.SigStuckEscalated &&
+		g.Kind != supervisequeue.SigAsk && g.Kind != supervisequeue.SigEscalated && g.Kind != supervisequeue.SigStuckEscalated && !g.PendingReviewMain() &&
 		!(g.Kind == supervisequeue.SigDecide && g.Unreachable && g.Recipient != "" && g.To == cfg.Main) {
 		return s.effectiveSupervisor(ctx, cfg, t)
 	}
@@ -364,7 +364,7 @@ func (s *Service) digestConversation(ctx context.Context, cfg Settings, g superv
 	if to != cfg.Main && !s.runtimeWithoutSupervisionPolicy(ctx, s.directionMachine(ctx, cfg, to), to) {
 		return to
 	}
-	if g.Kind == supervisequeue.SigFailed || g.Kind == supervisequeue.SigTodoReady || g.Kind == supervisequeue.SigStaleTodo || g.Kind == supervisequeue.SigParentCloseout || g.TodoV2Wake() {
+	if g.Kind == supervisequeue.SigFailed || g.Kind == supervisequeue.SigTodoReady || g.Kind == supervisequeue.SigStaleTodo || g.Kind == supervisequeue.SigParentCloseout || g.TodoV2Wake() || g.PendingReviewMain() {
 		return cfg.Main // a runtime fallback never delegates startup rights
 	}
 	own := s.runtimeSupervisorFallback(ctx, cfg)

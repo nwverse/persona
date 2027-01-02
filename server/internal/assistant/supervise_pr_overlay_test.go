@@ -206,13 +206,10 @@ func TestSupervisePendingReviewNudgeTodosV2(t *testing.T) {
 		return p.byID()[todo.ID], p.counts()
 	}
 
-	// < 2h: stays in working, no nudge yet.
+	// < 2h: stays in working, no nudge yet, no escalation timer.
 	v1h, c1h := projectAt(since.Add(90 * time.Minute))
-	if v1h.Section != assistantwire.TodoListSectionWorking || c1h.NeedsYou != 0 {
+	if v1h.Section != assistantwire.TodoListSectionWorking || c1h.NeedsYou != 0 || !v1h.NextChangeAt.IsZero() {
 		t.Fatalf("todos_v2 <2h: view=%+v counts=%+v", v1h, c1h)
-	}
-	if !v1h.NextChangeAt.Equal(since.Add(pendingReviewEscalateAfter).UTC()) {
-		t.Fatalf("todos_v2 <2h: next_change_at=%v, want %v", v1h.NextChangeAt, since.Add(pendingReviewEscalateAfter).UTC())
 	}
 	s.superviseWatch(ctx, since.Add(pendingReviewNudgeAfter-time.Minute))
 	if slices.Contains(pendingKinds(s, todo.ID), supervisequeue.SigReviewNudge) {
@@ -233,22 +230,17 @@ func TestSupervisePendingReviewNudgeTodosV2(t *testing.T) {
 		t.Fatalf("expected signal=review_nudge in supervisor notice:\n%s", notice)
 	}
 
-	// Repeated ticks in 2h..24h must not re-nudge for the same pending_review round.
+	// Repeated ticks in 2h..24h and >24h: stays in working (never needs_you), and main (already supervisor) is not nudged twice.
 	holdDigest(s)
 	s.superviseWatch(ctx, since.Add(4*time.Hour))
 	s.superviseWatch(ctx, since.Add(12*time.Hour))
-	if slices.Contains(pendingKinds(s, todo.ID), supervisequeue.SigReviewNudge) {
-		t.Fatalf("duplicate %s queued in same round: %v", supervisequeue.SigReviewNudge, pendingKinds(s, todo.ID))
-	}
-
-	// > 24h: forced escalation into needs_you, and no further review_nudge.
 	v25h, c25h := projectAt(since.Add(25 * time.Hour))
-	if v25h.Section != assistantwire.TodoListSectionNeedsYou || c25h.Sections.Of(assistantwire.TodoListSectionNeedsYou) != 1 {
-		t.Fatalf("todos_v2 >24h: view=%+v counts=%+v, want needs_you", v25h, c25h)
+	if v25h.Section != assistantwire.TodoListSectionWorking || c25h.NeedsYou != 0 {
+		t.Fatalf("todos_v2 >24h: view=%+v counts=%+v, want working with needs_you=0", v25h, c25h)
 	}
 	s.superviseWatch(ctx, since.Add(25*time.Hour))
 	if slices.Contains(pendingKinds(s, todo.ID), supervisequeue.SigReviewNudge) {
-		t.Fatalf("todos_v2 >24h should not queue %s after escalation: %v", supervisequeue.SigReviewNudge, pendingKinds(s, todo.ID))
+		t.Fatalf("duplicate %s queued for main supervisor in same round: %v", supervisequeue.SigReviewNudge, pendingKinds(s, todo.ID))
 	}
 
 }

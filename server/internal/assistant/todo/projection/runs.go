@@ -16,15 +16,14 @@ import (
 
 // Windows the rules use. Each is half open: the view changes at the window's end, which next_change_at names.
 const (
-	failedStartFor             = 48 * time.Hour   // row 1: a failed start needs the owner this long after the failure
-	justFinishedFor            = 24 * time.Hour   // rows 6 and 9: closed work unseen, or finished work after it was seen
-	inactiveAfter              = 48 * time.Hour   // row 13: no activity this long gets the Inactive mark
-	usageLimitGrace            = 10 * time.Minute // a usage limit still holds this long past its reset
-	retryGrace                 = 5 * time.Minute  // a scheduled retry still counts this long past its wake_at (the hub's wakeGrace)
-	prFreshFor                 = 15 * time.Minute // PR facts count this long after they were checked
-	pendingReviewEscalateAfter = 24 * time.Hour   // pending_review stays in working this long, then surfaces to needs_you
-	canWaitEscalateAfter       = 48 * time.Hour   // non-critical can_wait decisions age into active needs_you after this long
-	stoppedFollowupAfter       = time.Hour        // unfinished stops need follow-up only after a full hour
+	failedStartFor       = 48 * time.Hour   // row 1: a failed start needs the owner this long after the failure
+	justFinishedFor      = 24 * time.Hour   // rows 6 and 9: closed work unseen, or finished work after it was seen
+	inactiveAfter        = 48 * time.Hour   // row 13: no activity this long gets the Inactive mark
+	usageLimitGrace      = 10 * time.Minute // a usage limit still holds this long past its reset
+	retryGrace           = 5 * time.Minute  // a scheduled retry still counts this long past its wake_at (the hub's wakeGrace)
+	prFreshFor           = 15 * time.Minute // PR facts count this long after they were checked
+	canWaitEscalateAfter = 48 * time.Hour   // non-critical can_wait decisions age into active needs_you after this long
+	stoppedFollowupAfter = time.Hour        // unfinished stops need follow-up only after a full hour
 )
 
 // runKind is how one linked run stands, as far as the rules care; the order is the order runReading checks them in.
@@ -594,18 +593,6 @@ func pendingReviewSince(f *Facts) time.Time {
 		return *f.Supervision.PendingSince
 	}
 	return f.Supervision.UpdatedAt
-}
-
-// pendingReviewSLADuration returns the effective pending_review quiet window.
-// ok is false when quiet sinking is disabled (surfaces immediately to needs_you).
-func pendingReviewSLADuration(f *Facts) (time.Duration, bool) {
-	if f.PendingReviewSLADisabled {
-		return 0, false
-	}
-	if f.PendingReviewSLAHours > 0 {
-		return time.Duration(f.PendingReviewSLAHours) * time.Hour, true
-	}
-	return pendingReviewEscalateAfter, true
 }
 
 // canWaitSLADuration returns the effective can_wait auto-escalation window.
