@@ -359,7 +359,7 @@ func TestTaskReviewDismissalSameEverywhere(t *testing.T) {
 				health = task.Health
 			}
 		}
-		return triageTodo(list[0], noSessions, time.Now(), time.Time{}, time.UTC, false), health
+		return placeForTest(list[0], noSessions, time.Now()), health
 	}
 	if tr, health := read(); tr.Rule != ruleOwnerDecides || health != "等你处理" {
 		t.Fatalf("before: %+v %q", tr, health)

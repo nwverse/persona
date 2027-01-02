@@ -1505,7 +1505,7 @@ permissions and questions go to its supervising conversation (the main conversat
 project it is filed under, who filed it, since when, and when it ended (it left `assistant.leaders`; nothing is
 deleted). Extensions granted `leaders.read` are told each change once (`leader.changed`), and the hub reports from the
 task ledger, with no model call (`leader_reports.go`, `leader.report`): `reached` when a review accepts a leader's task,
-`decision` when a review needs the owner, and `stuck` when, by the To-dos SOP's Go copy (`todo_triage.go`), the task sits
+`decision` when a review needs the owner, and `stuck` when, by the manager's view of it (`todo_v2_projection_adapters.go`), the task sits
 in Waiting on you or stopped unfinished with no move for max(2 hours, `expect_minutes` × 1.5); a missing estimate uses 2 hours. Stuck is told at most once a day, and only by the
 10-minute loop, because it asks the agents' machines. What was told is kept in `assistant.leader_reports`, so a restart
 tells nothing again. Reviews from before reports started on the hub are not told. A stuck task is also one

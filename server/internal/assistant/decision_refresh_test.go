@@ -61,7 +61,7 @@ func requireRefreshOwnerFacing(t *testing.T, s *Service, id string) {
 		t.Error("the current decision is absent from the owner board")
 	}
 	listed := refreshListedTodo(ctx, s, id)
-	if tr := triageTodo(listed, noSessions, time.Now(), time.Time{}, time.UTC, false); tr.Section != triageWaiting {
+	if tr := placeForTest(listed, noSessions, time.Now()); tr.Section != triageWaiting {
 		t.Errorf("the current decision is not in Needs you: %+v", tr)
 	}
 	title := todoNow(s, id).Title
@@ -96,7 +96,7 @@ func requireRefreshNotOwnerFacing(t *testing.T, s *Service, id string) {
 	if listed.DecisionReview != nil {
 		t.Errorf("the handed-back round still exposes decision_review: %+v", listed.DecisionReview)
 	}
-	if tr := triageTodo(listed, noSessions, time.Now(), time.Time{}, time.UTC, false); tr.Section == triageWaiting {
+	if tr := placeForTest(listed, noSessions, time.Now()); tr.Section == triageWaiting {
 		t.Errorf("the handed-back needs_user fallback is still in Needs you: %+v", tr)
 	}
 	now := time.Now()
@@ -167,7 +167,7 @@ func TestDecisionRefreshDismissedRecheckLeavesActualGET(t *testing.T) {
 	if row.Ask != nil || row.Supervision.State != "" || row.DecisionReview != nil {
 		t.Fatalf("the handed-back dismissal is still a live owner round: %+v", row)
 	}
-	if tr := triageTodo(row, noSessions, time.Now(), time.Time{}, time.UTC, false); tr.Section == triageWaiting || tr.Rule == ruleOwnerDecides {
+	if tr := placeForTest(row, noSessions, time.Now()); tr.Section == triageWaiting || tr.Rule == ruleOwnerDecides {
 		t.Fatalf("the handed-back dismissal returned to Needs you: %+v", tr)
 	}
 }

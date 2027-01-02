@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
@@ -22,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/todo/boardview"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todo/queuedplans"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistant/todo/roundread"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
@@ -594,71 +594,11 @@ func populateTodoRepoGates(list []listedTodo, reposByTodo map[string][]repositor
 }
 
 func buildRepoGateInputs(t todobook.Todo, bound []repository.TaskRepository) []repoGateRepo {
-	// Closeout settles the live gate. Cached PR observations remain available as history.
-	if t.DoneAt != nil {
-		return nil
-	}
-	return linkedRepoGateInputs(bound, repoGatePRObservations(t))
+	return readmodel.RepoGateInputs(t, bound)
 }
 
-func repoGatePRObservations(t todobook.Todo) map[string]stages.TodoPRStatus {
-	prByURL := make(map[string]stages.TodoPRStatus, len(t.OtherPRs)+1)
-	for _, pr := range t.OtherPRs {
-		if key := normalizeRepoGateURL(pr.URL); key != "" {
-			prByURL[key] = pr
-		}
-	}
-	if t.PRStatus != nil {
-		if key := normalizeRepoGateURL(t.PRStatus.URL); key != "" {
-			prByURL[key] = *t.PRStatus
-		}
-	} else if key := normalizeRepoGateURL(t.PRURL); key != "" {
-		if _, exists := prByURL[key]; !exists {
-			prByURL[key] = stages.TodoPRStatus{URL: strings.TrimSpace(t.PRURL), State: "open"}
-		}
-	}
-	return prByURL
-}
-
-// linkedRepoGateInputs takes membership from repository links and status from matching observations.
 func linkedRepoGateInputs(bound []repository.TaskRepository, prByURL map[string]stages.TodoPRStatus) []repoGateRepo {
-	out := make([]repoGateRepo, 0, len(bound))
-	for _, repo := range bound {
-		repoKey := cmp.Or(strings.TrimSpace(repo.SourceSnapshot.Identity.CanonicalURL), strings.TrimSpace(repo.RepoID))
-		repoLabel := cmp.Or(strings.TrimSpace(repo.SourceSnapshot.Identity.Path), strings.TrimSpace(repo.DirectoryAlias), repoKey)
-		isTarget := len(repo.Links) == 0
-		for _, l := range repo.Links {
-			if role := strings.TrimSpace(l.Role); role == "" || role == repository.LinkRoleDelivery {
-				isTarget = true
-				break
-			}
-		}
-		var prs []repoGatePR
-		if isTarget {
-			seenPRs := map[string]bool{}
-			for _, l := range repo.Links {
-				if strings.TrimSpace(l.Role) == repository.LinkRoleReference || l.Kind != "pull_request" {
-					continue
-				}
-				key := normalizeRepoGateURL(l.CanonicalURL)
-				if key == "" || seenPRs[key] {
-					continue
-				}
-				seenPRs[key] = true
-				if obs, ok := prByURL[key]; ok {
-					prs = append(prs, toRepoGatePR(l.CanonicalURL, obs))
-				} else {
-					prs = append(prs, repoGatePR{URL: l.CanonicalURL, State: "open"})
-				}
-			}
-		}
-		out = append(out, repoGateRepo{RepoKey: repoKey, RepoLabel: repoLabel, IsTarget: isTarget, PRs: prs})
-	}
-	return out
-}
-
-func toRepoGatePR(fallbackURL string, obs stages.TodoPRStatus) repoGatePR {
-	return repoGatePR{URL: cmp.Or(strings.TrimSpace(obs.URL), strings.TrimSpace(fallbackURL)), State: obs.State, Draft: obs.Draft, Review: obs.Review, Checks: obs.Checks, Conflicts: obs.Conflicts}
+	return readmodel.LinkedRepoGateInputs(bound, prByURL)
 }
 
 func normalizeRepoGateURL(raw string) string {

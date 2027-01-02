@@ -26,7 +26,7 @@ var _ memorySearchReader = (*queryRecordingReader)(nil)
 
 func TestMainFactsKeepsInlineCommentAndFollowUp(t *testing.T) {
 	r := &queryRecordingReader{}
-	c := NewWithSync(newHost(t), r)
+	c := newHost(t).componentWithSync(r)
 	q := "> Comment 1\n> Selected text:\n> > The alarm fired.\n> \n> Find the previous fix.\n\n2. Undo the change."
 	c.MainFacts(WithMemoryPersonal(t.Context(), true), q)
 	if len(r.queries) != 1 {
@@ -48,7 +48,7 @@ func TestMainFactsSendsOnlyTheQuestionAfterAContextBlock(t *testing.T) {
 				t.Fatalf("fixture has no context block: %q", message)
 			}
 			r := &queryRecordingReader{}
-			NewWithSync(newHost(t), r).MainFacts(WithMemoryPersonal(t.Context(), true), message)
+			newHost(t).componentWithSync(r).MainFacts(WithMemoryPersonal(t.Context(), true), message)
 			if len(r.queries) != 1 || r.queries[0] != question {
 				t.Fatalf("queries = %q, want only the question", r.queries)
 			}
@@ -59,7 +59,7 @@ func TestMainFactsSendsOnlyTheQuestionAfterAContextBlock(t *testing.T) {
 func TestSearchRecallKeepsQuotedReply(t *testing.T) {
 	h := newHost(t)
 	r := &queryRecordingReader{}
-	c := NewWithSync(h, r)
+	c := h.componentWithSync(r)
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
 	q := "> old alarm details\n\nwhere is the alarm configured?"
 	c.searchRecall(ctx, h.e, q, "", true)
@@ -71,7 +71,7 @@ func TestSearchRecallKeepsQuotedReply(t *testing.T) {
 func TestPrepareHandoffKeepsQuotedReply(t *testing.T) {
 	h := newHost(t)
 	r := &queryRecordingReader{}
-	c := NewWithSync(h, r)
+	c := h.componentWithSync(r)
 	q := "> old deployment note\n\nprepare the handoff"
 	c.PrepareHandoff(t.Context(), q, "", "", func(context.Context) bool { return true })
 	if len(r.queries) != 1 || r.queries[0] != q {
@@ -101,7 +101,7 @@ func TestMainFactsKeepsLongMessage(t *testing.T) {
 		<-release // never answers within the round, and ignores its deadline
 		return nil
 	})
-	got := NewWithSync(h, slow).MainFacts(WithMemoryPersonal(t.Context(), true), pastedReport)
+	got := h.componentWithSync(slow).MainFacts(WithMemoryPersonal(t.Context(), true), pastedReport)
 	if len(got) != 1 || !strings.Contains(got[0].Assistant("").Text, "Thursday") {
 		t.Errorf("local fact lost after a provider timeout: %v", got)
 	}

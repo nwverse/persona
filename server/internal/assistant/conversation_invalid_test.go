@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -114,16 +115,18 @@ func TestSealedCompactionRejectsManualTaskContinue(t *testing.T) {
 }
 
 func TestReplacementAgentOutranksOldInterruption(t *testing.T) {
-	task := todobook.Todo{Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "old"}, {MachineID: "box", SessionID: "new"}}}
-	for _, state := range []string{proto.StateWorking, proto.StateNeedsYou} {
+	task := todobook.Todo{Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "new", LinkedAt: time.Now()}, {MachineID: "box", SessionID: "old"}}}
+	for state, want := range map[string]assistantwire.TodoListSection{proto.StateWorking: assistantwire.TodoListSectionWorking, proto.StateNeedsYou: assistantwire.TodoListSectionNeedsYou} {
 		look := func(_, sid string) (proto.Session, bool) {
 			if sid == "old" {
-				return apiErrorTurn(sid, sealedCompaction), true
+				old := apiErrorTurn(sid, sealedCompaction)
+				old.StateSince, old.UpdatedAt = time.Now().Add(-time.Hour), time.Now().Add(-time.Hour)
+				return old, true
 			}
 			return proto.Session{SessionID: sid, State: state, Status: state}, true
 		}
-		if got := triageStatus(task, look, time.Now()); got != state {
-			t.Errorf("replacement state %q: task = %q", state, got)
+		if got := todoViewForTest(listedTodo{Todo: task}, look, time.Now()); got.Section != want || got.Reason == assistantwire.TodoReasonInterrupted {
+			t.Errorf("replacement state %q: task = %q, %q", state, got.Section, got.Reason)
 		}
 	}
 }

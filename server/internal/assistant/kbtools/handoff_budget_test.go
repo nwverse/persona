@@ -50,7 +50,7 @@ func newHandoffDocReader(t *testing.T, delay time.Duration) (*Component, string)
 		t.Fatal("fixture doc missing")
 	}
 	ref := kb.RememberSource(doc)
-	return NewWithSync(h, slowHandoffReader{delay: delay, ref: ref}), ref
+	return h.componentWithSync(slowHandoffReader{delay: delay, ref: ref}), ref
 }
 
 func TestPrepareHandoffWaitsForTheRelaxedBudget(t *testing.T) {

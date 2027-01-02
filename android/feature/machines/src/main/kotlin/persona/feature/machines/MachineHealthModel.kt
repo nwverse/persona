@@ -29,6 +29,167 @@ internal sealed interface DoctorLoad {
     data class Failed(val reason: UiText) : DoctorLoad
 }
 
+/** The OS family the Browser section reads: darwin, linux, windows or unknown (web lib/browser.ts browserOS). */
+internal enum class BrowserOS { Darwin, Linux, Windows, Unknown }
+
+/**
+ * Normalizes a reported OS string to [BrowserOS], matching the web machine browser's semantics: darwin/macos/mac ->
+ * darwin, exact linux -> linux, win* -> windows, and any other explicit value -> unknown.
+ */
+internal fun browserOS(os: String): BrowserOS {
+    val value = os.trim().lowercase()
+    return when {
+        value == "darwin" || value == "macos" || value == "mac" -> BrowserOS.Darwin
+        value == "linux" -> BrowserOS.Linux
+        value.startsWith("win") -> BrowserOS.Windows
+        else -> BrowserOS.Unknown
+    }
+}
+
+/**
+ * The Browser section's OS family for a machine, aligned with the web change in #53469 and the Apple change in
+ * #53510: Machine.os first, then Machine.system.os (as AddComputerModel does). Older hubs omit Machine.os and
+ * project the browser only for Macs, so when both are absent or blank the existing macOS copy stays (Darwin). Only an
+ * explicitly reported unrecognized OS maps to Unknown, which renders generic copy with zero macOS-only text.
+ */
+internal fun machineBrowserOS(os: String?, systemOs: String? = null): BrowserOS {
+    val explicit = os?.trim().orEmpty().ifEmpty { systemOs?.trim().orEmpty() }
+    return if (explicit.isEmpty()) BrowserOS.Darwin else browserOS(explicit)
+}
+
+/** Browser copy: a string resource with an optional format argument, or plain text the node sent. */
+internal sealed interface BrowserText {
+    data class Res(val id: Int, val arg: BrowserText? = null) : BrowserText
+    data class Plain(val text: String) : BrowserText
+
+    fun resolve(resources: android.content.res.Resources): String = when (this) {
+        is Plain -> text
+        is Res -> if (arg == null) resources.getString(id) else resources.getString(id, arg.resolve(resources))
+    }
+}
+
+/** One numbered step of the browser setup or ready list. */
+internal data class BrowserStep(val done: Boolean, val text: BrowserText)
+
+/** What the Browser section shows below the switch, chosen by the machine's OS (web lib/browser.ts browserView). */
+internal sealed interface BrowserView {
+    data class Offline(val text: BrowserText) : BrowserView
+    data class Installing(val text: BrowserText) : BrowserView
+    data class Install(val text: BrowserText, val note: BrowserText, val failed: Boolean) : BrowserView
+    data class Setup(val text: BrowserText, val running: Boolean, val steps: List<BrowserStep>) : BrowserView
+    data class Unready(val text: BrowserText, val hint: BrowserText?) : BrowserView
+    data class Ready(val text: BrowserText, val steps: List<BrowserStep>, val recheck: Boolean) : BrowserView
+}
+
+/**
+ * The browser view for a machine's OS. Linux uses a local Chromium browser over CDP and never shows ego lite install
+ * or first-run setup; Windows and unknown systems use ego lite with copy that never mentions macOS; darwin keeps the
+ * existing macOS copy verbatim.
+ */
+internal fun browserView(b: MachineBrowser, online: Boolean, os: BrowserOS, timedOut: Boolean = false): BrowserView {
+    if (!online) {
+        return BrowserView.Offline(BrowserText.Res(if (timedOut) R.string.machines_offline_timeout else R.string.machines_browser_offline))
+    }
+    if (os == BrowserOS.Linux) {
+        if (b.ready) {
+            val version = b.version?.takeIf { it.isNotBlank() }
+            val text = if (version != null) BrowserText.Res(R.string.machines_browser_ready_version_linux, BrowserText.Plain(version))
+                else BrowserText.Res(R.string.machines_browser_ready_linux)
+            val steps = listOf(BrowserStep(true, BrowserText.Res(R.string.machines_browser_ready_linux_cdp)))
+            return BrowserView.Ready(text, steps, recheck = b.analytics == "on")
+        }
+        val text = b.note?.takeIf { it.isNotBlank() }?.let { BrowserText.Plain(it) }
+            ?: BrowserText.Res(R.string.machines_browser_not_ready_linux)
+        return BrowserView.Unready(text, BrowserText.Res(R.string.machines_browser_linux_guidance))
+    }
+    val job = b.job
+    if (job != null && job.running && job.kind == "install") {
+        val text = job.step?.takeIf { it.isNotBlank() }?.let { BrowserText.Plain(it) }
+            ?: BrowserText.Res(R.string.machines_browser_installing)
+        return BrowserView.Installing(text)
+    }
+    if (!b.installed) {
+        val failed = job?.kind == "install" && job.state == "failed"
+        val missing = when (os) {
+            BrowserOS.Windows -> BrowserText.Res(R.string.machines_browser_missing_windows)
+            BrowserOS.Unknown -> BrowserText.Res(R.string.machines_browser_missing_unknown)
+            else -> BrowserText.Res(R.string.machines_browser_missing)
+        }
+        val text = if (failed) {
+            val error = job?.error?.takeIf { it.isNotBlank() }?.let { BrowserText.Plain(it) }
+                ?: BrowserText.Res(R.string.machines_browser_install_error)
+            BrowserText.Res(R.string.machines_browser_install_failed, error)
+        } else missing
+        val note = when (os) {
+            BrowserOS.Windows -> BrowserText.Res(R.string.machines_browser_install_note_windows)
+            BrowserOS.Unknown -> BrowserText.Res(R.string.machines_browser_install_note_unknown)
+            else -> BrowserText.Res(R.string.machines_browser_install_note)
+        }
+        return BrowserView.Install(text, note, failed)
+    }
+    if (!b.setUp) {
+        val opened = when (os) {
+            BrowserOS.Windows -> BrowserText.Res(R.string.machines_browser_opened_windows)
+            BrowserOS.Unknown -> BrowserText.Res(R.string.machines_browser_opened_unknown)
+            else -> BrowserText.Res(R.string.machines_browser_opened)
+        }
+        val text = if (job?.kind == "open") opened else BrowserText.Res(R.string.machines_browser_installed)
+        val stepOpen = when (os) {
+            BrowserOS.Windows -> BrowserText.Res(R.string.machines_browser_step_open_windows)
+            BrowserOS.Unknown -> BrowserText.Res(R.string.machines_browser_step_open_unknown)
+            else -> BrowserText.Res(R.string.machines_browser_step_open)
+        }
+        val stepImport = if (os == BrowserOS.Darwin) BrowserText.Res(R.string.machines_browser_step_import)
+            else BrowserText.Res(R.string.machines_browser_step_import_generic)
+        val steps = listOf(
+            BrowserStep(false, stepOpen),
+            BrowserStep(false, stepImport),
+            BrowserStep(false, BrowserText.Res(R.string.machines_browser_step_finish)),
+            BrowserStep(false, BrowserText.Res(R.string.machines_browser_step_recheck)),
+        )
+        return BrowserView.Setup(text, running = job?.running == true, steps = steps)
+    }
+    if (!b.ready) {
+        val fallback = when (os) {
+            BrowserOS.Windows -> BrowserText.Res(R.string.machines_browser_not_ready)
+            BrowserOS.Unknown -> BrowserText.Res(R.string.machines_browser_not_ready_unknown)
+            else -> BrowserText.Res(R.string.machines_browser_not_ready)
+        }
+        val text = b.note?.takeIf { it.isNotBlank() }?.let { BrowserText.Plain(it) } ?: fallback
+        val hint = if (os == BrowserOS.Windows) BrowserText.Res(R.string.machines_browser_windows_unready_hint) else null
+        return BrowserView.Unready(text, hint)
+    }
+    val version = b.version?.takeIf { it.isNotBlank() }
+    val text = if (version != null) BrowserText.Res(R.string.machines_browser_ready_version, BrowserText.Plain(version))
+        else BrowserText.Res(R.string.machines_browser_ready)
+    val steps = buildList {
+        add(BrowserStep(true, BrowserText.Res(R.string.machines_browser_done_setup)))
+        add(BrowserStep(true, BrowserText.Res(if (b.imported) R.string.machines_browser_done_imported else R.string.machines_browser_done_not_imported)))
+        when (b.analytics) {
+            "on" -> add(BrowserStep(false, when (os) {
+                BrowserOS.Windows -> BrowserText.Res(R.string.machines_browser_analytics_on_windows)
+                BrowserOS.Unknown -> BrowserText.Res(R.string.machines_browser_analytics_on_unknown)
+                else -> BrowserText.Res(R.string.machines_browser_analytics_on)
+            }))
+            "off" -> add(BrowserStep(true, BrowserText.Res(R.string.machines_browser_analytics_off)))
+        }
+    }
+    return BrowserView.Ready(text, steps, recheck = b.analytics == "on")
+}
+
+/** The switch subtitle: what the assistant does through this computer's browser, named by OS. */
+internal fun browserSwitchDetail(os: BrowserOS): Int = when (os) {
+    BrowserOS.Linux -> R.string.machines_browser_switch_detail_linux
+    BrowserOS.Unknown -> R.string.machines_browser_switch_detail_unknown
+    else -> R.string.machines_browser_switch_detail
+}
+
+/** Asked again every 2 s while a job runs, or the setup was opened and is not done yet. Linux has no ego lite jobs. */
+internal fun browserWatching(b: MachineBrowser, online: Boolean, os: BrowserOS): Boolean {
+    if (!online || !b.enabled || os == BrowserOS.Linux) return false
+    return b.job?.running == true || (b.installed && !b.setUp && b.job?.kind == "open")
+}
+
 internal data class MachineHealthState(
     val doctor: DoctorLoad = DoctorLoad.Loading,
     /** A re-check or a fix runs over the report that is shown. */
@@ -78,8 +239,9 @@ internal sealed interface HealthNotice {
 }
 
 /**
- * A machine page's "What this computer can do" (the node's self-check, "Check again", "Fix") and "Browser" (ego lite: the switch, install,
- * first-run setup), and the overview's "Subscription limits" (web UsageBars, polled once a minute while the page is in front).
+ * A machine page's "What this computer can do" (the node's self-check, "Check again", "Fix") and "Browser" (ego lite on
+ * macOS and Windows, a local Chromium CDP browser on Linux: the switch, install, first-run setup), and the overview's
+ * "Subscription limits" (web UsageBars, polled once a minute while the page is in front).
  */
 internal class MachineHealthViewModel(private val management: MachineManagement) : ViewModel() {
     private val mutable = MutableStateFlow(MachineHealthState())
@@ -146,11 +308,14 @@ internal class MachineHealthViewModel(private val management: MachineManagement)
         if (browser == null || state.value.browser == null) mutable.update { it.copy(browser = browser) }
     }
 
-    /** Asked again every few seconds while a job runs or the setup was opened on the Mac and is not done yet. */
-    fun watchesBrowser(online: Boolean): Boolean {
+    /**
+     * Asked again every few seconds while a job runs or the setup was opened on the computer and is not done yet.
+     * Linux has no ego lite install or setup jobs. The machine's OS resolves like the Browser section: Machine.os,
+     * then Machine.system.os, then Darwin for older hubs.
+     */
+    fun watchesBrowser(online: Boolean, os: String? = null, systemOs: String? = null): Boolean {
         val b = state.value.browser ?: return false
-        if (!online || !b.enabled) return false
-        return b.job?.running == true || (b.installed && !b.setUp && b.job?.kind == "open")
+        return browserWatching(b, online, machineBrowserOS(os, systemOs))
     }
 
     suspend fun refreshBrowser(machineId: String) {

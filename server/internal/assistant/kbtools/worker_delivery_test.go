@@ -72,7 +72,7 @@ func TestReviewDelivery(t *testing.T) {
 				modify()
 				return []wire.MemoryEntriesResult{{Tagged: true, AllSharedProjects: p.AllSharedProjects && mode != "legacy", Entries: []wire.MemoryEntry{hit}}}
 			})
-			search := NewWithSync(h, reader, WithWorkerCrossProjectSearch(enabled)).WorkerSearch(func(context.Context) (string, string) {
+			search := h.componentWithSync(reader, WithWorkerCrossProjectSearch(enabled)).WorkerSearch(func(context.Context) (string, string) {
 				if mode == "noProject" {
 					return "task", ""
 				}

@@ -16,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -24,7 +23,7 @@ import (
 // The tools on what the hub keeps: its interaction queue (interaction_answer) and its inbox (inbox_draft), apps that
 // take and return data (app.call interactions / inbox). The arguments, the rules and what the model reads are here.
 // The tools on the knowledge base (kb_*) are internal/assistant/kbtools's; the root's side of them is here too: toolKB,
-// their Host adapter and kb_list's rank of an entry.
+// its construction-time wiring and kb_list's rank of an entry.
 
 func orDash(s string) string {
 	if s == "" {
@@ -35,30 +34,25 @@ func orDash(s string) string {
 
 // ---- kb_* (internal/assistant/kbtools) ----
 
-// toolKB runs kb tool name (kb_search, kb_list, kb_get or kb_update) with args (internal/assistant/kbtools); tools.go
-// and fleet_events.go call it. The tools hold no state, so each call makes them on the Service, a Service a test builds
-// as a literal too.
-func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage) (string, error) {
-	return kbtools.NewWithSync(kbToolsHost{s}, s.ext, kbtools.WithSessionPlaces(s.memorySessionPlaces), kbtools.WithCallerAuthority(kbToolsHost{s}), kbtools.WithTodoStoreIf(s.memoryApplicabilityOn(ctx), s.store())).Tool(ctx, name, args)
+// kbTools builds a kbtools.Component on s with its knowledge engine, access policy and display callbacks wired.
+// The component holds no state, so each call makes it on the Service, a Service a test builds as a literal too.
+func (s *Service) kbTools(extra ...kbtools.Option) *kbtools.Component {
+	opts := make([]kbtools.Option, 0, 3+len(extra))
+	opts = append(opts,
+		kbtools.WithKnowledge(s.kbToolsKnowledge),
+		kbtools.WithAccessPolicy(isOutwardReader, kbToolsCheckWrite),
+		kbtools.WithFormatting(s.minutesActionLines, s.recapActionLines, kbListRank),
+	)
+	opts = append(opts, extra...)
+	return kbtools.NewWithSync(s, s.ext, opts...)
 }
 
-// kbToolsHost is the kb tools' Host: the Service it forwards to, held in a field (platform_host.go says why). It
-// answers the two platform.Base methods the Host names itself rather than embedding the whole base.
-type kbToolsHost struct{ s *Service }
-
-var _ kbtools.Host = kbToolsHost{}
-
-func (h kbToolsHost) Lang(ctx context.Context) i18n.Lang          { return h.s.lang(ctx) }
-func (h kbToolsHost) Location(ctx context.Context) *time.Location { return h.s.location(ctx) }
-
-func (h kbToolsHost) Knowledge(ctx context.Context) (*kb.Engine, error) {
-	return h.s.knowledge.Get(ctx)
+func (s *Service) kbToolsKnowledge(ctx context.Context) (*kb.Engine, error) {
+	return s.knowledge.Get(ctx)
 }
 
-func (h kbToolsHost) OutwardReader(ctx context.Context) bool { return isOutwardReader(ctx) }
-
-// CheckWrite runs kb.WriteCheckOf on the words a knowledge-base write args carry.
-func (h kbToolsHost) CheckWrite(ctx context.Context, args json.RawMessage) error {
+// kbToolsCheckWrite runs kb.WriteCheckOf on the words a knowledge-base write args carry.
+func kbToolsCheckWrite(ctx context.Context, args json.RawMessage) error {
 	if check := kb.WriteCheckOf(ctx); check != nil {
 		if text := kbtools.UpdateWriteText(args); text != "" {
 			return check(text)
@@ -67,37 +61,35 @@ func (h kbToolsHost) CheckWrite(ctx context.Context, args json.RawMessage) error
 	return nil
 }
 
-// RetireCallerFacts gathers the caller's role and bound project for the kbtools retire policy (#33599). The decision
-// itself lives in the kbtools component; this is the root's thin fact adapter over its supervision primitives.
-func (h kbToolsHost) RetireCallerFacts(ctx context.Context) (kbtools.CallerFacts, error) {
+// kbToolsRetireCallerFacts gathers the caller's role and bound project for the kbtools retire policy (#33599).
+// The decision itself lives in the kbtools component; this is the root's thin fact adapter over its supervision primitives.
+func (s *Service) kbToolsRetireCallerFacts(ctx context.Context) (kbtools.CallerFacts, error) {
 	caller, ok := ctx.Value(toolCallerKey{}).(toolCaller)
 	if !ok || caller.conversation == "" {
 		return kbtools.CallerFacts{}, nil
 	}
-	isMain := h.s.isMain(ctx, caller.conversation)
+	isMain := s.isMain(ctx, caller.conversation)
 	var isLeader bool
 	var bound string
-	if h.s.supervisionRoleOf(ctx, caller.conversation).IsLeader() {
+	if s.supervisionRoleOf(ctx, caller.conversation).IsLeader() {
 		isLeader = true
-		bound, _ = h.s.leaderBoundProject(ctx, caller.conversation)
+		bound, _ = s.leaderBoundProject(ctx, caller.conversation)
 	}
 	return kbtools.NewCallerFacts(caller.conversation, isMain, isLeader, bound), nil
 }
 
-func (h kbToolsHost) MinutesActionLines(ctx context.Context, id string, m *kb.Minutes) string {
-	return h.s.minutesActionLines(ctx, id, m)
+// toolKB runs kb tool name (kb_search, kb_list, kb_get or kb_update) with args (internal/assistant/kbtools); tools.go
+// and fleet_events.go call it.
+func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage) (string, error) {
+	return s.kbTools(
+		kbtools.WithSessionPlaces(s.memorySessionPlaces),
+		kbtools.WithCallerAuthority(kbtools.CallerAuthorityFunc(s.kbToolsRetireCallerFacts)),
+		kbtools.WithTodoStoreIf(s.memoryApplicabilityOn(ctx), s.store()),
+	).Tool(ctx, name, args)
 }
 
-func (h kbToolsHost) RecapActionLines(ctx context.Context, id string, rc *kb.DayRecap) string {
-	return h.s.recapActionLines(ctx, id, rc)
-}
-
-func (h kbToolsHost) ListRank(importance string, relevance int) string {
-	return kbListRank(importance, relevance)
-}
-
-// kbListRank is how kb_list shows an entry's importance and relevance (the Host's ListRank). It stays in this file
-// with its Chinese label, which the i18n ratchet counts here (internal/i18n/hardcoded-baseline.json).
+// kbListRank is how kb_list shows an entry's importance and relevance (wired into kbtools via WithFormatting). It stays
+// in this file with its Chinese label, which the i18n ratchet counts here (internal/i18n/hardcoded-baseline.json).
 func kbListRank(importance string, relevance int) string {
 	return fmt.Sprintf("[%s 相关%d]", orDash(importance), relevance)
 }
