@@ -181,6 +181,16 @@ type transientTestHost struct {
 	guestN      int
 }
 
+// wiredOptions returns the construction options mirroring transientTestHost's non-Host collaborators.
+func (h *transientTestHost) wiredOptions() Option {
+	return func(c *Component) {
+		WithModels(h.Models)(c)
+		WithTaskKnowledge(h.TaskKnowledge)(c)
+		WithWorkoutCollaborators(nil, h.PrepareWorkoutRun)(c)
+		WithRuntimeCallbacks(h.Muted, h.PublishSessions, h.SnapshotOld, h.LoadWork, h.WorkEntry, h.TransientTriageOn, h.RetargetFormerMainTask)(c)
+	}
+}
+
 func newTransientHarness(t *testing.T, taskID string, runCtx context.Context, sessions ...proto.Session) (*Component, *transientTestHost, *platformtest.FakeBase) {
 	t.Helper()
 	base := platformtest.NewBase(t)
@@ -199,7 +209,7 @@ func newTransientHarness(t *testing.T, taskID string, runCtx context.Context, se
 		models: models.New(mh),
 		runCtx: watchCtx,
 	}
-	c := NewWithFeatures(h, nil, nil, h.PushRoutine, fakeWaits{}.wired(), WithTestPorts())
+	c := NewWithFeatures(h, nil, nil, h.PushRoutine, fakeWaits{}.wired(), WithTestPorts(), h.wiredOptions())
 	c.stopping = &h.stopping
 	c.lastTurnFn = h.LastTurnItems
 	c.sendUnknownFn = h.SendUnknown

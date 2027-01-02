@@ -41,7 +41,7 @@ func TestTaskInputContextUsesDraftExecutionWithoutSaving(t *testing.T) {
 	if len(s.TasksView(context.Background(), nil)) != 0 {
 		t.Fatal("discovery saved a task")
 	}
-	b, _ := s.host.Models().ModelRecord(context.Background(), "task.__input_draft")
+	b, _ := s.modelsComp().ModelRecord(context.Background(), "task.__input_draft")
 	if b.Revision != 0 {
 		t.Fatal("discovery saved a model override")
 	}

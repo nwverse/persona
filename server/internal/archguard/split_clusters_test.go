@@ -592,7 +592,16 @@ var movedClusters = []struct {
 		"MarkSpaceSynced", "SpaceNodeSync", "SpaceDocHistory",
 		"ProvisionalSpaces", "RotateSpaceEpoch",
 	}},
-	// Stop-loss directive persistence (#34788): extracted out of internal/db onto
+	// Phone write queue persistence (#34788, #53461): extracted out of internal/db onto db.Executor /
+	// db.NewExecutor(d) and removed from hub.Store.
+	{"db", "hub/phonewrite/phonewritestore", []string{"phone_write_queue.go"}, []string{
+		"PhoneWritePendingLimit", "PhoneWriteHistoryLimit", "PhoneWriteArgsLimit",
+		"PhoneWriteResultLimit", "PhoneWriteRetention",
+		"ErrPhoneWriteQueueFull", "PhoneWrite",
+		"FindQueuedPhoneWrite", "EnqueuePhoneWrite", "PhoneWrites", "QueuedPhoneWrites",
+		"ClaimPhoneWrite", "FinishPhoneWrite", "CancelPhoneWrite", "RecoverPhoneWrites",
+	}},
+	// Stop-loss directive persistence (#34788, #53485): extracted out of internal/db onto
 	// db.Executor / db.NewExecutor(d), db.CheckProjectionWriterTx, and db.BeginTxWithOptions.
 	{"db", "stoploss/stoplossstore", []string{"stoploss_directives.go"}, []string{
 		"ActivateStopLossDirective", "ClearStopLossDirective", "ExpireStopLossDirectives",

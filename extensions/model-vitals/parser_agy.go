@@ -80,7 +80,7 @@ func agyResponseKey(fileRef string, record map[string]any, rawTS any) string {
 	return UID(fileRef, "agy", stepVal, tsVal)
 }
 
-func agyBaseMetrics(output int64, hasOut bool, visible int64, toolCount int64) Counters {
+func agyBaseMetrics(output int64, hasOut bool, visible int64, reasonEst int64, toolCount int64) Counters {
 	c := Counters{
 		Steps:     1,
 		VisibleN:  1,
@@ -90,6 +90,10 @@ func agyBaseMetrics(output int64, hasOut bool, visible int64, toolCount int64) C
 		Tools:     toolCount,
 		Multi:     boolToInt64(toolCount >= 2),
 		Peak:      toolCount,
+	}
+	if reasonEst > 0 {
+		c.ReasonEstN = 1
+		c.ReasonEst = reasonEst
 	}
 	if hasOut {
 		c.OutN = 1
@@ -151,8 +155,9 @@ func ParseAntigravity(record map[string]any, state map[string]any, emit EmitFunc
 		output = 0
 	}
 
-	thinking, ok := record["thinking"].(string)
-	visible := boolToInt64(ok && strings.TrimSpace(thinking) != "")
+	thinking, _ := record["thinking"].(string)
+	reasonEst := estimateThinkingTokens(thinking)
+	visible := boolToInt64(reasonEst > 0)
 
 	var toolCount int64
 	if tools := asSlice(record["tool_calls"]); tools != nil {
@@ -164,7 +169,7 @@ func ParseAntigravity(record map[string]any, state map[string]any, emit EmitFunc
 	model = SafeLabel(model, false)
 	effort = SafeLabel(effort, true)
 	key := agyResponseKey(fileRef, record, rawTS)
-	metrics := agyBaseMetrics(output, hasOut, visible, toolCount)
+	metrics := agyBaseMetrics(output, hasOut, visible, reasonEst, toolCount)
 
 	emit(key, now, model, effort, metrics)
 
@@ -184,16 +189,18 @@ func ParseAntigravity(record map[string]any, state map[string]any, emit EmitFunc
 
 func agyCountersToMap(c Counters) map[string]any {
 	return map[string]any{
-		"steps":      c.Steps,
-		"out_n":      c.OutN,
-		"out":        c.Out,
-		"visible_n":  c.VisibleN,
-		"visible":    c.Visible,
-		"tool_n":     c.ToolN,
-		"tool_steps": c.ToolSteps,
-		"tools":      c.Tools,
-		"multi":      c.Multi,
-		"peak":       c.Peak,
+		"steps":        c.Steps,
+		"out_n":        c.OutN,
+		"out":          c.Out,
+		"visible_n":    c.VisibleN,
+		"visible":      c.Visible,
+		"reason_est_n": c.ReasonEstN,
+		"reason_est":   c.ReasonEst,
+		"tool_n":       c.ToolN,
+		"tool_steps":   c.ToolSteps,
+		"tools":        c.Tools,
+		"multi":        c.Multi,
+		"peak":         c.Peak,
 	}
 }
 
@@ -206,15 +213,17 @@ func agyCountersFromMap(m map[string]any) Counters {
 		return v
 	}
 	return Counters{
-		Steps:     get("steps"),
-		OutN:      get("out_n"),
-		Out:       get("out"),
-		VisibleN:  get("visible_n"),
-		Visible:   get("visible"),
-		ToolN:     get("tool_n"),
-		ToolSteps: get("tool_steps"),
-		Tools:     get("tools"),
-		Multi:     get("multi"),
-		Peak:      get("peak"),
+		Steps:      get("steps"),
+		OutN:       get("out_n"),
+		Out:        get("out"),
+		VisibleN:   get("visible_n"),
+		Visible:    get("visible"),
+		ReasonEstN: get("reason_est_n"),
+		ReasonEst:  get("reason_est"),
+		ToolN:      get("tool_n"),
+		ToolSteps:  get("tool_steps"),
+		Tools:      get("tools"),
+		Multi:      get("multi"),
+		Peak:       get("peak"),
 	}
 }
