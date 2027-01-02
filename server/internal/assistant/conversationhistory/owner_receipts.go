@@ -150,7 +150,7 @@ func (r OwnerReceipts) itemRows(it proto.Item) []int {
 	stem := canonicalItemID(it.ID)
 	var out []int
 	for _, ri := range r.itemRowIdx[stem] {
-		if itemIDRowAccepts(r.rows[ri].scope, it) {
+		if rowScopeAccepts(r.rows[ri].scope, it) {
 			out = append(out, ri)
 		}
 	}
@@ -172,16 +172,6 @@ func rowScopeAccepts(scope string, it proto.Item) bool {
 	default:
 		return scope == segID
 	}
-}
-
-// itemIDRowAccepts narrows root-scope item-id matches to the root/first physical segment. A real root-row stem is
-// echoed from seg1; seg2+ items carry a segment prefix and must verify through the physical mirror row instead.
-func itemIDRowAccepts(scope string, it proto.Item) bool {
-	if scope == scopeAny {
-		_, _, prefixed := proto.ParseSegmentItemID(it.ID)
-		return !prefixed
-	}
-	return rowScopeAccepts(scope, it)
 }
 
 // clientRows returns the receipt rows for a client_msg_id.

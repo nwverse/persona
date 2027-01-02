@@ -262,19 +262,3 @@ func TestLoadOwnerReceiptsCappedDisablesFallback(t *testing.T) {
 		t.Fatal("capped receipt load must be incomplete")
 	}
 }
-
-// TestRootItemIDOnlyMatchesFirstSegment verifies a root-row bare item_id cannot match a seg2+ prefixed item that
-// reuses the same positional stem; later segments verify through their physical mirror rows.
-func TestRootItemIDOnlyMatchesFirstSegment(t *testing.T) {
-	r := newOwnerReceipts([]db.AssistantShareReceipt{{
-		MachineID: "m", SessionID: "root", ClientMsgID: "cmsg-1", ItemID: "line-1",
-	}}, nil, true)
-	first := r.itemRows(proto.Item{ID: "line-1#0"})
-	if len(first) != 1 {
-		t.Fatalf("root/first-segment item rows = %d, want 1", len(first))
-	}
-	later := r.itemRows(proto.Item{ID: "segment:seg2:line-1#0"})
-	if len(later) != 0 {
-		t.Fatalf("seg2 item matched root item-id rows: %d", len(later))
-	}
-}
