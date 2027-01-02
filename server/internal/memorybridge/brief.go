@@ -44,13 +44,19 @@ func (s *Service) Brief(ctx context.Context, grant SpaceGrant, fork string) (wir
 	if !callerScene.Valid() {
 		callerScene = wire.MemoryCallerSceneWorkSpace
 	}
+	briefDomain := wire.MemoryBriefDomainGeneral
+	if grant.domain != "" {
+		briefDomain = wire.MemoryBriefDomain(grant.domain)
+	}
 	p := wire.MemoryTensionBriefParams{
 		SessionID:           wire.MemoryBriefSessionID(sessionCoordinate(grant.conversationID)),
 		Trigger:             wire.MemoryTensionTriggerTopicOpen,
-		Domain:              wire.MemoryBriefDomain(grant.domain),
+		Domain:              briefDomain,
 		Space:               grant.space,
 		IsOwnerPrivateSpace: grant.ownerPrivate,
 		CallerScene:         callerScene,
+		Projects:            append([]string(nil), grant.projects...),
+		AuthorizedTiers:     normalizeAuthorizedTiers(callerScene, grant.authorizedTiers),
 		CurrentFork:         fork,
 		MaxBytes:            briefMaxBytes,
 		BudgetMs:            briefBudgetMS,
@@ -114,10 +120,20 @@ func (s *Service) Brief(ctx context.Context, grant SpaceGrant, fork string) (wir
 			continue
 		}
 		originDomain, ok := effectiveDomain(analogy.OriginSpace, analogy.OriginDomain)
+		trustedOwner := callerScene == wire.MemoryCallerSceneOwnerMain || callerScene == wire.MemoryCallerSceneOwnerLeader
 		if !ok {
-			continue
+			normSpace := strings.ToLower(strings.TrimSpace(analogy.OriginSpace))
+			normDomain := strings.ToLower(strings.TrimSpace(analogy.OriginDomain))
+			isHealthAnalogy := normDomain == "health" || (normDomain == "" && normSpace == "health")
+			if !trustedOwner || !isHealthAnalogy {
+				continue
+			}
+			// The extension already released this health analogy to an owner
+			// main/leader read. Non-health hidden spaces and source ACL checks
+			// below still apply.
+			originDomain = "health"
 		}
-		if !s.spaceAllowed(ctx, analogy.OriginSpace) {
+		if !s.analogySpaceAllowed(ctx, analogy.OriginSpace, trustedOwner && originDomain == "health") {
 			continue
 		}
 		if (analogy.LifePersonalOnly || originDomain == "life") && !grant.ownerPrivate {

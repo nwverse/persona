@@ -188,7 +188,26 @@ func entryCarried(e proto.AssistantEntry, info sceneuse.InfoUse, f Assembly, rul
 	return false
 }
 
-// SelectEntities keeps known non-sensitive extension memory within the same verified scene.
+func healthOnlySensitive(e Entry, u sceneuse.InfoUse) bool {
+	if e.record.Standing {
+		return false
+	}
+	for _, c := range e.record.Categories {
+		if !sceneuse.IsHealthTag(c) {
+			return false
+		}
+	}
+	for _, c := range u.Categories {
+		if !sceneuse.IsHealthTag(c) {
+			return false
+		}
+	}
+	return sceneuse.ClassifyMemoryPrivacy(e.domain(), u.Categories, e.record.OriginSpace, e.record.Subjects).IsHealth()
+}
+
+// SelectEntities keeps known non-sensitive extension memory within the same
+// verified scene, and preserves scene-matched health entries already released
+// by the extension to owner_main/owner_leader on-demand recall.
 func SelectEntities(entries []Entry, f Assembly, info func(proto.AssistantEntry) sceneuse.InfoUse, rule func(sceneuse.InfoUse, sceneuse.Scene) sceneuse.UsageRule) []Entry {
 	if len(entries) == 0 {
 		return nil
@@ -205,11 +224,21 @@ func SelectEntities(entries []Entry, f Assembly, info func(proto.AssistantEntry)
 			continue
 		}
 		u := info(ae)
-		if !u.Known || u.Sensitive() {
+		if !u.Known {
+			continue
+		}
+		ownerHealthAllowed := e.sceneMatched && f.role == RoleRecall &&
+			(f.scene.CallerScene() == wire.MemoryCallerSceneOwnerMain || f.scene.CallerScene() == wire.MemoryCallerSceneOwnerLeader) &&
+			healthOnlySensitive(e, u) &&
+			sceneuse.AllowMemoryInScene(
+				sceneuse.ClassifyMemoryPrivacy(ae.MemoryDomain, u.Categories, ae.OriginSpace, ae.Tag),
+				f.scene.CallerScene(), f.scene.Domain(), f.scene.AuthorizedTiers(), false,
+			)
+		if u.Sensitive() && !ownerHealthAllowed {
 			continue
 		}
 		use := rule(u, EntryScene(u, f))
-		if use != sceneuse.UsageAllow && use != sceneuse.UsageRelevant {
+		if use != sceneuse.UsageAllow && use != sceneuse.UsageRelevant && !(ownerHealthAllowed && use == sceneuse.UsageMinimal) {
 			continue
 		}
 		out = append(out, e)

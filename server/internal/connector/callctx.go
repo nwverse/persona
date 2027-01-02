@@ -73,6 +73,9 @@ type CallContext struct {
 	// user turn, or "" when the turn was not initiated by a paired user device (scheduled task, channel, extension,
 	// or legacy master token). Set exclusively by the hub/manager from verified credentials; never client-supplied.
 	OriginDeviceID string
+	// CallerScene is the authoritative memory scene resolved from the calling conversation. The assistant sets it
+	// from verified session ownership; model arguments and node-supplied call metadata never override it.
+	CallerScene wire.MemoryCallerScene
 }
 
 const maxOriginDeviceIDLen = 128
@@ -106,6 +109,73 @@ func WithCallContext(ctx context.Context, c CallContext) context.Context {
 func CallContextOf(ctx context.Context) (CallContext, bool) {
 	c, ok := ctx.Value(callContextKey{}).(CallContext)
 	return c, ok
+}
+
+// NewCallContext builds a CallContext from hub-resolved conversation facts:
+// empty space becomes "main", categories stay nil when !catsKnown, and scene
+// is validated via SetCallerScene.
+func NewCallContext(space, trackKind, originDevice string, catsKnown bool, cats []string, scene wire.MemoryCallerScene) CallContext {
+	out := CallContext{Track: "main", OriginDeviceID: originDevice}
+	if space != "" {
+		out.Track, out.TrackKind = space, trackKind
+	}
+	if catsKnown {
+		out.Categories = append([]string{}, cats...)
+	}
+	SetCallerScene(&out.CallerScene, scene)
+	return out
+}
+
+// SetCallerScene overwrites target with the platform-resolved scene. Invalid or
+// absent scenes clear the field and stay omitted; caller-supplied JSON is never
+// consulted here.
+func SetCallerScene(target *wire.MemoryCallerScene, scene wire.MemoryCallerScene) {
+	*target = ""
+	if scene.Valid() {
+		*target = scene
+	}
+}
+
+// ValidCallerScene returns scene as a wire string when valid, or "".
+func ValidCallerScene(scene wire.MemoryCallerScene) string {
+	if scene.Valid() {
+		return string(scene)
+	}
+	return ""
+}
+
+// ParseCallerScene returns wire.MemoryCallerScene(raw) when valid, or "".
+func ParseCallerScene(raw string) wire.MemoryCallerScene {
+	scene := wire.MemoryCallerScene(raw)
+	if scene.Valid() {
+		return scene
+	}
+	return ""
+}
+
+// WithCallerScene returns a context carrying scene on its CallContext (cleared
+// when invalid), preserving all other CallContext fields.
+func WithCallerScene(ctx context.Context, scene wire.MemoryCallerScene) context.Context {
+	cc, _ := CallContextOf(ctx)
+	SetCallerScene(&cc.CallerScene, scene)
+	return WithCallContext(ctx, cc)
+}
+
+// ResolveToolCallerScene returns the Hub-authoritative caller_scene for a tool
+// call. Guest, visitor, room, and outward callers resolve to outward; coding
+// agents (!assistant) resolve to dev_agent_handoff; verified assistant callers
+// keep their assembled scene and unknown callers fail closed to work_space.
+func ResolveToolCallerScene(assistant, outwardOrRestricted bool, assembled wire.MemoryCallerScene) wire.MemoryCallerScene {
+	if outwardOrRestricted {
+		return wire.MemoryCallerSceneOutward
+	}
+	if !assistant {
+		return wire.MemoryCallerSceneDevAgentHandoff
+	}
+	if assembled.Valid() {
+		return assembled
+	}
+	return wire.MemoryCallerSceneWorkSpace
 }
 
 // SpaceBinding is the installation generation an isolated space was bound to when the host created it. The

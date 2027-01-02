@@ -47,7 +47,7 @@ func (c *Component) tensionBriefRoutes() {
 		}
 		outward := c.resolvedOutward(ctx, resolved)
 		grant, err := memorybridge.AuthorizeRead(requestedSpace, resolved.Key.Space, c.resolvedDomain(ctx, resolved.Key.Space),
-			resolved.Key.LogicalConversationID, true, true, guest, background, outward)
+			resolved.Key.LogicalConversationID, true, true, guest, background, outward, c.memoryCallers(ctx, resolved)...)
 		if err != nil {
 			WriteError(w, errConversationTopicsNotFound)
 			return

@@ -264,7 +264,7 @@ func TestMemoryWorkRequiresEvidenceForLegacyEntries(t *testing.T) {
 	if !unbound.Narrow("general", nil, "beta") || unbound.Includes(Entry{record: wire.MemoryEntry{Subjects: []string{"project:beta"}}}) {
 		t.Fatal("tool filter widened the space")
 	}
-	invalid := NewScene("team", "", nil, "track")
+	invalid := NewScene("team", "future", nil, "track")
 	if invalid.Includes(Entry{record: wire.MemoryEntry{Domain: "life"}}) || invalid.Narrow("general", nil, "") {
 		t.Fatal("invalid space failed open")
 	}

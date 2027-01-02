@@ -60,7 +60,7 @@ func newOriginTestManager(t *testing.T) (*Manager, *originCapturingConnector) {
 func foreignResolutionCtx() context.Context {
 	ctx := connector.WithCallContext(context.Background(), connector.CallContext{
 		Track: "other", TrackKind: "other-kind", Categories: []string{"other"},
-		ConversationID: "conv-resolver", OriginDeviceID: "dev_resolver",
+		ConversationID: "conv-resolver", OriginDeviceID: "dev_resolver", CallerScene: "work_space",
 	})
 	return connector.WithOwnerCaller(ctx)
 }
@@ -75,9 +75,9 @@ type originCase struct {
 func originCases() []originCase {
 	cats := func(c ...string) *[]string { s := append([]string{}, c...); return &s }
 	owner := func(name string, categories []string, want *[]string) originCase {
-		from := serve.CallFrom{Track: "main", TrackKind: "main", Categories: want, ConversationID: "conv1", OriginDeviceID: "dev_phone"}
+		from := serve.CallFrom{Track: "main", TrackKind: "main", Categories: want, ConversationID: "conv1", OriginDeviceID: "dev_phone", CallerScene: "owner_leader"}
 		return originCase{name: name, wantFrom: from, wantOwner: true, ctx: func() context.Context {
-			cc := connector.CallContext{Track: "main", TrackKind: "main", Categories: categories, ConversationID: "conv1", OriginDeviceID: "dev_phone"}
+			cc := connector.CallContext{Track: "main", TrackKind: "main", Categories: categories, ConversationID: "conv1", OriginDeviceID: "dev_phone", CallerScene: "owner_leader"}
 			return connector.WithCallContext(connector.WithOwnerCaller(context.Background()), cc)
 		}}
 	}

@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -56,90 +58,88 @@ func TestCallContextConversationIDPassthrough(t *testing.T) {
 		t.Fatal(err)
 	}
 	ownerCtx := connector.WithOwnerCaller(context.Background())
+	callTool := func(ctx context.Context, session string, assistant bool) connector.CallContext {
+		t.Helper()
+		res, handled := h.CallTool(ctx, "box", session, "probe_ping", json.RawMessage(`{}`), assistant)
+		if !handled || res.IsError {
+			t.Fatalf("CallTool(%q, assistant=%v) failed: handled=%v res=%+v", session, assistant, handled, res)
+		}
+		got := probe.snapshot()
+		return got[len(got)-1]
+	}
+	callDirect := func(ctx context.Context, session string) connector.CallContext {
+		t.Helper()
+		if res := h.callConnector(ctx, asker{machine: "box", session: session}, "probe_ping", json.RawMessage(`{}`)); res.IsError {
+			t.Fatalf("callConnector(%q) failed: %+v", session, res)
+		}
+		got := probe.snapshot()
+		return got[len(got)-1]
+	}
 
 	// 1. Direct owner assistant call without CallContext backfills ConversationID from asker.session.
-	res, handled := h.CallTool(ownerCtx, "box", "conv-origin-1", "probe_ping", json.RawMessage(`{}`), true)
-	if !handled || res.IsError {
-		t.Fatalf("owner assistant call failed: handled=%v res=%+v", handled, res)
-	}
-	if got := probe.snapshot(); len(got) != 1 || got[0].ConversationID != "conv-origin-1" {
+	if got := callTool(ownerCtx, "conv-origin-1", true); got.ConversationID != "conv-origin-1" {
 		t.Fatalf("owner assistant call context = %+v, want conversation_id=conv-origin-1", got)
 	}
-
 	// 2. Unverified / non-owner assistant call (e.g. guest or room) does not backfill ConversationID.
-	res, handled = h.CallTool(context.Background(), "box", "guest-conv-1", "probe_ping", json.RawMessage(`{}`), true)
-	if !handled || res.IsError {
-		t.Fatalf("non-owner assistant call failed: handled=%v res=%+v", handled, res)
-	}
-	if got := probe.snapshot(); len(got) != 2 || got[1].ConversationID != "" {
+	if got := callTool(context.Background(), "guest-conv-1", true); got.ConversationID != "" {
 		t.Fatalf("non-owner assistant call context = %+v, want empty conversation_id", got)
 	}
-
-	// 3. Non-assistant (agent) call strips any pre-existing ConversationID and leaves it empty.
-	prefilled := connector.WithCallContext(ownerCtx, connector.CallContext{Track: "main", ConversationID: "should-strip"})
-	res, handled = h.CallTool(prefilled, "box", "agent-sess-1", "probe_ping", json.RawMessage(`{}`), false)
-	if !handled || res.IsError {
-		t.Fatalf("agent call failed: handled=%v res=%+v", handled, res)
+	// 3. Non-assistant (agent) call strips any pre-existing ConversationID while preserving track and CallerScene.
+	prefilled := connector.WithCallContext(ownerCtx, connector.CallContext{Track: "main", ConversationID: "should-strip", CallerScene: "dev_agent_handoff"})
+	if got := callTool(prefilled, "agent-sess-1", false); got.ConversationID != "" || got.Track != "main" || got.CallerScene != "dev_agent_handoff" {
+		t.Fatalf("agent call context = %+v, want empty conversation_id with track and caller_scene preserved", got)
 	}
-	if got := probe.snapshot(); len(got) != 3 || got[2].ConversationID != "" || got[2].Track != "main" {
-		t.Fatalf("agent call context = %+v, want empty conversation_id with track preserved", got)
-	}
-
-	// 4. Empty session or empty machine strips ConversationID even with OwnerCaller set.
-	res, handled = h.CallTool(prefilled, "box", "", "probe_ping", json.RawMessage(`{}`), true)
-	if !handled || res.IsError {
-		t.Fatalf("empty session call failed: handled=%v res=%+v", handled, res)
-	}
-	if got := probe.snapshot(); len(got) != 4 || got[3].ConversationID != "" {
+	// 4. Empty session strips ConversationID even with OwnerCaller set.
+	if got := callTool(prefilled, "", true); got.ConversationID != "" {
 		t.Fatalf("empty session call context = %+v, want empty conversation_id", got)
 	}
-
 	// 5. Direct callConnector with owner caller and no CallContext populates ConversationID from asker.session.
-	res = h.callConnector(ownerCtx, asker{machine: "box", session: "conv-direct-2"}, "probe_ping", json.RawMessage(`{}`))
-	if res.IsError {
-		t.Fatalf("direct owner call failed: %+v", res)
-	}
-	if got := probe.snapshot(); len(got) != 5 || got[4].ConversationID != "conv-direct-2" {
+	if got := callDirect(ownerCtx, "conv-direct-2"); got.ConversationID != "conv-direct-2" {
 		t.Fatalf("direct owner call context = %+v, want conversation_id=conv-direct-2", got)
 	}
-
-	// 6. Regular owner conversation (main and direction tracks) preserves ConversationID and track metadata.
-	mainCtx := connector.WithCallContext(ownerCtx, connector.CallContext{Track: "main", ConversationID: "conv-canonical-3"})
-	res = h.callConnector(mainCtx, asker{machine: "box", session: "conv-alias-3"}, "probe_ping", json.RawMessage(`{}`))
-	if res.IsError {
-		t.Fatalf("canonical owner call failed: %+v", res)
-	}
-	if got := probe.snapshot(); len(got) != 6 || got[5].ConversationID != "conv-canonical-3" || got[5].Track != "main" {
+	// 6. Regular owner conversation (main and direction tracks) preserves ConversationID, track, and CallerScene.
+	mainCtx := connector.WithCallContext(ownerCtx, connector.CallContext{Track: "main", ConversationID: "conv-canonical-3", CallerScene: "owner_leader"})
+	if got := callDirect(mainCtx, "conv-alias-3"); got.ConversationID != "conv-canonical-3" || got.Track != "main" || got.CallerScene != "owner_leader" {
 		t.Fatalf("canonical owner call context = %+v, want conversation_id=conv-canonical-3 track=main", got)
 	}
-
 	dirCtx := connector.WithCallContext(ownerCtx, connector.CallContext{Track: "work", TrackKind: "project", ConversationID: "conv-dir-4"})
-	res, handled = h.CallTool(dirCtx, "box", "conv-dir-4", "probe_ping", json.RawMessage(`{}`), true)
-	if !handled || res.IsError {
-		t.Fatalf("direction owner call failed: handled=%v res=%+v", handled, res)
-	}
-	if got := probe.snapshot(); len(got) != 7 || got[6].ConversationID != "conv-dir-4" || got[6].Track != "work" || got[6].TrackKind != "project" {
+	if got := callTool(dirCtx, "conv-dir-4", true); got.ConversationID != "conv-dir-4" || got.Track != "work" || got.TrackKind != "project" {
 		t.Fatalf("direction owner call context = %+v, want conversation_id=conv-dir-4 track=work kind=project", got)
 	}
-
-	// 7. Explicitly attached CallContext with empty ConversationID (e.g. background supervisor via mcpCallWithOrigin)
-	// must NOT be backfilled from asker.session even when OwnerCaller is set.
-	bgZeroCtx := connector.WithCallContext(ownerCtx, connector.CallContext{})
-	res, handled = h.CallTool(bgZeroCtx, "box", "bg-sup-sess", "probe_ping", json.RawMessage(`{}`), true)
-	if !handled || res.IsError {
-		t.Fatalf("background supervisor zero CallContext call failed: handled=%v res=%+v", handled, res)
-	}
-	if got := probe.snapshot(); len(got) != 8 || got[7].ConversationID != "" {
+	// 7. Explicitly attached CallContext with empty ConversationID (e.g. background supervisor) must not be backfilled.
+	if got := callTool(connector.WithCallContext(ownerCtx, connector.CallContext{}), "bg-sup-sess", true); got.ConversationID != "" {
 		t.Fatalf("background supervisor zero CallContext = %+v, want empty conversation_id", got)
 	}
-
-	bgTrackCtx := connector.WithCallContext(ownerCtx, connector.CallContext{Track: "main"})
-	res = h.callConnector(bgTrackCtx, asker{machine: "box", session: "bg-sup-fork-1"}, "probe_ping", json.RawMessage(`{}`))
-	if res.IsError {
-		t.Fatalf("background supervisor fork call failed: %+v", res)
-	}
-	if got := probe.snapshot(); len(got) != 9 || got[8].ConversationID != "" || got[8].Track != "main" {
+	if got := callDirect(connector.WithCallContext(ownerCtx, connector.CallContext{Track: "main"}), "bg-sup-fork-1"); got.ConversationID != "" || got.Track != "main" {
 		t.Fatalf("background supervisor fork CallContext = %+v, want empty conversation_id with track=main", got)
+	}
+}
+
+func TestAttachMCPToolCallAndDoContext(t *testing.T) {
+	cc := connector.CallContext{
+		Categories: []string{"finance"}, ConversationID: "conv-1", OriginDeviceID: "dev_1",
+		CallerScene: wire.MemoryCallerSceneDevAgentHandoff,
+	}
+	var agentParams wire.MCPToolCallParams
+	attachMCPToolCallContext(connector.WithCallContext(t.Context(), cc), &agentParams, false)
+	if agentParams.CallerScene != wire.MemoryCallerSceneDevAgentHandoff || agentParams.Categories != nil || agentParams.ConversationID != "" || agentParams.OriginDeviceID != "" {
+		t.Fatalf("coding agent mcp_tools.call leaked conversation context: %+v", agentParams)
+	}
+	cc.CallerScene = wire.MemoryCallerSceneOwnerLeader
+	var asstParams wire.MCPToolCallParams
+	attachMCPToolCallContext(connector.WithCallContext(t.Context(), cc), &asstParams, true)
+	if asstParams.CallerScene != wire.MemoryCallerSceneOwnerLeader || !slices.Equal(asstParams.Categories, []string{"finance"}) || asstParams.ConversationID != "conv-1" || asstParams.OriginDeviceID != "dev_1" {
+		t.Fatalf("assistant mcp_tools.call context = %+v", asstParams)
+	}
+	var doParams wire.MCPToolDoParams
+	attachMCPWriteDoContext(cc, true, &doParams)
+	if doParams.CallerScene != wire.MemoryCallerSceneOwnerLeader || !slices.Equal(doParams.Categories, []string{"finance"}) || doParams.ConversationID != "conv-1" || doParams.OriginDeviceID != "dev_1" {
+		t.Fatalf("mcp_tools.do context = %+v", doParams)
+	}
+	cc.CallerScene = "forged_scene"
+	attachMCPWriteDoContext(cc, true, &doParams)
+	if doParams.CallerScene != "" {
+		t.Fatalf("invalid caller_scene was not cleared on mcp_tools.do: %+v", doParams)
 	}
 }
 

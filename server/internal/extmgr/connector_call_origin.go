@@ -56,6 +56,7 @@ type connectorCallOriginMeta struct {
 	CallCategories     *[]string `json:"call_categories,omitempty"`
 	CallConversationID string    `json:"call_conversation_id,omitempty"`
 	CallOriginDeviceID string    `json:"call_origin_device_id,omitempty"`
+	CallCallerScene    string    `json:"call_caller_scene,omitempty"`
 	OwnerCaller        bool      `json:"owner_caller,omitempty"`
 }
 
@@ -66,7 +67,7 @@ func (o connectorCallOrigin) meta() connectorCallOriginMeta {
 	}
 	m.CallContext = true
 	m.CallTrack, m.CallTrackKind = o.cc.Track, o.cc.TrackKind
-	m.CallConversationID, m.CallOriginDeviceID = o.cc.ConversationID, o.cc.OriginDeviceID
+	m.CallConversationID, m.CallOriginDeviceID, m.CallCallerScene = o.cc.ConversationID, o.cc.OriginDeviceID, connector.ValidCallerScene(o.cc.CallerScene)
 	if o.cc.Categories != nil {
 		cats := slices.Clone(o.cc.Categories)
 		m.CallCategories = &cats
@@ -80,7 +81,7 @@ func (m connectorCallOriginMeta) origin() connectorCallOrigin {
 		return o
 	}
 	o.hasCC = true
-	o.cc = connector.CallContext{Track: m.CallTrack, TrackKind: m.CallTrackKind, ConversationID: m.CallConversationID, OriginDeviceID: m.CallOriginDeviceID}
+	o.cc = connector.CallContext{Track: m.CallTrack, TrackKind: m.CallTrackKind, ConversationID: m.CallConversationID, OriginDeviceID: m.CallOriginDeviceID, CallerScene: connector.ParseCallerScene(m.CallCallerScene)}
 	if m.CallCategories != nil {
 		o.cc.Categories = append([]string{}, *m.CallCategories...)
 	}

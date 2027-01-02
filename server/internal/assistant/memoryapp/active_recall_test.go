@@ -33,7 +33,11 @@ func TestSceneActiveRecallProjectsIsolationAndCap(t *testing.T) {
 		if got, ok := life.ActiveRecallProjects("", "home"); !ok || !slices.Equal(got, []string{"home"}) {
 			t.Fatalf("unbound life space = (%v, %v), want ([home], true)", got, ok)
 		}
-		unknown := NewScene("mystery", "", nil, "track")
+		unset := NewScene("mystery", "", nil, "track")
+		if got, ok := unset.ActiveRecallProjects("", ""); !ok || len(got) != 0 {
+			t.Fatalf("unset-domain space = (%v, %v), want (nil, true)", got, ok)
+		}
+		unknown := NewScene("mystery", "future", nil, "track")
 		if got, ok := unknown.ActiveRecallProjects("", ""); ok || len(got) != 0 {
 			t.Fatalf("unknown-domain space = (%v, %v), want (nil, false)", got, ok)
 		}

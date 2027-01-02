@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -85,6 +86,29 @@ var (
 
 func (s recallStatus) failed() bool { return s.err != nil }
 
+// searchCallerScene uses only platform-verified facts. The root attaches the
+// resolved scene to connector.CallContext; role booleans and context markers
+// remain for older test adapters and the automatic main-read path. Unknown
+// callers fail closed to work_space, never owner_main.
+func searchCallerScene(ctx context.Context, guest, space string, facts CallerFacts) wire.MemoryCallerScene {
+	if guest != "" {
+		return wire.MemoryCallerSceneOutward
+	}
+	if cc, ok := connector.CallContextOf(ctx); ok && cc.CallerScene.Valid() {
+		return cc.CallerScene
+	}
+	if _, leader := ctx.Value(memoryProjectKey{}).(string); leader && space == "" {
+		return wire.MemoryCallerSceneOwnerLeader
+	}
+	if (ctx.Value(ownerMainKey{}) != nil || facts.conversation != "" && facts.isMain) && (space == "" || space == "main") {
+		return wire.MemoryCallerSceneOwnerMain
+	}
+	if facts.conversation != "" && facts.isLeader && space == "" {
+		return wire.MemoryCallerSceneOwnerLeader
+	}
+	return wire.MemoryCallerSceneWorkSpace
+}
+
 // searchSceneReader keeps automatic recall's caller scene and visibility
 // checks. Explicit searches must reject a provider budget cut before the
 // automatic context window can trim the response to a successful prefix.
@@ -136,6 +160,15 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	if project, _ := ctx.Value(memoryProjectKey{}).(string); guest == "" && project != "" {
 		params.Projects = []string{project}
 	}
+	var callerFacts CallerFacts
+	if c.callerAuthority != nil {
+		callerFacts, _ = c.callerAuthority.RetireCallerFacts(readCtx)
+	}
+	params.CallerScene = searchCallerScene(ctx, guest, space, callerFacts)
+	if guest == "" && space == "" && len(params.Projects) == 0 && callerFacts.isLeader && callerFacts.boundProject != "" {
+		params.Projects = []string{callerFacts.boundProject}
+		readCtx = WithMemoryProject(readCtx, callerFacts.boundProject)
+	}
 	if readCtx.Err() != nil {
 		return nil, recallTimeout
 	}
@@ -146,11 +179,9 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	}
 	eligible := kind == "" && messages && CanReadProjectWorkspaces(ctx)
 	reuse := eligible && len(params.Projects) == 1
-	if eligible && !reuse && c.callerAuthority != nil {
-		if facts, err := c.callerAuthority.RetireCallerFacts(readCtx); err == nil && facts.isMain {
-			readCtx = WithOwnerMain(readCtx, nil)
-			reuse = true
-		}
+	if eligible && !reuse && callerFacts.isMain {
+		readCtx = WithOwnerMain(readCtx, nil)
+		reuse = true
 	}
 	// Both paths use the search budget and the same provider generation fence.
 	source := &searchSceneReader{memorySearchReader: reader}
@@ -198,10 +229,14 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 			return state
 		}
 	}
+	trustedHealth := guest == "" && space == "" &&
+		(params.CallerScene == wire.MemoryCallerSceneOwnerMain || params.CallerScene == wire.MemoryCallerSceneOwnerLeader)
 	var out []assistantwire.KBSemanticMatch
 	for _, entry := range entries {
 		picked := entry.Assistant("")
-		if !entry.Searchable() || (c.todoCheck && !memoryapp.TodoWhenAllows(picked.When, todoState)) || picked.OriginSpace != space && !(space == "" && picked.OriginSpace == "main") {
+		originOK := picked.OriginSpace == space || (space == "" && picked.OriginSpace == "main") ||
+			(trustedHealth && strings.EqualFold(picked.OriginSpace, "health"))
+		if !entry.SearchableInScene(params.CallerScene, params.Domain, params.AuthorizedTiers) || (c.todoCheck && !memoryapp.TodoWhenAllows(picked.When, todoState)) || !originOK {
 			continue
 		}
 		if !reuse && !entry.AllSources(func(src string) bool {

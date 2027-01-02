@@ -131,15 +131,15 @@ func TestUnifiedRecallExplicitWorkDomainAndUnknownSpaceGuard(t *testing.T) {
 			wantPrivate: false,
 		},
 		{
-			name:        "named workspace empty domain still passes explicit work",
+			name:        "named space empty domain uses general wire domain with work_space scene",
 			own:         memrecall.NewSpaceOwnership("workspace-beta", "").WithOwnerPersonal(true).WithSpaceKnown(true),
-			wantDomain:  wire.MemoryBriefDomainWork,
+			wantDomain:  wire.MemoryBriefDomainGeneral,
 			wantPrivate: false,
 		},
 		{
-			name:        "named workspace general domain normalized to explicit work",
+			name:        "named space general domain keeps general wire domain",
 			own:         memrecall.NewSpaceOwnership("workspace-gamma", "general").WithOwnerPersonal(true).WithSpaceKnown(true),
-			wantDomain:  wire.MemoryBriefDomainWork,
+			wantDomain:  wire.MemoryBriefDomainGeneral,
 			wantPrivate: false,
 		},
 		{
@@ -222,9 +222,9 @@ func TestUnifiedRecallExplicitWorkDomainAndUnknownSpaceGuard(t *testing.T) {
 			wantPrivate: false,
 		},
 		{
-			name:        "unset life-space slug defaults to work and private false",
+			name:        "unset life-space slug uses general wire domain and private false",
 			own:         memrecall.NewSpaceOwnership("life-space", "").WithOwnerPersonal(true).WithSpaceKnown(true),
-			wantDomain:  wire.MemoryBriefDomainWork,
+			wantDomain:  wire.MemoryBriefDomainGeneral,
 			wantPrivate: false,
 		},
 		{
@@ -811,7 +811,7 @@ func TestUnsetLifeSlugWorkSpaceSameSpaceRecallNoSelfFiltering(t *testing.T) {
 		t.Run("slug="+slug, func(t *testing.T) {
 			caller := &fakeRecallCaller{
 				handle: func(_ context.Context, _ string, p wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
-					if p.Space != slug || p.Domain != wire.MemoryBriefDomainWork || p.CallerScene != wire.MemoryCallerSceneWorkSpace || p.IsOwnerPrivateSpace {
+					if p.Space != slug || p.Domain != wire.MemoryBriefDomainGeneral || p.CallerScene != wire.MemoryCallerSceneWorkSpace || p.IsOwnerPrivateSpace {
 						t.Fatalf("unexpected recall params: %+v", p)
 					}
 					return wire.MemoryRecallResult{

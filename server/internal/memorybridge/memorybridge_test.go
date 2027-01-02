@@ -718,7 +718,7 @@ func TestBriefFailsClosedOnUnknownPaddedAndExplicitLifeOrigins(t *testing.T) {
 			{FrameID: "unknown-domain", OriginSpace: "work", OriginDomain: "medical", MismatchRisk: "risk", SourceRefs: []string{"chats/allowed"}},
 			{FrameID: "life-personal-only", OriginSpace: "space-diary", OriginDomain: "work", LifePersonalOnly: true, MismatchRisk: "risk", SourceRefs: []string{"chats/allowed"}},
 			{FrameID: "padded-hidden-space", OriginSpace: "hidden ", OriginDomain: "work", MismatchRisk: "risk", SourceRefs: []string{"chats/allowed"}},
-			{FrameID: "unset-life-slug-defaults-work", OriginSpace: "life", OriginDomain: "", MismatchRisk: "risk", SourceRefs: []string{"chats/allowed"}},
+			{FrameID: "unset-life-slug-unscoped", OriginSpace: "life", OriginDomain: "", MismatchRisk: "risk", SourceRefs: []string{"chats/allowed"}},
 			{FrameID: "valid-work", OriginSpace: "work", OriginDomain: "work", MismatchRisk: "risk", SourceRefs: []string{"chats/allowed"}},
 		},
 	}}
@@ -727,14 +727,14 @@ func TestBriefFailsClosedOnUnknownPaddedAndExplicitLifeOrigins(t *testing.T) {
 	if err != nil || status != BriefOK {
 		t.Fatalf("Brief status=%q err=%v", status, err)
 	}
-	if len(result.Analogies) != 2 || result.Analogies[0].FrameID != "unset-life-slug-defaults-work" || result.Analogies[1].FrameID != "valid-work" {
+	if len(result.Analogies) != 2 || result.Analogies[0].FrameID != "unset-life-slug-unscoped" || result.Analogies[1].FrameID != "valid-work" {
 		t.Fatalf("unexpected analogies survived non-private gate: %+v", result.Analogies)
 	}
 
-	// Unset "LIFE" / "life-space" slugs default to "work" (non-private), while explicit domain "life" is ownerPrivate.
+	// Unset "LIFE" / "life-space" slugs stay unscoped and non-private, while explicit domain "life" is ownerPrivate.
 	unsetGrant, err := AuthorizeRead(nil, "LIFE", "", "conv-life-unset", true, true, false, false, false)
-	if err != nil || !unsetGrant.valid || unsetGrant.domain != "work" || unsetGrant.ownerPrivate {
-		t.Fatalf("AuthorizeRead(LIFE, '') = (%+v, %v), want valid work non-private grant", unsetGrant, err)
+	if err != nil || !unsetGrant.valid || unsetGrant.domain != "" || unsetGrant.ownerPrivate {
+		t.Fatalf("AuthorizeRead(LIFE, '') = (%+v, %v), want valid unscoped non-private grant", unsetGrant, err)
 	}
 	explicitGrant, err := AuthorizeRead(nil, "life-space", "life", "conv-life-explicit", true, true, false, false, false)
 	if err != nil || !explicitGrant.valid || explicitGrant.domain != "life" || !explicitGrant.ownerPrivate {
@@ -783,11 +783,15 @@ func TestBriefOriginDomainAndSpaceBoundaryRapid(t *testing.T) {
 			if kept.OriginSpace != strings.TrimSpace(kept.OriginSpace) {
 				rt.Fatalf("Brief kept whitespace-padded origin space: %+v", kept)
 			}
-			if strings.EqualFold(kept.OriginSpace, "hidden") || strings.EqualFold(kept.OriginSpace, "health") {
+			trustedHealth := grant.callerScene == wire.MemoryCallerSceneOwnerMain || grant.callerScene == wire.MemoryCallerSceneOwnerLeader
+			if strings.EqualFold(kept.OriginSpace, "hidden") || strings.EqualFold(kept.OriginSpace, "health") && !trustedHealth {
 				rt.Fatalf("Brief leaked blocked/hidden origin space: %+v", kept)
 			}
 			d := strings.ToLower(strings.TrimSpace(kept.OriginDomain))
-			if d != "" && d != "general" && d != "work" && d != "life" {
+			if d == "health" && !trustedHealth {
+				rt.Fatalf("Brief leaked health origin domain into untrusted scene: %+v", kept)
+			}
+			if d != "" && d != "general" && d != "work" && d != "life" && d != "health" {
 				rt.Fatalf("Brief leaked unknown/blocked origin domain: %+v", kept)
 			}
 			isLife := kept.LifePersonalOnly || d == "life"

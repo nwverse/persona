@@ -169,9 +169,9 @@ func (o Options) Places(facts func(ctx context.Context, ids []string) (spaces, l
 }
 
 // ResolvedSpaceDomain returns the Hub-resolved wire space_domain for a non-main
-// space: "health" for the built-in health space, the explicitly configured
-// memory domain when set, and "work" for unset named spaces. Main ("") and
-// unrecognized non-empty domains return "" so space_domain is omitted.
+// space: "health" for the built-in health space and the explicitly configured
+// memory domain when set. Unset named spaces stay unscoped and return "". Main
+// ("") and unrecognized non-empty domains also return "" so space_domain is omitted.
 func ResolvedSpaceDomain(space, configured string) string {
 	sp := strings.ToLower(strings.TrimSpace(space))
 	if sp == "" {
@@ -182,8 +182,6 @@ func ResolvedSpaceDomain(space, configured string) string {
 	}
 	dom := strings.ToLower(strings.TrimSpace(configured))
 	switch dom {
-	case "":
-		return "work"
 	case "work", "life", "health", "general":
 		return dom
 	default:

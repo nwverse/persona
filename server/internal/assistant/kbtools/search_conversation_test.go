@@ -55,7 +55,7 @@ func (tc searchConversationCase) check(t *testing.T) {
 	calls := 0
 	reader := semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
 		calls++
-		if p.CallerScene != tc.scene || tc.scene != "" && !private {
+		if p.CallerScene != tc.scene || (tc.scene == wire.MemoryCallerSceneOwnerMain || tc.scene == wire.MemoryCallerSceneOwnerLeader) && !private {
 			t.Errorf("scene %q, private %v, want %q", p.CallerScene, private, tc.scene)
 		}
 		if tc.role == "leader" && (len(p.Projects) != 1 || p.Projects[0] != "atlas") {
@@ -121,8 +121,19 @@ func TestKBSearchConversationMixedSources(t *testing.T) {
 }
 
 func TestKBSearchConversationCallerIsolation(t *testing.T) {
-	for _, role := range []string{"ordinary", "worker", "guest", "room", "space", "kind", "no-messages"} {
-		searchConversationCase{role: role, ref: "conversation:main"}.check(t)
+	for _, tc := range []struct {
+		role  string
+		scene wire.MemoryCallerScene
+	}{
+		{"ordinary", wire.MemoryCallerSceneWorkSpace},
+		{"worker", wire.MemoryCallerSceneWorkSpace},
+		{"guest", wire.MemoryCallerSceneOutward},
+		{"room", ""},
+		{"space", wire.MemoryCallerSceneWorkSpace},
+		{"kind", wire.MemoryCallerSceneOwnerMain},
+		{"no-messages", wire.MemoryCallerSceneOwnerMain},
+	} {
+		searchConversationCase{role: tc.role, ref: "conversation:main", scene: tc.scene}.check(t)
 	}
 	searchConversationCase{role: "main", ref: "conversation:main", scene: wire.MemoryCallerSceneOwnerMain, want: 1}.check(t)
 }

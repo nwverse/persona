@@ -147,6 +147,10 @@ func PrepareBriefParams(p *wire.MemoryTensionBriefParams, contribution string, c
 	maxBytes := BriefMaxBytes(p.MaxBytes)
 	p.Contribution = contribution
 	p.CallerScene = NormalizeCallerScene(p.CallerScene)
+	p.AuthorizedTiers = NormalizeAuthorizedTiers(p.CallerScene, p.AuthorizedTiers)
+	if len(p.Projects) > 8 {
+		p.Projects = p.Projects[:8]
+	}
 	p.BudgetMs = MethodRemainingMS(callCtx, timeout)
 	p.MaxBytes = maxBytes
 	return maxBytes

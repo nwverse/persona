@@ -698,6 +698,10 @@ func (s *Service) topics() *topics.Component {
 		topics.WithExtensionSource(func() any { return s.ext }),
 		topics.WithSpaceHidden(s.extensionHides),
 		topics.WithSpaceDomain(func(ctx context.Context, space string) string { return s.spaceProfile(ctx, space).Domain }),
+		topics.WithMemoryCaller(func(ctx context.Context, _, session string) (string, []string) {
+			f := s.assembleForConversation(ctx, session, memoryapp.RoleRecall)
+			return f.MemoryRole, f.Scene.Projects()
+		}),
 		topics.WithOutwardReader(s.outwardReader)))
 	return s.topicsComponent.Load()
 }

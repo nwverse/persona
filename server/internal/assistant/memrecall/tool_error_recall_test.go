@@ -89,9 +89,9 @@ func TestExecuteToolErrorRecallCapsDedupAndFailOpen(t *testing.T) {
 			wantPrivate bool
 		}{
 			{
-				name:        "named workspace empty domain",
+				name:        "named space empty domain uses general wire domain",
 				own:         memrecall.NewSpaceOwnership("team-ops", "").WithOwnerPersonal(true).WithSpaceKnown(true),
-				wantDomain:  wire.MemoryBriefDomainWork,
+				wantDomain:  wire.MemoryBriefDomainGeneral,
 				wantPrivate: false,
 			},
 			{

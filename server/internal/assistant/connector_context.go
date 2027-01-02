@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/connector"
 )
 
@@ -41,8 +42,6 @@ func (s *Service) connectorCallerRoles(ctx context.Context, machine, session, or
 	return s.rulebooks().CallerRoles(context.WithValue(ctx, &s.prefs.profile, &cfg), session)
 }
 
-func sanitizeOriginDeviceID(raw string) string { return connector.SanitizeOriginDeviceID(raw) }
-
 func (s *Service) setConversationOriginDevice(sid, deviceID string) {
 	s.originDevices.Set(sid, deviceID)
 }
@@ -61,15 +60,7 @@ func (s *Service) connectorCallContext(ctx context.Context, sid string) connecto
 	if !known {
 		return connector.CallContext{}
 	}
-	out := connector.CallContext{Track: connectorMainTrack, OriginDeviceID: s.conversationOriginDevice(sid)}
-	if space != "" {
-		out.Track = space
-		if e, ok := s.trackEntryOf(ctx, space); ok {
-			out.TrackKind = e.Kind
-		}
-	}
-	if info := s.conversationUse(ctx, sid); info.Known {
-		out.Categories = append([]string{}, info.Categories...)
-	}
-	return out
+	e, _ := s.trackEntryOf(ctx, space)
+	info := s.conversationUse(ctx, sid)
+	return connector.NewCallContext(space, e.Kind, s.conversationOriginDevice(sid), info.Known, info.Categories, s.assembleForConversation(ctx, sid, memoryapp.RoleRecall).Scene.CallerScene())
 }

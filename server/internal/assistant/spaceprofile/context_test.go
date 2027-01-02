@@ -10,7 +10,7 @@ import (
 func TestSpaceProfilePolicy(t *testing.T) {
 	r := spaceprofileadapt.Record{Slug: "team", Projects: []string{"one", "two", "one"}, SupervisionPolicy: "routine"}
 	got, err := spaceprofileadapt.Context(r, "lead")
-	if err != nil || got.Domain != "work" || got.ContextMode != "track" || got.SupervisionPolicy != "space_lead" || !slices.Equal(got.Projects, []string{"one", "two"}) {
+	if err != nil || got.Domain != "" || got.ContextMode != "track" || got.SupervisionPolicy != "space_lead" || !slices.Equal(got.Projects, []string{"one", "two"}) {
 		t.Fatal(got, err)
 	}
 	r.Domain = "health"
@@ -28,8 +28,8 @@ func TestSpaceProfilePolicy(t *testing.T) {
 	}{
 		{"main unset stays unscoped", "", "", ""},
 		{"builtin health unset defaults health", "health", "", "health"},
-		{"unset exact life slug defaults work", "life", "", "work"},
-		{"unset life-space slug defaults work", "life-space", "", "work"},
+		{"unset exact life slug stays unscoped", "life", "", ""},
+		{"unset life-space slug stays unscoped", "life-space", "", ""},
 		{"explicit life domain wins", "life-space", "life", "life"},
 		{"explicit work on life slug wins", "life", "work", "work"},
 	} {

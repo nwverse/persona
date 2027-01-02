@@ -23,6 +23,7 @@ type bridgeConfig struct {
 	extensionSource   func() any
 	spaceHidden       func(context.Context, string) bool
 	spaceDomain       func(context.Context, string) string
+	memoryCaller      func(context.Context, string, string) (string, []string)
 	outwardReader     func(context.Context, string, string) bool
 	logicalOf         func() *logicalhistory.Component
 	modelsOf          func() *models.Component
@@ -55,6 +56,13 @@ func WithSpaceHidden(hidden func(context.Context, string) bool) BridgeOption {
 // WithSpaceDomain supplies the track's authoritative profile domain.
 func WithSpaceDomain(domain func(context.Context, string) string) BridgeOption {
 	return func(cfg *bridgeConfig) { cfg.spaceDomain = domain }
+}
+
+// WithMemoryCaller supplies the verified role and project bounds for a
+// conversation. The root resolves both from session/task state, never request
+// or model input.
+func WithMemoryCaller(caller func(context.Context, string, string) (string, []string)) BridgeOption {
+	return func(cfg *bridgeConfig) { cfg.memoryCaller = caller }
 }
 
 // WithOutwardReader supplies the existing conversation sharing/outward-origin check.
@@ -96,6 +104,14 @@ func (c *Component) resolvedDomain(ctx context.Context, space string) string {
 	return c.spaceDomain(ctx, space)
 }
 
+func (c *Component) memoryCallers(ctx context.Context, resolved ConversationTopicResolved) []memorybridge.Caller {
+	if c.memoryCaller == nil {
+		return nil
+	}
+	role, projects := c.memoryCaller(ctx, resolved.Key.MachineID, resolved.Key.LogicalConversationID)
+	return []memorybridge.Caller{memorybridge.NewCaller(role, projects, nil)}
+}
+
 func (c *Component) resolvedOutward(ctx context.Context, resolved ConversationTopicResolved) bool {
 	if c.outward == nil || resolved.Logical == nil {
 		return true
@@ -113,7 +129,7 @@ func (c *Component) forwardResolvedTopic(ctx context.Context, resolved Conversat
 	}
 	outward := c.resolvedOutward(ctx, resolved)
 	grant, err := memorybridge.AuthorizeSystemSpace(resolved.Key.Space, c.resolvedDomain(ctx, resolved.Key.Space),
-		resolved.Key.LogicalConversationID, true, c.resolvedGuest(ctx, resolved), c.resolvedBackground(ctx, resolved), outward)
+		resolved.Key.LogicalConversationID, true, c.resolvedGuest(ctx, resolved), c.resolvedBackground(ctx, resolved), outward, c.memoryCallers(ctx, resolved)...)
 	if err != nil {
 		return
 	}
@@ -191,7 +207,7 @@ func (c *Component) flushBeforeCompact(ctx context.Context, device string, param
 	}
 	outward := c.resolvedOutward(ctx, resolved)
 	grant, err := memorybridge.AuthorizeSystemSpace(resolved.Key.Space, c.resolvedDomain(ctx, resolved.Key.Space),
-		resolved.Key.LogicalConversationID, true, guest, background, outward)
+		resolved.Key.LogicalConversationID, true, guest, background, outward, c.memoryCallers(ctx, resolved)...)
 	if err != nil {
 		return
 	}
