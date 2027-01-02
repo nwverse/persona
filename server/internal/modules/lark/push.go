@@ -13,7 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -260,7 +259,7 @@ func (s core) postMirror(ctx context.Context, m mirrorSend, attempt int) {
 	replyTo := ""
 	if group {
 		st, err := s.feishuStatusKept(ctx)
-		if err != nil || !larkhost.MirrorGroupAllowed(st, m.to) {
+		if err != nil || !assistantwire.MirrorGroupAllowed(st, m.to) {
 			s.logf("bots: mirror to group %s unavailable (%v)", chatID, err)
 			return
 		}
@@ -384,7 +383,7 @@ func (s core) retryMirror(m mirrorSend, attempt int) {
 		}
 		f := st.Features
 		group := m.to.ThreadChatID != ""
-		if group && !larkhost.MirrorGroupAllowed(st, m.to) {
+		if group && !assistantwire.MirrorGroupAllowed(st, m.to) {
 			return
 		}
 		if !st.Ready || m.to.Main && !f.Sync || !m.to.Main && !group && !f.Pushes {

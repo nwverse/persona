@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/larkhost"
 )
 
 func personaThread(machine, session string, at time.Time) *assistantwire.ChatThread {
@@ -30,15 +29,15 @@ func TestTopicBindingForSessionExactMatchAndMalformedKeys(t *testing.T) {
 		" oc_space/omt_sp":    personaThread("server", "space-1", now),
 	}
 
-	chat, thread, ok := larkhost.TopicBindingForSession(sessions, "server", "space-1", now, botThreadsKeepFor)
+	chat, thread, ok := assistantwire.TopicBindingForSession(sessions, "server", "space-1", now, botThreadsKeepFor)
 	if !ok || chat != "oc_space" || thread != "omt_space" {
 		t.Fatalf("binding = %q/%q, %v; want oc_space/omt_space", chat, thread, ok)
 	}
-	if _, _, ok := larkhost.TopicBindingForSession(sessions, "box", "space-1", now, botThreadsKeepFor); !ok {
+	if _, _, ok := assistantwire.TopicBindingForSession(sessions, "box", "space-1", now, botThreadsKeepFor); !ok {
 		t.Fatal("the box machine binding should match its exact machine")
 	}
 	for _, ref := range [][2]string{{"server", "missing"}, {"", "space-1"}, {"server", ""}} {
-		if _, _, ok := larkhost.TopicBindingForSession(sessions, ref[0], ref[1], now, botThreadsKeepFor); ok {
+		if _, _, ok := assistantwire.TopicBindingForSession(sessions, ref[0], ref[1], now, botThreadsKeepFor); ok {
 			t.Fatalf("%v unexpectedly matched", ref)
 		}
 	}
@@ -50,13 +49,13 @@ func TestTopicBindingForSessionPrefersCanonicalTopicKeyOverRootAlias(t *testing.
 		"oc_g/om_123":  personaThread("server", "space-1", now),
 		"oc_g/omt_456": personaThread("server", "space-1", now),
 	}
-	chat, thread, ok := larkhost.TopicBindingForSession(sessions, "server", "space-1", now, botThreadsKeepFor)
+	chat, thread, ok := assistantwire.TopicBindingForSession(sessions, "server", "space-1", now, botThreadsKeepFor)
 	if !ok || chat != "oc_g" || thread != "omt_456" {
 		t.Fatalf("binding = %q/%q, %v; want oc_g/omt_456", chat, thread, ok)
 	}
 
 	legacy := map[string]*assistantwire.ChatThread{"oc_g/om_123": personaThread("server", "space-1", now)}
-	if _, thread, ok := larkhost.TopicBindingForSession(legacy, "server", "space-1", now, botThreadsKeepFor); !ok || thread != "om_123" {
+	if _, thread, ok := assistantwire.TopicBindingForSession(legacy, "server", "space-1", now, botThreadsKeepFor); !ok || thread != "om_123" {
 		t.Fatalf("legacy root binding = %q, %v", thread, ok)
 	}
 }
@@ -76,10 +75,15 @@ func TestTopicBindingForSessionFailsClosedOnAmbiguity(t *testing.T) {
 			"oc_g/om_a": personaThread("server", "space-1", now),
 			"oc_g/om_b": personaThread("server", "space-1", now),
 		},
+		"canonical topic plus two root aliases": {
+			"oc_g/omt_a": personaThread("server", "space-1", now),
+			"oc_g/om_b":  personaThread("server", "space-1", now),
+			"oc_g/om_c":  personaThread("server", "space-1", now),
+		},
 	}
 	for name, sessions := range tests {
 		t.Run(name, func(t *testing.T) {
-			if _, _, ok := larkhost.TopicBindingForSession(sessions, "server", "space-1", now, botThreadsKeepFor); ok {
+			if _, _, ok := assistantwire.TopicBindingForSession(sessions, "server", "space-1", now, botThreadsKeepFor); ok {
 				t.Fatal("ambiguous binding must fail closed")
 			}
 		})
@@ -92,7 +96,7 @@ func TestTopicBindingForSessionExpiresStaleBindings(t *testing.T) {
 		"oc_old/omt_old": personaThread("server", "space-1", now.Add(-botThreadsKeepFor-time.Hour)),
 		"oc_new/omt_new": personaThread("server", "space-1", now),
 	}
-	chat, thread, ok := larkhost.TopicBindingForSession(sessions, "server", "space-1", now, botThreadsKeepFor)
+	chat, thread, ok := assistantwire.TopicBindingForSession(sessions, "server", "space-1", now, botThreadsKeepFor)
 	if !ok || chat != "oc_new" || thread != "omt_new" {
 		t.Fatalf("expired binding returned %q/%q, %v; want oc_new/omt_new", chat, thread, ok)
 	}
@@ -131,22 +135,22 @@ func TestMirrorGroupAllowedRejectsReboundSpaceOnRetry(t *testing.T) {
 	}
 	base := FeishuStatus{Ready: true, OwnerChatID: "oc_owner", Chats: []string{"oc_g"},
 		TopicSpaces: map[string]string{"oc_g": "research"}}
-	if !larkhost.MirrorGroupAllowed(base, to) {
+	if !assistantwire.MirrorGroupAllowed(base, to) {
 		t.Fatal("the bound group should be allowed before a rebind")
 	}
 	rebound := base
 	rebound.TopicSpaces = map[string]string{"oc_g": "other"}
-	if larkhost.MirrorGroupAllowed(rebound, to) {
+	if assistantwire.MirrorGroupAllowed(rebound, to) {
 		t.Fatal("a group rebound to another space must reject the retry")
 	}
 	unbound := base
 	unbound.TopicSpaces = map[string]string{}
-	if larkhost.MirrorGroupAllowed(unbound, to) {
+	if assistantwire.MirrorGroupAllowed(unbound, to) {
 		t.Fatal("an unbound group must reject the retry")
 	}
 	removed := base
 	removed.Chats = []string{"oc_other"}
-	if larkhost.MirrorGroupAllowed(removed, to) {
+	if assistantwire.MirrorGroupAllowed(removed, to) {
 		t.Fatal("a group removed from the chat list must reject the retry")
 	}
 }
