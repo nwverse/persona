@@ -18,6 +18,13 @@ https://github.com/user-attachments/assets/5ef97ffd-f6d8-4136-834c-ffcddbf56846
 
 [高清视频与字幕](https://github.com/nwverse/persona/releases/tag/promo-v1) · [Persona 扩展视频介绍](https://github.com/nwverse/persona-extensions/blob/main/README.zh-CN.md#视频介绍) · 部分画面来自早期版本。
 
+<details>
+<summary>预览 iPhone 应用</summary>
+
+![iPhone 上的 Persona 收件箱和待审批的计划](site/public/img/recording.webp)
+
+</details>
+
 ## 主要功能
 
 - **[助手](docs/assistant/assistant.md)** 可以帮你规划旅行、起草回复。
