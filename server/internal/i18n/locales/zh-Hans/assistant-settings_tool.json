@@ -401,6 +401,7 @@
   "admission_session_memory_default": "轻负载 {light}、标准负载 {standard}、重负载至少 {heavy}",
   "admission_session_memory_heavy_floor": "{value}（重负载仍至少使用 {floor}）",
   "admission_working": "同时工作的 Agent 数，所有电脑",
+  "admission_working_one_note": "- 提示：工作中的会话包含回复中的主对话；上限设为 1 时，主对话回复期间无法启动新任务",
   "admission_hub_memory": "启动 Agent 需要的可用内存，运行 Persona 服务器的电脑",
   "admission_hub_working": "同时工作的 Agent 数，运行 Persona 服务器的电脑",
   "admission_disk": "启动 Agent 需要的磁盘可用空间，所有电脑",

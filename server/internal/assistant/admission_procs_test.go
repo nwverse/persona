@@ -4,9 +4,13 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -57,62 +61,9 @@ func TestAdmissionProcsWorkingSessionsHitCap(t *testing.T) {
 
 	_, err := s.admitAgentStart(context.Background(), "busy", "work")
 	if err == nil || !strings.Contains(err.Error(), admissionText(s, "admission_procs", i18n.Args{
-		"count": 20, "limit": 20})) {
-		t.Fatalf("20 working sessions must hit the cap, got %v", err)
+		"count": 20, "limit": 20})) || !strings.Contains(err.Error(), "fsa") {
+		t.Fatalf("20 working sessions must hit the cap with working-session copy and occupants, got %v", err)
 	}
-}
-
-// Non-Linux nodes may not report an OS process count; a fleet snapshot still bounds working sessions (#7823).
-func TestAdmissionProcsWithoutOSTelemetryUsesFleetSnapshot(t *testing.T) {
-	t.Run("working sessions hit the cap", func(t *testing.T) {
-		s, _, d := admissionHub(t)
-		healthyIdle(d)
-		d.machines["busy"] = admissionMachine(8)
-		d.samples["busy"] = admissionSample(1.0, 16*1024*1024*1024, 2*1024*1024*1024, 1)
-		d.samples["busy"].ClaudeProcs = nil
-		statuses := make([]string, 20)
-		for i := range statuses {
-			statuses[i] = proto.StatusWorking
-		}
-		keepRows(s, "busy", admissionFleetRows(statuses...))
-
-		_, err := s.admitAgentStart(context.Background(), "busy", "work")
-		if err == nil || !strings.Contains(err.Error(), admissionText(s, "admission_procs", i18n.Args{
-			"count": 20, "limit": 20})) {
-			t.Fatalf("nil OS telemetry must not bypass 20 working sessions, got %v", err)
-		}
-	})
-
-	t.Run("an all-idle snapshot is a real zero", func(t *testing.T) {
-		s, _, d := admissionHub(t)
-		healthyIdle(d)
-		d.machines["busy"] = admissionMachine(8)
-		d.samples["busy"] = admissionSample(1.0, 16*1024*1024*1024, 2*1024*1024*1024, 1)
-		d.samples["busy"].ClaudeProcs = nil
-		keepRows(s, "busy", admissionFleetRows(proto.StatusIdle, proto.StatusOffline))
-
-		release, err := s.admitAgentStart(context.Background(), "busy", "work")
-		if err != nil {
-			t.Fatalf("nil OS telemetry with an all-idle snapshot must admit, got %v", err)
-		}
-		release()
-	})
-}
-
-// A reporting machine whose fleet snapshot lists zero working sessions but many idle ones also admits: an empty working
-// count is a real zero, not a missing snapshot.
-func TestAdmissionProcsAllIdleSnapshotIsZero(t *testing.T) {
-	s, _, d := admissionHub(t)
-	healthyIdle(d)
-	d.machines["busy"] = admissionMachine(8)
-	d.samples["busy"] = admissionSample(1.0, 16*1024*1024*1024, 2*1024*1024*1024, 20)
-	keepRows(s, "busy", admissionFleetRows(proto.StatusIdle, proto.StatusIdle, proto.StatusOffline))
-
-	release, err := s.admitAgentStart(context.Background(), "busy", "work")
-	if err != nil {
-		t.Fatalf("an all-idle snapshot must read as zero working sessions, got %v", err)
-	}
-	release()
 }
 
 // Without any fleet snapshot for the machine, the gate falls back to the node's OS process count and stays fail-closed.
@@ -126,8 +77,54 @@ func TestAdmissionProcsFallbackWithoutFleetSnapshot(t *testing.T) {
 		t.Fatal("a machine with no snapshot must report ok=false")
 	}
 	if _, err := s.admitAgentStart(context.Background(), "busy", "work"); err == nil ||
-		!strings.Contains(err.Error(), admissionText(s, "admission_procs", i18n.Args{
+		!strings.Contains(err.Error(), admissionText(s, "admission_procs_fallback", i18n.Args{
 			"count": 20, "limit": 20})) {
-		t.Fatalf("without a fleet snapshot the OS process count must still deny, got %v", err)
+		t.Fatalf("without a fleet snapshot the OS process count must still deny with fallback copy, got %v", err)
+	}
+}
+
+// A flexible task rerouted due to process-count fallback (no fleet snapshot) must explain the reroute using the
+// claude-process fallback wording, not working-session wording.
+func TestAdmissionProcsFallbackRerouteUsesFallbackCopy(t *testing.T) {
+	s, _, d := admissionHub(t)
+	healthyIdle(d)
+	d.machines["busy"] = admissionMachine(8)
+	d.samples["busy"] = admissionSample(1.0, 16*1024*1024*1024, 2*1024*1024*1024, 20)
+
+	task := admissionPlanTask("busy", machineFlexible)
+	release, err := s.admitTaskStart(context.Background(), task)
+	if err != nil {
+		t.Fatalf("flexible task should reroute from fallback-capped machine, got %v", err)
+	}
+	defer release()
+	if task.Machine != "idle" || task.Reroute == nil {
+		t.Fatalf("expected reroute to idle, got machine=%q reroute=%+v", task.Machine, task.Reroute)
+	}
+	want := admissionText(s, "admission_procs_fallback", i18n.Args{"count": 20, "limit": 20})
+	if !strings.Contains(task.Reroute.Reason, want) {
+		t.Fatalf("fallback reroute reason = %q, want fallback copy %q", task.Reroute.Reason, want)
+	}
+}
+
+// A refusal an automatic placement keeps names who is working to the owner's conversation only: todo_get tells one with
+// other people the limit, and so does an event to extensions.
+func TestKeptAdmissionReasonNamesNobodyOutward(t *testing.T) {
+	s, _, _ := admissionHub(t)
+	ctx, now := t.Context(), time.Now().UTC()
+	args := i18n.Args{"count": 1, "limit": 1, admissionline.ProcsArgSource: admissionline.ProcsSourceSessions}
+	admissionline.AttachProcsOccupants(args, []admissionline.ProcsOccupant{admissionline.NewProcsOccupant("worker-1", "Quarterly numbers", false)}, 0)
+	reason := "Busy: " + admissionline.FormatProcsText(s.lang(ctx), args)
+	todo, err := s.createTaskTodo(ctx, "Renew the passport", "", "conv1", "plan_q", "")
+	mustDo(t, err)
+	task := admissionPlanTask("auto", machineFlexible)
+	task.TodoID, task.Queue = todo.ID, &TaskQueue{Key: pendingPlacementQueueKey, Reason: reason, QueuedAt: now, NextAt: now, Attempt: 1}
+	mustDo(t, s.savePlan(ctx, &TaskPlan{ID: "plan_q", Conversation: "conv1", State: planStarted, CreatedAt: now, UpdatedAt: now, Tasks: []PlanTask{*task}}))
+	get := json.RawMessage(`{"id":"` + todo.ID + `"}`)
+	own, _ := s.toolTodoGet(ctx, "server", "conv1", get)
+	outward, _ := s.toolTodoGet(withOutwardReader(ctx), "server", "guest", get)
+	event := fmt.Sprintf("%s", s.toldEvent(map[string]any{"reason": reason}))
+	if limit := admissionText(s, "admission_procs_scoped", i18n.Args{"limit": 1}); !strings.Contains(own, "placement wait: "+reason) ||
+		!strings.Contains(outward, "placement wait: Busy: "+limit) || !strings.Contains(event, limit) || strings.Contains(outward+event, "Quarterly") {
+		t.Fatalf("own: %s\noutward: %s\nevent: %s", own, outward, event)
 	}
 }

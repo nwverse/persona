@@ -188,12 +188,14 @@ func CoreViolations(f ResourceFacts, minMemory int64, maxProcs int, loadPerCore,
 		out = append(out, violation(key, args))
 	}
 	procs := f.claudeProcs
+	source := admissionline.ProcsSourceFallback
 	if hasWorking {
 		procs = &working
+		source = admissionline.ProcsSourceSessions
 	}
 	if procs != nil && maxProcs > 0 && *procs+claims >= maxProcs {
-		out = append(out, violation("assistant-tasks.admission_procs", i18n.Args{
-			"count": *procs + claims, "limit": maxProcs}))
+		out = append(out, violation(admissionline.ProcsKey, i18n.Args{
+			"count": *procs + claims, "limit": maxProcs, admissionline.ProcsArgSource: source}))
 	}
 	if admissionline.EnforcesLoadGate(f.os) && f.load1 != nil && *f.load1 > float64(f.cores)*loadPerCore {
 		out = append(out, violation("assistant-tasks.admission_load", i18n.Args{

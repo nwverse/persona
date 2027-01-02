@@ -1,7 +1,10 @@
 package fleetinventory
 
 import (
+	"cmp"
 	"context"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -63,8 +67,17 @@ type PriorTurn struct {
 	stop                          stopEvidence
 
 	workingBeforeUnknown, reconnectedBeforeUnknown, lateRecovery bool
-	launcher, lastNonPlanMode                                    string
-	readOnly                                                     bool
+	launcher, lastNonPlanMode, title                             string
+	readOnly, assistant, inSpace, spaceUnknown                   bool
+}
+
+// workingSession describes one session currently occupying a working-session admission slot.
+type workingSession struct {
+	sessionID    string
+	title        string
+	assistant    bool
+	inSpace      bool
+	spaceUnknown bool // its row does not tell: private for all that is known
 }
 
 // Observation is a list built outside the list lock, consumed once by KeepObserved.
@@ -108,6 +121,37 @@ func (v Previous) WorkingCount() (count int, ok bool) {
 		}
 	}
 	return count, true
+}
+
+// workingSessions returns the rows currently working, sorted deterministically with assistant sessions first and
+// then by session ID. ok is false only for a machine never observed; an observed empty list reports nil, true.
+func (v Previous) workingSessions() ([]workingSession, bool) {
+	if v.rows == nil {
+		return nil, false
+	}
+	var out []workingSession
+	for id, p := range v.rows {
+		if p.status != proto.StatusWorking {
+			continue
+		}
+		out = append(out, workingSession{
+			sessionID:    id,
+			title:        p.title,
+			assistant:    p.assistant,
+			inSpace:      p.inSpace,
+			spaceUnknown: p.spaceUnknown,
+		})
+	}
+	slices.SortFunc(out, func(a, b workingSession) int {
+		if a.assistant != b.assistant {
+			if a.assistant {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.sessionID, b.sessionID)
+	})
+	return out, true
 }
 
 // WorkingLauncher returns a row's launcher and whether it is working. A missing row returns "", false; a non-working
@@ -187,7 +231,11 @@ func Observe(machine string, rows []proto.Session, conn time.Time, unsure []prot
 			stop:            stopEvidenceOf(sess),
 			launcher:        sess.Launcher,
 			lastNonPlanMode: lastNonPlan,
+			title:           sess.Title,
 			readOnly:        ro,
+			assistant:       sess.Assistant,
+			inSpace:         strings.TrimSpace(sess.Space) != "" || identity.InSpace(sess.Cwd) || identity.InSpace(sess.WorkspaceCwd),
+			spaceUnknown:    sess.Assistant && strings.TrimSpace(sess.Space) == "" && strings.TrimSpace(sess.Cwd) == "" && strings.TrimSpace(sess.WorkspaceCwd) == "",
 			a2aIdle:         relaypriority.A2AIdle(*sess),
 			lateRecovery: models.TurnErrorTransient(*sess) ||
 				models.UpstreamInvalidArgument(*sess) ||

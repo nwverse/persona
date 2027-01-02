@@ -147,3 +147,41 @@ func TestSessionListPairsRowsAndConnection(t *testing.T) {
 		t.Fatal("another machine gained rows")
 	}
 }
+
+func TestPreviousWorkingSessionsDeterministicAndFields(t *testing.T) {
+	l := &SessionList{}
+	if rows, ok := l.Previous("mac").workingSessions(); ok || len(rows) != 0 {
+		t.Fatalf("unobserved workingSessions = (%+v, %v), want (nil, false)", rows, ok)
+	}
+	l.KeepObserved(Observe("mac", []proto.Session{
+		{SessionID: "idle-1", Status: proto.StatusIdle, Title: "Idle"},
+	}, time.Time{}, nil, Previous{}, false))
+	if rows, ok := l.Previous("mac").workingSessions(); !ok || len(rows) != 0 {
+		t.Fatalf("all-idle workingSessions = (%+v, %v), want (nil, true)", rows, ok)
+	}
+
+	l.KeepObserved(Observe("mac", []proto.Session{
+		{SessionID: "w-b", Status: proto.StatusWorking, Title: "Build B", Cwd: "/work/repo"},
+		{SessionID: "main-1", Status: proto.StatusWorking, Assistant: true, Title: "Main", Cwd: "/home/dev/.persona/assistant"},
+		{SessionID: "asst-unknown", Status: proto.StatusWorking, Assistant: true, Title: "Unknown Space Chat"},
+		{SessionID: "w-a", Status: proto.StatusWorking, Title: "Health Note", Space: "health"},
+		{SessionID: "idle-2", Status: proto.StatusIdle, Title: "Idle"},
+	}, time.Time{}, nil, l.Previous("mac"), false))
+
+	rows, ok := l.Previous("mac").workingSessions()
+	if !ok || len(rows) != 4 {
+		t.Fatalf("workingSessions = (%+v, %v), want 4 rows", rows, ok)
+	}
+	if rows[0].sessionID != "asst-unknown" || !rows[0].assistant || !rows[0].spaceUnknown {
+		t.Fatalf("rows[0] = %+v, want asst-unknown assistant spaceUnknown=true", rows[0])
+	}
+	if rows[1].sessionID != "main-1" || !rows[1].assistant || rows[1].inSpace || rows[1].spaceUnknown {
+		t.Fatalf("rows[1] = %+v, want main-1 assistant non-space", rows[1])
+	}
+	if rows[2].sessionID != "w-a" || rows[2].title != "Health Note" || !rows[2].inSpace {
+		t.Fatalf("rows[2] = %+v, want w-a Health Note inSpace=true", rows[2])
+	}
+	if rows[3].sessionID != "w-b" || rows[3].title != "Build B" || rows[3].inSpace {
+		t.Fatalf("rows[3] = %+v, want w-b Build B non-space", rows[3])
+	}
+}

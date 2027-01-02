@@ -741,6 +741,454 @@ func TestMachineResourcesProcessLimitExcludesPrivateSpaceCount(t *testing.T) {
 	}
 }
 
+func TestAdmissionProcsWorkingSessionsMainChatAttributionAndRedaction(t *testing.T) {
+	// 1. Reproduce #53245: max_claude_procs=1 on hub-box while main chat is working blocks a non-Claude (Codex)
+	// start, must report working sessions (not Claude processes), name the main chat, warn about limit=1 during
+	// a main-chat reply, and log the occupying session in admission: refused.
+	st := &intMemStore{
+		MemStore:       &platformtest.MemStore{},
+		planUpdated:    make(chan db.TaskPlanRow, 16),
+		placementAdded: make(chan struct{}, 1),
+	}
+	if err := st.PutSetting(context.Background(), "assistant.admission", map[string]any{
+		"enabled":              true,
+		"hub_max_claude_procs": 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSetting(context.Background(), "assistant", map[string]any{
+		"machine_id":           "hub-box",
+		"main":                 "main-sess",
+		"orchestration_policy": "autonomous",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hub := newIntTestHub()
+	hub.sessions["hub-box"] = []proto.Session{
+		{SessionID: "main-sess", Assistant: true, Status: proto.StatusWorking, Cwd: "/home/dev/.persona/assistant", PermissionMode: "default"},
+	}
+	devs := newIntTestDevices(hub)
+	var logMu sync.Mutex
+	var logs []string
+	svc := assistant.New(assistant.Options{
+		ID:      "assistant",
+		Hub:     hub,
+		Devices: devs,
+		Store:   func() assistant.Store { return st },
+		Modules: []modapi.Module{},
+		Logf: func(format string, args ...any) {
+			logMu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			logMu.Unlock()
+		},
+	})
+	svc.FleetUp(context.Background())
+	svc.NodeEvent("hub-box", "sessions.changed", nil)
+
+	startRes := svc.Tool(context.Background(), assistant.ToolCall{
+		MachineID: "hub-box",
+		SessionID: "main-sess",
+		Name:      "agent_start",
+		Arguments: json.RawMessage(`{"machine":"hub-box","cwd":"/work/repo","prompt":"Check build","launcher":"fast"}`),
+	})
+	if !startRes.IsError || len(startRes.Content) == 0 {
+		t.Fatalf("expected agent_start refusal while main chat occupies 1/1 slot, got %+v", startRes)
+	}
+	msg := startRes.Content[0].Text
+	if strings.Contains(strings.ToLower(msg), "claude process") {
+		t.Fatalf("working-session refusal must not claim claude processes: %q", msg)
+	}
+	if !strings.Contains(strings.ToLower(msg), "working session") {
+		t.Fatalf("working-session refusal must mention working session: %q", msg)
+	}
+	if !strings.Contains(strings.ToLower(msg), "main chat") {
+		t.Fatalf("working-session refusal must identify main chat occupant: %q", msg)
+	}
+	if !strings.Contains(strings.ToLower(msg), "limit of 1") {
+		t.Fatalf("working-session refusal at limit=1 must warn about main-chat reply: %q", msg)
+	}
+
+	logMu.Lock()
+	joinedLogs := strings.Join(logs, "\n")
+	logMu.Unlock()
+	if !strings.Contains(joinedLogs, "admission: refused:") || !strings.Contains(joinedLogs, "source:working_sessions") || !strings.Contains(joinedLogs, "includes_main:true") || !strings.Contains(joinedLogs, "main_session:main-sess") {
+		t.Fatalf("admission: refused log missing working-session attribution: %s", joinedLogs)
+	}
+
+	// Once main chat finishes replying, the same Codex start passes admission.
+	hub.mu.Lock()
+	hub.sessions["hub-box"][0].Status = proto.StatusIdle
+	hub.mu.Unlock()
+	svc.NodeEvent("hub-box", "sessions.changed", nil)
+	okRes := svc.Tool(context.Background(), assistant.ToolCall{
+		MachineID: "hub-box",
+		SessionID: "main-sess",
+		Name:      "agent_start",
+		Arguments: json.RawMessage(`{"machine":"hub-box","cwd":"/work/repo","prompt":"Check build","launcher":"fast"}`),
+	})
+	if okRes.IsError {
+		t.Fatalf("expected agent_start to pass after main chat became idle, got %+v", okRes)
+	}
+
+	// 2. Scoped/extension privacy redaction: private-space session titles must appear in owner view
+	// and NEVER leak to extension or scoped callers across machine-resources or placement/recommend.
+	svcPriv, hubPriv, _, _ := newIntegrationService(t, map[string]any{
+		"enabled":              true,
+		"hub_max_claude_procs": 2,
+	})
+	hubPriv.mu.Lock()
+	hubPriv.sessions["hub-box"] = []proto.Session{
+		{SessionID: "main-sess", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/dev/.persona/assistant", PermissionMode: "default"},
+		{SessionID: "pub-work", Status: proto.StatusWorking, Title: "Public Repo Audit", Cwd: "/work/repo"},
+		{SessionID: "priv-space-1", Status: proto.StatusWorking, Title: "Private Cardiology Notes", Space: "health", Cwd: identity.HealthDir("/home/dev")},
+		{SessionID: "priv-space-2", Status: proto.StatusWorking, Title: "Private Lab Results", Space: "health", Cwd: identity.HealthDir("/home/dev")},
+	}
+	hubPriv.mu.Unlock()
+	svcPriv.FleetUp(context.Background())
+	svcPriv.NodeEvent("hub-box", "sessions.changed", nil)
+
+	// Owner sees working-session wording and occupying titles.
+	ownerRec := httptest.NewRecorder()
+	svcPriv.ServeHTTP(ownerRec, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/machine-resources", nil))
+	if ownerRec.Code != http.StatusOK {
+		t.Fatalf("owner machine-resources status=%d body=%s", ownerRec.Code, ownerRec.Body.String())
+	}
+	var ownerResp struct {
+		Recommendations []assistantwire.MachinePlacementRecommendation `json:"recommendations"`
+	}
+	if err := json.Unmarshal(ownerRec.Body.Bytes(), &ownerResp); err != nil {
+		t.Fatal(err)
+	}
+	var ownerHub assistantwire.MachinePlacementRecommendation
+	for _, r := range ownerResp.Recommendations {
+		if r.MachineID == "hub-box" {
+			ownerHub = r
+		}
+	}
+	if ownerHub.Eligible || len(ownerHub.Exclusions) == 0 {
+		t.Fatalf("owner hub-box should be ineligible: %+v", ownerHub)
+	}
+	if strings.Contains(strings.ToLower(ownerHub.Summary), "claude process") || !strings.Contains(strings.ToLower(ownerHub.Summary), "working session") {
+		t.Fatalf("owner summary should report working sessions: %q", ownerHub.Summary)
+	}
+	if !strings.Contains(ownerHub.Summary, "Public Repo Audit") || !strings.Contains(ownerHub.Summary, "2 private space sessions") {
+		t.Fatalf("owner summary should list public session and opaque private-space count: %q", ownerHub.Summary)
+	}
+	for _, secret := range []string{"Private Cardiology Notes", "Private Lab Results", "priv-space-1", "priv-space-2"} {
+		if strings.Contains(ownerHub.Summary, secret) {
+			t.Fatalf("owner summary must not leak private-space title/id %q: %q", secret, ownerHub.Summary)
+		}
+	}
+
+	// Extension and scoped callers must never see private titles, public titles, private-space count, or global count 3.
+	for _, role := range []string{"extension", "scoped"} {
+		for _, ep := range []struct {
+			method string
+			path   string
+			body   string
+		}{
+			{http.MethodGet, "/api/v1/assistant/machine-resources", ""},
+			{http.MethodPost, "/api/v1/assistant/placement/recommend", `{}`},
+		} {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(ep.method, ep.path, strings.NewReader(ep.body))
+			req.Header.Set(assistant.RoleHeader, role)
+			svcPriv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("role=%s %s status=%d body=%s", role, ep.path, rec.Code, rec.Body.String())
+			}
+			raw := rec.Body.String()
+			for _, forbidden := range []string{"Private Cardiology Notes", "Private Lab Results", "priv-space-1", "priv-space-2", "Public Repo Audit", "private space", "claude process"} {
+				if strings.Contains(strings.ToLower(raw), strings.ToLower(forbidden)) {
+					t.Fatalf("role=%s %s leaked %q in body: %s", role, ep.path, forbidden, raw)
+				}
+			}
+			var resp struct {
+				Recommendations []assistantwire.MachinePlacementRecommendation `json:"recommendations"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("role=%s %s decode: %v", role, ep.path, err)
+			}
+			var hubRec assistantwire.MachinePlacementRecommendation
+			for _, r := range resp.Recommendations {
+				if r.MachineID == "hub-box" {
+					hubRec = r
+				}
+			}
+			if hubRec.Eligible {
+				t.Fatalf("role=%s %s hub-box should stay ineligible: %+v", role, ep.path, hubRec)
+			}
+			var ex assistantwire.MachinePlacementExclusion
+			for _, e := range hubRec.Exclusions {
+				if e.Key == "assistant-tasks.admission_procs" {
+					ex = e
+				}
+			}
+			if ex.Key != "assistant-tasks.admission_procs" || ex.Args == nil || ex.Args.Count != nil || ex.Args.Limit != "2" {
+				t.Fatalf("role=%s %s exclusion = %+v, want key=admission_procs count=nil limit=2", role, ep.path, ex)
+			}
+			if strings.Contains(ex.Reason, "3") || !strings.Contains(strings.ToLower(ex.Reason), "working session") {
+				t.Fatalf("role=%s %s unexpected scoped reason: %q", role, ep.path, ex.Reason)
+			}
+		}
+	}
+}
+
+func placementRoleRequest(svc *assistant.Service, method, path, body, role string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set(assistant.RoleHeader, role)
+	if role == "extension" {
+		req.Header.Set(assistant.ExtensionHeader, "sched-ext")
+	}
+	rec := httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestPendingPlacementRedactsAdmissionProcsForExtensions(t *testing.T) {
+	svc, hub, _, st := newIntegrationService(t, map[string]any{"enabled": true, "hub_max_claude_procs": 1})
+	hub.mu.Lock()
+	hub.sessions["hub-box"] = []proto.Session{
+		{SessionID: "main-sess", Assistant: true, Status: proto.StatusWorking, Cwd: "/home/dev/.persona/assistant"},
+		{SessionID: "priv-untitled-id", Status: proto.StatusWorking, Space: "health", Cwd: identity.HealthDir("/home/dev")},
+		{SessionID: "priv-2", Status: proto.StatusWorking, Title: "Private Lab Results", Space: "health", Cwd: identity.HealthDir("/home/dev")},
+	}
+	hub.mu.Unlock()
+	svc.FleetUp(context.Background())
+	svc.NodeEvent("hub-box", "sessions.changed", nil)
+
+	res := svc.Tool(context.Background(), assistant.ToolCall{
+		MachineID: "hub-box",
+		SessionID: "main-sess",
+		Name:      "task_plan",
+		Arguments: json.RawMessage(`{"tasks":[{"title":"Plain public task","prompt":"Run checks","cwd":"/home/dev/repo","role":"worker","readonly":true,"goal":"x","user_requested":true,"why":"y","placement_constraints":{"candidate_machines":["hub-box"]}}]}`),
+	})
+	if res.IsError {
+		t.Fatalf("task_plan failed: %+v", res)
+	}
+
+	// Wait until automatic fallback records at least one requeue update on the plan without fixed sleeps.
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	requeued := false
+	for !requeued {
+		select {
+		case p := <-st.planUpdated:
+			if strings.Contains(string(p.Tasks), `"version":2`) || strings.Contains(string(p.Tasks), `"last_reason"`) {
+				requeued = true
+			}
+		case <-deadline.C:
+			t.Fatal("timed out waiting for fallback requeue update")
+		}
+	}
+
+	for _, role := range []string{"extension", "scoped"} {
+		rec := placementRoleRequest(svc, http.MethodGet, "/api/v1/assistant/placement/pending", "", role)
+		body := rec.Body.String()
+		for _, forbidden := range []string{"main chat", "main-sess", "priv-untitled-id", "Private Lab Results", "3 working", "private space"} {
+			if strings.Contains(strings.ToLower(body), strings.ToLower(forbidden)) {
+				t.Fatalf("GET /placement/pending role=%s leaked %q: %s", role, forbidden, body)
+			}
+		}
+	}
+
+	// Persisted plan must never retain private-space titles or IDs.
+	st.mu.Lock()
+	for _, p := range st.plans {
+		raw := string(p.Tasks)
+		for _, secret := range []string{"Private Lab Results", "priv-untitled-id"} {
+			if strings.Contains(raw, secret) {
+				st.mu.Unlock()
+				t.Fatalf("persisted plan leaked private-space secret %q: %s", secret, raw)
+			}
+		}
+	}
+	st.mu.Unlock()
+
+	// Simulate a pre-upgrade persisted DB row containing an unredacted last_reason (no scoped_last_reason).
+	// Extension reads must still omit last_reason on read, while owner full reads retain it.
+	const legacyReason = "Hub: 3 working sessions are already active, at the limit of 1. Active: main chat, Private Lab Results."
+	legacyRows := 0
+	st.mu.Lock()
+	for id, p := range st.plans {
+		var tasks []map[string]any
+		if err := json.Unmarshal(p.Tasks, &tasks); err != nil {
+			st.mu.Unlock()
+			t.Fatal(err)
+		}
+		for i := range tasks {
+			q, _ := tasks[i]["queue"].(map[string]any)
+			pw, _ := q["placement_wait"].(map[string]any)
+			if pw != nil {
+				pw["last_reason"] = legacyReason
+				delete(pw, "scoped_last_reason")
+				legacyRows++
+			}
+		}
+		raw, err := json.Marshal(tasks)
+		if err != nil {
+			st.mu.Unlock()
+			t.Fatal(err)
+		}
+		p.Tasks = raw
+		st.plans[id] = p
+	}
+	st.mu.Unlock()
+	if legacyRows != 1 {
+		t.Fatalf("rewrote %d stored placement waits, want the pending task's", legacyRows)
+	}
+
+	extRec := placementRoleRequest(svc, http.MethodGet, "/api/v1/assistant/placement/pending", "", "extension")
+	if extRec.Code != http.StatusOK || !strings.Contains(extRec.Body.String(), `"todo_id"`) {
+		t.Fatalf("extension pending status=%d body=%s, want pending task listed", extRec.Code, extRec.Body.String())
+	}
+	if strings.Contains(extRec.Body.String(), "Private Lab Results") || strings.Contains(extRec.Body.String(), "main chat") || strings.Contains(extRec.Body.String(), "3 working") {
+		t.Fatalf("extension GET /placement/pending leaked legacy persisted last_reason: %s", extRec.Body.String())
+	}
+	ownerRec := placementRoleRequest(svc, http.MethodGet, "/api/v1/assistant/placement/pending", "", "full")
+	if ownerRec.Code != http.StatusOK || !strings.Contains(ownerRec.Body.String(), legacyReason) {
+		t.Fatalf("owner GET /placement/pending status=%d body=%s, want the rewritten last_reason", ownerRec.Code, ownerRec.Body.String())
+	}
+}
+
+func TestMainToolsAndLogsHidePrivateSpaceAndPublicTitles(t *testing.T) {
+	const (
+		privateSecret = "Private Cardiology Notes"
+		publicTitle   = "Public Repo Secret Title"
+	)
+	ctx := context.Background()
+	st := &intMemStore{
+		MemStore:       &platformtest.MemStore{},
+		planUpdated:    make(chan db.TaskPlanRow, 16),
+		placementAdded: make(chan struct{}, 1),
+	}
+	if err := st.PutSetting(ctx, "assistant.admission", map[string]any{"enabled": true, "hub_max_claude_procs": 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSetting(ctx, "assistant", map[string]any{"machine_id": "hub-box", "main": "main-sess", "orchestration_policy": "autonomous"}); err != nil {
+		t.Fatal(err)
+	}
+	hub := newIntTestHub()
+	hub.sessions["hub-box"] = []proto.Session{
+		{SessionID: "main-sess", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/dev/.persona/assistant", PermissionMode: "default"},
+		{SessionID: "pub-1", Status: proto.StatusWorking, Title: publicTitle, Cwd: "/work/repo"},
+		{SessionID: "priv-1", Status: proto.StatusWorking, Title: privateSecret, Space: "health", Cwd: identity.HealthDir("/home/dev")},
+	}
+	var mu sync.Mutex
+	var logs strings.Builder
+	svc := assistant.New(assistant.Options{
+		ID:      "assistant",
+		Hub:     hub,
+		Devices: newIntTestDevices(hub),
+		Store:   func() assistant.Store { return st },
+		Modules: []modapi.Module{},
+		Logf: func(format string, args ...any) {
+			mu.Lock()
+			defer mu.Unlock()
+			fmt.Fprintf(&logs, format+"\n", args...)
+		},
+	})
+	svc.FleetUp(ctx)
+	svc.NodeEvent("hub-box", "sessions.changed", nil)
+
+	for _, call := range [][2]string{
+		{"agents_list", `{}`},
+		{"machines_list", `{}`},
+		{"agent_start", `{"machine":"hub-box","cwd":"/work/repo","prompt":"Check build","launcher":"fast"}`},
+	} {
+		r := svc.Tool(ctx, assistant.ToolCall{MachineID: "hub-box", SessionID: "main-sess", Name: call[0], Arguments: json.RawMessage(call[1])})
+		text := ""
+		if len(r.Content) > 0 {
+			text = r.Content[0].Text
+		}
+		if strings.Contains(text, privateSecret) || strings.Contains(text, "priv-1") {
+			t.Fatalf("main tool %s leaked private-space secret: %s", call[0], text)
+		}
+		if call[0] == "agent_start" {
+			if !strings.Contains(text, "1 private space session") || !strings.Contains(text, publicTitle) {
+				t.Fatalf("agent_start should show generic private-space label and public title, got: %s", text)
+			}
+		}
+	}
+
+	mu.Lock()
+	logOut := logs.String()
+	mu.Unlock()
+	if strings.Contains(logOut, privateSecret) || strings.Contains(logOut, "priv-1") {
+		t.Fatalf("hub logs leaked private-space title/id: %s", logOut)
+	}
+	if strings.Contains(logOut, publicTitle) {
+		t.Fatalf("hub logs must not write session titles: %s", logOut)
+	}
+	if !strings.Contains(logOut, "session_ids:[pub-1]") || !strings.Contains(logOut, "private_sessions:1") {
+		t.Fatalf("hub logs missing structured non-private IDs / private count: %s", logOut)
+	}
+}
+
+func TestExtensionPlacementAssignRedactsAdmissionProcs(t *testing.T) {
+	svc, hub, _, _ := newIntegrationService(t, map[string]any{"enabled": true, "hub_max_claude_procs": 2})
+	hub.mu.Lock()
+	hub.sessions["hub-box"] = []proto.Session{
+		{SessionID: "main-sess", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/dev/.persona/assistant"},
+		{SessionID: "priv-1", Status: proto.StatusWorking, Title: "Private Cardiology Notes", Space: "health", Cwd: identity.HealthDir("/home/dev")},
+		{SessionID: "priv-2", Status: proto.StatusWorking, Title: "Private Lab Results", Space: "health", Cwd: identity.HealthDir("/home/dev")},
+	}
+	hub.mu.Unlock()
+	svc.FleetUp(context.Background())
+	svc.NodeEvent("hub-box", "sessions.changed", nil)
+
+	// Activate extension lease so task_plan enters pending placement queue.
+	_ = placementRoleRequest(svc, http.MethodGet, "/api/v1/assistant/placement/pending", "", "extension")
+	res := svc.Tool(context.Background(), assistant.ToolCall{
+		MachineID: "hub-box",
+		SessionID: "main-sess",
+		Name:      "task_plan",
+		Arguments: json.RawMessage(`{"tasks":[{"title":"Plain public task","prompt":"Run checks","cwd":"/home/dev/repo","role":"worker","readonly":true,"goal":"x","user_requested":true,"why":"y","placement_constraints":{"candidate_machines":["hub-box"]}}]}`),
+	})
+	if res.IsError {
+		t.Fatalf("task_plan failed: %+v", res)
+	}
+
+	var pending struct {
+		Tasks []assistantwire.PlacementPendingTask `json:"tasks"`
+	}
+	if err := json.Unmarshal(placementRoleRequest(svc, http.MethodGet, "/api/v1/assistant/placement/pending", "", "extension").Body.Bytes(), &pending); err != nil {
+		t.Fatal(err)
+	}
+	if len(pending.Tasks) != 1 {
+		t.Fatalf("pending tasks = %+v, want 1", pending.Tasks)
+	}
+	assignPath := "/api/v1/assistant/placement/" + string(pending.Tasks[0].TodoID) + "/assign"
+
+	extAssign := placementRoleRequest(svc, http.MethodPost, assignPath, `{"machine":"hub-box","version":1}`, "extension")
+	if extAssign.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("extension assign status=%d body=%s, want 422", extAssign.Code, extAssign.Body.String())
+	}
+	extBody := extAssign.Body.String()
+	if !strings.Contains(strings.ToLower(extBody), "working sessions are already at their limit of 2") {
+		t.Fatalf("extension assign body should use redacted working-session copy: %s", extBody)
+	}
+	for _, forbidden := range []string{"Private Cardiology Notes", "Private Lab Results", "priv-1", "priv-2", "private space", "2 working"} {
+		if strings.Contains(strings.ToLower(extBody), strings.ToLower(forbidden)) {
+			t.Fatalf("extension assign leaked %q: %s", forbidden, extBody)
+		}
+	}
+
+	ownerAssign := placementRoleRequest(svc, http.MethodPost, assignPath, `{"machine":"hub-box","version":1}`, "full")
+	if ownerAssign.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("owner assign status=%d body=%s, want 422", ownerAssign.Code, ownerAssign.Body.String())
+	}
+	ownerBody := ownerAssign.Body.String()
+	if !strings.Contains(ownerBody, "2 private space sessions") {
+		t.Fatalf("owner assign should report opaque private-space aggregate: %s", ownerBody)
+	}
+	for _, secret := range []string{"Private Cardiology Notes", "Private Lab Results", "priv-1", "priv-2"} {
+		if strings.Contains(ownerBody, secret) {
+			t.Fatalf("owner assign must not leak private-space title/id %q: %s", secret, ownerBody)
+		}
+	}
+}
+
 func TestAutomaticPlacementPrefersHealthyDiskAndRecordsConcreteReason(t *testing.T) {
 	svc, hub, _, st := newIntegrationService(t, map[string]any{"enabled": true})
 	ctx := context.Background()

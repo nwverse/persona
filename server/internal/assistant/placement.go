@@ -464,10 +464,7 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 			targetSlots := -1
 			if managed && why == nil {
 				compareLim := lim.ForRecommendation(recommendMinMemoryBytes)
-				s.admission.mu.Lock()
-				claims := s.admission.machineClaims[t.Machine]
-				s.admission.mu.Unlock()
-				targetSlots = s.dynamicSlots(t.Machine, facts, compareLim, claims).Total()
+				targetSlots = s.taskLines(t.Machine, facts, compareLim, s.machineClaims(t.Machine)).Slots().Total()
 			}
 			var proactiveRelease func()
 			placementrank.SelectProactive(
@@ -540,7 +537,7 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 					var release func()
 					release, refused = s.claimWithMemoryReclaim(ctx, alt.ID, direction, altLimits)
 					if refused == nil {
-						s.reroutePlanTask(ctx, t, from, alt, violation.Text(s.lang(ctx)))
+						s.reroutePlanTask(ctx, t, from, alt, admissionline.FormatReasonText(s.lang(ctx), violation, false))
 						s.notePlacedPoolTask(ctx, t)
 						return release, nil
 					}

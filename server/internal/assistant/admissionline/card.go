@@ -357,6 +357,8 @@ func NamedChangeCard(l i18n.Lang, before, after assistantwire.AdmissionSettings,
 	}
 	if len(lines) == 0 {
 		lines = append(lines, i18n.T(l, "assistant-settings_tool.admission_same_lines"))
+	} else if HasChangedWorkingCapToOne(before, after, hubMachine) {
+		lines = append(lines, i18n.T(l, "assistant-settings_tool.admission_working_one_note"))
 	}
 	return i18n.T(l, "assistant-settings_tool.change_admission", i18n.Args{"lines": i18n.Verbatim(strings.Join(lines, "\n"))})
 }

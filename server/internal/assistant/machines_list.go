@@ -107,9 +107,7 @@ func (s *Service) machineHeadroom(machineID string) *assistantwire.MachinePlacem
 }
 
 func (s *Service) evaluateMachineHeadroom(id string, facts loadadmit.ResourceFacts, summaryWorking *int, excludeSpaces bool) (*assistantwire.MachinePlacementHeadroom, *placementrank.CandidateScore) {
-	s.admission.mu.Lock()
-	claims := s.admission.machineClaims[id]
-	s.admission.mu.Unlock()
+	claims := s.machineClaims(id)
 	fleetWorking, hasFleetWorking := 0, false
 	if !excludeSpaces {
 		fleetWorking, hasFleetWorking = s.workingSessions(id)
@@ -137,8 +135,8 @@ func (s *Service) machinePlacementReviewer(ctx context.Context, cfg AdmissionSet
 		lim = lim.WithWorkload(placementrank.ResolveWorkloadArg(workload...))
 		lim = lim.ForRecommendation(recommendMinMemoryBytes)
 		pl := newPlacement("auto", "report")
-		s.machineViolationWith(pl, id, lim, h.InFlightClaims)
-		score = placementrank.ApplyDynamicResult(h, score, s.dynamicSlots(id, facts, lim, h.InFlightClaims), facts.MemTotal(), facts.OS())
+		s.machineViolationWith(admissionline.WithScopedCaller(ctx, excludeSpaces), pl, id, lim, h.InFlightClaims)
+		score = placementrank.ApplyDynamicResult(h, score, s.taskLines(id, facts, lim, h.InFlightClaims).Slots(), facts.MemTotal(), facts.OS())
 		for _, hit := range pl.candidate(id).Hits {
 			exclusions = append(exclusions, placementrank.NewHit(hit.Key, hit.Args))
 		}

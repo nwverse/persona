@@ -273,6 +273,74 @@ func TestBuildScopedRecommendationsRedactsAdmissionProcsCount(t *testing.T) {
 	}
 }
 
+func TestBuildScopedRecommendationsRedactsProcsOccupantsAndDistinguishesSource(t *testing.T) {
+	headroom := &assistantwire.MachinePlacementHeadroom{
+		MemoryAvailableBytes: i64(16 * giB),
+		WorkingAgents:        intPtr(1),
+	}
+	workingArgs := i18n.Args{
+		"count":                      3,
+		"limit":                      2,
+		admissionline.ProcsArgSource: admissionline.ProcsSourceSessions,
+	}
+	admissionline.AttachProcsOccupants(workingArgs, []admissionline.ProcsOccupant{
+		admissionline.NewProcsOccupant("main-sess", "", true),
+		admissionline.NewProcsOccupant("pub-1", "Public Audit Task", false),
+		admissionline.NewPrivateSpaceProcsOccupant(),
+	}, 1)
+
+	inputs := []RecommendationInput{
+		NewRecommendationInput("busy-host", "Busy Host", false, headroom, nil, []Hit{
+			NewHit(admissionProcsKey, workingArgs),
+		}),
+	}
+	if hitLog := FormatHits([]Hit{NewHit(admissionProcsKey, workingArgs)}); strings.Contains(hitLog, "Public Audit Task") || !strings.Contains(hitLog, "session_ids=[pub-1]") || !strings.Contains(hitLog, "private_sessions=1") {
+		t.Fatalf("FormatHits must strip titles and keep IDs/counts: %q", hitLog)
+	}
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		scoped := BuildScopedRecommendations(inputs, lang, true)
+		ex := scoped[0].Exclusions[0]
+		if ex.Key != admissionProcsKey || ex.Args == nil || ex.Args.Count != nil || ex.Args.Limit != "2" {
+			t.Fatalf("lang=%s scoped exclusion = %+v, want key=admission_procs count=nil limit=2", lang, ex)
+		}
+		for _, forbidden := range []string{"3", "Public Audit Task", "main-sess", "pub-1", "main chat", "主对话", "メインチャット", "private space", "私有空间", "プライベート空間", "claude"} {
+			if strings.Contains(strings.ToLower(ex.Reason), strings.ToLower(forbidden)) || strings.Contains(strings.ToLower(scoped[0].Summary), strings.ToLower(forbidden)) {
+				t.Fatalf("lang=%s scoped leaked %q: reason=%q summary=%q", lang, forbidden, ex.Reason, scoped[0].Summary)
+			}
+		}
+
+		owner := BuildScopedRecommendations(inputs, lang, false)
+		uex := owner[0].Exclusions[0]
+		if uex.Args == nil || uex.Args.Count == nil || *uex.Args.Count != 3 || uex.Args.Limit != "2" {
+			t.Fatalf("lang=%s owner args = %+v, want count=3 limit=2", lang, uex.Args)
+		}
+		if !strings.Contains(uex.Reason, "Public Audit Task") || strings.Contains(strings.ToLower(uex.Reason), "claude") {
+			t.Fatalf("lang=%s owner reason = %q, want working-session occupant without claude wording", lang, uex.Reason)
+		}
+	}
+
+	fallbackInputs := []RecommendationInput{
+		NewRecommendationInput("fb-host", "Fallback Host", false, headroom, nil, []Hit{
+			NewHit(admissionProcsKey, i18n.Args{
+				"count":                      20,
+				"limit":                      20,
+				admissionline.ProcsArgSource: admissionline.ProcsSourceFallback,
+			}),
+		}),
+	}
+	fbOwner := BuildScopedRecommendations(fallbackInputs, i18n.En, false)
+	if !strings.Contains(strings.ToLower(fbOwner[0].Exclusions[0].Reason), "claude process") {
+		t.Fatalf("fallback owner reason = %q, want claude process copy", fbOwner[0].Exclusions[0].Reason)
+	}
+	fbScoped := BuildScopedRecommendations(fallbackInputs, i18n.En, true)
+	if fbScoped[0].Exclusions[0].Args == nil || fbScoped[0].Exclusions[0].Args.Count != nil || fbScoped[0].Exclusions[0].Args.Limit != "20" {
+		t.Fatalf("fallback scoped args = %+v, want nil count and limit 20", fbScoped[0].Exclusions[0].Args)
+	}
+	if !strings.Contains(strings.ToLower(fbScoped[0].Exclusions[0].Reason), "claude process") {
+		t.Fatalf("fallback scoped reason = %q, want claude process copy", fbScoped[0].Exclusions[0].Reason)
+	}
+}
+
 func adaptiveScore(t *testing.T, id string, totalGiB, availGiB int64, diskGiB int64, active, cores int, load1, swapFactor float64, osName string, freeSlots int) CandidateScore {
 	t.Helper()
 	s, ok := ScoreCandidate(id, availGiB*giB, i64(diskGiB*giB), active, f64(load1), cores)

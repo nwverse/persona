@@ -50,6 +50,11 @@ func PlacementArg(args i18n.Args, key, fallback string) string {
 
 // PlacementHitText renders one placement hit into localized owner-facing text.
 func PlacementHitText(lang i18n.Lang, h PlacementHitView) string {
+	if h.key == ProcsKey {
+		return strings.TrimRightFunc(FormatProcsText(lang, h.args), func(r rune) bool {
+			return r == '.' || r == '\u3002'
+		})
+	}
 	if strings.HasPrefix(h.key, "assistant-tasks.") {
 		return strings.TrimRightFunc(i18n.T(lang, h.key, h.args), func(r rune) bool {
 			return r == '.' || r == '\u3002'
@@ -184,18 +189,19 @@ func FormatPlacementDiagnosticLog(candidates []PlacementCandidateView) string {
 		}
 		hits := make([]string, 0, len(c.hits))
 		for _, h := range c.hits {
-			if len(h.args) == 0 {
+			logArgs := SanitizeLogArgs(h.key, h.args)
+			if len(logArgs) == 0 {
 				hits = append(hits, h.key)
 				continue
 			}
-			keys := make([]string, 0, len(h.args))
-			for k := range h.args {
+			keys := make([]string, 0, len(logArgs))
+			for k := range logArgs {
 				keys = append(keys, k)
 			}
 			slices.Sort(keys)
 			kvs := make([]string, 0, len(keys))
 			for _, k := range keys {
-				kvs = append(kvs, fmt.Sprintf("%s=%v", k, h.args[k]))
+				kvs = append(kvs, fmt.Sprintf("%s=%v", k, logArgs[k]))
 			}
 			hits = append(hits, fmt.Sprintf("%s(%s)", h.key, strings.Join(kvs, ",")))
 		}

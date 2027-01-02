@@ -154,7 +154,7 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 		if err != nil {
 			s.logf("todo %s: read placement wait: %v", t.ID, err)
 		} else if reason := s.placementWaitReason(ctx, &task); reason != "" {
-			fmt.Fprintf(&b, "placement wait: %s\n", reason)
+			fmt.Fprintf(&b, "placement wait: %s\n", outwardText(isOutwardReader(ctx), reason))
 		} else if task.Placement != nil && len(activeTodoAgents(t)) == 0 {
 			switch task.Placement.effectiveStatus() {
 			case placementStatusPending:

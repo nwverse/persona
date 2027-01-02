@@ -1023,3 +1023,72 @@ func TestRapidAdaptiveHeavyReservedAntitonic(t *testing.T) {
 		}
 	})
 }
+
+func TestCoreViolationsProcsSourceDistinguishesWorkingSessionsFromFallback(t *testing.T) {
+	procs := 3
+	f, reason := AssembleResourceFacts("linux", 8, &proto.MetricSample{
+		MemTotal:    32 * GiB,
+		MemUsed:     4 * GiB,
+		ClaudeProcs: &procs,
+	}, nil, nil, "")
+	if reason != "" {
+		t.Fatalf("AssembleResourceFacts failed: %s", reason)
+	}
+
+	vsWorking := CoreViolations(f, 2*GiB, 2, 4.0, 80.0, 1, 1, true)
+	if len(vsWorking) != 1 || vsWorking[0].Key() != admissionline.ProcsKey {
+		t.Fatalf("working violations = %+v, want single admission_procs", vsWorking)
+	}
+	if got := vsWorking[0].Args()[admissionline.ProcsArgSource]; got != admissionline.ProcsSourceSessions {
+		t.Fatalf("working source = %v, want %q", got, admissionline.ProcsSourceSessions)
+	}
+	if got := vsWorking[0].Args()["count"]; got != 2 {
+		t.Fatalf("working count = %v, want 2 (1 working + 1 claim)", got)
+	}
+
+	vsFallback := CoreViolations(f, 2*GiB, 3, 4.0, 80.0, 0, 0, false)
+	if len(vsFallback) != 1 || vsFallback[0].Key() != admissionline.ProcsKey {
+		t.Fatalf("fallback violations = %+v, want single admission_procs", vsFallback)
+	}
+	if got := vsFallback[0].Args()[admissionline.ProcsArgSource]; got != admissionline.ProcsSourceFallback {
+		t.Fatalf("fallback source = %v, want %q", got, admissionline.ProcsSourceFallback)
+	}
+	if got := vsFallback[0].Args()["count"]; got != 3 {
+		t.Fatalf("fallback count = %v, want 3", got)
+	}
+}
+
+// A computer without a process count (#7823), or with idle processes only, goes by the working sessions of its snapshot: an
+// empty one is a real zero. Only without a snapshot does the process count stand in.
+func TestTaskLinesCountWorkingSessions(t *testing.T) {
+	lim := admissionline.NewTaskLimits(admissionline.NewLimits(GiB, 20, 4, 0, 0), 0, false, admissionline.DynamicSlotsShadow)
+	procs := 20
+	for _, c := range []struct {
+		name    string
+		procs   *int
+		working int
+		has     bool
+		source  any // of the refusal, nil when the start passes
+	}{
+		{"no count, all working", nil, 20, true, admissionline.ProcsSourceSessions},
+		{"no count, all idle", nil, 0, true, nil},
+		{"processes, all idle", &procs, 0, true, nil},
+		{"processes, no snapshot", &procs, 0, false, admissionline.ProcsSourceFallback},
+		{"nothing known", nil, 0, false, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			facts := testFacts(t, "linux", 8, 64*GiB, 48*GiB)
+			facts.claudeProcs = c.procs
+			var source any
+			for _, v := range NewTaskLines("mac", facts, lim, 0, &Reservations{}, &LoadHistory{}, time.Now()).Violations(c.working, c.has) {
+				if v.Key() != admissionline.ProcsKey {
+					t.Fatalf("unexpected %s %v", v.Key(), v.Args())
+				}
+				source = v.Args()[admissionline.ProcsArgSource]
+			}
+			if source != c.source {
+				t.Errorf("refused by %v, want %v", source, c.source)
+			}
+		})
+	}
+}

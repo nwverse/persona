@@ -52,7 +52,7 @@ func TestAdmissionProcsDenied(t *testing.T) {
 	ctx := context.Background()
 
 	_, err := s.admitTaskStart(ctx, admissionPlanTask("busy", machineFixed))
-	if err == nil || !strings.Contains(err.Error(), admissionText(s, "admission_procs", i18n.Args{
+	if err == nil || !strings.Contains(err.Error(), admissionText(s, "admission_procs_fallback", i18n.Args{
 		"count": 20, "limit": 20})) {
 		t.Fatalf("want a process-cap refusal, got %v", err)
 	}
@@ -265,7 +265,7 @@ func TestAdmissionMissingLoadSkipsLoadCondition(t *testing.T) {
 	noLoadProcs.Load = nil
 	d.samples["busy"] = noLoadProcs
 	if _, err := s.admitTaskStart(ctx, admissionPlanTask("busy", machineFixed)); err == nil ||
-		!strings.Contains(err.Error(), admissionText(s, "admission_procs", i18n.Args{
+		!strings.Contains(err.Error(), admissionText(s, "admission_procs_fallback", i18n.Args{
 			"count": 20, "limit": 20})) {
 		t.Fatalf("the process cap must still refuse with a missing load reading, got %v", err)
 	}

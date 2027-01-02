@@ -20,22 +20,17 @@ import (
 )
 
 const (
-	placementMachineVerdictReasonLimit = 200
-	placementAuditDefaultLimit         = 100
-	placementAuditMaxLimit             = 200
-	placementAuditRetain               = 1000
+	placementAuditDefaultLimit = 100
+	placementAuditMaxLimit     = 200
+	placementAuditRetain       = 1000
 )
 
-// The levels of a machine verdict (placementMachineVerdict.Level), strongest first.
-const (
-	placementMachineVerdictBlocked   = "blocked"
-	placementMachineVerdictThrottled = "throttled"
-	placementMachineVerdictNormal    = "normal"
-)
+// placementMachineVerdictBlocked is the strongest level of a machine verdict.
+const placementMachineVerdictBlocked = placementrank.VerdictBlocked
 
 type placementMachineVerdict struct {
 	Machine   string    `json:"machine"`
-	Level     string    `json:"level"` // placementMachineVerdictBlocked, …Throttled or …Normal
+	Level     string    `json:"level"` // placementrank.VerdictBlocked, …Throttled or …Normal
 	Reason    string    `json:"reason,omitempty"`
 	ExpiresAt time.Time `json:"expires_at"`
 }
@@ -88,19 +83,6 @@ func (s *Service) persistedPlacementAudit(ctx context.Context, since time.Time, 
 
 type placementWarningsContextKey struct{}
 
-func placementVerdictRank(level string) int {
-	switch level {
-	case placementMachineVerdictBlocked:
-		return 3
-	case placementMachineVerdictThrottled:
-		return 2
-	case placementMachineVerdictNormal:
-		return 1
-	default:
-		return 0
-	}
-}
-
 // placementVerdictsHeld reports whether any lease holder has a verdict table. Without one no machine has a verdict, so a
 // start need not look its machine up for the check.
 func (s *Service) placementVerdictsHeld() bool {
@@ -131,8 +113,7 @@ func (s *Service) currentPlacementMachineVerdict(machine string, now time.Time) 
 			delete(table, machine)
 			continue
 		}
-		if !found || placementVerdictRank(verdict.Level) > placementVerdictRank(selected.Level) ||
-			placementVerdictRank(verdict.Level) == placementVerdictRank(selected.Level) && extID < selectedExt {
+		if order := placementrank.CompareVerdictLevels(verdict.Level, selected.Level); !found || order > 0 || order == 0 && extID < selectedExt {
 			selected, selectedExt, found = verdict, extID, true
 		}
 	}
@@ -214,8 +195,8 @@ func (s *Service) recordPlacementVerdictAudit(ctx context.Context, t *PlanTask, 
 
 func validatePlacementForceReason(t *PlanTask) error {
 	t.ForceReason = strings.TrimSpace(t.ForceReason)
-	if utf8.RuneCountInString(t.ForceReason) > placementMachineVerdictReasonLimit {
-		return fmt.Errorf("force_reason exceeds %d characters", placementMachineVerdictReasonLimit)
+	if utf8.RuneCountInString(t.ForceReason) > placementrank.VerdictReasonLimit {
+		return fmt.Errorf("force_reason exceeds %d characters", placementrank.VerdictReasonLimit)
 	}
 	if t.ForceReason != "" && !t.ForceMachine {
 		return errors.New("force_reason requires force_machine")
@@ -270,7 +251,7 @@ func (s *Service) enforcePlacementMachineVerdictMode(ctx context.Context, t *Pla
 		return nil
 	}
 	verdict, ok := s.currentPlacementMachineVerdict(machine, s.placementNow())
-	if !ok || verdict.Level == placementMachineVerdictNormal {
+	if !ok || verdict.Level == placementrank.VerdictNormal {
 		return nil
 	}
 	switch verdict.Level {
@@ -284,7 +265,7 @@ func (s *Service) enforcePlacementMachineVerdictMode(ctx context.Context, t *Pla
 		}
 		s.recordPlacementVerdictAudit(ctx, t, machine, "blocked", verdict, "")
 		return placementrank.NewHTTPError(http.StatusUnprocessableEntity, "machine_blocked_by_scheduler", fmt.Errorf("machine_blocked_by_scheduler: %s", verdict.Reason), map[string]any{"machine": machine, "reason": verdict.Reason})
-	case placementMachineVerdictThrottled:
+	case placementrank.VerdictThrottled:
 		warning := placementSchedulerWarning(verdict)
 		if !slices.Contains(t.schedulerWarnings, warning) {
 			t.schedulerWarnings = append(t.schedulerWarnings, warning)
@@ -317,31 +298,12 @@ func decodePlacementMachineVerdicts(w http.ResponseWriter, r *http.Request) ([]p
 	seen := map[string]bool{}
 	for i := range in.Verdicts {
 		verdict := &in.Verdicts[i]
-		verdict.Machine = strings.TrimSpace(verdict.Machine)
-		verdict.Reason = strings.TrimSpace(verdict.Reason)
-		if verdict.Machine == "" {
-			apierr.Write(w, http.StatusBadRequest, fmt.Errorf("verdict %d: machine is required", i+1))
-			return nil, false
-		}
-		if seen[verdict.Machine] {
-			apierr.Write(w, http.StatusBadRequest, fmt.Errorf("verdict %d: duplicate machine %q", i+1, verdict.Machine))
+		verdict.Machine, verdict.Reason = strings.TrimSpace(verdict.Machine), strings.TrimSpace(verdict.Reason)
+		if err := placementrank.CheckVerdict(verdict.Machine, verdict.Level, verdict.Reason, verdict.ExpiresAt, seen[verdict.Machine]); err != nil {
+			apierr.Write(w, http.StatusBadRequest, fmt.Errorf("verdict %d: %w", i+1, err))
 			return nil, false
 		}
 		seen[verdict.Machine] = true
-		switch verdict.Level {
-		case placementMachineVerdictBlocked, placementMachineVerdictThrottled, placementMachineVerdictNormal:
-		default:
-			apierr.Write(w, http.StatusBadRequest, fmt.Errorf("verdict %d: level must be blocked, throttled, or normal", i+1))
-			return nil, false
-		}
-		if utf8.RuneCountInString(verdict.Reason) > placementMachineVerdictReasonLimit {
-			apierr.Write(w, http.StatusBadRequest, fmt.Errorf("verdict %d: reason exceeds %d characters", i+1, placementMachineVerdictReasonLimit))
-			return nil, false
-		}
-		if verdict.ExpiresAt.IsZero() {
-			apierr.Write(w, http.StatusBadRequest, fmt.Errorf("verdict %d: expires_at must be an RFC3339 timestamp", i+1))
-			return nil, false
-		}
 	}
 	return in.Verdicts, true
 }
