@@ -30,3 +30,12 @@ func (s *Store) ClaimOwnerReceiptItemID(ctx context.Context, machine, session, c
 	}
 	return affected == 1, nil
 }
+
+// MirrorReceiptItemID copies a bound logical-root receipt onto the physical segment pair that observed the message.
+// It is a best-effort write-once mirror used by the echo backfill and fallback claim seams.
+func (s *Store) MirrorReceiptItemID(ctx context.Context, rootMachine, rootSession, clientMsgID, itemID, physMachine, physSession string) error {
+	if s == nil || s.DB == nil {
+		return nil
+	}
+	return sharedelegation.MirrorReceiptItemID(ctx, db.NewExecutor(s.DB), rootMachine, rootSession, clientMsgID, itemID, physMachine, physSession)
+}

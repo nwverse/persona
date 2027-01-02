@@ -425,6 +425,80 @@ func TestProjectItemIDReceiptDoesNotCrossPhysicalSegmentScope(t *testing.T) {
 }
 
 // TestCanonicalItemStem covers the shared stem rule the writer and share reader both apply.
+// TestProjectMultiSegmentReceiptMirrorReachesLaterSegment simulates the receipts map
+// LoadAssistantSegmentsFromDB builds after the root receipt is mirrored onto a later physical segment: the seg2
+// item verifies through its own physical-pair key, while a root-only key must not blindly verify seg2.
+func TestProjectMultiSegmentReceiptMirrorReachesLaterSegment(t *testing.T) {
+	seg1 := segmentWith(1, "seg1", "m1", "root", "hist-1", 0, 100, nil, true,
+		ledgerItem("line-1#0", 1, 0, false, proto.Item{Role: "user", Kind: proto.KindText, Text: "Root phrase"}),
+		ledgerItem("a1", 2, 0, true, proto.Item{Role: "assistant", Kind: proto.KindText, Text: "Root reply"}),
+	)
+	seg2 := segmentWith(2, "seg2", "m1", "phys-2", "hist-2", 0, 100, nil, true,
+		ledgerItem("line-42#0", 1, 0, false, proto.Item{Role: "user", Kind: proto.KindText, Text: "Seg two phrase"}),
+		ledgerItem("a2", 2, 0, true, proto.Item{Role: "assistant", Kind: proto.KindText, Text: "Seg two reply"}),
+	)
+
+	t.Run("later_segment_hits_mirrored_physical_key", func(t *testing.T) {
+		receipts := map[string]string{
+			assistantshare.ScopedReceiptItemKey("m1", "root", "line-1"):    "Root phrase",
+			assistantshare.ScopedReceiptItemKey("m1", "phys-2", "line-42"): "Seg two phrase",
+		}
+		res := assistantshare.Project(
+			assistantshare.NewConversationInput("m1", "conv-multi-mirror").
+				WithOrigin("user").
+				WithLogicalState(1, 0, false, false, true).
+				WithReceipts(receipts).
+				WithSegments(seg1, seg2),
+			nil,
+		)
+		if !res.Complete() || res.OmissionCounts()[assistantshare.OmissionIncompleteOrUnclosed] != 0 {
+			t.Fatalf("mirrored seg2 receipt should keep both turns: complete=%v omissions=%+v",
+				res.Complete(), res.OmissionCounts())
+		}
+	})
+
+	t.Run("root_key_does_not_blindly_verify_later_segment", func(t *testing.T) {
+		// Only the root-pair key exists; seg2 reuses the same stem and must not match it.
+		receipts := map[string]string{
+			assistantshare.ScopedReceiptItemKey("m1", "root", "line-1"): "Root phrase",
+		}
+		seg2SameStem := segmentWith(2, "seg2", "m1", "phys-2", "hist-2", 0, 100, nil, true,
+			ledgerItem("line-1#0", 1, 0, false, proto.Item{Role: "user", Kind: proto.KindText, Text: "Seg two phrase"}),
+			ledgerItem("a2", 2, 0, true, proto.Item{Role: "assistant", Kind: proto.KindText, Text: "Seg two reply"}),
+		)
+		res := assistantshare.Project(
+			assistantshare.NewConversationInput("m1", "conv-multi-no-blind-root").
+				WithOrigin("user").
+				WithLogicalState(1, 0, false, false, true).
+				WithReceipts(receipts).
+				WithSegments(seg1, seg2SameStem),
+			nil,
+		)
+		if res.OmissionCounts()[assistantshare.OmissionIncompleteOrUnclosed] == 0 {
+			t.Fatalf("seg2 item must not verify via the root-only key: omissions=%+v msgs=%+v",
+				res.OmissionCounts(), res.Messages())
+		}
+	})
+
+	t.Run("later_segment_key_does_not_leak_into_root_segment", func(t *testing.T) {
+		receipts := map[string]string{
+			assistantshare.ScopedReceiptItemKey("m1", "phys-2", "line-1"): "Seg two phrase",
+		}
+		res := assistantshare.Project(
+			assistantshare.NewConversationInput("m1", "conv-multi-no-leak").
+				WithOrigin("user").
+				WithLogicalState(1, 0, false, false, true).
+				WithReceipts(receipts).
+				WithSegments(seg1),
+			nil,
+		)
+		if res.OmissionCounts()[assistantshare.OmissionIncompleteOrUnclosed] == 0 {
+			t.Fatalf("seg1 item must not verify via the phys-2 key: omissions=%+v msgs=%+v",
+				res.OmissionCounts(), res.Messages())
+		}
+	})
+}
+
 func TestCanonicalItemStem(t *testing.T) {
 	cases := map[string]string{
 		"line-1":                 "line-1",

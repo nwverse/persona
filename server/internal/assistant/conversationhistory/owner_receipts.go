@@ -26,6 +26,9 @@ type OwnerReceiptStore interface {
 // conditional UPDATE only wins while item_id is empty, so a later paginated/read call can never reuse the receipt.
 type OwnerReceiptClaimStore interface {
 	ClaimOwnerReceiptItemID(ctx context.Context, machine, session, clientMsgID, itemID string) (bool, error)
+	// MirrorReceiptItemID copies the just-bound logical-root receipt onto the physical segment pair owning the
+	// claimed item, so the share projection's per-segment receipt load can verify it.
+	MirrorReceiptItemID(ctx context.Context, rootMachine, rootSession, clientMsgID, itemID, physMachine, physSession string) error
 }
 
 // OwnerReceipts is an immutable, read-only lookup built from durable assistant_share_receipts rows for one
@@ -48,6 +51,9 @@ type OwnerReceipts struct {
 	// disabled for such reads. An explicit zero-offset boundary (ClearFloorSeq pointer to 0) still counts: it may
 	// be paired with a positive ClearFloorOrdinal that drops older segments even though no positive seq is stored.
 	clearFloor bool
+	// segmentPairs maps a logical segment id to its physical (machine, session) pair, used to mirror a root-row
+	// fallback claim onto the segment that owns the item for the share projection's per-segment receipt load.
+	segmentPairs map[string][2]string
 }
 
 // Logical segment scope for a receipt row. The logical root pair is unrestricted: app sends recorded there are
@@ -302,8 +308,14 @@ func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, sess
 		}
 	}
 	out := newOwnerReceipts(rows, pairSeg, loadComplete)
-	if lc != nil && (lc.ClearFloorSeq != nil || lc.ClearFloorOrdinal > 0) {
-		out.clearFloor = true
+	if lc != nil {
+		if lc.ClearFloorSeq != nil || lc.ClearFloorOrdinal > 0 {
+			out.clearFloor = true
+		}
+		out.segmentPairs = make(map[string][2]string, len(lc.Segments))
+		for _, seg := range lc.Segments {
+			out.segmentPairs[seg.ID] = [2]string{seg.MachineID, seg.SessionID}
+		}
 	}
 	return out
 }

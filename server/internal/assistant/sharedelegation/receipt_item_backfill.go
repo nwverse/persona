@@ -29,3 +29,26 @@ func BackfillReceiptItemID(ctx context.Context, q db.Querier, machine, session, 
 	}
 	return tag.RowsAffected(), nil
 }
+
+// MirrorReceiptItemID copies a bound logical-root receipt onto the physical segment pair that observed the echo or
+// fallback claim. App and channel sends are recorded under the logical root (rootMachine/rootSession), and the
+// item-id bind only updates that root row; the share projection loads receipts per physical segment, so a segment
+// ordinal >= 2 would otherwise miss the receipt. The copy is write-once per (machine, session, client_msg_id) and
+// only mirrors a root row already bound to itemID, so a cleared or old-segment stem can never be copied without its
+// verified bind. The statement runs through db.Querier to keep SQL out of the frozen db root.
+func MirrorReceiptItemID(ctx context.Context, q db.Querier, rootMachine, rootSession, clientMsgID, itemID, physMachine, physSession string) error {
+	if q == nil || rootMachine == "" || rootSession == "" || physMachine == "" || physSession == "" ||
+		clientMsgID == "" || itemID == "" ||
+		(rootMachine == physMachine && rootSession == physSession) {
+		return nil
+	}
+	_, err := q.Exec(ctx,
+		`INSERT INTO assistant_share_receipts
+			(machine_id, session_id, client_msg_id, item_id, owner_typed_text, content_digest, created_at)
+		 SELECT $1, $2, client_msg_id, $3, owner_typed_text, content_digest, created_at
+		 FROM assistant_share_receipts
+		 WHERE machine_id = $4 AND session_id = $5 AND client_msg_id = $6 AND item_id = $3
+		 ON CONFLICT (machine_id, session_id, client_msg_id) DO NOTHING`,
+		physMachine, physSession, itemID, rootMachine, rootSession, clientMsgID)
+	return err
+}

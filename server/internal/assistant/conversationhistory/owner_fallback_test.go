@@ -820,8 +820,35 @@ func TestReadMessagesLogicalRootReceiptMatchesLaterSegment(t *testing.T) {
 // visible to the next read as numbered.
 type claimReceiptStore struct {
 	*fakeOwnerReceiptStore
-	mu     sync.Mutex
-	claims []string
+	mu      sync.Mutex
+	claims  []string
+	mirrors []mirrorReceiptCall
+}
+
+type mirrorReceiptCall struct {
+	rootMachine string
+	rootSession string
+	physMachine string
+	physSession string
+	clientMsgID string
+	itemID      string
+}
+
+func (s *claimReceiptStore) MirrorReceiptItemID(_ context.Context, rootMachine, rootSession, clientMsgID, itemID, physMachine, physSession string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mirrors = append(s.mirrors, mirrorReceiptCall{
+		rootMachine: rootMachine, rootSession: rootSession,
+		physMachine: physMachine, physSession: physSession,
+		clientMsgID: clientMsgID, itemID: itemID,
+	})
+	return nil
+}
+
+func (s *claimReceiptStore) snapshotMirrors() []mirrorReceiptCall {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]mirrorReceiptCall(nil), s.mirrors...)
 }
 
 func (s *claimReceiptStore) ClaimOwnerReceiptItemID(_ context.Context, machine, session, clientMsgID, itemID string) (bool, error) {
@@ -1261,5 +1288,54 @@ func TestReadMessagesZeroOffsetClearFloorDisablesFallback(t *testing.T) {
 				t.Fatalf("zero-offset clear floor persisted a claim: %v", store.claims)
 			}
 		})
+	}
+}
+
+// TestReadMessagesFallbackClaimMirrorsRootReceiptToPhysicalSegment ensures a fallback claim on a logical-root
+// receipt for a seg2+ item also writes the physical-segment mirror row the share projection loads per segment.
+func TestReadMessagesFallbackClaimMirrorsRootReceiptToPhysicalSegment(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	rcpt := fallbackReceipt(t, "app-1", "Shared phrase.", created)
+	store := &claimReceiptStore{fakeOwnerReceiptStore: &fakeOwnerReceiptStore{rows: map[[2]string][]db.AssistantShareReceipt{
+		{"mac", "root"}: {rcpt},
+	}}}
+	lc := &db.LogicalConversation{
+		MachineID: "mac", SessionID: "root",
+		Segments: []logwire.Segment{
+			{ID: "seg1", Ordinal: 1, MachineID: "mac", SessionID: "root"},
+			{ID: "seg2", Ordinal: 2, MachineID: "mac", SessionID: "phys-2"},
+		},
+	}
+	it := proto.Item{
+		Seq: 11, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindText,
+		ID: "segment:seg2:line-post#0", Text: "Shared phrase.",
+	}
+	call := func(_ context.Context, _, _ string, _ any, out any) error {
+		res := out.(*struct {
+			Items     []proto.Item `json:"items"`
+			MoreAfter bool         `json:"more_after"`
+		})
+		res.Items = []proto.Item{it}
+		return nil
+	}
+	opts := conversationhistory.NewOptions(true, []string{"mac"}, func(m string) string { return m }, call, time.Now).
+		Logical(func(_, _ string) (*db.LogicalConversation, error) { return lc, nil }, nil)
+	if _, err := opts.ReadMessages(context.Background(), store, proto.Session{MachineID: "mac", SessionID: "root"}, 0, time.Time{}, time.Time{}, 20, 4); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.claims) != 1 || store.claims[0] != "line-post" {
+		t.Fatalf("claims = %v, want one line-post binding", store.claims)
+	}
+	mirrors := store.snapshotMirrors()
+	if len(mirrors) != 1 {
+		t.Fatalf("mirrors = %+v, want one root->phys-2 mirror", mirrors)
+	}
+	want := mirrorReceiptCall{
+		rootMachine: "mac", rootSession: "root",
+		physMachine: "mac", physSession: "phys-2",
+		clientMsgID: "app-1", itemID: "line-post",
+	}
+	if mirrors[0] != want {
+		t.Fatalf("mirror = %+v, want %+v", mirrors[0], want)
 	}
 }

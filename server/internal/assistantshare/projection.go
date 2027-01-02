@@ -949,7 +949,7 @@ func Project(input ConversationInput, previous *Frontier) Result {
 		if len(input.receipts) == 0 {
 			return "", false
 		}
-		if it.ClientMsgID != "" {
+		if it.ClientMsgID != "" && !strings.ContainsRune(it.ClientMsgID, 0) {
 			if text, ok := input.receipts[it.ClientMsgID]; ok {
 				return text, true
 			}
@@ -958,8 +958,10 @@ func Project(input ConversationInput, previous *Frontier) Result {
 			// Receipt item ids are canonical physical stems (possibly written before a "#<part>" suffix);
 			// scope the lookup to this segment's physical pair so a reused stem cannot match another segment.
 			key := ScopedReceiptItemKey(seg.machineID, seg.physicalSessionID, it.ID)
-			if text, ok := input.receipts[key]; ok {
-				return text, true
+			if key != "" {
+				if text, ok := input.receipts[key]; ok {
+					return text, true
+				}
 			}
 		}
 		return "", false

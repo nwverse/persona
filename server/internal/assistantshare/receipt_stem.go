@@ -24,7 +24,12 @@ func CanonicalItemStem(id string) string {
 // ScopedReceiptItemKey names an item-id receipt for the physical conversation pair (machine, session) it was
 // loaded from. The share projection merges receipts across a logical conversation's segments, so a bare stem must
 // not verify an item in another physical segment that reused the same stem. Client-msg-id receipts stay global and
-// are stored under their raw client id.
+// are stored under their raw client id. It returns "" for an empty pair or a stem that canonicalizes to empty
+// (for example a malformed "#0" id), so callers fail closed instead of colliding on a shared empty key.
 func ScopedReceiptItemKey(machineID, physicalSessionID, itemID string) string {
-	return "item\x00" + machineID + "\x00" + physicalSessionID + "\x00" + CanonicalItemStem(itemID)
+	stem := CanonicalItemStem(itemID)
+	if machineID == "" || physicalSessionID == "" || stem == "" {
+		return ""
+	}
+	return "item\x00" + machineID + "\x00" + physicalSessionID + "\x00" + stem
 }

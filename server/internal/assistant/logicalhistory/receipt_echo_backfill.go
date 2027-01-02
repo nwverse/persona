@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantshare"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -14,6 +15,7 @@ import (
 // The logical component depends on the seam, not on the concrete store.
 type receiptItemBackfillStore interface {
 	BackfillReceiptItemID(ctx context.Context, machine, session, clientMsgID, itemID string) error
+	MirrorReceiptItemID(ctx context.Context, rootMachine, rootSession, clientMsgID, itemID, physMachine, physSession string) error
 }
 
 // sessionEchoParams is the subset of the node's transcriptindex.EchoRecord the manager needs for receipt item-id
@@ -79,17 +81,52 @@ func (s *Component) scheduleReceiptItemBackfill(machine string, raw json.RawMess
 		defer func() { <-s.backfillSlots }()
 		ctx, cancel := context.WithTimeout(runCtx, 3*time.Second)
 		defer cancel()
-		for _, pair := range s.receiptBackfillPairs(ctx, store, machine, p.SessionID) {
+		pairs, lc := s.receiptBackfillTargets(ctx, store, machine, p.SessionID)
+		for _, pair := range pairs {
 			if err := backfiller.BackfillReceiptItemID(ctx, pair.machine, pair.session, p.ClientMsgID, p.Line); err != nil {
 				s.host.Logf("owner receipt item backfill failed for %s/%s: %v", pair.machine, pair.session, err)
+			}
+		}
+		// App/channel sends are recorded under the logical root and the item-id update above binds that root row.
+		// When this echo belongs to a different physical segment pair, mirror the bound receipt there so the share
+		// projection's per-segment receipt load can verify the item. Best-effort; the read-side matcher still works.
+		if lc != nil {
+			physM, physS := echoPhysicalPair(lc, machine, p.SessionID)
+			if physM != lc.MachineID || physS != lc.SessionID {
+				if err := backfiller.MirrorReceiptItemID(ctx, lc.MachineID, lc.SessionID, p.ClientMsgID, p.Line, physM, physS); err != nil {
+					s.host.Logf("owner receipt segment mirror failed for %s/%s -> %s/%s: %v",
+						lc.MachineID, lc.SessionID, physM, physS, err)
+				}
 			}
 		}
 	}()
 }
 
-// receiptBackfillPairs lists every (machine, session) pair a receipt for this echo may be stored under: the event's
-// physical pair, same-machine aliases, and the logical conversation root and segments merged by the read path.
-func (s *Component) receiptBackfillPairs(ctx context.Context, store any, machine, session string) []receiptPair {
+// echoPhysicalPair resolves the canonical physical segment pair that reported an echo for eventSession. A segment
+// machine may be an alias of the event machine; match the session first and prefer an exact machine match.
+func echoPhysicalPair(lc *db.LogicalConversation, eventMachine, eventSession string) (string, string) {
+	aliasMachine := ""
+	for _, seg := range lc.Segments {
+		if seg.SessionID != eventSession {
+			continue
+		}
+		if seg.MachineID == eventMachine {
+			return seg.MachineID, seg.SessionID
+		}
+		if aliasMachine == "" {
+			aliasMachine = seg.MachineID
+		}
+	}
+	if aliasMachine != "" {
+		return aliasMachine, eventSession
+	}
+	return eventMachine, eventSession
+}
+
+// receiptBackfillTargets lists every (machine, session) pair a receipt for this echo may be stored under: the event's
+// physical pair, same-machine aliases, and the logical conversation root and segments merged by the read path. It
+// also returns the resolved logical conversation (nil for a non-logical session) so callers can mirror the root bind.
+func (s *Component) receiptBackfillTargets(ctx context.Context, store any, machine, session string) ([]receiptPair, *db.LogicalConversation) {
 	seen := map[receiptPair]bool{}
 	var pairs []receiptPair
 	add := func(m, sid string) {
@@ -109,13 +146,15 @@ func (s *Component) receiptBackfillPairs(ctx context.Context, store any, machine
 			add(alias, session)
 		}
 	}
+	var lc *db.LogicalConversation
 	if st, ok := store.(LogicalConversationStore); ok {
-		if lc, err := s.physicalLogicalConversation(ctx, st, machine, session); err == nil && lc != nil {
+		if got, err := s.physicalLogicalConversation(ctx, st, machine, session); err == nil && got != nil {
+			lc = got
 			add(lc.MachineID, lc.SessionID)
 			for _, seg := range lc.Segments {
 				add(seg.MachineID, seg.SessionID)
 			}
 		}
 	}
-	return pairs
+	return pairs, lc
 }

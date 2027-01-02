@@ -23,9 +23,17 @@ type echoReceiptCall struct {
 type echoBackfillStore struct {
 	*platformtest.MemStore
 	ports.LogicalConversationStore
-	mu    sync.Mutex
-	calls []echoReceiptCall
-	ch    chan echoReceiptCall
+	mu      sync.Mutex
+	calls   []echoReceiptCall
+	mirrors []echoMirrorCall
+	ch      chan echoReceiptCall
+	lc      *db.LogicalConversation
+}
+
+// LogicalConversation implements the store seam after the Host narrowing: Component.physicalLogicalConversation
+// resolves through the store rather than a Host method. A nil lc means the event's session is not logical.
+func (s *echoBackfillStore) LogicalConversation(_ context.Context, _, _ string) (*db.LogicalConversation, error) {
+	return s.lc, nil
 }
 
 func (s *echoBackfillStore) BackfillReceiptItemID(_ context.Context, machine, session, clientMsgID, itemID string) error {
@@ -37,6 +45,32 @@ func (s *echoBackfillStore) BackfillReceiptItemID(_ context.Context, machine, se
 		s.ch <- call
 	}
 	return nil
+}
+
+type echoMirrorCall struct {
+	rootMachine string
+	rootSession string
+	physMachine string
+	physSession string
+	clientMsgID string
+	itemID      string
+}
+
+func (s *echoBackfillStore) MirrorReceiptItemID(_ context.Context, rootMachine, rootSession, clientMsgID, itemID, physMachine, physSession string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mirrors = append(s.mirrors, echoMirrorCall{
+		rootMachine: rootMachine, rootSession: rootSession,
+		physMachine: physMachine, physSession: physSession,
+		clientMsgID: clientMsgID, itemID: itemID,
+	})
+	return nil
+}
+
+func (s *echoBackfillStore) snapshotMirrors() []echoMirrorCall {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]echoMirrorCall(nil), s.mirrors...)
 }
 
 func (s *echoBackfillStore) snapshot() []echoReceiptCall {
@@ -114,6 +148,57 @@ func TestSessionEchoBackfillsReceiptItemIDForAliases(t *testing.T) {
 	}
 	if len(want) != 0 {
 		t.Fatalf("missing calls: %+v", want)
+	}
+}
+
+// TestSessionEchoBackfillMirrorsRootBindToPhysicalSegment verifies that an echo from a later physical segment
+// backfills the logical-root receipt and additionally mirrors the bound item id onto that segment's pair, so the
+// share projection's per-segment receipt load can reach it.
+func TestSessionEchoBackfillMirrorsRootBindToPhysicalSegment(t *testing.T) {
+	ch := make(chan echoReceiptCall, 8)
+	c, store := newEchoSetup(t, nil, nil, ch)
+	store.lc = &db.LogicalConversation{
+		MachineID: "mac", SessionID: "root",
+		Segments: []logwire.Segment{
+			{ID: "seg1", Ordinal: 1, MachineID: "mac", SessionID: "root"},
+			{ID: "seg2", Ordinal: 2, MachineID: "mac", SessionID: "phys-2"},
+		},
+	}
+
+	c.NodeEvent("mac", "session.echo",
+		json.RawMessage(`{"session_id":"phys-2","client_msg_id":"app-uuid-1","line":"line-42"}`))
+
+	calls := waitEchoCalls(t, ch, 2)
+	gotRoot := false
+	for _, call := range calls {
+		if call.session == "root" && call.itemID == "line-42" {
+			gotRoot = true
+		}
+	}
+	if !gotRoot {
+		t.Fatalf("root backfill call missing: %+v", calls)
+	}
+
+	deadline := time.After(5 * time.Second)
+	var mirrors []echoMirrorCall
+	for {
+		mirrors = store.snapshotMirrors()
+		if len(mirrors) == 1 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("mirror calls = %+v, want one root->phys-2 mirror", mirrors)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	want := echoMirrorCall{
+		rootMachine: "mac", rootSession: "root",
+		physMachine: "mac", physSession: "phys-2",
+		clientMsgID: "app-uuid-1", itemID: "line-42",
+	}
+	if mirrors[0] != want {
+		t.Fatalf("mirror = %+v, want %+v", mirrors[0], want)
 	}
 }
 
