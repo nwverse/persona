@@ -73,6 +73,11 @@ function scanHeredocBody(body, embedded) {
         i = sub.end
         continue
       }
+      if (body[next] === '{') {
+        const sub = readParamSub(body, next + 1, embedded, true, false)
+        i = sub.end
+        continue
+      }
     }
     if (body[i] === '`') {
       const sub = readBacktick(body, i + 1, false)
@@ -254,6 +259,13 @@ function readCommandSub(command, start) {
         i = readCommandSub(command, next + 1).end
         continue
       }
+      if (command[next] === '{') {
+        hasWord = true
+        const sub = readParamSub(command, next + 1, null, false, false)
+        word += sub.text
+        i = sub.end
+        continue
+      }
       if (command[next] === '"') {
         hasWord = true
         wordQuoted = true
@@ -314,7 +326,9 @@ function readBacktick(command, start, inDoubleQuotes) {
   return { body, end: i }
 }
 
-function readParamSub(command, start, embedded) {
+const PARAM_WORD_OP = /^(?:[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]\r\n]+\])?|[0-9]+|[*@#?$!-]):?[-=+]/
+
+function readParamSub(command, start, embedded, inDoubleQuotes = true, extractOperand = true) {
   const n = command.length
   let i = start
   let text = '${'
@@ -327,6 +341,16 @@ function readParamSub(command, start, embedded) {
       }
       text += `\\${next}`
       i += 2
+      continue
+    }
+    if (!inDoubleQuotes && command[i] === "'") {
+      text += "'"
+      i++
+      while (i < n && command[i] !== "'") text += command[i++]
+      if (i < n) {
+        text += "'"
+        i++
+      }
       continue
     }
     if (command[i] === '"') {
@@ -344,9 +368,15 @@ function readParamSub(command, start, embedded) {
         continue
       }
       if (command[next] === '{') {
-        const sub = readParamSub(command, next + 1, embedded)
+        const sub = readParamSub(command, next + 1, embedded, inDoubleQuotes, false)
         text += sub.text
         i = sub.end
+        continue
+      }
+      if (!inDoubleQuotes && command[next] === "'") {
+        const ansi = readAnsiC(command, next + 1)
+        text += `$'${ansi.text}'`
+        i = ansi.end
         continue
       }
       if (command[next] === '"') {
@@ -357,16 +387,25 @@ function readParamSub(command, start, embedded) {
       }
     }
     if (command[i] === '`') {
-      const sub = readBacktick(command, i + 1, true)
+      const sub = readBacktick(command, i + 1, inDoubleQuotes)
       embedded?.push(sub.body)
       i = sub.end
       continue
     }
     text += command[i++]
   }
+  const contentEnd = i
   if (i < n) {
     text += '}'
     i++
+  }
+  if (embedded && extractOperand) {
+    const rawInner = command.slice(start, contentEnd).replace(/\\\n/g, '')
+    const op = PARAM_WORD_OP.exec(rawInner)
+    if (op) {
+      const operand = rawInner.slice(op[0].length)
+      if (operand) embedded.push(operand)
+    }
   }
   return { text, end: i }
 }
@@ -418,10 +457,11 @@ function tokenizeShell(command) {
   const tokens = []
   const commands = []
   const embedded = []
-  let cmd = { args: [], stdins: [] }
+  let cmd = { args: [], vanishables: [], stdins: [] }
   let cur = ''
   let hasToken = false
   let quoted = false
+  let paramOnly = false
   let redirTarget = false
   let redirWord = false
   let expectHeredoc = false
@@ -434,7 +474,7 @@ function tokenizeShell(command) {
   const endCommand = () => {
     if (cmd.args.length || cmd.stdins.length) {
       commands.push(cmd)
-      cmd = { args: [], stdins: [] }
+      cmd = { args: [], vanishables: [], stdins: [] }
     }
   }
   const flush = (asRedir = false) => {
@@ -449,11 +489,15 @@ function tokenizeShell(command) {
         heredocStdin = false
       }
       tokens.push(cur)
-      if (!asRedir && !redirTarget) cmd.args.push(cur)
+      if (!asRedir && !redirTarget) {
+        cmd.args.push(cur)
+        cmd.vanishables.push(paramOnly && !quoted)
+      }
       if (redirTarget) redirTarget = false
       cur = ''
       hasToken = false
       quoted = false
+      paramOnly = false
       redirWord = false
     } else if (redirTarget && redirWord) {
       redirTarget = false
@@ -472,6 +516,7 @@ function tokenizeShell(command) {
       const sub = readCommandSub(command, i + 2)
       embedded.push(sub.body)
       hasToken = true
+      paramOnly = false
       cur += `${ch}()`
       i = sub.end
       continue
@@ -559,9 +604,18 @@ function tokenizeShell(command) {
         i = sub.end
         continue
       }
+      if (command[next] === '{') {
+        const sub = readParamSub(command, next + 1, embedded, false, true)
+        if (!hasToken) paramOnly = true
+        hasToken = true
+        cur += sub.text
+        i = sub.end
+        continue
+      }
       if (command[next] === "'") {
         hasToken = true
         quoted = true
+        paramOnly = false
         const ansi = readAnsiC(command, next + 1)
         cur += ansi.text
         i = ansi.end
@@ -570,6 +624,7 @@ function tokenizeShell(command) {
       if (command[next] === '"') {
         hasToken = true
         quoted = true
+        paramOnly = false
         const dq = readDoubleQuoted(command, next + 1, embedded)
         cur += dq.text
         i = dq.end
@@ -579,6 +634,7 @@ function tokenizeShell(command) {
     if (ch === "'") {
       hasToken = true
       quoted = true
+      paramOnly = false
       i++
       while (i < n && command[i] !== "'") {
         cur += command[i++]
@@ -589,6 +645,7 @@ function tokenizeShell(command) {
     if (ch === '"') {
       hasToken = true
       quoted = true
+      paramOnly = false
       const dq = readDoubleQuoted(command, i + 1, embedded)
       cur += dq.text
       i = dq.end
@@ -601,11 +658,13 @@ function tokenizeShell(command) {
       }
       hasToken = true
       quoted = true
+      paramOnly = false
       cur += command[i + 1]
       i += 2
       continue
     }
     hasToken = true
+    paramOnly = false
     cur += ch
     i++
   }
@@ -732,20 +791,34 @@ function splitEnvString(str) {
 const ENV_LONG_VALUE_FLAGS = new Set(['--unset', '--chdir', '--argv0', '--block-signal', '--default-signal', '--ignore-signal'])
 const ENV_SHORT_VALUE_FLAGS = new Set(['u', 'C', 'a', 'P'])
 
-function envSplitExpansion(cmdArgs, envIdx) {
-  if (!isShellPrefix(cmdArgs, envIdx)) return null
+function envSplitExpansion(cmdArgs, envIdx, vanishables) {
+  if (!isShellPrefix(cmdArgs, envIdx, vanishables)) return null
+  const build = (str, restStart) => {
+    const parts = splitEnvString(str)
+    const tailArgs = cmdArgs.slice(restStart)
+    const tailVanishables = vanishables ? vanishables.slice(restStart) : tailArgs.map(() => false)
+    return {
+      args: ['env', ...parts, ...tailArgs],
+      vanishables: [false, ...parts.map(() => false), ...tailVanishables],
+    }
+  }
   for (let j = envIdx + 1; j < cmdArgs.length; j++) {
     const arg = cmdArgs[j]
     if (arg === '--') return null
     if (arg === '-') continue
-    if (!arg.startsWith('-')) return null
+    if (!arg.startsWith('-')) {
+      if (vanishables?.[j]) continue
+      return null
+    }
     if (arg.startsWith('--')) {
       if (arg.startsWith('--split-string=')) {
-        return ['env', ...splitEnvString(arg.slice('--split-string='.length)), ...cmdArgs.slice(j + 1)]
+        return build(arg.slice('--split-string='.length), j + 1)
       }
       if (arg === '--split-string') {
-        if (j + 1 >= cmdArgs.length) return null
-        return ['env', ...splitEnvString(cmdArgs[j + 1]), ...cmdArgs.slice(j + 2)]
+        let next = j + 1
+        while (next < cmdArgs.length && vanishables?.[next]) next++
+        if (next >= cmdArgs.length) return null
+        return build(cmdArgs[next], next + 1)
       }
       if (ENV_LONG_VALUE_FLAGS.has(arg)) j++
       continue
@@ -754,10 +827,12 @@ function envSplitExpansion(cmdArgs, envIdx) {
       const ch = arg[k]
       if (ch === 'S') {
         if (k + 1 < arg.length) {
-          return ['env', ...splitEnvString(arg.slice(k + 1)), ...cmdArgs.slice(j + 1)]
+          return build(arg.slice(k + 1), j + 1)
         }
-        if (j + 1 >= cmdArgs.length) return null
-        return ['env', ...splitEnvString(cmdArgs[j + 1]), ...cmdArgs.slice(j + 2)]
+        let next = j + 1
+        while (next < cmdArgs.length && vanishables?.[next]) next++
+        if (next >= cmdArgs.length) return null
+        return build(cmdArgs[next], next + 1)
       }
       if (ENV_SHORT_VALUE_FLAGS.has(ch)) {
         if (k + 1 === arg.length) j++
@@ -768,15 +843,16 @@ function envSplitExpansion(cmdArgs, envIdx) {
   return null
 }
 
-function isShellPrefix(args, end) {
+function isShellPrefix(args, end, vanishables) {
   for (let k = 0; k < end; k++) {
     const tok = args[k]
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) continue
+    if (vanishables?.[k] || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) continue
     const w = basenameOf(tok)
     if (!EXEC_PREFIX.has(w)) return false
     const takeArg = PREFIX_ARG_FLAGS[w]
-    while (k + 1 < end && args[k + 1].startsWith('-')) {
+    while (k + 1 < end && (args[k + 1].startsWith('-') || vanishables?.[k + 1])) {
       const flag = args[++k]
+      if (vanishables?.[k]) continue
       if (flag === '--') break
       if (takeArg?.has(flag) && k + 1 < end) k++
     }
@@ -785,7 +861,7 @@ function isShellPrefix(args, end) {
   return true
 }
 
-function shellCommandArgs(tokens, start, base) {
+function shellCommandArgs(tokens, start, base, vanishables) {
   const isZsh = base === 'zsh'
   const isKsh = base === 'ksh'
   const shortRe = isZsh ? /^[-+][A-Za-z0-9][A-Za-z0-9_-]*$/ : /^[-+][A-Za-z][A-Za-z0-9_-]*$/
@@ -797,11 +873,22 @@ function shellCommandArgs(tokens, start, base) {
       if (arg === '+') continue
       if (arg === '--' || arg === '-') {
         if (hasC) {
-          if (j + 1 < tokens.length) out.push(tokens[j + 1])
+          for (let k = j + 1; k < tokens.length; k++) {
+            out.push(tokens[k])
+            if (!vanishables?.[k]) break
+          }
         } else if (hasS || j + 1 >= tokens.length) {
           readsStdin = true
-        } else if (isKsh) {
-          out.push(tokens[j + 1])
+        } else {
+          let allVanish = true
+          for (let k = j + 1; k < tokens.length; k++) {
+            if (isKsh) out.push(tokens[k])
+            if (!vanishables?.[k]) {
+              allVanish = false
+              break
+            }
+          }
+          if (allVanish) readsStdin = true
         }
         return
       }
@@ -881,8 +968,16 @@ function shellCommandArgs(tokens, start, base) {
         j += extra
         continue
       }
-      if (hasC) out.push(arg)
-      else if (hasS) readsStdin = true
+      if (hasC) {
+        out.push(arg)
+        if (vanishables?.[j]) continue
+        return
+      }
+      if (vanishables?.[j]) {
+        if (isKsh && !hasS) out.push(arg)
+        continue
+      }
+      if (hasS) readsStdin = true
       else if (isKsh) out.push(arg)
       return
     }
@@ -902,7 +997,7 @@ function matchTokens(tokens, gates) {
   return undefined
 }
 
-function matchCommand(cmdArgs, stdins, gates, depth) {
+function matchCommand(cmdArgs, stdins, gates, depth, vanishables) {
   if (depth > 4) return undefined
   for (let i = 0; i < cmdArgs.length; i++) {
     const base = basenameOf(cmdArgs[i])
@@ -910,20 +1005,20 @@ function matchCommand(cmdArgs, stdins, gates, depth) {
       const sub = matchShellGate(cmdArgs.slice(i + 1).join(' '), gates, depth + 1)
       if (sub) return sub
     } else if (base === 'env') {
-      const expanded = envSplitExpansion(cmdArgs, i)
+      const expanded = envSplitExpansion(cmdArgs, i, vanishables)
       if (expanded) {
-        const direct = matchTokens(expanded, gates)
+        const direct = matchTokens(expanded.args, gates)
         if (direct) return direct
-        const sub = matchCommand(expanded, stdins, gates, depth + 1)
+        const sub = matchCommand(expanded.args, stdins, gates, depth + 1, expanded.vanishables)
         if (sub) return sub
       }
     } else if (SHELL_BINARIES.has(base)) {
-      const { inline, readsStdin } = shellCommandArgs(cmdArgs, i + 1, base)
+      const { inline, readsStdin } = shellCommandArgs(cmdArgs, i + 1, base, vanishables)
       for (const inner of inline) {
         const sub = matchShellGate(inner, gates, depth + 1)
         if (sub) return sub
       }
-      if (readsStdin && stdins.length && isShellPrefix(cmdArgs, i)) {
+      if (readsStdin && stdins.length && isShellPrefix(cmdArgs, i, vanishables)) {
         for (const inner of stdins) {
           const sub = matchShellGate(inner, gates, depth + 1)
           if (sub) return sub
@@ -943,8 +1038,8 @@ export function matchShellGate(command, gates, depth = 0) {
   const direct = matchTokens(tokens, gates)
   if (direct) return direct
   // Check eval, env -S, nested shells and substitutions.
-  for (const { args: cmdArgs, stdins } of commands) {
-    const sub = matchCommand(cmdArgs, stdins, gates, depth)
+  for (const { args: cmdArgs, vanishables, stdins } of commands) {
+    const sub = matchCommand(cmdArgs, stdins, gates, depth, vanishables)
     if (sub) return sub
   }
   for (const inner of embedded) {

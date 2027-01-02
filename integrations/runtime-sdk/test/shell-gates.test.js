@@ -308,3 +308,230 @@ test('matchShellGate inspects env -S and --split-string expansions without false
     assert.equal(matchShellGate(cmd, gates), undefined, `unexpected gate hit for: ${cmd}`)
   }
 })
+
+test('matchShellGate handles unquoted parameter expansion without bypasses or false positives', () => {
+  const bypassed = [
+    // Unquoted ${...} inside $(...) (double-quoted, heredoc, line continuation, case pattern).
+    'echo "$(echo ${x:-)}; send""-mail --to alice)"',
+    'echo "$(echo ${x#)}; send""-mail --to alice)"',
+    'echo "$(echo ${x%/*)}; send""-mail --to alice)"',
+    'echo "$(echo ${x:-${y:-)}}; send""-mail --to alice)"',
+    'echo "$(echo ${x:-\\)}; send""-mail --to alice)"',
+    'echo "$(echo ${x:-#)}; send""-mail --to alice)"',
+    'echo "$(echo ${x:-a # )}; send""-mail --to alice)"',
+    'echo "$(echo ${x:-\'}\' )}; send""-mail --to alice)"',
+    'echo "$(echo ${x:-"}" )}; send""-mail --to alice)"',
+    'echo "$(echo ${x:-$\'}\' )}; send""-mail --to alice)"',
+    'echo "$(echo ${x:-$\'\\x7d)\'}; send""-mail --to alice)"',
+    'echo "$(echo ${x:-`echo }` )}; send""-mail --to alice)"',
+    'echo "$\\\n(echo $\\\n{x:-)}; send""-mail --to alice)"',
+    'echo "$(case a in ${p:-a)b}) send""-mail --to alice;; esac)"',
+    'cat <<EOF\n$(echo ${x:-)}; send""-mail --to alice)\nEOF',
+    'cat <<EOF\n${x:-$(echo ${y:-)}; send""-mail --to alice)}\nEOF',
+    'cat <<EOF\n${x:-"$(send""-mail --to alice)"}\nEOF',
+    'cat <<EOF\n${x:-\'$(send""-mail --to alice)\'}\nEOF',
+
+    // Unquoted ${...} containing metacharacters must stay a single word in tokenizeShell.
+    'sh -o ${x:-a;b} -c \'send""-mail --to alice\'',
+    'bash <${x:-a;b} -c \'send""-mail --to alice\'',
+    'bash < ${x:-a)b} -c \'send""-mail --to alice\'',
+    'env -u ${x:-a;b} -S "send\'\'-mail --to alice"',
+    'eval ${x:-a;b} \'send""-mail --to alice\'',
+    'echo ${x:-"}"}; send""-mail --to alice',
+    'echo ${x:-\'}\'}; send""-mail --to alice',
+    'echo ${x:-$(send""-mail --to alice)}',
+    'echo ${x:-`send""-mail --to alice`}',
+    'bash <<<${x:-$(send""-mail --to alice)}',
+
+    // Unquoted pure ${...} tokens can IFS-split to 0 words before shell/env options or scripts.
+    'sh -c ${x:+a;b} \'send""-mail --to alice\'',
+    'sh -c -- ${x:+a;b} \'send""-mail --to alice\'',
+    'sh -c ${x:+a;b} -e \'send""-mail --to alice\'',
+    'sh ${x:+a;b} -c \'send""-mail --to alice\'',
+    'sh ${x:-a;b} -c \'send""-mail --to alice\'',
+    'sh ${x:+a;b} <<\'EOF\'\nsend""-mail --to alice\nEOF',
+    'sh -- ${x:+a;b} <<\'EOF\'\nsend""-mail --to alice\nEOF',
+    'ksh ${x:+a;b} \'send""-mail --to alice\'',
+    'ksh -- ${x:+a;b} \'send""-mail --to alice\'',
+    'env ${x:+a;b} -S "send\'\'-mail --to alice"',
+    'env -S ${x:+a;b} "send\'\'-mail --to alice"',
+    'env --split-string ${x:+a;b} "send\'\'-mail --to alice"',
+    'env ${x:+a;b} bash <<\'EOF\'\nsend""-mail --to alice\nEOF',
+    'env -S "sh -c" ${x:+a;b} \'send""-mail --to alice\'',
+
+    // Parameter-expansion default/alternate word operands.
+    '${x:-send""-mail} --to alice',
+    '${x:+send""-mail} --to alice',
+    '${x:=send""-mail} --to alice',
+    '${x-send""-mail} --to alice',
+    '"${x:-send""-mail}" --to alice',
+    '${x:-$\'send\\x2dmail\'} --to alice',
+    '${x:-${y:-send""-mail}} --to alice',
+    '${x:?$(send""-mail --to alice)}',
+
+    // Double-quoted POSIX apostrophe preservation (no regression).
+    'echo "$(echo "${x:-don\'t}" ; send""-mail --to alice)"',
+    'echo "${x:-don\'t}"; send""-mail --to alice',
+  ]
+  for (const cmd of bypassed) {
+    assert.equal(matchShellGate(cmd, gates)?.name, 'mail_send', `expected gate hit for: ${cmd}`)
+  }
+
+  const safe = [
+    'echo "$(echo ${x:-)}; echo ok)"',
+    'echo "$(echo ${x:-\'}\' )}; echo ok)"',
+    'echo "$(echo ${x:-"}" )}; echo ok)"',
+    'echo "$(case a in ${p:-a)b}) echo ok;; esac)"',
+    'sh -o ${x:-a;b} -c \'echo ok\'',
+    'sh -c \'${x:+a;b}\' \'send""-mail --to alice\'',
+    'sh -c "${x:+a;b}" \'send""-mail --to alice\'',
+    'sh -c -- \'${x:+a;b}\' \'send""-mail --to alice\'',
+    'sh "${x:+a;b}" -c \'send""-mail --to alice\'',
+    'sh \'${x:+a;b}\' -c \'send""-mail --to alice\'',
+    'sh ${x:+a;b}a -c \'send""-mail --to alice\'',
+    'sh -- "${x:+a;b}" <<\'EOF\'\nsend""-mail --to alice\nEOF',
+    'ksh -s ${x:+a;b} \'send""-mail --to alice\'',
+    'env -S "sh -c" \'${x:+a;b}\' \'send""-mail --to alice\'',
+    'env -S \'${x:+a;b}\' "send\'\'-mail --to alice"',
+    'env -S "${x:+a;b}" "send\'\'-mail --to alice"',
+    'echo ${x:+a;b} bash <<\'EOF\'\nsend""-mail --to alice\nEOF',
+    'cat <<EOF\n${x:-send""-mail}\nEOF',
+    'cat <<\'EOF\'\n$(echo ${x:-)}; send""-mail --to alice)\nEOF',
+    'echo ${x:?send""-mail}',
+    'echo ${x:-"my-send-mail-helper"}',
+    'echo "${x:-don\'t}"; echo ok',
+    'echo ${prefix}send-mail',
+  ]
+  for (const cmd of safe) {
+    assert.equal(matchShellGate(cmd, gates), undefined, `unexpected gate hit for: ${cmd}`)
+  }
+})
+
+test('matchShellGate satisfies seeded unquoted parameter-expansion oracle and stays linear on chained vanishable args', () => {
+  function mulberry32(seed) {
+    let a = seed >>> 0
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0
+      let t = Math.imul(a ^ (a >>> 15), 1 | a)
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+    }
+  }
+
+  const pick = (rng, list) => list[Math.floor(rng() * list.length)]
+  const paramShapes = [
+    '${x:-)}',
+    '${x#)}',
+    '${x:-${y:-)}}',
+    '${x:-\\)}',
+    '${x:-a # )}',
+    '${x:-\'}\' )}',
+    '${x:-"}" )}',
+    '${x:-$\'\\x7d)\'}',
+    '${x:-`echo }` )}',
+    '${x:-a;b}',
+    '${x:+a|b}',
+    '${x:-a&b}',
+  ]
+  const quotedShapes = [
+    '${x:+a;b}',
+    '${x:-a|b}',
+    '${x:-a&b}',
+    '${x:-a)b}',
+    '${x:-${y:-a;b}}',
+  ]
+  const gatedPayloads = [
+    'send""-mail --to alice',
+    'scripts/""mail.py --to alice',
+    'send\'\'-mail --to alice',
+  ]
+  const safePayloads = [
+    'echo ok',
+    'echo my-send-mail-helper',
+    'printf "%s" benign',
+  ]
+  const shells = ['sh', 'bash', 'zsh', 'dash', 'ksh']
+  const categories = [
+    'cmdsub_dq',
+    'heredoc_cmdsub',
+    'shell_opt_arg',
+    'shell_redir',
+    'shell_vanish_before_c',
+    'shell_vanish_after_c',
+    'env_opt_arg',
+    'env_vanish',
+    'param_operand',
+    'quoted_non_vanish_safe',
+  ]
+
+  const rng = mulberry32(0x53068)
+  const counts = Object.fromEntries(categories.map((c) => [c, 0]))
+  let hitCount = 0
+  let safeCount = 0
+
+  for (let i = 0; i < 240; i++) {
+    const cat = categories[i % categories.length]
+    counts[cat]++
+    const pe = pick(rng, paramShapes)
+    const isGated = cat === 'quoted_non_vanish_safe' ? false : rng() < 0.55
+    const payload = isGated ? pick(rng, gatedPayloads) : pick(rng, safePayloads)
+    const sh = pick(rng, shells)
+    let cmd
+    switch (cat) {
+      case 'cmdsub_dq':
+        cmd = `echo "$(echo ${pe}; ${payload})"`
+        break
+      case 'heredoc_cmdsub':
+        cmd = `cat <<EOF\n\${z:-$(echo ${pe}; ${payload})}\nEOF`
+        break
+      case 'shell_opt_arg':
+        cmd = `${sh} -o ${pe} -c '${payload.replace(/'/g, `'"'"'`)}'`
+        break
+      case 'shell_redir':
+        cmd = `${sh} <${pe} -c '${payload.replace(/'/g, `'"'"'`)}'`
+        break
+      case 'shell_vanish_before_c':
+        cmd = `${sh} ${pe} -c '${payload.replace(/'/g, `'"'"'`)}'`
+        break
+      case 'shell_vanish_after_c':
+        cmd = `${sh} -c ${pe} '${payload.replace(/'/g, `'"'"'`)}'`
+        break
+      case 'env_opt_arg':
+        cmd = `env -u ${pe} -S "${payload.replace(/"/g, '\\"')}"`
+        break
+      case 'env_vanish':
+        cmd = `env ${pe} -S "${payload.replace(/"/g, '\\"')}"`
+        break
+      case 'param_operand':
+        cmd = `\${x:-${payload}} --flag`
+        break
+      case 'quoted_non_vanish_safe': {
+        const qpe = pick(rng, quotedShapes)
+        const gated = pick(rng, gatedPayloads).replace(/'/g, `'"'"'`)
+        cmd = rng() < 0.5
+          ? `sh -c "${qpe}" '${gated}'`
+          : `sh '${qpe}' -c '${gated}'`
+        break
+      }
+    }
+    const expected = isGated ? 'mail_send' : undefined
+    const actual = matchShellGate(cmd, gates)?.name
+    assert.equal(actual, expected, `seed iteration ${i} (${cat}) failed for: ${cmd}`)
+    if (isGated) hitCount++
+    else safeCount++
+  }
+
+  for (const cat of categories) {
+    assert.ok(counts[cat] >= 20, `category ${cat} under-exercised: ${counts[cat]}`)
+  }
+  assert.ok(hitCount >= 100, `expected >=100 gated oracle hits, got ${hitCount}`)
+  assert.ok(safeCount >= 80, `expected >=80 safe oracle cases, got ${safeCount}`)
+
+  // Bounded linear-time check on long chains of vanishable unquoted parameter expansions.
+  const chain = Array.from({ length: 32 }, (_, idx) => `\${v${idx}:+a;b}`).join(' ')
+  const start = performance.now()
+  assert.equal(matchShellGate(`sh -c ${chain} 'send""-mail --to alice'`, gates)?.name, 'mail_send')
+  assert.equal(matchShellGate(`env -S ${chain} "send''-mail --to alice"`, gates)?.name, 'mail_send')
+  assert.equal(matchShellGate(`sh ${chain} -c 'echo ok'`, gates), undefined)
+  assert.ok(performance.now() - start < 200, 'chained vanishable expansions must stay linear-time')
+})
