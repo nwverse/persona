@@ -5,13 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hub/machinecards"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/netproxy"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -397,14 +400,27 @@ const (
 	KindService = "service"
 )
 
-// ValidProxy checks a socks5:// proxy for a service machine. The root keeps its own identical copy; this one is used
-// by the moved handler.
+// ValidProxy checks an http://, socks5://, or socks5h:// proxy with an explicit host:port for a service machine.
 func ValidProxy(proxyURL string) error {
-	if proxyURL == "" {
+	raw := strings.TrimSpace(proxyURL)
+	if raw == "" {
 		return nil
 	}
-	if !strings.HasPrefix(proxyURL, "socks5://") && !strings.HasPrefix(proxyURL, "socks5h://") ||
-		strings.TrimPrefix(strings.TrimPrefix(proxyURL, "socks5h://"), "socks5://") == "" {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return i18n.Err("hub-devices_link.bad_proxy")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "socks5" && scheme != "socks5h" && scheme != "http" {
+		return i18n.Err("hub-devices_link.bad_proxy")
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
+		return i18n.Err("hub-devices_link.bad_proxy")
+	}
+	if _, err := netproxy.DialAddress(u); err != nil || u.Port() == "" {
+		return i18n.Err("hub-devices_link.bad_proxy")
+	}
+	if _, _, err := net.SplitHostPort(u.Host); err != nil {
 		return i18n.Err("hub-devices_link.bad_proxy")
 	}
 	return nil

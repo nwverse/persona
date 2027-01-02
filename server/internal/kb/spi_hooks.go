@@ -382,6 +382,7 @@ func (s *Store) writeSummaryBytes(kind, id string, plaintext []byte) error {
 }
 
 type pendingContextEvent struct {
+	ctx        context.Context
 	del        bool
 	kind       string
 	id         string
@@ -418,16 +419,16 @@ func (s *Store) leaveContextDefer() {
 	s.ctxDeferMu.Unlock()
 	for _, ev := range flush {
 		if ev.del {
-			s.dispatchContextDelete(ev.kind, ev.id)
+			s.dispatchContextDelete(ev.kind, ev.id, ev.ctx)
 		} else {
-			s.dispatchContextPut(ev.kind, ev.id, ev.metaJSON, ev.summary, ev.hasSummary)
+			s.dispatchContextPut(ev.kind, ev.id, ev.metaJSON, ev.summary, ev.hasSummary, ev.ctx)
 		}
 	}
 }
 
 // notifyContextPut invokes ContextBackend.PutEntity strictly after the local commit
 // and after all Store locks have been released.
-func (s *Store) notifyContextPut(kind, id string, metaJSON []byte, summary string, hasSummary bool) {
+func (s *Store) notifyContextPut(kind, id string, metaJSON []byte, summary string, hasSummary bool, callCtx ...context.Context) {
 	if backend, _ := s.contextBackendConfig(); backend == nil {
 		return
 	}
@@ -438,6 +439,7 @@ func (s *Store) notifyContextPut(kind, id string, metaJSON []byte, summary strin
 			metaCopy = append([]byte(nil), metaJSON...)
 		}
 		s.ctxDeferPending = append(s.ctxDeferPending, pendingContextEvent{
+			ctx:        callbackParent(callCtx),
 			kind:       kind,
 			id:         id,
 			metaJSON:   metaCopy,
@@ -448,10 +450,10 @@ func (s *Store) notifyContextPut(kind, id string, metaJSON []byte, summary strin
 		return
 	}
 	s.ctxDeferMu.Unlock()
-	s.dispatchContextPut(kind, id, metaJSON, summary, hasSummary)
+	s.dispatchContextPut(kind, id, metaJSON, summary, hasSummary, callCtx...)
 }
 
-func (s *Store) dispatchContextPut(kind, id string, metaJSON []byte, summary string, hasSummary bool) {
+func (s *Store) dispatchContextPut(kind, id string, metaJSON []byte, summary string, hasSummary bool, callCtx ...context.Context) {
 	backend, errHandler := s.contextBackendConfig()
 	if backend == nil {
 		return
@@ -470,20 +472,23 @@ func (s *Store) dispatchContextPut(kind, id string, metaJSON []byte, summary str
 		}
 		return
 	}
-	if err := backend.PutEntity(context.Background(), env); err != nil && errHandler != nil {
+	ctx, cancel := contextCallbackContext(callCtx)
+	defer cancel()
+	if err := backend.PutEntity(ctx, env); err != nil && errHandler != nil {
 		errHandler("put", ref, err)
 	}
 }
 
 // notifyContextDelete invokes ContextBackend.DeleteEntity strictly after the local removal
 // and after all Store locks have been released.
-func (s *Store) notifyContextDelete(kind, id string) {
+func (s *Store) notifyContextDelete(kind, id string, callCtx ...context.Context) {
 	if backend, _ := s.contextBackendConfig(); backend == nil {
 		return
 	}
 	s.ctxDeferMu.Lock()
 	if s.ctxDeferDepth > 0 {
 		s.ctxDeferPending = append(s.ctxDeferPending, pendingContextEvent{
+			ctx:  callbackParent(callCtx),
 			del:  true,
 			kind: kind,
 			id:   id,
@@ -492,10 +497,10 @@ func (s *Store) notifyContextDelete(kind, id string) {
 		return
 	}
 	s.ctxDeferMu.Unlock()
-	s.dispatchContextDelete(kind, id)
+	s.dispatchContextDelete(kind, id, callCtx...)
 }
 
-func (s *Store) dispatchContextDelete(kind, id string) {
+func (s *Store) dispatchContextDelete(kind, id string, callCtx ...context.Context) {
 	backend, errHandler := s.contextBackendConfig()
 	if backend == nil {
 		return
@@ -507,7 +512,9 @@ func (s *Store) dispatchContextDelete(kind, id string) {
 		}
 		return
 	}
-	if err := backend.DeleteEntity(context.Background(), ref); err != nil && errHandler != nil {
+	ctx, cancel := contextCallbackContext(callCtx)
+	defer cancel()
+	if err := backend.DeleteEntity(ctx, ref); err != nil && errHandler != nil {
 		errHandler("delete", ref, err)
 	}
 }

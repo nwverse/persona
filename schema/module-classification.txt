@@ -204,7 +204,6 @@ go server/internal/chatsearch core
 go server/internal/chatsearch/searchtext core
 go server/internal/assistant/checkpointfork core
 go server/internal/assistant/coalesce core
-go server/internal/assistant/closeoutgate core
 go server/internal/assistant/codereview core
 go server/internal/assistant/codexgoal core
 go server/internal/assistant/codexgoal/codexgoaltest core
@@ -415,6 +414,7 @@ go server/internal/assistant/meetingtools core
 go server/internal/assistant/memoryapp core
 go server/internal/assistant/memorycontrols core
 go server/internal/assistant/memorycontrols/provenance core
+go server/internal/assistant/memorycontrols/provenance/provenancestore core
 go server/internal/assistant/memorycontrols/purge core
 go server/internal/assistant/memorydream core
 go server/internal/assistant/memorylab core
@@ -454,6 +454,7 @@ go server/internal/assistant/outboundreceipt core
 go server/internal/assistant/overviewdigest core
 go server/internal/assistant/overviewdigest/integration core
 go server/internal/assistant/overviewoutline core
+go server/internal/assistant/overviewoutline/outlinestore core
 go server/internal/assistant/ownconfig core
 go server/internal/assistant/owndb core
 go server/internal/assistant/ownercard core
@@ -600,6 +601,7 @@ go server/internal/assistant/spaceprofile core
 go server/internal/assistant/spaceprofile/spaceprofileadapt core
 go server/internal/assistant/spaceprofileadapt/spacetest core
 go server/internal/assistant/spacestore core
+go server/internal/assistant/spacestore/spacedocstore core
 go server/internal/assistant/spacework core
 go server/internal/assistant/spacework/spaceretain core
 go server/internal/assistant/stallpolicy core
@@ -795,6 +797,7 @@ go server/internal/compatprobe core
 go server/internal/component core
 go server/internal/configuration core
 go server/internal/connector core
+go server/internal/connector/accountstore core
 go server/internal/connector/conformance core
 go server/internal/connector/conformance/githubtest core
 go server/internal/connector/conformance/imessagetest core
@@ -818,6 +821,7 @@ go server/internal/depguard core
 go server/internal/devicecontrol core
 go server/internal/devices core
 go server/internal/devices/devicestest core
+go server/internal/devices/heldstore core
 go server/internal/devices/maintenance core
 go server/internal/devices/usagestore core
 go server/internal/devicewire core
@@ -959,11 +963,13 @@ go server/internal/hub/machinecards/trust core
 go server/internal/hub/machineremove core
 go server/internal/hub/peercount core
 go server/internal/hub/personas core
+go server/internal/hub/phonewrite/phonewritestore core
 go server/internal/hub/previeworigin core
 go server/internal/hub/publicshare core
 go server/internal/hub/push core
 go server/internal/hub/push/app core
 go server/internal/hub/push/headsetalert core
+go server/internal/hub/push/lockteststore core
 go server/internal/hub/push/rules core
 go server/internal/hub/pushburst core
 go server/internal/hub/reviewshares core

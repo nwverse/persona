@@ -147,21 +147,25 @@ func (c *Component) ApplyRewindSwitch(ctx context.Context, row *proto.Session) {
 }
 
 func (s *Component) isRewindAssistantConversation(ctx context.Context, machine, sid string) bool {
-	if sid == "" {
+	if s == nil || sid == "" {
 		return false
 	}
-	if c, ok := s.host.ListedSession(ctx, machine, sid); ok {
-		return c.Assistant
+	if s.host != nil {
+		if c, ok := s.host.ListedSession(ctx, machine, sid); ok {
+			return c.Assistant
+		}
 	}
-	if s.host.IsMain(ctx, machine, sid) {
+	if s.isMain(ctx, machine, sid) {
 		return true
 	}
-	if s.host.Supervises(ctx, sid) {
+	if s.supervises(ctx, sid) {
 		return true
 	}
-	if st, ok := s.host.Store().(ports.LogicalConversationStore); ok {
-		if c, err := s.physicalLogicalConversation(ctx, st, machine, sid); err == nil && c != nil {
-			return true
+	if s.host != nil {
+		if st, ok := s.host.Store().(ports.LogicalConversationStore); ok {
+			if c, err := s.physicalLogicalConversation(ctx, st, machine, sid); err == nil && c != nil {
+				return true
+			}
 		}
 	}
 	return false
@@ -487,7 +491,7 @@ func (s *Component) settleBranch(ctx context.Context, kept *rewoundBranch, shown
 		_ = s.deletePendingBranch(ctx, kept.id)
 	}
 	if real.id != "" {
-		s.host.SupersedeQuotes(ctx, real.sid, real.itemIDs())
+		s.supersedeQuotes(ctx, real.sid, real.itemIDs())
 	}
 	*kept = real
 }
@@ -859,7 +863,7 @@ func locateRewindTargetIndex(items []proto.Item, req rewindCallParams) int {
 }
 
 func (c *Component) collectSupersededFeedIDs(ctx context.Context, conversation string, targetTS time.Time, firstMessage bool, removed map[string]bool) []proto.FeedID {
-	raw, err := c.host.RawFeed(ctx, conversation, time.Time{})
+	raw, err := c.rawFeed(ctx, conversation, time.Time{})
 	if err != nil || len(raw) == 0 {
 		return nil
 	}
@@ -1636,11 +1640,15 @@ func (c *Component) FilterArchivedFeed(ctx context.Context, conversation string,
 }
 
 func (c *Component) branchFeedItems(ctx context.Context, conversation string, ids []proto.FeedID) []assistantwire.FeedItem {
-	if conversation == "" || len(ids) == 0 {
+	if c == nil || conversation == "" || len(ids) == 0 {
 		return []assistantwire.FeedItem{}
 	}
 	var items []assistantwire.FeedItem
-	if bs, ok := c.host.Store().(conversationBranchStore); ok {
+	var bs conversationBranchStore
+	if c.host != nil {
+		bs, _ = c.host.Store().(conversationBranchStore)
+	}
+	if bs != nil {
 		rows, err := bs.FeedRowsByIDs(ctx, conversation, ids)
 		if err != nil {
 			c.host.Logf("branch feed rows %s: %v", textfmt.Short(conversation), err)
@@ -1650,13 +1658,13 @@ func (c *Component) branchFeedItems(ctx context.Context, conversation string, id
 			items = append(items, feedwindow.FeedItemOfRow(r))
 		}
 	} else {
-		items = c.host.CachedFeed(conversation, ids)
+		items = c.cachedFeed(conversation, ids)
 		slices.SortFunc(items, func(a, b assistantwire.FeedItem) int { return cmp.Or(a.At.Compare(b.At), cmp.Compare(a.ID, b.ID)) })
 	}
 	items = slices.DeleteFunc(items, func(it assistantwire.FeedItem) bool {
 		return feedwindow.IsCodexRouteFeed(it.ID, it.Kind, it.Ref, it.Body)
 	})
-	c.host.PresentFeed(ctx, items)
+	c.presentFeed(ctx, items)
 	if items == nil {
 		return []assistantwire.FeedItem{}
 	}
@@ -1683,7 +1691,11 @@ func (c *Component) handleGetConversationBranch(w http.ResponseWriter, r *http.R
 		return
 	}
 	mid = c.canonical(mid)
-	if r.Header.Get(assistantwire.RoleHeader) == roleExtension && c.host.HiddenFromExtension(ctx, sid) {
+	if r.Header.Get(assistantwire.RoleHeader) == roleExtension && c.hiddenFromExtension(ctx, sid) {
+		apierr.Write(w, http.StatusNotFound, errNoSuchConversation)
+		return
+	}
+	if c == nil || c.host == nil {
 		apierr.Write(w, http.StatusNotFound, errNoSuchConversation)
 		return
 	}

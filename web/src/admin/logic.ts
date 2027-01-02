@@ -393,9 +393,9 @@ export function validHostPort(s: string): boolean {
   return port > 0 && port < 65536;
 }
 
-// validProxy: socks5://[user[:password]@]host:port (or socks5h), the only proxy the hub dials connectors through.
+// validProxy: http:// or socks5(h)://[user[:password]@]host:port, the proxies the hub dials connectors through.
 export function validProxy(s: string): boolean {
-  const m = /^socks5h?:\/\/(?:[^\s@/]+@)?([^\s@/]+)\/?$/i.exec(s.trim());
+  const m = /^(?:http|socks5h?):\/\/(?:[^\s@/?#]+@)?([^\s@/?#]+)\/?$/i.exec(s.trim());
   return Boolean(m && validHostPort(m[1]));
 }
 

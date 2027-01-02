@@ -16,6 +16,7 @@
 // A request's heading is the sentence its work was filed under (the request to-do's title, the one task's title), with
 // the owner's own words quoted under it when they say something else ("Go ahead" is the owner's words, not a heading):
 // the brief keeps them, else a request to-do's notes do, on a line like `用户原话（…）：…` / `Your words: …`.
+import { t } from "../i18n";
 import { foldedState } from "./child-sessions";
 import { conversationDirections, type DirectionAgent, type DirectionTask, type DirectionTree } from "./direction-tree";
 import type { PlanTask, TaskPlan } from "./feed";
@@ -624,15 +625,24 @@ function finish(req: Omit<GraphRequest, "edges" | "layers" | "rows" | "done" | "
   const { edges, layers, rows } = layOut(req.nodes, wants);
   for (const node of req.nodes) {
     const blockers = node.todo?.prerequisite_blockers;
-    node.waitsFor = blockers !== undefined
-      ? [...new Set(blockers)].map((id) => {
-          const key = `todo:${id}`;
-          return { key, title: byKey.get(key)?.title || todosById.get(id)?.title || id };
-        })
-      : node.after.flatMap((key) => {
-          const prior = byKey.get(key)!;
-          return prior.todo && isDoneTodo(prior.todo) ? [] : [{ key, title: prior.title }];
-        });
+    if (blockers !== undefined) {
+      const waitedTitles = new Map(
+        (node.todo?.waits_for ?? [])
+          .filter((w) => w.id && w.title?.trim())
+          .map((w) => [w.id, w.title!.trim()]),
+      );
+      node.waitsFor = [...new Set(blockers)].map((id) => {
+        if (!id.trim()) return { key: "hidden", title: t("request-graph.hidden_blocker") };
+        const key = `todo:${id}`;
+        const resolved = byKey.get(key)?.title || todosById.get(id)?.title || waitedTitles.get(id);
+        return { key, title: resolved || (/^todo_/i.test(id) ? t("request-graph.hidden_blocker") : id) };
+      });
+    } else {
+      node.waitsFor = node.after.flatMap((key) => {
+        const prior = byKey.get(key)!;
+        return prior.todo && isDoneTodo(prior.todo) ? [] : [{ key, title: prior.title }];
+      });
+    }
     if (node.todo && node.waitsFor.length && node.state === "ready") node.state = "queued";
   }
   // edges again: a piece that just became queued is drawn dashed
@@ -685,6 +695,12 @@ export function buildGraph({ todos: all, plans, data }: GraphInput): Graph {
     if (!g) groups.set(key, (g = { ...make(), members: [] }));
     return g;
   };
+  const planByTodoId = new Map<string, string>();
+  for (const p of Object.values(plans)) {
+    for (const task of p.tasks) {
+      if (task.todo_id && !planByTodoId.has(task.todo_id)) planByTodoId.set(task.todo_id, p.id);
+    }
+  }
   const roots = place.roots;
   for (const t of todos) {
     if (isWorker(t)) continue;
@@ -693,8 +709,9 @@ export function buildGraph({ todos: all, plans, data }: GraphInput): Graph {
       continue;
     }
     const r = rootOf(t);
+    const planId = t.plan_id || planByTodoId.get(t.id);
     if (r !== t.id) group(`todo:${r}`, () => ({ kind: "parent", root: byId.get(r) })).members.push(t);
-    else if (t.plan_id) group(`plan:${t.plan_id}`, () => ({ kind: "plan", plan: plans[t.plan_id!] })).members.push(t);
+    else if (planId) group(`plan:${planId}`, () => ({ kind: "plan", plan: plans[planId] })).members.push(t);
     else group(`todo:${t.id}`, () => ({ kind: "single" })).members.push(t);
   }
   // an open plan nobody started: its tasks wait for Start

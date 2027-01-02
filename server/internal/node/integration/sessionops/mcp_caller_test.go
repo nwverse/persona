@@ -132,3 +132,54 @@ func TestMCPCallerCwdRelayIgnoresRequestClaims(t *testing.T) {
 		}
 	}
 }
+
+// The manager matches a retried tool call to its receipt by the origin attested with each try (mcpdedup authzDigest). The
+// sides it restricts keep theirs over a node restart, when no process is left to ask. "user" does not last: the manager
+// attests it with the start alone (ManagerOriginDecision), and mcpdedup takes it for the empty origin.
+func TestMCPCallOriginAcrossNodeRestart(t *testing.T) {
+	n := startNode(t, nil)
+	n.configure()
+	n.installClaude(nil)
+	conversations := []struct {
+		started, nextSend string
+		want              any // what a call says after the next send and a restart
+		id                string
+	}{
+		{started: "inbox", nextSend: "inbox", want: "inbox"},
+		{started: "aside", nextSend: "aside", want: "aside"},
+		{started: "user", nextSend: "", want: nil},
+	}
+	restart := func() {
+		n.restart(func(map[string]any) {})
+		n.configure()
+	}
+	relays := func(when, id string, want any) {
+		t.Helper()
+		if got := n.mcpAsk(mcpCall(true, id)); got["session_id"] != id || got["origin"] != want {
+			t.Errorf("%s: session %v relayed with origin %v, want %s with %v", when, got["session_id"], got["origin"], id, want)
+		}
+	}
+	for i := range conversations {
+		c := &conversations[i]
+		got := n.call("assistant.send", map[string]any{"launcher": "claude", "cwd": startAssistantDir(), "text": "hello",
+			"origin": c.started, "origin_known": true})
+		var started struct {
+			ID string `json:"session_id"`
+		}
+		if json.Unmarshal([]byte(got.result), &started) != nil || started.ID == "" {
+			t.Fatalf("assistant.send: %+v", got)
+		}
+		c.id = started.ID
+		writeClaudeTranscript(t, os.Getenv("HOME"), startAssistantDir(), c.id, claudeUserLine(startAssistantDir(), "hello"))
+		relays("the first turn", c.id, c.started)
+	}
+	restart()
+	for _, c := range conversations {
+		relays("a restart in the first turn", c.id, c.started)
+		n.must("assistant.send", map[string]any{"session_id": c.id, "text": "go on", "origin": c.nextSend, "origin_known": true})
+	}
+	restart()
+	for _, c := range conversations {
+		relays("a restart after the next send", c.id, c.want)
+	}
+}

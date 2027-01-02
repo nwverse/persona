@@ -106746,29 +106746,6 @@
       },
       "extractionState": "manual"
     },
-    "Findings to drop": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Findings to drop"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "取り下げる指摘"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "将放弃的发现项"
-          }
-        }
-      }
-    },
     "Finish Review": {
       "localizations": {
         "en": {
@@ -356277,6 +356254,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "随时关闭即可恢复草稿与附件自动展开为卡片的默认样式，已有草稿与附件均会保留。"
+          }
+        }
+      }
+    },
+    "More Actions… [Inline Quote]" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "More Actions…"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "その他の操作…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更多操作…"
           }
         }
       }

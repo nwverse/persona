@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -228,12 +227,6 @@ func (h *styleHost) SavedProfile(context.Context) (knowledge.SavedProfileView, b
 func (h *styleHost) RecordingRetention() knowledge.RecordingRetentionView {
 	return knowledge.NewRecordingRetentionView(0, 0, 0)
 }
-
-func (h *styleHost) PurposeModel(string) *ai.Client { return nil }
-
-func (h *styleHost) TranscriptionReadyCached() bool { return false }
-
-func (h *styleHost) EveningClock() (int, int) { return 0, 0 }
 
 func newOwnerStyleHub(t *testing.T) (*inboxHub, *kb.Engine, *ownerStyleMemLedgerStore) {
 	t.Helper()

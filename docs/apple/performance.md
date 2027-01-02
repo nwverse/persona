@@ -214,6 +214,10 @@ in one place, move that read into a small child view. Actions read unobserved va
   number derived from a collection is worked out where the collection lands, compared, and written only when it differs
   (`InboxStore.needsYou`, `NavigationCounts.Answer`); its readers never touch the collection, not even for `count`.
 
+- Fixed before: `SessionListModel` published the counts' revision and a generation with every answer, so an answer that
+  changed no row and no number still ran whoever draws the counts. Both are kept unobserved now; only the numbers are
+  observed (#53196).
+
 - Fixed before: three reads that made whole pages run on every switch between Assistant and Agents, where nothing they
   draw changes (#5438, measured with `-perfCounts YES`, bodies per switch):
   - `AgentsList`'s body worked out whether the list is out of sight from `model.selectedTab`, the strip's `moving` and

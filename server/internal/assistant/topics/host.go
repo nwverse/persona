@@ -35,7 +35,8 @@ import (
 
 // Host is what the topics take from the rest of the assistant: the platform's base and routes, and what they ask of
 // the root Service (docs/server/architecture.md "The assistant root package"). Direct subpackage collaborators
-// (logicalhistory, models, meetingbook) are wired at construction via WithCollaborators.
+// (logicalhistory, models, meetingbook) and read-only policy/projection readers are wired at construction via
+// BridgeOption helpers.
 type Host interface {
 	platform.Base
 	platform.Routes
@@ -48,32 +49,12 @@ type Host interface {
 	HistoryEligible(ctx context.Context, machine string, sid string) bool
 	// HistorySession is machine's session sid as it lists it; false when it lists none (Service.historySession).
 	HistorySession(ctx context.Context, machine string, sid string) (proto.Session, bool)
-	// IsBackgroundSession says whether id is a background conversation (Service.isBackgroundSession).
-	IsBackgroundSession(ctx context.Context, id string) bool
 	// NoteSpace notes the space machine's conversation id runs in, from its listed row or as the main
 	// conversation's; false when it is neither (Service.conversationTopicNoteSpace).
 	NoteSpace(ctx context.Context, machine string, id string, row proto.Session, listed bool) bool
-	// Persistent says whether the board of machine's conversation id outlives the conversation
-	// (Service.conversationTopicBoardPersistent).
-	Persistent(ctx context.Context, machine string, id string) bool
-	// RecoverySpace is the space a compaction recovery hook belongs to; false when the topics stay out of it
-	// (Service.conversationTopicsRecoverySpace).
-	RecoverySpace(ctx context.Context, p assistantwire.ContextParams) (string, bool)
-	// RequestMachine is the machine a request's conversation id runs on (Service.conversationTopicRequestMachine).
-	RequestMachine(ctx context.Context, id string) string
-	// SourceExecutionIdentity identifies the session's original engine and observed launcher for adoption,
-	// falling back to the configured launcher (with an empty launcher) when the listed session has no usable identity.
-	SourceExecutionIdentity(ctx context.Context, machine string, row proto.Session, listed bool) (engine, launcher string)
 	// SpaceConversationOnMachine is conversation id on machine, within the space in names
 	// (Service.spaceConversationOnMachine).
 	SpaceConversationOnMachine(ctx context.Context, machine string, id string, in *string) (proto.Session, error)
-	// TodoJourney is the journey of the to-do todoID, which a topic links (Service.conversationTopicTodoJourney).
-	TodoJourney(ctx context.Context, todoID string) (topicprogress.JourneyInput, error)
-	// TodoOpen says whether the to-do todoID, which a topic links, is neither merged nor cancelled
-	// (Service.conversationTopicTodoOpen).
-	TodoOpen(ctx context.Context, todoID string) bool
-	// TodoViews are the views of the to-dos the topics link, by id (Service.conversationTopicTodoViews).
-	TodoViews(ctx context.Context, topics []db.AssistantConversationTopicRow) map[string]assistantwire.ConversationTopicTodoProjection
 }
 
 // LogicalStore is the logical conversation store the topics' history reads take.
@@ -82,15 +63,23 @@ type LogicalStore = ports.LogicalConversationStore
 // Component is the topics on a Host, with the state the Service held before the move: the change events waiting to
 // be told, the organization's workers, and the model a test may supply.
 type Component struct {
-	host        Host
-	bridge      *memorybridge.Service
-	spaceDomain func(context.Context, string) string
-	outward     func(context.Context, string, string) bool
-	logicalOf   func() *logicalhistory.Component
-	modelsOf    func() *models.Component
-	guestsOf    func() *meetingbook.Port
-	assistantID func() string
-	feedbackSem chan struct{}
+	host            Host
+	bridge          *memorybridge.Service
+	spaceDomain     func(context.Context, string) string
+	outward         func(context.Context, string, string) bool
+	logicalOf       func() *logicalhistory.Component
+	modelsOf        func() *models.Component
+	guestsOf        func() *meetingbook.Port
+	assistantID     func() string
+	defaultLauncher func(context.Context) string
+	todoOpenFn      func(context.Context, string) bool
+	todoJourneyFn   func(context.Context, string) (topicprogress.JourneyInput, error)
+	todoViewsFn     func(context.Context, []db.AssistantConversationTopicRow) map[string]assistantwire.ConversationTopicTodoProjection
+	requestMachFn   func(context.Context, string) string
+	persistentFn    func(context.Context, string, string) bool
+	recoverySpaceFn func(context.Context, assistantwire.ContextParams) (string, bool)
+	backgroundFn    func(context.Context, string) bool
+	feedbackSem     chan struct{}
 	// feedbackWG joins the bounded asynchronous topic-close writes in tests;
 	// production never waits on it from a request path.
 	feedbackWG sync.WaitGroup
@@ -120,15 +109,23 @@ func New(h Host, opts ...BridgeOption) *Component {
 		}
 	}
 	return &Component{
-		host:        h,
-		bridge:      newMemoryBridge(h, cfg),
-		spaceDomain: cfg.spaceDomain,
-		outward:     cfg.outwardReader,
-		logicalOf:   cfg.logicalOf,
-		modelsOf:    cfg.modelsOf,
-		guestsOf:    cfg.guestsOf,
-		assistantID: cfg.assistantID,
-		feedbackSem: make(chan struct{}, feedbackConcurrentMost),
+		host:            h,
+		bridge:          newMemoryBridge(h, cfg),
+		spaceDomain:     cfg.spaceDomain,
+		outward:         cfg.outwardReader,
+		logicalOf:       cfg.logicalOf,
+		modelsOf:        cfg.modelsOf,
+		guestsOf:        cfg.guestsOf,
+		assistantID:     cfg.assistantID,
+		defaultLauncher: cfg.defaultLauncher,
+		todoOpenFn:      cfg.todoOpen,
+		todoJourneyFn:   cfg.todoJourney,
+		todoViewsFn:     cfg.todoViews,
+		requestMachFn:   cfg.requestMachine,
+		persistentFn:    cfg.persistent,
+		recoverySpaceFn: cfg.recoverySpace,
+		backgroundFn:    cfg.backgroundSession,
+		feedbackSem:     make(chan struct{}, feedbackConcurrentMost),
 	}
 }
 
@@ -143,4 +140,46 @@ func WithCollaborators(
 	return func(cfg *bridgeConfig) {
 		cfg.logicalOf, cfg.modelsOf, cfg.guestsOf, cfg.assistantID = logical, modelsOf, guests, assistantID
 	}
+}
+
+// WithDefaultLauncher supplies the configured default launcher name used when adopting a session without an observed
+// engine identity. Omitting it falls back to an empty launcher (Claude Code default).
+func WithDefaultLauncher(defaultLauncher func(context.Context) string) BridgeOption {
+	return func(cfg *bridgeConfig) { cfg.defaultLauncher = defaultLauncher }
+}
+
+// WithTodoProjections wires read-only to-do projection readers (open check, canonical journey input, and board views)
+// onto Component at construction. Omitted or nil readers fail closed.
+func WithTodoProjections(
+	open func(context.Context, string) bool,
+	journey func(context.Context, string) (topicprogress.JourneyInput, error),
+	views func(context.Context, []db.AssistantConversationTopicRow) map[string]assistantwire.ConversationTopicTodoProjection,
+) BridgeOption {
+	return func(cfg *bridgeConfig) {
+		cfg.todoOpen, cfg.todoJourney, cfg.todoViews = open, journey, views
+	}
+}
+
+// WithBoardPolicy wires read-only board routing and persistence readers (request machine and whether a board outlives
+// its conversation) onto Component at construction. Omitted or nil readers fail closed (empty machine, non-persistent).
+func WithBoardPolicy(
+	requestMachine func(context.Context, string) string,
+	persistent func(context.Context, string, string) bool,
+) BridgeOption {
+	return func(cfg *bridgeConfig) {
+		cfg.requestMachine, cfg.persistent = requestMachine, persistent
+	}
+}
+
+// WithRecoverySpace wires the compaction-recovery space resolver onto Component at construction.
+// Omitting it or passing nil fails closed ("", false) so recovery entries are never injected into an unknown space.
+func WithRecoverySpace(recoverySpace func(context.Context, assistantwire.ContextParams) (string, bool)) BridgeOption {
+	return func(cfg *bridgeConfig) { cfg.recoverySpace = recoverySpace }
+}
+
+// WithBackgroundSession wires the background-conversation predicate onto Component at construction.
+// Omitting it or passing nil fails closed: memory-bridge forwarding/briefing treats the session as background (denied),
+// while recovery hooks do not suppress solely on background status (still gated by RecoverySpace).
+func WithBackgroundSession(isBackground func(context.Context, string) bool) BridgeOption {
+	return func(cfg *bridgeConfig) { cfg.backgroundSession = isBackground }
 }

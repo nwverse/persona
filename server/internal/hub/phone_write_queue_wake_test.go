@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/phonewrite/phonewritestore"
 	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -65,7 +66,7 @@ func TestPhoneWriteQueueReturnsWhileWakePushWaits(t *testing.T) {
 	// APNs is still blocked here. The receipt must not wait for push acceptance or a phone connection.
 	select {
 	case got := <-result:
-		var row db.PhoneWrite
+		var row phonewritestore.PhoneWrite
 		if got.IsError || json.Unmarshal([]byte(textOf(got)), &row) != nil || row.ID == "" || row.State != "queued" {
 			t.Fatalf("enqueue while push waits = %+v", got)
 		}
@@ -81,21 +82,21 @@ func TestPhoneWriteQueueReturnsWhileWakePushWaits(t *testing.T) {
 
 // Only admission is faked here so synctest can settle every wake goroutine and advance the throttle clock.
 type phoneWakeAdmissionStore struct {
-	Store
+	*primaryQueueStore
 	err error
 }
 
-func (s *phoneWakeAdmissionStore) EnqueuePhoneWrite(_ context.Context, id, tool string, args json.RawMessage) (*db.PhoneWrite, error) {
+func (s *phoneWakeAdmissionStore) EnqueuePhoneWrite(_ context.Context, id, tool string, args json.RawMessage) (*phonewritestore.PhoneWrite, error) {
 	if s.err != nil {
 		return nil, s.err
 	}
-	return &db.PhoneWrite{ID: id, Tool: tool, Args: args, State: "queued"}, nil
+	return &phonewritestore.PhoneWrite{ID: id, Tool: tool, Args: args, State: "queued"}, nil
 }
 
 func phoneWakeTestHub(t *testing.T, configured bool) (*Hub, *fleetPushSink, *phoneWakeAdmissionStore) {
 	t.Helper()
 	h := newTestHub(t)
-	store := &phoneWakeAdmissionStore{Store: newMeshStore()}
+	store := &phoneWakeAdmissionStore{primaryQueueStore: &primaryQueueStore{meshStore: newMeshStore()}}
 	h.store = store
 	sink := &fleetPushSink{}
 	setRelay(h, sink)

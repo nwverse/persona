@@ -607,7 +607,7 @@ func (c *Component) kbExtensionUpdateRPC(ctx context.Context, env assistantwire.
 		if err != nil {
 			return nil, kbRPCError(err)
 		}
-		if kbEntityHiddenForGrant(e, c.host.ExtensionGrant(ctx, env.Extension), update.Kind.String(), update.ID.String()) {
+		if kbEntityHiddenForGrant(e, c.extensionGrant(ctx, env.Extension), update.Kind.String(), update.ID.String()) {
 			return nil, kbRPCError(kb.ErrNotFound)
 		}
 	}

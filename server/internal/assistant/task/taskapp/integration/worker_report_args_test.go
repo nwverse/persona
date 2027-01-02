@@ -8,7 +8,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -89,13 +88,12 @@ func TestWorkerReportDeadLetterArguments(t *testing.T) {
 		{"watch shell with invalid timestamp", done + strings.Replace(watchShell, "0001-01-01T00:00:00Z", "not-a-time", 1), "watch is allowed only on a blocked report", false, false},
 		{"nonempty watch pattern", done + strings.Replace(watchMinimums, `"match":""`, `"match":"Ready"`, 1), "watch is allowed only on a blocked report", false, false},
 		{"nondefault watch exit code", done + strings.Replace(watchShell, `"exit_code":0`, `"exit_code":1`, 1), "watch is allowed only on a blocked report", false, false},
-		{"progress with actual finding", working + handoffShell + finding, "investigation findings are for", false, false},
 		{"partial handoff", `"kind":"blocked","handoff_receipt":{"id":"example"}`, "a handoff receipt requires the originating to-do and handoff ID", false, false},
 		{"invalid criterion", working + `,"criteria":[{"number":0,"state":"met","evidence":"Example"}]`, "criteria: number must be", false, false},
 		{"invalid report receipt time", working + `,"report_id":"00000000-0000-4000-8000-000000000001","reported_at":""`, "invalid report receipt identity", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			database, svc, report := workerReportFixture(t, tc.wantFinding)
+			_, svc, report := workerReportFixture(t, tc.wantFinding)
 			checkWorkerReport(t, report(tc.fields), tc.wantErr)
 			if tc.wantErr != "" {
 				return
@@ -106,36 +104,7 @@ func TestWorkerReportDeadLetterArguments(t *testing.T) {
 			if len(got.Todos) != 1 || (got.Todos[0].WaitState != nil) != tc.wantWait {
 				t.Fatalf("task state = %+v, want wait present: %t", got, tc.wantWait)
 			}
-			if tc.wantFinding {
-				ledger := workerReportLedger(t, database)
-				var findings struct{ Items []struct{ ID string } }
-				if err := json.Unmarshal(ledger.InvestigationFindings, &findings); err != nil || len(findings.Items) != 1 || findings.Items[0].ID != "finding-1" {
-					t.Fatalf("finding not recorded: %s (%v)", ledger.InvestigationFindings, err)
-				}
-			}
 		})
-	}
-}
-
-func TestWorkerReportExplicitEmptyFindings(t *testing.T) {
-	database, svc, report := workerReportFixture(t, true)
-	const done = `"kind":"done","phase":"done"`
-	checkWorkerReport(t, report(done), "findings_required")
-	checkWorkerReport(t, report(done+`,"findings":null`), "findings_required")
-	checkWorkerReport(t, report(done+`,"findings":[],"handoff_receipt":{}`), "")
-	ledger := workerReportLedger(t, database)
-	var findings struct {
-		Version uint64
-		Items   []json.RawMessage
-	}
-	if err := json.Unmarshal(ledger.InvestigationFindings, &findings); err != nil || findings.Version == 0 || len(findings.Items) != 0 {
-		t.Fatalf("clean report not recorded: %s (%v)", ledger.InvestigationFindings, err)
-	}
-	view := request[struct {
-		Todos []todobook.Todo `json:"todos"`
-	}](t, svc, "GET", "/api/v1/todos", "full", nil, 200)
-	if len(view.Todos) != 1 || view.Todos[0].Phase != assistantwire.TaskPhaseDone {
-		t.Fatalf("completion phase not recorded: %+v", view)
 	}
 }
 

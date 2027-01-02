@@ -24,10 +24,9 @@ func (s *Component) codeModeGuidanceAllowed(ctx context.Context, machine, id str
 	if known && (!c.Assistant || RuntimeLacks(c) || !exttools.CodeModeOriginAllowed(c.Origin)) || !known && role == assistantwire.SupervisionRoleNone {
 		return false
 	}
-	guest, err := s.host.GuestOf(ctx, machine, id)
-	if err != nil || guest || s.host.RunsScheduledTask(ctx, id) {
+	ident, err := s.host.ConversationIdentity(ctx, machine, id)
+	if err != nil || ident.guest || ident.scheduled || ident.originErr != nil {
 		return false
 	}
-	origin, _, _, _, err := s.host.ConversationOriginOf(ctx, machine, id)
-	return err == nil && exttools.CodeModeOriginAllowed(origin)
+	return exttools.CodeModeOriginAllowed(ident.origin)
 }

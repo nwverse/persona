@@ -483,8 +483,8 @@ func (u *extensionUpgrades) candidateIn(p *extension.Extension, l i18n.Lang) (up
 	}
 	// A pending grant leaves only the explicit handoff. A package refused meanwhile is no candidate, but the owner is told.
 	decision := u.h.extensions.handoffDecision(p, m)
-	individual := len(decision.services) > 0
-	manual := fromBuiltin && (pending || individual) && decision.block == nil && u.h.builtinMarketUpgradePolicy(rec, e, false)
+	consentOrphan := u.h.extensions.reg.Orphan(p.Record.ID) != nil && u.h.builtinHandoffHold(p) == upgradeNeedsConsent && u.h.builtinMarketUpgradePolicy(rec, e, true, true)
+	individual, manual := len(decision.services) > 0 || consentOrphan, fromBuiltin && decision.block == nil && (consentOrphan || (pending || len(decision.services) > 0) && u.h.builtinMarketUpgradePolicy(rec, e, false))
 	if fromBuiltin && !manual && (decision.block != nil || !u.h.builtinAutoMarketUpgrade(rec, e)) {
 		if pending {
 			up.State, up.AddedPermissions = upgradeNeedsConsent, extension.AddedWith(l, p.Full, p.PendingBuiltin, u.h.extensions.reg.SavedConfig(p))

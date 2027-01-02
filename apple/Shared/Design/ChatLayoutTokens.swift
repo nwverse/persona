@@ -11,14 +11,31 @@ nonisolated extension Theme {
         static let foldCharacters = 240
     }
 
-    /// Inline pinned action icons under a chat message (`MessagePinnedActions`, `PinnedReactionPicker`, #53047):
-    /// restrained metadata-scale icons paired with a full `Theme.Size.tapTarget` hit area.
+    /// Inline pinned action icons under a chat message (`MessagePinnedActions`, `PinnedReactionPicker`, #53047, #53284):
+    /// restrained metadata-scale icons arranged in compact horizontal slots with a downward-biased 44 pt vertical touch
+    /// area so adjacent icons stay tight without overlapping horizontally or stealing long-presses from the last line of text.
     enum MessageActionIcon {
         /// Symbol font level matching message metadata lines (`Theme.Font.caption`, 13 pt `.footnote` at default size).
         static let font = Theme.Font.caption
         /// Compact SF Symbol scale so action icons stay quieter than message body copy while scaling with Dynamic Type.
         static let scale: Image.Scale = .small
-        /// Minimum square touch target for each action button (`Theme.Size.tapTarget`, 44 pt).
+        /// Compact visual button slot width & height (`Theme.Size.iconL`, 26 pt at default Dynamic Type, scaling up with text)
+        /// so adjacent ~14 pt icons sit ~11–12 pt apart instead of 30 pt apart.
+        static let slotWidth = Theme.Size.iconL
+        static let slotHeight = Theme.Size.iconL
+        /// Spacing between adjacent compact action slots (`Theme.Space.flush`, 0 pt — zero dead gap and zero horizontal hit overlap).
+        static let spacing = Theme.Space.flush
+        /// Optical outer-edge inset pulled flush with message text / bubble edges (`Theme.Space.sm`, 6 pt).
+        static let edgeInset = Theme.Space.sm
+        /// Gap between the compact action strip and inline timestamp/cost metadata (`Theme.Space.s`, 8 pt).
+        static let metadataSpacing = Theme.Space.s
+        /// Compact vertical gap above the action / merged footer row under a message (`Theme.Space.xs`, 4 pt).
+        static let topSpacing = Theme.Space.xs
+        /// Downward-biased vertical hit-target outsets (`Theme.Space.xxs` 2 pt top + `Theme.Space.l` 16 pt bottom):
+        /// `slotHeight (26) + 2 + 16 = 44 pt` (`Theme.Size.tapTarget`) while leaving a 2 pt buffer below the message's last line.
+        static let hitTopOutset = Theme.Space.xxs
+        static let hitBottomOutset = Theme.Space.l
+        /// Minimum vertical touch target for each action button (`Theme.Size.tapTarget`, 44 pt).
         static let tapTarget = Theme.Size.tapTarget
     }
 

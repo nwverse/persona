@@ -6,6 +6,7 @@ package kb
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -786,12 +787,12 @@ func (s *Store) ProjectStrict(slug string) (*Project, bool, error) {
 	return &p, true, nil
 }
 
-func (s *Store) PutProject(p *Project) error {
+func (s *Store) PutProject(p *Project, callCtx ...context.Context) error {
 	if err := validateSummaryPolicy(p.SummaryPolicy); err != nil {
 		return err
 	}
 	p.Updated = time.Now().UTC()
-	return s.putEntity(KindProject, p.Slug, p, &p.Tagging, false)
+	return s.putEntityContext(callbackOrigin(callCtx), KindProject, p.Slug, p, &p.Tagging, false)
 }
 
 func (s *Store) Item(kind, id string) (*Item, bool) {
@@ -884,8 +885,8 @@ func (s *Store) Summary(kind, id string) string {
 	return string(raw)
 }
 
-func (s *Store) PutSummary(kind, id, text string) error {
-	return s.putSummary(kind, id, text, false)
+func (s *Store) PutSummary(kind, id, text string, callCtx ...context.Context) error {
+	return s.saveSummaryContext(callbackOrigin(callCtx), kind, id, text, false, true)
 }
 
 // Match only explicit main-chat headers. A date or time alone may be part of the update.
@@ -1015,6 +1016,12 @@ func (s *Store) scanLog(slug string, f func(line []byte) bool) {
 	_, _ = s.settleLogLocked(slug)
 	s.unlockArchive()
 	s.leaveContextDefer()
+	s.scanSettledLog(slug, f)
+}
+
+// scanSettledLog reads a timeline whose zone has already been settled. Callers
+// holding metaMu use it to avoid reacquiring the archive locks through scanLog.
+func (s *Store) scanSettledLog(slug string, f func(line []byte) bool) {
 	stopped := false
 	visit := func(line []byte) bool {
 		if !f(line) {

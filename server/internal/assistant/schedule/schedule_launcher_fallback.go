@@ -238,7 +238,10 @@ func (c *Component) escalateFailure(ctx context.Context, h LauncherFallbackHost,
 // configured order. When tier is empty, the assistant's current default launcher ("assistant" purpose) is preferred
 // first, followed by deduplicated candidates from the default collaboration role.
 func (c *Component) FallbackLaunchers(ctx context.Context, tier, machine string) []assistantwire.ModelBinding {
-	m := c.host.Models()
+	m := c.modelsComp()
+	if m == nil {
+		return nil
+	}
 	var candidates []models.TierCandidate
 	roleName := tier
 	if tier == "" {

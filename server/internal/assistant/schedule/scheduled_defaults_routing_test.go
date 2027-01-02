@@ -182,6 +182,8 @@ func scheduledDefaultsDispatchFixture(t *testing.T) (*Component, *hubST, *schedu
 		"fast": {Launcher: "sched-cli", Model: "tier-model", Effort: "low"},
 	}, nil)
 	base.host.(*hostST).serviceHostStub = serviceHostStub{Host: h}
+	base.prepareWorkoutRunFn = h.PrepareWorkoutRun
+	base.retargetFormerMainTaskFn = h.RetargetFormerMainTask
 	return base, f, h
 }
 
@@ -224,7 +226,7 @@ func TestScheduleDefaultAndWorkoutDefaultRuntimeRouting(t *testing.T) {
 	if own, err := c.HasOwnModel(ctx, workout); err != nil || !own {
 		t.Fatalf("HasOwnModel(workout) set = %v, %v, want true", own, err)
 	}
-	if mainB, err := c.host.Models().ResolveModel(ctx, "assistant"); err != nil || mainB.Provider != "launcher.main-cli" || mainB.Model != "main-model" {
+	if mainB, err := c.modelsComp().ResolveModel(ctx, "assistant"); err != nil || mainB.Provider != "launcher.main-cli" || mainB.Model != "main-model" {
 		t.Fatalf("main chat binding changed: %+v, %v", mainB, err)
 	}
 
@@ -309,7 +311,7 @@ func TestScheduleDefaultAndWorkoutDefaultRuntimeRouting(t *testing.T) {
 
 	// 5. When the existing Health chat already carries a matching model_pick, the workout report continues in it.
 	seeded := proto.Session{MachineID: "server", SessionID: "health-workout-chat", Assistant: true, Cwd: "/health", Launcher: "workout-cli", Model: "workout-model", Effort: "medium", Space: identity.SpaceHealth}
-	c.host.Models().KeepStartPick(ctx, &seeded, "workout-cli", "workout-model", "medium", "", "", true)
+	c.modelsComp().KeepStartPick(ctx, &seeded, "workout-cli", "workout-model", "medium", "", "", true)
 	f.setSessions("server", seeded)
 	h.mu.Lock()
 	h.workoutRef = assistantwire.SessionRef{MachineID: "server", SessionID: "health-workout-chat"}
@@ -449,7 +451,7 @@ func TestTaskModelBaselineUsesScheduledDefaultPurpose(t *testing.T) {
 		if err := cCompat.SetTaskModel(ctx, created.ID, nil, &agyModel, nil); err != nil {
 			t.Fatalf("SetTaskModel(gemini-test-pro) failed: %v", err)
 		}
-		rec, err := cCompat.host.Models().ModelRecord(ctx, "task."+created.ID)
+		rec, err := cCompat.modelsComp().ModelRecord(ctx, "task."+created.ID)
 		if err != nil || rec.Binding.Provider != "launcher.agy" || rec.Binding.Model != "gemini-test-pro" {
 			t.Fatalf("saved model-only record = %+v, err=%v; want launcher.agy/gemini-test-pro", rec, err)
 		}
@@ -554,7 +556,7 @@ func TestWorkoutSessionMatchesBindingResolvedModels(t *testing.T) {
 			Effort:    effort,
 			Space:     identity.SpaceHealth,
 		}
-		c.host.Models().KeepStartPick(ctx, &sess, launcher, model, effort, "", "", true)
+		c.modelsComp().KeepStartPick(ctx, &sess, launcher, model, effort, "", "", true)
 	}
 
 	t.Run("launcher-only binding compares resolved launcher default model", func(t *testing.T) {
@@ -611,10 +613,10 @@ func TestScheduledDefaultEffortOnlyInheritsLauncherRecovery(t *testing.T) {
 		t.Helper()
 		c, f, h := scheduledDefaultsDispatchFixture(t)
 		// Last-seen discovery records gone-cli as codex so MainChatLauncherKind knows its agent kind after disappearance.
-		c.host.Models().ModelsConfigState().Zshrc = map[string][]proto.Launcher{
+		c.modelsComp().ModelsConfigState().Zshrc = map[string][]proto.Launcher{
 			"server": {{Name: "gone-cli", Source: "zshrc", Agent: "codex"}},
 		}
-		c.host.Models().ModelsConfigState().ZshrcSync = map[string]models.LauncherSync{}
+		c.modelsComp().ModelsConfigState().ZshrcSync = map[string]models.LauncherSync{}
 		f.mu.Lock()
 		f.hello.Models.LauncherRecovery = map[string]assistantwire.LauncherRecovery{
 			"server": {WaitSeconds: 1, Fallbacks: map[string][]string{"gone-cli": {"sched-cli"}}},

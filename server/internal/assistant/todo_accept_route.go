@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -39,8 +40,8 @@ func (s *Service) todoAcceptRoute() {
 			return
 		}
 		ctx := withOwnerDecisionAnswer(r.Context())
-		if ownerFindingDropRequest(r) {
-			ctx = context.WithValue(withOwnerFindingDrop(ctx), ownerDecisionCardKey{}, true)
+		if lifecycleapi.OwnPersonFullDevice(r) {
+			ctx = context.WithValue(ctx, ownerDecisionCardKey{}, true)
 		}
 		if strings.TrimSpace(r.Header.Get(ExtensionHeader)) != "" {
 			ctx = approvaldurable.WithoutCompositeOneShot(ctx)
@@ -59,7 +60,7 @@ func (s *Service) todoAcceptRoute() {
 		}
 		var ok bool
 		if ctx, ok = permconfirm.ParseRouteExecution(ctx, in.ExecutionMode, in.ExecutionRevision,
-			in.Option == "" || in.Response != "" || in.Answers != nil || isAskTodo(r.PathValue("id")) || !ownerFindingDropRequest(r),
+			in.Option == "" || in.Response != "" || in.Answers != nil || isAskTodo(r.PathValue("id")) || !lifecycleapi.OwnPersonFullDevice(r),
 			func() { writeTypedNothing(w, http.StatusBadRequest, "", errDecisionOption) }); !ok {
 			return
 		}
@@ -111,10 +112,6 @@ func (s *Service) todoAcceptRoute() {
 			writeTypedNothing(w, http.StatusConflict, "execution_permission_changed", err)
 			return
 		}
-		if errors.Is(err, errFindingDropOwnerRequired) {
-			writeTypedNothing(w, http.StatusBadGateway, "accept_not_taken", err)
-			return
-		}
 		if errors.Is(err, errCloseNotConfirmed) {
 			writeTypedNothing(w, http.StatusUnprocessableEntity, "todo_close_not_confirmed", err)
 			return
@@ -154,12 +151,6 @@ func (s *Service) todoAcceptRoute() {
 		if errors.Is(err, acceptance.ErrStore) { // nothing accepted: the button works again once the store answers
 			s.logf("task %s: acceptance store failure: %v", r.PathValue("id"), err)
 			writeTypedNothing(w, http.StatusServiceUnavailable, "todo_accept_store_unavailable", i18n.Err("assistant-reports.accept_store_unavailable"))
-			return
-		}
-		if isInvestigationGuardError(err) {
-			// Unconfirmed or open investigation findings block closing the task, not Agent delivery.
-			// Use 422 so older apps keep the button retryable (unlike 409) and do not show a 502 delivery failure.
-			writeTypedNothing(w, http.StatusUnprocessableEntity, "investigation_findings_pending", err)
 			return
 		}
 		if delivered := writeDelivered(err); err != nil && delivered != "none" {
@@ -216,7 +207,7 @@ func (s *Service) todoAcceptRoute() {
 			reply.Delivered, reply.Reason = "none", decisionNotDeliveredReason(result.undelivered, s.models().RequestCtxLang(r.Context()))
 		} else if result.supervisorHandled {
 			reply.Delivered = "none"
-			reply.Reason = i18n.T(s.models().RequestCtxLang(r.Context()), "assistant-reports.finding_drop_for_supervisor")
+			reply.Reason = i18n.T(s.models().RequestCtxLang(r.Context()), "assistant-reports.verdict_taken_supervisor")
 		}
 		apierr.WriteJSON(w, reply)
 	})

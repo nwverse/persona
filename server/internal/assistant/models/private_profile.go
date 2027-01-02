@@ -86,7 +86,7 @@ func (c *Component) unswitchedRow(ctx context.Context, machine, sid string) (pro
 	if !known || !c.keepsProfile(ctx, row.Launcher) {
 		return proto.Session{}, false
 	}
-	switched, err := c.host.LogicalPickConversation(ctx, machine, sid)
+	switched, err := c.logicalPickConversation(ctx, machine, sid)
 	return row, err == nil && switched == nil
 }
 

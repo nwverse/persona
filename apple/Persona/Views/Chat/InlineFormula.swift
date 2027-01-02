@@ -68,6 +68,34 @@ nonisolated enum InlineFormula {
         return image(kept, scale: snapshot.scale, baselinePixels: rows.baselineFromBottom)
     }
 
+    /// One formula cut out of `snapshot`, a picture of the page's `sheet` with several (`MarkdownRenderer.drawTogether`), as
+    /// it is drawn alone. Its pixels are its own: a crop would keep the whole sheet in memory for as long as the formula.
+    static func cut(_ drawing: MarkdownRenderer.Drawing, from snapshot: UIImage, of sheet: CGRect) -> UIImage? {
+        guard let cg = snapshot.cgImage, sheet.width > 0, sheet.height > 0 else { return nil }
+        let perUnit = CGFloat(cg.width) / sheet.width // pixels per unit of the page (a point on the iPhone)
+        let pixels = CGRect(x: (drawing.rect.minX - sheet.minX) * perUnit, y: (drawing.rect.minY - sheet.minY) * perUnit,
+                            width: drawing.rect.width * perUnit, height: drawing.rect.height * perUnit).integral
+        guard let part = cg.cropping(to: pixels) else { return nil }
+        let own = UIImage(cgImage: part, scale: snapshot.scale, orientation: .up)
+        let formula = drawing.line.flatMap { cropped(own, rect: drawing.rect, line: $0) } ?? own.withRenderingMode(.alwaysTemplate)
+        guard let kept = formula.cgImage, let copy = copied(kept) else { return formula }
+        guard let baseline = formula.baselineOffsetFromBottom else {
+            return UIImage(cgImage: copy, scale: formula.scale, orientation: .up).withRenderingMode(.alwaysTemplate)
+        }
+        return image(copy, scale: formula.scale, baselinePixels: baseline * formula.scale)
+    }
+
+    /// The same pixels in memory of their own.
+    private static func copied(_ cg: CGImage) -> CGImage? {
+        guard let context = CGContext(data: nil, width: cg.width, height: cg.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        context.setBlendMode(.copy)
+        context.interpolationQuality = .none
+        context.draw(cg, in: CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
+        return context.makeImage()
+    }
+
     /// A formula's picture: a template, so it takes the words' color, with its baseline `baselinePixels` above its bottom.
     static func image(_ cg: CGImage, scale: CGFloat, baselinePixels: CGFloat) -> UIImage {
         UIImage(cgImage: cg, scale: scale, orientation: .up)
@@ -214,7 +242,7 @@ nonisolated struct InlineFormulaBaselines: TextRenderer {
 extension InlineFormula {
     /// Whether text may hold an inline formula: a `$` or a `\(` (a price too). For text still being written, which is not
     /// rewritten yet; a written message asks its Markdown (`AssistantRowText.drawsFormulas`).
-    static func mayBeIn(_ text: String) -> Bool { text.contains("$") || text.contains("\\(") }
+    nonisolated static func mayBeIn(_ text: String) -> Bool { text.contains("$") || text.contains("\\(") }
 
     /// Tenth-of-a-point reload identity for inline formulas at `typeSize`, matching `MarkdownRenderer.key`'s point
     /// quantization so identical rendered point sizes reuse one identity without redundant reloads (#36114).
@@ -224,7 +252,7 @@ extension InlineFormula {
 
     /// Deduplicated TeX sources of `persona-math:` inline images in `markdown`, ignoring inline code spans.
     /// Fast-paths to `[]` without scanning when `markdown` does not contain the math scheme.
-    static func sources(in markdown: String) -> [String] {
+    nonisolated static func sources(in markdown: String) -> [String] {
         let schemePrefix = MathMarkdown.scheme + ":"
         guard markdown.contains(schemePrefix) else { return [] }
         let scalars = Array(markdown.unicodeScalars)
