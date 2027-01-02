@@ -22,7 +22,7 @@ func (e *Engine) commitProjectContext(ctx context.Context, snapshot *Project, in
 		return err
 	}
 	s := e.Store
-	defer s.DeferContextCallbacks(ctx)()
+	defer s.DeferContextCallbacks()()
 	s.metaMu.Lock()
 	var current *Project
 	var summaryChanged, metadataChanged bool
@@ -39,7 +39,7 @@ func (e *Engine) commitProjectContext(ctx context.Context, snapshot *Project, in
 			s.notify(KindProject, snapshot.Slug, "metadata")
 		}
 		if summaryChanged || metadataChanged {
-			s.notifyContextPut(KindProject, snapshot.Slug, nil, committedSummary, summaryChanged)
+			s.notifyContextPut(KindProject, snapshot.Slug, nil, committedSummary, summaryChanged, ctx)
 		}
 	}()
 	var ok bool

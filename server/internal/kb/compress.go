@@ -297,7 +297,7 @@ func (e *Engine) recordCompressionFailure(c *Chat, w compressWindow, err error) 
 // ClearStaleCompressBackoff clears persisted compression backoff once on startup for pending chats whose backoff
 // predates compressBackoffRev or was caused by output truncation or a JSON/format decode failure, so backlog chats
 // re-run immediately after a fix or restart.
-func (e *Engine) ClearStaleCompressBackoff() int {
+func (e *Engine) ClearStaleCompressBackoff(callCtx ...context.Context) int {
 	if e.Store.ReadOnly() {
 		return 0
 	}
@@ -326,7 +326,7 @@ func (e *Engine) ClearStaleCompressBackoff() int {
 		cur.CompressRetryAt = time.Time{}
 		cur.CompressFailReason = ""
 		cur.CompressBackoffRev = compressBackoffRev
-		if err := e.Store.putChatCompression(cur); err == nil {
+		if err := e.Store.putChatCompression(cur, callCtx...); err == nil {
 			cleared++
 		}
 		e.Store.chatMu.Unlock()
@@ -338,15 +338,15 @@ func (e *Engine) ClearStaleCompressBackoff() int {
 // putCompressed writes what compression decided for c: the chat is read again under chatMu and only set changes it,
 // so the messages, people and history mode that archiving or a history import (WriteHistory) wrote while the model
 // was called stay. c gets the chat as written. A chat forgotten meanwhile is not written back (false).
-func (e *Engine) putCompressed(c *Chat, set func(cur *Chat)) (bool, error) {
+func (e *Engine) putCompressed(c *Chat, set func(cur *Chat), callCtx ...context.Context) (bool, error) {
 	e.Store.enterContextDefer()
 	defer e.Store.leaveContextDefer()
 	e.Store.chatMu.Lock()
 	defer e.Store.chatMu.Unlock()
-	return e.putCompressedLocked(c, set)
+	return e.putCompressedLocked(c, set, callCtx...)
 }
 
-func (e *Engine) putCompressedLocked(c *Chat, set func(cur *Chat)) (bool, error) {
+func (e *Engine) putCompressedLocked(c *Chat, set func(cur *Chat), callCtx ...context.Context) (bool, error) {
 	if err := e.Store.recoverIngest(c.ID); err != nil {
 		return false, err
 	}
@@ -355,7 +355,7 @@ func (e *Engine) putCompressedLocked(c *Chat, set func(cur *Chat)) (bool, error)
 		return false, nil
 	}
 	set(cur)
-	if err := e.Store.putChatCompression(cur); err != nil {
+	if err := e.Store.putChatCompression(cur, callCtx...); err != nil {
 		return false, err
 	}
 	*c = *cur
@@ -463,7 +463,7 @@ func (e *Engine) CompressWith(ctx context.Context, c *Chat, compressor ChatCompr
 
 // Acquire chatMu before the durable policy lock, as live ingestion does.
 func (e *Engine) commitCompression(ctx context.Context, epoch uint64, write func(func()) error) error {
-	defer e.Store.DeferContextCallbacks(ctx)()
+	defer e.Store.DeferContextCallbacks()()
 	e.Store.chatMu.Lock()
 	defer e.Store.chatMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -491,7 +491,7 @@ func (e *Engine) publishChatDigest(ctx context.Context, c *Chat, w compressWindo
 			mirror()
 		}
 	}()
-	defer e.Store.DeferContextCallbacks(ctx)()
+	defer e.Store.DeferContextCallbacks()()
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 	if _, ok := e.Store.Chat(c.ID); !ok {
@@ -512,7 +512,7 @@ func (e *Engine) writeChatDigest(ctx context.Context, releaseDisk func(), mirror
 	started := *c // the chat as the model read it; c gets what compression decides, and only that is written back
 	now := e.now().UTC()
 	if strings.TrimSpace(d.Summary) != "" {
-		if err := e.Store.PutSummary(KindChat, c.ID, "# "+fresh.Name+"\n\n"+d.Summary); err != nil {
+		if err := e.Store.PutSummary(KindChat, c.ID, "# "+fresh.Name+"\n\n"+d.Summary, ctx); err != nil {
 			return err
 		}
 	}
@@ -566,7 +566,7 @@ func (e *Engine) writeChatDigest(ctx context.Context, releaseDisk func(), mirror
 		}
 		cur.CompressFailures, cur.CompressRetryAt, cur.CompressFailReason = 0, time.Time{}, ""
 		cur.CompressBackoffRev = compressBackoffRev
-	})
+	}, ctx)
 	if err != nil || !written {
 		return err
 	}
@@ -706,7 +706,7 @@ func AutomatedFeed(c *Chat) bool {
 
 // IgnoreNoiseProjects marks projects that only come from chats without people as ignored (the AI once made a
 // project of every app named in store emails). Hand-tagged ones stay. Returns how many changed.
-func (e *Engine) IgnoreNoiseProjects() int {
+func (e *Engine) IgnoreNoiseProjects(callCtx ...context.Context) int {
 	n := 0
 	for _, p := range e.Store.Projects() {
 		if p.Locked || p.Status == "ignored" || !p.Live() || len(p.Chats) == 0 {
@@ -722,7 +722,7 @@ func (e *Engine) IgnoreNoiseProjects() int {
 		if !people {
 			p.Status = "ignored"
 			p.Dirty = false
-			if e.Store.PutProject(p) == nil {
+			if e.Store.PutProject(p, callCtx...) == nil {
 				e.index(KindProject, p.Slug, p.Name, p.Tagging, p.OneLine, p.Updated)
 				n++
 			}
@@ -738,7 +738,7 @@ const tagRev = 1
 // RetagMail queues mail the owner never replied to, tagged under older rules, for one more compression, so the rules
 // reach what is already there (receipts and promotions had come out at relevance 60–75, some from addresses that
 // passed for people). Hand-tagged ones stay. Returns how many were queued.
-func (e *Engine) RetagMail() int {
+func (e *Engine) RetagMail(callCtx ...context.Context) int {
 	n := 0
 	for _, c := range e.Store.Chats() {
 		if c.Kind != "mail" || c.Mine || c.Locked || c.TagRev >= tagRev || c.CompressedAt.IsZero() {
@@ -747,7 +747,7 @@ func (e *Engine) RetagMail() int {
 		written, err := e.putCompressed(c, func(cur *Chat) {
 			cur.CoveredUntil = time.Time{} // read its messages again; the old summary goes in as context
 			cur.Pending = max(cur.Pending, 1)
-		})
+		}, callCtx...)
 		if written && err == nil {
 			n++
 		}

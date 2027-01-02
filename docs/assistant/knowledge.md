@@ -407,8 +407,10 @@ they have no five-second phase deadline, since an interrupted one-time full scan
 retag/backoff maintenance takes disk phases; mixed startup passes release admission before index callbacks.
 Opt-in ContextBackend notifications from these local writes are queued through the existing store deferral mechanism.
 Compression, project commits, pure startup passes and local disk steps flush SPI callbacks only after disk claims and
-mutation locks release. These flushes carry the caller context with a fresh five-second budget per backend call;
-legacy SPI callers keep their existing context behavior. BlobCodec reads and sealed writes remain on the local
+mutation locks release. Context-aware mutations capture their caller context on each queued event, with a fresh
+five-second budget per backend call. Legacy queued events use an independent background context with the same cap;
+the final flusher never applies its context to another writer's events. Direct legacy callbacks keep their existing
+context behavior. BlobCodec reads and sealed writes remain on the local
 persistence paths, including compression and project summary publication.
 Recording retention and the daily prune check host exclusion before admission, then release the claim: these mixed
 operations contain index or provider callbacks and use their existing store mutation locks for consistency. Admission

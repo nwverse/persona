@@ -24,6 +24,9 @@ protocols need an executable state model with replayable seeds, host contention 
 When publishing under the metadata mutex, do not call a timeline reader that reacquires that mutex to settle its
 zone. Settle under the existing metadata/day lock order and read the settled timeline directly. Bound completion
 tests and cover active, archived and rezoned recent activity so a deadlock repair cannot finish a busy project.
+Keep the scan scheduler's retry decision intact at every caller; a phase marker does not imply an immediate retry.
+A shared post-commit queue must capture context on each event, never borrow the final flusher's context. Test a
+canceled scan overlapping a foreground deletion and both flush orders, retaining cancellation only for its own event.
 
 ## Unknown manager capabilities are not disabled modules (#52862)
 

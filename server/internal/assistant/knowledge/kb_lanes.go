@@ -277,17 +277,17 @@ func (c *Component) compressChats(ctx context.Context, e *kb.Engine, writer *cha
 			}
 			err := func() error {
 				defer release()
-				defer e.Store.DeferContextCallbacks(ctx)()
+				defer e.Store.DeferContextCallbacks()()
 				_, end, err := heavydisk.BeginPhase(ctx)
 				if err != nil {
 					return err
 				}
 				defer end()
 				if scans.startupStep == 0 {
-					if n := e.RetagMail(); n > 0 {
+					if n := e.RetagMail(ctx); n > 0 {
 						c.host.Logf("kb: %d mail chat(s) queued to be tagged again under the current rules", n)
 					}
-				} else if n := e.ClearStaleCompressBackoff(); n > 0 {
+				} else if n := e.ClearStaleCompressBackoff(ctx); n > 0 {
 					c.host.Logf("kb: cleared stale compression backoff on %d chat(s) for re-run", n)
 				}
 				return nil
@@ -396,7 +396,7 @@ func (c *Component) kbProjectUpkeep(ctx context.Context, e *kb.Engine, scans *kb
 		}
 		if finishErr != nil {
 			immediate := c.diskRetryImmediately(ctx, kbHeavyProjects, finishErr)
-			scans.ran(now, immediate || errors.Is(finishErr, heavydisk.ErrPhase))
+			scans.ran(now, immediate)
 			return
 		}
 		scans.ran(now, more)

@@ -163,7 +163,7 @@ func (c *Component) heavyDiskStep(ctx context.Context, e *kb.Engine, step string
 	if !ok {
 		return false
 	}
-	defer e.Store.DeferContextCallbacks(ctx)()
+	defer e.Store.DeferContextCallbacks()()
 	defer s.End()
 	f(heavydisk.WithSession(ctx, s))
 	return true

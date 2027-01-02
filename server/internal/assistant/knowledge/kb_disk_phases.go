@@ -37,7 +37,7 @@ func (c *Component) kbStartupPass(ctx context.Context, e *kb.Engine, step int) b
 	if !ok {
 		return false
 	}
-	defer e.Store.DeferContextCallbacks(ctx)()
+	defer e.Store.DeferContextCallbacks()()
 	defer session.End()
 	if step == 1 || step == 5 {
 		session.End()
@@ -48,15 +48,15 @@ func (c *Component) kbStartupPass(ctx context.Context, e *kb.Engine, step int) b
 		// Projects from before keywords existed get them at their next rewrite: the active ones are rewritten now (a
 		// few a run), so their Moments (company feed) posts can be found. Once: a marker in the data directory says it
 		// ran, and later starts mark nothing (kb/moments_link.go).
-		if n := e.SeedKeywords(60 * 24 * time.Hour); n > 0 {
+		if n := e.SeedKeywords(60*24*time.Hour, ctx); n > 0 {
 			c.host.Logf("kb: %d project(s) to be rewritten for their keywords", n)
 		}
 	case 1:
-		if n := e.IgnoreNoiseProjects(); n > 0 {
+		if n := e.IgnoreNoiseProjects(ctx); n > 0 {
 			c.host.Logf("kb: %d project(s) from notifications marked ignored", n)
 		}
 	case 2:
-		if n := e.PruneProjectAliases(); n > 0 {
+		if n := e.PruneProjectAliases(ctx); n > 0 {
 			c.host.Logf("kb: took %d alias(es) off projects: other projects' names, too generic, or past the bound", n)
 		}
 	case 3:

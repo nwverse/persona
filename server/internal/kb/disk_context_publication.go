@@ -8,16 +8,30 @@ import (
 
 // DeferContextCallbacks queues SPI mirrors until the caller releases its disk
 // claim and mutation locks. Register the returned flush before their releases.
-// Legacy callers retain their existing callback context; disk-scoped callers
-// propagate cancellation with a fresh five-second budget for each remote call.
-func (s *Store) DeferContextCallbacks(ctx context.Context) func() {
+// Each event carries its own caller context; the final flusher never lends its
+// context to concurrent writers sharing the queue.
+func (s *Store) DeferContextCallbacks() func() {
 	s.enterContextDefer()
-	return sync.OnceFunc(func() { s.leaveContextDefer(ctx) })
+	return sync.OnceFunc(s.leaveContextDefer)
+}
+
+func callbackOrigin(callCtx []context.Context) context.Context {
+	if len(callCtx) != 0 {
+		return callCtx[0]
+	}
+	return nil
+}
+
+func callbackParent(callCtx []context.Context) context.Context {
+	if ctx := callbackOrigin(callCtx); ctx != nil {
+		return ctx
+	}
+	return context.Background()
 }
 
 func contextCallbackContext(callCtx []context.Context) (context.Context, context.CancelFunc) {
-	if len(callCtx) == 0 {
+	if len(callCtx) == 0 || callCtx[0] == nil {
 		return context.Background(), func() {}
 	}
-	return context.WithTimeout(callCtx[0], 5*time.Second)
+	return context.WithTimeout(callbackParent(callCtx), 5*time.Second)
 }

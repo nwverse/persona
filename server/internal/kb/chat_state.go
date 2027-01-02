@@ -133,7 +133,7 @@ func (e *Engine) FinishProjectsWithError(ctx context.Context, now time.Time, bus
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	defer e.Store.DeferContextCallbacks(ctx)()
+	defer e.Store.DeferContextCallbacks()()
 	projects, _, scanErr := e.scanProjects(ctx, &e.finishScan)
 	if !usableCandidatePage(ctx, scanErr, len(projects)) {
 		return nil, scanErr
@@ -154,7 +154,7 @@ func (e *Engine) FinishProjectsWithError(ctx context.Context, now time.Time, bus
 			continue
 		}
 		e.Store.notify(KindProject, p.Slug, "metadata")
-		e.Store.notifyContextPut(KindProject, p.Slug, nil, "", false)
+		e.Store.notifyContextPut(KindProject, p.Slug, nil, "", false, ctx)
 		e.indexContext(ctx, KindProject, p.Slug, p.Name, p.Tagging, p.OneLine, p.Updated)
 		out = append(out, p.Slug)
 	}

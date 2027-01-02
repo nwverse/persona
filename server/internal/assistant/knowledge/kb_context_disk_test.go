@@ -22,6 +22,56 @@ type diskContextBackend struct {
 	first   atomic.Bool
 }
 
+type expiringFinishScanHost struct {
+	Host
+	clock *diskPhaseClockContext
+	calls int
+}
+
+func (h *expiringFinishScanHost) OpenTodoProjects(context.Context) ([]string, error) {
+	h.calls++
+	if h.calls == 1 {
+		h.clock.expired.Store(true)
+	}
+	return nil, nil
+}
+
+func TestProjectFinishingPhaseTimeoutRespectsScanCadence(t *testing.T) {
+	c, e, log, tool := heavyDiskFixture(t)
+	e.Model = nil
+	old := time.Now().Add(-5 * 24 * time.Hour)
+	if err := e.Store.PutChat(&kb.Chat{ID: "source", Kind: "pr", State: "merged", StateAt: old, LastAt: old}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.PutProject(&kb.Project{Slug: "garden", Name: "Garden", Status: "active", Chats: []string{"source"}}); err != nil {
+		t.Fatal(err)
+	}
+	clock := &diskPhaseClockContext{Context: t.Context()}
+	host := &expiringFinishScanHost{Host: c.host, clock: clock}
+	c.host = host
+	scans := &kbProjectScans{links: time.Now()}
+	c.kbProjectUpkeep(clock, e, scans)
+	if clock.Err() != nil || scans.more || scans.due(scans.last.Add(kbScanEvery-time.Nanosecond)) || !scans.due(scans.last.Add(kbScanEvery)) {
+		t.Fatalf("failed finish scan bypassed cadence: more=%v last=%v parent=%v", scans.more, scans.last, clock.Err())
+	}
+	if log.count("step=project_scan_phase action=yield reason=phase_timeout") != 1 {
+		t.Fatal("failed finish scan did not emit its phase diagnostic")
+	}
+	c.kbProjectUpkeep(clock, e, scans)
+	if host.calls != 1 {
+		t.Fatal("the next kick repeated the failed scan")
+	}
+	clock.expired.Store(false)
+	scans.last = scans.last.Add(-kbScanEvery)
+	c.kbProjectUpkeep(clock, e, scans)
+	p, _ := e.Store.Project("garden")
+	if host.calls != 2 || p.Status != "done" {
+		t.Fatalf("normal-interval retry did not recover: calls=%d status=%s", host.calls, p.Status)
+	}
+	tool.lock()
+	tool.unlock()
+}
+
 func (b *diskContextBackend) PutEntity(ctx context.Context, _ kb.EntityEnvelope) error {
 	if !b.first.CompareAndSwap(false, true) {
 		return ctx.Err()
@@ -68,8 +118,8 @@ func TestContextBackendCallbacksReleaseDiskAndReceiveCaller(t *testing.T) {
 				run = func() { c.kbCompressionLane(ctx, e, &kbCompressionScans{}) }
 			case "local_step":
 				run = func() {
-					c.heavyDiskStep(ctx, e, kbSummaryReceipts, false, func(context.Context) {
-						if err := e.Store.PutProject(&kb.Project{Slug: "garden", Name: "Garden", Status: "active"}); err != nil {
+					c.heavyDiskStep(ctx, e, kbSummaryReceipts, false, func(writeCtx context.Context) {
+						if err := e.Store.PutProject(&kb.Project{Slug: "garden", Name: "Garden", Status: "active"}, writeCtx); err != nil {
 							t.Error(err)
 						}
 					})

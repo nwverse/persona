@@ -6,6 +6,7 @@ package kb
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -786,12 +787,12 @@ func (s *Store) ProjectStrict(slug string) (*Project, bool, error) {
 	return &p, true, nil
 }
 
-func (s *Store) PutProject(p *Project) error {
+func (s *Store) PutProject(p *Project, callCtx ...context.Context) error {
 	if err := validateSummaryPolicy(p.SummaryPolicy); err != nil {
 		return err
 	}
 	p.Updated = time.Now().UTC()
-	return s.putEntity(KindProject, p.Slug, p, &p.Tagging, false)
+	return s.putEntityContext(callbackOrigin(callCtx), KindProject, p.Slug, p, &p.Tagging, false)
 }
 
 func (s *Store) Item(kind, id string) (*Item, bool) {
@@ -884,8 +885,8 @@ func (s *Store) Summary(kind, id string) string {
 	return string(raw)
 }
 
-func (s *Store) PutSummary(kind, id, text string) error {
-	return s.putSummary(kind, id, text, false)
+func (s *Store) PutSummary(kind, id, text string, callCtx ...context.Context) error {
+	return s.saveSummaryContext(callbackOrigin(callCtx), kind, id, text, false, true)
 }
 
 // Match only explicit main-chat headers. A date or time alone may be part of the update.
