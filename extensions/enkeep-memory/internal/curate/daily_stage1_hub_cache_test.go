@@ -543,7 +543,7 @@ func TestSourceLogHubBuildChangeInvalidates(t *testing.T) {
 	}
 }
 
-func TestSourceLogUnknownHubBuildDisablesCache(t *testing.T) {
+func TestSourceLogEmptyHubBuildUsesUnknownBinding(t *testing.T) {
 	const day = "2026-12-23"
 	start := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
 	dir := t.TempDir()
@@ -551,14 +551,21 @@ func TestSourceLogUnknownHubBuildDisablesCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sc := cp.openStage1Sources(start, start.AddDate(0, 0, 1), "prompt-a", "rules-a", "sources-a", "")
-	sc.save("kb.day:chat-a:"+day, wire.KBDayResult{Messages: []wire.KBDayMessage{{Text: "synthetic"}}})
-	if sc.size != -1 {
-		t.Fatalf("unknown Hub build must disable writes, size=%d", sc.size)
+	open := func(build string) *stage1SourceCache {
+		return cp.openStage1Sources(start, start.AddDate(0, 0, 1), "prompt-a", "rules-a", "sources-a", build)
 	}
+	sc := open("")
+	key := "kb.day:chat-a:" + day
+	sc.save(key, wire.KBDayResult{Messages: []wire.KBDayMessage{{Text: "synthetic"}}})
+	sc.flush()
+
 	var got wire.KBDayResult
-	if sc.load("kb.day:chat-a:"+day, &got) {
-		t.Fatal("unknown Hub build must disable reads")
+	if reopened := open(""); !reopened.load(key, &got) || len(got.Messages) != 1 {
+		t.Fatalf("empty Hub build must reuse the unknown-bound cache: %+v", got)
+	}
+	changed := open("build-a")
+	if changed.load(key, &got) {
+		t.Fatal("a real Hub build must invalidate the empty-build cache")
 	}
 }
 
