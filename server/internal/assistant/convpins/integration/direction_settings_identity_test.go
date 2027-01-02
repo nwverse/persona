@@ -15,13 +15,16 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	g "github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/assistant/entrysources"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/triage"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // handedOver is a manager whose directions changed hands, and the seats they left:
@@ -442,7 +445,7 @@ func TestOwnerWordsFollowTheDirection(t *testing.T) {
 	}
 }
 
-// ledgerCards is the ledger's view of one card: a to-do y supervises, or a card in the lead's own conversation.
+// ledgerCards is what the ledger asks of the root for a card in a lead's own conversation.
 type ledgerCards struct {
 	entrysources.Host
 	store assistant.Store
@@ -451,28 +454,26 @@ type ledgerCards struct {
 func (c ledgerCards) Store() assistant.Store                                          { return c.store }
 func (ledgerCards) Logf(string, ...any)                                               {}
 func (ledgerCards) OwnerMachine(context.Context) string                               { return "mac" }
-func (ledgerCards) Guest(context.Context, string, string) (bool, error)               { return false, nil }
-func (ledgerCards) LeaderBoundProject(context.Context, string) (_, _ string)          { return }
 func (ledgerCards) Session(context.Context, string, string) (_ proto.Session, _ bool) { return }
-func (ledgerCards) IsLeader(_ context.Context, id string) bool                        { return id == "x" || id == "y" }
-func (ledgerCards) CardTodoScope(_ context.Context, todo, _, _ string) (id, project, supervisor, direction string) {
-	if todo != "" {
-		supervisor = "y"
-	}
-	return todo, "", supervisor, ""
-}
 
 // An answered card stays with the direction it was for. Without the seats it is not recorded: under the conversation of
 // the day it would turn up in another direction later.
 func TestDecisionIsTaggedWithItsDirection(t *testing.T) {
 	h := handOverDirections(t)
-	ledger := entrysources.New(ledgerCards{store: h.store})
-	answer := func(card, session, todo string) error {
-		ix := proto.Interaction{ID: card, Kind: proto.IxQuestion, MachineID: "mac", SessionID: session, TodoID: wireids.TodoID(todo), CreatedAt: time.Now(),
+	guests := meetingbook.NewPort(func() *meetingsessionapp.Service {
+		return meetingbook.New(meetingbook.NewDeps(&platformtest.MemStore{}, time.Now, func(m string) string { return m }, func(a, b string) bool { return a == b }, func(error) {}))
+	}, nil)
+	ledger := entrysources.New(ledgerCards{store: h.store}, entrysources.WithCollaborators(func() *meetingbook.Port { return &guests }, nil, nil, nil,
+		func(context.Context) *supervisionstore.Directory {
+			seats := supervisionstore.Open(h.store, "main-0001", "", nil)
+			return &seats
+		}, nil, nil))
+	answer := func(card, session string) error {
+		ix := proto.Interaction{ID: card, Kind: proto.IxQuestion, MachineID: "mac", SessionID: session, CreatedAt: time.Now(),
 			Questions: []proto.Question{{Question: "Ship it?", Options: []proto.QuestionOption{{Label: "Yes"}}}}}
 		return ledger.CardDecisions(t.Context(), ix, proto.Resolution{Answers: map[string]string{"Ship it?": "Yes"}}, "resolved")
 	}
-	for _, err := range []error{answer("of-y", "main-0001", "todo_1"), answer("of-own", "x", "")} {
+	for _, err := range []error{answer("of-y", "y"), answer("of-own", "x")} {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -491,7 +492,7 @@ func TestDecisionIsTaggedWithItsDirection(t *testing.T) {
 	}
 	h.want("tags", tags(), byDirection{"of-y": "x", "of-own": h.own})
 	h.unreadable()
-	if err := answer("unknown", "y", ""); err == nil || len(tags()) != 2 {
+	if err := answer("unknown", "y"); err == nil || len(tags()) != 2 {
 		t.Errorf("recorded without its direction: %v, %v", err, tags())
 	}
 }
