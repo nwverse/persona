@@ -32,6 +32,8 @@ const (
 	Persona     Facet = "persona"     // ⑥ the user as a person
 )
 
+const MaxEvidenceCap = 60 // max evidence rows kept per entry (oldest dropped first)
+
 // Facets in display order.
 var Facets = []Facet{Interaction, Tools, Judgement, Workflow, World, People, Persona}
 

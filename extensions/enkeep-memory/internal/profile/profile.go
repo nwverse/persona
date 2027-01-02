@@ -366,7 +366,7 @@ func eligible(st *store.State, e *entry.Entry) bool {
 	if entry.IsAssistantNote(e.Origin) || entry.IsEphemeral(e) {
 		return false
 	}
-	if e.Facet == entry.Persona && st.EntryIsUntrustedAgentOnly(e) {
+	if (e.Facet == entry.Persona && st.EntryIsUntrustedAgentOnly(e)) || st.EntryAllDefiniteAI(e) {
 		return false
 	}
 	// LOW_CONFIDENCE extractions and single one-off persona sightings (a vent read as a life fact) never describe the

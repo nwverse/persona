@@ -85,7 +85,7 @@ func tombstoned(s *store.State, f entry.Facet, text, person string) bool {
 
 // maxEvidence bounds the evidence an entry keeps: one line per unit and day beyond it is dropped oldest first, so the
 // counts (which rest on distinct units and days) stay right for a long time.
-const maxEvidence = 60
+const maxEvidence = entry.MaxEvidenceCap
 
 // Observe keeps one entry seen in a unit (or self-reported): a new entry, or one more sighting of the same one.
 // It returns the id, or "" when the user deleted the same content before. Call it with the store's lock held.

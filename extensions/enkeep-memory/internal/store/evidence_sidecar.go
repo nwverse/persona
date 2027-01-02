@@ -125,6 +125,7 @@ const (
 	lazyEvHasQuote
 	lazyEvHasDirectOwnerQuoteCand
 	lazyEvDirectOwnerQuoteBadDay
+	lazyEvAllDefiniteAI
 )
 
 // lazyEvidenceMeta records an externalized entry's full evidence row count and precomputed
@@ -156,6 +157,7 @@ func makeLazyEvidenceMeta(e *entry.Entry, ev []entry.Evidence, lookup entry.Sess
 		allReported:    len(ev) > 0,
 	}
 	allUntrusted := len(ev) > 0
+	allDefiniteAI := len(ev) > 0 && len(ev) < entry.MaxEvidenceCap
 	allHistory := len(ev) > 0
 	allS3S4 := len(ev) > 0
 	for _, row := range ev {
@@ -179,8 +181,12 @@ func makeLazyEvidenceMeta(e *entry.Entry, ev []entry.Evidence, lookup entry.Sess
 		if entry.IsDirectSelfAuthorityEvidence(row) {
 			meta.flags |= lazyEvHasDirectSelfAuth
 		}
-		if !entry.IsUntrustedAgentEvidenceWithHint(row, entry.LookupSessionHint(lookup, row.Ref)) {
+		hint := entry.LookupSessionHint(lookup, row.Ref)
+		if !entry.IsUntrustedAgentEvidenceWithHint(row, hint) {
 			allUntrusted = false
+		}
+		if allDefiniteAI && !entry.IsDefiniteAIOrPlatformEvidence(e.Facet, row, hint) {
+			allDefiniteAI = false
 		}
 		if entry.IsDirectSelfCorrectionEvidence(row) {
 			meta.flags |= lazyEvHasDirectSelfCorr
@@ -235,6 +241,9 @@ func makeLazyEvidenceMeta(e *entry.Entry, ev []entry.Evidence, lookup entry.Sess
 	}
 	if allUntrusted {
 		meta.flags |= lazyEvAllUntrustedAgent
+	}
+	if allDefiniteAI {
+		meta.flags |= lazyEvAllDefiniteAI
 	}
 	if allHistory {
 		meta.flags |= lazyEvAllHistory
@@ -1766,6 +1775,53 @@ func (s *State) EntryIsUntrustedAgentOnly(e *entry.Entry) bool {
 		return entry.IsUntrustedAgentOnlyWithLookup(e, s.QuoteHintLookup())
 	}
 	return entry.IsUntrustedAgentOnly(e)
+}
+
+// EntryAllDefiniteAI reports whether a hot work-method/persona entry is 100% definite AI.
+func (s *State) EntryAllDefiniteAI(e *entry.Entry) bool {
+	return s.entryAllDefiniteAI(e, 0)
+}
+
+// BackingAllDefiniteAI reports whether every backing ID is hot and 100% definite AI.
+func (s *State) BackingAllDefiniteAI(idGroups ...[]string) bool {
+	return s.allDefiniteAIIDs(0, idGroups...)
+}
+
+func (s *State) allDefiniteAIIDs(depth int, idGroups ...[]string) bool {
+	if s == nil {
+		return false
+	}
+	live := false
+	for _, ids := range idGroups {
+		for _, raw := range ids {
+			id, _, _ := strings.Cut(raw, "@")
+			if id = strings.TrimSpace(id); id == "" {
+				continue
+			}
+			if m := s.Entries[id]; m == nil || !s.entryAllDefiniteAI(m, depth) {
+				return false
+			} else if m.Live() {
+				live = true
+			}
+		}
+	}
+	return live
+}
+
+func (s *State) entryAllDefiniteAI(e *entry.Entry, depth int) bool {
+	if s == nil || e == nil || depth > 3 || !(entry.IsWorkMethodFacet(e.Facet) || e.Facet == entry.Persona) ||
+		entry.IsTrueUserOwned(e) || (e.Origin == entry.Seed && strings.EqualFold(strings.TrimSpace(e.TrustLevel), entry.SeedTrustUserConfirmed)) {
+		return false
+	}
+	if meta, lazy := entryIsLazy(e, s.evLazy); lazy && meta.count > 0 {
+		return meta.count < entry.MaxEvidenceCap && meta.flags&lazyEvAllDefiniteAI != 0
+	}
+	if n := len(e.Evidence); n > 0 {
+		return n < entry.MaxEvidenceCap && !slices.ContainsFunc(e.Evidence, func(ev entry.Evidence) bool {
+			return !entry.IsDefiniteAIOrPlatformEvidence(e.Facet, ev, s.QuoteHint(ev.Ref))
+		})
+	}
+	return s.allDefiniteAIIDs(depth+1, e.Members)
 }
 
 // EntryClockOf reports entry.ClockOf(e) in O(1) without touching disk.

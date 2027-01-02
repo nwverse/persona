@@ -1471,7 +1471,7 @@ func StatusInState(st *store.State, e *entry.Entry) string {
 	switch {
 	case !e.Live() || e.Status == entry.Retired:
 		return "retired"
-	case e.Status == entry.Stable || e.Status == entry.Shifting || export.StableInState(st, e):
+	case (e.Status == entry.Stable || e.Status == entry.Shifting || export.StableInState(st, e)) && !st.EntryAllDefiniteAI(e):
 		return "active"
 	case e.Status == entry.Dormant:
 		return "dormant"
@@ -1498,7 +1498,7 @@ func recentExplicitCorrectionRecall(st *store.State, e *entry.Entry, asOfDay str
 
 func recentExplicitCorrectionRecallResolved(st *store.State, e *entry.Entry, asOfDay string, asOfResolved bool) (int, bool) {
 	if e == nil || !e.Live() || e.Status == entry.Dormant || e.Inferred ||
-		entry.IsAssistantNote(e.Origin) || st.EntryEvidenceCount(e) == 0 {
+		entry.IsAssistantNote(e.Origin) || st.EntryEvidenceCount(e) == 0 || st.EntryAllDefiniteAI(e) {
 		return 0, false
 	}
 	fastDay := st.EntryCorrectionDay(e)
@@ -7260,6 +7260,9 @@ func profileItems(st *store.State, sum *profile.Summary, extras []Extra, tombsto
 		}
 	}
 	allowPoint := func(pt profile.Point) bool {
+		if st != nil && st.EntryAllDefiniteAI(st.Entries[strings.TrimSpace(pt.ID)]) {
+			return false
+		}
 		if !synthActive {
 			return true
 		}

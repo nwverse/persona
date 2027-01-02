@@ -314,24 +314,25 @@ func EnrichSubjects(p *Pattern) []string {
 // untrusted coding/dispatched/meta-dev agent evidence as determined by
 // entry.IsUntrustedAgentOnly. Patterns backed by SessionDirectHuman or direct self-statements pass.
 func patternIsUntrustedAgentOnly(st *store.State, p *Pattern) bool {
-	if st == nil || p == nil || len(p.EvidenceIDs) == 0 {
+	if st == nil || p == nil || len(p.EvidenceIDs) == 0 ||
+		p.HardSource == HardSourceUserConfirmed || p.HardSource == HardSourceSeedHard {
 		return false
+	}
+	if p.Facet != string(entry.World) && p.Facet != string(entry.People) && st.BackingAllDefiniteAI(p.EvidenceIDs) {
+		return true
 	}
 	if p.Facet != string(entry.Persona) && !p.IsProfileCore() {
 		return false
 	}
-	liveBacked := 0
+	liveBacked := false
 	for _, id := range p.EvidenceIDs {
-		e := st.Entries[id]
-		if e == nil || !e.Live() {
-			continue
-		}
-		liveBacked++
-		if !st.EntryIsUntrustedAgentOnly(e) {
+		if e := st.Entries[id]; e == nil || (e.Live() && !st.EntryIsUntrustedAgentOnly(e)) {
 			return false
+		} else if e.Live() {
+			liveBacked = true
 		}
 	}
-	return liveBacked > 0
+	return liveBacked
 }
 
 // exitIsGuardrailExempt reports whether p is an explicit v0.5 anti-misread guardrail eligible for Band 1A [界]
