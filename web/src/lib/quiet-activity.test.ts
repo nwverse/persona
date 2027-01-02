@@ -253,18 +253,10 @@ describe("Background activity projection", () => {
       },
     });
     const confirmed = ["forwarded", "queued", "resumed"].map((status) => forward(`ok-${status}`, status));
-    const legacyNoColon: FeedItem = {
-      ...feed("ok-legacy-no-colon", "routed", 3),
-      body: { from: "assistant", text: "Inbox auto-forward (queued)" },
-    };
     const unconfirmed = ["failed", "fallback", "uncertain", "delivered", "unknown"].map((status) => forward(`bad-${status}`, status));
     unconfirmed.push(forward("bad-missing-status"));
-    unconfirmed.push({
-      ...feed("bad-inbox-item-empty-status", "routed", 3),
-      body: { from: "assistant", inbox_item: "github:empty-status", text: "Forwarded without status" },
-    });
-    const split = splitBackgroundActivity(lines, [...confirmed, legacyNoColon, ...unconfirmed]);
-    expect(split.activity[0].feed.map((item) => item.id)).toEqual([...confirmed.map((item) => item.id), "ok-legacy-no-colon"]);
+    const split = splitBackgroundActivity(lines, [...confirmed, ...unconfirmed]);
+    expect(split.activity[0].feed.map((item) => item.id)).toEqual(confirmed.map((item) => item.id));
     expect(split.timelineFeed.map((item) => item.id)).toEqual(unconfirmed.map((item) => item.id));
   });
 

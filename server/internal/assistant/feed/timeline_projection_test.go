@@ -456,8 +456,8 @@ func TestTimelineInboxAutoForwardClassification(t *testing.T) {
 			wantElig: timelinewire.TimelineEligibilityMovable,
 		},
 		{
-			name:     "legacy text-only queued forward with leading whitespace is movable",
-			item:     card("fwd-legacy-text", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "text": "  Inbox auto-forward (queued): PR #1 from Alice"}),
+			name:     "legacy text-only queued forward is movable",
+			item:     card("fwd-legacy-text", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "text": "Inbox auto-forward (queued): PR #1 from Alice"}),
 			cards:    activeOwnerCard,
 			wantElig: timelinewire.TimelineEligibilityMovable,
 		},

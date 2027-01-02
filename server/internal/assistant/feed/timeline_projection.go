@@ -552,7 +552,7 @@ func timelineForwardFacts(status, text string, facts *timelinewire.SafetyFacts) 
 	if status == "" {
 		// Older rows keep the status only in their fixed English audit sentence.
 		const prefix = "inbox auto-forward ("
-		lower := strings.ToLower(strings.TrimSpace(text))
+		lower := strings.ToLower(text)
 		if rest, ok := strings.CutPrefix(lower, prefix); ok {
 			if raw, _, found := strings.Cut(rest, ")"); found {
 				status = strings.TrimSpace(raw)

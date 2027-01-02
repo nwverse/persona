@@ -28,8 +28,8 @@ export function projectMessageDisplayMode(
       : rawAssistantInfo && placementFolded !== undefined
         ? { ...rawAssistantInfo, main_background_folded: placementFolded }
         : rawAssistantInfo;
-  const isMain = isAssistant && rawIsMain && placementFolded !== false;
-  // Before the hub replies, the cached main conversation already folds background rounds. All assistant
+  const isMain = isAssistant && (rawIsMain || Boolean(sid)) && placementFolded !== false;
+  // Before the hub replies, assistant conversations default to folding background rounds. All assistant
   // conversations share one default-fold model; `core/message.background-activity` (falling back to
   // `main_background_folded` on older hubs) is the single master switch. The session-temporary full-log override
   // disables folding for this troubleshooting view only.

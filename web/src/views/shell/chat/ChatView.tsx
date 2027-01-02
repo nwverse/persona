@@ -977,9 +977,10 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // The #24004 opt-in detaches routine background rounds into the Background activity drawer; while detached the
   // inline fold request stays off and the drawer projects the rounds itself.
   const detachBackground = isMain && sid === assistantInfo?.main && assistantInfo.main_background_to_notifications === true;
+  const isAssistantChat = Boolean(assistant || rawSession?.assistant);
   const backgroundPlacementFolded = useBackgroundActivityFolded();
-  const foldPolicyOn = Boolean(assistant && (assistantInfo ? foldsBackgroundRounds(sid, assistantInfo, backgroundPlacementFolded) : isMain && backgroundPlacementFolded !== false));
-  const foldSurface = Boolean(assistant && !fullLog && !detachBackground);
+  const foldPolicyOn = Boolean(isAssistantChat && (assistantInfo ? foldsBackgroundRounds(sid, assistantInfo, backgroundPlacementFolded) : Boolean(sid) && backgroundPlacementFolded !== false));
+  const foldSurface = Boolean(isAssistantChat && !fullLog && !detachBackground);
   const timelineCapability = hubFeatures.includes("assistant_timeline_v1");
   // Only an adopted timeline replaces the legacy background-fold preference. The server keeps sending the
   // recommended effective_timeline before adoption; using it here would re-fold rounds a user explicitly unfolded.
@@ -1006,7 +1007,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const adoptedPolicy = foldSurface ? timelinePolicy : undefined;
   // When an adopted timeline is active (including while the lazy policy chunk loads), client-side round folding is
   // limited strictly to its configured inside classes rather than the legacy global fold switch.
-  const adoptedFoldClasses = timelineEffective && assistant && !fullLog && !detachBackground
+  const adoptedFoldClasses = timelineEffective && isAssistantChat && !fullLog && !detachBackground
     ? (adoptedPolicy?.insideClasses ?? EMPTY_FOLD_CLASSES)
     : undefined;
   // Adoption ends the legacy fold_background path, including the first load while the lazy chunk is pending; an
@@ -1593,7 +1594,6 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const composerBox = useRef<HTMLDivElement>(null);
   // "Rewind to here" and in-place bubble editing (#2436, #18238, #22457): capability-driven across Agent and Assistant chats.
   // Live block code changes on every turn without re-rendering every message's actions; localized lazily off the first screen.
-  const isAssistantChat = Boolean(assistant || rawSession?.assistant);
   const workspaceCheckpointFork = assistantInfo?.workspace_checkpoint_rewind === true;
   const composerLayout = useMemo(() => resolveComposerLayout(publicPlacements, phoneViewport ? "compact" : "regular", isAssistantChat ? "assistant" : "agent"),
     [publicPlacements, phoneViewport, isAssistantChat]);
@@ -3968,7 +3968,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // (lib/stable-lines.ts); the task index likewise, or every row reading the context would render again
   const lastLines = useRef<ChatLine[] | undefined>(undefined);
   const pushGrading = useStore((s) => s.pushGrading);
-  const { foldBackground } = useMessageDisplayMode({ assistantInfo, sid, isMain, assistant: Boolean(assistant) }, fullLog);
+  const { foldBackground } = useMessageDisplayMode({ assistantInfo, sid, isMain, assistant: isAssistantChat }, fullLog);
   // The low-frequency ··· escape hatch is only meaningful where the default fold actually applies.
   const foldLogToggle = useMemo(() => (foldPolicyOn ? { fullLog, onToggle: toggleFullLog } : undefined), [foldPolicyOn, fullLog, toggleFullLog]);
   const assistantPlans = useFeed((s) => (assistant ? s.plans : undefined));

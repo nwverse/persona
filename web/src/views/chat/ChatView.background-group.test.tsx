@@ -885,7 +885,32 @@ describe("per-class timeline outside placement (#45548)", () => {
     expect(groups()).toHaveLength(0);
     expect(host.textContent).toContain("Patrol 1 ok");
 
-    // A coding Agent session (assistant prop absent) never enables assistant background folding.
+    // An assistant session mounted without the assistant prop (e.g. TeamPanel / TaskPanel relying on session.assistant)
+    // still requests fold_background=1 and folds patrol background rounds; a coding Agent session does neither.
+    const patrolAndOwner: Item[] = [
+      {
+        id: "emb-p1#0", seq: 10, ts: "2026-12-21T08:15:00Z", role: "user", kind: "text",
+        text: "Run quiet patrol", source: { kind: "patrol", title: "Quiet patrol" },
+        injected: { kind: "followup", state: "daily", title: "Quiet patrol", line: "Scheduled patrol" },
+      },
+      { id: "emb-p2#0", seq: 11, ts: "2026-12-21T08:15:05Z", role: "assistant", kind: "text", text: "Patrol narration only.", narration: true },
+      ...owner(20, 40, "Latest"),
+    ];
+    answer.items = patrolAndOwner;
+    answer.feed = [];
+    answer.feedMeta = [];
+
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    reads = [];
+    Object.assign(getState(), { assistant: sideAssistant });
+    applyCompleteSessions([row, sideRow]);
+    await act(async () => { root.render(<ChatView mid={MID} sid={SIDE} />); });
+    await settle();
+    expect(reads.some((q) => q.get("fold_background") === "1")).toBe(true);
+    expect(host.querySelectorAll('[data-background-round="patrol"]')).toHaveLength(1);
+
+    // A coding Agent session (neither assistant prop nor session.assistant) never enables assistant background folding.
     await act(async () => root.unmount());
     root = createRoot(host);
     reads = [];
@@ -908,6 +933,8 @@ describe("per-class timeline outside placement (#45548)", () => {
     await settle();
     expect(reads.some((q) => q.get("fold_background") === "1")).toBe(false);
     expect(groups()).toHaveLength(0);
+    expect(host.querySelectorAll('[data-background-round="patrol"]')).toHaveLength(0);
+    expect(host.textContent).toContain("Patrol narration only.");
   });
 
   it.each([
@@ -1014,5 +1041,41 @@ describe("per-class timeline outside placement (#45548)", () => {
     expect(host.textContent).toContain("Failed");
     expect(groups()).toHaveLength(1);
     expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("2");
+  });
+
+  it("renders external Inbox deliveries with inbox_item and no todo_forward_status via SentLine with body text visible and keeps them outside when server-locked (#53150)", async () => {
+    const supOpening = (id: string, seq: number, ts: string): Item => ({
+      id, seq, ts, role: "user", kind: "text", text: "Supervise task",
+      source: { kind: "supervision", title: "Supervision" },
+      injected: { kind: "system", state: "supervise", level: "triage", title: "Supervision", line: "Supervision" },
+    });
+    const sup1: Item[] = [
+      supOpening("e-s1-u#0", 20, "2026-12-21T08:23:00Z"),
+      { id: "e-s1-tu#0", seq: 21, ts: "2026-12-21T08:23:05Z", role: "assistant", kind: "tool_use", tool_use_id: "e-sf-1", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: "Check 1 ok" } },
+      { id: "e-s1-tr#0", seq: 22, ts: "2026-12-21T08:23:10Z", role: "user", kind: "tool_result", tool_use_id: "e-sf-1", text: '{"visibility":"silent"}' },
+    ];
+    const sup2: Item[] = [
+      supOpening("e-s2-u#0", 23, "2026-12-21T08:25:00Z"),
+      { id: "e-s2-tu#0", seq: 24, ts: "2026-12-21T08:25:05Z", role: "assistant", kind: "tool_use", tool_use_id: "e-sf-2", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: "Check 2 ok" } },
+      { id: "e-s2-tr#0", seq: 25, ts: "2026-12-21T08:25:10Z", role: "user", kind: "tool_result", tool_use_id: "e-sf-2", text: '{"visibility":"silent"}' },
+    ];
+    const externalUpdate = cardAt("ext-upd-1", "2026-12-21T08:21:00Z", "routed", {
+      from: "assistant",
+      inbox_item: "github:external-update-1",
+      text: "External reviewer posted follow-up notes",
+    });
+    answer.items = [...owner(10, 10, "First"), ...sup1, ...sup2, ...owner(40, 40, "Second")];
+    answer.feed = [externalUpdate];
+    answer.feedMeta = [meta(externalUpdate, "inbox_auto_forward", "unknown")];
+    await open();
+
+    // Must render via SentLine with body.text visible (never hijacked into InboxForwardLine / Unknown) and stay outside the fold.
+    const sentLine = host.querySelector('[data-testid="sent-line"]');
+    expect(sentLine).not.toBeNull();
+    expect(sentLine!.textContent).toContain("External reviewer posted follow-up notes");
+    expect(host.querySelector('[data-testid="inbox-forward-line"]')).toBeNull();
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("2");
+    expect(groups()[0]!.textContent).not.toContain("External reviewer posted follow-up notes");
   });
 });
