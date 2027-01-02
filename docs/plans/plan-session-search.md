@@ -45,14 +45,14 @@ It also rules out writing a second indexer inside Persona. This plan answers how
   version (see "Coverage" below).
 - **One parser**: `transcript.File` (`server/internal/transcript/file.go`) reads a transcript incrementally, line by
   line. An item's `seq` is its line number (`ParseLine(seq, line, meta)` in `server/internal/transcript/transcript.go`),
-  and `History` changes when a file is replaced or rewritten. `n.file(id)` (`server/internal/node/transcript_files.go`)
+  and `History` changes when a file is replaced or rewritten. `n.file(id)` (`server/internal/node/transcriptindex/stream/files.go`)
   finds a transcript by id in the directories the node reads, not only among listed sessions, so an old session opens
   by `(machine, session_id)`.
 - **The list is a window**: offline Claude transcripts are listed for 7 days (`offlineWindow`,
-  `server/internal/node/sessions_offline.go`), Codex rollouts for 14 (`codexWindow`). Content search has to reach
+  `server/internal/node/offline_sources.go`), Codex rollouts for 14 (`codexWindow`). Content search has to reach
   further back than the list does.
 - **Incremental signals that exist**: `transcript.File.Changed` and `RefreshSpan`, `sessions.revs` (`revsChanged` in
-  `server/internal/node/sessions.go`), `session.watch`. A scan with no index needs none of them; mnemo keeps its own
+  `server/internal/node/resident/sessionlist/merge.go`), `session.watch`. A scan with no index needs none of them; mnemo keeps its own
   index current by syncing before each search (below).
 
 ### How a call reaches every computer
@@ -112,7 +112,7 @@ width and Chinese word boundaries do not matter (the rule `assistant_search` alr
 Never thinking, injected prompts or images.
 
 **Which sessions**: Agent sessions only, the ones the node would list as the user's, by one predicate shared with the
-listing so the two cannot drift (PR 2 lifts it out of `server/internal/node/sessions_offline.go` and the Codex
+listing so the two cannot drift (PR 2 lifts it out of `server/internal/node/offline_sources.go` and the Codex
 registry). Left out, by the rules the listing already uses:
 
 - assistant conversations, the health space and meeting rooms: `ownPersona.assistantProject` (this node's assistant

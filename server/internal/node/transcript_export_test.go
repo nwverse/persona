@@ -108,7 +108,7 @@ func TestStrictExportRefusesCachedDatabaseProjectionAfterRefreshFailure(t *testi
 	if err := os.WriteFile(db, []byte("unreadable database fixture"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.refreshCodexAppHistory(id); err == nil {
+	if err := n.RefreshCodexAppHistory(id); err == nil {
 		t.Fatal("test did not force a projection refresh failure")
 	}
 	for _, method := range []string{"session.items", "session.item"} {

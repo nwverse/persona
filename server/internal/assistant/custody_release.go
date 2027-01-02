@@ -257,7 +257,7 @@ func (s *Service) confirmNonChainClose(ctx context.Context, req custodyReleaseRe
 		firstNonEmpty(req.Tool, "agent_archive"), i18n.T(s.lang(ctx), summaryKey, i18n.Args{"agent": agentLabel(c), "machine": am.Name}),
 		req.Args, cwd, time.Now().UTC())
 	r, err := s.Ask(ctx, ix)
-	if errors.Is(err, errUserSpoke) {
+	if errors.Is(err, cardanswer.ErrUserSpoke) {
 		return "The user wrote in the conversation instead of confirming: nothing changed (not archived, not closed).", nil
 	}
 	if err != nil {

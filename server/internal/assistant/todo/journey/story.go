@@ -511,7 +511,7 @@ func storyDecisions(rows []Decision) []assistantwire.TodoStoryDecision {
 		out = append(out, assistantwire.TodoStoryDecision{ID: row.ID, Question: row.Question, Choice: row.Choice, Reason: row.Reason,
 			Source: source, SourceMachine: row.SourceMachine, SourceSession: row.SourceSession, SourceMessage: row.SourceMessage,
 			AskID: row.AskID, SupersedesID: row.SupersedesID, SupersededBy: row.SupersededBy, InEffect: row.SupersededBy == "",
-			GrantsExecute: row.GrantsExecute, ExecutionMode: row.ExecutionMode, DropsFindings: slices.Clone(row.DropsFindings), CreatedAt: row.CreatedAt.UTC(),
+			GrantsExecute: row.GrantsExecute, ExecutionMode: row.ExecutionMode, CreatedAt: row.CreatedAt.UTC(),
 			Verification: verification, Evidence: []assistantwire.TodoStoryEvidence{{Kind: assistantwire.TodoStoryEvidenceDecision, Ref: "decision:" + string(row.ID)}}})
 	}
 	slices.SortFunc(out, func(a, b assistantwire.TodoStoryDecision) int {
@@ -618,13 +618,6 @@ func storySourceRevision(story *assistantwire.TodoStory) string {
 			copy.Ask.From = &from
 		}
 		copy.Ask.Options = slices.Clone(copy.Ask.Options)
-		for i := range copy.Ask.Options {
-			notice := copy.Ask.Options[i].FindingDropNotice
-			if notice != "" {
-				copy.Ask.Options[i].LeadsTo = strings.TrimPrefix(copy.Ask.Options[i].LeadsTo, notice+"\n")
-			}
-			copy.Ask.Options[i].FindingDropNotice = ""
-		}
 		snapshot.PendingDecision = &copy
 		snapshot.NextAction.Evidence = slices.Clone(snapshot.NextAction.Evidence)
 		for i := range snapshot.NextAction.Evidence {

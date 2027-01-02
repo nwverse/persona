@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -55,7 +56,7 @@ func (n *Node) ownLauncher(id string) (string, bool) {
 // agent's.
 func (n *Node) switchCwd(id string, a host.Agent) string {
 	st, _ := n.state.Get(id)
-	return modelswitch.ProjectCwd(n.TranscriptPath(id), st.Cwd(), a.Cwd, n.metaOf(id).cwd)
+	return modelswitch.ProjectCwd(n.TranscriptPath(id), st.Cwd(), a.Cwd, n.metaOf(id).Tail().Cwd)
 }
 
 // checkSwitchLauncher checks that launcher can resume session id: it is on this computer, runs Claude Code, takes
@@ -541,17 +542,17 @@ func (n *Node) backgroundWork(id string) string {
 	if err != nil {
 		return "" // no transcript
 	}
-	m := n.meta(p, fi)
+	m := n.metadata().Read(p, fi)
 	c := 0
-	if !m.bgWait {
+	if !m.Pending() {
 		c = n.liveBackground(p, n.ultraSwitches().Since(id))
 	}
 	wf, sub := n.backgroundAgents(id, m, false)
-	return modelswitch.BackgroundWorkDecision(m.bgWait, c, wf, sub, m.loop != nil)
+	return modelswitch.BackgroundWorkDecision(m.Pending(), c, wf, sub, m.Loop() != nil)
 }
 
 // backgroundAgents says whether session id has a workflow running, and a subagent (background: one in the background).
-func (n *Node) backgroundAgents(id string, m quickMeta, background bool) (workflow, sub bool) {
+func (n *Node) backgroundAgents(id string, m metadata.Meta, background bool) (workflow, sub bool) {
 	s := proto.Session{SessionID: id}
 	n.setBackground(&s, m)
 	workflow = slices.ContainsFunc(s.Workflows, func(w proto.Workflow) bool { return w.Running })
@@ -574,29 +575,27 @@ func (n *Node) BackgroundRuns(id string) bool {
 	if err != nil {
 		return false
 	}
-	m := n.meta(p, fi)
-	_, _, _, pending := n.backgroundTasks(p)
-	if m.bgWait || pending {
+	m := n.metadata().Read(p, fi)
+	_, _, _, pending := n.metadata().BackgroundTasks(p)
+	if m.Pending() || pending {
 		return false
 	}
 	wf, sub := n.backgroundAgents(id, m, true)
-	return modelswitch.BackgroundRunsDecision(m.bgWait, pending, n.liveBackground(p, n.ultraSwitches().Since(id)), wf, sub)
+	return modelswitch.BackgroundRunsDecision(m.Pending(), pending, n.liveBackground(p, n.ultraSwitches().Since(id)), wf, sub)
 }
 
 // liveBackground counts the background commands and monitors path's transcript has going (its last scan, brought up
 // to date): those started since its process did (since), or within a day when that is not known; a Monitor past its
 // expiry has stopped. Background subagents and workflows are counted elsewhere (backgroundWork).
 func (n *Node) liveBackground(path string, since time.Time) int {
-	_, _, _, pending := n.backgroundTasks(path)
+	_, _, _, pending := n.metadata().BackgroundTasks(path)
 	n.mu.Lock()
 	sc := n.transcriptMetaCache.Scans().Value(path)
 	n.mu.Unlock()
 	if sc == nil {
 		return modelswitch.CountLiveBackground(nil, pending, since, time.Now())
 	}
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
-	return modelswitch.CountLiveBackground(sc.meta.Background, pending || sc.pending, since, time.Now())
+	return sc.CountLive(pending, since)
 }
 
 // Which claude process runs a session.

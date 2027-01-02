@@ -303,16 +303,19 @@ describe("background rounds in the main conversation", () => {
     });
   });
 
-  it("a leader conversation folds the same rounds the main chat does (#6595)", () => {
-    // the gate the chat view uses: a leader id with the switch on enables the same background option
+  it("leader and non-leader assistant conversations fold the same rounds the main chat does (#6595, #53150)", () => {
+    // the gate the chat view uses: any assistant conversation with the switch on enables the same background option
     const info = { machine_id: "m1", main: "main", leaders: ["lead-1"], main_background_folded: true };
+    const offInfo = { ...info, main_background_folded: false };
     expect(foldsBackgroundRounds("lead-1", info)).toBe(true);
-    expect(foldsBackgroundRounds("side-2", info)).toBe(false);
-    // with that option the leader's patrol / relayed rounds fold, the owner's exchange stays open
+    expect(foldsBackgroundRounds("side-2", info)).toBe(true);
+    expect(foldsBackgroundRounds("side-2", offInfo)).toBe(false);
+    // with that option both leader and non-leader assistant chats fold patrol / relayed rounds while owner exchanges stay open
     const items = [relayed(1), narration(2), scheduled(3), narration(4), mine(5), answer(6)];
     expect(kinds(chatLines(items, { background: foldsBackgroundRounds("lead-1", info) }))).toEqual(["supervision", "supervision", "segment"]);
-    // a non-leader side chat keeps every round
-    expect(kinds(chatLines(items, { background: foldsBackgroundRounds("side-2", info) }))).toEqual(["segment", "segment", "segment"]);
+    expect(kinds(chatLines(items, { background: foldsBackgroundRounds("side-2", info) }))).toEqual(["supervision", "supervision", "segment"]);
+    // with the master switch off every round stays expanded
+    expect(kinds(chatLines(items, { background: foldsBackgroundRounds("side-2", offInfo) }))).toEqual(["segment", "segment", "segment"]);
   });
 });
 

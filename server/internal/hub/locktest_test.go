@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/push/lockteststore"
 )
 
 func lockTestHub(t *testing.T) (*Hub, *db.DB) {
@@ -82,7 +83,7 @@ func TestLockTestRoundTrip(t *testing.T) {
 	}
 	t.Cleanup(stop)
 	w := request(device, "POST", base, `{"delay_seconds":1}`)
-	var scheduled db.LockTest
+	var scheduled lockteststore.LockTest
 	if err := json.Unmarshal(w.Body.Bytes(), &scheduled); err != nil || w.Code != http.StatusOK || scheduled.TestID == "" {
 		t.Fatalf("schedule: %d %s (%v)", w.Code, w.Body.String(), err)
 	}
@@ -117,7 +118,7 @@ func TestLockTestRoundTrip(t *testing.T) {
 		t.Fatalf("cross-device receipt: %d", w.Code)
 	}
 	w = request(device, "POST", path+"/receipt", `{"notification_shown":true}`)
-	var received db.LockTest
+	var received lockteststore.LockTest
 	if err := json.Unmarshal(w.Body.Bytes(), &received); err != nil || w.Code != http.StatusOK || received.Status != "received" ||
 		received.DeviceSessionID == nil || *received.DeviceSessionID != c.deviceSessionID ||
 		received.ReceivedAt == nil || received.SentAt == nil || received.NotificationShown == nil || !*received.NotificationShown {
@@ -133,7 +134,7 @@ func TestLockTestRoundTrip(t *testing.T) {
 	restarted.lockTestRoutes(restartMux)
 	mux = restartMux
 	w = request(device, "GET", path, "")
-	var persisted db.LockTest
+	var persisted lockteststore.LockTest
 	if err := json.Unmarshal(w.Body.Bytes(), &persisted); err != nil || persisted.ReceivedAt == nil || !persisted.ReceivedAt.Equal(*received.ReceivedAt) ||
 		persisted.NotificationShown == nil || !*persisted.NotificationShown {
 		t.Fatalf("persisted result: %s (%v)", w.Body.String(), err)
@@ -145,21 +146,22 @@ func TestLockTestRoundTrip(t *testing.T) {
 
 func TestLockTestUnavailableAndRecovery(t *testing.T) {
 	h, d := lockTestHub(t)
+	ls := lockteststore.NewFromDB(d)
 	ctx, now := context.Background(), time.Now()
 	device := "test-device-" + randomHex(8)
 	legacy := lockTestConnection(t, h, device, "")
 	wrongCapability := lockTestConnection(t, h, device, `{"features":["ws_notify"]}`)
-	create := func(due time.Time) db.LockTest {
+	create := func(due time.Time) lockteststore.LockTest {
 		t.Helper()
-		test := db.LockTest{TestID: "lt_" + randomHex(16), DeviceID: device, CreatedAt: now.Add(-time.Hour), DueAt: due}
-		if err := d.CreateLockTest(ctx, test); err != nil {
+		test := lockteststore.LockTest{TestID: "lt_" + randomHex(16), DeviceID: device, CreatedAt: now.Add(-time.Hour), DueAt: due}
+		if err := ls.CreateLockTest(ctx, test); err != nil {
 			t.Fatal(err)
 		}
 		return test
 	}
-	check := func(test db.LockTest, status string) {
+	check := func(test lockteststore.LockTest, status string) {
 		t.Helper()
-		got, err := d.LockTest(ctx, device, test.TestID)
+		got, err := ls.LockTest(ctx, device, test.TestID)
 		if err != nil || got == nil || got.Status != status {
 			t.Fatalf("result = %+v, %v; want %s", got, err, status)
 		}
@@ -172,7 +174,7 @@ func TestLockTestUnavailableAndRecovery(t *testing.T) {
 	if len(legacy.out) != 0 || len(wrongCapability.out) != 0 {
 		t.Fatal("notification sent without the lock_test capability")
 	}
-	if got, err := d.ReceiveLockTest(ctx, device, offline.TestID, nil, now); err != nil || got != nil {
+	if got, err := ls.ReceiveLockTest(ctx, device, offline.TestID, nil, now); err != nil || got != nil {
 		t.Fatalf("unsent test accepted receipt: %+v, %v", got, err)
 	}
 	interrupted := create(now.Add(-time.Second))

@@ -15,6 +15,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -259,8 +261,8 @@ func TestOutsideAskTrailingTextKeepsApproveAndAttention(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m := n.metaNow(p, st); m.tool != "" {
-		t.Fatalf("precondition failed: expected KindText to clear quickMeta.tool, got %q", m.tool)
+	if m := n.metadata().Fresh(p, st); m.Tail().Tool != "" {
+		t.Fatalf("precondition failed: expected KindText to clear quickMeta.tool, got %q", m.Tail().Tool)
 	}
 	s := byID(listSessions(t, n))[sidA]
 	if s.Status != proto.StatusBlocked || s.AttentionReason != proto.AttentionClaudeAnswer ||
@@ -300,8 +302,8 @@ func TestOutsideAskWithinMetaMinIntervalKeepsApprove(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m := n.meta(p, st); m.tool != "" {
-		t.Fatalf("precondition failed: expected cached quickMeta.tool to stay empty within metaMinInterval, got %q", m.tool)
+	if m := n.metadata().Read(p, st); m.Tail().Tool != "" {
+		t.Fatalf("precondition failed: expected cached quickMeta.tool to stay empty within metaMinInterval, got %q", m.Tail().Tool)
 	}
 	s := byID(listSessions(t, n))[sidA]
 	if s.Status != proto.StatusBlocked || s.AttentionReason != proto.AttentionClaudeAnswer ||
@@ -319,7 +321,7 @@ func TestOutsideAskPastQuickTailKeepsApprove(t *testing.T) {
 	n, f, home := herdrNode(t)
 	noPaneEnv(t)
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
-	bigPad := strings.Repeat("x", quickTail+64<<10)
+	bigPad := strings.Repeat("x", metadata.QuickTail+64<<10)
 	p := writeTranscript(t, home, home, sidA, time.Now(),
 		`{"type":"user","uuid":"u1","timestamp":"2026-11-04T09:00:00Z","cwd":"`+home+`","sessionId":"`+sidA+`","message":{"role":"user","content":"audit"}}`,
 		askCall(sidA, "toolu_bigtail", `{"questions":[{"question":"Target?","header":"Scope","options":[{"label":"All"},{"label":"Changed"}],"multiSelect":false}]}`),
@@ -330,8 +332,8 @@ func TestOutsideAskPastQuickTailKeepsApprove(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m := n.metaNow(p, st); m.tool != "" {
-		t.Fatalf("precondition failed: expected quickTail truncation to leave quickMeta.tool empty, got %q", m.tool)
+	if m := n.metadata().Fresh(p, st); m.Tail().Tool != "" {
+		t.Fatalf("precondition failed: expected quickTail truncation to leave quickMeta.tool empty, got %q", m.Tail().Tool)
 	}
 	s := byID(listSessions(t, n))[sidA]
 	if s.Status != proto.StatusBlocked || s.AttentionReason != proto.AttentionClaudeAnswer ||
@@ -429,7 +431,7 @@ func TestOutsideAskCardChangesPokeSessionsAndSurviveFlicker(t *testing.T) {
 	inbox := newFakeInbox(t, p)
 	writeOutsideClaude(t, home, sidA, "claude-desktop-3p", "busy", inbox, nil)
 	// Publish initial baseline (Approve=false).
-	n.publish(n.sessionList(context.Background(), false), false)
+	n.publisher().Publish(n.listing().List(context.Background(), false), false)
 	waitFor(t, "baseline sessions.changed", func() bool { return len(rec.snapshot()) >= 1 })
 	rec.clear()
 	n.events.Drained()
@@ -507,7 +509,7 @@ func TestFallbackHookSessionKeepsApproveWhileHookActive(t *testing.T) {
 	inbox := newFakeInbox(t, p)
 	// Start with no inbox to verify active hook approval works without peer inbox, and establish it as outside-listed.
 	writeOutsideClaude(t, home, sidA, "cli", "waiting", nil, nil)
-	n.publish(n.sessionList(context.Background(), false), false)
+	n.publisher().Publish(n.listing().List(context.Background(), false), false)
 	waitFor(t, "initial fallback sessions.changed", func() bool { return len(rec.snapshot()) >= 1 })
 	if s := byID(rec.snapshot()[0].sessions)[sidA]; s.Capabilities == nil || s.Capabilities.Approve || s.AttentionReason != proto.AttentionClaudeComputer {
 		t.Fatalf("before hook: row=%+v caps=%+v", s, s.Capabilities)
@@ -729,9 +731,9 @@ func TestOutsideAskDoesNotBlockOnSubscriberPushLock(t *testing.T) {
 	writeOutsideClaude(t, home, sidA, "claude-desktop-3p", "waiting", inbox, nil)
 	// Simulate an active watch holding pushLock(sidA) during a slow-link catch-up.
 	n.mu.Lock()
-	n.watchBook.SetActive(sidA, &watch{})
+	n.watchBook.SetActive(sidA, &stream.Watch[watchCLI]{})
 	n.mu.Unlock()
-	pushMu := n.pushLock(sidA)
+	pushMu := n.output().Lock(sidA)
 	pushMu.Lock()
 	defer pushMu.Unlock()
 	errCh := make(chan string, 1)
@@ -741,7 +743,7 @@ func TestOutsideAskDoesNotBlockOnSubscriberPushLock(t *testing.T) {
 			errCh <- "outsideAskCards missed toolu_nolock"
 			return
 		}
-		if s := byID(n.sessionList(context.Background(), false))[sidA]; s.Capabilities == nil || !s.Capabilities.Approve || s.AttentionReason != proto.AttentionClaudeAnswer {
+		if s := byID(n.listing().List(context.Background(), false))[sidA]; s.Capabilities == nil || !s.Capabilities.Approve || s.AttentionReason != proto.AttentionClaudeAnswer {
 			errCh <- "sessionList lost Approve or AttentionClaudeAnswer while pushLock held"
 			return
 		}
@@ -787,15 +789,15 @@ func TestOutsideAskFlushesApproveEvenWhenLastListPreUpdated(t *testing.T) {
 	writeOutsideClaude(t, home, sidA, "claude-desktop-3p", "busy", inbox, nil)
 	// Capture a stale pollAgents snapshot (Approve=false) before the question appears, and publish baseline.
 	staleGen := n.outsideListGen.Load()
-	staleList := n.sessionList(context.Background(), false)
-	n.publish(staleList, false)
+	staleList := n.listing().List(context.Background(), false)
+	n.publisher().Publish(staleList, false)
 	waitFor(t, "baseline list", func() bool { return len(rec.snapshot()) >= 1 })
 	rec.clear()
 
 	// Append AskUserQuestion and simulate pollAgents updating n.lastList with Approve=true BEFORE writing to the wire.
 	appendLines(t, p, askCall(sidA, "toolu_wireorder", `{"questions":[{"question":"Go?","header":"Run","options":[{"label":"Yes"},{"label":"No"}],"multiSelect":false}]}`))
 	writeOutsideClaude(t, home, sidA, "claude-desktop-3p", "waiting", inbox, nil)
-	preList := n.sessionList(context.Background(), false)
+	preList := n.listing().List(context.Background(), false)
 	n.inventory.SetKey(listKey(preList))
 
 	n.codexQuestions().Publish(context.Background())
@@ -811,7 +813,7 @@ func TestOutsideAskFlushesApproveEvenWhenLastListPreUpdated(t *testing.T) {
 
 	// A stale pollAgents snapshot captured at staleGen must be dropped rather than overwriting Approve=true.
 	rec.clear()
-	n.publishGen(staleList, staleGen, false)
+	n.publisher().PublishGen(staleList, staleGen, false)
 	if len(rec.snapshot()) != 0 {
 		t.Fatalf("stale pollAgents snapshot overwrote flushed list: %+v", rec.snapshot())
 	}
@@ -911,7 +913,7 @@ func TestOutsideAskBeyond8MiBTrailingMetadata(t *testing.T) {
 	inbox := newFakeInbox(t, p)
 	writeOutsideClaude(t, home, sidA, "claude-desktop-3p", "waiting", inbox, nil)
 
-	pushMu := n.pushLock(sidA)
+	pushMu := n.output().Lock(sidA)
 	pushMu.Lock()
 	defer pushMu.Unlock()
 

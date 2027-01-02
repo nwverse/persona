@@ -152,7 +152,7 @@ func (n *Node) collectRuntimeUserInputs(ctx context.Context, serial int, gen uin
 			return n.echoes.TagReadOnlyOwned(echoKey, serial, gen, transcriptindex.EchoInRuntime, items)
 		},
 		func(items []proto.Item) []proto.Item {
-			out, _ := n.echoedRuntimeItemsOwned(echoKey, serial, gen, items, allowMutate)
+			out, _ := n.messages().RuntimeItemsOwned(echoKey, serial, gen, items, allowMutate)
 			return out
 		},
 	)

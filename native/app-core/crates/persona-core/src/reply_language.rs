@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod prose;
-mod script;
+pub(crate) mod script;
 
 use std::borrow::Cow;
 

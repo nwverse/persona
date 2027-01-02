@@ -77,7 +77,7 @@ func TestPushItemsFencesStaleGeneration(t *testing.T) {
 	const sid = "s-fence-gen"
 	count := func() int { hub.mu.Lock(); defer hub.mu.Unlock(); return len(hub.items) }
 
-	n.commitOutputCursor(sid, 10)
+	n.output().Commit(sid, 10)
 	if got := dir.Output().Items(sid).Value(); got != 10 {
 		t.Fatalf("current cursor = %d, want 10", got)
 	}
@@ -86,13 +86,13 @@ func TestPushItemsFencesStaleGeneration(t *testing.T) {
 		t.Fatal("old binding still current after replacement")
 	}
 	before := count()
-	if err := n.pushItems(sid, nil, transcript.Span{From: 9, To: 11}); err != sessionexec.ErrStaleGeneration {
+	if err := n.output().Push(sid, nil, transcript.Span{From: 9, To: 11}); err != sessionexec.ErrStaleGeneration {
 		t.Fatalf("stale push error = %v, want ErrStaleGeneration", err)
 	}
 	if count() != before {
 		t.Fatal("stale push wrote a session.items batch")
 	}
-	n.commitOutputCursor(sid, 99) // stale commit must not move the cursor
+	n.output().Commit(sid, 99) // stale commit must not move the cursor
 	if got := dir.Output().Items(sid).Value(); got != 10 {
 		t.Fatalf("cursor after stale commit = %d, want 10", got)
 	}
@@ -119,9 +119,9 @@ func TestCatchUpStopsOnStaleGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	mu := n.pushLock(sid)
+	mu := n.output().Lock(sid)
 	mu.Lock()
-	_, err := n.catchUp(sid, f, 0)
+	_, err := n.output().CatchUp(sid, f, 0)
 	mu.Unlock()
 	if err != sessionexec.ErrStaleGeneration {
 		t.Fatalf("catchUp error = %v, want ErrStaleGeneration", err)
@@ -154,7 +154,7 @@ func TestRefreshForPageScopesTryLockByGeneration(t *testing.T) {
 	holder.Lock() // the replaced generation is mid-catch-up
 	appendLines(t, path, `{"type":"user","uuid":"u1","timestamp":"2026-12-18T00:00:01Z","message":{"role":"user","content":"after"}}`)
 	done := make(chan any, 1)
-	go func() { done <- n.refreshForPage(sid, f) }()
+	go func() { done <- n.output().RefreshForPage(sid, f) }()
 	requireFullItemBlocked(t, done) // must not take the owner-less warm fast path
 	holder.Unlock()
 	select {

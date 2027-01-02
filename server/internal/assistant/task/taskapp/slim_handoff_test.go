@@ -87,11 +87,11 @@ func TestSlimHasRepoLinks(t *testing.T) {
 
 func TestBuildSlimTaskHandoffAndFiles(t *testing.T) {
 	entry := prompts.TaskHandoff{Language: "English", MCP: true}
-	leaf := BuildSlimTaskHandoff(entry, assistantwire.WorkModeExecute, "", true, false, false, false, false, false, false, 0, 0, nil, []string{"Fix parser."}, nil)
+	leaf := BuildSlimTaskHandoff(entry, assistantwire.WorkModeExecute, "", true, false, false, false, false, false, 0, 0, nil, []string{"Fix parser."}, nil)
 	if leaf.AllowSpawnHint || leaf.HasRepoLinks || !leaf.DeliveryPRHint {
 		t.Fatalf("leaf handoff = %+v", leaf)
 	}
-	coordDenied := BuildSlimTaskHandoff(entry, assistantwire.WorkModeCoordinate, "", true, false, false, false, false, false, false, 0, 2,
+	coordDenied := BuildSlimTaskHandoff(entry, assistantwire.WorkModeCoordinate, "", true, false, false, false, false, false, 0, 2,
 		&proto.BoundaryConstraints{DeniedTools: []string{"task_spawn"}}, []string{"Coordinate repos."}, nil)
 	if coordDenied.AllowSpawnHint || !coordDenied.HasRepoLinks || coordDenied.DeliveryPRHint {
 		t.Fatalf("coordDenied handoff = %+v", coordDenied)

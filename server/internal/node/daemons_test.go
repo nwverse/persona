@@ -18,9 +18,9 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/nwverse/persona/server/internal/node/runtimeextras"
-
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
@@ -459,7 +459,7 @@ func TestDaemonStaysInItsCorner(t *testing.T) {
 	if len(d.got("session.items")) != before+1 {
 		t.Fatal("the daemon was not asked for its own session's items")
 	}
-	freshOffline()
+	sessionlist.ClearOfflineRows()
 	if s, ok := listed(t, n)[sdkSession]; !ok || s.SourceKind != "" {
 		t.Fatal("the transcript's own row was hidden by a daemon's")
 	}

@@ -40,6 +40,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/telemetry"
@@ -291,7 +292,7 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 		done()
 		return nil, n.abandonStart(ctx, created, kind, err)
 	}
-	id = n.noteWorkAgent(ctx, launch, pane, id, cwd, launcher, kind, model, effort, mode, promptTitle(prompt))
+	id = n.noteWorkAgent(ctx, launch, pane, id, cwd, launcher, kind, model, effort, mode, metadata.PromptTitle(prompt))
 	if autoDegraded {
 		n.setAutoDegraded(id, true)
 	}
@@ -698,7 +699,7 @@ func (o agyPaneOwner) Submit(ctx context.Context, id string, req inputwire.Messa
 	clientMsgID := string(opts.ClientMsgID)
 	if clientMsgID != "" && !nodeassistant.IsSyntheticSegmentMsgID(clientMsgID) {
 		after := n.agyEchoBase(id, a.PaneID)
-		if err := n.sendWithEcho(cmp.Or(req.EchoSession, id), clientMsgID, rawText, len(req.Images), after, req.Source, nil, send); err != nil {
+		if err := n.messages().SendWithSource(cmp.Or(req.EchoSession, id), clientMsgID, rawText, len(req.Images), after, req.Source, nil, send); err != nil {
 			return false, err
 		}
 	} else if err := send(); err != nil {

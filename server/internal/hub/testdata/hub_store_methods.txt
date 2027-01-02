@@ -1,13 +1,5 @@
 # The methods of hub.Store. Kept by TestHubStoreStaysSmall (hub/architecture_guard_test.go): business tables are the
 # manager's, see docs/server/architecture.md「The hub is only a communication center」. Edit by hand, one method a line.
-CreateLockTest
-LockTest
-DueLockTests
-NextLockTestDue
-AttemptLockTest
-ReceiveLockTest
-RecoverLockTests
-PruneLockTests
 InsertDeviceSession
 UpdateDeviceSessionHeartbeat
 FinishDeviceSession

@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/heldstore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -101,22 +101,22 @@ func TestHeldOutboxStatesAndFilters(t *testing.T) {
 	offlineMachine(d, "mac", "Studio Mac")
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	row := func(seq int64, id, session, state, failure string) *heldRow {
-		return newHeldRow(db.HeldOperation{
+		return newHeldRow(heldstore.HeldOperation{
 			Seq: seq, MachineID: "mac", OpID: id, SessionID: session, State: state, Failure: failure,
 			SentAt: now, HeldAt: now, Text: "fixture message body", Images: 1,
 			Error: "refusal quoting fixture attachment", CredentialID: "fixture credential",
 		})
 	}
-	checking := row(4, "checking", "checking-agent", db.HeldWaiting, db.HeldUnclear)
+	checking := row(4, "checking", "checking-agent", heldstore.HeldWaiting, heldstore.HeldUnclear)
 	checking.checking = true
 	d.held.loaded = true
 	d.held.rows = map[string][]*heldRow{"mac": {
-		row(1, "unclear", "first", db.HeldFailed, db.HeldUnclear),
-		row(2, "blocked", "first", db.HeldWaiting, ""),
-		row(3, "sending", "sending-agent", db.HeldSending, ""),
+		row(1, "unclear", "first", heldstore.HeldFailed, heldstore.HeldUnclear),
+		row(2, "blocked", "first", heldstore.HeldWaiting, ""),
+		row(3, "sending", "sending-agent", heldstore.HeldSending, ""),
 		checking,
-		row(5, "signed-out", "other-agent", db.HeldFailed, db.HeldSignedOut),
-		row(6, "refused", "other-agent", db.HeldFailed, db.HeldRefused),
+		row(5, "signed-out", "other-agent", heldstore.HeldFailed, heldstore.HeldSignedOut),
+		row(6, "refused", "other-agent", heldstore.HeldFailed, heldstore.HeldRefused),
 	}}
 	handler := d.Handler(http.NotFoundHandler())
 	page := outboxPageOf(t, handler, outboxPath+"?limit=1&state=waiting")

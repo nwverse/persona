@@ -82,6 +82,40 @@ func TestRetiredBackfillDecisionRapid(t *testing.T) {
 	})
 }
 
+// TestRetiredBuiltinConsentMarker pins the explicit-confirmation declaration:
+// it defaults to false, survives the registry round trip, and only the opt-in
+// constructor flips it. Every existing retired entry keeps the default.
+func TestRetiredBuiltinConsentMarker(t *testing.T) {
+	saveRetiredBuiltins(t)
+
+	plain := NewRetiredBuiltin(json.RawMessage(`{"id":"plain","version":"1.0.0"}`))
+	if plain.RequiresConsent() {
+		t.Fatal("a new retired entry must not require consent by default")
+	}
+	confirmed := NewRetiredImport(json.RawMessage(`{"id":"imported","version":"1.0.0"}`)).WithConsentRequired()
+	if !confirmed.RequiresConsent() {
+		t.Fatal("WithConsentRequired did not mark the entry")
+	}
+	// The option returns a copy and does not mutate the receiver.
+	base := NewRetiredBuiltin(json.RawMessage(`{"id":"alpha","version":"1.0.0"}`))
+	marked := base.WithConsentRequired()
+	if base.RequiresConsent() || !marked.RequiresConsent() {
+		t.Fatalf("the option must return a marked copy: base=%v marked=%v", base.RequiresConsent(), marked.RequiresConsent())
+	}
+
+	SetRetiredBuiltins(map[string]RetiredBuiltin{
+		"alpha": base,
+		"beta":  marked,
+	}, func(string) bool { return false })
+	if RetiredBuiltinRequiresConsent("alpha") || !RetiredBuiltinRequiresConsent("beta") {
+		t.Fatalf("registry query mismatch: alpha=%v beta=%v",
+			RetiredBuiltinRequiresConsent("alpha"), RetiredBuiltinRequiresConsent("beta"))
+	}
+	if RetiredBuiltinRequiresConsent("missing") {
+		t.Fatal("an unregistered id must not require consent")
+	}
+}
+
 // TestRetiredBuiltinManifestsAccess checks the composition list hands back a
 // copy the caller cannot mutate and that a later set replaces the list.
 func TestRetiredBuiltinManifestsAccess(t *testing.T) {

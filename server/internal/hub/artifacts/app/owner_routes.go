@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 )
 
 // Limits is the artifact storage, page-state and request quota configuration. Its defaults and effective merge
@@ -187,7 +188,7 @@ func WriteMutationError(w http.ResponseWriter, r *http.Request, err error, fail 
 
 // WithStateUsage fills a page's stored-data totals into its DTO (zero when they cannot be read).
 func WithStateUsage(ctx context.Context, s *db.DB, a db.PublishedArtifact, dto ArtifactDTO) ArtifactDTO {
-	if u, err := s.ArtifactStateUsageFor(ctx, a.Issuer, a.OwnerSubject, a.ArtifactID); err == nil {
+	if u, err := statestore.NewFromDB(s).ArtifactStateUsageFor(ctx, a.Issuer, a.OwnerSubject, a.ArtifactID); err == nil {
 		dto.StateBytes, dto.StateKeyCount = u.TotalBytes(), u.TotalKeys()
 	}
 	return dto
@@ -226,7 +227,7 @@ func (h *ownerRoutes) listArtifacts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC()
-	usages, _ := s.ArtifactStateUsagesForOwner(ctx, caller.Issuer, caller.OwnerSubject)
+	usages, _ := statestore.NewFromDB(s).ArtifactStateUsagesForOwner(ctx, caller.Issuer, caller.OwnerSubject)
 	out := make([]ArtifactDTO, 0, len(rows))
 	for _, a := range rows {
 		dto := h.d.Presenter().Artifact(a, false, now)

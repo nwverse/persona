@@ -205,7 +205,7 @@ func TestForceCloseRestingHerdrCodexHooksReview(t *testing.T) {
 
 func TestForceCloseStaleHerdrCodexHooksReview(t *testing.T) {
 	n, f, _ := codexNode(t, proto.StatusIdle)
-	n.dialogs.m = map[string]*paneDialog{cxPane: {at: time.Now(), head: "Hooks need review", session: cxID}}
+	seedDialog(n, cxID, cxPane, "Hooks need review", time.Now())
 	f.setScreen(cxPane, "• The report mentioned Hooks need review.\n\n"+cxEmpty)
 
 	_, err := request(t, n, "session.close", map[string]any{"session_id": cxID, "force": true})
@@ -231,18 +231,18 @@ func TestForceCloseHerdrCodexHooksReviewFollowsTurnOver(t *testing.T) {
 		f.reply("pane.list", map[string]any{"panes": []map[string]any{{"id": cxPane, "tab_id": a.TabID}}})
 		f.setScreen(cxPane, codexHooksReviewScreen)
 
-		n.sessionList(t.Context(), false)
-		n.dialogs.mu.Lock()
-		dlg := n.dialogs.m[cxPane]
+		n.listing().List(t.Context(), false)
+
+		dlg := n.listPolicy.Dialog(cxPane)
 		if dlg != nil {
-			dlg.at = time.Now().Add(-time.Minute)
+			n.listPolicy.Reschedule(dlg, time.Now().Add(-time.Minute))
 		}
-		n.dialogs.mu.Unlock()
+
 		if dlg == nil {
 			t.Fatal("list did not schedule a hooks review probe after the turn completed")
 		}
 		waitFor(t, "blocked Codex hooks review after turn completion", func() bool {
-			for _, row := range n.sessionList(t.Context(), false) {
+			for _, row := range n.listing().List(t.Context(), false) {
 				if row.SessionID == cxID && row.Status == proto.StatusBlocked && row.AttentionReason == "Hooks need review" {
 					return true
 				}

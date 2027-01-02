@@ -15,6 +15,63 @@ use meter::{SAMPLES, bench};
 use persona_core::{entries, inbox, sidebar_chats, triage};
 use serde_json::{Value, json};
 
+#[cfg(feature = "chat-replay")]
+use persona_core as domain;
+#[cfg(feature = "chat-replay")]
+#[path = "../../../tests/hotpath_readers.rs"]
+mod readers;
+
+#[cfg(all(feature = "chat-replay", feature = "frame-replay", feature = "screen-tiers"))]
+#[path = "../../../tests/hotpath_projections.rs"]
+mod projections;
+
+#[cfg(all(feature = "chat-replay", feature = "frame-replay", feature = "screen-tiers"))]
+#[test]
+#[ignore = "host-only release benchmark; see native/app-core/README.md"]
+fn batch_hotpaths() {
+    projections::measure("rust", |project, input| project(input).unwrap());
+}
+
+#[cfg(feature = "chat-replay")]
+#[test]
+#[ignore = "host-only release benchmark; see native/app-core/README.md"]
+fn reader_hotpaths() {
+    use persona_core::screen_input::PixelScroll;
+    readers::measure("rust", |project, input| project(input).unwrap());
+    if std::env::var_os("PERSONA_BENCH_COLD").is_some() {
+        return;
+    }
+    let bytes: Vec<_> = (0..256)
+        .map(|i| {
+            let mut record = [200, 1, 1, 2, (i % 4) as u8, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0];
+            record[8..12].copy_from_slice(&(i as f32 / 4.0).to_be_bytes());
+            record[12..].copy_from_slice(&(-(i as f32) / 8.0).to_be_bytes());
+            record
+        })
+        .collect();
+    let records: Vec<_> = bytes.iter().map(|b| PixelScroll::decode(b).unwrap()).collect();
+    for (r, mut b) in records.iter().zip(bytes.iter().copied()) {
+        b[5..8].fill(0);
+        assert_eq!(r.encode().unwrap(), b);
+    }
+    corpus("binary.decode256", &bytes, |b| PixelScroll::decode(b).unwrap());
+    corpus("binary.encode256", &records, |r| r.encode().unwrap());
+    let waits = [
+        (None, 0),
+        (Some(21_600_001), 0),
+        (Some(21_600_000), 0),
+        (Some(1), 0),
+        (Some(0), 0),
+        (Some(-1), 0),
+        (Some(-1), 1),
+        (Some(-1), 2),
+        (Some(-1), 3),
+    ];
+    corpus("scalar.wait9", &waits, |&(at, tried)| {
+        persona_core::due_groups::boundary_wait_ms(at, 0, tried)
+    });
+}
+
 const NOW: &str = "2026-01-01T12:00:00Z";
 
 fn time(i: usize) -> String {

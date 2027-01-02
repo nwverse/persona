@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -538,8 +539,8 @@ func TestClaudeSignInStartCountsAsAuth(t *testing.T) {
 		f.onCheck = func(*fakeHub) { <-release } // the start's record, before the check it calls for replaces it
 		err := fmt.Errorf("session.start: %w", &rpc.Error{Code: proto.CodeClaudeNotLoggedIn,
 			Message: "这台电脑上的 Claude Code 启动入口「claude」还没有登录，Agent 没有启动。请在这台电脑的终端里使用该启动入口运行 `claude auth login` 登录，再重新启动 Agent。"}) // i18n-ignore: a node's words in its default language
-		if models.StartStalled(err) || models.StartRefused(err) || !launcherSpecificFailure(err) {
-			t.Fatalf("stalled %v, refused %v, launcher's %v", models.StartStalled(err), models.StartRefused(err), launcherSpecificFailure(err))
+		if models.StartStalled(err) || models.StartRefused(err) || !taskapp.LauncherSpecificFailure(err) {
+			t.Fatalf("stalled %v, refused %v, launcher's %v", models.StartStalled(err), models.StartRefused(err), taskapp.LauncherSpecificFailure(err))
 		}
 		if code, _ := models.CodedStartRefusal(err); code != proto.CodeClaudeNotLoggedIn {
 			t.Fatalf("task code %q", code)
@@ -565,8 +566,8 @@ func TestCodexSignInStartCountsAsAuth(t *testing.T) {
 		f.onCheck = func(*fakeHub) { <-release } // the start's record, before the check it calls for replaces it
 		err := fmt.Errorf("session.start: %w", &rpc.Error{Code: proto.CodeCodexNotLoggedIn,
 			Message: "电脑上的 Codex 还没登录：它打开后停在登录界面，Agent 没有启动。\n› 1. Sign in with ChatGPT"}) // i18n-ignore: a node's words in its default language
-		if models.StartStalled(err) || models.StartRefused(err) || !launcherSpecificFailure(err) {
-			t.Fatalf("stalled %v, refused %v, launcher's %v", models.StartStalled(err), models.StartRefused(err), launcherSpecificFailure(err))
+		if models.StartStalled(err) || models.StartRefused(err) || !taskapp.LauncherSpecificFailure(err) {
+			t.Fatalf("stalled %v, refused %v, launcher's %v", models.StartStalled(err), models.StartRefused(err), taskapp.LauncherSpecificFailure(err))
 		}
 		if code, _ := models.CodedStartRefusal(err); code != proto.CodeCodexNotLoggedIn {
 			t.Fatalf("task code %q", code)
@@ -600,7 +601,7 @@ func TestAgyStartTimeoutCountsAsLauncherTimeout(t *testing.T) {
 		if kind := models.CodedLauncherErrorKind(err); kind != models.ErrKindTimeout {
 			t.Fatalf("CodedLauncherErrorKind = %q, want %q", kind, models.ErrKindTimeout)
 		}
-		if !launcherSpecificFailure(err) {
+		if !taskapp.LauncherSpecificFailure(err) {
 			t.Fatal("agy start timeout must count as a launcher-specific failure so another launcher is suggested")
 		}
 		if code, _ := models.CodedStartRefusal(err); code != proto.CodeAgyStartTimeout {

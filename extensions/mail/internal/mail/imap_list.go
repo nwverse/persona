@@ -65,17 +65,24 @@ func (s *IMAP) ListMessages(ctx context.Context, opts ListOptions) (*ListResult,
 	case limit > maxListLimit:
 		limit = maxListLimit
 	}
-	mailbox := opts.Mailbox // an IMAP folder name can contain leading or trailing spaces
-	if mailbox == "" {
+	requestedMailbox := opts.Mailbox // an IMAP folder name can contain leading or trailing spaces
+	if requestedMailbox == "" {
+		requestedMailbox = "INBOX"
+	}
+	mailbox := requestedMailbox
+	if strings.EqualFold(mailbox, "INBOX") {
 		mailbox = "INBOX"
 	}
 
+	if opts.AccountID != "" && mailbox != "INBOX" && opts.Query == "" && limit > ArchiveNonInboxPageSize {
+		limit = ArchiveNonInboxPageSize
+	}
 	if opts.AccountID != "" {
 		a, err := s.host.Account(opts.AccountID.String())
 		if err != nil {
 			return nil, err
 		}
-		return s.listOne(ctx, a, mailbox, limit, opts.BeforeUID, opts.Query)
+		return s.listOne(ctx, a, requestedMailbox, limit, opts.BeforeUID, opts.Query)
 	}
 
 	accounts := s.host.Accounts()

@@ -44,7 +44,8 @@ type pageState struct {
 	Operation string `json:"operation,omitempty"`
 	// History opens the owner-only paginated history. The default page keeps the privacy-safe active projection; raw
 	// capture text is rendered only after the owner explicitly opens history or a detail row.
-	History bool `json:"history,omitempty"`
+	History bool   `json:"history,omitempty"`
+	Project string `json:"project,omitempty"`
 	// Before is the start cursor of the page currently shown (the newest-first position of its first row).
 	Before string `json:"before,omitempty"`
 	// Next is the cursor for the next older page, kept separate from Before so opening detail and returning does not
@@ -96,6 +97,16 @@ func (p *page) actionInbox(ctx context.Context, request *ext.UIRequest) (*wire.A
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	for key := range request.Values {
+		if nonCanonicalMetadataKey(key) {
+			return nil, &ext.Error{Code: "invalid", Message: "invalid capture metadata"}
+		}
+	}
+	// Validate metadata on every action, not only save, so navigation cannot carry a malformed filter into page state.
+	var submitted CreateInput
+	if err := saveMetadata(request.Values, &submitted); err != nil {
+		return nil, &ext.Error{Code: "invalid", Message: "invalid capture metadata"}
+	}
 	state, hadState, err := p.state(request.State)
 	if err != nil {
 		return nil, err
@@ -116,6 +127,7 @@ func (p *page) actionInbox(ctx context.Context, request *ext.UIRequest) (*wire.A
 	// Navigation and detail actions only change the page state; they never create or mutate a capture.
 	switch request.Action {
 	case actionHistory:
+		state.Project = submitted.Project
 		state.History = true
 		state.Before = ""
 		state.Next = ""
@@ -123,6 +135,7 @@ func (p *page) actionInbox(ctx context.Context, request *ext.UIRequest) (*wire.A
 		return p.navView(ctx, request.Locale, state, note, link, space)
 	case actionHome:
 		state.History = false
+		state.Project = ""
 		state.Before = ""
 		state.Next = ""
 		state.Detail = ""
@@ -140,6 +153,12 @@ func (p *page) actionInbox(ctx context.Context, request *ext.UIRequest) (*wire.A
 		state.Detail = ""
 		return p.navView(ctx, request.Locale, state, note, link, space)
 	case actionDetail:
+		if project := submitted.Project; project != "" && state.History {
+			if state.Project != "" && state.Project != project {
+				return nil, &ext.Error{Code: "invalid", Message: "conflicting project filter"}
+			}
+			state.Project = project
+		}
 		id := strings.TrimSpace(request.Values["id"])
 		if id != "" {
 			state.Detail = id
@@ -150,6 +169,7 @@ func (p *page) actionInbox(ctx context.Context, request *ext.UIRequest) (*wire.A
 			state.Detail = "" // return to the history page below at the same start cursor
 		} else {
 			state.History = false
+			state.Project = ""
 			state.Before = ""
 			state.Next = ""
 		}
@@ -169,14 +189,18 @@ func (p *page) actionInbox(ctx context.Context, request *ext.UIRequest) (*wire.A
 	if strings.TrimSpace(note) == "" && strings.TrimSpace(link) != "" {
 		kind = KindURL
 	}
-	receipt, createErr := service.Create(ctx, CreateInput{
+	input := CreateInput{
 		ClientOperationID: state.Operation,
 		Source:            string(SourceWeb),
 		Kind:              string(kind),
 		Text:              note,
 		URL:               link,
 		SpaceHint:         space,
-	})
+		Project:           submitted.Project,
+		Tags:              submitted.Tags,
+		AutoTag:           submitted.AutoTag,
+	}
+	receipt, createErr := service.Create(ctx, input)
 	if createErr != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -196,6 +220,15 @@ func (p *page) actionInbox(ctx context.Context, request *ext.UIRequest) (*wire.A
 	}
 
 	next := state
+	// Inside owner history, an explicit project value also updates the active filter. The active page never carries a
+	// project in state; omitting the value preserves the current history filter and an explicit empty value clears it.
+	if state.History {
+		if _, ok := request.Values["project"]; ok {
+			next.Project = submitted.Project
+		}
+	} else {
+		next.Project = ""
+	}
 	newOperation, err := p.operationID()
 	if err != nil {
 		return nil, err
@@ -223,10 +256,18 @@ func (p *page) navView(ctx context.Context, locale string, state pageState, note
 
 func (p *page) state(raw string) (pageState, bool, error) {
 	var state pageState
-	if raw != "" {
-		_ = json.Unmarshal([]byte(raw), &state) // Malformed or old state simply starts a new operation.
+	// Legacy non-object state starts a fresh operation. Never silently drop a bad filter.
+	if strings.HasPrefix(strings.TrimSpace(raw), "{") {
+		data := []byte(raw)
+		if !utf8.Valid(data) || !validMetadataJSON(data) || json.Unmarshal(data, &state) != nil {
+			return pageState{}, false, &ext.Error{Code: "invalid", Message: "invalid capture state"}
+		}
 	}
 	if clientOperationIDPattern.MatchString(state.Operation) {
+		if !state.History {
+			// Project filtering and its reference are owner-history concerns. Keep them out of the active projection.
+			state.Project = ""
+		}
 		return state, true, nil
 	}
 	id, err := p.operationID()
@@ -234,6 +275,9 @@ func (p *page) state(raw string) (pageState, bool, error) {
 		return pageState{}, false, err
 	}
 	state.Operation = id
+	if !state.History {
+		state.Project = ""
+	}
 	return state, false, nil
 }
 
@@ -285,7 +329,7 @@ func (p *page) inboxView(ctx context.Context, locale string, state pageState, no
 	}
 	view.Sections = append(view.Sections, wire.Section{Key: "capture-compose", Items: formItems})
 
-	active, err := service.Active(ctx)
+	active, err := service.activeForProject(ctx, state.Project)
 	if err != nil {
 		if !keepAfterCommit && ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -298,7 +342,7 @@ func (p *page) inboxView(ctx context.Context, locale string, state pageState, no
 	view.Sections = append(view.Sections, activeSection(words, active))
 
 	if state.Detail != "" {
-		detail, detailErr := p.detailSection(ctx, words, service, CaptureID(state.Detail))
+		detail, detailErr := p.detailSection(ctx, words, service, CaptureID(state.Detail), state.Project)
 		if detailErr != nil {
 			view.Sections = append(view.Sections, wire.Section{Items: []wire.Component{{
 				Type: wire.ComponentText, Key: "capture-detail-failed", Text: words.text("detail_failed"),
@@ -307,7 +351,7 @@ func (p *page) inboxView(ctx context.Context, locale string, state pageState, no
 			view.Sections = append(view.Sections, detail)
 		}
 	} else if state.History {
-		page, historyErr := service.History(ctx, HistoryCursor(state.Before), historyEntryMost)
+		page, historyErr := service.HistoryForProject(ctx, HistoryCursor(state.Before), historyEntryMost, state.Project)
 		if historyErr != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -319,12 +363,12 @@ func (p *page) inboxView(ctx context.Context, locale string, state pageState, no
 			// Keep Before as this page's start cursor; Next is only consumed when the owner clicks older. Opening
 			// detail and coming back therefore re-renders the same page.
 			state.Next = string(page.Next)
-			view.Sections = append(view.Sections, historySection(words, page, state.Before, state.Next))
+			view.Sections = append(view.Sections, historySection(words, page, state.Before, state.Next, state.Project))
 		}
 	} else {
 		view.Sections = append(view.Sections, wire.Section{Key: "capture-history-open", Items: []wire.Component{{
 			Type: wire.ComponentButton, Key: "capture-history-open-button", Title: words.text("history_open"),
-			Action: &wire.Action{ID: actionHistory, Submit: true},
+			Action: &wire.Action{ID: actionHistory, Submit: true, Values: projectActionValues(state.Project, nil)},
 		}}})
 	}
 	view.State = ext.EncodeState(state)
@@ -431,6 +475,9 @@ func historySubtitle(words messages, capture Capture) string {
 	if !capture.CreatedAt.IsZero() {
 		parts = append(parts, capture.CreatedAt.UTC().Format("2006-01-02 15:04"))
 	}
+	if capture.Project != "" {
+		parts = append(parts, "projects/"+capture.Project)
+	}
 	if capture.SpaceHint != "" {
 		parts = append(parts, capture.SpaceHint)
 	}
@@ -439,11 +486,15 @@ func historySubtitle(words messages, capture Capture) string {
 
 // historySection renders one page. startCursor is the cursor that produced this page (non-empty on older pages, so
 // the newer button returns to the first page); nextCursor is the cursor for the following page and enables older.
-func historySection(words messages, page HistoryPage, startCursor, nextCursor string) wire.Section {
-	section := wire.Section{Key: "capture-history", Title: words.text("history_title")}
+func historySection(words messages, page HistoryPage, startCursor, nextCursor, project string) wire.Section {
+	title := words.text("history_title")
+	if project != "" {
+		title += " (" + project + ")"
+	}
+	section := wire.Section{Key: "capture-history", Title: title}
 	section.Items = append(section.Items, wire.Component{
 		Type: wire.ComponentButton, Key: "capture-history-close", Title: words.text("history_close"),
-		Action: &wire.Action{ID: actionHome, Submit: true},
+		Action: &wire.Action{ID: actionHome, Submit: true, Values: projectActionValues(project, nil)},
 	})
 	if len(page.Rows) == 0 {
 		section.Items = append(section.Items, wire.Component{Type: wire.ComponentText, Text: words.text("history_empty")})
@@ -452,7 +503,7 @@ func historySection(words messages, page HistoryPage, startCursor, nextCursor st
 	if startCursor != "" {
 		section.Items = append(section.Items, wire.Component{
 			Type: wire.ComponentButton, Key: "capture-history-newer", Title: words.text("history_newer"),
-			Action: &wire.Action{ID: actionNewer, Submit: true},
+			Action: &wire.Action{ID: actionNewer, Submit: true, Values: projectActionValues(project, nil)},
 		})
 	}
 	usedKeys := make(map[string]struct{}, len(page.Rows))
@@ -465,17 +516,29 @@ func historySection(words messages, page HistoryPage, startCursor, nextCursor st
 			Action: &wire.Action{
 				ID:     actionDetail,
 				Submit: true,
-				Values: map[string]string{"id": string(capture.ID)},
+				Values: projectActionValues(project, map[string]string{"id": string(capture.ID)}),
 			},
 		})
 	}
 	if nextCursor != "" {
 		section.Items = append(section.Items, wire.Component{
 			Type: wire.ComponentButton, Key: "capture-history-older", Title: words.text("history_older"),
-			Action: &wire.Action{ID: actionOlder, Submit: true},
+			Action: &wire.Action{ID: actionOlder, Submit: true, Values: projectActionValues(project, nil)},
 		})
 	}
 	return section
+}
+
+// projectActionValues keeps the active filter explicit on every history action while leaving the empty filter absent.
+func projectActionValues(project string, values map[string]string) map[string]string {
+	if project == "" {
+		return values
+	}
+	if values == nil {
+		values = make(map[string]string)
+	}
+	values["project"] = project
+	return values
 }
 
 // historyEntryKey namespaces history row keys separately from the active section so the same capture can appear in
@@ -484,14 +547,17 @@ func historyEntryKey(id CaptureID, used map[string]struct{}) string {
 	return entryRowKeyWithPrefix(id, used, "capture-history-entry-")
 }
 
-func (p *page) detailSection(ctx context.Context, words messages, service *Service, id CaptureID) (wire.Section, error) {
+func (p *page) detailSection(ctx context.Context, words messages, service *Service, id CaptureID, project string) (wire.Section, error) {
 	capture, err := service.Capture(ctx, id)
 	if err != nil {
 		return wire.Section{}, err
 	}
+	if project != "" && capture.Project != project {
+		return wire.Section{}, ErrCaptureNotFound
+	}
 	items := []wire.Component{{
 		Type: wire.ComponentButton, Key: "capture-detail-back", Title: words.text("detail_back"),
-		Action: &wire.Action{ID: actionBack, Submit: true},
+		Action: &wire.Action{ID: actionBack, Submit: true, Values: projectActionValues(project, nil)},
 	}}
 	items = append(items, wire.Component{
 		Type: wire.ComponentText, Key: "capture-detail-title", Text: ownerTitle(capture),
@@ -510,6 +576,9 @@ func (p *page) detailSection(ctx context.Context, words messages, service *Servi
 	})
 	if capture.SpaceHint != "" {
 		items = append(items, detailMetaRow(words.text("detail_space"), capture.SpaceHint, "capture-detail-space"))
+	}
+	if capture.Project != "" {
+		items = append(items, wire.Component{Type: wire.ComponentText, Key: "capture-detail-project", Text: "projects/" + capture.Project})
 	}
 	if capture.URL != "" {
 		items = append(items, wire.Component{

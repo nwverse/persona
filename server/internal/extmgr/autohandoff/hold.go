@@ -70,6 +70,16 @@ func HoldOrphan(enabled, conflict, retained bool) string {
 	return HoldUnsaved(conflict, retained)
 }
 
+// HoldOrphanConsent is HoldOrphan with an explicit-confirmation declaration.
+// The declaration applies only to an orphan HoldOrphan would otherwise release
+// (""); every fail-closed reason (off, conflict, retained settings) still wins.
+func HoldOrphanConsent(enabled, conflict, retained, requireConsent bool) string {
+	if hold := HoldOrphan(enabled, conflict, retained); hold != "" || !requireConsent {
+		return hold
+	}
+	return NeedsPermission
+}
+
 // HoldUnsaved is what still holds a built-in without a row that Hold lets go, once the store was read. conflict: the
 // store has a row of it after all, or could not be read. retained: an uninstalled installation left its settings in
 // the slot. Continuing would pick them up unasked, so only the owner's confirmation settles it.

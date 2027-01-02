@@ -120,6 +120,11 @@ nonisolated struct InboxItem: Codable, Identifiable, Hashable, Sendable {
     var linkedPersonalTodos: [InboxLinkedPersonalTodo]? = nil
     /// Bindable external entities projected onto this item (`external_entities`). Older hubs omit it.
     var externalEntities: [InboxExternalEntity]? = nil
+    /// What the item offers now, decided by its manager (#19151): whether a reply typed here can go out
+    /// (`can_reply`) and whether Draft reply is offered (`can_draft`). Older hubs omit both; `offersReply` and
+    /// `offersDraft` fall back to this client's own rule.
+    var canReply: Bool? = nil
+    var canDraft: Bool? = nil
 
     /// One row merged into another: where it came from.
     nonisolated struct MergeRef: Codable, Hashable, Sendable {
@@ -378,6 +383,7 @@ nonisolated struct InboxItem: Codable, Identifiable, Hashable, Sendable {
         case linkedTasks = "linked_tasks"
         case linkedPersonalTodos = "linked_personal_todos"
         case externalEntities = "external_entities"
+        case canReply = "can_reply", canDraft = "can_draft"
         case mailBodyClipping = "mail_body_truncated"
         case accountName = "account_name", startedAt = "started_at", updatedAt = "updated_at", doneAt = "done_at", doneBy = "done_by"
         case chainCount = "chain_count"
@@ -468,6 +474,58 @@ nonisolated struct InboxItem: Codable, Identifiable, Hashable, Sendable {
         case "moment": moment?.notice?.hasPrefix("atIn") == true ? String(localized: "@Me") : String(localized: "Moments")
         default: nil
         }
+    }
+}
+
+/// One one-tap hand-off ask as the manager sends it on an item's page (`handoff.presets`, #19151): the chip's id,
+/// its title and the words sent after the item. Older managers omit the `handoff` offers altogether.
+nonisolated struct InboxHandOffPreset: Codable, Hashable, Sendable {
+    var id: String
+    var title: String?
+    var ask: String
+
+    init(id: String, title: String? = nil, ask: String) {
+        self.id = id
+        self.title = title
+        self.ask = ask
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // A field of another shape is left out rather than failing the whole item page.
+        id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
+        title = try? c.decodeIfPresent(String.self, forKey: .title)
+        ask = (try? c.decodeIfPresent(String.self, forKey: .ask)) ?? ""
+    }
+
+    enum CodingKeys: String, CodingKey { case id, title, ask }
+
+    /// Whether the manager's ask can be drawn and sent: its words are not blank.
+    var isUsable: Bool { !ask.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    /// The chip's title: the manager's, trimmed, or the ask when it is blank.
+    var resolvedTitle: String {
+        let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? ask : trimmed
+    }
+}
+
+nonisolated extension InboxItem {
+    /// Whether a reply typed here can go out: the manager's answer (`can_reply`) when it sends one; from an older
+    /// hub, this client's own rule (a connector's thread only when its connector takes replies). The hub's mail
+    /// module flag still applies on top (`MailModule.access.offersReply(to:)`).
+    var offersReply: Bool {
+        if let canReply { return canReply }
+        return connector.map { $0.canReply == true } ?? true
+    }
+
+    /// Whether Draft reply is offered: the manager's answer (`can_draft`) when it sends one; from an older hub, this
+    /// client's own rule (a reply can go out, the item is open, and no suggested reply waits for confirmation; a
+    /// reply handed back to its conversation is not one waiting).
+    var offersDraft: Bool {
+        if let canDraft { return canDraft }
+        guard offersReply, !isDone else { return false }
+        return !(currentSuggestion.map { $0.kind == "reply" && !$0.isHandback } ?? false)
     }
 }
 

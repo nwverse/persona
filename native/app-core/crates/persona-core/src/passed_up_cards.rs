@@ -6,7 +6,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ids_wire::{InteractionID, MachineID, SessionID};
-use crate::projection_input::{CardDelivery, CardKind, Record, SessionKey};
+use crate::projection_input::{CardDelivery, CardKind, Record, SessionKey, Text};
 use crate::state::CardOwner;
 use serde::{Deserialize, Serialize};
 
@@ -17,12 +17,13 @@ struct ManagerId(String);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
+struct Input<'a> {
     main: SessionID,
     lead: SessionID,
     manager: ManagerId,
     sessions: Vec<Record<Row>>,
-    interactions: Vec<Record<Card>>,
+    #[serde(borrow)]
+    interactions: Vec<Record<Card<'a>>>,
     mutes: Option<Record<Mutes>>,
 }
 
@@ -49,30 +50,49 @@ struct Mutes {
 }
 
 impl Mutes {
-    fn silenced(&self, key: &SessionKey, asker: Option<&Row>) -> bool {
+    fn silenced(&self, key: &SessionKey, asker: Option<&Row>, path: &mut String) -> bool {
         if asker.is_some_and(|row| row.hidden_by_directory || row.session_hidden) {
             return true;
         }
-        let path = format!("{}/{}", key.machine_id, key.session_id);
-        self.sessions.contains(&path)
-            || !self.allowed.contains(&path)
-                && asker.and_then(|r| r.space_name.as_ref()).is_some_and(|space| {
-                    !space.is_empty() && self.spaces.contains(&format!("{}/{space}", key.machine_id))
-                })
+        if self.sessions.is_empty() && self.spaces.is_empty() {
+            return false;
+        }
+        // Keep opaque IDs (including slashes) intact. Reuse one buffer across both lookups and all cards.
+        path.clear();
+        path.push_str(key.machine_id.as_str());
+        path.push('/');
+        path.push_str(key.session_id.as_str());
+        if self.sessions.contains(path.as_str()) {
+            return true;
+        }
+        if self.spaces.is_empty() || self.allowed.contains(path.as_str()) {
+            return false;
+        }
+        asker.and_then(|r| r.space_name.as_ref()).is_some_and(|space| {
+            path.truncate(key.machine_id.as_str().len() + 1);
+            path.push_str(space);
+            !space.is_empty() && self.spaces.contains(path.as_str())
+        })
     }
 }
 
 #[derive(Deserialize)]
-struct Words {
-    what: Option<String>,
-    why_now: Option<String>,
-    recommend: Option<String>,
-    cost: Option<String>,
-    reason: Option<String>,
-    deadline: Option<String>,
+struct Words<'a> {
+    #[serde(borrow)]
+    what: Option<Text<'a>>,
+    #[serde(borrow)]
+    why_now: Option<Text<'a>>,
+    #[serde(borrow)]
+    recommend: Option<Text<'a>>,
+    #[serde(borrow)]
+    cost: Option<Text<'a>>,
+    #[serde(borrow)]
+    reason: Option<Text<'a>>,
+    #[serde(borrow)]
+    deadline: Option<Text<'a>>,
 }
 
-impl Words {
+impl Words<'_> {
     fn present(&self) -> bool {
         [
             &self.what,
@@ -84,12 +104,12 @@ impl Words {
         ]
         .into_iter()
         .flatten()
-        .any(|s| !s.trim().is_empty())
+        .any(|s| !s.0.trim().is_empty())
     }
 }
 
 #[derive(Deserialize)]
-struct Card {
+struct Card<'a> {
     id: InteractionID,
     #[serde(flatten)]
     key: SessionKey,
@@ -98,12 +118,13 @@ struct Card {
     folded_under: Option<SessionID>,
     #[serde(default)]
     delegating: bool,
-    delegate: Option<Record<Words>>,
+    #[serde(borrow)]
+    delegate: Option<Record<Words<'a>>>,
     #[serde(flatten)]
     delivery: CardDelivery,
 }
 
-impl Card {
+impl Card<'_> {
     fn home(&self) -> &SessionID {
         self.folded_under
             .as_ref()
@@ -134,7 +155,7 @@ fn local_group(machine: &MachineID) -> bool {
     })
 }
 
-impl Input {
+impl Input<'_> {
     fn lists(&self) -> Result<Lists<'_>, &'static str> {
         if self.main.as_str().trim().is_empty()
             || self.lead.as_str().trim().is_empty()
@@ -142,7 +163,7 @@ impl Input {
         {
             return Err(INVALID);
         }
-        let mut sessions = HashMap::new();
+        let mut sessions = HashMap::with_capacity(self.sessions.len());
         let mut others = HashSet::new();
         for row in &self.sessions {
             if !row.key.valid() || sessions.insert(&row.key, &**row).is_some() {
@@ -158,7 +179,8 @@ impl Input {
         }
         let none = Mutes::default();
         let mutes = self.mutes.as_deref().unwrap_or(&none);
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::with_capacity(self.interactions.len());
+        let mut path = String::new();
         let mut lists = Lists::default();
         for card in &self.interactions {
             let key = &card.key;
@@ -180,7 +202,7 @@ impl Input {
                 && !card.delegating
                 && others.contains(card.home())
                 && card.delegate.as_deref().is_some_and(Words::present)
-                && !mutes.silenced(key, sessions.get(key).copied());
+                && !mutes.silenced(key, sessions.get(key).copied(), &mut path);
             let sessionless = key.session_id.as_str().is_empty() && owner == &self.manager && !card.delegating;
             let main = direct && key.session_id == self.main || sessionless || passed;
             if main {

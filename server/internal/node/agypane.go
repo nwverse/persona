@@ -20,10 +20,12 @@ import (
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -132,7 +134,7 @@ func (n *Node) paneFSMDeps() agy.PaneFSMDeps {
 		},
 		AttachUses:     n.toolViews.attachWithUses,
 		AttachUsesLazy: n.toolViews.attachWithUsesLazy,
-		ItemSize:       itemSize,
+		ItemSize:       sessionexec.ItemSize,
 
 		WatchAgy: func(ctx context.Context, id, pane, fixedConv string, since int, clientHistory string) {
 			n.watchAgy(rpc.ConnContext(ctx), id, pane, fixedConv, since, clientHistory)
@@ -289,9 +291,9 @@ func agyHistoryPageWithRoot(h agyHistory, root *os.Root, p agyPageParams, id str
 
 // agyEchoBase returns the current agy pane transcript sequence before a send is typed so echo matching only claims
 // USER_INPUT records written after this send.
-func (n *Node) agyEchoBase(id, pane string) echoAfter {
+func (n *Node) agyEchoBase(id, pane string) stream.Position {
 	base := agy.PaneResolveEchoBase(n.paneFSMDeps(), id, pane)
-	return echoAfter{seq: base.Seq, in: transcriptindex.EchoInTranscript, history: base.History}
+	return stream.TranscriptPosition(base.Seq, base.History)
 }
 
 // agyEchoItems matches expected sends against a real agy pane transcript (never placeholder agyNotice items) and
@@ -304,7 +306,7 @@ func (n *Node) agyEchoItems(id string, items []proto.Item) []proto.Item {
 		start := agyAfter(items, from)
 		if start < len(items) {
 			for _, r := range n.echoes.Match(id, transcriptindex.EchoInTranscript, items[start:]) {
-				n.notifyEcho(r)
+				n.messages().Notify(r)
 			}
 		}
 	}
@@ -325,7 +327,7 @@ func (n *Node) agySubagentCall(ctx context.Context, method, id string, raw json.
 		if method == "session.unwatch" {
 			n.mu.Lock()
 			w := n.watchBook.ActiveValue(id)
-			isAgyWatch := w != nil && w.agy != nil
+			isAgyWatch := w != nil && w.Local().agy != nil
 			n.mu.Unlock()
 			if isAgyWatch {
 				n.unwatch(id)
@@ -438,30 +440,31 @@ func (n *Node) watchAgy(parent context.Context, id, pane, fixedConv string, sinc
 		return
 	}
 	ctx, cancel := context.WithCancel(parent)
-	w := &watch{cancel: cancel, ctx: ctx, parent: parent, id: id, agy: &agyWatch{pane: pane, fixedConv: fixedConv, clientHistory: clientHistory, since: since}}
-	w.poll = func() { n.pollAgyPane(w) }
+	w := stream.NewWatch[watchCLI](parent, ctx, cancel, id)
+	w.Local().agy = &agyWatch{pane: pane, fixedConv: fixedConv, clientHistory: clientHistory, since: since}
+	w.Follow(func() { n.pollAgyPane(w) })
 	n.watchBook.SetActive(id, w)
 	if n.watchBook.StartPump() {
 		go n.watchPump()
 	}
 	n.mu.Unlock()
-	context.AfterFunc(ctx, func() { n.watchEnded(w) })
+	context.AfterFunc(ctx, func() { stream.Ended(n.output(), w, n) })
 	n.pollAgyPane(w)
-	w.armed.Store(true)
+	w.Arm()
 }
 
 // pollAgyPane runs one extracted agy watch tick and copies the mutable watch
 // state back into the node-owned record. The per-id push lock is held across
 // the whole tick (including both state copies), exactly as before extraction,
 // so concurrent pump/test ticks never interleave on the watch record.
-func (n *Node) pollAgyPane(w *watch) {
-	mu := n.pushLock(w.id)
+func (n *Node) pollAgyPane(w *stream.Watch[watchCLI]) {
+	mu := n.output().Lock(w.ID())
 	mu.Lock()
 	defer mu.Unlock()
-	if w.ctx.Err() != nil {
+	if w.Context().Err() != nil {
 		return
 	}
-	a := w.agy
+	a := w.Local().agy
 	state := agy.PaneWatchState{
 		Pane:          a.pane,
 		FixedConv:     a.fixedConv,
@@ -472,7 +475,7 @@ func (n *Node) pollAgyPane(w *watch) {
 		File:          a.file,
 		StepHashes:    a.stepHashes,
 	}
-	agy.PanePollWatch(n.paneFSMDeps(), w.id, w.ctx, &state)
+	agy.PanePollWatch(n.paneFSMDeps(), w.ID(), w.Context(), &state)
 	a.pane = state.Pane
 	a.fixedConv = state.FixedConv
 	a.clientHistory = state.ClientHistory

@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/autofresh"
 	"github.com/nwverse/persona/server/internal/assistant/availability"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
@@ -33,6 +34,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistant/pageroutine"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/rulebooks"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/searchindex"
@@ -1011,29 +1013,24 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			ConversationMachine: func(context.Context, string, string) string { return "m1" },
 			ConversationSpace:   func(context.Context, string, bool) (string, bool) { return "", false },
 			EnsureTodosLoaded:   func(context.Context) error { return nil },
-			InteractionStore:    func(string) (feed.InteractionStore, string) { return nil, "" },
 			LaterTodos:          func(context.Context) (map[string]string, bool) { return nil, false },
-			MachineAllowed:      func(context.Context, string, string) bool { return true },
 			PendingInteractions: func() []proto.Interaction { return nil },
 			PresentItem:         func(context.Context, assistantwire.FeedItem) assistantwire.FeedItem { return assistantwire.FeedItem{} },
-			SessionTodos:        func(map[[2]string]bool) map[[2]string][]string { return nil },
-			Todo:                func(string) (bool, bool) { return false, false },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewFeed(nil, full) })
 		assertRequiredPorts(t, full, []portDrop[FeedPorts]{
 			{"ConversationMachine", func(p *FeedPorts) { p.ConversationMachine = nil }},
 			{"ConversationSpace", func(p *FeedPorts) { p.ConversationSpace = nil }},
 			{"EnsureTodosLoaded", func(p *FeedPorts) { p.EnsureTodosLoaded = nil }},
-			{"InteractionStore", func(p *FeedPorts) { p.InteractionStore = nil }},
 			{"LaterTodos", func(p *FeedPorts) { p.LaterTodos = nil }},
-			{"MachineAllowed", func(p *FeedPorts) { p.MachineAllowed = nil }},
 			{"PendingInteractions", func(p *FeedPorts) { p.PendingInteractions = nil }},
 			{"PresentItem", func(p *FeedPorts) { p.PresentItem = nil }},
-			{"SessionTodos", func(p *FeedPorts) { p.SessionTodos = nil }},
-			{"Todo", func(p *FeedPorts) { p.Todo = nil }},
 		}, func(p FeedPorts) { NewFeed(nonNilBase, p) })
 		if NewFeed(nonNilBase, full) == nil {
 			t.Fatal("NewFeed returned nil")
+		}
+		if NewFeed(nonNilBase, full, feed.WithCollaborators(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)) == nil {
+			t.Fatal("NewFeed with collaborators returned nil")
 		}
 	})
 	t.Run("NewInfoTag", func(t *testing.T) {
@@ -1064,31 +1061,17 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 
 	t.Run("NewLarkAgentModel", func(t *testing.T) {
 		full := LarkAgentModelPorts{
-			ConversationSwitchResolver: func(string) convswitch.Resolver { return nil },
-			Convswitch:                 func() *convswitch.Component { return nil },
-			HistoryWake:                func() {},
-			LarkAgentConversation:      func(context.Context, string, string) bool { return false },
-			LarkxChannelOrigin:         func(context.Context, string, string) bool { return false },
-			LogicalChanged:             func() {},
-			LogicalEngine:              func(context.Context, string, string) (string, bool, error) { return "", false, nil },
-			LogicalSendModel:           func(context.Context, string, string, map[string]any) (bool, error) { return false, nil },
-			Models:                     func() *models.Component { return nil },
-			SegmentsEnabled:            func(context.Context) bool { return true },
-			SessionEngineAgent:         func(proto.Session) string { return "claude" },
+			LarkAgentConversation: func(context.Context, string, string) bool { return false },
+			LarkxChannelOrigin:    func(context.Context, string, string) bool { return false },
+			LogicalEngine:         func(context.Context, string, string) (string, bool, error) { return "", false, nil },
+			LogicalSendModel:      func(context.Context, string, string, map[string]any) (bool, error) { return false, nil },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewLarkAgentModel(nil, full) })
 		assertRequiredPorts(t, full, []portDrop[LarkAgentModelPorts]{
-			{"ConversationSwitchResolver", func(p *LarkAgentModelPorts) { p.ConversationSwitchResolver = nil }},
-			{"Convswitch", func(p *LarkAgentModelPorts) { p.Convswitch = nil }},
-			{"HistoryWake", func(p *LarkAgentModelPorts) { p.HistoryWake = nil }},
 			{"LarkAgentConversation", func(p *LarkAgentModelPorts) { p.LarkAgentConversation = nil }},
 			{"LarkxChannelOrigin", func(p *LarkAgentModelPorts) { p.LarkxChannelOrigin = nil }},
-			{"LogicalChanged", func(p *LarkAgentModelPorts) { p.LogicalChanged = nil }},
 			{"LogicalEngine", func(p *LarkAgentModelPorts) { p.LogicalEngine = nil }},
 			{"LogicalSendModel", func(p *LarkAgentModelPorts) { p.LogicalSendModel = nil }},
-			{"Models", func(p *LarkAgentModelPorts) { p.Models = nil }},
-			{"SegmentsEnabled", func(p *LarkAgentModelPorts) { p.SegmentsEnabled = nil }},
-			{"SessionEngineAgent", func(p *LarkAgentModelPorts) { p.SessionEngineAgent = nil }},
 		}, func(p LarkAgentModelPorts) { NewLarkAgentModel(nonNilBase, p) })
 		if NewLarkAgentModel(nonNilBase, full) == nil {
 			t.Fatal("NewLarkAgentModel returned nil")
@@ -1128,16 +1111,15 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 
 	t.Run("NewNotifyGate", func(t *testing.T) {
 		quiet := &notifygate.Quiet{}
+		quotes := &notifygate.Quotes{}
 		full := NotifyGatePorts{
 			AttentionNow:                 func(context.Context) assistantwire.Attention { return assistantwire.Attention{} },
 			ConversationSpace:            func(context.Context, string) (string, bool) { return "", false },
-			InboxOrigin:                  func(context.Context, string, string) (bool, bool) { return false, false },
-			IsMain:                       func(context.Context, string) bool { return false },
 			MainAndSupervisor:            func(context.Context) (string, string) { return "", "" },
 			OwnerSubscribedExternalWatch: func(context.Context, string, string, time.Time) bool { return false },
-			Quotes:                       func() *notifygate.Quotes { return &notifygate.Quotes{} },
+			Origins:                      func() *origins.Book { return nil },
+			Quotes:                       quotes,
 			Schedule:                     func() *schedule.Component { return nil },
-			TaskOrigin:                   func(string, string) string { return "" },
 			Tracks:                       func(context.Context) []notifygate.Track { return nil },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewNotifyGate(nil, full, quiet, "sched", "asked", time.Minute) })
@@ -1145,13 +1127,11 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 		assertRequiredPorts(t, full, []portDrop[NotifyGatePorts]{
 			{"AttentionNow", func(p *NotifyGatePorts) { p.AttentionNow = nil }},
 			{"ConversationSpace", func(p *NotifyGatePorts) { p.ConversationSpace = nil }},
-			{"InboxOrigin", func(p *NotifyGatePorts) { p.InboxOrigin = nil }},
-			{"IsMain", func(p *NotifyGatePorts) { p.IsMain = nil }},
 			{"MainAndSupervisor", func(p *NotifyGatePorts) { p.MainAndSupervisor = nil }},
 			{"OwnerSubscribedExternalWatch", func(p *NotifyGatePorts) { p.OwnerSubscribedExternalWatch = nil }},
+			{"Origins", func(p *NotifyGatePorts) { p.Origins = nil }},
 			{"Quotes", func(p *NotifyGatePorts) { p.Quotes = nil }},
 			{"Schedule", func(p *NotifyGatePorts) { p.Schedule = nil }},
-			{"TaskOrigin", func(p *NotifyGatePorts) { p.TaskOrigin = nil }},
 			{"Tracks", func(p *NotifyGatePorts) { p.Tracks = nil }},
 		}, func(p NotifyGatePorts) { NewNotifyGate(nonNilBase, p, quiet, "sched", "asked", time.Minute) })
 		if NewNotifyGate(nonNilBase, full, quiet, "sched", "asked", time.Minute) == nil {
@@ -1219,71 +1199,48 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 
 	t.Run("NewReadiness", func(t *testing.T) {
 		full := ReadinessPorts{
-			HistoryTimeout:          func() time.Duration { return time.Second },
-			LatestTurnError:         func(proto.Session) (string, string) { return "", "" },
 			MainChat:                func(context.Context) (string, string, bool) { return "", "", false },
-			MainLauncherNow:         func(context.Context) string { return "" },
 			MainSession:             func(context.Context, string, string) (proto.Session, bool) { return proto.Session{}, false },
-			Models:                  func() *models.Component { return nil },
-			NodeAnnounced:           func(string, string) bool { return false },
 			PendingAssistantMachine: func(context.Context) (assistantwire.Device, bool) { return assistantwire.Device{}, false },
 			SendModel:               func(context.Context, string, string, map[string]any, i18n.Lang) error { return nil },
-			SessionTurnErrorCode:    func(proto.Session) string { return "" },
-			TurnErrorCode:           func(string) string { return "" },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewReadiness(nil, nonNilRoutes, full) })
 		assertMissingPortPanic(t, "Routes", func() { NewReadiness(nonNilBase, nil, full) })
 		assertRequiredPorts(t, full, []portDrop[ReadinessPorts]{
-			{"HistoryTimeout", func(p *ReadinessPorts) { p.HistoryTimeout = nil }},
-			{"LatestTurnError", func(p *ReadinessPorts) { p.LatestTurnError = nil }},
 			{"MainChat", func(p *ReadinessPorts) { p.MainChat = nil }},
-			{"MainLauncherNow", func(p *ReadinessPorts) { p.MainLauncherNow = nil }},
 			{"MainSession", func(p *ReadinessPorts) { p.MainSession = nil }},
-			{"Models", func(p *ReadinessPorts) { p.Models = nil }},
-			{"NodeAnnounced", func(p *ReadinessPorts) { p.NodeAnnounced = nil }},
 			{"PendingAssistantMachine", func(p *ReadinessPorts) { p.PendingAssistantMachine = nil }},
 			{"SendModel", func(p *ReadinessPorts) { p.SendModel = nil }},
-			{"SessionTurnErrorCode", func(p *ReadinessPorts) { p.SessionTurnErrorCode = nil }},
-			{"TurnErrorCode", func(p *ReadinessPorts) { p.TurnErrorCode = nil }},
 		}, func(p ReadinessPorts) { NewReadiness(nonNilBase, nonNilRoutes, p) })
 		if NewReadiness(nonNilBase, nonNilRoutes, full) == nil {
 			t.Fatal("NewReadiness returned nil")
+		}
+		if NewReadiness(nonNilBase, nonNilRoutes, full, readiness.WithCollaborators(nil, nil, nil)) == nil {
+			t.Fatal("NewReadiness with collaborators returned nil")
 		}
 	})
 
 	t.Run("NewAgentNaming", func(t *testing.T) {
 		full := AgentNamingPorts{
-			ArchivedRow: func(context.Context, string, string) (proto.Session, bool, error) { return proto.Session{}, false, nil },
-			Ask:         func(context.Context, proto.Interaction) (proto.Resolution, error) { return proto.Resolution{}, nil },
+			Ask: func(context.Context, proto.Interaction) (proto.Resolution, error) { return proto.Resolution{}, nil },
 			FindAgent: func(context.Context, string, string) (assistantwire.Device, proto.Session, error) {
 				return assistantwire.Device{}, proto.Session{}, nil
 			},
-			FleetMachine:     func(string) (string, func(proto.Session) bool, bool) { return "", nil, false },
-			FleetOn:          func() bool { return false },
-			InteractionPages: func() agentnaming.InteractionPager { return nil },
-			IsMain:           func(context.Context, string) bool { return false },
-			Models:           func() *models.Component { return nil },
-			NamingPrefs:      func(context.Context) (agentnaming.Prefs, bool) { return agentnaming.Prefs{}, false },
-			PublishSessions:  func(string) {},
-			UseHerdrTabName:  func(context.Context) bool { return false },
-			UserSpoke:        func(error) bool { return false },
+			FleetMachine:    func(string) (string, func(proto.Session) bool, bool) { return "", nil, false },
+			IsMain:          func(context.Context, string) bool { return false },
+			NamingPrefs:     func(context.Context) (agentnaming.Prefs, bool) { return agentnaming.Prefs{}, false },
+			PublishSessions: func(string) {},
 		}
 		assertMissingPortPanic(t, "Base", func() { NewAgentNaming(nil, nonNilRoutes, nonNilSessions, full) })
 		assertMissingPortPanic(t, "Routes", func() { NewAgentNaming(nonNilBase, nil, nonNilSessions, full) })
 		assertMissingPortPanic(t, "SessionLookup", func() { NewAgentNaming(nonNilBase, nonNilRoutes, nil, full) })
 		assertRequiredPorts(t, full, []portDrop[AgentNamingPorts]{
-			{"ArchivedRow", func(p *AgentNamingPorts) { p.ArchivedRow = nil }},
 			{"Ask", func(p *AgentNamingPorts) { p.Ask = nil }},
 			{"FindAgent", func(p *AgentNamingPorts) { p.FindAgent = nil }},
 			{"FleetMachine", func(p *AgentNamingPorts) { p.FleetMachine = nil }},
-			{"FleetOn", func(p *AgentNamingPorts) { p.FleetOn = nil }},
-			{"InteractionPages", func(p *AgentNamingPorts) { p.InteractionPages = nil }},
 			{"IsMain", func(p *AgentNamingPorts) { p.IsMain = nil }},
-			{"Models", func(p *AgentNamingPorts) { p.Models = nil }},
 			{"NamingPrefs", func(p *AgentNamingPorts) { p.NamingPrefs = nil }},
 			{"PublishSessions", func(p *AgentNamingPorts) { p.PublishSessions = nil }},
-			{"UseHerdrTabName", func(p *AgentNamingPorts) { p.UseHerdrTabName = nil }},
-			{"UserSpoke", func(p *AgentNamingPorts) { p.UserSpoke = nil }},
 		}, func(p AgentNamingPorts) { NewAgentNaming(nonNilBase, nonNilRoutes, nonNilSessions, p) })
 		if NewAgentNaming(nonNilBase, nonNilRoutes, nonNilSessions, full) == nil {
 			t.Fatal("NewAgentNaming returned nil")
@@ -1477,41 +1434,26 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 	t.Run("NewSecrets", func(t *testing.T) {
 		approvals := &secrets.Approvals{}
 		full := SecretsPorts{
-			AskSecretForm:    func(context.Context, proto.Interaction) (proto.Resolution, error) { return proto.Resolution{}, nil },
-			HandoffApprover:  func(string) (string, bool) { return "", false },
-			OwnerCardMaxWait: func() time.Duration { return time.Minute },
-			HandoffCardWait:  func() time.Duration { return time.Minute },
-			RunCardWait:      func() time.Duration { return time.Minute },
-			KnowsMachine:     func(string) bool { return true },
-			MachineByName:    func(context.Context, string) (assistantwire.Device, bool) { return assistantwire.Device{}, false },
-			MachineIDs:       func(context.Context) string { return "" },
-			MachineName:      func(id string) string { return id },
+			AskSecretForm:   func(context.Context, proto.Interaction) (proto.Resolution, error) { return proto.Resolution{}, nil },
+			HandoffApprover: func(string) (string, bool) { return "", false },
 			VerifySession: func(context.Context, string, string, bool) (proto.Session, bool, bool, error) {
 				return proto.Session{}, false, false, nil
 			},
 			AssistantCaller: func(context.Context, string, string) bool { return false },
-			IsGuestSession:  func(context.Context, string, string) (bool, error) { return false, nil },
-			Refs:            func() models.LauncherSecrets { return nil },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewSecrets(nil, approvals, full) })
 		assertMissingPortPanic(t, "Approvals", func() { NewSecrets(nonNilBase, nil, full) })
 		assertRequiredPorts(t, full, []portDrop[SecretsPorts]{
 			{"AskSecretForm", func(p *SecretsPorts) { p.AskSecretForm = nil }},
 			{"HandoffApprover", func(p *SecretsPorts) { p.HandoffApprover = nil }},
-			{"OwnerCardMaxWait", func(p *SecretsPorts) { p.OwnerCardMaxWait = nil }},
-			{"HandoffCardWait", func(p *SecretsPorts) { p.HandoffCardWait = nil }},
-			{"RunCardWait", func(p *SecretsPorts) { p.RunCardWait = nil }},
-			{"KnowsMachine", func(p *SecretsPorts) { p.KnowsMachine = nil }},
-			{"MachineByName", func(p *SecretsPorts) { p.MachineByName = nil }},
-			{"MachineIDs", func(p *SecretsPorts) { p.MachineIDs = nil }},
-			{"MachineName", func(p *SecretsPorts) { p.MachineName = nil }},
 			{"VerifySession", func(p *SecretsPorts) { p.VerifySession = nil }},
 			{"AssistantCaller", func(p *SecretsPorts) { p.AssistantCaller = nil }},
-			{"IsGuestSession", func(p *SecretsPorts) { p.IsGuestSession = nil }},
-			{"Refs", func(p *SecretsPorts) { p.Refs = nil }},
 		}, func(p SecretsPorts) { NewSecrets(nonNilBase, approvals, p) })
 		if NewSecrets(nonNilBase, approvals, full) == nil {
 			t.Fatal("NewSecrets returned nil")
+		}
+		if NewSecrets(nonNilBase, approvals, full, secrets.WithCollaborators(nil, nil, nil, nil, nil, nil)) == nil {
+			t.Fatal("NewSecrets with options returned nil")
 		}
 	})
 

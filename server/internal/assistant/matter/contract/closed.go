@@ -76,52 +76,6 @@ func (c Continuation) Accept(v ContinuationVisitor) {
 	}
 }
 
-// Findings is a findings as contract knows it: ordinary, missing, clean, unresolved or resolved. The zero Findings is
-// no findings; only its constructors make one, and Accept raises a defect on it.
-type Findings struct{ findings uint8 }
-
-// FindingsOrdinary is the ordinary findings.
-func FindingsOrdinary() Findings { return Findings{findings: 1} }
-
-// FindingsMissing is the missing findings.
-func FindingsMissing() Findings { return Findings{findings: 2} }
-
-// FindingsClean is the clean findings.
-func FindingsClean() Findings { return Findings{findings: 3} }
-
-// FindingsUnresolved is the unresolved findings.
-func FindingsUnresolved() Findings { return Findings{findings: 4} }
-
-// FindingsResolved is the resolved findings.
-func FindingsResolved() Findings { return Findings{findings: 5} }
-
-// FindingsVisitor is told which findings it is.
-type FindingsVisitor interface {
-	VisitOrdinary()
-	VisitMissing()
-	VisitClean()
-	VisitUnresolved()
-	VisitResolved()
-}
-
-// Accept tells v which findings it is; the zero Findings is a defect.
-func (x Findings) Accept(v FindingsVisitor) {
-	switch x.findings {
-	case 1:
-		v.VisitOrdinary()
-	case 2:
-		v.VisitMissing()
-	case 3:
-		v.VisitClean()
-	case 4:
-		v.VisitUnresolved()
-	case 5:
-		v.VisitResolved()
-	default:
-		defect.Raise("contract.Findings.Accept", "the zero Findings")
-	}
-}
-
 // Wait is a wait as contract knows it: bounded or owner date. The zero Wait is no wait; only its constructors make one,
 // and Accept raises a defect on it.
 type Wait struct{ wait uint8 }

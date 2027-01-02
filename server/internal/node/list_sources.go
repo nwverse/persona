@@ -8,10 +8,12 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ultracode"
 	"github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -56,25 +58,6 @@ type cliSource interface {
 	SteerBeforeEscape(ctx context.Context, id, pane string, opts inputwire.SendOptions) error
 	// checkUltracodeStart refuses a new session of this CLI that asks for ultracode where it cannot be had.
 	checkUltracodeStart(ctx context.Context) error
-}
-
-// rolloutReader is a CLI whose conversation file is a rollout rather than a <id>.jsonl Claude transcript. Only
-// Codex and TRAE implement it.
-type rolloutReader interface {
-	findRollout(id string, pass *listRound) string
-}
-
-// rolloutReaders orders the rollout sources of the live agent: its own first and the other rollout family after it,
-// so an empty home still lets the compatible CLI answer. The agent name is read in this one selection point.
-func (n *Node) rolloutReaders(agent string) []rolloutReader {
-	plain := plainCLI{n}
-	switch cmp.Or(agent, "claude") {
-	case "codex":
-		return []rolloutReader{codexCLI{plain}, traexCLI{plain}}
-	case traexAgent:
-		return []rolloutReader{traexCLI{plain}, codexCLI{plain}}
-	}
-	return nil
 }
 
 // cli is the one place that asks which CLI a session runs. A row that names none is a Claude Code's.
@@ -172,7 +155,7 @@ type liveRow interface {
 	// settled follows the status the row has now.
 	settled()
 	// said is the title and model of m, the row's transcript.
-	said(m quickMeta) (title, model string)
+	said(m metadata.Meta) (title, model string)
 	// modes puts on the row the modes and what else its CLI keeps outside the transcript.
 	modes()
 	// workingOverBlocked says a turn runs although the host has said blocked since since.
@@ -198,15 +181,19 @@ type listedPane struct {
 	watched bool
 	covers  string
 	s       proto.Session
-	meta    quickMeta // of the transcript at path, when it has one
+	meta    metadata.Meta // of the transcript at path, when it has one
 	path    string
 }
 
 // listedPanes is what the live panes of one rebuild share.
 type listedPanes struct {
-	n             *Node
-	pass          *listRound
-	now, deadline time.Time
+	agents                    map[string]host.Agent
+	rows                      []*listedPane
+	conversations, runtimeIDs map[string]string
+	live, busy                map[string]bool
+	n                         *Node
+	pass                      *listRound
+	now, deadline             time.Time
 }
 
 func (r *listedPane) status() bool {
@@ -220,8 +207,8 @@ func (r *listedPane) placed() bool         { return true }
 func (r *listedPane) readable() bool       { return true }
 func (r *listedPane) dialog(string) string { return "" }
 func (r *listedPane) settled()             {}
-func (r *listedPane) said(m quickMeta) (title, model string) {
-	return m.title, r.n.shownModel(r.id, m.model)
+func (r *listedPane) said(m metadata.Meta) (title, model string) {
+	return m.Tail().Title, r.n.shownModel(r.id, m.Tail().Model)
 }
 func (r *listedPane) modes()                                             { r.n.terminalModesRow(&r.s, r.meta) }
 func (r *listedPane) workingOverBlocked(context.Context, time.Time) bool { return false }
@@ -258,4 +245,70 @@ func showReadonlyAsPlan(s *proto.Session, st record.View) {
 	if st.DispatchReadonly() {
 		s.PermissionMode = proto.ModePlan
 	}
+}
+func (n *Node) HiddenRuntime(s *proto.Session, pass *listRound) bool {
+	if sess := n.paneHerdrSession(n.ownPane(s.PaneID)); n.herdrSessionBlocked(sess) && !n.isAssistantSessionIn(s.SessionID, pass) && !n.listPolicy.KeepHas(s.SessionID) {
+		n.noteHerdrSessionID(s.SessionID, sess)
+		return true
+	}
+	return false
+}
+
+func (n *Node) RuntimeTranscript(s *proto.Session, rows []proto.Session, now time.Time, pass *listRound, coverage *sessionlist.Coverage) {
+	cli := n.runtimeCLI(s)
+	st, _ := n.decorateState(s, false)
+	isAssistant := n.runtimeAssistantIn(s.SessionID, pass)
+	if isAssistant { // the assistant keeps its mode (assistant_runtime.go)
+		if m := n.assistantModeOf(s.SessionID); m != "" {
+			s.PermissionMode = m
+		}
+	} else {
+		cli.runtimeMode(s)
+	}
+	if s.PermissionMode == proto.ModeBypass && n.autoDegradedOf(s.SessionID) {
+		s.AutoDegraded = true
+	} else if s.PermissionMode != "" && s.PermissionMode != proto.ModeBypass {
+		s.AutoDegraded = false
+	}
+	t := n.mergeRuntimeTranscript(s)
+	if t == "" {
+		cli.runtimeRow(s, rows, st.RemoteAgent(), isAssistant, now, pass)
+	}
+	coverage.Cover(s, t)
+	n.runtimeRewindCaps(s, st, isAssistant, pass)
+}
+func (c claudeCLI) OutsideRows(out []proto.Session, seen, dialogs map[string]bool, pass *listRound) []proto.Session {
+	return c.n.claudeSessions(c.n.liveClaudesIn(pass.claudeFacts()), out, seen, dialogs, pass)
+}
+
+func (p *listedPanes) Prepare(id string, a host.Agent, parked bool) {
+	r := &listedPane{listedPanes: p, cli: p.n.cli(a.Agent), id: id, a: a, pane: host.ParsePane(a.PaneID), parked: parked}
+	r.steps = r.cli.live(r)
+	p.rows = append(p.rows, r)
+}
+func (p *listedPanes) Start(now time.Time) {
+	if len(p.rows) == 0 {
+		p.identifyPanes()
+	}
+	p.now, p.deadline = now, now.Add(p.n.CodexHomeListBudget())
+}
+func (p *listedPanes) Row(ctx context.Context, i int) (proto.Session, string, string, string) {
+	r := p.rows[i]
+	p.n.livePaneRow(ctx, r)
+	if i+1 == len(p.rows) {
+		p.identifyPanes()
+	}
+	var dialog string
+	if r.watched {
+		dialog = r.a.PaneID
+	}
+	return r.s, r.id, r.covers, dialog
+}
+func (p *listedPanes) identifyPanes() {
+	p.conversations, p.runtimeIDs, p.live, p.busy = agyPanes(p.rows)
+}
+func (p *listedPanes) Prune() {
+	live, busy := p.live, p.busy
+	p.n.forgetAgyQueues(busy)
+	p.n.agyHerdrTitles.Prune(live)
 }

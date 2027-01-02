@@ -50,8 +50,7 @@ func TestLarkCLIBodyScopedRules(t *testing.T) {
 		{"only data flag after --", []string{"--", "--data", `{"perm":"full_access"}`}, "deny", "deny"},
 		{"attached jq", []string{"-q.", "--data", `{"perm":"full_access"}`}, "deny", "deny"},
 		{"attached output", []string{"-o/tmp/out", "--data", `{"PERM":"full_access"}`}, "deny", "deny"},
-		{"attached value of an unknown flag", []string{"-z.", "--data", `{"perm":"view"}`}, "deny", "deny"},
-		{"attached value in a cluster", []string{"-zq.", "--data", `{"perm":"view"}`}, "deny", "deny"},
+		{"attached value in a cluster", []string{"-hq.", "--help=false", "--data", `{"perm":"full_access"}`}, "deny", "deny"},
 		{"allowed after attached jq", []string{"-q.", "--data", `{"perm":"view"}`}, "confirm", "allow"},
 		{"allowed after attached output", []string{"-o/tmp/out", "--data", `{"perm":"view"}`}, "confirm", "allow"},
 		{"allowed, method and path after --", []string{"api", "--data", `{"perm":"view"}`, "--", "POST", route}, "confirm", "allow"},
@@ -193,8 +192,12 @@ func resolveLarkCLIModeDecision(cfg proto.AssistantLark, c LarkCall, mode string
 	return decision
 }
 
+// clusterFlagCount is how many flags each short-flag cluster the generators draw holds (#53177). No generator draws one
+// as another flag's value.
+var clusterFlagCount = map[string]int{"-hq": 2, "-ho": 2, "-hhq": 3, "-hq.": 2, "-hoout.bin": 2, "-hh=false": 2}
+
 func drawSafeAPIOptionGroup(t *rapid.T, label string) []string {
-	kind := rapid.IntRange(0, 12).Draw(t, label+"_kind")
+	kind := rapid.IntRange(0, 15).Draw(t, label+"_kind")
 	switch kind {
 	case 0:
 		return []string{"--json"}
@@ -222,6 +225,14 @@ func drawSafeAPIOptionGroup(t *rapid.T, label string) []string {
 		return []string{"--json=" + rapid.SampledFrom([]string{"true", "false"}).Draw(t, label+"_jsoninline")}
 	case 11:
 		return []string{"--params", rapid.SampledFrom([]string{`{"page_size":10}`, "--data", "--json"}).Draw(t, label+"_params")}
+	case 12: // the cluster's last flag takes the next word, whatever it looks like; help is turned off again
+		cluster := rapid.SampledFrom([]string{"-hq", "-ho", "-hhq"}).Draw(t, label+"_cluster")
+		val := rapid.SampledFrom([]string{".", "out.bin", "--data", `--data={"perm":"full_access"}`, "--", "--json", "--help", "GET", "/open-apis/other"}).Draw(t, label+"_clusterval")
+		return []string{cluster, val, rapid.SampledFrom([]string{"--help=false", "-h=false", "-hh=false"}).Draw(t, label+"_helpoff")}
+	case 13:
+		return []string{rapid.SampledFrom([]string{"-hq.", "-hoout.bin"}).Draw(t, label+"_clusterattached"), "--help=false"}
+	case 14:
+		return []string{"-hh=false"}
 	default:
 		return []string{"-q", rapid.SampledFrom([]string{".", ".data", "--data", "--"}).Draw(t, label+"_q")}
 	}
@@ -288,7 +299,7 @@ func buildAPIArgs(route string, preMethodOpts, betweenOpts, postPathOpts []strin
 
 // TestRapidLarkCLISplitTerminatedAndFlagValueInvariants pins the parser invariants shared by
 // SplitTerminatedCLIArgs, SplitLarkCLIArgs, parseFlagValue, and flagValue:
-// token conservation, "--" terminator boundary (excluding value-slot "--"), pflag last-value
+// token conservation (a cluster counts as the flags it holds), "--" terminator boundary (excluding value-slot "--"), pflag last-value
 // semantics, flag-arity skipping (e.g. --output --data), and fail-closed ambiguity on unknown flags.
 func TestRapidLarkCLISplitTerminatedAndFlagValueInvariants(t *testing.T) {
 	needsLarkGate(t)
@@ -331,9 +342,10 @@ func TestRapidLarkCLISplitTerminatedAndFlagValueInvariants(t *testing.T) {
 			}
 		}
 
-		injectUnknown := rapid.Bool().Draw(t, "injectUnknown")
+		injectUnknown, unknownShort := rapid.Bool().Draw(t, "injectUnknown"), false
 		if injectUnknown {
-			unk := rapid.SampledFrom([]string{"--future", "-z.", "-zq.", "--labels"}).Draw(t, "unk")
+			unk := rapid.SampledFrom([]string{"--future", "-z.", "-zq.", "-hz", "--labels"}).Draw(t, "unk")
+			unknownShort = !strings.HasPrefix(unk, "--")
 			follow := rapid.SampledFrom([]string{"--json", "--data={\"perm\":\"view\"}", "--output"}).Draw(t, "unkFollow")
 			preOpts = append(preOpts, unk, follow)
 		}
@@ -348,19 +360,30 @@ func TestRapidLarkCLISplitTerminatedAndFlagValueInvariants(t *testing.T) {
 				{"extra"},
 				{"--data", `{"perm":"full_access"}`},
 				{"--", "extra"},
+				{"-hq", "."},
+				{"-z."},
 			}).Draw(t, "extraAfter")
 		}
 
 		args := buildAPIArgs(route, preOpts, midOpts, postOpts, dashDashPos, extraAfter)
 
-		words, options, rest, lead := larkgateport.SplitTerminatedCLIArgs(args, LarkCLIKnownBoolFlags, LarkCLIKnownValueFlags)
-		words2, flags2, lead2 := SplitLarkCLIArgs(args)
+		words, options, rest, lead, unresolved := larkgateport.SplitTerminatedCLIArgs(args, LarkCLIKnownBoolFlags, LarkCLIKnownValueFlags)
+		words2, flags2, lead2, unresolved2 := SplitLarkCLIArgs(args)
 
-		if !slices.Equal(words, words2) || lead != lead2 || !slices.Equal(flags2, append(slices.Clone(options), rest...)) {
+		if !slices.Equal(words, words2) || lead != lead2 || unresolved != unresolved2 || !slices.Equal(flags2, append(slices.Clone(options), rest...)) {
 			t.Fatalf("SplitLarkCLIArgs disagreed with SplitTerminatedCLIArgs for args=%q", args)
 		}
-		if len(words)+len(options)+len(rest) != len(args) {
-			t.Fatalf("token conservation violated for args=%q: words=%d options=%d rest=%d", args, len(words), len(options), len(rest))
+		if unresolved != unknownShort {
+			t.Fatalf("unresolved=%v for args=%q, want %v", unresolved, args, unknownShort)
+		}
+		want := len(args)
+		for _, a := range args[:len(args)-len(rest)] { // nothing after the terminator is a flag
+			if n := clusterFlagCount[a]; n > 0 {
+				want += n - 1
+			}
+		}
+		if len(words)+len(options)+len(rest) != want {
+			t.Fatalf("token conservation violated for args=%q: words=%d options=%d rest=%d, want %d", args, len(words), len(options), len(rest), want)
 		}
 		if len(rest) > 0 {
 			if rest[0] != "--" || !slices.Equal(args[len(args)-len(rest):], rest) {
@@ -393,7 +416,8 @@ func TestRapidLarkCLISplitTerminatedAndFlagValueInvariants(t *testing.T) {
 // TestRapidLarkCLIBodyScopedDenyFailClosed pins the security invariant from #25899: on a route
 // covered by a body-scoped deny rule, any matching, unreadable, ambiguous, empty/missing --data,
 // unknown-flag-obscured, or extra-positional lark-cli api invocation fails closed to "deny" in
-// both static and runtime argv parsing and under both ModeDefault and ModeBypass.
+// both static and runtime argv parsing and under both ModeDefault and ModeBypass. An unknown short flag
+// is refused before any rule is read (#53177).
 func TestRapidLarkCLIBodyScopedDenyFailClosed(t *testing.T) {
 	needsLarkGate(t)
 	rule := func(action string, body map[string]any) proto.LarkRule {
@@ -417,7 +441,7 @@ func TestRapidLarkCLIBodyScopedDenyFailClosed(t *testing.T) {
 
 		dashDashPos := rapid.IntRange(0, 3).Draw(t, "dashDashPos")
 		var extraAfter []string
-		wantOpaque := false
+		wantOpaque, wantRefused := false, false
 
 		category := rapid.IntRange(0, 9).Draw(t, "category")
 		appendData := func(val string) {
@@ -495,7 +519,8 @@ func TestRapidLarkCLIBodyScopedDenyFailClosed(t *testing.T) {
 			}
 		case 8: // unknown / ambiguous flag before a dash token
 			wantOpaque = true
-			unk := rapid.SampledFrom([]string{"--future", "-z.", "-zq.", "--labels"}).Draw(t, "unk")
+			unk := rapid.SampledFrom([]string{"--future", "-z.", "-zq.", "-hz", "-d", `-d{"perm":"full_access"}`, "-hdq", "--labels"}).Draw(t, "unk")
+			wantRefused = !strings.HasPrefix(unk, "--")
 			tail := rapid.SampledFrom([][]string{
 				{"--data", `{"perm":"view"}`},
 				{`--data={"perm":"full_access"}`},
@@ -518,6 +543,8 @@ func TestRapidLarkCLIBodyScopedDenyFailClosed(t *testing.T) {
 					{"extra"},
 					{"--data", `{"perm":"full_access"}`},
 					{`{"perm":"full_access"}`},
+					{"-hq", "."},
+					{`-d{"perm":"full_access"}`},
 				}).Draw(t, "extraTokens")
 			} else {
 				dashDashPos = 0
@@ -529,6 +556,12 @@ func TestRapidLarkCLIBodyScopedDenyFailClosed(t *testing.T) {
 
 		for _, actual := range []bool{false, true} {
 			c, reason, ok := ParseLarkCLIArgs(args, nil, false, actual)
+			if wantRefused {
+				if ok || reason != LarkCLIFlagsUnresolved {
+					t.Fatalf("actual=%v args=%q: ok=%v reason=%q, want refused", actual, args, ok, reason)
+				}
+				continue
+			}
 			if !ok || reason != "" {
 				t.Fatalf("actual=%v category=%d args=%q: failed to parse: ok=%v reason=%q", actual, category, args, ok, reason)
 			}

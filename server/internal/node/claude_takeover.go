@@ -74,8 +74,8 @@ func (n *Node) claudeTakeoverSource(id string) (claudeTakeoverSource, error) {
 	if err != nil || !file.Mode().IsRegular() || file.Size() == 0 || profile == "" {
 		return claudeTakeoverSource{}, claudeTakeoverRefusal("unsupported")
 	}
-	m := n.meta(path, file)
-	cwd := claude.TranscriptCwd(path, []string{st.Cwd(), m.start, m.cwd}, sessionassistant.ClaudeProjectName)
+	m := n.metadata().Read(path, file)
+	cwd := claude.TranscriptCwd(path, []string{st.Cwd(), m.Tail().Start, m.Tail().Cwd}, sessionassistant.ClaudeProjectName)
 	if cwd == "" || identity.IsAssistantDir(cwd) || !n.sessionScopeAllows(cwd) || n.listBlockedIn(id, cwd, nil) {
 		return claudeTakeoverSource{}, claudeTakeoverRefusal("unsupported")
 	}
@@ -84,11 +84,11 @@ func (n *Node) claudeTakeoverSource(id string) (claudeTakeoverSource, error) {
 		_, indexed = readClaudeDesktopIndex(n.home).About[id]
 	}
 	launcher, execution := n.resumeLauncher(st, id, inputwire.SendOptions{})
-	execution.Model = firstNonEmpty(execution.Model, m.model)
+	execution.Model = firstNonEmpty(execution.Model, m.Tail().Model)
 	execution.Source, execution.ConfigDir, execution.PlanThen, execution.EnforceReadonly, execution.SkipLiveReplies = st.ModelSource(), profile, st.PlanThen(), st.DispatchReadonly(), st.SkipLiveReplies()
 	mode, effort := n.currentModes(id, m)
-	return claudeTakeoverSource{path: path, file: file, desktop: indexed || m.surface == transcript.SurfaceDesktop || desktopLauncher(launcher),
-		resume: resumed{cwd: cwd, launcher: launcher, mode: mode, effort: effort, tab: m.title, execution: execution}}, nil
+	return claudeTakeoverSource{path: path, file: file, desktop: indexed || m.Tail().Surface == transcript.SurfaceDesktop || desktopLauncher(launcher),
+		resume: resumed{cwd: cwd, launcher: launcher, mode: mode, effort: effort, tab: m.Tail().Title, execution: execution}}, nil
 }
 
 func (n *Node) prepareClaudeTakeover(ctx context.Context, id string) (*proto.ClaudeTakeoverPlan, error) {

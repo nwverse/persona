@@ -157,12 +157,12 @@ func TestIdleCompactionIsNoTurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := n.meta(n.localTranscripts.Paths().Path(id), st)
-	if m.claudeTurn || !m.turnClosed {
-		t.Fatalf("turn open %v, closed %v: the compaction, the /copy and the away summary start no turn", m.claudeTurn, m.turnClosed)
+	m := n.metadata().Read(n.localTranscripts.Paths().Path(id), st)
+	if m.Tail().ClaudeTurn || !m.Tail().TurnClosed {
+		t.Fatalf("turn open %v, closed %v: the compaction, the /copy and the away summary start no turn", m.Tail().ClaudeTurn, m.Tail().TurnClosed)
 	}
-	if want := now.Add(-3 * time.Hour); !m.lastPromptAt.Equal(want) {
-		t.Fatalf("last prompt %v, want the user's %v, not the compaction", m.lastPromptAt, want)
+	if want := now.Add(-3 * time.Hour); !m.Tail().LastPromptAt.Equal(want) {
+		t.Fatalf("last prompt %v, want the user's %v, not the compaction", m.Tail().LastPromptAt, want)
 	}
 	for _, host := range []string{proto.StatusIdle, proto.StatusDone} {
 		if got := n.liveStatusIn(id, host2(host), now, nil); got != host {
@@ -174,7 +174,7 @@ func TestIdleCompactionIsNoTurn(t *testing.T) {
 	long := `{"type":"user","uuid":"u9","message":{"role":"user","content":"` + strings.Repeat("Please also check the example. ", 400) + `"},"timestamp":"` + at(time.Second) + `"}`
 	n, id = write(append(lines[:5:5], long))
 	st, _ = os.Stat(n.localTranscripts.Paths().Path(id))
-	if m := n.meta(n.localTranscripts.Paths().Path(id), st); !m.claudeTurn {
+	if m := n.metadata().Read(n.localTranscripts.Paths().Path(id), st); !m.Tail().ClaudeTurn {
 		t.Fatal("a long prompt starts a turn")
 	}
 	if got := n.liveStatusIn(id, host2(proto.StatusIdle), now, nil); got != proto.StatusWorking {
@@ -217,8 +217,8 @@ func TestPeerMessageStartsATurn(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if m := n.meta(p, st); !m.claudeTurn || m.turnClosed {
-			t.Fatalf("%s: turn open %v, closed %v", name, m.claudeTurn, m.turnClosed)
+		if m := n.metadata().Read(p, st); !m.Tail().ClaudeTurn || m.Tail().TurnClosed {
+			t.Fatalf("%s: turn open %v, closed %v", name, m.Tail().ClaudeTurn, m.Tail().TurnClosed)
 		}
 		if got := n.liveStatusIn(id, host2(proto.StatusIdle), now, nil); got != proto.StatusWorking {
 			t.Fatalf("%s: a peer's message just came, host idle: %s, want working", name, got)
