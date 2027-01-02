@@ -815,6 +815,8 @@ func TestPortalKeysymValues(t *testing.T) {
 	cases := map[string]int32{
 		"ctrl":   0xffe3,
 		"return": 0xff0d,
+		"f1":     0xffbe,
+		"f12":    0xffc9,
 		"a":      int32('a'),
 		"\u00e9": int32(0x01000000 | 0xe9),
 	}

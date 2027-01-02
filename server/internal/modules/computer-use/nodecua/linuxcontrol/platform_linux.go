@@ -1466,6 +1466,11 @@ func keyToKeysym(name string) (int32, bool) {
 	case "capslock", "caps_lock":
 		return 0xffe5, true
 	}
+	if len(key) >= 2 && key[0] == 'f' {
+		if n, err := strconv.Atoi(key[1:]); err == nil && n >= 1 && n <= 12 {
+			return int32(0xffbe + n - 1), true
+		}
+	}
 	runes := []rune(strings.TrimSpace(name))
 	if len(runes) == 1 {
 		r := runes[0]
