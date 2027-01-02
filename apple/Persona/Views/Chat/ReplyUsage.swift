@@ -75,7 +75,7 @@ struct ReplyUsageFooter: View {
     /// Optional pre-resolved message footer placement projection; falls back to `\.messagePlacementHub` when nil.
     var placement: UIPlacementProjection? = nil
     #endif
-    #if DEBUG
+    #if DEBUG && os(iOS)
     var probeSpace: String? = nil
     #endif
     @Environment(\.replyUsage) private var usage
@@ -197,7 +197,7 @@ struct ReplyUsageFooter: View {
             }
         }
         .accessibilityIdentifier("chat.reply-usage")
-        #if DEBUG
+        #if DEBUG && os(iOS)
         .messageFooterFrameProbe(id: "chat.reply-usage", space: probeSpace)
         #endif
         .onAppear {
