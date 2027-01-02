@@ -115,6 +115,57 @@ func TestCommandAgyStartsFreshSession(t *testing.T) {
 	}
 }
 
+func TestCommandAgyPrefersReplyTarget(t *testing.T) {
+	c := newCommandChat()
+	c.resolved = agyResolved() // the current route: m1
+	c.catalog = agyCatalog(proto.CombinationAllowed)
+	// The quoted message belongs to conversation A on m2, while the current route is B (m1).
+	c.replyFound = true
+	c.replyTarget = assistantwire.ChatTarget{Kind: assistantwire.ChatPersona, MachineID: "m2", SessionID: "old-a"}
+	c.replyResolved = assistantwire.ChatResolved{Machine: "m2", Session: proto.Session{SessionID: "old-a", Cwd: "/project-a"}}
+
+	got := c.say(t, "/agy fix it")
+	if !strings.Contains(got, "Big Box") {
+		t.Fatalf("reply did not name the reply-target computer: %q", got)
+	}
+	if c.replyCalls != 1 || c.query.Target.MachineID != "m2" || c.started["machine_id"] != "m2" || c.started["cwd"] != "/project-a" {
+		t.Fatalf("used current route: query=%+v started=%+v", c.query.Target, c.started)
+	}
+	if len(c.routes) != 1 || c.routes[0].MachineID != "m2" {
+		t.Fatalf("route %+v", c.routes)
+	}
+}
+
+func TestCommandAgyReplyTargetErrorDoesNotFallBack(t *testing.T) {
+	c := newCommandChat()
+	c.resolved = agyResolved()
+	c.catalog = agyCatalog(proto.CombinationAllowed)
+	c.replyFound = true
+	c.replyErr = errors.New("the conversation is gone")
+
+	if got := c.say(t, "/agy fix it"); got != "the conversation is gone" {
+		t.Fatalf("fail-closed reply: %q", got)
+	}
+	if len(c.started) != 0 || len(c.routes)+len(c.follows) != 0 || len(c.did) != 0 {
+		t.Fatalf("must not start on the current route: did=%q started=%v routes=%+v", c.did, c.started, c.routes)
+	}
+}
+
+func TestCommandAgyWithoutReplyAnchorUsesCurrentRoute(t *testing.T) {
+	c := newCommandChat()
+	c.resolved = agyResolved()
+	c.catalog = agyCatalog(proto.CombinationAllowed)
+	c.replyFound = false
+
+	got := c.say(t, "/agy fix it")
+	if !strings.Contains(got, "/work") || c.started["machine_id"] != "m1" {
+		t.Fatalf("current route fallback failed: %q %+v", got, c.started)
+	}
+	if c.replyCalls != 1 {
+		t.Fatalf("reply lookup=%d", c.replyCalls)
+	}
+}
+
 func TestCommandAgyUsageAndSwitch(t *testing.T) {
 	c := newCommandChat()
 	if got := c.say(t, "/agy   "); got != AgyUsage(i18n.En) || len(c.did) != 0 {
@@ -200,5 +251,18 @@ func TestCommandAgyTargetErrorReplies(t *testing.T) {
 	c.targetErr = errors.New("the conversation is gone")
 	if got := c.say(t, "/agy fix it"); got != "the conversation is gone" || len(c.did) != 0 {
 		t.Fatalf("target error: %q did=%q", got, c.did)
+	}
+}
+
+func TestCommandAgyReplyTargetAborted(t *testing.T) {
+	c := newCommandChat()
+	c.replyFound = true
+	c.replyErr = ErrCommandAborted
+	handled, _, err := c.run(t, everything, "/agy fix it")
+	if !handled || !errors.Is(err, ErrCommandAborted) {
+		t.Fatalf("handled=%v err=%v, want ErrCommandAborted", handled, err)
+	}
+	if len(c.said) != 0 || len(c.did) != 0 {
+		t.Fatalf("abort must not reply or start: said=%q did=%q", c.said, c.did)
 	}
 }

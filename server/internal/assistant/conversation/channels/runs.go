@@ -339,6 +339,11 @@ func (b *Book) SetExt(r *channel.Run, key, value string) {
 		channelpace.SetExt(kept, key, value)
 	}
 	channelpace.SetExt(r, key, value)
+	// A progress card is the final message the owner may quote-reply to; index its provider id with the run.
+	// channelpace reports a failed card show as the noMessage sentinel "-", which is not a real message id.
+	if key == "card" && value != "" && value != "-" && b.stLoaded && b.settlement == nil && r.Channel != "" && r.MachineID != "" && r.SessionID != "" {
+		b.rememberReplyLocked(r.Channel, value, r.MachineID, r.SessionID)
+	}
 	_ = b.saveStateLocked()
 }
 

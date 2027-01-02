@@ -39,7 +39,7 @@ func (s *Service) channelSendFrom(ctx context.Context, id string, reply channel.
 		return channelfiles.CollectAll(ctx, id, text, reply.Kind, v, s.lang(ctx), ok && d.Kind == "local", s.assistantCwd(d), d.Home, d.Name, s.remoteImages, s.channelPicture, s.logf)
 	}
 	ports := channelPorts{s}
-	err := s.channels().SendPieces(ctx, ports, ports.channelsApp, id, reply, session, card, collect, current, into)
+	err := s.channels().SendPieces(ctx, ports, ports.channelsApp, id, machine, reply, session, card, collect, current, into)
 	var re *rpc.Error
 	if errors.As(err, &re) && re.Code == CodeCannotSend {
 		return cannotSendError{msg: strings.TrimSpace(re.Message)}
@@ -145,7 +145,7 @@ func (s *Service) channelReceiveHooks(ctx context.Context, binding *channelpace.
 
 func (s *Service) channelTarget(ctx context.Context, id string) (resolvedTarget, error) {
 	v, _ := s.pluginChannel(ctx, id)
-	t, err := channelpace.TargetFor(ctx, channelPorts{s}, id, v, channel.Message{})
+	t, err := channelpace.TargetFor(ctx, channelPorts{s}, id, v, channel.Message{}, false)
 	if err != nil {
 		return resolvedTarget{}, err
 	}
@@ -438,8 +438,8 @@ func (p channelPorts) AskInChannel(ctx context.Context, id string, ix proto.Inte
 	p.s.channels().Ask(ctx, p, id, ix)
 }
 func (p channelPorts) Logf(format string, args ...any) { p.s.logf(format, args...) }
-func (p channelPorts) PrefTarget(ctx context.Context, id string) (channel.Target, bool) {
-	return p.s.channels().MessageTarget(ctx, id)
+func (p channelPorts) PrefTarget(ctx context.Context, id string, m channel.Message, followReply bool) (channel.Target, bool) {
+	return p.s.channels().MessageTarget(ctx, id, m, followReply)
 }
 func (p channelPorts) NewTarget(ctx context.Context, id string, m channel.Message) (channelpace.Target, error) {
 	rt, err := p.s.newChannelTarget(ctx, id, m)

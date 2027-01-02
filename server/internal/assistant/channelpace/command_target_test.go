@@ -19,7 +19,7 @@ type targetCapturePort struct {
 func (targetCapturePort) ThreadBindingCurrent(Binding) bool  { return true }
 func (targetCapturePort) BotLang(context.Context) i18n.Lang  { return i18n.En }
 func (targetCapturePort) MainSetting(context.Context) string { return "s-main" }
-func (targetCapturePort) PrefTarget(context.Context, string) (channel.Target, bool) {
+func (targetCapturePort) PrefTarget(context.Context, string, channel.Message, bool) (channel.Target, bool) {
 	return channel.Target{}, false
 }
 func (targetCapturePort) ConversationLabel(context.Context, proto.Session, string) string {

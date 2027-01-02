@@ -412,7 +412,7 @@ func (*unavailablePluginReceiveBook) BotLang(context.Context) i18n.Lang         
 func (*unavailablePluginReceiveBook) PluginView(context.Context, string) (channel.View, bool, error) {
 	return channel.View{}, false, nil
 }
-func (*unavailablePluginReceiveBook) PrefTarget(context.Context, string) (channel.Target, bool) {
+func (*unavailablePluginReceiveBook) PrefTarget(context.Context, string, channel.Message, bool) (channel.Target, bool) {
 	return channel.Target{}, false
 }
 func (*unavailablePluginReceiveBook) MainTarget(context.Context) (channelpace.Target, error) {

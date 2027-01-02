@@ -85,6 +85,13 @@ type CommandHost interface {
 	Stop(ctx context.Context, rt assistantwire.ChatResolved) (message string, err error)
 }
 
+// ReplyTargetHost is implemented by channels that can locate the conversation a command quotes (a reply to an older
+// bot message). found=true with an error is fail-closed: the quoted machine/session is gone and the channel must not
+// fall back to its current route. found=false lets the command use Target's current route.
+type ReplyTargetHost interface {
+	ReplyTarget(ctx context.Context) (target assistantwire.ChatTarget, resolved assistantwire.ChatResolved, found bool, err error)
+}
+
 // ErrCommandAborted: the message is to be taken again, or is no longer the channel's. Nothing is answered.
 var ErrCommandAborted = errors.New("the command was not run")
 

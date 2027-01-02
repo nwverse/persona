@@ -47,8 +47,9 @@ func (t Target) IsNew() bool { return t.isNew }
 // RoutePort is what target/route resolution asks of the root. The hub-call encodings stay in the root adapter (no
 // map[string]any crosses into this package).
 type RoutePort interface {
-	// PrefTarget reads the channel's persisted explicit target under the book lock.
-	PrefTarget(ctx context.Context, id string) (channel.Target, bool)
+	// PrefTarget reads the channel's persisted explicit target under the book lock. When followReply is true and m
+	// quotes a delivered message, the component resolves that conversation first.
+	PrefTarget(ctx context.Context, id string, m channel.Message, followReply bool) (channel.Target, bool)
 	// NewTarget resolves a brand-new conversation target for the message.
 	NewTarget(ctx context.Context, id string, m channel.Message) (Target, error)
 	// MainTarget resolves the channel's default main-chat bot target.
@@ -145,12 +146,12 @@ func resolveTarget(ctx context.Context, p RoutePort, id string, t channel.Target
 
 // TargetFor resolves the channel's configured target for a non-thread message (moved body of channelTargetFor minus
 // the locked preference read, which the port performs).
-func TargetFor(ctx context.Context, p RoutePort, id string, v channel.View, m channel.Message) (Target, error) {
+func TargetFor(ctx context.Context, p RoutePort, id string, v channel.View, m channel.Message, followReply bool) (Target, error) {
 	t := channel.Target{Kind: channel.TargetMain}
 	if v.Kind == channel.KindMention {
 		t.Kind = channel.TargetNew
 	}
-	if pref, ok := p.PrefTarget(ctx, id); ok {
+	if pref, ok := p.PrefTarget(ctx, id, m, followReply); ok {
 		t = pref
 	}
 	return resolveTarget(ctx, p, id, t, m)
@@ -164,8 +165,13 @@ func Route(ctx context.Context, p RoutePort, b Binding, v channel.View, m channe
 		return resolveTarget(ctx, p, b.Channel(), *m.TargetOverride, m)
 	}
 	if !b.IsThread() {
-		return TargetFor(ctx, p, b.Channel(), v, m)
+		return TargetFor(ctx, p, b.Channel(), v, m, false)
 	}
+	return threadTarget(ctx, p, b, m)
+}
+
+// threadTarget resolves a routed thread's conversation (or opens a new one) after the override check.
+func threadTarget(ctx context.Context, p RoutePort, b Binding, m channel.Message) (Target, error) {
 	if b.FollowsMain() {
 		return p.MainTarget(ctx)
 	}
@@ -184,4 +190,24 @@ func Route(ctx context.Context, p RoutePort, b Binding, v channel.View, m channe
 		}
 	}
 	return p.NewTarget(ctx, b.Channel(), m)
+}
+
+// ReplyRoute resolves /agy's target without bypassing the route's override and thread rules: an explicit override wins,
+// a routed thread keeps its bound conversation, and only a non-thread message consults the reply-only target (the
+// delivered-message index/anchor). found=false means no reply target and the caller keeps its ordinary target.
+func ReplyRoute(ctx context.Context, p RoutePort, b Binding, v channel.View, m channel.Message) (Target, bool, error) {
+	if m.TargetOverride != nil {
+		rt, err := resolveTarget(ctx, p, b.Channel(), *m.TargetOverride, m)
+		return rt, true, err
+	}
+	if b.IsThread() {
+		rt, err := threadTarget(ctx, p, b, m)
+		return rt, true, err
+	}
+	pref, ok := p.PrefTarget(ctx, b.Channel(), m, true)
+	if !ok {
+		return Target{}, false, nil
+	}
+	rt, err := resolveTarget(ctx, p, b.Channel(), pref, m)
+	return rt, true, err
 }

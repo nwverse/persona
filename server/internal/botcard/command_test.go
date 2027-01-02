@@ -32,6 +32,12 @@ type commandChat struct {
 	applyParams   map[string]any
 	applyCalls    int
 
+	replyCalls    int
+	replyFound    bool
+	replyErr      error
+	replyTarget   assistantwire.ChatTarget
+	replyResolved assistantwire.ChatResolved
+
 	target    assistantwire.ChatTarget
 	resolved  assistantwire.ChatResolved
 	targetErr error
@@ -94,6 +100,17 @@ func (c *commandChat) ApplyModel(_ context.Context, kind string, params map[stri
 		return c.applyModel(kind, params)
 	}
 	return c.applyErr
+}
+func (c *commandChat) ReplyTarget(context.Context) (assistantwire.ChatTarget, assistantwire.ChatResolved, bool, error) {
+	c.replyCalls++
+	if c.replyErr != nil {
+		return c.replyTarget, c.replyResolved, true, c.replyErr
+	}
+	if c.replyFound {
+		return c.replyTarget, c.replyResolved, true, nil
+	}
+	// The real host falls back to its current route when there is no reply anchor.
+	return c.target, c.resolved, false, nil
 }
 
 func (c *commandChat) Target(context.Context) (assistantwire.ChatTarget, assistantwire.ChatResolved, error) {

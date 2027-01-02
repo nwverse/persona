@@ -96,13 +96,32 @@ func (c command) agy(ctx context.Context, task string) error {
 		c.h.Reply(ctx, AgyUsage(c.l))
 		return nil
 	}
-	_, rt, err := c.h.Target(ctx)
-	switch {
-	case errors.Is(err, ErrCommandAborted):
-		return err
-	case err != nil:
-		c.h.Reply(ctx, i18n.Localize(err, c.l))
-		return nil
+	var t assistantwire.ChatTarget
+	var rt assistantwire.ChatResolved
+	haveTarget := false
+	if replyHost, ok := c.h.(ReplyTargetHost); ok {
+		replyTarget, replyResolved, found, err := replyHost.ReplyTarget(ctx)
+		switch {
+		case errors.Is(err, ErrCommandAborted):
+			return err
+		case err != nil:
+			// Fail closed: a quoted/thread target that cannot be resolved must not start on the current route.
+			c.h.Reply(ctx, i18n.Localize(err, c.l))
+			return nil
+		case found:
+			t, rt, haveTarget = replyTarget, replyResolved, true
+		}
+	}
+	if !haveTarget {
+		var err error
+		t, rt, err = c.h.Target(ctx)
+		switch {
+		case errors.Is(err, ErrCommandAborted):
+			return err
+		case err != nil:
+			c.h.Reply(ctx, i18n.Localize(err, c.l))
+			return nil
+		}
 	}
 	device, params, refusal := PlanAgy(ctx, c.l, c.data, rt, task)
 	if refusal != "" {
@@ -126,7 +145,7 @@ func (c command) agy(ctx context.Context, task string) error {
 		c.say(ctx, "cannot_start", i18n.Args{"error": textfmt.Clip(oneLine(err.Error()), 200)})
 		return nil
 	}
-	t := assistantwire.ChatTarget{Kind: assistantwire.ChatAgent, MachineID: device.ID, SessionID: sess.SessionID}
+	t = assistantwire.ChatTarget{Kind: assistantwire.ChatAgent, MachineID: device.ID, SessionID: sess.SessionID}
 	label, _ := c.data.SessionNamesAs(sess, c.data.UseHerdrTabName(ctx))
 	FollowStart(ctx, c.h, t, label+" · "+device.Name)
 	if err := c.h.Route(ctx, t); err != nil {

@@ -66,10 +66,20 @@ func (s Settings) TargetOverride(v channel.View, overrides map[string]*channel.T
 }
 
 // MessageTarget is where channel id's next message goes when nobody routed it elsewhere, false when nobody set it. A
-// channel used for the first time gets the usual features.
-func (b *Book) MessageTarget(ctx context.Context, id string) (channel.Target, bool) {
+// channel used for the first time gets the usual features. When followReply is set (the /agy reply-target path) and m
+// quotes a delivered bot message or anchor, that conversation wins; the caller validates its machine/session and
+// fails closed if it is gone. Ordinary routing leaves followReply false and is unchanged.
+func (b *Book) MessageTarget(ctx context.Context, id string, m channel.Message, followReply bool) (channel.Target, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if followReply && m.ReplyTo != "" {
+		b.loadStateLocked(ctx)
+		if b.stLoaded {
+			if machine, session, ok := b.replyTargetLocked(id, m.ChatID, m.ReplyTo); ok {
+				return channel.Target{Kind: channel.TargetConversation, MachineID: machine, SessionID: session}, true
+			}
+		}
+	}
 	b.loadPrefsLocked(ctx)
 	p := b.prefs[id]
 	if p == nil {

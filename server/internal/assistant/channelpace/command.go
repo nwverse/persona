@@ -52,16 +52,44 @@ func (m *pluginMessage) Target(ctx context.Context) (t assistantwire.ChatTarget,
 	if err != nil {
 		return t, resolved, err
 	}
-	resolved = assistantwire.ChatResolved{Machine: rt.Machine(), MachineName: rt.MachineName(), Session: rt.Session(), Label: rt.Label(), Main: rt.Main(), IsNew: rt.IsNew()}
+	t, resolved = chatTargetFromRoute(rt)
+	return t, resolved, nil
+}
+
+// ReplyTarget resolves /agy's target without bypassing the route's override and thread rules (ReplyRoute). A found
+// target whose machine or session is gone is a fail-closed error; found=false means there was no reply anchor and the
+// botcard command falls back to Target's current route.
+func (m *pluginMessage) ReplyTarget(ctx context.Context) (assistantwire.ChatTarget, assistantwire.ChatResolved, bool, error) {
+	v, err := m.plugin()
+	if err != nil {
+		return assistantwire.ChatTarget{}, assistantwire.ChatResolved{}, false, fmt.Errorf("%w: %w", botcard.ErrCommandAborted, NewRetry(err))
+	}
+	rt, found, err := ReplyRoute(ctx, m.p, m.binding, v, m.message)
+	if !m.p.ThreadBindingCurrent(m.binding) {
+		return assistantwire.ChatTarget{}, assistantwire.ChatResolved{}, false,
+			fmt.Errorf("%w: %w", botcard.ErrCommandAborted, ErrAdmissionChanged)
+	}
+	if err != nil {
+		return assistantwire.ChatTarget{}, assistantwire.ChatResolved{}, found, err
+	}
+	if !found {
+		return assistantwire.ChatTarget{}, assistantwire.ChatResolved{}, false, nil
+	}
+	t, resolved := chatTargetFromRoute(rt)
+	return t, resolved, true, nil
+}
+
+func chatTargetFromRoute(rt Target) (assistantwire.ChatTarget, assistantwire.ChatResolved) {
+	resolved := assistantwire.ChatResolved{Machine: rt.Machine(), MachineName: rt.MachineName(), Session: rt.Session(), Label: rt.Label(), Main: rt.Main(), IsNew: rt.IsNew()}
 	// A plugin channel keeps an agent as any other conversation: whose it is, the conversation says.
-	t = assistantwire.ChatTarget{Kind: assistantwire.ChatPersona, MachineID: resolved.Machine, SessionID: resolved.Session.SessionID}
+	t := assistantwire.ChatTarget{Kind: assistantwire.ChatPersona, MachineID: resolved.Machine, SessionID: resolved.Session.SessionID}
 	switch {
 	case rt.Main():
 		t.Kind = assistantwire.ChatMain
 	case !rt.IsNew() && !resolved.Session.Assistant:
 		t.Kind = assistantwire.ChatAgent
 	}
-	return t, resolved, nil
+	return t, resolved
 }
 
 func (m *pluginMessage) Route(ctx context.Context, t assistantwire.ChatTarget) error {

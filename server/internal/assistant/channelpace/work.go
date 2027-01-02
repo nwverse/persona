@@ -44,11 +44,14 @@ type WorkPort interface {
 	WorkBookLocked() *WorkReceipts
 	SaveStateLocked(context.Context) error
 	WorkPending(context.Context, string) bool
+	// RememberRepliesLocked indexes delivered bot messages while the WorkPort lock (the channel book lock) is held,
+	// so the generation check and the index write/save are one critical section.
+	RememberRepliesLocked(ctx context.Context, channelID string, messageIDs []string, machine, session string)
 }
 
 // SendPieces covers both the automatic turn answer and an explicitly anchored reply. Only
 // channels returning a receipt opt into settlement. Neither the task list nor the session ID leaves the manager.
-func SendPieces(ctx context.Context, p WorkPort, call channelroute.ChannelsCall, id string, reply channel.SendParams, session string, card proto.ToneCardRef, collect func(channel.View, string) (string, []channel.Blob, []channel.Blob), current func() bool, into func(map[string]any) bool) error {
+func SendPieces(ctx context.Context, p WorkPort, call channelroute.ChannelsCall, id, machine string, reply channel.SendParams, session string, card proto.ToneCardRef, collect func(channel.View, string) (string, []channel.Blob, []channel.Blob), current func() bool, into func(map[string]any) bool) error {
 	v, ok, err := p.PluginView(ctx, id)
 	if err != nil {
 		return err
@@ -60,13 +63,11 @@ func SendPieces(ctx context.Context, p WorkPort, call channelroute.ChannelsCall,
 		return errPluginAway
 	}
 	pending := session != "" && reply.ReplyTo != "" && reply.Kind == channel.OutAnswer && p.WorkPending(ctx, session)
-	var generation uint64
-	if pending {
-		p.Lock()
-		generation = p.GenerationLocked(id)
-		p.Unlock()
-	}
+	p.Lock()
+	generation := p.GenerationLocked(id)
+	p.Unlock()
 	var receipt string
+	var delivered []string
 	var collectMedia func(string) (string, []channel.Blob, []channel.Blob)
 	if collect != nil {
 		collectMedia = func(text string) (string, []channel.Blob, []channel.Blob) { return collect(v, text) }
@@ -81,18 +82,26 @@ func SendPieces(ctx context.Context, p WorkPort, call channelroute.ChannelsCall,
 		if into != nil && into(params) {
 			return nil
 		}
-		if !pending {
-			return call(ctx, assistantwire.ChannelsSend, params, nil)
-		}
 		var out channel.SendResult
 		if err := call(ctx, assistantwire.ChannelsSend, params, &out); err != nil {
 			return err
 		}
-		if out.WorkReceipt != "" {
+		if out.MessageID != "" && session != "" {
+			delivered = append(delivered, out.MessageID)
+		}
+		if pending && out.WorkReceipt != "" {
 			receipt = out.WorkReceipt
 		}
 		return nil
 	})
+	if len(delivered) > 0 {
+		p.Lock()
+		// Generation check and batch write happen in the same critical section: no TOCTOU window and one state save.
+		if p.GenerationLocked(v.ID) == generation {
+			p.RememberRepliesLocked(ctx, v.ID, delivered, machine, session)
+		}
+		p.Unlock()
+	}
 	if receipt != "" {
 		p.Lock()
 		defer p.Unlock()
