@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -361,4 +362,301 @@ func TestWindowsPromptPreCheckDoesNotRetryPermanentRefusals(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWindowsPromptPreCheckRechecksClockBeforeRetry(t *testing.T) {
+	f := newFakeHerdr(t)
+	var mu sync.Mutex
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	var calls atomic.Int32
+	f.handle("agent.get", func(map[string]any) any {
+		calls.Add(1)
+		// First lookup consumes 2960ms of the 3000ms budget, leaving 40ms.
+		// Backoff sleeps min(50ms, 40ms) = 40ms, reaching the exact 3000ms deadline.
+		// Rechecking the clock before starting a second lookup must stop without calling agent.get again.
+		mu.Lock()
+		now = now.Add(promptBeforeWait - 40*time.Millisecond)
+		mu.Unlock()
+		return map[string]any{"agent": claudeAgent("", "unknown", "w1:p1", "w1:t1", "w1", "/tmp/project", "")}
+	})
+	var logs []string
+	c := &herdr.Client{Socket: f.sock, Log: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }}
+	h := NewHost(c, nil)
+	h.now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	var sleeps []time.Duration
+	h.sleep = func(ctx context.Context, d time.Duration) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		sleeps = append(sleeps, d)
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+		return nil
+	}
+
+	err := h.PromptPlatform(context.Background(), host.PaneRef{Kind: host.Herdr, ID: "w1:p1"}, "first task", true)
+	if !errors.Is(err, host.ErrNotDelivered) || errors.Is(err, host.ErrNoAgent) {
+		t.Fatalf("expected ErrNotDelivered without ErrNoAgent, got %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected clock recheck to prevent a lookup at deadline: calls=%d sleeps=%v", calls.Load(), sleeps)
+	}
+	if len(f.trace("pane.send_text", "pane.send_keys")) != 0 {
+		t.Fatalf("expired pre-check sent terminal input: %v", f.trace("pane.send_text", "pane.send_keys"))
+	}
+	found := false
+	for _, line := range logs {
+		if strings.Contains(line, "classic_prompt_refused reason=before_unknown_status ") && strings.Contains(line, "elapsed_ms=3000") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected before_unknown_status refusal log with elapsed_ms=3000, got %v", logs)
+	}
+}
+
+func TestWindowsPromptPreCheckBoundsStalledLookupByRemainingBudget(t *testing.T) {
+	f := newFakeHerdr(t)
+	var mu sync.Mutex
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	unblock := make(chan struct{})
+	t.Cleanup(func() { close(unblock) })
+
+	var calls atomic.Int32
+	f.handle("agent.get", func(map[string]any) any {
+		if calls.Add(1) == 1 {
+			// Consume 2920ms on attempt 1; the 50ms backoff leaves 30ms for attempt 2.
+			mu.Lock()
+			now = now.Add(promptBeforeWait - 80*time.Millisecond)
+			mu.Unlock()
+			return map[string]any{"agent": claudeAgent("", "unknown", "w1:p1", "w1:t1", "w1", "/tmp/project", "")}
+		}
+		// Simulate a stalled herdr RPC that would otherwise hang for herdr's 10s rpcTimeout.
+		<-unblock
+		return map[string]any{"agent": claudeAgent("", "idle", "w1:p1", "w1:t1", "w1", "/tmp/project", "")}
+	})
+
+	var logs []string
+	c := &herdr.Client{Socket: f.sock, Log: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }}
+	h := NewHost(c, nil)
+	h.now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	h.sleep = func(ctx context.Context, d time.Duration) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+		return nil
+	}
+
+	wallStart := time.Now()
+	err := h.PromptPlatform(context.Background(), host.PaneRef{Kind: host.Herdr, ID: "w1:p1"}, "first task", true)
+	wallElapsed := time.Since(wallStart)
+
+	if wallElapsed >= 2*time.Second {
+		t.Fatalf("stalled lookup was not bounded by remaining retry budget: took %s", wallElapsed)
+	}
+	if !errors.Is(err, host.ErrNotDelivered) || errors.Is(err, host.ErrNoAgent) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected startup refusal ErrNotDelivered without RPC deadline leak, got %v", err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected exactly 2 agent.get attempts, got %d", calls.Load())
+	}
+	if len(f.trace("pane.send_text", "pane.send_keys")) != 0 {
+		t.Fatalf("stalled pre-check sent terminal input: %v", f.trace("pane.send_text", "pane.send_keys"))
+	}
+	found := false
+	for _, line := range logs {
+		if strings.Contains(line, "classic_prompt_refused reason=before_unknown_status ") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected before_unknown_status refusal log (not before_unverified), got %v", logs)
+	}
+}
+
+func TestWindowsPromptPreCheckCapsAttemptTimeoutAndPreservesStartupRefusal(t *testing.T) {
+	t.Run("stalled retry after unknown preserves before_unknown_status", func(t *testing.T) {
+		f := newFakeHerdr(t)
+		now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+		var (
+			logs         []string
+			budgets      []time.Duration
+			sleeps       []time.Duration
+			currentCause context.CancelCauseFunc
+			currentCap   time.Duration
+		)
+		c := &herdr.Client{Socket: f.sock, Log: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }}
+		h := NewHost(c, nil)
+		h.now = func() time.Time { return now }
+		h.sleep = func(ctx context.Context, d time.Duration) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			sleeps = append(sleeps, d)
+			now = now.Add(d)
+			return nil
+		}
+		h.withTimeout = func(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+			budgets = append(budgets, d)
+			currentCap = d
+			child, cancel := context.WithCancelCause(ctx)
+			currentCause = cancel
+			return child, func() { cancel(context.Canceled) }
+		}
+		attempt := 0
+		h.lookupAgent = func(ctx context.Context, _ Route) (*herdr.Agent, error) {
+			attempt++
+			switch attempt {
+			case 1:
+				return &herdr.Agent{PaneID: "w1:p1", Agent: "codex", AgentStatus: "unknown"}, nil
+			case 2:
+				now = now.Add(2800 * time.Millisecond)
+				return &herdr.Agent{PaneID: "w1:p1", Agent: "codex", AgentStatus: "unknown"}, nil
+			case 3:
+				// Stall past remaining 50ms budget: attempt context expires at currentCap.
+				now = now.Add(currentCap)
+				currentCause(context.DeadlineExceeded)
+				return nil, fmt.Errorf("herdr agent.get: %w", context.DeadlineExceeded)
+			default:
+				t.Fatalf("unexpected lookup attempt %d after budget exhaustion", attempt)
+				return nil, nil
+			}
+		}
+
+		err := h.PromptPlatform(context.Background(), host.PaneRef{Kind: host.Herdr, ID: "w1:p1"}, "first task", true)
+		if !errors.Is(err, host.ErrNotDelivered) || errors.Is(err, host.ErrNoAgent) || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected startup refusal ErrNotDelivered without RPC deadline leak, got %v", err)
+		}
+		wantBudgets := []time.Duration{3000 * time.Millisecond, 2950 * time.Millisecond, 50 * time.Millisecond}
+		if len(budgets) != len(wantBudgets) {
+			t.Fatalf("attempt budgets = %v, want %v", budgets, wantBudgets)
+		}
+		for i := range wantBudgets {
+			if budgets[i] != wantBudgets[i] {
+				t.Fatalf("attempt %d budget = %v, want %v (all=%v)", i+1, budgets[i], wantBudgets[i], budgets)
+			}
+		}
+		wantSleeps := []time.Duration{50 * time.Millisecond, 100 * time.Millisecond}
+		if len(sleeps) != len(wantSleeps) || sleeps[0] != wantSleeps[0] || sleeps[1] != wantSleeps[1] {
+			t.Fatalf("sleeps = %v, want %v", sleeps, wantSleeps)
+		}
+		if len(f.trace("pane.send_text", "pane.send_keys")) != 0 {
+			t.Fatalf("stalled retry sent terminal input: %v", f.trace("pane.send_text", "pane.send_keys"))
+		}
+		found := false
+		for _, line := range logs {
+			if strings.Contains(line, "classic_prompt_refused reason=before_unknown_status ") && strings.Contains(line, "elapsed_ms=3000") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected before_unknown_status refusal log with elapsed_ms=3000, got %v", logs)
+		}
+	})
+
+	t.Run("first attempt stalling for full budget fails unverified without retrying", func(t *testing.T) {
+		f := newFakeHerdr(t)
+		now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+		var (
+			logs         []string
+			budgets      []time.Duration
+			sleeps       []time.Duration
+			currentCause context.CancelCauseFunc
+			currentCap   time.Duration
+		)
+		c := &herdr.Client{Socket: f.sock, Log: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }}
+		h := NewHost(c, nil)
+		h.now = func() time.Time { return now }
+		h.sleep = func(ctx context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			now = now.Add(d)
+			return nil
+		}
+		h.withTimeout = func(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+			budgets = append(budgets, d)
+			currentCap = d
+			child, cancel := context.WithCancelCause(ctx)
+			currentCause = cancel
+			return child, func() { cancel(context.Canceled) }
+		}
+		attempts := 0
+		h.lookupAgent = func(context.Context, Route) (*herdr.Agent, error) {
+			attempts++
+			now = now.Add(currentCap)
+			currentCause(context.DeadlineExceeded)
+			return nil, fmt.Errorf("herdr agent.get: %w", context.DeadlineExceeded)
+		}
+
+		err := h.PromptPlatform(context.Background(), host.PaneRef{Kind: host.Herdr, ID: "w1:p1"}, "first task", true)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded when first attempt exhausts full budget, got %v", err)
+		}
+		if attempts != 1 || len(sleeps) != 0 || len(budgets) != 1 || budgets[0] != promptBeforeWait {
+			t.Fatalf("attempts=%d sleeps=%v budgets=%v", attempts, sleeps, budgets)
+		}
+		if len(f.trace("pane.send_text", "pane.send_keys")) != 0 {
+			t.Fatalf("timed-out first attempt sent terminal input: %v", f.trace("pane.send_text", "pane.send_keys"))
+		}
+		found := false
+		for _, line := range logs {
+			if strings.Contains(line, "classic_prompt_refused reason=before_unverified ") && strings.Contains(line, "elapsed_ms=3000") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected before_unverified refusal log with elapsed_ms=3000, got %v", logs)
+		}
+	})
+
+	t.Run("sleep overshoot stops before starting another lookup", func(t *testing.T) {
+		f := newFakeHerdr(t)
+		now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+		var logs []string
+		c := &herdr.Client{Socket: f.sock, Log: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }}
+		h := NewHost(c, nil)
+		h.now = func() time.Time { return now }
+		h.sleep = func(ctx context.Context, d time.Duration) error {
+			// Timer wakes up 200ms late, pushing clock past the 3s deadline.
+			now = now.Add(d + 200*time.Millisecond)
+			return nil
+		}
+		attempts := 0
+		h.lookupAgent = func(context.Context, Route) (*herdr.Agent, error) {
+			attempts++
+			now = now.Add(2850 * time.Millisecond)
+			return &herdr.Agent{PaneID: "w1:p1", Agent: "codex", AgentStatus: "unknown"}, nil
+		}
+
+		err := h.PromptPlatform(context.Background(), host.PaneRef{Kind: host.Herdr, ID: "w1:p1"}, "first task", true)
+		if !errors.Is(err, host.ErrNotDelivered) || errors.Is(err, host.ErrNoAgent) {
+			t.Fatalf("expected ErrNotDelivered without ErrNoAgent, got %v", err)
+		}
+		if attempts != 1 {
+			t.Fatalf("expected clock recheck after sleep overshoot to stop at 1 attempt, got %d", attempts)
+		}
+		if len(f.trace("pane.send_text", "pane.send_keys")) != 0 {
+			t.Fatalf("overshoot refusal sent terminal input: %v", f.trace("pane.send_text", "pane.send_keys"))
+		}
+		found := false
+		for _, line := range logs {
+			if strings.Contains(line, "classic_prompt_refused reason=before_unknown_status ") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected before_unknown_status refusal log, got %v", logs)
+		}
+	})
 }
