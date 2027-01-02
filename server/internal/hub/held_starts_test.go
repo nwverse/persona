@@ -16,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/hub/startplan"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -38,7 +37,7 @@ type heldStartTestManager struct {
 func heldStartHub(t *testing.T, connected bool) (*Hub, *Machine, *heldStartTestManager, *guardManager) {
 	t.Helper()
 	h := newTestHub(t)
-	h.store = &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}}
+	h.store = newReceiptStore()
 	m := newMachine(h, MachineConfig{
 		ID:        "box",
 		Name:      "Studio Mac",

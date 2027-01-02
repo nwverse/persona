@@ -12,7 +12,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -65,7 +64,7 @@ func TestClarifyRetryReusesGeneratedClientMessageID(t *testing.T) {
 	h := newTestHub(t)
 	const ownerToken = "clarify-retry-owner-token"
 	h.store = &clarifyRetryStore{
-		receiptStore:   &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}},
+		receiptStore:   newReceiptStore(),
 		ownerTokenHash: hashToken(ownerToken),
 	}
 	manager, _ := connectInboxManager(t, h)

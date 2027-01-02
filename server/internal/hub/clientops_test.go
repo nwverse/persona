@@ -27,11 +27,17 @@ import (
 
 type clientOpsStore struct {
 	sharedStore
-	mu         sync.Mutex
-	ops        map[string]clientopstore.ClientOp
-	read       chan struct{}
-	failFinish error
-	failClaim  error
+	mu                    sync.Mutex
+	ops                   map[string]clientopstore.ClientOp
+	read                  chan struct{}
+	failFinish, failClaim error
+}
+
+func newClientOpsStore() *clientOpsStore {
+	return &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}
+}
+func newReceiptStore() *receiptStore {
+	return &receiptStore{memStore: newMemStore(), ops: newClientOpsStore()}
 }
 
 func (s *clientOpsStore) BeginClientOp(_ context.Context, op clientopstore.ClientOp) (*clientopstore.ClientOp, bool, error) {

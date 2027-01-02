@@ -7,14 +7,12 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
-
-	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 )
 
 // Exercise the real mounted route, including its legacy branch/path validation and receipt wrapper.
 func TestWorktreeComposerMountedRoutesAndReceipt(t *testing.T) {
 	h := newTestHub(t)
-	h.store = &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}
+	h.store = newClientOpsStore()
 	var creates atomic.Int32
 	var params map[string]any
 	boardNode(t, h, "machine", func(_ context.Context, method string, raw json.RawMessage) (any, error) {
@@ -81,7 +79,7 @@ func TestWorktreeComposerMountedRoutesAndReceipt(t *testing.T) {
 
 func TestWorktreeComposerReceiptUnknownDoesNotCreateAgain(t *testing.T) {
 	h := newTestHub(t)
-	h.store = &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}
+	h.store = newClientOpsStore()
 	var creates atomic.Int32
 	boardNode(t, h, "machine", func(_ context.Context, _ string, _ json.RawMessage) (any, error) {
 		creates.Add(1)

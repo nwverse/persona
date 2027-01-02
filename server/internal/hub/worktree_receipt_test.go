@@ -10,8 +10,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-
-	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 )
 
 const worktreeReceiptID = "00000000-0000-4000-8000-000000001399"
@@ -35,7 +33,7 @@ func worktreeReceiptRoutes(h *Hub) http.Handler {
 // The host has created a randomly named checkout, but the HTTP response is lost. Retrying the operation replays
 // its result, even on another hub instance without a node; it must not create a second checkout.
 func TestWorktreeCreateReceiptSurvivesLostResponse(t *testing.T) {
-	store := &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}
+	store := newClientOpsStore()
 	h := newTestHub(t)
 	h.store = store
 	var creates atomic.Int32
@@ -106,7 +104,7 @@ func (w *lostWorktreeResponse) Write([]byte) (int, error) { w.wrote = true; retu
 // A node may time out after making the checkout. Keep its diagnostic response and never dispatch the same
 // operation again, including after restart recovery has only an unknown state and no saved response.
 func TestWorktreeCreateReceiptKeepsUnknownOutcome(t *testing.T) {
-	store := &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}
+	store := newClientOpsStore()
 	h := newTestHub(t)
 	h.store = store
 	var creates atomic.Int32
@@ -148,7 +146,7 @@ func TestWorktreeCreateReceiptRequiresFullCredentials(t *testing.T) {
 	for _, role := range []string{roleAnswer, roleExtension} {
 		t.Run(role, func(t *testing.T) {
 			h := newTestHub(t)
-			h.store = &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}
+			h.store = newClientOpsStore()
 			var creates atomic.Int32
 			boardNode(t, h, "machine", func(context.Context, string, json.RawMessage) (any, error) {
 				creates.Add(1)
