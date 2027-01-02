@@ -665,62 +665,129 @@ func resolveLiveTargets(ctx context.Context, opts targetOpts) (backup.Target, ba
 	}
 
 	// Authoritative ownership check from manager.json move marker and DB manager_moved records.
-	own := managerconf.ReadOwnDatabase(opts.home)
-	if !own.Moved.IsZero() {
-		// manager.json explicitly says the manager moved to its own DB: require the same
-		// moved-in ownership proof as owndb.BuiltinDatabase (server/internal/assistant/owndb/owndb.go)
-		// so a lost/recreated empty DB cannot bypass preflight, and never fall back to hub tables.
-		if err := verifyInferredMovedManagerTarget(ctx, hub, mgr, "manager.json moved_to_own_database"); err != nil {
-			return backup.Target{}, backup.Target{}, false, err
-		}
-		return hub, mgr, true, nil
+	own, err := readOwnDatabaseStrict(opts.home)
+	if err != nil {
+		return backup.Target{}, backup.Target{}, false, err
 	}
 	hubMovedOut, err := hubManagerMovedOut(ctx, hub)
 	if err != nil {
 		return backup.Target{}, backup.Target{}, false, err
 	}
-	if hubMovedOut {
-		// Hub DB recorded manager_moved='out' while manager.json lacks moved_to_own_database:
-		// verify the inferred manager database both exists and proves moved-in ownership
-		// (manager_moved direction='in') before selecting it.
-		if err := verifyInferredMovedManagerTarget(ctx, hub, mgr, "hub manager_moved='out'"); err != nil {
+	var hubHasMgr bool
+	if own.Moved.IsZero() && !hubMovedOut {
+		hubHasMgr, err = hasManagerDRTables(ctx, hub, hub.Database)
+		if err != nil {
 			return backup.Target{}, backup.Target{}, false, err
 		}
-		return hub, mgr, true, nil
-	}
-
-	// Neither manager.json nor hub manager_moved says the data left the hub DB.
-	// Check whether the hub DB holds live shared manager tables and whether the separate DB
-	// actually holds moved-in or live manager data.
-	hubHasMgr, err := hasManagerDRTables(ctx, hub, hub.Database)
-	if err != nil {
-		return backup.Target{}, backup.Target{}, false, err
 	}
 	mgrExists, err := backup.DatabaseExists(ctx, mgr, mgr.Database)
 	if err != nil {
 		return backup.Target{}, backup.Target{}, false, err
 	}
-	if !mgrExists {
-		if hubHasMgr {
-			return hub, backup.Target{}, false, nil
+	var mgrMovedIn bool
+	if mgrExists && (!own.Moved.IsZero() || hubMovedOut || hubHasMgr) {
+		mgrMovedIn, err = managerMovedIn(ctx, mgr)
+		if err != nil {
+			return backup.Target{}, backup.Target{}, false, err
 		}
-		return hub, mgr, true, nil
 	}
-	if !hubHasMgr {
-		// Hub DB has no manager tables at all (fresh split install): separate manager DB is authoritative.
-		return hub, mgr, true, nil
-	}
-	// Both databases exist and hub still has manager tables while manager_moved='out' is absent.
-	// Distinguish a completed copy whose manager.json/hub marker wasn't updated yet (manager_moved='in'
-	// on the separate DB) from a pre-copy provisioned/empty separate DB where the hub DB is still live.
-	mgrMovedIn, err := managerMovedIn(ctx, mgr)
+	useSeparateMgr, err := decideLiveManagerOwnership(liveManagerOwnershipInput{
+		explicitManagerURL:  false,
+		homeMovedMarker:     !own.Moved.IsZero(),
+		hubMovedOut:         hubMovedOut,
+		hubHasManagerTables: hubHasMgr,
+		inferredMgrExists:   mgrExists,
+		inferredMgrMovedIn:  mgrMovedIn,
+		hubDB:               hub.Database,
+		inferredMgrDB:       mgr.Database,
+	})
 	if err != nil {
 		return backup.Target{}, backup.Target{}, false, err
 	}
-	if mgrMovedIn {
+	if useSeparateMgr {
 		return hub, mgr, true, nil
 	}
 	return hub, backup.Target{}, false, nil
+}
+
+// liveManagerOwnershipInput captures the move-state facts observed for a live DR target.
+type liveManagerOwnershipInput struct {
+	explicitHubURL      bool
+	explicitManagerURL  bool
+	homeMovedMarker     bool
+	hubMovedOut         bool
+	hubHasManagerTables bool
+	inferredMgrExists   bool
+	inferredMgrMovedIn  bool
+	hubDB               string
+	inferredMgrDB       string
+}
+
+// decideLiveManagerOwnership enforces the fail-closed manager ownership gate aligned with
+// owndb.BuiltinDatabase (server/internal/assistant/owndb/owndb.go). It returns useSeparateMgr=true
+// when the separate manager database is authoritative, false when the hub target alone (or its
+// live shared manager tables) should be used, or an error when move state forbids proceeding:
+//   - An explicit --manager-database-url is honored as an operator override.
+//   - Explicit --database-url without --manager-database-url never silently selects a separate
+//     manager DB, and fails closed whenever hub still has co-located manager tables while any
+//     move signal (hub manager_moved='out', manager.json moved_to_own_database, or separate DB
+//     manager_moved='in') shows those shared tables are stale.
+//   - Under --home discovery, any move marker (manager.json moved_to_own_database or hub
+//     manager_moved='out') requires the inferred separate manager DB to exist AND prove
+//     manager_moved='in' ownership; otherwise it fails closed.
+//   - When no move marker is present and both DBs exist while hub still has manager tables,
+//     the separate DB is selected iff it has manager_moved='in'; otherwise the live shared hub DB
+//     is selected so an unmoved provisioned empty DB is never fenced instead of the real manager.
+func decideLiveManagerOwnership(in liveManagerOwnershipInput) (useSeparateMgr bool, err error) {
+	if in.explicitManagerURL {
+		return true, nil
+	}
+	if in.explicitHubURL {
+		if !in.hubHasManagerTables {
+			return false, nil
+		}
+		if in.hubMovedOut {
+			return false, errors.New("manager data moved out of the hub database (manager_moved direction='out'); refusing to treat stale shared manager tables as combined — pass --manager-database-url for the live manager database")
+		}
+		if in.homeMovedMarker {
+			return false, fmt.Errorf("manager.json records moved_to_own_database; refusing to treat shared manager tables in hub database %q as live — pass --manager-database-url for the live manager database", in.hubDB)
+		}
+		if in.inferredMgrExists && in.inferredMgrMovedIn {
+			return false, fmt.Errorf("separate manager database %q records manager_moved='in'; refusing to treat shared manager tables in hub database %q as live — pass --manager-database-url for the live manager database", in.inferredMgrDB, in.hubDB)
+		}
+		return false, nil
+	}
+	if in.homeMovedMarker {
+		if !in.inferredMgrExists {
+			return false, fmt.Errorf("manager.json moved_to_own_database indicates manager data moved out of hub database %q, but inferred manager database %q does not exist; restore managers/assistant/manager.json or pass --manager-database-url", in.hubDB, in.inferredMgrDB)
+		}
+		if !in.inferredMgrMovedIn {
+			return false, fmt.Errorf("manager.json moved_to_own_database indicates manager data moved out of hub database %q, but inferred manager database %q has no manager_moved='in' record; restore the manager database or pass --manager-database-url", in.hubDB, in.inferredMgrDB)
+		}
+		return true, nil
+	}
+	if in.hubMovedOut {
+		if !in.inferredMgrExists {
+			return false, fmt.Errorf("hub manager_moved='out' indicates manager data moved out of hub database %q, but inferred manager database %q does not exist; restore managers/assistant/manager.json or pass --manager-database-url", in.hubDB, in.inferredMgrDB)
+		}
+		if !in.inferredMgrMovedIn {
+			return false, fmt.Errorf("hub manager_moved='out' indicates manager data moved out of hub database %q, but inferred manager database %q has no manager_moved='in' record; restore the manager database or pass --manager-database-url", in.hubDB, in.inferredMgrDB)
+		}
+		return true, nil
+	}
+	if !in.inferredMgrExists {
+		if in.hubHasManagerTables {
+			return false, nil
+		}
+		return true, nil
+	}
+	if !in.hubHasManagerTables {
+		return true, nil
+	}
+	if in.inferredMgrMovedIn {
+		return true, nil
+	}
+	return false, nil
 }
 
 // verifyInferredMovedManagerTarget enforces the same moved-in ownership proof as
@@ -767,8 +834,13 @@ func ensureHubOnlyLiveTargetNotMoved(ctx context.Context, opts targetOpts, hub b
 		// cannot misidentify stale shared tables as a combined manager.
 		return nil
 	}
-	if movedOut {
-		return errors.New("manager data moved out of the hub database (manager_moved direction='out'); refusing to treat stale shared manager tables as combined — pass --manager-database-url for the live manager database")
+	if _, err := decideLiveManagerOwnership(liveManagerOwnershipInput{
+		explicitHubURL:      true,
+		hubMovedOut:         movedOut,
+		hubHasManagerTables: hasSharedTables,
+		hubDB:               hub.Database,
+	}); err != nil {
+		return err
 	}
 
 	checkedDB := ""
@@ -777,8 +849,13 @@ func ensureHubOnlyLiveTargetNotMoved(ctx context.Context, opts targetOpts, hub b
 		if err != nil {
 			return err
 		}
-		if !own.Moved.IsZero() {
-			return fmt.Errorf("manager.json under %s records moved_to_own_database; refusing to treat shared manager tables in hub database %q as live — pass --manager-database-url for the live manager database", opts.home, hub.Database)
+		if _, err := decideLiveManagerOwnership(liveManagerOwnershipInput{
+			explicitHubURL:      true,
+			homeMovedMarker:     !own.Moved.IsZero(),
+			hubHasManagerTables: hasSharedTables,
+			hubDB:               hub.Database,
+		}); err != nil {
+			return err
 		}
 		if own.Name != "" && own.Name != hub.Database {
 			checkedDB = own.Name
@@ -868,10 +945,15 @@ func refuseIfTargetMovedIn(ctx context.Context, hub, cand backup.Target) error {
 	if err != nil {
 		return fmt.Errorf("check separate manager database %q manager_moved state: %w", cand.Database, err)
 	}
-	if movedIn {
-		return fmt.Errorf("separate manager database %q records manager_moved='in'; refusing to treat shared manager tables in hub database %q as live — pass --manager-database-url for the live manager database", cand.Database, hub.Database)
-	}
-	return nil
+	_, err = decideLiveManagerOwnership(liveManagerOwnershipInput{
+		explicitHubURL:      true,
+		hubHasManagerTables: true,
+		inferredMgrExists:   true,
+		inferredMgrMovedIn:  movedIn,
+		hubDB:               hub.Database,
+		inferredMgrDB:       cand.Database,
+	})
+	return err
 }
 
 func hubManagerMovedOut(ctx context.Context, target backup.Target) (bool, error) {

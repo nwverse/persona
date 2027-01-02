@@ -930,7 +930,10 @@ func verifyInPlaceHomeKeys(ctx context.Context, home string, hasMgr bool, mgrCon
 }
 
 func isLocalHubRunning(ctx context.Context, home string) (bool, string, error) {
-	hubURL, token := localHubProbeURL(home)
+	hubURL, token, err := localHubProbeURL(home)
+	if err != nil {
+		return false, filepath.Join(home, "hub.json"), err
+	}
 	if hubURL == "" {
 		return false, "", nil
 	}
@@ -989,26 +992,30 @@ func isDefinitiveLocalHubStoppedErr(err error) bool {
 	return false
 }
 
-func localHubProbeURL(home string) (hubURL, token string) {
-	raw, err := os.ReadFile(filepath.Join(home, "hub.json"))
+func localHubProbeURL(home string) (hubURL, token string, err error) {
+	cfgPath := filepath.Join(home, "hub.json")
+	raw, err := os.ReadFile(cfgPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", "", nil
+	}
 	if err != nil {
-		return "", ""
+		return "", "", fmt.Errorf("read %s: %w", cfgPath, err)
 	}
 	var cfg struct {
 		Listen string `json:"listen"`
 		Token  string `json:"token"`
 	}
-	if json.Unmarshal(raw, &cfg) != nil {
-		return "", ""
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return "", "", fmt.Errorf("parse %s: %w", cfgPath, err)
 	}
 	if strings.TrimSpace(cfg.Listen) == "" && strings.TrimSpace(cfg.Token) == "" {
-		return "", ""
+		return "", "", nil
 	}
 	u := managerconf.CLIHubURL(cfg.Listen)
 	if u == "" {
-		return "", ""
+		return "", "", fmt.Errorf("derive local hub probe URL from %s", cfgPath)
 	}
-	return u, strings.TrimSpace(cfg.Token)
+	return u, strings.TrimSpace(cfg.Token), nil
 }
 
 func stageAndVerifyDatabase(ctx context.Context, target backup.Target, stagedDB, extracted string, entry drDatabaseEntry, mgrKeyPath string) error {
@@ -1470,7 +1477,7 @@ func runUnquarantineOp(ctx context.Context, opts unquarantineOpts) (unquarantine
 			return unquarantineResult{}, err
 		}
 	}
-	if (opts.databaseURL != "" || opts.managerDatabaseURL != "") && !opts.homeExplicit && opts.home == identity.HomeDir() {
+	if opts.databaseURL != "" && !opts.homeExplicit && opts.home == identity.HomeDir() {
 		opts.home = ""
 	}
 	operator := strings.TrimSpace(opts.operator)

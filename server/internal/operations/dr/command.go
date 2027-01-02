@@ -344,7 +344,7 @@ func runUnquarantine(ctx context.Context, args []string, stdout, stderr io.Write
 	if fs.NArg() != 0 {
 		return clitext.UsageError("usage: personad dr unquarantine --confirm [--operator <name>] [--force-unresolved] [--force-self-fenced] [--hub-url <url> --token <tok>] [--json]")
 	}
-	if (opts.databaseURL != "" || opts.managerDatabaseURL != "") && !opts.homeExplicit {
+	if opts.databaseURL != "" && !opts.homeExplicit {
 		opts.home = ""
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -401,7 +401,7 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if fs.NArg() != 0 {
 		return clitext.UsageError("usage: personad dr status [--limit N] [--json] [database options]")
 	}
-	if (tOpts.databaseURL != "" || tOpts.managerDatabaseURL != "") && !tOpts.homeExplicit {
+	if tOpts.databaseURL != "" && !tOpts.homeExplicit {
 		tOpts.home = ""
 	}
 	limit = min(max(limit, 1), 200)

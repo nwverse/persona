@@ -851,6 +851,17 @@ func TestDRPromoteInPlaceFlagValidationAndSecurity(t *testing.T) {
 		t.Fatalf("expected closed local hub port to report stopped without error, got running=%t err=%v", running, pErr)
 	}
 
+	// 6c. Malformed/unreadable hub.json under --home must fail closed rather than skipping the probe,
+	// even when --database-url is also supplied.
+	malformedHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(malformedHome, "hub.json"), []byte(`{not-valid-json`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(t.Context(), []string{"promote", "--in-place", "--home", malformedHome, "--database-url", "postgres://127.0.0.1:5432/hub"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "cannot verify that local hub") || !strings.Contains(err.Error(), "parse") {
+		t.Fatalf("expected fail-closed refusal on malformed hub.json, got %v", err)
+	}
+
 	// 7. Usage documents --in-place and --promote-pg.
 	out.Reset()
 	if err := Run(t.Context(), []string{"--help"}, &out, &errOut); err != nil {
@@ -1293,6 +1304,22 @@ func TestDRPromoteInPlaceSplitAndCombinedRealPG(t *testing.T) {
 	var uRes unquarantineResult
 	if err := json.Unmarshal(out.Bytes(), &uRes); err != nil || !uRes.HubCleared || !uRes.ManagerCleared || uRes.UnresolvedUncertain != 0 {
 		t.Fatalf("unexpected unquarantine result: %+v err=%v", uRes, err)
+	}
+
+	// Manager-only --manager-database-url override without --database-url must retain default PERSONA_HOME
+	// so `dr status` still discovers hub.json and reports both Hub and Manager parts.
+	t.Setenv("PERSONA_HOME", home)
+	out.Reset()
+	errOut.Reset()
+	if err := Run(ctx, []string{"status", "--manager-database-url", mgrURL, "--json"}, &out, &errOut); err != nil {
+		t.Fatalf("dr status with --manager-database-url override and default PERSONA_HOME failed: %v stderr=%s", err, errOut.String())
+	}
+	var mgrOverrideSt drStatusReport
+	if err := json.Unmarshal(out.Bytes(), &mgrOverrideSt); err != nil {
+		t.Fatal(err)
+	}
+	if !mgrOverrideSt.Hub.SchemaReady || mgrOverrideSt.Hub.Database != hubName || mgrOverrideSt.Manager == nil || mgrOverrideSt.Manager.Database != mgrName {
+		t.Fatalf("unexpected status for manager-only override: %+v", mgrOverrideSt)
 	}
 
 	// Restore real recovery hooks for Case E (combined single-DB layout).
