@@ -416,7 +416,7 @@ func (p *linuxPlatform) Tree(ctx context.Context, target target) (treeSnapshot, 
 		return treeSnapshot{}, fmt.Errorf("%w: accessibility tree is unavailable: %v", errUnavailable, err)
 	}
 	defer conn.Close()
-	return readATSPITree(ctx, conn, target)
+	return readATSPITree(ctx, atspiDBusOps{conn: conn}, target)
 }
 
 func (p *linuxPlatform) Screen(ctx context.Context) (screenSnapshot, error) {
@@ -620,6 +620,12 @@ type atspiScreenOps interface {
 	extents(ctx context.Context, ref dbusAccessibleRef) (int, int, int, int, error)
 }
 
+type atspiTreeOps interface {
+	atspiScreenOps
+	description(ctx context.Context, ref dbusAccessibleRef) (string, error)
+	attributes(ctx context.Context, ref dbusAccessibleRef) (map[string]string, error)
+}
+
 type atspiDBusOps struct {
 	conn *dbus.Conn
 }
@@ -642,6 +648,18 @@ func (o atspiDBusOps) name(_ context.Context, ref dbusAccessibleRef) (string, er
 
 func (o atspiDBusOps) extents(ctx context.Context, ref dbusAccessibleRef) (int, int, int, int, error) {
 	return atspiExtents(ctx, atspiObject(o.conn, ref))
+}
+
+func (o atspiDBusOps) description(_ context.Context, ref dbusAccessibleRef) (string, error) {
+	return atspiStringProperty(atspiObject(o.conn, ref), atspiDescriptionProperty)
+}
+
+func (o atspiDBusOps) attributes(ctx context.Context, ref dbusAccessibleRef) (map[string]string, error) {
+	var attrs map[string]string
+	if err := atspiObject(o.conn, ref).CallWithContext(ctx, atspiAccessibleInterface+".GetAttributes", 0).Store(&attrs); err != nil {
+		return nil, err
+	}
+	return attrs, nil
 }
 
 var atspiInteractiveRoles = map[string]bool{
@@ -686,9 +704,106 @@ func atspiRoleInteractive(role string) bool {
 	return atspiInteractiveRoles[strings.ToLower(strings.TrimSpace(role))]
 }
 
-func readATSPITree(ctx context.Context, conn *dbus.Conn, target target) (treeSnapshot, error) {
+func atspiWindowRole(role string) bool {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "frame", "window", "dialog", "alert", "alert dialog", "file chooser":
+		return true
+	default:
+		return false
+	}
+}
+
+type atspiFrameCandidate struct {
+	window  *proto.PersonaControlWindow
+	active  bool
+	showing bool
+}
+
+// resolveATSPIWindow resolves the target window/frame geometry for a tree snapshot. The application accessible is
+// never used while frame children exist: it usually has no extent and, when it does, its bounds cover every window.
+// A specific target.WindowID is matched through accessible window-id attributes or the app's 1-based frame order and
+// fails closed when unmatched; an empty target.WindowID selects the active/focused/selected frame, then a showing
+// frame, then the first frame.
+func resolveATSPIWindow(ctx context.Context, ops atspiTreeOps, appRef dbusAccessibleRef, appChildren []dbusAccessibleRef, targetWindowID int) *proto.PersonaControlWindow {
+	var frames []atspiFrameCandidate
+	hadFrameChild := false
+	for _, child := range appChildren {
+		role, err := ops.role(ctx, child)
+		if err != nil {
+			continue
+		}
+		if !atspiWindowRole(role) {
+			continue
+		}
+		hadFrameChild = true
+		var window *proto.PersonaControlWindow
+		if x, y, width, height, err := ops.extents(ctx, child); err == nil && width > 0 && height > 0 {
+			window = &proto.PersonaControlWindow{
+				X:      float64(x),
+				Y:      float64(y),
+				Width:  float64(width),
+				Height: float64(height),
+				Scale:  1,
+			}
+		}
+		if targetWindowID > 0 {
+			if attrs, err := ops.attributes(ctx, child); err == nil {
+				for _, key := range []string{"window-id", "x11-window-id", "window_id"} {
+					raw, ok := attrs[key]
+					if !ok {
+						continue
+					}
+					if id, convErr := strconv.Atoi(strings.TrimSpace(raw)); convErr == nil && id == targetWindowID {
+						return window
+					}
+				}
+			}
+		}
+		state, _ := ops.state(ctx, child)
+		frames = append(frames, atspiFrameCandidate{
+			window:  window,
+			active:  atspiStateBit(state, 1) || atspiStateBit(state, 12) || atspiStateBit(state, 23),
+			showing: atspiStateBit(state, 25) || atspiStateBit(state, 30),
+		})
+	}
+	if len(frames) == 0 {
+		if hadFrameChild {
+			return nil
+		}
+		x, y, width, height, err := ops.extents(ctx, appRef)
+		if err != nil || width <= 0 || height <= 0 {
+			return nil
+		}
+		return &proto.PersonaControlWindow{
+			X:      float64(x),
+			Y:      float64(y),
+			Width:  float64(width),
+			Height: float64(height),
+			Scale:  1,
+		}
+	}
+	if targetWindowID > 0 {
+		if targetWindowID <= len(frames) {
+			return frames[targetWindowID-1].window
+		}
+		return nil
+	}
+	for _, frame := range frames {
+		if frame.active {
+			return frame.window
+		}
+	}
+	for _, frame := range frames {
+		if frame.showing && frame.window != nil {
+			return frame.window
+		}
+	}
+	return frames[0].window
+}
+
+func readATSPITree(ctx context.Context, ops atspiTreeOps, target target) (treeSnapshot, error) {
 	root := dbusAccessibleRef{Service: atspiRegistryDest, Path: dbus.ObjectPath(atspiRootPath)}
-	apps, err := atspiChildren(ctx, conn, root)
+	apps, err := ops.children(ctx, root)
 	if err != nil {
 		return treeSnapshot{}, fmt.Errorf("%w: accessibility applications: %v", errUnavailable, err)
 	}
@@ -699,7 +814,7 @@ func readATSPITree(ctx context.Context, conn *dbus.Conn, target target) (treeSna
 	chosen := -1
 	chosenName := ""
 	for i, app := range apps {
-		name, err := atspiStringProperty(atspiObject(conn, app), atspiNameProperty)
+		name, err := ops.name(ctx, app)
 		if err != nil {
 			return treeSnapshot{}, fmt.Errorf("%w: accessibility application name: %v", errUnavailable, err)
 		}
@@ -714,7 +829,7 @@ func readATSPITree(ctx context.Context, conn *dbus.Conn, target target) (treeSna
 		return treeSnapshot{}, fmt.Errorf("%w: accessibility tree has no application for the target", errUnavailable)
 	}
 	appRef := apps[chosen]
-	appChildren, err := atspiChildren(ctx, conn, appRef)
+	appChildren, err := ops.children(ctx, appRef)
 	if err != nil {
 		return treeSnapshot{}, fmt.Errorf("%w: accessibility application children: %v", errUnavailable, err)
 	}
@@ -725,7 +840,7 @@ func readATSPITree(ctx context.Context, conn *dbus.Conn, target target) (treeSna
 		if budget <= 0 {
 			break
 		}
-		nodes, err := readATSPINode(ctx, conn, child, 1, false, &budget, visited)
+		nodes, err := readATSPINode(ctx, ops, child, 1, false, &budget, visited)
 		if err != nil {
 			return treeSnapshot{}, fmt.Errorf("%w: accessibility tree: %v", errUnavailable, err)
 		}
@@ -734,21 +849,12 @@ func readATSPITree(ctx context.Context, conn *dbus.Conn, target target) (treeSna
 	if len(roots) == 0 {
 		return treeSnapshot{}, fmt.Errorf("%w: accessibility tree has no interactive elements for the target", errUnavailable)
 	}
-	x, y, width, height, _ := atspiExtents(ctx, atspiObject(conn, appRef))
 	snapshot := treeSnapshot{App: chosenName, PID: target.PID, WindowID: target.WindowID, Roots: roots}
-	if width > 0 && height > 0 {
-		snapshot.Window = &proto.PersonaControlWindow{
-			X:      float64(x),
-			Y:      float64(y),
-			Width:  float64(width),
-			Height: float64(height),
-			Scale:  1,
-		}
-	}
+	snapshot.Window = resolveATSPIWindow(ctx, ops, appRef, appChildren, target.WindowID)
 	return snapshot, nil
 }
 
-func readATSPINode(ctx context.Context, conn *dbus.Conn, ref dbusAccessibleRef, depth int, secureAncestor bool, budget *int, visited map[string]bool) ([]rawNode, error) {
+func readATSPINode(ctx context.Context, ops atspiTreeOps, ref dbusAccessibleRef, depth int, secureAncestor bool, budget *int, visited map[string]bool) ([]rawNode, error) {
 	if *budget <= 0 || depth > atspiMaxDepth {
 		return nil, nil
 	}
@@ -759,8 +865,7 @@ func readATSPINode(ctx context.Context, conn *dbus.Conn, ref dbusAccessibleRef, 
 	visited[key] = true
 	*budget--
 
-	obj := atspiObject(conn, ref)
-	roleRaw, err := atspiRole(ctx, conn, ref)
+	roleRaw, err := ops.role(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -768,25 +873,25 @@ func readATSPINode(ctx context.Context, conn *dbus.Conn, ref dbusAccessibleRef, 
 	secureSelf := roleHasPassword(roleRaw)
 	secure := secureAncestor || secureSelf
 
-	state, err := atspiState(ctx, conn, ref)
+	state, err := ops.state(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
-	x, y, width, height, _ := atspiExtents(ctx, obj)
+	x, y, width, height, _ := ops.extents(ctx, ref)
 
 	var name, description string
 	if !secure {
-		name, err = atspiStringProperty(obj, atspiNameProperty)
+		name, err = ops.name(ctx, ref)
 		if err != nil {
 			return nil, err
 		}
-		description, err = atspiStringProperty(obj, atspiDescriptionProperty)
+		description, err = ops.description(ctx, ref)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	childRefs, err := atspiChildren(ctx, conn, ref)
+	childRefs, err := ops.children(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -795,7 +900,7 @@ func readATSPINode(ctx context.Context, conn *dbus.Conn, ref dbusAccessibleRef, 
 		if *budget <= 0 {
 			break
 		}
-		nodes, err := readATSPINode(ctx, conn, child, depth+1, secure, budget, visited)
+		nodes, err := readATSPINode(ctx, ops, child, depth+1, secure, budget, visited)
 		if err != nil {
 			return nil, err
 		}

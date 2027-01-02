@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/godbus/dbus/v5"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func screenRef(name string) dbusAccessibleRef {
@@ -25,30 +27,34 @@ func screenRefKey(ref dbusAccessibleRef) string {
 }
 
 type fakeATSPIScreenOps struct {
-	childrenMap map[string][]dbusAccessibleRef
-	childrenEr  map[string]error
-	roles       map[string]string
-	roleEr      map[string]error
-	states      map[string][]uint32
-	stateEr     map[string]error
-	names       map[string]string
-	nameEr      map[string]error
-	extentsMap  map[string][4]int
-	extentsEr   map[string]error
+	childrenMap   map[string][]dbusAccessibleRef
+	childrenEr    map[string]error
+	roles         map[string]string
+	roleEr        map[string]error
+	states        map[string][]uint32
+	stateEr       map[string]error
+	names         map[string]string
+	nameEr        map[string]error
+	descriptions  map[string]string
+	attributesMap map[string]map[string]string
+	extentsMap    map[string][4]int
+	extentsEr     map[string]error
 }
 
 func newFakeATSPIScreenOps() *fakeATSPIScreenOps {
 	return &fakeATSPIScreenOps{
-		childrenMap: map[string][]dbusAccessibleRef{},
-		childrenEr:  map[string]error{},
-		roles:       map[string]string{},
-		roleEr:      map[string]error{},
-		states:      map[string][]uint32{},
-		stateEr:     map[string]error{},
-		names:       map[string]string{},
-		nameEr:      map[string]error{},
-		extentsMap:  map[string][4]int{},
-		extentsEr:   map[string]error{},
+		childrenMap:   map[string][]dbusAccessibleRef{},
+		childrenEr:    map[string]error{},
+		roles:         map[string]string{},
+		roleEr:        map[string]error{},
+		states:        map[string][]uint32{},
+		stateEr:       map[string]error{},
+		names:         map[string]string{},
+		nameEr:        map[string]error{},
+		descriptions:  map[string]string{},
+		attributesMap: map[string]map[string]string{},
+		extentsMap:    map[string][4]int{},
+		extentsEr:     map[string]error{},
 	}
 }
 
@@ -94,6 +100,16 @@ func (f *fakeATSPIScreenOps) name(ctx context.Context, ref dbusAccessibleRef) (s
 	return "App", nil
 }
 
+func (f *fakeATSPIScreenOps) description(ctx context.Context, ref dbusAccessibleRef) (string, error) {
+	_ = ctx
+	return f.descriptions[screenRefKey(ref)], nil
+}
+
+func (f *fakeATSPIScreenOps) attributes(ctx context.Context, ref dbusAccessibleRef) (map[string]string, error) {
+	_ = ctx
+	return f.attributesMap[screenRefKey(ref)], nil
+}
+
 func (f *fakeATSPIScreenOps) extents(ctx context.Context, ref dbusAccessibleRef) (int, int, int, int, error) {
 	_ = ctx
 	key := screenRefKey(ref)
@@ -120,6 +136,124 @@ func successATSPIScreenOps() *fakeATSPIScreenOps {
 	ops.states[screenRefKey(frame)] = []uint32{1 << 25}
 	ops.extentsMap[screenRefKey(frame)] = [4]int{10, 20, 800, 600}
 	return ops
+}
+
+func TestATSPITreeWindowGeometryUsesTargetFrame(t *testing.T) {
+	root := dbusAccessibleRef{Service: atspiRegistryDest, Path: dbus.ObjectPath(atspiRootPath)}
+	app := screenRef("app")
+	frame1 := screenRef("frame1")
+	frame2 := screenRef("frame2")
+	button := screenRef("button")
+	buildOps := func() *fakeATSPIScreenOps {
+		ops := newFakeATSPIScreenOps()
+		ops.childrenMap[screenRefKey(root)] = []dbusAccessibleRef{app}
+		ops.childrenMap[screenRefKey(app)] = []dbusAccessibleRef{frame1, frame2}
+		ops.childrenMap[screenRefKey(frame2)] = []dbusAccessibleRef{button}
+		ops.names[screenRefKey(app)] = "MultiWindow"
+		ops.names[screenRefKey(frame1)] = "First"
+		ops.names[screenRefKey(frame2)] = "Second"
+		ops.names[screenRefKey(button)] = "Save"
+		ops.roles[screenRefKey(frame1)] = "frame"
+		ops.roles[screenRefKey(frame2)] = "frame"
+		ops.roles[screenRefKey(button)] = "button"
+		ops.states[screenRefKey(frame1)] = []uint32{1 << 25}
+		ops.states[screenRefKey(frame2)] = []uint32{1 << 1, 1 << 25}
+		ops.states[screenRefKey(button)] = []uint32{1 << 8}
+		ops.extentsMap[screenRefKey(app)] = [4]int{0, 0, 1000, 800}
+		ops.extentsMap[screenRefKey(frame1)] = [4]int{10, 20, 300, 200}
+		ops.extentsMap[screenRefKey(frame2)] = [4]int{400, 50, 500, 300}
+		ops.extentsMap[screenRefKey(button)] = [4]int{420, 70, 80, 24}
+		return ops
+	}
+	ctx := context.Background()
+
+	t.Run("explicit window id selects matching frame", func(t *testing.T) {
+		ops := buildOps()
+		snapshot, err := readATSPITree(ctx, ops, target{App: "MultiWindow", WindowID: 2})
+		if err != nil {
+			t.Fatalf("readATSPITree: %v", err)
+		}
+		if snapshot.Window == nil || *snapshot.Window != (proto.PersonaControlWindow{X: 400, Y: 50, Width: 500, Height: 300, Scale: 1}) {
+			t.Fatalf("window = %+v, want second frame geometry", snapshot.Window)
+		}
+	})
+
+	t.Run("accessible window-id attribute selects matching frame", func(t *testing.T) {
+		ops := buildOps()
+		ops.attributesMap[screenRefKey(frame1)] = map[string]string{"window-id": "77"}
+		snapshot, err := readATSPITree(ctx, ops, target{App: "MultiWindow", WindowID: 77})
+		if err != nil {
+			t.Fatalf("readATSPITree: %v", err)
+		}
+		if snapshot.Window == nil || *snapshot.Window != (proto.PersonaControlWindow{X: 10, Y: 20, Width: 300, Height: 200, Scale: 1}) {
+			t.Fatalf("window = %+v, want first frame geometry", snapshot.Window)
+		}
+	})
+
+	t.Run("empty window id selects active frame", func(t *testing.T) {
+		ops := buildOps()
+		snapshot, err := readATSPITree(ctx, ops, target{App: "MultiWindow"})
+		if err != nil {
+			t.Fatalf("readATSPITree: %v", err)
+		}
+		if snapshot.Window == nil || *snapshot.Window != (proto.PersonaControlWindow{X: 400, Y: 50, Width: 500, Height: 300, Scale: 1}) {
+			t.Fatalf("window = %+v, want active frame geometry", snapshot.Window)
+		}
+	})
+
+	t.Run("empty window id falls back to first frame when none active", func(t *testing.T) {
+		ops := buildOps()
+		ops.states[screenRefKey(frame2)] = []uint32{1 << 25}
+		snapshot, err := readATSPITree(ctx, ops, target{App: "MultiWindow"})
+		if err != nil {
+			t.Fatalf("readATSPITree: %v", err)
+		}
+		if snapshot.Window == nil || *snapshot.Window != (proto.PersonaControlWindow{X: 10, Y: 20, Width: 300, Height: 200, Scale: 1}) {
+			t.Fatalf("window = %+v, want first frame geometry", snapshot.Window)
+		}
+	})
+
+	t.Run("unmatched window id fails closed", func(t *testing.T) {
+		ops := buildOps()
+		snapshot, err := readATSPITree(ctx, ops, target{App: "MultiWindow", WindowID: 999})
+		if err != nil {
+			t.Fatalf("readATSPITree: %v", err)
+		}
+		if snapshot.Window != nil {
+			t.Fatalf("unmatched window id returned %+v, want nil", snapshot.Window)
+		}
+	})
+
+	t.Run("no frame child falls back to root extent", func(t *testing.T) {
+		ops := newFakeATSPIScreenOps()
+		ops.childrenMap[screenRefKey(root)] = []dbusAccessibleRef{app}
+		ops.childrenMap[screenRefKey(app)] = []dbusAccessibleRef{button}
+		ops.names[screenRefKey(app)] = "Single"
+		ops.names[screenRefKey(button)] = "Save"
+		ops.roles[screenRefKey(button)] = "button"
+		ops.states[screenRefKey(button)] = []uint32{1 << 8}
+		ops.extentsMap[screenRefKey(app)] = [4]int{5, 6, 700, 500}
+		ops.extentsMap[screenRefKey(button)] = [4]int{20, 30, 80, 24}
+		snapshot, err := readATSPITree(ctx, ops, target{App: "Single"})
+		if err != nil {
+			t.Fatalf("readATSPITree: %v", err)
+		}
+		if snapshot.Window == nil || *snapshot.Window != (proto.PersonaControlWindow{X: 5, Y: 6, Width: 700, Height: 500, Scale: 1}) {
+			t.Fatalf("window = %+v, want root extent fallback", snapshot.Window)
+		}
+	})
+
+	t.Run("unreadable frame child never falls back to app bounding box", func(t *testing.T) {
+		ops := buildOps()
+		ops.extentsEr[screenRefKey(frame2)] = errors.New("extents failed")
+		snapshot, err := readATSPITree(ctx, ops, target{App: "MultiWindow"})
+		if err != nil {
+			t.Fatalf("readATSPITree: %v", err)
+		}
+		if snapshot.Window != nil {
+			t.Fatalf("window = %+v, want nil rather than app bounding box", snapshot.Window)
+		}
+	})
 }
 
 func TestATSPIScreenEnumerationSuccess(t *testing.T) {

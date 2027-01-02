@@ -567,12 +567,12 @@ func (s *server) handleActLocked(ctx context.Context, req proto.PersonaControlRe
 		return s.refusalFromErrorLocked(req.Op, err)
 	}
 
-	act := req.Action
-	if act == nil && len(req.Actions) > 0 {
-		first := req.Actions[0]
-		act = &first
+	actions := make([]proto.PersonaControlAction, 0, len(req.Actions)+1)
+	if req.Action != nil {
+		actions = append(actions, *req.Action)
 	}
-	if act == nil {
+	actions = append(actions, req.Actions...)
+	if len(actions) == 0 {
 		return s.refuseLocked(req.Op, codeInvalidRequest, "no action")
 	}
 
@@ -589,23 +589,46 @@ func (s *server) handleActLocked(ctx context.Context, req proto.PersonaControlRe
 		}
 		return proto.PersonaControlElement{}, false
 	}
-	if strings.TrimSpace(act.Ref) != "" {
-		if state == nil || state.tree == nil {
-			return s.refuseLocked(req.Op, codeElementNotFound, "no semantic tree for target")
+	accepted := 0
+	abort := func(res proto.PersonaControlResult) proto.PersonaControlResult {
+		res.Accepted = accepted
+		if s.controller != nil {
+			mods, buttons := s.controller.safeRelease(ctx)
+			if len(mods) > 0 {
+				res.ReleasedModifiers = mods
+			}
+			if len(buttons) > 0 {
+				res.ReleasedButtons = buttons
+			}
+			if len(mods) > 0 || len(buttons) > 0 {
+				res.SafeReleased = true
+			}
 		}
-		if req.TreeRevision != 0 && req.TreeRevision != state.tree.Revision {
-			return s.refuseLocked(req.Op, codeTreeStale, "tree_revision does not match the current tree")
-		}
-		if s.lease.treeRev != 0 && req.TreeRevision != 0 && req.TreeRevision != s.lease.treeRev {
-			return s.refuseLocked(req.Op, codeTreeStale, "tree_revision does not match the lease")
-		}
-		if _, ok := lookup(strings.TrimSpace(act.Ref)); !ok {
-			return s.refuseLocked(req.Op, codeElementNotFound, "element not found: "+strings.TrimSpace(act.Ref))
-		}
+		return res
 	}
-
-	if err := s.controller.execute(ctx, *act, lookup); err != nil {
-		return s.refusalFromErrorLocked(req.Op, err)
+	for i := range actions {
+		act := actions[i]
+		if code, reason := s.checkLiveSafetyLocked(ctx); code != "" {
+			return abort(s.refuseLocked(req.Op, code, reason))
+		}
+		if ref := strings.TrimSpace(act.Ref); ref != "" {
+			if state == nil || state.tree == nil {
+				return abort(s.refuseLocked(req.Op, codeElementNotFound, "no semantic tree for target"))
+			}
+			if req.TreeRevision != 0 && req.TreeRevision != state.tree.Revision {
+				return abort(s.refuseLocked(req.Op, codeTreeStale, "tree_revision does not match the current tree"))
+			}
+			if s.lease.treeRev != 0 && req.TreeRevision != 0 && req.TreeRevision != s.lease.treeRev {
+				return abort(s.refuseLocked(req.Op, codeTreeStale, "tree_revision does not match the lease"))
+			}
+			if _, ok := lookup(ref); !ok {
+				return abort(s.refuseLocked(req.Op, codeElementNotFound, "element not found: "+ref))
+			}
+		}
+		if err := s.controller.execute(ctx, act, lookup); err != nil {
+			return abort(s.refusalFromErrorLocked(req.Op, err))
+		}
+		accepted++
 	}
 	return proto.PersonaControlResult{
 		OK:               true,
@@ -614,6 +637,8 @@ func (s *server) handleActLocked(ctx context.Context, req proto.PersonaControlRe
 		HumanEpoch:       s.humanEpoch,
 		ApprovalRevision: s.lease.approval,
 		TreeRevision:     s.lease.treeRev,
+		Accepted:         accepted,
+		QueueDepth:       len(actions),
 	}
 }
 

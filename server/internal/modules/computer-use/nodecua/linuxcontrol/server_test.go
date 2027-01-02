@@ -779,3 +779,205 @@ func TestServerReleasePathsUseIndependentContext(t *testing.T) {
 		t.Fatalf("cancelled close left sticky input: keys=%v buttons=%v", keys, buttons)
 	}
 }
+
+type mutatingInputBackend struct {
+	*fakeInputBackend
+	onMove    func()
+	onKeyDown func(key string)
+}
+
+func (m *mutatingInputBackend) Move(ctx context.Context, x, y int) error {
+	err := m.fakeInputBackend.Move(ctx, x, y)
+	if m.onMove != nil {
+		m.onMove()
+	}
+	return err
+}
+
+func (m *mutatingInputBackend) Key(ctx context.Context, key string, down bool) error {
+	err := m.fakeInputBackend.Key(ctx, key, down)
+	if down && m.onKeyDown != nil {
+		m.onKeyDown(key)
+	}
+	return err
+}
+
+func openActLease(t *testing.T, srv *server) int64 {
+	t.Helper()
+	lease := srv.handle(context.Background(), proto.PersonaControlRequest{Op: "open_lease", Session: "s1", App: "TextEdit", ApprovalRevision: 1})
+	if !lease.OK {
+		t.Fatalf("open_lease = %+v", lease)
+	}
+	return lease.LeaseEpoch
+}
+
+func TestServerActExecutesAllActionsInOrder(t *testing.T) {
+	t.Run("plural actions", func(t *testing.T) {
+		p := newFakePlatform()
+		srv := newServer(p)
+		epoch := openActLease(t, srv)
+		res := srv.handle(context.Background(), proto.PersonaControlRequest{
+			Op: "act", Session: "s1", App: "TextEdit", LeaseEpoch: epoch, ApprovalRevision: 1,
+			Actions: []proto.PersonaControlAction{
+				{Op: "click", X: 10, Y: 20},
+				{Op: "click", X: 30, Y: 40},
+			},
+		})
+		if !res.OK || res.Accepted != 2 || res.QueueDepth != 2 {
+			t.Fatalf("plural act = %+v", res)
+		}
+		events := strings.Join(p.inputEvents(), " ")
+		first := strings.Index(events, "move:10,20")
+		second := strings.Index(events, "move:30,40")
+		if first < 0 || second < 0 || first >= second {
+			t.Fatalf("plural act events out of order: %s", events)
+		}
+	})
+
+	t.Run("singular then plural", func(t *testing.T) {
+		p := newFakePlatform()
+		srv := newServer(p)
+		epoch := openActLease(t, srv)
+		res := srv.handle(context.Background(), proto.PersonaControlRequest{
+			Op: "act", Session: "s1", App: "TextEdit", LeaseEpoch: epoch, ApprovalRevision: 1,
+			Action: &proto.PersonaControlAction{Op: "click", X: 50, Y: 60},
+			Actions: []proto.PersonaControlAction{
+				{Op: "click", X: 70, Y: 80},
+				{Op: "click", X: 90, Y: 100},
+			},
+		})
+		if !res.OK || res.Accepted != 3 || res.QueueDepth != 3 {
+			t.Fatalf("combined act = %+v", res)
+		}
+		events := strings.Join(p.inputEvents(), " ")
+		first := strings.Index(events, "move:50,60")
+		second := strings.Index(events, "move:70,80")
+		third := strings.Index(events, "move:90,100")
+		if first < 0 || second < 0 || third < 0 || !(first < second && second < third) {
+			t.Fatalf("combined act events out of order: %s", events)
+		}
+	})
+
+	t.Run("empty action list", func(t *testing.T) {
+		p := newFakePlatform()
+		srv := newServer(p)
+		epoch := openActLease(t, srv)
+		res := srv.handle(context.Background(), proto.PersonaControlRequest{
+			Op: "act", Session: "s1", App: "TextEdit", LeaseEpoch: epoch, ApprovalRevision: 1,
+		})
+		if res.OK || res.Code != codeInvalidRequest || res.Accepted != 0 {
+			t.Fatalf("empty act = %+v", res)
+		}
+	})
+}
+
+func TestServerActStopsOnMidActionFailureOrProtectedScreen(t *testing.T) {
+	t.Run("invalid ref stops after accepted prefix", func(t *testing.T) {
+		p := newFakePlatform()
+		srv := newServer(p)
+		epoch := openActLease(t, srv)
+		res := srv.handle(context.Background(), proto.PersonaControlRequest{
+			Op: "act", Session: "s1", App: "TextEdit", LeaseEpoch: epoch, ApprovalRevision: 1,
+			Actions: []proto.PersonaControlAction{
+				{Op: "click", X: 10, Y: 20},
+				{Op: "click", Ref: "e_missing"},
+				{Op: "click", X: 30, Y: 40},
+			},
+		})
+		if res.OK || res.Code != codeElementNotFound || res.Accepted != 1 {
+			t.Fatalf("invalid ref act = %+v", res)
+		}
+		events := strings.Join(p.inputEvents(), " ")
+		if !strings.Contains(events, "move:10,20") || strings.Contains(events, "move:30,40") {
+			t.Fatalf("invalid ref act events = %s", events)
+		}
+	})
+
+	t.Run("backend error stops after accepted prefix", func(t *testing.T) {
+		p := newFakePlatform()
+		backend := p.input.(*fakeInputBackend)
+		backend.failAt = 4
+		srv := newServer(p)
+		epoch := openActLease(t, srv)
+		res := srv.handle(context.Background(), proto.PersonaControlRequest{
+			Op: "act", Session: "s1", App: "TextEdit", LeaseEpoch: epoch, ApprovalRevision: 1,
+			Actions: []proto.PersonaControlAction{
+				{Op: "click", X: 10, Y: 20},
+				{Op: "click", X: 30, Y: 40},
+			},
+		})
+		if res.OK || res.Code != codeUnavailable || res.Accepted != 1 {
+			t.Fatalf("backend failure act = %+v", res)
+		}
+		events := strings.Join(p.inputEvents(), " ")
+		if !strings.Contains(events, "move:10,20") || strings.Contains(events, "move:30,40") {
+			t.Fatalf("backend failure events = %s", events)
+		}
+	})
+
+	t.Run("protected screen stops next action", func(t *testing.T) {
+		p := newFakePlatform()
+		base := p.input.(*fakeInputBackend)
+		mut := &mutatingInputBackend{
+			fakeInputBackend: base,
+			onMove: func() {
+				p.setScreen(screenSnapshot{Windows: []proto.PersonaControlScreenWindow{{AppName: "pinentry-gtk-2", Title: "pinentry", OnScreen: true}}}, nil)
+			},
+		}
+		p.mu.Lock()
+		p.input = mut
+		p.mu.Unlock()
+		srv := newServer(p)
+		epoch := openActLease(t, srv)
+		res := srv.handle(context.Background(), proto.PersonaControlRequest{
+			Op: "act", Session: "s1", App: "TextEdit", LeaseEpoch: epoch, ApprovalRevision: 1,
+			Actions: []proto.PersonaControlAction{
+				{Op: "click", X: 10, Y: 20},
+				{Op: "click", X: 30, Y: 40},
+			},
+		})
+		if res.OK || res.Code != codeProtected || res.Accepted != 1 {
+			t.Fatalf("protected mid-action act = %+v", res)
+		}
+		_, _, rawEvents, _ := base.snapshot()
+		events := strings.Join(rawEvents, " ")
+		if !strings.Contains(events, "move:10,20") || strings.Contains(events, "move:30,40") {
+			t.Fatalf("protected mid-action events = %s", events)
+		}
+	})
+
+	t.Run("protected screen releases held input on abort", func(t *testing.T) {
+		p := newFakePlatform()
+		base := p.input.(*fakeInputBackend)
+		mut := &mutatingInputBackend{
+			fakeInputBackend: base,
+			onKeyDown: func(key string) {
+				if key == "ctrl" {
+					p.setScreen(screenSnapshot{Windows: []proto.PersonaControlScreenWindow{{AppName: "pinentry-gtk-2", Title: "pinentry", OnScreen: true}}}, nil)
+				}
+			},
+		}
+		p.mu.Lock()
+		p.input = mut
+		p.mu.Unlock()
+		srv := newServer(p)
+		epoch := openActLease(t, srv)
+		res := srv.handle(context.Background(), proto.PersonaControlRequest{
+			Op: "act", Session: "s1", App: "TextEdit", LeaseEpoch: epoch, ApprovalRevision: 1,
+			Actions: []proto.PersonaControlAction{
+				{Op: "key_down", Key: "ctrl", Modifiers: []string{"ctrl"}},
+				{Op: "click", X: 10, Y: 20},
+			},
+		})
+		if res.OK || res.Code != codeProtected || res.Accepted != 1 || !res.SafeReleased || strings.Join(res.ReleasedModifiers, ",") != "ctrl" {
+			t.Fatalf("protected abort act = %+v", res)
+		}
+		keys, buttons, rawEvents, _ := base.snapshot()
+		if len(keys) != 0 || len(buttons) != 0 {
+			t.Fatalf("protected abort left held input: keys=%v buttons=%v", keys, buttons)
+		}
+		if events := strings.Join(rawEvents, " "); strings.Contains(events, "move:10,20") {
+			t.Fatalf("protected abort executed later action: %s", events)
+		}
+	})
+}
