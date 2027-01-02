@@ -189,6 +189,7 @@ type Bridge struct {
 	nodeResolve func(name string) (machineID string, online bool, ok bool)
 	nodeBuiltin func(ctx context.Context, machineID, method string, params any, out any) error
 	nodeCall    func(ctx context.Context, machineID, method string, params any, out any) error
+	runtime     *policyRuntime
 }
 
 // NewBridge builds the guarded backend bridge used by the extension manager.
@@ -421,6 +422,7 @@ type Revocation struct {
 	sessionID  string
 	machineID  string
 	taskSpaces []string
+	global     bool
 }
 
 // NewRevocation validates and builds a revocation request for active task-space cleanup.
@@ -458,6 +460,15 @@ func ValidRevocationReason(reason string) bool {
 func (r Revocation) Validate() error {
 	if !ValidRevocationReason(r.reason) {
 		return errors.New("agent browser revocation reason is invalid")
+	}
+	if r.global {
+		if r.reason != RevokeReasonKillSwitch && r.reason != RevokeReasonGateOff {
+			return errors.New("agent browser global revocation reason is invalid")
+		}
+		if r.sessionID != "" || r.machineID != "" || len(r.taskSpaces) != 0 {
+			return errors.New("agent browser global revocation cannot be scoped")
+		}
+		return nil
 	}
 	if r.sessionID != "" && !idRe.MatchString(r.sessionID) {
 		return errors.New("agent browser revocation session is invalid")
@@ -502,6 +513,9 @@ type auditRecord struct {
 	failedCount      int
 	requiresAudit    bool
 	stepUpRequired   bool
+	cardOutcome      string
+	takeoverKind     string
+	credentialDomain string
 	durationMS       int64
 }
 
@@ -566,6 +580,15 @@ func (a auditRecord) MarshalJSON() ([]byte, error) {
 	}
 	if a.stepUpRequired {
 		m["step_up_required"] = true
+	}
+	if a.cardOutcome != "" {
+		m["card_outcome"] = a.cardOutcome
+	}
+	if a.takeoverKind != "" {
+		m["takeover_kind"] = a.takeoverKind
+	}
+	if a.credentialDomain != "" {
+		m["credential_domain"] = a.credentialDomain
 	}
 	return json.Marshal(m)
 }
@@ -718,8 +741,31 @@ func Serve(ctx context.Context, req Request, bridge Bridge) (result proto.ToolRe
 	switch req.action {
 	case permissionmodel.AgentBrowserActionMachines, permissionmodel.AgentBrowserActionLook,
 		permissionmodel.AgentBrowserActionRun, permissionmodel.AgentBrowserActionDownload:
+	case permissionmodel.AgentBrowserActionPolicyChange, permissionmodel.AgentBrowserActionCookieAccess:
+		res := permissionmodel.EvaluateAgentBrowser(permissionmodel.EvalRequest{
+			Trigger: req.trigger, Action: req.action, Target: lookupTarget(req), InheritedCeiling: req.inherited,
+		}, req.policy, registry())
+		setAuditResult(&audit, res)
+		if req.action == permissionmodel.AgentBrowserActionPolicyChange {
+			audit.credentialDomain = "policy_settings_mutation"
+		}
+		return fail(string(res.ReasonCode), outcomeFailureMessage(req.action, res))
 	default:
 		return fail("deny_agent_browser_unregistered_action", "agent browser action is not available")
+	}
+	if reason, message := bridge.gateRequestPolicy(&req); reason != "" {
+		return fail(reason, message)
+	}
+	if store := bridge.policyStore(); store != nil {
+		var (
+			release func()
+			ok      bool
+		)
+		ctx, release, ok = store.beginFlight(ctx)
+		if !ok {
+			return fail("deny_policy_disabled", "agent browser policy is disabled")
+		}
+		defer release()
 	}
 	if err := permissionmodel.ValidatePolicy(req.policy); err != nil {
 		return fail("deny_invalid_policy", "agent browser policy is unavailable")
@@ -730,6 +776,15 @@ func Serve(ctx context.Context, req Request, bridge Bridge) (result proto.ToolRe
 	if req.action == permissionmodel.AgentBrowserActionDownload {
 		return serveDownload(ctx, req, bridge, &audit)
 	}
+	if req.action == permissionmodel.AgentBrowserActionLook {
+		if sites, err := SitePolicy(req.allowedSites); err != nil {
+			if bridge.policyStore() != nil {
+				return fail("deny_site_allowlist", err.Error())
+			}
+		} else if reason := bridge.originsPolicyReason(sites.Sites); reason != "" {
+			return fail(reason, "the requested site is outside the agent browser policy allowed origins")
+		}
+	}
 	res := permissionmodel.EvaluateAgentBrowser(permissionmodel.EvalRequest{
 		Trigger:          req.trigger,
 		Action:           req.action,
@@ -738,8 +793,14 @@ func Serve(ctx context.Context, req Request, bridge Bridge) (result proto.ToolRe
 	}, req.policy, registry())
 	setAuditResult(&audit, res)
 	if !evaluateOutcomeAllowed(res) {
-		revokeSessionSpacesOnDowngrade(ctx, req.sessionID, bridge)
-		return fail(string(res.ReasonCode), outcomeFailureMessage(req.action, res))
+		if res.Outcome == permissionmodel.OutcomeConfirm || res.Outcome == permissionmodel.OutcomeIsolate {
+			if tr, stop := handleStructuredOutcome(ctx, req, res, bridge, req.action, req.allowedSites, "", "", &audit); stop {
+				return tr
+			}
+		} else {
+			revokeSessionSpacesOnDowngrade(ctx, req.sessionID, bridge)
+			return fail(string(res.ReasonCode), outcomeFailureMessage(req.action, res))
+		}
 	}
 	if bridge.backends == nil {
 		return fail("deny_bridge_unavailable", "agent browser bridge is unavailable")
@@ -783,6 +844,9 @@ func serveRun(ctx context.Context, req Request, bridge Bridge, audit *auditRecor
 	if err := ValidateSitePolicy(policy); err != nil {
 		return fail("deny_site_allowlist", err.Error())
 	}
+	if reason := bridge.originsPolicyReason(policy.Sites); reason != "" {
+		return fail(reason, "the requested site is outside the agent browser policy allowed origins")
+	}
 	class, err := classifyRunScript(req.script, policy)
 	if err != nil {
 		return fail("deny_run_script", err.Error())
@@ -805,8 +869,18 @@ func serveRun(ctx context.Context, req Request, bridge Bridge, audit *auditRecor
 	}, req.policy, runReg)
 	setAuditResult(audit, res)
 	if !evaluateOutcomeAllowed(res) {
-		revokeSessionSpacesOnDowngrade(ctx, req.sessionID, bridge)
-		return fail(string(res.ReasonCode), outcomeFailureMessage(permissionmodel.AgentBrowserActionRun, res))
+		if res.Outcome == permissionmodel.OutcomeConfirm || res.Outcome == permissionmodel.OutcomeIsolate {
+			var dc proto.DecisionClass
+			if res.Outcome == permissionmodel.OutcomeConfirm && class.credentials {
+				dc = proto.DecisionInPerson
+			}
+			if tr, stop := handleStructuredOutcome(ctx, req, res, bridge, permissionmodel.AgentBrowserActionRun, policy.Sites, dc, string(class.class), audit); stop {
+				return tr
+			}
+		} else {
+			revokeSessionSpacesOnDowngrade(ctx, req.sessionID, bridge)
+			return fail(string(res.ReasonCode), outcomeFailureMessage(permissionmodel.AgentBrowserActionRun, res))
+		}
 	}
 	if bridge.backends == nil {
 		return fail("deny_bridge_unavailable", "agent browser bridge is unavailable")
@@ -814,6 +888,9 @@ func serveRun(ctx context.Context, req Request, bridge Bridge, audit *auditRecor
 	chosen, entry, code, message := chooseGuardedBackend(ctx, target, bridge)
 	if chosen == nil {
 		return fail(code, message)
+	}
+	if reason := bridge.machinePolicyReason(entry.MachineID); reason != "" {
+		return fail(reason, "agent browser policy does not enable this machine")
 	}
 	audit.targetMachine, audit.slot, audit.backend = entry.MachineID, slot, chosen.Name()
 	space := trackedSpace{
@@ -940,7 +1017,7 @@ func serveMachines(ctx context.Context, req Request, bridge Bridge, audit *audit
 			return proto.TextResult("agent browser machines are temporarily unavailable", true)
 		}
 		for _, m := range machines {
-			if bridge.capable == nil || !bridge.capable(m.MachineID) {
+			if bridge.capable == nil || !bridge.capable(m.MachineID) || !bridge.machinePolicyAllowed(m.MachineID) {
 				continue
 			}
 			entries = append(entries, machineEntry{
@@ -983,6 +1060,9 @@ func serveLook(ctx context.Context, req Request, bridge Bridge, audit *auditReco
 	chosen, entry, code, message := chooseGuardedBackend(ctx, target, bridge)
 	if chosen == nil {
 		return fail(code, message)
+	}
+	if reason := bridge.machinePolicyReason(entry.MachineID); reason != "" {
+		return fail(reason, "agent browser policy does not enable this machine")
 	}
 	audit.targetMachine, audit.slot, audit.backend = entry.MachineID, slot, chosen.Name()
 	space := trackedSpace{
@@ -1042,6 +1122,9 @@ func serveDownload(ctx context.Context, req Request, bridge Bridge, audit *audit
 	if err := ValidateSitePolicy(policy); err != nil {
 		return fail("deny_site_allowlist", err.Error())
 	}
+	if reason := bridge.originsPolicyReason(policy.Sites); reason != "" {
+		return fail(reason, "the requested site is outside the agent browser policy allowed origins")
+	}
 	workspaceRoot, err := NormalizeWorkspaceRoot(req.workspaceRoot)
 	if err != nil {
 		return fail("deny_workspace_unavailable", "agent browser downloads require the caller session's authorized workspace")
@@ -1058,8 +1141,14 @@ func serveDownload(ctx context.Context, req Request, bridge Bridge, audit *audit
 	}, req.policy, registry())
 	setAuditResult(audit, res)
 	if !evaluateOutcomeAllowed(res) {
-		revokeSessionSpacesOnDowngrade(ctx, req.sessionID, bridge)
-		return fail(string(res.ReasonCode), outcomeFailureMessage(permissionmodel.AgentBrowserActionDownload, res))
+		if res.Outcome == permissionmodel.OutcomeConfirm || res.Outcome == permissionmodel.OutcomeIsolate {
+			if tr, stop := handleStructuredOutcome(ctx, req, res, bridge, permissionmodel.AgentBrowserActionDownload, policy.Sites, "", "", audit); stop {
+				return tr
+			}
+		} else {
+			revokeSessionSpacesOnDowngrade(ctx, req.sessionID, bridge)
+			return fail(string(res.ReasonCode), outcomeFailureMessage(permissionmodel.AgentBrowserActionDownload, res))
+		}
 	}
 	if bridge.nodeResolve == nil || bridge.nodeBuiltin == nil || bridge.nodeCall == nil {
 		return fail("deny_bridge_unavailable", "agent browser download bridge is unavailable")
@@ -1067,6 +1156,9 @@ func serveDownload(ctx context.Context, req Request, bridge Bridge, audit *audit
 	machineID, online, ok := bridge.nodeResolve(target)
 	if !ok {
 		return fail("deny_machine_unavailable", "no browser machine is available for agent access")
+	}
+	if reason := bridge.machinePolicyReason(machineID); reason != "" {
+		return fail(reason, "agent browser policy does not enable this machine")
 	}
 	if !online {
 		return fail("deny_machine_unavailable", "the browser machine is offline")
@@ -1178,6 +1270,9 @@ func ServeRevocation(ctx context.Context, rev Revocation, bridge Bridge) (result
 		taskFilter[ts] = true
 	}
 	claimed := bridge.tracker.claim(func(sp trackedSpace) bool {
+		if rev.global {
+			return true
+		}
 		if rev.sessionID != "" && sp.SessionID != rev.sessionID {
 			return false
 		}

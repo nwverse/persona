@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"slices"
 	"strings"
 
@@ -19,16 +20,14 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// DefaultBrowserBackend is the built-in ego lite backend name; CDPBrowserBackend is the built-in Linux loopback CDP
-// backend name.
+// DefaultBrowserBackend is the built-in ego lite backend name; CDPBrowserBackend is the built-in Linux loopback CDP backend name.
 const (
 	DefaultBrowserBackend = "ego"
 	CDPBrowserBackend     = "cdp"
 	maxBrowserTimeoutMs   = 120000
 )
 
-// siteGuardedBrowserBackend is implemented only by built-in backends whose nodes enforce permissions.browser.sites.
-// Unexported so external/test backends cannot bypass the fail-closed site-guard check.
+// siteGuardedBrowserBackend is implemented only by built-in backends whose nodes enforce permissions.browser.sites. Unexported so external/test backends cannot bypass the fail-closed site-guard check.
 type siteGuardedBrowserBackend interface {
 	enforcesBrowserSitePolicy() bool
 }
@@ -38,17 +37,14 @@ var browserSlotRe = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 // browserSessionName maps (extID, slot) to an unambiguous browser task session name.
 func browserSessionName(extID, slot string) string { return agentbrowser.SessionName(extID, slot) }
 
-// BrowserBackend is a pluggable cross-machine browser automation driver exposed to extensions granted browser.run
-// (#12866). The default implementation is ego lite (egoBrowserBackend); additional backends such as CDP or Playwright
-// can implement this interface and register via Manager.RegisterBrowserBackend.
+// BrowserBackend is a pluggable cross-machine browser automation driver exposed to extensions granted browser.run (#12866). The default implementation is ego lite (egoBrowserBackend); additional backends such as CDP or Playwright can implement this interface and register via Manager.RegisterBrowserBackend.
 type BrowserBackend interface {
 	Name() string
 	Machines(ctx context.Context) ([]wire.BrowserMachine, error)
 	Run(ctx context.Context, extID string, p wire.BrowserRunParams, policy BrowserSitePolicy) (wire.BrowserRunResult, error)
 }
 
-// BrowserSitePolicy is what an extension's browser.run may navigate to (extwire.BrowserSitePolicy, the contract a
-// backend implements against).
+// BrowserSitePolicy is what an extension's browser.run may navigate to (extwire.BrowserSitePolicy, the contract a backend implements against).
 type BrowserSitePolicy = extwire.BrowserSitePolicy
 
 // RegisterBrowserBackend registers a pluggable BrowserBackend (e.g. a future CDP backend) on the manager.
@@ -320,5 +316,33 @@ func (h *Manager) agentBrowserBridge() agentbrowser.Bridge {
 			return errors.New("machine unavailable")
 		}
 		return m.call(ctx, method, params, out)
+	}).WithPolicy(agentbrowser.SharedPolicyStore(h.cfg.dir), h.userLang, func(id string) (string, string, string) {
+		m := h.machineByID(id)
+		if m == nil {
+			m = h.machineByName(id)
+		}
+		if m != nil {
+			return m.cfg.ID, m.name(), m.browserOS()
+		}
+		return id, id, ""
+	}).WithApproval(func(ctx context.Context, req agentbrowser.ApprovalRequest) (bool, string) {
+		r, _ := h.approveCardWithClass(ctx, h.callerAsker(req.CallerMachine(), req.SessionID(), req.TargetMachine()), req.ToolName(), req.Summary(), req.Input(), req.DecisionClass(), false)
+		if r.Allow != nil && *r.Allow {
+			return true, ""
+		}
+		if res := notApprovedResolution(r); len(res.Content) > 0 {
+			return false, res.Content[0].Text
+		}
+		return false, ""
 	})
+}
+
+func (h *Manager) agentBrowserPolicyRoutes(api *http.ServeMux) {
+	agentbrowser.RegisterPolicyRoutes(api, h.cfg.dir, h.logf, func(ctx context.Context, reason string) proto.ToolResult {
+		rev, err := agentbrowser.NewGlobalRevocation(reason)
+		if err != nil {
+			return proto.TextResult(err.Error(), true)
+		}
+		return h.AgentBrowserRevoke(ctx, rev)
+	}, func(ctx context.Context, id string) { h.agentBrowserRevokeMachine(ctx, id) })
 }
