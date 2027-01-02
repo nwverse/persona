@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Map literal Gradle project includes to thirty-nine balanced CI lanes with disjoint, exhaustive lint and unit tests."""
+"""Map literal Gradle project includes to forty balanced CI lanes with disjoint, exhaustive lint and unit tests."""
 import argparse
 from pathlib import Path
 import re
 import sys
 
 # Each lane is one Gradle invocation, so the upstream tasks its parts share run once per lane. The parts are
-# balanced by measured task time across thirty-nine lanes to keep the critical path <=3m30s even on
+# balanced by measured task time across forty lanes to keep the critical path <=3m30s even on
 # partial/cold PR cache misses: nine disjoint Android lint lanes (splitting heavy `:feature:chat`, `:feature:settings`,
 # `:feature:agents`, `:feature:assistant`, `:app`, and `:spacepro` into dedicated pods while `:platform:*` and fallback
 # modules run in `lint-platform`), split
-# APK assembly (`build-apk`) and Python/build-logic guard checks (`build-guards`), twenty-two disjoint unit-test lanes
-# splitting `:feature:chat` into three strictly complementary shards (`Shots`, `CoreA`, and `CoreB`),
+# APK assembly (`build-apk`) and Python/build-logic guard checks (`build-guards`), twenty-three disjoint unit-test lanes
+# splitting `:feature:chat` into four strictly complementary shards (`ShotsA`, `ShotsB`, `CoreA`, and `CoreB`),
 # splitting `:app` debug and release into three strictly complementary shards (`Shots`, `CoreA`, and `CoreB`),
 # splitting `:feature:settings` into four strictly complementary shards (`ShotsA`, `ShotsB`, `CoreA`, and `CoreB`),
 # splitting `:feature:assistant` into three strictly complementary shards (`ShotsA`, `ShotsB`, and `Core`),
@@ -29,7 +29,8 @@ PARTS = {
     "lint-spacepro": ("lint-spacepro",),
     "build-apk": ("build",),
     "build-guards": (),
-    "test-feature-chat-shots": ("feature-chat-shots",),
+    "test-feature-chat-shots-1": ("feature-chat-shots-1",),
+    "test-feature-chat-shots-2": ("feature-chat-shots-2",),
     "test-feature-chat-core-1": ("feature-chat-core-1",),
     "test-feature-chat-core-2": ("feature-chat-core-2",),
     "test-feature-settings-shots-1": ("feature-settings-shots-1",),
@@ -66,7 +67,8 @@ DEDICATED_LINT_FEATURES = {
     "lint-feature-assistant": (":feature:assistant",),
 }
 SHARDED_TEST_FEATURES = {
-    "feature-chat-shots": (":feature:chat", ":feature:chat:testDebugUnitTestShots"),
+    "feature-chat-shots-1": (":feature:chat", ":feature:chat:testDebugUnitTestShotsA"),
+    "feature-chat-shots-2": (":feature:chat", ":feature:chat:testDebugUnitTestShotsB"),
     "feature-chat-core-1": (":feature:chat", ":feature:chat:testDebugUnitTestCoreA"),
     "feature-chat-core-2": (":feature:chat", ":feature:chat:testDebugUnitTestCoreB"),
     "feature-settings-shots-1": (":feature:settings", ":feature:settings:testDebugUnitTestShotsA"),
