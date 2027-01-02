@@ -165,33 +165,13 @@ func userOnly(w http.ResponseWriter, r *http.Request) bool {
 }
 
 // infoAccess is the extension trust's routes on the Service, made on each use over its extOwners
-// (internal/assistant/infoaccess).
+// (internal/assistant/infoaccess). *Service satisfies infoaccess.Host (platform.Base + platform.Routes) directly.
 func (s *Service) infoAccess() *infoaccess.Component {
-	return infoaccess.New(&infoAccessHost{s}, &s.extOwners)
-}
-
-// infoAccessHost is the extension trust's Host: the Service it forwards to, held in a field (platform_host.go says
-// why).
-type infoAccessHost struct{ s *Service }
-
-var _ infoaccess.Host = (*infoAccessHost)(nil)
-
-func (h *infoAccessHost) Handle(pattern string, fn http.HandlerFunc) { h.s.handle(pattern, fn) }
-func (h *infoAccessHost) Store() Store                               { return h.s.store() }
-func (h *infoAccessHost) Logf(format string, args ...any)            { h.s.logf(format, args...) }
-func (h *infoAccessHost) Publish(ctx context.Context)                { h.s.publish(ctx) }
-func (h *infoAccessHost) ConversationSpace(ctx context.Context, id string) (string, bool) {
-	return h.s.conversationSpace(ctx, id)
-}
-func (h *infoAccessHost) TrackFloor(ctx context.Context, space string) ([]string, bool) {
-	return h.s.trackFloor(ctx, space)
-}
-func (h *infoAccessHost) NormalCategories(cats []string) ([]string, bool) {
-	return normalCategories(cats)
-}
-func (h *infoAccessHost) ExtensionHides(ctx context.Context, space string) bool {
-	return h.s.extensionHides(ctx, space)
-}
-func (h *infoAccessHost) SpacesWriter(w http.ResponseWriter, r *http.Request) bool {
-	return spacesWriter(w, r)
+	return infoaccess.New(
+		s,
+		&s.extOwners,
+		infoaccess.WithSpaceLookup(s.conversationSpace, s.trackFloor),
+		infoaccess.WithCategories(normalCategories),
+		infoaccess.WithAccessGates(s.extensionHides, spacesWriter),
+	)
 }

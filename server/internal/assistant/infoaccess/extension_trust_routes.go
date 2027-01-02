@@ -28,13 +28,17 @@ var _ Store = (*db.DB)(nil)
 
 // ExtensionIsOwner checks the current trust row for a token authenticated by this Assistant's extension manager.
 func (c *Component) ExtensionIsOwner(ctx context.Context, extension string) bool {
-	st, ok := c.host.Store().(Store)
+	h := c.readyHost()
+	if h == nil {
+		return false
+	}
+	st, ok := h.Store().(Store)
 	if !ok {
 		return false
 	}
 	trust, err := st.ExtensionTrustOf(ctx, extension)
 	if err != nil {
-		c.host.Logf("extension trust: read: %v", err)
+		h.Logf("extension trust: read: %v", err)
 		return false
 	}
 	return trust == assistantwire.ExtensionTrustOwner
@@ -53,22 +57,29 @@ type OwnerCache struct {
 // store cannot tell, so the hub keeps hiding every track from every extension. A failed read is not kept: the next
 // publish reads again.
 func (s *Component) ExtensionOwners(ctx context.Context) []string {
-	st, ok := s.host.Store().(Store)
+	h := s.readyHost()
+	if h == nil {
+		return nil
+	}
+	st, ok := h.Store().(Store)
 	if !ok {
 		return nil
 	}
 	c := s.owners
-	c.mu.Lock()
-	if c.loaded {
-		out := slices.Clone(c.ids)
+	var gen uint64
+	if c != nil {
+		c.mu.Lock()
+		if c.loaded {
+			out := slices.Clone(c.ids)
+			c.mu.Unlock()
+			return out
+		}
+		gen = c.gen
 		c.mu.Unlock()
-		return out
 	}
-	gen := c.gen
-	c.mu.Unlock()
 	all, err := st.ExtensionTrusts(ctx)
 	if err != nil {
-		s.host.Logf("extension trust: read: %v", err)
+		h.Logf("extension trust: read: %v", err)
 		return nil
 	}
 	var out []string
@@ -78,16 +89,21 @@ func (s *Component) ExtensionOwners(ctx context.Context) []string {
 		}
 	}
 	slices.Sort(out)
-	c.mu.Lock()
-	if c.gen == gen {
-		c.ids, c.loaded = slices.Clone(out), true
+	if c != nil {
+		c.mu.Lock()
+		if c.gen == gen {
+			c.ids, c.loaded = slices.Clone(out), true
+		}
+		c.mu.Unlock()
 	}
-	c.mu.Unlock()
 	return out
 }
 
 // extensionOwnersChanged: a trust was written or forgotten; the next profile reads the owners again.
 func (s *Component) extensionOwnersChanged() {
+	if s == nil || s.owners == nil {
+		return
+	}
 	c := s.owners
 	c.mu.Lock()
 	c.loaded = false
@@ -98,7 +114,11 @@ func (s *Component) extensionOwnersChanged() {
 // ForgetExtensionTrust drops what the user let extension ext read: it was removed (assistant.extension_trust_forget),
 // and the hub learns the owners again.
 func (c *Component) ForgetExtensionTrust(ctx context.Context, ext string) error {
-	st, ok := c.host.Store().(Store)
+	h := c.readyHost()
+	if h == nil {
+		return nil
+	}
+	st, ok := h.Store().(Store)
 	if !ok || ext == "" {
 		return nil
 	}
@@ -107,24 +127,33 @@ func (c *Component) ForgetExtensionTrust(ctx context.Context, ext string) error 
 	if err != nil {
 		return err
 	}
-	c.host.Publish(context.WithoutCancel(ctx))
+	h.Publish(context.WithoutCancel(ctx))
 	return nil
 }
 
 // Routes binds the extension trust's routes and a conversation's category routes.
 func (c *Component) Routes() {
-	c.host.Handle("GET /api/v1/assistant/extension-trust", c.extensionTrustList)
-	c.host.Handle("PUT /api/v1/assistant/extension-trust/{id}", c.extensionTrustSet)
-	c.host.Handle("PATCH /api/v1/assistant/extension-trust/{id}", c.extensionTrustSet)
-	c.host.Handle("GET /api/v1/assistant/conversations/{id}/categories", c.conversationCategoriesGet)
-	c.host.Handle("PUT /api/v1/assistant/conversations/{id}/categories", c.conversationCategoriesSet)
+	h := c.readyHost()
+	if h == nil {
+		return
+	}
+	h.Handle("GET /api/v1/assistant/extension-trust", c.extensionTrustList)
+	h.Handle("PUT /api/v1/assistant/extension-trust/{id}", c.extensionTrustSet)
+	h.Handle("PATCH /api/v1/assistant/extension-trust/{id}", c.extensionTrustSet)
+	h.Handle("GET /api/v1/assistant/conversations/{id}/categories", c.conversationCategoriesGet)
+	h.Handle("PUT /api/v1/assistant/conversations/{id}/categories", c.conversationCategoriesSet)
 }
 
 func (c *Component) extensionTrustList(w http.ResponseWriter, r *http.Request) {
 	if !UserOnly(w, r) {
 		return
 	}
-	st, ok := c.host.Store().(Store)
+	h := c.readyHost()
+	if h == nil {
+		apierr.Write(w, http.StatusServiceUnavailable, errors.New("extension trust store unavailable"))
+		return
+	}
+	st, ok := h.Store().(Store)
 	if !ok {
 		apierr.Write(w, http.StatusServiceUnavailable, errors.New("extension trust store unavailable"))
 		return
@@ -147,7 +176,7 @@ func (c *Component) extensionTrustView(t db.ExtensionTrust) assistantwire.Extens
 	if trust != assistantwire.ExtensionTrustOwner {
 		trust = assistantwire.ExtensionTrustThirdParty
 	}
-	cats, _ := c.host.NormalCategories(t.Categories)
+	cats, _ := c.normalCategories(t.Categories)
 	if cats == nil {
 		cats = []string{}
 	}
@@ -163,7 +192,12 @@ func (c *Component) extensionTrustSet(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, errors.New("invalid extension id"))
 		return
 	}
-	st, ok := c.host.Store().(Store)
+	h := c.readyHost()
+	if h == nil {
+		apierr.Write(w, http.StatusServiceUnavailable, errors.New("extension trust store unavailable"))
+		return
+	}
+	st, ok := h.Store().(Store)
 	if !ok {
 		apierr.Write(w, http.StatusServiceUnavailable, errors.New("extension trust store unavailable"))
 		return
@@ -177,8 +211,8 @@ func (c *Component) extensionTrustSet(w http.ResponseWriter, r *http.Request) {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		cats, known := c.host.NormalCategories([]string{in.Category})
-		if !known || !in.Action.Valid() {
+		cats, known := c.normalCategories([]string{in.Category})
+		if !known || len(cats) == 0 || !in.Action.Valid() {
 			apierr.Write(w, http.StatusBadRequest, errors.New("a known category and a grant or revoke action are required"))
 			return
 		}
@@ -193,7 +227,7 @@ func (c *Component) extensionTrustSet(w http.ResponseWriter, r *http.Request) {
 			apierr.Write(w, http.StatusBadRequest, errors.New("trust must be owner or third_party"))
 			return
 		}
-		cats, known := c.host.NormalCategories(in.Categories)
+		cats, known := c.normalCategories(in.Categories)
 		if !known {
 			apierr.Write(w, http.StatusBadRequest, errors.New("unknown category"))
 			return
@@ -211,16 +245,16 @@ func (c *Component) extensionTrustSet(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusInternalServerError, err)
 		return
 	}
-	c.host.Publish(context.WithoutCancel(r.Context())) // publish Profile.ExtensionOwners for older hubs
+	h.Publish(context.WithoutCancel(r.Context())) // publish Profile.ExtensionOwners for older hubs
 	apierr.WriteJSON(w, c.extensionTrustView(current))
 }
 
 func (c *Component) conversationCategoriesGet(w http.ResponseWriter, r *http.Request) {
-	if !c.host.SpacesWriter(w, r) {
+	if !c.spacesWriter(w, r) {
 		return
 	}
 	id := r.PathValue("id")
-	if space, _ := c.host.ConversationSpace(r.Context(), id); space != "" && r.Header.Get(assistantwire.RoleHeader) == roleExtension && c.host.ExtensionHides(r.Context(), space) {
+	if space, _ := c.conversationSpace(r.Context(), id); space != "" && r.Header.Get(assistantwire.RoleHeader) == roleExtension && c.extensionHides(r.Context(), space) {
 		apierr.Write(w, http.StatusNotFound, errors.New("conversation not found"))
 		return
 	}
@@ -237,11 +271,11 @@ func (c *Component) conversationCategoriesGet(w http.ResponseWriter, r *http.Req
 }
 
 func (s *Component) conversationCategoriesSet(w http.ResponseWriter, r *http.Request) {
-	if !s.host.SpacesWriter(w, r) {
+	if !s.spacesWriter(w, r) {
 		return
 	}
 	id := r.PathValue("id")
-	if space, _ := s.host.ConversationSpace(r.Context(), id); space != "" && r.Header.Get(assistantwire.RoleHeader) == roleExtension && s.host.ExtensionHides(r.Context(), space) {
+	if space, _ := s.conversationSpace(r.Context(), id); space != "" && r.Header.Get(assistantwire.RoleHeader) == roleExtension && s.extensionHides(r.Context(), space) {
 		apierr.Write(w, http.StatusNotFound, errors.New("conversation not found"))
 		return
 	}
@@ -254,18 +288,23 @@ func (s *Component) conversationCategoriesSet(w http.ResponseWriter, r *http.Req
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
-	add, okAdd := s.host.NormalCategories(in.Add)
-	remove, okRemove := s.host.NormalCategories(in.Remove)
+	add, okAdd := s.normalCategories(in.Add)
+	remove, okRemove := s.normalCategories(in.Remove)
 	if !okAdd || !okRemove {
 		apierr.Write(w, http.StatusBadRequest, errors.New("unknown category"))
 		return
 	}
-	space, _ := s.host.ConversationSpace(r.Context(), id)
-	if floor, _ := s.host.TrackFloor(r.Context(), space); slices.ContainsFunc(remove, func(c string) bool { return slices.Contains(floor, c) }) {
+	space, _ := s.conversationSpace(r.Context(), id)
+	if floor, _ := s.trackFloor(r.Context(), space); slices.ContainsFunc(remove, func(c string) bool { return slices.Contains(floor, c) }) {
 		apierr.Write(w, http.StatusConflict, errors.New("a track's own categories cannot be taken away"))
 		return
 	}
-	st, ok := s.host.Store().(infotag.CategoryStore)
+	h := s.readyHost()
+	if h == nil {
+		apierr.Write(w, http.StatusServiceUnavailable, errors.New("category store unavailable"))
+		return
+	}
+	st, ok := h.Store().(infotag.CategoryStore)
 	if !ok {
 		apierr.Write(w, http.StatusServiceUnavailable, errors.New("category store unavailable"))
 		return
@@ -289,26 +328,28 @@ func (s *Component) conversationCategoriesSet(w http.ResponseWriter, r *http.Req
 // conversationCategoryView is conversation sid's categories as the app shows them.
 func (c *Component) conversationCategoryView(ctx context.Context, sid string) (assistantwire.ConversationCategories, error) {
 	out := assistantwire.ConversationCategories{Categories: []string{}, Floor: []string{}, Removed: []string{}}
-	space, _ := c.host.ConversationSpace(ctx, sid)
-	floor, _ := c.host.TrackFloor(ctx, space)
+	space, _ := c.conversationSpace(ctx, sid)
+	floor, _ := c.trackFloor(ctx, space)
 	out.Floor = append(out.Floor, floor...)
 	cats := slices.Clone(floor)
-	if st, ok := c.host.Store().(infotag.CategoryStore); ok {
-		rows, err := st.InfoCategories(ctx, db.InfoCategoryConversation, []string{sid})
-		if err != nil {
-			return out, err
-		}
-		for _, r := range rows[sid] {
-			if r.RemovedByUser {
-				out.Removed = append(out.Removed, r.Category)
-			} else {
-				cats = append(cats, r.Category)
+	if h := c.readyHost(); h != nil {
+		if st, ok := h.Store().(infotag.CategoryStore); ok {
+			rows, err := st.InfoCategories(ctx, db.InfoCategoryConversation, []string{sid})
+			if err != nil {
+				return out, err
+			}
+			for _, r := range rows[sid] {
+				if r.RemovedByUser {
+					out.Removed = append(out.Removed, r.Category)
+				} else {
+					cats = append(cats, r.Category)
+				}
 			}
 		}
 	}
-	cats, _ = c.host.NormalCategories(cats)
+	cats, _ = c.normalCategories(cats)
 	out.Categories = append(out.Categories, cats...)
-	out.Removed, _ = c.host.NormalCategories(out.Removed)
+	out.Removed, _ = c.normalCategories(out.Removed)
 	if out.Removed == nil {
 		out.Removed = []string{}
 	}
