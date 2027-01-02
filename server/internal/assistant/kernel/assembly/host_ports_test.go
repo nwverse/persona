@@ -214,11 +214,19 @@ func TestModelsHostExplicitPorts(t *testing.T) {
 	})
 }
 
-type stubPageRoutinePages struct{ pageroutine.Pages }
+type stubPageRoutinePages struct {
+	pageroutine.Pages
+	changedID   string
+	changedKind views.PageChange
+}
+
+func (p *stubPageRoutinePages) PageChanged(ui string, c views.PageChange) {
+	p.changedID, p.changedKind = ui, c
+}
 
 // PageCallerBlock, PageOwnerSpaceHidden, RedactPageAlert and views.WithPageRoutines are explicit compile-time
 // requirements on views.Host / views.New (no optional type assertions). Drive the real assembly adapter directly and
-// verify NewViews and NewPageRoutine fail fast when required ports are omitted.
+// verify NewViews and NewPageRoutine fail fast when required ports are omitted and wire options through cleanly.
 func TestViewsAndPageRoutineExplicitPorts(t *testing.T) {
 	ctx := t.Context()
 	var scopeMachine, scopeSession string
@@ -252,14 +260,6 @@ func TestViewsAndPageRoutineExplicitPorts(t *testing.T) {
 		t.Fatalf("RedactPageAlert did not delegate: %q/%q (%q)", title, body, redactOwner)
 	}
 
-	pages := stubPageRoutinePages{}
-	var prHost pageroutine.Host = pageRoutineHost{pageRoutinePorts: pageRoutinePorts{
-		Pages: func() pageroutine.Pages { return pages },
-	}}
-	if prHost.Pages() != pages {
-		t.Fatal("pageRoutineHost.Pages did not delegate")
-	}
-
 	expectPanic := func(name string, fn func()) {
 		t.Helper()
 		defer func() {
@@ -281,27 +281,72 @@ func TestViewsAndPageRoutineExplicitPorts(t *testing.T) {
 		NewPageRoutine(platform.Base(nil), platform.SessionLookup(nil), PageRoutinePorts{})
 	})
 
-	// Verify NewPageRoutine succeeds when all required ports are supplied (no *views.Component needed).
-	fullPRPorts := PageRoutinePorts{
-		CanonicalMachine:     func(m string) string { return m },
-		GuestOf:              func(context.Context, string, string) ([]string, bool, error) { return nil, false, nil },
-		BackgroundSupervisor: func(context.Context, string) bool { return false },
-		OutwardReader:        func(context.Context, string, string) bool { return false },
-		Starts:               func() *sessionauth.PageRoutineStartBook { return &sessionauth.PageRoutineStartBook{} },
-		StartingCount:        func(string) int { return 0 },
-		AccessChanged:        func(context.Context) {},
-		DiscoveryChanged:     func() {},
-		SameMachine:          func(a, b string) bool { return a == b },
-		Schedule:             func() *schedule.Component { return nil },
-		SessionOrigin: func(context.Context, string, string) (string, string, string, bool, error) {
-			return "", "", "", false, nil
-		},
-		Pages: func() pageroutine.Pages { return pages },
-	}
+	// Verify NewPageRoutine enforces every single required port individually.
 	var nonNilBase platform.Base = struct{ platform.Base }{}
 	var nonNilSessions platform.SessionLookup = struct{ platform.SessionLookup }{}
-	if NewPageRoutine(nonNilBase, nonNilSessions, fullPRPorts) == nil {
+	pages := &stubPageRoutinePages{}
+	var accessChangedCalls int
+	var originAsked string
+	newFullPRPorts := func() PageRoutinePorts {
+		return PageRoutinePorts{
+			CanonicalMachine:     func(m string) string { return m },
+			GuestOf:              func(context.Context, string, string) ([]string, bool, error) { return nil, false, nil },
+			BackgroundSupervisor: func(context.Context, string) bool { return false },
+			OutwardReader:        func(context.Context, string, string) bool { return false },
+			Starts:               func() *sessionauth.PageRoutineStartBook { return &sessionauth.PageRoutineStartBook{} },
+			StartingCount:        func(string) int { return 0 },
+			AccessChanged:        func(context.Context) { accessChangedCalls++ },
+			DiscoveryChanged:     func() {},
+			SameMachine:          func(a, b string) bool { return a == b },
+			Schedule:             func() *schedule.Component { return nil },
+			SessionOrigin: func(_ context.Context, _ string, session string) (string, string, string, bool, error) {
+				originAsked = session
+				return "", "", "", false, nil
+			},
+			Pages: func() pageroutine.Pages { return pages },
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		build func()
+	}{
+		{"nil Base", func() { NewPageRoutine(nil, nonNilSessions, newFullPRPorts()) }},
+		{"nil SessionLookup", func() { NewPageRoutine(nonNilBase, nil, newFullPRPorts()) }},
+		{"nil CanonicalMachine", func() { p := newFullPRPorts(); p.CanonicalMachine = nil; NewPageRoutine(nonNilBase, nonNilSessions, p) }},
+		{"nil GuestOf", func() { p := newFullPRPorts(); p.GuestOf = nil; NewPageRoutine(nonNilBase, nonNilSessions, p) }},
+		{"nil BackgroundSupervisor", func() {
+			p := newFullPRPorts()
+			p.BackgroundSupervisor = nil
+			NewPageRoutine(nonNilBase, nonNilSessions, p)
+		}},
+		{"nil OutwardReader", func() { p := newFullPRPorts(); p.OutwardReader = nil; NewPageRoutine(nonNilBase, nonNilSessions, p) }},
+		{"nil Starts", func() { p := newFullPRPorts(); p.Starts = nil; NewPageRoutine(nonNilBase, nonNilSessions, p) }},
+		{"nil StartingCount", func() { p := newFullPRPorts(); p.StartingCount = nil; NewPageRoutine(nonNilBase, nonNilSessions, p) }},
+		{"nil AccessChanged", func() { p := newFullPRPorts(); p.AccessChanged = nil; NewPageRoutine(nonNilBase, nonNilSessions, p) }},
+		{"nil DiscoveryChanged", func() { p := newFullPRPorts(); p.DiscoveryChanged = nil; NewPageRoutine(nonNilBase, nonNilSessions, p) }},
+		{"nil SameMachine", func() { p := newFullPRPorts(); p.SameMachine = nil; NewPageRoutine(nonNilBase, nonNilSessions, p) }},
+		{"nil Schedule", func() { p := newFullPRPorts(); p.Schedule = nil; NewPageRoutine(nonNilBase, nonNilSessions, p) }},
+		{"nil SessionOrigin", func() { p := newFullPRPorts(); p.SessionOrigin = nil; NewPageRoutine(nonNilBase, nonNilSessions, p) }},
+		{"nil Pages", func() { p := newFullPRPorts(); p.Pages = nil; NewPageRoutine(nonNilBase, nonNilSessions, p) }},
+	} {
+		expectPanic("NewPageRoutine "+tc.name, tc.build)
+	}
+
+	// Verify NewPageRoutine succeeds when all required ports are supplied and wires collaborators via options.
+	pr := NewPageRoutine(nonNilBase, nonNilSessions, newFullPRPorts())
+	if pr == nil {
 		t.Fatal("NewPageRoutine returned nil")
+	}
+	pr.StatusChanged("pg_0000000000000099")
+	if pages.changedID != "pg_0000000000000099" || pages.changedKind != views.PageStatus {
+		t.Fatalf("NewPageRoutine Pages option did not delegate: got (%q, %v)", pages.changedID, pages.changedKind)
+	}
+	pr.AccessChanged(ctx)
+	if accessChangedCalls != 1 {
+		t.Fatalf("NewPageRoutine Runtime option did not delegate AccessChanged: got %d", accessChangedCalls)
+	}
+	if _, _, err := pr.OriginTaskRefChecked(ctx, "m1", "s1"); err != nil || originAsked != "s1" {
+		t.Fatalf("NewPageRoutine SessionOrigin option did not delegate: asked=%q err=%v", originAsked, err)
 	}
 }
 

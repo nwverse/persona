@@ -444,3 +444,52 @@ func TestGoldenPlaceholderReplyResumeLanguage(t *testing.T) {
 		golden(t, "placeholder_reply_resume."+locale, text)
 	}
 }
+
+// The sentinel recovery (internal/assistant/task/sentinel) through its real Host: the saved switch and cap reach it, a
+// stopped Agent's resume starts the session again with the nudge's stable id (#19627 ARK R9 P2), and its escalation
+// reaches the supervisor once.
+func TestSentinelHostResumesWithStableClientMsgID(t *testing.T) {
+	s, f, todo := newSupervisedService(t)
+	ctx := context.Background()
+	one, off, on := 1, false, true
+	setSettings(t, s, func(v *Settings) { v.SentinelRecovery, v.SentinelRecoveryMaxNudges = &off, &one })
+	work := time.Now().Add(-time.Minute)
+	failSupervisionIf(t, sentinelOf(s).Enabled(ctx) || sentinelOf(s).NoteTurn(ctx, todo, work), "the switched-off recovery took the turn")
+	setSettings(t, s, func(v *Settings) { v.SentinelRecovery = &on })
+	failSupervisionIf(t, !sentinelOf(s).NoteTurn(ctx, todo, work), "the recovery did not take the turn")
+
+	stopped := proto.Session{
+		SessionID: "s1", MachineID: "box", Agent: "claude", Status: proto.StatusInterrupted, State: proto.StateUnknown,
+		Capabilities: &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopRestart},
+	}
+	f.setSessions("box", stopped)
+	f.answerNode(DeviceSessionStart, func(string, json.RawMessage) (any, error) {
+		return map[string]any{"session": proto.Session{SessionID: "s1", MachineID: "box", Status: proto.StatusWorking}}, nil
+	})
+	sweep := func() {
+		sentinelOf(s).StartSweep(ctx).Plan(ctx, todo, []proto.Session{stopped}, true, time.Now())
+		sentinelOf(s).WaitInflight()
+	}
+	sweep()
+	id, resumes := "sentinel-recovery:"+todo.ID+":"+work.UTC().Format(time.RFC3339Nano)+":1", 0
+	for _, p := range startCalls(f) {
+		if p["client_msg_id"] == id && p["resume_session_id"] == "s1" {
+			resumes++
+		}
+	}
+	requireSupervisionEqual(t, resumes, 1, "%d resumes of s1 with the nudge's id, want 1")
+
+	failSupervisionIf(t, !sentinelOf(s).NoteTurn(ctx, todo, work), "the recovery did not take the second turn")
+	sweep()
+	sweep()
+	told := func() (n int) {
+		for _, notice := range f.notices() {
+			if strings.Contains(notice, "signal=interrupted") && strings.Contains(notice, "1 automatic resume nudge(s)") {
+				n++
+			}
+		}
+		return n
+	}
+	waitFor(t, "the exhausted escalation notice", func() bool { return told() > 0 })
+	requireSupervisionEqual(t, told(), 1, "escalation told %d times, want 1")
+}

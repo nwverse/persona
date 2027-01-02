@@ -17,12 +17,11 @@ import (
 
 func TestMain(main *testing.M) { os.Exit(dbtest.Main(main)) }
 
-type promptHost struct {
-	*fakeHost
-	pages Pages
+func newPromptComponent(t *testing.T, pages Pages) *Component {
+	t.Helper()
+	_, fake := newFake(t)
+	return New(fake, append(fake.options(), WithComponents(nil, func() Runtime { return fake }, func() Pages { return pages }))...)
 }
-
-func (host promptHost) Pages() Pages { return host.pages }
 
 type promptViewsHost struct {
 	views.Host
@@ -88,8 +87,7 @@ func TestPageRoutineSlotPrompt(t *testing.T) {
 	if err := database.TruncateForTest(ctx); err != nil {
 		t.Fatal(err)
 	}
-	_, fake := newFake(t)
-	service := New(promptHost{fake, views.New(promptViewsHost{store: repositorystore.New(database)})})
+	service := newPromptComponent(t, views.New(promptViewsHost{store: repositorystore.New(database)}))
 	for _, watch := range []map[string]any{
 		{"question": "Private total", "display": "number", "unit": "unit-xyz"},
 		{"question": "Private report", "display": "table", "columns": []string{"private-column"}},
@@ -166,8 +164,7 @@ func TestPageRoutineKeylessPageRuns(t *testing.T) {
 	if err := database.TruncateForTest(ctx); err != nil {
 		t.Fatal(err)
 	}
-	_, fake := newFake(t)
-	service := New(promptHost{fake, views.New(promptViewsHost{store: repositorystore.New(database)})})
+	service := newPromptComponent(t, views.New(promptViewsHost{store: repositorystore.New(database)}))
 	id := db.NewAssistantPageID()
 	if _, err := database.CreateAssistantPage(ctx, db.NewAssistantPage{
 		ID: id, Title: "Spending", Icon: "heart", OwnerKind: db.AssistantPageOwnerMain,
@@ -246,8 +243,7 @@ func TestPageRoutineKeylessPausedOrRevoked(t *testing.T) {
 	if err := database.TruncateForTest(ctx); err != nil {
 		t.Fatal(err)
 	}
-	_, fake := newFake(t)
-	service := New(promptHost{fake, views.New(promptViewsHost{store: repositorystore.New(database)})})
+	service := newPromptComponent(t, views.New(promptViewsHost{store: repositorystore.New(database)}))
 	keyless := func(name string) (string, schedule.Task) {
 		t.Helper()
 		id := db.NewAssistantPageID()

@@ -27,7 +27,7 @@ func retireHostWithMemory(t *testing.T) *fakeHost {
 }
 
 func newRetireComponent(h *fakeHost) *Component {
-	return New(h, WithCallerAuthority(h))
+	return h.component(WithCallerAuthority(h))
 }
 
 // A retire_memory call writes the tombstone and reports it in the receipt.
@@ -170,7 +170,7 @@ func TestM1CrossProjectNameFallbackBlocks(t *testing.T) {
 		h := retireAttackHost(t)
 		h.retireFacts = CallerFacts{conversation: "lead-alpha", isLeader: true, boundProject: "alpha"}
 		// The lead may issue an ordinary kb_update rename on another project; that must not grant retire rights.
-		if _, err := New(h).Tool(context.Background(), "kb_update", json.RawMessage(
+		if _, err := h.component().Tool(context.Background(), "kb_update", json.RawMessage(
 			`{"kind":"projects","id":"beta","name":"Alpha"}`)); err != nil {
 			t.Fatalf("rename failed: %v", err)
 		}
@@ -357,8 +357,8 @@ func TestKBUpdateRetireSupersededTargetIsIdempotent(t *testing.T) {
 // WithCallerAuthority is explicitly wired (no implicit Host type assertion), including under concurrent calls.
 func TestKBUpdateRetireMemoryRequiresExplicitCallerAuthority(t *testing.T) {
 	h := retireHostWithMemory(t)
-	// h implements CallerAuthority, but New(h) omits WithCallerAuthority and must fail closed.
-	compNoAuth := New(h)
+	// h implements CallerAuthority, but h.component() omits WithCallerAuthority and must fail closed.
+	compNoAuth := h.component()
 	var wg sync.WaitGroup
 	errs := make(chan error, 4)
 	for range 4 {

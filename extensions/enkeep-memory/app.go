@@ -151,6 +151,7 @@ type app struct {
 	onForgetBatch          func(sources []string, removed int, err error)
 	pubMu                  sync.Mutex            // protects singleflight coalescing async onPublish & pool-warm workers
 	pubLatest              *store.State          // latest snapshot pending async overview/portrait refresh
+	pubLatestSeq           uint64                // Snapshot.Seq paired with pubLatest
 	pubNextStartup         bool                  // marks the next onPublish as the initial startup publish from init()
 	pubStartupState        *store.State          // initial startup snapshot published by init() when sidecars are fresh and consistent
 	pubStartupCfgGen       uint64                // pubCfgGen captured when pubStartupState was enqueued
@@ -728,7 +729,7 @@ func (a *app) Close() {
 			a.pubTimer.Stop()
 			a.pubTimer = nil
 		}
-		a.pubLatest = nil
+		a.pubLatest, a.pubLatestSeq = nil, 0
 		a.pubDirty = false
 		a.notifyPubWaitersLocked()
 		a.pubMu.Unlock()
@@ -1547,7 +1548,7 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		if active {
 			if a.c != nil && a.c.Live != nil {
 				if snap := a.c.Live.Snapshot(); snap != nil && snap.State != nil {
-					if a.syncWirePlaceIndexProjectsSync(snap.State) {
+					if a.syncWirePlaceIndexProjectsSync(snap.State, snap.Seq) {
 						a.invalidateMemoryCaches("config")
 					}
 				}

@@ -76,4 +76,4 @@ https://github.com/user-attachments/assets/5ef97ffd-f6d8-4136-834c-ffcddbf56846
 
 ## License
 
-[MIT 许可证](LICENSE) · [第三方许可声明](THIRD_PARTY_NOTICES.md)
+[MIT 许可证](LICENSE) · [商标政策](TRADEMARK.md) · [第三方许可声明](THIRD_PARTY_NOTICES.md)

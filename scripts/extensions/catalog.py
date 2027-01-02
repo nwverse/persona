@@ -255,8 +255,9 @@ def check_channel_mentions_floor(manifest):
     """Refuse a mention trust list offered to Hubs from before the field: they cannot read the manifest at all."""
     contributes = manifest.get("contributes")
     items = contributes.get("channel") if isinstance(contributes, dict) else None
-    declares = isinstance(items, list) and any(isinstance(item, dict) and "accepts_mentions_from" in item
-                                               for item in items)
+    # The key counts whatever its value and letter case, as the Hub reads it (declaresMentionTrust in channel_mentions.go).
+    declares = isinstance(items, list) and any(key.casefold() == "accepts_mentions_from"
+                                               for item in items if isinstance(item, dict) for key in item)
     if declares and persona_floor(manifest) < ACCEPTS_MENTIONS_FROM_BUILD:
         raise ValueError(f"channel accepts_mentions_from requires engines.persona >= {ACCEPTS_MENTIONS_FROM_BUILD}")
 

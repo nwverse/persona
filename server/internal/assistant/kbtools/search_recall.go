@@ -109,7 +109,7 @@ func (r *searchSceneReader) PrimaryMemorySceneReads(ctx context.Context, bounds 
 func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind string, messages bool) ([]assistantwire.KBSemanticMatch, recallStatus) {
 	caller := kbrel.CallerFromContext(ctx)
 	guest := guestPartition(ctx)
-	if guest == "" && (c.host.OutwardReader(ctx) || !memoryPersonal(ctx) || caller != nil && (!caller.Known || caller.Guest || strings.HasPrefix(caller.Space, "guest-"))) {
+	if guest == "" && (c.outwardReader(ctx) || !memoryPersonal(ctx) || caller != nil && (!caller.Known || caller.Guest || strings.HasPrefix(caller.Space, "guest-"))) {
 		return nil, recallDenied
 	}
 	reader, ok := c.memorySource.(memorySearchReader)
@@ -146,7 +146,7 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	}
 	eligible := kind == "" && messages && CanReadProjectWorkspaces(ctx)
 	reuse := eligible && len(params.Projects) == 1
-	if eligible && !reuse && c.callerAuthority != nil {
+	if eligible && !reuse && !isNilValue(c.callerAuthority) {
 		if facts, err := c.callerAuthority.RetireCallerFacts(readCtx); err == nil && facts.isMain {
 			readCtx = WithOwnerMain(readCtx, nil)
 			reuse = true

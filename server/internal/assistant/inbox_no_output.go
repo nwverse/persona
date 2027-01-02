@@ -7,7 +7,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -15,13 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func inboxUnhandledSignal(e turns.TaskInboxEvent) supervisequeue.Signal {
-	in := e.Inbox
-	in.ToAgent = "unhandled"
-	return supervisequeue.Signal{Todo: e.Todo, Kind: supervisequeue.SigInbox, Key: e.ID, Machine: e.Machine, Session: e.Session,
-		Detail: e.Failure + " Source event: " + e.Key, Inbox: &in}
-}
 
 // The normal sweep also restores an unconfirmed retry's source-bearing notice
 // after a restart. It never blindly repeats a send whose outcome is unknown.
@@ -72,7 +64,7 @@ func (s *Service) taskInboxTurnEnded(ctx context.Context, t todobook.Todo, last 
 		if silent {
 			for _, e := range sources {
 				e.Failure = "External event unhandled: its retry state could not be saved: " + clip(oneLine(err.Error()), 200)
-				s.signal(inboxUnhandledSignal(e))
+				s.signal(inboxlink.UnhandledSignal(e))
 			}
 		}
 		return matched
@@ -110,18 +102,5 @@ func (s *Service) taskInboxTurnEnded(ctx context.Context, t todobook.Todo, last 
 
 // raiseInboxEventFailure retires read-only PR events without waking the supervisor; blocking events escalate (#draft-pr-noise).
 func (s *Service) raiseInboxEventFailure(ctx context.Context, e turns.TaskInboxEvent) {
-	t, ok := s.book().Now(e.Todo)
-	if !ok {
-		s.signal(inboxUnhandledSignal(e))
-		return
-	}
-	wait, _ := todobook.InboxForwardWait(t)
-	if !s.inboxLinks().FailedEventRetire(e.Inbox.Item, s.inboxLinks().KindOf(e.Inbox.Item), e.Inbox.URL, e.Inbox.PRs,
-		needsUserWakeEligible(t), func(u string) bool { return inboxlink.PRStatusUrgent(todobook.PrFacts(t, u)) }, wait) {
-		s.signal(inboxUnhandledSignal(e))
-		return
-	}
-	if _, err := s.tasks.turns.RemoveInboxEvent(ctx, e.ID); err != nil {
-		s.logf("task %s: retire read-only inbox event: %v", t.ID, err)
-	}
+	s.inboxLinkBridge().RaiseEventFailure(ctx, e)
 }

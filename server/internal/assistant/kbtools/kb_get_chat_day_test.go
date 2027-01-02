@@ -16,7 +16,7 @@ func TestKBGetToolChatDayPathAndPrecedence(t *testing.T) {
 	if _, err := h.e.Store.Rezone(time.UTC); err != nil {
 		t.Fatal(err)
 	}
-	c := New(h)
+	c := h.component()
 	ctx := context.Background()
 
 	day1 := time.Date(2025, 1, 10, 9, 0, 0, 0, time.UTC)

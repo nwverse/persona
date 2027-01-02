@@ -56,7 +56,7 @@ type quietBudget struct{ reads, checks int }
 // Quiet is machine's conversation sid as the machine's last history scan found it, when the machine did not list it
 // and it is not the health space's; false when no scan found it so.
 func (c *Component) Quiet(machine, sid string) (proto.Session, bool) {
-	aliases := c.host.PhysicalAliases(machine)
+	aliases := c.physicalAliases(machine)
 	c.history.mu.Lock()
 	defer c.history.mu.Unlock()
 	for _, alias := range aliases {
@@ -100,7 +100,7 @@ func (s *Component) sweepQuiet(ctx context.Context, st PageStore, machine, alias
 			s.quietMarkDone(k, c.Rev)
 			continue
 		}
-		if !s.host.Eligible(ctx, machine, c.SessionID) {
+		if !s.eligible(ctx, machine, c.SessionID) {
 			continue // deleted, shadowed, or not the assistant's
 		}
 		budget.reads--
@@ -233,7 +233,7 @@ func coveredFromStart(h *db.ConversationHistory) int {
 func (c *Component) Booked(ctx context.Context) []proto.Session {
 	st, _ := c.host.Store().(conversationhistory.BookStore)
 	return c.booked.Sessions(ctx, st, nil, func(ctx context.Context, machine, id string) (struct{}, bool, error) {
-		return struct{}{}, c.host.ConversationAvailable(ctx, machine, id) != nil, nil
+		return struct{}{}, c.conversationAvailable(ctx, machine, id) != nil, nil
 	})
 }
 

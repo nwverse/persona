@@ -999,7 +999,7 @@ func TestInboxForwardRechecksCandidate(t *testing.T) {
 				link := repository.TaskLink{Kind: "pull_request", Number: "777", CanonicalURL: url}
 				store.repos[task.ID] = []repository.TaskRepository{{RepoID: "repo-1", Links: []repository.TaskLink{link}}}
 			}
-			matches := s.forwardIndex(t.Context()).forwardMatches(s.inboxLinks().Subject(it))
+			matches := s.forwardIndex(t.Context()).Candidates(s.inboxLinks().Subject(it))
 			ok := len(matches) == 1
 			if !ok {
 				t.Fatal("missing initial match")

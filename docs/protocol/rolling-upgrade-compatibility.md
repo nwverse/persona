@@ -1722,7 +1722,7 @@ The `503 hub_waking` error code (`proto.CodeHubWaking`), optional `wake_state` r
 
 ## Mention trust list in channel manifests (`accepts_mentions_from`, #52956)
 
-`accepts_mentions_from` is an optional field of a `channel` contribution in an extension manifest (`docs/extensions/channels.md`). Hubs decode manifests strictly, so a hub from before the field refuses the whole package. A manifest with the field therefore needs an `engines.persona` lower bound of at least `202701040000` (`acceptsMentionsFromBuild` in `server/internal/extension/channel_mentions.go`, `ACCEPTS_MENTIONS_FROM_BUILD` in `scripts/extensions/catalog.py`; raise both if the first published build with the field is later). No client or node protocol floor changes.
+`accepts_mentions_from` is an optional field of a `channel` contribution in an extension manifest (`docs/extensions/channels.md`). Hubs decode manifests strictly, so a hub from before the field refuses the whole package. A manifest with the field, whatever its value, therefore needs an `engines.persona` lower bound of at least `202701040000` (`acceptsMentionsFromBuild` in `server/internal/extension/channel_mentions.go`, `ACCEPTS_MENTIONS_FROM_BUILD` in `scripts/extensions/catalog.py`; raise both if the first published build with the field is later). No client or node protocol floor changes.
 
 | Combination | Behavior |
 | --- | --- |

@@ -34,7 +34,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 		if dir == "" && t.WorkspaceResolved != nil {
 			dir = t.WorkspaceResolved.Path
 		}
-		t.Project, directionRequired = kbtools.ResolveHandoffProject(ctx, kbToolsHost{s}, cmp.Or(initial.Project, t.Project), machine, dir, bound)
+		t.Project, directionRequired = s.kbTools().ResolveHandoffProject(ctx, cmp.Or(initial.Project, t.Project), machine, dir, bound)
 	}
 	f := assembleFor{Role: memoryapp.RoleHandOff, Query: strings.TrimSpace(t.Title + "\n" + t.Prompt)}
 	s.checkMemoryApplicability(ctx, &f, origin, "worker", t.Project)
@@ -75,7 +75,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 			return trace.Source(known && owner) && trace.Owner(s.notOwnerSession(ctx, machine, origin)) &&
 				trace.Space(s.conversationSpace(ctx, origin)) && trace.Role(t.OwnerStarted && explicit != "" || s.isMain(ctx, origin) || s.isLeader(ctx, origin))
 		}
-		a.Entries, recheck = kbtools.NewWithSync(kbToolsHost{s}, s.ext, kbtools.WithSessionPlaces(s.memorySessionPlaces)).PrepareTaskHandoff(ctx, trace, local, t.Title, t.Goal, t.Project, f.MemoryLang, authorize)
+		a.Entries, recheck = s.kbTools(kbtools.WithSessionPlaces(s.memorySessionPlaces)).PrepareTaskHandoff(ctx, trace, local, t.Title, t.Goal, t.Project, f.MemoryLang, authorize)
 	}
 	a.dispatch = memoryapp.NewDispatch(a.Entries, local, answerLanguage(s.hello(ctx).Locale), recheck).WithTodoStateIf(f.MemoryCheck, memoryapp.TodoStateLookup(s.store(), s.location))
 	a.project = t.Project

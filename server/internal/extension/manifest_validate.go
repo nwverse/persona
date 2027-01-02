@@ -311,9 +311,9 @@ func (m *Manifest) validate(installed bool) error {
 				case c.Connector == "" && !slices.Contains(m.Activation(), OnStartup):
 					bad("contributes.channel: %s has no connector to run with: activation_events on_startup", c.ID)
 				}
-				if !installed && c.AcceptsMentionsFrom != nil && !m.startsAtHub(acceptsMentionsFromBuild) {
-					bad("contributes.channel: %s: accepts_mentions_from requires a nonempty engines.persona range starting at >=%d or later: older hubs refuse a manifest with the field", c.ID, acceptsMentionsFromBuild)
-				}
+			}
+			if !installed && m.declaresMentionTrust() && !m.startsAtHub(acceptsMentionsFromBuild) {
+				bad("contributes.channel: accepts_mentions_from requires a nonempty engines.persona range starting at >=%d or later: older hubs refuse a manifest with the field", acceptsMentionsFromBuild)
 			}
 		}
 		if name == "ui" {

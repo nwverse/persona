@@ -291,6 +291,18 @@ export function hostPersonaCards(input) {
   return project(12, 'persona_cards', input);
 }
 
+export function hostTaskRepositories(input) {
+  return project(12, 'task_repositories', input);
+}
+
+export function hostQuestionReview(input) {
+  return project(12, 'question_review', input);
+}
+
+export function hostRuntimePolicyRotation(input) {
+  return project(12, 'runtime_policy_rotation', input);
+}
+
 export function hostFileTypes(head) {
   if (!(head instanceof Uint8Array)) throw new TypeError('expected a byte probe');
   return send(16, head);

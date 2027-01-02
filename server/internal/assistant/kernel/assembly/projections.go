@@ -209,31 +209,10 @@ func NewSuggestNext(base platform.Base, p SuggestNextPorts) *suggestnext.Compone
 		portCheck{"SessionWatched", p.SessionWatched != nil},
 		portCheck{"TurnFailed", p.TurnFailed != nil},
 	)
-	return suggestnext.New(suggestNextHost{Base: base, suggestNextPorts: p})
-}
-
-type suggestNextHost struct {
-	platform.Base
-	suggestNextPorts
-}
-
-func (h suggestNextHost) DeliveryCloseout(text string) string {
-	return h.suggestNextPorts.DeliveryCloseout(text)
-}
-func (h suggestNextHost) FullItem(ctx context.Context, machine, sid, id string) (proto.Item, error) {
-	return h.suggestNextPorts.FullItem(ctx, machine, sid, id)
-}
-func (h suggestNextHost) LastTurn(items []proto.Item) []proto.Item {
-	return h.suggestNextPorts.LastTurn(items)
-}
-func (h suggestNextHost) Models() *models.Component { return h.suggestNextPorts.Models() }
-func (h suggestNextHost) NextSuggestionsOn(ctx context.Context) bool {
-	return h.suggestNextPorts.NextSuggestionsOn(ctx)
-}
-func (h suggestNextHost) PublishSessions(machine string) { h.suggestNextPorts.PublishSessions(machine) }
-func (h suggestNextHost) SessionWatched(machine, sid string) bool {
-	return h.suggestNextPorts.SessionWatched(machine, sid)
-}
-func (h suggestNextHost) TurnFailed(sess proto.Session) bool {
-	return h.suggestNextPorts.TurnFailed(sess)
+	return suggestnext.New(
+		base,
+		suggestnext.WithTranscript(p.LastTurn, p.FullItem, p.DeliveryCloseout, p.TurnFailed),
+		suggestnext.WithSessionPolicy(p.SessionWatched, p.NextSuggestionsOn, p.PublishSessions),
+		suggestnext.WithModels(p.Models),
+	)
 }

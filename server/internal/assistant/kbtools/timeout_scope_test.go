@@ -22,7 +22,7 @@ func (r *scopeRecordingReader) PrimaryMemorySceneReads(_ context.Context, b extm
 
 func TestMainFactsPassesMainTimeoutScope(t *testing.T) {
 	r := &scopeRecordingReader{}
-	c := NewWithSync(newHost(t), r)
+	c := newHost(t).componentWithSync(r)
 	c.MainFacts(WithMemoryPersonal(t.Context(), true), "warehouse delivery")
 	if len(r.scopes) == 0 || r.scopes[0] != extwire.MemoryTimeoutScopeMain {
 		t.Fatalf("MainFacts scopes=%v, want %q", r.scopes, extwire.MemoryTimeoutScopeMain)
@@ -32,7 +32,7 @@ func TestMainFactsPassesMainTimeoutScope(t *testing.T) {
 func TestKBSearchPassesSearchTimeoutScope(t *testing.T) {
 	h := newHost(t)
 	r := &scopeRecordingReader{}
-	c := NewWithSync(h, r)
+	c := h.componentWithSync(r)
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
 	c.searchRecall(ctx, h.e, "warehouse", "", true)
 	if len(r.scopes) == 0 || r.scopes[0] != extwire.MemoryTimeoutScopeSearch {
@@ -43,7 +43,7 @@ func TestKBSearchPassesSearchTimeoutScope(t *testing.T) {
 func TestHandoffPassesUnspecifiedTimeoutScope(t *testing.T) {
 	h := newHost(t)
 	r := &scopeRecordingReader{}
-	c := NewWithSync(h, r)
+	c := h.componentWithSync(r)
 	c.PrepareHandoff(t.Context(), "warehouse delivery", "", "", func(context.Context) bool { return true })
 	if len(r.scopes) == 0 || r.scopes[0] != extwire.MemoryTimeoutScopeUnspecified {
 		t.Fatalf("handoff scopes=%v, want unspecified", r.scopes)
@@ -60,7 +60,7 @@ func TestOwnerSearchTimeoutScope(t *testing.T) {
 				ctx = WithMemoryProject(ctx, "atlas")
 			}
 			r := &scopeRecordingReader{}
-			NewWithSync(h, r, WithCallerAuthority(h)).searchRecall(ctx, h.e, "warehouse", "", true)
+			h.componentWithSync(r, WithCallerAuthority(h)).searchRecall(ctx, h.e, "warehouse", "", true)
 			if len(r.scopes) != 1 || r.scopes[0] != extwire.MemoryTimeoutScopeSearch {
 				t.Fatalf("search scopes = %v", r.scopes)
 			}

@@ -547,6 +547,15 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
             return persona_core::handoff_todo_sync::project_json(frame.input.get()).map_err(str::to_owned);
         }
         "plan_snapshot" => return persona_core::plan_snapshot::project_json(frame.input.get()).map_err(str::to_owned),
+        "task_repositories" => {
+            return persona_core::task_repositories::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "question_review" => {
+            return persona_core::question_review::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "runtime_policy_rotation" => {
+            return persona_core::runtime_policy_rotation::project_json(frame.input.get()).map_err(str::to_owned);
+        }
         "reply_language" => {
             return persona_core::reply_language::project_json(frame.input.get()).map_err(str::to_owned);
         }

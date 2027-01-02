@@ -83,7 +83,7 @@ func TestMainFactsNarrowFallback(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(narrowLocalKBEnv, tc.flag)
-			got := NewWithSync(h, tc.reader).MainFacts(ctx, "orchard irrigation schedule")
+			got := h.componentWithSync(tc.reader).MainFacts(ctx, "orchard irrigation schedule")
 			var text string
 			for _, e := range got {
 				text += e.Assistant("").Text
@@ -106,7 +106,7 @@ func TestNarrowLocalSources(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	c := NewWithSync(h, factRead{{SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true}}}})
+	c := h.componentWithSync(factRead{{SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true}}}})
 	ctx := WithOwnerMain(WithMemoryPersonal(t.Context(), true), func(context.Context) string { return "Write report summaries in the requested language." })
 	for q, want := range map[string]string{"orchard irrigation schedule": "", "orchard testing report language": "", "orchard irrigation schedule 12345": ""} {
 		got := c.MainFacts(ctx, q)

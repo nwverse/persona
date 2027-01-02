@@ -55,7 +55,7 @@ func (c *Component) remember(ctx context.Context, e *kb.Engine, raw json.RawMess
 	if dec.More() {
 		return "", errors.New("invalid memory_remember arguments: unexpected trailing data")
 	}
-	if c.host.OutwardReader(ctx) || requestrole.Outward(ctx) || requestrole.NotOwner(ctx) {
+	if c.outwardReader(ctx) || requestrole.Outward(ctx) || requestrole.NotOwner(ctx) {
 		return "", errors.New("memory_remember is only for the owner's own conversations")
 	}
 	if caller := kbrel.CallerFromContext(ctx); caller != nil && (!caller.Known || caller.Guest || caller.NoKBWrite || caller.Space != "" && caller.Space != "main") {
@@ -73,7 +73,7 @@ func (c *Component) remember(ctx context.Context, e *kb.Engine, raw json.RawMess
 	if a.OperationID != "" && !rememberOperationIDRe.MatchString(a.OperationID) {
 		return "", errors.New("memory_remember operation_id must be 8-128 characters of A-Z a-z 0-9 . _ -")
 	}
-	if err := c.host.CheckWrite(ctx, raw); err != nil {
+	if err := c.checkWrite(ctx, raw); err != nil {
 		return "", err
 	}
 	if a.ID != "" && a.OperationID != "" {

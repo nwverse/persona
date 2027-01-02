@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod coordinates;
-mod version;
+use crate::sha256::cache_tag;
 
 use crate::hub_url::{hub_host, split_authority, valid_escapes};
 use crate::projection_input::{Record, Text, embedded_fields, record, replay_request, web_whitespace, word};
@@ -205,7 +205,7 @@ impl DescriptorRequest<'_> {
         else {
             return Ok(r#"{"map_tiles":{},"refused":true}"#.into());
         };
-        let version = version::cache_tag(format!("{source}\0{coords}\0{min}\0{max}").into_bytes());
+        let version = cache_tag(format!("{source}\0{coords}\0{min}\0{max}").into_bytes());
         let path = format!("/api/v1/map-tiles/{{z}}/{{x}}/{{y}}?v={version}");
         // Match the previous sorted object order and Go's omitempty spelling. The source
         // belongs to the offline trace, never to the descriptor used to address the hub.

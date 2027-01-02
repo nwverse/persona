@@ -60,11 +60,9 @@ class ChannelMentionsFloorTests(unittest.TestCase):
                 with self.subTest(trusted=trusted, floor=floor):
                     self.assertTrue(
                         catalog.needs_fallback(self.manifest(floor, accepts_mentions_from=trusted), previous))
+        with self.assertRaisesRegex(ValueError, "accepts_mentions_from requires engines.persona"):
+            catalog.needs_fallback(self.manifest(Accepts_Mentions_From=None), previous)
         self.assertFalse(catalog.needs_fallback(self.manifest(), previous))
-
-    def test_the_hub_and_the_publisher_ask_for_the_same_build(self):
-        source = (catalog.ROOT / "server/internal/extension/channel_mentions.go").read_text(encoding="utf-8")
-        self.assertIn(f"const acceptsMentionsFromBuild = {catalog.ACCEPTS_MENTIONS_FROM_BUILD}\n", source)
 
 
 class FieldsFloorTests(unittest.TestCase):

@@ -3,6 +3,7 @@ package extension
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -25,6 +26,9 @@ type olderHubChannel struct {
 	SendTools      []string             `json:"send_tools,omitempty"`
 	Capabilities   channel.Capabilities `json:"capabilities"`
 }
+
+// mentionTrustValues are the values of accepts_mentions_from this hub decodes. An older hub refuses the key with any.
+var mentionTrustValues = []any{[]string{"friend"}, []string{}, nil}
 
 // mentionManifest is a channel extension for the hubs of the range persona, with channel fields added.
 func mentionManifest(tb rapid.TB, persona string, fields map[string]any) []byte {
@@ -86,7 +90,7 @@ func TestOlderHubsKeepChannelsWithoutAMentionTrustList(t *testing.T) {
 			t.Fatalf("an older hub refuses what this one writes: %v", err)
 		}
 	}
-	for _, list := range [][]string{{"friend"}, {}} {
+	for _, list := range mentionTrustValues {
 		raw := mentionManifest(t, fmt.Sprintf(">=%d", acceptsMentionsFromBuild), map[string]any{"accepts_mentions_from": list})
 		if _, err := readByOlderHub(t, raw); err == nil || !strings.Contains(err.Error(), "accepts_mentions_from") {
 			t.Fatalf("the frozen older hub takes the field: %v", err)
@@ -109,22 +113,56 @@ func TestMentionTrustListNeedsAHubFloor(t *testing.T) {
 		{"a range no hub is in", fmt.Sprintf(">=%d <%d", first, first), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, list := range [][]string{{"friend"}, {}} {
+			for _, list := range mentionTrustValues {
 				raw := mentionManifest(t, tc.persona, map[string]any{"accepts_mentions_from": list})
 				_, err := Parse(raw)
 				if (err == nil) != tc.ok || err != nil && !strings.Contains(err.Error(), "engines.persona") {
-					t.Fatalf("list %q: %v, want accepted %v", list, err, tc.ok)
+					t.Fatalf("list %v: %v, want accepted %v", list, err, tc.ok)
 				}
 				// An installed extension keeps loading: the check is for what a hub takes in.
 				if _, err := ParseStored(raw); err != nil {
-					t.Fatalf("list %q: a stored manifest no longer loads: %v", list, err)
+					t.Fatalf("list %v: a stored manifest no longer loads: %v", list, err)
 				}
 			}
 		})
 	}
 }
 
-// For any two bounds, the list is taken exactly when no hub from before it is in the range and some hub is.
+// A key that leaves no list behind once decoded, or that only encoding/json's loose matching reads, still keeps the package
+// off older hubs, in whichever channel it is.
+func TestMentionTrustKeyCountsWithoutAList(t *testing.T) {
+	const plain = `{"id":"firstchat","name":"First","kind":"im","capabilities":{}}`
+	for _, field := range []string{
+		`"accepts_mentions_from":null`,
+		`"accepts_mentions_from" : null `,
+		`"accepts_mentions_from":[]`,
+		`"Accepts_Mentions_From":null`,
+		`"ACCEPTS_MENTIONS_FROM":["friend"]`,
+		`"accepts_mentions_from":["friend"],"accepts_mentions_from":null`,
+		`"\u0061ccepts_mentions_from":null`,
+	} {
+		t.Run(field, func(t *testing.T) {
+			manifest := func(persona string) []byte {
+				return []byte(`{"manifest_version":1,"id":"example","name":"Example","version":"1.0.0","engines":{` + persona +
+					`"extension_protocol":1},"runtime":{"command":{"linux-amd64":"example"},"rpc":"stdio"},` +
+					`"activation_events":["on_startup"],"contributes":{"channel":[` + plain +
+					`,{"id":"examplechat","name":"Example","kind":"im",` + field + `,"capabilities":{}}]}}`)
+			}
+			raw := manifest("")
+			if _, err := readByOlderHub(t, raw); err == nil {
+				t.Fatal("the frozen older hub takes the field")
+			}
+			if _, err := Parse(raw); err == nil || !strings.Contains(err.Error(), "accepts_mentions_from requires") {
+				t.Fatalf("without a lower bound: %v", err)
+			}
+			if _, err := Parse(manifest(fmt.Sprintf(`"persona":">=%d",`, acceptsMentionsFromBuild))); err != nil {
+				t.Fatalf("with the lower bound: %v", err)
+			}
+		})
+	}
+}
+
+// For any two bounds and any value, the field is taken exactly when no hub from before it is in the range and some hub is.
 func TestMentionTrustListFloorProperty(t *testing.T) {
 	near := rapid.Int64Range(acceptsMentionsFromBuild-2, acceptsMentionsFromBuild+2)
 	build := rapid.OneOf(near, near, rapid.Int64Range(1, 1<<62))
@@ -140,7 +178,8 @@ func TestMentionTrustListFloorProperty(t *testing.T) {
 			bounds = append(bounds, fmt.Sprintf("<%d", until))
 		}
 		persona := strings.Join(rapid.Permutation(bounds).Draw(rt, "order"), " ")
-		_, err := Parse(mentionManifest(rt, persona, map[string]any{"accepts_mentions_from": []string{"friend"}}))
+		_, err := Parse(mentionManifest(rt, persona, map[string]any{
+			"accepts_mentions_from": rapid.SampledFrom(mentionTrustValues).Draw(rt, "value")}))
 		if want := from >= acceptsMentionsFromBuild && from < until; (err == nil) != want {
 			rt.Fatalf("engines.persona %q: %v, want accepted %v", persona, err, want)
 		}
@@ -148,6 +187,18 @@ func TestMentionTrustListFloorProperty(t *testing.T) {
 			rt.Fatalf("engines.persona %q without the list: %v", persona, err)
 		}
 	})
+}
+
+// The publisher refuses a manifest the hub would refuse. The comparison is here because the extension repository guards
+// check out scripts/ without server/.
+func TestHubAndPublisherAskForTheSameBuild(t *testing.T) {
+	source, err := os.ReadFile("../../../scripts/extensions/catalog.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf("\nACCEPTS_MENTIONS_FROM_BUILD = %d\n", acceptsMentionsFromBuild); !strings.Contains(string(source), want) {
+		t.Fatalf("scripts/extensions/catalog.py has no line %q", strings.TrimSpace(want))
+	}
 }
 
 // The marketplace keeps the release from before the list for hubs that cannot read it, and refuses a release that has

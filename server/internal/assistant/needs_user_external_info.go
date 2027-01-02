@@ -33,12 +33,7 @@ import (
 
 // needsUserWakeEligible reports whether t is an open supervised task currently waiting on an owner needs_user decision
 // (not already returned to supervision for recheck/restate).
-func needsUserWakeEligible(t todobook.Todo) bool {
-	if !taskOpen(t) || t.Supervision == nil {
-		return false
-	}
-	return t.Supervision.StateOf(t) == todobook.ReviewNeedsUser && !ownerDecisionReturned(t.Supervision)
-}
+func needsUserWakeEligible(t todobook.Todo) bool { return inboxlink.NeedsUser(t) }
 
 // needsUserRoundKey returns a stable identifier for t's currently open needs_user round, truncated to microsecond
 // precision so keys stay identical across Postgres round-trips and restarts.

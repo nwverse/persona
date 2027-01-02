@@ -234,6 +234,12 @@ PersonaCoreBytes persona_core_project_port_halfclose(const uint8_t *input, size_
 PersonaCoreBytes persona_core_project_handoff_todo_sync(const uint8_t *input, size_t length);
 // {calls} -> {plan_snapshots}, at most 8 MiB. A null element means the call carried no revision.
 PersonaCoreBytes persona_core_project_plan_snapshot(const uint8_t *input, size_t length);
+// {operation, input}: repository identity, links, draft, alias, layout, ref or preparation snapshot.
+PersonaCoreBytes persona_core_project_task_repositories(const uint8_t *input, size_t length);
+// {profile, interaction, operation, steps_enabled?} -> one review transition. A null resolution sends nothing.
+PersonaCoreBytes persona_core_project_question_review(const uint8_t *input, size_t length);
+// {running, sending, caps, assistant, carries_policy} -> joined policy texts and the rotation decision.
+PersonaCoreBytes persona_core_project_runtime_policy_rotation(const uint8_t *input, size_t length);
 // One {rows, projects?, reader?} or {managers: [{manager, rows, projects?, reader?}, ...]} -> TodoPlaces.
 // The default hub reader rolls up immediate step alerts. apple_fallback uses only the carrier's own alert.
 PersonaCoreBytes persona_core_project_todo_counts(const uint8_t *input, size_t length);

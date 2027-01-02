@@ -1,4 +1,4 @@
-package assistant
+package readmodel
 
 import (
 	"slices"
@@ -10,11 +10,12 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
+// WithoutRequestEcho is t as it reads beside its brief.
 // A historical check can quote the request without belonging to the formal brief.
 // Hide only that exact, untruncated source-backed echo in the read projection. A
 // criterion actually present in the brief remains authoritative, even if similar.
 // Storage, scope, original words and revision-bound owner actions are not rewritten.
-func withoutRequestEcho(t todobook.Todo, brief briefs.TaskBrief) todobook.Todo {
+func WithoutRequestEcho(t todobook.Todo, brief briefs.TaskBrief) todobook.Todo {
 	canonical := brief.Criteria
 	if canonical == nil {
 		canonical = brief.DoneWhen

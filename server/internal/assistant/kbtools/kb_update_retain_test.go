@@ -14,7 +14,7 @@ import (
 func TestKBUpdatePublishesCurrentProjectSummaryRevision(t *testing.T) {
 	h := newHost(t)
 	h.e.Store.RecordSourceEvents = func() bool { return true }
-	tool := New(h)
+	tool := h.component()
 	ctx := kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true})
 	const first = `{"kind":"projects","id":"transport","summary":"Desk testing is underway.","op_id":"transport-desk-test"}`
 	const second = `{"kind":"projects","id":"transport","summary":"Field testing has started."}`
@@ -71,7 +71,7 @@ func TestKBUpdatePrivateArchiveOnlyPublishesFromMainSpace(t *testing.T) {
 			h.e.Store.RecordSourceEvents = func() bool { return true }
 			h.outward = tt.outward
 			ctx := kbrel.WithCaller(t.Context(), tt.caller)
-			if _, err := New(h).Tool(ctx, "kb_update", []byte(`{"kind":"projects","id":"transport","summary":"A local summary."}`)); err != nil {
+			if _, err := h.component().Tool(ctx, "kb_update", []byte(`{"kind":"projects","id":"transport","summary":"A local summary."}`)); err != nil {
 				t.Fatal(err)
 			}
 			if _, head, err := h.e.Store.SourceEventHead(); err != nil || head != 0 {
@@ -85,7 +85,7 @@ func TestKBUpdateRetainUsesPersistedSensitivity(t *testing.T) {
 	h := newHost(t)
 	h.e.Store.RecordSourceEvents = func() bool { return true }
 	ctx := WithWriteInspect(t.Context(), func(string) ([]string, error) { return []string{"health"}, nil })
-	if _, err := New(h).Tool(ctx, "kb_update", []byte(`{"kind":"projects","id":"classified","summary":"A classified summary."}`)); err != nil {
+	if _, err := h.component().Tool(ctx, "kb_update", []byte(`{"kind":"projects","id":"classified","summary":"A classified summary."}`)); err != nil {
 		t.Fatal(err)
 	}
 	events, err := h.e.Store.SourceEventReceipts(0, 4)
@@ -102,7 +102,7 @@ func TestPartitionedEditWithdrawsProjectRecall(t *testing.T) {
 	h := newHost(t)
 	h.e.Store.RecordSourceEvents = func() bool { return true }
 	ctx := kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true, Space: "other"})
-	if _, err := New(h).Tool(ctx, "kb_update", []byte(`{"kind":"projects","id":"orchard","summary":"Local notes."}`)); err != nil {
+	if _, err := h.component().Tool(ctx, "kb_update", []byte(`{"kind":"projects","id":"orchard","summary":"Local notes."}`)); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := (workerScope{project: "orchard"}).source(h.e, "project:orchard"); ok || workerProject(h.e, "orchard") {
@@ -116,7 +116,7 @@ func TestPartitionedEditWithdrawsProjectRecall(t *testing.T) {
 func TestKBUpdateNoWriterLeavesJournalOff(t *testing.T) {
 	h := newHost(t)
 	ctx := kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true})
-	if _, err := New(h).Tool(ctx, "kb_update", []byte(`{"kind":"projects","id":"orchard","summary":"Local notes.","log":"Local decision."}`)); err != nil {
+	if _, err := h.component().Tool(ctx, "kb_update", []byte(`{"kind":"projects","id":"orchard","summary":"Local notes.","log":"Local decision."}`)); err != nil {
 		t.Fatal(err)
 	}
 	if _, head, err := h.e.Store.SourceEventHead(); err != nil || head != 0 {

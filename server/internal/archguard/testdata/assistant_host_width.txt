@@ -54,15 +54,15 @@ mcpdiscovery          6    # embeds nothing
 notifygate            5    # embeds platform.Base
 readiness             4    # embeds platform.Base, platform.Routes
 healthtell            6    # embeds platform.Base
-durablehistory        9    # embeds platform.Base, platform.Routes
-pageroutine           9    # embeds platform.Base
+durablehistory        0    # embeds platform.Base, platform.Routes
+pageroutine           0    # embeds platform.Base, platform.SessionLookup
 secretfill            0    # embeds platform.Base
 task/taskfiles        9    # embeds nothing
 infoaccess            9    # embeds nothing
-kbtools               8    # embeds nothing
+kbtools               0    # embeds platform.Base
 ownerwords/progress   8    # embeds triage.Host
 searchindex           8    # embeds platform.Base, platform.Routes
-suggestnext           8    # embeds platform.Base
+suggestnext           0    # embeds platform.Base
 task/routes           8    # embeds platform.Base, platform.Routes
 tonecards             8    # embeds nothing
 infotag               7    # embeds platform.Base, platform.SessionLookup
@@ -84,6 +84,7 @@ inboxtranslate        5    # embeds platform.Base, platform.Routes
 maincompact           5    # embeds nothing
 memoryread            5    # embeds nothing
 task/taskapp          5    # embeds platform.Base
+task/sentinel         5    # embeds platform.Base
 activityread          4    # embeds agentdays.Host
 commandgate           4    # embeds nothing
 entitylinks           3    # embeds platform.Base, platform.Routes

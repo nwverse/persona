@@ -65,7 +65,7 @@ func (tc searchConversationCase) check(t *testing.T) {
 			ID: "item", Text: "Use blue for delivery.", Status: "active", Layer: "fact", SourceRef: tc.ref, SourceRefs: tc.others,
 		}}}}
 	})
-	c := NewWithSync(h, reader, WithCallerAuthority(h), WithSessionPlaces(h.SessionPlaces))
+	c := h.componentWithSync(reader, WithCallerAuthority(h), WithSessionPlaces(h.SessionPlaces))
 	args, err := json.Marshal(map[string]any{"query": "Which color for warehouse delivery?", "kind": kind, "messages": messages})
 	if err != nil {
 		t.Fatal(err)

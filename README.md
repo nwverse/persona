@@ -76,4 +76,4 @@ Open **Settings → Extensions → Extension Market** to install tools from [Per
 
 ## License
 
-[MIT License](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+[MIT License](LICENSE) · [Trademark policy](TRADEMARK.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)

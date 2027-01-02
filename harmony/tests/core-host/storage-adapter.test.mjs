@@ -261,3 +261,207 @@ test('missing or throwing native bindings preserve the real TypeScript cache pat
   assert.equal(warnings.length, 2);
   assert.doesNotMatch(warnings.join(' '), /private|sensitive|hub|work/);
 });
+
+const corruptFaults = {
+  magic(bytes) { const copy = Buffer.from(bytes); copy[0] ^= 1; return copy; },
+  crc(bytes) { const copy = Buffer.from(bytes); copy[9] ^= 1; return copy; },
+  truncated(bytes) { return Buffer.from(bytes.subarray(0, 5)); },
+};
+
+function chatCacheFile(dir) {
+  const chats = join(dir, 'chats');
+  const names = readdirSync(chats).filter(name => name.endsWith('.bin'));
+  assert.equal(names.length, 1, 'one chat cache file');
+  return join(chats, names[0]);
+}
+
+function installSnapshotPacker(t) {
+  const packer = TranscriptModel.snapshotPacker;
+  t.after(() => { TranscriptModel.snapshotPacker = packer; });
+  TranscriptModel.snapshotPacker = async (state, includeTail) => {
+    assert.equal(includeTail, true);
+    return packTranscriptCaches(state);
+  };
+}
+
+async function seedCoreFiles(open, name, env) {
+  const store = await open(name, env);
+  const row = Object.assign(new ResourceRow('s', 'private title', 'session'), {machine:'m', session:'s'});
+  const page = {items:[{id:'a', seq:1, kind:'text', role:'user', text:'secret body'}], history:'epoch', to_seq:1, has_more:false};
+  const repo = {transport:{send() {}}, async call() {return page;}};
+  await new ChatDraftStore(store).saveSessionSnapshot(scope, [row], [], [], () => true, '{"conversation_pins_supported":true}');
+  const model = new TranscriptModel(row, repo, store, target, () => {}, assert.fail);
+  await model.open();
+  await model.close();
+  const rosterText = await store.get(launchKey), tailText = await store.get(chatKey);
+  assert.doesNotMatch(rosterText, /conversation_pins_supported/);
+  await store.flushCoreStorage();
+  const dir = env.path();
+  await store.close();
+  assert.equal(env.handles.size, 0, 'seeded worker closed');
+  assert.ok(existsSync(join(dir, 'manifest.json')));
+  assert.ok(existsSync(join(dir, 'snapshot.bin')));
+  assert.ok(existsSync(chatCacheFile(dir)));
+  return {row, dir, rosterText, tailText};
+}
+
+test('damaged launch and chat cache files are quarantined, fall back to SQLite and recover on the next write', async t => {
+  const open = localStoreDatabase(t);
+  installSnapshotPacker(t);
+  const warnings = [];
+  t.mock.method(console, 'warn', message => warnings.push(message));
+  for (const cache of ['launch', 'chat']) {
+    for (const fault of ['magic', 'crc', 'truncated']) {
+      const env = sandbox(t);
+      const name = `fault-${cache}-${fault}.db`;
+      const { row, dir, rosterText, tailText } = await seedCoreFiles(open, name, env);
+      const launchFile = join(dir, 'snapshot.bin');
+      const chatFile = chatCacheFile(dir);
+      const file = cache === 'launch' ? launchFile : chatFile;
+      const damaged = corruptFaults[fault](readFileSync(file));
+      writeFileSync(file, damaged);
+      const second = await open(name, env);
+      let recovered;
+      try {
+        const original = second.get.bind(second);
+        const misses = [];
+        second.get = async key => { misses.push(key); return original(key); };
+        const start = warnings.length;
+        if (cache === 'launch') {
+          assert.equal(await new ChatDraftStore(second).readSessionSnapshot(scope), rosterText);
+          assert.equal(await second.readCached(chatKey, 'legacy:1:0'), tailText);
+          assert.deepEqual(misses, [launchKey]);
+        } else {
+          assert.equal(await second.readCached(chatKey, 'legacy:1:0'), tailText);
+          assert.equal(await new ChatDraftStore(second).readSessionSnapshot(scope), rosterText);
+          assert.deepEqual(misses, [chatKey]);
+        }
+        assert.equal(warnings.length - start, 1, `${cache}/${fault}: one diagnostic`);
+        assert.doesNotMatch(warnings.slice(start).join(' '), /private|secret|\/|hub|epoch|recovered|fresh/);
+        assert.equal(existsSync(file), false, `${cache}/${fault}: target quarantined`);
+        const quarantine = file + '.corrupt-1';
+        assert.deepEqual(readFileSync(quarantine), damaged, `${cache}/${fault}: quarantine preserves bytes`);
+        if (cache === 'launch') {
+          const nextRow = Object.assign(new ResourceRow('r', 'recovered title', 'session'), {machine:'m', session:'r'});
+          await new ChatDraftStore(second).saveSessionSnapshot(scope, [nextRow], [], [], () => true);
+          await second.flushCoreStorage();
+          recovered = await second.get(launchKey);
+        } else {
+          const nextPage = {items:[{id:'b', seq:1, kind:'text', role:'user', text:'recovered body'}], history:'fresh', to_seq:1, has_more:false};
+          const repo = {transport:{send() {}}, async call() {return nextPage;}};
+          const model = new TranscriptModel(row, repo, second, target, () => {}, assert.fail);
+          await model.open();
+          await model.close();
+          await second.flushCoreStorage();
+          recovered = await second.get(chatKey);
+        }
+        assert.equal(existsSync(quarantine), false, `${cache}/${fault}: quarantine removed`);
+        assert.ok(existsSync(file), `${cache}/${fault}: target rewritten`);
+        assert.equal(readFileSync(file).subarray(0, 8).toString(), 'PCACHE01');
+        assert.ok(existsSync(cache === 'launch' ? chatFile : launchFile), `${cache}/${fault}: other file kept`);
+        assert.doesNotMatch(warnings.slice(start).join(' '), /private|secret|\/|hub|epoch|recovered|fresh/);
+      } finally { await second.close(); }
+      const third = await open(name, env);
+      try {
+        const original = third.get.bind(third);
+        const misses = [];
+        third.get = async key => { misses.push(key); return original(key); };
+        if (cache === 'launch') {
+          assert.equal(await new ChatDraftStore(third).readSessionSnapshot(scope), recovered);
+          assert.equal(await third.readCached(chatKey, 'legacy:1:0'), tailText);
+        } else {
+          assert.equal(await third.readCached(chatKey, 'legacy:1:0'), recovered);
+          assert.equal(await new ChatDraftStore(third).readSessionSnapshot(scope), rosterText);
+        }
+        assert.deepEqual(misses, [], `${cache}/${fault}: cold read uses core files`);
+      } finally { await third.close(); }
+      assert.equal(env.handles.size, 0, `${cache}/${fault}: handles released`);
+    }
+  }
+});
+
+test('newer manifest envelope and content versions are refused without rewriting files and keep SQLite reads intact', async t => {
+  const open = localStoreDatabase(t);
+  installSnapshotPacker(t);
+  for (const field of ['envelope_version', 'content_version']) {
+    const env = sandbox(t);
+    const name = `manifest-${field}.db`;
+    const { row, dir, rosterText, tailText } = await seedCoreFiles(open, name, env);
+    const manifest = join(dir, 'manifest.json');
+    const launchFile = join(dir, 'snapshot.bin');
+    const chatFile = chatCacheFile(dir);
+    const parsed = JSON.parse(readFileSync(manifest, 'utf8'));
+    assert.equal(parsed.scope, scope);
+    assert.equal(parsed.envelope_version, 1);
+    assert.equal(parsed.content_version, 1);
+    assert.equal(typeof parsed.created_by, 'string');
+    const original = readFileSync(manifest, 'utf8');
+    assert.ok(original.includes(`"${field}":1`));
+    writeFileSync(manifest, original.replace(`"${field}":1`, `"${field}":2`));
+    const manifestBytes = readFileSync(manifest);
+    const launchBytes = readFileSync(launchFile);
+    const chatBytes = readFileSync(chatFile);
+    const entries = readdirSync(dir).sort();
+    const chatEntries = readdirSync(join(dir, 'chats')).sort();
+    const second = await open(name, env);
+    try {
+      const originalGet = second.get.bind(second);
+      const misses = [];
+      second.get = async key => { misses.push(key); return originalGet(key); };
+      assert.equal(await new ChatDraftStore(second).readSessionSnapshot(scope), rosterText);
+      assert.equal(await second.readCached(chatKey, 'legacy:1:0'), tailText);
+      assert.deepEqual(misses, [launchKey, chatKey]);
+      const nextRow = Object.assign(new ResourceRow('r', 'newer title', 'session'), {machine:'m', session:'r'});
+      await new ChatDraftStore(second).saveSessionSnapshot(scope, [nextRow], [], [], () => true);
+      const nextPage = {items:[{id:'b', seq:1, kind:'text', role:'user', text:'newer body'}], history:'fresh', to_seq:1, has_more:false};
+      const repo = {transport:{send() {}}, async call() {return nextPage;}};
+      const model = new TranscriptModel(row, repo, second, target, () => {}, assert.fail);
+      await model.open();
+      await model.close();
+      await second.flushCoreStorage();
+    } finally { await second.close(); }
+    assert.deepEqual(readFileSync(manifest), manifestBytes);
+    assert.deepEqual(readFileSync(launchFile), launchBytes);
+    assert.deepEqual(readFileSync(chatFile), chatBytes);
+    assert.deepEqual(readdirSync(dir).sort(), entries);
+    assert.deepEqual(readdirSync(join(dir, 'chats')).sort(), chatEntries);
+    assert.equal(existsSync(launchFile + '.corrupt-1'), false);
+    assert.equal(existsSync(chatFile + '.corrupt-1'), false);
+    assert.equal(env.handles.size, 0, `${field}: handles released`);
+  }
+});
+
+test('interrupted temporary files are removed while committed files and unrelated temporaries remain intact', async t => {
+  const open = localStoreDatabase(t);
+  installSnapshotPacker(t);
+  const env = sandbox(t);
+  const name = 'temps.db';
+  const { dir, rosterText, tailText } = await seedCoreFiles(open, name, env);
+  const manifest = join(dir, 'manifest.json');
+  const launchFile = join(dir, 'snapshot.bin');
+  const chatFile = chatCacheFile(dir);
+  const manifestBytes = readFileSync(manifest);
+  const launchBytes = readFileSync(launchFile);
+  const chatBytes = readFileSync(chatFile);
+  const temps = [join(dir, 'manifest.json.tmp'), join(dir, 'snapshot.bin.tmp'), chatFile + '.tmp'];
+  for (const file of temps) writeFileSync(file, 'partial');
+  const unrelated = [join(dir, 'other.tmp'), join(dir, 'chats', 'unrelated.tmp')];
+  unrelated.forEach((file, index) => writeFileSync(file, `keep-${index}`));
+  const second = await open(name, env);
+  try {
+    const original = second.get.bind(second);
+    const misses = [];
+    second.get = async key => { misses.push(key); return original(key); };
+    assert.equal(await new ChatDraftStore(second).readSessionSnapshot(scope), rosterText);
+    assert.equal(await second.readCached(chatKey, 'legacy:1:0'), tailText);
+    assert.deepEqual(misses, []);
+    assert.ok(env.actions.some(action => action.kind === 'restore_launch'));
+    assert.ok(env.actions.some(action => action.kind === 'open_chat_stored'));
+  } finally { await second.close(); }
+  for (const file of temps) assert.equal(existsSync(file), false, `${file} removed`);
+  unrelated.forEach((file, index) => assert.equal(readFileSync(file, 'utf8'), `keep-${index}`));
+  assert.deepEqual(readFileSync(manifest), manifestBytes);
+  assert.deepEqual(readFileSync(launchFile), launchBytes);
+  assert.deepEqual(readFileSync(chatFile), chatBytes);
+  assert.equal(env.handles.size, 0, 'handles released');
+});

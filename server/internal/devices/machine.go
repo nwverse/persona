@@ -289,7 +289,7 @@ type Machine struct {
 
 func newMachine(d *Devices, cfg MachineConfig) *Machine {
 	m := &Machine{cfg: cfg, d: d, watched: map[string]bool{}, lastSeq: map[string]int{}, kick: make(chan struct{}, 1),
-		timings: defaultTailcatTimings, deployRetry: 2 * time.Second, deployIdleLogEvery: deployIdleLogEvery, deployIdleLogRepeat: deployIdleLogRepeat, reconnectGrace: reconnectGrace,
+		timings: defaultTailcatTimings, deployRetry: 2 * time.Second, deployIdleLogEvery: deployIdleLogEvery, deployIdleLogRepeat: deployIdleLogRepeat, reconnectGrace: defaultReconnectGrace(cfg.Kind),
 		linkUp: make(chan struct{}, 1), first: make(chan struct{}), attWake: make(chan struct{}, 1), storeWait: nodeStoreWait}
 	if d != nil {
 		if floor := d.metrics.activeEpochOf(cfg.ID); floor > 0 {

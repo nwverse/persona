@@ -687,6 +687,42 @@ slowest answer and the stuck ones; a screenshot of each is taken when the page c
 1 second, a stuck answer, a page error, a request leaving the origin, or a conversation not drawn within 30 seconds;
 the last line is the verdict, and a watchdog ends a run that overruns with a timeout verdict.
 
+## Energy profile (idle, background and streaming)
+
+```sh
+cd web && npx vite build --minify false --sourcemap --outDir <dist>   # readable names for attribution
+node e2e/energy-profile.mjs <dist> <artifact-directory> [--compare <second dist>] [--secs 20] [--runs 3]
+  [--only idle,away,stream,hidden,blur,scroll] [--away-wait 75] [--attribute] [--chromium <executable>]
+```
+
+Serves a built bundle itself and opens it in headless Chromium against a synthetic hub: five working Agents, a long
+conversation, and WebSocket frames from the script. Nothing leaves the page's origin. The six scenarios each sample
+`--secs` seconds:
+
+- `idle`: the foreground page with no input while an Agent row changes every 2 s.
+- `away`: the same page after `--away-wait` seconds with no input.
+- `stream`: a reply streaming as a delta every 50 ms, a new item every second and Agent rows changing 4 times a second.
+- `hidden`: the tab covered by another tab and told it is hidden and unfocused.
+- `blur`: the tab shown but its window unfocused.
+- `scroll`: wheeling through the conversation, then switching between two conversations.
+
+Each scenario records, in `results.json`:
+
+- renderer main-thread and per-process CPU time (renderer, GPU, browser)
+- `Performance.getMetrics` deltas
+- `Profiler` top 20 functions by self and total time, mapped through source maps
+- trace counts: BeginMainFrame, frames drawn, Paint, Layerize, style and layout passes, TimerFire and FireAnimationFrame,
+  each attributed to the stack that set it
+- a DOM audit: running and infinite animations and the properties they animate, visible `backdrop-filter` layers and
+  their area, `will-change`
+- the hub requests made
+
+With `--compare`, runs alternate between the two builds in ABBA order, so a busy machine and the run order weigh on both alike, and `compare.md` holds
+the median table. `--attribute` plays one animation group at a time in `idle` to rank what each costs. `--dom-writes`,
+`--timer-sources`, `--invalidations` and `--dump-trace` are for finding causes. They slow the page, so they are not for
+timing. Headless timers are not throttled the way a real background tab's are, so `hidden` timer counts are an upper
+bound.
+
 ## Chat scroll smoothness and main-thread performance guard
 
 ```sh

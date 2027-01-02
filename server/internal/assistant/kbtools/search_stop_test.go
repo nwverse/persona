@@ -27,7 +27,7 @@ func stopSearchHeader(t *testing.T, out string) map[string]any {
 
 func TestSearchToolOnlyUsesCompletedEmptyWording(t *testing.T) {
 	h := newHost(t)
-	c := New(h)
+	c := h.component()
 	ctx := context.Background()
 	const query = "private-query-term"
 	lang := c.host.Lang(ctx)
@@ -101,7 +101,7 @@ func TestScopedSearchEmptyIsIndistinguishableFromCompletedEmpty(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := WithScope(context.Background(), NewScope([]string{"allowed-project"}, nil, nil))
-	out, err := New(h).Tool(ctx, "kb_search", json.RawMessage(`{"query":"CANARY_SCOPE_SECRET"}`))
+	out, err := h.component().Tool(ctx, "kb_search", json.RawMessage(`{"query":"CANARY_SCOPE_SECRET"}`))
 	if err != nil {
 		t.Fatal(err)
 	}

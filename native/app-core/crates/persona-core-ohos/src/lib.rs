@@ -449,6 +449,21 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_task_repositories(input: String) -> Result<String> {
+        persona_core::task_repositories::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_question_review(input: String) -> Result<String> {
+        persona_core::question_review::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_runtime_policy_rotation(input: String) -> Result<String> {
+        persona_core::runtime_policy_rotation::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_todo_counts(input: String) -> Result<String> {
         persona_core::todo_counts::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }

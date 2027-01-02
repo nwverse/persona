@@ -35,7 +35,7 @@ func newAttestationScheduleFixture(t *testing.T, tasks []schedule.Task) (*Compon
 		starts:   &sessionauth.PageRoutineStartBook{},
 		sched:    schedule.New(grantTestScheduleHost{scheduleOn: scheduleOn{st: st}}),
 	}
-	return New(sh), sh, st
+	return New(sh, sh.options()...), sh, st
 }
 
 func TestNonPageRoutineNewSessionAttestationIsAllowed(t *testing.T) {
@@ -126,7 +126,8 @@ func TestNonPageRoutineNewSessionAttestationIsAllowed(t *testing.T) {
 
 	t.Run("session_origin_error_fails_closed_even_for_attested_non_page_routine", func(t *testing.T) {
 		_, sh, _ := newAttestationScheduleFixture(t, tasks)
-		c := New(&failingOriginHost{startingHost: sh, originErr: errors.New("origin store unavailable")})
+		fh := &failingOriginHost{startingHost: sh, originErr: errors.New("origin store unavailable")}
+		c := New(fh, append(sh.options(), WithSessionOrigin(fh.SessionOrigin))...)
 		ctx := sessionauth.WithPageRoutineAttestation(context.Background(), true, "rt_regular_brief")
 
 		_, _, ok, err := c.Of(ctx, "node-a", "sess-new-4")

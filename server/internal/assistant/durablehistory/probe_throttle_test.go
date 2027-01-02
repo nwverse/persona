@@ -53,7 +53,7 @@ func TestPeriodicProbeStaggerAndNoOpFastPath(t *testing.T) {
 		return nil, fmt.Errorf("unexpected call %s", method)
 	})
 
-	c := New(h)
+	c := New(h, h.opts()...)
 	UseClock(c, func() time.Time { return now })
 	c.history.quiet.next = map[string]time.Time{"pc": now.Add(time.Hour)}
 
@@ -190,7 +190,7 @@ func TestSweepCapsPeriodicProbesAndRoundRobins(t *testing.T) {
 		return nil, fmt.Errorf("unexpected call %s", method)
 	})
 
-	c := New(h)
+	c := New(h, h.opts()...)
 	UseClock(c, func() time.Time { return now })
 	c.history.quiet.next = map[string]time.Time{"pc": now.Add(time.Hour)}
 
@@ -276,7 +276,7 @@ func TestSweepCapsUrgentSourceSyncsAndWakes(t *testing.T) {
 		return nil, fmt.Errorf("unexpected call %s", method)
 	})
 
-	c := New(h)
+	c := New(h, h.opts()...)
 	UseClock(c, func() time.Time { return now })
 	c.history.quiet.next = map[string]time.Time{"pc": now.Add(time.Hour)}
 
@@ -377,7 +377,7 @@ func TestForegroundReadDefersBackgroundAndSerializesMachineBG(t *testing.T) {
 		return nil, fmt.Errorf("unexpected call %s", method)
 	})
 
-	c := New(h)
+	c := New(h, h.opts()...)
 	UseClock(c, func() time.Time { return now })
 	// Quiet scan is immediately due so we can verify foreground skips it.
 	c.history.quiet.next = map[string]time.Time{"pc": now.Add(-time.Second)}
@@ -497,7 +497,7 @@ func TestForegroundReadDefersBackgroundAndSerializesMachineBG(t *testing.T) {
 		}
 		return nil, fmt.Errorf("unexpected call %s", method)
 	})
-	c2 := New(h2)
+	c2 := New(h2, h2.opts()...)
 	UseClock(c2, func() time.Time { return now })
 	s1 := proto.Session{SessionID: "bg-1", Assistant: true, Status: proto.StatusWorking, Rev: 1}
 	s2 := proto.Session{SessionID: "bg-2", Assistant: true, Status: proto.StatusWorking, Rev: 1}
@@ -567,7 +567,7 @@ func TestExponentialRetryAndMachineTimeoutCircuitBreaker(t *testing.T) {
 		return nil, fmt.Errorf("unexpected call %s %s", target, method)
 	})
 
-	c := New(h)
+	c := New(h, h.opts()...)
 	UseClock(c, func() time.Time { return now })
 	c.history.quiet.next = map[string]time.Time{
 		"slow-pc": now.Add(-time.Second),
@@ -723,7 +723,7 @@ func TestGenerationChangeRescanAndConflictProtection(t *testing.T) {
 		return nil, fmt.Errorf("unexpected call %s", method)
 	})
 
-	c := New(h)
+	c := New(h, h.opts()...)
 	UseClock(c, func() time.Time {
 		mu.Lock()
 		defer mu.Unlock()
