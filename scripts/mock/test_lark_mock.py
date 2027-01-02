@@ -1,6 +1,8 @@
 """The mock hub's Feishu chat lists decode in the app: every chat carries the keys the app's LarkConversation requires,
 which the hub always sends (server/internal/lark/feed.go, no omitempty). Settings › Translation › Lark chats failed with "The data couldn't be read
 because it is missing." on the mock while they were missing."""
+import gc
+import http.client
 import json
 import os
 from pathlib import Path
@@ -9,13 +11,16 @@ import runpy
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import warnings
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.error import URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_process
@@ -27,6 +32,25 @@ REQUIRED = {"id", "name", "is_group", "unread", "at_me", "muted", "preview", "is
 STARTUP_TIMEOUT_SECONDS = 30
 # Reaping the hub after SIGTERM/SIGKILL can also be slow on a loaded runner.
 STOP_TIMEOUT_SECONDS = 15
+# A single probe/request must not hang past the runner's scheduling stall; the startup deadline still bounds the loop.
+HEALTH_PROBE_TIMEOUT_SECONDS = 5
+REQUEST_TIMEOUT_SECONDS = 15
+# A steady hub can still reset a connection while the runner is stalled; retry the read-only calls a few times.
+GET_ATTEMPTS = 3
+GET_RETRY_DELAY_SECONDS = 0.2
+
+# Loopback probes never go through http_proxy/HTTP_PROXY: a shell or CI egress proxy cannot reach the mock's
+# ephemeral port, so the hub is listening while every health probe fails and startup times out (#53587).
+OPENER = build_opener(ProxyHandler({}))
+TRANSIENT_ERRORS = (URLError, TimeoutError, OSError, http.client.HTTPException)
+
+
+def _close_error(exc):
+    # urllib attaches an HTTPError's response as the exception itself; close it so the socket does not leak a
+    # ResourceWarning when a probe is retried.
+    close = getattr(exc, "close", None)
+    if callable(close):
+        close()
 
 
 class MockHub:
@@ -38,8 +62,8 @@ class MockHub:
         # self-deleting NamedTemporaryFile a second time; stop() removes it (#32412).
         self.log = tempfile.NamedTemporaryFile(prefix="lark-mock-", suffix=".log", delete=False)
         # -u: with -I the PYTHONUNBUFFERED env var is ignored, and a buffered port line would only appear once the
-        # process flushes (#52641).
-        self.process = subprocess.Popen(["python3", "-I", "-u", str(Path(__file__).with_name("mock_hub.py"))],
+        # process flushes (#52641). sys.executable keeps the interpreter the test itself runs under.
+        self.process = subprocess.Popen([sys.executable, "-I", "-u", str(Path(__file__).with_name("mock_hub.py"))],
                                         env=dict(os.environ, **env, PORT="0"), stdout=self.log, stderr=self.log)
         self.port = None
         try:
@@ -61,10 +85,11 @@ class MockHub:
                 self.port = int(found.group(1)) if found else None
             if self.port is not None:
                 try:
-                    with urlopen(self.url("/api/v1/health"), timeout=1):
-                        return
-                except (URLError, TimeoutError):
-                    pass
+                    with OPENER.open(self.url("/api/v1/health"), timeout=HEALTH_PROBE_TIMEOUT_SECONDS) as response:
+                        response.read()
+                    return
+                except TRANSIENT_ERRORS as exc:
+                    _close_error(exc)
             time.sleep(0.1)
         raise RuntimeError("mock hub startup timed out after %d s: %s"
                            % (STARTUP_TIMEOUT_SECONDS, self.output()[-2000:]))
@@ -76,8 +101,23 @@ class MockHub:
         return f"http://127.0.0.1:{self.port}{path}"
 
     def get(self, path):
-        with urlopen(self.url(path), timeout=3) as response:
-            return json.load(response)
+        # /api/v1/ GETs are read-only fixture reads and safe to replay. /mock/ control endpoints may mutate state
+        # (e.g. /mock/lark_churn starts another churn run), so a response lost after server-side processing must not
+        # trigger a second call (#53587 review).
+        url = self.url(path)
+        attempts = GET_ATTEMPTS if path.startswith("/api/v1/") else 1
+        last_error = None
+        for attempt in range(attempts):
+            try:
+                with OPENER.open(url, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+                    return json.load(response)
+            except TRANSIENT_ERRORS as exc:
+                last_error = exc
+                _close_error(exc)
+                if attempt + 1 < attempts:
+                    time.sleep(GET_RETRY_DELAY_SECONDS)
+        raise RuntimeError("mock hub request failed after %d attempt(s): %s: %s"
+                           % (attempts, path, last_error)) from last_error
 
     def stop(self):
         # A loaded runner can take longer than the default five seconds to reap the hub after SIGTERM/SIGKILL;
@@ -196,9 +236,16 @@ class LarkChatListTests(unittest.TestCase):
 class LarkTopicGroupTests(unittest.TestCase):
     """MOCK_LARK_TOPIC=1 (#1087): the topic group the topic cards are drawn from."""
 
-    def setUp(self):
-        self.hub = MockHub(MOCK_LARK_TOPIC="1")
-        self.addCleanup(self.hub.stop)
+    @classmethod
+    def setUpClass(cls):
+        # The first three tests only read the same MOCK_LARK_TOPIC=1 hub; share one process instead of spawning a fresh
+        # interpreter per test, which starves startup on contended CI runners (#53587). Tests that need other switches
+        # start their own hubs below.
+        cls.hub = MockHub(MOCK_LARK_TOPIC="1")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.hub.stop()
 
     def test_the_topic_group_lists_its_topics(self):
         chat = next(c for c in self.hub.get("/api/v1/lark/conversations")["conversations"] if c["id"] == "f4")
@@ -309,10 +356,92 @@ class LarkMeasuringTests(unittest.TestCase):
         start = time.monotonic()
         request = Request(hub.url("/api/v1/lark/conversations/f3/messages"), data=json.dumps({"text": "快"}).encode(),
                           headers={"Content-Type": "application/json", "Authorization": "Bearer mock"})
-        with urlopen(request, timeout=3) as response:
+        with OPENER.open(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
             self.assertTrue(json.load(response)["message_id"])
         self.assertLess(time.monotonic() - start, 2)
         self.assertEqual(hub.get("/mock/lark_send_delay"), {"seconds": 3.0}, "no s puts the start value back")
+
+
+class MockHubLoopbackTests(unittest.TestCase):
+    """The startup helper probes loopback directly and retries transient errors without leaking sockets (#53587)."""
+
+    def _start_server(self, fail_times, payload=None):
+        self.requests = 0
+        self.statuses = []
+        test = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                test.requests += 1
+                if test.requests <= fail_times:
+                    test.statuses.append(500)
+                    self.send_error(500)
+                    return
+                test.statuses.append(200)
+                body = json.dumps(payload or {"ok": True}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def _hub_with_port(self, port, parse_from_log=False):
+        log = tempfile.NamedTemporaryFile(prefix="lark-mock-unit-", suffix=".log", delete=False)
+        log.write(("mock hub on 127.0.0.1:%d\n" % port).encode())
+        log.close()
+        self.addCleanup(lambda: Path(log.name).unlink(missing_ok=True))
+        hub = MockHub.__new__(MockHub)
+        hub.log = log
+        # wait_ready parses the port line itself; get() expects the port it already has.
+        hub.port = None if parse_from_log else port
+        hub.process = SimpleNamespace(poll=lambda: None)
+        return hub
+
+    def test_wait_ready_bypasses_proxy_and_retries_error_responses(self):
+        server = self._start_server(fail_times=2)
+        hub = self._hub_with_port(server.server_address[1], parse_from_log=True)
+        proxy_env = {"http_proxy": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9",
+                     "https_proxy": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9",
+                     "no_proxy": "", "NO_PROXY": ""}
+        with patch.dict(os.environ, proxy_env):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                hub.wait_ready()
+                gc.collect()
+        # Two 500 probes are retried; a stalled runner can also drop a loopback attempt, so do not pin the total count.
+        self.assertEqual(self.statuses[:2], [500, 500])
+        self.assertEqual(self.statuses[-1], 200)
+        self.assertFalse([w for w in caught if issubclass(w.category, ResourceWarning)],
+                         [str(w.message) for w in caught])
+
+    def test_get_retries_transient_errors_and_parses_json(self):
+        server = self._start_server(fail_times=1, payload={"ok": True})
+        hub = self._hub_with_port(server.server_address[1])
+        with patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:9", "no_proxy": ""}):
+            self.assertEqual(hub.get("/api/v1/health"), {"ok": True})
+        self.assertEqual(self.statuses[0], 500)
+        self.assertEqual(self.statuses[-1], 200)
+        self.assertLessEqual(self.requests, GET_ATTEMPTS)
+
+    def test_mock_control_endpoints_are_not_retried(self):
+        # /mock/lark_churn mutates the fixture; replaying it after a lost response would add a second run.
+        server = self._start_server(fail_times=1)
+        hub = self._hub_with_port(server.server_address[1])
+        with patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:9", "no_proxy": ""}):
+            with self.assertRaises(RuntimeError):
+                hub.get("/mock/lark_churn?feed=f3&n=3&ms=50&new=1")
+        self.assertEqual(self.requests, 1)
 
 
 if __name__ == "__main__":
