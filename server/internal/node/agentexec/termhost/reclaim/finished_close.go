@@ -101,9 +101,10 @@ func (a Automatic) Round(ctx context.Context, now time.Time) []string {
 		return nil // no engine answered: nothing is closed this round
 	}
 	herdrMarks := n.reconcileHerdrTabMarks(ctx)
+	herdrWorktreeMarks := n.reconcileHerdrWorktreeMarks(ctx)
 	var closed []string
 	seen := map[string]bool{}
-	for _, c := range n.finishedPanes(start, "", herdrMarks) {
+	for _, c := range n.finishedPanes(start, "", herdrMarks, herdrWorktreeMarks) {
 		seen[c.p.PaneID] = true
 		screen, state := n.finishedAtRest(ctx, c)
 		n.mu.Lock()
@@ -130,7 +131,7 @@ func (a Automatic) Round(ctx context.Context, now time.Time) []string {
 		if state != restAtRest || !had || clock.screen != screen || idle < minimum {
 			continue
 		}
-		if a.closeFinishedPane(ctx, c, screen, herdrMarks, idle) {
+		if a.closeFinishedPane(ctx, c, screen, herdrMarks, herdrWorktreeMarks, idle) {
 			closed = append(closed, c.p.PaneID)
 		}
 	}
@@ -155,6 +156,11 @@ func (a Automatic) Round(ctx context.Context, now time.Time) []string {
 	for pane := range n.book.herdrTabMarks {
 		if !inFreshLayout(v, pane, start) {
 			delete(n.book.herdrTabMarks, pane)
+		}
+	}
+	for pane := range n.book.herdrWorktreeMarks {
+		if !inFreshLayout(v, pane, start) {
+			delete(n.book.herdrWorktreeMarks, pane)
 		}
 	}
 	n.mu.Unlock()
@@ -201,7 +207,7 @@ func inFreshLayout(v panes.View, pane string, since time.Time) bool {
 // shell of a worktree the assistant made for an Agent (WorktreeToken, #10624) is one too, once every other
 // pane of its workspace is such a terminal (or another such shell): never while an Agent, or anything the user
 // opened, is still in that workspace.
-func (n Flow) finishedPanes(since time.Time, only string, herdrMarks map[string]string) []finishedPane {
+func (n Flow) finishedPanes(since time.Time, only string, herdrMarks map[string]string, herdrWorktreeMarks map[string]bool) []finishedPane {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	v := n.panes.View()
@@ -229,7 +235,7 @@ func (n Flow) finishedPanes(since time.Time, only string, herdrMarks map[string]
 			}
 			if c, ok := n.finishedAgentPaneLocked(v, h, p, inUse, herdrMarks); ok {
 				agentDone[p.PaneID] = c
-			} else if n.worktreeShellLocked(v, p, marks, inUse) {
+			} else if n.worktreeShellLocked(v, p, marks, inUse, herdrWorktreeMarks) {
 				roots = append(roots, p)
 			}
 		}
@@ -304,7 +310,7 @@ func (n Flow) finishedAgentPaneLocked(v panes.View, h host.Host, p host.Agent, i
 
 // worktreeShellLocked: p is the first shell of an Agent's worktree (markWorktreeShell), with no Agent in it, not
 // bound to a session and nobody watching it. n.mu held.
-func (n Flow) worktreeShellLocked(v panes.View, p host.Agent, marks bool, inUse map[string]bool) bool {
+func (n Flow) worktreeShellLocked(v panes.View, p host.Agent, marks bool, inUse map[string]bool, herdrWorktreeMarks map[string]bool) bool {
 	if p.Agent != "" || inUse[p.PaneID] || v.Session(p.PaneID) != "" || n.terms.Of(n.prefix+p.PaneID) != nil {
 		return false
 	}
@@ -312,7 +318,7 @@ func (n Flow) worktreeShellLocked(v panes.View, p host.Agent, marks bool, inUse 
 		return false
 	}
 	if marks {
-		return p.Tokens[WorktreeToken] != "" && p.Tokens[TabToken] == ""
+		return (p.Tokens[WorktreeToken] != "" || herdrWorktreeMarks[p.PaneID]) && p.Tokens[TabToken] == ""
 	}
 	return n.book.agentRoots[p.PaneID]
 }
@@ -368,7 +374,7 @@ func (n Flow) finishedAtRest(ctx context.Context, c finishedPane) (screen [32]by
 // closeFinishedPane closes c's pane when, under its session's recovery lock (a Resume holds it while it picks the kept
 // shell) and on a fresh snapshot of its host, it is still a finished Agent's terminal showing screen. A lock held now
 // or a failed close leaves it for a later round.
-func (a Automatic) closeFinishedPane(ctx context.Context, c finishedPane, screen [32]byte, herdrMarks map[string]string, idle time.Duration) bool {
+func (a Automatic) closeFinishedPane(ctx context.Context, c finishedPane, screen [32]byte, herdrMarks map[string]string, herdrWorktreeMarks map[string]bool, idle time.Duration) bool {
 	n := a.flow
 	if nodeclient.ValidSessionID(c.id) {
 		release, ok := n.directory.Recovery().TryTake(c.id)
@@ -385,7 +391,7 @@ func (a Automatic) closeFinishedPane(ctx context.Context, c finishedPane, screen
 		}
 		defer unlock()
 		closed, err := n.closeStoppedOrca(ctx, h, c.id, c.p.PaneID, st, func() error {
-			if current, ok := n.finishedOrcaScreen(ctx, h, c.id, c.p.PaneID, st); !ok || current != screen || len(n.finishedPanes(time.Time{}, c.p.PaneID, nil)) != 1 {
+			if current, ok := n.finishedOrcaScreen(ctx, h, c.id, c.p.PaneID, st); !ok || current != screen || len(n.finishedPanes(time.Time{}, c.p.PaneID, nil, nil)) != 1 {
 				return orca.TerminalChangedRefusal()
 			}
 			return nil
@@ -409,7 +415,7 @@ func (a Automatic) closeFinishedPane(ctx context.Context, c finishedPane, screen
 	if err := n.inventory.RefreshHostInventory(ctx, false, c.h); err != nil {
 		return false
 	}
-	again := n.finishedPanes(start, c.p.PaneID, herdrMarks)
+	again := n.finishedPanes(start, c.p.PaneID, herdrMarks, herdrWorktreeMarks)
 	if len(again) != 1 {
 		return false // an Agent, a viewer or a start came in the meantime, or the pane is gone
 	}
@@ -430,7 +436,7 @@ func (a Automatic) closeFinishedPane(ctx context.Context, c finishedPane, screen
 		if err := n.inventory.RefreshHostInventory(ctx, false, c.h); err != nil {
 			return false
 		}
-		again = n.finishedPanes(start, p.PaneID, herdrMarks)
+		again = n.finishedPanes(start, p.PaneID, herdrMarks, herdrWorktreeMarks)
 		if len(again) != 1 || again[0].id != c.id || again[0].p.TabID != p.TabID ||
 			again[0].p.WorkspaceID != p.WorkspaceID {
 			return false
@@ -445,6 +451,7 @@ func (a Automatic) closeFinishedPane(ctx context.Context, c finishedPane, screen
 			n.mu.Lock()
 			delete(n.book.finishedSince, p.PaneID)
 			delete(n.book.herdrTabMarks, p.PaneID)
+			delete(n.book.herdrWorktreeMarks, p.PaneID)
 			n.mu.Unlock()
 			return false
 		}
@@ -470,6 +477,7 @@ func (a Automatic) closeFinishedPane(ctx context.Context, c finishedPane, screen
 		delete(n.book.agentTerms, p.PaneID)
 		delete(n.book.agentRoots, p.PaneID)
 		delete(n.book.herdrTabMarks, p.PaneID)
+		delete(n.book.herdrWorktreeMarks, p.PaneID)
 	}
 	n.mu.Unlock()
 	log.Printf("finished terminal %s (session %s): closed after its grace period", p.PaneID, c.id)

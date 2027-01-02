@@ -6,12 +6,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/agentdesc"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
@@ -196,8 +198,13 @@ func (n Flow) describeOccupant(ctx context.Context, hh herdrTerminal, target cla
 		return o, true, nil
 	}
 	for _, fp := range foreground {
-		name := strings.TrimPrefix(filepath.Base(classic.HerdrProcessName(fp)), "-")
-		if name == "" || host.ShellProgram(name) || fp.PID <= 0 {
+		rawName := classic.HerdrProcessName(fp)
+		name := strings.TrimPrefix(filepath.Base(rawName), "-")
+		isShell := host.ShellProgram(name)
+		if runtime.GOOS == "windows" {
+			isShell = termhost.IsWindowsShellProgram(rawName)
+		}
+		if name == "" || isShell || fp.PID <= 0 {
 			continue
 		}
 		o.kind, o.program, o.process = occupantCommand, name, processMark(fp.PID)

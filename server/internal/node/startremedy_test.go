@@ -22,8 +22,7 @@ func keptByAQuestion(t *testing.T, n *Node, f *fakeHerdr, home string) {
 	}
 }
 
-// What the remedying main conversation types (#2570) goes only into a failed start's kept tab, while no agent runs
-// there, and only a short answer: text as is, then the keys.
+// Remedying input (#2570) goes only into a failed start's kept tab while idle, with bounded length and key count.
 func TestStartKeysGoOnlyIntoAKeptTab(t *testing.T) {
 	useSignedInClaudeProbe(t)
 	withPaneShell(t, "/bin/zsh")
@@ -39,13 +38,12 @@ func TestStartKeysGoOnlyIntoAKeptTab(t *testing.T) {
 		t.Errorf("typed %v", got)
 	}
 	for _, tc := range []struct {
-		name   string
-		params map[string]any
-		code   string
+		name, code string
+		params     map[string]any
 	}{
-		{"another pane", map[string]any{"pane": "w1:p9", "keys": []string{"y"}}, "start_tab_gone"},
-		{"a long text", map[string]any{"pane": "w1:p2", "text": strings.Repeat("y", 33)}, "too_large"},
-		{"too many keys", map[string]any{"pane": "w1:p2", "keys": []string{"a", "b", "c", "d", "e", "f", "g", "h", "i"}}, "too_large"},
+		{"another pane", "start_tab_gone", map[string]any{"pane": "w1:p9", "keys": []string{"y"}}},
+		{"a long text", "too_large", map[string]any{"pane": "w1:p2", "text": strings.Repeat("y", 33)}},
+		{"too many keys", "too_large", map[string]any{"pane": "w1:p2", "keys": []string{"a", "b", "c", "d", "e", "f", "g", "h", "i"}}},
 	} {
 		if _, err := request(t, n, "start.keys", tc.params); runtimeextras.RPCCode(err) != tc.code {
 			t.Errorf("%s: %v", tc.name, err)
@@ -57,8 +55,7 @@ func TestStartKeysGoOnlyIntoAKeptTab(t *testing.T) {
 	}
 }
 
-// A start named with in_pane runs in that kept tab instead of opening another, and takes it over: it is no longer
-// kept. A pane that is not kept gets a new tab.
+// A start with in_pane reuses that kept tab, refreshes its persona_tab mark, and unkeeps it; any other pane opens a new tab.
 func TestStartInAKeptTab(t *testing.T) {
 	useSignedInClaudeProbe(t)
 	withPaneShell(t, "/bin/zsh")
@@ -73,6 +70,9 @@ func TestStartInAKeptTab(t *testing.T) {
 	}
 	if got := sent(f, "w1:p2"); len(got) != 1 {
 		t.Errorf("typed %q into the kept tab", got)
+	}
+	if marks := f.trace("pane.report_metadata"); len(marks) != 2 || marks[0] == marks[1] || !strings.Contains(marks[1], `"pane_id":"w1:p2"`) {
+		t.Errorf("kept tab persona_tab not refreshed for retry: %v", marks)
 	}
 	n.mu.Lock()
 	kept := n.sessionLaunch.Kept("w1:p2")

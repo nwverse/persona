@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -382,6 +383,10 @@ func (h *Host) PaneForegroundArgv(ctx context.Context, pane host.PaneRef) ([][]s
 // not running a script or -c command, and when herdr reports a live shell PID on this machine it has no background or
 // stopped child processes.
 func (h *Host) PaneShellAtRest(ctx context.Context, pane host.PaneRef) (bool, error) {
+	return h.paneShellAtRest(ctx, pane, runtime.GOOS == "windows")
+}
+
+func (h *Host) paneShellAtRest(ctx context.Context, pane host.PaneRef, windows bool) (bool, error) {
 	t, err := h.Target(ctx, pane.ID)
 	if err != nil {
 		return false, err
@@ -390,11 +395,14 @@ func (h *Host) PaneShellAtRest(ctx context.Context, pane host.PaneRef) (bool, er
 	if err != nil {
 		return false, HerdrPaneError(err)
 	}
+	if windows {
+		return h.windowsPaneShellAtRest(ctx, t.c, shellPID, foreground)
+	}
 	if len(foreground) == 0 {
 		return false, nil
 	}
 	for _, p := range foreground {
-		if !shellProgram(HerdrProcessName(p)) {
+		if !shellProgramForOS(HerdrProcessName(p), false) {
 			return false, nil
 		}
 		if len(p.Argv) > 1 && hostproc.ShellRunsCommand(p.Argv) {
@@ -402,29 +410,121 @@ func (h *Host) PaneShellAtRest(ctx context.Context, pane host.PaneRef) (bool, er
 		}
 	}
 	if shellPID > 1 {
-		translated, ok := h.deps.translatePID(t.c, shellPID)
+		return h.shellChildrenAtRest(ctx, t.c, shellPID)
+	}
+	return true, nil
+}
+
+// windowsPaneShellAtRest verifies every reported shell and ConPTY console host
+// helper against the local process table, failing closed if any PID is missing,
+// cannot be verified, is no longer a shell/helper, or owns any non-helper child.
+func (h *Host) windowsPaneShellAtRest(ctx context.Context, c *herdr.Client, shellPID int, foreground []herdr.Process) (bool, error) {
+	var shellPIDs []int
+	var helperPIDs []int
+	if shellPID > 1 {
+		shellPIDs = append(shellPIDs, shellPID)
+	}
+	if len(foreground) > 0 {
+		hasShell := false
+		for _, p := range foreground {
+			name := HerdrProcessName(p)
+			if windowsConsoleHelper(name) {
+				if p.PID <= 1 {
+					return false, nil
+				}
+				if !slices.Contains(helperPIDs, p.PID) {
+					helperPIDs = append(helperPIDs, p.PID)
+				}
+				continue
+			}
+			if !shellProgramForOS(name, true) {
+				return false, nil
+			}
+			if len(p.Argv) > 1 && hostproc.ShellRunsCommand(p.Argv) {
+				return false, nil
+			}
+			hasShell = true
+			if p.PID <= 1 && (shellPID <= 1 || len(foreground) > 1) {
+				return false, nil
+			}
+			if p.PID > 1 && !slices.Contains(shellPIDs, p.PID) {
+				shellPIDs = append(shellPIDs, p.PID)
+			}
+		}
+		if !hasShell {
+			return false, nil
+		}
+	}
+	if len(shellPIDs) == 0 {
+		return false, nil
+	}
+	readProcs := h.listProcs
+	if readProcs == nil {
+		readProcs = h.deps.procLister
+	}
+	if readProcs == nil {
+		return false, nil
+	}
+	procs, err := readProcs(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, rawPID := range shellPIDs {
+		pid, ok := h.deps.translateOne(c, rawPID)
 		if !ok {
 			return false, nil
 		}
-		shellPID = translated
-		readProcs := h.listProcs
-		if readProcs == nil {
-			readProcs = h.deps.procLister
+		pr, alive := procs[pid]
+		if !alive || !shellProgramForOS(pr.Cmd(), true) {
+			return false, nil
 		}
-		if readProcs == nil {
-			readProcs = func(context.Context) (map[int]hostproc.Proc, error) {
-				return map[int]hostproc.Proc{}, nil
+		for childPID, child := range procs {
+			if childPID != pid && child.PPID() == pid && !idleShellChild(procs, childPID, child, true) {
+				return false, nil
 			}
 		}
-		procs, err := readProcs(ctx)
-		if err != nil {
-			return false, err
+	}
+	for _, rawPID := range helperPIDs {
+		pid, ok := h.deps.translateOne(c, rawPID)
+		if !ok {
+			return false, nil
 		}
-		if _, shellAlive := procs[shellPID]; shellAlive {
-			for pid, pr := range procs {
-				if pid != shellPID && pr.PPID() == shellPID && !shellPromptHelper(pr.Cmd()) {
-					return false, nil
-				}
+		pr, alive := procs[pid]
+		if !alive || !windowsConsoleHelper(pr.Cmd()) {
+			return false, nil
+		}
+		for childPID, child := range procs {
+			if childPID != pid && child.PPID() == pid {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
+func (h *Host) shellChildrenAtRest(ctx context.Context, c *herdr.Client, shellPID int) (bool, error) {
+	translated, ok := h.deps.translateOne(c, shellPID)
+	if !ok {
+		return false, nil
+	}
+	shellPID = translated
+	readProcs := h.listProcs
+	if readProcs == nil {
+		readProcs = h.deps.procLister
+	}
+	if readProcs == nil {
+		readProcs = func(context.Context) (map[int]hostproc.Proc, error) {
+			return map[int]hostproc.Proc{}, nil
+		}
+	}
+	procs, err := readProcs(ctx)
+	if err != nil {
+		return false, err
+	}
+	if _, shellAlive := procs[shellPID]; shellAlive {
+		for pid, pr := range procs {
+			if pid != shellPID && pr.PPID() == shellPID && !idleShellChild(procs, pid, pr, false) {
+				return false, nil
 			}
 		}
 	}

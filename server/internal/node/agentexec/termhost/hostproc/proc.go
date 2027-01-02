@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 )
 
 // Proc is one process: its parent and its controlling terminal ("" when none).
@@ -110,9 +111,20 @@ func AgentBelow(procs map[int]Proc, children map[int][]int, pid int) int {
 
 // ShellRunsCommand reports whether argv is a shell executing a script or -c
 // command rather than running as an interactive prompt (for example
-// "bash /path/to/wrapper" or "sh -c 'claude ...'").
+// "bash /path/to/wrapper", "sh -c 'claude ...'", or "pwsh.exe -Command ...").
 func ShellRunsCommand(argv []string) bool {
 	if len(argv) <= 1 {
+		return false
+	}
+	switch termhost.NormalizeShellName(argv[0]) {
+	case "pwsh", "powershell":
+		return powerShellRunsCommand(argv[1:])
+	case "cmd":
+		for _, arg := range argv[1:] {
+			if arg != "" {
+				return true
+			}
+		}
 		return false
 	}
 	args := argv[1:]
@@ -147,6 +159,34 @@ func ShellRunsCommand(argv []string) bool {
 			continue
 		}
 		return true
+	}
+	return false
+}
+
+// powerShellRunsCommand parses PowerShell/pwsh arguments with a fail-closed
+// allowlist of interactive-only startup flags. Any command, file, encoded
+// command, non-interactive flag, positional script, or unrecognized flag is
+// treated as running a command.
+func powerShellRunsCommand(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "" {
+			continue
+		}
+		switch strings.ToLower(arg) {
+		case "-nologo", "-noprofile", "-noexit", "-interactive", "-login", "-l", "-sta", "-mta":
+			continue
+		case "-workingdirectory", "-wd", "-executionpolicy", "-ep", "-windowstyle",
+			"-settingsfile", "-configurationname", "-custompipename",
+			"-inputformat", "-outputformat", "-version":
+			if i+1 >= len(args) || args[i+1] == "" {
+				return true
+			}
+			i++
+			continue
+		default:
+			return true
+		}
 	}
 	return false
 }

@@ -88,6 +88,10 @@ func (s *Space) ID() string { return s.id }
 
 func (s *Space) SetLabel(label string) { s.label = label }
 
-func (s *Space) Adopt() { s.adopted = true }
+func (s *Space) Adopt() {
+	if s != nil {
+		s.adopted = true
+	}
+}
 
 func (s *Space) Adopted() bool { return s.adopted }

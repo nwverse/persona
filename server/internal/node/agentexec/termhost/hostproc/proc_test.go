@@ -77,6 +77,28 @@ func TestShellRunsCommand(t *testing.T) {
 		{[]string{"/bin/bash", "-o", "vi", "-i"}, false},
 		{[]string{"bash", "-s", "arg1"}, false},
 		{[]string{"bash", "--"}, false},
+		// Windows PowerShell / PowerShell 7 interactive startup flags must not be
+		// mistaken for POSIX -c or a script path.
+		{[]string{"pwsh.exe"}, false},
+		{[]string{`C:\Program Files\PowerShell\7\pwsh.exe`, "-NoLogo"}, false},
+		{[]string{`C:\Program Files\PowerShell\7\pwsh.exe`, "-NoLogo", "-Interactive"}, false},
+		{[]string{`C:\Program Files\PowerShell\7\pwsh.exe`, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass"}, false},
+		{[]string{`C:\Program Files\PowerShell\7\pwsh.exe`, "-WorkingDirectory", `C:\work\repo`, "-WindowStyle", "Normal"}, false},
+		{[]string{`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`, "-NoExit", "-NoLogo"}, false},
+		// PowerShell command/script/non-interactive/unknown invocations remain busy (fail-closed).
+		{[]string{"pwsh.exe", "-Command", "Write-Host hi"}, true},
+		{[]string{"pwsh.exe", "-c", "sleep 10"}, true},
+		{[]string{"pwsh.exe", "-File", "run.ps1"}, true},
+		{[]string{"pwsh.exe", "-f", "run.ps1"}, true},
+		{[]string{"pwsh.exe", "-EncodedCommand", "ZQBjAGgAbwA="}, true},
+		{[]string{"pwsh.exe", "-NonInteractive"}, true},
+		{[]string{"pwsh.exe", "script.ps1"}, true},
+		{[]string{"pwsh.exe", "-ExecutionPolicy"}, true},
+		{[]string{"pwsh.exe", "-UnknownFlag"}, true},
+		// cmd.exe is interactive only with no command arguments.
+		{[]string{"cmd.exe"}, false},
+		{[]string{`C:\Windows\System32\cmd.exe`, "/C", "dir"}, true},
+		{[]string{`C:\Windows\System32\cmd.exe`, "/K", "echo hi"}, true},
 	} {
 		if got := hostproc.ShellRunsCommand(tc.argv); got != tc.want {
 			t.Errorf("ShellRunsCommand(%q) = %v, want %v", tc.argv, got, tc.want)

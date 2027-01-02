@@ -408,9 +408,7 @@ func (p handoffCatalog) Restore(ctx context.Context, id string) error {
 func (n *Node) newTab(ctx context.Context, launch host.Launcher, cwd, ws, tabName, id string) (*host.Created, error) {
 	ts := taskSpaceIn(ctx, launch)
 	if c := adoptedPane(ctx); c != nil { // "Run Agent Here": the pane the user picked, not a new tab (panes_actions.go)
-		if ts != nil {
-			ts.Adopt()
-		}
+		ts.Adopt()
 		if a, ok := launch.(paneAdopter); ok {
 			if err := a.AdoptPane(ctx, c.Pane, cwd); err != nil {
 				return nil, err
@@ -419,8 +417,9 @@ func (n *Node) newTab(ctx context.Context, launch host.Launcher, cwd, ws, tabNam
 		return c, nil
 	}
 	if c, err := startflow.ClaimOf(ctx).Tab(ctx); err != nil || c != nil { // a failed start's kept tab (startremedy.go)
-		if ts != nil {
-			ts.Adopt()
+		ts.Adopt()
+		if err == nil {
+			n.reclaimer().MarkTab(ctx, launch, c.Pane, id)
 		}
 		return c, err
 	}
