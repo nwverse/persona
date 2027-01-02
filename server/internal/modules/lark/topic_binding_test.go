@@ -57,8 +57,8 @@ func TestTopicBindingForSessionPrefersCanonicalTopicKeyOverRootAlias(t *testing.
 	}
 
 	legacy := map[string]*assistantwire.ChatThread{"oc_g/om_123": personaThread("server", "space-1", now)}
-	if _, thread, ok := assistantwire.TopicBindingForSession(legacy, "server", "space-1", now, botThreadsKeepFor); !ok || thread != "om_123" {
-		t.Fatalf("legacy root binding = %q, %v", thread, ok)
+	if _, _, ok := assistantwire.TopicBindingForSession(legacy, "server", "space-1", now, botThreadsKeepFor); ok {
+		t.Fatal("an om_-only legacy root must fail closed for background delivery")
 	}
 }
 
@@ -136,16 +136,34 @@ func TestTopicBindingForSessionCanonicalIsAuthoritativeOverRoots(t *testing.T) {
 	}
 }
 
-func TestTopicBindingForSessionRootNotSuppressedByOtherSessionsCanonical(t *testing.T) {
+func TestTopicBindingForSessionRootOnlyFailsClosed(t *testing.T) {
+	now := time.Unix(1000, 0)
+	// A legacy om_ root for the session is never an accepted background destination, even with no canonical key.
+	sessions := map[string]*assistantwire.ChatThread{
+		"oc_g/om_b": personaThread("server", "space-1", now.Add(-time.Hour)),
+	}
+	if _, _, ok := assistantwire.TopicBindingForSession(sessions, "server", "space-1", now, botThreadsKeepFor); ok {
+		t.Fatal("an om_-only binding must fail closed for background delivery")
+	}
+
+	// A canonical owned by another session in the same multi-topic group does not change that result.
+	sessions["oc_g/omt_a"] = personaThread("server", "space-2", now)
+	if _, _, ok := assistantwire.TopicBindingForSession(sessions, "server", "space-1", now, botThreadsKeepFor); ok {
+		t.Fatal("a root-only session must fail closed even when another session owns a canonical topic")
+	}
+}
+
+func TestTopicBindingForSessionEachTopicUsesItsOwnCanonical(t *testing.T) {
 	now := time.Unix(1000, 0)
 	sessions := map[string]*assistantwire.ChatThread{
-		// A canonical topic owned by space-2 coexists in the same group; space-1's single legacy root stays valid.
-		"oc_g/omt_a": personaThread("server", "space-2", now),
-		"oc_g/om_b":  personaThread("server", "space-1", now.Add(-time.Hour)),
+		"oc_g/omt_a": personaThread("server", "space-1", now),
+		"oc_g/omt_b": personaThread("server", "space-2", now),
 	}
-	chat, thread, ok := assistantwire.TopicBindingForSession(sessions, "server", "space-1", now, botThreadsKeepFor)
-	if !ok || chat != "oc_g" || thread != "om_b" {
-		t.Fatalf("space-1 root = %q/%q %v; want oc_g/om_b", chat, thread, ok)
+	for session, want := range map[string]string{"space-1": "omt_a", "space-2": "omt_b"} {
+		chat, thread, ok := assistantwire.TopicBindingForSession(sessions, "server", session, now, botThreadsKeepFor)
+		if !ok || chat != "oc_g" || thread != want {
+			t.Fatalf("%s = %q/%q %v, want oc_g/%s", session, chat, thread, ok, want)
+		}
 	}
 }
 
@@ -237,47 +255,22 @@ func TestTopicBindingForSessionRapid(t *testing.T) {
 						mine = append(mine, key{c, tid})
 					}
 				}
-				chats := map[string]bool{}
-				canonical := 0
-				roots := 0
+				// Plan A: root om_ keys are never destinations; only canonical omt_ keys count.
+				var canonicalKeys []key
 				for _, k := range mine {
-					chats[k.chat] = true
-					if strings.HasPrefix(k.thread, "om_") {
-						roots++
-					} else {
-						canonical++
+					if !strings.HasPrefix(k.thread, "om_") {
+						canonicalKeys = append(canonicalKeys, k)
 					}
 				}
 				switch {
-				case len(chats) != 1:
-					if ok {
-						t.Fatalf("multiple/no chats for %s/%s returned %q/%q", machine, session, chat, thread)
-					}
-				case canonical > 1:
-					if ok {
-						t.Fatalf("multiple canonical topics for %s/%s returned %q/%q", machine, session, chat, thread)
-					}
-				case canonical == 1:
-					if !ok {
-						t.Fatalf("single canonical for %s/%s must be returned: %q/%q ok=%v", machine, session, chat, thread, ok)
-					}
-					// The returned thread must be the canonical one, never a root alias.
-					if strings.HasPrefix(thread, "om_") {
-						t.Fatalf("root alias %q returned despite canonical topic", thread)
-					}
-				case canonical == 0 && roots == 1:
-					var rootThread string
-					for _, k := range mine {
-						if strings.HasPrefix(k.thread, "om_") {
-							rootThread = k.thread
-						}
-					}
-					if !ok || thread != rootThread {
-						t.Fatalf("single legacy root = %q/%q ok=%v, want %q", chat, thread, ok, rootThread)
+				case len(canonicalKeys) == 1:
+					if !ok || chat != canonicalKeys[0].chat || thread != canonicalKeys[0].thread {
+						t.Fatalf("unique canonical for %s/%s = %q/%q ok=%v, want %q/%q", machine, session, chat, thread, ok, canonicalKeys[0].chat, canonicalKeys[0].thread)
 					}
 				default:
+					// Zero or multiple canonical keys fail closed, regardless of root aliases.
 					if ok {
-						t.Fatalf("ambiguous/stale roots for %s/%s returned %q/%q", machine, session, chat, thread)
+						t.Fatalf("no unique canonical topic for %s/%s returned %q/%q", machine, session, chat, thread)
 					}
 				}
 				if ok {

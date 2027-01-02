@@ -48,19 +48,22 @@ type ChatThread struct {
 	ChatRoots []ChannelAnchor `json:"chat_roots,omitempty"`
 }
 
-// TopicBindingForSession selects the group-topic key bound to exactly this persona conversation. Entries older than
-// keep (a zero At is undated legacy state) are expired. A real topic is the canonical omt_ key: when the conversation
-// has one, it is the only destination returned (root-message om_ aliases are ignored). When the conversation has only
-// root keys, a canonical topic anywhere in the same chat means the topic was canonicalized or rebound to another
-// session, so the stale root fails closed; multiple chats, canonical topics or roots are ambiguous and fail closed.
+// TopicBindingForSession returns the canonical Feishu topic key bound to exactly this persona conversation.
+// Entries older than keep (a zero At is undated legacy state) are expired.
+//
+// Background auto-delivery accepts only the canonical omt_ topic key: an om_ root-message alias is either a
+// historical alias of a topic or the root of a scheduled group card, and the persisted map has no reliable
+// root-to-topic parent link after a rebind. A root-only binding therefore fails closed rather than risking a post
+// into a replaced or unrelated topic. Multiple group chats or multiple canonical topics are ambiguous and fail closed.
 func TopicBindingForSession(sessions map[string]*ChatThread, machine, session string, now time.Time, keep time.Duration) (chatID, threadID string, ok bool) {
 	if machine == "" || session == "" {
 		return "", "", false
 	}
 	type binding struct{ chat, thread string }
-	valid := map[string][]binding{} // every valid, non-expired key per chat
+	var canonical []binding
+	chats := map[string]bool{}
 	for key, t := range sessions {
-		if t == nil {
+		if t == nil || t.Target.Kind != ChatPersona || t.Target.MachineID != machine || t.Target.SessionID != session {
 			continue
 		}
 		if !t.At.IsZero() && now.Sub(t.At) > keep {
@@ -68,48 +71,18 @@ func TopicBindingForSession(sessions map[string]*ChatThread, machine, session st
 		}
 		chat, thread, found := strings.Cut(key, "/")
 		if !found || chat == "" || thread == "" || strings.Contains(thread, "/") ||
-			strings.HasPrefix(chat, "v2:") ||
+			strings.HasPrefix(chat, "v2:") || strings.HasPrefix(thread, "om_") ||
 			chat != strings.TrimSpace(chat) || thread != strings.TrimSpace(thread) {
+			// Malformed keys and root-message aliases are not canonical destinations for background delivery.
 			continue
 		}
-		valid[chat] = append(valid[chat], binding{chat: chat, thread: thread})
+		chats[chat] = true
+		canonical = append(canonical, binding{chat: chat, thread: thread})
 	}
-	sessionChats := map[string][]binding{}
-	for chat, keys := range valid {
-		for _, b := range keys {
-			t := sessions[chat+"/"+b.thread]
-			if t.Target.Kind == ChatPersona && t.Target.MachineID == machine && t.Target.SessionID == session {
-				sessionChats[chat] = append(sessionChats[chat], b)
-			}
-		}
+	if len(chats) != 1 || len(canonical) != 1 {
+		return "", "", false
 	}
-	if len(sessionChats) != 1 {
-		return "", "", false // no binding, or the conversation is bound to more than one group chat
-	}
-	var mine []binding
-	for _, keys := range sessionChats {
-		mine = keys
-	}
-	var canonical, roots []binding
-	for _, b := range mine {
-		if strings.HasPrefix(b.thread, "om_") {
-			roots = append(roots, b)
-		} else {
-			canonical = append(canonical, b)
-		}
-	}
-	switch {
-	case len(canonical) == 1:
-		return canonical[0].chat, canonical[0].thread, true // the canonical topic is authoritative; roots are aliases
-	case len(canonical) > 1:
-		return "", "", false // several distinct topics for the session in one chat
-	case len(roots) != 1:
-		return "", "", false // no canonical topic and not exactly one legacy root alias
-	}
-	// Root-only for this session: a single legacy root is returned. Other sessions may own canonical topics in the
-	// same multi-topic group; their keys must not suppress this conversation's root. Live group/space authorization
-	// is rechecked by MirrorGroupAllowed before the send.
-	return roots[0].chat, roots[0].thread, true
+	return canonical[0].chat, canonical[0].thread, true
 }
 
 // ChatResolved is a target as it is now: the machine and conversation, and what to call it. IsNew: no conversation
