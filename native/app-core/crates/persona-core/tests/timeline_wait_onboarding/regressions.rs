@@ -298,7 +298,115 @@ pub(super) fn history() -> Vec<Case> {
             });
         }
     }
+    task_notices(&mut rows);
+    followups(&mut rows);
+    turn_boundaries(&mut rows);
     rows
+}
+
+fn task_notices(rows: &mut Vec<Case>) {
+    // i18n-ignore: historical task notice protocol, including the required body marker.
+    let header = "🔔 任务「Example」stopped in the agent";
+    let body = "这是 Persona 的任务通知";
+    let notice = format!("{header}\n{body}");
+    add_turn(rows, "notice/stopped", opening(&notice), Some("system"));
+    add_turn(rows, "notice/head-only", opening(header), None);
+    let mut app = opening(&notice);
+    app["client_msg_id"] = json!("app-id");
+    add_turn(rows, "notice/client", app, None);
+    let known = format!("🔔 任务「Example」做完了\n{body}");
+    add_turn(rows, "notice/known", opening(&known), Some("system"));
+}
+
+const LIMIT: &str = "<persona-limit-continue />\nContinue";
+const WAKE: &str = "<persona-wake>{\"title\":\"Event\"}</persona-wake>\nContinue";
+
+fn followup(text: &str) -> Value {
+    let mut item = opening(text);
+    item["source"] = json!({"kind":"followup"});
+    item
+}
+
+fn question(seq: u32) -> Value {
+    json!({"role":"assistant","id":"q","seq":seq,"kind":"tool_use","tool_name":"AskUserQuestion","tool_use_id":"call"})
+}
+
+fn followups(rows: &mut Vec<Case>) {
+    let mut app = followup(LIMIT);
+    app["client_msg_id"] = json!("app-id");
+    let mut annotated = followup(WAKE);
+    annotated["injected"] = json!({"kind":"followup","state":"wake"});
+    for (name, item, separate) in [
+        ("wake", followup(WAKE), false),
+        ("limit", followup(LIMIT), false),
+        ("fallback", followup("<persona-limit-fallback />\nContinue"), false),
+        ("plain", followup("Ordinary scheduled task"), true),
+        ("with-client", app, true),
+        ("no-body", followup("<persona-limit-continue />"), true),
+        ("already-annotated", annotated, false),
+    ] {
+        for (mark, mut input) in [
+            (
+                "needs_you",
+                json!({"items":[item,question(2)],"pending_tool_use_ids":["call"]}),
+            ),
+            ("starred", json!({"items":[item],"starred_item_ids":["u#0"]})),
+        ] {
+            input["origin_format"] = json!("wire");
+            rows.push(Case {
+                name: format!("followup/{name}/{mark}"),
+                input,
+                want: position(Some("scheduled_task"), separate.then_some(mark)),
+                before_annotation: None,
+            });
+        }
+    }
+}
+
+fn turn_boundaries(rows: &mut Vec<Case>) {
+    let mut structured = followup(LIMIT);
+    structured["injected"] = json!({"kind":"followup","state":"limit_continue"});
+    let mut wake = structured.clone();
+    wake["wake"] = json!(true);
+    let mut queued = followup("Check");
+    queued["queued"] = json!(true);
+    let mut exchange = opening("System");
+    exchange["source"] = json!({"kind":"system"});
+    for (name, mut next) in [
+        ("whitespace", opening("  \t ")),
+        ("continuation", opening(LIMIT)),
+        ("structured", structured),
+        ("queued", queued),
+        ("wake-flag", wake),
+        ("exchange", exchange),
+    ] {
+        next["id"] = json!("v#0");
+        next["seq"] = json!(2);
+        for mark in ["needs_you", "decision", "starred"] {
+            let mut input = json!({"origin_format":"wire","items":[opening("Check"),next,question(3)]});
+            match mark {
+                "needs_you" => input["pending_tool_use_ids"] = json!(["call"]),
+                "decision" => input["items"].as_array_mut().unwrap().push(json!({
+                    "role":"user","kind":"tool_result","seq":4,"id":"r",
+                    "tool_use_id":"call","text":"The user answered: yes"})),
+                _ => input["starred_item_ids"] = json!(["q"]),
+            }
+            // Go skips non-input groups before moving the end. An explicit wake still cuts off evidence.
+            let want = match name {
+                "wake-flag" => position(None, None),
+                "exchange" => {
+                    json!({"inputs":[{"id":"u#0","seq":1},{"id":"v#0","seq":2,"marks":[mark],"origin":"system"}]})
+                }
+                _ => position(None, Some(mark)),
+            };
+            rows.push(Case {
+                name: format!("boundary/{name}/{mark}"),
+                input,
+                want,
+                before_annotation: None,
+            });
+        }
+    }
 }
 
 pub(super) fn reply_steps() -> Vec<Case> {
