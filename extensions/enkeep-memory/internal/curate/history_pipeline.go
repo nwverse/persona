@@ -431,7 +431,7 @@ func (a *historyDailyPipelineAdapter) VerifyAndProject(req history.DailyVerifyRe
 			parseRejs++
 			continue
 		}
-		r := c.checkObservation(w, u, k, "", o, lang)
+		r := c.checkObservation(prompt, w, u, k, "", o, lang)
 		if r.rej == "" {
 			co := o
 			co.Text = r.e.Text

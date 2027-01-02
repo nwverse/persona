@@ -17,11 +17,8 @@ import (
 var scopeDefaultedTimeWords = []string{"always"}
 
 // scopeDefaultedAtBirth reports whether a freshly built entry's global scope is
-// the deterministic code default because a daily/21+ answer did not state a
-// place. It checks the computed scopes first so the marker is never true when
-// the entry carries no ScopeGlobal (e.g. Tools+Object anchoring ScopeObject or
-// a non-globalScope word landing in ScopeProject). Older prompt versions never
-// set the marker, keeping daily/20 replays byte-identical.
+// the deterministic code default because a daily/21+ answer stated no place.
+// daily/26 also counts bare names as unstated; older versions keep their rule and daily/20 bytes stay unchanged.
 func scopeDefaultedAtBirth(promptVer, modelScope string, scopes []entry.Scope) bool {
 	if !hasGlobalScope(scopes) || !schema.DailyAtLeast(promptVer, 21) {
 		return false
@@ -34,6 +31,11 @@ func scopeDefaultedAtBirth(promptVer, modelScope string, scopes []entry.Scope) b
 		if q == norm.Q(w) {
 			return true
 		}
+	}
+	if schema.DailyAtLeast(promptVer, 26) {
+		// Bare and otherwise unrecognized daily/26 names fall back to global as
+		// unstated; only an explicit global-place token is a stated global.
+		return !globalScope(modelScope)
 	}
 	return false
 }

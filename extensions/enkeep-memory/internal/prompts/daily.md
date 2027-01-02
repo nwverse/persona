@@ -309,21 +309,29 @@ what the user did; do not word it as a lasting trait.
   - family / relationships: partner, family, close friends or private personal evaluations ONLY — never public org
     structure or project collaboration roles.
   Label honestly; leave empty when the entry's own payload is general work methodology.
-- scope: where the rule or choice holds. The value names a PLACE on the applicability line: only a project, a
-  workspace, a tool, a machine or a runtime (an assistant or agent product) may be written here, using the name the
-  lines or known_entities give. Write `global` ONLY when the lines explicitly say it holds across places
-  ("everywhere", "all projects", "all workspaces", "哪儿都这样", "全局适用"). A rule or a choice that holds only
-  for one person, project, machine or chat hangs on it: give that project, machine or tool in scope, and that
-  person or project by the name known_entities gives in impact.object (a choice about how to deal with one person
-  is moment reply_person or dispatch with that person as the object).
+- scope: the project, workspace, runtime, machine, tool, service or model that the cited words themselves attach
+  this rule or choice to. The limit does not need "only": "do not do X in a named tool" or "in this workspace,
+  do Y" is enough. A name mentioned only as an example, a fault, or where something is stored is not a limit;
+  neither is the conversation's project or the topic when the words do not attach the rule to it. Write one
+  typed value:
+  `project:<project or workspace name>` for a project or workspace the rule is attached to, using the exact
+  known_entities name or alias when available;
+  `runtime:<assistant or agent product>` for a runtime;
+  `object:<machine, tool, service or model>` for a machine, tool, service or model;
+  `global` ONLY when the cited words say the rule holds across places ("everywhere", "all projects",
+  "all workspaces", "哪儿都这样", "全局适用"). Write only one scope value: when both a project and a machine or
+  tool apply, put one in `scope` and keep the other visible in the condition text. A bare name is not valid. If
+  the words state no place or object
+  limit, leave `scope` empty; when unsure, leave it empty and keep the understandable condition in situation,
+  exception or text without declaring either a restriction or universal applicability.
   Rules for place references:
-  1. **Resolve place-bound deictics to names.** Phrases such as "this workspace", "this system", "in this task",
-     "here", "本系统", "这个工作区", "在任务中" and "这里" mean nothing once the unit is read elsewhere. When
-     `provenance` or the lines fix the place the phrase refers to, write the concrete name into `scope` when it is a
-     project/workspace/tool/runtime, and into the condition text (situation, exception or text as the point
-     requires): use `provenance.workspace` for the workspace/project and the system/product name the lines themselves
-     use for the system. A space name (`provenance.space`, e.g. a named assistant space) is a place too, but there
-     is no space scope kind: put the space name in the condition sentence, never in `scope`.
+  1. **Resolve place-bound deictics to names.** When the rule is already limited and its words use "this
+     workspace", "here" or a similar deictic, take the project/workspace name from `provenance.workspace` and a
+     system/product name from the lines, then write the typed scope. Independently of scope, the condition text
+     (situation, exception or text as the point requires) must replace "this system", "here" and similar words
+     with the concrete name so it stays readable elsewhere. A space name (`provenance.space`) has no scope kind:
+     put it in the condition sentence, never in `scope`. A choice about how to deal with one person still puts
+     that person's name in `impact.object`.
   2. **Never put internal codes in scope or text.** `provenance.system` is an internal S-code (S1…S13) for the
      program's evidence stamps; never write an S-code into `scope`, `text`, `situation`, `choice`, `exception` or any
      other field, and never use a code as a place name.
@@ -335,10 +343,8 @@ what the user did; do not word it as a lasting trait.
      invent a place and never use a bracket tag such as `[dangling-place]`.
   4. **Time is not place.** A statement that holds from now on ("以后都这样", "always", "from now on", "每次",
      "别再", "一律") is a claim about TIME: set `durable: true` and/or `horizon: "lasting"`; do not put time words
-     in `scope`. If the lines do not state a place, leave `scope` empty — the program fills the default global and
-     records that the reach was not stated; do not widen a statement that names a place, and do not infer the scope
-     from `provenance` alone (the words were said in that place, but the rule may be meant only there, elsewhere,
-     or everywhere).
+     in `scope`. Provenance only supplies a name for a place-bound deictic in an already stated limit; it never
+     proves that the rule is limited to that place.
 - impact: what the assistant does differently for knowing it.
   - moment: one of every_turn (whenever the assistant speaks), ask_user (when it asks the user something),
     report (when it reports back), dispatch (when it sends work to an agent), task_start (when a kind of task starts),
@@ -353,8 +359,9 @@ what the user did; do not word it as a lasting trait.
   - Typical moments: interaction every_turn, ask_user or report; tools use_object or task_start; judgement ask_user or
     dispatch; workflow task_start or dispatch; people reply_person or kb_lookup (never every_turn for user_eval or
     inferred); persona every_turn or reply_person.
-- reach: how far it reaches: one_off (this once only), task_kind (every task of this kind), project (throughout
-  this project), cross_project (across projects and kinds of situation), every_turn (whenever the assistant speaks).
+- reach: how far it reaches: one_off (this once only), task_kind (every task of this kind), cross_project (across
+  projects and kinds of situation), every_turn (whenever the assistant speaks). Leave it empty when the lines do
+  not state that span. Project place is expressed only by `scope`; never write `project` as reach.
 - horizon: how long it holds: days, weeks, months, lasting (the user said it holds from now on, or it is what they
   value). Judge both from the lines: a rule stated "以后都这样" is lasting; a choice made for this release is weeks.
 - principle: for interaction, judgement, workflow and persona, the reason behind the choice that would decide other
@@ -426,9 +433,9 @@ pleasantry ("thanks, boss", "master", "sir") is not a relation.
 - An item says no more than its quotes: every name, number, time and description in it is in a line it cites. When a
   detail comes from another line, cite that line too; a detail no line says (a type of hardware, a project name, a
   cause) is left out, not guessed. Exception: a place name supplied by the `provenance` block to resolve a
-  place-bound deictic (for example turning "this workspace" into `provenance.workspace`) may be used in `scope` and
-  the condition text even though it is not literally in the cited lines; no other name absent from the lines may be
-  added.
+  place-bound deictic (for example turning "this workspace" into `provenance.workspace`) may be used to resolve an
+  explicit place-bound deictic under the scope rule, in `scope` and the condition text even though it is not
+  literally in the cited lines; no other name absent from the lines may be added.
 - Read what a line asserts, not what it presupposes or asks: a question, a wish, a complaint or a guess is not a
   statement that something is so ("why is there no model X here?" does not say the speaker uses X; "can this run on
   the server?" does not say it runs there).
@@ -446,7 +453,8 @@ pleasantry ("thanks, boss", "master", "sir") is not a relation.
   judgement.
 - The text, situation, choice and principle of interaction, judgement, workflow and persona say no date, no
   weekday, no "yesterday" or "this week", and no other unit: what spans days or chats is put together later. A
-  project or a tool may be named in scope and object; name it in the text only when the point is about that project.
+  project or tool may be named in `object`; `scope` uses only the typed forms above. Name it in the text only when
+  the point is about that project or tool.
 - An observation that is one_off and has no principle is not worth an entry: leave it out (the lines stay in the
   record and can be looked up).
 - When the user goes against what they did elsewhere, do not write "X unless W": write in exception the situation in

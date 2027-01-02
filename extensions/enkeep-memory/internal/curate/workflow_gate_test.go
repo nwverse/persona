@@ -133,7 +133,7 @@ func TestCodingAgentWorkflowDirectDemoAndBlockedClasses(t *testing.T) {
 		c := codingSessionCurator(t, entry.SessionCodingAgent, ref)
 		o := workflowObservation()
 		o.Evidence = []schema.Evidence{{N: 1, Quote: "first inventory the records, then validate the identifiers, and finally switch the shelves"}}
-		r := c.checkObservation(workflowWindow(u), u, nil, triage.TierOwn, o)
+		r := c.checkObservation("", workflowWindow(u), u, nil, triage.TierOwn, o)
 		if r.rej != "" {
 			t.Fatalf("direct coding-agent workflow rejected: %s", r.rej)
 		}
@@ -163,7 +163,7 @@ func TestCodingAgentWorkflowDirectDemoAndBlockedClasses(t *testing.T) {
 			c := codingSessionCurator(t, tc.class, ref)
 			o := workflowObservation()
 			o.Evidence = []schema.Evidence{{N: 1, Quote: "first inventory the records, then validate the identifiers"}}
-			r := c.checkObservation(workflowWindow(u), u, nil, triage.TierOwn, o)
+			r := c.checkObservation("", workflowWindow(u), u, nil, triage.TierOwn, o)
 			if r.rej == "" {
 				t.Fatalf("%s accepted workflow", tc.class)
 			}
@@ -177,7 +177,7 @@ func TestCodingAgentWorkflowDirectDemoAndBlockedClasses(t *testing.T) {
 		o := workflowObservation()
 		o.IsSoftwareSpec = true
 		o.Evidence = []schema.Evidence{{N: 1, Quote: "first inventory the records, then validate the identifiers"}}
-		if r := c.checkObservation(workflowWindow(u), u, nil, triage.TierOwn, o); r.rej != obsFacetNotAllowed {
+		if r := c.checkObservation("", workflowWindow(u), u, nil, triage.TierOwn, o); r.rej != obsFacetNotAllowed {
 			t.Fatalf("software-spec workflow rejection = %q, want %q", r.rej, obsFacetNotAllowed)
 		}
 	})
@@ -188,7 +188,7 @@ func TestCodingAgentWorkflowDirectDemoAndBlockedClasses(t *testing.T) {
 		c := codingSessionCurator(t, entry.SessionCodingAgent, ref)
 		o := workflowObservation()
 		o.Evidence = []schema.Evidence{{N: 2, Quote: "inventory records, validate identifiers, and then switch shelves"}}
-		if r := c.checkObservation(workflowWindow(u), u, nil, triage.TierOwn, o); r.rej == "" {
+		if r := c.checkObservation("", workflowWindow(u), u, nil, triage.TierOwn, o); r.rej == "" {
 			t.Fatal("agent-only workflow accepted")
 		}
 	})
@@ -200,7 +200,7 @@ func TestCodingAgentWorkflowDirectDemoAndBlockedClasses(t *testing.T) {
 		o := workflowObservation()
 		o.Reach = "one_off"
 		o.Evidence = []schema.Evidence{{N: 1, Quote: "first inventory the records, then validate the identifiers"}}
-		if r := c.checkObservation(workflowWindow(u), u, nil, triage.TierOwn, o); r.rej != obsFacetNotAllowed {
+		if r := c.checkObservation("", workflowWindow(u), u, nil, triage.TierOwn, o); r.rej != obsFacetNotAllowed {
 			t.Fatalf("one-off workflow rejection = %q, want %q", r.rej, obsFacetNotAllowed)
 		}
 	})
@@ -222,7 +222,7 @@ func TestWorkflowDualTrackEvidenceRequiresUserRuling(t *testing.T) {
 			{N: 1, Quote: "inventory records, validate identifiers, then switch the shelves"},
 			{N: 2, Quote: "validate the identifiers before switching the shelves"},
 		}
-		r := c.checkObservation(workflowWindow(u), u, nil, triage.TierOwn, o)
+		r := c.checkObservation("", workflowWindow(u), u, nil, triage.TierOwn, o)
 		if r.rej != "" {
 			t.Fatalf("dual-track workflow rejected: %s", r.rej)
 		}
@@ -244,7 +244,7 @@ func TestWorkflowDualTrackEvidenceRequiresUserRuling(t *testing.T) {
 			{N: 1, Quote: "inventory records, validate identifiers, then switch the shelves"},
 			{N: 2, Quote: "ok"},
 		}
-		r := c.checkObservation(workflowWindow(u), u, nil, triage.TierOwn, o)
+		r := c.checkObservation("", workflowWindow(u), u, nil, triage.TierOwn, o)
 		if r.rej != obsAgreementOnly {
 			t.Fatalf("bare-agreement rejection = %q, want %q", r.rej, obsAgreementOnly)
 		}
@@ -257,7 +257,7 @@ func TestWorkflowDualTrackEvidenceRequiresUserRuling(t *testing.T) {
 		c, _ := newCurator(t, nil, "shadow")
 		o := workflowObservation()
 		o.Evidence = []schema.Evidence{{N: 1, Quote: "inventory records, validate identifiers, then switch the shelves"}}
-		if r := c.checkObservation(workflowWindow(u), u, nil, triage.TierOwn, o); r.rej == "" {
+		if r := c.checkObservation("", workflowWindow(u), u, nil, triage.TierOwn, o); r.rej == "" {
 			t.Fatal("assistant-only workflow accepted")
 		}
 	})
@@ -330,7 +330,7 @@ func codingWorkflowCase(t *testing.T, lines []norm.Line, who map[int]string, o s
 	ref := "agents/m1/ses-coding-" + strings.NewReplacer(" ", "-", "/", "-").Replace(t.Name())
 	u := workflowUnit(ref, "agent", "2026-12-20", lines, who)
 	c := codingSessionCurator(t, entry.SessionCodingAgent, ref)
-	return c.checkObservation(workflowWindow(u), u, nil, triage.TierOwn, o)
+	return c.checkObservation("", workflowWindow(u), u, nil, triage.TierOwn, o)
 }
 
 func TestCodingAgentWorkflowRejectsAssistantTemplateMixedWithPlainRequest(t *testing.T) {

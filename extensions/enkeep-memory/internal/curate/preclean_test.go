@@ -84,7 +84,7 @@ func TestS3ScopingAllowsToolsAndWhoSelfInteractionJudgementOnly(t *testing.T) {
 
 	// Workflow, Persona, People are disallowed from S3.
 	for _, facet := range []string{string(entry.Workflow), string(entry.Persona), string(entry.People)} {
-		r := c.checkObservation(w, u, nil, triage.TierOwn, schema.Observation{
+		r := c.checkObservation("", w, u, nil, triage.TierOwn, schema.Observation{
 			Facet: facet, Text: "用户在占位厨房里习惯先看成品", Domain: entry.Work, Confidence: "high",
 			Choice: "先看成品", Evidence: []schema.Evidence{{N: 1, Quote: "先给我看成品"}},
 			Impact: schema.ObsImpact{Moment: "dispatch", Action: "先展示成品再装盘", Object: "占位厨房"},
@@ -95,7 +95,7 @@ func TestS3ScopingAllowsToolsAndWhoSelfInteractionJudgementOnly(t *testing.T) {
 	}
 
 	// Tools from agent report is allowed.
-	rTool := c.checkObservation(w, u, nil, triage.TierOwn, schema.Observation{
+	rTool := c.checkObservation("", w, u, nil, triage.TierOwn, schema.Observation{
 		Facet: string(entry.Tools), Object: "host-a", Text: "在 host-a 上烤面包需要先预热烤箱",
 		Domain: entry.Work, Confidence: "high", Evidence: []schema.Evidence{{N: 2, Quote: "工具 host-a 烤面包需要先预热烤箱"}},
 		Impact: schema.ObsImpact{Moment: "use_object", Action: "烤面包前预热烤箱", Object: "host-a"},
@@ -105,7 +105,7 @@ func TestS3ScopingAllowsToolsAndWhoSelfInteractionJudgementOnly(t *testing.T) {
 	}
 
 	// Interaction from WhoSelf is allowed.
-	rInt := c.checkObservation(w, u, nil, triage.TierOwn, schema.Observation{
+	rInt := c.checkObservation("", w, u, nil, triage.TierOwn, schema.Observation{
 		Facet: string(entry.Interaction), Text: "在占位厨房里不要自动装盘，先给用户看成品",
 		Situation: "占位厨房菜品做好", Choice: "先给用户看成品再装盘", Domain: entry.Work, Confidence: "high",
 		Evidence: []schema.Evidence{{N: 1, Quote: "在占位厨房里别自动装盘，先给我看成品"}},
@@ -116,7 +116,7 @@ func TestS3ScopingAllowsToolsAndWhoSelfInteractionJudgementOnly(t *testing.T) {
 	}
 
 	// Interaction from agent line (not WhoSelf) is rejected.
-	rAgentInt := c.checkObservation(w, u, nil, triage.TierOwn, schema.Observation{
+	rAgentInt := c.checkObservation("", w, u, nil, triage.TierOwn, schema.Observation{
 		Facet: string(entry.Interaction), Text: "在 host-a 上烤面包前预热烤箱",
 		Situation: "烤面包", Choice: "先预热烤箱", Domain: entry.Work, Confidence: "high",
 		Evidence: []schema.Evidence{{N: 2, Quote: "工具 host-a 烤面包需要先预热烤箱"}},
@@ -189,7 +189,7 @@ func TestS3S4AuthorityAndCronObserveGates(t *testing.T) {
 		All:   map[int]norm.Line{1: uS3.Lines[0], 2: uS3.Lines[1], 3: uS3.Lines[2], 4: uS3.Lines[3]},
 		Shown: map[int]bool{1: true, 2: true, 3: true, 4: true},
 	}
-	rSup := c.checkObservation(wS3, uS3, nil, triage.TierOwn, schema.Observation{
+	rSup := c.checkObservation("", wS3, uS3, nil, triage.TierOwn, schema.Observation{
 		Facet: string(entry.Persona), Type: "role", Text: "用户担任占位岗位甲与占位组乙统筹",
 		Domain: entry.Work, Confidence: "high",
 		Evidence: []schema.Evidence{{N: 1, Quote: "担任占位岗位甲和占位组乙统筹"}},
@@ -200,7 +200,7 @@ func TestS3S4AuthorityAndCronObserveGates(t *testing.T) {
 	}
 
 	// 2. S3 ordinary judgement (not direct user correction) is rejected; direct WhoSelf correction is allowed.
-	rOrdJ := c.checkObservation(wS3, uS3, nil, triage.TierOwn, schema.Observation{
+	rOrdJ := c.checkObservation("", wS3, uS3, nil, triage.TierOwn, schema.Observation{
 		Facet: string(entry.Judgement), Type: "review", Text: "用户倾向先看今天浇水表",
 		Situation: "安排浇水", Choice: "先看今天浇水表", Domain: entry.Work, Confidence: "high",
 		Evidence: []schema.Evidence{{N: 2, Quote: "我看看今天的浇水表"}},
@@ -209,7 +209,7 @@ func TestS3S4AuthorityAndCronObserveGates(t *testing.T) {
 	if rOrdJ.rej != obsFacetNotAllowed {
 		t.Errorf("S3 non-correction judgement: rej = %q, want %q", rOrdJ.rej, obsFacetNotAllowed)
 	}
-	rRelayedJ := c.checkObservation(wS3, uS3, nil, triage.TierOwn, schema.Observation{
+	rRelayedJ := c.checkObservation("", wS3, uS3, nil, triage.TierOwn, schema.Observation{
 		Facet: string(entry.Judgement), Type: "correction", Text: "食谱卡放到厨房抽屉里而不是园艺手册",
 		Situation: "收纳食谱卡", Choice: "放到厨房抽屉里", Rejected: "写进园艺手册", Domain: entry.Work, Confidence: "high",
 		Evidence: []schema.Evidence{{N: 4, Quote: "别再把食谱卡写进园艺手册"}},
@@ -218,7 +218,7 @@ func TestS3S4AuthorityAndCronObserveGates(t *testing.T) {
 	if rRelayedJ.rej != obsFacetNotAllowed {
 		t.Errorf("S3 relayed judgement must be rejected: rej = %q, want %q", rRelayedJ.rej, obsFacetNotAllowed)
 	}
-	rCorrJ := c.checkObservation(wS3, uS3, nil, triage.TierOwn, schema.Observation{
+	rCorrJ := c.checkObservation("", wS3, uS3, nil, triage.TierOwn, schema.Observation{
 		Facet: string(entry.Judgement), Type: "correction", Text: "食谱卡放到厨房抽屉里而不是园艺手册",
 		Situation: "收纳食谱卡", Choice: "放到厨房抽屉里", Rejected: "写进园艺手册", Domain: entry.Work, Confidence: "high",
 		Evidence: []schema.Evidence{{N: 3, Quote: "别再把食谱卡写进园艺手册，改放到厨房抽屉里"}},
@@ -238,7 +238,7 @@ func TestS3S4AuthorityAndCronObserveGates(t *testing.T) {
 		Who: map[int]string{1: entry.WhoSelf},
 	}
 	wCron := &verify.Window{Chat: uCron.Ref, Day: uCron.Day, Kind: "assistant", All: map[int]norm.Line{1: uCron.Lines[0]}, Shown: map[int]bool{1: true}}
-	rCron := c.checkObservation(wCron, uCron, nil, triage.TierOwn, schema.Observation{
+	rCron := c.checkObservation("", wCron, uCron, nil, triage.TierOwn, schema.Observation{
 		Facet: string(entry.Workflow), Type: "export", Text: "每日导出用量数据先采集再校验并把摘要发给用户",
 		Situation: "每日用量导出", Choice: "先采集再校验把摘要发给用户", Domain: entry.Work, Confidence: "high",
 		Evidence: []schema.Evidence{{N: 1, Quote: "每日导出用量数据：先采集再校验，把摘要文本发给用户"}},
@@ -308,7 +308,7 @@ func TestV05S3AuthorityStratificationAndMetaDevIsolation(t *testing.T) {
 		Shown: map[int]bool{1: true, 2: true, 3: true},
 	}
 
-	rPersona := c.checkObservation(wDirect, uDirect, nil, triage.TierOwn, schema.Observation{
+	rPersona := c.checkObservation("", wDirect, uDirect, nil, triage.TierOwn, schema.Observation{
 		Facet: string(entry.Persona), Type: "role", Text: "用户正在把自家后院从草坪往菜园方向改造",
 		Domain: entry.Work, Confidence: "high",
 		Evidence: []schema.Evidence{{N: 1, Quote: "把自家后院从草坪往菜园方向改造"}},
@@ -325,7 +325,7 @@ func TestV05S3AuthorityStratificationAndMetaDevIsolation(t *testing.T) {
 		t.Error("SessionDirectHuman Persona entry must NOT be flagged IsUntrustedAgentOnly")
 	}
 
-	rWorkflow := c.checkObservation(wDirect, uDirect, nil, triage.TierOwn, schema.Observation{
+	rWorkflow := c.checkObservation("", wDirect, uDirect, nil, triage.TierOwn, schema.Observation{
 		Facet: string(entry.Workflow), Type: "review", Text: "种重要的果树苗时先在坑底铺腐熟底肥再栽",
 		Situation: "种重要的果树苗", Choice: "先在坑底铺腐熟底肥再栽", Domain: entry.Work, Confidence: "high",
 		Evidence: []schema.Evidence{{N: 3, Quote: "先在坑底铺一层腐熟的底肥，而不是直接把树苗埋进生土"}},
@@ -335,7 +335,7 @@ func TestV05S3AuthorityStratificationAndMetaDevIsolation(t *testing.T) {
 		t.Fatalf("SessionDirectHuman S3 Workflow should pass, got rej=%q", rWorkflow.rej)
 	}
 
-	rJudge := c.checkObservation(wDirect, uDirect, nil, triage.TierOwn, schema.Observation{
+	rJudge := c.checkObservation("", wDirect, uDirect, nil, triage.TierOwn, schema.Observation{
 		Facet: string(entry.Judgement), Type: "review", Text: "栽果树苗时优先在坑底铺底肥，而不是直接埋进生土",
 		Situation: "准备栽果树苗", Choice: "先在坑底铺腐熟底肥", Rejected: "直接埋进生土", Domain: entry.Work, Confidence: "high",
 		Evidence: []schema.Evidence{{N: 3, Quote: "先在坑底铺一层腐熟的底肥，而不是直接把树苗埋进生土"}},
@@ -346,7 +346,7 @@ func TestV05S3AuthorityStratificationAndMetaDevIsolation(t *testing.T) {
 	}
 
 	// Agent's own hallucinated role line in SessionDirectHuman is still rejected from Persona.
-	rAgentRole := c.checkObservation(wDirect, uDirect, nil, triage.TierOwn, schema.Observation{
+	rAgentRole := c.checkObservation("", wDirect, uDirect, nil, triage.TierOwn, schema.Observation{
 		Facet: string(entry.Persona), Type: "role", Text: "用户担任占位岗位乙",
 		Domain: entry.Work, Confidence: "high",
 		Evidence: []schema.Evidence{{N: 2, Quote: "担任占位岗位乙"}},
@@ -386,7 +386,7 @@ func TestV05S3AuthorityStratificationAndMetaDevIsolation(t *testing.T) {
 	}
 	wDisp := &verify.Window{Chat: uDisp.Ref, Day: uDisp.Day, Kind: "agent", All: map[int]norm.Line{1: uDisp.Lines[0], 2: uDisp.Lines[1]}, Shown: map[int]bool{1: true, 2: true}}
 	for _, facet := range []string{string(entry.Persona), string(entry.Workflow), string(entry.Judgement)} {
-		r := c.checkObservation(wDisp, uDisp, nil, triage.TierOwn, schema.Observation{
+		r := c.checkObservation("", wDisp, uDisp, nil, triage.TierOwn, schema.Observation{
 			Facet: facet, Type: "role", Text: "用户负责占位组乙的浇花排班", Situation: "出门", Choice: "先检查再出门",
 			Domain: entry.Work, Confidence: "high",
 			Evidence: []schema.Evidence{{N: 2, Quote: "我负责占位组乙的浇花排班"}},
@@ -397,7 +397,7 @@ func TestV05S3AuthorityStratificationAndMetaDevIsolation(t *testing.T) {
 		}
 	}
 	// Correction-like wording in dispatch evidence cannot establish a personal preference.
-	rDispInt := c.checkObservation(wDisp, uDisp, nil, triage.TierOwn, schema.Observation{
+	rDispInt := c.checkObservation("", wDisp, uDisp, nil, triage.TierOwn, schema.Observation{
 		Facet: string(entry.Interaction), Type: "correction", Text: "不要跳过检查门窗直接出门",
 		Situation: "准备出门", Choice: "先检查门窗再出门", Rejected: "跳过检查直接出门",
 		Domain: entry.Work, Confidence: "high",
@@ -425,7 +425,7 @@ func TestV05S3AuthorityStratificationAndMetaDevIsolation(t *testing.T) {
 		t.Fatalf("uMeta SessionClass = %q, want %q", cls, entry.SessionMetaDev)
 	}
 	wMeta := &verify.Window{Chat: uMeta.Ref, Day: uMeta.Day, Kind: "agent", All: map[int]norm.Line{1: uMeta.Lines[0], 2: uMeta.Lines[1], 3: uMeta.Lines[2]}, Shown: map[int]bool{1: true, 2: true, 3: true}}
-	rMetaWf := c.checkObservation(wMeta, uMeta, nil, triage.TierOwn, schema.Observation{
+	rMetaWf := c.checkObservation("", wMeta, uMeta, nil, triage.TierOwn, schema.Observation{
 		Facet: string(entry.Workflow), Type: "report", Text: "使用 send_message 发占位问候",
 		Situation: "示例问候", Choice: "调用 send_message 发问候", Domain: entry.Work, Confidence: "high",
 		Evidence: []schema.Evidence{{N: 1, Quote: "用 send_message 发占位问候"}},
@@ -434,7 +434,7 @@ func TestV05S3AuthorityStratificationAndMetaDevIsolation(t *testing.T) {
 	if rMetaWf.rej != obsFacetNotAllowed {
 		t.Errorf("SessionMetaDev software spec to Workflow: rej = %q, want %q", rMetaWf.rej, obsFacetNotAllowed)
 	}
-	rMetaSpecInt := c.checkObservation(wMeta, uMeta, nil, triage.TierOwn, schema.Observation{
+	rMetaSpecInt := c.checkObservation("", wMeta, uMeta, nil, triage.TierOwn, schema.Observation{
 		Facet: string(entry.Interaction), Type: "correction", Text: "修改 prompts/daily.md 时不能漏掉 schema 字段",
 		Situation: "修改 prompts/daily.md", Choice: "同步检查 schema 字段", Domain: entry.Work, Confidence: "high",
 		Evidence: []schema.Evidence{{N: 3, Quote: "别再在 prompts/daily.md 里漏掉 schema 字段了"}},
@@ -444,7 +444,7 @@ func TestV05S3AuthorityStratificationAndMetaDevIsolation(t *testing.T) {
 		t.Errorf("SessionMetaDev software spec to Interaction: rej = %q, want %q", rMetaSpecInt.rej, obsFacetNotAllowed)
 	}
 	// Explicit daily/20 is_software_spec=true is dropped from non-Tools facets even in direct_human sessions.
-	rSpecFlag := c.checkObservation(wDirect, uDirect, nil, triage.TierOwn, schema.Observation{
+	rSpecFlag := c.checkObservation("", wDirect, uDirect, nil, triage.TierOwn, schema.Observation{
 		Facet: string(entry.Workflow), Type: "spec", Text: "系统任务流按配置模板调度",
 		Situation: "任务调度", Choice: "按模板调度", Domain: entry.Work, Confidence: "high",
 		IsSoftwareSpec: true,
@@ -520,7 +520,7 @@ func TestObserveV05SensitivityOverridesAndGuardrailExempt(t *testing.T) {
 		Who: map[int]string{1: entry.WhoSelf},
 	}
 	w := &verify.Window{Chat: u.Ref, Day: u.Day, Kind: "assistant", All: map[int]norm.Line{1: u.Lines[0]}, Shown: map[int]bool{1: true}}
-	r := c.checkObservation(w, u, nil, triage.TierOwn, schema.Observation{
+	r := c.checkObservation("", w, u, nil, triage.TierOwn, schema.Observation{
 		Facet: string(entry.Interaction), Type: entry.LedgerKindGuardrail,
 		Text:      "看到月季叶片发黄时不要把缺铁误读为缺水或虫害",
 		Situation: "月季叶片发黄", Choice: "按缺铁处理，不臆测缺水",

@@ -283,7 +283,7 @@ func TestCheckObservationDefaultsEmptyScopeToGlobal(t *testing.T) {
 		Evidence:   []schema.Evidence{{N: 1, Quote: "show me the rollback plan first"}},
 		Impact:     schema.ObsImpact{Moment: "every_turn", Action: "Show the rollback plan before merging"},
 	}
-	r := c.checkObservation(w, u, nil, triage.TierOwn, o)
+	r := c.checkObservation("", w, u, nil, triage.TierOwn, o)
 	if r.rej != "" {
 		t.Fatalf("scope-less observation rejected: %s %s", r.rej, r.note)
 	}
