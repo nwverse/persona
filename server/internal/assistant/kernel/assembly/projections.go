@@ -153,44 +153,33 @@ func (h readinessHost) SessionTurnErrorCode(sess proto.Session) string {
 }
 func (h readinessHost) TurnErrorCode(text string) string { return h.readinessPorts.TurnErrorCode(text) }
 
-// AgentNamingPorts are the root questions the naming component asks.
+// AgentNamingPorts are the root questions the naming component asks beyond platform ports and its direct
+// collaborators.
 type AgentNamingPorts = agentNamingPorts
 
 type agentNamingPorts struct {
-	ArchivedRow      func(context.Context, string, string) (proto.Session, bool, error)
-	Ask              func(context.Context, proto.Interaction) (proto.Resolution, error)
-	FindAgent        func(context.Context, string, string) (assistantwire.Device, proto.Session, error)
-	FleetMachine     func(id string) (canonical string, isAssistant func(proto.Session) bool, found bool)
-	FleetOn          func() bool
-	InteractionPages func() agentnaming.InteractionPager
-	IsMain           func(context.Context, string) bool
-	Models           func() *models.Component
-	NamingPrefs      func(context.Context) (agentnaming.Prefs, bool)
-	PublishSessions  func(string)
-	UseHerdrTabName  func(context.Context) bool
-	UserSpoke        func(error) bool
+	Ask             func(context.Context, proto.Interaction) (proto.Resolution, error)
+	FindAgent       func(context.Context, string, string) (assistantwire.Device, proto.Session, error)
+	FleetMachine    func(id string) (canonical string, isAssistant func(proto.Session) bool, found bool)
+	IsMain          func(context.Context, string) bool
+	NamingPrefs     func(context.Context) (agentnaming.Prefs, bool)
+	PublishSessions func(string)
 }
 
-// NewAgentNaming constructs the session-naming component on the root's narrow ports.
-func NewAgentNaming(base platform.Base, routes platform.Routes, sessions platform.SessionLookup, p AgentNamingPorts) *agentnaming.Component {
+// NewAgentNaming constructs the session-naming component on the root's narrow ports and wired collaborators.
+func NewAgentNaming(base platform.Base, routes platform.Routes, sessions platform.SessionLookup, p AgentNamingPorts, opts ...agentnaming.Option) *agentnaming.Component {
 	requirePorts("NewAgentNaming",
 		portCheck{"Base", base != nil},
 		portCheck{"Routes", routes != nil},
 		portCheck{"SessionLookup", sessions != nil},
-		portCheck{"ArchivedRow", p.ArchivedRow != nil},
 		portCheck{"Ask", p.Ask != nil},
 		portCheck{"FindAgent", p.FindAgent != nil},
 		portCheck{"FleetMachine", p.FleetMachine != nil},
-		portCheck{"FleetOn", p.FleetOn != nil},
-		portCheck{"InteractionPages", p.InteractionPages != nil},
 		portCheck{"IsMain", p.IsMain != nil},
-		portCheck{"Models", p.Models != nil},
 		portCheck{"NamingPrefs", p.NamingPrefs != nil},
 		portCheck{"PublishSessions", p.PublishSessions != nil},
-		portCheck{"UseHerdrTabName", p.UseHerdrTabName != nil},
-		portCheck{"UserSpoke", p.UserSpoke != nil},
 	)
-	return agentnaming.New(agentNamingHost{Base: base, Routes: routes, SessionLookup: sessions, agentNamingPorts: p})
+	return agentnaming.New(agentNamingHost{Base: base, Routes: routes, SessionLookup: sessions, agentNamingPorts: p}, opts...)
 }
 
 type agentNamingHost struct {
@@ -200,9 +189,8 @@ type agentNamingHost struct {
 	agentNamingPorts
 }
 
-func (h agentNamingHost) ArchivedRow(ctx context.Context, machine, sid string) (proto.Session, bool, error) {
-	return h.agentNamingPorts.ArchivedRow(ctx, machine, sid)
-}
+var _ agentnaming.Host = agentNamingHost{}
+
 func (h agentNamingHost) Ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
 	return h.agentNamingPorts.Ask(ctx, ix)
 }
@@ -212,22 +200,13 @@ func (h agentNamingHost) FindAgent(ctx context.Context, machine, id string) (ass
 func (h agentNamingHost) FleetMachine(id string) (string, func(proto.Session) bool, bool) {
 	return h.agentNamingPorts.FleetMachine(id)
 }
-func (h agentNamingHost) FleetOn() bool { return h.agentNamingPorts.FleetOn() }
-func (h agentNamingHost) InteractionPages() agentnaming.InteractionPager {
-	return h.agentNamingPorts.InteractionPages()
-}
 func (h agentNamingHost) IsMain(ctx context.Context, id string) bool {
 	return h.agentNamingPorts.IsMain(ctx, id)
 }
-func (h agentNamingHost) Models() *models.Component { return h.agentNamingPorts.Models() }
 func (h agentNamingHost) NamingPrefs(ctx context.Context) (agentnaming.Prefs, bool) {
 	return h.agentNamingPorts.NamingPrefs(ctx)
 }
 func (h agentNamingHost) PublishSessions(machine string) { h.agentNamingPorts.PublishSessions(machine) }
-func (h agentNamingHost) UseHerdrTabName(ctx context.Context) bool {
-	return h.agentNamingPorts.UseHerdrTabName(ctx)
-}
-func (h agentNamingHost) UserSpoke(err error) bool { return h.agentNamingPorts.UserSpoke(err) }
 
 // SuggestNextPorts are the root questions the next-message suggestion component asks.
 type SuggestNextPorts = suggestNextPorts

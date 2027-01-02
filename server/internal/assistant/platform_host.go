@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"iter"
 	"net/http"
 	"strings"
@@ -22,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/missingreply"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/repository/catalogtools"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/secrets"
@@ -542,9 +542,8 @@ func (s *Service) agentNaming() *agentnaming.Component {
 		return c
 	}
 	s.agentNames.CompareAndSwap(nil, assembly.NewAgentNaming(s, s, s, assembly.AgentNamingPorts{
-		ArchivedRow: s.archives().Lookup,
-		Ask:         s.Ask,
-		FindAgent:   s.findAgent,
+		Ask:       s.Ask,
+		FindAgent: s.findAgent,
 		FleetMachine: func(id string) (string, func(proto.Session) bool, bool) {
 			m, ok := s.fleetMachineByID(id, false)
 			if !ok {
@@ -552,24 +551,25 @@ func (s *Service) agentNaming() *agentnaming.Component {
 			}
 			return m.ID, func(sess proto.Session) bool { return fleetIsAssistant(m, sess) }, true
 		},
-		FleetOn: s.fleetOn,
-		InteractionPages: func() agentnaming.InteractionPager {
+		IsMain: s.isMain,
+		NamingPrefs: func(ctx context.Context) (agentnaming.Prefs, bool) {
+			v, ok := s.savedSettings(ctx)
+			return v.Naming.Prefs(), ok
+		},
+		PublishSessions: s.publishSessions,
+	}, agentnaming.WithCollaborators(
+		func() ports.Devices { return s.devs },
+		s.models,
+		func() agentnaming.ArchiveLookup { return s.archives() },
+		func() agentnaming.DisplayPrefs { return s.agentPrefs() },
+		func() agentnaming.InteractionPager {
 			st := s.fleetStore()
 			if st == nil {
 				return nil
 			}
 			return guardedStore{st}
 		},
-		IsMain: s.isMain,
-		Models: s.models,
-		NamingPrefs: func(ctx context.Context) (agentnaming.Prefs, bool) {
-			v, ok := s.savedSettings(ctx)
-			return v.Naming.Prefs(), ok
-		},
-		PublishSessions: s.publishSessions,
-		UseHerdrTabName: s.useHerdrTabName,
-		UserSpoke:       func(err error) bool { return errors.Is(err, errUserSpoke) },
-	}))
+	)))
 	return s.agentNames.Load()
 }
 
