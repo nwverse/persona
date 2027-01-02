@@ -4,14 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
-	agentbrowser "github.com/nwverse/persona/server/internal/assistant/autonomy/agentbrowser"
-	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	agentbrowser "github.com/nwverse/persona/server/internal/assistant/autonomy/agentbrowser"
+	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
@@ -159,7 +162,7 @@ func handleCompactDeliveryEvent(s *Service, machine string, params json.RawMessa
 	matched := false
 	for _, origin := range matchingParkedHandoffs(s, ctx, machine, sid, msgID) {
 		s.tasks.reviews.acquire(origin.ID)
-		cur, exists := s.todoNow(origin.ID)
+		cur, exists := s.book().Now(origin.ID)
 		p := cur.Supervision.Parking()
 		if exists && p != nil && p.Handoff != nil {
 			changed, _ := s.finishTaskHandoff(ctx, origin.ID, p.Handoff.ID, "failed", detail, now, true)
@@ -362,7 +365,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return nil, true, err
 		}
-		t, ok := s.todos.activeTodo([2]string{machine, q.SessionID.String()})
+		t, ok := s.book().ActiveTodo([2]string{machine, q.SessionID.String()})
 		waiting, _ := s.sessionGoalWait(t, s.canonical(machine), q.SessionID.String())
 		return assistantwire.GoalWaitReply{Waiting: ok && waiting}, true, nil
 	case "direction.create":
@@ -585,7 +588,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		listCtx, listed, side := s.toolListingSource(ctx, machine, session, p.Assistant && !guest)
 		effectiveAssistant := p.Assistant && s.assistantDiscovery(listCtx, machine, listed)
 		compact := p.WithSOTASurface && effectiveAssistant && !guest && !side && s.sotaToolSurfaceOn(ctx)
-		var workerTask Todo
+		var workerTask todobook.Todo
 		if !effectiveAssistant && !guest && session != "" {
 			if task, ok := s.taskOf(ctx, s.canonical(machine), session); ok {
 				workerTask, folding = task, folding || (task.Supervision != nil && task.Supervision.Supervisor != "")

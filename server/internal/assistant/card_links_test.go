@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,7 +24,7 @@ func TestCardLinksReviewPropagation(t *testing.T) {
 					reviewVerdict = "accepted"
 				}
 				args := map[string]any{"verdict": reviewVerdict, "note": "Ready", "reason": "Review these changes", "recommend": "Approve", "user_check": verdict == "accepted"}
-				want := []visualLink{{Label: "Search change", URL: "https://example.com/search"}, {Label: "API change", URL: "https://example.com/api"}, {Label: "Client patch", URL: "https://example.com/client"}}
+				want := []todobook.VisualLink{{Label: "Search change", URL: "https://example.com/search"}, {Label: "API change", URL: "https://example.com/api"}, {Label: "Client patch", URL: "https://example.com/client"}}
 				if legacy {
 					args["link"] = want[0].URL
 					want = nil
@@ -38,7 +39,7 @@ func TestCardLinksReviewPropagation(t *testing.T) {
 				if verdict != "accepted_conclusion" {
 					listed := listedAsk(t, s, todo.ID)
 					data, _ := json.Marshal(listed["links"])
-					var got []visualLink
+					var got []todobook.VisualLink
 					if err := json.Unmarshal(data, &got); err != nil || !reflect.DeepEqual(got, want) {
 						t.Fatalf("listed links %s, want %+v: %v", data, want, err)
 					}
@@ -82,10 +83,10 @@ func TestCardLinksEscalatePropagation(t *testing.T) {
 			e.raise(ix)
 			t.Cleanup(func() { _ = e.s.resolve(ix.ID, proto.Resolution{Dismiss: true}) })
 			args := map[string]any{"interaction_id": ix.ID, "reason": "Owner must decide", "recommend": "Allow", "prior_decision": "none", "new_context": "new case"}
-			want := []visualLink{{Label: "Search", URL: "https://example.com/search"}, {Label: "API", URL: "https://example.com/api"}}
+			want := []todobook.VisualLink{{Label: "Search", URL: "https://example.com/search"}, {Label: "API", URL: "https://example.com/api"}}
 			if legacy {
 				args["link"] = want[0].URL
-				want = []visualLink{{Label: "example.com", URL: want[0].URL}}
+				want = []todobook.VisualLink{{Label: "example.com", URL: want[0].URL}}
 			} else {
 				args["links"] = want
 			}
@@ -111,7 +112,7 @@ func TestCardLinksTaskEscalation(t *testing.T) {
 	ix := askQuestion("linked-task", "worker-1")
 	e.raise(ix)
 	e.noticeWith("lead1", "interaction_id="+ix.ID)
-	links := []visualLink{{Label: "Search", URL: "https://example.com/search"}, {Label: "API", URL: "https://example.com/api"}}
+	links := []todobook.VisualLink{{Label: "Search", URL: "https://example.com/search"}, {Label: "API", URL: "https://example.com/api"}}
 	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": e.todo.ID, "reason": "Owner choice", "recommend": "Allow", "links": links}); err != nil {
 		t.Fatal(err)
 	}

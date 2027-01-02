@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery/deliverytest"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -36,11 +37,11 @@ func idleWakeSends(f *fakeHub, machine, session, detail string) []string {
 	}
 	return out
 }
-func queuedIdleWakeFixture(t *testing.T) (*Service, *fakeHub, Todo, supervisequeue.Signal, proto.Session) {
+func queuedIdleWakeFixture(t *testing.T) (*Service, *fakeHub, todobook.Todo, supervisequeue.Signal, proto.Session) {
 	t.Helper()
 	return queuedIdleWakeFixtureOn(t, nil)
 }
-func queuedIdleWakeFixtureOn(t *testing.T, st Store) (*Service, *fakeHub, Todo, supervisequeue.Signal, proto.Session) {
+func queuedIdleWakeFixtureOn(t *testing.T, st Store) (*Service, *fakeHub, todobook.Todo, supervisequeue.Signal, proto.Session) {
 	t.Helper()
 	ctx := context.Background()
 	s, f, todo := newSupervisedServiceOn(t, st)
@@ -329,42 +330,42 @@ func TestAutomaticReviewUnsentReworkIdleIgnoresFutureWake(t *testing.T) {
 func TestFutureNativeWakeFailOpenBoundaries(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		setup func(*Todo, *proto.Session, *proto.Session, time.Time)
+		setup func(*todobook.Todo, *proto.Session, *proto.Session, time.Time)
 		wake  bool // the future wakeup holds the idle: retry is the wake time, and a stopped-state conflict does not win
 	}{
-		{name: "turn error beside a future wakeup", wake: true, setup: func(_ *Todo, c, _ *proto.Session, now time.Time) {
+		{name: "turn error beside a future wakeup", wake: true, setup: func(_ *todobook.Todo, c, _ *proto.Session, now time.Time) {
 			c.TurnError, c.Loop = "synthetic turn failure", &proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(time.Hour)}
 		}},
-		{name: "needs you beside a future wakeup", wake: true, setup: func(_ *Todo, c, _ *proto.Session, now time.Time) {
+		{name: "needs you beside a future wakeup", wake: true, setup: func(_ *todobook.Todo, c, _ *proto.Session, now time.Time) {
 			c.State, c.PendingInteractions, c.Loop = proto.StateNeedsYou, 1, &proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(time.Hour)}
 		}},
-		{name: "another current agent has no wakeup", setup: func(todo *Todo, c, other *proto.Session, now time.Time) {
+		{name: "another current agent has no wakeup", setup: func(todo *todobook.Todo, c, other *proto.Session, now time.Time) {
 			c.TurnError = "synthetic turn failure"
 			c.Loop = &proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(time.Hour)}
-			todo.Agents = append(todo.Agents, TodoAgent{MachineID: other.MachineID, SessionID: other.SessionID, Cwd: other.Cwd, Source: "manual"})
+			todo.Agents = append(todo.Agents, todobook.TodoAgent{MachineID: other.MachineID, SessionID: other.SessionID, Cwd: other.Cwd, Source: "manual"})
 		}},
-		{name: "offline agent", setup: func(_ *Todo, c, _ *proto.Session, now time.Time) {
+		{name: "offline agent", setup: func(_ *todobook.Todo, c, _ *proto.Session, now time.Time) {
 			c.Status = proto.StatusOffline
 			c.State = proto.StateNeedsYou
 			c.PendingInteractions = 1
 			c.Loop = &proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(time.Hour)}
 		}},
-		{name: "read only agent", setup: func(_ *Todo, c, _ *proto.Session, now time.Time) {
+		{name: "read only agent", setup: func(_ *todobook.Todo, c, _ *proto.Session, now time.Time) {
 			c.State = proto.StateNeedsYou
 			c.PendingInteractions = 1
 			c.ReadOnlyReason = "synthetic read-only session"
 			c.Loop = &proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(time.Hour)}
 		}},
-		{name: "queued input", setup: func(_ *Todo, c, _ *proto.Session, now time.Time) {
+		{name: "queued input", setup: func(_ *todobook.Todo, c, _ *proto.Session, now time.Time) {
 			c.Queued = []string{"synthetic queued input"}
 			c.Loop = &proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(time.Hour)}
 		}},
-		{name: "queued input and turn error", setup: func(_ *Todo, c, _ *proto.Session, now time.Time) {
+		{name: "queued input and turn error", setup: func(_ *todobook.Todo, c, _ *proto.Session, now time.Time) {
 			c.Queued = []string{"synthetic queued input"}
 			c.TurnError = "synthetic turn failure"
 			c.Loop = &proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(time.Hour)}
 		}},
-		{name: "queued input and needs you", setup: func(_ *Todo, c, _ *proto.Session, now time.Time) {
+		{name: "queued input and needs you", setup: func(_ *todobook.Todo, c, _ *proto.Session, now time.Time) {
 			c.Queued = []string{"synthetic queued input"}
 			c.State = proto.StateNeedsYou
 			c.PendingInteractions = 1
@@ -378,10 +379,8 @@ func TestFutureNativeWakeFailOpenBoundaries(t *testing.T) {
 			other.SessionID = "mech-agent-2"
 			tc.setup(&todo, &c, &other, now)
 			f.setSessions("box", c, other)
-			s.todos.mu.Lock()
 			copy := copyTodoLocked(&todo)
-			s.todos.todos[todo.ID] = &copy
-			s.todos.mu.Unlock()
+			bookEditRow(s, todo.ID, func(task *todobook.Todo) { *task = copy })
 			g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Machine: c.MachineID, Session: c.SessionID, Key: "turn-1"}
 			handled, retry := s.mechanicalSignal(context.Background(), g, now)
 			want := map[bool]time.Time{true: now.Add(time.Hour)}[tc.wake]
@@ -462,12 +461,12 @@ func TestUndeliveredDecisionOutboxIsolatesOriginalAsksAndOtherHandoffs(t *testin
 func TestUndeliveredDecisionHandoffSuppressionSettles(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		set  func(*testing.T, *Service, Todo)
+		set  func(*testing.T, *Service, todobook.Todo)
 	}{
-		{"supervision off", func(t *testing.T, s *Service, _ Todo) {
+		{"supervision off", func(t *testing.T, s *Service, _ todobook.Todo) {
 			setSettings(t, s, func(v *Settings) { v.AutoSupervisionMode = supervisionModeOff })
 		}},
-		{"reporting stopped", func(t *testing.T, s *Service, todo Todo) {
+		{"reporting stopped", func(t *testing.T, s *Service, todo todobook.Todo) {
 			s.markReporter(t.Context(), "box", todo.Origin)
 			s.setReporterStopped(t.Context(), todo.Origin, "app")
 		}},

@@ -124,7 +124,7 @@ func TestCoreRepositoryTaskLinksPostgres(t *testing.T) {
 	}
 
 	managed := db.TaskLinkRow{
-		ID: "link_delegation", TaskID: td.ID, Kind: personalTodoLinkKind, ExternalRef: "todo_personal",
+		ID: "link_delegation", TaskID: td.ID, Kind: db.PersonalTodoLinkKind, ExternalRef: "todo_personal",
 		TaskLinkAttributes: db.TaskLinkAttributes{Role: db.TaskLinkContext()}, CreatedAt: now, UpdatedAt: now,
 	}
 	if _, err := st.TaskLinks().CreateLink(ctx, managed); err != nil {

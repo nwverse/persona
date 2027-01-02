@@ -5,13 +5,14 @@ package assistant
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
+	"strings"
+	"testing"
+
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"net/http"
-	"strings"
-	"testing"
 )
 
 func TestOrdinaryModelPickCannotCrossRuntimeConnectionsOfTheSameKind(t *testing.T) {

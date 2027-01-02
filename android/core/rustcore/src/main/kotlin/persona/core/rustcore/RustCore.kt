@@ -196,6 +196,13 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectPromptCache(input: String): String
 
+    /** Off-thread host/debug only. Never log the request or reply: import links may contain a key. */
+    @JvmStatic external fun projectSessionInfo(input: String): String
+
+    @JvmStatic external fun projectProviderImportLink(input: String): String
+
+    @JvmStatic external fun projectInboxSources(input: String): String
+
     /** Host/debug replays only. These do not replace hub counts, settings or file previews. */
     @JvmStatic external fun projectTodoCounts(input: String): String
 
@@ -232,4 +239,8 @@ internal object NativeBridge {
 
     /** Projects the viewed-image strip for the first represented work group in a lines input. Pure function. */
     @JvmStatic external fun projectViewedImages(input: String): String
+    /** Off-thread bot and Persona Link replays. Empty on rejection; no Android Release exports. */
+    @JvmStatic external fun projectAgentBots(input: String): String
+
+    @JvmStatic external fun projectAttention(input: String): String
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/larkfamily"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -71,6 +72,11 @@ func Day(ctx context.Context, st any, dayStart DayStart, e *kb.Engine, p assista
 		return out, err
 	}
 	ledger, ok := st.(kbSentStore)
+	if !ok {
+		if ss := sentstore.StoreOf(st); ss != nil {
+			ledger, ok = ss, true
+		}
+	}
 	if !ok || identity.Chat == nil {
 		kb.ClearUnreconciledOwnerHuman(out.Messages, identity)
 		return out, nil

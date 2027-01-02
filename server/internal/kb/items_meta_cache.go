@@ -1,6 +1,7 @@
 package kb
 
 import (
+	"bytes"
 	"container/list"
 	"context"
 	"encoding/json"
@@ -477,14 +478,36 @@ func (s *Store) itemMetadataAt(ctx context.Context, path string, info os.FileInf
 		return &it, true, nil
 	}
 	s.itemMeta.reads.Add(1)
-	f, err := os.Open(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			s.itemMeta.drop(path)
+	var decReader io.Reader
+	var limited *io.LimitedReader
+	if codec, _ := s.blobCodecConfig(); codec != nil {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				s.itemMeta.drop(path)
+			}
+			return nil, false, nil
 		}
-		return nil, false, nil
+		if kind, id, file, ok := s.blobTarget(path); ok {
+			raw, err = s.openBlob(kind, id, file, raw)
+			if err != nil {
+				return nil, false, nil
+			}
+		}
+		decReader = bytes.NewReader(raw)
+	} else {
+		f, err := os.Open(path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				s.itemMeta.drop(path)
+			}
+			return nil, false, nil
+		}
+		defer f.Close()
+		// Bound the decode even if the file grows after stat.
+		limited = &io.LimitedReader{R: f, N: info.Size() + 1}
+		decReader = limited
 	}
-	defer f.Close()
 	var wire itemMetadataWire
 	wire.Content.ctx = ctx
 	wire.Content.sum = contentHashOffset
@@ -492,9 +515,7 @@ func (s *Store) itemMetadataAt(ctx context.Context, path string, info os.FileInf
 	if isEvent {
 		wire.Content.maxPrefix = eventMetaMaxScanBytes
 	}
-	// Bound the decode even if the file grows after stat.
-	reader := &io.LimitedReader{R: f, N: info.Size() + 1}
-	dec := json.NewDecoder(ctxReader{ctx: ctx, r: reader})
+	dec := json.NewDecoder(ctxReader{ctx: ctx, r: decReader})
 	if err := dec.Decode(&wire); err != nil {
 		if ctx.Err() != nil {
 			return nil, false, ctx.Err()
@@ -511,7 +532,7 @@ func (s *Store) itemMetadataAt(ctx context.Context, path string, info os.FileInf
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	if reader.N != 1 {
+	if limited != nil && limited.N != 1 {
 		return nil, false, nil
 	}
 	it := wire.Item

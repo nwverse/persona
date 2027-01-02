@@ -105,7 +105,7 @@ func (s *Service) budgetSupervisionEvent(ctx context.Context, machine, to, onceI
 	title, link, status := msg.Title, "", msg.ReportKind
 	if len(signals) == 1 {
 		g := signals[0]
-		if t, ok := s.todoNow(g.Todo); ok {
+		if t, ok := s.book().Now(g.Todo); ok {
 			title, link = t.Title, todoLink(s.webBase(ctx), t.ID)
 		}
 		status = firstNonEmpty(g.Report, g.Kind)

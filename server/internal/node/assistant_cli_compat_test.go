@@ -31,7 +31,7 @@ func TestAssistantResumesTranscriptInItsUndiscoveredProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
-	n.stopAllAssistants()
+	n.seat().ReapConnection(n.execution(), restartRecords{}, keeperStopGrace, keeperKillWait)
 	profile := filepath.Join(n.dir, "profiles", "gateway")
 	if st, _ := recordtest.Get(n.state, id); st.ConfigDir != profile {
 		t.Fatalf("saved profile = %q, want %q", st.ConfigDir, profile)

@@ -29,46 +29,46 @@ func (s *Service) urgentcall() *urgentcall.Component {
 		return c
 	}
 	s.urgentcallComponent.CompareAndSwap(nil, assembly.NewUrgentCall(s, s, assembly.UrgentCallPorts{
-		Presence: s.urgentCallPresence,
-		ChannelsCopied: func(machine, session, title, body string) {
-			s.channelsCopiedFor("", machine, session, title, body)
-		},
-		ChannelsPushed: s.channelsPushed,
-		ExitRedacts:    s.exitRedacts,
-		JustMeNow:      s.meetingHooks().JustMeNow,
-		MainConversation: func(ctx context.Context) (machine, conversation string) {
+		Presence: s.urgentCallPresence, PendingIx: s.pendingIx, WorkEvent: s.workEvent,
+		MainConversation: func(ctx context.Context) (string, string) {
 			set := s.settings(ctx)
 			return set.MachineID, set.Main
 		},
-		NorthStarNoted: func() { s.northStar().RecordingNoted() },
-		PendingIx:      s.pendingIx,
 		PushResult: func(ctx context.Context, n assistantwire.Notification) (assistantwire.NotifyResult, error) {
 			return s.pushResult(withCard(ctx, cardUrgentCall), n) // every push of a call carries its card source
 		},
-		RecordNotify: func(ctx context.Context, machine, session, missed string) {
-			s.northStar().RecordNotify(ctx, machine, session, missed)
+		RedactNotice: func(ctx context.Context, conv, title, body string) (string, string, urgentcall.NoticeRedaction) {
+			space, _ := s.selfSpace(ctx, conv)
+			if !s.exitRedacts(ctx, title+"\n"+body, conv, space) {
+				return title, body, urgentcall.NoticeUnredacted
+			}
+			redTitle, redBody := s.redactedNotice(ctx, s.lang(ctx), space)
+			if s.trackPolicy(ctx, space).Redacts() {
+				return redTitle, redBody, urgentcall.NoticeTrackRedacted
+			}
+			return redTitle, redBody, urgentcall.NoticeWordRedacted
 		},
-		RedactedNotice: s.redactedNotice,
-		ReviewCallLive: func(ctx context.Context, c db.UrgentCall, state string, device wireids.DeviceID, now time.Time) {
-			livecalls.NewWired(s, s, s.broadcastLiveCalls, &s.calls, func() bool {
-				return !s.writerLease.D3Closed()
-			}).ReviewCallLive(ctx, c, state, device, now)
+		SyncChannels: func(kind urgentcall.ChannelSyncKind, machine, session, title, body string) {
+			switch kind {
+			case urgentcall.ChannelSyncCopied:
+				s.channelsCopiedFor("", machine, session, title, body)
+			case urgentcall.ChannelSyncPushed:
+				s.channelsPushed(machine, session, title, body)
+			}
 		},
-		Ringer: func() urgentcall.CallRinger {
-			r, _ := s.hub.(urgentcall.CallRinger)
-			return r
-		},
-		SelfSpace: s.selfSpace,
-		ToolsChanged: func() {
+	},
+		urgentcall.WithNorthStar(func() urgentcall.NorthStarRecorder { return s.northStar() }),
+		urgentcall.WithJustMeNow(s.meetingHooks().JustMeNow),
+		urgentcall.WithRinger(func() urgentcall.CallRinger { r, _ := s.hub.(urgentcall.CallRinger); return r }),
+		urgentcall.WithReviewCallLive(func(ctx context.Context, c db.UrgentCall, state string, device wireids.DeviceID, now time.Time) {
+			livecalls.NewWired(s, s, s.broadcastLiveCalls, &s.calls, func() bool { return !s.writerLease.D3Closed() }).ReviewCallLive(ctx, c, state, device, now)
+		}),
+		urgentcall.WithToolsChanged(func() {
 			if err := s.hub.Tell(assistantwire.EventToolsChanged, map[string]any{}); err != nil {
 				s.logf("assistant: %s: %v", assistantwire.EventToolsChanged, err)
 			}
-		},
-		TrackRedacts: func(ctx context.Context, space string) bool {
-			return s.trackPolicy(ctx, space).Redacts()
-		},
-		WorkEvent: s.workEvent,
-	}))
+		}),
+	))
 	return s.urgentcallComponent.Load()
 }
 

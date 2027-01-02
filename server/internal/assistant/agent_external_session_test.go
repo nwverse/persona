@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -65,8 +66,8 @@ func TestExternalRuntimeSessionControl(t *testing.T) {
 								t.Fatalf("interruption or redirect was not delivered: %s", result)
 							}
 						case "agent_supervise":
-							task, ok := s.todos.activeTodo([2]string{"box", c.SessionID})
-							if !ok || supervisorOf(task) != "conv1" {
+							task, ok := s.book().ActiveTodo([2]string{"box", c.SessionID})
+							if !ok || todobook.SupervisorOf(task) != "conv1" {
 								t.Fatalf("task was not supervised: %s, %+v", result, task)
 							}
 						}

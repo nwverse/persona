@@ -209,7 +209,7 @@ func (g Gate) Enforce(ctx context.Context, caller string, tasks []Task, starting
 			if err != nil {
 				return nil, err
 			}
-			if err = Validate(parent); err != nil {
+			if err = book.ReviewSlotRefusal(parent); err != nil {
 				return nil, err
 			}
 			t.attach(book.LastAgent(parent))

@@ -71,7 +71,7 @@ func (s *Service) sweepWaitingDecisions(now time.Time) {
 	directionwake.PushOrder(ids, func(id string) time.Time { return held[id].PushedAt })
 	for _, id := range ids {
 		a := held[id]
-		t, ok := s.todoNow(id)
+		t, ok := s.book().Now(id)
 		if !ok || a.Ended(taskFacts(t), "") || a.Stale(taskFacts(t)) || !a.RecheckAt.IsZero() {
 			continue // it is over, or is back with its supervisor for fresh facts
 		}
@@ -116,7 +116,7 @@ func (s *Service) sweepWaitingDecisions(now time.Time) {
 
 // tellMainOfHeld tells the main conversation of task t's decision a, as it was before its wait ended with a push: held
 // back when it was raised (supervise_review.go), and not told since.
-func (s *Service) tellMainOfHeld(ctx context.Context, t Todo, a *acceptance.Ask) {
+func (s *Service) tellMainOfHeld(ctx context.Context, t todobook.Todo, a *acceptance.Ask) {
 	if a.ForBriefing && s.heldEscalates(ctx, t, a) && a.MainToldAt.IsZero() {
 		s.escalateToMain(ctx, cmp.Or(a.RaisedBy, t.Supervision.Supervisor), t, t.Supervision.Round, a.AskedAt, a.Reason, a.Recommend, false, false)
 	}
@@ -126,7 +126,7 @@ func (s *Service) tellMainOfHeld(ctx context.Context, t Todo, a *acceptance.Ask)
 // or the background supervisor raised it (RaisedBy; the background supervisor's tasks name the main conversation in
 // their ledgers, so the ledger alone does not say). One kept by a manager from before RaisedBy is told when its task
 // is a leader's, as it was then.
-func (s *Service) heldEscalates(ctx context.Context, t Todo, a *acceptance.Ask) bool {
+func (s *Service) heldEscalates(ctx context.Context, t todobook.Todo, a *acceptance.Ask) bool {
 	if t.Supervision == nil {
 		return false
 	}
@@ -179,15 +179,7 @@ func (s *Service) directionWakeCheck(ctx context.Context, leader, excludeTodoID 
 	if !ok {
 		return directionwake.State{}, false
 	}
-	var candidates []Todo
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if t == nil || t.DoneAt != nil || t.Cancelled() || !todoMatchesSupervisorDirection(*t, leader, leader, leaders) {
-			continue
-		}
-		candidates = append(candidates, copyTodoLocked(t))
-	}
-	s.todos.mu.RUnlock()
+	candidates := s.book().WakeTasks(leader, leaders)
 	items := make([]directionwake.Todo, 0, len(candidates))
 	for _, t := range candidates {
 		active := t.PlanPending || !directionIdle(&t) && s.directionAgentWorking(ctx, t)
@@ -201,7 +193,7 @@ func (s *Service) directionWakeCheck(ctx context.Context, leader, excludeTodoID 
 				}
 			}
 		}
-		if pendingAgentWaitReview(t, now) != nil || undispatchedExternalWait(t) {
+		if todobook.PendingAgentWaitReview(t, now) != nil || undispatchedExternalWait(t) {
 			watch = true
 		}
 		heldAsk, ownerAsk := false, false
@@ -264,7 +256,7 @@ func (s *Service) directionLeadIDs(ctx context.Context) ([]string, bool) {
 
 // directionAgentWorking reports whether t has a linked agent working a turn now: a working session, or
 // one whose state cannot be checked (fail closed: the direction may still be pushing it).
-func (s *Service) directionAgentWorking(ctx context.Context, t Todo) bool {
+func (s *Service) directionAgentWorking(ctx context.Context, t todobook.Todo) bool {
 	if v := t.Supervision; v != nil && v.State == todobook.ReviewPending {
 		return false // stopped for its supervisor's review: not work the direction is pushing (#33596)
 	}
@@ -286,7 +278,7 @@ func (s *Service) directionAgentWorking(ctx context.Context, t Todo) bool {
 // heldMainFallbackNotify is the no-briefing fallback (#33596 B): a held leader/background decision
 // that no briefing will bring to the owner is told to main once after directionwake.FallbackAfter, still
 // without a phone push. The held semantics and the owner's Needs-you answer are unchanged.
-func (s *Service) heldMainFallbackNotify(ctx context.Context, id string, a *acceptance.Ask, t Todo, now time.Time) {
+func (s *Service) heldMainFallbackNotify(ctx context.Context, id string, a *acceptance.Ask, t todobook.Todo, now time.Time) {
 	if !s.heldEscalates(ctx, t, a) || !directionwake.HeldFallbackDue(a.AskedAt, a.MainToldAt, now, directionwake.FallbackAfter) {
 		return
 	}

@@ -71,7 +71,7 @@ func (s *Service) screenModelSupervision(ctx context.Context, recipient string, 
 		if !supervisionTriageEligible(g) {
 			continue
 		}
-		if t, ok := s.todoNow(g.Todo); ok && ownerWaitSignal(t, g) {
+		if t, ok := s.book().Now(g.Todo); ok && ownerWaitSignal(t, g) {
 			continue
 		}
 		id := supervisionTriageID(g)

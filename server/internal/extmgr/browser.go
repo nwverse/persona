@@ -8,18 +8,17 @@ package extmgr
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicecontrol"
+	"github.com/nwverse/persona/server/internal/extmgr/agentbrowser"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -178,6 +177,9 @@ func (h *Manager) putBrowser(w http.ResponseWriter, r *http.Request, m *Machine)
 	if err := h.deviceSettings(egoExtensionID).put(r.Context(), "machines", m.cfg.ID, in.Enabled); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
+	}
+	if !in.Enabled {
+		h.agentBrowserRevokeMachine(r.Context(), m.cfg.ID)
 	}
 	status := h.refreshBrowser(r.Context(), m)
 	if status == nil {
@@ -346,8 +348,7 @@ func (h *Manager) fetchBrowserDownload(ctx context.Context, callerMachine, sessi
 	if strings.TrimSpace(a.Machine) == "" {
 		return proto.TextResult("give the name or id of the browser machine", true)
 	}
-	if a.Filename == "" || a.Filename == "." || a.Filename == ".." ||
-		strings.ContainsAny(a.Filename, "/\\\x00") || filepath.Base(a.Filename) != a.Filename {
+	if !agentbrowser.ValidDownloadFilename(a.Filename) {
 		return proto.TextResult("give the exact filename in Persona browser downloads, without a directory", true)
 	}
 	src, err := h.browserMachine(a.Machine)
@@ -376,12 +377,8 @@ func (h *Manager) fetchBrowserDownload(ctx context.Context, callerMachine, sessi
 	if err := src.callBuiltin(ctx, "browser.download_info", map[string]string{"filename": a.Filename}, &info); err != nil {
 		return proto.TextResult(fmt.Sprintf("read download info from %s: %v", src.name(), err), true)
 	}
-	if info.Name != a.Filename || info.Path == "" || info.Size < 0 || info.Size > proto.MaxTerminalUploadBytes ||
-		len(info.SHA256) != sha256.Size*2 {
-		return proto.TextResult("the browser machine returned invalid download metadata", true)
-	}
-	if _, err := hex.DecodeString(info.SHA256); err != nil {
-		return proto.TextResult("the browser machine returned an invalid download SHA-256", true)
+	if err := agentbrowser.ValidateBrowserDownloadInfo(info, a.Filename); err != nil {
+		return proto.TextResult(err.Error(), true)
 	}
 	path, copied := info.Path, src.cfg.ID != dst.cfg.ID
 	if copied {
@@ -440,9 +437,8 @@ func (h *Manager) copyBrowserDownload(ctx context.Context, src, dst *Machine, in
 		}, &chunk); err != nil {
 			return "", fmt.Errorf("read download at byte %d from %s: %w", offset, src.name(), err)
 		}
-		if chunk.Name != info.Name || chunk.Offset != offset || chunk.Size != info.Size ||
-			int64(len(chunk.Data)) != length || chunk.EOF != (offset+length == info.Size) {
-			return "", fmt.Errorf("invalid download chunk at byte %d from %s", offset, src.name())
+		if apiErr := agentbrowser.ValidateDownloadChunk(chunk, info, offset, length); apiErr != nil {
+			return "", fmt.Errorf("%w from %s", apiErr, src.name())
 		}
 		if err := dst.call(ctx, "file.upload.chunk", map[string]any{
 			"upload_id": begin.UploadID, "offset": offset, "data": chunk.Data,
@@ -452,7 +448,7 @@ func (h *Manager) copyBrowserDownload(ctx context.Context, src, dst *Machine, in
 		digest.Write(chunk.Data)
 		offset += int64(len(chunk.Data))
 	}
-	if offset != info.Size || !strings.EqualFold(hex.EncodeToString(digest.Sum(nil)), info.SHA256) {
+	if offset != info.Size || agentbrowser.VerifyDownloadDigest(digest.Sum(nil), info) != nil {
 		return "", fmt.Errorf("download changed during the transfer: size or SHA-256 mismatch")
 	}
 	var uploaded proto.UploadedFile

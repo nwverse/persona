@@ -53,7 +53,7 @@ export interface CoreProjectionHooks {
   coreProjectTokenCount?: (input: string) => string;
   /** Optional background tool naming. An empty string signals unavailability. */
   coreProjectToolNames?: (input: string) => string;
-  /** Off-thread replay only. A null language or a gray seed is a success, not a failed call. */
+  /** A validated family must match the hub hint. A null language or a gray seed is not a failed call. */
   coreProjectReplyLanguage?: (input: string) => string;
   coreProjectLookColors?: (rgba: Uint8Array) => string;
   /** Background reuse of the effective visibility mask and of window indices, never UI state. */
@@ -65,12 +65,16 @@ export interface CoreProjectionHooks {
   coreProjectForward?: (input: string) => string;
   coreProjectTimeRule?: (input: string) => string;
   coreProjectInputClip?: (input: string) => string;
-  /** Optional rewind/edit replay only. The hub still decides whether a rewind executes. */
+  /** Background decisions must agree with the original local readers. The hub still authorizes execution. */
   coreProjectRewindEdit?: (input: string) => string;
   /** Optional off-thread replays only. A missing hook leaves the caller's pure TS reader in control. */
   coreProjectGraphLayout?: (input: string) => string;
   coreProjectMinutesWait?: (input: string) => string;
   coreProjectPromptCache?: (input: string) => string;
+  /** Off-thread replays only. Provider requests and results can contain a pasted key. */
+  coreProjectSessionInfo?: (input: string) => string;
+  coreProjectProviderImportLink?: (input: string) => string;
+  coreProjectInboxSources?: (input: string) => string;
   /** Optional replays only. Keep the hub's counts, effective settings and MIME authoritative. */
   coreProjectTodoCounts?: (input: string) => string;
   coreProjectPrefScope?: (input: string) => string;
@@ -86,6 +90,9 @@ export interface CoreProjectionHooks {
   coreProjectTaskIndex?: (input: string) => string;
   coreProjectTurns?: (input: string) => string;
   coreProjectMarkdown?: (input: string) => string;
+  /** Optional off-thread replays. The manager still supplies live rows and counts. */
+  coreProjectAgentBots?: (input: string) => string;
+  coreProjectAttention?: (input: string) => string;
 }
 
 export type CoreProjectionHookName = keyof CoreProjectionHooks;
@@ -134,6 +141,9 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectGraphLayout) next.coreProjectGraphLayout = source.coreProjectGraphLayout;
   if (source.coreProjectMinutesWait) next.coreProjectMinutesWait = source.coreProjectMinutesWait;
   if (source.coreProjectPromptCache) next.coreProjectPromptCache = source.coreProjectPromptCache;
+  if (source.coreProjectSessionInfo) next.coreProjectSessionInfo = source.coreProjectSessionInfo;
+  if (source.coreProjectProviderImportLink) next.coreProjectProviderImportLink = source.coreProjectProviderImportLink;
+  if (source.coreProjectInboxSources) next.coreProjectInboxSources = source.coreProjectInboxSources;
   if (source.coreProjectTodoCounts) next.coreProjectTodoCounts = source.coreProjectTodoCounts;
   if (source.coreProjectPrefScope) next.coreProjectPrefScope = source.coreProjectPrefScope;
   if (source.coreProjectFileTypesExt) next.coreProjectFileTypesExt = source.coreProjectFileTypesExt;
@@ -148,6 +158,8 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectTaskIndex) next.coreProjectTaskIndex = source.coreProjectTaskIndex;
   if (source.coreProjectTurns) next.coreProjectTurns = source.coreProjectTurns;
   if (source.coreProjectMarkdown) next.coreProjectMarkdown = source.coreProjectMarkdown;
+  if (source.coreProjectAgentBots) next.coreProjectAgentBots = source.coreProjectAgentBots;
+  if (source.coreProjectAttention) next.coreProjectAttention = source.coreProjectAttention;
   return next;
 }
 
@@ -208,6 +220,9 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectGraphLayout) merged.coreProjectGraphLayout = hooks.coreProjectGraphLayout;
   if (hooks.coreProjectMinutesWait) merged.coreProjectMinutesWait = hooks.coreProjectMinutesWait;
   if (hooks.coreProjectPromptCache) merged.coreProjectPromptCache = hooks.coreProjectPromptCache;
+  if (hooks.coreProjectSessionInfo) merged.coreProjectSessionInfo = hooks.coreProjectSessionInfo;
+  if (hooks.coreProjectProviderImportLink) merged.coreProjectProviderImportLink = hooks.coreProjectProviderImportLink;
+  if (hooks.coreProjectInboxSources) merged.coreProjectInboxSources = hooks.coreProjectInboxSources;
   if (hooks.coreProjectTodoCounts) merged.coreProjectTodoCounts = hooks.coreProjectTodoCounts;
   if (hooks.coreProjectPrefScope) merged.coreProjectPrefScope = hooks.coreProjectPrefScope;
   if (hooks.coreProjectFileTypesExt) merged.coreProjectFileTypesExt = hooks.coreProjectFileTypesExt;
@@ -222,6 +237,8 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectTaskIndex) merged.coreProjectTaskIndex = hooks.coreProjectTaskIndex;
   if (hooks.coreProjectTurns) merged.coreProjectTurns = hooks.coreProjectTurns;
   if (hooks.coreProjectMarkdown) merged.coreProjectMarkdown = hooks.coreProjectMarkdown;
+  if (hooks.coreProjectAgentBots) merged.coreProjectAgentBots = hooks.coreProjectAgentBots;
+  if (hooks.coreProjectAttention) merged.coreProjectAttention = hooks.coreProjectAttention;
   activeHooks = merged;
   clearCoreProjectionCaches();
   notifyConsumers();
@@ -287,8 +304,9 @@ export function projectToolNamesOrFallback<T>(input: string, decode: (json: stri
   return replayOrFallback(activeHooks.coreProjectToolNames, input, decode, pureTS);
 }
 
-export function projectReplyLanguageOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return replayOrFallback(activeHooks.coreProjectReplyLanguage, input, decode, pureTS);
+export function projectReplyLanguageOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectReplyLanguage), input, decode, pureTS);
 }
 
 export function projectForwardOrFallback<T>(input: string, decode: (json: string) => T | undefined,
@@ -305,8 +323,9 @@ export function projectInputClipOrFallback<T>(input: string, decode: (json: stri
   return replayOrFallback(activeHooks.coreProjectInputClip, input, decode, pureTS);
 }
 
-export function projectRewindEditOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return replayOrFallback(activeHooks.coreProjectRewindEdit, input, decode, pureTS);
+export function projectRewindEditOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectRewindEdit), input, decode, pureTS);
 }
 
 export function projectGraphLayoutOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
@@ -319,6 +338,18 @@ export function projectMinutesWaitOrFallback<T>(input: string, decode: (json: st
 
 export function projectPromptCacheOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectPromptCache, input, decode, pureTS);
+}
+
+export function projectSessionInfoOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectSessionInfo, input, decode, pureTS);
+}
+
+export function projectProviderImportLinkOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectProviderImportLink, input, decode, pureTS);
+}
+
+export function projectInboxSourcesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectInboxSources, input, decode, pureTS);
 }
 
 export function projectLookColorsOrFallback(rgba: Uint8Array, pureTS: () => string): string {
@@ -351,16 +382,18 @@ export function projectPrefScopeOrFallback<T>(input: string, decode: (json: stri
   return replayOrFallback(activeHooks.coreProjectPrefScope, input, decode, pureTS);
 }
 
-export function projectFileTypesExtOrFallback(input: string, pureTS: () => boolean): boolean {
-  return replayOrFallback(activeHooks.coreProjectFileTypesExt, input, (json: string): boolean | undefined => {
+export function projectFileTypesExtOrFallback(input: string, pureTS: () => boolean, cache?: BackgroundProjection): boolean {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectFileTypesExt), input, (json: string): boolean | undefined => {
     const matched = JSON.parse(json) as boolean;
     return typeof matched === 'boolean' ? matched : undefined;
   }, pureTS);
 }
 
 /** An empty MIME string is a successful unknown result, unlike an empty native return. */
-export function projectFileTypesOrFallback(head: Uint8Array, pureTS: () => string): string {
-  return replayOrFallback(activeHooks.coreProjectFileTypes, head, (json: string): string | undefined => {
+export function projectFileTypesOrFallback(head: Uint8Array, pureTS: () => string,
+  cache?: BackgroundProjection<Uint8Array>, key: string = ''): string {
+  const read = cache ? (_: Uint8Array): string => cache.cached(key) : activeHooks.coreProjectFileTypes;
+  return replayOrFallback(read, head, (json: string): string | undefined => {
     const mime = JSON.parse(json) as string;
     return mime === 'text/typescript' || mime === 'video/mp2t' || mime === '' ? mime : undefined;
   }, pureTS);
@@ -390,6 +423,14 @@ export function projectInjectedOrFallback<T>(input: string, decode: (json: strin
 
 export function projectStarPromptOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectStarPrompt, input, decode, pureTS);
+}
+
+export function projectAgentBotsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectAgentBots, input, decode, pureTS);
+}
+
+export function projectAttentionOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectAttention, input, decode, pureTS);
 }
 
 /** Optional off-thread replay. Leave the existing pure-TS reader in charge if native is unavailable. */

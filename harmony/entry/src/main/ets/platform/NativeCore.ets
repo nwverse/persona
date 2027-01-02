@@ -47,6 +47,9 @@ import { bindFileKindsCore, clearFileKindsCore } from '../core/FileKindsProjecti
 import { bindForwardCore, clearForwardCore } from '../core/ForwardProjection';
 import { bindTimeRuleCore, clearTimeRuleCore } from '../core/TimeRuleProjection';
 import { bindAgentNamesCore, clearAgentNamesCore } from '../core/AgentNamesProjection';
+import { bindRewindEditCore, clearRewindEditCore } from '../core/RewindEditProjection';
+import { bindReplyLanguageCore, clearReplyLanguageCore } from '../core/ReplyLanguageProjection';
+import { bindFileTypesCore, clearFileTypesCore } from '../core/FileTypesProjection';
 import type { ProjectionWorker } from '../core/BackgroundProjection';
 
 // Keep the registered functions themselves transferable. Never send the registry, model or a closure to another isolate.
@@ -185,7 +188,43 @@ function projectAgentNames(input: string): string {
   }
 }
 
-function optionalWorker(available: () => boolean, project: (input: string) => string): ((input: string) => string) | undefined {
+@Concurrent
+function projectRewindEdit(input: string): string {
+  try {
+    return native.coreProjectRewindEdit(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectReplyLanguage(input: string): string {
+  try {
+    return native.coreProjectReplyLanguage(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectFileTypesExt(input: string): string {
+  try {
+    return native.coreProjectFileTypesExt(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectFileTypes(head: Uint8Array): string {
+  try {
+    return native.coreProjectFileTypes(head);
+  } catch (_) {
+    return '';
+  }
+}
+
+function optionalWorker<I>(available: () => boolean, project: (input: I) => string): ((input: I) => string) | undefined {
   try {
     return available() ? project : undefined;
   } catch (_) {
@@ -197,6 +236,13 @@ function projectionWorker(hook: ((input: string) => string) | undefined): Projec
   if (!hook) return undefined;
   return async (input: string): Promise<string> => {
     return await taskpool.execute(new taskpool.Task(hook, input)) as string;
+  };
+}
+
+function byteWorker(hook: ((head: Uint8Array) => string) | undefined): ((head: Uint8Array) => Promise<string>) | undefined {
+  if (!hook) return undefined;
+  return async (head: Uint8Array): Promise<string> => {
+    return await taskpool.execute(new taskpool.Task(hook, head)) as string;
   };
 }
 
@@ -247,6 +293,9 @@ function ensureProjectionTargetsAttached(): void {
     bindForwardCore(projectionWorker(hooks.coreProjectForward));
     bindTimeRuleCore(projectionWorker(hooks.coreProjectTimeRule));
     bindAgentNamesCore(projectionWorker(hooks.coreProjectAgentNames));
+    bindRewindEditCore(projectionWorker(hooks.coreProjectRewindEdit));
+    bindReplyLanguageCore(projectionWorker(hooks.coreProjectReplyLanguage));
+    bindFileTypesCore(projectionWorker(hooks.coreProjectFileTypesExt), byteWorker(hooks.coreProjectFileTypes));
     if (hooks.coreProjectAgentViews) {
       AgentViewCore.fallback = hooks.coreProjectAgentViews;
     }
@@ -268,6 +317,9 @@ function ensureProjectionTargetsAttached(): void {
     clearForwardCore();
     clearTimeRuleCore();
     clearAgentNamesCore();
+    clearRewindEditCore();
+    clearReplyLanguageCore();
+    clearFileTypesCore();
   });
 }
 
@@ -289,6 +341,8 @@ function displayReplay<I>(available: () => boolean, project: (input: I) => strin
 
 function buildNativeCoreHooks(): CoreProjectionHooks {
   const hooks: CoreProjectionHooks = {};
+  hooks.coreProjectBackgroundFold = displayReplay(() => typeof native.coreProjectBackgroundFold === 'function',
+    (input: string): string => native.coreProjectBackgroundFold(input));
   // Probe each replay separately. Neither older symbols nor these new ones may hide a sibling.
   bindLinkRouting(hooks);
   // Register the transferable functions themselves, not the replay wrapper's capturing closure.
@@ -304,8 +358,7 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
   hooks.coreProjectFileKinds = optionalWorker(() => typeof native.coreProjectFileKinds === 'function', projectFileKinds);
   hooks.coreProjectCountsViews = displayReplay(() => typeof native.coreProjectCountsViews === 'function',
     (input: string): string => native.coreProjectCountsViews(input));
-  hooks.coreProjectReplyLanguage = displayReplay(() => typeof native.coreProjectReplyLanguage === 'function',
-    (input: string): string => native.coreProjectReplyLanguage(input));
+  hooks.coreProjectReplyLanguage = optionalWorker(() => typeof native.coreProjectReplyLanguage === 'function', projectReplyLanguage);
   hooks.coreProjectLookColors = displayReplay(() => typeof native.coreProjectLookColors === 'function',
     (rgba: Uint8Array): string => native.coreProjectLookColors(rgba));
   hooks.coreProjectNavigation = optionalWorker(() => typeof native.coreProjectNavigation === 'function', projectNavigation);
@@ -315,22 +368,29 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
   hooks.coreProjectTimeRule = optionalWorker(() => typeof native.coreProjectTimeRule === 'function', projectTimeRule);
   hooks.coreProjectInputClip = displayReplay(() => typeof native.coreProjectInputClip === 'function',
     (input: string): string => native.coreProjectInputClip(input));
-  hooks.coreProjectRewindEdit = displayReplay(() => typeof native.coreProjectRewindEdit === 'function',
-    (input: string): string => native.coreProjectRewindEdit(input));
+  hooks.coreProjectRewindEdit = optionalWorker(() => typeof native.coreProjectRewindEdit === 'function', projectRewindEdit);
   hooks.coreProjectGraphLayout = displayReplay(() => typeof native.coreProjectGraphLayout === 'function',
     (input: string): string => native.coreProjectGraphLayout(input));
   hooks.coreProjectMinutesWait = displayReplay(() => typeof native.coreProjectMinutesWait === 'function',
     (input: string): string => native.coreProjectMinutesWait(input));
   hooks.coreProjectPromptCache = displayReplay(() => typeof native.coreProjectPromptCache === 'function',
     (input: string): string => native.coreProjectPromptCache(input));
+  hooks.coreProjectSessionInfo = displayReplay(() => typeof native.coreProjectSessionInfo === 'function',
+    (input: string): string => native.coreProjectSessionInfo(input));
+  hooks.coreProjectProviderImportLink = displayReplay(() => typeof native.coreProjectProviderImportLink === 'function',
+    (input: string): string => native.coreProjectProviderImportLink(input));
+  hooks.coreProjectInboxSources = displayReplay(() => typeof native.coreProjectInboxSources === 'function',
+    (input: string): string => native.coreProjectInboxSources(input));
   hooks.coreProjectTodoCounts = displayReplay(() => typeof native.coreProjectTodoCounts === 'function',
     (input: string): string => native.coreProjectTodoCounts(input));
   hooks.coreProjectPrefScope = displayReplay(() => typeof native.coreProjectPrefScope === 'function',
     (input: string): string => native.coreProjectPrefScope(input));
-  hooks.coreProjectFileTypesExt = displayReplay(() => typeof native.coreProjectFileTypesExt === 'function',
-    (input: string): string => native.coreProjectFileTypesExt(input));
-  hooks.coreProjectFileTypes = displayReplay(() => typeof native.coreProjectFileTypes === 'function',
-    (head: Uint8Array): string => native.coreProjectFileTypes(head));
+  hooks.coreProjectFileTypesExt = optionalWorker(() => typeof native.coreProjectFileTypesExt === 'function', projectFileTypesExt);
+  hooks.coreProjectFileTypes = optionalWorker(() => typeof native.coreProjectFileTypes === 'function', projectFileTypes);
+  hooks.coreProjectAgentBots = displayReplay(() => typeof native.coreProjectAgentBots === 'function',
+    (input: string): string => native.coreProjectAgentBots(input));
+  hooks.coreProjectAttention = displayReplay(() => typeof native.coreProjectAttention === 'function',
+    (input: string): string => native.coreProjectAttention(input));
   try {
     if (typeof native.coreProjectSort === 'function') {
       hooks.coreProjectSort = (input: string): string => native.coreProjectSort(input);
@@ -446,21 +506,6 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
   } catch (_) {
     return hooks;
   }
-  // Probe independently: an older native module may throw on access to an absent symbol.
-  try {
-    if (typeof native.coreProjectBackgroundFold === 'function') {
-      hooks.coreProjectBackgroundFold = (input: string): string => {
-        try {
-          return native.coreProjectBackgroundFold(input);
-        } catch (_) {
-          // No verdict: leave folding to the pure-TS reader, never hide a round on error.
-          return '';
-        }
-      };
-    }
-  } catch (_) {
-    return hooks;
-  }
   return hooks;
 }
 
@@ -543,6 +588,9 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectGraphLayout) names.push('coreProjectGraphLayout');
   if (hooks.coreProjectMinutesWait) names.push('coreProjectMinutesWait');
   if (hooks.coreProjectPromptCache) names.push('coreProjectPromptCache');
+  if (hooks.coreProjectSessionInfo) names.push('coreProjectSessionInfo');
+  if (hooks.coreProjectProviderImportLink) names.push('coreProjectProviderImportLink');
+  if (hooks.coreProjectInboxSources) names.push('coreProjectInboxSources');
   if (hooks.coreProjectTodoCounts) names.push('coreProjectTodoCounts');
   if (hooks.coreProjectPrefScope) names.push('coreProjectPrefScope');
   if (hooks.coreProjectFileTypesExt) names.push('coreProjectFileTypesExt');
@@ -557,6 +605,8 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectTaskIndex) names.push('coreProjectTaskIndex');
   if (hooks.coreProjectTurns) names.push('coreProjectTurns');
   if (hooks.coreProjectMarkdown) names.push('coreProjectMarkdown');
+  if (hooks.coreProjectAgentBots) names.push('coreProjectAgentBots');
+  if (hooks.coreProjectAttention) names.push('coreProjectAttention');
   return names;
 }
 

@@ -906,7 +906,7 @@ leader): one supervised task sent 16 events. The event now goes through `todosPu
 for the rest of the write, so each step sends one. Two traps: `askChanged` and the orphan pass broadcast `todos` on
 their own and kept a step at two until they used the same path, so never call `s.event` with `todos` directly; and tests
 that count events right after a write must wait with `todosTold` first. A pass that runs on a timer and looks only at
-open tasks takes them with `todosWhere`, not `todosOf(ctx, "*")`, which deep-copies every finished one too (27 MB per
+open tasks asks `task/book.Book` for just those, not for every row, which deep-copies every finished one too (27 MB per
 30 s at 4,000). The direction tree is not such a pass: a finished task decides whether a failed start in its row
 still counts, so it reads them all. The To-dos view's pushes (`todo_view_push.go`) need the same answer without that
 copy: their recheck and clock read only the to-dos they are about and take supersession from each to-do's title, PR,
@@ -1273,7 +1273,7 @@ Cleanup in `watchTurn` is too late when the production restart path drains an id
 
 ## Closing a task and recording delivery need one admission boundary (#5732)
 
-Checking `DoneAt` after a push returns, even again under `supervise.writeMu`, does not make a receipt atomic with `editTodo`: the user close does not take that mutex and can land after the guard but before the stored receipt. The guarded receipt must take `todos.writing` before `writeMu`, matching other todo writers, and hold it through the guard, database write and in-memory mirror. Close then either commits first and makes the guard refuse the receipt, or waits and commits after it. A regression needs a real store gate after the guard; closing while a notification RPC is in flight or merely clearing an earlier `writeMu` does not cover this interleaving.
+Checking `DoneAt` after a push returns, even again under the ledger's writer, does not make a receipt atomic with `editTodo`: the user close does not take that mutex and can land after the guard but before the stored receipt. The guarded receipt must take the to-do writer before the ledger's (`task/book.Book` does both), matching other to-do writes, and hold it through the guard, database write and in-memory mirror. Close then either commits first and makes the guard refuse the receipt, or waits and commits after it. A regression needs a real store gate after the guard; closing while a notification RPC is in flight or merely letting go of an earlier ledger write does not cover this interleaving.
 
 ## Scheduled runs need observable to-do progress (#9755)
 
@@ -2207,6 +2207,15 @@ A real sign-in attempt through ego lite ran into four walls in a row:
   day between two refusals would have lost the message at the second one. A stretch of refusals ends with a long pause.
 - A mark for "the owner was told" that is kept for a computer outlives the conversation it was told about, and hides the next
   problem. It is kept with the conversations that wait, and counts while one of them does.
+
+## A question the computer did not answer is not a no (2027-01-02, #52863)
+
+- Choosing a launcher asks the computer about one after another. A question that failed was noted, but the note was read only
+  when the whole choice failed. The computer came back before the next question, and the message ran on the default without a
+  word. Once an answer is missing, nothing that is chosen after it counts, also when the choice succeeds.
+- An empty result hides the same thing: a launcher list that could not be read looked like a launcher of no agent. Return the
+  error beside the value where a choice depends on it.
+- To reproduce it, let only the first question fail. A test that keeps the computer away for all of them passes either way.
 
 ## Do not hold a message back for what only a new process can change
 

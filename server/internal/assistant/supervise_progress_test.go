@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -49,7 +50,7 @@ func kindsOf(list []supervisequeue.Signal) []string {
 func TestNoProgressWhileOnlySleepingAndPolling(t *testing.T) {
 	s := withKnowledge(&Service{})
 	base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
-	task := Todo{ID: "t", Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}} // 30 minutes
+	task := todobook.Todo{ID: "t", Supervision: &todobook.Supervision{Supervisor: "main", ExpectMinutes: 10}} // 30 minutes
 	var first supervisequeue.Signal
 	for i := 0; i <= 40; i++ {
 		now := base.Add(time.Duration(i) * time.Minute)
@@ -82,7 +83,7 @@ func TestNoProgressWhileOnlySleepingAndPolling(t *testing.T) {
 // went silent is stalled's, not this signal's.
 func TestNoProgressNotRaisedOnRealProgress(t *testing.T) {
 	base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
-	task := Todo{ID: "t", Supervision: &Supervision{Supervisor: "main"}}
+	task := todobook.Todo{ID: "t", Supervision: &todobook.Supervision{Supervisor: "main"}}
 	type step func(s *Service, now time.Time, c *proto.Session)
 	cases := []struct {
 		name string
@@ -153,18 +154,18 @@ func TestNoProgressPostPRPollingUsesShortWindow(t *testing.T) {
 	base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name string
-		task Todo
+		task todobook.Todo
 	}{
 		{
 			name: "recorded open PR",
-			task: Todo{ID: "t", PRURL: "https://github.com/o/r/pull/123",
+			task: todobook.Todo{ID: "t", PRURL: "https://github.com/o/r/pull/123",
 				PRStatus:    &stages.TodoPRStatus{URL: "https://github.com/o/r/pull/123", State: "open"},
-				Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}},
+				Supervision: &todobook.Supervision{Supervisor: "main", ExpectMinutes: 10}},
 		},
 		{
 			name: "recorded PR URL without status",
-			task: Todo{ID: "t", PRURL: "https://github.com/o/r/pull/123",
-				Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}},
+			task: todobook.Todo{ID: "t", PRURL: "https://github.com/o/r/pull/123",
+				Supervision: &todobook.Supervision{Supervisor: "main", ExpectMinutes: 10}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -187,7 +188,7 @@ func TestNoProgressPostPRPollingUsesShortWindow(t *testing.T) {
 
 func TestNoProgressPrePRGitHubResearchIsNeutral(t *testing.T) {
 	base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
-	task := Todo{ID: "t", Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}}
+	task := todobook.Todo{ID: "t", Supervision: &todobook.Supervision{Supervisor: "main", ExpectMinutes: 10}}
 	reads := []string{
 		transcript.Activity("Bash", json.RawMessage(`{"command":"gh issue view 101"}`)),
 		transcript.Activity("Bash", json.RawMessage(`{"command":"gh pr view 202"}`)),
@@ -212,7 +213,7 @@ func TestNoProgressPrePRGitHubResearchIsNeutral(t *testing.T) {
 
 func TestNoProgressPrePRRepeatedGitHubReadIsPolling(t *testing.T) {
 	base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
-	task := Todo{ID: "t", Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}}
+	task := todobook.Todo{ID: "t", Supervision: &todobook.Supervision{Supervisor: "main", ExpectMinutes: 10}}
 	read := transcript.Activity("Bash", json.RawMessage(`{"command":"gh pr view 202"}`))
 	s := withKnowledge(&Service{})
 	for i := 0; i <= 4; i++ {
@@ -230,9 +231,9 @@ func TestNoProgressPrePRRepeatedGitHubReadIsPolling(t *testing.T) {
 
 func TestNoProgressPostPRNeutralReadsDoNotDiluteWaitRatio(t *testing.T) {
 	base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
-	task := Todo{ID: "t", PRURL: "https://github.com/o/r/pull/123",
+	task := todobook.Todo{ID: "t", PRURL: "https://github.com/o/r/pull/123",
 		PRStatus:    &stages.TodoPRStatus{URL: "https://github.com/o/r/pull/123", State: "open"},
-		Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}}
+		Supervision: &todobook.Supervision{Supervisor: "main", ExpectMinutes: 10}}
 	s := withKnowledge(&Service{})
 	for i := 0; i <= 10; i++ {
 		var activity string
@@ -266,7 +267,7 @@ func TestNoProgressFailedOrDryRunCreateDoesNotStartShortWindow(t *testing.T) {
 	base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
 	for _, command := range []string{"gh pr create --dry-run", "gh pr create --title x"} {
 		t.Run(command, func(t *testing.T) {
-			task := Todo{ID: "t", Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}}
+			task := todobook.Todo{ID: "t", Supervision: &todobook.Supervision{Supervisor: "main", ExpectMinutes: 10}}
 			create := transcript.Activity("Bash", json.RawMessage(fmt.Sprintf(`{"command":%q}`, command)))
 			s := withKnowledge(&Service{})
 			for i := 0; i <= 10; i++ {
@@ -289,7 +290,7 @@ func TestNoProgressFailedOrDryRunCreateDoesNotStartShortWindow(t *testing.T) {
 
 func TestNoProgressDryRunCreateAt25MinutesDoesNotResetWindow(t *testing.T) {
 	base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
-	task := Todo{ID: "t", Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}}
+	task := todobook.Todo{ID: "t", Supervision: &todobook.Supervision{Supervisor: "main", ExpectMinutes: 10}}
 	create := transcript.Activity("Bash", json.RawMessage(`{"command":"gh pr create --dry-run"}`))
 	s := withKnowledge(&Service{})
 	for i := 0; i <= 24; i++ {
@@ -311,9 +312,9 @@ func TestNoProgressDryRunCreateAt25MinutesDoesNotResetWindow(t *testing.T) {
 
 func TestNoProgressPostPRWindowIsTaskBoundWithinOneStretch(t *testing.T) {
 	base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
-	withPR := Todo{ID: "with-pr", PRURL: "https://github.com/o/r/pull/1",
-		Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}}
-	withoutPR := Todo{ID: "without-pr", Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}}
+	withPR := todobook.Todo{ID: "with-pr", PRURL: "https://github.com/o/r/pull/1",
+		Supervision: &todobook.Supervision{Supervisor: "main", ExpectMinutes: 10}}
+	withoutPR := todobook.Todo{ID: "without-pr", Supervision: &todobook.Supervision{Supervisor: "main", ExpectMinutes: 10}}
 	s := withKnowledge(&Service{})
 	for i := 0; i <= 10; i++ {
 		c := spinning(base, i, pollActivity(i))
@@ -333,9 +334,9 @@ func TestNoProgressPostPRWindowIsTaskBoundWithinOneStretch(t *testing.T) {
 
 func TestNoProgressTaskBindingPrecedesObservation(t *testing.T) {
 	base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
-	withPR := Todo{ID: "with-pr", PRURL: "https://github.com/o/r/pull/1",
-		Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}}
-	withoutPR := Todo{ID: "without-pr", Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}}
+	withPR := todobook.Todo{ID: "with-pr", PRURL: "https://github.com/o/r/pull/1",
+		Supervision: &todobook.Supervision{Supervisor: "main", ExpectMinutes: 10}}
+	withoutPR := todobook.Todo{ID: "without-pr", Supervision: &todobook.Supervision{Supervisor: "main", ExpectMinutes: 10}}
 	s := withKnowledge(&Service{})
 
 	// The first task binds the session watch to its post-PR window.
@@ -382,9 +383,9 @@ func TestNoProgressPostPRWindow(t *testing.T) {
 	}{{"open", 9, 10 * time.Minute, true}, {"merged", 10, 30 * time.Minute, false}} {
 		t.Run(tc.state, func(t *testing.T) {
 			base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
-			task := Todo{ID: "t", PRURL: "https://github.com/o/r/pull/123",
+			task := todobook.Todo{ID: "t", PRURL: "https://github.com/o/r/pull/123",
 				PRStatus:    &stages.TodoPRStatus{URL: "https://github.com/o/r/pull/123", State: tc.state},
-				Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}}
+				Supervision: &todobook.Supervision{Supervisor: "main", ExpectMinutes: 10}}
 			s := withKnowledge(&Service{})
 			var c proto.Session
 			for i := 0; i <= tc.quiet; i++ {
@@ -411,8 +412,8 @@ func TestNoProgressPostPRWindow(t *testing.T) {
 // must not kill a legitimate active task.
 func TestNoProgressPostPRDoesNotPenalizeActiveWork(t *testing.T) {
 	base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
-	task := Todo{ID: "t", PRURL: "https://github.com/o/r/pull/123",
-		Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}}
+	task := todobook.Todo{ID: "t", PRURL: "https://github.com/o/r/pull/123",
+		Supervision: &todobook.Supervision{Supervisor: "main", ExpectMinutes: 10}}
 	for _, active := range []string{"在跑测试", "在编译"} { // i18n-ignore: node activity
 		t.Run(active, func(t *testing.T) {
 			s := withKnowledge(&Service{})
@@ -437,9 +438,9 @@ func TestNoProgressPostPRDoesNotPenalizeActiveWork(t *testing.T) {
 // A reused Agent session starts a new task without inheriting the previous task's post-PR window.
 func TestNoProgressPostPRWindowDoesNotLeakAcrossTasks(t *testing.T) {
 	base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
-	first := Todo{ID: "first", PRURL: "https://github.com/o/r/pull/1",
-		Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}}
-	second := Todo{ID: "second", Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}}
+	first := todobook.Todo{ID: "first", PRURL: "https://github.com/o/r/pull/1",
+		Supervision: &todobook.Supervision{Supervisor: "main", ExpectMinutes: 10}}
+	second := todobook.Todo{ID: "second", Supervision: &todobook.Supervision{Supervisor: "main", ExpectMinutes: 10}}
 	s := withKnowledge(&Service{})
 	for i := 0; i <= 10; i++ {
 		c := spinning(base, i, pollActivity(i))
@@ -512,27 +513,24 @@ func TestNoProgressSuperviseWatchBindsSharedSessionByTask(t *testing.T) {
 	base := time.Now().UTC().Truncate(time.Second)
 	firstPR := "https://github.com/o/r/pull/1"
 
-	s.todos.mu.Lock()
-	s.todos.todos[first.ID].PRURL = firstPR
-	s.todos.todos[first.ID].PRStatus = &stages.TodoPRStatus{URL: firstPR, State: "open"}
-	s.todos.todos[first.ID].Supervision.ExpectMinutes = 10
-	second := Todo{
+	bookEditFull(s, first.ID, func(t *todobook.Todo) { t.PRURL = firstPR })
+	bookEditFull(s, first.ID, func(t *todobook.Todo) { t.PRStatus = &stages.TodoPRStatus{URL: firstPR, State: "open"} })
+	bookEditFull(s, first.ID, func(t *todobook.Todo) { t.Supervision.ExpectMinutes = 10 })
+	firstResident, _ := s.book().Resident(first.ID)
+	second := todobook.Todo{
 		ID: "second", Title: "second", Origin: "conv1", CreatedAt: base, UpdatedAt: base,
-		Agents:      slices.Clone(s.todos.todos[first.ID].Agents),
-		Supervision: &Supervision{Supervisor: "conv1", ExpectMinutes: 10},
+		Agents:      slices.Clone(firstResident.Agents),
+		Supervision: &todobook.Supervision{Supervisor: "conv1", ExpectMinutes: 10},
 	}
 	closed := base
 	second.DoneAt = &closed
-	s.todos.todos[second.ID] = &second
-	s.todos.mu.Unlock()
+	seedTodoMap(s, map[string]*todobook.Todo{second.ID: &second})
 
 	// The first task is observed with its open PR, then closed as the second task begins on the same agent session.
 	f.setSessions("box", spinning(base, 0, pollActivity(0)))
 	s.superviseWatch(ctx, base)
-	s.todos.mu.Lock()
-	s.todos.todos[first.ID].DoneAt = &closed
-	s.todos.todos[second.ID].DoneAt = nil
-	s.todos.mu.Unlock()
+	bookEditFull(s, first.ID, func(t *todobook.Todo) { t.DoneAt = &closed })
+	bookEditFull(s, second.ID, func(t *todobook.Todo) { t.DoneAt = nil })
 	s.supervise.progress.mu.Lock()
 	before := s.supervise.progress.m[[2]string{"box", "s1"}]
 	if before == nil {
@@ -584,7 +582,7 @@ func TestNoProgressSuperviseWatchBindsSharedSessionByTask(t *testing.T) {
 func TestNoProgressTracksBackgroundWorkflowAndSubagentProgress(t *testing.T) {
 	s := withKnowledge(&Service{})
 	base := time.Now()
-	task := Todo{ID: "t", Supervision: &Supervision{Supervisor: "main"}}
+	task := todobook.Todo{ID: "t", Supervision: &todobook.Supervision{Supervisor: "main"}}
 	for i := 0; i <= 40; i++ {
 		now := base.Add(time.Duration(i) * time.Minute)
 		row := spinning(base, i)

@@ -1,5 +1,10 @@
 package assistant
 
+import (
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+)
+
 // TaskChange is one thing learned about a process's background tasks: a list read, a list or an event it reported
 // (TaskNews), how a Stop ended (TurnInterrupted), or what it knew as a connection took it over (TasksTakenOver).
 type TaskChange interface {
@@ -11,23 +16,28 @@ type TaskChange interface {
 type taskPlace struct {
 	Seat
 	id       string
+	other    bool // another process already owns this id
 	current  bool // p is the conversation's process on this connection
 	kept     bool // p waits for the next connection
 	recorded bool // the conversation has a record here
 	over     bool // this connection handed its conversations over
 }
 
-// ChangeTasks applies c to p, unless p is on another connection by now: here is false then, and nothing was done.
-// recorded: the conversation has a record on this one. over: this one handed its conversations over. The Node's mutex is
-// held.
-func (s Seat) ChangeTasks(p *Process, c TaskChange, recorded, over bool) (tasks []string, save, here bool) {
+// changeTasks applies c to p, unless p is on another connection by now: here is false then, and nothing was done.
+// recorded: the conversation has a record on this one.
+func (s Seat) changeTasks(p *Process, c TaskChange, recorded bool) (tasks []string, save, here bool) {
 	id, _ := ExitSnapshot(p)
-	at := taskPlace{Seat: s, id: id, current: s.owner.Session(id) == p, recorded: recorded, over: over}
+	at := taskPlace{Seat: s, id: id, recorded: recorded}
 	if s.at != nil {
 		s.at.mu.Lock()
 		defer s.at.mu.Unlock()
-		at.kept = !at.current && s.at.kept.Has(id, p)
 	}
+	s.owner.mu.Lock()
+	defer s.owner.mu.Unlock()
+	current := s.owner.bySession[id]
+	at.current, at.other = current == p, current != nil && current != p
+	at.kept = !at.current && s.at != nil && s.at.kept.Has(id, p)
+	at.over = s.owner.recoveryClosed
 	if on := p.Connection(); on != nil && on != s.on {
 		return nil, false, false
 	}
@@ -61,7 +71,7 @@ type turnInterrupted struct{ failed bool }
 func TurnInterrupted(failed bool) TaskChange { return turnInterrupted{failed} }
 
 func (c turnInterrupted) change(p *Process, at taskPlace) (tasks []string, save bool) {
-	left := !at.current && !at.kept && (at.owner.Session(at.id) != nil || at.over)
+	left := !at.current && !at.kept && (at.other || at.over)
 	p.TasksStopped(!left)
 	if left {
 		return nil, false
@@ -72,11 +82,36 @@ func (c turnInterrupted) change(p *Process, at taskPlace) (tasks []string, save 
 			at.at.kept.Delete(at.id)
 		} else if at.current {
 			p.KeepLaunch(at.policy)
-			at.owner.Take(at.id)
+			p.RetireRunner()
+			at.owner.leaveAllLocked(at.id, p)
 		}
 	}
 	if at.at != nil && (at.kept || !at.recorded) {
 		at.at.stopLocked(at.id, p)
 	}
 	return nil, !at.kept || c.failed
+}
+
+// CommitTasks checks the process and its binding inside the record transaction.
+// A false result sends the observation to the new connection's store.
+func (s Seat) CommitTasks(rows *record.Store, p *Process, change TaskChange) bool {
+	return rows.CommitProcessTasks(p.ID(), func(recorded bool) (recordwire.AssistantLaunch, []string, bool, bool) {
+		tasks, save, here := s.changeTasks(p, change, recorded)
+		return LaunchOf(p, p.ID()), tasks, save, here
+	})
+}
+
+// PersistAdoptedTasks publishes only what this generation still owns. A later
+// connection receives its own adoption event if it won the race.
+func (s Seat) PersistAdoptedTasks(rows *record.Store, adopted []*Process) {
+	for _, p := range adopted {
+		s.CommitTasks(rows, p, TasksTakenOver(s.on))
+	}
+}
+
+func (s Seat) StoppedTasks() (stopped []recordwire.AssistantLaunch) {
+	for id, p := range s.TakeStopped() {
+		stopped = append(stopped, LaunchOf(p, id))
+	}
+	return stopped
 }

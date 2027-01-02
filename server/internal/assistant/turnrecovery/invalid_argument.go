@@ -147,18 +147,28 @@ func StoppedTransientLine(l i18n.Lang, assistant, rateLimited, capacityUnavailab
 	}
 }
 
+// WorkerKillInterrupt reports whether turnErr and turnErrKind represent a force-stopped
+// local Antigravity worker process (SIGTERM or SIGKILL, excluding clean exit 0).
+func WorkerKillInterrupt(turnErr, turnErrKind string) bool {
+	kind := strings.TrimSpace(turnErrKind)
+	if kind != "" && kind != proto.TurnErrorStopped {
+		return false
+	}
+	switch strings.TrimSpace(turnErr) {
+	case "agy acp exited (SIGTERM)", "agy acp exited (SIGKILL)":
+		return true
+	default:
+		return false
+	}
+}
+
 // CleanWorkerProcessExit reports whether a session's turn ended because its local Antigravity worker process exited
 // cleanly (0) or was terminated by SIGTERM/SIGKILL (#21106). That is a local process stop, not a model-service error.
 func CleanWorkerProcessExit(c proto.Session) bool {
 	if c.TurnErrorKind != "" && c.TurnErrorKind != proto.TurnErrorStopped {
 		return false
 	}
-	switch strings.TrimSpace(c.TurnError) {
-	case "agy acp exited (0)", "agy acp exited (SIGTERM)", "agy acp exited (SIGKILL)":
-		return true
-	default:
-		return false
-	}
+	return WorkerKillInterrupt(c.TurnError, c.TurnErrorKind) || strings.TrimSpace(c.TurnError) == "agy acp exited (0)"
 }
 
 // LimitLine formats a usage-limit wait line in l: when the CLI resumes by itself, or when the limit resets.

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -22,7 +23,7 @@ func missingPaneTaskFixture(t *testing.T, row proto.Session) (*Service, *fakeHub
 	st := newFleetMem()
 	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)})
 	done := time.Now().Add(-taskCloseIdle - time.Hour)
-	putTodo(s, Todo{ID: "done-task", Origin: "conv1", DoneAt: &done, Agents: []TodoAgent{{MachineID: row.MachineID, SessionID: row.SessionID}}})
+	putTodo(s, todobook.Todo{ID: "done-task", Origin: "conv1", DoneAt: &done, Agents: []todobook.TodoAgent{{MachineID: row.MachineID, SessionID: row.SessionID}}})
 	return s, f, done
 }
 

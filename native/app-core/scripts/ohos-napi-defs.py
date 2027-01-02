@@ -83,6 +83,9 @@ SIGNATURES = {
     "coreProjectGraphLayout": [("input", "string")],
     "coreProjectMinutesWait": [("input", "string")],
     "coreProjectPromptCache": [("input", "string")],
+    "coreProjectSessionInfo": [("input", "string")],
+    "coreProjectProviderImportLink": [("input", "string")],
+    "coreProjectInboxSources": [("input", "string")],
     "coreProjectTodoCounts": [("input", "string")],
     "coreProjectPrefScope": [("input", "string")],
     "coreProjectFileTypesExt": [("input", "string")],
@@ -97,6 +100,8 @@ SIGNATURES = {
     "coreProjectTaskIndex": [("input", "string")],
     "coreProjectTurns": [("input", "string")],
     "coreProjectMarkdown": [("input", "string")],
+    "coreProjectAgentBots": [("input", "string")],
+    "coreProjectAttention": [("input", "string")],
 }
 
 

@@ -84,9 +84,11 @@ func (n *Node) stopIdleAssistant(id string, p *nodeassistant.Process) bool {
 		n.mu.Unlock()
 		return false
 	}
-	n.takeAssistantLocked(id)
-	n.seat().Forget(p, false)
+	taken, _ := n.seat().TakeUnlessTurning(id, p)
 	n.mu.Unlock()
+	if taken == nil {
+		return false
+	}
 	p.Stop()
 	return true
 }

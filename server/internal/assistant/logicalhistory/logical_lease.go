@@ -3,9 +3,10 @@ package logicalhistory
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/db"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 // Execution leases (#18578). A logical conversation's execution authority used to be a FOR SHARE transaction held

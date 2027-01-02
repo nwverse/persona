@@ -10,6 +10,7 @@ import (
 	"time"
 
 	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -152,9 +153,7 @@ func TestCancelledTaskAgentTerminal(t *testing.T) {
 				t.Fatalf("cancellation skipped the inactivity grace: %v", got)
 			}
 			old := time.Now().Add(-time.Hour)
-			s.todos.mu.Lock()
-			s.todos.todos[todo.ID].DoneAt = &old
-			s.todos.mu.Unlock()
+			bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.DoneAt = &old })
 			s.closeDoneTaskAgents(ctx, taskCloseRefused{}, doneSeen{{"mac", row.SessionID}: {done: old, running: old}})
 			got := retireCalls(ft.f)
 			if tc.want == "" {
@@ -290,7 +289,7 @@ func TestOpenTaskKeepsTerminalAfterUnexplainedStop(t *testing.T) {
 }
 
 func TestTerminalResumeOptionTargetsOnlyItsBoundAgent(t *testing.T) {
-	task := Todo{Agents: []TodoAgent{{MachineID: "box", SessionID: "00000001-example"}}}
+	task := todobook.Todo{Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "00000001-example"}}}
 	asked := time.Now()
 	label := "Resume 00000001 on its terminal page"
 	if target := decisionTerminal(task, label, asked); target == nil || target.MachineID != "box" {
@@ -307,7 +306,7 @@ func TestTerminalResumeOptionTargetsOnlyItsBoundAgent(t *testing.T) {
 	if decisionTerminal(task, label, asked) != nil {
 		t.Fatal("released Agent")
 	}
-	task.Agents = append(task.Agents, TodoAgent{MachineID: "box", SessionID: "00000001-other", LinkedAt: asked.Add(time.Minute)})
+	task.Agents = append(task.Agents, todobook.TodoAgent{MachineID: "box", SessionID: "00000001-other", LinkedAt: asked.Add(time.Minute)})
 	if decisionTerminal(task, label, asked) != nil {
 		t.Fatal("matching prefix from a later Agent binding")
 	}
@@ -319,7 +318,7 @@ func TestNeedsUserRejectsTerminalControlAsDecision(t *testing.T) {
 	args := rolloutDecision()
 	const manual = "Resume the Agent on its terminal page"
 	args["recommend"] = manual
-	args["options"] = []DecisionOption{{Label: manual, LeadsTo: "Open the terminal"}, {Label: "Replace", LeadsTo: "Start a new Agent"}}
+	args["options"] = []todobook.DecisionOption{{Label: manual, LeadsTo: "Open the terminal"}, {Label: "Replace", LeadsTo: "Start a new Agent"}}
 	got, err := reviewErr(s, todo.ID, args)
 	if err == nil || !strings.Contains(err.Error(), "terminal page") {
 		t.Fatalf("unexecutable decision accepted: %s, %v", got, err)

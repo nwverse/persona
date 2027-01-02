@@ -10,11 +10,11 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-func cleanCriterionArtifacts(t Todo, callerMachine string, input []assistantwire.CriterionArtifact) ([]assistantwire.CriterionArtifact, error) {
+func cleanCriterionArtifacts(t todobook.Todo, callerMachine string, input []assistantwire.CriterionArtifact) ([]assistantwire.CriterionArtifact, error) {
 	return cleanCriterionArtifactsForSession(t, callerMachine, "", input, prvalidation.Settings{})
 }
 
-func cleanCriterionArtifactsForSession(t Todo, callerMachine, callerSession string, input []assistantwire.CriterionArtifact, prVal prvalidation.Settings) ([]assistantwire.CriterionArtifact, error) {
+func cleanCriterionArtifactsForSession(t todobook.Todo, callerMachine, callerSession string, input []assistantwire.CriterionArtifact, prVal prvalidation.Settings) ([]assistantwire.CriterionArtifact, error) {
 	baseDir := taskapp.ResolveAgentArtifactBase(callerMachine, callerSession, len(t.Agents), func(i int) (string, string, string, bool) {
 		a := t.Agents[i]
 		return a.MachineID, a.SessionID, a.Cwd, a.DismissedAt == nil && a.ReleasedAt == nil
@@ -26,6 +26,8 @@ func cleanCriterionArtifactsForSession(t Todo, callerMachine, callerSession stri
 			return f.HeadOID
 		})
 	}, func(machine wireids.MachineID) bool {
-		return slices.ContainsFunc(t.Agents, func(agent TodoAgent) bool { return agent.MachineID == string(machine) && agent.DismissedAt == nil })
+		return slices.ContainsFunc(t.Agents, func(agent todobook.TodoAgent) bool {
+			return agent.MachineID == string(machine) && agent.DismissedAt == nil
+		})
 	})
 }

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -16,7 +17,7 @@ import (
 // task_plan's todo_id (#5279): a task runs on a todo the conversation opened (a Lark topic's) instead of making one.
 
 // openedTodo is the todo a topic's first message opens (the main conversation m1 its origin).
-func (e *threadEnv) openedTodo() Todo {
+func (e *threadEnv) openedTodo() todobook.Todo {
 	e.t.Helper()
 	e.deliver(rootEvent("om_open", "发天气 App 1.3 版"))
 	todo := onlyTodo(e.s)
@@ -72,19 +73,19 @@ func TestTaskPlanTodoIDRefusals(t *testing.T) {
 	released := time.Now()
 	for _, c := range []struct {
 		name string
-		todo Todo // put in memory, when it has an id
+		todo todobook.Todo // put in memory, when it has an id
 		ids  []string
 		want string
 	}{
-		{"no such todo", Todo{}, []string{"todo_nope"}, "there is no such todo"},
-		{"another conversation's", Todo{ID: "todo_x", Origin: "c1x1x1"}, []string{"todo_x"}, "not opened from this conversation"},
-		{"opened by nobody", Todo{ID: "todo_x"}, []string{"todo_x"}, "not opened from this conversation"},
-		{"done", Todo{ID: "todo_x", Origin: "m1", DoneAt: &released}, []string{"todo_x"}, "already done"},
+		{"no such todo", todobook.Todo{}, []string{"todo_nope"}, "there is no such todo"},
+		{"another conversation's", todobook.Todo{ID: "todo_x", Origin: "c1x1x1"}, []string{"todo_x"}, "not opened from this conversation"},
+		{"opened by nobody", todobook.Todo{ID: "todo_x"}, []string{"todo_x"}, "not opened from this conversation"},
+		{"done", todobook.Todo{ID: "todo_x", Origin: "m1", DoneAt: &released}, []string{"todo_x"}, "already done"},
 		// A failed start is taken up again (TestTaskPlanTodoIDTakesAFailedStart); a cancelled one is closed for good.
-		{"a cancelled failed start", Todo{ID: "todo_x", Origin: "m1", DoneAt: &released, StartError: "没开起来", CancelledAt: &released},
+		{"a cancelled failed start", todobook.Todo{ID: "todo_x", Origin: "m1", DoneAt: &released, StartError: "没开起来", CancelledAt: &released},
 			[]string{"todo_x"}, "already done"},
-		{"an agent working on it", Todo{ID: "todo_x", Origin: "m1", Agents: []TodoAgent{{MachineID: "box", SessionID: "agent01"}}}, []string{"todo_x"}, "an agent is already working on it"},
-		{"twice in one plan", Todo{ID: "todo_x", Origin: "m1"}, []string{"todo_x", "todo_x"}, "already the todo of another task"},
+		{"an agent working on it", todobook.Todo{ID: "todo_x", Origin: "m1", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "agent01"}}}, []string{"todo_x"}, "an agent is already working on it"},
+		{"twice in one plan", todobook.Todo{ID: "todo_x", Origin: "m1"}, []string{"todo_x", "todo_x"}, "already the todo of another task"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := newThreadEnv(t, nil)
@@ -109,14 +110,14 @@ func TestTaskPlanTodoIDAllowsATodoWhoseAgentWasLetGo(t *testing.T) {
 	now := time.Now()
 	for _, c := range []struct {
 		name  string
-		agent TodoAgent
+		agent todobook.TodoAgent
 	}{
-		{"released", TodoAgent{MachineID: "box", SessionID: "agent01", ReleasedAt: &now}},
-		{"dismissed", TodoAgent{MachineID: "box", SessionID: "agent01", DismissedAt: &now}},
+		{"released", todobook.TodoAgent{MachineID: "box", SessionID: "agent01", ReleasedAt: &now}},
+		{"dismissed", todobook.TodoAgent{MachineID: "box", SessionID: "agent01", DismissedAt: &now}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := newThreadEnv(t, nil)
-			putTodo(e.s, Todo{ID: "todo_x", Title: "发版", Origin: "m1", Agents: []TodoAgent{c.agent}})
+			putTodo(e.s, todobook.Todo{ID: "todo_x", Title: "发版", Origin: "m1", Agents: []todobook.TodoAgent{c.agent}})
 			if _, err := e.s.toolTaskPlan(context.Background(), "m1", reuseArgs(true, "todo_x")); err != nil {
 				t.Fatal(err)
 			}
@@ -175,13 +176,15 @@ func TestTaskPlanTodoIDIsCheckedAgainOnStart(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	for _, c := range []struct {
 		name string
-		do   func(e *threadEnv, todo Todo)
+		do   func(e *threadEnv, todo todobook.Todo)
 		want string // the task's error; "" when the to-do it takes covers it instead
 	}{
 		// A to-do closed for good is confirmed existing work: the task is settled as covered by it, not started and not
 		// an error (#20861).
-		{"closed meanwhile", func(e *threadEnv, todo Todo) { e.must("PATCH", "/api/v1/todos/"+todo.ID, `{"done":true}`) }, ""},
-		{"given an agent meanwhile", func(e *threadEnv, todo Todo) { e.must("PUT", "/api/v1/todos/"+todo.ID+"/agents/box/agent01", "") }, "an agent is already working on it"},
+		{"closed meanwhile", func(e *threadEnv, todo todobook.Todo) { e.must("PATCH", "/api/v1/todos/"+todo.ID, `{"done":true}`) }, ""},
+		{"given an agent meanwhile", func(e *threadEnv, todo todobook.Todo) {
+			e.must("PUT", "/api/v1/todos/"+todo.ID+"/agents/box/agent01", "")
+		}, "an agent is already working on it"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := newThreadEnv(t, nil)
@@ -237,7 +240,7 @@ func TestTaskPlanTodoIDIsNotItsOwnDuplicate(t *testing.T) {
 	e := newThreadEnv(t, nil)
 	e.deliver(rootEvent("om_dup", "修 #1234 登录崩溃"))
 	todo := onlyTodo(e.s)
-	putTodo(e.s, Todo{ID: "todo_else", Title: "也是 #1234", Origin: "c1x1x1"})
+	putTodo(e.s, todobook.Todo{ID: "todo_else", Title: "也是 #1234", Origin: "c1x1x1"})
 	task := PlanTask{Title: "修 #1234", Prompt: "修好登录崩溃", Machine: "box", Cwd: "/code/app"}
 	got := e.s.planDuplicates(context.Background(), []PlanTask{task}, nil)
 	if !strings.Contains(got, todo.ID) || !strings.Contains(got, "todo_else") {

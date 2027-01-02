@@ -45,11 +45,9 @@ func TestProjectTodoListsBoundToMemory(t *testing.T) {
 	if code != 200 || out["count"].(float64) != 1 || dig(out["members"].([]any)[0].(map[string]any), "todo_id") != a {
 		t.Fatalf("list with a hidden member: %d %v", code, out)
 	}
-	e.h.mu.Lock()
-	r := e.h.rows[a]
+	r := e.bookRow(t, a)
 	r.Title = "memory moved on"
-	e.h.rows[a] = r
-	e.h.mu.Unlock()
+	e.publishBookRow(t, r)
 	if code, out = e.do(t, &e.reader, "GET", "/todos", nil); code != 503 || dig(out, "error", "code") != "snapshot_moved" {
 		t.Fatalf("list with a stale memory row: %d %v", code, out)
 	}
@@ -83,7 +81,7 @@ func TestProjectTodoAdjudicationOfAnotherTodo(t *testing.T) {
 	if err := e.d.CreateTodo(context.Background(), other); err != nil {
 		t.Fatal(err)
 	}
-	e.h.AddRow(context.Background(), other)
+	e.book.AddRow(context.Background(), other)
 	e.h.held = true
 	const op = "00000000-0000-4000-8000-000000000122"
 	code, out := e.do(t, &e.writer, "PATCH", "/todos/todo-other-project", map[string]any{"op_id": op, "generation": e.scope.Generation,
@@ -130,9 +128,7 @@ func TestProjectTodoRecoverByOpKey(t *testing.T) {
 	e := ptSetup(t)
 	const op = "00000000-0000-4000-8000-000000000141"
 	id, _ := e.r2(t, op, "81", "eighty-one")
-	e.h.mu.Lock()
-	delete(e.h.rows, id)
-	e.h.mu.Unlock()
+	e.forgetBookRow(t, id)
 	if err := e.d.Transaction(context.Background(), func(tx pgx.Tx) error {
 		_, err := tx.Exec(context.Background(), `UPDATE project_todo_projections SET state = 'pending' WHERE todo_id = $1`, id)
 		return err
@@ -146,7 +142,7 @@ func TestProjectTodoRecoverByOpKey(t *testing.T) {
 	if code, out := e.do(t, &e.writer, "GET", "/ops/"+op+"?identity="+identity, nil); code != 200 || out["outcome"] != "created" {
 		t.Fatalf("op query: %d %v", code, out)
 	}
-	if _, ok := e.h.row(id); !ok {
+	if _, ok := e.book.ProjectHeader(id); !ok {
 		t.Fatal("the op query did not project the confirmed success")
 	}
 	if n := e.count(t, `SELECT count(*) FROM project_todo_projections WHERE todo_id = $1 AND state = 'refresh_scheduled'`, id); n != 1 {

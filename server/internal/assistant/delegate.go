@@ -87,11 +87,11 @@ func (s *Service) delegatePolicyBlocked(ctx context.Context, ix proto.Interactio
 		return true
 	}
 	machine := s.canonical(ix.MachineID)
-	if t, open := s.todos.activeTodo([2]string{machine, ix.SessionID}); open && s.todoPolicyBlocked(ctx, machine, t) {
+	if t, open := s.book().ActiveTodo([2]string{machine, ix.SessionID}); open && s.todoPolicyBlocked(ctx, machine, t) {
 		return true
 	}
 	if ix.MachineID != "" && ix.MachineID != machine {
-		if t, open := s.todos.activeTodo([2]string{ix.MachineID, ix.SessionID}); open && s.todoPolicyBlocked(ctx, ix.MachineID, t) {
+		if t, open := s.book().ActiveTodo([2]string{ix.MachineID, ix.SessionID}); open && s.todoPolicyBlocked(ctx, ix.MachineID, t) {
 			return true
 		}
 	}
@@ -236,16 +236,9 @@ func (s *Service) recentTurns(ctx context.Context, machine, sid string, n int) (
 }
 
 // todoOfSession is the open todo the agent machine/sid works for, a task or not.
-func (s *Service) todoOfSession(ctx context.Context, machine, sid string) (Todo, bool) {
+func (s *Service) todoOfSession(ctx context.Context, machine, sid string) (todobook.Todo, bool) {
 	if s.ensureTodosLoaded(ctx) != nil {
-		return Todo{}, false
+		return todobook.Todo{}, false
 	}
-	return s.todos.openSessionTask(machine, sid)
-}
-
-// openSessionTask returns the open row bound to the session, copied for callers.
-func (b *todoBook) openSessionTask(machine, sid string) (Todo, bool) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.OpenSessionTask(b.todos, b.activeBySession, machine, sid)
+	return s.book().OpenSessionTask(machine, sid)
 }

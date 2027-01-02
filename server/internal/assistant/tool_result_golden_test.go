@@ -198,7 +198,7 @@ func TestGoldenTaskReviewResults(t *testing.T) {
 		return func(t *testing.T) (string, error) {
 			var s *Service
 			var f *fakeHub
-			var todo Todo
+			var todo todobook.Todo
 			if bot {
 				s, f, todo, _, _ = conclusionService(t, false)
 				s.noBackground = false
@@ -229,7 +229,7 @@ func TestGoldenTaskReviewResults(t *testing.T) {
 	r.run("rework past its rounds with a decision, a Lark card", func(t *testing.T) (string, error) {
 		s, f, todo, _, _ := conclusionService(t, false)
 		waitsForReview(t, s, f, todo.ID, "补了一部分")
-		if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool { v.Round = todobook.MaxReworkRounds; return true }); err != nil {
+		if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool { v.Round = todobook.MaxReworkRounds; return true }); err != nil {
 			t.Fatal(err)
 		}
 		return reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "rework", "note": "把深色截图补上，再跑一遍 CI",
@@ -240,7 +240,7 @@ func TestGoldenTaskReviewResults(t *testing.T) {
 	r.run("rework past the overall safety cap with a decision", func(t *testing.T) (string, error) {
 		s, f, todo := newSupervisedService(t)
 		waitsForReview(t, s, f, todo.ID, "round 10 done")
-		if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool { v.Round = todobook.MaxTotalReworkRounds; return true }); err != nil {
+		if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool { v.Round = todobook.MaxTotalReworkRounds; return true }); err != nil {
 			t.Fatal(err)
 		}
 		return reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "rework", "rework_kind": reworkExternalInput, "note": "yet another PR review cycle",
@@ -391,7 +391,7 @@ func TestGoldenAgentInterruptResults(t *testing.T) {
 	record("node found no turn, redirect", next, working)
 	for _, tc := range []struct{ name, then string }{{"still working", ""}, {"still working, queued", next}} {
 		r.run(tc.name, func(t *testing.T) (out string, err error) {
-			supervisedBubble(t, func(t *testing.T, s *Service, f *fakeHub, _ Todo) {
+			supervisedBubble(t, func(t *testing.T, s *Service, f *fakeHub, _ todobook.Todo) {
 				f.setSessions("box", working)
 				f.answerNode("session.interrupt", func(string, json.RawMessage) (any, error) { return map[string]bool{"ok": true}, nil })
 				f.answerNode(DeviceSessionSend, func(string, json.RawMessage) (any, error) { return map[string]bool{"queued": true}, nil })
@@ -434,8 +434,8 @@ func TestGoldenAgentInterruptResults(t *testing.T) {
 		}})
 		f.setSessions("box", agent)
 		done := time.Now().Add(-time.Minute)
-		putTodo(s, Todo{ID: "todo_123456", Origin: "conv1", DoneAt: &done, DoneBy: db.DoneByReview,
-			Supervision: &Supervision{Supervisor: "conv1", State: todobook.ReviewAccepted}, Agents: []TodoAgent{{MachineID: "box", SessionID: agent.SessionID}}})
+		putTodo(s, todobook.Todo{ID: "todo_123456", Origin: "conv1", DoneAt: &done, DoneBy: db.DoneByReview,
+			Supervision: &todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewAccepted}, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: agent.SessionID}}})
 		return call(t, s, next)
 	})
 	r.run("external assignment ended while stopping", func(t *testing.T) (string, error) {

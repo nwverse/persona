@@ -136,7 +136,7 @@ func testPureCoreBackgroundReads(t *testing.T) {
 	} {
 		mustDo(t, st.CreateTodo(ctx, row))
 	}
-	reviews, err := json.Marshal([]TaskReview{{
+	reviews, err := json.Marshal([]todobook.TaskReview{{
 		At: before, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), WaitingOn: "vendor", Reason: "Waiting for review", Parks: 1,
 	}})
 	mustDo(t, err)
@@ -223,7 +223,7 @@ func testPureCoreWorkspace(t *testing.T) {
 
 	e.must(http.MethodPost, planPath+"/start", `{}`)
 	waitFor(t, "the saved workspace plan to start", func() bool {
-		todo, ok := e.s.todoNow(task.ReservedTodoID)
+		todo, ok := e.s.book().Now(task.ReservedTodoID)
 		return ok && len(todo.Agents) == 1 && e.s.taskStarting.Load() == 0
 	})
 	head, err := st.TaskWorkspace(ctx, task.ReservedTodoID, "")
@@ -340,7 +340,7 @@ func testPureCorePRFollowup(t *testing.T) {
 	e.s.setTaskStage(ctx, task.ID, "review", fupPR)
 	_, err = runJSON(t, e.s, "conv1", "task_review", map[string]any{
 		"todo_id": task.ID, "verdict": "accepted", "link": fupPR, "note": "Checks passed",
-		"checks": []ReviewCheck{{Criterion: "Release checks pass", Met: true, Evidence: "Release smoke test passed"}},
+		"checks": []todobook.ReviewCheck{{Criterion: "Release checks pass", Met: true, Evidence: "Release smoke test passed"}},
 	})
 	mustDo(t, err)
 	if rows := followupRows(t, e.s); len(rows) != 1 || rows[0].TodoID != task.ID || rows[0].PRURL != fupPR {
@@ -376,8 +376,8 @@ func testPureCoreParentAsk(t *testing.T) {
 	mustDo(t, st.CreateTodo(ctx, db.TodoRow{ID: child, Title: "Choose the rollout", Origin: "conv1", PartOf: parent, CreatedAt: now, UpdatedAt: now}))
 	_, err := st.LinkTodoAgent(ctx, child, "box", "rollout_agent", "Release Agent", "/code/app", "claude", "", now)
 	mustDo(t, err)
-	options := []DecisionOption{{Label: "Staged"}, {Label: "All at once"}}
-	reviews, err := json.Marshal([]TaskReview{{
+	options := []todobook.DecisionOption{{Label: "Staged"}, {Label: "All at once"}}
+	reviews, err := json.Marshal([]todobook.TaskReview{{
 		At: now, Verdict: todobook.ReviewNeedsUser, Reason: "Which rollout?", Recommend: "Staged",
 		Options: options,
 	}})

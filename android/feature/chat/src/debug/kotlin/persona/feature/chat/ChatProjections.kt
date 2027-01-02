@@ -11,6 +11,9 @@ import persona.core.contracts.Interaction
 import persona.core.contracts.Item
 import persona.core.contracts.api.SharingSiteOrigin
 import persona.core.contracts.toolDisplayName
+import persona.core.data.ObservedForwardBlock
+import persona.core.data.ObservedForwardOrigin
+import persona.core.data.ObservedForwardRead
 import persona.core.data.ObservedLink
 import persona.core.data.ObservedTitle
 import persona.core.data.ObservedTitle.Choice
@@ -44,6 +47,29 @@ private val recentLinks = Recent<String> { a, b -> a == b }
 private val recentTitles = Recent<Interaction> { a, b -> a === b }
 private val recentReplies = Recent<Item> { a, b -> a === b }
 private val recentNotices = Recent<Item> { a, b -> a === b }
+
+// A forward's route, composer identity and photo handoffs are local. Build the wire view only on the worker.
+private fun ChatLinkContext.forwardBlock(origin: ForwardMessage.Origin?): ObservedForwardBlock {
+    val attributes = if (part.isEmpty()) extra else extra + ("part" to part)
+    return ObservedForwardBlock(kind, title, url, msg, attributes, text,
+        origin?.let { ObservedForwardOrigin(it.machine, it.session, it.item) })
+}
+
+internal fun observeForwardWrite(block: ChatLinkContext, xml: String,
+    submit: (String, () -> ObservedForwardBlock?) -> Unit = ProjectionAdapters::forwardWrite) {
+    if (block.isForward && xml.length <= 131_072) submit(xml) { block.forwardBlock(null) }
+}
+
+internal fun observeForwardRead(text: String, parsed: Pair<List<ChatLinkContext>, String>,
+    submit: (String, Int, () -> ObservedForwardRead?) -> Unit = ProjectionAdapters::forwardRead) {
+    val blocks = parsed.first
+    if (text.length > 131_072 || blocks.size !in 1..ForwardMessage.MOST || blocks.none { it.isForward }) return
+    submit(text, blocks.size) {
+        val origins = blocks.map { if (it.isForward) ForwardMessage.origin(it) else null }
+        val groups = forwardGroups(blocks.indices.toList()) { origins[it] }.filter { blocks[it.first()].isForward }
+        ObservedForwardRead(blocks.mapIndexed { index, block -> block.forwardBlock(origins[index]) }, groups, parsed.second)
+    }
+}
 
 // Chat lines and search can read the same item. Never fetch full text or queue the item itself.
 internal fun observeInjected(item: Item, local: Injected?, submit: (String, Injected?) -> Unit = ProjectionAdapters::injected) {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -172,7 +173,7 @@ func lastDoneReceipt(t *testing.T, s *Service, f *fakeHub) receiptBody {
 }
 
 // givePlanAReroute writes a reroute onto the plan task that runs todo, the shape a health detour leaves behind.
-func givePlanAReroute(t *testing.T, s *Service, todo Todo) {
+func givePlanAReroute(t *testing.T, s *Service, todo todobook.Todo) {
 	t.Helper()
 	ctx := context.Background()
 	p, err := s.loadPlan(ctx, todo.PlanID)

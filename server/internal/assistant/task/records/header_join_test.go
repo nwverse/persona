@@ -3,9 +3,10 @@ package records
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/db"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 type headerJoinStore struct {

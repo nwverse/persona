@@ -17,6 +17,7 @@ import (
 	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -494,7 +495,7 @@ func TestLegacySpawnedSubagentLoadsWithoutInitializingTodos(t *testing.T) {
 	}
 
 	// 2. Next call recovers both cross-machine and same-machine task_spawn provenance directly
-	// without calling ListTodos or marking s.todos.loaded.
+	// without calling ListTodos or marking s.book().Loaded().
 	st.agentsMu.Lock()
 	st.agentsErr = nil
 	st.agentsMu.Unlock()
@@ -512,9 +513,7 @@ func TestLegacySpawnedSubagentLoadsWithoutInitializingTodos(t *testing.T) {
 		localRows[0].SubagentOrigin() != proto.SubagentOriginSpawned {
 		t.Fatalf("same-machine task_spawn provenance wrong: %+v %+v", localRows[0], localRows[0].Hierarchy)
 	}
-	s.todos.mu.RLock()
-	todosLoaded := s.todos.loaded
-	s.todos.mu.RUnlock()
+	todosLoaded := s.book().Loaded()
 	st.agentsMu.Lock()
 	listTodosHit := st.listTodosHit
 	st.agentsMu.Unlock()
@@ -531,12 +530,9 @@ func TestLegacySpawnedSubagentLoadsWithoutInitializingTodos(t *testing.T) {
 		},
 	}
 	s2 := New(Options{Hub: newFakeHub(), Store: func() Store { return st2 }, Logf: testLogf(t)})
-	s2.todos.mu.Lock()
-	s2.todos.loaded = true
-	s2.todos.todos = map[string]*Todo{
-		"t2": {ID: "t2", Agents: []TodoAgent{{MachineID: "box", SessionID: "mem-spawn", Source: sourceSpawned, Via: "mac/lead"}}},
-	}
-	s2.todos.mu.Unlock()
+	replaceTodoRowsForTest(s2, map[string]*todobook.Todo{
+		"t2": {ID: "t2", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "mem-spawn", Source: sourceSpawned, Via: "mac/lead"}}},
+	})
 	memRows := []proto.Session{{MachineID: "box", SessionID: "mem-spawn", Status: proto.StatusWorking}}
 	s2.decorateSubagents(ctx, "box", memRows)
 	if !memRows[0].IsSubagent || memRows[0].ParentSessionID != "lead" || memRows[0].ParentMachineID() != "mac" ||

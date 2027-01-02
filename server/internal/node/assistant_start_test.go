@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -72,7 +71,7 @@ func TestAssistantSendKeepsFrozenInstructionsUntilCompaction(t *testing.T) {
 	mustErr(t, err)
 	w63Check(t, f.proc(id) == first && nowOf(first).Model.FixedInstructions == "stacked_bar", "restarted or altered frozen instructions before compaction")
 	waitFor(t, "the turn to end", func() bool { return f.turnOver(id) })
-	n.contextCompacted(id)
+	n.processes.ContextCompacted(n.recoveryRecords(), newUUID, id)
 	_, err = n.admitAssistant(ctx, assistantMessage{id: id, text: "after compaction"})
 	mustErr(t, err)
 	p := f.proc(id)
@@ -93,19 +92,19 @@ func TestReplacedProcessLeavesItsSuccessorAlone(t *testing.T) {
 	n, p, q := assistantNode(t), startedLike(fakeAssistantProc("conv", 1, "", false, false), func(v *procNow) { v.Cmd, v.Partial = &exec.Cmd{}, "old answer" }), startedLike(fakeAssistantProc("conv", 2, "", false, false), func(v *procNow) { v.Stdin, v.Partial = &stdinBuf{}, "new answer" })
 	k := residentOf(n)
 	p.WatchedOn(nil, closingProxy{closed: func() { // p's cleanup is still running
-		n.publishSession(q)
+		n.seat().Publish(q)
 		n.flushPartial(q)
 	}}, false)
 	q.WatchedOn(nil, nil, false)
 	p.WaitedFor()
 	n.AssistantExited(p, nil)
 	n.flushPartial(p)
-	n.publishSession(p)
+	n.seat().Publish(p)
 	shown := n.execution().Output().Delta("conv")
 	w63Check(t, shown == "new answer" && n.processes.Session("conv") == q && k.holder("conv") == q, "the exited process took over: "+shown)
 	p.Stop() // nothing of it runs
 	p.CompactionAsked("", time.Now())
-	n.rememberAssistantExitError("conv", "a later failure", proto.TurnErrorTransient, q)
+	n.rememberAssistantExitError("conv", "a later failure", proto.TurnErrorTransient, q, false)
 	mustErr(t, n.compactions().Start(context.Background(), q, time.Now()))
 	n.readAssistant(p, strings.NewReader(`{"type":"result","subtype":"success"}`))
 	st, _ := recordtest.Get(n.state, "conv")
@@ -114,20 +113,4 @@ func TestReplacedProcessLeavesItsSuccessorAlone(t *testing.T) {
 	q.WaitedFor()
 	n.AssistantExited(q, nil)
 	w63Check(t, n.execution().Output().Delta("conv") == "" && k.holder("conv") == nil, "the last process left something behind")
-}
-
-// A send that failed stops the process it was bound to, never the one another start put in its place meanwhile.
-func TestAFailedSendLeavesTheReplacementAlone(t *testing.T) {
-	n := assistantNode(t)
-	start := agentexec.ProcessStart{ID: "conv", Agent: "claude", Stdin: &stdinBuf{}, Cmd: &exec.Cmd{}}
-	p, q := testProc(start), testProc(start)
-	n.publishSession(p)
-	n.publishSession(q)
-	n.stopAssistantOf(p)
-	if n.processes.Session("conv") != q || q.Stopped() || p.Stopped() {
-		t.Fatalf("the failed send reached the replacement: kept %v, stopped %v", n.processes.Session("conv") == q, q.Stopped())
-	}
-	if n.stopAssistantOf(q); n.processes.Has("conv") || !q.Stopped() {
-		t.Fatal("a failed send left its own process running")
-	}
 }

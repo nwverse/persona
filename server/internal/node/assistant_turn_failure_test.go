@@ -202,11 +202,11 @@ func TestALateLineOfAnEarlierCrashKeepsTheLaterExitError(t *testing.T) {
 	first, second := testProc(agentexec.ProcessStart{ID: "conv", Agent: "claude"}), testProc(agentexec.ProcessStart{ID: "conv", Agent: "claude"})
 	for _, p := range []*nodeassistant.Process{first, second} {
 		p.WatchedOn(nil, nil, false)
-		n.publishSession(p)
+		n.seat().Publish(p)
 		p.WaitedFor()
 		n.AssistantExited(p, nil)
 	}
-	n.rememberAssistantExitError("conv", "why the second ended", "", nil)
+	n.rememberAssistantExitError("conv", "why the second ended", "", nil, true)
 	n.readAssistant(first, strings.NewReader(`{"type":"result","subtype":"success"}`))
 	row := assistantExitErrorRow(n, "conv", proto.StatusOffline)
 	if row.TurnError != "why the second ended" {
@@ -227,7 +227,7 @@ func TestRememberAssistantExitErrorPushesNormalizedText(t *testing.T) {
 	n.inventory.Record([]proto.Session{{SessionID: id, Assistant: true, Status: proto.StatusWorking}}, false, time.Now(), false, nil, 0)
 
 	raw := "   " + strings.Repeat("x", 450) + "   "
-	n.rememberAssistantExitError(id, raw, proto.TurnErrorUser, nil)
+	n.rememberAssistantExitError(id, raw, proto.TurnErrorUser, nil, true)
 
 	want := assistantExitErrorRow(n, id, proto.StatusIdle).TurnError
 	wantClipped := nodeassistant.NewExitError(raw, proto.TurnErrorUser, 0, "").Text()

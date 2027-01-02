@@ -116,7 +116,7 @@ func tellClaude(p *nodeassistant.Process, in agentexec.ProcessInput, urgent ...b
 		return err
 	}
 	target.WentOnWith(p.ID(), p)
-	target.ThroughClaude(noSendEffects{}, "", p.Runs(), nil, false, in, len(urgent) > 0, "", nodeassistant.StartTries{})
+	target.ThroughClaude(noSendEffects{}, "", p.Runs(), nil, false, in, len(urgent) > 0, "")
 	target.Tries(false, nil)
 	if !p.Turning() {
 		defer p.ReleaseTurn()

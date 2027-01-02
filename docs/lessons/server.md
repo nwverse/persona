@@ -1,5 +1,12 @@
 # Lessons: hub / node and networking
 
+## Unknown manager capabilities are not disabled modules (#52862)
+
+A retained capability list protects reconnects only after a manager has reported once. On a fresh hub,
+wait before upgrading a realtime client until the expected default manager has a live or valid retained snapshot.
+A wait timing out must return unavailable, including on later retries. Keep manager bus admission independent,
+and treat independently supervised services and registered external managers as expected managers too.
+
 ## Check the computers before taking the update snapshot (#52440)
 
 An empty restart interruption list can still leave a computer unable to confirm an idle session.

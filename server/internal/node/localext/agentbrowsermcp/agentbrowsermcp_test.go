@@ -9,7 +9,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -131,7 +133,7 @@ func TestAgentBrowserTicketRevocationTTLAndKillSwitch(t *testing.T) {
 	}
 	out := g.Serve(context.Background(), NewIncoming("mcp.tools", "s1", false, token, "", nil), h.host())
 	tools := out.(map[string]any)["tools"].([]proto.Tool)
-	if len(tools) != 2 || tools[0].Name != permissionmodel.AgentBrowserToolMachines || tools[1].Name != permissionmodel.AgentBrowserToolLook {
+	if len(tools) != 4 || tools[0].Name != permissionmodel.AgentBrowserToolMachines || tools[1].Name != permissionmodel.AgentBrowserToolLook || tools[2].Name != permissionmodel.AgentBrowserToolRun || tools[3].Name != permissionmodel.AgentBrowserToolFetchDownload {
 		t.Fatalf("enabled tools = %+v", tools)
 	}
 
@@ -169,7 +171,7 @@ func TestAgentBrowserTicketRevocationTTLAndKillSwitch(t *testing.T) {
 		t.Fatal("old generation ticket survived re-enable")
 	}
 	fresh := mint(t, g, "rt-1", "s1")
-	if out := g.Serve(context.Background(), NewIncoming("mcp.tools", "s1", false, fresh, "", nil), h.host()); len(out.(map[string]any)["tools"].([]proto.Tool)) != 2 {
+	if out := g.Serve(context.Background(), NewIncoming("mcp.tools", "s1", false, fresh, "", nil), h.host()); len(out.(map[string]any)["tools"].([]proto.Tool)) != 4 {
 		t.Fatal("fresh ticket rejected")
 	}
 	// Turning the toggle off also bumps the generation.
@@ -473,7 +475,7 @@ func TestRapidAgentBrowserGateRevocationTransitions(t *testing.T) {
 			out := g.Serve(context.Background(), NewIncoming("mcp.tools", "s1", false, held.token, "", nil), h.host())
 			tools := out.(map[string]any)["tools"].([]proto.Tool)
 			accept := after.Enabled() && held.gen == after.RevocationGen()
-			if accept && len(tools) != 2 {
+			if accept && len(tools) != 4 {
 				rt.Fatalf("live ticket gen %d refused while enabled at gen %d", held.gen, after.RevocationGen())
 			}
 			if !accept && len(tools) != 0 {
@@ -481,4 +483,531 @@ func TestRapidAgentBrowserGateRevocationTransitions(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestAgentBrowserRunAndDownloadScopedSurface(t *testing.T) {
+	g, _ := testSetup(t)
+	enable(t, g)
+	token := mint(t, g, "rt-1", "s1")
+	h := defaultHost()
+	host := h.host()
+
+	runArgs := json.RawMessage(`{"machine":"mac","slot":"work","script":"return await page.title();","timeout_ms":120000}`)
+	res := g.Serve(context.Background(), NewIncoming("mcp.call", "s1", false, token, permissionmodel.AgentBrowserToolRun, runArgs), host)
+	if res.(proto.ToolResult).IsError || len(h.calls) != 1 {
+		t.Fatalf("valid run = %+v calls=%d", res, len(h.calls))
+	}
+	meta := h.calls[0]
+	if meta["action"] != permissionmodel.AgentBrowserActionRun || meta["machine"] != "mac" || meta["slot"] != "work" ||
+		meta["script"] != "return await page.title();" || meta["timeout_ms"] != 120000 || meta["session_id"] != "s1" || meta["runtime_id"] != "rt-1" {
+		t.Fatalf("run hub meta = %+v", meta)
+	}
+	h.calls = nil
+	dlArgs := json.RawMessage(`{"machine":"mac","slot":"work","filename":"report.pdf"}`)
+	res = g.Serve(context.Background(), NewIncoming("mcp.call", "s1", false, token, permissionmodel.AgentBrowserToolFetchDownload, dlArgs), host)
+	if res.(proto.ToolResult).IsError || len(h.calls) != 1 {
+		t.Fatalf("valid download = %+v calls=%d", res, len(h.calls))
+	}
+	meta = h.calls[0]
+	if meta["action"] != permissionmodel.AgentBrowserActionDownload || meta["machine"] != "mac" || meta["slot"] != "work" || meta["filename"] != "report.pdf" {
+		t.Fatalf("download hub meta = %+v", meta)
+	}
+	h.calls = nil
+
+	for _, args := range []string{
+		`{"machine":"mac"}`,
+		`{"machine":"mac","script":"   "}`,
+		`{"machine":"mac","script":"return 1;","timeout_ms":120001}`,
+		`{"machine":"mac","script":"return 1;","timeout_ms":-1}`,
+		`{"machine":"mac","script":"return 1;","session":"persona-x"}`,
+		`{"machine":"mac","script":"return 1;","cdp":"Target.getTargets"}`,
+		`{"machine":"mac","script":"return 1;","unknown":true}`,
+		`{"machine":"mac","script":"await page.fill('@1', {secret:'op://vault/item'})"}`,
+		`{"machine":"mac","script":"return document.cookie"}`,
+		`{"machine":"mac","script":"return await page.cdp('Target.getTargets')"}`,
+		`{"machine":"mac","script":"await page.goto('http://example.com')"}`,
+		`{"machine":"mac","script":"return 1;","slot":"UPPER"}`,
+		`{"machine":""}`,
+		`{"machine":"mac","script":"` + strings.Repeat("a", 64<<10+1) + `"}`,
+	} {
+		res := g.Serve(context.Background(), NewIncoming("mcp.call", "s1", false, token, permissionmodel.AgentBrowserToolRun, json.RawMessage(args)), host)
+		if !res.(proto.ToolResult).IsError || len(h.calls) != 0 {
+			t.Fatalf("run args %s accepted: %+v calls=%d", args, res, len(h.calls))
+		}
+	}
+	for _, args := range []string{
+		`{"machine":"mac"}`,
+		`{"machine":"mac","filename":""}`,
+		`{"machine":"mac","filename":"."}`,
+		`{"machine":"mac","filename":".."}`,
+		`{"machine":"mac","filename":"../secret"}`,
+		`{"machine":"mac","filename":"a/b"}`,
+		`{"machine":"mac","filename":"a\\b"}`,
+		`{"machine":"mac","filename":"a\u0000b"}`,
+		`{"machine":"mac","filename":"a\nb"}`,
+		`{"machine":"mac","filename":"report.pdf","session":"persona-x"}`,
+		`{"machine":"mac","filename":"report.pdf","unknown":true}`,
+		`{"machine":"mac","filename":"report.pdf","slot":"UPPER"}`,
+		`{"filename":"report.pdf"}`,
+	} {
+		res := g.Serve(context.Background(), NewIncoming("mcp.call", "s1", false, token, permissionmodel.AgentBrowserToolFetchDownload, json.RawMessage(args)), host)
+		if !res.(proto.ToolResult).IsError || len(h.calls) != 0 {
+			t.Fatalf("download args %s accepted: %+v calls=%d", args, res, len(h.calls))
+		}
+	}
+	for _, name := range []string{
+		"agent.browser.secret_fill", "agent.browser.policy_change", "agent_browser_secret_fill",
+		"agent_browser_cookie_access", "browser.cookies.list", "cdp.send",
+	} {
+		res := g.Serve(context.Background(), NewIncoming("mcp.call", "s1", false, token, name, json.RawMessage(`{}`)), host)
+		if !res.(proto.ToolResult).IsError || len(h.calls) != 0 {
+			t.Fatalf("tool %s accepted: %+v calls=%d", name, res, len(h.calls))
+		}
+	}
+}
+
+type revokeRecorder struct {
+	events []revocation
+	err    error
+}
+
+func (r *revokeRecorder) record(_ context.Context, reason, sessionID, runtimeID, machine string, taskSpaces []string) error {
+	r.events = append(r.events, revocation{reason: reason, sessionID: sessionID, runtimeID: runtimeID, machine: machine, taskSpaces: taskSpaces})
+	return r.err
+}
+
+func TestAgentBrowserActiveTaskSpaceCleanupOnRevocation(t *testing.T) {
+	g, _ := testSetup(t)
+	enable(t, g)
+	rec := &revokeRecorder{}
+	g.SetRevoker(rec.record)
+	token := mint(t, g, "rt-1", "s1")
+	h := defaultHost()
+	host := h.host()
+	// Track two task spaces via look and run calls.
+	if res := g.Serve(context.Background(), NewIncoming("mcp.call", "s1", false, token, permissionmodel.AgentBrowserToolLook, json.RawMessage(`{"machine":"mac","slot":"main"}`)), host); res.(proto.ToolResult).IsError {
+		t.Fatalf("look failed: %+v", res)
+	}
+	if res := g.Serve(context.Background(), NewIncoming("mcp.call", "s1", false, token, permissionmodel.AgentBrowserToolRun, json.RawMessage(`{"machine":"mac","slot":"work","script":"return 1;"}`)), host); res.(proto.ToolResult).IsError {
+		t.Fatalf("run failed: %+v", res)
+	}
+	mainSpace := TaskSpaceName("s1", "main")
+	workSpace := TaskSpaceName("s1", "work")
+	// Superset allowlist change is not a downgrade.
+	before, _ := g.State()
+	if err := g.SetAllowedSites([]string{"https://example.com", "https://b.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := g.State()
+	if after.RevocationGen() != before.RevocationGen() || len(rec.events) != 0 {
+		t.Fatalf("superset allowlist bumped gen or revoked: %+v events=%+v", after, rec.events)
+	}
+	// Policy downgrade bumps gen and closes active spaces.
+	if err := g.SetAllowedSites([]string{"https://example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	after, _ = g.State()
+	if after.RevocationGen() != before.RevocationGen()+1 {
+		t.Fatalf("downgrade gen = %d, want %d", after.RevocationGen(), before.RevocationGen()+1)
+	}
+	if len(rec.events) != 1 || rec.events[0].reason != RevokeReasonPolicyDowngrade || len(rec.events[0].taskSpaces) != 2 ||
+		!slices.Contains(rec.events[0].taskSpaces, mainSpace) || !slices.Contains(rec.events[0].taskSpaces, workSpace) {
+		t.Fatalf("downgrade revocation = %+v", rec.events)
+	}
+	// Old ticket is dead after downgrade.
+	if out := g.Serve(context.Background(), NewIncoming("mcp.tools", "s1", false, token, "", nil), host); len(out.(map[string]any)["tools"].([]proto.Tool)) != 0 {
+		t.Fatal("ticket survived policy downgrade")
+	}
+	// Gate off also bumps gen and closes newly tracked spaces.
+	rec.events = nil
+	fresh := mint(t, g, "rt-1", "s1")
+	if res := g.Serve(context.Background(), NewIncoming("mcp.call", "s1", false, fresh, permissionmodel.AgentBrowserToolLook, json.RawMessage(`{"machine":"mac","slot":"main"}`)), host); res.(proto.ToolResult).IsError {
+		t.Fatalf("fresh look failed: %+v", res)
+	}
+	gen := after.RevocationGen()
+	if err := g.SetEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := g.State()
+	if st.Enabled() || st.RevocationGen() != gen+1 || len(rec.events) != 1 || rec.events[0].reason != RevokeReasonGateOff || len(rec.events[0].taskSpaces) != 1 {
+		t.Fatalf("gate off state=%+v events=%+v", st, rec.events)
+	}
+	// Kill switch bumps gen and closes active spaces.
+	if err := g.SetEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	rec.events = nil
+	fresh = mint(t, g, "rt-1", "s1")
+	if res := g.Serve(context.Background(), NewIncoming("mcp.call", "s1", false, fresh, permissionmodel.AgentBrowserToolRun, json.RawMessage(`{"machine":"mac","slot":"main","script":"return 1;"}`)), host); res.(proto.ToolResult).IsError {
+		t.Fatalf("fresh run failed: %+v", res)
+	}
+	beforeKill, _ := g.State()
+	if err := g.KillSwitch(); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = g.State()
+	if st.Enabled() || st.RevocationGen() != beforeKill.RevocationGen()+1 || len(rec.events) != 1 || rec.events[0].reason != RevokeReasonKillSwitch || len(rec.events[0].taskSpaces) != 1 {
+		t.Fatalf("kill switch state=%+v events=%+v", st, rec.events)
+	}
+	// Session and machine revocation filters close only matching active spaces and persist the bumped generation.
+	if err := g.SetEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	rec.events = nil
+	fresh = mint(t, g, "rt-1", "s1")
+	if res := g.Serve(context.Background(), NewIncoming("mcp.call", "s1", false, fresh, permissionmodel.AgentBrowserToolLook, json.RawMessage(`{"machine":"mac","slot":"main"}`)), host); res.(proto.ToolResult).IsError {
+		t.Fatalf("session look failed: %+v", res)
+	}
+	beforeSession, _ := g.State()
+	if err := g.RevokeSession(context.Background(), "s1", ""); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = g.State()
+	if st.RevocationGen() != beforeSession.RevocationGen()+1 || len(rec.events) != 1 || rec.events[0].reason != RevokeReasonSessionClosed || rec.events[0].sessionID != "s1" || len(rec.events[0].taskSpaces) != 1 {
+		t.Fatalf("session revoke state=%+v events=%+v", st, rec.events)
+	}
+	rec.events = nil
+	fresh = mint(t, g, "rt-1", "s1")
+	if res := g.Serve(context.Background(), NewIncoming("mcp.call", "s1", false, fresh, permissionmodel.AgentBrowserToolLook, json.RawMessage(`{"machine":"mac","slot":"main"}`)), host); res.(proto.ToolResult).IsError {
+		t.Fatalf("machine look failed: %+v", res)
+	}
+	beforeMachine, _ := g.State()
+	if err := g.RevokeMachine(context.Background(), "mac", ""); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = g.State()
+	if st.RevocationGen() != beforeMachine.RevocationGen()+1 || len(rec.events) != 1 || rec.events[0].reason != RevokeReasonMachineDisabled || rec.events[0].machine != "mac" || len(rec.events[0].taskSpaces) != 1 {
+		t.Fatalf("machine revoke state=%+v events=%+v", st, rec.events)
+	}
+	// Tracked spaces are gone after revocation.
+	if g.hasActiveSession("s1") {
+		t.Fatal("active spaces remained after revocations")
+	}
+	// Revoker errors propagate while local revocation still applied.
+	stNow, _ := g.State()
+	if !g.trackActive("s1", "rt-1", "mac", "main", stNow.RevocationGen()) {
+		t.Fatal("could not seed active space for revoker error test")
+	}
+	rec.err = errors.New("hub unavailable")
+	if err := g.KillSwitch(); err == nil {
+		t.Fatal("revoker error swallowed")
+	}
+	if st, _ := g.State(); st.Enabled() {
+		t.Fatal("kill switch did not apply on revoker error")
+	}
+}
+
+func TestAgentBrowserClosedSessionRevokesAndBumpsGeneration(t *testing.T) {
+	g, _ := testSetup(t)
+	enable(t, g)
+	rec := &revokeRecorder{}
+	g.SetRevoker(rec.record)
+	token := mint(t, g, "rt-1", "s1")
+	h := defaultHost()
+	host := h.host()
+	if res := g.Serve(context.Background(), NewIncoming("mcp.call", "s1", false, token, permissionmodel.AgentBrowserToolLook, json.RawMessage(`{"machine":"mac","slot":"main"}`)), host); res.(proto.ToolResult).IsError {
+		t.Fatalf("look failed: %+v", res)
+	}
+	beforeClosed, _ := g.State()
+	closedHost := defaultHost()
+	closedHost.known = false
+	closedHost.owns = false
+	res := g.Serve(context.Background(), NewIncoming("mcp.call", "s1", false, token, permissionmodel.AgentBrowserToolLook, json.RawMessage(`{"machine":"mac","slot":"main"}`)), closedHost.host())
+	if !res.(proto.ToolResult).IsError {
+		t.Fatal("closed session call accepted")
+	}
+	st, _ := g.State()
+	if st.RevocationGen() != beforeClosed.RevocationGen()+1 {
+		t.Fatalf("closed session gen = %d, want %d", st.RevocationGen(), beforeClosed.RevocationGen()+1)
+	}
+	if len(rec.events) != 1 || rec.events[0].reason != RevokeReasonSessionClosed || rec.events[0].sessionID != "s1" || len(rec.events[0].taskSpaces) != 1 {
+		t.Fatalf("closed session revoke = %+v", rec.events)
+	}
+}
+
+func TestRapidAgentBrowserGateRevocationAndActiveCleanup(t *testing.T) {
+	g, _ := testSetup(t)
+	if err := g.SetAllowedSites([]string{"https://example.com", "https://b.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Unix(1_800_000_000, 0).UTC()
+	g.now = func() time.Time { return base }
+	var recMu sync.Mutex
+	rec := &revokeRecorder{}
+	g.SetRevoker(func(ctx context.Context, reason, sessionID, runtimeID, machine string, taskSpaces []string) error {
+		recMu.Lock()
+		defer recMu.Unlock()
+		return rec.record(ctx, reason, sessionID, runtimeID, machine, taskSpaces)
+	})
+	rapid.Check(t, func(rt *rapid.T) {
+		g.now = func() time.Time { return base }
+		before, err := g.State()
+		if err != nil {
+			rt.Fatalf("state: %v", err)
+		}
+		op := rapid.SampledFrom([]string{"enable", "disable", "kill", "widen", "downgrade", "track", "revoke_session", "revoke_machine"}).Draw(rt, "op")
+		switch op {
+		case "enable":
+			if err := g.SetEnabled(true); err != nil {
+				rt.Fatalf("enable: %v", err)
+			}
+		case "disable":
+			if err := g.SetEnabled(false); err != nil {
+				rt.Fatalf("disable: %v", err)
+			}
+		case "kill":
+			if err := g.KillSwitch(); err != nil {
+				rt.Fatalf("kill: %v", err)
+			}
+		case "widen":
+			if err := g.SetAllowedSites([]string{"https://example.com", "https://b.example.com", "https://c.example.com"}); err != nil {
+				rt.Fatalf("widen: %v", err)
+			}
+		case "downgrade":
+			if err := g.SetAllowedSites([]string{"https://example.com"}); err != nil {
+				rt.Fatalf("downgrade: %v", err)
+			}
+		case "track":
+			if before.Enabled() {
+				out, mintErr := g.MintBrowserTicket("rt-1", false, json.RawMessage(`{"session_id":"s1"}`), func(string) error { return nil })
+				if mintErr != nil {
+					rt.Fatalf("mint: %v", mintErr)
+				}
+				token, _ := out["token"].(string)
+				h := defaultHost()
+				_ = g.Serve(context.Background(), NewIncoming("mcp.call", "s1", false, token, permissionmodel.AgentBrowserToolLook, json.RawMessage(`{"machine":"mac","slot":"main"}`)), h.host())
+			}
+		case "revoke_session":
+			if err := g.RevokeSession(context.Background(), "s1", ""); err != nil {
+				rt.Fatalf("revoke session: %v", err)
+			}
+		case "revoke_machine":
+			if err := g.RevokeMachine(context.Background(), "mac", ""); err != nil {
+				rt.Fatalf("revoke machine: %v", err)
+			}
+		}
+		after, err := g.State()
+		if err != nil {
+			rt.Fatalf("state after %s: %v", op, err)
+		}
+		if after.RevocationGen() < before.RevocationGen() {
+			rt.Fatalf("revocation_gen decreased from %d to %d", before.RevocationGen(), after.RevocationGen())
+		}
+		if !after.Enabled() && g.hasActiveSession("s1") {
+			rt.Fatalf("disabled gate retained active task spaces after %s", op)
+		}
+	})
+}
+
+func TestAgentBrowserGateRevocationConcurrent(t *testing.T) {
+	g, _ := testSetup(t)
+	enable(t, g)
+	var mu sync.Mutex
+	seen := map[string]int{}
+	g.SetRevoker(func(_ context.Context, reason, _, _, _ string, _ []string) error {
+		mu.Lock()
+		seen[reason]++
+		mu.Unlock()
+		return nil
+	})
+	token := mint(t, g, "rt-1", "s1")
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			h := defaultHost()
+			for j := 0; j < 20; j++ {
+				_ = g.Serve(context.Background(), NewIncoming("mcp.call", "s1", false, token, permissionmodel.AgentBrowserToolLook, json.RawMessage(`{"machine":"mac","slot":"main"}`)), h.host())
+				switch (i + j) % 4 {
+				case 0:
+					_ = g.SetAllowedSites([]string{"https://example.com"})
+				case 1:
+					_ = g.SetAllowedSites([]string{"https://example.com", "https://b.example.com"})
+				case 2:
+					_ = g.RevokeSession(context.Background(), "s1", "")
+				case 3:
+					_ = g.RevokeMachine(context.Background(), "mac", "")
+				}
+				_, _ = g.State()
+			}
+		}(i)
+	}
+	wg.Wait()
+	stNow, err := g.State()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !g.trackActive("s1", "rt-1", "mac", "main", stNow.RevocationGen()) {
+		t.Fatal("could not seed active space before final kill switch")
+	}
+	if err := g.KillSwitch(); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if seen[RevokeReasonKillSwitch] == 0 {
+		t.Fatal("kill switch revoker not called under concurrency")
+	}
+	if g.hasActiveSession("s1") {
+		t.Fatal("active task spaces remained after concurrent revocations")
+	}
+}
+
+func TestAgentBrowserGateRevocationFencesTrackWindow(t *testing.T) {
+	revocations := []struct {
+		name string
+		run  func(*Gate) error
+	}{
+		{"kill_switch", func(g *Gate) error { return g.KillSwitch() }},
+		{"gate_off", func(g *Gate) error { return g.SetEnabled(false) }},
+		{"policy_downgrade", func(g *Gate) error { return g.SetAllowedSites([]string{"https://other.example"}) }},
+		{"session_closed", func(g *Gate) error { return g.RevokeSession(context.Background(), "s1", "") }},
+		{"machine_disabled", func(g *Gate) error { return g.RevokeMachine(context.Background(), "mac", "") }},
+	}
+	for _, tc := range revocations {
+		t.Run(tc.name, func(t *testing.T) {
+			g, _ := testSetup(t)
+			enable(t, g)
+			token := mint(t, g, "rt-1", "s1")
+			validationReached := make(chan struct{})
+			revocationDone := make(chan struct{})
+			hubCalls := 0
+			host := NewHost(
+				func(runtimeID, sessionID string) (bool, bool, bool, bool) {
+					return runtimeID == "rt-1", false, true, true
+				},
+				nil,
+				func(string) bool { return false },
+				func(context.Context) error {
+					close(validationReached)
+					<-revocationDone
+					return nil
+				},
+				nil,
+				func(_ context.Context, _ map[string]any, out any) error {
+					hubCalls++
+					*(out.(*proto.ToolResult)) = proto.TextResult("ok", false)
+					return nil
+				},
+			)
+			done := make(chan any, 1)
+			go func() {
+				done <- g.Serve(context.Background(), NewIncoming("mcp.call", "s1", false, token, permissionmodel.AgentBrowserToolLook, json.RawMessage(`{"machine":"mac","slot":"main"}`)), host)
+			}()
+			<-validationReached
+			if err := tc.run(g); err != nil {
+				t.Fatalf("revocation %s: %v", tc.name, err)
+			}
+			if g.trackActive("s1", "rt-1", "mac", "main", 0) {
+				t.Fatal("stale trackActive accepted after revocation")
+			}
+			close(revocationDone)
+			out := <-done
+			res, ok := out.(proto.ToolResult)
+			if !ok || !res.IsError || !strings.Contains(res.Content[0].Text, "revoked") {
+				t.Fatalf("racing request was not fenced: %+v", out)
+			}
+			if hubCalls != 0 {
+				t.Fatalf("fenced request reached hub %d times", hubCalls)
+			}
+			if g.hasActiveSession("s1") {
+				t.Fatal("fenced request left an active task space")
+			}
+		})
+	}
+}
+
+func TestAgentBrowserGateRevocationFencesInFlightCallAndReclaims(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args json.RawMessage
+		tool string
+	}{
+		{"look", json.RawMessage(`{"machine":"mac","slot":"main"}`), permissionmodel.AgentBrowserToolLook},
+		{"run", json.RawMessage(`{"machine":"mac","slot":"main","script":"return 1;"}`), permissionmodel.AgentBrowserToolRun},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, _ := testSetup(t)
+			enable(t, g)
+			rec := &revokeRecorder{}
+			g.SetRevoker(rec.record)
+			token := mint(t, g, "rt-1", "s1")
+			callEntered := make(chan struct{})
+			releaseCall := make(chan struct{})
+			hubCalls := 0
+			host := NewHost(
+				func(runtimeID, sessionID string) (bool, bool, bool, bool) {
+					return runtimeID == "rt-1", false, true, true
+				},
+				nil,
+				func(string) bool { return false },
+				func(context.Context) error { return nil },
+				nil,
+				func(_ context.Context, _ map[string]any, out any) error {
+					hubCalls++
+					close(callEntered)
+					<-releaseCall
+					*(out.(*proto.ToolResult)) = proto.TextResult("ok", false)
+					return nil
+				},
+			)
+			done := make(chan any, 1)
+			go func() {
+				done <- g.Serve(context.Background(), NewIncoming("mcp.call", "s1", false, token, tc.tool, tc.args), host)
+			}()
+			<-callEntered
+			if err := g.KillSwitch(); err != nil {
+				t.Fatal(err)
+			}
+			close(releaseCall)
+			out := <-done
+			res, ok := out.(proto.ToolResult)
+			if !ok || !res.IsError || !strings.Contains(res.Content[0].Text, "revoked") {
+				t.Fatalf("in-flight call was not fenced: %+v", out)
+			}
+			if hubCalls != 1 {
+				t.Fatalf("hub calls = %d, want 1", hubCalls)
+			}
+			if g.hasActiveSession("s1") {
+				t.Fatal("in-flight call left an active task space")
+			}
+			taskSpace := TaskSpaceName("s1", "main")
+			if len(rec.events) < 2 {
+				t.Fatalf("revocation events = %+v, want in-flight reclaim notification", rec.events)
+			}
+			last := rec.events[len(rec.events)-1]
+			if !slices.Contains(last.taskSpaces, taskSpace) {
+				t.Fatalf("in-flight reclaim notification missing task space %q: %+v", taskSpace, last)
+			}
+		})
+	}
+}
+
+func TestAgentBrowserGateRevocationWithoutActiveSpacesDoesNotNotifyUnscoped(t *testing.T) {
+	g, _ := testSetup(t)
+	enable(t, g)
+	rec := &revokeRecorder{}
+	g.SetRevoker(rec.record)
+	// Policy downgrade, gate off and kill switch with no local active task spaces must only bump the
+	// local generation; they must not send an unscoped revocation to the Hub that closes other computers.
+	if err := g.SetAllowedSites([]string{"https://other.example"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.SetEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.SetEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.KillSwitch(); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.events) != 0 {
+		t.Fatalf("empty gate revocation notified the Hub with unscoped events: %+v", rec.events)
+	}
+	st, _ := g.State()
+	if st.Enabled() || st.RevocationGen() != 3 {
+		t.Fatalf("gate state after three revocations = %+v", st)
+	}
 }

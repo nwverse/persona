@@ -10,19 +10,18 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-func findTodoByTitleForTest(s *Service, title string) Todo {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	for _, td := range s.todos.todos {
+func findTodoByTitleForTest(s *Service, title string) todobook.Todo {
+	for _, td := range s.book().TreeRows() {
 		if td.Title == title {
-			return copyTodoLocked(td)
+			return td
 		}
 	}
-	return Todo{}
+	return todobook.Todo{}
 }
 
 func TestTodosV2AfterBindingsTodoCreateAndFlagBypass(t *testing.T) {
@@ -363,12 +362,10 @@ func TestTodosV2AfterBindingsSigTodoReadyIncludesUpstreamPRLinks(t *testing.T) {
 	if _, err := s.editTodo(ctx, dep.ID, db.TodoEdit{Done: &done}); err != nil {
 		t.Fatalf("complete dep: %v", err)
 	}
-	s.todos.mu.Lock()
-	if cur := s.todos.todos[dep.ID]; cur != nil {
+	bookEditFull(s, dep.ID, func(cur *todobook.Todo) {
 		cur.PRURL = prURL
 		cur.PRStatus = &stages.TodoPRStatus{URL: prURL, State: "merged"}
-	}
-	s.todos.mu.Unlock()
+	})
 
 	s.evaluateTodoAfterDependents(ctx, dep.ID)
 
@@ -376,7 +373,7 @@ func TestTodosV2AfterBindingsSigTodoReadyIncludesUpstreamPRLinks(t *testing.T) {
 	sig, ok := s.supervise.pending[child.ID+"|"+supervisequeue.SigTodoReady]
 	s.supervise.mu.Unlock()
 	if !ok {
-		t.Fatalf("expected sigTodoReady pending for %s", child.ID)
+		t.Fatalf("expected supervisequeue.SigTodoReady pending for %s", child.ID)
 	}
 	entry, valid, retry := s.digestEntryChecked(ctx, sig, "")
 	if !valid || retry || !strings.Contains(entry.Detail, prURL) {

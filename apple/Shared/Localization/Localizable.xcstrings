@@ -143888,6 +143888,50 @@
         }
       }
     },
+    "Highlight tap locations and swipe trails on screen for device recordings. [Developing Persona]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Highlight tap locations and swipe trails on screen for device recordings."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在真机录屏时于屏幕上显示点击落点与滑动轨迹。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "端末の画面収録時にタップ位置とスワイプの軌跡を表示します。"
+          }
+        }
+      }
+    },
+    "Show Touches [Developing Persona]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show Touches"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示触摸点"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タッチを表示"
+          }
+        }
+      }
+    },
     "Off by default. Try a new way to draw live terminals that updates only the rows that change when possible. [Settings Labs]": {
       "localizations": {
         "en": {

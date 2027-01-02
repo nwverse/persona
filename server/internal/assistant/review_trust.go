@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -22,7 +23,7 @@ func (t *PlanTask) onlyReads() bool {
 	return dispatchcap.ReadonlyIntent(t.Readonly, dispatchcap.AskedPermission(t.CallerPermission, t.Permission, t.preservePermission), t.Capability)
 }
 
-func (s *Service) ownerApprovedTodo(ctx context.Context, t Todo) bool {
+func (s *Service) ownerApprovedTodo(ctx context.Context, t todobook.Todo) bool {
 	p, i, err := s.findPlanAssignment(ctx, t, nil)
 	return err != nil || p == nil && t.PlanID != "" || p != nil && p.Tasks[i].ownerApproved()
 }
@@ -40,14 +41,14 @@ func (s *Service) trustsReviews(ctx context.Context, conversation, inboxItem str
 
 // trustsTaskReviews is trustsReviews for t's to-do, there or to be created. PlanOnly work stays untrusted.
 func (s *Service) trustsTaskReviews(ctx context.Context, t *PlanTask) bool {
-	todo, _ := s.todoNow(firstNonEmpty(t.TodoID, t.ReuseTodo))
+	todo, _ := s.book().Now(firstNonEmpty(t.TodoID, t.ReuseTodo))
 	return !t.PlanOnly && s.trustsReviews(ctx, firstNonEmpty(todo.Origin, t.Origin, t.Supervisor), firstNonEmpty(todo.InboxItem, t.InboxItem), rolepipeline.Starting(ctx))
 }
 
 // trustsPlan is trustsTaskReviews for t as conversation starts it. A to-do that is there keeps its plan's PlanOnly.
 func (s *Service) trustsPlan(ctx context.Context, conversation string, t *PlanTask) bool {
 	ctx = rolepipeline.WithStart(s.withVisitorOrigin(ctx, conversation))
-	if todo, ok := s.todoNow(firstNonEmpty(t.TodoID, t.ReuseTodo)); ok {
+	if todo, ok := s.book().Now(firstNonEmpty(t.TodoID, t.ReuseTodo)); ok {
 		if p, i, err := s.findPlanAssignment(ctx, todo, nil); err != nil && !errors.Is(err, errTaskNotInPlan) || err == nil && p != nil && i >= 0 && p.Tasks[i].PlanOnly && !p.Tasks[i].ownerApproved() {
 			return false
 		}
@@ -69,7 +70,7 @@ func (s *Service) startsInPlan(ctx context.Context, conversation string, t PlanT
 
 // holdToPlan starts read-only work in plan when its source is not trusted and the owner has not approved it, and refuses
 // it on an Agent that takes no plan. task is the one t starts with, nil for a later start of t.
-func (s *Service) holdToPlan(ctx context.Context, t Todo, task *PlanTask, r assistantwire.ResolvedLaunchWire, fit models.StartAgent, params map[string]any) error {
+func (s *Service) holdToPlan(ctx context.Context, t todobook.Todo, task *PlanTask, r assistantwire.ResolvedLaunchWire, fit models.StartAgent, params map[string]any) error {
 	reads := r.Capability == "readonly"
 	if task != nil { // reviews on a to-do that was there before also start the plan's own Agent, which is not marked read-only
 		reads = reads || task.PlanOnly

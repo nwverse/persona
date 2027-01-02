@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -82,7 +83,7 @@ func (s *Service) startAutoRetriesOf(ctx context.Context, id string) (out *start
 }
 
 func (s *Service) autoRetryStillWanted(id string) bool {
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	return ok && t.DoneAt == nil && !t.Cancelled() && len(activeTodoAgents(t)) == 0 && !db.TodoPutOff(t.SomedayUntil)
 }
 
@@ -260,20 +261,6 @@ func (s *Service) autoRetryStart(ctx context.Context, t *PlanTask, retry bool, m
 	return ctx, mid, sid, err
 }
 
-// Take the to-do write before settling the plan, matching authorizeTaskTerminal and the database.
-func (s *Service) withTodoWritePlanLock(planID string, lock func() error, fn func()) error {
-	if lock != nil {
-		if err := lock(); err != nil {
-			return err
-		}
-	} else {
-		s.todos.writing.Lock()
-	}
-	defer s.todos.writing.Unlock()
-	s.tasks.planBook.SettleStart(planID, fn)
-	return nil
-}
-
 func (s *Service) failStartAttempt(ctx context.Context, planID string, i int, t PlanTask, reason string) (bool, error) {
 	var superseded bool
 	var storeFail func(time.Time) (*db.TodoRow, error)
@@ -282,7 +269,7 @@ func (s *Service) failStartAttempt(ctx context.Context, planID string, i int, t 
 			return fs.FailTodoForPlanTask(t.guardAdmission(ctx, false, false), t.TodoID, reason, now, planID, i, t.startAttempt.KeyString(), t.run)
 		}
 	}
-	_, err := s.failTodoWithPlan(ctx, planID, t.TodoID, reason, func(Todo) bool {
+	_, err := s.failTodoWithPlan(ctx, planID, t.TodoID, reason, func(todobook.Todo) bool {
 		superseded = storeFail == nil && s.startAttemptSuperseded(ctx, planID, i, t)
 		return !superseded
 	}, false, storeFail, t.run)

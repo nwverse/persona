@@ -49,7 +49,7 @@ func (s *Service) setTodoProject(ctx context.Context, project *string, e *db.Tod
 }
 
 // ownProject is the live project todo t was put in, nil when it has none or it is gone.
-func ownProject(e *kb.Engine, t Todo) *kb.Project {
+func ownProject(e *kb.Engine, t todobook.Todo) *kb.Project {
 	if t.Project == "" {
 		return nil
 	}
@@ -62,17 +62,17 @@ func ownProject(e *kb.Engine, t Todo) *kb.Project {
 
 // setCreatedDirection resolves creation context once and stores even an unassigned direction.
 func (s *Service) setCreatedDirection(ctx context.Context, row *db.TodoRow) {
-	tododir.SetCreatedDirection(row, s.todoNow,
-		func(t Todo) (string, bool) { return t.DirectionID, t.DirectionStored },
-		func(t Todo) string { id, _, _ := s.directionForTodo(ctx, t); return id },
-		Todo{Supervision: &Supervision{Supervisor: row.Origin}},
+	tododir.SetCreatedDirection(row, s.book().Now,
+		func(t todobook.Todo) (string, bool) { return t.DirectionID, t.DirectionStored },
+		func(t todobook.Todo) string { id, _, _ := s.directionForTodo(ctx, t); return id },
+		todobook.Todo{Supervision: &todobook.Supervision{Supervisor: row.Origin}},
 		func(id string) bool { return s.isLeader(ctx, id) })
 }
 
 // directionForTodo resolves the one current direction above a todo. A worker supervised by a task-leader Agent first
 // goes through leaderAbove; a missing leader, a nested leader ref, the main conversation, or an ended/unknown leader is
 // not a direction. No title, cwd, or map-order inference participates in this decision.
-func (s *Service) directionForTodo(ctx context.Context, t Todo) (string, *directionowner.Direction, bool) {
+func (s *Service) directionForTodo(ctx context.Context, t todobook.Todo) (string, *directionowner.Direction, bool) {
 	if t.Supervision == nil || t.Supervision.Supervisor == "" {
 		return "", nil, false
 	}
@@ -99,7 +99,7 @@ func (s *Service) directionForTodo(ctx context.Context, t Todo) (string, *direct
 // uniqueLeaderSupervisorAbove validates leaderAbove instead of accepting its first map-order match. Historical and
 // current leader todos may retain the same session; different conversation supervisors are ambiguous and confer no
 // direction. Repeated rows for the same conversation still describe one direction.
-func (s *Service) uniqueLeaderSupervisorAbove(t Todo) (string, bool) {
+func (s *Service) uniqueLeaderSupervisorAbove(t todobook.Todo) (string, bool) {
 	if t.Supervision == nil {
 		return "", false
 	}
@@ -108,23 +108,17 @@ func (s *Service) uniqueLeaderSupervisorAbove(t Todo) (string, bool) {
 		return "", false
 	}
 	machine = s.canonical(machine)
-	return s.todos.uniqueLeaderSupervisor(machine, session)
-}
-
-func (b *todoBook) uniqueLeaderSupervisor(machine, session string) (string, bool) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.UniqueLeaderSupervisor(b.todos, machine, session)
+	return s.book().UniqueLeaderSupervisor(machine, session)
 }
 
 // projectsForTask is the single ownership rule for dispatch context and worker memory: a live todo.Project wins, then
 // the live project of its unique direction, and only then the working directory. With none, there is no ownership.
-func (s *Service) projectsForTask(ctx context.Context, e *kb.Engine, t Todo, machine, cwd string) []*kb.Project {
+func (s *Service) projectsForTask(ctx context.Context, e *kb.Engine, t todobook.Todo, machine, cwd string) []*kb.Project {
 	if p := ownProject(e, t); p != nil {
 		return []*kb.Project{p}
 	}
 	if _, d, ok := s.directionForTodo(ctx, t); ok && d.Project != "" {
-		if p := ownProject(e, Todo{Project: d.Project}); p != nil {
+		if p := ownProject(e, todobook.Todo{Project: d.Project}); p != nil {
 			return []*kb.Project{p}
 		}
 	}

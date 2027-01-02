@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -1029,9 +1030,8 @@ func TestCICompletedTodoGuardsAfterRetirementWriteFailure(t *testing.T) {
 	restarted.work.mu.Lock()
 	delete(restarted.work.started, [2]string{"box", "ci"})
 	restarted.work.mu.Unlock()
-	restarted.todos.mu.Lock()
-	restarted.todos.activeBySession[[2]string{"box", "ci"}] = "reopened"
-	restarted.todos.mu.Unlock()
+	putTodo(restarted, todobook.Todo{ID: "reopened", Title: "reopened"})
+	bookSetActiveSession(restarted, "box", "ci", "reopened")
 	if closed, _, err = restarted.ciClosedTodo(ctx, "box", "ci", "", proto.WorkState{}, time.Time{}); err != nil || closed {
 		t.Fatalf("reopened todo blocked: %v %v", closed, err)
 	}
@@ -1185,10 +1185,7 @@ func TestCIWatchReopenedTodoSurvivesTwoRestarts(t *testing.T) {
 			}
 			// Completing the reopened todo stops the persisted watch as well.
 			newer := st.doneAt.Add(10 * time.Minute)
-			second.todos.mu.Lock()
-			second.todos.todos["done"].DoneAt = &newer
-			delete(second.todos.activeBySession, [2]string{"box", "ci"})
-			second.todos.mu.Unlock()
+			bookEditRow(second, "done", func(t *todobook.Todo) { t.DoneAt = &newer })
 			second.workWake(ctx, second.newWorkView(ctx), [2]string{"box", "ci"}, time.Now())
 			got = entryOf(t, second, "ci")
 			if got.Work.CI != nil || got.WakeAt != nil {

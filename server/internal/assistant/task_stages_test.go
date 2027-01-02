@@ -270,7 +270,7 @@ func TestTaskStageReviewVerdict(t *testing.T) {
 			ctx := context.Background()
 			s.setTaskStage(ctx, todo.ID, "merge", "")
 			s.setTaskDelivery(ctx, todo.ID, stages.TodoDelivery{State: stages.DeliveryMerged})
-			_, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+			_, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 				v.Supervisor = "conv1"
 				v.State = todobook.ReviewPending
 				return true

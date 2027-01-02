@@ -4,12 +4,13 @@ package assistant
 
 import (
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -159,11 +160,10 @@ func TestCloseoutTimedSupervisorActionOverridesActorGate(t *testing.T) {
 func TestReportedMergeWaitUsesExistingEventBinding(t *testing.T) {
 	s, f, task, c, now := runtimeWaitFixture(t)
 	url := "https://github.com/example/project/pull/42"
-	s.todos.mu.Lock()
-	row := s.todos.todos[task.ID]
+	row, _ := s.book().Resident(task.ID)
 	row.PRURL = url
 	row.PRStatus = &stages.TodoPRStatus{URL: url, State: "open", HeadOID: "head-1", CheckedAt: now}
-	s.todos.mu.Unlock()
+	seedTodoMap(s, map[string]*todobook.Todo{task.ID: &row})
 	changeStage(t, s, task.ID, func(st *stages.TodoStage) { st.PR, st.Kind = url, "code" })
 	raw, _ := json.Marshal(map[string]any{"kind": "blocked", "text": "Wait for upstream merge of " + url})
 	if _, err := s.reportToSupervisor(t.Context(), c.MachineID, c.SessionID, raw, now); err != nil {
