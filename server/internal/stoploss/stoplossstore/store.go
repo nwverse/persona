@@ -115,23 +115,34 @@ func isTypedNil(raw any) bool {
 	return false
 }
 
-// embeddedDB extracts a non-nil embedded *db.DB from a struct (or pointer to struct)
-// wrapper that embeds *db.DB without declaring its own StopLossStoreHandle / db.Executor.
+// embeddedDB recursively extracts a non-nil embedded *db.DB from a struct (or
+// pointer to struct) wrapper that embeds *db.DB directly or through nested
+// anonymous struct/interface fields without declaring StopLossStoreHandle /
+// db.Executor.
 func embeddedDB(raw any) *db.DB {
-	rv := reflect.ValueOf(raw)
-	if !rv.IsValid() {
-		return nil
-	}
-	return embeddedDBValue(rv)
+	return embeddedDBValue(reflect.ValueOf(raw), map[uintptr]struct{}{})
 }
 
-func embeddedDBValue(rv reflect.Value) *db.DB {
+func embeddedDBValue(rv reflect.Value, seen map[uintptr]struct{}) *db.DB {
 	if !rv.IsValid() {
 		return nil
 	}
-	if rv.Kind() == reflect.Pointer {
+	dbPtrType := reflect.TypeFor[*db.DB]()
+	for rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface {
 		if rv.IsNil() {
 			return nil
+		}
+		if rv.Kind() == reflect.Pointer {
+			ptr := rv.Pointer()
+			if _, ok := seen[ptr]; ok {
+				return nil
+			}
+			seen[ptr] = struct{}{}
+			if rv.Type() == dbPtrType && rv.CanInterface() {
+				if d, ok := rv.Interface().(*db.DB); ok && d != nil {
+					return d
+				}
+			}
 		}
 		rv = rv.Elem()
 	}
@@ -139,7 +150,6 @@ func embeddedDBValue(rv reflect.Value) *db.DB {
 		return nil
 	}
 	rt := rv.Type()
-	dbPtrType := reflect.TypeFor[*db.DB]()
 	for i := range rt.NumField() {
 		f := rt.Field(i)
 		if !f.Anonymous {
@@ -154,10 +164,8 @@ func embeddedDBValue(rv reflect.Value) *db.DB {
 			}
 			continue
 		}
-		if fv.Kind() == reflect.Struct || (fv.Kind() == reflect.Pointer && !fv.IsNil() && fv.Elem().Kind() == reflect.Struct) {
-			if d := embeddedDBValue(fv); d != nil {
-				return d
-			}
+		if d := embeddedDBValue(fv, seen); d != nil {
+			return d
 		}
 	}
 	return nil

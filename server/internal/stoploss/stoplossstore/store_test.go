@@ -53,6 +53,10 @@ type dbOverrideLikeWrapper struct {
 	over any
 }
 
+type cyclicEmbeddedWrapper struct {
+	*cyclicEmbeddedWrapper
+}
+
 type customStopLossStore struct {
 	called bool
 }
@@ -114,6 +118,11 @@ func TestStoreOf(t *testing.T) {
 	}
 	if got := StoreOf("unrelated"); got != nil {
 		t.Fatalf("StoreOf(string) = %v, want nil", got)
+	}
+	cyc := &cyclicEmbeddedWrapper{}
+	cyc.cyclicEmbeddedWrapper = cyc
+	if got := StoreOf(cyc); got != nil {
+		t.Fatalf("StoreOf(cyclic) = %v, want nil", got)
 	}
 
 	s := New(db.NewExecutor(&db.DB{}))
