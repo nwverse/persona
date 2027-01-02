@@ -1,8 +1,8 @@
 // Opt-in offline comparison. Load the Web sources themselves, including their relative
 // imports, without transpiling a copy, rewriting fixtures or starting a dev server.
 import assert from 'node:assert/strict';
-import { globSync } from 'node:fs';
-import { registerHooks } from 'node:module';
+import { globSync, readFileSync } from 'node:fs';
+import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -19,6 +19,10 @@ const hooks = registerHooks({
       return next(specifier + '.ts', context);
     }
     return next(specifier, context);
+  },
+  load(url, context, next) {
+    if (!url.startsWith(web.href) || !url.endsWith('.ts')) return next(url, context);
+    return { format: 'module', shortCircuit: true, source: stripTypeScriptTypes(readFileSync(new URL(url), 'utf8')) };
   },
 });
 const { makeLadder } = await import(new URL('ladder.ts', web));
@@ -53,7 +57,7 @@ function decide({ init, steps }) {
     else if (step.setBias) changes.push(change(policy.setBias(step.setBias.bias, step.setBias.now)));
     else {
       const b = step.setBudget;
-      changes.push(change(policy.setBudget(b.capKbps, b.maxFps, b.maxScale, b.now)));
+      changes.push(change(policy.setBudget(b.capKbps, b.maxFps, b.maxScale ?? null, b.now)));
     }
   }
   return { start, changes };
@@ -77,7 +81,7 @@ function display() {
 }
 
 function ladder() {
-  return { ...display(), bias: bias(), capKbps: cap(), maxFps: maxFps(), codec: pick(['hevc', 'h264']) };
+  return { ...display(), bias: bias(), capKbps: cap(), maxFps: maxFps(), codec: pick(['hevc', 'h264', 'HEVC', 'H264']) };
 }
 
 function receiverTimeline(i) {
@@ -150,8 +154,12 @@ function policyTimeline(i) {
     }
     now += pick([0, 0.24999999999999997, 0.25, 0.25, 1, 1.25, 2, 3, 8, 10, 15, 16, 60, 120]);
     if (draw === 4) steps.push({ path: { to: route(), now } });
-    else if (draw === 5) steps.push({ setBudget: { ...budget(), now } });
-    else if (draw === 6) steps.push({ setBias: { bias: bias(), now } });
+    else if (draw === 5) {
+      const b = budget();
+      // The production Web adapter normalizes an omitted maxScale to null.
+      if (n % 4 === 0) delete b.maxScale;
+      steps.push({ setBudget: { ...b, now } });
+    } else if (draw === 6) steps.push({ setBias: { bias: bias(), now } });
     else steps.push({ tick: { signals: sample(n % 12 < 6), now } });
   }
   return { init, steps };

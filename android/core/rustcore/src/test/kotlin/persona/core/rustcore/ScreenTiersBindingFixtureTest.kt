@@ -65,8 +65,12 @@ class ScreenTiersBindingFixtureTest {
                 expected = row.getValue("expected")
             } else {
                 val steps = row.getValue("steps").jsonArray.map { it.jsonObject }
-                val answers = steps.filter { if (kind == "policy") "helper" !in it else "take" in it }
-                    .map { it.getValue("expected") }
+                val answers = steps.mapNotNull { step ->
+                    val responds = if (kind == "policy") "helper" !in step else "take" in step
+                    assertEquals(name, responds, "expected" in step)
+                    assertEquals(name, if (responds) 2 else 1, step.size)
+                    step["expected"] // JsonNull is an answer; a missing key has no reply.
+                }
                 replies += answers.size
                 unchanged += answers.count { it == JsonNull }
                 input = buildJsonObject {
@@ -83,8 +87,15 @@ class ScreenTiersBindingFixtureTest {
                     JsonArray(answers)
                 }
             }
+            val request = input.toString()
+            if (name == names.first()) {
+                // All request fields in this contract are ASCII, so these are also byte limits.
+                val atLimit = request.padEnd(512 * 1024)
+                assertEquals(name, "", project("$atLimit "))
+                compare(name, expected, Json.parseToJsonElement(project(atLimit)))
+            }
             assertEquals(name, "", project(row.toString()))
-            val raw = project(input.toString())
+            val raw = project(request)
             assertTrue(name, raw.isNotEmpty())
             compare(name, expected, Json.parseToJsonElement(raw))
         }

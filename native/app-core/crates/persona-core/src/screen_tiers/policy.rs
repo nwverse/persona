@@ -120,7 +120,7 @@ struct SetBias {
 struct SetBudget {
     cap_kbps: i32,
     max_fps: i32,
-    #[serde(deserialize_with = "optional_number")]
+    #[serde(default, deserialize_with = "optional_number")]
     max_scale: Option<f64>,
     #[serde(deserialize_with = "number")]
     now: f64,

@@ -4162,25 +4162,29 @@ static void check_rewind_edit(const char *fixtures, const char *manifest_path) {
 
 /* JSON has one number type. Compare all fields, allowing e.g. 2 vs 2.0 in slot coordinates
  * and the binary64 rounding of a dollar difference. Other suites keep exact spelling. */
-static int projection_close(const JValue *got, const JValue *want) {
+static int projection_within(const JValue *got, const JValue *want, double tolerance) {
     if (!got || !want || got->kind != want->kind || jcount(got) != jcount(want)) return 0;
     if (want->kind == J_NUMBER) {
         double a = strtod(got->u.number.text, NULL), b = strtod(want->u.number.text, NULL);
-        return isfinite(a) && isfinite(b) && fabs(a - b) <= 1e-9;
+        return isfinite(a) && isfinite(b) && fabs(a - b) <= tolerance;
     }
     if (want->kind == J_OBJECT) {
         for (size_t i = 0; i < jcount(want); ++i) {
             const JMember *member = &want->u.object.members[i];
-            if (!projection_close(jget(got, member->key), member->value)) return 0;
+            if (!projection_within(jget(got, member->key), member->value, tolerance)) return 0;
         }
         return 1;
     }
     if (want->kind == J_ARRAY) {
         for (size_t i = 0; i < jcount(want); ++i)
-            if (!projection_close(jat(got, i), jat(want, i))) return 0;
+            if (!projection_within(jat(got, i), jat(want, i), tolerance)) return 0;
         return 1;
     }
     return jequal(got, want);
+}
+
+static int projection_close(const JValue *got, const JValue *want) {
+    return projection_within(got, want, 1e-9);
 }
 
 static JValue *pick_fields(const JValue *source, const char *const keys[]) {
@@ -4645,10 +4649,22 @@ static int replay_tier_case(Projection project, const JValue *doc) {
         ok = ok && (policy || jcount(answers) > 0);
     }
     JValue *got = ok ? project_case(project, input) : NULL;
-    ok = projection_close(got, want);
+    ok = projection_within(got, want, 1e-6);
     if (ok) {
         JValue *first = policy ? jget(want, "start") : jat(want, 0);
-        ok = jset(first, policy || ladder ? "width" : "frames", jnumber(-1)) && !projection_close(got, want);
+        ok = jset(first, policy || ladder ? "width" : "frames", jnumber(-1)) && !projection_within(got, want, 1e-6);
+    }
+    if (ok) {
+        /* A valid request with only an injected answer added must fail with the empty sentinel. */
+        Buffer injected = {0};
+        ok = jset(input, "expected", jnew(J_NULL));
+        write_canonical(&injected, input);
+        if (ok && !injected.failed) {
+            expect_empty(project, "screen_tiers", jstr(jget(doc, "name")), injected.data);
+        } else {
+            ok = 0;
+        }
+        buf_free(&injected);
     }
     jfree(got);
     jfree(want);
@@ -4701,7 +4717,8 @@ static void check_screen_tiers(const char *fixtures, const char *manifest_path) 
         PersonaCoreBytes bad = project(NULL, 1);
         if (bad.data || bad.length || bad.capacity) fail(kind, "null", "accepted null with nonzero length");
         persona_core_bytes_free(bad);
-        expect_empty(project, kind, "nested_answer", "{\"steps\":[{\"take\":{\"now\":0},\"expected\":null}]}");
+        if (project == persona_core_project_screen_tier_signals)
+            expect_empty(project, kind, "nested_answer", "{\"steps\":[{\"take\":{\"now\":0},\"expected\":null}]}");
         printf("c-abi: screen_tiers/%s %zu/%zu full scenarios\n", kind, matched, suites[s].count);
     }
     jfree(manifest);

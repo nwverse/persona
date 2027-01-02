@@ -64,7 +64,13 @@ for (const [kind, count, symbol, host, invoke] of suites) {
       const got = invoke(JSON.stringify(input), decode, () => assert.fail(`${name}: unexpected fallback`));
       assertTierResult(got, expected, name);
     }
-    for (const bad of ['{', 'null', '[]', '{}', raw + '{}']) assert.equal(getCoreProjections()[symbol](bad), '');
+    // The raw adapter transports a string, so even bad syntax and trailing spaces reach Rust.
+    const atLimit = raw + ' '.repeat(512 * 1024 - Buffer.byteLength(raw));
+    for (const bad of ['{', 'null', '[]', '{}', raw + '{}', atLimit + ' ']) {
+      assert.throws(() => host(bad), new RegExp(`${command}:`));
+      assert.equal(getCoreProjections()[symbol](bad), '');
+    }
+    assertTierResult(invoke(atLimit, decode, () => assert.fail('rejected at limit')), cases[0].expected, command);
     for (const failure of [() => { throw new Error('native'); }, () => '', () => '{', () => '{}', () => 'null']) {
       native[symbol] = failure;
       fallbackOnce();

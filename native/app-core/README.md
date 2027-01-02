@@ -7,7 +7,7 @@ One Rust library under the iOS, Android and HarmonyOS clients' native UIs. Desig
 
 | Crate | What it is |
 | --- | --- |
-| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `injected` / `star_prompt` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `reply_language` / `look_colors` / `navigation` / `usage_windows` / `agent_names` / `todo_counts` / `pref_scope` / `file_types` / `recents` / `agent_bots` / `attention`, `forward` / `time_rule` / `input_clip` / `rewind_edit`, `graph_layout` / `minutes_wait` / `prompt_cache`, `bot_sessions` / `passed_up_cards` / `chat_export`, `due_groups` / `attention_decay` / `screen_input`, `approval_policy` / `screen_link` / `screen_video`, `todo_writes` / `comments` / `map_tiles`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
+| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `injected` / `star_prompt` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `reply_language` / `look_colors` / `navigation` / `usage_windows` / `agent_names` / `todo_counts` / `pref_scope` / `file_types` / `recents` / `agent_bots` / `attention`, `forward` / `time_rule` / `input_clip` / `rewind_edit`, `graph_layout` / `minutes_wait` / `prompt_cache`, `bot_sessions` / `passed_up_cards` / `chat_export`, `due_groups` / `attention_decay` / `screen_input`, `approval_policy` / `screen_link` / `screen_video` / `screen_tiers`, `todo_writes` / `comments` / `map_tiles`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
 | `persona-core-runtime` | Runs `persona-core` on one worker thread. `dispatch` is lock-free on the caller: it pushes an encoded action onto the worker's channel, with the pending count and stop flag in atomics. The worker applies actions, sends requests to the client and builds each chat's patch. `changed` wakes the client once per batch, and the client pulls the patch with `drain`. `wire` holds every type that crosses the boundary. |
 | `persona-core-ffi` | The entry points, built as `libpersona_core`: C functions for Swift (`include/persona_core.h`) and JNI functions for Android's `persona.core.rustcore.NativeBridge`. Each catches panics and returns its failure value. The JNI dispatch moves the action bytes into the worker's channel without a second copy. |
 | `persona-core-ohos` | HarmonyOS's single NAPI library. Its default host build tests the close-safe runtime registry and all shared fixtures; the `ohos` feature adds ohos-rs's NAPI entry points and thread-safe callbacks, supplied by the device runtime. |
@@ -1354,12 +1354,18 @@ and answers. The [manifest](tests/screen_tiers_manifest.json) pins filenames onl
 - `screen_tier_ladder`: pass `input` directly. The result is the best-first array. Round the scaled short
   edge before making both dimensions even. Merge by actual size and fps before filtering by bitrate. Keep
   the last distinct tier with a floor of 200 kbit/s. `pixelsPerPoint`, not the requested scale, limits detail.
+  The only codecs are `hevc` and `h264` (ASCII case-insensitive). Omission selects `hevc`; JSON null is invalid.
 - `screen_tier_signals`: pass `{steps}` with times in microseconds. The array contains one snapshot per
   `take`. A route change clears the delay floor, queue, arrivals and keyframe window. Decode and replacement
   measurements survive, as do unread bursts. A missing measurement stays null.
 - `screen_tier_policy`: pass `{init, steps}` with times in seconds. The result is `{start, changes}`. A
   helper report has no reply. All other steps append a complete change or null. The helper's bitrate proves
   headroom once; skips count for less than 1.25 seconds from the first tick that consumes the report.
+  A missing or null `maxScale` removes the scale limit, both at initialization and in `setBudget`.
+
+Measurement inputs should be finite and nonnegative. Non-finite numbers fail decoding. For finite negative
+RTT, queue, rate or decode samples the replay follows the browser's literal comparisons, not the additional
+invalid-sample handling in the Apple reader. Byte counts and microsecond timestamps are unsigned.
 
 The shared cases do not distinguish two receiver rules. For this bounded offline replay the Web reader is
 also the differential reference: a new keyframe replaces the wake deadline, and `take` drains all unread
@@ -1820,6 +1826,8 @@ and 54 pastes, `persona_core_project_inbox_sources` for six presence cases and o
 `persona_core_project_screen_input` for 24 results,
 `persona_core_project_approval_policy` for 80 cells, `persona_core_project_screen_link` for 17 frames and
 `persona_core_project_screen_video` for 20 frames, with both codecs checked in both directions,
+`persona_core_project_screen_tier_ladder` for 13 ladders, `persona_core_project_screen_tier_signals` for 14 receiver
+timelines and `persona_core_project_screen_tier_policy` for 29 decision timelines,
 `persona_core_project_todo_writes` for 24 replies and three settlements, `persona_core_project_comments` for
 14 message cases, `persona_core_project_map_tiles` for nine sources and 11 points,
 `persona_core_project_navigation` for five catalogs and both saved spellings, `persona_core_project_usage_windows`
@@ -2149,6 +2157,7 @@ The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAg
 `coreProjectBotSessions`, `coreProjectPassedUpCards`, `coreProjectChatExport`,
 `coreProjectDueGroups`, `coreProjectAttentionDecay`, `coreProjectScreenInput`,
 `coreProjectApprovalPolicy`, `coreProjectScreenLink`, `coreProjectScreenVideo`,
+`coreProjectScreenTierLadder`, `coreProjectScreenTierSignals`, `coreProjectScreenTierPolicy`,
 `coreProjectTodoCounts`, `coreProjectPrefScope`, `coreProjectFileTypesExt`, `coreProjectFileTypes`,
 `coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,
 `coreProjectStreamChunks`, `coreProjectStreamRepair` (#9241), `coreProjectPlainOpenFence` (#9563),

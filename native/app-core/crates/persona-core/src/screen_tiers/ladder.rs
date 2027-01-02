@@ -26,11 +26,23 @@ impl Bias {
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(try_from = "String")]
 pub(super) enum Codec {
     #[default]
     Hevc,
     H264,
+}
+
+impl TryFrom<String> for Codec {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.to_ascii_lowercase().as_str() {
+            "hevc" => Ok(Self::Hevc),
+            "h264" => Ok(Self::H264),
+            _ => Err("unknown codec"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -148,7 +160,7 @@ pub fn project_json(json: &str) -> Result<String, &'static str> {
         bias: Bias,
         cap_kbps: i32,
         max_fps: i32,
-        #[serde(default, deserialize_with = "word")]
+        #[serde(default)]
         codec: Codec,
     }
     super::project(json, "screen_tier_ladder: invalid input", |q: LadderInput| {

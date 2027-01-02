@@ -238,6 +238,124 @@ fn an_undone_upgrade_backs_off_per_tier_until_a_long_stay_resets_it() {
     assert_eq!(moves, [(1, 0), (3, 1), (6, 0), (9, 1), (11, 0)]);
 }
 
+// Bounded input products run in ordinary cargo test, independently of the Web differential.
+#[test]
+fn bounded_displays_keep_distinct_even_tiers_in_band() {
+    for (points, pixels) in [
+        ([0, 0], [1, 1]),
+        ([825, 250], [1650, 500]),
+        ([1920, 1080], [1920, 1080]),
+        ([983, 1513], [1966, 3026]),
+        ([i32::MAX; 2], [i32::MAX; 2]),
+    ] {
+        for bias in ["auto", "sharper", "smoother"] {
+            for size in [0, 1, 99, 2869] {
+                for fps in [0, 15, 24, 30, 61] {
+                    for cap in [-1, 0, 199, 201, 1500, 50001] {
+                        let input = json!({"points":points,"pixels":pixels,"maxSize":size,"bias":bias,"maxFps":fps,"capKbps":cap});
+                        let tiers = output(ladder::project_json, &input);
+                        let tiers = tiers.as_array().unwrap();
+                        assert!((1..=5).contains(&tiers.len()), "{input}");
+                        assert_eq!(tiers.last().unwrap()["minKbps"], 200);
+                        let mut seen = std::collections::BTreeSet::new();
+                        let limit = if cap <= 0 { 50_000 } else { cap.clamp(200, 50_000) };
+                        for tier in tiers {
+                            let field = |key: &str| tier[key].as_i64().unwrap();
+                            let (w, h, f) = (field("width"), field("height"), field("fps"));
+                            assert!(
+                                seen.insert((w, h, f)) && (1..=fps.clamp(1, 60)).contains(&f),
+                                "{input}: {tier}"
+                            );
+                            assert!(w >= 2 && h >= 2 && w % 2 == 0 && h % 2 == 0);
+                            assert!(size == 0 || w.max(h) <= size.max(2));
+                            let (min, max) = (field("minKbps"), field("maxKbps"));
+                            assert!(200 <= min && min <= max && max <= limit, "{input}: {tier}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bounded_receiver_sequences_prune_inclusively_and_drain_only_bursts() {
+    // Vary refinement and route changes independently. Only arrivals on the last route
+    // count towards frames, while all eligible bursts must survive until the first take.
+    for mask in 0..16 {
+        for reset in 0..=4 {
+            for age in [0, 1, 250_000, 500_000, 500_001, 2_000_001] {
+                let now = 1_750_000 + age;
+                let mut steps = vec![];
+                let mut count = 0;
+                for i in 0..4 {
+                    if i == reset {
+                        steps.push(json!({"pathChanged":{}}));
+                        count = 0;
+                    }
+                    let at = 1_000_000 + i * 250_000;
+                    let mut sample = frame(at, Some(at - 5000), false);
+                    let refinement = mask & (1 << i) != 0;
+                    sample["frame"]["refinement"] = json!(refinement);
+                    steps.push(sample);
+                    count += usize::from(!refinement && now - at <= 500_000);
+                }
+                steps.extend([json!({"take":{"now":now}}), json!({"take":{"now":now}})]);
+                let mut result = output(signals::project_json, &json!({"steps":steps}));
+                assert_eq!(result[0]["frames"], count, "mask={mask}, reset={reset}, age={age}");
+                assert_eq!(result[0]["queueLastMs"].is_null(), count == 0);
+                assert_eq!(result[0]["burstKbps"], json!(vec![51_200.; 4]));
+                result[0]["burstKbps"] = json!([]);
+                assert_eq!(result[0], result[1]);
+            }
+        }
+    }
+}
+
+#[test]
+fn bounded_undo_sequences_clamp_the_target_and_cap_backoff_at_sixty_seconds() {
+    let init: Value = serde_json::from_str(INIT).unwrap();
+    for rate in [6912., 12001., 100_000.] {
+        for hold in [0.25, 1., 14.75] {
+            let mut steps = vec![];
+            let mut now = 0.;
+            for wait in [3., 16., 32., 60., 60.] {
+                steps.extend([
+                    tick(now, 0., &[rate; 3]),
+                    tick(now + wait - 0.25, 0., &[]),
+                    tick(now + wait, 0., &[]),
+                ]);
+                now += wait + hold;
+                steps.extend([tick(now - 0.25, 401., &[]), tick(now, 401., &[])]);
+                now += 0.25;
+            }
+            let result = output(policy::project_json, &json!({"init":init,"steps":steps}));
+            let changes = result["changes"].as_array().unwrap();
+            let (cycles, remainder) = changes.as_chunks::<5>();
+            assert_eq!(cycles.len(), 5);
+            assert!(remainder.is_empty());
+            for [first, before, up, queued, down] in cycles {
+                assert!(first.is_null() && before.is_null() && queued.is_null());
+                assert_eq!(up["index"], 0);
+                assert_eq!(up["targetKbps"], ((rate / 1.5) as u32).clamp(4608, 18432));
+                assert_eq!(down["index"], 1);
+                assert_eq!(down["targetKbps"], 2592);
+            }
+        }
+    }
+}
+
+#[test]
+fn omitted_scale_clears_the_limit_just_like_explicit_null() {
+    let mut init: Value = serde_json::from_str(INIT).unwrap();
+    init["maxScale"] = json!(1);
+    let mut request = json!({"init":init,"steps":[{"setBudget":{"capKbps":0,"maxFps":60,"now":1}}]});
+    let result = output(policy::project_json, &request);
+    assert_eq!(result["changes"][0]["reason"], "network_changed");
+    request["steps"][0]["setBudget"]["maxScale"] = Value::Null;
+    assert_eq!(result, output(policy::project_json, &request));
+}
+
 #[test]
 fn malformed_or_ambiguous_requests_never_select_a_default() {
     for project in [
@@ -259,9 +377,15 @@ fn malformed_or_ambiguous_requests_never_select_a_default() {
         }
     }
     let q = r#"{"points":[9,9],"pixels":[18,18],"maxSize":0,"capKbps":0,"maxFps":60,"bias":"auto"}"#;
+    for spelling in ["HEVC", "h264", "H264", "HeVc"] {
+        let mut input: Value = serde_json::from_str(q).unwrap();
+        input["codec"] = json!(spelling);
+        assert_eq!(ladder::project_json(q), ladder::project_json(&input.to_string()));
+    }
     for tag in [
         r#""future""#,
         r#"{"auto":null}"#,
+        r#""auto","codec":null"#,
         r#""auto","codec":"vp9""#,
         r#""auto","expected":[]"#,
     ] {
