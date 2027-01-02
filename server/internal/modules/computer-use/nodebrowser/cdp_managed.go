@@ -29,10 +29,9 @@ import (
 )
 
 const (
-	managedProfileBase   = "managed-browser"
-	managedProcessMarker = "persona-managed-browser.pid"
-	managedOwnerLockDir  = "persona-managed-browser.owner"
-	managedOwnerRecord   = "owner"
+	managedProfileBase     = "managed-browser"
+	managedProcessMarker   = "persona-managed-browser.pid"
+	managedProfileLockFile = "persona-managed-browser.lock"
 )
 
 var managedProfileLockEntries = []string{"SingletonLock", "SingletonSocket", "SingletonCookie", "lockfile"}
@@ -463,50 +462,13 @@ type managedProcessMarkerRecord struct {
 }
 
 // managedProfileOwnerLock serializes managed profile ownership across node processes for the browser's lifetime. The
-// lock directory records the owning node's pid and exact process-start identity, so a later node recovers only after
-// that owner is gone instead of stopping a live node's browser.
+// kernel flock is released automatically when the node exits or crashes, so a later node recovers only after the
+// previous owner is gone instead of stopping a live node's browser.
 type managedProfileOwnerLock struct {
-	dir  string
+	lock *browserhost.ProfileLock
 	pid  int
 	id   osproc.ProcIdentity
 	once sync.Once
-}
-
-func writeManagedOwnerRecord(dir string, pid int, id osproc.ProcIdentity) error {
-	canonical := id.Canonical()
-	if pid <= 1 || canonical.Start == "" {
-		return fmt.Errorf("managed profile owner process %d has no verified start identity", pid)
-	}
-	path := filepath.Join(dir, managedOwnerRecord)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(fmt.Sprintf("%d %s\n", pid, canonical.Start)), 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
-func readManagedOwnerRecord(dir string) (int, osproc.ProcIdentity, error) {
-	data, err := os.ReadFile(filepath.Join(dir, managedOwnerRecord))
-	if err != nil {
-		return 0, osproc.ProcIdentity{}, err
-	}
-	fields := strings.Fields(string(data))
-	if len(fields) != 2 {
-		return 0, osproc.ProcIdentity{}, fmt.Errorf("invalid managed profile owner record")
-	}
-	pid, err := strconv.Atoi(fields[0])
-	if err != nil || pid <= 1 {
-		return 0, osproc.ProcIdentity{}, fmt.Errorf("invalid managed profile owner pid %q", fields[0])
-	}
-	id := osproc.ProcIdentity{Start: fields[1]}.Canonical()
-	if id.Start == "" {
-		return 0, osproc.ProcIdentity{}, fmt.Errorf("invalid managed profile owner start identity")
-	}
-	return pid, id, nil
 }
 
 func acquireManagedProfileOwnerLock(profileDir string) (*managedProfileOwnerLock, error) {
@@ -515,41 +477,13 @@ func acquireManagedProfileOwnerLock(profileDir string) (*managedProfileOwnerLock
 	if selfID.Start == "" {
 		return nil, fmt.Errorf("cannot verify the current node process %d start identity", selfPID)
 	}
-	dir := filepath.Join(profileDir, managedOwnerLockDir)
-	for attempt := 0; attempt < 20; attempt++ {
-		err := os.Mkdir(dir, 0o700)
-		if err == nil {
-			lock := &managedProfileOwnerLock{dir: dir, pid: selfPID, id: selfID}
-			if err := writeManagedOwnerRecord(dir, selfPID, selfID); err != nil {
-				_ = os.RemoveAll(dir)
-				return nil, fmt.Errorf("record managed profile owner: %w", err)
-			}
-			return lock, nil
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return nil, fmt.Errorf("claim managed profile ownership: %w", err)
-		}
-		ownerPID, ownerID, err := readManagedOwnerRecord(dir)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				time.Sleep(10 * time.Millisecond)
-				continue
-			}
-			return nil, fmt.Errorf("managed browser profile %s ownership lock: %w; refusing to stop or replace it", profileDir, err)
-		}
-		if ownerID.StillIs(ownerPID) {
-			return nil, fmt.Errorf("managed browser profile %s is owned by live node process %d; refusing to stop or replace it", profileDir, ownerPID)
-		}
-		stale := fmt.Sprintf("%s.stale.%d.%d", dir, selfPID, time.Now().UnixNano())
-		if err := os.Rename(dir, stale); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return nil, fmt.Errorf("recover stale managed browser profile ownership: %w", err)
-		}
-		_ = os.RemoveAll(stale)
+	path := filepath.Join(profileDir, managedProfileLockFile)
+	owner := fmt.Sprintf("%d %s\n", selfPID, selfID.Start)
+	lock, err := browserhost.LockProfile(path, owner)
+	if err != nil {
+		return nil, fmt.Errorf("managed browser profile %s: %w; refusing to stop or replace it", profileDir, err)
 	}
-	return nil, fmt.Errorf("managed browser profile %s ownership is busy; refusing to stop or replace it", profileDir)
+	return &managedProfileOwnerLock{lock: lock, pid: selfPID, id: selfID}, nil
 }
 
 func (l *managedProfileOwnerLock) release() {
@@ -557,11 +491,9 @@ func (l *managedProfileOwnerLock) release() {
 		return
 	}
 	l.once.Do(func() {
-		pid, id, err := readManagedOwnerRecord(l.dir)
-		if err != nil || pid != l.pid || !id.Matches(l.id) {
-			return
+		if l.lock != nil {
+			l.lock.Release()
 		}
-		_ = os.RemoveAll(l.dir)
 	})
 }
 

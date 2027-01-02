@@ -554,6 +554,9 @@ func TestManagedLinuxCDPRealChromiumLifecycle(t *testing.T) {
 	if _, err := os.Lstat(markerPath); err != nil {
 		t.Fatalf("real managed process marker missing: %v", err)
 	}
+	if st, err := os.Lstat(filepath.Join(b.profile.Dir(), managedProfileLockFile)); err != nil || !st.Mode().IsRegular() {
+		t.Fatalf("real managed profile lock missing or not regular: %v (%v)", st, err)
+	}
 	rec, present, err := readManagedProcessMarker(b.profile.Dir())
 	if err != nil || !present {
 		t.Fatalf("real managed process marker unreadable: present=%v err=%v", present, err)
@@ -1002,6 +1005,7 @@ func TestManagedLinuxCDPRecoveryRejectsLiveOwner(t *testing.T) {
 
 func TestManagedLinuxCDPProfileOwnershipLock(t *testing.T) {
 	dir := t.TempDir()
+	lockPath := filepath.Join(dir, managedProfileLockFile)
 	lock, err := acquireManagedProfileOwnerLock(dir)
 	if err != nil {
 		t.Fatalf("first owner lock: %v", err)
@@ -1010,23 +1014,24 @@ func TestManagedLinuxCDPProfileOwnershipLock(t *testing.T) {
 		t.Fatalf("second owner lock error = %v, want active-owner refusal", err)
 	}
 	lock.release()
-	if _, err := os.Lstat(filepath.Join(dir, managedOwnerLockDir)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("owner lock directory still present after release: %v", err)
-	}
-
-	deadPID, deadID := deadManagedProcessIdentity(t)
-	lockDir := filepath.Join(dir, managedOwnerLockDir)
-	if err := os.Mkdir(lockDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeManagedOwnerRecord(lockDir, deadPID, deadID); err != nil {
-		t.Fatal(err)
+	if st, err := os.Lstat(lockPath); err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0o600 {
+		t.Fatalf("owner lock file after release: st=%v err=%v, want regular 0600 file", st, err)
 	}
 	recovered, err := acquireManagedProfileOwnerLock(dir)
 	if err != nil {
-		t.Fatalf("stale owner lock takeover: %v", err)
+		t.Fatalf("reacquire after release: %v", err)
 	}
 	recovered.release()
+
+	// Stale owner text from a dead process must not block acquisition; the kernel lock, not file contents, decides.
+	if err := os.WriteFile(lockPath, []byte("999999 stale-start\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := acquireManagedProfileOwnerLock(dir)
+	if err != nil {
+		t.Fatalf("acquire over stale lock content: %v", err)
+	}
+	stale.release()
 }
 
 func TestManagedCmdlineOwnsProfile(t *testing.T) {

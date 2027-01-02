@@ -2,6 +2,7 @@ package browserhost
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
@@ -13,6 +14,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -416,4 +418,223 @@ func TestEnsureProfilePolicySeparationAndSymlinkRefusal(t *testing.T) {
 	if _, err := EnsureProfile("test-browser", false, nil); err == nil {
 		t.Fatal("world-readable policy profile was accepted")
 	}
+}
+
+func TestProfileLockContentionReleaseAndStaleFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("flock profile locking is Unix-only")
+	}
+	path := filepath.Join(t.TempDir(), "profile.lock")
+	lock, err := LockProfile(path, "111 owner-one\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0o600 {
+		t.Fatalf("lock file mode = %v (%v), want regular 0600", st, err)
+	}
+	second, err := LockProfile(path, "222 owner-two\n")
+	if second != nil {
+		second.Release()
+		t.Fatal("second same-process lock succeeded")
+	}
+	if !errors.Is(err, ErrProfileLocked) || !strings.Contains(err.Error(), "owned by live node process") ||
+		!strings.Contains(err.Error(), "111 owner-one") {
+		t.Fatalf("second lock error = %v, want locked diagnostic with owner record", err)
+	}
+	lock.Release()
+	lock.Release()
+
+	again, err := LockProfile(path, "222 owner-two\n")
+	if err != nil {
+		t.Fatalf("reacquire after release: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || strings.TrimSpace(string(data)) != "222 owner-two" {
+		t.Fatalf("lock record = %q (%v), want new owner", data, err)
+	}
+	again.Release()
+	if st, err := os.Lstat(path); err != nil || !st.Mode().IsRegular() {
+		t.Fatalf("lock file was removed on release: %v (%v)", st, err)
+	}
+
+	// Stale contents left by a crashed process do not block a free kernel lock.
+	if err := os.WriteFile(path, []byte("999999 stale-start\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := LockProfile(path, "333 fresh\n")
+	if err != nil {
+		t.Fatalf("lock over stale contents: %v", err)
+	}
+	stale.Release()
+}
+
+func TestProfileLockClosedDescriptorReleasesImmediately(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("flock profile locking is Unix-only")
+	}
+	path := filepath.Join(t.TempDir(), "profile.lock")
+	lock, err := LockProfile(path, "444 crashed\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Closing the descriptor without Release simulates a killed node: the kernel releases the flock immediately.
+	if err := lock.f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	next, err := LockProfile(path, "555 next\n")
+	if err != nil {
+		t.Fatalf("takeover after descriptor close: %v", err)
+	}
+	next.Release()
+}
+
+func TestProfileLockRejectsSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("flock profile locking is Unix-only")
+	}
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("untouched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "profile.lock")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if lock, err := LockProfile(link, "666 owner\n"); err == nil {
+		lock.Release()
+		t.Fatal("symlink lock file was accepted")
+	}
+	data, err := os.ReadFile(target)
+	if err != nil || string(data) != "untouched" {
+		t.Fatalf("symlink target changed: %q (%v)", data, err)
+	}
+}
+
+func startProfileLockHelper(t *testing.T, mode, path, owner string) (*exec.Cmd, io.WriteCloser) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestProfileLockHelperProcess$")
+	cmd.Env = append(os.Environ(),
+		"PERSONA_PROFILE_LOCK_HELPER="+mode,
+		"PERSONA_PROFILE_LOCK_PATH="+path,
+		"PERSONA_PROFILE_LOCK_OWNER="+owner,
+	)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := false
+	wait := func() error {
+		if waited {
+			return nil
+		}
+		waited = true
+		return cmd.Wait()
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = wait()
+	})
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "locked" {
+		_ = cmd.Process.Kill()
+		_ = wait()
+		t.Fatalf("lock helper did not lock: line=%q err=%v stderr=%s", line, err, stderr.String())
+	}
+	return cmd, stdin
+}
+
+func TestProfileLockHelperProcess(t *testing.T) {
+	mode := os.Getenv("PERSONA_PROFILE_LOCK_HELPER")
+	if mode == "" {
+		t.Skip("helper process for profile lock tests")
+	}
+	path := os.Getenv("PERSONA_PROFILE_LOCK_PATH")
+	lock, err := LockProfile(path, os.Getenv("PERSONA_PROFILE_LOCK_OWNER"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "helper lock:", err)
+		os.Exit(2)
+	}
+	if _, err := os.Stdout.WriteString("locked\n"); err != nil {
+		os.Exit(3)
+	}
+	switch mode {
+	case "hold", "crash":
+		_, _ = io.Copy(io.Discard, os.Stdin)
+	}
+	lock.Release()
+}
+
+func TestProfileLockCrossProcessContentionAndCrash(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("flock profile locking is Unix-only")
+	}
+	path := filepath.Join(t.TempDir(), "profile.lock")
+	cmd, stdin := startProfileLockHelper(t, "hold", path, "777 helper-owner\n")
+	if lock, err := LockProfile(path, "888 parent\n"); err == nil {
+		lock.Release()
+		t.Fatal("parent lock succeeded while helper process held the lock")
+	} else if !errors.Is(err, ErrProfileLocked) || !strings.Contains(err.Error(), "777 helper-owner") {
+		t.Fatalf("cross-process lock error = %v, want locked diagnostic", err)
+	}
+	_ = stdin.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("helper process release: %v", err)
+	}
+	lock, err := LockProfile(path, "888 parent\n")
+	if err != nil {
+		t.Fatalf("parent lock after helper release: %v", err)
+	}
+	lock.Release()
+
+	crash, crashStdin := startProfileLockHelper(t, "crash", path, "999 crashing-owner\n")
+	t.Cleanup(func() { _ = crashStdin.Close() })
+	if _, err := LockProfile(path, "888 parent\n"); !errors.Is(err, ErrProfileLocked) {
+		t.Fatalf("lock while crash helper holds lock: %v", err)
+	}
+	if err := crash.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = crash.Wait()
+	takeover, err := LockProfile(path, "888 parent\n")
+	if err != nil {
+		t.Fatalf("takeover after helper process crash: %v", err)
+	}
+	takeover.Release()
+}
+
+func TestProfileLockNotInheritedAcrossExec(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("flock profile locking is Unix-only")
+	}
+	path := filepath.Join(t.TempDir(), "profile.lock")
+	lock, err := LockProfile(path, "aaa parent\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command("sleep", "30")
+	if err := child.Start(); err != nil {
+		lock.Release()
+		t.Skipf("sleep fixture unavailable: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	})
+	lock.Release()
+	next, err := LockProfile(path, "bbb parent\n")
+	if err != nil {
+		t.Fatalf("reacquire while child process survives: %v", err)
+	}
+	next.Release()
 }
