@@ -7,11 +7,7 @@ name: Dist budget
 # not at the next release dispatch. See issue #26617.
 on:
   pull_request:
-    paths:
-      - 'integrations/**'
-      - 'server/internal/runtimepkg/**'
-      - 'scripts/ci/dist_budget_check.sh'
-      - '.github/workflows/budget-check.yml'
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 permissions:

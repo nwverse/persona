@@ -114,5 +114,12 @@ People and Agents follow the same steps, each with their own GitHub account. Tem
   (`scripts/ci/changed_ratchets.py`); `python3 scripts/ci/lower_baselines.py` is tidying anyone can run
   (`docs/operations/testing.md`, "Count ratchets"). The Apple ratchets (`TokenRatchetTests`, the perf and isolation baselines) still
   fail on a fall.
+- The `Dist budget` workflow runs `scripts/ci/dist_budget_check.sh` on every PR so branch protection can require
+  `TestDistBudget measured ceiling` even when no runtime files changed (#26987). Reproduce the release check with
+  `cd server && GOTOOLCHAIN=auto go test -tags releasecheck -count=1 -run '^TestDistBudget$' -v ./internal/runtimepkg`.
+  If the packages exceed the ceiling, reduce their size or propose a deliberate increase in a separate PR, as required by
+  the [release policy](release.md#publishing-personad-scriptsreleasepublishsh-2026-10-31). In that PR, set `const budget`
+  in `server/internal/runtimepkg/dist_budget_test.go` to the measured size and record the date, issue, previous size,
+  new size and byte delta beside it. Once the increase lands, sync the runtime PR with `main` and verify it again.
 - Releases: after upload, follow [Every release](release.md#every-release) with the printed build number.
   Verify Internal access and the external testing and Beta App Review status for that build before reporting the result.

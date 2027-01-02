@@ -731,12 +731,8 @@ class ManualWorkflowTests(unittest.TestCase):
             'release-schedule.yml': {'schedule': [{'cron': '0 4 * * *'}, {'cron': '0 */2 * * *'}]},
             # #28097: once a day, the full CI run with the server test shards that release selection requires.
             'ci-server-tests.yml': {'schedule': [{'cron': '15 1 * * *'}]},
-            # #26618/#26617: the Dist budget preflight also runs on PRs touching the budget inputs.
-            'budget-check.yml': {'pull_request': {'paths': [
-                'integrations/**',
-                'server/internal/runtimepkg/**',
-                'scripts/ci/dist_budget_check.sh',
-                '.github/workflows/budget-check.yml',
+            'budget-check.yml': {'pull_request': {'types': [
+                'opened', 'synchronize', 'reopened', 'ready_for_review',
             ]}},
             # #27133: every PR, so the check can be required; PRs without Android changes skip the compile job.
             'android-release-compile.yml': {'pull_request': ''},
@@ -814,6 +810,8 @@ class ManualWorkflowTests(unittest.TestCase):
                     automatic = {event: value for event, value in triggers.items()
                                  if event not in ('workflow_dispatch', 'workflow_call')}
                     self.assertEqual(automatic, release_triggers.get(workflow.name, {}))
+        budget = yaml.load((root / '.github/workflows/budget-check.yml').read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(budget['jobs']['dist-budget']['name'], 'TestDistBudget measured ceiling')
         ci = (root / '.github/workflows/ci.yml').read_text()
         full = ci.split('      full:\n', 1)[1].split('      lanes:\n', 1)[0]
         self.assertIn('type: boolean', full)
