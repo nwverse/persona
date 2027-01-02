@@ -360,9 +360,9 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 	if len(refs) == 0 {
 		return
 	}
-	if batch, ok := s.store().(truth.ParticipantReader); ok {
-		truth.ReadParticipants(ctx, p, batch, refs, func(r a2ahop.Ref) db.A2AParticipant {
-			return db.A2AParticipant{Owner: a2aSessionCaller(r).Owner, Machine: r.Machine, Session: r.Session}
+	if batch, ok := s.a2aHop.A2AParticipantReader(); ok {
+		truth.ReadParticipants(ctx, p, batch, refs, func(r a2ahop.Ref) a2ahop.Participant {
+			return a2ahop.Participant{Owner: a2aSessionCaller(r).Owner, Machine: r.Machine, Session: r.Session}
 		})
 		return
 	}

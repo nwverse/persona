@@ -1,4 +1,4 @@
-package db
+package a2astore
 
 import (
 	"context"
@@ -16,7 +16,7 @@ func a2aWaitingTestRow(id, request, target string) A2ARow {
 	}
 }
 
-func a2aWaitingTestCreate(t *testing.T, d *DB, id, request, target, wantState string) *A2ARow {
+func a2aWaitingTestCreate(t *testing.T, d *Store, id, request, target, wantState string) *A2ARow {
 	t.Helper()
 	row, err := d.A2ACreate(context.Background(), a2aWaitingTestRow(id, request, target))
 	if err != nil {
@@ -28,7 +28,7 @@ func a2aWaitingTestCreate(t *testing.T, d *DB, id, request, target, wantState st
 	return row
 }
 
-func a2aWaitingTestTransition(t *testing.T, d *DB, row *A2ARow, state, wantState string) *A2ARow {
+func a2aWaitingTestTransition(t *testing.T, d *Store, row *A2ARow, state, wantState string) *A2ARow {
 	t.Helper()
 	row.State = state
 	var body struct {
@@ -67,7 +67,7 @@ func a2aWaitingTestTransition(t *testing.T, d *DB, row *A2ARow, state, wantState
 }
 
 func TestA2AWaitingStatesDoNotBlockNewWork(t *testing.T) {
-	d := open(t)
+	d := openStore(t)
 	for _, waiting := range []string{"input_required", "auth_required"} {
 		t.Run(waiting, func(t *testing.T) {
 			target := "target-new-" + waiting
@@ -84,7 +84,7 @@ func TestA2AWaitingStatesDoNotBlockNewWork(t *testing.T) {
 }
 
 func TestA2AEnteringInputWaitPromotesAlreadyQueuedWork(t *testing.T) {
-	d := open(t)
+	d := openStore(t)
 	target := "target-promote-on-wait"
 	head := a2aWaitingTestCreate(t, d, "wait-head", "wait-head-request", target, "submitted")
 	next := a2aWaitingTestCreate(t, d, "wait-next", "wait-next-request", target, "queued")
@@ -97,7 +97,7 @@ func TestA2AEnteringInputWaitPromotesAlreadyQueuedWork(t *testing.T) {
 }
 
 func TestA2AWorkingTaskStillSerializesTarget(t *testing.T) {
-	d := open(t)
+	d := openStore(t)
 	target := "target-working"
 	head := a2aWaitingTestCreate(t, d, "working-head", "working-head-request", target, "submitted")
 	head = a2aWaitingTestTransition(t, d, head, "working", "working")
@@ -111,7 +111,7 @@ func TestA2AWorkingTaskStillSerializesTarget(t *testing.T) {
 }
 
 func TestA2AParkedTaskAnswerResumesAndCompletes(t *testing.T) {
-	d := open(t)
+	d := openStore(t)
 	target := "target-resume"
 	head := a2aWaitingTestCreate(t, d, "resume-head", "resume-head-request", target, "submitted")
 	head = a2aWaitingTestTransition(t, d, head, "input_required", "input_required")
@@ -122,7 +122,7 @@ func TestA2AParkedTaskAnswerResumesAndCompletes(t *testing.T) {
 }
 
 func TestA2AParkedAnswerQueuesBehindRunningTask(t *testing.T) {
-	d := open(t)
+	d := openStore(t)
 	for _, tc := range []struct {
 		waiting, resume, promoted string
 	}{
@@ -151,10 +151,14 @@ func TestA2AParkedAnswerQueuesBehindRunningTask(t *testing.T) {
 }
 
 func TestA2AWaitingParticipants(t *testing.T) {
-	d := open(t)
+	d := openStore(t)
 	row := a2aWaitingTestCreate(t, d, "sample", "request", "worker", "submitted")
 	a2aWaitingTestTransition(t, d, row, "input_required", "input_required")
-	refs := []A2AParticipant{{"session:machine/source", "machine", "source"}, {"session:machine/worker", "machine", "worker"}, {"session:other/worker", "other", "worker"}}
+	refs := []A2AParticipant{
+		{Owner: "session:machine/source", Machine: "machine", Session: "source"},
+		{Owner: "session:machine/worker", Machine: "machine", Session: "worker"},
+		{Owner: "session:other/worker", Machine: "other", Session: "worker"},
+	}
 	got, err := d.A2AWaitingParticipants(t.Context(), refs)
 	if err != nil || len(got) != 2 || !slices.Contains(got, refs[0]) || !slices.Contains(got, refs[1]) {
 		t.Fatal(got, err)
