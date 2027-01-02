@@ -147,16 +147,35 @@ func TestRouteChainBoundaries(t *testing.T) {
 	}
 
 	t.Run("research and unknown have no execution chain", func(t *testing.T) {
-		for _, taskType := range []string{TypeResearch, TypeUnknown, ""} {
+		for _, taskType := range []string{TypeResearch, TypeUnknown} {
 			req := baseReq()
 			req.TaskType = taskType
 			gotInitial := Decide(req)
 			if gotInitial.Action != ActionKeep || gotInitial.Route != "" {
 				t.Fatalf("initial %q = %+v, want keep", taskType, gotInitial)
 			}
+			gotOne := Decide(execQuality(taskType, RouteSeed, 1, slices.Clone(allRoutes)))
+			if gotOne.Action != ActionRetry || gotOne.Route != "" || gotOne.Reason != ReasonQualityRetryFirst {
+				t.Fatalf("execution first failure %q = %+v, want retry", taskType, gotOne)
+			}
 			gotTwo := Decide(execQuality(taskType, RouteSeed, 2, slices.Clone(allRoutes)))
 			if gotTwo.Action != ActionKeep || gotTwo.Route != "" || gotTwo.Reason != ReasonNoNextRoute {
 				t.Fatalf("execution %q = %+v, want no_next_route keep", taskType, gotTwo)
+			}
+		}
+	})
+
+	t.Run("empty task type fails closed in initial and execution quality", func(t *testing.T) {
+		req := baseReq()
+		req.TaskType = ""
+		gotInitial := Decide(req)
+		if gotInitial.Action != ActionKeep || gotInitial.Route != "" || gotInitial.Reason != ReasonUnknownClassification {
+			t.Fatalf("initial empty type = %+v, want unknown_classification keep", gotInitial)
+		}
+		for _, n := range []int{1, 2} {
+			gotExec := Decide(execQuality("", RouteSeed, n, slices.Clone(allRoutes)))
+			if gotExec.Action != ActionKeep || gotExec.Route != "" || gotExec.Reason != ReasonInvalidTaskType {
+				t.Fatalf("execution empty type n=%d = %+v, want invalid_task_type keep", n, gotExec)
 			}
 		}
 	})
@@ -392,6 +411,10 @@ func TestDecisionInvariantsAcrossSeeds(t *testing.T) {
 	invalidTypeQuality := execQuality("invalid_type", RouteSeed, intPtr(1), slices.Clone(allRoutes), "e", "f")
 	corpus = append(corpus, invalidTypeQuality)
 	corpus = append(corpus,
+		execQuality("", RouteSeed, intPtr(1), slices.Clone(allRoutes), "e", "f"),
+		execQuality("", RouteSeed, intPtr(2), slices.Clone(allRoutes), "e", "f"),
+	)
+	corpus = append(corpus,
 		execQuality(TypeDevelopment, RouteSeed, nil, slices.Clone(allRoutes), "e", "f"),
 		execQuality(TypeDevelopment, RouteSeed, intPtr(0), slices.Clone(allRoutes), "e", "f"),
 		execQuality(TypeDevelopment, RouteSeed, intPtr(-1), slices.Clone(allRoutes), "e", "f"),
@@ -558,6 +581,12 @@ func assertDecisionInvariants(t *testing.T, label string, req Request, got Respo
 	if (req.Phase == PhaseInitial || req.Phase == PhaseReview) && req.Signal != "" && req.Signal != SignalNone && got.Action != ActionKeep {
 		t.Fatalf("%s: out-of-phase signal emitted action: req=%+v got=%+v", label, req, got)
 	}
+	if req.SchemaVersion == SchemaVersion && !req.Locked && req.Phase == PhaseExecution && req.Signal == SignalQuality &&
+		!hasUnknownRouteAlias(req.AllowedRoutes) && !knownTaskTypes[req.TaskType] {
+		if got.Action != ActionKeep || got.Route != "" || got.Reason != ReasonInvalidTaskType {
+			t.Fatalf("%s: missing or invalid task type in quality execution must fail closed: req=%+v got=%+v", label, req, got)
+		}
+	}
 
 	switch got.Action {
 	case ActionKeep:
@@ -588,8 +617,8 @@ func assertDecisionInvariants(t *testing.T, label string, req Request, got Respo
 		if req.QualityFailures == nil || *req.QualityFailures != 1 || got.Route != "" {
 			t.Fatalf("%s: retry requires failures=1 and empty route: req=%+v got=%+v", label, req, got)
 		}
-		if req.TaskType != "" && !knownTaskTypes[req.TaskType] {
-			t.Fatalf("%s: retry emitted for invalid task type %q", label, req.TaskType)
+		if !knownTaskTypes[req.TaskType] {
+			t.Fatalf("%s: retry emitted for missing or invalid task type %q", label, req.TaskType)
 		}
 		if strings.TrimSpace(req.TriggerID) == "" || strings.TrimSpace(req.FailureID) == "" {
 			t.Fatalf("%s: retry emitted with blank execution identity: req=%+v", label, req)
