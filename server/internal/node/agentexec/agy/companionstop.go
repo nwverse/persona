@@ -26,8 +26,8 @@ type companionStopDeps struct {
 	Look func(conversation string) ([]CompanionAgentRow, []CompanionHookReport)
 
 	RootFor               func(conversation string) string
-	ProbeConversation     func(dir, id string) panebind.TranscriptKind
-	ResolveSubagentParent func(dir, id string) string
+	ProbeConversation     func(pane, dir, id string) panebind.TranscriptKind
+	ResolveSubagentParent func(pane, dir, id string) string
 	ConversationID        func(id string) (string, bool)
 	PresenceProbe         func(path string) panebind.LockState
 
@@ -186,9 +186,9 @@ func CompanionAttributedPanes(d CompanionStopDeps, conversation string) (map[str
 					continue
 				}
 				dir := d.RootFor(r)
-				switch d.ProbeConversation(dir, r) {
+				switch d.ProbeConversation(pane, dir, r) {
 				case panebind.TranscriptSubagent:
-					if d.ResolveSubagentParent(dir, r) == conversation {
+					if d.ResolveSubagentParent(pane, dir, r) == conversation {
 						yes = true
 					}
 				case panebind.TranscriptUnreadable:

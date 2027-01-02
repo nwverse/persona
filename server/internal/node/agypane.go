@@ -38,21 +38,20 @@ type agyParentSubagentInfo struct {
 	children  map[string]bool
 }
 
-func (n *Node) agyBindEnv(rootFor func(string) string) panebind.Env {
-	return panebind.NewEnv(
-		rootFor,
-		func(dir, parent string) (bool, map[string]bool) {
-			info := n.agyParentSubagents(dir, parent)
-			return info.hasInvoke, info.children
-		},
-		agyBrain,
-	)
-}
-
-// agyIsSubagentOfCleared reports whether candidate is a subagent of any cleared parent conversation.
-// Callers must NOT hold n.mu (may probe transcripts on disk).
-func (n *Node) agyIsSubagentOfCleared(candidate string, cleared map[string]bool) bool {
-	return n.agyBindEnv(n.agyRootFor).IsSubagentOfCleared(candidate, cleared)
+func (n *Node) agyBindEnvForPane(rootFor func(string) string, pane string) panebind.Env {
+	return panebind.NewEnv(rootFor, func(dir, parent string) (bool, map[string]bool) {
+		info := n.agyParentSubagents(dir, parent)
+		return info.hasInvoke, info.children
+	}, agyBrain).WithDirectForeground(func(dir, conv string) bool {
+		if n == nil {
+			return false
+		}
+		var paneHost func(string) (host.Host, host.PaneRef, error)
+		if n.hosts != nil {
+			paneHost = n.paneHost
+		}
+		return panebind.DirectForeground(pane, dir, conv, n.panes.View(), panebind.PresenceLockState, agyPresenceScanSupported(), paneHost, agyPresenceOf)
+	})
 }
 
 // agyReported is the conversation the pane's agy row has been reported in, by herdr's integration or by Persona's own hook
@@ -104,8 +103,8 @@ func (n *Node) paneFSMDeps() agy.PaneFSMDeps {
 			}
 			return settled
 		},
-		ReconcileReports: func(rep panebind.RawReports, bound panebind.Binding, cleared map[string]bool) (panebind.Binding, string, bool) {
-			return n.agyBindEnv(n.agyRootFor).ReconcileReports(rep, bound, cleared)
+		ReconcileReports: func(pane string, rep panebind.RawReports, bound panebind.Binding, cleared map[string]bool) (panebind.Binding, string, bool) {
+			return n.agyBindEnvForPane(n.agyRootFor, pane).ReconcileReports(rep, bound, cleared)
 		},
 		RootFor:      n.agyRootFor,
 		Brain:        agyBrain,

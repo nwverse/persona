@@ -176,11 +176,11 @@ func (n *Node) agyCompanionStopDeps() agy.CompanionStopDeps {
 			return rows, reports
 		},
 		RootFor: n.agyRootFor,
-		ProbeConversation: func(dir, id string) panebind.TranscriptKind {
-			return n.agyBindEnv(n.agyRootFor).ProbeConversation(dir, id)
+		ProbeConversation: func(pane, dir, id string) panebind.TranscriptKind {
+			return n.agyBindEnvForPane(n.agyRootFor, pane).ProbeConversation(dir, id)
 		},
-		ResolveSubagentParent: func(dir, id string) string {
-			return n.agyBindEnv(n.agyRootFor).ResolveSubagentParent(dir, id)
+		ResolveSubagentParent: func(pane, dir, id string) string {
+			return n.agyBindEnvForPane(n.agyRootFor, pane).ResolveSubagentParent(dir, id)
 		},
 		ConversationID: agyConversationID,
 		PresenceProbe:  func(path string) panebind.LockState { return agyPresenceLockProbe(path) },

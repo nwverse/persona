@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -391,5 +392,92 @@ func TestInspectAndDecideSubagentHook(t *testing.T) {
 	probeNoSender := env.InspectHookSubagent(subNoSender, parentID, "")
 	if !probeNoSender.IsSubagent() || probeNoSender.Parent() != parentID {
 		t.Fatalf("sender-less subagent probe = %+v, want parent %s", probeNoSender, parentID)
+	}
+}
+
+func TestDirectForegroundSubagentBinding(t *testing.T) {
+	const (
+		parentID   = "11111111-8888-4444-8555-666666666660"
+		subDirect  = "aaaaaaaa-8888-4444-8555-666666666661"
+		subBg      = "aaaaaaaa-8888-4444-8555-666666666662"
+		grandchild = "bbbbbbbb-8888-4444-8555-666666666663"
+	)
+	root := t.TempDir()
+	writeTestTranscript(t, root, parentID, TranscriptPath, `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Parent"}`+"\n")
+	writeTestTranscript(t, root, subDirect, TranscriptPath, fmt.Sprintf(`{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"[Message] sender=%s"}`+"\n", parentID))
+	writeTestTranscript(t, root, subBg, TranscriptPath, fmt.Sprintf(`{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"[Message] sender=%s"}`+"\n", parentID))
+	writeTestTranscript(t, root, grandchild, TranscriptPath, fmt.Sprintf(`{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"[Message] sender=%s"}`+"\n", subDirect))
+
+	env := NewEnv(
+		func(string) string { return root },
+		func(_, parent string) (bool, map[string]bool) {
+			if parent == parentID {
+				return true, map[string]bool{subDirect: true, subBg: true}
+			}
+			if parent == subDirect {
+				return true, map[string]bool{grandchild: true}
+			}
+			return false, nil
+		},
+		openTestBrain,
+	).WithDirectForeground(func(_, conv string) bool {
+		return strings.EqualFold(conv, subDirect)
+	})
+
+	// 1. Direct foreground subagent probes as TranscriptNormal, while background subagents stay TranscriptSubagent.
+	if kind, sender := env.ProbeConversationWithSender(root, subDirect); kind != TranscriptNormal || sender != "" {
+		t.Fatalf("ProbeConversationWithSender(subDirect) = (%v, %q), want (TranscriptNormal, \"\")", kind, sender)
+	}
+	if kind, sender := env.ProbeConversationWithSender(root, subBg); kind != TranscriptSubagent || sender != parentID {
+		t.Fatalf("ProbeConversationWithSender(subBg) = (%v, %q), want (TranscriptSubagent, %q)", kind, sender, parentID)
+	}
+
+	// 2. Cold bind binds directly to subDirect instead of redirecting to parentID.
+	for _, rep := range []RawReports{NewRawReports(subDirect, ""), NewRawReports(subDirect, subDirect)} {
+		next, result, _ := env.ReconcileReports(rep, Binding{}, nil)
+		if result != subDirect || !next.Verified() || next.VerifiedFor() != rep {
+			t.Fatalf("cold ReconcileReports(%+v) = (%+v, %q), want verified %q", rep, next, result, subDirect)
+		}
+	}
+
+	// 3. Warm transition from parentID -> subDirect treats subDirect as CandidateNormal despite parent's children map.
+	boundParent := NewBinding(parentID, true, RawReports{})
+	if got := env.ClassifyCandidate(root, parentID, subDirect); got != CandidateNormal {
+		t.Fatalf("ClassifyCandidate(parentID, subDirect) = %v, want CandidateNormal", got)
+	}
+	next, result, keep := env.ReconcileReports(NewRawReports(subDirect, subDirect), boundParent, nil)
+	if result != subDirect || !next.Verified() || keep {
+		t.Fatalf("warm transition to subDirect = (%+v, %q, keep=%v), want verified %q", next, result, keep, subDirect)
+	}
+
+	// 4. Grandchild spawned by subDirect resolves back to subDirect (not grandparent parentID).
+	if got := env.ResolveSubagentParent(root, grandchild); got != subDirect {
+		t.Fatalf("ResolveSubagentParent(grandchild) = %q, want %q", got, subDirect)
+	}
+	boundDirect := NewBinding(subDirect, true, RawReports{})
+	next, result, _ = env.ReconcileReports(NewRawReports(grandchild, subDirect), boundDirect, nil)
+	if result != subDirect || !next.Verified() {
+		t.Fatalf("grandchild under subDirect = (%+v, %q), want %q", next, result, subDirect)
+	}
+
+	// 5. Hook inspection accepts subDirect directly instead of seeding parentID, while subBg still seeds parentID.
+	probeDirect := env.InspectHookSubagent(subDirect, "", "")
+	if probeDirect.IsSubagent() {
+		t.Fatalf("InspectHookSubagent(subDirect) = %+v, want isSubagent=false", probeDirect)
+	}
+	if act, _ := DecideSubagentHook(probeDirect, subDirect, "", ""); act != HookNormal {
+		t.Fatalf("DecideSubagentHook(subDirect) = %v, want HookNormal", act)
+	}
+	if act, p := DecideSubagentHook(env.InspectHookSubagent(subBg, "", ""), subBg, "", ""); act != HookSeedParent || p != parentID {
+		t.Fatalf("DecideSubagentHook(subBg) = (%v, %q), want HookSeedParent(%q)", act, p, parentID)
+	}
+
+	// 6. Clearing parentID does not treat directly-opened subDirect as a cleared subagent, while subBg remains cleared.
+	cleared := map[string]bool{parentID: true}
+	if env.IsSubagentOfCleared(subDirect, cleared) {
+		t.Fatal("IsSubagentOfCleared(subDirect) = true, want false")
+	}
+	if !env.IsSubagentOfCleared(subBg, cleared) {
+		t.Fatal("IsSubagentOfCleared(subBg) = false, want true")
 	}
 }

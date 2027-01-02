@@ -45,7 +45,7 @@ type paneFSMDeps struct {
 	Settle func(id, pane string, look panes.AgyLook, next panes.AgyBinding) panes.AgySettled
 	// ReconcileReports runs the off-lock panebind reconciliation via the
 	// node's environment (subagent disk probes, brain opener).
-	ReconcileReports func(rep panebind.RawReports, bound panebind.Binding, cleared map[string]bool) (panebind.Binding, string, bool)
+	ReconcileReports func(pane string, rep panebind.RawReports, bound panebind.Binding, cleared map[string]bool) (panebind.Binding, string, bool)
 
 	// RootFor maps a conversation to its brain root directory.
 	RootFor func(conversation string) string
@@ -419,7 +419,7 @@ func PaneConversation(d paneFSMDeps, id, pane string) string {
 			return known
 		}
 		bound := look.Bound()
-		next, result, keepBound := d.ReconcileReports(rawReports(look.Pair()),
+		next, result, keepBound := d.ReconcileReports(pane, rawReports(look.Pair()),
 			panebind.NewBinding(bound.Conversation(), bound.Verified(), rawReports(bound.VerifiedFor())), look.Cleared())
 		verifiedFor := panes.NewAgyPair(next.VerifiedFor().Herdr(), next.VerifiedFor().Hook())
 		switch d.Settle(id, pane, look, panes.NewAgyBinding(next.Conversation(), next.Verified(), verifiedFor)) {
