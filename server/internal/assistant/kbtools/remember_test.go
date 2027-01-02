@@ -85,7 +85,7 @@ func TestMemoryRememberRejectsPrivateSpacesAndNonOwners(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHost(t)
-			_, err := New(h).Tool(tc.ctx, "memory_remember", jsonRaw(`{"text":"A private preference that must not leave the space."}`))
+			_, err := h.component().Tool(tc.ctx, "memory_remember", jsonRaw(`{"text":"A private preference that must not leave the space."}`))
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want containing %q", err, tc.want)
 			}
@@ -120,7 +120,7 @@ func TestMemoryRememberSensitiveAndCredentialGates(t *testing.T) {
 		h := newHost(t)
 		h.checkErr = errTestCredential
 		ctx := rememberCtx()
-		_, err := New(h).Tool(ctx, "memory_remember", jsonRaw(`{"text":"api key sk-abcdefghijklmnop123456"}`))
+		_, err := h.component().Tool(ctx, "memory_remember", jsonRaw(`{"text":"api key sk-abcdefghijklmnop123456"}`))
 		if err != errTestCredential {
 			t.Fatalf("err = %v, want credential refusal", err)
 		}
@@ -140,7 +140,7 @@ func TestMemoryRememberSensitiveAndCredentialGates(t *testing.T) {
 			`{"text":"ok","id":"not-a-remember-id"}`,
 			`{"text":"ok","unknown":1}`,
 		} {
-			if _, err := New(h).Tool(rememberCtx(), "memory_remember", jsonRaw(args)); err == nil {
+			if _, err := h.component().Tool(rememberCtx(), "memory_remember", jsonRaw(args)); err == nil {
 				t.Fatalf("args %s accepted", args)
 			}
 		}

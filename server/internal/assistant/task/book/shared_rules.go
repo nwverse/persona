@@ -63,6 +63,12 @@ func ArtifactViews(t Todo, artifacts []assistantwire.CriterionArtifact, proofAt 
 		a := &artifacts[i]
 		// Expiry requires a pinned revision and provider evidence, never an old claim flag.
 		a.Stale = false
+		// An unverified-version PR artifact has no pinned checked commit and must never be
+		// projected as merged or verified proof from later provider observations.
+		if a.Kind == assistantwire.CriterionArtifactKindPr && a.VersionUnverified {
+			a.ObservedState = assistantwire.CriterionObservedStateUnknown
+			continue
+		}
 
 		for _, observation := range t.CriterionObservations {
 			if observation.Kind != a.Kind || triageNormalizePRURL(observation.URL) != triageNormalizePRURL(a.URL) || a.Kind == assistantwire.CriterionArtifactKindDeploy && observation.HeadOid != a.HeadOid {

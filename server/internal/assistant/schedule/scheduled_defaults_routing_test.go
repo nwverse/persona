@@ -129,7 +129,8 @@ func scheduledDefaultsDispatchFixture(t *testing.T) (*Component, *hubST, *schedu
 	base := newTestServiceSK(t, f)
 	stHost := base.host.(*hostST)
 	mh := &modelsHostST{tagsModelHost: &tagsModelHost{&modelsTestHost{base: stHost.FakeBase}}, FakeBase: stHost.FakeBase, schedule: base}
-	stHost.models = models.New(&scheduledDefaultsModelsHost{&modelsHostSK{mh}})
+	sdm := &scheduledDefaultsModelsHost{&modelsHostSK{mh}}
+	stHost.models = models.New(sdm, models.WithSchedule(func() models.ScheduleCollaborator { return sdm }))
 	stHost.models.AllowAllDiscovered(true)
 	h := &scheduledDefaultsRoutingHost{}
 	f.answerNode(assistantwire.DeviceLaunchersModels, func(_ string, raw json.RawMessage) (any, error) {
@@ -429,7 +430,8 @@ func TestTaskModelBaselineUsesScheduledDefaultPurpose(t *testing.T) {
 		cCompat := newTestServiceSK(t, fCompat)
 		stHost := cCompat.host.(*hostST)
 		mh := &modelsHostST{tagsModelHost: &tagsModelHost{&modelsTestHost{base: stHost.FakeBase}}, FakeBase: stHost.FakeBase, schedule: cCompat}
-		stHost.models = models.New(&scheduledDefaultsModelsHost{&modelsHostSK{mh}})
+		sdm := &scheduledDefaultsModelsHost{&modelsHostSK{mh}}
+		stHost.models = models.New(sdm, models.WithSchedule(func() models.ScheduleCollaborator { return sdm }))
 		stHost.models.AllowAllDiscovered(true)
 		fCompat.answerNode(assistantwire.DeviceLaunchersModels, func(_ string, raw json.RawMessage) (any, error) {
 			var req struct{ Name string }

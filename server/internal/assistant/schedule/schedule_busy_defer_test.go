@@ -86,7 +86,7 @@ func newBusyScheduleHarness(t *testing.T, taskID string, sessions ...proto.Sessi
 		base.SetSessions("mac", sessions...)
 	}
 	mh := &busyModelsHost{store: base.MemStore(), taskID: taskID}
-	mc := models.New(mh)
+	mc := models.New(mh, models.WithSchedule(func() models.ScheduleCollaborator { return mh }))
 	h := &busyScheduleHost{t: t, base: base, models: mc}
 	c := NewWithFeatures(h, nil, nil, h.PushRoutine,
 		fakeWaits{}.wired(), WithTestPorts(), WithConversationWaits(h),
@@ -573,7 +573,7 @@ func TestOneOffSourceFollowupTOCTOUBusyDefersDurablyAcrossRestart(t *testing.T) 
 			t.Fatal(err)
 		}
 		mh := &busyModelsHost{store: mem, taskID: task.ID}
-		h2 := &busyScheduleHost{t: t, base: baseStore, models: models.New(mh)}
+		h2 := &busyScheduleHost{t: t, base: baseStore, models: models.New(mh, models.WithSchedule(func() models.ScheduleCollaborator { return mh }))}
 		c2 := NewWithFeatures(h2, nil, nil, h2.PushRoutine,
 			fakeWaits{}.wired(), WithTestPorts(),
 			WithModels(h2.Models),

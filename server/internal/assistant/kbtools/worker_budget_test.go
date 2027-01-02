@@ -54,7 +54,7 @@ func TestWorkerSharedSearchBudget(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var bounds extmgr.MemoryReadBounds
 				reader := slowProjects{delay: tc.delay, entries: []wire.MemoryEntry{projectHit("beta"), projectHit("atlas")}, bounds: &bounds}
-				c := NewWithSync(h, reader, WithWorkerCrossProjectSearch(func(context.Context) bool { return tc.cross }))
+				c := h.componentWithSync(reader, WithWorkerCrossProjectSearch(func(context.Context) bool { return tc.cross }))
 				search := c.WorkerSearch(func(context.Context) (string, string) { return "task", "atlas" }, t.Logf)
 				start := time.Now()
 				rows, status, _ := search(t.Context(), "browser gate")
@@ -98,7 +98,7 @@ func TestWorkerSharedSearchNamesEveryOrigin(t *testing.T) {
 		{ID: "global", Text: "Use metric units", Layer: "fact", Status: "active", SourceRef: kb.RememberSource(doc)},
 		projectHit("beta"), projectHit("atlas"),
 	}}
-	c := NewWithSync(h, reader, WithWorkerCrossProjectSearch(func(context.Context) bool { return true }))
+	c := h.componentWithSync(reader, WithWorkerCrossProjectSearch(func(context.Context) bool { return true }))
 	rows, status, _ := c.WorkerSearch(func(context.Context) (string, string) { return "task", "atlas" }, t.Logf)(t.Context(), "browser gate")
 	want := []string{"[no project] Use metric units", "[project:beta] Browser gate for beta", "[project:atlas] Browser gate for atlas"}
 	if status != "ok" || len(rows) != len(want) {

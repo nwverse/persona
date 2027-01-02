@@ -753,7 +753,9 @@ func (s *Service) leaderTaskReview(ctx context.Context, machine, session string,
 // rounds, then it goes up); needs_user sends the question to whoever handed the leader its task.
 // No conclusion card, "Please verify" or other card goes to the user,
 // and no other task is reachable: it is the leader's direct worker (its ledger names this leader) or nothing.
-func (s *Service) leaderReview(ctx context.Context, lead todobook.TodoAgent, args json.RawMessage) (string, error) {
+func (s *Service) leaderReview(ctx context.Context, lead todobook.TodoAgent, args json.RawMessage) (out string, err error) {
+	var artifactWarns []string
+	defer func() { out = taskapp.AppendArtifactWarnings(out, err, artifactWarns) }()
 	var a struct {
 		TodoID            string                    `json:"todo_id"`
 		Verdict           string                    `json:"verdict"`
@@ -815,7 +817,7 @@ func (s *Service) leaderReview(ctx context.Context, lead todobook.TodoAgent, arg
 		}
 	}
 	if err := taskapp.CleanCheckArtifacts(a.Checks, func(in []assistantwire.CriterionArtifact) ([]assistantwire.CriterionArtifact, error) {
-		return cleanCriterionArtifactsForSession(t, lead.MachineID, "", in, s.settings(ctx).PRValidation)
+		return cleanCriterionArtifactsForSession(t, lead.MachineID, "", in, s.settings(ctx).PRValidation, &artifactWarns)
 	}); err != nil {
 		return "", err
 	}

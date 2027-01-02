@@ -2200,7 +2200,7 @@ they already do on seen (`docs/assistant/todo-status-sop.md` "Seen"):
 - Neither is an edit: `updated_at` stays, as with seen. Both send the settled `{"type":"todos"}`.
 - The manager's `view` on every row of `GET /api/v1/todos` reads both (the redesign's status projection, the
   proposal's section 6.3, rows 12 and 13; `docs/assistant/todo-status-sop.md` "The hub's view"), but no client reads
-  `view` before stage 2. The hub's triage (`todo_triage.go`) still places every to-do with no restore, and the web,
+  `view` before stage 2. The web,
   iOS / Mac and Android keep their restores on the device (`docs/assistant/todo-status-sop.md` "Shelving") until they
   read the view, from stage 2.
 - Clients use both routes only while the hub's features list `todo_view` (a manager capability, listed while every

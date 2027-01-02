@@ -31,7 +31,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/turnresume"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -460,19 +459,11 @@ func (s *Service) models() *models.Component {
 			return models.InboxTriageModelAllowed(ctx, inboxTriageEnabledOf(v), purpose)
 		},
 		ConversationMachine: s.conversationMachine,
-		DeviceLayer:         func() models.DeviceLayer { return s.devs },
 		ExternalScope: func(ctx context.Context, machine, sid string, pick models.ModelPick) (allowed, starting bool) {
 			return s.externalScope(ctx, machine, sid), s.externalStartScope(ctx, machine, sid, pick)
 		},
-		LogicalAdapterPick: s.logicalHistory().LogicalAdapterPick,
-		LogicalIndex: func(useLastGood bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
-			return s.logicalHistory().ReadLogicalIndex(useLastGood)
-		},
-		LogicalUpdatePick:   s.logicalHistory().LogicalUpdatePick,
-		MachinePending:      s.machinePending,
-		PhysicalDeviceLayer: func() models.DeviceLayer { return s.logicalHistory().PhysicalDevices() },
-		ProfileChanged:      s.ProfileChanged,
-		ModelPickChanged:    func(ctx context.Context, sid string) { s.resumeSetupRelays(ctx, "", sid) },
+		MachinePending:   s.machinePending,
+		ModelPickChanged: func(ctx context.Context, sid string) { s.resumeSetupRelays(ctx, "", sid) },
 		ReportedModelsChanged: func(context.Context, string) {
 			for _, m := range s.listFleetMachines(true) {
 				s.publishSessions(m.ID)
@@ -482,9 +473,7 @@ func (s *Service) models() *models.Component {
 		SpaceDispatchDefaults: func(ctx context.Context, space string) assistantwire.LaunchDefaultsInput {
 			return trackdispatch.LaunchDefaults(s.spaceConversationDispatch(ctx, space))
 		},
-		StartEventWrite:       s.startEventWrite,
 		StartResolvedFrom:     s.startResolvedFrom,
-		TaskViews:             func(ctx context.Context) []TaskView { return s.schedule().TaskViews(ctx) },
 		IsVisitorConversation: s.isConfirmedVisitor,
 		SwitchAllConversation: func(ctx context.Context, machine, sid string) (string, assistantwire.ModelConversationRole, string) {
 			return switchAllConversation(s, ctx, machine, sid)
@@ -507,6 +496,14 @@ func (s *Service) models() *models.Component {
 			},
 			s.savedLauncher, s.assistantDefaultLauncher,
 		),
+		models.WithLogicalHistory(
+			func() models.LogicalHistoryCollaborator { return s.logicalHistory() },
+			func() models.DeviceLayer { return s.logicalHistory().PhysicalDevices() },
+		),
+		models.WithSchedule(func() models.ScheduleCollaborator { return s.schedule() }),
+		models.WithDevices(func() models.DeviceLayer { return s.devs }),
+		models.WithProfileChanged(s.ProfileChanged),
+		models.WithStartEventWrite(s.startEventWrite),
 	))
 	return s.modelsComponent.Load()
 }

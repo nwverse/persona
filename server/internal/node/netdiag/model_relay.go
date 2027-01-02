@@ -973,6 +973,7 @@ func (p *ModelRelayProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	release, admitted := p.enterRelayRequest()
 	if !admitted {
+		w.Header().Set("Retry-After", "2")
 		http.Error(w, "model relay restarting", http.StatusServiceUnavailable)
 		return
 	}

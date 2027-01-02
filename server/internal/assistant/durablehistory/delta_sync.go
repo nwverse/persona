@@ -100,7 +100,7 @@ func (c *Component) runHistoryDelta(ctx context.Context, st PageStore, machine, 
 	change := c.history.changes[k]
 	c.history.mu.Unlock()
 	revision := int64(0)
-	if cur, known := c.host.ListedSession(ctx, machine, sid); known {
+	if cur, known := c.listedSession(ctx, machine, sid); known {
 		revision = cur.Rev
 	}
 	tail := *h.TailSeq
@@ -186,7 +186,7 @@ func (c *Component) persistHistoryDelta(ctx context.Context, st PageStore, machi
 		stop := context.AfterFunc(run, cancel)
 		defer stop()
 	}
-	if err := c.host.ConversationAvailable(persistCtx, machine, sid); err != nil {
+	if err := c.conversationAvailable(persistCtx, machine, sid); err != nil {
 		if errors.Is(err, db.ErrConversationDeleted) {
 			return nil, deltaFallback, false, err
 		}
@@ -460,14 +460,14 @@ func (c *Component) syncActiveConversationDelta(k searchKey) {
 	if c.historyMachineBackedOff(machineKey, c.historyNow()) || c.historyForegroundBusy(machineKey) {
 		return
 	}
-	listed, ok := c.host.ListedSession(ctx, k.machine, k.session)
+	listed, ok := c.listedSession(ctx, k.machine, k.session)
 	if !ok || !listed.Assistant || listed.PaneID != "" || listed.IsDeleted() || listed.Rev <= 0 {
 		return
 	}
-	if c.host.Shadows(ctx)(k.machine, k.session) {
+	if c.shadows(ctx)(k.machine, k.session) {
 		return
 	}
-	if err := c.host.ConversationAvailable(ctx, k.machine, k.session); err != nil {
+	if err := c.conversationAvailable(ctx, k.machine, k.session); err != nil {
 		return
 	}
 	st := c.DB(ctx)
@@ -504,7 +504,7 @@ func (c *Component) syncActiveConversationDelta(k searchKey) {
 			c.Wake()
 			return
 		}
-		if err := c.host.ObserveLogical(ctx, k.machine, k.session, h.History, res.updated.History, res.end, res.revision); err != nil {
+		if err := c.observeLogical(ctx, k.machine, k.session, h.History, res.updated.History, res.end, res.revision); err != nil {
 			c.noteDeltaFailure(k, listed, err)
 			c.Wake()
 			return

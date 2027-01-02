@@ -30,5 +30,5 @@ func (c *Component) MainDefaultExecution(ctx context.Context, machine, session s
 	if current != "" && target != "" && current != target {
 		return conversationhistory.LogicalRefusal(ctx, "explicit_switch_required")
 	}
-	return c.host.LogicalAdapterPick(ctx, machine, source, launcher)
+	return c.logicalAdapterPick(ctx, machine, source, launcher)
 }

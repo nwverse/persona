@@ -49,7 +49,7 @@ func TestWorkerAsksAboutAnotherProject(t *testing.T) {
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, AllSharedProjects: true, Entries: hits}}
 	})
-	c := NewWithSync(h, reader, WithWorkerCrossProjectSearch(func(context.Context) bool { return true }))
+	c := h.componentWithSync(reader, WithWorkerCrossProjectSearch(func(context.Context) bool { return true }))
 	search := c.WorkerSearch(func(context.Context) (string, string) { return "task", "atlas" }, t.Logf)
 	raw, err := json.Marshal(map[string]string{"query": question, "scope": "memory"})
 	if err != nil {
@@ -96,7 +96,7 @@ func TestWorkerCrossProjectSearch(t *testing.T) {
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, AllSharedProjects: all, Entries: hits}}
 	})
-	c := NewWithSync(h, reader, WithWorkerCrossProjectSearch(h.WorkerCrossProjectSearch))
+	c := h.componentWithSync(reader, WithWorkerCrossProjectSearch(h.WorkerCrossProjectSearch))
 	var audit string
 	search := c.WorkerSearch(func(context.Context) (string, string) { return "task", "atlas" }, func(f string, args ...any) { audit = fmt.Sprintf(f, args...) })
 	start := time.Now()
@@ -204,7 +204,7 @@ func TestWorkerCrossProjectBoundaries(t *testing.T) {
 				return "task", "atlas"
 			}
 			var trace string
-			search := NewWithSync(h, reader, WithWorkerCrossProjectSearch(h.WorkerCrossProjectSearch)).WorkerSearch(auth, func(f string, args ...any) { trace = fmt.Sprintf(f, args...) })
+			search := h.componentWithSync(reader, WithWorkerCrossProjectSearch(h.WorkerCrossProjectSearch)).WorkerSearch(auth, func(f string, args ...any) { trace = fmt.Sprintf(f, args...) })
 			rows, _, _ := search(t.Context(), "browser gate")
 			if (len(rows) > 0) != tc.allow || h.outward && calls != 0 || !h.outward && calls != 1 {
 				t.Fatalf("rows=%v calls=%d %s", rows, calls, trace)

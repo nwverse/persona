@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 )
 
 func TestModelRelayActiveTrackingStreamingAndIdleNotify(t *testing.T) {
@@ -251,7 +253,7 @@ func TestModelRelayActiveTrackingConcurrentCancelErrorAndPause(t *testing.T) {
 		t.Fatalf("ActiveRequests after error response = %d, want 0", got)
 	}
 
-	// Verify PauseAdmission rejects new requests with 503 and ResumeAdmission restores 200.
+	// Verify PauseAdmission rejects new requests with 503 + Retry-After: 2 and ResumeAdmission restores 200.
 	p.PauseAdmission()
 	resp, err = http.Get(routeURL + "/ok")
 	if err != nil {
@@ -260,6 +262,9 @@ func TestModelRelayActiveTrackingConcurrentCancelErrorAndPause(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("paused status = %d, want 503", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Retry-After"); got != "2" {
+		t.Fatalf("paused Retry-After = %q, want %q", got, "2")
 	}
 	if got := p.ActiveRequests(); got != 0 {
 		t.Fatalf("ActiveRequests after paused rejection = %d, want 0", got)
@@ -309,4 +314,159 @@ func TestModelRelayActiveTrackingPanicRecoversCount(t *testing.T) {
 	if got := p.ActiveRequests(); got != 0 {
 		t.Fatalf("ActiveRequests after panic = %d, want 0", got)
 	}
+}
+
+// Property test (#53367, REVIEW.md / server/REVIEW.md): verifies ModelRelayProxy admission state machine invariants
+// (enterRelayRequest, leaveRelayRequest, PauseAdmission, ResumeAdmission, TryFreezeAdmission(onlyIdle), WaitIdle,
+// and idle notifier) across arbitrary sequences of transitions.
+func TestModelRelayAdmissionStateMachineRapid(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		p := NewModelRelayProxy(nil)
+		defer p.Close()
+
+		var idleNotifies atomic.Int32
+		p.SetIdleNotifier(func() {
+			idleNotifies.Add(1)
+		})
+
+		var releases []func()
+		paused := false
+		expectedIdleNotifies := int32(0)
+
+		steps := rapid.IntRange(10, 60).Draw(rt, "steps")
+		for step := range steps {
+			op := rapid.SampledFrom([]string{
+				"enter",
+				"leave",
+				"pause",
+				"resume",
+				"try_freeze_idle",
+				"try_freeze_force",
+				"wait_idle",
+			}).Draw(rt, fmt.Sprintf("op_%d", step))
+
+			switch op {
+			case "enter":
+				rel, ok := p.enterRelayRequest()
+				if paused {
+					if ok || rel != nil {
+						rt.Fatal("enterRelayRequest admitted request while paused")
+					}
+				} else {
+					if !ok || rel == nil {
+						rt.Fatal("enterRelayRequest refused request while unpaused")
+					}
+					releases = append(releases, rel)
+				}
+
+			case "leave":
+				if len(releases) == 0 {
+					continue
+				}
+				idx := rapid.IntRange(0, len(releases)-1).Draw(rt, fmt.Sprintf("leave_%d", step))
+				rel := releases[idx]
+				releases = append(releases[:idx], releases[idx+1:]...)
+				rel()
+				if len(releases) == 0 {
+					expectedIdleNotifies++
+				}
+
+			case "pause":
+				p.PauseAdmission()
+				paused = true
+
+			case "resume":
+				p.ResumeAdmission()
+				paused = false
+
+			case "try_freeze_idle":
+				got := p.TryFreezeAdmission(true)
+				if len(releases) > 0 {
+					if got {
+						rt.Fatal("TryFreezeAdmission(true) succeeded with active requests")
+					}
+					// Must not mutate paused state when refusing due to active requests.
+					p.mu.Lock()
+					gotPaused := p.paused
+					p.mu.Unlock()
+					if gotPaused != paused {
+						rt.Fatalf("TryFreezeAdmission(true) mutated paused from %v to %v while active", paused, gotPaused)
+					}
+				} else {
+					if !got {
+						rt.Fatal("TryFreezeAdmission(true) failed when idle")
+					}
+					paused = true
+				}
+
+			case "try_freeze_force":
+				if !p.TryFreezeAdmission(false) {
+					rt.Fatal("TryFreezeAdmission(false) unexpectedly failed")
+				}
+				paused = true
+
+			case "wait_idle":
+				if len(releases) == 0 {
+					if err := p.WaitIdle(context.Background()); err != nil {
+						rt.Fatalf("WaitIdle while idle returned %v", err)
+					}
+				} else {
+					cctx, cancel := context.WithCancel(context.Background())
+					cancel()
+					if err := p.WaitIdle(cctx); err == nil {
+						rt.Fatal("WaitIdle with canceled context succeeded while active")
+					}
+				}
+			}
+
+			if got := p.ActiveRequests(); got != len(releases) {
+				rt.Fatalf("ActiveRequests = %d, want %d", got, len(releases))
+			}
+			if got := idleNotifies.Load(); got != expectedIdleNotifies {
+				rt.Fatalf("idleNotifies = %d, want %d", got, expectedIdleNotifies)
+			}
+			p.mu.Lock()
+			gotPaused := p.paused
+			gotIdleChanNil := p.activeIdle == nil
+			p.mu.Unlock()
+			if gotPaused != paused {
+				rt.Fatalf("paused = %v, want %v", gotPaused, paused)
+			}
+			if len(releases) == 0 && !gotIdleChanNil {
+				rt.Fatal("activeIdle must be nil when idle")
+			}
+			if len(releases) > 0 && gotIdleChanNil {
+				rt.Fatal("activeIdle must be non-nil while active")
+			}
+		}
+
+		// Drain remaining active requests concurrently with WaitIdle.
+		if len(releases) > 0 {
+			waitDone := make(chan error, 1)
+			go func() {
+				wctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				waitDone <- p.WaitIdle(wctx)
+			}()
+			for _, rel := range releases {
+				rel()
+			}
+			releases = nil
+			expectedIdleNotifies++
+			select {
+			case err := <-waitDone:
+				if err != nil {
+					rt.Fatalf("final WaitIdle failed: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				rt.Fatal("final WaitIdle deadlocked")
+			}
+		}
+		if got := p.ActiveRequests(); got != 0 {
+			rt.Fatalf("final ActiveRequests = %d, want 0", got)
+		}
+		if got := idleNotifies.Load(); got != expectedIdleNotifies {
+			rt.Fatalf("final idleNotifies = %d, want %d", got, expectedIdleNotifies)
+		}
+	})
 }

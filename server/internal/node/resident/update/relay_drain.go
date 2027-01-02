@@ -72,7 +72,7 @@ func (d *RelayDrain) TryFreeze(onlyIdle bool) bool {
 	return proxy.TryFreezeAdmission(onlyIdle)
 }
 
-// Pause freezes new model relay request admission unconditionally (used when handoff grace expires).
+// Pause freezes new model relay request admission unconditionally (called when Prepare begins draining).
 func (d *RelayDrain) Pause() {
 	if d == nil {
 		return

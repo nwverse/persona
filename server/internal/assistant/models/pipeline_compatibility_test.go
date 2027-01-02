@@ -117,7 +117,7 @@ func newPipelineCompatComponent(t *testing.T, tiers map[string]ModelTier, extraL
 	if err := h.MemStore().PutSetting(ctx, ModelProfileStateKey, ModelProfileState{Active: "test"}); err != nil {
 		t.Fatal(err)
 	}
-	c := New(h)
+	c := New(h, WithDevices(func() DeviceLayer { return h.devs }))
 	c.discoveredAllowAll = true
 	putLaunchers(t, c,
 		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "remote-gw", Agent: "claude", BaseURL: "https://gw.example.com", Model: "m-remote"}},

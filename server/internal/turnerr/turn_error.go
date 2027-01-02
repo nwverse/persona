@@ -200,7 +200,7 @@ func turnErrorCode(text string) string {
 	case string(assistantwire.LauncherErrorModelRoute):
 		return proto.TurnErrorModelRoute
 	}
-	if RateLimitTurnText(t) {
+	if RateLimitTurnText(t) || assistantwire.AgyExhaustedText(t) {
 		return proto.TurnErrorRateLimited
 	}
 	return ""

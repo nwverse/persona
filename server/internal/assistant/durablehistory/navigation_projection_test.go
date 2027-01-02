@@ -52,7 +52,7 @@ func newNavigationDurableRig(t *testing.T) (*Component, *deltaHost, *deltaNode, 
 	host := &deltaHost{FakeBase: base, sessions: map[string]proto.Session{}}
 	node := &deltaNode{}
 	base.HandleCalls(node.answer)
-	return New(host), host, node, st
+	return New(host, host.opts()...), host, node, st
 }
 
 func TestDurableNavigationServedFromProjectionWithoutNodeCalls(t *testing.T) {
@@ -184,7 +184,7 @@ func TestNavigationProjectionTriggersLazyBackgroundBackfill(t *testing.T) {
 		t.Fatal(err)
 	}
 	host := &deltaHost{FakeBase: base, sessions: map[string]proto.Session{sid: {SessionID: sid, Assistant: true, Rev: 100}}}
-	c := New(host)
+	c := New(host, host.opts()...)
 	raw, _ := json.Marshal(Params{SessionID: sid, UserInputs: true, MetaOnly: true})
 	out, handled, err := c.Answer(t.Context(), "pc", assistantwire.DeviceSessionItems, raw)
 	if err != nil || !handled || len(out) == 0 {

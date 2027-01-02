@@ -77,7 +77,8 @@ func admissionFixture(t *testing.T, count int) (*Component, *busyScheduleHost, *
 	cron := daily
 	cron.ID, cron.Repeat, cron.Time, cron.Cron, cron.SessionID = "cron", RepeatCron, "", "0 * * * *", "chat-b"
 	tasks := []Task{daily, cron}[:count]
-	host.models = models.New(kernelTaskModels{&busyModelsHost{store: base.MemStore()}, tasks})
+	km := kernelTaskModels{&busyModelsHost{store: base.MemStore()}, tasks}
+	host.models = models.New(km, models.WithSchedule(func() models.ScheduleCollaborator { return km }))
 	if err := store.PutSetting(t.Context(), TasksKey, tasks); err != nil {
 		t.Fatal(err)
 	}

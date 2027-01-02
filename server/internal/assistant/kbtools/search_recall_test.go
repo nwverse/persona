@@ -61,7 +61,7 @@ func TestKBSearchIncludesPrimarySemanticResults(t *testing.T) {
 		}}}
 	})
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
-	out, err := NewWithSync(h, reader).Tool(ctx, "kb_search", []byte(`{"query":"warehouse"}`))
+	out, err := h.componentWithSync(reader).Tool(ctx, "kb_search", []byte(`{"query":"warehouse"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +110,7 @@ func TestKBSearchRequestsAssistantOnlyForKnownPersonalMain(t *testing.T) {
 				}
 				return []wire.MemoryEntriesResult{{Tagged: true}}
 			})
-			if _, err := NewWithSync(h, reader).Tool(ctx, "kb_search", []byte(`{"query":" milestone "}`)); err != nil {
+			if _, err := h.componentWithSync(reader).Tool(ctx, "kb_search", []byte(`{"query":" milestone "}`)); err != nil {
 				t.Fatal(err)
 			}
 			if (tc.wantRead && calls != 1) || (!tc.wantRead && calls != 0) {
@@ -137,7 +137,7 @@ func TestKBSearchPreservesCompleteSemanticResults(t *testing.T) {
 			{ID: "old-rule", Text: strings.Repeat("Release procedure. ", 145), Rank: 996, Standing: true, SourceRef: "docs/old-rules.json", Status: "active"},
 		}}}
 	})
-	out, err := NewWithSync(h, reader).Tool(t.Context(), "kb_search", []byte(`{"query":"release procedure"}`))
+	out, err := h.componentWithSync(reader).Tool(t.Context(), "kb_search", []byte(`{"query":"release procedure"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func TestKBSearchSemanticKeepsSpaceAndSourcePermissions(t *testing.T) {
 			{ID: "allowed", Text: "Visible in this space", SourceRef: "projects/ordinary/summary.md", OriginSpace: space, Status: "active"},
 		}}}
 	})
-	component := NewWithSync(h, reader)
+	component := h.componentWithSync(reader)
 	ctx := kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true, Space: space})
 	args := []byte(`{"query":"studio notes","kind":"projects"}`)
 	out, err := component.Tool(ctx, "kb_search", args)
@@ -218,7 +218,7 @@ func TestKBSearchBackfillChecksCurrentEntitySensitivity(t *testing.T) {
 			{ID: "backfill", Text: "Old project archive excerpt", SourceRef: "entity:projects:warehouse", Status: "active"},
 		}}}
 	})
-	tool := NewWithSync(h, reader)
+	tool := h.componentWithSync(reader)
 	args := []byte(`{"query":"archive excerpt","kind":"projects"}`)
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
 	out, err := tool.Tool(ctx, "kb_search", args)
@@ -257,7 +257,7 @@ func TestKBSearchIncludesHindsightOpaqueSourceRefs(t *testing.T) {
 	h := newHost(t)
 	_, ref := archiveSemanticChat(t, h)
 	putRetainedEntities(t, h)
-	out, err := NewWithSync(h, semanticMemoryReader{chatRef: ref}).Tool(t.Context(), "kb_search", []byte(`{"query":"semantic","limit":10}`))
+	out, err := h.componentWithSync(semanticMemoryReader{chatRef: ref}).Tool(t.Context(), "kb_search", []byte(`{"query":"semantic","limit":10}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,7 +277,7 @@ func TestKBSearchOpaqueSourceRefsKeepKindAndMessageFilters(t *testing.T) {
 	h := newHost(t)
 	_, ref := archiveSemanticChat(t, h)
 	putRetainedEntities(t, h)
-	tool := NewWithSync(h, semanticMemoryReader{chatRef: ref})
+	tool := h.componentWithSync(semanticMemoryReader{chatRef: ref})
 	out, err := tool.Tool(t.Context(), "kb_search", []byte(`{"query":"semantic","kind":"topics","messages":false,"limit":10}`))
 	if err != nil {
 		t.Fatal(err)
@@ -346,7 +346,7 @@ func TestKBSearchHidesEarlierChatMemoryAfterMarkingSensitive(t *testing.T) {
 			{ID: "unresolved", Text: "Unresolved archive reference", SourceRef: strings.Repeat("ab", 32), Status: "active"},
 		}}}
 	})
-	tool := NewWithSync(h, reader)
+	tool := h.componentWithSync(reader)
 	before, err := tool.Tool(ctx, "kb_search", []byte(args))
 	if err != nil || len(semanticResults(t, before)) != 1 || !strings.Contains(before, "Old warehouse fact") {
 		t.Fatalf("unclassified chat was absent or an unverified digest passed: %v %s", err, before)
@@ -363,7 +363,7 @@ func TestKBSearchHidesEarlierChatMemoryAfterMarkingSensitive(t *testing.T) {
 func TestKBSearchChatsKindIncludesIncrementalArchiveMemory(t *testing.T) {
 	h := newHost(t)
 	_, ref := archiveSemanticChat(t, h)
-	tool := NewWithSync(h, semanticMemoryReader{chatRef: ref})
+	tool := h.componentWithSync(semanticMemoryReader{chatRef: ref})
 	for _, tc := range []struct {
 		args string
 		want int
@@ -462,7 +462,7 @@ func TestKBSearchHidesRetainedMemoryOfDeletedEntities(t *testing.T) {
 	})
 	search := func() int {
 		t.Helper()
-		out, err := NewWithSync(h, reader).Tool(t.Context(), "kb_search", []byte(`{"query":"excerpt"}`))
+		out, err := h.componentWithSync(reader).Tool(t.Context(), "kb_search", []byte(`{"query":"excerpt"}`))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -518,7 +518,7 @@ func TestMainFactsPrivateQueryAndLiveSource(t *testing.T) {
 		}
 		return []wire.MemoryEntriesResult{{Tagged: tagged, Entries: rows}}
 	})
-	c := NewWithSync(h, reader)
+	c := h.componentWithSync(reader)
 	for _, q := range []string{"", "<context>private"} {
 		if len(c.MainFacts(t.Context(), q)) != 0 || calls != 0 {
 			t.Fatal("private or empty query was shared")
@@ -554,14 +554,14 @@ func (r delayedFacts) PrimaryMemorySceneReads(ctx context.Context, _ extmgr.Memo
 }
 
 func TestMainFactsAcceptsSlowProvider(t *testing.T) {
-	c := NewWithSync(newHost(t), delayedFacts{delay: 1500 * time.Millisecond})
+	c := newHost(t).componentWithSync(delayedFacts{delay: 1500 * time.Millisecond})
 	if got := c.MainFacts(t.Context(), "warehouse delivery"); len(got) != 1 {
 		t.Fatalf("expected one fact within the read budget, got %d", len(got))
 	}
 }
 
 func TestMainFactsTimeout(t *testing.T) {
-	c := NewWithSync(newHost(t), delayedFacts{delay: 4 * time.Second})
+	c := newHost(t).componentWithSync(delayedFacts{delay: 4 * time.Second})
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	if len(c.MainFacts(ctx, "warehouse delivery")) != 0 || ctx.Err() != nil {
@@ -593,7 +593,7 @@ func TestRepliedChatStatusKeepsLexicalSearch(t *testing.T) {
 		}
 		return out
 	}
-	legacy := search(New(h))
+	legacy := search(h.component())
 	if !strings.Contains(legacy, "failures=12") || !strings.Contains(legacy, "approved for Tuesday") {
 		t.Fatalf("missing archive evidence: %s", legacy)
 	}
@@ -606,7 +606,7 @@ func TestRepliedChatStatusKeepsLexicalSearch(t *testing.T) {
 				{ID: "decision", Text: decision, Status: "active", Layer: "fact", SourceRef: source},
 			}}}
 		})
-		c := NewWithSync(h, reader)
+		c := h.componentWithSync(reader)
 		facts := c.MainFacts(ctx, query)
 		if len(facts) != 3 || facts[2].Assistant("").Text != decision {
 			t.Fatalf("%s: automatic facts changed the provider results", source)
@@ -629,7 +629,7 @@ func TestRepliedChatStatusKeepsLexicalSearch(t *testing.T) {
 }
 
 func TestSemanticResultsPreserveLexicalStop(t *testing.T) {
-	c := New(newHost(t))
+	c := newHost(t).component()
 	match := assistantwire.KBSemanticMatch{ID: "fact", Text: "delivery on Tuesday"}
 	for _, tc := range []struct {
 		reason, cause string
@@ -681,7 +681,7 @@ func TestMainFactsLocalSemanticInferenceChecksAllSources(t *testing.T) {
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
 	}, true}
-	got := NewWithSync(h, local).MainFacts(t.Context(), "Vacation")
+	got := h.componentWithSync(local).MainFacts(t.Context(), "Vacation")
 	if len(got) != 3 || strings.Contains(got[0].Assistant("").Text, "Inference from") || strings.Contains(got[0].Assistant("").Text, ref) || got[0].PromptText("en") == got[0].Assistant("").Text || !strings.HasSuffix(got[0].PromptText("en"), "Prefer rail") || got[2].Assistant("").Text != "Pack lightly" {
 		t.Fatalf("ranked facts: %v", got)
 	}
@@ -708,7 +708,7 @@ func TestMainFactsVerifiedWorkerShare(t *testing.T) {
 			row.SourceRefs = []string{row.SourceRef, "external:notes.md"}
 			want = proto.MemoryInjectionSourceExtension
 		}
-		c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+		c := h.componentWithSync(semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 			return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{row}}}
 		}))
 		got := c.MainFacts(ctx, body)
@@ -722,7 +722,7 @@ func TestRecallExactIdentifiersAndDirectEvidence(t *testing.T) {
 	h := newHost(t)
 	_, ref := archiveSemanticChat(t, h)
 	var rows []wire.MemoryEntry
-	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+	c := h.componentWithSync(semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
 	}))
 	for _, tc := range []struct{ q, wrong, right string }{
@@ -763,7 +763,7 @@ func TestSemanticSearchKeepsSameSourceAndLongResults(t *testing.T) {
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: entries}}
 	})
-	out, err := NewWithSync(h, reader).Tool(t.Context(), "kb_search", []byte(`{"query":"release procedure"}`))
+	out, err := h.componentWithSync(reader).Tool(t.Context(), "kb_search", []byte(`{"query":"release procedure"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -777,7 +777,7 @@ func TestMainFactsOwnerOnlyDelivery(t *testing.T) {
 	const query = "warehouse delivery"
 	const text = "warehouse delivery on Tuesday"
 	h := newHost(t)
-	c := NewWithSync(h, semanticReadFunc(func(_ wire.MemoryEntriesParams, includeAssistantOnly bool) []wire.MemoryEntriesResult {
+	c := h.componentWithSync(semanticReadFunc(func(_ wire.MemoryEntriesParams, includeAssistantOnly bool) []wire.MemoryEntriesResult {
 		if !includeAssistantOnly {
 			return nil
 		}
@@ -813,7 +813,7 @@ func TestMainFactsProjectSummary(t *testing.T) {
 	}
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
 	entry := wire.MemoryEntry{ID: "a", Layer: "fact", Status: "active", SourceRef: "project:atlas", Text: "Release on Thursday.", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "atlas"}}}}
-	c := NewWithSync(h, semanticReadFunc(func(_ wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+	c := h.componentWithSync(semanticReadFunc(func(_ wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
 		if !private {
 			t.Error("owner project recall omitted assistant-only memory")
 		}
@@ -829,7 +829,7 @@ func TestMainFactsWeakRelevance(t *testing.T) {
 	h := newHost(t)
 	_, ref := archiveSemanticChat(t, h)
 	var rows []wire.MemoryEntry
-	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+	c := h.componentWithSync(semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
 	}))
 	for _, text := range []string{"Capture screenshots", "Use the review model", "Separate private records"} {
@@ -864,13 +864,13 @@ func TestMainFactsLocalFusion(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := 0
-	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+	c := h.componentWithSync(semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 		calls++
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "remote", Text: "Orchard irrigation schedule includes inspections.", SourceRef: ref, Layer: "fact", Status: "active"}}}}
 	}))
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
 	const query = "orchard irrigation schedule"
-	if got := New(h).MainFacts(ctx, query); len(got) != 0 {
+	if got := h.component().MainFacts(ctx, query); len(got) != 0 {
 		t.Fatal("unconfigured recall")
 	}
 	var text string
@@ -880,7 +880,7 @@ func TestMainFactsLocalFusion(t *testing.T) {
 	if !strings.Contains(text, "inspections") || strings.Contains(text, "Thursday") || strings.Contains(text, "gravity") {
 		t.Errorf("ordinary local text mixed with the engine: %q", text)
 	}
-	down := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { return nil }))
+	down := h.componentWithSync(semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { return nil }))
 	if got := down.MainFacts(ctx, query); len(got) != 2 {
 		t.Errorf("fallback facts: %d", len(got))
 	}
@@ -898,7 +898,7 @@ func TestMainFactsLocalFusion(t *testing.T) {
 func TestMainFactsUnresolvedReferenceUsesOwnWords(t *testing.T) {
 	const query = "What did we decide about that one?"
 	r := &queryRecordingReader{}
-	NewWithSync(newHost(t), r).MainFacts(t.Context(), query)
+	newHost(t).componentWithSync(r).MainFacts(t.Context(), query)
 	if len(r.queries) != 1 || r.queries[0] != query {
 		t.Fatalf("unexpected queries: %q", r.queries)
 	}
@@ -907,7 +907,7 @@ func TestMainFactsUnresolvedReferenceUsesOwnWords(t *testing.T) {
 func TestMainFactsSlowArchivePreservesSemantic(t *testing.T) {
 	h := newHost(t)
 	_, ref := archiveSemanticChat(t, h)
-	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+	c := h.componentWithSync(semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "remote", Text: "Orchard irrigation schedule includes inspections.", SourceRef: ref, Layer: "fact", Status: "active"}}}}
 	}))
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
@@ -929,7 +929,7 @@ func TestMainFactsSlowArchivePreservesSemantic(t *testing.T) {
 func TestMainFactsArchiveDeadline(t *testing.T) {
 	h := newHost(t)
 	ctx := WithMemoryPersonal(t.Context(), true)
-	c := NewWithSync(h, factRead{})
+	c := h.componentWithSync(factRead{})
 	budget := make(chan time.Duration, 1)
 	got := c.mainFacts(ctx, "warehouse delivery", func(ctx context.Context, _ *kb.Engine, _ string) []memoryapp.Entry {
 		d, _ := ctx.Deadline()
@@ -950,7 +950,7 @@ func TestMainFactsUnavailableProviderPreservesArchive(t *testing.T) {
 	}
 	ctx := WithMemoryPersonal(t.Context(), true)
 	for _, r := range []memorySearchReader{delayedFacts{delay: 3 * time.Second}, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { return nil })} {
-		c := NewWithSync(h, r)
+		c := h.componentWithSync(r)
 		got := c.MainFacts(ctx, query)
 		if len(got) != 1 || !strings.Contains(got[0].Assistant("").Text, "Thursday") {
 			t.Errorf("archive lost with %T", r)
@@ -1012,7 +1012,7 @@ func TestMainFactsAcceptedDecisions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { return nil }))
+	c := h.componentWithSync(semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { return nil }))
 	recall := func() string {
 		var text string
 		for _, v := range c.MainFacts(WithMemoryPersonal(t.Context(), true), "orchard irrigation schedule") {
@@ -1037,7 +1037,7 @@ func TestMainFactsTrustedRulePriority(t *testing.T) {
 	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard testing report language rollout started."}}); err != nil {
 		t.Fatal(err)
 	}
-	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { return nil }))
+	c := h.componentWithSync(semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { return nil }))
 	reads := 0
 	read := func(context.Context) string {
 		reads++
@@ -1050,7 +1050,7 @@ func TestMainFactsTrustedRulePriority(t *testing.T) {
 			t.Error("rule scope escaped")
 		}
 	}
-	New(h).MainFacts(ctx, q)
+	h.component().MainFacts(ctx, q)
 	c.MainFacts(ctx, "")
 	if reads != 0 {
 		t.Error("rule read before authorization")
@@ -1077,7 +1077,7 @@ func TestMainFactsNamedTopicAcrossSources(t *testing.T) {
 		}
 	}
 	const evidence = "Orchard irrigation schedule history shows a switch to drip lines."
-	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+	c := h.componentWithSync(semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "history", Text: evidence, SourceRef: ref, Layer: "fact", Status: "active"}}}}
 	}))
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
@@ -1173,7 +1173,7 @@ func TestLeaderFactsPassAuthenticatedProject(t *testing.T) {
 	}
 	ctx := WithMemoryProject(WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true), p.Slug)
 	calls := 0
-	c := NewWithSync(h, semanticReadFunc(func(params wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+	c := h.componentWithSync(semanticReadFunc(func(params wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
 		calls++
 		if !private || params.CallerScene != wire.MemoryCallerSceneOwnerLeader || strings.Join(params.Projects, ",") != p.Slug {
 			t.Error("missing authorized leader scope")
@@ -1207,7 +1207,7 @@ func (r deadlineReader) PrimaryMemorySceneReads(ctx context.Context, _ extmgr.Me
 }
 func TestSemanticFusionReserve(t *testing.T) {
 	r := deadlineReader{budget: make(chan time.Duration, 1)}
-	NewWithSync(newHost(t), r).MainFacts(WithMemoryPersonal(t.Context(), true), "orchard irrigation")
+	newHost(t).componentWithSync(r).MainFacts(WithMemoryPersonal(t.Context(), true), "orchard irrigation")
 	select {
 	case d := <-r.budget:
 		if d > mainFactTimeout-mainFactFinish || d <= mainFactTimeout-2*mainFactFinish {
@@ -1242,7 +1242,7 @@ func TestFirstTurnSubjectVersusBareReference(t *testing.T) {
 		{"那个事情最近是否处理了？", 1},                     // i18n-ignore
 	} {
 		calls := 0
-		c := NewWithSync(newHost(t), semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { calls++; return nil }))
+		c := newHost(t).componentWithSync(semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { calls++; return nil }))
 		got := c.MainFacts(WithMemoryPersonal(t.Context(), true), tc.q)
 		if calls != tc.calls || len(got) != 0 {
 			t.Errorf("calls=%d want=%d for %q", calls, tc.calls, tc.q)
@@ -1323,10 +1323,10 @@ func TestKBSearchStructuredMemoryInCodeExec(t *testing.T) {
 			t.Fatalf("script failed: %v %s", err, out.Error())
 		}
 	}
-	tool := NewWithSync(h, reader)
+	tool := h.componentWithSync(reader)
 	t.Run("visible", func(t *testing.T) { check(t, tool, true) })
 	t.Run("unavailable", func(t *testing.T) {
-		tool := NewWithSync(h, factRead{{Err: context.DeadlineExceeded}})
+		tool := h.componentWithSync(factRead{{Err: context.DeadlineExceeded}})
 		for _, format := range []string{"structured", "text"} {
 			out, err := tool.Tool(ctx, "kb_search", []byte(fmt.Sprintf(`{"query":"warehouse","format":%q}`, format)))
 			if err == nil || out != "" {
@@ -1394,7 +1394,7 @@ func TestKBSearchReuseCompleteness(t *testing.T) {
 		} {
 			t.Run(string(scene)+"/"+tc.name, func(t *testing.T) {
 				reader := &reuseSearchReader{factRead: tc.reads, change: tc.name == "generation changed"}
-				c := NewWithSync(h, reader, WithCallerAuthority(h), WithSessionPlaces(h.SessionPlaces))
+				c := h.componentWithSync(reader, WithCallerAuthority(h), WithSessionPlaces(h.SessionPlaces))
 				hits, status := c.searchRecall(ctx, h.e, "warehouse", "", true)
 				if status != tc.status || len(hits) != 0 {
 					t.Fatalf("status=%+v hits=%v", status, hits)

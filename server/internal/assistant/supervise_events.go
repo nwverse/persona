@@ -178,7 +178,7 @@ func (s *Service) superviseJudged(ctx context.Context, t todobook.Todo, work tim
 	// #18675: a deterministic whole-reply "No response requested." sentinel owns its own bounded recovery episode.
 	// Intercept before any generic stop signal (supervisequeue.SigUnjudged/supervisequeue.SigIdle); the watch planner sends the resume nudges and
 	// the one-time interrupted escalation. The persisted check already records not_done/interrupted.
-	if err == nil && c.SentinelTurn && s.noteSentinelTurn(ctx, t, work) {
+	if err == nil && c.SentinelTurn && sentinelOf(s).NoteTurn(ctx, t, work) {
 		return
 	}
 	if err == nil && c.Verdict == verdictDone && st != todobook.ReviewNeedsUser {

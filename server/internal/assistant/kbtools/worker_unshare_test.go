@@ -54,7 +54,7 @@ func TestReviewUnshare(t *testing.T) {
 				}
 				return true
 			}
-			search := NewWithSync(h, reader, WithWorkerCrossProjectSearch(enabled)).WorkerSearch(func(context.Context) (string, string) { return "task", "" }, t.Logf)
+			search := h.componentWithSync(reader, WithWorkerCrossProjectSearch(enabled)).WorkerSearch(func(context.Context) (string, string) { return "task", "" }, t.Logf)
 			rows, status, _ := search(t.Context(), "browser gate")
 			t.Logf("flags=%d rows=%d status=%s", flags, len(rows), status)
 			if (len(rows) > 0) != (mode == "stable" || mode == "rename") {

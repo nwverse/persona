@@ -1193,7 +1193,8 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 			return "", err
 		}
 	}
-	if err := s.recordCriterionReports(ctx, t, machine, session, reports, now.UTC()); err != nil {
+	critNotice, err := s.recordCriterionReports(ctx, t, machine, session, reports, now.UTC())
+	if err != nil {
 		if errors.Is(err, supervisequeue.ErrInvalidReport) {
 			return "", reject(err)
 		}
@@ -1255,7 +1256,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		}
 		return "", err
 	}
-	receipt := ""
+	receipt := critNotice
 	if a.PR != "" {
 		if store, ok := s.store().(todoRepositoryStore); ok {
 			set, readErr := store.TodoRepositories(ctx, t.ID)
@@ -1267,7 +1268,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 					role, _ := repository.NormalizeLinkRole(link.Role)
 					if link.Kind == "pull_request" && role == repository.LinkRoleDelivery && sameReplyPR(link.CanonicalURL, a.PR) {
 						raw, _ := json.Marshal(map[string]any{"todo_id": t.ID, "revision": set.Revision, "delivery_pr": link.CanonicalURL, "role": role})
-						receipt = "\ndelivery_pr_binding: " + string(raw)
+						receipt += "\ndelivery_pr_binding: " + string(raw)
 					}
 				}
 			}

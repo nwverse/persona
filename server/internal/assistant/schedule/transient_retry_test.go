@@ -176,6 +176,7 @@ type transientTestHost struct {
 	onSend      func(attempt int, params map[string]any) error
 	items       []proto.Item
 	readTurn    func(context.Context) bool
+	lastTurn    bool // LastTurnItems answers with the newest turn only, as a node does, not the whole page
 	pushes      []assistantwire.Notification
 	sendUnknown func(error) bool
 	guestN      int
@@ -209,7 +210,7 @@ func newTransientHarness(t *testing.T, taskID string, runCtx context.Context, se
 	h := &transientTestHost{
 		t:      t,
 		base:   base,
-		models: models.New(mh),
+		models: models.New(mh, models.WithSchedule(func() models.ScheduleCollaborator { return mh })),
 		runCtx: watchCtx,
 	}
 	c := NewWithFeatures(h, nil, nil, h.PushRoutine, fakeWaits{}.wired(), WithTestPorts(), h.wiredOptions())
@@ -425,6 +426,9 @@ func (h *transientTestHost) LastTurnItems(ctx context.Context, _, _ string) ([]p
 	}
 	out := make([]proto.Item, len(h.items))
 	copy(out, h.items)
+	if h.lastTurn {
+		_, out = splitLastTurn(out)
+	}
 	return out, true
 }
 func (h *transientTestHost) PushRoutine(_ context.Context, _ string, n assistantwire.Notification, _, _, _ string, _ assistantwire.NotificationRunStatus, _ string, _ bool) error {

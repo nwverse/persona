@@ -42,8 +42,8 @@ func newServiceOnSK(t testing.TB, f *hubST, st platform.Store) *Component {
 	c.retargetFormerMainTaskFn = sk.RetargetFormerMainTask
 	c.spaceCwdFn = sk.SpaceCwd
 	c.missingAssistantMachFn = sk.MissingAssistantMachine
-	mh := &modelsHostST{tagsModelHost: &tagsModelHost{&modelsTestHost{base: h.FakeBase}}, FakeBase: h.FakeBase, schedule: c}
-	h.models = models.New(&modelsHostSK{mh})
+	mh := &modelsHostSK{&modelsHostST{tagsModelHost: &tagsModelHost{&modelsTestHost{base: h.FakeBase}}, FakeBase: h.FakeBase, schedule: c}}
+	h.models = models.New(mh, models.WithSchedule(func() models.ScheduleCollaborator { return mh }))
 	// As newServiceOnST (the root's withSettings): the fake hub's launchers are each taken as opted in.
 	h.models.AllowAllDiscovered(true)
 	h.HandleAppCalls(func(ctx context.Context, app, method string, params any) (any, error) {

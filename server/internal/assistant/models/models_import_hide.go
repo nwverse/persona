@@ -79,7 +79,7 @@ func (c *Component) ImportHideFacts(ctx context.Context, machine string, rc []Zs
 		return f, err
 	}
 	f.profiles = ps.Profiles
-	tasks := c.host.TaskViews(ctx)
+	tasks := c.taskViews(ctx)
 	if tasks == nil {
 		return f, i18n.Err("assistant-models.err_read_tasks")
 	}

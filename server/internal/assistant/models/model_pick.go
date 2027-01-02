@@ -113,7 +113,7 @@ func (s *Component) ModelPicksSet() (map[string]ModelPick, bool) {
 	out := maps.Clone(b.m)
 	b.mu.Unlock()
 	if s.storeInstalled() {
-		rows, _, err := s.host.LogicalIndex(true)
+		rows, _, err := s.logicalIndex(true)
 		if err != nil {
 			return out, false
 		}
@@ -280,7 +280,7 @@ func (c *Component) savePicks(ctx context.Context, st platform.Store, sid, machi
 // next pick (nil: none) and whether anything changed. For a switched conversation (active segment ordinal > 1), the
 // conversation switch owner commits the segment pick; otherwise CommitOriginalModelPick updates the epoch-1 pick book.
 func (c *Component) UpdateModelPick(ctx context.Context, sid string, change func(p ModelPick, had bool) (*ModelPick, bool)) error {
-	if handled, err := c.host.LogicalUpdatePick(ctx, sid, change); handled {
+	if handled, err := c.logicalUpdatePick(ctx, sid, change); handled {
 		return err
 	}
 	return c.CommitOriginalModelPick(ctx, sid, change)
@@ -532,7 +532,7 @@ func (s *Component) applyRelayDefault(ctx context.Context, machine, sid string, 
 		err = s.OtherKindPick(ctx, machine, sid, target)
 		compatible = err == nil && !s.defaultLeaves(ctx, machine, c.Launcher, target)
 		if compatible && (def.id == PurposeMain || dedicated) {
-			err = s.host.LogicalAdapterPick(ctx, machine, c, target)
+			err = s.logicalAdapterPick(ctx, machine, c, target)
 			compatible = err == nil
 		}
 	}
@@ -1888,7 +1888,7 @@ func (c *Component) pruneRemovedLauncherPicks(ctx context.Context, match func(ma
 		LogicalConversations(context.Context) ([]db.LogicalConversation, error)
 	})
 	if hasLogical && c.storeInstalled() {
-		if rows, _, err := c.host.LogicalIndex(true); err == nil {
+		if rows, _, err := c.logicalIndex(true); err == nil {
 			for _, lc := range rows {
 				if lc.Deleted {
 					continue

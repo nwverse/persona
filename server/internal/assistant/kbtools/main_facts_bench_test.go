@@ -51,7 +51,7 @@ func BenchmarkMainFactsLatency(b *testing.B) {
 		"deadline": {failure, 3 * time.Second},
 	} {
 		b.Run(name, func(b *testing.B) {
-			c := NewWithSync(newHost(b), reader)
+			c := newHost(b).componentWithSync(reader)
 			ctx := WithMemoryPersonal(b.Context(), true)
 			var worst time.Duration
 			var hits int

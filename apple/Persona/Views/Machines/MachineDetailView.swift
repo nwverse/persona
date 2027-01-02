@@ -129,7 +129,10 @@ struct MachineDetailView: View {
                         // A Linux computer's own desktop over VNC (#18142); the hub sends it only while screen sharing is on.
                         if let desktop = machine.desktop { DesktopSection(ref: ref, desktop: desktop, online: online) }
                         if let computer = machine.computer { ComputerSection(ref: ref, computer: computer, online: online) }
-                        if let browser = machine.browser { BrowserSection(ref: ref, browser: browser, online: online) }
+                        if let browser = machine.browser {
+                            let reportedOS = machine.os?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            BrowserSection(ref: ref, browser: browser, online: online, os: reportedOS.isEmpty ? machine.system?.os : reportedOS)
+                        }
                         if machine.browser?.setUp == true { BrowserLoginsSection(ref: ref, online: online, logins: browserLogins, listOpen: $browserLoginsOpen).id(Self.browserLoginsAnchor) }
                         #if os(iOS)
                         // The iPhones paired with this computer, for the assistant (docs/extensions/iphone.md); the frozen Mac app skips it.

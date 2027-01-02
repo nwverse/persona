@@ -25,7 +25,7 @@ func TestSearchCompleteness(t *testing.T) {
 		}
 	}
 	for _, args := range []string{`{"query":"CoverageToken","limit":1}`, `{"query":"CoverageToken","kind":"docs","limit":1}`} {
-		out, err := NewWithSync(h, syncFixture{}).Tool(context.Background(), "kb_search", json.RawMessage(args))
+		out, err := h.componentWithSync(syncFixture{}).Tool(context.Background(), "kb_search", json.RawMessage(args))
 		head, _, ok := strings.Cut(out, "\n")
 		if err != nil || !ok || !json.Valid([]byte(head)) || strings.Contains(head, "private-subject") {
 			t.Fatal(out, err)
@@ -46,7 +46,7 @@ func (failingSync) KBSyncIncidents(context.Context) ([]connectorwire.SyncInciden
 
 func TestSyncWarningFailureShape(t *testing.T) {
 	h := newHost(t)
-	c := NewWithSync(h, failingSync{})
+	c := h.componentWithSync(failingSync{})
 	rows := c.warnings(context.Background())
 	if len(rows) != 1 || rows[0]["health"] != "unknown" {
 		t.Fatal(rows)

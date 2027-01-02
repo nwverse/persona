@@ -11,6 +11,7 @@ package durablehistory
 
 import (
 	"context"
+	"errors"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -18,35 +19,17 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Host is what durable history takes from the rest of the assistant: the platform, its routes, and what it reads of
-// the fleet's machines, the settings and the logical conversations, in its own words.
+var (
+	errConversationAvailabilityUnavailable = errors.New("durablehistory: conversation availability check unavailable")
+	errLogicalHistoryUnavailable           = errors.New("durablehistory: logical history collaborator unavailable")
+)
+
+// Host is what durable history takes from the rest of the assistant platform: its shared base and routes.
+// Conversation availability, fleet session reads, logical-conversation sync, and machine identity are wired at
+// construction via explicit Options (failing closed when omitted or nil).
 type Host interface {
 	platform.Base
 	platform.Routes
-
-	// ConversationAvailable refuses a conversation that is deleted or protected (conversation_delete.go).
-	ConversationAvailable(ctx context.Context, machine string, id string) error
-	// Eligible says whether durable history keeps machine's conversation sid, which it has stored nothing of yet: an
-	// assistant conversation that is not shadowed, never a coding Agent's merely because its launcher runs assistants.
-	// One the machine lists no more is judged by its history scan's row (Quiet).
-	Eligible(ctx context.Context, machine string, sid string) bool
-	// ListedSession is machine's session sid as it lists it, marked an assistant's by its machine; false when the
-	// machine lists none (a read of a logical conversation's physical segment never falls back to the logical row).
-	ListedSession(ctx context.Context, machine string, sid string) (proto.Session, bool)
-	// ListedSessions are machine's physical sessions, each marked an assistant's by its machine; false when it lists
-	// none.
-	ListedSessions(ctx context.Context, machine string) ([]proto.Session, bool)
-	// LogicalConversation is the logical conversation machine's physical session sid belongs to; nil without one.
-	LogicalConversation(ctx context.Context, machine string, sid string) (*db.LogicalConversation, error)
-	// ObserveLogical tells the logical conversation machine's session sid belongs to that its history is stored up to
-	// end at revision (previous: the generation stored before).
-	ObserveLogical(ctx context.Context, machine string, sid string, previous string, history string, end int, revision int64) error
-	// PhysicalAliases are the ids machine's conversations are kept under, its own first.
-	PhysicalAliases(machine string) []string
-	// SameMachine says whether two machine ids name one physical machine.
-	SameMachine(a string, b string) bool
-	// Shadows says, with the settings as they are now, whether an assistant conversation is shadowed by another.
-	Shadows(ctx context.Context) func(machine, sid string) bool
 }
 
 // PendingInteractionsFunc enumerates the live fleet interactions for one session. The root supplies it from its
@@ -66,6 +49,58 @@ type AfterHistorySyncFunc func(ctx context.Context, st PageStore, machine string
 
 // Option configures a Component at construction.
 type Option func(*Component)
+
+// WithAvailability wires conversation availability refusal, eligibility for enrolling unstored conversations, and the
+// shadowed-assistant predicate. Omitting it or passing nil callbacks fails closed: availability refuses access with an
+// error, eligibility returns false, and shadows conservatively marks conversations shadowed (true).
+func WithAvailability(
+	available func(ctx context.Context, machine, id string) error,
+	eligible func(ctx context.Context, machine, sid string) bool,
+	shadows func(ctx context.Context) func(machine, sid string) bool,
+) Option {
+	return func(c *Component) {
+		c.conversationAvailableFn = available
+		c.eligibleFn = eligible
+		c.shadowsFn = shadows
+	}
+}
+
+// WithFleetSessions wires the physical session lookups for one session and for a machine's listed sessions.
+// Omitting it or passing nil callbacks fails closed by reporting no listed sessions (zero, false).
+func WithFleetSessions(
+	listedSession func(ctx context.Context, machine, sid string) (proto.Session, bool),
+	listedSessions func(ctx context.Context, machine string) ([]proto.Session, bool),
+) Option {
+	return func(c *Component) {
+		c.listedSessionFn = listedSession
+		c.listedSessionsFn = listedSessions
+	}
+}
+
+// WithLogicalHistory wires logical-conversation lookup and post-sync logical observation. Omitting it or passing nil
+// callbacks fails closed with an unavailable error so sweeps and delta sync never misclassify or silently desync a
+// logical conversation's physical segment.
+func WithLogicalHistory(
+	logicalConversation func(ctx context.Context, machine, sid string) (*db.LogicalConversation, error),
+	observeLogical func(ctx context.Context, machine, sid, previous, history string, end int, revision int64) error,
+) Option {
+	return func(c *Component) {
+		c.logicalConversationFn = logicalConversation
+		c.observeLogicalFn = observeLogical
+	}
+}
+
+// WithMachineIdentity wires physical machine alias expansion and machine equivalence. Omitting it or passing nil
+// callbacks degrades safely to the machine's own id (or empty slice for "") and strict non-empty string equality.
+func WithMachineIdentity(
+	physicalAliases func(machine string) []string,
+	sameMachine func(a, b string) bool,
+) Option {
+	return func(c *Component) {
+		c.physicalAliasesFn = physicalAliases
+		c.sameMachineFn = sameMachine
+	}
+}
 
 // WithReconnectGrace identifies machines shown from a retained snapshot while their node reconnects.
 func WithReconnectGrace(f func(string) bool) Option {
@@ -98,14 +133,23 @@ func WithAfterHistorySync(f AfterHistorySyncFunc) Option {
 // Component is durable conversation history, with its book: what changed, what was read, the probes, the retries and
 // the stores in flight; and the manager's origin book as Booked reads it.
 type Component struct {
-	reconnectGrace      func(string) bool
-	connected           func(string) bool
-	host                Host
-	history             conversationHistoryBook
-	booked              conversationhistory.Book[struct{}]
-	pendingInteractions PendingInteractionsFunc
-	openPlanIDs         OpenPlanIDsFunc
-	afterHistorySync    AfterHistorySyncFunc
+	reconnectGrace          func(string) bool
+	connected               func(string) bool
+	host                    Host
+	history                 conversationHistoryBook
+	booked                  conversationhistory.Book[struct{}]
+	pendingInteractions     PendingInteractionsFunc
+	openPlanIDs             OpenPlanIDsFunc
+	afterHistorySync        AfterHistorySyncFunc
+	conversationAvailableFn func(ctx context.Context, machine, id string) error
+	eligibleFn              func(ctx context.Context, machine, sid string) bool
+	shadowsFn               func(ctx context.Context) func(machine, sid string) bool
+	listedSessionFn         func(ctx context.Context, machine, sid string) (proto.Session, bool)
+	listedSessionsFn        func(ctx context.Context, machine string) ([]proto.Session, bool)
+	logicalConversationFn   func(ctx context.Context, machine, sid string) (*db.LogicalConversation, error)
+	observeLogicalFn        func(ctx context.Context, machine, sid, previous, history string, end int, revision int64) error
+	physicalAliasesFn       func(machine string) []string
+	sameMachineFn           func(a, b string) bool
 }
 
 // New is durable history on h, with an empty book.
@@ -117,6 +161,75 @@ func New(h Host, opts ...Option) *Component {
 		}
 	}
 	return c
+}
+
+func (c *Component) conversationAvailable(ctx context.Context, machine, id string) error {
+	if c == nil || c.conversationAvailableFn == nil {
+		return errConversationAvailabilityUnavailable
+	}
+	return c.conversationAvailableFn(ctx, machine, id)
+}
+
+func (c *Component) eligible(ctx context.Context, machine, sid string) bool {
+	if c == nil || c.eligibleFn == nil {
+		return false
+	}
+	return c.eligibleFn(ctx, machine, sid)
+}
+
+func (c *Component) shadows(ctx context.Context) func(machine, sid string) bool {
+	if c == nil || c.shadowsFn == nil {
+		return func(string, string) bool { return true }
+	}
+	if fn := c.shadowsFn(ctx); fn != nil {
+		return fn
+	}
+	return func(string, string) bool { return true }
+}
+
+func (c *Component) listedSession(ctx context.Context, machine, sid string) (proto.Session, bool) {
+	if c == nil || c.listedSessionFn == nil {
+		return proto.Session{}, false
+	}
+	return c.listedSessionFn(ctx, machine, sid)
+}
+
+func (c *Component) listedSessions(ctx context.Context, machine string) ([]proto.Session, bool) {
+	if c == nil || c.listedSessionsFn == nil {
+		return nil, false
+	}
+	return c.listedSessionsFn(ctx, machine)
+}
+
+func (c *Component) logicalConversation(ctx context.Context, machine, sid string) (*db.LogicalConversation, error) {
+	if c == nil || c.logicalConversationFn == nil {
+		return nil, errLogicalHistoryUnavailable
+	}
+	return c.logicalConversationFn(ctx, machine, sid)
+}
+
+func (c *Component) observeLogical(ctx context.Context, machine, sid, previous, history string, end int, revision int64) error {
+	if c == nil || c.observeLogicalFn == nil {
+		return errLogicalHistoryUnavailable
+	}
+	return c.observeLogicalFn(ctx, machine, sid, previous, history, end, revision)
+}
+
+func (c *Component) physicalAliases(machine string) []string {
+	if c != nil && c.physicalAliasesFn != nil {
+		return c.physicalAliasesFn(machine)
+	}
+	if machine == "" {
+		return nil
+	}
+	return []string{machine}
+}
+
+func (c *Component) sameMachine(a, b string) bool {
+	if c != nil && c.sameMachineFn != nil {
+		return c.sameMachineFn(a, b)
+	}
+	return a != "" && a == b
 }
 
 func (c *Component) notifyAfterHistorySync(ctx context.Context, st PageStore, machine string, sess proto.Session) {

@@ -94,7 +94,7 @@ func (c *Component) relationTool(ctx context.Context, engine *kb.Engine, args js
 	if err := knowledge.DecodeParams("kb_relations", args, &a); err != nil {
 		return "", err
 	}
-	if err := c.host.CheckWrite(ctx, args); err != nil {
+	if err := c.checkWrite(ctx, args); err != nil {
 		return "", err
 	}
 	if inspect := WriteInspectOf(ctx); inspect != nil {

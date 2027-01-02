@@ -339,6 +339,8 @@ func (d narrowContractDevs) Summary(id string) (devices.Summary, bool) {
 	return s, ok
 }
 
+func (narrowContractDevs) ConnectedAt(string) time.Time { return time.Time{} }
+
 func (d narrowContractDevs) SessionsWhere(id string, keep func(*proto.Session) bool) ([]proto.Session, bool) {
 	var out []proto.Session
 	for i := range d.sessions[id] {
@@ -361,6 +363,9 @@ type narrowContractHost struct {
 func (h *narrowContractHost) Store() platform.Store            { return h.st }
 func (h *narrowContractHost) PhysicalDeviceLayer() DeviceLayer { return h.phys }
 func (h *narrowContractHost) LogicalIndex(bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	return h.rows, h.idx, nil
+}
+func (h *narrowContractHost) ReadLogicalIndex(bool, ...bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 	return h.rows, h.idx, nil
 }
 
@@ -398,6 +403,8 @@ func TestNarrowedHostHelpers(t *testing.T) {
 		idx:         idx,
 	}
 	c.host = h
+	c.logicalHistoryFn = func() LogicalHistoryCollaborator { return h }
+	c.physicalDevicesFn = h.PhysicalDeviceLayer
 
 	if got := c.rootMachine("chat-1", "mac-old"); got != "mac-root" {
 		t.Fatalf("rootMachine(mac-old) = %q, want mac-root", got)
