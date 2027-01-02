@@ -163,7 +163,7 @@ class DevelopmentFixtures(unittest.TestCase):
 
     def tool(self, name, source):
         path = self.bin / name
-        path.write_text("#!" + sys.executable + "\n" + source)
+        path.write_text("#!" + sys.executable + " -BS\n" + source)
         path.chmod(0o755)
         return str(path)
 
@@ -925,8 +925,8 @@ if '--schema-only' not in sys.argv:
         self.assertEqual(final["bytes_total"], 300)
         self.assertEqual(final["percent"], 100)
 
-    def wait_file(self, path, process):
-        deadline = time.monotonic() + 10
+    def wait_file(self, path, process, timeout=30):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if path.exists():
                 return
@@ -935,14 +935,14 @@ if '--schema-only' not in sys.argv:
             time.sleep(.01)
         self.fail("timed out waiting for " + path.name)
 
-    def wait_pid_file(self, path, process):
+    def wait_pid_file(self, path, process, timeout=30):
         """Wait until a helper has actually written its pid.
 
         The synthetic blocker creates the file and only then writes the pid; under a loaded runner the file can be
         observed between creation and the write, so a bare exists() wait followed by read_text() can see an empty
         file (CI failure: int('')).
         """
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
                 pid = int(path.read_text().strip())
@@ -970,27 +970,31 @@ if '--schema-only' not in sys.argv:
 signal.signal(signal.SIGINT, lambda *_: os._exit(0))
 pathlib.Path({str(ready)!r} + ".tmp").write_text(str(os.getpid()))
 os.replace({str(ready)!r} + ".tmp", {str(ready)!r})
-time.sleep(5)
+time.sleep(30)
 ''')
+                cancel_sent = []
 
                 def cancel():
-                    deadline = time.monotonic() + 5
+                    deadline = time.monotonic() + 15
                     while not ready.exists() and time.monotonic() < deadline:
                         time.sleep(.01)
                     time.sleep(.2)  # Past Popen's deferred cancellation and into the wait.
+                    cancel_sent.append(time.monotonic())
                     signal.pthread_kill(main, signal.SIGINT)
 
                 for s in handlers:
                     signal.signal(s, webdev.interrupt)
                 sender = threading.Thread(target=cancel)
-                started = time.monotonic()
                 sender.start()
                 try:
                     with self.assertRaises(Exception) as caught:
                         webdev.run([child], output=output)
+                    finished = time.monotonic()
                 finally:
                     sender.join()
-                self.assertLess(time.monotonic() - started, 4, "cancellation waited for the child to exit")
+                self.assertTrue(ready.exists(), "child did not reach ready state before cancellation")
+                self.assertTrue(cancel_sent, "cancellation signal was not sent")
+                self.assertLess(finished - cancel_sent[0], 10, "cancellation waited for the child to exit")
                 self.assertNotIsInstance(caught.exception, OSError, "code that catches OSError would swallow it")
                 self.assertEqual(webdev.backup_failure_reason(caught.exception), "interrupted")
                 with self.assertRaises(ProcessLookupError):
@@ -1016,7 +1020,8 @@ signal.signal(signal.SIGINT, interrupt)
 if {phase == 'stubborn-dump'!r}:
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-pathlib.Path({str(entered)!r}).write_text(str(os.getpid()))
+pathlib.Path({str(entered)!r} + '.tmp').write_text(str(os.getpid()))
+os.replace({str(entered)!r} + '.tmp', {str(entered)!r})
 while True: time.sleep(.01)
 ''')
                     pause = self.tool("pause", f"import pathlib\npathlib.Path({str(paused)!r}).touch()\n")
@@ -1036,7 +1041,7 @@ pathlib.Path({str(resumed)!r}).touch()
                         self.tool("pg_dump", "import sys\nif '--schema-only' in sys.argv: sys.exit(0)\n" +
                                   Path(blocker).read_text().split("\n", 1)[1])
                     request.update(operation="backup", result=str(self.root/"result.json"))
-                    with subprocess.Popen([sys.executable, str(ROOT/"server/internal/update/webdev.py")],
+                    with subprocess.Popen([sys.executable, "-BS", str(ROOT/"server/internal/update/webdev.py")],
                                           stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                           text=True, start_new_session=True) as process:
                         try:
@@ -1052,16 +1057,23 @@ pathlib.Path({str(resumed)!r}).touch()
                             if phase == "resume":
                                 time.sleep(.05)
                                 process.send_signal(signal.SIGTERM)
-                            exit_timeout = 10
+                            exit_timeout = 30
                             if phase == "stubborn-dump":
-                                # webdev.run allows 2s each for SIGINT, SIGTERM and SIGKILL.
-                                # Reserve the usual 10s for scheduling, writer resume and cleanup.
-                                exit_timeout += 3 * 2
+                                # webdev.run allows 2s each for SIGINT, SIGTERM and SIGKILL, and runs
+                                # capture() at nice(+10); reserve extra headroom under heavy CI load.
+                                exit_timeout += 15
                             self.assertNotEqual(process.wait(timeout=exit_timeout), 0)
                         finally:
                             if process.poll() is None:
-                                process.kill()
-                            process.wait(timeout=3)
+                                if child_group is not None:
+                                    with contextlib.suppress(ProcessLookupError):
+                                        os.killpg(child_group, signal.SIGKILL)
+                                with contextlib.suppress(ProcessLookupError):
+                                    os.killpg(process.pid, signal.SIGKILL)
+                                with contextlib.suppress(ProcessLookupError):
+                                    process.kill()
+                                with contextlib.suppress(subprocess.TimeoutExpired):
+                                    process.wait(timeout=15)
                     store = Path(request["runtime"])/"update/development-backups"
                     self.assertFalse((self.root/"result.json").exists())
                     self.assertFalse(any(store.glob(".incomplete-*")))
@@ -1166,7 +1178,7 @@ if {program == "zstd"!r}:
 else:
     assert '--compress=zstd:1' in sys.argv
 (root / {program!r}).write_text(str(os.getpid()))
-deadline = time.monotonic() + 6
+deadline = time.monotonic() + 20
 while time.monotonic() < deadline:
     if (root / {other!r}).exists():
         if {program == failure!r}: sys.exit({code})
@@ -1183,8 +1195,8 @@ if any((root / name).exists() for name in ('pg_dump', 'zstd')): raise SystemExit
 """)]
                 with (work / "events").open("w+") as events:
                     request.update(operation="backup", result=str(work / "result"), progress_fd=events.fileno())
-                    result = subprocess.run([sys.executable, webdev.__file__], input=json.dumps(request),
-                                            text=True, capture_output=True, pass_fds=(events.fileno(),), timeout=15)
+                    result = subprocess.run([sys.executable, "-BS", webdev.__file__], input=json.dumps(request),
+                                            text=True, capture_output=True, pass_fds=(events.fileno(),), timeout=45)
                     self.assertNotEqual(result.returncode, 0)
                     events.seek(0)
                     self.assertEqual(json.loads(events.readlines()[-1])["step"], step)
@@ -2386,8 +2398,18 @@ while True:
     if counter == 1: ready.touch()
     time.sleep(.002)
 ''')
-        process = subprocess.Popen([sys.executable,str(writer),str(runtime),str(pause),str(paused),str(self.root/"database.json"),str(ready)])
-        self.addCleanup(lambda: (process.terminate(),process.wait(timeout=3)))
+        process = subprocess.Popen([sys.executable, "-BS", str(writer), str(runtime), str(pause), str(paused), str(self.root/"database.json"), str(ready)])
+
+        def stop_writer():
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=10)
+
+        self.addCleanup(stop_writer)
         # The byte comparison requires the writer's first completed paired write.
         self.wait_file(ready, process)
         hook = self.tool("coordinate", '''import pathlib,sys,time
