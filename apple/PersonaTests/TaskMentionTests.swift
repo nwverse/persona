@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Persona's conversation's tasks in the composer's @ list (`MentionRows.taskRows`, `MentionMenuKeys`): a conversation
 /// with dozens of tasks opens a compact list whose first rows are the ones that need the user or run, finished ones out

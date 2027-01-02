@@ -1,0 +1,17 @@
+{
+  "title": "Pack for a weekend, on a phone",
+  "lang": "en",
+  "size": "phone",
+  "serve": "site",
+  "steps": [
+    {"open": "/phone.html", "say": "This is a packing list, recorded at phone size."},
+    {"type": "Swimsuit", "into": "#new", "say": "Tap the field and type what you need."},
+    {"press": "Enter", "say": "Press Enter, and it joins the top of the list."},
+    {"click": "text=Rain jacket", "say": "Tap an item once it is in your bag."},
+    {"click": "text=Walking shoes", "say": "The bar at the top fills up as you go."},
+    {"scroll": 420, "say": "Scroll down for the weather and the group."},
+    {"click": "#share", "say": "When you are ready, share the list."},
+    {"wait": "#sent", "say": "Everyone on the trip can see it now."},
+    {"pause": 4, "say": "Everything here is made up. No real account was used."}
+  ]
+}

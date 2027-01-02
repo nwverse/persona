@@ -11,6 +11,7 @@ import persona.core.contracts.api.AssistantSnapshot
 import persona.core.contracts.api.HubGroupInfo
 import persona.core.contracts.api.KnowledgeKind
 import persona.core.contracts.api.MainConversationSender
+import persona.core.data.ProjectionAdapters
 import persona.core.designsystem.AppFeedback
 import persona.core.navigation.AppTab
 import persona.core.navigation.AgentsRoute
@@ -173,7 +174,9 @@ internal fun resolveHubRoute(link: String, hubs: List<String>, namespace: String
     val profiles = if (groups.isEmpty()) listOf(HubLinks.Hub("", hubs)) else groups.flatMap { group ->
         group.hubs.map { member -> HubLinks.Hub(member.hubId, if (group.id == selectedId) hubs else emptyList()) }
     }
-    val result = HubLinks.parse(link, profiles) as? HubLinks.Result.Page ?: return null
+    val result = HubLinks.parse(link, profiles)
+    if (ProjectionAdapters.enabled) observeShellLink(link, profiles, result)
+    if (result !is HubLinks.Result.Page) return null
     return resolveHubPage(result.page, namespace, sessions, assistant, groups, result.hub?.takeIf { it.isNotBlank() })
 }
 

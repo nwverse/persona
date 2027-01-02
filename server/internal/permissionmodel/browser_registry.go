@@ -14,6 +14,50 @@ const (
 	AgentBrowserActionPolicyChange = "agent.browser.policy_change"
 )
 
+// MCP tool names exposed on the scoped standalone coding Agent browser surface. They map one-to-one
+// onto the canonical actions; credential and cookie actions have no MCP tool name.
+const (
+	AgentBrowserToolMachines      = "agent_browser_machines"
+	AgentBrowserToolLook          = "agent_browser_look"
+	AgentBrowserToolRun           = "agent_browser_run"
+	AgentBrowserToolFetchDownload = "agent_browser_fetch_download"
+)
+
+// AgentBrowserToolNames returns the MCP tool names exposed for standalone coding Agents.
+func AgentBrowserToolNames() []string {
+	return []string{AgentBrowserToolMachines, AgentBrowserToolLook, AgentBrowserToolRun, AgentBrowserToolFetchDownload}
+}
+
+// AgentBrowserActionForTool maps a scoped MCP tool name to its canonical permission action.
+func AgentBrowserActionForTool(tool string) (string, bool) {
+	switch tool {
+	case AgentBrowserToolMachines:
+		return AgentBrowserActionMachines, true
+	case AgentBrowserToolLook:
+		return AgentBrowserActionLook, true
+	case AgentBrowserToolRun:
+		return AgentBrowserActionRun, true
+	case AgentBrowserToolFetchDownload:
+		return AgentBrowserActionDownload, true
+	}
+	return "", false
+}
+
+// AgentBrowserToolForAction maps a canonical permission action to its scoped MCP tool name.
+func AgentBrowserToolForAction(action string) (string, bool) {
+	switch action {
+	case AgentBrowserActionMachines:
+		return AgentBrowserToolMachines, true
+	case AgentBrowserActionLook:
+		return AgentBrowserToolLook, true
+	case AgentBrowserActionRun:
+		return AgentBrowserToolRun, true
+	case AgentBrowserActionDownload:
+		return AgentBrowserToolFetchDownload, true
+	}
+	return "", false
+}
+
 // AgentBrowserActionNames returns the eight canonical agent.browser.* action names in RFC order.
 // The returned slice is a fresh copy the caller may retain or mutate.
 func AgentBrowserActionNames() []string {
@@ -138,6 +182,41 @@ func isAgentBrowserBlockedAction(name string) bool {
 		return true
 	}
 	return false
+}
+
+// AgentBrowserRunDescriptor composes the capability descriptor for one agent.browser.run execution.
+// A script classified read-only keeps only the workspace/device read track and is evaluated as a read;
+// a mutating script keeps the canonical outward speaking_as_owner descriptor. Detected compound
+// sub-domains add their tracks and raise the side effect to the strictest touched class.
+func AgentBrowserRunDescriptor(readOnly bool, extra ...SubDomain) (ActionDescriptor, error) {
+	desc := ActionDescriptor{
+		Name:       AgentBrowserActionRun,
+		Tracks:     []CapabilityTrack{TrackWorkspaceDevice, TrackOutwardPersonal},
+		SubDomains: []SubDomain{SubSpeakingAsOwner},
+		SideEffect: SideEffectOutward,
+		TargetKind: TargetKindGeneric,
+	}
+	if readOnly && len(extra) == 0 {
+		desc.Tracks = []CapabilityTrack{TrackWorkspaceDevice}
+		desc.SubDomains = nil
+		desc.SideEffect = SideEffectRead
+	}
+	for _, sub := range extra {
+		switch sub {
+		case SubMoneySpending, SubHealthPrivacy:
+			desc.SubDomains = append(desc.SubDomains, sub)
+		case SubPasswordsLogin:
+			desc.Tracks = append(desc.Tracks, TrackCredentialsSovereignty)
+			desc.SubDomains = append(desc.SubDomains, sub)
+			desc.SideEffect = SideEffectCredential
+		default:
+			return ActionDescriptor{}, errors.New("permissionmodel: unsupported agent.browser.run compound sub-domain")
+		}
+	}
+	if err := ValidateActionDescriptor(desc); err != nil {
+		return ActionDescriptor{}, err
+	}
+	return desc, nil
 }
 
 // EvaluateAgentBrowser evaluates one browser call made by a standalone coding Agent (RFC #51834).

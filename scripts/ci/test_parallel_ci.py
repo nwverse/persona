@@ -549,6 +549,7 @@ class ServerBuildSubLanesTests(unittest.TestCase):
             non_module_sub_lanes = (
                 "build-compile",
                 "build-tags",
+                "build-tags-darwin",
                 "build-smoke",
                 "build-core-sample",
                 "build-schedule-sample",
@@ -592,7 +593,7 @@ class ServerBuildSubLanesTests(unittest.TestCase):
             self.assertEqual(len(arch_rows), 1)
             self.assertIn("--archguard-only", arch_rows[0][2])
 
-    def test_build_tags_runs_both_concurrent_go_builds_inside_server_dir(self):
+    def test_build_tags_splits_host_and_darwin_builds_inside_server_dir(self):
         with tempfile.TemporaryDirectory(prefix="persona-build-tags-") as tmp_str:
             root = Path(tmp_str)
             for rel in ("scripts/ci/server.sh", "scripts/ci/common.sh", "scripts/ci/run.py", "scripts/test/go_trimpath.sh"):
@@ -612,10 +613,13 @@ class ServerBuildSubLanesTests(unittest.TestCase):
                 MOCK_GO_LOG=str(log),
                 PATH=str(root / "bin") + os.pathsep + os.environ.get("PATH", ""),
                 GOFLAGS="-mod=readonly",
+                CI_BUILD_TAGS_PROCS="12",
             )
             env.pop("GOOS", None)
             env.pop("GOARCH", None)
-            proc = subprocess.run(
+            server_dir = str((root / "server").resolve())
+
+            proc_host = subprocess.run(
                 [host_bash.bash(), str(root / "scripts/ci/server.sh"), "build-tags"],
                 cwd=root,
                 env=env,
@@ -623,23 +627,42 @@ class ServerBuildSubLanesTests(unittest.TestCase):
                 text=True,
                 timeout=30,
             )
-            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            calls = [
+            self.assertEqual(proc_host.returncode, 0, proc_host.stdout + proc_host.stderr)
+            host_calls = [
                 line.split("|", 3)
                 for line in log.read_text(encoding="utf-8").splitlines()
                 if not line.endswith("|env GOFLAGS")
             ]
-            server_dir = str((root / "server").resolve())
-            self.assertEqual(len(calls), 3, calls)
-            for pwd, _goos, _goarch, _args in calls:
-                self.assertEqual(pwd, server_dir, calls)
-            builds = {(goos, goarch, args) for _pwd, goos, goarch, args in calls if args.startswith("build ")}
+            self.assertEqual(len(host_calls), 2, host_calls)
+            for pwd, goos, goarch, _args in host_calls:
+                self.assertEqual((pwd, goos, goarch), (server_dir, "host", "host"), host_calls)
             self.assertEqual(
-                builds,
-                {
-                    ("host", "host", "build -tags ts_omit_aws,ts_omit_kube ./cmd/..."),
-                    ("darwin", "arm64", "build -tags ts_omit_aws,ts_omit_kube ./cmd/..."),
-                },
+                host_calls[0][3],
+                "build -p 12 -ldflags=-w -tags ts_omit_aws,ts_omit_kube ./cmd/...",
+            )
+            self.assertEqual(
+                host_calls[1][3],
+                "test -ldflags=-w -tags ts_omit_aws,ts_omit_kube -count=1 -timeout=4m ./internal/buildtags/... ./internal/tunnel/...",
+            )
+
+            log.write_text("", encoding="utf-8")
+            proc_darwin = subprocess.run(
+                [host_bash.bash(), str(root / "scripts/ci/server.sh"), "build-tags-darwin"],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc_darwin.returncode, 0, proc_darwin.stdout + proc_darwin.stderr)
+            darwin_calls = [
+                line.split("|", 3)
+                for line in log.read_text(encoding="utf-8").splitlines()
+                if not line.endswith("|env GOFLAGS")
+            ]
+            self.assertEqual(
+                darwin_calls,
+                [[server_dir, "darwin", "arm64", "build -p 12 -ldflags=-w -tags ts_omit_aws,ts_omit_kube ./cmd/..."]],
             )
 
     def test_core_install_uses_parallel_full_build_and_gzip(self):
@@ -648,16 +671,29 @@ class ServerBuildSubLanesTests(unittest.TestCase):
         self.assertIn('*(f"./cmd/{program}" for program in PROGRAMS)', text)
         self.assertIn("warm shared Go package exports", text)
         self.assertIn("_default_gzip_level", text)
+        self.assertIn("_default_build_procs", text)
         self.assertIn("_gzip_file", text)
         self.assertIn("prepare_containers", text)
         self.assertIn("core_edition.sh", text)
         self.assertIn("_make_work_dir", text)
+        self.assertIn("on_full_ready", text)
         self.assertIn("run_core_install_and_checks", text)
         self.assertIn("run_full_install_and_checks", text)
         self.assertIn("client_ip=core.ip", text)
-        self.assertIn("client_ip=full.ip", text)
+        self.assertIn("client_ip=full_machine.ip", text)
         self.assertIn("_verify_core_binaries_and_version", text)
         self.assertIn("_pair_core_node", text)
+        spec = importlib.util.spec_from_file_location("core_install_procs_test", ROOT / "scripts/ci/core-install.py")
+        ci_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ci_mod)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PERSONA_CORE_BUILD_PROCS", None)
+            with mock.patch.object(ci_mod.os, "cpu_count", return_value=32):
+                self.assertEqual(ci_mod._default_build_procs(), "6")
+            with mock.patch.object(ci_mod.os, "cpu_count", return_value=4):
+                self.assertEqual(ci_mod._default_build_procs(), "2")
+        with mock.patch.dict(os.environ, {"PERSONA_CORE_BUILD_PROCS": "10"}):
+            self.assertEqual(ci_mod._default_build_procs(), "10")
 
     def test_ui_governance_ts_job_parallelizes_suites_and_caches_typescript_only(self):
         import yaml
@@ -686,8 +722,16 @@ class ServerBuildSubLanesTests(unittest.TestCase):
         self.assertIn("UpstreamLintPartialResultsDecoupler.decouple(this)", lint_partial)
         self.assertIn("runtimeLintPartialResultsFileCollection", lint_partial)
         self.assertIn("compileLintPartialResultsFileCollection", lint_partial)
+        self.assertIn("configureParallelLintAnalysis()", lint_partial)
         wf = (ROOT / ".github/workflows/android-test.yml").read_text(encoding="utf-8")
         self.assertIn("ANDROID_CI_LINT_HEAP_SIZE: '4g'", wf)
+        self.assertIn("ANDROID_CI_LINT_SHARDS:", wf)
+        self.assertIn("ANDROID_CI_LINT_TEST_SHARDS:", wf)
+        android_sh = (ROOT / "scripts/ci/android.sh").read_text(encoding="utf-8")
+        self.assertIn("ANDROID_CI_LINT_SHARDS", android_sh)
+        self.assertIn("-Ppersona.lintShards=", android_sh)
+        self.assertIn("ANDROID_CI_LINT_TEST_SHARDS", android_sh)
+        self.assertIn("-Ppersona.lintTestShards=", android_sh)
 
     def test_core_install_stored_gzip_writes_valid_rfc1952_stream(self):
         import gzip

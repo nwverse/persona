@@ -87,10 +87,6 @@ func NewCodexConn(p *Process, l agentexec.CodexLink, nameGates func(id string)) 
 		c.ledger.Wrote(b)
 		return nil
 	}
-	if l.Thread != "" {
-		// A runner handoff carries the thread, but no queue snapshot.
-		c.queueCache.BeginThread(p.ID(), true)
-	}
 	p.connect(c)
 	return c
 }

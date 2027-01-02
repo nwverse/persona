@@ -9,153 +9,46 @@ package extmgr
 //   - the hub passes an import straight to the node and keeps nothing: not in the database, not on disk, not in a log
 //     (the log says which machine, profile, how many and which sites), so the machine must be online;
 //   - the node writes them through the script's stdin or the remote profile's pipe-backed CDP and gives back no value;
+//   - the legacy assistant-browser routes never accept a profile, and a non-empty profile uses the distinct
+//     /browser/profiles/{profile}/cookies route so an older Hub cannot silently run it against the assistant jar;
 //   - a non-empty profile is sent only to a node advertising nodeproto.RemoteBrowserCookiesV1, and works without the
 //     assistant browser extension being enabled.
+// The route handlers live in internal/extmgr/browserprofiles; this file adapts the manager's machine and request
+// context to them.
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"net/http"
 	"slices"
-	"sort"
-	"strings"
-	"time"
 
-	"github.com/nwverse/persona/server/internal/extmgr/cookiesync"
-	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/extmgr/browserprofiles"
 )
 
-// maxCookieBody bounds an import's body: a whole browser's jar is well under it.
-const maxCookieBody = 8 << 20
+type browserProfileTarget struct{ m *Machine }
 
-// browserCookies: GET (list) and POST (import {"cookies": [...], "profile": ...}) /api/v1/machines/{mid}/browser/cookies,
-// DELETE with ?site=a&site=b or ?all=1 (clear); every method accepts ?profile= for a sidebar remote browser profile.
+func (t browserProfileTarget) ID() string                  { return t.m.cfg.ID }
+func (t browserProfileTarget) HasCapability(c string) bool { return t.m.hasCapability(c) }
+func (t browserProfileTarget) IsOnline() bool              { return t.m.isOnline() }
+func (t browserProfileTarget) CallBuiltin(ctx context.Context, method string, params, out any) error {
+	return t.m.callBuiltin(ctx, method, params, out)
+}
+
 func (h *Manager) browserCookies(w http.ResponseWriter, r *http.Request, m *Machine) {
-	if !byOwnDevice(r.Context()) {
-		writeErr(w, http.StatusForbidden, i18n.Err("hub-browser_cookies.err_forbidden"))
-		return
-	}
-	var in struct {
-		Profile string                `json:"profile"`
-		Cookies []proto.BrowserCookie `json:"cookies"`
-	}
-	if r.Method == http.MethodPost {
-		if err := decodeJSONBody(w, r, &in, maxCookieBody); err != nil {
-			writeBodyErr(w, err, i18n.Err("hub-browser_cookies.err_bad_cookies"))
-			return
-		}
-	}
-	profile, err := browserCookieProfile(r, in.Profile)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
-	if profile == "" {
-		if h.browserOf(m) == nil {
-			writeErr(w, http.StatusNotFound, i18n.Err("hub-browser_cookies.err_off"))
-			return
-		}
-	} else if err := cookiesync.CheckCapability(profile, m.hasCapability(nodeproto.RemoteBrowserCookiesV1)); err != nil {
-		writeErr(w, http.StatusConflict, i18n.Err("hub-browser_cookies.err_remote_unsupported"))
-		return
-	}
-	if !m.isOnline() {
-		writeErr(w, http.StatusConflict, i18n.Err("hub-browser_cookies.err_offline"))
-		return
-	}
-	method, params := "browser.cookies.list", map[string]any{}
-	addCookieProfile(params, profile)
-	what := ""
-	switch r.Method {
-	case http.MethodPost:
-		if len(in.Cookies) == 0 {
-			writeErr(w, http.StatusBadRequest, i18n.Err("hub-browser_cookies.err_no_cookies"))
-			return
-		}
-		method, params["cookies"] = "browser.cookies.import", in.Cookies
-		what = fmt.Sprintf("import %d for %s", len(in.Cookies), cookieSites(in.Cookies))
-	case http.MethodDelete:
-		q := r.URL.Query()
-		all := q.Get("all") == "1"
-		sites := q["site"]
-		if !all && len(sites) == 0 {
-			writeErr(w, http.StatusBadRequest, i18n.Err("hub-browser_cookies.err_which_sites"))
-			return
-		}
-		method, params["sites"], params["all"] = "browser.cookies.clear", sites, all
-		what = "clear " + strings.Join(sites, ",")
-		if all {
-			what = "clear all"
-		}
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute+15*time.Second)
-	defer cancel()
-	var out proto.BrowserCookies
-	if err := m.callBuiltin(ctx, method, params, &out); err != nil {
-		writeErr(w, http.StatusConflict, cookieSyncCallErr(err))
-		return
-	}
-	if out.Profile == "" {
-		out.Profile = profile
-	}
-	if what != "" { // an audit line: who did what where, never a value
-		h.logf("[%s] browser cookies %s by %s%s: imported %d, skipped %d, removed %d", m.cfg.ID, what,
-			principalOf(r.Context()).Name, cookieProfileNote(profile), out.Imported, out.Skipped, out.Removed)
-	}
-	if out.Sites == nil {
-		out.Sites = []proto.BrowserCookieSite{}
-	}
-	writeJSON(w, out)
+	browserprofiles.ServeCookies(w, r, browserProfileTarget{m}, byOwnDevice(r.Context()), principalOf(r.Context()).Name,
+		func() bool { return h.browserOf(m) != nil }, h.logf)
 }
 
-// browserCookieProfile resolves the optional profile from the query (all methods) and the POST body, refusing a
-// mismatch or any unknown value fail-closed.
-func browserCookieProfile(r *http.Request, bodyProfile string) (string, error) {
-	q := r.URL.Query().Get("profile")
-	if q != "" && bodyProfile != "" && q != bodyProfile {
-		return "", errors.New("profile in query and body differ")
-	}
-	if bodyProfile != "" {
-		return cookiesync.ValidateProfile(bodyProfile)
-	}
-	return cookiesync.ValidateProfile(q)
+func (h *Manager) profileBrowserCookies(w http.ResponseWriter, r *http.Request, m *Machine) {
+	browserprofiles.ServeProfileCookies(w, r, browserProfileTarget{m}, byOwnDevice(r.Context()), principalOf(r.Context()).Name,
+		func() bool { return h.browserOf(m) != nil }, h.logf)
 }
 
-func addCookieProfile(params map[string]any, profile string) {
-	if profile != "" {
-		params["profile"] = profile
-	}
-}
-
-func cookieProfileNote(profile string) string {
-	if profile == "" {
-		return ""
-	}
-	return " profile=" + profile
+func (h *Manager) profileBrowserStorageState(w http.ResponseWriter, r *http.Request, m *Machine) {
+	browserprofiles.ServeStorageState(w, r, browserProfileTarget{m}, byOwnDevice(r.Context()), principalOf(r.Context()).Name, h.logf)
 }
 
 func (m *Machine) hasCapability(capability string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return slices.Contains(m.info.Capabilities, capability)
-}
-
-// cookieSites names the sites of an import for the log: at most 10, then how many more.
-func cookieSites(cs []proto.BrowserCookie) string {
-	seen := map[string]bool{}
-	for _, c := range cs {
-		seen[strings.TrimPrefix(strings.ToLower(c.Domain), ".")] = true
-	}
-	list := make([]string, 0, len(seen))
-	for d := range seen {
-		list = append(list, d)
-	}
-	sort.Strings(list)
-	if len(list) > 10 {
-		return strings.Join(list[:10], ",") + fmt.Sprintf(" +%d", len(list)-10)
-	}
-	return strings.Join(list, ",")
 }

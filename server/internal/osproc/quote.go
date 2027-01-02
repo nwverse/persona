@@ -20,3 +20,18 @@ func ShellQuote(s string) string {
 // replacements are not escaped again): anyShellQuote's scheme (devices/deploy.go) for the sh family and fish, with
 // csh's `!` left as it is.
 var shellQuoteEscapes = strings.NewReplacer(`'`, `'\''`, `\`, `'\\'`)
+
+// PowerShellQuote makes s one single-quoted PowerShell string. Backslashes, dollars, backticks and
+// operators are literal inside single quotes. PowerShell recognizes ASCII apostrophes and four
+// Unicode single-quote variants as delimiters; double each one to keep it literal.
+func PowerShellQuote(s string) string {
+	return "'" + powerShellQuoteEscapes.Replace(s) + "'"
+}
+
+var powerShellQuoteEscapes = strings.NewReplacer(
+	"'", "''",
+	"‘", "‘‘",
+	"’", "’’",
+	"‚", "‚‚",
+	"‛", "‛‛",
+)

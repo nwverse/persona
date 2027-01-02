@@ -6,10 +6,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 )
 
 // The bytes of inbox.item for the item with every stored field set.

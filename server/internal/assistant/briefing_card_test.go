@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -212,10 +213,12 @@ func TestBriefShowsFailuresBeforeALongListOfDoneTasks(t *testing.T) {
 	e := newBriefRunEnvWith(t, true, func(e *briefRunEnv) {
 		for i := 0; i < 12; i++ {
 			at := time.Now().Add(-time.Duration(i+1) * time.Minute)
-			e.s.todos.todos[fmt.Sprintf("todo_done_%02d", i)] = &Todo{ID: fmt.Sprintf("todo_done_%02d", i), Title: fmt.Sprintf("做完的事%02d", i), Origin: "conv1", DoneAt: &at}
+			seedTodoMap(e.s, map[string]*todobook.Todo{fmt.Sprintf("todo_done_%02d", i): {ID: fmt.Sprintf("todo_done_%02d", i), Title: fmt.Sprintf("做完的事%02d", i), Origin: "conv1", DoneAt: &at}})
+
 		}
 		at := time.Now().Add(-3 * time.Hour)
-		e.s.todos.todos["todo_fail"] = &Todo{ID: "todo_fail", Title: "没开起来的事", Origin: "conv1", DoneAt: &at, StartError: "machine offline"}
+		seedTodoMap(e.s, map[string]*todobook.Todo{"todo_fail": {ID: "todo_fail", Title: "没开起来的事", Origin: "conv1", DoneAt: &at, StartError: "machine offline"}})
+
 	})
 	e.mirror()
 	card := e.cards()[0]

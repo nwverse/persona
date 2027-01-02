@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// Selects the displayed verification rounds. The hub rechecks each round before accepting it.
 nonisolated enum AcceptAllVerifications {

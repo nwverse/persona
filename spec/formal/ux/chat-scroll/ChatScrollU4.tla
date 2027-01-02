@@ -14,16 +14,25 @@
    * isScrollbarTrackPress: a track press requires the view target and the
      gutter/edge geometry; only a track press starts a scrollbar drag.
    * writeScrollTop: bounded programmatic writes are counted atomically.
+   * Viewport fill and live trimming: a history rewrite arms the post-rewrite
+     cascade guard (suppressAutoEarlier) only when the replacement already
+     fills the viewport with safe scrollable headroom. An under-filled
+     viewport with older history remaining keeps auto-fill armed until it is
+     filled or history is exhausted. Live window trimming never runs while the
+     viewport is under-filled and never leaves an under-filled viewport.
 
    Strict = TRUE models the current guards. Strict = FALSE is the ablation
    that allows a layout pin in any mode and must be caught by TLC.
+   StrictViewportFill = TRUE models the viewport-fill guard. Setting
+   StrictViewportFill = FALSE models the old destructive rewrite/trim
+   behavior and must be caught by TLC through AllSafe.
 
-   The bounded model has no unbounded counter: scrollTop, writes and all
-   mode flags range over finite sets. *)
+   The bounded model has no unbounded counter: scrollTop, writes, fill stages
+   and all mode flags range over finite sets. *)
 
 EXTENDS Naturals
 
-CONSTANT Strict
+CONSTANT Strict, StrictViewportFill
 
 Modes == {"following", "reading", "jumping_to_end", "landing_target", "disclosure_anchored"}
 
@@ -44,10 +53,20 @@ VARIABLES
   trackPressed,       (* the last pointer press classified as a scrollbar track press *)
   dragging,           (* a scrollbar drag is active *)
   pressOnView,        (* the last press target was the scroll view *)
-  pressInGutter       (* the last press geometry was the scrollbar gutter or edge *)
+  pressInGutter,      (* the last press geometry was the scrollbar gutter or edge *)
+  hasMore,            (* older history remains available *)
+  collapsed,          (* the session section is collapsed; auto-fill pauses *)
+  cleared,            (* the conversation was cleared; no older history to fill *)
+  viewportFilled,     (* rendered content fills the viewport with safe headroom *)
+  suppressAutoEarlier,(* post-rewrite cascade guard lock *)
+  trimmed,            (* the last window action was a live trim *)
+  autoFillStage       (* bounded automatic fill-loop progress *)
+
+MaxAutoFillStage == 2
 
 vars == <<mode, atEnd, scrollTop, anchorHeld, landingHeld, readerLeftEnd,
-          lastPinMode, lastAutoLoadMode, trackPressed, dragging, pressOnView, pressInGutter>>
+          lastPinMode, lastAutoLoadMode, trackPressed, dragging, pressOnView, pressInGutter,
+          hasMore, collapsed, cleared, viewportFilled, suppressAutoEarlier, trimmed, autoFillStage>>
 
 Init ==
   /\ mode = "following"
@@ -62,6 +81,13 @@ Init ==
   /\ dragging = FALSE
   /\ pressOnView = FALSE
   /\ pressInGutter = FALSE
+  /\ hasMore = TRUE
+  /\ collapsed = FALSE
+  /\ cleared = FALSE
+  /\ viewportFilled = TRUE
+  /\ suppressAutoEarlier = FALSE
+  /\ trimmed = FALSE
+  /\ autoFillStage = 0
 
 InitHappy == Init
 
@@ -75,6 +101,18 @@ CanAutoLoadEarlier ==
 
 IsTrackPress(onView, inGutter) == onView /\ inGutter
 
+(* Viewport-fill guards mirroring postRewriteAutoEarlierGuard and the fill cap. *)
+RewriteArmsGuard(filled, surface) ==
+  IF StrictViewportFill THEN surface /\ filled ELSE surface
+
+CanAutoFillEarlier ==
+  /\ hasMore
+  /\ ~collapsed
+  /\ ~cleared
+  /\ ~suppressAutoEarlier
+  /\ ~viewportFilled
+  /\ autoFillStage < MaxAutoFillStage
+
 (* ===========================================================================
    Mode transitions and layout behavior
    =========================================================================== *)
@@ -84,7 +122,8 @@ IsTrackPress(onView, inGutter) == onView /\ inGutter
 ContentArrives ==
   /\ scrollTop' = IF mode = "following" THEN End ELSE scrollTop
   /\ UNCHANGED <<mode, atEnd, anchorHeld, landingHeld, readerLeftEnd,
-                 lastPinMode, lastAutoLoadMode, trackPressed, dragging, pressOnView, pressInGutter>>
+                 lastPinMode, lastAutoLoadMode, trackPressed, dragging, pressOnView, pressInGutter,
+                        hasMore, collapsed, cleared, viewportFilled, suppressAutoEarlier, trimmed, autoFillStage>>
 
 (* Layout-effect pin to the end, only while canPinEndInLayout holds. *)
 LayoutPin ==
@@ -93,7 +132,8 @@ LayoutPin ==
   /\ scrollTop' = End
   /\ atEnd' = TRUE
   /\ UNCHANGED <<mode, anchorHeld, landingHeld, readerLeftEnd,
-                 lastAutoLoadMode, trackPressed, dragging, pressOnView, pressInGutter>>
+                 lastAutoLoadMode, trackPressed, dragging, pressOnView, pressInGutter,
+                        hasMore, collapsed, cleared, viewportFilled, suppressAutoEarlier, trimmed, autoFillStage>>
 
 (* Reader scrolls up: following stops, held anchors release, the reader owns
    the viewport. *)
@@ -105,7 +145,8 @@ UserScrollUp ==
   /\ anchorHeld' = FALSE
   /\ landingHeld' = FALSE
   /\ readerLeftEnd' = TRUE
-  /\ UNCHANGED <<lastPinMode, lastAutoLoadMode, trackPressed, dragging, pressOnView, pressInGutter>>
+  /\ UNCHANGED <<lastPinMode, lastAutoLoadMode, trackPressed, dragging, pressOnView, pressInGutter,
+                        hasMore, collapsed, cleared, viewportFilled, suppressAutoEarlier, trimmed, autoFillStage>>
 
 (* Reader scrolls back near the end: following resumes. *)
 RepinNearEnd ==
@@ -117,7 +158,8 @@ RepinNearEnd ==
   /\ anchorHeld' = FALSE
   /\ landingHeld' = FALSE
   /\ readerLeftEnd' = FALSE
-  /\ UNCHANGED <<lastPinMode, lastAutoLoadMode, trackPressed, dragging, pressOnView, pressInGutter>>
+  /\ UNCHANGED <<lastPinMode, lastAutoLoadMode, trackPressed, dragging, pressOnView, pressInGutter,
+                        hasMore, collapsed, cleared, viewportFilled, suppressAutoEarlier, trimmed, autoFillStage>>
 
 (* Explicit jump to the bottom starts; only FinishJump returns to following. *)
 StartJumpToEnd ==
@@ -127,7 +169,8 @@ StartJumpToEnd ==
   /\ anchorHeld' = FALSE
   /\ landingHeld' = FALSE
   /\ UNCHANGED <<scrollTop, readerLeftEnd, lastPinMode, lastAutoLoadMode,
-                 trackPressed, dragging, pressOnView, pressInGutter>>
+                 trackPressed, dragging, pressOnView, pressInGutter,
+                        hasMore, collapsed, cleared, viewportFilled, suppressAutoEarlier, trimmed, autoFillStage>>
 
 FinishJump ==
   /\ mode = "jumping_to_end"
@@ -137,7 +180,8 @@ FinishJump ==
   /\ anchorHeld' = FALSE
   /\ landingHeld' = FALSE
   /\ readerLeftEnd' = FALSE
-  /\ UNCHANGED <<lastPinMode, lastAutoLoadMode, trackPressed, dragging, pressOnView, pressInGutter>>
+  /\ UNCHANGED <<lastPinMode, lastAutoLoadMode, trackPressed, dragging, pressOnView, pressInGutter,
+                        hasMore, collapsed, cleared, viewportFilled, suppressAutoEarlier, trimmed, autoFillStage>>
 
 (* Jump or search lands a row: the viewport leaves the end and lands in the
    middle while the landing target is held. *)
@@ -149,14 +193,16 @@ LandTarget ==
   /\ landingHeld' = TRUE
   /\ scrollTop' = Middle
   /\ UNCHANGED <<readerLeftEnd, lastPinMode, lastAutoLoadMode,
-                 trackPressed, dragging, pressOnView, pressInGutter>>
+                 trackPressed, dragging, pressOnView, pressInGutter,
+                        hasMore, collapsed, cleared, viewportFilled, suppressAutoEarlier, trimmed, autoFillStage>>
 
 ReleaseLanding ==
   /\ landingHeld = TRUE
   /\ landingHeld' = FALSE
   /\ mode' = IF (mode = "landing_target") /\ (atEnd = FALSE) THEN "reading" ELSE mode
   /\ UNCHANGED <<atEnd, scrollTop, anchorHeld, readerLeftEnd,
-                 lastPinMode, lastAutoLoadMode, trackPressed, dragging, pressOnView, pressInGutter>>
+                 lastPinMode, lastAutoLoadMode, trackPressed, dragging, pressOnView, pressInGutter,
+                        hasMore, collapsed, cleared, viewportFilled, suppressAutoEarlier, trimmed, autoFillStage>>
 
 (* A disclosure unfolds: the clicked row is anchored and following stops. *)
 AnchorDisclosure ==
@@ -167,7 +213,8 @@ AnchorDisclosure ==
   /\ landingHeld' = FALSE
   /\ scrollTop' = Middle
   /\ UNCHANGED <<readerLeftEnd, lastPinMode, lastAutoLoadMode,
-                 trackPressed, dragging, pressOnView, pressInGutter>>
+                 trackPressed, dragging, pressOnView, pressInGutter,
+                        hasMore, collapsed, cleared, viewportFilled, suppressAutoEarlier, trimmed, autoFillStage>>
 
 ClearDisclosureAnchor ==
   /\ anchorHeld = TRUE
@@ -176,14 +223,86 @@ ClearDisclosureAnchor ==
             THEN (IF atEnd THEN "following" ELSE "reading")
             ELSE mode
   /\ UNCHANGED <<atEnd, scrollTop, landingHeld, readerLeftEnd,
-                 lastPinMode, lastAutoLoadMode, trackPressed, dragging, pressOnView, pressInGutter>>
+                 lastPinMode, lastAutoLoadMode, trackPressed, dragging, pressOnView, pressInGutter,
+                        hasMore, collapsed, cleared, viewportFilled, suppressAutoEarlier, trimmed, autoFillStage>>
 
 (* Automatic older-history paging fires only when canAutoLoadEarlier holds. *)
 AutoLoadEarlier ==
   /\ CanAutoLoadEarlier
   /\ lastAutoLoadMode' = mode
   /\ UNCHANGED <<mode, atEnd, scrollTop, anchorHeld, landingHeld, readerLeftEnd,
-                 lastPinMode, trackPressed, dragging, pressOnView, pressInGutter>>
+                 lastPinMode, trackPressed, dragging, pressOnView, pressInGutter,
+                        hasMore, collapsed, cleared, viewportFilled, suppressAutoEarlier, trimmed, autoFillStage>>
+
+(* History rewrite: the replacement page decides whether it already fills the
+   viewport with safe headroom. Only a filled page may keep the cascade guard
+   armed; an under-filled page leaves auto-fill armed when older history
+   remains. *)
+HistoryRewrite ==
+  /\ \E filledNext \in BOOLEAN :
+       \E surfaceNext \in BOOLEAN :
+         /\ viewportFilled' = filledNext
+         /\ suppressAutoEarlier' = ((RewriteArmsGuard(filledNext, surfaceNext) /\ hasMore) \/ ~hasMore)
+         /\ trimmed' = FALSE
+         /\ autoFillStage' = 0
+         /\ UNCHANGED <<mode, atEnd, scrollTop, anchorHeld, landingHeld, readerLeftEnd,
+                        lastPinMode, lastAutoLoadMode, trackPressed, dragging, pressOnView, pressInGutter,
+                        hasMore, collapsed, cleared>>
+
+(* Live window trim: with the viewport-fill invariant it runs only on a filled
+   viewport and keeps it filled. The ablation lets a trim under-fill the
+   viewport and lock auto-paging, which TLC must reject. *)
+LiveWindowTrim ==
+  IF StrictViewportFill
+  THEN
+    ( /\ viewportFilled
+      /\ viewportFilled' = TRUE
+      /\ trimmed' = TRUE
+      /\ suppressAutoEarlier' = suppressAutoEarlier
+      /\ autoFillStage' = 0
+      /\ UNCHANGED <<mode, atEnd, scrollTop, anchorHeld, landingHeld, readerLeftEnd,
+                     lastPinMode, lastAutoLoadMode, trackPressed, dragging, pressOnView, pressInGutter,
+                     hasMore, collapsed, cleared>> )
+  ELSE
+    ( /\ viewportFilled' = FALSE
+      /\ trimmed' = TRUE
+      /\ suppressAutoEarlier' = hasMore
+      /\ autoFillStage' = 0
+      /\ UNCHANGED <<mode, atEnd, scrollTop, anchorHeld, landingHeld, readerLeftEnd,
+                     lastPinMode, lastAutoLoadMode, trackPressed, dragging, pressOnView, pressInGutter,
+                     hasMore, collapsed, cleared>> )
+
+(* Automatic earlier-page fill: runs only while older history remains, the
+   viewport is under-filled and the cascade guard is released. Bounded by
+   autoFillStage; a progress step fills or exhausts, a stalled step keeps the
+   guard released. *)
+AutoFillEarlier ==
+  /\ CanAutoFillEarlier
+  /\ \E filledNext \in BOOLEAN :
+       \E moreNext \in BOOLEAN :
+         /\ viewportFilled' = filledNext
+         /\ hasMore' = moreNext
+         /\ autoFillStage' = autoFillStage + 1
+         /\ trimmed' = FALSE
+         /\ UNCHANGED <<mode, atEnd, scrollTop, anchorHeld, landingHeld, readerLeftEnd,
+                        lastPinMode, lastAutoLoadMode, trackPressed, dragging, pressOnView, pressInGutter,
+                        suppressAutoEarlier, collapsed, cleared>>
+
+ToggleCollapsed ==
+  /\ collapsed' = ~collapsed
+  /\ UNCHANGED <<mode, atEnd, scrollTop, anchorHeld, landingHeld, readerLeftEnd,
+                 lastPinMode, lastAutoLoadMode, trackPressed, dragging, pressOnView, pressInGutter,
+                 hasMore, cleared, viewportFilled, suppressAutoEarlier, trimmed, autoFillStage>>
+
+ClearConversation ==
+  /\ cleared' = TRUE
+  /\ hasMore' = FALSE
+  /\ suppressAutoEarlier' = TRUE
+  /\ trimmed' = FALSE
+  /\ autoFillStage' = 0
+  /\ UNCHANGED <<mode, atEnd, scrollTop, anchorHeld, landingHeld, readerLeftEnd,
+                 lastPinMode, lastAutoLoadMode, trackPressed, dragging, pressOnView, pressInGutter,
+                 collapsed, viewportFilled>>
 
 (* Scrollbar press classification: trackPressed and dragging both come from
    isScrollbarTrackPress; a press on a margin or child is not a track press. *)
@@ -195,7 +314,8 @@ PointerDown(onView, inGutter) ==
   /\ trackPressed' = IsTrackPress(onView, inGutter)
   /\ dragging' = IsTrackPress(onView, inGutter)
   /\ UNCHANGED <<mode, atEnd, scrollTop, anchorHeld, landingHeld, readerLeftEnd,
-                 lastPinMode, lastAutoLoadMode>>
+                 lastPinMode, lastAutoLoadMode,
+                 hasMore, collapsed, cleared, viewportFilled, suppressAutoEarlier, trimmed, autoFillStage>>
 
 TrackDragLeavesEnd ==
   /\ dragging = TRUE
@@ -207,7 +327,8 @@ TrackDragLeavesEnd ==
   /\ anchorHeld' = FALSE
   /\ landingHeld' = FALSE
   /\ readerLeftEnd' = TRUE
-  /\ UNCHANGED <<lastPinMode, lastAutoLoadMode, trackPressed, pressOnView, pressInGutter>>
+  /\ UNCHANGED <<lastPinMode, lastAutoLoadMode, trackPressed, pressOnView, pressInGutter,
+                 hasMore, collapsed, cleared, viewportFilled, suppressAutoEarlier, trimmed, autoFillStage>>
 
 (* Session or component reset: a fresh scroll view starts following the end. *)
 Reset ==
@@ -223,6 +344,13 @@ Reset ==
   /\ dragging' = FALSE
   /\ pressOnView' = FALSE
   /\ pressInGutter' = FALSE
+  /\ hasMore' = TRUE
+  /\ collapsed' = FALSE
+  /\ cleared' = FALSE
+  /\ viewportFilled' = TRUE
+  /\ suppressAutoEarlier' = FALSE
+  /\ trimmed' = FALSE
+  /\ autoFillStage' = 0
 
 NormalNext ==
   \/ ContentArrives
@@ -236,6 +364,11 @@ NormalNext ==
   \/ AnchorDisclosure
   \/ ClearDisclosureAnchor
   \/ AutoLoadEarlier
+  \/ HistoryRewrite
+  \/ LiveWindowTrim
+  \/ AutoFillEarlier
+  \/ ToggleCollapsed
+  \/ ClearConversation
   \/ (\E onView \in BOOLEAN : \E inGutter \in BOOLEAN : PointerDown(onView, inGutter))
   \/ TrackDragLeavesEnd
 
@@ -273,12 +406,23 @@ I5_TrackPressSafety ==
   /\ trackPressed => (pressOnView /\ pressInGutter)
   /\ dragging => trackPressed
 
+(* An under-filled viewport with older history remaining, not collapsed and
+   not cleared, never stays locked by the post-rewrite cascade guard. *)
+NoUnderfilledQuiescentLock ==
+  hasMore /\ ~collapsed /\ ~cleared /\ ~viewportFilled => ~suppressAutoEarlier
+
+(* A live window trim never leaves the viewport under-filled. *)
+TrimPreservesViewportFill ==
+  trimmed => viewportFilled
+
 AllSafe ==
   /\ I1_LayoutPinOnlyFollowing
   /\ I2_AutoLoadOnlyWhenAllowed
   /\ I3_ReadingNeverAtEnd
   /\ I4_UserScrollNeverStolen
   /\ I5_TrackPressSafety
+  /\ NoUnderfilledQuiescentLock
+  /\ TrimPreservesViewportFill
 
 (* ===========================================================================
    Reachability probes (negations so TLC's counterexample is the witness)

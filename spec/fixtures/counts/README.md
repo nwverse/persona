@@ -193,6 +193,8 @@ Who replays it:
 
 - each client's reducer from steps 8 to 10 of the plan, through its adapter (keep, replace, lose, drop as above), and
   none of them writes this file;
+- the shared Rust core's `counts_views` replay (#52479), and its C11, host JNI and ArkTS host tests. They compare
+  the complete `then` object. A tie on both epoch and revision keeps the first payload, even with a later `as_of`;
 - the hub, for the restart cases (`TestTheHubReplaysTheRestartCases` in `server/internal/hub/counts_view_test.go`): a
   hub that just restarted sends a device that connects no `counts` message and still lists every kept manager in its
   roster, so each `restarted` case's `then` keeps its `given`; and when a manager connects again and tells its view,

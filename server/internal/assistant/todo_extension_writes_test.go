@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -18,7 +19,7 @@ import (
 func TestTodoWritesFromAnExtension(t *testing.T) {
 	e := newTodoEnv(t, nil)
 	e.f.setSessions("box", proto.Session{SessionID: "s1", Title: "迁移 Agent"})
-	var made struct{ Todo Todo }
+	var made struct{ Todo todobook.Todo }
 	w := e.doExt("ats", "POST", "/api/v1/todos", `{"title":"发 1.3 版"}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("create as an extension: %d %s", w.Code, w.Body)

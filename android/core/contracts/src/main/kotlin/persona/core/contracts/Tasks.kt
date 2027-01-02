@@ -889,6 +889,8 @@ data class FeedResponse(
      * does. Null: the hub did not say (an older one, another conversation, or a later page).
      */
     @SerialName("pending_plan_ids") val pendingPlanIds: List<String>? = null,
+    /** Source-authoritative feed timeline display metadata returned when `timeline_meta=1` is requested (#37328). */
+    @SerialName("timeline_entries") val timelineEntries: List<persona.core.contracts.generated.TimelineEntryMeta> = emptyList(),
 ) {
     companion object {
         /**
@@ -906,7 +908,13 @@ class TodosEvent : ServerEvent
 
 @KeepGeneratedSerializer
 @Serializable(with = AssistantFeedEventSerializer::class)
-data class AssistantFeedEvent(val conversation: String = "", val item: FeedItem, val manager: String? = null) : ServerEvent
+data class AssistantFeedEvent(
+    val conversation: String = "",
+    val item: FeedItem,
+    val manager: String? = null,
+    /** Source-authoritative timeline metadata pushed alongside live feed updates when supported. */
+    @SerialName("timeline_entries") val timelineEntries: List<persona.core.contracts.generated.TimelineEntryMeta> = emptyList(),
+) : ServerEvent
 
 /** The conversation's server-sorted tray changed (`{"type":"assistant_tray","conversation":"<id>","tray":{...}}`, #25810). */
 @KeepGeneratedSerializer

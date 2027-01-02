@@ -1855,3 +1855,83 @@ export function fetchMetricPointsPage(
 ): Promise<OkrPage<OkrMetricPoint>> {
   return fetchOkrIdPage<OkrMetricPoint>(directionId, { metric_id: metricId }, opts, normalizePoint);
 }
+
+// GET /modules/task-workspace/okr/overview is the manager-scoped, all-directions summary. It lists only active
+// directions with OKR enabled; per-direction notes, observations and task details are never included.
+
+export interface OkrOverviewKeyResult {
+  id: string;
+  title: string;
+  /** Optional free-form scale, e.g. "6 of 10". */
+  scale?: string;
+  status?: OkrKRStatus;
+}
+
+export interface OkrOverviewItem {
+  direction_id: string;
+  direction_name: string;
+  objective: string;
+  key_results: OkrOverviewKeyResult[];
+  updated_at?: string;
+  legacy_changed: boolean;
+}
+
+export interface OkrOverviewResponse {
+  items: OkrOverviewItem[];
+}
+
+function normalizeOverviewKeyResult(raw: unknown): OkrOverviewKeyResult | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Record<string, unknown>;
+  const id = asString(item.id);
+  const title = asString(item.title);
+  if (!id || !title) return null;
+  const status = asString(item.status);
+  return {
+    id,
+    title,
+    ...(asString(item.scale) ? { scale: asString(item.scale) } : {}),
+    ...(OKR_STATUSES.has(status as OkrKRStatus) ? { status: status as OkrKRStatus } : {}),
+  };
+}
+
+function normalizeOverviewItem(raw: unknown): OkrOverviewItem | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Record<string, unknown>;
+  const directionId = asString(item.direction_id);
+  const directionName = asString(item.direction_name);
+  if (!directionId) return null;
+  const keyResults = Array.isArray(item.key_results)
+    ? item.key_results
+        .map(normalizeOverviewKeyResult)
+        .filter((kr): kr is OkrOverviewKeyResult => kr !== null)
+    : [];
+  const updatedAt = asString(item.updated_at);
+  return {
+    direction_id: directionId,
+    direction_name: directionName || directionId,
+    objective: asString(item.objective),
+    key_results: keyResults,
+    ...(updatedAt ? { updated_at: updatedAt } : {}),
+    legacy_changed: item.legacy_changed === true,
+  };
+}
+
+export async function fetchDirectionOkrOverview(
+  opts: WorkspaceRequestOptions = {},
+): Promise<OkrOverviewItem[]> {
+  const res = await api<Partial<OkrOverviewResponse>>(
+    `${PREFIX}/okr/overview`,
+    {
+      headers: managerHeaders(opts.manager),
+      signal: opts.signal,
+      dedupe: false,
+      isAuthContextCurrent: authFence(opts.owner),
+    },
+  );
+  return Array.isArray(res.items)
+    ? res.items
+        .map(normalizeOverviewItem)
+        .filter((item): item is OkrOverviewItem => item !== null)
+    : [];
+}

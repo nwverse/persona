@@ -83,8 +83,6 @@ func (l *listLocal) BotsChanged(ofBots map[string]proto.BotRef) {
 func (*listLocal) Flush()                         {}
 func (*listLocal) PublishChats(map[string]string) {}
 func (*listLocal) PublishBotHomes(*BotHomes)      {}
-func (*listLocal) Preview(text string) string     { return text }
-func (*listLocal) LauncherModelLimit() int        { return 200 }
 
 // itemHub is the other end of a bridge on the fake bots: it takes the bridge's cards and answers the n-th one (from 0)
 // with answer.
@@ -154,7 +152,7 @@ func (h *itemHub) run() (stop func()) {
 	go func() { _ = peer.Serve(ctx, hubEnd) }()
 	go func() {
 		defer close(ended)
-		b := NewBridge(&orcart.Client{MetaPath: h.bots.Fake.MetaPath}, bridgeEnd, h.local, logf)
+		b := NewBridge(&orcart.Client{MetaPath: h.bots.Fake.MetaPath}, bridgeEnd, testBridgeDeps(h.local, h.local), logf)
 		_ = b.Run(ctx, "test", "instance", 20*time.Millisecond, 20*time.Millisecond, 30*time.Millisecond)
 	}()
 	stop = sync.OnceFunc(func() { cancel(); _ = hubEnd.Close(); <-ended })
@@ -419,7 +417,7 @@ func TestOrcaItemWords(t *testing.T) {
 // answerBridge is a bridge on the fake bots with nothing listed, and one question waiting for its answer to go out.
 func answerBridge(t *testing.T, o *orcaisotest.Bots) (*Bridge, *orcaItemAsk, proto.OrcaBotItem) {
 	t.Helper()
-	b := NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, nil, startLocal{}, t.Logf)
+	b := NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, nil, startDeps(), t.Logf)
 	a := &orcaItemAsk{bot: orcaisotest.BotID}
 	b.bots.asks = map[string]*orcaItemAsk{"q": a}
 	return b, a, proto.OrcaBotItem{ItemID: orcaisotest.BotItemUID, Number: 1, Title: "Find latency wins",
@@ -465,7 +463,7 @@ func (l *pausedItemStore) KeepBotQuestions(kept []orcawire.BotQuestion) {
 func TestOrcaItemAnswerSendIsAwaited(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		local := &pausedItemStore{resume: make(chan struct{})}
-		b := NewBridge(&orcart.Client{MetaPath: t.TempDir() + "/absent"}, nil, local, t.Logf)
+		b := NewBridge(&orcart.Client{MetaPath: t.TempDir() + "/absent"}, nil, testBridgeDeps(local, local), t.Logf)
 		answer := &orcawire.BotAnswer{Chat: orcaisotest.BotHome, Words: "Yes", Card: "orcaitem_1"}
 		b.bots.asks = map[string]*orcaItemAsk{"q": {retryAt: b.now(), answer: answer}}
 		ctx, cancel := context.WithCancel(t.Context())

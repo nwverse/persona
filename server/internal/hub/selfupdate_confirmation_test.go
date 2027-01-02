@@ -215,7 +215,7 @@ func TestClientCompatibilityCannotConvertAutomaticAttempt(t *testing.T) {
 	if _, err := updater.Check(t.Context()); err != nil || !updater.WantsAuto() {
 		t.Fatal("compatible update not scheduled", err)
 	}
-	setSessions(server.machines[0], proto.Session{SessionID: "busy", Status: proto.StatusWorking})
+	setSessions(server.reg().MachinesNow()[0], proto.Session{SessionID: "busy", Status: proto.StatusWorking})
 	notified := make(chan struct{}, 1)
 	updater.Notify = func(string, string) { notified <- struct{}{} }
 	go updater.Install(t.Context(), true)

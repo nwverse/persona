@@ -21,6 +21,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
@@ -411,7 +412,7 @@ func TestVisualEvidencePrivacyGateFailClosed(t *testing.T) {
 	needsRecordingModule(t)
 	pngBytes := visualTestPNG(t)
 
-	runBlockedCase := func(t *testing.T, st Store, setup func(t *testing.T, s *Service, f *fakeHub, todo *Todo, ask *acceptance.Ask)) {
+	runBlockedCase := func(t *testing.T, st Store, setup func(t *testing.T, s *Service, f *fakeHub, todo *todobook.Todo, ask *acceptance.Ask)) {
 		t.Helper()
 		s, f, todo, _, _ := conclusionServiceOn(t, st, true)
 		f.setLocale(string(i18n.En))
@@ -444,7 +445,7 @@ func TestVisualEvidencePrivacyGateFailClosed(t *testing.T) {
 			CostOfWaiting: "Waits.",
 			MachineID:     "box",
 			SessionID:     "s1",
-			Options: []DecisionOption{
+			Options: []todobook.DecisionOption{
 				{Label: "Approve", LeadsTo: "Continues."},
 				{Label: "Hold", LeadsTo: "Waits."},
 			},
@@ -455,7 +456,7 @@ func TestVisualEvidencePrivacyGateFailClosed(t *testing.T) {
 					{Label: "Preuploaded private", ImgKey: "img_v3_pre_private01"},
 				},
 				Metrics: []acceptance.VisualMetricRow{{Metric: "Private metric", Before: "10", After: "20", Delta: "+10"}},
-				Links:   []visualLink{{Label: "Private preview", URL: "https://preview.example.com/private"}},
+				Links:   []todobook.VisualLink{{Label: "Private preview", URL: "https://preview.example.com/private"}},
 			},
 		}
 		setup(t, s, f, &cur, &ask)
@@ -479,8 +480,8 @@ func TestVisualEvidencePrivacyGateFailClosed(t *testing.T) {
 	}
 
 	t.Run("health space", func(t *testing.T) {
-		runBlockedCase(t, nil, func(_ *testing.T, _ *Service, _ *fakeHub, todo *Todo, _ *acceptance.Ask) {
-			todo.Spaces = append(todo.Spaces, TodoSpace{MachineID: "box", Space: SpaceHealth})
+		runBlockedCase(t, nil, func(_ *testing.T, _ *Service, _ *fakeHub, todo *todobook.Todo, _ *acceptance.Ask) {
+			todo.Spaces = append(todo.Spaces, todobook.TodoSpace{MachineID: "box", Space: SpaceHealth})
 		})
 	})
 
@@ -522,7 +523,7 @@ func TestVisualEvidencePrivacyGateFailClosed(t *testing.T) {
 		})
 
 		cur := todoNow(s, todo.ID)
-		cur.Spaces = append(cur.Spaces, TodoSpace{MachineID: "box", Space: "qa-vis-redact"})
+		cur.Spaces = append(cur.Spaces, todobook.TodoSpace{MachineID: "box", Space: "qa-vis-redact"})
 		ask := acceptance.Ask{
 			AskedAt:       time.Now().UTC(),
 			Conclusion:    true,
@@ -534,7 +535,7 @@ func TestVisualEvidencePrivacyGateFailClosed(t *testing.T) {
 			CostOfWaiting: "Waits.",
 			MachineID:     "box",
 			SessionID:     "s1",
-			Options: []DecisionOption{
+			Options: []todobook.DecisionOption{
 				{Label: "Approve", LeadsTo: "Continues."},
 				{Label: "Hold", LeadsTo: "Waits."},
 			},
@@ -545,7 +546,7 @@ func TestVisualEvidencePrivacyGateFailClosed(t *testing.T) {
 					{Label: "Preuploaded private", ImgKey: "img_v3_pre_private01"},
 				},
 				Metrics: []acceptance.VisualMetricRow{{Metric: "Private metric", Before: "10", After: "20", Delta: "+10"}},
-				Links:   []visualLink{{Label: "Private preview", URL: "https://preview.example.com/private"}},
+				Links:   []todobook.VisualLink{{Label: "Private preview", URL: "https://preview.example.com/private"}},
 			},
 		}
 		if changed := s.prepareVisualEvidence(context.Background(), cur, &ask); changed {
@@ -563,7 +564,7 @@ func TestVisualEvidencePrivacyGateFailClosed(t *testing.T) {
 	})
 
 	t.Run("exitPolicy matches sensitive visual evidence text", func(t *testing.T) {
-		runBlockedCase(t, nil, func(_ *testing.T, s *Service, f *fakeHub, _ *Todo, _ *acceptance.Ask) {
+		runBlockedCase(t, nil, func(_ *testing.T, s *Service, f *fakeHub, _ *todobook.Todo, _ *acceptance.Ask) {
 			s.noInfoTag = false
 			f.mu.Lock()
 			f.infoTag = `{"categories":["finance"]}`
@@ -572,7 +573,7 @@ func TestVisualEvidencePrivacyGateFailClosed(t *testing.T) {
 	})
 
 	t.Run("justMeNow private turn on task agent", func(t *testing.T) {
-		runBlockedCase(t, nil, func(_ *testing.T, s *Service, _ *fakeHub, _ *Todo, _ *acceptance.Ask) {
+		runBlockedCase(t, nil, func(_ *testing.T, s *Service, _ *fakeHub, _ *todobook.Todo, _ *acceptance.Ask) {
 			s.meetingHooks().JustMeSent("box", "s1")
 			s.meetingHooks().JustMeStarted("box", "s1", true, false)
 		})
@@ -667,7 +668,7 @@ func TestVisualEvidenceRemoteWorkspaceContainment(t *testing.T) {
 		}
 		// Even if an agent were bound on hubMachine, visualEvidenceRoot must remain mandatory.
 		hubBoundTodo := cur
-		hubBoundTodo.Agents = []TodoAgent{{MachineID: hubMachine, SessionID: "s_hub", Cwd: "/tmp"}}
+		hubBoundTodo.Agents = []todobook.TodoAgent{{MachineID: hubMachine, SessionID: "s_hub", Cwd: "/tmp"}}
 		ask := acceptance.Ask{
 			VisualEvidence: &acceptance.VisualEvidence{
 				Screenshots: []acceptance.VisualScreenshot{{Label: "Bypass attempt", Path: "/tmp/outside-root.png", MachineID: hubMachine}},
@@ -713,7 +714,7 @@ func TestVisualEvidencePostAskPreparedNoDataRace(t *testing.T) {
 		Reason:        "Race test decision?",
 		Recommend:     "Ship",
 		CostOfWaiting: "None.",
-		Options: []DecisionOption{
+		Options: []todobook.DecisionOption{
 			{Label: "Ship", LeadsTo: "Ships."},
 			{Label: "Hold", LeadsTo: "Holds."},
 		},
@@ -965,7 +966,7 @@ func TestVisualEvidenceValidationAndSecurityNegativeCases(t *testing.T) {
 			Reason:        "Approve visual security verification?",
 			Recommend:     "Approve",
 			CostOfWaiting: "Paused.",
-			Options: []DecisionOption{
+			Options: []todobook.DecisionOption{
 				{Label: "Approve", LeadsTo: "Continues."},
 				{Label: "Reject", LeadsTo: "Stops."},
 			},
@@ -977,7 +978,7 @@ func TestVisualEvidenceValidationAndSecurityNegativeCases(t *testing.T) {
 					{Label: "Fake PNG", Path: "fake.png"},
 				},
 				// Defense-in-depth: unsafe links directly injected onto acceptance.Ask must be stripped at render time.
-				Links: []visualLink{
+				Links: []todobook.VisualLink{
 					{Label: "Bad JS", URL: "javascript:alert(1)", Kind: "preview"},
 					{Label: "Good Preview", URL: "https://preview.example.com/ok", Kind: "preview"},
 				},
@@ -1050,7 +1051,7 @@ func TestVisualEvidenceValidationAndSecurityNegativeCases(t *testing.T) {
 			Reason:        "Ship despite slow image upload?",
 			Recommend:     "Ship",
 			CostOfWaiting: "Waits.",
-			Options: []DecisionOption{
+			Options: []todobook.DecisionOption{
 				{Label: "Ship", LeadsTo: "Ships."},
 				{Label: "Hold", LeadsTo: "Holds."},
 			},
@@ -1165,9 +1166,9 @@ func TestVisualEvidenceCardComponentAndByteCapStress(t *testing.T) {
 			Status: "improved",
 		}
 	}
-	links := make([]visualLink, 6)
+	links := make([]todobook.VisualLink, 6)
 	for i := range links {
-		links[i] = visualLink{
+		links[i] = todobook.VisualLink{
 			Label: "Preview artifact " + string(rune('1'+i)),
 			URL:   "https://preview.example.com/artifact/" + string(rune('1'+i)),
 			Kind:  "preview",
@@ -1185,7 +1186,7 @@ func TestVisualEvidenceCardComponentAndByteCapStress(t *testing.T) {
 		Recommend:      "Approve full rollout",
 		CostOfWaiting:  "Keeps release branch frozen until owner approves.",
 		Link:           "https://code.example.com/team/repo/-/merge_requests/999",
-		Options: []DecisionOption{
+		Options: []todobook.DecisionOption{
 			{Label: "Approve full rollout", LeadsTo: "Ships redesigned views and enables feature flag globally."},
 			{Label: "Canary 10% first", LeadsTo: "Enables redesigned views for internal beta cohort first."},
 			{Label: "Request visual polish", LeadsTo: "Returns task to agent with spacing adjustment notes."},
@@ -1238,9 +1239,9 @@ func TestVisualEvidenceExtremeChineseAndLongLinkFitsMaxBytes(t *testing.T) {
 			Status: "improved",
 		}
 	}
-	links := make([]visualLink, 4)
+	links := make([]todobook.VisualLink, 4)
 	for i := range links {
-		links[i] = visualLink{
+		links[i] = todobook.VisualLink{
 			Label: "在线交互预览与录屏回放链接" + string(rune('一'+i)),
 			URL:   "https://preview.example.com/zh-artifact/" + string(rune('1'+i)) + "?tab=comparison&build=20261202",
 			Kind:  "recording",
@@ -1258,7 +1259,7 @@ func TestVisualEvidenceExtremeChineseAndLongLinkFitsMaxBytes(t *testing.T) {
 		Recommend:      "立即全量发布新版看板",
 		CostOfWaiting:  "暂缓拍板将推迟明日早间核心指标看板上线。",
 		Link:           longLink,
-		Options: []DecisionOption{
+		Options: []todobook.DecisionOption{
 			{Label: "立即全量发布新版看板", LeadsTo: "向全部用户开放新版图表与指标卡片，同步关闭旧版入口。"},
 			{Label: "先灰度 10% 观察一天", LeadsTo: "仅对内部测试组开启新版看板，24 小时后复盘决定。"},
 			{Label: "打回调整移动端样式", LeadsTo: "保持旧版不变，并让 Agent 按意见微调移动端字号与留白。"},
@@ -1312,7 +1313,7 @@ func TestVisualEvidenceM2bBatchCompatibilityAndLegacyIdentity(t *testing.T) {
 		Reason:        "Ship routine refactor?",
 		Recommend:     "Ship",
 		CostOfWaiting: "Low.",
-		Options: []DecisionOption{
+		Options: []todobook.DecisionOption{
 			{Label: "Ship", LeadsTo: "Ships."},
 			{Label: "Wait", LeadsTo: "Waits."},
 		},
@@ -1332,7 +1333,7 @@ func TestVisualEvidenceM2bBatchCompatibilityAndLegacyIdentity(t *testing.T) {
 	if batchRecommendEligible(todos[1], &visualAsk) {
 		t.Fatal("decision with visual_evidence must be excluded from M2b batch auto-collapse")
 	}
-	if got, grant := batchIneligibleReasonKey(todos[1], &visualAsk), batchIneligibleReasonKey(todos[1], &acceptance.Ask{Recommend: "Allow", Options: []DecisionOption{{Label: "Allow", GrantsExecute: true}}}); got != "assistant-reports.batch_reason_visual_evidence" || grant != "assistant-reports.execution_confirm_in_app" {
+	if got, grant := batchIneligibleReasonKey(todos[1], &visualAsk), batchIneligibleReasonKey(todos[1], &acceptance.Ask{Recommend: "Allow", Options: []todobook.DecisionOption{{Label: "Allow", GrantsExecute: true}}}); got != "assistant-reports.batch_reason_visual_evidence" || grant != "assistant-reports.execution_confirm_in_app" {
 		t.Fatalf("batchIneligibleReasonKey = %q and, for a grant, %q", got, grant)
 	}
 	if got := askRisk(legacyAsk, nil); got != assistantwire.OwnerAskRiskSafe {
@@ -1407,19 +1408,18 @@ func (s *todoImageReadStore) TodoImageContents(_ context.Context, todoID string)
 
 // attachTodoImages puts privately stored bytes on the fixture's to-do, as CreateTodo does.
 func attachTodoImages(s *Service, todoID string, png []byte, count int) {
-	s.todos.mu.Lock()
-	defer s.todos.mu.Unlock()
-	cur := s.todos.todos[todoID]
-	if cur == nil {
+	if _, ok := s.book().Resident(todoID); !ok {
 		return
 	}
-	cur.Images = nil
-	cur.ImageData = map[string][]byte{}
-	for i := 0; i < count; i++ {
-		id := "todo-img-" + string(rune('a'+i))
-		cur.Images = append(cur.Images, TodoImage{ID: id, Mime: "image/png", Name: "capture-" + string(rune('a'+i)) + ".png", Size: len(png)})
-		cur.ImageData[id] = png
-	}
+	bookEditFull(s, todoID, func(cur *todobook.Todo) {
+		cur.Images = nil
+		cur.ImageData = map[string][]byte{}
+		for i := 0; i < count; i++ {
+			id := "todo-img-" + string(rune('a'+i))
+			cur.Images = append(cur.Images, todobook.TodoImage{ID: id, Mime: "image/png", Name: "capture-" + string(rune('a'+i)) + ".png", Size: len(png)})
+			cur.ImageData[id] = png
+		}
+	})
 }
 
 func todoImageDecisionAsk() acceptance.Ask {
@@ -1433,7 +1433,7 @@ func todoImageDecisionAsk() acceptance.Ask {
 		AskedAt:    time.Now().UTC(),
 		MachineID:  "box",
 		SessionID:  "s1",
-		Options: []DecisionOption{
+		Options: []todobook.DecisionOption{
 			{Label: "Approve", LeadsTo: "Ships."},
 			{Label: "Hold", LeadsTo: "Waits."},
 		},
@@ -1587,9 +1587,7 @@ func TestPrepareDecisionTodoImagesKeepsWireViewClean(t *testing.T) {
 	png := visualTestPNG(t)
 	s, _, todo, _, _ := conclusionService(t, true)
 	attachTodoImages(s, todo.ID, png, 1)
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Images[0].Name = "/home/owner/private/capture.png"
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Images[0].Name = "/home/owner/private/capture.png" })
 	a := todoImageDecisionAsk()
 	s.prepareDecisionTodoImages(todoNow(s, todo.ID), &a)
 	if got := a.VisualEvidence.Screenshots[0].Label; got != "capture.png" {

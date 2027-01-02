@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/askround/askroundwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -82,8 +82,8 @@ func TestPersistSkipChecksTheRecordedResolution(t *testing.T) {
 	}{
 		{"saved", skipOutcomeStub{matched: true, kept: &skip}, nil},
 		{"write failed", skipOutcomeStub{err: writeFailed}, writeFailed},
-		{"different occurrence", skipOutcomeStub{kept: &skip}, askround.ErrInteractionIDReused},
-		{"withdrawal without skip", skipOutcomeStub{matched: true}, askround.ErrInteractionIDReused},
+		{"different occurrence", skipOutcomeStub{kept: &skip}, askroundwire.ErrInteractionIDReused},
+		{"withdrawal without skip", skipOutcomeStub{matched: true}, askroundwire.ErrInteractionIDReused},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := PersistSkip(t.Context(), tc.store, ix, skip, "", time.Second); !errors.Is(err, tc.want) {

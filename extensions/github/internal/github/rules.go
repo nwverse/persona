@@ -522,6 +522,10 @@ func (c *Connector) describeCI(ctx context.Context, n notification, run ciRun, m
 		}
 	}
 	t.Context = ciContext(repo, run.branch, pr, n.Subject.Title)
+	if pr > 0 {
+		t.Tags = append(t.Tags, connector.Tag{Key: connector.TagExternalObject,
+			Value: fmt.Sprintf("%s/pull/%d", n.Repository.HTMLURL, pr)})
+	}
 	return t, &ciMeta{repo: repo, branch: run.branch, pr: pr, checked: time.Now()}, nil
 }
 
@@ -573,7 +577,9 @@ func (c *Connector) followUpCI(ctx context.Context) bool {
 				}
 				st.dirty = true
 			case check.failed.at.After(t.At):
+				// News the user has not seen, even if they read the item's notification: GitHub sent none of this run.
 				t.At, t.Last = check.failed.at, check.failed.at.UTC().Format(time.RFC3339)
+				t.Read = false
 				t.Preview = check.failed.workflow + " workflow run failed for " + m.branch + " branch" // as GitHub titles its notification
 				t.Context = ciContext(m.repo, m.branch, m.pr, t.Preview)
 				moved, st.dirty = true, true

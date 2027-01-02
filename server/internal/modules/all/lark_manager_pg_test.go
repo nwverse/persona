@@ -180,7 +180,7 @@ func startLark(t *testing.T) *larkManager {
 		t.Fatalf("writer lease: %v", err)
 	}
 	m.store.SetWriterLease(lease)
-	if err := m.store.PutSetting(t.Context(), "bots.feishu", extmgr.FeishuBotSettings{Enabled: true, Features: extmgr.BotFeatures{Main: true},
+	if err := m.store.PutSetting(t.Context(), "bots.feishu", extmgr.FeishuBotSettings{Enabled: true, Features: assistantwire.FeishuFeatures{Main: true},
 		Owner:      &extmgr.BotOwner{OpenID: "ou_owner", ChatID: "oc_owner", At: time.Unix(1, 0).UTC()},
 		TopicChats: []extmgr.BotChat{{ChatID: "oc_group"}}}); err != nil {
 		t.Fatal(err)

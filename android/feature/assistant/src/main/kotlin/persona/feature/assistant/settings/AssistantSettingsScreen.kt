@@ -271,7 +271,6 @@ private fun AssistantSettingsDetails(
         onOpenTaskTrust = { scope.launch { controller.loadTaskTrust() }; part = SettingsPart.TaskTrust },
         onOpenDirectionNotes = { scope.launch { controller.loadLeaders() }; part = SettingsPart.DirectionNotes },
         onOpenRepositories = { scope.launch { controller.loadRepositories() }; part = SettingsPart.Repositories },
-        onReadonlyMode = { mode -> scope.launch { val _ = controller.setReadonlyMode(mode) } },
         onStartRequestedTasks = { on -> scope.launch { val _ = controller.setStartRequestedTasks(on) } },
         onDeliveryGate = { gate -> scope.launch { val _ = controller.setDeliveryGate(gate) } },
         onAcceptLandingGuard = { guard, on ->

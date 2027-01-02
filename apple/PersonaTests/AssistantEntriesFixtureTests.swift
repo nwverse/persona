@@ -59,13 +59,17 @@ final class AssistantEntriesFixtureTests: XCTestCase {
         let data = try Data(contentsOf: Self.repo.appending(path: "spec/fixtures/entries/cases.json"))
         let fixture = try JSON.decoder.decode(Fixture.self, from: data)
         XCTAssertEqual(fixture.version, 1)
-        XCTAssertGreaterThanOrEqual(fixture.cases.count, 13)
+        XCTAssertGreaterThanOrEqual(fixture.cases.count, 64)
         for c in fixture.cases {
             let i = c.input
             let now = try XCTUnwrap(JSON.parseDate(i.now), c.name)
             let got = AssistantEntries.split(conversation: i.conversation, main: i.main, todos: i.todos, sessions: i.sessions,
                                              interactions: i.interactions, plans: i.plans, feed: i.feed, now: now,
-                                             views: i.views ?? [:])
+                                             views: i.views ?? [:], messageWaits: { card in
+                // The action bar consults TasksStore for dismissals too. Fixtures have no local Inbox or Later override.
+                AssistantEntries.messageWaits(card) &&
+                    TasksStore.messageState(card, inbox: nil, sentHere: false, refused: false) == .open
+            })
             let expectedVerify = c.expected.web_verify ?? []
             let expectedNeeds = c.expected.needs_you.filter { !expectedVerify.contains($0) }
             XCTAssertEqual(got.needsYou.map(\.id), expectedNeeds, "\(c.name): needs you")

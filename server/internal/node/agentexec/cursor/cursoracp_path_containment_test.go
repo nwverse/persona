@@ -110,16 +110,7 @@ func TestPathStrictlyWithinDirSymlinksAndNonexistentTargets(t *testing.T) {
 }
 
 func TestCursorACPAutoApproveSymlinkWorkspace(t *testing.T) {
-	// Serial (mutates package-level read-only probe callbacks restored on cleanup).
-	origPath, origBash, origCmd := PathAllowedProbe, LocalBashProbe, LocalCommandProbe
-	t.Cleanup(func() {
-		PathAllowedProbe, LocalBashProbe, LocalCommandProbe = origPath, origBash, origCmd
-	})
-	PathAllowedProbe = func(_, _, _ string, _ bool) bool { return true }
-	LocalBashProbe = func(_, _, _, _ string) bool { return false }
-	LocalCommandProbe = func(_ string, name string, args []string, _ string, _ bool) bool {
-		return name == "pwd" || (name == "git" && len(args) > 0 && args[0] == "status")
-	}
+	policy := &cursorTestReadonlyPolicy{allowAllPaths: true, commands: "symlink-workspace"}
 
 	home := t.TempDir()
 	realRepo, aliasRepo, _, _ := setupCursorSymlinkFixture(t)
@@ -159,12 +150,12 @@ func TestCursorACPAutoApproveSymlinkWorkspace(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := cursorACPAutoApprove(proto.ModeDefault, tc.toolName, tc.toolInput, tc.cwd, home); got != tc.want {
+			if got := cursorACPAutoApprove(proto.ModeDefault, tc.toolName, tc.toolInput, tc.cwd, home, policy); got != tc.want {
 				t.Fatalf("cursorACPAutoApprove(default, %q, %s, cwd=%q) = %v, want %v", tc.toolName, string(tc.toolInput), tc.cwd, got, tc.want)
 			}
 		})
 	}
-	if cursorACPAutoApprove(proto.ModeDefault, "Read", mustJSON(map[string]string{"file_path": "~/escape_deep/../secret.txt"}), realRepo, realRepo) {
+	if cursorACPAutoApprove(proto.ModeDefault, "Read", mustJSON(map[string]string{"file_path": "~/escape_deep/../secret.txt"}), realRepo, realRepo, policy) {
 		t.Fatal("cursorACPAutoApprove allowed Read via ~/escape_deep/../secret.txt")
 	}
 }

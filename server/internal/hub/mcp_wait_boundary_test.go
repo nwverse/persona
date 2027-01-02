@@ -182,7 +182,7 @@ func TestMCPWaitSettingsFieldsCrossManagerHubBoundary(t *testing.T) {
 	manager := assistant.New(assistant.Options{
 		Hub: permissionTestHub{assistantLink{h}}, Devices: mcpWaitTestDevices{},
 	})
-	if owner := h.machineOwner("computer"); owner != assistantwire.AssistantID {
+	if owner := h.reg().MachineOwner("computer"); owner != assistantwire.AssistantID {
 		t.Fatalf("machine owner = %q", owner)
 	}
 	if !h.managerCan(assistantwire.AssistantID, assistantwire.CapabilityMCPWait) {

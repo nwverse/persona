@@ -123,7 +123,7 @@ func startedTask(t *testing.T, h *Hub) Todo {
 
 // runTurn makes s1 work and then stop with text as its last words.
 func runTurn(h *Hub, text string) {
-	m := h.byID["box"]
+	m := h.reg().MachineByID("box")
 	sess := func(status, text string) proto.Session {
 		return proto.Session{SessionID: "s1", Cwd: "/code/app", Agent: "claude", Status: status, LastText: text, UpdatedAt: time.Now()}
 	}
@@ -287,7 +287,7 @@ func TestTaskDoneSkipAndCheck(t *testing.T) {
 	h, _ := newTaskHub(t)
 	stubJudge(t, h, http.StatusOK, `{"verdict":"waiting","reason":"等审核"}`)
 	todo := startedTask(t, h)
-	h.byID["box"].setSessions([]proto.Session{{SessionID: "s1", Cwd: "/code/app", Agent: "claude", Status: proto.StatusIdle,
+	h.reg().MachineByID("box").setSessions([]proto.Session{{SessionID: "s1", Cwd: "/code/app", Agent: "claude", Status: proto.StatusIdle,
 		LastText: "已提交，等待审核", UpdatedAt: time.Now()}})
 	handler := h.routes()
 	type doneCheck struct {
@@ -324,7 +324,7 @@ func TestTaskDoneSkipAndCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Its agent works and stops: no receipt, no judgment (it is no task of a conversation).
-	m := h.byID["box"]
+	m := h.reg().MachineByID("box")
 	s2 := func(status string) proto.Session {
 		return proto.Session{SessionID: "s2", Cwd: "/code/app", Agent: "claude", Status: status, LastText: "做完了", UpdatedAt: time.Now()}
 	}
@@ -427,7 +427,7 @@ func TestTaskInterruptedByAPIError(t *testing.T) {
 		t.Fatalf("sends = %v", sends)
 	}
 
-	m := h.byID["box"]
+	m := h.reg().MachineByID("box")
 	m.setSessions([]proto.Session{{SessionID: "s1", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, LastText: cut, UpdatedAt: time.Now()}})
 	if line := taskLine(h, todo); !strings.Contains(line, "在做") {
 		t.Fatalf("state after 继续 = %q", line)
@@ -451,7 +451,7 @@ func TestTaskInterruptedByAPIError(t *testing.T) {
 func TestTaskContinueRefusedOrNotNeeded(t *testing.T) {
 	h, tn := newTaskHub(t)
 	todo := startedTask(t, h)
-	m := h.byID["box"]
+	m := h.reg().MachineByID("box")
 	m.setSessions([]proto.Session{{SessionID: "s1", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, UpdatedAt: time.Now()}})
 	mux := h.routes()
 	if w := retryReq(h, mux, todo.ID); w.Code != http.StatusOK {

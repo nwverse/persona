@@ -86,15 +86,14 @@ func TestTaskReviewIsRecordedByTheSupervisorsModel(t *testing.T) {
 	if _, err := runJSON(t, s, "conv1", "todo_create", map[string]any{"title": "发版会不会拖"}); err != nil {
 		t.Fatal(err)
 	}
-	var concern Todo
-	s.todos.mu.Lock()
-	for _, c := range s.todos.todos {
+	var concern todobook.Todo
+	for _, c := range s.book().TreeRows() {
 		if c.ID != todo.ID {
 			c.Kind, c.Origin = db.KindConcern, "conv1"
-			concern = copyTodoLocked(c)
+			bookEditRow(s, c.ID, func(x *todobook.Todo) { x.Kind, x.Origin = db.KindConcern, "conv1" })
+			concern = c
 		}
 	}
-	s.todos.mu.Unlock()
 	if concern.ID == "" {
 		t.Fatal("no concern recorded")
 	}

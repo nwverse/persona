@@ -188,6 +188,9 @@ internal fun rememberChatPageRequests(key: SessionKey, chrome: ChatChromeBinding
         passedUpFrom(conversations, sessionList, key, chrome.mutes, askers, asked, openedState.value)
     }
     val decisions = remember(assistantChat, requests, taps, allRequests, key, taskKeys, taskTodos, sessionList, passedUpFrom) {
+        if (persona.core.data.ProjectionAdapters.enabled && assistantChat && taskTodos.isNotEmpty()) {
+            persona.core.data.ProjectionAdapters.decisionCards(taskTodos, chrome.leaderConversations, session?.manager)
+        }
         if (!assistantChat) emptyList() else toDecideCards(
             // Own cards come from the unfiltered home list: side-folded or task-homed requests must still surface in
             // To Decide instead of being dropped by the page/task filter applied to `requests` (review P1).
@@ -245,11 +248,14 @@ internal class ChatPageRequests(
  * belongs to that side's chat alone. The parent's page is covered while a side's chat is open, so a card never shows twice.
  */
 internal fun chatPageCards(cards: List<Interaction>, key: SessionKey, taskKeys: Set<SessionKey>, sideFold: Boolean,
-    sidePage: Boolean): List<Interaction> = when {
-    !sideFold -> cards.filter { it.homeKey == key || it.homeKey in taskKeys }
-    sidePage -> cards.filter { it.sessionKey == key || it.sideHome == key }
-        .map { if (it.sessionKey == key && it.fromSide) it.onOwnPage() else it }
-    else -> cards.filter { it.homeKey == key && it.foldedSide.isNullOrBlank() || it.homeKey in taskKeys }
+    sidePage: Boolean): List<Interaction> {
+    if (persona.core.data.ProjectionAdapters.enabled && cards.isNotEmpty()) persona.core.data.ProjectionAdapters.cardRoutes(cards, sideFold)
+    return when {
+        !sideFold -> cards.filter { it.homeKey == key || it.homeKey in taskKeys }
+        sidePage -> cards.filter { it.sessionKey == key || it.sideHome == key }
+            .map { if (it.sessionKey == key && it.fromSide) it.onOwnPage() else it }
+        else -> cards.filter { it.homeKey == key && it.foldedSide.isNullOrBlank() || it.homeKey in taskKeys }
+    }
 }
 
 private fun Interaction.onOwnPage() = copy(foldedUnder = null, foldedAs = null)
@@ -588,10 +594,15 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
     }
     val plainMainChat = LocalNativeTemplateStore.current?.state?.collectAsStateWithLifecycle()?.value?.plainMainChat == true &&
         renderStyle == ChatRenderStyle.Assistant
+    val feedTimelineEntriesMap by (tasks?.feedTimelineEntries ?: remember {
+        kotlinx.coroutines.flow.MutableStateFlow(emptyMap<String, List<persona.core.contracts.generated.TimelineEntryMeta>>())
+    }).collectAsStateWithLifecycle()
+    val feedTimelineEntries = feedTimelineEntriesMap[key.sessionId].orEmpty()
     val replyModelProjection = remember(assistantPresentation, search.selected, resolvedJumpItem, feed, tasks, taskPlans, taskTodos,
         taskCardProjection, renderStyle, inlineRecords, nestedSubagents, viewedStrips, modelChanges, places, snapshot.hasOlder,
         earliest, openWork, collaborationRoles, session?.requestedModel, session?.modelPick, session?.agent, session?.launcher,
-        session?.model, session?.modelFallback, session?.reportedModels, snapshot.loading, snapshot.error, plainMainChat) {
+        session?.model, session?.modelFallback, session?.reportedModels, snapshot.loading, snapshot.error, plainMainChat,
+        backgroundFolding, feedTimelineEntries) {
         val base = searchVisibleLines(assistantPresentation.foreground, search.selected?.itemId ?: resolvedJumpItem)
             .let {
                 when {
@@ -601,7 +612,13 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
                     else -> persona.core.domain.tasks.AssistantLines.lines(it,
                         persona.core.domain.tasks.SentToAgents.shown(feed), earliest = earliest)
                 }
-            }.let { if (plainMainChat) filterPlainMainChatLines(it) else it }
+            }
+            .let {
+                if (renderStyle.compactToolSummary && backgroundFolding?.unified == true) {
+                    persona.core.domain.tasks.coalesceBackgroundLines(it, backgroundFolding, feedTimelineEntries)
+                } else it
+            }
+            .let { if (plainMainChat) filterPlainMainChatLines(it) else it }
             .let { persona.core.domain.lines.Subagents.withNested(it, nestedSubagents) }
             .let { persona.core.domain.lines.ChildSessionCards.lines(it, places, !snapshot.hasOlder, openWork) }
             // The strip of what a turn's work looked at is Glass's, as iOS draws it (#4339 C9); Brief and Board keep their lines.

@@ -11,7 +11,9 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/localpath"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
+	pathgate "github.com/nwverse/persona/server/internal/node/secgate/paths"
 	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -61,14 +63,14 @@ func (n *Node) filePack(ctx context.Context, p proto.FilePackRequest) (*proto.Fi
 	if identity.TransferSecretPath(filepath.ToSlash(asked)) {
 		return nil, errTransferSecret(shown)
 	}
-	real, err := n.realPath(filelocal.AbsLocal(asked))
+	real, err := n.pathGuard().RealPath(filelocal.AbsLocal(asked))
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, errNotFound(shown)
 		}
 		return nil, explainDenied(asked, n.home, err)
 	}
-	if err := n.offLimitsResolved(real); err != nil {
+	if err := n.pathGuard().OffLimitsResolved(real); err != nil {
 		return nil, err
 	}
 	if identity.TransferSecretPath(filepath.ToSlash(real)) { // a link with an innocent name to a key
@@ -84,7 +86,7 @@ func (n *Node) filePack(ctx context.Context, p proto.FilePackRequest) (*proto.Fi
 	switch {
 	case st.Mode().IsRegular():
 		return n.packFile(ctx, asked, real, st)
-	case st.IsDir() && (isHome(fold(real), n.home) || filepath.Dir(real) == real || n.home != "" && isHomeUnder(real, n.home)):
+	case st.IsDir() && (n.pathGuard().IsHome(real) || filepath.Dir(real) == real || n.home != "" && isHomeUnder(real, n.home)):
 		return nil, fmt.Errorf("%s holds the whole home folder: name a folder in it", shown)
 	case st.IsDir():
 		return n.packDir(ctx, asked, real)
@@ -94,8 +96,8 @@ func (n *Node) filePack(ctx context.Context, p proto.FilePackRequest) (*proto.Fi
 
 // isHomeUnder: dir is a folder above the home (the home is in it).
 func isHomeUnder(dir, home string) bool {
-	for _, h := range []string{home, realHome(home)} {
-		if h != "" && strings.HasPrefix(fold(filepath.Clean(h)), fold(filepath.Clean(dir))+"/") {
+	for _, h := range []string{home, localpath.RealHome(home)} {
+		if h != "" && strings.HasPrefix(identity.FoldName(filepath.ToSlash(filepath.Clean(h))), identity.FoldName(filepath.ToSlash(filepath.Clean(dir)))+"/") {
 			return true
 		}
 	}
@@ -105,7 +107,7 @@ func isHomeUnder(dir, home string) bool {
 // packFile hashes a file to send as it is; a file that changes while it is read is refused (try again).
 func (n *Node) packFile(ctx context.Context, asked, real string, info os.FileInfo) (*proto.FilePack, error) {
 	if identity.InICloud(real) {
-		return nil, errICloud
+		return nil, pathgate.ErrICloud
 	}
 	return workspace.PackFile(ctx, asked, real, info, func(err error) error {
 		return explainDenied(asked, n.home, err)
@@ -118,7 +120,7 @@ func (n *Node) packDir(ctx context.Context, asked, real string) (*proto.FilePack
 	if name == "" || name == "." || name == string(filepath.Separator) {
 		name = "folder"
 	}
-	return workspace.PackDir(ctx, packBase(), asked, real, name, filelocal.CleanUploadNameForOS(name, runtime.GOOS == "windows"), filelocal.CopyMaxFiles, filelocal.CopyMaxBytes, n.offLimitsResolved, func(err error) error {
+	return workspace.PackDir(ctx, packBase(), asked, real, name, filelocal.CleanUploadNameForOS(name, runtime.GOOS == "windows"), filelocal.CopyMaxFiles, filelocal.CopyMaxBytes, n.pathGuard().OffLimitsResolved, func(err error) error {
 		return explainDenied(asked, n.home, err)
 	})
 }

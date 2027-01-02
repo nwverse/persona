@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // Assistant Profile › Agent Follow-Up (#7005): the web's Settings › Assistant "Starting tasks" and "Agent follow-up"
@@ -263,7 +264,7 @@ import SwiftUI
     /// the page had and says why.
     func set(_ change: Change) async {
         guard let api = writer, var shown = state, !saving.contains(change.field) else { return }
-        if Self.unifiedPermissionTier(in: shown) != nil {
+        if Self.unifiedPermissionTier(in: shown) != nil || shown.permissionPolicy != nil {
             switch change {
             case .defaultPermission, .orchestrationPolicy:
                 return
@@ -302,7 +303,7 @@ import SwiftUI
     /// only asks first (`autonomousConfirmShown`); stepping down from it saves at once. An older hub still on the retired
     /// `model_led` shows Guided, and choosing Guided there writes `guided`.
     func chooseOrchestrationPolicy(_ policy: String) async {
-        guard let s = state, Self.unifiedPermissionTier(in: s) == nil,
+        guard let s = state, Self.unifiedPermissionTier(in: s) == nil, s.permissionPolicy == nil,
               let current = s.orchestrationPolicy,
               policy != current, AgentFollowUpText.orchestrationPolicies.contains(policy),
               !saving.contains(.orchestrationPolicy), !autonomousConfirmShown else { return }
@@ -344,12 +345,15 @@ struct DefaultPermissionsSettingsSection: View {
     }
 }
 
-/// The direction title menu's destination: exactly the section in Settings › Agent, not a direction-specific override.
+/// The direction title menu's destination: the unified Permissions home (the 4-block 3+1 page when the
+/// server projects a canonical policy, the existing sections on older hubs).
 struct DefaultPermissionsView: View {
+    @State private var model = AgentPermissionsModel()
+
     var body: some View {
-        SettingsForm { DefaultPermissionsSettingsSection() }
+        SettingsForm { AgentPermissionsSections(injectedModel: model) }
             .themedGroupedPage()
-            .detailTitle(String(localized: "Default Permissions"))
+            .detailTitle(model.policySupported ? PermissionPolicyCopy.permissionsTitle : String(localized: "Default Permissions"))
             .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -464,7 +468,10 @@ enum AgentFollowUpText {
 /// Assistant Profile › Agent Follow-Up: how Persona starts the work it hands out, who follows it up, how it tidies up,
 /// and what it does with unhelpful session names.
 struct AgentFollowUpView: View {
-    @State private var page = AgentFollowUpModel()
+    /// The page's state; a test or preview may inject an already loaded model.
+    var injectedModel: AgentFollowUpModel? = nil
+    @State private var ownPage = AgentFollowUpModel()
+    private var page: AgentFollowUpModel { injectedModel ?? ownPage }
     /// The owner dismissed the one-time "Model-led was retired" notice on this device (#29028); nothing goes to the hub.
     @StoredValue("assistant.orchestrationNotice.modelLedRetiredSeen") private var modelLedRetiredNoticeSeen = false
     /// The menu whose Custom… is being typed, and what is typed.
@@ -596,33 +603,49 @@ struct AgentFollowUpView: View {
         }
     }
 
+    /// Automation is a read-only derived display of the server's permission state. Every write lives in the
+    /// Permissions home; this section only shows what Permissions already decided and links there.
     @ViewBuilder private func orchestrationSection(_ s: APIClient.AssistantState) -> some View {
-        if let tier = AgentFollowUpModel.unifiedPermissionTier(in: s) {
-            let tierTitle = AgentPermissionCopy.modeTitle(UnifiedPermissionTier.normalize(tier).rawValue)
+        let summary = PermissionAutomationSummary(projection: s.permissionPolicy, migration: s.permissionMigration,
+                                                  legacyOrchestrationPolicy: s.orchestrationPolicy)
+        if summary.hasPolicy {
             Section {
-                NavigationLink { DefaultPermissionsView() } label: {
-                    HStack(spacing: Theme.Space.s) {
-                        ThemedIcon(Theme.Icon.supervised)
+                permissionsLinkRow(title: PermissionPolicyCopy.automationSummaryTitle,
+                                   value: summary.presetTitle,
+                                   detail: PermissionPolicyCopy.automationSummaryDetail)
+                if let title = summary.automationTierTitle, let detail = summary.automationTierDetail {
+                    readOnlyAutomationRow(title: PermissionPolicyCopy.automationRulesTitle, value: title,
+                                          detail: detail, id: "followup-automation-tier")
+                    if let rules = summary.automationRulesSummary {
+                        Text(rules)
+                            .font(Theme.Font.caption)
                             .foregroundStyle(.secondary)
-                        VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                            Text("Task Orchestration")
-                                .font(Theme.Font.body)
-                                .foregroundStyle(.primary)
-                                .lineLimit(2)
-                            Text("Managed by Permission level in Settings → Permissions [Agent Permissions]")
-                                .font(Theme.Font.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer(minLength: 0)
-                        Text(tierTitle)
-                            .font(Theme.Font.secondary)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .accessibilityIdentifier("followup-orchestration-policy-unified")
-
+                if let title = summary.externalTierTitle, let detail = summary.externalTierDetail {
+                    readOnlyAutomationRow(title: PermissionPolicyCopy.externalInputTitle, value: title,
+                                          detail: detail, id: "followup-external-tier")
+                    if let actions = summary.externalAllowedActionsSummary {
+                        Text(actions)
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                ForEach(AgentFollowUpText.PromptSlim.allCases.filter { $0.value(in: s) != nil }, id: \.self) { which in
+                    promptSlimRow(which, s)
+                }
+            } footer: {
+                Text("Prompt options are independent of Task Orchestration and always use what you saved.")
+            }
+        } else if let tier = AgentFollowUpModel.unifiedPermissionTier(in: s) {
+            let tierTitle = AgentPermissionCopy.modeTitle(UnifiedPermissionTier.normalize(tier).rawValue)
+            Section {
+                permissionsLinkRow(title: String(localized: "Task Orchestration"),
+                                   value: tierTitle,
+                                   detail: String(localized: "Managed by Permission level in Settings → Permissions [Agent Permissions]"),
+                                   identifier: "followup-orchestration-policy-unified")
                 ForEach(AgentFollowUpText.PromptSlim.allCases.filter { $0.value(in: s) != nil }, id: \.self) { which in
                     promptSlimRow(which, s)
                 }
@@ -631,25 +654,12 @@ struct AgentFollowUpView: View {
             }
         } else if let policy = s.orchestrationPolicy, !policy.isEmpty {
             let shown = AgentFollowUpText.displayedPolicy(policy)
+            let label = PermissionPolicyCopy.legacyOrchestrationLabel(shown)
             Section {
-                Picker(selection: Binding(get: { shown }, set: { value in
-                    // An older hub's model_led shows as Guided; choosing Guided there writes guided.
-                    guard value != policy, AgentFollowUpText.orchestrationPolicies.contains(value) else { return }
-                    Task { await page.chooseOrchestrationPolicy(value) }
-                })) {
-                    if !AgentFollowUpText.orchestrationPolicies.contains(shown) {
-                        Text(shown).lineLimit(1).tag(shown)
-                    }
-                    ForEach(AgentFollowUpText.orchestrationPolicies, id: \.self) { option in
-                        Text(AgentFollowUpText.orchestrationPolicyLabel(option)).lineLimit(1).tag(option)
-                    }
-                } label: {
-                    Label { Text("Task Orchestration").lineLimit(1) } icon: { ThemedIcon(Theme.Icon.supervised) }
-                }
-                .pickerStyle(.menu)
-                .disabled(page.saving.contains(.orchestrationPolicy))
-                .accessibilityIdentifier("followup-orchestration-policy")
-
+                permissionsLinkRow(title: PermissionPolicyCopy.legacyOrchestrationTitle,
+                                   value: label,
+                                   detail: PermissionPolicyCopy.automationManagedInPermissions,
+                                   identifier: "followup-orchestration-policy-unified")
                 if s.orchestrationPolicyNotice == AgentFollowUpText.modelLedRetiredNotice && !modelLedRetiredNoticeSeen {
                     VStack(alignment: .leading, spacing: Theme.Space.s) {
                         Text("Model-led was retired, and what it did is now part of Full Autonomy. This hub was on Model-led, so it now uses Guided. Turn on Full Autonomy if you want Persona to handle more on its own.")
@@ -661,7 +671,6 @@ struct AgentFollowUpView: View {
                     }
                     .accessibilityIdentifier("followup-orchestration-notice")
                 }
-
                 ForEach(AgentFollowUpText.PromptSlim.allCases.filter { $0.value(in: s) != nil }, id: \.self) { which in
                     promptSlimRow(which, s)
                 }
@@ -669,6 +678,58 @@ struct AgentFollowUpView: View {
                 Text("Prompt options are independent of Task Orchestration and always use what you saved.")
             }
         }
+    }
+
+    private func permissionsLinkRow(title: String, value: String?, detail: String,
+                                    identifier: String = "followup-orchestration-policy-unified") -> some View {
+        NavigationLink { DefaultPermissionsView() } label: {
+            HStack(spacing: Theme.Space.s) {
+                ThemedIcon(Theme.Icon.supervised)
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                    Text(title)
+                        .font(Theme.Font.body)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Text(detail)
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                if let value {
+                    Text(value)
+                        .font(Theme.Font.secondary)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .layoutPriority(1)
+                }
+            }
+        }
+        .accessibilityIdentifier(identifier)
+    }
+
+    private func readOnlyAutomationRow(title: String, value: String, detail: String, id: String) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+            HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
+                Text(title)
+                    .font(Theme.Font.body)
+                Spacer(minLength: 0)
+                Text(value)
+                    .font(Theme.Font.secondary)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
+                    .lineLimit(2)
+            }
+            Text(detail)
+                .font(Theme.Font.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier(id)
     }
 
     @ViewBuilder private func promptSlimRow(_ which: AgentFollowUpText.PromptSlim, _ s: APIClient.AssistantState) -> some View {

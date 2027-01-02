@@ -13,14 +13,19 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 )
 
 // renameWorktree targets a listed host container, including one with no Agents.
 func (n *Node) renameWorktree(ctx context.Context, kind, workspace, name string) error {
 	name = strings.Join(strings.Fields(name), " ")
-	if workspace == "" || name == "" || utf8.RuneCountInString(name) > maxLabel {
-		return fmt.Errorf("worktree and a name of 1 to %d characters are required", maxLabel)
+	if workspace == "" || name == "" || utf8.RuneCountInString(name) > scan.MaxLabel {
+		return fmt.Errorf("worktree and a name of 1 to %d characters are required", scan.MaxLabel)
 	}
 	if rt, runtime, err := n.worktreeRuntime(ctx, kind); runtime { // an engine runtime's workspace: its title
 		if err != nil {
@@ -28,17 +33,17 @@ func (n *Node) renameWorktree(ctx context.Context, kind, workspace, name string)
 		}
 		return n.runtimeRenameWorkspace(ctx, rt, workspace, name)
 	}
-	h, err := n.hostOfKind(kind)
+	h, err := n.browser().HostOfKind(kind, n.defaultKind)
 	if err != nil {
 		return err
 	}
 	org, ok := h.(host.Organizer)
 	if !ok {
-		return unsupported(h)
+		return termhost.Unsupported(h)
 	}
 	launch, ok := h.(host.Launcher)
 	if !ok {
-		return unsupported(h)
+		return termhost.Unsupported(h)
 	}
 	spaces, err := launch.Spaces(ctx)
 	if err != nil {
@@ -58,7 +63,7 @@ func (n *Node) renameWorktree(ctx context.Context, kind, workspace, name string)
 
 // renameSpace renames a workspace (what the phone calls a space) in the host it is in (spaceOrganizer) and returns the
 // name it shows now: a named herdr session's with the session in front (sessionLabel, #2196), which the hub keys pins
-// and to-do links by; on the own herdr server never the home space's label (ordinarySpaceLabel), and the home space
+// and to-do links by; on the own herdr server never the home space's label (scan.OrdinarySpaceLabel), and the home space
 // itself is not renamed (home_space_rename, herdrHost.RenameSpace). An engine runtime's space (Paseo's project, by its
 // id or one of its workspaces') is renamed in the runtime (runtimeworkspaces_manage.go).
 func (n *Node) renameSpace(ctx context.Context, workspaceID, name string) (string, error) {
@@ -80,7 +85,7 @@ func (n *Node) renameSpace(ctx context.Context, workspaceID, name string) (strin
 		if session, _ := herdr.SplitID(workspaceID); session != "" {
 			return classic.SessionLabel(session, strings.TrimPrefix(name, session+classic.SessionLabelSep)), nil
 		}
-		return ordinarySpaceLabel(name), nil
+		return scan.OrdinarySpaceLabel(name), nil
 	}
 	return name, nil
 }
@@ -113,7 +118,7 @@ func (n *Node) spaceOrganizer(ctx context.Context, space string) (host.Organizer
 	}
 	if !terminal && def != "" {
 		// in the request's language by its code (the hub words it: rpc-errors.space_gone)
-		return nil, refusal("space_gone", i18n.T(i18n.Default, "rpc-errors.space_gone"), nil)
+		return nil, sessionexec.Refusal("space_gone", i18n.T(i18n.Default, "rpc-errors.space_gone"), nil)
 	}
 	return hostCap[host.Organizer](n)
 }
@@ -152,7 +157,7 @@ func (n *Node) renameSession(ctx context.Context, id string, tab, title *string)
 		if name == "" || !live || a.TabID == "" {
 			return fmt.Errorf("the tab can only be renamed while the session runs in a terminal")
 		}
-		org, _, err := paneCap[host.Organizer](n, a.PaneID)
+		org, _, err := scan.PaneCap[host.Organizer](n.hosts, a.PaneID)
 		if err != nil {
 			return err
 		}
@@ -223,22 +228,21 @@ func (c codexCLI) renameThread(ctx context.Context, id, home, thread, title stri
 func (c agyCLI) renameTitle(ctx context.Context, id, title string, a host.Agent, _ bool) (bool, error) {
 	conversation := c.n.agyConversation(id, a.PaneID)
 	rootDir := c.n.agyRootKnownFor(conversation)
-	h := c.n.runtimes.agyPaneRenameConn(conversation, rootDir, c.n.agyDataRoot())
-	if h == nil || h.peer == nil {
+	h, gen := c.n.runtimes.AgyPaneRenameConn(conversation, rootDir, c.n.agyDataRoot())
+	if h == nil || h.Peer() == nil {
 		return true, fmt.Errorf("%w: Antigravity rename requires a linked conversation and companion", host.ErrUnsupported)
 	}
 	runtimeID := cmp.Or(c.n.agyPrefixForRoot(rootDir), agyAgent+"-") + conversation
-	gen := h.currentProfileGen()
 	callCtx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 	defer cancel()
 	var out json.RawMessage
-	if err := h.peer.Call(callCtx, "session.rename", map[string]any{"session_id": runtimeID, "title": title}, &out); err != nil {
-		if !isRPCError(err) {
-			err = fmt.Errorf("%s: %w", h.label(), err)
+	if err := h.Peer().Call(callCtx, "session.rename", map[string]any{"session_id": runtimeID, "title": title}, &out); err != nil {
+		if !runtimeextras.IsRPCError(err) {
+			err = fmt.Errorf("%s: %w", h.Label(), err)
 		}
 		return true, err
 	}
-	if c.n.runtimes.setSessionManualTitleAtGen(h, runtimeID, gen, true, title) {
+	if c.n.runtimes.SetSessionManualTitleAtGen(h, runtimeID, gen, true, title) {
 		c.n.publishSessionsSoon()
 	}
 	return true, nil
@@ -253,10 +257,10 @@ func (c plainCLI) renameTitle(ctx context.Context, id, title string, a host.Agen
 		if kind == "" {
 			kind = "claude"
 		}
-		if err := c.n.checkPaneFor(ctx, a.PaneID, kind, sendOpts{}); err != nil {
+		if err := c.n.terminalInput().Check(ctx, a.PaneID, c.n.cli(kind), inputwire.SendOptions{}); err != nil {
 			return true, err
 		}
-		return true, c.n.prompt(ctx, a.PaneID, "/rename "+title)
+		return true, c.n.terminalInput().Prompt(ctx, a.PaneID, "/rename "+title)
 	}
 	return false, nil
 }
@@ -282,7 +286,7 @@ func (n *Node) renameObservedTab(ctx context.Context, id, tab, expected, name st
 	}
 	org, ok := h.(host.Organizer)
 	if !ok || h.Kind() != host.Herdr && h.Kind() != host.HerdrCore {
-		return unsupported(h)
+		return termhost.Unsupported(h)
 	}
 	layout, err := h.Snapshot(ctx)
 	if err != nil {
@@ -302,7 +306,7 @@ func (n *Node) renameObservedTab(ctx context.Context, id, tab, expected, name st
 // if it is renamed again meanwhile; one whose process ends first is dropped (#5866).
 func (n *Node) retitle(id, title string) error {
 	titles := n.books().Titles()
-	path := func() string { return n.transcriptPath(id) }
+	path := func() string { return n.TranscriptPath(id) }
 	current := func() (<-chan struct{}, bool) {
 		ref, ok := n.Assistants().Current(id)
 		if !ok {

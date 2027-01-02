@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/localport"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/preview"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/streams"
@@ -175,8 +176,8 @@ type previewTab struct {
 	// bridge, streamID and tabID bind the active tab to the preview input bridge (input_bridge.go). streamID is
 	// preview.open's stream/session id and tabID is the tab label bound in WebRTC signaling.
 	bridge   *previewInputBridge
-	streamID string
-	tabID    string
+	streamID nodeproto.PreviewSessionID
+	tabID    nodeproto.PreviewTabID
 
 	featPNG            bool
 	frameGen           uint64
@@ -275,7 +276,7 @@ func (host *Host) Open(ctx context.Context, params json.RawMessage, mux *streams
 	if err != nil {
 		return nil, &rpc.Error{Code: "invalid_argument", Message: err.Error()}
 	}
-	p.Tab = tab
+	p.Tab = string(tab)
 	if p.Path == "" || p.Path[0] != '/' {
 		p.Path = "/" + p.Path
 	}
@@ -304,7 +305,7 @@ func (host *Host) Open(ctx context.Context, params json.RawMessage, mux *streams
 		host.release(logf)
 		return nil, &rpc.Error{Code: "browser_failed", Message: err.Error()}
 	}
-	if _, err := host.bindPreviewTab(p.ID, p.Tab, t); err != nil {
+	if _, err := host.bindPreviewTab(nodeproto.PreviewSessionID(p.ID), tab, t); err != nil {
 		t.close()
 		host.release(logf)
 		return nil, &rpc.Error{Code: "failed", Message: err.Error()}

@@ -38,7 +38,7 @@ func TestTurnReports(t *testing.T) {
 	report(turns.Started("c1", agentexec.TurnInput{})) // taken into it
 	report(turns.Ended("c1"))
 	report(HeldInput("c1", InputNamed("held-1", "")))
-	report(QueuedInput("c1", InputNamed("", "wake-1")))
+	report(queuedInput("c1", InputNamed("", "wake-1")))
 	want := []string{
 		`{"session_id":"c1","ended":true}`,
 		`{"session_id":"c1","client_msg_id":"app-1","process":"P","turn":1}`,

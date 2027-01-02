@@ -186,7 +186,7 @@ func TestOrcaAsyncQuestionRechecksBeforeSending(t *testing.T) {
 			const id = orcaisotest.CodexID
 			o, j := asyncChat(t)
 			j.Write("choice", asyncMessage("Which route?"))
-			b := NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, nil, chatsLocal{}, t.Logf)
+			b := NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, nil, chatsDeps(), t.Logf)
 			p, err := (&chatJournal{c: b.c, orca: id}).asyncQuestion(t.Context())
 			if err != nil || len(p.questions) != 1 {
 				t.Fatalf("missing question: %v", err)

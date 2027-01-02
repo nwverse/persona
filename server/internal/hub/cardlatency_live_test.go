@@ -62,7 +62,7 @@ func TestLiveCardLatency(t *testing.T) {
 
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "lab", Name: "lab"})
-	h.byID["lab"] = m
+	h.reg().PutMachine("lab", m)
 	h2nR, h2nW := io.Pipe()
 	n2hR, n2hW := io.Pipe()
 	peer := rpc.New("h", h2nW)

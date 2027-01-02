@@ -202,7 +202,8 @@ func TestBotMentionWindowSelection(t *testing.T) {
 		{"group", false, true, []int{10, 100}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			msgs := historyConv("g", 110, recentStart(110, time.Minute), time.Minute, 10)
+			now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+			msgs := historyConv("g", 110, now.Add(-134*time.Minute), time.Minute, 10)
 			src := positionalSource("g", msgs, 10)
 			src.info.HistoryPageLimit = 90
 			if tc.bot {
@@ -212,6 +213,7 @@ func TestBotMentionWindowSelection(t *testing.T) {
 			m := msgs[100]
 			src.anchors[m.At.Year()] = append(src.anchors[m.At.Year()], history.HistoryAnchor{Chat: "g", Position: m.Position, At: m.At, Mention: true})
 			ht := newHistoryTest(t, src)
+			pinWindowFixture(ht, now)
 			ht.cfg.Sources[0].PageLimit = 0
 			configureMentions(t, ht, tc.ignore, 0)
 			ht.plan(true, nil)

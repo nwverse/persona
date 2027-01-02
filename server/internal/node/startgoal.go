@@ -8,6 +8,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -48,16 +51,16 @@ func (n *Node) checkStartGoal(goal, kind, hostKind, resume, prompt string) error
 	case goal == "":
 		return nil
 	case strings.TrimSpace(prompt) == "":
-		return refusal(proto.CodeStartGoalUnsupported, goalNoPrompt, nil)
+		return sessionexec.Refusal(proto.CodeStartGoalUnsupported, goalNoPrompt, nil)
 	case utf8.RuneCountInString(goal) > proto.StartGoalMax:
-		return refusal(proto.CodeStartGoalUnsupported, goalTooLong, nil)
+		return sessionexec.Refusal(proto.CodeStartGoalUnsupported, goalTooLong, nil)
 	case resume != "":
-		return refusal(proto.CodeStartGoalUnsupported, goalResumed, nil)
+		return sessionexec.Refusal(proto.CodeStartGoalUnsupported, goalResumed, nil)
 	case kind != "claude" && kind != "codex": // Codex's goal: codex_start_goal.go
-		return refusal(proto.CodeStartGoalUnsupported, goalNotClaude, nil)
+		return sessionexec.Refusal(proto.CodeStartGoalUnsupported, goalNotClaude, nil)
 	}
-	if h := n.hosts.Get(hostKind); h != nil && !drivesScreen(h) { // botmux may hand /goal over as a plain message
-		return refusal(proto.CodeStartGoalUnsupported, goalScreenless, nil)
+	if h := n.hosts.Get(hostKind); h != nil && !termflow.DrivesScreen(h) { // botmux may hand /goal over as a plain message
+		return sessionexec.Refusal(proto.CodeStartGoalUnsupported, goalScreenless, nil)
 	}
 	return nil
 }
@@ -66,7 +69,7 @@ func (n *Node) checkStartGoal(goal, kind, hostKind, resume, prompt string) error
 // own (the first message's check may have spent most of its own); nothing when goal is empty. The caller holds the
 // session's typing lock while the command is typed, so no other message goes in between; unlock gives the lock back
 // as soon as the command is typed, and the answer is read without it, so the user's next message never waits on it.
-func (n *Node) goalAfterFirst(parent context.Context, id, pane, goal string, unlock func()) {
+func (n *Node) GoalAfterFirst(parent context.Context, id, pane, goal string, unlock func()) {
 	if goal == "" {
 		unlock()
 		return
@@ -99,7 +102,7 @@ func (n *Node) startGoalUnlocking(ctx context.Context, id, pane, goal string, un
 	defer release()
 	// The same look the ultracode switch takes first: never type into a dialog (Enter would answer it) or onto a
 	// draft in the box (the two would go as one message).
-	if err := n.checkPaneFor(ctx, pane, "claude", sendOpts{}); err != nil {
+	if err := n.terminalInput().Check(ctx, pane, n.cli("claude"), inputwire.SendOptions{}); err != nil {
 		n.logf("start %s: goal not set: the terminal is not ready for it: %v", id, err)
 		return false
 	}
@@ -109,9 +112,9 @@ func (n *Node) startGoalUnlocking(ctx context.Context, id, pane, goal string, un
 		return false
 	}
 	cmd := goalCommand(goal)
-	if err := n.prompt(ctx, pane, cmd); err != nil {
+	if err := n.terminalInput().Prompt(ctx, pane, cmd); err != nil {
 		n.logf("start %s: goal not typed: %v", id, err)
-		return deliveryRefusal(err) == nil // a refusal typed nothing; any other error may have typed it
+		return termflow.Botmux(botmuxRejection).Refusal(err) == nil // a refusal typed nothing; any other error may have typed it
 	}
 	n.execution().Input().Typed(pane, cmd)
 	release() // typed: another message may follow now, behind the command in Claude Code's own order

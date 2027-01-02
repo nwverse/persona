@@ -17,7 +17,7 @@ import (
 func TestWorktreeSnapshot(t *testing.T) {
 	repo := portRepo(t)
 	home := filepath.Dir(repo)
-	svc := New(new(State), home, filepath.Join(home, ".persona"), nil, false, testHost{})
+	svc := newTestService(new(State), home, filepath.Join(home, ".persona"), nil, false, testHost{})
 	ctx := context.Background()
 	expectedPath := filepath.Join(home, ".herdr", "worktrees", filepath.Base(repo), "review-fix-the-login-crash")
 	write := func(dir, name, body string) {

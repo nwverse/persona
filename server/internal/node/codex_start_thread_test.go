@@ -17,18 +17,22 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
-	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
+	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
 )
 
 func testCodexControlSocket(t *testing.T) (home, socket string) {
@@ -109,7 +113,7 @@ func TestCodexStartSettingsWithoutEffortOnSharedDaemon(t *testing.T) {
 		{name: "approval policy", key: "approvalPolicy", value: "never", flags: []string{"-a", "never"}},
 		{name: "bypass", key: "sandbox", value: "danger-full-access", flags: []string{"--yolo"}},
 		{name: "shared model with prompt fallback", key: "model", value: "example", execution: modelExecution{Model: "example", TaskInstructions: "Keep scope."}},
-		{name: "matching instructions", key: "developerInstructions", value: "Keep the task's scope.\nUse one closeout.", flags: []string{"-c", codexTaskConfig("Keep the task's scope.\nUse one closeout.")}, execution: modelExecution{TaskInstructions: "Keep the task's scope.\nUse one closeout."}},
+		{name: "matching instructions", key: "developerInstructions", value: "Keep the task's scope.\nUse one closeout.", flags: []string{"-c", codexterminal.TaskConfig("Keep the task's scope.\nUse one closeout.")}, execution: modelExecution{TaskInstructions: "Keep the task's scope.\nUse one closeout."}},
 		{name: "JSON instructions", key: "developerInstructions", value: "Keep scope.\nUse one closeout.", flags: []string{"-c", `developer_instructions="Keep scope.\nUse one closeout."`}},
 		{name: "literal instructions", key: "developerInstructions", value: "Keep scope.", flags: []string{"-c", "developer_instructions='Keep scope.'"}},
 		{name: "long config flag", key: "developerInstructions", value: "Keep scope.", flags: []string{"--config", "developer_instructions='Keep scope.'"}},
@@ -126,7 +130,7 @@ func TestCodexStartSettingsWithoutEffortOnSharedDaemon(t *testing.T) {
 				}
 				prompt = nodekit.TaskFallback("Review the change.", e.TaskInstructions)
 			}
-			s, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", append([]string{"codex"}, tc.flags...), e, prompt, "w1", "", "")
+			s, err := n.codexStarter().Launch(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", append([]string{"codex"}, tc.flags...), e, prompt, "w1", "", "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -166,7 +170,7 @@ func TestCodexStartRemoteSettingsStayOnServer(t *testing.T) {
 	n, _, cwd, rf, endpoint := codexStartSettingsFixture(t)
 	argv := []string{"codex", "--remote=" + endpoint, "--no-alt-screen", "-s", "read-only", "-a", "never", `--config=developer_instructions="Keep scope."`}
 	execution := modelExecution{Model: "example", Effort: "low", ServiceTier: "priority"}
-	session, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", argv, execution, "Review this.", "w1", "", "")
+	session, err := n.codexStarter().Launch(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", argv, execution, "Review this.", "w1", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +207,7 @@ func TestCodexStartThreadInheritsConfiguredSettings(t *testing.T) {
 				t.Fatal(err)
 			}
 			e := modelExecution{Execution: modelswitch.Execution{Effort: tc.effort, TaskInstructions: tc.instructions, CodexEffortFallback: proto.CodexFallbackNotify}}
-			if _, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex"}, e, "", "w1", "", ""); err != nil {
+			if _, err := n.codexStarter().Launch(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex"}, e, "", "w1", "", ""); err != nil {
 				t.Fatal(err)
 			}
 			if rf.Count("thread/start") != 0 || !slices.Equal(ran, []string{"codex"}) {
@@ -260,7 +264,7 @@ func TestCodexStartPaginatedWithoutEffortMaterializesSettings(t *testing.T) {
 					}
 				})
 			}
-			s, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex", "--yolo"}, modelExecution{}, "", "w1", "", "")
+			s, err := n.codexStarter().Launch(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex", "--yolo"}, modelExecution{}, "", "w1", "", "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -317,16 +321,16 @@ func TestCodexStartSettingsFallbackWithoutEffort(t *testing.T) {
 					}
 				})
 			}
-			argv := []string{"codex", "-s", "read-only", "-a", "never", "-c", codexTaskConfig("Keep scope.")}
+			argv := []string{"codex", "-s", "read-only", "-a", "never", "-c", codexterminal.TaskConfig("Keep scope.")}
 			e := modelExecution{Model: "example", TaskInstructions: "Keep scope.", CodexEffortFallback: proto.CodexFallbackNotify}
-			s, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", argv, e, "", "w1", "", "")
+			s, err := n.codexStarter().Launch(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", argv, e, "", "w1", "", "")
 			if unavailable == "ambiguous creation" {
 				if err == nil || len(f.trace("tab.create")) != 0 {
 					t.Fatalf("ambiguous creation reached terminal fallback: %v", err)
 				}
 				return
 			}
-			if err != nil || s == nil || !slices.Equal(ran, codexExecutionArgs(argv, e)) {
+			if err != nil || s == nil || !slices.Equal(ran, codexterminal.ExecutionArgs(argv, e.Execution)) {
 				t.Fatalf("safe terminal fallback: session=%+v argv=%q err=%v", s, ran, err)
 			}
 		})
@@ -560,7 +564,7 @@ func TestCodexStartsWithEffortOnSharedDaemon(t *testing.T) {
 				return
 			}
 			if tc.refuse {
-				if rpcCode(err) != proto.CodeCodexEffortTerminal || rf.Count("thread/unsubscribe") != 1 || rf.Count("turn/start") != 0 || len(f.trace("tab.create")) != 0 {
+				if runtimeextras.RPCCode(err) != proto.CodeCodexEffortTerminal || rf.Count("thread/unsubscribe") != 1 || rf.Count("turn/start") != 0 || len(f.trace("tab.create")) != 0 {
 					t.Fatalf("unexpected failed preparation: %v", err)
 				}
 				return
@@ -609,7 +613,7 @@ func TestCodexEffortFallbackWaitsForTaskCard(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"cx": argv})
 	n, f, cwd, _ := codexStartHerdr(t, 0)
 	p := map[string]any{"cwd": cwd, "launcher": "cx", "effort": "high", "prompt": "first", "codex_effort_fallback": proto.CodexFallbackNotify}
-	if _, err := request(t, n, "session.start", p); rpcCode(err) != proto.CodeCodexEffortTerminal || len(f.trace("tab.create", "pane.send_input")) != 0 {
+	if _, err := request(t, n, "session.start", p); runtimeextras.RPCCode(err) != proto.CodeCodexEffortTerminal || len(f.trace("tab.create", "pane.send_input")) != 0 {
 		t.Fatalf("start proceeded before notice: %v", err)
 	}
 	p["codex_effort_fallback"] = proto.CodexFallbackAnnounced
@@ -987,7 +991,7 @@ func TestCodexPreparedBackendLaunchFailureRecoveryAndFailClosed(t *testing.T) {
 				})
 			}
 			out, err := start(false)
-			if rpcCode(err) != want || strings.Contains(fmt.Sprint(err), remoteRaw) != stays {
+			if runtimeextras.RPCCode(err) != want || strings.Contains(fmt.Sprint(err), remoteRaw) != stays {
 				t.Fatalf("stays %v: answered %v, %v; want %s", stays, out, err, want)
 			}
 			if launch := workspaceCall(t, n, "inspect", req).Launch; launch != nil {
@@ -997,7 +1001,7 @@ func TestCodexPreparedBackendLaunchFailureRecoveryAndFailClosed(t *testing.T) {
 			rf.Reject = ""
 			rf.Mu.Unlock()
 			if stays { // its message never went in, so the session is no answer to a retry
-				if again, err := start(true); rpcCode(err) != proto.CodeWorkspaceSessionActive {
+				if again, err := start(true); runtimeextras.RPCCode(err) != proto.CodeWorkspaceSessionActive {
 					t.Fatalf("started again beside the session: %v, %v", again, err)
 				}
 				continue
@@ -1027,7 +1031,7 @@ func TestCodexPreparedBackendLaunchFailureRecoveryAndFailClosed(t *testing.T) {
 			}
 		})
 
-		_, err = n.startCodex(ctx, n.defaultHost().(host.Launcher), root, "codex", []string{"codex"}, modelExecution{Model: "example", Effort: "high"}, "fix", "w1", "", "")
+		_, err = n.codexStarter().Launch(ctx, n.defaultHost().(host.Launcher), root, "codex", []string{"codex"}, modelExecution{Model: "example", Effort: "high"}, "fix", "w1", "", "")
 		if err == nil {
 			t.Fatal("expected startCodex failure on adopted pane")
 		}
@@ -1123,7 +1127,7 @@ func TestCodexFirstMessageGoesOverItsOwnConnection(t *testing.T) {
 					})
 				}
 			})
-			s, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex"}, modelExecution{Model: "example"}, "Review the change.", "w1", "", "")
+			s, err := n.codexStarter().Launch(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex"}, modelExecution{Model: "example"}, "Review the change.", "w1", "", "")
 			took, sent := time.Since(typed), 0
 			for _, turn := range rf.Sent("turn/start") {
 				if turn["input"].([]any)[0].(map[string]any)["text"] == "Review the change." {
@@ -1132,7 +1136,7 @@ func TestCodexFirstMessageGoesOverItsOwnConnection(t *testing.T) {
 			}
 			if tc.over == "" || tc.over == "none of them" { // with several there is nothing to wait for
 				// The thread has no rollout here, so nobody can tell whether it was used: it stays, and is named.
-				if rpcCode(err) != proto.CodeAgentStartStalled || !strings.Contains(err.Error(), remoteRaw) || sent != 0 || (took < wait) != (tc.over != "") {
+				if runtimeextras.RPCCode(err) != proto.CodeAgentStartStalled || !strings.Contains(err.Error(), remoteRaw) || sent != 0 || (took < wait) != (tc.over != "") {
 					t.Fatalf("refused with %v after %v; the message went in %d times", err, took, sent)
 				}
 				return
@@ -1164,7 +1168,7 @@ func refuseFirstMessages(t *testing.T, n *Node, rf *codexdriver.Server, cwd stri
 			id, now := ids[starts], time.Now()
 			starts++
 			writeRollout(t, n.home, id, cwd, now, now)
-			out.(map[string]any)["thread"] = map[string]any{"id": id, "path": rolloutPath(home, id)}
+			out.(map[string]any)["thread"] = map[string]any{"id": id, "path": codexhistory.RolloutPath(home, id)}
 		}
 		return out, ok
 	}
@@ -1252,19 +1256,19 @@ func TestCodexStartRefusedItsFirstMessageLeavesNothing(t *testing.T) {
 				if tc.before != nil {
 					rf.Mu.Lock()
 					defer rf.Mu.Unlock()
-					tc.before(t, f, rf, rolloutPath(home, remoteRaw))
+					tc.before(t, f, rf, codexhistory.RolloutPath(home, remoteRaw))
 				}
 			})
 			start := func() (*proto.Session, error) {
-				return n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex"}, modelExecution{Model: "example"}, "Review the change.", "w1", "", "")
+				return n.codexStarter().Launch(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex"}, modelExecution{Model: "example"}, "Review the change.", "w1", "", "")
 			}
 			_, err := start()
 			if tc.code == "" {
-				if code, data := refusalOf(t, err); data["delivered"] != deliveredUnknown {
+				if code, data := refusalOf(t, err); data["delivered"] != sessionexec.DeliveredUnknown {
 					t.Fatalf("answered %s %v: %v", code, data, err)
 				}
-			} else if named := strings.Contains(fmt.Sprint(err), remoteRaw); rpcCode(err) != tc.code || named != (tc.code == proto.CodeAgentStartStalled) {
-				t.Fatalf("refused with %s, the session named %v: %v", rpcCode(err), named, err)
+			} else if named := strings.Contains(fmt.Sprint(err), remoteRaw); runtimeextras.RPCCode(err) != tc.code || named != (tc.code == proto.CodeAgentStartStalled) {
+				t.Fatalf("refused with %s, the session named %v: %v", runtimeextras.RPCCode(err), named, err)
 			}
 			if closes := len(f.trace("tab.close")); archiveIn(t, home, remoteRaw) != tc.gone || closes != tc.closes {
 				t.Fatalf("archived %v after %d tries to close its tab", archiveIn(t, home, remoteRaw), closes)
@@ -1272,7 +1276,7 @@ func TestCodexStartRefusedItsFirstMessageLeavesNothing(t *testing.T) {
 			if strings.HasSuffix(tc.name, "restarted later") { // Clear Context holds it, and starts Codex again in its folder
 				defer n.execution().Writes().Take(remoteRaw)()
 			} else if strings.HasSuffix(tc.name, "later") {
-				appendLine(t, rolloutPath(home, remoteRaw), `{"timestamp":"2026-01-01T00:00:01Z","type":"response_item","payload":{"type":"message","role":"user"}}`)
+				appendLine(t, codexhistory.RolloutPath(home, remoteRaw), `{"timestamp":"2026-01-01T00:00:01Z","type":"response_item","payload":{"type":"message","role":"user"}}`)
 			}
 			f.reply("tab.close", map[string]any{"type": "ok"})
 			rf.Mu.Lock()
@@ -1301,8 +1305,8 @@ func TestCodexStartRefusedItsFirstMessageLeavesNothing(t *testing.T) {
 			if tc.healed && !tc.gone || unanswered {
 				want++
 			}
-			if closes := len(f.trace("tab.close")); closes != want || len(n.codexAbandoned) != 0 || hidden != (tc.healed || tc.code == "codex_refused" || unanswered) {
-				t.Fatalf("%d tries to close a tab, want %d; still to close: %v; the first thread is kept out of the list: %v", closes, want, n.codexAbandoned, hidden)
+			if closes := len(f.trace("tab.close")); closes != want || n.failedStarts.Pending("") != 0 || hidden != (tc.healed || tc.code == "codex_refused" || unanswered) {
+				t.Fatalf("%d tries to close a tab, want %d; still to close: %v; the first thread is kept out of the list: %v", closes, want, n.failedStarts.Pending(""), hidden)
 			}
 		})
 	}

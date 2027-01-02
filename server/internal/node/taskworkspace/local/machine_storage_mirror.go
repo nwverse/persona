@@ -79,11 +79,11 @@ func (n *Service) inspectStorageMirror(ctx context.Context, repoID string) repos
 		item.SkipReason = "unsupported"
 		return item
 	}
-	if n.agentRunsIn(path) || n.host.WorkspaceTerminalIn(path) {
+	if n.agentRunsIn(path) || n.WorkspaceTerminalIn(path) {
 		item.SkipReason = "worktree_in_use"
 		return item
 	}
-	if busy, err := n.host.ProcessBusy(ctx, path); err != nil {
+	if busy, err := n.isProcessBusy(ctx, path); err != nil {
 		item.SkipReason = "worktree_process_unobservable"
 		return item
 	} else if busy {

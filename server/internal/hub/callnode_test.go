@@ -17,7 +17,7 @@ import (
 
 func TestCallNodeErrorsAndRawResult(t *testing.T) {
 	rn := newRewindNode(t)
-	m := rn.hub.byID["m1"]
+	m := rn.hub.reg().MachineByID("m1")
 	for _, tc := range []struct {
 		name     string
 		err      error

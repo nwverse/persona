@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// Inline provenance banner showing which Agent session drafted or published a web page.

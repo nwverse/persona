@@ -20,6 +20,8 @@ type startSequenceHost struct {
 	errs []error
 }
 
+func (h *startSequenceHost) NewGuestSessionID() string { return "new-1" }
+
 func (h *startSequenceHost) StartTaskConversation(_ context.Context, _ Task, _ string, ex TaskExecution, _ string) (proto.Session, error) {
 	h.fmu.Lock()
 	defer h.fmu.Unlock()
@@ -53,6 +55,7 @@ func newStartSequenceHarness(t *testing.T, runCtx context.Context, errs ...error
 	h := &startSequenceHost{fallbackHost: fh, errs: errs}
 	h.sendUnknown = func(error) bool { return false }
 	c := NewWithFeatures(h, nil, nil, h.PushRoutine, WithTestPorts())
+	c.sendUnknownFn = h.SendUnknown
 	c.sched.Loaded = true
 	c.setTransientRandForTest(func(int64) int64 { return 0 })
 	c.SetTransientRetryPolicy(3, 0, 5*time.Second, 60*time.Second, time.Minute, 5*time.Minute)

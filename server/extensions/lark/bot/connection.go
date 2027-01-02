@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/extensions/lark/botcodec"
 	"github.com/nwverse/persona/server/extensions/lark/larkauth"
 )
@@ -217,6 +218,17 @@ func (c *connection) runOnceWithWait(ctx context.Context) (time.Duration, error)
 		defer closeWS()
 	}
 
+	if hub, ok := c.cfg.host.(interface {
+		ChannelStatus(context.Context, wire.ChannelStatusParams) error
+	}); ok {
+		status := func(state string) error {
+			return hub.ChannelStatus(ctx, wire.ChannelStatusParams{Contribution: c.cfg.contribution, State: state})
+		}
+		if err := status("connected"); err != nil {
+			return 0, err
+		}
+		defer status("not_connected")
+	}
 	return 0, c.serveConn(ctx, ws, int32(serviceID), endpoint.ClientConfig.PingInterval)
 }
 
@@ -762,14 +774,7 @@ func stripQueryTokens(s string) string {
 }
 
 func truncateUTF8Bytes(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	n := maxBytes
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n]
+	return botcodec.TruncateUTF8Bytes(s, maxBytes)
 }
 
 // validateEndpoint ensures the WebSocket URL stays on the app's API origin: https requires wss and a host

@@ -1644,3 +1644,225 @@ describe("Share-Image Studio clipboard copy (#31767)", () => {
     }
   });
 });
+
+describe("Share-Image Studio inline PersonPill compatibility (#51808)", () => {
+  it("renders PersonPill capsules in selection share preview, exports them cleanly, and copies clean plain text without monogram duplication", async () => {
+    const selectionWithPills: ShareImageSelectionSource = {
+      kind: "selection",
+      chat,
+      role: "assistant",
+      speaker: "Persona",
+      snapshot: {
+        html:
+          '<p>Approved (' +
+          '<span data-person-pill="" class="person-pill">' +
+          '<img src="/api/v1/avatars/larkx/YWxpY2U?size=32&amp;sig=tok" alt="" width="16" height="16" class="person-pill-avatar">' +
+          '<span class="person-pill-name">Alice Chen</span></span>, ' +
+          '<span data-person-pill="" class="person-pill">' +
+          '<span aria-hidden="true" data-person-mono="green" class="person-pill-avatar person-pill-mono">B</span>' +
+          '<span class="person-pill-name">Bob Lin</span></span>)</p>',
+        hasPartialEdges: false,
+        plainText: "Approved (Alice Chen, Bob Lin)",
+      },
+    };
+
+    act(() => root.render(<ExportImage source={selectionWithPills} onClose={() => {}} />));
+    await flushStudio();
+
+    const body = document.querySelector<HTMLElement>("[data-share-preview-body]")!;
+    expect(body.querySelector("button[data-person-pill]")).toBeNull();
+    const pills = body.querySelectorAll<HTMLElement>("span[data-person-pill]");
+    expect(pills).toHaveLength(2);
+    expect(pills[0]!.querySelector("img.person-pill-avatar")?.getAttribute("src")).toContain("/api/v1/avatars/larkx/YWxpY2U");
+    expect(pills[0]!.querySelector("img")!.dataset.shareBlockId).toBeUndefined();
+    expect(pills[1]!.querySelector(".person-pill-mono")?.textContent).toBe("B");
+    expect(keep(pills[0]!)).toBe(true);
+    expect(keep(pills[0]!.querySelector("img")!)).toBe(true);
+
+    let capturedPills = 0;
+    toBlobMock.mockImplementationOnce(async (node: HTMLElement) => {
+      capturedPills = node.querySelectorAll("span[data-person-pill]").length;
+      return new Blob(["png-pills"], { type: "image/png" });
+    });
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-testid="export-download"]')!.click();
+    });
+    await flushStudio(() => capturedPills > 0);
+    expect(capturedPills).toBe(2);
+
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-testid="export-copy-text"]')!.click();
+    });
+    expect(clipboardText).toContain("Approved (Alice Chen, Bob Lin)");
+    expect(clipboardText).not.toContain("BBob Lin");
+  });
+
+  it("neutralizes Markdown-rendered PersonPill buttons in full-message share preview and outputs display names on Copy Redacted Text", async () => {
+    const apiMod = await import("../../lib/api");
+    const storeMod = await import("../../lib/store");
+    const peopleMod = await import("../../lib/people-lookup");
+    const mdCacheMod = await import("../../ui/markdown-cache");
+    const urlSignMod = await import("../../lib/url-sign");
+
+    peopleMod.resetPeopleLookup();
+    mdCacheMod.forgetMarkdown();
+
+    const origFeatures = storeMod.getState().features;
+    storeMod.getState().features = [...new Set([...origFeatures, "people_lookup"])];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/people-lookup/state")) {
+        return new Response(JSON.stringify({ available: true, providers: [{ extension: "larkx", contribution: "larkx", name: "Lark" }] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/people-lookup/resolve")) {
+        return new Response(JSON.stringify({
+          matches: [
+            {
+              query: "alice_chen",
+              extension: "larkx",
+              contribution: "larkx",
+              id: "u_alice",
+              name: "Alice Chen",
+              handle: "alice_chen",
+              avatar_url: "/api/v1/avatars/larkx/YWxpY2U",
+              source_label: "Lark",
+            },
+            {
+              query: "bob_lin",
+              extension: "larkx",
+              contribution: "larkx",
+              id: "u_bob",
+              name: "Bob Lin",
+              handle: "bob_lin",
+              source_label: "Lark",
+            },
+          ],
+        }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/auth/url-sign")) {
+        return new Response(JSON.stringify({ urls: { "/api/v1/avatars/larkx/YWxpY2U?size=16": "/api/v1/avatars/larkx/YWxpY2U?size=16&sig=ok" } }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    const msgText = "Approved (`alice_chen`, `bob_lin`).";
+    const pillItem: Item = { id: "r#pills", seq: 2, role: "assistant", kind: "text", text: msgText, ts: "2026-12-08T09:10:00Z" };
+    const pillChat: ForwardChat = { ...chat, items: [pillItem] };
+    const pillPick: ForwardPick = { itemId: "r#pills", text: msgText, isUser: false, ts: pillItem.ts };
+    const pillSource: ShareImageSource = { kind: "messages", chat: pillChat, without: [pillPick], with: [pillPick] };
+
+    try {
+      void apiMod;
+      void urlSignMod;
+      act(() => root.render(<ExportImage source={pillSource} onClose={() => {}} />));
+      await flushStudio(() => document.querySelectorAll("[data-share-preview-body] span[data-person-pill]").length === 2);
+
+      const body = document.querySelector<HTMLElement>("[data-share-preview-body]")!;
+      expect(body.querySelector("button[data-person-pill]")).toBeNull();
+      const pills = body.querySelectorAll<HTMLElement>("span[data-person-pill]");
+      expect(pills).toHaveLength(2);
+      expect([...pills].map((el) => el.querySelector(".person-pill-name")?.textContent)).toEqual(["Alice Chen", "Bob Lin"]);
+
+      // Clicking a neutralized pill in preview never opens a PersonCardPopover.
+      act(() => pills[0]!.click());
+      expect(document.body.querySelector("[data-person-card-popover]")).toBeNull();
+
+      // Copy Redacted Text uses resolved display names without raw handles or duplicated monogram initials.
+      await act(async () => {
+        document.querySelector<HTMLButtonElement>('[data-testid="export-copy-text"]')!.click();
+      });
+      expect(clipboardText).toContain("Approved (Alice Chen, Bob Lin).");
+      expect(clipboardText).not.toContain("alice_chen");
+      expect(clipboardText).not.toContain("BBob Lin");
+    } finally {
+      fetchSpy.mockRestore();
+      storeMod.getState().features = origFeatures;
+      peopleMod.resetPeopleLookup();
+      mdCacheMod.forgetMarkdown();
+    }
+  });
+
+  it("does not duplicate KaTeX formula text when copying redacted text for exports combining PersonPill and math", async () => {
+    const storeMod = await import("../../lib/store");
+    const peopleMod = await import("../../lib/people-lookup");
+    const mdCacheMod = await import("../../ui/markdown-cache");
+
+    peopleMod.resetPeopleLookup();
+    mdCacheMod.forgetMarkdown();
+
+    const origFeatures = storeMod.getState().features;
+    storeMod.getState().features = [...new Set([...origFeatures, "people_lookup"])];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/people-lookup/state")) {
+        return new Response(JSON.stringify({ available: true, providers: [{ extension: "larkx", contribution: "larkx", name: "Lark" }] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/people-lookup/resolve")) {
+        return new Response(JSON.stringify({
+          matches: [
+            {
+              query: "alice_chen",
+              extension: "larkx",
+              contribution: "larkx",
+              id: "u_alice",
+              name: "Alice Chen",
+              handle: "alice_chen",
+              source_label: "Lark",
+            },
+          ],
+        }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    const pillMsgText = "Reviewed by `alice_chen` for $x+y=z$.";
+    const mathOnlyText = "Follow-up bound: $a^2 + b^2 = c^2$.";
+    const m1: Item = { id: "r#pill-math", seq: 2, role: "assistant", kind: "text", text: pillMsgText, ts: "2026-12-08T09:11:00Z" };
+    const m2: Item = { id: "r#math-only", seq: 3, role: "assistant", kind: "text", text: mathOnlyText, ts: "2026-12-08T09:12:00Z" };
+    const mixedChat: ForwardChat = { ...chat, items: [m1, m2] };
+    const p1: ForwardPick = { itemId: "r#pill-math", text: pillMsgText, isUser: false, ts: m1.ts };
+    const p2: ForwardPick = { itemId: "r#math-only", text: mathOnlyText, isUser: false, ts: m2.ts };
+    const mixedSource: ShareImageSource = { kind: "messages", chat: mixedChat, without: [p1, p2], with: [p1, p2] };
+
+    try {
+      act(() => root.render(<ExportImage source={mixedSource} onClose={() => {}} />));
+      await flushStudio(() =>
+        document.querySelectorAll("[data-share-preview-body] span[data-person-pill]").length === 1 &&
+        document.querySelectorAll("[data-share-preview-body] .katex").length >= 2,
+      );
+
+      await act(async () => {
+        document.querySelector<HTMLButtonElement>('[data-testid="export-copy-text"]')!.click();
+      });
+
+      expect(clipboardText).toContain("Alice Chen");
+      expect(clipboardText).not.toContain("AAlice Chen");
+      expect(clipboardText).not.toContain("alice_chen");
+      // Each formula appears exactly once (no MathML + .katex-html duplication).
+      expect(clipboardText.match(/x\s*\+\s*y\s*=\s*z/g)).toHaveLength(1);
+      // Pill-free message keeps its original m.text path intact.
+      expect(clipboardText).toContain("Follow-up bound: $a^2 + b^2 = c^2$.");
+      expect(clipboardText.match(/a\^2/g)).toHaveLength(1);
+    } finally {
+      fetchSpy.mockRestore();
+      storeMod.getState().features = origFeatures;
+      peopleMod.resetPeopleLookup();
+      mdCacheMod.forgetMarkdown();
+    }
+  });
+});

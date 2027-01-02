@@ -319,15 +319,11 @@ func newA2AConfirmService(t *testing.T) (*assistant.Service, *a2aSpyHub, *a2aSto
 
 func callA2ASend(t *testing.T, ctx context.Context, svc *assistant.Service, sessionID string, args map[string]any) (bool, string) {
 	t.Helper()
-	raw, err := json.Marshal(map[string]any{"session_id": sessionID, "assistant": true, "name": "a2a_send", "args": args})
+	raw, err := json.Marshal(args)
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, handled, err := svc.NodeRequest(ctx, "mac", "mcp.call", raw)
-	if err != nil || !handled {
-		t.Fatalf("NodeRequest(mcp.call a2a_send) handled=%v err=%v", handled, err)
-	}
-	res := out.(proto.ToolResult)
+	res := callNodeTool(t, ctx, svc, "mac", sessionID, true, "a2a_send", raw)
 	var b strings.Builder
 	for _, c := range res.Content {
 		b.WriteString(c.Text)

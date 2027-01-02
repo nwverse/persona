@@ -115,16 +115,17 @@ func (b *RuntimeCompactions[H]) Begin(ctx context.Context, host H, id string, ro
 	return compaction, nil
 }
 
-func (b *RuntimeCompactions[H]) Checkpoint(host H, id string) {
+func (b *RuntimeCompactions[H]) Checkpoint(host H, id, generation string) bool {
 	c := b.Active(id)
-	if c == nil || b.entries[id].host != host || c.checkpoint == nil {
-		return
+	if c == nil || c.generation != generation || b.entries[id].host != host || c.checkpoint == nil {
+		return false
 	}
 	select {
 	case <-c.checkpoint:
 	default:
 		close(c.checkpoint)
 	}
+	return true
 }
 
 func (b *RuntimeCompactions[H]) Notify(host H, id, failure, generation string, checkpoint bool) bool {
@@ -257,7 +258,7 @@ func (c *RuntimeCompact) Request(scope RuntimeScope, cwd string, local bool, ins
 	if scope.noOwnerData || !scope.assistant {
 		instructions = ""
 	}
-	req.Text, req.CompactOnly = nodekit.CompactText(W122CompactCommand(instructions), cwd, local)
+	req.Text, req.CompactOnly = nodekit.CompactText(CompactCommand(instructions), cwd, local)
 	return req
 }
 

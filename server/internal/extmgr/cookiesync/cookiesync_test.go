@@ -40,9 +40,10 @@ func TestVaultAES256GCMAndTTL(t *testing.T) {
 
 	// Wrong AAD (swapped machine, profile or sites) must fail GCM authentication.
 	for _, tc := range []struct {
-		name             string
-		src, dst, sp, tp string
-		sites            []string
+		name     string
+		src, dst string
+		sp, tp   proto.BrowserCookieProfile
+		sites    []string
 	}{
 		{"source", "wrong", "linux-cdp", "remote_strict", "remote_private_allowed", sites},
 		{"target", "mac", "wrong", "remote_strict", "remote_private_allowed", sites},
@@ -84,7 +85,7 @@ func remoteProfileOracle(profile string) bool {
 	return profile == "remote_strict" || profile == "remote_private_allowed"
 }
 
-func sameEndpointOracle(srcID, dstID, srcProfile, dstProfile string) bool {
+func sameEndpointOracle(srcID, dstID string, srcProfile, dstProfile proto.BrowserCookieProfile) bool {
 	return srcID == dstID && srcProfile == dstProfile
 }
 
@@ -96,16 +97,20 @@ func TestProfileValidationAndCapabilityGatingRapid(t *testing.T) {
 		if wantValid != (err == nil) {
 			rt.Fatalf("ValidateProfile(%q) error = %v, want valid %v", profile, err, wantValid)
 		}
-		if wantValid && got != profile {
+		if wantValid && string(got) != profile {
 			rt.Fatalf("ValidateProfile(%q) = %q, want unchanged", profile, got)
 		}
+		typed := proto.BrowserCookieProfile(profile)
+		if wantValid != typed.Valid() {
+			rt.Fatalf("BrowserCookieProfile(%q).Valid() = %v, want %v", profile, typed.Valid(), wantValid)
+		}
 		capable := rapid.Bool().Draw(rt, "capable")
-		capErr := CheckCapability(profile, capable)
+		capErr := CheckCapability(typed, capable)
 		wantCapErr := remoteProfileOracle(profile) && !capable
 		if wantCapErr != (capErr != nil) {
 			rt.Fatalf("CheckCapability(%q, %v) = %v, want error %v", profile, capable, capErr, wantCapErr)
 		}
-		if remoteProfileOracle(profile) != RequiresRemoteCapability(profile) {
+		if remoteProfileOracle(profile) != RequiresRemoteCapability(typed) {
 			rt.Fatalf("RequiresRemoteCapability(%q) disagreed with oracle", profile)
 		}
 	})
@@ -114,7 +119,7 @@ func TestProfileValidationAndCapabilityGatingRapid(t *testing.T) {
 func TestCrossProfileSyncRulesRapid(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		machines := []string{"mac", "linux", "phone"}
-		profiles := []string{"", "remote_strict", "remote_private_allowed"}
+		profiles := []proto.BrowserCookieProfile{proto.BrowserCookieProfileAssistant, proto.BrowserCookieProfileRemoteStrict, proto.BrowserCookieProfileRemotePrivateAllowed}
 		srcID := rapid.SampledFrom(machines).Draw(rt, "srcID")
 		dstID := rapid.SampledFrom(machines).Draw(rt, "dstID")
 		srcProfile := rapid.SampledFrom(profiles).Draw(rt, "srcProfile")

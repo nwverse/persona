@@ -4,10 +4,12 @@ package assistant
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"strings"
 	"testing"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
@@ -312,7 +314,7 @@ func TestUsageLimitPush(t *testing.T) {
 			if sess.TurnError != text || sess.TurnErrorCode != proto.TurnErrorAuthFailed || sess.TurnErrorKind != proto.TurnErrorUser {
 				t.Fatalf("%q listed: %q %q %q", text, sess.TurnError, sess.TurnErrorKind, sess.TurnErrorCode)
 			}
-			if st := taskState(Todo{}, []proto.Session{sess}); st != "interrupted" {
+			if st := (todobook.Todo{}).TaskState([]proto.Session{sess}); st != "interrupted" {
 				t.Fatalf("%q: the task is %s", text, st)
 			}
 			got := ft.pushesOf(assistantwire.NotifyDone, 1, 2*time.Second)
@@ -366,7 +368,7 @@ func TestUsageLimitReceipt(t *testing.T) {
 				return check(nextAt, after)
 			}
 			d1 := endLimit(resetIn, wait > 0).Add(wait)
-			if state := taskState(todo, s.taskAgents(ctx, todo)); wait > 0 && resetIn > 0 && (state != "usage_limit" || taskStateLabel(state) == "") {
+			if state := todo.TaskState(s.taskAgents(ctx, todo)); wait > 0 && resetIn > 0 && (state != "usage_limit" || taskStateLabel(state) == "") {
 				t.Fatalf("task state %q", state)
 			}
 			if nextGap > 0 && nextGap < wait {

@@ -129,7 +129,10 @@ func RetryReceipt(inPane, launcher string, attempt, most int) string {
 	if launcher != "" {
 		where += " with launcher " + launcher
 	}
-	return fmt.Sprintf("starting again in %s (retry %d of %d); how it ends comes as a supervision message", where, attempt, max(attempt, most))
+	if most > 0 {
+		return fmt.Sprintf("starting again in %s (retry %d of %d); how it ends comes as a supervision message", where, attempt, max(attempt, most))
+	}
+	return fmt.Sprintf("starting again in %s (retry %d); how it ends comes as a supervision message", where, attempt)
 }
 
 // ReadScreen decodes the read-only inspection request, which may omit its reason.

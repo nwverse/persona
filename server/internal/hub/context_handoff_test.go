@@ -28,7 +28,7 @@ func TestContinueInNewChat(t *testing.T) {
 		m.sessions = []proto.Session{{SessionID: "old", MachineID: "box", Assistant: isAssistant, Space: space, Cwd: "/project", Launcher: "custom",
 			Agent: "claude", SpaceKind: "herdr", Title: "Topic"}, {SessionID: "fresh", MachineID: "box"}}
 		registerMachine(h, m)
-		h.devices.upOpen = map[string]bool{devicesOwner: true}
+		h.reg().ReplaceUpOpen(map[string]bool{devicesOwner: true})
 		poolTestManager(t, h, assistantwire.AssistantID, answer, capability)
 		return h.routes(), h.cfg.Token
 	})
@@ -56,7 +56,7 @@ func TestContinueInNewChatAdmission(t *testing.T) {
 		deny(sid, roleFull, 409)
 	}
 	deny("side", roleFull, 409) // no manager to say it may be carried into a new chat (forks)
-	h.setLeaving("box", true)
+	h.trust.MarkLeaving("box")
 	deny("side", roleFull, 409)
 }
 
@@ -105,7 +105,7 @@ func TestSessionHandoffVersionMatrix(t *testing.T) {
 				requireThat(t, h.managerCan(assistantwire.AssistantID, assistantwire.CapabilitySessionHandoff), "missing session handoff capability")
 			} else {
 				m.managed, m.peer = true, &busNode{h: h, id: "box", done: make(chan struct{})}
-				h.devices.upOpen = map[string]bool{devicesOwner: true}
+				h.reg().ReplaceUpOpen(map[string]bool{devicesOwner: true})
 				poolTestManager(t, h, assistantwire.AssistantID, func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 					if method == devicewire.MethodCall {
 						return d.CallNode(ctx, "box", assistantwire.DeviceAssistantHandoff, raw)

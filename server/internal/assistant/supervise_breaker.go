@@ -4,14 +4,16 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"github.com/nwverse/persona/server/internal/assistant/task/background"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // Circuit breaker and backoff for the background supervisor (#12650). The state and its rules live in
@@ -35,7 +37,7 @@ func (s *Service) backgroundRoundDelivered(ctx context.Context, to string, msg r
 			continue
 		}
 		snap := background.NewSnapshot(g.Key, false, "", 0, time.Time{})
-		if t, ok := s.todoNow(g.Todo); ok {
+		if t, ok := s.book().Now(g.Todo); ok {
 			state, reviews, updated := "", 0, time.Time{}
 			if t.Supervision != nil {
 				state = t.Supervision.StateOf(t)
@@ -73,6 +75,10 @@ func (s *Service) noteAssistantDenied(ctx context.Context, machine, session, too
 	s.background.Denied(time.Now, tool, short(session), backgroundHost{s})
 }
 
+func backgroundToolProgress(call ToolCall, result string) bool {
+	return supervisepure.BackgroundToolProgress(toolcaps.ForTool(call.Name).BackgroundProgress(), result)
+}
+
 // noteBackgroundToolProgress records the receipt of a tool call that started at ref and made progress.
 func (s *Service) noteBackgroundToolProgress(ctx context.Context, ref background.RoundRef, call ToolCall) {
 	var a struct {
@@ -82,7 +88,7 @@ func (s *Service) noteBackgroundToolProgress(ctx context.Context, ref background
 	}
 	_ = json.Unmarshal(call.Arguments, &a)
 	todoID := a.TodoID
-	if todoID == "" && call.Name == "agent_send" && a.SessionID != "" {
+	if todoID == "" && toolcaps.ForTool(call.Name).ProgressUsesSession() && a.SessionID != "" {
 		if m, ok := s.machineByName(ctx, a.Machine); ok {
 			todoID = s.ActiveTodoOf(m.ID, a.SessionID)
 		} else if a.Machine != "" {
@@ -149,11 +155,11 @@ func (s *Service) applyBackgroundBreaker(ctx context.Context, here Settings, to 
 }
 
 // backgroundHost adapts the task facts and logging the background breaker rule reads to the owner package. The
-// package holds the breaker lock; todoNow takes the to-do read lock in the same order the old locked block did.
+// package holds the breaker lock; Book.Now takes the to-do read lock in the same order the old locked block did.
 type backgroundHost struct{ s *Service }
 
 func (h backgroundHost) TaskFact(id string) (background.TaskFact, bool) {
-	t, ok := h.s.todoNow(id)
+	t, ok := h.s.book().Now(id)
 	if !ok {
 		return background.TaskFact{}, false
 	}

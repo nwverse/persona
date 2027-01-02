@@ -1,0 +1,33 @@
+{
+  "reply-language": [
+    "chinese",
+    "chinese_with_english_terms",
+    "chinese_with_code_links_paths",
+    "short_chinese_sentence",
+    "traditional_chinese",
+    "chinese_quoting_japanese",
+    "japanese",
+    "japanese_with_english_terms",
+    "english",
+    "english_with_chinese_names",
+    "english_with_code",
+    "half_and_half",
+    "code_only",
+    "code_with_one_word",
+    "very_short_chinese",
+    "very_short_english",
+    "emoji_only",
+    "numbers_only",
+    "french",
+    "latin_unclear",
+    "korean",
+    "clipped_english"
+  ],
+  "look-colors": [
+    "solid_blue",
+    "two_hues",
+    "transparent_and_dark",
+    "gray_fallback",
+    "hue_wrap"
+  ]
+}

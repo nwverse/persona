@@ -21,7 +21,7 @@ func TestAssistantSpaceMDRPCBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	initial := "# QA plain\n"
-	if _, err := nodeassistant.PrepareSpaceDir(dir, nodeassistant.SpacePrepare{Slug: "qa-plain", InitialSpaceMD: initial}); err != nil {
+	if _, err := nodeassistant.PrepareSpaceDir(dir, "qa-plain", initial); err != nil {
 		t.Fatal(err)
 	}
 	res := n.call(assistantwire.DeviceAssistantSpaceMD, assistantwire.SpaceMDCall{

@@ -17,13 +17,14 @@ import (
 // transcript discovered by the node. It holds no connection or registry lock.
 type ProfileSession struct {
 	selected, transcript string
+	recordedLauncher     string
 	process              *Process
 	busy                 bool
 }
 
-func NewProfileSession(selected, transcript string, process *Process, hasRunningSubagent func() bool) ProfileSession {
+func NewProfileSession(selected, transcript, recordedLauncher string, process *Process, hasRunningSubagent func() bool) ProfileSession {
 	busy := hasRunningSubagent != nil && process != nil && process.start.Agent == "claude" && process.Alive() && hasRunningSubagent()
-	return ProfileSession{selected: selected, transcript: transcript, process: process, busy: busy}
+	return ProfileSession{selected: selected, transcript: transcript, recordedLauncher: recordedLauncher, process: process, busy: busy}
 }
 
 func (d Profiles) normalize(ctx context.Context, launcher, dir string) (string, error) {
@@ -46,20 +47,20 @@ func (d Profiles) normalize(ctx context.Context, launcher, dir string) (string, 
 
 // Select resolves the config dir a conversation should use
 // for an ask on launcher, normalizing legacy/default/absolute values.
-func (d Profiles) Select(ctx context.Context, id, launcher, asked string, resume bool, session ProfileSession, signedIn func(context.Context, string, string, string) string) (string, error) {
+func (d Profiles) Select(ctx context.Context, id, launcher, asked string, resume bool, session ProfileSession, probe authProbe) (selected, copiedTranscript string, err error) {
 	if d.scope != nil {
 		scope := *d.scope
 		if asked == "legacy" {
 			var err error
 			asked, err = d.Legacy(ctx, launcher) // the dedicated node's own existing profile
 			if err != nil {
-				return "", err
+				return "", "", err
 			}
 		}
 		if asked != "" && asked != scope {
-			return "", errors.New("config_dir must stay in the node's session scope")
+			return "", "", errors.New("config_dir must stay in the node's session scope")
 		}
-		return scope, nil
+		return scope, "", nil
 	}
 	itself := resume && d.ClaudeItself(id, launcher, session.transcript) // the Agent SDK started it: no launcher's profile applies
 	// The launcher's own profile when it sets one (a wrapper), normalized; "" when any profile goes.
@@ -76,8 +77,7 @@ func (d Profiles) Select(ctx context.Context, id, launcher, asked string, resume
 		}
 		return "", nil
 	}
-	selected := ""
-	held := false // a live process has the conversation: runs it on this launcher, or works in it (signedInResume)
+	held := false // a live process has the conversation: runs it on this launcher, or works in it
 	if resume {
 		selected = session.selected
 		p := session.process
@@ -88,7 +88,7 @@ func (d Profiles) Select(ctx context.Context, id, launcher, asked string, resume
 				selected = p.model.ConfigDir
 			}
 			running = p.Alive() && p.start.Launcher == launcher && SameAssistantProfile(p.model.ConfigDir, selected)
-			held = nodekit.AssistantProfileHeld(running, p.Alive(), p.workingLocked(), p.releaseCompaction, session.busy)
+			held = AssistantProfileHeld(running, p.Alive(), p.workingLocked(), p.releaseCompaction, session.busy)
 			p.mu.Unlock()
 		}
 		// When one id has several copies, the newest is the conversation (transcriptPath).
@@ -118,7 +118,7 @@ func (d Profiles) Select(ctx context.Context, id, launcher, asked string, resume
 				// a symlink to a wrapper's profile, which is the one in use.
 				legacy, err := d.Legacy(ctx, launcher)
 				if err != nil {
-					return "", err
+					return "", "", err
 				}
 				if SameScopePath(projects, filepath.Join(d.ConfigPath(legacy), "projects")) {
 					newest = legacy
@@ -128,7 +128,7 @@ func (d Profiles) Select(ctx context.Context, id, launcher, asked string, resume
 				}
 				own, err := ownProfile()
 				if err != nil {
-					return "", err
+					return "", "", err
 				}
 				selected = newest
 				if to, err := d.normalize(ctx, launcher, newest); own != "" && (err != nil || !SameAssistantProfile(to, own)) &&
@@ -143,7 +143,7 @@ func (d Profiles) Select(ctx context.Context, id, launcher, asked string, resume
 			var err error
 			selected, err = d.Legacy(ctx, launcher)
 			if err != nil {
-				return "", err
+				return "", "", err
 			}
 		}
 	} else if asked != "" {
@@ -152,15 +152,15 @@ func (d Profiles) Select(ctx context.Context, id, launcher, asked string, resume
 		var err error
 		selected, err = d.Launcher(ctx, launcher)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		if selected == "" {
 			selected = filepath.Join(d.Root(), launcher)
 		}
 	}
-	selected, err := d.normalize(ctx, launcher, selected)
+	selected, err = d.normalize(ctx, launcher, selected)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	// Another non-managed shell launcher's private or external profile this one is signed out of: resume where it is
 	// signed in (#11694). Not for a start that names this very profile (a spawn after the send resolved it), nor for a
@@ -168,7 +168,7 @@ func (d Profiles) Select(ctx context.Context, id, launcher, asked string, resume
 	if resume && !itself && !held {
 		if pinned, err := d.normalize(ctx, launcher, asked); asked == "" || err == nil && !SameAssistantProfile(pinned, selected) {
 			if own, err := ownProfile(); err == nil && own == "" {
-				selected = signedIn(ctx, id, launcher, selected)
+				selected, copiedTranscript = d.resumeSignedIn(ctx, id, launcher, selected, session, probe)
 			}
 		}
 	}
@@ -186,37 +186,37 @@ func (d Profiles) Select(ctx context.Context, id, launcher, asked string, resume
 		if owner != launcher && d.Private(profile) && SameScopePath(profile, filepath.Join(d.Root(), owner)) {
 			if l, managed := d.managed.Catalog(owner); managed && !l.Local {
 				if !d.canResumeAcrossManaged(owner, launcher, profile) {
-					return "", ServiceTierRefusal(ctx, "assistant_launcher_profile_switch")
+					return "", "", ServiceTierRefusal(ctx, "assistant_launcher_profile_switch")
 				}
 			} else if ProfileHasOAuthLogin(profile) {
-				return "", ServiceTierRefusal(ctx, "assistant_launcher_profile_switch")
+				return "", "", ServiceTierRefusal(ctx, "assistant_launcher_profile_switch")
 			}
 		}
 	}
 	if resume && asked != "" {
 		explicit, err := d.normalize(ctx, launcher, asked)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		if !SameAssistantProfile(selected, explicit) {
-			return "", errors.New("config_dir cannot move an existing conversation; start a new conversation instead")
+			return "", "", errors.New("config_dir cannot move an existing conversation; start a new conversation instead")
 		}
 	}
 	// A wrapper can override a prefix assignment. Refuse a conflicting wrapper
 	// rather than claim to resume one profile while actually opening another.
 	own, err := ownProfile()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if own != "" && !SameAssistantProfile(selected, own) {
-		return "", errors.New("config_dir conflicts with the launcher's own profile; restore that profile or use a compatible launcher")
+		return "", "", errors.New("config_dir conflicts with the launcher's own profile; restore that profile or use a compatible launcher")
 	}
-	return selected, nil
+	return selected, copiedTranscript, nil
 }
 
 // Auth resolves the Claude profile claude.auth_status checks
 // without creating directories or mutating state.
-func (d Profiles) Auth(ctx context.Context, launcher, conversation, asked string, session ProfileSession, otherShell func(context.Context, string, string, string, func() bool) bool) (string, bool, error) {
+func (d Profiles) Auth(ctx context.Context, launcher, conversation, asked string, session ProfileSession) (string, bool, error) {
 	if d.scope != nil {
 		scope := *d.scope
 		if asked == "" || asked == "legacy" {
@@ -325,7 +325,7 @@ func (d Profiles) Auth(ctx context.Context, launcher, conversation, asked string
 			sel, err := newProfile()
 			return sel, false, err
 		}
-		if l, managed := d.managed.Launcher(launcher); (!managed || l.Local) && otherShell(ctx, conversation, launcher, selected, nil) {
+		if l, managed := d.managed.Launcher(launcher); (!managed || l.Local) && d.otherShellLauncherProfile(ctx, launcher, selected, session.recordedLauncher, nil) {
 			sel, err := newProfile()
 			return sel, false, err
 		}

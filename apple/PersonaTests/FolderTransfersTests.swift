@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Files into a folder of the file browser (docs/protocol/protocol.md "Changing files", #4858): what is sent, and the "already exists" question.
 @MainActor

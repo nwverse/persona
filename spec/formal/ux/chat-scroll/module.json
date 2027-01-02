@@ -12,7 +12,9 @@
     "I2_AutoLoadOnlyWhenAllowed",
     "I3_ReadingNeverAtEnd",
     "I4_UserScrollNeverStolen",
-    "I5_TrackPressSafety"
+    "I5_TrackPressSafety",
+    "NoUnderfilledQuiescentLock",
+    "TrimPreservesViewportFill"
   ],
   "required_actions": [
     "ContentArrives",
@@ -28,7 +30,12 @@
     "AutoLoadEarlier",
     "PointerDown",
     "TrackDragLeavesEnd",
-    "Reset"
+    "Reset",
+    "HistoryRewrite",
+    "LiveWindowTrim",
+    "AutoFillEarlier",
+    "ToggleCollapsed",
+    "ClearConversation"
   ],
   "probes": [
     {
@@ -102,7 +109,7 @@
     "cfg": "cfg/ablate.cfg",
     "expect_invariant": "AllSafe"
   },
-  "invariant_cfg": "CONSTANTS Strict = TRUE\nINIT Init\nNEXT Next\nINVARIANT {invariant}\nCHECK_DEADLOCK FALSE\n",
+  "invariant_cfg": "CONSTANTS Strict = TRUE\n          StrictViewportFill = TRUE\nINIT Init\nNEXT Next\nINVARIANT {invariant}\nCHECK_DEADLOCK FALSE\n",
   "mutants": [
     {
       "id": "M1_pin_outside_following",
@@ -139,6 +146,18 @@
       "old": "  /\\ dragging' = IsTrackPress(onView, inGutter)",
       "new": "  /\\ dragging' = TRUE",
       "target": "I5_TrackPressSafety"
+    },
+    {
+      "id": "M7_rewrite_locks_underfilled",
+      "old": "         /\\ suppressAutoEarlier' = ((RewriteArmsGuard(filledNext, surfaceNext) /\\ hasMore) \\/ ~hasMore)",
+      "new": "         /\\ suppressAutoEarlier' = ((surfaceNext /\\ hasMore) \\/ ~hasMore)",
+      "target": "NoUnderfilledQuiescentLock"
+    },
+    {
+      "id": "M8_trim_breaks_viewport_fill",
+      "old": "      /\\ viewportFilled' = TRUE",
+      "new": "      /\\ viewportFilled' = suppressAutoEarlier",
+      "target": "TrimPreservesViewportFill"
     }
   ],
   "workers": 1,

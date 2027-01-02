@@ -100,8 +100,8 @@ func TestVerifyInjectionRollsBackAndRecovers(t *testing.T) {
 	c := residentFixture(t, dir, "v1")
 	adoptOrReclaimRunnersIn(ctx, dir, "v1", func(string, ...any) {})
 	c.n.installRunnerAdoptions()
-	again := c.n.takeOverAssistants()
-	c.n.resumeAssistants(again)
+	again := c.n.seat().TakeOver()
+	c.n.seat().ResumeAdopted(c.n.state, again, true, adoptionOutput{c.n})
 	if len(again) != 1 || again[0].ID() != id {
 		t.Fatalf("the restored image adopted %v, want the synthetic conversation %s", again, id)
 	}

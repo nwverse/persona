@@ -27,19 +27,19 @@ func CompactStartsAsMain(stored, isMain, originKnown, answered, kept bool) (main
 	return stored || isMain || kept, false
 }
 
-// W122CompactCommand builds the compact command from configured
+// CompactCommand builds the compact command from configured
 // instructions, falling back to the bare /compact command.
-func W122CompactCommand(instructions string) string {
+func CompactCommand(instructions string) string {
 	if instructions == "" {
 		return "/compact"
 	}
 	return "/compact " + instructions
 }
 
-// W122CompactGenerationMatches reports whether the process generation started
+// CompactGenerationMatches reports whether the process generation started
 // at startedAt. A zero process generation (a replacement that never ran a
 // compaction) never matches a real record start.
-func W122CompactGenerationMatches(startedAt, current time.Time) bool {
+func CompactGenerationMatches(startedAt, current time.Time) bool {
 	if startedAt.IsZero() {
 		return false
 	}

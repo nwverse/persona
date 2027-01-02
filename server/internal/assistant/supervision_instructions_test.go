@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -53,9 +55,7 @@ func TestSupervisionInstructionsDispatchIsolation(t *testing.T) {
 		proto.Session{SessionID: "ordinary", Assistant: true},
 		proto.Session{SessionID: "worker"},
 		proto.Session{SessionID: "health", Assistant: true, Space: SpaceHealth})
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Supervision.Supervisor = "side"
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Supervision.Supervisor = "side" })
 	for _, tc := range []struct {
 		machine, id string
 		role        supervisionrole.Role
@@ -97,21 +97,15 @@ func TestSupervisionInstructionsDispatchIsolation(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.MainSupervisesOwnTasks = &yes })
 	failSupervisionIf(t, mustSupervisionInstructions(t, s, ctx, "server", "conv1") != policy, "self-supervising main lacks policy")
 	failSupervisionIf(t, mustSupervisionInstructions(t, s, ctx, "box", "conv1") != "", "main identity leaked to another machine")
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Supervision.Supervisor = "lead1"
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Supervision.Supervisor = "lead1" })
 	setSettings(t, s, func(v *Settings) { v.Leaders = nil })
 	if got := dispatchedPolicy(t, s, "lead1"); got != mustSupervisionRole(t, supervisionrole.RoleSide()) {
 		t.Fatal("former leader with remaining tasks did not become a side supervisor")
 	}
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Supervision.Supervisor = "side"
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Supervision.Supervisor = "side" })
 	failSupervisionIf(t, mustSupervisionInstructions(t, s, ctx, "server", "lead1") != prompts.RenderSupervisionSafety(), "a former direction without tasks lost the fixed side safety instruction")
 	now := time.Now()
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].DoneAt = &now
-	s.todos.mu.Unlock()
+	bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.DoneAt = &now })
 	failSupervisionIf(t, mustSupervisionInstructions(t, s, ctx, "server", "side") != prompts.RenderSupervisionSafety(), "side chat policy changed when its last task closed")
 }
 
@@ -136,9 +130,7 @@ func TestSupervisionRoleUpgradeWaitsForAnIdlePolicyChange(t *testing.T) {
 		v.Leaders = []string{"lead1"}
 		v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "background", "server"
 	})
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Supervision.Supervisor = "side"
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Supervision.Supervisor = "side" })
 	roles := map[string]supervisionrole.Role{
 		"conv1": supervisionrole.RoleMain(), "lead1": supervisionrole.RoleLeader(),
 		"background": supervisionrole.RoleBackground(), "side": supervisionrole.RoleSide(),
@@ -317,9 +309,7 @@ func TestSupervisionInstructionsRegisteredSideWithoutTasksCarriesSafety(t *testi
 	if err := s.directions().RecordAcceptedRole(ctx, "server", "side", supervisionrole.RoleSide()); err != nil {
 		t.Fatalf("register side role: %v", err)
 	}
-	s.todos.mu.Lock()
-	s.todos.loaded = false
-	s.todos.mu.Unlock()
+	resetColdBookForTest(s)
 	p := map[string]any{"session_id": "side", "text": "New facts"}
 	requireSupervisionOK(t, s.call(ctx, "server", DeviceAssistantSend, p, nil))
 	f.mu.Lock()
@@ -389,10 +379,8 @@ func TestSupervisionPolicyFiltersSignalsByRole(t *testing.T) {
 func TestLeaderStuckTargetHasItsPolicy(t *testing.T) {
 	s, _, todo := newSupervisedService(t)
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Supervision.Supervisor = "lead1"
-	s.todos.todos[todo.ID].Supervision.SupervisorSource = "plan"
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Supervision.Supervisor = "lead1" })
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Supervision.SupervisorSource = "plan" })
 	cfg := s.settings(context.Background())
 	to := s.digestTo(context.Background(), cfg, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigLeaderStuck})
 	if to != cfg.Main || !strings.Contains(supervisionPolicy(supervisionrole.RoleMain()), "- `leader_stuck`:") {
@@ -520,9 +508,12 @@ func TestStyleInstructionsNeverInBriefsRelaysOrA2A(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "background", "server" })
 	f.mu.Lock()
 	f.hello.Agents.Dispatch.Enabled, f.known["background"] = &on, true
-	f.sessions["mac"] = []proto.Session{{SessionID: "caller-0001", Title: "fix the build", Status: proto.StatusWorking, Cwd: "/code/app"}}
+	callerRow := proto.Session{SessionID: "caller-0001", MachineID: "mac", Title: "fix the build", Status: proto.StatusWorking, Cwd: "/code/app"}
+	f.sessions["mac"] = []proto.Session{callerRow}
 	f.mu.Unlock()
 	fd := styleFleet(s, "server", proto.Session{SessionID: "conv1"}, proto.Session{SessionID: "background", Origin: conversationhistory.OriginTask})
+	fd.add("mac", "mac")
+	fd.setSessions("mac", []proto.Session{callerRow})
 	lastSend := func(id string) (last map[string]any) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -556,7 +547,9 @@ func TestStyleInstructionsNeverInBriefsRelaysOrA2A(t *testing.T) {
 		}
 	}
 	mcp("server", "conv1", "agent_start", `{"machine":"box","cwd":"/code/app","prompt":"Inspect the build"}`, true)
-	mcp("mac", "caller-0001", "dispatch_start", `{"machine":"box","cwd":"/code/app","prompt":"run the Linux tests"}`, false)
+	if res := dispatchCall(s, "mac", "caller-0001", "dispatch_start", `{"machine":"box","cwd":"/code/app","prompt":"run the Linux tests"}`); res.IsError {
+		t.Fatalf("dispatch_start: %s", resultText(res))
+	}
 	fd.add("box", "box") // after the starts: from here box's list is its node's
 	fd.setSessions("box", []proto.Session{{SessionID: "agent-0001", Status: proto.StatusIdle, Cwd: "/code/app"}})
 	mcp("server", "conv1", "agent_send", `{"machine":"box","session_id":"agent-0001","text":"Please also add a test."}`, true)

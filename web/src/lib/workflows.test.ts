@@ -37,6 +37,7 @@ import {
   STRIP_CELLS,
   WORKFLOW_KEEP_MS,
 } from "./workflows";
+import { hasBlockingBackgroundCommand } from "./workflow-reads";
 
 const start = Date.parse("2026-11-05T13:46:57Z");
 const run: Workflow = {
@@ -469,8 +470,8 @@ describe("heldBackgroundCommands", () => {
   });
 });
 
-describe("backgroundWaitLine", () => {
-  it("omits session state_since when background_waiting has no shell or monitor commands", () => {
+describe("backgroundWaitLine (#6045)", () => {
+  it("returns no footer wait line for supervised tasks without a blocking command", () => {
     const supervisedOnly: Session = {
       machine_id: "hub",
       session_id: "conv_1",
@@ -482,12 +483,60 @@ describe("backgroundWaitLine", () => {
       background_waiting: true,
       state_since: "2026-12-02T09:00:00Z",
     };
+    expect(hasBlockingBackgroundCommand(supervisedOnly)).toBe(false);
+    // The empty line remains the base for the sidebar's supervised-task resolver; the chat footer gates on
+    // hasBlockingBackgroundCommand before rendering it.
     expect(backgroundWaitLine(supervisedOnly)).toEqual({ what: "", more: 0 });
+
+    const summaryCount: Session = { ...supervisedOnly, background_tasks_count: 1 };
+    expect(hasBlockingBackgroundCommand(summaryCount)).toBe(true);
+    expect(backgroundWaitLine(summaryCount)).toEqual({ what: "", more: 0, since: "2026-12-02T09:00:00Z" });
+
+    const retainedAgentWithCommandCount: Session = {
+      ...supervisedOnly,
+      background: [{ id: "agent-1", kind: "agent" }],
+      background_tasks_count: 1,
+    };
+    expect(hasBlockingBackgroundCommand(retainedAgentWithCommandCount)).toBe(true);
+    expect(backgroundWaitLine(retainedAgentWithCommandCount)).toEqual({ what: "", more: 0, since: "2026-12-02T09:00:00Z" });
+
+    const retainedAgentWithoutCount: Session = {
+      ...supervisedOnly,
+      background: [{ id: "agent-1", kind: "agent" }],
+    };
+    expect(hasBlockingBackgroundCommand(retainedAgentWithoutCount)).toBe(false);
+    expect(backgroundWaitLine(retainedAgentWithoutCount)).toEqual({ what: "", more: 0 });
 
     const withShell: Session = {
       ...supervisedOnly,
       background: [{ id: "b1", kind: "shell", description: "Watch CI checks", command: "gh pr checks --watch" }],
     };
+    expect(hasBlockingBackgroundCommand(withShell)).toBe(true);
     expect(backgroundWaitLine(withShell)).toEqual({ what: "Watch CI checks", more: 0, since: "2026-12-02T09:00:00Z" });
+  });
+
+  it("fails closed for legacy summary rows with only a generic background count", () => {
+    const legacyCount: Session = {
+      machine_id: "hub",
+      session_id: "legacy",
+      title: "Legacy",
+      cwd: "/tmp",
+      status: "done",
+      state: "working",
+      waiting: true,
+      background_working: true,
+      background_waiting: true,
+      background_count: 1,
+      state_since: "2026-12-02T09:00:00Z",
+    };
+    expect(hasBlockingBackgroundCommand(legacyCount)).toBe(true);
+    expect(backgroundWaitLine(legacyCount)).toEqual({ what: "", more: 0, since: "2026-12-02T09:00:00Z" });
+
+    expect(hasBlockingBackgroundCommand({ ...legacyCount, background_count: 0 })).toBe(false);
+    // A new summary's independent zero count wins even if its older generic total is retained.
+    expect(hasBlockingBackgroundCommand({
+      ...legacyCount,
+      background_tasks_count: 0,
+    })).toBe(false);
   });
 });

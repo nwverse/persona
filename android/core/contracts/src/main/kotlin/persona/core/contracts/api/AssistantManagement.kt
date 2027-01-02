@@ -268,9 +268,6 @@ interface AssistantManagement {
     suspend fun freshTask(id: String): ScheduledTask
     /** Validates and previews a 5-field cron expression or alias (`GET /api/v1/assistant/tasks/cron?cron=…`). */
     suspend fun previewCron(expression: String): CronPreview = throw UnsupportedOperationException("Cron preview unavailable")
-    /** Revokes one [kind] (or all when null/blank) from a scheduled task's start grant (`DELETE …/tasks/{id}/start-grant`). */
-    suspend fun revokeTaskStartGrant(id: String, kind: String? = null): ScheduledTask =
-        throw UnsupportedOperationException("Start grant unavailable")
     /** Skips the next scheduled occurrence [at] (raw RFC3339 timestamp from `next_run`) (`POST …/tasks/{id}/skip-next`). */
     suspend fun skipNextTask(id: String, at: String): ScheduledTask =
         throw ScheduleSkipUnsupportedException()
@@ -583,13 +580,6 @@ data class AlwaysGrant(
     @SerialName("created_at") val createdAt: String? = null,
 )
 
-/** Pre-authorized task-start kinds remembered for one scheduled task (`server/internal/assistant/schedule/schedule_grant.go`). */
-@Serializable
-data class StartGrant(
-    val kinds: List<String> = emptyList(),
-    @SerialName("granted_at") val grantedAt: String? = null,
-)
-
 /** Live validation & next-run preview for a cron expression (`GET /api/v1/assistant/tasks/cron?cron=…`). */
 @Serializable
 data class CronPreview(
@@ -734,8 +724,6 @@ data class ScheduledTask(
     val cron: String? = null,
     /** Read-only hub wording for [cron] in the reader's language; never written back in [editable]. */
     @SerialName("cron_text") val cronText: String? = null,
-    /** Read-only pre-authorized start-grant kinds; revoked via `DELETE …/tasks/{id}/start-grant`, never written back in [editable]. */
-    @SerialName("start_grant") val startGrant: StartGrant? = null,
     /** Read-only execution phase of the latest run (`accepted`, `running`, `unconfirmed`, `succeeded`, `failed`, `skipped`); null on older hubs. */
     @SerialName("last_phase") val lastPhase: String? = null,
     /** Read-only timestamp of [lastPhase] during an unresolved run; preferred over [lastRun] when present. */

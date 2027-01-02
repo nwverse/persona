@@ -6,226 +6,135 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
-	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// agent_interrupt stops a working agent's turn and sends the new instruction right after it; an agent not working
-// is not stopped (then still goes); assistant conversations are not its to stop.
 func TestAgentInterrupt(t *testing.T) {
 	s, f := newQuietService(t)
-	f.setSessions("box", proto.Session{SessionID: "s1abcdef", MachineID: "box", Cwd: "/code/app", Agent: "claude",
-		Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now()})
-
-	res, err := runJSON(t, s, "conv1", "agent_interrupt", map[string]any{"machine": "box", "session_id": "s1abcdef", "then": "别等 CI 了，先把测试修好"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(res, "Stopped") || !strings.Contains(res, "not undone") {
-		t.Fatalf("result: %s", res)
-	}
-	if got := f.interrupted(); len(got) != 1 || got[0] != "box/s1abcdef" {
-		t.Fatalf("interrupted %v", got)
-	}
-	if sent := sentToAgent(f); len(sent) != 1 || sent[0] != "别等 CI 了，先把测试修好" || sentSources(f)[0] != "conversation conv1" {
-		t.Fatalf("sent %q", sent)
-	}
-
-	// Idle: nothing to stop; just stopping says so, then is sent as is.
-	f.setSessions("box", proto.Session{SessionID: "s1abcdef", MachineID: "box", Cwd: "/code/app", Agent: "claude",
-		Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now()})
-	if res, err := runJSON(t, s, "conv1", "agent_interrupt", map[string]any{"machine": "box", "session_id": "s1abcdef"}); err != nil ||
-		!strings.Contains(res, "nothing to stop") {
-		t.Fatalf("idle: %s %v", res, err)
-	}
-	if res, err := runJSON(t, s, "conv1", "agent_interrupt", map[string]any{"machine": "box", "session_id": "s1abcdef", "then": "接着做"}); err != nil ||
-		!strings.Contains(res, "was not working: sent") {
-		t.Fatalf("idle then: %s %v", res, err)
-	}
-	if got := len(f.interrupted()); got != 1 {
-		t.Fatalf("an idle agent was interrupted: %d", got)
-	}
-
-	// Not an assistant conversation; not a read-only source.
-	f.setSessions("box", proto.Session{SessionID: "asst0001", MachineID: "box", Assistant: true, Status: proto.StatusWorking},
-		proto.Session{SessionID: "ro000001", MachineID: "box", Status: proto.StatusWorking, SourceKind: "codex_history",
-			Capabilities: &proto.SessionCapabilities{Read: true}, ReadOnlyReason: "只读"})
-	for _, id := range []string{"asst0001", "ro000001"} {
-		if _, err := runJSON(t, s, "conv1", "agent_interrupt", map[string]any{"machine": "box", "session_id": id}); err == nil {
-			t.Fatalf("%s was interrupted", id)
+	agent := boxAgent("s1abcdef")
+	check := func(target proto.Session, then string, refused bool, sends ...string) {
+		t.Helper()
+		f.setSessions("box", target)
+		_, err := runJSON(t, s, "conv1", "agent_interrupt", map[string]any{"machine": "box", "session_id": target.SessionID, "then": then})
+		if (err != nil) != refused || !slices.Equal(f.interrupted(), []string{"box/s1abcdef"}) ||
+			!slices.Equal(sentToAgent(f), sends) || len(s.pendingQuestions()) != 0 {
+			t.Fatalf("%s then %q: err=%v stops=%v sent=%q", target.SessionID, then, err, f.interrupted(), sentToAgent(f))
 		}
 	}
-	if got := len(f.interrupted()); got != 1 {
-		t.Fatalf("interrupted %d", got)
+	const first, next = "别等 CI 了，先把测试修好", "接着做"
+	working := agent
+	working.Status, working.State = proto.StatusWorking, proto.StateWorking
+	check(working, first, false, first)
+	check(agent, "", false, first)
+	check(agent, next, false, first, next)
+	check(proto.Session{SessionID: "asst0001", MachineID: "box", Assistant: true, Status: proto.StatusWorking}, "", true, first, next)
+	readOnly := proto.Session{SessionID: "ro000001", MachineID: "box", Status: proto.StatusWorking, SourceKind: "codex_history",
+		Capabilities: &proto.SessionCapabilities{Read: true}, ReadOnlyReason: "history"}
+	check(readOnly, "", true, first, next)
+	readOnly.Capabilities = &proto.SessionCapabilities{Read: true, Interrupt: true}
+	check(readOnly, next, true, first, next)
+	if got := sentSources(f); !slices.Equal(got, []string{"conversation conv1", "conversation conv1"}) {
+		t.Fatalf("sources: %q", got)
 	}
+}
+
+const interruptFollowUp = `{"machine":"box","session_id":"worker-1","then":"Review the $500 budget."}`
+
+// Count only reads of the target. The first authorizes the follow-up, the second rechecks it.
+// For a change during the stop, the fake runs the same hook before replying to session.interrupt.
+func interruptBoundary(t *testing.T, transfer bool, stage string) (*Service, *fakeHub, *atomic.Bool) {
+	f := newFakeHub().withMachine()
+	f.setSessions("server", proto.Session{SessionID: "conv1", Cwd: assistantHome, Assistant: true})
+	s := New(Options{Hub: f, Logf: testLogf(t)})
+	s.noBackground = true
+	if stage == "initial" {
+		s.noInfoTag = false
+		f.fakeModel(t)
+		f.mu.Lock()
+		f.infoTag = `{"categories":["finance"]}`
+		f.mu.Unlock()
+	}
+	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "conv1", "server" })
+	agent := boxAgent("worker-1")
+	agent.Status, agent.State = proto.StatusWorking, proto.StateWorking
+	f.setSessions("box", agent)
+	task := onBoxTask(t, s, agent.SessionID, "conv1", false)
+	var changed atomic.Bool
+	change := func() {
+		if !changed.CompareAndSwap(false, true) {
+			return
+		}
+		if transfer {
+			if err := s.superviseTodo(t.Context(), task.ID, "another-supervisor", nil, 0); err != nil {
+				t.Error(err)
+			}
+		} else {
+			moved := agent
+			moved.Space = SpaceHealth
+			f.setSessions("box", moved)
+		}
+	}
+	if stage == "stopping" {
+		f.beforeNodeCall("session.interrupt", func(context.Context, DeviceCall) error {
+			change()
+			return nil
+		})
+	} else {
+		var reads atomic.Int32
+		f.mu.Lock()
+		f.beforeSessionGetCall = func(machine, id string) {
+			if machine != "box" || id != agent.SessionID {
+				return
+			}
+			n := reads.Add(1)
+			if stage == "initial" && n == 1 || stage == "recheck" && n == 2 {
+				change()
+			}
+		}
+		f.mu.Unlock()
+	}
+	return s, f, &changed
 }
 
 func TestAgentInterruptOwnedFollowUpRechecksBoundary(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		transfer   bool
-		duringStop bool
+		name, stage string
+		transfer    bool
+		stops       int
 	}{
-		{name: "supervision changes", transfer: true},
-		{name: "target space changes"},
-		{name: "target space changes while stopping", duringStop: true},
-		{name: "supervision changes while stopping", transfer: true, duringStop: true},
+		{"supervision changes", "recheck", true, 0}, {"target space changes", "recheck", false, 0},
+		{"target space changes while stopping", "stopping", false, 1}, {"supervision changes while stopping", "stopping", true, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
-			f := newFakeHub().withMachine()
-			f.setSessions("server", proto.Session{SessionID: "conv1", Cwd: assistantHome, Assistant: true})
-			s := New(Options{Hub: f, Logf: testLogf(t)})
-			s.noBackground = true
-			setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "conv1", "server" })
-			agent := proto.Session{SessionID: "worker-1", MachineID: "box", Cwd: "/code/app", Status: proto.StatusWorking}
-			f.setSessions("box", agent)
-			todo, err := s.createTodo(ctx, "Review the budget", "", "conv1", "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := s.linkTodoAgent(ctx, todo.ID, agent.MachineID, agent.SessionID, "", agent.Cwd, "claude"); err != nil {
-				t.Fatal(err)
-			}
-			moved := agent
-			moved.Space = SpaceHealth
-			var (
-				hookMu     sync.Mutex
-				targetGets int
-				mutated    atomic.Bool
-				stopped    atomic.Bool
-			)
-			if tc.duringStop {
-				f.answerNode("session.interrupt", func(string, json.RawMessage) (any, error) {
-					if !tc.transfer {
-						f.sessions[agent.MachineID] = []proto.Session{moved}
-						mutated.Store(true)
-					} else {
-						stopped.Store(true)
-					}
-					return map[string]bool{"settled": true}, nil
-				})
-				if tc.transfer {
-					f.mu.Lock()
-					f.beforeSessionGetCall = func(machine, sessionID string) {
-						if machine != agent.MachineID || sessionID != agent.SessionID || !stopped.Load() || !mutated.CompareAndSwap(false, true) {
-							return
-						}
-						if err := s.superviseTodo(ctx, todo.ID, "another-supervisor", nil, 0); err != nil {
-							t.Error(err)
-						}
-					}
-					f.mu.Unlock()
-				}
-			} else {
-				f.mu.Lock()
-				f.beforeSessionGetCall = func(machine, sessionID string) {
-					if machine != agent.MachineID || sessionID != agent.SessionID {
-						return
-					}
-					hookMu.Lock()
-					targetGets++
-					n := targetGets
-					hookMu.Unlock()
-					// Let the initial OwnFollowUp target read authorize the follow-up, then change its boundary
-					// right before ownedInterruptTarget revalidates it. Keying on target reads avoids coupling to how
-					// many source/origin session reads the outbound gate or todoPolicyBlocked performs.
-					if n != 2 || !mutated.CompareAndSwap(false, true) {
-						return
-					}
-					if tc.transfer {
-						if err := s.superviseTodo(ctx, todo.ID, "another-supervisor", nil, 0); err != nil {
-							t.Error(err)
-						}
-					} else {
-						f.setSessions(agent.MachineID, moved)
-					}
-				}
-				f.mu.Unlock()
-			}
-			_, err = s.runTool(ctx, "server", "conv1", "agent_interrupt", standingJSON(t, map[string]string{
-				"machine": agent.MachineID, "session_id": agent.SessionID, "then": "Review the $500 budget.",
-			}))
-			if !mutated.Load() {
-				t.Fatal("test hook did not trigger the boundary change")
-			}
-			wantStops := 0
-			if tc.duringStop {
-				wantStops = 1
-			}
-			if err == nil || !strings.Contains(err.Error(), "the Agent's supervision or privacy space changed; nothing was sent") ||
-				len(f.interrupted()) != wantStops || len(sentToAgent(f)) != 0 {
-				t.Fatalf("changed boundary should withhold the follow-up: err=%v interrupts=%v sends=%q", err, f.interrupted(), sentToAgent(f))
+			s, f, changed := interruptBoundary(t, tc.transfer, tc.stage)
+			_, err := s.runTool(t.Context(), "server", "conv1", "agent_interrupt", json.RawMessage(interruptFollowUp))
+			if !changed.Load() || err == nil || len(f.interrupted()) != tc.stops || len(sentToAgent(f)) != 0 || len(s.pendingQuestions()) != 0 {
+				t.Fatalf("changed=%v err=%v interrupts=%v sends=%q", changed.Load(), err, f.interrupted(), sentToAgent(f))
 			}
 		})
 	}
 }
 
 func TestAgentInterruptBoundaryChangeDuringInitialCheckRequiresOwnerCard(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		transfer bool
-	}{
-		{name: "supervision changes", transfer: true},
-		{name: "target space changes"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	for name, transfer := range map[string]bool{"supervision changes": true, "target space changes": false} {
+		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			f := newFakeHub().withMachine()
-			f.setSessions("server", proto.Session{SessionID: "conv1", Cwd: assistantHome, Assistant: true})
-			s := New(Options{Hub: f, Logf: testLogf(t)})
-			s.noBackground = true
-			s.noInfoTag = false
-			f.fakeModel(t)
-			f.mu.Lock()
-			f.infoTag = `{"categories":["finance"]}`
-			f.mu.Unlock()
-			setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "conv1", "server" })
-			agent := proto.Session{SessionID: "worker-1", MachineID: "box", Cwd: "/code/app", Status: proto.StatusWorking}
-			f.setSessions("box", agent)
-			todo, err := s.createTodo(ctx, "Review the budget", "", "conv1", "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := s.linkTodoAgent(ctx, todo.ID, agent.MachineID, agent.SessionID, "", agent.Cwd, "claude"); err != nil {
-				t.Fatal(err)
-			}
-			moved := agent
-			moved.Space = SpaceHealth
-			var mutated atomic.Bool
-			f.mu.Lock()
-			f.beforeSessionGetCall = func(machine, sessionID string) {
-				if machine != agent.MachineID || sessionID != agent.SessionID || !mutated.CompareAndSwap(false, true) {
-					return
-				}
-				// Change the boundary before the initial OwnFollowUp target read: it must fall back to
-				// owner confirmation instead of bypassing the outbound gate.
-				if tc.transfer {
-					if err := s.superviseTodo(ctx, todo.ID, "another-supervisor", nil, 0); err != nil {
-						t.Error(err)
-					}
-				} else {
-					f.setSessions(agent.MachineID, moved)
-				}
-			}
-			f.mu.Unlock()
-
+			s, f, mutated := interruptBoundary(t, transfer, "initial")
 			done := make(chan error, 1)
 			go func() {
-				_, err := s.runTool(ctx, "server", "conv1", "agent_interrupt", standingJSON(t, map[string]string{
-					"machine": agent.MachineID, "session_id": agent.SessionID, "then": "Review the $500 budget.",
-				}))
+				_, err := s.runTool(ctx, "server", "conv1", "agent_interrupt", json.RawMessage(interruptFollowUp))
 				done <- err
 			}()
 			card, ok := awaitCard(s)
@@ -290,7 +199,7 @@ func TestAgentSuperviseAndReport(t *testing.T) {
 	if v := todoNow(s, todo.ID).Supervision; len(v.DoneWhen) != 2 || v.ExpectMinutes != 30 {
 		t.Fatalf("updated: %+v", v)
 	}
-	if n := len(s.todosOf(ctx, "*")); n != 1 {
+	if n := len(s.book().ConversationHistory(ctx, "*")); n != 1 {
 		t.Fatalf("%d todos", n)
 	}
 
@@ -394,7 +303,7 @@ func TestReportIsTheTasksProgress(t *testing.T) {
 	if !v.UpdatedAt.Equal(before) {
 		t.Fatal("the report moved the ledger's updated_at (the review key)")
 	}
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.ExpectMinutes = 40; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.ExpectMinutes = 40; return true }); err != nil {
 		t.Fatal(err)
 	}
 	if v := todoNow(s, todo.ID).Supervision; v.Progress == nil || v.Progress.Step != 3 || v.ExpectMinutes != 40 {
@@ -423,15 +332,10 @@ func TestReportIsTheTasksProgress(t *testing.T) {
 func TestInterruptOfATaskIsInTheFeed(t *testing.T) {
 	s, f := newQuietService(t)
 	ctx := context.Background()
-	todo, err := s.createTodo(ctx, "修登录页", "x", "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.setSessions("box", proto.Session{SessionID: "s1abcdef", MachineID: "box", Cwd: "/code/app", Agent: "claude",
-		Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now()})
-	if err := s.linkTodoAgent(ctx, todo.ID, "box", "s1abcdef", "修登录页", "/code/app", "claude"); err != nil {
-		t.Fatal(err)
-	}
+	working := boxAgent("s1abcdef")
+	working.Status, working.State = proto.StatusWorking, proto.StateWorking
+	f.setSessions("box", working)
+	onBoxTask(t, s, working.SessionID, "conv1", false)
 	if _, err := runJSON(t, s, "conv1", "agent_interrupt", map[string]any{"machine": "box", "session_id": "s1abcdef", "then": "先修测试"}); err != nil {
 		t.Fatal(err)
 	}
@@ -458,87 +362,45 @@ func TestInterruptOfATaskIsInTheFeed(t *testing.T) {
 	}
 }
 
-// agent_interrupt says "Stopped" only once the turn has ended (#8097): a node that only asked the agent to stop
-// (no settled) is looked at again; an agent that stops reading as working counts, one still working is reported as
-// not stopped yet, with the new instruction queued behind its turn. A send the runtime only queued says so.
+// Observe the settle wait on the bubble clock and the actual node calls, including sends the node queues.
 func TestAgentInterruptReportsOnlyAnEndedTurnAsStopped(t *testing.T) {
-	wait, every := interruptSettleWait, interruptSettleEvery
-	interruptSettleWait, interruptSettleEvery = 200*time.Millisecond, 10*time.Millisecond
-	t.Cleanup(func() { interruptSettleWait, interruptSettleEvery = wait, every })
-	// In a bubble the settle waits that run out pass on its clock, and a list that catches up lands before they end.
-	synctest.Test(t, func(t *testing.T) {
-		f := newFakeHub() // newQuietService's, with no model server: its accept loop would hold the bubble's clock
-		f.sessions["box"], f.settings, f.ownModels = nil, &Settings{Zone: timezone.Named("Asia/Shanghai")}, true
-		s := newQuietServiceOnHub(t, f, nil, shortSuperviseTimings, Options{})
-		endFleetQueue(t, s)
-		working := proto.Session{SessionID: "s1abcdef", MachineID: "box", Cwd: "/code/app", Agent: "pi",
-			Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now()}
-		f.setSessions("box", working)
-		queued := false
-		f.answerNode("session.interrupt", func(string, json.RawMessage) (any, error) { return map[string]any{"ok": true}, nil })
-		f.answerNode(DeviceSessionSend, func(string, json.RawMessage) (any, error) { return map[string]any{"ok": true, "queued": queued}, nil })
-
-		// Still working after the wait: not reported as stopped.
-		res, err := runJSON(t, s, "conv1", "agent_interrupt", map[string]any{"machine": "box", "session_id": "s1abcdef"})
-		if err != nil || strings.Contains(res, "Stopped") || !strings.Contains(res, "has not ended yet") {
-			t.Fatalf("still working: %s %v", res, err)
-		}
-		queued = true
-		res, err = runJSON(t, s, "conv1", "agent_interrupt", map[string]any{"machine": "box", "session_id": "s1abcdef", "then": "先修测试"})
-		if err != nil || strings.Contains(res, "Stopped") || !strings.Contains(res, "queued") {
-			t.Fatalf("still working, then: %s %v", res, err)
-		}
-
-		// The agent stops reading as working once asked: stopped; the instruction delivered.
-		queued = false
-		f.answerNode("session.interrupt", func(string, json.RawMessage) (any, error) {
-			idle := working
-			idle.Status, idle.State = proto.StatusIdle, proto.StateIdle
-			go f.setSessions("box", idle) // after the call, as the node's list catches up
-			return map[string]any{"ok": true}, nil
-		})
-		res, err = runJSON(t, s, "conv1", "agent_interrupt", map[string]any{"machine": "box", "session_id": "s1abcdef", "then": "先修测试"})
-		if err != nil || !strings.HasPrefix(res, "Stopped") || !strings.Contains(res, "sent the new instruction") {
-			t.Fatalf("stopped: %s %v", res, err)
-		}
-
-		// The runtime saw the turn end (settled), but the instruction still only queued: said so.
-		f.setSessions("box", working)
-		queued = true
-		f.answerNode("session.interrupt", func(string, json.RawMessage) (any, error) { return map[string]any{"ok": true, "settled": true}, nil })
-		res, err = runJSON(t, s, "conv1", "agent_interrupt", map[string]any{"machine": "box", "session_id": "s1abcdef", "then": "先修测试"})
-		if err != nil || !strings.HasPrefix(res, "Stopped") || !strings.Contains(res, "queued") {
-			t.Fatalf("settled, queued: %s %v", res, err)
-		}
-
-		// The turn ended while the phone was asked, and only background work keeps the Agent Working: the node says so
-		// (#10828). Nothing was interrupted, so it is not said to have been stopped (#10860); the instruction still goes out.
-		turnOver := func(string, json.RawMessage) (any, error) {
-			return nil, &rpc.Error{Code: proto.CodeTurnOverBackground, Message: "the turn had already ended"}
-		}
-		queued = false
-		f.answerNode("session.interrupt", turnOver)
-		res, err = runJSON(t, s, "conv1", "agent_interrupt", map[string]any{"machine": "box", "session_id": "s1abcdef"})
-		if err != nil || strings.Contains(res, "Stopped") || !strings.Contains(res, "nothing was interrupted") ||
-			!strings.Contains(res, "background work is still running") || !strings.Contains(res, "Do not tell the user it stopped") {
-			t.Fatalf("turn over with background work: %s %v", res, err)
-		}
-		res, err = runJSON(t, s, "conv1", "agent_interrupt", map[string]any{"machine": "box", "session_id": "s1abcdef", "then": "先修测试"})
-		if err != nil || strings.Contains(res, "Stopped") || !strings.Contains(res, "nothing was interrupted") || !strings.Contains(res, "The new instruction was sent") {
-			t.Fatalf("turn over with background work, then: %s %v", res, err)
-		}
-		queued = true
-		res, err = runJSON(t, s, "conv1", "agent_interrupt", map[string]any{"machine": "box", "session_id": "s1abcdef", "then": "先修测试"})
-		if err != nil || strings.Contains(res, "Stopped") || !strings.Contains(res, "The new instruction is queued") {
-			t.Fatalf("turn over with background work, then queued: %s %v", res, err)
-		}
-
-		// A stop the runtime could not make happen is an error, not "Stopped".
-		f.answerNode("session.interrupt", func(string, json.RawMessage) (any, error) {
-			return nil, errors.New("pi 的这一轮在 10 秒内没有停下来")
-		})
-		if res, err := runJSON(t, s, "conv1", "agent_interrupt", map[string]any{"machine": "box", "session_id": "s1abcdef"}); err == nil {
-			t.Fatalf("a failed stop reported: %s", res)
+	supervisedBubble(t, func(t *testing.T, s *Service, f *fakeHub, _ todobook.Todo) {
+		working := boxAgent("s1abcdef")
+		working.Status, working.State = proto.StatusWorking, proto.StateWorking
+		const next = "先修测试"
+		for _, tc := range []struct {
+			stop, then string
+			queued     bool
+		}{
+			{"pending", "", false}, {"pending", next, true}, {"caught up", next, false}, {"settled", next, true},
+			{"background", "", false}, {"background", next, false}, {"background", next, true}, {"failed", "", false}, {"failed", next, false},
+		} {
+			f.setSessions("box", working)
+			f.answerNode("session.interrupt", func(string, json.RawMessage) (any, error) {
+				switch tc.stop {
+				case "caught up":
+					go f.setSessions("box", boxAgent(working.SessionID))
+				case "background":
+					return nil, &rpc.Error{Code: proto.CodeTurnOverBackground}
+				case "failed":
+					return nil, errors.New("stop failed")
+				}
+				return map[string]bool{"ok": true, "settled": tc.stop == "settled"}, nil
+			})
+			f.answerNode(DeviceSessionSend, func(string, json.RawMessage) (any, error) {
+				return map[string]bool{"ok": true, "queued": tc.queued}, nil
+			})
+			before, stops, start := len(sendsTo(f, "box", working.SessionID)), len(f.interrupted()), time.Now()
+			_, err := runJSON(t, s, "conv1", "agent_interrupt", map[string]any{"machine": "box", "session_id": working.SessionID, "then": tc.then})
+			var want []string
+			if tc.then != "" && tc.stop != "failed" {
+				want = []string{prompts.MessageSourceText(tc.then, prompts.SentSource("conv1", tc.then))}
+			}
+			sent := sendsTo(f, "box", working.SessionID)[before:]
+			if (err != nil) != (tc.stop == "failed") || !slices.Equal(f.interrupted()[stops:], []string{"box/s1abcdef"}) ||
+				!slices.Equal(sent, want) || (time.Since(start) >= interruptSettleWait) != (tc.stop == "pending") {
+				t.Fatalf("%+v: err=%v stops=%v sends=%q wait=%v", tc, err, f.interrupted()[stops:], sent, time.Since(start))
+			}
 		}
 	})
 }

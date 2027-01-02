@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/bgjob"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/bgjobwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -123,9 +124,7 @@ func TestSupervisionPRConflictAndAllStoppedDedupHaveIndependentLifetimes(t *test
 	}
 	requireSupervisionOK(t, restarted.ensureTodosLoaded(ctx))
 	task.DoneAt = &now
-	restarted.todos.mu.Lock()
-	restarted.todos.todos[task.ID] = &task
-	restarted.todos.mu.Unlock()
+	seedTodoMap(restarted, map[string]*todobook.Todo{task.ID: &task})
 	restarted.pruneAllStoppedDedup(ctx)
 
 	var history map[string]superviseFingerprint
@@ -160,14 +159,9 @@ func TestSupervisionAutomaticSummaryDedupPrunesClosedTasks(t *testing.T) {
 		t.Fatalf("restart or ordinary expiry repeated daily summaries: %d, %v", len(out), err)
 	}
 	requireSupervisionOK(t, restarted.ensureTodosLoaded(ctx))
-	restarted.todos.mu.Lock()
-	restarted.todos.todos[task.ID] = &task
-	restarted.todos.todos[open.ID] = &open
-	restarted.todos.mu.Unlock()
+	seedTodoMap(restarted, map[string]*todobook.Todo{task.ID: &task, open.ID: &open})
 	restarted.pruneAllStoppedDedup(ctx)
-	restarted.todos.mu.Lock()
-	task.DoneAt = &now
-	restarted.todos.mu.Unlock()
+	setDoneAtForTest(restarted, task.ID, now)
 	restarted.pruneAllStoppedDedup(ctx)
 
 	var history map[string]superviseFingerprint

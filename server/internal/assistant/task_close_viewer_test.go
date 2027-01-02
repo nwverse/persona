@@ -48,7 +48,7 @@ func TestMainConversationAcceptsWithAnIdleViewer(t *testing.T) {
 
 // workedTask is a started task whose Agent already answered, so the untouched-dispatch exemption
 // (task_cancel_untouched.go) does not apply.
-func workedTask(t *testing.T) (*Service, *fakeHub, Todo) {
+func workedTask(t *testing.T) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := newTaskService(t)
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
@@ -165,8 +165,8 @@ func TestBackgroundAcceptWithViewerProtectsOwnerActivity(t *testing.T) {
 				ix := proto.Interaction{ID: "question", MachineID: agent.MachineID, SessionID: agent.SessionID, Kind: proto.IxQuestion}
 				pendCard(s, cardbooktest.Card{Ix: ix})
 			case "owner wait":
-				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-					v.Waits = &OwnerWait{At: time.Now(), Reason: "Waiting for the owner"}
+				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
+					v.Waits = &todobook.OwnerWait{At: time.Now(), Reason: "Waiting for the owner"}
 					return true
 				}); err != nil {
 					t.Fatal(err)
@@ -193,13 +193,13 @@ func TestBackgroundAcceptWithViewerProtectsOwnerActivity(t *testing.T) {
 func TestBackgroundAcceptHoldsAliasedOfflineInteraction(t *testing.T) {
 	s := &Service{taskActivity: taskActivityBook{loaded: true}}
 	s.devs = logicalTestDevices(&aliasDevs{fleetDevs: newFleetDevs(), alias: map[string]string{"old-box": "box"}}, s)
-	todo := Todo{ID: "todo", Agents: []TodoAgent{{MachineID: "box", SessionID: "worker"}}}
+	todo := todobook.Todo{ID: "todo", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "worker"}}}
 	ix := proto.Interaction{ID: "question", MachineID: "old-box", SessionID: "worker", Kind: proto.IxQuestion}
 	pendCard(s, cardbooktest.Card{Ix: ix})
 	if _, ok := s.logicalHistory().NodeSessionNoDB("box", "worker"); ok {
 		t.Fatal("the offline worker unexpectedly has live state")
 	}
-	err := s.taskCloseActivitySnapshotErrorExcept(todo, time.Now(), taskCloseExempt{viewers: true, protectInteractions: true})
+	err := s.taskCloseActivitySnapshotErrorExcept(todo, time.Now(), todobook.NewTaskCloseExempt(SessionRef{}, true, true))
 	if err == nil || !strings.Contains(err.Error(), "unanswered user interaction") {
 		t.Fatalf("the aliased pending interaction did not hold the close: %v", err)
 	}
@@ -209,11 +209,11 @@ func TestBackgroundAcceptHoldsAliasedOfflineInteraction(t *testing.T) {
 func TestTaskCloseExemptionDropsOnlyTheOpenPage(t *testing.T) {
 	s, _, todo := workedTask(t)
 	setTaskViewer(t, s, "box", "s1", true)
-	if err := s.taskCloseActivityErrorExcept(context.Background(), todo, time.Now(), taskCloseExempt{}); err == nil ||
+	if err := s.taskCloseActivityErrorExcept(context.Background(), todo, time.Now(), todobook.NewTaskCloseExempt(SessionRef{}, false, false)); err == nil ||
 		!strings.Contains(err.Error(), "viewing") {
 		t.Fatalf("an open page no longer holds an ordinary close: %v", err)
 	}
-	if err := s.taskCloseActivityErrorExcept(context.Background(), todo, time.Now(), taskCloseExempt{viewers: true}); err != nil {
+	if err := s.taskCloseActivityErrorExcept(context.Background(), todo, time.Now(), todobook.NewTaskCloseExempt(SessionRef{}, true, false)); err != nil {
 		t.Fatalf("the viewer exemption still holds: %v", err)
 	}
 }

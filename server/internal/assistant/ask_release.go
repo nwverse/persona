@@ -4,8 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )

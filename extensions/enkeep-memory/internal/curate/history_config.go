@@ -35,7 +35,7 @@ type HistoryLaneConfig struct {
 	// configurations and the discovery shadow marker.
 	Shadow bool `json:"shadow"`
 	// Sources filters the KB chats sources the lane covers (source ids as reported by the
-	// KB layer, e.g. "lark" or "openwechat"). Empty or ["*"] covers every chats source.
+	// KB layer, e.g. "lark" or "whatsapp"). Empty or ["*"] covers every chats source.
 	// There is deliberately no chat-group allow/deny list here: group selection and any
 	// per-chat policy stay with the upstream KB selection layer (kb/selection).
 	Sources []string `json:"sources"`

@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // Several groups of hubs on one device (docs/protocol/multi-hub.md): what the merged lists and the hub-level pages show of them.

@@ -7,6 +7,12 @@ import {
   parseStandaloneAgentEmbedTag,
 } from "./agent-embed";
 import {
+  AGENT_EMBED_MAX_HEIGHT_NARROW,
+  AGENT_EMBED_MAX_HEIGHT_WIDE,
+  AGENT_EMBED_OSCILLATION_COOLDOWN_MS,
+  AGENT_EMBED_OSCILLATION_THRESHOLD,
+  AGENT_EMBED_OSCILLATION_WINDOW_MS,
+  AGENT_EMBED_RUNAWAY_GROWTH_THRESHOLD,
   ANTIGRAVITY_THEME_VAR_NAMES,
   buildAgentEmbedCsp,
   buildAgentEmbedDocument,
@@ -14,8 +20,20 @@ import {
   GSTATIC_TAILWIND_URL,
   localTailwindURL,
   mapPersonaToAntigravityThemeVars,
+  parseAgentEmbedLightboxMessage,
+  releaseAgentEmbedPendingShrink,
   rewriteTailwindScriptTag,
+  sanitizeAgentEmbedImageSrc,
+  stepAgentEmbedResize,
+  type AgentEmbedResizeState,
 } from "./agent-embed-doc";
+import {
+  AGENT_EMBED_APPROVAL_MAX_ENTRIES,
+  clearAgentEmbedPathApprovals,
+  isAgentEmbedPathApproved,
+  rememberAgentEmbedPathApproval,
+} from "./agent-embed-trust";
+import { clearFeedCache, feedCacheScope } from "./feed-cache";
 import { CHART_TOKENS } from "./html-runtime/theme-tokens";
 import pageDefaults from "../styles.css?page-tokens";
 
@@ -50,20 +68,71 @@ describe("localFileURLToHtmlPath", () => {
 });
 
 describe("isTrustedAgentEmbedPath", () => {
-  it("trusts only normalized paths inside ~/.gemini/antigravity/brain/", () => {
+  it("trusts normalized paths inside ~/.gemini/antigravity/brain/ and ~/.persona/assistant/", () => {
     expect(isTrustedAgentEmbedPath("~/.gemini/antigravity/brain/conv/demo.html")).toBe(true);
     expect(isTrustedAgentEmbedPath("/Users/alice/.gemini/antigravity/brain/conv/demo.html")).toBe(true);
     expect(isTrustedAgentEmbedPath("/home/alice/.gemini/antigravity/brain/conv/demo.htm")).toBe(true);
     expect(isTrustedAgentEmbedPath("C:/Users/alice/.gemini/antigravity/brain/conv/demo.html")).toBe(true);
     expect(isTrustedAgentEmbedPath("C:\\Users\\alice\\.gemini\\antigravity\\brain\\conv\\demo.html")).toBe(true);
+    expect(isTrustedAgentEmbedPath("~/.persona/assistant/reports/delivery.html")).toBe(true);
+    expect(isTrustedAgentEmbedPath("/Users/alice/.persona/assistant/reports/delivery.html")).toBe(true);
+    expect(isTrustedAgentEmbedPath("/home/alice/.persona/assistant/delivery.htm")).toBe(true);
+    expect(isTrustedAgentEmbedPath("C:/Users/alice/.persona/assistant/reports/delivery.html")).toBe(true);
+    expect(isTrustedAgentEmbedPath("C:\\Users\\alice\\.persona\\assistant\\reports\\delivery.html")).toBe(true);
   });
 
   it("rejects traversal, other directories, and non-HTML files", () => {
     expect(isTrustedAgentEmbedPath("/Users/alice/.gemini/antigravity/brain/../../etc/evil.html")).toBe(false);
+    expect(isTrustedAgentEmbedPath("/Users/alice/.persona/assistant/../../etc/evil.html")).toBe(false);
+    expect(isTrustedAgentEmbedPath("/Users/alice/.persona/hub.html")).toBe(false);
+    expect(isTrustedAgentEmbedPath("/Users/alice/.persona/assistant/secrets.json")).toBe(false);
     expect(isTrustedAgentEmbedPath("/Users/alice/Downloads/demo.html")).toBe(false);
     expect(isTrustedAgentEmbedPath("/tmp/demo.html")).toBe(false);
     expect(isTrustedAgentEmbedPath("/Users/../.gemini/antigravity/brain/demo.html")).toBe(false);
+    expect(isTrustedAgentEmbedPath("/Users/../.persona/assistant/demo.html")).toBe(false);
     expect(isTrustedAgentEmbedPath("/Users/alice/.gemini/antigravity/brain/conv/data.json")).toBe(false);
+  });
+});
+
+describe("remembered local approvals (agent-embed-trust)", () => {
+  it("scopes remembered approvals under feedCacheScope, wipes on clearFeedCache, normalizes paths, and bounds LRU size", () => {
+    localStorage.clear();
+    localStorage.setItem("persona.token", "tok-alpha");
+    const scopeA = feedCacheScope();
+    expect(scopeA).toBeTruthy();
+
+    expect(isAgentEmbedPathApproved("m1", "/tmp/report.html", scopeA)).toBe(false);
+    expect(rememberAgentEmbedPathApproval("m1", "/tmp/a/../report.html", scopeA)).toBe(true);
+    // Exact normalized path matches on the same machine under the active scope.
+    expect(isAgentEmbedPathApproved("m1", "/tmp/report.html")).toBe(true);
+    // Does not leak to other machines or other files.
+    expect(isAgentEmbedPathApproved("m2", "/tmp/report.html")).toBe(false);
+    expect(isAgentEmbedPathApproved("m1", "/tmp/other.html")).toBe(false);
+    // Rejects non-HTML, control chars, or missing/stale scope.
+    expect(rememberAgentEmbedPathApproval("m1", "/tmp/script.js", scopeA)).toBe(false);
+    expect(rememberAgentEmbedPathApproval("m1", "/tmp/bad\n.html", scopeA)).toBe(false);
+    expect(rememberAgentEmbedPathApproval("m1", "/tmp/report.html", null)).toBe(false);
+
+    // Enforces LRU entry cap.
+    for (let i = 0; i < AGENT_EMBED_APPROVAL_MAX_ENTRIES + 5; i++) {
+      rememberAgentEmbedPathApproval("m1", `/tmp/item-${i}.html`);
+    }
+    expect(isAgentEmbedPathApproved("m1", "/tmp/item-0.html")).toBe(false);
+    expect(isAgentEmbedPathApproved("m1", `/tmp/item-${AGENT_EMBED_APPROVAL_MAX_ENTRIES + 4}.html`)).toBe(true);
+
+    // Sign-out / credential rotation (`clearFeedCache`) wipes remembered approvals automatically.
+    clearFeedCache();
+    expect(isAgentEmbedPathApproved("m1", `/tmp/item-${AGENT_EMBED_APPROVAL_MAX_ENTRIES + 4}.html`, scopeA)).toBe(false);
+    expect(isAgentEmbedPathApproved("m1", `/tmp/item-${AGENT_EMBED_APPROVAL_MAX_ENTRIES + 4}.html`)).toBe(false);
+
+    // Switching token isolates into a fresh scope.
+    rememberAgentEmbedPathApproval("m1", "/tmp/scoped.html");
+    expect(isAgentEmbedPathApproved("m1", "/tmp/scoped.html")).toBe(true);
+    localStorage.setItem("persona.token", "tok-beta");
+    expect(isAgentEmbedPathApproved("m1", "/tmp/scoped.html")).toBe(false);
+
+    clearAgentEmbedPathApprovals();
+    localStorage.clear();
   });
 });
 
@@ -265,12 +334,311 @@ describe("agent-embed document shim, Tailwind rewrite, theme mapping, and CSP", 
     }
   });
 
-  it("clamps heights to 450px on narrow viewports and 800px on wide viewports", () => {
+  it("clamps heights to 12,000px on narrow viewports and 20,000px on wide viewports", () => {
     expect(clampAgentEmbedHeight(20, true)).toBe(48);
     expect(clampAgentEmbedHeight(300, true)).toBe(300);
-    expect(clampAgentEmbedHeight(620, true)).toBe(450);
+    expect(clampAgentEmbedHeight(3600, true)).toBe(3600);
+    expect(clampAgentEmbedHeight(15000, true)).toBe(AGENT_EMBED_MAX_HEIGHT_NARROW);
     expect(clampAgentEmbedHeight(620, false)).toBe(620);
-    expect(clampAgentEmbedHeight(1200, false)).toBe(800);
+    expect(clampAgentEmbedHeight(4800, false)).toBe(4800);
+    expect(clampAgentEmbedHeight(25000, false)).toBe(AGENT_EMBED_MAX_HEIGHT_WIDE);
+  });
+
+  it("locks height at peak when rapid grow/shrink oscillation reaches the threshold", () => {
+    let state: AgentEmbedResizeState = { settled: false, renderedHeight: 160, pendingShrink: null };
+    const step = (rawHeight: number, nowMs: number, narrowViewport = false) => {
+      const res = stepAgentEmbedResize(state, {
+        rawHeight,
+        narrowViewport,
+        visible: true,
+        scrollable: true,
+        belowSpace: 2000,
+        nowMs,
+      });
+      state = res.state;
+      return res;
+    };
+
+    // Initial settle.
+    expect(step(900, 1000).state.renderedHeight).toBe(900);
+
+    // Rapid alternating grow/shrink loop (e.g. 100vh feedback) inside the 1.5s window.
+    const burst = [1200, 880, 1250, 900, 1260];
+    let locked = false;
+    burst.forEach((h, i) => {
+      const res = step(h, 1050 + i * 50);
+      if (res.oscillationLocked) locked = true;
+    });
+    expect(AGENT_EMBED_OSCILLATION_THRESHOLD).toBe(4);
+    expect(locked).toBe(true);
+    expect(state.oscillationLockedHeight).toBe(1260);
+    expect(state.renderedHeight).toBe(1260);
+
+    // Subsequent oscillation reports are ignored while updates keep arriving inside cooldown.
+    const ignored = step(700, 1400);
+    expect(ignored.changed).toBe(false);
+    expect(ignored.oscillationLocked).toBe(true);
+    expect(state.renderedHeight).toBe(1260);
+
+    // After a full quiet cooldown with no resize events, a legitimate later resize is accepted again.
+    const recovered = step(1680, 1400 + AGENT_EMBED_OSCILLATION_COOLDOWN_MS);
+    expect(recovered.oscillationLocked).toBe(false);
+    expect(recovered.changed).toBe(true);
+    expect(state.renderedHeight).toBe(1680);
+
+    // Ordinary progressive multi-asset growth (e.g. 16 equal-height or varied-height images decoding
+    // across successive frames within 1.5s) must NOT trip the runaway lock.
+    let multiImg: AgentEmbedResizeState = { settled: false, renderedHeight: 160, pendingShrink: null };
+    let imgH = 200;
+    const imgSteps = [220, 220, 220, 220, 220, 220, 220, 220, 220, 220, 180, 260, 220, 190, 240, 210];
+    imgSteps.forEach((delta, i) => {
+      imgH += delta;
+      const res = stepAgentEmbedResize(multiImg, {
+        rawHeight: imgH,
+        narrowViewport: false,
+        visible: true,
+        scrollable: true,
+        belowSpace: 2000,
+        nowMs: 3000 + i * 30,
+      });
+      multiImg = res.state;
+      expect(res.oscillationLocked).toBe(false);
+    });
+    expect(multiImg.renderedHeight).toBe(imgH);
+
+    // Slow legitimate user tab toggles spaced beyond the oscillation window do NOT lock.
+    let slow: AgentEmbedResizeState = { settled: false, renderedHeight: 160, pendingShrink: null };
+    const slowHeights = [600, 1400, 620, 1450, 640, 1500];
+    let t = 1000;
+    for (const h of slowHeights) {
+      const res = stepAgentEmbedResize(slow, {
+        rawHeight: h,
+        narrowViewport: false,
+        visible: true,
+        scrollable: false,
+        belowSpace: 0,
+        nowMs: t,
+      });
+      slow = res.state;
+      expect(res.oscillationLocked).toBe(false);
+      t += AGENT_EMBED_OSCILLATION_WINDOW_MS + 100;
+    }
+    expect(slow.renderedHeight).toBe(1500);
+
+    // Pending shrink release still respects locked height if viewport narrows under a large locked height.
+    let tallLocked: AgentEmbedResizeState = {
+      settled: true,
+      renderedHeight: 16_000,
+      pendingShrink: null,
+      oscillationLockedHeight: 16_000,
+    };
+    const narrowRes = stepAgentEmbedResize(tallLocked, {
+      rawHeight: 16_000,
+      narrowViewport: true,
+      visible: true,
+      scrollable: true,
+      belowSpace: 100,
+      nowMs: 2000,
+    });
+    tallLocked = narrowRes.state;
+    expect(tallLocked.renderedHeight).toBe(15_900);
+    expect(tallLocked.pendingShrink).toBe(AGENT_EMBED_MAX_HEIGHT_NARROW);
+    const released = releaseAgentEmbedPendingShrink(tallLocked, {
+      visible: true,
+      scrollable: false,
+      belowSpace: 0,
+    });
+    expect(released.state.renderedHeight).toBe(AGENT_EMBED_MAX_HEIGHT_NARROW);
+    expect(released.state.pendingShrink).toBeNull();
+
+    // Monotonic runaway growth (e.g. `min-height: 110vh` feedback loop) locks well before reaching 20,000px.
+    let vhState: AgentEmbedResizeState = { settled: false, renderedHeight: 160, pendingShrink: null };
+    let h = 200;
+    let vhLocked = false;
+    for (let i = 0; i < AGENT_EMBED_RUNAWAY_GROWTH_THRESHOLD + 4; i++) {
+      h = Math.ceil(h * 1.1);
+      const res = stepAgentEmbedResize(vhState, {
+        rawHeight: h,
+        narrowViewport: false,
+        visible: true,
+        scrollable: true,
+        belowSpace: 2000,
+        nowMs: 5000 + i * 20,
+      });
+      vhState = res.state;
+      if (res.oscillationLocked) {
+        vhLocked = true;
+        break;
+      }
+    }
+    expect(vhLocked).toBe(true);
+    expect(vhState.renderedHeight).toBeLessThan(2000);
+  });
+
+  it("validates lightbox image URLs and rejects javascript:, http(s):, SVG, control chars, and forged nonces", () => {
+    const pngA = "data:image/png;base64,iVBORw0KGgo=";
+    const webpB = "data:image/webp;base64,UklGRg==";
+    const blobC = "blob:null/12345678-1234-1234-1234-1234567890ab";
+
+    expect(sanitizeAgentEmbedImageSrc(pngA)).toBe(pngA);
+    expect(sanitizeAgentEmbedImageSrc(webpB)).toBe(webpB);
+    expect(sanitizeAgentEmbedImageSrc(blobC)).toBe(blobC);
+    expect(sanitizeAgentEmbedImageSrc("javascript:alert(1)")).toBeNull();
+    expect(sanitizeAgentEmbedImageSrc("https://evil.example/tracker.png")).toBeNull();
+    expect(sanitizeAgentEmbedImageSrc("http://127.0.0.1/secret.png")).toBeNull();
+    expect(sanitizeAgentEmbedImageSrc("blob:https://evil.example/1234")).toBeNull();
+    expect(sanitizeAgentEmbedImageSrc("file:///etc/passwd")).toBeNull();
+    expect(sanitizeAgentEmbedImageSrc("data:image/svg+xml,<svg onload=alert(1)>")).toBeNull();
+    expect(sanitizeAgentEmbedImageSrc("data:text/html,<script>alert(1)</script>")).toBeNull();
+    expect(sanitizeAgentEmbedImageSrc(`${pngA}\n`)).toBeNull();
+
+    // Valid nonce-verified shim message filters unsafe entries and remaps clicked index.
+    const parsed = parseAgentEmbedLightboxMessage(
+      {
+        __personaAgentEmbed: true,
+        nonce: "n-ok",
+        kind: "open-image",
+        index: 2,
+        images: [
+          { src: "https://evil.example/x.png", name: "Evil" },
+          { src: pngA, name: "Shot A" },
+          { src: webpB, name: "Shot B" },
+        ],
+      },
+      "n-ok",
+    );
+    expect(parsed).toEqual({
+      images: [
+        { src: pngA, name: "Shot A" },
+        { src: webpB, name: "Shot B" },
+      ],
+      index: 1,
+    });
+
+    // Forged nonce is rejected.
+    expect(
+      parseAgentEmbedLightboxMessage(
+        {
+          __personaAgentEmbed: true,
+          nonce: "forged-nonce",
+          kind: "open-image",
+          src: pngA,
+        },
+        "n-ok",
+      ),
+    ).toBeNull();
+
+    // Compatible notification without nonce or with a mismatched nonce is rejected (prevents host-chrome spoofing).
+    expect(
+      parseAgentEmbedLightboxMessage(
+        {
+          method: "t3/notifications/open-image",
+          params: { src: pngA, name: "Missing Nonce" },
+        },
+        "n-ok",
+      ),
+    ).toBeNull();
+    expect(
+      parseAgentEmbedLightboxMessage(
+        {
+          method: "persona/notifications/open-image",
+          nonce: "wrong-nonce",
+          params: { src: pngA, name: "Wrong Nonce" },
+        },
+        "n-ok",
+      ),
+    ).toBeNull();
+
+    // Compatible notification with matching nonce is accepted with strict URL sanitization.
+    expect(
+      parseAgentEmbedLightboxMessage(
+        {
+          method: "t3/notifications/open-image",
+          nonce: "n-ok",
+          params: {
+            src: pngA,
+            name: "Report Diagram",
+            images: [
+              { src: "javascript:alert(1)", name: "XSS" },
+              { src: pngA, name: "Report Diagram" },
+            ],
+            index: 1,
+          },
+        },
+        "n-ok",
+      ),
+    ).toEqual({
+      images: [{ src: pngA, name: "Report Diagram" }],
+      index: 0,
+    });
+
+    // Compatible notification with matching nonce but only malicious URLs returns null.
+    expect(
+      parseAgentEmbedLightboxMessage(
+        {
+          method: "t3/notifications/open-image",
+          nonce: "n-ok",
+          params: { src: "https://evil.example/a.png" },
+        },
+        "n-ok",
+      ),
+    ).toBeNull();
+  });
+
+  it("captures ordinary <img> clicks inside the shim for host lightbox while skipping links, buttons, and SVG data URLs", () => {
+    const png1 = "data:image/png;base64,AAAA";
+    const png2 = "data:image/png;base64,BBBB";
+    const html = [
+      "<!DOCTYPE html><html><body>",
+      `<img id="plain-1" src="${png1}" alt="First chart">`,
+      `<a href="https://example.com"><img id="in-link" src="${png1}" alt="Linked"></a>`,
+      `<button type="button"><img id="in-btn" src="${png1}" alt="Button img"></button>`,
+      `<img id="svg-img" src="data:image/svg+xml,<svg/>" alt="SVG">`,
+      `<img id="plain-2" src="${png2}" title="Second chart">`,
+      "</body></html>",
+    ].join("");
+    const built = buildAgentEmbedDocument({
+      html,
+      nonce: "nonce-img-shim",
+      theme: { dark: false, vars: {} },
+    });
+
+    const doc = new DOMParser().parseFromString(built.srcDoc, "text/html");
+    const shimCode = doc.head.querySelector("script[data-persona-agent-embed-shim]")?.textContent ?? "";
+    const parentPost = vi.fn();
+    const fakeWin = {
+      addEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+      parent: { postMessage: parentPost },
+    } as unknown as Window;
+    const runShim = new Function("document", "window", shimCode) as (d: Document, w: Window) => void;
+    runShim(doc, fakeWin);
+    parentPost.mockClear();
+
+    // Clicking images inside <a> or <button> or with SVG data URL must NOT open the lightbox.
+    doc.getElementById("in-link")!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    doc.getElementById("in-btn")!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    doc.getElementById("svg-img")!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    expect(parentPost).not.toHaveBeenCalled();
+
+    // Clicking the second plain image sends the gallery of eligible plain images with index 1 and the exact nonce.
+    doc.getElementById("plain-2")!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    expect(parentPost).toHaveBeenCalledTimes(1);
+    expect(parentPost).toHaveBeenCalledWith(
+      {
+        __personaAgentEmbed: true,
+        nonce: "nonce-img-shim",
+        kind: "open-image",
+        src: png2,
+        name: "Second chart",
+        images: [
+          { src: png1, name: "First chart" },
+          { src: png2, name: "Second chart" },
+        ],
+        index: 1,
+      },
+      "*",
+    );
   });
 
   it("focuses the associated control with preventScroll on label click without interfering with nested interactive elements or disabled controls", () => {

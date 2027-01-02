@@ -189,11 +189,10 @@ func sendsRun(t *testing.T, seed int64) {
 	routes := h.routes() // built once per hub: routes() records h.apiMux, so posts at once must share it
 	var hubSide *rpc.Peer
 	link := func() {
-		m := h.byID["box"]
+		m := h.reg().MachineByID("box")
 		if m == nil {
 			m = newMachine(h, MachineConfig{ID: "box", Name: "box"})
-			h.byID["box"] = m
-			h.machines = append(h.machines, m)
+			h.reg().AddRosterMachine("box", m)
 		}
 		hubIn, nodeOut := io.Pipe()
 		nodeIn, hubOut := io.Pipe()

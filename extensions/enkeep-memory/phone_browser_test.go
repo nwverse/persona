@@ -372,7 +372,7 @@ func TestPhoneSpeakerSevenCasesUseOwnerClassifier(t *testing.T) {
 
 func TestPhoneCurationEightStatesAndFourSurfaces(t *testing.T) {
 	a := v4App(t)
-	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	a.c.St.Lock()
 	a.c.St.S.Runs = []*store.Run{{Kind: "daily", Period: "2026-12-22", Finished: "2026-12-23T04:14:00Z"}}
 	a.c.St.Unlock()
@@ -407,7 +407,7 @@ func TestPhoneCurationEightStatesAndFourSurfaces(t *testing.T) {
 	if got := curationStatusAt(tr, a.c.St.S, "03:30", false, false, now); !strings.Contains(got, "catching up") {
 		t.Fatalf("backlog status = %q", got)
 	}
-	a.c.St.S.Runs[0].Period = "2026-12-29"
+	a.c.St.S.Runs[0].Period = expectedDailyPeriod(now, "03:30")
 	if got := curationStatusAt(tr, a.c.St.S, "03:30", false, false, now); !strings.Contains(got, "automatic curation is on") {
 		t.Fatalf("normal status = %q", got)
 	}
@@ -422,6 +422,23 @@ func TestPhoneCurationEightStatesAndFourSurfaces(t *testing.T) {
 		b, _ := json.Marshal(raw)
 		if !strings.Contains(string(b), want) {
 			t.Errorf("%s does not carry shared status %q: %s", name, want, b)
+		}
+	}
+}
+
+func TestPhoneCurationBacklogAtFutureMonthBoundaries(t *testing.T) {
+	for _, now := range []time.Time{
+		time.Date(2027, 2, 1, 12, 0, 0, 0, time.UTC),
+		time.Date(2027, 12, 31, 12, 0, 0, 0, time.UTC),
+	} {
+		st := &store.State{Runs: []*store.Run{{Kind: "daily", Period: "2026-12-22"}}}
+		st.Runs[0].Finished = now.Add(-time.Hour).Format(time.RFC3339)
+		if got := curationStatusAt(tr{en: true}, st, "03:30", false, false, now); !strings.Contains(got, "catching up") {
+			t.Fatalf("%s backlog status = %q", now.Format("2006-01-02"), got)
+		}
+		st.Runs[0].Finished = now.Add(-37 * time.Hour).Format(time.RFC3339)
+		if got := curationStatusAt(tr{en: true}, st, "03:30", false, false, now); !strings.Contains(got, "stalled") {
+			t.Fatalf("%s stale status = %q", now.Format("2006-01-02"), got)
 		}
 	}
 }

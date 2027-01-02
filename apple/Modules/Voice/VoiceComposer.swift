@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// Where the bar was, after a call ended by itself (docs/assistant/voice.md 1.2 L): Voice Ended, why, and Continue (or Retry), Open Settings,

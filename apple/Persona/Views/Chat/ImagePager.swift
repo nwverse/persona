@@ -104,18 +104,34 @@ final class PagerScrollView: UIScrollView, UIScrollViewDelegate {
     }
 
     #if os(iOS)
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        guard newWindow == nil, let previous = statusBarWindow, let coordinator = statusBarOwner?.transitionCoordinator else { return }
+        coordinator.animate(alongsideTransition: nil) { [weak previous] _ in
+            guard let previous else { return }
+            ToastWindowHook.scheduleStatusBarRecovery(for: previous)
+        }
+    }
+
     /// The viewer hides the status bar with its bars (`.statusBarHidden`), but its full-screen cover is presented over
     /// full screen, which leaves the status bar to the page under it unless it captures it: the status bar stayed over
     /// the picture (#18225).
     override func didMoveToWindow() {
         super.didMoveToWindow()
         statusBarRevision += 1
+        let previousOwner = statusBarOwner
         statusBarOwner = nil
         guard let window else {
             let previous = statusBarWindow
             statusBarWindow = nil
-            DispatchQueue.main.async { [weak previous] in
-                if let previous { ToastWindowHook.refreshStatusBar(for: previous) }
+            if let previous {
+                if let coordinator = previousOwner?.transitionCoordinator {
+                    coordinator.animate(alongsideTransition: nil) { [weak previous] _ in
+                        guard let previous else { return }
+                        ToastWindowHook.scheduleStatusBarRecovery(for: previous)
+                    }
+                }
+                ToastWindowHook.scheduleStatusBarRecovery(for: previous)
             }
             return
         }

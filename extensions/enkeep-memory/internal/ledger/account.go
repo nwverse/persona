@@ -206,6 +206,9 @@ func mergeStricterSessionHint(caller, stHint entry.SessionQuoteHint) entry.Sessi
 	if entry.HasWeakTaskTodoPath(stHint.Cwd) || out.Cwd == "" {
 		out.Cwd = stHint.Cwd
 	}
+	if cls, reason, ok := entry.ExplicitAutomatedSessionOverride(caller, stHint); ok {
+		out.SessionClass, out.StickyBy = cls, reason
+	}
 	return out
 }
 

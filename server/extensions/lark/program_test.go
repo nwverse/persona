@@ -20,20 +20,25 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/exttest"
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/extensions/lark/inboxjob"
 	"github.com/nwverse/persona/server/extensions/lark/syncread"
 	"github.com/nwverse/persona/server/extensions/lark/syncstore"
 )
 
-// The candidate asks for the platform's addresses, a place for its access tokens, its sync and its Inbox, and the
-// knowledge base's links without a body. It starts nothing by itself. The one ID of the Lark module it claims is the
-// sync's: the Inbox has one of its own beside the built-in connector's. It claims none of larkx or feishu-sidebar.
+// The candidate asks for the platform's addresses, a place for its access tokens, its sync, its Inbox and its one
+// inactive bot channel, and the knowledge base's links without a body. It starts nothing by itself: the bot channel is
+// served only after explicit activation. The one ID of the Lark module it claims is the sync's: the Inbox has one of
+// its own beside the built-in connector's. It claims none of larkx or feishu-sidebar.
 func TestManifestAsksOnlyForSyncAndInbox(t *testing.T) {
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(Manifest, &m); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"activation_events", "replaces"} {
+	if string(m["activation_events"]) != `["on_startup"]` {
+		t.Fatal("channel program needs startup activation")
+	}
+	for _, key := range []string{"replaces"} {
 		if m[key] != nil {
 			t.Errorf("the manifest declares %s: %s", key, m[key])
 		}
@@ -48,18 +53,24 @@ func TestManifestAsksOnlyForSyncAndInbox(t *testing.T) {
 		t.Errorf("permissions %v, want %v", permissions, want)
 	}
 	var contributes map[string][]struct {
-		ID           string   `json:"id"`
-		Placement    string   `json:"placement"`
-		Capabilities []string `json:"capabilities"`
+		ID           string          `json:"id"`
+		Placement    string          `json:"placement"`
+		Capabilities json.RawMessage `json:"capabilities"`
 	}
 	if err := json.Unmarshal(m["contributes"], &contributes); err != nil {
 		t.Fatal(err)
 	}
 	pages, tokens, connectors := contributes["ui"], contributes["lark_token_providers"], contributes["connectors"]
-	if len(contributes) != 3 || len(connectors) != 2 || connectors[0].ID != syncread.ConnectorID || connectors[1].ID != inboxjob.ConnectorID ||
-		!slices.Equal(connectors[1].Capabilities, []string{"status", "inbox"}) || len(pages) != 1 || pages[0].ID != statusPage || pages[0].Placement != "extension_page" ||
+	var inboxCapabilities []string
+	if err := json.Unmarshal(connectors[1].Capabilities, &inboxCapabilities); err != nil {
+		t.Fatal(err)
+	}
+	if len(contributes) != 4 || len(contributes["channel"]) != 1 || contributes["channel"][0].ID != "feishu" ||
+		len(connectors) != 2 || connectors[0].ID != syncread.ConnectorID || connectors[1].ID != inboxjob.ConnectorID ||
+		!slices.Equal(inboxCapabilities, []string{"status", "inbox"}) ||
+		len(pages) != 1 || pages[0].ID != statusPage || pages[0].Placement != "extension_page" ||
 		len(tokens) != 1 || tokens[0].ID != tokensContribution {
-		t.Fatalf("contributes %s, want the status page, the token provider, the sync and the Inbox", m["contributes"])
+		t.Fatalf("contributes %s, want the status page, the token provider, the sync, the Inbox and one bot", m["contributes"])
 	}
 }
 
@@ -204,4 +215,30 @@ func TestStandaloneSiteSettingsSurviveCleanEnvironment(t *testing.T) {
 	if syncread.BindingSites(b).Allows("https://personal.example.test/docx/control") {
 		t.Fatal("partially decoded settings permitted a site")
 	}
+}
+
+func TestDrainStopsWorkersBeforeResume(t *testing.T) {
+	var w workers
+	w.gate.Enable(true)
+	started := make(chan bool, 1)
+	w.start(t.Context(), func(ctx context.Context) { started <- true; <-ctx.Done() })
+	<-started
+	release, _ := w.gate.Begin()
+	result, err := w.drain(t.Context(), wire.DrainParams{Action: wire.DrainActionDrain})
+	if err != nil || result.Drained || result.SafeToCutover {
+		t.Fatal("a writer is still active", err)
+	}
+	release()
+	if _, ok := w.gate.Begin(); ok {
+		t.Fatal("accepted work after drain")
+	}
+	result, err = w.drain(t.Context(), wire.DrainParams{Action: wire.DrainActionStatus})
+	if err != nil || !result.Drained || !result.SafeToCutover {
+		t.Fatal("not drained", err)
+	}
+	result, err = w.drain(t.Context(), wire.DrainParams{Action: wire.DrainActionResume})
+	if err != nil || !result.Resumed {
+		t.Fatal("did not resume", err)
+	}
+	<-started
 }

@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -190,11 +191,10 @@ func TestLedgerCardDecisionsAttachTaskProjectDirectionScopeAndTTL(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.s.todos.mu.Lock()
-	row := e.s.todos.todos[todo.ID]
+	row, _ := e.s.book().Resident(todo.ID)
 	row.Project = "proj-alpha"
-	row.Supervision = &Supervision{Supervisor: "conv_lead_a"}
-	e.s.todos.mu.Unlock()
+	row.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
+	seedTodoMap(e.s, map[string]*todobook.Todo{todo.ID: &row})
 
 	ix := proto.Interaction{ID: "card-main-task", MachineID: "box", SessionID: "conv_main", TodoID: wireids.TodoID(todo.ID), Kind: proto.IxQuestion,
 		ToolName: "ask_user", CreatedAt: createdAt,
@@ -229,13 +229,8 @@ func TestCardDecisionScopeAndMetaUnit(t *testing.T) {
 	createdAt := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 
-	s.todos.mu.Lock()
-	if s.todos.todos == nil {
-		s.todos.todos = map[string]*Todo{}
-	}
-	s.todos.todos["todo_weather"] = &Todo{ID: "todo_weather", Title: "Ship weather", Supervision: &Supervision{Supervisor: "conv_lead"}}
-	s.todos.todos["todo_noproj"] = &Todo{ID: "todo_noproj", Title: "Main chore", Supervision: &Supervision{Supervisor: "conv1"}}
-	s.todos.mu.Unlock()
+	seedTodoMap(s, map[string]*todobook.Todo{"todo_weather": &todobook.Todo{ID: "todo_weather", Title: "Ship weather", Supervision: &todobook.Supervision{Supervisor: "conv_lead"}}})
+	seedTodoMap(s, map[string]*todobook.Todo{"todo_noproj": &todobook.Todo{ID: "todo_noproj", Title: "Main chore", Supervision: &todobook.Supervision{Supervisor: "conv1"}}})
 
 	for _, c := range []struct {
 		ix             proto.Interaction

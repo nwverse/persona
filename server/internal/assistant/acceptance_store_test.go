@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -30,9 +31,8 @@ func TestAcceptStoreFailureIsNotAccepted(t *testing.T) {
 		e.st.FailPuts(err)
 	}
 	stage := func() string {
-		e.s.todos.mu.Lock()
-		defer e.s.todos.mu.Unlock()
-		return e.s.todos.todos["todo_v1"].Stage
+		cur, _ := e.s.book().Resident("todo_v1")
+		return cur.Stage
 	}
 	lastNote := func() string {
 		e.mu.Lock()
@@ -98,9 +98,7 @@ func TestAcceptStoreFailureIsNotAccepted(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := newBoardEnvOn(t, st)
-	r.s.todos.mu.Lock()
-	r.s.todos.todos["todo_v1"] = &Todo{ID: "todo_v1", Title: "Fix the login crash", Origin: "conv1"}
-	r.s.todos.mu.Unlock()
+	seedTodoMap(r.s, map[string]*todobook.Todo{"todo_v1": &todobook.Todo{ID: "todo_v1", Title: "Fix the login crash", Origin: "conv1"}})
 	asked = at.Format(timeKeyLayout)
 	st.FailSettings(errors.New("database unavailable"))
 	if ok, err := r.s.acceptReviewRound(ctx, "todo_v1", asked); ok.taken || !errors.Is(err, acceptance.ErrStore) {

@@ -3,8 +3,43 @@ import PersonaWire
 import PersonaExtensionWire
 import SwiftUI
 
+/// Observe route changes here so a late hello or Manager roster can start the read without
+/// reloading the conversation feed or tying the request to the tray's open/closed state.
+private struct ConversationTaskLoader: View {
+    let scope: TasksStore.ConversationScope
+
+    private nonisolated struct Request: Hashable, Sendable {
+        var scope: TasksStore.ConversationScope
+        var manager: String?
+        var core: Bool
+        var refresh: Int
+    }
+
+    var body: some View {
+        if let client = AppModel.shared.api(scope.group) {
+            let manager = scope.manager ?? client.shownManager ?? client.taskRouteDefaultManager
+            let api = client.manager(manager)
+            if api.supportsConversationTasks || api.helloTaskRouteFeatures.todoRelatedConversation {
+                let request = Request(scope: scope, manager: manager, core: api.supportsConversationTasks,
+                                      refresh: TodoStore.shared.conversationRefresh)
+                Color.clear.tabActiveTask(id: request) {
+                    await TasksStore.shared.refreshConversationTasks(scope, api: api)
+                }
+            }
+        }
+    }
+}
+
 /// The bar and the tray open over it.
 struct AssistantActionBar: View {
+    static var usesConversationTasks: Bool {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .phone
+        #else
+        false
+        #endif
+    }
+
     var conversation: String
     /// The conversation's own session: its cards (Persona asking, an approval) wait in Needs You.
     var key: SessionKey? = nil
@@ -260,6 +295,11 @@ struct AssistantActionBar: View {
         } message: { _ in
             Text("Questions, decisions, and approvals still need individual attention.")
         }
+        .background {
+            if Self.usesConversationTasks {
+                ConversationTaskLoader(scope: .init(group: barScope.group, conversation: conversation, manager: shown?.manager))
+            }
+        }
         .tabActiveTask(id: barScope) {
             // In front again (the tab, the app), or another scope: what turned with the clock meanwhile is worked out now,
             // not a minute on. Restarted for each scope, so it ticks only the bar shown.
@@ -362,8 +402,11 @@ struct AssistantActionBar: View {
             ? Set(todos.values.filter { $0.rolePipeline != nil }.filter { store.decisionHidden($0) }.map(\.id))
             : Set<String>()
         let hasWrapUp = isMain && model.api != nil ? HandoffWrapUp.hasItems(InboxStore.shared.scopedHandedOff, sessionID: conversation) : false
+        let scope = TasksStore.ConversationScope(group: group, conversation: conversation, manager: shown?.manager)
         return ActionBarInputs(
-            conversation: conversation, main: main, group: group, isMain: isMain, todos: todos,
+            conversation: conversation, main: main, group: group, isMain: isMain,
+            finishedScope: usesConversationTasks ? .conversation : .recent,
+            membership: store.membership(for: scope), todos: todos,
             sessions: sessions, interactions: interactions, interactionSessions: interactionSessions,
             plans: plans, feed: feed, now: now,
             restored: TodoRestores.load(), going: going, views: views,
@@ -384,7 +427,8 @@ struct AssistantActionBar: View {
             interactions: inputs.interactions, plans: inputs.plans, feed: inputs.feed, now: inputs.now, restored: inputs.restored,
             going: inputs.going, views: inputs.views, superseded: inputs.superseded,
             messageWaits: { inputs.waitingMessages.contains($0.id) }, decisionHidden: { inputs.hiddenDecisions.contains($0.id) },
-            directUserOnly: inputs.isMain, shown: inputs.shown)
+            directUserOnly: inputs.isMain, shown: inputs.shown, finishedScope: inputs.finishedScope,
+            membership: inputs.membership)
         var content = ActionTrayContent(entries, asks: inputs.asks)
         content.groupNeedsYou(inputs.groupsNeedsYou, conversation: inputs.conversation, origin: { inputs.todos[$0]?.origin },
                               title: { inputs.titles[$0] })

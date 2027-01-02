@@ -41,6 +41,7 @@ func init() {
 		"GET "+TaskWorkspacePath+"/triage/window",
 		"POST "+TaskWorkspacePath+"/triage/corrections",
 		"GET "+TaskWorkspacePath+"/okr/directions/{id}",
+		"GET "+TaskWorkspacePath+"/okr/overview",
 	)
 }
 

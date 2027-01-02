@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -96,5 +97,144 @@ func TestRelayAfterRemovalRefused(t *testing.T) {
 		case one.code == proto.CodeLauncherMissing && !strings.Contains(string(refusal.Data), `"launcher":"own"`):
 			t.Errorf("%s: the refusal does not name the deleted launcher: %s", name, refusal.Data)
 		}
+	}
+}
+
+// relayChecks is a computer that is asked about launchers: what it is asked about fails fails with err, until it is asked
+// about another one after that. pin is the direction lead's, "" for none.
+type relayChecks struct {
+	pin, fails string
+	err        error
+	failed     bool
+	asked      []string
+	refused    error // what choosing a launcher came to
+}
+
+func (r *relayChecks) engine(ctx context.Context) func(string) (string, error) {
+	return func(name string) (string, error) {
+		r.asked = append(r.asked, name)
+		if name == r.fails {
+			r.failed = true
+			return "", Asked(ctx, r.err)
+		}
+		if r.failed {
+			r.fails = ""
+		}
+		engine, err := afterRemovalEngine(name)
+		return engine, Asked(ctx, err)
+	}
+}
+
+// relay relays a message to "chat", whose launcher own was deleted: on the pin when it runs the conversation's engine, else on
+// what the conversation goes to (ApplyLogicalSegmentDefault), as Service.resolveLogicalSendModel has it.
+func (r *relayChecks) relay(t *testing.T, c *Component) (params map[string]any, err error) {
+	t.Helper()
+	params = map[string]any{"text": "continue"}
+	err = c.Relay(t.Context(), "server", "chat", "assistant", false, true, params,
+		func(ctx context.Context, machine, sid string, p map[string]any, _ i18n.Lang, _, follows bool) (bool, error) {
+			check := r.engine(ctx)
+			if r.pin != "" {
+				if engine, err := check(r.pin); err == nil && engine == "claude" {
+					p["launcher"] = r.pin
+					return true, nil
+				}
+			}
+			_, _, r.refused = c.ApplyLogicalSegmentDefault(ctx, "assistant", machine, sid, machine, "own", "claude", "claude", "own", "", "high", "plan", "", "", false, follows, p, check)
+			return true, r.refused
+		})
+	return params, err
+}
+
+func relayedAfterRemoval(t *testing.T, tc afterRemoval) *Component {
+	t.Helper()
+	c := tc.component(t)
+	h := c.host.(segmentHost)
+	h.conv = switchedLogicalConversation("server", "chat", "own", "claude", "claude", "own", "", "high")
+	c.host = relayedHost{h}
+	return c
+}
+
+// A computer that answers again between two questions has still not said whether the first launcher runs there. The message
+// waits, instead of going to the default or a substitute, and the next try finds the launcher it belongs on (#52863).
+func TestRelayWaitsWhenTheComputerMissedAnEarlierQuestion(t *testing.T) {
+	coded := func(code string) error { return &rpc.Error{Code: code, Message: code} }
+	for name, err := range map[string]error{
+		"offline":      apierr.ErrOffline,
+		"timeout":      context.DeadlineExceeded,
+		"machine gone": coded(assistantwire.CodeMachineOffline),
+		"link dropped": coded(assistantwire.CodeNodeClosed),
+		"reconnecting": coded(devicewire.CodeNodeReconnecting),
+		"deadline":     coded(devicewire.CodeDeadline),
+	} {
+		for what, tc := range map[string]struct {
+			setup      afterRemoval
+			pin, fails string
+			want       string // where the next try goes
+		}{
+			"the pin, then the default":                 {afterRemoval{def: "claude"}, "shell", "shell", "shell"},
+			"the pin, then a substitute":                {afterRemoval{def: "cx", substitutes: []string{"gw-key"}}, "shell", "shell", "shell"},
+			"the default, then a substitute":            {afterRemoval{def: "claude", substitutes: []string{"gw-key"}}, "", "claude", "claude"},
+			"the first substitute, then the second one": {afterRemoval{def: "cx", substitutes: []string{"shell", "gw-key"}}, "", "shell", "shell"},
+		} {
+			t.Run(name+"/"+what, func(t *testing.T) {
+				c := relayedAfterRemoval(t, tc.setup)
+				r := &relayChecks{pin: tc.pin, fails: tc.fails, err: err}
+				if p, got := r.relay(t, c); !errors.Is(got, rpc.ErrNotSent) || !errors.Is(got, err) || len(p) != 1 {
+					t.Fatalf("asked about %v: relayed with %v (%v), want it not sent", r.asked, p, got)
+				}
+				if r.refused == nil { // a choice may claim the one try that a model over its limit gets
+					t.Fatalf("asked about %v: a launcher was chosen, and then not used", r.asked)
+				}
+				if p, got := r.relay(t, c); got != nil || p["launcher"] != tc.want {
+					t.Fatalf("the next try: relayed with %v (%v), want it on %s", p, got, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// The same where the choice comes to a launcher without another question to the computer.
+func TestRelayWaitsWhenALauncherIsChosenWithoutAnAnswer(t *testing.T) {
+	c := relayedAfterRemoval(t, afterRemoval{def: "claude"})
+	params := map[string]any{"text": "continue"}
+	err := c.Relay(t.Context(), "server", "chat", "assistant", false, true, params,
+		func(ctx context.Context, _, _ string, p map[string]any, _ i18n.Lang, _, _ bool) (bool, error) {
+			_ = Asked(ctx, apierr.ErrOffline)
+			p["launcher"] = "claude"
+			return true, nil
+		})
+	if !errors.Is(err, rpc.ErrNotSent) || len(params) != 1 {
+		t.Fatalf("relayed with %v (%v), want it not sent", params, err)
+	}
+}
+
+// A computer that says no has answered: the message goes on to the default, or to a substitute, at once.
+func TestRelayGoesOnAfterTheComputerRefusedALauncher(t *testing.T) {
+	coded := func(code string) error { return &rpc.Error{Code: code, Message: code} }
+	for name, err := range map[string]error{
+		"missing":        coded(proto.CodeLauncherMissing),
+		"out of scope":   coded(proto.CodeLauncherOutOfScope),
+		"own service":    coded(proto.CodeLauncherOwnService),
+		"another kind":   coded(assistantwire.CodeLauncherOtherKind),
+		"unknown engine": coded(assistantwire.CodeBadRequest),
+	} {
+		for what, tc := range map[string]struct {
+			setup      afterRemoval
+			pin, fails string
+			want       string
+		}{
+			"the pin, then the default":      {afterRemoval{def: "claude"}, "shell", "shell", "claude"},
+			"the default, then a substitute": {afterRemoval{def: "claude", substitutes: []string{"gw-key"}}, "", "claude", "gw-key"},
+		} {
+			c := relayedAfterRemoval(t, tc.setup)
+			r := &relayChecks{pin: tc.pin, fails: tc.fails, err: err}
+			if p, got := r.relay(t, c); got != nil || p["launcher"] != tc.want {
+				t.Errorf("%s, %s: asked about %v: relayed with %v (%v), want it on %s", name, what, r.asked, p, got, tc.want)
+			}
+		}
+	}
+	c := relayedAfterRemoval(t, afterRemoval{def: "claude"})
+	if p, err := (&relayChecks{pin: "cx"}).relay(t, c); err != nil || p["launcher"] != "claude" {
+		t.Errorf("a pin of another agent: relayed with %v (%v), want it on claude", p, err)
 	}
 }

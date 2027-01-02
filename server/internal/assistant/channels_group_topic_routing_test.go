@@ -58,7 +58,7 @@ func TestChannelRoutingModes(t *testing.T) {
 			t.Fatalf("PUT per_group_and_topic: %d %s", rec.Code, rec.Body.String())
 		}
 
-		topicA, topicB := channelroute.TopicKey("oc_gA", "omt_1"), channelroute.TopicKey("oc_gB", "omt_1")
+		topicA, topicB := channel.TopicKey("oc_gA", "omt_1"), channel.TopicKey("oc_gB", "omt_1")
 		groupA, groupB := channelroute.GroupKey("oc_gA"), channelroute.GroupKey("oc_gB")
 		legacy := "legacy_chat:root_1"
 		sessions := map[string]string{"": "m1"}
@@ -148,7 +148,7 @@ func TestChannelRoutingModes(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		topicSess := boundThread(s, channelroute.TopicKey("oc_g1", "omt_1"))
+		topicSess := boundThread(s, channel.TopicKey("oc_g1", "omt_1"))
 		if f.sent() != 1 || topicSess == "" {
 			t.Fatalf("per_topic topic: starts=%d sess=%q", f.sent(), topicSess)
 		}

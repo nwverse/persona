@@ -1970,6 +1970,10 @@ func (c *Curator) forgetWithStatus(from func(ref string) bool) (removed int, sta
 	// model's reading of the source; the Done lookup goes through the byte-offset index.
 	rejBefore := len(c.St.S.Rejections)
 	c.St.S.Rejections = slices.DeleteFunc(c.St.S.Rejections, func(r store.Rejection) bool {
+		if r.Code == store.RejectionWrongLineageBlock && from(r.Source) {
+			removed++
+			return true
+		}
 		d, ok, derr := c.St.DoneGet(r.Key)
 		if derr != nil || !ok || d == nil || !from(d.Chat) {
 			return false

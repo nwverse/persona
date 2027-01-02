@@ -103,6 +103,18 @@ class FixtureBackend:
         items = [x for x in self._feed_items() if (include_done or not x["done"]) and (include_box or not x["collapsed"])]
         return {"chats": items[:limit], "messages": []}
 
+    def feed_groups(self, wanted_groups, *, page_size=100, max_pages=20):
+        specs = {str(x).strip().casefold() for x in (wanted_groups or ()) if isinstance(x, str) and str(x).strip()}
+        configured = getattr(self, "_feed_groups_data", None) or {}
+        groups = {}
+        group_ids = {}
+        for idx, (name, chat_ids) in enumerate(configured.items(), start=1):
+            clean = str(name).strip()
+            if clean and clean.casefold() in specs:
+                groups[clean] = frozenset(str(cid).strip() for cid in (chat_ids or ()) if str(cid).strip())
+                group_ids[clean] = str(idx)
+        return {"complete": True, "groups": groups, "group_ids": group_ids}
+
     def chat_read_states(self, chat_ids):
         by_id = {x["id"]: dict(x, unreadable=False) for x in self._feed_items()}
         return {cid: by_id.get(cid, {"id": cid, "unreadable": False}) for cid in chat_ids}

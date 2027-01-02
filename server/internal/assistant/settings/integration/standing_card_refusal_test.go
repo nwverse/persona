@@ -2,13 +2,14 @@ package integration_test
 
 import (
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"net/http"
 	"runtime/debug"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"

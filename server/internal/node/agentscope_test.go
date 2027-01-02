@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
 )
 
 func withAgentScopeSupport(t *testing.T, ok bool, version int) {
@@ -102,7 +104,7 @@ func TestAgentScopeStartFileRunsCommandWhateverBusctlSays(t *testing.T) {
 		unit := agentScopeUnit("s1", "x")
 		path := filepath.Join(dir, "agent-start-1.sh")
 		out := filepath.Join(dir, "ran")
-		script := startScript(path, "echo $$ > "+shellQuote(out), agentScopeLines(unit, sh))
+		script := startfile.StartScript(path, "echo $$ > "+shellQuote(out), agentScopeLines(unit, sh))
 		if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
 			t.Fatal(err)
 		}

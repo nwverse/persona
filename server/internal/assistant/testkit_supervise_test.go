@@ -5,10 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -18,6 +14,11 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 
 	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
@@ -31,6 +32,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -87,7 +89,7 @@ func turnWithRecordedDeployment(t *testing.T, s *Service, f *fakeHub) {
 	if s.deploy.forge == nil {
 		s.deploy.forge = &fakeForge{merged: true, sha: mergeSHA}
 	}
-	if todo, ok := s.todos.activeTodo([2]string{"box", "s1"}); ok && todo.PRURL == "" {
+	if todo, ok := s.book().ActiveTodo([2]string{"box", "s1"}); ok && todo.PRURL == "" {
 		s.setTaskStage(t.Context(), todo.ID, "", "https://github.com/o/r/pull/9")
 	}
 	agentTurn(s, f, proto.StatusDone, deployedReply, 0)
@@ -151,11 +153,11 @@ func waitAcceptCard(t *testing.T, s *Service, id string, posts func() []string) 
 	t.Helper()
 	waitFor(t, "the 请验收 card", func() bool { a := askOf(s, id); return a != nil && a.MessageID != "" && acceptCardOf(posts()) != "" })
 }
-func acceptedForUserCheck(t *testing.T) (*Service, *fakeHub, Todo) {
+func acceptedForUserCheck(t *testing.T) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	return acceptedForUserCheckOn(t, nil)
 }
-func acceptedForUserCheckOn(t *testing.T, store Store) (*Service, *fakeHub, Todo) {
+func acceptedForUserCheckOn(t *testing.T, store Store) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f, todo, _, _ := conclusionServiceOn(t, store, false)
 	waitsForReview(t, s, f, todo.ID, "The layout is ready to inspect.")
@@ -174,19 +176,19 @@ func runJSON(t *testing.T, s *Service, self, name string, args map[string]any) (
 }
 
 // conclusionService is newSupervisedService with the Lark bot on (task reports on with the execution steps, the card as before #3218, and only_conclusions as given): the cards it posts and the notes it writes are kept.
-func conclusionService(t *testing.T, onlyConclusions bool) (s *Service, f *fakeHub, todo Todo, posts, notes func() []string) {
+func conclusionService(t *testing.T, onlyConclusions bool) (s *Service, f *fakeHub, todo todobook.Todo, posts, notes func() []string) {
 	t.Helper()
 	return conclusionServiceOn(t, nil, onlyConclusions)
 }
 
 // conclusionServiceOn is conclusionService with st as its database (nil: none).
-func conclusionServiceOn(t *testing.T, st Store, onlyConclusions bool) (s *Service, f *fakeHub, todo Todo, posts, notes func() []string) {
+func conclusionServiceOn(t *testing.T, st Store, onlyConclusions bool) (s *Service, f *fakeHub, todo todobook.Todo, posts, notes func() []string) {
 	t.Helper()
 	return conclusionServiceWithHub(t, st, onlyConclusions, nil)
 }
 
 // conclusionServiceWithHub is conclusionServiceOn with wrap installing a Hub wrapper around f before New starts any background work.
-func conclusionServiceWithHub(t *testing.T, st Store, onlyConclusions bool, wrap func(*fakeHub) Hub) (s *Service, f *fakeHub, todo Todo, posts, notes func() []string) {
+func conclusionServiceWithHub(t *testing.T, st Store, onlyConclusions bool, wrap func(*fakeHub) Hub) (s *Service, f *fakeHub, todo todobook.Todo, posts, notes func() []string) {
 	t.Helper()
 	f = newFakeHub()
 	f.sessions["box"] = nil
@@ -291,14 +293,12 @@ func cardsWith(posts []string, want string) (out []string) {
 func judgeConcluded(t *testing.T, s *Service, todo string) {
 	t.Helper()
 	ctx := context.Background()
-	s.todos.mu.Lock()
-	s.todos.todos[todo].Priority = "high"
-	s.todos.mu.Unlock()
-	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, todo, func(v *Supervision) bool {
-		v.State = todobook.ReviewAccepted
-		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewAccepted, By: reviewerJudge})
-		return true
-	})))
+	bookEditRow(s, todo, func(t *todobook.Todo) { t.Priority = "high" })
+	ledger295 := seedSupervisionCopy(t, s, todo)
+
+	ledger295.State = todobook.ReviewAccepted
+	ledger295.Reviews = append(ledger295.Reviews, todobook.TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewAccepted, By: reviewerJudge})
+	requireSupervisionOK(t, supervisionChangeError(seedSupervisionValue(ctx, s, todo, ledger295)))
 	if ok, err := s.reviewDoneTodo(ctx, todo, "判官核对通过", true); err != nil || !ok {
 		t.Fatalf("close: %v %v", ok, err)
 	}
@@ -306,13 +306,13 @@ func judgeConcluded(t *testing.T, s *Service, todo string) {
 	s.askConclusion(ctx, cur, conclusionInput{Outcome: acceptance.OutcomeCannot, Reason: "对方接口不对外开放", Link: "https://docs.example.com/api",
 		Verified: supervisorVerified(cur)})
 }
-func completeReviewChecks(todo Todo) []ReviewCheck {
+func completeReviewChecks(todo todobook.Todo) []todobook.ReviewCheck {
 	if todo.Supervision == nil {
 		return nil
 	}
-	checks := make([]ReviewCheck, 0, len(todo.Supervision.DoneWhen))
+	checks := make([]todobook.ReviewCheck, 0, len(todo.Supervision.DoneWhen))
 	for _, criterion := range todo.Supervision.DoneWhen {
-		checks = append(checks, ReviewCheck{Criterion: criterion, Met: true, Evidence: "verified: " + criterion})
+		checks = append(checks, todobook.ReviewCheck{Criterion: criterion, Met: true, Evidence: "verified: " + criterion})
 	}
 	return checks
 }
@@ -338,18 +338,18 @@ func doneReply(text string) taskDoneReply {
 	return taskDoneReply{TaskDoneReply: prompts.TaskDoneReply{Machine: "desk", Ask: "Fix the login retry", Text: text}}
 }
 
-func findingTask(t *testing.T, st Store) (*Service, Todo) {
+func findingTask(t *testing.T, st Store) (*Service, todobook.Todo) {
 	t.Helper()
 	s, _, todo := findingTaskWithHub(t, st)
 	return s, todo
 }
 
-func findingTaskWithHub(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
+func findingTaskWithHub(t *testing.T, st Store) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	return findingTaskWithOpts(t, st, Options{})
 }
 
-func findingTaskWithOpts(t *testing.T, st Store, opts Options) (*Service, *fakeHub, Todo) {
+func findingTaskWithOpts(t *testing.T, st Store, opts Options) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := newQuietServiceWithOpts(t, st, shortSuperviseTimings, opts)
 	holdDigest(s)
@@ -361,7 +361,7 @@ func findingTaskWithOpts(t *testing.T, st Store, opts Options) (*Service, *fakeH
 	return s, f, todo
 }
 
-func reportFindings(t *testing.T, s *Service, todo Todo, findings []investigationFinding) *investigationFindings {
+func reportFindings(t *testing.T, s *Service, todo todobook.Todo, findings []todobook.InvestigationFinding) *todobook.InvestigationFindings {
 	t.Helper()
 	raw, err := json.Marshal(map[string]any{"kind": "done", "text": "Investigation report is ready.", "findings": findings})
 	requireSupervisionOK(t, err)
@@ -370,14 +370,14 @@ func reportFindings(t *testing.T, s *Service, todo Todo, findings []investigatio
 	return todoNow(s, todo.ID).Supervision.Investigation
 }
 
-func confirmTestFindings(s *Service, id string, version uint64, dispositions ...findingDisposition) (string, error) {
+func confirmTestFindings(s *Service, id string, version uint64, dispositions ...todobook.FindingDisposition) (string, error) {
 	return reviewErr(s, id, map[string]any{
-		"verdict": reviewFindings, "findings_review": findingReview{Version: version, Dispositions: dispositions},
+		"verdict": reviewFindings, "findings_review": todobook.FindingReview{Version: version, Dispositions: dispositions},
 	})
 }
 
 var (
-	investigateLogs = investigationFinding{ID: "logs", Summary: "Missing detailed log", Next: "Diagnose the missing log", Source: "report#logs"}
+	investigateLogs = todobook.InvestigationFinding{ID: "logs", Summary: "Missing detailed log", Next: "Diagnose the missing log", Source: "report#logs"}
 )
 
 func (e *todoEventEnv) reports(at time.Time, stuckToo bool) []assistantwire.LeaderReportEvent {
@@ -407,17 +407,16 @@ func (e *todoEventEnv) leaderTask(title, lead string) string {
 func (e *todoEventEnv) worked(id string) {
 	e.t.Helper()
 	gone := time.Now().UTC().Add(-time.Hour)
-	e.s.todos.mu.Lock()
-	t := e.s.todos.todos[id]
-	t.Agents = append(t.Agents, TodoAgent{MachineID: "mac", SessionID: "s-worked", Cwd: "/home/owner/work", LinkedAt: gone.Add(-time.Hour), ReleasedAt: &gone})
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, id, func(t *todobook.Todo) {
+		t.Agents = append(t.Agents, todobook.TodoAgent{MachineID: "mac", SessionID: "s-worked", Cwd: "/home/owner/work", LinkedAt: gone.Add(-time.Hour), ReleasedAt: &gone})
+	})
 }
 
 func (e *todoEventEnv) review(id, verdict, note string) {
 	e.t.Helper()
-	_, _, err := e.s.updateSupervision(context.Background(), id, func(v *Supervision) bool {
+	_, _, err := e.s.updateSupervision(context.Background(), id, func(v *todobook.Supervision) bool {
 		v.State = verdict
-		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: verdict, Note: note})
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: time.Now().UTC(), Verdict: verdict, Note: note})
 		return true
 	})
 	requireSupervisionOK(e.t, err)
@@ -516,7 +515,7 @@ type selfCheckTestStore struct {
 	nsCards        []db.NorthStarCard
 	nsErr          error
 	modelUsage     map[string]db.ModelUsage
-	sentAsUser     []db.SentAsUser
+	sentAsUser     []connectorwire.SentAsUser
 	cardSettingErr error
 	putSettingsErr error // what PutSettings answers (nil: memStore's)
 }
@@ -575,8 +574,8 @@ func (s *selfCheckTestStore) ModelUsageByPurpose(context.Context, time.Time, int
 	return s.modelUsage, nil
 }
 
-func (s *selfCheckTestStore) SentAsUsersForArchive(_ context.Context, connector string, since, until time.Time) ([]db.SentAsUser, error) {
-	var out []db.SentAsUser
+func (s *selfCheckTestStore) SentAsUsersForArchive(_ context.Context, connector string, since, until time.Time) ([]connectorwire.SentAsUser, error) {
+	var out []connectorwire.SentAsUser
 	for _, row := range s.sentAsUser {
 		if (connector == "" || row.Connector == connector) && !row.At.Before(since) && row.At.Before(until) {
 			out = append(out, row)
@@ -616,18 +615,18 @@ func startCount(f *fakeHub) int {
 // assignSupervisor makes conversation to the task's explicitly assigned supervisor, apart from the main one.
 func assignSupervisor(t *testing.T, s *Service, id, to string) {
 	t.Helper()
-	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(context.Background(), id, func(v *Supervision) bool {
+	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(context.Background(), id, func(v *todobook.Supervision) bool {
 		v.Supervisor, v.SupervisorSource = to, "explicit"
 		return true
 	})))
 }
 
-func stoppedFixture(now time.Time) (Todo, []proto.Session) {
+func stoppedFixture(now time.Time) (todobook.Todo, []proto.Session) {
 	at := now.Add(-superviseAllStoppedAfter)
-	t := Todo{ID: "task", Title: "Example task", Supervision: &Supervision{Supervisor: "supervisor", ExpectMinutes: 1440}}
+	t := todobook.Todo{ID: "task", Title: "Example task", Supervision: &todobook.Supervision{Supervisor: "supervisor", ExpectMinutes: 1440}}
 	var sessions []proto.Session
 	for _, id := range []string{"first", "second"} {
-		t.Agents = append(t.Agents, TodoAgent{MachineID: "box", SessionID: id})
+		t.Agents = append(t.Agents, todobook.TodoAgent{MachineID: "box", SessionID: id})
 		sessions = append(sessions, proto.Session{MachineID: "box", SessionID: id, State: proto.StateUnread,
 			Status: proto.StatusDone, StateSince: at, UpdatedAt: at, LastText: "Waiting for the other agent",
 			Work: &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitAgent, Wait: "the other agent's review", TurnAt: at}})
@@ -747,14 +746,14 @@ func startsOf(f *fakeHub) []map[string]any {
 	return slices.Clone(f.starts)
 }
 
-func autoReviewOf(s *Service, id string) AutoReview {
+func autoReviewOf(s *Service, id string) todobook.AutoReview {
 	if a := todoNow(s, id).Supervision.AutoReview; a != nil {
 		return *a
 	}
-	return AutoReview{}
+	return todobook.AutoReview{}
 }
 
-func autoReviewTask(t *testing.T, store Store) (*Service, *fakeHub, Todo, *reviewNode) {
+func autoReviewTask(t *testing.T, store Store) (*Service, *fakeHub, todobook.Todo, *reviewNode) {
 	t.Helper()
 	s, f, todo := newSupervisedServiceOn(t, store)
 	editReviewPlan(t, s, todo, func(task *PlanTask) {
@@ -785,12 +784,12 @@ func withReviewWorktreeStatus(f *fakeHub) {
 	}
 }
 
-func editReviewPlan(t *testing.T, s *Service, todo Todo, change func(*PlanTask)) {
+func editReviewPlan(t *testing.T, s *Service, todo todobook.Todo, change func(*PlanTask)) {
 	t.Helper()
 	requireSupervisionOK(t, s.patchPlanTask(t.Context(), todo.PlanID, 0, change))
 }
 
-func setReviewWorkMode(t *testing.T, s *Service, todo Todo, mode assistantwire.WorkMode) {
+func setReviewWorkMode(t *testing.T, s *Service, todo todobook.Todo, mode assistantwire.WorkMode) {
 	t.Helper()
 	if b, ok := s.tbriefs.OfTodo(s, todo.ID); ok && b.WorkModeNow == mode {
 		return
@@ -819,12 +818,12 @@ func reviewWorkerTurn(s *Service, f *fakeHub, status, text string) {
 }
 
 // newBackgroundService permits legacy background review. Independent review still needs an explicit opt-in.
-func newBackgroundService(t *testing.T) (*Service, *fakeHub, Todo) {
+func newBackgroundService(t *testing.T) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	return newBackgroundServiceOn(t, nil)
 }
 
-func newBackgroundServiceOn(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
+func newBackgroundServiceOn(t *testing.T, st Store) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f, todo := newSupervisedServiceOn(t, st)
 	s.noBackground = false
@@ -1114,19 +1113,19 @@ func settledDigests(t *testing.T, s *Service) {
 }
 
 // reviewTestTask plans one supervised task from conv1 and waits for either its linked Agent or its failed start.
-func reviewTestTask(t *testing.T, s *Service, f *fakeHub, over map[string]any, startErr error) Todo {
+func reviewTestTask(t *testing.T, s *Service, f *fakeHub, over map[string]any, startErr error) todobook.Todo {
 	t.Helper()
 	known := map[string]bool{}
-	for _, todo := range s.todosOf(context.Background(), "conv1") {
+	for _, todo := range s.book().ConversationHistory(context.Background(), "conv1") {
 		known[todo.ID] = true
 	}
 	f.setFailStart(startErr)
 	raw, err := json.Marshal(briefTask(over))
 	requireSupervisionOK(t, err)
 	planAndStart(t, s, "conv1", raw)
-	var found Todo
+	var found todobook.Todo
 	waitFor(t, "the planned task's start result", func() bool {
-		for _, todo := range s.todosOf(context.Background(), "conv1") {
+		for _, todo := range s.book().ConversationHistory(context.Background(), "conv1") {
 			if known[todo.ID] {
 				continue
 			}
@@ -1191,7 +1190,7 @@ func waitForSuperviseMutex(t *testing.T, method string, mu *sync.Mutex) {
 const linkedPRURL = "https://github.com/example/repo/pull/12"
 
 // agentTask is a supervised task of conv1 whose agent is the secretary sec00001 on box.
-func agentTask(t *testing.T, s *Service, f *fakeHub) Todo {
+func agentTask(t *testing.T, s *Service, f *fakeHub) todobook.Todo {
 	t.Helper()
 	secretary(f)
 	if _, err := runJSON(t, s, "conv1", "agent_send", map[string]any{"machine": "box", "session_id": "sec00001",
@@ -1205,9 +1204,7 @@ func agentTask(t *testing.T, s *Service, f *fakeHub) Todo {
 func closeTodo(t *testing.T, s *Service, id string) {
 	t.Helper()
 	now := time.Now()
-	s.todos.mu.Lock()
-	defer s.todos.mu.Unlock()
-	s.todos.todos[id].DoneAt = &now
+	bookEditRow(s, id, func(t *todobook.Todo) { t.DoneAt = &now })
 }
 
 // continuesTask records that to-do next carries on to-do prev (task_brief_todos.continues).
@@ -1249,7 +1246,7 @@ func turnInboxSignalsOn(t *testing.T, s *Service) {
 }
 
 // supervisedTodo is a task of the main conversation conv1 under its supervision.
-func supervisedTodo(t *testing.T, s *Service, title string) Todo {
+func supervisedTodo(t *testing.T, s *Service, title string) todobook.Todo {
 	t.Helper()
 	ctx := context.Background()
 	todo, err := s.createTodo(ctx, title, "做"+title, "conv1", "")
@@ -1307,23 +1304,23 @@ func (f *fakeHub) noticesTo(id string) []string {
 }
 
 // newLeaderService plans work from direction lead1, which owns its task from dispatch through review.
-func newLeaderService(t *testing.T) (*Service, *fakeHub, Todo) {
+func newLeaderService(t *testing.T) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	return newLeaderServiceOn(t, nil)
 }
 
-func newLeaderServiceOn(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
+func newLeaderServiceOn(t *testing.T, st Store) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	return newLeaderServiceFromAgentNumberOn(t, st, 0)
 }
 
 // Public agent tools require at least eight characters of the session id. A seeded fake counter lets those tests exercise the real tool without relaxing its lookup contract; older fixtures keep their usual s1, s2 ids.
-func newLeaderServiceFromAgentNumberOn(t *testing.T, st Store, agentNumber int) (*Service, *fakeHub, Todo) {
+func newLeaderServiceFromAgentNumberOn(t *testing.T, st Store, agentNumber int) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	return newConversationPlanServiceOn(t, st, "lead1", agentNumber)
 }
 
-func newConversationPlanServiceOn(t *testing.T, st Store, conversation string, agentNumber int) (*Service, *fakeHub, Todo) {
+func newConversationPlanServiceOn(t *testing.T, st Store, conversation string, agentNumber int) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := newQuietServiceOn(t, st)
 	f.agents = agentNumber
@@ -1348,24 +1345,22 @@ func newConversationPlanServiceOn(t *testing.T, st Store, conversation string, a
 	return s, f, todo
 }
 
-func mechanicalFixture(t *testing.T) (*Service, *fakeHub, Todo, proto.Session, time.Time) {
+func mechanicalFixture(t *testing.T) (*Service, *fakeHub, todobook.Todo, proto.Session, time.Time) {
 	t.Helper()
 	s, f := workService(t)
 	now := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
 	c := stopped("mech-agent", "finished at PR")
 	c.MachineID, c.Cwd = "box", "/code/repo"
 	f.setSessions("box", c)
-	todo := Todo{ID: "todo-mechanical", Title: "Ship change", PRURL: "https://github.com/example/repo/pull/12",
-		Agents:      []TodoAgent{{MachineID: "box", SessionID: c.SessionID, Cwd: c.Cwd, Source: "manual"}},
+	todo := todobook.Todo{ID: "todo-mechanical", Title: "Ship change", PRURL: "https://github.com/example/repo/pull/12",
+		Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: c.SessionID, Cwd: c.Cwd, Source: "manual"}},
 		Delivery:    &stages.TodoDelivery{State: stages.DeliveryPR, Unblock: stages.UnblockOther, Gate: "upstream review", At: now.Add(-time.Hour)},
-		Supervision: &Supervision{Supervisor: "conv1", DoneWhen: []string{"live and verified"}, UpdatedAt: now.Add(-2 * time.Hour)}}
-	s.todos.mu.Lock()
-	if s.todos.todos == nil {
-		s.todos.todos = map[string]*Todo{}
+		Supervision: &todobook.Supervision{Supervisor: "conv1", DoneWhen: []string{"live and verified"}, UpdatedAt: now.Add(-2 * time.Hour)}}
+	if todoRowsForTest(s) == nil {
+		replaceTodoRowsForTest(s, map[string]*todobook.Todo{})
 	}
 	copy := copyTodoLocked(&todo)
-	s.todos.todos[todo.ID] = &copy
-	s.todos.mu.Unlock()
+	putTodoAt(s, todo.ID, copy)
 	setPR := func(pr map[string]any) {
 		f.answerNode("git.pr", func(string, json.RawMessage) (any, error) {
 			return map[string]any{"pr": pr}, nil
@@ -1401,7 +1396,7 @@ func newOwnerDeliveryDevs() *fleetDevs {
 }
 
 // archivedOwnerDeliveryTask leaves a judged read-only result turn on disk while removing its worker from the machine's current live inventory. The original conversation has an open cardless supervision round carrying no result-turn id.
-func archivedOwnerDeliveryTask(t *testing.T, online bool) (*Service, *fakeHub, *fleetDevs, Todo, time.Time) {
+func archivedOwnerDeliveryTask(t *testing.T, online bool) (*Service, *fakeHub, *fleetDevs, todobook.Todo, time.Time) {
 	t.Helper()
 	devs := newOwnerDeliveryDevs()
 	s, f, todo, at := ownerDeliveryTaskWithDevs(t, nil, devs)
@@ -1427,12 +1422,12 @@ func archiveOwnerDeliveryWorker(devs *fleetDevs, online bool) {
 
 const investigationAnswer = "Both samples have the same checksum."
 
-func ownerDeliveryTask(t *testing.T, st Store) (*Service, *fakeHub, Todo, time.Time) {
+func ownerDeliveryTask(t *testing.T, st Store) (*Service, *fakeHub, todobook.Todo, time.Time) {
 	t.Helper()
 	return ownerDeliveryTaskWithDevs(t, st, nil)
 }
 
-func ownerDeliveryTaskWithDevs(t *testing.T, st Store, devs Devices) (*Service, *fakeHub, Todo, time.Time) {
+func ownerDeliveryTaskWithDevs(t *testing.T, st Store, devs Devices) (*Service, *fakeHub, todobook.Todo, time.Time) {
 	t.Helper()
 	s, f := newQuietServiceWithOpts(t, st, heldSuperviseTimings(), Options{Devices: devs})
 	t.Cleanup(func() { todosTold(t, s) })
@@ -1443,13 +1438,13 @@ func ownerDeliveryTaskWithDevs(t *testing.T, st Store, devs Devices) (*Service, 
 	return s, f, todo, ownerDeliveryAgentTurn(t, s, f, todo.ID)
 }
 
-func startOwnerDeliveryTask(t *testing.T, s *Service, task PlanTask) Todo {
+func startOwnerDeliveryTask(t *testing.T, s *Service, task PlanTask) todobook.Todo {
 	t.Helper()
 	task.Readonly, task.UserRequested = true, true
 	return startReviewPlanTask(t, s, "conv1", task)
 }
 
-func startReviewPlanTask(t *testing.T, s *Service, self string, task PlanTask) Todo {
+func startReviewPlanTask(t *testing.T, s *Service, self string, task PlanTask) todobook.Todo {
 	t.Helper()
 	ctx := t.Context()
 	task.Machine = "box"
@@ -1464,11 +1459,9 @@ func startReviewPlanTask(t *testing.T, s *Service, self string, task PlanTask) T
 	if plan.State == planOpen {
 		requireSupervisionOK(t, supervisionEditError(s.startPlan(ctx, plan.ID, nil, false)))
 	}
-	var todo Todo
+	var todo todobook.Todo
 	waitFor(t, "task Agent", func() bool {
-		s.todos.mu.RLock()
-		defer s.todos.mu.RUnlock()
-		for _, td := range s.todos.todos {
+		for _, td := range todoRowsForTest(s) {
 			if td.PlanID == plan.ID && len(td.Agents) == 1 {
 				todo = copyTodoLocked(td)
 				return true
@@ -1489,7 +1482,7 @@ func planAndStart(t *testing.T, s *Service, conv string, raw json.RawMessage) st
 	return receipt
 }
 
-func reportCleanFindings(t *testing.T, s *Service, todo Todo, text ...string) {
+func reportCleanFindings(t *testing.T, s *Service, todo todobook.Todo, text ...string) {
 	t.Helper()
 	body := "Verified clean."
 	if len(text) > 0 && text[0] != "" {
@@ -1562,9 +1555,9 @@ func ownerDeliveryReply(input proto.Item, at time.Time, middle ...proto.Item) []
 // seedParkUntil records a current parked review with the given Until on id.
 func (e *todoEventEnv) seedParkUntil(id string, until time.Time) {
 	e.t.Helper()
-	requireSupervisionOK(e.t, supervisionChangeError(e.s.updateSupervision(context.Background(), id, func(v *Supervision) bool {
+	requireSupervisionOK(e.t, supervisionChangeError(e.s.updateSupervision(context.Background(), id, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewParked
-		v.Reviews = append(v.Reviews, TaskReview{
+		v.Reviews = append(v.Reviews, todobook.TaskReview{
 			At: time.Now().UTC(), Verdict: todobook.ReviewParked, Until: until, WaitingOn: todobook.ParkSomeoneElse, Parks: 1,
 		})
 		return true
@@ -1615,12 +1608,12 @@ func markLeaderTurnSignalled(t *testing.T, s *Service, g supervisequeue.Signal) 
 	}
 }
 
-func queuedDigestFixture(t *testing.T, titles ...string) (*Service, *fakeHub, []Todo) {
+func queuedDigestFixture(t *testing.T, titles ...string) (*Service, *fakeHub, []todobook.Todo) {
 	t.Helper()
 	s, f := newQuietService(t)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking})
-	var tasks []Todo
+	var tasks []todobook.Todo
 	var signals []supervisequeue.Signal
 	for _, title := range titles {
 		task, err := s.createTodo(context.Background(), title, "Check the example", "conv1", "")
@@ -1644,12 +1637,12 @@ func drainQueuedDigest(t *testing.T, s *Service, f *fakeHub) {
 }
 
 // deliveryReviewService is a supervised task with a GitHub PR, the hub running oldHub and the forge as given, with delivery_gate=live (legacy done_needs_delivery=true) unless off (delivery_gate=off).
-func deliveryReviewService(t *testing.T, forge *fakeForge, hub *runningHub, off bool) (*Service, Todo) {
+func deliveryReviewService(t *testing.T, forge *fakeForge, hub *runningHub, off bool) (*Service, todobook.Todo) {
 	t.Helper()
 	return deliveryReviewServiceOn(t, forge, hub, off, nil)
 }
 
-func deliveryReviewServiceOn(t *testing.T, forge *fakeForge, hub *runningHub, off bool, st Store) (*Service, Todo) {
+func deliveryReviewServiceOn(t *testing.T, forge *fakeForge, hub *runningHub, off bool, st Store) (*Service, todobook.Todo) {
 	t.Helper()
 	s, _, todo := newSupervisedServiceOn(t, st)
 	s.deploy.forge = forge
@@ -1690,7 +1683,7 @@ func (f scopeChangeForge) PRMerge(ctx context.Context, repo string, number int) 
 
 func acceptReview(s *Service, todo string, extra map[string]any) (string, error) {
 	args := map[string]any{"todo_id": todo, "verdict": "accepted", "note": "做完了",
-		"checks": []ReviewCheck{
+		"checks": []todobook.ReviewCheck{
 			{Criterion: "PR 合并到 master", Met: true, Evidence: "draft PR"},
 			{Criterion: "浅色 / 深色截图贴进 PR", Met: true, Evidence: "both screenshots verified"},
 		}}
@@ -1975,7 +1968,7 @@ func stopSupervisionTimers(s *Service) {
 }
 
 // supervisedBubble runs fn in a synctest bubble on newSupervisedService's task: its digests, windows and cleanup pass on the bubble's clock, and a window that is to see nothing ends only once nothing can run before its end. The hub starts no fake model, for tests that ask none: a model server's listener never counts as durably blocked.
-func supervisedBubble(t *testing.T, fn func(t *testing.T, s *Service, f *fakeHub, todo Todo)) {
+func supervisedBubble(t *testing.T, fn func(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo)) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFakeHub()
 		f.sessions["box"], f.settings, f.ownModels = nil, &Settings{Zone: timezone.Named("Asia/Shanghai")}, true
@@ -1996,32 +1989,32 @@ func supervisedBubble(t *testing.T, fn func(t *testing.T, s *Service, f *fakeHub
 }
 
 // newSupervisedService is newQuietService with a task handed out from the main conversation, its agent s1 on box at work, and the criteria given.
-func newSupervisedService(t *testing.T) (*Service, *fakeHub, Todo) {
+func newSupervisedService(t *testing.T) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	return newSupervisedServiceOn(t, nil)
 }
 
 // newSupervisedServiceOn is newSupervisedService with st as its database (nil: none).
-func newSupervisedServiceOn(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
+func newSupervisedServiceOn(t *testing.T, st Store) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	return newSupervisedServiceWithOpts(t, st, Options{})
 }
 
 // newSupervisedServiceWithOpts is newSupervisedServiceOn with caller-supplied Options (such as Logf) installed before New starts any background work.
-func newSupervisedServiceWithOpts(t *testing.T, st Store, opts Options) (*Service, *fakeHub, Todo) {
+func newSupervisedServiceWithOpts(t *testing.T, st Store, opts Options) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := newQuietServiceWithOpts(t, st, shortSuperviseTimings, opts)
 	return s, f, dispatchReviewTask(t, s, f)
 }
 
 // newSupervisedServiceOnHub is newSupervisedServiceWithOpts on a caller-constructed fakeHub f (for tests that wrap f in opts.Hub).
-func newSupervisedServiceOnHub(t *testing.T, f *fakeHub, st Store, opts Options) (*Service, Todo) {
+func newSupervisedServiceOnHub(t *testing.T, f *fakeHub, st Store, opts Options) (*Service, todobook.Todo) {
 	t.Helper()
 	s := newQuietServiceOnHub(t, f, st, shortSuperviseTimings, opts)
 	return s, dispatchReviewTask(t, s, f)
 }
 
-func dispatchReviewTask(t *testing.T, s *Service, f *fakeHub) Todo {
+func dispatchReviewTask(t *testing.T, s *Service, f *fakeHub) todobook.Todo {
 	t.Helper()
 	t.Cleanup(func() { todosTold(t, s) })
 	f.mu.Lock()
@@ -2216,7 +2209,7 @@ func pendingSuperviseSignal(s *Service, todoID, kind string) (supervisequeue.Sig
 }
 
 // A supervised task waiting for review, after its agent stopped with lastText as its last reply. The done judge says it finished, so the ledger is in pending_review.
-func guardedReviewTask(t *testing.T, lastText string) (*Service, *fakeHub, Todo) {
+func guardedReviewTask(t *testing.T, lastText string) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f, todo := newSupervisedService(t)
 	agentTurn(s, f, proto.StatusWorking, "", 0)
@@ -2237,8 +2230,8 @@ func reviewRaw(t *testing.T, todoID string, fields map[string]any) json.RawMessa
 }
 
 // metChecks are the task's two done_when criteria, each met with evidence, so a bare accept passes the criteria check.
-func metChecks() []ReviewCheck {
-	return []ReviewCheck{
+func metChecks() []todobook.ReviewCheck {
+	return []todobook.ReviewCheck{
 		{Criterion: "PR 合并到 master", Met: true, Evidence: "pull/901 merged"},
 		{Criterion: "浅色 / 深色截图贴进 PR", Met: true, Evidence: "both attached"},
 	}
@@ -2337,14 +2330,12 @@ func keptVisible(raw string, err error) bool {
 	return err == nil && strings.Contains(raw, `"downgraded":true`) && strings.Contains(raw, `"visibility":"user"`) && !strings.Contains(raw, `"visibility":"silent"`)
 }
 
-func installStaleTestTodo(s *Service, task Todo) {
-	s.todos.mu.Lock()
-	defer s.todos.mu.Unlock()
-	if s.todos.todos == nil {
-		s.todos.todos = map[string]*Todo{}
+func installStaleTestTodo(s *Service, task todobook.Todo) {
+	if todoRowsForTest(s) == nil {
+		replaceTodoRowsForTest(s, map[string]*todobook.Todo{})
 	}
-	s.todos.todos[task.ID] = &task
-	s.todos.loaded = true
+	putTodoAt(s, task.ID, task)
+	bookForSeed(s)
 }
 
 func requireSupervisionEqual[T comparable](t testing.TB, got, want T, format string) {
@@ -2358,5 +2349,5 @@ func requireSupervisionText(t testing.TB, text, part string, want bool, format s
 }
 
 // Only the error matters when a fixture sets the initial supervisor or review state.
-func supervisionEditError[T any](_ T, err error) error              { return err }
-func supervisionChangeError(_ Supervision, _ bool, err error) error { return err }
+func supervisionEditError[T any](_ T, err error) error                       { return err }
+func supervisionChangeError(_ todobook.Supervision, _ bool, err error) error { return err }

@@ -67,7 +67,7 @@ afterEach(async () => {
 describe("Settings › Hub hide update notices toggle", () => {
   it("renders the toggle, saves hide_update_notice on click, and hides the auto_notice callout once enabled", async () => {
     await mount(status({ auto_notice: true, hide_update_notice: false }));
-    expect(host.textContent).toContain("The Persona server updates itself when idle.");
+    expect(host.textContent).toContain("The Persona server updates automatically.");
     const toggle = host.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="Hide server update notices"]');
     expect(toggle).not.toBeNull();
     expect(toggle!.getAttribute("aria-checked")).toBe("false");
@@ -75,7 +75,7 @@ describe("Settings › Hub hide update notices toggle", () => {
     await act(async () => toggle!.click());
     expect(updateApi).toHaveBeenCalledWith("/hub/update/settings", { method: "PUT", json: { hide_update_notice: true } });
     expect(toggle!.getAttribute("aria-checked")).toBe("true");
-    expect(host.textContent).not.toContain("The Persona server updates itself when idle.");
+    expect(host.textContent).not.toContain("The Persona server updates automatically.");
   });
 
   it("shows the toggle for Docker hubs even when self-update is unavailable", async () => {

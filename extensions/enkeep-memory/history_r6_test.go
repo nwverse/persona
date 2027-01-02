@@ -2,10 +2,12 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
@@ -16,8 +18,9 @@ import (
 func TestR6_SameMonthSizeRotationPreservesUnrelatedEventOnUndo(t *testing.T) {
 	dir, ids := buildReplayApplyFixture(t)
 	evPath := filepath.Join(dir, "events.jsonl")
-	// Seed a small pre-apply active log in the same month (2026-12).
-	preLine := `{"v":2,"at":"2026-12-01T00:00:00Z","run":"pre","kind":"observe","entry":"p1","detail":"small"}` + "\n"
+	month := time.Now().UTC().Format("2006-01")
+	// Seed a small pre-apply active log in the undo's current month.
+	preLine := fmt.Sprintf(`{"v":2,"at":"%s-01T00:00:00Z","run":"pre","kind":"observe","entry":"p1","detail":"small"}`, month) + "\n"
 	if err := os.WriteFile(evPath, []byte(preLine), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -30,8 +33,8 @@ func TestR6_SameMonthSizeRotationPreservesUnrelatedEventOnUndo(t *testing.T) {
 
 	// Simulate same-month size rotation: replace events.jsonl with a new
 	// active log containing ONE unrelated complete event strictly longer than
-	// the Apply-time offset (same month 2026-12!).
-	unrelatedLine := `{"v":2,"at":"2026-12-16T00:00:00Z","run":"unrelated-daily","kind":"observe","entry":"keep-unrelated","detail":"this is a long unrelated complete event line that must survive same-month size rotation intact without truncation"}` + "\n"
+	// the Apply-time offset (the current month, so no month rotation).
+	unrelatedLine := fmt.Sprintf(`{"v":2,"at":"%s-02T00:00:00Z","run":"unrelated-daily","kind":"observe","entry":"keep-unrelated","detail":"this is a long unrelated complete event line that must survive same-month size rotation intact without truncation"}`, month) + "\n"
 	if err := os.WriteFile(evPath, []byte(unrelatedLine), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +112,8 @@ func TestR6_RepairEventTailRefusesNonBoundaryAndDigestMismatch(t *testing.T) {
 func TestR7_SameMonthSizeRotationPreservesValidEOFEventWithoutNewline(t *testing.T) {
 	dir, ids := buildReplayApplyFixture(t)
 	evPath := filepath.Join(dir, "events.jsonl")
-	preLine := `{"v":2,"at":"2026-12-01T00:00:00Z","run":"pre","kind":"observe","entry":"p1","detail":"small"}` + "\n"
+	month := time.Now().UTC().Format("2006-01")
+	preLine := fmt.Sprintf(`{"v":2,"at":"%s-01T00:00:00Z","run":"pre","kind":"observe","entry":"p1","detail":"small"}`, month) + "\n"
 	if err := os.WriteFile(evPath, []byte(preLine), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +126,7 @@ func TestR7_SameMonthSizeRotationPreservesValidEOFEventWithoutNewline(t *testing
 
 	// Same-month rotated active log ending with a VALID complete JSON event
 	// that lacks a trailing newline '\n'.
-	unrelatedNoNL := `{"v":2,"at":"2026-12-16T00:00:00Z","run":"unrelated-daily","kind":"observe","entry":"keep-eof-no-nl","detail":"valid complete event missing trailing newline must be preserved with newline added"}`
+	unrelatedNoNL := fmt.Sprintf(`{"v":2,"at":"%s-02T00:00:00Z","run":"unrelated-daily","kind":"observe","entry":"keep-eof-no-nl","detail":"valid complete event missing trailing newline must be preserved with newline added"}`, month)
 	if err := os.WriteFile(evPath, []byte(unrelatedNoNL), 0o600); err != nil {
 		t.Fatal(err)
 	}

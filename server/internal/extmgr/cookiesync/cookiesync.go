@@ -13,10 +13,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/browsercookies"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -46,15 +49,15 @@ type entry struct {
 }
 
 type aad struct {
-	Token         string   `json:"t"`
-	Source        string   `json:"s"`
-	Target        string   `json:"d"`
-	SourceProfile string   `json:"sp,omitempty"`
-	TargetProfile string   `json:"tp,omitempty"`
-	Sites         []string `json:"sites"`
+	Token         string                     `json:"t"`
+	Source        string                     `json:"s"`
+	Target        string                     `json:"d"`
+	SourceProfile proto.BrowserCookieProfile `json:"sp,omitempty"`
+	TargetProfile proto.BrowserCookieProfile `json:"tp,omitempty"`
+	Sites         []string                   `json:"sites"`
 }
 
-func buildAAD(tok, src, dst, srcProfile, dstProfile string, sites []string) []byte {
+func buildAAD(tok, src, dst string, srcProfile, dstProfile proto.BrowserCookieProfile, sites []string) []byte {
 	raw, _ := json.Marshal(aad{
 		Token: tok, Source: src, Target: dst,
 		SourceProfile: srcProfile, TargetProfile: dstProfile, Sites: sites,
@@ -115,7 +118,7 @@ func (v *Vault) dropLocked(tok string, e *entry) {
 }
 
 // Put encrypts plaintext into a new relay entry bound by AAD to token, source/target machine and profile, and sites.
-func (v *Vault) Put(plaintext []byte, src, dst, srcProfile, dstProfile string, sites []string, ttl time.Duration) (string, error) {
+func (v *Vault) Put(plaintext []byte, src, dst string, srcProfile, dstProfile proto.BrowserCookieProfile, sites []string, ttl time.Duration) (string, error) {
 	if ttl <= 0 || ttl > MaxTTL {
 		ttl = MaxTTL
 	}
@@ -157,7 +160,7 @@ func (v *Vault) Put(plaintext []byte, src, dst, srcProfile, dstProfile string, s
 }
 
 // Take authenticates and decrypts the relay entry bound to the same machines, profiles and sites.
-func (v *Vault) Take(tok, src, dst, srcProfile, dstProfile string, sites []string) ([]byte, error) {
+func (v *Vault) Take(tok, src, dst string, srcProfile, dstProfile proto.BrowserCookieProfile, sites []string) ([]byte, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	now := v.clock()
@@ -250,17 +253,17 @@ func WipeCookies(cs []proto.BrowserCookie) {
 }
 
 // ValidateProfile validates a browser.cookies.* profile name through the shared browsercookies rules.
-func ValidateProfile(profile string) (string, error) {
+func ValidateProfile(profile string) (proto.BrowserCookieProfile, error) {
 	return browsercookies.ValidateCookieProfile(profile)
 }
 
 // RequiresRemoteCapability reports whether profile selects a sidebar remote browser profile.
-func RequiresRemoteCapability(profile string) bool {
+func RequiresRemoteCapability(profile proto.BrowserCookieProfile) bool {
 	return browsercookies.IsRemoteCookieProfile(profile)
 }
 
 // CheckCapability rejects a remote profile when the target node does not advertise remote_browser_cookies_v1.
-func CheckCapability(profile string, capable bool) error {
+func CheckCapability(profile proto.BrowserCookieProfile, capable bool) error {
 	if RequiresRemoteCapability(profile) && !capable {
 		return ErrCapabilityUnsupported
 	}
@@ -269,6 +272,66 @@ func CheckCapability(profile string, capable bool) error {
 
 // SameEndpoint reports whether source and target name the same machine and the same profile. Syncing a profile onto
 // itself is refused; the same machine with two different profiles is allowed.
-func SameEndpoint(srcID, dstID, srcProfile, dstProfile string) bool {
+func SameEndpoint(srcID, dstID string, srcProfile, dstProfile proto.BrowserCookieProfile) bool {
 	return srcID == dstID && srcProfile == dstProfile
+}
+
+// AddProfileParam forwards a non-assistant profile to the node; the assistant browser omits the field so older
+// nodes keep their unchanged wire shape.
+func AddProfileParam(params map[string]any, profile proto.BrowserCookieProfile) {
+	if profile != proto.BrowserCookieProfileAssistant {
+		params["profile"] = string(profile)
+	}
+}
+
+// ProfileNote formats the audit log suffix naming a non-assistant profile, never a cookie value.
+func ProfileNote(profile proto.BrowserCookieProfile) string {
+	if profile == proto.BrowserCookieProfileAssistant {
+		return ""
+	}
+	return " profile=" + string(profile)
+}
+
+// SyncProfileNote formats the audit log suffix naming source and target profiles.
+func SyncProfileNote(src, dst proto.BrowserCookieProfile) string {
+	if src == proto.BrowserCookieProfileAssistant && dst == proto.BrowserCookieProfileAssistant {
+		return ""
+	}
+	return fmt.Sprintf(" profiles=%s->%s", profileLabel(src), profileLabel(dst))
+}
+
+func profileLabel(profile proto.BrowserCookieProfile) string {
+	switch profile {
+	case proto.BrowserCookieProfileAssistant:
+		return "assistant"
+	case proto.BrowserCookieProfileRemoteStrict, proto.BrowserCookieProfileRemotePrivateAllowed:
+		return string(profile)
+	default:
+		return string(profile)
+	}
+}
+
+// CallError maps a node's unknown-method reply to the outdated-node message.
+func CallError(err error) error {
+	if strings.Contains(err.Error(), "unknown method") {
+		return i18n.Err("hub-browser_cookies.err_outdated")
+	}
+	return err
+}
+
+// CookieSites names the sites of an import for the log: at most 10, then how many more.
+func CookieSites(cs []proto.BrowserCookie) string {
+	seen := map[string]bool{}
+	for _, c := range cs {
+		seen[strings.TrimPrefix(strings.ToLower(c.Domain), ".")] = true
+	}
+	list := make([]string, 0, len(seen))
+	for d := range seen {
+		list = append(list, d)
+	}
+	sort.Strings(list)
+	if len(list) > 10 {
+		return strings.Join(list[:10], ",") + fmt.Sprintf(" +%d", len(list)-10)
+	}
+	return strings.Join(list, ",")
 }

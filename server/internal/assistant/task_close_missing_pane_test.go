@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -22,7 +23,7 @@ func missingPaneTaskFixture(t *testing.T, row proto.Session) (*Service, *fakeHub
 	st := newFleetMem()
 	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)})
 	done := time.Now().Add(-taskCloseIdle - time.Hour)
-	putTodo(s, Todo{ID: "done-task", Origin: "conv1", DoneAt: &done, Agents: []TodoAgent{{MachineID: row.MachineID, SessionID: row.SessionID}}})
+	putTodo(s, todobook.Todo{ID: "done-task", Origin: "conv1", DoneAt: &done, Agents: []todobook.TodoAgent{{MachineID: row.MachineID, SessionID: row.SessionID}}})
 	return s, f, done
 }
 
@@ -59,8 +60,8 @@ func TestMissingPaneFinishesCompletedTaskRetirement(t *testing.T) {
 			if !seen[key].stopped || len(refused) != 0 {
 				t.Fatalf("missing pane still unresolved: seen=%+v refusals=%+v", seen[key], refused)
 			}
-			rec := (*s.agentArchives.snapshot.Load())[runtimeListID(row.MachineID, row.SessionID)]
-			if !rec.Archived || rec.ClosedAt.IsZero() || rec.Session.Capabilities.StopCause != proto.StopUnknown {
+			rec, archived, _ := s.agentArchives.Published().Row(row.MachineID, row.SessionID)
+			if !archived || !rec.Archived || !s.agentArchives.Published().ClosedAfter(row.MachineID, row.SessionID, time.Time{}) || rec.Capabilities.StopCause != proto.StopUnknown {
 				t.Fatalf("missing pane was not archived with unknown stop provenance: %+v", rec)
 			}
 		})
@@ -170,7 +171,7 @@ func TestCloseEndedTerminalDistinguishesMissingPane(t *testing.T) {
 			f.setSessions("box")
 			f.answerNode(deviceSessionRetire, func(string, json.RawMessage) (any, error) { return nil, tc.err })
 			s := New(Options{Hub: f, Logf: testLogf(t)})
-			closed, err := s.closeEndedTerminal(t.Context(), "box", "s1", proto.StopUnknown)
+			closed, err := s.archives().CloseEnded(t.Context(), s.agentArchiveHost(), "box", "s1", proto.StopUnknown)
 			if tc.gone {
 				if !closed || err != nil {
 					t.Fatalf("close of missing pane = %t, %v", closed, err)

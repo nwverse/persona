@@ -27,7 +27,7 @@ func TestRepoAdaptersDiscoveryRequiresOnlineNodeAnnouncement(t *testing.T) {
 			h := newTestHub(t)
 			m := newMachine(h, MachineConfig{ID: "example-node", Kind: "ssh"})
 			m.online, m.info = test.online, proto.NodeInfo{Protocol: test.protocol, Capabilities: test.caps}
-			h.machines, h.byID[m.cfg.ID] = append(h.machines, m), m
+			h.reg().AddRosterMachine(m.cfg.ID, m)
 			raw, err := (assistantLink{h}).DeviceCall(t.Context(), assistantwire.DeviceCall{
 				Device: assistantwire.DeviceAll, Method: assistantwire.DeviceDevicesList,
 			})

@@ -13,7 +13,7 @@ func (n *Node) SuggestionEligible(id string) bool {
 	n.mu.Lock()
 	watched := n.watchBook.ActiveValue(id) != nil || n.watchBook.WaitingValue(id) != nil
 	n.mu.Unlock()
-	return watched && !n.hasPendingInteraction(id) && !n.activeAskTable().Active(id)
+	return watched && !n.hasPendingInteraction(id) && !n.flow.Asks().Active(id)
 }
 
 func (n *Node) NotifySuggestionsChanged() { n.notifySessionsSoon() }
@@ -29,7 +29,7 @@ func (n *Node) noteStatus(id, pane, status string) string {
 		poke = func() { n.events.Poke(false) }
 	}
 	return n.listPolicy.Suggestions().NoteTerminalStatus(id, pane, status, suggestReads, func(ctx context.Context, p string) (string, error) {
-		return n.readPaneANSI(ctx, p, "visible", 60)
+		return n.ReadPaneANSI(ctx, p, "visible", 60)
 	}, poke)
 }
 

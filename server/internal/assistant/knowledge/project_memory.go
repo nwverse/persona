@@ -33,13 +33,11 @@ var (
 )
 
 const (
-	projectOutcomesMost      = 5
-	projectDecisionsMost     = 5
-	projectPitfallsMost      = 3
-	projectSummaryShortRunes = 1500
-	projectSummaryLongRunes  = 2500
-	projectSlimSummaryRunes  = 300
-	projectSlimPitfallRunes  = 240
+	projectOutcomesMost     = 5
+	projectDecisionsMost    = 5
+	projectPitfallsMost     = 3
+	projectSlimSummaryRunes = 300
+	projectSlimPitfallRunes = 240
 	// projectIndexScanCap bounds memory.jsonl / log.md tail inspection when counting available records and locating
 	// verified pitfalls for progressive index disclosure.
 	projectIndexScanCap = 50
@@ -145,12 +143,10 @@ func ProjectMemoryDispatchBehavior(mode ProjectMemoryMode) (include, slimIndex b
 	}
 }
 
-// ProjectSummaryRunes returns the full-mode rune ceiling for a project's summary.md.
+// ProjectSummaryRunes returns the full-mode rune ceiling for a project's summary.md,
+// derived from kb.ProjectSummaryReadLimit so auto-generated summaries fit without tail truncation.
 func ProjectSummaryRunes(p *kb.Project) int {
-	if p != nil && p.Kind == "long" {
-		return projectSummaryLongRunes
-	}
-	return projectSummaryShortRunes
+	return kb.ProjectSummaryReadLimit(p)
 }
 
 // IsVerifiedProjectMemory reports whether a project memory record was supervisor-accepted or owner-verified.

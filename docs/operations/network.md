@@ -58,6 +58,7 @@ The following values are policy defaults from `config_security.go`, **not measur
 | `auth_cache_entries` | `2048` | Device-token lookup cache capacity, including invalid tokens; code fixes TTL at 30 seconds |
 | `auth_log_interval_seconds` | `30` | Minimum security-error logging interval, with skipped counts aggregated in `suppressed` |
 | `proxy_protocol` | Omitted; reads no PROXY headers | Preserves real source classification behind same-machine port forwarding / TCP passthrough; see [PROXY protocol](#proxy-protocol) below |
+| `trusted_proxy` | Omitted; disabled | Opt-in Ed25519 JWS identity assertion seam for authenticating reverse proxies (such as Authelia, oauth2-proxy, Pomerium, Envoy or Ingress gateways); see [Trusted proxy identity assertions](#trusted-proxy-identity-assertions) below |
 
 Public IPv4 counts per address; IPv6 aggregates by /64. The ban applies after the credential is checked (#25557): a valid credential from a banned source is served, and a failed one gets `429` with a seconds-valued `Retry-After`. The threshold-triggering failure still returns `401`; subsequent failures return `429`. On a mesh member a request without any credential from a banned source gets `429` at once; a credential the primary accepted through that member lately goes on to it, and any other only a few times a minute ([mesh.md](../server/mesh.md), #28863). LAN / VPN sources are not counted.
 
@@ -318,6 +319,57 @@ See the previous layer's docs for enabling PROXY (often "proxy protocol" / "send
 4. `passed on a connection from loopback` (logged once with `public` off) means a previous hop failed to preserve the source. With `public` on, the hub refuses that connection. Fix the full chain above.
 
 **Important**: once enabled, every connection from `from` to this port needs a header. Other local programs connecting directly to TLS (`https://127.0.0.1:<TLS-port>`) are rejected; use plaintext or a LAN address. In Docker with userspace docker-proxy port mapping, every mapped connection may appear from the gateway. Adding that gateway to `from` means this port is proxy-only.
+
+### Trusted proxy identity assertions
+
+By default `security.trusted_proxy` is omitted (disabled), so existing self-hosted hubs ignore any proxy assertion header and rely solely on master tokens, device tokens, signed URLs, OPAQUE passwords, or QR browser approvals.
+
+When a single-owner hub sits behind a TLS-terminating authenticating reverse proxy (for example Authelia, oauth2-proxy, Pomerium, Envoy, or an Ingress gateway), you can opt in to `security.trusted_proxy` so the proxy authenticates each request with a short-lived compact Ed25519 JWS in `X-Persona-Proxy-Assertion` (`server/internal/hub/httpauth/proxy_assertion.go`):
+
+```json
+{
+  "security": {
+    "trusted_proxy": {
+      "from": ["127.0.0.1/32"],
+      "assertion_public_keys": {
+        "proxy-2027-01": "<base64, base64url, or PEM Ed25519 public key>"
+      },
+      "issuer": "https://proxy.example.com",
+      "allowed_subjects": ["owner@example.com"],
+      "allowed_roles": ["full", "answer", "scoped"],
+      "max_ttl_seconds": 60,
+      "clock_skew_seconds": 15,
+      "header": "X-Persona-Proxy-Assertion"
+    }
+  }
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `from` | Required | Explicit proxy peer addresses or CIDRs as seen on the socket (`remoteIP`). Empty lists and wildcard defaults (`0.0.0.0/0`, `::/0`) are rejected at startup |
+| `assertion_public_keys` | Required | Map of `kid` → 32-byte Ed25519 verification public key (raw Base64, Base64URL, or SPKI PEM). Multiple keys allow seamless key rotation |
+| `issuer` | Optional | When set, every assertion's `iss` claim must match exactly |
+| `allowed_subjects` | Required | Explicit allowlist of authorized `sub` values for this single-owner hub |
+| `allowed_roles` | `["full", "answer", "scoped"]` | Subset of permitted roles (`full`, `answer`, `scoped`). `admin` and empty-ID master-token privileges are never granted |
+| `max_ttl_seconds` | `60` | Maximum allowed `exp - iat` lifetime in seconds (hard ceiling `60`; values above `60` fail startup) |
+| `clock_skew_seconds` | `15` | Bounded clock skew tolerance in seconds (hard ceiling `60`) |
+| `header` | `X-Persona-Proxy-Assertion` | Canonical HTTP header name carrying the compact JWS |
+
+**Compact Ed25519 JWS format**:
+
+- Header (unpadded Base64URL JSON): `{"alg":"EdDSA","kid":"proxy-2027-01"}`. Only `alg: "EdDSA"` is accepted (`none` and other algorithms are rejected). If `kid` is present, it must match a configured key; omitting `kid` is allowed only when exactly one verification key is configured.
+- Payload (unpadded Base64URL JSON): `{"iss":"https://proxy.example.com","sub":"owner@example.com","role":"full","device_id":"web-session-1","iat":1700000000,"exp":1700000060,"jti":"<unique-id>"}` (with optional `scopes` for `role: "scoped"`, restricted to the standard scoped-device allowlist).
+- Signature: raw 64-byte Ed25519 signature over `<base64url(header)>.<base64url(payload)>`.
+
+**Security boundaries (fail-closed)**:
+
+- **Transport peer check only**: assertions are accepted only when the actual socket peer matches `from`, never from `X-Forwarded-For` or `Forwarded`. Plaintext headers such as `X-Forwarded-User` or `X-Remote-User` are never trusted for identity.
+- **Unconditional header stripping**: `X-Persona-Proxy-Assertion` (and any custom `header`) is removed from incoming requests before reaching downstream handlers, proxies, extensions, or logs.
+- **No downgrade on invalid assertions**: if `security.trusted_proxy` is enabled and an assertion header is present, a malformed, unauthorized, replayed, or conflicting assertion fails closed with `401` instead of falling back to other credentials.
+- **Bounded replay protection**: each `jti` is accepted once within `exp + clock_skew_seconds` in a bounded in-memory replay cache.
+- **No master or implicit admin escalation**: verified assertions map to a non-empty principal ID (`proxy:<device_id>`) and never qualify as a master token (`ID == ""`), never gain implicit `/admin` access, and keep all owner confirmation and device-only write gates intact.
+- **Startup and doctor checks**: invalid `security.trusted_proxy` settings prevent hub startup and are reported by `personad hub doctor`.
 
 ### Reverse-proxy subpaths (Android)
 

@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -35,7 +36,7 @@ func TestCodexSendNowRefusesWhenTurnJustEndedWithoutStartingOne(t *testing.T) {
 		return map[string]any{"data": []any{queuedEntryFixture("q1", "queued while it worked")}}, method == "thread/queue/list"
 	}
 	f.Mu.Unlock()
-	if err := n.sendCodexQueuedNow(t.Context(), id); rpcCode(err) != "send_now_unsupported" {
+	if err := n.sendCodexQueuedNow(t.Context(), id); runtimeextras.RPCCode(err) != "send_now_unsupported" {
 		t.Fatalf("a queue Send now with no active turn = %v, want send_now_unsupported", err)
 	}
 	if got := f.Count("turn/steer") + f.Count("turn/start") + f.Count("thread/queue/start") + f.Count("thread/queue/delete"); got != 0 {
@@ -76,7 +77,7 @@ func TestCodexSendNowRetryOnlyRemoves(t *testing.T) {
 				return n.sendCodexQueuedNow(context.WithValue(t.Context(), queueRevisionKey{}, terminalRevision("q1")), f.id)
 			}
 			f.DeleteFail = "busy"
-			if err := click(); rpcCode(err) != "send_now_in_doubt" {
+			if err := click(); runtimeextras.RPCCode(err) != "send_now_in_doubt" {
 				t.Fatalf("an unconfirmed removal = %v, want send_now_in_doubt", err)
 			}
 			c := fixtureRemote(n, "one")
@@ -106,7 +107,7 @@ func TestCodexSendNowWithoutAppServerOwnerIsUnsupported(t *testing.T) {
 		panes: panes.SeededForTest(nil, map[string]host.Agent{"cx1": {Agent: "codex", PaneID: "orca:t9:l1"}}, nil),
 	}
 	err := n.sendQueuedNow(context.Background(), "cx1")
-	if err == nil || rpcCode(err) != "send_now_unsupported" {
+	if err == nil || runtimeextras.RPCCode(err) != "send_now_unsupported" {
 		t.Fatalf("expected send_now_unsupported, got %v", err)
 	}
 	// It must be the Codex reconcile refusal (no app-server route), not the legacy
@@ -117,7 +118,7 @@ func TestCodexSendNowWithoutAppServerOwnerIsUnsupported(t *testing.T) {
 
 	// Unknown agents stay on the original hard refusal.
 	n2 := &Node{panes: panes.SeededForTest(nil, map[string]host.Agent{"x1": {Agent: "some-other-cli"}}, nil)}
-	if err := n2.sendQueuedNow(context.Background(), "x1"); err == nil || rpcCode(err) != "send_now_unsupported" {
+	if err := n2.sendQueuedNow(context.Background(), "x1"); err == nil || runtimeextras.RPCCode(err) != "send_now_unsupported" {
 		t.Fatalf("unknown agent must stay unsupported, got %v", err)
 	}
 }

@@ -14,82 +14,136 @@ import (
 	"testing"
 )
 
-// The assistant root package's Service holds its todos in a todoBook, and todoBook.mu (a sync.RWMutex) orders every
-// in-memory read of the todo map against the store writes that put rows back (todos.go). Direct uses of that one lock
-// have spread to roughly a hundred and fifty files and nothing watches them. This guard stops the growth:
-// testdata/todo_lock_access.txt lists, by function, every declaration in the assistant root package that names
-// todoBook.mu as the type checker resolves it. The list is exact and only gets shorter. This step adds no owner and
-// moves no code; shrinking the list is the later work of folding each direct lock into a todoBook/todo-owner operation.
-//
-// An access is the field object todoBook.mu itself, never a spelling. The code reaches it through s.todos.mu, a local
-// (b := &s.todos; b.mu.Lock()), a parameter (func f(b *todoBook)), a todoBook method's receiver (func (b *todoBook) ...),
-// a closure, a helper's result (book(s).mu), a promoted field of a struct that embeds todoBook, an alias
-// (type again = todoBook) or a defined type (type shape todoBook), and through &s.todos.mu passed to a function that
-// locks it (records.States). All of those resolve the selector's Sel to the same *types.Var, so the object comparison
-// sees them. A search for the text ".todos.mu" misses the local/parameter/receiver forms.
-//
-// What this does NOT see, stated rather than hidden:
-//   - reflection (reflect.Value.FieldByName("mu")) or unsafe pointer arithmetic on the field: no field object is named;
-//   - uses of the lock after the pointer has crossed into a subpackage: the root site that takes &s.todos.mu is listed,
-//     but the subpackage's own locking is outside the assistant root package this guard scans;
-//   - _test.go files, which take the lock as test setup rather than product behavior (the relay guard excludes them too).
-//
-// The list is exact against the code: an unlisted locker and a stale entry are each reported by name. Against the merge
-// base three conditions hold. (1) The total number of entries does not grow. (2) A new name that is a method of todoBook
-// itself is allowed, because folding the lock into its owner is the intended end state. (3) Every other new name is a
-// rename and may only replace a base function whose declaration is gone from the package now; a function that is still
-// declared but stopped locking cannot fund an unrelated new name, so deleting g and adding an unrelated h at the same
-// count still fails. The declaration set comes from the parsed root files and uses the same relayAccessor naming.
-//
-// TODO_LOCK_ACCESS_UPDATE=1 removes the accesses that are gone from the list. It never adds one: a new locker is a new
-// operation to fold away, not a line to bless. For a real rename, edit the old line to the new function name by hand;
-// the old declaration must have disappeared and the count must not rise.
+// The assistant root owns the to-do book through a single *task/book.Book (Service.workBook). The lock field
+// Book.mu orders the in-memory rows against store writes. Direct uses of that field object from the root package
+// are the sites the owner cannot order; after the book move there must be none, and testdata/todo_lock_access.txt is
+// an empty file. The guard resolves the field object from the imported Book declaration, never from a root type.
 const (
 	todoLockList   = "todo_lock_access.txt"
 	todoLockUpdate = "TODO_LOCK_ACCESS_UPDATE"
-	todoLockWhy    = "todoBook.mu is the one lock that orders the in-memory todo book against its store writes; every direct locker is a site the eventual todo owner must be able to order, and the list only shrinks"
+	todoLockWhy    = "Book.mu is the one lock that orders the in-memory todo book against its store writes; the owner is task/book, and the root must call named Book operations rather than take the lock"
+	bookImportPath = "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
-// todoLockField resolves the single mu field of the root package's todoBook type. It identifies the field object, not
-// its lock methods, so a rename or a change of lock type here is a deliberate guard update rather than a silent miss.
-func todoLockField(pkg *types.Package) (*types.Var, error) {
-	obj := pkg.Scope().Lookup("todoBook")
-	if obj == nil {
-		return nil, fmt.Errorf("%s has no type todoBook: when the book has moved, point this guard at its new owner", pkg.Path())
+// todoLockFields are the state fields the owner must keep private. The scan checks mu; the whole set is asserted so a
+// later rename cannot expose the row map, write lock, review lock or approval lock through a similarly named field.
+var todoLockFields = []string{"mu", "writing", "rows", "reviewWriting", "planApprovalMu"}
+
+// bookOwner resolves task/book.Book and its private state fields from the root package's import graph.
+func bookOwner(root *types.Package) (*types.Struct, *types.Var, error) {
+	if root == nil {
+		return nil, nil, fmt.Errorf("assistant root package did not type-check")
 	}
-	s, ok := obj.Type().Underlying().(*types.Struct)
-	if !ok {
-		return nil, fmt.Errorf("%s todoBook is no struct any more", pkg.Path())
-	}
-	for i := 0; i < s.NumFields(); i++ {
-		if f := s.Field(i); f.Name() == "mu" {
-			return f, nil
+	var bookPkg *types.Package
+	for _, imp := range root.Imports() {
+		if imp.Path() == bookImportPath {
+			bookPkg = imp
+			break
 		}
 	}
-	return nil, fmt.Errorf("%s todoBook has no field mu", pkg.Path())
+	if bookPkg == nil {
+		return nil, nil, fmt.Errorf("root does not import %s: the book owner is missing", bookImportPath)
+	}
+	obj := bookPkg.Scope().Lookup("Book")
+	if obj == nil {
+		return nil, nil, fmt.Errorf("%s has no type Book", bookImportPath)
+	}
+	named, ok := obj.Type().(*types.Named)
+	if !ok {
+		return nil, nil, fmt.Errorf("%s.Book is not a named struct", bookImportPath)
+	}
+	st, ok := named.Underlying().(*types.Struct)
+	if !ok {
+		return nil, nil, fmt.Errorf("%s.Book is not a struct", bookImportPath)
+	}
+	var mu *types.Var
+	for i := 0; i < st.NumFields(); i++ {
+		f := st.Field(i)
+		for _, want := range todoLockFields {
+			if f.Name() == want {
+				if f.Exported() {
+					return nil, nil, fmt.Errorf("Book.%s is exported; the owner state must be private", want)
+				}
+				if want == "mu" {
+					mu = f
+				}
+			}
+		}
+	}
+	if mu == nil {
+		return nil, nil, fmt.Errorf("Book.mu field is missing")
+	}
+	for _, want := range todoLockFields {
+		if field(st, want) == nil {
+			return nil, nil, fmt.Errorf("Book.%s field is missing", want)
+		}
+	}
+	// The root Service must reach the owner through exactly one field, a pointer to Book or an atomic one.
+	svc := root.Scope().Lookup("Service")
+	if svc == nil {
+		return nil, nil, fmt.Errorf("root package has no Service type")
+	}
+	s, ok := svc.Type().Underlying().(*types.Struct)
+	if !ok {
+		return nil, nil, fmt.Errorf("root Service is not a struct")
+	}
+	workBookCount := 0
+	for i := 0; i < s.NumFields(); i++ {
+		f := s.Field(i)
+		if f.Name() != "workBook" {
+			continue
+		}
+		workBookCount++
+		named, ok := pointee(f.Type()).(*types.Named)
+		if !ok || named.Obj().Pkg() != bookPkg || named.Obj().Name() != "Book" {
+			return nil, nil, fmt.Errorf("Service.workBook must be a pointer or an atomic.Pointer to %s.Book, got %s", bookImportPath, f.Type())
+		}
+	}
+	if workBookCount != 1 {
+		return nil, nil, fmt.Errorf("Service must have exactly one workBook field, found %d", workBookCount)
+	}
+	return st, mu, nil
 }
 
-// todoLockAccesses lists the functions that name todoBook.mu, "<function> mu" once each, sorted.
-func todoLockAccesses(pkg *types.Package, info *types.Info, files []*ast.File) ([]string, error) {
-	field, err := todoLockField(pkg)
-	if err != nil {
-		return nil, err
+// pointee is what t points to, as *T or as atomic.Pointer[T]; nil for any other type.
+func pointee(t types.Type) types.Type {
+	switch t := t.(type) {
+	case *types.Pointer:
+		return t.Elem()
+	case *types.Named:
+		if o := t.Obj(); o.Pkg() != nil && o.Pkg().Path() == "sync/atomic" && o.Name() == "Pointer" && t.TypeArgs().Len() == 1 {
+			return t.TypeArgs().At(0)
+		}
 	}
+	return nil
+}
+
+func field(st *types.Struct, name string) *types.Var {
+	for i := 0; i < st.NumFields(); i++ {
+		if f := st.Field(i); f.Name() == name {
+			return f
+		}
+	}
+	return nil
+}
+
+// todoLockAccesses lists the root functions that name the Book.mu field object.
+func todoLockAccesses(info *types.Info, files []*ast.File, mu *types.Var) []string {
 	found := map[string]bool{}
 	for _, f := range files {
 		for _, d := range f.Decls {
 			ast.Inspect(d, func(n ast.Node) bool {
-				if id, ok := n.(*ast.Ident); ok && info.Uses[id] == field {
+				if id, ok := n.(*ast.Ident); ok && info.Uses[id] == mu {
 					found[relayAccessor(d)+" mu"] = true
 				}
 				return true
 			})
 		}
 	}
-	return slices.Sorted(maps.Keys(found)), nil
+	return slices.Sorted(maps.Keys(found))
 }
 
-// parseTodoLockAccess reads a list, "<function>: mu" per line, as todoLockAccesses gives it.
+// parseTodoLockAccess reads the list, "<function>: mu" per line.
 func parseTodoLockAccess(text string) (listed []string, problems []string) {
 	for n, line := range strings.Split(text, "\n") {
 		if line = listLine(line); line == "" {
@@ -108,7 +162,6 @@ func parseTodoLockAccess(text string) (listed []string, problems []string) {
 	return listed, problems
 }
 
-// todoLockFnName strips the trailing " mu" from an access entry, leaving the relayAccessor function name.
 func todoLockFnName(access string) string {
 	if at := strings.LastIndex(access, " "); at >= 0 {
 		return access[:at]
@@ -116,13 +169,6 @@ func todoLockFnName(access string) string {
 	return access
 }
 
-// todoLockIsBookMethod reports whether fn is a method declared on todoBook itself, the intended owner of the lock.
-func todoLockIsBookMethod(fn string) bool {
-	return strings.HasPrefix(fn, "(*todoBook).") || strings.HasPrefix(fn, "(todoBook).")
-}
-
-// todoLockDeclarations names every function declaration in the parsed root files with the same relayAccessor naming
-// the list uses, so a base entry can tell whether its function still exists in the package.
 func todoLockDeclarations(files []*ast.File) []string {
 	decls := map[string]bool{}
 	for _, f := range files {
@@ -133,13 +179,8 @@ func todoLockDeclarations(files []*ast.File) []string {
 	return slices.Sorted(maps.Keys(decls))
 }
 
-// judgeTodoLockAccess holds the accesses there are to the list against the code and the merge-base list (nil without
-// one). The two per-entry checks are exact. Against the base, three conditions hold:
-//  1. the list's total count does not grow;
-//  2. a new name that is a method of todoBook itself is allowed, because folding the lock into its owner is the goal;
-//  3. every other new name is treated as a rename and may only replace a base function whose declaration is gone from
-//     the package now. A function that still exists but stopped locking cannot fund a new unrelated name, which is the
-//     same-count "delete g, add h" replacement the count-only check let through.
+// judgeTodoLockAccess keeps the merge-base shrink rule. The current owner move requires both the live scan and the
+// listed file to be empty; the count/rename checks remain for the comparison with the base list.
 func judgeTodoLockAccess(now, listed, base, decls []string) (failures []string) {
 	for _, access := range now {
 		if _, ok := slices.BinarySearch(listed, access); !ok {
@@ -168,7 +209,7 @@ func judgeTodoLockAccess(now, listed, base, decls []string) (failures []string) 
 	var renamed []string
 	for _, access := range listed {
 		fn := todoLockFnName(access)
-		if baseFns[fn] || todoLockIsBookMethod(fn) {
+		if baseFns[fn] || strings.HasPrefix(fn, "(*Book).") || strings.HasPrefix(fn, "(Book).") {
 			continue
 		}
 		renamed = append(renamed, fn)
@@ -182,9 +223,7 @@ func judgeTodoLockAccess(now, listed, base, decls []string) (failures []string) 
 	}
 	slices.Sort(gone)
 	if len(renamed) > len(gone) {
-		failures = append(failures, fmt.Sprintf(
-			"new todo-lock name(s) not at the merge base and not a todoBook method: %s; the merge base has %d function(s) whose declaration is gone now (%s), so at most %d rename(s) are allowed. Either move the lock into a (*todoBook) method (the intended owner), or rename the listed line from an old function whose declaration no longer exists; a function that is still declared but stopped locking cannot pay for a new unrelated name",
-			strings.Join(renamed, ", "), len(gone), strings.Join(gone, ", "), len(gone)))
+		failures = append(failures, fmt.Sprintf("new todo-lock name(s) not at the merge base and not a Book method: %s; %d base function(s) are gone (%s), at most %d rename(s) allowed", strings.Join(renamed, ", "), len(gone), strings.Join(gone, ", "), len(gone)))
 	}
 	return failures
 }
@@ -195,28 +234,26 @@ func TestTodoLockAccess(t *testing.T) {
 	if root.err != nil {
 		t.Fatal(root.err)
 	}
-	// Another build's file has no types here, so it may not name the book at all.
+	// Another build's file has no types here and must not name the deleted root type.
 	for _, f := range root.other {
 		ast.Inspect(f, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok && (id.Name == "todos" || id.Name == "todoBook") {
-				t.Errorf("%s reaches the todo book in another build", root.dir.fset.Position(id.Pos()))
+			if id, ok := n.(*ast.Ident); ok && id.Name == "todoBook" {
+				t.Errorf("%s names the deleted root todoBook type in another build file", root.dir.fset.Position(id.Pos()))
 			}
 			return true
 		})
 	}
-	now, err := todoLockAccesses(root.pkg, root.info, root.active)
+	_, mu, err := bookOwner(root.pkg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(now) == 0 {
-		t.Fatal("found no todo book lock access at all")
-	}
+	now := todoLockAccesses(root.info, root.active, mu)
 	text := readTestdata(t, todoLockList)
-	allowed, problems := parseTodoLockAccess(text)
+	listed, problems := parseTodoLockAccess(text)
 	if os.Getenv(todoLockUpdate) != "" && len(problems) == 0 {
 		head, _, _ := strings.Cut(text, "\n\n")
-		allowed = slices.DeleteFunc(allowed, func(access string) bool { return !slices.Contains(now, access) })
-		if err := os.WriteFile(filepath.Join("testdata", todoLockList), []byte(head+"\n\n"+formatRelayAccess(allowed)), 0o644); err != nil {
+		listed = slices.DeleteFunc(listed, func(access string) bool { return !slices.Contains(now, access) })
+		if err := os.WriteFile(filepath.Join("testdata", todoLockList), []byte(head+"\n\n"+formatRelayAccess(listed)), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -225,63 +262,70 @@ func TestTodoLockAccess(t *testing.T) {
 		base, _ = parseTodoLockAccess(text)
 	}
 	decls := todoLockDeclarations(root.active)
-	for _, failure := range slices.Concat(problems, judgeTodoLockAccess(now, allowed, base, decls)) {
+	for _, failure := range slices.Concat(problems, judgeTodoLockAccess(now, listed, base, decls)) {
 		t.Error(guardDiagnostic(t.Name(), failure+". WHY "+todoLockWhy,
-			"fold the lock into a (*todoBook) method that takes mu itself, or for a real rename replace the old function's line with the new name only after the old declaration is gone; keep the total count at or below the merge base and never relabel a still-declared function's lost lock as a rename"))
+			"call a named task/book.Book operation; the root must not name Book.mu and the list must stay empty"))
 	}
-	t.Logf("%d functions take the todo book lock, %d accesses", strings.Count(formatRelayAccess(now), "\n"), len(now))
+	if len(now) != 0 {
+		t.Errorf("the root still names Book.mu in %d function(s); the owner move requires zero direct lock access", len(now))
+	}
+	if strings.TrimSpace(text) != "" {
+		t.Errorf("testdata/%s must be empty after the book move, found %d listed line(s)", todoLockList, len(listed))
+	}
+	t.Logf("%d functions name Book.mu", len(now))
 }
 
 func TestTodoLockAccessesAreFound(t *testing.T) {
-	const book = `package assistant
+	const book = `package book
 type lock struct{}
 func (*lock) Lock() {}
 func (*lock) RLock() {}
-type todoBook struct { mu lock }
-type Service struct { todos todoBook; supervise other }
-type other struct { mu lock }
-type wrap struct { todoBook }
+type Book struct { mu lock }
 `
 	for _, tc := range []struct {
 		name, src string
 		want      []string
 	}{
-		{"the field itself", `func f(s *Service) { s.todos.mu.Lock() }`, []string{"f mu"}},
-		{"a local for the book", `func (s *Service) f() { b := &s.todos; b.mu.Lock() }`, []string{"(*Service).f mu"}},
-		{"a local for the lock", `func f(s *Service) { m := &s.todos.mu; m.Lock() }`, []string{"f mu"}},
-		{"two locals at once", `func f(s *Service) { b, o := &s.todos, &s.supervise; b.mu.Lock(); o.mu.Lock() }`, []string{"f mu"}},
-		{"a parameter", `func f(b *todoBook) { b.mu.RLock() }`, []string{"f mu"}},
-		{"the book's own method", `func (b *todoBook) m() { b.mu.Lock() }`, []string{"(*todoBook).m mu"}},
-		{"a closure's variable", `func f(s *Service) { b := &s.todos; func() { b.mu.Lock() }() }`, []string{"f mu"}},
-		{"a helper returning the book", `func g(s *Service) *todoBook { return &s.todos }
-func f(s *Service) { g(s).mu.Lock() }`, []string{"f mu"}},
-		{"a helper returning the lock", `func g(s *Service) *lock { return &s.todos.mu }
-func f(s *Service) { g(s).Lock() }`, []string{"g mu"}},
-		{"the lock passed on", `func f(s *Service) { use(&s.todos.mu) }
+		{"the field itself", `func f(b *Book) { b.mu.Lock() }`, []string{"f mu"}},
+		{"a local for the book", `func f(b *Book) { x := b; x.mu.Lock() }`, []string{"f mu"}},
+		{"a local for the lock", `func f(b *Book) { m := &b.mu; m.Lock() }`, []string{"f mu"}},
+		{"two locals at once", `func f(b, o *Book) { b.mu.Lock(); o.mu.Lock() }`, []string{"f mu"}},
+		{"a closure variable", `func f(b *Book) { func() { b.mu.Lock() }() }`, []string{"f mu"}},
+		{"a helper returning the book", `func g() *Book { return nil }
+func f() { g().mu.Lock() }`, []string{"f mu"}},
+		{"a helper returning the lock", `func g(b *Book) *lock { return &b.mu }
+func f(b *Book) { g(b).Lock() }`, []string{"g mu"}},
+		{"the lock passed on", `func f(b *Book) { use(&b.mu) }
 func use(l *lock) { l.Lock() }`, []string{"f mu"}},
-		{"an embedded book", `func f(w *wrap) { w.mu.Lock() }`, []string{"f mu"}},
-		{"an alias for the type", `type again = todoBook
+		{"an embedded book", `type wrap struct{ Book }
+func f(w *wrap) { w.mu.Lock() }`, []string{"f mu"}},
+		{"an alias for the type", `type again = Book
 func f(b again) { b.mu.Lock() }`, []string{"f mu"}},
-		{"a defined type over it", `type shape todoBook
+		{"a defined type over it", `type shape Book
 func f(b shape) { b.mu.Lock() }`, []string{"f mu"}},
-		{"a package variable closure", `var kept = func(b *todoBook) { b.mu.Lock() }`, []string{"var kept mu"}},
-		{"another type's lock", `func f(s *Service) { s.supervise.mu.Lock() }`, nil},
-		{"a same-named field elsewhere", `func f(o *other) { o.mu.Lock() }`, nil},
-		{"the writing mutex by another name", `func f(s *Service) { _ = s.todos }`, nil},
-		{"words", `func f() string { return "s.todos.mu" } // b.mu.Lock()`, nil},
+		{"a package variable closure", `var kept = func(b *Book) { b.mu.Lock() }`, []string{"var kept mu"}},
+		{"another type's lock", `type other struct{ mu lock }
+func f(o *other) { o.mu.Lock() }`, nil},
+		{"a same-named field elsewhere", `type other struct{ mu lock }
+func f(o *other) { o.mu.Lock() }`, nil},
+		{"the writing mutex by another name", `func f(b *Book) { _ = b }`, nil},
+		{"words", `func f() string { return "b.mu.Lock()" } // b.mu.Lock()`, nil},
 	} {
 		fset := token.NewFileSet()
-		f, err := parser.ParseFile(fset, "planted.go", book+tc.src, parser.SkipObjectResolution)
+		f, err := parser.ParseFile(fset, "planted.go", book+"\n"+tc.src, parser.SkipObjectResolution)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
 		info := &types.Info{Uses: map[*ast.Ident]types.Object{}}
-		pkg, err := new(types.Config).Check("assistant", fset, []*ast.File{f}, info)
+		pkg, err := new(types.Config).Check("book", fset, []*ast.File{f}, info)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
-		if got, err := todoLockAccesses(pkg, info, []*ast.File{f}); err != nil || !slices.Equal(got, tc.want) {
-			t.Errorf("%s: found %q, %v; want %q", tc.name, got, err, tc.want)
+		st := pkg.Scope().Lookup("Book").Type().Underlying().(*types.Struct)
+		mu := st.Field(0)
+		got := todoLockAccesses(info, []*ast.File{f}, mu)
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s: found %q, want %q", tc.name, got, tc.want)
 		}
 	}
 }
@@ -298,7 +342,6 @@ func TestTodoLockAccessListOnlyShrinks(t *testing.T) {
 	if text := formatRelayAccess(base); !slices.Equal(list(text), base) {
 		t.Fatalf("written and read again: %q", text)
 	}
-	// decls is the set of function declarations the root package has now, named as relayAccessor names them.
 	for _, tc := range []struct {
 		name        string
 		now, listed string
@@ -310,31 +353,19 @@ func TestTodoLockAccessListOnlyShrinks(t *testing.T) {
 		{"one gone", "g: mu", "g: mu", base, []string{"f", "g"}, 0},
 		{"one gone, still listed", "g: mu", "f: mu\ng: mu", base, []string{"f", "g"}, 1},
 		{"another function", "f: mu\ng: mu\nh: mu", "f: mu\ng: mu", base, []string{"f", "g", "h"}, 1},
-		// A plain new name past the base trips both the count and the rename-quota rule.
 		{"listed grows past the merge base", "f: mu\ng: mu\nh: mu", "f: mu\ng: mu\nh: mu", base, []string{"f", "g", "h"}, 2},
 		{"base absent, exact match", "f: mu", "f: mu", nil, []string{"f"}, 0},
-
-		// A genuine rename: the old declaration is gone and the new name takes its one slot.
 		{"old declaration gone, renamed", "new: mu", "new: mu", list("old: mu"), []string{"new"}, 0},
-		// The P1 review example: g is still declared (it merely stopped locking) and an unrelated h appears at the
-		// same count. There is no vanished declaration to fund the replacement, so it must fail.
-		{"old function still declared, unrelated new name", "h: mu", "h: mu", list("g: mu"), []string{"g", "h"}, 1},
-		// Two old lockers stop; the one new name is a todoBook method, which is the intended owner and is allowed.
-		{"two old lockers gone, one todoBook method", "(*todoBook).m: mu", "(*todoBook).m: mu",
-			list("g1: mu\ng2: mu"), []string{"(*todoBook).m"}, 0},
-		// A todoBook method is allowed as a name, but it still cannot make the total count grow.
-		{"todoBook method but count grows", "g: mu\n(*todoBook).m: mu", "g: mu\n(*todoBook).m: mu",
-			list("g: mu"), []string{"g", "(*todoBook).m"}, 1},
-		// One old declaration vanishes but two new names appear and another entry is removed to hold the count: the
-		// single vanished declaration funds only one rename, so the extra new name fails.
-		{"one gone funds one rename, two new names", "newA: mu\nnewB: mu\nkeep: mu", "newA: mu\nnewB: mu\nkeep: mu",
-			list("gone1: mu\nkeep: mu\ndrop1: mu"), []string{"keep", "drop1", "newA", "newB"}, 1},
+		{"old still declared, unrelated new", "h: mu", "h: mu", list("g: mu"), []string{"g", "h"}, 1},
+		{"Book method allowed, two old gone", "(*Book).m: mu", "(*Book).m: mu", list("g1: mu\ng2: mu"), []string{"(*Book).m"}, 0},
+		{"Book method but count grows", "g: mu\n(*Book).m: mu", "g: mu\n(*Book).m: mu", list("g: mu"), []string{"g", "(*Book).m"}, 1},
+		{"one gone funds one rename", "newA: mu\nnewB: mu\nkeep: mu", "newA: mu\nnewB: mu\nkeep: mu", list("gone1: mu\nkeep: mu\ndrop1: mu"), []string{"keep", "drop1", "newA", "newB"}, 1},
 	} {
-		if got := judgeTodoLockAccess(list(tc.now), list(tc.listed), tc.base, tc.decls); len(got) != tc.failures {
-			t.Errorf("%s: %q, want %d failures", tc.name, got, tc.failures)
+		if got := len(judgeTodoLockAccess(list(tc.now), list(tc.listed), tc.base, tc.decls)); got != tc.failures {
+			t.Errorf("%s: %q, want %d failures", tc.name, list(tc.now), tc.failures)
 		}
 	}
 	if _, problems := parseTodoLockAccess("f mu"); len(problems) != 1 {
-		t.Errorf("problems = %q", problems)
+		t.Errorf("problems = %v", problems)
 	}
 }

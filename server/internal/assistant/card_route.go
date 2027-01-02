@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -355,7 +354,7 @@ func suppressCancelledTaskCard(ctx context.Context, s *Service, ix proto.Interac
 		return false
 	}
 	machine := s.canonical(ix.MachineID)
-	hasOpen, cancelledID, cancelledAt := s.todos.cardCancellation(machine, dispatch, ix.SessionID, s.canonical)
+	hasOpen, cancelledID, cancelledAt := s.book().CardCancellation(machine, dispatch, ix.SessionID, s.canonical)
 	lastMsg := s.fleet.list.LatestUserMessage([][2]string{
 		{machine, ix.SessionID}, {ix.MachineID, ix.SessionID}, {machine, dispatch}, {ix.MachineID, dispatch},
 	})
@@ -368,13 +367,6 @@ func suppressCancelledTaskCard(ctx context.Context, s *Service, ix proto.Interac
 		return true
 	}
 	return false
-}
-
-func (b *todoBook) cardCancellation(machine, dispatch, interactionSession string, canonical func(string) string) (bool, string, time.Time) {
-	b.mu.RLock()
-	todos := todobook.SessionTodos(b.todos, dispatch, interactionSession)
-	b.mu.RUnlock() // resolving an alias can read the store
-	return todobook.CardCancellation(todos, machine, dispatch, interactionSession, canonical)
 }
 
 func (s *Service) showPrivateCard(ix proto.Interaction) bool {
@@ -447,7 +439,7 @@ func (s *Service) deviceControlLadder(ctx context.Context, ix proto.Interaction)
 }
 
 // openReviewID is t's id while its supervision review is open (neither accepted nor cancelled), else empty.
-func openReviewID(t Todo, found bool) string {
+func openReviewID(t todobook.Todo, found bool) string {
 	if found && t.Supervision != nil {
 		if state := t.Supervision.StateOf(t); state != todobook.ReviewAccepted && state != todobook.ReviewCancelled {
 			return t.ID
@@ -538,14 +530,12 @@ func (s *Service) chainDeclines(ctx context.Context, ix proto.Interaction, self 
 		t.Supervision.StateOf(t) != todobook.ReviewAccepted && t.Supervision.StateOf(t) != todobook.ReviewCancelled
 }
 
-// custodyReleaseTools are the tools that stop or close an agent: within the caller's own custody they are the
-// caller's to use (section 3.3.4), not an irreversible step the owner must allow.
-var custodyReleaseTools = []string{"agent_archive", "agent_interrupt"}
-
 // releaseWithinCustody says whether permission ix stops or closes an agent the asking agent answers for (it started
-// it, directly or through agents it started).
+// it, directly or through agents it started). The custody domain recognizes the operation; the chain check below is
+// unchanged and never bypassed by a tool or client declaration.
 func (s *Service) releaseWithinCustody(ctx context.Context, ix proto.Interaction) bool {
-	if ix.Kind != proto.IxPermission || !slices.Contains(custodyReleaseTools, compat.MCPToolIdentity(ix.ToolName)) {
+	release := custodyadapt.ReleaseForTool(compat.MCPToolIdentity(ix.ToolName))
+	if ix.Kind != proto.IxPermission || !release.Valid() {
 		return false
 	}
 	var target struct {
@@ -601,7 +591,7 @@ func (s *Service) attachChainRoute(ctx context.Context, ix proto.Interaction, la
 	})
 	chain.Match(func(c custody.Chain) { s.logf("card %s on its custody chain: %s", ix.ID, custodyadapt.Log(c)) },
 		func() { s.logf("card %s on its custody chain: %s", ix.ID, via) })
-	if v, suppressed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID); suppressed {
+	if v, suppressed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID); suppressed && !v.JustNoticed() {
 		s.noteCardBurstCoalesced(ix, v, "chain_route")
 		return true
 	}
@@ -770,6 +760,9 @@ func (s *Service) climbTaskAsks(ctx context.Context, todo, self string, ids []st
 
 // reportHasSupervisor says whether the to-do of the agent that raised ix has a supervisor its report reaches.
 func (s *Service) reportHasSupervisor(ctx context.Context, ix proto.Interaction) bool {
+	if _, ok := s.manualReviewer(ctx, ix.MachineID, ix.SessionID); ok {
+		return true
+	}
 	todo, ok := s.taskOf(ctx, ix.MachineID, ix.SessionID)
 	return ok && todo.Supervision != nil && todo.Supervision.Supervisor != ""
 }

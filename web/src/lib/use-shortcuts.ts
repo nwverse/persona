@@ -199,7 +199,7 @@ export function useShortcuts(ctx: ShortcutContext) {
       registerShortcut("next-row", () => stepSidebarRow(1)),
       registerShortcut("collapse-tree", () => setAllFolded(true)),
       registerShortcut("expand-tree", () => setAllFolded(false)),
-      // in-app history: the arrows' commands, run by the platform history chords (shortcuts.ts dispatchNavKey)
+      // in-app history: Back/Forward commands, run by the platform history chords (shortcuts.ts dispatchNavKey)
       registerShortcut("nav-back", () => { goBack(); }),
       registerShortcut("nav-forward", () => { goForward(); }),
     ];

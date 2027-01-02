@@ -31,7 +31,7 @@ Everyday Persona users (`Assistant`, `docs/SUPER_RULES.md` rules 0 and 4) who wa
 - **Node (`server/internal/node/agentexec/codex/codexhome/settings.go`, `server/internal/node/codex_models_cache_shim.go`)**:
   - Populate Codex `model` dropdown options dynamically from `readCodexHomeModels` (slugs from `models_cache.json` / `config.toml`), mirroring `server/internal/node/agyompconfig.go`.
   - When `config.toml` already holds a `model` failing `proto.ValidModelID`, preserve the file untouched on read, set `IgnoredValue` and an actionable `Detail` warning (suggesting a matching catalog slug when one matches the normalized display name), and reject invalid `setCodexSetting("model", ...)` writes with the same slug suggestion.
-  - Guard empty-model Codex launches (`server/internal/node/assistant_codex_thread.go`, `server/internal/node/codex_start.go`) before starting the CLI so broken local defaults fail fast with an actionable remediation message.
+  - Guard empty-model Codex launches (`server/internal/node/assistant_codex_thread.go`, `server/internal/node/agentexec/codex/codexstart/codexterminal/launch.go`) before starting the CLI so broken local defaults fail fast with an actionable remediation message.
 - **Clients (`web/`, `apple/`, `android/`)**:
   - Replace raw text inputs in Apple/Android Model Profile editors (Purpose Bindings & Agent Presets) and Direct API purpose editors with searchable pickers backed by `providerModels` and `POST /api/v1/launchers/discover`.
   - Place manual model ID entry behind a secondary `"Other Model…"` / `"Enter other model ID…"` entry whenever a catalog is present, enforce real-time ID validation, and offer one-tap display-name-to-slug suggestions (`"GPT-6.2 Sol"` → `gpt-6.2-sol`).

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	_ "github.com/nwverse/persona/server/internal/assistant/settingsmeta" // links every package that describes a setting
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -84,6 +85,40 @@ func scrub(value any) (any, bool) {
 	return value, changed
 }
 
+// portablePermissionPolicy scrubs the closed 3+1 permission policy. It keeps only the defined top-level fields
+// and the four defined credential domains so an unknown or corrupted stored document cannot pass unknown members
+// into the export; the credential scrubber matches "credentials" and "passwords_login", which name policy domains
+// in this schema rather than secrets, while every kept value still passes through the scrubber.
+func portablePermissionPolicy(value any) any {
+	policy, ok := value.(map[string]any)
+	if !ok {
+		return nil
+	}
+	out := make(map[string]any, 5)
+	for _, name := range []string{"preset", "trigger", "workspace", "personal", "credentials"} {
+		field, ok := policy[name]
+		if !ok || field == nil {
+			continue
+		}
+		if name != "credentials" {
+			out[name] = portable(field)
+			continue
+		}
+		credentials, ok := field.(map[string]any)
+		if !ok {
+			continue
+		}
+		kept := make(map[string]any, 4)
+		for _, domain := range []string{"passwords_login", "second_factor", "device_physical_lock", "policy_settings_mutation"} {
+			if domainPolicy, ok := credentials[domain]; ok && domainPolicy != nil {
+				kept[domain] = portable(domainPolicy)
+			}
+		}
+		out[name] = kept
+	}
+	return out
+}
+
 func fields(value any, names string) map[string]any {
 	source, _ := value.(map[string]any)
 	out := make(map[string]any)
@@ -110,7 +145,7 @@ var catalogKeys = strings.Fields(`web.fonts.sans web.fonts.mono assistant.memory
 assistant.promise_check assistant.approval_mirror_main assistant.approval_plain_explain assistant.idle_auto_compact
 assistant.idle_auto_compact_main_leads_only
 assistant.idle_auto_compact_minutes assistant.idle_auto_compact_tokens assistant.main_auto_compact_tokens
-assistant.idle_release_minutes assistant.permission_tier assistant.orchestration_policy assistant.max_rework_rounds assistant.task_workspace_preference
+assistant.idle_release_minutes assistant.permission_policy assistant.permission_tier assistant.orchestration_policy assistant.max_rework_rounds assistant.task_workspace_preference
 assistant.recording_audio_days assistant.recording_text_days assistant.minutes_days
 assistant.conversation_topics_context assistant.conversation_topics_auto assistant.main_background_folded
 assistant.fold_routine_relay_replies assistant.main_background_to_notifications assistant.meeting_attendance_default assistant.meeting_transcription_default
@@ -153,7 +188,12 @@ func (profile *profile) setting(key string, value any) {
 	case key == "user_locale":
 		profile.preference(key, "Preferred interface language", value)
 	case slices.Contains(catalogKeys, key):
-		profile.preference(key, settings.ManagerEntry(key, nil).About, value)
+		description := settings.ManagerEntry(key, nil).About
+		if key == permissions.PermissionPolicyKey {
+			profile.preferences[key] = map[string]any{"description": description, "value": portablePermissionPolicy(value)}
+			return
+		}
+		profile.preference(key, description, value)
 	case key == "agents.prefs":
 		profile.layout[key] = fields(value, "view sections")
 	case slices.Contains(layoutKeys, key), strings.HasPrefix(key, "ui_placements/"):
