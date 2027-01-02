@@ -253,10 +253,10 @@ func decide(req Request) Response {
 	if req.Signal != "" && !knownSignals[req.Signal] {
 		return Keep(req, ReasonInvalidSignal)
 	}
-	// An unrecognized task_type is intentionally left untouched rather than
-	// rewritten to unknown. Initial/review route it through the no-chain
-	// unknown-classification keep; the execution quality gate refuses it
-	// before any retry/handoff (review finding P2).
+	// A missing or unrecognized task_type is intentionally left untouched
+	// rather than rewritten to unknown. Initial/review route it through the
+	// no-chain unknown-classification keep; the execution quality gate refuses
+	// it before any retry/handoff (review finding P2).
 	for _, r := range req.AllowedRoutes {
 		if !knownRoutes[r] {
 			return Keep(req, ReasonInvalidRouteAlias)
@@ -330,12 +330,12 @@ func decideExecution(req Request) Response {
 }
 
 func decideQuality(req Request) Response {
-	// Review P2: a non-empty but unrecognized task_type must stay distinct
-	// from the valid "unknown" enum. It is never rewritten to unknown, and it
-	// must not reach the first-failure retry (which is route-independent and
-	// would otherwise fire) or the second-failure handoff. Fail closed before
-	// any execution action.
-	if req.TaskType != "" && !knownTaskTypes[req.TaskType] {
+	// Review P2: an empty or unrecognized task_type must stay distinct from
+	// the valid "unknown" enum. It is never rewritten to unknown, and it must
+	// not reach the first-failure retry (which is route-independent and would
+	// otherwise fire) or the second-failure handoff. Fail closed before any
+	// execution action.
+	if !knownTaskTypes[req.TaskType] {
 		return Keep(req, ReasonInvalidTaskType)
 	}
 	if req.QualityFailures == nil {
@@ -483,7 +483,7 @@ var explanations = map[string]string{
 	ReasonMissingPhase:              "missing phase; keep the original dispatch",
 	ReasonInvalidPhase:              "unknown phase; keep the original dispatch",
 	ReasonInvalidSignal:             "unknown signal; keep the original dispatch",
-	ReasonInvalidTaskType:           "unrecognized task type; refuse the execution action and keep the original dispatch",
+	ReasonInvalidTaskType:           "missing or unrecognized task type; refuse the execution action and keep the original dispatch",
 	ReasonExecutionSignalOutOfPhase: "execution signal received at a first-dispatch phase; no escalation",
 	ReasonQualityCountMissing:       "quality failure count is absent; do not guess an escalation",
 	ReasonQualityCountZero:          "zero quality failures; keep the current route",

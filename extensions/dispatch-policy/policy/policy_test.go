@@ -248,6 +248,7 @@ func TestQualityFailureCountRules(t *testing.T) {
 	})
 	t.Run("negative count invalid keeps", func(t *testing.T) {
 		req := identity(baseReq())
+		req.TaskType = TypeDevelopment
 		req.QualityFailures = intPtr(-1)
 		got := Decide(req)
 		if got.Action != ActionKeep || got.Reason != ReasonQualityCountInvalid {
@@ -439,6 +440,32 @@ func TestInvalidTaskTypeQualityFallback(t *testing.T) {
 		got := Decide(req)
 		if got.Reason != ReasonInvalidTaskType {
 			t.Fatalf("invalid type must be reported first, got %+v", got)
+		}
+	})
+	t.Run("empty type blocks first retry", func(t *testing.T) {
+		got := Decide(execQuality(1, "", []string{RouteSeed, RouteAstra}))
+		if got.Action != ActionKeep || got.Reason != ReasonInvalidTaskType || got.Route != "" {
+			t.Fatalf("empty type must keep before retry, got %+v", got)
+		}
+	})
+	t.Run("empty type blocks second handoff", func(t *testing.T) {
+		got := Decide(execQuality(2, "", []string{RouteSeed, RouteAstra}))
+		if got.Action != ActionKeep || got.Reason != ReasonInvalidTaskType || got.Route != "" {
+			t.Fatalf("empty type must keep before handoff, got %+v", got)
+		}
+	})
+	t.Run("empty type with missing count still reports invalid type", func(t *testing.T) {
+		req := execQuality(0, "", nil)
+		req.QualityFailures = nil
+		got := Decide(req)
+		if got.Action != ActionKeep || got.Reason != ReasonInvalidTaskType || got.Route != "" {
+			t.Fatalf("empty type must be reported first, got %+v", got)
+		}
+	})
+	t.Run("whitespace type blocks first retry", func(t *testing.T) {
+		got := Decide(execQuality(1, "   ", []string{RouteSeed, RouteAstra}))
+		if got.Action != ActionKeep || got.Reason != ReasonInvalidTaskType || got.Route != "" {
+			t.Fatalf("whitespace type must keep before retry, got %+v", got)
 		}
 	})
 	t.Run("valid unknown still retries on first failure", func(t *testing.T) {
@@ -757,17 +784,18 @@ func TestPolicyInvariantsSeededProperty(t *testing.T) {
 	counts := []*int{nil, intPtr(-1), intPtr(0), intPtr(1), intPtr(2), intPtr(2), intPtr(3)}
 
 	var (
-		seenKeep            int
-		seenRoute           int
-		seenRetry           int
-		seenHandoff         int
-		seenLegacyHandoff   int
-		seenOutOfPhaseNonQS int
-		seenBlankIdentity   int
-		seenStalled         int
-		seenLocked          int
-		seenInvalidAlias    int
-		seenInvalidTaskType int
+		seenKeep                 int
+		seenRoute                int
+		seenRetry                int
+		seenHandoff              int
+		seenLegacyHandoff        int
+		seenOutOfPhaseNonQS      int
+		seenBlankIdentity        int
+		seenStalled              int
+		seenLocked               int
+		seenInvalidAlias         int
+		seenInvalidTaskType      int
+		seenEmptyTaskTypeQuality int
 	)
 
 	const iterations = 6000
@@ -851,8 +879,8 @@ func TestPolicyInvariantsSeededProperty(t *testing.T) {
 			if strings.TrimSpace(req.TriggerID) == "" || strings.TrimSpace(req.FailureID) == "" {
 				t.Fatalf("iter %d: retry emitted with blank execution identity: req=%+v got=%+v", i, req, got)
 			}
-			if req.TaskType != "" && !knownTaskTypes[req.TaskType] {
-				t.Fatalf("iter %d: retry emitted for invalid task type %q", i, req.TaskType)
+			if !knownTaskTypes[req.TaskType] {
+				t.Fatalf("iter %d: retry emitted for missing or invalid task type %q", i, req.TaskType)
 			}
 		case ActionHandoff:
 			seenHandoff++
@@ -889,6 +917,9 @@ func TestPolicyInvariantsSeededProperty(t *testing.T) {
 		}
 		if got.Reason == ReasonInvalidTaskType {
 			seenInvalidTaskType++
+			if req.TaskType == "" {
+				seenEmptyTaskTypeQuality++
+			}
 		}
 		if got.Reason == ReasonExecutionSignalOutOfPhase && (req.Signal == SignalProgress || req.Signal == SignalExternal || req.Signal == SignalDecision) {
 			seenOutOfPhaseNonQS++
@@ -909,6 +940,7 @@ func TestPolicyInvariantsSeededProperty(t *testing.T) {
 		"stalled":                   seenStalled,
 		"invalid_route_alias":       seenInvalidAlias,
 		"invalid_task_type":         seenInvalidTaskType,
+		"empty_task_type_quality":   seenEmptyTaskTypeQuality,
 		"out_of_phase_progress_ext": seenOutOfPhaseNonQS,
 		"blank_execution_identity":  seenBlankIdentity,
 	} {

@@ -285,6 +285,48 @@ func TestMCPInvalidTaskTypeBlocksQualityActions(t *testing.T) {
 	if r := decodeText(t, two); r.Action != policy.ActionKeep || r.Reason != policy.ReasonInvalidTaskType {
 		t.Fatalf("invalid type failure 2 = %+v", r)
 	}
+
+	for _, failures := range []int{1, 2} {
+		empty := callDecide(t, map[string]any{
+			"schema_version": 1, "action_key": "k-empty-type", "phase": "execution",
+			"task_type": "", "signal": "quality",
+			"allowed_routes": []string{"seed", "astra"}, "current_route": "seed",
+			"quality_failures": failures, "trigger_id": "e3", "failure_id": "f3",
+		})
+		if r := decodeText(t, empty); r.Action != policy.ActionKeep || r.Route != "" || r.Reason != policy.ReasonInvalidTaskType {
+			t.Fatalf("empty type failure %d = %+v", failures, r)
+		}
+
+		omitted := callDecide(t, map[string]any{
+			"schema_version": 1, "action_key": "k-omitted-type", "phase": "execution",
+			"signal":         "quality",
+			"allowed_routes": []string{"seed", "astra"}, "current_route": "seed",
+			"quality_failures": failures, "trigger_id": "e4", "failure_id": "f4",
+		})
+		if r := decodeText(t, omitted); r.Action != policy.ActionKeep || r.Route != "" || r.Reason != policy.ReasonInvalidTaskType {
+			t.Fatalf("omitted type failure %d = %+v", failures, r)
+		}
+	}
+
+	unknownRetry := callDecide(t, map[string]any{
+		"schema_version": 1, "action_key": "k-unknown-type-1", "phase": "execution",
+		"task_type": "unknown", "signal": "quality",
+		"allowed_routes": []string{"seed", "astra"}, "current_route": "seed",
+		"quality_failures": 1, "trigger_id": "e5", "failure_id": "f5",
+	})
+	if r := decodeText(t, unknownRetry); r.Action != policy.ActionRetry || r.Route != "" || r.Reason != policy.ReasonQualityRetryFirst {
+		t.Fatalf("explicit unknown failure 1 = %+v, want retry", r)
+	}
+
+	unknownTwo := callDecide(t, map[string]any{
+		"schema_version": 1, "action_key": "k-unknown-type-2", "phase": "execution",
+		"task_type": "unknown", "signal": "quality",
+		"allowed_routes": []string{"seed", "astra"}, "current_route": "seed",
+		"quality_failures": 2, "trigger_id": "e6", "failure_id": "f6",
+	})
+	if r := decodeText(t, unknownTwo); r.Action != policy.ActionKeep || r.Route != "" || r.Reason != policy.ReasonNoNextRoute {
+		t.Fatalf("explicit unknown failure 2 = %+v, want no_next_route keep", r)
+	}
 }
 
 // TestExttestMCPConformance runs the SDK's own protocol conformance against the

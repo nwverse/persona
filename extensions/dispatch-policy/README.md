@@ -24,8 +24,8 @@ The extension only returns a proposal:
   (an empty `allowed_routes` does not block this non-handoff retry), `2` hands off to
   the next tier **inside** `allowed_routes`, `3+` stays. The handoff fails closed on
   an omitted/empty whitelist (an empty list is never read as "all routes allowed");
-  an unrecognized non-empty `task_type` is kept distinct from the valid `unknown`
-  enum and refuses both retry and handoff;
+  a missing/empty or unrecognized `task_type` is kept distinct from the valid
+  `unknown` enum and refuses both retry and handoff;
 - stall signals are observation-only under contract batch 8 (the observation week
   overrides the batch-3 stall escalation): regardless of `stall_confirmed`, identity
   completeness, chain depth or mode, the response is `action: keep` with an empty
