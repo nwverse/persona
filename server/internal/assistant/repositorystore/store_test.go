@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/startops/startopstore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/devices/shareclaimstore"
 	"github.com/nwverse/persona/server/internal/stoploss"
 	"github.com/nwverse/persona/server/internal/stoploss/stoplossstore"
 )
@@ -93,5 +94,35 @@ func TestStartOpStoreHandleAndResolve(t *testing.T) {
 	}
 	if _, err := resolved.AssistantStartOp(context.Background(), "op-detached"); !errors.Is(err, db.ErrNilExecutor) {
 		t.Fatalf("detached AssistantStartOp err = %v, want db.ErrNilExecutor", err)
+	}
+}
+
+func TestStoreExposesShareClaimStoreHandle(t *testing.T) {
+	var nilStore *Store
+	if got := nilStore.ShareClaimStoreHandle(); got != nil {
+		t.Fatalf("nil Store.ShareClaimStoreHandle() = %v, want nil", got)
+	}
+	rawDB := &db.DB{}
+	repoStore := New(rawDB)
+	handle := repoStore.ShareClaimStoreHandle()
+	if handle == nil {
+		t.Fatal("ShareClaimStoreHandle() = nil, want non-nil *shareclaimstore.Store")
+	}
+	if got := shareclaimstore.StoreOf(repoStore); got != handle {
+		t.Fatalf("shareclaimstore.StoreOf(repoStore) = %p, want %p", got, handle)
+	}
+	type originStore interface {
+		PutTaskPlanShareOrigin(context.Context, string, string, string) error
+		TaskPlanShareOrigin(context.Context, string) (*shareclaimstore.TaskPlanShareOrigin, error)
+	}
+	resolved, ok := shareclaimstore.Resolve[originStore](repoStore)
+	if !ok || resolved == nil {
+		t.Fatalf("shareclaimstore.Resolve[originStore](repoStore) = (%v, %v), want non-nil true", resolved, ok)
+	}
+	if got := shareclaimstore.StoreOf(nilStore); got != nil {
+		t.Fatalf("shareclaimstore.StoreOf((*Store)(nil)) = %v, want nil", got)
+	}
+	if _, ok := shareclaimstore.Resolve[originStore](nilStore); ok {
+		t.Fatal("shareclaimstore.Resolve[originStore]((*Store)(nil)) succeeded, want false")
 	}
 }

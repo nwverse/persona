@@ -826,6 +826,7 @@ go server/internal/devices core
 go server/internal/devices/devicestest core
 go server/internal/devices/heldstore core
 go server/internal/devices/maintenance core
+go server/internal/devices/shareclaimstore core
 go server/internal/devices/usagestore core
 go server/internal/devicewire core
 go server/internal/dialogwire core
@@ -969,6 +970,7 @@ go server/internal/hub/personas core
 go server/internal/hub/phonewrite/phonewritestore core
 go server/internal/hub/previeworigin core
 go server/internal/hub/publicshare core
+go server/internal/hub/publicshare/delegationstore core
 go server/internal/hub/push core
 go server/internal/hub/push/app core
 go server/internal/hub/push/headsetalert core

@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
+	"github.com/nwverse/persona/server/internal/hub/publicshare/delegationstore"
 	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -198,10 +199,9 @@ func (a sharingHost) MachineUntrusted(id string) bool { return a.h.trust.Untrust
 func (a sharingHost) IsMachineRevoked(id string) bool { return a.h.machineAccess().RevokedID(id) }
 
 func (a sharingHost) ShareDelegation() publicshare.ShareDelegationStore {
-	s, _ := a.h.store.(publicshare.ShareDelegationStore)
+	s, _ := delegationstore.Resolve[publicshare.ShareDelegationStore](a.h.store)
 	return s
 }
-
 func (a sharingHost) ShareRouting() publicshare.ShareRoutingStore {
 	if s := a.h.shareRoutingStore(); s != nil {
 		return s

@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/publicshare/delegationstore"
 )
 
 const (
@@ -199,7 +199,7 @@ func (s *Sharing) MintDelegationTurn(ctx context.Context, managerID, machineID, 
 		return ""
 	}
 	rawTok := rand.Text() + rand.Text()
-	err := delStore.PutShareDelegationTurn(ctx, rawTok, db.ShareDelegationTurn{
+	err := delStore.PutShareDelegationTurn(ctx, rawTok, delegationstore.ShareDelegationTurn{
 		ManagerID:           managerID,
 		ConversationMachine: machineID,
 		ConversationSession: sessionID,
@@ -247,7 +247,7 @@ func (s *Sharing) VerifyDelegation(ctx context.Context, managerID, machineID str
 		return zero
 	}
 	var (
-		ident db.ShareDelegationTurnIdentity
+		ident delegationstore.ShareDelegationTurnIdentity
 		ok    bool
 		err   error
 		mode  devicewire.ShareCreationMode
@@ -327,7 +327,7 @@ func (s *Sharing) BindTurn(ctx context.Context, managerID string, p assistantwir
 		return zero
 	}
 	rawTok := rand.Text() + rand.Text()
-	err := delStore.PutShareDelegationTurn(ctx, rawTok, db.ShareDelegationTurn{
+	err := delStore.PutShareDelegationTurn(ctx, rawTok, delegationstore.ShareDelegationTurn{
 		ManagerID:           managerID,
 		ConversationMachine: string(p.ConversationMachine),
 		ConversationSession: string(p.ConversationSession),
@@ -377,7 +377,7 @@ func (s *Sharing) IssuePlanGrants(ctx context.Context, managerID string, p assis
 	}
 	expiresAt := s.turnProofs.currentTime().UTC().Add(sharePlanGrantTTL)
 	seen := make(map[int]bool, len(p.Items))
-	dbGrants := make([]db.SharePlanStartGrant, 0, len(p.Items))
+	dbGrants := make([]delegationstore.SharePlanStartGrant, 0, len(p.Items))
 	wireGrants := make([]assistantwire.ShareIssuedPlanGrant, 0, len(p.Items))
 	for _, it := range p.Items {
 		if it.TaskIndex < 0 || it.TodoID == "" || seen[it.TaskIndex] {
@@ -385,7 +385,7 @@ func (s *Sharing) IssuePlanGrants(ctx context.Context, managerID string, p assis
 		}
 		seen[it.TaskIndex] = true
 		rawTok := rand.Text() + rand.Text()
-		dbGrants = append(dbGrants, db.SharePlanStartGrant{
+		dbGrants = append(dbGrants, delegationstore.SharePlanStartGrant{
 			RawToken:        rawTok,
 			ManagerID:       managerID,
 			PlanID:          string(p.PlanID),

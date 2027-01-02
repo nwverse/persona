@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/publicshare/delegationstore"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -187,11 +188,11 @@ type ManagerOwnerAutoBindStore interface {
 // ShareDelegationStore persists short-lived delegated sharing turn tokens and
 // one-time plan-start grants.
 type ShareDelegationStore interface {
-	PutShareDelegationTurn(ctx context.Context, rawToken string, turn db.ShareDelegationTurn) error
+	PutShareDelegationTurn(ctx context.Context, rawToken string, turn delegationstore.ShareDelegationTurn) error
 	RevokeShareDelegationTurn(ctx context.Context, rawToken string) error
-	VerifyShareDelegationTurn(ctx context.Context, rawToken, managerID, convMachine, convSession, clientMsgID, issuer string) (db.ShareDelegationTurnIdentity, bool, error)
-	PutSharePlanStartGrants(ctx context.Context, grants []db.SharePlanStartGrant) error
-	ConsumeSharePlanStartGrant(ctx context.Context, rawToken, managerID, planID string, taskIndex int, todoID, issuer, machineID string) (db.ShareDelegationTurnIdentity, bool, error)
+	VerifyShareDelegationTurn(ctx context.Context, rawToken, managerID, convMachine, convSession, clientMsgID, issuer string) (delegationstore.ShareDelegationTurnIdentity, bool, error)
+	PutSharePlanStartGrants(ctx context.Context, grants []delegationstore.SharePlanStartGrant) error
+	ConsumeSharePlanStartGrant(ctx context.Context, rawToken, managerID, planID string, taskIndex int, todoID, issuer, machineID string) (delegationstore.ShareDelegationTurnIdentity, bool, error)
 }
 
 // ShareRoutingStore resolves the persisted share routing authority for a machine.

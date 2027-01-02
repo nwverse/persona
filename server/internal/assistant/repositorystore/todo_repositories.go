@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connector/accountstore"
 	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/shareclaimstore"
 	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/kb/eventstore"
 	"github.com/nwverse/persona/server/internal/stoploss/stoplossstore"
@@ -53,6 +54,7 @@ type outlineStore = outlinestore.Store
 type spaceDocStore = spacedocstore.Store
 type stopLossStore = stoplossstore.Store
 type startOpStore = startopstore.Store
+type shareClaimStore = shareclaimstore.Store
 
 // Store adds repository persistence to the manager's ordinary database store.
 // Embedding preserves every unrelated assistant store capability on the same connection pool.
@@ -73,6 +75,7 @@ type Store struct {
 	*spaceDocStore
 	*stopLossStore
 	*startOpStore
+	*shareClaimStore
 	mailAccounts *accountstore.Store
 
 	repoListGen atomic.Uint64
@@ -114,7 +117,7 @@ func selectRepoSnapshot(byTodo map[string][]repository.TaskRepository, ids []str
 // New wraps the assistant manager's database without opening another pool.
 func New(database *db.DB) *Store {
 	database.UseTodoState(statestore.Machine{})
-	return &Store{DB: database, Store: externalsourcestore.New(database), bgJobStore: jobstore.New(database), workspaceBoardStore: boardstore.New(database), kbEventStore: eventstore.NewFromDB(database), usageStore: usagestore.NewFromDB(database), workflowBudgetStore: budgetstore.NewFromDB(database), sentStore: sentstore.NewFromDB(database), subStore: substore.NewFromDB(database), a2aStore: a2astore.NewFromDB(database), approvalStore: approvalstore.NewFromDB(database), provenanceStore: provenancestore.NewFromDB(database), outlineStore: outlinestore.NewFromDB(database), spaceDocStore: spacedocstore.NewFromDB(database), stopLossStore: stoplossstore.NewFromDB(database), startOpStore: startopstore.NewFromDB(database), mailAccounts: accountstore.NewFromDB(database)}
+	return &Store{DB: database, Store: externalsourcestore.New(database), bgJobStore: jobstore.New(database), workspaceBoardStore: boardstore.New(database), kbEventStore: eventstore.NewFromDB(database), usageStore: usagestore.NewFromDB(database), workflowBudgetStore: budgetstore.NewFromDB(database), sentStore: sentstore.NewFromDB(database), subStore: substore.NewFromDB(database), a2aStore: a2astore.NewFromDB(database), approvalStore: approvalstore.NewFromDB(database), provenanceStore: provenancestore.NewFromDB(database), outlineStore: outlinestore.NewFromDB(database), spaceDocStore: spacedocstore.NewFromDB(database), stopLossStore: stoplossstore.NewFromDB(database), startOpStore: startopstore.NewFromDB(database), shareClaimStore: shareclaimstore.NewFromDB(database), mailAccounts: accountstore.NewFromDB(database)}
 }
 
 // StartOpStoreHandle exposes the domain-owned start-op receipt store directly
@@ -124,6 +127,16 @@ func (d *Store) StartOpStoreHandle() *startopstore.Store {
 		return nil
 	}
 	return d.startOpStore
+}
+
+// ShareClaimStoreHandle exposes the domain-owned session share claim store
+// directly so shareclaimstore.StoreOf / Resolve avoid reflection on
+// *repositorystore.Store.
+func (d *Store) ShareClaimStoreHandle() *shareclaimstore.Store {
+	if d == nil {
+		return nil
+	}
+	return d.shareClaimStore
 }
 
 // MailAccountStore exposes the domain-owned Mail account store without shadowing

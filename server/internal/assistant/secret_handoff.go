@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/secrets"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devices/shareclaimstore"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -371,7 +372,7 @@ func (s *Service) bindConversationShareTurn(ctx context.Context, machine, sessio
 	}
 }
 func (s *Service) recordTaskPlanShareOrigin(ctx context.Context, planID, issuer, subject string) {
-	if st, ok := s.store().(taskPlanShareOriginStore); ok && planID != "" && issuer != "" && subject != "" {
+	if st, ok := shareclaimstore.Resolve[taskPlanShareOriginStore](s.store()); ok && planID != "" && issuer != "" && subject != "" {
 		_ = st.PutTaskPlanShareOrigin(ctx, planID, issuer, subject)
 	}
 }
@@ -379,19 +380,18 @@ func (s *Service) issuePlanShareGrants(ctx context.Context, p *TaskPlan, ownerCl
 	if !ownerClicked || p == nil || p.ID == "" || assistantwire.SharePlanStartProofOf(ctx) == "" {
 		return
 	}
-	issuer, ok := s.hub.(sharedelegation.PlanGrantIssuer)
-	origins, ok2 := s.store().(sharedelegation.PlanOriginReader)
-	if !ok || !ok2 {
-		return
-	}
-	var items []assistantwire.SharePlanStartItem
-	for i, task := range p.Tasks {
-		if !excluded[i] && !task.Skipped && task.TodoID != "" && task.Error == "" && task.Continues == "" && task.ReuseTodo == "" {
-			items = append(items, assistantwire.SharePlanStartItem{TaskIndex: i, TodoID: wireids.TodoID(task.TodoID)})
+	if issuer, ok := s.hub.(sharedelegation.PlanGrantIssuer); ok {
+		if origins, ok2 := shareclaimstore.Resolve[sharedelegation.PlanOriginReader](s.store()); ok2 {
+			var items []assistantwire.SharePlanStartItem
+			for i, task := range p.Tasks {
+				if !excluded[i] && !task.Skipped && task.TodoID != "" && task.Error == "" && task.Continues == "" && task.ReuseTodo == "" {
+					items = append(items, assistantwire.SharePlanStartItem{TaskIndex: i, TodoID: wireids.TodoID(task.TodoID)})
+				}
+			}
+			if reason := sharedelegation.IssuePlanGrants(ctx, issuer, origins, &s.humanSent.planGrants, p.ID, items); reason != "" {
+				s.logf("plan %s: share direct grant skipped: %s", p.ID, reason)
+			}
 		}
-	}
-	if reason := sharedelegation.IssuePlanGrants(ctx, issuer, origins, &s.humanSent.planGrants, p.ID, items); reason != "" {
-		s.logf("plan %s: share direct grant skipped: %s", p.ID, reason)
 	}
 }
 

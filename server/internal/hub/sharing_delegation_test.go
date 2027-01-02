@@ -17,8 +17,10 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
+	"github.com/nwverse/persona/server/internal/devices/shareclaimstore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/publicshare/delegationstore"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -27,9 +29,7 @@ import (
 
 func setupDelegationHub(t *testing.T) (*Hub, *db.DB, string, string, string, string) {
 	t.Helper()
-	ctx := context.Background()
-	store := setupTestDB(t)
-	h := newTestHub(t)
+	ctx, store, h := context.Background(), setupTestDB(t), newTestHub(t)
 	h.store = store
 	h.cfg.PublicURL = "https://app.example.test"
 	if err := h.initHubID(ctx); err != nil {
@@ -215,7 +215,7 @@ func TestShareDelegationPathBOldVsNewNodeAndReservedFieldStripping(t *testing.T)
 
 	// Mint a valid turn token in hub DB.
 	rawTurnTok := rand.Text() + rand.Text()
-	if err := store.PutShareDelegationTurn(ctx, rawTurnTok, db.ShareDelegationTurn{
+	if err := delegationstore.NewFromDB(store).PutShareDelegationTurn(ctx, rawTurnTok, delegationstore.ShareDelegationTurn{
 		ManagerID: devicesOwner, ConversationMachine: machineNew, ConversationSession: "conv-1", ClientMsgID: "msg-1",
 		Issuer: issuer, CredentialID: credID, OwnerSubject: subjA, BindingRevision: 1, AdmissionID: "adm-1",
 		MaxClaims: 16, ExpiresAt: time.Now().UTC().Add(30 * time.Minute),
@@ -483,7 +483,7 @@ func TestSendMessageOnceMintsAndRevokesShareDelegationTurn(t *testing.T) {
 	if sp1.ShareTurnToken == "" || sp1.Caller == nil || sp1.Caller.OwnerSubject != subjA {
 		t.Fatalf("SendParams missing share turn token/caller: %+v", sp1)
 	}
-	ident, ok, err := store.VerifyShareDelegationTurn(ctx, sp1.ShareTurnToken, devicesOwner, machine, convID, "msg-ok-1", issuer)
+	ident, ok, err := delegationstore.NewFromDB(store).VerifyShareDelegationTurn(ctx, sp1.ShareTurnToken, devicesOwner, machine, convID, "msg-ok-1", issuer)
 	if err != nil || !ok || ident.OwnerSubject != subjA {
 		t.Fatalf("minted turn token failed verification: ok=%v err=%v ident=%+v", ok, err, ident)
 	}
@@ -501,7 +501,7 @@ func TestSendMessageOnceMintsAndRevokesShareDelegationTurn(t *testing.T) {
 	if sp2.ShareTurnToken == "" {
 		t.Fatal("expected turn token minted before failed send")
 	}
-	if _, ok, err := store.VerifyShareDelegationTurn(ctx, sp2.ShareTurnToken, devicesOwner, machine, convID, "msg-fail-2", issuer); err != nil || ok {
+	if _, ok, err := delegationstore.NewFromDB(store).VerifyShareDelegationTurn(ctx, sp2.ShareTurnToken, devicesOwner, machine, convID, "msg-fail-2", issuer); err != nil || ok {
 		t.Fatalf("failed send must revoke minted turn token: ok=%v err=%v", ok, err)
 	}
 }
@@ -779,7 +779,7 @@ func TestAssistantDelegationEndToEndStep1(t *testing.T) {
 	if openPlanID == "" {
 		t.Fatalf("expected open plan in feed, got %+v", plans)
 	}
-	origin, err := store.TaskPlanShareOrigin(ctx, openPlanID)
+	origin, err := shareclaimstore.NewFromDB(store).TaskPlanShareOrigin(ctx, openPlanID)
 	if err != nil || origin == nil || origin.Issuer != issuer || origin.OwnerSubject != subjA {
 		t.Fatalf("task_plan_share_origins = %+v (err=%v), want issuer=%s subj=%s", origin, err, issuer, subjA)
 	}
@@ -850,7 +850,7 @@ func TestAssistantDelegationEndToEndStep1(t *testing.T) {
 	_, plans2 := feed(h, convSessionID)
 	for id, p := range plans2 {
 		if p.State == "open" && id != openPlanID {
-			if orig2, err := store.TaskPlanShareOrigin(ctx, id); err != nil || orig2 != nil {
+			if orig2, err := shareclaimstore.NewFromDB(store).TaskPlanShareOrigin(ctx, id); err != nil || orig2 != nil {
 				t.Fatalf("unattended plan %s must not record task_plan_share_origins, got %+v (err=%v)", id, orig2, err)
 			}
 		}
@@ -1046,7 +1046,7 @@ func TestSharePlanStartGrantHubAndPathBAndThreats(t *testing.T) {
 	if err != nil || owner == nil || owner.Subject != subA {
 		t.Fatalf("expected direct session_share_ownership for subA, got %+v (err=%v)", owner, err)
 	}
-	if cand, err := store.SessionShareClaimCandidate(ctx, boxNew, "sess-plan-direct-1"); err != nil || cand != nil {
+	if cand, err := shareclaimstore.NewFromDB(store).SessionShareClaimCandidate(ctx, boxNew, "sess-plan-direct-1"); err != nil || cand != nil {
 		t.Fatalf("direct plan-start session must NOT write candidate, got %+v (err=%v)", cand, err)
 	}
 
@@ -1393,7 +1393,7 @@ func TestAssistantPlanStartDirectOwnershipEndToEnd(t *testing.T) {
 
 	// Case 3: Unattended plan (no task_plan_share_origins row) clicked Start by enrolled Owner A -> DOES get Step 2 direct ownership!
 	planUnattended := createOpenPlan(boxNew, "Archive quarterly telemetry snapshots", "/code/telemetry-archive", false)
-	if orig, err := store.TaskPlanShareOrigin(ctx, planUnattended); err != nil || orig != nil {
+	if orig, err := shareclaimstore.NewFromDB(store).TaskPlanShareOrigin(ctx, planUnattended); err != nil || orig != nil {
 		t.Fatalf("unattended plan should have no origin row, got %+v (err=%v)", orig, err)
 	}
 	mu.Lock()

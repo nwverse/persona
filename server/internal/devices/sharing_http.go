@@ -14,6 +14,7 @@ import (
 
 	"encoding/hex"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/shareclaimstore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -1299,14 +1300,14 @@ func (d *Devices) shareAdminInventory(w http.ResponseWriter, r *http.Request) er
 	if err != nil {
 		return err
 	}
-	candidates, err := d.shareDB().AdminSessionClaimCandidates(r.Context(), c.Issuer, machineFilter)
+	candidates, err := d.shareClaimStore().AdminSessionClaimCandidates(r.Context(), c.Issuer, machineFilter)
 	if err != nil {
 		return err
 	}
 
 	sessionKey := func(mid, sid string) string { return mid + "\x00" + sid }
 	ownerByKey := make(map[string]db.AdminSessionOwnership, len(ownerships))
-	candByKey := make(map[string]db.SessionShareClaimCandidate, len(candidates))
+	candByKey := make(map[string]shareclaimstore.SessionShareClaimCandidate, len(candidates))
 	machinesToRead := map[string]struct{}{}
 	if machineFilter != "" {
 		machinesToRead[machineFilter] = struct{}{}
@@ -1495,7 +1496,7 @@ func (d *Devices) shareAdminInventory(w http.ResponseWriter, r *http.Request) er
 			})
 		}
 
-		audits, err := d.shareDB().AdminSessionAttributionAudits(r.Context(), c.Issuer, machineFilter)
+		audits, err := d.shareClaimStore().AdminSessionAttributionAudits(r.Context(), c.Issuer, machineFilter)
 		if err != nil {
 			return err
 		}

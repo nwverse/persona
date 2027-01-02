@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/shareclaimstore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -114,7 +114,7 @@ type PlanGrantIssuer interface {
 
 // PlanOriginReader loads the recorded plan originator from the manager database.
 type PlanOriginReader interface {
-	TaskPlanShareOrigin(ctx context.Context, planID string) (*db.TaskPlanShareOrigin, error)
+	TaskPlanShareOrigin(ctx context.Context, planID string) (*shareclaimstore.TaskPlanShareOrigin, error)
 }
 
 // IssuePlanGrants consumes the request-scoped SharePlanStartProof on the center hub
