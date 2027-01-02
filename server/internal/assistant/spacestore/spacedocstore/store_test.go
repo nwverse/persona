@@ -36,6 +36,15 @@ type spaceDocStoreProvider struct{ s *Store }
 
 func (p spaceDocStoreProvider) SpaceDocStoreHandle() *Store { return p.s }
 
+type embeddedDBWrapper struct {
+	*db.DB
+}
+
+type dbOverrideLikeWrapper struct {
+	*db.DB
+	over any
+}
+
 type customSpaceDocReader struct {
 	called bool
 }
@@ -61,6 +70,13 @@ func TestStoreOf(t *testing.T) {
 	if got := StoreOf(nilHandle); got != nil {
 		t.Fatalf("StoreOf((*db.SQLHandle)(nil)) = %v, want nil", got)
 	}
+	var nilWrapper *embeddedDBWrapper
+	if got := StoreOf(nilWrapper); got != nil {
+		t.Fatalf("StoreOf((*embeddedDBWrapper)(nil)) = %v, want nil", got)
+	}
+	if got := StoreOf(&embeddedDBWrapper{}); got != nil {
+		t.Fatalf("StoreOf(&embeddedDBWrapper{DB: nil}) = %v, want nil", got)
+	}
 	if got := StoreOf("unrelated"); got != nil {
 		t.Fatalf("StoreOf(string) = %v, want nil", got)
 	}
@@ -74,6 +90,18 @@ func TestStoreOf(t *testing.T) {
 	}
 	if got := StoreOf(&db.DB{}); got == nil {
 		t.Fatal("StoreOf(&db.DB{}) = nil, want non-nil adapted *Store")
+	}
+	if got := StoreOf(&embeddedDBWrapper{DB: &db.DB{}}); got == nil {
+		t.Fatal("StoreOf(&embeddedDBWrapper{DB: &db.DB{}}) = nil, want non-nil adapted *Store")
+	}
+	if got := StoreOf(embeddedDBWrapper{DB: &db.DB{}}); got == nil {
+		t.Fatal("StoreOf(embeddedDBWrapper{DB: &db.DB{}}) = nil, want non-nil adapted *Store")
+	}
+	if got := StoreOf(dbOverrideLikeWrapper{DB: &db.DB{}, over: struct{}{}}); got == nil {
+		t.Fatal("StoreOf(dbOverrideLikeWrapper{DB: &db.DB{}}) = nil, want non-nil adapted *Store")
+	}
+	if got := StoreOf(dbOverrideLikeWrapper{over: struct{}{}}); got != nil {
+		t.Fatalf("StoreOf(dbOverrideLikeWrapper{DB: nil}) = %v, want nil", got)
 	}
 	h := db.NewExecutor(&db.DB{})
 	if got := StoreOf(h); got == nil {
@@ -94,13 +122,14 @@ func TestResolve(t *testing.T) {
 	if _, ok := Resolve[reader]((*db.DB)(nil)); ok {
 		t.Fatal("Resolve((*db.DB)(nil)) succeeded, want false")
 	}
+	if _, ok := Resolve[reader]((*Store)(nil)); ok {
+		t.Fatal("Resolve((*Store)(nil)) succeeded, want false")
+	}
+	if _, ok := Resolve[reader]((*customSpaceDocReader)(nil)); ok {
+		t.Fatal("Resolve((*customSpaceDocReader)(nil)) succeeded, want false")
+	}
 	if _, ok := Resolve[reader]("unrelated"); ok {
 		t.Fatal("Resolve(string) succeeded, want false")
-	}
-	if got, ok := Resolve[reader]((*Store)(nil)); ok {
-		if _, err := got.SpaceDoc(t.Context(), "qa-plain"); !errors.Is(err, db.ErrNilExecutor) {
-			t.Fatalf("Resolve((*Store)(nil)).SpaceDoc err = %v, want db.ErrNilExecutor", err)
-		}
 	}
 	custom := &customSpaceDocReader{}
 	gotCustom, ok := Resolve[reader](custom)
@@ -113,6 +142,13 @@ func TestResolve(t *testing.T) {
 	}
 	if _, err := gotDB.SpaceDoc(t.Context(), "qa-plain"); !errors.Is(err, db.ErrNilExecutor) {
 		t.Fatalf("adapted detached *db.DB SpaceDoc err = %v, want db.ErrNilExecutor", err)
+	}
+	gotEmbedded, ok := Resolve[reader](embeddedDBWrapper{DB: &db.DB{}})
+	if !ok || gotEmbedded == nil {
+		t.Fatalf("Resolve(embeddedDBWrapper) = (%v, %v), want adapted *Store", gotEmbedded, ok)
+	}
+	if _, err := gotEmbedded.SpaceDoc(t.Context(), "qa-plain"); !errors.Is(err, db.ErrNilExecutor) {
+		t.Fatalf("adapted embeddedDBWrapper SpaceDoc err = %v, want db.ErrNilExecutor", err)
 	}
 	gotHandle, ok := Resolve[reader](db.NewExecutor(&db.DB{}))
 	if !ok || gotHandle == nil {
@@ -178,7 +214,23 @@ func TestStoreZeroAndNilFailClosed(t *testing.T) {
 }
 
 func TestSpaceDocCAS(t *testing.T) {
-	d, ctx := openStore(t), t.Context()
+	url := os.Getenv(dbtest.Env)
+	if url == "" {
+		t.Skip(dbtest.Env + " not set")
+	}
+	rawDB, err := db.Open(t.Context(), url, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rawDB.Close)
+	if err := rawDB.TruncateForTest(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	d := StoreOf(dbOverrideLikeWrapper{DB: rawDB, over: struct{}{}})
+	if d == nil {
+		t.Fatal("StoreOf(dbOverrideLikeWrapper) = nil")
+	}
+	ctx := t.Context()
 	v, err := d.InitSpaceDoc(ctx, SpaceDoc{Slug: "qa-plain", Source: "template", Digest: strings.Repeat("a", 64), Provisional: true})
 	if err != nil || len(v.Epoch) != 32 || v.Revision != 1 {
 		t.Fatal(v, err)

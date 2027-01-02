@@ -6,6 +6,7 @@ package spacestore
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"slices"
 	"time"
 
@@ -39,11 +40,12 @@ type compositeRepository struct {
 	settingRepository
 }
 
-// ResolveRepository returns raw as a Repository when it already implements Repository,
-// else combines spacedocstore.StoreOf(raw) with raw's settings methods so raw *db.DB
-// and db.Executor wrappers work alongside repositorystore.Store and test stubs.
+// ResolveRepository returns raw as a Repository when it already implements Repository
+// (rejecting nil and typed-nil values), else combines spacedocstore.StoreOf(raw) with
+// raw's settings methods so raw *db.DB, embedded-*db.DB wrappers, and db.Executor
+// composites work alongside repositorystore.Store and test stubs.
 func ResolveRepository(raw any) (Repository, bool) {
-	if raw == nil {
+	if raw == nil || isTypedNil(raw) {
 		return nil, false
 	}
 	if direct, ok := raw.(Repository); ok {
@@ -58,6 +60,18 @@ func ResolveRepository(raw any) (Repository, bool) {
 		return nil, false
 	}
 	return compositeRepository{Store: docs, settingRepository: settings}, true
+}
+
+func isTypedNil(raw any) bool {
+	rv := reflect.ValueOf(raw)
+	if !rv.IsValid() {
+		return true
+	}
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	}
+	return false
 }
 
 // Fleet supplies live trust decisions. An offline member can block import but never receive a call.

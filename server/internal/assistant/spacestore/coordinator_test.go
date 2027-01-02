@@ -261,6 +261,11 @@ func TestDrainCancelsCleanlyWhileWaitingForSlot(t *testing.T) {
 	}
 }
 
+type embeddedDBRepoWrapper struct {
+	*db.DB
+	over any
+}
+
 func TestResolveRepository(t *testing.T) {
 	if _, ok := ResolveRepository(nil); ok {
 		t.Fatal("ResolveRepository(nil) = true, want false")
@@ -268,6 +273,17 @@ func TestResolveRepository(t *testing.T) {
 	var nilDB *db.DB
 	if _, ok := ResolveRepository(nilDB); ok {
 		t.Fatal("ResolveRepository((*db.DB)(nil)) = true, want false")
+	}
+	var nilStub *drainStubRepo
+	if _, ok := ResolveRepository(nilStub); ok {
+		t.Fatal("ResolveRepository((*drainStubRepo)(nil)) = true, want false")
+	}
+	var nilWrapper *embeddedDBRepoWrapper
+	if _, ok := ResolveRepository(nilWrapper); ok {
+		t.Fatal("ResolveRepository((*embeddedDBRepoWrapper)(nil)) = true, want false")
+	}
+	if _, ok := ResolveRepository(embeddedDBRepoWrapper{}); ok {
+		t.Fatal("ResolveRepository(embeddedDBRepoWrapper{DB: nil}) = true, want false")
 	}
 	if _, ok := ResolveRepository("unrelated"); ok {
 		t.Fatal("ResolveRepository(string) = true, want false")
@@ -286,5 +302,17 @@ func TestResolveRepository(t *testing.T) {
 	}
 	if _, err := gotDB.SpaceDoc(t.Context(), "qa-plain"); !errors.Is(err, db.ErrNilExecutor) {
 		t.Fatalf("adapted detached *db.DB SpaceDoc err = %v, want db.ErrNilExecutor", err)
+	}
+	for name, raw := range map[string]any{
+		"value wrapper":   embeddedDBRepoWrapper{DB: &db.DB{}, over: struct{}{}},
+		"pointer wrapper": &embeddedDBRepoWrapper{DB: &db.DB{}, over: struct{}{}},
+	} {
+		gotWrap, ok := ResolveRepository(raw)
+		if !ok || gotWrap == nil {
+			t.Fatalf("ResolveRepository(%s) = (%v, %v), want composite Repository", name, gotWrap, ok)
+		}
+		if _, err := gotWrap.SpaceDoc(t.Context(), "qa-plain"); !errors.Is(err, db.ErrNilExecutor) {
+			t.Fatalf("adapted %s SpaceDoc err = %v, want db.ErrNilExecutor", name, err)
+		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"reflect"
 
 	"github.com/jackc/pgx/v5"
 
@@ -58,26 +59,20 @@ func NewFromDB(database *db.DB) *Store {
 }
 
 // StoreOf returns raw when it already exposes a *Store or, when raw is a
-// non-nil *db.DB, db.SQLHandle, or db.Executor, adapts it to a *Store.
-// Returns nil when raw cannot provide a space document store.
+// non-nil *db.DB, db.SQLHandle, db.Executor, or struct wrapper embedding *db.DB,
+// adapts it to a *Store. Returns nil when raw cannot provide a space document store.
 func StoreOf(raw any) *Store {
-	if raw == nil {
+	if raw == nil || isTypedNil(raw) {
 		return nil
 	}
 	switch v := raw.(type) {
 	case *Store:
 		return v
 	case *db.DB:
-		if v == nil {
-			return nil
-		}
 		return NewFromDB(v)
 	case db.SQLHandle:
 		return New(v)
 	case *db.SQLHandle:
-		if v == nil {
-			return nil
-		}
 		return New(v)
 	}
 	if p, ok := raw.(interface{ SpaceDocStoreHandle() *Store }); ok {
@@ -86,15 +81,23 @@ func StoreOf(raw any) *Store {
 	if exec, ok := raw.(db.Executor); ok && exec != nil {
 		return New(exec)
 	}
+	if embedded := embeddedDB(raw); embedded != nil {
+		return NewFromDB(embedded)
+	}
 	return nil
 }
 
-// Resolve returns raw as a T when raw already implements T, else adapts raw via
-// StoreOf and asserts T on the resulting *Store. It preserves custom test fakes
-// and wrappers while seamlessly adapting raw *db.DB / db.SQLHandle stores.
+// SpaceDocStoreHandle returns s so Store wrappers and embedded stores satisfy
+// StoreOf without reflection.
+func (s *Store) SpaceDocStoreHandle() *Store { return s }
+
+// Resolve returns raw as a T when raw already implements T (rejecting nil and
+// typed-nil values), else adapts raw via StoreOf and asserts T on the resulting
+// *Store. It preserves custom test fakes and wrappers while seamlessly adapting
+// raw *db.DB / db.SQLHandle / embedded-*db.DB stores.
 func Resolve[T any](raw any) (T, bool) {
 	var zero T
-	if raw == nil {
+	if raw == nil || isTypedNil(raw) {
 		return zero, false
 	}
 	if direct, ok := raw.(T); ok {
@@ -106,6 +109,62 @@ func Resolve[T any](raw any) (T, bool) {
 		}
 	}
 	return zero, false
+}
+
+func isTypedNil(raw any) bool {
+	rv := reflect.ValueOf(raw)
+	if !rv.IsValid() {
+		return true
+	}
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	}
+	return false
+}
+
+// embeddedDB extracts a non-nil embedded *db.DB from a struct (or pointer to struct)
+// wrapper that embeds *db.DB without declaring its own SpaceDocStoreHandle / db.Executor.
+func embeddedDB(raw any) *db.DB {
+	rv := reflect.ValueOf(raw)
+	if !rv.IsValid() {
+		return nil
+	}
+	if rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return nil
+		}
+		rv = rv.Elem()
+	}
+	if rv.Kind() != reflect.Struct {
+		return nil
+	}
+	rt := rv.Type()
+	dbPtrType := reflect.TypeFor[*db.DB]()
+	for i := range rt.NumField() {
+		f := rt.Field(i)
+		if !f.Anonymous {
+			continue
+		}
+		fv := rv.Field(i)
+		if !fv.CanInterface() {
+			continue
+		}
+		if f.Type == dbPtrType {
+			if !fv.IsNil() {
+				if d, ok := fv.Interface().(*db.DB); ok && d != nil {
+					return d
+				}
+			}
+			continue
+		}
+		if fv.Kind() == reflect.Struct || (fv.Kind() == reflect.Pointer && !fv.IsNil() && fv.Elem().Kind() == reflect.Struct) {
+			if d := embeddedDB(fv.Interface()); d != nil {
+				return d
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Store) executor() (db.Executor, error) {
