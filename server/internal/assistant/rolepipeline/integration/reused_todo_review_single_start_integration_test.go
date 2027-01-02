@@ -331,3 +331,21 @@ func TestReusedTodoUntrustedOmpReviewPermissionStartStartsOnlyReviewer(t *testin
 		t.Fatalf("stage 0 launcher = %v, want omp", launcher)
 	}
 }
+
+// With several Agents allowed on a to-do, a review pipeline beside a live author starts the reviewer, not the plan's own
+// Agent too.
+func TestReviewPipelineBesideALiveAuthorStartsOnlyTheReviewer(t *testing.T) {
+	e := newReadingEnv(t, readingSource{name: "owner's to-do", conv: "conv1", todo: &db.TodoRow{Origin: "conv1"}, turn: ownerTurn}, "claude")
+	e.notes.todosConfig = &assistantwire.TodosConfig{AllowMultiAgentReuse: proto.BoolTrue}
+	e.startPlan(t, e.plan(t, map[string]any{"role": "worker", "tier": "dev"}))
+	e.hub.waitStarts(t, 1)
+	waitLinkedSession(t, e.svc, e.hub, "notes-sess-1")
+	task := stagesTask(review("look"))
+	task["launcher"] = "omp" // the plan's own launcher must never start
+	said := e.plan(t, task)
+	e.waitStageSession(t, 2)
+	e.waitNoExtraStart(t, 2)
+	if launcher := e.hub.startAt(1)["launcher"]; launcher != "claude" {
+		t.Errorf("started %v, want the reviewer's claude: %s", launcher, said)
+	}
+}
