@@ -1,6 +1,10 @@
 package assistantwire
 
 import (
+	"bytes"
+	"encoding/json"
+	"strings"
+
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -41,6 +45,63 @@ func (h QueuedHandoff) StartsNew() bool { return !h.Main && h.Session == nil }
 func (h QueuedHandoff) PicksStart() bool {
 	return h.Tier != "" || h.Launcher != "" || h.Runtime != "" || h.Channel != "" || h.Model != "" || h.Effort != "" ||
 		h.ServiceTier != "" || h.MachineID != ""
+}
+
+// QueuedHandoffRawPicksStart inspects a raw JSON request body for any QueuedHandoff start field that is neither null
+// nor an empty/whitespace-only string. Non-string values (such as numbers, booleans, objects or arrays) return true so
+// an incapable older manager cannot silently ignore a mistyped start field. Malformed JSON syntax returns false so the
+// manager answers with its normal bad-request error.
+func QueuedHandoffRawPicksStart(raw []byte) bool {
+	if !json.Valid(raw) {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return false
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return false
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return false
+		}
+		if isQueuedHandoffStartField(key) && rawStartFieldSet(val) {
+			return true
+		}
+	}
+	return false
+}
+
+func isQueuedHandoffStartField(key string) bool {
+	switch strings.ToLower(key) {
+	case "tier", "launcher", "runtime", "channel", "model", "effort", "service_tier", "machine_id":
+		return true
+	default:
+		return false
+	}
+}
+
+func rawStartFieldSet(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return true
+		}
+		return strings.TrimSpace(s) != ""
+	}
+	return true
 }
 
 // ConversationInput is the same start as POST /assistant/conversations takes it. A preset has no field there.

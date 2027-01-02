@@ -2841,6 +2841,33 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     ],
   },
   {
+    id: "core/todos.handoff-model",
+    domain: "workspace",
+    scene: "overview",
+    containerKind: "ordered_pinned",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_todos_handoff_model",
+    descKey: "settings-ui-layout.slot_todos_handoff_model_desc",
+    icon: "chip",
+    clients: ["web"],
+    variants: [],
+    items: [
+      {
+        id: "module/personal-todos/handoff-model",
+        titleKey: "settings-ui-layout.item_todos_handoff_model",
+        descKey: "settings-ui-layout.item_todos_handoff_model_desc",
+        icon: "chip",
+        defaultVisibility: "hidden",
+        management: {
+          labelKey: "settings-ui-layout.link_personal_todos",
+          targetNameKey: "settings-ui-layout.item_todos_handoff_model",
+          route: { category: "integrations", integrationSub: "builtin_module:personal-todos" },
+          assistantScoped: true,
+        },
+      },
+    ],
+  },
+  {
     id: "core/media.online-meetings",
     domain: "workspace",
     scene: "overview",

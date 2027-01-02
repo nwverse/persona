@@ -25311,6 +25311,64 @@
       ]
     },
     {
+      "region_id": "core/todos.handoff-model",
+      "domain": "secondary",
+      "count_rule": "none",
+      "scopes": {
+        "web:compact": {
+          "released": {
+            "count_rule": "none",
+            "order": [
+              "module/personal-todos/handoff-model"
+            ]
+          },
+          "recommended": {
+            "count_rule": "none",
+            "order": [
+              "module/personal-todos/handoff-model"
+            ]
+          }
+        },
+        "web:regular": {
+          "released": {
+            "count_rule": "none",
+            "order": [
+              "module/personal-todos/handoff-model"
+            ]
+          },
+          "recommended": {
+            "count_rule": "none",
+            "order": [
+              "module/personal-todos/handoff-model"
+            ]
+          }
+        }
+      },
+      "entries": [
+        {
+          "id": "module/personal-todos/handoff-model",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
       "region_id": "core/published.card-actions",
       "domain": "secondary",
       "count_rule": "none",

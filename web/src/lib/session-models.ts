@@ -96,9 +96,9 @@ function refreshHealthModels(msg: unknown): void {
   }
 }
 type CatalogScope = { owner: string; manager?: string };
-const catalogScope = (purpose?: "assistant", defaultManagerOnly = false): CatalogScope => ({
+const catalogScope = (purpose?: "assistant", defaultManagerOnly = false, manager?: string): CatalogScope => ({
   owner: credentialOwner(),
-  manager: (purpose === "assistant" && !defaultManagerOnly ? chosenManager() : null) ?? (defaultKnown() ? defaultManager() : undefined),
+  manager: manager ?? ((purpose === "assistant" && !defaultManagerOnly ? chosenManager() : null) ?? (defaultKnown() ? defaultManager() : undefined)),
 });
 const launcherKeyParts = (mid: string, launcher: string, scope: CatalogScope) =>
   [scope.owner, scope.manager ?? "", mid, launcher];
@@ -121,8 +121,8 @@ export function useModelLists(): number {
   return useSyncExternalStore(subscribe, () => version, () => version);
 }
 
-export const modelList = (mid: string, launcher: string, purpose?: "assistant", host?: string, defaultManagerOnly = false): ModelList =>
-  !launcher || isExecutionProviderId(launcher) ? {} : (lists.get(listKey(mid, launcher, purpose, catalogScope(purpose, defaultManagerOnly), host)) ?? {});
+export const modelList = (mid: string, launcher: string, purpose?: "assistant", host?: string, defaultManagerOnly = false, manager?: string): ModelList =>
+  !launcher || isExecutionProviderId(launcher) ? {} : (lists.get(listKey(mid, launcher, purpose, catalogScope(purpose, defaultManagerOnly, manager), host)) ?? {});
 
 /** The launchers of `mid` as last read; undefined before the first answer. */
 export const machineLauncherList = (mid: string): Launcher[] | undefined => machines.get(machineKey(mid))?.launchers;
@@ -288,9 +288,9 @@ function slot(first: boolean): Promise<() => void> {
 }
 
 /** Reads a launcher's list once, `again` on opening, or with `refresh` to skip the computer's cache. */
-export function readModels(mid: string, launcher: string, o: { again?: boolean; first?: boolean; purpose?: "assistant"; host?: string; refresh?: boolean; defaultManagerOnly?: boolean } = {}): Promise<void> {
+export function readModels(mid: string, launcher: string, o: { again?: boolean; first?: boolean; purpose?: "assistant"; host?: string; refresh?: boolean; defaultManagerOnly?: boolean; manager?: string } = {}): Promise<void> {
   if (!launcher || isExecutionProviderId(launcher)) return Promise.resolve();
-  const scope = catalogScope(o.purpose, Boolean(o.defaultManagerOnly));
+  const scope = catalogScope(o.purpose, Boolean(o.defaultManagerOnly), o.manager);
   const key = listKey(mid, launcher, o.purpose, scope, o.host);
   const reading = reads.get(key);
   if (reading) return reading.promise;

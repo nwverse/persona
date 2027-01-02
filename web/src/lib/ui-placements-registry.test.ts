@@ -56,6 +56,7 @@ import { tasksBoardToolbarPlacementBinding } from "../views/tasks/tasks-board-to
 import { tasksDetailToolbarPlacementBinding } from "../views/tasks/tasks-detail-toolbar-placements";
 import { tasksDirectionOkrPlacementBinding } from "../views/tasks/tasks-direction-okr-placements";
 import { terminalActionsPlacementBinding } from "../views/terminal/terminal-actions-placements";
+import { personalTodoHandoffModelPlacementBinding } from "../views/todos/personal-todo-handoff-model-placements";
 import { workspaceBoardPlacementBinding } from "../views/workspace-board/workspace-board-placements";
 import { worktreeActionsPlacementBinding } from "../views/worktree-actions-placements";
 import { attachmentActionsPlacementBinding, attachmentPreviewToolsPlacementBinding } from "../views/chat/attachment-tools-placements";
@@ -234,6 +235,7 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/terminal.history-and-pane-actions:web/src/views/terminal/ShellPage.tsx": terminalActionsPlacementBinding,
   "core/terminal.history-and-pane-actions:web/src/views/terminal/ShellTabs.tsx": terminalActionsPlacementBinding,
   "core/terminal.history-and-pane-actions:web/src/views/terminal/TerminalPage.tsx": terminalActionsPlacementBinding,
+  "core/todos.handoff-model:web/src/modules/personal-todos/PersonalTodoHandOff.tsx": personalTodoHandoffModelPlacementBinding,
   "core/web-and-document-preview.toolbar:web/src/views/link/LinkPanel.tsx": webPreviewToolbarPlacementBinding,
   "core/composer.attachment-preview-tools:web/src/views/chat/ImageEditor.tsx": attachmentPreviewToolsPlacementBinding,
   "core/message.attachment-actions:web/src/views/chat/ImageViewer.tsx": attachmentActionsPlacementBinding,

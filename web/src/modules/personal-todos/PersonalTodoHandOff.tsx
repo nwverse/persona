@@ -17,10 +17,13 @@ import {
   type HandOffTarget,
 } from "../../lib/inbox-handoff";
 import { browserStartKeys } from "../../lib/new-agent";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { PHONE, useMedia } from "../../lib/viewport";
 import { cx, EASE, Menu, Spinner, useMenu, type MenuItem } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { HANDOFF_COMPUTER_SELECT, useHandoffModel } from "../../views/inbox/handoff-model";
 import { NewAgentModel } from "../../views/NewAgentModel";
+import { PERSONAL_TODO_HANDOFF_MODEL, projectPersonalTodoHandoffModel } from "../../views/todos/personal-todo-handoff-model-placements";
 import {
   getPersonalTodoHandoffOffers,
   type PersonalTodo,
@@ -48,9 +51,10 @@ const PRESET_ICONS: Record<string, IconName> = {
 function NewChatModel(props: { manager: string; value: HandOffStart | undefined; onChange: (start: HandOffStart | undefined) => void }) {
   const { model, computers, computer, chooseComputer, defaultKnown } = useHandoffModel(props);
   return (
-    <span data-testid="personal-todo-handoff-model" className="inline-flex min-w-0 max-w-full items-center gap-1.5">
+    <span data-testid="personal-todo-handoff-model" data-ui-placement={PERSONAL_TODO_HANDOFF_MODEL} className="inline-flex min-w-0 max-w-full items-center gap-1.5">
       {computers.length > 0 && (
         <select
+          data-ui-placement={PERSONAL_TODO_HANDOFF_MODEL}
           data-testid="personal-todo-handoff-computer"
           aria-label={t("chat-modelpanel.switch_computer")}
           value={computer}
@@ -65,7 +69,7 @@ function NewChatModel(props: { manager: string; value: HandOffStart | undefined;
           ))}
         </select>
       )}
-      {model && <NewAgentModel {...model} />}
+      {model && <NewAgentModel data-ui-placement={PERSONAL_TODO_HANDOFF_MODEL} {...model} />}
     </span>
   );
 }
@@ -100,6 +104,12 @@ export function PersonalTodoHandOffBar({
   // What a new chat starts on, kept with the destination: another manager has its own computers and launchers.
   const [startState, setStartState] = useState<{ scope: string; value?: HandOffStart }>({ scope: managerScope });
   const start = startState.scope === managerScope ? startState.value : undefined;
+  const placements = usePublicUIPlacements();
+  const phone = useMedia(PHONE);
+  const showHandoffModel = useMemo(
+    () => projectPersonalTodoHandoffModel(placements, phone ? "compact" : "regular").shown,
+    [placements, phone],
+  );
 
   const mountedRef = useRef(true);
   const activeManagerScopeRef = useRef(managerScope);
@@ -191,7 +201,7 @@ export function PersonalTodoHandOffBar({
 
   const send = (ask: { preset: HandOffPreset } | { text: string }) => {
     if (blocked) return;
-    queuePersonalTodoHandOff({ item, manager, onItemUpdated }, target, ask, false, start);
+    queuePersonalTodoHandOff({ item, manager, onItemUpdated }, target, ask, false, showHandoffModel ? start : undefined);
   };
 
   const sendTyped = () => {
@@ -371,7 +381,7 @@ export function PersonalTodoHandOffBar({
               </span>
               <Icon name="chevron" size={11} className="shrink-0 text-ink-2" />
             </button>
-            {target.kind === "new" && (
+            {target.kind === "new" && showHandoffModel && (
               <NewChatModel manager={manager} value={start} onChange={(value) => setStartState({ scope: managerScope, value })} />
             )}
           </div>

@@ -37,5 +37,23 @@ func TestQueuedHandoffWire(t *testing.T) {
 		if err := json.Unmarshal([]byte(`{"`+field+`":"x"}`), &one); err != nil || !one.PicksStart() {
 			t.Errorf("%s alone is a pick: %+v, %v", field, one, err)
 		}
+		if !QueuedHandoffRawPicksStart([]byte(`{"` + field + `":"x"}`)) {
+			t.Errorf("raw %s string should be a pick", field)
+		}
+		if !QueuedHandoffRawPicksStart([]byte(`{"` + field + `":123}`)) {
+			t.Errorf("raw %s non-string should fail closed as a pick", field)
+		}
+		if QueuedHandoffRawPicksStart([]byte(`{"` + field + `":null}`)) {
+			t.Errorf("raw %s null should not be a pick", field)
+		}
+		if QueuedHandoffRawPicksStart([]byte(`{"` + field + `":"  "}`)) {
+			t.Errorf("raw %s blank string should not be a pick", field)
+		}
+	}
+	if QueuedHandoffRawPicksStart([]byte(`{"text":`)) {
+		t.Error("malformed JSON should return false")
+	}
+	if QueuedHandoffRawPicksStart([]byte(`[]`)) {
+		t.Error("non-object JSON should return false")
 	}
 }

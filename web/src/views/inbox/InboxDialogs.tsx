@@ -371,6 +371,7 @@ function DraftEditor({ item, onClose }: { item: InboxItem; onClose: () => void }
                   <span className="min-w-0 max-w-full" data-testid="draft-agent-model">
                     <NewAgentModel
                       mid={agentMachine}
+                      manager={otherManager(item.manager)}
                       startHost=""
                       launchers={agentPick.launchers}
                       ready={agentPick.ready}

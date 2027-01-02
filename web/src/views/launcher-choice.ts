@@ -72,8 +72,8 @@ export function useLauncherChoice({ machine, manager, purpose, enabled, choice }
   const followed = followedBinding(choice.launcher, read.configured);
   const runs = read.ready ? pickerLauncher(choice.launcher, followed) : "";
   useEffect(() => {
-    if (enabled && machine && runs) void readModels(machine, runs, { first: true });
-  }, [enabled, machine, runs]);
+    if (enabled && machine && runs) void readModels(machine, runs, { first: true, manager });
+  }, [enabled, machine, manager, runs]);
 
   const provider = read.configured?.provider;
   const defaultLauncher = provider?.startsWith("launcher.") ? provider.slice("launcher.".length) : "";

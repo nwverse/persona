@@ -961,6 +961,10 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   "todos.detail-and-selection-actions": [
     items("core/todos.detail-and-selection-actions", "core/todos.set-stage", "core/todos.resend-ask",
       "module/personal-todos/complete", "module/personal-todos/someday"),
+    {
+      ...items("core/todos.handoff-model", "module/personal-todos/handoff-model"),
+      migratedHosts: ["web/src/modules/personal-todos/PersonalTodoHandOff.tsx"],
+    },
     surface("core/todos.detail"),
   ],
   "todos.list-board-and-calendar": [

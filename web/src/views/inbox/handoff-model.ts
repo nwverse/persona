@@ -45,7 +45,7 @@ export function useHandoffModel({ manager: owner, value, onChange }: {
   const { runs } = pick;
   const launchers = useMemo(() => pick.launchers.filter((l) => !isExternalAssistantLauncher(l.name, l.source)), [pick.launchers]);
 
-  const list = useModelList(mid, runs).list;
+  const list = useModelList(mid, runs, undefined, manager).list;
   const row = startsAtSpeed && runs && launcherAgent(runs, launchers, list) === "codex"
     ? currentModelRow(list?.models ?? [], choice.model || pick.followed.model || "") ?? list?.models.find((m) => m.default)
     : undefined;
@@ -61,6 +61,7 @@ export function useHandoffModel({ manager: owner, value, onChange }: {
 
   const model: NewAgentModelProps = {
     mid,
+    manager,
     startHost: "",
     launchers,
     ready: pick.ready,

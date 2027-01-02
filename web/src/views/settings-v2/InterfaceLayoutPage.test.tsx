@@ -441,12 +441,13 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     );
     const validCategories = new Set(Object.values(SETTINGS_CATEGORY_GROUPS).flat());
 
-    expect(WORKBENCH_REGIONS.length).toBe(71);
+    expect(WORKBENCH_REGIONS.length).toBe(72);
     for (const id of [
       "core/link-routing",
       "core/conversation.header-actions",
       "core/conversation.header-overflow",
       "core/settings.meeting-auto-join",
+      "core/todos.handoff-model",
       "core/composer.attachment-preview-tools",
       "core/message.attachment-actions",
       "core/conversation.side-chat-actions",
@@ -1438,11 +1439,11 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await flush();
 
     // Non-fullscreen Feed shows all enabled public regions + 1 assistant-private Saved Prompts region;
-    // the 4 module-only regions (online-meetings/recording, health-starter/health,
-    // direction-okr/task-workspace, meeting-auto-join/lark) stay hidden when their modules are not registered/enabled.
+    // the 5 module-only regions (online-meetings/recording, health-starter/health,
+    // direction-okr/task-workspace, meeting-auto-join/lark, todos.handoff-model/personal-todos) stay hidden when their modules are not registered/enabled.
     // composer.trailing-actions stays visible because the quota ring has no module dependency.
-    // Filter to "agents" narrows to 6 regions, and "workspace" narrows to 22 enabled regions.
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(WORKBENCH_REGIONS.length - 4 + 1);
+    // Filter to "agents" narrows to 6 regions, and "workspace" narrows to 23 enabled regions.
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(WORKBENCH_REGIONS.length - 5 + 1);
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="agents"]')!.click();
     });

@@ -1767,6 +1767,24 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
       ],
     },
   },
+  "core/todos.handoff-model": {
+    "web:compact": {
+      region_id: "core/todos.handoff-model",
+      scope: "web:compact",
+      count_rule: "none",
+      entries: [
+        { id: "module/personal-todos/handoff-model", visibility: "hidden" },
+      ],
+    },
+    "web:regular": {
+      region_id: "core/todos.handoff-model",
+      scope: "web:regular",
+      count_rule: "none",
+      entries: [
+        { id: "module/personal-todos/handoff-model", visibility: "hidden" },
+      ],
+    },
+  },
   "core/settings.meeting-auto-join": {
     "web:compact": {
       region_id: "core/settings.meeting-auto-join",

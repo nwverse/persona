@@ -2,7 +2,6 @@ package httpauth
 
 import (
 	"bytes"
-	"encoding/json"
 	"io"
 	"net/http"
 
@@ -24,9 +23,7 @@ func GuardHandoffModel(w http.ResponseWriter, r *http.Request, capable bool) boo
 	}
 	raw, _ := io.ReadAll(r.Body) // CheckCreate left the whole body in memory
 	r.Body = io.NopCloser(bytes.NewReader(raw))
-	var in assistantwire.QueuedHandoff
-	_ = json.Unmarshal(raw, &in) // the manager answers a malformed body
-	if in.PicksStart() {
+	if assistantwire.QueuedHandoffRawPicksStart(raw) {
 		apierr.WriteCode(w, http.StatusNotImplemented, "inbox_handoff_model_unsupported", i18n.Err("inbox-errors.handoff_model_unsupported"))
 		return false
 	}

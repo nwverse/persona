@@ -296,6 +296,12 @@ func secondaryPageRegionDecls() []regionDecl {
 			},
 		},
 		{
+			id: "core/todos.handoff-model", domain: "secondary", countRule: CountRuleNone,
+			entries: []entryDecl{
+				webEntry("module/personal-todos/handoff-model", hidden),
+			},
+		},
+		{
 			id: "core/published.card-actions", domain: "secondary", countRule: CountRuleNone,
 			entries: []entryDecl{
 				hostedEntry("core/published.manage-data", hidden, "android"),

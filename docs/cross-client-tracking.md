@@ -1912,10 +1912,10 @@
    - Send the pick as `tier`, `launcher`, `runtime`, `channel`, `model`, `effort`, `service_tier` and `machine_id` on `POST /api/v1/inbox/{id}/handoff/queue` while the hub lists `inbox_handoff_model`. A Personal to-do sends the same fields without `tier` to `POST /api/v1/assistant/conversations`.
    - Read the choices from `GET /api/v1/machines/{mid}/launchers?purpose=assistant&presets=1`, whose `tiers` are the presets a Persona chat can run on.
 2. **Impact**: People can give one hand-off a stronger, cheaper or faster model without changing the default for every new chat.
-3. **Rollout**: The Inbox picker is an optional entry (`core/inbox.handoff-model`) hidden until Interface Layout shows it. An untouched hand-off sends the same request as before.
+3. **Rollout**: Both the Inbox picker (`core/inbox.handoff-model`) and the Personal to-do picker (`module/personal-todos/handoff-model` in `core/todos.handoff-model`) are optional Web entries hidden until Interface Layout shows them. An untouched hand-off sends the same request as before.
 4. **Client status**:
    - **Server** (`shipped`): The queued hand-off keeps the pick, settles a preset for its computer and refuses a launcher that cannot run there. The hub refuses a pick for an older manager.
-   - **Web** (`experiment`): The Inbox bar and Hand to AI show the picker once Interface Layout enables it. Personal to-dos show it whenever New chat is the destination.
+   - **Web** (`experiment`): The Inbox bar, Hand to AI and Personal to-do bar show the picker once Interface Layout enables their opt-in entries (`core/inbox.handoff-model` and `module/personal-todos/handoff-model`).
    - **iOS** (`gap`): The Inbox hand-off bar starts a new chat on the default model.
    - **Android** (`gap`): The Inbox event page has no New chat destination with a model choice.
    - **Harmony** (`gap`): The Inbox hand-off starts a new chat on the default model.
