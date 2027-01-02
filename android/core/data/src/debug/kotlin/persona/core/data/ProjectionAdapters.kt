@@ -94,6 +94,16 @@ object ProjectionAdapters {
     private val approvals = ShadowApprovalPolicyAdapter(worker)
     private val writes = ShadowTodoWritesAdapter(worker)
     private val tokens = ShadowTokenCountAdapter(worker)
+    private val sidebar = ShadowSidebarChatsAdapter(worker)
+    private val fields = ShadowChatSearchAdapter(worker)
+    private val icons = ShadowFileKindsAdapter(worker)
+
+    fun sidebarChats(snapshot: persona.core.contracts.api.AssistantSnapshot, filtered: Boolean, orthogonal: Boolean,
+        main: Session?, directions: List<Session>, pinned: List<Session>, others: List<Session>,
+        groups: List<persona.core.domain.ConversationGroupSection<Session>>, recent: List<Session>, limit: Int) =
+        sidebar.observe(snapshot, filtered, orthogonal, main, directions, pinned, others, groups, recent, limit)
+    fun chatSearch(item: Item, local: List<Pair<String, String>>) = fields.observe(item, local)
+    fun fileIcon(name: String, attachment: Boolean, icon: String) = icons.sample(name, attachment, icon)
 
     fun approvalPolicy(entry: AnswerEntry, kind: String, locked: Boolean, actions: List<AvailableAction>) =
         approvals.observe(entry, kind, locked, actions)

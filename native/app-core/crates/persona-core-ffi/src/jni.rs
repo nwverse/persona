@@ -851,6 +851,21 @@ export_replay!(
     Java_persona_core_rustcore_NativeLookupReplay_projectOnboardPresets,
     onboard_presets
 );
+#[cfg(feature = "handoff-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectPreviewHandoff,
+    preview_handoff
+);
+#[cfg(feature = "handoff-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectPlanContinuation,
+    plan_continuation
+);
+#[cfg(feature = "handoff-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectPersonaCards,
+    persona_cards
+);
 
 #[cfg(not(feature = "release-android"))]
 #[unsafe(no_mangle)]

@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/todo/mergetrain"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 const mergeTrainPattern = "GET /api/v1/todos/mergetrain"
@@ -31,25 +33,38 @@ func trainTask(id string, entries ...mergetrain.Entry) (fakeTask, *map[string]bo
 }
 
 func TestProjectMergeTrainHandsEachToDoItsOwnExclusions(t *testing.T) {
-	h := newHost(platformtest.NewBase(t))
+	base := platformtest.NewBase(t)
 	first, second := openPR("t1", 1, 0), openPR("t2", 2, 5)
 	ownPR := openPR("t2", 3, 1)
+	st := &traceStore{
+		MemStore: &platformtest.MemStore{},
+		repos: map[string][]repository.TaskRepository{
+			"t2": {{
+				RepoID: "repo-1",
+				Links: []repository.TaskLink{
+					{Kind: "pull_request", Role: repository.LinkRoleReference, CanonicalURL: ownPR.PRURL},
+					{Kind: "pull_request", Role: repository.LinkRoleDelivery, CanonicalURL: second.PRURL},
+				},
+			}},
+		},
+	}
+	base.SetStore(st)
+	h := newHost(base)
 	t1, ex1 := trainTask("t1", first)
 	t2, ex2 := trainTask("t2", second, ownPR)
 	h.trains = []MergeTrainTask{t1, t2}
-	h.exclusions = map[string]map[string]bool{"t2": {ownPR.PRURL: true}}
 
-	snap, err := New(h).ProjectMergeTrain(t.Context())
+	snap, err := newComponent(h).ProjectMergeTrain(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := h.askedOf(); !slices.Equal(got, []string{"inventory", "trains", "exclusions"}) {
+	if got := h.askedOf(); !slices.Equal(got, []string{"inventory", "trains"}) {
 		t.Fatalf("asked %v", got)
 	}
-	if len(h.exclusionIDs) != 1 || !slices.Equal(h.exclusionIDs[0], []string{"t1", "t2"}) {
-		t.Fatalf("exclusions asked for %v", h.exclusionIDs)
+	if len(st.repoBatchID) != 1 || !slices.Equal(st.repoBatchID[0], []string{"t1", "t2"}) {
+		t.Fatalf("exclusions asked for %v", st.repoBatchID)
 	}
-	if *ex1 != nil || len(*ex2) != 1 {
+	if *ex1 != nil || len(*ex2) != 1 || !(*ex2)[ownPR.PRURL] {
 		t.Fatalf("t1 was handed %v, t2 %v", *ex1, *ex2)
 	}
 	head, ok := snap.Head("github.com/example/repo")
@@ -58,21 +73,66 @@ func TestProjectMergeTrainHandsEachToDoItsOwnExclusions(t *testing.T) {
 	}
 }
 
+func TestProjectMergeTrainSingleRepoStoreFallbackAndNotFound(t *testing.T) {
+	base := platformtest.NewBase(t)
+	first, second := openPR("t1", 1, 0), openPR("t2", 2, 5)
+	refPR := openPR("t2", 3, 1)
+	st := &singleRepoStore{
+		MemStore: &platformtest.MemStore{},
+		repos: map[string]repository.TaskSet{
+			"t2": {Repositories: []repository.TaskRepository{{
+				RepoID: "repo-1",
+				Links:  []repository.TaskLink{{Kind: "pull_request", Role: repository.LinkRoleReference, CanonicalURL: refPR.PRURL}},
+			}}},
+		},
+		errs: map[string]error{
+			"t1": db.ErrTodoNotFound,
+			"t3": repository.Problem("not_found"),
+		},
+	}
+	base.SetStore(st)
+	h := newHost(base)
+	t1, _ := trainTask("t1", first)
+	t2, ex2 := trainTask("t2", second, refPR)
+	t3, _ := trainTask("t3")
+	h.trains = []MergeTrainTask{t1, t2, t3}
+
+	snap, err := newComponent(h).ProjectMergeTrain(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(st.reads, []string{"t1", "t2", "t3"}) {
+		t.Fatalf("single-repo reads = %v", st.reads)
+	}
+	if len(*ex2) != 1 || !(*ex2)[refPR.PRURL] {
+		t.Fatalf("t2 exclusions = %v", *ex2)
+	}
+	if len(snap.Repos) != 1 || snap.Repos[0].Head == nil || snap.Repos[0].Head.PRURL != first.PRURL || len(snap.Repos[0].Queue) != 1 || snap.Repos[0].Queue[0].PRURL != second.PRURL {
+		t.Fatalf("snapshot %+v", snap)
+	}
+
+	st.errs["t2"] = errBookDown
+	if _, err := newComponent(h).ProjectMergeTrain(t.Context()); err == nil {
+		t.Fatal("projected despite single-repo store error")
+	}
+}
+
 func TestProjectMergeTrainStopsWhereItCannotRead(t *testing.T) {
 	h := newHost(platformtest.NewBase(t))
 	h.inventoryErr = errBookDown
-	if _, err := New(h).ProjectMergeTrain(t.Context()); err == nil {
+	if _, err := newComponent(h).ProjectMergeTrain(t.Context()); err == nil {
 		t.Fatal("projected without the inventory")
 	}
 	if got := h.askedOf(); !slices.Equal(got, []string{"inventory"}) {
 		t.Fatalf("asked %v after the inventory failed", got)
 	}
 
-	h = newHost(platformtest.NewBase(t))
+	base := platformtest.NewBase(t)
+	base.SetStore(&traceStore{MemStore: &platformtest.MemStore{}, reposErr: errBookDown})
+	h = newHost(base)
 	task, _ := trainTask("t1", openPR("t1", 1, 0))
 	h.trains = []MergeTrainTask{task}
-	h.exclusionsErr = errBookDown
-	if _, err := New(h).ProjectMergeTrain(t.Context()); err == nil {
+	if _, err := newComponent(h).ProjectMergeTrain(t.Context()); err == nil {
 		t.Fatal("projected without the exclusions")
 	}
 }
@@ -100,7 +160,7 @@ func TestMergeTrainRouteHidesOnlyFromAnExtension(t *testing.T) {
 	t2, _ := trainTask("t2", next)
 	h.trains = []MergeTrainTask{t1, t2}
 	h.hidden = map[string]bool{"t1": true}
-	New(h).MergeTrainRoutes()
+	newComponent(h).MergeTrainRoutes()
 
 	var full, ext assistantwire.MergeTrainSnapshot
 	if w := getMergeTrain(t, base, ""); w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &full) != nil {

@@ -58,6 +58,9 @@ func (n *StoryNotice) UnmarshalJSON(raw []byte) error {
 // TaskStoryNotice is the notice of task's current story. The task's own title and brief stand in only when the shared
 // projection cannot be read or does not have the task.
 func (c *Component) TaskStoryNotice(ctx context.Context, task TraceTask) *StoryNotice {
+	if task == nil {
+		return nil
+	}
 	if shared, err := c.TodoStory(ctx, task.ID()); err == nil {
 		if notice := sharedStoryNotice(shared); notice != nil {
 			return notice
@@ -70,6 +73,9 @@ func (c *Component) TaskStoryNotice(ctx context.Context, task TraceTask) *StoryN
 // route's builder before the round's durable claim is readable; the Web route then reads the same round from the ledger.
 func (c *Component) DecisionStoryNotice(ctx context.Context, task TraceTask, current *assistantwire.TodoStoryPendingDecision,
 	askedAt time.Time, costOfWaiting string) *StoryNotice {
+	if task == nil {
+		return nil
+	}
 	if shared, err := c.TodoStory(ctx, task.ID(), current); err == nil {
 		if notice := sharedStoryNotice(shared); notice != nil {
 			// A resolved or closed legacy round is not pending in the shared projection: keep its recorded impact beside

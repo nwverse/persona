@@ -33,17 +33,40 @@ type DeliveryStore interface {
 	DeleteAssistantMemoryDeliveriesBefore(ctx context.Context, before time.Time) error
 }
 
+// RenderedBytes returns rendered entry-line lengths keyed by the full
+// assembler entry id. Scenes whose renderers truncate or rewrite a line pass
+// their own map to RecordDeliveries; this covers the scenes that retain text.
+// The result contains integers only and never the source text.
+func RenderedBytes(scene string, entries []proto.AssistantEntry) map[string]int {
+	out := make(map[string]int, len(entries))
+	for _, e := range entries {
+		line := e.Text
+		switch scene {
+		case "standing":
+			line = standingLine(e)
+		case "handoff", "agent_start":
+			line = handoffEntryText(e)
+		case "inbox":
+			line = inboxEntryLine(e)
+		}
+		out[string(e.ID)] = len(line)
+	}
+	return out
+}
+
 // RecordDeliveries journals the extension entries actually included in one
-// rendered memory section. It reads only e.ID and e.MemoryExtension: entry
-// text, tags and categories never enter this path. Entries from another
-// source and entries without an owning extension are skipped. IDs are stored
-// extension-local (without the Hub's memory-extension: prefix), sorted and
-// split into bounded rows; all ids of one round are retained across chunks.
-func RecordDeliveries(ctx context.Context, st DeliveryStore, row proto.AssistantMemoryDelivery, entries []proto.AssistantEntry) error {
+// rendered memory section. It reads e.ID, e.MemoryExtension and the integer
+// counts in renderedBytes: entry text, tags and categories never enter this
+// path. Entries from another source and entries without an owning extension
+// are skipped. IDs are stored extension-local (without the Hub's
+// memory-extension: prefix), sorted and split into bounded rows; all ids of
+// one round are retained across chunks. TotalBytes is the sum for the ids in
+// each row, so multiple extensions and chunks never count the same bytes twice.
+func RecordDeliveries(ctx context.Context, st DeliveryStore, row proto.AssistantMemoryDelivery, entries []proto.AssistantEntry, renderedBytes map[string]int) error {
 	if st == nil || len(entries) == 0 {
 		return nil
 	}
-	groups := map[string]map[string]bool{}
+	groups := map[string]map[string]int{}
 	for _, e := range entries {
 		ext := strings.TrimSpace(e.MemoryExtension)
 		local, ok := strings.CutPrefix(string(e.ID), ExtensionEntryIDPrefix)
@@ -56,9 +79,11 @@ func RecordDeliveries(ctx context.Context, st DeliveryStore, row proto.Assistant
 			local = parts[3]
 		}
 		if groups[ext] == nil {
-			groups[ext] = map[string]bool{}
+			groups[ext] = map[string]int{}
 		}
-		groups[ext][local] = true
+		if _, seen := groups[ext][local]; !seen {
+			groups[ext][local] = renderedBytes[string(e.ID)]
+		}
 	}
 	if len(groups) == 0 {
 		return nil
@@ -70,8 +95,13 @@ func RecordDeliveries(ctx context.Context, st DeliveryStore, row proto.Assistant
 			part := ids[:n]
 			ids = ids[n:]
 			row.EntryIDs = make([]proto.AssistantMemoryEntryID, len(part))
+			row.TotalBytes = 0
 			for i, id := range part {
 				row.EntryIDs[i] = proto.AssistantMemoryEntryID(id)
+				row.TotalBytes += groups[ext][id]
+			}
+			if row.TotalBytes < 0 {
+				return errors.New("memory delivery: negative rendered byte count")
 			}
 			if err := st.InsertAssistantMemoryDelivery(ctx, ext, part, row); err != nil {
 				return err

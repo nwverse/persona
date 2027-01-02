@@ -106,12 +106,21 @@ func (c codexCarrier) deliver(ctx context.Context, cx *CodexConn, r agentexec.Se
 		return none, err
 	}
 	if turn != "" {
-		// Older Assistant sends omit the choice and merge into the live turn.
-		if c.queue || waiting || p.CompactionInProgress() || !grant.joins {
+		// A send that omits the choice merges into the live turn, unless it would pass one of the owner's that waits.
+		waits := c.queue || waiting || p.CompactionInProgress() || !grant.joins
+		if !waits && native {
+			if waits, err = c.overtakes(ctx, cx, thread, r.Text); err != nil {
+				return none, err
+			}
+		}
+		if waits {
 			if err := cx.queueInput(ctx, thread, c.trace, input); err != nil {
 				return none, err
 			}
 			effects.Enqueued(cx, thread, CodexInputTextRaw(raw))
+			if native && c.queuesBehind(ctx) && !c.fromPersona(ctx, r.Text) {
+				cx.goOnIfStopped(ctx, thread)
+			}
 			return agentexec.SendAnswer{Outcome: agentexec.SendQueued}, nil
 		}
 		err := cx.Call(ctx, "turn/steer", map[string]any{"threadId": thread, "input": input, "expectedTurnId": turn}, nil)
@@ -137,6 +146,13 @@ func (c codexCarrier) deliver(ctx context.Context, cx *CodexConn, r agentexec.Se
 	if native {
 		if err := cx.CheckModelEffort(execution.Model, effort); err != nil {
 			return none, err
+		}
+		if c.queuesBehind(ctx) {
+			if queued, err := c.sendBehind(ctx, cx, thread, r.Text, input, raw, params); err != nil {
+				return none, err
+			} else if queued {
+				return agentexec.SendAnswer{Outcome: agentexec.SendQueued}, nil
+			}
 		}
 	}
 	var res struct {

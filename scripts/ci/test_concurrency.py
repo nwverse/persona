@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 
 import yaml
@@ -178,6 +179,39 @@ class ConcurrencyTests(unittest.TestCase):
             self.assertIn("github.event_name == 'push'", cond)
             self.assertIn("github.ref == 'refs/heads/main'", cond)
             self.assertIn("steps.cargo-cache.outputs.cache-hit != 'true'", cond)
+
+    def test_core_workflow_overrides_release_profile_only_on_pull_request(self):
+        job = workflow('core-test.yml')['jobs']['core']
+        # Never set CARGO_PROFILE_RELEASE_* unconditionally on the job or checks step: Cargo rejects empty
+        # strings for integer profile env vars and main/workflow_dispatch must inherit Cargo.toml's fat LTO + cgu=1.
+        job_env = job.get('env') or {}
+        for key in ('CARGO_PROFILE_RELEASE_LTO', 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS'):
+            self.assertNotIn(key, job_env)
+        steps = job['steps']
+        override_idx, override = next(
+            (i, step) for i, step in enumerate(steps)
+            if step.get('name') == 'Configure PR release profile overrides'
+        )
+        checks_idx, checks = next(
+            (i, step) for i, step in enumerate(steps)
+            if step.get('name') == 'Rust core checks'
+        )
+        self.assertLess(override_idx, checks_idx)
+        self.assertEqual(
+            override['if'],
+            "github.event_name == 'pull_request' && matrix.lane == 'release'",
+        )
+        self.assertIn('CARGO_PROFILE_RELEASE_LTO=thin', override['run'])
+        self.assertIn('CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16', override['run'])
+        self.assertIn('>> "$GITHUB_ENV"', override['run'])
+        checks_env = checks.get('env') or {}
+        for key in ('CARGO_PROFILE_RELEASE_LTO', 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS'):
+            self.assertNotIn(key, checks_env)
+        # Production Cargo.toml [profile.release] stays full fat LTO + single codegen unit.
+        cargo_toml = tomllib.loads((ROOT / 'native/app-core/Cargo.toml').read_text(encoding='utf-8'))
+        release_profile = cargo_toml['profile']['release']
+        self.assertEqual(release_profile.get('lto'), 'fat')
+        self.assertEqual(release_profile.get('codegen-units'), 1)
 
     def test_core_sh_lanes_partition_all_checks_disjointly_and_harmony_host_concurrency(self):
         with tempfile.TemporaryDirectory(prefix='persona-core-sh-') as tmp:
