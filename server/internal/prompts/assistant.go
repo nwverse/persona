@@ -1477,10 +1477,11 @@ func RenderRouteAgent() string { return render("assistant/route_agent", nil) }
 
 // DirectionNotes is what a leader conversation is told of its own direction (#10086): the notes the owner wrote for it
 // and the goal of the knowledge-base project it is filed under. Lang is the owner's language (i18n code; "" or
-// zh-Hans: Chinese).
+// zh-Hans: Chinese). Extensions holds declarative direction_context blocks for bound-Worker handoffs.
 type DirectionNotes struct {
 	Lang, Name, Notes, ProjectName, ProjectGoal, ProjectSlug string
 	Lookup                                                   WorkerLookup
+	Extensions                                               []ExtensionContext
 }
 
 // Empty: nothing the owner wrote and no project goal, so nothing is added to the leader's policy.
@@ -1496,9 +1497,9 @@ func RenderDirectionNotes(d DirectionNotes) string {
 }
 
 // RenderTodoDirection is the block a new Agent working for a direction gets before its first prompt (todo/direction);
-// empty without notes.
+// empty when there are neither notes nor direction extension blocks.
 func RenderTodoDirection(d DirectionNotes) string {
-	if d.Notes == "" {
+	if d.Notes == "" && len(d.Extensions) == 0 {
 		return ""
 	}
 	return render("todo/direction", d)

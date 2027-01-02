@@ -433,3 +433,16 @@ func LeaderProjectEntries(slug, name, lang string, left int, extBlocks []prompts
 	}
 	return entries, delivered, rendered
 }
+
+// LeaderDirectionEntries formats declarative direction_context blocks for a leader's own stable direction ID
+// using the same line normalization, deduplication, and byte cap as LeaderProjectEntries.
+func LeaderDirectionEntries(directionID, name string, left int, extBlocks []prompts.ExtensionContext, checkDedup *memrecall.TurnDedup, normalize func(string) string) []prompts.RecoveryEntry {
+	if len(extBlocks) == 0 || left <= 0 {
+		return nil
+	}
+	entries, _, _ := LeaderProjectEntries(directionID, name, "", left, extBlocks, nil, checkDedup, normalize, nil)
+	for i := range entries {
+		entries[i].Source = strings.Replace(entries[i].Source, "project/", "direction/", 1)
+	}
+	return entries
+}

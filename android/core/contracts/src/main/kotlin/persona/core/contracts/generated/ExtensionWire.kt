@@ -867,15 +867,17 @@ object ExtensionPromptKind {
     const val INSTRUCTIONS = "instructions"
     const val QUICK = "quick"
     const val PROJECT_CONTEXT = "project_context"
+    const val DIRECTION_CONTEXT = "direction_context"
     const val INBOX_CONTEXT = "inbox_context"
-    val ALL = listOf("instructions", "quick", "project_context", "inbox_context")
+    val ALL = listOf("instructions", "quick", "project_context", "direction_context", "inbox_context")
 }
 
 /**
  * A prompt: instructions (a .md of the package, or with source data of the data directory, added to the assistant's
  * CLAUDE.md), quick (a template the apps offer in the message box), project_context (a directory of the data
- * directory whose <project slug>.md files go into a new Agent's project background) or inbox_context (a .md of the
- * data directory added to the Inbox's triage and draft prompts).
+ * directory whose <project slug>.md files go into a new Agent's project background), direction_context (a directory
+ * of the data directory whose <direction id>.md files go into that direction's leader context and bound Agents'
+ * initial prompt) or inbox_context (a .md of the data directory added to the Inbox's triage and draft prompts).
  */
 @Serializable
 data class ExtensionPromptItem(
@@ -888,7 +890,8 @@ data class ExtensionPromptItem(
      */
     val file: String? = null,
     /**
-     * project_context: the directory of <project slug>.md files (1.5 KB of each used).
+     * project_context: the directory of <project slug>.md files (1.5 KB of each used); direction_context: the
+     * directory of <direction id>.md files (1.5 KB of each used).
      */
     val dir: String? = null,
     /**

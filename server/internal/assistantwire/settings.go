@@ -385,6 +385,9 @@ const (
 	// PluginsProjectContext: ProjectContextParams → ExtensionContextResult: what the extensions wrote for these
 	// projects' background (assistant_data.go).
 	PluginsProjectContext = "plugins.project_context"
+	// PluginsDirectionContext: DirectionContextParams → ExtensionContextResult: what the extensions wrote for these
+	// directions' context (assistant_data.go).
+	PluginsDirectionContext = "plugins.direction_context"
 	// PluginsInboxContext: {} → ExtensionContextResult: what the extensions wrote for the Inbox's triage and drafts,
 	// and the sentences a draft must not repeat.
 	PluginsInboxContext = "plugins.inbox_context"

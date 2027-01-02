@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/entrysources"
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
@@ -36,9 +37,26 @@ func (s *Service) withLeaderMemoryWith(ctx context.Context, machine, session, sn
 	if !s.ownersPersonal(ctx, machine, session) {
 		return snapshot
 	}
+	snapshot = appendSnapshotSection(snapshot, s.leaderDirectionContextSectionWith(ctx, machine, session, dedup))
 	snapshot = appendSnapshotSection(snapshot, s.leaderProjectMemorySectionWith(ctx, machine, session, dedup))
 	snapshot = appendSnapshotSection(snapshot, s.leaderKBMemorySection(ctx, machine, session))
 	return appendSnapshotSection(snapshot, s.leaderDecisionsSection(ctx, machine, session))
+}
+
+func (s *Service) leaderDirectionContextEntriesWith(ctx context.Context, machine, session string, dedup *memrecall.TurnDedup) (string, []prompts.RecoveryEntry) {
+	if !s.supervisionRoleOf(ctx, session).IsLeader() || !s.ownersPersonal(ctx, machine, session) {
+		return "", nil
+	}
+	if d := s.directions().Of(session); d != nil && d.EndedAt != nil {
+		return "", nil
+	}
+	name := cmp.Or(oneLine(s.leaderNames(ctx, []string{session})[session]), session)
+	return name, memoryapp.LeaderDirectionEntries(session, name, leaderProjectMemoryMax, s.directionExtensionContext(ctx, []string{session})[session], dedup, normalizeMemoryLine)
+}
+
+func (s *Service) leaderDirectionContextSectionWith(ctx context.Context, machine, session string, dedup *memrecall.TurnDedup) string {
+	name, entries := s.leaderDirectionContextEntriesWith(ctx, machine, session, dedup)
+	return convpins.RenderLeaderDirectionSection(name, entries)
 }
 
 // leaderBoundProject returns the active direction's bound KB project slug and display name (falling back to slug).
@@ -55,14 +73,10 @@ func (s *Service) leaderBoundProject(ctx context.Context, session string) (slug,
 	return slug, cmp.Or(oneLine(names[slug]), slug)
 }
 
-// leaderProjectMemoryEntries gathers extension project memory for leader session's bound project from both
+// leaderProjectMemoryEntriesWith gathers extension project memory for leader session's bound project from both
 // prompts/projects/<slug>.md (via projectExtensionContext, for non-memory_sources extensions) and memory_sources
 // entries matching the bound project's slug or name (non-sensitive, deduplicated against standing), capped at
 // leaderProjectMemoryMax bytes.
-func (s *Service) leaderProjectMemoryEntries(ctx context.Context, machine, session string) (string, []prompts.RecoveryEntry) {
-	return s.leaderProjectMemoryEntriesWith(ctx, machine, session, nil)
-}
-
 func (s *Service) leaderProjectMemoryEntriesWith(ctx context.Context, machine, session string, dedup *memrecall.TurnDedup) (projectName string, entries []prompts.RecoveryEntry) {
 	if !s.supervisionRoleOf(ctx, session).IsLeader() || !s.ownersPersonal(ctx, machine, session) {
 		return "", nil
@@ -92,18 +106,7 @@ func (s *Service) leaderProjectMemoryEntriesWith(ctx context.Context, machine, s
 
 func (s *Service) leaderProjectMemorySectionWith(ctx context.Context, machine, session string, dedup *memrecall.TurnDedup) string {
 	projectName, entries := s.leaderProjectMemoryEntriesWith(ctx, machine, session, dedup)
-	return renderLeaderProjectSection(answerLanguage(s.hello(ctx).Locale), projectName, entries, prompts.RenderLeaderProjectMemory)
-}
-
-func renderLeaderProjectSection(lang, projectName string, entries []prompts.RecoveryEntry, fn func(prompts.LeaderProjectMemory) string) string {
-	if len(entries) == 0 {
-		return ""
-	}
-	d := prompts.LeaderProjectMemory{Language: lang, Project: projectName, Entries: make([]prompts.MemoryEntry, len(entries))}
-	for i, e := range entries {
-		d.Entries[i] = prompts.MemoryEntry{Text: e.Text}
-	}
-	return fn(d)
+	return convpins.RenderLeaderProjectSection(answerLanguage(s.hello(ctx).Locale), projectName, entries, prompts.RenderLeaderProjectMemory)
 }
 
 func (s *Service) leaderKBMemoryEntries(ctx context.Context, machine, session string) (string, []prompts.RecoveryEntry) {
@@ -141,7 +144,7 @@ func (s *Service) leaderKBMemoryEntries(ctx context.Context, machine, session st
 
 func (s *Service) leaderKBMemorySection(ctx context.Context, machine, session string) string {
 	projectName, entries := s.leaderKBMemoryEntries(ctx, machine, session)
-	return renderLeaderProjectSection(answerLanguage(s.hello(ctx).Locale), projectName, entries, prompts.RenderLeaderKBMemory)
+	return convpins.RenderLeaderProjectSection(answerLanguage(s.hello(ctx).Locale), projectName, entries, prompts.RenderLeaderKBMemory)
 }
 
 func entryTodoID(e proto.AssistantEntry) string      { return entrysources.DecisionTodo(e) }
@@ -239,13 +242,5 @@ func (s *Service) leaderDecisionsSection(ctx context.Context, machine, session s
 		return ""
 	}
 	slug, _ := s.leaderBoundProject(ctx, session)
-	entries := s.scopedLedgerUserDecisions(ctx, machine, session, false, slug, leaderDecisionsMax)
-	if len(entries) == 0 {
-		return ""
-	}
-	d := prompts.StandingMemory{Language: answerLanguage(s.hello(ctx).Locale)}
-	for _, e := range entries {
-		d.Entries = append(d.Entries, prompts.MemoryEntry{Text: e.Text})
-	}
-	return prompts.RenderLeaderDecisions(d)
+	return convpins.RenderLeaderDecisionsSection(answerLanguage(s.hello(ctx).Locale), s.scopedLedgerUserDecisions(ctx, machine, session, false, slug, leaderDecisionsMax))
 }

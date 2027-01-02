@@ -553,14 +553,15 @@ export interface WebSurfaceItem {
 export type ContentSource = "package" | "data" | (string & {});
 export const CONTENT_SOURCES = ["package", "data"] as const;
 
-export type PromptKind = "instructions" | "quick" | "project_context" | "inbox_context" | (string & {});
-export const PROMPT_KINDS = ["instructions", "quick", "project_context", "inbox_context"] as const;
+export type PromptKind = "instructions" | "quick" | "project_context" | "direction_context" | "inbox_context" | (string & {});
+export const PROMPT_KINDS = ["instructions", "quick", "project_context", "direction_context", "inbox_context"] as const;
 
 /**
  * A prompt: instructions (a .md of the package, or with source data of the data directory, added to the assistant's
  * CLAUDE.md), quick (a template the apps offer in the message box), project_context (a directory of the data
- * directory whose <project slug>.md files go into a new Agent's project background) or inbox_context (a .md of the
- * data directory added to the Inbox's triage and draft prompts).
+ * directory whose <project slug>.md files go into a new Agent's project background), direction_context (a directory
+ * of the data directory whose <direction id>.md files go into that direction's leader context and bound Agents'
+ * initial prompt) or inbox_context (a .md of the data directory added to the Inbox's triage and draft prompts).
  */
 export interface PromptItem {
   id: string;
@@ -571,7 +572,10 @@ export interface PromptItem {
    * file (1 KB used).
    */
   file?: string;
-  /** project_context: the directory of <project slug>.md files (1.5 KB of each used). */
+  /**
+   * project_context: the directory of <project slug>.md files (1.5 KB of each used); direction_context: the directory
+   * of <direction id>.md files (1.5 KB of each used).
+   */
   dir?: string;
   /**
    * inbox_context: a text file of sentences, one a line, a draft must not repeat word for word (64 KB used); only
@@ -12945,7 +12949,7 @@ export const ASSISTANT_DATA_REASONS = ["too_large", "invalid", "not_regular", "u
 export interface AssistantDataItem {
   /** Its id, as the manifest has it. */
   contribution: string;
-  /** instructions, skills, project_context or inbox_context. */
+  /** instructions, skills, project_context, direction_context or inbox_context. */
   kind: string;
   /** Its file or directory, relative to the data directory. */
   path: string;
@@ -12976,9 +12980,14 @@ export interface AssistantDataItem {
   next_adopt_at?: string;
   /** skills: the skills sent. */
   skills?: string[];
-  /** project_context: the projects (slugs) with a file in use. */
+  /**
+   * project_context: the projects (slugs) with a file in use; direction_context: the directions (IDs) with a file in
+   * use.
+   */
   files?: string[];
-  /** project_context, inbox_context: some content is used cut at its limit (detail says which). */
+  /**
+   * project_context, direction_context, inbox_context: some content is used cut at its limit (detail says which).
+   */
   truncated?: boolean;
   /** inbox_context: how many sentences drafts are checked against. */
   never_quote?: number;

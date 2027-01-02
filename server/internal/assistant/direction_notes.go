@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -182,24 +181,18 @@ func (s *Service) directionRolesChanged(ctx context.Context, before, after []str
 	s.directions().RolesMoved(ctx, before, after, machines)
 }
 
-// directionContext is the block a new Agent gets for the directions its work belongs to: the direction of lead (the
-// leader conversation supervising or starting it; "" none) and those filed under one of the projects slugs. Only
-// directions with notes, current ones, each once, the lead's first; at most projectContextMost of them.
 func (s *Service) directionContext(ctx context.Context, lead string, slugs []string) string {
 	cfg := s.settings(ctx)
-	var ids []string
-	if lead != "" && (slices.Contains(cfg.Leaders, lead) || s.hasActiveConversationNotes(ctx, lead)) {
-		ids = append(ids, lead)
-	}
-	if len(slugs) > 0 {
+	leadActive := lead != "" && (slices.Contains(cfg.Leaders, lead) || s.hasActiveConversationNotes(ctx, lead))
+	ids, bound := convpins.DirectionContextIDs(lead, leadActive, slugs, func(yield func(id, project string, ended, hasNotes bool)) {
 		records, _ := s.directions().All(ctx)
-		for _, id := range slices.Sorted(maps.Keys(records)) {
-			d := records[id]
-			proj := cmp.Or(d.Project, s.convProjects.Project(ctx, s.store(), id))
-			if d.EndedAt == nil && d.Notes != "" && proj != "" && slices.Contains(slugs, proj) && !slices.Contains(ids, id) {
-				ids = append(ids, id)
-			}
+		for id, d := range records {
+			yield(id, cmp.Or(d.Project, s.convProjects.Project(ctx, s.store(), id)), d.EndedAt != nil, d.Notes != "")
 		}
+	})
+	var fromExtensions map[string][]prompts.ExtensionContext
+	if bound {
+		fromExtensions = s.directionExtensionContext(ctx, ids)
 	}
 	var blocks []string
 	for _, id := range ids {
@@ -207,7 +200,9 @@ func (s *Service) directionContext(ctx context.Context, lead string, slugs []str
 			continue
 		}
 		d := s.directionPrompt(ctx, id)
+		d.Name = cmp.Or(d.Name, s.leaderNames(ctx, []string{id})[id], id)
 		d.Lookup = s.knowledge.WorkerLookup(d.ProjectSlug, s.workerMemoryEnabled(ctx), cfg.Knowledge.BackgroundSearch())
+		d.Extensions = fromExtensions[id]
 		if block := prompts.RenderTodoDirection(d); block != "" {
 			blocks = append(blocks, block)
 		}

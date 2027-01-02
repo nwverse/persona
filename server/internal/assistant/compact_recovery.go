@@ -150,7 +150,10 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 		}
 	}
 	if leader {
-		if _, projectEntries := s.leaderProjectMemoryEntries(ctx, p.MachineID, p.SessionID); len(projectEntries) > 0 {
+		if _, dirEntries := s.leaderDirectionContextEntriesWith(ctx, p.MachineID, p.SessionID, nil); len(dirEntries) > 0 {
+			out.State = append(out.State, dirEntries...)
+		}
+		if _, projectEntries := s.leaderProjectMemoryEntriesWith(ctx, p.MachineID, p.SessionID, nil); len(projectEntries) > 0 {
 			out.State = append(out.State, projectEntries...)
 		}
 		if _, kbEntries := s.leaderKBMemoryEntries(ctx, p.MachineID, p.SessionID); len(kbEntries) > 0 {

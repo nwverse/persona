@@ -1,0 +1,2 @@
+- Direction extension context ({{.Direction}}):{{range .Entries}}
+  - {{.Text}}{{end}}

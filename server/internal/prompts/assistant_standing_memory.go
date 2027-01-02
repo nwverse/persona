@@ -54,6 +54,20 @@ func RenderLeaderKBMemory(d LeaderProjectMemory) string {
 	return render("assistant/snapshot_leader_kb_memory", d)
 }
 
+// LeaderDirectionContext is the snapshot section of declarative direction_context entries for a leader's own direction.
+type LeaderDirectionContext struct {
+	Direction string
+	Entries   []MemoryEntry
+}
+
+// RenderLeaderDirectionContext renders the leader direction extension context section; empty when there are no entries.
+func RenderLeaderDirectionContext(d LeaderDirectionContext) string {
+	if len(d.Entries) == 0 {
+		return ""
+	}
+	return render("assistant/snapshot_leader_direction_context", d)
+}
+
 // RenderLeaderDecisions renders the scoped active user decisions section for a leader conversation.
 func RenderLeaderDecisions(d StandingMemory) string {
 	if len(d.Entries) == 0 {

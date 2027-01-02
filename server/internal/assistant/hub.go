@@ -169,6 +169,7 @@ const (
 	PluginsAssistant         = assistantwire.PluginsAssistant
 	PluginsSkillsNeed        = assistantwire.PluginsSkillsNeed
 	PluginsProjectContext    = assistantwire.PluginsProjectContext
+	PluginsDirectionContext  = assistantwire.PluginsDirectionContext
 	PluginsInboxContext      = assistantwire.PluginsInboxContext
 	AppConnectors            = assistantwire.AppConnectors
 	ConnectorsSnapshots      = assistantwire.ConnectorsSnapshots

@@ -32,6 +32,8 @@ func (h *Manager) assistantAppCall(ctx context.Context, p assistantwire.AppCall)
 		BaseDigest string `json:"base_digest"`
 		// Projects: plugins.project_context's project slugs.
 		Projects []string `json:"projects"`
+		// Directions: plugins.direction_context's stable direction IDs.
+		Directions []string `json:"directions"`
 	}
 	if len(p.Params) > 0 {
 		if err := json.Unmarshal(p.Params, &a); err != nil {
@@ -63,6 +65,8 @@ func (h *Manager) assistantAppCall(ctx context.Context, p assistantwire.AppCall)
 		}, nil
 	case assistantwire.AppPlugins + " " + assistantwire.PluginsProjectContext: // extension_prompt_context.go
 		return assistantwire.ExtensionContextResult{Blocks: h.extensions.projectContext(a.Projects)}, nil
+	case assistantwire.AppPlugins + " " + assistantwire.PluginsDirectionContext: // extension_prompt_context.go
+		return assistantwire.ExtensionContextResult{Blocks: h.extensions.directionContext(a.Directions)}, nil
 	case assistantwire.AppPlugins + " " + assistantwire.PluginsInboxContext:
 		return h.extensions.inboxContext(), nil
 	case assistantwire.AppPlugins + " " + assistantwire.PluginsLarkxDMAudit:

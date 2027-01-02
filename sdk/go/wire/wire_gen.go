@@ -528,19 +528,22 @@ var ContentSources = []string{"package", "data"}
 
 // Values of PromptKind.
 const (
-	PromptKindInstructions   = "instructions"
-	PromptKindQuick          = "quick"
-	PromptKindProjectContext = "project_context"
-	PromptKindInboxContext   = "inbox_context"
+	PromptKindInstructions     = "instructions"
+	PromptKindQuick            = "quick"
+	PromptKindProjectContext   = "project_context"
+	PromptKindDirectionContext = "direction_context"
+	PromptKindInboxContext     = "inbox_context"
 )
 
 // PromptKinds are the values of PromptKind, in order.
-var PromptKinds = []string{"instructions", "quick", "project_context", "inbox_context"}
+var PromptKinds = []string{"instructions", "quick", "project_context", "direction_context", "inbox_context"}
 
 // PromptItem: A prompt: instructions (a .md of the package, or with source data of the data directory, added to the
 // assistant's CLAUDE.md), quick (a template the apps offer in the message box), project_context (a directory of the
-// data directory whose <project slug>.md files go into a new Agent's project background) or inbox_context (a .md of
-// the data directory added to the Inbox's triage and draft prompts).
+// data directory whose <project slug>.md files go into a new Agent's project background), direction_context (a
+// directory of the data directory whose <direction id>.md files go into that direction's leader context and bound
+// Agents' initial prompt) or inbox_context (a .md of the data directory added to the Inbox's triage and draft
+// prompts).
 type PromptItem struct {
 	ID     string `json:"id"`
 	Kind   string `json:"kind"`
@@ -548,7 +551,8 @@ type PromptItem struct {
 	// instructions: the .md file (with source data: at most 6 KB, adopted at most once a day); inbox_context: the .md
 	// file (1 KB used).
 	File string `json:"file,omitempty"`
-	// project_context: the directory of <project slug>.md files (1.5 KB of each used).
+	// project_context: the directory of <project slug>.md files (1.5 KB of each used); direction_context: the directory
+	// of <direction id>.md files (1.5 KB of each used).
 	Dir string `json:"dir,omitempty"`
 	// inbox_context: a text file of sentences, one a line, a draft must not repeat word for word (64 KB used); only
 	// checked, never in a prompt.
@@ -12633,7 +12637,7 @@ var AssistantDataReasons = []string{"too_large", "invalid", "not_regular", "unre
 type AssistantDataItem struct {
 	// Its id, as the manifest has it.
 	Contribution string `json:"contribution"`
-	// instructions, skills, project_context or inbox_context.
+	// instructions, skills, project_context, direction_context or inbox_context.
 	Kind string `json:"kind"`
 	// Its file or directory, relative to the data directory.
 	Path string `json:"path"`
@@ -12658,9 +12662,10 @@ type AssistantDataItem struct {
 	NextAdoptAt string `json:"next_adopt_at,omitempty"`
 	// skills: the skills sent.
 	Skills []string `json:"skills,omitempty"`
-	// project_context: the projects (slugs) with a file in use.
+	// project_context: the projects (slugs) with a file in use; direction_context: the directions (IDs) with a file in
+	// use.
 	Files []string `json:"files,omitempty"`
-	// project_context, inbox_context: some content is used cut at its limit (detail says which).
+	// project_context, direction_context, inbox_context: some content is used cut at its limit (detail says which).
 	Truncated bool `json:"truncated,omitempty"`
 	// inbox_context: how many sentences drafts are checked against.
 	NeverQuote int `json:"never_quote,omitempty"`

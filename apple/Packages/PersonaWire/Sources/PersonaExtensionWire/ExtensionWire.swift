@@ -1096,14 +1096,16 @@ public nonisolated enum ExtensionPromptKind {
     public static let instructions = "instructions"
     public static let quick = "quick"
     public static let projectContext = "project_context"
+    public static let directionContext = "direction_context"
     public static let inboxContext = "inbox_context"
-    public static let all = ["instructions", "quick", "project_context", "inbox_context"]
+    public static let all = ["instructions", "quick", "project_context", "direction_context", "inbox_context"]
 }
 
 /// A prompt: instructions (a .md of the package, or with source data of the data directory, added to the assistant's
 /// CLAUDE.md), quick (a template the apps offer in the message box), project_context (a directory of the data
-/// directory whose <project slug>.md files go into a new Agent's project background) or inbox_context (a .md of the
-/// data directory added to the Inbox's triage and draft prompts).
+/// directory whose <project slug>.md files go into a new Agent's project background), direction_context (a directory
+/// of the data directory whose <direction id>.md files go into that direction's leader context and bound Agents'
+/// initial prompt) or inbox_context (a .md of the data directory added to the Inbox's triage and draft prompts).
 public struct ExtensionPromptItem: Codable, Hashable, Sendable {
     @DefaultEmpty public var id: String
     @DefaultEmpty public var kind: String
@@ -1111,7 +1113,8 @@ public struct ExtensionPromptItem: Codable, Hashable, Sendable {
     /// instructions: the .md file (with source data: at most 6 KB, adopted at most once a day); inbox_context: the
     /// .md file (1 KB used).
     @LossyOptional public var file: String?
-    /// project_context: the directory of <project slug>.md files (1.5 KB of each used).
+    /// project_context: the directory of <project slug>.md files (1.5 KB of each used); direction_context: the
+    /// directory of <direction id>.md files (1.5 KB of each used).
     @LossyOptional public var dir: String?
     /// inbox_context: a text file of sentences, one a line, a draft must not repeat word for word (64 KB used); only
     /// checked, never in a prompt.

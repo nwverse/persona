@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -905,14 +906,16 @@ func (s *Service) projectHandoffContextForTodo(ctx context.Context, machine, dir
 }
 
 func (s *Service) projectHandoffContextForTodoMode(ctx context.Context, machine, dir, lead string, t todobook.Todo, slimIndex bool) string {
-	if id, _, ok := s.directionForTodo(ctx, t); ok {
-		lead = id
-	}
+	supID, _, hasSup := s.directionForTodo(ctx, t)
+	lead = convpins.ResolveTodoDirection(lead, supID, hasSup, t.DirectionID, func(id string) bool {
+		d := s.directions().Of(id)
+		return s.isLeader(ctx, id) && (d == nil || d.EndedAt == nil)
+	})
 	var parts []string
 	var block string
 	var slugs []string
 	if e, err := s.knowledge.Get(ctx); err == nil && e != nil {
-		if t.ID != "" || t.Project != "" || t.Supervision != nil {
+		if t.ID != "" || t.Project != "" || t.Supervision != nil || strings.TrimSpace(t.DirectionID) != "" {
 			block, slugs = s.renderProjectContexts(ctx, e, s.projectsForTask(ctx, e, t, machine, dir), slimIndex)
 		} else if strings.TrimSpace(dir) != "" {
 			block, slugs = s.renderProjectContexts(ctx, e, e.ProjectsForWork(machine, dir), slimIndex)

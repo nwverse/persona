@@ -1494,7 +1494,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		companion := confirmed == nil && resolved.Host == "companion" && strings.TrimSpace(a.Host) == ""
 		prompt = agentprompt.ApplyAgyMode(fit.Agent, a.AgyMode, prompt)
 		if !a.SkipProjectMemory && s.todoAllowsOwnerContext(sctx, targetTodo, nil, self) && (preview == nil || len(preview.Stages) == 0 || rolepipeline.StageCarriesTaskContext(preview.Stages[0], resolved, tierChoice != nil && tierChoice.Tier.Readonly)) {
-			prompt = s.withProjectContextForAgent(sctx, am.ID, a.Cwd, self, fit.Agent, prompt)
+			prompt = s.withProjectContextForTodoAgent(sctx, am.ID, a.Cwd, self, targetTodo, fit.Agent, prompt)
 		}
 		params["prompt"] = s.withCloseoutBrief(sctx, am.ID, prompt, false)
 		if resolved.Sources.Capability == "launcher_default" && resolved.Capability != "readonly" && fit.AllowAll() && fit.StartMode(proto.ModeBypass) != "" {

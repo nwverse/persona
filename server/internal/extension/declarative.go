@@ -145,6 +145,9 @@ const (
 	// PromptProjectContext: a directory of the data directory with "<project slug>.md" files, each added to the
 	// project background a new Agent in that project gets.
 	PromptProjectContext = "project_context"
+	// PromptDirectionContext: a directory of the data directory with "<direction id>.md" files, each added to that
+	// direction's leader context and bound Agents' initial prompt.
+	PromptDirectionContext = "direction_context"
 	// PromptInboxContext: a .md of the data directory added to the Inbox's triage and draft prompts, with an optional
 	// never_quote file of sentences a draft must not repeat word for word.
 	PromptInboxContext = "inbox_context"
@@ -161,18 +164,18 @@ const (
 type PromptItem struct {
 	ID         string `json:"id"`
 	Kind       string `json:"kind"`
-	Source     string `json:"source,omitempty"`      // instructions: package (default) or data; project_context, inbox_context: data
+	Source     string `json:"source,omitempty"`      // instructions: package (default) or data; project_context, direction_context, inbox_context: data
 	File       string `json:"file,omitempty"`        // instructions, inbox_context
-	Dir        string `json:"dir,omitempty"`         // project_context
+	Dir        string `json:"dir,omitempty"`         // project_context, direction_context
 	NeverQuote string `json:"never_quote,omitempty"` // inbox_context
 	Title      string `json:"title,omitempty"`       // quick
 	Text       string `json:"text,omitempty"`        // quick
 }
 
-// FromData says whether the files are in the extension's data directory rather than its package: project and Inbox
-// context always are.
+// FromData says whether the files are in the extension's data directory rather than its package: project, direction
+// and Inbox context always are.
 func (p PromptItem) FromData() bool {
-	return p.Source == SourceData || p.Kind == PromptProjectContext || p.Kind == PromptInboxContext
+	return p.Source == SourceData || p.Kind == PromptProjectContext || p.Kind == PromptDirectionContext || p.Kind == PromptInboxContext
 }
 
 // FromData says whether the skills are in the extension's data directory rather than its package.
@@ -247,8 +250,8 @@ func init() {
 		if err := checkSource(p.Source); err != nil {
 			return p.ID, fmt.Errorf("prompt %s: %v", p.ID, err)
 		}
-		if p.Kind != PromptProjectContext && p.Dir != "" || p.Kind != PromptInboxContext && p.NeverQuote != "" {
-			return p.ID, fmt.Errorf("prompt %s: dir is for project_context, never_quote for inbox_context", p.ID)
+		if p.Kind != PromptProjectContext && p.Kind != PromptDirectionContext && p.Dir != "" || p.Kind != PromptInboxContext && p.NeverQuote != "" {
+			return p.ID, fmt.Errorf("prompt %s: dir is for project_context or direction_context, never_quote for inbox_context", p.ID)
 		}
 		switch p.Kind {
 		case PromptInstructions:
@@ -261,6 +264,13 @@ func init() {
 			}
 			if err := checkPackagePath(p.Dir); err != nil || p.File != "" || p.Title != "" || p.Text != "" {
 				return p.ID, fmt.Errorf("prompt %s: project_context is a directory of the data directory (dir), nothing else", p.ID)
+			}
+		case PromptDirectionContext:
+			if p.Source == SourcePackage {
+				return p.ID, fmt.Errorf("prompt %s: direction_context is in the data directory (source data)", p.ID)
+			}
+			if err := checkPackagePath(p.Dir); err != nil || p.File != "" || p.Title != "" || p.Text != "" {
+				return p.ID, fmt.Errorf("prompt %s: direction_context is a directory of the data directory (dir), nothing else", p.ID)
 			}
 		case PromptInboxContext:
 			if p.Source == SourcePackage {
@@ -285,7 +295,7 @@ func init() {
 				return p.ID, fmt.Errorf("prompt %s: text: 1 to 4000 characters", p.ID)
 			}
 		default:
-			return p.ID, fmt.Errorf("prompt %s: kind %q: instructions, quick, project_context or inbox_context", p.ID, p.Kind)
+			return p.ID, fmt.Errorf("prompt %s: kind %q: instructions, quick, project_context, direction_context or inbox_context", p.ID, p.Kind)
 		}
 		return p.ID, nil
 	}}
