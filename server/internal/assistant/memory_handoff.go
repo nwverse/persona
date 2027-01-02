@@ -65,7 +65,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 				if !ok || todo.CancelledAt != nil || todo.DoneAt != nil || todo.InboxItem != "" || !memoryapp.HandoffTodoProjectAllowed(todo.Project, t.Project) {
 					return false
 				}
-				if unchanged := agrees && todo.Origin == origin && todo.Project == initial.Project; !bound.Allows(ctx, unchanged, directionRequired, explicit, todo.Project, t.Project) {
+				if unchanged := agrees && todo.Origin == origin && todo.Project == initial.Project; !bound.Allows(ctx, unchanged, directionRequired, t.Project == "" && s.settings(ctx).AgentMemoryCrossProject != nil && *s.settings(ctx).AgentMemoryCrossProject, explicit, todo.Project, t.Project) {
 					return trace.Deny("binding_changed")
 				}
 			}
@@ -75,7 +75,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 			return trace.Source(known && owner) && trace.Owner(s.notOwnerSession(ctx, machine, origin)) &&
 				trace.Space(s.conversationSpace(ctx, origin)) && trace.Role(t.OwnerStarted && explicit != "" || s.isMain(ctx, origin) || s.isLeader(ctx, origin))
 		}
-		a.Entries, recheck = kbtools.NewWithSync(kbToolsHost{s}, s.ext, kbtools.WithSessionPlaces(s.memorySessionPlaces)).PrepareTaskHandoff(ctx, trace, local, t.Title, t.Goal, t.Project, f.MemoryLang, authorize)
+		a.Entries, recheck = kbtools.NewWithSync(kbToolsHost{s}, s.ext, kbtools.WithSessionPlaces(s.memorySessionPlaces), kbtools.WithWorkerCrossProjectSetting(s.settings(ctx).AgentMemoryCrossProject)).PrepareTaskHandoff(ctx, trace, local, t.Title, t.Goal, t.Project, f.MemoryLang, authorize)
 	}
 	a.dispatch = memoryapp.NewDispatch(a.Entries, local, answerLanguage(s.hello(ctx).Locale), recheck).WithTodoStateIf(f.MemoryCheck, memoryapp.TodoStateLookup(s.store(), s.location))
 	a.project = t.Project

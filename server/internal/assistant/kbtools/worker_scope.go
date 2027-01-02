@@ -26,6 +26,11 @@ func WithWorkerCrossProjectSearch(enabled func(context.Context) bool) Option {
 	return func(c *Component) { c.workerCrossProject = enabled }
 }
 
+// WithWorkerCrossProjectSetting wires the optional, default-off recall setting for task opening.
+func WithWorkerCrossProjectSetting(enabled *bool) Option {
+	return WithWorkerCrossProjectSearch(func(context.Context) bool { return enabled != nil && *enabled })
+}
+
 func (c *Component) crossProjectSearch(ctx context.Context) bool {
 	return c.workerCrossProject != nil && c.workerCrossProject(ctx)
 }
