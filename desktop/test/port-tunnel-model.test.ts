@@ -257,6 +257,7 @@ class TunnelModel {
   readonly injectedSockets: Array<{ socket: ModelSocket; tunnel: DebugTunnel; accepted: boolean }> = [];
   readonly allTunnels = new Set<DebugTunnel>();
   readonly observedConnections = new Set<DebugConnection>();
+  readonly violations: string[] = [];
   readonly hubA = parseHubAddress("https://hub-a.example/");
   readonly hubB = parseHubAddress("https://hub-b.example/");
   currentHub: HubAddress = this.hubA;
@@ -567,6 +568,7 @@ class TunnelModel {
   }
 
   assertAll(tag: string): void {
+    assert.deepEqual(this.violations, [], `${tag}: must record zero identity/pin violations`);
     const dbg = this.internals;
     for (const [key, tunnel] of dbg.tunnels) {
       assert.equal(tunnel.closed, false, `${tag}: map must not hold closed tunnel ${key}`);
@@ -721,7 +723,18 @@ class TunnelModel {
 
   private fetchImpl(url: string, init: Parameters<TunnelFetch>[1]): Promise<FetchResult> {
     const context = this.als.getStore();
-    if (context?.kind === "connection") return Promise.resolve(this.signResponse(init.body));
+    if (context?.kind === "connection") {
+      const tunnel = this.internals.tunnels.get(context.key);
+      if (this.pin !== undefined) this.violations.push("connection url-sign fired while pinned");
+      if (!tunnel) this.violations.push("connection url-sign without live tunnel");
+      else {
+        if (new URL(url).origin !== this.currentHub.url.origin) this.violations.push("connection url-sign origin != currentHub");
+        if (new URL(url).origin !== tunnel.hub.url.origin) this.violations.push("connection url-sign origin != tunnel.hub");
+        if (init.headers.Authorization !== `Bearer ${String(this.token)}`) this.violations.push("connection url-sign token != current token");
+        if (init.headers.Authorization !== `Bearer ${tunnel.token}`) this.violations.push("connection url-sign token != tunnel.token");
+      }
+      return Promise.resolve(this.signResponse(init.body));
+    }
     if (!context) throw new Error("tunnel request without an operation context");
     const path = new URL(url).pathname;
     let kind: RequestKind;
@@ -1110,4 +1123,305 @@ test("seeded stale refresh interleavings never close replacement listeners", asy
     }
   }
   assert.equal(verified, 24, "every stale-refresh interleaving must verify the replacement invariant");
+});
+
+test("seeded connection-path interleavings enforce identity, pin and prepare invariants", async () => {
+  interface AsyncConnWS {
+    readonly ws: TunnelWebSocket;
+    readonly url: string;
+    readonly tunnel: DebugTunnel;
+    closed: boolean;
+    opened: boolean;
+    fireOpen(): void;
+  }
+  interface GatedRequest {
+    readonly kind: "machines" | "open" | "conn-sign" | "create-sign";
+    readonly url: string;
+    readonly auth: string | undefined;
+    readonly tunnel: DebugTunnel | undefined;
+    readonly resolve: (res: FetchResult) => void;
+    settled: boolean;
+  }
+  const coverage = new Map<string, number>();
+  const bump = (k: string) => coverage.set(k, (coverage.get(k) ?? 0) + 1);
+  const hubA = parseHubAddress("https://hub-a.example/");
+  const hubAPrefix = parseHubAddress("https://hub-a.example/sub/");
+  const hubB = parseHubAddress("https://hub-b.example/");
+  const hubs: readonly (HubAddress | undefined)[] = [hubA, hubAPrefix, hubB, undefined];
+
+  const seeds = Array.from({ length: 24 }, (_, idx) => idx + 101);
+  for (const seed of seeds) {
+    const next = seeded(seed);
+    let currentHub: HubAddress | undefined = hubA;
+    let currentToken: string | undefined = TOKEN;
+    let currentPin: { origin: string; fp: string } | undefined;
+    let nextPort = 47_000;
+    let nextServerId = 1;
+    const servers: ModelServer[] = [];
+    const pending: GatedRequest[] = [];
+    const pendingWS: AsyncConnWS[] = [];
+    const violations: string[] = [];
+    const allSockets: Array<{ socket: ModelSocket; tunnel: DebugTunnel }> = [];
+    const als = new AsyncLocalStorage<{ kind: "open" | "conn"; tunnel?: DebugTunnel }>();
+
+    const makeWS = (url: string, tunnel: DebugTunnel): AsyncConnWS => {
+      const listeners = new Map<string, Array<(event: unknown) => void>>();
+      let ready = 0;
+      const entry: AsyncConnWS = {
+        url,
+        tunnel,
+        closed: false,
+        opened: false,
+        ws: {
+          binaryType: "",
+          get readyState() { return ready; },
+          bufferedAmount: 0,
+          send() {},
+          close() {
+            entry.closed = true;
+            if (ready === 3) return;
+            ready = 3;
+            for (const listener of listeners.get("close") ?? []) listener({});
+          },
+          addEventListener(type: string, listener: (event: unknown) => void) {
+            const list = listeners.get(type) ?? [];
+            list.push(listener);
+            listeners.set(type, list);
+          },
+        } as unknown as TunnelWebSocket,
+        fireOpen() {
+          if (ready !== 0 || entry.closed) return;
+          ready = 1;
+          entry.opened = true;
+          for (const listener of listeners.get("open") ?? []) listener({});
+        },
+      };
+      return entry;
+    };
+
+    const identityMatches = (tunnel: DebugTunnel): boolean =>
+      currentPin === undefined &&
+      currentHub !== undefined &&
+      currentToken !== undefined &&
+      currentToken === tunnel.token &&
+      currentHub.url.origin === tunnel.hub.url.origin &&
+      currentHub.prefix === tunnel.hub.prefix;
+
+    const manager = new DesktopPortTunnel({
+      hub: () => currentHub,
+      token: () => currentToken,
+      pin: () => currentPin,
+      idleMs: 60 * 60_000,
+      maxTunnels: 2,
+      maxConnectionsPerTunnel: 4,
+      maxConnections: 16,
+      connectTimeoutMs: 60 * 60_000,
+      requestTimeoutMs: 60 * 60_000,
+      createServer: () => {
+        const s = new ModelServer(nextServerId++, nextPort++);
+        servers.push(s);
+        return s as unknown as Server;
+      },
+      fetch: (url, init) => {
+        const ctx = als.getStore();
+        const path = new URL(url).pathname;
+        let kind: GatedRequest["kind"];
+        if (init.method === "POST" && path.endsWith("/api/v1/auth/url-sign")) {
+          kind = ctx?.kind === "conn" ? "conn-sign" : "create-sign";
+        } else if ((init.method ?? "GET") === "GET" && path.endsWith("/api/v1/machines")) {
+          kind = "machines";
+        } else if (init.method === "POST" && /\/ports\/\d+\/open$/.test(path)) {
+          kind = "open";
+        } else {
+          throw new Error(`unexpected request ${url}`);
+        }
+        if (currentPin !== undefined) violations.push(`seed ${String(seed)}: ${kind} fired while pinned`);
+        if (kind === "conn-sign") {
+          const t = ctx?.tunnel;
+          if (!t) violations.push(`seed ${String(seed)}: conn-sign missing tunnel`);
+          else {
+            const expectedPrefix = `${t.hub.url.origin}${t.hub.prefix || "/"}api/v1/`;
+            if (!identityMatches(t)) violations.push(`seed ${String(seed)}: conn-sign mismatched live identity`);
+            if (!url.startsWith(expectedPrefix)) violations.push(`seed ${String(seed)}: conn-sign hub prefix mismatch`);
+            if (init.headers.Authorization !== `Bearer ${t.token}`) violations.push(`seed ${String(seed)}: conn-sign auth mismatch`);
+          }
+        }
+        if (kind === "open") {
+          if (!currentHub) violations.push(`seed ${String(seed)}: POST /open fired with missing Hub`);
+          else if (!url.startsWith(`${currentHub.url.origin}${currentHub.prefix || "/"}api/v1/`)) {
+            violations.push(`seed ${String(seed)}: POST /open hub prefix mismatch`);
+          }
+          if (init.headers.Authorization !== `Bearer ${String(currentToken)}`) violations.push(`seed ${String(seed)}: POST /open token mismatch`);
+        }
+        return new Promise<FetchResult>((resolve) => {
+          pending.push({
+            kind,
+            url,
+            auth: init.headers.Authorization,
+            tunnel: ctx?.tunnel,
+            resolve,
+            settled: false,
+          });
+        });
+      },
+      webSocket: (url) => {
+        const ctx = als.getStore();
+        const t = ctx?.tunnel;
+        if (!t) violations.push(`seed ${String(seed)}: webSocket missing tunnel`);
+        else if (!identityMatches(t)) violations.push(`seed ${String(seed)}: webSocket opened after invalidation`);
+        const ws = makeWS(url, t!);
+        pendingWS.push(ws);
+        return ws.ws;
+      },
+    });
+    const internals = manager as unknown as DebugInternals;
+    const drain = async () => {
+      await new Promise<void>((r) => setImmediate(r));
+      await new Promise<void>((r) => setImmediate(r));
+    };
+    const settleReq = (req: GatedRequest) => {
+      if (req.settled) return;
+      req.settled = true;
+      const idx = pending.indexOf(req);
+      if (idx >= 0) pending.splice(idx, 1);
+      if (req.kind === "machines") {
+        req.resolve({ ok: true, status: 200, json: async () => ({ machines: [{ id: "m1" }] }) });
+      } else if (req.kind === "open") {
+        req.resolve({ ok: true, status: 200, json: async () => ({ listening: true }) });
+      } else {
+        const portMatch = /\/ports\/(\d+)\//.exec(req.url);
+        const port = portMatch?.[1] ?? "5173";
+        req.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ urls: [`/api/v1/machines/m1/ports/${port}/connect?sig=v1.fake.signature`] }),
+        });
+      }
+    };
+    const mutateIdentity = (choice: number): string => {
+      if (choice === 0) {
+        currentPin = { origin: (currentHub ?? hubA).url.origin, fp: "S".repeat(43) };
+        return "pin";
+      }
+      if (choice === 1) {
+        currentToken = currentToken === TOKEN ? OTHER_TOKEN : TOKEN;
+        return "token-rotate";
+      }
+      if (choice === 2) {
+        currentToken = undefined;
+        return "token-clear";
+      }
+      const nextHub = hubs[(hubs.indexOf(currentHub) + 1) % hubs.length];
+      currentHub = nextHub;
+      return nextHub === undefined ? "hub-clear" : "hub-change";
+    };
+    const restoreValidIdentity = () => {
+      currentPin = undefined;
+      if (!currentHub) currentHub = hubA;
+      if (!currentToken) currentToken = TOKEN;
+    };
+
+    try {
+      for (let step = 0; step < 40; step += 1) {
+        const live = [...internals.tunnels.values()].filter((t) => !t.closed);
+        const op = next(10);
+        if (live.length === 0 && pending.length === 0) {
+          restoreValidIdentity();
+          void als.run({ kind: "open" }, () => manager.open({ machineId: "m1", port: pick(next, PORTS) }));
+        } else if (op < 2) {
+          if (currentPin || !currentHub || !currentToken) restoreValidIdentity();
+          void als.run({ kind: "open" }, () => manager.open({ machineId: "m1", port: pick(next, PORTS) }));
+        } else if (op < 4 && live.length > 0) {
+          const tunnel = pick(next, live);
+          const hadMismatch = !identityMatches(tunnel);
+          const sock = new ModelSocket();
+          allSockets.push({ socket: sock, tunnel });
+          als.run({ kind: "conn", tunnel }, () => {
+            tunnel.server.emit("connection", sock as unknown as Socket);
+          });
+          if (hadMismatch) {
+            assert.equal(sock.destroyed, true, `seed ${String(seed)}: mismatched accept must destroy socket`);
+            assert.equal(tunnel.closed, true, `seed ${String(seed)}: mismatched accept must close stale tunnel`);
+            bump("conn:accept-invalidated");
+          } else {
+            bump("conn:accept-valid");
+          }
+        } else if (op < 6 && pending.length > 0) {
+          const req = pick(next, pending);
+          const wasInvalid = req.kind === "conn-sign" && req.tunnel !== undefined && !identityMatches(req.tunnel);
+          const wasMachinesInvalid = req.kind === "machines" && (
+            currentPin !== undefined ||
+            currentHub === undefined ||
+            currentToken === undefined ||
+            req.auth !== `Bearer ${currentToken}` ||
+            !req.url.startsWith(`${currentHub.url.origin}${currentHub.prefix || "/"}api/v1/`)
+          );
+          settleReq(req);
+          await drain();
+          if (wasInvalid && req.tunnel) {
+            assert.equal(req.tunnel.closed, true, `seed ${String(seed)}: invalidated conn-sign must close tunnel`);
+            bump("conn:sign-invalidated");
+          }
+          if (wasMachinesInvalid) bump("prepare:machines-invalidated");
+        } else if (op === 6 && pendingWS.length > 0) {
+          const entry = pendingWS.splice(next(pendingWS.length), 1)[0]!;
+          const hadMismatch = !identityMatches(entry.tunnel);
+          entry.fireOpen();
+          if (hadMismatch && !entry.closed) {
+            assert.fail(`seed ${String(seed)}: WS open after invalidation must close WS immediately`);
+          }
+          if (hadMismatch) {
+            assert.equal(entry.tunnel.closed, true, `seed ${String(seed)}: invalidated WS open must close tunnel`);
+            assert.equal(entry.tunnel.connections.size, 0, `seed ${String(seed)}: invalidated WS open must clear connections`);
+            bump("conn:ws-open-invalidated");
+          } else if (!entry.closed) {
+            bump("conn:ws-open-valid");
+          }
+        } else if (op === 7 || op === 8) {
+          const cause = mutateIdentity(next(4));
+          bump(`mutate:${cause}`);
+        } else {
+          if (next(2) === 0) manager.close({ machineId: "m1", port: pick(next, PORTS) });
+          else manager.closeAll();
+          restoreValidIdentity();
+        }
+        await drain();
+        assert.deepEqual(violations, [], `seed ${String(seed)} step ${String(step)}: zero violations`);
+        for (const { socket, tunnel } of allSockets) {
+          if (tunnel.closed) assert.equal(socket.destroyed, true, `seed ${String(seed)}: closed tunnel socket must be destroyed`);
+        }
+      }
+      // Drain all remaining requests and closeAll.
+      for (let i = 0; i < 100 && pending.length > 0; i += 1) {
+        settleReq(pending[0]!);
+        await drain();
+      }
+      for (const entry of pendingWS.splice(0)) entry.fireOpen();
+      manager.closeAll();
+      await drain();
+      assert.equal(internals.tunnels.size, 0, `seed ${String(seed)}: tunnels empty after closeAll`);
+      assert.equal(internals.reserved, 0, `seed ${String(seed)}: reserved zero after closeAll`);
+      for (const server of servers) assert.equal(server.closed, true, `seed ${String(seed)}: server closed`);
+      for (const { socket } of allSockets) assert.equal(socket.destroyed, true, `seed ${String(seed)}: socket destroyed`);
+    } finally {
+      for (const req of [...pending]) settleReq(req);
+      manager.closeAll();
+    }
+  }
+
+  for (const key of [
+    "conn:accept-valid",
+    "conn:accept-invalidated",
+    "conn:sign-invalidated",
+    "conn:ws-open-valid",
+    "conn:ws-open-invalidated",
+    "prepare:machines-invalidated",
+    "mutate:pin",
+    "mutate:token-rotate",
+    "mutate:token-clear",
+    "mutate:hub-change",
+    "mutate:hub-clear",
+  ]) {
+    assert.ok((coverage.get(key) ?? 0) > 0, `connection-path model must exercise ${key}`);
+  }
 });
