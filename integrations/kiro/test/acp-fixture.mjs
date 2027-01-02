@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto'
 import { closeSync, realpathSync, unlinkSync } from 'node:fs'
-import { access, appendFile, readdir, readFile, writeFile } from 'node:fs/promises'
+import { access, appendFile, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -34,6 +34,26 @@ async function record(value) {
   } catch {}
 }
 
+// Atomic temp-file + rename prevents concurrent `--list-sessions` scans from
+// reading a truncated `.json` file while a worker saves session state.
+async function writeJsonAtomic(file, value) {
+  const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`
+  try {
+    await writeFile(tmp, JSON.stringify(value))
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await rename(tmp, file)
+        return
+      } catch (error) {
+        if (attempt >= 5 || !['EPERM', 'EACCES', 'EBUSY'].includes(error?.code)) throw error
+        await delay(10 * (attempt + 1))
+      }
+    }
+  } finally {
+    await rm(tmp, { force: true }).catch(() => {})
+  }
+}
+
 if (process.argv.includes('--list-models')) {
   if (process.env.KIRO_TEST_MODELS_FAIL) {
     process.stderr.write('model listing failed\n')
@@ -49,7 +69,14 @@ if (process.argv.includes('--list-models')) {
   const groups = new Map()
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     if (!entry.isFile() || !entry.name.endsWith('.json')) continue
-    const session = JSON.parse(await readFile(join(root, entry.name), 'utf-8'))
+    let raw
+    try {
+      raw = await readFile(join(root, entry.name), 'utf-8')
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue
+      throw error
+    }
+    const session = JSON.parse(raw)
     const cwd = session.info?.cwd
     if (typeof cwd !== 'string') continue
     // Windows reports the extended-length prefix on native session paths.
@@ -230,7 +257,7 @@ async function acp() {
         modeId = startAgent
         await record({ type: 'new', cwd: params.cwd, mcpServers: params.mcpServers, args: process.argv.slice(2) })
         // Real Kiro saves a session file on session/new; most tests keep the older behaviour.
-        if (process.env.KIRO_TEST_SAVE_ON_NEW) await writeFile(join(root, session.info.sessionId + '.json'), JSON.stringify(session))
+        if (process.env.KIRO_TEST_SAVE_ON_NEW) await writeJsonAtomic(join(root, session.info.sessionId + '.json'), session)
         reply(id, { sessionId: session.info.sessionId, models: models('auto'), modes: modes() })
         break
       case 'session/set_model': {
@@ -254,7 +281,7 @@ async function acp() {
         session.session_state ??= {}
         session.session_state.agent_name = modeId
         await record({ type: 'set_mode', modeId })
-        await writeFile(join(root, session.info.sessionId + '.json'), JSON.stringify(session))
+        await writeJsonAtomic(join(root, session.info.sessionId + '.json'), session)
         reply(id, {})
         break
       case 'session/load':
@@ -282,7 +309,7 @@ async function acp() {
         }
         if (session.failLoad) {
           delete session.failLoad
-          await writeFile(join(root, params.sessionId + '.json'), JSON.stringify(session))
+          await writeJsonAtomic(join(root, params.sessionId + '.json'), session)
           write({ id, error: { code: -32000, message: 'Transient load failure' } })
           break
         }
@@ -437,6 +464,6 @@ async function acp() {
       ...(credit === undefined ? {} : { metering_usage: [{ value: credit, unit: 'credit', unitPlural: 'credits' }] }),
     })
     if (context !== undefined) metadata.last_context_usage = { percentage: context, model_id: session.model }
-    await writeFile(join(root, session.info.sessionId + '.json'), JSON.stringify(session))
+    await writeJsonAtomic(join(root, session.info.sessionId + '.json'), session)
   }
 }

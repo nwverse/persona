@@ -82,10 +82,13 @@ async function startAssistant(f) {
 }
 
 async function sendAndReply(f, session_id, params, expected) {
+  const assistantTexts = async () =>
+    (await f.items(session_id)).filter((item) => item.role === 'assistant' && item.kind === 'text')
+  const before = (await assistantTexts()).length
   await f.call('session.send', { session_id, ...params })
   await until(`reply ${expected}`, async () => {
-    const items = await f.items(session_id)
-    return items.filter((item) => item.role === 'assistant' && item.kind === 'text').at(-1)?.text === expected
+    const texts = await assistantTexts()
+    return texts.length > before && texts.at(-1)?.text === expected
   })
   // The final item is published before the turn is released; wait for Kiro's prompt
   // to settle so the next send does not race turn_running.
