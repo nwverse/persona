@@ -597,9 +597,14 @@ func resolveTargets(opts targetOpts) (backup.Target, backup.Target, bool, error)
 }
 
 // resolveLiveTargets resolves the hub and optional separate manager database for live DR
-// operations (--in-place promote, status, uncertain, unquarantine). Unlike resolveTargets
-// (which enforces whole-install separate-database discovery for archives), it also supports
-// combined single-database homes where manager tables live in the hub database.
+// operations (--in-place promote, status, uncertain, unquarantine), following the same
+// manager-move ownership rules as owndb.BuiltinDatabase:
+//   - If --database-url is passed explicitly, preserve strict explicit-URL isolation (never read
+//     home manager.json); callers check manager_moved ('out') on the hub DB before treating
+//     co-located manager tables as live.
+//   - If --home is used without --database-url, check manager.json's moved_to_own_database and the
+//     databases' manager_moved ('in'/'out') records so an unmoved provisioned database is never
+//     mistaken for the active manager and a moved-out hub DB never falls back to stale shared tables.
 func resolveLiveTargets(ctx context.Context, opts targetOpts) (backup.Target, backup.Target, bool, error) {
 	if opts.databaseURL != "" {
 		return resolveTargets(opts)
@@ -608,35 +613,121 @@ func resolveLiveTargets(ctx context.Context, opts targetOpts) (backup.Target, ba
 		Home: opts.home, DatabaseURL: opts.databaseURL, ManagerDatabaseURL: opts.managerDatabaseURL,
 		HubDockerContainer: opts.hubContainer, ManagerDockerContainer: opts.managerContainer, BundleHome: opts.bundleHome,
 	})
-	if err == nil {
-		// backup.Discover synthesizes "<hub>_manager" when manager.json has no own URL/name.
-		// If that derived database does not exist and the hub database itself holds manager DR
-		// tables, treat this home as a combined single-database layout.
-		exists, existsErr := backup.DatabaseExists(ctx, mgr, mgr.Database)
-		if existsErr == nil && !exists {
-			if combined, cErr := hasManagerDRTables(ctx, hub, hub.Database); cErr == nil && combined {
-				return hub, backup.Target{}, false, nil
+	if err != nil {
+		// When manager.json explicitly names the same database as hub.json, backup.Discover rejects
+		// the shared database; fall back to DiscoverDevelopment only for that shared-database case
+		// (never bypassing assistant.external or missing config errors).
+		if !strings.Contains(err.Error(), "separate databases") {
+			return backup.Target{}, backup.Target{}, false, err
+		}
+		devHub, devMgr, shared, devErr := backup.DiscoverDevelopment(backup.Options{
+			Home: opts.home, DatabaseURL: opts.databaseURL, ManagerDatabaseURL: opts.managerDatabaseURL,
+			HubDockerContainer: opts.hubContainer, ManagerDockerContainer: opts.managerContainer, BundleHome: opts.bundleHome,
+		})
+		if devErr != nil {
+			return backup.Target{}, backup.Target{}, false, err
+		}
+		if shared {
+			movedOut, mErr := hubManagerMovedOut(ctx, devHub)
+			if mErr != nil {
+				return backup.Target{}, backup.Target{}, false, mErr
 			}
+			if movedOut {
+				return backup.Target{}, backup.Target{}, false, errors.New("manager data moved out of the hub database (manager_moved direction='out'); restore managers/assistant/manager.json or pass --manager-database-url")
+			}
+			return devHub, backup.Target{}, false, nil
+		}
+		return devHub, devMgr, true, nil
+	}
+
+	// Authoritative ownership check from manager.json move marker and DB manager_moved records.
+	own := managerconf.ReadOwnDatabase(opts.home)
+	if !own.Moved.IsZero() {
+		// manager.json explicitly says the manager moved to its own DB: never fall back to hub tables.
+		return hub, mgr, true, nil
+	}
+	hubMovedOut, err := hubManagerMovedOut(ctx, hub)
+	if err != nil {
+		return backup.Target{}, backup.Target{}, false, err
+	}
+	if hubMovedOut {
+		// Hub DB recorded manager_moved='out': manager data left the hub DB, so use the separate target
+		// (and verify it actually exists rather than falling back to stale hub tables).
+		exists, existsErr := backup.DatabaseExists(ctx, mgr, mgr.Database)
+		if existsErr != nil {
+			return backup.Target{}, backup.Target{}, false, existsErr
+		}
+		if !exists {
+			return backup.Target{}, backup.Target{}, false, fmt.Errorf("manager data moved out of hub database %q, but manager database %q does not exist; pass --manager-database-url", hub.Database, mgr.Database)
 		}
 		return hub, mgr, true, nil
 	}
-	// When manager.json explicitly names the same database as hub.json, backup.Discover rejects
-	// the shared database; fall back to DiscoverDevelopment only for that shared-database case
-	// (never bypassing assistant.external or missing config errors).
-	if !strings.Contains(err.Error(), "separate databases") {
+
+	// Neither manager.json nor hub manager_moved says the data left the hub DB.
+	// Check whether the hub DB holds live shared manager tables and whether the separate DB
+	// actually holds moved-in or live manager data.
+	hubHasMgr, err := hasManagerDRTables(ctx, hub, hub.Database)
+	if err != nil {
 		return backup.Target{}, backup.Target{}, false, err
 	}
-	devHub, devMgr, shared, devErr := backup.DiscoverDevelopment(backup.Options{
-		Home: opts.home, DatabaseURL: opts.databaseURL, ManagerDatabaseURL: opts.managerDatabaseURL,
-		HubDockerContainer: opts.hubContainer, ManagerDockerContainer: opts.managerContainer, BundleHome: opts.bundleHome,
-	})
-	if devErr != nil {
+	mgrExists, err := backup.DatabaseExists(ctx, mgr, mgr.Database)
+	if err != nil {
 		return backup.Target{}, backup.Target{}, false, err
 	}
-	if shared {
-		return devHub, backup.Target{}, false, nil
+	if !mgrExists {
+		if hubHasMgr {
+			return hub, backup.Target{}, false, nil
+		}
+		return hub, mgr, true, nil
 	}
-	return devHub, devMgr, true, nil
+	if !hubHasMgr {
+		// Hub DB has no manager tables at all (fresh split install): separate manager DB is authoritative.
+		return hub, mgr, true, nil
+	}
+	// Both databases exist and hub still has manager tables while manager_moved='out' is absent.
+	// Distinguish a completed copy whose manager.json/hub marker wasn't updated yet (manager_moved='in'
+	// on the separate DB) from a pre-copy provisioned/empty separate DB where the hub DB is still live.
+	mgrMovedIn, err := managerMovedIn(ctx, mgr)
+	if err != nil {
+		return backup.Target{}, backup.Target{}, false, err
+	}
+	if mgrMovedIn {
+		return hub, mgr, true, nil
+	}
+	return hub, backup.Target{}, false, nil
+}
+
+func hubManagerMovedOut(ctx context.Context, target backup.Target) (bool, error) {
+	conn, err := backup.Connect(ctx, target, target.Database, "personad-dr-promote")
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
+	return queryManagerMovedDirection(ctx, conn, "out")
+}
+
+func managerMovedIn(ctx context.Context, target backup.Target) (bool, error) {
+	conn, err := backup.Connect(ctx, target, target.Database, "personad-dr-promote")
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
+	return queryManagerMovedDirection(ctx, conn, "in")
+}
+
+func queryManagerMovedDirection(ctx context.Context, conn *pgx.Conn, direction string) (bool, error) {
+	var hasTable bool
+	if err := conn.QueryRow(ctx, `SELECT to_regclass('public.manager_moved') IS NOT NULL`).Scan(&hasTable); err != nil {
+		return false, err
+	}
+	if !hasTable {
+		return false, nil
+	}
+	var exists bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM manager_moved WHERE direction = $1)`, direction).Scan(&exists); err != nil {
+		return false, err
+	}
+	return exists, nil
 }
 
 func redactCommandError(err error, tOpts targetOpts, key keySpec) error {

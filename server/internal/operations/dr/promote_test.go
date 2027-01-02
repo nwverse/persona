@@ -1319,4 +1319,104 @@ func TestDRPromoteInPlaceSplitAndCombinedRealPG(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &combUnq); err != nil || !combUnq.HubCleared || !combUnq.ManagerCleared || combUnq.UnresolvedUncertain != 0 {
 		t.Fatalf("unexpected combined DB unquarantine result: %+v err=%v", combUnq, err)
 	}
+
+	// Case F: Manager-migration states around manager_moved ('in'/'out') and moved_to_own_database:
+	// F1. Pre-move provisioned empty separate DB (manager.json names it without moved_to_own_database,
+	//     and it has no manager_moved='in' row): live manager is still in combURL, NOT the empty DB.
+	preMoveName := "pdr_ip_premove_" + sfx
+	preMoveURL := replaceDBName(t, baseURL, preMoveName)
+	preMoveT, err := backup.MakeTarget("manager", preMoveURL, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := backup.CreateDatabase(ctx, preMoveT, preMoveName); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer ccancel()
+		_ = backup.DropDatabase(cctx, preMoveT, preMoveName)
+	})
+	// Migrate the empty provisioned DB (so it has tables, just no manager_moved='in').
+	emptyProvDB, err := db.Open(ctx, preMoveURL, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyProvDB.Close()
+
+	preMoveHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(preMoveHome, "hub.json"), []byte(`{"database_url":"`+combURL+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(preMoveHome, "managers", "assistant"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(preMoveHome, "managers", "assistant", "manager.json"), []byte(`{"database_name":"`+preMoveName+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := secretkey.WriteKeys(filepath.Join(preMoveHome, "secret.key"), combKey); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a new outbox item on the live shared hub DB to verify promotion fences combURL, not preMoveName.
+	combLiveDB, err := db.Open(ctx, combURL, db.AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := combLiveDB.OutboxAdd(ctx, db.OutboxItem{
+		ID: "premove-shared-push", Kind: "push", Body: []byte(`{"id":"premove-shared-push"}`), CreatedAt: time.Now().UTC(),
+	}, 100, time.Now().UTC().Add(-time.Hour)); err != nil {
+		combLiveDB.Close()
+		t.Fatal(err)
+	}
+	combLiveDB.Close()
+
+	out.Reset()
+	errOut.Reset()
+	if err := Run(ctx, []string{"promote", "--in-place", "--home", preMoveHome, "--operator", "ops-premove", "--json"}, &out, &errOut); err != nil {
+		t.Fatalf("pre-move in-place promote failed: %v stderr=%s", err, errOut.String())
+	}
+	var preMoveRes promoteResult
+	if err := json.Unmarshal(out.Bytes(), &preMoveRes); err != nil {
+		t.Fatal(err)
+	}
+	if preMoveRes.Manager == nil || preMoveRes.Manager.OutboxMoved != 1 {
+		t.Fatalf("pre-move promote must fence the live shared manager (expected OutboxMoved=1), got %+v", preMoveRes.Manager)
+	}
+	// Verify the unmoved provisioned DB was NOT touched or quarantined.
+	provCheck, err := db.AttachReadOnly(ctx, preMoveURL, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provQ, err := provCheck.GetDRQuarantineFor(ctx, "manager")
+	provCheck.Close()
+	if err != nil || provQ.Active {
+		t.Fatalf("unmoved provisioned DB must remain untouched, got quarantine=%+v err=%v", provQ, err)
+	}
+
+	// F2. Post-move hub DB (manager_moved direction='out' present, stale manager tables still retained):
+	//     passing --database-url WITHOUT --manager-database-url must fail closed instead of promoting stale shared tables.
+	combMovedConn, err := backup.Connect(ctx, combT, combName, "dr-inplace-moved-out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := combMovedConn.Exec(ctx, `INSERT INTO manager_moved (direction, peer) VALUES ('out', 'separate-mgr') ON CONFLICT (direction) DO NOTHING`); err != nil {
+		_ = combMovedConn.Close(ctx)
+		t.Fatal(err)
+	}
+	_ = combMovedConn.Close(ctx)
+
+	out.Reset()
+	errOut.Reset()
+	err = Run(ctx, []string{"promote", "--in-place", "--home", combHome, "--database-url", combURL, "--json"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "manager_moved") {
+		t.Fatalf("expected refusal when hub DB has manager_moved='out' and no --manager-database-url, got %v", err)
+	}
+	// Also via --home when the derived separate manager DB is missing: must refuse rather than falling back to stale shared tables.
+	out.Reset()
+	errOut.Reset()
+	err = Run(ctx, []string{"promote", "--in-place", "--home", combHome, "--json"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "moved out") {
+		t.Fatalf("expected refusal via --home when hub DB has manager_moved='out' and separate manager DB is missing, got %v", err)
+	}
 }

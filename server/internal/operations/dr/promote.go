@@ -478,6 +478,13 @@ func promoteInPlace(ctx context.Context, opts promoteOpts) (promoteResult, error
 
 	combinedMgr := false
 	if !hasMgr {
+		movedOut, err := queryManagerMovedDirection(ctx, hubConn, "out")
+		if err != nil {
+			return promoteResult{}, fmt.Errorf("check hub manager_moved state: %w", err)
+		}
+		if movedOut {
+			return promoteResult{}, errors.New("manager data moved out of the hub database (manager_moved direction='out'); refusing to promote stale shared manager tables — pass --manager-database-url for the live manager database")
+		}
 		if err := hubConn.QueryRow(ctx, `SELECT to_regclass('public.manager_dr_quarantine') IS NOT NULL AND to_regclass('public.dr_uncertain_side_effects') IS NOT NULL`).Scan(&combinedMgr); err != nil {
 			return promoteResult{}, fmt.Errorf("check combined manager tables: %w", err)
 		}
@@ -1003,6 +1010,13 @@ func hasManagerDRTables(ctx context.Context, target backup.Target, database stri
 		return false, err
 	}
 	defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
+	movedOut, err := queryManagerMovedDirection(ctx, conn, "out")
+	if err != nil {
+		return false, err
+	}
+	if movedOut {
+		return false, nil
+	}
 	var ok bool
 	err = conn.QueryRow(ctx, `SELECT to_regclass('public.manager_dr_quarantine') IS NOT NULL AND to_regclass('public.dr_uncertain_side_effects') IS NOT NULL`).Scan(&ok)
 	return ok, err
