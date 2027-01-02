@@ -484,6 +484,31 @@ var movedClusters = []struct {
 		"CreateReviewInvite", "ListReviewInvites", "ReviewInviteByID", "RevokeReviewInvite", "MarkReviewInviteUsed",
 		"PendingReviewCommentDigests", "MarkReviewSnapshotSeen", "MarkReviewCommentsDigested",
 	}},
+	// Published page state, preview state, guest-append switch, and owner browser session persistence
+	// (#34788, #53072): extracted out of internal/db onto db.Executor / db.NewExecutor(d).
+	{"db", "hub/artifacts/statestore", []string{"artifacts_state.go"}, []string{
+		"ArtifactStateMine", "ArtifactStatePublicRead", "ArtifactStateGuestAppend",
+		"ArtifactStateByOwnerPage", "ArtifactStateByOwnerApp", "ArtifactStateByAssistant", "ArtifactStateByGuest",
+		"ArtifactStateMaxKeyBytes", "ArtifactGuestAppendMaxPrefixBytes",
+		"ErrArtifactStateConflict", "ErrArtifactStateLocked", "ErrArtifactStateQuotaExceeded",
+		"ErrArtifactStateValueTooLarge", "ErrArtifactStateInvalidKey", "ErrArtifactStateInvalidValue",
+		"ErrArtifactStateInvalidScope", "ErrArtifactStateAppendOnly", "ErrArtifactGuestAppendDisabled",
+		"ErrArtifactOwnerSessionInvalid",
+		"ArtifactStateConflictError", "ArtifactStateItem", "ArtifactStateLimits", "ArtifactStateUsage",
+		"ArtifactStateListOptions", "ArtifactStateListPage", "ArtifactStateWrite", "ArtifactStateDelete",
+		"ArtifactStateAppend", "ArtifactOwnerClaim", "ArtifactOwnerSession",
+		"ValidArtifactStateScope", "NewArtifactGuestAppendKey", "ValidArtifactStateKey",
+		"ValidArtifactStatePrefix", "NormalizeArtifactStateValue",
+		"GetArtifactState", "GetArtifactStateMany", "ListArtifactState", "ExportArtifactState",
+		"SetArtifactState", "AppendArtifactState", "DeleteArtifactState", "ClearArtifactState",
+		"SetArtifactGuestAppend", "ArtifactStateUsageFor", "ArtifactStateUsagesForOwner",
+		"ArtifactStateTotals", "ArtifactStateHubTotals",
+		"GetArtifactPreviewState", "GetArtifactPreviewStateMany", "ListArtifactPreviewState",
+		"ArtifactPreviewStateUsage", "SetArtifactPreviewState", "AppendArtifactPreviewState",
+		"DeleteArtifactPreviewState",
+		"CreateArtifactOwnerClaim", "ClaimArtifactOwnerSession", "LookupArtifactOwnerSession",
+		"RevokeArtifactOwnerSession", "RevokeAllArtifactOwnerSessions",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",
