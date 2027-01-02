@@ -18,9 +18,9 @@ import (
 )
 
 var (
-	errOutboundGateUnavailable        = errors.New("outbound confirmation gate unavailable")
+	errOutboundGateUnavailable         = errors.New("outbound confirmation gate unavailable")
 	errConversationDeliveryUnavailable = errors.New("conversation delivery unavailable")
-	errSidebarUnavailable             = errors.New("sidebar navigation unavailable")
+	errSidebarUnavailable              = errors.New("sidebar navigation unavailable")
 )
 
 // WithAssistantID wires the manager-id reader (Service.id) so AssistantID leaves Host.
