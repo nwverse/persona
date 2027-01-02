@@ -658,6 +658,7 @@ The assistant and the L2 read-only connector are available; Inbox, knowledge bas
   - A command lark-cli does not have runs without a card, so lark-cli itself answers "unknown subcommand" (#10845). lark-cli prints the parent group's help for it: no `Risk:` line, a `Usage:` naming exactly the command without its last word, and an `Available Commands:` list without that word; all three must hold. That answer is cached like a risk level. A command that exists but prints no `Risk:` line, and a lark-cli that cannot run or fails, still get the card (not cached).
   - Output-only allowed directly: `--help`, `--version`, `--dry-run`, `schema`, `skills`, `whoami`, `doctor`, `auth status / check / scopes / list`, `event list / schema / status`;
     `lark-cli api` uses HTTP methods: GET / HEAD allowed, other methods follow the permission mode and action classification (method, path, `--data` on a confirmation card).
+    A call whose flags leave its command in doubt (an unknown short flag, or flags before the command that lark-cli pairs with other words) is refused in every mode (#53177).
   - For a gated message send or reply, the approval summary shows the conversation name (id when unavailable), the original sender and a short excerpt for a reply, topic status, and the outgoing text, rather than internal JSON fields such as `clientId` or `expectedSenderId`. `larkgate/larkgate_card_context.go` reads that metadata with read-only Lark CLI calls (1.5 s per call); if it cannot be read, the old method / path / body summary is kept, and no gate decision changes (#5776).
   - `auth qrcode <url>` only draws the URL as a QR code on the machine (lark-cli's own skills ask for one beside an authorization URL; #23263): `--ascii` runs directly, and so does `--output` when every output is a `.png` directly in `/tmp` (a new file or one of this user's) or in a private directory there, or a path `allow_local_download_paths` admits; any other output, an unknown flag, more than one URL or a remote runtime gets the card.
   - The gate still refuses login, logout and other authorization changes, the `config`, `profile` and `update` subcommands, and access to `~/.lark-cli/`. Selecting a profile with `--profile` leaves the command's read or write classification intact.
@@ -912,7 +913,8 @@ merges such a message into the turn with `turn/steer` ("Codex" below); a Claude 
   on `GET/PUT /api/v1/assistant`, stored as `assistant.interject_background` and initially false. The manager applies
   it to Assistant sends. Agent clients express the same preference or a one-message override with `steer` on
   `session.send` ([protocol.md](../protocol/protocol.md) "Follow-up delivery"). In a Codex Assistant chat, omitting
-  the field preserves the existing mid-turn merge. Explicit `false` queues the message instead.
+  the field preserves the existing mid-turn merge. Explicit `false` queues the message instead. So does omitting it
+  while earlier messages of the owner's wait there: the new one goes behind them, as the apps show it.
 - **While replying**, Codex can merge input into the running turn and Antigravity can steer an unchanged-option
   follow-up. The Assistant companion also receives a short context note while working. Ordinary Agent messages
   carry no Assistant note. Claude Code 2.1.139+ can move foreground work into the background. On other engines,
@@ -921,6 +923,12 @@ merges such a message into the turn with `turn/steer` ("Codex" below); a Claude 
 - **Waiting for a decision** takes precedence. A follow-up stays on the normal queue path while a question,
   approval, switch or compaction is pending. **Send now** on an already queued item (`session.queue.send_now`)
   remains a separate action.
+- **After Stop in a Codex chat**, messages still in its queue stay there, over a restart too. The owner's next
+  ordinary message goes behind them and sets the queue going again in the order it was sent, on the permission mode,
+  model and effort in effect now; its receipt says `queued`. A message that asks to go in at once (`steer: true`) and
+  **Send now** do what they always do. The node refuses Persona's own messages as `busy` meanwhile. The manager keeps
+  them, and a scheduled run waits as it does for a conversation that works (`node/assistant/codex_queue_resume.go`; what
+  Codex does is in `docs/lessons/agents.md`).
 - **Background work holding Antigravity's request** (#32474): when agy's turn is over but a background command keeps
   its request open, a message with other options cannot join it. The refusal says `reason: background_tasks` and the
   node lists the tasks. A Persona message is then kept by the hub and offers **Stop background tasks and send**; a
@@ -4095,7 +4103,7 @@ Unlike iOS, Android can switch the assistant machine. Warn "Memory and chat hist
 
 ## Tests
 
-Running them is in `docs/operations/testing.md`; the scheduler's tests are in `server/internal/assistant/schedule_test.go`
+Running them is in `docs/operations/testing.md`; the scheduler's tests are in `server/internal/assistant/schedule/integration/schedule_test.go`
 (`TestNextRun`, `TestParseWhen`, `TestScheduleAcrossHubRestart`), the app's in `AssistantScheduleTests`, `AssistantRoutinesModelTests`
 and the UI suite `AssistantProfileTests`, and the 2026-10-26 to 2026-10-30 measurements in `docs/archive/assistant/assistant-records.md`.
 

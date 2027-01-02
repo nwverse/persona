@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -582,8 +581,6 @@ func (createPageRoutines) Rule(context.Context, string, i18n.Lang) string { retu
 func (h createHost) newComponent() *Component {
 	return New(h, WithPageRoutines(func() PageRoutines { return createPageRoutines{} }))
 }
-
-func (createHost) BroadcastFeedItem(context.Context, string, assistantwire.FeedItem) {}
 
 func (createHost) ConversationEvent(context.Context, string, any) {}
 

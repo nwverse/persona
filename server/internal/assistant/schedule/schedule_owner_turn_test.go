@@ -111,6 +111,9 @@ func wireOwnerTurnHost(c *Component, h *ownerTurnHost) *Component {
 	c.humanSentFirstFn = h.HumanSentFirst
 	c.handedOverFn = h.HandedOver
 	c.isGuestFn = h.IsGuest
+	c.activeExternalWatchWakeFn = h.ActiveExternalWatchWake
+	c.isInboxAgentFn = h.IsInboxAgent
+	c.isInboxModelCallFn = h.IsInboxModelCall
 	return c
 }
 

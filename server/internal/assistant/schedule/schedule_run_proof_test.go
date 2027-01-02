@@ -192,7 +192,7 @@ func (h *proofNode) carriedSnapshot(session string) bool {
 
 func (h *proofNode) restart(t testing.TB) {
 	t.Helper()
-	h.c = NewWithFeatures(h, nil, nil, h.PushRoutine, WithTestPorts())
+	h.c = NewWithFeatures(h, nil, nil, h.PushRoutine, WithTestPorts(), h.wiredOptions())
 	h.c.lastTurnFn = h.LastTurnItems
 	if _, err := h.c.LockedSchedule(context.Background()); err != nil {
 		t.Fatal(err)

@@ -658,7 +658,9 @@ final class ChatStore {
     func applyNative(_ new: [Item], span: ItemSpan, backlog: Bool = false, hasMore: Bool? = nil, moreAfter: Bool = false,
                      fallback: Bool = false, authoritativeTail: Bool = false, batchMore: Bool = false) -> Gap {
         guard acceptsClearBoundary(span) else { return .none }
-        if warmingCachedTail, items.isEmpty, (span.from == 0 || span.from == nil) { cancelCachedFullHistoryLoad() }
+        let isTailPage = span.from == nil || (hasMore != nil && span.clearFloorSeq != nil)
+        let isLatestTail = Self.isLatestTailBacklog(backlog: backlog, hasMore: hasMore, span: span)
+        if warmingCachedTail, items.isEmpty, (span.from == 0 || isTailPage) { cancelCachedFullHistoryLoad() }
         adoptClearBoundary(span)
         let new = new.publicRefusals()
         if let floor = span.clearFloorSeq, let to = span.to, to == floor,
@@ -670,8 +672,6 @@ final class ChatStore {
             if !fallback, before != (history, covered, committedToSeq, self.hasMore, awaitsCacheBaseline) { scheduleSave() }
             newestArrived()
         }
-        let isTailPage = span.from == nil || (hasMore != nil && span.clearFloorSeq != nil)
-        let isLatestTail = Self.isLatestTailBacklog(backlog: backlog, hasMore: hasMore, span: span)
         if let pending = reloadingHistory {
             if let h = span.history, h != pending {
                 // Another history change arrived before the reload finished; re-target below.
@@ -1700,7 +1700,18 @@ final class ChatStore {
         self.hasMore = hasMore
         hasAuthoritativeStart = true
         if older.isEmpty {
-            if changed { scheduleSave() }
+            if changed {
+                if !rebuildScheduled {
+                    blocksWindow = makeBlocksWindow(
+                        items: self.items,
+                        hasMore: self.hasMore,
+                        loadedOnce: self.loadedOnce,
+                        anchored: self.anchored,
+                        partial: self.partial
+                    )
+                }
+                scheduleSave()
+            }
             return
         }
         mergeNative(older)

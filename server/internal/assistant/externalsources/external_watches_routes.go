@@ -262,7 +262,7 @@ func (c *Component) externalWatchSpaceLabel(ctx context.Context, l i18n.Lang, sp
 	if space == identity.SpaceHealth {
 		return i18n.T(l, "assistant-external_watches.space_health")
 	}
-	if title, ok := c.host.TrackTitle(ctx, space); ok && strings.TrimSpace(title) != "" {
+	if title, ok := c.trackTitle(ctx, space); ok && strings.TrimSpace(title) != "" {
 		return strings.TrimSpace(title)
 	}
 	return humanizeWatchSlug(space)

@@ -142,13 +142,8 @@ type memoryDreamPorts struct {
 	Binding               func(ctx context.Context) memorydream.Binding
 	ConversationAvailable func(ctx context.Context, machine, id string) (error, bool)
 	HistorySession        func(ctx context.Context, machine, sid string) (proto.Session, bool, bool)
-	InboxConfig           func(ctx context.Context, cache bool) (assistantwire.InboxConfig, error)
 	KBWriteFacts          func(ctx context.Context, text, session string) (bool, bool, bool, bool, string)
-	OriginMachineRow      func(ctx context.Context, machine, session string) (proto.Session, bool, bool, string, bool, error)
-	OriginRecord          func(ctx context.Context, session string, vis *assistantwire.InboxVisibilityConfig) (bool, string, string, bool, bool, bool)
 	OriginSpace           func(ctx context.Context, session string, direction func(string) string) (string, string, string)
-	OriginPolicy          func(ctx context.Context, session string) (bool, string, bool, error)
-	ReadNotedSpaces       func(ctx context.Context, ids []string) (map[string]string, error)
 }
 
 // NewMemoryDream constructs memory dreaming on the root's narrow ports. Required platform and root ports are
@@ -165,13 +160,8 @@ func requireMemoryDreamPorts(base platform.Base, routes platform.Routes, p Memor
 		portCheck{"Binding", p.Binding != nil},
 		portCheck{"ConversationAvailable", p.ConversationAvailable != nil},
 		portCheck{"HistorySession", p.HistorySession != nil},
-		portCheck{"InboxConfig", p.InboxConfig != nil},
 		portCheck{"KBWriteFacts", p.KBWriteFacts != nil},
-		portCheck{"OriginMachineRow", p.OriginMachineRow != nil},
-		portCheck{"OriginRecord", p.OriginRecord != nil},
 		portCheck{"OriginSpace", p.OriginSpace != nil},
-		portCheck{"OriginPolicy", p.OriginPolicy != nil},
-		portCheck{"ReadNotedSpaces", p.ReadNotedSpaces != nil},
 	)
 }
 
@@ -192,26 +182,11 @@ func (h memoryDreamHost) ConversationAvailable(ctx context.Context, machine, id 
 func (h memoryDreamHost) HistorySession(ctx context.Context, machine, sid string) (proto.Session, bool, bool) {
 	return h.memoryDreamPorts.HistorySession(ctx, machine, sid)
 }
-func (h memoryDreamHost) InboxConfig(ctx context.Context, cache bool) (assistantwire.InboxConfig, error) {
-	return h.memoryDreamPorts.InboxConfig(ctx, cache)
-}
 func (h memoryDreamHost) KBWriteFacts(ctx context.Context, text, session string) (bool, bool, bool, bool, string) {
 	return h.memoryDreamPorts.KBWriteFacts(ctx, text, session)
 }
-func (h memoryDreamHost) OriginMachineRow(ctx context.Context, machine, session string) (proto.Session, bool, bool, string, bool, error) {
-	return h.memoryDreamPorts.OriginMachineRow(ctx, machine, session)
-}
-func (h memoryDreamHost) OriginRecord(ctx context.Context, session string, vis *assistantwire.InboxVisibilityConfig) (bool, string, string, bool, bool, bool) {
-	return h.memoryDreamPorts.OriginRecord(ctx, session, vis)
-}
 func (h memoryDreamHost) OriginSpace(ctx context.Context, session string, direction func(string) string) (string, string, string) {
 	return h.memoryDreamPorts.OriginSpace(ctx, session, direction)
-}
-func (h memoryDreamHost) OriginPolicy(ctx context.Context, session string) (bool, string, bool, error) {
-	return h.memoryDreamPorts.OriginPolicy(ctx, session)
-}
-func (h memoryDreamHost) ReadNotedSpaces(ctx context.Context, ids []string) (map[string]string, error) {
-	return h.memoryDreamPorts.ReadNotedSpaces(ctx, ids)
 }
 
 // RegisterWorkouts registers workout upload routes. It is called only while the Health module is enabled, matching

@@ -916,6 +916,19 @@ Core Tasks shares the view cache with legacy To-dos (#19908). A legacy list read
 entry after a Core list read. Decide task membership in the shared projection so each path fingerprints the same set
 for `/api/v1/tasks/revision`. Keep the legacy view and its wake deadline for every row.
 
+## Anything minted into a page's bytes must be stable for an unchanged list (#53238)
+
+`GET /api/v1/tasks` pins its snapshot for `next_cursor` whenever the list is longer than one page, and the pin token is
+part of the page bytes, so part of its ETag. A sequential token re-minted after the 30 s `CursorSnapshotTTL` gave an
+unchanged list a new ETag on the next rebuild: the apps downloaded the same 2,567 rows again instead of getting 304,
+and the early validator recorded the new tag. A token is now derived from the process salt, query, language and
+content key (`cursorSnapshotStore.tokenFor`), so the same content keeps the same bytes. Check any per-response value
+(tokens, timestamps, counters) that reaches a body the same way. A list build runs every step once per row: a
+`Book.Now` there deep-copies each row's supervision and reviews (ask `Book.ClosedForGoodNow` for the flag), a
+`keep` wrapper that is never nil makes a selection grow its result row by row, and a callback that takes a
+`listedTodo` by value copies 1.2 KB per call. Benchmark at production scale on Postgres (`BenchmarkTaskListScale` in
+`todolist/integration`): without a store the list caches are skipped and the numbers mean nothing.
+
 ## Disable ToolSearch per server, not for the whole assistant process (#5838)
 
 Setting `ENABLE_TOOL_SEARCH=false` for Persona's assistant also forced every claude.ai connector's tools into each request (one connector alone was hundreds of tools and most of the context), causing repeated compaction. Never set it to false on Anthropic's own API (behind a gateway it is the right value: #10365, below). `personad mcp` marks only Persona tools with `_meta: {"anthropic/alwaysLoad": true}` when `PERSONA_ASSISTANT=1` (since #7317 only those the manager did not defer), and other servers keep Claude Code's normal deferred loading. The assistant's processes carry `ENABLE_TOOL_SEARCH=true` instead (#7317, below), which keeps that deferral. A regression test checks both the metadata and the process environment.
@@ -1325,6 +1338,14 @@ The short list was not enough (#11193): `calendar +agenda` still went to the pho
 nothing, a command named as a read also counts as one (`larkCLINamedRead`): a shortcut whose name is, ends in or (get /
 list only) starts with fetch, agenda, search, list, get or mget, and a generated method named list, get, search, mget or
 batch_get. Every other name, sends, replies, reactions, create and update included, stays a write.
+
+## lark-cli reads its flags twice, and the two readings differ (#53177)
+
+Cobra first looks for the command, knowing no switches: every bare `--name` or `-x` skips the next word, and a cluster
+such as `-ho` skips none. pflag then parses the flags for that command, and there `-ho out` does take `out`. So
+`-ho api out GET /x`, `-h -o api out GET /x` and `-h GET api /x` all run `api GET /x`. A parser that follows only pflag
+reads another route and misses its deny rule. Returning "unclassified" is not a refusal either: Full access lets such a
+call run, so the gate must return a deny reason. Check a new form against the real binary with `--dry-run`, offline.
 
 ## One `$?` in a literal loop made its lark-cli reads writes (#11193)
 

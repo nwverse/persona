@@ -238,21 +238,8 @@ type branchesHost struct {
 
 func (h *branchesHost) Store() platform.Store                                     { return h.c.store }
 func (h *branchesHost) DeviceLayer() ports.Devices                                { return h.c.remote.(managed).d }
-func (*branchesHost) IsMain(context.Context, string, string) bool                 { return true }
-func (*branchesHost) CachedFeed(string, []proto.FeedID) []assistantwire.FeedItem  { return nil }
 func (*branchesHost) ConversationAvailable(context.Context, string, string) error { return nil }
-func (*branchesHost) HiddenFromExtension(context.Context, string) bool            { return false }
-func (*branchesHost) PresentFeed(context.Context, []assistantwire.FeedItem)       {}
 func (*branchesHost) Refusal(context.Context, string) error                       { return nil }
-func (*branchesHost) Supervises(context.Context, string) bool                     { return false }
-func (h *branchesHost) SupersedeQuotes(_ context.Context, _ string, ids []string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.quotes = append(h.quotes, ids...)
-}
-func (h *branchesHost) RawFeed(context.Context, string, time.Time) ([]assistantwire.FeedItem, error) {
-	return h.feeds, nil
-}
 func (*branchesHost) HistoryAnswer(context.Context, string, string, json.RawMessage) (json.RawMessage, bool, error) {
 	return nil, false, nil
 }
@@ -266,11 +253,26 @@ func (*branchesHost) ReadPhysical(context.Context, string, string, any) (json.Ra
 	return nil, nil
 }
 
+func (h *branchesHost) branchOptions() []logicalhistory.Option {
+	return []logicalhistory.Option{
+		logicalhistory.WithConversationRoles(func(context.Context, string, string) bool { return true }, nil),
+		logicalhistory.WithSupersedeQuotes(func(_ context.Context, _ string, ids []string) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.quotes = append(h.quotes, ids...)
+		}),
+		logicalhistory.WithBranchFeed(nil, func(context.Context, string, time.Time) ([]assistantwire.FeedItem, error) {
+			return h.feeds, nil
+		}, nil),
+	}
+}
+
 // rewindKept rewinds c through the manager's branches, and returns the one it kept with the ids of its items.
 func (h *branchesHost) rewindKept(params string) (br *db.ConversationBranch, ids []string) {
 	t := h.c.t
 	t.Helper()
-	out, err := logicalhistory.New(h, logicalhistory.WithDeviceServices(h)).Rewind(t.Context(), machine, devicewire.NodeCall{MachineID: machine, Method: assistantwire.DeviceSessionRewind,
+	opts := append([]logicalhistory.Option{logicalhistory.WithDeviceServices(h)}, h.branchOptions()...)
+	out, err := logicalhistory.New(h, opts...).Rewind(t.Context(), machine, devicewire.NodeCall{MachineID: machine, Method: assistantwire.DeviceSessionRewind,
 		Params: json.RawMessage(`{"session_id":"` + conversation + `","restore":"conversation","reason":"rewind",` + params + `}`)})
 	if err != nil {
 		t.Fatal(err)

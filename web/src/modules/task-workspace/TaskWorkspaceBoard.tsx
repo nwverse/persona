@@ -55,7 +55,7 @@ import {
 import { settingsFieldClass } from "../../views/settings/SettingsParts";
 import { useTasksRailCollapsed, useTasksSplitWidth } from "../../views/tasks/tasks-split-layout";
 import { taskRowHover } from "../../views/tasks/TaskRowHover";
-import { TasksViewSwitcher } from "../../views/tasks/TasksViewSwitcher";
+import { chooseTasksViewMode, TasksViewSwitcher } from "../../views/tasks/TasksViewSwitcher";
 import {
   buildDirectionGroupMap,
   directionGroupCapsuleStyle,
@@ -1813,6 +1813,7 @@ export function TaskWorkspaceBoard({
                   mode="workspace"
                   onChange={(next) => {
                     if (next === "basic") onSwitchToBasic();
+                    else if (next === "request") chooseTasksViewMode("request");
                   }}
                 />
                 <IconButton icon="retry" size={26} iconSize={14} label={t("task-workspace.refresh")} onClick={handleRefresh} />

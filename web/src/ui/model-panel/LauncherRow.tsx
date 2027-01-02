@@ -3,6 +3,7 @@ import { t } from "../../i18n";
 import { agentName } from "../../lib/agent-kind";
 import { modelCount, type PanelProvider, type PanelState } from "../../lib/model-panel";
 import { weeklyQuota, quotaReset, type LauncherQuotaAnswer } from "../../lib/quota";
+import { maskUsageAccountText, useUsageAccountsHidden } from "../../lib/usage-account-mask";
 import { cx } from "../atoms";
 import { Icon } from "../icons";
 import { DirectApiTag } from "./DirectApiTag";
@@ -38,6 +39,7 @@ export function LauncherRow({
   onHide?: () => void;
 }) {
   const quota = isAgyAccount(p.id) ? undefined : weeklyQuota(answer);
+  const accountsHidden = useUsageAccountsHidden();
   const current = state.current?.provider === p.id;
   const direct = isDirectApiEngine(p.engine, p.direct);
   const why = product ? undefined : p.unavailable || p.locked;
@@ -58,7 +60,7 @@ export function LauncherRow({
   const quotaText = quota
     ? [
         t("ui-modelpanel.weekly_left", {
-          label: quota.window.label,
+          label: maskUsageAccountText(quota.window.label, accountsHidden),
           percent: quota.remaining,
         }),
         quotaReset(quota.window.resets_at ?? ""),

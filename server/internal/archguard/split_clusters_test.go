@@ -559,6 +559,48 @@ var movedClusters = []struct {
 		"ClaimHeldOperation", "SettleHeldOperation", "SettleHeldTry", "DeleteHeldTry",
 		"RetryHeldOperation", "DeleteUnsureHeld", "RenewHeldOperation", "DeleteHeldOperation",
 	}},
+	// Artifact provenance version chains and staged automated writes (#34788, #53321): extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d) and package-level db.CheckProjectionWriterTx /
+	// db.VerifyWriterLease helpers.
+	{"db", "assistant/memorycontrols/provenance/provenancestore", []string{"artifact_provenance.go"}, []string{
+		"ArtifactTextSnapshotMaxBytes", "ArtifactSkillArchiveMaxRawBytes", "ArtifactSkillSnapshotMaxBytes",
+		"ErrArtifactProvenanceNotFound", "ErrArtifactVersionConflict", "ErrArtifactContentTooLarge",
+		"ErrArtifactDigestMismatch", "ErrArtifactStagedAlreadyDecided", "ErrArtifactInvalidInput",
+		"ArtifactProvenanceAppend", "ArtifactProvenanceFilter", "ArtifactProvenanceStageCreate",
+		"ArtifactContentDigest",
+		"AppendArtifactProvenanceVersion", "EraseArtifactHistory",
+		"LatestArtifactProvenanceVersion", "GetArtifactProvenanceVersion",
+		"ListArtifactProvenanceArtifacts", "ListArtifactProvenanceHistory",
+		"CreateArtifactProvenanceStaged", "GetArtifactProvenanceStaged", "ListArtifactProvenanceStaged",
+		"DecideArtifactProvenanceStaged", "ApproveAndAppendArtifactProvenanceStaged",
+	}},
+	// Overview direction question outline persistence (#34788, #53267): extracted out of internal/db
+	// onto db.Executor / db.NewExecutor(d).
+	{"db", "assistant/overviewoutline/outlinestore", []string{"overview_outline.go"}, []string{
+		"OutlineNodeRow", "OutlinePromptConfigRow",
+		"ErrOutlineNodeNotFound", "ErrInvalidOutlineNode", "ErrOutlineNodeProtected",
+		"ListOutlineNodes", "GetOutlineNode", "GetOutlineNodeBySourceKey",
+		"InsertOutlineNode", "EditOutlineNode", "UpdateOutlineNodeAuto",
+		"SetOutlineSubtreeCleared", "ClearReadOutlineNodes",
+		"GetOutlinePromptConfig", "PutOutlinePromptConfig", "DeleteOutlinePromptConfig",
+	}},
+	// Space document persistence (#34788, #53283): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d).
+	{"db", "assistant/spacestore/spacedocstore", []string{"space_docs.go"}, []string{
+		"SpaceDoc", "ErrSpaceDocChanged", "ErrSpaceDocProvisional",
+		"InitSpaceDoc", "ChangeSpaceDoc", "MergeSpaceDoc",
+		"MarkSpaceSynced", "SpaceNodeSync", "SpaceDocHistory",
+		"ProvisionalSpaces", "RotateSpaceEpoch",
+	}},
+	// Phone write queue persistence (#34788, #53461): extracted out of internal/db onto db.Executor /
+	// db.NewExecutor(d) and removed from hub.Store.
+	{"db", "hub/phonewrite/phonewritestore", []string{"phone_write_queue.go"}, []string{
+		"PhoneWritePendingLimit", "PhoneWriteHistoryLimit", "PhoneWriteArgsLimit",
+		"PhoneWriteResultLimit", "PhoneWriteRetention",
+		"ErrPhoneWriteQueueFull", "PhoneWrite",
+		"FindQueuedPhoneWrite", "EnqueuePhoneWrite", "PhoneWrites", "QueuedPhoneWrites",
+		"ClaimPhoneWrite", "FinishPhoneWrite", "CancelPhoneWrite", "RecoverPhoneWrites",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

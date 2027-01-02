@@ -202,6 +202,18 @@ export function hostTodoPush(input) {
   return project(12, 'todo_push', input);
 }
 
+export function hostPeopleLookupBounds(input) {
+  return project(12, 'people_lookup_bounds', input);
+}
+
+export function hostMainChatBackground(input) {
+  return project(12, 'main_chat_background', input);
+}
+
+export function hostOnboardPresets(input) {
+  return project(12, 'onboard_presets', input);
+}
+
 export function hostLookColors(rgba) {
   if (!(rgba instanceof Uint8Array)) throw new TypeError('expected straight RGBA8');
   return send(15, rgba);
@@ -253,6 +265,18 @@ export function hostPrefScope(input) {
 
 export function hostFileTypesExt(input) {
   return project(12, 'file_types_ext', input);
+}
+
+export function hostPreviewHandoff(input) {
+  return project(12, 'preview_handoff', input);
+}
+
+export function hostPlanContinuation(input) {
+  return project(12, 'plan_continuation', input);
+}
+
+export function hostPersonaCards(input) {
+  return project(12, 'persona_cards', input);
 }
 
 export function hostFileTypes(head) {

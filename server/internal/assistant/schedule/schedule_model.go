@@ -30,18 +30,26 @@ func (c *Component) HasOwnModel(ctx context.Context, t Task) (bool, error) {
 	if t.Tier != "" {
 		return true, nil
 	}
-	record, err := c.host.Models().ModelRecord(ctx, "task."+t.ID)
+	m := c.modelsComp()
+	if m == nil {
+		return false, errModelsUnavailable
+	}
+	record, err := m.ModelRecord(ctx, "task."+t.ID)
 	if err != nil || record.Binding != (assistantwire.ModelBinding{}) {
 		return record.Binding != (assistantwire.ModelBinding{}), err
 	}
-	def, err := c.host.Models().ModelRecord(ctx, models.TaskDefaultPurpose(t.ID))
+	def, err := m.ModelRecord(ctx, models.TaskDefaultPurpose(t.ID))
 	return def.Binding != (assistantwire.ModelBinding{}), err
 }
 
 // withDefaultLauncher notes for t's start that its launcher is the owner's default for scheduled tasks, where t names nothing
 // of its own. A record with a model or an effort alone counts as named: the launcher saved with it does not say who chose it.
 func (c *Component) withDefaultLauncher(ctx context.Context, t Task) context.Context {
-	record, err := c.host.Models().ModelRecord(ctx, "task."+t.ID)
+	m := c.modelsComp()
+	if m == nil {
+		return ctx
+	}
+	record, err := m.ModelRecord(ctx, "task."+t.ID)
 	if err != nil || t.Tier != "" || record.Pool != "" || record.Binding != (assistantwire.ModelBinding{}) {
 		return ctx
 	}
@@ -65,7 +73,14 @@ func (c *Component) KeepsFollowupModel(ctx context.Context, machine, sid string,
 // FollowupKeepsModel covers task conversations created before pick seeding. The task identifies
 // the exception to following defaults. The session supplies what actually ran, even after a task edit.
 func (c *Component) FollowupKeepsModel(ctx context.Context, machine, sid string, msg *proto.MessageSource) (bool, error) {
-	if msg == nil || msg.Kind != proto.SourceFollowup || c.host.Models().FollowsDefaults(ctx, machine, sid) {
+	if msg == nil || msg.Kind != proto.SourceFollowup {
+		return false, nil
+	}
+	m := c.modelsComp()
+	if m == nil {
+		return false, errModelsUnavailable
+	}
+	if m.FollowsDefaults(ctx, machine, sid) {
 		return false, nil
 	}
 	sc, err := c.LockedSchedule(ctx)
@@ -86,8 +101,14 @@ func (c *Component) FollowupKeepsModel(ctx context.Context, machine, sid string,
 // Check before validation, which includes configured launchers even when hidden.
 func (c *Component) checkTaskLauncherEdit(ctx context.Context, provider, saved, inherited string) error {
 	name, ok := strings.CutPrefix(provider, "launcher.")
-	if ok && provider != cmp.Or(saved, inherited) && slices.Contains(c.host.Models().HiddenLaunchers(ctx), name) {
-		return i18n.Err("assistant-models.err_provider_missing")
+	if ok && provider != cmp.Or(saved, inherited) {
+		m := c.modelsComp()
+		if m == nil {
+			return errModelsUnavailable
+		}
+		if slices.Contains(m.HiddenLaunchers(ctx), name) {
+			return i18n.Err("assistant-models.err_provider_missing")
+		}
 	}
 	return nil
 }
@@ -106,7 +127,10 @@ func (c *Component) taskModel(ctx context.Context, taskID string, launcher, mode
 	}
 	ctx = models.WithSettingsMemo(ctx)
 	id := "task." + taskID
-	m := c.host.Models()
+	m := c.modelsComp()
+	if m == nil {
+		return assistantwire.ModelBinding{}, errModelsUnavailable
+	}
 	if save {
 		// Snapshot the revision in the request memo. Provider discovery and
 		// validation below must leave the writer free while the node answers.
@@ -243,20 +267,28 @@ func (c *Component) validateDraftTaskModel(ctx context.Context, machine string, 
 	if err := c.checkTaskLauncherPurpose(ctx, machine, b.Provider); err != nil {
 		return err
 	}
-	return c.host.Models().ValidateLauncherModel(models.WithLauncherPurpose(ctx, "assistant"), machine, b)
+	m := c.modelsComp()
+	if m == nil {
+		return errModelsUnavailable
+	}
+	return m.ValidateLauncherModel(models.WithLauncherPurpose(ctx, "assistant"), machine, b)
 }
 
 // forgetTaskModel makes a deleted task's override inert, so a later task that happened to get the same id does not
 // inherit it. Best effort: a task without a record writes nothing.
 func (c *Component) forgetTaskModel(ctx context.Context, taskID string) {
+	m := c.modelsComp()
+	if m == nil {
+		return
+	}
 	id := "task." + taskID
-	c.host.Models().LockModels()
-	defer c.host.Models().UnlockModels()
-	r, err := c.host.Models().ModelRecord(ctx, id)
+	m.LockModels()
+	defer m.UnlockModels()
+	r, err := m.ModelRecord(ctx, id)
 	if err != nil || (r.Revision == 0 && r.Binding == (assistantwire.ModelBinding{})) {
 		return
 	}
-	if err := c.host.Models().SaveModelRecord(ctx, id, r.Revision, assistantwire.ModelBinding{}); err != nil {
+	if err := m.SaveModelRecord(ctx, id, r.Revision, assistantwire.ModelBinding{}); err != nil {
 		c.host.Logf("task %s: clear its model configuration: %v", taskID, err)
 	}
 }

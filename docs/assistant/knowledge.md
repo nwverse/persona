@@ -378,9 +378,47 @@ Invalid values fall back to normal with an archive-lane warning.
 
 Heavy disk work also coordinates with host tools that load the same disk, such as a scheduled backup of the data directory (#39909).
 Before it touches the disk, it takes the data directory's heavy-disk lock (`<data dir>/.heavy-disk.lock`, or the path in
-`PERSONA_HEAVY_DISK_LOCK`) with `flock(2)` `LOCK_EX | LOCK_NB`. This covers the one-time open maintenance, the archive lane's
-full-archive scan (compression, project rewrites, finished projects), recording retention, the daily prune, the index lane and the
-`kb/stats` entry-count scan and disk walk. A host tool takes the same lock on the same file. Persona never truncates, renames, recreates or removes the file,
+`PERSONA_HEAVY_DISK_LOCK`) with `flock(2)` `LOCK_EX | LOCK_NB`. Compression and project upkeep use admission followed by
+separate disk phases: context-aware candidate scans and local publication reacquire the lock without waiting, with a five-second
+cooperative budget. Prompt preparation, model calls, project busy queries, deduplication, Moments linking and remote index callbacks
+hold no disk claim. Project calls retain their six-minute model budget; chat compression retains three minutes, deduplication two
+minutes and Moments linking three minutes. Person-note index mirrors are collected immediately after each local note write and published after disk and mutation locks end, even if the later chat write fails or is rejected; derived person scores use the same cancelable index path. Disk admission errors, including a phase deadline with a healthy parent context, leave project refresh due without model-failure backoff. Mid-phase host contention emits the same deduplicated `reason=lock_held` yield log as admission.
+
+Caller cancellation propagates to each model call and the project busy query (at most
+five seconds). Project and chat index publication also carries the caller context with a five-second cap per index call.
+Chat publication ends the disk phase and cancels its timer before derived work; queued index snapshots run only after
+its apply/chat and purge-policy locks are released, so a slow mirror does not block live message ingestion.
+Scan cancellation and deadlines retain their disk-phase classification. Candidate scans retain an in-memory ID snapshot
+and next unread position across a phase deadline. Completed prefix candidates remain usable with a healthy caller;
+subsequent rounds resume at the unread tail, including when the prefix has no due work. A new cycle observes new IDs,
+and purge epoch changes discard the cursor. Project finishing independently reacquires a scan phase and a phase for
+each local status publication, rereading current state under the metadata lock; host deferral stays due. A deferred chat commit stops further model calls
+in that round. Failed full scans emit deduplicated phase diagnostics and wait for the normal scan interval instead of
+immediately repeating the same full scan. A canceled project-busy query skips the project-finishing scan.
+
+A host job that wins the lock during inference defers publication: projects stay dirty, chat messages stay pending, and the scan
+stays due without a model-failure backoff. A project commit still compares the frozen metadata and evidence under the metadata lock;
+compression rereads live chat metadata under the apply/chat locks, preserving newly arrived messages. Atomic local writes already
+admitted finish together before observers run. The disk budget is cooperative: it is checked between scan files and before admitting
+a commit, and never unlocks underneath a filesystem operation already in the kernel. It is not a hard deadline for a stalled syscall.
+
+Startup maintenance rechecks host exclusion between every pass. Pure local startup passes retain their admitted cooperative session and the caller context until that pass completes;
+they have no five-second phase deadline, since an interrupted one-time full scan has no resumable cursor. Compression
+retag/backoff maintenance takes disk phases; mixed startup passes release admission before index callbacks.
+Opt-in ContextBackend notifications from these local writes are queued through the existing store deferral mechanism.
+Compression, project commits, pure startup passes and local disk steps flush SPI callbacks only after disk claims and
+mutation locks release. Context-aware mutations capture their caller context on each queued event, with a fresh
+five-second budget per backend call. Legacy queued events use an independent background context with the same cap;
+the final flusher never applies its context to another writer's events. Direct legacy callbacks keep their existing
+context behavior. BlobCodec reads and sealed writes remain on the local
+persistence paths, including compression and project summary publication.
+Recording retention and the daily prune check host exclusion before admission, then release the claim: these mixed
+operations contain index or provider callbacks and use their existing store mutation locks for consistency. Admission
+is not a reservation for their entire run; host work can begin after admission. Derived person-file updates still use
+store mutation locks after the primary chat disk phase; splitting retention and derived writes into smaller publication
+units remains follow-up work and is not claimed as complete disk exclusion. The pure disk index lane, summary receipt scan and
+`kb/stats` entry-count scan and disk walk continue to hold their cooperative sessions and release at yield boundaries. A host tool
+takes the same lock on the same file. Persona never truncates, renames, recreates or removes the file,
 and never changes its mode, because both sides must lock the same inode; an existing read-only file owned by the same user is enough.
 Taking the lock never waits. When another process holds it, the step stays due, logs one
 `kb: heavy-disk: step=<step> action=yield reason=lock_held` line, and retries in a later round. The index update, count scan and disk walk give

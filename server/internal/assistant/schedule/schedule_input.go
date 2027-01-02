@@ -137,7 +137,11 @@ func (s *Component) taskInputExecution(ctx context.Context, t Task, record *mode
 			}
 			sourceCwd = canonical.Cwd
 		}
-		params, err := s.taskSourceParams(ctx, t, "", sourceCwd, s.host.Models().RequestCtxLang(ctx))
+		lang := s.host.Lang(ctx)
+		if m := s.modelsComp(); m != nil {
+			lang = m.RequestCtxLang(ctx)
+		}
+		params, err := s.taskSourceParams(ctx, t, "", sourceCwd, lang)
 		if err != nil {
 			return TaskInputTarget{}, err
 		}
@@ -147,7 +151,11 @@ func (s *Component) taskInputExecution(ctx context.Context, t Task, record *mode
 			profile: profile, strict: params["task_execution"] == true}, nil
 	}
 	if record == nil {
-		stored, err := s.host.Models().ModelRecord(ctx, "task."+t.ID)
+		m := s.modelsComp()
+		if m == nil {
+			return TaskInputTarget{}, errModelsUnavailable
+		}
+		stored, err := m.ModelRecord(ctx, "task."+t.ID)
 		if err != nil {
 			return TaskInputTarget{}, err
 		}
@@ -274,7 +282,7 @@ func (c *Component) CheckTaskContent(ctx context.Context, ex TaskInputTarget, pr
 	}
 	if ex.Session != "" {
 		params["session_id"] = ex.Session
-		if origin, known := c.host.ManagerOriginDecision(ctx, ex.MachineID, ex.Session, "", false); known {
+		if origin, known := c.managerOriginDecision(ctx, ex.MachineID, ex.Session, "", false); known {
 			params["origin"], params["origin_known"] = origin, true
 		}
 	}

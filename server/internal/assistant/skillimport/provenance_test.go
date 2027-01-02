@@ -16,12 +16,12 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance/provenancestore"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -46,7 +46,7 @@ func newSkillProvStore(base platform.Store) *skillProvStore {
 
 func (s *skillProvStore) VerifyWriterLease(context.Context) error { return nil }
 
-func (s *skillProvStore) AppendArtifactProvenanceVersion(_ context.Context, in db.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceVersion, error) {
+func (s *skillProvStore) AppendArtifactProvenanceVersion(_ context.Context, in provenancestore.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceVersion, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	list := s.versions[in.ArtifactID]
@@ -60,7 +60,7 @@ func (s *skillProvStore) AppendArtifactProvenanceVersion(_ context.Context, in d
 		PinnedOwner:   in.PinnedOwner || in.Source.IsOwner(),
 		Author:        in.Author,
 		MachineID:     in.MachineID,
-		ContentDigest: db.ArtifactContentDigest(in.ContentText),
+		ContentDigest: provenancestore.ArtifactContentDigest(in.ContentText),
 		ContentText:   in.ContentText,
 	}
 	s.versions[in.ArtifactID] = append(list, v)
@@ -71,20 +71,20 @@ func (s *skillProvStore) LatestArtifactProvenanceVersion(_ context.Context, id a
 	defer s.mu.Unlock()
 	list := s.versions[id]
 	if len(list) == 0 {
-		return assistantwire.ArtifactProvenanceVersion{}, db.ErrArtifactProvenanceNotFound
+		return assistantwire.ArtifactProvenanceVersion{}, provenancestore.ErrArtifactProvenanceNotFound
 	}
 	return list[len(list)-1], nil
 }
 func (s *skillProvStore) GetArtifactProvenanceVersion(context.Context, assistantwire.ProvenanceArtifactID, int64) (assistantwire.ArtifactProvenanceVersion, error) {
-	return assistantwire.ArtifactProvenanceVersion{}, db.ErrArtifactProvenanceNotFound
+	return assistantwire.ArtifactProvenanceVersion{}, provenancestore.ErrArtifactProvenanceNotFound
 }
-func (s *skillProvStore) ListArtifactProvenanceArtifacts(context.Context, db.ArtifactProvenanceFilter) ([]assistantwire.ArtifactProvenanceVersion, error) {
+func (s *skillProvStore) ListArtifactProvenanceArtifacts(context.Context, provenancestore.ArtifactProvenanceFilter) ([]assistantwire.ArtifactProvenanceVersion, error) {
 	return nil, nil
 }
 func (s *skillProvStore) ListArtifactProvenanceHistory(context.Context, assistantwire.ProvenanceArtifactID, int) ([]assistantwire.ArtifactProvenanceVersion, error) {
 	return nil, nil
 }
-func (s *skillProvStore) CreateArtifactProvenanceStaged(_ context.Context, in db.ArtifactProvenanceStageCreate) (assistantwire.ArtifactProvenanceStaged, error) {
+func (s *skillProvStore) CreateArtifactProvenanceStaged(_ context.Context, in provenancestore.ArtifactProvenanceStageCreate) (assistantwire.ArtifactProvenanceStaged, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := assistantwire.ArtifactProvenanceStaged{
@@ -96,7 +96,7 @@ func (s *skillProvStore) CreateArtifactProvenanceStaged(_ context.Context, in db
 		Source:          in.Source,
 		BaseVersion:     in.BaseVersion,
 		BaseDigest:      in.BaseDigest,
-		ProposedDigest:  db.ArtifactContentDigest(in.ProposedContent),
+		ProposedDigest:  provenancestore.ArtifactContentDigest(in.ProposedContent),
 		ProposedContent: in.ProposedContent,
 		Author:          in.Author,
 		Status:          assistantwire.ProvenanceStagePending,
@@ -109,7 +109,7 @@ func (s *skillProvStore) GetArtifactProvenanceStaged(_ context.Context, id assis
 	defer s.mu.Unlock()
 	st, ok := s.staged[id]
 	if !ok {
-		return assistantwire.ArtifactProvenanceStaged{}, db.ErrArtifactProvenanceNotFound
+		return assistantwire.ArtifactProvenanceStaged{}, provenancestore.ErrArtifactProvenanceNotFound
 	}
 	return st, nil
 }
@@ -117,10 +117,10 @@ func (s *skillProvStore) ListArtifactProvenanceStaged(context.Context, assistant
 	return nil, nil
 }
 func (s *skillProvStore) DecideArtifactProvenanceStaged(context.Context, assistantwire.ProvenanceStageID, assistantwire.ProvenanceStageStatus, assistantwire.ProvenanceStageStatus, string) (assistantwire.ArtifactProvenanceStaged, error) {
-	return assistantwire.ArtifactProvenanceStaged{}, db.ErrArtifactProvenanceNotFound
+	return assistantwire.ArtifactProvenanceStaged{}, provenancestore.ErrArtifactProvenanceNotFound
 }
-func (s *skillProvStore) ApproveAndAppendArtifactProvenanceStaged(context.Context, assistantwire.ProvenanceStageID, string, db.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceStaged, assistantwire.ArtifactProvenanceVersion, error) {
-	return assistantwire.ArtifactProvenanceStaged{}, assistantwire.ArtifactProvenanceVersion{}, db.ErrArtifactProvenanceNotFound
+func (s *skillProvStore) ApproveAndAppendArtifactProvenanceStaged(context.Context, assistantwire.ProvenanceStageID, string, provenancestore.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceStaged, assistantwire.ArtifactProvenanceVersion, error) {
+	return assistantwire.ArtifactProvenanceStaged{}, assistantwire.ArtifactProvenanceVersion{}, provenancestore.ErrArtifactProvenanceNotFound
 }
 
 type skillProvHost struct {

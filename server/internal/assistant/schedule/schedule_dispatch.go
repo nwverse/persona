@@ -521,7 +521,7 @@ func (s *Component) recordRecoveredDispatchRun(ctx context.Context, r ScheduleRu
 		cancel()
 	}
 	sc.Mu.Unlock()
-	s.host.SnapshotOld()
+	s.snapshotOld()
 	s.BroadcastSchedule()
 	if saveErr != nil {
 		return false, saveErr

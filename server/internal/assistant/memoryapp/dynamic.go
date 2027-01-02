@@ -129,7 +129,8 @@ func (s Scene) matches(entries []Entry, dedup *memrecall.TurnDedup, norm func(st
 
 // Dynamic keeps a single per-turn budget across topic, entity and style lines.
 func (s Scene) Dynamic(entries []Entry, lang string, limit int, dedup *memrecall.TurnDedup, norm func(string) string, tail func(Entry) string, styles func() []string) (string, []proto.AssistantEntry) {
-	return s.DynamicWithRecall(memrecall.UnifiedRecallOutcome{}, entries, lang, limit, dedup, norm, tail, styles)
+	section, sent, _ := s.DynamicWithRecall(memrecall.UnifiedRecallOutcome{}, entries, lang, limit, dedup, norm, tail, styles)
+	return section, sent
 }
 
 // ApplyTurnProvenance marks non-owner supervision, scheduled, or automated turn
@@ -246,19 +247,20 @@ func hasUnclosedLeadingContext(s string) bool {
 // scene, entity and body-match entries inside one shared per-turn byte budget
 // and deduplication set. Communication-style lines remain governed solely by
 // Space == "" and remaining budget.
-func (s Scene) DynamicWithRecall(recall memrecall.UnifiedRecallOutcome, entries []Entry, lang string, limit int, dedup *memrecall.TurnDedup, norm func(string) string, tail func(Entry) string, styles func() []string) (string, []proto.AssistantEntry) {
+func (s Scene) DynamicWithRecall(recall memrecall.UnifiedRecallOutcome, entries []Entry, lang string, limit int, dedup *memrecall.TurnDedup, norm func(string) string, tail func(Entry) string, styles func() []string) (string, []proto.AssistantEntry, map[string]int) {
 	d := prompts.StandingMemory{Language: lang}
 	seen := map[string]bool{}
-	add := func(raw string) bool {
+	rendered := map[string]int{}
+	add := func(raw string) int {
 		line := FactLine(raw)
 		key := norm(line)
 		if key == "" || seen[key] || len(line) > limit {
-			return false
+			return 0
 		}
 		seen[key] = true
 		limit -= len(line)
 		d.Entries = append(d.Entries, prompts.MemoryEntry{Text: line})
-		return true
+		return len(line)
 	}
 	for _, raw := range recall.Lines() {
 		add(raw)
@@ -267,9 +269,12 @@ func (s Scene) DynamicWithRecall(recall memrecall.UnifiedRecallOutcome, entries 
 	if !recall.SuppressLegacy() {
 		for _, e := range s.matches(entries, dedup, norm) {
 			id := ExtensionEntryIDPrefix + e.ID()
-			if !dedup.Has(id, norm(e.record.Text)) && add(e.PromptText(lang)+tail(e)) {
-				dedup.Add(id, norm(e.record.Text))
-				delivered = append(delivered, proto.AssistantEntry{ID: proto.AssistantEntryID(id), MemoryExtension: e.source})
+			if !dedup.Has(id, norm(e.record.Text)) {
+				if n := add(e.PromptText(lang) + tail(e)); n > 0 {
+					dedup.Add(id, norm(e.record.Text))
+					delivered = append(delivered, proto.AssistantEntry{ID: proto.AssistantEntryID(id), MemoryExtension: e.source})
+					rendered[id] = n
+				}
 			}
 		}
 	}
@@ -278,7 +283,7 @@ func (s Scene) DynamicWithRecall(recall memrecall.UnifiedRecallOutcome, entries 
 			add(style)
 		}
 	}
-	return prompts.RenderEntityMemory(d), delivered
+	return prompts.RenderEntityMemory(d), delivered, rendered
 }
 
 // BatchOf validates and orders one source. A missing classification is
@@ -337,7 +342,7 @@ func FactLine(text string) string {
 // MainFacts renders only policy-selected facts, in provider order. Charge
 // the actual prompt including the heading and skip oversized lines whole.
 func MainFacts(entries []Entry, lang string, dedup *memrecall.TurnDedup, norm func(string) string) (string, []proto.AssistantEntry) {
-	section, sent, _ := MainFactsWithInjections(entries, lang, dedup, norm)
+	section, sent, _, _ := MainFactsWithInjections(entries, lang, dedup, norm)
 	return section, sent
 }
 
@@ -358,30 +363,31 @@ func WithoutSnapshotFacts(snapshot string, entries []Entry, norm func(string) st
 
 // LeaderProjectEntries shares a single byte and deduplication budget across
 // static extension blocks and the visible project pool.
-func LeaderProjectEntries(slug, name, lang string, left int, extBlocks []prompts.ExtensionContext, visible []Entry, checkDedup *memrecall.TurnDedup, normalize func(string) string, tail func(Entry) string) (entries []prompts.RecoveryEntry, delivered []proto.AssistantEntry) {
+func LeaderProjectEntries(slug, name, lang string, left int, extBlocks []prompts.ExtensionContext, visible []Entry, checkDedup *memrecall.TurnDedup, normalize func(string) string, tail func(Entry) string) (entries []prompts.RecoveryEntry, delivered []proto.AssistantEntry, rendered map[string]int) {
 	seenNorm := map[string]bool{}
-	addLine := func(source, raw string, whole ...bool) bool {
+	rendered = map[string]int{}
+	addLine := func(source, raw string, whole ...bool) int {
 		line := FactLine(raw)
 		if line == "" || left <= 0 {
-			return false
+			return 0
 		}
 		norm := normalize(line)
 		if norm == "" || seenNorm[norm] || checkDedup.Has("", norm) {
-			return false
+			return 0
 		}
 		if len(line) > left {
 			if len(whole) > 0 && whole[0] || left < 32 {
-				return false
+				return 0
 			}
 			line = textfmt.ClipBytes(line, left)
 			if line == "" {
-				return false
+				return 0
 			}
 		}
 		seenNorm[norm] = true
 		left -= len(line)
 		entries = append(entries, prompts.RecoveryEntry{Source: source, Text: line})
-		return true
+		return len(line)
 	}
 
 	// 1. Extension prompts/projects blocks.
@@ -396,11 +402,11 @@ func LeaderProjectEntries(slug, name, lang string, left int, extBlocks []prompts
 				if ln == "" {
 					continue
 				}
-				if addLine(src, ln) {
+				if addLine(src, ln) > 0 {
 					checkDedup.Add("", normalize(ln))
 				}
 				if left == 0 {
-					return entries, delivered
+					return entries, delivered, rendered
 				}
 			}
 		}
@@ -408,7 +414,7 @@ func LeaderProjectEntries(slug, name, lang string, left int, extBlocks []prompts
 
 	// 2. memory_sources entries bound to this project via unified memrecall.EntryProjectMatch.
 	if len(visible) == 0 || left <= 0 {
-		return entries, delivered
+		return entries, delivered, rendered
 	}
 	for _, entry := range ProjectHits(visible, slug, name, checkDedup, normalize) {
 		e := entry.Assistant(lang)
@@ -416,13 +422,14 @@ func LeaderProjectEntries(slug, name, lang string, left int, extBlocks []prompts
 		if tail != nil {
 			text += tail(entry)
 		}
-		if addLine("project/"+slug+"/memory/"+entry.ID(), text, tail != nil) {
+		if n := addLine("project/"+slug+"/memory/"+entry.ID(), text, tail != nil); n > 0 {
 			checkDedup.Add(string(e.ID), normalize(e.Text))
 			delivered = append(delivered, proto.AssistantEntry{ID: e.ID, MemoryExtension: e.MemoryExtension})
+			rendered[string(e.ID)] = n
 		}
 		if left == 0 {
 			break
 		}
 	}
-	return entries, delivered
+	return entries, delivered, rendered
 }

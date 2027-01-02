@@ -11,7 +11,6 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/recovery"
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/db"
@@ -28,7 +27,21 @@ import (
 // makes it on the Service, a Service a test builds as a literal too, and the move adds no field; it is no Service
 // method, so the move adds none either.
 func taskRecoveryOf(s *Service) *recovery.Component {
-	return recovery.New(taskRecoveryHost{Base: s, StartClaims: &s.tasks.starts, s: s})
+	return recovery.New(
+		taskRecoveryHost{Base: s, s: s},
+		recovery.WithStartClaims(&s.tasks.starts),
+		recovery.WithBootEpoch(s.runtimeBootEpoch),
+		recovery.WithLiveSendWait(func() time.Duration { return liveSendWait }),
+		recovery.WithAppendFeedOnce(s.appendFeedOnce),
+		recovery.WithOpenAsks(func(ctx context.Context) map[string]bool {
+			asks := s.todoAsks(ctx)
+			ids := make(map[string]bool, len(asks))
+			for id := range asks {
+				ids[id] = true
+			}
+			return ids
+		}),
+	)
 }
 
 // runtimeBootEpoch is stable for the lifetime of this manager, including in-place restarts.
@@ -70,13 +83,10 @@ func (s *Service) runRestartRecovery(ctx context.Context, cfg Settings, now time
 // why).
 type taskRecoveryHost struct {
 	platform.Base
-	*taskapp.StartClaims
 	s *Service
 }
 
 var _ recovery.Host = taskRecoveryHost{}
-
-func (h taskRecoveryHost) BootEpoch() string { return h.s.runtimeBootEpoch() }
 
 func (h taskRecoveryHost) ActiveAgent(ctx context.Context, todoID, machine, session string) (bool, error) {
 	t, ok, err := func() (todobook.Todo, bool, error) {
@@ -112,15 +122,6 @@ func (h taskRecoveryHost) TaskNow(rec db.TodoRecoveryState) (string, bool) {
 	return t.Origin, recoveryTaskReady(t, rec)
 }
 
-func (h taskRecoveryHost) OpenAsks(ctx context.Context) map[string]bool {
-	asks := h.s.todoAsks(ctx)
-	ids := make(map[string]bool, len(asks))
-	for id := range asks {
-		ids[id] = true
-	}
-	return ids
-}
-
 func (h taskRecoveryHost) SessionUnresolvedApproval(c proto.Session) bool {
 	// Recovery is unattended: keep the blocked-status race guard so a not-yet-created card is not lost.
 	return permconfirm.SessionBlockedAwaitingCard(c, h.s.pendingInteractions())
@@ -151,14 +152,6 @@ func (h taskRecoveryHost) ResumeStopped(ctx context.Context, origin, machine str
 	}
 	_, err := h.s.resumeAndSend(ctx, origin, device, session, params, why, prompt, "", nil)
 	return true, err
-}
-
-func (h taskRecoveryHost) LiveSendWait() time.Duration { return liveSendWait }
-
-func (h taskRecoveryHost) SendUnknown(err error) bool { return sendUnknown(err) }
-
-func (h taskRecoveryHost) AppendFeedOnce(ctx context.Context, id, conversation, kind, ref string, body any) (bool, error) {
-	return h.s.appendFeedOnce(ctx, id, conversation, kind, ref, body)
 }
 
 // recoveryTaskReady: rec's Agent is still t's active supervised Agent, and t's supervision waits on nothing: no review

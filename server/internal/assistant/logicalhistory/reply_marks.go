@@ -213,12 +213,12 @@ func replyMarkItem(it proto.Item) proto.Item {
 // marksReplies says whether the conversation's pushes are marked: one the apps fold rounds in (the main conversation
 // or a leader), while the owner has folding on.
 func (s *Component) marksReplies(id string) bool {
-	if s.replyMarksOn == nil {
+	if s == nil || s.replyMarksOn == nil {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	return s.host.Supervises(ctx, id) && s.replyMarksOn(ctx)
+	return s.supervises(ctx, id) && s.replyMarksOn(ctx)
 }
 
 // markLiveReplies returns the push for the apps: params with the marked replies in its items, or params unchanged.

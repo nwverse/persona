@@ -42,13 +42,6 @@ export interface ProjectedTasksBoardToolbar {
   showBoardMode: boolean;
 }
 
-const BUNDLED_FALLBACK: ProjectedTasksBoardToolbar = {
-  visible: BUNDLED_VISIBLE,
-  showBoardFind: true,
-  showOpenDetail: true,
-  showBoardMode: true,
-};
-
 export function releasedTasksBoardToolbarSpec(): ReleasedRegionSpec<TasksBoardToolbarEntryID> {
   return {
     regionId: TASKS_BOARD_TOOLBAR_REGION,
@@ -63,31 +56,39 @@ export function projectTasksBoardToolbar(
   placements: PublicPlacements | undefined,
   formFactor: UIPlacementFormFactor,
 ): ProjectedTasksBoardToolbar {
-  if (!placements) return BUNDLED_FALLBACK;
-  const resolved = resolveRegionPlacements(placements, formFactor, releasedTasksBoardToolbarSpec());
-  if (!resolved.fromServerResolved && !resolved.hasBucket) return BUNDLED_FALLBACK;
-
-  const adoptedIds = new Set<TasksBoardToolbarEntryID>();
-  const rawVisible: TasksBoardToolbarEntryID[] = [];
-  for (const entry of resolved.entries) {
-    if (!KNOWN_IDS.has(entry.id)) continue;
-    const id = entry.id as TasksBoardToolbarEntryID;
-    adoptedIds.add(id);
-    if (entry.visibility === "pinned") {
-      rawVisible.push(id);
+  const vis = new Map<string, UIPlacementVisibility>([
+    [TASKS_BOARD_FIND, "pinned"],
+    [TASKS_OPEN_DETAIL, "pinned"],
+    [TASKS_BOARD_MODE, "pinned"],
+    [TASKS_PANORAMA, "hidden"],
+  ]);
+  let visible: readonly TasksBoardToolbarEntryID[] = BUNDLED_VISIBLE;
+  if (placements) {
+    const resolved = resolveRegionPlacements(placements, formFactor, releasedTasksBoardToolbarSpec());
+    if (resolved.fromServerResolved || resolved.hasBucket) {
+      const adoptedIds = new Set<TasksBoardToolbarEntryID>();
+      const rawVisible: TasksBoardToolbarEntryID[] = [];
+      for (const entry of resolved.entries) {
+        if (!KNOWN_IDS.has(entry.id)) continue;
+        const id = entry.id as TasksBoardToolbarEntryID;
+        adoptedIds.add(id);
+        if (entry.visibility === "pinned") {
+          rawVisible.push(id);
+        }
+      }
+      if (adoptedIds.size > 0) {
+        visible = rawVisible;
+        const visibleSet = new Set<TasksBoardToolbarEntryID>(rawVisible);
+        for (const id of adoptedIds) {
+          vis.set(id, visibleSet.has(id) ? "pinned" : "hidden");
+        }
+      }
     }
   }
-  if (!adoptedIds.size) return BUNDLED_FALLBACK;
-
-  // Tasks board toolbar has no More/overflow menu on Web, so region limits never remove controls.
-  const visible = rawVisible;
-  const visibleSet = new Set<TasksBoardToolbarEntryID>(visible);
-  const isShown = (id: TasksBoardToolbarEntryID) => (adoptedIds.has(id) ? visibleSet.has(id) : true);
-
   return {
     visible,
-    showBoardFind: isShown(TASKS_BOARD_FIND),
-    showOpenDetail: isShown(TASKS_OPEN_DETAIL),
-    showBoardMode: isShown(TASKS_BOARD_MODE),
+    showBoardFind: vis.get(TASKS_BOARD_FIND) !== "hidden",
+    showOpenDetail: vis.get(TASKS_OPEN_DETAIL) !== "hidden",
+    showBoardMode: vis.get(TASKS_BOARD_MODE) !== "hidden",
   };
 }

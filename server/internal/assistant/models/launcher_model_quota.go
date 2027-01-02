@@ -132,7 +132,7 @@ func (c *Component) modelQuotaUnavailable(ctx context.Context, machine, launcher
 	}
 	now := time.Now()
 	limitRows := c.liveQuotaLimits(ctx, machine, now)
-	sessions, _ := c.host.NodeSessionsWhere(machine, func(sess *proto.Session) bool {
+	sessions := c.nodeSessionsWhere(machine, func(sess *proto.Session) bool {
 		if sess.Archived || sess.IsDeleted() || sess.Agent == "agy" || proto.IsAgyAccountLauncher(sess.Launcher) {
 			return false
 		}

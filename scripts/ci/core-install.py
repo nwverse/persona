@@ -63,6 +63,10 @@ PLAT = f"linux-{ARCH}"
 MIN_SHM_FREE_BYTES = 2 * 1024 * 1024 * 1024
 MIN_STORED_GZIP_FREE_BYTES = 5 * 1024 * 1024 * 1024
 MIN_WARM_GOCACHE_FILES = 1000
+POSTGRES_READY_TIMEOUT = 150
+POSTGRES_PROBE_TIMEOUT = 20
+POSTGRES_CREATEDB_TIMEOUT = 90
+DOCKER_INSPECT_TIMEOUT = 60
 
 
 def _gocache_is_warm(gocache):
@@ -126,6 +130,51 @@ class TimedOut(Exception):
     pass
 
 
+class OverallTimedOut(TimedOut):
+    """Raised when the process-wide check deadline expires; never swallowed as a transient probe timeout."""
+    pass
+
+
+# Async-signal-safe (lock-free) process-wide deadline state so worker threads abort retries and cap probe budgets
+# promptly when main()'s SIGALRM fires instead of blocking ThreadPoolExecutor.__exit__ past the outer CI kill limit.
+_OVERALL_EXPIRED = False
+_OVERALL_DEADLINE = None
+_OVERALL_MESSAGE = None
+
+
+def _set_overall_deadline(seconds, *, clock=time.monotonic):
+    global _OVERALL_EXPIRED, _OVERALL_DEADLINE, _OVERALL_MESSAGE
+    _OVERALL_EXPIRED = False
+    _OVERALL_MESSAGE = f"the whole check ({seconds}s)"
+    _OVERALL_DEADLINE = clock() + seconds
+
+
+def _trigger_overall_timeout():
+    global _OVERALL_EXPIRED
+    _OVERALL_EXPIRED = True
+
+
+def _clear_overall_deadline():
+    global _OVERALL_EXPIRED, _OVERALL_DEADLINE, _OVERALL_MESSAGE
+    _OVERALL_EXPIRED = False
+    _OVERALL_DEADLINE = None
+    _OVERALL_MESSAGE = None
+
+
+def _overall_remaining(clock=time.monotonic):
+    """Return seconds left before the process-wide deadline (or None if unset); raise OverallTimedOut if expired."""
+    message = _OVERALL_MESSAGE or "the whole check"
+    if _OVERALL_EXPIRED:
+        raise OverallTimedOut(message)
+    deadline = _OVERALL_DEADLINE
+    if deadline is None:
+        return None
+    remaining = deadline - clock()
+    if remaining <= 0:
+        raise OverallTimedOut(message)
+    return remaining
+
+
 def check(ok, what):
     if not ok:
         raise Failed(what)
@@ -163,15 +212,102 @@ def docker(*args, timeout=120):
     return run([DOCKER, *args], timeout)
 
 
-def wait_for(what, seconds, probe, interval=0.3):
-    deadline = time.monotonic() + seconds
+def wait_for(what, seconds, probe, interval=0.3, *, on_timeout=None, pass_remaining=False,
+             clock=time.monotonic, sleep=time.sleep):
+    deadline = clock() + seconds
+    attempts = 0
+    probe_timeouts = 0
+    last_timeout = None
     while True:
-        got = probe()
+        overall_rem = _overall_remaining(clock)
+        local_rem = deadline - clock()
+        if attempts > 0 and local_rem <= 0:
+            break
+        effective_rem = local_rem if overall_rem is None else min(local_rem, overall_rem)
+        attempts += 1
+        try:
+            got = probe(max(0.1, effective_rem)) if pass_remaining else probe()
+        except OverallTimedOut:
+            raise
+        except TimedOut as exc:
+            _overall_remaining(clock)
+            probe_timeouts += 1
+            last_timeout = str(exc)
+            got = None
         if got:
             return got
-        if time.monotonic() > deadline:
-            raise TimedOut(what)
-        time.sleep(interval)
+        overall_rem = _overall_remaining(clock)
+        local_rem = deadline - clock()
+        if local_rem <= 0:
+            break
+        wait_rem = local_rem if overall_rem is None else min(local_rem, overall_rem)
+        sleep(min(interval, wait_rem))
+    _overall_remaining(clock)
+    msg = what
+    if probe_timeouts:
+        msg = f"{what} (after {attempts} attempts, {probe_timeouts} probe timeouts, last timeout: {last_timeout})"
+    if on_timeout is not None:
+        try:
+            extra = on_timeout()
+        except OverallTimedOut:
+            raise
+        except Exception as exc:
+            extra = f"diagnostics failed: {exc}"
+        if extra:
+            msg = f"{msg}\n{str(extra).strip()}"
+    raise TimedOut(msg)
+
+
+def _docker_logs_tail(container, lines=50, timeout=15):
+    """Best-effort tail of a container's logs for timeout diagnostics; never raises except on OverallTimedOut."""
+    overall_rem = _overall_remaining()
+    effective_timeout = timeout if overall_rem is None else max(0.1, min(timeout, overall_rem))
+    try:
+        r = docker("logs", "--tail", str(lines), container, timeout=effective_timeout)
+    except OverallTimedOut:
+        raise
+    except (TimedOut, OSError) as exc:
+        _overall_remaining()
+        return f"<docker logs failed: {exc}>"
+    out = (r.stdout + r.stderr).strip()
+    if r.returncode != 0:
+        return f"<docker logs exit {r.returncode}: {out[-400:]}>"
+    return out[-2000:] if out else "<empty>"
+
+
+def wait_for_postgres(pg, timeout=POSTGRES_READY_TIMEOUT, probe_timeout=POSTGRES_PROBE_TIMEOUT, interval=0.3,
+                      *, clock=time.monotonic, sleep=time.sleep):
+    """Wait for Postgres inside container `pg` to answer `select 1`, retrying transient per-probe timeouts."""
+    last_probe = [None]
+
+    def probe(remaining):
+        r = docker(
+            "exec", pg, "psql", "-h", "127.0.0.1", "-U", "persona", "-d", "persona", "-c", "select 1",
+            timeout=min(probe_timeout, remaining),
+        )
+        if r.returncode == 0:
+            return True
+        msg = (r.stderr or r.stdout).strip()[-400:]
+        last_probe[0] = f"exit {r.returncode}: {msg}" if msg else f"exit {r.returncode}"
+        return False
+
+    def diagnostics():
+        parts = []
+        if last_probe[0]:
+            parts.append(f"last psql: {last_probe[0]}")
+        parts.append(f"postgres logs (tail 50):\n{_docker_logs_tail(pg, lines=50)}")
+        return "\n".join(parts)
+
+    return wait_for(
+        "Postgres readiness",
+        timeout,
+        probe,
+        interval=interval,
+        on_timeout=diagnostics,
+        pass_remaining=True,
+        clock=clock,
+        sleep=sleep,
+    )
 
 
 def sha256(path):
@@ -431,7 +567,7 @@ class Machine:
         check(r.returncode == 0, f"start {name}: {r.stderr.strip()}")
         self.ip = must(
             [DOCKER, "inspect", name, "--format", f"{{{{(index .NetworkSettings.Networks {json.dumps(network)}).IPAddress}}}}"],
-            30,
+            DOCKER_INSPECT_TIMEOUT,
             f"container IP of {name}",
         ).strip()
         check(bool(self.ip), f"container IP of {name} is empty")
@@ -453,8 +589,16 @@ class Machine:
         check(r.returncode == 0, f"copy {path} out of {self.name}: {r.stderr.strip()}")
         return to
 
-    def log(self):
-        return self.sh("cat ~/.persona/hub.log 2>/dev/null || true").stdout[-4000:]
+    def log(self, timeout=30):
+        overall_rem = _overall_remaining()
+        effective_timeout = timeout if overall_rem is None else max(0.1, min(timeout, overall_rem))
+        try:
+            return self.sh("cat ~/.persona/hub.log 2>/dev/null || true", timeout=effective_timeout).stdout[-4000:]
+        except OverallTimedOut:
+            raise
+        except TimedOut as exc:
+            _overall_remaining()
+            return f"<hub.log timed out: {exc}>"
 
 
 def install(machine, blocks, site_url, database, what, edit=lambda s: s):
@@ -546,15 +690,18 @@ def pair_node(machine, head, blocks, release, work, env):
                              "test -s ~/.persona/link.json && test ! -e ~/.persona/hub.json", "the paired node files")
     machine.must(node_home + blocks[2], "start the node as the document's no-service-manager block says")
 
-    def online():
-        code, body, _ = api(machine, "GET", "/api/v1/machines")
+    def online(remaining):
+        code, body, _ = api(machine, "GET", "/api/v1/machines", timeout=min(30, remaining))
         if code != 0:
             return None
-        machines = json.loads(body).get("machines") or []
+        try:
+            machines = json.loads(body).get("machines") or []
+        except json.JSONDecodeError:
+            return None
         return next((m for m in machines if m.get("id") == "ci-node" and m.get("online") is True
                      and m.get("node_version") == release["version"]), None)
 
-    found = wait_for("the paired core node in the hub's machine list", 150, online)
+    found = wait_for("the paired core node in the hub's machine list", 150, online, pass_remaining=True)
     check(found.get("kind") == "link" and found.get("transport") == "link", f"the node's transport: {found}")
     for program in ("persona-node", "persona-link"):
         got = machine.copy_out(f"/root/core-install-node/.persona/bin/{program}", work / f"installed-core-{program}")
@@ -585,8 +732,10 @@ def main():
     args = parser.parse_args()
 
     def alarm(*_):
-        raise TimedOut(f"the whole check ({args.timeout}s)")
+        _trigger_overall_timeout()
+        raise OverallTimedOut(f"the whole check ({args.timeout}s)")
 
+    _set_overall_deadline(args.timeout)
     signal.signal(signal.SIGALRM, alarm)
     signal.alarm(args.timeout)
 
@@ -622,19 +771,44 @@ def main():
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as mpool:
                 core_f = mpool.submit(Machine, f"{prefix}-core", network)
                 full_f = mpool.submit(Machine, f"{prefix}-full", network)
-                wait_for("Postgres readiness", 90, lambda: docker(
-                    "exec", pg, "psql", "-h", "127.0.0.1", "-U", "persona", "-d", "persona", "-c", "select 1", timeout=10).returncode == 0)
-                must([DOCKER, "exec", pg, "createdb", "-h", "127.0.0.1", "-U", "persona", "persona_full"], 30, "the full edition's database")
+                wait_for_postgres(pg)
+                must([DOCKER, "exec", pg, "createdb", "-h", "127.0.0.1", "-U", "persona", "persona_full"],
+                     POSTGRES_CREATEDB_TIMEOUT, "the full edition's database")
                 return core_f.result(), full_f.result()
 
-        def documented_checks(machine, head_script, expect_core):
+        def documented_checks(machine, head_script, expect_core, timeout=30):
             checks = blocks[4] if expect_core else blocks[4].replace("grep 'modules: loaded none'", "grep 'modules: loaded'") \
                 .replace("cat ~/.persona/bin/.edition", "test ! -e ~/.persona/bin/.edition")
-            return machine.sh(head_script + checks, 30)
+            return machine.sh(head_script + checks, timeout)
 
-        def passes(machine, head_script, expect_core):
-            r = documented_checks(machine, head_script, expect_core)
-            return r if r.returncode == 0 else None
+        def wait_documented_checks(machine, head_script, expect_core, what, seconds=180):
+            last_output = []
+
+            def probe(remaining):
+                r = documented_checks(machine, head_script, expect_core, timeout=min(30, remaining))
+                if r.returncode == 0:
+                    return r
+                last_output[:] = [(r.stderr or r.stdout).strip()[-800:]]
+                return None
+
+            try:
+                return wait_for(what, seconds, probe, pass_remaining=True)
+            except OverallTimedOut:
+                raise
+            except TimedOut as exc:
+                _overall_remaining()
+                tail = last_output[0] if last_output else ""
+                if not tail:
+                    overall_rem = _overall_remaining()
+                    diag_timeout = 15 if overall_rem is None else max(0.1, min(15, overall_rem))
+                    try:
+                        tail = documented_checks(machine, head_script, expect_core, timeout=diag_timeout).stderr[-800:]
+                    except OverallTimedOut:
+                        raise
+                    except TimedOut as diag_exc:
+                        _overall_remaining()
+                        tail = f"<diagnostic check timed out: {diag_exc}>"
+                raise Failed(f"{what} never passed ({exc}):\n{tail}\n{machine.log()}")
 
         def run_full_install_and_checks(full_machine, full_bin_dir):
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(HUB_PROGRAMS)) as hpool:
@@ -645,11 +819,7 @@ def main():
             asked = site.since(mark, client_ip=full_machine.ip)
             check(not core_names(asked), f"the full install asked for a core file: {core_names(asked)}")
             check(f"/dl/personad-{PLAT}.gz" in asked and "/dl/SHA256SUMS" in asked, f"the full install asked for {asked}")
-            try:
-                r = wait_for("the checks on the full edition", 180, lambda: passes(full_machine, full_head, False))
-            except TimedOut:
-                raise Failed("the checks never passed on the full edition:\n"
-                             + documented_checks(full_machine, full_head, False).stderr[-800:] + "\n" + full_machine.log())
+            r = wait_documented_checks(full_machine, full_head, False, "the checks on the full edition")
             loaded = re.search(r"modules: loaded (.+)", r.stdout)
             check(loaded and loaded.group(1).strip() != "none",
                   f"the full edition's manager loaded {loaded.group(1) if loaded else '?'}")
@@ -700,11 +870,7 @@ def main():
                 asked = site.since(mark, client_ip=core.ip)
                 check(not full_names(asked), f"the --core install asked for a full edition file: {full_names(asked)}")
                 check(f"/dl/core-personad-{PLAT}.gz" in asked and "/dl/core-SHA256SUMS" in asked, f"the --core install asked for {asked}")
-                try:
-                    r = wait_for("the document's checks on the core edition", 180, lambda: passes(core, head, True))
-                except TimedOut:
-                    raise Failed("the document's checks never passed on the core edition:\n"
-                                 + documented_checks(core, head, True).stderr[-800:] + "\n" + core.log())
+                r = wait_documented_checks(core, head, True, "the document's checks on the core edition")
                 check('"ok":true' in r.stdout.replace(" ", ""), f"health: {r.stdout[:200]}")
                 check(r.stdout.strip().splitlines()[-1] == "core", f"the edition file says {r.stdout.strip().splitlines()[-1]!r}")
                 check("modules: loaded none" in r.stdout, "the manager's module list")
@@ -722,8 +888,8 @@ def main():
                           f"personad version -v: {version!r}")
 
                 def wait_hello_features(machine, seconds=30):
-                    def probe():
-                        code, body, _ = api(machine, "GET", "/api/v1/health")
+                    def probe(remaining):
+                        code, body, _ = api(machine, "GET", "/api/v1/health", timeout=min(15, remaining))
                         if code != 0:
                             return None
                         try:
@@ -732,7 +898,7 @@ def main():
                             return None
                         feats = set(data.get("features") or [])
                         return feats if "modules" in feats else None
-                    return wait_for("the hello modules marker", seconds, probe)
+                    return wait_for("the hello modules marker", seconds, probe, pass_remaining=True)
 
                 def _verify_hello():
                     health = json.loads(r.stdout.splitlines()[0])
@@ -825,6 +991,7 @@ def main():
         print(f"core-install: timed out waiting for {e}", file=sys.stderr)
     finally:
         signal.alarm(0)
+        _clear_overall_deadline()
         if site:
             site.close()
         if args.keep:
