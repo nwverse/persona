@@ -36,6 +36,10 @@ type fakePlatform struct {
 	watchCalls    int
 	watchErr      error
 	humanCallback func()
+
+	syncOldOnWatch        bool
+	previousHumanCallback func()
+	syncOldFired          int
 }
 
 func newFakePlatform() *fakePlatform {
@@ -97,12 +101,24 @@ func (f *fakePlatform) Input(context.Context) (inputBackend, error) {
 
 func (f *fakePlatform) WatchHumanInput(_ context.Context, onHuman func()) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.watchCalls++
 	if f.watchErr != nil {
+		f.mu.Unlock()
 		return f.watchErr
 	}
+	old := f.humanCallback
+	f.previousHumanCallback = old
 	f.humanCallback = onHuman
+	syncOld := f.syncOldOnWatch
+	if syncOld && old != nil {
+		f.syncOldFired++
+	}
+	f.mu.Unlock()
+	if syncOld && old != nil {
+		// Simulate an old dispatcher goroutine that invokes its callback synchronously before exiting while the
+		// replacement watcher is being installed.
+		old()
+	}
 	return nil
 }
 
@@ -113,6 +129,27 @@ func (f *fakePlatform) emitHumanInput() {
 	if callback != nil {
 		callback()
 	}
+}
+
+func (f *fakePlatform) emitPreviousHumanInput() {
+	f.mu.Lock()
+	callback := f.previousHumanCallback
+	f.mu.Unlock()
+	if callback != nil {
+		callback()
+	}
+}
+
+func (f *fakePlatform) setSyncOldOnWatch(sync bool) {
+	f.mu.Lock()
+	f.syncOldOnWatch = sync
+	f.mu.Unlock()
+}
+
+func (f *fakePlatform) syncOldFiredCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.syncOldFired
 }
 
 func (f *fakePlatform) setWatchErr(err error) {
@@ -1095,5 +1132,79 @@ func TestServerTreeReadByOtherSessionDoesNotAdvanceLeaseRevision(t *testing.T) {
 	})
 	if !act.OK {
 		t.Fatalf("owner act after foreign tree reads = %+v", act)
+	}
+}
+
+func TestServerHumanWatchReplacementNoDeadlockAndStaleCallbackIgnored(t *testing.T) {
+	p := newFakePlatform()
+	p.setSyncOldOnWatch(true)
+	srv := newServer(p)
+	ctx := context.Background()
+
+	lease1 := srv.handle(ctx, proto.PersonaControlRequest{Op: "open_lease", Session: "s1", App: "TextEdit", ApprovalRevision: 1})
+	if !lease1.OK {
+		t.Fatalf("first open_lease = %+v", lease1)
+	}
+	if res := srv.handle(ctx, proto.PersonaControlRequest{Op: "close", Session: "s1", LeaseEpoch: lease1.LeaseEpoch}); !res.OK {
+		t.Fatalf("close = %+v", res)
+	}
+
+	resultCh := make(chan proto.PersonaControlResult, 1)
+	go func() {
+		resultCh <- srv.handle(ctx, proto.PersonaControlRequest{Op: "open_lease", Session: "s1", App: "TextEdit", ApprovalRevision: 2})
+	}()
+	var lease2 proto.PersonaControlResult
+	select {
+	case lease2 = <-resultCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("human watch replacement deadlocked")
+	}
+	if !lease2.OK || lease2.LeaseEpoch <= lease1.LeaseEpoch {
+		t.Fatalf("replacement open_lease = %+v, first epoch = %d", lease2, lease1.LeaseEpoch)
+	}
+	if p.syncOldFiredCount() == 0 {
+		t.Fatal("fake platform did not fire the old dispatcher callback during replacement")
+	}
+
+	// A stale callback from the replaced watcher must not preempt the new lease.
+	p.emitPreviousHumanInput()
+	status := srv.handle(ctx, proto.PersonaControlRequest{Op: "status"})
+	if !status.OK || status.Status == nil || status.Status.Arbiter != "leased" ||
+		status.Status.HumanEpoch != 0 || status.Status.LeaseEpoch != lease2.LeaseEpoch {
+		t.Fatalf("status after stale callback = %+v", status)
+	}
+
+	var wg sync.WaitGroup
+	for worker := 0; worker < 4; worker++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				p.emitPreviousHumanInput()
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			_ = srv.handle(ctx, proto.PersonaControlRequest{Op: "status"})
+		}
+	}()
+	wg.Wait()
+
+	act := srv.handle(ctx, proto.PersonaControlRequest{
+		Op: "act", Session: "s1", App: "TextEdit", LeaseEpoch: lease2.LeaseEpoch, ApprovalRevision: 2,
+		Action: &proto.PersonaControlAction{Op: "click", X: 5, Y: 5},
+	})
+	if !act.OK {
+		t.Fatalf("act after stale callbacks = %+v", act)
+	}
+
+	// The current watcher callback must still preempt the active lease.
+	p.emitHumanInput()
+	afterHuman := srv.handle(ctx, proto.PersonaControlRequest{Op: "status"})
+	if !afterHuman.OK || afterHuman.Status == nil || afterHuman.Status.Arbiter != "human" || afterHuman.Status.HumanEpoch != 1 {
+		t.Fatalf("status after current watcher callback = %+v", afterHuman)
 	}
 }

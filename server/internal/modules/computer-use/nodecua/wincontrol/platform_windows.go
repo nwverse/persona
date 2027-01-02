@@ -1358,6 +1358,7 @@ type winMSG struct {
 
 var (
 	activeHumanHookSink atomic.Pointer[humanHookSink]
+	watchStartMu        sync.Mutex
 	humanHookMu         sync.Mutex
 	currentHookWatcher  *hookWatcher
 )
@@ -1443,13 +1444,21 @@ func (p *windowsPlatform) WatchHumanInput(ctx context.Context, onHuman func()) e
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("%w: %v", errUnavailable, err)
 	}
+	watchStartMu.Lock()
+	defer watchStartMu.Unlock()
+
 	humanHookMu.Lock()
-	defer humanHookMu.Unlock()
-	if currentHookWatcher != nil {
-		currentHookWatcher.cancel()
-		<-currentHookWatcher.done
-		currentHookWatcher = nil
+	old := currentHookWatcher
+	currentHookWatcher = nil
+	humanHookMu.Unlock()
+	if old != nil {
+		old.cancel()
+		<-old.done
 	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %v", errUnavailable, err)
+	}
+
 	watchCtx, cancel := context.WithCancel(ctx)
 	notifyCh := make(chan struct{}, 1)
 	sink := &humanHookSink{notify: func() {
@@ -1478,14 +1487,28 @@ func (p *windowsPlatform) WatchHumanInput(ctx context.Context, onHuman func()) e
 		<-dispatcherDone
 		return fmt.Errorf("%w: %v", errUnavailable, err)
 	}
+	if err := ctx.Err(); err != nil {
+		activeHumanHookSink.CompareAndSwap(sink, nil)
+		cancel()
+		uninstallLowLevelHooks(install)
+		<-dispatcherDone
+		return fmt.Errorf("%w: %v", errUnavailable, err)
+	}
 	watcher := &hookWatcher{cancel: cancel, done: make(chan struct{})}
+	humanHookMu.Lock()
 	currentHookWatcher = watcher
+	humanHookMu.Unlock()
 	go func() {
 		defer close(watcher.done)
 		<-watchCtx.Done()
 		uninstallLowLevelHooks(install)
 		activeHumanHookSink.CompareAndSwap(sink, nil)
 		<-dispatcherDone
+		humanHookMu.Lock()
+		if currentHookWatcher == watcher {
+			currentHookWatcher = nil
+		}
+		humanHookMu.Unlock()
 	}()
 	return nil
 }

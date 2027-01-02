@@ -77,7 +77,10 @@ type server struct {
 	lastErr    string
 
 	humanWatchCancel    context.CancelFunc
+	humanWatchGen       uint64
 	humanPreemptedEpoch int64
+	watchMu             sync.Mutex
+	watchSeq            uint64
 }
 
 func newServer(platform platform) *server {
@@ -174,20 +177,22 @@ func (s *server) disconnect(conn net.Conn) {
 }
 
 func (s *server) handle(ctx context.Context, req proto.PersonaControlRequest) proto.PersonaControlResult {
+	switch req.Op {
+	case "open_lease":
+		return s.handleOpenLease(ctx, req)
+	case "act":
+		return s.handleAct(ctx, req)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch req.Op {
 	case "status":
 		st := s.statusLocked(ctx)
 		return proto.PersonaControlResult{OK: true, Op: req.Op, Status: &st}
-	case "open_lease":
-		return s.handleOpenLeaseLocked(ctx, req)
 	case "tree":
 		return s.handleTreeLocked(ctx, req)
 	case "screen":
 		return s.handleScreenLocked(ctx, req)
-	case "act":
-		return s.handleActLocked(ctx, req)
 	case "preempt":
 		return s.handlePreemptLocked(ctx, req)
 	case "reconnect":
@@ -345,16 +350,42 @@ func (s *server) closeInputLocked(ctx context.Context) {
 	}
 }
 
-func (s *server) ensureHumanWatchLocked() error {
+func (s *server) ensureHumanWatch(ctx context.Context) error {
+	s.watchMu.Lock()
+	defer s.watchMu.Unlock()
+	s.mu.Lock()
 	if s.humanWatchCancel != nil {
+		s.mu.Unlock()
 		return nil
 	}
+	s.watchSeq++
+	gen := s.watchSeq
 	watchCtx, cancel := context.WithCancel(context.Background())
-	if err := s.platform.WatchHumanInput(watchCtx, s.onHumanInput); err != nil {
+	s.humanWatchGen = gen
+	s.humanWatchCancel = cancel
+	s.mu.Unlock()
+
+	if err := s.platform.WatchHumanInput(watchCtx, func() { s.onHumanInput(gen) }); err != nil {
 		cancel()
+		s.mu.Lock()
+		if s.humanWatchGen == gen && s.humanWatchCancel != nil {
+			s.humanWatchGen++
+			s.humanWatchCancel = nil
+		}
+		s.mu.Unlock()
 		return err
 	}
-	s.humanWatchCancel = cancel
+	s.mu.Lock()
+	active := s.humanWatchGen == gen && s.humanWatchCancel != nil
+	if !active {
+		s.humanWatchGen++
+		s.humanWatchCancel = nil
+	}
+	s.mu.Unlock()
+	if !active {
+		cancel()
+		return fmt.Errorf("%w: human input watch was stopped during startup", errUnavailable)
+	}
 	return nil
 }
 
@@ -363,11 +394,15 @@ func (s *server) stopHumanWatchLocked() {
 		s.humanWatchCancel()
 		s.humanWatchCancel = nil
 	}
+	s.humanWatchGen++
 }
 
-func (s *server) onHumanInput() {
+func (s *server) onHumanInput(gen uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if gen != s.humanWatchGen || s.humanWatchCancel == nil {
+		return
+	}
 	ctx := context.Background()
 	if s.lease == nil {
 		if s.controller != nil {
@@ -423,6 +458,38 @@ func (s *server) resetTreesLocked() {
 	s.treeOrder = nil
 }
 
+func (s *server) handleOpenLease(ctx context.Context, req proto.PersonaControlRequest) proto.PersonaControlResult {
+	s.mu.Lock()
+	if req.ApprovalRevision <= 0 {
+		res := s.refuseLocked(req.Op, codeApprovalStale, "approval_revision is required")
+		s.mu.Unlock()
+		return res
+	}
+	if targetProtected(target{App: req.App, PID: req.PID, WindowID: req.WindowID}) {
+		res := s.refuseLocked(req.Op, codeProtected, "protected app")
+		s.mu.Unlock()
+		return res
+	}
+	if code, reason := s.checkLiveSafetyLocked(ctx); code != "" {
+		res := s.refuseLocked(req.Op, code, reason)
+		s.mu.Unlock()
+		return res
+	}
+	needWatch := s.humanWatchCancel == nil
+	s.mu.Unlock()
+	if needWatch {
+		if err := s.ensureHumanWatch(ctx); err != nil {
+			s.mu.Lock()
+			res := s.refusalFromErrorLocked(req.Op, err)
+			s.mu.Unlock()
+			return res
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.handleOpenLeaseLocked(ctx, req)
+}
+
 func (s *server) handleOpenLeaseLocked(ctx context.Context, req proto.PersonaControlRequest) proto.PersonaControlResult {
 	if req.ApprovalRevision <= 0 {
 		return s.refuseLocked(req.Op, codeApprovalStale, "approval_revision is required")
@@ -433,8 +500,8 @@ func (s *server) handleOpenLeaseLocked(ctx context.Context, req proto.PersonaCon
 	if code, reason := s.checkLiveSafetyLocked(ctx); code != "" {
 		return s.refuseLocked(req.Op, code, reason)
 	}
-	if err := s.ensureHumanWatchLocked(); err != nil {
-		return s.refusalFromErrorLocked(req.Op, err)
+	if s.humanWatchCancel == nil {
+		return s.refuseLocked(req.Op, codeUnavailable, "human input watch is unavailable")
 	}
 	if err := s.ensureInputLocked(ctx); err != nil {
 		return s.refusalFromErrorLocked(req.Op, err)
@@ -603,6 +670,23 @@ func leaseTargetMatches(lease *serverLease, req proto.PersonaControlRequest) boo
 	return true
 }
 
+func (s *server) handleAct(ctx context.Context, req proto.PersonaControlRequest) proto.PersonaControlResult {
+	s.mu.Lock()
+	needWatch := s.lease != nil && req.LeaseEpoch == s.lease.epoch && s.humanWatchCancel == nil
+	s.mu.Unlock()
+	if needWatch {
+		if err := s.ensureHumanWatch(ctx); err != nil {
+			s.mu.Lock()
+			res := s.refusalFromErrorLocked(req.Op, err)
+			s.mu.Unlock()
+			return res
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.handleActLocked(ctx, req)
+}
+
 func (s *server) handleActLocked(ctx context.Context, req proto.PersonaControlRequest) proto.PersonaControlResult {
 	if s.lease == nil || req.LeaseEpoch != s.lease.epoch {
 		if s.lease == nil && s.humanPreemptedEpoch != 0 && req.LeaseEpoch == s.humanPreemptedEpoch {
@@ -619,8 +703,8 @@ func (s *server) handleActLocked(ctx context.Context, req proto.PersonaControlRe
 	if code, reason := s.checkLiveSafetyLocked(ctx); code != "" {
 		return s.refuseLocked(req.Op, code, reason)
 	}
-	if err := s.ensureHumanWatchLocked(); err != nil {
-		return s.refusalFromErrorLocked(req.Op, err)
+	if s.humanWatchCancel == nil {
+		return s.refuseLocked(req.Op, codeUnavailable, "human input watch is unavailable")
 	}
 	if err := s.ensureInputLocked(ctx); err != nil {
 		return s.refusalFromErrorLocked(req.Op, err)
