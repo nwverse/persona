@@ -965,11 +965,6 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			InternalFleetAutonomyCallerOK: func(context.Context, string, string) bool { return false },
 			KnownSpace:                    func(context.Context, string) (string, error) { return "", nil },
 			SourceRequiresChosenSender:    func(string) bool { return false },
-			SavedLeaders:                  func(context.Context) ([]string, bool) { return nil, true },
-			MainOn:                        func(context.Context, string, string) bool { return false },
-			TodoTitle:                     func(string) (string, bool) { return "", false },
-			TodosChanged:                  func(context.Context) {},
-			TrackTitle:                    func(context.Context, string) (string, bool) { return "", false },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewExternalSources(nil, nonNilRequest, full) })
 		assertMissingPortPanic(t, "Request", func() { NewExternalSources(nonNilBase, nil, full) })
@@ -979,11 +974,6 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			{"EnsureTodosLoaded", func(p *ExternalSourcesPorts) { p.EnsureTodosLoaded = nil }},
 			{"InternalFleetAutonomyCallerOK", func(p *ExternalSourcesPorts) { p.InternalFleetAutonomyCallerOK = nil }},
 			{"KnownSpace", func(p *ExternalSourcesPorts) { p.KnownSpace = nil }},
-			{"SavedLeaders", func(p *ExternalSourcesPorts) { p.SavedLeaders = nil }},
-			{"MainOn", func(p *ExternalSourcesPorts) { p.MainOn = nil }},
-			{"TodoTitle", func(p *ExternalSourcesPorts) { p.TodoTitle = nil }},
-			{"TodosChanged", func(p *ExternalSourcesPorts) { p.TodosChanged = nil }},
-			{"TrackTitle", func(p *ExternalSourcesPorts) { p.TrackTitle = nil }},
 			{"SourceRequiresChosenSender", func(p *ExternalSourcesPorts) { p.SourceRequiresChosenSender = nil }},
 		}, func(p ExternalSourcesPorts) { NewExternalSources(nonNilBase, nonNilRequest, p) })
 		if NewExternalSources(nonNilBase, nonNilRequest, full) == nil {

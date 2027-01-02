@@ -215,9 +215,15 @@ PersonaCoreBytes persona_core_project_speakers_align(const uint8_t *input, size_
 PersonaCoreBytes persona_core_project_agent_highlights(const uint8_t *input, size_t length);
 // {owner, todo} -> {category, mutable_content, todo}. No delivery or authorization.
 PersonaCoreBytes persona_core_project_todo_push(const uint8_t *input, size_t length);
-// {kind, url, origin? (blocked only), allow_private} -> static handoff fields. Not permission to open a URL.
+// {operation: parse_href | client_wire | provider_wire, input}. An invalid href projects JSON null.
+PersonaCoreBytes persona_core_project_people_lookup_bounds(const uint8_t *input, size_t length);
+// One evidence object -> a JSON category string. The empty category keeps the round inline.
+PersonaCoreBytes persona_core_project_main_chat_background(const uint8_t *input, size_t length);
+// {preset, enabled?, before?, request_changes?} -> {changes} or {error}. Never applies a change.
+PersonaCoreBytes persona_core_project_onboard_presets(const uint8_t *input, size_t length);
+// {kind, url, allow_private} plus origin for blocked navigations -> node offer only, never permission to open a URL.
 PersonaCoreBytes persona_core_project_preview_handoff(const uint8_t *input, size_t length);
-// {conversation, plans, todos} -> ordered cards keyed by plan ID, including empty lines.
+// {conversation, plans, todos, now?} -> ordered cards keyed by plan ID, including empty lines.
 PersonaCoreBytes persona_core_project_plan_continuation(const uint8_t *input, size_t length);
 // {sessions, interactions, muted?} -> {card_ids} for one manager, in the supplied order.
 PersonaCoreBytes persona_core_project_persona_cards(const uint8_t *input, size_t length);

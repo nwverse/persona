@@ -559,6 +559,21 @@ var movedClusters = []struct {
 		"ClaimHeldOperation", "SettleHeldOperation", "SettleHeldTry", "DeleteHeldTry",
 		"RetryHeldOperation", "DeleteUnsureHeld", "RenewHeldOperation", "DeleteHeldOperation",
 	}},
+	// Artifact provenance version chains and staged automated writes (#34788, #53321): extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d) and package-level db.CheckProjectionWriterTx /
+	// db.VerifyWriterLease helpers.
+	{"db", "assistant/memorycontrols/provenance/provenancestore", []string{"artifact_provenance.go"}, []string{
+		"ArtifactTextSnapshotMaxBytes", "ArtifactSkillArchiveMaxRawBytes", "ArtifactSkillSnapshotMaxBytes",
+		"ErrArtifactProvenanceNotFound", "ErrArtifactVersionConflict", "ErrArtifactContentTooLarge",
+		"ErrArtifactDigestMismatch", "ErrArtifactStagedAlreadyDecided", "ErrArtifactInvalidInput",
+		"ArtifactProvenanceAppend", "ArtifactProvenanceFilter", "ArtifactProvenanceStageCreate",
+		"ArtifactContentDigest",
+		"AppendArtifactProvenanceVersion", "EraseArtifactHistory",
+		"LatestArtifactProvenanceVersion", "GetArtifactProvenanceVersion",
+		"ListArtifactProvenanceArtifacts", "ListArtifactProvenanceHistory",
+		"CreateArtifactProvenanceStaged", "GetArtifactProvenanceStaged", "ListArtifactProvenanceStaged",
+		"DecideArtifactProvenanceStaged", "ApproveAndAppendArtifactProvenanceStaged",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

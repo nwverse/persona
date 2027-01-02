@@ -273,3 +273,46 @@ func (d *DB) checkWriterLeaseEpochTx(ctx context.Context, tx pgx.Tx, expectedEpo
 	}
 	return d.checkWriterLeaseTx(ctx, tx, lease)
 }
+
+// CheckProjectionWriterTx verifies inside tx that the manager writer lease captured when tx was
+// opened is still live in PostgreSQL, preserving checkProjectionWriter semantics (deduplicated
+// through writerTx.checked, no-op on non-writerTx, HubSet, or unleased DBs).
+func CheckProjectionWriterTx(ctx context.Context, tx pgx.Tx) error {
+	return checkProjectionWriter(ctx, tx)
+}
+
+// VerifyWriterLease checks that exec's manager writer lease (when configured on a non-HubSet *DB)
+// is still valid, opening a transaction only when a lease is bound. Callers use it as a pre-write
+// fence before mutating remote node files or triggering fleet resyncs. A nil or detached SQLHandle
+// fails closed with ErrNilExecutor.
+func VerifyWriterLease(ctx context.Context, exec Executor) error {
+	if exec == nil {
+		return ErrNilExecutor
+	}
+	switch h := exec.(type) {
+	case SQLHandle:
+		if h.db == nil || h.db.pool == nil {
+			return ErrNilExecutor
+		}
+		if h.db.sets == HubSet || h.db.writerLease.Load() == nil {
+			return nil
+		}
+		return h.db.Transaction(ctx, func(tx pgx.Tx) error {
+			return checkProjectionWriter(ctx, tx)
+		})
+	case *SQLHandle:
+		if h == nil || h.db == nil || h.db.pool == nil {
+			return ErrNilExecutor
+		}
+		if h.db.sets == HubSet || h.db.writerLease.Load() == nil {
+			return nil
+		}
+		return h.db.Transaction(ctx, func(tx pgx.Tx) error {
+			return checkProjectionWriter(ctx, tx)
+		})
+	default:
+		return exec.Transaction(ctx, func(tx pgx.Tx) error {
+			return checkProjectionWriter(ctx, tx)
+		})
+	}
+}
