@@ -547,8 +547,19 @@ func TestWritePoliciesMatchInitializeManifest(t *testing.T) {
 	for _, p := range c.WritePolicies {
 		actions = append(actions, p.Action)
 		if p.Action == "enkeep_correction_decide" {
-			if !p.Reversible || p.ResourceArg != "ledger_id" || p.Ledger != "" {
-				t.Errorf("correction policy %+v must declare reversible + resource_arg=ledger_id", p)
+			wantLedger := &managedLedger{
+				Type:                 "local_revocable",
+				AllowedCallerRoles:   []string{"main", "leader"},
+				AllowedResources:     []string{"enkeep-correction-ledger"},
+				EntriesArg:           "decisions",
+				UndoArg:              "undo_op_id",
+				EntryForbiddenFields: []string{"destination", "landed", "target"},
+				MaxEntriesPerCall:    50,
+				RollingWindowSeconds: 3600,
+				RollingMaxEntries:    200,
+			}
+			if !p.Reversible || p.ResourceArg != "ledger_id" || p.Ledger != "" || !reflect.DeepEqual(p.ManagedLedger, wantLedger) {
+				t.Errorf("correction policy %+v must declare reversible + resource_arg=ledger_id + managed_ledger=%+v", p, wantLedger)
 			}
 		} else if p != (policy{Action: p.Action, Reversible: true, ResourceArg: "rulebook", Ledger: "rulebook"}) {
 			t.Errorf("policy %+v is not {reversible, rulebook, rulebook}", p)
