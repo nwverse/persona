@@ -301,6 +301,7 @@ func nodePeerCancels() map[string]bool {
 		proto.MethodRoutineCheck:           true,
 		proto.MethodScheduledScript:        true,
 		assistantwire.DeviceLaunchersCheck: true,
+		"launchers.own_service":            true,
 		"file.copy":                        true,
 		"file.zip":                         true,
 		nodeproto.StopIfIdle:               true,
