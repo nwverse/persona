@@ -44,6 +44,9 @@ func TestTimezoneAuthorityNeedsAStandingOwnerDevice(t *testing.T) {
 		{name: "extension", revoked: lookup, id: "dev-owner", change: func(h http.Header) { h.Set(assistantwire.ExtensionHeader, "ext-1") }, want: ErrTimezoneOwnerDevice},
 		{name: "no device", revoked: lookup, id: " ", want: ErrTimezoneOwnerDevice},
 		{name: "two devices", revoked: lookup, id: "dev-owner", change: func(h http.Header) { h.Add(assistantwire.DeviceIDHeader, "dev-signed-out") }, want: ErrTimezoneOwnerDevice},
+		{name: "a second device in another spelling", revoked: lookup, id: "dev-owner", change: func(h http.Header) {
+			h[strings.ToLower(assistantwire.DeviceIDHeader)] = []string{"dev-signed-out"}
+		}, want: ErrTimezoneOwnerDevice},
 		{name: "proxy assertion without a record", revoked: lookup, id: "proxy:trusted", want: ErrTimezoneOwnerDevice},
 		{name: "signed out since admission", revoked: lookup, id: "dev-signed-out", want: ErrTimezoneOwnerDevice},
 		{name: "records unavailable", revoked: broken, id: "dev-owner", want: ErrTimezoneUnverified},

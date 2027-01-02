@@ -14,7 +14,7 @@ class ApiError extends Error {
 
 vi.mock("./api", () => ({
   api: (path: string, init?: unknown) => {
-    if (path === "/auth/tokens") return devices();
+    if (path === "/auth/tokens") return devices(init);
     if (path === "/assistant") return put(path, init);
     return usage(path);
   },
@@ -216,6 +216,14 @@ describe("repeated reports (#53178)", () => {
     expect(put).toHaveBeenCalledTimes(1);
   });
 
+  it.each([["an unknown outcome", "lost"], ["no outcome", undefined], ["an outcome of another type", ["done"]]])("a kept result with %s is not taken", async (_, outcome) => {
+    const m = await tab();
+    localStorage.setItem("persona.timezoneReport", JSON.stringify({ device: owner.id, zone: m.browserTimeZone(), outcome, at: Date.now() }));
+    await m.syncBrowserTimezone();
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(localStorage.getItem("persona.timezoneReport")!)).toMatchObject({ device: owner.id, outcome: "done" });
+  });
+
   it("another device's kept result is not taken, and blocked storage only costs the sharing", async () => {
     await (await tab()).syncBrowserTimezone();
     devices.mockResolvedValue(listed({ id: "dev-owner-2", role: "full" }));
@@ -229,6 +237,19 @@ describe("repeated reports (#53178)", () => {
 });
 
 describe("a credential replaced while it is verified (#53178)", () => {
+  it("names the credential on both requests, so one another tab stores meanwhile is not sent or recorded", async () => {
+    const m = await tab();
+    put.mockImplementation(() => { getToken.mockReturnValue("other-tab-token"); return Promise.resolve({}); });
+    devices.mockResolvedValueOnce(listed(owner)).mockResolvedValue(listed({ id: "dev-read", role: "readonly" }));
+    await m.syncBrowserTimezone();
+    const credential = { token: "saved-token", tokenOwner: "saved-token" };
+    expect(devices).toHaveBeenNthCalledWith(1, expect.objectContaining(credential));
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(put).toHaveBeenCalledWith("/assistant", expect.objectContaining(credential));
+    expect(JSON.parse(localStorage.getItem("persona.timezoneReport")!)).toMatchObject({ device: "dev-owner", outcome: "done" });
+    expect(devices).toHaveBeenNthCalledWith(2, expect.objectContaining({ token: "other-tab-token" }));
+  });
+
   it("never writes on the strength of the old one; waiting reads follow the new one's report", async () => {
     const oldList = deferred<unknown>();
     devices.mockReturnValueOnce(oldList.promise);

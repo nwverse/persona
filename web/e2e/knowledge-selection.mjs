@@ -30,7 +30,7 @@ const timeout = setTimeout(() => { console.error("FAIL knowledge selection accep
 async function open(lang, theme, mode = "normal", phone = false) {
   const strings = JSON.parse(await readFile(new URL(`../src/i18n/locales/${lang}/settings-knowledge.json`, import.meta.url), "utf8"));
   const nav = JSON.parse(await readFile(new URL(`../src/i18n/locales/${lang}/settings-nav.json`, import.meta.url), "utf8"));
-  const run = { lang, theme, mode, phone, reads: [], writes: [], timezoneWrites: 0, errors: [], blocked: [], mockHellos: 0 };
+  const run = { lang, theme, mode, phone, reads: [], writes: [], profileWrites: [], errors: [], blocked: [], mockHellos: 0 };
   result.runs.push(run);
   const context = await browser.newContext({ viewport: { width: phone ? 390 : 1440, height: 900 }, colorScheme: theme, deviceScaleFactor: 1 });
   await context.addInitScript(({ lang, theme }) => {
@@ -75,12 +75,9 @@ async function open(lang, theme, mode = "normal", phone = false) {
       if (path === "/kb/docs/sanitized-filename") return route.fulfill({ json: { detail: { id: "sanitized-filename", meta: { id: "original/token:exact", source: "example-docs" } } } });
     }
     if (path === "/assistant" && request.method() === "PUT") {
-      const body = request.postDataJSON();
-      assert.deepEqual(Object.keys(body), ["timezone"]);
-      assert.equal(typeof body.timezone, "string");
-      assert.ok(body.timezone.length > 0);
-      run.timezoneWrites++;
-      return route.continue();
+      // An automated browser never reports its time zone (#53178), and nothing here edits the profile.
+      run.profileWrites.push(request.postDataJSON());
+      return route.fulfill({ json: {} });
     }
     assert.ok(["GET", "HEAD"].includes(request.method()), `Unexpected write ${path}`);
     const data = {
@@ -181,7 +178,7 @@ try {
     assert.equal(await dm().inputValue(), "30");
     await dm().fill("31"); x.emit({ type: "kb_selection", manager: "assistant" });
     await page.getByRole("alert").filter({ hasText: s.external_change }).waitFor(); assert.equal(await save().isDisabled(), true);
-    assert.ok(run.mockHellos > 0); assert.equal(run.timezoneWrites, 1); assert.deepEqual(run.blocked, []); assert.deepEqual(run.errors, []);
+    assert.ok(run.mockHellos > 0); assert.deepEqual(run.profileWrites, []); assert.deepEqual(run.blocked, []); assert.deepEqual(run.errors, []);
     result.checks.push(`${lang}/${theme}: real Settings, named pickers, original identity, whole-document round-trip, priorities, observable stale edit`);
     await x.context.close();
   }
@@ -199,9 +196,9 @@ try {
       await page.getByRole("radio", { name: "Second", exact: true }).click(); await x.expandGroup("knowledge-messages"); await x.dm().waitFor(); assert.equal(await x.dm().inputValue(), "42");
       x.release(); await page.waitForTimeout(100); assert.equal(await x.dm().inputValue(), "42");
     }
-    result.checks.push(`${mode}: negative control reached`); assert.equal(x.run.timezoneWrites, 1); assert.deepEqual(x.run.errors, []); await x.context.close();
+    result.checks.push(`${mode}: negative control reached`); assert.deepEqual(x.run.profileWrites, []); assert.deepEqual(x.run.errors, []); await x.context.close();
   }
-  const phone = await open("ja", "dark", "normal", true); await phone.expandGroup("knowledge-messages"); await phone.dm().waitFor(); await phone.shot("editor"); assert.equal(phone.run.timezoneWrites, 1); await phone.context.close();
+  const phone = await open("ja", "dark", "normal", true); await phone.expandGroup("knowledge-messages"); await phone.dm().waitFor(); await phone.shot("editor"); assert.deepEqual(phone.run.profileWrites, []); await phone.context.close();
   result.status = "passed";
 } catch (e) {
   result.status = "failed"; result.failure = e.stack; process.exitCode = 1;

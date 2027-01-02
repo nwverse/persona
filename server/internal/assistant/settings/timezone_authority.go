@@ -41,7 +41,12 @@ func (a TimezoneAuthority) Check(r *http.Request) error {
 	if !requestrole.OwnPersonFullDevice(r) {
 		return ErrTimezoneOwnerDevice
 	}
-	ids := r.Header.Values(assistantwire.DeviceIDHeader)
+	var ids []string
+	for name, values := range r.Header { // a second ID in any spelling refuses, as with the role
+		if strings.EqualFold(name, assistantwire.DeviceIDHeader) {
+			ids = append(ids, values...)
+		}
+	}
 	if len(ids) != 1 || strings.TrimSpace(ids[0]) == "" {
 		return ErrTimezoneOwnerDevice
 	}

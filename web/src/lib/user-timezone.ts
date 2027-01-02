@@ -47,11 +47,15 @@ function superseded(attempt: Attempt): boolean {
   return credentialOwner() !== attempt.owner || latest !== attempt;
 }
 
+/** The token a report verifies and writes with, named outright: another tab may store a new one at any moment, and
+ *  that one's answer must not count for this one's device. */
+type Credential = { token: string; tokenOwner: string };
+
 /** This browser's credential id when the hub lists it as one of the owner's full devices. Anything else, the hub's own
  *  token (which names no device) among them, is null. */
-async function ownDevice(): Promise<string | null> {
+async function ownDevice(credential: Credential): Promise<string | null> {
   try {
-    const list = await api<{ current?: string; tokens?: { id: string; role?: string; expires_at?: string; revoked_at?: string }[] }>("/auth/tokens");
+    const list = await api<{ current?: string; tokens?: { id: string; role?: string; expires_at?: string; revoked_at?: string }[] }>("/auth/tokens", credential);
     const own = list?.current ? list.tokens?.find((token) => token.id === list.current) : undefined;
     return own?.role === "full" && !own.expires_at && !own.revoked_at ? own.id : null;
   } catch (err) {
@@ -64,14 +68,15 @@ function refusal(err: unknown): boolean {
   return err instanceof ApiError && (err.status === 401 || err.status === 403);
 }
 
-type Shared = { device: string; zone: string; outcome: "done" | "refused" | "failed"; at: number };
+const OUTCOMES = ["done", "refused", "failed"] as const;
+type Shared = { device: string; zone: string; outcome: (typeof OUTCOMES)[number]; at: number };
 
-/** What another tab of this browser reached for the same device and zone within RETRY_MS. */
+/** What another tab of this browser reached for the same device and zone within RETRY_MS. A damaged entry is none. */
 function sharedReport(device: string, zone: string): Shared | null {
   try {
     const kept = JSON.parse(localStorage.getItem(SHARED_KEY) ?? "null") as Shared | null;
     const age = Date.now() - (kept?.at ?? NaN);
-    return kept?.device === device && kept.zone === zone && age >= 0 && age < RETRY_MS ? kept : null;
+    return kept?.device === device && kept.zone === zone && OUTCOMES.includes(kept.outcome) && age >= 0 && age < RETRY_MS ? kept : null;
   } catch {
     return null;
   }
@@ -85,17 +90,18 @@ function oneTabAtATime<T>(run: () => Promise<T>): Promise<T> {
 }
 
 async function report(attempt: Attempt): Promise<{ outcome: Outcome; at: number }> {
-  const device = await ownDevice();
+  const credential: Credential = { token: getToken(), tokenOwner: attempt.owner };
+  if (superseded(attempt)) return { outcome: "superseded", at: Date.now() };
+  const device = await ownDevice(credential);
   if (superseded(attempt)) return { outcome: "superseded", at: Date.now() };
   if (!device) return { outcome: "refused", at: Date.now() };
   return oneTabAtATime(async () => {
-    // The verified credential and the one the request carries must be the same: nothing awaits between this and api().
     if (superseded(attempt)) return { outcome: "superseded", at: Date.now() };
     const shared = sharedReport(device, attempt.zone);
     if (shared) return shared;
     let outcome: Shared["outcome"] = "done";
     try {
-      await api<unknown>("/assistant", { method: "PUT", json: { timezone: attempt.zone }, timeout: WRITE_TIMEOUT_MS });
+      await api<unknown>("/assistant", { ...credential, method: "PUT", json: { timezone: attempt.zone }, timeout: WRITE_TIMEOUT_MS });
     } catch (err) {
       outcome = refusal(err) ? "refused" : "failed";
     }
