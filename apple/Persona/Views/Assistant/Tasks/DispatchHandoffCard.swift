@@ -166,7 +166,8 @@ struct DispatchHandoffCard: View {
         }()
         let hasAgent: Bool = {
             switch meta {
-            case .agent, .interrupted: return true
+            case .agent(_, let state, _, _): return state != .done
+            case .interrupted: return true
             default: return false
             }
         }()
@@ -265,13 +266,15 @@ struct DispatchHandoffCard: View {
         if entry.sessionID != nil, let todo {
             let view = todoStore.views[todo.id]
             let at = (session?.activityAt ?? session?.updatedAt).flatMap { $0.isMeaningful ? $0 : nil }
+            let fallbackAt = Self.fallbackActivityAt(entry: entry, todo: todo, view: view)
             if entry.successor != nil {
                 let over = entry.releasedAt != nil || todo.effectiveDoneAt(view: view) != nil
-                return .agent(at: entry.releasedAt ?? at, state: Self.earlierState(session, over: over),
+                return .agent(at: entry.releasedAt ?? at ?? (over ? fallbackAt : nil),
+                              state: Self.earlierState(session, over: over),
                               limit: false, autoResumes: false)
             }
             if let session { return Self.agentMeta(todo: todo, session: session, view: view) }
-            return .agent(at: nil, state: store.state(todo), limit: false, autoResumes: false)
+            return .agent(at: fallbackAt, state: store.state(todo), limit: false, autoResumes: false)
         }
         let missingID = todo == nil ? entry.todoID : nil
         _ = todoStore.legacyRefetchVersion // a second legacy read can confirm without changing the set
@@ -297,11 +300,22 @@ struct DispatchHandoffCard: View {
         )
     }
 
+    /// Fallback activity timestamp when a linked Agent session is archived or has no activity timestamp, matching Web
+    /// `TaskRows` (`done_at`, `released_at`, `updated_at`).
+    nonisolated static func fallbackActivityAt(
+        entry: DispatchedTasks.Entry, todo: TodoItem, view: TodoSummary? = nil
+    ) -> Date? {
+        [todo.effectiveDoneAt(view: view), entry.releasedAt, todo.updatedAt]
+            .compactMap { $0 }
+            .first(where: \.isMeaningful)
+    }
+
     /// The card state for a task attached to an Agent, shared with tests that build a real active-wake card.
     nonisolated static func agentMeta(todo: TodoItem, session: Session, view: TodoSummary? = nil) -> Meta {
-        let at = (session.activityAt ?? session.updatedAt).flatMap { $0.isMeaningful ? $0 : nil }
-        let state = TaskState(todo: todo, sessions: [session], view: view)
         let closed = todo.effectiveDoneAt(view: view) != nil
+        let at = (session.activityAt ?? session.updatedAt).flatMap { $0.isMeaningful ? $0 : nil }
+            ?? (closed ? [todo.effectiveDoneAt(view: view), todo.updatedAt].compactMap { $0 }.first(where: \.isMeaningful) : nil)
+        let state = TaskState(todo: todo, sessions: [session], view: view)
         let limit = Self.limited(state: state, closed: closed, lead: session)
         if !limit, let reason = Self.interruption(session, closed: closed) {
             return .interrupted(at: at, reason: reason)

@@ -199,6 +199,18 @@ export function hostScreenVideo(input) {
   return project(12, 'screen_video', input);
 }
 
+export function hostScreenTierLadder(input) {
+  return project(12, 'screen_tier_ladder_raw', JSON.stringify(input));
+}
+
+export function hostScreenTierSignals(input) {
+  return project(12, 'screen_tier_signals_raw', JSON.stringify(input));
+}
+
+export function hostScreenTierPolicy(input) {
+  return project(12, 'screen_tier_policy_raw', JSON.stringify(input));
+}
+
 export function hostUsageWindows(input) {
   return project(12, 'usage_windows', input);
 }

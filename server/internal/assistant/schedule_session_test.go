@@ -810,3 +810,10 @@ func goroutineGone(id string) bool {
 		buf = make([]byte, 2*len(buf))
 	}
 }
+
+func scheduleRuns(s *Service) []schedule.ScheduleRun {
+	sc := s.schedule().LoadSchedule(context.Background())
+	sc.Mu.Lock()
+	defer sc.Mu.Unlock()
+	return append([]schedule.ScheduleRun(nil), sc.Runs...)
+}

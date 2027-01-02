@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_schedule
-
-package assistant
+package integration_test
 
 import (
 	"testing"
@@ -20,9 +18,9 @@ func TestTaskExecutionProgressUsesAdmittedSnapshot(t *testing.T) {
 		{"now one-off", "old-todo", "old-todo", schedule.RepeatOnce},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newFakeHub().withMachine()
+			f := newSchedFakeHub().withMachine()
 			st := newSettingsFaultStore()
-			s := newServiceOn(t, f, st)
+			s := newSchedServiceOn(t, f, st)
 			current := schedule.Task{ID: "snapshot-progress", Title: "Current check", Prompt: "Check progress",
 				Repeat: tc.repeat, EveryMinutes: 30, Enabled: true, TodoID: tc.currentTodo}
 			selected := current
@@ -32,7 +30,7 @@ func TestTaskExecutionProgressUsesAdmittedSnapshot(t *testing.T) {
 			// Fail model admission before any send so history must identify precisely that admitted task.
 			st.setFailRead(models.ModelRecordKey("task." + current.ID))
 			now := time.Now()
-			if _, err := s.schedule().RunTask(selected, now, now, true, false); err == nil || f.sent() != 0 {
+			if _, err := s.ScheduleComponent().RunTask(selected, now, now, true, false); err == nil || f.sent() != 0 {
 				t.Fatalf("failed admission sent a turn: err=%v sends=%d", err, f.sent())
 			}
 			_, runs := scheduleState(s)
@@ -52,17 +50,17 @@ func TestTaskExecutionProgressUsesAdmittedSnapshot(t *testing.T) {
 }
 
 func TestTaskExecutionBusyRunKeepsProgressAssessment(t *testing.T) {
-	f := newFakeHub().withMachine()
-	s := newTestService(t, f)
+	f := newSchedFakeHub().withMachine()
+	s := newSchedService(t, f)
 	task := schedule.Task{ID: "busy-progress", Title: "Progress check", Prompt: "Check progress",
 		Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true, TodoID: "current-todo"}
 	setTasks(s, task)
-	if !s.schedule().SchedState().Begin(task.ID) {
+	if !s.ScheduleComponent().SchedState().Begin(task.ID) {
 		t.Fatal("could not reserve the task's existing send")
 	}
-	defer s.schedule().SchedState().End(task.ID)
+	defer s.ScheduleComponent().SchedState().End(task.ID)
 	now := time.Now()
-	if _, err := s.schedule().RunTask(task, now, now, true, false); err != schedule.ErrTaskBusy || f.sent() != 0 {
+	if _, err := s.ScheduleComponent().RunTask(task, now, now, true, false); err != schedule.ErrTaskBusy || f.sent() != 0 {
 		t.Fatalf("busy task was sent: err=%v sends=%d", err, f.sent())
 	}
 	_, runs := scheduleState(s)

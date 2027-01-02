@@ -9,9 +9,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/schedule/scheduletest"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -138,4 +140,25 @@ func TestLinkedRunWithoutItsOwnTurn(t *testing.T) {
 	if own.State != "progress" || own.Reason != "Nothing was started because execution slots are busy." {
 		t.Fatalf("a run in its own conversation lost its latest turn's reply: %+v", own)
 	}
+}
+
+func hubRunPrompt(key, state string) string {
+	task := schedule.Task{ID: "patrol", Title: "Patrol", Prompt: "Report only new issues", Repeat: schedule.RepeatInterval, EveryMinutes: 30}
+	if state != "" {
+		task.StateNote = &schedule.TaskStateNote{Text: state, Revision: 1}
+	}
+	task.StateRunKey = key
+	at := time.Date(2026, 11, 16, 8, 0, 0, 0, time.UTC)
+	return prompts.MessageSourceText(schedule.TaskPrompt(task, at, at, time.UTC, false, false, true), schedule.TaskMessageSource(task))
+}
+
+type runChat struct{ *scheduletest.RunChat }
+
+func newRunChat(codex bool) *runChat               { return &runChat{RunChat: scheduletest.NewRunChat(codex)} }
+func (c *runChat) user(text string, snapshot bool) { c.User(text, snapshot) }
+func (c *runChat) reply(text string)               { c.Reply(text) }
+func (c *runChat) queued(text string)              { c.Queued(text) }
+func (c *runChat) page(t *testing.T) []proto.Item {
+	t.Helper()
+	return c.Page(t, schedule.TaskStateTurns)
 }
