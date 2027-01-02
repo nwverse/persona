@@ -52,7 +52,7 @@ func (n *Node) setCodexSpeed(ctx context.Context, c *nodeassistant.CodexConn, ti
 	thread, model, revision, tiers := c.SpeedChoice(procModel, "")
 	if model == "" && sessionID != "" {
 		if owner := ownerOf(c.Process(), n); owner != nil {
-			if metaModel := owner.metaOf(sessionID).model; metaModel != "" {
+			if metaModel := owner.metaOf(sessionID).Tail().Model; metaModel != "" {
 				thread, _, revision, tiers = c.SpeedChoice("", metaModel)
 			}
 		}

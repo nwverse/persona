@@ -1,16 +1,18 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 func TestAgentIntroducedDetectorsAndCodexStartedAt(t *testing.T) {
@@ -55,7 +57,7 @@ func TestAgentIntroducedDetectorsAndCodexStartedAt(t *testing.T) {
 		{`{"type":"user","cwd":"/repo","teamName":"alpha","message":{"role":"user","content":"hi"}}`, true},
 		{`{"type":"user","cwd":"/repo","agentName":"rev","message":{"role":"user","content":"hi"}}`, true},
 	} {
-		if _, _, got := parseTranscriptHeadBytes([]byte(tc.line + "\n")); got != tc.want {
+		if _, _, got := metadata.ParseTranscriptHeadBytes([]byte(tc.line + "\n")); got != tc.want {
 			t.Errorf("want %v for %s", tc.want, tc.line)
 		}
 	}
@@ -63,7 +65,7 @@ func TestAgentIntroducedDetectorsAndCodexStartedAt(t *testing.T) {
 	_ = os.WriteFile(big, []byte(`{"type":"user","cwd":"/repo","message":{"role":"user","content":"`+strings.Repeat("a", 300*1024)+`"},"isSidechain":true}`+"\n"), 0o600)
 	f, _ := os.Open(big)
 	defer f.Close()
-	if _, _, got := transcriptHead(f); !got {
+	if _, _, got := transcript.ReadHead(f); !got {
 		t.Fatal(">256KB line-1 sidechain must be detected")
 	}
 	list := []proto.Session{{SessionID: "p", PaneID: "w:1"}, {SessionID: "c", PaneID: "w:2"}}

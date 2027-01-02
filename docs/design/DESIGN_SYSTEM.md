@@ -459,6 +459,7 @@ Reduce Motion:
 - One SF Symbol per meaning, registered in `Theme.Icon` (`apple/Shared/Design/Icons.swift`, 350 entries). Draw through `ThemedIcon` (`apple/Persona/DesignSystem/ThemedIcon.swift`) so the style's icon language applies (weight, outline form, substitutions).
 - Some states stay filled in every style (`keepsFill`, `apple/Shared/Design/IconSpec.swift`).
 - Beside text, size an icon with a font level. In a box, use `Size.mark*`, `icon*`, `well*` or `avatar*` with `scaledFrame`. Details in `docs/apple/icons.md`.
+- Inline pinned message shortcuts on iOS (`MessagePinnedActions` in `apple/Persona/Views/Chat/MessageMenu.swift` and sibling `PinnedReactionPicker` in `apple/Persona/DesignSystem/MessageReactionViews.swift`, #53047) use `Theme.MessageActionIcon` (`apple/Shared/Design/ChatLayoutTokens.swift`): `Theme.Font.caption` (13 pt `.footnote`) with `Image.Scale.small` in `.secondary` ink (about 13–15 pt glyphs at default Dynamic Type, aligned with message metadata and the web's 14 px footer icons) inside a `Theme.Size.tapTarget` (44 pt) `tapTargetFrame`.
 - Raw symbol names still appear in about 87 baselined places (settings rows, Lark, notification actions, controls).
 - Extension catalog artwork uses `ExtensionLogo` with the existing `ExtensionRemoteImage` loader on market rows,
   market details and installed-extension settings. HTTPS artwork is fitted rather than cropped, sized with existing

@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/machineops"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
@@ -73,7 +74,7 @@ func (n *Node) DispatchStart(ctx context.Context, method string, p startflow.Ses
 		defer func() {
 			if sess := nodekit.StartResultSession(result, resultErr); sess != nil && sess.SessionID != "" {
 				n.state.AttachParent(sess, n.ResolveAlias, parentSID, parentMID, origin)
-				n.applySubagentState(sess, parentSID, parentMID, origin)
+				sessionlist.ApplySubagentState(n.MachineID, sess, parentSID, parentMID, origin)
 			}
 		}()
 	}
@@ -126,14 +127,14 @@ func (n *Node) DispatchStart(ctx context.Context, method string, p startflow.Ses
 	if p.ClientMsgID != "" {
 		after, source := 0, transcriptindex.EchoInTranscript
 		if p.ResumeSessionID != "" {
-			boundary := n.echoBase(p.ResumeSessionID)
-			after, source = boundary.seq, boundary.in
+			boundary := n.messages().Base(p.ResumeSessionID)
+			after, source = boundary.Seq(), boundary.In()
 		}
 		echo = &transcriptindex.EchoRecord{ClientMsgID: p.ClientMsgID, Source: p.MessageSource, Images: len(p.Images), SentAt: time.Now(), AfterSeq: after, In: source}
 		defer func() {
 			session := nodekit.StartResultSession(result, resultErr)
 			if resultErr == nil && echo != nil && session != nil {
-				n.recordEchoStart(echo, session.SessionID, tiReceipt.EchoText(echoPrompt))
+				n.messages().RecordStart(echo, session.SessionID, tiReceipt.EchoText(echoPrompt))
 			}
 		}()
 	}

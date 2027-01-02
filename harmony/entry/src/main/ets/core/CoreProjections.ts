@@ -82,6 +82,10 @@ export interface CoreProjectionHooks {
   coreProjectDueGroups?: (input: string) => string;
   coreProjectAttentionDecay?: (input: string) => string;
   coreProjectScreenInput?: (input: string) => string;
+  /** Offline replays only. No authorization, session or media side effects. */
+  coreProjectApprovalPolicy?: (input: string) => string;
+  coreProjectScreenLink?: (input: string) => string;
+  coreProjectScreenVideo?: (input: string) => string;
   /** Retained document and roster previews only. Call off the UI thread. */
   coreProjectSpeakersNames?: (input: string) => string;
   coreProjectMinutesOverview?: (input: string) => string;
@@ -161,6 +165,9 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectDueGroups) next.coreProjectDueGroups = source.coreProjectDueGroups;
   if (source.coreProjectAttentionDecay) next.coreProjectAttentionDecay = source.coreProjectAttentionDecay;
   if (source.coreProjectScreenInput) next.coreProjectScreenInput = source.coreProjectScreenInput;
+  if (source.coreProjectApprovalPolicy) next.coreProjectApprovalPolicy = source.coreProjectApprovalPolicy;
+  if (source.coreProjectScreenLink) next.coreProjectScreenLink = source.coreProjectScreenLink;
+  if (source.coreProjectScreenVideo) next.coreProjectScreenVideo = source.coreProjectScreenVideo;
   if (source.coreProjectSpeakersNames) next.coreProjectSpeakersNames = source.coreProjectSpeakersNames;
   if (source.coreProjectMinutesOverview) next.coreProjectMinutesOverview = source.coreProjectMinutesOverview;
   if (source.coreProjectMinutesDebates) next.coreProjectMinutesDebates = source.coreProjectMinutesDebates;
@@ -249,6 +256,9 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectDueGroups) merged.coreProjectDueGroups = hooks.coreProjectDueGroups;
   if (hooks.coreProjectAttentionDecay) merged.coreProjectAttentionDecay = hooks.coreProjectAttentionDecay;
   if (hooks.coreProjectScreenInput) merged.coreProjectScreenInput = hooks.coreProjectScreenInput;
+  if (hooks.coreProjectApprovalPolicy) merged.coreProjectApprovalPolicy = hooks.coreProjectApprovalPolicy;
+  if (hooks.coreProjectScreenLink) merged.coreProjectScreenLink = hooks.coreProjectScreenLink;
+  if (hooks.coreProjectScreenVideo) merged.coreProjectScreenVideo = hooks.coreProjectScreenVideo;
   if (hooks.coreProjectSpeakersNames) merged.coreProjectSpeakersNames = hooks.coreProjectSpeakersNames;
   if (hooks.coreProjectMinutesOverview) merged.coreProjectMinutesOverview = hooks.coreProjectMinutesOverview;
   if (hooks.coreProjectMinutesDebates) merged.coreProjectMinutesDebates = hooks.coreProjectMinutesDebates;
@@ -406,6 +416,18 @@ export function projectAttentionDecayOrFallback<T>(input: string, decode: (json:
 
 export function projectScreenInputOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectScreenInput, input, decode, pureTS);
+}
+
+export function projectApprovalPolicyOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectApprovalPolicy, input, decode, pureTS);
+}
+
+export function projectScreenLinkOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectScreenLink, input, decode, pureTS);
+}
+
+export function projectScreenVideoOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectScreenVideo, input, decode, pureTS);
 }
 
 export function projectSpeakersNamesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {

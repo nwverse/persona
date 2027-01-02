@@ -426,6 +426,12 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectAttentionDecay(input));
   hooks.coreProjectScreenInput = displayReplay(() => typeof native.coreProjectScreenInput === 'function',
     (input: string): string => native.coreProjectScreenInput(input));
+  hooks.coreProjectApprovalPolicy = displayReplay(() => typeof native.coreProjectApprovalPolicy === 'function',
+    (input: string): string => native.coreProjectApprovalPolicy(input));
+  hooks.coreProjectScreenLink = displayReplay(() => typeof native.coreProjectScreenLink === 'function',
+    (input: string): string => native.coreProjectScreenLink(input));
+  hooks.coreProjectScreenVideo = displayReplay(() => typeof native.coreProjectScreenVideo === 'function',
+    (input: string): string => native.coreProjectScreenVideo(input));
   hooks.coreProjectSpeakersNames = displayReplay(() => typeof native.coreProjectSpeakersNames === 'function',
     (input: string): string => native.coreProjectSpeakersNames(input));
   hooks.coreProjectMinutesOverview = displayReplay(() => typeof native.coreProjectMinutesOverview === 'function',
@@ -648,6 +654,9 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectDueGroups) names.push('coreProjectDueGroups');
   if (hooks.coreProjectAttentionDecay) names.push('coreProjectAttentionDecay');
   if (hooks.coreProjectScreenInput) names.push('coreProjectScreenInput');
+  if (hooks.coreProjectApprovalPolicy) names.push('coreProjectApprovalPolicy');
+  if (hooks.coreProjectScreenLink) names.push('coreProjectScreenLink');
+  if (hooks.coreProjectScreenVideo) names.push('coreProjectScreenVideo');
   if (hooks.coreProjectSpeakersNames) names.push('coreProjectSpeakersNames');
   if (hooks.coreProjectMinutesOverview) names.push('coreProjectMinutesOverview');
   if (hooks.coreProjectMinutesDebates) names.push('coreProjectMinutesDebates');

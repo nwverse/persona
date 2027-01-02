@@ -198,7 +198,7 @@ func TestLiveTerminalRewind(t *testing.T) {
 		panes: panes.SeededForTest(nil, map[string]host.Agent{id: {PaneID: pane, Agent: "claude", AgentStatus: "done"}}, nil)}
 	n.localTranscripts.Paths().Replace(map[string]string{id: path}, nil)
 	row := func() proto.Session {
-		for _, s := range n.sessionList(ctx, false) {
+		for _, s := range n.listing().List(ctx, false) {
 			if s.SessionID == id {
 				return s
 			}
@@ -207,11 +207,11 @@ func TestLiveTerminalRewind(t *testing.T) {
 		return proto.Session{}
 	}
 	before := row()
-	f, err := n.file(id)
+	f, err := n.files().Open(id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.refresh(id, f)
+	n.output().Refresh(id, f)
 	target, ok := f.LastPrompt()
 	if !ok {
 		t.Fatal("the last prompt is not one a rewind could go back over")
@@ -304,14 +304,14 @@ func TestLiveTerminalRewind(t *testing.T) {
 	}
 	keys("enter") // the prompt left in the box, sent again
 	for end := time.Now().Add(90 * time.Second); time.Now().Before(end); time.Sleep(time.Second) {
-		n.refresh(id, f)
+		n.output().Refresh(id, f)
 		if lp, ok := f.LastPrompt(); ok && lp.UUID != target.UUID && lp.Text == target.Text {
 			break
 		}
 	}
 	n.mu.Lock()
 	m := n.transcriptMetaCache.Metas().Value(path)
-	m.readAt = time.Time{}
+	m = m.WithReadAt(time.Time{})
 	n.transcriptMetaCache.Metas().Put(path, m)
 	n.mu.Unlock()
 	again := row()

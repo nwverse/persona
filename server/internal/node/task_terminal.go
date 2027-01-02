@@ -39,10 +39,10 @@ func (n *Node) TaskActivity(id, pane string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	m := n.meta(p, fi)
-	return m.bgWait || len(m.queue) > 0 || m.queueInternal > 0 || len(m.bg) > 0 || m.loop != nil ||
+	m := n.metadata().Read(p, fi)
+	return m.Pending() || len(m.Tail().Queue) > 0 || m.Tail().QueuedInternal > 0 || len(m.Background()) > 0 || m.Loop() != nil ||
 		slices.ContainsFunc(n.subagentsInPass(id, nil), func(a proto.Subagent) bool { return a.Running }) ||
-		slices.ContainsFunc(subagentlife.Workflows(subagentlife.Directory(n.TranscriptPath(id)), id, m.wf, m.wfScript), func(w proto.Workflow) bool { return w.Running }) ||
+		slices.ContainsFunc(subagentlife.Workflows(subagentlife.Directory(n.TranscriptPath(id)), id, m.Workflows(), m.Scripts()), func(w proto.Workflow) bool { return w.Running }) ||
 		len(n.ports.PanePorts(pane)) > 0, nil
 }
 

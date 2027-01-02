@@ -3,10 +3,10 @@ package node
 import (
 	"context"
 
-	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
-
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,22 +28,25 @@ func (n *Node) terminalModes() codexterminal.Modes {
 	}
 }
 
-func (m quickMeta) terminalFacts() codexterminal.ModeFacts {
+func terminalFacts(meta metadata.Meta) codexterminal.ModeFacts {
+	m := meta.Tail()
 	return codexterminal.ModeFacts{
-		Model:         m.model,
-		Effort:        m.effort,
-		ServiceTier:   m.serviceTier,
-		ModelAt:       m.modelAt,
-		ServiceTierAt: m.serviceTierAt,
-		Start:         m.start,
-		Speed:         m.speed,
+		Model:         m.Model,
+		Effort:        m.Effort,
+		ServiceTier:   m.ServiceTier,
+		ModelAt:       m.ModelAt,
+		ServiceTierAt: m.ServiceTierAt,
+		Start:         m.Start,
+		Speed:         m.Speed,
 	}
 }
 
-func (p modeStore) Forget(id string)                       { p.n.forgetMeta(p.n.TranscriptPath(id)) }
-func (p modeStore) Read(id string) codexterminal.ModeFacts { return p.n.metaOf(id).terminalFacts() }
-func (p modeStore) NoteModel(id, model, effort string)     { p.n.noteModel(id, model, effort) }
-func (p modeStore) SpeedAvailable(s *proto.Session) bool   { return p.n.terminalSpeedAvailable(s) }
+func (p modeStore) Forget(id string) { p.n.forgetMeta(p.n.TranscriptPath(id)) }
+func (p modeStore) Read(id string) codexterminal.ModeFacts {
+	return terminalFacts(p.n.metaOf(id))
+}
+func (p modeStore) NoteModel(id, model, effort string)   { p.n.noteModel(id, model, effort) }
+func (p modeStore) SpeedAvailable(s *proto.Session) bool { return p.n.terminalSpeedAvailable(s) }
 func (p terminalPaneHost) Prompt(ctx context.Context, pane, cmd string) error {
 	return p.n.terminalInput().Prompt(ctx, pane, cmd)
 }

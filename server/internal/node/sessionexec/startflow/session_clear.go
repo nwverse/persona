@@ -26,9 +26,11 @@ type VisitorCheck interface{ Visitor(string) bool }
 type TabMarker interface {
 	MarkTab(context.Context, host.Launcher, host.PaneRef, string)
 }
+type PaneOwners interface {
+	AlsoOpenIn(string) []string
+}
 type ClearDrivers[E any] interface {
 	ClearDriver(string) (ClearOwner[E], bool)
-	AlsoOpenIn(string) []string
 	OffLauncher(string) bool
 	ClearExecution(string, record.View) E
 	ForgetSettings(string)
@@ -49,6 +51,7 @@ type Clear[E any] struct {
 	book     *switchflow.Book
 	stops    termflow.Stops
 	workSent *termflow.Sent
+	owners   PaneOwners
 	drivers  ClearDrivers[E]
 	screen   Observation
 	events   ListEvents
@@ -56,8 +59,8 @@ type Clear[E any] struct {
 	tabs     TabMarker
 }
 
-func NewClear[E any](state *record.Store, flags VisitorCheck, dir *sessionexec.Directory, starts *State, switches switchflow.Flow, book *switchflow.Book, stops termflow.Stops, workSent *termflow.Sent, drivers ClearDrivers[E], screen Observation, events ListEvents, folds *hooks.FoldGrantTable, tabs TabMarker) Clear[E] {
-	return Clear[E]{state, flags, dir, starts, switches, book, stops, workSent, drivers, screen, events, folds, tabs}
+func NewClear[E any](state *record.Store, flags VisitorCheck, dir *sessionexec.Directory, starts *State, switches switchflow.Flow, book *switchflow.Book, stops termflow.Stops, workSent *termflow.Sent, owners PaneOwners, drivers ClearDrivers[E], screen Observation, events ListEvents, folds *hooks.FoldGrantTable, tabs TabMarker) Clear[E] {
+	return Clear[E]{state, flags, dir, starts, switches, book, stops, workSent, owners, drivers, screen, events, folds, tabs}
 }
 
 type ClearPlan[E any] struct {
@@ -199,7 +202,7 @@ func (n Clear[E]) checkClearIdle(ctx context.Context, id string, site switchflow
 	}
 
 	current, live := n.screen.Agent(id)
-	if !live || current.PaneID != site.Agent().PaneID || n.switches.EngineOf(current) != n.switches.EngineOf(site.Agent()) || len(n.drivers.AlsoOpenIn(id)) != 0 {
+	if !live || current.PaneID != site.Agent().PaneID || n.switches.EngineOf(current) != n.switches.EngineOf(site.Agent()) || len(n.owners.AlsoOpenIn(id)) != 0 {
 		return ClearUnsupported("the Agent does not have a unique live terminal")
 	}
 	if n.switches.UnderWay(id) || n.clearSessionBusy(id, current, owner) {

@@ -130,8 +130,8 @@ func TestUpstreamUnavailableReadinessStaysNonBlockingInAllLocales(t *testing.T) 
 
 // Readiness words it in every language, offers trying again rather than setting up a model, and does not hold the
 // main conversation in setup. Only a node that announces assistant_tool_search_fallback sends every tool there from
-// now on, so only for one the words say so; an older node's (or one the manager cannot ask, for which the Host says no:
-// the root's TestReadinessHostNodeAnnounced) are plain retry advice.
+// now on, so only for one the words say so; an older node's (or one the manager cannot ask, for which the announcer
+// says no: the root's TestReadinessHostNodeAnnounced) are plain retry advice.
 func TestToolSearchRefusalReadinessStep(t *testing.T) {
 	d := assistantwire.Device{ID: "mac", Name: "mac"}
 	for _, tc := range []struct {
@@ -139,8 +139,8 @@ func TestToolSearchRefusalReadinessStep(t *testing.T) {
 		s        *Component
 		fallback bool
 	}{
-		{"a node that falls back", New(toolSearchHost{announced: true}), true},
-		{"an older node", New(toolSearchHost{}), false},
+		{"a node that falls back", New(nil, WithCollaborators(nil, nil, func() NodeAnnouncer { return toolSearchAnnouncer{announced: true} })), true},
+		{"an older node", New(nil, WithCollaborators(nil, nil, func() NodeAnnouncer { return toolSearchAnnouncer{} })), false},
 	} {
 		details := map[string]bool{}
 		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
@@ -157,7 +157,7 @@ func TestToolSearchRefusalReadinessStep(t *testing.T) {
 			t.Errorf("%s: not worded in each language: %v", tc.name, details)
 		}
 	}
-	other := New(toolSearchHost{announced: true}).toolSearchWords(i18n.En, d,
+	other := New(nil, WithCollaborators(nil, nil, func() NodeAnnouncer { return toolSearchAnnouncer{announced: true} })).toolSearchWords(i18n.En, d,
 		New(nil).readinessStep(i18n.En, StepModel, StepProblem, proto.TurnErrorModelRoute, "mac", "gw", "connect_model"))
 	if strings.Contains(other.Detail, "every tool") {
 		t.Errorf("another code took the tool-search words: %q", other.Detail)
@@ -167,13 +167,11 @@ func TestToolSearchRefusalReadinessStep(t *testing.T) {
 	}
 }
 
-// toolSearchHost is a Host whose computer's node announced assistant_tool_search_fallback when announced; the words
-// ask it nothing else.
-type toolSearchHost struct {
-	Host
+// toolSearchAnnouncer is a NodeAnnouncer whose computer's node announced assistant_tool_search_fallback when announced.
+type toolSearchAnnouncer struct {
 	announced bool
 }
 
-func (h toolSearchHost) NodeAnnounced(_, capability string) bool {
-	return h.announced && capability == nodeproto.AssistantToolSearchFallback
+func (a toolSearchAnnouncer) NodeAnnounced(_, capability string) bool {
+	return a.announced && capability == nodeproto.AssistantToolSearchFallback
 }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -39,7 +40,7 @@ func TestRuntimeAwayKeepsItsClaudeConversations(t *testing.T) {
 		defer nowMu.Unlock()
 		return now
 	}))
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 	dir := filepath.Join(n.home, ".claude", "projects", "-src-app")
 	writeClaudeRun(t, dir, claudeID, time.Minute, "sdk-cli", "sdk-cli") // Paseo's transcripts read as one-shot runs
 	writeClaudeRun(t, dir, ownT, 2*time.Minute, "sdk-cli", "sdk-cli")
@@ -55,7 +56,7 @@ func TestRuntimeAwayKeepsItsClaudeConversations(t *testing.T) {
 
 	_ = host.conn.Close()
 	waitFor(t, "the runtime left", func() bool { return runtimeGone(n, "paseo") && listed(t, n)[ownID].Status == proto.StatusOffline })
-	freshOffline()
+	sessionlist.ClearOfflineRows()
 	got := listed(t, n)
 	for _, id := range []string{claudeID, ownID} {
 		s := got[id]
@@ -110,7 +111,7 @@ func TestRuntimeAwayKeepsItsClaudeConversations(t *testing.T) {
 	nowMu.Lock()
 	now = now.Add(runtimereg.UnlistedKeep + time.Second)
 	nowMu.Unlock()
-	freshOffline()
+	sessionlist.ClearOfflineRows()
 	if s, ok := listed(t, n)[claudeID]; ok {
 		t.Fatalf("listed long after its runtime left: %+v", s)
 	}
@@ -124,7 +125,7 @@ func TestRuntimeArchivedTranscriptIsTheNodes(t *testing.T) {
 	const id = "5d510000-0000-4000-8000-0000000000b7"
 	t.Setenv("PERSONA_HOME", "")
 	n, _ := runtimeNode(t)
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 	writeClaudeRun(t, filepath.Join(n.home, ".claude", "projects", "-src-app"), id, time.Minute, "sdk-cli", "sdk-cli")
 	if err := n.useEngine(context.Background(), proto.EnginePaseo); err != nil {
 		t.Fatal(err)
@@ -247,7 +248,7 @@ func TestRuntimeRowNamesTheIdsItsConversationWentBy(t *testing.T) {
 	)
 	t.Setenv("PERSONA_HOME", "")
 	n, _ := runtimeNode(t)
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 	writeFork(t, n, root, "")
 	writeFork(t, n, middle, root)
 	writeFork(t, n, now, middle)
@@ -261,7 +262,7 @@ func TestRuntimeRowNamesTheIdsItsConversationWentBy(t *testing.T) {
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{
 		row(root, now), row("paseo-d4", mine), row(other, other), row(plain, plain)}, "unlisted_transcripts": []string{middle}})
 	waitFor(t, "listed", func() bool { return listed(t, n)["paseo-d4"].SourceKind == proto.SourceRuntime })
-	freshOffline()
+	sessionlist.ClearOfflineRows()
 	got := listed(t, n)
 	for id, want := range map[string][]string{root: {now, middle}, "paseo-d4": {mine}, other: nil, plain: nil} {
 		if s := got[id]; !slices.Equal(s.Aliases(), want) {
@@ -289,7 +290,7 @@ func TestRuntimeRowNamesTheSessionsItsConversationRanInBefore(t *testing.T) {
 	)
 	t.Setenv("PERSONA_HOME", "")
 	n, _ := runtimeNode(t)
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 	dir := filepath.Join(n.home, ".claude", "projects", "-src-app")
 	for _, id := range []string{now, before, first, other, loose} {
 		writeClaudeRun(t, dir, id, time.Minute, "cli")
@@ -304,7 +305,7 @@ func TestRuntimeRowNamesTheSessionsItsConversationRanInBefore(t *testing.T) {
 	waitFor(t, "listed", func() bool { return listed(t, n)["paseo-e1"].SourceKind == proto.SourceRuntime })
 	check := func(step string) {
 		t.Helper()
-		freshOffline()
+		sessionlist.ClearOfflineRows()
 		got := listed(t, n)
 		row := got["paseo-e1"]
 		if a := row.Aliases(); !slices.Equal(a, []string{now, before, first}) {

@@ -38,7 +38,7 @@ func TestCodexRewindPreservesNativePaneOperations(t *testing.T) {
 			n.mu.Lock()
 			seedLiveAgent(n, remoteRaw, host.Agent{Agent: "codex", PaneID: "w1:p1", Cwd: n.home, AgentStatus: proto.StatusWorking})
 			n.mu.Unlock()
-			rows := n.sessionList(context.Background(), false)
+			rows := n.listing().List(context.Background(), false)
 			row := byID(decodeSessions(t, rows))[remoteRaw]
 			if row.Status != proto.StatusWorking || row.CodexRoute != route {
 				t.Fatalf("native row status %q route %q", row.Status, row.CodexRoute)

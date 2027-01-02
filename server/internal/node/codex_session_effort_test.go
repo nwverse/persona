@@ -67,7 +67,7 @@ func TestCodexSessionEffortBeyondQuickTail(t *testing.T) {
 	rollout := filepath.Join(n.home, ".codex", "sessions", now.Format("2006/01/02"), "rollout-"+now.Format("2006-01-02T15-04-05")+"-"+id+".jsonl")
 	n.codexPool.Register(filepath.Join(n.home, ".codex"), id, rollout)
 	waitFor(t, "latest recorded effort outside the quick tail", func() bool {
-		return n.metaOf(id).effort == "max"
+		return n.metaOf(id).Tail().Effort == "max"
 	})
 	if got := paneRow(t, n, id).Effort; got != "max" {
 		t.Fatalf("session effort after the full metadata scan: %q", got)

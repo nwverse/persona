@@ -869,6 +869,19 @@ export_replay!(
     chat_export,
     persona_core_domain::chat_export::MAX_BYTES
 );
+export_replay!(persona_core_project_approval_policy, approval_policy, REPLAY_LIMIT);
+#[cfg(feature = "frame-replay")]
+export_replay!(
+    persona_core_project_screen_link,
+    screen_link,
+    persona_core_domain::screen_link::MAX_BYTES
+);
+#[cfg(feature = "frame-replay")]
+export_replay!(
+    persona_core_project_screen_video,
+    screen_video,
+    persona_core_domain::screen_video::MAX_BYTES
+);
 
 #[cfg(feature = "meeting-replay")]
 export_replay!(persona_core_project_speakers_names, speakers_names, REPLAY_LIMIT);

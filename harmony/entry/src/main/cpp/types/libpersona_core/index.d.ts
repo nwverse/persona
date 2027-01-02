@@ -59,6 +59,9 @@ export interface PersonaCoreNative {
   coreProjectDueGroups(input: string): string;
   coreProjectAttentionDecay(input: string): string;
   coreProjectScreenInput(input: string): string;
+  coreProjectApprovalPolicy(input: string): string;
+  coreProjectScreenLink(input: string): string;
+  coreProjectScreenVideo(input: string): string;
   coreProjectSpeakersNames(input: string): string;
   coreProjectMinutesOverview(input: string): string;
   coreProjectMinutesDebates(input: string): string;

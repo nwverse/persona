@@ -33,6 +33,33 @@ public enum PersonaCoreProjections {
         try project(inputJSON, using: persona_core_project_viewed_images)
     }
 
+    /// Projects one complete Agents snapshot into ordered rows, badge_rows, badge and header. `bot_homes` is the
+    /// counted Home Chat subset and is omitted when zero.
+    public static func needsYou(inputJSON: String) throws -> String {
+        try project(inputJSON, using: persona_core_project_needs_you)
+    }
+
+    /// Projects one sidebar snapshot into `{directions, pinned, groups, waiting, recent}`.
+    public static func sidebarChats(inputJSON: String) throws -> String {
+        try project(inputJSON, using: persona_core_project_sidebar_chats)
+    }
+
+    /// Searches one caller-timed session snapshot and returns an ordered JSON array of
+    /// `{machine_id, session_id, score}`, including `[]` for no hits.
+    public static func sessionSearch(inputJSON: String) throws -> String {
+        try project(inputJSON, using: persona_core_project_session_search)
+    }
+
+    /// Projects one hub item into `{fields: [[group, text], ...], index: string | null}`.
+    public static func chatSearch(inputJSON: String) throws -> String {
+        try project(inputJSON, using: persona_core_project_chat_search)
+    }
+
+    /// Projects one `{operation, input}` request for an Inbox snapshot or section-bar trace.
+    public static func inbox(inputJSON: String) throws -> String {
+        try project(inputJSON, using: persona_core_project_inbox)
+    }
+
     private static func project(
         _ input: String,
         using projection: (UnsafePointer<UInt8>?, Int) -> PersonaCoreBytes

@@ -67,8 +67,8 @@ func (c claudeCLI) PrepareClear(ctx context.Context, site switchflow.Site, p *st
 	if err := validModes(p.Settings().Mode, p.Settings().Effort); err != nil {
 		return startflow.ClearUnsupported(err.Error())
 	}
-	if m := n.metaOf(p.ID()); m.titleManual && p.Settings().Title == "" {
-		p.Settings().Title = m.title
+	if m := n.metaOf(p.ID()).Tail(); m.TitleManual && p.Settings().Title == "" {
+		p.Settings().Title = m.Title
 	}
 	return nil
 }
@@ -130,18 +130,18 @@ func (c codexCLI) PrepareClear(ctx context.Context, site switchflow.Site, p *sta
 			return startflow.ClearUnsupported("the original Codex thread could not be located for recovery")
 		}
 		n.forgetMeta(codexPath)
-		m := n.metaOf(p.ID())
-		rolloutModel := m.model
-		if m.speed.Model != "" && !m.speed.At.Before(m.modelAt) {
-			rolloutModel = m.speed.Model
+		m := n.metaOf(p.ID()).Tail()
+		rolloutModel := m.Model
+		if m.Speed.Model != "" && !m.Speed.At.Before(m.ModelAt) {
+			rolloutModel = m.Speed.Model
 		}
 		if rolloutModel != "" {
 			p.Execution().Model = rolloutModel
 		}
-		if m.effort != "" {
-			p.Execution().Effort = m.effort
+		if m.Effort != "" {
+			p.Execution().Effort = m.Effort
 		}
-		if p.Settings().Mode == "" && m.mode == "never" && m.sandbox == "danger-full-access" {
+		if p.Settings().Mode == "" && m.Mode == "never" && m.Sandbox == "danger-full-access" {
 			p.Settings().Mode = proto.ModeBypass
 		}
 		var pendingModel, pendingEffort, threadModel, threadEffort string
@@ -165,8 +165,8 @@ func (c codexCLI) PrepareClear(ctx context.Context, site switchflow.Site, p *sta
 		if resetFingerprint {
 			p.Execution().Fingerprint = ""
 		}
-		if p.Settings().Title == "" && m.titleManual {
-			p.Settings().Title = m.title
+		if p.Settings().Title == "" && m.TitleManual {
+			p.Settings().Title = m.Title
 		}
 	}
 	if err := n.cli(p.Engine()).(switchflow.Target).CheckLauncher(ctx, p.Launcher(), p.Execution().Model); err != nil {

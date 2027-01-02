@@ -21,6 +21,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/runtimebind"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -165,7 +166,7 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 	if err != nil || !file.Mode().IsRegular() {
 		return "", false, sessionexec.Refusal("fork_unsupported", i18n.Err("claude-takeover.fork_transcript").Error(), nil)
 	}
-	m := n.meta(src, file)
+	m := n.metadata().Read(src, file)
 	var outside claudeProc
 	if !live {
 		outside, _ = n.liveClaudeByIDIn(id, nil)
@@ -174,17 +175,17 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 		}
 	}
 	profile := claude.TranscriptProfile(src)
-	desktop := m.surface == transcript.SurfaceDesktop || claude.IsDesktopEntrypoint(outside.Entrypoint)
+	desktop := m.Tail().Surface == transcript.SurfaceDesktop || claude.IsDesktopEntrypoint(outside.Entrypoint)
 	var desktopCwd string
 	if desktop && outside.Cwd == "" && n.sessionScope == nil {
 		desktopCwd = claudedesktop.ReadIndex(n.home).About[id].Cwd
 	}
-	cwd := claude.TranscriptCwd(src, []string{st.Cwd(), outside.Cwd, m.start, m.cwd, desktopCwd}, sessionassistant.ClaudeProjectName)
+	cwd := claude.TranscriptCwd(src, []string{st.Cwd(), outside.Cwd, m.Tail().Start, m.Tail().Cwd, desktopCwd}, sessionassistant.ClaudeProjectName)
 	if isGuest, _, _, _, _ := n.guests(nil).Resolve(id, cwd); isGuest || n.guestPaths(nil).GuestTranscript(src) {
 		return "", false, sessionexec.Refusal("fork_unsupported", "Guest sessions cannot be forked", nil)
 	}
 	knownProject := outside.pid != 0 || desktop
-	if !n.sessionScopeAllows(cwd) || n.listBlockedIn(id, firstNonEmpty(cwd, st.Cwd(), m.cwd), nil) ||
+	if !n.sessionScopeAllows(cwd) || n.listBlockedIn(id, firstNonEmpty(cwd, st.Cwd(), m.Tail().Cwd), nil) ||
 		knownProject && (profile == "" || cwd == "") {
 		return "", false, sessionexec.Refusal("fork_unsupported", i18n.Err("claude-takeover.fork_project").Error(), nil)
 	}
@@ -203,7 +204,7 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 	// A side chat opened while its conversation answers copies the turns already finished (the bounded copy cuts at
 	// the last turn's close), rather than waiting for the turn as a Branch does.
 	asideRunning := o.asideOf != "" && (live && a.AgentStatus == proto.StatusWorking || n.assistantBusy(id))
-	title := forkTitle(m.title, m.first)
+	title := forkTitle(m.Tail().Title, m.Tail().First)
 	if o.title != "" {
 		title = o.title
 	}
@@ -254,7 +255,7 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 			launcher, _ = terminalLauncher(launcher, newID)
 			config := n.branchProfile(profile, st.ConfigDir())
 			_, owned := n.state.PersonaStart(id)
-			model := modelswitch.InheritedModel(nil, forkModel, m.model, owned, false)
+			model := modelswitch.InheritedModel(nil, forkModel, m.Tail().Model, owned, false)
 			from.Model, from.Fingerprint, from.Effort = model, modelswitch.InheritedModelFingerprint(model, st.Model(), st.ModelFingerprint(), agySameModel), modelswitch.InheritedModelEffort(model, st.Model(), st.ModelEffort(), agySameModel)
 			mode, effort := n.currentModes(id, m)
 			limits.Policy = exposure.ForFork(st, recorded, launcher, cwd)
@@ -345,7 +346,7 @@ func (n *Node) forkRuntime(ctx context.Context, s proto.Session, at string) (str
 	dst := filepath.Join(filepath.Dir(src), newID+".jsonl")
 	var first string
 	if st, err := os.Stat(src); err == nil {
-		first = n.meta(src, st).first
+		first = n.metadata().Read(src, st).Tail().First
 	}
 	whole, err := copyTranscriptUntil(src, dst, t, newID, uuid, forkTitle(s.Title, first), nil, false)
 	if err != nil {
@@ -552,7 +553,7 @@ func (n *Node) forkMade(newID, dst string) {
 	if !n.isAssistantSession(newID) && n.state != nil {
 		n.state.MarkFreshFork(newID)
 	}
-	forgetOfflineScan() // listed at once, not with the next scan
+	sessionlist.ForgetOfflineScan() // listed at once, not with the next scan
 	n.notifySessions()
 }
 func forkTitle(title, first string) string {

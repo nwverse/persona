@@ -13,6 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 )
 
@@ -75,7 +77,7 @@ func TestOfflineListLeavesOneShotRunsOut(t *testing.T) {
 	writeClaudeRun(t, dir, sdkHost, 4*time.Minute, "sdk-ts")
 	writeClaudeRun(t, dir, kept, 5*time.Minute, "sdk-cli")
 	writeClaudeRun(t, dir, fork, 6*time.Minute, "sdk-cli")
-	writeClaudeRun(t, filepath.Join(projects, n.assistantProject()), assistant, 7*time.Minute, "sdk-cli")
+	writeClaudeRun(t, filepath.Join(projects, sessionexec.AssistantProjectName(n.home)), assistant, 7*time.Minute, "sdk-cli")
 	writeClaudeRun(t, under(identity.DataDir(home), "assistant-m-1a2b3c"), manager, 8*time.Minute, "sdk-cli")
 	writeClaudeRun(t, under(identity.DataDir(home), "health-m-1a2b3c"), health, 9*time.Minute, "sdk-cli")
 	writeClaudeRun(t, under(identity.DataDir(home), "guest"), guest, 10*time.Minute, "sdk-cli")
@@ -133,9 +135,9 @@ func TestOfflineListLeavesOneShotRunsOut(t *testing.T) {
 	f, _ = os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o600)
 	fmt.Fprintf(f, `{"type":"user","uuid":"u9","timestamp":"2026-11-05T08:00:00Z","cwd":"/src/app","entrypoint":"cli","message":{"role":"user","content":[{"type":"text","text":"go on"}]}}`+"\n")
 	f.Close()
-	offlineCache.Lock()
-	offlineCache.at = time.Time{}
-	offlineCache.Unlock()
+	sessionlist.CachedScan().Lock()
+	sessionlist.CachedScan().Restamp(time.Time{})
+	sessionlist.CachedScan().Unlock()
 	if !listedIDs(n)[oneShot] {
 		t.Fatal("a run the user went on with in a terminal is still left out")
 	}
