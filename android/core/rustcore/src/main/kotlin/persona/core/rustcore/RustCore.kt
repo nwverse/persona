@@ -196,6 +196,13 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectPromptCache(input: String): String
 
+    /** Off-thread host/debug only. Never log the request or reply: import links may contain a key. */
+    @JvmStatic external fun projectSessionInfo(input: String): String
+
+    @JvmStatic external fun projectProviderImportLink(input: String): String
+
+    @JvmStatic external fun projectInboxSources(input: String): String
+
     /** Host/debug replays only. These do not replace hub counts, settings or file previews. */
     @JvmStatic external fun projectTodoCounts(input: String): String
 

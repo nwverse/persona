@@ -37,6 +37,7 @@ func (c *Component) kbStartupPass(ctx context.Context, e *kb.Engine, step int) b
 	if !ok {
 		return false
 	}
+	defer e.Store.DeferContextCallbacks(ctx)()
 	defer session.End()
 	if step == 1 || step == 5 {
 		session.End()

@@ -778,6 +778,11 @@ class ManualWorkflowTests(unittest.TestCase):
                 'scripts/extensions/**',
                 '.github/workflows/extensions-publish.yml',
             ]}},
+            # #52660: read-only AI PR review workflow (opt-in via AI_REVIEW_AUTO_ENABLED or ai-review label;
+            # checks out only the trusted default branch).
+            'ai-review.yml': {'pull_request_target': {'types': [
+                'opened', 'reopened', 'synchronize', 'ready_for_review', 'labeled', 'unlabeled',
+            ]}},
         }
         for workflow in workflows:
             with self.subTest(workflow=workflow.name):
@@ -916,7 +921,7 @@ class ManualWorkflowTests(unittest.TestCase):
         # set here would create the missing directory itself and mask the runner failure.
         workflows = Path(__file__).resolve().parents[2] / '.github/workflows'
         for name, job in [('pr-fast-guards', 'static'), ('ui-governance', 'governance'),
-                          ('android-release-compile', 'changes')]:
+                          ('android-release-compile', 'changes'), ('ai-review', 'review')]:
             with self.subTest(workflow=name), tempfile.TemporaryDirectory() as tmp:
                 workflow = yaml.load((workflows / (name + '.yml')).read_text(), Loader=yaml.BaseLoader)
                 steps = workflow['jobs'][job]['steps']

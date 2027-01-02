@@ -125,6 +125,36 @@ func (f *fakeRecords) get(collection, key string) []byte {
 	return nil
 }
 
+// failIndexOnceRecords fails the first commit that carries a message-id index
+// op, before any op is applied. Later commits delegate normally, so the failure
+// models a transient storage error with the receipt CAS revision still valid.
+type failIndexOnceRecords struct {
+	*fakeRecords
+	mu     sync.Mutex
+	failed bool
+}
+
+func (f *failIndexOnceRecords) RecordsCommit(ctx context.Context, batch ext.RecordBatch) (wire.RecordsCommitResult, error) {
+	f.mu.Lock()
+	first := !f.failed && batchHasMessageIndex(batch)
+	if first {
+		f.failed = true
+		f.mu.Unlock()
+		return wire.RecordsCommitResult{}, errUnknownCommit
+	}
+	f.mu.Unlock()
+	return f.fakeRecords.RecordsCommit(ctx, batch)
+}
+
+func batchHasMessageIndex(batch ext.RecordBatch) bool {
+	for _, op := range batch.Ops {
+		if strings.HasPrefix(op.Key, messageIndexPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // feishuFake is an HTTP stand-in for the platform's tenant token, send/reply,
 // update and upload endpoints.
 type feishuFake struct {

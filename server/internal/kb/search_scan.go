@@ -494,7 +494,7 @@ func (s *tieredScan) readCandidate(c *scanCandidate) (*findText, bool) {
 	var t *findText
 	var ok bool
 	if st.ok {
-		t, ok = s.engine.find.textAtObserved(path, s.gen, fileStat{path: path, mod: st.mod, size: st.size}, s.stats)
+		t, ok = s.engine.find.textAtObservedWithStore(s.engine.Store, path, s.gen, fileStat{path: path, mod: st.mod, size: st.size}, s.stats)
 		countOnly = countOnly && ok && t.stat.mod == st.mod && t.stat.size == st.size
 	} else {
 		t, _, ok = s.engine.searchTextAtRel(path, d.rel, s.gen, s.recording, s.stats)

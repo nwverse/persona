@@ -728,7 +728,10 @@ func newTopicsPorts(s *Service) assembly.TopicsPorts {
 type machineHandoffStore = machinehandoff.Store
 
 func (s *Service) machineHandoff() *machinehandoff.Component {
-	return assembly.NewMachineHandoff(newMachineHandoffPorts(s))
+	return assembly.NewMachineHandoff(s, s, s, newMachineHandoffPorts(s),
+		machinehandoff.WithWake(s.machineHandoffWake),
+		machinehandoff.WithMainChat(s.mainConversation),
+	)
 }
 
 func (s *Service) machineHandoffRoutes() { s.machineHandoff().Routes() }
@@ -737,15 +740,7 @@ func (s *Service) machineHandoffsLoop(ctx context.Context) { s.machineHandoff().
 
 func newMachineHandoffPorts(s *Service) assembly.MachineHandoffPorts {
 	return assembly.MachineHandoffPorts{
-		Store:             s.store,
-		Logf:              func(format string, args ...any) { s.logf(format, args...) },
-		Device:            s.device,
-		DeviceList:        s.devices,
 		SameMachine:       s.sameMachine,
-		Handle:            s.handle,
-		Wake:              func() chan struct{} { return s.machineHandoffWake },
-		FeedItem:          s.feedItem,
-		DecoratedSession:  s.decoratedSession,
 		AppendFeedItem:    s.appendFeedItem,
 		BroadcastFeedItem: s.broadcastFeedItem,
 		EnsureTodosLoaded: func(ctx context.Context) error {
@@ -768,7 +763,6 @@ func newMachineHandoffPorts(s *Service) assembly.MachineHandoffPorts {
 			})
 			return hd, code, err
 		},
-		Main: s.mainConversation().ReserveMain,
 	}
 }
 
@@ -1284,18 +1278,17 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	if p, ok := params.(map[string]any); ok && (method == DeviceAssistantSend || sessionSend) {
 		if text, ok := p["text"].(string); ok {
 			source, _ := p["message_source"].(*proto.MessageSource)
-			if id, _ := p["session_id"].(string); source != nil && method == DeviceAssistantSend {
-				// What the round it starts is spent on (availability/availability.go). Only a source the sender named: a relay
-				// without one is noted by deliverRelay, and one read off the text below is not what started it.
+			id, _ := p["session_id"].(string)
+			if source != nil && method == DeviceAssistantSend {
 				s.availability().AvailInput(device, id, source.Kind, time.Now())
 			}
 			if source == nil {
 				source = prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: text})
 			}
 			roundKind = prompts.BackgroundRoundKind(text, source)
+			s.conversationAttention().TrackBackgroundSource(ctx, device, id, roundKind, source)
 			if source != nil {
-				p["message_source"] = source
-				p["text"] = prompts.MessageSourceText(text, source)
+				p["message_source"], p["text"] = source, prompts.MessageSourceText(text, source)
 			}
 			s.autonomyEngine().TrackTurnSource(s.canonical(device), p, source, meetingSource(p), time.Now())
 		}

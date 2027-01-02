@@ -197,9 +197,7 @@ func (s *Service) toolSupervisionFinish(ctx context.Context, self string, args j
 		}
 	}
 	endedUncertain := b.endedUncertainHolds[key]
-	// Only a single unreleased active lease with no pending holds may skip live transcript
-	// verification. Whenever any lease is PushReleased, multiple active leases coexist, or
-	// any pending hold exists, verify the live turn's relay ID and fail closed on uncertainty.
+	// Only a single unreleased active lease with no pending holds skips live transcript verification.
 	needCheck := anyPushReleased || hasPending || activeCount > 1
 	var matchedRelayID string
 	readOK := false
@@ -270,5 +268,8 @@ func (s *Service) toolSupervisionFinish(ctx context.Context, self string, args j
 		return "", err
 	}
 	b.retirements.Unlock(&b.mu)
+	if visibility == "silent" {
+		s.conversationAttention().TrackBackground(ctx, hold.Machine, self)
+	}
 	return supervisepure.FinishReceipt(visibility, summary, level)
 }

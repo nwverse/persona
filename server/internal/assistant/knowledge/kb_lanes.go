@@ -277,6 +277,7 @@ func (c *Component) compressChats(ctx context.Context, e *kb.Engine, writer *cha
 			}
 			err := func() error {
 				defer release()
+				defer e.Store.DeferContextCallbacks(ctx)()
 				_, end, err := heavydisk.BeginPhase(ctx)
 				if err != nil {
 					return err

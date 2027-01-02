@@ -402,12 +402,21 @@ func (s *Store) ProjectSummary(slug string, limit int) string {
 	if limit <= 0 {
 		return ""
 	}
-	f, err := os.Open(s.path(KindProject, slug, "summary.md"))
-	if err != nil {
-		return ""
+	var r *bufio.Reader
+	if codec, _ := s.blobCodecConfig(); codec != nil {
+		raw, ok, err := s.readSummaryBytes(KindProject, slug)
+		if err != nil || !ok {
+			return ""
+		}
+		r = bufio.NewReader(bytes.NewReader(raw))
+	} else {
+		f, err := os.Open(s.path(KindProject, slug, "summary.md"))
+		if err != nil {
+			return ""
+		}
+		defer f.Close()
+		r = bufio.NewReader(f)
 	}
-	defer f.Close()
-	r := bufio.NewReader(f)
 	var b strings.Builder
 	started := false
 	count := 0

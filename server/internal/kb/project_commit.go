@@ -22,9 +22,11 @@ func (e *Engine) commitProjectContext(ctx context.Context, snapshot *Project, in
 		return err
 	}
 	s := e.Store
+	defer s.DeferContextCallbacks(ctx)()
 	s.metaMu.Lock()
 	var current *Project
 	var summaryChanged, metadataChanged bool
+	var committedSummary string
 	defer func() {
 		s.metaMu.Unlock()
 		if metadataChanged {
@@ -35,6 +37,9 @@ func (e *Engine) commitProjectContext(ctx context.Context, snapshot *Project, in
 		}
 		if metadataChanged {
 			s.notify(KindProject, snapshot.Slug, "metadata")
+		}
+		if summaryChanged || metadataChanged {
+			s.notifyContextPut(KindProject, snapshot.Slug, nil, committedSummary, summaryChanged)
 		}
 	}()
 	var ok bool
@@ -118,7 +123,6 @@ func (e *Engine) commitProjectContext(ctx context.Context, snapshot *Project, in
 	current.Updated, current.RewrittenAt = now, now
 	summary := input.Summary
 	if strings.TrimSpace(d.Summary) != "" && !taggingFieldLocked(&current.Tagging, "summary") {
-		path := s.path(KindProject, current.Slug, "summary.md")
 		body := stripLeadingH1(d.Summary)
 		limit := ProjectSummaryLimit(current.Kind)
 		if size := utf8.RuneCountInString(body); size > limit {
@@ -126,7 +130,7 @@ func (e *Engine) commitProjectContext(ctx context.Context, snapshot *Project, in
 			body = clip(body, limit-1) // Reserve one rune for the ellipsis.
 		}
 		next := []byte(strings.TrimSpace(projectSummaryHeading(current.Name)+body) + "\n")
-		old, _, err := readRegularFileStrict(path)
+		old, _, err := s.readSummaryBytesStrict(KindProject, current.Slug)
 		if err != nil {
 			return err
 		}
@@ -134,10 +138,11 @@ func (e *Engine) commitProjectContext(ctx context.Context, snapshot *Project, in
 			return err
 		}
 		if !bytes.Equal(old, next) {
-			if err = writeFile(path, next); err != nil {
+			if err = s.writeSummaryBytes(KindProject, current.Slug, next); err != nil {
 				return err
 			}
 			summaryChanged = true
+			committedSummary = string(next)
 			s.bumpMutationVersion()
 			if !wroteOneLine && current.OneLine != "" {
 				current.OneLineNeedsReview = true

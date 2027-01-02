@@ -30,6 +30,8 @@ func (e *Engine) recordChatSource(id string, sc SourceChat) error {
 	if sc.State == "" && sc.SourceURL == "" {
 		return nil
 	}
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.chatMu.Lock()
 	if err := e.Store.recoverIngest(id); err != nil {
 		e.Store.chatMu.Unlock()
@@ -119,6 +121,7 @@ func (e *Engine) FinishProjectsContext(ctx context.Context, now time.Time, busy 
 	if e.Store.ReadOnly() || ctx.Err() != nil {
 		return nil
 	}
+	defer e.Store.DeferContextCallbacks(ctx)()
 	projects, err := e.Store.ProjectsContext(ctx)
 	if err != nil {
 		return nil

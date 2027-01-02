@@ -308,10 +308,12 @@ func ProjectSummaryReadLimit(p *Project) int {
 
 // refreshProjectCall extracts project fields and optionally rewrites the summary. It reports whether it called the model.
 func (e *Engine) refreshProjectCall(ctx context.Context, p *Project) (called bool, err error) {
+	flush := e.Store.DeferContextCallbacks(ctx)
 	e.Store.lockArchive()
 	_, settleErr := e.Store.settleLogLocked(p.Slug)
 	current, ok := e.Store.Project(p.Slug)
 	e.Store.unlockArchive()
+	flush()
 	if settleErr != nil {
 		return false, settleErr
 	}

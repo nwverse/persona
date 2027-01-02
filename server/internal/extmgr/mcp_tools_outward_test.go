@@ -16,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -54,11 +53,11 @@ func mcpOutwardTestManifest(platform string) string {
 type outwardAuditStore struct {
 	*extensionStore
 	mu       sync.Mutex
-	rows     []db.SentAsUser
+	rows     []connectorwire.SentAsUser
 	outcomes map[int64]string
 }
 
-func (s *outwardAuditStore) RecordSentAsUser(_ context.Context, row db.SentAsUser) (int64, error) {
+func (s *outwardAuditStore) RecordSentAsUser(_ context.Context, row connectorwire.SentAsUser) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.rows = append(s.rows, row)
@@ -116,7 +115,7 @@ func TestOutwardWriteTakesOwnerAnswerWithEditableTextAndAudit(t *testing.T) {
 	text := mcpToolResultText(res)
 	requireOutward(t, strings.Contains(text, `"text":"Plan B, ETA Friday."`) && strings.Contains(text, `"to":"design"`), "do sent %q, want the owner's edited text with the other arguments kept", text)
 	audit.mu.Lock()
-	rows, outcomes := append([]db.SentAsUser(nil), audit.rows...), audit.outcomes
+	rows, outcomes := append([]connectorwire.SentAsUser(nil), audit.rows...), audit.outcomes
 	audit.mu.Unlock()
 	requireOutward(t, len(rows) == 1 && rows[0].Connector == "mcptest" && rows[0].Action == "mcptest_send" && rows[0].Text == "Plan B, ETA Friday.", "sent-as-user rows = %+v, want one row with the edited text", rows)
 	requireOutward(t, rows[0].Authored == proto.SentAuthoredModelEdited && outcomes[1] == "sent", "audit row authored=%q outcome=%q, want model_edited and sent", rows[0].Authored, outcomes[1])
