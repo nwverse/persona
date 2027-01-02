@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/skillrules"
 )
 
 // Programs in a skill (docs/extensions/extensions.md "Programs in a skill", #16265): a package skill may carry
@@ -27,6 +28,7 @@ type programSkillKey struct {
 // programSkillBuild is what the hub knows of a program skill's build without keeping its files: its digest and size,
 // and the package it was read from (source and epoch, as nodePackage checks them).
 type programSkillBuild struct {
+	rules  *skillrules.Source
 	digest string
 	size   int
 	source *extension.Manifest
@@ -128,7 +130,7 @@ func (ps *extensions) programSkill(p *extension.Extension, s extension.SkillItem
 	if !ok || err != nil {
 		return programSkillBuild{}, ok, err
 	}
-	b = programSkillBuild{digest: assistantskills.ProgramSkillDigest(files), size: size, source: p.Full, epoch: epoch}
+	b = programSkillBuild{rules: skillrules.Read(p.Record.ID, filepath.Base(s.Dir), files), digest: assistantskills.ProgramSkillDigest(files), size: size, source: p.Full, epoch: epoch}
 	if current {
 		ps.programSkills.mu.Lock()
 		if ps.programSkills.builds == nil {

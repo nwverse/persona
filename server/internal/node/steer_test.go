@@ -123,15 +123,15 @@ func TestSteerRuntime(t *testing.T) {
 			if err := rt.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{row}}); err != nil {
 				t.Fatal(err)
 			}
-			waitFor(t, "session listed", func() bool { return n.runtimes.ownerOf(id) != nil })
-			conn := n.runtimes.ownerOf(id)
+			waitFor(t, "session listed", func() bool { return n.runtimes.OwnerOf(id) != nil })
+			conn := n.runtimes.OwnerOf(id)
 			if tc.pending {
 				n.setPendingInteractionSessions([]string{id})
 			}
 			rt.mu.Lock()
 			rt.answer = func(method string, _ json.RawMessage) (any, error) {
 				if method == "session.interrupt" && !tc.busy {
-					n.runtimes.setSessions(conn, []proto.Session{{SessionID: id, Status: proto.StatusIdle}})
+					n.runtimes.SetSessions(conn, []proto.Session{{SessionID: id, Status: proto.StatusIdle}})
 				}
 				return map[string]bool{"ok": true, "queued": !tc.wantNative && !tc.wantInterrupt}, nil
 			}
@@ -176,8 +176,8 @@ func TestSteerAssistantRuntime(t *testing.T) {
 			rt := dialRuntime(t, n, assistantRuntimeHello())
 			id := startedAssistant(t, n, rt)
 			before := len(rt.got("session.send"))
-			conn := n.runtimes.ownerOf(id)
-			n.runtimes.setSessions(conn, []proto.Session{{SessionID: id, Status: proto.StatusWorking}})
+			conn := n.runtimes.OwnerOf(id)
+			n.runtimes.SetSessions(conn, []proto.Session{{SessionID: id, Status: proto.StatusWorking}})
 			rt.mu.Lock()
 			rt.answer = func(method string, _ json.RawMessage) (any, error) {
 				return map[string]bool{"ok": true, "settled": method == "session.interrupt"}, nil

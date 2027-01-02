@@ -17,34 +17,47 @@ pub(super) fn search_plain(md: &str) -> Result<String, &'static str> {
     // reserved code points can also name spans. Bound their total expansion per message.
     let mut code_budget = md.len().max(16 << 20);
     let mut fence: Option<&str> = None;
-    let mut lines = Vec::new();
+    let mut out = String::with_capacity(md.len());
+    let marker = |s: &str| s.trim_start_matches([' ', '\t']).as_bytes().first().copied();
     for mut line in md.split('\n') {
         if let Some(marker) = fence {
             let t = line.trim();
             if t.starts_with(marker) && t.bytes().all(|b| b == marker.as_bytes()[0]) {
                 fence = None;
             } else {
-                lines.push(line.to_owned());
+                out.push_str(line);
+                out.push('\n');
             }
             continue;
         }
-        // Unlike card fences, an index fence accepts tabs and any info string.
-        if let Some(m) = pattern!(r"^[ \t]{0,3}(`{3,}|~{3,})").find(line) {
+        // Skip impossible anchored matches, but let each original pattern check indentation and width.
+        let first = marker(line);
+        if matches!(first, Some(b'`' | b'~'))
+            && let Some(m) = pattern!(r"^[ \t]{0,3}(`{3,}|~{3,})").find(line)
+        {
             fence = Some(m.as_str().trim_start());
             continue;
         }
-        if pattern!(r"^[ \t]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$").is_match(line)
-            || pattern!(r"^[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)*\|?[ \t]*$").is_match(line)
+        if matches!(first, Some(b'-' | b'*' | b'_'))
+            && pattern!(r"^[ \t]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$").is_match(line)
+            || matches!(first, Some(b'|' | b':' | b'-'))
+                && pattern!(r"^[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)*\|?[ \t]*$").is_match(line)
         {
             continue;
         }
-        if let Some(m) = pattern!(r"^[ \t]{0,3}#{1,6}[ \t]+").find(line) {
+        if first == Some(b'#')
+            && let Some(m) = pattern!(r"^[ \t]{0,3}#{1,6}[ \t]+").find(line)
+        {
             line = &line[m.end()..];
         }
-        while let Some(m) = pattern!(r"^[ \t]{0,3}>[ \t]?").find(line) {
+        while marker(line) == Some(b'>')
+            && let Some(m) = pattern!(r"^[ \t]{0,3}>[ \t]?").find(line)
+        {
             line = &line[m.end()..];
         }
-        if let Some(m) = pattern!(r"^[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?").find(line) {
+        if matches!(marker(line), Some(b'-' | b'*' | b'+' | b'0'..=b'9'))
+            && let Some(m) = pattern!(r"^[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?").find(line)
+        {
             line = &line[m.end()..];
         }
         if line.trim_start().starts_with('|') {
@@ -55,12 +68,16 @@ pub(super) fn search_plain(md: &str) -> Result<String, &'static str> {
                 .map(str::trim)
                 .collect::<Vec<_>>()
                 .join(" ");
-            lines.push(inline(&row, &mut code_budget)?);
+            inline(&row, &mut code_budget, &mut out)?;
         } else {
-            lines.push(inline(line, &mut code_budget)?);
+            inline(line, &mut code_budget, &mut out)?;
         }
+        out.push('\n');
     }
-    Ok(lines.join("\n").trim().to_owned())
+    // The Markdown path trims the entire joined index, not the individual lines.
+    out.truncate(out.trim_end().len());
+    out.drain(..out.len() - out.trim_start().len());
+    Ok(out)
 }
 
 // Use the same single-rune stand-ins as searchInline. A code span can be surrounded by markup
@@ -75,13 +92,25 @@ fn unescape(c: char) -> char {
     }
 }
 
-fn inline(line: &str, code_budget: &mut usize) -> Result<String, &'static str> {
+fn inline(line: &str, code_budget: &mut usize, out: &mut String) -> Result<(), &'static str> {
+    // Literal reserved escape scalars also decode, even without a backslash in the input.
+    if !line
+        .bytes()
+        .any(|b| matches!(b, b'\\' | b'`' | b'[' | b'<' | b'*' | b'_' | b'~' | 0xee))
+    {
+        out.push_str(line);
+        return Ok(());
+    }
     let mut saved = Vec::new();
-    let escaped = pattern!(r"\\[\\`*_{}\[\]()#+\-.!|>~<]").replace_all(line, |m: &Captures<'_>| {
-        char::from_u32(ESCAPED + u32::from(m[0].as_bytes()[1]))
-            .unwrap()
-            .to_string()
-    });
+    let escaped = if line.contains('\\') {
+        pattern!(r"\\[\\`*_{}\[\]()#+\-.!|>~<]").replace_all(line, |m: &Captures<'_>| {
+            char::from_u32(ESCAPED + u32::from(m[0].as_bytes()[1]))
+                .unwrap()
+                .to_string()
+        })
+    } else {
+        Cow::Borrowed(line)
+    };
     let mut text = if escaped.contains('`') {
         mask_code(&escaped, &mut saved)
     } else {
@@ -115,7 +144,6 @@ fn inline(line: &str, code_budget: &mut usize) -> Result<String, &'static str> {
             replace(&mut text, re, replacement);
         }
     }
-    let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if let Some(code) = (c as u32).checked_sub(CODE).and_then(|i| saved.get(i as usize)) {
             *code_budget = code_budget
@@ -126,7 +154,7 @@ fn inline(line: &str, code_budget: &mut usize) -> Result<String, &'static str> {
             out.push(unescape(c));
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn replace(text: &mut String, pattern: &Regex, replacement: &str) {

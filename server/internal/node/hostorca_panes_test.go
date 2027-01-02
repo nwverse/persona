@@ -19,7 +19,7 @@ import (
 // orcaPaneHost is what the panes listing says the Orca host can do, or a failed test.
 func orcaPaneHost(t *testing.T, n *Node) proto.PaneAbilities {
 	t.Helper()
-	res, err := n.listPanes(context.Background())
+	res, err := n.browser().ListPanes(context.Background(), n.defaultKind)
 	if err != nil {
 		t.Fatal(err)
 	}

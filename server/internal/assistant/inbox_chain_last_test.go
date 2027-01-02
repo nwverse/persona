@@ -4,12 +4,13 @@ package assistant
 
 import (
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 )
 
 // getChainLast is GET /api/v1/inbox?since=&sources=all, with chain=last when lean.
@@ -54,7 +55,7 @@ func chains(t *testing.T, a inboxSince) map[string]chainOf {
 func entries(texts ...string) []record.InboxChainEntry {
 	out := make([]record.InboxChainEntry, len(texts))
 	for i, s := range texts {
-		out[i] = record.InboxChainEntry{ID: "c" + s, Kind: ChainSent, Text: s}
+		out[i] = record.InboxChainEntry{ID: "c" + s, Kind: record.ChainSent, Text: s}
 	}
 	return out
 }

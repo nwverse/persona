@@ -25,7 +25,7 @@ func pendingReviewNudgeKey(since time.Time) string {
 	return "review_nudge@" + since.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
 }
 
-func (s *Service) signalPendingReviewNudge(ctx context.Context, t Todo, agents []proto.Session, lists machineSessions, now time.Time) {
+func (s *Service) signalPendingReviewNudge(ctx context.Context, t todobook.Todo, agents []proto.Session, lists machineSessions, now time.Time) {
 	v := t.Supervision
 	if ctx.Err() != nil || v == nil || t.DoneAt != nil || v.StateOf(t) != todobook.ReviewPending {
 		return

@@ -116,7 +116,7 @@ func TestAssistantBypassCommandGate(t *testing.T) {
 			n.mu.Unlock()
 			n.writeModes(sid, "", tc.mode, "", false, false)
 			if tc.health {
-				n.gates().MarkSpace(sid)
+				n.commandLink().Proxy().MarkSpace(sid)
 			}
 			fh.mu.Lock()
 			fh.answer = func(proto.Interaction) proto.Resolution {
@@ -128,7 +128,7 @@ func TestAssistantBypassCommandGate(t *testing.T) {
 			if tc.name == "health execution directory" {
 				cwd = "/home/me/.persona/health"
 			}
-			decision, reason, err := n.larkCheck(context.Background(), sid, cwd, tc.command,
+			decision, reason, err := n.commandGate().Check(context.Background(), sid, cwd, tc.command,
 				proto.Interaction{SessionID: sid, Cwd: "/home/me/.persona/assistant", ExpiresAt: time.Now().Add(time.Minute)})
 			if err != nil || decision != tc.want || len(fh.interactions()) != tc.cards {
 				t.Fatalf("decision=%q reason=%q err=%v cards=%d, want %q/%d", decision, reason, err, len(fh.interactions()), tc.want, tc.cards)
@@ -185,7 +185,7 @@ func TestAssistantBypassResumePersistsDefault(t *testing.T) {
 	recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "codex", Cwd: cwd})
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	defer n.stopAtConnectionEnd([]string{testThread}, nil)
+	defer n.seat().ReapConnection(n.execution(), restartRecords{}, keeperStopGrace, keeperKillWait)
 	if _, err := n.admitAssistant(ctx, assistantMessage{id: testThread, text: "next"}); err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +206,7 @@ func TestAssistantBypassNewCodexThreadPolicy(t *testing.T) {
 			withFakeHub(t, n)
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			defer n.stopAtConnectionEnd([]string{testThread}, nil)
+			defer n.seat().ReapConnection(n.execution(), restartRecords{}, keeperStopGrace, keeperKillWait)
 			if _, err := n.admitAssistant(ctx, assistantMessage{cwd: t.TempDir(), launcher: "codex", text: "hello", mode: mode}); err != nil {
 				t.Fatal(err)
 			}
@@ -247,7 +247,7 @@ func TestAssistantBypassGateReportsPermissionMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	decision, reason, err := n.larkCheck(context.Background(), sid, t.TempDir(), `ex POST /notes/example '{"text":"example"}'`, proto.Interaction{SessionID: sid})
+	decision, reason, err := n.commandGate().Check(context.Background(), sid, t.TempDir(), `ex POST /notes/example '{"text":"example"}'`, proto.Interaction{SessionID: sid})
 	if err != nil || decision != "allow" {
 		t.Fatalf("gate = %s %s %v", decision, reason, err)
 	}
@@ -720,7 +720,7 @@ func TestAssistantBypassRespectsConfiguredAllowRules(t *testing.T) {
 			n.mu.Unlock()
 			n.writeModes(sid, "", proto.ModeBypass, "", false, false)
 			if tc.health {
-				n.gates().MarkSpace(sid)
+				n.commandLink().Proxy().MarkSpace(sid)
 			}
 			fh.mu.Lock()
 			fh.answer = func(proto.Interaction) proto.Resolution {
@@ -732,7 +732,7 @@ func TestAssistantBypassRespectsConfiguredAllowRules(t *testing.T) {
 			if tc.healthCwd {
 				cwd = "/home/me/.persona/health"
 			}
-			decision, reason, err := n.larkCheck(context.Background(), sid, cwd, tc.command,
+			decision, reason, err := n.commandGate().Check(context.Background(), sid, cwd, tc.command,
 				proto.Interaction{SessionID: sid, Cwd: "/home/me/.persona/assistant", ExpiresAt: time.Now().Add(time.Minute)})
 			if err != nil || decision != tc.want || len(fh.interactions()) != tc.cards {
 				t.Fatalf("decision=%q reason=%q err=%v cards=%d, want %q/%d", decision, reason, err, len(fh.interactions()), tc.want, tc.cards)

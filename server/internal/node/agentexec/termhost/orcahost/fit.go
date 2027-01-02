@@ -83,7 +83,7 @@ func (h *Host) Fit(ctx context.Context, pane host.PaneRef, cols, rows int, takeo
 	}
 	if p, ok, err := h.Inspect(ctx, pane.ID); err == nil && ok && p.Known() && p.ShellPID() > 0 {
 		o.ShellPID = p.ShellPID()
-		if c, r, err := h.local.TerminalSize(ctx, o.ShellPID); err == nil {
+		if c, r, err := h.probes.TerminalSize(ctx, o.ShellPID); err == nil {
 			o.HomeCols, o.HomeRows = c, r
 		}
 	}
@@ -142,7 +142,7 @@ func (h *Host) FitHeld(ctx context.Context, hold string) error {
 		return RuntimeError(err)
 	}
 	if o.ShellPID > 0 && o.Cols > 0 {
-		if c, r, err := h.local.TerminalSize(ctx, o.ShellPID); err == nil && (c != o.Cols || r != o.Rows) {
+		if c, r, err := h.probes.TerminalSize(ctx, o.ShellPID); err == nil && (c != o.Cols || r != o.Rows) {
 			return takenBack(fmt.Errorf("orca: the terminal in %s is %d×%d now, not the phone's %d×%d", o.Pane, c, r, o.Cols, o.Rows))
 		}
 	}

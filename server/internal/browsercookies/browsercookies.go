@@ -114,6 +114,17 @@ func NormalizeClearSites(in []string) []string {
 		if s == "" || strings.HasPrefix(s, "..") || strings.HasSuffix(s, ".") || strings.Contains(s, "..") {
 			continue
 		}
+		// Closed IPv6 loopback is the only colon-bearing site accepted; canonicalize the bracketed form. Host:port
+		// values (example.com:8080, localhost:3000) and non-loopback IPv6 still fail the colon check below.
+		if s == "[::1]" {
+			s = "::1"
+		}
+		if s == "::1" {
+			if !slices.Contains(out, s) {
+				out = append(out, s)
+			}
+			continue
+		}
 		bad := false
 		for i := 0; i < len(s); i++ {
 			c := s[i]

@@ -129,7 +129,23 @@ let root: Root;
 let origClientWidth: PropertyDescriptor | undefined;
 
 const render = (node: ReactNode) => act(async () => root.render(node));
-const wait = (check: () => void) => vi.waitFor(async () => { await act(async () => {}); check(); });
+// The overview graph and the subscription sources list are lazy chunks: under parallel CI load their cold
+// transform can take longer than Vitest's 1s default wait budget, leaving the Suspense loading state on screen.
+// Finish each act round before checking so a timeout never leaves an act running into the next test.
+const WAIT_TIMEOUT_MS = 5_000;
+const wait = async (check: () => void, timeout = WAIT_TIMEOUT_MS) => {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    await act(async () => {});
+    try {
+      check();
+      return;
+    } catch (error) {
+      if (Date.now() >= deadline) throw error;
+    }
+    await act(async () => { await new Promise((done) => setTimeout(done, 20)); });
+  }
+};
 const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
 const findButton = (label: string, scope: ParentNode = document) =>
   [...scope.querySelectorAll<HTMLButtonElement>("button")].find(

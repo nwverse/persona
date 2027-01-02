@@ -69,7 +69,7 @@ func TestDispatchRealSupervisionReports(t *testing.T) {
 	a := todo.Agents[0]
 	start := time.Now().UTC()
 	for i := 0; i < 3; i++ {
-		current, _ := s.todoNow(todo.ID)
+		current, _ := s.book().Now(todo.ID)
 		if _, err := s.reportNow(t.Context(), current, a.MachineID, a.SessionID, supervisequeue.UpReportProgress, "same private finding", nil, 1, 3, start.Add(time.Duration(i)*time.Second), true); err != nil {
 			t.Fatal(err)
 		}
@@ -85,7 +85,7 @@ func TestDispatchRealSupervisionReports(t *testing.T) {
 		items = page
 		s.observeSettledToolItems(t.Context(), a.MachineID, a.SessionID)
 	})
-	current, _ := s.todoNow(todo.ID)
+	current, _ := s.book().Now(todo.ID)
 	if current.Supervision.Round != 0 || len(current.Agents) != 1 || current.Agents[0].SessionID != a.SessionID || current.WaitState != nil {
 		t.Fatal("observation changed execution")
 	}

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/browsercookieswire"
 )
 
 // Computer is a Mac the assistant may operate through Cua Driver (the built-in plugin cua, docs/extensions/computer-use.md). In
@@ -94,9 +96,16 @@ type PersonaControlStatus struct {
 	// DiffSupported reports whether the helper can return an observation image for the frame tracker. PR1
 	// Persona Input carries no screen frames; the hub must not claim dirty-rect diffs for this backend.
 	DiffSupported bool `json:"diff_supported,omitempty"`
+	// Grounding is the visual grounding protocol version this node can serve ("persona_grounding_v1") when a
+	// VisionGrounder is configured; empty means visual grounding fallback is unavailable. Optional and additive.
+	Grounding string `json:"grounding,omitempty"`
 	// LastError is a short, non-secret reason the last control op was refused.
 	LastError PersonaControlError `json:"last_error,omitempty"`
 }
+
+// PersonaGroundingV1 is the visual grounding fallback protocol version reported in PersonaControlStatus.Grounding
+// and requested through PersonaControlRequest.Grounding. It is optional and additive: older nodes ignore it.
+const PersonaGroundingV1 = "persona_grounding_v1"
 
 // PersonaControlRequest is one first-party control operation sent through computer.call on the persona_native
 // backend. Every field is optional except Op; the node validates target app/pid/window, tree_revision, lease epoch and
@@ -133,8 +142,35 @@ type PersonaControlRequest struct {
 	// Diff asks the kernel to run the same frame-tracker dirty-rect pipeline as computer.call on the optional
 	// observation screenshot returned by the helper.
 	Diff bool `json:"diff,omitempty"`
+	// Grounding requests visual grounding fallback ("persona_grounding_v1") when semantic/AX target resolution
+	// fails with element_not_found. Empty disables the fallback; unknown versions fail closed on batch execution.
+	Grounding string `json:"grounding,omitempty"`
+	// Capture asks the helper to include a captured PNG/JPEG frame in the response image for visual grounding.
+	// Additive and optional; older helpers ignore it and return no image, which fails closed.
+	Capture bool `json:"capture,omitempty"`
 	// Reason is a non-secret human-readable reason for preempt/release, used in logs only.
 	Reason string `json:"reason,omitempty"`
+}
+
+// ControlFillMode is the closed set of fill semantics. Plain type_text focuses its target and types text; set_value
+// replaces the target field's value (including clearing it with an empty string); secret marks a fill whose text is
+// resolved on the node from a one-time fill ticket. Empty is accepted as the legacy type_text default.
+type ControlFillMode string
+
+const (
+	ControlFillModeTypeText ControlFillMode = "type_text"
+	ControlFillModeSetValue ControlFillMode = "set_value"
+	ControlFillModeSecret   ControlFillMode = "secret"
+)
+
+// Valid reports whether m is one of the closed fill modes (empty means legacy type_text).
+func (m ControlFillMode) Valid() bool {
+	switch m {
+	case "", ControlFillModeTypeText, ControlFillModeSetValue, ControlFillModeSecret:
+		return true
+	default:
+		return false
+	}
 }
 
 // PersonaControlAction is one typed batch primitive. The DSL is deliberately narrow: no arbitrary script runtime in
@@ -149,6 +185,8 @@ type PersonaControlAction struct {
 	Y   int    `json:"y,omitempty"`
 	// Text is for fill; callers must not put approved secrets here (use the fill ticket).
 	Text string `json:"text,omitempty"`
+	// FillMode distinguishes type_text, set_value and secret-ticket fills. Only meaningful for op fill.
+	FillMode ControlFillMode `json:"fill_mode,omitempty"`
 	// Key is a named key (e.g. "return", "tab", "escape", "cmd+c").
 	Key string `json:"key,omitempty"`
 	// Button: left | right | middle.
@@ -159,6 +197,76 @@ type PersonaControlAction struct {
 	Direction string `json:"direction,omitempty"`
 	// Amount is scroll amount in points/notches.
 	Amount int `json:"amount,omitempty"`
+
+	// xZero and yZero record that an axis was explicitly present as the exact coordinate zero (decoded from the wire or
+	// produced by window-local to global coordinate translation), so validation and JSON encoding do not mistake it
+	// for a missing coordinate. They are never serialized; MarshalJSON writes an explicit zero x or y key when set.
+	xZero bool
+	yZero bool
+}
+
+// HasCoordinates reports whether both x and y were supplied. An explicit zero decoded from the wire or preserved by
+// coordinate translation counts as supplied; an omitted axis does not.
+func (a PersonaControlAction) HasCoordinates() bool {
+	return (a.X != 0 || a.xZero) && (a.Y != 0 || a.yZero)
+}
+
+// HasAnyCoordinate reports whether either axis carries a supplied coordinate, including an explicit zero.
+func (a PersonaControlAction) HasAnyCoordinate() bool {
+	return a.X != 0 || a.Y != 0 || a.xZero || a.yZero
+}
+
+// PreserveCoordinates records which axes currently hold an exact zero so later validation and JSON encoding keep the
+// supplied coordinates. Hub coordinate translation calls it after rebinding window-local pixels to global points.
+func (a *PersonaControlAction) PreserveCoordinates() {
+	a.xZero = a.X == 0
+	a.yZero = a.Y == 0
+}
+
+// MarshalJSON writes the existing wire shape while keeping an explicit zero x or y key when coordinate presence was
+// recorded; plain int omitempty would drop a legitimate global coordinate zero. Swift's ControlAction decoder reads
+// x and y as optional Int, so an explicit 0 decodes as present instead of missing.
+func (a PersonaControlAction) MarshalJSON() ([]byte, error) {
+	type plain PersonaControlAction
+	if !a.xZero && !a.yZero {
+		return json.Marshal(plain(a))
+	}
+	p := plain(a)
+	out := struct {
+		*plain
+		X *int `json:"x,omitempty"`
+		Y *int `json:"y,omitempty"`
+	}{plain: &p}
+	if a.X != 0 || a.xZero {
+		x := a.X
+		out.X = &x
+	}
+	if a.Y != 0 || a.yZero {
+		y := a.Y
+		out.Y = &y
+	}
+	return json.Marshal(out)
+}
+
+// UnmarshalJSON decodes the wire shape and remembers an explicitly present zero x or y, which plain int decoding
+// cannot distinguish from an omitted coordinate.
+func (a *PersonaControlAction) UnmarshalJSON(data []byte) error {
+	type plain PersonaControlAction
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	var presence struct {
+		X *int `json:"x"`
+		Y *int `json:"y"`
+	}
+	if err := json.Unmarshal(data, &presence); err != nil {
+		return err
+	}
+	*a = PersonaControlAction(p)
+	a.xZero = presence.X != nil && *presence.X == 0
+	a.yZero = presence.Y != nil && *presence.Y == 0
+	return nil
 }
 
 // ControlBatch is the typed, bounded batch DSL (persona_batch_v1, BATCH-DSL-GAP-002). It is the stable primary
@@ -253,6 +361,8 @@ type ControlBatchStepReceipt struct {
 	LeaseEpoch   int64                  `json:"lease_epoch,omitempty"`
 	ResolvedRef  string                 `json:"resolved_ref,omitempty"`
 	RecoverUsed  bool                   `json:"recover_used,omitempty"`
+	// Grounding is the visual grounding protocol used to resolve this step's target ("persona_grounding_v1").
+	Grounding string `json:"grounding,omitempty"`
 }
 
 // ControlBatchReceipt is the structured result of one ControlBatch execution: per-step receipts plus the terminal
@@ -524,7 +634,7 @@ func validateControlBatchAction(a *PersonaControlAction) error {
 	}
 	switch a.Op {
 	case "click", "double_click", "right_click":
-		if strings.TrimSpace(a.Ref) == "" && (a.X == 0 || a.Y == 0) {
+		if strings.TrimSpace(a.Ref) == "" && !a.HasCoordinates() {
 			return fmt.Errorf("%s requires ref or x and y", a.Op)
 		}
 		if a.Text != "" || a.Key != "" || a.Direction != "" || a.Amount != 0 {
@@ -534,8 +644,14 @@ func validateControlBatchAction(a *PersonaControlAction) error {
 		if strings.TrimSpace(a.Ref) == "" {
 			return errors.New("fill requires ref")
 		}
+		if !a.FillMode.Valid() {
+			return fmt.Errorf("unsupported fill_mode %q", a.FillMode)
+		}
+		if a.FillMode == ControlFillModeSecret && a.Text != "" {
+			return errors.New("secret fill must not carry raw text")
+		}
 		if a.Key != "" || a.Direction != "" || a.Amount != 0 {
-			return errors.New("fill accepts only ref, text and modifiers")
+			return errors.New("fill accepts only ref, text, fill_mode and modifiers")
 		}
 	case "press":
 		if strings.TrimSpace(a.Key) == "" {
@@ -557,7 +673,7 @@ func validateControlBatchAction(a *PersonaControlAction) error {
 			return errors.New("scroll accepts only direction, amount and modifiers")
 		}
 	case "focus":
-		if strings.TrimSpace(a.Ref) == "" && (a.X == 0 || a.Y == 0) {
+		if strings.TrimSpace(a.Ref) == "" && !a.HasCoordinates() {
 			return errors.New("focus requires ref or x and y")
 		}
 		if a.Text != "" || a.Key != "" || a.Direction != "" || a.Amount != 0 {
@@ -637,6 +753,55 @@ type PersonaControlTree struct {
 	Elements []PersonaControlElement `json:"elements,omitempty"`
 	Removed  []string                `json:"removed,omitempty"`
 	Changed  []string                `json:"changed,omitempty"`
+	// Window is the resolved target window's global origin, point size and display scale (pixels per point). It is
+	// additive: older helpers omit it, and the hub fails closed on coordinate writes that cannot be mapped safely.
+	Window *PersonaControlWindow `json:"window,omitempty"`
+}
+
+// PersonaControlWindow is the resolved target window geometry in global display points plus its display's backing
+// scale (pixels per point), used to translate window-image pixel coordinates into global HID display points.
+type PersonaControlWindow struct {
+	X      float64 `json:"x"`
+	Y      float64 `json:"y"`
+	Width  float64 `json:"width"`
+	Height float64 `json:"height"`
+	Scale  float64 `json:"scale"`
+}
+
+// PersonaControlScreen is the native screen snapshot used for protected-screen checks without Cua Driver. Apps and
+// Windows use the same JSON fields as Cua Driver's list_apps and list_windows answers.
+type PersonaControlScreen struct {
+	Apps    []PersonaControlScreenApp    `json:"apps"`
+	Windows []PersonaControlScreenWindow `json:"windows"`
+}
+
+// PersonaControlScreenApp is one running app in PersonaControlScreen.
+type PersonaControlScreenApp struct {
+	Name    string `json:"name,omitempty"`
+	Bundle  string `json:"bundle_id,omitempty"`
+	PID     int    `json:"pid,omitempty"`
+	Running bool   `json:"running,omitempty"`
+	Active  bool   `json:"active,omitempty"`
+}
+
+// PersonaControlScreenWindow is one window in PersonaControlScreen.
+type PersonaControlScreenWindow struct {
+	WindowID int                       `json:"window_id,omitempty"`
+	AppName  string                    `json:"app_name,omitempty"`
+	Title    string                    `json:"title,omitempty"`
+	PID      int                       `json:"pid,omitempty"`
+	OnScreen bool                      `json:"is_on_screen,omitempty"`
+	Bounds   *PersonaControlScreenRect `json:"bounds,omitempty"`
+	Layer    int                       `json:"layer,omitempty"`
+	ZIndex   *int                      `json:"z_index,omitempty"`
+}
+
+// PersonaControlScreenRect is one window's bounds in global display points.
+type PersonaControlScreenRect struct {
+	X      float64 `json:"x"`
+	Y      float64 `json:"y"`
+	Width  float64 `json:"width"`
+	Height float64 `json:"height"`
 }
 
 // PersonaControlResult is the node's answer to one control op. Rejected carries a stable Code and a non-secret reason;
@@ -650,6 +815,12 @@ type PersonaControlResult struct {
 	Status *PersonaControlStatus `json:"status,omitempty"`
 	// Batch is the structured per-step receipt for a typed ControlBatch execution (persona_batch_v1).
 	Batch *ControlBatchReceipt `json:"batch,omitempty"`
+	// Screen is the native screen snapshot returned by op "screen".
+	Screen *PersonaControlScreen `json:"screen,omitempty"`
+	// Observation is the updated semantic tree read after a native write when observe was requested.
+	Observation *PersonaControlTree `json:"observation,omitempty"`
+	// ObservationFailure explains why a requested observe follow-up read could not be completed.
+	ObservationFailure string `json:"observation_error,omitempty"`
 	// Epoch fields echo the kernel's authoritative state after the op.
 	LeaseEpoch       int64 `json:"lease_epoch,omitempty"`
 	HumanEpoch       int64 `json:"human_epoch,omitempty"`
@@ -807,6 +978,48 @@ type BrowserCookie struct {
 	HostOnly bool    `json:"host_only,omitempty"`
 }
 
+// UnmarshalJSON accepts both the Persona snake_case cookie keys and the Playwright camelCase keys (httpOnly,
+// sameSite, hostOnly). An explicit hostOnly/host_only value is always honored. When it is absent, Playwright-shaped
+// input (the camelCase httpOnly/sameSite markers) infers host-only scope from a domain without a leading dot, matching
+// browser semantics. Legacy snake_case input keeps the historical default of a domain cookie (HostOnly false), so the
+// hub-to-node forwarding of an explicit false value (omitted by omitempty after marshalling) decodes back to false
+// instead of being re-inferred.
+func (c *BrowserCookie) UnmarshalJSON(data []byte) error {
+	type alias BrowserCookie
+	var aux struct {
+		alias
+		HTTPOnlyCamel *bool   `json:"httpOnly"`
+		SameSiteCamel *string `json:"sameSite"`
+		HostOnlyCamel *bool   `json:"hostOnly"`
+		HostOnlySnake *bool   `json:"host_only"`
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*c = BrowserCookie(aux.alias)
+	if aux.HTTPOnlyCamel != nil {
+		c.HTTPOnly = *aux.HTTPOnlyCamel
+	}
+	if aux.SameSiteCamel != nil {
+		c.SameSite = *aux.SameSiteCamel
+	}
+	switch {
+	case aux.HostOnlyCamel != nil:
+		c.HostOnly = *aux.HostOnlyCamel
+	case aux.HostOnlySnake != nil:
+		c.HostOnly = *aux.HostOnlySnake
+	default:
+		playwrightShape := aux.HTTPOnlyCamel != nil || aux.SameSiteCamel != nil
+		if playwrightShape {
+			domain := strings.ToLower(strings.TrimSpace(c.Domain))
+			c.HostOnly = !strings.HasPrefix(domain, ".")
+		} else {
+			c.HostOnly = false
+		}
+	}
+	return nil
+}
+
 // BrowserCookieSite is a site with cookies in ego lite's profile (browser.cookies.list): never a value or a name.
 type BrowserCookieSite struct {
 	Domain  string    `json:"domain"` // the registrable part shown to the user: example.com for .example.com and www.example.com
@@ -886,27 +1099,56 @@ func (p *BrowserCookieProfile) UnmarshalJSON(b []byte) error {
 
 // BrowserCookiesParams is the request body shared by browser.cookies.list, import, clear and export. Profile is
 // optional; an older client omits it and gets the assistant browser, and a hub sends a non-empty profile only to a
-// node that advertises remote_browser_cookies_v1.
+// node that advertises remote_browser_cookies_v1. IncludeStorage is sent only to a node advertising
+// remote_browser_storage_state_v1 and makes browser.cookies.clear also clear the revoked sites' origin storage.
 type BrowserCookiesParams struct {
-	Profile BrowserCookieProfile `json:"profile,omitempty"`
-	Cookies []BrowserCookie      `json:"cookies,omitempty"`
-	Sites   []string             `json:"sites,omitempty"`
-	All     bool                 `json:"all,omitempty"`
+	Profile        BrowserCookieProfile `json:"profile,omitempty"`
+	Cookies        []BrowserCookie      `json:"cookies,omitempty"`
+	Sites          []string             `json:"sites,omitempty"`
+	All            bool                 `json:"all,omitempty"`
+	IncludeStorage bool                 `json:"include_storage,omitempty"`
 }
 
 // BrowserCookies answers browser.cookies.*: the sites now (after an import or a clear), and what was done.
 type BrowserCookies struct {
-	Sites    []BrowserCookieSite  `json:"sites"`
-	Imported int                  `json:"imported,omitempty"`
-	Skipped  int                  `json:"skipped,omitempty"` // expired or malformed
-	Removed  int                  `json:"removed,omitempty"`
-	Profile  BrowserCookieProfile `json:"profile,omitempty"`
+	Sites          []BrowserCookieSite  `json:"sites"`
+	Imported       int                  `json:"imported,omitempty"`
+	Skipped        int                  `json:"skipped,omitempty"` // expired or malformed
+	Removed        int                  `json:"removed,omitempty"`
+	ClearedOrigins int                  `json:"cleared_origins,omitempty"`
+	Profile        BrowserCookieProfile `json:"profile,omitempty"`
 }
 
 // BrowserCookieExport answers browser.cookies.export for cross-machine sync: only cookies for requested sites.
 type BrowserCookieExport struct {
 	Cookies []BrowserCookie      `json:"cookies"`
 	Profile BrowserCookieProfile `json:"profile,omitempty"`
+}
+
+// BrowserStorageState is the Playwright-compatible storage state payload accepted by the remote-profile
+// storage-state route: every entry must belong to one of the declared registrable sites (or an explicit loopback
+// origin matching a loopback site entry).
+type BrowserStorageState struct {
+	Sites   []string                                `json:"sites"`
+	Cookies []BrowserCookie                         `json:"cookies,omitempty"`
+	Origins []browsercookieswire.StorageStateOrigin `json:"origins,omitempty"`
+}
+
+// BrowserStorageStateImportParams is the request body of the node method browser.storage_state.import.
+type BrowserStorageStateImportParams struct {
+	Profile BrowserCookieProfile                    `json:"profile,omitempty"`
+	Sites   []string                                `json:"sites"`
+	Cookies []BrowserCookie                         `json:"cookies,omitempty"`
+	Origins []browsercookieswire.StorageStateOrigin `json:"origins,omitempty"`
+}
+
+// BrowserStorageStateImportResult answers browser.storage_state.import with value-free counts and the sites now.
+type BrowserStorageStateImportResult struct {
+	Sites               []BrowserCookieSite  `json:"sites"`
+	ImportedCookies     int                  `json:"imported_cookies"`
+	ImportedOrigins     int                  `json:"imported_origins"`
+	ImportedStorageKeys int                  `json:"imported_storage_keys"`
+	Profile             BrowserCookieProfile `json:"profile,omitempty"`
 }
 
 // ComputerJob is one install or grant the node runs in the background (docs/extensions/computer-use.md "One-tap installation").
@@ -980,4 +1222,33 @@ type ComputerResult struct {
 	PID        int                       `json:"pid,omitempty"`
 	WindowID   int                       `json:"window_id,omitempty"`
 	Ambiguous  *ComputerInspectAmbiguous `json:"ambiguous,omitempty"`
+}
+
+// ComputerClipboardResult is the wire reply of computer.clipboard (built-in cua clipboard):
+// {"ok":true} when setting the clipboard, or {"text":"..."} when reading it (preserving {"text":""} when empty).
+type ComputerClipboardResult struct {
+	OK   bool    `json:"ok,omitempty"`
+	Text *string `json:"text,omitempty"`
+}
+
+// ComputerClipboardSet returns the wire reply for a successful clipboard write ({"ok":true}).
+func ComputerClipboardSet() ComputerClipboardResult {
+	return ComputerClipboardResult{OK: true}
+}
+
+// ComputerClipboardText returns the wire reply for a clipboard read ({"text":"..."}, including {"text":""}).
+func ComputerClipboardText(text string) ComputerClipboardResult {
+	return ComputerClipboardResult{Text: &text}
+}
+
+// ComputerCursorResult is the wire reply of computer.cursor (built-in cua cursor): whether the Cua Driver daemon was
+// restarted to toggle its agent cursor overlay.
+type ComputerCursorResult struct {
+	Restarted bool `json:"restarted"`
+}
+
+// ComputerNoLockResult is the wire reply of computer.nolock (built-in cua nolock): whether the "do not auto-lock"
+// hold is currently active on the node.
+type ComputerNoLockResult struct {
+	Held bool `json:"held"`
 }

@@ -32,7 +32,7 @@ func (s *Service) taskReadRoutes() {
 }
 
 func (s *Service) taskItemWindow(next http.HandlerFunc) http.HandlerFunc {
-	return routes.ItemWindow(s.todos.window.Pin, s.ensureTodosLoaded, s.todos.window.Ensure, errTodosUnavailable)(next)
+	return routes.ItemWindow(s.book().WindowPin, s.ensureTodosLoaded, s.book().Ensure, errTodosUnavailable)(next)
 }
 
 func (s *Service) tasksKernelEnabled(context.Context) bool { return true }
@@ -73,7 +73,7 @@ func (s *Service) readTaskListProjection(ctx context.Context, cfg Settings, need
 }
 
 func taskConversationFields(row listedTodo) (string, string, string, string, string, string, string) {
-	return row.ID, row.Origin, row.ConversationID, supervisorOf(row.Todo), row.DirectionID, row.EffectiveDirectionID, row.PartOf
+	return row.ID, row.Origin, row.ConversationID, todobook.SupervisorOf(row.Todo), row.DirectionID, row.EffectiveDirectionID, row.PartOf
 }
 
 func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
@@ -112,7 +112,7 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 				observeTodoListInput(ctx, revision, func(ctx context.Context) string { return s.currentTaskRevision(ctx, cfg, moves) })
 			}
 		}
-		hasCold := s.todos.coldInventory()
+		hasCold := s.book().ColdInventory()
 		shown, cardCtx := taskview.ShownTo(ext, rows, func(row listedTodo) string { return row.ID }), context.WithoutCancel(ctx)
 		var links briefLinks
 		if page.Planning() {
@@ -150,12 +150,6 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 		func(rctx context.Context) string {
 			return s.currentTaskRevision(rctx, todolist.RunPhase(rctx, telemetry.ListTasks, telemetry.PhaseSettings, s.todoListSettings), 0)
 		}, build, func(err error) bool { return taskRefusal().Refuse(w, false, partial || err != nil, err) })
-}
-
-func (b *todoBook) coldInventory() bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.ColdInventory(b.window.Enabled(), b.history.HasCold())
 }
 
 // currentTaskRevision is the revision of the task list as last worked out. A change of the runs that waits to be looked at

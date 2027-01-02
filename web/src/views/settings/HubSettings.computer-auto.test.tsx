@@ -76,7 +76,7 @@ afterEach(async () => {
 
 describe("Settings › Hub automatic computer updates", () => {
   it.each([
-    ["release", "Off by default. When on, each assistant updates the Persona service on supported computers after the Persona server confirms an update."],
+    ["release", "Off by default. Updates computers after the Persona server confirms an update; offline ones update on reconnect."],
     ["web-dev", "after the Persona server confirms the commit"],
   ] as const)("shows the opt-in switch and source-specific copy for %s", async (source, footer) => {
     await mount(status({ source, development: source === "web-dev" ? { configured: true, branch: "main" } : undefined }));
@@ -108,8 +108,8 @@ describe("Settings › Hub automatic computer updates", () => {
 
     const toggle = computerSwitch();
     expect(toggle).not.toBeNull();
-    expect(host.querySelector('[data-settings-group="hub-computer-auto-update"]')).not.toBeNull();
-    expect(host.querySelector('[data-settings-group="hub-auto-update"]')).toBeNull();
+    expect(host.querySelector('[data-settings-row="hub-computer-auto-update"]')).not.toBeNull();
+    expect(host.querySelector('[data-settings-row="hub-auto-update"]')).toBeNull();
 
     await act(async () => toggle!.click());
 

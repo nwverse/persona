@@ -11,8 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -159,7 +161,7 @@ func TestHerdrResumeBringsBackAStoppedCodex(t *testing.T) {
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
 	var mu sync.Mutex
-	var file codexStartFile
+	var file codexstart.StartFile
 	f.after(func(c herdrCall) {
 		if c.Method != "pane.send_input" {
 			return
@@ -237,8 +239,8 @@ func TestRetireUsesSessionHostWithRuntimeDefault(t *testing.T) {
 					writeTranscript(t, home, cwd, sidA, time.Now(), `{"type":"assistant","message":{"role":"assistant","content":"done"},"uuid":"a1"}`)
 					seedLiveAgent(n, sidA, host.Agent{Agent: "claude", PaneID: "w1:p1", TabID: "w1:t1", WorkspaceID: "w1", AgentStatus: proto.StatusDone})
 					recordtest.Put(n.state, sidA, recordtest.Row{Pane: "w1:p1", Launcher: "cc", Cwd: cwd})
-					n.runtimes = newRuntimeRegistry()
-					n.runtimes.known[sidB] = knownSession{runtime: proto.EnginePaseo, label: "Paseo", at: time.Now()}
+					n.runtimes = newRuntimeDir()
+					rememberRuntimeSession(t, n.runtimes, proto.EnginePaseo, "Paseo", sidB)
 					seedLiveAgent(n, sidB, host.Agent{Agent: "claude", PaneID: "w1:p9", AgentStatus: proto.StatusDone})
 					recordtest.Put(n.state, sidB, recordtest.Row{Pane: "w1:p9"}) // stale terminal state cannot override runtime ownership
 					if !closeTerminal {

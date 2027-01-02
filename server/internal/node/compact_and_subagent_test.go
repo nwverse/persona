@@ -2,11 +2,16 @@ package node
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestAgyDesktopA2ACallerVerification(t *testing.T) {
@@ -26,12 +31,8 @@ func TestAgyDesktopA2ACallerVerification(t *testing.T) {
 		"host_pids": []int{5000},
 		"caps":      map[string]any{"assistant": false},
 	}
-	rt, err := helloAt(t, n.runtimeHost.path, withInstance(hello, "desktop-main"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	rt := dialRuntimeAs(t, n, "", 4000, true, withInstance(hello, "desktop-main")) // launchd companion PID (sibling of language_server 5000)
 	publishRuntimeSessions(t, n, rt, sessA, sessB)
-	setRuntimeConnPID(t, n, "desktop-agy", 4000) // launchd companion PID (sibling of language_server 5000)
 
 	origHubPIDs := agyDesktopHubPIDsOf
 	t.Cleanup(func() { agyDesktopHubPIDsOf = origHubPIDs })
@@ -123,11 +124,10 @@ func TestAgyDesktopA2ACallerVerification(t *testing.T) {
 	}
 
 	// 8. Remote daemon runtime never vouches for local processes.
-	hDesk := setRuntimeConnPID(t, n, "desktop-agy", 4000)
-	hDesk.mu.Lock()
-	hDesk.daemon = "remote-daemon"
-	saidHello(hDesk)
-	hDesk.mu.Unlock()
+	_ = rt.conn.Close()
+	waitFor(t, "local desktop-agy gone", func() bool { return runtimeGone(n, "desktop-agy") })
+	hDesk := linkDaemon(t, n.runtimes, nil, "desktop-agy", runtimewire.Hello{Runtime: "desktop-agy", Agent: "antigravity-desktop", Name: "Antigravity Desktop"})
+	n.runtimes.SetSessions(hDesk, []proto.Session{{SessionID: sessA, Status: proto.StatusIdle}})
 	if got := n.agentCallers().A2AAgentCallerOf(5201, parent, sockRequest{Kind: "cli.call", Name: "a2a_sessions"}, ""); got != "" {
 		t.Fatalf("remote daemon desktop-agy vouched for local process as %q", got)
 	}
@@ -135,9 +135,7 @@ func TestAgyDesktopA2ACallerVerification(t *testing.T) {
 
 func TestReadAgyDesktopHubPIDsValidation(t *testing.T) {
 	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", "")
-	origAlive := agyDesktopHubAlive
-	t.Cleanup(func() { agyDesktopHubAlive = origAlive })
-	agyDesktopHubAlive = func(pid, port int) bool { return pid == 7777 && port == 51234 }
+	alive := func(pid, port int) bool { return pid == 7777 && port == 51234 }
 	home := t.TempDir()
 	daemonDir := filepath.Join(home, ".gemini", "antigravity", "daemon")
 	if err := os.MkdirAll(daemonDir, 0o700); err != nil {
@@ -167,16 +165,14 @@ func TestReadAgyDesktopHubPIDsValidation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	pids := readAgyDesktopHubPIDs(home)
+	pids := agy.ReadDesktopHubPIDs(home, alive)
 	if len(pids) != 1 || pids[0] != 7777 {
 		t.Fatalf("readAgyDesktopHubPIDs = %v, want [7777]", pids)
 	}
 }
 
 func TestReadAgyDesktopHubPIDsIDEAndEnvDir(t *testing.T) {
-	origAlive := agyDesktopHubAlive
-	t.Cleanup(func() { agyDesktopHubAlive = origAlive })
-	agyDesktopHubAlive = func(int, int) bool { return true }
+	alive := func(int, int) bool { return true }
 	writeHub := func(t *testing.T, root string, port, pid int) {
 		t.Helper()
 		daemonDir := filepath.Join(root, "daemon")
@@ -195,7 +191,7 @@ func TestReadAgyDesktopHubPIDsIDEAndEnvDir(t *testing.T) {
 		home := t.TempDir()
 		writeHub(t, filepath.Join(home, ".gemini", "antigravity-ide"), 52001, 4100)
 
-		pids := readAgyDesktopHubPIDs(home)
+		pids := agy.ReadDesktopHubPIDs(home, alive)
 		if !slices.Equal(pids, []int{4100}) {
 			t.Fatalf("readAgyDesktopHubPIDs(ide only) = %v, want [4100]", pids)
 		}
@@ -207,7 +203,7 @@ func TestReadAgyDesktopHubPIDsIDEAndEnvDir(t *testing.T) {
 		writeHub(t, filepath.Join(home, ".gemini", "antigravity"), 52001, 4100)
 		writeHub(t, filepath.Join(home, ".gemini", "antigravity-ide"), 52002, 4200)
 
-		pids := readAgyDesktopHubPIDs(home)
+		pids := agy.ReadDesktopHubPIDs(home, alive)
 		if !slices.Equal(pids, []int{4100, 4200}) {
 			t.Fatalf("readAgyDesktopHubPIDs(both) = %v, want [4100 4200]", pids)
 		}
@@ -220,14 +216,25 @@ func TestReadAgyDesktopHubPIDsIDEAndEnvDir(t *testing.T) {
 		writeHub(t, customDir, 52003, 4300)
 		t.Setenv("ANTIGRAVITY_APP_DATA_DIR", customDir)
 
-		pids := readAgyDesktopHubPIDs(home)
+		pids := agy.ReadDesktopHubPIDs(home, alive)
 		if !slices.Equal(pids, []int{4300}) {
 			t.Fatalf("readAgyDesktopHubPIDs(env) = %v, want [4300]", pids)
 		}
 		// agyDesktopHostPIDs also honors ANTIGRAVITY_APP_DATA_DIR when n.home is empty.
+		live, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer live.Close()
+		current := t.TempDir()
+		// The PID list excludes the node itself. Its test runner stays
+		// alive for the whole check and belongs to the same user.
+		parent := os.Getppid()
+		writeHub(t, current, live.Addr().(*net.TCPAddr).Port, parent)
+		t.Setenv("ANTIGRAVITY_APP_DATA_DIR", current)
 		n := &Node{}
-		if got := n.agyDesktopHostPIDs(); !slices.Equal(got, []int{4300}) {
-			t.Fatalf("agyDesktopHostPIDs(empty home, env set) = %v, want [4300]", got)
+		if got := n.agyDesktopHostPIDs(); !slices.Equal(got, []int{parent}) {
+			t.Fatalf("agyDesktopHostPIDs(empty home, env set) = %v, want [%d]", got, parent)
 		}
 	})
 }

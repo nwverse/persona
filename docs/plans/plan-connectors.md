@@ -15,7 +15,7 @@ After the user approves, follow "Implementation steps" and check completed steps
 | `Inbox` items | Hardcoded `Source: "lark"`, separate `Lark` / `Doc` / `Moment` blocks | Same | `Source: "mail"`, `Mail` block |
 | `Reply` | `replyInbox` switches according to which of `Moment` / `Doc` / `Lark` / `Mail` is nonempty | Same | Same |
 | AI read tools | `lark_chats` / `lark_messages` / `lark_search` (names hardcoded in `assistantTools(withLark, withMail)`), Lark gateway skill | Lark gateway skill | `mail_*` (`mail/mcp.go`) |
-| Write `gate` | Node Bash `gate` (`node/larkgate.go`, hub.json `lark_gate` rules) | Same | `hub.approve` (called by `mail_send` itself) |
+| Write `gate` | Node Bash `gate` (`node/larkgate/approval/review.go`, hub.json `lark_gate` rules) | Same | `hub.approve` (called by `mail_send` itself) |
 | Live updates | Lark gateway event WebSocket (`lark_events.go`) wakes `Inbox` and archive | Polled with Lark | Polling (`Inbox` 3 minutes, archive 6 minutes) |
 | App links | `FeishuLinks.route` → native documents / Moments, `LinkSheet` web for everything else | Same | — |
 | Settings › Connectors | `FeishuConnectorView` (`GET /api/v1/lark/status`) | — | `Mail` page |

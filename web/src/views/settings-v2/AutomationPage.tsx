@@ -37,6 +37,7 @@ import { MANAGER_HEADER, useKnownDefault } from "../../lib/manager-choice";
 import { navigate } from "../../lib/router";
 import { momentLabel, upcoming, type Task } from "../../lib/routines";
 import { agentApprovalModeTitle, CODING_AGENT_PERMISSION_ANCHOR } from "../../lib/agent-permission-copy";
+import { isPermissionPreset, permissionPresetLabelKey, type PermissionPolicyProjection } from "../../lib/permission-policy";
 import { integrationHref, settingsHref } from "../../lib/settings-href";
 import { githubAuthSettingsHref } from "../../lib/delivery-verification";
 import { useDeliveryGateAuthStatus } from "../../lib/useDeliveryGateAuthStatus";
@@ -61,7 +62,6 @@ import { MainBackgroundDetachPreview } from "../settings/MainBackgroundDetachPre
 import { TaskAttentionSettingsCard } from "../settings/TaskAttentionSettingsCard";
 import { TaskTrust } from "../settings/TaskTrust";
 import { TriageSettings } from "../settings/TriageSettings";
-import { AutonomousConfirmDialog, OrchestrationPolicyRow, type OrchestrationPolicy } from "../settings/OrchestrationPolicyControl";
 import { hasPromptSlim, PromptSlimRows, type PromptSlimInfo } from "../settings/PromptSlimSwitches";
 import { resolveWorkspaceCleanupRetention, WorkspaceCleanupRetentionRow, type WorkspaceCleanupPolicyPatch } from "../settings/WorkspaceCleanupRetention";
 import { ParkWatchAutoApprove } from "../settings/ParkWatchAutoApprove";
@@ -144,6 +144,8 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, To
   orchestration_policy_notice?: string;
   /** Unified three-tier permission level ("default" | "auto" | "bypassPermissions"). Present on unified managers. */
   permission_tier?: string;
+  /** Canonical 3 + 1 permission projection; Automation only shows its derived read-only summary. */
+  permission_policy?: PermissionPolicyProjection;
   park_watch_auto_approve?: boolean;
   watch_stall_guard?: boolean;
   watch_max_wait_minutes?: number;
@@ -212,6 +214,23 @@ export interface AutomationPageProps {
   onTriageModel: () => void;
   onOpenAdmission?: () => void;
   onAssistantProfile?: (manager: string, profile: Record<string, unknown>) => void;
+}
+
+function automationPermissionSummary(info: AutomationProfile | null): string {
+  const policy = info?.permission_policy;
+  if (policy && typeof policy === "object") {
+    const preset = isPermissionPreset(policy.preset) ? policy.preset : "custom";
+    return t(permissionPresetLabelKey(preset));
+  }
+  if (typeof info?.permission_tier === "string" && info.permission_tier !== "") {
+    return agentApprovalModeTitle(info.permission_tier);
+  }
+  if (info?.orchestration_policy === "autonomous") return t("settings-assistantsettings.orchestration_policy_autonomous");
+  if (info?.orchestration_policy === "model_led") return t("settings-assistantsettings.orchestration_policy_model_led");
+  if (typeof info?.orchestration_policy === "string" && info.orchestration_policy !== "") {
+    return t("settings-assistantsettings.orchestration_policy_guided");
+  }
+  return t("settings-agent-permissions.summary_not_set");
 }
 
 export function AutomationPage({ manager, onTriageModel, onOpenAdmission, onAssistantProfile }: AutomationPageProps) {
@@ -573,7 +592,6 @@ function AutomationPageInner({
     }
   };
 
-  const [autonomousConfirmOpen, setAutonomousConfirmOpen] = useState(false);
   const mountedRef = useRef(true);
   useLayoutEffect(() => {
     mountedRef.current = true;
@@ -617,31 +635,6 @@ function AutomationPageInner({
     }
     onAssistantProfile?.(manager, info as unknown as Record<string, unknown>);
   }, [info, manager, owner, onAssistantProfile]);
-
-  const chooseOrchestrationPolicy = async (policy: OrchestrationPolicy) => {
-    if (busyField || policy === info?.orchestration_policy) return;
-    if (policy === "autonomous") {
-      setAutonomousConfirmOpen(true);
-      return;
-    }
-    await patchConfirmed(
-      "orchestration_policy",
-      { orchestration_policy: policy },
-      (r) => r.orchestration_policy === policy,
-      "settings-assistantsettings.orchestration_policy_unconfirmed",
-    );
-  };
-
-  const confirmAutonomousPolicy = async () => {
-    if (busyField) return;
-    const saved = await patchConfirmed(
-      "orchestration_policy",
-      { orchestration_policy: "autonomous", confirm_autonomous: true },
-      (r) => r.orchestration_policy === "autonomous",
-      "settings-assistantsettings.orchestration_policy_unconfirmed",
-    );
-    if (saved && mountedRef.current && owner === credentialOwner()) setAutonomousConfirmOpen(false);
-  };
 
   const onCount = tasks?.filter((tk) => tk.enabled).length ?? 0;
   const next = tasks ? upcoming(tasks, 1)[0] : undefined;
@@ -1306,7 +1299,7 @@ function AutomationPageInner({
 
       {/* 5. Flat supervision & orchestration (no nested Advanced Disclosure wrapper) */}
       {hasSupervision && info && (
-        <Group anchor="advanced-automation" title={t("settings-v2.section_supervision")} collapsible reveal={deliveryAuthNeedsAttention}>
+        <Group anchor="supervision-orchestration" title={t("settings-v2.section_supervision")} collapsible reveal={deliveryAuthNeedsAttention}>
           {typeof info.main_supervises_own_tasks === "boolean" && (
             <Row
               anchor="main-supervises"
@@ -1548,27 +1541,18 @@ function AutomationPageInner({
               />
             </Row>
           )}
-          {typeof info.permission_tier === "string" && info.permission_tier !== "" ? (
-            <Row
-              anchor="orchestration-policy"
-              label={t("settings-assistantsettings.orchestration_policy")}
-              hint={t("settings-agent-permissions.unified_managed_hint")}
-              wrapHint
-              wrapLabel
-              onClick={() => navigate(`${settingsHref("safety", null, false, manager)}#${CODING_AGENT_PERMISSION_ANCHOR}`)}
-            >
-              <span className="text-submeta text-ink-2">{agentApprovalModeTitle(info.permission_tier)}</span>
-            </Row>
-          ) : typeof info.orchestration_policy === "string" && (
-            <OrchestrationPolicyRow
-              value={info.orchestration_policy}
-              notice={info.orchestration_policy_notice}
-              disabled={readOnly || busyField === "orchestration_policy"}
-              onSelect={(pol) => {
-                void chooseOrchestrationPolicy(pol);
-              }}
-            />
-          )}
+          <Row
+            anchor="orchestration-policy"
+            label={t("settings-assistantsettings.orchestration_policy")}
+            hint={t("settings-agent-permissions.open_permissions_home")}
+            wrapHint
+            wrapLabel
+            onClick={() => navigate(`${settingsHref("safety", null, false, manager)}#${info.permission_policy && typeof info.permission_policy === "object" ? "permissions-home" : CODING_AGENT_PERMISSION_ANCHOR}`)}
+          >
+            <span data-permission-readonly-summary="" className="text-submeta text-ink-2">
+              {automationPermissionSummary(info)}
+            </span>
+          </Row>
           <PromptSlimRows
             info={info}
             disabled={readOnly}
@@ -1698,12 +1682,6 @@ function AutomationPageInner({
         />
       )}
 
-      <AutonomousConfirmDialog
-        open={autonomousConfirmOpen}
-        busy={busyField === "orchestration_policy"}
-        onCancel={() => setAutonomousConfirmOpen(false)}
-        onConfirm={() => void confirmAutonomousPolicy()}
-      />
     </>
   );
 }

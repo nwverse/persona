@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -202,12 +203,7 @@ func TestSupervisedTasksQuietUnreadDefaultAndOptIn(t *testing.T) {
 	e2.s.ServeHTTP(rec2, httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(`{"supervised_tasks_quiet_unread":true}`)))
 	todo2 := e2.task("lead1", "lead1")
 	doneAt := time.Now().UTC()
-	e2.s.todos.mu.Lock()
-	if cur := e2.s.todos.todos[todo2.ID]; cur != nil {
-		cur.DoneAt = &doneAt
-		delete(e2.s.todos.activeBySession, [2]string{"mac", supAgent})
-	}
-	e2.s.todos.mu.Unlock()
+	bookEditRow(e2.s, todo2.ID, func(cur *todobook.Todo) { cur.DoneAt = &doneAt })
 	e2.s.publish(ctx)
 	doneRow2 := proto.Session{SessionID: supAgent, MachineID: "mac", Cwd: "/code/app", Status: proto.StatusDone, UpdatedAt: doneAt}
 	outDone := e2.s.decorateInventory("mac", []proto.Session{doneRow2}, true)

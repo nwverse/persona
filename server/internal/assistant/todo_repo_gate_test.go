@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -35,12 +36,12 @@ func TestRepoGateInputsUseExplicitDeliveryLinks(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
-		todo Todo
+		todo todobook.Todo
 	}{
-		{"unlinked current observation", Todo{PRStatus: &unlinked, OtherPRs: []stages.TodoPRStatus{delivery, reference}}},
-		{"unlinked earlier observation", Todo{PRStatus: &delivery, OtherPRs: []stages.TodoPRStatus{unlinked, reference}}},
-		{"unlinked URL without observation", Todo{PRURL: unlinked.URL, OtherPRs: []stages.TodoPRStatus{delivery, reference}}},
-		{"same-repo reference", Todo{PRStatus: &delivery, OtherPRs: []stages.TodoPRStatus{reference}}},
+		{"unlinked current observation", todobook.Todo{PRStatus: &unlinked, OtherPRs: []stages.TodoPRStatus{delivery, reference}}},
+		{"unlinked earlier observation", todobook.Todo{PRStatus: &delivery, OtherPRs: []stages.TodoPRStatus{unlinked, reference}}},
+		{"unlinked URL without observation", todobook.Todo{PRURL: unlinked.URL, OtherPRs: []stages.TodoPRStatus{delivery, reference}}},
+		{"same-repo reference", todobook.Todo{PRStatus: &delivery, OtherPRs: []stages.TodoPRStatus{reference}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inputs := buildRepoGateInputs(tc.todo, bound)
@@ -84,7 +85,7 @@ func TestTodosV2RepoGateTracksDeliveryAcrossTargets(t *testing.T) {
 			if tc.pr != nil {
 				bindings[1].Links = []repository.TaskLink{{Kind: "pull_request", CanonicalURL: webPR, Role: repository.LinkRoleDelivery}}
 			}
-			todo := Todo{PRStatus: tc.pr, OtherPRs: []stages.TodoPRStatus{{URL: apiPR, State: "merged"}}}
+			todo := todobook.Todo{PRStatus: tc.pr, OtherPRs: []stages.TodoPRStatus{{URL: apiPR, State: "merged"}}}
 			gate := projectRepoGate(todo, bindings)
 			if gate == nil || gate.State != tc.want || gate.ReadyCount != tc.ready || gate.TargetCount != 2 {
 				t.Fatalf("repo gate = %+v, want %s with %d/2 targets ready", gate, tc.want, tc.ready)

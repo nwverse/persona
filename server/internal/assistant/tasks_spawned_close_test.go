@@ -93,7 +93,7 @@ func TestSpawnedSessionsRetireOnOpenTodoAfterDone(t *testing.T) {
 			t.Fatalf("protected session %s was wrongly retired", sid)
 		}
 	}
-	gotTodo, ok := s.todoNow(todo.ID)
+	gotTodo, ok := s.book().Now(todo.ID)
 	if !ok || gotTodo.DoneAt != nil || len(gotTodo.Agents) != 1+totalDone+len(keepCases) {
 		t.Fatalf("shared to-do unexpected: ok=%v todo=%+v", ok, gotTodo)
 	}

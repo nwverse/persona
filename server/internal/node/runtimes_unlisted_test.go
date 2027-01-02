@@ -8,10 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -128,9 +129,17 @@ func TestRuntimeAwaySessionIsRefusedNotResumed(t *testing.T) {
 		hello map[string]any
 		want  string
 	}{{dshHello(), "DSH 没有连上这台电脑上的 Persona"}, {kiro, "Kiro CLI 正在重启"}} {
-		n, _ := runtimeNode(t)
-		n.runtimes.rejoins = runtimeextras.NewRejoins(time.Now().Add(-time.Hour)) // the runtime socket opened long ago
-		n.runtimeHost.autoCompanions = true                                       // set after Listen: no real companion is started
+		var nowMu sync.Mutex
+		now := time.Now().Add(-time.Hour) // the runtime socket opened long ago
+		n, _ := runtimeNodeTimed(t, runtimeowner.NewTiming().WithNow(func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return now
+		}))
+		nowMu.Lock()
+		now = time.Now()
+		nowMu.Unlock()
+		n.runtimeHost.autoCompanions = true // set after Listen: no real companion is started
 		host := dialRuntime(t, n, c.hello)
 		const id = "0a000000-0000-4000-8000-0000000000a1"
 		_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": id, "status": "done"}}})
@@ -164,7 +173,7 @@ func TestRuntimeRunningBeatsOnDisk(t *testing.T) {
 	waitFor(t, "listed by the terminal", func() bool { _, ok := listed(t, n)[id]; return ok })
 	web := dialRuntime(t, n, map[string]any{"runtime": "pi-web", "agent": "pi", "caps": map[string]any{"send": true}}) // newer
 	_ = web.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": id, "status": "offline"}}})
-	waitFor(t, "the web server's list taken", func() bool { return len(n.runtimes.appendSessions(nil)) == 1 && n.runtimes.ownerOf(id) != nil })
+	waitFor(t, "the web server's list taken", func() bool { return len(n.runtimes.AppendSessions(nil)) == 1 && n.runtimes.OwnerOf(id) != nil })
 	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": id, "text": "one", "client_msg_id": "m-a"}); err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +184,7 @@ func TestRuntimeRunningBeatsOnDisk(t *testing.T) {
 		t.Fatalf("listed as %q, want the running runtime's row", s.Status)
 	}
 	_ = tui.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{}}) // the terminal closed it
-	waitFor(t, "the web server takes over", func() bool { return n.runtimes.ownerOf(id) != nil && listed(t, n)[id].Status == "offline" })
+	waitFor(t, "the web server takes over", func() bool { return n.runtimes.OwnerOf(id) != nil && listed(t, n)[id].Status == "offline" })
 	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": id, "text": "two", "client_msg_id": "m-b"}); err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +204,7 @@ func TestRuntimeStartLeavesTheSessionToTheOneRunningIt(t *testing.T) {
 		if method == "session.start" {
 			// pi-web made the session and its extension listed it as running before the companion answered.
 			_ = web.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": id, "status": "working", "title": "in pi-web"}}})
-			waitFor(t, "listed by pi-web", func() bool { return n.runtimes.ownerOf(id) != nil })
+			waitFor(t, "listed by pi-web", func() bool { return n.runtimes.OwnerOf(id) != nil })
 			return map[string]any{"session": map[string]any{"session_id": id, "cwd": "/w", "status": "offline"}}, nil
 		}
 		return map[string]any{"ok": true}, nil
@@ -236,9 +245,9 @@ func TestRuntimeForRoutesSendUnseenAndModes(t *testing.T) {
 		}
 		host := dialRuntime(t, n, hello)
 		_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": sid, "status": "idle"}}})
-		waitFor(t, "listed", func() bool { return n.runtimes.ownerOf(sid) != nil })
+		waitFor(t, "listed", func() bool { return n.runtimes.OwnerOf(sid) != nil })
 		_ = host.conn.Close()
-		waitFor(t, "runtime disconnected", func() bool { return n.runtimes.ownerOf(sid) == nil })
+		waitFor(t, "runtime disconnected", func() bool { return n.runtimes.OwnerOf(sid) == nil })
 
 		assertAway := func(name string, err error) {
 			t.Helper()
@@ -330,7 +339,7 @@ func TestRuntimeForRoutesSendUnseenAndModes(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("session.send_unseen on unlisted runtime session: %v", err)
 		}
-		if h, _, known := n.runtimes.belongs(unseenID); h == nil || !known {
+		if h, _, known := n.runtimes.Belongs(unseenID); h == nil || !known {
 			t.Fatalf("session.send_unseen did not claim the unlisted runtime session (belongs=%v, %v)", h != nil, known)
 		}
 		if got := len(host.got("session.items")); got != 2 {

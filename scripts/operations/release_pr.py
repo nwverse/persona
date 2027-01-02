@@ -19,6 +19,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 from urllib.parse import urlencode
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
@@ -311,9 +312,51 @@ def bridge_role(descriptor, default=None):
 
 SUPERSEDES_ENTRY = re.compile(r"([0-9A-Za-z._-]+)=([0-9a-f]{40})\Z")
 STABLE_VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
+DEFAULT_SUPERSEDES_LOOKBACK = 10
+CONTINUITY_SOURCE_PATH = "server/internal/update/continuity.go"
+CHERRY_PICK_TRAILER = re.compile(r"\(cherry picked from commit ([0-9a-f]{40})\)", re.I)
 
 
-def validate_supersedes(value, channel, version):
+def normalize_supersedes_entry(entry):
+    """Parse a version=commit string or manifest pin object into canonical (X.Y.Z, sha)."""
+    if isinstance(entry, str):
+        match = SUPERSEDES_ENTRY.fullmatch(entry.strip())
+        if not match:
+            raise ReleaseError("invalid supersedes entry (expected stable version=full commit)")
+        raw_version, raw_commit = match.group(1), match.group(2)
+    elif isinstance(entry, dict):
+        raw_version = entry.get("version")
+        raw_commit = entry.get("commit")
+        if not isinstance(raw_version, str) or not isinstance(raw_commit, str):
+            raise ReleaseError("invalid supersedes manifest entry (expected version and commit strings)")
+        raw_version = raw_version.strip()
+        raw_commit = raw_commit.strip().lower()
+        if not SHA.fullmatch(raw_commit):
+            raise ReleaseError("invalid supersedes manifest entry (expected full 40-hex commit)")
+    else:
+        raise ReleaseError("invalid supersedes entry")
+    number = raw_version[1:] if raw_version.startswith("v") else raw_version
+    if not STABLE_VERSION.fullmatch(number):
+        raise ReleaseError("supersedes version must be stable X.Y.Z")
+    return number, raw_commit.lower()
+
+
+def format_supersedes_entry(version, commit):
+    number, sha = normalize_supersedes_entry(f"{version}={commit.lower()}")
+    return f"{number}={sha}"
+
+
+def supersedes_set(entries):
+    if not entries:
+        return set()
+    result = set()
+    for entry in entries:
+        number, sha = normalize_supersedes_entry(entry)
+        result.add((stable_parts("v" + number), sha))
+    return result
+
+
+def validate_supersedes(value, channel, version, *, commit=None):
     """Validate the optional verified off-main pin list in a release descriptor.
 
     Empty/absent means the default strict ancestry path. Pins are preserved
@@ -329,30 +372,485 @@ def validate_supersedes(value, channel, version):
     if not candidate_match:
         raise ReleaseError("supersedes requires a stable release version")
     candidate = tuple(int(part) for part in candidate_match.groups())
+    candidate_commit = commit.lower() if isinstance(commit, str) and SHA.fullmatch(commit.lower()) else None
     seen_commits = set()
     seen_versions = set()
     for item in value:
         match = SUPERSEDES_ENTRY.fullmatch(item)
         if not match:
             raise ReleaseError("invalid supersedes entry (expected stable version=full commit)")
-        pin_version, commit = match.group(1), match.group(2)
+        pin_version, pin_commit = match.group(1), match.group(2)
         number = pin_version[1:] if pin_version.startswith("v") else pin_version
         if not STABLE_VERSION.fullmatch(number):
             raise ReleaseError("supersedes version must be stable X.Y.Z")
         triple = tuple(int(part) for part in number.split("."))
         if triple >= candidate:
             raise ReleaseError("supersedes pin must be older than the release version")
-        if commit in seen_commits or number in seen_versions:
+        if candidate_commit is not None and pin_commit.lower() == candidate_commit:
+            raise ReleaseError("supersedes pin must not equal the release commit itself")
+        if pin_commit in seen_commits or number in seen_versions:
             raise ReleaseError("duplicate supersedes pin")
-        seen_commits.add(commit)
+        seen_commits.add(pin_commit)
         seen_versions.add(number)
     return value
+
+
+def verify_manifest_supersedes(manifest, expected_supersedes):
+    """Verify a manifest's supersedes array is well-formed and contains every expected pin."""
+    if not isinstance(manifest, dict):
+        raise ReleaseError("manifest must be a JSON object")
+    channel = manifest.get("channel") or "release"
+    version = manifest.get("version") or ""
+    commit = manifest.get("commit") or ""
+    raw_pins = manifest.get("supersedes")
+    if raw_pins is None:
+        manifest_entries = []
+    elif isinstance(raw_pins, list):
+        manifest_entries = []
+        for pin in raw_pins:
+            number, sha = normalize_supersedes_entry(pin)
+            manifest_entries.append(f"{number}={sha}")
+        validate_supersedes(manifest_entries, channel, version, commit=commit)
+    else:
+        raise ReleaseError("manifest supersedes must be a list of pin objects")
+    expected = list(expected_supersedes or [])
+    if not expected:
+        return manifest_entries
+    validate_supersedes(expected, channel, version, commit=commit)
+    actual_by_commit = {}
+    for entry in manifest_entries:
+        number, sha = normalize_supersedes_entry(entry)
+        actual_by_commit[sha] = stable_parts("v" + number)
+    missing = []
+    for spec in expected:
+        number, sha = normalize_supersedes_entry(spec)
+        got = actual_by_commit.get(sha)
+        if got != stable_parts("v" + number):
+            missing.append(f"{number}={sha}")
+    if missing:
+        raise ReleaseError(
+            "manifest latest.json is missing required supersedes pin(s): " + ", ".join(missing)
+        )
+    return manifest_entries
+
+
+def published_stable_releases(repository, target_version, *, limit=DEFAULT_SUPERSEDES_LOOKBACK,
+                              gh="gh", runner=subprocess.check_output):
+    """Return up to limit published stable releases strictly older than target_version, newest first."""
+    if not REPOSITORY.fullmatch(repository):
+        raise ReleaseError("a public owner/repository is required")
+    if not STABLE_VERSION.fullmatch(target_version):
+        raise ReleaseError("stable release version X.Y.Z is required")
+    if type(limit) is not int or limit < 1:
+        raise ReleaseError("supersedes lookback limit must be a positive integer")
+    target_parts = stable_parts("v" + target_version)
+    raw = runner(
+        [gh, "release", "list", "--repo", repository, "--exclude-drafts", "--exclude-pre-releases",
+         "--limit", "100", "--json", "tagName"],
+        text=True, timeout=60, encoding="utf-8",
+    )
+    items = json.loads(raw)
+    if not isinstance(items, list):
+        raise ReleaseError("GitHub release list payload must be a JSON array")
+    older_tags = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        tag = item.get("tagName")
+        if isinstance(tag, str) and STABLE.fullmatch(tag) and tag not in seen:
+            parts = stable_parts(tag)
+            if parts < target_parts:
+                seen.add(tag)
+                older_tags.append((parts, tag))
+    older_tags.sort(reverse=True)
+    selected_tags = [tag for _, tag in older_tags[:limit]]
+    if not selected_tags:
+        return []
+    remote_refs = tags(repository, runner=runner)
+    resolved = []
+    for tag in selected_tags:
+        commit = remote_refs.get(tag + "^{}", remote_refs.get(tag))
+        if not commit or not SHA.fullmatch(commit):
+            raise ReleaseError(f"published stable release {tag} has no resolvable remote git tag")
+        resolved.append((tag, commit))
+    return resolved
+
+
+def previous_manifest_supersedes(repository, tag, *, gh="gh", runner=subprocess.check_output):
+    """Read optional supersedes pins carried by a published stable release's latest.json.
+
+    Only a confirmed absent latest.json asset returns []; authentication, rate-limit,
+    network, or server errors fail closed so inherited pins are never silently dropped.
+    """
+    if not tag or not STABLE.fullmatch(tag):
+        return []
+    kwargs = {"text": True, "timeout": 120, "encoding": "utf-8"}
+    if runner is subprocess.check_output:
+        kwargs["stderr"] = subprocess.PIPE
+    try:
+        raw = runner(
+            [gh, "release", "download", tag, "--repo", repository, "--pattern", "latest.json", "--output", "-"],
+            **kwargs,
+        )
+    except subprocess.CalledProcessError as exc:
+        detail = ((exc.stderr or "") + "\n" + (exc.output or "")).strip()
+        if re.search(r"no assets match|asset .* not found", detail, re.I):
+            return []
+        raise ReleaseError(
+            f"could not read latest.json from published release {tag}: {detail or f'exit {exc.returncode}'}"
+        ) from exc
+    try:
+        manifest = json.loads(raw)
+    except ValueError as exc:
+        raise ReleaseError(f"published release {tag} latest.json is not valid JSON") from exc
+    if not isinstance(manifest, dict):
+        raise ReleaseError(f"published release {tag} latest.json must be a JSON object")
+    pins = manifest.get("supersedes")
+    if not pins:
+        return []
+    if not isinstance(pins, list):
+        raise ReleaseError(f"published release {tag} latest.json has invalid supersedes field")
+    entries = []
+    for pin in pins:
+        number, sha = normalize_supersedes_entry(pin)
+        entries.append(f"{number}={sha}")
+    return entries
+
+
+def _git_run(args, *, cwd=None, runner=subprocess.run, input_bytes=None):
+    return runner(
+        ["git", *args],
+        cwd=cwd,
+        input=input_bytes,
+        capture_output=True,
+        text=input_bytes is None,
+        timeout=120,
+    )
+
+
+def _ensure_commit_present(commit, repository="", *, cwd=None, runner=subprocess.run):
+    check = _git_run(["rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}"], cwd=cwd, runner=runner)
+    if check.returncode == 0 and (check.stdout or "").strip() == commit:
+        return
+    if repository and REPOSITORY.fullmatch(repository):
+        fetched = _git_run(
+            ["fetch", "--no-tags", "https://github.com/" + repository + ".git", commit],
+            cwd=cwd, runner=runner,
+        )
+        if fetched.returncode == 0:
+            again = _git_run(["rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}"], cwd=cwd, runner=runner)
+            if again.returncode == 0 and (again.stdout or "").strip() == commit:
+                return
+    raise ReleaseError(f"commit {commit} is not present in the local git repository")
+
+
+def _tree_has_path(commit, rel_path, *, cwd=None, runner=subprocess.run):
+    res = _git_run(["ls-tree", commit, "--", rel_path], cwd=cwd, runner=runner)
+    return res.returncode == 0 and bool((res.stdout or "").strip())
+
+
+def _commit_files(commit, *, cwd=None, runner=subprocess.run):
+    res = _git_run(["diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "--root", commit],
+                   cwd=cwd, runner=runner)
+    if res.returncode != 0:
+        raise ReleaseError(f"could not inspect files changed by commit {commit[:12]}")
+    return {line.strip() for line in (res.stdout or "").splitlines() if line.strip()}
+
+
+def _patch_id_u0(commit, *, reverse=False, cwd=None, runner=subprocess.run):
+    parent = _git_run(["rev-parse", "--verify", "--quiet", f"{commit}^"], cwd=cwd, runner=runner)
+    if parent.returncode != 0:
+        return None
+    diff_args = ["git", "diff", "-U0", "--no-renames"]
+    if reverse:
+        diff_args.extend([commit, f"{commit}^"])
+    else:
+        diff_args.extend([f"{commit}^", commit])
+    diff_res = runner(diff_args, cwd=cwd, capture_output=True, timeout=120)
+    if diff_res.returncode != 0 or not diff_res.stdout:
+        return None
+    pid_res = runner(["git", "patch-id", "--stable"], cwd=cwd, input=diff_res.stdout,
+                     capture_output=True, timeout=120)
+    if pid_res.returncode != 0:
+        return None
+    first = (pid_res.stdout.decode("utf-8", errors="replace").strip().splitlines() or [""])[0]
+    parts = first.split()
+    return parts[0] if parts and SHA.fullmatch(parts[0]) else None
+
+
+def _patch_applies_to_target(commit, target_commit, files, *, reverse=True, zero_context_ws=False,
+                             cwd=None, runner=subprocess.run):
+    parent = _git_run(["rev-parse", "--verify", "--quiet", f"{commit}^"], cwd=cwd, runner=runner)
+    if parent.returncode != 0:
+        return False
+    diff_args = ["git", "diff", "--no-renames"]
+    if zero_context_ws:
+        diff_args.append("-U0")
+    else:
+        diff_args.append("--binary")
+    diff_args.extend([f"{commit}^", commit])
+    patch_res = runner(diff_args, cwd=cwd, capture_output=True, timeout=120)
+    if patch_res.returncode != 0 or not patch_res.stdout:
+        return False
+    with tempfile.TemporaryDirectory(prefix="persona-supersedes-check-") as tmp:
+        root = Path(tmp)
+        for rel in sorted(files):
+            rel_path = Path(rel)
+            if rel_path.is_absolute() or ".." in rel_path.parts:
+                return False
+            blob = runner(
+                ["git", "show", f"{target_commit}:{rel}"],
+                cwd=cwd, capture_output=True, timeout=120,
+            )
+            if blob.returncode != 0:
+                continue
+            dest = root / rel_path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(blob.stdout)
+        apply_args = ["git", "apply", "--check"]
+        if reverse:
+            apply_args.append("--reverse")
+        if zero_context_ws:
+            apply_args.extend(["--ignore-space-change", "--unidiff-zero"])
+        apply_args.append("-")
+        applied = runner(apply_args, cwd=root, input=patch_res.stdout, capture_output=True, timeout=120)
+        return applied.returncode == 0
+
+
+def _patch_reverse_applies(commit, target_commit, files, *, cwd=None, runner=subprocess.run):
+    return (
+        _patch_applies_to_target(commit, target_commit, files, reverse=True, zero_context_ws=False,
+                                 cwd=cwd, runner=runner)
+        or _patch_applies_to_target(commit, target_commit, files, reverse=True, zero_context_ws=True,
+                                    cwd=cwd, runner=runner)
+    )
+
+
+def _was_reverted_in_target(commit, merge_base, target_commit, files, *, cwd=None, runner=subprocess.run):
+    """Return True if commit's change was reverted or cleanly un-applied on the path to target_commit."""
+    commit_pid = _patch_id_u0(commit, cwd=cwd, runner=runner)
+    if commit_pid is None:
+        return False
+    rev_res = _git_run(
+        ["rev-list", "--no-merges", f"{merge_base}..{target_commit}", "--", *sorted(files)],
+        cwd=cwd, runner=runner,
+    )
+    if rev_res.returncode != 0:
+        return False
+    for sha in (line.strip() for line in (rev_res.stdout or "").splitlines() if line.strip()):
+        if _patch_id_u0(sha, reverse=True, cwd=cwd, runner=runner) == commit_pid:
+            return True
+    # If the original patch forward-applies cleanly onto target_commit's current tree (and does not
+    # reverse-apply), the target tree no longer carries the fix.
+    if (
+        not _patch_reverse_applies(commit, target_commit, files, cwd=cwd, runner=runner)
+        and _patch_applies_to_target(commit, target_commit, files, reverse=False, zero_context_ws=False,
+                                     cwd=cwd, runner=runner)
+    ):
+        return True
+    return False
+
+
+def _commit_equivalently_incorporated(commit, pin_commit, merge_base, target_commit, cherry_equivalent, *,
+                                      cwd=None, runner=subprocess.run):
+    """Verify via objective Git evidence that off-main commit is already represented in target_commit."""
+    files = _commit_files(commit, cwd=cwd, runner=runner)
+    if not files:
+        return True
+    if commit in cherry_equivalent:
+        return not _was_reverted_in_target(commit, merge_base, target_commit, files, cwd=cwd, runner=runner)
+    same_tree = _git_run(["diff", "--quiet", pin_commit, target_commit, "--", *sorted(files)],
+                         cwd=cwd, runner=runner)
+    if same_tree.returncode == 0:
+        return True
+    if _patch_reverse_applies(commit, target_commit, files, cwd=cwd, runner=runner):
+        return True
+    body_res = _git_run(["log", "-1", "--format=%B", commit], cwd=cwd, runner=runner)
+    if body_res.returncode == 0:
+        commit_pid = _patch_id_u0(commit, cwd=cwd, runner=runner)
+        for match in CHERRY_PICK_TRAILER.finditer(body_res.stdout or ""):
+            source_sha = match.group(1).lower()
+            anc = _git_run(["merge-base", "--is-ancestor", source_sha, target_commit], cwd=cwd, runner=runner)
+            if anc.returncode != 0:
+                continue
+            source_pid = _patch_id_u0(source_sha, cwd=cwd, runner=runner)
+            if commit_pid is not None and source_pid == commit_pid:
+                if _patch_reverse_applies(source_sha, target_commit, files, cwd=cwd, runner=runner):
+                    return True
+    return False
+
+
+def discover_required_supersedes(repository, target_version, target_commit, *,
+                                 releases=None, inherited_supersedes=(), explicit_supersedes=(),
+                                 lookback=DEFAULT_SUPERSEDES_LOOKBACK, cwd=None, gh="gh",
+                                 git_runner=subprocess.run, output_runner=subprocess.check_output):
+    """Discover and verify recent off-main published stable pins that target_commit continues.
+
+    Scans recent published stable releases older than target_version plus any pins
+    carried forward from the previous stable manifest so stranded off-main releases
+    (such as v0.30.0 after v0.31.0 omitted supersedes) are recovered across generations.
+    Off-main commits must be objectively verified as equivalently incorporated into
+    target_commit unless explicitly attested in explicit_supersedes; otherwise this
+    fails closed with diagnostics.
+    """
+    if not STABLE_VERSION.fullmatch(target_version):
+        raise ReleaseError("supersedes discovery requires a stable release version X.Y.Z")
+    validate_identity(repository, target_commit)
+    target_parts = stable_parts("v" + target_version)
+    explicit_list = validate_supersedes(list(explicit_supersedes or []), "release", target_version, commit=target_commit)
+    explicit_pairs = supersedes_set(explicit_list)
+
+    if releases is None:
+        candidates = published_stable_releases(repository, target_version, limit=lookback, gh=gh, runner=output_runner)
+    else:
+        filtered = []
+        seen = set()
+        for tag, pin_commit in releases:
+            if not (isinstance(tag, str) and STABLE.fullmatch(tag) and isinstance(pin_commit, str) and SHA.fullmatch(pin_commit)):
+                raise ReleaseError(f"invalid stable release entry: {(tag, pin_commit)!r}")
+            parts = stable_parts(tag)
+            if parts < target_parts and tag not in seen:
+                seen.add(tag)
+                filtered.append((parts, tag, pin_commit))
+        filtered.sort(reverse=True)
+        candidates = [(tag, pin_commit) for _, tag, pin_commit in filtered[:lookback]]
+
+    seen_tags = {tag for tag, _ in candidates}
+    seen_commits = {sha.lower() for _, sha in candidates}
+    for spec in (inherited_supersedes or ()):
+        number, sha = normalize_supersedes_entry(spec)
+        tag = "v" + number
+        if stable_parts(tag) < target_parts and sha != target_commit.lower():
+            if tag not in seen_tags and sha not in seen_commits:
+                seen_tags.add(tag)
+                seen_commits.add(sha)
+                candidates.append((tag, sha))
+
+    if not candidates:
+        return []
+
+    _ensure_commit_present(target_commit, repository, cwd=cwd, runner=git_runner)
+    target_has_continuity = _tree_has_path(target_commit, CONTINUITY_SOURCE_PATH, cwd=cwd, runner=git_runner)
+
+    required = []
+    required_commits = set()
+    unverified = []
+    for tag, pin_commit in candidates:
+        pin_sha = pin_commit.lower()
+        if pin_sha == target_commit.lower() or pin_sha in required_commits:
+            continue
+        _ensure_commit_present(pin_sha, repository, cwd=cwd, runner=git_runner)
+        anc = _git_run(["merge-base", "--is-ancestor", pin_sha, target_commit], cwd=cwd, runner=git_runner)
+        if anc.returncode == 0:
+            continue
+        if anc.returncode != 1:
+            raise ReleaseError(f"cannot determine git ancestry between {tag} ({pin_sha[:12]}) and {target_commit[:12]}")
+        if target_has_continuity and not _tree_has_path(pin_sha, CONTINUITY_SOURCE_PATH, cwd=cwd, runner=git_runner):
+            continue
+        number = tag[1:]
+        pair = (stable_parts(tag), pin_sha)
+        mb = _git_run(["merge-base", pin_sha, target_commit], cwd=cwd, runner=git_runner)
+        merge_base = (mb.stdout or "").strip() if mb.returncode == 0 else ""
+        if mb.returncode != 0 or not SHA.fullmatch(merge_base) or merge_base == target_commit:
+            if pair in explicit_pairs:
+                required_commits.add(pin_sha)
+                required.append((stable_parts(tag), f"{number}={pin_sha}"))
+            else:
+                unverified.append(f"{tag} ({pin_sha[:12]}): no forward common history with {target_commit[:12]}")
+            continue
+        rev_res = _git_run(["rev-list", "--no-merges", "--reverse", f"{target_commit}..{pin_sha}"],
+                           cwd=cwd, runner=git_runner)
+        if rev_res.returncode != 0:
+            raise ReleaseError(f"cannot enumerate off-main commits for {tag} ({pin_sha[:12]})")
+        off_main = [line.strip() for line in (rev_res.stdout or "").splitlines() if line.strip()]
+        cherry_res = _git_run(["cherry", target_commit, pin_sha], cwd=cwd, runner=git_runner)
+        cherry_equivalent = set()
+        if cherry_res.returncode == 0:
+            for line in (cherry_res.stdout or "").splitlines():
+                if line.startswith("- "):
+                    cherry_equivalent.add(line[2:].strip())
+        missing_commits = [
+            sha for sha in off_main
+            if not _commit_equivalently_incorporated(sha, pin_sha, merge_base, target_commit, cherry_equivalent,
+                                                     cwd=cwd, runner=git_runner)
+        ]
+        if not missing_commits or pair in explicit_pairs:
+            required_commits.add(pin_sha)
+            required.append((stable_parts(tag), f"{number}={pin_sha}"))
+        else:
+            short = ", ".join(sha[:12] for sha in missing_commits)
+            unverified.append(f"{tag} ({pin_sha[:12]}): off-main commit(s) not verified in {target_commit[:12]}: {short}")
+
+    if unverified:
+        raise ReleaseError(
+            "off-main published stable release(s) have unverified commits relative to "
+            f"{target_commit[:12]}: {'; '.join(unverified)}; merge/cherry-pick the missing change(s) "
+            "into the release source or explicitly attest the pin(s) in supersedes after review"
+        )
+    required.sort(key=lambda item: item[0])
+    return [entry for _, entry in required]
+
+
+def merge_supersedes(required, explicit=(), *, version, commit=None):
+    """Combine discovered required pins with any additional valid explicit pins."""
+    merged = {}
+    for item in (*list(required or []), *list(explicit or [])):
+        number, sha = normalize_supersedes_entry(item)
+        key = stable_parts("v" + number)
+        existing = merged.get(key)
+        if existing is not None and existing != (number, sha):
+            raise ReleaseError(f"conflicting supersedes pins for version {number}")
+        merged[key] = (number, sha)
+    ordered = [f"{number}={sha}" for _, (number, sha) in sorted(merged.items())]
+    return validate_supersedes(ordered, "release", version, commit=commit)
+
+
+def verify_required_supersedes(declared, required, *, version, channel="release", commit=None,
+                               context="stable release"):
+    """Fail closed when a stable release omits any required off-main supersedes pin."""
+    validated = validate_supersedes(declared, channel, version, commit=commit)
+    if channel != "release" or not required:
+        return validated
+    declared_pairs = supersedes_set(validated)
+    missing = []
+    for spec in required:
+        number, sha = normalize_supersedes_entry(spec)
+        if (stable_parts("v" + number), sha) not in declared_pairs:
+            missing.append(f"{number}={sha}")
+    if missing:
+        raise ReleaseError(
+            f"{context} is missing required supersedes pin(s) for off-main published stable release(s): "
+            + ", ".join(missing)
+            + "; add them to supersedes so hubs running those releases can auto-update"
+        )
+    return validated
+
+
+def _resolve_required_supersedes_for_repo(repository, version, commit, *, explicit_supersedes=(),
+                                          lookback=DEFAULT_SUPERSEDES_LOOKBACK, cwd=None, gh="gh",
+                                          git_runner=subprocess.run, output_runner=subprocess.check_output):
+    releases = published_stable_releases(repository, version, limit=lookback, gh=gh, runner=output_runner)
+    inherited = previous_manifest_supersedes(repository, releases[0][0], gh=gh, runner=output_runner) if releases else []
+    return discover_required_supersedes(
+        repository,
+        version,
+        commit,
+        releases=releases,
+        inherited_supersedes=inherited,
+        explicit_supersedes=explicit_supersedes,
+        lookback=lookback,
+        cwd=cwd,
+        gh=gh,
+        git_runner=git_runner,
+        output_runner=output_runner,
+    )
 
 
 def publication_plan(path, repository, descriptor, build, pr, merge, head, gh="gh"):
     commit, version, channel = descriptor["commit"], descriptor["version"], descriptor["channel"]
     role = bridge_role(descriptor)
-    supersedes = validate_supersedes(descriptor.get("supersedes"), channel, version)
+    supersedes = validate_supersedes(descriptor.get("supersedes"), channel, version, commit=commit)
     validate_identity(repository, merge)
     validate_identity(repository, head)
     plan = write_plan(path, repository, channel, version, commit, pr, merge, build, head,
@@ -372,7 +870,7 @@ def publication_plan(path, repository, descriptor, build, pr, merge, head, gh="g
     return plan
 
 
-def standalone_plan(path, repository, tag, commit, build, root, gh="gh"):
+def standalone_plan(path, repository, tag, commit, build, root, gh="gh", *, enforce_supersedes=False):
     """A standalone tag has no merge descriptor. Its version file supplies the explicit role."""
     channel = "beta" if BETA.fullmatch(tag) else "release"
     if not (BETA.fullmatch(tag) or STABLE.fullmatch(tag)) or tag_commit(repository, tag) != commit:
@@ -387,6 +885,13 @@ def standalone_plan(path, repository, tag, commit, build, root, gh="gh"):
         data = {"version": tag[1:], "channel": channel, "bridge": "none"}
     else:
         raise ReleaseError("standalone stable tag lacks an explicit release descriptor")
+    if enforce_supersedes and channel == "release":
+        declared = validate_supersedes(data.get("supersedes"), channel, tag[1:], commit=commit)
+        required = _resolve_required_supersedes_for_repo(
+            repository, tag[1:], commit, explicit_supersedes=declared, cwd=root, gh=gh,
+        )
+        verify_required_supersedes(declared, required, version=tag[1:], channel=channel, commit=commit,
+                                   context=f"standalone release descriptor for {tag}")
     return publication_plan(path, repository, dict(data, commit=commit), build, 0, commit, commit, gh)
 
 
@@ -402,7 +907,19 @@ def dispatch_version(version):
     raise ReleaseError("version must be a stable X.Y.Z or a beta X.Y.Z-beta.N")
 
 
-def dispatch_plan(path, repository, version, commit, build, root, *, bridge="auto", gh="gh"):
+def _parse_supersedes_args(values):
+    items = []
+    for raw in values or ():
+        if not isinstance(raw, str):
+            raise ReleaseError("supersedes entries must be strings")
+        for token in re.split(r"[\s,;]+", raw.strip()):
+            if token:
+                items.append(token)
+    return items
+
+
+def dispatch_plan(path, repository, version, commit, build, root, *, bridge="auto", gh="gh",
+                  supersedes=None, enforce_supersedes=False):
     """Plan an independent CLI/Web dispatch whose tag does not exist yet.
 
     A committed ``.github/release-prs/<version>.json`` descriptor is authoritative for the
@@ -415,11 +932,23 @@ def dispatch_plan(path, repository, version, commit, build, root, *, bridge="aut
         bridge = ""
     version, channel = dispatch_version(version)
     validate_identity(repository, commit)
+    explicit = _parse_supersedes_args(supersedes)
+    if explicit:
+        validate_supersedes(explicit, channel, version, commit=commit)
     descriptor_path = Path(root) / ".github" / "release-prs" / (version + ".json")
     raw = _read_descriptor(descriptor_path)
     if raw is None:
         role = bridge_role({"channel": channel, "bridge": bridge or "none"})
         descriptor = {"version": version, "channel": channel, "commit": commit, "bridge": role}
+        if enforce_supersedes and channel == "release":
+            required = _resolve_required_supersedes_for_repo(
+                repository, version, commit, explicit_supersedes=explicit, cwd=root, gh=gh,
+            )
+            merged = merge_supersedes(required, explicit, version=version, commit=commit)
+            if merged:
+                descriptor["supersedes"] = merged
+        elif explicit:
+            descriptor["supersedes"] = explicit
     else:
         descriptor = json.loads(raw)
         if not isinstance(descriptor, dict):
@@ -435,6 +964,15 @@ def dispatch_plan(path, repository, version, commit, build, root, *, bridge="aut
         if bridge and bridge != role:
             raise ReleaseError("explicit bridge conflicts with the release descriptor bridge")
         descriptor["bridge"] = role
+        declared = validate_supersedes(descriptor.get("supersedes"), channel, version, commit=commit)
+        if explicit and supersedes_set(explicit) != supersedes_set(declared):
+            raise ReleaseError("explicit supersedes conflicts with the release descriptor supersedes")
+        if enforce_supersedes and channel == "release":
+            required = _resolve_required_supersedes_for_repo(
+                repository, version, commit, explicit_supersedes=declared, cwd=root, gh=gh,
+            )
+            verify_required_supersedes(declared, required, version=version, channel=channel, commit=commit,
+                                       context=f"dispatch descriptor for v{version}")
     return publication_plan(path, repository, descriptor, build, 0, commit, commit, gh)
 
 
@@ -518,6 +1056,8 @@ def ensure_tag(plan, gh="gh"):
     existing = tag_commit(repository, tag)
     if existing and existing != commit:
         raise ReleaseError("tag identifies another source; refusing to move or replace it")
+    if plan["channel"] == "release":
+        validate_supersedes(plan.get("supersedes"), "release", plan.get("version", tag[1:]), commit=commit)
     if plan["channel"] == "release" and (not existing or latest_tag(repository, gh) != tag):
         check_baseline(plan, gh)
     if not existing:
@@ -618,6 +1158,7 @@ def bind_cli_web(plan_path, directory):
     if (manifest.get("version") != plan.get("version") or manifest.get("commit") != plan.get("commit")
             or manifest.get("build") != plan.get("build") or manifest.get("channel", "release") != plan.get("channel")):
         raise ReleaseError("the built manifest is not the release PR's exact version, source, build and channel")
+    verify_manifest_supersedes(manifest, plan.get("supersedes"))
     artifacts = []
     for path in sorted(directory.iterdir()):
         if path.is_symlink():
@@ -839,6 +1380,7 @@ def rebind_signed_darwin(plan_path, directory, repository, channel, commit, merg
     if (manifest.get("version") != plan.get("version") or manifest.get("commit") != plan.get("commit")
             or manifest.get("build") != plan.get("build") or manifest.get("channel", "release") != plan.get("channel")):
         raise ReleaseError("the signed manifest is not the release PR's exact version, source, build and channel")
+    verify_manifest_supersedes(manifest, plan.get("supersedes"))
 
     if manifest.get("notes", "") != plan.get("notes", ""):
         raise ReleaseError("Darwin signing changed the verified release notes")
@@ -919,8 +1461,24 @@ def main(argv=None):
     dispatch.add_argument("--build", type=int, required=True)
     dispatch.add_argument("--root", type=Path, default=Path("."))
     dispatch.add_argument("--bridge", choices=("auto", "none", "self", "required"), default="auto")
+    dispatch.add_argument("--supersedes", action="append", default=[])
     dispatch.add_argument("--out", type=Path, required=True)
     dispatch.add_argument("--gh", default="gh")
+    resolve_sup = sub.add_parser("resolve-supersedes")
+    resolve_sup.add_argument("--version", required=True)
+    resolve_sup.add_argument("--commit", required=True)
+    resolve_sup.add_argument("--supersedes", action="append", default=[])
+    resolve_sup.add_argument("--lookback", type=int, default=DEFAULT_SUPERSEDES_LOOKBACK)
+    resolve_sup.add_argument("--out", type=Path)
+    resolve_sup.add_argument("--gh", default="gh")
+    check_sup = sub.add_parser("check-supersedes")
+    check_sup.add_argument("--plan", type=Path)
+    check_sup.add_argument("--descriptor", type=Path)
+    check_sup.add_argument("--version", default="")
+    check_sup.add_argument("--commit", default="")
+    check_sup.add_argument("--manifest", type=Path)
+    check_sup.add_argument("--lookback", type=int, default=DEFAULT_SUPERSEDES_LOOKBACK)
+    check_sup.add_argument("--gh", default="gh")
     check = sub.add_parser("check-plan")
     check.add_argument("--plan", type=Path, required=True)
     check.add_argument("--commit", required=True)
@@ -959,8 +1517,64 @@ def main(argv=None):
         parser.error("--channel is required for " + args.command)
     if args.command == "dispatch-plan":
         data = dispatch_plan(args.out, args.repository, args.version, args.commit, args.build,
-                             args.root, bridge=args.bridge, gh=args.gh)
+                             args.root, bridge=args.bridge, gh=args.gh,
+                             supersedes=args.supersedes, enforce_supersedes=True)
         print(data["tag"])
+        return 0
+    if args.command == "resolve-supersedes":
+        explicit = _parse_supersedes_args(args.supersedes)
+        if args.channel == "beta":
+            if explicit:
+                raise ReleaseError("supersedes is only valid for stable releases")
+            resolved = []
+        else:
+            validate_supersedes(explicit, "release", args.version, commit=args.commit)
+            required = _resolve_required_supersedes_for_repo(
+                args.repository, args.version, args.commit,
+                explicit_supersedes=explicit, lookback=args.lookback, gh=args.gh,
+            )
+            resolved = merge_supersedes(required, explicit, version=args.version, commit=args.commit)
+        rendered = json.dumps(resolved, indent=2) + "\n"
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(rendered, encoding="utf-8")
+        else:
+            print(rendered, end="")
+        return 0
+    if args.command == "check-supersedes":
+        if args.plan is not None:
+            source = json.loads(args.plan.read_text(encoding="utf-8"))
+            if not isinstance(source, dict):
+                raise ReleaseError("release plan must be a JSON object")
+            version, commit = source.get("version", ""), source.get("commit", "")
+            declared = source.get("supersedes")
+            context = f"release plan for v{version}"
+        elif args.descriptor is not None:
+            source = json.loads(args.descriptor.read_text(encoding="utf-8"))
+            if not isinstance(source, dict):
+                raise ReleaseError("release descriptor must be a JSON object")
+            version, commit = source.get("version", ""), source.get("commit", "")
+            declared = source.get("supersedes")
+            context = f"release descriptor for v{version}"
+        else:
+            version, commit, declared = args.version, args.commit, []
+            context = f"stable release v{version}"
+        if args.channel == "beta":
+            if declared:
+                raise ReleaseError("supersedes is only valid for stable releases")
+            return 0
+        validated = validate_supersedes(declared, "release", version, commit=commit)
+        required = _resolve_required_supersedes_for_repo(
+            args.repository, version, commit,
+            explicit_supersedes=validated, lookback=args.lookback, gh=args.gh,
+        )
+        verify_required_supersedes(validated, required, version=version, channel="release",
+                                   commit=commit, context=context)
+        if args.manifest is not None:
+            manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+            verify_manifest_supersedes(manifest, required)
+            verify_manifest_supersedes(manifest, validated)
+        print(f"Verified supersedes for v{version} ({len(required)} required, {len(validated)} declared)")
         return 0
     if args.command in ("tag", "finalize-body"):
         data = json.loads(args.plan.read_text(encoding="utf-8"))
@@ -993,6 +1607,13 @@ def main(argv=None):
         descriptor = release_descriptor(args.version, args.channel, args.merge_commit)
         if descriptor["commit"] != args.commit:
             raise ReleaseError("descriptor differs from resolved release identity")
+        if args.channel == "release":
+            declared = validate_supersedes(descriptor.get("supersedes"), "release", args.version, commit=args.commit)
+            required = _resolve_required_supersedes_for_repo(
+                args.repository, args.version, args.commit, explicit_supersedes=declared,
+            )
+            verify_required_supersedes(declared, required, version=args.version, channel="release",
+                                       commit=args.commit, context=f"release PR descriptor for v{args.version}")
         data = publication_plan(args.out, args.repository, descriptor, args.build, args.pr,
                                 args.merge_commit, args.source_commit)
         print(data["tag"])

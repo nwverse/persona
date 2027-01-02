@@ -4,12 +4,13 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistant/channelroute"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/task/background"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"slices"
-	"time"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // Each fresh background supervisor round starts with a clean context (#7315).
@@ -37,15 +38,11 @@ func toolSetOf(ctx context.Context) string {
 	return set
 }
 
-// roundToolNames limits a fresh round to supervision and follow-up tools.
-var roundToolNames = []string{"notify_user", channelroute.ReplyTool, "supervision_finish", "schedule_followup", "list_followups", "cancel_followup", "machines_list", "agents_list", "agent_read", "agent_send", "agent_interrupt", "agent_archive", "interaction_answer", "ask_escalate", "kb_search", "kb_get", "kb_update", "conversation_read", "task_plan", "task_review", "task_scope",
-	"task_decided", "task_get", "todo_get", "task_list", "todo_list", "lark_search", "larkcli_search", expandEventTool}
+// roundToolNames is the declaration-derived set used by catalog assertions.
+var roundToolNames = toolcaps.RoundToolNames()
 
-// roundTools are the tools of list a round lists, in list's order.
 func roundTools(list []proto.Tool, allowRetry ...bool) []proto.Tool {
-	return slices.DeleteFunc(slices.Clone(list), func(t proto.Tool) bool {
-		return !slices.Contains(roundToolNames, t.Name) && !(t.Name == "task_retry" && len(allowRetry) > 0 && allowRetry[0])
-	})
+	return toolcaps.FilterRoundTools(list, func(t proto.Tool) string { return t.Name }, allowRetry...)
 }
 
 // backgroundKeepsContext selects the legacy shared transcript.
@@ -262,7 +259,7 @@ func (s *Service) releaseBackground(ctx context.Context, machine, id string) {
 }
 
 // lastReviewEntry renders the most recent task review for a fresh round (#7315).
-func (s *Service) lastReviewEntry(ctx context.Context, v *Supervision) *prompts.SuperviseLastReview {
+func (s *Service) lastReviewEntry(ctx context.Context, v *todobook.Supervision) *prompts.SuperviseLastReview {
 	if v == nil || len(v.Reviews) == 0 {
 		return nil
 	}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -65,10 +66,9 @@ func TestAgyExitedConversationsListOffline(t *testing.T) {
 		}
 		rows = append(rows, row+"}")
 	}
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	readyAs(h, agyRuntimeID, "")
-	(&RuntimeHost{reg: n.runtimes}).event(h, "runtime.sessions", json.RawMessage(`{"sessions":[`+strings.Join(rows, ",")+`]}`))
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID})
+	newNodeTestRuntime(n, "").event(h, "runtime.sessions", json.RawMessage(`{"sessions":[`+strings.Join(rows, ",")+`]}`))
 
 	listed := listed(t, n)
 	for _, c := range convs {
@@ -109,15 +109,14 @@ func TestAgyExternalBackgroundAfterCLIExit(t *testing.T) {
 		t.Fatalf("expected completed turn with one unfinished task, got %+v", meta)
 	}
 
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	readyAs(h, agyRuntimeID, "")
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID})
 	background, err := json.Marshal(meta.background.Running())
 	if err != nil {
 		t.Fatal(err)
 	}
 	const sid = "agy-" + agyTestID
-	(&RuntimeHost{reg: n.runtimes}).event(h, "runtime.sessions", json.RawMessage(fmt.Sprintf(
+	newNodeTestRuntime(n, "").event(h, "runtime.sessions", json.RawMessage(fmt.Sprintf(
 		`{"sessions":[{"session_id":%q,"cwd":%q,"agy_native":true,"status":"working","background":%s}]}`, sid, home, background)))
 
 	unlock := agyPresenceLockFile(t, root, agyTestID)

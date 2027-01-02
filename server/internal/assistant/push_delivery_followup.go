@@ -25,11 +25,6 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// pushPageAlert pushes a watch page's alert, tagged as the card ledger's page_alert (views/pages_alert.go).
-func (s *Service) pushPageAlert(ctx context.Context, n Notification) {
-	s.push(withCard(ctx, cardPageAlert), n)
-}
-
 const (
 
 	// maxFeishuFallbackBodyRunes bounds the body summary included in a P0 Feishu bot fallback DM.
@@ -274,7 +269,7 @@ func (s *Service) maybeExternalReceipt(ctx context.Context, machine, session str
 	if running {
 		return
 	}
-	st, ok := s.store().(outboundreceipt.Store)
+	st, ok := outboundreceipt.StoreOf(s.store())
 	if !ok {
 		return
 	}

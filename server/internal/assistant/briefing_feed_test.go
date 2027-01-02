@@ -169,7 +169,7 @@ func TestBriefRetryAddsNoSecondItem(t *testing.T) {
 func TestBriefAcceptAfterARestart(t *testing.T) {
 	e := newBriefEnv(t)
 	asked := time.Now().Add(-30 * time.Hour).UTC()
-	e.s.todos.todos["todo_v1"] = &Todo{ID: "todo_v1", Title: "修登录崩溃", Origin: "conv1"}
+	seedTodoMap(e.s, map[string]*todobook.Todo{"todo_v1": {ID: "todo_v1", Title: "修登录崩溃", Origin: "conv1"}})
 	if err := e.st.PutSetting(context.Background(), acceptancetest.Key, map[string]*acceptance.Ask{"todo_v1": {MessageID: "om_v1", Messages: []string{"om_v1"}, AskedAt: asked}}); err != nil {
 		t.Fatal(err)
 	}
@@ -188,22 +188,21 @@ func TestBriefFeedReadsCurrentAcceptanceRounds(t *testing.T) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	s.todos.todos = map[string]*Todo{
+	todos := map[string]*todobook.Todo{
 		"closed":    {ID: "closed", DoneAt: &closed},
 		"again":     {ID: "again", ReopenedAt: &closed},
 		"reopened":  {ID: "reopened", ReopenedAt: &closed},
 		"accepted":  {ID: "accepted"},
 		"automatic": {ID: "automatic", DoneAt: &closed, DoneBy: db.DoneByAuto},
-		"retry":     {ID: "retry", Supervision: &Supervision{State: todobook.ReviewUserCheck, Reviews: []TaskReview{{At: old, Verdict: todobook.ReviewAccepted, UserCheck: true}}}},
+		"retry":     {ID: "retry", Supervision: &todobook.Supervision{State: todobook.ReviewUserCheck, Reviews: []todobook.TaskReview{{At: old, Verdict: todobook.ReviewAccepted, UserCheck: true}}}},
 	}
 	// An old closed task, including one that still has a verification ask, can fall
 	// outside the actual list the web reads when the page opens.
 	for i := range 50 {
 		id := "recent-" + strconv.Itoa(i)
-		s.todos.todos[id] = &Todo{ID: id, CreatedAt: fresh, DoneAt: &fresh}
+		todos[id] = &todobook.Todo{ID: id, CreatedAt: fresh, DoneAt: &fresh}
 	}
-	s.todos.mu.Unlock()
+	seedTodoMap(s, todos)
 	acceptancetest.PutAll(s.accept, map[string]*acceptance.Ask{
 		"closed": {AskedAt: old}, "again": {AskedAt: fresh}, "reopened": {AskedAt: old},
 		"accepted": {AskedAt: old, AcceptedAt: closed}, "automatic": {AskedAt: old},

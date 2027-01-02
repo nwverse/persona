@@ -2,52 +2,33 @@ package node
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
-	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/localext"
-	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/node/localext/agentbrowsermcp"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A local runtime can give its provider process a narrowly scoped MCP ticket.
 // Providers discover tools during startup. Calls require a session owned by
 // the runtime that issued the ticket.
-func (rh *RuntimeHost) a2aMCPToken(h *runtimeConn, params json.RawMessage) (any, error) {
-	var p struct {
-		SessionID string `json:"session_id"`
-	}
-	if h.isDaemon() || h.id() == "" || json.Unmarshal(params, &p) != nil || !runtimeIDRe.MatchString(p.SessionID) {
-		return nil, errors.New("A2A MCP requires a local runtime and a session ID")
-	}
+func (rh *RuntimeHost) a2aMCPToken(h *runtimeowner.Conn, params json.RawMessage) (any, error) {
 	n := rh.current()
-	if n == nil {
-		return nil, errors.New("A2A MCP is temporarily unavailable")
-	}
-	if err := n.allowRuntimeToken(h, p.SessionID); err != nil {
-		return nil, err
-	}
-	token, err := a2aMCPDigest(h.id(), p.SessionID)
-	if err != nil {
-		return nil, errors.New("A2A MCP authorization is unavailable")
-	}
-	return map[string]string{"token": h.id() + ":" + token}, nil
+	return agentbrowsermcp.MintA2AToken(params, h.ID(), h.IsDaemon(), n != nil, func(id string) error { return n.allowRuntimeToken(h, id) })
 }
 
-func a2aMCPDigest(runtimeID, sessionID string) (string, error) {
-	key, err := readLaunchKey(nodeclient.LaunchKeyPath())
-	if err != nil {
-		return "", err
+// agentBrowserMCPToken mints the separate, default-off read-only browser ticket scope.
+func (rh *RuntimeHost) agentBrowserMCPToken(h *runtimeowner.Conn, params json.RawMessage) (any, error) {
+	n := rh.current()
+	if n == nil {
+		return nil, errors.New("agent browser MCP is temporarily unavailable")
 	}
-	mac := hmac.New(sha256.New, []byte(key))
-	_, _ = mac.Write([]byte("persona-runtime-a2a-v1\x00" + runtimeID + "\x00" + sessionID))
-	return hex.EncodeToString(mac.Sum(nil)), nil
+	_, _, dir := n.runtimePaths()
+	return agentbrowsermcp.GateFor(dir).MintBrowserTicket(h.ID(), h.IsDaemon(), params, func(id string) error { return n.allowRuntimeToken(h, id) })
 }
 
 func (n *Node) scopedA2AMCP(ctx context.Context, req sockRequest) any {
@@ -58,22 +39,16 @@ func (n *Node) scopedA2AMCP(ctx context.Context, req sockRequest) any {
 		}
 		return proto.TextResult("A2A requires the runtime to own this session", true)
 	}
-	runtimeID, token, ok := strings.Cut(req.A2AToken, ":")
-	if !ok || !runtimeIDRe.MatchString(runtimeID) || !runtimeIDRe.MatchString(req.SessionID) || n.runtimes == nil {
+	runtimeID, ok := agentbrowsermcp.VerifyA2AToken(req.A2AToken, req.SessionID)
+	if !ok || n.runtimes == nil {
 		return unavailable()
 	}
-	expected, err := a2aMCPDigest(runtimeID, req.SessionID)
-	if err != nil || !hmac.Equal([]byte(expected), []byte(token)) {
-		return unavailable()
-	}
-	n.runtimes.mu.Lock()
-	h := n.runtimes.byRuntime(runtimeID)
-	n.runtimes.mu.Unlock()
-	owner, _, known := n.runtimes.belongs(req.SessionID)
+	h := n.runtimes.Runtime(runtimeID)
+	owner, _, known := n.runtimes.Belongs(req.SessionID)
 	if list && (h == nil || n.peer == nil) {
 		return map[string]any{"error": "A2A is temporarily unavailable"}
 	}
-	if h == nil || n.peer == nil || h.isDaemon() || owner != h && (known || !list) {
+	if h == nil || n.peer == nil || h.IsDaemon() || owner != h && (known || !list) {
 		return unavailable()
 	}
 	if err := n.awaitStateLoaded(ctx); err != nil {
@@ -119,12 +94,17 @@ func (n *Node) scopedA2AMCP(ctx context.Context, req sockRequest) any {
 	return res
 }
 
-func (n *Node) allowRuntimeToken(h *runtimeConn, id string) error {
-	if n.state != nil && !n.recordsLoaded() {
-		return errors.New("A2A MCP is temporarily unavailable")
-	}
-	if guest, _, _, _, _ := n.guests(nil).Resolve(id, ""); guest || !n.runtimeMayAsk(context.Background(), h, id, false) {
-		return errors.New("A2A MCP is not available in guest sessions")
-	}
-	return nil
+// scopedAgentBrowserMCP answers the read-only agent browser MCP surface for a verified ticket.
+func (n *Node) scopedAgentBrowserMCP(ctx context.Context, req sockRequest) any {
+	in := agentbrowsermcp.NewIncoming(req.Kind, req.SessionID, req.Guest, req.AgentBrowserToken, req.Name, req.Args)
+	return agentbrowsermcp.ServeNode(ctx, agentbrowsermcp.GateFor(n.dir), n.runtimes,
+		func(sessionID string) bool { guest, _, _, _, _ := n.guests(nil).Resolve(sessionID, ""); return guest },
+		n.awaitStateLoaded, n.peer, in)
+}
+
+func (n *Node) allowRuntimeToken(h *runtimeowner.Conn, id string) error {
+	loading := n.state != nil && !n.RecordsLoaded()
+	return agentbrowsermcp.AllowRuntimeToken(loading,
+		func() bool { guest, _, _, _, _ := n.guests(nil).Resolve(id, ""); return guest },
+		func() bool { return n.runtimeMayAsk(context.Background(), h, id, false) })
 }

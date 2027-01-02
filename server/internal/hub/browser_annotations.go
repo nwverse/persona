@@ -47,7 +47,7 @@ func (h *Hub) browserAnnotationMessages() http.HandlerFunc {
 // annotationTarget checks the exact, currently visible row. It is not a lease on
 // the manager or runtime: the normal send can still fail after local admission.
 func (h *Hub) annotationTarget(m *Machine, sid string) bool {
-	if !m.isOnline() || h.machineUntrusted(m.cfg.ID) || m.conversationDeleted(sid) {
+	if !m.isOnline() || h.trust.Untrusted(m.cfg.ID) || m.conversationDeleted(sid) {
 		return false
 	}
 	row, ok := m.session(sid)

@@ -17,13 +17,13 @@ import (
 func checkAgentSandbox(dir string, lang i18n.Lang, onOf func(string) (bool, string), probe func() sandbox.Support, readStatus func(string) map[string]SandboxStatus) Check {
 	c := Check{Name: "agent-sandbox", Status: DoctorOK, Items: []string{}}
 	if onOf == nil {
-		onOf = sandboxOn
+		onOf = SandboxOn
 	}
 	if probe == nil {
 		probe = sandboxProbe
 	}
 	if readStatus == nil {
-		readStatus = readSandboxStatus
+		readStatus = ReadSandboxStatus
 	}
 	on, from := onOf(dir)
 	support := probe() // macOS runs sandbox-exec true; Linux runs a real default-allow bwrap probe
@@ -71,7 +71,7 @@ func checkAgentSandbox(dir string, lang i18n.Lang, onOf func(string) (bool, stri
 		c.Hint = i18n.T(lang, "node-doctor.sandbox_runs_outside_hint")
 	default:
 		c.Detail = i18n.T(lang, "node-doctor.sandbox_on", i18n.Args{"from": from, "limits": sandboxLimitsIn(support.OS, lang)})
-		c.Hint = i18n.T(lang, "node-doctor.sandbox_environment_hint", i18n.Args{"env": sandboxEnv})
+		c.Hint = i18n.T(lang, "node-doctor.sandbox_environment_hint", i18n.Args{"env": SandboxEnv})
 		for _, w := range wheres {
 			if s := last[w].State; s == sandbox.AgentSkipped || s == sandbox.AgentUnavailable {
 				c.Status = DoctorWarn
@@ -89,17 +89,17 @@ func checkAgentSandbox(dir string, lang i18n.Lang, onOf func(string) (bool, stri
 	return c
 }
 
-// sandboxEnv is the environment variable that overrides the sandbox switch.
-const sandboxEnv = "PERSONA_AGENT_SANDBOX"
+// SandboxEnv is the environment variable that overrides the sandbox switch.
+const SandboxEnv = "PERSONA_AGENT_SANDBOX"
 
-// sandboxOn reads the switch the same way the node does (env then the switch file).
-func sandboxOn(dir string) (bool, string) {
-	if v, ok := identity.LookupEnv(sandboxEnv); ok {
+// SandboxOn resolves the switch for diagnosis and launch, with the process setting first.
+func SandboxOn(dir string) (bool, string) {
+	if v, ok := identity.LookupEnv(SandboxEnv); ok {
 		switch strings.ToLower(strings.TrimSpace(v)) {
 		case "1", "on", "true", "yes":
-			return true, sandboxEnv + "=" + v
+			return true, SandboxEnv + "=" + v
 		case "0", "off", "false", "no":
-			return false, sandboxEnv + "=" + v
+			return false, SandboxEnv + "=" + v
 		}
 	}
 	if _, err := os.Stat(filepath.Join(dir, sandbox.AgentOnFile)); err == nil {
@@ -110,9 +110,9 @@ func sandboxOn(dir string) (bool, string) {
 
 func sandboxProbe() sandbox.Support { return sandbox.AgentProbe() }
 
-func readSandboxStatus(dir string) map[string]SandboxStatus {
+func ReadSandboxStatus(dir string) map[string]SandboxStatus {
 	all := map[string]SandboxStatus{}
-	if b, err := os.ReadFile(filepath.Join(dir, sandboxStatusFile)); err == nil {
+	if b, err := os.ReadFile(filepath.Join(dir, SandboxStatusFile)); err == nil {
 		_ = json.Unmarshal(b, &all)
 	}
 	if all == nil {
@@ -121,8 +121,8 @@ func readSandboxStatus(dir string) map[string]SandboxStatus {
 	return all
 }
 
-// sandboxStatusFile keeps the last status of each kind of start.
-const sandboxStatusFile = "agent-sandbox-status.json"
+// SandboxStatusFile keeps the last status of each kind of start.
+const SandboxStatusFile = "agent-sandbox-status.json"
 
 // sandboxLimitsIn renders the platform-specific sandbox limitations.
 func sandboxLimitsIn(goos string, lang i18n.Lang) string {

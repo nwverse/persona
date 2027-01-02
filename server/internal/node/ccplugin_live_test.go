@@ -50,8 +50,8 @@ func TestCCPluginLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	n, _ := testNode(t)
-	n.home = home                                                     // the machine's Claude Code directory: the claude's sessions/<pid>.json and its transcript
-	n.ccPlugins.serveOverride = func(claudeProc) bool { return true } // a stream-json claude names an SDK's entrypoint
+	n.home = home                                                 // the machine's Claude Code directory: the claude's sessions/<pid>.json and its transcript
+	n.pluginServeOverride = func(claudeProc) bool { return true } // a stream-json claude names an SDK's entrypoint
 
 	scratch, err := os.MkdirTemp("", "ccl") // short: a socket path stays under ~100 bytes
 	if err != nil {
@@ -131,7 +131,7 @@ func TestCCPluginLive(t *testing.T) {
 	c.Status = "idle" // a stream-json claude before its first prompt: at rest
 
 	const text = "Reply with the single word PONG and nothing else."
-	took, why := n.ccPluginSend(context.Background(), c, sid, text)
+	took, why := n.deliverOutsideInput(context.Background(), c, sid, text)
 	if !took {
 		t.Fatalf("the plugin did not take the message: %s", why)
 	}

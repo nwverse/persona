@@ -29,6 +29,8 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/hubttft"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/codexinventory"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust"
+	"github.com/nwverse/persona/server/internal/hub/machineremove"
 	"github.com/nwverse/persona/server/internal/hub/personas"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/push"
@@ -105,10 +107,12 @@ type Hub struct {
 	store                Store        // nil in unit tests: nothing is persisted
 	lockTests            lockTestWake // wakes the lock test dispatcher when a test is scheduled (locktest.go)
 
-	terms           terminals        // the terminal tab's live streams (terminal.go)
-	fulls           fullRelays       // the web's full herdr views (herdrclient.go)
-	backfillGate    readPriorityGate // yields bulk history backfills to foreground reads/watches (read_priority.go)
-	trust           machineTrust     // the computers waiting to be confirmed (machine_trust.go)
+	terms terminals  // the terminal tab's live streams (terminal.go)
+	fulls fullRelays // the web's full herdr views (herdrclient.go)
+	trust struct {
+		trust.State
+		revocations machineremove.RevokeBook
+	}
 	registryOnce    sync.Once
 	nodeRequests    nodeRequestState
 	machineRegistry *registry.Service[*Machine, *busConn]
@@ -152,12 +156,9 @@ type Hub struct {
 
 	// linkDesktops: the computers whose Persona Link says the user is at them (desktops.go); guarded by mu.
 	linkDesktops linkDesktops
-
-	// stopping: a planned stop has begun (beginStop, docs/operations/hub-restart.md): what the stop itself causes (machines going
-	// offline, their questions ending) is not news for the apps, which reconnect to the next hub in a moment.
+	// stopping: suppress stop-induced offline events while apps reconnect (beginStop, docs/operations/hub-restart.md).
 	stopping atomic.Bool
-	// slot: the hub's edge started this process (hub_edge.go, docs/operations/hub-restart.md "Blue-green switching: the hub's edge"); it listens on the edge's
-	// sockets, and an update or a rollback hands over to the next slot instead of exec'ing. nil: the hub listens itself.
+	// slot: edge-owned sockets and handover (hub_edge.go); nil means the hub listens itself.
 	slot *hubedge.Slot
 	// deltas: the live text of each session's message being generated, as last relayed (machine, session -> text): a
 	// client subscribing in the middle of it gets it after the backlog instead of waiting for the next token.
@@ -394,7 +395,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	}()
 	h.store = database
 	h.loadDRStartup(ctx) // fail-closed DR quarantine & instance ID before writers, phone queue, pushes, mesh, or assistant start
-	if err := h.loadMachineRevocations(ctx); err != nil {
+	if err := h.machineRevocations().Load(ctx); err != nil {
 		return fmt.Errorf("load machine revocations: %w", err)
 	}
 	if err := h.validateDevicesOwner(ctx); err != nil {
@@ -438,10 +439,10 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	go h.artifactOwner().MaintenanceLoop(ctx)
 	// The machines are the manager's to connect (devices_link.go); until it reports them they show as before a
 	// restart (what it handed over), before the assistant's process starts and takes that hand-over.
-	h.loadMachineTrust(ctx)          // before the manager connects them and the assistant asks (machine_trust.go)
+	h.machineTrust().Load(ctx)       // before the manager connects them and the assistant asks (machine_trust.go)
 	h.sharing().LoadSharingSite(ctx) // in the manager's first hand-over (sharing_site.go)
 	h.startDevices(ctx)
-	go h.machineTrustLoop(ctx)
+	go h.machineTrust().Run(ctx, h.expiryPermit, h.retryMachineAssignments)
 	h.initMesh(ctx) // before the manager connects: a member leaves its computers to the center (mesh_group.go)
 	go h.terminalKeepalive(ctx)
 	go h.fullKeepalive(ctx)
@@ -451,9 +452,9 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	startResidentHandoverWatch(ctx, h.build, h.logf)
 	h.sayMovedSections()
 	h.sayRetiredKeys()
-	h.slot.ExpectManager(h.cfg.Assistant.StartsBuiltin()) // before serveHTTP listens: clients' first requests wait for it
-	// The assistant, its own process on the bus (assistant_process.go); it carries the machines, so the hub's stop
-	// waits for it as it waited for the node connections.
+	h.slot.ExpectManager(h.cfg.Assistant.StartsBuiltin()) // ordinary HTTP startup admission
+	h.bus.initialHello.Configure(h.cfg.Assistant.StartsBuiltin() || h.cfg.Assistant.ServiceBound(), h.defaultOwnerOrErr, h.managerStore(), h.liveManagerHello)
+	// The stop waits for the assistant process and its machines (assistant_process.go).
 	h.nodeWorkers.Add(1)
 	go func() {
 		defer h.nodeWorkers.Done()

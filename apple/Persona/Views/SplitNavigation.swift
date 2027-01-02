@@ -37,9 +37,10 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
     var rootsSwap = false
     /// The root the sidebar picked (`rootsSwap`): a new one, as a new path, slides a list laid over the page away.
     var selection: AnyHashable? = nil
-    /// When true (Settings), keep the sidebar category list open on portrait overlay if `path` is empty instead of
-    /// immediately collapsing to an empty detail placeholder.
-    var keepSidebarOpenWhenEmpty = false
+    /// When true (Settings), fall back to `compactLayout` (full-width single-column `NavigationStack`) whenever the
+    /// container cannot fit side-by-side columns (`!SplitColumns.fitsBeside(width:)`), instead of mounting an overlay
+    /// `NavigationSplitView`.
+    var collapseToStackWhenNarrow = false
     #if os(iOS)
     /// The Sidebar layout on a phone's width (#6332): the list in this drawer, the pages one stack whose root is `empty`
     /// (`drawerLayout`); nil, the list at the stack's root as before. Set around this split only (`splitDrawer`): it is
@@ -53,6 +54,9 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
     /// The detail column before anything is open.
     @ViewBuilder var empty: Empty
     #if os(iOS)
+    /// Whether the container currently fits side-by-side split columns when `collapseToStackWhenNarrow` is enabled;
+    /// `nil` before initial geometry settles so narrow regular screens never flash `NavigationSplitView` on frame 0.
+    @State private var measuredFitsBeside: Bool?
     /// The list column lies over the page instead of beside it: where the page beside it would be narrower than
     /// `Theme.Size.splitPageMin` (the open iPhone Duo and an iPad mini, upright). Set from the split's width
     /// (`SplitListMemory`); nil before it is laid out.
@@ -78,7 +82,7 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
     #endif
 
     init(path: Binding<NavigationPath>, listKey: String? = nil, destinations: Destinations, columnColor: Color? = nil,
-         rootsSwap: Bool = false, selection: AnyHashable? = nil, keepSidebarOpenWhenEmpty: Bool = false,
+         rootsSwap: Bool = false, selection: AnyHashable? = nil, collapseToStackWhenNarrow: Bool = false,
          @ViewBuilder sidebar: () -> Sidebar, @ViewBuilder empty: () -> Empty) {
         _path = path
         self.listKey = listKey
@@ -86,16 +90,13 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
         self.columnColor = columnColor
         self.rootsSwap = rootsSwap
         self.selection = selection
-        self.keepSidebarOpenWhenEmpty = keepSidebarOpenWhenEmpty
+        self.collapseToStackWhenNarrow = collapseToStackWhenNarrow
         self.sidebar = sidebar()
         self.empty = empty()
         #if os(iOS)
         // A list closed last time starts closed (#2624). Closed only once it appeared, the split put it back out as it
         // first laid itself out, and the list came back on every launch.
-        let startsClosed = keepSidebarOpenWhenEmpty && path.wrappedValue.isEmpty
-            ? false
-            : SplitListMemory.startsClosed(listKey)
-        _columns = State(initialValue: startsClosed ? .detailOnly : SplitColumns.shown)
+        _columns = State(initialValue: SplitListMemory.startsClosed(listKey) ? .detailOnly : SplitColumns.shown)
         #endif
     }
 
@@ -117,12 +118,52 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
     }
 
     @ViewBuilder private var layout: some View {
+        #if os(iOS)
+        Group {
+            if widthClass == .regular {
+                if collapseToStackWhenNarrow {
+                    adaptiveRegularLayout
+                } else {
+                    regularLayout
+                }
+            } else {
+                compactLayout
+            }
+        }
+        .onChange(of: widthClass) { _, next in
+            if next != .regular { measuredFitsBeside = nil }
+        }
+        #else
         if widthClass == .regular {
             regularLayout
         } else {
             compactLayout
         }
+        #endif
     }
+
+    #if os(iOS)
+    @ViewBuilder private var adaptiveRegularLayout: some View {
+        Group {
+            if let fitsBeside = measuredFitsBeside {
+                if fitsBeside {
+                    regularLayout
+                } else {
+                    compactLayout
+                }
+            } else {
+                Theme.pageBackground.ignoresSafeArea()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onGeometryChange(for: Bool?.self) { proxy in
+            proxy.size.width > 0 ? SplitColumns.fitsBeside(width: proxy.size.width) : nil
+        } action: { fits in
+            guard let fits else { return }
+            if measuredFitsBeside != fits { measuredFitsBeside = fits }
+        }
+    }
+    #endif
 
     #if os(iOS)
     private var trailingActionRailEdge: HorizontalEdge? {
@@ -196,7 +237,14 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
     private var regularDetailColumn: some View {
         #if os(iOS)
         NavigationStack(path: $path) {
-            empty.modifier(destinations)
+            empty
+                .background {
+                    SplitDetailPopGuard(blocksRootPop: !rootsSwap)
+                        .frame(width: Theme.Space.flush, height: Theme.Space.flush)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+                .modifier(destinations)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(alignment: .leading) {
@@ -234,7 +282,7 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
 
     private var regularLayoutBase: some View {
         regularSplitContent
-            #if DEBUG
+            #if DEBUG && os(iOS)
             // The perf UI tests' cue (`FrameProbe.toggleSidebar`): the Sidebar layout's column folded or brought back as
             // its buttons do it. Reads `$columns` dynamically so repeated toggles always see the live visibility.
             .onAppear {
@@ -253,13 +301,12 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
             #endif
             .modifier(SidebarTopFill(shown: columns != .detailOnly, color: columnColor))
             #if os(iOS)
-            .modifier(SplitListMemory(columns: $columns, key: listKey, overlays: $overlays, state: columnState,
-                                      keepOpenWhenEmpty: keepSidebarOpenWhenEmpty && path.isEmpty))
+            .modifier(SplitListMemory(columns: $columns, key: listKey, overlays: $overlays, state: columnState))
             #endif
             // On the whole split, not the detail stack: its pages are built from the destinations the sidebar
             // registered, in the sidebar's environment.
             .environment(\.splitDetail, SplitDetail(isFirstPage: firstPage, listHidden: columns == .detailOnly,
-                                                     sideBars: sideBars, roots: rootsSwap))
+                                                     sideBars: sideBars, roots: rootsSwap, blocksRootPop: !rootsSwap))
             .environment(\.splitShowList, showList.set(show: {
                 setSidebarVisible(true)
             }, hide: {
@@ -613,7 +660,15 @@ enum SplitColumns {
 
     /// In a split this wide the page beside the list column keeps its least width (`SplitPageMin`): the column lies beside
     /// it; else over it.
-    @MainActor static func fitsBeside(width: CGFloat) -> Bool { width - listWidth >= pageMinWidth }
+    nonisolated static func fitsBeside(width: CGFloat, isPad: Bool) -> Bool {
+        let list = isPad ? Theme.Size.sidebar : Theme.Size.sidebarPhone
+        let pageMin = isPad ? Theme.Size.splitPageMin : Theme.Size.splitPageMinPhone
+        return width - list >= pageMin
+    }
+
+    @MainActor static func fitsBeside(width: CGFloat) -> Bool {
+        fitsBeside(width: width, isPad: UIDevice.current.userInterfaceIdiom == .pad)
+    }
     #endif
 }
 
@@ -687,6 +742,9 @@ struct SplitDetail: Equatable {
     var sideBars = false
     /// The list picks the page's root (#8359, `SplitNavigation(rootsSwap:)`): a root draws its own sidebar button.
     var roots = false
+    /// The enclosing `SplitNavigation` detail stack holds a non-navigable `empty` placeholder at root (`!rootsSwap`),
+    /// so interactive swipe-back must not pop the first-level detail page (`viewControllers.count == 2`) back to it.
+    var blocksRootPop = false
 }
 
 extension EnvironmentValues {
@@ -973,6 +1031,15 @@ private struct SplitDetailPage: ViewModifier {
             if ownsBack { content } else { content.navigationBarBackButtonHidden(split?.isFirstPage == true) }
         }
         #if os(iOS)
+        // Guard the detail UINavigationController even when `path` started non-empty and the `empty` root never appeared.
+        .background {
+            if split?.blocksRootPop == true {
+                SplitDetailPopGuard(blocksRootPop: true)
+                    .frame(width: Theme.Space.flush, height: Theme.Space.flush)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
         // The Sidebar layout on a phone (#6332): a first page opens the drawer where its back would be.
         .modifier(DrawerButtonItem(shown: !ownsBack && split?.drawer == true && split?.isFirstPage == true))
         // A first page with its list folded beside or over it (#8603): the sidebar's button where a back would be.
@@ -982,6 +1049,55 @@ private struct SplitDetailPage: ViewModifier {
         #endif
     }
 }
+
+#if os(iOS)
+/// Configures the enclosing `UINavigationController`'s `minimumInteractivePopDepth` so non-`rootsSwap`
+/// `SplitNavigation` detail stacks never allow interactive swipe-back to pop the first-level detail page
+/// (`viewControllers[1]`) onto the blank `empty` placeholder (`viewControllers[0]`), while preserving normal
+/// swipe-back on second-level and deeper subpages (`count >= 3`).
+private struct SplitDetailPopGuard: UIViewControllerRepresentable {
+    var blocksRootPop: Bool
+
+    func makeUIViewController(context: Context) -> Controller {
+        let controller = Controller()
+        controller.blocksRootPop = blocksRootPop
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: Controller, context: Context) {
+        uiViewController.blocksRootPop = blocksRootPop
+        uiViewController.apply()
+    }
+
+    final class Controller: UIViewController {
+        var blocksRootPop = false
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            view.isUserInteractionEnabled = false
+            view.backgroundColor = .clear
+        }
+
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            apply()
+        }
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            apply()
+        }
+
+        func apply() {
+            guard let nav = navigationController else { return }
+            let required = blocksRootPop ? 2 : 1
+            if nav.minimumInteractivePopDepth != required {
+                nav.minimumInteractivePopDepth = required
+            }
+        }
+    }
+}
+#endif
 
 /// The detail column before anything is open: a quiet hint.
 struct SplitPlaceholder: View {
@@ -1034,20 +1150,17 @@ struct SplitListMemory: ViewModifier {
     /// Where the list lies, set here for the split (nil before the split is laid out).
     var overlays: Binding<Bool?>?
     var state: SplitColumnState?
-    /// Keep the list column open when entering portrait overlay with an empty detail path (e.g. Settings).
-    var keepOpenWhenEmpty = false
     /// The posture as last measured, and as last acted on (in front only).
     @State private var measured: Bool?
     @State private var fits: Bool?
 
     init(columns: Binding<NavigationSplitViewVisibility>, key: String?, overlays: Binding<Bool?>? = nil,
-         state: SplitColumnState? = nil, keepOpenWhenEmpty: Bool = false) {
+         state: SplitColumnState? = nil) {
         _columns = columns
         self.key = key
         _closed = StoredValue(.splitListClosed(listKey: key ?? "split.list"))
         self.overlays = overlays
         self.state = state
-        self.keepOpenWhenEmpty = keepOpenWhenEmpty
     }
 
     /// Where a finger's slide left the list, kept as a person's choice beside the page once the finger is off (the split's
@@ -1075,7 +1188,7 @@ struct SplitListMemory: ViewModifier {
     func body(content: Content) -> some View {
         if UIDevice.current.userInterfaceIdiom == .pad || UIDevice.current.userInterfaceIdiom == .phone {
             content
-                .onAppear { if key != nil, closed, shown, !keepOpenWhenEmpty { columns = .detailOnly } }
+                .onAppear { if key != nil, closed, shown { columns = .detailOnly } }
                 .onGeometryChange(for: Bool.self) { SplitColumns.fitsBeside(width: $0.size.width) } action: { now in
                     measured = now
                     if scenePhase == .active { turned(now) }
@@ -1104,11 +1217,10 @@ struct SplitListMemory: ViewModifier {
         guard was != now else { return }
         if !now {
             // Over the page: a list that was out goes away (a launch upright too); it comes from its button.
-            // Settings keeps its category directory open until the user picks a category (`keepOpenWhenEmpty`).
             #if DEBUG
             if UserDefaults.standard.pref(.debugOpenSidebar) { return }
             #endif
-            if shown, !keepOpenWhenEmpty { columns = .detailOnly }
+            if shown { columns = .detailOnly }
         } else if was == false {
             // Back beside the page: as it was left there.
             let kept: NavigationSplitViewVisibility = key != nil && closed ? .detailOnly : SplitColumns.shown

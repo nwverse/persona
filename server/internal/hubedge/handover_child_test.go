@@ -196,7 +196,7 @@ func TestRunChildHandoverSwitchPass2Regressions(t *testing.T) {
 
 	// 1. D3 active-audio deferral on non-forced update (idle=true) returns ErrBusy instead of cold-switching!
 	var abortCalled bool
-	err := RunChildHandoverSwitch(t.Context(), &Slot{}, "/bin/v2", 2, true, true,
+	err := RunChildHandoverSwitch(t.Context(), &Slot{}, "/bin/v2", 2, true, time.Time{}, true,
 		func() bool { return false },
 		func(_ context.Context, method string, _ any, _ any) error {
 			if method == assistantwire.MethodManagerHandoverAbort {
@@ -213,7 +213,7 @@ func TestRunChildHandoverSwitchPass2Regressions(t *testing.T) {
 
 	// 2. Prepare error while Hub is already holding MUST trigger abortChild + abortLocalHold fallback.
 	var prepAbortCalled, localFallback bool
-	err = RunChildHandoverSwitch(t.Context(), &Slot{}, "/bin/v2", 2, true, true,
+	err = RunChildHandoverSwitch(t.Context(), &Slot{}, "/bin/v2", 2, true, time.Time{}, true,
 		func() bool { return true },
 		func(_ context.Context, method string, _ any, _ any) error {
 			if method == assistantwire.MethodManagerHandoverAbort {
@@ -252,7 +252,7 @@ func TestRunChildHandoverSwitchPass2Regressions(t *testing.T) {
 		}
 	}()
 	var gotGen int64
-	err = RunChildHandoverSwitch(t.Context(), slot, "/bin/v2", 2, true, true,
+	err = RunChildHandoverSwitch(t.Context(), slot, "/bin/v2", 2, true, time.Time{}, true,
 		func() bool { return true },
 		func(_ context.Context, method string, params, out any) error {
 			if method == assistantwire.MethodManagerHandoverPrepare {
@@ -450,5 +450,22 @@ func TestChildProbationTrackerCASMutualExclusion(t *testing.T) {
 					round, rollbackWhy, abortCount.Load(), tr.Confirmed(), failed)
 			}
 		}
+	}
+}
+
+func TestChildHandoverPreparationUsesRemainingGrace(t *testing.T) {
+	t.Setenv(assistantwire.EnvHotHandover, "on")
+	released := make(chan struct{})
+	close(released)
+	until := time.Now().Add(100 * time.Millisecond)
+	var actual time.Time
+	err := RunChildHandoverSwitch(t.Context(), &Slot{released: released}, "/bin/v2", 2, true, until, true, nil,
+		func(ctx context.Context, _ string, _, _ any) error {
+			actual, _ = ctx.Deadline()
+			<-ctx.Done()
+			return ctx.Err()
+		}, nil, nil)
+	if !actual.Equal(until) || !errors.Is(err, ErrReleased) {
+		t.Fatalf("prepare deadline %v, switch returned %v", actual, err)
 	}
 }

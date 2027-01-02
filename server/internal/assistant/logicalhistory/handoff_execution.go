@@ -3,14 +3,15 @@ package logicalhistory
 import (
 	"cmp"
 	"context"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"strings"
-	"time"
 )
 
 // HandoffExecution is the launcher and model a logical conversation's previous segment ran, for the next segment's

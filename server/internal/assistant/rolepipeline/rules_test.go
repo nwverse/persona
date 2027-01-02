@@ -38,34 +38,34 @@ func TestDecideProgressionReworkAndReviewContract(t *testing.T) {
 	p := testPipeline(t, 2)
 	now := time.Now()
 	// Investigate: an artifact is required.
-	if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone}, now); err == nil {
+	if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone}, now); err == nil {
 		t.Fatal("an investigation without an artifact was accepted")
 	}
 	if p.Current != 0 || len(p.Attempts) != 1 {
 		t.Fatalf("a refused receipt moved the pipeline: current=%d attempts=%d", p.Current, len(p.Attempts))
 	}
-	dec, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone,
+	dec, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone,
 		ArtifactRef: "artifacts/findings.md", Summary: "the retry loop never resets"}, now)
 	if err != nil || !dec.Accepted || p.Current != 1 || dec.NextStage != 1 {
 		t.Fatalf("investigate receipt: %+v %v current=%d", dec, err, p.Current)
 	}
 	// Implement: a full commit is required.
-	if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone,
+	if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone,
 		Head: "abc123"}, now); err == nil {
 		t.Fatal("a short head was accepted")
 	}
 	head := strings.Repeat("a", 40)
-	dec, err = Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone,
+	dec, err = decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone,
 		Head: head, Summary: "reset the retry counter"}, now)
 	if err != nil || !dec.Accepted || p.Current != 2 || p.StageHeads[1] != head {
 		t.Fatalf("implement receipt: %+v %v current=%d heads=%v", dec, err, p.Current, p.StageHeads)
 	}
 	// Review must name the exact commit.
-	if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
+	if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
 		Head: strings.Repeat("b", 40), Verdict: assistantwire.RoleVerdictPass}, now); err == nil {
 		t.Fatal("a review of another commit was accepted")
 	}
-	dec, err = Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
+	dec, err = decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
 		Head: head, Verdict: assistantwire.RoleVerdictChanges, Findings: []string{"the error path still leaks"}}, now)
 	if err != nil || !dec.Accepted || !dec.Rework || p.Current != 1 || p.ReworkRounds != 1 {
 		t.Fatalf("rework: %+v %v current=%d rounds=%d", dec, err, p.Current, p.ReworkRounds)
@@ -89,13 +89,13 @@ func TestDecideProgressionReworkAndReviewContract(t *testing.T) {
 		t.Fatalf("rework record = %+v", p.Reworks)
 	}
 	second := strings.Repeat("c", 64)
-	if dec, err = Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: second}, now); err != nil || !dec.Accepted || p.Current != 2 {
+	if dec, err = decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: second}, now); err != nil || !dec.Accepted || p.Current != 2 {
 		t.Fatalf("second implement: %+v %v", dec, err)
 	}
 	if FinalPassed(p) || SummaryOf(p).Stages[2].Done {
 		t.Fatal("old review applied to a new commit")
 	}
-	dec, err = Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
+	dec, err = decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
 		Head: second, Verdict: assistantwire.RoleVerdictPass}, now)
 	if err != nil || !dec.WaitReview || p.State != assistantwire.RolePipelinePendingReview {
 		t.Fatalf("final pass: %+v %v state=%s", dec, err, p.State)
@@ -108,13 +108,13 @@ func TestDecideReworkBudgetAndBlocked(t *testing.T) {
 	p.Current, p.State = 2, assistantwire.RolePipelineRunning
 	head := strings.Repeat("d", 40)
 	p.StageHeads = []string{"", head, ""}
-	dec, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
+	dec, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
 		Head: head, Verdict: assistantwire.RoleVerdictChanges, Findings: []string{"missing test"}}, now)
 	if err != nil || dec.Rework || p.State != assistantwire.RolePipelineNeedsUser || p.ReworkRounds != 0 {
 		t.Fatalf("exhausted budget: %+v %v state=%s rounds=%d", dec, err, p.State, p.ReworkRounds)
 	}
 	p = testPipeline(t, 2)
-	dec, err = Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptBlocked,
+	dec, err = decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptBlocked,
 		Summary: "the checkout is gone"}, now)
 	if err != nil || p.State != assistantwire.RolePipelineNeedsUser || dec.Accepted {
 		t.Fatalf("blocked: %+v %v state=%s", dec, err, p.State)
@@ -230,7 +230,7 @@ func TestStagePlanKeepsTaskCeilingAcrossHandoffs(t *testing.T) {
 
 func TestStageSummaryShowsCurrentBlocker(t *testing.T) {
 	p := testPipeline(t, 2)
-	_, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptBlocked, Summary: "The computer is offline."}, time.Now())
+	_, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptBlocked, Summary: "The computer is offline."}, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}

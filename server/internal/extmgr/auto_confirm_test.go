@@ -56,7 +56,7 @@ func (c *extAutoConfirmConnector) DescribeWithApproval(_ context.Context, name s
 			ExpiresAt: time.Now().UTC().Add(45 * time.Second),
 		}
 	}
-	return connector.Action{Name: name, Visible: "example service"}, "Submit " + a.Text, grant, nil
+	return connector.Action{Name: name, Visible: "example service", OutboundReviewState: proto.OutboundReviewStateExternalOperationComplete}, "Submit " + a.Text, grant, nil
 }
 func (c *extAutoConfirmConnector) Do(_ context.Context, _ string, _ json.RawMessage) (string, error) {
 	return "manual-ok", nil

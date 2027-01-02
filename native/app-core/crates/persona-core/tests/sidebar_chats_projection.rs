@@ -70,6 +70,8 @@ fn rejects_malformed_records_even_when_a_row_would_be_hidden() {
         ("conversations", json!([row, row])),
         ("running", json!("x")),
         ("needs_you", json!([null])),
+        ("task_chats", json!("x")),
+        ("task_chats", json!([" "])),
         ("filed", json!({"d":"x"})),
         ("filed", json!({"d":[""]})),
         ("recent_limit", json!(-1)),
@@ -157,6 +159,90 @@ fn hub_view_and_old_status_fallback_are_distinct_from_tree_attention() {
         run(&input).unwrap(),
         json!({"directions":[],"pinned":[],"groups":[],"waiting":["a","b","e"],"recent":["c","d","f"]})
     );
+}
+
+fn legacy_cards() -> Value {
+    json!({"assistant":{"machine_id":"hub"}, "recent_limit":1, "conversations":[
+        chat("a", "idle"),
+        {"machine_id":"hub", "session_id":"b", "status":"idle", "state":"", "pending_interactions":1},
+        {"machine_id":"hub", "session_id":"c", "status":"done", "state":"", "turn_error":"failed"},
+        {"machine_id":"hub", "session_id":"d", "state":"working", "pending_interactions":1},
+        {"machine_id":"hub", "session_id":"e", "state":"", "pending_interactions":1, "view":{"phase":"idle", "rank":40}}
+    ]})
+}
+
+#[test]
+fn legacy_blank_state_infers_cards_and_suppresses_failed_unread() {
+    let mut input = legacy_cards();
+    let expected = json!({"directions":[],"pinned":[],"groups":[],"waiting":["b"],"recent":["a","d"]});
+    for state in [json!(""), json!(" \t\n"), Value::Null] {
+        for row in &mut input["conversations"].as_array_mut().unwrap()[1..=2] {
+            row["state"] = state.clone();
+        }
+        assert_eq!(run(&input).unwrap(), expected, "state={state}");
+    }
+    // Blank states also use the same old status vocabulary as an omitted state.
+    for status in ["idle", "working", "blocked", "done", "offline", "future"] {
+        for cards in [0, 1] {
+            for failed in [false, true] {
+                let row = &mut input["conversations"][1];
+                *row = json!({"machine_id":"hub", "session_id":"b", "status":status, "pending_interactions":cards,
+                    "turn_error":if failed { "failed" } else { "" }});
+                let omitted = run(&input).unwrap();
+                for state in ["", " \t"] {
+                    input["conversations"][1]["state"] = json!(state);
+                    assert_eq!(run(&input).unwrap(), omitted, "{input}");
+                }
+            }
+        }
+    }
+}
+
+fn legacy_tasks() -> Value {
+    json!({"assistant":{"machine_id":"hub", "main":"main", "pinned_conversations":[{"conversation_id":"pin"}],
+    "conversation_groups":[{"tag":"work", "color":"blue"}]}, "recent_limit":0,
+    "task_chats":["empty", "missing", "blank", "explicit", "future", "pin", " tagged ", "null"],
+    "conversations":[
+        {"machine_id":"hub", "session_id":"empty", "origin":""},
+        {"machine_id":"hub", "session_id":"missing"},
+        {"machine_id":"hub", "session_id":"blank", "origin":" \t"},
+        {"machine_id":"hub", "session_id":"explicit", "origin":"user"},
+        {"machine_id":"hub", "session_id":"future", "origin":"new_origin"},
+        {"machine_id":"hub", "session_id":"pin"},
+        {"machine_id":"hub", "session_id":"tagged", "tags":["work"]},
+        {"machine_id":"hub", "session_id":"null", "origin":null, "state":"needs_you"},
+        {"machine_id":"hub", "session_id":"task", "origin":" task "}, chat("plain", "idle")
+    ]})
+}
+
+#[test]
+fn legacy_task_chats_only_fill_blank_origins_after_pins() {
+    let mut input = legacy_tasks();
+    let filtered = run(&input).unwrap();
+    assert_eq!(
+        filtered,
+        json!({"directions":[],"pinned":["pin"],"groups":[{"tag":"work","color":"blue","chats":[]}],
+        "waiting":[],"recent":["explicit","future","plain"]})
+    );
+    input["assistant"]["recent_task_chats"] = json!(true);
+    let shown = run(&input).unwrap();
+    assert_eq!(
+        shown["recent"],
+        json!(["blank", "empty", "explicit", "future", "missing", "plain", "task"])
+    );
+    assert_eq!(shown["waiting"], json!(["null"]));
+    assert_eq!(shown["groups"][0]["chats"], json!(["tagged"]));
+    input["assistant"]["recent_task_chats"] = json!(false);
+    input.as_object_mut().unwrap().remove("task_chats");
+    let omitted = run(&input).unwrap();
+    assert_eq!(
+        omitted["recent"],
+        json!(["blank", "empty", "explicit", "future", "missing", "plain"])
+    );
+    for unset in [Value::Null, json!([])] {
+        input["task_chats"] = unset;
+        assert_eq!(run(&input).unwrap(), omitted);
+    }
 }
 
 fn unset_options() -> Value {
@@ -382,8 +468,19 @@ fn differential_against_web() {
         .map(|c| c["input"].clone())
         .collect();
     inputs.extend(matrix().map(Scenario::input));
-    inputs.extend([unset_options(), stopped_turn()]);
-    assert_eq!(inputs.len(), 39 + 4704 + 2);
+    inputs.extend([unset_options(), stopped_turn(), legacy_cards(), legacy_tasks()]);
+    let mut tasks = legacy_tasks();
+    tasks["assistant"]["recent_task_chats"] = json!(true);
+    inputs.push(tasks.clone());
+    tasks["assistant"]["recent_task_chats"] = json!(false);
+    tasks["task_chats"] = Value::Null;
+    inputs.push(tasks);
+    // Compare the whitespace extension separately to the real missing-state reader. Web's
+    // activityOf uses truthiness ("" is false, " " is true); it does not trim arbitrary strings.
+    let mut missing = legacy_cards();
+    missing["conversations"][1].as_object_mut().unwrap().remove("state");
+    inputs.push(missing);
+    assert_eq!(inputs.len(), 39 + 4704 + 7);
     let mut child = Command::new("node")
         .env("VITEST", "true")
         .args(["--no-experimental-webstorage", "../../tests/sidebar_chats_web.mjs"])
@@ -396,6 +493,13 @@ fn differential_against_web() {
     assert!(output.status.success(), "Web projection failed: {}", output.status);
     let web: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(web.len(), inputs.len());
+    let mut whitespace = legacy_cards();
+    whitespace["conversations"][1]["state"] = json!(" \t\n");
+    assert_eq!(
+        run(&whitespace).unwrap(),
+        *web.last().unwrap(),
+        "blank vs omitted Web state"
+    );
     for (input, expected) in inputs.iter().zip(web) {
         assert_eq!(run(input).unwrap(), expected, "Web mismatch for {input}");
     }

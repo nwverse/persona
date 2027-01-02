@@ -13,7 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -450,7 +449,7 @@ func TestVisibleWriteObserveChannelAndMentionPaths(t *testing.T) {
 	}
 
 	// 2. Mention channel writeSentRow enriches scan with connector manifest HandlePrefixes.
-	h.writeSentRow(context.Background(), db.SentAsUser{
+	h.writeSentRow(context.Background(), connectorwire.SentAsUser{
 		Connector: "extchat",
 		Action:    channel.InPlugin(channel.MSend),
 		Text:      "Checking ch_9f8e7d6c now.",

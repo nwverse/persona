@@ -7,221 +7,221 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 )
 
-func TestIsBackfillItemsParams(t *testing.T) {
-	cases := []struct {
-		name string
-		raw  string
-		want bool
-	}{
-		{"after_seq zero", `{"session_id":"s1","after_seq":0,"limit":500,"lazy_images":true}`, true},
-		{"after_seq mid large limit", `{"session_id":"s1","after_seq":500,"limit":500,"lazy_images":true}`, true},
-		{"after_seq zero default limit", `{"session_id":"s1","after_seq":0,"lazy_images":true}`, true},
-		{"ws backlog after_seq no limit", `{"session_id":"s1","after_seq":120,"lazy_images":true}`, false},
-		{"foreground turns", `{"session_id":"s1","turns":15,"fold_work":true,"lazy_images":true}`, false},
-		{"generation probe", `{"session_id":"s1","before_seq":1,"limit":1,"lazy_images":true}`, false},
-		{"paging older", `{"session_id":"s1","before_seq":200,"turns":10}`, false},
-		{"fold open", `{"session_id":"s1","from_seq":10,"through_seq":20}`, false},
-		{"user inputs index", `{"session_id":"s1","user_inputs":true,"meta_only":true}`, false},
-		{"strict read", `{"session_id":"s1","after_seq":0,"limit":500,"strict_read":true}`, false},
+func TestHubBackfillClassification(t *testing.T) {
+	if !isBackfillDeviceCall("session.items", true) || isBackfillDeviceCall("session.items", false) || isBackfillDeviceCall("session.image", true) {
+		t.Fatal("only explicit Backfill=true on session.items may enter backfill gate")
 	}
-	for _, tc := range cases {
-		if got := isBackfillItemsParams(json.RawMessage(tc.raw)); got != tc.want {
-			t.Errorf("%s: isBackfillItemsParams = %v, want %v", tc.name, got, tc.want)
+	for _, raw := range []string{
+		`{"session_id":"s1","after_seq":0,"limit":500,"lazy_images":true}`,
+		`{"session_id":"s1","after_seq":500,"limit":500,"lazy_images":true}`,
+		`{"session_id":"s1","after_seq":0,"lazy_images":true}`,
+		`{"session_id":"s1","after_seq":120,"lazy_images":true}`,
+		`{"session_id":"s1","turns":15,"fold_work":true,"lazy_images":true}`,
+		`{"session_id":"s1","user_inputs":true,"meta_only":true}`,
+		`{"session_id":"s1","after_seq":0,"limit":500,"strict_read":true}`,
+	} {
+		if !isForegroundDeviceCallRead("session.items", json.RawMessage(raw)) {
+			t.Errorf("expected foreground for %s", raw)
 		}
+	}
+	if isForegroundDeviceCallRead("session.items", json.RawMessage(`{"session_id":"s1","before_seq":1,"limit":1,"lazy_images":true}`)) ||
+		!isForegroundDeviceCallRead("session.watch", json.RawMessage(`{"session_id":"s1"}`)) {
+		t.Fatal("generation probe must not enter foreground gate; session.watch must")
 	}
 }
 
-func TestHubBackfillSerializedAndYieldsToForeground(t *testing.T) {
-	var bgActive atomic.Int32
-	var bgPeak atomic.Int32
-	bg1Entered := make(chan struct{})
-	bg1Release := make(chan struct{})
-	fgEntered := make(chan struct{})
-	fgRelease := make(chan struct{})
-	var bg2Entered atomic.Bool
-	var bg1Once, fgOnce sync.Once
+func startSessionImage(h *Hub, m *Machine) chan int {
+	done := make(chan int, 1)
+	go func() {
+		r := httptest.NewRequest("GET", "/api/v1/sessions/"+m.cfg.ID+"/s1/items/img1/image", nil)
+		r.SetPathValue("sid", "s1")
+		r.SetPathValue("iid", "img1")
+		w := httptest.NewRecorder()
+		h.sessionImage(w, r, m)
+		done <- w.Code
+	}()
+	return done
+}
 
-	m := wireNode(t, func(raw json.RawMessage) any {
-		var p struct {
-			SessionID string `json:"session_id"`
-			Turns     int    `json:"turns"`
-		}
-		_ = json.Unmarshal(raw, &p)
-		if p.Turns > 0 {
-			fgOnce.Do(func() { close(fgEntered) })
-			<-fgRelease
-			return map[string]any{"items": []any{}, "history": "h1", "to_seq": 10}
-		}
-		cur := bgActive.Add(1)
-		for {
-			prev := bgPeak.Load()
-			if cur <= prev || bgPeak.CompareAndSwap(prev, cur) {
-				break
-			}
-		}
-		defer bgActive.Add(-1)
-		switch p.SessionID {
-		case "s-bg-1":
-			bg1Once.Do(func() { close(bg1Entered) })
-			<-bg1Release
-		case "s-bg-2":
-			bg2Entered.Store(true)
-		}
-		return map[string]any{"items": []any{}, "history": "h1", "from_seq": 0, "to_seq": 500, "more_after": true}
-	})
-	h := withHubRoster(&Hub{}, map[string]*Machine{"m1": m}, []*Machine{m})
-	m.hub = h
-	m.cfg.ID = "m1"
+func recordPeak(active, peak *atomic.Int32) func() {
+	cur := active.Add(1)
+	for prev := peak.Load(); cur > prev && !peak.CompareAndSwap(prev, cur); prev = peak.Load() {
+	}
+	return func() { active.Add(-1) }
+}
 
-	bgCall := func(ctx context.Context, sid string) error {
+func waitSig[T any](t *testing.T, ch <-chan T, msg string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(3 * time.Second):
+		t.Fatal(msg)
+		return *new(T)
+	}
+}
+
+func startBGCall(ctx context.Context, h *Hub, id, sid string, done chan error) {
+	go func() {
 		_, err := assistantLink{h}.deviceCallFrom(ctx, devicesOwner, assistantwire.DeviceCall{
-			Device: "m1",
-			Method: "session.items",
+			Device: id, Method: "session.items", Backfill: true,
 			Params: json.RawMessage(`{"session_id":"` + sid + `","after_seq":0,"limit":500,"lazy_images":true}`),
 		})
-		return err
-	}
-
-	errCh := make(chan error, 3)
-	go func() { errCh <- bgCall(context.Background(), "s-bg-1") }()
-	<-bg1Entered
-
-	// Second backfill on the same machine must serialize behind bg1.
-	bg2Done := make(chan error, 1)
-	go func() { bg2Done <- bgCall(context.Background(), "s-bg-2") }()
-
-	// Third backfill cancels while waiting and must return immediately without leaking.
-	cancelCtx, cancel := context.WithCancel(context.Background())
-	bg3Done := make(chan error, 1)
-	go func() { bg3Done <- bgCall(cancelCtx, "s-bg-3") }()
-
-	// Start a foreground HTTP /items?turns=15 request while bg1 is running: it must NOT wait for bg1.
-	fgDone := make(chan int, 1)
-	go func() {
-		r := httptest.NewRequest("GET", "/api/v1/sessions/m1/s-fg/items?turns=15&fold_work=1&lazy_images=1", nil)
-		r.SetPathValue("sid", "s-fg")
-		w := httptest.NewRecorder()
-		h.sessionItems(w, r, m)
-		fgDone <- w.Code
+		done <- err
 	}()
-	select {
-	case <-fgEntered:
-	case <-time.After(3 * time.Second):
-		t.Fatal("foreground /items was blocked behind background backfill")
-	}
+}
 
+func TestHubBackfillYieldsAndInteractiveItemsNotStarved(t *testing.T) {
+	var bgActive, bgPeak atomic.Int32
+	var bg2Entered atomic.Bool
+	bg1Entered, bg1Release, imgEntered, imgRelease := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var bg1Once, imgOnce sync.Once
+	m := wireNodeRPC(t, func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+		if method == "session.image" {
+			imgOnce.Do(func() { close(imgEntered) })
+			<-imgRelease
+			return map[string]any{"data": "aGVsbG8=", "media_type": "image/png"}, nil
+		}
+		var p struct {
+			SessionID string `json:"session_id"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		if p.SessionID == "s-bg-1" || p.SessionID == "s-bg-2" {
+			defer recordPeak(&bgActive, &bgPeak)()
+			if p.SessionID == "s-bg-1" {
+				bg1Once.Do(func() { close(bg1Entered) })
+				<-bg1Release
+			} else {
+				bg2Entered.Store(true)
+			}
+		}
+		return map[string]any{"items": []any{}, "history": "h1", "from_seq": 0, "to_seq": 500, "more_after": true}, nil
+	})
+	h := withHubRoster(&Hub{}, map[string]*Machine{"m1": m}, []*Machine{m})
+	m.hub, m.cfg.ID = h, "m1"
+	link := assistantLink{h}
+	bg1Done, bg2Done, bg3Done := make(chan error, 1), make(chan error, 1), make(chan error, 1)
+	startBGCall(context.Background(), h, "m1", "s-bg-1", bg1Done)
+	<-bg1Entered
+	startBGCall(context.Background(), h, "m1", "s-bg-2", bg2Done)
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	startBGCall(cancelCtx, h, "m1", "s-bg-3", bg3Done)
+
+	imgDone := startSessionImage(h, m)
+	waitSig(t, imgEntered, "foreground session.image blocked behind backfill")
+	for _, params := range []string{
+		`{"session_id":"s-fg","after_seq":120,"limit":500,"lazy_images":true}`,
+		`{"session_id":"s-fg","after_seq":120,"lazy_images":true}`,
+		`{"session_id":"s-fg","after_seq":0,"limit":500,"lazy_images":true}`,
+	} {
+		ctx, c := context.WithTimeout(context.Background(), 2*time.Second)
+		_, err := link.deviceCallFrom(ctx, devicesOwner, assistantwire.DeviceCall{Device: "m1", Method: "session.items", Params: json.RawMessage(params)})
+		c()
+		if err != nil {
+			t.Fatalf("interactive session.items (%s) starved by session.image: %v", params, err)
+		}
+	}
 	cancel()
-	select {
-	case err := <-bg3Done:
-		if err == nil {
-			t.Fatal("cancelled waiting backfill should fail")
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("cancelled waiting backfill did not exit promptly")
+	if err := waitSig(t, bg3Done, "cancelled backfill stuck"); err == nil {
+		t.Fatal("cancelled waiting backfill must fail")
 	}
-
-	// Release bg1 while foreground is still active: bg2 must still yield until foreground finishes.
 	close(bg1Release)
-	select {
-	case err := <-errCh:
-		if err != nil {
-			t.Fatalf("bg1 failed: %v", err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("bg1 did not finish")
+	if err := waitSig(t, bg1Done, "bg1 stuck"); err != nil || bg2Entered.Load() {
+		t.Fatalf("bg1 err=%v bg2Entered=%v, want nil/false", err, bg2Entered.Load())
 	}
-	if bg2Entered.Load() {
-		t.Fatal("bg2 entered while foreground /items was still active")
+	close(imgRelease)
+	if code := waitSig(t, imgDone, "session.image stuck"); code != 200 {
+		t.Fatalf("session.image status = %d, want 200", code)
 	}
-
-	// Finish foreground; bg2 must immediately proceed and finish.
-	close(fgRelease)
-	select {
-	case code := <-fgDone:
-		if code != 200 {
-			t.Fatalf("foreground /items code = %d, want 200", code)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("foreground /items did not finish")
-	}
-	select {
-	case err := <-bg2Done:
-		if err != nil {
-			t.Fatalf("bg2 failed: %v", err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("bg2 starved after foreground finished")
-	}
-	if peak := bgPeak.Load(); peak != 1 {
-		t.Fatalf("per-machine backfill peak concurrency = %d, want 1", peak)
+	if err := waitSig(t, bg2Done, "bg2 starved"); err != nil || bgPeak.Load() != 1 {
+		t.Fatalf("bg2 err=%v peak=%d, want nil/1", err, bgPeak.Load())
 	}
 }
 
-func TestHubGlobalBackfillCapAcrossMachines(t *testing.T) {
-	var globalActive atomic.Int32
-	var globalPeak atomic.Int32
-	entered := make(chan string, 3)
-	release := make(chan struct{})
-
+func TestHubPerMachineBackfillIsolationAcrossMachines(t *testing.T) {
+	var active, peak atomic.Int32
+	entered, release := make(chan string, 3), make(chan struct{})
+	m1FGEntered, m1FGRelease := make(chan struct{}), make(chan struct{})
+	var m1Once sync.Once
 	h := withHubRoster(&Hub{}, map[string]*Machine{}, nil)
-	for _, id := range []string{"m1", "m2", "m3"} {
-		mid := id
-		m := wireNode(t, func(json.RawMessage) any {
-			cur := globalActive.Add(1)
-			for {
-				prev := globalPeak.Load()
-				if cur <= prev || globalPeak.CompareAndSwap(prev, cur) {
-					break
-				}
+	for _, mid := range []string{"m1", "m2", "m3"} {
+		id := mid
+		m := wireNodeRPC(t, func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+			if method == "session.image" && id == "m1" {
+				m1Once.Do(func() { close(m1FGEntered) })
+				<-m1FGRelease
+				return map[string]any{"data": "aGVsbG8=", "media_type": "image/png"}, nil
 			}
-			defer globalActive.Add(-1)
-			entered <- mid
+			defer recordPeak(&active, &peak)()
+			entered <- id
 			<-release
-			return map[string]any{"items": []any{}, "history": "h1", "from_seq": 0, "to_seq": 10}
+			return map[string]any{"items": []any{}, "history": "h1", "from_seq": 0, "to_seq": 10}, nil
 		})
-		m.hub = h
-		m.cfg.ID = mid
-		h.reg().AddRosterMachine(mid, m)
+		m.hub, m.cfg.ID = h, id
+		h.reg().AddRosterMachine(id, m)
 	}
-
+	fgDone := startSessionImage(h, h.reg().MachineByID("m1"))
+	waitSig(t, m1FGEntered, "m1 session.image did not enter")
 	done := make(chan error, 3)
-	for _, id := range []string{"m1", "m2", "m3"} {
-		mid := id
-		go func() {
-			_, err := assistantLink{h}.deviceCallFrom(context.Background(), devicesOwner, assistantwire.DeviceCall{
-				Device: mid,
-				Method: "session.items",
-				Params: json.RawMessage(`{"session_id":"s1","after_seq":0,"limit":500,"lazy_images":true}`),
-			})
-			done <- err
-		}()
+	startBGCall(context.Background(), h, "m2", "s1", done)
+	startBGCall(context.Background(), h, "m3", "s1", done)
+	for range 2 {
+		waitSig(t, entered, "healthy machine backfill blocked by m1 foreground read")
 	}
-
-	for range hubBackfillLimit {
-		select {
-		case <-entered:
-		case <-time.After(3 * time.Second):
-			t.Fatal("expected backfill slots to enter")
-		}
+	close(m1FGRelease)
+	if code := waitSig(t, fgDone, "m1 session.image stuck"); code != 200 {
+		t.Fatalf("m1 sessionImage = %d, want 200", code)
 	}
-	// Release all; peak must never exceed hubBackfillLimit (2).
+	startBGCall(context.Background(), h, "m1", "s1", done)
+	waitSig(t, entered, "m1 backfill blocked by m2/m3 backfills")
 	close(release)
 	for range 3 {
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatalf("backfill call failed: %v", err)
-			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("backfill call timed out")
+		if err := waitSig(t, done, "backfill timed out"); err != nil {
+			t.Fatalf("backfill failed: %v", err)
 		}
 	}
-	if peak := globalPeak.Load(); peak > hubBackfillLimit {
-		t.Fatalf("global backfill peak = %d, want <= %d", peak, hubBackfillLimit)
+	if got := peak.Load(); got != 3 {
+		t.Fatalf("cross-machine backfill peak = %d, want 3", got)
 	}
+}
+
+func TestHubPropagatesBackfillFlagToBusManager(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newTestHub(t)
+		var mu sync.Mutex
+		var got []devicewire.NodeCall
+		playManager(t, h, func(_ context.Context, busMethod string, raw json.RawMessage) (any, error) {
+			if busMethod == devicewire.MethodReadCall || busMethod == devicewire.MethodCall {
+				var nc devicewire.NodeCall
+				if err := json.Unmarshal(raw, &nc); err != nil {
+					return nil, err
+				}
+				mu.Lock()
+				got = append(got, nc)
+				mu.Unlock()
+			}
+			return map[string]any{"items": []any{}, "history": "h1", "from_seq": 0, "to_seq": 10}, nil
+		})
+		setBusNodeReady(h)
+		m := h.reg().MachineByID("m1")
+		m.peer = &busNode{h: h, id: m.cfg.ID}
+		link, params := assistantLink{h}, json.RawMessage(`{"session_id":"s1","after_seq":0,"limit":500,"lazy_images":true}`)
+		for _, bf := range []bool{false, true} {
+			if _, err := link.deviceCallFrom(context.Background(), devicesOwner, assistantwire.DeviceCall{Device: "m1", Method: "session.items", Params: params, Backfill: bf}); err != nil {
+				t.Fatalf("backfill=%v deviceCallFrom: %v", bf, err)
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(got) != 2 || got[0].Backfill || !got[1].Backfill {
+			t.Fatalf("propagated backfill flags = %+v, want [false, true]", got)
+		}
+	})
 }

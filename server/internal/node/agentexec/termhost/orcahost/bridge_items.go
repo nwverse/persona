@@ -632,7 +632,7 @@ func wholeBlock(rows []orcart.JournalItem, seq int64, id string, images map[stri
 const maxJournalImageBytes = 32 << 20
 
 // image answers session.image for a user image-ref block in Orca's journal: reads a local path or file:// URL through
-// b.local.Pictures, or decodes an inline data:image/...;base64 URL. Remote URLs and missing files return not_found.
+// b.readPictures, or decodes an inline data:image/...;base64 URL. Remote URLs and missing files return not_found.
 func (b *Bridge) image(ctx context.Context, orca, id string) (*proto.Image, error) {
 	gone := &rpc.Error{Code: "not_found", Message: "no image " + id}
 	images := map[string]orcart.JournalBlock{}
@@ -647,8 +647,8 @@ func (b *Bridge) image(ctx context.Context, orca, id string) (*proto.Image, erro
 	if img, ok := decodeDataImage(block.URL); ok {
 		return img, nil
 	}
-	if p := blockLocalPath(block); p != "" && b.local != nil {
-		if imgs := b.local.Pictures([]string{p}); len(imgs) > 0 {
+	if p := blockLocalPath(block); p != "" {
+		if imgs := b.readPictures([]string{p}); len(imgs) > 0 {
 			return &imgs[0], nil
 		}
 	}

@@ -352,6 +352,7 @@ const (
 	rtcEventClosed
 	rtcEventDataChannelDegrade
 	rtcEventDataChannelFail
+	rtcEventVideoFailed
 )
 
 type rtcPeerEvent struct {
@@ -392,6 +393,8 @@ func newRTCManager(svc *Service) *rtcManager {
 }
 
 func (m *rtcManager) bridge() screenport.PreviewInputBridge { return m.svc.bridge }
+
+func (m *rtcManager) videoBridge() screenport.PreviewVideoFrameBridge { return m.svc.videoBridge }
 
 func (m *rtcManager) timeout() time.Duration {
 	if m.svc.rtcTimeout > 0 {
@@ -671,6 +674,8 @@ type rtcPeer struct {
 	started       bool
 	pc            *webrtc.PeerConnection
 	dcs           map[string]*webrtc.DataChannel
+	video         *rtcVideoTrack
+	videoRelease  func()
 	release       func()
 	localCands    []nodeproto.PreviewRTCICECandidate
 	pendingCands  []nodeproto.PreviewRTCICECandidate
@@ -684,6 +689,7 @@ type rtcPeer struct {
 	timer    *time.Timer
 	timerC   <-chan time.Time
 	pcClosed bool
+	videoPC  *webrtc.PeerConnection
 }
 
 func newRTCPeer(mgr *rtcManager, key rtcPeerKey) *rtcPeer {
@@ -742,6 +748,10 @@ func (p *rtcPeer) Close() {
 		p.pc = nil
 		dcs := p.dcs
 		p.dcs = map[string]*webrtc.DataChannel{}
+		video := p.video
+		p.video = nil
+		videoRelease := p.videoRelease
+		p.videoRelease = nil
 		release := p.release
 		p.release = nil
 		p.mu.Unlock()
@@ -754,8 +764,14 @@ func (p *rtcPeer) Close() {
 		if pc != nil {
 			_ = pc.Close()
 		}
+		if video != nil {
+			_ = video.Close()
+		}
 		if release != nil {
 			release()
+		}
+		if videoRelease != nil {
+			videoRelease()
 		}
 		p.mgr.removePeer(p)
 		if !wasStarted {
@@ -892,6 +908,13 @@ func (p *rtcPeer) handleEvent(ev rtcPeerEvent) {
 			p.closePC()
 		}
 		p.publish(p.fsm.snapshot())
+	case rtcEventVideoFailed:
+		step := p.fsm.fail(now, string(nodeproto.PreviewRTCFallbackError))
+		if step.To == nodeproto.PreviewRTCStateDegradedCDP {
+			p.disarmTimer()
+			p.closePC()
+		}
+		p.publish(p.fsm.snapshot())
 	}
 }
 
@@ -904,6 +927,23 @@ func (p *rtcPeer) handleSignal(cmd rtcCommand) rtcReply {
 	before := p.fsm.snapshot()
 	if before.State == nodeproto.PreviewRTCStateClosed || p.isClosed() {
 		return rtcReply{err: &rpc.Error{Code: "unavailable", Message: "preview WebRTC peer is closed"}}
+	}
+	if sig.Kind == nodeproto.PreviewRTCSignalOffer &&
+		before.State != nodeproto.PreviewRTCStateDegradedCDP &&
+		rtcSignalPairFresher(sig.Epoch, sig.Generation, before.Epoch, before.Generation) &&
+		rtcOfferAcceptsVideo(sig.SDP) {
+		if err := p.startVideo(cmd.ctx); err != nil {
+			reason := nodeproto.PreviewRTCFallbackError
+			if errors.Is(err, errRTCVideoUnsupported) {
+				reason = nodeproto.PreviewRTCFallbackUnsupported
+			}
+			step := p.fsm.offer(now, sig.Epoch, sig.Generation)
+			p.fsm.fail(time.Now(), string(reason))
+			p.publish(p.fsm.snapshot())
+			snap := p.snapshot()
+			return rtcReply{result: rtcSignalResult(step.Accepted, snap, snap.Epoch, snap.Generation, "", nil)}
+		}
+		now = time.Now()
 	}
 	var step rtcFSMStep
 	switch sig.Kind {
@@ -970,12 +1010,79 @@ func (p *rtcPeer) degradeFromError(at time.Time, epoch, generation uint64) {
 	p.publish(p.fsm.snapshot())
 }
 
+func (p *rtcPeer) currentVideo() *rtcVideoTrack {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.video
+}
+
+// startVideo probes and starts the peer's preview video track and binds it to the active preview tab's frame
+// source. It is called from the peer actor before an offer is answered. Missing encoders or frame support return
+// errRTCVideoUnsupported so the peer degrades one-way to CDP; any other failure degrades with the error reason.
+func (p *rtcPeer) startVideo(ctx context.Context) error {
+	if p.isClosed() {
+		return &rpc.Error{Code: "unavailable", Message: "preview WebRTC peer is closed"}
+	}
+	if p.currentVideo() != nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	bridge := p.mgr.videoBridge()
+	if bridge == nil {
+		return errRTCVideoUnsupported
+	}
+	cfg := defaultRTCVideoConfig()
+	selection := p.mgr.svc.selectVideoEncoder(ctx, cfg)
+	if selection.Kind == rtcVideoEncoderCDP || selection.Start == nil {
+		return errRTCVideoUnsupported
+	}
+	encoder, err := selection.Start(ctx)
+	if err != nil {
+		return err
+	}
+	track, err := newRTCVideoTrack(cfg, encoder, nil, func(error) {
+		p.postEvent(rtcPeerEvent{kind: rtcEventVideoFailed, reason: string(nodeproto.PreviewRTCFallbackError)})
+	})
+	if err != nil {
+		_ = encoder.Close()
+		return err
+	}
+	release, err := bridge.BindPreviewVideoFrameSink(p.key.session, p.key.tab, func(frame screenport.PreviewVideoFrame) {
+		track.DeliverPreviewVideoFrame(frame)
+	})
+	if err != nil {
+		_ = track.Close()
+		return err
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = track.Close()
+		release()
+		return &rpc.Error{Code: "unavailable", Message: "preview WebRTC peer is closed"}
+	}
+	p.video = track
+	p.videoRelease = release
+	p.mu.Unlock()
+	return nil
+}
+
 func (p *rtcPeer) closePC() {
+	p.videoPC = nil
 	p.mu.Lock()
 	pc := p.pc
 	p.pc = nil
 	dcs := p.dcs
 	p.dcs = map[string]*webrtc.DataChannel{}
+	video := p.video
+	p.video = nil
+	videoRelease := p.videoRelease
+	p.videoRelease = nil
 	p.mu.Unlock()
 	for _, dc := range dcs {
 		if dc != nil {
@@ -984,6 +1091,12 @@ func (p *rtcPeer) closePC() {
 	}
 	if pc != nil {
 		_ = pc.Close()
+	}
+	if video != nil {
+		_ = video.Close()
+	}
+	if videoRelease != nil {
+		videoRelease()
 	}
 }
 
@@ -1037,6 +1150,12 @@ func (p *rtcPeer) applyOffer(ctx context.Context, sig nodeproto.PreviewRTCSignal
 	}
 	if err := p.flushPendingCandidates(pc); err != nil {
 		return "", nil, err
+	}
+	if video := p.currentVideo(); video != nil && p.videoPC != pc {
+		if _, err := pc.AddTrack(video.localTrack()); err != nil {
+			return "", nil, &rpc.Error{Code: "browser_failed", Message: "could not add preview WebRTC video track"}
+		}
+		p.videoPC = pc
 	}
 	answer, err := pc.CreateAnswer(nil)
 	if err != nil {

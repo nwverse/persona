@@ -1,5 +1,7 @@
 {
+  "export_too_large": "样本历史过大，无法一次下载。请用 /api/v1/assistant/health/history/samples 分页读取，沿用原来的 after 游标（默认为 0）和 types 筛选条件。如果单页过大，请调小 limit 并重试同一页。每页读取成功后，将 next 作为下一页的 after，直到 has_more 为 false。",
   "forbidden": "这个凭据不能读取或修改健康归档。",
   "invalid_query": "请检查游标、类型、时间范围和条数（1–2000）后重试。",
+  "page_too_large": "本页样本过大。请保持 after 和 types 不变，调小 limit 后重试。如果 limit 已经是 1，请停止读取，保留当前游标。",
   "unavailable": "健康归档暂时不可用，请稍后重试。"
 }

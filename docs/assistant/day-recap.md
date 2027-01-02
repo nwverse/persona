@@ -283,8 +283,9 @@ full-state `PUT /api/v1/recordings/{id}` and then grows by appends:
     the latest transcribed chunk). The hub reads the day only up to here.
   - `gaps`: `[{"from", "to", "reason"}]`, time with no text and why: the control events' `paused`, `interrupted` and
     `stopped`, `pending` (the watch still holds the audio), `lost` and `erased`. Recorded silence is not a gap. The hub
-    mends what it gets (sorts, merges overlaps, where reasons differ the gap that starts first keeps the overlap,
-    clamps to 0 and above, keeps an unknown `reason`) and never refuses it for that. Over 500 gaps it joins the closest
+    mends what it gets (sorts, merges same-reason overlaps, keeps `erased` exact over all other reasons and confirmed
+    non-`pending` intervals over speculative `pending` by splitting overlapping `pending` spans, uses first-start-wins
+    within the same precedence tier, clamps to 0 and above, keeps an unknown `reason`) and never refuses it for that. Over 500 gaps it joins the closest
     gaps of the same reason; `erased` gaps are kept exactly, never joined, and are what the recap's withdrawal reads.
 - `complete` is `true` only once the day recording is closed (the watch's `closed` applied), no gap is `pending`, and
   every chunk below `seq_count` is transcribed and appended, reported lost, or erased. A part closed early ("Parts")

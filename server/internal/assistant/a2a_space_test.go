@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -45,7 +46,9 @@ func decodeA2AEnv(t *testing.T, s *Service, from a2ahop.Ref, args map[string]any
 
 func launchSpaceSubagent(t *testing.T, s *Service, st *memA2AStore, cfg assistantwire.A2AConfig, from a2ahop.Ref, args map[string]any) (string, a2ahop.Ref) {
 	t.Helper()
-	res := spaceA2ACall(t, s, from, "a2a_send", args)
+	raw, _ := json.Marshal(args)
+	ctx := devicewire.WithSourcePermission(t.Context(), testSourcePermission(from.Session, "a2a_send", raw, "prompting"))
+	res := s.mcpCall(ctx, from.Machine, from.Session, "a2a_send", raw, false)
 	var view assistantwire.A2ATaskView
 	if res.IsError || json.Unmarshal([]byte(resultText(res)), &view) != nil {
 		t.Fatalf("launch: err=%v raw=%s", res.IsError, resultText(res))

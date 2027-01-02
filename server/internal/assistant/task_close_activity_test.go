@@ -221,10 +221,8 @@ func TestClosedTaskAgentWaitsForOwnerThenArchivesWithReason(t *testing.T) {
 			if err := s.sendToSession(ctx, "mac", row.SessionID, "Please check one more thing"); err != nil {
 				t.Fatalf("closed task conversation cannot continue: %v", err)
 			}
-			s.todos.mu.Lock()
 			old := time.Now().Add(-time.Hour)
-			s.todos.todos[todo.ID].DoneAt = &old
-			s.todos.mu.Unlock()
+			bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.DoneAt = &old })
 			seen = doneSeen{{"mac", row.SessionID}: {done: old, running: old}}
 
 			// Even an old, idle closed task stays usable while the owner is there.
@@ -257,7 +255,7 @@ func TestClosedTaskAgentWaitsForOwnerThenArchivesWithReason(t *testing.T) {
 				}
 			}
 			restarted := New(Options{Hub: ft.f, Store: func() Store { return ft.st }, Devices: ft.d, Logf: t.Logf})
-			rows, _, err := restarted.archivedSessions(ctx, "mac", nil, 0)
+			rows, _, err := restarted.archives().Sessions(ctx, "mac", nil, 0)
 			if err != nil || len(rows) != 1 || rows[0].ReadOnlyReason != want {
 				t.Fatalf("archived stop reason did not survive restart: %+v %v", rows, err)
 			}

@@ -213,6 +213,8 @@ func (d *DB) HasLegacyHealthRecords(ctx context.Context) (bool, error) {
 
 // InstallHealthAuthorityGuards idempotently installs the conditional triggers without changing lease enforcement.
 // It is safe during hot-handover probation: LEGACY remains transparent and FROZEN/CLAIMED remain SQL-enforced.
+// It runs on every start, possibly while pg_dump holds ACCESS SHARE on these tables for minutes. Replacing a trigger
+// in place waits for writers only. DROP TRIGGER, even for a name that is not there, would wait for the whole dump.
 func (d *DB) InstallHealthAuthorityGuards(ctx context.Context) error {
 	if d.sets == HubSet {
 		return errors.New("health authority requires a manager database")
@@ -223,54 +225,47 @@ func (d *DB) InstallHealthAuthorityGuards(ctx context.Context) error {
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx)) //nolint:errcheck
 	// Do not lock the authority row here. An old writer may already hold KEY SHARE while holding a table lock;
-	// waiting for FOR UPDATE before ACCESS EXCLUSIVE trigger DDL would form a lock cycle. The DDL itself serializes
+	// waiting for FOR UPDATE before the trigger DDL would form a lock cycle. The DDL itself serializes
 	// with writes, and Freeze/Claim take the authority lock in their own transactions.
 	for _, table := range healthLegacyTables {
 		if slices.Contains(healthLaterTables, table) {
 			// The names a build gave them before they were kept out of older builds' count. Dropped here, not ahead of
 			// the loop: the tables are locked in the order every build locks them.
 			for _, name := range []string{"health_authority_" + table + "_guard", "health_authority_" + table + "_truncate_guard"} {
-				if _, err := tx.Exec(ctx, `DROP TRIGGER IF EXISTS `+pgx.Identifier{name}.Sanitize()+` ON `+pgx.Identifier{table}.Sanitize()); err != nil {
+				var old bool
+				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM pg_trigger WHERE tgrelid = to_regclass($1) AND tgname = $2)`,
+					pgx.Identifier{table}.Sanitize(), name).Scan(&old); err != nil {
+					return err
+				}
+				if !old {
+					continue
+				}
+				if _, err := tx.Exec(ctx, `DROP TRIGGER `+pgx.Identifier{name}.Sanitize()+` ON `+pgx.Identifier{table}.Sanitize()); err != nil {
 					return err
 				}
 			}
 		}
 		name := pgx.Identifier{healthTriggerName(table)}.Sanitize()
 		tableName := pgx.Identifier{table}.Sanitize()
-		if _, err := tx.Exec(ctx, `DROP TRIGGER IF EXISTS `+name+` ON `+tableName); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `CREATE TRIGGER `+name+` BEFORE INSERT OR UPDATE OR DELETE ON `+tableName+
+		if _, err := tx.Exec(ctx, `CREATE OR REPLACE TRIGGER `+name+` BEFORE INSERT OR UPDATE OR DELETE ON `+tableName+
 			` FOR EACH ROW EXECUTE FUNCTION health_authority_write_guard_v3()`); err != nil {
 			return err
 		}
 		truncateName := pgx.Identifier{healthTruncateTriggerName(table)}.Sanitize()
-		if _, err := tx.Exec(ctx, `DROP TRIGGER IF EXISTS `+truncateName+` ON `+tableName); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `CREATE TRIGGER `+truncateName+` BEFORE TRUNCATE ON `+tableName+
+		if _, err := tx.Exec(ctx, `CREATE OR REPLACE TRIGGER `+truncateName+` BEFORE TRUNCATE ON `+tableName+
 			` FOR EACH STATEMENT EXECUTE FUNCTION health_authority_truncate_guard()`); err != nil {
 			return err
 		}
 	}
-	if _, err := tx.Exec(ctx, `DROP TRIGGER IF EXISTS health_authority_settings_guard ON settings`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `CREATE TRIGGER health_authority_settings_guard BEFORE INSERT OR UPDATE OR DELETE ON settings
+	if _, err := tx.Exec(ctx, `CREATE OR REPLACE TRIGGER health_authority_settings_guard BEFORE INSERT OR UPDATE OR DELETE ON settings
 		FOR EACH ROW EXECUTE FUNCTION health_authority_write_guard_v3()`); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `DROP TRIGGER IF EXISTS health_authority_settings_truncate_guard ON settings`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `CREATE TRIGGER health_authority_settings_truncate_guard BEFORE TRUNCATE ON settings
+	if _, err := tx.Exec(ctx, `CREATE OR REPLACE TRIGGER health_authority_settings_truncate_guard BEFORE TRUNCATE ON settings
 		FOR EACH STATEMENT EXECUTE FUNCTION health_authority_truncate_guard()`); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `DROP TRIGGER IF EXISTS health_authority_no_truncate ON health_authority`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `CREATE TRIGGER health_authority_no_truncate BEFORE TRUNCATE ON health_authority
+	if _, err := tx.Exec(ctx, `CREATE OR REPLACE TRIGGER health_authority_no_truncate BEFORE TRUNCATE ON health_authority
 		FOR EACH STATEMENT EXECUTE FUNCTION health_authority_no_truncate()`); err != nil {
 		return err
 	}

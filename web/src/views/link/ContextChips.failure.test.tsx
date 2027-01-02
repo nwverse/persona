@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { addContext, getContexts, newContext } from "../../lib/links";
 import { blankTask } from "../../lib/routines";
 import { splitSkillDraft } from "../../lib/skill-mentions";
 import { TaskPromptEditor } from "../assistant/TaskPromptEditor";
+import { preloadAfterPaint } from "../after-paint";
 import { Composer, type Outgoing } from "../shell/chat/Composer";
 
 vi.mock("./ContextChipList", () => { throw new Error("Failed to fetch dynamically imported module"); });
@@ -24,6 +25,7 @@ let host: HTMLDivElement;
 let root: Root;
 const caught = vi.fn();
 
+beforeAll(() => preloadAfterPaint(), 60_000); // what the composer draws of forwards suspends with the chips
 beforeEach(() => {
   caught.mockClear();
   host = document.createElement("div");

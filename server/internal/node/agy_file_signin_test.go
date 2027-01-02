@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agygeminidir"
+	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
 )
 
 // An agy the node starts from the login session stays on the token file other agy sessions use: saving a token to
@@ -162,7 +163,7 @@ func TestAgyUnifiedTokenFileSupport(t *testing.T) {
 	denyEntries := n.inboxSecretDenyEntries(true)
 	for _, name := range []string{agy.UnifiedTokenFile, agy.UnifiedSessionFile} {
 		want := filepath.Join(dataDir, name)
-		if !slices.ContainsFunc(denyEntries, func(e inboxSecretEntry) bool { return e.path == want }) {
+		if !slices.ContainsFunc(denyEntries, func(e inboxpolicy.SecretEntry) bool { return e.Path() == want }) {
 			t.Errorf("inboxSecretDenyEntries missing %s", want)
 		}
 	}

@@ -182,6 +182,8 @@
   "admission_queue_supervision": "所选电脑已多次拒绝启动此任务。任务仍在排队，会自动重试。{reason}",
   "admission_queue_waiting_supervision": "任务仍在排队等待资源，条件满足后会自动启动。{reason}",
   "irreversible_plan_owner_start": "请在计划卡片上点击「开始」，确认执行这项不可逆操作。",
+  "money_plan_owner_start": "请在计划卡片上点击「开始」，确认执行这项涉及花钱的任务。",
+  "unknown_owner_step_owner_start": "请在计划卡片上点击「开始」，确认执行这项任务。",
   "irreversible_plan_scope_changed": "修改后的计划需要重新确认。请让助手发一张新的「开始」卡。",
   "request_owner_start": "此请求有前置任务。请在任务计划卡片上批准启动。",
   "request_edit_piece": "请在计划启动前编辑现有待办的请求关系。计划不能更改这些关系。",

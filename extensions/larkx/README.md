@@ -563,3 +563,53 @@ When enabled, `larkx` injects an advisory `## Owner Perspective (Opt-In Advisory
 4. **Memory & Outbound-Style Coordination:** Optionally reference authorized `enkeep-memory` / same-chat signals and defer final phrasing polish to `outbound-style`.
 
 Isolated `guest_dm_*` turns are unaffected by `perspective_*` and retain their exact strict hub wire contract (`id`, `text`, `chat_id`, `chat_kind`, `owner`, `guest`, plus `topic_root` for groups). The 4-layer Markdown template and 4-step distillation/calibration workflow are inlined directly into [`assistant/instructions.md`](assistant/instructions.md) so installed extensions have them available at runtime.
+
+## Personal feed group filtering, Hub tag watches, and trailing debounce
+
+All three capabilities are **opt-in and off by default**, preserving existing `inbox_triage_chats`, `inbox_exclude_chats`, DM, `@mention`, and legacy `watch_source` (`delay_seconds` / immediate) rules unchanged.
+
+### Local configuration example
+
+1. **Extension (`larkx`) configuration** — configure once to follow your Feishu personal custom feed group (for example `listen`):
+
+```json
+{
+  "inbox_triage_feed_groups": ["listen"],
+  "inbox_triage_feed_groups_refresh_seconds": 300,
+  "inbox_triage_chats": ["7100000000000000001"],
+  "inbox_exclude_chats": ["7100000000000000099"]
+}
+```
+
+2. **Hub `watch_source` rule** — one standing rule matches all ordinary `group` events carrying trusted `feed_group=listen` metadata and coalesces per-chat bursts after 90 seconds of quiet into a dedicated triage session (leaving DMs, `@mention`s, and non-`listen` groups untouched):
+
+```json
+{
+  "action": "create",
+  "title": "Feishu listen groups triage",
+  "external_ref": { "provider": "lark" },
+  "kinds": ["group"],
+  "tags": { "feed_group": ["listen"] },
+  "debounce_seconds": 90,
+  "on_match": "wake",
+  "target_session_id": "<triage-session-id>",
+  "instruction": "Review the coalesced group update and triage follow-ups.",
+  "user_requested": true
+}
+```
+
+### Data source and semantics
+
+- **Data source:** `RealBackend.feed_groups` uses the pinned `LarkAgentX` SDK's existing read-only protobuf RPCs via `_api_call`: `feed.PullFeedGroupsRequest` (cmd `1020`) and `feed.PullFeedGroupItemsRequest` (cmd `1022`), paginating with `isRebuilding: true, version: 1`. Only non-default personal groups (`isDefault == false`) and non-excluded `CHAT` cards (`feedCardType == CHAT`, `exclude == false`, minus `deletedFeedGroupItems`) are admitted.
+- **Fail-closed & isolation:** Any exception, missing group entry, stalled cursor, or page-limit truncation returns `complete: false` and never widens scope (cold start stays empty; subsequent failures keep the previous complete snapshot for the same account generation). Account switches and logouts immediately clear cached memberships and discard in-flight refreshes.
+- **Precedence & tags:** `inbox_triage_feed_groups` unions with `inbox_triage_chats`, and `inbox_exclude_chats` always takes precedence. Ordinary `group` events in matched feed groups bypass mute suppression and mute auto-settlement and emit `{"key": "feed_group", "value": "<group>", "name": "<group>"}`. DMs (`dm`) and group `@mention`s (`mention`) do not receive `feed_group` tags.
+- **Hub tag matching & trailing debounce:** Hub `watch_source` matches `tags` strictly against trusted connector metadata (OR within a key, AND across distinct keys, never inferred from message text; empty `tags: {}` or empty value lists are rejected). `debounce_seconds` isolates by `(watch, provider, channel, container/chat)`, reuses the durable Postgres `assistant_external_inbox_events` queue across restarts, preserves prior links and multi-topic boundaries without cross-talk, skips settled items, bypasses debounce for DMs and `@mention`s, and keeps `delay_seconds`, `cooldown_seconds`, `run_if`, owner cards, and atomic hit dedupe intact.
+
+### Operational boundaries
+
+- **Refresh cadence:** Membership refreshes on connect, reconnect, and low-frequency background polling (`inbox_triage_feed_groups_refresh_seconds`, default 300s). Push frames (`feed.PushFeedGroupsRequest` / `feed.v1.PushFeedGroup`) are not used for real-time membership sync.
+- **Supported card types:** Only non-default personal custom groups (`isDefault == false`) and non-excluded `CHAT` cards (`feedCardType == CHAT`, `exclude == false`, minus `deletedFeedGroupItems`) are admitted; `KEYWORD` rule-based feed groups depend on what Feishu returns from `feed.PullFeedGroupItemsRequest`.
+
+### Rollback
+
+- **Runtime rollback (no code change):** Set `inbox_triage_feed_groups` back to `[]` in `larkx` config and pause or delete the tag-filtered `watch_source` rule. Existing `inbox_triage_chats`, `delay_seconds`, DM, and `@mention` behavior is unaffected.

@@ -112,7 +112,7 @@ func TestForceCloseDialogHerdrCallsIdle(t *testing.T) {
 func TestForceCloseDialogAfterUnacceptedAllowOrLostPrompt(t *testing.T) {
 	for name, setup := range map[string]func(*Node){
 		"unaccepted allow": func(n *Node) {
-			n.allowed.m = map[string]*allowWatch{sidA: {head: "Permissions"}}
+			n.ObserveDialog(sidA, n.BeginDialog(sidA, "w1:p1"), "Permissions", false)
 		},
 		"lost first prompt": func(n *Node) {
 			n.lostFirst.Set(sidA, termflow.LostDialog, time.Now())
@@ -154,7 +154,7 @@ func TestForceCloseStaleAllowNeedsCurrentDialog(t *testing.T) {
 	f.reply("session.snapshot", snapshot(nil, nil, []any{claudeAgent(sidA, proto.StatusWorking, "w1:p1", "w1:t1", "w1", "/tmp", "")}, nil))
 	f.setScreen("w1:p1", screenFixture(t, "claude-2.1.312-empty-162.txt"))
 	listSessions(t, n)
-	n.allowed.m = map[string]*allowWatch{sidA: {head: "Permissions"}}
+	n.ObserveDialog(sidA, n.BeginDialog(sidA, "w1:p1"), "Permissions", false)
 	f.reset()
 	_, err := request(t, n, "session.close", map[string]any{"session_id": sidA, "force": true})
 	if code, _ := refusalOf(t, err); code != "agent_busy" {

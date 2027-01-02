@@ -49,7 +49,8 @@ func TestAgySwarmWorkersKeepTheirCoordinatorAtWork(t *testing.T) {
 					t.Fatalf("swarm workers = %+v, want build %s", info, want)
 				}
 			} else {
-				(&RuntimeHost{reg: n.runtimes}).event(newAgyCompanion(n), "runtime.sessions", fmt.Appendf(nil,
+				h := newAgyCompanion(n)
+				newNodeTestRuntime(n, "").event(h, "runtime.sessions", fmt.Appendf(nil,
 					`{"sessions":[{"session_id":%q,"cwd":%q,"status":%q,"agy_acp_active":%s}]}`, row, home, c.status, c.report))
 			}
 			got := listed(t, n)[row].Background

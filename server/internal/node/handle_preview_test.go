@@ -9,6 +9,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	previewlocal "github.com/nwverse/persona/server/internal/node/preview/local"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 )
 
@@ -34,7 +36,7 @@ func TestPreviewStartRunsTheEntryInATab(t *testing.T) {
   {"name": "docs", "url": "http://localhost:4000/"}
 ]}`)
 	f.reply("session.snapshot", paneSnapshot(cwd))
-	if _, err := n.listPanes(context.Background()); err != nil {
+	if _, err := n.browser().ListPanes(context.Background(), n.defaultKind); err != nil {
 		t.Fatal(err)
 	}
 	f.reset()
@@ -79,13 +81,13 @@ func TestPreviewStartRunsTheEntryInATab(t *testing.T) {
 // n to tell the id from a terminal host's (no socket: nothing here calls it).
 func paseoWorkspaceOn(n *Node, id, dir string) {
 	if n.runtimes == nil {
-		n.runtimes = newRuntimeRegistry()
+		n.runtimes = newRuntimeDir()
 	}
-	h := n.runtimes.add(nil)
-	h.mu.Lock()
-	h.ready, h.hello.Runtime, h.hello.Caps.Workspaces = true, paseoRuntimeID, true
-	h.workspaces = []runtimeWorkspace{{ID: id, Cwd: dir, Kind: workspaceCheckout}}
-	h.mu.Unlock()
+	h := n.runtimes.Open(runtimeowner.OpenConn{})
+	hello := runtimewire.Hello{Runtime: paseoRuntimeID}
+	hello.Caps.Workspaces = true
+	_, _, _ = n.runtimes.RegisterHello(h, hello, nil, nil)
+	n.runtimes.SetWorkspaces(h, []runtimeowner.Workspace{runtimeowner.NewWorkspace(id, dir, runtimeowner.WorkspaceCheckout)})
 }
 
 // herdrSpaces is herdr with workspace w1 in other and w2 in proj, as the layout (session.snapshot) and as the list the
@@ -110,7 +112,7 @@ func TestPreviewStartForARuntimeSessionRunsWhereItsFolderIs(t *testing.T) {
 	writeLaunch(t, cwd, `{"configurations": [{"name": "web", "runtimeExecutable": "npm", "runtimeArgs": ["run", "dev"], "port": 5173}]}`)
 	paseoWorkspaceOn(n, "wks_1", cwd)
 	herdrSpaces(f, other, cwd)
-	if _, err := n.listPanes(context.Background()); err != nil {
+	if _, err := n.browser().ListPanes(context.Background(), n.defaultKind); err != nil {
 		t.Fatal(err)
 	}
 	f.reset()

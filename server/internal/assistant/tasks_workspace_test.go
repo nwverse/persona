@@ -178,9 +178,7 @@ func TestTaskWorkspaceOwnershipIsMachineLocalAndOnlyActiveLinks(t *testing.T) {
 	if id, _, _ := s.WorkspaceOccupant(ctx, "box", "/code/app/", "", false); id == "" {
 		t.Fatal("active canonical path was not occupied")
 	}
-	s.todos.mu.Lock()
-	s.todos.todos[owner.ID].Agents[0].ReleasedAt = &owner.CreatedAt
-	s.todos.mu.Unlock()
+	bookReleaseFirstAgent(s, owner.ID)
 	if id, _, _ := s.WorkspaceOccupant(ctx, "box", "/code/app", "", false); id != "" {
 		t.Fatal("released task still occupies the checkout")
 	}

@@ -4,6 +4,8 @@ package hubedge
 
 import (
 	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -78,6 +80,49 @@ func TestRefreshEdgeFailedExecReopensRouteAndControl(t *testing.T) {
 	}
 	if got := getBody(t, te.url+"/refresh?confirm=1"); !strings.Contains(got, "no new confirmed executable") || attempts.Load() != 1 {
 		t.Fatalf("repeat refresh: %q, exec attempts = %d", got, attempts.Load())
+	}
+	te.waitFor("v2")
+}
+
+// A client that lost its network never closes its end. Its relay may linger for halfCloseLinger, while every other client
+// waits for the replacement. The new program does not start here, so the edge serves again as it was.
+func TestRefreshEdgeDoesNotWaitForAStaleConnection(t *testing.T) {
+	stopped := make(chan time.Time, 1)
+	var path string
+	te := startEdge(t, "v2", func(options *Options) {
+		path = options.Binary
+		options.AdmitSwitch = func(Msg) error { return nil }
+		options.ExecEdge = func(string, []*os.File) error {
+			stopped <- time.Now()
+			return errors.New("it does not start")
+		}
+	})
+	image, err := os.ReadFile(path)
+	requireNoError(t, err)
+	requireNoError(t, os.WriteFile(path+".new", image, 0755))
+	requireNoError(t, os.Rename(path+".new", path))
+	control := filepath.Join(filepath.Dir(path), "control.sock")
+	_, err = command(control, Msg{T: MsgSwitch, Kind: KindUpdate, Binary: path, Expect: 2}, 15*time.Second, nil)
+	requireNoError(t, err)
+	before, err := Status(control)
+	requireNoError(t, err)
+
+	stale, err := net.Dial("tcp", strings.TrimPrefix(te.url, "http://"))
+	requireNoError(t, err)
+	defer stale.Close()
+	_, err = io.WriteString(stale, "GET /pid HTTP/1.1\r\nHost: edge\r\n\r\n")
+	requireNoError(t, err)
+	_, err = stale.Read(make([]byte, 1))
+	requireNoError(t, err)
+
+	began := time.Now()
+	_, _ = te.get("/refresh?confirm=1")
+	if took := receiveWithin(t, stopped, 15*time.Second, "the edge did not get to the new program").Sub(began); took > halfCloseLinger/2 {
+		t.Errorf("one stale connection held every client for %s", took)
+	}
+	after := waitStatus(t, control, func(status Msg) bool { return status.PID != before.PID && !status.Held }, "serving again")
+	if after.Edge != before.Edge || after.Build != before.Build {
+		t.Fatalf("before %+v, after %+v", before, after)
 	}
 	te.waitFor("v2")
 }

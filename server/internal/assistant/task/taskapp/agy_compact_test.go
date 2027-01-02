@@ -1,8 +1,9 @@
 package taskapp
 
 import (
-	"github.com/nwverse/persona/server/internal/proto"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestIdleAgyCompactIsLiveOnly(t *testing.T) {

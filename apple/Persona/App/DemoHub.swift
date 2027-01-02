@@ -405,6 +405,14 @@ final class DemoHub {
             var a = data["assistant"]?.object ?? [:]
             a["default_permission_mode"] = a["default_permission_mode"] ?? "default"
             a["agent_card_supervision"] = a["agent_card_supervision"] ?? "main_only"
+            if a["permission_policy"] == nil {
+                let policy = PermissionPolicy.preset(.developerVelocity)!
+                let projection = PermissionPolicyProjection(preset: .developerVelocity, policy: policy)
+                if let value = try? JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(projection)) {
+                    a["permission_policy"] = value
+                    a["permission_migration"] = Self.demoExplicitMigration
+                }
+            }
             // ?space=health lists the health space's own (docs/assistant/health.md); the plain list never holds them.
             let space = q["space"] ?? ""
             a["conversations"] = .array(sessions.filter { $0["assistant"]?.bool == true && ($0["space"]?.string ?? "") == space })
@@ -582,6 +590,58 @@ final class DemoHub {
         }
     }
 
+    private static let demoExplicitMigration: JSONValue = .object([
+        "source": .string("explicit_policy"),
+        "legacy_mixed": .bool(false),
+        "reconciliation_required": .bool(false),
+    ])
+
+    private func demoMatchingPreset(_ policy: PermissionPolicy) -> PermissionPreset {
+        for preset in PermissionPreset.selectable {
+            if let candidate = PermissionPolicy.preset(preset), candidate == policy { return preset }
+        }
+        return .custom
+    }
+
+    private func demoPolicyEscalates(_ current: PermissionPolicy, _ next: PermissionPolicy) -> Bool {
+        func workspaceRank(_ t: PermissionWorkspaceTier) -> Int { t == .autoEdit ? 1 : t == .fullAccess ? 2 : 0 }
+        func automationRank(_ t: PermissionAutomationTier) -> Int { t == .ruleAllowlist ? 1 : t == .fullDelegation ? 2 : 0 }
+        func externalRank(_ t: PermissionExternalTier) -> Int { t == .readOnlyDraft ? 1 : t == .allowlisted ? 2 : t == .fullDelegation ? 3 : 0 }
+        func personalRank(_ t: PermissionPersonalTier) -> Int { t == .askEveryTime ? 1 : t == .autoWithinScope ? 2 : t == .fullDelegation ? 3 : 0 }
+        func credentialRank(_ t: PermissionCredentialTier) -> Int { t == .ownerIsolatedOnly ? 1 : t == .managedVaultAutoFill ? 2 : t == .fullDelegation ? 3 : 0 }
+        if workspaceRank(next.workspace.tier) > workspaceRank(current.workspace.tier) { return true }
+        if current.workspace.confirmHighRiskChanges && !next.workspace.confirmHighRiskChanges { return true }
+        if automationRank(next.trigger.automationTier) > automationRank(current.trigger.automationTier) { return true }
+        if externalRank(next.trigger.externalTier) > externalRank(current.trigger.externalTier) { return true }
+        let currentRules = current.trigger.automationRules ?? []
+        if (next.trigger.automationRules ?? []).contains(where: { !currentRules.contains($0) }) { return true }
+        let currentActions = current.trigger.externalAllowedActions ?? []
+        if (next.trigger.externalAllowedActions ?? []).contains(where: { !currentActions.contains($0) }) { return true }
+        let personalPairs = [
+            (current.personal.moneySpending, next.personal.moneySpending),
+            (current.personal.healthPrivacy, next.personal.healthPrivacy),
+            (current.personal.speakingAsOwner, next.personal.speakingAsOwner),
+        ]
+        for (before, after) in personalPairs {
+            if personalRank(after.tier) > personalRank(before.tier) { return true }
+            if after.tier == .autoWithinScope, before.tier == .autoWithinScope, after.scope != before.scope { return true }
+        }
+        let credentialPairs = [
+            (current.credentials.passwordsLogin, next.credentials.passwordsLogin),
+            (current.credentials.secondFactor, next.credentials.secondFactor),
+            (current.credentials.devicePhysicalLock, next.credentials.devicePhysicalLock),
+            (current.credentials.policySettingsMutation, next.credentials.policySettingsMutation),
+        ]
+        for (before, after) in credentialPairs {
+            if credentialRank(after.tier) > credentialRank(before.tier) { return true }
+            if after.tier == .managedVaultAutoFill, before.tier == .managedVaultAutoFill {
+                let existing = before.allowedVaultTargets ?? []
+                if (after.allowedVaultTargets ?? []).contains(where: { !existing.contains($0) }) { return true }
+            }
+        }
+        return false
+    }
+
     private func change(_ method: String, _ p: [String], _ body: JSONValue) throws -> JSONValue {
         if p.count == 3, p[0] == "model-config", p[1] == "purposes", method == "PATCH" {
             let id = p[2]
@@ -597,6 +657,58 @@ final class DemoHub {
             return try get(p, [:])
         }
         if p == ["assistant"], method == "PUT", let obj = body.object {
+            if let rawPolicy = obj["permission_policy"] {
+                guard obj.keys.allSatisfy({ $0 == "permission_policy" || $0 == "confirm_autonomous" }) else {
+                    throw APIError(status: 400, message: "permission_policy cannot be combined with legacy permission fields")
+                }
+                var assistant = data["assistant"]?.object ?? [:]
+                let currentPolicy: PermissionPolicy
+                if let existing = assistant["permission_policy"],
+                   let existingData = try? JSONEncoder().encode(existing),
+                   let decoded = try? JSONDecoder().decode(PermissionPolicyProjection.self, from: existingData) {
+                    currentPolicy = decoded.policy
+                } else {
+                    currentPolicy = PermissionPolicy.preset(.developerVelocity)!
+                }
+                let next: PermissionPolicy
+                if let presetRaw = rawPolicy["preset"]?.string {
+                    guard rawPolicy.object?.count == 1, let preset = PermissionPreset.selectable.first(where: { $0.rawValue == presetRaw }),
+                          let policy = PermissionPolicy.preset(preset) else {
+                        throw APIError(status: 400, message: "permission_policy preset is not selectable")
+                    }
+                    next = policy
+                } else {
+                    guard let rawData = try? JSONEncoder().encode(rawPolicy),
+                          let policy = try? JSONDecoder().decode(PermissionPolicy.self, from: rawData) else {
+                        throw APIError(status: 400, message: "invalid permission_policy")
+                    }
+                    next = policy
+                }
+                if demoPolicyEscalates(currentPolicy, next), obj["confirm_autonomous"]?.bool != true {
+                    throw APIError(status: 400, message: String(localized: "This change widens access. Confirm to save it. [Agent Permissions]"),
+                                   fields: ["code": "permission_policy_confirmation_required"])
+                }
+                let projection = PermissionPolicyProjection(preset: demoMatchingPreset(next), policy: next)
+                if let value = try? JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(projection)) {
+                    assistant["permission_policy"] = value
+                }
+                assistant["permission_migration"] = Self.demoExplicitMigration
+                let tier: UnifiedPermissionTier
+                switch next.workspace.tier {
+                case .autoEdit: tier = .acceptEdits
+                case .fullAccess: tier = .bypassPermissions
+                default: tier = .default
+                }
+                assistant["permission_tier"] = .string(tier.rawValue)
+                assistant["permission_tier_explicit"] = .bool(true)
+                assistant["permission_tiers"] = .array(UnifiedPermissionTier.canonicalOrder.map { .string($0.rawValue) })
+                assistant["default_permission_mode"] = .string(tier.rawValue)
+                assistant["orchestration_policy"] = .string(tier == .bypassPermissions ? "autonomous" : "guided")
+                assistant["auto_approve_reversible_settings"] = .bool(tier == .auto || tier == .bypassPermissions)
+                assistant["park_watch_auto_approve"] = .bool(tier == .bypassPermissions)
+                data["assistant"] = .object(assistant)
+                return try get(p, [:])
+            }
             if obj.count == 1, let mode = obj["default_permission_mode"]?.string {
                 var assistant = data["assistant"]?.object ?? [:]
                 assistant["default_permission_mode"] = .string(mode)
@@ -618,6 +730,22 @@ final class DemoHub {
                 assistant["orchestration_policy"] = .string(tier == .bypassPermissions ? "autonomous" : "guided")
                 assistant["auto_approve_reversible_settings"] = .bool(tier == .auto || tier == .bypassPermissions)
                 assistant["park_watch_auto_approve"] = .bool(tier == .bypassPermissions)
+                var policy = PermissionPolicy.preset(.developerVelocity)!
+                switch tier {
+                case .default:
+                    policy.workspace.tier = .askEveryTime
+                    policy.workspace.confirmHighRiskChanges = true
+                case .acceptEdits, .auto:
+                    policy.workspace.tier = .autoEdit
+                    policy.workspace.confirmHighRiskChanges = true
+                case .bypassPermissions:
+                    policy.workspace.tier = .fullAccess
+                }
+                let projection = PermissionPolicyProjection(preset: demoMatchingPreset(policy), policy: policy)
+                if let value = try? JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(projection)) {
+                    assistant["permission_policy"] = value
+                    assistant["permission_migration"] = Self.demoExplicitMigration
+                }
                 data["assistant"] = .object(assistant)
                 return try get(p, [:])
             }

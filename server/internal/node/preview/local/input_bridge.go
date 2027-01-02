@@ -33,10 +33,16 @@ type previewTabBinding struct {
 type previewInputBridge struct {
 	mu   sync.Mutex
 	tabs map[previewTabKey]*previewTabBinding
+	// videoSinks maps each active tab to the frame sinks bound by WebRTC video tracks (preview_video.go).
+	videoSinks map[previewTabKey]map[uint64]func(nodeproto.PreviewVideoFrame)
+	nextVideo  uint64
 }
 
 func newPreviewInputBridge() *previewInputBridge {
-	return &previewInputBridge{tabs: map[previewTabKey]*previewTabBinding{}}
+	return &previewInputBridge{
+		tabs:       map[previewTabKey]*previewTabBinding{},
+		videoSinks: map[previewTabKey]map[uint64]func(nodeproto.PreviewVideoFrame){},
+	}
 }
 
 func (b *previewInputBridge) registerPreviewTab(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID, t *previewTab) error {
@@ -64,6 +70,7 @@ func (b *previewInputBridge) unregisterPreviewTab(session nodeproto.PreviewSessi
 		return
 	}
 	delete(b.tabs, key)
+	delete(b.videoSinks, key)
 	closers := make([]func(), 0, len(binding.closers))
 	for _, closer := range binding.closers {
 		closers = append(closers, closer)

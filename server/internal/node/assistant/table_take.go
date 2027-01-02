@@ -9,7 +9,7 @@ import (
 )
 
 // takeLocked removes p from the conversation and provisional-key indexes and retires its runner. The caller holds the
-// owner mutex and the Node mutex; a re-verification caller additionally holds p.mu, and c.mu while p.cx is used. It must
+// owner mutex. A caller checking turn state also holds p.mu and, for a Codex turn, c.mu. It must
 // not call a Process method that takes p.mu again: use p.id and the *Locked checks instead.
 func (o *Owner) takeLocked(p *Process) {
 	if p == nil {
@@ -46,23 +46,6 @@ func (o *Owner) TakeWarmOverflowHeal(id string, p *Process) bool {
 	}
 	o.takeLocked(p)
 	return true
-}
-
-// TakeUnlessTurning removes conversation id's process and returns it, nil for none. busy: a turn runs, so it stays. The
-// caller holds Node.mu.
-func (o *Owner) TakeUnlessTurning(id string) (p *Process, busy bool) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if p = o.bySession[id]; p == nil {
-		return nil, false
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.Alive() && p.busy {
-		return nil, true
-	}
-	o.takeLocked(p)
-	return p, false
 }
 
 // DetachForRestart re-verifies the restart conditions and removes p while p.mu (and c.mu for a Codex connection) is

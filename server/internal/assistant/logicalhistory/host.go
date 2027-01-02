@@ -14,6 +14,8 @@ package logicalhistory
 import (
 	"context"
 	"encoding/json"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory/contextbudget"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
@@ -23,7 +25,6 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"time"
 )
 
 // Host is what logical history takes from the rest of the assistant: the platform's base and routes, and what it asks

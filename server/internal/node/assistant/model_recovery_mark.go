@@ -10,8 +10,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// W122ModelSession is what a session's record says of its model, for the marks and the route failures.
-type W122ModelSession struct {
+// ModelSession is what a session's record says of its model, for the marks and the route failures.
+type ModelSession struct {
 	found             bool
 	protected         bool
 	launcher          string
@@ -19,22 +19,22 @@ type W122ModelSession struct {
 	recovery          *proto.ModelRecovery
 }
 
-// W122NewModelSession is the record of one session. main and followsSetting: whose conversation it is; the main one and
+// NewModelSession is the record of one session. main and followsSetting: whose conversation it is; the main one and
 // the leaders' are protected.
-func W122NewModelSession(found, main, followsSetting bool, launcher string, modelFromRecovery bool, recovery *proto.ModelRecovery) W122ModelSession {
-	return W122ModelSession{found: found, protected: W122ProtectedState(found, main, followsSetting), launcher: launcher,
+func NewModelSession(found, main, followsSetting bool, launcher string, modelFromRecovery bool, recovery *proto.ModelRecovery) ModelSession {
+	return ModelSession{found: found, protected: ProtectedState(found, main, followsSetting), launcher: launcher,
 		modelFromRecovery: modelFromRecovery, recovery: recovery}
 }
 
-func (s W122ModelSession) Found() bool                    { return s.found }
-func (s W122ModelSession) Launcher() string               { return s.launcher }
-func (s W122ModelSession) ModelFromRecovery() bool        { return s.modelFromRecovery }
-func (s W122ModelSession) Recovery() *proto.ModelRecovery { return s.recovery }
+func (s ModelSession) Found() bool                    { return s.found }
+func (s ModelSession) Launcher() string               { return s.launcher }
+func (s ModelSession) ModelFromRecovery() bool        { return s.modelFromRecovery }
+func (s ModelSession) Recovery() *proto.ModelRecovery { return s.recovery }
 
 // MarkRecords is the persisted side of the owner's immutable recovery markers.
 type MarkRecords interface {
-	ModelSession(id string) W122ModelSession
-	ModelSessions() map[string]W122ModelSession
+	ModelSession(id string) ModelSession
+	ModelSessions() map[string]ModelSession
 	KeepMark(id string, r *proto.ModelRecovery)
 	MarksChanged()
 }
@@ -92,7 +92,7 @@ func (o *Owner) ReleaseMark(d MarkRecords, id, configured string) bool {
 	return o.releaseMarkLocked(st, id, configured)
 }
 
-func (o *Owner) releaseMarkLocked(st W122ModelSession, id, configured string) bool {
+func (o *Owner) releaseMarkLocked(st ModelSession, id, configured string) bool {
 	marker := o.markerLocked(id, st.recovery)
 	launcher := st.launcher
 	if marker != nil && marker.Choice != nil && marker.Choice.Launcher != "" {
@@ -171,9 +171,9 @@ func (o *Owner) ShowMark(d MarkRecords, s *proto.Session) {
 	}
 }
 
-// W122ResolvedModel returns the concrete gateway identity of an alias for the
+// ResolvedModel returns the concrete gateway identity of an alias for the
 // launcher, or the model itself when the catalog does not resolve it.
-func W122ResolvedModel(list proto.LauncherModels, model string) string {
+func ResolvedModel(list proto.LauncherModels, model string) string {
 	if r := assistantrecovery.ResolvedDefault(list, model); r != "" {
 		return r
 	}

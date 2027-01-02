@@ -5,6 +5,7 @@
 import { useSyncExternalStore } from "react";
 import { ALWAYS_SHOWN, getOverviewPrefs, isSection, keep, listeners, overviewKept, revision, SECTIONS, sectionsLocal, told, type OverviewRun, type ArrangedCard } from "./overview-cards";
 import type { ArrangedItem, OverviewCard, OverviewEntry, SectionId } from "./overview-cards";
+import { notifyOverviewSaved } from "./start-page";
 
 const DEFAULT_SECTIONS: readonly SectionId[] = ["computers", "tokens", "knowledge", "persona"];
 
@@ -65,7 +66,8 @@ export const overviewRevision = () => revision;
 /** Keeps `list` as the arrangement and sends it to the hub (none: the cards as they always were). */
 export function saveOverview(list: OverviewEntry[]) {
   keep(list);
-  told?.(list);
+  if (told) told(list);
+  else notifyOverviewSaved();
 }
 
 const subscribe = (l: () => void) => {

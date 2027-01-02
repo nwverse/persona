@@ -23,24 +23,22 @@ func TestTodoBlockerReadinessRejectsUnavailablePrerequisites(t *testing.T) {
 	at := time.Now().UTC()
 	for _, tc := range []struct {
 		name      string
-		upstream  *Todo
+		upstream  *todobook.Todo
 		satisfied bool
 	}{
 		{name: "missing"},
-		{name: "cancelled", upstream: &Todo{DoneAt: &at, DoneBy: db.DoneByCancelled}},
-		{name: "legacy review cancellation", upstream: &Todo{DoneAt: &at, DoneBy: db.DoneByReview,
-			Supervision: &Supervision{State: todobook.ReviewCancelled}}},
-		{name: "failed start", upstream: &Todo{DoneAt: &at, StartError: "Launcher failed"}},
-		{name: "ordinary completion", upstream: &Todo{DoneAt: &at}, satisfied: true},
+		{name: "cancelled", upstream: &todobook.Todo{DoneAt: &at, DoneBy: db.DoneByCancelled}},
+		{name: "legacy review cancellation", upstream: &todobook.Todo{DoneAt: &at, DoneBy: db.DoneByReview,
+			Supervision: &todobook.Supervision{State: todobook.ReviewCancelled}}},
+		{name: "failed start", upstream: &todobook.Todo{DoneAt: &at, StartError: "Launcher failed"}},
+		{name: "ordinary completion", upstream: &todobook.Todo{DoneAt: &at}, satisfied: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const sourceID = "prerequisite"
 			if tc.upstream != nil {
 				upstream := *tc.upstream
 				upstream.ID = sourceID
-				s.todos.mu.Lock()
-				s.todos.todos[sourceID] = &upstream
-				s.todos.mu.Unlock()
+				putTodoAt(s, sourceID, upstream)
 			}
 			for _, legacy := range []bool{false, true} {
 				edge := db.TodoBlockerRow{ID: "edge", TodoID: candidate.ID, Kind: topology.TodoDone,
@@ -123,9 +121,7 @@ func TestTodosV2BlockersExternalPRAutoWakeAndSharedAggregation(t *testing.T) {
 
 	// Once prereq finishes, full sweep resolves blk_b_dep and wakes todoB.
 	doneNow := time.Now().UTC()
-	s.todos.mu.Lock()
-	s.todos.todos[prereq.ID].DoneAt = &doneNow
-	s.todos.mu.Unlock()
+	bookEditRow(s, prereq.ID, func(t *todobook.Todo) { t.DoneAt = &doneNow })
 	sum3, err := s.reconcilePersistedTodoBlockers(ctx, "")
 	if err != nil {
 		t.Fatalf("reconcile prereq done: %v", err)

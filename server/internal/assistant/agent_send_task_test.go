@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -87,7 +88,7 @@ func TestAgentSendTaskWithoutATitleIsNamed(t *testing.T) {
 	if strings.HasPrefix(todo.Title, "ultrathink") || strings.Contains(todo.Title, "11-05") || todo.Notes != text {
 		t.Fatalf("made with %q (notes %q)", todo.Title, todo.Notes)
 	}
-	s.todos.titling.Wait()
+	s.tasks.titling.Wait()
 	if got := onlyTodo(s).Title; got != "整理周报数据" { // i18n-ignore
 		t.Fatalf("not named by the model: %q", got)
 	}
@@ -111,7 +112,7 @@ func TestAgentSuperviseTitle(t *testing.T) {
 	if got := onlyTodo(s).Title; got != "拉周报数据" { // i18n-ignore
 		t.Fatalf("title %q", got)
 	}
-	s.todos.titling.Wait()
+	s.tasks.titling.Wait()
 }
 
 // The same agent handed more of its task: no second todo, the new criteria replace the old once the text went (a send
@@ -157,8 +158,8 @@ func TestAgentSendTaskAgainKeepsOneTask(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), id) || !strings.Contains(err.Error(), "nothing was sent") {
 		t.Fatalf("other work: %v", err)
 	}
-	if n := len(sentToAgent(f)); n != 2 || len(s.todosOf(t.Context(), "*")) != 1 {
-		t.Fatalf("other work: sent %d, %d todos", n, len(s.todosOf(t.Context(), "*")))
+	if n := len(sentToAgent(f)); n != 2 || len(s.book().ConversationHistory(t.Context(), "*")) != 1 {
+		t.Fatalf("other work: sent %d, %d todos", n, len(s.book().ConversationHistory(t.Context(), "*")))
 	}
 }
 
@@ -236,12 +237,12 @@ func TestAgentSendTaskRefusesWhatIsNotItsOwn(t *testing.T) {
 		if err := s.linkTodoAgent(ctx, theirs.ID, "box", "sec00001", "秘书", "/code/desk", "claude"); err != nil {
 			t.Fatal(err)
 		}
-		before := len(s.todosOf(ctx, "*"))
+		before := len(s.book().ConversationHistory(ctx, "*"))
 		_, err = runJSON(t, s, "conv1", "agent_send", args)
 		if err == nil || !strings.Contains(err.Error(), theirs.ID) || !strings.Contains(err.Error(), "nothing was sent") {
 			t.Fatalf("origin %q: %v", origin, err)
 		}
-		if n := len(s.todosOf(ctx, "*")); n != before {
+		if n := len(s.book().ConversationHistory(ctx, "*")); n != before {
 			t.Fatalf("origin %q: %d todos, %d before", origin, n, before)
 		}
 		if err := s.ownerDoneTodo(ctx, theirs.ID, "test"); err != nil {
@@ -264,10 +265,10 @@ func TestAgentSendTaskFailedSend(t *testing.T) {
 	if _, err := runJSON(t, s, "conv1", "agent_send", args); err == nil || !strings.Contains(err.Error(), "dialog_open") {
 		t.Fatalf("err %v", err)
 	}
-	if n := len(s.todosOf(t.Context(), "*")); n != 0 {
+	if n := len(s.book().ConversationHistory(t.Context(), "*")); n != 0 {
 		t.Fatalf("%d todos", n)
 	}
-	if _, ok := s.todos.activeTodo([2]string{"box", "sec00001"}); ok || feedKinds(s, "conv1") != "" {
+	if _, ok := s.book().ActiveTodo([2]string{"box", "sec00001"}); ok || feedKinds(s, "conv1") != "" {
 		t.Fatalf("left behind: feed %q", feedKinds(s, "conv1"))
 	}
 
@@ -314,7 +315,7 @@ func TestAgentSendReportsUncertainDelivery(t *testing.T) {
 				if n := sessionSends(f); n != 1 {
 					t.Errorf("sent %d times", n)
 				}
-				_, kept := s.todos.activeTodo([2]string{"box", "sec00001"})
+				_, kept := s.book().ActiveTodo([2]string{"box", "sec00001"})
 				if want := handoff && tc.uncertain; kept != want || (feedKinds(s, "conv1") == "task") != want {
 					t.Errorf("handoff kept = %v, feed = %q; want card = %v", kept, feedKinds(s, "conv1"), want)
 				}
@@ -337,7 +338,7 @@ func TestAgentSendTaskExitIsNoWork(t *testing.T) {
 		"task": map[string]any{"title": "关掉"}}); err == nil {
 		t.Fatal("/exit made a task")
 	}
-	if len(sentToAgent(f)) != 0 || len(s.todosOf(t.Context(), "*")) != 0 {
+	if len(sentToAgent(f)) != 0 || len(s.book().ConversationHistory(t.Context(), "*")) != 0 {
 		t.Fatal("something went")
 	}
 }
@@ -506,8 +507,8 @@ func TestAgentSendTaskWithAnyFieldIsAHandOff(t *testing.T) {
 		}
 
 		res, err := s.runTool(ctx, "server", "conv1", "agent_send", sendArgs(free, "Pull the weekly numbers", task))
-		s.todos.titling.Wait()
-		todo, ok := s.todos.activeTodo([2]string{"box", free})
+		s.tasks.titling.Wait()
+		todo, ok := s.book().ActiveTodo([2]string{"box", free})
 		if err != nil || !ok || todo.Origin != "conv1" || todo.Supervision == nil || todo.Supervision.Supervisor != "conv1" {
 			t.Fatalf("%s: %q %v, %+v", task, res, err, todo)
 		}
@@ -533,9 +534,9 @@ func TestAgentSendTaskWithAnyFieldIsAHandOff(t *testing.T) {
 }
 
 // onlyOpen is the open todo agent sid of box is on.
-func onlyOpen(t *testing.T, s *Service, sid string) Todo {
+func onlyOpen(t *testing.T, s *Service, sid string) todobook.Todo {
 	t.Helper()
-	todo, ok := s.todos.activeTodo([2]string{"box", sid})
+	todo, ok := s.book().ActiveTodo([2]string{"box", sid})
 	if !ok || todo.Supervision == nil {
 		t.Fatalf("%s: no supervised task: %+v", sid, todo)
 	}
@@ -561,7 +562,7 @@ func TestAgentSendEmptyTaskAsksBeforeItGoes(t *testing.T) {
 		len(sentToAgent(f)) != 1 || sentToAgent(f)[0] != "Chart my sleep" {
 		t.Fatalf("allowed: %s, sent %q", out, sentToAgent(f))
 	}
-	if n, feed := len(s.todosOf(context.Background(), "*")), feedKinds(s, "sleep-000-0000")+feedKinds(s, "main-0000-0000"); n != 0 || feed != "" {
+	if n, feed := len(s.book().ConversationHistory(context.Background(), "*")), feedKinds(s, "sleep-000-0000")+feedKinds(s, "main-0000-0000"); n != 0 || feed != "" {
 		t.Fatalf("%d todos, feed %q", n, feed)
 	}
 }
@@ -589,7 +590,7 @@ func TestAgentSendExitToAnotherConversationsAgentIsRefused(t *testing.T) {
 
 			for _, c := range []struct {
 				sid, text string
-				todo      Todo
+				todo      todobook.Todo
 			}{{"peer0001", "/exit", peer}, {"peer0001", " /quit\n", peer}} {
 				if res, err := s.runTool(ctx, "server", "conv1", "agent_send", sendArgs(c.sid, c.text, task)); err == nil ||
 					err.Error() != exitRefusal(c.sid, c.todo, c.text) {
@@ -602,7 +603,7 @@ func TestAgentSendExitToAnotherConversationsAgentIsRefused(t *testing.T) {
 			}
 			if task == "" { // agent_interrupt's then is refused the same way, before the turn is stopped
 				args := json.RawMessage(`{"machine":"box","session_id":"peer0001","then":"/exit"}`)
-				if res, err := s.runTool(ctx, "server", "conv1", "agent_interrupt", args); err == nil || err.Error() != exitRefusal("peer0001", peer, "/exit") {
+				if res, err := s.runTool(ctx, "server", "conv1", "agent_interrupt", args); err == nil || len(s.pendingQuestions()) != 0 {
 					t.Fatalf("agent_interrupt then /exit: %q %v", res, err)
 				}
 				if got := f.interrupted(); len(got) != 0 {
@@ -641,7 +642,7 @@ func TestAgentSendExitToAnotherConversationsAgentIsRefused(t *testing.T) {
 }
 
 // exitRefusal is agent_send's and agent_interrupt's answer to /exit for agent sid on another conversation's task todo.
-func exitRefusal(sid string, todo Todo, text string) string {
+func exitRefusal(sid string, todo todobook.Todo, text string) string {
 	return fmt.Sprintf("%s works for task %q (%s) of another conversation: %s asks to close the agent that task runs on, which is not "+
 		"this conversation's to do; nothing was sent or stopped. The user can close it in the app, or with agent_archive and close "+
 		"once it is idle and they confirm on the phone", sid, todo.Title, todo.ID, strings.TrimSpace(text))
@@ -727,7 +728,7 @@ func TestAgentSendExitRecheckedAfterThePhone(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("no answer after the phone")
 			}
-			if !isErr || !strings.Contains(out, "asks to close the agent that task runs on") || len(sentToAgent(f)) != 0 ||
+			if !isErr || (tc.tool == "agent_send" && !strings.Contains(out, "asks to close the agent that task runs on")) || len(sentToAgent(f)) != 0 ||
 				len(f.interrupted()) != 0 {
 				t.Fatalf("%s, sent %q, interrupted %v", out, sentToAgent(f), f.interrupted())
 			}

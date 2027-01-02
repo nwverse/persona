@@ -206,13 +206,6 @@ func (a2Host) Sessions(context.Context, bool) []proto.Session    { return nil }
 func (a2Host) AgentCwd(context.Context, string, string) (string, bool) {
 	return "", false
 }
-func (a2Host) DesktopLauncher(string) bool { return false }
-func (a2Host) StartSession(context.Context, json.RawMessage) (*proto.Session, any, error) {
-	return nil, nil, nil
-}
-func (a2Host) GitCall(context.Context, string, json.RawMessage) (any, error) {
-	return nil, nil
-}
 func (a2Host) LocalStatus(context.Context, string) (proto.WorktreeStatus, error) {
 	return proto.WorktreeStatus{}, nil
 }
@@ -220,8 +213,6 @@ func (a2Host) RemoveWorktree(context.Context, string) (proto.WorktreeRemoved, er
 	return proto.WorktreeRemoved{}, nil
 }
 func (a2Host) WorktreeOpened(context.Context, host.Host, *host.Created) {}
-func (a2Host) Unsupported(host.Host) error                              { return nil }
-func (a2Host) PaneID(string) string                                     { return "" }
 
 func a2ReadSettingsFile(path string) (map[string]any, error) {
 	raw, err := os.ReadFile(path)

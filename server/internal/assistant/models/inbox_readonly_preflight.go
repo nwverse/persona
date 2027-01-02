@@ -30,7 +30,7 @@ func (c *Component) PreflightInboxAgent(ctx context.Context, machine, tier, mode
 	var target assistantwire.Device
 	var hasTarget bool
 	if targetName := cmp.Or(strings.TrimSpace(machine), c.host.Settings(ctx).machineID); targetName != "" {
-		target, hasTarget = c.host.MachineByName(ctx, targetName)
+		target, hasTarget = c.machineByName(ctx, targetName)
 	}
 	roleReadonly := false
 	if tier != "" {
@@ -50,7 +50,7 @@ func (c *Component) PreflightInboxAgent(ctx context.Context, machine, tier, mode
 		return resolvedTier, nil
 	}
 	effHost := AgentStartHost(target, "")
-	lctx, cancel := context.WithTimeout(WithLauncherStartRead(ctx), c.host.AgentStartListTimeout())
+	lctx, cancel := context.WithTimeout(WithLauncherStartRead(ctx), c.agentStartListTimeout())
 	res, listErr := c.machineLauncherListing(lctx, target.ID, effHost)
 	list, hostRuntime := c.MachineLaunchersFrom(lctx, target.ID, res, true)
 	cancel()
@@ -183,7 +183,7 @@ func buildInboxHostSnapshot(liveList []proto.Launcher, hostRuntime, liveKnown bo
 // answer is confirmed only when the list is known and its host-runtime flag agrees with the requested host; otherwise
 // ok is false and the caller omits the tier instead of recommending on an unverified inventory.
 func (c *Component) inboxHostSnapshotFor(ctx context.Context, target assistantwire.Device, engineHost string) (inboxHostSnapshot, bool) {
-	lctx, cancel := context.WithTimeout(WithLauncherStartRead(ctx), c.host.AgentStartListTimeout())
+	lctx, cancel := context.WithTimeout(WithLauncherStartRead(ctx), c.agentStartListTimeout())
 	defer cancel()
 	res, listErr := c.machineLauncherListing(lctx, target.ID, engineHost)
 	if listErr != nil {

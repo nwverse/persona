@@ -150,7 +150,7 @@ func testNodeBeforePrepareHome(t testing.TB) (*Node, string) {
 	// Register directory removal before cleanup so it runs after the conversations stop.
 	_ = t.TempDir()
 	home := shortTempDir(t)
-	n := &Node{home: home, allowTempCodexHomes: true, dir: filepath.Join(home, ".persona"),
+	n := &Node{home: home, dir: filepath.Join(home, ".persona"),
 		panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), state: newRecords(),
 		// The scripted shell is ready as soon as the fake creates it. Tests of shell readiness opt back into
 		// observation with watchShell (shellsettle_test.go).
@@ -166,11 +166,10 @@ func testNodeBeforePrepareHome(t testing.TB) (*Node, string) {
 	n.initFileEngines()
 	t.Cleanup(n.listPush.Drain)
 	t.Cleanup(n.resumeWait.Wait)
-	t.Cleanup(n.cursor.hooksWait.Wait)
 	t.Cleanup(n.starts.close)
 	// Runners survive a node restart. Stop them before the test removes home.
 	t.Cleanup(func() {
-		n.cacheWarmPool().Close()
+		n.processes.WarmPool().Close()
 		n.stopHostedAssistants()
 	})
 	return n, home
@@ -198,7 +197,7 @@ func (n *Node) stopHostedAssistants() {
 		}
 		return true
 	})
-	if left := stopAndWait(procs); left > 0 {
+	if left := nodeassistant.StopAndWait(procs, keeperStopGrace, keeperKillWait); left > 0 {
 		n.logf("test teardown: %d runner-hosted conversations still running after SIGKILL", left)
 	}
 }

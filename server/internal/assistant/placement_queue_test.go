@@ -915,7 +915,7 @@ func TestTaskPlanRejectsConfirmedMissingDirectoryBeforeSaving(t *testing.T) {
 				t.Fatalf("task_plan = %q, %v; want a missing directory with the machine and path", result, err)
 			}
 			plans, err := e.store.TaskPlansQueued(t.Context(), time.Time{})
-			if err != nil || len(plans) != 0 || len(e.s.todosOf(t.Context(), "*")) != 0 || len(e.placementEvents()) != 0 {
+			if err != nil || len(plans) != 0 || len(e.s.book().ConversationHistory(t.Context(), "*")) != 0 || len(e.placementEvents()) != 0 {
 				t.Fatalf("rejected plan left persisted work: plans=%d, err=%v", len(plans), err)
 			}
 		})

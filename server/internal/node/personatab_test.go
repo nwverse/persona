@@ -6,56 +6,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/herdr"
-	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// TestHerdrTabRecordOnMove pins the named tab mark: the same window's first move writes once, re-entry writes nothing,
-// another pane and a missing record write nothing.
-func TestHerdrTabRecordOnMove(t *testing.T) {
-	pane := herdr.QualifyID("work", "w1:p1")
-
-	s := newRecords()
-	var calls int
-	recordtest.OnSave(s, func(string, recordtest.Row) { calls++ })
-	recordtest.Set(s, sidA, recordtest.Row{Launcher: "claude", Pane: pane})
-	s.MarkHerdrTab(sidA, pane)
-	if calls != 1 {
-		t.Fatalf("first mark wrote %d times, want 1", calls)
-	}
-	s.MarkHerdrTab(sidA, pane)
-	if calls != 1 {
-		t.Fatalf("re-entry wrote %d times, want 0 more", calls-1)
-	}
-	s.MarkHerdrTab(sidA, "w1:p2")
-	s.MarkHerdrTab(sidB, pane)
-	if calls != 1 {
-		t.Fatalf("other pane or missing row wrote %d times, want 0 more", calls-1)
-	}
-
-	n, _, home := herdrNode(t)
-	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: home, PersonaTab: true, Pane: pane})
-	recordtest.Put(n.state, sidB, recordtest.Row{Launcher: "claude", Cwd: home, Pane: pane})
-	var moved int
-	recordtest.OnSave(n.state, func(id string, v recordtest.Row) {
-		if id == sidB && v.PersonaTab {
-			moved++
-		}
-	})
-	hh := n.hosts.Get(host.Herdr).(*herdrHost)
-	n.reclaimer().MoveTab(t.Context(), hh, pane, sidA, sidB)
-	if moved != 1 {
-		t.Fatalf("the move wrote the new id %d times, want 1", moved)
-	}
-	n.reclaimer().MoveTab(t.Context(), hh, pane, sidA, sidB)
-	if moved != 1 {
-		t.Fatalf("the re-entrant move wrote %d times, want 0 more", moved-1)
-	}
-}
 
 // shellPane is a herdr pane entry with no agent in it, marked as Persona's for session (none when "").
 func shellPane(pane, tab, ws, cwd, session string) map[string]any {

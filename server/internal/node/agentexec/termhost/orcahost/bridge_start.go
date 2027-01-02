@@ -271,7 +271,7 @@ func (b *Bridge) start(ctx context.Context, params json.RawMessage) (any, error)
 	options := map[string]string{}
 	switch mode := p.PermissionMode; {
 	case mode == "plan":
-		return nil, b.local.ReadonlyStartUnsupported() // the node refuses it first: the bridge declares no caps.readonly
+		return nil, readonlyStartUnsupported() // the node refuses it first: the bridge declares no caps.readonly
 	case mode != "":
 		if !orcaTakes(agent, orcaModes[mode]) {
 			return nil, orcaChatErr("unsupported", "orca_mode_unsupported", none(), mode)
@@ -284,8 +284,8 @@ func (b *Bridge) start(ctx context.Context, params json.RawMessage) (any, error)
 	if p.Effort != "" {
 		options["effort"] = p.Effort
 	}
-	persona := b.local.StartID(p.SessionID)
-	orca := b.local.StartPrefix() + persona
+	persona := b.runtime.StartID(p.SessionID)
+	orca := StartPrefix + persona
 	if row := b.startedRow(orca); row != nil {
 		return startSessionReply{Session: row}, nil // asked for again before Orca lists it
 	}
@@ -307,7 +307,7 @@ func (b *Bridge) start(ctx context.Context, params json.RawMessage) (any, error)
 		err = b.c.LaunchChat(ctx, orca, orcart.OperationID(now, "launch:"+orca), selector, agent, p.Prompt, options)
 	} else {
 		var paths []string
-		if paths, err = b.local.Images(p.Images); err == nil {
+		if paths, err = b.writeImages(p.Images); err == nil {
 			err = b.c.CreateChat(ctx, orca, p.ClientMsgID, selector, agent, p.Prompt, paths, options)
 		}
 	}
@@ -374,7 +374,7 @@ func orcaStartRow(persona, agent string, p orcaStartParams, tree *orcart.Worktre
 func (b *Bridge) noteStarted(orca, agent string, row *orcawire.SessionRow, tree *orcart.Worktree, now time.Time) {
 	entry := bookEntry(orca, agent, "", *tree, now.UnixMilli())
 	entry.Title = firstLine(row.Title)
-	b.local.NoteChat(entry, now)
+	b.book.NoteChat(entry, now)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.starts == nil {
@@ -424,7 +424,7 @@ func (b *Bridge) chatWorktree(ctx context.Context, cwd string) (*orcart.Worktree
 	if w := orcaDeepest(trees, path); w != nil {
 		return w, nil
 	}
-	if strings.TrimSpace(cwd) != "" && CanAutoRegister(path, b.local.RealPath) {
+	if strings.TrimSpace(cwd) != "" && CanAutoRegister(path, resolveRealPath) {
 		if root, err := FindGitRoot(path); err == nil && root != "" && b.c.RepoAdd(ctx, root, "git") == nil {
 			if trees, _, _, err = displayWorktrees(ctx, b.c, ""); err == nil {
 				if w := orcaDeepest(trees, path); w != nil {

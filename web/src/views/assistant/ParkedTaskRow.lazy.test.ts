@@ -20,6 +20,6 @@ describe("wait information stays off the first screen", () => {
     // the rows' count meter (TaskRows.tsx TaskProgressMeter) loads with the trays too
     expect(inStartup("assistant-tasks.progress_steps")).toBe(false);
     expect(inStartup("assistant-tasks.progress_subtasks")).toBe(false);
-    expect(inStartup("assistant-tasks.tray_running")).toBe(true);
+    expect(inStartup("assistant-tasks.tray_running")).toBe(false);
   });
 });

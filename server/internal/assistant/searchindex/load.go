@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 )
 
 // Background rebuild pacing and overload protection (Google SRE handling overload): a page of indexing or prefix
@@ -218,8 +219,11 @@ func WithBackgroundCall(ctx context.Context) context.Context {
 	return context.WithValue(ctx, backgroundCallKey{}, true)
 }
 
-// IsBackgroundCall reports whether ctx carries WithBackgroundCall.
+// IsBackgroundCall reports whether ctx carries WithBackgroundCall or an explicit backfill read marker.
 func IsBackgroundCall(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
 	v, _ := ctx.Value(backgroundCallKey{}).(bool)
-	return v
+	return v || devicewire.IsBackfillRead(ctx)
 }

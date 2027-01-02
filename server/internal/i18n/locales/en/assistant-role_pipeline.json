@@ -1,6 +1,8 @@
 {
   "reason_ready": "The pipeline is ready to start.",
   "reason_running": "Stage {stage} ({role}) is working on the task.",
+  "reason_running_instructions": "Stage {stage} ({role}) is working on the task. This computer cannot hold it to read-only, so only its instructions keep it from writing.",
+  "reason_pass_withheld": "Stage {stage} ({role}) passed, but the pass does not count: the work folder is at another commit, its code changed during the review, or it could not be checked. Nothing was reset or cleaned.",
   "reason_running_instead": "Stage {stage} ({role}) is working on the task with {used}: {instead_of} cannot be held to read-only on this computer.",
   "reason_rework": "Stage {stage} ({role}) is revising the work after review.",
   "reason_receipt_missing": "Stage {stage} ({role}) stopped without sending its result. Persona is asking it to report again ({count} of {max}).",

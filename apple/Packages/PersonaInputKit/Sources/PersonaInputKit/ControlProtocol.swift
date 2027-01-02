@@ -123,6 +123,8 @@ public struct ControlTree: Codable, Equatable, Sendable {
     public var changed: [String]?
     /// True when depth/node caps cut the traversal; childRefs never point outside `elements`.
     public var truncated: Bool
+    /// Resolved target window geometry in global display points plus its display scale (pixels per point).
+    public var window: ControlWindow?
 
     private enum CodingKeys: String, CodingKey {
         case app
@@ -134,14 +136,17 @@ public struct ControlTree: Codable, Equatable, Sendable {
         case removed
         case changed
         case truncated
+        case window
     }
 
     public init(app: String? = nil, pid: Int? = nil, windowID: Int? = nil, revision: Int64,
                 rootRef: String? = nil, elements: [ControlElement] = [],
-                removed: [String]? = nil, changed: [String]? = nil, truncated: Bool = false) {
+                removed: [String]? = nil, changed: [String]? = nil, truncated: Bool = false,
+                window: ControlWindow? = nil) {
         self.app = app; self.pid = pid; self.windowID = windowID; self.revision = revision
         self.rootRef = rootRef; self.elements = elements
         self.removed = removed; self.changed = changed; self.truncated = truncated
+        self.window = window
     }
 
     public init(from decoder: Decoder) throws {
@@ -156,6 +161,20 @@ public struct ControlTree: Codable, Equatable, Sendable {
         changed = try container.decodeIfPresent([String].self, forKey: .changed)
         // `truncated` is helper-only and absent from the Go PersonaControlTree wire struct.
         truncated = try container.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+        window = try container.decodeIfPresent(ControlWindow.self, forKey: .window)
+    }
+}
+
+/// Resolved target window geometry in global display points plus its display scale (pixels per point).
+public struct ControlWindow: Codable, Equatable, Sendable {
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+    public var scale: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double, scale: Double) {
+        self.x = x; self.y = y; self.width = width; self.height = height; self.scale = scale
     }
 }
 
@@ -191,6 +210,8 @@ public struct ControlAction: Codable, Equatable, Sendable {
     public var modifiers: [String]?
     public var direction: String?
     public var amount: Int?
+    /// Closed fill discriminator: "type_text", "set_value" or "secret" (empty/absent means type_text).
+    public var fillMode: String?
 
     private enum CodingKeys: String, CodingKey {
         case op
@@ -203,13 +224,16 @@ public struct ControlAction: Codable, Equatable, Sendable {
         case modifiers
         case direction
         case amount
+        case fillMode = "fill_mode"
     }
 
     public init(op: ControlActionOp, ref: String? = nil, x: Int? = nil, y: Int? = nil,
                 text: String? = nil, key: String? = nil, button: String? = nil,
-                modifiers: [String]? = nil, direction: String? = nil, amount: Int? = nil) {
+                modifiers: [String]? = nil, direction: String? = nil, amount: Int? = nil,
+                fillMode: String? = nil) {
         self.op = op; self.ref = ref; self.x = x; self.y = y; self.text = text; self.key = key
         self.button = button; self.modifiers = modifiers; self.direction = direction; self.amount = amount
+        self.fillMode = fillMode
     }
 }
 
@@ -542,6 +566,8 @@ public struct ControlResult: Codable, Sendable {
     public var queueDepth: Int?
     /// Structured per-step receipt for a typed ControlBatch execution (persona_batch_v1).
     public var batch: ControlBatchReceipt?
+    /// Native screen snapshot for protected-screen checks (op "screen").
+    public var screen: ControlScreen?
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -561,13 +587,84 @@ public struct ControlResult: Codable, Sendable {
         case safeReleased = "safe_released"
         case queueDepth = "queue_depth"
         case batch
+        case screen
     }
 
     public init(id: Int? = nil, type: String? = ControlProtocol.resultType,
                 ok: Bool, op: String? = nil, code: String? = nil, reason: String? = nil,
-                tree: ControlTree? = nil, batch: ControlBatchReceipt? = nil) {
+                tree: ControlTree? = nil, batch: ControlBatchReceipt? = nil,
+                screen: ControlScreen? = nil) {
         self.id = id; self.type = type; self.ok = ok; self.op = op; self.code = code; self.reason = reason
-        self.tree = tree; self.batch = batch
+        self.tree = tree; self.batch = batch; self.screen = screen
+    }
+}
+
+/// Native screen snapshot in the same JSON shape as Cua Driver's list_apps and list_windows answers.
+public struct ControlScreen: Codable, Equatable, Sendable {
+    public var apps: [ControlScreenApp]
+    public var windows: [ControlScreenWindow]
+
+    public init(apps: [ControlScreenApp] = [], windows: [ControlScreenWindow] = []) {
+        self.apps = apps; self.windows = windows
+    }
+}
+
+public struct ControlScreenApp: Codable, Equatable, Sendable {
+    public var name: String
+    public var bundleID: String
+    public var pid: Int
+    public var running: Bool
+    public var active: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case name
+        case bundleID = "bundle_id"
+        case pid
+        case running
+        case active
+    }
+
+    public init(name: String, bundleID: String, pid: Int, running: Bool = true, active: Bool = false) {
+        self.name = name; self.bundleID = bundleID; self.pid = pid; self.running = running; self.active = active
+    }
+}
+
+public struct ControlScreenRect: Codable, Equatable, Sendable {
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x; self.y = y; self.width = width; self.height = height
+    }
+}
+
+public struct ControlScreenWindow: Codable, Equatable, Sendable {
+    public var windowID: Int
+    public var appName: String
+    public var title: String
+    public var pid: Int
+    public var onScreen: Bool
+    public var bounds: ControlScreenRect
+    public var layer: Int
+    public var zIndex: Int?
+
+    private enum CodingKeys: String, CodingKey {
+        case windowID = "window_id"
+        case appName = "app_name"
+        case title
+        case pid
+        case onScreen = "is_on_screen"
+        case bounds
+        case layer
+        case zIndex = "z_index"
+    }
+
+    public init(windowID: Int, appName: String, title: String, pid: Int, onScreen: Bool,
+                bounds: ControlScreenRect, layer: Int, zIndex: Int?) {
+        self.windowID = windowID; self.appName = appName; self.title = title; self.pid = pid
+        self.onScreen = onScreen; self.bounds = bounds; self.layer = layer; self.zIndex = zIndex
     }
 }
 

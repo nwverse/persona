@@ -35,6 +35,8 @@ export type MarkdownCompileRequest = {
   shorten: string[];
   /** Person queries resolved by people_lookup: they become inline person pills (rehypePersonPills). */
   people?: string[];
+  /** Active provider-declared shorthand prefixes from `/api/v1/people-lookup/state` for `<prefix>:<id>` inline code. */
+  peoplePrefixes?: string[];
 };
 
 export type MarkdownCompileResult = {
@@ -50,17 +52,18 @@ export type MarkdownCompileResult = {
 
 export type PreparedMarkdown = { md: string; paths: string[]; people: string[]; hasMath: boolean };
 
-/** The cache key of the preprocessing step: the text and the two flags that change what it writes. */
-export function markdownPrepKey(source: string, lineBreaks: boolean, sharePreview: boolean): string {
-  return `${sharePreview ? "S" : ""}${lineBreaks ? "L" : ""}\0${source}`;
+/** The cache key of the preprocessing step: the text, flags, and active people-lookup prefixes that change what it writes. */
+export function markdownPrepKey(source: string, lineBreaks: boolean, sharePreview: boolean, peoplePrefixes?: readonly string[]): string {
+  const prefixPart = peoplePrefixes?.length ? `|P:${peoplePrefixes.join(",")}` : "";
+  return `${sharePreview ? "S" : ""}${lineBreaks ? "L" : ""}${prefixPart}\0${source}`;
 }
 
 /** Bare-link/path/math preprocessing: the single source both the worker and the synchronous fallback use. */
-export function prepareMarkdown(source: string, opts: { lineBreaks: boolean; sharePreview: boolean }): PreparedMarkdown {
+export function prepareMarkdown(source: string, opts: { lineBreaks: boolean; sharePreview: boolean; peoplePrefixes?: readonly string[] }): PreparedMarkdown {
   if (opts.sharePreview) return { md: linkify(source, { math: false }), paths: [], people: [], hasMath: false };
   const lines = opts.lineBreaks ? replyBreaks(source) : source;
   const md = linkify(normalizeMath(lines), { math: true });
-  return { md, paths: textPaths(source), people: extractMarkdownPersonCandidates(source), hasMath: hasMath(md) };
+  return { md, paths: textPaths(source), people: extractMarkdownPersonCandidates(source, opts.peoplePrefixes), hasMath: hasMath(md) };
 }
 
 /** The remark plugin list of a compile request. */
@@ -93,7 +96,7 @@ function rehypePluginsFor(request: MarkdownCompileRequest, plugins: SyncPlugins)
   }
   if (request.people && request.people.length > 0) {
     const matched = new Set(request.people);
-    list.push(rehypePersonPills((query) => matched.has(query)));
+    list.push(rehypePersonPills((query) => matched.has(query), request.peoplePrefixes));
   }
   list.push(rehypeTableBreaks, rehypeLinkedCode);
   return list;

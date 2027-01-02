@@ -9,7 +9,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
-const CurrentProvenanceCacheVersion = 1
+const CurrentProvenanceCacheVersion = 2
 
 type ProvenanceCacheReport struct {
 	Skipped                  bool     `json:"skipped,omitempty"`

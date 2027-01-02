@@ -4,10 +4,12 @@ package assistant
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"strings"
 	"testing"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -16,8 +18,8 @@ import (
 // A handed-over to-do keeps its earlier link. Supervision follows the Agent that took over when the earlier session
 // is offline (#6483) or is a stale hostless unknown row.
 
-func handedOver(now time.Time) Todo {
-	return Todo{ID: "t", Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 40}, Agents: []TodoAgent{
+func handedOver(now time.Time) todobook.Todo {
+	return todobook.Todo{ID: "t", Supervision: &todobook.Supervision{Supervisor: "main", ExpectMinutes: 40}, Agents: []todobook.TodoAgent{
 		{MachineID: "box", SessionID: "old", LinkedAt: now.Add(-20 * time.Hour)},
 		{MachineID: "box", SessionID: "new", LinkedAt: now.Add(-2 * time.Hour)},
 	}}
@@ -36,7 +38,7 @@ func TestHandedOverAgentDoesNotHoldTheTaskOrStall(t *testing.T) {
 		t.Fatalf("signals from the agent it was handed over from: %+v", got)
 	}
 	// Unchanged for a lone offline agent: it is still the task's agent, and its silence is told.
-	lone := Todo{ID: "t", Supervision: todo.Supervision, Agents: todo.Agents[:1]}
+	lone := todobook.Todo{ID: "t", Supervision: todo.Supervision, Agents: todo.Agents[:1]}
 	if got := watchSignals(lone, []proto.Session{old}, now); len(got) != 1 || got[0].Kind != supervisequeue.SigStalled {
 		t.Fatalf("a lone offline agent: %+v", got)
 	}

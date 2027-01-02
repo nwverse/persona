@@ -5,13 +5,14 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -64,7 +65,7 @@ func TestSideConversationTaskIsSupervisedByMain(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "the task closed", func() bool {
-		t, ok := s.todoNow(todo.ID)
+		t, ok := s.book().Now(todo.ID)
 		return ok && t.DoneAt != nil
 	})
 }
@@ -111,22 +112,22 @@ func TestBackfillReturnsLegacyLeadPlansToTheirLead(t *testing.T) {
 	s, _, todo := newSupervisedService(t) // conv1 (main) planned it itself
 	ctx := context.Background()
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
-	putTodo(s, Todo{ID: "explicit-leader", Origin: "lead1", Supervision: &Supervision{Supervisor: "lead1"}})
-	putTodo(s, Todo{ID: "leader-worker", Origin: "conv1", PlanID: "worker-plan", Supervision: &Supervision{Supervisor: "box/leader-agent"}})
+	putTodo(s, todobook.Todo{ID: "explicit-leader", Origin: "lead1", Supervision: &todobook.Supervision{Supervisor: "lead1"}})
+	putTodo(s, todobook.Todo{ID: "leader-worker", Origin: "conv1", PlanID: "worker-plan", Supervision: &todobook.Supervision{Supervisor: "box/leader-agent"}})
 	// main's plan that named lead1, which the removed rehome had moved to main
 	requireSupervisionOK(t, s.savePlan(ctx, &TaskPlan{ID: "old-leader-plan", Conversation: "conv1", Tasks: []PlanTask{{TodoID: "legacy-leader-plan", Supervisor: "lead1"}}}))
-	putTodo(s, Todo{ID: "legacy-leader-plan", Origin: "conv1", PlanID: "old-leader-plan", Supervision: &Supervision{Supervisor: "conv1"}})
+	putTodo(s, todobook.Todo{ID: "legacy-leader-plan", Origin: "conv1", PlanID: "old-leader-plan", Supervision: &todobook.Supervision{Supervisor: "conv1"}})
 	// lead1's own plan ("a task from conversation lead1"), moved to main the same way
 	requireSupervisionOK(t, s.savePlan(ctx, &TaskPlan{ID: "old-default-leader-plan", Conversation: "lead1", Tasks: []PlanTask{{TodoID: "legacy-default-leader-plan"}}}))
-	putTodo(s, Todo{ID: "legacy-default-leader-plan", Origin: "lead1", PlanID: "old-default-leader-plan", Supervision: &Supervision{Supervisor: "conv1"}})
+	putTodo(s, todobook.Todo{ID: "legacy-default-leader-plan", Origin: "lead1", PlanID: "old-default-leader-plan", Supervision: &todobook.Supervision{Supervisor: "conv1"}})
 	// its saved plan is gone: the origin still names the lead
-	putTodo(s, Todo{ID: "legacy-no-plan", Origin: "lead1", PlanID: "gone-plan", Supervision: &Supervision{Supervisor: "conv1"}})
+	putTodo(s, todobook.Todo{ID: "legacy-no-plan", Origin: "lead1", PlanID: "gone-plan", Supervision: &todobook.Supervision{Supervisor: "conv1"}})
 	done := time.Now()
-	putTodo(s, Todo{ID: "closed-lead-plan", Origin: "lead1", PlanID: "gone-plan", DoneAt: &done, Supervision: &Supervision{Supervisor: "conv1"}})
+	putTodo(s, todobook.Todo{ID: "closed-lead-plan", Origin: "lead1", PlanID: "gone-plan", DoneAt: &done, Supervision: &todobook.Supervision{Supervisor: "conv1"}})
 	// handed out by the lead without a plan (agent_start, todo_create): the origin names the lead
-	putTodo(s, Todo{ID: "lead-no-plan", Origin: "lead1", Supervision: &Supervision{Supervisor: "conv1"}})
+	putTodo(s, todobook.Todo{ID: "lead-no-plan", Origin: "lead1", Supervision: &todobook.Supervision{Supervisor: "conv1"}})
 	// another conversation's, without a plan: kept
-	putTodo(s, Todo{ID: "side-no-plan", Origin: "side1", Supervision: &Supervision{Supervisor: "conv1"}})
+	putTodo(s, todobook.Todo{ID: "side-no-plan", Origin: "side1", Supervision: &todobook.Supervision{Supervisor: "conv1"}})
 
 	s.backfillPlanSupervisors(ctx)
 	if got := todoNow(s, todo.ID).Supervision; got.Supervisor != "conv1" || got.SupervisorSource != "" || len(got.DoneWhen) != 2 || got.ExpectMinutes != 30 {
@@ -147,7 +148,7 @@ func TestBackfillReturnsLegacyLeadPlansToTheirLead(t *testing.T) {
 	requireSupervisionEqual(t, s.effectiveSupervisor(ctx, cfg, todoNow(s, "explicit-leader")), "lead1", "the explicit leader resolves to %q")
 
 	// Once: a later explicit move stays put through another load.
-	if _, _, err := s.updateSupervision(ctx, "legacy-no-plan", func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, "legacy-no-plan", func(v *todobook.Supervision) bool {
 		v.Supervisor, v.SupervisorSource = "conv1", "explicit"
 		return true
 	}); err != nil {
@@ -165,14 +166,14 @@ func TestOpenLegacySideTaskRehomesToMain(t *testing.T) {
 	s, _, todo := newSupervisedService(t)
 	ctx := context.Background()
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
-	putTodo(s, Todo{ID: "explicit-leader", Origin: "lead1", Supervision: &Supervision{Supervisor: "lead1"}})
-	putTodo(s, Todo{ID: "leader-worker", Origin: "conv1", Supervision: &Supervision{Supervisor: "box/leader-agent"}})
+	putTodo(s, todobook.Todo{ID: "explicit-leader", Origin: "lead1", Supervision: &todobook.Supervision{Supervisor: "lead1"}})
+	putTodo(s, todobook.Todo{ID: "leader-worker", Origin: "conv1", Supervision: &todobook.Supervision{Supervisor: "box/leader-agent"}})
 	// A pre-#5732 task_plan(supervisor=leader): task_plan records the same assignment as the leader's plan now.
 	requireSupervisionOK(t, s.savePlan(ctx, &TaskPlan{ID: "old-leader-plan", Tasks: []PlanTask{{TodoID: "legacy-leader-plan", Supervisor: "lead1"}}}))
-	putTodo(s, Todo{ID: "legacy-leader-plan", Origin: "conv1", PlanID: "old-leader-plan", Supervision: &Supervision{Supervisor: "lead1"}})
+	putTodo(s, todobook.Todo{ID: "legacy-leader-plan", Origin: "conv1", PlanID: "old-leader-plan", Supervision: &todobook.Supervision{Supervisor: "lead1"}})
 	// A leader's old default plan has no explicit supervisor field; its saved conversation identifies the same topology.
 	requireSupervisionOK(t, s.savePlan(ctx, &TaskPlan{ID: "old-default-leader-plan", Conversation: "lead1", Tasks: []PlanTask{{TodoID: "legacy-default-leader-plan"}}}))
-	putTodo(s, Todo{ID: "legacy-default-leader-plan", Origin: "lead1", PlanID: "old-default-leader-plan", Supervision: &Supervision{Supervisor: "lead1"}})
+	putTodo(s, todobook.Todo{ID: "legacy-default-leader-plan", Origin: "lead1", PlanID: "old-default-leader-plan", Supervision: &todobook.Supervision{Supervisor: "lead1"}})
 	cfg := s.settings(ctx)
 	for _, id := range []string{"legacy-leader-plan", "explicit-leader", "legacy-default-leader-plan"} {
 		if got := s.digestTo(ctx, cfg, supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigReview}); got != "lead1" {
@@ -202,17 +203,17 @@ func TestLegacyLeaderWorkKeepsItsLeaderAfterUpgrade(t *testing.T) {
 	s, _ := newQuietService(t)
 	ctx := context.Background()
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
-	agent := func(session string) []TodoAgent {
-		return []TodoAgent{{MachineID: "box", SessionID: session, LinkedAt: time.Now(), Agent: "claude", Source: "plan"}}
+	agent := func(session string) []todobook.TodoAgent {
+		return []todobook.TodoAgent{{MachineID: "box", SessionID: session, LinkedAt: time.Now(), Agent: "claude", Source: "plan"}}
 	}
 	requireSupervisionOK(t, s.savePlan(ctx, &TaskPlan{ID: "lead-plan", Conversation: "lead1", Tasks: []PlanTask{{TodoID: "planned"}}}))
 	// A task of the lead's own task_plan, and a task the lead opened without a plan id that its later plans continued,
 	// now waiting on the owner.
-	putTodo(s, Todo{ID: "planned", Origin: "lead1", PlanID: "lead-plan", Agents: agent("planned-agent"), Supervision: &Supervision{Supervisor: "lead1"}})
-	putTodo(s, Todo{ID: "handed-out", Origin: "lead1", Agents: agent("handed-agent"), Supervision: &Supervision{Supervisor: "lead1", State: todobook.ReviewNeedsUser}})
+	putTodo(s, todobook.Todo{ID: "planned", Origin: "lead1", PlanID: "lead-plan", Agents: agent("planned-agent"), Supervision: &todobook.Supervision{Supervisor: "lead1"}})
+	putTodo(s, todobook.Todo{ID: "handed-out", Origin: "lead1", Agents: agent("handed-agent"), Supervision: &todobook.Supervision{Supervisor: "lead1", State: todobook.ReviewNeedsUser}})
 	// Not the lead's own Agent work: a direction to-do nothing runs on yet, and an Agent main assigned to the lead.
-	putTodo(s, Todo{ID: "direction", Origin: "lead1", Supervision: &Supervision{Supervisor: "lead1"}})
-	putTodo(s, Todo{ID: "manual", Origin: "conv1", Agents: agent("manual-agent"), Supervision: &Supervision{Supervisor: "lead1", State: todobook.ReviewNeedsUser}})
+	putTodo(s, todobook.Todo{ID: "direction", Origin: "lead1", Supervision: &todobook.Supervision{Supervisor: "lead1"}})
+	putTodo(s, todobook.Todo{ID: "manual", Origin: "conv1", Agents: agent("manual-agent"), Supervision: &todobook.Supervision{Supervisor: "lead1", State: todobook.ReviewNeedsUser}})
 	s.backfillPlanSupervisors(ctx)
 	for _, id := range []string{"planned", "handed-out"} {
 		if got := todoNow(s, id).Supervision; got.Supervisor != "lead1" || got.SupervisorSource != "plan" {
@@ -220,7 +221,7 @@ func TestLegacyLeaderWorkKeepsItsLeaderAfterUpgrade(t *testing.T) {
 			continue
 		}
 		for _, state := range []string{"", todobook.ReviewNeedsUser} {
-			requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, id, func(v *Supervision) bool { v.State = state; return true })))
+			requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, id, func(v *todobook.Supervision) bool { v.State = state; return true })))
 			cfg := s.settings(ctx)
 			for _, kind := range []string{supervisequeue.SigReview, supervisequeue.SigIdle, supervisequeue.SigUndecidable, supervisequeue.SigCardlessWait, supervisequeue.SigAllStopped} {
 				g := supervisequeue.Signal{Todo: id, Kind: kind}
@@ -246,9 +247,9 @@ func TestLegacyLeaderWorkKeepsItsLeaderAfterUpgrade(t *testing.T) {
 
 // legacyLeadTask makes the lead-planned task todo one written before the supervisor source existed and left with
 // former (as the removed rehome left such tasks with main), so backfillPlanSupervisors takes it back to lead1.
-func legacyLeadTask(t *testing.T, s *Service, todo Todo, former string) {
+func legacyLeadTask(t *testing.T, s *Service, todo todobook.Todo, former string) {
 	t.Helper()
-	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool {
 		v.Supervisor, v.SupervisorSource, v.State = former, "", todobook.ReviewPending
 		return true
 	}); err != nil {
@@ -300,7 +301,7 @@ func TestAmbiguousPreUpgradeBackgroundQueueDefersToMain(t *testing.T) {
 	f.setSessions("server",
 		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "bg1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewPending
 		return true
 	}); err != nil {
@@ -347,7 +348,7 @@ func TestLegacyBackgroundEmptyToDeliveryKeepsCloseout(t *testing.T) {
 		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "bg1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	ctx := context.Background()
-	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true })))
+	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewPending; return true })))
 	g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "legacy-empty-to-delivery", Detail: "legacy-empty-to-marker", At: time.Now()}
 	failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "bg1", []supervisequeue.Signal{g}, testWeb, time.Now(), time.Time{}), "the legacy background did not accept its direct delivery")
 	failSupervisionIf(t, !s.backgroundSupervises(ctx, "bg1", todoNow(s, todo.ID)), "an empty-To direct legacy delivery did not publish its closeout grant")
@@ -363,7 +364,7 @@ func TestRehomeRestoreKeepsNewerDurableReview(t *testing.T) {
 	s, f, todo := newSupervisedServiceOn(t, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	ctx := context.Background()
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.Supervisor, v.State = "side1", todobook.ReviewPending
 		return true
 	}); err != nil {
@@ -400,7 +401,7 @@ func TestDropMixedDigestKeepsNewerDurableSignal(t *testing.T) {
 	st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 	s, _, todo := newSupervisedServiceOn(t, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-	other := Todo{ID: "other-task", Supervision: &Supervision{Supervisor: "side1", State: todobook.ReviewPending}}
+	other := todobook.Todo{ID: "other-task", Supervision: &todobook.Supervision{Supervisor: "side1", State: todobook.ReviewPending}}
 	putTodo(s, other)
 	at := time.Now()
 	target := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "target-old", Detail: "target", At: at}
@@ -418,7 +419,7 @@ func TestDropMixedDigestKeepsNewerDurableSignal(t *testing.T) {
 	}
 
 	simulateSupervisionRestart(t, s)
-	n, taken := s.dropQueuedSupervisionTasks("side1", map[string]bool{todo.ID: true}, []Todo{todo, other})
+	n, taken := s.dropQueuedSupervisionTasks("side1", map[string]bool{todo.ID: true}, []todobook.Todo{todo, other})
 	failSupervisionIf(t, n != 1 || len(taken) != 1 || taken[0].Key != target.Key, "drop = %d, taken %+v", n, taken)
 	if got := storedSupervisePending(t, s)[newOther.ID()]; got.Key != newOther.Key || got.Detail != newOther.Detail {
 		t.Fatalf("regathering the mixed digest replaced the newer durable stretch: %+v", got)
@@ -473,7 +474,7 @@ func TestDetachedQueueHeadStillStopsByTodoID(t *testing.T) {
 	empty := []supervisequeue.Signal{}
 	s.queueRelay("side1", relay.Message{From: relay.SuperviseTool, Tool: relay.SuperviseTool, Text: "detached review for " + todo.ID,
 		Signals: supervisequeue.EncodeSignals(empty), At: time.Now()})
-	n, taken := s.dropQueuedSupervisionTasks("side1", map[string]bool{todo.ID: true}, []Todo{todo})
+	n, taken := s.dropQueuedSupervisionTasks("side1", map[string]bool{todo.ID: true}, []todobook.Todo{todo})
 	failSupervisionIf(t, n != 1 || len(taken) != 1 || taken[0].Todo != todo.ID || taken[0].Kind != supervisequeue.SigUnjudged, "detached /stop drop = %d, %+v", n, taken)
 	requireSupervisionEqual(t, s.relays.QueueCount("side1"), 0, "the stopped task's detached text stayed queued: %d")
 }

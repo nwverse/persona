@@ -2,16 +2,19 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { replyAliases } from "../../lib/session-models";
 import { effectiveRequestedModel } from "../../lib/model-change";
 import { setHideReplyModelMismatch } from "../../lib/settings/reply-model-warning";
 import { chatLines, type ChatLinesOptions } from "../../lib/turns";
 import type { Item } from "../../lib/types";
+import { preloadAfterPaint } from "../after-paint";
 import { ReplyCardContext } from "./reply-card";
 import { ReplyModelLabel, replyModelText } from "./ReplyModel";
 import { SegmentView } from "./SegmentView";
+
+beforeAll(() => preloadAfterPaint());
 
 // The model that wrote a reply, under it (#26534): quiet by name, "Switched to …" after a switch, loud when it is not
 // the model picked; a switch is never a message the owner typed. Tests run in zh-Hans.

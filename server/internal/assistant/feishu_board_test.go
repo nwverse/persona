@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -115,7 +116,7 @@ func TestBoardOrdersByWaitAndSaysWhoAsked(t *testing.T) {
 	e.card("ix_long", "server", "asm", "长的问题", 80*time.Minute)
 	e.card("ix_mid", "box", "ag2", "中的问题", 20*time.Minute)
 	acceptancetest.PutAll(e.s.accept, map[string]*acceptance.Ask{"todo_v": {MessageID: "om_v", AskedAt: e.clk.Now().Add(-72 * time.Hour), MachineID: "box", SessionID: "ag1"}})
-	e.s.todos.todos["todo_v"] = &Todo{ID: "todo_v", Title: "修登录崩溃"}
+	seedTodoMap(e.s, map[string]*todobook.Todo{"todo_v": {ID: "todo_v", Title: "修登录崩溃"}})
 	e.tasks("/tasks")
 	card := cardOf(e.posts[0])
 	order := []int{index(t, card, "长的问题"), index(t, card, "中的问题"), index(t, card, "短的问题"), index(t, card, "请验收：修登录崩溃")}
@@ -399,8 +400,8 @@ func TestBoardFollowsPleaseVerify(t *testing.T) {
 	e.setFeatures(FeishuFeatures{Main: true, Board: true, Reports: true})
 	e.tasks("/tasks")
 	ctx := context.Background()
-	e.s.todos.todos["todo_v"] = &Todo{ID: "todo_v", Title: "修登录崩溃"}
-	e.s.todos.todos["todo_w"] = &Todo{ID: "todo_w", Title: "改文案"}
+	seedTodoMap(e.s, map[string]*todobook.Todo{"todo_v": {ID: "todo_v", Title: "修登录崩溃"}})
+	seedTodoMap(e.s, map[string]*todobook.Todo{"todo_w": {ID: "todo_w", Title: "改文案"}})
 	// Both are at the stage already, so passing one moves no stage: the board must follow the pass itself.
 	setStage(e.s, "todo_v", stages.TodoStage{Stage: "verify"})
 	setStage(e.s, "todo_w", stages.TodoStage{Stage: "verify"})
@@ -420,9 +421,10 @@ func TestBoardFollowsPleaseVerify(t *testing.T) {
 	}
 	// Closed by the owner: it can never be passed, so it is not waiting any more.
 	now := e.clk.Now()
-	e.s.todos.mu.Lock()
-	e.s.todos.todos["todo_w"].DoneAt, e.s.todos.todos["todo_w"].DoneBy = &now, ""
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, "todo_w", func(t *todobook.Todo) {
+		t.DoneAt = &now
+		t.DoneBy = ""
+	})
 	e.s.todosChanged(ctx)
 	e.clk.advance(boardSettle)
 	if c := cardOf(e.lastUpdate()); strings.Contains(c, "改文案") || !strings.Contains(bodyOf(t, c), "现在没有等你的事") {
@@ -645,7 +647,7 @@ func TestBoardOffTasksIsTheSnapshotByteForByte(t *testing.T) {
 	e.setFeatures(FeishuFeatures{Main: true})
 	e.card("ix1", "box", "ag1", "要发布吗？", 5*time.Minute)
 	e.card("ix2", "server", "asm", "主对话的问题", time.Minute)
-	e.s.todos.todos["todo_1"] = &Todo{ID: "todo_1", Title: "手工建的任务"}
+	seedTodoMap(e.s, map[string]*todobook.Todo{"todo_1": {ID: "todo_1", Title: "手工建的任务"}})
 	want := e.s.tasksOverview(context.Background()) // the snapshot, which this change does not touch
 	if len(want) == 0 {
 		t.Fatal("no snapshot")

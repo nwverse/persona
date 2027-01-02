@@ -11,18 +11,18 @@ import (
 type pageSpaceHost struct{ *pagesHost }
 
 func (pageSpaceHost) SameMachine(a, b string) bool { return a == b }
-func (pageSpaceHost) DenyMainRead(_ context.Context, space string) bool {
-	return space == "health"
-}
-func (pageSpaceHost) ConversationSpace(_ context.Context, id string) (string, bool) {
-	switch id {
+func (pageSpaceHost) PageOwnerSpaceHidden(_ context.Context, callerSpace, ownerRef string) bool {
+	var sp string
+	var known bool
+	switch ownerRef {
 	case "conv-1":
-		return "health", true
+		sp, known = "health", true
 	case "conv-2":
-		return "travel", true
+		sp, known = "travel", true
 	default:
-		return "unrecognized", false
+		sp, known = "unrecognized", false
 	}
+	return sp != "" && sp != callerSpace && (!known || sp == "health")
 }
 
 func TestDashboardSpaceReadAccess(t *testing.T) {

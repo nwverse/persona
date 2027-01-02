@@ -189,11 +189,11 @@ func (n *Node) agyCompanionStopDeps() agy.CompanionStopDeps {
 		RuntimeAssistant:   n.runtimeAssistant,
 		ExternalCodex:      n.externalCodex,
 		RuntimeBelongs: func(id string) bool {
-			h, _, known := n.runtimes.belongs(id)
+			h, _, known := n.runtimes.Belongs(id)
 			return h != nil || known
 		},
 		RuntimeRow: func(id string) (proto.Session, bool) {
-			row, _, ok := n.runtimes.rowOf(id)
+			row, _, ok := n.runtimes.RowOf(id)
 			return row, ok
 		},
 		Restarting: n.switching().UnderWay,
