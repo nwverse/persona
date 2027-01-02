@@ -1014,6 +1014,39 @@ test("a row from before the block, read late, opens nothing", async ({ openApp, 
   await expect(notice(page)).toContainText(TITLE);
 });
 
+for (const [size, viewport, theme] of SIZES) {
+  test(`a row from before a newer block, read late for Try again, opens nothing, and the next try asks anew (${size})`, async ({ openApp, page }) => {
+    const f = farOff(), waiting: ((row: Json) => Promise<void>)[] = [], read: string[] = [];
+    f.target = { ...f.target, bot: { ...(f.target.bot as Json), sessionId: undefined } }; // a bot without a chat: its own page
+    const open = f.target;
+    f.block();
+    await openApp({ ...f.options, viewport, theme, path: "/a/bot_studio%3Aendpoint" });
+    await f.change(page, { sessions: [f.target], remove: [] });
+    await expect(notice(page)).toContainText(TITLE);
+    page.on("request", (r) => { if (/bot_studio.*messages|agents\/outbox/.test(r.url())) read.push(r.url()); }); // the page read before it heard of the block
+    await page.route(/\/agents\/sessions\/bot_studio(:|%3A)endpoint$/, (route) => { waiting.push((session) => route.fulfill({ json: { session } }).catch(() => {})); });
+    const button = notice(page).getByRole("button", { name: "Try again" });
+    await button.click();
+    await expect.poll(() => waiting.length).toBeGreaterThan(0);
+    await page.waitForTimeout(300);
+    const before = waiting.splice(0);
+    await f.change(page, { sessions: [{ ...f.target }], remove: [] }); // blocked once more
+    await Promise.all(before.map((answer) => answer(open)));
+    await page.waitForTimeout(600);
+    await expect(notice(page)).toContainText(TITLE);
+    expect(read).toEqual([]);
+    await shot(page, `late-try-${size}`);
+    f.target = open;
+    await button.click(); // the page has let go of the first try
+    await expect.poll(() => waiting.length).toBeGreaterThan(0);
+    await expect(notice(page)).toBeVisible();
+    await Promise.all(waiting.splice(0).map((answer) => answer(open)));
+    await expect(notice(page)).toHaveCount(0);
+    await expect.poll(() => read.length).toBe(2); // its messages and its outbox, once each
+    await shot(page, `late-try-open-${size}`);
+  });
+}
+
 test("with Data Saver on an open chat closes, stays closed over a reload and opens again all the same", async ({ openApp, page }) => {
   await page.addInitScript(() => Object.defineProperty(navigator, "connection", { value: { saveData: true, addEventListener() {}, removeEventListener() {} } }));
   const h = hub();

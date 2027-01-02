@@ -7,6 +7,7 @@ mod apple_text;
 mod compat;
 mod fold_input;
 mod markdown_syntax;
+#[cfg_attr(any(feature = "chat-search", feature = "chat-replay"), macro_use)]
 mod projection_input;
 #[cfg(any(feature = "agent-bots", feature = "chat-search", feature = "session-search"))]
 mod search_card;
@@ -23,17 +24,23 @@ pub mod agent_names;
 pub mod agent_view_wire;
 pub mod answer;
 pub mod attention;
+pub mod attention_decay;
 pub mod background_fold;
+#[cfg(feature = "chat-replay")]
+pub mod bot_sessions;
 pub mod cache_format;
 pub mod cache_window;
 pub mod card_actions;
 #[rustfmt::skip]
 pub mod card_actions_wire;
+#[cfg(feature = "chat-replay")]
+pub mod chat_export;
 #[cfg(feature = "chat-search")]
 pub mod chat_search;
 pub mod continuity;
 pub mod counts_views;
 pub mod deep_links;
+pub mod due_groups;
 pub mod entries;
 pub mod file_kinds;
 pub mod file_types;
@@ -44,6 +51,7 @@ pub mod graph_layout;
 #[rustfmt::skip]
 pub mod ids_wire;
 pub mod inbox;
+pub mod inbox_sources;
 pub mod injected;
 pub mod input_clip;
 pub mod item;
@@ -56,12 +64,17 @@ pub mod minutes_wait;
 pub mod model_names;
 pub mod navigation;
 pub mod needs_you;
+#[cfg(feature = "chat-replay")]
+pub mod passed_up_cards;
 pub mod permission_title;
 pub mod pref_scope;
 pub mod prompt_cache;
+pub mod provider_import_link;
 pub mod recents;
 pub mod reply_language;
 pub mod rewind_edit;
+pub mod screen_input;
+pub mod session_info;
 #[cfg(feature = "session-search")]
 pub mod session_search;
 pub mod side_fold;
@@ -86,3 +99,4 @@ pub mod viewed_images;
 pub mod wire_envelope;
 
 pub use item::Item;
+pub use projection_input::REPLAY_LIMIT;

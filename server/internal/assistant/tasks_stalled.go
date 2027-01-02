@@ -10,7 +10,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -29,7 +28,7 @@ func timeoutOwnedTerminal(c proto.Session) bool {
 
 // stalledSince is the later of supervisor action and the relevant activity. A spinning Agent's transcript movement is
 // not progress: its no-progress stretch, not its latest sleep or poll, supplies the activity side of the clock.
-func (s *Service) stalledSince(t Todo, c proto.Session, spinning bool) time.Time {
+func (s *Service) stalledSince(t todobook.Todo, c proto.Session, spinning bool) time.Time {
 	at := time.Time{}
 	if t.Supervision != nil && t.Supervision.State != reviewClosing {
 		at = t.Supervision.UpdatedAt
@@ -49,7 +48,7 @@ func (s *Service) stalledSince(t Todo, c proto.Session, spinning bool) time.Time
 // stalledCloseDue says whether c is both stalled and past the closure threshold. Live background work, observable
 // background progress, and supervisor handling of the current stall stretch prevent closure; merely moving a
 // transcript never resets a spinning Agent's clock.
-func (s *Service) stalledCloseDue(ctx context.Context, t Todo, c proto.Session, now time.Time) (time.Time, bool) {
+func (s *Service) stalledCloseDue(ctx context.Context, t todobook.Todo, c proto.Session, now time.Time) (time.Time, bool) {
 	if t.Supervision == nil || c.State != proto.StateWorking || c.PendingInteractions > 0 {
 		return time.Time{}, false
 	}
@@ -79,7 +78,7 @@ func (s *Service) stalledCloseDue(ctx context.Context, t Todo, c proto.Session, 
 // timeoutActivityAfter reports activity or supervisor handling that should cancel a recovered close. Polling during
 // no_progress is still not progress and must not restart the wait after a transient stop failure; live background work,
 // supervisor-handled stalls, silent-stall activity and real progress count.
-func (s *Service) timeoutActivityAfter(ctx context.Context, t Todo, c proto.Session, intent, now time.Time) bool {
+func (s *Service) timeoutActivityAfter(ctx context.Context, t todobook.Todo, c proto.Session, intent, now time.Time) bool {
 	s.observeProgressForTask(t, c, now)
 	if taskprojection.AliveBackgroundWork(c, now) || s.lastProgressAt(c.MachineID, c.SessionID).After(intent) {
 		return true
@@ -100,7 +99,7 @@ func (s *Service) timeoutActivityAfter(ctx context.Context, t Todo, c proto.Sess
 // closeStalledTask records timeout_closing before stopping every current terminal Agent of task. If a response or the
 // final ledger write is lost, that durable intent completes only after the retained session is observed stopped.
 // Runtime-owned sessions never enter this path and keep their ordinary stalled / no_progress reminders.
-func (s *Service) closeStalledTask(ctx context.Context, task Todo, agents []proto.Session, now time.Time) {
+func (s *Service) closeStalledTask(ctx context.Context, task todobook.Todo, agents []proto.Session, now time.Time) {
 	if task.Supervision == nil || task.DoneAt != nil {
 		return
 	}
@@ -138,133 +137,74 @@ func (s *Service) closeStalledTask(ctx context.Context, task Todo, agents []prot
 		}
 	}
 
-	// Notify Inbox progress only after both todos.writing and supervise.writeMu are released (LIFO defer order).
-	var progressEv taskapp.TerminalEvent
-	defer func() {
-		if progressEv.Valid() {
-			s.notifyInboxTaskProgress(progressEv)
-		}
-	}()
-	// A supervisor action or a link move must win over a stop already being recovered. Keep their writers out while
-	// the current ledger and live rows are rechecked and the durable close intent is written.
-	s.todos.writing.Lock()
-	defer s.todos.writing.Unlock()
-	s.supervise.writeMu.Lock()
-	defer s.supervise.writeMu.Unlock()
-	current, ok := s.todoNow(task.ID)
-	if !ok || current.DoneAt != nil || current.Supervision == nil ||
-		!current.Supervision.UpdatedAt.Equal(task.Supervision.UpdatedAt) || current.Supervision.StateOf(current) != state {
-		return
+	progress, err := s.book().CloseStalled(ctx, task, currentAgents, now, stallCloseHost{s: s, recovering: recovering, now: now}, s.supervisionDB(), s.todoDB() != nil)
+	if err != nil {
+		s.logf("task %s: %v", task.ID, err)
 	}
-	s.todos.mu.RLock()
-	owned := true
-	for _, a := range current.Agents {
-		if a.Active() && s.todos.activeBySession[[2]string{a.MachineID, a.SessionID}] != task.ID {
-			owned = false
-		}
+	s.notifyLedgerProgress(progress) // the book's writers are free again
+}
+
+// stallCloseHost stops the agents of a stalled task for Book.CloseStalled, which holds the task's writers meanwhile.
+type stallCloseHost struct {
+	s          *Service
+	recovering bool
+	now        time.Time
+}
+
+func (h stallCloseHost) StallCommitted(ctx context.Context, id string, out todobook.LedgerResult) {
+	h.s.ledgerCommitEffects(ctx, id, out)
+}
+
+func (h stallCloseHost) StopStalledAgent(ctx context.Context, task, closing todobook.Todo, closingAt time.Time, c proto.Session) (stopped, dropped bool) {
+	s, now := h.s, h.now
+	live, ok := s.session(ctx, c.MachineID, c.SessionID)
+	if !ok {
+		return false, false
 	}
-	s.todos.mu.RUnlock()
-	if !owned {
-		return
+	if stoppedAgent(live) {
+		return true, false
 	}
-	cancelClosing := func() {
-		_, _, progressEv, _ = s.updateSupervisionGuardedLockedAtEvent(ctx, task.ID, now, nil, func(v *Supervision) bool {
-			if v.State != reviewClosing {
-				return false
-			}
-			v.State = ""
-			if v.Round > 0 {
-				v.State = todobook.ReviewRework
-			}
-			return true
-		}, nil)
+	if closing.DoneAt != nil || closing.Supervision == nil || closing.Supervision.State != reviewClosing ||
+		!closing.Supervision.UpdatedAt.Equal(closingAt) {
+		return false, false
 	}
-	if !recovering {
-		updated, changed, ev, err := s.updateSupervisionGuardedLockedAtEvent(ctx, task.ID, now, nil, func(v *Supervision) bool {
-			if v.State != task.Supervision.State || !v.UpdatedAt.Equal(task.Supervision.UpdatedAt) ||
-				stallpolicy.Active(v.QuietUntil, now) {
-				return false
-			}
-			v.State = reviewClosing
-			return true
-		}, nil)
-		if err != nil {
-			s.logf("task %s: record timeout intent: %v", task.ID, err)
-			return
-		}
-		if !changed {
-			return
-		}
-		if ev.Valid() {
-			progressEv = ev
-		}
-		task.Supervision = &updated
+	if !timeoutOwnedTerminal(live) || live.PaneID == "" || live.State != proto.StateWorking || live.PendingInteractions > 0 ||
+		stallpolicy.Active(closing.Supervision.QuietUntil, now) ||
+		h.recovering && s.timeoutActivityAfter(ctx, task, live, closingAt, now) {
+		return false, true
 	}
-	for _, c := range currentAgents {
-		live, ok := s.session(ctx, c.MachineID, c.SessionID)
-		if !ok {
-			return
-		}
-		if stoppedAgent(live) {
-			continue
-		}
-		closing, ok := s.todoNow(task.ID)
-		if !ok || closing.DoneAt != nil || closing.Supervision == nil || closing.Supervision.State != reviewClosing ||
-			!closing.Supervision.UpdatedAt.Equal(task.Supervision.UpdatedAt) {
-			return
-		}
-		if !timeoutOwnedTerminal(live) || live.PaneID == "" || live.State != proto.StateWorking || live.PendingInteractions > 0 ||
-			stallpolicy.Active(closing.Supervision.QuietUntil, now) ||
-			recovering && s.timeoutActivityAfter(ctx, current, live, task.Supervision.UpdatedAt, now) {
-			cancelClosing()
-			return
-		}
-		// An intent recorded during quiet needs a fresh timeout check even if the window expired
-		// during downtime. The intent's timestamp is not supervisor action.
-		if !recovering || stallpolicy.Active(current.Supervision.QuietUntil, current.Supervision.UpdatedAt) {
-			if _, due := s.stalledCloseDue(ctx, current, live, now); !due {
-				cancelClosing()
-				return
-			}
-		}
-		var result struct {
-			Stopped bool `json:"stopped"`
-		}
-		cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		// A working Agent cannot use retire=true: that form is deliberately for still Agents. Pass StopTimeout so the
-		// node records supervision-timeout provenance (not a user stop) and allows the assistant to resume it.
-		err := s.call(cctx, c.MachineID, deviceSessionStop, map[string]any{"session_id": c.SessionID, "stop_cause": proto.StopTimeout}, &result)
-		cancel()
-		if err != nil {
-			s.logf("task %s: stalled stop: %v", task.ID, err)
-			return // the call may have stopped the Agent: recover the durable intent before claiming anything
-		}
-		if !result.Stopped {
-			latest, ok := s.session(ctx, c.MachineID, c.SessionID)
-			if !ok || !stoppedAgent(latest) {
-				return
-			}
+	// An intent recorded during quiet needs a fresh timeout check even if the window expired
+	// during downtime. The intent's timestamp is not supervisor action.
+	if !h.recovering || stallpolicy.Active(task.Supervision.QuietUntil, task.Supervision.UpdatedAt) {
+		if _, due := s.stalledCloseDue(ctx, task, live, now); !due {
+			return false, true
 		}
 	}
-	if _, _, ev, err := s.updateSupervisionGuardedLockedAtEvent(ctx, task.ID, now, nil, func(v *Supervision) bool {
-		if v.State != reviewClosing || !v.UpdatedAt.Equal(task.Supervision.UpdatedAt) {
-			return false
-		}
-		v.State = reviewTimedOut
-		v.Reviews = append(v.Reviews, TaskReview{At: now.UTC(), Verdict: reviewTimedOut, By: "system"})
-		return true
-	}, nil); err != nil {
-		s.logf("task %s: record timeout: %v", task.ID, err)
-	} else if ev.Valid() {
-		progressEv = ev
+	var result struct {
+		Stopped bool `json:"stopped"`
 	}
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	// A working Agent cannot use retire=true: that form is deliberately for still Agents. Pass StopTimeout so the
+	// node records supervision-timeout provenance (not a user stop) and allows the assistant to resume it.
+	err := s.call(cctx, c.MachineID, deviceSessionStop, map[string]any{"session_id": c.SessionID, "stop_cause": proto.StopTimeout}, &result)
+	cancel()
+	if err != nil {
+		s.logf("task %s: stalled stop: %v", task.ID, err)
+		return false, false // the call may have stopped the Agent: recover the durable intent before claiming anything
+	}
+	if !result.Stopped {
+		if latest, ok := s.session(ctx, c.MachineID, c.SessionID); !ok || !stoppedAgent(latest) {
+			return false, false
+		}
+	}
+	return true, false
 }
 
 // continueTimedOut resumes the retained session through the same node call as the user's Resume. A plain send cannot
 // restart a stopped Agent, and resume_automatic would wrongly apply the assistant-only stop-cause restriction to the
 // user's explicit Continue. The node fills in the session's original launcher, transcript and workspace.
-func (s *Service) continueTimedOut(ctx context.Context, task Todo) (json.RawMessage, error) {
-	current, ok := s.todoNow(task.ID)
+func (s *Service) continueTimedOut(ctx context.Context, task todobook.Todo) (json.RawMessage, error) {
+	current, ok := s.book().Now(task.ID)
 	if !ok || current.Supervision == nil || current.Supervision.StateOf(current) != reviewTimedOut {
 		return s.todoView(ctx, task.ID)
 	}
@@ -315,15 +255,10 @@ func (s *Service) continueTimedOut(ctx context.Context, task Todo) (json.RawMess
 }
 
 func (s *Service) clearTimedOut(ctx context.Context, id string) error {
-	_, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
-		if v.State != reviewTimedOut {
-			return false
-		}
-		v.State = ""
-		if v.Round > 0 {
-			v.State = todobook.ReviewRework
-		}
-		return true
-	})
+	out, _, err := s.book().ClearTimedOut(ctx, id, s.supervisionDB(), s.todoDB() != nil)
+	if err == nil {
+		s.ledgerCommitEffects(ctx, id, out)
+		s.notifyLedgerProgress(out.Progress())
+	}
 	return err
 }

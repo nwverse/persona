@@ -270,8 +270,8 @@ func startLineIn(o *orcarttest.Fake) string {
 func isKept(n *Node, pane string) (until time.Time, kept bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	k, ok := n.keptStarts[pane]
-	return k.until, ok && !k.taken
+	until, taken, _, ok := n.sessionLaunch.Reservation(pane)
+	return until, ok && !taken
 }
 
 func keptOrcaStart(t *testing.T, used bool) (*Node, *orcaHost, *orcarttest.Fake, *host.Created, string) {
@@ -290,7 +290,7 @@ func keptOrcaStart(t *testing.T, used bool) (*Node, *orcaHost, *orcarttest.Fake,
 			t.Fatal(err)
 		}
 	}
-	n.keepStartTab(h, c, "", "")
+	n.sessionLaunch.Tabs(&n.mu, &n.panes).Keep(h, c, "", "")
 	withStartWaits(n, 100*time.Millisecond, 100*time.Millisecond)
 	return n, h, o, c, root
 }

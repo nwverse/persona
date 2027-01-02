@@ -17,6 +17,8 @@ import (
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/larkhost"
+	"github.com/nwverse/persona/server/internal/larksyncwire"
 	"github.com/nwverse/persona/server/internal/proto"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -24,6 +26,17 @@ import (
 
 // The chat of TestRapidPresses: pressChat's cards and messages, over the channels' real book. The database outlives the
 // manager; the manager can stop at any moment, and what it still does then reaches nobody.
+
+// The composition root is not linked into this test package, so the Feishu channel reservation it registers in
+// every build is declared here for the tenure assertions.
+func init() {
+	botport.ReserveChannel(capabilitywire.SuccessorDecl{
+		Capability:     larksyncwire.CapabilityBot,
+		Point:          "channel",
+		ExtensionID:    larkhost.ModuleID,
+		ContributionID: channel.Feishu,
+	})
+}
 
 var errOutage = errors.New("synthetic outage")
 

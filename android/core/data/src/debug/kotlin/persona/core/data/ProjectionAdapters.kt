@@ -1,6 +1,14 @@
 package persona.core.data
 
 import java.time.Instant
+import java.time.ZoneId
+import java.util.concurrent.TimeUnit
+import persona.core.contracts.ConversationBranch
+import persona.core.contracts.Item
+import persona.core.contracts.TailBranch
+import persona.core.domain.rewind.BranchViewState
+import persona.core.domain.rewind.RewindEligibility
+import persona.core.domain.rewind.SelectedBranch
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import persona.core.contracts.FeedItem
@@ -10,7 +18,12 @@ import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
+import persona.core.contracts.api.ChatActions
+import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.HubPreferenceSet
+import persona.core.contracts.generated.ExtensionGraphComponent
+import persona.core.contracts.generated.InboxStoredSources
+import persona.core.hub.OkHttpHubConnection
 import persona.core.contracts.api.ManagerRoster
 import persona.core.contracts.api.UsageAccount
 import persona.core.domain.StarPromptEvent
@@ -52,6 +65,34 @@ object ProjectionAdapters {
     private val notices = ShadowInjectedAdapter(worker)
     private val prompts = ShadowStarPromptAdapter(worker)
     private val agents = ShadowAgentNamesAdapter(worker)
+    private val rewind = ShadowRewindAdapter(worker)
+    private val forward = ShadowForwardAdapter(worker)
+    private val times = ShadowTimeRuleAdapter(worker)
+    private val graphs = ShadowGraphLayoutAdapter(worker)
+    private val sources = ShadowInboxSourcesAdapter(worker)
+    private val details = ShadowSessionInfoAdapter(worker)
+
+    fun graphLayout(graph: ExtensionGraphComponent, folded: Set<String>?, read: () -> ObservedGraphLayout) =
+        graphs.observe(graph, folded, read)
+    fun inboxSources(larkOffered: Boolean, mailOffered: Boolean, stored: InboxStoredSources?, lark: Boolean, mail: Boolean) =
+        sources.observe(larkOffered, mailOffered, stored, lark, mail)
+    fun sessionActions(delegate: ChatActions, connection: HubConnection): ChatActions =
+        if (connection is OkHttpHubConnection)
+            ShadowSessionActions(delegate, details, { connection.serverFeatures.value }, connection::request)
+        else delegate
+
+    fun editEligibility(session: Session, item: Item, readOnly: Boolean, sending: Boolean, queued: Boolean,
+        assistant: Boolean, hasImages: Boolean, imageOnly: Boolean, local: RewindEligibility) =
+        rewind.edit(session, item, readOnly, sending, queued, assistant, hasImages, imageOnly, local)
+    fun branchView(items: List<Item>, feed: List<FeedItem>, tails: List<TailBranch>, payloads: Map<String, ConversationBranch>,
+        selection: SelectedBranch?, local: BranchViewState) = rewind.view(items, feed, tails, selection,
+        selection?.let { payloads[it.branchId] }, local)
+    fun forwardWrite(xml: String, block: () -> ObservedForwardBlock?) = forward.write(xml, block)
+    fun forwardRead(text: String, count: Int, parsed: () -> ObservedForwardRead?) = forward.read(text, count, parsed)
+    fun chatTime(time: Instant, now: Instant, zone: ZoneId, unit: TimeUnit?, count: Int) =
+        times.observe(ProjectionKind.ChatTime, time, now, zone, unit, count.toLong())
+    fun agentTime(time: Instant, now: Instant, unit: TimeUnit, count: Long) =
+        times.observe(ProjectionKind.AgentTime, time, now, ZoneId.systemDefault(), unit, count)
 
     fun injected(text: String, local: Injected?) = notices.observe(text, local)
     fun starPrompt(before: StarPromptState, event: StarPromptEvent, now: Long, step: StarPromptStep) =

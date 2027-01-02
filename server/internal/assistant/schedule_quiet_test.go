@@ -317,7 +317,7 @@ func TestScheduleRunQuietWatcherRecordsTheRun(t *testing.T) {
 				x := newQuietFixture(t, s, f, func(task *schedule.Task) {
 					if c.closedState != "" {
 						task.TodoID = "closed"
-						putTodo(s, Todo{ID: task.TodoID, DoneAt: new(time.Now()), Supervision: &Supervision{Supervisor: "previous", State: c.closedState}})
+						putTodo(s, todobook.Todo{ID: task.TodoID, DoneAt: new(time.Now()), Supervision: &todobook.Supervision{Supervisor: "previous", State: c.closedState}})
 					}
 				})
 				if c.quiet {

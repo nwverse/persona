@@ -69,7 +69,7 @@ func (s *Service) queueRuntimeBusy(planID string, i int, t PlanTask, err error, 
 	reason := startfailure.RuntimeBusyReason(s.lang(ctx), t.Machine, code, runtimeBusyQueueKey, s.runtimeBusyMaxWait(ctx))
 	var q TaskQueue
 	if perr := taskapp.SettleAdmission(ctx, s.runCtx(), t.ordinaryAdmissionClaim(), taskFailTimeout, errPlanNotFound, s.logf, func(write context.Context) error {
-		todo, ok := s.todoNow(t.TodoID)
+		todo, ok := s.book().Now(t.TodoID)
 		return s.patchPlanTask(write, planID, i, func(pt *PlanTask) {
 			if pt.TodoID != t.TodoID || t.ordinaryAdmissionClaim() && !sameStartSettlement(*pt, t) {
 				return

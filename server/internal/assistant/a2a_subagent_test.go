@@ -17,6 +17,7 @@ import (
 	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -365,7 +366,7 @@ func TestSubagentCheckedWarmRefreshZeroQueriesAndPerMachinePrune(t *testing.T) {
 	s, _, st, _, _ := memA2AFixture(t)
 	// Seed one known A2A subagent on mac.
 	body, _ := json.Marshal(a2ahop.Body{Launch: &a2ahop.Launch{CWD: "/code/app", Subagent: true}})
-	if _, err := st.A2ACreate(ctx, db.A2ARow{
+	if _, err := st.A2ACreate(ctx, assistantwire.A2ARow{
 		ID: "task-warm-1", Owner: "mac/lead", Request: "req-warm-1", Context: "ctx-warm-1",
 		SourceMachine: "mac", SourceSession: "lead", TargetMachine: "mac", TargetSession: "sub-1",
 		State: a2ahop.Working, Body: body,
@@ -494,7 +495,7 @@ func TestLegacySpawnedSubagentLoadsWithoutInitializingTodos(t *testing.T) {
 	}
 
 	// 2. Next call recovers both cross-machine and same-machine task_spawn provenance directly
-	// without calling ListTodos or marking s.todos.loaded.
+	// without calling ListTodos or marking s.book().Loaded().
 	st.agentsMu.Lock()
 	st.agentsErr = nil
 	st.agentsMu.Unlock()
@@ -512,9 +513,7 @@ func TestLegacySpawnedSubagentLoadsWithoutInitializingTodos(t *testing.T) {
 		localRows[0].SubagentOrigin() != proto.SubagentOriginSpawned {
 		t.Fatalf("same-machine task_spawn provenance wrong: %+v %+v", localRows[0], localRows[0].Hierarchy)
 	}
-	s.todos.mu.RLock()
-	todosLoaded := s.todos.loaded
-	s.todos.mu.RUnlock()
+	todosLoaded := s.book().Loaded()
 	st.agentsMu.Lock()
 	listTodosHit := st.listTodosHit
 	st.agentsMu.Unlock()
@@ -531,12 +530,9 @@ func TestLegacySpawnedSubagentLoadsWithoutInitializingTodos(t *testing.T) {
 		},
 	}
 	s2 := New(Options{Hub: newFakeHub(), Store: func() Store { return st2 }, Logf: testLogf(t)})
-	s2.todos.mu.Lock()
-	s2.todos.loaded = true
-	s2.todos.todos = map[string]*Todo{
-		"t2": {ID: "t2", Agents: []TodoAgent{{MachineID: "box", SessionID: "mem-spawn", Source: sourceSpawned, Via: "mac/lead"}}},
-	}
-	s2.todos.mu.Unlock()
+	replaceTodoRowsForTest(s2, map[string]*todobook.Todo{
+		"t2": {ID: "t2", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "mem-spawn", Source: sourceSpawned, Via: "mac/lead"}}},
+	})
 	memRows := []proto.Session{{MachineID: "box", SessionID: "mem-spawn", Status: proto.StatusWorking}}
 	s2.decorateSubagents(ctx, "box", memRows)
 	if !memRows[0].IsSubagent || memRows[0].ParentSessionID != "lead" || memRows[0].ParentMachineID() != "mac" ||
@@ -608,7 +604,7 @@ func archivedSubagentCacheFixture(tb testing.TB, liveCount, listedArchCount, tai
 		tb.Fatal(err)
 	}
 	body, _ := json.Marshal(a2ahop.Body{Launch: &a2ahop.Launch{CWD: "/code/app", Subagent: true}})
-	if _, err := st.A2ACreate(ctx, db.A2ARow{
+	if _, err := st.A2ACreate(ctx, assistantwire.A2ARow{
 		ID: "task-arch-cache-1", Owner: "mac/live-000", Request: "req-arch-cache-1", Context: "ctx-arch-cache-1",
 		SourceMachine: "mac", SourceSession: "live-000", TargetMachine: "mac", TargetSession: "sub-1",
 		State: a2ahop.Working, Body: body,
@@ -781,7 +777,7 @@ func TestInterruptConvergesWaitingA2ATask(t *testing.T) {
 	s, h, st, parent, peer := memA2AFixture(t)
 	ctx := t.Context()
 	task := &a2ahop.Task{
-		A2ARow:   db.A2ARow{ID: randomHex(16), Owner: parent.Owner, Request: "req-interrupt-converge", Context: randomHex(16), TargetMachine: peer.Machine, TargetSession: peer.Session, SourceMachine: parent.Ref.Machine, SourceSession: parent.Ref.Session},
+		A2ARow:   assistantwire.A2ARow{ID: randomHex(16), Owner: parent.Owner, Request: "req-interrupt-converge", Context: randomHex(16), TargetMachine: peer.Machine, TargetSession: peer.Session, SourceMachine: parent.Ref.Machine, SourceSession: parent.Ref.Session},
 		TaskBody: a2ahop.Body{Wake: true, Launch: &a2ahop.Launch{CWD: "/code/app", Subagent: true, Pending: false}},
 	}
 	task.Append(a2ahop.Event{ID: "m1", Kind: "message", Text: "do the work", State: "submitted", Delivery: relaypriority.A2ADelivered})

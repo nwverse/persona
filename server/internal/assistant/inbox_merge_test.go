@@ -160,14 +160,14 @@ func TestInboxTodoAndUndo(t *testing.T) {
 	if a.Open() || a.DoneBy != doneByTodo || a.Chain[len(a.Chain)-1].Link == nil || a.Chain[len(a.Chain)-1].Link.Type != record.LinkTodo {
 		t.Fatalf("row a: %+v", a)
 	}
-	if _, ok := h.Service.todoNow(made[0].(map[string]any)["todo"].(map[string]any)["id"].(string)); !ok {
+	if _, ok := h.Service.book().Now(made[0].(map[string]any)["todo"].(map[string]any)["id"].(string)); !ok {
 		t.Fatal("no to-do")
 	}
 	code, out = inboxCall(t, mux, "POST", "/api/v1/inbox/todo/undo", fmt.Sprintf(`{"items":%s}`, rawJSON(out["undo"].(map[string]any)["items"])))
 	if code != 200 || !h.Service.inbox.look().Items()["a"].Open() || !h.Service.inbox.look().Items()["b"].Open() {
 		t.Fatalf("undo %d %v", code, out)
 	}
-	if _, ok := h.Service.todoNow(made[0].(map[string]any)["todo"].(map[string]any)["id"].(string)); ok {
+	if _, ok := h.Service.book().Now(made[0].(map[string]any)["todo"].(map[string]any)["id"].(string)); ok {
 		t.Fatal("to-do stays after Undo")
 	}
 }
@@ -217,7 +217,7 @@ func TestInboxTodoUndoDeleteFailureKeepsRowFiled(t *testing.T) {
 	if row := h.Service.inbox.look().Items()["a"]; row.Open() || row.DoneBy != doneByTodo {
 		t.Fatalf("the failed row must remain filed as a to-do: %+v", row)
 	}
-	if _, ok := h.Service.todoNow(todoID); !ok {
+	if _, ok := h.Service.book().Now(todoID); !ok {
 		t.Fatal("the failed deletion must retain the to-do")
 	}
 
@@ -225,7 +225,7 @@ func TestInboxTodoUndoDeleteFailureKeepsRowFiled(t *testing.T) {
 	if len(res.Changed) != 1 || len(res.Failed) != 0 || !h.Service.inbox.look().Items()["a"].Open() {
 		t.Fatalf("the retry must reopen the row once: %+v", res)
 	}
-	if _, ok := h.Service.todoNow(todoID); ok {
+	if _, ok := h.Service.book().Now(todoID); ok {
 		t.Fatal("the retry must delete the to-do")
 	}
 }
@@ -244,7 +244,7 @@ func TestConfirmTodoSuggestion(t *testing.T) {
 		t.Fatalf("%v %+v", err, out)
 	}
 	last := out.Chain[len(out.Chain)-1]
-	td, ok := h.Service.todoNow(last.Link.ID)
+	td, ok := h.Service.book().Now(last.Link.ID)
 	if !ok || td.Title != "Send Ana the numbers" || td.DueDate != "2026-11-16" || td.InboxItem != "b" {
 		t.Fatalf("to-do %+v %v", td, ok)
 	}

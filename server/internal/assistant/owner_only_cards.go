@@ -3,10 +3,11 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"

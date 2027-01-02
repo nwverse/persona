@@ -523,12 +523,7 @@ func isRecoverableWorkerInterrupt(text string) bool {
 	if strings.EqualFold(text, "the Antigravity CLI signed in again") {
 		return true
 	}
-	switch text {
-	case "agy acp exited (0)", "agy acp exited (SIGTERM)", "agy acp exited (SIGKILL)":
-		return true
-	default:
-		return false
-	}
+	return turnrecovery.WorkerKillInterrupt(text, "") || text == "agy acp exited (0)"
 }
 
 // EvaluateLookingSweep decides how sweepInboxAgents should handle a Looking processing session.

@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -29,7 +30,7 @@ var (
 )
 
 // todoDueString is t's deadline as PlanTask.Due keeps it ("" without one).
-func todoDueString(t Todo) string {
+func todoDueString(t todobook.Todo) string {
 	if t.DueAt != nil {
 		return t.DueAt.UTC().Format(time.RFC3339)
 	}
@@ -38,7 +39,7 @@ func todoDueString(t Todo) string {
 
 // applyPlanTaskDue gives supervised task t's to-do its deadline when it starts at now: an explicit due wins, a to-do
 // that has one keeps it, any other gets one from t's estimate. t.Due and t.DueSource say what it became.
-func (s *Service) applyPlanTaskDue(ctx context.Context, todo Todo, t *PlanTask, now time.Time) Todo {
+func (s *Service) applyPlanTaskDue(ctx context.Context, todo todobook.Todo, t *PlanTask, now time.Time) todobook.Todo {
 	loc := s.location(ctx)
 	var e db.TodoEdit
 	switch {

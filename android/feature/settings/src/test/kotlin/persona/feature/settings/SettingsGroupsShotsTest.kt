@@ -157,12 +157,12 @@ class SettingsGroupsShotsTest {
         assertTrue(top("默认数字助理") < top("助手的设置"))
         rule.onNodeWithText("助手的设置").assertExists()
         // 2. Intelligence (assistant-scoped).
-        val intelligence = listOf("智能", "助手资料", "自动化", "长期授权")
+        val intelligence = listOf("智能", "助手资料", "自动化", "权限")
         assertTrue(top("助手的设置") < top("智能"))
         intelligence.zipWithNext().forEach { (a, b) -> assertTrue("$a before $b", top(a) < top(b)) }
         // 3. Capabilities (assistant-scoped), followed by assistant scope footnote.
         val capabilities = listOf("能力", "模型", "Agent", "仓库", "技能与工具", "常用提示词", "集成与扩展")
-        assertTrue(top("长期授权") < top("能力"))
+        assertTrue(top("权限") < top("能力"))
         capabilities.zipWithNext().forEach { (a, b) -> assertTrue("$a before $b", top(a) < top(b)) }
         rule.onNodeWithText("只显示「助手」自己的内容。要改别的助手，先切换过去。").assertExists()
         // 4. System (device & Hub), followed by system footnote.

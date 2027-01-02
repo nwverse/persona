@@ -113,3 +113,18 @@ func TestHideDispatchedAgentsMetadata(t *testing.T) {
 		t.Errorf("missing expected metadata: %+v", want)
 	}
 }
+
+func TestMachineIDMetadata(t *testing.T) {
+	view, ok := New(true).View()
+	if !ok {
+		t.Fatal("sidecar is not available after opt-in")
+	}
+	want := assistantwire.SettingMetadata{
+		Key: settings.MachineIDKey, Scope: account, Exposure: advanced, Risk: high,
+		Default: "policy:manager_default_computer",
+		Impact:  settings.ManagerEntry(settings.MachineIDKey, nil).About,
+	}
+	if !slices.Contains(view.Entries, want) {
+		t.Errorf("missing expected metadata: %+v", want)
+	}
+}

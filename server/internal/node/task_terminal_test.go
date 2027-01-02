@@ -224,11 +224,11 @@ func TestTaskTerminalReceiptRequiresSpecificNewPane(t *testing.T) {
 	n, _, target, _, _ := taskTerminalFixture(t)
 	s := &proto.Session{SessionID: sidA, PaneID: target.PaneID, TabID: target.TabID, WorkspaceID: target.WorkspaceID, Agent: "claude"}
 	for _, pane := range []string{"", "replacement"} {
-		if n.reclaimer().TaskReceipt(t.Context(), n, s, pane, target.Token) != nil {
+		if n.reclaimer().ForWork(n).TaskReceipt(t.Context(), s, pane, target.Token) != nil {
 			t.Fatal("issued a receipt for a pane this start did not create")
 		}
 	}
-	if got := n.reclaimer().TaskReceipt(t.Context(), n, s, target.PaneID, target.Token); got == nil || *got != target {
+	if got := n.reclaimer().ForWork(n).TaskReceipt(t.Context(), s, target.PaneID, target.Token); got == nil || *got != target {
 		t.Fatalf("new pane receipt = %+v, want %+v", got, target)
 	}
 }

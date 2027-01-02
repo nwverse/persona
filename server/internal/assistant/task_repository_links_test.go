@@ -39,11 +39,8 @@ func TestCoreRepositoryTaskLinksReadMemory(t *testing.T) {
 	st.mu.Lock()
 	st.sets[td.ID] = repository.TaskSet{TodoID: td.ID, Revision: 1, Repositories: repos}
 	st.mu.Unlock()
-	e.s.todos.mu.Lock()
-	row := e.s.todos.todos[td.ID]
-	row.PRURL, row.PRStatus = pr, &stages.TodoPRStatus{URL: pr, State: "merged", CheckedAt: time.Now()}
-	row.OtherPRs = []stages.TodoPRStatus{{URL: mr, State: "open", CheckedAt: time.Now()}}
-	e.s.todos.mu.Unlock()
+	now := time.Now()
+	e.s.book().SetStage(td.ID, stages.TodoStage{PR: pr, PRStatus: &stages.TodoPRStatus{URL: pr, State: "merged", CheckedAt: now}, EarlierPRStatus: map[string]stages.TodoPRStatus{mr: {URL: mr, State: "open", CheckedAt: now}}})
 
 	core := "/api/v1/tasks/" + td.ID
 	list := decodeTaskReply[assistantwire.TaskLinksReply](t, e.must(http.MethodGet, core+"/links", "")).Links

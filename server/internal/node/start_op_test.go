@@ -1,9 +1,7 @@
 package node
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"sync/atomic"
 	"testing"
 
@@ -243,15 +241,6 @@ func TestStartOpIDFailedStartReleasesOpForRetry(t *testing.T) {
 	}
 	if calls.Load() != 2 {
 		t.Fatalf("calls=%d, want 2", calls.Load())
-	}
-}
-
-func TestStartStatusRequiresOpID(t *testing.T) {
-	n := &Node{state: newRecords()}
-	_, err := n.startStatus(context.Background(), json.RawMessage(`{}`))
-	var re *rpc.Error
-	if !errors.As(err, &re) || re.Code != "invalid_params" {
-		t.Fatalf("expected invalid_params, got %v", err)
 	}
 }
 

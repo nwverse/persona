@@ -14,6 +14,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -129,7 +130,7 @@ type logicalConversationReader interface {
 }
 
 type sentAsUserInteractionReader interface {
-	SentAsUsersForInteractions(ctx context.Context, ids []string, since time.Time) ([]db.SentAsUser, error)
+	SentAsUsersForInteractions(ctx context.Context, ids []string, since time.Time) ([]connectorwire.SentAsUser, error)
 }
 
 type logicalInteractionFinisher interface {
@@ -398,7 +399,7 @@ func (c *Component) resolvePhysicalLogical(ctx context.Context, machine, session
 	if !ok || session == "" {
 		return nil, nil
 	}
-	readCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+	readCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 	defer cancel()
 	var found *db.LogicalConversation
 	for _, alias := range expandAliases(machine, aliases) {
@@ -575,9 +576,9 @@ func (c *Component) ReserveComposing(
 	}
 	expiresAt := ix.ExpiresAt
 	if expiresAt.IsZero() {
-		expiresAt = ix.CreatedAt.Add(cmp.Or(c.host.ApprovalWaitingWindow(), 24*time.Hour)).UTC()
+		expiresAt = ix.CreatedAt.Add(cmp.Or(c.approvalWaitingWindow(), 24*time.Hour)).UTC()
 	}
-	writeCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+	writeCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 	defer cancel()
 	if err := st.ReservePreparedApprovalComposing(writeCtx, db.PreparedApprovalLifecycle{
 		InteractionID:    ix.ID,
@@ -608,7 +609,7 @@ func (c *Component) CancelComposing(ctx context.Context, id string, createdAt ti
 	if id == "" {
 		return
 	}
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.host.HistoryTimeout())
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.historyTimeout())
 	defer cancel()
 	if lst, ok := c.host.Store().(preparedApprovalLifecycleStore); ok {
 		_, _ = lst.CancelComposingPreparedApproval(writeCtx, id, createdAt)
@@ -625,7 +626,7 @@ func (c *Component) IsWithdrawn(ctx context.Context, id string) bool {
 	if !ok || id == "" {
 		return false
 	}
-	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.host.HistoryTimeout())
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.historyTimeout())
 	defer cancel()
 	rec, found, err := st.GetPreparedApprovalLifecycle(readCtx, id)
 	return err == nil && found && rec.State == db.PreparedApprovalWithdrawn
@@ -697,7 +698,7 @@ func (c *Component) PersistTracked(ctx context.Context, ix proto.Interaction, op
 	if !valid {
 		return nil, false
 	}
-	writeCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+	writeCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 	defer cancel()
 	if lst, hasLC := st.(preparedApprovalLifecycleStore); hasLC && d.Family() == approvalops.FamilyMessageSend {
 		lm, ls, okOrigin := c.ResolveCardLogicalOrigin(ctx, d.MachineID(), d.SessionID(), "", "", aliases)
@@ -747,7 +748,7 @@ func (c *Component) PromoteOrPersist(ctx context.Context, ix proto.Interaction, 
 	}
 	lst, hasLC := c.host.Store().(preparedApprovalLifecycleStore)
 	if hasLC && d.Family() == approvalops.FamilyMessageSend {
-		writeCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+		writeCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 		promoted, state, err := lst.PromotePreparedApprovalFromComposing(writeCtx, ix.ID, ix.CreatedAt, ix.ExpiresAt, envelope)
 		cancel()
 		if err != nil {
@@ -779,7 +780,7 @@ func (c *Component) WithdrawCAS(ctx context.Context, id, reason string, now time
 	if !ok {
 		return false, db.PreparedApprovalLifecycle{}, false, nil
 	}
-	writeCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+	writeCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 	defer cancel()
 	won, row, found, err := st.WithdrawPreparedApproval(writeCtx, id, reason, now)
 	if err == nil && (won || (found && row.State != db.PreparedApprovalComposing)) {
@@ -799,7 +800,7 @@ func (c *Component) WithdrawLive(ctx context.Context, id string, ix proto.Intera
 	}
 	if hasDurable {
 		if st, ok := c.host.Store().(preparedApprovalStore); ok {
-			readCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+			readCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 			state, createdAt, expiresAt, env, found, err := st.GetPreparedApproval(readCtx, id)
 			cancel()
 			if err != nil {
@@ -810,7 +811,7 @@ func (c *Component) WithdrawLive(ctx context.Context, id string, ix proto.Intera
 				if state != db.PreparedApprovalPending || (!expiresAt.IsZero() && !expiresAt.After(now)) {
 					return false, db.PreparedApprovalLifecycle{InteractionID: id, CreatedAt: createdAt, ExpiresAt: expiresAt, State: state, Envelope: env}, true, nil
 				}
-				writeCtx, wCancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+				writeCtx, wCancel := context.WithTimeout(ctx, c.historyTimeout())
 				finErr := st.FinishPreparedApproval(writeCtx, id, createdAt, db.PreparedApprovalCancelled)
 				wCancel()
 				if finErr != nil {
@@ -878,15 +879,18 @@ func (c *Component) finishLogicalInteractionRoute(ctx context.Context, id string
 		return
 	}
 	if routes, ok := c.host.Store().(logicalInteractionFinisher); ok {
-		routeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.host.HistoryTimeout())
+		routeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.historyTimeout())
 		_ = routes.FinishConversationInteraction(routeCtx, id)
 		cancel()
 	}
 }
 
-// abortJournal drives the journal abort through the host's current steps/port.
+// abortJournal drives the journal abort through the wired journal steps/port.
 func (c *Component) abortJournal(ctx context.Context, ix proto.Interaction) {
-	steps, jp := c.host.Journal()
+	steps, jp := c.journal()
+	if steps == nil {
+		return
+	}
 	steps.Aborted(jp, ctx, ix)
 }
 
@@ -897,7 +901,7 @@ func (c *Component) abortJournalEntry(ctx context.Context, ix proto.Interaction,
 	}
 	if setStore, ok := c.host.Store().(settingStore); ok {
 		var jb JournalBook
-		jCtx, jCancel := context.WithTimeout(context.WithoutCancel(ctx), c.host.HistoryTimeout())
+		jCtx, jCancel := context.WithTimeout(context.WithoutCancel(ctx), c.historyTimeout())
 		if jb.Load(jCtx, setStore) == nil {
 			_ = jb.Aborted(jCtx, setStore, ix)
 		}
@@ -907,7 +911,7 @@ func (c *Component) abortJournalEntry(ctx context.Context, ix proto.Interaction,
 
 func (c *Component) finishWithdrawnOccurrence(ctx context.Context, ix proto.Interaction, r *proto.Resolution) (matched bool, err error) {
 	if st, ok := c.host.Store().(occurrenceInteractionFinisher); ok {
-		writeCtx, cancel := context.WithTimeout(db.WithEndedBy(context.WithoutCancel(ctx), db.EndedByWithdrawn), c.host.HistoryTimeout())
+		writeCtx, cancel := context.WithTimeout(db.WithEndedBy(context.WithoutCancel(ctx), db.EndedByWithdrawn), c.historyTimeout())
 		matched, currentTerminal, ferr := st.FinishInteractionOccurrence(writeCtx, ix, "cancelled", r)
 		cancel()
 		if ferr != nil {
@@ -956,7 +960,7 @@ func (c *Component) finalizeWithdrawnInteraction(
 		return nil
 	}
 	c.finishLogicalInteractionRoute(ctx, ix.ID)
-	c.host.TellResolved(assistantwire.FleetResolved{ID: assistantwire.FleetResolvedID(ix.ID), CreatedAt: ix.CreatedAt})
+	c.tellResolved(assistantwire.FleetResolved{ID: assistantwire.FleetResolvedID(ix.ID), CreatedAt: ix.CreatedAt})
 	if onFinalized != nil {
 		onFinalized(ix, r)
 	}
@@ -1259,7 +1263,7 @@ func (c *Component) ReserveComposingWithJournal(
 		}
 		expiresAt := ix.ExpiresAt
 		if expiresAt.IsZero() {
-			expiresAt = ix.CreatedAt.Add(cmp.Or(c.host.ApprovalWaitingWindow(), 24*time.Hour)).UTC()
+			expiresAt = ix.CreatedAt.Add(cmp.Or(c.approvalWaitingWindow(), 24*time.Hour)).UTC()
 		}
 		now := time.Now().UTC()
 		reserveRec := db.PreparedApprovalLifecycle{
@@ -1269,7 +1273,7 @@ func (c *Component) ReserveComposingWithJournal(
 			LogicalMachine: lm, LogicalSession: ls, TargetKey: targetKey, DraftPayloadHash: draftHash,
 			OutboundEventID: eventID, SendID: sendID, IdempotencyToken: token,
 		}
-		writeCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+		writeCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 		bySendID, byHash, reserved, rErr := checkedStore.ReservePreparedApprovalComposingChecked(writeCtx, reserveRec, expandAliases(lm, aliases), "", now)
 		cancel()
 		if rErr != nil {
@@ -1288,7 +1292,7 @@ func (c *Component) ReserveComposingWithJournal(
 			}
 			c.markComposing(ix.ID, ix.CreatedAt)
 			now2 := time.Now().UTC()
-			wCtx2, c2 := context.WithTimeout(ctx, c.host.HistoryTimeout())
+			wCtx2, c2 := context.WithTimeout(ctx, c.historyTimeout())
 			byS2, byH2, res2, err2 := checkedStore.ReservePreparedApprovalComposingChecked(wCtx2, reserveRec, expandAliases(lm, aliases), bySendID.InteractionID, now2)
 			c2()
 			if err2 != nil {
@@ -1483,7 +1487,7 @@ func (c *Component) GetLifecycle(ctx context.Context, id string) (db.PreparedApp
 	if !ok {
 		return db.PreparedApprovalLifecycle{}, false, nil
 	}
-	readCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+	readCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 	defer cancel()
 	return st.GetPreparedApprovalLifecycle(readCtx, id)
 }
@@ -1577,7 +1581,7 @@ func (c *Component) readInteractionRecord(ctx context.Context, id string) (*db.I
 	if !ok {
 		return nil, nil
 	}
-	readCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+	readCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 	defer cancel()
 	return recStore.InteractionRecord(readCtx, id)
 }
@@ -1599,11 +1603,11 @@ func (c *Component) lookupOutboundEventID(ctx context.Context, id string, row *d
 			}
 		}
 	}
-	sentStore, ok := c.host.Store().(sentAsUserInteractionReader)
+	sentStore, ok := c.sentStore().(sentAsUserInteractionReader)
 	if !ok {
 		return ""
 	}
-	readCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+	readCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 	defer cancel()
 	rows, err := sentStore.SentAsUsersForInteractions(readCtx, []string{id}, now.UTC().Add(-sentEventLookback))
 	if err != nil {
@@ -1682,7 +1686,7 @@ func (c *Component) CheckMessageSendCoalesce(
 	if !ok || logicalMachine == "" || logicalSession == "" {
 		return "", nil
 	}
-	readCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+	readCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 	defer cancel()
 	bySendID, byHash, err := st.FindActiveMessageSendByOrigin(readCtx, expandAliases(logicalMachine, aliases), logicalSession, targetKey, draftPayloadHash, sendID, now.UTC())
 	if err != nil {
@@ -1700,7 +1704,7 @@ func (c *Component) listOwnPendingMessageSends(ctx context.Context, machine, ses
 	if !okOrigin || lm == "" || ls == "" {
 		return nil
 	}
-	readCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+	readCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 	defer cancel()
 	rows, err := st.ListActiveMessageSendApprovalsForOrigin(readCtx, expandAliases(lm, aliases), ls, time.Now().UTC(), pendingSummaryMaxItems)
 	if err != nil || len(rows) == 0 {
@@ -1778,7 +1782,7 @@ func (c *Component) reconcileComposingRows(ctx context.Context, st preparedAppro
 		envelope  []byte
 	}
 	var rows []composingRow
-	readCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+	readCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 	err := st.ScanPreparedApprovalsByState(readCtx, db.PreparedApprovalComposing, func(id string, createdAt, _ time.Time, envelope []byte) error {
 		rows = append(rows, composingRow{id: id, createdAt: createdAt, envelope: append([]byte(nil), envelope...)})
 		return nil
@@ -1792,17 +1796,17 @@ func (c *Component) reconcileComposingRows(ctx context.Context, st preparedAppro
 		if c.isLiveComposing(row.id, row.createdAt) {
 			continue
 		}
-		if liveAt, live := c.host.LivePreparedCreatedAt(row.id); live && sameTimestampMicro(liveAt, row.createdAt) {
+		if liveAt, live := c.livePreparedCreatedAt(row.id); live && sameTimestampMicro(liveAt, row.createdAt) {
 			continue
 		}
 		var lc db.PreparedApprovalLifecycle
 		hasLC := false
 		if lst, ok := st.(preparedApprovalLifecycleStore); ok {
-			lcCtx, lcCancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+			lcCtx, lcCancel := context.WithTimeout(ctx, c.historyTimeout())
 			lc, hasLC, _ = lst.GetPreparedApprovalLifecycle(lcCtx, row.id)
 			lcCancel()
 		}
-		writeCtx, wCancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+		writeCtx, wCancel := context.WithTimeout(ctx, c.historyTimeout())
 		var cancelled bool
 		var finErr error
 		if lst, ok := st.(preparedApprovalLifecycleStore); ok {

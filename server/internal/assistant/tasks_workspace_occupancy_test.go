@@ -10,11 +10,12 @@ import (
 	"testing/synctest"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // occupancyWriter is an open to-do whose Agent "writer" on box was linked in dir.
-func occupancyWriter(t *testing.T, s *Service, dir string) Todo {
+func occupancyWriter(t *testing.T, s *Service, dir string) todobook.Todo {
 	t.Helper()
 	ctx := context.Background()
 	owner, err := s.createTodo(ctx, "Writer in "+dir, "", "other-chat", "")
@@ -158,15 +159,13 @@ func TestTaskWorkspaceOwnerHomeIsAContainer(t *testing.T) {
 // folder; an Agent waiting on its owner keeps it, and an unlisted one stays fail-closed.
 func TestTaskWorkspaceOwnerFollowsTheRunLifecycle(t *testing.T) {
 	ctx := context.Background()
-	setAgent := func(s *Service, id string, change func(*Todo)) {
-		s.todos.mu.Lock()
-		change(s.todos.todos[id])
-		s.todos.mu.Unlock()
+	setAgent := func(s *Service, id string, change func(*todobook.Todo)) {
+		bookEditFull(s, id, change)
 	}
 	for _, tc := range []struct {
 		name    string
 		session *proto.Session
-		change  func(*Todo)
+		change  func(*todobook.Todo)
 		holds   bool
 	}{
 		{name: "unlisted session stays fail-closed", holds: true},
@@ -174,9 +173,9 @@ func TestTaskWorkspaceOwnerFollowsTheRunLifecycle(t *testing.T) {
 		{name: "working", session: &proto.Session{SessionID: "writer", MachineID: "box", Status: proto.StatusWorking, State: proto.StateWorking}, holds: true},
 		{name: "archived session", session: &proto.Session{SessionID: "writer", MachineID: "box", Archived: true}},
 		{name: "session went offline", session: &proto.Session{SessionID: "writer", MachineID: "box", Status: proto.StatusOffline}},
-		{name: "agent never started", change: func(t *Todo) { t.Agents[0].StartError = "launcher exited" }},
-		{name: "to-do cancelled", change: func(t *Todo) { now := time.Now(); t.CancelledAt = &now }},
-		{name: "link released", change: func(t *Todo) { now := time.Now(); t.Agents[0].ReleasedAt = &now }},
+		{name: "agent never started", change: func(t *todobook.Todo) { t.Agents[0].StartError = "launcher exited" }},
+		{name: "to-do cancelled", change: func(t *todobook.Todo) { now := time.Now(); t.CancelledAt = &now }},
+		{name: "link released", change: func(t *todobook.Todo) { now := time.Now(); t.Agents[0].ReleasedAt = &now }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := workspaceTaskService(t)
@@ -264,13 +263,13 @@ func TestTaskWorkspaceExistingAdmissionFollowsOverlapAndLifecycle(t *testing.T) 
 // Review of #24180: with occupancy as folder overlap, a waiter queued on a folder inside or around the holder's is
 // woken as soon as the holder lets go (not by the minute sweep), including when only the holder's session ends.
 func TestTaskWorkspaceQueueDrainsOverlappingWaiters(t *testing.T) {
-	type release func(t *testing.T, s *Service, f *fakeHub, owner Todo)
-	cancelOwner := func(t *testing.T, s *Service, _ *fakeHub, owner Todo) {
+	type release func(t *testing.T, s *Service, f *fakeHub, owner todobook.Todo)
+	cancelOwner := func(t *testing.T, s *Service, _ *fakeHub, owner todobook.Todo) {
 		if ok, err := s.reviewDoneTodo(context.Background(), owner.ID, "Owner cancelled", false); err != nil || !ok {
 			t.Fatalf("cancel owner: ok=%v err=%v", ok, err)
 		}
 	}
-	sessionEnds := func(t *testing.T, s *Service, f *fakeHub, _ Todo) {
+	sessionEnds := func(t *testing.T, s *Service, f *fakeHub, _ todobook.Todo) {
 		ended := proto.Session{SessionID: "holder", MachineID: "box", Archived: true}
 		f.setSessions("box", ended)
 		s.SessionsChanged(context.Background(), DeviceSessions{MachineID: "box", Sessions: []proto.Session{ended}})

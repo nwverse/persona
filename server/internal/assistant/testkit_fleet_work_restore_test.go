@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/donealert/donealerttest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -644,7 +645,7 @@ func newSupervisedEnv(t *testing.T, background bool) *supervisedEnv {
 
 // task is a to-do opened from conversation origin with the Agent supAgent on it, its ledger naming supervisor ("": none), as
 // the start of a planned task writes it (tasks_start.go: superviseTodo, then the Agent linked).
-func (e *supervisedEnv) task(origin, supervisor string) Todo {
+func (e *supervisedEnv) task(origin, supervisor string) todobook.Todo {
 	e.t.Helper()
 	ctx := context.Background()
 	todo, err := e.s.createTodo(ctx, "修登录崩溃", "iPad 横屏时登录页崩溃", origin, "")
@@ -872,10 +873,8 @@ func (a historyAnswer) ids() string {
 }
 
 // changeTodo changes todo id in memory, as cancelling, closing or linking it does, and tells the apps.
-func changeTodo(s *Service, id string, change func(*Todo)) {
-	s.todos.mu.Lock()
-	change(s.todos.todos[id])
-	s.todos.mu.Unlock()
+func changeTodo(s *Service, id string, change func(*todobook.Todo)) {
+	bookEditFull(s, id, change)
 	s.todosChanged(context.Background())
 }
 

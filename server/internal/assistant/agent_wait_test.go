@@ -6,12 +6,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/agentwait"
-	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
-	"github.com/nwverse/persona/server/internal/proto"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/agentwait"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func inlineItems(id string, at time.Time) []proto.Item {
@@ -223,7 +224,7 @@ func TestTaskPlanSingleInlineAndApprovalReturn(t *testing.T) {
 				if len(f.starts) != 1 {
 					t.Fatal("wrong dispatch count", len(f.starts))
 				}
-				todos := s.todosOf(context.Background(), "*")
+				todos := s.book().ConversationHistory(context.Background(), "*")
 				if len(todos) != 1 || todos[0].DoneAt != nil {
 					t.Fatal("inline reply accepted task", todos)
 				}

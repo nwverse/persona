@@ -674,8 +674,8 @@ typedef PersonaCoreBytes (*Projection)(const uint8_t *, size_t);
 static JValue *project_case(Projection projection, const JValue *input) {
     if (!input) return NULL;
     Buffer encoded = {0};
-    /* Tool values in chat search follow wire order, not the canonical comparison order. */
-    write_json(&encoded, input, projection != persona_core_project_chat_search);
+    /* Both chat readers need tool arguments in wire order, not canonical comparison order. */
+    write_json(&encoded, input, projection != persona_core_project_chat_search && projection != persona_core_project_chat_export);
     if (encoded.failed) { buf_free(&encoded); return NULL; }
     PersonaCoreBytes result = projection((const uint8_t *)encoded.data, encoded.length);
     JValue *parsed = NULL;
@@ -4276,8 +4276,213 @@ static void check_layout_wait_cache(const char *fixtures, const char *manifest_p
     jfree(manifest);
 }
 
+/* One expanded manifest, generated from the original fixtures and pinned names without Rust.
+ * Only the request crosses the ABI. Compare all fields, including note order and fragment bytes. */
+static void check_session_provider_inbox(const char *manifest_path) {
+    static const struct {
+        const char *operation;
+        size_t count;
+        Projection project;
+    } suites[] = {
+        {"detail", 21, persona_core_project_session_info},
+        {"errors", 18, persona_core_project_session_info},
+        {"server", 14, persona_core_project_session_info},
+        {"encode", 7, persona_core_project_provider_import_link},
+        {"links", 54, persona_core_project_provider_import_link},
+        {"presence", 6, persona_core_project_inbox_sources},
+        {"options", 1, persona_core_project_inbox_sources},
+    };
+    JValue *doc = load_json(manifest_path);
+    const JValue *cases = jget(doc, "cases"), *names = jget(doc, "names");
+    if (jcount(doc) != 2 || jcount(cases) != 7 || jcount(names) != 7)
+        fail("session_provider_inbox", "manifest", "wrong suite set");
+    for (size_t s = 0; s < sizeof(suites) / sizeof(suites[0]); ++s) {
+        const char *op = suites[s].operation;
+        const JValue *rows = jget(cases, op), *ordered = jget(names, op);
+        Projection project = suites[s].project;
+        if (!ordered_manifest_matches(rows, ordered, suites[s].count)) {
+            fail(op, "manifest", "missing or reordered cases");
+            continue;
+        }
+        if (suites[s].count > 1) reject_swapped_names(op, "manifest", rows, ordered);
+        size_t matched = 0;
+        for (size_t i = 0; i < jcount(rows); ++i) {
+            const JValue *row = jat(rows, i), *request = jget(row, "input"), *want = jget(row, "expected");
+            const char *name = jstr(jat(ordered, i));
+            JValue *actual = project_case(project, request);
+            if (!text_is(jget(request, "operation"), op) || !actual || !want || !jequal(actual, want)) {
+                fail(op, name, "complete result differs");
+            } else {
+                ++matched;
+                JValue *wrong = jclone(want);
+                if (wrong && wrong->kind == J_ARRAY) jpush(wrong, jbool_value(0));
+                else if (!jset(wrong, "unexpected", jbool_value(1))) fail(op, name, "cannot mutate expectation");
+                if (!wrong || jequal(actual, wrong)) fail(op, name, "wrong result not detected");
+                jfree(wrong);
+            }
+            jfree(actual);
+        }
+        if (matched != suites[s].count) fail(op, "manifest", "incomplete replay");
+        printf("c-abi: %s %zu/%zu complete results\n", op, matched, suites[s].count);
+        if (s && suites[s - 1].project == project) continue;
+        check_display_errors(project, op);
+        PersonaCoreBytes bad = project(NULL, 1);
+        if (bad.data || bad.length || bad.capacity) fail(op, "null", "accepted null with nonzero length");
+        persona_core_bytes_free(bad);
+        /* Pad a valid request, so a parser ignoring the byte limit would succeed. */
+        Buffer over = {0};
+        write_json(&over, jget(jat(rows, 0), "input"), 0);
+        while (!over.failed && over.length < 512 * 1024 + 1) buf_str(&over, "                ");
+        if (over.failed) fail(op, "overflow", "cannot build over-budget request");
+        else {
+            bad = project((const uint8_t *)over.data, 512 * 1024 + 1);
+            if (bad.data || bad.length || bad.capacity) fail(op, "overflow", "accepted over-budget request");
+            persona_core_bytes_free(bad);
+        }
+        buf_free(&over);
+    }
+    expect_empty(persona_core_project_session_info, "errors", "bad status",
+        "{\"operation\":\"errors\",\"input\":{\"target\":{\"machine_id\":\"m\",\"session_id\":\"s\"},\"status\":600,\"body\":\"{}\"}}");
+    jfree(doc);
+}
+
+/* Export shares its meta and words across cases. Neither the fixture's name nor
+ * the expected Markdown is passed into Rust. */
+static JValue *export_request(const JValue *doc, const JValue *row) {
+    const char *const fields[] = {"items", "work", "partial", NULL};
+    JValue *input = pick_fields(row, fields);
+    if (!jset(input, "meta", jclone(jget(doc, "meta"))) || !jset(input, "words", jclone(jget(doc, "words"))) ||
+        !jset(input, "time", jstring("utc"))) {
+        jfree(input);
+        return NULL;
+    }
+    return input;
+}
+
+static void check_chat_projections(const char *fixtures, const char *manifest_path) {
+    static const struct {
+        const char *kind, *file, *control;
+        size_t count;
+        Projection project;
+    } suites[] = {
+        {"bot_sessions", "bot-sessions", "state", 30, persona_core_project_bot_sessions},
+        {"passed_up_cards", "passed-up-cards", "main", 13, persona_core_project_passed_up_cards},
+        {"chat_export", "chat-export", NULL, 5, persona_core_project_chat_export},
+    };
+    JValue *manifest = load_json(manifest_path);
+    if (!manifest || manifest->kind != J_OBJECT || jcount(manifest) != 3) {
+        fail("chat_projections", "manifest", "expected three suites");
+        jfree(manifest);
+        return;
+    }
+    for (size_t s = 0; s < sizeof(suites) / sizeof(suites[0]); ++s) {
+        const char *kind = suites[s].kind;
+        Projection project = suites[s].project;
+        int markdown = project == persona_core_project_chat_export;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s/cases.json", fixtures, suites[s].file);
+        JValue *doc = load_json(path);
+        const JValue *cases = jget(doc, "cases"), *names = jget(manifest, kind);
+        long version = 0;
+        if ((!markdown && (!jint(jget(doc, "version"), &version) || version != 1)) ||
+            !ordered_manifest_matches(cases, names, suites[s].count)) {
+            fail(kind, "manifest", "version, case names or order differ");
+            jfree(doc);
+            continue;
+        }
+        reject_swapped_names(kind, "manifest", cases, names);
+        size_t matched = 0;
+        for (size_t i = 0; i < suites[s].count; ++i) {
+            const JValue *row = jat(cases, i), *want = jget(row, markdown ? "markdown" : "expected");
+            const char *name = jstr(jat(names, i));
+            JValue *input = markdown ? export_request(doc, row) : jclone(jget(row, "input"));
+            JValue *actual = project_case(project, input);
+            if (!actual || !want || !jequal(actual, want)) {
+                fail(kind, name, "complete projection differs");
+            } else {
+                ++matched;
+                JValue *wrong = markdown ? jstring("# Wrong\n") : jclone(want);
+                if (!wrong || (!markdown && !jset(wrong, suites[s].control, jnumber(-1))) || jequal(actual, wrong))
+                    fail(kind, name, "changed expectation not detected");
+                jfree(wrong);
+            }
+            jfree(input);
+            jfree(actual);
+        }
+        if (matched != suites[s].count) fail(kind, "cases", "incomplete replay");
+        check_display_errors(project, kind);
+        PersonaCoreBytes bad = project(NULL, 1);
+        if (bad.data || bad.length || bad.capacity) fail(kind, "null", "accepted null with nonzero length");
+        persona_core_bytes_free(bad);
+        printf("c-abi: %s %zu/%zu complete results; swapped manifest rejected\n", kind, matched, suites[s].count);
+        jfree(doc);
+    }
+    jfree(manifest);
+}
+
+/* The host resolves local days before it invokes this client. The manifest pins fixture
+ * names separately from those expanded requests; none of the answers cross the ABI. */
+static void check_due_decay_scroll(const char *path) {
+    static const struct {
+        const char *suite, *key;
+        size_t count;
+        Projection project;
+    } suites[] = {
+        {"due_board", "due", 9, persona_core_project_due_groups},
+        {"due_personal", "due", 9, persona_core_project_due_groups},
+        {"due_calendar", "due", 9, persona_core_project_due_groups},
+        {"due_join", "due", 9, persona_core_project_due_groups},
+        {"due_fallback", "due", 9, persona_core_project_due_groups},
+        {"due_wait", "wait", 9, persona_core_project_due_groups},
+        {"stats", "stats", 4, persona_core_project_attention_decay},
+        {"policy", "policy", 11, persona_core_project_attention_decay},
+        {"decode", "valid", 9, persona_core_project_screen_input},
+        {"encode", "valid", 9, persona_core_project_screen_input},
+        {"invalid", "invalid", 6, persona_core_project_screen_input},
+    };
+    JValue *doc = load_json(path);
+    const JValue *all = jget(doc, "cases"), *manifest = jget(doc, "manifest");
+    if (jcount(doc) != 2 || jcount(all) != sizeof(suites) / sizeof(*suites) || jcount(manifest) != 6)
+        fail("due_decay_scroll", "manifest", "wrong suite set");
+    for (size_t s = 0; s < sizeof(suites) / sizeof(*suites); ++s) {
+        const char *suite = suites[s].suite;
+        const JValue *rows = jget(all, suite), *names = jget(manifest, suites[s].key);
+        if (!ordered_manifest_matches(rows, names, suites[s].count)) {
+            fail("due_decay_scroll", suite, "incomplete or reordered manifest");
+            continue;
+        }
+        reject_swapped_names("due_decay_scroll", suite, rows, names);
+        Projection project = suites[s].project;
+        size_t matched = 0;
+        for (size_t i = 0; i < jcount(rows); ++i) {
+            const JValue *row = jat(rows, i), *want = jget(row, "expected");
+            JValue *got = project_case(project, jget(row, "input"));
+            const char *name = jstr(jat(names, i));
+            if (!got || !want || !jequal(got, want)) fail(suite, name, "complete result mismatch");
+            else matched++;
+            if (i == 0 && got && want) {
+                JValue *wrong = want->kind == J_OBJECT ? jclone(want) : jstring("not the expected scalar");
+                if (!wrong || (wrong->kind == J_OBJECT && !jset(wrong, "unexpected", jbool_value(1))) || jequal(got, wrong))
+                    fail(suite, name, "wrong answer not detected");
+                jfree(wrong);
+            }
+            jfree(got);
+        }
+        printf("c-abi: %s %zu/%zu complete results\n", suite, matched, suites[s].count);
+        if (s > 0 && suites[s-1].project == project) continue;
+        check_display_errors(project, suite);
+        PersonaCoreBytes bad = project(NULL, 1);
+        if (bad.data || bad.length || bad.capacity) fail(suite, "null", "accepted null with nonzero length");
+        persona_core_bytes_free(bad);
+    }
+    expect_empty(persona_core_project_due_groups, "due", "missing clock", "{\"operation\":\"wait\",\"tried\":1}");
+    expect_empty(persona_core_project_attention_decay, "policy", "missing notice", "{\"policy\":{\"config\":{},\"stats\":[]}}");
+    expect_empty(persona_core_project_screen_input, "scroll", "invalid hex", "{\"operation\":\"decode\",\"hex\":\"xx\"}");
+    jfree(doc);
+}
+
 int main(int argc, char **argv) {
-    if (argc != 25) {
+    if (argc != 28) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
@@ -4285,7 +4490,9 @@ int main(int argc, char **argv) {
                         "<reply language and look colors manifest> <injected and star manifest> "
                         "<sidebar and usage manifest> <message cases> <message manifest> "
                         "<to-do counts, preference scope and file types manifest> <rewind edit manifest> "
-                        "<graph layout, minutes wait and prompt cache manifest> <agent summaries manifest>\n");
+                        "<graph layout, minutes wait and prompt cache manifest> <agent summaries manifest> "
+                        "<session, provider and Inbox sources manifest> <chat projections manifest> "
+                        "<due, decay and scroll manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -4313,9 +4520,12 @@ int main(int argc, char **argv) {
         "todo-counts/todo_counts.json", "pref-scope/cases.json",
         "rewind-edit/eligibility.json", "rewind-edit/rewind_points.json", "rewind-edit/branch_view.json",
         "graph-layout/cases.json", "minutes-wait/cases.json", "prompt-cache/cases.json",
+        "due-groups/cases.json", "attention-decay/cases.json", "attention-decay-policy/cases.json", "screen-input/records.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
         "agent-bots/rows.json", "agent-bots/order.json", "agent-bots/chats.json", "attention/cases.json",
+        "session-info/cases.json", "provider-import-link/cases.json", "inbox-sources/presence.json", "inbox-sources/options.json",
+        "bot-sessions/cases.json", "passed-up-cards/cases.json", "chat-export/cases.json",
     };
     for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
         char path[4096];
@@ -4359,6 +4569,9 @@ int main(int argc, char **argv) {
     check_rewind_edit(argv[1], argv[22]);
     check_layout_wait_cache(argv[1], argv[23]);
     check_agent_summaries(argv[1], argv[24]);
+    check_session_provider_inbox(argv[25]);
+    check_chat_projections(argv[1], argv[26]);
+    check_due_decay_scroll(argv[27]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();

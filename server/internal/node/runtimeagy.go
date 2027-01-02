@@ -9,12 +9,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexrewrite"
-
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexrewrite"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
@@ -314,10 +313,10 @@ func (n *Node) agyUnlistedInfoDeps(h *runtimeowner.Conn) agy.UnlistedInfoDeps {
 		n.sessionScope != nil, h != nil && h.AgyDataDir() != "", listed,
 		n.startWait(), agyPresenceNow, sessionassistant.UUIDPattern.MatchString, runtimeowner.IsAgyDesktopSessionID, agyHasConversation, n.agyDesktopRootFor,
 		func(id, conv string) bool {
-			r := n.starts.get(id)
+			starting := n.sessionLaunch.Starting(id)
 			_, liveAgent := n.agent(id)
-			if n.switching().UnderWay(id) || n.processes.ExternalStartPending(id) || n.startsBegun.within(id, n.startWait()) ||
-				(r != nil && r.ended.IsZero()) || liveAgent ||
+			if n.switching().UnderWay(id) || n.processes.ExternalStartPending(id) || n.sessionLaunch.Recent().Within(id, time.Now(), n.startWait(), 0) ||
+				starting || liveAgent ||
 				(h != nil && n.runtimes != nil && (n.runtimes.MayBeStarting(h, id) || n.runtimes.AgyTurnActive(h, id))) {
 				return true
 			}

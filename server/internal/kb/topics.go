@@ -84,7 +84,7 @@ type topicFile struct {
 
 func (s *Store) Topic(slug string) (*Topic, bool) {
 	var t Topic
-	ok, err := readJSON(s.path(KindTopic, slug, "meta.json"), &t)
+	ok, err := s.readCodecJSON(s.path(KindTopic, slug, "meta.json"), &t)
 	if !ok || err != nil || t.Slug == "" {
 		return nil, false
 	}
@@ -191,18 +191,22 @@ func (s *Store) writeTopicSummary(t *Topic, points []TopicPoint) error {
 }
 
 func (s *Store) saveTopicSummary(t *Topic, points []TopicPoint) error {
-	path := s.path(KindTopic, t.Slug, "summary.md")
 	next := clampSummaryBytes([]byte(topicSummary(t, points)))
-	if old, _ := os.ReadFile(path); string(old) == string(next) {
+	old, ok, err := s.readSummaryBytes(KindTopic, t.Slug)
+	if err != nil {
+		return err
+	}
+	if ok && string(old) == string(next) {
 		return nil
 	}
 	s.metaMu.Lock()
-	err := writeFile(path, next)
+	err = s.writeSummaryBytes(KindTopic, t.Slug, next)
 	s.metaMu.Unlock()
 	if err != nil {
 		return err
 	}
 	s.notify(KindTopic, t.Slug, "summary")
+	s.notifyContextPut(KindTopic, t.Slug, nil, string(next), true)
 	return nil
 }
 
@@ -443,6 +447,8 @@ func (e *Engine) forgetTopicSourcesWithPurge(chats, projects []string, unindex f
 		return nil, nil
 	}
 	s := e.Store
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.topicMu.Lock()
 	defer s.topicMu.Unlock()
 	gone := func(src TopicSource) bool {
@@ -514,6 +520,7 @@ func (e *Engine) forgetTopicSourcesWithPurge(chats, projects []string, unindex f
 			if err := os.RemoveAll(s.path(KindTopic, t.Slug)); err != nil {
 				return removed, err
 			}
+			s.notifyContextDelete(KindTopic, t.Slug)
 			if err := s.publishPrivateSummary(KindTopic, t.Slug); err != nil {
 				return removed, err
 			}

@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -72,7 +73,7 @@ func (c *Component) LogicalRoutesOn(routes platform.Routes) {
 			return
 		}
 		if c.host.Store() == nil {
-			apierr.Call(w, c.host.Refusal(r.Context(), "unavailable"))
+			apierr.Call(w, conversationhistory.LogicalRefusal(r.Context(), "unavailable"))
 			return
 		}
 		if err := c.host.Store().PutSetting(r.Context(), SegmentsKey, p); err != nil {
@@ -82,9 +83,9 @@ func (c *Component) LogicalRoutesOn(routes platform.Routes) {
 		apierr.WriteJSON(w, p)
 	})
 	start := func(w http.ResponseWriter, r *http.Request, machine string, request LogicalSwitchRequest) {
-		switches := c.host.ConversationSwitch()
+		switches := c.conversationSwitch()
 		if switches == nil {
-			apierr.Call(w, c.host.Refusal(r.Context(), "unavailable"))
+			apierr.Call(w, conversationhistory.LogicalRefusal(r.Context(), "unavailable"))
 			return
 		}
 		op, err := switches.Begin(r.Context(), machine, r.PathValue("id"), request)
@@ -147,9 +148,9 @@ func (c *Component) LogicalRoutesOn(routes platform.Routes) {
 			apierr.Write(w, 403, i18n.Err("assistant-model_pick.err_role"))
 			return
 		}
-		switches := c.host.ConversationSwitch()
+		switches := c.conversationSwitch()
 		if switches == nil {
-			apierr.Call(w, c.host.Refusal(r.Context(), "unavailable"))
+			apierr.Call(w, conversationhistory.LogicalRefusal(r.Context(), "unavailable"))
 			return
 		}
 		k := OperationKey{ref: assistantwire.SessionRef{MachineID: r.URL.Query().Get("machine_id"), SessionID: r.PathValue("id")}, id: r.PathValue("operation"), public: true}

@@ -196,6 +196,27 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectPromptCache(input: String): String
 
+    /** Off-thread host/debug only. Never log the request or reply: import links may contain a key. */
+    @JvmStatic external fun projectSessionInfo(input: String): String
+
+    @JvmStatic external fun projectProviderImportLink(input: String): String
+
+    @JvmStatic external fun projectInboxSources(input: String): String
+
+    /** Host/debug only. Consume the hub's decorated session in the app, not this node replay. */
+    @JvmStatic external fun projectBotSessions(input: String): String
+
+    @JvmStatic external fun projectPassedUpCards(input: String): String
+
+    @JvmStatic external fun projectChatExport(input: String): String
+
+    /** Off-thread host/debug only. JSON null (no wait) and record refusals are successes, not empty strings. */
+    @JvmStatic external fun projectDueGroups(input: String): String
+
+    @JvmStatic external fun projectAttentionDecay(input: String): String
+
+    @JvmStatic external fun projectScreenInput(input: String): String
+
     /** Host/debug replays only. These do not replace hub counts, settings or file previews. */
     @JvmStatic external fun projectTodoCounts(input: String): String
 

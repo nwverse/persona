@@ -21,28 +21,11 @@ var errRequestGateRoot = errors.New("require_accepted_after can only be enabled 
 
 // planRequestGate finds the request for a task's existing or proposed edges, including deleted enforced roots.
 func (s *Service) planRequestGate(task PlanTask) string {
-	return s.todos.planRequestGate(task)
-}
-
-func (b *todoBook) planRequestGate(task PlanTask) string {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.PlanRequestGate(b.todos, &b.deleted, task.TodoID, task.ReuseTodo, task.PartOf, task.After)
-}
-
-func (s *Service) hasRequestGateLocked(rootID string) bool {
-	root := s.todos.todos[rootID]
-	return root != nil && root.RequireAcceptedAfter || root == nil && s.todos.deleted.Gate(rootID)
+	return s.book().PlanRequestGate(task.TodoID, task.ReuseTodo, task.PartOf, task.After)
 }
 
 func (s *Service) hasRequestGate(rootID string) bool {
-	return s.todos.hasRequestGate(rootID)
-}
-
-func (b *todoBook) hasRequestGate(rootID string) bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.HasRequestGate(b.todos, &b.deleted, rootID)
+	return s.book().HasRequestGate(rootID)
 }
 
 // requestBlockers checks the review policy of an explicit legacy request.
@@ -60,7 +43,7 @@ func (s *Service) requestBlockersOf(ctx context.Context, task PlanTask, saved ta
 		}
 		return s.requestBlockersForRows(ctx, task, rows)
 	}
-	piece, _ := s.todoNow(task.TodoID)
+	piece, _ := s.book().Now(task.TodoID)
 	return s.requestBlockersForIDs(ctx, task, cleanIDs(slices.Concat(task.After, piece.After)))
 }
 
@@ -73,8 +56,8 @@ func (s *Service) requestBlockersForRows(ctx context.Context, task PlanTask, row
 }
 
 func (s *Service) requestBlockersForIDs(ctx context.Context, task PlanTask, ids []string) []string {
-	parent, ok := s.todoNow(task.RequestGate)
-	piece, found := s.todoNow(task.TodoID)
+	parent, ok := s.book().Now(task.RequestGate)
+	piece, found := s.book().Now(task.TodoID)
 	if found && piece.PartOf == task.RequestGate && len(ids) == 0 {
 		return nil
 	}
@@ -83,7 +66,7 @@ func (s *Service) requestBlockersForIDs(ctx context.Context, task PlanTask, ids 
 	}
 	var blockers []string
 	for _, id := range ids {
-		dep, ok := s.todoNow(id)
+		dep, ok := s.book().Now(id)
 		if !ok || !s.requestPrerequisiteAccepted(ctx, dep, task.RequestGate) {
 			blockers = append(blockers, id)
 		}
@@ -91,7 +74,7 @@ func (s *Service) requestBlockersForIDs(ctx context.Context, task PlanTask, ids 
 	return blockers
 }
 
-func (s *Service) requestPrerequisiteAccepted(ctx context.Context, dep Todo, parent string) bool {
+func (s *Service) requestPrerequisiteAccepted(ctx context.Context, dep todobook.Todo, parent string) bool {
 	review := triageLatestReview(dep.Supervision)
 	if dep.PartOf != parent || dep.Cancelled() || dep.StartError != "" || !todoPrerequisiteAccepted(dep) || review == nil || review.Verdict != todobook.ReviewAccepted {
 		return false
@@ -118,7 +101,7 @@ func (s *Service) prerequisiteQueue(ctx context.Context, task PlanTask, blockers
 	return queue
 }
 
-func (s *Service) requestStartPending(ctx context.Context, todo Todo) bool {
+func (s *Service) requestStartPending(ctx context.Context, todo todobook.Todo) bool {
 	plan, index, err := s.currentPlanAssignment(ctx, todo)
 	return err == nil && plan.Tasks[index].RequestGate != "" && plan.Tasks[index].Queue != nil
 }
@@ -131,7 +114,7 @@ func (s *Service) checkRequestStart(ctx context.Context, task PlanTask) error {
 	if task.RequestGate == "" {
 		return nil
 	}
-	if todo, ok := s.todoNow(task.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() ||
+	if todo, ok := s.book().Now(task.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() ||
 		task.Queue != nil && todo.ReopenedAt != nil && todo.ReopenedAt.After(task.Queue.QueuedAt) {
 		return &requestBlocked{[]string{task.TodoID}}
 	}

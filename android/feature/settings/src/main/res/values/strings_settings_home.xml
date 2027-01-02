@@ -99,9 +99,11 @@
     <string name="settings_group_system">System</string>
     <string name="settings_group_system_footer">Applies to this device and Hub whichever assistant is current.</string>
     <string name="settings_home_automation">Automation</string>
-    <string name="settings_home_automation_detail">Automatic Agent check-ins and task follow-up</string>
-    <string name="settings_search_automation_aliases">automation automatic agent check-ins triage follow-up auto continue wake closeout schedule routine</string>
-    <string name="settings_home_permissions_detail">Long-term permissions and safety boundaries</string>
+    <string name="settings_home_automation_detail">Read-only automation summary, triage, and task follow-up</string>
+    <string name="settings_search_automation_aliases">automation automatic agent check-ins triage follow-up auto continue wake closeout schedule routine permissions policy read-only summary trigger trust</string>
+    <string name="settings_home_permissions_title">Permissions</string>
+    <string name="settings_home_permissions_detail">Permission tiers, personal domains, credentials, and safety boundaries</string>
+    <string name="settings_home_permissions_aliases">permissions permission policy preset strict control developer velocity full custody workspace full access auto-edit ask every time personal domains money spending health privacy speaking as owner credentials passwords login 2FA device physical locks trigger trust automation standing authorizations go-ahead always allowed revoke merge push deploy safety boundaries</string>
     <string name="settings_search_sent_aliases">sent as you outgoing messages records safety permissions audit</string>
     <string name="settings_home_repositories">Repositories</string>
     <string name="settings_home_repositories_detail">Bound Git repositories and task workflows</string>

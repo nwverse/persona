@@ -60,6 +60,11 @@ type FullSessionThreadBinder interface {
 	BindFullSessionThread(ctx context.Context, chatID, rootID, machine, session string) bool
 }
 
+// SummaryDecoder decodes raw bytes of a selected KB summary file through the active storage codec when one is configured.
+type SummaryDecoder interface {
+	DecodeKnowledgeSummary(ctx context.Context, path string, raw []byte) ([]byte, error)
+}
+
 // BindOption configures explicit collaborator ports alongside Bind.
 type BindOption func(*Service)
 
@@ -73,18 +78,24 @@ func WithThreadBinder(b FullSessionThreadBinder) BindOption {
 	return func(s *Service) { s.threadBinder = b }
 }
 
+// WithSummaryDecoder binds the explicit KB summary decoder collaborator port.
+func WithSummaryDecoder(d SummaryDecoder) BindOption {
+	return func(s *Service) { s.summaryDecoder = d }
+}
+
 // Service owns the durable request book and optional test model override. The zero value is ready; Bind installs the
 // host and any explicit collaborator ports once from the root package's thin wiring.
 type Service struct {
-	host         Host
-	workspace    WorkspaceHost
-	threadBinder FullSessionThreadBinder
-	once         sync.Once
-	policyMu     sync.RWMutex
-	book         larkxDMBook
-	starts       visitorStarts // the visitors' starts (visitor_starts.go)
-	review       func(context.Context, string, string) (reviewDecision, error)
-	newID        func() string
+	host           Host
+	workspace      WorkspaceHost
+	threadBinder   FullSessionThreadBinder
+	summaryDecoder SummaryDecoder
+	once           sync.Once
+	policyMu       sync.RWMutex
+	book           larkxDMBook
+	starts         visitorStarts // the visitors' starts (visitor_starts.go)
+	review         func(context.Context, string, string) (reviewDecision, error)
+	newID          func() string
 	// unrestricted reports the owner's explicit default-off escape for full DM sessions.
 	unrestricted func(context.Context) bool
 }

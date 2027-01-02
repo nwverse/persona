@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -235,7 +236,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			}
 			resp = n.secretEnvFor(req)
 		case "mcp.tools":
-			if webBundleSessionReserved(req.SessionID) {
+			if startflow.Reserved(req.SessionID) {
 				resp = map[string]any{"tools": []proto.Tool{}}
 				break
 			}
@@ -386,8 +387,8 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		case "cli.call": // personad tg: the node, not the caller, says whether it is the assistant (clicall.go)
 			resp = n.toolCLI().Call(ctx, c, req)
 		case "mcp.call":
-			if webBundleSessionReserved(req.SessionID) {
-				resp = proto.TextResult(errWebBundleReviewSession.Error(), true)
+			if startflow.Reserved(req.SessionID) {
+				resp = proto.TextResult(startflow.ErrReserved.Error(), true)
 				break
 			}
 			req.Name = compat.MCPToolIdentity(req.Name)

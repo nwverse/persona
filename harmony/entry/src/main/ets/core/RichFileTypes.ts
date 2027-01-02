@@ -1,4 +1,5 @@
 import { canWarmFileKind, projectedFileKind } from './FileKindsProjection.ts';
+import { projectedScriptPreview } from './FileTypesProjection.ts';
 
 export type RichFileKind = 'table' | 'notebook' | 'audio' | 'html' | 'image' | 'text' | 'binary';
 
@@ -57,7 +58,11 @@ export function isImageFile(name: string, mime?: string): boolean {
 }
 
 export function detectRichFileKind(name: string, mime?: string, isText: boolean = false): RichFileKind {
-  return projectedFileKind(name, mime, isText, localRichFileKind);
+  return projectedFileKind(name, mime, isText, previewByExtension);
+}
+
+function previewByExtension(name: string, mime: string | undefined, isText: boolean): RichFileKind {
+  return projectedScriptPreview(name, mime, isText, fileExtension, plainFileKind, localRichFileKind);
 }
 
 /** A complete remote preview can prime the next read, but never grant preview or edit rights. */
@@ -71,6 +76,10 @@ function localRichFileKind(name: string, mime: string | undefined, isText: boole
   if (isHTMLFile(name, mime)) return 'html';
   if (isAudioFile(name, mime)) return 'audio';
   if (isImageFile(name, mime)) return 'image';
+  return plainFileKind(mime, isText);
+}
+
+function plainFileKind(mime: string | undefined, isText: boolean): RichFileKind {
   if (isText) return 'text';
   const m = normalizedMime(mime);
   if (m.startsWith('text/') || m === 'application/json' || m === 'application/xml') return 'text';

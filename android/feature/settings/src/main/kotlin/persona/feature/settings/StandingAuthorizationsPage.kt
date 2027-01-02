@@ -92,8 +92,13 @@ internal fun StandingAuthorizationsPage(
         if (models != null || assistantManagement != null) AgentPermissionsModel(models, assistantManagement) else null
     }
     val agentPermsState = agentPermsModel?.state?.collectAsState()?.value
+    val policyModel = remember(hubId, assistantManagement) {
+        assistantManagement?.let { PermissionPolicyModel(it) }
+    }
+    val policyState = policyModel?.state?.collectAsState()?.value
     var personaExpanded by remember(hubId) { mutableStateOf(false) }
     var permSheet by remember(hubId) { mutableStateOf<AgentPermissionSheet?>(null) }
+    var policySheet by remember(hubId) { mutableStateOf<PermissionPolicySheet?>(null) }
     var confirmingFullAccess by remember(hubId) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     var selectedId by remember(pinned) { mutableStateOf<String?>(null) }
@@ -101,6 +106,7 @@ internal fun StandingAuthorizationsPage(
     var menu by remember(pinned) { mutableStateOf<StandingAuthorization?>(null) }
     LaunchedEffect(model) { model.load() }
     LaunchedEffect(agentPermsModel) { agentPermsModel?.load() }
+    LaunchedEffect(policyModel) { policyModel?.load() }
     LaunchedEffect(state.notice) {
         if (state.notice is StandingNotice.Revoked) {
             delay(REVOKED_NOTICE_MILLIS)
@@ -134,8 +140,30 @@ internal fun StandingAuthorizationsPage(
             scope.launch {
                 model.load()
                 agentPermsModel?.load()
+                policyModel?.load()
             }
         }
+        fun reloadPermissions() {
+            scope.launch {
+                agentPermsModel?.load()
+                policyModel?.load()
+            }
+        }
+        val policyActions = PermissionPolicyActions(
+            onReload = ::reloadPermissions,
+            onSelectPreset = { policyModel?.selectPreset(it) },
+            onSetWorkspaceTier = { policyModel?.setWorkspaceTier(it) },
+            onSetConfirmHighRisk = { policyModel?.setConfirmHighRisk(it) },
+            onSetPersonalTier = { domain, tier -> policyModel?.setPersonalTier(domain, tier) },
+            onSetCredentialTier = { domain, tier -> policyModel?.setCredentialTier(domain, tier) },
+            onSetAutomationTier = { policyModel?.setAutomationTier(it) },
+            onSetExternalTier = { policyModel?.setExternalTier(it) },
+            onSave = { scope.launch { policyModel?.save() } },
+            onDiscard = { policyModel?.discard() },
+            onReconfirm = { scope.launch { policyModel?.reconfirmMigration() } },
+            onDowngrade = { scope.launch { policyModel?.downgradeToStrictControl() } },
+            onOpenSheet = { policySheet = it },
+        )
         fun hold(grant: StandingAuthorization) {
             menu = grant
         }
@@ -174,6 +202,9 @@ internal fun StandingAuthorizationsPage(
                             scope.launch { agentPermsModel?.saveRolePermission(roleId, null) }
                         },
                         onSelectUnifiedTier = ::selectUnifiedTier,
+                        policyState = policyState,
+                        policyActions = policyActions,
+                        onReloadAgentPermissions = ::reloadPermissions,
                     )
                 }
                 Box(Modifier.weight(1f).fillMaxHeight()) {
@@ -198,6 +229,9 @@ internal fun StandingAuthorizationsPage(
                     scope.launch { agentPermsModel?.saveRolePermission(roleId, null) }
                 },
                 onSelectUnifiedTier = ::selectUnifiedTier,
+                policyState = policyState,
+                policyActions = policyActions,
+                onReloadAgentPermissions = ::reloadPermissions,
             )
         }
     }
@@ -250,6 +284,34 @@ internal fun StandingAuthorizationsPage(
                 },
             )
         }
+    }
+    if (policyModel != null && policyState != null) {
+        PermissionPolicyActionSheets(
+            sheet = policySheet,
+            state = policyState,
+            onDismiss = { policySheet = null },
+            onSelectPersonalTier = { domain, tier ->
+                policyModel.setPersonalTier(domain, tier)
+                policySheet = null
+            },
+            onSelectCredentialTier = { domain, tier ->
+                policyModel.setCredentialTier(domain, tier)
+                policySheet = null
+            },
+            onSelectAutomationTier = { tier ->
+                policyModel.setAutomationTier(tier)
+                policySheet = null
+            },
+            onSelectExternalTier = { tier ->
+                policyModel.setExternalTier(tier)
+                policySheet = null
+            },
+        )
+        PermissionPolicyConfirmDialog(
+            state = policyState,
+            onConfirm = { scope.launch { policyModel.confirmEscalation() } },
+            onDismiss = { policyModel.cancelEscalation() },
+        )
     }
 }
 
@@ -322,10 +384,18 @@ private fun GrantList(
     onOpenPermSheet: (AgentPermissionSheet) -> Unit = {},
     onResetRolePermission: (String) -> Unit = {},
     onSelectUnifiedTier: (PermissionTier) -> Unit = {},
+    policyState: PermissionPolicyUiState? = null,
+    policyActions: PermissionPolicyActions = PermissionPolicyActions(),
+    onReloadAgentPermissions: () -> Unit = {},
 ) {
     val grants = state.grants
+    val policySupported = policyState?.supported == true
     JListPage(
-        title = stringResource(R.string.settings_standing_title),
+        title = if (policySupported) {
+            stringResource(persona.core.designsystem.R.string.designsystem_perm_home_title)
+        } else {
+            stringResource(R.string.settings_standing_title)
+        },
         onBack = onBack,
         modifier = Modifier.testTag("standing-list").fillMaxSize(),
         refreshing = state.loading && grants != null,
@@ -346,7 +416,12 @@ private fun GrantList(
                 onResetRole = onResetRolePermission,
                 onPickPersonaDefault = { onOpenPermSheet(AgentPermissionSheet.PersonaDefault) },
                 onSelectUnifiedTier = onSelectUnifiedTier,
+                policyState = policyState,
+                policyActions = policyActions,
+                onReloadAgentPermissions = onReloadAgentPermissions,
             )
+        } else if (policyState != null) {
+            permissionPolicySections(policyState, policyActions)
         }
         if (state.outboundSupported && !state.forbidden && grants != null) {
             agentCommunicationToggleSection(state, onToggleAgentComm, onCheckApproval)

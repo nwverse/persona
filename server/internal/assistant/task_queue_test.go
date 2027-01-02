@@ -6,16 +6,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/wireids"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/wireids"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
@@ -229,7 +232,7 @@ func TestAdmissionQueueTimeoutCannotFailNewRun(t *testing.T) {
 // queuedRetryTimedOut runs a supervised task whose start the gate refuses until the queue times out, then a
 // task_retry that is queued and times out again for the same reason. It returns the plan and todo, and checks the
 // first timeout reached the supervisor before the retry.
-func queuedRetryTimedOut(t *testing.T, s *Service, f *fakeHub, d *resourceDevs) (*TaskPlan, Todo) {
+func queuedRetryTimedOut(t *testing.T, s *Service, f *fakeHub, d *resourceDevs) (*TaskPlan, todobook.Todo) {
 	t.Helper()
 	busyStale(d)
 	p, todo := queuedStart(t, s, "busy")
@@ -1204,7 +1207,7 @@ func TestQueuedStartWithLiveAgentIsSuppressedAndSignalsSupervisor(t *testing.T) 
 }
 
 // queuedHandoffStart persists a pending TodoContextHandoff and parks its handoff PlanTask on busy's load line.
-func queuedHandoffStart(t *testing.T, s *Service, d *resourceDevs, planID string, mutate func(*PlanTask, Todo)) (*TaskPlan, Todo, TodoContextHandoff) {
+func queuedHandoffStart(t *testing.T, s *Service, d *resourceDevs, planID string, mutate func(*PlanTask, todobook.Todo)) (*TaskPlan, todobook.Todo, TodoContextHandoff) {
 	t.Helper()
 	ctx := context.Background()
 	busyOverloaded(d)
@@ -1300,16 +1303,14 @@ func TestAdmissionQueueHandoffEarlyReturnReleasesClaim(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		p, _, handoff := queuedHandoffStart(t, s, d, "plan_handoff_req_gate", func(pt *PlanTask, _ Todo) {
+		p, _, handoff := queuedHandoffStart(t, s, d, "plan_handoff_req_gate", func(pt *PlanTask, _ todobook.Todo) {
 			pt.PartOf = root.ID
 			pt.After = []string{prereq.ID}
 		})
 
 		// Enable RequireAcceptedAfter on the request root after the plan was already queued, so
 		// runPlanTaskStart hits the pre-dispatch planRequestGate guard without attempting a node launch.
-		s.todos.mu.Lock()
-		s.todos.todos[root.ID].RequireAcceptedAfter = true
-		s.todos.mu.Unlock()
+		bookEditRow(s, root.ID, func(t *todobook.Todo) { t.RequireAcceptedAfter = true })
 
 		busyHealthy(d)
 		sweepAndSettle(t, s, ctx)
@@ -1524,7 +1525,7 @@ func quietAdmissionHub(t *testing.T, st Store) (*Service, *fakeHub, *resourceDev
 	return s, f, d
 }
 
-func queuedSettlement(t *testing.T) (*platformtest.SettlementFaults, *Service, *fakeHub, *TaskPlan, Todo) {
+func queuedSettlement(t *testing.T) (*platformtest.SettlementFaults, *Service, *fakeHub, *TaskPlan, todobook.Todo) {
 	st := &platformtest.SettlementFaults{DB: managerDB(t)}
 	s, f, d := quietAdmissionHub(t, st)
 	busyOverloaded(d)

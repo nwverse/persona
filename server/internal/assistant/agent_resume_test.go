@@ -44,7 +44,7 @@ func TestAgentSendUncertainResume(t *testing.T) {
 			if starts, sends := len(startCalls(f)), sessionSends(f); starts != 1 || (sends == 1) != (tc.failedCall == DeviceSessionSend) || sends > 1 {
 				t.Fatalf("starts = %d, sends = %d", starts, sends)
 			}
-			if _, kept := s.todos.activeTodo([2]string{"box", row.SessionID}); !kept {
+			if _, kept := s.book().ActiveTodo([2]string{"box", row.SessionID}); !kept {
 				t.Fatal("lost supervision of the possibly resumed agent")
 			}
 		})
@@ -146,9 +146,7 @@ func TestAssistantResumesAStoppedAgentOnItsOwnTask(t *testing.T) {
 	if len(startCalls(f)) != 1 || !strings.Contains(res, todo.ID) {
 		t.Fatalf("%s %v", res, startCalls(f))
 	}
-	s.todos.mu.RLock()
-	n := len(s.todos.todos)
-	s.todos.mu.RUnlock()
+	n := len(s.book().TreeRows())
 	if n != 1 {
 		t.Fatalf("%d todos", n)
 	}
@@ -229,9 +227,7 @@ func TestAssistantResumeNodeRefusal(t *testing.T) {
 		!strings.Contains(err.Error(), "agent_start") || !strings.Contains(err.Error(), "no task was made") {
 		t.Fatalf("node refusal: %v", err)
 	}
-	s.todos.mu.RLock()
-	n := len(s.todos.todos)
-	s.todos.mu.RUnlock()
+	n := len(s.book().TreeRows())
 	if n != 0 {
 		t.Fatalf("%d todos left", n)
 	}

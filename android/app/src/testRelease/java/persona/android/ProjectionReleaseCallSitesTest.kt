@@ -19,6 +19,10 @@ class ProjectionReleaseCallSitesTest {
     @Test fun unshrunkReleaseContainsNoCallsToObservers() {
         for (name in listOf("persona/core/data/AnsweredSessionsKt", "persona/feature/assistant/AssistantFullSearchKt",
             "persona/feature/agents/AgentHistoryKt", "persona/feature/chat/ChatPageStateKt", "persona/feature/chat/ChildSessionCardsKt",
+            "persona/core/domain/rewind/RewindEligibilityKt", "persona/core/domain/rewind/Rewind", "persona/core/domain/rewind/BranchView",
+            "persona/feature/chat/InPlaceEditStateKt", "persona/feature/chat/BranchHistoryController",
+            "persona/feature/chat/ChatLinkContext", "persona/feature/chat/ForwardMessage", "persona/feature/chat/ForwardKt",
+            "persona/feature/chat/MessageExtrasKt", "persona/feature/agents/AgentsStateKt",
             "persona/feature/chat/InteractionPanelKt", "persona/feature/chat/ChatModelPillKt", "persona/feature/chat/ReplyModelLabelKt",
             "persona/android/PersonaApp", "persona/core/designsystem/StarPromptStore", "persona/core/designsystem/AgentMarkOfKt",
             "persona/core/domain/StarPromptKt", "persona/core/domain/InjectedMessagesKt", "persona/core/domain/lines/LineItem",
@@ -28,6 +32,9 @@ class ProjectionReleaseCallSitesTest {
             "persona/feature/chat/ReplyTranslationHost", "persona/feature/chat/ReplyTranslationManagerKt",
             "persona/core/data/CountsViewRepository", "persona/feature/chat/ChatLinks", "persona/feature/chat/ContentPresentationKt",
             "persona/feature/chat/PermissionApprovalPresentationKt",
+            "persona/feature/settings/ExtensionGraphLayout", "persona/feature/settings/ExtensionGraphKt",
+            "persona/feature/inbox/InboxSourceAvailabilityKt", "persona/android/di/ChatWiringModuleKt", "persona/android/di/GroupStack",
+            "persona/core/hub/HttpChatActions", "persona/core/hub/SessionInfoFallbackKt", "persona/core/data/HubChatRepository",
             "persona/feature/inbox/InboxScreenKt", "persona/feature/chat/AssistantTraysKt", "persona/android/ui/ShellLinksKt")) {
             val root = checkNotNull(javaClass.getResource("/$name.class")) { name }
             // Suspend blocks, remembered calculations and Compose lambdas can move into generated siblings.
@@ -52,6 +59,12 @@ class ProjectionReleaseCallSitesTest {
                     "persona/core/data/ShadowUsageWindowsAdapter", "persona/core/data/ShadowReplyLanguageAdapter",
                     "projectNavigation", "projectUsageWindows", "projectReplyLanguage", "sidebarAlias", "restoredSidebarKeys",
                     "persona/feature/settings/SettingsProjectionsKt", "observeSidebarVisibility", "observeReplyLanguage",
+                    "persona/core/data/ShadowGraphLayoutAdapter", "persona/core/data/ObservedGraphLayout", "observeGraphLayout",
+                    "persona/core/data/ShadowSessionActions", "persona/core/data/ShadowSessionInfoAdapter",
+                    "persona/core/data/ShadowInboxSourcesAdapter", "projectGraphLayout", "projectSessionInfo", "projectInboxSources",
+                    "persona/core/data/ShadowRewindAdapter", "persona/core/data/ShadowForwardAdapter", "persona/core/data/ShadowTimeRuleAdapter",
+                    "persona/core/data/ObservedForward", "projectRewindEdit", "projectForward", "projectTimeRule",
+                    "observeForwardRead", "observeForwardWrite",
                     "persona/core/data/ShadowInjectedAdapter", "persona/core/data/ShadowStarPromptAdapter",
                     "persona/core/data/ShadowAgentNamesAdapter", "projectInjected", "projectStarPrompt", "projectAgentNames",
                     "persona/core/designsystem/DesignProjections", "persona/android/DesignProjectionBindingKt", "installDesignProjections",

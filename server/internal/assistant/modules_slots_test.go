@@ -88,9 +88,7 @@ func TestHotModuleRouteKeepsTodoScopeAndLarkContext(t *testing.T) {
 	}
 	broken := newFailTodoLoadStore()
 	s.setStore(func() Store { return broken })
-	s.todos.mu.Lock()
-	s.todos.loaded = false
-	s.todos.mu.Unlock()
+	resetBookForStore(s)
 	if w := get(roleExtension); w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("extension bypassed the to-do scope check: %d %s", w.Code, w.Body)
 	}

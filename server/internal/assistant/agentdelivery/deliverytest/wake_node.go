@@ -10,7 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/node/startreceipt"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startreceipt"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 

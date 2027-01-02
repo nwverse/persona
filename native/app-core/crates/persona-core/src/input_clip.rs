@@ -9,6 +9,8 @@ mod tests;
 mod text;
 
 use crate::projection_input::{Record, word};
+#[cfg(feature = "chat-replay")]
+pub(crate) use document::sdk_arguments;
 use document::{Document, Part};
 use serde::Deserialize;
 use serde_json::value::RawValue;

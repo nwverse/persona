@@ -5,6 +5,8 @@ import (
 	"log"
 	"path/filepath"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
@@ -24,8 +26,7 @@ import (
 // desktop app, of runtimes and of engines that run agents themselves (Paseo, Cindy), and a branch nothing has started
 // yet (fork.go), whose first message starts it.
 
-// stoppedReason is a stopped agent's read_only_reason (the apps show their own words for it).
-const stoppedReason = "Agent 已停止：对话和终端可以看，它不再收消息；要它接着做，在终端页点「恢复」"
+// startflow.StoppedReason is a stopped agent's read_only_reason (the apps show their own words for it).
 
 // desktopSession: Claude's desktop app names transcript id (a session of its sidebar, archived or not, or one it went
 // on from): the app's session, which a message continues as before (claudedesktop_open.go), not a stopped agent. Only
@@ -37,29 +38,6 @@ func (n *Node) desktopSession(id string) bool {
 	x := desktop.ReadIndex(n.home)
 	_, named := x.Visible[id]
 	return named || len(x.Earlier[id]) > 0
-}
-
-// freshFork says session id is a branch nothing has started yet (fork.go): its first message starts it. The mark is
-// kept in the session's state too (record.View.FreshFork), which outlives a node restart (#23004).
-func (n *Node) freshFork(id string) bool {
-	n.mu.Lock()
-	fresh := n.freshForks[id]
-	n.mu.Unlock()
-	if fresh || n.state == nil {
-		return fresh
-	}
-	st, ok := n.state.Get(id)
-	return ok && st.FreshFork()
-}
-
-// forkStarted: session id's branch has run, and is an agent like any other from now on.
-func (n *Node) forkStarted(id string) {
-	n.mu.Lock()
-	delete(n.freshForks, id)
-	n.mu.Unlock()
-	if n.state != nil {
-		n.state.StartFreshFork(id)
-	}
 }
 
 // markStoppedIn makes a stopped agent's row read-only: it can be read and its terminal opened (the shell it left, or
@@ -87,12 +65,12 @@ func (n *Node) markStoppedIn(s *proto.Session, pass *listRound) {
 	if runtime := runtimeowner.IsEngine(kind); runtime || n.hosts.Get(kind) == nil {
 		return
 	}
-	if n.isAssistantSessionIn(s.SessionID, pass) || n.runtimeAssistantIn(s.SessionID, pass) || n.freshFork(s.SessionID) {
+	if n.isAssistantSessionIn(s.SessionID, pass) || n.runtimeAssistantIn(s.SessionID, pass) || n.sessionLaunch.Branches(&n.mu, n.state).Pending(s.SessionID) {
 		return
 	}
 	n.noteGatewayStop(s)
 	s.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: n.stopCause(s.SessionID)}
-	s.ReadOnlyReason = stoppedReason
+	s.ReadOnlyReason = startflow.StoppedReason
 }
 
 // inKeptTerminal has the resume of session id (the user's Resume) run in the shell its agent left behind, when that

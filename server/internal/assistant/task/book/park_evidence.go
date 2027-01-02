@@ -39,6 +39,11 @@ func (e *ParkEvidence) IsScheduledRecheck() bool {
 	return e != nil && e.WatchFallback == assistantwire.WatchFallbackApprovalRequired
 }
 
+// ParkReplyBinding reports that the person_reply evidence carries a reply bound to the contact's sent topic link.
+func ParkReplyBinding(e *ParkEvidence) bool {
+	return e != nil && e.Kind == "person_reply" && e.Contact != nil && schedule.LarkReplyBinding(e.Contact.URL, e.Reply)
+}
+
 // ParkContact names an already sent request, not a draft, a proposed reminder or a send whose outcome is unknown.
 type ParkContact struct {
 	Channel string    `json:"channel"`

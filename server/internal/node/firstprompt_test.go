@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+
 	"github.com/nwverse/persona/server/internal/node/echomatch"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
@@ -513,7 +515,7 @@ func TestSendsDuringAnAsyncStartGoInInOrder(t *testing.T) {
 		writeUserLine(t, home, cwd, id, str(c.Params["text"]))
 		f.reply("session.snapshot", snapshot(nil, nil, []any{claudeAgent(id, proto.StatusWorking, "w1:p2", "w1:t2", "w1", cwd, "")}, nil))
 	})
-	s, err := n.startAsync("", cwd, "claude", "first task", "w1", "", "", "", modelExecution{})
+	s, err := n.startAsyncIn("", "", cwd, "claude", "first task", "w1", "", "", "", modelswitch.Execution{}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

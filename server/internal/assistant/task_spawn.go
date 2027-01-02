@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -41,7 +42,7 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 	}
 	// One supervised handoff layer (#11999): a session already linked as a spawned child does the work itself and
 	// cannot hand out another supervised session. Discovery uses the same decision (spawnTools).
-	if spawnedCaller(t, machine, session) {
+	if todobook.SpawnedCaller(t, machine, session) {
 		return "", fmt.Errorf("task_spawn is limited to one supervised handoff layer: you are a spawned child of task %s (%s); do this part of the work here, with your own in-session subagents if it splits, or report to your supervisor (report_to_supervisor) if another supervised task is needed. Nothing was started", t.ID, t.Title)
 	}
 	// Resolve the current assignment once: its prompt is the verbatim-copy baseline, and it also supplies the
@@ -200,26 +201,15 @@ func (s *Service) taskSpawnModel(ctx context.Context, machine string, parent pro
 	return s.models().InheritedSpawnModel(ctx, machine, parent)
 }
 
-func (s *Service) spawnTask(ctx context.Context, machine, session string) (Todo, bool) {
+func (s *Service) spawnTask(ctx context.Context, machine, session string) (todobook.Todo, bool) {
 	t, ok := s.taskOf(ctx, machine, session)
 	return t, session != "" && ok && !t.Cancelled() && t.Supervision != nil && t.Supervision.Supervisor != ""
-}
-
-// spawnedCaller reports whether the caller is an active to-do Agent linked as a task_spawn child. The source is the
-// layer verdict (#11999): display ancestry, titles and directories never decide it.
-func spawnedCaller(t Todo, machine, session string) bool {
-	for _, a := range t.Agents {
-		if a.MachineID == machine && a.SessionID == session && a.Active() && a.Source == sourceSpawned {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *Service) spawnTools(ctx context.Context, machine, session string) []proto.Tool {
 	machine = s.canonical(machine)
 	t, ok := s.spawnTask(ctx, machine, session)
-	if !ok || spawnedCaller(t, machine, session) {
+	if !ok || todobook.SpawnedCaller(t, machine, session) {
 		return nil
 	}
 	if s.collaborationRolesEnabled(ctx) {

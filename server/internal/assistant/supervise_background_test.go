@@ -7,6 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
@@ -19,11 +25,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"slices"
-	"strings"
-	"sync"
-	"testing"
-	"time"
 )
 
 func independentFixture(t *testing.T) (*Service, *fakeHub) {
@@ -49,7 +50,7 @@ func independentFixture(t *testing.T) (*Service, *fakeHub) {
 	return s, f
 }
 
-func independentDelivery(t *testing.T, s *Service, f *fakeHub, task Todo, kind string) Settings {
+func independentDelivery(t *testing.T, s *Service, f *fakeHub, task todobook.Todo, kind string) Settings {
 	t.Helper()
 	ctx := t.Context()
 	waitFor(t, "independent delivery", func() bool { return len(supervisionTo(f, s.settings(ctx).BackgroundSupervisor, kind)) == 1 })
@@ -169,7 +170,7 @@ func TestIndependentSupervisorDispatchAndReview(t *testing.T) {
 	to, held := s.applyBackgroundBreaker(ctx, cfg, bg, g, now)
 	failSupervisionIf(t, to != "" || !held.NotBefore.After(now) || held.Breaker != nil, "a blocked review fell back or was lost")
 	cur := todoNow(s, task.ID)
-	failSupervisionIf(t, cur.Origin != cfg.Main || supervisorOf(cur) != cfg.Main, "task changed ownership")
+	failSupervisionIf(t, cur.Origin != cfg.Main || todobook.SupervisorOf(cur) != cfg.Main, "task changed ownership")
 	cur.Supervision.Supervisor, cur.Supervision.SupervisorSource = "lead", "explicit"
 	failSupervisionIf(t, s.backgroundSupervises(ctx, bg, cur), "a delivery grant survived transfer")
 	res, err := runJSON(t, s, bg, "task_review", map[string]any{"todo_id": task.ID, "verdict": "accepted", "note": "verified repair", "checks": completeReviewChecks(todoNow(s, task.ID))})
@@ -300,7 +301,7 @@ func originBackground(t *testing.T, busy bool) (*Service, *fakeHub) {
 	return s, f
 }
 
-func originReviewFixture(t *testing.T, busy bool) (*Service, *fakeHub, Todo) {
+func originReviewFixture(t *testing.T, busy bool) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := originBackground(t, busy)
 	_, err := runJSON(t, s, "bg1", "agent_send", map[string]any{"machine": "box", "session_id": "sec00001", "text": "把周报数据拉一下",
@@ -308,7 +309,7 @@ func originReviewFixture(t *testing.T, busy bool) (*Service, *fakeHub, Todo) {
 	requireSupervisionOK(t, err)
 	todo := onlyTodo(s)
 	failSupervisionIf(t, todo.Origin != "bg1" || todo.Supervision == nil || todo.Supervision.Supervisor != "", "changed provenance: %+v", todo)
-	_, _, err = s.updateSupervision(t.Context(), todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true })
+	_, _, err = s.updateSupervision(t.Context(), todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewPending; return true })
 	requireSupervisionOK(t, err)
 	return s, f, todo
 }
@@ -346,7 +347,7 @@ func TestNoMainBackgroundOriginNoticeDoesNotGrantCloseout(t *testing.T) {
 			}
 			if name == "queued_restore_main" {
 				setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
-				_, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *Supervision) bool { v.Supervisor = "conv1"; return true })
+				_, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *todobook.Supervision) bool { v.Supervisor = "conv1"; return true })
 				requireSupervisionOK(t, err)
 			}
 			if queued {
@@ -363,7 +364,7 @@ func TestNoMainPendingReviewAfterRehomeDoesNotGrantCloseout(t *testing.T) {
 	setSuperviseTimingsForTest(s, superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour})
 	s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "pending-through-rehome", At: time.Now()})
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
-	_, _, updateErr := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Supervisor = "conv1"; return true })
+	_, _, updateErr := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.Supervisor = "conv1"; return true })
 	requireSupervisionOK(t, updateErr)
 	setSettings(t, s, func(v *Settings) { v.Main = "" })
 	setSuperviseTimingsForTest(s, superviseTimings{gather: 1, every: 1, urgent: time.Hour})
@@ -386,7 +387,7 @@ func TestPreUpgradeNoMainQueueDoesNotGainGrantAfterRehome(t *testing.T) {
 				moved := s.handOverMainTasks(ctx, "bg1", "conv1")
 				failSupervisionIf(t, moved != 1, "the production main handover moved %d tasks", moved)
 				setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
-			} else if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Supervisor = "conv1"; return true }); err != nil {
+			} else if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.Supervisor = "conv1"; return true }); err != nil {
 				t.Fatal(err)
 			}
 			simulateSupervisionRestart(t, s)
@@ -425,7 +426,7 @@ func TestNoMainAskFallbackDoesNotGrantCloseout(t *testing.T) {
 	todo := e.todo
 	todo.Origin = "bg1"
 	putTodo(s, todo)
-	_, _, clearErr := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Supervisor = ""; return true })
+	_, _, clearErr := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.Supervisor = ""; return true })
 	requireSupervisionOK(t, clearErr)
 	e.raise(askQuestion("ix_no_main_origin", "worker-1"))
 	waitFor(t, "the ask routed to main", func() bool {
@@ -449,7 +450,7 @@ func TestNoMainAskFallbackDoesNotGrantCloseout(t *testing.T) {
 	e.listed("server", proto.Session{SessionID: "bg1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle})
 	setSuperviseTimingsForTest(s, superviseTimings{gather: 1, every: 1, urgent: time.Hour})
 	s.sendDigest(ctx) // conv1 is gone: the actual delivery falls back to Origin=bg1 while To stays conv1
-	_, _, updateErr := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true })
+	_, _, updateErr := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewPending; return true })
 	requireSupervisionOK(t, updateErr)
 	checkOriginReviewDenied(t, s, todo.ID)
 	e.settle()
@@ -460,7 +461,7 @@ func TestNoMainFailedStartNoticeDoesNotGrantCloseout(t *testing.T) {
 			queued := name == "queued_restore_main"
 			s, _ := originBackground(t, queued)
 			setSuperviseTimingsForTest(s, superviseTimings{gather: 1, every: 1, urgent: time.Hour})
-			todo := Todo{ID: "todo_no_main_failed", Title: "A start that failed", Origin: "bg1"}
+			todo := todobook.Todo{ID: "todo_no_main_failed", Title: "A start that failed", Origin: "bg1"}
 			putTodo(s, todo)
 			ctx := context.Background()
 			s.taskStartFailed(ctx, todo, "box", nil, "runtime unavailable")
@@ -470,7 +471,7 @@ func TestNoMainFailedStartNoticeDoesNotGrantCloseout(t *testing.T) {
 				checkQueuedOrigin(t, s)
 			}
 			setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
-			_, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+			_, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 				v.Supervisor, v.State = "conv1", todobook.ReviewPending
 				v.DoneWhen = []string{"the start is recovered"}
 				return true
@@ -557,7 +558,7 @@ func TestLegacyBackgroundReviewWaitsForVisibleNoticeGrant(t *testing.T) {
 func TestRehomeKeepsLegacyBackgroundCloseout(t *testing.T) {
 	s, f, todo := newBackgroundService(t)
 	withBackgroundBG1(t, s, f)
-	_, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
+	_, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool {
 		v.Supervisor = "bg1"
 		return true
 	})
@@ -573,7 +574,7 @@ func TestLegacyBackgroundGrantReadsFormerNULKey(t *testing.T) {
 	failSupervisionIf(t, !relay.LegacyGrant(grants, "bg1", "todo_legacy"), "the former in-memory NUL key no longer authorizes its legacy closeout")
 	failSupervisionIf(t, relay.LegacyGrant(grants, "bg1", "todo_other") || relay.LegacyGrant(grants, "other", "todo_legacy"), "legacy key compatibility leaked a grant to another task or conversation")
 }
-func restartableBackground(t *testing.T) (*Service, *fakeHub, Todo) {
+func restartableBackground(t *testing.T) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 	s, f, todo := newBackgroundServiceOn(t, st)
@@ -810,7 +811,7 @@ func TestDigestToWithBackgroundSupervisor(t *testing.T) {
 	waits, err := s.createTodo(ctx, "别的对话等用户的任务", "", "side1", "")
 	requireSupervisionOK(t, err)
 	s.superviseTodo(ctx, waits.ID, "side1", []string{"做完"}, 30)
-	_, _, updateErr := s.updateSupervision(ctx, waits.ID, func(v *Supervision) bool { v.State = todobook.ReviewNeedsUser; return true })
+	_, _, updateErr := s.updateSupervision(ctx, waits.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewNeedsUser; return true })
 	requireSupervisionOK(t, updateErr)
 	for conv, want := range map[string]string{"side1": "side1", "bg1": "conv1", "gone": "conv1"} {
 		got, ok := s.defaultPlanSupervisor(ctx, conv, "")
@@ -855,7 +856,7 @@ func TestAsksOfMainSupervisedTasksUseMainLadder(t *testing.T) {
 	ctx := context.Background()
 	e.s.noBackground = false
 	listAskBackground(t, e)
-	_, _, err := e.s.updateSupervision(ctx, e.todo.ID, func(v *Supervision) bool { v.Supervisor = "conv1"; return true })
+	_, _, err := e.s.updateSupervision(ctx, e.todo.ID, func(v *todobook.Supervision) bool { v.Supervisor = "conv1"; return true })
 	requireSupervisionOK(t, err)
 	checkMainLadder(t, e)
 	e.raise(askPermission("ix1", "worker-1"))
@@ -1006,12 +1007,8 @@ func TestMainSupervisionRoundsAreSupervisionRounds(t *testing.T) {
 		return len(rounds) == 1
 	})
 	failSupervisionIf(t, rounds[0]["source"] != proto.SourceSupervision || rounds[0]["main"] != true, "main's round: %+v", rounds[0])
-	s.avail.mu.Lock()
-	s.avail.rounds[[2]string{"server", "bg-late"}] = availRound{source: roundOther, started: time.Now()}
-	s.avail.mu.Unlock()
+	s.avail.rounds.Start("server", "bg-late", roundOther, time.Now())
 	s.availStartedBy("server", "bg-late", proto.SourceSupervision, time.Now())
-	s.avail.mu.Lock()
-	got := s.avail.rounds[[2]string{"server", "bg-late"}].source
-	s.avail.mu.Unlock()
+	got, _, _ := s.avail.rounds.Open("server", "bg-late")
 	failSupervisionIf(t, got != proto.SourceSupervision, "the round already under way is %q", got)
 }

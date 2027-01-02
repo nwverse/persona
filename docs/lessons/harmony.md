@@ -1,5 +1,18 @@
 # HarmonyOS client lessons
 
+## A retained counts view is not a decoded view (#52981)
+
+The shared reducer keeps the original JSON. The local parser validates row details, wraps unknown held reasons
+and omits fields it cannot display. Check the byte limit before cache lookup and admit only an exact match for
+the decoded object. For badges, an absent manager or metric invalidates the scoped sum, even if other managers
+have values. Never substitute a partial total or use an epoch and revision alone as the cache key.
+
+## A text prefix is not a text file (#52927)
+
+The archive preview checks every byte for NUL. A validated script probe can skip only the prefix it
+examined, never the remaining bytes. Copy just that prefix from the supplied view before task transfer;
+a subarray still shares the caller's buffer. Test a changed suffix after an identical cached prefix.
+
 ## Pass the original instant and both calendar days (#52883)
 
 At 44,500 ms the client rounds to 45 seconds before selecting the form. The native reader still selects

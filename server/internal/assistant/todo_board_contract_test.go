@@ -39,7 +39,7 @@ func TestTodoBoardProjectGroupsAndExactPRWaitPostgres(t *testing.T) {
 		catalog := savedRepository(t, e.s, fmt.Sprintf(`{"url":%q}`, begin+name))
 		body := fmt.Sprintf(`{"title":%q,"repository_bindings":{"catalog_revision":%d,"repositories":[{"repo_id":%q,"links":[{"kind":"pull_request","number":"123"}]}]}}`,
 			"Release "+name, i+1, catalog.ID)
-		var created struct{ Todo Todo }
+		var created struct{ Todo todobook.Todo }
 		if err := json.Unmarshal(e.must(http.MethodPost, "/api/v1/todos", body).Body.Bytes(), &created); err != nil {
 			t.Fatal(err)
 		}
@@ -88,10 +88,10 @@ func TestTodoBoardPendingDecisionsFencePersistedRoundPostgres(t *testing.T) {
 	id := e.create("Choose a release date").ID
 	at := e.s.viewBook.Now().UTC().Add(-time.Minute)
 	ask := &acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: at, Reason: "When should we ship?",
-		Options: []DecisionOption{{Label: "Friday"}, {Label: "Monday"}}}
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[id].Supervision = &Supervision{State: todobook.ReviewNeedsUser}
-	e.s.todos.mu.Unlock()
+		Options: []todobook.DecisionOption{{Label: "Friday"}, {Label: "Monday"}}}
+	if _, _, seedErr := seedSupervisionValue(context.Background(), e.s, id, todobook.Supervision{State: todobook.ReviewNeedsUser}); seedErr != nil {
+		t.Fatal(seedErr)
+	}
 	if !e.s.accept.Ready(context.Background()) {
 		t.Fatal("load acceptance book")
 	}

@@ -753,15 +753,35 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectInputClip<
     replay_json(env, input, persona_core_domain::input_clip::project_json)
 }
 
-#[cfg(not(feature = "release-android"))]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectRewindEdit<'a>(
-    env: JNIEnv<'a>,
-    _class: JClass<'a>,
-    input: JString<'a>,
-) -> JString<'a> {
-    replay_json(env, input, persona_core_domain::rewind_edit::project_json)
+macro_rules! export_replay {
+    ($entry:ident, $domain:ident) => {
+        #[cfg(not(feature = "release-android"))]
+        #[unsafe(no_mangle)]
+        pub extern "system" fn $entry<'a>(env: JNIEnv<'a>, _class: JClass<'a>, input: JString<'a>) -> JString<'a> {
+            replay_json(env, input, persona_core_domain::$domain::project_json)
+        }
+    };
 }
+
+export_replay!(Java_persona_core_rustcore_NativeBridge_projectRewindEdit, rewind_edit);
+export_replay!(Java_persona_core_rustcore_NativeBridge_projectSessionInfo, session_info);
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectProviderImportLink,
+    provider_import_link
+);
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectInboxSources,
+    inbox_sources
+);
+#[cfg(feature = "chat-replay")]
+export_replay!(Java_persona_core_rustcore_NativeBridge_projectBotSessions, bot_sessions);
+#[cfg(feature = "chat-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectPassedUpCards,
+    passed_up_cards
+);
+#[cfg(feature = "chat-replay")]
+export_replay!(Java_persona_core_rustcore_NativeBridge_projectChatExport, chat_export);
 
 #[cfg(not(feature = "release-android"))]
 #[unsafe(no_mangle)]
@@ -791,6 +811,36 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectPromptCach
     input: JString<'a>,
 ) -> JString<'a> {
     replay_json(env, input, persona_core_domain::prompt_cache::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectDueGroups<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::due_groups::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectAttentionDecay<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::attention_decay::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectScreenInput<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::screen_input::project_json)
 }
 
 #[cfg(not(feature = "release-android"))]

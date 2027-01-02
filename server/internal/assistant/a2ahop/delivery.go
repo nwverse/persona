@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop/a2astore"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -955,7 +956,7 @@ func (s *Engine) A2ALaunch(ctx context.Context, st a2aStore, t *a2aTask) error {
 		return err
 	}
 	taskID, mid, sid := t.ID, t.TargetMachine, t.TargetSession
-	taskSnap := a2aTask{A2ARow: db.A2ARow{ID: t.ID, State: t.State}}
+	taskSnap := a2aTask{A2ARow: a2astore.A2ARow{ID: t.ID, State: t.State}}
 	first := *e
 	from := t.Source()
 	lang := string(s.lang(ctx))

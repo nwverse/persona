@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -206,7 +207,7 @@ func TestTodoWindowReopenHTTP(t *testing.T) {
 	}
 	counts(1, 1)
 	body := windowHTTP(t, svc, "full", http.MethodGet, "/api/v1/todos/todo_reopen", "", 200)
-	var detail struct{ Todo assistant.Todo }
+	var detail struct{ Todo todobook.Todo }
 	mustSeedSetting(t, json.Unmarshal([]byte(body), &detail))
 	row := detail.Todo
 	if row.DoneAt != nil || row.ReopenedAt == nil || row.Brief == nil || row.Brief.ID != "brief_todo_reopen" || len(row.Lineage) != 1 || row.Lineage[0].TodoID != row.ID || !row.Lineage[0].Current || row.PRURL != pr || row.Stage != "review" {

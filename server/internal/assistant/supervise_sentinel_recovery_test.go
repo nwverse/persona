@@ -19,7 +19,7 @@ import (
 
 // newSentinelService builds a supervised service backed by an in-memory store that also keeps task plans, so the
 // fixture's task plan and the durable recovery budget document both persist across the classify → watch steps.
-func newSentinelService(t *testing.T) (*Service, *fakeHub, Todo) {
+func newSentinelService(t *testing.T) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	st := &sentinelPlanStore{planMemStore: &planMemStore{memStore: memStoreOf(map[string][]byte{}), plans: map[string]db.TaskPlanRow{}}}
 	s, f, todo := newSupervisedServiceOn(t, st)
@@ -201,7 +201,7 @@ func TestSentinelRecoveryEligibility(t *testing.T) {
 	s, f, todo := newSentinelService(t)
 	ctx := context.Background()
 
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewPending
 		return true
 	}); err != nil {
@@ -895,7 +895,7 @@ func TestSentinelRecoveryClosingStateClearsEpisodeWithoutNudge(t *testing.T) {
 	withSentinelGap(t, 0)
 	s, f, todo := newSentinelService(t)
 	ctx := context.Background()
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.State = reviewClosing
 		return true
 	}); err != nil {

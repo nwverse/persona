@@ -65,7 +65,7 @@ func (st *memOwnerDropStore) ListTodoDecisions(_ context.Context, todoID string,
 	return rows, nil
 }
 
-func syntheticInvestigationDeadlockTask(t *testing.T, st Store, makeStale bool, findings []investigationFinding, doneWhen ...string) (*Service, *fakeHub, Todo, *investigationFindings) {
+func syntheticInvestigationDeadlockTask(t *testing.T, st Store, makeStale bool, findings []todobook.InvestigationFinding, doneWhen ...string) (*Service, *fakeHub, todobook.Todo, *todobook.InvestigationFindings) {
 	t.Helper()
 	ctx := context.Background()
 	s, f := newQuietServiceOn(t, st)
@@ -101,7 +101,7 @@ func syntheticInvestigationDeadlockTask(t *testing.T, st Store, makeStale bool, 
 	})
 	// First enter pending_review, then age PendingSince past decisionSettle (>10m) in a second write
 	// because pendingSince() stamps now on the transition into pending_review.
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewPending
 		return true
 	}); err != nil {
@@ -114,13 +114,13 @@ func syntheticInvestigationDeadlockTask(t *testing.T, st Store, makeStale bool, 
 
 func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 	ctx := context.Background()
-	p0Finding := investigationFinding{
+	p0Finding := todobook.InvestigationFinding{
 		ID:      "sec-plain-token",
 		Summary: "Plaintext token in helper script",
 		Next:    "Remove plaintext token from helper script and rotate secret",
 		Source:  "audit#sec-1",
 	}
-	secondaryFinding := investigationFinding{
+	secondaryFinding := todobook.InvestigationFinding{
 		ID:      "audit-missing-check",
 		Summary: "Missing lint guard for secret patterns",
 		Next:    "Add pre-commit secret pattern check",
@@ -128,7 +128,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 	}
 
 	t.Run("stale_p0_deadlock_done_when_refresh_estimate_refused_and_done_evidence_closure", func(t *testing.T) {
-		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, true, []investigationFinding{p0Finding})
+		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, true, []todobook.InvestigationFinding{p0Finding})
 		briefBefore, ok := s.tbriefs.OfTodo(s, todo.ID)
 		if !ok || briefBefore.EstimateDueAt.IsZero() {
 			t.Fatalf("expected automatic estimate on planned investigation task, got ok=%v brief=%+v", ok, briefBefore)
@@ -147,7 +147,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 		if _, err := confirmTestFindings(s, todo.ID, report.Version); err == nil {
 			t.Fatal("empty dispositions cleared stale investigation findings")
 		}
-		if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{ID: p0Finding.ID}); err == nil {
+		if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{ID: p0Finding.ID}); err == nil {
 			t.Fatal("blank disposition cleared stale P0 finding")
 		}
 		if got := todoNow(s, todo.ID).Supervision.Investigation; !got.Stale || got.Confirmed != 0 {
@@ -181,8 +181,8 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 		const evidence = "Verified token removed in commit abc123 and secret rotated in vault."
 		if _, err := reviewErr(s, todo.ID, map[string]any{
 			"verdict":         reviewFindings,
-			"findings_review": findingReview{Version: report.Version, Dispositions: []findingDisposition{{ID: p0Finding.ID, Done: evidence}}},
-			"checks":          []ReviewCheck{{Criterion: p0Finding.Next, Met: true, Evidence: evidence}},
+			"findings_review": todobook.FindingReview{Version: report.Version, Dispositions: []todobook.FindingDisposition{{ID: p0Finding.ID, Done: evidence}}},
+			"checks":          []todobook.ReviewCheck{{Criterion: p0Finding.Next, Met: true, Evidence: evidence}},
 		}); err != nil {
 			t.Fatalf("explicit done_evidence disposition failed: %v", err)
 		}
@@ -202,7 +202,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 	})
 
 	t.Run("done_evidence_shares_last_criterion_slot", func(t *testing.T) {
-		findings := []investigationFinding{
+		findings := []todobook.InvestigationFinding{
 			{ID: "usage", Summary: "Usage text needs review", Next: "Check the usage examples", Source: "audit#usage"},
 			{ID: "flags", Summary: "Flag list needs review", Next: "Compare documented flags with help output", Source: "audit#flags"},
 		}
@@ -218,10 +218,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 
 		const usageEvidence = "Both examples match the usage text."
 		const flagsEvidence = "All documented flags appear in the help output."
-		if _, err := confirmTestFindings(s, todo.ID, report.Version,
-			findingDisposition{ID: findings[0].ID, Done: usageEvidence},
-			findingDisposition{ID: findings[1].ID, Done: flagsEvidence},
-		); err != nil {
+		if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{ID: findings[0].ID, Done: usageEvidence}, todobook.FindingDisposition{ID: findings[1].ID, Done: flagsEvidence}); err != nil {
 			t.Fatal(err)
 		}
 
@@ -256,7 +253,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 	})
 
 	t.Run("pending_finding_action_met_fresh_report_exemption_and_lock_reengages_once_disposed", func(t *testing.T) {
-		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, false, []investigationFinding{p0Finding})
+		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, false, []todobook.InvestigationFinding{p0Finding})
 		// Fresh report with undisposed finding not yet in done_when: done_when-only task_scope is allowed.
 		if _, err := runJSON(t, s, "conv1", "task_scope", map[string]any{
 			"todo_id":   todo.ID,
@@ -270,17 +267,17 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 		const evidence = "Verified removal and rotation."
 		if _, err := reviewErr(s, todo.ID, map[string]any{
 			"verdict":         reviewFindings,
-			"findings_review": findingReview{Version: report.Version, Dispositions: []findingDisposition{{ID: p0Finding.ID, Done: evidence}}},
-			"checks":          []ReviewCheck{{Criterion: p0Finding.Next, Met: true, Evidence: evidence}},
+			"findings_review": todobook.FindingReview{Version: report.Version, Dispositions: []todobook.FindingDisposition{{ID: p0Finding.ID, Done: evidence}}},
+			"checks":          []todobook.ReviewCheck{{Criterion: p0Finding.Next, Met: true, Evidence: evidence}},
 		}); err != nil {
 			t.Fatalf("dispose finding: %v", err)
 		}
 	})
 
 	t.Run("stale_p0_closure_via_follow_up_todo_id", func(t *testing.T) {
-		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, true, []investigationFinding{p0Finding})
+		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, true, []todobook.InvestigationFinding{p0Finding})
 		// Bogus follow-up ID is rejected.
-		if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{ID: p0Finding.ID, FollowUp: "todo_nonexistent"}); err == nil {
+		if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{ID: p0Finding.ID, FollowUp: "todo_nonexistent"}); err == nil {
 			t.Fatal("nonexistent follow_up_todo_id satisfied stale P0 finding")
 		}
 		// Valid supervised follow-up bound to p0Finding.Next succeeds.
@@ -291,7 +288,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 		if err := s.superviseTodo(ctx, follow.ID, "conv1", []string{p0Finding.Next}, 0); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{ID: p0Finding.ID, FollowUp: follow.ID}); err != nil {
+		if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{ID: p0Finding.ID, FollowUp: follow.ID}); err != nil {
 			t.Fatalf("valid follow_up_todo_id disposition failed: %v", err)
 		}
 		if _, err := reviewErr(s, todo.ID, map[string]any{
@@ -308,11 +305,11 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 
 	t.Run("stale_p0_closure_via_owner_drop_decision_id", func(t *testing.T) {
 		pts := &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}
-		s, _, todo, report := syntheticInvestigationDeadlockTask(t, pts, true, []investigationFinding{p0Finding})
+		s, _, todo, report := syntheticInvestigationDeadlockTask(t, pts, true, []todobook.InvestigationFinding{p0Finding})
 		dropStore := &memOwnerDropStore{profileTaskStore: pts}
 		s.setStore(func() Store { return dropStore })
 		// Forged/unauthenticated decision ID cannot drop P0 finding.
-		if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{ID: p0Finding.ID, Drop: "dec_forged"}); err == nil {
+		if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{ID: p0Finding.ID, Drop: "dec_forged"}); err == nil {
 			t.Fatal("forged owner_drop_decision_id dropped stale P0 finding")
 		}
 		// Record explicit owner-authenticated drop decision.
@@ -328,7 +325,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &out) != nil || out.Decision.ID == "" {
 			t.Fatalf("owner drop decision failed: %d %s", rec.Code, rec.Body.String())
 		}
-		if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{ID: p0Finding.ID, Drop: out.Decision.ID}); err != nil {
+		if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{ID: p0Finding.ID, Drop: out.Decision.ID}); err != nil {
 			t.Fatalf("authenticated owner_drop_decision_id failed: %v", err)
 		}
 		if _, err := reviewErr(s, todo.ID, map[string]any{
@@ -344,7 +341,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 	})
 
 	t.Run("stale_p0_closure_via_rework_fresh_verification", func(t *testing.T) {
-		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, true, []investigationFinding{p0Finding})
+		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, true, []todobook.InvestigationFinding{p0Finding})
 		// Rework is allowed while findings are stale, prompting fresh worker verification.
 		if _, err := reviewErr(s, todo.ID, map[string]any{
 			"verdict": todobook.ReviewRework,
@@ -353,7 +350,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 			t.Fatalf("rework on stale investigation failed: %v", err)
 		}
 		// Worker re-reports after rework: stale clears and version increments, while P0 finding stays tracked.
-		fresh := reportFindings(t, s, todoNow(s, todo.ID), []investigationFinding{p0Finding})
+		fresh := reportFindings(t, s, todoNow(s, todo.ID), []todobook.InvestigationFinding{p0Finding})
 		if fresh.Stale || fresh.Version <= report.Version || len(fresh.Items) != 1 {
 			t.Fatalf("rework fresh report did not clear stale cleanly: %+v", fresh)
 		}
@@ -376,8 +373,8 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 		const evidence = "Rework verified clean script and rotated token."
 		if _, err := reviewErr(s, todo.ID, map[string]any{
 			"verdict":         reviewFindings,
-			"findings_review": findingReview{Version: fresh.Version, Dispositions: []findingDisposition{{ID: p0Finding.ID, Done: evidence}}},
-			"checks":          []ReviewCheck{{Criterion: p0Finding.Next, Met: true, Evidence: evidence}},
+			"findings_review": todobook.FindingReview{Version: fresh.Version, Dispositions: []todobook.FindingDisposition{{ID: p0Finding.ID, Done: evidence}}},
+			"checks":          []todobook.ReviewCheck{{Criterion: p0Finding.Next, Met: true, Evidence: evidence}},
 		}); err != nil {
 			t.Fatalf("dispose after rework failed: %v", err)
 		}
@@ -391,7 +388,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 	})
 
 	t.Run("stale_multi_finding_partial_disposition_cannot_clear_stale", func(t *testing.T) {
-		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, true, []investigationFinding{secondaryFinding, p0Finding})
+		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, true, []todobook.InvestigationFinding{secondaryFinding, p0Finding})
 		follow, err := s.newTodo(ctx, "Add secret lint guard", "", "conv1", "", false)
 		if err != nil {
 			t.Fatal(err)
@@ -400,7 +397,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Disposing only the secondary finding while omitting P0 MUST fail and preserve Stale=true.
-		if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{
+		if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{
 			ID: secondaryFinding.ID, FollowUp: follow.ID,
 		}); err == nil || !strings.Contains(err.Error(), p0Finding.ID) {
 			t.Fatalf("partial stale disposition should refuse missing P0 finding, got: %v", err)
@@ -420,14 +417,14 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 		const evidence = "Removed plaintext token and rotated secret."
 		if _, err := reviewErr(s, todo.ID, map[string]any{
 			"verdict": reviewFindings,
-			"findings_review": findingReview{
+			"findings_review": todobook.FindingReview{
 				Version: report.Version,
-				Dispositions: []findingDisposition{
+				Dispositions: []todobook.FindingDisposition{
 					{ID: secondaryFinding.ID, FollowUp: follow.ID},
 					{ID: p0Finding.ID, Done: evidence},
 				},
 			},
-			"checks": []ReviewCheck{{Criterion: p0Finding.Next, Met: true, Evidence: evidence}},
+			"checks": []todobook.ReviewCheck{{Criterion: p0Finding.Next, Met: true, Evidence: evidence}},
 		}); err != nil {
 			t.Fatalf("complete stale multi-finding disposition failed: %v", err)
 		}
@@ -441,11 +438,8 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 	})
 
 	t.Run("stale_multi_finding_rejects_multiple_wait_targets_without_clearing_stale", func(t *testing.T) {
-		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, true, []investigationFinding{secondaryFinding, p0Finding})
-		if _, err := confirmTestFindings(s, todo.ID, report.Version,
-			findingDisposition{ID: secondaryFinding.ID, WaitTarget: "Upstream release sign-off"},
-			findingDisposition{ID: p0Finding.ID, WaitTarget: "Security team secret rotation"},
-		); err == nil || !strings.Contains(err.Error(), "at most one investigation finding may use wait_target") {
+		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, true, []todobook.InvestigationFinding{secondaryFinding, p0Finding})
+		if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{ID: secondaryFinding.ID, WaitTarget: "Upstream release sign-off"}, todobook.FindingDisposition{ID: p0Finding.ID, WaitTarget: "Security team secret rotation"}); err == nil || !strings.Contains(err.Error(), "at most one investigation finding may use wait_target") {
 			t.Fatalf("expected multi-wait_target refusal, got: %v", err)
 		}
 		got := todoNow(s, todo.ID).Supervision.Investigation
@@ -457,8 +451,8 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 
 func seedModelLedBacklog(s *Service, origin, blockedByID string) {
 	now := time.Now().UTC()
-	add := func(id, title, todoOrigin, prio string, offset time.Duration, mutate func(*Todo)) {
-		td := &Todo{
+	add := func(id, title, todoOrigin, prio string, offset time.Duration, mutate func(*todobook.Todo)) {
+		td := &todobook.Todo{
 			ID:        id,
 			Title:     title,
 			Origin:    todoOrigin,
@@ -469,14 +463,12 @@ func seedModelLedBacklog(s *Service, origin, blockedByID string) {
 		if mutate != nil {
 			mutate(td)
 		}
-		s.todos.mu.Lock()
-		s.todos.todos[id] = td
-		s.todos.mu.Unlock()
+		putTodo(s, *td)
 	}
 	add("todo_ready_norm", "Backfill telemetry checks", origin, "", -40*time.Minute, nil)
 	add("todo_ready_high", "Fix flaky smoke test", origin, "high", -10*time.Minute, nil)
 	if blockedByID != "" {
-		add("todo_dep_blocked", "Depends on waiting task", origin, "high", -50*time.Minute, func(td *Todo) {
+		add("todo_dep_blocked", "Depends on waiting task", origin, "high", -50*time.Minute, func(td *todobook.Todo) {
 			td.After = []string{blockedByID}
 		})
 	}
@@ -584,20 +576,18 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 
 		// Seed another active working task in the same direction so active == 1 == capLimit.
 		now := time.Now().UTC()
-		s.todos.mu.Lock()
-		s.todos.todos["todo_other_active"] = &Todo{
+		putTodo(s, todobook.Todo{
 			ID:        "todo_other_active",
 			Title:     "Active sibling task",
 			Origin:    "conv1",
 			CreatedAt: now.Add(-5 * time.Minute),
 			UpdatedAt: now.Add(-5 * time.Minute),
-			Agents:    []TodoAgent{{MachineID: "box", SessionID: "sess-active-1"}},
-			Supervision: &Supervision{
+			Agents:    []todobook.TodoAgent{{MachineID: "box", SessionID: "sess-active-1"}},
+			Supervision: &todobook.Supervision{
 				Supervisor: "conv1",
 				DoneWhen:   []string{"Sibling done"},
 			},
-		}
-		s.todos.mu.Unlock()
+		})
 		admissionFleet(s, "box", fleetRow{id: "sess-active-1", working: true})
 		if got := s.directionInFlight(ctx, "conv1"); got != 1 {
 			t.Fatalf("expected active=1, got %d", got)
@@ -638,20 +628,18 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 		setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
 		seedModelLedBacklog(s, "conv1", todo.ID)
 		now := time.Now().UTC()
-		s.todos.mu.Lock()
-		s.todos.todos["todo_other_active"] = &Todo{
+		putTodo(s, todobook.Todo{
 			ID:        "todo_other_active",
 			Title:     "Active sibling task",
 			Origin:    "conv1",
 			CreatedAt: now.Add(-5 * time.Minute),
 			UpdatedAt: now.Add(-5 * time.Minute),
-			Agents:    []TodoAgent{{MachineID: "box", SessionID: "sess-active-1"}},
-			Supervision: &Supervision{
+			Agents:    []todobook.TodoAgent{{MachineID: "box", SessionID: "sess-active-1"}},
+			Supervision: &todobook.Supervision{
 				Supervisor: "conv1",
 				DoneWhen:   []string{"Sibling done"},
 			},
-		}
-		s.todos.mu.Unlock()
+		})
 		admissionFleet(s, "box", fleetRow{id: "sess-active-1", working: true})
 		if got := s.directionInFlight(ctx, "conv1"); got != 1 {
 			t.Fatalf("expected one active sibling, got %d", got)
@@ -680,9 +668,7 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 		if err := s.superviseTodo(ctx, todo2.ID, "conv1", []string{"Second done"}, 30); err != nil {
 			t.Fatal(err)
 		}
-		s.todos.mu.Lock()
-		s.todos.todos[todo2.ID].Agents = []TodoAgent{{MachineID: "box", SessionID: "s2"}}
-		s.todos.mu.Unlock()
+		bookEditRow(s, todo2.ID, func(t *todobook.Todo) { t.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "s2"}} })
 		f.setSessions("box",
 			proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusIdle},
 			proto.Session{SessionID: "s2", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusIdle},
@@ -742,16 +728,14 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 
 		// 5. Adding a brand-new ready backlog item changes the digest, so a new wait transition surfaces it immediately.
 		advance(10 * time.Second)
-		s.todos.mu.Lock()
-		s.todos.todos["todo_ready_fresh"] = &Todo{
+		putTodo(s, todobook.Todo{
 			ID:        "todo_ready_fresh",
 			Title:     "Newly unblocked cleanup",
 			Origin:    "conv1",
 			Priority:  "high",
 			CreatedAt: now,
 			UpdatedAt: now,
-		}
-		s.todos.mu.Unlock()
+		})
 		res5, err := reviewErr(s, todo2.ID, validNeedsUserReviewArgs(todo2.ID, "Confirm fresh direction step", false))
 		if err != nil {
 			t.Fatalf("needs_user after new backlog item: %v", err)
@@ -885,9 +869,12 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 		setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
 		seedModelLedBacklog(s, "conv1", todo.ID)
 
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].Supervision.Round = todobook.MaxTotalReworkRounds
-		s.todos.mu.Unlock()
+		ledger1078 := seedSupervisionCopy(t, s, todo.ID)
+
+		ledger1078.Round = todobook.MaxTotalReworkRounds
+		if _, _, seedErr := seedSupervisionValue(context.Background(), s, todo.ID, ledger1078); seedErr != nil {
+			t.Fatal(seedErr)
+		}
 
 		args := validNeedsUserReviewArgs(todo.ID, "Hit rework ceiling; choose how to continue", false)
 		args["verdict"] = todobook.ReviewRework
@@ -1176,9 +1163,12 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 		}
 
 		// Overall safety cap (10) remains unbreakable in model_led.
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].Supervision.Round = todobook.MaxTotalReworkRounds
-		s.todos.mu.Unlock()
+		ledger1372 := seedSupervisionCopy(t, s, todo.ID)
+
+		ledger1372.Round = todobook.MaxTotalReworkRounds
+		if _, _, seedErr := seedSupervisionValue(context.Background(), s, todo.ID, ledger1372); seedErr != nil {
+			t.Fatal(seedErr)
+		}
 		if _, err := reviewErr(s, todo.ID, map[string]any{
 			"verdict": todobook.ReviewRework,
 			"note":    "exceed hard cap",
@@ -1191,7 +1181,7 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 		s, f, todo, n := autoReviewTask(t, nil)
 		four := 4
 		setSettings(t, s, func(v *Settings) { v.MaxReworkRounds = &four })
-		if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+		if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 			v.State, v.Round, v.StalledReworkRounds = todobook.ReviewRework, todobook.MaxReworkRounds, todobook.MaxReworkRounds
 			return true
 		}); err != nil {

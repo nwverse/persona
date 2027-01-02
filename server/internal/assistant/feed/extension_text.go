@@ -27,7 +27,7 @@ func (s *Component) TextTold(said func(texts []string) [][]string) func(context.
 			for _, id := range pending[i].InputTodos() {
 				todos = append(todos, id.String())
 			}
-			hidden := s.host.TodosHidden(ctx, todos)
+			hidden := s.todosHidden(ctx, todos)
 			told, _ := pending[i].WithInputTodos(func(id wireids.TodoID) bool {
 				hide, judged := hidden[id.String()]
 				return judged && !hide
@@ -35,7 +35,7 @@ func (s *Component) TextTold(said func(texts []string) [][]string) func(context.
 			return assistantwire.ExtensionTextTold{Told: told.Summary == pending[i].Summary}, nil
 		}
 		named := said([]string{p.Text})[0]
-		hidden := s.host.TodosHidden(ctx, named)
+		hidden := s.todosHidden(ctx, named)
 		return assistantwire.ExtensionTextTold{Told: !slices.ContainsFunc(named, func(id string) bool {
 			hide, judged := hidden[id]
 			return hide || !judged

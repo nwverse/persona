@@ -20,6 +20,14 @@ fn message_and_list_hotpaths() {
     codecs::message_and_list("ohos_codec", |project, input| project(input).unwrap());
 }
 
+#[test]
+#[ignore = "host-only release benchmark; see native/app-core/README.md"]
+fn snapshot_hotpaths() {
+    assert!(!black_box(cfg!(debug_assertions)), "use --release");
+    println!("\ncase,n,mean_us,p50_us,p99_us,alloc_calls,requested_bytes");
+    codecs::snapshots("ohos_codec", |project, input| project(input).unwrap());
+}
+
 #[path = "../../../tests/hotpath_meter.rs"]
 mod meter;
 

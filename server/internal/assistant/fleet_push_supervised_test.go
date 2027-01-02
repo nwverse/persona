@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -82,12 +83,10 @@ func TestSupervisedWorkerChurnStaysSilent(t *testing.T) {
 			turn.apply(&sess)
 			driveAgentDone(e.fleetTest, sess)
 			e.finishNow()
-			e.s.todos.mu.Lock()
-			if current := e.s.todos.todos[todo.ID]; current != nil {
+			bookEditRow(e.s, todo.ID, func(current *todobook.Todo) {
 				current.StateRevision++
 				current.Notes = fmt.Sprintf("worker-only story change %d: %s", i, turn.name)
-			}
-			e.s.todos.mu.Unlock()
+			})
 		}
 		if got := e.agentDoneCards(); len(got) != 0 {
 			t.Fatalf("worker churn posted %d cards, want none: %+v", len(got), got)

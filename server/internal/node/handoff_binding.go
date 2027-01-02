@@ -5,8 +5,6 @@ import (
 	"os"
 	"time"
 
-	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
-
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
@@ -14,6 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,7 +25,7 @@ type ownershipView struct {
 // A conflicting public id or an assistant-owned source cannot be resumed
 // as an independent terminal session.
 func (p ownershipView) Reserved(id, thread string) bool {
-	return p.n.codexBlocked(id) || p.n.isAssistantSessionIn(id, p.list) || p.n.ownedAssistantSource(thread)
+	return p.n.CodexBlocked(id) || p.n.isAssistantSessionIn(id, p.list) || p.n.ownedAssistantSource(thread)
 }
 
 func (p *codexRound) DirectoryEntries(dir string) ([]string, error) {
@@ -102,8 +102,10 @@ func (p launchHosts) Select(ctx context.Context) (context.Context, error) {
 	return p.n.takeoverHost(ctx)
 }
 
-func (p launchHosts) Check(kind string) error                     { return p.n.checkStartHost(kind) }
-func (p launchHosts) Launcher(kind string) (host.Launcher, error) { return p.n.launcherFor(kind) }
+func (p launchHosts) Check(kind string) error { return p.n.checkStartHost(kind) }
+func (p launchHosts) Launcher(kind string) (host.Launcher, error) {
+	return p.n.launcherFor(kind)
+}
 func (p launchHosts) Resumable(ctx context.Context, id string) bool {
 	kind := p.n.StartKind(p.n.WithResumeHost(ctx, id))
 	if runtimeowner.IsEngine(kind) {
@@ -140,7 +142,7 @@ func (p resumedSession) Start(ctx context.Context, id string, saved record.View,
 
 func (p resumedSession) ReadonlyError() error { return termflow.ReadonlyStartUnsupported() }
 func (p resumedSession) Choose(ctx context.Context, kind string) context.Context {
-	return withStartHost(ctx, kind)
+	return startflow.WithHost(ctx, kind)
 }
 
 func (p resumedSession) External(id string) bool { return p.n.externalCodex(id) }

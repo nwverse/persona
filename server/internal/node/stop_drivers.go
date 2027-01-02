@@ -120,7 +120,7 @@ func (n *Node) ResolveStopRuntime(ctx context.Context, id string) error {
 		n.isAssistantSession(id) || n.runtimeAssistant(id) || n.externalCodex(id) || n.switching().UnderWay(id) {
 		return nil
 	}
-	if r := n.starts.get(id); r != nil && r.ended.IsZero() {
+	if n.sessionLaunch.Starting(id) {
 		return nil
 	}
 	if _, _, held := n.agyOpenIn(id); held || n.agyHasRawPaneAttribution(conversation) {

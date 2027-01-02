@@ -69,7 +69,7 @@ func OpenDuplicates(rows map[string]*Todo, own map[string]bool) []duphints.Todo 
 	return out
 }
 
-// ReuseCandidate is an active agent session on a row the caller opened or supervises.
+// ReuseCandidate is an active agent session on a row the caller opened or Supervises.
 type ReuseCandidate struct {
 	todoID, todoTitle, machineID, sessionID, cwd string
 }
@@ -80,7 +80,7 @@ func (c ReuseCandidate) MachineID() string { return c.machineID }
 func (c ReuseCandidate) SessionID() string { return c.sessionID }
 func (c ReuseCandidate) Cwd() string       { return c.cwd }
 
-// ReuseCandidates returns the active agents of open rows self opened or supervises, each session once: those whose
+// ReuseCandidates returns the active agents of open rows self opened or Supervises, each session once: those whose
 // working directory overlaps cwd, or all of them when cwd is "".
 func ReuseCandidates(rows map[string]*Todo, self, cwd string) []ReuseCandidate {
 	var out []ReuseCandidate

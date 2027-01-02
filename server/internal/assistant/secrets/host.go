@@ -12,17 +12,14 @@ package secrets
 
 import (
 	"context"
-	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Host is what the two cards take from the rest of the assistant: the platform's base, and what they ask of the other
-// parts in their own words (docs/server/architecture.md "The assistant root package"). The root's
-// secret_handoff.go supplies the narrow ports; kernel/assembly implements the Host.
+// Host is what the two cards take from the rest of the assistant beyond platform.Base and their construction-time
+// collaborators (docs/server/architecture.md "The assistant root package"). The root's secret_handoff.go supplies the
+// narrow ports; kernel/assembly implements the Host.
 type Host interface {
 	platform.Base
 
@@ -31,22 +28,6 @@ type Host interface {
 	// HandoffApprover takes the approval that claimed hand-off card id: the device the hub vouched for; false when
 	// no vouched approval claimed it.
 	HandoffApprover(id string) (string, bool)
-	// OwnerCardMaxWait is how long a card only the owner can answer waits while nobody has seen it.
-	OwnerCardMaxWait() time.Duration
-	// HandoffCardWait is how long a hand-off card waits for its answer once seen.
-	HandoffCardWait() time.Duration
-	// RunCardWait is how long the password card waits to be filled in once seen.
-	RunCardWait() time.Duration
-
-	// KnowsMachine is whether the devices know machine.
-	KnowsMachine(machine string) bool
-	// MachineByName is the user's computer by its id, name or ssh alias; false when none is.
-	MachineByName(ctx context.Context, id string) (assistantwire.Device, bool)
-	// MachineIDs names the user's computers, for an error that names none of them.
-	MachineIDs(ctx context.Context) string
-	// MachineName is the computer's name as the user knows it.
-	MachineName(id string) string
-
 	// VerifySession resolves one caller through the exact cache and, when
 	// assumePresent is false, the root's three-state live probe. A positive hit
 	// passes the deletion/archive ledger. absent is authoritative only when no
@@ -55,18 +36,25 @@ type Host interface {
 	VerifySession(ctx context.Context, machine, sid string, assumePresent bool) (row proto.Session, found, absent bool, err error)
 	// AssistantCaller is whether session on machine is a conversation of the assistant's own that the hub verified.
 	AssistantCaller(ctx context.Context, machine, session string) bool
-	// IsGuestSession is whether session on machine is a guest's.
-	IsGuestSession(ctx context.Context, machine, session string) (bool, error)
-	// Refs is the provider extensions' values for references; the 1Password store asks it for secretStorage.
-	Refs() models.LauncherSecrets
 }
+
+// Option configures direct construction-time collaborators on a Component.
+type Option func(*Component)
 
 // Component is the two cards. Its one state is the approved writes, which the assistant holds across its uses, so the
 // root makes one on each use.
 type Component struct {
-	host Host
+	host hostDeps
 	book *Approvals
 }
 
-// New is the two cards on h, keeping the approved writes in book.
-func New(h Host, book *Approvals) *Component { return &Component{host: h, book: book} }
+// New is the two cards on h, keeping the approved writes in book and wiring any construction-time collaborators.
+func New(h Host, book *Approvals, opts ...Option) *Component {
+	c := &Component{host: hostDeps{Host: h}, book: book}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
