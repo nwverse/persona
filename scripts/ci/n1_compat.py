@@ -68,10 +68,16 @@ def start_postgres(name):
                    check=True, capture_output=True, text=True, timeout=180)
     try:
         deadline = time.monotonic() + 90
-        while subprocess.run([DOCKER, "exec", name, "psql", "-h", "127.0.0.1", "-U", "persona", "-d", "persona",
-                              "-c", "select 1"], capture_output=True, timeout=30).returncode != 0:
-            if time.monotonic() > deadline:
+        probe = [DOCKER, "exec", name, "psql", "-h", "127.0.0.1", "-U", "persona", "-d", "persona", "-c", "select 1"]
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise Failed("Postgres readiness timed out")
+            try:
+                if subprocess.run(probe, capture_output=True, timeout=min(30, remaining)).returncode == 0:
+                    break
+            except subprocess.TimeoutExpired:
+                pass  # Retry only the read-only probe within the same startup deadline.
             time.sleep(0.5)
         port = subprocess.run([DOCKER, "port", name, "5432/tcp"], capture_output=True, text=True,
                               check=True, timeout=30).stdout.strip().splitlines()[0].rsplit(":", 1)[1]

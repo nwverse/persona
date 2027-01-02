@@ -135,6 +135,17 @@ class WireTests(unittest.TestCase):
 
 
 class PostgresCleanupTests(unittest.TestCase):
+    def test_start_postgres_retries_only_the_readiness_probe(self):
+        ok = subprocess.CompletedProcess([], 0, "", "")
+        port = subprocess.CompletedProcess([], 0, "127.0.0.1:54321", "")
+        results = [ok, subprocess.TimeoutExpired("psql", 30), ok, port]
+        with patch.object(n1_compat.subprocess, "run", side_effect=results) as run, \
+                patch.object(n1_compat.time, "monotonic", side_effect=[0, 1, 72]), \
+                patch.object(n1_compat.time, "sleep"):
+            self.assertIn(":54321/", n1_compat.start_postgres("test-pg"))
+        self.assertEqual([call.args[0][1] for call in run.call_args_list], ["run", "exec", "exec", "port"])
+        self.assertEqual(run.call_args_list[2].kwargs["timeout"], 18)
+
     def test_start_postgres_removes_container_when_readiness_times_out(self):
         calls = []
 
@@ -145,7 +156,7 @@ class PostgresCleanupTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, "", "")
 
         with patch.object(n1_compat.subprocess, "run", side_effect=fake_run), \
-                patch.object(n1_compat.time, "monotonic", side_effect=[0.0, 91.0]), \
+                patch.object(n1_compat.time, "monotonic", side_effect=[0.0, 1.0, 91.0]), \
                 patch.object(n1_compat.time, "sleep"):
             with self.assertRaisesRegex(n1_compat.Failed, "readiness timed out"):
                 n1_compat.start_postgres("persona-n1-timeout")

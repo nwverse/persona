@@ -665,6 +665,19 @@ class ServerBuildSubLanesTests(unittest.TestCase):
                 [[server_dir, "darwin", "arm64", "build -p 12 -ldflags=-w -tags ts_omit_aws,ts_omit_kube ./cmd/..."]],
             )
 
+    def test_core_install_retries_stalled_postgres_probe_but_keeps_deadline(self):
+        spec = importlib.util.spec_from_file_location("core_install_probe", ROOT / "scripts/ci/core-install.py")
+        ci = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ci)
+        ready = subprocess.CompletedProcess([], 0, "1", "")
+        with mock.patch.object(ci.subprocess, "run", side_effect=[subprocess.TimeoutExpired("psql", 10), ready]) as run, \
+                mock.patch.object(ci.time, "sleep"):
+            self.assertTrue(ci.wait_for("Postgres readiness", 90, lambda: ci.postgres_ready("test-pg")))
+        self.assertEqual(run.call_count, 2)
+        with mock.patch.object(ci, "docker", side_effect=ci.TimedOut("whole check")):
+            with self.assertRaisesRegex(ci.TimedOut, "whole check"):
+                ci.postgres_ready("test-pg")
+
     def test_core_install_uses_parallel_full_build_and_gzip(self):
         text = (ROOT / "scripts/ci/core-install.py").read_text(encoding="utf-8")
         self.assertIn("concurrent.futures.ThreadPoolExecutor", text)
