@@ -70,36 +70,46 @@ func (h *countingSweepHost) DeviceList(context.Context) []assistantwire.Device {
 	return out
 }
 
-func (h *countingSweepHost) ConversationAvailable(context.Context, string, string) error { return nil }
-func (h *countingSweepHost) Eligible(context.Context, string, string) bool               { return true }
-func (h *countingSweepHost) ListedSession(_ context.Context, machine, sid string) (proto.Session, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for _, c := range h.sessions[machine] {
-		if c.SessionID == sid {
-			return c, true
-		}
-	}
-	return proto.Session{}, false
-}
-func (h *countingSweepHost) ListedSessions(_ context.Context, machine string) ([]proto.Session, bool) {
-	h.listedCalls.Add(1)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	list, ok := h.sessions[machine]
-	return slices.Clone(list), ok
-}
-func (h *countingSweepHost) LogicalConversation(context.Context, string, string) (*db.LogicalConversation, error) {
-	h.logicalCalls.Add(1)
-	return nil, nil
-}
-func (h *countingSweepHost) ObserveLogical(context.Context, string, string, string, string, int, int64) error {
-	return nil
-}
-func (h *countingSweepHost) PhysicalAliases(machine string) []string { return []string{machine} }
-func (h *countingSweepHost) SameMachine(a, b string) bool            { return a == b }
-func (h *countingSweepHost) Shadows(context.Context) func(string, string) bool {
-	return func(string, string) bool { return false }
+func (h *countingSweepHost) opts(extra ...Option) []Option {
+	all := make([]Option, 0, 4+len(extra))
+	all = append(all,
+		WithAvailability(
+			func(context.Context, string, string) error { return nil },
+			func(context.Context, string, string) bool { return true },
+			func(context.Context) func(string, string) bool { return func(string, string) bool { return false } },
+		),
+		WithFleetSessions(
+			func(_ context.Context, machine, sid string) (proto.Session, bool) {
+				h.mu.Lock()
+				defer h.mu.Unlock()
+				for _, c := range h.sessions[machine] {
+					if c.SessionID == sid {
+						return c, true
+					}
+				}
+				return proto.Session{}, false
+			},
+			func(_ context.Context, machine string) ([]proto.Session, bool) {
+				h.listedCalls.Add(1)
+				h.mu.Lock()
+				defer h.mu.Unlock()
+				list, ok := h.sessions[machine]
+				return slices.Clone(list), ok
+			},
+		),
+		WithLogicalHistory(
+			func(context.Context, string, string) (*db.LogicalConversation, error) {
+				h.logicalCalls.Add(1)
+				return nil, nil
+			},
+			func(context.Context, string, string, string, string, int, int64) error { return nil },
+		),
+		WithMachineIdentity(
+			func(machine string) []string { return []string{machine} },
+			func(a, b string) bool { return a == b },
+		),
+	)
+	return append(all, extra...)
 }
 
 type countingPageStore struct {
@@ -272,7 +282,7 @@ func TestHistoryObserveSessionsSkipsStatusJitterAndWakesOnChanges(t *testing.T) 
 func TestHistoryUnchangedListNearZeroScansAndSQL(t *testing.T) {
 	t0 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 	h, st := newCountingSweepHost(t)
-	c := New(h)
+	c := New(h, h.opts()...)
 	now := t0
 	UseClock(c, func() time.Time { return now })
 
@@ -403,7 +413,7 @@ func TestHistoryUnchangedListNearZeroScansAndSQL(t *testing.T) {
 func TestHistorySweepPrunesRemovedMachineKeepsOfflineMachine(t *testing.T) {
 	t0 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 	h, st := newCountingSweepHost(t)
-	c := New(h)
+	c := New(h, h.opts()...)
 	UseClock(c, func() time.Time { return t0 })
 	c.history.mu.Lock()
 	c.history.quiet.next = map[string]time.Time{

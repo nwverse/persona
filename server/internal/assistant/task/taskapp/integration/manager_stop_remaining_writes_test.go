@@ -497,7 +497,7 @@ func TestManagerStopGatesBackgroundRoundForks(t *testing.T) {
 	}
 }
 
-// TestManagerStopGatesSentinelRecovery proves that supervise_sentinel_recovery cancels in-flight nudge sends on stop
+// TestManagerStopGatesSentinelRecovery proves that task/sentinel cancels in-flight nudge sends on stop
 // and never writes Postgres assistant.sentinel_recovery after BusHub.Run stops.
 func TestManagerStopGatesSentinelRecovery(t *testing.T) {
 	restore := assistant.SetSuperviseTimings(10*time.Millisecond, 50*time.Millisecond, 50*time.Millisecond)

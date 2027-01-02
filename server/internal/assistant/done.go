@@ -249,7 +249,7 @@ func (s *Service) judgeTaskDone(ctx context.Context, t todobook.Todo) (turns.Tas
 	// through the model judge and the historical unsure→supervisequeue.SigUnjudged path, exactly as documented. When every
 	// acceptance criterion already has evidence the sentinel stands down to the judge so a finished task completes.
 	criteriaMet := t.Supervision != nil && taskapp.AllCriteriaEvidenced(t.Supervision.Criteria)
-	if c, ok := taskDoneWithoutModel(replies, sideTurnBlocked, s.sentinelRecoveryEnabled(ctx), criteriaMet); ok {
+	if c, ok := taskDoneWithoutModel(replies, sideTurnBlocked, sentinelOf(s).Enabled(ctx), criteriaMet); ok {
 		if c.ReasonKey == checkReasonNoReply && len(unlinked) > 0 {
 			c.ReasonKey = checkReasonAgyUnlinked
 			c.Reason = i18n.T(s.lang(ctx), c.ReasonKey)

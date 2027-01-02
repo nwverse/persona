@@ -20,7 +20,7 @@
 # source); recovery/hooks.go (the delivery's session check for that root test); the doc comments of the exported
 # names; and send's doc comment, which names the Host's ResumeStopped instead of the preparation's
 # resumeStoppedRecovery. The component's own tests on the platform's fake base come in the next commit. Left for
-# #19908's lane: the comment in supervise_sentinel_recovery.go still names recoveryDelivery.send, which is now
+# #19908's lane: the comment in task/sentinel/recovery.go still names recoveryDelivery.send, which is now
 # task/recovery's.
 #
 # What stays in the root, and why: the boot epoch (the Service's, set in New), the graduation switch and the rules that

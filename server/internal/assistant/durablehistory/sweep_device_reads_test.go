@@ -38,8 +38,11 @@ func (h *inventoryHost) DeviceList(ctx context.Context) []assistantwire.Device {
 	return res.Devices
 }
 
-func (h *inventoryHost) PhysicalAliases(machine string) []string {
-	return append([]string{machine}, h.aliases[machine]...)
+func (h *inventoryHost) opts() []Option {
+	return h.countingSweepHost.opts(WithMachineIdentity(
+		func(machine string) []string { return append([]string{machine}, h.aliases[machine]...) },
+		func(a, b string) bool { return a == b },
+	))
 }
 
 func (h *inventoryHost) answer(_ context.Context, target, method string, params any) (any, error) {
@@ -73,7 +76,7 @@ func newInventorySweep(t *testing.T, tracked bool, machines ...string) (*Compone
 	base, st := newCountingSweepHost(t)
 	h := &inventoryHost{countingSweepHost: base}
 	h.HandleCalls(h.answer)
-	c := New(h)
+	c := New(h, h.opts()...)
 	UseClock(c, func() time.Time { return sweepClock })
 	c.history.quiet.next = map[string]time.Time{}
 	for _, m := range machines {
@@ -228,7 +231,7 @@ func TestSweepStopsMidListWhenPressureEngages(t *testing.T) {
 		}
 		return nil, fmt.Errorf("unexpected call %s %s", target, method)
 	})
-	c = New(h)
+	c = New(h, h.opts()...)
 	UseClock(c, func() time.Time { return sweepClock })
 	c.history.quiet.next = map[string]time.Time{"pc": sweepClock.Add(time.Hour)}
 	h.setSessions("pc", []proto.Session{
@@ -265,7 +268,7 @@ func TestSweepStopsBeforeQuietScanAndNextMachineWhenPressureEngages(t *testing.T
 			return map[string]any{"sessions": []any{}}, nil
 		}
 	})
-	c = New(h)
+	c = New(h, h.opts()...)
 	UseClock(c, func() time.Time { return sweepClock })
 	// Leave quiet.next due on pc-1 so sweepQuiet would invoke quietScan if Sweep did not stop.
 	h.setSessions("pc-1", []proto.Session{
