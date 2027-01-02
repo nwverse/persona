@@ -332,6 +332,51 @@ func TestPendingRelationsDoNotCrossEndpointReincarnation(t *testing.T) {
 	}
 }
 
+func TestPendingDoesNotResurrectProjectAfterTrashPrune(t *testing.T) {
+	h := newHost(t)
+	ctx := failedInspection(relationToolContext(), context.DeadlineExceeded)
+	if _, err := callKBUpdate(h, ctx, `{"kind":"projects","id":"leaf","note":"Queued after permanent delete marker"}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := callKBUpdate(h, relationToolContext(), `{"kind":"projects","id":"leaf","note":"Created then deleted"}`); err != nil {
+		t.Fatal(err)
+	}
+	trashEntry, err := h.e.DeleteProject("leaf", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	trashPath := filepath.Join(h.e.Store.Dir, ".trash", trashEntry.ID, "trash.json")
+	raw, err := os.ReadFile(trashPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry kb.TrashEntry
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		t.Fatal(err)
+	}
+	entry.DeletedAt = time.Now().Add(-31 * 24 * time.Hour)
+	aged, err := json.Marshal(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(trashPath, aged, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if removed := h.e.Store.PruneTrash(time.Now(), 30); removed != 1 {
+		t.Fatalf("pruned %d trash batches, want 1", removed)
+	}
+	RetryPendingWrites(t.Context(), h.e, pendingTables, writableTrack,
+		func(context.Context, string, string, time.Duration) ([]string, error) { return nil, nil },
+		time.Second)
+	paths := pendingFiles(t, h.e, 1)
+	if !strings.HasSuffix(paths[0], ".held") {
+		t.Fatalf("pruned deletion did not isolate the pending write: %s", paths[0])
+	}
+	if h.e.FindProject("leaf") != nil {
+		t.Fatal("pending replay resurrected a permanently pruned project")
+	}
+}
+
 func TestPendingAllowsRecreateOfAlreadyTrashedSlug(t *testing.T) {
 	h := newHost(t)
 	if _, err := callKBUpdate(h, relationToolContext(), `{"kind":"projects","id":"leaf","note":"Original note"}`); err != nil {

@@ -415,6 +415,12 @@ func (e *Engine) forgetTrash(chats, people, posts []string, items map[string]boo
 			if err := os.RemoveAll(e.Store.trashPath(id)); err != nil {
 				return err
 			}
+			identities := []string{id}
+			for _, p := range projects {
+				identities = append(identities, p.Slug, p.Name)
+				identities = append(identities, p.Aliases...)
+			}
+			e.Store.HoldPendingWritesForProjects(identities...)
 		}
 	}
 	return nil
@@ -453,6 +459,8 @@ func (s *Store) PruneTrash(now time.Time, retentionDays int) (removed int) {
 		}
 		if os.RemoveAll(dirPath) == nil {
 			removed++
+			identities := append([]string{d.Name(), entry.ID, entry.Slug, entry.Name}, entry.Merged...)
+			s.HoldPendingWritesForProjects(identities...)
 		}
 	}
 	return removed
