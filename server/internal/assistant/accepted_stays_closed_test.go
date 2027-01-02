@@ -263,9 +263,7 @@ func TestLateJudgmentLeavesAnAcceptedTaskAsItWas(t *testing.T) {
 			s, f, todo := newSupervisedService(t)
 			ctx := context.Background()
 			agentTurn(s, f, proto.StatusWorking, "", 0)
-			s.tasks.mu.Lock()
-			work := s.tasks.working[todo.ID] // the stretch the judge was asked about
-			s.tasks.mu.Unlock()
+			work := s.tasks.work.WorkStarted(todo.ID) // the stretch the judge was asked about
 			judgedCopy := todoNow(s, todo.ID)
 			waitFor(t, "the clock to pass the work's start", func() bool { return time.Now().After(work) })
 			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { // task_review, before it closes the to-do

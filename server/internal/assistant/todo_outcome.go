@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
 	todoevents "github.com/nwverse/persona/server/internal/assistant/todo/events"
 	"github.com/nwverse/persona/server/internal/assistant/todo/visual"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
@@ -38,7 +39,6 @@ const (
 	outcomeReadTimeout  = time.Minute      // reading the agents' last replies
 	outcomeModelTimeout = 90 * time.Second // the model's answer
 	outcomeWriteTimeout = 45 * time.Second // the decisions and the timelines, on a context of their own
-	outcomeKeep         = 6 * time.Hour    // how long a completion is remembered as recorded (the store has it after)
 	outcomeReplyMax     = 3000             // runes of each agent's last reply the model reads
 	outcomeTextMax      = 120              // runes of the outcome line
 	outcomeItemsMost    = 5                // decisions, and pitfalls, kept of one completion
@@ -66,12 +66,6 @@ type outcomeAgent struct {
 	MachineID, Machine, SessionID, Cwd, Text string
 }
 
-// outcomeKey names one completion of a todo: the decisions it writes carry it (their source_message), so a
-// completion is recorded once, and a later one (reopened, done again) gets its own.
-func outcomeKey(todoID string, doneAt time.Time) string {
-	return "outcome:" + todoID + ":" + doneAt.UTC().Format(time.RFC3339Nano)
-}
-
 // completionOfDecision recognizes only the rows written by outcomeDecisions, not manual or extension outcome notes.
 func completionOfDecision(d db.TodoDecisionRow) (time.Time, bool) {
 	return visual.CompletionOfDecision(d)
@@ -92,23 +86,11 @@ func (s *Service) recordTaskOutcome(t todobook.Todo, doneAt time.Time) {
 	if t.Origin == "" {
 		return
 	}
-	key := outcomeKey(t.ID, doneAt)
+	key := work.OutcomeKey(t.ID, doneAt)
 	now := time.Now()
-	s.tasks.mu.Lock()
-	if s.tasks.outcomes == nil {
-		s.tasks.outcomes = map[string]time.Time{}
-	}
-	for k, at := range s.tasks.outcomes {
-		if now.Sub(at) > outcomeKeep {
-			delete(s.tasks.outcomes, k)
-		}
-	}
-	if _, ok := s.tasks.outcomes[key]; ok {
-		s.tasks.mu.Unlock()
+	if !s.tasks.work.ClaimOutcome(t.ID, doneAt, now) {
 		return
 	}
-	s.tasks.outcomes[key] = now
-	s.tasks.mu.Unlock()
 	rctx, cancel := context.WithTimeout(context.Background(), outcomeReadTimeout)
 	defer cancel()
 	if s.outcomeRecorded(rctx, t.ID, key) {

@@ -1461,9 +1461,7 @@ func runTurnBubble(t *testing.T, name string, fn func(t *testing.T, s *Service, 
 
 // workMark is when the manager last took a start of todo's work (zero: none).
 func workMark(s *Service, todo string) time.Time {
-	s.tasks.mu.Lock()
-	defer s.tasks.mu.Unlock()
-	return s.tasks.working[todo]
+	return s.tasks.work.WorkStarted(todo)
 }
 
 // startTaken waits until the manager took a start of todo's work after the one at before.

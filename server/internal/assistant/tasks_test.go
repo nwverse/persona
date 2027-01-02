@@ -17,6 +17,7 @@ import (
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
@@ -109,9 +110,9 @@ func TestTaskReceipt(t *testing.T) {
 	}
 	time.Sleep(5 * time.Millisecond)
 	turn(proto.StatusWorking, "")
-	s.tasks.mu.Lock()
-	noted := s.tasks.working[todo.ID].After(s.tasks.receipted[todo.ID])
-	s.tasks.mu.Unlock()
+	workAt, _ := s.tasks.work.Started(todo.ID)
+	receiptAt, _ := s.tasks.work.ReceiptAt(todo.ID)
+	noted := workAt.After(receiptAt)
 	if !noted {
 		t.Fatal("the new work is not noted")
 	}
@@ -437,9 +438,8 @@ func TestClosedTaskReopensWhenItsAgentWorksAgain(t *testing.T) {
 	if _, ok := s.taskOf(ctx, "box", "s1"); !ok {
 		t.Fatal("the agent no longer counts for the task")
 	}
-	s.tasks.mu.Lock()
-	noted := s.tasks.working[todo.ID].After(*got.ReopenedAt)
-	s.tasks.mu.Unlock()
+	workAt, _ := s.tasks.work.Started(todo.ID)
+	noted := workAt.After(*got.ReopenedAt)
 	if !noted {
 		t.Fatal("the work is not noted after the reopen: the judge would not look at it")
 	}
@@ -534,10 +534,10 @@ func TestWhichClosedTaskReopens(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			ctx := context.Background()
 			s, f := newTaskService(t)
-			var note *agentSendNote
+			var note *work.SendTicket
 			noted := func() {
 				var err error
-				if note, err = s.noteAgentSend(ctx, c.from, "box", "s1", "", "More for it"); err != nil {
+				if note, err = s.tasks.work.NoteSend(ctx, c.from, "box", "s1", "", "More for it"); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -561,7 +561,7 @@ func TestWhichClosedTaskReopens(t *testing.T) {
 				if got := todoNow(s, "todo_a"); got.DoneAt == nil {
 					t.Fatalf("reopened before the send's answer was in: %+v", got)
 				}
-				note.sent(ctx, nil)
+				s.tasks.work.AnswerSend(ctx, note, nil)
 			}
 			got := todoNow(s, "todo_a")
 			if reopened := got.DoneAt == nil && got.ReopenedAt != nil; reopened != c.reopens {

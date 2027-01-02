@@ -45,6 +45,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskfiles"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
 	"github.com/nwverse/persona/server/internal/assistant/traytell"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -507,6 +508,9 @@ const routedFromAssistant = "assistant"
 
 const trustSetting = "tasks.trust"
 
+// sendsRetryEvery is the first delay between failed kept-send writes; tests shorten it before New.
+var sendsRetryEvery = 5 * time.Second
+
 // fastDoneSettleDelay caps the task turn settlement wait after a supervised task Agent explicitly
 // reports kind="done" and ends its turn cleanly. Keeping a brief debounce lets native transcript
 // flushes or immediate turn bounces land before settleTurn reads the transcript, while avoiding
@@ -519,7 +523,7 @@ func (s *Service) settleDelay(ctx context.Context) time.Duration {
 	return time.Duration(s.hello(ctx).DoneDelayMS) * time.Millisecond
 }
 
-type tasksState struct {
+type taskServices struct {
 	bookInit      sync.Mutex                    // serializes lazy first construction of the shared to-do book
 	titling       sync.WaitGroup                // the model naming tasks' to-dos (todo_titles.go)
 	stageBook     atomic.Pointer[stages.Book]   // how far the tasks' work went (reports.go stages)
@@ -532,29 +536,16 @@ type tasksState struct {
 	stopLoss        atomic.Pointer[stoploss.Controller]
 	replyWaits      agentwait.ReplyWaits
 	compactFailures agentdelivery.CompactDeliveryBook
-	mu              sync.Mutex
-	closedTurnLogs  []closedTurnLog // least recently seen first, protected by mu
 	// recoverBefore excludes starts admitted by this service before its background loops begin.
-	recoverBefore time.Time
-	// completionMu serializes a resumed turn with committing an earlier judgment.
-	completionMu        sync.Mutex
+	recoverBefore       time.Time
 	planBook            records.Plans
 	confirmedPlacements placementrank.ConfirmedCache
 	taskFileRecords     taskfiles.Book
 	memory              feed.Memory
-	// working: when one of a task's agents last started a turn; receipted: when its last receipt went out. A
-	// receipt is due when the task settles after working since the last one.
-	working      map[string]time.Time
-	receipted    map[string]time.Time
-	stageReplies map[SessionRef][3]string // task id, last snippet and turn time; a new turn must recheck its evidence
-	// awaitingAnswer remembers a stopped status whose transcript still ends in a tool.
-	awaitingAnswer map[SessionRef]bool
-	// limitLooks: when a task agent's usage-limit wait is looked at again (taskTurnEndedAfter), one look per agent
-	// however many turns the wait's wakes end. recheckTimers/recheckWG track live receipt-recheck timers so tests
-	// can stop and drain them before teardown; reachAttempts/reachBackoff/reachMax snapshot the reach retry bounds
-	// at service construction so in-flight rechecks never read package globals mutated by another test.
-	limitLooks map[SessionRef]time.Time
-	rechecks   taskapp.TimerGroup
+	// rechecks tracks live receipt-recheck timers so tests can stop and drain them before teardown;
+	// reachAttempts/reachBackoff/reachMax snapshot the reach retry bounds at service construction so in-flight
+	// rechecks never read package globals mutated by another test.
+	rechecks taskapp.TimerGroup
 	// replyImages keeps the images sent with the owner's answers where the store takes none.
 	replyImages taskapp.ReplyImageCache
 	// settle tracks each session's pending task-turn settlement timer (scheduleTaskTurnSettle).
@@ -562,35 +553,14 @@ type tasksState struct {
 	reachAttempts int
 	reachBackoff  time.Duration
 	reachMax      time.Duration
-	// sendsOut: by agent (machine, session), the sends of more for its accepted task from a conversation that may ask
-	// for it (noteAgentSend: agent_send, agent_interrupt with then, the owner's message on a task's card), while each
-	// still counts, and a turn of the agent held for them (closedTurnHeld). A task its supervisor accepted opens again
-	// only for those (closedTurnReopens, #6726, #7539). Kept in the database too (sendsOutKey, tasks_sends_out.go): a
-	// manager that restarts with one out takes it as a send whose answer is unknown. sendsSaving orders reading and
-	// writing them, the latest state last, and guards the three flags: sendsLoaded, what the manager before kept was
-	// read; sendsDirty, the latest write failed, so what is kept is not what is in memory; sendsRetrying,
-	// retrySendsOut is writing them again. sendsRetryAfter: retrySendsOut's first wait (sendsRetryEvery as the
-	// service was made: a retry still running from an earlier service never reads what a test sets).
-	sendsOut                               map[[2]string]*sendsOut
-	sendsTaken                             taskapp.TakenSends // when the node took each noted send that is out (agentSendNote.sent)
-	sendsSaving                            sync.Mutex
-	sendsLoaded, sendsDirty, sendsRetrying bool
-	sendsRetryAfter                        time.Duration
-	// sendsAcceptedUnread: by task, the latest acceptance made before the sends kept before were read (sendsAccepted),
-	// applied to them as they are read (loadSendsOut); under mu.
-	sendsAcceptedUnread map[string]time.Time
-	// closedTurnLogged tracks ignored-turn diagnostic lines already emitted for closed tasks so reused long-lived
-	// sessions do not spam repeated "left closed" / "ended a turn: dropped" lines on every unrelated turn (#16421);
-	// keyed by (task, DoneAt, agent, start/end), guarded by mu, and capped in size.
-	closedTurnLogged map[closedTurnLogKey]struct{}
-	sendFailures     *taskapp.SendFailureWatch
-	softFail         atomic.Pointer[softfail.Tracker]
-	starts           taskapp.StartClaims
+	// sendsTaken: the node receives each noted send that is out (NoteSend); task/work owns the ticket and its timing.
+	sendsTaken   taskapp.TakenSends
+	sendFailures *taskapp.SendFailureWatch
+	softFail     atomic.Pointer[softfail.Tracker]
+	starts       taskapp.StartClaims
 	// starting: the agent_start calls on their way, for the duplicate hints of other conversations' starts
 	// (startDuplicates); under its own lock.
 	starting duphints.Starts
-	// outcomes: the completions whose outcome was recorded (todo_outcome.go, outcomeKey).
-	outcomes map[string]time.Time
 	// outcomeAsk: tests replace the model pullOutcome asks (nil: the kb.project model).
 	outcomeAsk func(context.Context, prompts.TodoOutcomeInput) (taskOutcome, error)
 	// outcomeRuns are the outcome recordings still going (goRecordTaskOutcome; the tests wait on them).
@@ -598,7 +568,6 @@ type tasksState struct {
 	// terminalRuns are the terminal cleanups an owner's Pass started (goFinishTaskTerminal; the tests wait on them).
 	terminalRuns sync.WaitGroup
 	planStarts   cardLocks
-	reviews      cardLocks
 	// trust owns tasks.trust reads, batch edits and rollback restoration (settings.TrustWriter).
 	trust      settings.TrustWriter
 	workspaces managedworkspace.Occupancy
@@ -620,18 +589,18 @@ type tasksState struct {
 	overlaps dispatchmatch.OverlapCache
 	// admissionClaimsRecovered records that startup recovery has swept persisted stale admission-queue claims once.
 	admissionClaimsRecovered taskapp.AdmissionRecovery
+	// work owns task working time, completion serialization, receipts, pending sends, outcomes and review keys.
+	work *work.State
 }
 
-func newTasksState() tasksState {
-	return tasksState{recoverBefore: time.Now(), planBook: records.NewPlans(), sendFailures: taskapp.NewSendFailureWatch(),
-		working: map[string]time.Time{}, receipted: map[string]time.Time{}, starts: taskapp.NewStartClaims(),
-		outcomes: map[string]time.Time{}, sendsOut: map[[2]string]*sendsOut{},
-		workspaces:      managedworkspace.NewOccupancy(),
-		sendsRetryAfter: sendsRetryEvery,
-		reachAttempts:   agentReachAttempts,
-		reachBackoff:    agentReachBackoff,
-		reachMax:        agentReachMax,
-		overlaps:        dispatchmatch.NewOverlapCache(),
+func newTaskServices() taskServices {
+	return taskServices{recoverBefore: time.Now(), planBook: records.NewPlans(), sendFailures: taskapp.NewSendFailureWatch(),
+		starts:        taskapp.NewStartClaims(),
+		workspaces:    managedworkspace.NewOccupancy(),
+		reachAttempts: agentReachAttempts,
+		reachBackoff:  agentReachBackoff,
+		reachMax:      agentReachMax,
+		overlaps:      dispatchmatch.NewOverlapCache(),
 	}
 }
 

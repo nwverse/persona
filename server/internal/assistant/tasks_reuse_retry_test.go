@@ -492,7 +492,7 @@ func TestSuperviseTickSeesPlanUpdatedByExpiredRemedy(t *testing.T) {
 
 func TestPlanReadsDecodeOncePerGeneration(t *testing.T) {
 	ctx := t.Context()
-	s := &Service{tasks: newTasksState()}
+	s := &Service{tasks: newTaskServices()}
 	now := time.Now().UTC()
 	p := TaskPlan{ID: "plan", State: planStarted, CreatedAt: now, UpdatedAt: now,
 		Tasks: []PlanTask{{TodoID: "todo", Title: "First"}}}

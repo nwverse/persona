@@ -8,6 +8,7 @@ import (
 	"time"
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
 )
 
 func TestPRFeedbackFailureReportsAndExplicitOptOut(t *testing.T) {
@@ -127,7 +128,7 @@ func TestPRFeedbackStaleFallbackSurvivesRestartAndReplaysOnce(t *testing.T) {
 	agent := feedbackTestAgent(now, false)
 	s, hub, task := newBoundPRTask(t, st, agent)
 	turnPREventsRouteOn(t, s)
-	feedbackTestSendReceipt(hub, agentSendReply{OK: true})
+	feedbackTestSendReceipt(hub, work.AgentSendReply{OK: true})
 	source, forge := newFeedbackTestForge(t)
 	s.deploy.forge = forge
 	s.sweepPRStatuses(ctx, now)
@@ -162,7 +163,7 @@ func TestPRFeedbackStaleFallbackSurvivesRestartAndReplaysOnce(t *testing.T) {
 	mustDo(t, restarted.ensureTodosLoaded(ctx))
 	replaceTodoRowsForTest(restarted, todoRowsForTest(s))
 	restartedHub.setSessions(agent.MachineID, agent)
-	feedbackTestSendReceipt(restartedHub, agentSendReply{OK: true})
+	feedbackTestSendReceipt(restartedHub, work.AgentSendReply{OK: true})
 	due := observedAt.Add(6 * time.Hour)
 	mustDo(t, restarted.refreshPRFeedback(ctx, task.ID, task.PRURL, q.HeadSHA, forge, due.Add(-time.Second)))
 	if got := sentToAgent(restartedHub); len(got) != 0 {

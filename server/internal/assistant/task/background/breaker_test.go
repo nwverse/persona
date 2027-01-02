@@ -72,6 +72,111 @@ func TestReceiptOfAnEndedRoundChangesNothing(t *testing.T) {
 	}
 }
 
+// An idle recheck that probed round A must not settle round B delivered while the probe ran. FinishIdle compares the
+// reference and sequence and leaves the replacement active; only a fresh reference settles it (#12650 follow-up).
+func TestStaleIdleCannotEndReplacement(t *testing.T) {
+	now := time.Unix(450, 0)
+	b := &Book{}
+	snap := map[string]Snapshot{"t1": NewSnapshot("k1", false, "", 0, time.Time{})}
+	delivery := NewDelivery("bg", nil, false, nil, nil)
+
+	b.DeliverRound(now, snap, delivery)
+	oldRef, ok := b.IdleProbe()
+	if !ok {
+		t.Fatal("the first round should be active")
+	}
+
+	// A real delivery replaces the active round while the idle probe is still out.
+	b.DeliverRound(now.Add(time.Second), snap, delivery)
+	replacement, ok := b.IdleProbe()
+	if !ok || replacement.active == oldRef.active {
+		t.Fatal("the replacement round should be active")
+	}
+
+	b.FinishIdle(oldRef, now.Add(time.Second), testHost{})
+	if ref, active := b.IdleProbe(); !active || ref.active != replacement.active {
+		t.Fatalf("stale idle closed replacement: active=%v ref=%+v", active, ref)
+	}
+	if st := b.rounds.breaker.byTodo["t1"]; st != nil && st.noOps != 0 {
+		t.Fatalf("the stale finish counted a no-op for the replacement: %+v", st)
+	}
+
+	// Progress on the replacement is accepted by its own reference.
+	b.Progress(replacement, "agent_send", "t1")
+	if !replacement.active.progressed {
+		t.Fatal("progress on the current round was not recorded")
+	}
+
+	// The fresh reference settles the replacement.
+	b.FinishIdle(replacement, now.Add(2*time.Second), testHost{})
+	if ref, active := b.IdleProbe(); active && ref.active != nil {
+		t.Fatalf("the current reference should settle the round: %+v", ref)
+	}
+
+	// A later unprogressed round counts its no-op only when finished with its own reference.
+	next := now.Add(3 * time.Second)
+	b.DeliverRound(next, snap, delivery)
+	nextRef, _ := b.IdleProbe()
+	b.FinishIdle(nextRef, next, testHost{})
+	if st := b.rounds.breaker.byTodo["t1"]; st == nil || st.noOps != 1 {
+		t.Fatalf("the valid finish should count one no-op, got %+v", st)
+	}
+}
+
+// A queued delivery arriving during the unlocked idle probe bumps the global sequence but waits behind the active
+// round. The probe must key off the active round's sequence, so FinishIdle settles the observed round and promotes
+// the queued one instead of returning early and stranding both.
+func TestQueuedDeliveryDuringIdleProbeStillSettlesAndPromotes(t *testing.T) {
+	now := time.Unix(600, 0)
+	b := &Book{}
+	snap := map[string]Snapshot{"t1": NewSnapshot("k1", false, "", 0, time.Time{})}
+	active := NewDelivery("bg", nil, false, nil, nil)
+
+	b.DeliverRound(now, snap, active)
+	oldRef, ok := b.IdleProbe()
+	if !ok {
+		t.Fatal("the first round should be active")
+	}
+
+	queued := NewDelivery("bg", nil, true, func(time.Time) bool { return true }, nil)
+	b.DeliverRound(now.Add(time.Second), snap, queued)
+	if len(b.rounds.breaker.waiting) != 1 {
+		t.Fatalf("the queued delivery should wait, got %d", len(b.rounds.breaker.waiting))
+	}
+	waiting := b.rounds.breaker.waiting[0]
+
+	// The global sequence moved while the active pointer stayed the observed round.
+	probed, ok := b.IdleProbe()
+	if !ok || probed.active != oldRef.active {
+		t.Fatal("the queued delivery must not replace the active round")
+	}
+	if probed.seq != oldRef.seq {
+		t.Fatalf("idle ref seq %d must follow the active round seq %d", probed.seq, oldRef.seq)
+	}
+
+	b.FinishIdle(oldRef, now.Add(2*time.Second), testHost{})
+
+	got, activeNow := b.IdleProbe()
+	if !activeNow {
+		t.Fatal("the queued delivery should have been promoted")
+	}
+	if got.active != waiting {
+		t.Fatalf("promoted %p, want the queued round %p", got.active, waiting)
+	}
+	if got.active == oldRef.active {
+		t.Fatal("the settled old round remained active")
+	}
+	if st := b.rounds.breaker.byTodo["t1"]; st == nil || st.noOps != 1 {
+		t.Fatalf("the old round should settle exactly once, got %+v", st)
+	}
+
+	// Finishing the promoted reference settles it; the stale reference cannot act again.
+	b.FinishIdle(got, now.Add(3*time.Second), testHost{})
+	if _, active := b.IdleProbe(); active {
+		t.Fatal("the promoted round should settle with its own reference")
+	}
+}
+
 // Finishing with no round open is not progress on one, so the authorization backoff stays (#48547).
 func TestFinishOutsideARoundKeepsTheAuthBackoff(t *testing.T) {
 	now := time.Unix(500, 0)

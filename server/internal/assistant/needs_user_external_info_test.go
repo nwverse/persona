@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -197,7 +198,7 @@ func TestNeedsUserExternalInfoDraftPRFeedbackKeepsDecision(t *testing.T) {
 	waitReportQueue(t, s)
 	holdDigest(s)
 	turnPREventsRouteOn(t, s)
-	feedbackTestSendReceipt(hub, agentSendReply{OK: true})
+	feedbackTestSendReceipt(hub, work.AgentSendReply{OK: true})
 	const url = "https://github.com/example/app/pull/12"
 	s.setTaskStage(ctx, task.ID, "review", url)
 	source, forge := newFeedbackTestForge(t)

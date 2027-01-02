@@ -268,7 +268,7 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 	}
 	sctx, cancel := codereview.ResumeContext(ctx, wait)
 	defer cancel()
-	sendNote, err := s.noteAgentSend(sctx, self, am.ID, c.SessionID, "", text) // more from its task's conversation reopens an accepted task (#6726, #7539)
+	sendNote, err := s.tasks.work.NoteSend(sctx, self, am.ID, c.SessionID, "", text) // more from its task's conversation reopens an accepted task (#6726, #7539)
 	if err != nil {
 		return "", task.sendFailed(sctx, s, err)
 	}
@@ -314,7 +314,7 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 		}
 	}
 	if err := checkStopLossStart(s, sctx, resumeTodoID, am.ID, cmp.Or(c.Launcher, c.Agent), c.Model); err != nil {
-		sendNote.sent(sctx, err)
+		s.tasks.work.AnswerSend(sctx, sendNote, err)
 		return "", task.sendFailed(sctx, s, err)
 	}
 	startParams["model_source"] = models.ResumeModelSource(s.conversationModelSource(sctx, am.ID, c.SessionID), resumeTodoID)
@@ -326,13 +326,13 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 		if full && !durable && sendUnknown(err) {
 			// This start carried no prompt. Keep supervision of the possibly resumed agent, but no turn is
 			// attributed to text that the second call never sent.
-			sendNote.sent(sctx, rpc.NotSent(err))
+			s.tasks.work.AnswerSend(sctx, sendNote, rpc.NotSent(err))
 			if task != nil && task.made {
 				s.taskCard(sctx, task.self, task.todo.ID, task.wake)
 			}
 			return "", rpc.NotSent(fmt.Errorf("%w (the agent may have resumed without a first message; check with agent_read before resuming again)", err))
 		}
-		sendNote.sent(sctx, err)
+		s.tasks.work.AnswerSend(sctx, sendNote, err)
 		if sendUnknown(err) {
 			return "", task.sendFailed(sctx, s, err)
 		}
@@ -357,7 +357,7 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 			codereview.MarkReworkWrite(sctx)
 			err = agentdelivery.SendTaskMessageWithReceipt(sctx, am.ID, DeviceSessionSend, send, &sent, s.call, afterNodeWrite)
 		}
-		sendNote.sent(sctx, err)
+		s.tasks.work.AnswerSend(sctx, sendNote, err)
 		if err != nil {
 			if sendUnknown(err) {
 				return "", task.sendFailed(sctx, s, err)
@@ -374,7 +374,7 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 			compacted = agentdelivery.AppendCheckpointHandoffAdvice(compacted, &s.compactionCycles, am.ID, c.SessionID)
 		}
 	} else {
-		sendNote.sent(sctx, err)
+		s.tasks.work.AnswerSend(sctx, sendNote, err)
 	}
 	s.progressMade(am.ID, c.SessionID, time.Now())
 	s.logf("resume %s on %s for %s: %s", short(c.SessionID), am.ID, self, why)

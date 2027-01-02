@@ -247,6 +247,10 @@ func TestTodoLockAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, failure := range taskWorkOwnerChecks(root.pkg) {
+		t.Error(guardDiagnostic(t.Name(), failure+". WHY the work owner is task/work.State reached only through Service.tasks.work",
+			"call the named task/work.State operations; keep its fields private and the single pointer field"))
+	}
 	now := todoLockAccesses(root.info, root.active, mu)
 	text := readTestdata(t, todoLockList)
 	listed, problems := parseTodoLockAccess(text)
@@ -273,6 +277,124 @@ func TestTodoLockAccess(t *testing.T) {
 		t.Errorf("testdata/%s must be empty after the book move, found %d listed line(s)", todoLockList, len(listed))
 	}
 	t.Logf("%d functions name Book.mu", len(now))
+}
+
+// workImportPath is the task-work owner package (#43445, #43790). The root reaches its State through exactly one
+// Service.tasks.work pointer; the State fields that hold T, C, the sends leaf lock, reviews and the task maps
+// stay private. Service.work (agents_work.go's workBook) is a different field and must not be confused with it.
+const workImportPath = "github.com/nwverse/persona/server/internal/assistant/task/work"
+
+var workPrivateFields = []string{"mu", "completionMu", "sendsSaving", "reviews", "working", "receipted", "sendsOut"}
+
+// workStateNamed resolves task/work.State from the root package's import graph.
+func workStateNamed(root *types.Package) (*types.Named, *types.Package, error) {
+	var workPkg *types.Package
+	for _, imp := range root.Imports() {
+		if imp.Path() == workImportPath {
+			workPkg = imp
+			break
+		}
+	}
+	if workPkg == nil {
+		return nil, nil, fmt.Errorf("root does not import %s: the work owner is missing", workImportPath)
+	}
+	obj := workPkg.Scope().Lookup("State")
+	if obj == nil {
+		return nil, workPkg, fmt.Errorf("%s has no type State", workImportPath)
+	}
+	named, ok := obj.Type().(*types.Named)
+	if !ok {
+		return nil, workPkg, fmt.Errorf("%s.State is not a named struct", workImportPath)
+	}
+	return named, workPkg, nil
+}
+
+// taskWorkOwnerChecks verifies the single assembly path and the private State fields. It returns every violation so a
+// planted package can exercise each counterexample independently.
+func taskWorkOwnerChecks(root *types.Package) []string {
+	var failures []string
+	if obj := root.Scope().Lookup("tasksState"); obj != nil {
+		failures = append(failures, "the root still declares the old tasksState type; the owner is task/work.State")
+	}
+	svcObj := root.Scope().Lookup("Service")
+	if svcObj == nil {
+		return append(failures, "root package has no Service type")
+	}
+	svcNamed, ok := svcObj.Type().(*types.Named)
+	if !ok {
+		return append(failures, "root Service is not a named struct")
+	}
+	svcSt, ok := svcNamed.Underlying().(*types.Struct)
+	if !ok {
+		return append(failures, "root Service is not a struct")
+	}
+	tsField := field(svcSt, "tasks")
+	if tsField == nil {
+		return append(failures, "Service.tasks (taskServices) field is missing")
+	}
+	tsNamed, ok := tsField.Type().(*types.Named)
+	if !ok {
+		failures = append(failures, "Service.tasks must hold the root taskServices struct")
+		return failures
+	}
+	if tsNamed.Obj().Pkg() != root || tsNamed.Obj().Name() != "taskServices" {
+		failures = append(failures, "Service.tasks must hold the root taskServices struct")
+	}
+	tsSt, ok := tsNamed.Underlying().(*types.Struct)
+	if !ok {
+		failures = append(failures, "Service.tasks must hold the root taskServices struct")
+		return failures
+	}
+	workCount := 0
+	for i := 0; i < tsSt.NumFields(); i++ {
+		f := tsSt.Field(i)
+		if named, ok := f.Type().(*types.Named); ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == workImportPath && named.Obj().Name() == "State" {
+			failures = append(failures, fmt.Sprintf("Service.tasks.%s is a value copy of work.State; the owner field must be a *work.State pointer", f.Name()))
+			continue
+		}
+		named, isState := pointee(f.Type()).(*types.Named)
+		if !isState || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != workImportPath || named.Obj().Name() != "State" {
+			continue
+		}
+		workCount++
+		if f.Name() != "work" {
+			failures = append(failures, fmt.Sprintf("Service.tasks.%s is a work.State pointer; only the work field may hold it", f.Name()))
+		}
+	}
+	if workCount != 1 {
+		failures = append(failures, fmt.Sprintf("Service.tasks must hold exactly one *work.State field named work, found %d", workCount))
+	}
+	if work := field(svcSt, "work"); work != nil {
+		if named, isState := pointee(work.Type()).(*types.Named); isState && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == workImportPath && named.Obj().Name() == "State" {
+			failures = append(failures, "Service.work is the agents_work workBook field, not the task/work.State owner; the only owner path is Service.tasks.work")
+		}
+	}
+	stateNamed, _, err := workStateNamed(root)
+	if err != nil {
+		failures = append(failures, err.Error())
+		return failures
+	}
+	stateSt, ok := stateNamed.Underlying().(*types.Struct)
+	if !ok {
+		failures = append(failures, "work.State is not a struct")
+		return failures
+	}
+	for _, want := range workPrivateFields {
+		f := field(stateSt, want)
+		if f == nil {
+			exported := strings.ToUpper(want[:1]) + want[1:]
+			if ef := field(stateSt, exported); ef != nil && ef.Exported() {
+				failures = append(failures, fmt.Sprintf("work.State.%s is exported; the owner state must be private", exported))
+				continue
+			}
+			failures = append(failures, fmt.Sprintf("work.State.%s field is missing", want))
+			continue
+		}
+		if f.Exported() {
+			failures = append(failures, fmt.Sprintf("work.State.%s is exported; the owner state must be private", want))
+		}
+	}
+	return failures
 }
 
 func TestTodoLockAccessesAreFound(t *testing.T) {
@@ -328,6 +450,74 @@ func f(o *other) { o.mu.Lock() }`, nil},
 			t.Errorf("%s: found %q, want %q", tc.name, got, tc.want)
 		}
 	}
+
+	// The task/work owner shape: one pointer path, private State fields, no revived tasksState.
+	const stateFields = "mu int\n\tcompletionMu int\n\tsendsSaving int\n\treviews int\n\tworking map[string]int\n\treceipted map[string]int\n\tsendsOut map[[2]string]int\n"
+	rootClean := "type taskServices struct{ work *work.State }\ntype workBook struct{}\n" +
+		"type Service struct { tasks taskServices; work workBook }\n"
+	for _, tc := range []struct {
+		name     string
+		workSrc  string
+		rootSrc  string
+		wantText string
+	}{
+		{"the owner shape is accepted", "type State struct {\n" + stateFields + "}\n", rootClean, ""},
+		{"an exported field is refused", "type State struct { Mu int\n\t" + stateFields[len("mu int\n\t"):] + "}\n", rootClean, "Mu is exported"},
+		{"a missing field is refused", "type State struct {\n" + strings.Replace(stateFields, "\treviews int\n", "", 1) + "}\n", rootClean, "reviews field is missing"},
+		{"a value copy is refused", "type State struct {\n" + stateFields + "}\n", strings.Replace(rootClean, "work *work.State", "work work.State", 1), "value copy"},
+		{"a revived tasksState is refused", "type State struct {\n" + stateFields + "}\n", rootClean + "type tasksState struct{}\n", "old tasksState"},
+		{"Service.work must stay the other book", "type State struct {\n" + stateFields + "}\n",
+			"type taskServices struct{ work *work.State }\ntype Service struct { tasks taskServices; work *work.State }\n",
+			"Service.work is the agents_work workBook field"},
+	} {
+		got := plantedWorkOwnerFailures(t, tc.workSrc, tc.rootSrc)
+		if tc.wantText == "" {
+			if len(got) != 0 {
+				t.Errorf("%s: unexpected failures %q", tc.name, got)
+			}
+			continue
+		}
+		if !slices.ContainsFunc(got, func(f string) bool { return strings.Contains(f, tc.wantText) }) {
+			t.Errorf("%s: failures %q do not contain %q", tc.name, got, tc.wantText)
+		}
+	}
+}
+
+// workOwnerImporter supplies the planted task/work package to a root package check.
+type workOwnerImporter struct{ work *types.Package }
+
+func (i workOwnerImporter) Import(path string) (*types.Package, error) {
+	if path == workImportPath {
+		return i.work, nil
+	}
+	return nil, fmt.Errorf("unexpected import %s", path)
+}
+
+// plantedWorkOwnerFailures type-checks a synthetic task/work package and root package and runs the owner checks.
+func plantedWorkOwnerFailures(t *testing.T, workSrc, rootSrc string) []string {
+	t.Helper()
+	fset := token.NewFileSet()
+	parse := func(name, src string) *ast.File {
+		f, err := parser.ParseFile(fset, name, src, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	workFile := parse("state.go", "package work\n"+workSrc)
+	workInfo := &types.Info{Uses: map[*ast.Ident]types.Object{}}
+	workPkg, err := new(types.Config).Check(workImportPath, fset, []*ast.File{workFile}, workInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootFile := parse("root.go", "package assistant\nimport work \""+workImportPath+"\"\n"+rootSrc)
+	rootInfo := &types.Info{Uses: map[*ast.Ident]types.Object{}}
+	rootPkg, err := (&types.Config{Importer: workOwnerImporter{work: workPkg}}).Check(
+		"assistant", fset, []*ast.File{rootFile}, rootInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return taskWorkOwnerChecks(rootPkg)
 }
 
 func TestTodoLockAccessListOnlyShrinks(t *testing.T) {

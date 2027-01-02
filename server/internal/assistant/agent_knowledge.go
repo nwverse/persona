@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -65,7 +66,7 @@ func (s *Service) todoAllowsOwnerContext(ctx context.Context, todo todobook.Todo
 }
 func (s *Service) withTodoAgentNotes(ctx context.Context, m Device, cwd, todoID string, planTask *PlanTask, reopen *todobook.Todo, prompt string) string {
 	todo, ok := s.book().Now(todoID)
-	if !s.settings(ctx).NotesEnabled() || !ok || todo.Origin == "" || (todo.DoneAt != nil && (reopen == nil || reopen.ID != todo.ID || !todobook.HubClosedTask(reopen) || !todobook.HubClosedTask(&todo) || !sameInstant(*todo.DoneAt, *reopen.DoneAt))) || !s.todoAllowsOwnerContext(ctx, todo, planTask) {
+	if !s.settings(ctx).NotesEnabled() || !ok || todo.Origin == "" || (todo.DoneAt != nil && (reopen == nil || reopen.ID != todo.ID || !todobook.HubClosedTask(reopen) || !todobook.HubClosedTask(&todo) || !work.SameInstant(*todo.DoneAt, *reopen.DoneAt))) || !s.todoAllowsOwnerContext(ctx, todo, planTask) {
 		return prompt
 	}
 	return s.withAgentNotes(ctx, m, cwd, todo.ID, agentdelivery.CopyOrZero(planTask).AgentNotes, prompt)

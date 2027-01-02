@@ -27,11 +27,11 @@ func TestTaskFollowupOnlyRecordsConfirmedSupervisorSends(t *testing.T) {
 			s, _, todo := sideReviewFixture(t)
 			ctx := context.Background()
 			a := todo.Agents[0]
-			n, err := s.noteAgentSend(ctx, tc.from, a.MachineID, a.SessionID, "", tc.text)
+			n, err := s.tasks.work.NoteSend(ctx, tc.from, a.MachineID, a.SessionID, "", tc.text)
 			if err != nil {
 				t.Fatal(err)
 			}
-			n.sent(ctx, tc.err)
+			s.tasks.work.AnswerSend(ctx, n, tc.err)
 			got := todoNow(s, todo.ID).Supervision
 			if (got.FollowedUpAt != nil) != tc.want {
 				t.Fatalf("followed_up_at = %v, want present %v", got.FollowedUpAt, tc.want)

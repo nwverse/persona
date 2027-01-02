@@ -983,12 +983,8 @@ func (s *Service) confirmTodoCard(ctx context.Context, machine, self, tool, summ
 		id := todoID
 		turn := s.accept.BeginTurn(id)
 		defer turn.End()
-		s.tasks.completionMu.Lock()
-		defer s.tasks.completionMu.Unlock()
-		if cur, ok := s.book().Now(id); ok && cur.DoneAt == nil {
-			if err := s.tasks.turns.RecordCloseDecline(context.WithoutCancel(ctx), id, time.Now().UTC()); err != nil {
-				return "", fmt.Errorf("the user declined and nothing changed, but the decline could not be saved: %w", err)
-			}
+		if err := s.tasks.work.DeclineCompletion(context.WithoutCancel(ctx), id, time.Now().UTC()); err != nil {
+			return "", err
 		}
 	}
 	if r.Allow == nil || !*r.Allow {

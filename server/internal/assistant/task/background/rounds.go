@@ -113,14 +113,16 @@ func (b *Book) loadForks(ctx context.Context, st Store, logf func(string, ...any
 // ForksKey persists the fork table across restarts.
 const ForksKey = "assistant.background_round_forks"
 
-// RegisterFork records forkID for baseID and returns a clone of the table to persist.
-func (b *Book) RegisterFork(ctx context.Context, st Store, logf func(string, ...any), forkID, baseID, machine string, now time.Time) map[string]Fork {
+// RegisterFork records forkID for baseID and returns a clone of the table to persist. The bool is false when the
+// persisted table could not be read: the in-memory registration is kept for the next successful load, but the caller
+// must not write the residual table back over the persisted one.
+func (b *Book) RegisterFork(ctx context.Context, st Store, logf func(string, ...any), forkID, baseID, machine string, now time.Time) (map[string]Fork, bool) {
 	if forkID == "" || baseID == "" || forkID == baseID {
-		return nil
+		return nil, false
 	}
 	b.rounds.mu.Lock()
 	defer b.rounds.mu.Unlock()
-	b.loadForks(ctx, st, logf)
+	loaded := b.loadForks(ctx, st, logf)
 	if b.rounds.forks == nil {
 		b.rounds.forks = map[string]Fork{}
 	}
@@ -137,7 +139,10 @@ func (b *Book) RegisterFork(ctx context.Context, st Store, logf func(string, ...
 		}
 	}
 	b.rounds.forks[forkID] = Fork{base: baseID, machine: machine, at: now}
-	return maps.Clone(b.rounds.forks)
+	if !loaded {
+		return nil, false
+	}
+	return maps.Clone(b.rounds.forks), true
 }
 
 // ForkBase returns the fork entry for id when it belongs to base.

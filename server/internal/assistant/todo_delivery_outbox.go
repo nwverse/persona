@@ -12,12 +12,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type todoNodeReceipt struct {
-	agentSendReply
+	work.AgentSendReply
 	WaitsOnComputer bool `json:"waits_on_computer"`
 }
 

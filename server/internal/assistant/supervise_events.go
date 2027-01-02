@@ -372,12 +372,12 @@ func clearSupervisionResumedWhen(ctx context.Context, s *Service, id string, gua
 
 func clearSupervisionResumed(ctx context.Context, s *Service, id string, work time.Time, run *db.TodoRun) {
 	clearSupervisionResumedWhen(ctx, s, id, func(cur todobook.Todo) bool {
-		return cur.DoneAt == nil && cur.Supervision != nil && cur.Supervision.ResumedAt != nil && !todobook.ReviewClosedSince(cur.Supervision, work) && s.taskWorkCurrent(id, work)
+		return cur.DoneAt == nil && cur.Supervision != nil && cur.Supervision.ResumedAt != nil && !todobook.ReviewClosedSince(cur.Supervision, work) && !s.tasks.work.WorkStarted(id).After(work)
 	}, run)
 }
 
 func taskWorkingSince(s *Service, id string) time.Time {
-	return cmp.Or(taskWorkAt(s, id), time.Now())
+	return cmp.Or(s.tasks.work.WorkStarted(id), time.Now())
 }
 
 // checkStaleAccept runs stopped-round reconciliation first, then falls back to resumedReview.
@@ -425,7 +425,7 @@ func (s *Service) acceptWriteRefusal(t todobook.Todo, open bool, at *time.Time, 
 func (s *Service) staleAcceptRefusalAtWork(id, verdict string, snap, now bool, at *time.Time) error {
 	e, ok, _ := s.tasks.turns.Lookup(context.Background(), id)
 	closed := ok && (e.State == turns.Done || e.State == turns.Interrupted)
-	return taskapp.StaleAcceptRefusalWithRound(id, verdict, snap, now, at, e.Work, closed, e.Judged != nil, s.taskWorkCurrent(id, e.Work))
+	return taskapp.StaleAcceptRefusalWithRound(id, verdict, snap, now, at, e.Work, closed, e.Judged != nil, !s.tasks.work.WorkStarted(id).After(e.Work))
 }
 
 // supervisedWorking: one of supervised task t's agents started a turn: a review waiting is moot (the work goes on),

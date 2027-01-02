@@ -135,9 +135,7 @@ func TestOwnerWaitWriteFailureLeavesTurnRecoverable(t *testing.T) {
 	withWebBot(f, testWeb)
 	f.judge = `{"verdict":"needs_user","reason":"需要你本人操作"}`
 	agentTurn(s, f, proto.StatusWorking, "", 0)
-	s.tasks.mu.Lock()
-	work := s.tasks.working[todo.ID]
-	s.tasks.mu.Unlock()
+	work := s.tasks.work.WorkStarted(todo.ID)
 	st.failNext()
 	agentTurn(s, f, proto.StatusDone, "Spec 已完成，下一步由你发起实现。", 0)
 	select {

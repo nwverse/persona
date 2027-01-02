@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
 
 	"github.com/nwverse/persona/server/internal/actionbatch"
 	"github.com/nwverse/persona/server/internal/agentprompt"
@@ -1116,11 +1117,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			// has no deadline) and the turn is not held for good; any other send waits as long as its caller (#7539).
 			lctx, cancel := context.WithTimeout(ctx, liveSendWait)
 			defer cancel()
-			note, err := s.noteAgentSend(lctx, self, am.ID, c.SessionID, "", sending) // more from its task's conversation reopens an accepted task (#6726, #7539)
+			note, err := s.tasks.work.NoteSend(lctx, self, am.ID, c.SessionID, "", sending) // more from its task's conversation reopens an accepted task (#6726, #7539)
 			if err != nil {
 				return "", task.sendFailed(ctx, s, compensateEffort(err, false))
 			}
-			if !note.reopens() && handoff == nil {
+			if !note.Reopens() && handoff == nil {
 				lctx = ctx
 			}
 			// Live-only support must not authorize stopped resumes or busy-turn holds.
@@ -1131,22 +1132,31 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				defer ccancel()
 			}
 			if err := checkRecipient(lctx); err != nil {
-				note.sent(lctx, err)
+				s.tasks.work.AnswerSend(lctx, note, err)
 				return "", task.sendFailed(ctx, s, err)
 			}
-			var sent agentSendReply
+			var sent work.AgentSendReply
 			if handoff != nil {
-				err = s.sendTaskHandoff(lctx, handoff, params, &sent)
+				reason := i18n.T(s.lang(lctx), "assistant-tasks.handoff_wait", i18n.Args{
+					"task":  handoff.Task().Target.Title,
+					"check": handoff.Task().Target.Check,
+				})
+				var handoffResult work.HandoffResult
+				handoffResult, err = s.tasks.work.SendHandoff(lctx, handoff, params, &sent, reason,
+					s.supervisionDB(), s.supervisionDB() != nil && s.todoDB() != nil)
+				if err == nil {
+					s.publishHandoffResult(lctx, handoff.Origin(), handoffResult)
+				}
 			} else if a.Effort != "" {
 				err = agentwait.SendWithEffortWait(lctx, pollEffortTarget, revalidateEffortTarget, func(sctx context.Context, p map[string]any) error {
-					sent = agentSendReply{}
+					sent = work.AgentSendReply{}
 					return s.call(sctx, am.ID, DeviceSessionSend, p, &sent)
 				}, nextSendID, func(e error) bool { return !sendUnknown(e) && northstar.ErrCode(e) == proto.CodeEffortChangePending }, stoppedAgent, a.Effort, params, agentwait.EffortPendingWait, agentwait.EffortPendingPoll)
 			} else {
 				err = s.call(lctx, am.ID, DeviceSessionSend, params, &sent)
 			}
-			note.sent(lctx, err) // an unknown answer counts for the agent's next turn: it may still arrive
-			if err == nil && !sent.deferred() {
+			s.tasks.work.AnswerSend(lctx, note, err) // an unknown answer counts for the agent's next turn: it may still arrive
+			if err == nil && !sent.Deferred() {
 				s.progressMade(am.ID, c.SessionID, time.Now()) // the supervisor told it something: a new stretch (supervise_progress.go)
 			}
 			if err != nil {
@@ -1175,14 +1185,14 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// stops waiting.
 		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
 		defer cancel()
-		note, err := s.noteAgentSend(sctx, self, am.ID, c.SessionID, "", sending)
+		note, err := s.tasks.work.NoteSend(sctx, self, am.ID, c.SessionID, "", sending)
 		if err != nil {
 			return "", task.sendFailed(sctx, s, err)
 		}
 		if err = checkRecipient(sctx); err == nil {
 			err = s.call(sctx, am.ID, DeviceSessionSend, params, nil)
 		}
-		note.sent(sctx, err)
+		s.tasks.work.AnswerSend(sctx, note, err)
 		if err != nil {
 			return "", task.sendFailed(sctx, s, err)
 		}

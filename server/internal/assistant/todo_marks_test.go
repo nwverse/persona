@@ -11,6 +11,7 @@ import (
 	"time"
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -49,10 +50,10 @@ func TestTodoRestoredRequests(t *testing.T) {
 			t.Fatalf("answered: %+v", answered)
 		}
 		got := e.get(id)
-		if got == nil || got.RestoredAt == nil || got.RestoredAt.Before(start) || !sameInstant(*got.RestoredAt, *answered.RestoredAt) {
+		if got == nil || got.RestoredAt == nil || got.RestoredAt.Before(start) || !work.SameInstant(*got.RestoredAt, *answered.RestoredAt) {
 			t.Fatalf("after Restore: %+v", got)
 		}
-		if !sameInstant(got.UpdatedAt, before.UpdatedAt) {
+		if !work.SameInstant(got.UpdatedAt, before.UpdatedAt) {
 			t.Fatalf("Restore counted as an edit: updated_at %v, was %v", got.UpdatedAt, before.UpdatedAt)
 		}
 		if todosEvents(e) == events {
@@ -79,10 +80,10 @@ func TestTodoSomedayRequests(t *testing.T) {
 		someday := func(want *time.Time) {
 			t.Helper()
 			got := e.get(id)
-			if got == nil || (got.SomedayUntil == nil) != (want == nil) || want != nil && !sameInstant(*got.SomedayUntil, *want) {
+			if got == nil || (got.SomedayUntil == nil) != (want == nil) || want != nil && !work.SameInstant(*got.SomedayUntil, *want) {
 				t.Fatalf("someday_until %v, want %v", got.SomedayUntil, want)
 			}
-			if !sameInstant(got.UpdatedAt, before.UpdatedAt) {
+			if !work.SameInstant(got.UpdatedAt, before.UpdatedAt) {
 				t.Fatalf("Someday counted as an edit: updated_at %v, was %v", got.UpdatedAt, before.UpdatedAt)
 			}
 		}

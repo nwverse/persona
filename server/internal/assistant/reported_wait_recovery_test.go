@@ -11,6 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
+	"github.com/nwverse/persona/server/internal/assistant/task/work/worktest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -62,17 +64,15 @@ func TestReportedWaitSurvivesMissedStartSettlement(t *testing.T) {
 				f.setItems(items...)
 				c = turnRow(proto.StatusDone, 4, reply)
 				f.setSessions(agent.MachineID, c)
-				s.tasks.mu.Lock()
-				delete(s.tasks.working, task.ID) // The start hook was lost, as in the real receipt.
-				delete(s.tasks.receipted, task.ID)
-				s.tasks.mu.Unlock()
+				// The start hook was lost, as in the real receipt.
+				worktest.ClearStretch(s.tasks.work, task.ID)
 				if parkFirst && prior == "none" {
 					cur, _ := s.backfillCloseout(ctx, todoNow(s, task.ID), machineSessions{agent.MachineID: {list: []proto.Session{c}}}, time.Now())
 					if cur.Supervision.Parking() == nil {
 						t.Fatal("fixture did not reproduce the pre-repair park")
 					}
 				}
-				if got := s.settleTurn(ctx, agent.MachineID, agent.SessionID, task.ID); got != settleTaken {
+				if got := s.settleTurnReporting(ctx, agent.MachineID, agent.SessionID, task.ID, nil); got != work.SettleTaken {
 					t.Fatalf("settlement=%v", got)
 				}
 				cur := todoNow(s, task.ID)

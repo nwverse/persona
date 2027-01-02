@@ -56,7 +56,7 @@ func (s *Service) ownerResultRelayTurn(ctx context.Context, to string, msg relay
 		return ""
 	}
 	turn, ok, _ := s.tasks.turns.Lookup(ctx, t.ID)
-	if !ok || turn.State != turns.Done || !(turn.Signal != nil && taskapp.TurnSignalMatches(turn.Signal.Kind, turn.Signal.Key, turn.Signal.Recipient, g.Kind, g.Key, g.Recipient, g.To)) || !s.taskWorkCurrent(t.ID, turn.Work) {
+	if !ok || turn.State != turns.Done || !(turn.Signal != nil && taskapp.TurnSignalMatches(turn.Signal.Kind, turn.Signal.Key, turn.Signal.Recipient, g.Kind, g.Key, g.Recipient, g.To)) || s.tasks.work.WorkStarted(t.ID).After(turn.Work) {
 		return ""
 	}
 	return proto.TaskResultTurnID(taskapp.TurnReceiptID(t.ID, turn.Machine, turn.Session, turn.Key))
@@ -168,7 +168,7 @@ func (s *Service) ownerResultDelivery(ctx context.Context, self string, t todobo
 	}
 	machine := s.conversationMachine(ctx, t.Origin, "")
 	var resultTurn proto.TaskResultTurnID
-	if !resultTurnEnd.IsZero() && resultTurnEnd.Equal(delivery.After()) && s.taskWorkCurrent(t.ID, turn.Work) {
+	if !resultTurnEnd.IsZero() && resultTurnEnd.Equal(delivery.After()) && !s.tasks.work.WorkStarted(t.ID).After(turn.Work) {
 		resultTurn = proto.TaskResultTurnID(taskapp.TurnReceiptID(t.ID, turn.Machine, turn.Session, turn.Key))
 	}
 	replyID, supervising := s.ownerResultHistoryInto(ctx, machine, t.Origin, delivery.After(), resultTurn, delivery.ReplyTextPtr())
@@ -262,7 +262,7 @@ func (s *Service) ownerResultAgentEnd(ctx context.Context, todo string, agent pr
 	// Older runtimes may omit a turn end. Use only the manager's receipt for this exact stopped row.
 	if turn.State == turns.Done && turn.Machine == agent.MachineID && turn.Session == agent.SessionID &&
 		turn.Key == "" && turn.Open != "" && turn.Open == taskapp.TurnOpenItemID(items) && !taskapp.TaskTurnAwaitingAnswer(items) &&
-		turn.Rev == agent.Rev && turn.Seen.Equal(agent.UpdatedAt) && !turn.At.IsZero() && s.taskWorkCurrent(todo, turn.Work) {
+		turn.Rev == agent.Rev && turn.Seen.Equal(agent.UpdatedAt) && !turn.At.IsZero() && !s.tasks.work.WorkStarted(todo).After(turn.Work) {
 		return turns.TurnClose{At: maxTime(turn.Seen, turn.At)}
 	}
 	return turns.TurnClose{}
@@ -681,7 +681,7 @@ func ownerDeliveryCurrent(s *Service, d *todobook.OwnerResultDelivery, t todoboo
 		return true
 	}
 	if ownerDeliveryMessageID(d) == "" || t.ID != d.Task().ID || t.Origin != d.Task().Origin || t.PlanID != d.Task().PlanID || t.InboxItem != d.Task().InboxItem ||
-		!sameOptionalTime(t.ReopenedAt, d.Task().ReopenedAt) || !slices.EqualFunc(t.Agents, d.Task().Agents, todobook.SameOwnerResultAgent) || !s.taskWorkCurrent(t.ID, d.Work()) {
+		!sameOptionalTime(t.ReopenedAt, d.Task().ReopenedAt) || !slices.EqualFunc(t.Agents, d.Task().Agents, todobook.SameOwnerResultAgent) || s.tasks.work.WorkStarted(t.ID).After(d.Work()) {
 		return false
 	}
 	if (t.Supervision == nil) != (d.Task().Supervision == nil) || t.Supervision != nil && t.Supervision.Round != d.Task().Supervision.Round {

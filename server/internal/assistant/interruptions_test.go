@@ -148,9 +148,7 @@ func TestInterruptedReceiptResumedAcceptedDone(t *testing.T) {
 	ctx := context.Background()
 	going := cutTask(t, s, "补测试", "mlx", gatewayDown)
 	workingAt := interruptedAt(t, s, going).Add(time.Nanosecond)
-	s.tasks.mu.Lock()
-	s.tasks.working[going.ID] = workingAt
-	s.tasks.mu.Unlock()
+	s.tasks.work.RecordStretch(going.ID, workingAt)
 	if rb := receiptsOf(t, s)[going.ID]; rb.Resolution != resolutionResumed {
 		t.Fatalf("working again: %+v", rb)
 	}

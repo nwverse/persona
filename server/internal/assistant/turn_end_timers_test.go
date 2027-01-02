@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	"github.com/nwverse/persona/server/internal/assistant/task/work/worktest"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -94,9 +95,7 @@ func TestTaskReceiptAndRetryAfterTheWindow(t *testing.T) {
 			if !retry {
 				s.TurnEnded(ctx, ref)
 			} else { // the answer was read before it landed: the list that shows it has the turn looked at again
-				s.tasks.mu.Lock()
-				s.tasks.awaitingAnswer = map[SessionRef]bool{ref: true}
-				s.tasks.mu.Unlock()
+				worktest.MarkAwaitingAnswer(s.tasks.work, ref.MachineID, ref.SessionID)
 				listRows(s, "box", []proto.Session{done})
 			}
 			synctest.Wait()

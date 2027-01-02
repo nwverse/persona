@@ -54,7 +54,7 @@ func inboxRetryTurn(s *Service, f *fakeHub, turn, prompt, answer string, rev int
 	f.setSessions("box", turnRow(proto.StatusWorking, rev, ""))
 	s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 	f.setSessions("box", turnRow(proto.StatusDone, rev+1, answer))
-	s.taskTurnSettled(ctx, "box", "s1")
+	s.settleTurnReporting(ctx, "box", "s1", "", nil)
 }
 
 func unhandledInboxSignals(s *Service) []supervisequeue.Signal {
@@ -300,7 +300,7 @@ func TestInboxNoOutputModelErrorStillRetries(t *testing.T) {
 	row := turnRow(proto.StatusDone, 11, "")
 	row.TurnError = "API Error: upstream returned no output"
 	f.setSessions("box", row)
-	s.taskTurnSettled(context.Background(), "box", "s1")
+	s.settleTurnReporting(context.Background(), "box", "s1", "", nil)
 	if got := len(sentToAgent(f)); got != before+1 {
 		t.Fatalf("an empty API-error turn was not redelivered once: sends=%d", got)
 	}
@@ -345,7 +345,7 @@ func TestInboxNoOutputRetryRespectsAnOwnerWait(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.setSessions("box", turnRow(proto.StatusDone, 11, ""))
-	s.taskTurnSettled(context.Background(), "box", "s1")
+	s.settleTurnReporting(context.Background(), "box", "s1", "", nil)
 	if got := len(sentToAgent(f)); got != before {
 		t.Fatalf("automatic retry bypassed an owner wait: sends=%d, want %d", got, before)
 	}
@@ -822,7 +822,7 @@ func TestInboxNoOutputRetryPinsTheOriginalRecipient(t *testing.T) {
 	inboxRetryPages(f, map[string][]proto.Item{"s1": page, "s2": turnPage("peer", "Unrelated work.", true)})
 	f.setSessions("box", first, peer)
 	s.taskWorking(context.Background(), "box", "s1", turns.StartRow{})
-	s.taskTurnSettled(context.Background(), "box", "s1")
+	s.settleTurnReporting(context.Background(), "box", "s1", "", nil)
 	if len(sentToAgent(f)) != before+1 || inboxRetryLastSession(f) != "s1" {
 		t.Fatalf("retry changed recipients: sends=%d, last recipient=%q", len(sentToAgent(f)), inboxRetryLastSession(f))
 	}
@@ -904,7 +904,7 @@ func TestInboxNoOutputUnavailableRecipientDoesNotRerouteToPeer(t *testing.T) {
 				}
 			}}
 			s.taskWorking(context.Background(), "box", "s1", turns.StartRow{})
-			s.taskTurnSettled(context.Background(), "box", "s1")
+			s.settleTurnReporting(context.Background(), "box", "s1", "", nil)
 			failures := unhandledInboxSignals(s)
 			if len(sentToAgent(f)) != before || len(failures) != 1 ||
 				failures[0].Inbox.URL != linkedPRURL+"#discussion_r123" {
@@ -931,7 +931,7 @@ func TestInboxNoOutputSettlementReadsTheTriggeringRecipient(t *testing.T) {
 			inboxRetryPages(f, map[string][]proto.Item{"s1": page, "s2": turnPage("peer", "Unrelated work.", true)})
 			f.setSessions("box", first, peer)
 			s.taskWorking(context.Background(), "box", "s1", turns.StartRow{})
-			s.taskTurnSettled(context.Background(), "box", "s1")
+			s.settleTurnReporting(context.Background(), "box", "s1", "", nil)
 			if len(sentToAgent(f)) != before+1 || inboxRetryLastSession(f) != "s1" {
 				t.Fatalf("the peer's newer transcript hid the empty event turn: sends=%d, recipient=%q",
 					len(sentToAgent(f)), inboxRetryLastSession(f))
@@ -1002,7 +1002,7 @@ func TestInboxNoOutputEarlierStopDoesNotHideTheRetryResult(t *testing.T) {
 			f.setSessions("box", turnRow(proto.StatusWorking, 20, ""))
 			s.taskWorking(context.Background(), "box", "s1", turns.StartRow{})
 			f.setSessions("box", turnRow(proto.StatusDone, 21, answer))
-			s.taskTurnSettled(context.Background(), "box", "s1")
+			s.settleTurnReporting(context.Background(), "box", "s1", "", nil)
 			if len(sentToAgent(f)) != before+1 {
 				t.Fatal("an earlier stop caused another redelivery")
 			}

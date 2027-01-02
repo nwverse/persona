@@ -17,6 +17,7 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -473,7 +474,7 @@ func TestNativeLoopNoopKeepsParkingAndDeadline(t *testing.T) {
 	done := turnRow(proto.StatusIdle, 2, "noop")
 	done.Loop = working.Loop
 	f.setSessions("box", done)
-	if got := s.settleTurn(ctx, "box", "s1", ""); got != settleTaken {
+	if got := s.settleTurnReporting(ctx, "box", "s1", "", nil); got != work.SettleTaken {
 		t.Fatalf("native turn not handled: %v", got)
 	}
 	if turn, ok, _ := s.tasks.turns.Lookup(ctx, todo.ID); !ok || turn.State != turns.LoopNoop {

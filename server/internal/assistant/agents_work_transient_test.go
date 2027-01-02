@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -357,7 +358,7 @@ func TestRateLimitRetryStopsAndNotifiesSupervisor(t *testing.T) {
 	}
 
 	stop(0)
-	if got := s.settleTurn(ctx, "box", "s1", ""); got != settleLater {
+	if got := s.settleTurnReporting(ctx, "box", "s1", "", nil); got != work.SettleLater {
 		t.Fatalf("task settled before the rate limit was triaged: %v", got)
 	}
 	const retries = 2
@@ -376,7 +377,7 @@ func TestRateLimitRetryStopsAndNotifiesSupervisor(t *testing.T) {
 		if got := len(f.sentToAgents()); got != attempt {
 			t.Fatalf("sent %d times before the wake, want %d", got, attempt)
 		}
-		s.taskTurnSettled(ctx, "box", "s1")
+		s.settleTurnReporting(ctx, "box", "s1", "", nil)
 		if strings.Contains(feedKinds(s, todo.Origin), "receipt") {
 			t.Fatal("interrupted receipt while an automatic retry was pending")
 		}

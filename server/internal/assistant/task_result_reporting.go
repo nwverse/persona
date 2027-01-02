@@ -26,7 +26,7 @@ func (s *Service) taskInputDeadline(ctx context.Context, t todobook.Todo) time.T
 
 func (s *Service) taskResultStillCurrent(t todobook.Todo, e turns.TaskTurn) bool {
 	d := e.DeferredAction()
-	if d == nil || autoDoneSkip(t, e.Work, true, e) != "" || !s.taskWorkCurrent(t.ID, e.Work) {
+	if d == nil || autoDoneSkip(t, e.Work, true, e) != "" || s.tasks.work.WorkStarted(t.ID).After(e.Work) {
 		return false
 	}
 	if d.Close {
@@ -87,8 +87,14 @@ func (s *Service) taskResultReport(ctx context.Context, t todobook.Todo) *assist
 func (s *Service) resumeDeferredTaskAction(ctx context.Context, t todobook.Todo, expected turns.TaskTurn) bool {
 	var closed time.Time // the close stored as the review is released (roundClosed): its round is marked past the lock
 	defer markClosed(ctx, s, t.ID, &closed)
-	s.tasks.completionMu.Lock()
-	defer s.tasks.completionMu.Unlock()
+	var locked bool
+	s.tasks.work.Completion(func() {
+		locked = s.resumeDeferredTaskActionLocked(ctx, t, expected, &closed)
+	})
+	return locked
+}
+
+func (s *Service) resumeDeferredTaskActionLocked(ctx context.Context, t todobook.Todo, expected turns.TaskTurn, closed *time.Time) bool {
 	e, ok, _ := s.tasks.turns.Lookup(ctx, t.ID)
 	if !ok || e.DeferredAction() == nil || !e.Work.Equal(expected.Work) || e.DeferredAction().ResultID != expected.DeferredAction().ResultID ||
 		e.DeferredAction().Attempt != expected.DeferredAction().Attempt {
@@ -146,10 +152,12 @@ func (s *Service) resumeDeferredTaskAction(ctx context.Context, t todobook.Todo,
 	}
 	// The round closes now, stored before the review is asked for: after a link written again while the review waited
 	// (it carried a start read before), before a rework of the review (it opens the next round). Not stored: not asked.
-	if closed, ok = s.tasks.turns.RoundClosed(ctx, t.ID, time.Now().UTC()); !ok {
-		closed = time.Time{}
+	var closedAt time.Time
+	if closedAt, ok = s.tasks.turns.RoundClosed(ctx, t.ID, time.Now().UTC()); !ok {
+		*closed = time.Time{}
 		return false
 	}
+	*closed = closedAt
 	s.superviseJudged(ctx, t, e.Work, c, nil)
 	s.todosChanged(ctx)
 	now, _, _ := s.tasks.turns.Lookup(ctx, t.ID)
@@ -160,8 +168,15 @@ func (s *Service) resumeDeferredTaskAction(ctx context.Context, t todobook.Todo,
 }
 
 func (s *Service) requestTaskResult(ctx context.Context, id string, resultID assistantwire.TaskResultID) (*assistantwire.TaskResultReport, error) {
-	s.tasks.completionMu.Lock()
-	defer s.tasks.completionMu.Unlock()
+	var lockedReport *assistantwire.TaskResultReport
+	var lockedErr error
+	s.tasks.work.Completion(func() {
+		lockedReport, lockedErr = s.requestTaskResultLocked(ctx, id, resultID)
+	})
+	return lockedReport, lockedErr
+}
+
+func (s *Service) requestTaskResultLocked(ctx context.Context, id string, resultID assistantwire.TaskResultID) (*assistantwire.TaskResultReport, error) {
 	t, ok := s.book().Now(id)
 	if !ok {
 		return nil, db.ErrTodoNotFound

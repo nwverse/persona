@@ -148,9 +148,7 @@ func (s *Service) taskReplies(ctx context.Context, t todobook.Todo) (out []taskD
 		from, source := taskTurnSource(t, items)
 		if source != "" {
 			current, ok := s.book().Now(t.ID)
-			s.tasks.mu.Lock()
-			since := s.tasks.working[t.ID]
-			s.tasks.mu.Unlock()
+			since := s.tasks.work.WorkStarted(t.ID)
 			if report, evidence, valid := freshTaskDoneReport(current, items, since); ok && valid && source != "meeting" {
 				text = strings.Join(append([]string{text, report}, evidence...), "\n")
 			} else {
@@ -675,9 +673,17 @@ func (s *Service) applyTaskDone(ctx context.Context, t todobook.Todo, work time.
 	if err == nil && c.Verdict == verdictDone {
 		c.DeliveryVerification = verifyTaskDoneDelivery(ctx, s, t, c, since)
 	}
-	s.tasks.completionMu.Lock()
-	defer s.tasks.completionMu.Unlock()
-	if !s.taskWorkCurrent(t.ID, work) {
+	s.tasks.work.Completion(func() {
+		var lockedClosed time.Time
+		var lockedStored bool
+		unstored, lockedClosed, lockedStored = s.applyTaskDoneLocked(ctx, t, work, worked, c, err)
+		closed, stored = lockedClosed, lockedStored
+	})
+	return unstored
+}
+
+func (s *Service) applyTaskDoneLocked(ctx context.Context, t todobook.Todo, work time.Time, worked bool, c turns.TaskDoneCheck, err error) (unstored bool, closed time.Time, stored bool) {
+	if s.tasks.work.WorkStarted(t.ID).After(work) {
 		return
 	}
 	checkWork := work
@@ -703,13 +709,13 @@ func (s *Service) applyTaskDone(ctx context.Context, t todobook.Todo, work time.
 	if c.Verdict == turns.VerdictNeedsUser && !s.noteOwnerWait(ctx, t, work, c.Reason, c.Run) {
 		// Do not mark the turn judged before its owner wait exists: recovery must apply this same work again after
 		// the supervision store returns. A successful write makes the second note below idempotent, push included.
-		return true
+		return true, closed, stored
 	}
 	if c.DeliveryVerification != nil {
 		keepTaskCheckLocked(ctx, s, t, checkWork, c)
 	}
 	if cur, ok := s.book().Now(t.ID); ok && t.Supervision != nil && cur.Supervision != nil && (cur.Supervision.Round != t.Supervision.Round || !roundbind.SameReviewTimes(cur.Supervision.Reviews, t.Supervision.Reviews, func(r todobook.TaskReview) time.Time { return r.At })) {
-		return true // a review came since the task was read for this judgment (a rework, a park): its round is over
+		return true, closed, stored // a review came since the task was read for this judgment (a rework, a park): its round is over
 	}
 	c.Work = work
 	sup := false
@@ -721,7 +727,7 @@ func (s *Service) applyTaskDone(ctx context.Context, t todobook.Todo, work time.
 			s.tasks.turns.JudgmentFollowed(ctx, t.ID, time.Time{})
 		}
 	}
-	return !stored
+	return !stored, closed, stored
 }
 
 // doneCheckRoute: POST /api/v1/todos/{id}/done-check runs the judgment on a todo as it is and answers it. Without
@@ -764,9 +770,7 @@ func (s *Service) doneCheckRoute() {
 			return
 		}
 		defer leave()
-		s.tasks.mu.Lock()
-		work, worked := s.tasks.working[id]
-		s.tasks.mu.Unlock()
+		work, worked := s.tasks.work.Started(id)
 		ctx, cancel := context.WithTimeout(ctx, taskDoneTimeout)
 		defer cancel()
 		apply := in.Apply && autoDoneSkip(t, work, worked) == "" && s.taskRuntimeSettled(ctx, t)

@@ -908,7 +908,7 @@ func (s *Service) leaderReview(ctx context.Context, lead todobook.TodoAgent, arg
 	hasGuard := verdict == todobook.ReviewAccepted || verdict == todobook.ReviewCancelled
 	leaderReviewInput := todobook.NewReviewInput(todobook.WithReviewInputID(t.ID), todobook.WithReviewInputAt(time.Now().UTC()), todobook.WithReviewInputSG(leaderGuard), todobook.WithReviewInputClose(reviewCloseToBook(closing)), todobook.WithReviewInputStore(s.supervisionDB()), todobook.WithReviewInputPersisted(s.supervisionDB() != nil && s.todoDB() != nil), todobook.WithReviewInputHasStore(s.store() != nil), todobook.WithReviewInputNeedsWrite(hasGuard || leaderGuard.DirectionID != nil || leaderGuard.ClearStartFailureAt != nil), todobook.WithReviewInputHasGuard(hasGuard), todobook.WithReviewInputTool(false), todobook.WithReviewInputHost(s), todobook.WithReviewInputFacts(todobook.NewReviewFacts(todobook.WithReviewFactsBefore(t), todobook.WithReviewFactsVerdict(verdict), todobook.WithReviewFactsNote(note), todobook.WithReviewFactsReason(a.Reason), todobook.WithReviewFactsChecks(checks), todobook.WithReviewFactsGiven(a.Checks, a.Note), todobook.WithReviewFactsReworkKind(a.ReworkKind), todobook.WithReviewFactsQualityDefect(a.QualityDefect), todobook.WithReviewFactsModelLed(modelLed), todobook.WithReviewFactsReworkCap(reworkCap), todobook.WithReviewFactsReviewFallback(reviewFallback), todobook.WithReviewFactsAutoReviewID(leaderReviewID), todobook.WithReviewFactsAutoReviewRound(leaderReviewRound), todobook.WithReviewFactsAutoTaskRound(leaderTaskRound), todobook.WithReviewFactsAcceptDisposition(leaderDisposition), todobook.WithReviewFactsDelivery(delivery), todobook.WithReviewFactsReviewEvidence(reviewEvidence), todobook.WithReviewFactsAcceptedGaps(acceptedGaps), todobook.WithReviewFactsReviewer(lead.SessionID), todobook.WithReviewFactsStopCheck(reviewStopCheck(stillStopped)))))
 
-	leaderOutcome, err := s.commitTaskReview(ctx, leaderReviewInput)
+	leaderOutcome, err := s.commitWorkReview(ctx, leaderReviewInput)
 	v = leaderOutcome.Ledger()
 	changed = leaderOutcome.Changed()
 	if closing != nil {
@@ -974,7 +974,7 @@ func (s *Service) leaderReview(ctx context.Context, lead todobook.TodoAgent, arg
 			}
 		}
 		if verdict == todobook.ReviewAccepted {
-			s.sendsAccepted(ctx, t.ID, time.Now()) // what was sent its agent before is answered: closed already, too (#7539)
+			s.tasks.work.AcceptedSends(ctx, t.ID, time.Now()) // what was sent its agent before is answered: closed already, too (#7539)
 		}
 		if verdict == todobook.ReviewCancelled {
 			s.oneShot.RevokeTodo(t.ID)
@@ -1050,7 +1050,7 @@ func (s *Service) rehomeWorker(ctx context.Context, t todobook.Todo) (cur todobo
 		}
 		reason := "its task leader is gone, and there is no conversation above it to take it over" // i18n-ignore: done_reason
 		closing := &taskReviewClose{reason: reason}
-		out, err := s.commitTaskReview(ctx, todobook.NewReviewInput(todobook.WithReviewInputID(t.ID), todobook.WithReviewInputAt(time.Now().UTC()), todobook.WithReviewInputClose(reviewCloseToBook(closing)), todobook.WithReviewInputStore(s.supervisionDB()), todobook.WithReviewInputPersisted(s.supervisionDB() != nil && s.todoDB() != nil), todobook.WithReviewInputHasStore(s.store() != nil), todobook.WithReviewInputRehomeCancel(true), todobook.WithReviewInputHost(s)))
+		out, err := s.commitWorkReview(ctx, todobook.NewReviewInput(todobook.WithReviewInputID(t.ID), todobook.WithReviewInputAt(time.Now().UTC()), todobook.WithReviewInputClose(reviewCloseToBook(closing)), todobook.WithReviewInputStore(s.supervisionDB()), todobook.WithReviewInputPersisted(s.supervisionDB() != nil && s.todoDB() != nil), todobook.WithReviewInputHasStore(s.store() != nil), todobook.WithReviewInputNeedsWrite(true), todobook.WithReviewInputRehomeCancel(true), todobook.WithReviewInputHost(s)))
 		if err != nil {
 			s.logf("task %s: rehome: %v", t.ID, err)
 			cur, _ = s.book().Now(t.ID)

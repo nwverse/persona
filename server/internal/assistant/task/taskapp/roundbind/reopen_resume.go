@@ -250,9 +250,9 @@ func ConfirmUnconfirmedIdleTracked(
 
 // PromoteUnconfirmedStart runs fn under completionMu when allowReconcile is true and the service
 // is not stopping.
-func PromoteUnconfirmedStart(allowReconcile, stopped bool, mu sync.Locker, fn func()) {
+func PromoteUnconfirmedStart(allowReconcile, stopped bool, runLocked func(func()), fn func()) {
 	if allowReconcile && !stopped {
-		RunLocked(mu, fn)
+		runLocked(fn)
 	}
 }
 
@@ -265,7 +265,7 @@ func PromoteUnconfirmedStart(allowReconcile, stopped bool, mu sync.Locker, fn fu
 // onPromote completes.
 func PromoteUnconfirmedLinkedStart[T any](
 	allowReconcile, stopped bool,
-	mu sync.Locker,
+	runLocked func(func()),
 	suppressedKey string,
 	c proto.Session,
 	canonical func(string) string,
@@ -276,7 +276,7 @@ func PromoteUnconfirmedLinkedStart[T any](
 	onPromote func(T, string, string),
 	refresh *T,
 ) {
-	PromoteUnconfirmedStart(allowReconcile, stopped, mu, func() {
+	PromoteUnconfirmedStart(allowReconcile, stopped, runLocked, func() {
 		cur, open := readCurrent()
 		if !open {
 			return

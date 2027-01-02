@@ -931,7 +931,7 @@ func TestManagerStopGatesAllReceiptRecheckWrites(t *testing.T) {
 		st1 := &delayedWaitAccessStore{DB: database, after: &afterStop, count: &postStopDelayedWaitOps}
 		s1 := newStopGateService(t, hub, st1, nil, nil)
 		stopMgr, stopped, _ := startBusHubRun(t, s1, helloHub(t))
-		_ = readStaleTodo(t, s1, todoID) // ensure todos are loaded before TurnStarted records s.tasks.working
+		_ = readStaleTodo(t, s1, todoID) // ensure todos are loaded before TurnStarted records taskServices.work
 
 		now := time.Now().UTC()
 		hub.setConnectedAt("box", now)

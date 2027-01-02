@@ -624,12 +624,12 @@ func (s *Service) sendAutoReviewRework(ctx context.Context, t todobook.Todo, wor
 	}
 	_, err := s.sendTaskInputTo(codereview.WithReworkDelivered(sctx, confirm), t, worker, text, false, nil, true, func(ctx context.Context) error {
 		current, ok := s.book().Now(t.ID)
-		if !ok || !currentRework(current.Supervision) || !s.taskWorkCurrent(t.ID, work) {
+		if !ok || !currentRework(current.Supervision) || s.tasks.work.WorkStarted(t.ID).After(work) {
 			return db.ErrTodoSupervisionChanged
 		}
 		_, _, skip = s.autoReviewSource(ctx, current, run)
 		current, ok = s.book().Now(t.ID)
-		if !ok || current.DoneAt != nil || !currentRework(current.Supervision) || !s.taskWorkCurrent(t.ID, work) {
+		if !ok || current.DoneAt != nil || !currentRework(current.Supervision) || s.tasks.work.WorkStarted(t.ID).After(work) {
 			skip = ""
 			return db.ErrTodoSupervisionChanged
 		}

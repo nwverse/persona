@@ -49,7 +49,9 @@ func (s *Service) backgroundRoundDelivered(ctx context.Context, to string, msg r
 		snapshots[g.Todo] = snap
 	}
 	delivery := background.NewDelivery(end.caller.SessionID, end.hold.receipt, msg.DeliveryQueued, end.hold.active,
-		func(ctx context.Context, now time.Time) { s.recheckBackgroundRound(ctx, end, now) })
+		func(ctx context.Context, now time.Time, ref background.RoundRef) {
+			s.recheckBackgroundRound(ctx, end, now, ref)
+		})
 	s.background.DeliverRound(now, snapshots, delivery)
 }
 
@@ -112,8 +114,9 @@ func (s *Service) backgroundRoundTurnEnded(ctx context.Context, sid string, now 
 	s.background.TurnEnded(now, backgroundHost{s}, sid, end.hold.receipt, end.interrupted)
 }
 
-// Idle alone is insufficient. Verify the original input on the receiving session.
-func (s *Service) recheckBackgroundRound(ctx context.Context, end supervisionEnd, now time.Time) {
+// Idle alone is insufficient. Verify the original input on the receiving session. The round reference was taken
+// before this probe, so FinishIdle settles that round and never one delivered during the unlocked check.
+func (s *Service) recheckBackgroundRound(ctx context.Context, end supervisionEnd, now time.Time, ref background.RoundRef) {
 	owner := end.caller
 	c, ok := s.session(ctx, owner.MachineID, owner.SessionID)
 	if !ok || c.Starting || s.isPlaceholderBackground(owner.MachineID, c) || c.Status != proto.StatusIdle && c.Status != proto.StatusDone ||
@@ -128,7 +131,7 @@ func (s *Service) recheckBackgroundRound(ctx context.Context, end supervisionEnd
 	if hold.receipt != nil && (err == nil || hold.commit != nil) {
 		end.hold = hold
 		end.resolved(func(done supervisionEnd) {
-			s.backgroundRoundTurnEnded(context.WithValue(ctx, supervisionEndKey{}, done), owner.SessionID, now)
+			s.background.FinishIdle(ref, now, backgroundHost{s})
 		})
 	}
 }

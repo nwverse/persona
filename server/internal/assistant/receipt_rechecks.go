@@ -9,6 +9,7 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -160,29 +161,19 @@ func (s *Service) newReceiptRecheck(ctx context.Context, machine, sid string, at
 	return schedule.DelayedWait{ID: scheduledrun.ReceiptWaitID(machine, sid, at), Kind: schedule.DelayedReceiptRecheck, At: at, Receipt: r}
 }
 
-// armReceiptRecheck retains the existing earliest-deadline map semantics. Superseded persisted timers lose their
-// claim, so replacing the map value cannot make a later look run ahead of the earliest one.
+// armReceiptRecheck retains the existing earliest-deadline claim in the work owner and arms the root timer group.
+// Superseded persisted timers win: replacing the map value cannot make a later look run ahead of the earliest one.
 func (s *Service) armReceiptRecheck(w schedule.DelayedWait, persisted bool) {
 	if w.Receipt == nil {
 		return
 	}
-	ref := SessionRef{MachineID: w.Receipt.MachineID, SessionID: w.Receipt.SessionID}
-	s.tasks.mu.Lock()
-	if s.tasks.limitLooks == nil {
-		s.tasks.limitLooks = map[SessionRef]time.Time{}
-	}
-	if pending, ok := s.tasks.limitLooks[ref]; ok && !pending.After(w.At) && !w.Replace {
-		s.tasks.mu.Unlock()
+	ref := work.SessionRef{MachineID: w.Receipt.MachineID, SessionID: w.Receipt.SessionID}
+	release, ok := s.tasks.work.ClaimRecheck(ref, w.At, w.Replace)
+	if !ok {
 		return
 	}
-	s.tasks.limitLooks[ref] = w.At
-	s.tasks.mu.Unlock()
 	s.afterReceiptRecheck(time.Until(w.At), func(ctx context.Context) {
-		s.tasks.mu.Lock()
-		if s.tasks.limitLooks[ref].Equal(w.At) {
-			delete(s.tasks.limitLooks, ref)
-		}
-		s.tasks.mu.Unlock()
+		release()
 		s.runReceiptRecheck(ctx, w, persisted)
 	})
 }
@@ -268,7 +259,7 @@ func (s *Service) runReceiptRecheck(ctx context.Context, w schedule.DelayedWait,
 	if ctx.Err() != nil {
 		return
 	}
-	if outcome == settleLater && unreachable {
+	if outcome == work.SettleLater && unreachable {
 		s.retryClaimedReceiptRecheck(ctx, claimed, token)
 		return
 	}

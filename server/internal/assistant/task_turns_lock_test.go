@@ -15,7 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The task lock (s.tasks.mu) is the package's hot lock: starting tasks, routing messages, cards, stages, the workspace.
+// The work-state lock is the package hot lock: starting tasks, routing messages, cards, stages, the workspace.
 // The turns' ledger is read and written in the database with its own mutex held (task_turns.go), so nothing may wait for
 // that mutex while it holds the task lock: a ledger write that does not come back would park the work behind it (#5718).
 
@@ -85,7 +85,7 @@ func TestTaskLockDoesNotWaitForALedgerWrite(t *testing.T) {
 			s.tasks.judging.Add("todo_b", 1)
 			s.tasks.judging.Add("todo_b", -1)
 		}},
-		{"a caller that needs the task lock alone (taskWorkCurrent)", func() { s.taskWorkCurrent("todo_b", time.Now()) }},
+		{"a caller that needs the task lock alone (WorkStarted)", func() { s.tasks.work.WorkStarted("todo_b") }},
 	} {
 		if !comesBack(time.Second, c.do) {
 			t.Errorf("%s waited for the ledger's database write", c.what)
@@ -159,7 +159,7 @@ func TestTurnEndReservesWhileTheLedgerIsHeld(t *testing.T) {
 			<-pace.C
 		}
 	}
-	if stuck == "" && !comesBack(time.Second, func() { s.taskWorkCurrent(todo.ID, time.Now()) }) {
+	if stuck == "" && !comesBack(time.Second, func() { _ = !s.tasks.work.WorkStarted(todo.ID).After(time.Now()) }) {
 		stuck = "the task lock is kept by an end that waits for the ledger"
 	}
 	var during turnCounts

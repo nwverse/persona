@@ -147,9 +147,7 @@ func TestSilentTaskTurnIsNotShownAsDone(t *testing.T) {
 				work := proto.Session{SessionID: "s1", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, UpdatedAt: time.Now()}
 				ft.sessions("box", work)
 				waitFor(t, "the turn's start", func() bool {
-					s.tasks.mu.Lock()
-					defer s.tasks.mu.Unlock()
-					_, worked := s.tasks.working[onlyTodo(s).ID]
+					_, worked := s.tasks.work.Started(onlyTodo(s).ID)
 					return worked
 				})
 				if c.stop {
@@ -402,9 +400,7 @@ func fleetTaskStarted(t *testing.T, ft *fleetTest, rev int64) proto.Session {
 	work := proto.Session{SessionID: "s1", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, Rev: rev, UpdatedAt: time.Now()}
 	ft.sessions("box", work)
 	waitFor(t, "the turn's start", func() bool {
-		ft.s.tasks.mu.Lock()
-		defer ft.s.tasks.mu.Unlock()
-		_, worked := ft.s.tasks.working[onlyTodo(ft.s).ID]
+		_, worked := ft.s.tasks.work.Started(onlyTodo(ft.s).ID)
 		return worked
 	})
 	return work
@@ -731,10 +727,10 @@ func TestQuietTurnBackfilledVerdictShows(t *testing.T) {
 	if row := listed(t, s, "box", "s1"); row.TurnError != "" {
 		t.Fatalf("the verdict is still on the row: %q", row.TurnError)
 	}
-	s.tasks.mu.Lock()
-	delete(s.tasks.receipted, id) // the end is looked at again (a retry, a recovery)
-	s.tasks.mu.Unlock()
-	s.taskTurnSettled(ctx, "box", "s1")
+	if at, ok := s.tasks.work.ReceiptAt(id); ok { // the end is looked at again (a retry, a recovery)
+		s.tasks.work.ReleaseReceipt(id, at)
+	}
+	s.settleTurnReporting(ctx, "box", "s1", "", nil)
 	if e, _, _ := s.tasks.turns.Lookup(ctx, id); e.Silent != proto.TurnErrorNoOutput {
 		t.Fatalf("the ledger's turn: %+v", e)
 	}
