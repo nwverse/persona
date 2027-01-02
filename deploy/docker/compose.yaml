@@ -2,6 +2,15 @@
 # Both environment spellings address the same containers and the same host directories.
 name: ${PERSONA_COMPOSE_PROJECT:-jarvis}
 
+# Child and service managers share overrides. Empty values use the server defaults.
+x-kb-cache: &kb-cache
+  KB_FIND_TEXT_CACHE_BYTES: ${KB_FIND_TEXT_CACHE_BYTES:-}
+  KB_FIND_KNOWN_CACHE_BYTES: ${KB_FIND_KNOWN_CACHE_BYTES:-}
+  KB_FIND_DIRS_CACHE_BYTES: ${KB_FIND_DIRS_CACHE_BYTES:-}
+  KB_META_CACHE_BYTES: ${KB_META_CACHE_BYTES:-}
+  KB_ITEM_META_CACHE_BYTES: ${KB_ITEM_META_CACHE_BYTES:-}
+  KB_ENTRY_INDEX_CACHE_BYTES: ${KB_ENTRY_INDEX_CACHE_BYTES:-}
+
 x-hub-slot: &hub-slot
   restart: unless-stopped
   init: true
@@ -21,6 +30,7 @@ x-hub-slot: &hub-slot
   healthcheck:
     disable: true
   environment:
+    <<: *kb-cache
     PUID: ${PUID:-}
     PGID: ${PGID:-}
     TZ: ${TZ:-UTC}
@@ -137,6 +147,7 @@ services:
       disable: true
     logging: *logging
     environment:
+      <<: *kb-cache
       PUID: ${PUID:-}
       PGID: ${PGID:-}
       TZ: ${TZ:-UTC}

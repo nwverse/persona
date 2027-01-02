@@ -39,10 +39,22 @@ const (
 // above the floors compete. Scale down together for smaller process caps.
 func newCacheBudget(limit int64) *cacheBudget {
 	b := &cacheBudget{limit: limit}
-	defaults := [cacheLayers]int64{findCacheBytes, defaultFindKnownCacheBytes, defaultFindDirsCacheBytes, defaultMetaCacheBytes, defaultItemMetaCacheBytes, defaultEntryIndexCacheBytes}
+	layers := [cacheLayers]struct {
+		env  string
+		size int64
+	}{
+		cacheText:  {findTextCacheEnvBytes, findCacheBytes},
+		cacheKnown: {findKnownCacheEnvBytes, defaultFindKnownCacheBytes},
+		cacheDirs:  {findDirsCacheEnvBytes, defaultFindDirsCacheBytes},
+		cacheMeta:  {metaCacheEnvBytes, defaultMetaCacheBytes},
+		cacheItems: {itemMetaCacheEnvBytes, defaultItemMetaCacheBytes},
+		cacheIndex: {entryIndexEnvBytes, defaultEntryIndexCacheBytes},
+	}
 	const normal = 384 << 20
-	for i, n := range defaults {
-		b.floor[i] = n / 2 * min(limit, normal) / normal
+	for i, layer := range layers {
+		// A smaller startup ceiling must not strand an unusable reservation.
+		layerCap := itemMetaEnvLimit(layer.env, layer.size)
+		b.floor[i] = min(layerCap, layer.size/2*min(limit, normal)/normal)
 	}
 	return b
 }

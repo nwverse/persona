@@ -453,3 +453,47 @@ func TestRefreshDeltaShortBudgetMarksPartial(t *testing.T) {
 		}
 	})
 }
+
+func TestRefreshDeltaTracksChangesSinceSelection(t *testing.T) {
+	for _, query := range []string{"granite", "granite arch"} {
+		for _, change := range []string{"add", "rewrite", "short budget"} {
+			t.Run(query+"/"+change, func(t *testing.T) {
+				e, dir := stage1Engine(t)
+				first := stage1Doc(t, dir, "first", "initial", "notes")
+				updateIndex(t, e)
+				if e.Store.search.directory.Load() == nil {
+					t.Skip("filesystem has no synchronous directory watch")
+				}
+				stage1Doc(t, dir, "first", "granite arch", "edited")
+				ctx := t.Context()
+				if change == "short budget" {
+					updateIndex(t, e)
+					ctx = WithSearchBudget(ctx, 8*time.Second)
+				}
+				var once sync.Once
+				skip := func(rel string) bool {
+					if rel == first {
+						once.Do(func() {
+							path, data := "docs/second.json", `{"id":"second","title":"granite arch"}`
+							if change == "rewrite" {
+								path, data = first, `{"id":"first","title":"replaced"}`
+							}
+							if err := os.WriteFile(filepath.Join(dir, path), []byte(data), 0600); err != nil {
+								t.Error(err)
+							}
+						})
+					}
+					return false
+				}
+				text, total, hits, _, _, _, _, reason, _, err := e.SearchCoverageContextOutcome(ctx, query, KindDoc, false, 10, skip)
+				if change == "rewrite" {
+					if !errors.Is(err, ErrSearchIncomplete) || text != "" || total != 0 || hits != 0 {
+						t.Fatalf("changed selection escaped: %q %d %d %v", text, total, hits, err)
+					}
+				} else if err != nil || reason != kbwire.SearchStopComplete || total != 2 || hits != 2 || !strings.Contains(text, "docs/second.json") {
+					t.Fatalf("addition lost: %q %d %d %s %v", text, total, hits, reason, err)
+				}
+			})
+		}
+	}
+}

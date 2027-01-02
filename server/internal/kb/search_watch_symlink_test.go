@@ -385,3 +385,38 @@ func BenchmarkVerifiedDirectorySymlinkedRoot(b *testing.B) {
 		}
 	}
 }
+
+func TestSearchWatchBackoffKeepsIndexFresh(t *testing.T) {
+	e, dir := stage1Engine(t)
+	stage1Doc(t, dir, "first", "granite", "notes")
+	updateIndex(t, e)
+	ix := &e.Store.search
+	if ix.directory.Load() == nil {
+		t.Skip("filesystem has no synchronous directory watch")
+	}
+	link := filepath.Join(dir, "internal-link")
+	if err := os.Symlink("docs", link); err != nil {
+		t.Fatal(err)
+	}
+	updateIndex(t, e)
+	retry := ix.watchRetry
+	if ix.directory.Load() != nil || !retry.After(time.Now()) {
+		t.Fatal("unsafe walk retained watches or skipped backoff")
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	rel := stage1Doc(t, dir, "second", "granite", "ridge")
+	updateIndex(t, e)
+	if ix.directory.Load() != nil || ix.watchRetry != retry || !ix.current().stamp(rel).ok {
+		t.Fatal("cooldown must skip watch setup only")
+	}
+	if got := stage1SearchCoverage(e, "granite", nil); got.total != 2 {
+		t.Fatalf("stat walk missed a document: %+v", got)
+	}
+	ix.watchRetry = time.Now().Add(-time.Second)
+	updateIndex(t, e)
+	if ix.directory.Load() == nil {
+		t.Fatal("watch did not recover after backoff")
+	}
+}

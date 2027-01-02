@@ -745,6 +745,9 @@ func (e *Engine) searchTieredOnce(ctx context.Context, epoch uint64, coverage *s
 	}
 	plan.scan(req.order, extraDirs)
 	plan.refresh(req.order)
+	if base.stopped() {
+		return report
+	}
 	result := plan.finish(report, coverage)
 	// The handoff scores overflow only for stage zero. Reusing it would
 	// skip those files when reconstructing a successful fallback.

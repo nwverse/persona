@@ -132,7 +132,8 @@ type searchIndex struct {
 	// update: one writer at a time (UpdateSearchIndex), for the whole of its run. A run takes the state it starts
 	// from and keeps its own manifest and log length from there on (indexUpdate), so a search that reads the index
 	// from disk again while it runs (reload: the index was removed under both) changes nothing the run reads.
-	update sync.Mutex
+	update     sync.Mutex
+	watchRetry time.Time // next allowed setup after a failed directory snapshot, under update
 	// mu guards loading and publishing: state is stored with it held. Held briefly.
 	mu sync.Mutex
 	// state: nil until the index is read from disk.
