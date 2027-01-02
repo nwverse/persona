@@ -61,7 +61,7 @@ func (s *Service) trustsPlan(ctx context.Context, conversation string, t *PlanTa
 // needsOwnerToRead reports whether t reads for an untrusted source on an Agent, a stage's or its own, that may not start in plan.
 func (s *Service) needsOwnerToRead(ctx context.Context, conversation string, t PlanTask) bool {
 	p, err := s.previewRolePlan(ctx, t)
-	return err == nil && !s.trustsPlan(ctx, conversation, &t) && !s.models().ReadersTakePlan(ctx, s.planTaskLaunchReq(ctx, &t), p, rolepipeline.OwnAgentReads(p, t.onlyReads(), t.ReuseTodo != ""), t.Machine == "" || t.canReroute())
+	return err == nil && !s.trustsPlan(ctx, conversation, &t) && !s.models().ReadersTakePlan(ctx, s.planTaskLaunchReq(ctx, &t), p, p == nil && t.onlyReads(), t.Machine == "" || t.canReroute())
 }
 
 // startsInPlan reports whether t, which conversation starts, begins with reading that only plan may hold back.
@@ -73,7 +73,7 @@ func (s *Service) startsInPlan(ctx context.Context, conversation string, t PlanT
 // holdToPlan is rolepipeline.HoldToPlan for untrusted reading without the owner's approval. task is the one t starts with, nil later.
 func (s *Service) holdToPlan(ctx context.Context, t todobook.Todo, task *PlanTask, r assistantwire.ResolvedLaunchWire, fit models.StartAgent, params map[string]any) error {
 	reads := r.Capability == "readonly"
-	if task != nil { // reviews on a to-do that was there before also start the plan's own Agent, which is not marked read-only
+	if task != nil { // PlanOnly work begins with reading, also where a retry on a named launcher does not say so
 		reads = reads || task.PlanOnly
 	} else if p, i, err := s.findPlanAssignment(ctx, t, nil); err == nil && p != nil && i >= 0 {
 		task = &p.Tasks[i]

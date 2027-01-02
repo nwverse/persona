@@ -6,6 +6,7 @@ import (
 	"errors"
 	"maps"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -33,7 +34,7 @@ func CanonicalizeLogicalInputParams(p map[string]any) map[string]any {
 	params := QueuedInputParams(p)
 	for _, key := range []string{
 		"machine_id", "launcher", "launch", "agent_type", "model", "model_aliases", "effort", "speed",
-		"runtime", "channel", "exec", "external", "config_dir", "model_fingerprint", "proc_fingerprint",
+		"runtime", "channel", "exec", "external", "config_dir", "model_fingerprint", "proc_fingerprint", models.NamedModelParam,
 		"tier", "service_tier", "ultracode", "orchestrator", "agy_mode", "model_source",
 		"is_main", "is_leader", "follows_setting", "lang",
 		"claude_interactive", "tui_submit_confirm", "main_compact_window", "idle_compaction", "cache_keepalive",
@@ -88,6 +89,7 @@ func CloneLogicalParams(p map[string]any, active logwire.Segment) map[string]any
 		out = map[string]any{}
 	}
 	out["session_id"] = active.SessionID
+	delete(out, models.NamedModelParam) // the manager's own
 	return out
 }
 

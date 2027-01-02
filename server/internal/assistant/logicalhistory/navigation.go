@@ -112,13 +112,13 @@ func (s *Component) itemsWindow(ctx context.Context, st ports.LogicalConversatio
 		}
 		var source proto.ItemsWindow
 		if err := s.PhysicalCall(ctx, seg.MachineID, proto.MethodSessionItemsWindow, scoped, &source); err != nil {
-			if s.host.MissingTranscript(err) && s.host.UnwrittenSegmentReadable(ctx, c, seg) {
+			if IsMissingTranscriptErr(err) && s.IsUnwrittenSegmentReadable(ctx, c, seg) {
 				knownEnd = max(knownEnd, seg.Offset)
 				continue
 			}
 			return nil, err
 		}
-		if source.History == "" && len(source.Items) == 0 && source.ToSeq == 0 && s.host.UnwrittenSegmentReadable(ctx, c, seg) {
+		if source.History == "" && len(source.Items) == 0 && source.ToSeq == 0 && s.IsUnwrittenSegmentReadable(ctx, c, seg) {
 			knownEnd = max(knownEnd, seg.Offset)
 			continue
 		}

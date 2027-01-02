@@ -284,6 +284,8 @@ final class SidebarFeed {
 
     private var lastChatsKey: ChatsCacheKey?
     private var lastChats: AssistantSidebarGroups.Chats?
+    /// The DEBUG sidebar shadow observer, made on first use on the main actor; nil until the list asks for it.
+    private var chatsShadow: SidebarChatsShadowObserver?
 
     private struct HistoryCacheKey: Equatable {
         var sessions: [Session]
@@ -318,7 +320,12 @@ final class SidebarFeed {
         let facts = AssistantSidebarGroups.makeFacts(model: model, tasks: tasks, open: open,
                                                      filedChats: filedChats, keeps: keeps,
                                                      includeGroups: includeGroups)
-        return chats(all, facts: facts)
+        let result = chats(all, facts: facts)
+        let shadow = chatsShadow ?? SidebarChatsShadowObserver()
+        chatsShadow = shadow
+        shadow.enable()
+        shadow.submit(conversations: all, facts: facts)
+        return result
     }
 
     func chats(_ all: [Session], facts: AssistantSidebarGroups.Facts) -> AssistantSidebarGroups.Chats {

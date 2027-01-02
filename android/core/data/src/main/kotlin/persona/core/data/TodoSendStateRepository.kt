@@ -40,6 +40,7 @@ class TodoSendStateRepository(
                 if (event is TodoSendStateEvent) {
                     val settled = tracker.onEvent(event, connection.currentHello.value)
                     if (settled != null) {
+                        if (ProjectionAdapters.enabled) ProjectionAdapters.todoSettlement(event, settled)
                         mutableSettlements.tryEmit(settled)
                     }
                 }

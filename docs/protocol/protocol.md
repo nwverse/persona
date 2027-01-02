@@ -3118,7 +3118,7 @@ with its `shelved` rows), To verify, Parked, Persona reviewing and Finished.
 | PUT | `/api/v1/todos/{id}/thread` | Bind the to-do to a chat thread `{"channel","chat_id","thread_id","title"?}` → 200 `{"todo":Todo}` (with `thread`); the three ids required (trimmed, at most 256 characters, else 400); another to-do holds the thread 409; missing 404; read-only device 403 ([todos.md](../assistant/todos.md) "Chat thread") |
 | DELETE | `/api/v1/todos/{id}/thread` | Unbind it → 200 `{"todo":Todo}`; a to-do with no thread is left as it is; missing 404; read-only device 403 |
 | GET | `/api/v1/todos/{id}/decisions?all=1` | Decision list `{"decisions":[Decision]}`, in chronological order; by default only those in effect, `all=1` also includes superseded ones; missing 404, hub without a database 503 ([todos.md](../assistant/todos.md) "Decision records"). A to-do an extension's token is not shown answers it 404 (#10941, [extensions.md](../extensions/extensions.md) "Never shown to extensions") |
-| POST | `/api/v1/todos/{id}/decisions` | Record one manually `{"question","choice","reason"?,"supersedes_id"?}` -> `{"decision":Decision}`; empty question or choice 400, bad `supersedes_id` 400; to-do missing 404 (checked before decoding), hub without a database 503; read-only device 403. With `"owner_cancel_intent": true` (and optional `expected_version`, `idempotency_key`, `supersedes_id`, `question`, `choice`, `reason`), one of the owner's signed-in full devices mints a scope-bound cancellation decision on a received investigation follow-up without advancing `state_revision` (`{"decision":Decision,"inserted":bool}`); defaults use language-neutral audit tokens `owner_cancel_intent` / `cancel_follow_up`, non-full or non-owner callers return 403, `expected_version` mismatch returns 409 `version_conflict`, replacing an active intent requires naming its id in `supersedes_id` (409 `state_conflict` otherwise), and any bound finding or `binding_version` change invalidates the minted id until reconfirmed ([todos.md](../assistant/todos.md) "Decision records"). |
+| POST | `/api/v1/todos/{id}/decisions` | Record one manually `{"question","choice","reason"?,"supersedes_id"?}` -> `{"decision":Decision}`; empty question or choice 400, bad `supersedes_id` 400; to-do missing 404 (checked before decoding), hub without a database 503; read-only device 403. |
 | PATCH | `/api/v1/todos/{id}/decisions/{did}` | Mark it as superseding after the fact `{"supersedes_id"}` (empty string undoes; omitted 400) → `{"decision":Decision}`; to-do or decision missing 404, hub without a database 503; read-only device 403 |
 | POST | `/api/v1/decisions` | Raise a rich owner decision without waiting for its answer: `OutsideDecisionRequest` → 200 `{"decision":OutsideDecision,"inserted":bool}`; full device, or an extension token explicitly granted `decisions.raise`. See "Decisions raised outside a supervisor" below for fields, source attribution and `ref` idempotency |
 | GET | `/api/v1/decisions/{id}` | Poll the caller's decision → 200 `{"decision":OutsideDecision}` with `state`, optional `answer` and `answer.answered_by`; only the caller that raised it, otherwise 404 `decision_not_found`. Same `decisions.raise` grant for an extension; this scope does not open the owner's answer routes |
@@ -3532,7 +3532,7 @@ detail, reporting, or editing.
 | --- | --- |
 | `notes` | Omitted. `notes_preview` holds the first nonblank line with surrounding whitespace trimmed. It is absent when no line has text. |
 | `brief` | Still present when the row has a brief. It contains `request.at` and `request.text` when there is a request, and is `{}` otherwise. The brief's log, result, and other fields are omitted. |
-| `supervision` | Carries `supervisor`, `state`, `round`, and `updated_at`. `progress` keeps `kind`, `step`, `steps`, `at`, and one `text` summary, drawn from `line` when present and `text` otherwise. `reviews` keeps the newest `needs_user` review and the last review in ledger order, once each, with `at`, `verdict`, `reason`, `note`, and checklist results. `parked` keeps `reason`, `until`, `waiting_on`, `count`, `watch_stopped`, `handoff`, and `evidence` with `kind`, `target`, `url`, `wake`, `ready`, `contact`, and `interaction_id`. The full row carries full review history, `auto_review`, progress details and evidence, `waits`, and `investigation_findings`. |
+| `supervision` | Carries `supervisor`, `state`, `round`, and `updated_at`. `progress` keeps `kind`, `step`, `steps`, `at`, and one `text` summary, drawn from `line` when present and `text` otherwise. `reviews` keeps the newest `needs_user` review and the last review in ledger order, once each, with `at`, `verdict`, `reason`, `note`, and checklist results. `parked` keeps `reason`, `until`, `waiting_on`, `count`, `watch_stopped`, `handoff`, and `evidence` with `kind`, `target`, `url`, `wake`, `ready`, `contact`, and `interaction_id`. The full row carries full review history, `auto_review`, progress details and evidence, and `waits`. |
 | `lineage` | At most one step, with `current: true` and `machine`, `session_id`, and `agent` when known. A current step can exist before it has a session. The field is omitted when no step is current. |
 
 The checklist count uses `supervision.done_when` and `supervision.criteria` (#22450). Each criterion carries
@@ -5787,6 +5787,18 @@ Client sequence:
 2. For a complete local baseline, finish all frozen pages before advancing its checkpoint. If only a window is loaded, retain `total`/counts separately; an incoming delta may contain rows outside that window and must not be interpreted as an instruction to materialize every row.
 3. After changes, fetch `since` with identical filters/summary, follow all delta pages, apply upserts/removals, and **only after the last page** advance to the returned target `revision`. Changes arriving meanwhile belong to the next delta.
 4. On 409, reset and reload; on a changed filter, obtain a new first page. A counts checkpoint alone is not a row baseline.
+
+**Unchanged deltas (#53191).** The first page of a `since` read carries a weak `ETag` over its body without the
+`revision` fields (the page's and its counts'), `X-Persona-List-Revision: <revision>` and `Cache-Control: private, no-store`.
+The same delta at a newer revision (the same rows, removals, `added`, total, counts and space order; typically nothing in
+this view changed) has the same tag. A client that sends `If-None-Match` with the tag of the delta it last applied, while
+its checkpoint is still that delta's revision and that delta had one page, gets **304** with the new revision in
+`X-Persona-List-Revision`: it advances its checkpoint and keeps its rows and counts, since applying the same delta again
+would change nothing. A 304 without that header is treated as an invalid page (read a fresh first page). A page read with
+`with_counts=1` also names its counts in `X-Persona-Counts-Tag` (the counts without `revision`); a `since` read that sends
+the tag of the counts it holds in `X-Persona-Counts-Match` gets the page without `counts` while they are the same, and
+keeps its own. First pages and cursor pages are unchanged. Older hubs ignore both request headers and answer 200 as
+before; the web runtime lists (`web/src/lib/session-list.ts`) send them.
 
 #### Lightweight WebSocket negotiation
 

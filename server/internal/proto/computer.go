@@ -70,6 +70,49 @@ type Computer struct {
 // PersonaControlError holds a short, non-secret refusal reason from the persona_native control backend.
 type PersonaControlError string
 
+// PersonaDisplayBackend is the closed set of Linux display input backends reported in PersonaControlStatus.
+type PersonaDisplayBackend string
+
+// PersonaControlStatus.DisplayBackend values.
+const (
+	PersonaDisplayBackendWaylandPortal PersonaDisplayBackend = "wayland-portal"
+	PersonaDisplayBackendX11           PersonaDisplayBackend = "x11"
+	PersonaDisplayBackendUnavailable   PersonaDisplayBackend = "unavailable"
+)
+
+// Valid reports whether b is empty (not reported by this platform) or one of the closed display backends.
+func (b PersonaDisplayBackend) Valid() bool {
+	switch b {
+	case "", PersonaDisplayBackendWaylandPortal, PersonaDisplayBackendX11, PersonaDisplayBackendUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+// PersonaConsentState is the closed set of XDG Desktop Portal RemoteDesktop consent states reported in
+// PersonaControlStatus.
+type PersonaConsentState string
+
+// PersonaControlStatus.Consent values.
+const (
+	PersonaConsentRequired    PersonaConsentState = "required"
+	PersonaConsentGranted     PersonaConsentState = "granted"
+	PersonaConsentDenied      PersonaConsentState = "denied"
+	PersonaConsentUnavailable PersonaConsentState = "unavailable"
+	PersonaConsentNotRequired PersonaConsentState = "not_required"
+)
+
+// Valid reports whether s is empty (not reported by this platform) or one of the closed consent states.
+func (s PersonaConsentState) Valid() bool {
+	switch s {
+	case "", PersonaConsentRequired, PersonaConsentGranted, PersonaConsentDenied, PersonaConsentUnavailable, PersonaConsentNotRequired:
+		return true
+	default:
+		return false
+	}
+}
+
 // PersonaControlStatus is the first-party persona_native control backend's capability and arbiter state. It is
 // produced by the node and is always optional: an older node omits it and the hub falls back to cua/lcu.
 type PersonaControlStatus struct {
@@ -96,6 +139,12 @@ type PersonaControlStatus struct {
 	// DiffSupported reports whether the helper can return an observation image for the frame tracker. PR1
 	// Persona Input carries no screen frames; the hub must not claim dirty-rect diffs for this backend.
 	DiffSupported bool `json:"diff_supported,omitempty"`
+	// DisplayBackend is the Linux display input backend: "wayland-portal", "x11", or "unavailable". Empty on
+	// platforms that do not report it. Additive and optional.
+	DisplayBackend PersonaDisplayBackend `json:"display_backend,omitempty"`
+	// Consent is the XDG Desktop Portal RemoteDesktop consent state: "required", "granted", "denied",
+	// "unavailable", or "not_required". Empty on platforms that do not report it. Additive and optional.
+	Consent PersonaConsentState `json:"consent,omitempty"`
 	// Grounding is the visual grounding protocol version this node can serve ("persona_grounding_v1") when a
 	// VisionGrounder is configured; empty means visual grounding fallback is unavailable. Optional and additive.
 	Grounding string `json:"grounding,omitempty"`

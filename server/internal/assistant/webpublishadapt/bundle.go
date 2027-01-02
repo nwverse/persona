@@ -320,12 +320,12 @@ func extractZipArchive(raw []byte, limits bundleLimits) ([]bundleFile, error) {
 
 func (p *Port) readSourcePath(ctx context.Context, machine, sourcePath, cwd string, limits bundleLimits) ([]bundleFile, string, error) {
 	var pack proto.FilePack
-	if err := p.host.Call(ctx, machine, proto.MethodFilePack, proto.FilePackRequest{Path: sourcePath, Cwd: cwd}, &pack); err != nil {
+	if err := p.callNode(ctx, machine, proto.MethodFilePack, proto.FilePackRequest{Path: sourcePath, Cwd: cwd}, &pack); err != nil {
 		return nil, "", fmt.Errorf("read %s on %s: %w", sourcePath, machine, err)
 	}
 	if pack.Temp && pack.Path != "" {
 		defer func() {
-			_ = p.host.Call(context.WithoutCancel(ctx), machine, proto.MethodFilePackDone, map[string]string{"path": pack.Path}, nil)
+			_ = p.callNode(context.WithoutCancel(ctx), machine, proto.MethodFilePackDone, map[string]string{"path": pack.Path}, nil)
 		}()
 	}
 
@@ -343,7 +343,7 @@ func (p *Port) readSourcePath(ctx context.Context, machine, sourcePath, cwd stri
 	for offset < pack.Size {
 		want := int(min(int64(proto.FileDownloadChunkBytes), pack.Size-offset))
 		var chunk proto.FileChunk
-		err := p.host.Call(ctx, machine, "file.chunk", proto.FileChunkRequest{
+		err := p.callNode(ctx, machine, "file.chunk", proto.FileChunkRequest{
 			Path:     pack.Path,
 			Offset:   offset,
 			Length:   want,

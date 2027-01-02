@@ -47,18 +47,6 @@ func newMeshStore() *meshStore {
 var _ Store = (*meshStore)(nil)
 var _ peerStore = (*meshStore)(nil)
 
-func (s *meshStore) CreateLockTest(context.Context, db.LockTest) error              { return nil }
-func (s *meshStore) LockTest(context.Context, string, string) (*db.LockTest, error) { return nil, nil }
-func (s *meshStore) DueLockTests(context.Context, time.Time) ([]db.LockTest, error) { return nil, nil }
-func (s *meshStore) NextLockTestDue(context.Context) (*time.Time, error)            { return nil, nil }
-func (s *meshStore) AttemptLockTest(context.Context, string, int64, time.Time) (bool, error) {
-	return false, nil
-}
-func (s *meshStore) ReceiveLockTest(context.Context, string, string, *bool, time.Time) (*db.LockTest, error) {
-	return nil, nil
-}
-func (s *meshStore) RecoverLockTests(context.Context, time.Time) error { return nil }
-func (s *meshStore) PruneLockTests(context.Context, time.Time) error   { return nil }
 func (s *meshStore) InsertDeviceSession(context.Context, db.DeviceSession) (int64, error) {
 	return 0, nil
 }
@@ -200,9 +188,6 @@ func (s *meshStore) NodeSessions(_ context.Context, machine string) (map[string]
 	maps.Copy(out, s.nodeSess[machine])
 	return out, nil
 }
-
-func (s *meshStore) MailAccounts(context.Context) ([]db.MailAccountRow, error)      { return nil, nil }
-func (s *meshStore) ReplaceMailAccounts(context.Context, []db.MailAccountRow) error { return nil }
 
 func (s *meshStore) MarkSeen(_ context.Context, machine, session string, at time.Time) error {
 	s.mu.Lock()

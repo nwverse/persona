@@ -1,5 +1,6 @@
 package persona.android.navigation
 
+import android.app.Application
 import android.content.Context
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.snapshots.Snapshot
@@ -20,7 +21,7 @@ import persona.core.navigation.*
 import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35])
+@Config(application = Application::class, sdk = [35])
 @OptIn(ExperimentalCoroutinesApi::class)
 class ShellPositionTest {
     private val context = ApplicationProvider.getApplicationContext<Context>()

@@ -603,3 +603,118 @@ func TestContainerAllMembersUserRejectedDoesNotResurrectLegacyScopes(t *testing.
 		}
 	}
 }
+
+func TestMultiEntryOwnExclusionNotStrippedAsMemberExclusion(t *testing.T) {
+	ownerEv := []entry.Evidence{{
+		Source: entry.SrcChat, Ref: "chats/synth-multi-own", Day: "2026-12-01",
+		Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDirectHuman,
+	}}
+	eRoot := &entry.Entry{
+		ID: "synth-multi-root", Facet: entry.Workflow, Kind: entry.KindRule, Status: entry.Stable,
+		Origin: entry.SelfReport, Text: "Synthetic root rule.",
+		Scopes: []entry.Scope{{Kind: entry.ScopeGlobal}}, Evidence: ownerEv, Count: 1, First: "2026-12-01", Last: "2026-12-01",
+	}
+	eDead := &entry.Entry{ID: "synth-multi-dead", Status: entry.Retired, ValidTo: "2026-11-01"}
+	byID := map[string]*entry.Entry{eRoot.ID: eRoot, eDead.ID: eDead}
+	corr := []settle.ApplicabilityLogEvent{{
+		ID: "ac-multi-own", At: "2026-12-05T10:00:00Z", Group: eRoot.ID,
+		Type: settle.ApplicabilityNotHere, Place: &settle.Place{System: settle.SystemPersona, Project: "project-compost"},
+		By: settle.ApplicabilityByUser,
+	}}
+	src := &ClaimsSource{
+		Mode:              ClaimsReadOn,
+		Lookup:            func(id string) *entry.Entry { return byID[id] },
+		Corrections:       corr,
+		CorrectionIndex:   settle.NewApplicabilityCorrectionIndex(corr),
+		CorrectionsLoaded: true,
+		KnownProjects:     []string{"project-compost"},
+	}
+
+	rr := ReadingFromEntriesResolved(src, eRoot.ID, []*entry.Entry{eRoot, eDead}, settle.ClaimsContext{})
+	if len(rr.Reading.Groups) == 0 {
+		t.Fatalf("own exclusion on multi-entry carrier dropped groups: %+v", rr.Reading)
+	}
+	if w := settle.FoldForWire(rr.Reading, rr.Corrections, "2026-12-15", true); w.NoSend || len(w.Where.Excluded) != 1 || w.Where.Excluded[0].ID != "project-compost" {
+		t.Fatalf("FoldForWire = (NoSend=%v Where=%+v), want send with excluded [project-compost]", w.NoSend, w.Where)
+	}
+}
+
+func TestMultiEntryTopLevelLiveMemberExclusionNotStripped(t *testing.T) {
+	ownerEv := func(ref string) []entry.Evidence {
+		return []entry.Evidence{{
+			Source: entry.SrcChat, Ref: ref, Day: "2026-12-01",
+			Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDirectHuman,
+		}}
+	}
+	// Multi-entry carrier (lr-synth-top) directly backed by two live top-level
+	// entries [E1, E2]. E1 has its own user-grade exclusion; E2 is owner-verified.
+	// Condition 2 forbids stripping top-level (depth 1) live members, so E1's
+	// exclusion must remain active exactly as on main.
+	e1 := &entry.Entry{
+		ID: "synth-top-e1", Facet: entry.Workflow, Kind: entry.KindRule, Status: entry.Stable,
+		Origin: entry.SelfReport, Text: "Top-level live entry E1.",
+		Scopes: []entry.Scope{{Kind: entry.ScopeGlobal}}, Evidence: ownerEv("chats/synth-top-e1"),
+		Count: 1, First: "2026-12-01", Last: "2026-12-01",
+	}
+	e2 := &entry.Entry{
+		ID: "synth-top-e2", Facet: entry.Workflow, Kind: entry.KindRule, Status: entry.Stable,
+		Origin: entry.SelfReport, Text: "Top-level live entry E2.",
+		Scopes: []entry.Scope{{Kind: entry.ScopeProject, Name: "project-greenhouse"}}, Evidence: ownerEv("chats/synth-top-e2"),
+		Count: 1, First: "2026-12-01", Last: "2026-12-01",
+	}
+	// Also test a carrier backed by [C, E2] where C is a container with a
+	// restricted sub-member M1 (depth 2): M1 IS stripped when C has no own corrs.
+	mSub := &entry.Entry{
+		ID: "synth-sub-m1", Facet: entry.Workflow, Kind: entry.KindRule, Status: entry.Stable,
+		Origin: entry.SelfReport, Text: "Sub-member M1.",
+		Scopes: []entry.Scope{{Kind: entry.ScopeGlobal}}, Evidence: ownerEv("chats/synth-sub-m1"),
+		Count: 1, First: "2026-12-01", Last: "2026-12-01",
+	}
+	cClean := &entry.Entry{
+		ID: "synth-cont-clean", Facet: entry.Workflow, Kind: entry.KindRule, Status: entry.Stable,
+		Grain: entry.Class, Text: "Container C.", Members: []string{mSub.ID, e2.ID},
+		Count: 2, First: "2026-12-01", Last: "2026-12-01",
+	}
+	byID := map[string]*entry.Entry{e1.ID: e1, e2.ID: e2, mSub.ID: mSub, cClean.ID: cClean}
+	corrs := []settle.ApplicabilityLogEvent{
+		{
+			ID: "ac-top-e1", At: "2026-12-05T10:00:00Z", Group: e1.ID,
+			Type: settle.ApplicabilityNotHere, Place: &settle.Place{System: settle.SystemPersona},
+			By: settle.ApplicabilityByUser,
+		},
+		{
+			ID: "ac-sub-m1", At: "2026-12-05T10:00:00Z", Group: mSub.ID,
+			Type: settle.ApplicabilityNotHere, Place: &settle.Place{System: settle.SystemPersona},
+			By: settle.ApplicabilityByUser,
+		},
+	}
+	src := &ClaimsSource{
+		Mode:              ClaimsReadOn,
+		Lookup:            func(id string) *entry.Entry { return byID[id] },
+		Corrections:       corrs,
+		CorrectionIndex:   settle.NewApplicabilityCorrectionIndex(corrs),
+		CorrectionsLoaded: true,
+		KnownProjects:     []string{"project-greenhouse"},
+	}
+
+	// Case A: top-level live E1 excluded -> MUST NOT strip E1.
+	rrTop := ReadingFromEntriesResolved(src, "lr-synth-top", []*entry.Entry{e1, e2}, settle.ClaimsContext{})
+	if len(rrTop.Reading.Groups) != 2 {
+		t.Fatalf("top-level live E1 must not be stripped: got %d groups, want 2", len(rrTop.Reading.Groups))
+	}
+	if reasons := settle.ReadingUserPartialExclusionReasons(rrTop.Reading, rrTop.Corrections, "2026-12-15"); len(reasons) == 0 {
+		t.Fatalf("top-level live E1 exclusion must still trigger user partial exclusion, got empty")
+	}
+
+	// Case B: sub-member M1 inside container C -> stripped, leaving only E2.
+	rrSub := ReadingFromEntriesResolved(src, "lr-synth-sub", []*entry.Entry{cClean}, settle.ClaimsContext{})
+	if len(rrSub.Reading.Groups) != 1 {
+		t.Fatalf("sub-member M1 inside clean container must be stripped: got %d groups, want 1", len(rrSub.Reading.Groups))
+	}
+	if reasons := settle.ReadingUserPartialExclusionReasons(rrSub.Reading, rrSub.Corrections, "2026-12-15"); len(reasons) != 0 {
+		t.Fatalf("sub-member stripped carrier reasons = %v, want empty", reasons)
+	}
+	if w := settle.FoldForWire(rrSub.Reading, rrSub.Corrections, "2026-12-15", true); w.NoSend || w.Where.Mode != settle.WireModeLimited || len(w.Where.Places) != 1 || w.Where.Places[0].ID != "project-greenhouse" {
+		t.Fatalf("sub-member stripped carrier FoldForWire = (NoSend=%v Where=%+v), want limited [project-greenhouse]", w.NoSend, w.Where)
+	}
+}
