@@ -362,7 +362,7 @@ func TestToolViewsWatchPushSplitBatchesAndSizeAccounting(t *testing.T) {
 	if err != nil || len(items1) != 1 {
 		t.Fatalf("refresh1 = %+v, %v", items1, err)
 	}
-	n.pushItems(sid, items1, span1)
+	n.output().Push(sid, items1, span1)
 
 	// Tool finishes now and returns ToolViews; next watch batch carries only KindToolResult.
 	tr := proto.ToolResult{ToolViews: []wire.View{testMapView("v-split", "Split Push")}}
@@ -372,7 +372,7 @@ func TestToolViewsWatchPushSplitBatchesAndSizeAccounting(t *testing.T) {
 	if err != nil || len(items2) != 1 {
 		t.Fatalf("refresh2 = %+v, %v", items2, err)
 	}
-	n.pushItems(sid, items2, span2)
+	n.output().Push(sid, items2, span2)
 
 	pushedItems := func(sessionID string) []proto.Item {
 		hub.mu.Lock()

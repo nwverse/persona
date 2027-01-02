@@ -146,7 +146,7 @@ func TestPersonaStartedSessionsWaitForInitialConfiguration(t *testing.T) {
 			n.sessionListingPending.Store(true)
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
-			if _, err := n.sessionsHistory(ctx, json.RawMessage(`{"since":"2026-01-01T00:00:00Z"}`)); !errors.Is(err, context.Canceled) {
+			if _, err := n.history().Page(ctx, json.RawMessage(`{"since":"2026-01-01T00:00:00Z"}`)); !errors.Is(err, context.Canceled) {
 				t.Fatalf("History answered before the first configuration: %v", err)
 			}
 			runtime := dialRuntime(t, n, dshHello())

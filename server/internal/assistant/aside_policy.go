@@ -7,9 +7,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/aside"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -96,7 +96,16 @@ func (s *Service) asides() *aside.Component {
 	if c := s.asideComp.Load(); c != nil {
 		return c
 	}
-	s.asideComp.CompareAndSwap(nil, aside.New(asideHost{s, s, s}))
+	s.asideComp.CompareAndSwap(nil, aside.New(asideHost{s, s, s}, aside.WithCollaborators(
+		func() *meetingbook.Port { p := s.guestBook(); return &p },
+		s.origins,
+		s.sameMachine,
+		s.publishSoon,
+		func() aside.NodeAnnouncer {
+			nodes, _ := s.logicalHistory().PhysicalDevices().(aside.NodeAnnouncer)
+			return nodes
+		},
+	)))
 	return s.asideComp.Load()
 }
 
@@ -110,11 +119,6 @@ type asideHost struct {
 
 var _ aside.Host = asideHost{}
 
-func (h asideHost) AppLang(ctx context.Context, lang string) i18n.Lang { return h.s.appLang(ctx, lang) }
-func (h asideHost) AsideParent(ctx context.Context, machine, id string) (string, bool, bool, bool) {
-	return h.s.asideParent(ctx, machine, id)
-}
-
 // DirectionMachine reads the settings at each call, so Settings stays out of the Host.
 func (h asideHost) DirectionMachine(ctx context.Context, id string) string {
 	return h.s.directionMachine(ctx, h.s.settings(ctx), id)
@@ -125,30 +129,6 @@ func (h asideHost) GuestOrVisitor(ctx context.Context, machine, id string) (bool
 }
 func (h asideHost) IsBackground(ctx context.Context, id string) bool {
 	return h.s.isBackground(ctx, id)
-}
-func (h asideHost) IsRoom(session string) bool { return h.s.isRoom(session) }
-func (h asideHost) OriginSet(ctx context.Context, machine, id, origin, ref, ext string) {
-	h.s.originSet(ctx, machine, id, origin, ref, ext)
-}
-
-func (h asideHost) OriginOf(ctx context.Context, id string) (string, bool) {
-	o, known := h.s.origins().Of(ctx, id)
-	return o.Kind(), known
-}
-func (h asideHost) PromoteAsideOrigin(ctx context.Context, machine, id string) error {
-	// Its node promoted it (POST .../aside/promote): kept before acknowledging, so the owner can retry a failed save.
-	if err := h.s.origins().Promote(ctx, machine, id); err != nil {
-		return err
-	}
-	h.s.publish(ctx)
-	return nil
-}
-
-// NodeAnnounced asks the physical devices, as every optional capability is asked
-// (logical_devices_capabilities_test.go).
-func (h asideHost) NodeAnnounced(machine string) bool {
-	nodes, ok := h.s.logicalHistory().PhysicalDevices().(nodeAnnouncer)
-	return ok && nodes.NodeAnnounced(machine, nodeproto.AssistantAside)
 }
 func (h asideHost) Start(ctx context.Context, p StartParams) (proto.Session, error) {
 	return h.s.Start(ctx, p)

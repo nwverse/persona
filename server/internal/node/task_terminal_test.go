@@ -14,6 +14,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -181,7 +183,7 @@ func TestTaskTerminalCloseRefusesUnsafeState(t *testing.T) {
 			case "launcher switch under way":
 				defer n.books().Switches().Mark(sidA)()
 			case "hidden supervision":
-				n.transcriptMetaCache.Metas().Put(n.TranscriptPath(sidA), quickMeta{queueInternal: 1, readAt: time.Now().Add(time.Hour)})
+				n.transcriptMetaCache.Metas().Put(n.TranscriptPath(sidA), metadata.FromTail(transcripttail.QuickMeta{QueuedInternal: 1}).WithReadAt(time.Now().Add(time.Hour)))
 			case "split during check", "focus during check", "disconnect during check":
 				f.after(func(c herdrCall) {
 					if c.Method != "pane.process_info" {

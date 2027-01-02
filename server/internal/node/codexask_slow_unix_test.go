@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 )
 
 func TestCodexSlowCardTailKeepsTerminalStatusAvailable(t *testing.T) {
@@ -42,7 +44,7 @@ func TestCodexSlowCardTailKeepsTerminalStatusAvailable(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	working := quickMeta{turnOpen: true, turnActivityAt: now}
+	working := metadata.FromTail(transcripttail.QuickMeta{TurnOpen: true, TurnActivityAt: now})
 	result := make(chan bool, 1)
 	go func() {
 		// A blocked terminal with an unanswered question must remain blocked.

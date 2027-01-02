@@ -71,7 +71,7 @@ func TestCodexListKeepsHistoryDuringTitleReload(t *testing.T) {
 					t.Helper()
 					pass := newListRound()
 					rows := make(chan []proto.Session, 1)
-					go func() { rows <- n.codexSessionsIn(map[string]bool{}, pass) }()
+					go func() { rows <- (codexCLI{plainCLI{n}}).CodexSessionsIn(map[string]bool{}, pass) }()
 					select {
 					case listed := <-rows:
 						if pass.rolloutFacts().reads().HomeUnavailable(home) || strings.Contains(logs.String(), "codex home unavailable") {
@@ -214,7 +214,7 @@ func TestCodexListKeepsCompletedRolloutsDuringHomeIndexScan(t *testing.T) {
 				for range listed {
 					go func() {
 						pass := newListRound()
-						rows := n.codexSessionsIn(map[string]bool{}, pass)
+						rows := (codexCLI{plainCLI{n}}).CodexSessionsIn(map[string]bool{}, pass)
 						n.linkCodexSidesIn(rows, pass.rolloutFacts())
 						results <- listResult{rows, pass}
 					}()
@@ -264,7 +264,7 @@ func TestCodexListKeepsCompletedRolloutsDuringHomeIndexScan(t *testing.T) {
 
 				release()
 				pass := newListRound()
-				row := requireCodexSession(t, n.codexSessionsIn(map[string]bool{}, pass), id)
+				row := requireCodexSession(t, (codexCLI{plainCLI{n}}).CodexSessionsIn(map[string]bool{}, pass), id)
 				if pass.rolloutFacts().reads().HomeUnavailable(home) || pass.rolloutFacts().reads().RefreshingRollouts(home) || row.Status != proto.StatusOffline ||
 					row.Capabilities == nil || !row.Capabilities.Read {
 					t.Fatalf("released home did not recover readable history: %+v", row)
@@ -448,7 +448,7 @@ func TestCodexListRolloutCacheContention(t *testing.T) {
 
 				pass := newListRound()
 				rows := make(chan []proto.Session, 1)
-				go func() { rows <- n.codexSessionsIn(map[string]bool{}, pass) }()
+				go func() { rows <- (codexCLI{plainCLI{n}}).CodexSessionsIn(map[string]bool{}, pass) }()
 				var row proto.Session
 				select {
 				case listed := <-rows:
@@ -494,7 +494,7 @@ func TestCodexListRolloutCacheContention(t *testing.T) {
 					t.Fatalf("released cache reports holder %q after %v", holder, held)
 				}
 				next := newListRound()
-				row = requireCodexSession(t, n.codexSessionsIn(map[string]bool{}, next), id)
+				row = requireCodexSession(t, (codexCLI{plainCLI{n}}).CodexSessionsIn(map[string]bool{}, next), id)
 				if next.rolloutFacts().reads().HomeUnavailable(home) || next.rolloutFacts().reads().RefreshingRollouts(home) || row.Status != baseline.Status || !row.Capabilities.Read {
 					t.Fatalf("released home did not recover readable history: %+v", row)
 				}
@@ -527,7 +527,7 @@ func TestCodexListKeepsCompletedRolloutsDuringOlderRefresh(t *testing.T) {
 			[]byte(`{"id":"`+known+`","thread_name":"`+title+`"}`+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		list := func() []proto.Session { return n.sessionList(context.Background(), false) }
+		list := func() []proto.Session { return n.listing().List(context.Background(), false) }
 		baseline := list()
 		row := requireCodexSession(t, baseline, known)
 		if row.Status != proto.StatusOffline || row.SourceKind != "codex_history" || row.Title != title ||
@@ -773,7 +773,7 @@ func TestCodexListKeepsJoinedLiveHerdrPaneStableDuringRolloutRefresh(t *testing.
 		Tokens: map[string]string{"persona_todo_ref": todoID + "@m1/" + id},
 	})
 
-	list := func() []proto.Session { return n.sessionList(context.Background(), false) }
+	list := func() []proto.Session { return n.listing().List(context.Background(), false) }
 	encodeRow := func(rows []proto.Session) []byte {
 		t.Helper()
 		data, err := json.Marshal(requireCodexSession(t, rows, id))

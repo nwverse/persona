@@ -3,18 +3,18 @@ package node
 import (
 	"context"
 	"errors"
-	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"os"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -253,7 +253,7 @@ func (n *Node) unavailableCodexRow(s proto.Session) proto.Session {
 	return row
 }
 
-// codexCLI is Codex in a terminal. Its own threads and app-servers are listed by codexSessionsIn.
+// codexCLI is Codex in a terminal. Its own threads and app-servers are listed by CodexSessionsIn.
 type codexCLI struct{ plainCLI }
 
 func (c codexCLI) owner(m paneSend) termflow.Driver {
@@ -278,7 +278,7 @@ func (c codexCLI) contextSources(s *proto.Session, detail bool) (profile, transc
 func (codexCLI) fillWindow(*proto.Session, *agyRound) {}
 
 // findRollout is this source's current rollout path for the session.
-func (c codexCLI) findRollout(id string, pass *listRound) string {
+func (c codexCLI) FindRollout(id string, pass *listRound) string {
 	return c.n.identityReader().PathIn(id, pass.rolloutFacts().reads())
 }
 
@@ -420,8 +420,8 @@ func (r *codexPaneRow) settled() {
 	}
 }
 
-func (r *codexPaneRow) said(m quickMeta) (title, model string) { return "", m.model }
-func (r *codexPaneRow) modes()                                 {} // merge puts them, with the owner's
+func (r *codexPaneRow) said(m metadata.Meta) (title, model string) { return "", m.Tail().Model }
+func (r *codexPaneRow) modes()                                     {} // merge puts them, with the owner's
 
 func (r *codexPaneRow) workingOverBlocked(ctx context.Context, since time.Time) bool {
 	return r.n.codexRolloutWorkingOverBlocked(ctx, r.id, r.a.PaneID, r.path, r.meta, since, r.now)
@@ -430,7 +430,7 @@ func (r *codexPaneRow) workingOverBlocked(ctx context.Context, since time.Time) 
 func (r *codexPaneRow) merge() {
 	if o := r.n.hookBook.Get(r.id); o.Pane == r.a.PaneID && r.pane.Kind != host.Botmux {
 		if _, _, err := r.n.codexPool.Owner(r.id); err == codexdaemon.ErrNoOwner {
-			o.Apply(&r.s, r.meta.turnActivityAt, r.meta.codexClosedTurnID)
+			o.Apply(&r.s, r.meta.Tail().TurnActivityAt, r.meta.Tail().CodexClosedTurnID)
 		}
 	}
 	r.n.codexPaneControls(&r.s, r.meta)
@@ -445,10 +445,10 @@ func (r *codexPaneRow) archived() bool {
 func (r *codexPaneRow) decorated() {
 	// A node restart loses in-memory picks. Only a native model change in this
 	// terminal's rollout can supersede its launch choice, never a reply's model.
-	if s, at := &r.s, r.meta.codexModelSwitchAt; s.CodexRoute == codexdaemon.RouteTerminal && s.RequestedModel != nil &&
-		!at.IsZero() && s.Model == r.meta.model && s.Model != *s.RequestedModel {
+	if s, at := &r.s, r.meta.CodexModelSwitchAt(); s.CodexRoute == codexdaemon.RouteTerminal && s.RequestedModel != nil &&
+		!at.IsZero() && s.Model == r.meta.Tail().Model && s.Model != *s.RequestedModel {
 		if st, ok := r.n.state.PersonaStart(r.id); ok && !at.Before(st.StartedAt()) {
-			model := r.meta.model
+			model := r.meta.Tail().Model
 			s.RequestedModel = &model
 		}
 	}

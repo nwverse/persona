@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -37,7 +38,7 @@ func TestAWatchedSessionFollowsItsNewestCopy(t *testing.T) {
 	}
 	n.RememberTranscript(hookwire.Input{SessionID: id, TranscriptPath: old})
 	hub := withHub(t, n)
-	if err := n.watch(id, 0); err != nil {
+	if err := n.WatchFor(context.Background(), id, 0); err != nil {
 		t.Fatal(err)
 	}
 	defer n.unwatch(id)

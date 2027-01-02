@@ -107,7 +107,7 @@ type firstDraft struct {
 func (n *Node) firstDraftFor(id, prompt string) *firstDraft {
 	d := &firstDraft{}
 	if p := n.TranscriptPath(id); p != "" {
-		if st, err := os.Stat(p); err == nil && (st.Size() >= 256*1024 || !n.meta(p, st).lastPromptAt.IsZero()) {
+		if st, err := os.Stat(p); err == nil && (st.Size() >= 256*1024 || !n.metadata().Read(p, st).Tail().LastPromptAt.IsZero()) {
 			return d // resumed sessions may already have paste IDs; pin their first observed draft instead
 		}
 	}
@@ -180,7 +180,7 @@ func (n *Node) PromptedSince(id string, since time.Time) bool {
 	if err != nil {
 		return false
 	}
-	at := n.metaNow(p, st).lastPromptAt
+	at := n.metadata().Fresh(p, st).Tail().LastPromptAt
 	return !at.IsZero() && !at.Before(since.Add(-time.Second))
 }
 

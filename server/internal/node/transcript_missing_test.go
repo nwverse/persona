@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -58,11 +60,12 @@ func TestItemsOfALiveClaudeWhoseTranscriptIsNeverFound(t *testing.T) {
 	}
 
 	// Working (or done) with no transcript since past the grace: the page says why, the index too.
-	n.missingTranscripts.mu.Lock()
-	for id := range n.missingTranscripts.m {
-		n.missingTranscripts.m[id] = time.Now().Add(-noTranscriptGrace - time.Second)
+	for _, id := range []string{working, done, idle, blocked, codex} {
+		if _, ok := n.listPolicy.MissingSince(id); ok {
+			n.listPolicy.ObserveTranscript(id, false, time.Now())
+			n.listPolicy.ObserveTranscript(id, true, time.Now().Add(-sessionlist.NoTranscriptGrace-time.Second))
+		}
 	}
-	n.missingTranscripts.mu.Unlock()
 	noTranscript("a working Claude", working, `"turns":2`)
 	noTranscript("a working Claude's input index", working, `"user_inputs":true,"meta_only":true`)
 	noTranscript("a Claude done with a turn", done, `"turns":2`)
@@ -94,10 +97,8 @@ func TestItemsOfALiveClaudeWhoseTranscriptIsNeverFound(t *testing.T) {
 
 	// Its agent goes: the next list pass forgets it.
 	deleteLiveAgent(n, done)
-	n.sessionListIn(context.Background(), false, nil)
-	n.missingTranscripts.mu.Lock()
-	_, kept := n.missingTranscripts.m[done]
-	n.missingTranscripts.mu.Unlock()
+	n.BuildRows(context.Background(), false, nil)
+	_, kept := n.listPolicy.MissingSince(done)
 	if kept {
 		t.Fatal("a gone agent is still remembered as missing its transcript")
 	}
@@ -108,11 +109,16 @@ func TestSessionListNotesALiveClaudeWorkingWithNoTranscript(t *testing.T) {
 	n, _ := testNode(t)
 	const id = "11111111-2222-3333-4444-555555550011"
 	seedLiveAgent(n, id, host.Agent{Agent: "claude", PaneID: "w1:p1", AgentStatus: proto.StatusWorking})
-	n.sessionListIn(context.Background(), false, nil)
-	n.missingTranscripts.mu.Lock()
-	since, ok := n.missingTranscripts.m[id]
-	n.missingTranscripts.mu.Unlock()
+	n.BuildRows(context.Background(), false, nil)
+	since, ok := n.listPolicy.MissingSince(id)
 	if !ok || since.IsZero() {
 		t.Fatal("the list pass did not note the live Claude with no transcript")
 	}
+}
+
+func seedDialog(n *Node, id, pane, head string, at time.Time) *sessionlist.Dialog {
+	n.listPolicy.PollDialog(id, pane, 0, dialogwire.OSC7501Status{}, true, time.Hour, at, nil)
+	p := n.listPolicy.Dialog(pane)
+	n.listPolicy.FinishDialog(pane, p, head, nil)
+	return p
 }

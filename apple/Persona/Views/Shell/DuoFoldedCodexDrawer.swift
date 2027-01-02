@@ -95,6 +95,19 @@ nonisolated enum DuoFoldedCodexDrawerLayout {
     static func railTopClearance(windowWidth: CGFloat) -> CGFloat {
         TabSwitchLayout.systemBarTop(windowWidth: windowWidth)
     }
+
+    /// Hit-test width of the open-drawer rail strip's blank-area tap-to-dismiss backdrop.
+    /// Matches the side-bar safe-area strip (`inset`) so tapping any empty space in the rail column
+    /// dismisses the drawer without intruding into the adjacent conversation list.
+    static func railBlankDismissWidth(inset: CGFloat) -> CGFloat {
+        guard inset.isFinite, inset > 0 else { return 0 }
+        return inset
+    }
+
+    /// Whether tapping non-button blank space in the rail column should dismiss the folded Duo Codex drawer.
+    static func allowsBlankAreaDismiss(progress: CGFloat, inset: CGFloat) -> Bool {
+        railMode(progress: progress) == .open && railBlankDismissWidth(inset: inset) > 0
+    }
 }
 
 #if os(iOS)
@@ -173,6 +186,7 @@ struct DuoFoldedCodexPageOverlay: ViewModifier {
 
 /// Positions the open-drawer Codex vertical rail in the exact same edge column as `ShellSideRail`,
 /// directly beneath the cover screen's Dynamic Island, clock, and battery/signal ring.
+/// Non-button blank space in that rail strip acts as a tap-to-dismiss backdrop matching `DrawerPageMotion`.
 struct DuoFoldedCodexRailOverlay<Rail: View>: View {
     let drawer: AssistantDrawer
     let edge: HorizontalEdge
@@ -183,24 +197,44 @@ struct DuoFoldedCodexRailOverlay<Rail: View>: View {
         let progress = drawer.progress
         let opacity = DuoFoldedCodexDrawerLayout.openRailOpacity(progress: progress)
         let interactive = DuoFoldedCodexDrawerLayout.railMode(progress: progress) == .open
+        let alignment: Alignment = edge == .trailing ? .topTrailing : .topLeading
         GeometryReader { inside in
             GeometryReader { whole in
                 let inset = max(0, whole.size.width - inside.size.width)
                 let column = DuoFoldedCodexDrawerLayout.railColumnWidth(inset: inset)
                 let outerPad = DuoFoldedCodexDrawerLayout.railOuterPadding(inset: inset)
                 let topMin = DuoFoldedCodexDrawerLayout.railTopClearance(windowWidth: whole.size.width)
-                content()
-                    .dynamicTypeSize(Theme.Shell.switchTypeSize)
-                    .frame(width: column)
-                    .padding(.top, topMin)
-                    .padding(.bottom, Theme.Shell.sideRailFoot)
-                    .padding(edge == .trailing ? .trailing : .leading, outerPad)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity,
-                           alignment: edge == .trailing ? .topTrailing : .topLeading)
-                    .opacity(opacity)
-                    .scaleEffect(DuoFoldedCodexDrawerLayout.openRailScale(progress: progress, reduceMotion: reduceMotion))
-                    .allowsHitTesting(interactive)
-                    .accessibilityHidden(!interactive)
+                let dismissWidth = DuoFoldedCodexDrawerLayout.railBlankDismissWidth(inset: inset)
+                let canDismiss = DuoFoldedCodexDrawerLayout.allowsBlankAreaDismiss(progress: progress, inset: inset)
+                ZStack(alignment: alignment) {
+                    if canDismiss {
+                        Color.clear
+                            .contentShape(.rect)
+                            .onTapGesture { drawer.close() }
+                            .frame(width: dismissWidth)
+                            .frame(maxHeight: .infinity)
+                            .accessibilityElement()
+                            .accessibilityLabel("Close Sidebar")
+                            .accessibilityAddTraits(.isButton)
+                            .accessibilityAction { drawer.close() }
+                            .accessibilityAction(.escape) { drawer.close() }
+                            .accessibilityIdentifier("assistant-drawer-close")
+                            .accessibilitySortPriority(-1)
+                            .ignoresSafeArea(.container, edges: [.top, .bottom])
+                    }
+                    content()
+                        .dynamicTypeSize(Theme.Shell.switchTypeSize)
+                        .frame(width: column)
+                        .padding(.top, topMin)
+                        .padding(.bottom, Theme.Shell.sideRailFoot)
+                        .padding(edge == .trailing ? .trailing : .leading, outerPad)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+                        .opacity(opacity)
+                        .scaleEffect(DuoFoldedCodexDrawerLayout.openRailScale(progress: progress, reduceMotion: reduceMotion))
+                        .allowsHitTesting(interactive)
+                        .accessibilityHidden(!interactive)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
             }
             .ignoresSafeArea(.container, edges: edge == .trailing ? .trailing : .leading)
         }

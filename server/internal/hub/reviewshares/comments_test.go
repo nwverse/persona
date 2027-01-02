@@ -8,22 +8,22 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 )
 
 type commentStore struct {
 	Store
-	snap     db.ReviewSnapshot
-	comments []db.ReviewComment
-	created  []db.ReviewComment
+	snap     reviewstore.ReviewSnapshot
+	comments []reviewstore.ReviewComment
+	created  []reviewstore.ReviewComment
 }
 
-func (s *commentStore) ReviewSnapshotByID(context.Context, string) (*db.ReviewSnapshot, []db.ReviewSnapshotAsset, []db.ReviewComment, error) {
+func (s *commentStore) ReviewSnapshotByID(context.Context, string) (*reviewstore.ReviewSnapshot, []reviewstore.ReviewSnapshotAsset, []reviewstore.ReviewComment, error) {
 	snap := s.snap
 	return &snap, nil, s.comments, nil
 }
 
-func (s *commentStore) CreateReviewComment(_ context.Context, c db.ReviewComment) (db.ReviewComment, error) {
+func (s *commentStore) CreateReviewComment(_ context.Context, c reviewstore.ReviewComment) (reviewstore.ReviewComment, error) {
 	s.created = append(s.created, c)
 	return c, nil
 }
@@ -33,7 +33,7 @@ type commentHost struct {
 }
 
 func TestOwnerReplyCommentValidatesExplicitSectionKey(t *testing.T) {
-	parent := db.ReviewComment{
+	parent := reviewstore.ReviewComment{
 		ID:           "cmt_parent",
 		SnapshotID:   "snap_1",
 		SectionKey:   "sec-1",
@@ -48,8 +48,8 @@ func TestOwnerReplyCommentValidatesExplicitSectionKey(t *testing.T) {
 			strings.Repeat("a", 129),
 		} {
 			store := &commentStore{
-				snap:     db.ReviewSnapshot{ID: "snap_1", Markdown: "# Intro"},
-				comments: []db.ReviewComment{parent},
+				snap:     reviewstore.ReviewSnapshot{ID: "snap_1", Markdown: "# Intro"},
+				comments: []reviewstore.ReviewComment{parent},
 			}
 			owner := NewOwner(store, commentHost{}, new(Digests), "owner")
 			payload, err := json.Marshal(map[string]any{
@@ -92,8 +92,8 @@ func TestOwnerReplyCommentValidatesExplicitSectionKey(t *testing.T) {
 			{name: "valid explicit accepted", key: "sec-2", want: "sec-2"},
 		} {
 			store := &commentStore{
-				snap:     db.ReviewSnapshot{ID: "snap_1", Markdown: "# Intro"},
-				comments: []db.ReviewComment{parent},
+				snap:     reviewstore.ReviewSnapshot{ID: "snap_1", Markdown: "# Intro"},
+				comments: []reviewstore.ReviewComment{parent},
 			}
 			owner := NewOwner(store, commentHost{}, new(Digests), "owner")
 			payload, err := json.Marshal(map[string]any{
@@ -132,8 +132,8 @@ func TestOwnerReplyCommentValidatesExplicitSectionKey(t *testing.T) {
 			{name: "different explicit key resolves target section label", key: "sec-2", wantKey: "sec-2", wantLabel: "Details"},
 		} {
 			store := &commentStore{
-				snap:     db.ReviewSnapshot{ID: "snap_1", Markdown: md},
-				comments: []db.ReviewComment{parent},
+				snap:     reviewstore.ReviewSnapshot{ID: "snap_1", Markdown: md},
+				comments: []reviewstore.ReviewComment{parent},
 			}
 			owner := NewOwner(store, commentHost{}, new(Digests), "owner")
 			payload, err := json.Marshal(map[string]any{

@@ -2,7 +2,10 @@ package claude
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"slices"
 	"strings"
@@ -188,6 +191,8 @@ func StillPrompted(box, prompted string) bool {
 	return len(p) > 0 && len(b) >= len(p) && string(b[:len(p)]) == string(p)
 }
 
+const maxQueueReceiptLine = 1 << 20
+
 // QueuedMessageAbsorbed reports whether the queue-operation remove event at or after offset records text as
 // absorbed mid-turn. It is the terminal Claude queue's own confirmation that a Send-now keypress was taken.
 func QueuedMessageAbsorbed(path string, offset int64, text string) bool {
@@ -199,20 +204,62 @@ func QueuedMessageAbsorbed(path string, offset int64, text string) bool {
 	if _, err := f.Seek(offset, 0); err != nil {
 		return false
 	}
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 4096), 1<<20)
-	for scanner.Scan() {
-		var event struct {
-			Type      string `json:"type"`
-			Operation string `json:"operation"`
-			Reason    string `json:"reason"`
-			Content   string `json:"content"`
+	reader := bufio.NewReaderSize(f, 64<<10)
+	var buf []byte
+	for {
+		chunk, err := reader.ReadSlice('\n')
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			if err != nil && !errors.Is(err, io.EOF) {
+				return false
+			}
+			if len(chunk) > 0 && queueLineMatches(chunk, text) {
+				return true
+			}
+			if errors.Is(err, io.EOF) {
+				return false
+			}
+			continue
 		}
-		if json.Unmarshal(scanner.Bytes(), &event) == nil &&
-			event.Type == "queue-operation" && event.Operation == "remove" &&
-			event.Reason == "absorbed_mid_turn" && event.Content == text {
+		// Line exceeds reader buffer: assemble up to maxQueueReceiptLine,
+		// otherwise drain until the next newline without retaining more bytes.
+		buf = append(buf[:0], chunk...)
+		tooLong := len(buf) > maxQueueReceiptLine
+		for errors.Is(err, bufio.ErrBufferFull) {
+			chunk, err = reader.ReadSlice('\n')
+			if tooLong {
+				continue
+			}
+			part := chunk
+			if err == nil {
+				part = bytes.TrimSuffix(chunk, []byte("\n"))
+			}
+			if len(buf)+len(part) > maxQueueReceiptLine {
+				buf = buf[:0]
+				tooLong = true
+				continue
+			}
+			buf = append(buf, part...)
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return false
+		}
+		if !tooLong && len(buf) > 0 && queueLineMatches(buf, text) {
 			return true
 		}
+		if errors.Is(err, io.EOF) {
+			return false
+		}
 	}
-	return false
+}
+
+func queueLineMatches(line []byte, text string) bool {
+	var event struct {
+		Type      string `json:"type"`
+		Operation string `json:"operation"`
+		Reason    string `json:"reason"`
+		Content   string `json:"content"`
+	}
+	return json.Unmarshal(line, &event) == nil &&
+		event.Type == "queue-operation" && event.Operation == "remove" &&
+		event.Reason == "absorbed_mid_turn" && event.Content == text
 }

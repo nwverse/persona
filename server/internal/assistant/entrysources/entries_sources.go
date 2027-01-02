@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/entries"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -45,12 +46,6 @@ const (
 type recalledMemory struct {
 	ID   string `json:"id"`
 	Text string `json:"text"`
-}
-
-// extensionQueryRecaller is an optional capability on Host for active keyword
-// memory.recall queries without widening the required Host interface.
-type extensionQueryRecaller interface {
-	RecallExtensionMemoryQuery(ctx context.Context, machine, session, project string, q RecallQuery) ([]proto.AssistantEntry, string)
 }
 
 // ledger is the store's ledger, as entries' DB has it: nil without the manager database.
@@ -90,25 +85,23 @@ func (c *Component) cardDecisionScopeAndMeta(ctx context.Context, ix proto.Inter
 		}
 	}
 
-	todoID, project, supervisor, direction := c.host.CardTodoScope(ctx, interactionTodoID(ix), ix.MachineID, ix.SessionID)
+	todoID, project, supervisor, direction := c.cardTodoScope(ctx, interactionTodoID(ix), ix.MachineID, ix.SessionID)
 	if todoID != "" {
 		addTag(TodoTagPrefix + todoID)
 		addProject(project)
-		if sup := strings.TrimSpace(supervisor); sup != "" && c.host.IsLeader(ctx, sup) {
+		if sup := strings.TrimSpace(supervisor); sup != "" && c.isLeader(ctx, sup) {
 			addTag(DirectionTagPrefix + sup)
 			if len(projects) == 0 {
-				slug, _ := c.host.LeaderBoundProject(ctx, sup)
-				addProject(slug)
+				addProject(c.leaderBoundProjectSlug(ctx, sup))
 			}
 		} else if d := strings.TrimSpace(direction); d != "" {
 			addTag(DirectionTagPrefix + d)
 		}
 	}
-	if c.host.IsLeader(ctx, ix.SessionID) {
+	if c.isLeader(ctx, ix.SessionID) {
 		addTag(DirectionTagPrefix + ix.SessionID)
 		if len(projects) == 0 {
-			slug, _ := c.host.LeaderBoundProject(ctx, ix.SessionID)
-			addProject(slug)
+			addProject(c.leaderBoundProjectSlug(ctx, ix.SessionID))
 		}
 	}
 	// Derive TTL deterministically from card timestamps so idempotent replays produce identical immutable content.
@@ -131,7 +124,7 @@ func (c *Component) CardDecisions(ctx context.Context, ix proto.Interaction, r p
 		return nil
 	}
 	// A conversation that cannot be told about counts as an ordinary one (the root's isGuest).
-	guest, err := c.host.Guest(ctx, ix.MachineID, ix.SessionID)
+	guest, err := c.isGuest(ctx, ix.MachineID, ix.SessionID)
 	if err != nil {
 		c.host.Logf("assistant: %v", err)
 	}
@@ -192,8 +185,8 @@ func entrySourceID(parts ...string) string {
 func (c *Component) Tool(ctx context.Context, machine, session, name string, args json.RawMessage) (string, error) {
 	// Only private assistant sessions have these tools; still enforce the boundary
 	// here so a direct call cannot bypass the catalog.
-	guest, err := c.host.Guest(ctx, machine, session)
-	if err != nil || guest || c.host.OutwardReader(ctx) {
+	guest, err := c.isGuest(ctx, machine, session)
+	if err != nil || guest || requestrole.Outward(ctx) {
 		return "", errors.New("entries are only available in the owner's assistant conversations")
 	}
 	if name == "decisions_query" {
@@ -228,7 +221,7 @@ func (c *Component) Tool(ctx context.Context, machine, session, name string, arg
 		q = q.WithFilters(p.Domain, p.Layers).WithQuery(activeQuery)
 		p.Type = "decision"
 		personal := machine != "" && machine == c.host.OwnerMachine(ctx)
-		out, err := c.host.ListEntries(ctx, p.AssistantEntriesParams, personal)
+		out, err := c.listEntries(ctx, p.AssistantEntriesParams, personal)
 		if err != nil {
 			return "", err
 		}
@@ -248,22 +241,11 @@ func (c *Component) Tool(ctx context.Context, machine, session, name string, arg
 			var recalled []proto.AssistantEntry
 			if p.By != "" || p.Trust != "" || (p.Status != "" && p.Status != "active") {
 				memoryOmitted = "ledger_filters"
-			} else if activeQuery != "" {
-				if qr, ok := c.host.(extensionQueryRecaller); ok {
-					recalled, memoryOmitted = qr.RecallExtensionMemoryQuery(ctx, machine, session, project, q)
-				} else {
-					memoryOmitted = memrecall.ActiveRecallOmittedUnsupported
-				}
 			} else {
-				recalled = c.host.RecallExtensionMemory(ctx, machine, session, project, q)
+				recalled, memoryOmitted = c.host.RecallExtensionMemory(ctx, machine, session, project, q)
 			}
-			if len(recalled) > 0 {
-				delivered := make([]proto.AssistantEntry, 0, len(recalled))
-				for _, m := range recalled {
-					memory = append(memory, recalledMemory{ID: string(m.ID), Text: m.Text})
-					delivered = append(delivered, proto.AssistantEntry{ID: m.ID, MemoryExtension: m.MemoryExtension})
-				}
-				c.host.JournalMemory(ctx, session, "", "recall", delivered)
+			for _, m := range recalled {
+				memory = append(memory, recalledMemory{ID: string(m.ID), Text: m.Text})
 			}
 		}
 		b, err := json.Marshal(struct {

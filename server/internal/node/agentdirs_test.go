@@ -1,8 +1,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
-
 	"context"
 	"encoding/json"
 	"io"
@@ -15,7 +13,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -198,11 +198,11 @@ func TestBlockedAgentDirKeepsAssistantAndKeptSessionsAtRest(t *testing.T) {
 	if _, err := request(t, n, "node.configure", map[string]any{"keep_sessions": []string{kept}, "agent_dirs_blocked": []string{assistant, work}}); err != nil {
 		t.Fatal(err)
 	}
-	offlineCache.Lock()
-	offlineCache.at = time.Time{}
-	offlineCache.Unlock()
+	sessionlist.CachedScan().Lock()
+	sessionlist.CachedScan().Restamp(time.Time{})
+	sessionlist.CachedScan().Unlock()
 	got := map[string]bool{}
-	for _, s := range n.sessionList(context.Background(), false) {
+	for _, s := range n.listing().List(context.Background(), false) {
 		got[s.SessionID] = true
 	}
 	if !got[mine] || !got[kept] || got[other] {
@@ -212,7 +212,7 @@ func TestBlockedAgentDirKeepsAssistantAndKeptSessionsAtRest(t *testing.T) {
 	// conversations are never history rows).
 	history := func() map[string]bool {
 		t.Helper()
-		ans, err := n.sessionsHistory(t.Context(), mustHistoryJSON(t, map[string]any{"since": time.Now().Add(-90 * 24 * time.Hour).UTC().Format(time.RFC3339Nano), "source": "claude"}))
+		ans, err := n.history().Page(t.Context(), mustHistoryJSON(t, map[string]any{"since": time.Now().Add(-90 * 24 * time.Hour).UTC().Format(time.RFC3339Nano), "source": "claude"}))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/procinfo"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -74,11 +75,11 @@ func (n *Node) shownModel(id, fromTranscript string) string {
 	if pick == nil {
 		return fromTranscript
 	}
-	return modelswitch.ShownModelDecision((*modelswitch.ModePick)(pick), fromTranscript, time.Now(), n.metaOf(id).modelAt)
+	return modelswitch.ShownModelDecision((*modelswitch.ModePick)(pick), fromTranscript, time.Now(), n.metaOf(id).Tail().ModelAt)
 }
 
 // transcriptModel is the model the session's transcript last shows, "" when there is none.
-func (n *Node) transcriptModel(id string) string { return n.metaOf(id).model }
+func (n *Node) transcriptModel(id string) string { return n.metaOf(id).Tail().Model }
 
 // pickedModel is the model last picked in the app for session id while this node runs (model_switch.go's /model, a
 // launcher switch's model; ranExecution brings a session back on it too), "" when none was.
@@ -177,7 +178,7 @@ func (n *Node) setModel(ctx context.Context, id, model string, queued *recordwir
 	// the command typed below.
 	record, from, recordFrom := n.TranscriptPath(id), "", int64(0)
 	if st, err := os.Stat(record); record != "" && err == nil {
-		from, recordFrom = n.meta(record, st).model, st.Size()
+		from, recordFrom = n.metadata().Read(record, st).Tail().Model, st.Size()
 	} else {
 		record = ""
 	}
@@ -313,18 +314,18 @@ func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort str
 
 // adoptClaudeTerminalModel stores a /model <id> Claude Code confirmed in a Persona-started terminal's running claude as
 // its pick, as a stopped session's is: requested_model and the next resume use it (#34074, claudemodelpick).
-func (n *Node) adoptClaudeTerminalModel(s *proto.Session, m quickMeta, pass *listRound) {
+func (n *Node) adoptClaudeTerminalModel(s *proto.Session, m metadata.Meta, pass *listRound) {
 	id := s.SessionID
 	st, ok := n.state.PersonaStart(id)
-	if !ok || st.Launcher() == "" || m.claudeModelSetAt.IsZero() || s.Assistant || n.isAssistantSessionIn(id, pass) || n.runtimeAssistantIn(id, pass) {
+	if !ok || st.Launcher() == "" || m.Tail().ClaudeModelSetAt.IsZero() || s.Assistant || n.isAssistantSessionIn(id, pass) || n.runtimeAssistantIn(id, pass) {
 		return
 	}
 	if guest, _, _, _, _ := n.guests(nil).Resolve(id, ""); guest {
 		return
 	}
 	model := "" // "default": the launcher's
-	if !modelswitch.IsDefaultAlias(m.claudeModelSet) {
-		model = n.launcherConfig().ClaudeModelArg(st.Launcher(), m.claudeModelSet)
+	if !modelswitch.IsDefaultAlias(m.Tail().ClaudeModelSet) {
+		model = n.launcherConfig().ClaudeModelArg(st.Launcher(), m.Tail().ClaudeModelSet)
 	}
 	pending, pendingAt := "", time.Time{}
 	n.mu.Lock()
@@ -332,11 +333,11 @@ func (n *Node) adoptClaudeTerminalModel(s *proto.Session, m quickMeta, pass *lis
 		pending, pendingAt = p.Model, p.At
 	}
 	n.mu.Unlock()
-	if !claudemodelpick.Needed(model, m.claudeModelSetAt, st.Model(), st.ModelFingerprint(), pending, pendingAt) {
+	if !claudemodelpick.Needed(model, m.Tail().ClaudeModelSetAt, st.Model(), st.ModelFingerprint(), pending, pendingAt) {
 		return
 	}
 	pid, _ := n.agentProcessIn(id, pass.claudeFacts())
-	if started, _ := procinfo.StartTime(pid); !claudemodelpick.Current(m.claudeModelSetAt, started) {
+	if started, _ := procinfo.StartTime(pid); !claudemodelpick.Current(m.Tail().ClaudeModelSetAt, started) {
 		return // pid 0 (no running claude) has no start time
 	}
 	n.state.ClaimTerminalModel(id, model)

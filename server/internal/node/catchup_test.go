@@ -19,6 +19,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/testhome"
@@ -254,7 +256,7 @@ func TestWatchCatchUpSendsEverything(t *testing.T) {
 	}
 	path := filepath.Join(dir, id+".jsonl")
 	writeCodexToolLines(t, path, 0, 10)
-	f, err := n.file(id)
+	f, err := n.files().Open(id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +265,7 @@ func TestWatchCatchUpSendsEverything(t *testing.T) {
 	}
 	writeCodexToolLines(t, path, 10, 700) // 1400 items while nobody watched
 	hub := withHub(t, n)
-	if err := n.watch(id, 10); err != nil {
+	if err := n.WatchFor(context.Background(), id, 10); err != nil {
 		t.Fatal(err)
 	}
 	defer n.unwatch(id)
@@ -299,7 +301,7 @@ func TestWatchPushesItemlessLines(t *testing.T) {
 	path := filepath.Join(dir, id+".jsonl")
 	writeCodexToolLines(t, path, 0, 3)
 	hub := withHub(t, n)
-	if err := n.watch(id, 0); err != nil {
+	if err := n.WatchFor(context.Background(), id, 0); err != nil {
 		t.Fatal(err)
 	}
 	defer n.unwatch(id)
@@ -320,7 +322,7 @@ func TestWatchFromZeroDoesNotPushHistory(t *testing.T) {
 	_ = os.MkdirAll(dir, 0o700)
 	writeCodexToolLines(t, filepath.Join(dir, id+".jsonl"), 0, 50)
 	hub := withHub(t, n)
-	if err := n.watch(id, 0); err != nil {
+	if err := n.WatchFor(context.Background(), id, 0); err != nil {
 		t.Fatal(err)
 	}
 	defer n.unwatch(id)
@@ -345,9 +347,9 @@ func TestQuickMetaCountsBigToolResultsAsActivity(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, _ := os.Stat(path)
-	m := readQuickMeta(path, st)
-	if want := time.Date(2026, 1, 1, 0, 3, 0, 0, time.UTC); !m.activity.Equal(want) {
-		t.Fatalf("activity %v, want %v (the big tool result)", m.activity, want)
+	m := metadata.Read(path, st)
+	if want := time.Date(2026, 1, 1, 0, 3, 0, 0, time.UTC); !m.Tail().Activity.Equal(want) {
+		t.Fatalf("activity %v, want %v (the big tool result)", m.Tail().Activity, want)
 	}
 }
 
@@ -357,25 +359,25 @@ func TestParsedTranscriptsAreEvicted(t *testing.T) {
 	dir := filepath.Join(home, ".claude", "projects", "-work")
 	_ = os.MkdirAll(dir, 0o700)
 	id := func(i int) string { return fmt.Sprintf("11111111-2222-3333-4444-%012d", i) }
-	total := maxFiles + 4
+	total := stream.MaxFiles + 4
 	for i := 0; i < total; i++ {
 		writeCodexToolLines(t, filepath.Join(dir, id(i)+".jsonl"), 0, 1)
 	}
 	withHub(t, n)
-	if err := n.watch(id(0), 0); err != nil {
+	if err := n.WatchFor(context.Background(), id(0), 0); err != nil {
 		t.Fatal(err)
 	}
 	defer n.unwatch(id(0))
 	seedLiveAgent(n, id(1), host.Agent{})
 	for i := 1; i < total; i++ {
-		if _, err := n.file(id(i)); err != nil {
+		if _, err := n.files().Open(id(i)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.localTranscripts.Files().Count() != maxFiles {
-		t.Fatalf("%d parsed transcripts kept, want %d", n.localTranscripts.Files().Count(), maxFiles)
+	if n.localTranscripts.Files().Count() != stream.MaxFiles {
+		t.Fatalf("%d parsed transcripts kept, want %d", n.localTranscripts.Files().Count(), stream.MaxFiles)
 	}
 	if n.localTranscripts.Files().Get(id(0)) == nil || n.localTranscripts.Files().Get(id(1)) == nil || n.localTranscripts.Files().Get(id(total-1)) == nil || n.localTranscripts.Files().Get(id(2)) != nil {
 		t.Fatal("want the watched one, the live one and the newest kept, the oldest offline one dropped")
