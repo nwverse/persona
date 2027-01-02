@@ -1227,4 +1227,19 @@ struct AssistantTopBarTests {
             ) == expected)
         }
     }
+
+    /// A main chat switched to another computer keeps its key, while its catalog is cached under the computer running it.
+    @MainActor @Test func mainCatalogComesFromTheComputerRunningTheChat() throws {
+        let model = AppModel(stateFolder: FileManager.default.temporaryDirectory.appending(path: "main-catalog-" + UUID().uuidString))
+        let main = try JSON.decoder.decode(Session.self, from: Data(
+            #"{"machine_id":"origin","execution_machine_id":"target","session_id":"main","launcher":"claude","agent":"claude","assistant":true}"#.utf8))
+        model.applySessions([main.machineRef: [main]])
+        #expect(AssistantCopyText.mainCatalog(main.key, in: model) == nil)
+
+        let catalog = APIClient.LaunchersResponse(
+            launchers: [Launcher(name: "claude-alt", agent: "claude", source: "persona")], default: nil, unavailable: nil
+        )
+        model.assistantLauncherCache[.init(machine: main.executionMachineRef, manager: nil, main: true)] = catalog
+        #expect(AssistantCopyText.mainCatalog(main.key, in: model)?.launchers.map(\.name) == ["claude-alt"])
+    }
 }

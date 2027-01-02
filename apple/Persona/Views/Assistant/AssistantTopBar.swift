@@ -1078,12 +1078,11 @@ struct AssistantTopBar: View {
     /// default uses another agent kind than the running main session; side chats keep their own.
     private var defaultLauncher: String {
         if let key, key != model.assistantMain, let l = session?.launcher, !l.isEmpty { return l }
-        let response = model.cachedAssistantLaunchers(model.hubRef(machineID), main: true)
         return AssistantCopyText.mainLauncher(
             session: session,
             pickedLauncher: nil,
             configuredLauncher: model.assistantConfig?.launcher,
-            response: response
+            response: key.flatMap { AssistantCopyText.mainCatalog($0, in: model) }
         )
     }
 
@@ -1604,17 +1603,19 @@ nonisolated enum AssistantCopyText {
         return configuredLauncher.flatMap { $0.isEmpty ? nil : AssistantModelChoice.canonicalLauncher($0) } ?? "claude"
     }
 
+    /// The main chat's launcher catalog, cached under the computer that runs the chat, which may not be the one in its key.
+    @MainActor static func mainCatalog(_ key: SessionKey, in model: AppModel) -> APIClient.LaunchersResponse? {
+        model.cachedAssistantLaunchers(model.session(key)?.executionMachineRef ?? key.machineRef, main: true)
+    }
+
     /// The conversation's launcher (the next message uses it) or, with none (the new-conversation page), the default one.
     @MainActor static func launcher(_ key: SessionKey?, in model: AppModel) -> String {
         if let key, key == model.assistantMain {
-            let session = model.session(key)
-            let machine = session?.executionMachineRef ?? key.machineRef
-            let response = model.cachedAssistantLaunchers(machine, main: true)
             return mainLauncher(
-                session: session,
+                session: model.session(key),
                 pickedLauncher: model.assistantLaunchers[key],
                 configuredLauncher: model.assistantConfig?.launcher,
-                response: response
+                response: mainCatalog(key, in: model)
             )
         }
         if let key {
