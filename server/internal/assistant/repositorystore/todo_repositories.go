@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/externalsourcestore"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
+	"github.com/nwverse/persona/server/internal/connector/accountstore"
 	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices/usagestore"
@@ -57,6 +58,7 @@ type Store struct {
 	*subStore
 	*a2aStore
 	*approvalStore
+	mailAccounts *accountstore.Store
 
 	repoListGen atomic.Uint64
 	repoListMu  sync.RWMutex
@@ -97,7 +99,16 @@ func selectRepoSnapshot(byTodo map[string][]repository.TaskRepository, ids []str
 // New wraps the assistant manager's database without opening another pool.
 func New(database *db.DB) *Store {
 	database.UseTodoState(statestore.Machine{})
-	return &Store{DB: database, Store: externalsourcestore.New(database), bgJobStore: jobstore.New(database), workspaceBoardStore: boardstore.New(database), kbEventStore: eventstore.NewFromDB(database), usageStore: usagestore.NewFromDB(database), workflowBudgetStore: budgetstore.NewFromDB(database), sentStore: sentstore.NewFromDB(database), subStore: substore.NewFromDB(database), a2aStore: a2astore.NewFromDB(database), approvalStore: approvalstore.NewFromDB(database)}
+	return &Store{DB: database, Store: externalsourcestore.New(database), bgJobStore: jobstore.New(database), workspaceBoardStore: boardstore.New(database), kbEventStore: eventstore.NewFromDB(database), usageStore: usagestore.NewFromDB(database), workflowBudgetStore: budgetstore.NewFromDB(database), sentStore: sentstore.NewFromDB(database), subStore: substore.NewFromDB(database), a2aStore: a2astore.NewFromDB(database), approvalStore: approvalstore.NewFromDB(database), mailAccounts: accountstore.NewFromDB(database)}
+}
+
+// MailAccountStore exposes the domain-owned Mail account store without shadowing
+// (*db.DB).Setting / (*db.DB).PutSetting on repositorystore.Store.
+func (d *Store) MailAccountStore() *accountstore.Store {
+	if d == nil {
+		return nil
+	}
+	return d.mailAccounts
 }
 
 // The database carries binding and link provenance alongside the existing wire fields.
