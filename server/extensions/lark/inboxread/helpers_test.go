@@ -36,6 +36,10 @@ func testCollector(t *testing.T, scenario string) *Collector {
 	return testCollectorWithProfile(t, scenario, "example")
 }
 
+// fakeCLITestTimeout matches larkcli's default timeout so shell-based fake CLI
+// calls do not flake under parallel CI CPU contention.
+const fakeCLITestTimeout = 15 * time.Second
+
 func testCollectorWithProfile(t *testing.T, scenario, profile string) *Collector {
 	t.Helper()
 	bin, err := filepath.Abs(filepath.Join("..", "larkcli", "testdata", "fake-lark-cli.sh"))
@@ -44,7 +48,7 @@ func testCollectorWithProfile(t *testing.T, scenario, profile string) *Collector
 	}
 	t.Setenv("LARKCLI_FAKE_SCENARIO", scenario)
 	now := func() time.Time { return time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC) }
-	return langCollector(cli.New(cli.Config{Bin: bin, Profile: profile, Timeout: time.Second, Now: now}), now)
+	return langCollector(cli.New(cli.Config{Bin: bin, Profile: profile, Timeout: fakeCLITestTimeout, Now: now}), now)
 }
 
 func inboxTestConnector(t *testing.T, scenario string) *Collector {

@@ -27,7 +27,7 @@ func docTestConnector(t *testing.T, scenario string) *Collector {
 	t.Setenv("LARKCLI_FAKE_PHASE", "initial")
 	now := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
-	return langCollector(cli.New(cli.Config{Bin: bin, Profile: "example", Timeout: time.Second, Now: clock}), clock)
+	return langCollector(cli.New(cli.Config{Bin: bin, Profile: "example", Timeout: fakeCLITestTimeout, Now: clock}), clock)
 }
 
 func TestDocumentCommentsMentionParticipationCursorAndDedup(t *testing.T) {
@@ -388,7 +388,7 @@ func blockingDocTestConnector(t *testing.T, scenario, blockSubcmd string) (*Coll
 	t.Setenv("LARKCLI_FAKE_PHASE", "initial")
 	now := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
 	c := &Collector{
-		runner: cli.New(cli.Config{Bin: wrapper, Profile: "example", Timeout: 5 * time.Second, Now: func() time.Time { return now }}),
+		runner: cli.New(cli.Config{Bin: wrapper, Profile: "example", Timeout: fakeCLITestTimeout, Now: func() time.Time { return now }}),
 		docs:   newDocumentInbox(),
 		now:    func() time.Time { return now },
 	}

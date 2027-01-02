@@ -22,7 +22,7 @@ func shellCommand(script string) Command {
 
 func TestBoundedOutput(t *testing.T) {
 	c := shellCommand("printf 12345; printf abcdef >&2")
-	result, err := c.run(t.Context(), time.Second, 4, 3)
+	result, err := c.run(t.Context(), defaultTimeout, 4, 3)
 	if err != nil || !result.Started() || !result.Truncated() || string(result.Stdout()) != "1234" || string(result.Stderr()) != "abc" {
 		t.Fatalf("bounded output = %+v, %v", result, err)
 	}
@@ -52,7 +52,7 @@ func TestProcessGroupLifetime(t *testing.T) {
 			read, signal := pipe()
 			block, release := pipe()
 			defer release.Close()
-			if err := read.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			if err := read.SetReadDeadline(time.Now().Add(defaultTimeout)); err != nil {
 				t.Fatal(err)
 			}
 			ctx, cancel := context.WithCancel(t.Context())
@@ -65,7 +65,7 @@ func TestProcessGroupLifetime(t *testing.T) {
 				},
 				startMark: func(int) string { return "test-instance" },
 			}
-			timeout := 4 * time.Second
+			timeout := defaultTimeout
 			if tc.want == context.DeadlineExceeded {
 				timeout = time.Second
 			}
