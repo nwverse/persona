@@ -355,6 +355,7 @@ struct RootView: View {
         }
         #if os(iOS)
         .environment(\.splitSideBars, barEdge != nil) // the columns' top margin under side bars (#4853)
+        .readsSideBarTop(edge: barEdge)
         .readsVerticalBarEdge($barEdge)
         .modifier(PadRoutes(router: pad))
         .onAppear { agentsPart.linedUpWith = personaPart } // one head line on both tabs (#8596)
@@ -381,6 +382,7 @@ struct RootView: View {
             .environment(\.unifiedSidebar, unified)
             .environment(\.splitSideBars, barEdge != nil) // the columns' top margin there (#4853)
             .environment(\.splitSideBarEdge, barEdge)
+            .readsSideBarTop(edge: barEdge)
             .modifier(SideColumnScope(own: barEdge != nil))
             .readsVerticalBarEdge($barEdge)
             .modifier(PadRoutes(router: pad))
