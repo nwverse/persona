@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -22,10 +23,10 @@ func TestInboxParkedEventWakesSupervisorWithoutStartingWorker(t *testing.T) {
 	task.Supervision.Reviews = append(task.Supervision.Reviews, todobook.TaskReview{At: time.Now().Add(-time.Minute), Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent})
 	bookEditFull(s, task.ID, func(t *todobook.Todo) { t.Supervision = task.Supervision })
 	it := &record.InboxItem{ID: "notification-42", Source: "connector", Last: "finished", Context: "Release finished; verify the approval before continuing."}
-	envelope := formatInboxTodoForwardEnvelope(it, task, "https://release.example.org/tickets/42", todoForwardMatchLink)
+	envelope := inboxlink.FormatEnvelope(it, task, "https://release.example.org/tickets/42", todoForwardMatchLink)
 	before := len(sentToAgent(f))
-	result := s.deliverInboxForwardToTodo(t.Context(), it, task, "https://release.example.org/tickets/42", envelope, nil, false)
-	if result.status != TodoForwardFallback || result.sessionID != "conv1" || !result.commitLedger {
+	result := s.inboxLinkBridge().Deliver(t.Context(), it, task, "https://release.example.org/tickets/42", envelope, nil, false)
+	if result.Status() != inboxlink.StatusFallback || result.SessionID() != "conv1" || !result.CommitLedger() {
 		t.Fatalf("notification did not reach supervisor: %+v", result)
 	}
 	if !hasFallbackDelivery(s, f, "conv1", it.ID) {

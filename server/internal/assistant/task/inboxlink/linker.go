@@ -1,6 +1,7 @@
 package inboxlink
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"time"
@@ -87,6 +88,16 @@ func (l *Linker) KindOf(id string) string {
 		}
 	})
 	return kind
+}
+
+// Copy returns a detached copy of the item.
+func (l *Linker) Copy(id string) (record.InboxItem, bool) {
+	return l.book.ItemCopy(id)
+}
+
+// SaveWrites persists the writes through the inbox ledger.
+func (l *Linker) SaveWrites(ctx context.Context, writes []*ledger.Write, what string) map[string]bool {
+	return l.book.SaveWrites(ctx, writes, what)
 }
 
 // PRsNow is the PRs the item id is about now or, once it left the Inbox, the ones carried (else its url).

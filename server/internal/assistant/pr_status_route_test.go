@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
@@ -60,9 +61,12 @@ func TestPRCoalesceCrossChannelSuppression(t *testing.T) {
 	if got := s.prFeedback.prWindow.Peek(s.inboxPRObservation(todo, url)); got != coalesce.VerdictDuplicate {
 		t.Fatalf("inbox verdict = %v, want duplicate", got)
 	}
-	res := s.deliverInboxForwardToTodo(t.Context(), &record.InboxItem{ID: "github:pr42", Source: "github", Last: "c1"}, todo, url, "", nil, false)
-	if !res.coalesced || !res.commitLedger || res.status != TodoForwardFallback || res.sessionID != "" {
+	res := s.inboxLinkBridge().Deliver(t.Context(), &record.InboxItem{ID: "github:pr42", Source: "github", Last: "c1"}, todo, url, "", nil, false)
+	if !res.Coalesced() || !res.CommitLedger() || res.Status() != inboxlink.StatusFallback || res.SessionID() != "" {
 		t.Fatalf("parked inbox fallback = %+v, want coalesced with ledger and no relay", res)
+	}
+	if ok, why, _, coalesced := (inboxLinkHost{s}).RelayNotice(t.Context(), inboxlink.RelayPhaseDirect(), todo, "box", "conv1", "first", url, todobook.ReviewParked, "", func() bool { return true }); !ok || coalesced {
+		t.Fatalf("parked retry: accepted=%t coalesced=%t %s, want sent outside the window", ok, coalesced, why)
 	}
 }
 

@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -19,7 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
-	"github.com/nwverse/persona/server/internal/assistant/task/links"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -109,11 +107,8 @@ func (s *Service) inboxOwnerDirectory(ctx context.Context, cfg Settings) inboxvi
 var inboxTaskURL = lazyre.New(`https?://[^\s<>"\x60]+`)
 
 func inboxLinkRef(raw string) (string, string) { return taskapp.InboxLinkRef(raw) }
-func taskText(t todobook.Todo) string {
-	return t.PRURL + "\n" + strings.Join(t.PRs, "\n") + "\n" + t.Title + "\n" + t.Notes
-}
 func matchTaskOf(t todobook.Todo) taskapp.MatchTask {
-	return taskapp.NewMatchTask(t.ID, t.PRURL, t.PRs, t.Title, t.Notes, func(repo string) bool { return taskOfRepo(t, repo) })
+	return taskapp.NewMatchTask(t.ID, t.PRURL, t.PRs, t.Title, t.Notes, func(repo string) bool { return inboxlink.TaskOfRepo(t, repo) })
 }
 
 // inboxForeignPR says Inbox item `item`, about pull requests prs (inboxItemLinksNow), is a PR task t neither delivers (none
@@ -212,7 +207,7 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 			}
 		}
 		repo := it.Repo()
-		return idx.OutsideTaskScope(t.ID, it.URL(), prs, repo, it.Number(), t.DoneAt != nil, repo != "" && taskOfRepo(t, repo), repositories[t.ID])
+		return idx.OutsideTaskScope(t.ID, it.URL(), prs, repo, it.Number(), t.DoneAt != nil, repo != "" && inboxlink.TaskOfRepo(t, repo), repositories[t.ID])
 	}, func(entry *taskapp.InboxTaskLinkEntry, closes map[string][]uint64, openPR string) string {
 		return idx.MatchWithAcceptedPR(entry, closes, openPR, func(u string) string { return acceptedPRs[u] })
 	})
@@ -480,103 +475,12 @@ func applyInboxTaskRecovery(ctx context.Context, s *Service, r inboxlink.Recover
 	s.inbox.SaveWrites(ctx, s.inboxLinks().Recovered(r, sight, ids), "its linked task recovery")
 }
 
-func (s *Service) linkPlannedInbox(ctx context.Context, conversation string, t PlanTask, todo todobook.Todo) (keep bool, err error) {
-	if t.InboxItem == "" {
-		return false, nil
-	}
-	if todo.InboxItem != "" && todo.InboxItem != t.InboxItem {
-		return false, fmt.Errorf("todo %s already belongs to another Inbox item", todo.ID)
-	}
-	ref, err := s.inboxLinks().Checked(conversation, inboxPlanOf(t))
-	if err != nil {
-		return false, err
-	}
-	src, title, rawURL, prov := ref.Parts()
-	auth := links.AuthorityExplicit()
-	if t.InboxMatch != "" {
-		auth = links.AuthorityAutomatic()
-	}
-	if _, blocked, _, pErr := taskapp.PersistGovernedInboxLink(ctx, s.store(), todo.ID, t.InboxItem, src, title, rawURL, prov,
-		links.SourceKindPlan(), auth, links.ConfidenceNone(), time.Now().UTC()); pErr != nil {
-		return false, pErr
-	} else if blocked {
-		return false, fmt.Errorf("inbox_item %q was previously rejected from task %s", t.InboxItem, todo.ID)
-	}
-	changed := todo.InboxItem != t.InboxItem
-	if changed {
-		if _, err := s.editTodo(ctx, todo.ID, db.TodoEdit{InboxItem: &t.InboxItem}); err != nil {
-			return false, err
-		}
-	}
-	writes, err := s.inboxLinks().Link(conversation, inboxPlanOf(t), todo.ID)
-	if err == nil {
-		for _, bad := range s.inbox.SaveWrites(ctx, writes, "its planned task link") {
-			if bad {
-				err = ledger.ErrNotPersisted
-			}
-		}
-		if err != nil && s.inboxLinks().Holds(t.InboxItem, todo.ID) {
-			return true, err
-		}
-	}
-	if err != nil && changed {
-		if _, undoErr := s.editTodo(ctx, todo.ID, db.TodoEdit{InboxItem: &todo.InboxItem}); undoErr != nil {
-			return false, fmt.Errorf("%w (restoring the task source also failed: %v)", err, undoErr)
-		}
-	}
-	return false, err
+func (s *Service) linkPlannedInbox(ctx context.Context, conversation string, t PlanTask, todo todobook.Todo) (bool, error) {
+	return s.inboxLinkBridge().LinkPlanned(ctx, conversation, inboxPlanOf(t), todo)
 }
 
 func (s *Service) linkExistingTaskInbox(ctx context.Context, conversation string, source PlanTask, todoID, agentTodoID string, agents []SessionRef) error {
-	todo, ok := s.book().Now(todoID)
-	if !ok {
-		return fmt.Errorf("task %s no longer exists", todoID)
-	}
-	if err := s.checkExistingTaskInbox(conversation, source, todo); err != nil {
-		return err
-	}
-	agentTodo := todo
-	if agentTodoID != todoID {
-		agentTodo, ok = s.book().Now(agentTodoID)
-		if !ok || !taskOpen(agentTodo) {
-			return fmt.Errorf("the receiving task %s is no longer open; its Agent was not linked", agentTodoID)
-		}
-	}
-	activeAgents := make([]SessionRef, 0, len(agents))
-	for _, ref := range agents {
-		for _, a := range agentTodo.Agents {
-			if a.MachineID == ref.MachineID && a.SessionID == ref.SessionID && a.ReleasedAt == nil && a.DismissedAt == nil {
-				activeAgents = append(activeAgents, ref)
-				break
-			}
-		}
-	}
-	if len(agents) > 0 && len(activeAgents) == 0 {
-		return fmt.Errorf("the Agent no longer works on task %s; its Inbox item was not linked", agentTodoID)
-	}
-	ref, err := s.inboxLinks().Free(conversation, inboxPlanOf(source), todo.ID, true)
-	if err != nil {
-		return err
-	}
-	src, title, rawURL, prov := ref.Parts()
-	auth := links.AuthorityExplicit()
-	if source.InboxMatch != "" {
-		auth = links.AuthorityAutomatic()
-	}
-	if _, blocked, _, err := taskapp.PersistGovernedInboxLink(ctx, s.store(), todo.ID, source.InboxItem, src, title, rawURL, prov,
-		links.SourceKindPlan(), auth, links.ConfidenceNone(), time.Now().UTC()); err != nil {
-		return err
-	} else if blocked {
-		return fmt.Errorf("inbox_item %q was previously rejected from task %s", source.InboxItem, todo.ID)
-	}
-	w, err := s.inboxLinks().Join(conversation, inboxPlanOf(source), todo.ID, todo.Title, activeAgents)
-	if w == nil || err != nil {
-		return err
-	}
-	if s.inbox.SaveWrites(ctx, []*ledger.Write{w}, "its existing task and Agent links")[source.InboxItem] {
-		return ledger.ErrNotPersisted
-	}
-	return nil
+	return s.inboxLinkBridge().LinkExisting(ctx, conversation, inboxPlanOf(source), todoID, agentTodoID, agents)
 }
 
 // matchInboxTaskURL finds a unique deterministic URL/repository task match for one open item.

@@ -617,10 +617,10 @@ func TestInboxTodoForwardLedgerWriteFailureRetries(t *testing.T) {
 	if inLedger || inFlight {
 		t.Fatalf("failed ledger write must leave inLedger=false inFlight=false, got inLedger=%v inFlight=%v", inLedger, inFlight)
 	}
-	if claimed, _, err := s.claimTodoForward(ctx, it.ID, todo.ID, it.Last); err != nil || !claimed {
+	if claimed, _, err := s.inbox.forwards.Claim(ctx, s.store(), it.ID, todo.ID, it.Last); err != nil || !claimed {
 		t.Fatalf("failed ledger write must leave the forward neither recorded nor in flight, got claimed=%v err=%v", claimed, err)
 	}
-	_ = s.finishTodoForward(ctx, inboxTodoForwardRecord{InboxItemID: wireids.InboxItemID(it.ID), TodoID: wireids.TodoID(todo.ID)}, false)
+	_ = s.inbox.forwards.Finish(ctx, s.store(), inboxlink.ForwardRecord{InboxItemID: wireids.InboxItemID(it.ID), TodoID: wireids.TodoID(todo.ID)}, false)
 	if it.TodoForward != nil {
 		t.Fatalf("failed ledger write must not mark TodoForward committed, got %+v", it.TodoForward)
 	}
@@ -992,6 +992,7 @@ func TestInboxForwardRechecksCandidate(t *testing.T) {
 			file := func() { s.inbox.Hold(); it.Done(time.Now(), "user"); s.inbox.Release() }
 			switch change {
 			case "supervisor":
+				it.Kind = "review_conflict"
 				f.setSessions("box")
 				edit(func(t *todobook.Todo) { t.Supervision, t.Origin = nil, "conv1" })
 			case "repository":
@@ -999,7 +1000,12 @@ func TestInboxForwardRechecksCandidate(t *testing.T) {
 				link := repository.TaskLink{Kind: "pull_request", Number: "777", CanonicalURL: url}
 				store.repos[task.ID] = []repository.TaskRepository{{RepoID: "repo-1", Links: []repository.TaskLink{link}}}
 			}
-			matches := s.forwardIndex(t.Context()).forwardMatches(s.inboxLinks().Subject(it))
+			bridge := s.inboxLinkBridge()
+			idx, err := bridge.Index(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			matches := idx.Candidates(s.inboxLinks().Subject(it))
 			ok := len(matches) == 1
 			if !ok {
 				t.Fatal("missing initial match")
@@ -1035,7 +1041,7 @@ func TestInboxForwardRechecksCandidate(t *testing.T) {
 				setTodoPRURL(s, "", task)
 			}
 			before := len(sentToAgent(f))
-			s.forwardOneInboxItemToTodo(listHooked(t.Context()), candidate, matches[0])
+			bridge.ForwardOne(listHooked(t.Context()), candidate, matches[0])
 			sent, relay := len(sentToAgent(f))-before, hasFallbackDelivery(s, f, "conv1", it.ID)
 			if changed != (afterIntent != nil) || sent != 0 || relay || it.TodoForward != nil {
 				t.Fatalf("stale candidate dispatched: changed=%t sent=%d relay=%t", changed, sent, relay)
@@ -1082,7 +1088,7 @@ func TestInboxForwardSuspendsUncertainRetry(t *testing.T) {
 				if conv == "conv2" && change == "release" {
 					other := todobook.Todo{ID: "other", Origin: conv}
 					for range 2 {
-						s.noticeUnconfirmedForward(t.Context(), other, it, intent, "", func() bool { return true })
+						s.inboxLinkBridge().NoticeUnconfirmed(t.Context(), other, it, intent, "", func() bool { return true })
 					}
 				}
 				rows, err := s.feedItems(t.Context(), conv, time.Time{})
@@ -1239,5 +1245,17 @@ func TestInboxTodoForwardLedgerFailureWakesNeedsUserSupervisor(t *testing.T) {
 				t.Fatalf("second pass: %d distinct executor messages, want 1", got)
 			}
 		})
+	}
+}
+
+func TestInboxForwardNeedsUserWakeKeepsForeignPRGuard(t *testing.T) {
+	s, _, _, task := prForwardHub(t, nil)
+	const foreignURL = "https://github.com/example/repo/pull/999"
+	signal := supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigInbox, Key: "inbox:foreign@1",
+		Inbox: &prompts.SuperviseInbox{Item: "github:foreign", URL: foreignURL, PRs: []string{foreignURL}}}
+	enqueued, err := inboxLinkHost{s}.QueueWake(t.Context(), inboxlink.WakeNeedsUser(), signal)
+	mustDo(t, err)
+	if _, ok := pendingInbox(s, task.ID); ok || enqueued {
+		t.Fatalf("foreign PR woke the supervisor: queued=%t enqueued=%t", ok, enqueued)
 	}
 }

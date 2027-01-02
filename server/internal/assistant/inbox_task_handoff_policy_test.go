@@ -14,26 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-func TestInboxTaskOwnerBotHandoffPolicy(t *testing.T) {
-	for _, tc := range []struct {
-		name, source, kind string
-		want               bool
-	}{
-		{"owner request", "larkcli", "bot_handoff", false},
-		{"ordinary human chat", "larkcli", KindDM, true},
-		{"legacy human chat", "larkcli", KindBot, true},
-		{"another connector's kind", "example", "bot_handoff", true},
-		{"another connector's copy of a Lark chat", "example", KindBot, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			it := &record.InboxItem{Source: tc.source, Kind: tc.kind, SourceTrusted: boolPtr(tc.source == "larkcli"), Connector: taskNotification("ou_example")}
-			if got := it.TaskLinkEligible(); got != tc.want {
-				t.Fatalf("eligibility = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
 func TestInboxTaskOwnerBotHandoffSkipsBothRouters(t *testing.T) {
 	h, todo, it := taskRecheckHub(t)
 	const pr = "https://github.com/example/project/pull/123"

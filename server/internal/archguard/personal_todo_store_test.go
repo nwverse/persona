@@ -17,7 +17,7 @@ var personalTodoCallers = map[string][]string{
 	"internal/assistant/modules_personal_todo_handoff.go":     nil,
 	"internal/assistant/modules_personal_todo_delegate.go":    nil,
 	"internal/assistant/todo_imports.go":                      nil,
-	"internal/assistant/inbox_todo.go":                        {"createTodoForInbox", "rollbackTodos"},
+	"internal/assistant/inbox_todo.go":                        {"createTodoForInbox", "removeUnkeptTodo"},
 	"internal/assistant/task/taskapp/personal_todo_source.go": nil,
 }
 
