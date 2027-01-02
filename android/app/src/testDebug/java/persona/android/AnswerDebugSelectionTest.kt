@@ -1,5 +1,6 @@
 package persona.android
 
+import android.app.Application
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import org.junit.After
@@ -8,11 +9,13 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import persona.android.debug.DebugAnswer
 import persona.core.domain.answer.KotlinAnswerAdapter
 import persona.core.domain.answer.ShadowAnswerAdapter
 
 @RunWith(RobolectricTestRunner::class)
+@Config(application = Application::class)
 class AnswerDebugSelectionTest {
     @Before fun freshProcess() { DebugAnswer.resetForTest() }
     @After fun resetSelection() { DebugAnswer.resetForTest() }

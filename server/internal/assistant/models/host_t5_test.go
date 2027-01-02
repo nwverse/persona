@@ -251,24 +251,31 @@ func (d *fleetDevsT5) UsageGatewayAccounts() proto.GatewayAccounts {
 	return d.gateways
 }
 
-func (d *fleetDevsT5) UsageGatewaySourceForURL(baseURL string) (string, bool) {
+func (d *fleetDevsT5) UsageGatewaySourcesForURL(baseURL string) []string {
 	want := NormalGatewayEndpoint(baseURL)
 	if want == "" {
-		return "", false
+		return nil
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	matched := ""
+	var matched []string
 	for src, raw := range d.gatewayURLs {
 		if NormalGatewayEndpoint(raw) != want {
 			continue
 		}
-		if matched != "" && matched != src {
-			return "", false
+		if !slices.Contains(matched, src) {
+			matched = append(matched, src)
 		}
-		matched = src
 	}
-	return matched, matched != ""
+	return matched
+}
+
+func (d *fleetDevsT5) UsageGatewaySourceForURL(baseURL string) (string, bool) {
+	matched := d.UsageGatewaySourcesForURL(baseURL)
+	if len(matched) != 1 {
+		return "", false
+	}
+	return matched[0], true
 }
 
 // saturatedT5 is the root's saturated (testkit_fleet): a pool of provider with no account free until recovery.

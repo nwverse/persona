@@ -1,5 +1,6 @@
 package persona.android.debug
 
+import android.app.Application
 import android.content.Intent
 import androidx.navigation3.runtime.NavKey
 import org.junit.Assert.assertEquals
@@ -13,7 +14,7 @@ import persona.android.navigation.LaunchAdapter
 import persona.core.navigation.*
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35])
+@Config(application = Application::class, sdk = [35])
 class DebugLaunchAdapterClassTest {
     @Test fun manifestAdapterCanBeLoadedAndConstructedReflectively() {
         val type = Class.forName("persona.android.debug.DebugLaunchAdapter")

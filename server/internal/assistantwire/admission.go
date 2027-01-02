@@ -250,10 +250,22 @@ type AdmissionMachineView struct {
 	TimezoneSource        string             `json:"timezone_source,omitempty"`
 }
 
+// QuotaConcurrency compares one global group's current occupancy with its advisory limit.
+// Only the configured cap governs admission. InFlight includes starts awaiting a task link.
+type QuotaConcurrency struct {
+	Group          string `json:"group"`
+	Cap            int    `json:"cap"`
+	MaxConcurrency int    `json:"max_concurrency"`
+	SuggestedCap   int    `json:"suggested_cap"`
+	InFlight       int    `json:"in_flight"`
+	OverLimit      bool   `json:"over_limit"`
+}
+
 // AdmissionView is GET /api/v1/assistant/admission's answer and the write's answer after a successful save.
 type AdmissionView struct {
-	Revision int64                  `json:"revision"`
-	Settings AdmissionSettings      `json:"settings"`
-	Defaults AdmissionDefaults      `json:"defaults"`
-	Machines []AdmissionMachineView `json:"machines"`
+	Revision         int64                  `json:"revision"`
+	Settings         AdmissionSettings      `json:"settings"`
+	Defaults         AdmissionDefaults      `json:"defaults"`
+	Machines         []AdmissionMachineView `json:"machines"`
+	QuotaConcurrency []QuotaConcurrency     `json:"quota_concurrency,omitempty"`
 }

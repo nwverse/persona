@@ -1,6 +1,7 @@
 //! Work stays in the agent's part. Attach results and pictures by tool_use_id,
 //! not adjacency, and remember precisely which item IDs were already written.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -23,15 +24,19 @@ const LIMIT: usize = 4000;
 #[derive(Deserialize, PartialEq, Eq, Hash)]
 pub(super) struct CallId(pub String);
 
-fn summary(text: &str, limit: usize) -> String {
+fn summary(text: &str, limit: usize) -> Cow<'_, str> {
     let mut line = one_line(text);
     if let Some((i, _)) = line.char_indices().nth(limit - 1)
         && line[i..].chars().nth(1).is_some()
     {
-        line.truncate(i);
-        line.push('…');
+        let mut prefix = line[..i].to_owned();
+        prefix.push('…');
+        line = Cow::Owned(prefix);
     }
-    line.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    if !line.contains(['&', '<', '>']) {
+        return line;
+    }
+    Cow::Owned(line.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))
 }
 
 // JSON.stringify(value, null, 2) after the SDK has resolved duplicate keys, numeric
@@ -60,7 +65,10 @@ impl Prefix {
     }
 
     fn pretty(compact: &str) -> Self {
-        let mut out = Self::default();
+        let mut out = Self {
+            body: String::with_capacity(compact.len().saturating_mul(2).min(LIMIT)),
+            count: 0,
+        };
         let mut depth = 0;
         let mut quoted = false;
         let mut chars = compact.chars().peekable();
@@ -103,44 +111,58 @@ impl Prefix {
         out
     }
 
-    fn text(raw: &str) -> Self {
-        let mut out = Self::default();
-        for c in raw.chars() {
-            out.push(c);
-        }
-        out
+    fn fence(&self, out: &mut String, lang: &str, words: &Words) {
+        fence(out, &self.body, self.count.saturating_sub(LIMIT), lang, words, false);
     }
+}
 
-    fn fence(&self, out: &mut String, lang: &str, words: &Words, server_cut: bool) {
-        let mut longest = 0;
-        let mut run = 0;
-        for byte in self.body.bytes() {
-            run = if byte == b'`' { run + 1 } else { 0 };
-            longest = longest.max(run);
-        }
-        let fence = "`".repeat(3.max(longest + 1));
-        write!(out, "{fence}{lang}\n{}\n{fence}", self.body.trim_end_matches('\n')).unwrap();
-        if server_cut {
-            write!(out, "\n\n_{}_", words.cut_unknown).unwrap();
-        } else if self.count > LIMIT {
-            let left = (self.count - LIMIT).to_string();
-            write!(out, "\n\n_{}_", words.cut.replacen("{n}", &left, 1)).unwrap();
-        }
-        out.push_str("\n\n");
+// A tool result needs no pretty printing. Borrow its visible prefix, including
+// any line breaks, and count only the remaining scalars for the cut notice.
+fn result_fence(out: &mut String, result: &Message<'_>, words: &Words) {
+    let raw = result.text();
+    let (body, omitted) = if raw.len() > LIMIT
+        && let Some((end, _)) = raw.char_indices().nth(LIMIT)
+    {
+        (&raw[..end], raw[end..].chars().count())
+    } else {
+        (raw, 0)
+    };
+    if !trim(body).is_empty() || omitted != 0 || result.server_cut() {
+        fence(out, body, omitted, "", words, result.server_cut());
     }
+}
+
+fn fence(out: &mut String, body: &str, omitted: usize, lang: &str, words: &Words, server_cut: bool) {
+    let mut longest = 0;
+    let mut run = 0;
+    for byte in body.bytes() {
+        run = if byte == b'`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let width = 3.max(longest + 1);
+    out.extend(std::iter::repeat_n('`', width));
+    write!(out, "{lang}\n{}\n", body.trim_end_matches('\n')).unwrap();
+    out.extend(std::iter::repeat_n('`', width));
+    if server_cut {
+        write!(out, "\n\n_{}_", words.cut_unknown).unwrap();
+    } else if omitted != 0 {
+        let left = omitted.to_string();
+        write!(out, "\n\n_{}_", words.cut.replacen("{n}", &left, 1)).unwrap();
+    }
+    out.push_str("\n\n");
 }
 
 #[derive(Default)]
 pub(super) struct Tools<'a> {
-    results: HashMap<&'a CallId, &'a Message>,
+    results: HashMap<&'a CallId, &'a Message<'a>>,
     images: HashMap<&'a CallId, Vec<&'a ItemId>>,
     written: HashSet<&'a ItemId>,
 }
 
 impl<'a> Tools<'a> {
-    pub(super) fn new(items: &'a [Record<Message>], work: bool) -> Result<Self, &'static str> {
+    pub(super) fn new(items: &'a [Record<Message<'a>>], work: bool) -> Result<Self, &'static str> {
         let mut index = Self::default();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::with_capacity(items.len());
         for item in items {
             if item.id.0.trim().is_empty() || !seen.insert(&item.id) {
                 return Err(INVALID);
@@ -162,8 +184,10 @@ impl<'a> Tools<'a> {
         Ok(index)
     }
 
-    pub(super) fn block(&mut self, item: &'a Message, w: &Words) -> Result<String, &'static str> {
-        let mut out = String::new();
+    // The caller consumes each block before requesting the next. Keep its capacity
+    // for the duration of one export; never reuse the buffer across documents.
+    pub(super) fn block(&mut self, item: &'a Message<'a>, w: &Words, out: &mut String) -> Result<(), &'static str> {
+        out.clear();
         let result = match item.kind {
             Kind::Thinking => {
                 let body = item.prose(w);
@@ -175,13 +199,13 @@ impl<'a> Tools<'a> {
                     )
                     .unwrap();
                 }
-                return Ok(out);
+                return Ok(());
             }
             Kind::ToolUse => {
                 let name = item.tool_name.as_deref().filter(|n| !n.is_empty()).unwrap_or("tool");
                 write!(out, "<details>\n<summary>{}", summary(name, 40)).unwrap();
                 let mut args = None;
-                if let Some(input) = &item.tool_input {
+                if let Some(input) = item.tool_input {
                     let (json, field) = sdk_arguments(input, SUMMARY_FIELDS).ok_or(INVALID)?;
                     if let Some(field) = field {
                         write!(out, ": {}", summary(&field, 80)).unwrap();
@@ -195,7 +219,7 @@ impl<'a> Tools<'a> {
                 out.push_str("</summary>\n\n");
                 if let Some(json) = args {
                     writeln!(out, "**{}**\n", w.input).unwrap();
-                    Prefix::pretty(&json).fence(&mut out, "json", w, false);
+                    Prefix::pretty(&json).fence(out, "json", w);
                 }
                 let result = item.call().and_then(|id| self.results.get(id).copied());
                 if let Some(r) = result {
@@ -213,7 +237,7 @@ impl<'a> Tools<'a> {
                 writeln!(out, "<details>\n<summary>{}</summary>\n", summary(title, 80)).unwrap();
                 result
             }
-            _ => return Ok(out),
+            _ => return Ok(()),
         };
         let images = item
             .call()
@@ -228,10 +252,7 @@ impl<'a> Tools<'a> {
             };
             writeln!(out, "**{label}**\n").unwrap();
             if let Some(r) = result {
-                let clipped = Prefix::text(r.text.as_deref().unwrap_or_default());
-                if !trim(&clipped.body).is_empty() || clipped.count > LIMIT || r.server_cut() {
-                    clipped.fence(&mut out, "", w, r.server_cut());
-                }
+                result_fence(out, r, w);
             }
             // Do not expand an untrusted label once per picture without a bound.
             if images.len().saturating_mul(w.image.len() + 6) > super::MAX_BYTES {
@@ -243,6 +264,6 @@ impl<'a> Tools<'a> {
             }
         }
         out.push_str("</details>");
-        Ok(out)
+        Ok(())
     }
 }
