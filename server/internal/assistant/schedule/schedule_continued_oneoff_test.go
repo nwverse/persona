@@ -422,7 +422,11 @@ func TestUnconfirmedRunFollowsTheHubsContinue(t *testing.T) {
 				host := newContinuedHost(h)
 				host.retries = true
 				host.pending.Store(tc.pending)
-				c := NewWithFeatures(host, nil, nil, h.PushRoutine, fakeWaits{}.wired())
+				c := NewWithFeatures(host, nil, nil, h.PushRoutine,
+					fakeWaits{}.wired(),
+					WithModels(host.Models),
+					WithRuntimeCallbacks(host.Muted, host.PublishSessions, host.SnapshotOld, host.LoadWork, host.WorkEntry, host.TransientTriageOn, host.RetargetFormerMainTask),
+				)
 				c.sched.Loaded = true
 				c.sched.Runs = []ScheduleRun{{ID: overtakenRunID, Kind: "followup", RefID: "fu_once", At: at, Of: at, MachineID: "mac",
 					SessionID: "chat-once", Phase: assistantwire.ScheduleUnconfirmed, Status: RunFailed, Error: "unconfirmed"}}

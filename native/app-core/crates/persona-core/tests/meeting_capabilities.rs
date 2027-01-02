@@ -133,6 +133,36 @@ mod echo {
     }
 
     #[test]
+    fn both_field_orders_validate_the_whole_window_and_reset_pair_hits() {
+        let line = r#""line":{"start":1,"end":2,"text":"ABCDEF"}"#;
+        for repeats in [1, 2, 31, 64, 256] {
+            let mut spans = vec![json!({"start":1, "end":2, "text":"abcabc"}); repeats];
+            for (text, expected) in [("def", Some(false)), ("Ａbcd", Some(true)), ("later", None)] {
+                spans.push(json!({"start":1, "end":2, "text":text}));
+                if expected.is_none() {
+                    spans.last_mut().unwrap()["start"] = Value::Null;
+                }
+                let list = format!(r#""spans":{}"#, json!(spans));
+                for input in [format!("{{{line},{list}}}"), format!("{{{list},{line}}}")] {
+                    if let Some(want) = expected {
+                        assert_eq!(project_json(&input).unwrap(), json!({"echo":want}).to_string());
+                    } else {
+                        assert_eq!(project_json(&input).unwrap_err(), "meeting_echo: invalid input");
+                    }
+                }
+            }
+        }
+        for fields in [
+            format!("{line},{line}"),
+            format!(r#""spans":[],"spans":[],{line}"#),
+            format!(r#""spans":[],{line},"future":true"#),
+            format!(r#"{line},"spans":[],{line}"#),
+        ] {
+            assert!(project_json(&format!("{{{fields}}}")).is_err());
+        }
+    }
+
+    #[test]
     fn reject_bad_or_nonfinite_times_including_after_a_match() {
         let valid = r#"{"start":0,"end":1,"text":"a"}"#;
         for bad in ["NaN", "-Infinity", "1e400", "-1e400", "null", "true", r#""1""#] {
@@ -202,6 +232,27 @@ fn shared_problems_from_job_or_hub() {
         r#"["problem","a"]"#,
     ] {
         assert!(project(bad).is_err(), "{bad}");
+    }
+}
+
+#[cfg(feature = "status-replay")]
+#[test]
+fn escaped_codes_and_expanded_notices_round_trip() {
+    let project = meeting_transcription_problems::project_json;
+    for key in ["problem", "extension_code"] {
+        let input = format!(r#"{{"{key}":"upstream\u005fbusy"}}"#);
+        assert_eq!(project(&input).unwrap(), r#"{"problem":"upstream_busy","kind":"busy"}"#);
+    }
+    for n in [0, 1, 63, 128, 4096] {
+        let code = "\0\n\"🦀".repeat(n);
+        assert_eq!(
+            read(project, &json!({"problem":code})),
+            json!({"problem":code,"kind":null})
+        );
+        assert_eq!(
+            read(project, &json!({"extension_code":code})),
+            json!({"problem":"upstream_failed","kind":"failed"})
+        );
     }
 }
 

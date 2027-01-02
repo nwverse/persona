@@ -706,6 +706,7 @@ go server/internal/assistant/todocategory core
 go server/internal/assistant/tododir core
 go server/internal/assistant/todohandoff core
 go server/internal/assistant/todolist core
+go server/internal/assistant/todolist/integration core
 go server/internal/assistant/tonecard core
 go server/internal/assistant/tonecard/tonecardadapt core
 go server/internal/assistant/tonecardstore core
@@ -963,6 +964,7 @@ go server/internal/hub/machinecards/trust core
 go server/internal/hub/machineremove core
 go server/internal/hub/peercount core
 go server/internal/hub/personas core
+go server/internal/hub/phonewrite/phonewritestore core
 go server/internal/hub/previeworigin core
 go server/internal/hub/publicshare core
 go server/internal/hub/push core

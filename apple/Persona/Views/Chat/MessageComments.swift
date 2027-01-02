@@ -1,5 +1,325 @@
 import Foundation
 
+/// Where an inline message comment points inside a transcript message, so the annotated span stays highlighted in place
+/// and tapping its composer chip can jump back to the message. Optional on `MessageComment` for full backward
+/// compatibility with existing drafts and sent comment blocks.
+nonisolated struct TextAnchor: Codable, Hashable, Sendable {
+    var itemID: String
+    var partIndex: Int?
+    var version: Int = 1
+    var utf16Start: Int
+    var utf16Length: Int
+    var before: String = ""
+    var exact: String
+}
+
+nonisolated extension TextAnchor {
+    /// Maximum UTF-16 units of preceding context stored in `before` for resilient re-anchoring.
+    static let maxBeforeUnits = 24
+
+    /// Captures a `TextAnchor` for `utf16Range` inside `text` (already cleaned of layout-only room characters).
+    static func capture(
+        itemID: String,
+        partIndex: Int? = nil,
+        in text: String,
+        utf16Range: NSRange,
+        version: Int = 1
+    ) -> TextAnchor? {
+        guard !itemID.isEmpty, utf16Range.location >= 0, utf16Range.length > 0 else { return nil }
+        let ns = text as NSString
+        guard NSMaxRange(utf16Range) <= ns.length else { return nil }
+        let rawExact = ns.substring(with: utf16Range)
+        let exact = rawExact.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !exact.isEmpty else { return nil }
+
+        // Adjust start/length to match trimmed `exact` so leading/trailing whitespace does not skew offsets.
+        var start = utf16Range.location
+        var length = utf16Range.length
+        let inner = (rawExact as NSString).range(of: exact)
+        if inner.location != NSNotFound {
+            start += inner.location
+            length = inner.length
+        }
+
+        let beforeLen = min(start, maxBeforeUnits)
+        var beforeStart = start - beforeLen
+        if beforeStart > 0, beforeStart < ns.length,
+           UTF16.isTrailSurrogate(ns.character(at: beforeStart)) {
+            beforeStart += 1
+        }
+        let before = ns.substring(with: NSRange(location: beforeStart, length: max(0, start - beforeStart)))
+        return TextAnchor(
+            itemID: itemID,
+            partIndex: partIndex,
+            version: version,
+            utf16Start: start,
+            utf16Length: length,
+            before: before,
+            exact: exact
+        )
+    }
+
+    /// Resolves this anchor inside a complete message text using the stored UTF-16 offset first, then falling back to
+    /// `before + exact` context matching and nearest-offset matching.
+    func resolve(in fullText: String) -> NSRange? {
+        guard !exact.isEmpty, !fullText.isEmpty else { return nil }
+        let (clean, map) = Self.cleanWithIndexMap(fullText)
+        let cleanNS = clean as NSString
+        let cleanExact = Self.cleanString(exact)
+        guard !cleanExact.isEmpty else { return nil }
+        let exactLen = (cleanExact as NSString).length
+
+        // 1. Direct UTF-16 offset match.
+        if utf16Start >= 0, utf16Start + exactLen <= cleanNS.length {
+            let direct = NSRange(location: utf16Start, length: exactLen)
+            if cleanNS.substring(with: direct) == cleanExact {
+                return Self.mapBack(direct, using: map, originalLength: (fullText as NSString).length)
+            }
+        }
+
+        // 2. Context-assisted search (`before` suffix match, then nearest to `utf16Start`).
+        let hits = Self.allOccurrences(of: cleanExact, in: cleanNS)
+        guard !hits.isEmpty else { return nil }
+        let cleanBefore = Self.cleanString(before)
+        if !cleanBefore.isEmpty {
+            let scored = hits.map { hit -> (range: NSRange, score: Int, distance: Int) in
+                let score = Self.beforeMatchScore(before: cleanBefore, in: cleanNS, at: hit.location)
+                return (hit, score, abs(hit.location - utf16Start))
+            }
+            if let best = scored.max(by: { a, b in
+                if a.score != b.score { return a.score < b.score }
+                return a.distance > b.distance
+            }), best.score > 0 {
+                return Self.mapBack(best.range, using: map, originalLength: (fullText as NSString).length)
+            }
+        }
+
+        // 3. Nearest occurrence to stored `utf16Start`.
+        let nearest = hits.min(by: { abs($0.location - utf16Start) < abs($1.location - utf16Start) })!
+        return Self.mapBack(nearest, using: map, originalLength: (fullText as NSString).length)
+    }
+
+    /// Resolves highlight UTF-16 ranges inside a single rendered text block (such as one MarkdownUI paragraph or heading,
+    /// or a plain user bubble). Disambiguates repeated words across blocks using `before` context so only the intended
+    /// block highlights, and supports multi-paragraph selections split across blocks.
+    func resolveRanges(inBlock blockText: String) -> [NSRange] {
+        guard !exact.isEmpty, !blockText.isEmpty else { return [] }
+        let (clean, map) = Self.cleanWithIndexMap(blockText)
+        let cleanNS = clean as NSString
+        let origLen = (blockText as NSString).length
+        let cleanExact = Self.cleanString(exact)
+        guard !cleanExact.isEmpty else { return [] }
+        let cleanBefore = Self.cleanString(before)
+
+        // Single-block selection (no internal newline, or the whole multi-line exact is inside this block).
+        // Strip a leading `ReplyText` list marker (`•\t`, `◦\t`, `▪\t`, `1.\t`) when matching against a MarkdownUI
+        // list-item block whose `DrawnWords.text` excludes the bullet/number icon.
+        let needle = Self.stripLeadingListMarker(cleanExact)
+        let hits = Self.allOccurrences(of: needle, in: cleanNS)
+        if !hits.isEmpty {
+            let rawBeforeTail = cleanBefore.components(separatedBy: "\n").last ?? ""
+            let beforeTail = Self.stripLeadingListMarker(rawBeforeTail)
+            if !beforeTail.isEmpty {
+                // Disambiguate using text immediately preceding the selection within the same paragraph.
+                let minRequired = min((beforeTail as NSString).length, 3)
+                var best: (range: NSRange, score: Int, distance: Int)?
+                for hit in hits {
+                    let score = Self.beforeMatchScore(before: beforeTail, in: cleanNS, at: hit.location)
+                    let fullLinePrefix = hit.location > 0 && score == hit.location
+                    guard score >= minRequired || fullLinePrefix else { continue }
+                    let dist = abs(hit.location - utf16Start)
+                    if let cur = best {
+                        if score > cur.score || (score == cur.score && dist < cur.distance) {
+                            best = (hit, score, dist)
+                        }
+                    } else {
+                        best = (hit, score, dist)
+                    }
+                }
+                if let best {
+                    return [Self.mapBack(best.range, using: map, originalLength: origLen)]
+                }
+                // Check direct offset fallback when this block IS the entire message (e.g. minor formatting drift in `before`).
+                let exactLen = (needle as NSString).length
+                if utf16Start >= 0, utf16Start + exactLen <= cleanNS.length,
+                   cleanNS.substring(with: NSRange(location: utf16Start, length: exactLen)) == needle {
+                    return [Self.mapBack(NSRange(location: utf16Start, length: exactLen), using: map, originalLength: origLen)]
+                }
+                return []
+            }
+
+            // `beforeTail` is empty: selection started at the beginning of the message, a list item, or right after `\n`.
+            if cleanBefore.isEmpty || rawBeforeTail != beforeTail {
+                if let zeroHit = hits.first(where: { $0.location == 0 }) {
+                    return [Self.mapBack(zeroHit, using: map, originalLength: origLen)]
+                }
+            } else {
+                // Selection began at the start of a line/paragraph after `\n`.
+                if let lineStartHit = hits.first(where: { hit in
+                    hit.location == 0 || cleanNS.character(at: hit.location - 1) == 0x0A
+                }) {
+                    return [Self.mapBack(lineStartHit, using: map, originalLength: origLen)]
+                }
+            }
+            let nearest = hits.min(by: { abs($0.location - utf16Start) < abs($1.location - utf16Start) })!
+            return [Self.mapBack(nearest, using: map, originalLength: origLen)]
+        }
+
+        // Cross-block multi-line selection: match individual non-empty line segments against this block.
+        guard cleanExact.contains("\n") else { return [] }
+        let segments = cleanExact
+            .components(separatedBy: "\n")
+            .map { Self.stripLeadingListMarker($0.trimmingCharacters(in: .whitespaces)) }
+            .filter { !$0.isEmpty }
+        guard segments.count > 1 else { return [] }
+
+        var matched: [NSRange] = []
+        let beforeTail = Self.stripLeadingListMarker(cleanBefore.components(separatedBy: "\n").last ?? "")
+        for (idx, seg) in segments.enumerated() {
+            let segHits = Self.allOccurrences(of: seg, in: cleanNS)
+            guard !segHits.isEmpty else { continue }
+            if idx == 0 {
+                // First segment must sit at the end of this block or match `beforeTail`.
+                if let hit = segHits.first(where: { NSMaxRange($0) == cleanNS.length
+                    || (!beforeTail.isEmpty && Self.beforeMatchScore(before: beforeTail, in: cleanNS, at: $0.location) >= min((beforeTail as NSString).length, 3)) }) {
+                    matched.append(Self.mapBack(hit, using: map, originalLength: origLen))
+                }
+            } else if idx == segments.count - 1 {
+                // Last segment must sit at the start of this block.
+                if let hit = segHits.first(where: { $0.location == 0 }) {
+                    matched.append(Self.mapBack(hit, using: map, originalLength: origLen))
+                }
+            } else {
+                // Interior paragraph fully covered by the selection.
+                if clean.trimmingCharacters(in: .whitespaces) == seg, let hit = segHits.first {
+                    matched.append(Self.mapBack(hit, using: map, originalLength: origLen))
+                }
+            }
+        }
+        return matched
+    }
+
+    /// Strips a leading `ReplyText` list marker (`•\t`, `◦\t`, `▪\t`, or `1.\t` / `1)\t`) so anchors captured from
+    /// `LiftUITextView` match MarkdownUI list-item blocks whose `DrawnWords.text` excludes the bullet/number icon.
+    private static func stripLeadingListMarker(_ s: String) -> String {
+        guard let tab = s.firstIndex(of: "\t") else { return s }
+        let prefix = s[..<tab]
+        if prefix == "•" || prefix == "◦" || prefix == "▪" {
+            return String(s[s.index(after: tab)...])
+        }
+        if prefix.count >= 2, (prefix.last == "." || prefix.last == ")"),
+           prefix.dropLast().allSatisfy({ $0.isASCII && $0.isNumber }) {
+            return String(s[s.index(after: tab)...])
+        }
+        return s
+    }
+
+    /// Strips layout-only room markers (`InlineCodeGap.thin` `\u{2009}`, legacy `\u{200A}`, `PersonRefs.pillMark`
+    /// `\u{2007}\u{2007}\u{2060}`, `PathMarkdown.mark` `\u{2007}\u{2007}`, and legacy `\u{2000}\u{2006}`) while
+    /// preserving a UTF-16 index mapping back to the original string.
+    private static func cleanWithIndexMap(_ s: String) -> (clean: String, map: [Int]) {
+        let units = Array(s.utf16)
+        var out: [UInt16] = []
+        var map: [Int] = []
+        out.reserveCapacity(units.count)
+        map.reserveCapacity(units.count)
+        var i = 0
+        while i < units.count {
+            let u = units[i]
+            // InlineCodeGap.thin (\u{2009}) and legacy hair space (\u{200A}).
+            if u == 0x2009 || u == 0x200A {
+                i += 1
+                continue
+            }
+            // PersonRefs.pillMark (\u{2007}\u{2007}\u{2060}) and PathMarkdown.mark (\u{2007}\u{2007}).
+            if u == 0x2007, i + 1 < units.count, units[i + 1] == 0x2007 {
+                if i + 2 < units.count, units[i + 2] == 0x2060 {
+                    i += 3
+                } else {
+                    i += 2
+                }
+                continue
+            }
+            // Legacy file-icon mark (\u{2000}\u{2006}).
+            if u == 0x2000, i + 1 < units.count, units[i + 1] == 0x2006 {
+                i += 2
+                continue
+            }
+            out.append(u)
+            map.append(i)
+            i += 1
+        }
+        return (String(decoding: out, as: UTF16.self), map)
+    }
+
+    private static func cleanString(_ s: String) -> String {
+        cleanWithIndexMap(s).clean
+    }
+
+    private static func mapBack(_ range: NSRange, using map: [Int], originalLength: Int) -> NSRange {
+        guard range.length > 0, range.location >= 0, NSMaxRange(range) <= map.count else {
+            return NSRange(location: 0, length: 0)
+        }
+        let start = map[range.location]
+        let last = map[NSMaxRange(range) - 1]
+        let end = min(last + 1, originalLength)
+        return NSRange(location: start, length: max(0, end - start))
+    }
+
+    private static func allOccurrences(of needle: String, in haystack: NSString) -> [NSRange] {
+        var out: [NSRange] = []
+        var search = NSRange(location: 0, length: haystack.length)
+        while search.length > 0 {
+            let found = haystack.range(of: needle, options: [], range: search)
+            guard found.location != NSNotFound else { break }
+            out.append(found)
+            let next = found.location + max(1, found.length)
+            search = NSRange(location: next, length: max(0, haystack.length - next))
+        }
+        return out
+    }
+
+    /// Counts how many trailing UTF-16 units of `before` match immediately before `location` in `text`.
+    private static func beforeMatchScore(before: String, in text: NSString, at location: Int) -> Int {
+        let bNS = before as NSString
+        let maxCheck = min(bNS.length, location)
+        guard maxCheck > 0 else { return 0 }
+        var matched = 0
+        while matched < maxCheck {
+            let bChar = bNS.character(at: bNS.length - 1 - matched)
+            let tChar = text.character(at: location - 1 - matched)
+            if bChar != tChar { break }
+            matched += 1
+        }
+        return matched
+    }
+}
+
+/// Resolves and merges highlight UTF-16 ranges for all anchored comments touching a text block.
+nonisolated enum InlineCommentHighlight {
+    static func ranges(for anchors: [TextAnchor], in blockText: String) -> [NSRange] {
+        guard !anchors.isEmpty, !blockText.isEmpty else { return [] }
+        var raw: [NSRange] = []
+        for anchor in anchors {
+            raw.append(contentsOf: anchor.resolveRanges(inBlock: blockText))
+        }
+        guard !raw.isEmpty else { return [] }
+        let sorted = raw.filter { $0.length > 0 }.sorted {
+            if $0.location != $1.location { return $0.location < $1.location }
+            return $0.length < $1.length
+        }
+        var merged: [NSRange] = []
+        for r in sorted {
+            if let last = merged.last, r.location <= NSMaxRange(last) {
+                merged[merged.count - 1] = NSUnionRange(last, r)
+            } else {
+                merged.append(r)
+            }
+        }
+        return merged
+    }
+}
+
 /// A comment that leads a message as a `> ` block (docs/protocol/protocol.md「Quote and comment blocks at the start of
 /// messages」, the web's `lib/comments.ts` and `lib/drafts.ts`): the words picked in a message, lines of a file or a diff
 /// (a review, #151), or an element of a dev server's page (#150), each with the reader's note. The blocks are text the
@@ -48,12 +368,14 @@ nonisolated struct MessageComment: Codable, Sendable, Identifiable {
     var note: String
     var code: Code?
     var element: Element?
+    /// Where the picked words sit in the source message (nil for legacy drafts, code/element comments, and parsed blocks).
+    var anchor: TextAnchor? = nil
 }
 
 nonisolated extension MessageComment: Hashable {
     /// The same comment whatever card it sits on.
     static func == (a: Self, b: Self) -> Bool {
-        a.quoted == b.quoted && a.note == b.note && a.code == b.code && a.element == b.element
+        a.quoted == b.quoted && a.note == b.note && a.code == b.code && a.element == b.element && a.anchor == b.anchor
     }
 
     func hash(into h: inout Hasher) {
@@ -61,6 +383,7 @@ nonisolated extension MessageComment: Hashable {
         h.combine(note)
         h.combine(code)
         h.combine(element)
+        h.combine(anchor)
     }
 }
 

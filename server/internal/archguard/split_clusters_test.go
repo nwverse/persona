@@ -592,6 +592,15 @@ var movedClusters = []struct {
 		"MarkSpaceSynced", "SpaceNodeSync", "SpaceDocHistory",
 		"ProvisionalSpaces", "RotateSpaceEpoch",
 	}},
+	// Phone write queue persistence (#34788, #53461): extracted out of internal/db onto db.Executor /
+	// db.NewExecutor(d) and removed from hub.Store.
+	{"db", "hub/phonewrite/phonewritestore", []string{"phone_write_queue.go"}, []string{
+		"PhoneWritePendingLimit", "PhoneWriteHistoryLimit", "PhoneWriteArgsLimit",
+		"PhoneWriteResultLimit", "PhoneWriteRetention",
+		"ErrPhoneWriteQueueFull", "PhoneWrite",
+		"FindQueuedPhoneWrite", "EnqueuePhoneWrite", "PhoneWrites", "QueuedPhoneWrites",
+		"ClaimPhoneWrite", "FinishPhoneWrite", "CancelPhoneWrite", "RecoverPhoneWrites",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

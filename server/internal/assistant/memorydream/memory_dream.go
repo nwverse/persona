@@ -722,7 +722,7 @@ func (c *Component) filterMemoryDreamSources(ctx context.Context, status *assist
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	visibility := sync.OnceValues(func() (*assistantwire.InboxVisibilityConfig, error) {
-		inbox, err := c.host.InboxConfig(ctx, false)
+		inbox, err := c.inboxConfig(ctx, false)
 		return inbox.Visibility, err
 	})
 	devices := sync.OnceValue(func() []assistantwire.Device { return c.host.DeviceList(ctx) })
@@ -747,7 +747,7 @@ func (c *Component) filterMemoryDreamSources(ctx context.Context, status *assist
 		if !known || space != "" {
 			return false
 		}
-		noted, err := c.host.ReadNotedSpaces(ctx, []string{id})
+		noted, err := c.readNotedSpaces(ctx, []string{id})
 		if err != nil || noted[id] != "" {
 			return false
 		}

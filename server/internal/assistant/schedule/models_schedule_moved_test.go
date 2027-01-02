@@ -88,18 +88,18 @@ func TestModelUsesAreReadOnlyAndIgnoreDeprecatedOverrides(t *testing.T) {
 	for _, id := range ids {
 		old := assistantwire.ModelBinding{Provider: "launcher.deprecated", Model: "deprecated", Effort: "low"}
 		setModel(t, s, id, old)
-		b, err := s.host.Models().ResolveModel(ctx, id)
+		b, err := s.modelsComp().ResolveModel(ctx, id)
 		if err != nil || b != bindings[models.ModelCategoryID(id)] {
 			t.Fatalf("%s did not follow its category: %+v %v", id, b, err)
 		}
-		p, err := s.host.Models().ModelPurpose(ctx, id, s.host.Models().ModelProviders(ctx))
+		p, err := s.modelsComp().ModelPurpose(ctx, id, s.modelsComp().ModelProviders(ctx))
 		if err != nil || len(p.Fields) != 0 || p.Override != (assistantwire.ModelBinding{}) || p.CategoryID != models.ModelCategoryID(id) {
 			t.Fatalf("%s exposed an editable use: %+v %v", id, p, err)
 		}
 		if r := modelRequestSM(s, "PATCH", id, `{"revision":1,"model":"another"}`); r.Code != http.StatusBadRequest {
 			t.Fatalf("%s accepted an individual override: %d %s", id, r.Code, r.Body.String())
 		}
-		stored, err := s.host.Models().ModelRecord(ctx, id)
+		stored, err := s.modelsComp().ModelRecord(ctx, id)
 		if err != nil || stored.Binding != old {
 			t.Fatalf("deprecated record was destroyed: %+v %v", stored, err)
 		}
@@ -121,7 +121,7 @@ func TestATaskCanOverrideMainChatAndOtherTasksFollowIt(t *testing.T) {
 	if err := s.host.Store().PutSetting(ctx, models.ModelKey("task.job"), dormant); err != nil {
 		t.Fatal(err)
 	}
-	if b, err := s.host.Models().ResolveModel(ctx, "task.job"); err != nil || b != main {
+	if b, err := s.modelsComp().ResolveModel(ctx, "task.job"); err != nil || b != main {
 		t.Fatalf("the dormant record came back: %+v %v", b, err)
 	}
 	p := purposeOfSM(t, s, "task.job")
@@ -137,13 +137,13 @@ func TestATaskCanOverrideMainChatAndOtherTasksFollowIt(t *testing.T) {
 	if r := modelRequestSM(s, "PATCH", "task.job", `{"revision":0,"provider":"launcher.cheap","model":"cheap-model","effort":"low"}`); r.Code != http.StatusOK {
 		t.Fatalf("%d %s", r.Code, r.Body.String())
 	}
-	if b, err := s.host.Models().ResolveModel(ctx, "task.job"); err != nil || b != (assistantwire.ModelBinding{Provider: "launcher.cheap", Model: "cheap-model", Effort: "low"}) {
+	if b, err := s.modelsComp().ResolveModel(ctx, "task.job"); err != nil || b != (assistantwire.ModelBinding{Provider: "launcher.cheap", Model: "cheap-model", Effort: "low"}) {
 		t.Fatalf("the task's override did not apply: %+v %v", b, err)
 	}
-	if b, _ := s.host.Models().ResolveModel(ctx, "task.other"); b != main {
+	if b, _ := s.modelsComp().ResolveModel(ctx, "task.other"); b != main {
 		t.Fatalf("another task followed the first one's override: %+v", b)
 	}
-	if b, _ := s.host.Models().ResolveModel(ctx, "assistant"); b != main {
+	if b, _ := s.modelsComp().ResolveModel(ctx, "assistant"); b != main {
 		t.Fatalf("Main chat changed: %+v", b)
 	}
 	var old models.ModelRecord
@@ -158,7 +158,7 @@ func TestATaskCanOverrideMainChatAndOtherTasksFollowIt(t *testing.T) {
 	if r := modelRequestSM(s, "PATCH", "task.job", `{"revision":1,"provider":null,"model":null,"effort":null}`); r.Code != http.StatusOK {
 		t.Fatalf("%d %s", r.Code, r.Body.String())
 	}
-	if b, err := s.host.Models().ResolveModel(ctx, "task.job"); err != nil || b != main {
+	if b, err := s.modelsComp().ResolveModel(ctx, "task.job"); err != nil || b != main {
 		t.Fatalf("clearing did not return to Main chat: %+v %v", b, err)
 	}
 	// The schedule tools' sparse fields: a launcher alone takes that launcher's default model, and "" clears.
@@ -166,7 +166,7 @@ func TestATaskCanOverrideMainChatAndOtherTasksFollowIt(t *testing.T) {
 	if err := s.SetTaskModel(ctx, "other", text("cheap"), nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if b, _ := s.host.Models().ResolveModel(ctx, "task.other"); b.Provider != "launcher.cheap" || b.Model != "" || b.Effort != "" {
+	if b, _ := s.modelsComp().ResolveModel(ctx, "task.other"); b.Provider != "launcher.cheap" || b.Model != "" || b.Effort != "" {
 		t.Fatalf("tool launcher: %+v", b)
 	}
 	if err := s.SetTaskModel(ctx, "other", text("no-such-launcher"), nil, nil); err == nil {
@@ -175,7 +175,7 @@ func TestATaskCanOverrideMainChatAndOtherTasksFollowIt(t *testing.T) {
 	if err := s.SetTaskModel(ctx, "other", text(""), nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if b, _ := s.host.Models().ResolveModel(ctx, "task.other"); b != main {
+	if b, _ := s.modelsComp().ResolveModel(ctx, "task.other"); b != main {
 		t.Fatalf("tool clear: %+v", b)
 	}
 	// A model alone pins the launcher the task runs on now, so a later Main chat change cannot pair it with another
@@ -183,18 +183,18 @@ func TestATaskCanOverrideMainChatAndOtherTasksFollowIt(t *testing.T) {
 	if err := s.SetTaskModel(ctx, "other", nil, text("pinned-model"), nil); err != nil {
 		t.Fatal(err)
 	}
-	if b, _ := s.host.Models().ResolveModel(ctx, "task.other"); b.Provider != "launcher.claude" || b.Model != "pinned-model" {
+	if b, _ := s.modelsComp().ResolveModel(ctx, "task.other"); b.Provider != "launcher.claude" || b.Model != "pinned-model" {
 		t.Fatalf("model-only did not pin its launcher: %+v", b)
 	}
 	later := assistantwire.ModelBinding{Provider: "launcher.cheap", Model: "cheap-default"}
 	setModel(t, s, "assistant", later)
-	if b, _ := s.host.Models().ResolveModel(ctx, "task.other"); b.Provider != "launcher.claude" || b.Model != "pinned-model" {
+	if b, _ := s.modelsComp().ResolveModel(ctx, "task.other"); b.Provider != "launcher.claude" || b.Model != "pinned-model" {
 		t.Fatalf("a later Main chat change moved the task: %+v", b)
 	}
 	if err := s.SetTaskModel(ctx, "other", text(""), nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if b, _ := s.host.Models().ResolveModel(ctx, "task.other"); b != later {
+	if b, _ := s.modelsComp().ResolveModel(ctx, "task.other"); b != later {
 		t.Fatalf("clearing after the pin: %+v", b)
 	}
 }
@@ -203,7 +203,7 @@ func TestATaskCanOverrideMainChatAndOtherTasksFollowIt(t *testing.T) {
 // stays when something uses it or a computer would not get the provider in its place.
 func TestImportHideCheck(t *testing.T) {
 	laptop := []proto.Launcher{{Name: "acc", BaseURL: "https://a.example.com", Model: "a1"}}
-	lang := func(s *Component) i18n.Lang { return s.host.Models().RequestCtxLang(context.Background()) }
+	lang := func(s *Component) i18n.Lang { return s.modelsComp().RequestCtxLang(context.Background()) }
 	cases := []struct {
 		name   string
 		rc     map[string][]proto.Launcher
@@ -217,7 +217,7 @@ func TestImportHideCheck(t *testing.T) {
 			rc:   map[string][]proto.Launcher{"m1": laptop},
 			setup: func(t *testing.T, s *Component) {
 				addScheduledTaskSM(t, s, Task{ID: "t1", Title: "Nightly check", Prompt: "x", Repeat: RepeatDaily, Time: "09:00", Enabled: true})
-				if err := s.host.Models().SaveModelRecord(context.Background(), "task.t1", 0, assistantwire.ModelBinding{Provider: "launcher.acc"}); err != nil {
+				if err := s.modelsComp().SaveModelRecord(context.Background(), "task.t1", 0, assistantwire.ModelBinding{Provider: "launcher.acc"}); err != nil {
 					t.Fatal(err)
 				}
 			},
@@ -244,7 +244,7 @@ func TestImportHideCheck(t *testing.T) {
 				t.Fatalf("preview %+v, want %+v", got, preview)
 			}
 			ctx := context.Background()
-			before, hiddenBefore := importWatchedSM(t, s), s.host.Models().HiddenLaunchers(ctx)
+			before, hiddenBefore := importWatchedSM(t, s), s.modelsComp().HiddenLaunchers(ctx)
 			res := importAnswerSM(t, mux, `{"machine":"m1","providers":["acc"],"hide_aliases":true}`)
 			wantHidden, wantKept := []string{}, []models.ImportSource{}
 			switch want.Hide {
@@ -256,7 +256,7 @@ func TestImportHideCheck(t *testing.T) {
 			if !slices.Equal(res.Hidden, wantHidden) || !reflect.DeepEqual(res.Kept, wantKept) {
 				t.Fatalf("hidden %v kept %+v, want %v %+v", res.Hidden, res.Kept, wantHidden, wantKept)
 			}
-			if hidden := s.host.Models().HiddenLaunchers(ctx); !slices.Equal(hidden, append(hiddenBefore, wantHidden...)) {
+			if hidden := s.modelsComp().HiddenLaunchers(ctx); !slices.Equal(hidden, append(hiddenBefore, wantHidden...)) {
 				t.Fatalf("launchers.hidden %v", hidden)
 			}
 			if after := importWatchedSM(t, s); after != before {
@@ -271,7 +271,7 @@ func TestTraexHeadlessProfilePermission(t *testing.T) {
 	p := models.ModelProfile{ID: "sample", Name: "Sample", Purposes: map[string]assistantwire.ModelBinding{
 		"assistant": {Provider: "launcher.traex", PermissionMode: "plan"},
 	}}
-	if err := s.host.Models().CheckModelProfileForSave(t.Context(), &p, nil); err != nil {
+	if err := s.modelsComp().CheckModelProfileForSave(t.Context(), &p, nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -286,8 +286,8 @@ func TestTaskPickerDefaultDoesNotChangeAssistantPicker(t *testing.T) {
 	}
 	s := newTestServiceSM(t, f)
 	// The last successful discovery on the source computer establishes the inherited launcher's agent kind.
-	s.host.Models().ModelsConfigState().Zshrc = map[string][]proto.Launcher{"server": {{Name: "main", Source: "zshrc"}}}
-	s.host.Models().ModelsConfigState().ZshrcSync = map[string]models.LauncherSync{}
+	s.modelsComp().ModelsConfigState().Zshrc = map[string][]proto.Launcher{"server": {{Name: "main", Source: "zshrc"}}}
+	s.modelsComp().ModelsConfigState().ZshrcSync = map[string]models.LauncherSync{}
 	f.setLauncherRecoverySM(map[string]assistantwire.LauncherRecovery{
 		"remote": {WaitSeconds: 1, Fallbacks: map[string][]string{"main": {"remote"}}},
 	})
@@ -315,7 +315,7 @@ func TestTaskPickerDefaultDoesNotChangeAssistantPicker(t *testing.T) {
 			}
 		}
 	}
-	if got, err := s.host.Models().ResolveModel(context.Background(), "assistant"); err != nil || got != main {
+	if got, err := s.modelsComp().ResolveModel(context.Background(), "assistant"); err != nil || got != main {
 		t.Fatalf("picker changed the assistant configuration: %+v %v", got, err)
 	}
 }

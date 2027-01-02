@@ -13,8 +13,8 @@ import (
 // originBlocked is the style pass's fail-closed source isolation: the session must be on the owner's own
 // assistant computer and positively verified as personal, not a guest's, an extension's or a Lark agent's, in no
 // space, not Just me, with no info tag pending, no excluded Inbox item as its origin, no to-do tied to it in a
-// space or isolated, and no sensitive conversation category. The machine/personal-space composition lives here;
-// the Inbox, information-category and to-do visibility rules are other owners' results from the Host.
+// space or isolated, and no sensitive conversation category. The machine/personal-space composition and collaborator
+// reads live here; only the remaining root-owned space lookup crosses the Host.
 func (c *Component) originBlocked(
 	ctx context.Context,
 	b Binding,
@@ -26,7 +26,7 @@ func (c *Component) originBlocked(
 	if !b.same(machine, cfgMachine) {
 		return true
 	}
-	guest, kind, ref, untrusted, waiting, inboxExcluded := c.host.OriginRecord(ctx, session, vis)
+	guest, kind, ref, untrusted, waiting, inboxExcluded := c.originRecord(ctx, session, vis)
 	if guest {
 		return true
 	}
@@ -51,7 +51,7 @@ func (c *Component) originBlocked(
 		}
 		verifiedPersonal = true
 	}
-	noted, notedErr := c.host.ReadNotedSpaces(ctx, []string{session})
+	noted, notedErr := c.readNotedSpaces(ctx, []string{session})
 	if notedErr != nil {
 		return true
 	}
@@ -72,7 +72,7 @@ func (c *Component) originBlocked(
 		if c.justMeNow(mid, session) {
 			return true
 		}
-		if row, ok, offline, deletedSpace, deleted, delErr := c.host.OriginMachineRow(ctx, mid, session); ok {
+		if row, ok, offline, deletedSpace, deleted, delErr := c.originMachineRow(ctx, mid, session); ok {
 			if spaceOf(row) != "" || runSpace(row) != "" {
 				return true
 			}
@@ -80,7 +80,7 @@ func (c *Component) originBlocked(
 				!(row.Status == proto.StatusOffline && row.Space == "" && row.Cwd == "") {
 				verifiedPersonal = true
 			}
-			// The root skipped the deletion read because the row already named a space; that branch returned
+			// originMachineRow skipped the deletion read when the row already named a space; that branch returned
 			// above, so here delErr/deleted carry the real record.
 			if delErr != nil || (deleted && deletedSpace != "") {
 				return true
@@ -106,7 +106,7 @@ func (c *Component) originBlocked(
 		// Fail closed whenever no authoritative source confirms personal space "".
 		return true
 	}
-	categoriesBlocked, todoSpace, todosBlocked, err := c.host.OriginPolicy(ctx, session)
+	categoriesBlocked, todoSpace, todosBlocked, err := c.originPolicy(ctx, session)
 	if err != nil {
 		return true
 	}

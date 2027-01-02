@@ -38,12 +38,14 @@ type countedStart struct {
 }
 
 // StartEnded handles the old health notification as well as negotiated node
-// results. Only the latter transfer model accounting from the Hub.
-func (c *Component) StartEnded(ctx context.Context, r assistantwire.StartEnded) {
+// results. Only the latter transfer model accounting from the Hub. It reports
+// whether a completed successful start was accepted, so the caller can run
+// post-start side effects such as desktop session naming.
+func (c *Component) StartEnded(ctx context.Context, r assistantwire.StartEnded) bool {
 	if result := r.Result; result != nil {
 		r.Launcher = cmp.Or(result.Launcher, r.Launcher)
 		if strings.HasPrefix(r.Code, "work_") || r.Code == proto.CodeResumeUnknown || !c.claimStartReport(ctx, r) {
-			return
+			return false
 		}
 		if r.OK && result.Starting {
 			// The terminal row may have arrived before the acknowledgement.
@@ -51,21 +53,19 @@ func (c *Component) StartEnded(ctx context.Context, r assistantwire.StartEnded) 
 			if row, ok := c.host.NodeSession(r.MachineID, string(result.SessionID)); ok && !row.Starting {
 				c.FollowStarts(ctx, assistantwire.DeviceSessions{MachineID: r.MachineID, Sessions: []proto.Session{row}})
 			}
-			return
+			return false
 		}
 	}
 	launcher := cmp.Or(r.Launcher, "claude")
 	if !r.OK {
 		c.recordStartFailure(ctx, r.MachineID, launcher, r.Error, startfailure.ObserveAppStart(r))
-		return
-	}
-	if r.Started != nil {
-		c.host.NameDesktopStart(r.MachineID, *r.Started)
+		return false
 	}
 	c.RecordStartSuccess(ctx, r.MachineID, launcher)
 	if r.Result != nil && r.SessionID == "" && r.Result.SessionID != "" {
 		c.startModelUsed(ctx, r.MachineID, launcher, r.Result)
 	}
+	return true
 }
 
 // claimStartReport claims one dispatch before any effects. A resume or a refused start may have

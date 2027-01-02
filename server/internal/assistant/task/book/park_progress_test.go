@@ -1,10 +1,16 @@
 package book
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/prfacts"
+	"github.com/nwverse/persona/server/internal/assistant/prwait"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -69,5 +75,106 @@ func TestParkWaitReadingSeparatesBlockerFromReviewReason(t *testing.T) {
 	p.Reason = "We could keep waiting"
 	if _, err := v.NextParkReading(p, nil, false); err == nil || !strings.Contains(err.Error(), "3 consecutive") {
 		t.Fatalf("lost report reset blocker: %v", err)
+	}
+}
+
+func TestExternalPRParkSubmittedReviewAuthorAndBotBodyFilter(t *testing.T) {
+	parkAt := time.Date(2027, 1, 2, 10, 0, 0, 0, time.UTC)
+	submittedAt := parkAt.Add(time.Minute)
+	checkedAt := parkAt.Add(2 * time.Minute)
+	held := &TaskReview{
+		Verdict:   ReviewParked,
+		WaitingOn: ParkExternalEvent,
+		At:        parkAt,
+		Evidence: &ParkEvidence{
+			Kind:    ParkExternalEvent,
+			URL:     "https://github.com/example/app/pull/12",
+			PREvent: prwait.PREventTerminalOrReview,
+		},
+	}
+
+	for _, tc := range []struct {
+		name     string
+		login    string
+		userType string
+		state    string
+		body     string
+		wake     bool
+	}{
+		{
+			name:     "PR author self-COMMENTED stays parked",
+			login:    "pr-author",
+			userType: "User",
+			state:    "COMMENTED",
+			body:     "Fixed in the latest push",
+			wake:     false,
+		},
+		{
+			name:     "bot empty-body COMMENTED stays parked",
+			login:    "personaside-bot[bot]",
+			userType: "Bot",
+			state:    "COMMENTED",
+			body:     "",
+			wake:     false,
+		},
+		{
+			name:     "bot non-empty COMMENTED wakes",
+			login:    "personaside-bot[bot]",
+			userType: "Bot",
+			state:    "COMMENTED",
+			body:     "MA Review found 1 issue(s) on current",
+			wake:     true,
+		},
+		{
+			name:     "bot CHANGES_REQUESTED wakes even with empty body",
+			login:    "personaside-bot[bot]",
+			userType: "Bot",
+			state:    "CHANGES_REQUESTED",
+			body:     "",
+			wake:     true,
+		},
+		{
+			name:     "human reviewer empty-body COMMENTED wakes",
+			login:    "reviewer",
+			userType: "User",
+			state:    "COMMENTED",
+			body:     "",
+			wake:     true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reviewsJSON := fmt.Sprintf(
+				`[{"id":52,"user":{"login":%q,"type":%q},"state":%q,"body":%q,"commit_id":"current","submitted_at":%q}]`,
+				tc.login, tc.userType, tc.state, tc.body, submittedAt.Format(time.RFC3339),
+			)
+			get := func(_ context.Context, path string, out any) error {
+				switch {
+				case path == "/repos/example/app/pulls/12":
+					return json.Unmarshal([]byte(`{"state":"open","head":{"sha":"current"},"user":{"login":"PR-Author"}}`), out)
+				case strings.HasPrefix(path, "/repos/example/app/pulls/12/reviews"):
+					return json.Unmarshal([]byte(reviewsJSON), out)
+				case strings.HasSuffix(path, "/status"):
+					return json.Unmarshal([]byte(`{"state":"success","total_count":0}`), out)
+				default:
+					return json.Unmarshal([]byte(`{"total_count":0,"check_runs":[]}`), out)
+				}
+			}
+			got, _, err := prfacts.ReadGitHubPRStatus(context.Background(), get, "example/app", 12, false)
+			if err != nil {
+				t.Fatalf("ReadGitHubPRStatus: %v", err)
+			}
+			status := stages.PRStatusFromFacts(got, "")
+			obs := ExternalPRObservation{
+				URL:       held.Evidence.URL,
+				State:     status.State,
+				CheckedAt: checkedAt,
+				HeadOID:   status.HeadOID,
+				Conflicts: status.Conflicts,
+				Review:    status.SubmittedReview,
+			}
+			if obs.ReviewWakes(held) != tc.wake || obs.Wakes(held) != tc.wake {
+				t.Fatalf("ReviewWakes=%v Wakes=%v, want %v (review=%+v)", obs.ReviewWakes(held), obs.Wakes(held), tc.wake, obs.Review)
+			}
+		})
 	}
 }

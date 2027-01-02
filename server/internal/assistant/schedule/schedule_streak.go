@@ -153,7 +153,7 @@ func (c *Component) PushStreak(t Task, count int, last ScheduleRun) bool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if last.SessionID != "" && c.host.Muted(last.MachineID, last.SessionID) {
+	if last.SessionID != "" && c.isMuted(last.MachineID, last.SessionID) {
 		return false
 	}
 	l := c.host.Lang(ctx)
