@@ -148,7 +148,7 @@ Pitfalls, unusual behavior, and the decisions made at the time (formerly in `CLA
 - Two views each contributing a `.navigation` window-toolbar item (shell sidebar button, Agents-list filter menu) have unreliable ordering. As soon as the detail page adds any toolbar item
   (space-page ⋯, machine-page ⓘ, regardless of placement), SwiftUI rearranges the entire toolbar and puts the list item before the shell item (#483, 2026-11-02).
   Put them in one `ToolbarItemGroup` for fixed order: on Mac, the shell draws the filter menu after its sidebar button (`MacShellState.agentsList`); ChatsView's own item remains iOS-only.
-  Offscreen screenshots show this ordering (`scripts/app/mac_shot.sh … -openSession <chat> -openSpaceFromChat YES`); opening the menu itself requires a real window.
+  Offscreen screenshots showed this ordering (formerly via `scripts/app/mac_shot.sh … -openSession <chat> -openSpaceFromChat YES`, removed with the native Mac app in #7228); opening the menu itself required a real window.
 - `NSGestureRecognizer` subclasses handling mouse events themselves (overriding `rightMouseDown`, etc., and changing `state` directly) do not record event position. `location(in:)` always returns (0, 0),
   the window's bottom-left corner; SwiftUI's `context.converter` converts from that value too. This placed Mac message right-click action bars at the bottom left, hidden beneath the composer (#501, 2026-11-03).
   Record `event.locationInWindow` in the event handler and override `location(in:)` to return it (`SecondaryClickRecognizer`). Unit tests must send events through `window.sendEvent(_:)`:
@@ -161,7 +161,7 @@ Pitfalls, unusual behavior, and the decisions made at the time (formerly in `CLA
   it records sdk in `LC_BUILD_VERSION` as the deployment target (`vtool -show-build` shows `sdk 15.0`), despite actually using Xcode 27's SDK; compiling the same target with `swiftc` records it correctly.
   The system grants the new appearance based on this sdk version, so 15.0 keeps the old look. Offscreen screenshots (`mac-link.sh snapshot`) miss this because they capture only content, not the window.
   After building, `scripts/app/mac-link.sh` restores the actual SDK with `vtool -set-build-version macos <minimum version> <SDK version> -replace` (both architectures for a fat binary), then signs and verifies it.
-- Mac sheets have no navigation bar, only a bottom action row (2026-11-04, #743, measured offscreen with `mac_shot.sh`). `.topBarLeading` (mapped to `.navigation` by compatibility code) does not render;
+- Mac sheets have no navigation bar, only a bottom action row (2026-11-04, #743, measured offscreen with the former `mac_shot.sh`, removed with the native Mac app in #7228). `.topBarLeading` (mapped to `.navigation` by compatibility code) does not render;
   `.confirmationAction` renders only one button. Two `ToolbarItem`s or a `ToolbarItemGroup` still show only the first, losing the other.
   For two buttons, put “Done” in `.cancellationAction` (Esc closes) and the other in `.primaryAction`; both appear at bottom right, neither as Return's default button (file viewer and “Tool output” do this).
 - After removing the system window-toolbar title on Mac (#830), pushed pages' `navigationTitle` has nowhere to appear (#855). Use `pageTitle(_:subtitle:)` on pushed pages (`navigationTitle` on iOS).
@@ -231,7 +231,7 @@ Pitfalls, unusual behavior, and the decisions made at the time (formerly in `CLA
   sometimes a strip with a divider appears beneath the title and sometimes content touches it directly; two of three captures from one build showed the strip (seen during #1243 on 2026-11-04, unrelated to that change, not investigated).
   Treating a single capture as the change's effect nearly produced a wrong conclusion.
 - Offscreen screenshots cannot show whether the issue above is fixed: list rows are redrawn separately and pasted back during capture. Previously they were clipped only to their scroll view's visible area, so rows hidden by `.clipped()` still appeared in the title-bar row.
-  They now clip to all ancestor clipping views (`clipsToBounds` / `masksToBounds`). To inspect after scrolling, use `-macSnapshotScroll <points>` (append to `mac_shot.sh`).
+  They now clip to all ancestor clipping views (`clipsToBounds` / `masksToBounds`). Historically, inspecting after scrolling used `-macSnapshotScroll <points>` via `mac_shot.sh` (both removed with the native Mac app in #7228).
   When unlocked and the terminal has screen-recording permission, `screencapture -x -o -l <window ID>` captures the demo window directly (find window ID by pid with `CGWindowListCopyWindowInfo`, filtering out the menu-bar window by dimensions),
   without computer-use tools; the instance occasionally activates and briefly takes focus.
 - After a subpage changes data, the underlying page does not automatically refetch on Mac (2026-11-04, #1433). On iOS, popping a NavigationStack reveals the underlying page again and reruns `.task` (the NavigationStack-root lesson in `ios.md`);
@@ -362,7 +362,7 @@ the same cause. Recheck scrolling, folding and layout separately with synthetic 
 
 ## Menus and glass in offscreen screenshots (2026-11-07, #1307)
 
-- **`mac_shot.sh` cannot show a menu, but a small AppKit program can**: put the SwiftUI `Menu` in an `NSHostingView`, find its
+- **The former `mac_shot.sh` (removed with the native Mac app in #7228) could not show a menu, but a small AppKit program can**: put the SwiftUI `Menu` in an `NSHostingView`, find its
   `SwiftUIPopupButton`, `performClick`, and from a `Timer` added to `RunLoop.main` in `.common` mode (the menu's tracking loop runs in
   `.eventTracking`) dump `button.menu?.items` (`title`, `subtitle`, `isSectionHeader`) and `cacheDisplay` the `NSPopupMenuWindow`'s content view to a PNG,
   then `cancelTracking()`. It works with the screen locked. That is how ultracode's menu was checked: a `Toggle`'s second `Text` becomes
