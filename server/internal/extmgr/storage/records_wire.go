@@ -68,11 +68,8 @@ func OwnerRecordPage(q url.Values, space string) (extension.RecordCollection, in
 
 // DecodeRecordWireBytes decodes a canonical base64 field bounded by limit.
 func DecodeRecordWireBytes(text string, limit int) ([]byte, error) {
-	if len(text) > base64.StdEncoding.EncodedLen(limit) {
-		return nil, extension.ErrRecordInvalid
-	}
-	data, err := base64.StdEncoding.Strict().DecodeString(text)
-	if err != nil || base64.StdEncoding.EncodeToString(data) != text || len(data) > limit {
+	data, err := decodeData(text, limit)
+	if err != nil {
 		return nil, extension.ErrRecordInvalid
 	}
 	return data, nil
