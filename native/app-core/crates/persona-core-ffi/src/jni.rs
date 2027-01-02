@@ -866,6 +866,36 @@ export_replay!(
     Java_persona_core_rustcore_NativeBridge_projectPersonaCards,
     persona_cards
 );
+#[cfg(feature = "halfclose-handoff-plan")]
+export_replay!(
+    Java_persona_core_rustcore_NativeHandoffReplay_projectPortHalfclose,
+    port_halfclose
+);
+#[cfg(feature = "halfclose-handoff-plan")]
+export_replay!(
+    Java_persona_core_rustcore_NativeHandoffReplay_projectHandoffTodoSync,
+    handoff_todo_sync
+);
+#[cfg(feature = "halfclose-handoff-plan")]
+export_replay!(
+    Java_persona_core_rustcore_NativeHandoffReplay_projectPlanSnapshot,
+    plan_snapshot
+);
+#[cfg(feature = "task-review-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeTaskReviewReplay_projectTaskRepositories,
+    task_repositories
+);
+#[cfg(feature = "task-review-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeTaskReviewReplay_projectQuestionReview,
+    question_review
+);
+#[cfg(feature = "task-review-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeTaskReviewReplay_projectRuntimePolicyRotation,
+    runtime_policy_rotation
+);
 
 #[cfg(not(feature = "release-android"))]
 #[unsafe(no_mangle)]

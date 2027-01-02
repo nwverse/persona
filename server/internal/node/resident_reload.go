@@ -312,9 +312,9 @@ func (r *ResidentReload) Resume() {
 	r.relay.Resume()
 }
 
-// Prepare is the pre-execution step of a resident reload or update. It waits, bounded by the handoff grace, for
-// admitted RPCs and active model relay requests to finish, then freezes admission so new work gets node_restarting or
-// 503 during the exec gap. Runner-hosted sessions are handed over mid-turn at exit; direct sessions are reaped here.
+// Prepare pauses new model relay admission, waits (bounded by handoff grace) for admitted RPCs and in-flight relay
+// requests to finish, then freezes RPC admission so new work gets node_restarting or 503 during exec. Runner-hosted
+// sessions are handed over mid-turn at exit; direct sessions are reaped here.
 func (r *ResidentReload) Prepare(ctx context.Context) error {
 	r.mu.Lock()
 	grace, graceSet := r.grace, r.graceSet
@@ -332,6 +332,8 @@ func (r *ResidentReload) Prepare(ctx context.Context) error {
 	if grace > 0 {
 		deadline = time.Now().Add(grace)
 	}
+	// Stop admitting new model relay requests on drain entry so overlapping turns cannot starve draining.
+	r.relay.Pause()
 	for {
 		if err := ctx.Err(); err != nil {
 			r.Resume()
@@ -339,9 +341,6 @@ func (r *ResidentReload) Prepare(ctx context.Context) error {
 		}
 		r.mu.Lock()
 		expired := !deadline.IsZero() && !time.Now().Before(deadline)
-		if expired {
-			r.relay.Pause()
-		}
 		if expired || (r.active == 0 && r.relay.TryFreeze(true)) {
 			r.paused, r.prepareHeadlessPaused = true, true
 			var revokes []func()

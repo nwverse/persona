@@ -80,6 +80,12 @@ export interface PersonaCoreNative {
   coreProjectPreviewHandoff(input: string): string;
   coreProjectPlanContinuation(input: string): string;
   coreProjectPersonaCards(input: string): string;
+  coreProjectPortHalfclose(input: string): string;
+  coreProjectHandoffTodoSync(input: string): string;
+  coreProjectPlanSnapshot(input: string): string;
+  coreProjectTaskRepositories(input: string): string;
+  coreProjectQuestionReview(input: string): string;
+  coreProjectRuntimePolicyRotation(input: string): string;
   coreProjectTodoCounts(input: string): string;
   coreProjectPrefScope(input: string): string;
   coreProjectFileTypesExt(input: string): string;

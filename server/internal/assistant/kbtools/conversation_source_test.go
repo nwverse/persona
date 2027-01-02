@@ -113,7 +113,7 @@ func TestConversationMemorySources(t *testing.T) {
 			if tc.caller == "leader" {
 				ctx = WithMemoryProject(ctx, "atlas")
 			}
-			c := NewWithSync(h, semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+			c := h.componentWithSync(semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
 				if tc.caller == "main" && p.CallerScene != wire.MemoryCallerSceneOwnerMain || tc.caller == "ordinary" && p.CallerScene == wire.MemoryCallerSceneOwnerMain || tc.caller == "leader" && p.CallerScene != wire.MemoryCallerSceneOwnerLeader {
 					t.Errorf("unexpected scene %q", p.CallerScene)
 				}
@@ -168,7 +168,7 @@ func TestConversationHandoffRechecksProject(t *testing.T) {
 	if _, err := h.e.ApplyUser(kb.KindProject, "atlas", kb.UserUpdate{Update: kb.Update{Summary: "Warehouse"}}); err != nil {
 		t.Fatal(err)
 	}
-	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+	c := h.componentWithSync(semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 		row := wire.MemoryEntry{ID: "item", Text: "Use blue for delivery.", Status: "active", Layer: "fact", SourceRef: "conversation:work"}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{row}}}
 	}), WithSessionPlaces(h.SessionPlaces))
@@ -202,7 +202,7 @@ func TestConversationSourceBatch(t *testing.T) {
 	if _, err := h.e.ApplyUser(kb.KindProject, "atlas", kb.UserUpdate{Update: kb.Update{Summary: "Warehouse"}}); err != nil {
 		t.Fatal(err)
 	}
-	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+	c := h.componentWithSync(semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 		var rows []wire.MemoryEntry
 		for i := range 10 {
 			rows = append(rows, wire.MemoryEntry{ID: fmt.Sprint(i), Text: fmt.Sprintf("Use blue for delivery %d.", i), Status: "active", Layer: "fact", SourceRef: "conversation:work", SourceRefs: []string{"conversation:old", "conversation:new"}})
@@ -238,7 +238,7 @@ func TestConversationProviderIsolation(t *testing.T) {
 		}
 		return h.SessionPlaces(ctx, ext, p)
 	}
-	c := NewWithSync(h, reads, WithSessionPlaces(lookup))
+	c := h.componentWithSync(reads, WithSessionPlaces(lookup))
 	search := c.WorkerSearch(func(context.Context) (string, string) { return "task", "atlas" }, t.Logf)
 	rows, status, _ := search(t.Context(), "warehouse delivery")
 	if calls["allowed"] != 1 || calls["denied"] != 1 || len(calls) != 2 || status != "ok" || len(rows) != 1 || rows[0].Text != "allowed delivery" {

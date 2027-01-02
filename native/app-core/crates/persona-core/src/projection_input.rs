@@ -11,7 +11,8 @@ use serde_json::Value;
 #[cfg(any(
     feature = "chat-search",
     feature = "chat-replay",
-    feature = "lookup-background-presets"
+    feature = "lookup-background-presets",
+    feature = "halfclose-handoff-plan"
 ))]
 macro_rules! pattern {
     ($pattern:expr) => {{
@@ -20,6 +21,9 @@ macro_rules! pattern {
         &*RE
     }};
 }
+
+#[cfg(any(feature = "lookup-background-presets", feature = "halfclose-handoff-plan"))]
+pub(super) mod receipt;
 
 /// Embedded messages use Go struct decoding, not the item's own wire decoder. Validate every
 /// occurrence in wire order, including mixed-case keys. A map would discard a previous type
@@ -406,6 +410,13 @@ pub(super) fn optional_record<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d:
 #[derive(Debug, Serialize)]
 #[serde(transparent)]
 pub(super) struct Record<T>(T);
+
+#[cfg(feature = "task-review-replay")]
+impl<T> Record<T> {
+    pub(super) fn into_inner(self) -> T {
+        self.0
+    }
+}
 
 impl<T> Deref for Record<T> {
     type Target = T;

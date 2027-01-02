@@ -211,6 +211,23 @@ describe("read-only Task Story projection", () => {
     expect(story.latestChange).toBeUndefined();
   });
 
+  it("does not call a supervisor's check verified while its PR version is unverified", () => {
+    const confidence = (version_unverified?: boolean) => taskStory({ todo: todo({
+      supervision: {
+        supervisor: "main",
+        done_when: ["PR is ready"],
+        criteria: [{
+          criterion: "PR is ready",
+          state: "met",
+          by: "supervisor:main",
+          artifacts: [{ kind: "pr", url: "https://example.com/pull/17", observed_state: "unknown", version_unverified }],
+        }],
+      },
+    }), glance: glance(), now: NOW }).criteria[0].confidence;
+    expect(confidence()).toBe("verified");
+    expect(confidence(true)).toBe("unknown");
+  });
+
   it("keeps an agent claim reported when the deployment observation says its build is absent", () => {
     const row = todo({
       supervision: {

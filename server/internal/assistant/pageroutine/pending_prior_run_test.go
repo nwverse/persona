@@ -82,7 +82,11 @@ func newPendingGrantTestFixture(t *testing.T, routine, pageID string) (*Componen
 		startingHost: sh,
 		pages:        grantTestPages{store: st},
 	}
-	return New(h), h, st
+	return New(h, append(sh.options(), WithComponents(
+		func() *schedule.Component { return sh.sched },
+		func() Runtime { return sh },
+		func() Pages { return h.pages },
+	))...), h, st
 }
 
 func TestPageRoutinePendingStartWithPriorAndSupersedingDurableRuns(t *testing.T) {

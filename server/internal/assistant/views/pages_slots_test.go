@@ -85,7 +85,10 @@ func (r slotPageRoutines) Grant(context.Context, string, string, string, string,
 }
 
 func (h slotHost) newComponent() *Component {
-	return New(h, WithPageRoutines(func() PageRoutines { return slotPageRoutines{id: h.id} }))
+	return New(h,
+		WithPageRoutines(func() PageRoutines { return slotPageRoutines{id: h.id} }),
+		WithViewSettings(h.ViewSettings),
+	)
 }
 
 type refreshSlotHost struct {
@@ -98,6 +101,7 @@ func (host refreshSlotHost) newComponent() *Component {
 	return New(host,
 		WithPageRoutines(func() PageRoutines { return slotPageRoutines{id: host.id} }),
 		WithSchedule(func() ScheduleRefresh { return host }),
+		WithViewSettings(host.ViewSettings),
 	)
 }
 

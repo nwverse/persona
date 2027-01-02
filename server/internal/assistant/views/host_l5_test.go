@@ -106,11 +106,16 @@ type nodeHostL5 struct {
 	store platform.Store
 }
 
+func (h *nodeHostL5) deliveryOption() Option {
+	return WithConversationDelivery(h.ConversationAvailable, h.ConversationEvent, nil, nil)
+}
+
 // newNodeComponentL5 is the root's newServiceOn(t, f, st): the views on f with st as their database (the root wraps a
 // *db.DB in repositorystore.New, so a test that hands it one passes that).
 func newNodeComponentL5(t testing.TB, f *nodeHubL5, st platform.Store) *Component {
 	t.Helper()
-	return New(&nodeHostL5{nodeHubL5: f, store: st})
+	h := &nodeHostL5{nodeHubL5: f, store: st}
+	return New(h, h.deliveryOption())
 }
 
 func (h *nodeHostL5) Store() platform.Store { return h.store }
@@ -352,6 +357,16 @@ type pagesHostL5 struct {
 	also func(string, ...any)
 }
 
+func (h *pagesHostL5) options(extra ...Option) []Option {
+	opts := []Option{
+		h.routinesOption(),
+		WithViewSettings(h.ViewSettings),
+		WithConversationDelivery(nil, nil, h.PrepareOwnerSend, h.SendOnce),
+		WithMainChat(func(context.Context) (string, string) { return "server", "main-1" }),
+	}
+	return append(opts, extra...)
+}
+
 // pagesTestServiceL5 is the root's pagesTestService(t, also...): pagesTestService's database and settings, the views
 // on pagesHostL5, and also, when given, getting every line logged too.
 func pagesTestServiceL5(t *testing.T, also ...func(string, ...any)) (*Component, *pagesHostL5, *db.DB) {
@@ -361,7 +376,7 @@ func pagesTestServiceL5(t *testing.T, also ...func(string, ...any)) (*Component,
 	if len(also) > 0 {
 		h.also = also[0]
 	}
-	return New(h, h.routinesOption(), WithMainChat(func(context.Context) (string, string) { return "server", "main-1" })), h, database
+	return New(h, h.options()...), h, database
 }
 
 // setSettingsL5 is setSettings for a component on pagesHostL5.

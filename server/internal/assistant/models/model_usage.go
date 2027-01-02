@@ -128,7 +128,7 @@ func (s *Component) countedClientWithHealth(purpose, operation, provider string,
 		call := db.ModelCall{Judge: sample, Purpose: purpose, Route: route, Provider: provider, Model: model,
 			Failed: err != nil && !bestEffortTimeout, InputTokens: int64(u.InputTokens), OutputTokens: int64(u.OutputTokens),
 			CacheReadInputTokens: int64(u.CacheReadInputTokens), CacheCreationInputTokens: int64(u.CacheCreationInputTokens)}
-		s.host.StartEventWrite(func() {
+		s.startEventWrite(func() {
 			ctx, cancel := context.WithTimeout(s.host.RunCtx(), db.BackgroundWriteTimeout)
 			defer cancel()
 			if err := db.AddModelCallBatched(ctx, st, at, call); err != nil {

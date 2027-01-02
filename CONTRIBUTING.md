@@ -135,6 +135,7 @@ device, ask a contributor or maintainer to verify that target and attach the mis
 - **New assistant code goes into a module or its component package**, never a new file or `Service` field in the root
   package `server/internal/assistant` ([`docs/server/architecture.md`](docs/server/architecture.md),
   "The assistant root package").
+- **License and trademarks**: the [MIT License](LICENSE) applies to source code and documentation files only and does not grant trademark rights. Public forks, custom builds, hosted services and third-party redistributions must follow the [Trademark policy](TRADEMARK.md).
 - Pitfalls others already hit are in [`docs/lessons/`](docs/lessons/README.md); read the file for your area first.
 
 ## Working with an AI Agent

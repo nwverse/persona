@@ -2667,6 +2667,8 @@ class RealInboxRepository(
             mutes = persona.core.inbox.inboxMuteOptions(data),
             event = event,
             manager = data.optional("manager"),
+            canReply = data.strictBooleanOrNull("can_reply"),
+            canDraft = data.strictBooleanOrNull("can_draft"),
         )
         if (previous == null || data.string("id") != previous.hubItemId) return fresh
         return fresh.copy(item = fresh.item.copy(id = previous.item.id), manager = fresh.manager ?: previous.manager)

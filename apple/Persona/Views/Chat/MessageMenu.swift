@@ -16,6 +16,29 @@ final class MessageMenu {
     var link: LinkLift?
     /// Something is up over the dimmed chat: a lifted message or a pressed link.
     var raised: Bool { lift != nil || link != nil }
+    #if os(iOS)
+    /// Currently selected pure TextKit 2 `MarkdownTextBlockView` (weak so recycled rows never leak).
+    @ObservationIgnored weak var activeTextBlockSelection: MarkdownTextBlockView?
+    /// Observed mirror of whether any `MarkdownTextBlockView` currently holds a non-empty text selection.
+    var hasActiveTextBlockSelection = false
+    /// Active highlight action popover or floating custom-quote modal (`InlineSelectionLayer`).
+    var inlineCommentStage: InlineCommentStage?
+    /// True while a TextKit 2 text selection or an inline quote popover/modal is active.
+    var inlineActive: Bool { hasActiveTextBlockSelection || inlineCommentStage != nil }
+    /// True while the user is actively dragging a TextKit 2 selection handle (prevents edge auto-scroll from cancelling selection).
+    var isDraggingTextSelectionHandle: Bool { activeTextBlockSelection?.isDraggingHandle == true }
+    /// Persistent inline-quote highlight store for this chat (created lazily to keep `MessageMenu.init` trivial, P3).
+    @ObservationIgnored lazy var inlineHighlights = InlineCommentHighlights()
+    /// Appends a newly created inline quote to the conversation's composer comments.
+    @ObservationIgnored var addComment: ((MessageComment) -> Void)?
+    /// Updates an existing inline quote's note in place (after tapping a green quote highlight).
+    @ObservationIgnored var updateComment: ((UUID, String) -> Void)?
+    /// Removes an existing inline quote by ID (from tapping Remove Quote in the edit modal).
+    @ObservationIgnored var removeComment: ((UUID) -> Void)?
+    /// Resolves the live global visible chat transcript viewport rect (below floating header, above footer/composer,
+    /// constrained to the active chat column) for split-view edit menu clamping and edge auto-scroll.
+    @ObservationIgnored var inlineViewportRect: (() -> CGRect?)?
+    #endif
     /// Where the press landed, in the message row's coordinates (`MessageMenu.row`), where the bar is placed.
     var anchor: CGPoint = .zero
     /// A shortcut asks the message's existing lift to open in text selection mode.
@@ -120,6 +143,11 @@ final class MessageMenu {
     @ObservationIgnored private var pressing = false
     @ObservationIgnored private var pressEnded = Date.distantPast
     #if os(iOS)
+    /// Timestamp of the latest inline selection or inline quote stage transition, guarding against stray same-touch
+    /// backdrop/scroll/list tap callbacks tearing down the newly opened selection or popover.
+    @ObservationIgnored private var inlineActivatedAt = Date.distantPast
+    #endif
+    #if os(iOS)
     private(set) var copyToast: Toast?
     @ObservationIgnored private var copyToastTask: Task<Void, Never>?
     #endif
@@ -135,6 +163,10 @@ final class MessageMenu {
 
     func copySelection(_ selection: NSAttributedString, to pasteboard: UIPasteboard = .general) {
         RichClipboard.copy(ReplyText.copyText(selection), formatted: ReplyText.richCopy(selection), to: pasteboard)
+        confirmCopy()
+    }
+
+    func confirmCopyToast() {
         confirmCopy()
     }
 
@@ -188,30 +220,202 @@ final class MessageMenu {
         }
     }
 
-    /// A tap or a scroll on the list: ignored while the press that opened the bar is held or has just lifted.
+    /// A tap or a scroll on the list: ignored while the press that opened the bar is held or has just lifted, or while
+    /// an inline selection / quote transition is protected from the activating gesture's own touch-up.
     func dismiss() {
         guard !pressHeld else { return }
+        #if os(iOS)
+        guard !inlineProtected else { return }
+        #endif
         close()
     }
 
+    #if os(iOS)
+    /// Records an inline gesture trigger so the list's simultaneous tap/tracking recognizers do not dismiss the
+    /// newly opened inline selection or resign first responder.
+    func noteInlineGesture(at now: Date = .now) {
+        inlineActivatedAt = now
+    }
+
+    /// True while an activating press or inline transition is still settling (prevents same-touch self-dismissal).
+    var inlineProtected: Bool {
+        pressHeld || Date.now.timeIntervalSince(inlineActivatedAt) <= 0.45
+    }
+
+    /// Handles the chat list's simultaneous tap gesture. Returns `true` when callers may also dismiss the keyboard.
+    /// While an inline quote popover/modal or lifted in-place selection is active (or a selection gesture just fired),
+    /// list taps must not interfere; tapping outside a selected TextKit 2 block cleanly clears that selection.
+    @discardableResult
+    func handleListTap() -> Bool {
+        if inlineProtected || inlineCommentStage != nil || inPlace != nil {
+            return false
+        }
+        if hasActiveTextBlockSelection {
+            endInlineSelection()
+            return false
+        }
+        dismiss()
+        return true
+    }
+
+    /// Dismisses active inline selection or highlight popover from its backdrop catcher unless a gesture or stage
+    /// transition just opened it on the same touch sequence.
+    func dismissInlineFromBackdrop() {
+        guard !inlineProtected else { return }
+        endInlineSelection()
+    }
+    #endif
+
     /// A tap on a reply's code block copies it (#34241), unless it is the lift of the press that opened the bar (a tap
     /// recognizes that too) or something is up over the chat, which that tap closes.
-    var takesTap: Bool { !pressHeld && !raised && inPlace == nil }
+    var takesTap: Bool {
+        #if os(iOS)
+        return !pressHeld && !raised && inPlace == nil && !inlineActive
+        #else
+        return !pressHeld && !raised && inPlace == nil
+        #endif
+    }
 
     private var pressHeld: Bool { pressing || Date.now.timeIntervalSince(pressEnded) <= 0.3 }
 
     func close() {
         selectAfterLift = nil
         waiting = nil
-        if selected != nil || lift != nil || inPlace != nil || link != nil {
+        #if os(iOS)
+        let hasInline = hasActiveTextBlockSelection || inlineCommentStage != nil
+        inlineActivatedAt = .distantPast
+        let activeView = activeTextBlockSelection
+        activeTextBlockSelection = nil
+        if let activeView { activeView.clearSelection(notifyDelegate: true) }
+        #else
+        let hasInline = false
+        #endif
+        if selected != nil || lift != nil || inPlace != nil || link != nil || hasInline {
             withAnimation(Theme.Motion.conceal) {
                 selected = nil
                 lift = nil
                 inPlace = nil
                 link = nil
+                #if os(iOS)
+                hasActiveTextBlockSelection = false
+                inlineCommentStage = nil
+                #endif
             }
         }
     }
+
+    #if os(iOS)
+    /// Registers `view` as the single active TextKit 2 text selection, clearing any previously selected block so
+    /// only one block holds selection handles at a time.
+    func registerActiveTextSelection(_ view: MarkdownTextBlockView) {
+        if let prev = activeTextBlockSelection, prev !== view {
+            prev.clearSelection(notifyDelegate: true)
+        }
+        activeTextBlockSelection = view
+        inlineActivatedAt = .now
+        if !hasActiveTextBlockSelection {
+            hasActiveTextBlockSelection = true
+        }
+    }
+
+    /// Clears active selection tracking when `view` drops its selection or unmounts.
+    func unregisterActiveTextSelection(_ view: MarkdownTextBlockView) {
+        guard activeTextBlockSelection === view else { return }
+        activeTextBlockSelection = nil
+        if hasActiveTextBlockSelection {
+            hasActiveTextBlockSelection = false
+        }
+    }
+
+    /// Dismisses any active TextKit 2 text selection and any inline quote popover/modal without moving the scroll view.
+    func endInlineSelection() {
+        inlineActivatedAt = .distantPast
+        let activeView = activeTextBlockSelection
+        activeTextBlockSelection = nil
+        if let activeView {
+            activeView.clearSelection(notifyDelegate: true)
+        }
+        if hasActiveTextBlockSelection {
+            hasActiveTextBlockSelection = false
+        }
+        if inlineCommentStage != nil {
+            inlineCommentStage = nil
+        }
+    }
+
+    /// Opens the full `MessageLift` action bar for `id` (invoked from "More Actions…" in TextKit 2's edit menu).
+    func requestMessageLift(id: String) {
+        guard !id.isEmpty else { return }
+        endInlineSelection()
+        if selected == id {
+            selected = nil
+        }
+        Task { @MainActor [weak self] in
+            self?.selected = id
+        }
+    }
+
+    /// Opens the custom quote input modal directly for the selected text (from either TextKit 2 selection or `MessageLift`).
+    func openQuoteComposer(quoted: String, anchor: TextAnchor?, sourceRect: CGRect) {
+        let cleaned = quoted.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        inlineActivatedAt = .now
+        selected = nil
+        lift = nil
+        inPlace = nil
+        link = nil
+        let activeView = activeTextBlockSelection
+        activeTextBlockSelection = nil
+        if let activeView { activeView.clearSelection(notifyDelegate: true) }
+        hasActiveTextBlockSelection = false
+        let draft = InlineCommentDraft(quoted: cleaned, anchor: anchor, sourceRect: sourceRect)
+        withAnimation(Theme.Motion.state) {
+            inlineCommentStage = .custom(draft)
+        }
+    }
+
+    /// Opens the floating quote modal pre-filled to edit or remove an existing quote highlight.
+    func openEditComment(_ comment: MessageComment) {
+        endInlineSelection()
+        inlineActivatedAt = .now
+        let draft = InlineCommentDraft(
+            quoted: comment.quoted,
+            anchor: comment.anchor,
+            sourceRect: .zero,
+            editingCommentID: comment.id,
+            initialNote: comment.note
+        )
+        withAnimation(Theme.Motion.state) {
+            inlineCommentStage = .custom(draft)
+        }
+    }
+
+    /// Removes an existing inline quote by ID and dismisses the edit modal.
+    func deleteInlineComment(id: UUID) {
+        inlineActivatedAt = .distantPast
+        removeComment?(id)
+        withAnimation(Theme.Motion.conceal) {
+            inlineCommentStage = nil
+        }
+    }
+
+    /// Persists a new or edited inline quote into the composer and closes the inline quote UI.
+    func commitInlineComment(draft: InlineCommentDraft, note: String) {
+        let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        inlineActivatedAt = .distantPast
+        if let editingID = draft.editingCommentID {
+            updateComment?(editingID, trimmed)
+        } else {
+            let comment = MessageComment(quoted: draft.quoted, note: trimmed, anchor: draft.anchor)
+            addComment?(comment)
+        }
+        withAnimation(Theme.Motion.conceal) {
+            hasActiveTextBlockSelection = false
+            inlineCommentStage = nil
+        }
+    }
+    #endif
 
     /// Selects the lifted message's words where they are: the word at `point` (in the window), or all of them. A
     /// message drawn in parts stays as it is, its parts near the screen laid out (#5291): the text view over them holds
@@ -421,10 +625,19 @@ final class LeftDragRecognizer: UIPanGestureRecognizer {
 
 /// The drag as SwiftUI sees it: how far left (≤ 0) while it moves, and where it ended.
 struct LeftDrag: UIGestureRecognizerRepresentable {
+    var enabled = true
     var moved: (CGFloat) -> Void
     var ended: (CGFloat) -> Void
 
-    func makeUIGestureRecognizer(context: Context) -> LeftDragRecognizer { LeftDragRecognizer() }
+    func makeUIGestureRecognizer(context: Context) -> LeftDragRecognizer {
+        let g = LeftDragRecognizer()
+        g.isEnabled = enabled
+        return g
+    }
+
+    func updateUIGestureRecognizer(_ recognizer: LeftDragRecognizer, context: Context) {
+        recognizer.isEnabled = enabled
+    }
 
     func handleUIGestureRecognizerAction(_ recognizer: LeftDragRecognizer, context: Context) {
         let x = min(0, recognizer.translation(in: recognizer.view).x)
@@ -463,22 +676,52 @@ struct SwipeTo: UIGestureRecognizerRepresentable {
 }
 
 /// UIKit long press: SwiftUI's own gesture does not say where the finger is. Reports it in the enclosing
-/// `messageActionBar` row's coordinates (`MessageMenu.row`), so use it inside one.
+/// `messageActionBar` row's coordinates (`MessageMenu.row`). When `yieldsToTextBlocks` is true, touches landing inside
+/// a pure TextKit 2 `MarkdownTextBlockView` are left untouched so `UITextInteraction(for: .nonEditable)` owns direct
+/// in-place text selection without any gesture race.
 struct LongPressAt: UIGestureRecognizerRepresentable {
+    var enabled = true
+    var yieldsToTextBlocks = false
     var changed: (UIGestureRecognizer.State) -> Void = { _ in }
     var action: (CGPoint) -> Void
     /// How long a finger stays down before a message lifts; a link's own press (`LinkLongPress`) takes the same.
     static let duration: TimeInterval = 0.35
 
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var yieldsToTextBlocks = false
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard yieldsToTextBlocks else { return true }
+            var cur = touch.view
+            while let v = cur {
+                if v is MarkdownTextBlockView { return false }
+                cur = v.superview
+            }
+            return true
+        }
+    }
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
+
     func makeUIGestureRecognizer(context: Context) -> UILongPressGestureRecognizer {
         let g = UILongPressGestureRecognizer()
         g.minimumPressDuration = Self.duration
+        g.isEnabled = enabled
+        context.coordinator.yieldsToTextBlocks = yieldsToTextBlocks
+        g.delegate = context.coordinator
         return g
+    }
+
+    func updateUIGestureRecognizer(_ recognizer: UILongPressGestureRecognizer, context: Context) {
+        recognizer.isEnabled = enabled
+        context.coordinator.yieldsToTextBlocks = yieldsToTextBlocks
     }
 
     func handleUIGestureRecognizerAction(_ recognizer: UILongPressGestureRecognizer, context: Context) {
         changed(recognizer.state)
-        if recognizer.state == .began { action(context.converter.location(in: .named(MessageMenu.row))) }
+        if recognizer.state == .began {
+            action(context.converter.location(in: .named(MessageMenu.row)))
+        }
     }
 }
 #endif
@@ -490,9 +733,9 @@ extension View {
     /// message, this part marked with `liftPressedPart` and identified by this number (`MessageLift.part`).
     /// opens: the press opens what it pressed instead (your own long message folded, #5676), when it says so; nothing
     /// is lifted then. Asked as the press begins.
-    func messageLongPress<P: View>(id: String, card: Bool = false, part: Int? = nil, opens: (() -> Bool)? = nil,
+    func messageLongPress<P: View>(id: String, card: Bool = false, part: Int? = nil, inlineSelectable: Bool = true, opens: (() -> Bool)? = nil,
                                    @ViewBuilder preview: @escaping () -> P) -> some View {
-        modifier(MessageLongPress(id: id, card: card, part: part, opens: opens, preview: preview))
+        modifier(MessageLongPress(id: id, card: card, part: part, inlineSelectable: inlineSelectable, opens: opens, preview: preview))
     }
     /// The whole row of a message: hosts the action bar above the press point and lifts the row above its neighbours.
     /// pending: your message not in the transcript yet (`PendingBubble`, #6427): Copy, Select Text and Share only, no
@@ -513,15 +756,18 @@ extension View {
 private struct MessageLongPress<P: View>: ViewModifier {
     @Environment(MessageMenu.self) private var menu: MessageMenu?
     @Environment(\.messageBar) private var bar
+    @Environment(\.inlineQuoteEnabled) private var inlineQuoteEnabled
     let id: String
     let card: Bool
     let part: Int?
+    let inlineSelectable: Bool
     let opens: (() -> Bool)?
     let preview: () -> P
     /// Where the part is, kept without drawing anything again (it changes on every scrolled frame).
     @State private var place = LiftPlace()
-    /// Pressed: the environment here is read (`EnvironmentCapture`, for one frame), then the part is lifted.
-    @State private var capturing = false
+    /// Pressed: a fresh token mounts `EnvironmentCapture` for one frame, then the part is lifted.
+    /// Using an explicit UUID token (instead of a Bool) guarantees `.onAppear` always fires on repeated triggers.
+    @State private var captureID: UUID? = nil
 
     func body(content: Content) -> some View {
         if let menu {
@@ -529,36 +775,46 @@ private struct MessageLongPress<P: View>: ViewModifier {
                 #if DEBUG
                 .modifier(LiftLinesReader { [id] in LiftLines.shared.chat[id] = $0 })
                 #endif
-                .gesture(LongPressAt(changed: menu.pressChanged) { p in
-                    if let opens, opens() { return } // it opened (with its own tap of the haptics), no bar
-                    Haptics.tap()
-                    menu.anchor = p
-                    capturing = true
-                })
-                // The screenshot switches (`showMenu`, `showRewind`) pick a message without a press.
+                .gesture(LongPressAt(
+                    yieldsToTextBlocks: inlineSelectable && inlineQuoteEnabled,
+                    changed: menu.pressChanged,
+                    action: { p in
+                        guard !menu.raised, !menu.inlineActive else { return }
+                        if let opens, opens() { return } // it opened (with its own tap of the haptics), no bar
+                        Haptics.tap()
+                        menu.anchor = p
+                        captureID = UUID()
+                    }
+                ))
+                // The screenshot switches (`showMenu`, `showRewind`) and "More Actions…" pick a message without a press.
                 .onChange(of: menu.selected == id) { _, on in
                     guard on, menu.lift?.bar.id != id else { return }
                     if menu.selectAfterLift == id {
                         guard bar?.showsShortcuts == true else { return }
                     }
-                    capturing = true
+                    captureID = UUID()
+                }
+                .onDisappear {
+                    captureID = nil
                 }
                 .background {
-                    if capturing {
+                    if let cid = captureID {
                         GeometryReader { g in
                             let frames = LiftPlace.Frames(
-                                global: g.frame(in: .global), // perf-ok: mounted only for one frame while capturing a long-pressed message
+                                global: g.frame(in: .global), // perf-ok: mounted only for one frame while capturing a pressed message
                                 row: g.frame(in: .named(MessageMenu.row))
                             )
                             EnvironmentCapture { env in
-                                capturing = false
+                                guard captureID == cid else { return }
+                                captureID = nil
                                 place.frames = frames
                                 place.environment = env
-                                if menu.selectAfterLift == id {
+                                if menu.selectAfterLift == id || menu.anchor == .zero {
                                     menu.anchor = CGPoint(x: frames.row.midX, y: frames.row.midY)
                                 }
                                 lift(menu)
                             }
+                            .id(cid)
                         }
                     }
                 }
@@ -724,7 +980,7 @@ private struct MessageActionBarHost: ViewModifier {
                             .accessibilityHidden(true)
                     }
                 }
-                .gesture(LeftDrag(moved: moved, ended: ended))
+                .gesture(LeftDrag(enabled: !menu.inlineActive && !menu.raised, moved: moved, ended: ended))
                 .accessibilityAction(named: "Quote") { quote(menu) }
         } else {
             content

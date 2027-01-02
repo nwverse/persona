@@ -68,7 +68,7 @@ func TestWorkerFacts(t *testing.T) {
 	auth := func(context.Context) (string, string) { return task, project }
 	var audit string
 	logf := func(format string, args ...any) { audit = fmt.Sprintf(format, args...) }
-	search := NewWithSync(h, reader).WorkerSearch(auth, logf)
+	search := h.componentWithSync(reader).WorkerSearch(auth, logf)
 	denied := func(q string) {
 		t.Helper()
 		if rows, status, _ := search(t.Context(), q); len(rows) != 0 || status != "" || calls != 0 {
@@ -133,7 +133,7 @@ func TestWorkerFacts(t *testing.T) {
 		task = "other"
 		return reader(p, private)
 	})
-	if rows, status, _ := NewWithSync(h, changed).WorkerSearch(auth, logf)(t.Context(), query); len(rows) > 0 || status != "" {
+	if rows, status, _ := h.componentWithSync(changed).WorkerSearch(auth, logf)(t.Context(), query); len(rows) > 0 || status != "" {
 		t.Fatal("task changed during read")
 	}
 }
@@ -141,7 +141,7 @@ func TestWorkerFacts(t *testing.T) {
 func TestWorkerSearchTimeout(t *testing.T) {
 	h := newHost(t)
 	platformtest.ArchiveWriter(h.e.Store.Dir)(t, "projects/example/meta.json", `{"slug":"example"}`)
-	search := NewWithSync(h, delayedFacts{delay: 3 * time.Second}).WorkerSearch(func(context.Context) (string, string) { return "task", "example" }, t.Logf)
+	search := h.componentWithSync(delayedFacts{delay: 3 * time.Second}).WorkerSearch(func(context.Context) (string, string) { return "task", "example" }, t.Logf)
 	start := time.Now()
 	rows, status, _ := search(t.Context(), "warehouse delivery")
 	t.Logf("elapsed %s", time.Since(start))
@@ -167,7 +167,7 @@ func TestExplicitWorkerShareRoundTrip(t *testing.T) {
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: entries}}
 	}, true}
-	c := NewWithSync(h, provider)
+	c := h.componentWithSync(provider)
 	ctx := WithWriteInspect(WithMemoryPersonal(rememberCtx(), true), func(string) ([]string, error) { return nil, nil })
 	ctx = WithGlobalRuleCheck(ctx, func(_ context.Context, text string) bool { return text == "Use metric units" })
 	shared := jsonRaw(`{"text":"Use metric units","visibility":"shared_with_workers"}`)
@@ -177,7 +177,7 @@ func TestExplicitWorkerShareRoundTrip(t *testing.T) {
 		}
 	}
 	provider.granted = false
-	if _, err := NewWithSync(h, provider).Tool(ctx, "memory_remember", shared); err == nil {
+	if _, err := h.componentWithSync(provider).Tool(ctx, "memory_remember", shared); err == nil {
 		t.Fatal("ungranted writer")
 	}
 	for _, raw := range []json.RawMessage{jsonRaw(`{"text":"Private note"}`), shared} {
@@ -241,7 +241,7 @@ func TestHandoffSharedGrantAndRevocation(t *testing.T) {
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
 	})
-	c := NewWithSync(h, reader)
+	c := h.componentWithSync(reader)
 	run := func(q string) string {
 		rows := c.HandoffFacts(t.Context(), q, "example", "English", func(context.Context) bool { return allowed })
 		if len(rows) == 0 {
@@ -272,7 +272,7 @@ func TestGuestRecallIsBoundToAuthenticatedPartition(t *testing.T) {
 		if want == "" || want == "main" || space != "" && space != want {
 			t.Fatal(want)
 		}
-		c := NewWithSync(h, semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+		c := h.componentWithSync(semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
 			if private || p.Space != want {
 				t.Fatal(p)
 			}
@@ -305,7 +305,7 @@ func TestMainFactsKeepsEveryCandidate(t *testing.T) {
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
 	})
-	c := NewWithSync(h, reader)
+	c := h.componentWithSync(reader)
 	ctx := t.Context()
 	if facts := c.MainFacts(ctx, "delivery"); len(facts) != 8 || calls != 1 {
 		t.Fatal(len(facts), calls)
@@ -324,7 +324,7 @@ func TestGroupGuestMemoryIntersection(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := 0
-	c := NewWithSync(h, semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+	c := h.componentWithSync(semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
 		calls++
 		if private || p.Space != "studio" {
 			t.Fatal(p)
@@ -366,7 +366,7 @@ func TestDirectionMemoryProjectAndGlobalMain(t *testing.T) {
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
 	topic := "atlas"
 	calls := 0
-	c := NewWithSync(h, semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+	c := h.componentWithSync(semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
 		calls++
 		if !private || strings.Join(p.Projects, ",") != topic {
 			t.Fatal(p)
@@ -383,7 +383,7 @@ func TestDirectionMemoryProjectAndGlobalMain(t *testing.T) {
 
 func TestSlowHandoffSkipsMemory(t *testing.T) {
 	h := newHost(t)
-	c := NewWithSync(h, delayedFacts{delay: 3 * time.Second})
+	c := h.componentWithSync(delayedFacts{delay: 3 * time.Second})
 	start := time.Now()
 	rows := c.HandoffFacts(t.Context(), "delivery", "", "English", func(context.Context) bool { return true })
 	if elapsed := time.Since(start); len(rows) != 0 || elapsed > memoryapp.HandoffReadTimeout+400*time.Millisecond {
@@ -458,11 +458,11 @@ func TestSharedRevisionAndGlobalWorker(t *testing.T) {
 			{ID: "private", Text: "private rule", Layer: "fact", Status: "active", SourceRef: "remember-" + doc.ID},
 		}}}
 	})
-	search := NewWithSync(h, reader).WorkerSearch(func(context.Context) (string, string) { return "task", "" }, t.Logf)
+	search := h.componentWithSync(reader).WorkerSearch(func(context.Context) (string, string) { return "task", "" }, t.Logf)
 	if rows, status, _ := search(t.Context(), "delivery"); status != "ok" || len(rows) != 1 || rows[0].Text != "delivery rule" {
 		t.Error(rows, status)
 	}
-	rows, checkGrant := NewWithSync(h, reader).PrepareHandoff(t.Context(), "delivery", "", "en", func(context.Context) bool { return true })
+	rows, checkGrant := h.componentWithSync(reader).PrepareHandoff(t.Context(), "delivery", "", "en", func(context.Context) bool { return true })
 	dispatch := memoryapp.NewDispatch(rows, nil, "en", checkGrant)
 	ctx := dispatch.Bind(t.Context())
 	prompt := map[string]any{"prompt": dispatch.Slot()}
@@ -530,7 +530,7 @@ func TestHandoffRechecksEveryAttempt(t *testing.T) {
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "fact", Status: "active", Layer: "fact", SourceRef: kb.RememberSource(doc), Text: doc.Content}}}}
 	}}
 	enabled := true
-	rows, check := NewWithSync(h, reader).PrepareHandoff(t.Context(), "delivery", "", "English", func(context.Context) bool { return enabled })
+	rows, check := h.componentWithSync(reader).PrepareHandoff(t.Context(), "delivery", "", "English", func(context.Context) bool { return enabled })
 	if len(rows) != 1 || check == nil {
 		t.Fatal(rows)
 	}
@@ -584,7 +584,7 @@ func TestMemoryProjectDefaultsAndDelivery(t *testing.T) {
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: entries}}
 	}, true}
-	c := NewWithSync(h, reader)
+	c := h.componentWithSync(reader)
 	ctx := WithWriteInspect(WithMemoryPersonal(rememberCtx(), true), func(string) ([]string, error) { return nil, nil })
 	ctx = WithGlobalRuleCheck(ctx, func(_ context.Context, text string) bool { return text == "Delivery rule 5" })
 	for i, tc := range []struct {
@@ -648,7 +648,7 @@ func TestWorkerSearchRevokedBeforeDelivery(t *testing.T) {
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "rule", Layer: "fact", Status: "active", SourceRef: kb.RememberSource(doc), Text: doc.Content}}}}
 	})
 	checks := 0
-	search := NewWithSync(h, reader).WorkerSearch(func(context.Context) (string, string) {
+	search := h.componentWithSync(reader).WorkerSearch(func(context.Context) (string, string) {
 		checks++
 		if checks == 2 {
 			if _, err := h.e.PutUserDoc(kb.DocWrite{ID: retainedRememberID, Title: "Release", Body: doc.Content, Tags: kb.RememberTags}, time.Now()); err != nil {
@@ -676,7 +676,7 @@ func TestBoundWorkerKeepsAuthorizedGlobalFacts(t *testing.T) {
 		rows = append(rows, wire.MemoryEntry{ID: "inference", Layer: "fact", Status: "active", SourceRef: ref, SourceRefs: []string{ref}, Observation: true, Text: "Verify the budget."})
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
 	})
-	c := NewWithSync(h, reader)
+	c := h.componentWithSync(reader)
 	search := c.WorkerSearch(func(context.Context) (string, string) { return "task", "example" }, t.Logf)
 	const query = "orchard irrigation schedule"
 	rows, status, _ := search(t.Context(), query)
@@ -698,7 +698,7 @@ func TestWorkerKeepsGlobalProviderOrder(t *testing.T) {
 			{ID: "specific", Layer: "fact", Status: "active", SourceRef: "external:guide.md", Text: "Irrigation valves require pressure gauges."},
 		}}}
 	})
-	c := NewWithSync(h, reader)
+	c := h.componentWithSync(reader)
 	for _, project := range []string{"example", ""} {
 		search := c.WorkerSearch(func(context.Context) (string, string) { return "task", project }, t.Logf)
 		rows, _, _ := search(t.Context(), "Review the project and verify orchard irrigation valves")
@@ -710,7 +710,7 @@ func TestWorkerKeepsGlobalProviderOrder(t *testing.T) {
 
 func TestWorkerKeepsSemanticSubjects(t *testing.T) {
 	h := newHost(t)
-	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+	c := h.componentWithSync(semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
 			{ID: "incidental", Status: "active", Layer: "fact", SourceRef: "external:guide.md", Subjects: []string{"卡片"}, Text: "工程验收卡片需要记录构建结论。"}, // i18n-ignore: synthetic rule
 			{ID: "specific", Status: "active", Layer: "fact", SourceRef: "external:guide.md", Text: "窄屏排版要求保留边距。"},                                 // i18n-ignore: synthetic rule
@@ -753,7 +753,7 @@ func TestDecisionOnlyProjectWorkerBoundary(t *testing.T) {
 
 func TestApprovedGlobalRuleDefaultsShared(t *testing.T) {
 	h := newHost(t)
-	c := NewWithSync(h, workerWriter{nil, true})
+	c := h.componentWithSync(workerWriter{nil, true})
 	ctx := WithWriteInspect(WithMemoryPersonal(rememberCtx(), true), func(string) ([]string, error) { return nil, nil })
 	ctx = WithGlobalRuleCheck(ctx, func(_ context.Context, text string) bool { return strings.HasPrefix(text, "Approved") })
 	for i, a := range []rememberArgs{{Text: "Approved review rule"}, {Text: "Approved private rule", Visibility: "private"}, {Text: "Personal note"}, {Text: "Approved wording", Title: "Private title"}} {
@@ -774,7 +774,7 @@ func TestApprovedGlobalRuleDefaultsShared(t *testing.T) {
 
 func TestGlobalShareRequiresApproval(t *testing.T) {
 	h := newHost(t)
-	c := NewWithSync(h, workerWriter{nil, true})
+	c := h.componentWithSync(workerWriter{nil, true})
 	ctx := WithWriteInspect(WithMemoryPersonal(rememberCtx(), true), func(string) ([]string, error) { return nil, nil })
 	for _, tc := range []struct {
 		body  string
@@ -794,7 +794,7 @@ func TestProjectWorkerQueryRanking(t *testing.T) {
 	if _, err := h.e.ApplyUser(kb.KindProject, "atlas", kb.UserUpdate{Update: kb.Update{Summary: "Atlas overview"}}); err != nil {
 		t.Fatal(err)
 	}
-	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+	c := h.componentWithSync(semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 		var rows []wire.MemoryEntry
 		for i, text := range []string{"Atlas calendar review", "Irrigation only", "Atlas lighting", "Calendar review", "Calendar tasks", "Irrigation pump schedule"} {
 			rows = append(rows, wire.MemoryEntry{ID: fmt.Sprint(i), Layer: "fact", Status: "active", Text: text, SourceRef: "project:atlas", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "atlas"}}}})

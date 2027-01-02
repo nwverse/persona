@@ -46,6 +46,21 @@ func AgyQuotaText(text string) bool {
 	return strings.Contains(t, "quota reached") && agyQuotaLine().MatchString(t) // the words every match holds, first
 }
 
+var agyExhaustedLine = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^(?:(?:API Error:[ \t]*)?(?:⚠\x{FE0F}?[ \t]*)?(?:RESOURCE_EXHAUSTED(?: \(code 429\))?:[ \t]*)?` +
+		`You have exhausted your (?:quota|capacity) on this model\.?(?: (?:Your quota will reset after|Resets in) [\w ]+\.?)?` +
+		`|⚠\x{FE0F}?[ \t]*agent executor error: [^\n]*\bError 429, Message: [^\n]+, Status: RESOURCE_EXHAUSTED, Details: \[[^\n]*\])$`)
+})
+
+// AgyExhaustedText matches Antigravity's refusal of a model whose quota is used up (#53376) when it is the whole
+// answer, never at the start of a longer one: a report may open with the sentence. It is a rate limit, not a
+// UsageLimitText: agy gives a plain 429 no reset to wait for. The companion's streamedErrorInfo reads the same lines;
+// this also covers a companion that does not.
+func AgyExhaustedText(text string) bool {
+	t := strings.TrimSpace(text)
+	return (strings.Contains(t, "You have exhausted your ") || strings.Contains(t, "Error 429, Message: ")) && agyExhaustedLine().MatchString(t)
+}
+
 // GatewayQuotaText matches the gateway's own quota error, never a quotation in a normal answer.
 func GatewayQuotaText(text string) bool {
 	t := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(text), "API Error:"))

@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/navprefs/navprefshttp"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
+	"github.com/nwverse/persona/server/internal/assistant/projectreview/projectreviewstore"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/sessionspatch"
@@ -407,7 +408,7 @@ func (b *BusHub) Serve(ctx context.Context, svc *Service) error {
 		if !ok {
 			return errors.New("project_review requires the manager's Postgres store")
 		}
-		svc.projectReview = &projectReview{projectReviewConfig: config, db: store, wake: make(chan struct{}, 1)}
+		svc.projectReview = &projectReview{projectReviewConfig: config, db: projectreviewstore.NewFromDB(store), wake: make(chan struct{}, 1)}
 	}
 	b.mu.Lock()
 	b.svc, b.ctx = svc, ctx

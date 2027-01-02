@@ -102,9 +102,9 @@ func checkPageRoutineUnbound(t *testing.T, replacement string) {
 			component := views.New(host,
 				views.WithPageRoutines(func() views.PageRoutines { return unbindPageRoutines{} }),
 				views.WithSchedule(func() views.ScheduleRefresh { return host }),
+				views.WithViewSettings(host.ViewSettings),
 			)
-			_, fake := newFake(t)
-			service := New(promptHost{fake, component})
+			service := newPromptComponent(t, component)
 			id := db.NewAssistantPageID()
 			if _, err := database.CreateAssistantPage(ctx, db.NewAssistantPage{
 				ID: id, Title: "Summary", OwnerKind: db.AssistantPageOwnerMain, CreatedMachine: "server",

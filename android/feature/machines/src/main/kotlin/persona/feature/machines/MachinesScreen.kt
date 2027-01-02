@@ -124,9 +124,9 @@ internal fun MachinesScreen(
         LaunchedEffect(health, machineId, machine?.online) { health.open(machineId, machine?.online == true) }
         LaunchedEffect(health, machine?.browser) { health.browserFromList(machine?.browser) }
         val enabled = (healthState.browser ?: machine?.browser)?.enabled == true
-        // ego lite is asked again when the page opens, and every few seconds while a job runs or its setup is under way.
+        // The browser is asked again when the page opens, and every few seconds while a job runs or its setup is under way.
         LaunchedEffect(health, machineId, machine?.online, enabled) { if (machine?.online == true && enabled) health.refreshBrowser(machineId) }
-        val watching = health.watchesBrowser(machine?.online == true)
+        val watching = health.watchesBrowser(machine?.online == true, machine?.os, machine?.system?.os)
         // Only while the page is shown: a hidden tab, the app in the background or the screen off asks the hub nothing. Back in front it
         // asks at once (a job may have ended meanwhile); the first start doesn't, the page-open read or the answer that started the job is fresh.
         val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -136,7 +136,7 @@ internal fun MachinesScreen(
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 val readFirst = stale
                 stale = true
-                health.watchBrowser(machineId, readFirst) { health.watchesBrowser(machine?.online == true) }
+                health.watchBrowser(machineId, readFirst) { health.watchesBrowser(machine?.online == true, machine?.os, machine?.system?.os) }
             }
         }
         LaunchedEffect(health, machineId, machine?.computer) { health.computerFromList(machineId, machine?.computer) }

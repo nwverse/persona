@@ -108,7 +108,7 @@ func (c *Component) storedOn(ctx context.Context) func(machine, name string) boo
 // localNodeAnnounced says whether machine's connected node runs local launchers. A node that does not would ignore
 // Local and start it as a gateway launcher with no gateway. Offline and unknown count as no.
 func (c *Component) localNodeAnnounced(machine string) bool {
-	nodes, ok := c.host.PhysicalDeviceLayer().(interface {
+	nodes, ok := c.physicalDeviceLayer().(interface {
 		NodeAnnounced(id, capability string) bool
 	})
 	return ok && nodes.NodeAnnounced(machine, nodeproto.LocalLaunchers)
@@ -117,7 +117,7 @@ func (c *Component) localNodeAnnounced(machine string) bool {
 // localNodeOutdated: machine's node is connected and does not run local launchers. An offline one is not called old:
 // what it runs is known when it is back, and asked again before anything starts there.
 func (c *Component) localNodeOutdated(machine string) bool {
-	nodes := c.host.PhysicalDeviceLayer()
+	nodes := c.physicalDeviceLayer()
 	if nodes == nil {
 		return false
 	}

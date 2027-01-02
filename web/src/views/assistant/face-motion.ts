@@ -5,6 +5,7 @@
 // sends no such events. The keyframes and timing are the CSS ones they replace, eased per keyframe as CSS does; the
 // pivots stay in styles.css (.mochi-blink, .mochi-spin) or on the element. Reduced motion: none of them runs.
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { restIfResting } from "../../lib/motion-rest";
 
 const REDUCE = "(prefers-reduced-motion: reduce)";
 
@@ -62,6 +63,7 @@ export function useFaceMotion<T extends Element>(drawn: string) {
         running.push(el.animate(loop.keyframes, { duration: loop.duration, delay: Number(el.dataset.loopDelay ?? 0), iterations: Infinity }));
       });
     }
+    restIfResting(running); // nobody is watching: they start paused and play with the page's other loops
     return () => running.forEach((a) => a.cancel());
   }, [drawn, reduce]);
   return ref;

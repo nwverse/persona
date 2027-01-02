@@ -1,0 +1,40 @@
+{
+  "task_repositories": [
+    "uppercase HTTPS pull request",
+    "mixed case HTTP public alias",
+    "uppercase self-hosted scheme retains port",
+    "self-hosted scheme mismatch",
+    "self-hosted port mismatch",
+    "structured issue and public alias are duplicates",
+    "two aliases normalize to the same issue",
+    "public GitLab mixed merge request duplicates",
+    "structured duplicates are refused",
+    "issue and pull request share a number",
+    "different issue numbers preserve their own titles",
+    "wrong repository",
+    "query",
+    "fragment",
+    "raw traversal"
+  ],
+  "question_review": [
+    "stepped_submit_opens_review",
+    "stepped_advance_from_earlier_page_opens_review",
+    "stepped_missing_answer_skips_review",
+    "review_confirm_sends_all_answers",
+    "review_confirm_while_sending_sends_nothing",
+    "review_back_returns_to_questions",
+    "review_hides_options",
+    "single_question_sends_without_review"
+  ],
+  "runtime_policy_rotation": [
+    "unchanged policy and card",
+    "changed policy",
+    "changed style card only",
+    "card added",
+    "demotion clears the policy",
+    "promotion from no policy",
+    "no policy before or after",
+    "different parts, same joined text",
+    "a trailing newline the join absorbs"
+  ]
+}

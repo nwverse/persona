@@ -24,6 +24,28 @@
         }
       }
     },
+    "Add a quote note… [Inline Quote]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add a quote note…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用メモを入力…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入引用说明…"
+          }
+        }
+      }
+    },
     "Baseline [Direction OKR]": {
       "extractionState": "manual",
       "localizations": {
@@ -66,6 +88,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "方向の目標"
+          }
+        }
+      }
+    },
+    "Edit Quote [Inline Quote]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit Quote"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用を編集"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编辑引用"
           }
         }
       }
@@ -576,6 +620,28 @@
         }
       }
     },
+    "Remove Quote [Inline Quote]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove Quote"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用を削除"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除引用"
+          }
+        }
+      }
+    },
     "Retry [Direction OKR]": {
       "extractionState": "manual",
       "localizations": {
@@ -595,6 +661,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "再試行"
+          }
+        }
+      }
+    },
+    "Submit Quote [Inline Quote]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Submit Quote"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用を送信"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提交引用"
           }
         }
       }
@@ -356276,6 +356364,581 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "更多操作…"
+          }
+        }
+      }
+    },
+    "Opens pages, taps, fills forms and takes screenshots through ego lite on this Windows computer": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opens pages, taps, fills forms and takes screenshots through ego lite on this Windows computer"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "经这台 Windows 电脑上的 ego lite 打开网页、点按、填表、截图"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この Windows コンピューターの ego lite でページを開く、タップ、フォーム入力、スクリーンショット"
+          }
+        }
+      }
+    },
+    "Opens pages, taps, fills forms and takes screenshots through the local Chromium browser": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opens pages, taps, fills forms and takes screenshots through the local Chromium browser"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "经本地 Chromium 浏览器打开网页、点按、填表、截图"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ローカルの Chromium ブラウザーでページを開く、タップ、フォーム入力、スクリーンショット"
+          }
+        }
+      }
+    },
+    "Opens pages, taps, fills forms and takes screenshots in the browser on this computer": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opens pages, taps, fills forms and takes screenshots in the browser on this computer"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在这台电脑的浏览器中打开网页、点按、填表、截图"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピューターのブラウザーでページを開く、タップ、フォーム入力、スクリーンショット"
+          }
+        }
+      }
+    },
+    "Installs ego lite with winget when it is available. If winget is missing or fails, install ego lite manually from https://lite.ego.app/, finish its first-time setup, and check again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installs ego lite with winget when it is available. If winget is missing or fails, install ego lite manually from https://lite.ego.app/, finish its first-time setup, and check again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "winget 可用时会用它安装 ego lite。如果 winget 不可用或安装失败，请从 https://lite.ego.app/ 手动安装 ego lite，完成首次设置后重新检查。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "winget が使える場合は winget で ego lite をインストールします。winget がない場合や失敗した場合は、https://lite.ego.app/ から ego lite を手動でインストールし、初回設定を終えてからもう一度確認してください。"
+          }
+        }
+      }
+    },
+    "Installs ego lite on this computer. If the install does not work, install ego lite manually from https://lite.ego.app/, finish its first-time setup, and check again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installs ego lite on this computer. If the install does not work, install ego lite manually from https://lite.ego.app/, finish its first-time setup, and check again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在这台电脑上安装 ego lite。如果自动安装不起作用，请从 https://lite.ego.app/ 手动安装 ego lite，完成首次设置后重新检查。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピューターに ego lite をインストールします。自動でインストールできない場合は、https://lite.ego.app/ から ego lite を手動でインストールし、初回設定を終えてからもう一度確認してください。"
+          }
+        }
+      }
+    },
+    "ego lite isn't installed on this Windows computer yet": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ego lite isn't installed on this Windows computer yet"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台 Windows 电脑上还没有装 ego lite"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この Windows コンピューターにはまだ ego lite がインストールされていません"
+          }
+        }
+      }
+    },
+    "ego lite isn't installed on this computer yet": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ego lite isn't installed on this computer yet"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台电脑上还没有装 ego lite"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピューターにはまだ ego lite がインストールされていません"
+          }
+        }
+      }
+    },
+    "ego lite is open on that Windows computer. Follow the steps below to finish its first-run setup.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ego lite is open on that Windows computer. Follow the steps below to finish its first-run setup."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "那台 Windows 电脑上打开了 ego lite，按下面的步骤做完首次设置"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "その Windows コンピューターで ego lite が開きました。以下の手順で初期設定を完了してください"
+          }
+        }
+      }
+    },
+    "ego lite is open on that computer. Follow the steps below to finish its first-run setup.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ego lite is open on that computer. Follow the steps below to finish its first-run setup."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "那台电脑上打开了 ego lite，按下面的步骤做完首次设置"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "そのコンピューターで ego lite が開きました。以下の手順で初期設定を完了してください"
+          }
+        }
+      }
+    },
+    "Tap Open ego lite and it opens on that Windows computer. Keep that computer unlocked and signed in; if the live screen is available for this computer, use it to work on it from here": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap Open ego lite and it opens on that Windows computer. Keep that computer unlocked and signed in; if the live screen is available for this computer, use it to work on it from here"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "点「打开 ego lite」，它会在那台 Windows 电脑上打开。请保持那台电脑已解锁并已登录；如果这台电脑的实时屏幕可用，可以通过它在这里操作"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「ego lite を開く」をタップすると、その Windows コンピューターで開きます。そのコンピューターのロックを解除してサインインしたままにしてください。このコンピューターのライブ画面が使える場合は、そこからここで操作できます"
+          }
+        }
+      }
+    },
+    "Tap Open ego lite and it opens on that computer. If the live screen is available for this computer, use it to work on it from here": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap Open ego lite and it opens on that computer. If the live screen is available for this computer, use it to work on it from here"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "点「打开 ego lite」，它会在那台电脑上打开。如果这台电脑的实时屏幕可用，可以通过它在这里操作"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「ego lite を開く」をタップすると、そのコンピューターで開きます。このコンピューターのライブ画面が使える場合は、そこからここで操作できます"
+          }
+        }
+      }
+    },
+    "In the first-run setup, choose to import data from Chrome (or another browser): your site sign-ins come along. You can skip importing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In the first-run setup, choose to import data from Chrome (or another browser): your site sign-ins come along. You can skip importing"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "首次设置里选从 Chrome（或别的浏览器）导入数据：网站的登录状态会一起带过来。不想导入可以跳过"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "初期設定で Chrome（または他のブラウザー）からデータをインポートすると、サイトのログイン状態も引き継がれます。インポートしない場合はスキップできます"
+          }
+        }
+      }
+    },
+    "Turn off ego's usage statistics: in ego lite on that Windows computer, open Settings › Sync and services and turn off “Automatically sends usage statistics and crash reports to Citro Labs”": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn off ego's usage statistics: in ego lite on that Windows computer, open Settings › Sync and services and turn off “Automatically sends usage statistics and crash reports to Citro Labs”"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关掉 ego 的使用统计：在那台 Windows 电脑的 ego lite 里打开「设置 › 同步和服务」，关掉「Automatically sends usage statistics and crash reports to Citro Labs」"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ego の使用統計をオフにします：その Windows コンピューターの ego lite で「設定 › 同期とサービス」を開き、「Automatically sends usage statistics and crash reports to Citro Labs」をオフにします"
+          }
+        }
+      }
+    },
+    "Turn off ego's usage statistics: in ego lite on that computer, open Settings › Sync and services and turn off “Automatically sends usage statistics and crash reports to Citro Labs”": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn off ego's usage statistics: in ego lite on that computer, open Settings › Sync and services and turn off “Automatically sends usage statistics and crash reports to Citro Labs”"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关掉 ego 的使用统计：在那台电脑的 ego lite 里打开「设置 › 同步和服务」，关掉「Automatically sends usage statistics and crash reports to Citro Labs」"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ego の使用統計をオフにします：そのコンピューターの ego lite で「設定 › 同期とサービス」を開き、「Automatically sends usage statistics and crash reports to Citro Labs」をオフにします"
+          }
+        }
+      }
+    },
+    "Keep that Windows computer unlocked and signed in while ego lite runs, then tap Check Again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep that Windows computer unlocked and signed in while ego lite runs, then tap Check Again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ego lite 运行时请保持那台 Windows 电脑已解锁并已登录，然后点「再检查一次」。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ego lite の実行中はその Windows コンピューターのロックを解除してサインインしたままにし、「再確認」をタップしてください。"
+          }
+        }
+      }
+    },
+    "The local Chromium CDP browser isn't ready yet": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The local Chromium CDP browser isn't ready yet"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本地 Chromium CDP 浏览器还没就绪"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ローカルの Chromium CDP ブラウザーはまだ準備完了していません"
+          }
+        }
+      }
+    },
+    "Linux computers use a local Chromium browser over the Chrome DevTools Protocol (CDP). Start Chromium with --remote-debugging-port=<port> --remote-debugging-address=127.0.0.1, or set PERSONA_BROWSER_CDP_PORT or PERSONA_BROWSER_CDP_URL on that computer, then tap Check Again. To take over a sign-in, use the live screen (VNC) for this computer when its desktop is available, or import cookies under Browser Sign-ins.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Linux computers use a local Chromium browser over the Chrome DevTools Protocol (CDP). Start Chromium with --remote-debugging-port=<port> --remote-debugging-address=127.0.0.1, or set PERSONA_BROWSER_CDP_PORT or PERSONA_BROWSER_CDP_URL on that computer, then tap Check Again. To take over a sign-in, use the live screen (VNC) for this computer when its desktop is available, or import cookies under Browser Sign-ins."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Linux 电脑通过 Chrome DevTools Protocol（CDP）使用本地 Chromium 浏览器。请用 --remote-debugging-port=<port> --remote-debugging-address=127.0.0.1 启动 Chromium，或在那台电脑上设置 PERSONA_BROWSER_CDP_PORT 或 PERSONA_BROWSER_CDP_URL，然后点「再检查一次」。需要接管登录时，如果这台电脑的桌面可用，请使用它的实时屏幕（VNC），或在「浏览器登录」中导入 cookie。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Linux コンピューターでは Chrome DevTools Protocol（CDP）経由でローカルの Chromium ブラウザーを使います。Chromium を --remote-debugging-port=<port> --remote-debugging-address=127.0.0.1 で起動するか、そのコンピューターで PERSONA_BROWSER_CDP_PORT または PERSONA_BROWSER_CDP_URL を設定してから「再確認」をタップしてください。ログインを引き継ぐときは、そのコンピューターのデスクトップが使える場合はそのライブ画面（VNC）を使うか、「ブラウザのログイン」から Cookie をインポートしてください。"
+          }
+        }
+      }
+    },
+    "The browser isn't working yet": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The browser isn't working yet"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "浏览器还没跑通"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ブラウザーはまだ動作していません"
+          }
+        }
+      }
+    },
+    "Local Chromium CDP browser is connected": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local Chromium CDP browser is connected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已连接本地 Chromium CDP 浏览器"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ローカルの Chromium CDP ブラウザーに接続済み"
+          }
+        }
+      }
+    },
+    "Ready · the assistant can use this Windows computer's browser · ego lite %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ready · the assistant can use this Windows computer's browser · ego lite %1$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "就绪 · 助手能用这台 Windows 电脑的浏览器 · ego lite %1$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "準備完了・アシスタントはこの Windows コンピューターのブラウザを使えます・ego lite %1$@"
+          }
+        }
+      }
+    },
+    "Ready · the assistant can use this Windows computer's browser": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ready · the assistant can use this Windows computer's browser"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "就绪 · 助手能用这台 Windows 电脑的浏览器"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "準備完了・アシスタントはこの Windows コンピューターのブラウザを使えます"
+          }
+        }
+      }
+    },
+    "Ready · the assistant can use this computer's browser · ego lite %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ready · the assistant can use this computer's browser · ego lite %1$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "就绪 · 助手能用这台电脑的浏览器 · ego lite %1$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "準備完了・アシスタントはこのコンピューターのブラウザを使えます・ego lite %1$@"
+          }
+        }
+      }
+    },
+    "Ready · the assistant can use this computer's browser": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ready · the assistant can use this computer's browser"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "就绪 · 助手能用这台电脑的浏览器"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "準備完了・アシスタントはこのコンピューターのブラウザを使えます"
+          }
+        }
+      }
+    },
+    "Ready · the assistant can use this Linux computer's browser · %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ready · the assistant can use this Linux computer's browser · %1$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "就绪 · 助手能用这台 Linux 电脑的浏览器 · %1$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "準備完了・アシスタントはこの Linux コンピューターのブラウザを使えます・%1$@"
+          }
+        }
+      }
+    },
+    "Ready · the assistant can use this Linux computer's browser": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ready · the assistant can use this Linux computer's browser"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "就绪 · 助手能用这台 Linux 电脑的浏览器"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "準備完了・アシスタントはこの Linux コンピューターのブラウザを使えます"
           }
         }
       }

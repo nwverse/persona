@@ -60,6 +60,8 @@ func (h *rotationHost) newComponent() *Component {
 			return h.hist
 		}),
 		WithLogicalHistory(func() LogicalHistory { return h }),
+		WithViewSettings(h.ViewSettings),
+		WithConversationDelivery(nil, h.ConversationEvent, nil, nil),
 	)
 }
 

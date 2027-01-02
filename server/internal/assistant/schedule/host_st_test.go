@@ -162,11 +162,13 @@ func newServiceOnST(t testing.TB, f *hubST, st platform.Store) *Component {
 	l4.HandleCalls(f.call)
 	l4.HandleAppCalls(f.appCall)
 	mh := &modelsHostST{tagsModelHost: &tagsModelHost{&modelsTestHost{base: l4.FakeBase}}, FakeBase: l4.FakeBase, schedule: c}
-	l4.models = models.New(mh)
+	l4.models = models.New(mh, models.WithSchedule(func() models.ScheduleCollaborator { return mh }))
 	// As the root's withSettings (fake_test.go): the fake hub's launchers are each taken as opted in.
 	l4.models.AllowAllDiscovered(true)
 	hst := &hostST{tagsTestHost: &tagsTestHost{l4}, f: f}
 	c.host = hst
+	WithSpacePrivacy(hst.CrossSpaceDenied, hst.SelfSpace, hst.ExitRedact, nil, nil)(c)
+	WithSettingsQueries(hst.SettingsMachineID, hst.KnownMain, hst.DefaultPermissionMode, nil, hst.ScheduleFailureTarget)(c)
 	c.inventory = hst.skillInventory
 	c.ScheduleRoutes()
 	return c

@@ -43,7 +43,7 @@ func TestStoredPageOfAConnectedMachineAsksNoDeviceList(t *testing.T) {
 			base.setSession(proto.Session{SessionID: "s1", Assistant: true, Rev: 100})
 			base.SetDevices(tc.listed)
 			h := &listCountingHost{deltaHost: base}
-			c := New(h, WithConnected(tc.connected))
+			c := New(h, base.opts(WithConnected(tc.connected))...)
 
 			page := deltaAnswerT(t, c, map[string]any{"session_id": "s1", "turns": 2, "lazy_images": true})
 
@@ -65,7 +65,7 @@ func TestReconnectGraceStillWinsOverConnected(t *testing.T) {
 	_, base, node, st := newDeltaFixture(t)
 	seedDeltaHistory(t, st, deltaItems(6), 100)
 	base.setSession(proto.Session{SessionID: "s1", Assistant: true, Rev: 101})
-	c := New(base, WithReconnectGrace(func(string) bool { return true }), WithConnected(func(string) bool { return true }))
+	c := New(base, base.opts(WithReconnectGrace(func(string) bool { return true }), WithConnected(func(string) bool { return true }))...)
 
 	page := deltaAnswerT(t, c, map[string]any{"session_id": "s1", "turns": 2, "lazy_images": true})
 

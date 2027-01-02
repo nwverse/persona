@@ -214,6 +214,18 @@ export function hostOnboardPresets(input) {
   return project(12, 'onboard_presets', input);
 }
 
+export function hostPortHalfclose(input) {
+  return project(12, 'port_halfclose', input);
+}
+
+export function hostHandoffTodoSync(input) {
+  return project(12, 'handoff_todo_sync', input);
+}
+
+export function hostPlanSnapshot(input) {
+  return project(12, 'plan_snapshot', input);
+}
+
 export function hostLookColors(rgba) {
   if (!(rgba instanceof Uint8Array)) throw new TypeError('expected straight RGBA8');
   return send(15, rgba);
@@ -277,6 +289,18 @@ export function hostPlanContinuation(input) {
 
 export function hostPersonaCards(input) {
   return project(12, 'persona_cards', input);
+}
+
+export function hostTaskRepositories(input) {
+  return project(12, 'task_repositories', input);
+}
+
+export function hostQuestionReview(input) {
+  return project(12, 'question_review', input);
+}
+
+export function hostRuntimePolicyRotation(input) {
+  return project(12, 'runtime_policy_rotation', input);
 }
 
 export function hostFileTypes(head) {

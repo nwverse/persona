@@ -1180,3 +1180,133 @@ func TestAppWirePlaceIndexSwapAndOffModeByteIdentical(t *testing.T) {
 		t.Fatalf("idx2 entry where = %+v, want project:orchard-beta", ent)
 	}
 }
+
+// TestStalePublishDoesNotRollbackWirePlaceIndex deterministically delivers an
+// older snapshot's async publish refresh after a newer Publish updated
+// Exits.Projects, and verifies that WirePlaceIndex never rolls back to the
+// stale project list (which would drop reincluded entries as unaligned).
+func TestStalePublishDoesNotRollbackWirePlaceIndex(t *testing.T) {
+	t.Setenv(curate.WireApplicabilityEnv, "")
+	memsrc.ClearPagePoolCache()
+
+	ctx := context.Background()
+	reincCorrections := []settle.ClaimsCorrection{
+		{Event: settle.ApplicabilityCorrection{
+			ID:         "ac-stale-excl-space",
+			At:         "2026-08-05",
+			Type:       settle.ApplicabilityNotHere,
+			Dimension:  settle.CorrectionDimensionPlace,
+			Place:      &settle.Place{System: settle.SystemPersona, Space: "botanical"},
+			DirectUser: true,
+		}},
+		{Event: settle.ApplicabilityCorrection{
+			ID:         "ac-stale-reopen-proj",
+			At:         "2026-08-08",
+			Type:       settle.ApplicabilityHereToo,
+			Dimension:  settle.CorrectionDimensionPlace,
+			Place:      &settle.Place{System: settle.SystemPersona, Space: "botanical", Project: "orchard-alpha"},
+			DirectUser: true,
+		}},
+	}
+
+	a := newApp()
+	a.readOnly = true
+	a.pubDebounce = -1
+	a.wireReader = testAppPerEntryWireReader(map[string][]settle.ClaimsCorrection{
+		"e-botanical-stale": reincCorrections,
+	})
+	a.wireReaderKey = "stale-index-regression"
+	t.Cleanup(a.Close)
+
+	initParams := &ext.Init{
+		InitializeParams: wire.InitializeParams{
+			Protocol: 1,
+			Hub: wire.HubInfo{
+				Timezone: "UTC",
+				Locale:   "en",
+				Capabilities: []string{
+					wire.HubCapabilityMemoryApplicability,
+					wire.HubCapabilityMemoryApplicabilityReincluded,
+				},
+			},
+			Extension: &wire.ExtensionInfo{
+				ID:      "enkeep-memory",
+				DataDir: t.TempDir(),
+			},
+			Config: json.RawMessage(`{"wire_applicability":true}`),
+		},
+	}
+	if _, err := a.init(ctx, initParams, &ext.Hub{}); err != nil {
+		t.Fatalf("app.init: %v", err)
+	}
+	a.DrainPublish()
+
+	snap0 := a.c.Live.Snapshot()
+	if snap0 == nil || snap0.State == nil || snap0.Seq == 0 {
+		t.Fatalf("expected initial live snapshot with non-zero seq, got %+v", snap0)
+	}
+
+	a.c.St.Lock()
+	a.c.St.S.Exits = &entry.Exits{Projects: []entry.KBProject{{ID: "orchard-alpha", Name: "Orchard Alpha"}}}
+	a.c.St.S.Entries["e-botanical-stale"] = &entry.Entry{
+		ID:     "e-botanical-stale",
+		Facet:  entry.Workflow,
+		Text:   "Record soil moisture before misting seedlings",
+		Status: entry.Stable,
+		Origin: entry.SelfReport,
+		Count:  1,
+		First:  "2026-08-01",
+		Last:   "2026-08-10",
+		Scopes: []entry.Scope{{Kind: entry.ScopeGlobal}},
+		Evidence: []entry.Evidence{{
+			Source: entry.SrcAbout,
+			Ref:    "about/botanical-stale",
+			Day:    "2026-08-01",
+		}},
+	}
+	a.c.Publish()
+	a.c.St.Unlock()
+	a.DrainPublish()
+
+	snap1 := a.c.Live.Snapshot()
+	if snap1 == nil || snap1.Seq <= snap0.Seq {
+		t.Fatalf("expected newer snapshot seq > %d, got %+v", snap0.Seq, snap1)
+	}
+
+	assertEntryAligned := func(phase string) {
+		t.Helper()
+		res, _, err := a.memoryPage(memsrc.Params{
+			Contribution: memorySourceID,
+			Limit:        20,
+			AsOfDay:      "2026-08-15",
+		})
+		if err != nil {
+			t.Fatalf("%s: memoryPage: %v", phase, err)
+		}
+		for _, ent := range res.Entries {
+			if ent.ID != "e-botanical-stale" {
+				continue
+			}
+			if ent.Where == nil || len(ent.Where.Excluded) != 1 || ent.Where.Excluded[0].ID != "botanical" {
+				t.Fatalf("%s: unexpected excluded places: %+v", phase, ent.Where)
+			}
+			if len(ent.Where.Reincluded) != 1 || ent.Where.Reincluded[0].ID != "orchard-alpha" {
+				t.Fatalf("%s: unexpected reincluded places: %+v", phase, ent.Where)
+			}
+			return
+		}
+		t.Fatalf("%s: e-botanical-stale missing from memory.entries (stale WirePlaceIndex rollback)", phase)
+	}
+
+	assertEntryAligned("after-newer-publish")
+
+	// Deliver the older snapshot's async refresh after the newer Publish already
+	// synced Exits.Projects; the stale snapshot must not roll back WirePlaceIndex.
+	a.runPublishRefreshWithMode(snap0.State, snap0.Seq, false, a.pubCfgGen, true)
+	assertEntryAligned("after-stale-async-refresh")
+
+	// A late onPublish callback for the older state must also keep the newer index.
+	a.onPublish(snap0.State)
+	a.DrainPublish()
+	assertEntryAligned("after-late-onPublish")
+}

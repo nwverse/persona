@@ -866,6 +866,13 @@ frame one microsecond beyond it: only the Web reader includes that frame in the 
 257 bursts before reading twice, too. Apple keeps the newest 256, Web returns all 257, and both drain on read.
 Keep those distinctions separate from agreement on the original fixtures.
 
+## Compare draft previews and manager writes separately (#53470)
+
+A custom URL can be pending on the Web but needs a resolved source when saved. A container alias can be
+previewed before there are any rows, but the manager rejects a checkout with no rows. Exercise both stages
+with the same inputs. Check the exact manager error too: a raw non-ASCII digit in a link changes Go's
+`RawPath`, so it fails the ownership check before the decimal-number check.
+
 ## Compare the preview offer before browser parsing (#53351)
 
 The node validates the page with a resolver that never looks up names. A private IP literal needs consent;
@@ -910,6 +917,13 @@ the payload of `false` while the fixture spells it out. A missing stored setting
 Keep receipt tokens raw until the field's required type is known. With the raw-value feature, decoding a
 nested object to a generic JSON value can reinterpret its first key as a serialization marker and turn an
 object into `true`. An internal-action flag must be a literal boolean, never that object.
+
+## Validate a control frame before decoding it as a map (#53398)
+
+A JSON map collapses duplicate keys, even when one spelling uses an escape. A derived struct can also accept
+an array of field values. Decode a single object directly from the original bytes, forbid unknown fields and
+exercise both traps. For the sequence test, wait for the real bridge to acknowledge the first EOF before
+sending a violation. A connection reset alone cannot prove whether the first EOF was delivered.
 
 ## Stream a large projection batch into Node (#52648)
 

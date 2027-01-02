@@ -15,13 +15,15 @@ mod markdown_syntax;
     any(
         feature = "chat-search",
         feature = "chat-replay",
-        feature = "lookup-background-presets"
+        feature = "lookup-background-presets",
+        feature = "halfclose-handoff-plan"
     ),
     macro_use
 )]
 mod projection_input;
 #[cfg(any(feature = "agent-bots", feature = "chat-search", feature = "session-search"))]
 mod search_card;
+mod sha256;
 mod todo;
 #[cfg(any(feature = "agent-bots", feature = "session-search"))]
 mod visible_text;
@@ -64,6 +66,8 @@ pub mod fold_changes;
 pub mod fold_sources;
 pub mod forward;
 pub mod graph_layout;
+#[cfg(feature = "halfclose-handoff-plan")]
+pub mod handoff_todo_sync;
 #[rustfmt::skip]
 pub mod ids_wire;
 pub mod inbox;
@@ -98,14 +102,22 @@ pub mod permission_title;
 pub mod persona_cards;
 #[cfg(feature = "handoff-replay")]
 pub mod plan_continuation;
+#[cfg(feature = "halfclose-handoff-plan")]
+pub mod plan_snapshot;
+#[cfg(feature = "halfclose-handoff-plan")]
+pub mod port_halfclose;
 pub mod pref_scope;
 #[cfg(feature = "handoff-replay")]
 pub mod preview_handoff;
 pub mod prompt_cache;
 pub mod provider_import_link;
+#[cfg(feature = "task-review-replay")]
+pub mod question_review;
 pub mod recents;
 pub mod reply_language;
 pub mod rewind_edit;
+#[cfg(feature = "task-review-replay")]
+pub mod runtime_policy_rotation;
 pub mod screen_input;
 #[cfg(feature = "frame-replay")]
 pub mod screen_link;
@@ -127,6 +139,8 @@ pub mod stream_chunks;
 pub mod stream_repair;
 pub mod sync;
 pub mod task_index;
+#[cfg(feature = "task-review-replay")]
+pub mod task_repositories;
 pub mod time_rule;
 pub mod todo_counts;
 #[cfg(feature = "snapshot-replay")]

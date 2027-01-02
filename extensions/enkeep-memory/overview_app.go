@@ -102,15 +102,17 @@ func (a *app) startupCfgChanged(startCfgGen uint64) bool {
 // c.St.Lock()) and enqueues the heavy ledger/overview/portrait/pool refresh into a lock-free, debounced,
 // singleflight background worker keeping only the latest published snapshot.
 func (a *app) onPublish(st *store.State) {
-	if active, _ := a.wireApplicabilityFlags(); active {
-		a.syncWirePlaceIndexProjectsSync(st)
-	}
 	// Publish runs after the primary state save; this also covers daily/weekly checkpoints and
 	// people/contact writes that change the memory projection. Only an explicitly marked pure
 	// background curation commit may keep serving the old input set while the new one is built.
-	background := false
-	if snap := a.c.Live.Snapshot(); snap != nil && snap.State == st {
-		background = snap.Background
+	background, syncSt, snapSeq := false, st, uint64(0)
+	if a != nil && a.c != nil {
+		if snap := a.c.Live.Snapshot(); snap != nil && snap.State != nil {
+			syncSt, snapSeq, background = snap.State, snap.Seq, snap.State == st && snap.Background
+		}
+	}
+	if active, _ := a.wireApplicabilityFlags(); active {
+		a.syncWirePlaceIndexProjectsSync(syncSt, snapSeq)
 	}
 	if background {
 		a.servedChanged(false, "curate")
@@ -177,9 +179,10 @@ func (a *app) enqueuePublishLocked(st *store.State, fromPublish, immediate bool)
 	// after a newer Publish already swapped Live. Reading Live under pubMu pins the
 	// queue to at least the newest published snapshot; if Publish swaps after this
 	// read, its onPublish callback is the next owner of pubMu and queues the newer state.
+	var snapSeq uint64
 	if a.c != nil && a.c.Live != nil {
 		if snap := a.c.Live.Snapshot(); snap != nil && snap.State != nil {
-			st = snap.State
+			st, snapSeq = snap.State, snap.Seq
 		}
 	}
 	if fromPublish && a.pubNextStartup {
@@ -189,7 +192,7 @@ func (a *app) enqueuePublishLocked(st *store.State, fromPublish, immediate bool)
 	} else {
 		a.pubStartupState = nil
 	}
-	a.pubLatest = st
+	a.pubLatest, a.pubLatestSeq = st, snapSeq
 	a.pubDirty = true
 	a.pubImmediate = a.pubImmediate || immediate
 	a.pubGenQueued++
@@ -278,7 +281,7 @@ func (a *app) runPublishWorker() {
 			a.pubMu.Unlock()
 			return
 		}
-		st := a.pubLatest
+		st, snapSeq := a.pubLatest, a.pubLatestSeq
 		gen := a.pubGenQueued
 		immediate := a.pubImmediate
 		a.pubImmediate = false
@@ -286,11 +289,11 @@ func (a *app) runPublishWorker() {
 		isStartup := st != nil && st == a.pubStartupState
 		startCfgGen := a.pubStartupCfgGen
 		a.pubStartupState = nil
-		a.pubLatest = nil
+		a.pubLatest, a.pubLatestSeq = nil, 0
 		a.pubDirty = false
 		a.pubMu.Unlock()
 
-		a.runPublishRefreshWithMode(st, isStartup, startCfgGen, immediate)
+		a.runPublishRefreshWithMode(st, snapSeq, isStartup, startCfgGen, immediate)
 		if hook != nil {
 			hook(st)
 		}
@@ -320,7 +323,7 @@ func (a *app) runPublishWorker() {
 	}
 }
 
-func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, startCfgGen uint64, immediate bool) {
+func (a *app) runPublishRefreshWithMode(st *store.State, snapSeq uint64, startupInitial bool, startCfgGen uint64, immediate bool) {
 	if a.isClosed() || st == nil {
 		return
 	}
@@ -353,7 +356,7 @@ func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, st
 			return
 		}
 	}
-	a.syncWirePlaceIndexForState(st)
+	a.syncWirePlaceIndexForState(st, snapSeq)
 	if a.isClosed() {
 		return
 	}

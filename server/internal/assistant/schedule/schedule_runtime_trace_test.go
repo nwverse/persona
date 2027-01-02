@@ -674,7 +674,8 @@ func traceRunAndRecord(t *testing.T, task Task, due, now time.Time) ScheduleRun 
 	t.Helper()
 	sess := proto.Session{MachineID: "mac", SessionID: "chat-1", Assistant: true, Status: proto.StatusDone, State: proto.StateIdle}
 	c, h, base := newTransientHarness(t, task.ID, t.Context(), sess)
-	h.models = models.New(fallbackModelsHost{&busyModelsHost{store: base.MemStore(), taskID: task.ID}, base})
+	fmh := fallbackModelsHost{&busyModelsHost{store: base.MemStore(), taskID: task.ID}, base}
+	h.models = models.New(fmh, models.WithSchedule(func() models.ScheduleCollaborator { return fmh }))
 	h.setItems(proto.Item{ID: "ok-1", Role: "assistant", Kind: proto.KindText, Text: "All good."})
 	c.sched.Tasks = []Task{task}
 	got, err := c.RunTask(task, due, now, false, false)

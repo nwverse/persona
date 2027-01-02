@@ -23,9 +23,9 @@ func (p *ModelRelayProxy) SetIdleNotifier(fn func()) {
 	p.mu.Unlock()
 }
 
-// PauseAdmission freezes new model relay request admission (returning 503 for newly arriving requests) so a resident
-// reload can proceed to exec without short probes extending the drain window indefinitely. Existing in-flight requests
-// continue until they complete or the proxy closes.
+// PauseAdmission freezes new model relay request admission (returning 503 with Retry-After: 2 for newly arriving
+// requests) so a resident reload can drain existing in-flight requests without overlapping turns or short probes
+// starving the drain window. Existing in-flight requests continue until they complete or the proxy closes.
 func (p *ModelRelayProxy) PauseAdmission() {
 	if p == nil {
 		return

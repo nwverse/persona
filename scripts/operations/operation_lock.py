@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shlex
 import socket
 import signal
 import subprocess
@@ -15,6 +16,12 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from persona_config import load  # noqa: E402
 from persona_identity import data_dir, service_environment  # noqa: E402
+
+IDENTITY_PREFIX_TIMEOUT = 30
+REMOTE_LOCK_TIMEOUT = 30
+REMOTE_CLOSE_TIMEOUT = 5
+REMOTE_KILL_WAIT_TIMEOUT = 5
+CHILD_KILL_WAIT_TIMEOUT = 5
 
 # Deployments share a lock on the hub; releases share a lock on their build computer.
 REMOTE = r'''
@@ -62,6 +69,7 @@ def main():
     env["PERSONA_OPERATION_LOCKS"] = json.dumps(inherited)
     remote = None
     stream = None
+    previous_handlers = {}
     try:
         host = ""
         if args.name == "deploy":
@@ -86,15 +94,29 @@ def main():
                 if not host or host.startswith("-") or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in host):
                     raise RuntimeError(f"invalid hub SSH target: {raw_host!r}")
         if host:
-            import shlex
-            prefix = subprocess.check_output(
-                [sys.executable, str(ROOT / "scripts/persona_identity.py"),
-                 "--service", "hub", "--prepare", "--prefix", "-"], text=True)
+            try:
+                prefix = subprocess.check_output(
+                    [sys.executable, str(ROOT / "scripts/persona_identity.py"),
+                     "--service", "hub", "--prepare", "--prefix", "-"],
+                    text=True,
+                    stderr=subprocess.PIPE,
+                    timeout=IDENTITY_PREFIX_TIMEOUT,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"timed out resolving the hub identity prefix after {IDENTITY_PREFIX_TIMEOUT}s"
+                ) from exc
+            except subprocess.CalledProcessError as exc:
+                detail = (exc.stderr or exc.output or "").strip()
+                suffix = f": {detail}" if detail else f" (exit {exc.returncode})"
+                raise RuntimeError(f"could not resolve the hub identity prefix{suffix}") from exc
+            except OSError as exc:
+                raise RuntimeError(f"could not resolve the hub identity prefix: {exc}") from exc
             remote = subprocess.Popen(
                 ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "--", host,
                  prefix + "\npython3 -u -c " + shlex.quote(REMOTE)],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-            if not select.select([remote.stdout], [], [], 30)[0]:
+            if not select.select([remote.stdout], [], [], REMOTE_LOCK_TIMEOUT)[0]:
                 raise RuntimeError("timed out acquiring the hub operation lock")
             answer = remote.stdout.readline().strip()
             if answer == "BUSY":
@@ -134,12 +156,14 @@ def main():
                         os.killpg(child.pid, signal.SIGKILL)
                     except (ProcessLookupError, PermissionError):
                         pass
-                    child.wait()
+                    try:
+                        child.wait(timeout=CHILD_KILL_WAIT_TIMEOUT)
+                    except subprocess.TimeoutExpired:
+                        pass
             raise SystemExit(128 + signum)
 
-        signal.signal(signal.SIGTERM, stop_child)
-        signal.signal(signal.SIGINT, stop_child)
-        signal.signal(signal.SIGHUP, stop_child)
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            previous_handlers[sig] = signal.signal(sig, stop_child)
         while True:
             try:
                 result = child.wait(timeout=1)
@@ -150,6 +174,9 @@ def main():
         print("operation lock released: " + args.name + " result=" + str(result), flush=True)
         return result
     finally:
+        for sig, previous in previous_handlers.items():
+            if previous is not None:
+                signal.signal(sig, previous)
         if remote:
             if remote.stdin:
                 try:
@@ -157,10 +184,18 @@ def main():
                 except OSError:
                     pass
             try:
-                remote.wait(timeout=5)
+                remote.wait(timeout=REMOTE_CLOSE_TIMEOUT)
             except subprocess.TimeoutExpired:
-                remote.kill()
-                remote.wait()
+                try:
+                    remote.kill()
+                except OSError:
+                    pass
+                try:
+                    remote.wait(timeout=REMOTE_KILL_WAIT_TIMEOUT)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            except OSError:
+                pass
             finally:
                 if remote.stdout:
                     try:
@@ -168,7 +203,10 @@ def main():
                     except OSError:
                         pass
         if stream:
-            stream.close()
+            try:
+                stream.close()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

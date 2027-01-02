@@ -118,7 +118,7 @@ pub fn display(label: &str) -> Display {
     }
 }
 
-fn answer(
+pub(super) fn answer(
     question: &Question,
     picks: &BTreeMap<String, BTreeSet<String>>,
     other: &BTreeMap<String, String>,

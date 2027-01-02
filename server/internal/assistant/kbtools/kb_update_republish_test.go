@@ -31,7 +31,7 @@ func republishToolHost(t *testing.T) *fakeHost {
 func TestKBUpdateRepublishSummaryOwnerOnly(t *testing.T) {
 	h := republishToolHost(t)
 	ctx := kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true})
-	out, err := New(h).Tool(ctx, "kb_update",
+	out, err := h.component().Tool(ctx, "kb_update",
 		[]byte(`{"kind":"projects","id":"atlas","republish_summary":true}`))
 	if err != nil || !strings.Contains(out, "receipt") {
 		t.Fatalf("republish: out=%q err=%v", out, err)
@@ -42,7 +42,7 @@ func TestKBUpdateRepublishSummaryOwnerOnly(t *testing.T) {
 	}
 
 	// Idempotent retry keeps one receipt and does not rewrite or lock.
-	if _, err := New(h).Tool(ctx, "kb_update",
+	if _, err := h.component().Tool(ctx, "kb_update",
 		[]byte(`{"kind":"projects","id":"atlas","republish_summary":true}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestKBUpdateRepublishSummaryOwnerOnly(t *testing.T) {
 func TestKBUpdateRepublishSummaryRejectsCompanionFields(t *testing.T) {
 	h := republishToolHost(t)
 	ctx := kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true})
-	_, err := New(h).Tool(ctx, "kb_update", []byte(
+	_, err := h.component().Tool(ctx, "kb_update", []byte(
 		`{"kind":"projects","id":"atlas","republish_summary":true,"refresh":true}`))
 	if err == nil || !strings.Contains(err.Error(), "cannot be combined") {
 		t.Fatalf("err=%v", err)
@@ -86,7 +86,7 @@ func TestKBUpdateRepublishSummaryReportsEmptyAndDisabled(t *testing.T) {
 			t.Fatal(err)
 		}
 		ctx := kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true})
-		out, err := New(h).Tool(ctx, "kb_update",
+		out, err := h.component().Tool(ctx, "kb_update",
 			[]byte(`{"kind":"projects","id":"atlas","republish_summary":true}`))
 		if err != nil || !strings.Contains(out, "No summary text") {
 			t.Fatalf("out=%q err=%v", out, err)
@@ -100,7 +100,7 @@ func TestKBUpdateRepublishSummaryReportsEmptyAndDisabled(t *testing.T) {
 		h := republishToolHost(t)
 		h.e.Store.RecordSourceEvents = func() bool { return false }
 		ctx := kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true})
-		out, err := New(h).Tool(ctx, "kb_update",
+		out, err := h.component().Tool(ctx, "kb_update",
 			[]byte(`{"kind":"projects","id":"atlas","republish_summary":true}`))
 		if err != nil || !strings.Contains(out, "nothing was published") {
 			t.Fatalf("out=%q err=%v", out, err)
@@ -114,10 +114,10 @@ func TestKBUpdateRepublishSummaryReportsEmptyAndDisabled(t *testing.T) {
 		h := republishToolHost(t)
 		ctx := kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true})
 		args := []byte(`{"kind":"projects","id":"atlas","republish_summary":true}`)
-		if _, err := New(h).Tool(ctx, "kb_update", args); err != nil {
+		if _, err := h.component().Tool(ctx, "kb_update", args); err != nil {
 			t.Fatal(err)
 		}
-		out, err := New(h).Tool(ctx, "kb_update", args)
+		out, err := h.component().Tool(ctx, "kb_update", args)
 		if err != nil || !strings.Contains(out, "already published") {
 			t.Fatalf("out=%q err=%v", out, err)
 		}
@@ -128,7 +128,7 @@ func TestKBUpdateRepublishSummaryRejectsNonOwner(t *testing.T) {
 	h := republishToolHost(t)
 	h.outward = true
 	ctx := kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true})
-	_, err := New(h).Tool(ctx, "kb_update",
+	_, err := h.component().Tool(ctx, "kb_update",
 		[]byte(`{"kind":"projects","id":"atlas","republish_summary":true}`))
 	if err == nil {
 		t.Fatal("non-owner call was accepted")

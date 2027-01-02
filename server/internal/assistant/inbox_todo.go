@@ -5,15 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
-	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -31,7 +30,7 @@ import (
 // doneByTodo is done_by for a row turned into a to-do.
 const doneByTodo = "todo"
 
-const inboxTodoTitleMax = 200 // characters of a to-do's title taken from a row
+const inboxTodoTitleMax = inboxlink.TodoTitleMax
 
 type inboxTodoTarget struct {
 	ID      string `json:"id"`
@@ -67,97 +66,36 @@ type inboxTodoUndoItem struct {
 	Todo string `json:"todo_id"`
 }
 
-func todoFromItem(it *record.InboxItem, title string) (string, string) {
-	openURL := ""
-	if it.Connector != nil && it.Connector.OwnerPromise != nil {
-		openURL = it.Connector.OpenURL
-	}
-	return inboxreconcile.TodoFromItem(title, it.Title, it.Summary, it.Preview, openURL, inboxTodoTitleMax)
-}
-
 // addInboxTodos makes a to-do of each open target (one each, sharing plan) and files the rows. A row that cannot be filed
 // (gone, filed already, new messages since the list) gets no to-do: the to-do made for it is deleted again.
 func (s *Service) addInboxTodos(ctx context.Context, targets []inboxTodoTarget, plan db.TodoEdit, fields db.PersonalTodoFieldsEdit, now time.Time) (inboxTodoReply, error) {
-	made := map[string]todobook.Todo{}
-	created := map[string]todobook.Todo{}
-	var bulk []inboxBulkTarget
-	seen := map[string]bool{}
-	todoOf := map[string]string{}
-	for _, t := range targets {
-		if seen[t.ID] {
-			continue
-		}
-		seen[t.ID] = true
-		it, ok := s.inbox.ItemCopy(t.ID)
-		var title, notes string
-		var promise *connectorwire.OwnerPromise
-		var message string
-		if ok && it.Open() {
-			title, notes = todoFromItem(&it, t.Title)
-			if it.Connector != nil {
-				promise, message = it.Connector.OwnerPromise, it.Last
-			}
-		}
-		if title == "" {
-			bulk = append(bulk, inboxBulkTarget{ID: t.ID, Version: t.Version}) // reported as missing / unchanged by the filing
-			continue
-		}
-		td, newTodo, err := s.createTodoForInbox(ctx, it.Source, t.ID, title, notes, plan, fields, promise, message)
-		if err != nil {
-			s.rollbackTodos(ctx, created)
-			return inboxTodoReply{}, err
-		}
-		made[t.ID] = td
-		if newTodo && promise == nil {
-			created[t.ID] = td
-		}
-		todoOf[t.ID] = td.ID
-		bulk = append(bulk, inboxBulkTarget{ID: t.ID, Version: t.Version})
+	linkTargets := make([]inboxlink.TodoTarget, len(targets))
+	for i, target := range targets {
+		linkTargets[i] = inboxlink.NewTodoTarget(target.ID, target.Version, target.Title)
 	}
-	res := s.setInboxBulkTodos(ctx, bulkTodo, bulk, nil, time.Time{}, now, todoOf)
-	out := inboxTodoReply{inboxBulkResult: res, Todos: []inboxTodoMade{}}
-	var undo []inboxTodoUndoItem
-	for _, it := range res.Changed {
-		if td, ok := made[it.ID]; ok {
-			out.Todos = append(out.Todos, inboxTodoMade{Item: inboxTodoRow{ID: it.ID}, Todo: td})
-			undo = append(undo, inboxTodoUndoItem{ID: it.ID, Todo: td.ID})
-			delete(created, it.ID)
-		}
+	file, made, err := s.inboxLinkBridge().AddTodos(ctx, linkTargets, plan, fields, now)
+	if err != nil {
+		return inboxTodoReply{}, err
 	}
-	if len(undo) > 0 {
-		out.Undo = &inboxTodoUndo{Items: undo}
+	reply := inboxTodoReply{inboxBulkResult: linkFileResult(file), Todos: make([]inboxTodoMade, 0, len(made))}
+	if len(made) > 0 {
+		reply.Undo = &inboxTodoUndo{}
 	}
-	s.rollbackTodos(ctx, created)
-	return out, nil
-}
-
-func (s *Service) rollbackTodos(ctx context.Context, made map[string]todobook.Todo) {
-	for _, td := range made {
-		if err := s.deleteTodoIn(context.WithoutCancel(ctx), s.personalStore(), td.ID, nil); err != nil {
-			s.logf("inbox: to-do %s made for a row not kept, not deleted: %v", td.ID, err)
-		}
+	for _, item := range made {
+		reply.Todos = append(reply.Todos, inboxTodoMade{Item: inboxTodoRow{ID: item.ItemID()}, Todo: item.Todo()})
+		reply.Undo.Items = append(reply.Undo.Items, inboxTodoUndoItem{ID: item.ItemID(), Todo: item.Todo().ID})
 	}
+	return reply, nil
 }
 
 // undoInboxTodos deletes the to-dos made from rows and brings the rows back. A to-do that is gone already is not an
 // error; one that belongs to another row is left alone.
 func (s *Service) undoInboxTodos(ctx context.Context, items []inboxTodoUndoItem, now time.Time) inboxBulkResult {
-	var back []inboxBulkTarget
-	failed := map[string]bool{}
-	for _, u := range items {
-		if td, ok := s.book().Now(u.Todo); ok && td.InboxItem == u.ID {
-			if err := s.deleteTodo(ctx, u.Todo); err != nil && !errors.Is(err, db.ErrTodoNotFound) {
-				s.logf("inbox: to-do %s not deleted by Undo: %v", u.Todo, err)
-				failed[u.ID] = true
-			}
-		}
-		if !failed[u.ID] {
-			back = append(back, inboxBulkTarget{ID: u.ID})
-		}
+	linkItems := make([]inboxlink.TodoUndo, 0, len(items))
+	for _, item := range items {
+		linkItems = append(linkItems, inboxlink.NewTodoUndo(item.ID, item.Todo))
 	}
-	res := s.setInboxBulk(ctx, bulkReopen, back, nil, time.Time{}, now)
-	res.Failed = inboxreconcile.MergeSortedFailed(res.Failed, failed)
-	return res
+	return linkFileResult(s.inboxLinkBridge().UndoTodos(ctx, linkItems, now))
 }
 
 func (s *Service) inboxTodoRoutes() {
@@ -242,37 +180,19 @@ func (s *Service) inboxTodoRoutes() {
 // confirmTodo adds the confirmed to-do suggestion (title text, due as the user left it) and files the row as turned into
 // it, as the manual way does: one tap, nothing more to ask.
 func (s *Service) confirmTodo(ctx context.Context, r ledger.Ref, text, due string, fields db.PersonalTodoFieldsEdit, sourceNote *string) (record.InboxItem, error) {
-	title := clipRunesTo(strings.TrimSpace(text), inboxTodoTitleMax)
-	if err := inboxreconcile.CheckSuggestedDue(due); err != nil || title == "" {
-		return record.InboxItem{}, errTodoSuggestion
+	todo, err := inboxlink.ParseSuggestion(text, due)
+	if err != nil {
+		return record.InboxItem{}, err
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return record.InboxItem{}, errTodosUnavailable
 	}
-	now := s.inbox.CopyOf(r)
-	var notes string
-	if sourceNote != nil {
-		notes = *sourceNote
-	} else {
-		_, notes = todoFromItem(&now, "")
-	}
-	var promise *connectorwire.OwnerPromise
-	message := now.Last
-	if now.Connector != nil {
-		promise = now.Connector.OwnerPromise
-	}
-	td, newTodo, err := s.createTodoForInbox(ctx, now.Source, r.ID(), title, notes, inboxreconcile.PlanOfDue(due), fields, promise, message)
-	if err != nil {
-		return record.InboxItem{}, err
-	}
-	res := s.setInboxBulkTodos(ctx, bulkTodo, []inboxBulkTarget{{ID: r.ID()}}, nil, time.Time{}, time.Now(), map[string]string{r.ID(): td.ID})
-	if len(res.Changed) == 0 {
-		if newTodo && promise == nil {
-			s.rollbackTodos(ctx, map[string]todobook.Todo{r.ID(): td})
-		}
-		return record.InboxItem{}, ledger.ErrNotPersisted
-	}
-	return res.Changed[0], nil
+	return s.inboxLinkBridge().ConfirmTodo(ctx, r, todo, fields, sourceNote, time.Now())
+}
+
+// removeUnkeptTodo deletes a personal to-do whose row was not kept, even after the request ended.
+func (s *Service) removeUnkeptTodo(ctx context.Context, id string) error {
+	return s.deleteTodoIn(context.WithoutCancel(ctx), s.personalStore(), id, nil)
 }
 
 // A promise's stable task id makes a repeated tap or a restart after task
@@ -300,10 +220,7 @@ func (s *Service) createTodoForInbox(ctx context.Context, source, inboxID, title
 	return td, created, nil
 }
 
-var (
-	errTodoSuggestion   = i18n.ErrEnglish("inbox-errors.todo_suggestion")
-	errInboxTodoSection = i18n.ErrEnglish("inbox-errors.todo_section_invalid")
-)
+var errInboxTodoSection = i18n.ErrEnglish("inbox-errors.todo_section_invalid")
 
 func inboxTodoFields(section *string) (db.PersonalTodoFieldsEdit, error) {
 	fields, err := taskapp.PersonalTodoDetailsEdit(modapi.PersonalTodoPlan{Section: section})

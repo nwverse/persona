@@ -103,10 +103,7 @@ func (w overtakenWatch) follow(t *testing.T) (res overtakenResult) {
 			wrapped := w.wrap(host)
 			opts := []Option{
 				fakeWaits{}.wired(),
-				WithModels(host.Models),
-				WithTaskKnowledge(host.TaskKnowledge),
-				WithWorkoutCollaborators(nil, host.PrepareWorkoutRun),
-				WithRuntimeCallbacks(host.Muted, host.PublishSessions, host.SnapshotOld, host.LoadWork, host.WorkEntry, host.TransientTriageOn, host.RetargetFormerMainTask),
+				host.wiredOptions(),
 			}
 			if ch, ok := wrapped.(*continuedHost); ok {
 				opts = append(opts, WithRuntimeCallbacks(ch.Muted, ch.PublishSessions, ch.SnapshotOld, ch.LoadWork, ch.WorkEntry, ch.TransientTriageOn, ch.RetargetFormerMainTask))

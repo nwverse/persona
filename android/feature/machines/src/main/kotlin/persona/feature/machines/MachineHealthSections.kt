@@ -158,12 +158,14 @@ internal fun FixDialog(state: MachineHealthState, onDismiss: () -> Unit, onFix: 
         confirm = stringResource(R.string.machines_health_fix) to { onDismiss(); onFix() })
 }
 
-// ───────────────────────────── Browser (ego lite)
+// ───────────────────────────── Browser (ego lite / local Chromium CDP)
 
 /**
- * "Browser" on a Mac's page while the hub's ego plugin is on (iOS BrowserSection): the switch that lets the assistant drive
- * its ego lite, "Install ego lite" when it is not there, the first-run setup as steps (open it on the Mac, import a browser's
- * data, finish), and "Ready" with what is left. The phone has no live screen of the Mac: the setup is done at the Mac.
+ * "Browser" on a computer's page while the hub's ego plugin is on (iOS BrowserSection, web BrowserSection): the switch
+ * that lets the assistant drive its browser, "Install ego lite" when it is not there, the first-run setup as steps, and
+ * "Ready" with what is left. Copy follows the machine's OS: macOS and Windows use ego lite, Linux uses a local Chromium
+ * CDP browser and gets guidance instead of install or setup steps, and an unknown OS gets generic copy. The phone has
+ * no live screen of the computer: the setup is done on the computer itself.
  */
 internal fun LazyListScope.machineBrowser(
     machine: Machine,
@@ -175,12 +177,14 @@ internal fun LazyListScope.machineBrowser(
     // Only while the hub still sends it (iOS `if let browser = machine.browser`): a plugin turned off hides the cached answer.
     val listed = machine.browser ?: return
     val b = state.browser ?: listed
+    val os = machineBrowserOS(machine.os, machine.system?.os)
+    val detail = browserSwitchDetail(os)
     item("browser-title") { JSectionHeader(stringResource(R.string.machines_browser_title)) }
     item("browser-switch") {
         JGroupItem(GroupPosition.of(0, if (b.enabled) 2 else 1)) {
             JSwitchRow(stringResource(R.string.machines_browser_switch), b.enabled, onSwitch,
-                subtitle = stringResource(R.string.machines_browser_switch_detail), leadingIcon = PhIcons.GlobeSimple,
-                enabled = !state.browserSaving && machine.online)
+                subtitle = stringResource(detail), leadingIcon = PhIcons.GlobeSimple,
+                enabled = !state.browserSaving && machine.online, subtitleLines = Int.MAX_VALUE)
         }
     }
     if (b.enabled) item("browser-state") {
@@ -192,58 +196,49 @@ internal fun LazyListScope.machineBrowser(
 }
 
 @Composable
+private fun browserText(text: BrowserText): String = when (text) {
+    is BrowserText.Plain -> text.text
+    is BrowserText.Res -> if (text.arg == null) stringResource(text.id) else stringResource(text.id, browserText(text.arg))
+}
+
+@Composable
 private fun BrowserState(machine: Machine, b: MachineBrowser, state: MachineHealthState, onJob: (String) -> Unit, onRecheck: () -> Unit) {
-    val job = b.job
+    val view = browserView(b, machine.online, machineBrowserOS(machine.os, machine.system?.os), machine.connectionTimedOut())
     val recheck = @Composable {
         JButton(stringResource(R.string.machines_browser_recheck), onRecheck, kind = JButtonKind.Secondary, size = JButtonSize.Small,
             loading = state.browserChecking)
     }
-    when {
-        !machine.online -> BrowserLine(stringResource(if (machine.connectionTimedOut()) R.string.machines_offline_timeout else R.string.machines_browser_offline), ok = false)
-        job != null && job.running && job.kind == "install" -> {
-            JInlineStatus(job.step?.takeIf { it.isNotBlank() } ?: stringResource(R.string.machines_browser_installing), tone = InlineTone.Busy)
+    when (view) {
+        is BrowserView.Offline -> BrowserLine(browserText(view.text), ok = false)
+        is BrowserView.Installing -> {
+            JInlineStatus(browserText(view.text), tone = InlineTone.Busy)
             JButton(stringResource(R.string.machines_browser_cancel), { onJob("cancel") }, kind = JButtonKind.Secondary, size = JButtonSize.Small,
                 enabled = !state.browserAsking)
         }
-        !b.installed -> {
-            val failed = job?.kind == "install" && job.state == "failed"
-            BrowserLine(if (failed) stringResource(R.string.machines_browser_install_failed,
-                job?.error?.takeIf { it.isNotBlank() } ?: stringResource(R.string.machines_browser_install_error))
-                else stringResource(R.string.machines_browser_missing), ok = false)
-            MachineCaption(stringResource(R.string.machines_browser_install_note))
-            JButton(stringResource(if (failed) R.string.machines_browser_reinstall else R.string.machines_browser_install), { onJob("install") },
+        is BrowserView.Install -> {
+            BrowserLine(browserText(view.text), ok = false)
+            MachineCaption(browserText(view.note))
+            JButton(stringResource(if (view.failed) R.string.machines_browser_reinstall else R.string.machines_browser_install), { onJob("install") },
                 size = JButtonSize.Small, enabled = !state.browserAsking)
         }
-        !b.setUp -> {
-            if (job?.running == true) JInlineStatus(stringResource(R.string.machines_browser_opened), tone = InlineTone.Busy)
-            else BrowserLine(stringResource(if (job?.kind == "open") R.string.machines_browser_opened else R.string.machines_browser_installed), ok = false)
-            BrowserSteps(listOf(
-                false to stringResource(R.string.machines_browser_step_open),
-                false to stringResource(R.string.machines_browser_step_import),
-                false to stringResource(R.string.machines_browser_step_finish),
-                false to stringResource(R.string.machines_browser_step_recheck),
-            ))
+        is BrowserView.Setup -> {
+            if (view.running) JInlineStatus(browserText(view.text), tone = InlineTone.Busy)
+            else BrowserLine(browserText(view.text), ok = false)
+            BrowserSteps(view.steps)
             Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
                 JButton(stringResource(R.string.machines_browser_open), { onJob("open") }, size = JButtonSize.Small, enabled = !state.browserAsking)
                 recheck()
             }
         }
-        !b.ready -> {
-            BrowserLine(b.note?.takeIf { it.isNotBlank() } ?: stringResource(R.string.machines_browser_not_ready), ok = false)
+        is BrowserView.Unready -> {
+            BrowserLine(browserText(view.text), ok = false)
+            view.hint?.let { MachineCaption(browserText(it)) }
             recheck()
         }
-        else -> {
-            BrowserLine(b.version?.takeIf { it.isNotBlank() }?.let { stringResource(R.string.machines_browser_ready_version, it) }
-                ?: stringResource(R.string.machines_browser_ready), ok = true)
-            BrowserSteps(buildList {
-                add(true to stringResource(R.string.machines_browser_done_setup))
-                add(true to stringResource(if (b.imported) R.string.machines_browser_done_imported else R.string.machines_browser_done_not_imported))
-                when (b.analytics) {
-                    "on" -> add(false to stringResource(R.string.machines_browser_analytics_on))
-                    "off" -> add(true to stringResource(R.string.machines_browser_analytics_off))
-                }
-            })
-            if (b.analytics == "on") recheck()
+        is BrowserView.Ready -> {
+            BrowserLine(browserText(view.text), ok = true)
+            BrowserSteps(view.steps)
+            if (view.recheck) recheck()
         }
     }
 }
@@ -259,13 +254,14 @@ private fun BrowserLine(text: String, ok: Boolean) {
 
 /** Numbered steps; a done one is ticked and quieter. */
 @Composable
-private fun BrowserSteps(steps: List<Pair<Boolean, String>>) {
+private fun BrowserSteps(steps: List<BrowserStep>) {
     var number = 0
-    steps.forEach { (done, text) ->
+    steps.forEach { step ->
+        val text = browserText(step.text)
         Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-            if (done) JIcon(PhIcons.CheckCircle, null, tint = PersonaTheme.palette.tone(Tone.Positive).dot, decorative = true)
+            if (step.done) JIcon(PhIcons.CheckCircle, null, tint = PersonaTheme.palette.tone(Tone.Positive).dot, decorative = true)
             else Text("${++number}", style = PersonaTheme.type.label, color = PersonaTheme.palette.accent)
-            Text(text, Modifier.weight(1f), style = PersonaTheme.type.caption, color = if (done) PersonaTheme.palette.ink3 else PersonaTheme.palette.ink)
+            Text(text, Modifier.weight(1f), style = PersonaTheme.type.caption, color = if (step.done) PersonaTheme.palette.ink3 else PersonaTheme.palette.ink)
         }
     }
 }

@@ -23,6 +23,7 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 )
@@ -659,8 +660,8 @@ func TestPRStatusFollowsEveryPROfTheTask(t *testing.T) {
 	if open := triageOpenPRs(got, now); len(open) != 1 || open[0].URL != second {
 		t.Fatalf("open PRs = %+v (current %+v, others %+v)", open, got.PRStatus, got.OtherPRs)
 	}
-	if tr := triageTodo(listedTodo{Todo: got}, noSessions, now, time.Time{}, time.UTC, false); tr.Section != triagePR {
-		t.Fatalf("a task whose earlier PR is open is not waiting for merge: %+v (review %q, status %q, open %d)", tr, triageReviewState(got), triageStatus(got, noSessions, now), len(triageOpenPRs(got, now)))
+	if v := todoViewForTest(listedTodo{Todo: got}, noSessions, now); v.Section != assistantwire.TodoListSectionWaiting {
+		t.Fatalf("a task whose earlier PR is open is not waiting for merge: %+v (review %q, open %d)", v, triageReviewState(got), len(triageOpenPRs(got, now)))
 	}
 	if got.Supervision.State != todobook.ReviewParked {
 		t.Fatalf("woken while a PR is still open: %+v", got.Supervision)

@@ -1459,6 +1459,335 @@ final class MarkdownTextBlockView: UIView, UITextInput, UITextInteractionDelegat
         return nil
     }
 }
+
+// MARK: - SwiftUI Bridge (`UIViewRepresentable` with `(proposedWidth, contentFingerprint)` size cache)
+
+struct MarkdownTextBlockRepresentable: UIViewRepresentable {
+    enum Mode {
+        case markdown(
+            source: String,
+            quiet: Bool,
+            folders: Set<String>,
+            people: [String: ResolvedPerson],
+            avatarVersion: Int,
+            origin: APIClient?
+        )
+        case plain(
+            text: String,
+            ink: Color,
+            link: Color,
+            linkedWords: AttributedString?,
+            icons: [Int: InlineFileIcon]
+        )
+    }
+
+    var mode: Mode
+    var itemID: String
+    var partIndex: Int?
+    var isPending: Bool
+    var hugsWidth: Bool
+    var activeComments: [MessageComment]
+    var menu: MessageMenu?
+    var openURL: OpenURLAction
+    var displayScale: CGFloat
+    var colorScheme: ColorScheme
+    var dynamicTypeSize: DynamicTypeSize
+
+    final class Coordinator {
+        var sizeCache = MarkdownTextBlockSizeCache(limit: 12)
+        var lastFingerprint: Int = 0
+        var lastAttributedString: NSAttributedString?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> MarkdownTextBlockView {
+        let view = MarkdownTextBlockView()
+        view.hugsWidth = hugsWidth
+        return view
+    }
+
+    func updateUIView(_ view: MarkdownTextBlockView, context: Context) {
+        let fingerprint = computeFingerprint(traits: view.traitCollection)
+        let coordinator = context.coordinator
+
+        view.itemID = itemID
+        view.partIndex = partIndex
+        view.isPending = isPending
+        view.hugsWidth = hugsWidth
+        if case .plain = mode {
+            view.isPlainUserMessage = true
+        } else {
+            view.isPlainUserMessage = false
+        }
+
+        if coordinator.lastFingerprint != fingerprint || coordinator.lastAttributedString == nil {
+            let built = buildAttributedString(traits: view.traitCollection)
+            coordinator.lastFingerprint = fingerprint
+            coordinator.lastAttributedString = built
+            view.setContent(built, activeComments: activeComments)
+        } else if let cached = coordinator.lastAttributedString {
+            view.setContent(cached, activeComments: activeComments)
+        }
+
+        let menu = menu
+        let itemID = itemID
+        let openURL = openURL
+        view.viewportRectProvider = { menu?.inlineViewportRect?() }
+        view.onInteractionTouch = { menu?.noteInlineGesture() }
+        view.onSelectionStateChanged = { [weak view] selected in
+            guard let menu, let view else { return }
+            if selected {
+                menu.registerActiveTextSelection(view)
+            } else {
+                menu.unregisterActiveTextSelection(view)
+            }
+        }
+        view.onQuoteSelection = (menu?.addComment != nil && !isPending) ? { picked, anchor, sourceRect in
+            menu?.openQuoteComposer(quoted: picked, anchor: anchor, sourceRect: sourceRect)
+        } : nil
+        view.onPlainQuoteSelection = (!isPending && menu?.quote != nil) ? { picked in
+            let isUser: Bool = if case .plain = mode { true } else { false }
+            menu?.quote?(picked, itemID, isUser, ContextRef.selectionPart)
+        } : nil
+        view.onCopySelection = { attributed, isPlain in
+            guard let menu else { return }
+            let clean = MarkdownAttributedTextBuilder.cleanCopyText(attributed)
+            if isPlain {
+                menu.copy(clean, asMarkdown: false)
+            } else {
+                let rich = MarkdownAttributedTextBuilder.richCopyAttributed(
+                    attributed,
+                    in: NSRange(location: 0, length: attributed.length)
+                )
+                RichClipboard.copy(clean, formatted: rich)
+                Haptics.success()
+                menu.confirmCopyToast()
+            }
+        }
+        view.onMoreActions = (!itemID.isEmpty && menu != nil) ? {
+            menu?.requestMessageLift(id: itemID)
+        } : nil
+        view.onTapHighlight = { comment, _ in
+            menu?.openEditComment(comment)
+        }
+        view.onOpenURL = { url in
+            openURL(url)
+        }
+        view.onTraitsChanged = { [weak view] in
+            guard let view else { return }
+            coordinator.sizeCache.clear()
+            coordinator.lastFingerprint = 0
+            let rebuilt = buildAttributedString(traits: view.traitCollection)
+            coordinator.lastAttributedString = rebuilt
+            view.setContent(rebuilt, activeComments: activeComments)
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: MarkdownTextBlockView, context: Context) -> CGSize? {
+        let proposedWidth = proposal.width ?? uiView.bounds.width
+        guard proposedWidth.isFinite, proposedWidth > 0 else { return nil }
+        let fingerprint = computeFingerprint(traits: uiView.traitCollection)
+        let coordinator = context.coordinator
+        if coordinator.lastFingerprint != fingerprint || coordinator.lastAttributedString == nil {
+            let built = buildAttributedString(traits: uiView.traitCollection)
+            coordinator.lastFingerprint = fingerprint
+            coordinator.lastAttributedString = built
+            uiView.setContent(built, activeComments: activeComments)
+        }
+        if let cached = coordinator.sizeCache.get(width: proposedWidth, fingerprint: fingerprint, hugsWidth: hugsWidth) {
+            return cached
+        }
+        let measured = uiView.measureSize(forWidth: proposedWidth, hugsWidth: hugsWidth)
+        coordinator.sizeCache.store(measured, width: proposedWidth, fingerprint: fingerprint, hugsWidth: hugsWidth)
+        return measured
+    }
+
+    static func dismantleUIView(_ uiView: MarkdownTextBlockView, coordinator: Coordinator) {
+        uiView.teardown()
+        coordinator.sizeCache.clear()
+    }
+
+    private func buildAttributedString(traits: UITraitCollection) -> NSAttributedString {
+        let design = UIFontDescriptor.SystemDesign(StyleSpec.current.fontDesign)
+        switch mode {
+        case .markdown(let source, let quiet, let folders, let people, _, let origin):
+            let look = ReplyText.Look(.reply(quiet: quiet), design: design, traits: traits)
+            let ctx = MarkdownAttributedTextBuilder.Context(
+                look: look,
+                folders: folders,
+                people: people,
+                displayScale: displayScale,
+                origin: origin
+            )
+            return MarkdownAttributedTextBuilder.buildMarkdown(source, context: ctx, comments: activeComments)
+        case .plain(let text, let ink, let link, let linkedWords, let icons):
+            return MarkdownAttributedTextBuilder.buildPlain(
+                text,
+                ink: ink,
+                link: link,
+                linkedWords: linkedWords,
+                icons: icons,
+                design: design,
+                traits: traits,
+                comments: activeComments
+            )
+        }
+    }
+
+    func computeFingerprint(traits: UITraitCollection) -> Int {
+        var h = Hasher()
+        h.combine(colorScheme == .dark)
+        h.combine(dynamicTypeSize.hashValue)
+        h.combine(traits.preferredContentSizeCategory.rawValue)
+        h.combine(traits.userInterfaceStyle.rawValue)
+        h.combine(displayScale)
+        h.combine(StyleSpec.current.fontDesign.hashValue)
+        h.combine(Theme.Font.scale)
+        h.combine(hugsWidth)
+        switch mode {
+        case .markdown(let source, let quiet, let folders, let people, let avatarVersion, let origin):
+            h.combine(0)
+            h.combine(source)
+            h.combine(quiet)
+            h.combine(folders)
+            for key in people.keys.sorted() {
+                h.combine(key)
+                h.combine(people[key])
+            }
+            h.combine(avatarVersion)
+            h.combine(origin?.config)
+        case .plain(let text, let ink, let link, let linkedWords, let icons):
+            h.combine(1)
+            h.combine(text)
+            h.combine(UIColor(ink).resolvedColor(with: traits))
+            h.combine(UIColor(link).resolvedColor(with: traits))
+            h.combine(linkedWords)
+            for offset in icons.keys.sorted() {
+                h.combine(offset)
+                if let icon = icons[offset] {
+                    h.combine(icon.symbol)
+                    h.combine(UIColor(icon.color).resolvedColor(with: traits))
+                }
+            }
+        }
+        for c in activeComments {
+            h.combine(c.id)
+            h.combine(c.anchor)
+        }
+        return h.finalize()
+    }
+}
+
+// MARK: - Hybrid Block Renderer (Single-Engine TextKit 2 for Prose + In-Place SwiftUI for Rich Blocks)
+
+/// Bounded main-actor cache for `MarkdownBlockSplitter.split` and rich `MarkdownContent` instances so
+/// `HybridMarkdownView.body` performs zero Markdown parsing on selection, quote, or scroll-driven redraws (P4).
+@MainActor enum HybridMarkdownBlockCache {
+    struct Entry {
+        var block: MarkdownBlockSplitter.Block
+        var richContent: MarkdownContent?
+    }
+
+    private static var entries: [String: [Entry]] = [:]
+    private static var order: [String] = []
+    static let maxEntries = 128
+
+    static func blocks(for source: String) -> [Entry] {
+        if let cached = entries[source] {
+            return cached
+        }
+        let split = MarkdownBlockSplitter.split(source).map { block in
+            Entry(
+                block: block,
+                richContent: block.kind == .rich ? MarkdownContent(lines: block.markdown) : nil
+            )
+        }
+        if entries.count >= maxEntries, let oldest = order.first {
+            order.removeFirst()
+            entries.removeValue(forKey: oldest)
+        }
+        entries[source] = split
+        order.append(source)
+        return split
+    }
+
+    static func clear() {
+        entries.removeAll()
+        order.removeAll()
+    }
+}
+
+/// Renders finished chat Markdown as an interleaved sequence of:
+/// - Pure TextKit 2 `MarkdownTextBlockRepresentable` blocks for prose/headings/lists/inline-code/links/short-quotes
+///   (zero layout shift, direct in-place text selection & same-layer quote highlights);
+/// - Native SwiftUI `Markdown` blocks for code blocks (`ReplyCodeBlock`), tables (`FittedTable`),
+///   math/mermaid (`RenderedBlock`), pictures (`ReplyPictureRun`), cards (`AssistantViewCard`),
+///   foldable long quotes (`ReplyQuote`), and inline formula paragraphs (`InlineFormula`).
+struct HybridMarkdownView: View {
+    var markdownSource: String
+    var quiet: Bool
+    var folders: Set<String>
+    var people: [String: ResolvedPerson]
+    var avatarVersion: Int
+    var origin: APIClient?
+
+    @Environment(MessageMenu.self) private var menu: MessageMenu?
+    @Environment(\.messageBar) private var bar
+    @Environment(\.inlineQuoteComments) private var activeComments
+    @Environment(\.inlineQuotePartIndex) private var partIndex
+    @Environment(\.openURL) private var openURL
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        let blocks = HybridMarkdownBlockCache.blocks(for: markdownSource)
+        if blocks.count == 1, blocks[0].block.kind == .text {
+            textBlock(blocks[0].block.markdown)
+        } else {
+            VStack(alignment: .leading, spacing: Theme.Space.flush) {
+                ForEach(blocks, id: \.block.id) { entry in
+                    Group {
+                        switch entry.block.kind {
+                        case .text:
+                            textBlock(entry.block.markdown)
+                        case .rich:
+                            Markdown(entry.richContent ?? MarkdownContent(lines: entry.block.markdown))
+                        }
+                    }
+                    .padding(.top, entry.block.topGap)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func textBlock(_ source: String) -> some View {
+        MarkdownTextBlockRepresentable(
+            mode: .markdown(
+                source: source,
+                quiet: quiet,
+                folders: folders,
+                people: people,
+                avatarVersion: avatarVersion,
+                origin: origin
+            ),
+            itemID: bar?.id ?? "",
+            partIndex: partIndex,
+            isPending: bar?.pending ?? false,
+            hugsWidth: false,
+            activeComments: activeComments ?? [],
+            menu: menu,
+            openURL: openURL,
+            displayScale: displayScale,
+            colorScheme: colorScheme,
+            dynamicTypeSize: dynamicTypeSize
+        )
+        .markdownMeasure(source)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
 #endif
 
 /// Geometry helper for horizontally clamping a system edit menu's target rect inside a split-view chat column.

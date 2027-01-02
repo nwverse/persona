@@ -579,7 +579,11 @@ type createPageRoutines struct{ pagesHostRoutines }
 func (createPageRoutines) Rule(context.Context, string, i18n.Lang) string { return "" }
 
 func (h createHost) newComponent() *Component {
-	return New(h, WithPageRoutines(func() PageRoutines { return createPageRoutines{} }))
+	return New(h,
+		WithPageRoutines(func() PageRoutines { return createPageRoutines{} }),
+		WithViewSettings(h.ViewSettings),
+		WithConversationDelivery(nil, h.ConversationEvent, nil, nil),
+	)
 }
 
 func (createHost) ConversationEvent(context.Context, string, any) {}

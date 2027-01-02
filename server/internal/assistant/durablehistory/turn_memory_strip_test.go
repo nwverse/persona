@@ -39,7 +39,7 @@ func TestDurableHistoryStripsMemoryInjectionsOnWriteReadAndTurnOrigin(t *testing
 
 	// 1. Persisting via Remember must strip MemoryInjections before PutConversationPage.
 	st := &capturePutStore{}
-	c := New(fakeHost{platformtest.NewBase(t)})
+	c := New(fakeHost{platformtest.NewBase(t)}, fakeHostOpts()...)
 	to := 2
 	err := c.Remember(t.Context(), st, "box", "chat-1", nil, Params{SessionID: "chat-1"}, Page{
 		History: "gen-1",
@@ -137,7 +137,7 @@ func TestDurableHistoryStripsMemoryInjectionsOnWriteReadAndTurnOrigin(t *testing
 		item:     &logwire.Item{Complete: true, Item: open},
 	}
 	base.SetStore(stItem)
-	c2 := New(fakeHost{base})
+	c2 := New(fakeHost{base}, fakeHostOpts()...)
 	out, handled, err := c2.Answer(t.Context(), "box", "session.item", json.RawMessage(`{"session_id":"chat-1","item_id":"u1#0"}`))
 	if err != nil || !handled {
 		t.Fatalf("Answer(session.item) = (%s, %v, %v)", out, handled, err)
@@ -182,7 +182,7 @@ func TestDurableHistoryMemoryStripRapid(t *testing.T) {
 			items = append(items, it)
 		}
 		st := &capturePutStore{}
-		c := New(fakeHost{platformtest.NewBase(t)})
+		c := New(fakeHost{platformtest.NewBase(t)}, fakeHostOpts()...)
 		to := n
 		if err := c.Remember(context.Background(), st, "box", "chat-prop", nil, Params{SessionID: "chat-prop"}, Page{
 			History: "gen-prop",
