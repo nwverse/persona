@@ -3237,12 +3237,11 @@ extension ChatView {
         case .assistant(let i):
             return VStack(alignment: .leading, spacing: 0) {
                 if botmuxMode == .decoded, i.botmux?.kind == "reply" {
-                    BotmuxMessagesView(item: i).equatable().chatMark("chat.answer." + i.id)
+                    BotmuxMessagesView(item: i, footerItem: i).equatable().chatMark("chat.answer." + i.id)
                 } else {
-                    AssistantText(item: i).equatable().chatMark("chat.answer." + i.id)
+                    AssistantText(item: i, footerItem: i).equatable().chatMark("chat.answer." + i.id)
                 }
                 if let replyModel { ReplyModelLabel(model: replyModel, itemID: i.id).equatable() }
-                ReplyUsageFooter(item: i)
             }.stackSegment()
         case .thinking(let i):
             guard style == .dev && live else { return EmptyView().stackSegment() }
@@ -3257,9 +3256,8 @@ extension ChatView {
             return RecapCard(item: i).stackSegment()
         case .page(let i):
             return VStack(alignment: .leading, spacing: Theme.Space.flush) {
-                ReplyPageCard(item: i, showsShortcuts: showsPageShortcuts).equatable().chatMark("chat.answer." + i.id)
+                ReplyPageCard(item: i, showsShortcuts: showsPageShortcuts, showsFooter: true).equatable().chatMark("chat.answer." + i.id)
                 if let replyModel { ReplyModelLabel(model: replyModel, itemID: i.id).equatable() }
-                ReplyUsageFooter(item: i)
             }.stackSegment()
         case .backgroundFold:
             return EmptyView().stackSegment()

@@ -1153,9 +1153,13 @@ struct AssistantText: View, Equatable {
     var item: Item
     /// The words between an agent's steps (Liquid Glass's work timeline): smaller and gray, part of the process.
     var quiet = false
+    /// When set, hosts `ReplyUsageFooter` inline beside pinned message shortcuts inside `MessageActionBarHost` (#53284).
+    var footerItem: Item? = nil
     /// Like `UserBubble`: a hub push re-evaluating the page does not re-run every answer's body (Markdown is the
     /// heaviest row there is).
-    nonisolated static func == (a: Self, b: Self) -> Bool { a.item == b.item && a.quiet == b.quiet }
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.item == b.item && a.quiet == b.quiet && a.footerItem == b.footerItem
+    }
     @Environment(\.openFile) private var openFile
     @Environment(\.rowMemoScope) private var memoScope
     /// The new conversation layout (#1666, `ChatLayout`): Persona's answer in its pale gray box.
@@ -1213,7 +1217,8 @@ struct AssistantText: View, Equatable {
         // A single line break is one, as in the terminal and Claude's web chat (#2088): not a space.
         .markdownSoftBreakMode(.lineBreak)
         .lookUpFiles(d.asked)
-        .messageActionBar(id: item.id, text: item.text ?? "", isUser: false, date: item.ts, starItem: item, quiet: quiet)
+        .messageActionBar(id: item.id, text: item.text ?? "", isUser: false, date: item.ts, starItem: item, quiet: quiet,
+                          footerItem: footerItem)
     }
 
     /// Links in a fresh answer open instantly: their pages load in the background. Only for recent answers — every
