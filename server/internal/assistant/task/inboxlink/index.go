@@ -9,14 +9,15 @@ import (
 
 // Index is the forward index matched against the open tasks it was built from.
 type Index struct {
-	index *ForwardIndex
-	tasks map[string]todobook.Todo
-	owner string
+	index   *ForwardIndex
+	tasks   map[string]todobook.Todo
+	byAgent map[todobook.SessionRef][]string // the tasks of each active Agent
+	owner   string
 }
 
 // NewIndex creates an empty forward index.
 func NewIndex() *Index {
-	return &Index{index: NewForwardIndex(), tasks: map[string]todobook.Todo{}}
+	return &Index{index: NewForwardIndex(), tasks: map[string]todobook.Todo{}, byAgent: map[todobook.SessionRef][]string{}}
 }
 
 // Owner is the assistant owner used to scope mention matching.
@@ -28,6 +29,12 @@ func (x *Index) SetOwner(owner string) { x.owner = owner }
 // AddTask indexes one open task and its repository exclusions.
 func (x *Index) AddTask(t todobook.Todo, repos []repository.TaskRepository, excluded map[string]bool) {
 	x.tasks[t.ID] = t
+	for _, a := range t.Agents {
+		if a.ReleasedAt == nil && a.DismissedAt == nil {
+			ref := todobook.SessionRef{MachineID: a.MachineID, SessionID: a.SessionID}
+			x.byAgent[ref] = append(x.byAgent[ref], t.ID)
+		}
+	}
 	waitRef, waitAt := todobook.InboxForwardWait(t)
 	var reviewLinks []string
 	if t.Supervision != nil {
@@ -42,22 +49,15 @@ func (x *Index) AddTask(t todobook.Todo, repos []repository.TaskRepository, excl
 		WithWait(waitRef, waitAt), repos, excluded)
 }
 
-// AddChatWriter records a user chat that an active task agent spoke in.
-func (x *Index) AddChatWriter(machineID, sessionID, feed string, at time.Time) {
-	tasksByAgent := map[todobook.SessionRef][]string{}
-	for id, t := range x.tasks {
-		for _, a := range t.Agents {
-			if a.ReleasedAt == nil && a.DismissedAt == nil {
-				ref := todobook.SessionRef{MachineID: a.MachineID, SessionID: a.SessionID}
-				tasksByAgent[ref] = append(tasksByAgent[ref], id)
-			}
-		}
-	}
-	ref := todobook.SessionRef{MachineID: machineID, SessionID: sessionID}
-	for _, id := range tasksByAgent[ref] {
+// HasAgent reports whether ref is an active Agent of an indexed task.
+func (x *Index) HasAgent(ref todobook.SessionRef) bool { return len(x.byAgent[ref]) > 0 }
+
+// AddChatWriter records a user chat that the active task Agent ref spoke in. Add the tasks first.
+func (x *Index) AddChatWriter(ref todobook.SessionRef, feed string, at time.Time) {
+	for _, id := range x.byAgent[ref] {
 		t := x.tasks[id]
 		if t.Thread != nil && t.Thread.ChatID == feed {
-			continue
+			continue // the verified topic follow-up owns messages in this bound chat
 		}
 		x.index.AddChatWriter(feed, id, at)
 	}

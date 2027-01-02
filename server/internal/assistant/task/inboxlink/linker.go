@@ -95,6 +95,9 @@ func (l *Linker) Copy(id string) (record.InboxItem, bool) {
 	return l.book.ItemCopy(id)
 }
 
+// CopyOf returns a detached copy of the very item r names, also after its id was given to another or left the Inbox.
+func (l *Linker) CopyOf(r ledger.Ref) record.InboxItem { return l.book.CopyOf(r) }
+
 // SaveWrites persists the writes through the inbox ledger.
 func (l *Linker) SaveWrites(ctx context.Context, writes []*ledger.Write, what string) map[string]bool {
 	return l.book.SaveWrites(ctx, writes, what)

@@ -180,7 +180,7 @@ func (s *Service) inboxTodoRoutes() {
 // confirmTodo adds the confirmed to-do suggestion (title text, due as the user left it) and files the row as turned into
 // it, as the manual way does: one tap, nothing more to ask.
 func (s *Service) confirmTodo(ctx context.Context, r ledger.Ref, text, due string, fields db.PersonalTodoFieldsEdit, sourceNote *string) (record.InboxItem, error) {
-	item, err := s.inboxLinkBridge().ConfirmTodo(ctx, r.ID(), text, due, fields, sourceNote, time.Now())
+	item, err := s.inboxLinkBridge().ConfirmTodo(ctx, r, text, due, fields, sourceNote, time.Now())
 	if errors.Is(err, inboxlink.ErrTodoSuggestion) {
 		return record.InboxItem{}, errTodoSuggestion
 	}

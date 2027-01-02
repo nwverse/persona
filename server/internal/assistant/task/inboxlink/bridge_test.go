@@ -34,6 +34,7 @@ type fakeBridgeHost struct {
 	fileTargets []string
 	changed     []string
 	createTitle string
+	createdFrom []string // source, id, notes, message and promised request of each create
 	createErr   error
 	wakes       []WakeKind
 
@@ -50,8 +51,13 @@ type fakeBridgeHost struct {
 	resumedOn assistantwire.Device
 }
 
-func (h *fakeBridgeHost) CreateFromInbox(_ context.Context, _, inboxID, title, _, _ string, _ db.TodoEdit, _ db.PersonalTodoFieldsEdit, _ *connectorwire.OwnerPromise) (todobook.Todo, bool, error) {
+func (h *fakeBridgeHost) CreateFromInbox(_ context.Context, source, inboxID, title, notes, message string, _ db.TodoEdit, _ db.PersonalTodoFieldsEdit, promise *connectorwire.OwnerPromise) (todobook.Todo, bool, error) {
 	h.createTitle = title
+	request := ""
+	if promise != nil {
+		request = string(promise.RequestID)
+	}
+	h.createdFrom = append(h.createdFrom, strings.Join([]string{source, inboxID, notes, message, request}, "|"))
 	if h.createErr != nil {
 		return todobook.Todo{}, false, h.createErr
 	}
@@ -270,20 +276,75 @@ func TestIndexChatWriterNeedsTheSameComputer(t *testing.T) {
 	for machine, want := range map[string]int{"mac-a": 1, "mac-b": 0} {
 		idx := NewIndex()
 		idx.AddTask(todobook.Todo{ID: "task-1", Agents: []todobook.TodoAgent{{MachineID: "mac-a", SessionID: "s1"}}}, nil, nil)
-		idx.AddChatWriter(machine, "s1", feed, spoke)
+		idx.AddChatWriter(todobook.SessionRef{MachineID: machine, SessionID: "s1"}, feed, spoke)
 		if got := idx.Candidates(subjectOf(item)); len(got) != want {
 			t.Fatalf("a chat written from %s matched %+v, want %d tasks", machine, got, want)
 		}
 	}
 }
 
+// The sent archive holds a day of chats, so a row must not walk the tasks again.
+func TestIndexChatWriterLooksUpTheAgent(t *testing.T) {
+	idx, at := NewIndex(), time.Now()
+	agent := func(id string) todobook.SessionRef { return todobook.SessionRef{MachineID: "mac", SessionID: id} }
+	idx.AddTask(todobook.Todo{ID: "t1", Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: "on"}, {MachineID: "mac", SessionID: "off", ReleasedAt: &at}}}, nil, nil)
+	idx.AddTask(todobook.Todo{ID: "t2", Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: "on"}}}, nil, nil)
+	if !idx.HasAgent(agent("on")) || idx.HasAgent(agent("off")) || idx.HasAgent(agent("none")) {
+		t.Fatal("only an active Agent of a task writes for it")
+	}
+	idx.AddChatWriter(agent("on"), "chat", at)
+	if got := idx.index.chats["chat"]; len(got) != 2 {
+		t.Fatalf("chat writers = %v, want both tasks of the Agent", got)
+	}
+	if n := testing.AllocsPerRun(50, func() { idx.AddChatWriter(agent("on"), "chat", at) }); n != 0 {
+		t.Fatalf("a row allocated %v times, want a lookup only", n)
+	}
+}
+
 func ptrTime(v time.Time) *time.Time { return &v }
+
+func refTo(b *Bridge, id string) (r ledger.Ref) {
+	b.links.book.Step(func(s *ledger.Step) { r = s.Ref(s.Item(id)) })
+	return r
+}
+
+// quietFlows has nothing under way for a dropped item.
+type quietFlows struct{ ledger.Flows }
+
+func (quietFlows) Forgotten(string) {}
+
+// A refresh can give the id to another item, or drop it, while the user's answer is on its way.
+func TestConfirmTodoUsesTheAnsweredItem(t *testing.T) {
+	for name, meanwhile := range map[string]func(*ledger.Book){
+		"replaced": func(b *ledger.Book) {
+			b.Publish("i1", &record.InboxItem{ID: "i1", Source: "other", Last: "c2",
+				Connector: &assistantwire.InboxConnector{URL: "https://example.com/new", OwnerPromise: &connectorwire.OwnerPromise{RequestID: "new"}}})
+		},
+		"removed": func(b *ledger.Book) { b.Drop("i1") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			items := ledger.New(reachCore{}, quietFlows{}, nil, nil, nil, nil, nil)
+			host := &fakeBridgeHost{changed: []string{"i1"}}
+			bridge := New(nil, nil, NewLinker(items, nil), nil, nil, nil, host)
+			items.Publish("i1", &record.InboxItem{ID: "i1", Source: "larkcli", Last: "c1",
+				Connector: &assistantwire.InboxConnector{OwnerPromise: &connectorwire.OwnerPromise{RequestID: "asked"}}})
+			answered, note := refTo(bridge, "i1"), "note"
+			meanwhile(items)
+			if _, err := bridge.ConfirmTodo(t.Context(), answered, "title", "", db.PersonalTodoFieldsEdit{}, &note, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			if want := []string{"larkcli|i1|note|c1|asked"}; !slices.Equal(host.createdFrom, want) {
+				t.Fatalf("made from %v, want the answered item %v", host.createdFrom, want)
+			}
+		})
+	}
+}
 
 func TestConfirmTodoClipsTitleAndMapsLoadFailure(t *testing.T) {
 	bridge, host := newTestBridge(t, "i1")
 	host.changed = []string{"i1"}
 	long := strings.Repeat("x", 250)
-	item, err := bridge.ConfirmTodo(context.Background(), "i1", long, "", db.PersonalTodoFieldsEdit{}, nil, time.Now())
+	item, err := bridge.ConfirmTodo(context.Background(), refTo(bridge, "i1"), long, "", db.PersonalTodoFieldsEdit{}, nil, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +356,7 @@ func TestConfirmTodoClipsTitleAndMapsLoadFailure(t *testing.T) {
 	}
 
 	host.createErr = ErrTodosUnavailable
-	_, err = bridge.ConfirmTodo(context.Background(), "i1", "title", "", db.PersonalTodoFieldsEdit{}, nil, time.Now())
+	_, err = bridge.ConfirmTodo(context.Background(), refTo(bridge, "i1"), "title", "", db.PersonalTodoFieldsEdit{}, nil, time.Now())
 	if !errors.Is(err, ErrTodosUnavailable) {
 		t.Fatalf("err=%v, want ErrTodosUnavailable", err)
 	}

@@ -165,16 +165,14 @@ func (b *Bridge) UndoTodos(ctx context.Context, items []TodoUndo, now time.Time)
 	return res
 }
 
-// ConfirmTodo creates the confirmed suggestion's todo and files its row.
-func (b *Bridge) ConfirmTodo(ctx context.Context, id, title, due string, fields db.PersonalTodoFieldsEdit, sourceNote *string, now time.Time) (record.InboxItem, error) {
+// ConfirmTodo creates the todo of the suggestion answered on r and files its row. The todo is made from the item the
+// user answered, not from one that took its id since.
+func (b *Bridge) ConfirmTodo(ctx context.Context, r ledger.Ref, title, due string, fields db.PersonalTodoFieldsEdit, sourceNote *string, now time.Time) (record.InboxItem, error) {
 	title = textfmt.ClipRunes(strings.TrimSpace(title), TodoTitleMax)
 	if err := inboxreconcile.CheckSuggestedDue(due); err != nil || title == "" {
 		return record.InboxItem{}, ErrTodoSuggestion
 	}
-	item, ok := b.links.Copy(id)
-	if !ok {
-		return record.InboxItem{}, ErrTodoSuggestion
-	}
+	id, item := r.ID(), b.links.CopyOf(r)
 	var notes string
 	if sourceNote != nil {
 		notes = *sourceNote

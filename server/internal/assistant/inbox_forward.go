@@ -505,10 +505,10 @@ func (h inboxLinkHost) LoadIndex(ctx context.Context) (*inboxlink.Index, error) 
 		}
 		feed, chat := wroteFeed(row)
 		ref, writer := outboundChatSession(row)
-		if !chat || !writer || !(!chatReplyChatMuted(cfg, feed) && !h.s.chatReplyTakenOver(ctx, feed, row.At, now)) {
+		if !chat || !writer || !idx.HasAgent(ref) || chatReplyChatMuted(cfg, feed) || h.s.chatReplyTakenOver(ctx, feed, row.At, now) {
 			continue
 		}
-		idx.AddChatWriter(ref.MachineID, ref.SessionID, feed, row.At)
+		idx.AddChatWriter(ref, feed, row.At)
 	}
 	return idx, nil
 }
