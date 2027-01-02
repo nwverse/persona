@@ -49,17 +49,18 @@ type ChatThread struct {
 }
 
 // TopicBindingForSession selects the group-topic key bound to exactly this persona conversation. Entries older than
-// keep (a zero At is undated legacy state) are expired. A root message alias (om_…) and the real topic key (omt_…) of
-// one binding share a chat and resolve to the canonical topic key. One conversation bound to several group chats or
-// several distinct topics is ambiguous and fails closed instead of silently choosing a destination.
+// keep (a zero At is undated legacy state) are expired. A real topic is the canonical omt_ key: when the conversation
+// has one, it is the only destination returned (root-message om_ aliases are ignored). When the conversation has only
+// root keys, a canonical topic anywhere in the same chat means the topic was canonicalized or rebound to another
+// session, so the stale root fails closed; multiple chats, canonical topics or roots are ambiguous and fail closed.
 func TopicBindingForSession(sessions map[string]*ChatThread, machine, session string, now time.Time, keep time.Duration) (chatID, threadID string, ok bool) {
 	if machine == "" || session == "" {
 		return "", "", false
 	}
 	type binding struct{ chat, thread string }
-	byChat := map[string][]binding{}
+	valid := map[string][]binding{} // every valid, non-expired key per chat
 	for key, t := range sessions {
-		if t == nil || t.Target.Kind != ChatPersona || t.Target.MachineID != machine || t.Target.SessionID != session {
+		if t == nil {
 			continue
 		}
 		if !t.At.IsZero() && now.Sub(t.At) > keep {
@@ -71,17 +72,27 @@ func TopicBindingForSession(sessions map[string]*ChatThread, machine, session st
 			chat != strings.TrimSpace(chat) || thread != strings.TrimSpace(thread) {
 			continue
 		}
-		byChat[chat] = append(byChat[chat], binding{chat: chat, thread: thread})
+		valid[chat] = append(valid[chat], binding{chat: chat, thread: thread})
 	}
-	if len(byChat) != 1 {
+	sessionChats := map[string][]binding{}
+	for chat, keys := range valid {
+		for _, b := range keys {
+			t := sessions[chat+"/"+b.thread]
+			if t.Target.Kind == ChatPersona && t.Target.MachineID == machine && t.Target.SessionID == session {
+				sessionChats[chat] = append(sessionChats[chat], b)
+			}
+		}
+	}
+	if len(sessionChats) != 1 {
 		return "", "", false // no binding, or the conversation is bound to more than one group chat
 	}
-	var keys []binding
-	for _, list := range byChat {
-		keys = list
+	chat := ""
+	var mine []binding
+	for c, keys := range sessionChats {
+		chat, mine = c, keys
 	}
 	var canonical, roots []binding
-	for _, b := range keys {
+	for _, b := range mine {
 		if strings.HasPrefix(b.thread, "om_") {
 			roots = append(roots, b)
 		} else {
@@ -89,19 +100,21 @@ func TopicBindingForSession(sessions map[string]*ChatThread, machine, session st
 		}
 	}
 	switch {
-	case len(canonical) == 1 && len(roots) <= 1:
-		// One canonical topic and at most its single root-message alias (the topic upgrade copies that binding).
-		// Timestamps can diverge after a successful mirror refreshes the canonical entry, so they are not a linkage key.
-		return canonical[0].chat, canonical[0].thread, true
 	case len(canonical) == 1:
-		return "", "", false // several root messages alongside a canonical topic: ambiguous extra topics
+		return canonical[0].chat, canonical[0].thread, true // the canonical topic is authoritative; roots are aliases
 	case len(canonical) > 1:
-		return "", "", false // several distinct topics in the same chat
-	case len(roots) == 1:
-		return roots[0].chat, roots[0].thread, true // legacy state with only a root-message key
-	default:
-		return "", "", false // several root aliases without a canonical topic: ambiguous
+		return "", "", false // several distinct topics for the session in one chat
+	case len(roots) != 1:
+		return "", "", false // no canonical topic and not exactly one legacy root alias
 	}
+	// Root-only for this session: fail closed if the chat already has any canonical topic (it may have been
+	// canonicalized and rebound to another session), so a stale root cannot target a replaced route.
+	for _, b := range valid[chat] {
+		if !strings.HasPrefix(b.thread, "om_") {
+			return "", "", false
+		}
+	}
+	return roots[0].chat, roots[0].thread, true
 }
 
 // ChatResolved is a target as it is now: the machine and conversation, and what to call it. IsNew: no conversation

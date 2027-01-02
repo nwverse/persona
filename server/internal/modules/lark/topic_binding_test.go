@@ -2,10 +2,12 @@ package lark
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"pgregory.net/rapid"
 )
 
 func personaThread(machine, session string, at time.Time) *assistantwire.ChatThread {
@@ -75,11 +77,6 @@ func TestTopicBindingForSessionFailsClosedOnAmbiguity(t *testing.T) {
 			"oc_g/om_a": personaThread("server", "space-1", now),
 			"oc_g/om_b": personaThread("server", "space-1", now),
 		},
-		"canonical topic plus two root aliases": {
-			"oc_g/omt_a": personaThread("server", "space-1", now),
-			"oc_g/om_b":  personaThread("server", "space-1", now),
-			"oc_g/om_c":  personaThread("server", "space-1", now),
-		},
 	}
 	for name, sessions := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -126,6 +123,31 @@ func TestTopicBindingForSessionRootAliasSurvivesRefreshDivergence(t *testing.T) 
 	}
 }
 
+func TestTopicBindingForSessionCanonicalIsAuthoritativeOverRoots(t *testing.T) {
+	now := time.Unix(1000, 0)
+	sessions := map[string]*assistantwire.ChatThread{
+		"oc_g/omt_a": personaThread("server", "space-1", now),
+		"oc_g/om_b":  personaThread("server", "space-1", now.Add(-time.Hour)),
+		"oc_g/om_c":  personaThread("server", "space-1", now.Add(-2*time.Hour)),
+	}
+	chat, thread, ok := assistantwire.TopicBindingForSession(sessions, "server", "space-1", now, botThreadsKeepFor)
+	if !ok || thread != "omt_a" {
+		t.Fatalf("canonical must win over any root keys: %q/%q %v", chat, thread, ok)
+	}
+}
+
+func TestTopicBindingForSessionStaleRootFailsAfterRebindToAnotherSession(t *testing.T) {
+	now := time.Unix(1000, 0)
+	sessions := map[string]*assistantwire.ChatThread{
+		// The chat was canonicalized and rebound to space-2; space-1's root alias is stale.
+		"oc_g/omt_a": personaThread("server", "space-2", now),
+		"oc_g/om_b":  personaThread("server", "space-1", now.Add(-time.Hour)),
+	}
+	if _, _, ok := assistantwire.TopicBindingForSession(sessions, "server", "space-1", now, botThreadsKeepFor); ok {
+		t.Fatal("a stale root in a chat that now has a canonical topic for another session must fail closed")
+	}
+}
+
 func TestAuthorizedTopicDestinationChecksLiveSpace(t *testing.T) {
 	s := authorizedSpaceService(t, map[string]string{"oc_g": "research"}, []string{"oc_g"})
 	ctx := t.Context()
@@ -166,4 +188,110 @@ func TestMirrorGroupAllowedRejectsReboundSpaceOnRetry(t *testing.T) {
 	if assistantwire.MirrorGroupAllowed(removed, to) {
 		t.Fatal("a group removed from the chat list must reject the retry")
 	}
+}
+
+// The selector gate needs property coverage (server/REVIEW.md "Property tests"): random mixtures of machines,
+// chats, root/canonical keys, timestamps and stale entries must always satisfy exact match, TTL and fail-closed
+// ambiguity invariants.
+func TestTopicBindingForSessionRapid(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		now := time.Unix(1_000_000, 0)
+		chats := []string{"oc_a", "oc_b"}
+		machines := []string{"m1", "m2"}
+		sessions := []string{"s1", "s2"}
+		m := map[string]*assistantwire.ChatThread{}
+		n := rapid.IntRange(0, 14).Draw(t, "entries")
+		for i := 0; i < n; i++ {
+			chat := rapid.SampledFrom(chats).Draw(t, "chat")
+			canonical := rapid.Bool().Draw(t, "canonical")
+			prefix := "om_"
+			if canonical {
+				prefix = "omt_"
+			}
+			thread := prefix + rapid.StringMatching(`[a-z0-9]{2,4}`).Draw(t, "tid")
+			machine := rapid.SampledFrom(machines).Draw(t, "machine")
+			session := rapid.SampledFrom(sessions).Draw(t, "session")
+			ageHours := rapid.IntRange(0, 40*24).Draw(t, "age_hours")
+			at := now.Add(-time.Duration(ageHours) * time.Hour)
+			m[chat+"/"+thread] = personaThread(machine, session, at)
+		}
+
+		for _, machine := range machines {
+			for _, session := range sessions {
+				chat, thread, ok := assistantwire.TopicBindingForSession(m, machine, session, now, botThreadsKeepFor)
+				// Independent view of the non-expired entries matching this session.
+				type key struct{ chat, thread string }
+				var mine []key
+				chatHasCanonical := map[string]bool{}
+				for k, th := range m {
+					if th == nil {
+						continue
+					}
+					expired := !th.At.IsZero() && now.Sub(th.At) > botThreadsKeepFor
+					c, tid, found := strings.Cut(k, "/")
+					if !found || expired {
+						continue
+					}
+					if !strings.HasPrefix(tid, "om_") {
+						chatHasCanonical[c] = true
+					}
+					if th.Target.Kind == assistantwire.ChatPersona &&
+						th.Target.MachineID == machine && th.Target.SessionID == session {
+						mine = append(mine, key{c, tid})
+					}
+				}
+				chats := map[string]bool{}
+				canonical := 0
+				roots := 0
+				onlyChat := ""
+				for _, k := range mine {
+					chats[k.chat] = true
+					onlyChat = k.chat
+					if strings.HasPrefix(k.thread, "om_") {
+						roots++
+					} else {
+						canonical++
+					}
+				}
+				switch {
+				case len(chats) != 1:
+					if ok {
+						t.Fatalf("multiple/no chats for %s/%s returned %q/%q", machine, session, chat, thread)
+					}
+				case canonical > 1:
+					if ok {
+						t.Fatalf("multiple canonical topics for %s/%s returned %q/%q", machine, session, chat, thread)
+					}
+				case canonical == 1:
+					if !ok {
+						t.Fatalf("single canonical for %s/%s must be returned: %q/%q ok=%v", machine, session, chat, thread, ok)
+					}
+					// The returned thread must be the canonical one, never a root alias.
+					if strings.HasPrefix(thread, "om_") {
+						t.Fatalf("root alias %q returned despite canonical topic", thread)
+					}
+				case roots == 1 && !chatHasCanonical[onlyChat]:
+					var rootThread string
+					for _, k := range mine {
+						if strings.HasPrefix(k.thread, "om_") {
+							rootThread = k.thread
+						}
+					}
+					if !ok || thread != rootThread {
+						t.Fatalf("legacy root-only binding = %q/%q ok=%v, want root %q", chat, thread, ok, rootThread)
+					}
+				default:
+					if ok {
+						t.Fatalf("ambiguous/stale roots for %s/%s returned %q/%q", machine, session, chat, thread)
+					}
+				}
+				if ok {
+					th := m[chat+"/"+thread]
+					if th == nil || th.Target.MachineID != machine || th.Target.SessionID != session {
+						t.Fatalf("returned key does not match the requested session: %q/%q", chat, thread)
+					}
+				}
+			}
+		}
+	})
 }
