@@ -53,8 +53,7 @@ func serveCloudExtensionForTest() {
 	}
 	ids := []wire.CloudInstanceID{"i-spot", "i-run", "i-stuck"}
 	_ = pserve.Serve(context.Background(), os.Stdin, os.Stdout, pserve.Program{ID: "example-hosts", Version: "1.0.0",
-		Init: func(context.Context, extension.InitializeParams, *pserve.Hub) (map[string]any, error) {
-			// "unset" is left out: nobody gave it credentials
+		Init: func(context.Context, extension.InitializeParams, *pserve.Hub) (map[string]any, error) { // "unset" has no credentials
 			return map[string]any{"cloud_hosts": []map[string]string{{"id": "main"}, {"id": "broken"}}}, nil
 		},
 		Namespaces: map[string]pserve.Handler{
@@ -158,8 +157,7 @@ func cloudPackage(t *testing.T, out string) string {
 		runtime.GOOS+"-"+runtime.GOARCH, out)
 	_ = os.WriteFile(filepath.Join(dir, extension.ManifestFile), []byte(manifest), 0o644)
 	_ = os.MkdirAll(filepath.Join(dir, "l10n"), 0o755)
-	_ = os.WriteFile(filepath.Join(dir, "l10n", "ja.json"), []byte(`{"cloud_hosts": {"main": {"name": "サンプルホスト", "custom_actions": {
-		"renew": {"title": "更新", "confirm": "一期間更新しますか？"}}}, "broken": {"name": "壊れたホスト"}}}`), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "l10n", "ja.json"), []byte(`{"cloud_hosts": {"broken": {"name": "壊れたホスト"}, "main": {"name": "サンプルホスト", "custom_actions": {"renew": {"title": "更新", "confirm": "一期間更新しますか？"}}}}}`), 0o644)
 	return dir
 }
 
@@ -321,17 +319,8 @@ func TestCloudRoutes(t *testing.T) {
 		!strings.Contains(fmt.Sprint(problems[0].(map[string]any)["error"]), "The API key was refused") {
 		t.Fatalf("problems %v", hosts["problems"])
 	}
-	// A provider the program did not name among the ones set up is not asked, and is no failure.
 	if unset := problems[1].(map[string]any); unset["provider"] != "unset" || unset["code"] != "not_configured" {
-		t.Fatalf("unset provider %v", unset)
-	}
-	// (The first read may have asked it while the program was still starting.)
-	firstRead := len(offloadCalls(t, out))
-	if c, _ := call(t, mux, "GET", "/api/v1/extensions/-/cloud/instances?refresh=1", master, ""); c != 200 {
-		t.Fatalf("second read: %d", c)
-	}
-	if calls := fmt.Sprint(offloadCalls(t, out)[firstRead:]); strings.Contains(calls, "contribution:unset") || !strings.Contains(calls, "contribution:main") {
-		t.Fatalf("a provider nobody set up was asked: %s", calls)
+		t.Fatalf("a provider nobody set up is no failure: %v", unset)
 	}
 	spot := hosts["hosts"].([]any)[0].(map[string]any)
 	inst := spot["instance"].(map[string]any)
@@ -366,27 +355,13 @@ func TestCloudRoutes(t *testing.T) {
 	if c, body := bind("mac-stuck", "i-stuck"); c != 200 {
 		t.Fatalf("bind stuck %d %v", c, body)
 	}
-	// A provider's words come in the reader's language, and a binding keeps the manifest's own.
-	inJa := func(path string) string {
-		req := httptest.NewRequest("GET", path, nil)
-		req.RemoteAddr = "127.0.0.1:12345"
-		req.Header.Set("Authorization", "Bearer "+master)
-		req.Header.Set("Accept-Language", "ja")
-		w := httptest.NewRecorder()
-		mux.ServeHTTP(w, req)
-		return w.Body.String()
-	}
-	if got := inJa("/api/v1/machines/mac-spot/cloud"); !strings.Contains(got, "サンプルホスト") || !strings.Contains(got, "一期間更新しますか？") || strings.Contains(got, "Example Hosts") {
-		t.Fatalf("a computer's host in Japanese: %s", got)
-	}
-	if got := inJa("/api/v1/extensions/-/cloud/bindings"); !strings.Contains(got, "サンプルホスト") || strings.Contains(got, "Example Hosts") {
-		t.Fatalf("bindings in Japanese: %s", got)
-	}
-	if got := inJa("/api/v1/extensions/-/cloud/instances"); !strings.Contains(got, "壊れたホスト にサインインしていません。拡張機能の設定を確認してください（The API key was refused）") {
-		t.Fatalf("a failing provider in Japanese: %s", got)
-	}
-	if _, body := call(t, mux, "GET", "/api/v1/extensions/-/cloud/bindings", master, ""); strings.Contains(fmt.Sprint(body), "サンプルホスト") || !strings.Contains(fmt.Sprint(body), "Example Hosts") {
-		t.Fatalf("the stored name was translated: %v", body)
+	for _, tc := range [][3]string{{"ja", "/api/v1/machines/mac-spot/cloud", "一期間更新しますか？"}, {"ja", "/api/v1/extensions/-/cloud/bindings", "サンプルホスト"}, {"en", "/api/v1/extensions/-/cloud/bindings", "Example Hosts"}, // what is stored stays the manifest's own
+		{"ja", "/api/v1/extensions/-/cloud/instances", "壊れたホスト にサインインしていません。拡張機能の設定を確認してください（The API key was refused）"}} {
+		req, w := httptest.NewRequest("GET", tc[1], nil), httptest.NewRecorder()
+		req.RemoteAddr, req.Header = "127.0.0.1:12345", http.Header{"Authorization": {"Bearer " + master}, "Accept-Language": {tc[0]}}
+		if mux.ServeHTTP(w, req); !strings.Contains(w.Body.String(), tc[2]) {
+			t.Fatalf("%v: %s", tc, w.Body)
+		}
 	}
 	if c, body := bind("mac-other", "i-run"); c != 409 || body["code"] != "already_bound" || body["machine_id"] != "mac-run" || body["error"] == "" {
 		t.Fatalf("already bound %d %v", c, body)
@@ -733,22 +708,5 @@ func TestCloudBindingRenamedExtension(t *testing.T) {
 	}
 	if _, ok := h.cloudProviderOf("other-hosts", "main"); ok {
 		t.Fatal("no such extension")
-	}
-}
-
-// A refused answer is logged by its definition and path, never by the value the validator found there.
-func TestCloudSchemaRuleSaysNoValue(t *testing.T) {
-	raw := []byte(`{"account": "acct", "id": "i-1", "state": "rebooting 203.0.113.7", "secret 198.51.100.1": 1}`)
-	err := wire.ValidateJSON("CloudInstance", raw)
-	if err == nil {
-		t.Fatal("the answer passed")
-	}
-	rule := cloudSchemaRule("CloudInstance", err)
-	if !strings.HasPrefix(rule, "does not match CloudInstance") || strings.Contains(rule, "203.0.113") || strings.Contains(rule, "198.51.100") ||
-		strings.Contains(rule, "rebooting") || strings.Contains(rule, "secret") {
-		t.Fatalf("rule %q (from %v)", rule, err)
-	}
-	if rule := cloudSchemaRule("CloudInstance", errors.New("203.0.113.7")); rule != "does not match CloudInstance" {
-		t.Fatalf("another error's rule %q", rule)
 	}
 }

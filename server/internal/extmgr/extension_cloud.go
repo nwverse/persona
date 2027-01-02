@@ -15,17 +15,14 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/netip"
-	"net/url"
 	"slices"
-	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extmgr/cloudanswer"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -126,45 +123,17 @@ func (h *Manager) cloudProviders() []cloudProvider {
 	return out
 }
 
-// cloudIn is p with its name and its custom actions' words in lang (the package's l10n). What is stored keeps the
-// manifest's own words.
+// cloudIn is p with its name and its custom actions' words in lang (l10n). What is stored keeps the manifest's own.
 func (h *Manager) cloudIn(p cloudProvider, lang i18n.Lang) cloudProvider {
-	if h.extensions == nil || h.extensions.reg == nil {
+	if p.extension == "" { // not installed
 		return p
 	}
-	ext := h.extensions.reg.Snapshot(p.extension)
-	if ext == nil {
-		return p
+	if ext := h.extensions.reg.Snapshot(p.extension); ext != nil {
+		it := ext.L10n.CloudHost(lang, extension.CloudHostItem{ID: p.contribution, Name: p.name, Vendor: p.vendor, CustomActions: p.customActions})
+		p.ownName = cmp.Or(p.ownName, p.name)
+		p.name, p.customActions = it.Name, it.CustomActions
 	}
-	it := ext.L10n.CloudHost(lang, extension.CloudHostItem{ID: p.contribution, Name: p.name, Vendor: p.vendor, CustomActions: p.customActions})
-	p.ownName = cmp.Or(p.ownName, p.name)
-	p.name, p.customActions = it.Name, it.CustomActions
 	return p
-}
-
-// cloudSetUp reports whether the user set t up, as its program said when it started: the cloud_hosts it contributes are
-// the ones with credentials or hosts. A program that says nothing of them is taken to offer them all.
-func cloudSetUp(t cloudTarget) bool {
-	res, ok := t.hp.proc.Result()
-	if !ok {
-		return true
-	}
-	raw, ok := res.Contributes["cloud_hosts"]
-	if !ok {
-		return true
-	}
-	var items []struct {
-		ID wire.CloudProviderID `json:"id"`
-	}
-	if json.Unmarshal(raw, &items) != nil {
-		return true
-	}
-	for _, it := range items {
-		if it.ID == t.p.contribution {
-			return true
-		}
-	}
-	return false
 }
 
 // cloudProviderOf is the contribution of ext (followed through renames), on or off.
@@ -185,6 +154,12 @@ func (h *Manager) cloudProviderOf(ext string, contribution wire.CloudProviderID)
 type cloudTarget struct {
 	p  cloudProvider
 	hp *hubExtension
+}
+
+// setUp reports whether the user set t up, as far as its program has said.
+func (t cloudTarget) setUp() bool {
+	res, _ := t.hp.proc.Result()
+	return cloudanswer.SetUp(res.Contributes, t.p.contribution)
 }
 
 // cloudState is the manager's own cloud state: the lock around the bindings row's read-modify-write, and the
@@ -284,9 +259,8 @@ func (h *Manager) getCloudBindings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	list = slices.Clone(nonNilBindings(list))
-	lang := h.offloadLang(r)
 	for i := range list {
-		list[i] = h.cloudBindingIn(list[i], lang)
+		list[i] = h.cloudBindingIn(list[i], h.offloadLang(r))
 	}
 	writeJSON(w, wire.CloudBindings{Bindings: list})
 }
@@ -347,11 +321,11 @@ func (h *Manager) cloudHosts(ctx context.Context, lang i18n.Lang, refresh bool) 
 			defer wg.Done()
 			t, f := h.cloudTargetOf(p.extension, p.contribution)
 			t.p = h.cloudIn(t.p, lang)
-			if f == nil && cloudSetUp(t) {
+			if f == nil && t.setUp() {
 				answers[i].list, f = h.cloudInstanceList(ctx, lang, t, refresh)
 			}
 			// Checked again after the call: a program that was still starting had not said yet what is set up.
-			if t.hp != nil && !cloudSetUp(t) { // no failure: the apps offer to set it up
+			if t.hp != nil && !t.setUp() { // no failure: the apps offer to set it up
 				f = cloudFail(http.StatusConflict, codeCloudNotConfigured, cloudErr("not_configured", i18n.Args{"name": t.p.name}))
 			}
 			answers[i].f = f
@@ -404,7 +378,7 @@ func (h *Manager) cloudInstanceList(ctx context.Context, lang i18n.Lang, t cloud
 	if len(list.Instances) > cloudInstancesMost {
 		return wire.CloudInstanceList{}, h.badCloudAnswer(t, "cloud.instances", "more than 500 instances")
 	}
-	out := wire.CloudInstanceList{Partial: list.Partial, Detail: cloudLine(list.Detail, cloudTextMost), Instances: []wire.CloudInstance{}}
+	out := wire.CloudInstanceList{Partial: list.Partial, Detail: cloudanswer.Line(list.Detail, cloudTextMost), Instances: []wire.CloudInstance{}}
 	for _, inst := range list.Instances {
 		if slices.ContainsFunc(out.Instances, func(o wire.CloudInstance) bool { return o.Account == inst.Account && o.ID == inst.ID }) {
 			continue
@@ -437,7 +411,7 @@ func (h *Manager) cloudCall(ctx context.Context, t cloudTarget, timeout time.Dur
 		return h.cloudCallFailure(ctx, t, method, err)
 	}
 	if err := wire.ValidateJSON(def, raw); err != nil {
-		return h.badCloudAnswer(t, method, cloudSchemaRule(def, err))
+		return h.badCloudAnswer(t, method, cloudanswer.Line(cloudanswer.SchemaRule(def, err), cloudTextMost))
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
 		return h.badCloudAnswer(t, method, "undecodable as "+def)
@@ -461,7 +435,7 @@ func (h *Manager) cloudCallFailure(ctx context.Context, t cloudTarget, method st
 		return cloudFail(http.StatusBadGateway, codeCloudPluginFailed, cloudErr("not_provided", name))
 	case re != nil && cloudProviderStatus[wire.CloudErrorCode(re.Code)] != 0:
 		f := cloudFail(cloudProviderStatus[wire.CloudErrorCode(re.Code)], re.Code, cloudErr(re.Code, name))
-		f.detail = cloudLine(re.Message, cloudProviderWordsMost)
+		f.detail = cloudanswer.Line(re.Message, cloudProviderWordsMost)
 		return f
 	}
 	why := err.Error()
@@ -470,7 +444,7 @@ func (h *Manager) cloudCallFailure(ctx context.Context, t cloudTarget, method st
 	}
 	h.extensions.logf("plugin %s: %s failed", t.p.extension, method)
 	f := cloudFail(http.StatusBadGateway, codeCloudPluginFailed, cloudErr("failed", name))
-	f.detail = cloudLine(why, cloudProviderWordsMost)
+	f.detail = cloudanswer.Line(why, cloudProviderWordsMost)
 	return f
 }
 
@@ -482,40 +456,26 @@ func (h *Manager) badCloudAnswer(t cloudTarget, method, rule string) *cloudFailu
 	return cloudFail(http.StatusBadGateway, codeCloudPluginFailed, cloudErr("bad_answer", i18n.Args{"name": t.p.name}))
 }
 
-// cloudSchemaRule names where an answer broke def: the definition and the JSON path of the first error, never the
-// value found there.
-func cloudSchemaRule(def string, err error) string {
-	var ve *wire.ValidationError
-	if !errors.As(err, &ve) || len(ve.Errors) == 0 {
-		return "does not match " + def
-	}
-	path, _, _ := strings.Cut(ve.Errors[0], ": ")
-	if !strings.HasPrefix(path, "$") {
-		return "does not match " + def
-	}
-	return "does not match " + cmp.Or(ve.Def, def) + " at " + cloudLine(path, cloudTextMost)
-}
-
 // cloudCheckInstance is inst as the hub passes it on: text on one line and clipped, only plain IP addresses, the
 // console link only when it is https without credentials, only the standard actions (each once) and only the custom
 // actions p's manifest declares.
 func cloudCheckInstance(p cloudProvider, inst wire.CloudInstance) wire.CloudInstance {
-	inst.DisplayName = cloudLine(inst.DisplayName, cloudDisplayNameMost)
-	inst.StateDetail = cloudLine(inst.StateDetail, cloudTextMost)
-	inst.Region = cloudLine(inst.Region, cloudShortTextMost)
-	inst.Zone = cloudLine(inst.Zone, cloudShortTextMost)
-	inst.PublicIps = cloudIPs(inst.PublicIps)
-	inst.PrivateIps = cloudIPs(inst.PrivateIps)
+	inst.DisplayName = cloudanswer.Line(inst.DisplayName, cloudDisplayNameMost)
+	inst.StateDetail = cloudanswer.Line(inst.StateDetail, cloudTextMost)
+	inst.Region = cloudanswer.Line(inst.Region, cloudShortTextMost)
+	inst.Zone = cloudanswer.Line(inst.Zone, cloudShortTextMost)
+	inst.PublicIps = cloudanswer.IPs(inst.PublicIps)
+	inst.PrivateIps = cloudanswer.IPs(inst.PrivateIps)
 	if inst.Spec != nil {
 		s := *inst.Spec
-		s.Size, s.Arch, s.OS = cloudLine(s.Size, cloudShortTextMost), cloudLine(s.Arch, 20), cloudLine(s.OS, cloudShortTextMost)
+		s.Size, s.Arch, s.OS = cloudanswer.Line(s.Size, cloudShortTextMost), cloudanswer.Line(s.Arch, 20), cloudanswer.Line(s.OS, cloudShortTextMost)
 		inst.Spec = &s
 	}
 	if inst.Lifecycle != nil {
 		l := *inst.Lifecycle
 		inst.Lifecycle = &l
 	}
-	if !cloudLink(inst.ConsoleURL) {
+	if !cloudanswer.Link(inst.ConsoleURL) {
 		inst.ConsoleURL = ""
 	}
 	var actions []wire.CloudActionKind
@@ -560,41 +520,4 @@ func cloudHostOf(p cloudProvider, inst wire.CloudInstance, machineID wire.CloudM
 	}
 	return wire.CloudHost{Extension: p.extension, Provider: p.contribution, ProviderName: p.name, Vendor: p.vendor, Instance: inst,
 		Actions: actions, MachineID: machineID}
-}
-
-// cloudIPs are the plain IPv4 and IPv6 addresses of list (no zone, no port, no name), each once, in their order.
-func cloudIPs(list []string) []string {
-	var out []string
-	for _, s := range list {
-		a, err := netip.ParseAddr(strings.TrimSpace(s))
-		if err != nil || a.Zone() != "" {
-			continue
-		}
-		if v := a.String(); !slices.Contains(out, v) {
-			out = append(out, v)
-		}
-	}
-	return out
-}
-
-// cloudLink reports whether s is an https address with a host and without credentials.
-func cloudLink(s string) bool {
-	if s == "" || strings.ContainsFunc(s, unicode.IsControl) {
-		return false
-	}
-	u, err := url.Parse(s)
-	return err == nil && u.Scheme == "https" && u.User == nil && u.Host != ""
-}
-
-// cloudLine is a provider's text on one line with no control characters, clipped to most.
-func cloudLine(s string, most int) string {
-	if s == "" {
-		return ""
-	}
-	return providerWords(strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return ' '
-		}
-		return r
-	}, s), most)
 }

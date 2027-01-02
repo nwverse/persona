@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/extmgr/cloudanswer"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -179,7 +180,7 @@ func (h *Manager) cloudCardSummary(lang i18n.Lang, m *Machine, b wire.CloudBindi
 		key = "card_destructive"
 	}
 	lines := []string{i18n.T(lang, cloudI18n+key, i18n.Args{"instance": instance, "machine": m.name(), "action": action})}
-	if question = cloudLine(question, cloudTextMost); question != "" {
+	if question = cloudanswer.Line(question, cloudTextMost); question != "" {
 		lines = append(lines, question)
 	}
 	if in.Reconnect {

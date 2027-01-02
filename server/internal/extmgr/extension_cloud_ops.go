@@ -21,6 +21,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/cloudanswer"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -428,22 +429,22 @@ func (h *Manager) cloudAct(ctx context.Context, lang i18n.Lang, actor string, m 
 	}
 	if res.Status == wire.CloudActionStatusRefused {
 		f := cloudFail(http.StatusUnprocessableEntity, codeCloudRefused, cloudErr("refused", i18n.Args{"name": t.p.name}))
-		f.detail = cloudLine(res.Message, cloudProviderWordsMost)
+		f.detail = cloudanswer.Line(res.Message, cloudProviderWordsMost)
 		return failed(f)
 	}
-	out := wire.CloudActionOutcome{Status: res.Status, Message: cloudLine(res.Message, cloudTextMost)}
+	out := wire.CloudActionOutcome{Status: res.Status, Message: cloudanswer.Line(res.Message, cloudTextMost)}
 	if res.Instance != nil && res.Instance.Account == ref.Account && res.Instance.ID == ref.ID {
 		after := cloudCheckInstance(t.p, *res.Instance)
 		host := cloudHostOf(t.p, after, mid)
 		out.Host = &host
 		h.cloudNoteSeen(wctx, []cloudSeenNote{{machineID: mid, p: t.p, inst: after}})
 	}
-	if cloudLink(res.URL) {
+	if cloudanswer.Link(res.URL) {
 		out.URL, out.ExpiresAt = res.URL, res.ExpiresAt
 	}
 	if res.Snapshot != nil {
 		s := *res.Snapshot
-		s.Name = cloudLine(s.Name, cloudSnapshotNameMost)
+		s.Name = cloudanswer.Line(s.Name, cloudSnapshotNameMost)
 		out.Snapshot = &s
 	}
 	switch {
@@ -490,7 +491,7 @@ func (h *Manager) cloudSnapshots(ctx context.Context, lang i18n.Lang, m *Machine
 	}
 	out := wire.CloudSnapshots{Snapshots: []wire.CloudSnapshot{}}
 	for _, s := range list.Snapshots {
-		s.Name = cloudLine(s.Name, cloudSnapshotNameMost)
+		s.Name = cloudanswer.Line(s.Name, cloudSnapshotNameMost)
 		out.Snapshots = append(out.Snapshots, s)
 	}
 	return out, nil
