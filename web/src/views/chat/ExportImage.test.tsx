@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { initI18n } from "../../i18n";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { currentLanguage, initI18n } from "../../i18n";
 import type { ForwardChat, ForwardPick } from "../../lib/forward";
 import type { ShareImageSelectionSource, ShareImageSource } from "../../lib/share-image";
 import { SHARE_REDACT_TERMS_KEY } from "../../lib/share-redact";
@@ -54,14 +54,27 @@ let clipboardText = "";
 let clipboardItems: unknown[] = [];
 let clipboardWriteMock: ReturnType<typeof vi.fn>;
 
+// Capture a real clock before any test spies on `Date.now` so readiness waits always bound wall time.
+const realNow = Date.now.bind(Date);
+const STUDIO_READY_TIMEOUT_MS = 8_000;
+
 async function flushStudio(ready: () => boolean = () => Boolean(document.querySelector("[data-share-preview-body] [data-export-block]"))) {
-  const until = Date.now() + 2000;
-  while (Date.now() < until) {
+  const until = realNow() + STUDIO_READY_TIMEOUT_MS;
+  await act(async () => {
+    await vi.dynamicImportSettled();
+    await Promise.resolve();
+  });
+  if (ready()) return;
+  while (realNow() < until) {
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 15));
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      await vi.dynamicImportSettled();
     });
     if (ready()) return;
   }
+  const blocks = document.querySelectorAll("[data-share-preview-body] [data-export-block]").length;
+  const dialog = Boolean(document.querySelector("[data-export-dialog]"));
+  throw new Error(`flushStudio timed out after ${STUDIO_READY_TIMEOUT_MS}ms (dialog=${dialog}, blocks=${blocks})`);
 }
 
 function setInputValue(input: HTMLInputElement, value: string) {
@@ -143,8 +156,20 @@ const defaultSource: ShareImageSource = {
   with: [userPick, replyPick],
 };
 
-beforeEach(async () => {
+beforeAll(async () => {
+  // Preload non-default locale catalogs outside per-test 15s testTimeout: `src/i18n/test-setup.ts` only loads
+  // `zh-Hans`, so cold `initI18n("ja")` / `initI18n("en")` virtual catalog builds under contended core-only CI
+  // would otherwise be billed to the first test that requests each locale (#52606).
+  await initI18n("ja");
   await initI18n("en");
+}, 60_000);
+
+afterAll(async () => {
+  await initI18n("zh-Hans");
+});
+
+beforeEach(async () => {
+  if (currentLanguage() !== "en") await initI18n("en");
   localStorage.clear();
   blobSeq = 0;
   clipboardText = "";
@@ -191,11 +216,16 @@ afterEach(async () => {
     root.unmount();
     disposeShareImageHost();
   });
+  // Wait for any in-flight `captureBlobs()` offscreen host (e.g., when clipboard.write rejects before `settle()`
+  // finishes its animation frames) to remove itself so the next test never queries a stale `[data-share-preview-body]`.
+  const until = realNow() + 2_000;
+  while (document.querySelector("[data-export-capturing]") && realNow() < until) {
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  }
   host.remove();
   localStorage.clear();
   document.documentElement.classList.remove("dark");
   vi.restoreAllMocks();
-  await initI18n("zh-Hans");
 });
 
 describe("Share-Image Studio UI (#26357)", () => {
@@ -1450,7 +1480,7 @@ describe("Share-Image Studio clipboard copy (#31767)", () => {
     ] as const;
 
     for (const [lang, expected] of expectedByLang) {
-      await initI18n(lang);
+      if (currentLanguage() !== lang) await initI18n(lang);
       act(() => root.render(<><ExportImage source={defaultSource} onClose={() => {}} /><Toasts /></>));
       await flushStudio();
       clearVisibleToasts();
