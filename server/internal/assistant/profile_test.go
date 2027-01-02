@@ -216,12 +216,8 @@ func TestSettingsAndMemoryRequireFullRole(t *testing.T) {
 	f.devices = []Device{{ID: "server", Name: "server", Kind: "local", Home: "/home/me"}}
 	f.hello.Assistant.Machines = []string{"server"}
 	s := newTestService(t, f)
-	do := func(method, path, role, body string) int {
-		return serveAs(s, role, method, path, body).Code
-	}
-	for _, tc := range []struct {
-		method, path, body string
-	}{
+	do := func(method, path, role, body string) int { return serveAs(s, role, method, path, body).Code }
+	for _, tc := range []struct{ method, path, body string }{
 		{http.MethodPut, "/api/v1/assistant", `{}`},
 		{http.MethodPut, "/api/v1/assistant/memory/note-1", `{"content":"x"}`},
 		{http.MethodPatch, "/api/v1/assistant/memory/note-1", `{"revision":"rev","title":"Travel"}`},
