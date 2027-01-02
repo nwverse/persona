@@ -80,7 +80,7 @@ func RecallByQueryWithTodo(
 	if !ok {
 		return nil, ""
 	}
-	queryScene := scene.WithQuery(q.Query())
+	queryScene := scene.WithCleanedQuery(q.Query())
 	if scene.InSpace() {
 		queryScene.Narrow(q.Domain(), nil, project)
 	}

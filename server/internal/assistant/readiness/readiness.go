@@ -286,7 +286,7 @@ func (c *Component) StartRefused(ctx context.Context, machine, launcher string, 
 			return
 		}
 		if code == proto.CodeLauncherMissing {
-			c.host.Models().InvalidateLauncherListCache(machine)
+			c.invalidateLauncherListCache(machine)
 		}
 		start = &readinessStart{Machine: machine, Launcher: launcher, Code: code, At: time.Now().UTC()}
 	} else if cur := c.RecordNow(ctx).Start; cur == nil || cur.Machine != machine || cur.Launcher != launcher {
@@ -316,7 +316,7 @@ func (c *Component) InvalidateMachine(ctx context.Context, machine string) {
 		}
 	}
 	b.mu.Unlock()
-	c.host.Models().InvalidateLauncherListCache(machine)
+	c.invalidateLauncherListCache(machine)
 	if cur := c.RecordNow(ctx).Start; cur != nil && (machine == "" || cur.Machine == machine) && cur.Code == proto.CodeClaudeMissing {
 		c.clearStart(ctx, *cur)
 	}
@@ -390,9 +390,9 @@ type readinessEvidence struct {
 // Assess works out the main conversation's readiness; probe runs the one-word check first (or reuses one made in
 // the last readinessProbeReuse); wait bounds how long it waits for the node's self-check.
 func (c *Component) Assess(ctx context.Context, probe bool, wait time.Duration) Readiness {
-	lang := c.host.Models().RequestCtxLang(ctx)
+	lang := c.requestCtxLang(ctx)
 	machine, conversation, replaced := c.host.MainChat(ctx)
-	launcher := c.host.MainLauncherNow(ctx)
+	launcher := c.mainLauncherNow(ctx)
 	out := Readiness{Version: 1, Launcher: launcher, CheckedAt: time.Now().UTC().Truncate(time.Second)}
 
 	d, has := c.host.Device(ctx, machine)
@@ -413,7 +413,7 @@ func (c *Component) Assess(ctx context.Context, probe bool, wait time.Duration) 
 		computer = c.readinessStep(lang, StepComputer, StepChecking, CodeNodeReconnecting, d.Name, launcher, "")
 	case d.Version != "" && !d.ModelConfiguration: // a node from before Model configuration cannot run the main conversation's model
 		computer = c.readinessStep(lang, StepComputer, StepProblem, codeNodeOutdated, d.Name, launcher, "")
-	case models.LocalNodeRefused(c.host.Models().LauncherScopeErr(ctx, d.ID, launcher)): // too old for a local launcher
+	case models.LocalNodeRefused(c.launcherScopeErr(ctx, d.ID, launcher)): // too old for a local launcher
 		computer = c.readinessStep(lang, StepComputer, StepProblem, codeNodeOutdated, d.Name, launcher, "")
 	}
 	if has {
@@ -500,7 +500,7 @@ func (c *Component) Quick(ctx context.Context, within time.Duration) *Readiness 
 	}
 	b.mu.Unlock()
 	if last != nil {
-		last.Suggestions = readinessSuggestions(c.host.Models().RequestCtxLang(ctx), last.Mode)
+		last.Suggestions = readinessSuggestions(c.requestCtxLang(ctx), last.Mode)
 	}
 	return last
 }
@@ -575,7 +575,7 @@ func (c *Component) readinessModel(ctx, rpcCtx context.Context, lang i18n.Lang, 
 	if hasMain {
 		switch {
 		case main.TurnError != "":
-			ev = append(ev, readinessEvidence{at: main.UpdatedAt, text: main.TurnError, code: c.host.SessionTurnErrorCode(main)})
+			ev = append(ev, readinessEvidence{at: main.UpdatedAt, text: main.TurnError, code: models.SessionTurnErrorCode(main)})
 		case c.readinessReplySucceeded(ctx, d.ID, launcher, main, binding, fingerprint, rec.Success):
 			ev = append(ev, readinessEvidence{at: main.UpdatedAt, ok: true})
 			c.keepReadinessSuccess(ctx, readinessSuccess{Machine: d.ID, Launcher: launcher,
@@ -583,16 +583,16 @@ func (c *Component) readinessModel(ctx, rpcCtx context.Context, lang i18n.Lang, 
 		}
 	}
 	// A launcher only the terminal cannot run says nothing of the main conversation, which runs in the login shell.
-	if h, ok := c.host.Models().LauncherHealth(ctx, d.ID, launcher); ok && h.State != "" && h.Kind != models.ErrKindNotInTerminal {
+	if h, ok := c.launcherHealth(ctx, d.ID, launcher); ok && h.State != "" && h.Kind != models.ErrKindNotInTerminal {
 		switch {
 		case h.Kind == models.ErrKindUsageLimit:
 			// The subscription's limit, used up: it recovers on its own, and says nothing once it reset.
 			limited := h.Unusable()
 			if limited && h.AgyQuota() {
 				if binding.Model != "" {
-					_, limited = c.host.Models().ModelQuotaUnavailable(ctx, d.ID, launcher, binding.Model)
+					_, limited = c.modelQuotaUnavailable(ctx, d.ID, launcher, binding.Model)
 				} else {
-					limited = c.host.Models().AgyDefaultModelExhausted(ctx, d.ID, launcher, h.Agent)
+					limited = c.agyDefaultModelExhausted(ctx, d.ID, launcher, h.Agent)
 				}
 			}
 			if limited {
@@ -645,7 +645,7 @@ func (c *Component) readinessModel(ctx, rpcCtx context.Context, lang i18n.Lang, 
 			ev = append(ev, readinessEvidence{at: auth.at, code: proto.TurnErrorNotLoggedIn})
 		case auth.st.State == proto.ClaudeLoggedIn && auth.st.AuthMethod == "claude.ai":
 			if n := newestOf(); n == nil || n.code == proto.TurnErrorNotLoggedIn ||
-				n.code == "" && c.host.TurnErrorCode(n.text) == proto.TurnErrorNotLoggedIn {
+				n.code == "" && models.TurnErrorCode(n.text) == proto.TurnErrorNotLoggedIn {
 				ev = append(ev, readinessEvidence{at: auth.at, ok: true})
 			}
 		case auth.st.State == proto.ClaudeLoggedIn:
@@ -666,7 +666,7 @@ func (c *Component) readinessModel(ctx, rpcCtx context.Context, lang i18n.Lang, 
 			code = ""
 		}
 		if code == "" && newest.code != proto.TurnErrorUpstreamInvalidArgument {
-			code = c.host.TurnErrorCode(newest.text)
+			code = models.TurnErrorCode(newest.text)
 		}
 		if code != "" {
 			action, alt := "connect_model", ""
@@ -776,7 +776,7 @@ func (c *Component) readinessClaude(ctx, rpcCtx context.Context, lang i18n.Lang,
 		c.clearStart(ctx, *st)
 	}
 	plain := launcher == "" || launcher == "claude"
-	if h, ok := c.host.Models().LauncherUnusable(ctx, d.ID, launcher); ok && !modelOK && h.Kind != models.ErrKindNotInTerminal {
+	if h, ok := c.launcherUnusable(ctx, d.ID, launcher); ok && !modelOK && h.Kind != models.ErrKindNotInTerminal {
 		// Starts record missing Claude separately. The selected launcher's
 		// absence is confirmed by its own refusal above or the inventory below.
 		var missing string
@@ -873,7 +873,7 @@ func (c *Component) toolSearchWords(lang i18n.Lang, d assistantwire.Device, st R
 	if st.Code != proto.TurnErrorToolSearchUnsupported {
 		return st
 	}
-	if c.host.NodeAnnounced(d.ID, nodeproto.AssistantToolSearchFallback) {
+	if c.nodeAnnounced(d.ID, nodeproto.AssistantToolSearchFallback) {
 		st.Detail = i18n.T(lang, "assistant-readiness.tool_search_unsupported_fallback_detail")
 	}
 	return st
@@ -925,13 +925,13 @@ func readinessSuggestions(lang i18n.Lang, mode string) []ReadinessSuggestion {
 func (s *Component) readinessProbe(ctx context.Context, machine, conversation string) *proto.LauncherCheck {
 	t, err := s.readinessProbeTarget(ctx, machine, conversation)
 	if err != nil {
-		return &proto.LauncherCheck{Error: i18n.Localize(err, s.host.Models().RequestCtxLang(ctx))} // the message's refusal: said, not kept
+		return &proto.LauncherCheck{Error: i18n.Localize(err, s.requestCtxLang(ctx))} // the message's refusal: said, not kept
 	}
 	if proto.IsExternalLauncher(t.launcher) {
 		// An external adapter's launcher runs only through the adapter, and the node refuses to check one
 		// (adapter_probe_unsupported): there is nothing to try. Said, not kept: a failure would count against a chat that
 		// works, and the first message stays unanswered until it is.
-		return &proto.LauncherCheck{Error: i18n.T(s.host.Models().RequestCtxLang(ctx), "assistant-readiness.probe_external")}
+		return &proto.LauncherCheck{Error: i18n.T(s.requestCtxLang(ctx), "assistant-readiness.probe_external")}
 	}
 	b := &s.ready
 	for {
@@ -966,16 +966,16 @@ func (s *Component) readinessProbe(ctx context.Context, machine, conversation st
 	ctx = context.WithoutCancel(ctx)
 	cctx, cancel := context.WithTimeout(ctx, models.HealthCheckTimeout)
 	defer cancel()
-	observed, _ := s.host.Models().LauncherHealth(ctx, machine, t.launcher) // the health record the check's result may update
+	observed, _ := s.launcherHealth(ctx, machine, t.launcher) // the health record the check's result may update
 	var res proto.LauncherCheck
 	if err := s.host.Call(cctx, machine, assistantwire.DeviceLaunchersCheck, t.params(), &res); err != nil {
 		// Not the model's answer (the machine could not be asked): said, not kept.
-		return &proto.LauncherCheck{Error: i18n.Localize(err, s.host.Models().RequestCtxLang(ctx))}
+		return &proto.LauncherCheck{Error: i18n.Localize(err, s.requestCtxLang(ctx))}
 	}
 	models.CleanCheck(&res) // an un-updated node still sends the terminal's escapes and startup noise
 	// Detached from the client, the save needs its own deadline: one the database does not answer would hold the
 	// readiness lock, and every readiness request behind it, for good.
-	wctx, wcancel := context.WithTimeout(ctx, s.host.HistoryTimeout())
+	wctx, wcancel := context.WithTimeout(ctx, s.historyTimeout())
 	defer wcancel()
 	if err := s.Update(wctx, func(r *Record) {
 		now := time.Now().UTC()
@@ -999,9 +999,9 @@ func (c *Component) readinessProbeHealth(ctx context.Context, machine, launcher 
 	switch {
 	case observed.State == "" || observed.State == models.HealthOK:
 	case res.OK:
-		c.host.Models().RecordTestPassed(ctx, machine, launcher, res, observed)
+		c.recordTestPassed(ctx, machine, launcher, res, observed)
 	case observed.Unusable() && models.ClassifyLauncherError(res.Error) != models.ErrKindTimeout:
-		c.host.Models().RecordHealth(ctx, machine, launcher, models.HealthResult{Agent: res.Agent, Model: res.Model, Millis: res.Millis, Err: res.Error,
+		c.recordHealth(ctx, machine, launcher, models.HealthResult{Agent: res.Agent, Model: res.Model, Millis: res.Millis, Err: res.Error,
 			Source: models.HealthSourceCheck, Observed: &observed})
 	}
 }
@@ -1020,16 +1020,20 @@ const (
 // (node/claudedesktop_new.go) but runs no main chat. Any doubt (the machine is slow to answer, the list failed) is
 // zero and false: the offer is made only from a list that is there.
 func (c *Component) signedOutOptions(ctx context.Context, machine, launcher string) (others int, desktop bool) {
+	m := c.modelsComp()
+	if m == nil {
+		return 0, false
+	}
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	picker, err := c.host.Models().PickerLaunchers(cctx, machine)
+	picker, err := m.PickerLaunchers(cctx, machine)
 	if err != nil {
 		return 0, false
 	}
 	desktop = slices.ContainsFunc(picker, func(l assistantwire.ConfiguredLauncher) bool {
 		return compat.Source(l.Source) == proto.SourceClaudeDesktop
 	})
-	fits, err := c.host.Models().AssistantLaunchersOf(cctx, machine, picker)
+	fits, err := m.AssistantLaunchersOf(cctx, machine, picker)
 	if err != nil {
 		return 0, desktop
 	}
@@ -1058,12 +1062,17 @@ func notLoggedInDetail(others, desktop bool) string {
 // readinessLauncher looks launcher up among what machine can start: the agent it starts ("" Claude Code; a runtime's
 // assistant launcher counts as not Claude Code) and whether it is there.
 func (c *Component) readinessLauncher(ctx context.Context, machine, launcher string) (string, int) {
+	m := c.modelsComp()
+	if m == nil {
+		return "", launcherUnknownHere
+	}
 	// A managed launcher runs Claude Code through personad launch, and so does a direct API provider speaking Messages
 	// (its gateway, #2455); other direct API protocols cannot start Claude.
-	if i := slices.IndexFunc(c.host.Models().StoredLaunchers(ctx), func(l models.StoredLauncher) bool {
-		return l.Name == launcher && !(l.Kind == "api" && !models.MessagesAPI(l.API)) && c.host.Models().RegisteredOn(l, machine)
+	stored := m.StoredLaunchers(ctx)
+	if i := slices.IndexFunc(stored, func(l models.StoredLauncher) bool {
+		return l.Name == launcher && !(l.Kind == "api" && !models.MessagesAPI(l.API)) && m.RegisteredOn(l, machine)
 	}); i >= 0 {
-		if c.host.Models().ScopeReason(c.host.Models().StoredLaunchers(ctx)[i], machine) != "" {
+		if m.ScopeReason(stored[i], machine) != "" {
 			return "", launcherGone // out of this computer's device scope (models_launchers_scope.go): it does not run here
 		}
 		return "", launcherThere
@@ -1073,7 +1082,7 @@ func (c *Component) readinessLauncher(ctx context.Context, machine, launcher str
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	list, _, known, err := c.host.Models().MachineLaunchersOn(models.WithUnhidden(cctx, launcher), machine, "")
+	list, _, known, err := m.MachineLaunchersOn(models.WithUnhidden(cctx, launcher), machine, "")
 	if err != nil {
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			// The caller's short readiness wait budget (e.g. Quick's WaitWarm) expired
@@ -1092,7 +1101,7 @@ func (c *Component) readinessLauncher(ctx context.Context, machine, launcher str
 			// partial reply during reconnect); never report hub-synthesized entries as deletion.
 			return "", launcherReconnecting
 		}
-		if _, storedKnown := c.host.Models().StoredLaunchersKnown(ctx); !storedKnown {
+		if _, storedKnown := m.StoredLaunchersKnown(ctx); !storedKnown {
 			// machineLaunchers adds the managed providers from that same read: with the read failed the list only has
 			// what the node found in its shell, and a missing name says nothing about a configured launcher. Refusing
 			// the message as launcher_missing here would tell the user their provider was deleted when it was not.
@@ -1188,7 +1197,7 @@ func (s *Component) askClaudeVersion(machine string, done chan struct{}) {
 // computer's setup) and the main conversation id (when present).
 func (c *Component) readinessAuthTarget(ctx context.Context, machine, launcher, main string) claudeAuthTarget {
 	t := claudeAuthTarget{machine: machine, launcher: launcher, conversation: main}
-	if b, err := c.host.Models().ResolveModel(ctx, "assistant"); err == nil && b.ConfigDir != "" {
+	if b, err := c.resolveModel(ctx, "assistant"); err == nil && b.ConfigDir != "" {
 		t.configDir = b.ConfigDir
 	}
 	return t

@@ -138,8 +138,6 @@ class CommandLineTests(unittest.TestCase):
 
     def test_the_real_fixtures_marks_read_as_known_differences(self):
         cases = {"cases": counts_agreement.fixture_cases(ROOT, "needs-you")}
-        marked = sorted(case["name"] for case in cases["cases"] if "android" in (case.get("known_differences") or {}))
-        self.assertTrue(marked, "the needs-you fixture marks a case for Android (step 3)")
         with tempfile.TemporaryDirectory() as directory:
             self.write(directory, "ios", self.real_lane("ios", cases))
             self.write(directory, "android", self.real_lane("android", cases))
@@ -148,9 +146,12 @@ class CommandLineTests(unittest.TestCase):
             self.assertEqual(0, run.returncode, run.stdout + run.stderr)
             result = json.loads(out.read_text())
         self.assertEqual([], result["problems"])
-        known = sorted({line["case"] for line in result["fixtures"]["needs-you"]["rows"]
-                        if line["lanes"]["android"]["verdict"] == "known"})
-        self.assertEqual(marked, known)
+        for lane in ("android", "ios"):
+            marked = sorted(case["name"] for case in cases["cases"]
+                            if lane in (case.get("known_differences") or {}))
+            known = sorted({line["case"] for line in result["fixtures"]["needs-you"]["rows"]
+                            if line["lanes"][lane]["verdict"] == "known"})
+            self.assertEqual(marked, known, lane)
 
         # The lanes differ where their marks leave them at different values: a decided change both still count by
         # today's rule (the same mark on each) leaves them agreeing with each other.
@@ -158,8 +159,8 @@ class CommandLineTests(unittest.TestCase):
             mark = (case.get("known_differences") or {}).get(lane)
             return {**case["expected"], **(mark["replace"] if mark else {})}
         apart = sorted(case["name"] for case in cases["cases"] if today(case, "android") != today(case, "ios"))
-        self.assertTrue(apart, "the needs-you fixture marks a case for Android alone (step 3)")
-        self.assertIn(f"android and ios differ on {len(apart)} case(s): {', '.join(apart)}", run.stdout)
+        expected_line = f"  android and ios differ on {len(apart)} case(s)" + (f": {', '.join(apart)}" if apart else "")
+        self.assertIn(expected_line, run.stdout.splitlines())
 
     def test_exit_codes(self):
         cases = {"cases": counts_agreement.fixture_cases(ROOT, "needs-you")}

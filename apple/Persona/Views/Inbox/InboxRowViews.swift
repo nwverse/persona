@@ -94,7 +94,7 @@ struct InboxRow: View {
                     InboxEventMarkLine(mark: mark).padding(.top, Theme.Space.xxs)
                 } else if !item.isDone && item.suggestion == nil && item.handling == nil {
                     // A mail's reply goes out through the hub's mail module: no Send while it is off (#15995).
-                    if let draft = item.agentDraft, let send, MailModule.access.offersReply(to: item) {
+                    if let draft = item.agentDraft, let send, MailModule.access.offersReply(to: item), item.offersDraft {
                         InboxDraftCard(draft: draft, changes: (item.agent?.changes ?? []).map { DocChangeText.line($0, in: item.doc) },
                                        sending: sending, send: { send(draft) }, edit: edit)
                             .padding(.top, Theme.Space.sm)

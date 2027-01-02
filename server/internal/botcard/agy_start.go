@@ -17,26 +17,41 @@ import (
 // the chat is pointed at the new session. Both the built-in Lark bot and extension-hosted channels run the same rules
 // here; the channel boundary has already verified the owner's private chat before the command reaches this code.
 
-// agyPurpose is the model purpose the fixed Antigravity launch is applied through.
-const agyPurpose = "agent.new"
+// agentNewPurpose is the model purpose the fixed runtime launch is applied through.
+const agentNewPurpose = "agent.new"
 
-// agyLauncher is the runtime/host name of the Antigravity companion launch.
-const agyLauncher = "agy"
+// PinnedRuntime is the fixed host/launcher/runtime identity a vendor command launches with. After ApplyModel the
+// params must still name all three, otherwise the model binding rewrote the runtime and the launch is refused. It is a
+// value object: construct the named bindings with NewPinnedRuntime and read behavior through the package functions.
+type PinnedRuntime struct {
+	host        string
+	launcher    string
+	runtime     string
+	displayName string
+}
 
-// ErrAgyPinned says ApplyModel rewrote the fixed Antigravity launcher, runtime or host. The launch must not start on the
+// NewPinnedRuntime defines a catalog-verified runtime pin.
+func NewPinnedRuntime(host, launcher, runtime, displayName string) PinnedRuntime {
+	return PinnedRuntime{host: host, launcher: launcher, runtime: runtime, displayName: displayName}
+}
+
+// AgyRuntime is the Antigravity binding: a native internal/proto runtime whose start host is proto.HostAgy.
+var AgyRuntime = NewPinnedRuntime(proto.HostAgy, "agy", "agy", "Antigravity")
+
+// ErrRuntimePinned says ApplyModel rewrote the pinned launcher, runtime or host. The launch must not start on the
 // substituted runtime; the caller answers with the run-unavailable text.
-var ErrAgyPinned = errors.New("the Antigravity launch pin was rewritten")
+var ErrRuntimePinned = errors.New("the pinned runtime launch was rewritten")
 
 // AgyUsage is the /agy usage line.
 func AgyUsage(l i18n.Lang) string {
-	return "/" + agyLauncher + " <" + i18n.T(l, "assistant-feishu_cards.what_to_do") + ">"
+	return "/" + AgyRuntime.launcher + " <" + i18n.T(l, "assistant-feishu_cards.what_to_do") + ">"
 }
 
-// PlanAgy runs the read-only checks before an /agy launch and builds its fixed parameters: the resolved reply target's
-// computer must exist and be online, and its model catalog must offer an allowed or notice Antigravity runtime. It does
-// not change state. A non-empty refusal is the owner-facing answer; when it is empty, device and params are ready for
-// Once, ApplyModel and StartAgent.
-func PlanAgy(ctx context.Context, l i18n.Lang, data CommandData, rt assistantwire.ChatResolved, task string) (assistantwire.Device, map[string]any, string) {
+// PlanPinnedRuntime runs the read-only checks before a pinned runtime launch and builds its fixed parameters: the
+// resolved reply target's computer must exist and be online, and its model catalog must offer an allowed or notice
+// verdict for the runtime's native channel. It does not change state. A non-empty refusal is the owner-facing answer;
+// when it is empty, device and params are ready for Once, ApplyModel and StartAgent.
+func PlanPinnedRuntime(ctx context.Context, l i18n.Lang, data CommandData, rt assistantwire.ChatResolved, task string, pinned PinnedRuntime) (assistantwire.Device, map[string]any, string) {
 	d, ok := data.Device(ctx, rt.Machine)
 	if !ok {
 		return assistantwire.Device{}, nil, i18n.T(l, "assistant-feishu_cards.no_such_machine")
@@ -49,48 +64,47 @@ func PlanAgy(ctx context.Context, l i18n.Lang, data CommandData, rt assistantwir
 	cat, err := data.SessionModelCatalog(ctx, assistantwire.ChatModelQuery{
 		Target: assistantwire.ChatTarget{Kind: assistantwire.ChatPersona, MachineID: d.ID}, Lang: string(l),
 	})
-	if err != nil || !slices.ContainsFunc(cat.Choices, agyChoice) {
-		return assistantwire.Device{}, nil, agyUnavailable(l)
+	if err != nil || !slices.ContainsFunc(cat.Choices, func(v proto.CombinationVerdict) bool {
+		return v.Spec.Runtime == pinned.runtime &&
+			v.Spec.Channel == proto.NativeChannel(pinned.runtime) &&
+			(v.Level == proto.CombinationAllowed || v.Level == proto.CombinationNotice)
+	}) {
+		return assistantwire.Device{}, nil, RuntimeUnavailable(l, pinned)
 	}
 	return d, map[string]any{
-		"host":       proto.HostAgy,
-		"launcher":   agyLauncher,
-		"runtime":    agyLauncher,
+		"host":       pinned.host,
+		"launcher":   pinned.launcher,
+		"runtime":    pinned.runtime,
 		"machine_id": d.ID,
 		"cwd":        proto.ExpandHome(rt.Session.Cwd, d.Home),
 		"prompt":     task,
 	}, ""
 }
 
-func agyChoice(v proto.CombinationVerdict) bool {
-	return v.Spec.Runtime == agyLauncher &&
-		v.Spec.Channel == proto.NativeChannel(agyLauncher) &&
-		(v.Level == proto.CombinationAllowed || v.Level == proto.CombinationNotice)
+// RuntimeUnavailable is the owner-facing refusal for a runtime that is unavailable or whose pin was rewritten.
+func RuntimeUnavailable(l i18n.Lang, pinned PinnedRuntime) string {
+	return i18n.T(l, "assistant-models.err_run_unavailable", i18n.Args{"launcher": pinned.displayName})
 }
 
-func agyUnavailable(l i18n.Lang) string {
-	return i18n.T(l, "assistant-models.err_run_unavailable", i18n.Args{"launcher": "Antigravity"})
-}
-
-// VerifyAgyPin checks the parameters still name Antigravity after ApplyModel.
-func VerifyAgyPin(params map[string]any) error {
-	if params["host"] != proto.HostAgy || params["launcher"] != agyLauncher || params["runtime"] != agyLauncher {
-		return ErrAgyPinned
+// VerifyRuntimePin checks the parameters still name the pinned runtime after ApplyModel.
+func VerifyRuntimePin(params map[string]any, pinned PinnedRuntime) error {
+	if params["host"] != pinned.host || params["launcher"] != pinned.launcher || params["runtime"] != pinned.runtime {
+		return ErrRuntimePinned
 	}
 	return nil
 }
 
-// ApplyAgyModel applies the agent.new model binding and verifies the fixed Antigravity pin survived. A returned
-// ErrAgyPinned is a substitution refusal; any other error is the model application failure itself.
-func ApplyAgyModel(ctx context.Context, data CommandData, params map[string]any) error {
-	if err := data.ApplyModel(ctx, agyPurpose, params); err != nil {
+// ApplyPinnedModel applies the agent.new model binding and verifies the fixed runtime pin survived. A returned
+// ErrRuntimePinned is a substitution refusal; any other error is the model application failure itself.
+func ApplyPinnedModel(ctx context.Context, data CommandData, pinned PinnedRuntime, params map[string]any) error {
+	if err := data.ApplyModel(ctx, agentNewPurpose, params); err != nil {
 		return err
 	}
-	return VerifyAgyPin(params)
+	return VerifyRuntimePin(params, pinned)
 }
 
 // agy runs the /agy command for a channel whose answers are text (extension-hosted channels). The built-in Lark bot
-// plans with PlanAgy and draws its own started card, so it does not run this method.
+// plans with PlanPinnedRuntime and draws its own started card, so it does not run this method.
 func (c command) agy(ctx context.Context, task string) error {
 	if task == "" {
 		c.h.Reply(ctx, AgyUsage(c.l))
@@ -123,7 +137,7 @@ func (c command) agy(ctx context.Context, task string) error {
 			return nil
 		}
 	}
-	device, params, refusal := PlanAgy(ctx, c.l, c.data, rt, task)
+	device, params, refusal := PlanPinnedRuntime(ctx, c.l, c.data, rt, task, AgyRuntime)
 	if refusal != "" {
 		c.h.Reply(ctx, refusal)
 		return nil
@@ -132,9 +146,9 @@ func (c command) agy(ctx context.Context, task string) error {
 	if err := c.h.Once(ctx); err != nil {
 		return err
 	}
-	if err := ApplyAgyModel(ctx, c.data, params); err != nil {
-		if errors.Is(err, ErrAgyPinned) {
-			c.h.Reply(ctx, agyUnavailable(c.l))
+	if err := ApplyPinnedModel(ctx, c.data, AgyRuntime, params); err != nil {
+		if errors.Is(err, ErrRuntimePinned) {
+			c.h.Reply(ctx, RuntimeUnavailable(c.l, AgyRuntime))
 		} else {
 			c.say(ctx, "cannot_start", i18n.Args{"error": err.Error()})
 		}

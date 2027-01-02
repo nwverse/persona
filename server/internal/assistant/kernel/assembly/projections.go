@@ -82,41 +82,28 @@ func (r *liveInventory) VisiblePendingCards() ([]proto.Interaction, map[string]b
 	return r.visiblePendingCards(r.cutoffs)
 }
 
-// ReadinessPorts are the root questions the readiness component asks.
+// ReadinessPorts are the root questions the readiness component asks beyond platform.Base, platform.Routes, and its
+// direct collaborators.
 type ReadinessPorts = readinessPorts
 
 type readinessPorts struct {
-	HistoryTimeout          func() time.Duration
-	LatestTurnError         func(proto.Session) (text, kind string)
 	MainChat                func(context.Context) (machine, conversation string, replaced bool)
-	MainLauncherNow         func(context.Context) string
 	MainSession             func(context.Context, string, string) (proto.Session, bool)
-	Models                  func() *models.Component
-	NodeAnnounced           func(machine, capability string) bool
 	PendingAssistantMachine func(context.Context) (assistantwire.Device, bool)
 	SendModel               func(context.Context, string, string, map[string]any, i18n.Lang) error
-	SessionTurnErrorCode    func(proto.Session) string
-	TurnErrorCode           func(string) string
 }
 
-// NewReadiness constructs the main-conversation readiness component.
-func NewReadiness(base platform.Base, routes platform.Routes, p ReadinessPorts) *readiness.Component {
+// NewReadiness constructs the main-conversation readiness component on the root's narrow ports and wired collaborators.
+func NewReadiness(base platform.Base, routes platform.Routes, p ReadinessPorts, opts ...readiness.Option) *readiness.Component {
 	requirePorts("NewReadiness",
 		portCheck{"Base", base != nil},
 		portCheck{"Routes", routes != nil},
-		portCheck{"HistoryTimeout", p.HistoryTimeout != nil},
-		portCheck{"LatestTurnError", p.LatestTurnError != nil},
 		portCheck{"MainChat", p.MainChat != nil},
-		portCheck{"MainLauncherNow", p.MainLauncherNow != nil},
 		portCheck{"MainSession", p.MainSession != nil},
-		portCheck{"Models", p.Models != nil},
-		portCheck{"NodeAnnounced", p.NodeAnnounced != nil},
 		portCheck{"PendingAssistantMachine", p.PendingAssistantMachine != nil},
 		portCheck{"SendModel", p.SendModel != nil},
-		portCheck{"SessionTurnErrorCode", p.SessionTurnErrorCode != nil},
-		portCheck{"TurnErrorCode", p.TurnErrorCode != nil},
 	)
-	return readiness.New(readinessHost{Base: base, Routes: routes, readinessPorts: p})
+	return readiness.New(readinessHost{Base: base, Routes: routes, readinessPorts: p}, opts...)
 }
 
 type readinessHost struct {
@@ -125,22 +112,13 @@ type readinessHost struct {
 	readinessPorts
 }
 
-func (h readinessHost) HistoryTimeout() time.Duration { return h.readinessPorts.HistoryTimeout() }
-func (h readinessHost) LatestTurnError(sess proto.Session) (string, string) {
-	return h.readinessPorts.LatestTurnError(sess)
-}
+var _ readiness.Host = readinessHost{}
+
 func (h readinessHost) MainChat(ctx context.Context) (string, string, bool) {
 	return h.readinessPorts.MainChat(ctx)
 }
-func (h readinessHost) MainLauncherNow(ctx context.Context) string {
-	return h.readinessPorts.MainLauncherNow(ctx)
-}
 func (h readinessHost) MainSession(ctx context.Context, machine, conversation string) (proto.Session, bool) {
 	return h.readinessPorts.MainSession(ctx, machine, conversation)
-}
-func (h readinessHost) Models() *models.Component { return h.readinessPorts.Models() }
-func (h readinessHost) NodeAnnounced(machine, capability string) bool {
-	return h.readinessPorts.NodeAnnounced(machine, capability)
 }
 func (h readinessHost) PendingAssistantMachine(ctx context.Context) (assistantwire.Device, bool) {
 	return h.readinessPorts.PendingAssistantMachine(ctx)
@@ -148,10 +126,6 @@ func (h readinessHost) PendingAssistantMachine(ctx context.Context) (assistantwi
 func (h readinessHost) SendModel(ctx context.Context, machine, sid string, p map[string]any, lang i18n.Lang) error {
 	return h.readinessPorts.SendModel(ctx, machine, sid, p, lang)
 }
-func (h readinessHost) SessionTurnErrorCode(sess proto.Session) string {
-	return h.readinessPorts.SessionTurnErrorCode(sess)
-}
-func (h readinessHost) TurnErrorCode(text string) string { return h.readinessPorts.TurnErrorCode(text) }
 
 // AgentNamingPorts are the root questions the naming component asks beyond platform ports and its direct
 // collaborators.

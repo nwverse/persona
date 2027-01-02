@@ -65,7 +65,7 @@ func TestConcurrentBatchWriters(t *testing.T) {
 	done := make(chan error, 4)
 	go func() {
 		a := convswitch.ConversationsSwitchArgs{Machine: "server", ConversationIDs: []string{"manual"}, Launcher: proto.ExternalLauncherPrefix + strings.Repeat("a", 32)}
-		report, _, err := manual.ExecuteSwitches(ctx, a, "", h.ConversationSwitchResolver("server"), func(string) (bool, string, error) { return true, "", nil })
+		report, _, err := manual.ExecuteSwitches(ctx, a, "", h.newComponent().sessionResolver("server"), func(string) (bool, string, error) { return true, "", nil })
 		if err == nil && (len(report.Items) != 1 || report.Items[0].ConversationID != "manual" || report.BatchID == "") {
 			err = errors.New("confirmation returned another batch")
 		}
@@ -79,7 +79,7 @@ func TestConcurrentBatchWriters(t *testing.T) {
 		done <- err
 	}()
 	go func() {
-		done <- New(h).larkAgentStartSwitch(ctx, "server", larkChat.SessionID, models.ConversationExecution{Machine: "server", Launcher: "codex"})
+		done <- h.newComponent().larkAgentStartSwitch(ctx, "server", larkChat.SessionID, models.ConversationExecution{Machine: "server", Launcher: "codex"})
 	}()
 	go func() {
 		b := plan("auto")

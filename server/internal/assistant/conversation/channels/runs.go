@@ -335,13 +335,16 @@ func (b *Book) Exts(r *channel.Run, keys ...string) map[string]string {
 func (b *Book) SetExt(r *channel.Run, key, value string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if kept := b.keptLocked(r.ID); kept != nil && kept != r {
+	kept := b.keptLocked(r.ID)
+	if kept != nil && kept != r {
 		channelpace.SetExt(kept, key, value)
 	}
 	channelpace.SetExt(r, key, value)
-	// A progress card is the final message the owner may quote-reply to; index its provider id with the run.
+	// A progress card is the final message the owner may quote-reply to; index its provider id with the run. Only a run
+	// still kept by the book owns a conversation: a late card from an unbound/unknown run must not become an anchor.
 	// channelpace reports a failed card show as the noMessage sentinel "-", which is not a real message id.
-	if key == "card" && value != "" && value != "-" && b.stLoaded && b.settlement == nil && r.Channel != "" && r.MachineID != "" && r.SessionID != "" {
+	if kept != nil && key == "card" && value != "" && value != "-" && b.stLoaded && b.settlement == nil &&
+		r.Channel != "" && r.MachineID != "" && r.SessionID != "" {
 		b.rememberReplyLocked(r.Channel, value, r.MachineID, r.SessionID)
 	}
 	_ = b.saveStateLocked()

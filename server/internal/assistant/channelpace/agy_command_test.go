@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -212,6 +213,53 @@ func TestReceiveAgyGroupIsUnavailable(t *testing.T) {
 	}
 	if checkpoints != 0 || data.applyCalls != 0 || len(data.starts) != 0 {
 		t.Fatalf("checkpoints=%d apply=%d starts=%d", checkpoints, data.applyCalls, len(data.starts))
+	}
+}
+
+// The DM-only /agy rule applies to every plugin, including a non-reserved extension id without a ChannelHold: group
+// and topic chats answer unavailable before the shared command runs.
+func TestReceiveAgyRejectedForCustomPluginGroupAndTopic(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		chatKind channel.ChatKind
+		chatID   string
+		thread   string
+	}{
+		{name: "group", chatKind: channel.ChatKindGroup, chatID: "g1"},
+		{name: "topic", chatKind: channel.ChatKindTopic, chatID: "g1", thread: "topic-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const pluginID = "custom-im"
+			if hold := botport.ChannelHold(pluginID, 0); hold != nil {
+				t.Fatalf("test id %q must be non-reserved, got hold %+v", pluginID, hold)
+			}
+			data := &agyCommandData{}
+			book := &agyCommandBook{view: channel.View{ID: pluginID, Kind: channel.KindIM}}
+			var replies []string
+			checkpoints := 0
+			hooks := ReceiveHooks{
+				commandReply:      func(text string) { replies = append(replies, text) },
+				commandCheckpoint: func() error { checkpoints++; return nil },
+			}
+			owner := true
+			msg := channel.Message{
+				ID: "m1", Text: "/agy fix it", Owner: &owner,
+				ChatKind: tc.chatKind, ChatID: tc.chatID, Thread: tc.thread,
+			}
+			binding := NewBinding(pluginID, tc.thread, 0, 0, 0)
+
+			_, handled, err := Receive(t.Context(), book, data, binding, msg, "", hooks)
+			if err != nil || !handled {
+				t.Fatalf("handled=%v err=%v", handled, err)
+			}
+			want := i18n.T(i18n.En, "http-status.unavailable")
+			if len(replies) != 1 || replies[0] != want {
+				t.Fatalf("replies %q, want %q", replies, want)
+			}
+			if checkpoints != 0 || data.applyCalls != 0 || len(data.starts) != 0 {
+				t.Fatalf("checkpoints=%d apply=%d starts=%d", checkpoints, data.applyCalls, len(data.starts))
+			}
+		})
 	}
 }
 

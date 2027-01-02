@@ -28,13 +28,13 @@ func reviewFixture(t *testing.T, handler http.HandlerFunc) (*fakeHost, *secondop
 	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
-	host := newFakeHost(server.URL)
+	host := newFakeHost(t, server.URL)
 	host.plans["plan"] = assistantwire.SecondOpinionPlanInput{PlanID: "plan", DirectionID: "project", Tasks: []assistantwire.SecondOpinionPlanTaskInput{{Prompt: "Project plan"}}}
 	host.decisions["decision"] = assistantwire.SecondOpinionDecisionInput{TodoID: "decision", DirectionID: "project", AskedAt: host.now, Question: "Proceed with release?"}
 	host.worktrees["local:agent"] = assistantwire.SecondOpinionSessionWorktree{MachineID: "local", Cwd: "/checkout"}
 	host.identities["/checkout"] = proto.RepositoryIdentity{IsRepo: true, Origin: "example.com/team/project", Root: "/checkout"}
 	host.trackedRes = proto.WorktreeReadTrackedResult{Origin: "example.com/team/project", Root: "/checkout", Files: []proto.WorktreeTrackedFile{reviewFile("file.txt", "tracked evidence")}}
-	return host, secondopinionadapt.NewClient(host)
+	return host, secondopinionadapt.NewClient(host, host.opts(nil)...)
 }
 
 func reviewFile(path, text string) proto.WorktreeTrackedFile {
@@ -95,7 +95,7 @@ func TestScopedReviewSnapshotAndSharedQuota(t *testing.T) {
 	if len(host.events) != 1 || strings.Contains(string(events), "Review result") || strings.Contains(string(events)+string(raw), "tracked evidence") {
 		t.Fatalf("unexpected writeback: %s, %s", events, raw)
 	}
-	restarted := secondopinionadapt.NewClient(host)
+	restarted := secondopinionadapt.NewClient(host, host.opts(nil)...)
 	_, err = restarted.RunScopedReview(t.Context(), "local", "agent", false, source, reviewRequest(), activeReview)
 	requireReviewError(t, err, "review_quota_exceeded")
 	if host.readCalls != 1 {
@@ -173,8 +173,6 @@ func TestScopedReviewRejectsUntrustedInputs(t *testing.T) {
 
 type failedReviewStore struct{ *fakeHost }
 
-func (host failedReviewStore) ReviewSettings() secondopinionadapt.Settings { return host }
-
 func (failedReviewStore) PutSetting(context.Context, string, any) error {
 	return errors.New("private storage error")
 }
@@ -227,7 +225,7 @@ func TestScopedReviewQuotaFailsClosed(t *testing.T) {
 		_, err := port.RunScopedReview(t.Context(), "local", "conversation", true, wire.ReviewSource{PlanID: "plan"}, reviewRequest(), activeReview)
 		return err
 	}
-	requireReviewError(t, run(secondopinionadapt.NewClient(failedReviewStore{host})), "review_unavailable")
+	requireReviewError(t, run(secondopinionadapt.NewClient(host, host.opts(failedReviewStore{host})...)), "review_unavailable")
 	host.settings[secondopinionadapt.PolicySettingKey] = []byte(`{"daily_limit":0}`)
 	requireReviewError(t, run(port), "review_unavailable")
 	if _, err := port.SavePolicy(t.Context(), assistantwire.SecondOpinionPolicy{DailyLimit: 1}); err != nil {
@@ -237,8 +235,10 @@ func TestScopedReviewQuotaFailsClosed(t *testing.T) {
 	requireReviewError(t, run(port), "review_unavailable")
 	delete(host.settings, "second_opinion.quota.v1")
 	host.cfg.RunLauncher = "launcher"
+	host.syncModels(t)
 	requireReviewError(t, run(port), "review_unavailable")
 	host.cfg.RunLauncher = ""
+	host.syncModels(t)
 	var admitted atomic.Int32
 	var group sync.WaitGroup
 	for range 12 {
@@ -282,6 +282,7 @@ func TestScopedReviewOutputBudget(t *testing.T) {
 				fmt.Fprint(response, `{"model":"review-model","stop_reason":"end_turn","content":[{"type":"text","text":"Review result"}]}`)
 			})
 			host.cfg.ModelMaxOutputTokens = tc.modelMax
+			host.syncModels(t)
 			request := reviewRequest()
 			request.MaxOutputTokens = tc.requested
 			if _, err := port.RunScopedReview(t.Context(), "local", "conversation", true, wire.ReviewSource{PlanID: "plan"}, request, activeReview); err != nil {

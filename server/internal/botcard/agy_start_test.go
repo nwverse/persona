@@ -29,7 +29,7 @@ func TestPlanAgyBuildsFixedParams(t *testing.T) {
 	c.resolved.Session.Cwd = "~/proj"
 	c.catalog = agyCatalog(proto.CombinationAllowed)
 
-	d, params, refusal := PlanAgy(t.Context(), i18n.En, c, c.resolved, "fix it")
+	d, params, refusal := PlanPinnedRuntime(t.Context(), i18n.En, c, c.resolved, "fix it", AgyRuntime)
 	if refusal != "" {
 		t.Fatalf("refusal: %q", refusal)
 	}
@@ -46,7 +46,7 @@ func TestPlanAgyBuildsFixedParams(t *testing.T) {
 
 	// A notice verdict (a substitution the launcher allows) plans the same pinned launch.
 	c.catalog = agyCatalog(proto.CombinationNotice)
-	if _, _, refusal = PlanAgy(t.Context(), i18n.En, c, c.resolved, "fix it"); refusal != "" {
+	if _, _, refusal = PlanPinnedRuntime(t.Context(), i18n.En, c, c.resolved, "fix it", AgyRuntime); refusal != "" {
 		t.Fatalf("notice verdict refused: %q", refusal)
 	}
 }
@@ -63,9 +63,9 @@ func TestPlanAgyRefusals(t *testing.T) {
 	}{
 		{name: "missing machine", missing: true, want: card("no_such_machine")},
 		{name: "offline", offline: true, want: i18n.T(i18n.En, "assistant-tasks.route_offline")},
-		{name: "catalog error", catalogErr: errors.New("unreachable"), want: agyUnavailable(i18n.En), lookup: true},
-		{name: "no verdict", catalog: assistantwire.ChatModelCatalog{}, want: agyUnavailable(i18n.En), lookup: true},
-		{name: "blocked", catalog: agyCatalog(proto.CombinationBlocked), want: agyUnavailable(i18n.En), lookup: true},
+		{name: "catalog error", catalogErr: errors.New("unreachable"), want: RuntimeUnavailable(i18n.En, AgyRuntime), lookup: true},
+		{name: "no verdict", catalog: assistantwire.ChatModelCatalog{}, want: RuntimeUnavailable(i18n.En, AgyRuntime), lookup: true},
+		{name: "blocked", catalog: agyCatalog(proto.CombinationBlocked), want: RuntimeUnavailable(i18n.En, AgyRuntime), lookup: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newCommandChat()
@@ -77,7 +77,7 @@ func TestPlanAgyRefusals(t *testing.T) {
 				c.devices = []assistantwire.Device{{ID: "m1", Online: false}}
 			}
 			c.catalog, c.catalogErr = tc.catalog, tc.catalogErr
-			_, _, refusal := PlanAgy(t.Context(), i18n.En, c, c.resolved, "fix it")
+			_, _, refusal := PlanPinnedRuntime(t.Context(), i18n.En, c, c.resolved, "fix it", AgyRuntime)
 			if refusal != tc.want {
 				t.Fatalf("refusal %q, want %q", refusal, tc.want)
 			}
@@ -191,7 +191,7 @@ func TestCommandAgyRefusals(t *testing.T) {
 		c := newCommandChat()
 		c.resolved = agyResolved()
 		got := c.say(t, "/agy fix it")
-		if got != agyUnavailable(i18n.En) || len(c.did) != 0 {
+		if got != RuntimeUnavailable(i18n.En, AgyRuntime) || len(c.did) != 0 {
 			t.Fatalf("unavailable: %q did=%q", got, c.did)
 		}
 	})
@@ -217,7 +217,7 @@ func TestCommandAgyRefusals(t *testing.T) {
 			return nil
 		}
 		got := c.say(t, "/agy fix it")
-		if got != agyUnavailable(i18n.En) {
+		if got != RuntimeUnavailable(i18n.En, AgyRuntime) {
 			t.Fatalf("substitution: %q", got)
 		}
 		if !slices.Equal(c.did, []string{"once", "apply"}) || len(c.started) != 0 {

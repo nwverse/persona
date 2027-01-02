@@ -4,8 +4,7 @@
 // computers that can take the work. The host is read again every few seconds while it is on its way, while the page is
 // shown and for a bounded time. A press on "Start and reconnect" is the confirmation for start.
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { t } from "../../i18n";
-import { cloudFailure, fetchMachineCloud, shouldPoll, type CloudFailure } from "../../lib/cloud-hosts";
+import { cloudFailure, fetchMachineCloud, problemText, shouldPoll, type CloudFailure } from "../../lib/cloud-hosts";
 import { currentCloud } from "../../lib/cloud-recovery";
 import { isAbort } from "../../lib/api";
 import type { CloudMachine } from "../../lib/extension-wire";
@@ -74,7 +73,7 @@ export function OfflineCloud({ machine, machines, metrics, launcherIssues, onHan
     <div className="space-y-3" data-testid="cloud-offline">
       <CloudStatus machine={machine} cm={cm} />
       <CloudNext machine={machine} cm={cm} recovery={recovery} more={more} />
-      {cm?.problem && <FailureLine failure={{ code: cm.problem.code, error: t("machines-cloud.problem_line", { provider: cm.problem.provider_name, error: cm.problem.error }) }} />}
+      {cm?.problem && <FailureLine failure={{ code: cm.problem.code, error: problemText(cm.problem) }} />}
       <FailureLine failure={failure} />
       {!machine.online && <CloudTargets source={machine} machines={machines} metrics={metrics} launcherIssues={launcherIssues} onHandoff={onHandoff} gone={recovery.gone} />}
     </div>

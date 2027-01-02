@@ -73,6 +73,7 @@
 | [assistant-conversation-delete](#assistant-conversation-delete) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [extension-hosted-connectors](#extension-hosted-connectors) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [machine-op-guard-switch](#machine-op-guard-switch) | `P2` | `feature` | `shipped` | `gap` | `gap` | `gap` | `gap` |
+| [machine-model-run-slots](#machine-model-run-slots) | `P2` | `feature` | `shipped` | `gap` | `gap` | `gap` | `gap` |
 | [model-names-and-reply-model](#model-names-and-reply-model) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [model-inheritance-catalog](#model-inheritance-catalog) | `P2` | `api-migration` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [model-override-reset-restore](#model-override-reset-restore) | `P2` | `api-migration` | `shipped` | `gap` | `shipped` | `shipped` | `shipped` |
@@ -1211,6 +1212,26 @@
 6. **Evidence**:
    - Issues: [#25340](https://github.com/nwverse/persona/issues/25340)
    - Paths: `server/internal/devices/op_guard.go`, `server/internal/node/secgate/op_guard.go`, `server/internal/hub/httpauth/self_settings_opguard.go`, `docs/extensions/secret-providers.md`
+
+### machine-model-run-slots
+
+**Title:** Per-machine number of background model requests at once · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Show the number per computer under its advanced settings from `GET /api/v1/machines/{mid}/model-run-slots` and change it with `PUT {"slots"}`, 1 to 16 and 2 by default.
+   - Hide it when the hub answers 404 (a hub older than the route).
+2. **Impact**: An owner of a large workstation can let more background model requests run there at once, so bursts stop timing out while they wait.
+3. **Rollout**: Additive route and node.configure field; a hub or node that never says keeps two at once, and the assistant can already change it through `persona_settings` with a phone card.
+4. **Client status**:
+   - **Server** (`shipped`): `devices/model_run_slots.go` keeps the number and sends `node.configure model_run_slots`; `node/modelrun.go` admits waiting and later calls by it; `hub/httpauth/self_settings_modelrun.go` adds `agents.model_run_slots`.
+   - **Web** (`gap`): No settings row yet; the number is reachable through the API and the assistant's `persona_settings`.
+   - **iOS** (`gap`): No settings row yet; the number is reachable through the API and the assistant's `persona_settings`.
+   - **Android** (`gap`): No settings row yet; the number is reachable through the API and the assistant's `persona_settings`.
+   - **Harmony** (`gap`): No settings row yet; the number is reachable through the API and the assistant's `persona_settings`.
+5. **Exit bar**: Every client with machine settings shows the number for each computer, reads and writes the route, and hides it on a hub without the route.
+6. **Evidence**:
+   - Issues: [#52264](https://github.com/nwverse/persona/issues/52264)
+   - Paths: `server/internal/devices/model_run_slots.go`, `server/internal/node/modelrun.go`, `server/internal/hub/httpauth/self_settings_modelrun.go`, `docs/assistant/model-config.md`
 
 ### model-names-and-reply-model
 

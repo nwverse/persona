@@ -551,6 +551,7 @@ func TestSetExtCardSentinelIsNotIndexed(t *testing.T) {
 	b.RememberReply(ctx, im, "real-card", "server", "s1")
 
 	run := &channel.Run{ID: "run-card", Channel: im, MachineID: "server", SessionID: "s1"}
+	b.Start(run, nil)
 	// channelpace reports a failed card show as the noMessage sentinel "-"; it must not become a reply anchor.
 	b.SetExt(run, "card", "-")
 	if _, _, ok := b.ReplyTarget(ctx, im, "", "-"); ok {
@@ -560,6 +561,21 @@ func TestSetExtCardSentinelIsNotIndexed(t *testing.T) {
 	machine, session, ok := b.ReplyTarget(ctx, im, "", "real-card-2")
 	if !ok || machine != "server" || session != "s1" {
 		t.Fatalf("real card id not indexed: %q %q %v", machine, session, ok)
+	}
+}
+
+// A card reported by a run the book no longer keeps (its channel was unbound) must not re-create a reply anchor.
+func TestSetExtStaleCardAfterUnboundIsNotIndexed(t *testing.T) {
+	ctx := t.Context()
+	b := New(&host{ctx: ctx, store: &platformtest.ChannelStore{}}, time.Now)
+	run := &channel.Run{ID: "run-stale", Channel: im, MachineID: "server", SessionID: "s1"}
+	b.Start(run, nil)
+	if err := b.Unbound(im); err != nil {
+		t.Fatal(err)
+	}
+	b.SetExt(run, "card", "stale-card")
+	if _, _, ok := b.ReplyTarget(ctx, im, "", "stale-card"); ok {
+		t.Fatal("a stale card from an unbound run was indexed")
 	}
 }
 
