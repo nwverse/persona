@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -299,8 +300,10 @@ type Provider struct {
 	// InboxSuccessor names the verified extension that may collect the Inbox, and the hub connector its own one feeds.
 	InboxSuccessor  capabilitywire.SuccessorDecl
 	PrepareTransfer func(context.Context, MeetingService, func(context.Context) (string, error)) (string, ChatLock, ConvertChat, error)
-	// WakeConnectorID authorizes one installed extension and its own channel to hand off a paired-bot mention.
-	WakeConnectorID string
+	// AcceptsMentionsFrom is the composition root's trust list for each built-in channel contribution id: the
+	// extension ids whose own channel may hand a paired-bot group mention wake to that channel. The root parses the
+	// same embedded channel manifest the registry reads for an extension-held channel, so the core names no id.
+	AcceptsMentionsFrom map[string][]string
 	// NewMeetingService constructs the manager's meeting session service (nil falls back to NopMeetingService).
 	NewMeetingService func(host MeetingHost) MeetingService
 }
@@ -327,9 +330,14 @@ func InBuild() bool { return provided != nil }
 // module is absent exactly as one built out.
 func Available(s moduleswitch.Set) bool { return provided != nil && switched.On(s) }
 
-// AllowsWakeConnector checks both identities against the composition registry's connector declaration.
-func AllowsWakeConnector(extensionID, channelID string) bool {
-	return provided != nil && extensionID != "" && extensionID == provided.WakeConnectorID && channelID == extensionID
+// BuiltinAcceptsMentionsFrom reports the extension ids the composition-declared channel manifest trusts for the
+// built-in channel contribution channelID. It is empty when no provider is built or that channel declares none.
+// The returned slice is an independent copy.
+func BuiltinAcceptsMentionsFrom(channelID string) []string {
+	if provided == nil || provided.AcceptsMentionsFrom == nil {
+		return nil
+	}
+	return slices.Clone(provided.AcceptsMentionsFrom[channelID])
 }
 
 // SyncSuccessorDeclaration reports the verified extension that may take the sync over, when the build declares one.

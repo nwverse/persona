@@ -1944,6 +1944,12 @@ export interface ChannelItem {
    * same conversation when owner_reply is true.
    */
   send_tools?: string[];
+  /**
+   * Extension ids whose own channel may hand a paired-bot group mention wake to this channel. This names only the
+   * trust list for that wake authorization; it grants no permission or scope and is deliberately excluded from the
+   * permission summary and upgrade consent digest.
+   */
+  accepts_mentions_from?: string[];
   capabilities: ChannelCapabilities;
 }
 

@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -36,6 +37,9 @@ type deps struct {
 	BeginHandoff func(api botport.Client, ev botcard.MessageEvent, inThread bool) bool
 	ToAssistant  func(method string, params any, since time.Time) error
 	MaxBytes     func() int
+	// MentionsFrom resolves the trusted extension ids for the target channel's current holder. An extension-held
+	// channel reads its installed manifest; the built-in holder reads the composition root's parsed declaration.
+	MentionsFrom func(ctx context.Context, targetChannelID string) []string
 }
 
 // Target is the paired bot client and group policy for one attempt.
@@ -145,11 +149,12 @@ func NewDeps(clock func() time.Time,
 	userLang func() i18n.Lang,
 	takeSource func(botport.Client, string, time.Time, string, string) bool,
 	beginHandoff func(botport.Client, botcard.MessageEvent, bool) bool,
-	toAssistant func(string, any, time.Time) error, maxBytes func() int) deps {
+	toAssistant func(string, any, time.Time) error, maxBytes func() int,
+	mentionsFrom func(context.Context, string) []string) deps {
 	return deps{
 		Clock: clock, Logf: logf, BotInfo: botInfo, Grants: grants,
 		Audit: audit, UserLang: userLang, TakeSource: takeSource, BeginHandoff: beginHandoff,
-		ToAssistant: toAssistant, MaxBytes: maxBytes,
+		ToAssistant: toAssistant, MaxBytes: maxBytes, MentionsFrom: mentionsFrom,
 	}
 }
 
@@ -163,13 +168,22 @@ func (s *Service) Mentions() botport.Mentions {
 }
 
 // Call keeps the Core connector authorization and dispatches the two legacy wire methods.
-// W2 replaces the connector allowlist with manifest claims.
-func (s *Service) Call(target func() botport.MentionTarget, extensionID, channelID, method string,
+// W2 authorizes the caller through the target channel manifest's accepts_mentions_from claim.
+func (s *Service) Call(ctx context.Context, target func() botport.MentionTarget, extensionID, channelID, method string,
 	params json.RawMessage, active func() bool) (any, bool, error) {
 	if method != "feishu_bot_identity" && method != "feishu_bot_wake" {
 		return nil, false, nil
 	}
-	if !botport.AllowsWakeConnector(extensionID, channelID) || !active() {
+	// The extension may only speak for its own channel contribution. That channel's current holder must then trust
+	// it in accepts_mentions_from, and its process must own the invocation. The list is resolved before the paired
+	// client target is built; a missing resolver fails closed.
+	if extensionID == "" || channelID != extensionID {
+		return nil, true, &rpc.Error{Code: extension.CodePermissionDenied, Message: "paired bot channel unavailable"}
+	}
+	if s.deps.MentionsFrom == nil || !slices.Contains(s.deps.MentionsFrom(ctx, channel.Feishu), extensionID) {
+		return nil, true, &rpc.Error{Code: extension.CodePermissionDenied, Message: "paired bot channel unavailable"}
+	}
+	if !active() {
 		return nil, true, &rpc.Error{Code: extension.CodePermissionDenied, Message: "paired bot channel unavailable"}
 	}
 	service := s.Mentions()

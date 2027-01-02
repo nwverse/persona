@@ -1771,6 +1771,7 @@
         "owner_reply": {"type": "boolean", "description": "This channel posts the turn's final answer back into the source conversation as the owner themselves, so the prompt addresses the chat directly and avoids duplicate sends."},
         "default_purpose": {"type": "string", "enum": ["lark.agent", "assistant"], "description": "Optional model-configuration purpose for newly opened non-main conversations on this channel."},
         "send_tools": {"type": "array", "maxItems": 8, "items": {"type": "string", "minLength": 1, "maxLength": 64}, "description": "Connector send tool names belonging to this channel's chat app that the assistant must not call again for the same conversation when owner_reply is true."},
+        "accepts_mentions_from": {"type": "array", "maxItems": 8, "uniqueItems": true, "items": {"$ref": "#/$defs/ID"}, "description": "Extension ids whose own channel may hand a paired-bot group mention wake to this channel. This names only the trust list for that wake authorization; it grants no permission or scope and is deliberately excluded from the permission summary and upgrade consent digest."},
         "capabilities": {"$ref": "#/$defs/ChannelCapabilities"}
       },
       "required": ["id", "name", "kind", "capabilities"]
