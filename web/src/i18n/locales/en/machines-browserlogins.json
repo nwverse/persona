@@ -53,5 +53,19 @@
   "no_match": "No sites match “{query}”.",
   "clear_sites_title_one": "Clear sign-ins for {count} site?",
   "clear_sites_title_other": "Clear sign-ins for {count} sites?",
-  "clear_sites_body": "These sites are signed out in ego lite on this Mac. That includes your own sign-ins in ego."
+  "clear_sites_body": "These sites are signed out in ego lite on this Mac. That includes your own sign-ins in ego.",
+  "profile_label": "Browser profile",
+  "profile_default": "Default assistant browser",
+  "profile_remote_strict": "Remote browser — Standard",
+  "profile_remote_private_allowed": "Remote browser — Private network",
+  "remote_hint_strict": "A separate browser for remote pages. Sites on your local network are blocked.",
+  "remote_hint_private": "A separate browser for remote pages. Sites on your local network are allowed.",
+  "offline_remote": "This computer needs to be online to view or import.",
+  "empty_remote": "No sites are signed in in this browser yet. Import a cookie file exported from another computer or browser to sign in.",
+  "import_note_remote": "These go into the selected browser on this computer. Clear them here when you no longer need them.",
+  "privacy_remote": "Only sites and counts are listed, never cookie contents. An imported file is read in this page, and only the sites you check go through the Persona server straight to this computer. The Persona server doesn't keep them, and the assistant can't see or export them.",
+  "clear_site_body_remote": "This site is signed out in the selected browser on this computer. Your own browser is not affected.",
+  "clear_sites_body_remote": "These sites are signed out in the selected browser on this computer. Your own browser is not affected.",
+  "layout_item_preview_signins": "Preview sign-ins",
+  "layout_item_preview_signins_desc": "Open this computer's Browser sign-ins from the remote URL preview."
 }

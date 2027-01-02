@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
 
@@ -29,7 +30,7 @@ func TestHerdrAgentOnlyInHerdrPanes(t *testing.T) {
 		{orca, "claude", ""},
 		{orca, "codex", ""},
 	} {
-		if got := herdrAgentFor(tc.launch, tc.kind); got != tc.want {
+		if got := classic.HerdrAgentFor(tc.launch, tc.kind); got != tc.want {
 			t.Errorf("%T %s: %q, want %q", tc.launch, tc.kind, got, tc.want)
 		}
 	}
@@ -42,14 +43,14 @@ func TestHerdrAgentOnlyInHerdrPanes(t *testing.T) {
 		{[]string{"-tcsh"}, ""}, {[]string{"csh"}, ""}, {[]string{"pwsh"}, ""}, {[]string{"nu"}, ""}, {[]string{"elvish"}, ""},
 		{[]string{"xonsh"}, ""}, {[]string{"zsh", "tcsh"}, ""}, {[]string{""}, ""}, {nil, ""},
 	} {
-		if got := typedHerdrAgent(herdr, "claude", tc.shells...); got != tc.want {
+		if got := classic.TypedHerdrAgent(herdr, "claude", tc.shells...); got != tc.want {
 			t.Errorf("typed into %q: %q, want %q", tc.shells, got, tc.want)
 		}
 	}
-	if got := typedHerdrAgent(orca, "claude", "zsh"); got != "" {
+	if got := classic.TypedHerdrAgent(orca, "claude", "zsh"); got != "" {
 		t.Errorf("typed into an Orca zsh: %q", got)
 	}
-	if got := withHerdrAgent("", "traex hi"); got != "traex hi" {
+	if got := classic.WithHerdrAgent("", "traex hi"); got != "traex hi" {
 		t.Errorf("no agent: %q", got)
 	}
 	n, _ := testNode(t)

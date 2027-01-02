@@ -218,10 +218,13 @@ func TestComputerInspectCapabilityAnnouncedAndOptional(t *testing.T) {
 // them and the hub keeps the cua/lcu path.
 func TestPersonaControlCapabilitiesAnnouncedAndOptional(t *testing.T) {
 	want := []string{
-		PersonaControlV1, PersonaControlTreeV1, PersonaHIDArbiterV1, PersonaBatchV1,
+		PersonaControlV1, PersonaControlTreeV1, PersonaHIDArbiterV1, PersonaBatchV1, PersonaNativeWriteV2,
 	}
 	if PersonaBatchV1 != "persona_batch_v1" {
 		t.Fatalf("PersonaBatchV1 = %q, want persona_batch_v1", PersonaBatchV1)
+	}
+	if PersonaNativeWriteV2 != "persona_native_write_v2" {
+		t.Fatalf("PersonaNativeWriteV2 = %q, want persona_native_write_v2", PersonaNativeWriteV2)
 	}
 	for _, c := range want {
 		if !slices.Contains(Announced, c) {
@@ -398,5 +401,17 @@ func TestRemoteBrowserCookiesV1AnnouncedAndOptional(t *testing.T) {
 	}
 	if slices.Contains(Required, RemoteBrowserCookiesV1) {
 		t.Fatalf("%q must be optional, not in Required", RemoteBrowserCookiesV1)
+	}
+}
+
+func TestRemoteBrowserStorageStateV1AnnouncedAndOptional(t *testing.T) {
+	if RemoteBrowserStorageStateV1 != "remote_browser_storage_state_v1" {
+		t.Fatalf("RemoteBrowserStorageStateV1 = %q", RemoteBrowserStorageStateV1)
+	}
+	if !slices.Contains(Announced, RemoteBrowserStorageStateV1) {
+		t.Fatalf("Announced lacks %q", RemoteBrowserStorageStateV1)
+	}
+	if slices.Contains(Required, RemoteBrowserStorageStateV1) {
+		t.Fatalf("%q must be optional, not in Required", RemoteBrowserStorageStateV1)
 	}
 }

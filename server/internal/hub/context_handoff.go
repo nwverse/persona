@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
+	"github.com/nwverse/persona/server/internal/hub/startplan"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionhandoff"
@@ -29,7 +30,7 @@ func (h *Hub) continueInNewChat(w http.ResponseWriter, r *http.Request, m *Machi
 		return
 	}
 	available := func(row *proto.Session) bool {
-		return !h.machineUntrusted(mid) && !h.mainOf(mid, sid) && m.ownerOrCarrier() == owner && sessionhandoff.Available(row, mid, owner)
+		return !h.trust.Untrusted(mid) && !h.mainOf(mid, sid) && m.ownerOrCarrier() == owner && sessionhandoff.Available(row, mid, owner)
 	}
 	if !available(&source) {
 		writeErr(w, http.StatusConflict, i18n.Err("hub-context_handoff.unavailable"))
@@ -74,7 +75,7 @@ func (h *Hub) continueInNewChat(w http.ResponseWriter, r *http.Request, m *Machi
 		return
 	}
 	if !source.Assistant {
-		h.startSessionWith(w, r, sessionStartRequest{
+		h.startSessionWith(w, r, startplan.Request{
 			MachineID: mid, Cwd: source.Cwd, Launcher: source.Launcher,
 			AgentType: source.Agent, Host: source.SpaceKind, Prompt: prompt, TabName: source.Title,
 		}, true, true)

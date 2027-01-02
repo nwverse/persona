@@ -341,9 +341,10 @@ func TestOKRManifestDeclaresNewStoreRoutesAndTools(t *testing.T) {
 		t.Fatal("the retired okr-collection-reconcile job was registered")
 	}
 
+	overviewRoute := "GET " + modapi.TaskWorkspacePath + "/okr/overview"
 	newRoute := "GET " + modapi.TaskWorkspacePath + "/directions/{id}/okr"
 	oldRoute := "GET " + modapi.TaskWorkspacePath + "/okr/directions/{id}"
-	for _, route := range []string{newRoute, oldRoute} {
+	for _, route := range []string{overviewRoute, newRoute, oldRoute} {
 		if !slices.Contains(info.HubRoutes, route) || !slices.Contains(h.routes, route) {
 			t.Fatalf("route missing: %q declared=%v registered=%v", route,
 				slices.Contains(info.HubRoutes, route), slices.Contains(h.routes, route))
@@ -355,7 +356,7 @@ func TestOKRManifestDeclaresNewStoreRoutesAndTools(t *testing.T) {
 			okrRoutes = append(okrRoutes, route)
 		}
 	}
-	if want := []string{newRoute, oldRoute}; !slices.Equal(okrRoutes, want) {
+	if want := []string{overviewRoute, newRoute, oldRoute}; !slices.Equal(okrRoutes, want) {
 		t.Fatalf("registered okr routes = %v, want %v", okrRoutes, want)
 	}
 

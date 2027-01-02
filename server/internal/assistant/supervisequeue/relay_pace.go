@@ -49,6 +49,9 @@ const CodeExpired = "undelivered_24h"
 
 const (
 	never = time.Duration(math.MaxInt64)
+	// PausedWait is the retry wait of a setup hold that arms no background timer:
+	// it waits until the conversation's setup changes or the owner explicitly retries.
+	PausedWait = never
 	// waitBackoffMax caps the gap between two tries of what passes by itself.
 	waitBackoffMax = 10 * time.Minute
 	// briefAfter is how long one of briefCodes, or a computer being offline, lasts before the sender hears of it, and anything
@@ -92,6 +95,8 @@ func PaceOf(code string) Pace {
 		return Pace{waitsFor: waitsOffline, together: true, gap: OfflineBackoffMax, sender: briefAfter, owner: never, end: never}
 	case code == proto.TurnErrorUsageLimit: // its owner hears of the limit itself
 		return Pace{waitsFor: code, together: true, gap: SetupBackoffMax, owner: never, end: never}
+	case PausedSetupCode(code):
+		return Pace{waitsFor: code, together: true, gap: PausedWait, end: never}
 	case slices.Contains(RelaySetupCodes, code), isAuthSetupCode(code), code == assistantwire.CodeSupervisionModelIncompatible, code == codeSwitchRequired:
 		return Pace{waitsFor: code, together: true, gap: SetupBackoffMax, end: never}
 	case ToolSetupCode(code):
@@ -126,6 +131,9 @@ func HeldCode(err error) string {
 	}
 	if raw == assistantwire.CodeBadRequest && refusalReason(err) == codeSwitchRequired {
 		return codeSwitchRequired
+	}
+	if isCodexHomeMismatchReason(err, raw) {
+		return assistantwire.CodeCodexHomeMismatch
 	}
 	return cmp.Or(SetupErrorCode(err), "internal")
 }
@@ -514,7 +522,7 @@ func Took[M any](h *HeldQueues, conv, id string, queue []M, sentBy func(M) Sende
 func (h *HeldQueues) Behind(conv, from string, now time.Time, save func()) string {
 	clock, held := h.setup.clocks[conv]
 	pace := PaceOf(clock.code)
-	if !held || !pace.together || now.Sub(clock.last) > unbroken {
+	if !held || !pace.together || (!h.setup.Paused(conv) && now.Sub(clock.last) > unbroken) {
 		return ""
 	}
 	if h.mark(conv, toldMark+from+":"+pace.told()) {
@@ -548,7 +556,7 @@ func (h *HeldQueues) Resume(named, machine string, same func(a, b string) bool) 
 // message's own wait is the caller's.
 func (h *HeldQueues) RetryNow(conv string) {
 	if e, ok := h.setup.entries[conv]; ok {
-		e.until, e.fails = time.Time{}, 0
+		e.until, e.fails, e.paused = time.Time{}, 0, false
 		h.setup.entries[conv] = e
 	}
 	if e, ok := h.offline.entries[conv]; ok {
@@ -565,7 +573,7 @@ func OnlyChangeHelps[M any](h *HeldQueues, conv string, queue []M, sentBy func(M
 		return false
 	}
 	clock, held := h.setup.clocks[conv]
-	if held && clock.waitsFor != waitsPassing && now.Sub(clock.last) <= unbroken {
+	if held && clock.waitsFor != waitsPassing && (h.setup.Paused(conv) || now.Sub(clock.last) <= unbroken) {
 		return true
 	}
 	// Untried messages deferred into the future via LookAfter are waiting on the

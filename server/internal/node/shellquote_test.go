@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
 )
 
 // shellQuoteTexts are the texts the shellQuote tests read back: a backslash before a quote, at the end, doubled, quotes,
@@ -25,7 +27,7 @@ var shellQuoteTexts = []string{
 	"",
 }
 
-// In a fish pane the start file runs through `source` (startLine), so fish parses the compatible CLI's command: its
+// In a fish pane the start file runs through `source` (startfile.StartLine), so fish parses the compatible CLI's command: its
 // first message stays one literal argument there too, a backslash before a quote included (#2867).
 func TestOtherAgentStartFileInFish(t *testing.T) {
 	bin, err := exec.LookPath("fish")
@@ -34,12 +36,12 @@ func TestOtherAgentStartFileInFish(t *testing.T) {
 	}
 	home := t.TempDir()
 	for _, prompt := range shellQuoteTexts[:6] {
-		file, err := writeStartScript(filepath.Join(home, "node"), otherAgentCommand("wrapper", "", prompt, bin), "")
+		file, err := startfile.WriteStartScript(filepath.Join(home, "node"), otherAgentCommand("wrapper", "", prompt, bin), "")
 		if err != nil {
 			t.Fatal(err)
 		}
 		_ = os.Remove(filepath.Join(home, "args"))
-		script := `function wrapper; printf '%s\n' (count $argv) $argv >"$HOME/args"; end; ` + startLine(file, startID, bin)
+		script := `function wrapper; printf '%s\n' (count $argv) $argv >"$HOME/args"; end; ` + startfile.StartLine(file, startID, bin)
 		if out, err := realShell(t, bin, home, script).CombinedOutput(); err != nil {
 			t.Fatalf("%q: %v: %s", prompt, err, out)
 		}

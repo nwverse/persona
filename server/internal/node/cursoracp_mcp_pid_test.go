@@ -132,7 +132,7 @@ func TestCursorACPInjectsPersonaMCPServersAndPublishesSessionPIDs(t *testing.T) 
 
 	// 2. Wait for runtime.session_pids to register workerPID1 -> sid.
 	pollCursorACPCondition(t, 3*time.Second, 25*time.Millisecond, func() bool {
-		got, inRT := n.runtimeAgentCaller([]int{999991, workerPID1, os.Getpid()}, sockRequest{
+		got, inRT := n.agentCallers().RuntimeAgentCaller([]int{999991, workerPID1, os.Getpid()}, sockRequest{
 			Kind: "cli.call",
 			Name: "report_to_supervisor",
 		}, "")
@@ -140,7 +140,7 @@ func TestCursorACPInjectsPersonaMCPServersAndPublishesSessionPIDs(t *testing.T) 
 	})
 
 	// Spoofing another session ID from a descendant of workerPID1 must be refused.
-	if spoofed, inRT := n.runtimeAgentCaller([]int{999991, workerPID1, os.Getpid()}, sockRequest{
+	if spoofed, inRT := n.agentCallers().RuntimeAgentCaller([]int{999991, workerPID1, os.Getpid()}, sockRequest{
 		Kind:      "cli.call",
 		Name:      "report_to_supervisor",
 		SessionID: "cursor-acp-other-session",
@@ -149,7 +149,7 @@ func TestCursorACPInjectsPersonaMCPServersAndPublishesSessionPIDs(t *testing.T) 
 	}
 
 	// An unrelated process outside the worker's tree must not be attributed.
-	if unrelated, inRT := n.runtimeAgentCaller([]int{999992, 1}, sockRequest{
+	if unrelated, inRT := n.agentCallers().RuntimeAgentCaller([]int{999992, 1}, sockRequest{
 		Kind: "cli.call",
 		Name: "report_to_supervisor",
 	}, ""); inRT || unrelated != "" {
@@ -161,13 +161,13 @@ func TestCursorACPInjectsPersonaMCPServersAndPublishesSessionPIDs(t *testing.T) 
 		t.Fatalf("session.close: %v", err)
 	}
 	pollCursorACPCondition(t, 3*time.Second, 25*time.Millisecond, func() bool {
-		_, inRT := n.runtimeAgentCaller([]int{999991, workerPID1, os.Getpid()}, sockRequest{
+		_, inRT := n.agentCallers().RuntimeAgentCaller([]int{999991, workerPID1, os.Getpid()}, sockRequest{
 			Kind: "cli.call",
 			Name: "report_to_supervisor",
 		}, "")
 		return !inRT
 	})
-	if got, inRT := n.runtimeAgentCaller([]int{999991, workerPID1, os.Getpid()}, sockRequest{
+	if got, inRT := n.agentCallers().RuntimeAgentCaller([]int{999991, workerPID1, os.Getpid()}, sockRequest{
 		Kind: "cli.call",
 		Name: "report_to_supervisor",
 	}, ""); inRT || got != "" {
@@ -193,7 +193,7 @@ func TestCursorACPInjectsPersonaMCPServersAndPublishesSessionPIDs(t *testing.T) 
 	}
 
 	pollCursorACPCondition(t, 3*time.Second, 25*time.Millisecond, func() bool {
-		got, inRT := n.runtimeAgentCaller([]int{999993, workerPID2, os.Getpid()}, sockRequest{
+		got, inRT := n.agentCallers().RuntimeAgentCaller([]int{999993, workerPID2, os.Getpid()}, sockRequest{
 			Kind: "mcp.call",
 			Name: "todo_decisions",
 		}, "")
@@ -381,7 +381,7 @@ func TestCursorACPRealLiveMCPAndToolAttribution(t *testing.T) {
 	})
 
 	pollCursorACPCondition(t, 5*time.Second, 15*time.Millisecond, func() bool {
-		return n.runtimes.connected(cursor.ACPRuntimeID)
+		return n.runtimes.Connected(cursor.ACPRuntimeID)
 	})
 
 	liveCall := func(method string, params any) (json.RawMessage, error) {

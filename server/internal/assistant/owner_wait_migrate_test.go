@@ -17,21 +17,21 @@ func TestMigrateOwnerWaitsMovesOnlyTheJudgesToTheSupervisor(t *testing.T) {
 	s, f := newQuietService(t)
 	ctx := context.Background()
 	at := time.Now().Add(-time.Hour).UTC()
-	wait := &OwnerWait{Work: at.Add(-time.Minute), At: at, Reason: "需要你本人操作", PushPending: false}
-	judge := Todo{ID: "judge-wait", Title: "judge", Origin: "conv1",
-		Supervision: &Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser, Waits: wait}}
-	judgeRework := Todo{ID: "judge-wait-rework", Title: "judge rework", Origin: "conv1",
-		Supervision: &Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser, Round: 2, Waits: &OwnerWait{Work: at, At: at, Reason: "选哪版"},
-			Reviews: []TaskReview{{At: at.Add(-time.Hour), Verdict: todobook.ReviewRework}}}}
-	supervisor := Todo{ID: "supervisor-decision", Title: "supervisor", Origin: "conv1",
-		Supervision: &Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser, Reviews: []TaskReview{{At: at, Verdict: todobook.ReviewNeedsUser}}}}
-	supervisorAfterWait := Todo{ID: "supervisor-after-wait", Title: "supervisor after the wait", Origin: "conv1",
-		Supervision: &Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser, Waits: &OwnerWait{Work: at, At: at},
-			Reviews: []TaskReview{{At: at.Add(time.Minute), Verdict: todobook.ReviewNeedsUser}}}}
-	legacyPark := Todo{ID: "legacy-park", Title: "legacy park", Origin: "conv1",
-		Supervision: &Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser, Waits: &OwnerWait{Work: at, At: at},
-			Reviews: []TaskReview{{At: at.Add(-time.Minute), Verdict: todobook.ReviewParked}}}}
-	for _, td := range []Todo{judge, judgeRework, supervisor, supervisorAfterWait, legacyPark} {
+	wait := &todobook.OwnerWait{Work: at.Add(-time.Minute), At: at, Reason: "需要你本人操作", PushPending: false}
+	judge := todobook.Todo{ID: "judge-wait", Title: "judge", Origin: "conv1",
+		Supervision: &todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser, Waits: wait}}
+	judgeRework := todobook.Todo{ID: "judge-wait-rework", Title: "judge rework", Origin: "conv1",
+		Supervision: &todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser, Round: 2, Waits: &todobook.OwnerWait{Work: at, At: at, Reason: "选哪版"},
+			Reviews: []todobook.TaskReview{{At: at.Add(-time.Hour), Verdict: todobook.ReviewRework}}}}
+	supervisor := todobook.Todo{ID: "supervisor-decision", Title: "supervisor", Origin: "conv1",
+		Supervision: &todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser, Reviews: []todobook.TaskReview{{At: at, Verdict: todobook.ReviewNeedsUser}}}}
+	supervisorAfterWait := todobook.Todo{ID: "supervisor-after-wait", Title: "supervisor after the wait", Origin: "conv1",
+		Supervision: &todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser, Waits: &todobook.OwnerWait{Work: at, At: at},
+			Reviews: []todobook.TaskReview{{At: at.Add(time.Minute), Verdict: todobook.ReviewNeedsUser}}}}
+	legacyPark := todobook.Todo{ID: "legacy-park", Title: "legacy park", Origin: "conv1",
+		Supervision: &todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser, Waits: &todobook.OwnerWait{Work: at, At: at},
+			Reviews: []todobook.TaskReview{{At: at.Add(-time.Minute), Verdict: todobook.ReviewParked}}}}
+	for _, td := range []todobook.Todo{judge, judgeRework, supervisor, supervisorAfterWait, legacyPark} {
 		putTodo(s, td)
 	}
 
@@ -69,8 +69,8 @@ func TestFirstTodoLoadInsideSnapshotPublishes(t *testing.T) {
 		err = s.superviseTodo(ctx, task.ID, "conv1", []string{"done"}, 0)
 	}
 	at := time.Now().Add(-time.Hour).UTC()
-	if _, _, werr := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
-		v.State, v.Waits = todobook.ReviewNeedsUser, &OwnerWait{Work: at, At: at, Reason: "pick one"}
+	if _, _, werr := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
+		v.State, v.Waits = todobook.ReviewNeedsUser, &todobook.OwnerWait{Work: at, At: at, Reason: "pick one"}
 		return true
 	}); err != nil || werr != nil {
 		t.Fatal(err, werr)

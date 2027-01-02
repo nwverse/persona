@@ -5,11 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"slices"
-	"time"
 )
 
 // The options of each field.

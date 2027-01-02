@@ -99,14 +99,6 @@ func TestAssistantRunnerHostingAndResume(t *testing.T) {
 	}
 }
 
-func TestAssistantRunnerGateEnvOnlyRewritesLocalBase(t *testing.T) {
-	env := []string{"BASE=http://127.0.0.1:123/key", "OTHER=https://example.com", "PATH=/usr/bin"}
-	got := nodeassistant.RunnerGateEnv(env, "http://127.0.0.1:456", "127.0.0.1:123")
-	if got[0] != "BASE=http://127.0.0.1:456/key" || got[1] != env[1] || got[2] != env[2] || env[0] != "BASE=http://127.0.0.1:123/key" {
-		t.Fatal(got)
-	}
-}
-
 func TestAssistantRunnerGateCredentialsStayInNode(t *testing.T) {
 	api := newFakeAPI(t)
 	n, cwd := gateNode(t, api.URL)
@@ -116,7 +108,7 @@ func TestAssistantRunnerGateCredentialsStayInNode(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 	n.dir = dir
-	env, release := n.assistantLarkEnv(cwd, "fixture-session")
+	env, release := n.commandLaunch().Process(cwd, "fixture-session")
 	defer release()
 	if strings.Contains(strings.Join(env, "\n"), "test-token") {
 		t.Fatal("gate credentials in child env")
@@ -137,7 +129,7 @@ func TestAssistantRunnerGateCredentialsStayInNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer prepared.Close()
-	env = nodeassistant.RunnerGateEnv(env, prepared.Endpoints().GateBase, n.gates().Addr())
+	env = nodeassistant.RunnerGateEnv(env, prepared.Endpoints().GateBase, n.commandLink().Proxy().Addr())
 	base, _ := envOf(env, "EXAMPLE_BASE")
 	if code, _ := send(t, "GET", base+"/api/v1/me", ""); code != 200 {
 		t.Fatalf("forwarded gate status %d", code)

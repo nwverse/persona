@@ -5,15 +5,16 @@ package assistant
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/proto"
-	"strings"
-	"sync/atomic"
-	"testing"
-	"time"
 )
 
 // Idle acceptance preserves the handoff for exactly one subsequent message (#14488).

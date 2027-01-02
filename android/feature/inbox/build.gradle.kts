@@ -25,6 +25,9 @@ android {
 
 dependencies {
     api(project(":core:inbox"))
+    // Only Debug runs observers. Release inlines the false constant and has no runtime dependency here.
+    debugImplementation(project(":core:data"))
+    releaseCompileOnly(project(":core:data"))
     implementation(project(":core:chatlist"))
     implementation(project(":core:contracts"))
     implementation(project(":core:hub"))

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -81,9 +82,9 @@ func (s *Service) overviewTodos(ctx context.Context, l i18n.Lang, web string, ad
 			}
 		}
 	}
-	var open []Todo
+	var open []todobook.Todo
 	if s.ensureTodosLoaded(ctx) == nil {
-		open = s.todos.openTodos()
+		open = s.book().OpenTodos()
 		sort.Slice(open, func(i, j int) bool {
 			if !open[i].CreatedAt.Equal(open[j].CreatedAt) {
 				return open[i].CreatedAt.Before(open[j].CreatedAt)

@@ -34,7 +34,6 @@ var builtIn = assistantwire.OnboardPresetCatalog{Presets: []assistantwire.Onboar
 	{
 		ID: assistantwire.OnboardPresetIDReadOnly,
 		Settings: []assistantwire.OnboardPresetSetting{
-			{Key: assistantwire.OnboardPresetKeyReadOnlyMode, Value: assistantwire.OnboardPresetText("sandbox")},
 			{Key: assistantwire.OnboardPresetKeyWorkspacePreference, Value: assistantwire.OnboardPresetText("prefer-existing")},
 			{Key: assistantwire.OnboardPresetKeySupervisionMode, Value: assistantwire.OnboardPresetText("off")},
 			{Key: assistantwire.OnboardPresetKeyAutopullIdle, Value: assistantwire.OnboardPresetBoolean(false)},

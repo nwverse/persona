@@ -740,6 +740,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/files.preview-port", visibility: "pinned" },
         { id: "core/files.archive-entry-download", visibility: "pinned" },
         { id: "core/files.archive-filter", visibility: "pinned" },
+        { id: "core/files.preview-signins", visibility: "hidden" },
       ],
     },
     "web:regular": {
@@ -756,6 +757,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/files.preview-port", visibility: "pinned" },
         { id: "core/files.archive-entry-download", visibility: "pinned" },
         { id: "core/files.archive-filter", visibility: "pinned" },
+        { id: "core/files.preview-signins", visibility: "hidden" },
       ],
     },
   },

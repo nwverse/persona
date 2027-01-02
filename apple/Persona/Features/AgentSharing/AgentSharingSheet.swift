@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// Native conversation sharing sheet aligned with `web/src/sharing/SharingDialog.tsx`,

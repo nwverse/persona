@@ -209,6 +209,12 @@ def write_json_private(path, value):
         temporary.unlink(missing_ok=True)
 
 
+def resolve_prebuilt_dir(path: Path) -> Path:
+    # Anchor relative paths to the caller's cwd before invoking deploy.sh with cwd=args.worktree,
+    # without dereferencing symlinks so prebuilt_artifacts.py still rejects symlinked bundle roots.
+    return path if path.is_absolute() else Path.cwd() / path
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("notify", "status", "deploy", "web"))
@@ -253,6 +259,8 @@ def main():
         env_prebuilt = os.environ.get("PERSONA_DEPLOY_PREBUILT_DIR", "").strip()
         if env_prebuilt:
             prebuilt_dir = Path(env_prebuilt)
+    if prebuilt_dir is not None:
+        prebuilt_dir = resolve_prebuilt_dir(prebuilt_dir)
     prebuilt_args = ["--prebuilt-dir", str(prebuilt_dir)] if prebuilt_dir is not None else []
     built_web = args.worktree / "web/dist"
     installed_web = state_root() / "web"

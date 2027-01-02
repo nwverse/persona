@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // Availability metrics (#4924, docs/assistant/assistant.md "Availability metrics"; step M1 of
@@ -122,7 +123,7 @@ type availWait struct {
 }
 
 // waitBook is what the metrics need between two events, in memory: a restart loses the waits under way. The rounds
-// are the root's book beside it (availBook in conversations.go).
+// live in RoundBook beside it.
 type waitBook struct {
 	mu     sync.Mutex
 	known  map[[2]string]bool       // the conversations an input was noted for: assistant conversations
@@ -179,7 +180,7 @@ func (c *Component) AvailStartedBy(machine, session, source string, now time.Tim
 	b.init()
 	k := [2]string{machine, session}
 	b.known[k] = true
-	if c.host.RenameRound(machine, session, RoundOther, source) {
+	if c.rounds.Rename(machine, session, RoundOther, source) {
 		return
 	}
 	b.inputs[k] = availInput{source: source, until: now.Add(AvailInputFor)}
@@ -191,7 +192,7 @@ func (c *Component) stateNow(r assistantwire.SessionRef) string {
 	working := listed && sess.Status == proto.StatusWorking
 	// A round still in the book of a conversation its node lists as stopped never ended (interrupted, its process
 	// gone): the conversation is idle.
-	source, _, onRound := c.host.OpenRound(r.MachineID, r.SessionID)
+	source, _, onRound := c.rounds.Open(r.MachineID, r.SessionID)
 	onRound = onRound && (!listed || working)
 	switch {
 	case onRound && source == RoundOwner:
@@ -315,7 +316,7 @@ func (c *Component) AvailTurnStarted(machine, session string, newTurn bool, now 
 	b.init()
 	in, noted := b.inputs[k]
 	noted = noted && now.Before(in.until)
-	if _, _, open := c.host.OpenRound(machine, session); open && !newTurn && !noted {
+	if _, _, open := c.rounds.Open(machine, session); open && !newTurn && !noted {
 		// The same round seen again (a reconnect). With an input waiting to start a round it is a new one: the round
 		// in the book stopped unseen (its node went away with it), and is dropped rather than carried on.
 		return
@@ -325,14 +326,14 @@ func (c *Component) AvailTurnStarted(machine, session string, newTurn bool, now 
 		source = in.source
 	}
 	delete(b.inputs, k)
-	c.host.StartRound(machine, session, source, now)
+	c.rounds.Start(machine, session, source, now)
 }
 
-// closeRound ends k's round at now (availRoundEnds): who started it and when, false when none was under way. With
+// closeRound ends k's round at now: who started it and when, false when none was under way. With
 // b.mu held. An input noted while it ran starts the next round when that follows at once, however long ago it was
 // noted.
 func (c *Component) closeRound(b *waitBook, k [2]string, now time.Time) (source string, started time.Time, ok bool) {
-	source, started, ok = c.host.CloseRound(k[0], k[1])
+	source, started, ok = c.rounds.Close(k[0], k[1])
 	if !ok {
 		return source, started, false
 	}
@@ -365,7 +366,7 @@ func (c *Component) AvailTurnEnded(ctx context.Context, machine, session string,
 		b.waits[k] = wait
 	}
 	b.mu.Unlock()
-	main := c.host.IsMain(ctx, session)
+	main := c.isMain(ctx, session)
 	c.host.WorkEvent(machine, session, RoundEvent, c.RoundRan(machine, session,
 		map[string]any{"source": source, "seconds": now.Sub(started).Seconds(), "main": main}))
 	if answered {
@@ -386,7 +387,7 @@ func (c *Component) AvailStopped(machine, session string, now time.Time) {
 		return
 	}
 	c.host.WorkEvent(machine, session, RoundEvent, c.RoundRan(machine, session, map[string]any{"source": source,
-		"seconds": now.Sub(started).Seconds(), "main": c.host.IsMain(context.Background(), session), "stopped": true}))
+		"seconds": now.Sub(started).Seconds(), "main": c.isMain(context.Background(), session), "stopped": true}))
 }
 
 // replyWaited records wait as over after waited.
@@ -469,7 +470,7 @@ func (c *Component) availWaitOver(machine, session string, wait availWait, what 
 	if what == waitOn || what == waitDropped {
 		return
 	}
-	main := c.host.IsMain(context.Background(), session)
+	main := c.isMain(context.Background(), session)
 	switch what {
 	case waitReplied:
 		c.replyWaited(machine, session, wait, now.Sub(wait.at), main, nil)
@@ -522,7 +523,7 @@ func (c *Component) AvailQueueDelivered(machine, to, kind string, queuedAt time.
 		return // queued by a manager from before the metric
 	}
 	c.host.WorkEvent(machine, to, QueueWaitEvent, map[string]any{"kind": kind, "wait": now.Sub(queuedAt).Seconds(),
-		"depth": depth, "main": c.host.IsMain(context.Background(), to)})
+		"depth": depth, "main": c.isMain(context.Background(), to)})
 }
 
 // AvailAskEnded: a card ended (InteractionResolved). One whose answer failed is still open and not counted.
@@ -539,7 +540,7 @@ func (c *Component) AvailAskEnded(r assistantwire.InteractionResolved, now time.
 		by = askByAssistant
 	}
 	kind := ix.Kind
-	if ix.ToolName == "ask_user" {
+	if toolcaps.ForQuestion(ix.ToolName).Ask() {
 		kind = "ask_user"
 	}
 	detail := map[string]any{"interaction": ix.ID, "kind": kind, "by": by, "status": r.Status, "after": max(now.Sub(ix.CreatedAt).Seconds(), 0)}
@@ -856,7 +857,7 @@ func (c *Component) AvailabilityRoutesOn(r platform.Routes) {
 		}
 		now := time.Now()
 		since := now.Add(-time.Duration(hours) * time.Hour)
-		events, ok, err := c.host.WorkEvents(r.Context(), since.Add(-availMarkBefore))
+		events, ok, err := c.workEvents(r.Context(), since.Add(-availMarkBefore))
 		if !ok {
 			apierr.Write(w, http.StatusServiceUnavailable, errors.New("no database"))
 			return

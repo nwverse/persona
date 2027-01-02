@@ -135,7 +135,7 @@ func (s *Service) recallOwnership(ctx context.Context, machine, session string, 
 		WithRole(f.MemoryRole).
 		WithVisitor(s.visitor(ctx, machine, session) != "").
 		WithBackground(s.isBackgroundSession(ctx, session) || s.isInboxSession(ctx, session)).
-		WithScheduled(s.runsScheduledTask(ctx, session) || s.schedule().CleanRoundSession(session)).
+		WithScheduled(s.runsScheduledTask(ctx, session)).
 		WithOutward(isOutwardReader(ctx) || s.outwardReader(memoryapp.WithTrustedStartContext(ctx), machine, session))
 }
 
@@ -174,7 +174,7 @@ func (s *Service) standingMemorySectionWith(ctx context.Context, machine, sessio
 	if !personal {
 		return memrecall.ReportStanding(ctx, "", true)
 	}
-	turn, ctx := s.live.standing.Open(machine, session, "").Begin(), memrecall.EnsureStandingTracker(ctx)
+	turn, ctx := s.live.standing.Open(machine, session, "").Begin(), memrecall.EnsureStandingTracker(assistantwire.WithStandingMemoryRead(ctx))
 	b := s.turnExtensionMemoryBatch(ctx).standingOnly()
 	selected, snap := turn.Select(b.Entries)
 	f := s.assembleForConversation(ctx, session, memoryapp.RoleStanding)

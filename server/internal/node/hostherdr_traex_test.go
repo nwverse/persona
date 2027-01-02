@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,13 +27,13 @@ func TestHerdrTraexPromptDelivery(t *testing.T) {
 		pending                                    bool
 	}{
 		{"claimed CLI", unnamed, traexAgent, traexAgent, "", false},
-		{"back at shell", unnamed, traexAgent, "bash", notRunning, false},
-		{"startup blocked", "agent w1:p1 is blocked during startup and is not ready for prompts", traexAgent, traexAgent, notDelivered, false},
-		{"launching", "agent w1:p1 is not ready", traexAgent, traexAgent, notDelivered, false},
-		{"foreground changed", "agent w1:p1 is no longer the pane foreground process", traexAgent, traexAgent, notDelivered, false},
-		{"managed launch", unnamed, "codex", "codex", notDelivered, true},
-		{"pending launch with custom label", unnamed, traexAgent, traexAgent, notDelivered, true},
-		{"identity unavailable", unnamed, "", traexAgent, notDelivered, false},
+		{"back at shell", unnamed, traexAgent, "bash", termflow.NotRunning, false},
+		{"startup blocked", "agent w1:p1 is blocked during startup and is not ready for prompts", traexAgent, traexAgent, termflow.NotDelivered, false},
+		{"launching", "agent w1:p1 is not ready", traexAgent, traexAgent, termflow.NotDelivered, false},
+		{"foreground changed", "agent w1:p1 is no longer the pane foreground process", traexAgent, traexAgent, termflow.NotDelivered, false},
+		{"managed launch", unnamed, "codex", "codex", termflow.NotDelivered, true},
+		{"pending launch with custom label", unnamed, traexAgent, traexAgent, termflow.NotDelivered, true},
+		{"identity unavailable", unnamed, "", traexAgent, termflow.NotDelivered, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, f, _ := herdrNode(t)
@@ -43,12 +45,12 @@ func TestHerdrTraexPromptDelivery(t *testing.T) {
 
 			// Callers that use hostPrompt directly must retain proof that nothing was typed.
 			t.Run("direct prompt", func(t *testing.T) {
-				err := n.hostPrompt(t.Context(), cxPane, text)
-				canFallback := tc.wantCode == "" || tc.wantCode == notRunning
+				err := n.paneIO().HostPrompt(t.Context(), cxPane, text)
+				canFallback := tc.wantCode == "" || tc.wantCode == termflow.NotRunning
 				if errors.Is(err, host.ErrNoAgent) != canFallback || errors.Is(err, host.ErrAgentBlocked) {
 					t.Fatalf("unexpected prompt markers: %v", err)
 				}
-				if code, data := refusalOf(t, deliveryRefusal(err)); code != notDelivered || data["delivered"] != deliveredNone {
+				if code, data := refusalOf(t, termflow.Botmux(botmuxRejection).Refusal(err)); code != termflow.NotDelivered || data["delivered"] != sessionexec.DeliveredNone {
 					t.Fatalf("direct prompt = %q %v", code, data)
 				}
 			})
@@ -67,10 +69,10 @@ func TestHerdrTraexPromptDelivery(t *testing.T) {
 			writes := f.trace("pane.send_text", "pane.send_keys")
 			if tc.wantCode != "" {
 				code, data := refusalOf(t, err)
-				if code != tc.wantCode || data["delivered"] != deliveredNone || len(writes) != 0 {
+				if code != tc.wantCode || data["delivered"] != sessionexec.DeliveredNone || len(writes) != 0 {
 					t.Fatalf("refusal = %q %v, writes %v", code, data, writes)
 				}
-				if tc.wantCode == notRunning && data["reason"] != notRunningAgentExited {
+				if tc.wantCode == termflow.NotRunning && data["reason"] != termflow.NotRunningAgentExited {
 					t.Fatalf("shell refusal = %v", data)
 				}
 				return

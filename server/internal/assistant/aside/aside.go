@@ -67,6 +67,7 @@ type asideNodeResult struct {
 	Launcher       string `json:"launcher"`
 	Model          string `json:"model"`
 	Parent         string `json:"parent"`
+	Source         string `json:"source"`
 	Cwd            string `json:"cwd"`
 	PermissionMode string `json:"permission_mode"`
 	Effort         string `json:"effort"`
@@ -188,7 +189,11 @@ func (s *Component) openAside(ctx context.Context, machine, id string, in asideR
 		return asideResult{}, err
 	}
 	parent := textfmt.FirstNonEmpty(made.Parent, id)
-	if err := s.host.Call(ctx, sess.MachineID, DeviceAssistantAsideLink, map[string]any{"session_id": sess.SessionID, "side_of": parent}, nil); err != nil {
+	link := map[string]any{"session_id": sess.SessionID, "side_of": parent}
+	if made.Source != "" && made.Source != parent {
+		link["source_id"] = made.Source
+	}
+	if err := s.host.Call(ctx, sess.MachineID, DeviceAssistantAsideLink, link, nil); err != nil {
 		s.host.Logf("assistant: link side chat %s to %s: %v", textfmt.Short(sess.SessionID), textfmt.Short(parent), err)
 	}
 	return asideResult{SessionID: sess.SessionID}, nil

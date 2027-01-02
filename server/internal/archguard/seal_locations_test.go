@@ -62,6 +62,7 @@ func TestPlacesThatSealAreKnown(t *testing.T) {
 		"internal/relay/relay.go":                              1, // the push relay's grants
 		"internal/modules/screen-share/screenlink/udp_wire.go": 1, // a live screen's UDP packets: keys from the direct route's TLS exporter, never stored
 		"internal/extmgr/cookiesync/cookiesync.go":             1, // ephemeral per-hub random AES-256-GCM relay key for cross-machine cookie sync, never stored
+		"internal/kb/spi_hooks.go":                             1, // opt-in BlobCodec SPI forwarding seam (disabled/nil by default; never uses secret.key or Postgres)
 	}
 	lineComment := regexp.MustCompile(`(?m)^\s*//.*$`) // comments may name them freely
 	seal := regexp.MustCompile(`\.Seal\(|[sS]ealKey\(|\.encrypt\(|SealWith(AAD)?\(|secretkey\.New`)

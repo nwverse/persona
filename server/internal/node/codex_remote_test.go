@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -122,7 +123,7 @@ func TestCodexSharedOriginKeepsTheLiveOwnerRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := n.codexPool.Register(home, remoteRaw, rollout)
-	if err := n.send(context.Background(), id, "App fallback", nil, sendOpts{}); err != nil {
+	if err := n.sender().Send(context.Background(), id, "App fallback", nil, inputwire.SendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -132,7 +133,7 @@ func TestCodexSharedOriginKeepsTheLiveOwnerRoute(t *testing.T) {
 	}
 
 	remote, _ := connectRemoteFixture(t, n, home, "shared", remoteRaw)
-	if err := n.send(context.Background(), id, "Live owner", nil, sendOpts{}); err != nil {
+	if err := n.sender().Send(context.Background(), id, "Live owner", nil, inputwire.SendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if remote.Count("turn/start") != 1 {
@@ -158,7 +159,7 @@ func TestCodexRemoteQueuesBeforeSteering(t *testing.T) {
 	home := t.TempDir()
 	f, c := connectRemoteFixture(t, n, home, "one", remoteRaw)
 	id := n.codexPool.Register(home, remoteRaw, "")
-	if err := n.send(context.Background(), id, "合成请求", nil, sendOpts{}); err != nil {
+	if err := n.sender().Send(context.Background(), id, "合成请求", nil, inputwire.SendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if f.Count("thread/resume") != 1 || f.Count("turn/start") != 1 {
@@ -169,8 +170,8 @@ func TestCodexRemoteQueuesBeforeSteering(t *testing.T) {
 	})
 	for i, status := range []string{proto.StatusWorking, proto.StatusBlocked} {
 		fixtureStatus(c, remoteRaw, status)
-		ctx, queued := withSendQueued(sessionexec.WithSendTrace(t.Context(), "message-id"))
-		if err := n.send(ctx, id, "follow up", nil, sendOpts{}); err != nil || !*queued {
+		ctx, queued := sessionexec.WithQueuedFlag(sessionexec.WithSendTrace(t.Context(), "message-id"))
+		if err := n.sender().Send(ctx, id, "follow up", nil, inputwire.SendOptions{}); err != nil || !*queued {
 			t.Fatalf("%s send = %v, queued = %v", status, err, *queued)
 		}
 		adds := f.Sent("thread/queue/add")
@@ -183,7 +184,7 @@ func TestCodexRemoteQueuesBeforeSteering(t *testing.T) {
 	f.Response = nil // older server rejects the queue method
 	f.Reject = "turn/steer"
 	f.Mu.Unlock()
-	if err := n.send(t.Context(), id, "blocked", nil, sendOpts{Steer: true}); err == nil || f.Count("turn/steer") != 0 {
+	if err := n.sender().Send(t.Context(), id, "blocked", nil, inputwire.SendOptions{Steer: true}); err == nil || f.Count("turn/steer") != 0 {
 		t.Fatalf("rejected queue crossed a blocked card: %v", err)
 	}
 	fixtureStatus(c, remoteRaw, proto.StatusWorking)
@@ -191,7 +192,7 @@ func TestCodexRemoteQueuesBeforeSteering(t *testing.T) {
 	if err == nil || f.Count("thread/queue/add") != 4 || f.Count("turn/steer") != 0 {
 		t.Fatalf("explicit Queue fell through to steer: %v", err)
 	}
-	err = n.send(context.Background(), id, "合成插话", nil, sendOpts{})
+	err = n.sender().Send(context.Background(), id, "合成插话", nil, inputwire.SendOptions{})
 	if err == nil || f.Count("thread/queue/add") != 5 || f.Count("turn/start") != 1 || f.Count("turn/steer") != 1 {
 		t.Fatalf("steer fallback: %v", err)
 	}
@@ -230,7 +231,7 @@ func TestCodexRemoteOwnerConflictAndStdioRefuse(t *testing.T) {
 	f1, _ := connectRemoteFixture(t, n, home, "one", remoteRaw)
 	f2, _ := connectRemoteFixture(t, n, home, "two", remoteRaw)
 	id := n.codexPool.Register(home, remoteRaw, "")
-	if err := n.send(context.Background(), id, "不应发送", nil, sendOpts{}); err == nil {
+	if err := n.sender().Send(context.Background(), id, "不应发送", nil, inputwire.SendOptions{}); err == nil {
 		t.Fatal("ambiguous owner accepted")
 	}
 	if f1.Count("turn/start")+f2.Count("turn/start")+f1.Count("thread/resume")+f2.Count("thread/resume") != 0 {
@@ -247,7 +248,7 @@ func TestCodexRemoteOwnerConflictAndStdioRefuse(t *testing.T) {
 	if err == nil {
 		t.Fatal("Claude resume accepted")
 	}
-	if p := n.transcriptPath("c0de-00000000000000000000000000000000"); p != "" {
+	if p := n.TranscriptPath("c0de-00000000000000000000000000000000"); p != "" {
 		t.Fatal("unknown opaque key fell through")
 	}
 }
@@ -265,7 +266,7 @@ func TestCodexRemoteActiveWriterIsAnUndeliveredConflict(t *testing.T) {
 			owner.RejectMessage = "thread " + remoteRaw + " already has an active writer"
 			owner.Mu.Unlock()
 
-			err := n.send(context.Background(), id, "follow up once", nil, sendOpts{})
+			err := n.sender().Send(context.Background(), id, "follow up once", nil, inputwire.SendOptions{})
 			code, data := refusalOf(t, err)
 			if code != "codex_writer_busy" || data["delivered"] != "none" {
 				t.Fatalf("active writer refusal = %s %v (%v)", code, data, err)
@@ -297,7 +298,7 @@ func TestCodexRemoteUnknownDeliveryNoRetry(t *testing.T) {
 	f.Mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
-	err := n.execution().Deliveries().Once("message-one", func() error { return n.send(ctx, id, "合成请求", nil, sendOpts{}) })
+	err := n.execution().Deliveries().Once("message-one", func() error { return n.sender().Send(ctx, id, "合成请求", nil, inputwire.SendOptions{}) })
 	var outcome struct {
 		Delivered string `json:"delivered"`
 	}

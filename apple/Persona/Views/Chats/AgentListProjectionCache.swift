@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaWire
 
 nonisolated private enum AgentSortAdapter {
     static let projection = AgentSortProjectionAdapter()

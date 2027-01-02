@@ -11,8 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
-
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
@@ -21,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
 )
 
 func codexRemoteAskFixture(t *testing.T) (*Node, *fakeHub, *codexdriver.Server, *codexdaemon.Remote, string) {
@@ -404,8 +403,8 @@ func TestCodexRemotePlanDismissedOnComputerActivity(t *testing.T) {
 				params["item"] = map[string]any{"type": "userMessage", "id": "computer-input"}
 			}
 			codexRemoteAskEvent(c, method, params)
-			waitFor(t, "plan card withdrawn", func() bool { return !n.activeAsks.Active(id) })
-			if n.activeAsks.Active(id) {
+			waitFor(t, "plan card withdrawn", func() bool { return !n.flow.Asks().Active(id) })
+			if n.flow.Asks().Active(id) {
 				t.Fatal("computer activity retained the old plan")
 			}
 			yes := true
@@ -453,7 +452,7 @@ func TestCodexRemotePlanRechecksDaemonBeforeContinuation(t *testing.T) {
 			})
 			codexRemotePendingPlan(t, c, hub)
 			waitFor(t, "plan history checked", func() bool { return len(read) == 1+tc.wantPrepare })
-			waitFor(t, "plan decision finished", func() bool { return !n.activeAsks.Active(id) })
+			waitFor(t, "plan decision finished", func() bool { return !n.flow.Asks().Active(id) })
 			if f.Count("thread/prepareApprovedPlan") != tc.wantPrepare || f.Count("turn/start") != 0 || f.Count("turn/steer") != 0 {
 				t.Fatal("stale plan executed")
 			}

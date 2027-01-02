@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"slices"
 	"strconv"
@@ -201,6 +202,11 @@ type Options struct {
 	StopLossSnapshot func(ctx context.Context) (proto.StopLossSnapshot, error)
 	// StopLossCheck evaluates active stop-loss directives before replaying held messages or held starts.
 	StopLossCheck func(ctx context.Context, target stoploss.Target) stoploss.Decision
+	// ModelRelayResolve authorizes and resolves a remote node's model.relay.dial call for provider on machine.
+	// Nil disables model relay on this manager (refused fail-closed).
+	ModelRelayResolve func(ctx context.Context, machine, provider string) (ModelRelayTarget, error)
+	// ModelRelayTransport optionally overrides the upstream HTTP RoundTripper for model relay (tests).
+	ModelRelayTransport func(target ModelRelayTarget) (http.RoundTripper, error)
 }
 
 // Devices is every computer the manager carries.
@@ -208,11 +214,12 @@ type Devices struct {
 	opts Options
 	logf func(format string, args ...any)
 
-	transfers  transfers     // computer to computer file transfers running or just over (transfer.go)
-	net        netBridge     // tunnels between computers bridged in memory (net_bridge.go)
-	held       heldBook      // the owner's messages held for Agents whose computer is away (held.go)
-	heldStarts heldStartBook // the owner's new-Agent starts held while their computer is away (held_starts.go)
-	replay     replayBook    // where the nodes' events were read, handed to the next manager (replay.go)
+	transfers  transfers      // computer to computer file transfers running or just over (transfer.go)
+	net        netBridge      // tunnels between computers bridged in memory (net_bridge.go)
+	modelRelay modelRelayHost // hub-relayed model gateway streams terminated on the manager (model_relay.go)
+	held       heldBook       // the owner's messages held for Agents whose computer is away (held.go)
+	heldStarts heldStartBook  // the owner's new-Agent starts held while their computer is away (held_starts.go)
+	replay     replayBook     // where the nodes' events were read, handed to the next manager (replay.go)
 
 	mu    sync.Mutex
 	cfg   devicewire.Config
@@ -231,13 +238,15 @@ type Devices struct {
 	// ready is closed once the machines of the first config are made (the hub's, or the own list's: ownlist.go):
 	// nothing is reported before (an empty list would have the hub forget them). The hello's config is taken before
 	// BusUp reports, so the hub is reported its own list.
-	ready       chan struct{}
-	readyOnce   sync.Once
-	ctx         context.Context
-	entries     []*Machine // hub.json's, in order
-	byID        map[string]*Machine
-	warm        *savedWarm    // taken at start, for the machines when they come
-	sessionsSeq atomic.Uint64 // monotonic version bumped on machine session/connection state changes
+	ready           chan struct{}
+	readyOnce       sync.Once
+	ctx             context.Context
+	entries         []*Machine // hub.json's, in order
+	byID            map[string]*Machine
+	warm            *savedWarm    // taken at start, for the machines when they come
+	sessionsSeq     atomic.Uint64 // monotonic version bumped on machine session/connection state changes
+	sessionVerMu    sync.RWMutex
+	sessionVersions map[string]uint64 // last change by ID, including removal and replacement
 
 	fleet fleet
 	// fleetUpdates: the automatic node updates waiting for their turn, one machine at a time (fleet_updates.go).
@@ -314,7 +323,6 @@ type Devices struct {
 	// reqPrefix and reqSeq make the nodes' requests' keys for the hub (devices.request), unique across managers.
 	reqPrefix     string
 	reqSeq        atomic.Uint64
-	backfillGate  readPriorityGate // yields bulk history backfills to foreground reads/watches (read_priority.go)
 	jitterFn      func(max time.Duration) time.Duration
 	resyncGate    resyncGate // bounds concurrent fleet resync handshakes / rehooks (resync_throttle.go)
 	stateLoadGate resyncGate // independent leaf gate for state.load DB reads (resync_throttle.go)
@@ -406,6 +414,7 @@ func (d *Devices) Run(ctx context.Context) error {
 	<-ctx.Done()
 	d.stopping.Store(true)
 	d.netCutAll(nodeproto.NetCutManagerRestart)
+	d.modelRelayCutAll("manager stopping")
 	sctx, cancel := context.WithTimeout(mctx, 5*time.Second)
 	d.saveWarm(sctx)
 	cancel()
@@ -606,10 +615,17 @@ func (d *Devices) startMachines(ctx context.Context) {
 		}
 	}
 	d.entries = keep
-	d.mu.Unlock()
-	if len(started) > 0 || len(gone) > 0 || len(replaced) > 0 {
-		d.bumpSessionsSeq()
+	if len(started) > 0 || len(gone) > 0 {
+		var ids []string
+		for _, m := range started { // includes replacements
+			ids = append(ids, m.cfg.ID)
+		}
+		for _, m := range gone {
+			ids = append(ids, m.cfg.ID)
+		}
+		d.bumpSessionsSeq(ids...)
 	}
+	d.mu.Unlock()
 	d.netCutBeforeStop(gone, replaced)
 	for _, m := range gone {
 		d.logf("[%s] no longer in the list: let go", m.cfg.ID)
@@ -906,6 +922,9 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (_ json.R
 	if strings.HasPrefix(p.Method, "net.") {
 		return nil, errReservedNetMethod
 	}
+	if strings.HasPrefix(p.Method, nodeproto.ModelRelayMethodPrefix) {
+		return nil, errReservedModelRelayMethod
+	}
 	if p.Method == proto.MethodTelemetrySpans {
 		return nil, errReservedTelemetrySpans
 	}
@@ -1004,7 +1023,7 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (_ json.R
 	var out json.RawMessage
 	var err error
 	var routeMeta routeWriteMeta
-	if p.Method == "session.items" && isBackfillItemsParams(params) {
+	if isBackfillRead(p.Method, p.Backfill || devicewire.IsBackfillRead(ctx)) {
 		release, acqErr := d.acquireBackfillRead(ctx, m)
 		if acqErr != nil {
 			return nil, acqErr
@@ -1069,6 +1088,7 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (_ json.R
 	if p.Method == "sessions.history" {
 		out = m.historyTold(out)
 	}
+	m.noteRoster(p.Method, out)
 	if p.Method == "node.doctor" || p.Method == "node.doctor.fix" {
 		out = m.enrichDoctor(ctx, p.Method, params, out)
 	}
@@ -1414,9 +1434,36 @@ func (d *Devices) FleetSessionsVersion() uint64 {
 	return d.sessionsSeq.Load() + 1
 }
 
-func (d *Devices) bumpSessionsSeq() {
-	if d != nil {
-		d.sessionsSeq.Add(1)
+// MachineSessionsVersion returns the last fleet sequence that changed this
+// machine. Follow configured aliases even while their target is absent so
+// removal and re-addition advance the same version. Zero means no tracking.
+func (d *Devices) MachineSessionsVersion(id string) uint64 {
+	if d == nil || id == "" {
+		return 0
+	}
+	id = d.Canonical(d.aliasMachineID(id))
+	d.sessionVerMu.RLock()
+	defer d.sessionVerMu.RUnlock()
+	return d.sessionVersions[id] + 1
+}
+
+// Publish before releasing the lock that protects the changed state. This lock
+// is always innermost, including during configuration and path changes.
+func (d *Devices) bumpSessionsSeq(ids ...string) {
+	if d == nil {
+		return
+	}
+	d.sessionVerMu.Lock()
+	defer d.sessionVerMu.Unlock()
+	if d.sessionVersions == nil {
+		d.sessionVersions = make(map[string]uint64)
+	}
+	seq := d.sessionsSeq.Add(1)
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		d.sessionVersions[id] = seq
 	}
 }
 
@@ -1446,6 +1493,9 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	}
 	if strings.HasPrefix(method, "net.") {
 		return nil, errReservedNetMethod
+	}
+	if strings.HasPrefix(method, nodeproto.ModelRelayMethodPrefix) {
+		return nil, errReservedModelRelayMethod
 	}
 	if method == proto.MethodDebugTraceQuery {
 		return nil, errReservedDebugTraceQuery
@@ -1526,7 +1576,7 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	}
 	actor := devicewire.ModeActorOf(ctx)
 	sid, from, to, record := m.modeSetFrom(devicewire.NodeCall{Method: method, Actor: actor}, params)
-	if method == "session.items" && isBackfillItemsParams(params) {
+	if isBackfillRead(method, devicewire.IsBackfillRead(ctx)) {
 		release, err := d.acquireBackfillRead(ctx, m)
 		if err != nil {
 			return nil, err
@@ -1556,6 +1606,7 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 		m.recordModeSet(actor, sid, from, to, out)
 	}
 	d.observeQuotaCheck(method, out)
+	m.noteRoster(method, out)
 	if method == "node.doctor" || method == "node.doctor.fix" {
 		out = m.enrichDoctor(ctx, method, params, out)
 	}

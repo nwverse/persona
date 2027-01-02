@@ -142,7 +142,7 @@ func (c *Component) switchSource(p ModelProvider, group assistantwire.ModelSwitc
 }
 
 func (c *Component) serveSwitchSources(w http.ResponseWriter, r *http.Request) {
-	ctx := c.host.WithRequestDeviceMemo(r.Context())
+	ctx := WithRequestDeviceMemo(r.Context())
 	out := assistantwire.ModelSwitchSources{Sources: []assistantwire.ModelSwitchSource{}, Balanced: true, BackgroundOptIn: true}
 	// A source detail doesn't need to refresh any saved provider catalog (or to read voice plugins).
 	query := r.URL.Query()

@@ -4,12 +4,13 @@ package node
 
 import (
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -25,7 +26,7 @@ func TestOldCodexOpaqueTranscriptReadableWithoutInventory(t *testing.T) {
 			writeRollout(t, base, remoteRaw, "/wanted", old, old,
 				`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"retained old transcript"}]}}}`)
 			home := canonicalCodexHome(filepath.Join(base, ".codex"), n.home)
-			path := rolloutPath(home, remoteRaw)
+			path := codexhistory.RolloutPath(home, remoteRaw)
 			if path == "" {
 				t.Fatal("fixture not found")
 			}
@@ -52,7 +53,7 @@ func TestOldCodexOpaqueTranscriptReadableWithoutInventory(t *testing.T) {
 			if rows := n.codexSessions(map[string]bool{}); len(rows) != 0 {
 				t.Fatalf("old inventory: %+v", rows)
 			}
-			if got := n.transcriptPath(id); got != path {
+			if got := n.TranscriptPath(id); got != path {
 				t.Fatalf("path = %q, want %q", got, path)
 			}
 			out, err := request(t, n, "session.items", map[string]any{"session_id": id, "limit": 80})
@@ -83,7 +84,7 @@ func TestOldCodexOpaqueTranscriptRejectsOtherHomesAndEscapingSymlinks(t *testing
 	writeRollout(t, base, remoteRaw, "/private", old, old)
 	home := canonicalCodexHome(filepath.Join(base, ".codex"), n.home)
 	id := codexhome.SourceID(home, remoteRaw, n.codexPool.Inventory().LegacyHome)
-	if got := n.transcriptPath(id); got != "" {
+	if got := n.TranscriptPath(id); got != "" {
 		t.Fatalf("unconfigured home: %s", got)
 	}
 	allowed := canonicalCodexHome(t.TempDir(), n.home)
@@ -92,11 +93,11 @@ func TestOldCodexOpaqueTranscriptRejectsOtherHomesAndEscapingSymlinks(t *testing
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(rolloutPath(home, remoteRaw), filepath.Join(dir, "rollout-old-"+remoteRaw+".jsonl")); err != nil {
+	if err := os.Symlink(codexhistory.RolloutPath(home, remoteRaw), filepath.Join(dir, "rollout-old-"+remoteRaw+".jsonl")); err != nil {
 		t.Fatal(err)
 	}
 	allowedID := codexhome.SourceID(allowed, remoteRaw, n.codexPool.Inventory().LegacyHome)
-	if got := n.transcriptPath(allowedID); got != "" {
+	if got := n.TranscriptPath(allowedID); got != "" {
 		t.Fatalf("escaped home via symlink: %s", got)
 	}
 }

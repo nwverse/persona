@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // Approval result wording and the small status/notice decisions around a
@@ -103,7 +104,7 @@ func RestartInvalidationNotified(ix proto.Interaction) bool {
 	if ix.Resumable || ix.MachineID == "" || ix.SessionID == "" {
 		return false
 	}
-	return ix.ToolName == "ask_user" || ix.CanClarify
+	return toolcaps.ForQuestion(ix.ToolName).Ask() || ix.CanClarify
 }
 
 // SafeInteractionSummary extracts only the minimum safe human-readable context

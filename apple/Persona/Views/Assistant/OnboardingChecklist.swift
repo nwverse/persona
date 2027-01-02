@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// The checklist after pairing (docs/assistant/onboarding.md 4.5「After pairing: one checklist」): four rows read from the main

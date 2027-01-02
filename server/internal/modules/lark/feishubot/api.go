@@ -15,9 +15,9 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/nwverse/persona/server/extensions/lark/botcodec"
+	extauth "github.com/nwverse/persona/server/extensions/lark/larkauth"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/larkmeetingwire"
 )
@@ -186,18 +186,14 @@ func isPermanentTokenError(err error) bool {
 	if !errors.As(err, &apiErr) {
 		return false
 	}
-	switch apiErr.Code {
-	case 10003, 10014, 20001, 99991660, 99991665:
-		return true
-	}
-	return false
+	return extauth.PermanentTenantTokenCode(apiErr.Code)
 }
 
 // retryableTokenError reports whether a token-fetch error is transient and safe to retry.
 // Permanent credential failures and monthly quota exhaustion (99991403) always fail fast,
 // even when wrapped in a transient HTTP status.
 func retryableTokenError(ctx context.Context, err error) bool {
-	if err == nil || ctx.Err() != nil || isPermanentTokenError(err) || errorCode(err) == botcodec.CodeMonthlyQuotaExceeded {
+	if err == nil || ctx.Err() != nil {
 		return false
 	}
 	var final finalTokenError
@@ -206,19 +202,18 @@ func retryableTokenError(ctx context.Context, err error) bool {
 	}
 	var apiErr *APIError
 	hasAPI := errors.As(err, &apiErr)
+	code := 0
 	if hasAPI {
-		c := apiErr.Code
-		if c == 0 || c == codeRateLimited || c == codeOpRateLimited || c == codePlatformInternalError ||
-			c == http.StatusTooManyRequests || (c >= http.StatusInternalServerError && c < 600) {
-			return true
-		}
+		code = apiErr.Code
+	} else if c := errorCode(err); c != 0 {
+		hasAPI, code = true, c
 	}
 	var httpErr *HTTPStatusError
+	status := 0
 	if errors.As(err, &httpErr) {
-		s := httpErr.HTTPStatus()
-		return s == http.StatusTooManyRequests || s >= http.StatusInternalServerError
+		status = httpErr.HTTPStatus()
 	}
-	return !hasAPI
+	return extauth.RetryableTenantTokenFailure(status, code, hasAPI)
 }
 
 // fetchTenantToken performs HTTP outside the cache lock using the refreshing caller's context.
@@ -324,14 +319,14 @@ func (e *MissingRealtimeEndpointError) Error() string {
 func (e *MissingRealtimeEndpointError) ResponseKeys() []string { return e.keys }
 
 const (
-	codeRateLimited           = botcodec.CodeRateLimited      // the open platform's rate-limit body code
-	codeOpRateLimited         = 230429                        // operation-level frequency-limit body code
-	codePlatformInternalError = 99991500                      // transient platform-internal error body code
-	codeChatRateLimited       = botcodec.CodeChatRateLimited  // 5 messages a second into one chat or to one user; also a message updated too often
-	codeMessageBeingSent      = botcodec.CodeMessageBeingSent // message is still being sent; idempotent POST with uuid may retry
-	chatLimitWindow           = time.Second                   // 230020's window: a retry waits at least this long
-	callMaxAttempts           = 3                             // includes the first attempt; callSleep is swapped in tests, so no t.Parallel here
-	callMaxRetryWait          = 60 * time.Second              // a server-requested wait longer than this ends the retries instead of hanging on it
+	codeRateLimited           = botcodec.CodeRateLimited           // the open platform's rate-limit body code
+	codeOpRateLimited         = botcodec.CodeOpRateLimited         // operation-level frequency-limit body code
+	codePlatformInternalError = botcodec.CodePlatformInternalError // transient platform-internal error body code
+	codeChatRateLimited       = botcodec.CodeChatRateLimited       // 5 messages a second into one chat or to one user; also a message updated too often
+	codeMessageBeingSent      = botcodec.CodeMessageBeingSent      // message is still being sent; idempotent POST with uuid may retry
+	chatLimitWindow           = time.Second                        // 230020's window: a retry waits at least this long
+	callMaxAttempts           = 3                                  // includes the first attempt; callSleep is swapped in tests, so no t.Parallel here
+	callMaxRetryWait          = 60 * time.Second                   // a server-requested wait longer than this ends the retries instead of hanging on it
 )
 
 var (
@@ -571,14 +566,14 @@ func (c *Client) Reply(ctx context.Context, messageID, msgType, content, uuid st
 }
 
 const (
-	codeInvalidEmojiType = 231001 // Feishu IM reaction error: invalid emoji_type (case-sensitive, e.g. THUMBSUP)
-	maxEmojiTypeRunes    = 128
+	codeInvalidEmojiType = botcodec.CodeInvalidEmojiType // Feishu IM reaction error: invalid emoji_type (case-sensitive, e.g. THUMBSUP)
+	maxEmojiTypeRunes    = botcodec.MaxEmojiTypeRunes
 )
 
 // React puts an emoji under a message (emoji_type: OK, DONE, OnIt…) and returns the reaction's id.
 func (c *Client) React(ctx context.Context, messageID, emoji string) (string, error) {
 	if strings.TrimSpace(emoji) == "" {
-		return "", &APIError{Op: "react", Code: codeInvalidEmojiType, Msg: "invalid emoji_type: empty (Feishu emoji_type values are required and case-sensitive, e.g. THUMBSUP)"}
+		return "", &APIError{Op: "react", Code: codeInvalidEmojiType, Msg: botcodec.InvalidEmojiTypeMessage("")}
 	}
 	var out struct {
 		ReactionID string `json:"reaction_id"`
@@ -591,27 +586,9 @@ func (c *Client) React(ctx context.Context, messageID, emoji string) (string, er
 	return out.ReactionID, nil
 }
 
-// sanitizeEmojiType strips control/line-separator runes, trims outer whitespace, and caps length to maxEmojiTypeRunes valid UTF-8 runes.
+// sanitizeEmojiType delegates to botcodec.SanitizeEmojiType as the single source of truth.
 func sanitizeEmojiType(raw string) string {
-	var b strings.Builder
-	n, started := 0, false
-	for _, r := range raw {
-		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
-			continue
-		}
-		if !started {
-			if unicode.IsSpace(r) {
-				continue
-			}
-			started = true
-		}
-		if n >= maxEmojiTypeRunes {
-			break
-		}
-		b.WriteRune(r)
-		n++
-	}
-	return strings.TrimSpace(b.String())
+	return botcodec.SanitizeEmojiType(raw)
 }
 
 // classifyReactionError enriches Feishu 231001 errors with sanitized emoji and case-sensitivity guidance.
@@ -624,11 +601,7 @@ func classifyReactionError(emoji string, err error) error {
 	if op == "" {
 		op = "react"
 	}
-	msg := "invalid emoji_type: empty (Feishu emoji_type values are required and case-sensitive, e.g. THUMBSUP)"
-	if safe := sanitizeEmojiType(emoji); safe != "" {
-		msg = fmt.Sprintf("invalid emoji_type %q (Feishu emoji_type values are case-sensitive, e.g. THUMBSUP)", safe)
-	}
-	classified := &APIError{Op: op, Code: apiErr.Code, Msg: msg}
+	classified := &APIError{Op: op, Code: apiErr.Code, Msg: botcodec.InvalidEmojiTypeMessage(emoji)}
 	var httpErr *HTTPStatusError
 	if errors.As(err, &httpErr) {
 		return NewHTTPStatusError(op, httpErr.HTTPStatus(), classified)

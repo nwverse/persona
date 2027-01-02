@@ -8,7 +8,9 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -94,9 +96,9 @@ func TestStopAndRetireClassifyNonHexRuntimeSessions(t *testing.T) {
 	recordtest.Put(n.state, agyID, recordtest.Row{Launcher: "agy", Cwd: "/tmp/work"})
 
 	waitFor(t, "runtime sessions owned by node", func() bool {
-		h1, _, k1 := n.runtimes.belongs(agyID)
-		h2, _, k2 := n.runtimes.belongs(dshID)
-		h3, _, k3 := n.runtimes.belongs(paseoID)
+		h1, _, k1 := n.runtimes.Belongs(agyID)
+		h2, _, k2 := n.runtimes.Belongs(dshID)
+		h3, _, k3 := n.runtimes.Belongs(paseoID)
 		return h1 != nil && k1 && h2 != nil && k2 && h3 != nil && k3
 	})
 
@@ -111,14 +113,14 @@ func TestStopAndRetireClassifyNonHexRuntimeSessions(t *testing.T) {
 		id := tc.id
 		t.Run("stop/"+id, func(t *testing.T) {
 			_, err := nodeCall(t, n, "session.stop", map[string]any{"session_id": id})
-			if code, _ := refusalOf(t, err); code != noTerminal {
-				t.Fatalf("session.stop(%s) = code %q (err=%v), want %q", id, code, err, noTerminal)
+			if code, _ := refusalOf(t, err); code != termflow.NoTerminal {
+				t.Fatalf("session.stop(%s) = code %q (err=%v), want %q", id, code, err, termflow.NoTerminal)
 			}
 		})
 		t.Run("stop_retire/"+id, func(t *testing.T) {
 			_, err := nodeCall(t, n, "session.stop", map[string]any{"session_id": id, "retire": true})
-			if code, _ := refusalOf(t, err); code != notRetirable {
-				t.Fatalf("session.stop(retire=true, %s) = code %q (err=%v), want %q", id, code, err, notRetirable)
+			if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
+				t.Fatalf("session.stop(retire=true, %s) = code %q (err=%v), want %q", id, code, err, termflow.NotRetirable)
 			}
 		})
 		t.Run("retire/"+id, func(t *testing.T) {
@@ -140,8 +142,8 @@ func TestStopAndRetireClassifyNonHexRuntimeSessions(t *testing.T) {
 				}
 				return
 			}
-			if code, _ := refusalOf(t, err); code != notRetirable {
-				t.Fatalf("session.retire(%s) = code %q (err=%v), want %q", id, code, err, notRetirable)
+			if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
+				t.Fatalf("session.retire(%s) = code %q (err=%v), want %q", id, code, err, termflow.NotRetirable)
 			}
 		})
 	}
@@ -152,8 +154,8 @@ func TestStopAndRetireClassifyNonHexRuntimeSessions(t *testing.T) {
 
 	t.Run("runtime_assistant_refused_as_not_retirable", func(t *testing.T) {
 		_, err := nodeCall(t, n, "session.stop", map[string]any{"session_id": agyAsstID})
-		if code, _ := refusalOf(t, err); code != notRetirable || !strings.Contains(err.Error(), "assistant") {
-			t.Fatalf("session.stop(%s) = code %q (err=%v), want %q assistant refusal", agyAsstID, code, err, notRetirable)
+		if code, _ := refusalOf(t, err); code != termflow.NotRetirable || !strings.Contains(err.Error(), "assistant") {
+			t.Fatalf("session.stop(%s) = code %q (err=%v), want %q assistant refusal", agyAsstID, code, err, termflow.NotRetirable)
 		}
 	})
 
@@ -192,23 +194,23 @@ func TestRetireRuntimeSessionRefusesDeclaredTerminal(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "the runtime row", func() bool {
-		h, _, known := n.runtimes.belongs(id)
+		h, _, known := n.runtimes.Belongs(id)
 		return h != nil && known
 	})
-	h, _, _ := n.runtimes.belongs(id)
+	h, _, _ := n.runtimes.Belongs(id)
 	canClose := true
-	h.mu.Lock()
-	for i := range h.sessions {
-		if h.sessions[i].SessionID == id {
-			h.sessions[i].Capabilities = &proto.SessionCapabilities{Terminal: true, Close: &canClose}
+	rows := h.Rows()
+	for i := range rows {
+		if rows[i].SessionID == id {
+			rows[i].Capabilities = &proto.SessionCapabilities{Terminal: true, Close: &canClose}
 		}
 	}
-	h.mu.Unlock()
+	n.runtimes.SetSessions(h, rows)
 
 	if _, err := nodeCall(t, n, "session.retire", map[string]any{"session_id": id, "close_terminal": true}); err == nil {
 		t.Fatal("a runtime session declaring a terminal was retired")
-	} else if code, _ := refusalOf(t, err); code != notRetirable {
-		t.Fatalf("session.retire code = %q (err=%v), want %q", code, err, notRetirable)
+	} else if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
+		t.Fatalf("session.retire code = %q (err=%v), want %q", code, err, termflow.NotRetirable)
 	}
 	if got := rt.got("session.close"); len(got) != 0 {
 		t.Fatalf("runtime session.close calls = %s, want none", got)
@@ -241,7 +243,7 @@ func TestRuntimeRetirePersistsStopCauseAndInfo(t *testing.T) {
 				t.Fatal(err)
 			}
 			waitFor(t, "the runtime row", func() bool {
-				h, _, known := n.runtimes.belongs(id)
+				h, _, known := n.runtimes.Belongs(id)
 				return h != nil && known
 			})
 			if tc.fail {
@@ -276,8 +278,8 @@ func TestRuntimeRetirePersistsStopCauseAndInfo(t *testing.T) {
 					t.Fatalf("runtime retire = %s, %v; want closed", raw, err)
 				}
 			}
-			h, _, _ := n.runtimes.belongs(id)
-			if got, ok := h.stopCause(id); !ok || got != tc.want {
+			h, _, _ := n.runtimes.Belongs(id)
+			if got, ok := h.StopCause(id); !ok || got != tc.want {
 				t.Fatalf("runtime stop cause = %q (present=%v), want %q", got, ok, tc.want)
 			}
 			if _, ok := recordtest.Get(n.state, id); ok {
@@ -315,7 +317,7 @@ func TestRuntimeRunningAgainClearsStopCause(t *testing.T) {
 	}
 	notify(proto.StatusIdle)
 	waitFor(t, "the runtime row", func() bool {
-		h, _, known := n.runtimes.belongs(id)
+		h, _, known := n.runtimes.Belongs(id)
 		return h != nil && known
 	})
 	raw, err := nodeCall(t, n, "session.retire", map[string]any{
@@ -330,13 +332,13 @@ func TestRuntimeRunningAgainClearsStopCause(t *testing.T) {
 	if json.Unmarshal(raw, &out) != nil || !out.Closed {
 		t.Fatalf("retire = %s, want closed", raw)
 	}
-	h, _, _ := n.runtimes.belongs(id)
-	if got, ok := h.stopCause(id); !ok || got != proto.StopTaskCompleted {
+	h, _, _ := n.runtimes.Belongs(id)
+	if got, ok := h.StopCause(id); !ok || got != proto.StopTaskCompleted {
 		t.Fatalf("stop cause after retire = %q (present=%v), want task_completed", got, ok)
 	}
 	notify(proto.StatusWorking)
 	waitFor(t, "the new running observation", func() bool {
-		_, ok := h.stopCause(id)
+		_, ok := h.StopCause(id)
 		return !ok
 	})
 }
@@ -354,14 +356,14 @@ func TestRuntimeRetireRefusesHostPaneSnapshotLag(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "the runtime row", func() bool {
-		h, _, known := n.runtimes.belongs(id)
+		h, _, known := n.runtimes.Belongs(id)
 		return h != nil && known
 	})
 	seedLiveAgent(n, id, host.Agent{Agent: "paseo", PaneID: "w1:p1"})
 	if _, err := nodeCall(t, n, "session.retire", map[string]any{"session_id": id, "close_terminal": true}); err == nil {
 		t.Fatal("runtime session with a live host pane was retired")
-	} else if code, _ := refusalOf(t, err); code != notRetirable {
-		t.Fatalf("session.retire code = %q (err=%v), want %q", code, err, notRetirable)
+	} else if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
+		t.Fatalf("session.retire code = %q (err=%v), want %q", code, err, termflow.NotRetirable)
 	}
 	if got := rt.got("session.close"); len(got) != 0 {
 		t.Fatalf("runtime session.close calls = %s, want none", got)
@@ -369,17 +371,12 @@ func TestRuntimeRetireRefusesHostPaneSnapshotLag(t *testing.T) {
 	// A runtime row can have lost its pane_id while the terminal merge still remembers the pane. That snapshot lag
 	// must fail closed too, not fall through to a terminal close.
 	deleteLiveAgent(n, id)
-	conn, _, _ := n.runtimes.belongs(id)
-	conn.mu.Lock()
-	if conn.panes == nil {
-		conn.panes = map[string]string{}
-	}
-	conn.panes[id] = "w2:p1"
-	conn.mu.Unlock()
+	conn, _, _ := n.runtimes.Belongs(id)
+	n.runtimes.TakeSessionList(conn, runtimeowner.NewListPush(conn.Rows()).WithNotes(runtimeowner.NewRowNotes().WithPanes(map[string]string{id: "w2:p1"})), nil)
 	if _, err := nodeCall(t, n, "session.retire", map[string]any{"session_id": id, "close_terminal": true}); err == nil {
 		t.Fatal("runtime session remembered in the host pane map was retired")
-	} else if code, _ := refusalOf(t, err); code != notRetirable {
-		t.Fatalf("remembered-pane retire code = %q (err=%v), want %q", code, err, notRetirable)
+	} else if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
+		t.Fatalf("remembered-pane retire code = %q (err=%v), want %q", code, err, termflow.NotRetirable)
 	}
 	if got := rt.got("session.close"); len(got) != 0 {
 		t.Fatalf("remembered-pane session.close calls = %s, want none", got)
@@ -399,7 +396,7 @@ func TestRuntimeRetireRetriesFailedUserClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "the runtime row", func() bool {
-		h, _, known := n.runtimes.belongs(id)
+		h, _, known := n.runtimes.Belongs(id)
 		return h != nil && known
 	})
 	hub.answer = func(method string, _ json.RawMessage) (any, error, bool) {
@@ -471,13 +468,13 @@ func TestStopResolvesUnlistedRuntimeSession(t *testing.T) {
 	}
 
 	// Verify neither ID is currently in belongs() before the stop call.
-	if h, _, known := n.runtimes.belongs(unlistedOwned); h != nil || known {
+	if h, _, known := n.runtimes.Belongs(unlistedOwned); h != nil || known {
 		t.Fatalf("precondition failed: %s already belongs to runtime", unlistedOwned)
 	}
 
 	_, err := nodeCall(t, n, "session.stop", map[string]any{"session_id": unlistedOwned})
-	if code, _ := refusalOf(t, err); code != noTerminal {
-		t.Fatalf("unlisted owned session.stop = code %q (err=%v), want %q", code, err, noTerminal)
+	if code, _ := refusalOf(t, err); code != termflow.NoTerminal {
+		t.Fatalf("unlisted owned session.stop = code %q (err=%v), want %q", code, err, termflow.NoTerminal)
 	}
 
 	// Now session.close on that claimed session reaches the runtime.

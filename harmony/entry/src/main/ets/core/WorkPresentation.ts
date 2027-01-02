@@ -1,5 +1,6 @@
 import type { JsonObject, JsonValue, ToolInspectionStep, ToolTurnProjection, WorkInspectionStep, TranscriptItem } from './Domain';
 import { resultIsApprovalDenied } from './ApprovalWait.ts';
+import { FoldChangeRun } from './FoldChangesProjection.ts';
 import { browserAction, browserStepActions, browserSummary, browserTool, lowerFirst, mcpDisplayName, mcpName } from './ToolNaming.ts';
 import type { BrowserAction } from './ToolNaming.ts';
 
@@ -1027,18 +1028,60 @@ export function extractTurnChangesFromRaw(raw: string): TurnChangeSet | undefine
   return turnChangesFromItems(parseRawTranscriptItems(raw));
 }
 
+function resolveChangePath(rawPath: string, cwd: string): string {
+  const cleaned = (rawPath || '').trim();
+  if (!cleaned) return '';
+  if (cwd && !cleaned.startsWith('/') && !cleaned.startsWith('~') && !/^[A-Za-z]:[\\/]/.test(cleaned)) {
+    return cwd.replace(/\/+$/, '') + '/' + cleaned.replace(/^\.\//, '');
+  }
+  return cleaned;
+}
+
+function changeCallId(item: Record<string, Object>): string {
+  const value = item['tool_use_id'] ?? item['toolUseId'];
+  return typeof value === 'string' && value.length <= 256 ? value : '';
+}
+
+function addChangeCall(run: FoldChangeRun, item: Record<string, Object>, cwd: string, success: boolean): boolean {
+  // Do not scan unbounded user strings in an optional adapter. The existing reader handles them.
+  for (const field of ['tool_name', 'tool', 'name']) {
+    const value = item[field];
+    if (typeof value === 'string' && value.length > 256) return false;
+  }
+  const name = strField(item, 'tool_name') || strField(item, 'tool') || strField(item, 'name');
+  const base = toolBaseName(name);
+  if (base !== 'Edit' && base !== 'MultiEdit' && base !== 'Write' && base !== 'NotebookEdit') return true;
+  if (!success || base === 'NotebookEdit') return false;
+  const input = asRecord(item['tool_input'] || item['input']);
+  for (const field of ['file_path', 'path', 'notebook_path']) {
+    const value = input[field];
+    if (typeof value === 'string' && value.length > 1024) return false;
+  }
+  const path = strField(input, 'file_path') || strField(input, 'path') || strField(input, 'notebook_path');
+  return run.add(changeCallId(item), base, resolveChangePath(path, cwd), input);
+}
+
 export function turnChangesFromWork(work: ToolTurnProjection, cwd: string = ''): TurnChangeSet | undefined {
-  const byPath = new Map<string, { add: number; del: number; exact: boolean; created: boolean }>();
-  const resolveChangePath = (rawPath: string): string => {
-    const cleaned = (rawPath || '').trim();
-    if (!cleaned) return '';
-    if (cwd && !cleaned.startsWith('/') && !cleaned.startsWith('~') && !/^[A-Za-z]:[\\/]/.test(cleaned)) {
-      return cwd.replace(/\/+$/, '') + '/' + cleaned.replace(/^\.\//, '');
+  const run = FoldChangeRun.start(work.inspectionSteps.length);
+  if (run && cwd.length <= 1024) {
+    for (const step of work.inspectionSteps) {
+      if (step.kind === 'fold') return localWorkChanges(work, cwd);
+      if (step.kind !== 'tool' || step.failed) continue;
+      const use = step.use as unknown as Record<string, Object>;
+      const result = step.result as unknown as Record<string, Object> | null;
+      const success = !!result && result['kind'] === 'tool_result' && result['is_error'] !== true &&
+        changeCallId(result) === changeCallId(use);
+      if (!addChangeCall(run, use, cwd, success)) return localWorkChanges(work, cwd);
     }
-    return cleaned;
-  };
+    return run.read(() => localWorkChanges(work, cwd), compactDisplayPath);
+  }
+  return localWorkChanges(work, cwd);
+}
+
+function localWorkChanges(work: ToolTurnProjection, cwd: string): TurnChangeSet | undefined {
+  const byPath = new Map<string, { add: number; del: number; exact: boolean; created: boolean }>();
   const addEntry = (rawPath: string, add: number, del: number, exact: boolean, created: boolean): void => {
-    const resolved = resolveChangePath(rawPath);
+    const resolved = resolveChangePath(rawPath, cwd);
     if (!resolved) return;
     const prev = byPath.get(resolved);
     if (prev) {
@@ -1106,6 +1149,27 @@ export function turnChangesFromWork(work: ToolTurnProjection, cwd: string = ''):
 }
 
 function turnChangesFromItems(items: Record<string, Object>[]): TurnChangeSet | undefined {
+  const run = FoldChangeRun.start(items.length);
+  if (!run) return localItemChanges(items);
+  // Unlike the inspection reader, the raw reader includes failed and outstanding edits. Do not
+  // discard them to fit the native receipt policy, or treat a precomputed fold as an empty run.
+  const success = new Map<string, boolean>();
+  for (const item of items) {
+    const rawKind = item['kind'];
+    if (typeof rawKind === 'string' && rawKind.length > 64) return localItemChanges(items);
+    const kind = strField(item, 'kind');
+    if (kind === 'work_fold') return localItemChanges(items);
+    if (kind === 'tool_result') success.set(changeCallId(item), item['is_error'] !== true);
+  }
+  for (const item of items) {
+    if (strField(item, 'kind') === 'tool_use' && !addChangeCall(run, item, '', success.get(changeCallId(item)) === true)) {
+      return localItemChanges(items);
+    }
+  }
+  return run.read(() => localItemChanges(items), compactDisplayPath);
+}
+
+function localItemChanges(items: Record<string, Object>[]): TurnChangeSet | undefined {
   if (!items.length) return undefined;
 
   const byPath = new Map<string, { add: number; del: number; exact: boolean; created: boolean }>();

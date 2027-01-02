@@ -85,10 +85,10 @@ vi.mock("../../ui/atoms", async (importOriginal) => ({
   toast: vi.fn(),
 }));
 
-const { ChatView } = await import("../shell/chat/ChatView");
+const { ChatView, preloadCompactResend } = await import("../shell/chat/ChatView");
 const { turnErrorHelp } = await import("../after-paint");
 // what a page asks for right after its first render
-beforeAll(async () => { await turnErrorHelp.load(); });
+beforeAll(async () => { await Promise.all([turnErrorHelp.load(), preloadCompactResend()]); });
 const { toast } = await import("../../ui/atoms");
 const { onModelPicker } = await import("../../lib/model-switch");
 const { onPermissionPicker } = await import("../../lib/permissions-command");

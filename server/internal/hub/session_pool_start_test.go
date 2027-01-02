@@ -117,9 +117,8 @@ func TestStartSessionWithPoolParentAndLinks(t *testing.T) {
 		}
 	})
 	poolManagerHello(t, manager, proto.FeatureExecutionPools, proto.FeatureEntityLinks)
-	h.devices.mu.Lock()
-	h.devices.upOpen = map[string]bool{devicesOwner: true}
-	h.devices.mu.Unlock()
+
+	h.reg().ReplaceUpOpen(map[string]bool{devicesOwner: true})
 
 	// Caller omits machine_id and cwd; Core resolves both via pool + machine_dirs and attaches parent + peer link.
 	body := `{
@@ -255,9 +254,8 @@ func TestStartSessionWithPoolDualMachineRoutingAndConflict(t *testing.T) {
 		}
 	})
 	poolManagerHello(t, manager, proto.FeatureExecutionPools, proto.FeatureEntityLinks)
-	h.devices.mu.Lock()
-	h.devices.upOpen = map[string]bool{devicesOwner: true}
-	h.devices.mu.Unlock()
+
+	h.reg().ReplaceUpOpen(map[string]bool{devicesOwner: true})
 
 	t.Run("sticky preference A routes cleanly to ready machine B with B checkout and launcher", func(t *testing.T) {
 		mu.Lock()
@@ -659,9 +657,9 @@ func TestStartSessionPoolAtomicReserveConcurrencyAndRelease(t *testing.T) {
 					return map[string]any{"session": proto.Session{SessionID: "created"}}, nil
 				})
 				const owner = "m-0b0b0b"
-				h.cfg.Machines = []MachineConfig{h.byID["machine"].cfg}
-				_, _ = h.devices.owners.Restore(context.Background(), nil, false, nil)
-				_ = h.devices.owners.Transfer(context.Background(), nil, "machine", owner, "")
+				h.cfg.Machines = []MachineConfig{h.reg().MachineByID("machine").cfg}
+
+				h.restoreOwner("machine", owner)
 				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 				defer cancel()
 				poolTestManager(t, h, assistantwire.AssistantID, func(_ context.Context, method string, raw json.RawMessage) (any, error) {
@@ -698,7 +696,7 @@ func TestStartSessionPoolAtomicReserveConcurrencyAndRelease(t *testing.T) {
 						<-ctx.Done()
 						<-t.Context().Done()
 					case "owner_changed":
-						_ = h.devices.owners.Transfer(context.Background(), nil, "machine", assistantwire.AssistantID, "")
+						h.restoreOwner("machine", assistantwire.AssistantID)
 					case "wrong_machine":
 						plan.MachineID = "another"
 					case "wrong_launcher":
@@ -730,7 +728,7 @@ func TestStartSessionPoolAtomicReserveConcurrencyAndRelease(t *testing.T) {
 		startReceiptNode(t, h, func(_ context.Context, _ json.RawMessage) (any, error) {
 			return map[string]any{"session": proto.Session{SessionID: "sess-async", Starting: true}}, nil
 		})
-		m := h.localMachine("machine")
+		m := h.reg().MachineByID("machine")
 		releaseCh := make(chan assistantwire.ExecutionPoolReservationID, 1)
 		poolTestManager(t, h, assistantwire.AssistantID, func(_ context.Context, method string, raw json.RawMessage) (any, error) {
 			switch method {

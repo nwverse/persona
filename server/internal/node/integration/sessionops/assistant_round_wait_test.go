@@ -70,7 +70,7 @@ func stillWaiting(t *testing.T, sent <-chan error, input string) {
 func TestAMessageWaitsForTheRoundsTurnAndGetsEveryTool(t *testing.T) {
 	n, argv, input := roundTestNode(t, roundStarted("2.1.322", 1), false)
 	logs := &n.logs
-	if out := sendRound(t, n, "once-round"); out["context"] != nodeassistant.W123RoundFresh {
+	if out := sendRound(t, n, "once-round"); out["context"] != nodeassistant.RoundFresh {
 		t.Fatalf("the round: %v", out)
 	}
 	round := roundProc(n) // answering: busy since the round's message went in
@@ -92,7 +92,7 @@ func TestAMessageWaitsForTheRoundsTurnAndGetsEveryTool(t *testing.T) {
 
 func TestMessagesWaitingForTheRoundGoInInOrder(t *testing.T) {
 	n, argv, input := roundTestNode(t, roundStarted("2.1.322", 1), false)
-	if out := sendRound(t, n, "once-round"); out["context"] != nodeassistant.W123RoundFresh {
+	if out := sendRound(t, n, "once-round"); out["context"] != nodeassistant.RoundFresh {
 		t.Fatalf("the round: %v", out)
 	}
 	round := roundProc(n)
@@ -112,7 +112,7 @@ func TestMessagesWaitingForTheRoundGoInInOrder(t *testing.T) {
 func TestStopWhileAMessageWaitsForTheRound(t *testing.T) {
 	n, argv, input := roundTestNode(t, roundStarted("2.1.322", 1), false)
 	logs := &n.logs
-	if out := sendRound(t, n, "once-round"); out["context"] != nodeassistant.W123RoundFresh {
+	if out := sendRound(t, n, "once-round"); out["context"] != nodeassistant.RoundFresh {
 		t.Fatalf("the round: %v", out)
 	}
 	round := roundProc(n)
@@ -174,7 +174,7 @@ func TestAMessageWaitsForAStoppedRoundToExit(t *testing.T) {
 			n, argv, input := roundTestNode(t, roundStarted("2.1.322", 1), false)
 			slowToStop(t)
 			logs := &n.logs
-			if out := sendRound(t, n, "once-round"); out["context"] != nodeassistant.W123RoundFresh {
+			if out := sendRound(t, n, "once-round"); out["context"] != nodeassistant.RoundFresh {
 				t.Fatalf("the round: %v", out)
 			}
 			round := roundProc(n)
@@ -194,7 +194,7 @@ func TestAMessageWaitsForAStoppedRoundToExit(t *testing.T) {
 				// Check the stopped generation itself with an expired turn deadline.
 				// TestRoundTurnDeadlines also takes the seat past its full 30 s limit.
 				bound := time.Now().Add(time.Second)
-				exitBy := time.Now().Add(nodeassistant.W123RoundStopExitWait)
+				exitBy := time.Now().Add(nodeassistant.RoundStopExitWait)
 				select {
 				case err := <-sent:
 					t.Fatalf("released before the bound: %v", err)
@@ -229,7 +229,7 @@ func TestAMessageWaitsForAStoppedRoundToExit(t *testing.T) {
 // hours. The message goes in at once, on the round's tools, and the process is let go once it settled, as before.
 func TestAMessageDoesNotWaitForARoundsBackgroundTask(t *testing.T) {
 	n, argv, input := roundTestNode(t, roundStarted("2.1.322", 1), false)
-	if out := sendRound(t, n, "once-round"); out["context"] != nodeassistant.W123RoundFresh {
+	if out := sendRound(t, n, "once-round"); out["context"] != nodeassistant.RoundFresh {
 		t.Fatalf("the round: %v", out)
 	}
 	round := roundProc(n)

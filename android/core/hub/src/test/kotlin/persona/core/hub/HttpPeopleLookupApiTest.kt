@@ -41,7 +41,7 @@ class HttpPeopleLookupApiTest {
     @Test fun callsStateResolveCardAvatarAndOpenChatEndpoints() = withHub { server, api ->
         server.enqueue(
             MockResponse().setBody(
-                """{"available":true,"providers":[{"extension":"dir","contribution":"corp","name":"Directory","prefixes":["corp"]}]}""",
+                """{"available":true,"supports_sourceless_uri":true,"providers":[{"extension":"dir","contribution":"corp","name":"Directory","prefixes":["corp"]}]}""",
             ),
         )
         server.enqueue(
@@ -59,6 +59,7 @@ class HttpPeopleLookupApiTest {
 
         val state = api.state()
         assertTrue(state.available)
+        assertTrue(state.supportsSourcelessUri)
         assertEquals(1, state.providers.size)
         assertEquals(ExtensionID("dir"), state.providers.single().extension)
         assertEquals(ExtensionPeopleLookupContributionID("corp"), state.providers.single().contribution)

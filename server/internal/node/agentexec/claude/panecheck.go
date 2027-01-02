@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
-	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
@@ -67,7 +67,7 @@ func CheckPane(ctx context.Context, pane string, o PaneCheckOptions, p PaneCheck
 
 func checkPlainPane(ctx context.Context, pane string, o PaneCheckOptions, p PaneCheckPorts) error {
 	text, err := p.ReadPlain(ctx, pane, "visible", 60)
-	if errors.Is(err, termherdr.ErrTerminalFinished) {
+	if errors.Is(err, host.ErrTerminalFinished) {
 		return err
 	}
 	if err != nil && o.ReadBox {
@@ -102,10 +102,10 @@ func checkColoredPane(ctx context.Context, pane string, o PaneCheckOptions, p Pa
 	read := func() (string, error) {
 		s, err := p.ReadANSI(ctx, pane, "visible", 60) // a big one in two smaller reads (spliceRead, #6039)
 		colored = err == nil
-		if err != nil && !errors.Is(err, termherdr.ErrTerminalFinished) {
+		if err != nil && !errors.Is(err, host.ErrTerminalFinished) {
 			s, err = p.ReadPlain(ctx, pane, "visible", 60) // no colors: any text in the box counts as a draft
 		}
-		if errors.Is(err, termherdr.ErrTerminalFinished) {
+		if errors.Is(err, host.ErrTerminalFinished) {
 			return "", err
 		}
 		partial = false
@@ -113,7 +113,7 @@ func checkColoredPane(ctx context.Context, pane string, o PaneCheckOptions, p Pa
 			// Cut without colors too: the bottom rows, when they show the box or a dialog (bottomRead).
 			if b, c, readErr := p.BottomRead(ctx, pane); b != "" {
 				s, err, colored, partial = b, nil, c, true
-			} else if errors.Is(readErr, termherdr.ErrTerminalFinished) {
+			} else if errors.Is(readErr, host.ErrTerminalFinished) {
 				return "", readErr
 			}
 		}

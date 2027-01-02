@@ -215,7 +215,7 @@ func verifyDraftHandlingChain(rawPayload string, want []expectedHandlingChainEve
 	}
 	var handling []expectedHandlingChainEvent
 	for _, entry := range parsed.Chain {
-		if entry.Kind == assistant.ChainHandling {
+		if entry.Kind == record.ChainHandling {
 			handling = append(handling, expectedHandlingChainEvent{text: entry.Text, detail: entry.Detail})
 		}
 	}

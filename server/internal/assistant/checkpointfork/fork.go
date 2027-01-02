@@ -173,9 +173,10 @@ func (c *Component) Fork(ctx context.Context, machine, session string, in assist
 		SourceTitle: sourceTitle, SourceSessionID: sid, Turn: turn, Hash: nodeRes.Hash,
 		WorktreePath: nodeRes.Path, Branch: nodeRes.Branch, Root: nodeRes.Root, Role: role, Prompt: strings.TrimSpace(in.Prompt),
 	})
+	handoff = prompts.WithReadonlyTaskConstraint(handoff, "", launch.ReadOnly)
 	permission := "bypassPermissions"
 	if launch.ReadOnly {
-		permission = "plan"
+		permission = "default"
 	}
 	parentTodo := strings.TrimSpace(string(in.ParentTodoID))
 	src := modelhttp.Source{Role: "task_agent", Todo: parentTodo}.Safe()
@@ -188,7 +189,7 @@ func (c *Component) Fork(ctx context.Context, machine, session string, in assist
 	startParams := checkpointStartParams{
 		Cwd: nodeRes.Path, Prompt: handoff, TabName: clipRunes(title, 60), Title: title, TitlePlaceholder: &titlePlaceholder,
 		Launcher: launch.Launcher, Runtime: launch.Runtime, Channel: launch.Channel, Model: launch.Model,
-		Effort: launch.Effort, PermissionMode: permission, ReadOnly: launch.ReadOnly, EnforceReadonly: launch.ReadOnly,
+		Effort: launch.Effort, PermissionMode: permission, ReadOnly: launch.ReadOnly,
 		ModelSource: &src,
 	}
 	if launch.Orchestrator != (proto.OrchestratorConfig{}) {

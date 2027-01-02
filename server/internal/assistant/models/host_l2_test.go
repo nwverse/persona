@@ -57,11 +57,6 @@ func withRootHostL2(f *serviceHost) {
 // launcher list.
 func (r rootHostL2) AgentStartListTimeout() time.Duration { return 15 * time.Second }
 
-// SettleDelay is the root's settleDelay (tasks.go): how long a finished turn stays still before it counts as the end.
-func (r rootHostL2) SettleDelay(ctx context.Context) time.Duration {
-	return time.Duration(r.h.Hello(ctx).DoneDelayMS) * time.Millisecond
-}
-
 // launcherHealthHubL2 is the root's launcherHealthHub (testkit_launcher): launcherHealthHub with the root's answers
 // (withRootHostL2).
 func launcherHealthHubL2(t *testing.T) (*Component, *serviceHost) {

@@ -747,6 +747,22 @@ export struct SettingsCopySheet {
           }
           .width('100%')
           .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs })
+
+          Row({ space: Tokens.spaceS }) {
+            SymbolGlyph($r('sys.symbol.checkmark_shield'))
+              .fontSize('15vp')
+              .fontColor([Colors.secondary])
+              .accessibilityLevel('no')
+            Text(tr('settings_copy_permission_boundary_note'))
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs })
+          .id('settings.copy.permission_boundary')
         }
         .width('100%')
         .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.inset, bottom: Tokens.spaceXl })

@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -427,10 +428,10 @@ func TestTraexSharedAppServerNeverAssignsUnrelatedConversationToTerminal(t *test
 // Native Herdr lifecycle reports (Working/Done/Blocked/Idle) agree with the displayed conversation and are
 // not clobbered by title/screen scraping, while synthetic custom:persona idle fallback retains screen detection.
 func TestTraexPreservesNativeHerdrLifecycle(t *testing.T) {
-	if got := fromHerdrAgent("", herdr.Agent{Agent: "traecli", PaneID: "w1:p1"}).Agent; got != traexAgent {
+	if got := classic.FromHerdrAgent("", herdr.Agent{Agent: "traecli", PaneID: "w1:p1"}).Agent; got != traexAgent {
 		t.Fatalf("fromHerdrAgent(traecli) = %q, want %q", got, traexAgent)
 	}
-	if got := fromHerdrAgent("", herdr.Agent{Agent: "trae", PaneID: "w1:p1"}).Agent; got != "trae" {
+	if got := classic.FromHerdrAgent("", herdr.Agent{Agent: "trae", PaneID: "w1:p1"}).Agent; got != "trae" {
 		t.Fatalf("fromHerdrAgent(trae) = %q, want trae (IDE must stay distinct)", got)
 	}
 

@@ -371,13 +371,13 @@ type WatchControlHost interface {
 	Lang(context.Context) i18n.Lang
 	IsFull(*http.Request) bool
 	LoadTodos(context.Context) error
-	LockWrite() func()
 	LookupWatch(id string, parkAt time.Time) (todoID string, watch *db.ParkWatchCondition, until time.Time, ok bool)
 	HasStore() bool
 	AuthorizeCheck(ctx context.Context, id string, parkAt time.Time, watch *db.ParkWatchCondition) (allowed bool, risk, reason string, err error)
 	PutWatch(ctx context.Context, row db.ParkWatchRow) error
-	StopLedger(ctx context.Context, id string, parkAt time.Time) error
-	ControlWatch(ctx context.Context, id string, parkAt time.Time, stop bool, now time.Time) (bool, error)
+	// StopWatch stops the watch and its job as one write; active is false when it ended meanwhile.
+	StopWatch(ctx context.Context, id string, parkAt, now time.Time) (active bool, err error)
+	CheckWatch(ctx context.Context, id string, parkAt, now time.Time) (bool, error)
 	StartSweep(ctx context.Context, now time.Time)
 	Logf(string, ...any)
 }
@@ -393,10 +393,6 @@ func ServeWatchControl(w http.ResponseWriter, r *http.Request, action string, h 
 		apierr.Write(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	stopped := action == "stop"
-	if stopped {
-		defer h.LockWrite()()
-	}
 	todoID, watch, until, found := h.LookupWatch(r.PathValue("id"), parkAt)
 	if !found || watch == nil {
 		WriteWatchControlError(w, http.StatusConflict, lang, "assistant-schedule.watch_control_inactive")
@@ -407,46 +403,44 @@ func ServeWatchControl(w http.ResponseWriter, r *http.Request, action string, h 
 		return
 	}
 	now := time.Now().UTC()
-	if !stopped {
-		if !now.Before(until) {
+	if action == "stop" {
+		active, err := h.StopWatch(r.Context(), todoID, parkAt, now)
+		if err != nil {
+			apierr.Write(w, http.StatusInternalServerError, err)
+			return
+		}
+		if !active {
 			WriteWatchControlError(w, http.StatusConflict, lang, "assistant-schedule.watch_control_inactive")
 			return
 		}
-		allowed, risk, reason, authErr := h.AuthorizeCheck(r.Context(), todoID, parkAt, watch)
-		if authErr != nil {
-			h.Logf("task %s: manual watch check authorization failed (%s): %v", todoID, reason, authErr)
-			apierr.Write(w, http.StatusInternalServerError, authErr)
-			return
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if !now.Before(until) {
+		WriteWatchControlError(w, http.StatusConflict, lang, "assistant-schedule.watch_control_inactive")
+		return
+	}
+	allowed, risk, reason, authErr := h.AuthorizeCheck(r.Context(), todoID, parkAt, watch)
+	if authErr != nil {
+		h.Logf("task %s: manual watch check authorization failed (%s): %v", todoID, reason, authErr)
+		apierr.Write(w, http.StatusInternalServerError, authErr)
+		return
+	}
+	if !allowed {
+		h.Logf("task %s: manual watch check refused (%s): computer %s, command %q", todoID, reason, watch.Machine, textfmt.Clip(watch.Command, 500))
+		key := "assistant-schedule.watch_control_approval_required"
+		if risk == "forbidden" {
+			key = "assistant-schedule.watch_control_forbidden"
 		}
-		if !allowed {
-			h.Logf("task %s: manual watch check refused (%s): computer %s, command %q", todoID, reason, watch.Machine, textfmt.Clip(watch.Command, 500))
-			key := "assistant-schedule.watch_control_approval_required"
-			if risk == "forbidden" {
-				key = "assistant-schedule.watch_control_forbidden"
-			}
-			WriteWatchControlError(w, http.StatusForbidden, lang, key)
-			return
-		}
+		WriteWatchControlError(w, http.StatusForbidden, lang, key)
+		return
 	}
 	condition, _ := json.Marshal(watch)
 	if err := h.PutWatch(r.Context(), db.ParkWatchRow{TodoID: todoID, ParkAt: parkAt, Machine: watch.Machine, Command: watch.Command, Condition: condition, Until: until, NextAt: now}); err != nil {
 		apierr.Write(w, http.StatusInternalServerError, err)
 		return
 	}
-	if stopped {
-		if err := h.StopLedger(r.Context(), todoID, parkAt); err != nil {
-			apierr.Write(w, http.StatusInternalServerError, err)
-			return
-		}
-		// The ledger revokes the watch first. A failed job-row update is repaired
-		// when the scheduler sees WatchStopped; it must never revive the watch.
-		if _, err := h.ControlWatch(r.Context(), todoID, parkAt, true, now); err != nil {
-			h.Logf("task %s: stop watch job: %v", todoID, err)
-		}
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	changed, err := h.ControlWatch(r.Context(), todoID, parkAt, false, now)
+	changed, err := h.CheckWatch(r.Context(), todoID, parkAt, now)
 	if err != nil {
 		apierr.Write(w, http.StatusInternalServerError, err)
 		return

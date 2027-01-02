@@ -7,19 +7,21 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"slices"
-	"strings"
-	"testing"
-	"time"
 )
 
 func machineFallbackBatches(t *testing.T, s *Service) []convswitch.ConversationSwitchBatch {
@@ -121,7 +123,7 @@ func TestMachineFallbackMovesLeaderPreservesSupervisionAndDrainsRelay(t *testing
 		t.Fatalf("expected relay text on backup-b, got %s", text)
 	}
 	waitFor(t, "leader relay queue to drain", func() bool { return len(queuedRelays(r.s, "leader-1")) == 0 })
-	todo := Todo{ID: "todo_42", Supervision: &Supervision{Supervisor: "leader-1"}}
+	todo := todobook.Todo{ID: "todo_42", Supervision: &todobook.Supervision{Supervisor: "leader-1"}}
 	role, err := r.s.logicalHistory().LogicalRoleRequired(ctx, "server", "leader-1")
 	mustDo(t, err)
 	if !role || !r.s.isLeader(ctx, "leader-1") || r.s.effectiveSupervisor(ctx, r.s.settings(ctx), todo) != "leader-1" {

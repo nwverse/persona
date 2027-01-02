@@ -19,38 +19,6 @@ func desktopEnvironmentFixture(id, name, cwd string, additional ...string) map[s
 		"target": map[string]any{"kind": "local", "cwd": cwd, "additionalFolders": additional}, "settings": map[string]any{}}
 }
 
-func TestClaudeNativeEnvironmentsWithoutSessions(t *testing.T) {
-	home := resolved(t, t.TempDir()) // macOS keeps t.TempDir() behind the /var symlink; the node reports folders resolved
-	profile, _ := useDesktopDirs(t)
-	root, other := filepath.Join(home, "source"), filepath.Join(home, "assets")
-	for _, dir := range []string{root, other} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	desktopCatalogJSON(t, filepath.Join(profile, "ccd-session-presets.json"), map[string]any{
-		"byAccount": map[string]any{"account": map[string]any{"presets": []any{
-			desktopEnvironmentFixture("first", "Product research", root),
-			desktopEnvironmentFixture("second", "Release work", root, other),
-		}}},
-	})
-	n := &Node{home: home}
-	rows, sources, errs := n.desktopWorkspaces()
-	if len(rows) != 3 || sources != 1 || len(errs) != 0 {
-		t.Fatalf("saved environments without sessions = %+v, %d, %+v", rows, sources, errs)
-	}
-	if a, b, c := rows[0], rows[1], rows[2]; a.Title != "Product research" || b.Title != "Release work" || c.Title != b.Title ||
-		a.SourceID == b.SourceID || b.SourceID != c.SourceID || b.ID == c.ID ||
-		a.SourceID != desktop.EnvironmentID(profile, "account", "first") || a.SourceID != a.ProjectID ||
-		a.Cwd != root || b.Cwd != root || c.Cwd != other || !a.Available || !c.Available {
-		t.Fatalf("native names and root identities = %+v", rows)
-	}
-	n.sessionScope = &nodeSessionScope{dir: root}
-	if rows, sources, _ := n.desktopWorkspaces(); len(rows) != 0 || sources != 0 {
-		t.Fatal("scoped node discovered native desktop environments")
-	}
-}
-
 func TestClaudeNativeEnvironmentMembershipUsesProfileAndAccount(t *testing.T) {
 	n, home := testNode(t)
 	home = resolved(t, home) // as in TestClaudeNativeEnvironmentsWithoutSessions
@@ -100,70 +68,8 @@ func TestClaudeNativeEnvironmentMembershipUsesProfileAndAccount(t *testing.T) {
 			t.Errorf("live=%v native placement = %+v", live, s)
 		}
 	}
-	rows, _, errs := n.desktopWorkspaces()
+	rows, _, errs := n.desktopWorkspace().Workspaces()
 	if len(rows) != 4 || len(errs) != 0 {
 		t.Fatalf("native projects should replace inferred folder rows: %+v, %+v", rows, errs)
-	}
-}
-
-func TestClaudeNativeEnvironmentAndDirectorySessionKeepDistinctProjects(t *testing.T) {
-	home := physicalTempDir(t)
-	root := filepath.Join(home, "project")
-	if err := os.Mkdir(root, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	profile, _ := useDesktopDirs(t)
-	desktopCatalogJSON(t, filepath.Join(profile, "ccd-session-presets.json"), map[string]any{
-		"byAccount": map[string]any{"account": map[string]any{"presets": []any{
-			desktopEnvironmentFixture("saved", "Saved environment", root),
-		}}},
-	})
-	for id, environment := range map[string]string{sidA: "saved", sidB: ""} {
-		desktopCatalogJSON(t, filepath.Join(profile, "claude-code-sessions", "account", "org", "local_"+id+".json"),
-			map[string]any{"cliSessionId": id, "cwd": root, "startedFromEnvironmentId": environment})
-	}
-	n := &Node{home: home}
-	rows, _, errs := n.desktopWorkspaces()
-	if len(rows) != 2 || len(errs) != 0 {
-		t.Fatalf("saved environment must not hide an unbound directory project: %+v, %+v", rows, errs)
-	}
-	index := desktop.ReadIndex(home)
-	for id, project := range map[string]string{sidA: desktop.EnvironmentID(profile, "account", "saved"), sidB: projectSpace + root} {
-		s := proto.Session{SessionID: id, Agent: "claude", Cwd: root}
-		n.decorateClaudeDesktop(&s, index, map[string]string{})
-		if s.SpaceID != project {
-			t.Fatalf("session %s acquired another project's identity: %+v, want %q", id, s, project)
-		}
-		found := false
-		for _, row := range rows {
-			if row.Source == s.SpaceKind && row.SourceID == s.SpaceID && row.Cwd == root {
-				found = true
-			}
-		}
-		if !found {
-			t.Errorf("session %s has no exact catalog project: %+v, catalog %+v", id, s, rows)
-		}
-	}
-}
-
-func TestClaudeNativeEnvironmentFailureKeepsSessionDiscovery(t *testing.T) {
-	home := resolved(t, t.TempDir()) // as in TestClaudeNativeEnvironmentsWithoutSessions
-	profile, _ := useDesktopDirs(t)
-	root := filepath.Join(home, "project")
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	entry := filepath.Join(profile, "claude-code-sessions", "account", "org", "local_"+sidA+".json")
-	desktopCatalogJSON(t, entry, map[string]any{"cliSessionId": sidA, "cwd": root, "startedFromEnvironmentId": true})
-	if err := os.WriteFile(filepath.Join(profile, "ccd-session-presets.json"), []byte(`{"byAccount":`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	n := &Node{home: home}
-	rows, sources, errs := n.desktopWorkspaces()
-	if len(rows) != 1 || sources != 1 || len(errs) != 1 || rows[0].Cwd != root || rows[0].SourceID != projectSpace+realPath(root) {
-		t.Fatalf("corrupt mirror must preserve directory discovery: %+v, %d, %+v", rows, sources, errs)
-	}
-	if !desktop.ReadIndex(home).Visible[sidA] {
-		t.Fatal("invalid optional environment membership hid a readable session")
 	}
 }

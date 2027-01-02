@@ -5,27 +5,33 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/autocompact"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type fakeHost struct {
-	store                                                        *recoveryStore
-	switches                                                     *convswitch.Component
-	models                                                       *models.Component
-	policy                                                       segmentrotate.Policy
-	disabled, stopping, guest, meeting, question, busy, prepared bool
-	attempts                                                     []convswitch.LogicalSwitchRequest
-	beforeDispatch                                               func()
+	store                                    *recoveryStore
+	switches                                 *convswitch.Component
+	models                                   *models.Component
+	policy                                   segmentrotate.Policy
+	stopping                                 atomic.Bool
+	guest, meeting, question, busy, prepared bool
+	attempts                                 []convswitch.LogicalSwitchRequest
+	beforeDispatch                           func()
 	*platformtest.FakeBase
 	history  *logicalhistory.Component
 	roles    Roles
@@ -33,15 +39,7 @@ type fakeHost struct {
 	rotates  map[string]bool   // Rotates' answers by machine+"/"+sid; a conversation not here answers false
 }
 
-func (*fakeHost) HistoryTimeout() time.Duration { return time.Second }
-
-func (h *fakeHost) LogicalHistory() *logicalhistory.Component { return h.history }
-
-func (*fakeHost) MainAutoCompact() *maincompact.Book { return &maincompact.Book{} }
-
 func (h *fakeHost) Policy() segmentrotate.Policy { return h.policy }
-
-func (*fakeHost) QueuedFor(string) int { return 0 }
 
 func (h *fakeHost) Roles(context.Context) Roles { return h.roles }
 
@@ -50,6 +48,28 @@ func (h *fakeHost) Rotates(_ context.Context, machine string, sid string) bool {
 }
 
 func (h *fakeHost) TargetMachine(_ context.Context, sid string) string { return h.machines[sid] }
+
+func (h *fakeHost) component() *Component {
+	c := New(h, WithCollaborators(
+		func() *convswitch.Component { return h.switches },
+		func() *logicalhistory.Component { return h.history },
+		func() *models.Component { return h.models },
+		&maincompact.Book{},
+		nil,
+		nil,
+		nil,
+		nil,
+		&h.stopping,
+		func() time.Duration { return time.Second },
+	))
+	c.guestHook = func(context.Context, string, string) bool { return h.guest }
+	c.meetingHook = func(string, string) bool { return h.meeting }
+	c.questionHook = func(string, string) bool { return h.question }
+	c.busyHook = func(string, string, proto.Session) bool { return h.busy }
+	c.preparedHook = func(context.Context, *db.LogicalConversation, logwire.Segment) bool { return h.prepared }
+	c.queuedHook = func(string) int { return 0 }
+	return c
+}
 
 // Without a logical switch store the component cannot run a sweep or read a receipt.
 func TestNewTakesNoService(t *testing.T) {
@@ -215,5 +235,109 @@ func TestPruneDropsOnlyOldSettledAutomaticBatches(t *testing.T) {
 	}
 	if pruneAutoFreshSegments(&state, now) {
 		t.Fatal("nothing left to prune must report no change")
+	}
+}
+
+// Nil collaborators must fail closed without panicking so an unwired or partially wired Component can never admit a
+// rotation, probe live history, or crash on background sweeps.
+func TestNilCollaboratorsFailClosed(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().UTC()
+	base := platformtest.NewBase(t)
+	store := &recoveryStore{MemStore: base.MemStore()}
+	base.SetStore(store)
+	row := failedSession(now.Add(-time.Hour), invalidArgument)
+	row.Compaction = nil
+	base.SetSessions("box", row)
+
+	policy := segmentrotate.NewPolicy(true, 10, 0, 100, 60, 30, true, false)
+	h := &fakeHost{
+		FakeBase: base,
+		store:    store,
+		policy:   policy,
+		roles:    NewRoles("chat", "box", nil),
+		machines: map[string]string{"chat": "box"},
+		rotates:  map[string]bool{"box/chat": true},
+	}
+	ref := segmentrotate.NewRef("box", "chat")
+	seg := segmentrotate.NewActiveSegment(ref, 0, now)
+	conv := &db.LogicalConversation{
+		MachineID: "box", SessionID: "chat", Epoch: 2,
+		Segments: []logwire.Segment{segment(1, "retired"), segment(2, "active")},
+	}
+
+	for name, c := range map[string]*Component{
+		"no options": New(h),
+		"nil getters": New(h, WithCollaborators(
+			func() *convswitch.Component { return nil },
+			func() *logicalhistory.Component { return nil },
+			func() *models.Component { return nil },
+			nil,
+			func() *autocompact.Component { return nil },
+			func() *relay.Ledger { return nil },
+			func() *meetingbook.Hooks { return nil },
+			func() *meetingbook.Port { return nil },
+			nil,
+			func() time.Duration { return 0 },
+		)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if c.Ready(ctx) {
+				t.Fatal("Ready must fail closed without convswitch")
+			}
+			if _, ok := c.Eligible(ctx, ref, now, policy); ok {
+				t.Fatal("Eligible must fail closed with nil collaborators")
+			}
+			if _, _, ok := c.ProbeMetrics(ctx, seg, policy); ok {
+				t.Fatal("ProbeMetrics must fail closed without logicalhistory")
+			}
+			if c.StartRotation(ctx, ref, now, policy, segmentrotate.NewTrigger(seg, 0, 100)) {
+				t.Fatal("StartRotation must fail closed without convswitch")
+			}
+			if c.Valid(ctx, convswitch.ConversationSwitchState{}, convswitch.ConversationSwitchItem{Machine: "box", ConversationID: "chat"}, convswitch.ConversationSwitchAutoFresh{}) {
+				t.Fatal("Valid must fail closed without convswitch")
+			}
+			var st convswitch.ConversationSwitchState
+			if c.Settle(ctx, &st, now) {
+				t.Fatal("Settle must report no change without convswitch")
+			}
+			c.Committed(convswitch.ConversationSwitchBatch{})
+			c.ObserveCompactions("box", []proto.Session{failedSession(now, invalidArgument)})
+			c.recoverCompaction(ref, now)
+			if _, ok := c.LastSegment(ctx, conv); ok {
+				t.Fatal("LastSegment must return false without convswitch")
+			}
+			if !c.conversationSwitchBusy("box", "chat", row) {
+				t.Fatal("conversationSwitchBusy must fail closed (true) without logicalhistory")
+			}
+			if !c.isZeroTurnPreparedSegment(ctx, conv, segment(2, "active")) {
+				t.Fatal("isZeroTurnPreparedSegment must fail closed (true) without logicalhistory")
+			}
+			if !c.isGuest(ctx, "box", "chat") {
+				t.Fatal("isGuest must fail closed (true) without guest book")
+			}
+			if !c.meetingTurnNow("box", "chat") {
+				t.Fatal("meetingTurnNow must fail closed (true) without meeting hooks")
+			}
+			if !c.hasPendingMainInteraction("box", "chat") {
+				t.Fatal("hasPendingMainInteraction must fail closed (true) without autocompact")
+			}
+			if c.queuedFor("chat") <= 0 {
+				t.Fatal("queuedFor must fail closed (>0) without relay ledger")
+			}
+			if !c.launcherUnusable(ctx, "box", "claude") {
+				t.Fatal("launcherUnusable must fail closed (true) without models")
+			}
+			if c.historyTimeout() != defaultHistoryTimeout {
+				t.Fatalf("historyTimeout = %v, want %v", c.historyTimeout(), defaultHistoryTimeout)
+			}
+		})
+	}
+
+	// A missing mainAutoCompact book must also fail closed on the main conversation even when every other gate allows it.
+	mainOnlyNil := h.component()
+	mainOnlyNil.mainAutoCompact = nil
+	if _, ok := mainOnlyNil.Eligible(ctx, ref, now, policy); ok {
+		t.Fatal("Eligible must fail closed for the main conversation when mainAutoCompact is nil")
 	}
 }

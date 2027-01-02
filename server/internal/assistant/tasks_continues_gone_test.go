@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -36,7 +37,7 @@ func TestStopContinuedTaskAgentsReleasesAGoneSession(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newTodoEnv(t, nil) // its only machine "server" lists no sessions
 			armStopAnswer(e, tc.stopErr)
-			todo := Todo{ID: "todo_gone", Agents: []TodoAgent{{MachineID: "server", SessionID: goneAgySessionID}}}
+			todo := todobook.Todo{ID: "todo_gone", Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: goneAgySessionID}}}
 
 			stopped, err := e.s.stopContinuedTaskAgents(context.Background(), todo)
 			if err != nil {
@@ -67,7 +68,7 @@ func TestStopContinuedTaskAgentsKeepsUncertainStopsHard(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newTodoEnv(t, nil)
 			armStopAnswer(e, tc.stopErr)
-			todo := Todo{ID: "todo_uncertain", Agents: []TodoAgent{{MachineID: "server", SessionID: goneAgySessionID}}}
+			todo := todobook.Todo{ID: "todo_uncertain", Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: goneAgySessionID}}}
 
 			stopped, err := e.s.stopContinuedTaskAgents(context.Background(), todo)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -88,7 +89,7 @@ func TestStopContinuedTaskAgentsDoesNotForgiveAnErrorWhileListedLive(t *testing.
 	e := newTodoEnv(t, nil)
 	e.sessions("server", proto.Session{SessionID: liveID, Status: proto.StatusWorking})
 	armStopAnswer(e, &rpc.Error{Message: fmt.Sprintf("invalid session id %q", liveID)})
-	todo := Todo{ID: "todo_listed", Agents: []TodoAgent{{MachineID: "server", SessionID: liveID}}}
+	todo := todobook.Todo{ID: "todo_listed", Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: liveID}}}
 
 	stopped, err := e.s.stopContinuedTaskAgents(context.Background(), todo)
 	if err == nil {
@@ -112,7 +113,7 @@ func TestStopContinuedTaskAgentsDoesNotForgiveALiveAliasRow(t *testing.T) {
 	live.SetAliases([]string{oldPaneID})
 	e.sessions("server", live)
 	armStopAnswer(e, &rpc.Error{Message: fmt.Sprintf("invalid session id %q", oldPaneID)})
-	todo := Todo{ID: "todo_alias_live", Agents: []TodoAgent{{MachineID: "server", SessionID: oldPaneID}}}
+	todo := todobook.Todo{ID: "todo_alias_live", Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: oldPaneID}}}
 
 	stopped, err := e.s.stopContinuedTaskAgents(context.Background(), todo)
 	if err == nil {
@@ -133,7 +134,7 @@ func TestStopContinuedTaskAgentsDoesNotForgiveCompanionUUIDLegacyText(t *testing
 	t.Run("no row at all", func(t *testing.T) {
 		e := newTodoEnv(t, nil)
 		armStopAnswer(e, &rpc.Error{Message: fmt.Sprintf("invalid session id %q", companionID)})
-		todo := Todo{ID: "todo_companion_uuid", Agents: []TodoAgent{{MachineID: "server", SessionID: companionID}}}
+		todo := todobook.Todo{ID: "todo_companion_uuid", Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: companionID}}}
 
 		stopped, err := e.s.stopContinuedTaskAgents(context.Background(), todo)
 		if err == nil {
@@ -150,7 +151,7 @@ func TestStopContinuedTaskAgentsDoesNotForgiveCompanionUUIDLegacyText(t *testing
 			proto.Session{SessionID: "agy-w2-p2", Status: proto.StatusWorking},
 		)
 		armStopAnswer(e, &rpc.Error{Message: fmt.Sprintf("invalid session id %q", companionID)})
-		todo := Todo{ID: "todo_double_pane", Agents: []TodoAgent{{MachineID: "server", SessionID: companionID}}}
+		todo := todobook.Todo{ID: "todo_double_pane", Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: companionID}}}
 
 		stopped, err := e.s.stopContinuedTaskAgents(context.Background(), todo)
 		if err == nil {
@@ -163,7 +164,7 @@ func TestStopContinuedTaskAgentsDoesNotForgiveCompanionUUIDLegacyText(t *testing
 	t.Run("typed not_found is still accepted", func(t *testing.T) {
 		e := newTodoEnv(t, nil)
 		armStopAnswer(e, &rpc.Error{Code: codeSessionNotFound, Message: "no such session"})
-		todo := Todo{ID: "todo_companion_typed", Agents: []TodoAgent{{MachineID: "server", SessionID: companionID}}}
+		todo := todobook.Todo{ID: "todo_companion_typed", Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: companionID}}}
 
 		stopped, err := e.s.stopContinuedTaskAgents(context.Background(), todo)
 		if err != nil || len(stopped) != 1 {
@@ -176,8 +177,8 @@ func TestStopContinuedTaskAgentsRechecksTheOwnerAndTheComputer(t *testing.T) { /
 	e, pane, lists := newTodoEnv(t, nil), proto.Session{SessionID: "agy-w1-p1", Status: proto.StatusWorking}, 0
 	pane.SetAliases([]string{"agy-11111111-2222-4333-8444-555555555555"}) // the pane carries the linked companion id
 	e.sessions("server", pane)
-	putTodo(e.s, Todo{ID: "todo_a", Agents: []TodoAgent{{MachineID: "server", SessionID: "agy-11111111-2222-4333-8444-555555555555"}}})
-	putTodo(e.s, Todo{ID: "todo_b"}) // takes the pane's own id during the lookup: only the recheck of every name can see it
+	putTodo(e.s, todobook.Todo{ID: "todo_a", Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: "agy-11111111-2222-4333-8444-555555555555"}}})
+	putTodo(e.s, todobook.Todo{ID: "todo_b"}) // takes the pane's own id during the lookup: only the recheck of every name can see it
 	e.f.beforeNodeCall(DeviceSessionsList, func(ctx context.Context, _ DeviceCall) error {
 		if lists++; lists == 2 { // after the companion pre-check's read, before the stop's
 			return e.s.linkTodoAgent(ctx, "todo_b", "server", "agy-w1-p1", "", "", "agy")
@@ -193,10 +194,10 @@ func TestStopContinuedTaskAgentsRechecksTheOwnerAndTheComputer(t *testing.T) { /
 }
 
 // Both an authoritative disappearance and a successful stop permit the next start.
-func takeAndReplace(t *testing.T, e *todoEnv, oldID string) (string, TodoAgent) {
+func takeAndReplace(t *testing.T, e *todoEnv, oldID string) (string, todobook.TodoAgent) {
 	t.Helper()
 	const id = "todo_take"
-	putTodo(e.s, Todo{ID: id, Title: "rework", Origin: "m1", Agents: []TodoAgent{{MachineID: "server", SessionID: oldID}}})
+	putTodo(e.s, todobook.Todo{ID: id, Title: "rework", Origin: "m1", Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: oldID}}})
 	task := PlanTask{ReuseTodo: id, Continues: id, TodoID: id}
 	_, hold, err := e.s.takeTodoForTask(t.Context(), "plan_next", "m1", &task)
 	mustDo(t, err)
@@ -218,7 +219,7 @@ func TestContinuesTakeClearsTheOrphanedAgyLink(t *testing.T) {
 	e := newTodoEnv(t, nil)
 	armStopAnswer(e, &rpc.Error{Message: fmt.Sprintf("invalid session id %q", goneAgySessionID)})
 	id, next := takeAndReplace(t, e, goneAgySessionID)
-	mustDo(t, e.s.releaseStoppedAgents(t.Context(), id, []TodoAgent{next}))
+	mustDo(t, e.s.releaseStoppedAgents(t.Context(), id, []todobook.TodoAgent{next}))
 	stopped, err := e.s.reusableTodo(t.Context(), "m1", id, false)
 	if err != nil || len(stopped) != 0 {
 		t.Fatalf("expected reuse after the replacement finished: stopped=%+v err=%v", stopped, err)
@@ -239,7 +240,7 @@ func continueOrphan(t *testing.T, sid string, answer *rpc.Error) {
 	e := newThreadEnv(t, nil)
 	armStopAnswer(e.todoEnv, answer)
 	const id = "todo_orphan_plan"
-	putTodo(e.s, Todo{ID: id, Title: "rework", Origin: "m1", Agents: []TodoAgent{{MachineID: "box", SessionID: sid}}})
+	putTodo(e.s, todobook.Todo{ID: id, Title: "rework", Origin: "m1", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: sid}}})
 	_, err := e.s.toolTaskPlan(t.Context(), "m1", continuesArgs(id))
 	mustDo(t, err)
 	old := waitForReplacementAgent(t, e, id, sid)
@@ -265,7 +266,7 @@ func TestStopContinuedTaskAgentsAcceptsIdempotentStoppedFalse(t *testing.T) {
 	e.f.answerNode(deviceSessionStop, func(string, json.RawMessage) (any, error) {
 		return map[string]any{"stopped": false}, nil
 	})
-	todo := Todo{ID: "todo_stopped_false", Agents: []TodoAgent{{MachineID: "server", SessionID: goneAgySessionID}}}
+	todo := todobook.Todo{ID: "todo_stopped_false", Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: goneAgySessionID}}}
 
 	stopped, err := e.s.stopContinuedTaskAgents(context.Background(), todo)
 	if err != nil {
@@ -289,7 +290,7 @@ func TestStopContinuedCompanionUUIDStoppedExactRowPlusLivePanesStaysHard(t *test
 		proto.Session{SessionID: "agy-w2-p2", Status: proto.StatusWorking},
 	)
 	armStopAnswer(e, &rpc.Error{Code: "agy_in_terminal", Message: "multiple terminal panes"})
-	todo := Todo{ID: "todo_stopped_row_double_pane", Agents: []TodoAgent{{MachineID: "server", SessionID: companionID}}}
+	todo := todobook.Todo{ID: "todo_stopped_row_double_pane", Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: companionID}}}
 
 	stopped, err := e.s.stopContinuedTaskAgents(context.Background(), todo)
 	if err == nil {
@@ -313,11 +314,11 @@ func TestStopContinuedCompanionUUIDAliasOwnedByAnotherTodo(t *testing.T) {
 	row.SetAliases([]string{companionID})
 	e.sessions("server", row)
 
-	other := Todo{ID: "todo_owner_b", Agents: []TodoAgent{{MachineID: "server", SessionID: paneID}}}
+	other := todobook.Todo{ID: "todo_owner_b", Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: paneID}}}
 	putTodo(e.s, other)
-	todoA := Todo{
+	todoA := todobook.Todo{
 		ID:     "todo_uuid_a",
-		Agents: []TodoAgent{{MachineID: "server", SessionID: companionID}},
+		Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: companionID}},
 	}
 	putTodo(e.s, todoA)
 
@@ -343,7 +344,7 @@ func TestStopContinuedTaskAgentsDoesNotForgiveLegacyTextForNonAgyRow(t *testing.
 	// nothing is released, and the stop was attempted with the right target.
 	e := newTodoEnv(t, nil)
 	armStopAnswer(e, legacy)
-	todo := Todo{ID: "todo_omp_legacy", Agents: []TodoAgent{{MachineID: "server", SessionID: ompID}}}
+	todo := todobook.Todo{ID: "todo_omp_legacy", Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: ompID}}}
 
 	stopped, err := e.s.stopContinuedTaskAgents(context.Background(), todo)
 	if err == nil || !strings.Contains(err.Error(), "cannot stop agent") {

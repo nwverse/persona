@@ -75,7 +75,7 @@ func TestWorktreeReadTrackedSecurityAndBounds(t *testing.T) {
 		runPullGit(t, repo, "commit", "-m", "symlinks")
 	}
 
-	svc := New(new(State), filepath.Dir(repo), filepath.Join(filepath.Dir(repo), ".persona"), nil, false, readTrackedTestHost{
+	svc := newTestService(new(State), filepath.Dir(repo), filepath.Join(filepath.Dir(repo), ".persona"), nil, false, readTrackedTestHost{
 		repoRoot: repo,
 		origin:   "https://github.com/example/proj.git",
 	})

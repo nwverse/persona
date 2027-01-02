@@ -363,6 +363,10 @@ func recordingFileSHA(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+type recordingMetaReaderLocked interface {
+	ReadRecordingMetaLocked(id recordingwire.ID) ([]byte, error)
+}
+
 // recordingAuxWriteAuthorityLocked repeats the persistent retention checks after taking Files. Trim and delete
 // publish their state before waiting for this lock, so a writer that passed the earlier existence check cannot
 // recreate a transcript file afterwards. The caller holds Files.
@@ -370,18 +374,34 @@ func recordingAuxWriteAuthorityLocked(core recordingAuxCore, id recordingwire.ID
 	if core.Tombstoned(id) {
 		return recordingwire.ErrRecordingDeleted
 	}
-	raw, err := os.ReadFile(core.Path(id, recordingwire.FileMeta))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
+	var (
+		raw []byte
+		err error
+	)
+	if reader, ok := core.(recordingMetaReaderLocked); ok {
+		raw, err = reader.ReadRecordingMetaLocked(id)
+		if err != nil {
+			return err
+		}
+		if raw == nil {
+			return nil
+		}
+	} else {
+		raw, err = os.ReadFile(core.Path(id, recordingwire.FileMeta))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
 	}
 	var meta struct {
 		TrimmedAt *time.Time `json:"trimmed_at"`
 	}
-	// Match the audio writer's tolerant handling of a damaged meta document.
-	if json.Unmarshal(raw, &meta) == nil && meta.TrimmedAt != nil {
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return err
+	}
+	if meta.TrimmedAt != nil {
 		return recordingwire.ErrTranscriptExpired
 	}
 	return nil

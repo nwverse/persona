@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -34,7 +35,7 @@ func (h *Host) AgentWorktreeSource(ctx context.Context, root string, linked bool
 		return h.gitWorktreeAt(ctx, trees, root)
 	}
 	w, err := find()
-	if err != nil || w != nil || linked || h.local.BackendLaunch(ctx) || !h.canAutoRegister(root) {
+	if err != nil || w != nil || linked || localws.LaunchFrom(ctx) != nil || !h.canAutoRegister(root) {
 		return w, err
 	}
 	if err := h.c.RepoAdd(ctx, root, "git"); err != nil {
@@ -52,7 +53,7 @@ func (h *Host) AgentWorktreeSource(ctx context.Context, root string, linked bool
 // directory-level workspace in a checkout (orcaDirectoryWorkspace's "…::workspace:<uuid>") is not the checkout, and
 // one on an SSH target is that machine's.
 func (h *Host) gitWorktreeAt(ctx context.Context, trees []orcart.Worktree, path string) (*orcart.Worktree, error) {
-	want := h.local.RealPath(filepath.Clean(path))
+	want := resolveRealPath(filepath.Clean(path))
 	var found *orcart.Worktree
 	for i := range trees {
 		w := &trees[i]
@@ -60,7 +61,7 @@ func (h *Host) gitWorktreeAt(ctx context.Context, trees []orcart.Worktree, path 
 			!strings.HasSuffix(w.WorktreeID, "::"+w.Path) {
 			continue
 		}
-		if h.local.RealPath(filepath.Clean(w.Path)) == want {
+		if resolveRealPath(filepath.Clean(w.Path)) == want {
 			if found != nil {
 				return nil, composerError(ctx, "workspace_ambiguous")
 			}
@@ -106,7 +107,7 @@ func (h *Host) ProjectRootAt(ctx context.Context, w *orcart.Worktree) string {
 		return ""
 	}
 	root, folder, err := h.c.RepoShow(ctx, id)
-	if err != nil || root == "" || folder || h.local.RealPath(filepath.Clean(root)) != h.local.RealPath(filepath.Clean(w.Path)) {
+	if err != nil || root == "" || folder || resolveRealPath(filepath.Clean(root)) != resolveRealPath(filepath.Clean(w.Path)) {
 		return ""
 	}
 	return id
@@ -125,7 +126,7 @@ func (h *Host) RemoveAgentWorktree(ctx context.Context, w *orcart.Worktree, dele
 		return res, false, nil
 	}
 	if len(w.ChildWorktreeIDs) > 0 {
-		return res, true, h.local.Refusal("worktree_failed", h.local.WorktreeError(ctx, "children").Error(), nil)
+		return res, true, hostRefusal("worktree_failed", localws.ComposerError(ctx, "children").Error())
 	}
 	var result struct {
 		Removed       bool `json:"removed"`
@@ -142,12 +143,12 @@ func (h *Host) RemoveAgentWorktree(ctx context.Context, w *orcart.Worktree, dele
 		if writeOutcomeUnknown(err) {
 			h.invalidateLook()
 		}
-		return res, true, h.local.Refusal("worktree_failed", RuntimeError(err).Error(), nil)
+		return res, true, hostRefusal("worktree_failed", RuntimeError(err).Error())
 	}
 	h.invalidateLook()
 	refresh() // the worktree leaves the workspaces
 	if !result.Removed {
-		return res, true, h.local.Refusal("worktree_failed", h.local.WorktreeError(ctx, "deleting").Error(), nil)
+		return res, true, hostRefusal("worktree_failed", localws.ComposerError(ctx, "deleting").Error())
 	}
 	res.Removed, res.BranchDeleted = true, deleteBranch && result.BranchDeleted
 	return res, true, nil

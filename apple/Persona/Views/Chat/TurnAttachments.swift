@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 import UIKit
 

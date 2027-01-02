@@ -292,8 +292,8 @@ func TestSessionImageRedirectResignsSignedURL(t *testing.T) {
 	m := readOnlyFakeNode(t, time.Now().UTC())
 	h := newTestHub(t)
 	h.store = store
-	h.machines = []*Machine{m}
-	h.byID = map[string]*Machine{m.cfg.ID: m}
+	h.reg().ReplaceRosterOrder([]*Machine{m})
+	h.reg().ReplaceRosterIndex(map[string]*Machine{m.cfg.ID: m})
 	devToken := "jd_img_redirect_token_123456"
 	if err := store.CreateDeviceToken(context.Background(), db.DeviceToken{
 		ID: "dev_img1", Name: "Web", Kind: "web", Role: roleFull,
@@ -477,8 +477,8 @@ func TestURLSignCacheControlPrivateNoStore(t *testing.T) {
 	// 2. session image must return private, no-store on signed requests while Bearer keeps immutable caching.
 	imgNode := readOnlyFakeNode(t, time.Now().UTC())
 	hImg := newTestHub(t)
-	hImg.machines = []*Machine{imgNode}
-	hImg.byID = map[string]*Machine{imgNode.cfg.ID: imgNode}
+	hImg.reg().ReplaceRosterOrder([]*Machine{imgNode})
+	hImg.reg().ReplaceRosterIndex(map[string]*Machine{imgNode.cfg.ID: imgNode})
 	imgRoutes := hImg.routes()
 	imgTarget := "/api/v1/sessions/m1/s1/items/i1/image"
 	signedImg, _, err := hImg.signURLForPrincipal(p, requestClient{ClientProtocol: 2, MinHubProtocol: 1}, imgTarget, time.Now().UTC())

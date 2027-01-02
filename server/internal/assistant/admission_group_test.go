@@ -29,11 +29,13 @@ func TestAdmissionLauncherGroupCountsAcrossComputers(t *testing.T) {
 	runningTask(t, s, "d", "dir-1", "idle", "sd")     // linked, idle
 	runningTask(t, s, "e", "dir-1", "busy", "se-1")   // two working agents: one task
 	runningTask(t, s, "p", "dir-1", "busy", "parked") // parked task
-	s.todos.mu.Lock()
-	s.todos.todos["e"].Agents = append(s.todos.todos["e"].Agents, TodoAgent{MachineID: "busy", SessionID: "se-2"})
-	s.todos.todos["p"].Supervision.State = todobook.ReviewParked
-	s.todos.todos["p"].Supervision.Reviews = []TaskReview{{Verdict: todobook.ReviewParked, Until: time.Now().Add(time.Hour)}}
-	s.todos.mu.Unlock()
+	bookEditFull(s, "e", func(t *todobook.Todo) {
+		t.Agents = append(t.Agents, todobook.TodoAgent{MachineID: "busy", SessionID: "se-2"})
+	})
+	bookEditFull(s, "p", func(t *todobook.Todo) {
+		t.Supervision.State = todobook.ReviewParked
+		t.Supervision.Reviews = []todobook.TaskReview{{Verdict: todobook.ReviewParked, Until: time.Now().Add(time.Hour)}}
+	})
 	admissionFleet(s, "busy", fleetRow{"sa", "work", true}, fleetRow{"sc", "free", true},
 		fleetRow{"se-1", "work", true}, fleetRow{"se-2", "work-2", true}, fleetRow{"parked", "work", true})
 	admissionFleet(s, "idle", fleetRow{"sb", "work-2", true}, fleetRow{"sd", "work", false})

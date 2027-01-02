@@ -41,14 +41,16 @@ func TestRetainedDataRequiresCompatibleProvider(t *testing.T) {
 func TestRetainedPreferencesExcludeExecutionAndSecretBindings(t *testing.T) {
 	schema := Schema{Fields: []Field{
 		{Name: "label"},
+		{Name: "view", Fields: []Field{{Name: "density"}}},
+		{Name: "display_name"},
 		{Name: "account", Section: SectionConnection},
 		{Name: "hosts", Items: &Field{Format: "machine"}},
 		{Name: "publish", Confirm: "Allow?"},
 		{Name: "accounts", Items: &Field{Secret: &SecretSpec{}}},
 		{Name: "options", Fields: []Field{{Name: "target", ClearsSecret: true}}},
 	}}
-	values := json.RawMessage(`{"label":"Notes","unknown":true,"account":"demo","hosts":["box"],"publish":true,"accounts":[{"_id":"slot"}],"options":{"target":"example.org"}}`)
-	if kept := schema.preferences(values); string(kept) != `{"label":"Notes"}` {
+	values := json.RawMessage(`{"label":"Notes","view":{"density":"compact"},"display_name":"Work","unknown":true,"account":"demo","hosts":["box"],"publish":true,"accounts":[{"_id":"slot"}],"options":{"target":"example.org","triage_rules":["keep"]},"switch":true,"archive":true,"inbox":true}`)
+	if kept := schema.preferences(values); string(kept) != `{"display_name":"Work","label":"Notes","view":{"density":"compact"}}` {
 		t.Fatalf("retained preferences: %s", kept)
 	}
 }

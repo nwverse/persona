@@ -188,6 +188,76 @@ func (t FilterTerms) Accept(v FilterTermsVisitor) {
 	}
 }
 
+// FilterTagKey is a trusted structured event tag key (for example "feed_group"). The zero FilterTagKey is empty.
+type FilterTagKey struct{ filterTagKey string }
+
+// ParseFilterTagKey normalizes and validates a structured event tag key.
+func ParseFilterTagKey(raw string) (out outcome.Of[FilterTagKey, Fail]) {
+	key := strings.ToLower(strings.TrimSpace(raw))
+	if !validName(key) {
+		return out.Err(wrong("filter.tag.key.invalid", "preFilter.tags"))
+	}
+	return out.Ok(FilterTagKey{filterTagKey: key})
+}
+
+// Wire is the tag key as the wire carries it. Adapters only.
+func (k FilterTagKey) Wire() string { return k.filterTagKey }
+
+// FilterTag matches one structured tag key against one or more exact allowed values (OR within key).
+// The zero FilterTag is invalid.
+type FilterTag struct {
+	key    FilterTagKey
+	values FilterTerms
+}
+
+// NewFilterTag constructs a validated tag predicate. Values must be non-empty so a key cannot match everything.
+func NewFilterTag(key FilterTagKey, values FilterTerms) (out outcome.Of[FilterTag, Fail]) {
+	if key == (FilterTagKey{}) {
+		return out.Err(wrong("filter.tag.key.invalid", "preFilter.tags"))
+	}
+	if len(values.filterTerms) == 0 {
+		return out.Err(wrong("filter.tag.values.empty", "preFilter.tags"))
+	}
+	return out.Ok(FilterTag{key: key, values: values})
+}
+
+// FilterTags holds structured event tag predicates (AND across distinct keys, OR across values of the same key). The zero FilterTags is empty.
+type FilterTags struct{ filterTags []FilterTag }
+
+const filterTagKeysMax = 16
+
+// NewFilterTags bounds, sorts, and deduplicates tag predicates by key, rejecting duplicate keys or empty predicates.
+func NewFilterTags(entries []FilterTag) (out outcome.Of[FilterTags, Fail]) {
+	if len(entries) > filterTagKeysMax {
+		return out.Err(wrong("filter.tags.limit", "preFilter.tags"))
+	}
+	for _, entry := range entries {
+		if entry.key == (FilterTagKey{}) || len(entry.values.filterTerms) == 0 {
+			return out.Err(wrong("filter.tag.invalid", "preFilter.tags"))
+		}
+	}
+	cloned := slices.Clone(entries)
+	slices.SortFunc(cloned, func(a, b FilterTag) int { return cmp.Compare(a.key.filterTagKey, b.key.filterTagKey) })
+	for i := 1; i < len(cloned); i++ {
+		if cloned[i].key == cloned[i-1].key {
+			return out.Err(wrong("filter.tag.key.duplicate", "preFilter.tags"))
+		}
+	}
+	return out.Ok(FilterTags{filterTags: cloned})
+}
+
+// FilterTagsVisitor is told each tag key and its exact allowed values in canonical key order.
+type FilterTagsVisitor interface {
+	VisitFilterTag(FilterTagKey, FilterTerms)
+}
+
+// Accept tells v each tag predicate in canonical key order.
+func (t FilterTags) Accept(v FilterTagsVisitor) {
+	for _, entry := range t.filterTags {
+		v.VisitFilterTag(entry.key, entry.values)
+	}
+}
+
 // BotFilter controls whether bot-authored events may match a PreFilter. The zero BotFilter is allow-all.
 type BotFilter struct{ botFilter string }
 
@@ -212,6 +282,7 @@ type PreFilter struct {
 	keywords  FilterTerms
 	mentions  FilterTerms
 	senders   FilterTerms
+	tags      FilterTags
 	botFilter BotFilter
 	textScope TextScope
 }
@@ -228,6 +299,12 @@ func (f PreFilter) WithOptions(botFilter BotFilter, textScope TextScope) PreFilt
 	return f
 }
 
+// WithTags attaches optional exact structured event tag predicates to a PreFilter.
+func (f PreFilter) WithTags(tags FilterTags) PreFilter {
+	f.tags = tags
+	return f
+}
+
 // PreFilterVisitor is told the filter's four lists.
 type PreFilterVisitor interface {
 	VisitPreFilter(kinds, keywords, mentions, senders FilterTerms)
@@ -238,9 +315,17 @@ type PreFilterOptionsVisitor interface {
 	VisitPreFilterOptions(botFilter BotFilter, textScope TextScope)
 }
 
+// PreFilterTagsVisitor is told the filter's structured event tag predicates.
+type PreFilterTagsVisitor interface {
+	VisitPreFilterTags(FilterTags)
+}
+
 // Accept tells v the filter's four lists.
 func (f PreFilter) Accept(v PreFilterVisitor) {
 	v.VisitPreFilter(f.kinds, f.keywords, f.mentions, f.senders)
+	if tagVisitor, ok := v.(PreFilterTagsVisitor); ok {
+		tagVisitor.VisitPreFilterTags(f.tags)
+	}
 	if optVisitor, ok := v.(PreFilterOptionsVisitor); ok {
 		optVisitor.VisitPreFilterOptions(f.botFilter, f.textScope)
 	}

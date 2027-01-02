@@ -13,6 +13,12 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
+const rtcPolicyModuleID = "sample-preview-module"
+
+func init() {
+	previeworigin.RegisterCapabilityModule(rtcPolicyModuleID, nodeproto.PreviewWebRTCV1)
+}
+
 func rtcModuleState(features []string) taskcaps.ModuleState {
 	return taskcaps.NewModuleState(true, nil, features, taskcaps.ModulesAnnounced(features))
 }
@@ -63,18 +69,18 @@ func decodeRTCSignalResponse(t *testing.T, rec *httptest.ResponseRecorder) previ
 }
 
 // At connect time the hub can hold a node.info that announced preview_webrtc_v1 before the handoff node.configure
-// disables screen-share. Routing must apply the live module switch and choose the CDP fallback without calling the
-// node; an older manager without the modules marker leaves the node's capability intact.
-func TestRTCSignalConnectTimeScreenShareDisableFallsBackToCDP(t *testing.T) {
+// disables the optional module. Routing must apply the live module switch and choose the CDP fallback without
+// calling the node; an older manager without the modules marker leaves the node's capability intact.
+func TestRTCSignalConnectTimeModuleDisableFallsBackToCDP(t *testing.T) {
 	cached := []string{nodeproto.Preview, nodeproto.PreviewWebRTCV1}
 	node := &rtcNode{}
 	mux := rtcLiveMux(cached, func() taskcaps.ModuleState { return rtcModuleState([]string{"modules"}) }, node)
 	got := decodeRTCSignalResponse(t, rtcPost(t, mux, validRTCOffer))
 	if !got.OK || got.Transport != previeworigin.RTCTransportCDP || got.Fallback != previeworigin.RTCFallbackCapabilityAbsent || got.Routed {
-		t.Fatalf("disabled screen-share response = %+v, want cdp capability_absent routed=false", got)
+		t.Fatalf("disabled module response = %+v, want cdp capability_absent routed=false", got)
 	}
 	if len(node.calls) != 0 {
-		t.Fatalf("disabled screen-share reached the node: %+v", node.calls)
+		t.Fatalf("disabled module reached the node: %+v", node.calls)
 	}
 	if !slices.Equal(cached, []string{nodeproto.Preview, nodeproto.PreviewWebRTCV1}) {
 		t.Fatalf("cached node.info capabilities were mutated: %v", cached)
@@ -89,25 +95,22 @@ func TestRTCSignalConnectTimeScreenShareDisableFallsBackToCDP(t *testing.T) {
 	if len(legacyNode.calls) != 1 || legacyNode.calls[0].method != previeworigin.RTCMethodSignal {
 		t.Fatalf("legacy manager node calls = %+v, want one %s", legacyNode.calls, previeworigin.RTCMethodSignal)
 	}
-	if previeworigin.PreviewScreenShareModuleFeature != "module.screen-share" {
-		t.Fatalf("PreviewScreenShareModuleFeature = %q", previeworigin.PreviewScreenShareModuleFeature)
-	}
 }
 
-// A runtime screen-share switch updates hub routing without waiting for a new node.info: disabling answers the CDP
+// A runtime module switch updates hub routing without waiting for a new node.info: disabling answers the CDP
 // fallback and never reaches the node, and re-enabling routes again from the untouched cached handshake.
-func TestRTCSignalRuntimeScreenShareSwitchUpdatesRouting(t *testing.T) {
+func TestRTCSignalRuntimeModuleSwitchUpdatesRouting(t *testing.T) {
 	cached := []string{nodeproto.Preview, nodeproto.PreviewWebRTCV1}
-	features := []string{"modules", "module.screen-share"}
+	features := []string{"modules", "module." + rtcPolicyModuleID}
 	node := &rtcNode{reply: json.RawMessage(`{"ok":true,"transport":"webrtc","routed":true,"epoch":1,"generation":1}`)}
 	mux := rtcLiveMux(cached, func() taskcaps.ModuleState { return rtcModuleState(features) }, node)
 
 	got := decodeRTCSignalResponse(t, rtcPost(t, mux, validRTCOffer))
 	if !got.OK || !got.Routed || got.Transport != previeworigin.RTCTransportWebRTC {
-		t.Fatalf("enabled screen-share response = %+v, want routed webrtc", got)
+		t.Fatalf("enabled module response = %+v, want routed webrtc", got)
 	}
 	if len(node.calls) != 1 {
-		t.Fatalf("enabled screen-share node calls = %d, want 1", len(node.calls))
+		t.Fatalf("enabled module node calls = %d, want 1", len(node.calls))
 	}
 
 	features = []string{"modules"}
@@ -116,24 +119,24 @@ func TestRTCSignalRuntimeScreenShareSwitchUpdatesRouting(t *testing.T) {
 		t.Fatalf("runtime disabled response = %+v, want cdp capability_absent", got)
 	}
 	if len(node.calls) != 1 {
-		t.Fatalf("runtime disabled screen-share reached the node: %d calls", len(node.calls))
+		t.Fatalf("runtime disabled module reached the node: %d calls", len(node.calls))
 	}
 
-	features = []string{"modules", "module.screen-share"}
+	features = []string{"modules", "module." + rtcPolicyModuleID}
 	got = decodeRTCSignalResponse(t, rtcPost(t, mux, validRTCOffer))
 	if !got.OK || !got.Routed || got.Transport != previeworigin.RTCTransportWebRTC {
-		t.Fatalf("re-enabled screen-share response = %+v, want routed webrtc", got)
+		t.Fatalf("re-enabled module response = %+v, want routed webrtc", got)
 	}
 	if len(node.calls) != 2 {
-		t.Fatalf("re-enabled screen-share node calls = %d, want 2", len(node.calls))
+		t.Fatalf("re-enabled module node calls = %d, want 2", len(node.calls))
 	}
 }
 
 // Requests racing a live module switch must never observe a corrupted or failed routing decision.
-func TestRTCSignalConcurrentScreenShareSwitch(t *testing.T) {
+func TestRTCSignalConcurrentModuleSwitch(t *testing.T) {
 	cached := []string{nodeproto.Preview, nodeproto.PreviewWebRTCV1}
 	var mu sync.RWMutex
-	features := []string{"modules", "module.screen-share"}
+	features := []string{"modules", "module." + rtcPolicyModuleID}
 	node := &rtcNode{reply: json.RawMessage(`{"ok":true,"transport":"webrtc","routed":true,"epoch":1,"generation":1}`)}
 	mux := rtcLiveMux(cached, func() taskcaps.ModuleState {
 		mu.RLock()
@@ -157,7 +160,7 @@ func TestRTCSignalConcurrentScreenShareSwitch(t *testing.T) {
 			if i%2 == 0 {
 				features = []string{"modules"}
 			} else {
-				features = []string{"modules", "module.screen-share"}
+				features = []string{"modules", "module." + rtcPolicyModuleID}
 			}
 			mu.Unlock()
 		}

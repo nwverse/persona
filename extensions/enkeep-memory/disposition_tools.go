@@ -177,6 +177,23 @@ func correctionDailySuggestion(e *entry.Entry, ls *ledger.State) (map[string]any
 	}
 }
 
+func addProposedRuleSuggestion(item map[string]any, backing []*entry.Entry, ls *ledger.State) {
+	var best map[string]any
+	bestDay, reason := "", "no existing destination suggestion"
+	for _, e := range backing {
+		if e != nil && e.Live() && e.ResolvedDisposition() == nil && e.MapSuggestion != nil && e.MapSuggestion.Day != "" {
+			if sug, why := correctionDailySuggestion(e, ls); sug != nil && (best == nil || e.MapSuggestion.Day > bestDay) {
+				best, bestDay = sug, e.MapSuggestion.Day
+			} else if best == nil && why != "" {
+				reason = why
+			}
+		}
+	}
+	if item["suggestion"] = best; best == nil {
+		item["suggestion_reason"] = reason
+	}
+}
+
 func (a *app) correctionListTool(raw json.RawMessage) (string, error) {
 	var in correctionListArgs
 	if err := strictDecode(raw, &in); err != nil {
@@ -277,7 +294,18 @@ func (a *app) correctionListTool(raw json.RawMessage) (string, error) {
 		}
 		out = append(out, item)
 	}
-	return dispositionJSON(map[string]any{"state": in.State, "total": total, "count": len(out), "items": out})
+	res := map[string]any{"state": in.State, "total": total, "count": len(out), "items": out}
+	if in.State == "pending" {
+		proposed, page := ls.ProposedOwnerRules(st, 3, a.sharedRejectedLineages()), []map[string]any{}
+		start := min(in.Offset, len(proposed))
+		for _, pr := range proposed[start : start+min(in.Limit, len(proposed)-start)] {
+			item := map[string]any{"rule_id": pr.Rule.ID, "revision": pr.Rule.Revision, "text": pr.Rule.EffectiveText(), "owner_days": pr.OwnerDays, "latest_owner_day": pr.LatestOwnerDay}
+			addProposedRuleSuggestion(item, pr.Backing, ls)
+			page = append(page, item)
+		}
+		res["proposed_rules_total"], res["proposed_rules_count"], res["proposed_rules"] = len(proposed), len(page), page
+	}
+	return dispositionJSON(res)
 }
 
 func checkRevision(d dispositionDecision, r *ledger.LedgerRule) error {

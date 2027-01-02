@@ -61,8 +61,7 @@ func TestMainConversationFollowsTheAssistantLauncher(t *testing.T) {
 	h.store = &assistantStore{memStore: newMemStore(), cfg: assistant.Settings{MachineID: "box", Launcher: "ccc", Main: "main-1"}}
 	m := newMachine(h, MachineConfig{ID: "box", Name: "box",
 		LauncherRecovery: &assistantwire.LauncherRecovery{WaitSeconds: 1}})
-	h.byID["box"] = m
-	h.machines = append(h.machines, m)
+	h.reg().AddRosterMachine("box", m)
 	hubIn, nodeOut := io.Pipe()
 	nodeIn, hubOut := io.Pipe()
 	hubPeer, nodePeer := rpc.New("h", hubOut), rpc.New("n", nodeOut)
@@ -161,8 +160,7 @@ func TestAnswerRoleSendsOnlyText(t *testing.T) {
 	h := newTestHub(t)
 	h.store = &tokenStore{memStore: *newMemStore(), rows: map[string]db.DeviceToken{}, rev: map[string]bool{}}
 	m := newMachine(h, MachineConfig{ID: "box", Name: "box"})
-	h.byID["box"] = m
-	h.machines = append(h.machines, m)
+	h.reg().AddRosterMachine("box", m)
 	hubIn, nodeOut := io.Pipe()
 	nodeIn, hubOut := io.Pipe()
 	hubPeer, nodePeer := rpc.New("h", hubOut), rpc.New("n", nodeOut)
@@ -250,8 +248,7 @@ func TestSendDropsAModelTheLauncherNoLongerOffers(t *testing.T) {
 		t.Run(c.model, func(t *testing.T) {
 			h := newTestHub(t)
 			m := newMachine(h, MachineConfig{ID: "box-" + c.model, Name: "box"})
-			h.byID[m.cfg.ID] = m
-			h.machines = append(h.machines, m)
+			h.reg().AddRosterMachine(m.cfg.ID, m)
 			hubIn, nodeOut := io.Pipe()
 			nodeIn, hubOut := io.Pipe()
 			hubPeer, nodePeer := rpc.New("h", hubOut), rpc.New("n", nodeOut)
@@ -316,8 +313,7 @@ func TestOfflineSessionWithoutLauncherResumesOnNewAgents(t *testing.T) {
 	h := newTestHub(t)
 	h.store = &newAgentStore{memStore: newMemStore(), b: assistantwire.ModelBinding{Provider: "launcher.work", Model: "m-1"}}
 	m := newMachine(h, MachineConfig{ID: "box", Name: "box"})
-	h.byID["box"] = m
-	h.machines = append(h.machines, m)
+	h.reg().AddRosterMachine("box", m)
 	hubIn, nodeOut := io.Pipe()
 	nodeIn, hubOut := io.Pipe()
 	hubPeer, nodePeer := rpc.New("h", hubOut), rpc.New("n", nodeOut)

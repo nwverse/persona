@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
+	inboxtriage "github.com/nwverse/persona/server/internal/assistant/inbox/assist/triage"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/triagepace"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -55,7 +56,7 @@ func (s *Service) admit(ctx context.Context, batch *ledger.Round, todo []ledger.
 	window, stop := context.WithTimeout(ctx, admitWindow)
 	defer stop()
 	triageCtx := context.WithValue(ctx, triageMemoryKey{}, s.turnExtensionMemoryBatch(window))
-	sem := make(chan struct{}, triageConcurrency)
+	sem := make(chan struct{}, inboxtriage.Concurrency)
 	var wg sync.WaitGroup
 	for i, r := range todo {
 		if state, why, held := b.pace.AdmitHeld(r.ID(), triagepace.Now()); held && inboxTriageEnabledOf(s.settings(ctx)) { // its failed asks' backoff (triagepace); none with triage off
@@ -76,7 +77,7 @@ func (s *Service) admit(ctx context.Context, batch *ledger.Round, todo []ledger.
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			_, verdicts[i] = s.askTriage(triageCtx, r, admitTimeout)
+			_, verdicts[i] = s.inbox.triage.Ask(triageCtx, r, admitTimeout)
 		}()
 	}
 	wg.Wait()

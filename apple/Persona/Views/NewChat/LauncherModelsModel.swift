@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaWire
 
 /// A launcher's /model list on one computer (`GET /api/v1/machines/{mid}/launchers/{name}/models`): New Agent's model
 /// picker, and the model IDs typed there before (`custom: true`, #1644) that "Other Model…" lists under its field in a

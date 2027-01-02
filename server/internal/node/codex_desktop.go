@@ -1,20 +1,11 @@
 package node
 
 import (
-	"context"
-	"errors"
-	"fmt"
-	"slices"
-	"time"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
-	"github.com/nwverse/persona/server/internal/node/sessionexec"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/screen"
 )
 
 const (
@@ -59,115 +50,6 @@ func (pass *codexRound) Chat(src codexdaemon.Source) bool {
 	return o.Chat(pass.appState(src.Home()).Listed(src.Thread()), db, ok)
 }
 
-// answerCodexDesktop answers a question of a chat of the App. A desktop transport receipt can mean only that the App
-// queued the input: the reply to this exact question appearing in its own transcript confirms delivery.
-func (n *Node) answerCodexDesktop(ctx context.Context, session string, card *codexCard, r proto.Resolution, canWait, allowNative bool) error {
-	msg, err := codexReplyText(card, r)
-	if err != nil {
-		return err
-	}
-	src := *card.desktop
-	row, known := n.codexPool.LastRow(session)
-	if !known || !n.nativeQuestionVisible(row, n.ownPersonaOf) || row.IsSubagent || row.ParentThreadID != "" || row.Capabilities == nil || !row.Capabilities.AnswerQuestions {
-		return refusal("codex_read_only", "This session cannot answer native questions.", nil)
-	}
-	c, owner, ownerErr := n.codexPool.Owner(session)
-	if c != nil && owner.Parent() != "" {
-		return refusal("codex_read_only", "This question has no unambiguous writable owner.", nil)
-	}
-	wait := func(message, reason string, otherwise error) error {
-		if canWait {
-			return codexask.AnswerWaiting(message, reason)
-		}
-		return otherwise
-	}
-	if n.desktopQuestionUnavailable(session) {
-		return wait("The question source is temporarily unavailable.", "transcript_unavailable",
-			refusal("codex_read_only", "This question has no unambiguous writable owner.", nil))
-	}
-	if n.codexBlocked(session) || ownerErr != nil && !errors.Is(ownerErr, codexdaemon.ErrNoOwner) {
-		return wait("The question has no unambiguous writable owner right now.", "protocol_unavailable",
-			refusal("codex_read_only", "This question has no unambiguous writable owner.", nil))
-	}
-	if c == nil && (!(*codexRound)(nil).Chat(src) || !codexdesktop.CodexDesktopAvailable(src.Home())) {
-		return wait("The Codex App is unavailable.", "protocol_unavailable", codexdesktop.CodexDesktopUnavailable(ctx))
-	}
-	path := src.Path()
-	if path == "" {
-		path = n.codexAppHistoryFile(src)
-	}
-	tail := n.cx.tail(session, path)
-	if tail == nil {
-		return codexask.AnswerWaiting("The conversation record is unavailable.", "transcript_unavailable")
-	}
-
-	// The session typing lock serializes receipt watchers. The desktop reservation
-	// is needed only through submission, so other sends can proceed while we wait.
-	tail.mu.Lock()
-	readable := tail.read()
-	open := hasCodexQuestion(tail.asks.Open(), card)
-	tail.asks.ExpectReply(msg)
-	tail.mu.Unlock()
-	defer func() {
-		tail.mu.Lock()
-		tail.asks.ExpectReply("")
-		tail.mu.Unlock()
-	}()
-	if !readable {
-		return codexask.AnswerWaiting("The conversation record is unavailable.", "transcript_unavailable")
-	}
-	if !open {
-		return refusal(screen.PromptChanged, "Codex is no longer waiting for this answer.", nil)
-	}
-
-	// All transport retries of this occurrence carry the same client message ID.
-	ctx = sessionexec.WithSendTrace(ctx, fmt.Sprintf("%s-%d", card.ix.ID, card.ix.CreatedAt.UnixNano()))
-	err = n.codexPool.SubmitAnswer(ctx, session, src, msg, canWait, allowNative, func() error {
-		cards := n.codexCardsNow(ctx, session)
-		i := slices.IndexFunc(cards, func(c codexCard) bool {
-			return c.ix.ID == card.ix.ID && c.ix.CreatedAt.Equal(card.ix.CreatedAt)
-		})
-		if i < 0 {
-			return refusal(screen.PromptChanged, "Codex is no longer waiting for this answer.", nil)
-		}
-		if cards[i].ix.QuestionSourceUnavailable || n.codexPool.Blocked(session) {
-			return codexask.AnswerWaiting("The writer changed.", "protocol_unavailable")
-		}
-		return nil
-	})
-	if err != nil && !maybeDelivered(err) {
-		return err
-	}
-
-	// This stays bounded even for older managers that give the node no deadline.
-	confirm, cancel := context.WithTimeout(ctx, codexConfirm)
-	defer cancel()
-	tick := time.NewTicker(codexPoll)
-	defer tick.Stop()
-	for {
-		// Chats migrated out of the rollout are observed through the projected history.
-		if src.Path() == "" {
-			_ = n.refreshCodexAppHistory(session)
-		}
-		tail.mu.Lock()
-		read := tail.read()
-		seen := tail.asks.ReplySeen()
-		stillOpen := hasCodexQuestion(tail.asks.Open(), card)
-		tail.mu.Unlock()
-		if read && seen {
-			return nil
-		}
-		if read && !stillOpen {
-			return refusal(proto.CodexAnswerGone, "This question closed without the selected answer.", nil)
-		}
-		select {
-		case <-confirm.Done():
-			return uncertain(errors.New("Codex did not confirm the selected answer in this conversation."))
-		case <-tick.C:
-		}
-	}
-}
-
 func (n *Node) Queued(src codexdesktop.Source, clientID string) {
 	n.noteCodexQueued(n.codexPool.SessionIDFor(src.Home(), src.Thread()), src.Home(), src.Thread(), clientID, codexqueue.SourceSQLite)
 }
@@ -180,7 +62,7 @@ func (n *Node) Undelivered(src codexdesktop.Source, clientID string, err, answer
 		return
 	}
 	n.execution().Deliveries().Replace(clientID, answer)
-	if _, ok := n.echoes.Record(id, clientID); ok && !maybeDelivered(err) {
+	if _, ok := n.echoes.Record(id, clientID); ok && !sessionexec.MaybeDelivered(err) {
 		n.echoes.Forget(id, clientID)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -21,7 +22,7 @@ const versionedItems = modapi.PersonalTodosPath + "/items"
 
 // MemStore provides settings only. Both HTTP APIs use the Service's in-memory
 // to-do writer, including its live revision check under the shared write lock.
-func versionedTodo(t *testing.T, title string) (*assistant.Service, assistant.Todo) {
+func versionedTodo(t *testing.T, title string) (*assistant.Service, todobook.Todo) {
 	t.Helper()
 	if !slices.ContainsFunc(kernel.Builtin(), func(module modapi.Module) bool { return module.Info().ID == modapi.PersonalTodosModule }) {
 		t.Skip("personal-todos is excluded from this build")
@@ -32,7 +33,7 @@ func versionedTodo(t *testing.T, title string) (*assistant.Service, assistant.To
 		Hub: inboxHub{}, Store: func() assistant.Store { return store },
 		ModulesOff: assistant.ReadModuleSwitch(t.Context(), store, t.Logf),
 	})
-	var created struct{ Todo assistant.Todo }
+	var created struct{ Todo todobook.Todo }
 	versionCall(t, service, "POST", "/api/v1/todos", map[string]string{"title": title}, 200, &created)
 	if created.Todo.ID == "" || created.Todo.Title != title || created.Todo.StateRevision != 0 {
 		t.Fatalf("unexpected new to-do: %+v", created.Todo)
@@ -53,9 +54,9 @@ func versionCall(t *testing.T, s *assistant.Service, method, path string, body a
 	}
 }
 
-func legacyVersionedTodo(t *testing.T, s *assistant.Service, id string) assistant.Todo {
+func legacyVersionedTodo(t *testing.T, s *assistant.Service, id string) todobook.Todo {
 	t.Helper()
-	var list struct{ Todos []assistant.Todo }
+	var list struct{ Todos []todobook.Todo }
 	versionCall(t, s, "GET", "/api/v1/todos", nil, 200, &list)
 	for _, item := range list.Todos {
 		if item.ID == id {
@@ -63,7 +64,7 @@ func legacyVersionedTodo(t *testing.T, s *assistant.Service, id string) assistan
 		}
 	}
 	t.Fatalf("to-do %q missing from legacy list", id)
-	return assistant.Todo{}
+	return todobook.Todo{}
 }
 
 type versionedItem struct {
@@ -238,7 +239,7 @@ func TestB11PersonalTodoEditReturnsOwnCommittedRevision(t *testing.T) {
 		Hub: inboxHub{}, Store: func() assistant.Store { return store },
 		ModulesOff: assistant.ReadModuleSwitch(t.Context(), store, t.Logf),
 	})
-	var created struct{ Todo assistant.Todo }
+	var created struct{ Todo todobook.Todo }
 	versionCall(t, s, "POST", "/api/v1/todos", map[string]string{"title": "Original"}, 200, &created)
 	path := versionedItems + "/" + created.Todo.ID
 	store.details[created.Todo.ID] = db.PersonalTodoFields{Checklist: json.RawMessage(`[{"id":"s1","title":"A step","done":false}]`)}

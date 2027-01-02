@@ -2,9 +2,10 @@ package assistant
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/compat"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/compat"
 )
 
 // A manager other than the built-in one keeps its assistant and health directories of its own on a computer

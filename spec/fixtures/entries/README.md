@@ -1,9 +1,8 @@
 # Assistant entry fixtures (Needs you / In progress / Finished)
 
-Above the Assistant's composer there are two entries (#3387): **Needs you** lists everything waiting on the user, **In
-progress** everything running that does not; **Finished** (#10922) lists what the conversation handed out that finished
-in the last 24 hours. These cases pin which entry each thing goes to, so the web app, Android and iOS / Mac split the
-same input the same way. Rows and wording are each platform's own; the split and the counts are not.
+Above the Assistant's composer, **Needs you** lists work waiting on the user and **In progress** lists ongoing work
+(#3387). **Finished** (#10922) lists dispatched tasks finished in the last 24 hours. The cases pin the order and
+counts for each entry and the documented platform differences. Each client supplies its own wording.
 
 | Rule | Source | Cases |
 | --- | --- | --- |
@@ -19,13 +18,24 @@ same input the same way. Rows and wording are each platform's own; the split and
 | A closed task the conversation handed out (`origin`; the main conversation: any conversation's) is under Finished while it finished less than 24 hours ago (`JUST_DONE_MS`), seen or not: the To-dos page's Just finished or Done section, never a failed start or a seen finished turn nobody closed (Check and close is open work, In progress, #19378), finished at the moment its rule reads (`finishedAt`: its close, its accepting review, its deploy, else its last move). Newest finished first, the same moment by id. It is new while the owner has not opened it since (the To-dos page's Just finished). Exactly 24 hours is out. A to-do made by hand is not listed. | `assistantEntries` `finished` (web, Android), `AssistantEntries.split` (iOS / Mac), `finishedAt` | `finished_tasks_in_neither`, `finished_lists_the_last_day_seen_or_not`, `finished_only_the_conversations_own`, `superseded_failed_start_in_neither` |
 | The main conversation has every task; another conversation lists the tasks it dispatched (`origin`) **and the tasks whose current `supervision.supervisor` is it, in every state** (#28499); a hand-off to another leader moves membership with the supervisor while the origin keeps the task too. | `taskCardSlots` (`everyTodo`), `inConversation` (Go), `assistantEntries` (Android), `AssistantEntries.split` (Apple) | `main_conversation_watches_every_task`, `manual_agents_only_in_the_main_conversation`, `running_task_supervised_by_another_conversation_shows_in_its_tray`, `main_conversation_still_lists_every_running_supervised_task` |
 | In the main conversation an Agent that belongs to no task (`dockAgents`) is a row: Needs you while it asks, In progress while it works; idle, unread and the assistant's own sessions are in neither. Other conversations have no such rows. | `dockAgents` | `manual_agent_question_only_in_needs_you`, `manual_agent_working_only_in_progress`, `manual_agents_only_in_the_main_conversation` |
-| A plan waiting for Start is one Needs you row, whatever its task count; a message card waiting for Send (not sent, not filed) is one too. | | `plan_and_message_wait_for_the_user` |
+| An unaccepted live delivery or unread turn stays open even after a day. `finished_unseen` is a To-dos rule, not a closed task. | `tray.bucket`, `todoBucket`, `TodoTriageLogic.bucket` | `unread_turn_and_live_delivery_still_await_acceptance`, `unaccepted_work_outlives_the_finished_window` |
+| A stopped Agent's residual background counts cannot undo acceptance. Use the accepting review for freshness and the exclusive 24-hour cutoff. Actual resumed work wins. | `tray.triageDetail`, `triage`, `finishedAt` | `acceptance_beats_residual_background_counts`, `accepted_unread_expires_at_the_review_day_boundary`, `resumed_agent_outranks_an_earlier_acceptance` |
+| Folded child work outranks a previous acceptance or a park. Only the parent appears when both sessions are listed. | `tray.foldedStateWith`, `foldedStateWith`, `foldedSessions`, `ChildSessions.fold` | `folded_child_keeps_a_parked_task_in_progress_once`, `tray/a_working_child_outranks_an_earlier_acceptance` |
+| A command count alone cannot override a current park or prevent shelving at 48 hours. Go and web check for a hold record (`supervision.parked`) and distinguish active work from the activity the row displays. | `tray.hasActiveAgentWork`, `triage`, `isParkedAssistantTodo` | `residual_counts_do_not_override_shelving_or_parking` |
+| A pending plan counts once. Main also includes other conversations' plans except those in the health space. Android lists local plans only. | `plansWaiting`, `waitingPlans` | `plan_and_message_wait_for_the_user`, `main_includes_non_health_space_plans`, `a_space_keeps_its_own_pending_plan` |
+| Referenced messages await Send even with a missing, null or empty body. A sent, filed or dismissed card no longer waits. | `messageWaits`, `TasksStore.messageState`, `FeedItem.canSend` | `bodyless_and_empty_messages_wait_until_handled` |
+| `supervision.progress.at` contributes to the latest activity time for the 48-hour shelving threshold and review count. It does not replace `pending_since`. | `lastActivity`, `countsAsOpen` | `supervisor_progress_resets_the_shelving_clock`, `supervisor_progress_keeps_a_delivery_review_counted` |
 | An Agent several tasks list has one home (2026-11-14, #7490 / #7531 / #7532): the task the hub ties its session to (`Session.todo`) when it lists it, else the first that lists it (oldest card first; one plan's tasks in the plan's order). Only that task's row has the Agent's cards and counts them; the others do not wait on the user for them. | `assistantEntries` (web, Android), `AssistantEntries.split` (iOS / Mac) | `shared_agent_asks_under_its_tied_task`, `shared_agent_untied_asks_under_its_first_task`, `shared_agent_untied_asks_under_its_first_plan_task` |
 
 - Structure: `{"version": 1, "cases": [...]}`. `input` has `conversation`, `main` (the main conversation's id), `now`
   (RFC 3339, for the 48-hour shelving line), and the hub's wire objects: `todos`, `sessions` (with `state` worked out),
   `interactions` (pending cards), `plans` (by id) and `feed` (the conversation's items). An optional `views` map carries
   hub view summaries by to-do id for the Apple fixture harness, which reads `views` apart from `TodoItem`.
+  For the two snapshots with named spaces, the caller sets `input.excluded_cross_chat_spaces` to `["health"]`.
+  This supplies the native projection with the existing Go, web and Apple policy. Those readers ignore the field
+  and apply their own filters. Only Main looks beyond its conversation, never on Android. An omitted list keeps
+  the old native behavior (only unscoped plans cross chats). An empty list lets every space cross. The
+  list must contain nonblank space IDs. Exclusions never hide a local plan.
 - `expected` lists row keys in order: `task:<todo id>`, `agent:<machine id>/<session id>`, `plan:<plan id>`,
   `message:<feed item id>`. `needs_you`: asking tasks and Agents first (oldest card first), then plans, then the tasks
   waiting for a decision (the To-dos page's rank, newest first), then message cards. `running`: tasks (the To-dos page's
@@ -35,9 +45,10 @@ same input the same way. Rows and wording are each platform's own; the split and
   same order. Finished rows are in no other entry, and the entries' counts do not include them.
 - `expected.supervisor_review` (optional, absent means none): the `running` rows that say "Awaiting supervisor
   review", in order: tasks there because their supervisor's review is under way while nothing of them runs or asks.
-- `expected.web_parked` (optional, absent means none; web only): rows from `running` that the web places in its
-  separate Parked tray. An old interrupted conversation cannot bring a parked task back to Needs you.
-- `expected.android` (optional, #11917) overrides the named Android row lists when a supervisor-only review stays in In progress.
+- `expected.web_parked` (optional, absent means none): the web and Android readers take these rows out of `running`
+  for Parked. Apple keeps them in `running`. An old interruption cannot bring a parked task back to Needs you.
+- `expected.android` (optional, #11917) replaces the named lists when Android keeps supervisor reviews in progress
+  or limits pending plans to the current conversation.
 - A current replacement waiting without background work on another Agent, an external event, or a transient failure keeps an
   old interruption out of Needs you. `invalid_conversation_waiting_replacement` pins the shared transient-wait case with the
   replacement's own recoverable `turn_error`; `invalid_conversation_unfinished` keeps a permanent error with stale transient
@@ -46,9 +57,8 @@ same input the same way. Rows and wording are each platform's own; the split and
   reviewing, in its order, instead of the `needs_you` or `running` rows above: every task waiting for its supervisor's
   review with nothing of it running or asking, however long it has waited. The web checks `needs_you`, `running` and
   `shelved` without them, and that every `supervisor_review` row is one of them; Android and Apple ignore the field.
-- `expected.web_verify` (optional, absent means none; web only, #15638): the rows the web lists under its calm To
-  verify entry instead of red Needs you: completed tasks awaiting optional owner verification (`user_check`) with no
-  urgent owner decision or interaction card. Android and Apple ignore the field.
+- `expected.web_verify` (optional, absent means none; #15638): the web, Android and Apple readers take these
+  calm checks (`user_check` without an urgent decision or interaction) out of `needs_you` for To verify.
 - Not covered here: cards of the conversation's own session (they are always Needs you rows and are added by the
   screen), message cards the user put off (`later`), Android's inbox drafts, and subtasks: Android leaves an Agent
   another one started out of the Agent rows while the Agent above it is shown (#4769, `TaskDockTest`); iOS and the web
@@ -58,16 +68,61 @@ same input the same way. Rows and wording are each platform's own; the split and
   workflow summary phase and progress, subagents, mixed counts, a real external wait, user-question precedence,
   hand-opened Agents, and duplicate/non-lead task bindings. Both entry functions derive this from the same wire input.
 - All data is made up.
-- Run: `cd web && npx vitest run src/lib/assistant-entries.test.ts src/lib/assistant-tray-fixture.test.ts`,
-  `cd android && ./gradlew :core:domain:test --tests '*AssistantEntriesFixtureTest*'` and, on Apple,
-  `AssistantEntriesFixtureTests` in `PersonaTests`.
+
+## Replay the shared cases
+
+`cases.json` contains 64 full snapshots, including twelve source-derived boundaries from #51978. All readers
+use that file directly. `tray/cases.json` adds thirteen manager tray tests. The native [ordered manifest](../../../native/app-core/tests/entries_manifest.json)
+contains names, not inputs or expected results. Apple uses the action bar's message state decision without
+local Inbox or Later overrides. Android applies `expected.android` before separating parked and verify rows.
+
+| Reader | Run from the repository root |
+| --- | --- |
+| Go manager | `cd server && go test ./internal/assistant/tray ./internal/assistant/traytell` |
+| Web | `cd web && npx vitest run src/lib/assistant-entries.test.ts src/lib/assistant-tray-fixture.test.ts` |
+| Android and host JNI | `cd android && ./gradlew :core:domain:test --tests '*AssistantEntriesFixtureTest*' --tests '*AssistantTrayFixtureTest*' :core:rustcore:test` |
+| Apple | `AssistantEntriesFixtureTests` in `PersonaTests` |
+| Rust, independent C11 and ArkTS host (direct and registered) | `scripts/ci/core.sh` |
+
+For the manager tray, `session.view` already includes child activity. Without a view, a folded child's request
+wins over its work. Working children keep an idle parent working unless it awaits a reply; they do not override an
+unread reply. With no legacy state, a valid Agent view still supplies the state. In Main, an independently
+counted view can keep its own request; otherwise a listed parent carries the folded row and its cards. The
+activity count takes the larger of the reported and folded subagent counts, not their sum.
+`folded_child_keeps_a_parked_task_in_progress_once` covers a listed child on another machine. A summary's
+`waiting` flag alone does not make an idle turn wait; the tray checks blocked work. A supervised interruption
+stays open for the supervisor unless a replacement is working or waiting, or the supervisor parked it.
+The earlier acceptance example is tray-only: Apple reads the raw bound session for task triage, not the manager's folded row.
+`tray/a_working_child_is_not_a_waiting_replacement` distinguishes the parent's own turn error from a
+replacement's wait. If the parent's folded state is working, its retry metadata cannot suppress the error.
+A second Agent that really works still takes priority.
+
+For incomplete session pages the native projection follows the manager. `conversation_machine`, or the
+first matching session when omitted, identifies the conversation together with `conversation`. A folded
+card can still block its source task, but only a request routed to that task sets its first-card time.
+Without a known machine Go keeps the folded home; web can fall back to the conversation ID alone.
+With a task binding but no parent session in the page, Go can list a working child that is not marked as a
+subagent. Web's local dock also checks task bindings and may hide that child. Neither reader hides a
+child with an independently counted view just because it names a parent.
+
+`tray/a_park_state_without_a_hold_suppresses_old_interruptions` checks both the owner decision and the
+supervised row's rank. The raw `parked` state suppresses a previous turn error even without a hold record.
+Go and web need the record to file the task under Parked, so both idle rows follow active work in the running
+tray. The single idle Agent still carries a transient retry, which is not a replacement. Android checks
+that wait to keep a local running root. The Rust matrix also removes the retry and checks the bare error,
+including a missing, empty or nonempty supervisor.
+
+Rust also checks plan scope, interruption order, acceptance, folded-child and inactivity rules over bounded combinations of review states and verdicts,
+Agent states, independent delivery, background-working and command-count flags, Seen receipts and times
+around the 24- and 48-hour thresholds.
 
 ## The tray (#25810)
 
 `expected.tray` pins each conversation's tray: the entries the web draws, in the shape of the manager's
 `ConversationTrayEntries` (`schema/wire/conversation-tray.schema.json`, #25810). The manager's sorting
 (`server/internal/assistant/tray`, `TestTheTrayIsTheWebsTray`) and the web (`web/src/lib/assistant-tray-fixture.test.ts`)
-replay it; Apple and Android ignore the field.
+replay it. Android's `AssistantTrayFixtureTest` applies the running tray and checks the count, roots and uncounted rows.
+Apple compares its own split without reading `tray`.
 
 - One object per entry: `running` (In progress), `verify` (To verify), `parked` (Parked), `review` (Persona reviewing)
   and `finished` (Finished), each `{n, rows?, shelved?}`. `rows` and `shelved` are absent when empty. Needs you is not
@@ -89,7 +144,8 @@ replay it; Apple and Android ignore the field.
   - `fresh: true` marks a Finished row nobody has opened since it finished.
 - `shelved` (In progress only) lists the folded rows nobody worked on for 48 hours. They are never counted, but a
   counted step under a shelved parent counts as the parent's group.
-- `tray/cases.json` holds the grouping cases, with `expected.tray` only: steps under their parent, steps whose parent
+- `tray/cases.json` holds the manager tray cases, with `expected.tray` only: interruption order with and without a hold,
+  folded work during a retry or after acceptance, steps under their parent, steps whose parent
   is missing, closed, parked or waiting for the owner, folding through a closed step, cycles, a stale parent, a parked
   task's idle steps, another conversation's own tasks, and a group with nothing started. It sits in a folder of its own
   so that Android's `FixtureReader`, which reads every JSON file in `entries/`, and Apple do not replay it until they

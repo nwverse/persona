@@ -6,8 +6,9 @@
 package dispatchwaitwire
 
 import (
-	"github.com/nwverse/persona/server/internal/wireids"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Typed identifiers keep the contract's ID fields from being bare strings, per the wire-type baseline. They are

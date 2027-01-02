@@ -245,14 +245,3 @@ func TestComputerRunFillDeclinedReadsNothing(t *testing.T) {
 		t.Fatal("a declined fill read a value or ran")
 	}
 }
-
-func TestStepSecretRefs(t *testing.T) {
-	refs, err := stepSecretRefs(json.RawMessage(`[{"type_text": {"secret": "op://a/b/c"}}, {"tool": "set_value", "args": {"secret": "op://a/b/d"}},
-		{"type_text": {"secret": "op://a/b/c"}, "expect": {"text": "op://not/a/ref"}}, {"click": {"name": "x"}}]`))
-	if err != nil || !slices.Equal(refs, []string{"op://a/b/c", "op://a/b/d"}) {
-		t.Fatalf("%v %v", refs, err)
-	}
-	if refs, err := stepSecretRefs(json.RawMessage(`"not steps"`)); err != nil || refs != nil {
-		t.Fatalf("%v %v", refs, err)
-	}
-}

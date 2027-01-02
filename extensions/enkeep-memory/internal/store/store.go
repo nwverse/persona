@@ -167,13 +167,27 @@ type Rule struct {
 	Flags     []string   `json:"flags,omitempty"`
 }
 
+const RejectionWrongLineageBlock = "WRONG_LINEAGE_BLOCK"
+
+// RejectionExpired reports whether a rejection belongs in monthly cold archives.
+// Wrong-lineage drop rows stay hot so their stable keys still deduplicate rereads.
+func RejectionExpired(r Rejection, cut string) bool {
+	return r.Day != "" && r.Day < cut && r.Code != RejectionWrongLineageBlock
+}
+
 // Rejection is an answer item the checks threw away, kept with the reason so a rule change can be judged.
+// Wrong-lineage drop rows leave Claim empty and use the optional metadata below.
 type Rejection struct {
-	Key   string `json:"key"` // ledger key of the call
-	Class string `json:"class"`
-	Code  string `json:"code"`
-	Claim string `json:"claim"`
-	Day   string `json:"day"`
+	Key         string `json:"key"` // ledger key of the call
+	Class       string `json:"class"`
+	Code        string `json:"code"`
+	Claim       string `json:"claim"`
+	Day         string `json:"day"`
+	Source      string `json:"source,omitempty"`
+	BlockedBy   string `json:"blocked_by,omitempty"`
+	MarkedAt    string `json:"marked_at,omitempty"`
+	EvidenceDay string `json:"evidence_day,omitempty"`
+	Owner       bool   `json:"owner,omitempty"`
 }
 
 // Digest is the summary of one chat-day, every point with citations.

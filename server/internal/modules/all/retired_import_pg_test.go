@@ -175,7 +175,11 @@ func importResult(t *testing.T, d *db.DB) string {
 	)
 	SELECT jsonb_build_array(
 		(SELECT jsonb_object_agg(key,value) FROM settings WHERE key<>$1),
-		(SELECT jsonb_agg(to_jsonb(p)-'installed_at'-'updated_at' ORDER BY id) FROM plugins p),
+		(SELECT jsonb_agg(
+			(to_jsonb(p) - 'installed_at' - 'updated_at' - 'node_data_since'
+				|| jsonb_build_object('node_data_since_matches_installed_at',
+					p.node_data_since IS NULL OR p.node_data_since = p.installed_at))
+			ORDER BY id) FROM plugins p),
 		(SELECT jsonb_agg(jsonb_build_array(s.plugin,s.extension_key,s.installed_at=p.installed_at,s.state-'entries') ORDER BY s.plugin)
 			FROM extension_storage_spaces s LEFT JOIN plugins p ON p.id=s.plugin),
 		(SELECT jsonb_object_agg(plugin||'/'||key,CASE WHEN key='meeting' AND data ? 'call'

@@ -79,6 +79,10 @@ type StoredLauncher struct {
 	// computer but the hub's own, and single computers by id. Empty: the stored Base URL, unless it is loopback.
 	RemoteBaseURL   string            `json:"remote_base_url,omitempty"`
 	MachineBaseURLs map[string]string `json:"machine_base_urls,omitempty"`
+	// HubRelay and HubRelayMachines control opt-in hub-relayed model gateway routing for remote computers:
+	// "" / "off" (default, fail-closed), "all" (every remote computer in scope), or "selected" (only HubRelayMachines).
+	HubRelay         proto.HubRelayMode `json:"hub_relay,omitempty"`
+	HubRelayMachines []string           `json:"hub_relay_machines,omitempty"`
 	// ViaMachine (kind api): the computer whose node sends this connection's requests (models_via.go); "" the manager.
 	ViaMachine string    `json:"via_machine,omitempty"`
 	Created    time.Time `json:"created"`
@@ -163,10 +167,13 @@ type LauncherView struct {
 	// RemoteBaseURL and MachineBaseURLs (managed): the Base URLs other computers get (models_launchers_baseurl.go).
 	RemoteBaseURL   string            `json:"remote_base_url,omitempty"`
 	MachineBaseURLs map[string]string `json:"machine_base_urls,omitempty"`
-	Delivery        string            `json:"delivery,omitempty"`
-	OwnService      string            `json:"own_service,omitempty"`
-	KeyMachines     []string          `json:"key_machines,omitempty"`
-	LegacyScope     bool              `json:"legacy_scope,omitempty"`
+	// HubRelay and HubRelayMachines (managed): opt-in hub-relayed model gateway routing ("off", "all", "selected").
+	HubRelay         proto.HubRelayMode `json:"hub_relay,omitempty"`
+	HubRelayMachines []string           `json:"hub_relay_machines,omitempty"`
+	Delivery         string             `json:"delivery,omitempty"`
+	OwnService       string             `json:"own_service,omitempty"`
+	KeyMachines      []string           `json:"key_machines,omitempty"`
+	LegacyScope      bool               `json:"legacy_scope,omitempty"`
 	// Pi (managed): pi can use it too on the computers in its scope (proto.ManagedLauncher.PiAPI,
 	// docs/integrations/pi.md "Persona's model providers").
 	Pi bool `json:"pi,omitempty"`
@@ -209,7 +216,7 @@ func launcherView(l StoredLauncher) LauncherView {
 		ProxyMasked: l.Proxy != safeProxyForView(l.Proxy), NoProxy: l.NoProxy, TimeoutMS: l.TimeoutMS,
 		CompactWindow: l.CompactWindow, MaxContext: l.MaxContext, DisableOneMillionSuffix: l.DisableOneMillionSuffix, Effort: l.Effort, Origin: l.Source,
 		Channel: l.ChannelAlias, Local: l.Local, Program: l.Program,
-		Share: l.share(), ScopeMachines: l.ScopeMachines, RemoteBaseURL: l.RemoteBaseURL, MachineBaseURLs: l.MachineBaseURLs, Delivery: l.delivery(), OwnService: l.ownService(), LegacyScope: l.Share == "",
+		Share: l.share(), ScopeMachines: l.ScopeMachines, RemoteBaseURL: l.RemoteBaseURL, MachineBaseURLs: l.MachineBaseURLs, HubRelay: l.hubRelay(), HubRelayMachines: l.HubRelayMachines, Delivery: l.delivery(), OwnService: l.ownService(), LegacyScope: l.Share == "",
 		Pi: l.PiAPI() != "" && l.share() != ShareNone, ViaMachine: l.ViaMachine, keySealed: l.KeySealed}
 	if l.Kind == proto.KindFallback {
 		v.Share, v.Delivery, v.OwnService, v.LegacyScope, v.Pi = "", "", "", false, false

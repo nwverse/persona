@@ -237,7 +237,7 @@ func TestTaskWorkspaceScratchAutoPlacementAndOldNodeFiltering(t *testing.T) {
 			t.Fatalf("task_plan missing cwd: %v", err)
 		}
 		var missingTodoID string
-		for _, td := range env.s.todosOf(ctx, "*") {
+		for _, td := range env.s.book().ConversationHistory(ctx, "*") {
 			if td.Title == "Missing dir" {
 				missingTodoID = td.ID
 			}
@@ -270,7 +270,7 @@ func TestTaskWorkspaceScratchFlexibleHealthDetour(t *testing.T) {
 	}
 	blockWorkLauncher(s, "l4")
 	pl := newPlacement("l4", "enforce")
-	ctx := context.WithValue(context.Background(), placementKey{}, pl)
+	ctx := withPlacement(context.Background(), pl)
 	task := PlanTask{
 		Machine:       "l4",
 		MachinePolicy: machineFlexible,

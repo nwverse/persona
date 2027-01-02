@@ -2,9 +2,9 @@ package hostproc
 
 import (
 	"errors"
-	"strings"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // Windows platform files classify PowerShell 7 separately from refused legacy shells.
@@ -89,13 +89,7 @@ func WindowsGitBashPane(shells ...string) bool {
 // operators are literal inside single quotes. PowerShell recognizes ASCII apostrophes and four
 // Unicode single-quote variants as delimiters; double each one to keep it literal.
 func PowerShellQuote(s string) string {
-	return "'" + strings.NewReplacer(
-		"'", "''",
-		"‘", "‘‘",
-		"’", "’’",
-		"‚", "‚‚",
-		"‛", "‛‛",
-	).Replace(s) + "'"
+	return osproc.PowerShellQuote(s)
 }
 
 // PowerShellStartLine invokes the private PowerShell script with a short line.

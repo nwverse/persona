@@ -53,8 +53,7 @@ func (s *imessageSwitchStore) PutExtension(ctx context.Context, row extension.Re
 }
 
 func TestIMessageSurfaceDuringSettingsWrite(t *testing.T) {
-	needsIMessageModule(t)
-	h := newTestManager(t)
+	h := legacyIMessageManager(t)
 	store := &imessageSwitchStore{extensionStore: newExtensionStore()}
 	h.store = store
 	imessageNode(t, h, imessageConnectorAnswer)
@@ -90,7 +89,6 @@ func TestIMessageSurfaceDuringSettingsWrite(t *testing.T) {
 // A staged row whose replacement failed owns no connector. The previous
 // program may still occupy the slot but can no longer serve owner requests.
 func TestIMessageSurfaceArbitrationRejectedRegistration(t *testing.T) {
-	needsIMessageModule(t)
 	h := builtinIMessageConnectorHub(t, "")
 	before := requireOneIMessage(t, h)
 	stageOfficialIMessageRow(t, h, `{"machines":["mac"]}`)

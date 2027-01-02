@@ -190,8 +190,8 @@ func (h *Manager) guestNote(api botport.Client, m wire.ChannelMessage, key, reas
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		text, inThread := i18n.T(h.userLang(), key), m.TopicID != ""
-		if _, _, err := h.replyOrSendOpt(ctx, api, m.ChatID, m.ID, botcard.TypeText, botcard.TextContent(text),
-			feishuReplyUUIDIn(m.ID, "n", text, inThread), inThread, true); err != nil {
+		if _, _, err := botguard.ReplyOrSend(ctx, api, m.ChatID, m.ID, botcard.TypeText, botcard.TextContent(text),
+			botguard.ReplyUUID(m.ID, "n", text, inThread), inThread, true, h.logf); err != nil {
 			h.logf("bots: guest note: %v", err)
 		}
 	}

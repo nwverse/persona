@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/visualevidence"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -48,9 +49,9 @@ func newTodoImageID() string {
 }
 
 // todoImageMetadata converts stored rows to their API metadata and retains bytes only for the storeless service.
-func todoImageMetadata(todoID string, rows []db.TodoImage) ([]TodoImage, map[string][]byte) {
-	return taskapp.TodoImageMetadata(todoID, rows, func(id, mime string, w, h int, url, name string, size int) TodoImage {
-		return TodoImage{ID: id, Mime: mime, Width: w, Height: h, URL: url, Name: name, Size: size}
+func todoImageMetadata(todoID string, rows []db.TodoImage) ([]todobook.TodoImage, map[string][]byte) {
+	return taskapp.TodoImageMetadata(todoID, rows, func(id, mime string, w, h int, url, name string, size int) todobook.TodoImage {
+		return todobook.TodoImage{ID: id, Mime: mime, Width: w, Height: h, URL: url, Name: name, Size: size}
 	})
 }
 
@@ -92,7 +93,7 @@ func (s *Service) todoImageHandler(notFound func(http.ResponseWriter)) http.Hand
 
 func (s *Service) decisionImageContent(ctx context.Context, todoID, imageID string) (db.TodoImage, error) {
 	if at, index, ok := taskapp.ParseDecisionReplyImageID(imageID); ok {
-		task, exists := s.todoNow(todoID)
+		task, exists := s.book().Now(todoID)
 		policyAsk, readable, has := s.accept.Read(todoID)
 		var askPtr *acceptance.Ask
 		if has && policyAsk.AskedAt.Equal(at) {
@@ -104,7 +105,7 @@ func (s *Service) decisionImageContent(ctx context.Context, todoID, imageID stri
 		return s.tasks.replyImages.ReadOne(ctx, s.store(), todoID, taskapp.DecisionReplyAskKey(at), index)
 	}
 	at, index, validID := taskapp.ParseDecisionScreenshotID(imageID)
-	task, ok := s.todoNow(todoID)
+	task, ok := s.book().Now(todoID)
 	if !ok || !validID {
 		return db.TodoImage{}, db.ErrTodoImageNotFound
 	}
@@ -133,7 +134,7 @@ func (s *Service) decisionImageContent(ctx context.Context, todoID, imageID stri
 	return db.TodoImage{}, db.ErrTodoImageNotFound
 }
 
-func todoImageFields(m TodoImage) (string, string, int, int, string) {
+func todoImageFields(m todobook.TodoImage) (string, string, int, int, string) {
 	return m.ID, m.Mime, m.Width, m.Height, m.Name
 }
 
@@ -141,14 +142,14 @@ func (s *Service) todoImageContent(ctx context.Context, todoID, imageID string) 
 	if st, ok := s.store().(todoImageStore); ok {
 		return st.TodoImageContent(ctx, todoID, imageID)
 	}
-	t, ok := s.todoNow(todoID)
+	t, ok := s.book().Now(todoID)
 	if !ok {
 		return db.TodoImage{}, db.ErrTodoImageNotFound
 	}
 	return taskapp.LookupTodoImageInMemory(todoID, imageID, t.Images, t.ImageData, todoImageFields)
 }
 
-func (s *Service) todoImageContents(ctx context.Context, t Todo) ([]db.TodoImage, error) {
+func (s *Service) todoImageContents(ctx context.Context, t todobook.Todo) ([]db.TodoImage, error) {
 	if len(t.Images) == 0 {
 		return nil, nil
 	}
@@ -170,7 +171,7 @@ func (s *Service) toolTodoEvidenceAdd(ctx context.Context, self string, raw json
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return "", err
 	}
-	t, ok := s.todoNow(todoID)
+	t, ok := s.book().Now(todoID)
 	if !ok {
 		return "", fmt.Errorf("no task %q", todoID)
 	}

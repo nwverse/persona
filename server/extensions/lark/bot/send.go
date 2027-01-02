@@ -9,12 +9,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/extensions/lark/botcodec"
 	"github.com/nwverse/persona/server/extensions/lark/formats"
 )
 
@@ -26,6 +28,7 @@ type plannedSegment struct {
 	msgType string
 	content string // known for text/card; empty for media until uploaded
 	blob    *wire.ChannelBlob
+	images  []wire.ChannelBlob
 }
 
 // planSegments fixes the deterministic order and per-segment uuid before any platform call. The index
@@ -37,7 +40,12 @@ func (s *Service) planSegments(p wire.ChannelSendParams) ([]plannedSegment, erro
 		uuid := formats.FeishuHashedKey("cs", p.Ref, strconv.Itoa(len(segs)), kind)
 		segs = append(segs, plannedSegment{kind: kind, uuid: uuid, msgType: msgType, content: content, blob: blob})
 	}
-	if p.Ask != nil {
+	if p.Kind == "answer" && len(p.Images) > 0 && !slices.ContainsFunc(p.Images, func(b wire.ChannelBlob) bool { return !strings.HasPrefix(b.Mime, "image/") }) {
+		add("answer", "interactive", "", nil)
+		segs[0].images = p.Images
+		return segs, nil
+	}
+	if p.Ask != nil || p.Kind == "note" && (strings.HasSuffix(p.Ref, ":progress") || strings.HasSuffix(p.Ref, ":progress:replacement")) {
 		card, err := s.cfg.renderCard(p.Text, p.Ask)
 		if err != nil {
 			return nil, err
@@ -146,7 +154,7 @@ func (s *Service) sendOnce(ctx context.Context, p wire.ChannelSendParams, key st
 		return wire.ChannelSendResult{}, err
 	}
 
-	doc, rev, found, err := s.loadReceipt(ctx, key)
+	doc, found, err := s.loadReceipt(ctx, key)
 	if err != nil {
 		return wire.ChannelSendResult{}, err
 	}
@@ -179,10 +187,9 @@ func (s *Service) sendOnce(ctx context.Context, p wire.ChannelSendParams, key st
 			Ref: p.Ref, Fingerprint: fp, State: segSending, Segments: segs, At: s.cfg.now(),
 			CardText: storedCardText(p), Pair: who.Pair, Generation: who.Generation,
 		}
-		if err := s.putReceipt(ctx, key, 0, doc); err != nil {
+		if err := s.saveReceipt(ctx, key, doc, ""); err != nil {
 			return wire.ChannelSendResult{}, err
 		}
-		rev = 1 // the claim is revision 1
 	}
 
 	primaryID := ""
@@ -202,16 +209,26 @@ func (s *Service) sendOnce(ctx context.Context, p wire.ChannelSendParams, key st
 	persist := func() error {
 		doc.Segments = segs
 		doc.At = s.cfg.now()
-		if err := s.putReceipt(ctx, key, rev, doc); err != nil {
-			return err
-		}
-		rev++
-		return nil
+		return s.saveReceipt(ctx, key, doc, "")
 	}
 
 	// Phase 1: upload every media segment before sending the first message, so a later upload failure
 	// cannot leave a partially sent message batch without a known upload set.
 	for i, pl := range plans {
+		if len(pl.images) > 0 {
+			var keys []string
+			for j := range pl.images {
+				key, err := s.api().uploadBlob(ctx, plannedSegment{kind: "image", blob: &pl.images[j]})
+				if err != nil {
+					return wire.ChannelSendResult{}, err
+				}
+				keys = append(keys, key)
+			}
+			plans[i].content, err = cardWithImages(p.Text, nil, keys)
+			if err != nil {
+				return wire.ChannelSendResult{}, err
+			}
+		}
 		if pl.blob == nil || segs[i].UploadKey != "" {
 			continue
 		}
@@ -280,10 +297,8 @@ func (s *Service) sendOnce(ctx context.Context, p wire.ChannelSendParams, key st
 		if primaryID == "" {
 			// Receipt and reverse index commit together so a crash cannot leave edit without a kind.
 			doc.MessageID = mid
-			if err := s.commitReceiptAndIndex(ctx, key, rev, doc, mid); err != nil {
+			if err := s.saveReceipt(ctx, key, doc, mid); err != nil {
 				s.cfg.logf("lark bot: record receipt with index: %v", err)
-			} else {
-				rev++
 			}
 			primaryID = mid
 		} else if err := persist(); err != nil {
@@ -370,7 +385,7 @@ func (s *Service) editContent(ctx context.Context, messageID, text string) (cont
 		// The kind is unknown (older/missing receipt); never guess text and PATCH the wrong API.
 		return "", false, errors.New("cannot determine sent message kind for edit")
 	}
-	if kind == "card" {
+	if kind == "card" || kind == "answer" {
 		rendered, rerr := renderCard(text, nil)
 		if rerr != nil {
 			return "", false, rerr
@@ -418,7 +433,7 @@ func classifySendError(err error) (string, string) {
 		case pe.status >= 500 || pe.code == codeMessageBeingSent || pe.code == codePlatformInternalError:
 			return segUnknown, pe.Error()
 		case pe.status == http.StatusTooManyRequests ||
-			pe.code == 99991400 || pe.code == 230020 || pe.code == codeOpRateLimited ||
+			pe.code == botcodec.CodeRateLimited || pe.code == botcodec.CodeChatRateLimited || pe.code == codeOpRateLimited ||
 			pe.status >= 400 ||
 			(pe.status >= 200 && pe.status < 300 && pe.code != 0):
 			return segFailed, pe.Error()
@@ -442,9 +457,9 @@ func (e *platformError) Error() string {
 }
 
 const (
-	codeMessageBeingSent      = 230049
-	codeOpRateLimited         = 230429
-	codePlatformInternalError = 99991500
+	codeMessageBeingSent      = botcodec.CodeMessageBeingSent
+	codeOpRateLimited         = botcodec.CodeOpRateLimited
+	codePlatformInternalError = botcodec.CodePlatformInternalError
 )
 
 type feishuAPI struct {
@@ -561,8 +576,5 @@ func (a *feishuAPI) updateCardMessage(ctx context.Context, messageID, cardJSON s
 }
 
 func clip(s string, n int) string {
-	if n <= 0 {
-		return ""
-	}
-	return truncateUTF8Bytes(s, n)
+	return botcodec.TruncateUTF8Bytes(s, n)
 }

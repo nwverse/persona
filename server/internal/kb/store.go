@@ -412,6 +412,20 @@ type Store struct {
 	chatFactsIdx chatFactsIndex
 	sources      sourceCatalogCache
 	reads        readIndexes
+
+	// spiMu guards optional, disabled-by-default SPI hooks (spi_hooks.go). It is a leaf lock; hooks are
+	// copied under spiMu.RLock and never invoked while holding any Store lock.
+	spiMu             sync.RWMutex
+	blobCodec         BlobCodec
+	blobScope         func(kind, id, relPath string) KeyScope
+	contextBackend    ContextBackend
+	contextBackendErr func(op string, ref EntityRef, err error)
+
+	// ctxDeferMu serializes the outer-lock deferral depth and pending post-commit ContextBackend events
+	// so callbacks are never invoked while any outer Store lock (applyMu, chatMu, ingestMu, etc.) is held.
+	ctxDeferMu      sync.Mutex
+	ctxDeferDepth   int
+	ctxDeferPending []pendingContextEvent
 }
 
 // MutationVersion returns the store's monotonic write counter for cache invalidation.
@@ -445,12 +459,47 @@ func (s *Store) bumpCountsVersion() {
 
 func NewStore(dir string) (*Store, error) { return NewStoreWithEvents(dir, nil) }
 func NewStoreWithEvents(dir string, enabled func() bool) (*Store, error) {
+	return NewStoreWithOptions(dir, enabled)
+}
+
+// StoreOption configures a Store before startup recovery and read-only validation run.
+type StoreOption func(*Store)
+
+// WithBlobCodec installs an optional storage-layer envelope codec before startup recovery
+// (NewStoreWithOptions) or read-only metadata validation (OpenReadOnlyWithOptions).
+func WithBlobCodec(codec BlobCodec, scopeResolver func(kind, id, relPath string) KeyScope) StoreOption {
+	return func(s *Store) {
+		s.SetBlobCodec(codec, scopeResolver)
+	}
+}
+
+// WithContextBackend installs an optional post-commit ContextBackend before the Store is returned.
+func WithContextBackend(b ContextBackend) StoreOption {
+	return func(s *Store) {
+		s.SetContextBackend(b)
+	}
+}
+
+// WithContextBackendErrorHandler installs an optional observer for ContextBackend callback errors.
+func WithContextBackendErrorHandler(fn func(op string, ref EntityRef, err error)) StoreOption {
+	return func(s *Store) {
+		s.SetContextBackendErrorHandler(fn)
+	}
+}
+
+// NewStoreWithOptions opens a writable Store with opts applied before recording/ingest recovery runs.
+func NewStoreWithOptions(dir string, enabled func() bool, opts ...StoreOption) (*Store, error) {
 	for _, k := range []string{KindChat, KindPerson, KindProject, KindDoc, KindMeeting, KindEvent, KindRecording, KindTopic} {
 		if err := os.MkdirAll(filepath.Join(dir, k), 0o700); err != nil {
 			return nil, err
 		}
 	}
 	s := &Store{Dir: dir, RecordSourceEvents: enabled}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
 	s.configureCacheLimits()
 	if err := s.recoverRecordings(); err != nil {
 		return nil, err
@@ -583,6 +632,14 @@ func (s *Store) readMetaStrict(p string, out any) (bool, error) {
 		}
 		return false, err
 	}
+	if codec, _ := s.blobCodecConfig(); codec != nil {
+		if kind, id, file, ok := s.blobTarget(p); ok {
+			raw, err = s.openBlob(kind, id, file, raw)
+			if err != nil {
+				return false, &fs.PathError{Op: "open metadata", Path: p, Err: err}
+			}
+		}
+	}
 	if err := json.Unmarshal(raw, out); err != nil {
 		return false, &fs.PathError{Op: "decode metadata", Path: p, Err: err}
 	}
@@ -609,6 +666,10 @@ func writeFile(p string, data []byte) error {
 	if err := checkSummaryBytes(p, data); err != nil {
 		return err
 	}
+	return writeFileRaw(p, data)
+}
+
+func writeFileRaw(p string, data []byte) error {
 	dir := filepath.Dir(p)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -667,7 +728,7 @@ func (s *Store) PutChat(c *Chat) error { return s.putEntity(KindChat, c.ID, c, &
 
 func (s *Store) Person(id string) (*Person, bool) {
 	var p Person
-	ok, err := readJSON(s.path(KindPerson, id, "meta.json"), &p)
+	ok, err := s.readCodecJSON(s.path(KindPerson, id, "meta.json"), &p)
 	if !ok || err != nil {
 		return nil, false
 	}
@@ -685,7 +746,7 @@ func (s *Store) PersonStrict(id string) (*Person, bool, error) {
 		return nil, false, fmt.Errorf("invalid person id %q", id)
 	}
 	var p Person
-	ok, err := readRegularJSONStrict(s.path(KindPerson, id, "meta.json"), &p)
+	ok, err := s.readCodecJSONStrict(s.path(KindPerson, id, "meta.json"), &p)
 	if err != nil || !ok {
 		return nil, false, err
 	}
@@ -736,7 +797,7 @@ func (s *Store) PutProject(p *Project) error {
 func (s *Store) Item(kind, id string) (*Item, bool) {
 	s.itemFullReads.Add(1)
 	var it Item
-	ok, err := readJSON(filepath.Join(s.Dir, kind, SafeID(id)+".json"), &it)
+	ok, err := s.readCodecJSON(filepath.Join(s.Dir, kind, SafeID(id)+".json"), &it)
 	if !ok || err != nil {
 		return nil, false
 	}
@@ -757,7 +818,7 @@ func (s *Store) ItemStrict(kind, id string) (*Item, bool, error) {
 		return nil, false, fmt.Errorf("invalid item %q/%q", kind, id)
 	}
 	var it Item
-	ok, err := readRegularJSONStrict(filepath.Join(s.Dir, kind, SafeID(id)+".json"), &it)
+	ok, err := s.readCodecJSONStrict(filepath.Join(s.Dir, kind, SafeID(id)+".json"), &it)
 	if err != nil || !ok {
 		return nil, false, err
 	}
@@ -816,7 +877,10 @@ func (s *Store) scanIDs(kind string) ([]string, error) {
 
 // Summary is the compressed context of a chat, person or project ("" when there is none yet).
 func (s *Store) Summary(kind, id string) string {
-	raw, _ := os.ReadFile(s.path(kind, id, "summary.md"))
+	raw, ok, err := s.readSummaryBytes(kind, id)
+	if err != nil || !ok {
+		return ""
+	}
 	return string(raw)
 }
 
@@ -855,6 +919,8 @@ func (s *Store) appendProjectLog(slug string, at time.Time, source, line, opID s
 	if s.readOnly {
 		return ErrReadOnly
 	}
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.metaMu.Lock()
 	target, exists, resolveErr := s.resolveLiveProjectSlug(slug)
 	if resolveErr != nil {
@@ -944,9 +1010,11 @@ func (s *Store) scanLog(slug string, f func(line []byte) bool) {
 	if !validProjectSlug(slug) {
 		return
 	}
+	s.enterContextDefer()
 	s.lockArchive()
 	_, _ = s.settleLogLocked(slug)
 	s.unlockArchive()
+	s.leaveContextDefer()
 	stopped := false
 	visit := func(line []byte) bool {
 		if !f(line) {
@@ -1230,6 +1298,8 @@ func (s *Store) PruneBySource(now time.Time, textDays int, attachmentDays func(s
 			s.syncIndexIfExists()
 		}
 	}()
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.chatMu.Lock()
 	defer s.chatMu.Unlock()
 	s.lockArchive()
@@ -1263,6 +1333,7 @@ func (s *Store) PruneBySource(now time.Time, textDays int, attachmentDays func(s
 		_ = s.pruneReceipts(id, textCut, zone)
 		if s.pruneChatReactionRefsLocked(id, zone) {
 			refsPruned = true
+			s.notifyContextPut(KindChat, id, nil, "", false)
 		}
 		_ = s.compactLedgerDelta(id, true)
 		entries, _ := os.ReadDir(s.path(KindChat, id, "attachments"))

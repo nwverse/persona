@@ -7,7 +7,7 @@ mod bar;
 mod list;
 
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -141,7 +141,7 @@ impl Item {
 }
 
 fn validate_items(items: &[Record<Item>]) -> Result<(), &'static str> {
-    let mut ids = BTreeSet::new();
+    let mut ids = HashSet::with_capacity(items.len());
     for item in items {
         if item.id.as_str().trim().is_empty() || !ids.insert(&item.id) {
             return Err("invalid or duplicate item");

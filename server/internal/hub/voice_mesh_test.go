@@ -49,7 +49,6 @@ func startVoiceMeshHub(t *testing.T, id, name string, machines []MachineConfig, 
 		cfg:     cfg,
 		version: "test",
 		logger:  log.New(io.Discard, "", 0),
-		byID:    map[string]*Machine{},
 		clients: map[*client]struct{}{},
 	}
 	testPush(h)

@@ -13,7 +13,7 @@ import (
 var reportedDeploymentHead = lazyre.New(`(?i)(?:PR\s*(?:head|头)|commit|提交|head)\s*[:=：]?\s*([0-9a-f]{8,40})\b`) // i18n-ignore: literal Agent closeout labels.
 
 // Expand a short head only against fresh task-bound Persona PR facts, never a global Git lookup or a batch name.
-func reportedTaskDeploymentWait(t Todo, text string, now time.Time) *parkDeployment {
+func reportedTaskDeploymentWait(t todobook.Todo, text string, now time.Time) *todobook.ParkDeployment {
 	if d := todobook.ReportedDeploymentWait(text); d != nil {
 		return d
 	}

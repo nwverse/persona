@@ -10,9 +10,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -66,7 +69,7 @@ const maxRuntimeKeepSessions = 512
 func (n *Node) setKept(ids []string) bool {
 	m := map[string]bool{}
 	for _, id := range ids {
-		if validID(id) || runtimeSessionID(id) {
+		if validID(id) || runtimeowner.SessionID(id) {
 			m[id] = true
 		}
 	}
@@ -146,7 +149,7 @@ func (n *Node) scanOffline() []proto.Session {
 	n.mu.Lock()
 	forked := maps.Clone(n.forked) // "Branch to New Chat"'s copies (fork.go)
 	n.mu.Unlock()
-	unlisted := n.runtimes.unlistedTranscripts() // sessions of a runtime's own that it no longer lists (runtimeunlisted.go)
+	unlisted := n.runtimes.UnlistedTranscripts() // sessions of a runtime's own that it no longer lists (runtimeunlisted.go)
 	// The desktop app's sessions as its sidebar lists them (claudedesktop.go).
 	desktop := claudedesktop.ReadIndex(n.home)
 	desktopProjects := map[string]string{}
@@ -292,7 +295,7 @@ func (n *Node) scanOffline() []proto.Session {
 			s.SetAgentIntroduced(true)
 		}
 		n.orcaHeads.note(id, m.first, c.path) // a worker Orca dispatched (orcaworkers.go)
-		n.decorateClaudeDesktop(&s, desktop, desktopProjects)
+		n.desktopWorkspace().DecorateSession(&s, desktop, desktopProjects)
 		out = append(out, s)
 		shown[id] = true
 		counted[c.count]++
@@ -326,7 +329,7 @@ func (n *Node) codexAssistantsAtRestIn(seen map[string]bool, pass *listRound) []
 		if !ok {
 			continue
 		}
-		path := rolloutPathIn(src.Home(), src.Thread(), pass.rolloutFacts())
+		path := codexhistory.RolloutPathIn(src.Home(), src.Thread(), pass.rolloutFacts().reads())
 		if path == "" {
 			continue
 		}

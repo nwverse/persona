@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -198,7 +199,7 @@ func TestInboxVisibilityPendingDeliveryAfterQuarantineRollback(t *testing.T) {
 
 	// The failed quarantine write restores the old session and pending notes. Keep the store failing so the delivery
 	// pass reaches its own authorization check rather than being saved by a later successful quarantine.
-	h.Service.quarantineInboxVisibility(t.Context(), visibilityTestConfig())
+	h.Service.inboxAccess().Quarantine(t.Context(), visibilityTestConfig())
 	if it.VisibilityExcluded || it.Agent.SessionID == "" || len(it.Agent.Pending) == 0 {
 		t.Fatalf("test setup did not exercise rollback: excluded=%v agent=%+v", it.VisibilityExcluded, it.Agent)
 	}
@@ -259,7 +260,7 @@ func TestInboxVisibilityTriagePreviewFailsBeforeModel(t *testing.T) {
 			h.setConfig(func(c *assistantwire.InboxConfig) {
 				c.Visibility = &assistantwire.InboxVisibilityConfig{Sources: []string{tc.source}, Chats: []string{"synthetic-private"}}
 			})
-			verdicts := h.Service.InboxTriagePreview(t.Context(), assistantwire.InboxTriagePreview{Source: tc.source, Things: []connector.InboxThing{tc.thing}})
+			verdicts := h.Service.inbox.triage.Preview(t.Context(), assistantwire.InboxTriagePreview{Source: tc.source, Things: []connector.InboxThing{tc.thing}})
 			if len(verdicts) != 1 {
 				t.Fatalf("preview verdicts: %+v", verdicts)
 			}
@@ -305,14 +306,14 @@ func TestInboxVisibilityFolderPathsAndCountsExcludeMergedMembers(t *testing.T) {
 	h.Service.inbox.look().Items()[allowed.ID], h.Service.inbox.look().Items()[private.ID], h.Service.inbox.look().Items()[ordinary.ID] = allowed, private, ordinary
 	linkVisibilityTestMerge(h, memberSurvivor, visibilityTestMergeMember(memberSurvivor))
 
-	out, err := h.Service.toolInboxFolders(t.Context(), json.RawMessage(`{}`))
+	out, err := h.Service.inboxOrganizer().ToolFolders(t.Context(), json.RawMessage(`{}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(out, "SECRET-PRIVATE-FOLDER") || !strings.Contains(out, "ordinary/folder (1, 1 open)") {
 		t.Fatalf("folder paths or counts include excluded items: %s", out)
 	}
-	if err := h.Service.fileBatch(t.Context(), []string{allowed.ID}); err != nil {
+	if err := assist.FileBatch(t.Context(), h.Service.inbox.Book, organizerHost{h.Service}, []string{allowed.ID}); err != nil {
 		t.Fatal(err)
 	}
 	got := calls()
@@ -349,7 +350,7 @@ func TestInboxVisibilityQuarantineRetainsAuditAcrossReload(t *testing.T) {
 	if failed := h.Service.inbox.Save(t.Context(), h.Service.inbox.inboxRefs([]*record.InboxItem{sent, unsent})); len(failed) != 0 {
 		t.Fatalf("test setup could not save retained rows: %+v", failed)
 	}
-	h.Service.quarantineInboxVisibility(t.Context(), visibilityTestConfig())
+	h.Service.inboxAccess().Quarantine(t.Context(), visibilityTestConfig())
 
 	next := newInboxHub(t)
 	st := h.st
@@ -371,7 +372,7 @@ func TestInboxVisibilityQuarantineRetainsAuditAcrossReload(t *testing.T) {
 		t.Fatalf("reload lost the unsent suggestion: %+v", loadedUnsent.Suggestion)
 	}
 	attempt := record.SuggestionAttempt(loadedSent, 1)
-	if attempt == nil || attempt.Status != suggestionSent || attempt.Text != "Synthetic sent reply retained for audit" {
+	if attempt == nil || attempt.Status != record.SuggestionSent || attempt.Text != "Synthetic sent reply retained for audit" {
 		t.Fatalf("reload lost the sent-attempt audit: %+v", loadedSent.SuggestionAttempts)
 	}
 	if len(lark.got) != 1 {

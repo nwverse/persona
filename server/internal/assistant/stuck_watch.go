@@ -201,7 +201,7 @@ type stuckCase struct {
 	minutes            int
 }
 
-func watchStallCase(cfg watchstall.Settings, t Todo, now time.Time) (stall stuckCase, ok, maxDue bool) {
+func watchStallCase(cfg watchstall.Settings, t todobook.Todo, now time.Time) (stall stuckCase, ok, maxDue bool) {
 	p := t.Supervision.Parking() // nil-safe receiver
 	if t.DoneAt != nil || p == nil || p.Evidence == nil {
 		return stuckCase{}, false, false
@@ -217,7 +217,7 @@ func watchStallCase(cfg watchstall.Settings, t Todo, now time.Time) (stall stuck
 }
 
 // stuckHandledAt is the root name for the shared handled-at rule in stallpolicy.
-func stuckHandledAt(v *Supervision) time.Time {
+func stuckHandledAt(v *todobook.Supervision) time.Time {
 	if v == nil {
 		return time.Time{}
 	}
@@ -228,7 +228,7 @@ func stuckHandledAt(v *Supervision) time.Time {
 	return stallpolicy.HandledAt(reviewAt, v.FollowedUpAt)
 }
 
-func stuckOf(t Todo, agents []proto.Session, starting bool, progressAt, now time.Time) (stuckCase, bool) {
+func stuckOf(t todobook.Todo, agents []proto.Session, starting bool, progressAt, now time.Time) (stuckCase, bool) {
 	v := t.Supervision
 	if v == nil || t.Cancelled() {
 		return stuckCase{}, false
@@ -265,7 +265,7 @@ func stuckOf(t Todo, agents []proto.Session, starting bool, progressAt, now time
 	return stuckCase{cause: cause, since: since, key: key, minutes: minutes}, true
 }
 
-func stuckDetail(t Todo, c stuckCase, retries *startAutoRetries, agents []proto.Session, proven map[[2]string]bool) string {
+func stuckDetail(t todobook.Todo, c stuckCase, retries *startAutoRetries, agents []proto.Session, proven map[[2]string]bool) string {
 	detail := supervisequeue.StuckTaskDetail(c.cause, c.minutes, startfailure.FormatStoredReason(t.StartError), autoRetrySummary(retries))
 	if c.cause == stuckStopped {
 		if holders := taskSettleHolders(t, agents, proven, nil); holders != "" {
@@ -292,7 +292,7 @@ func (s *Service) realProgressAt(agents []proto.Session) time.Time {
 }
 
 // stuckStartQueued reports a start that is waiting or on its way. Its queue reports wait details independently.
-func (s *Service) stuckStartQueued(ctx context.Context, t Todo) bool {
+func (s *Service) stuckStartQueued(ctx context.Context, t todobook.Todo) bool {
 	if len(t.Agents) > 0 {
 		return s.taskStartInFlight(t.ID)
 	}
@@ -302,7 +302,7 @@ func (s *Service) stuckStartQueued(ctx context.Context, t Todo) bool {
 
 // stuckStart checks a no-Agent to-do against the current execution binding. A reused to-do keeps its original
 // PlanID (possibly empty), and an open plan card has no execution binding.
-func (s *Service) stuckStart(ctx context.Context, t Todo, history func(context.Context) ([]*TaskPlan, error)) (dispatchedAt time.Time, waiting bool) {
+func (s *Service) stuckStart(ctx context.Context, t todobook.Todo, history func(context.Context) ([]*TaskPlan, error)) (dispatchedAt time.Time, waiting bool) {
 	if s.taskStartInFlight(t.ID) {
 		return time.Time{}, true
 	}
@@ -336,9 +336,9 @@ func (s *Service) stuckStart(ctx context.Context, t Todo, history func(context.C
 }
 
 // A grouping to-do's deadline waits on its unfinished children unless the parent has work of its own.
-func (s *Service) stuckParentWaiting(t Todo, dispatchedAt time.Time) bool {
+func (s *Service) stuckParentWaiting(t todobook.Todo, dispatchedAt time.Time) bool {
 	return len(t.Agents) == 0 && dispatchedAt.IsZero() &&
-		slices.ContainsFunc(s.realPartOfChildren(t), func(child Todo) bool {
+		slices.ContainsFunc(s.realPartOfChildren(t), func(child todobook.Todo) bool {
 			return !child.Cancelled() && !child.ClosedForGood()
 		})
 }
@@ -356,9 +356,10 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 	}
 	lists := reads.lists
 	cfg, loc := s.settings(ctx), s.location(ctx)
-	tasks := s.todosWhere(ctx, "*", func(t *Todo) bool {
-		return t.Supervision != nil && (t.DoneAt == nil || t.FailedStart())
-	})
+	var tasks []todobook.Todo
+	if s.ensureTodosLoaded(ctx) == nil {
+		tasks = s.book().WatchableWork(ctx)
+	}
 	_, _ = loadTodoPlans(ctx, s, tasks)
 	// Only a stopped stretch needs a history fallback. Bound the extra node
 	// reads across the entire pass, independently of the normal list cache.
@@ -386,7 +387,7 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 		starting := false
 		if t.DoneAt == nil && !maxDue {
 			agents = s.taskAgentsIn(ctx, t, lists)
-			if slices.ContainsFunc(activeTodoAgents(t), func(a TodoAgent) bool { return lists[a.MachineID].err != nil }) {
+			if slices.ContainsFunc(activeTodoAgents(t), func(a todobook.TodoAgent) bool { return lists[a.MachineID].err != nil }) {
 				unread[t.ID] = true
 				continue // a machine that did not answer is not evidence of a stop
 			}
@@ -490,7 +491,7 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 }
 
 // noteFailedStartWake shares the immediate failed event with the watch's escalation backstop.
-func (s *Service) noteFailedStartWake(ctx context.Context, t Todo, now time.Time) bool {
+func (s *Service) noteFailedStartWake(ctx context.Context, t todobook.Todo, now time.Time) bool {
 	c, ok := stuckOf(t, nil, false, time.Time{}, now)
 	if !ok || c.cause != stuckFailed {
 		return true
@@ -515,7 +516,7 @@ func (s *Service) noteFailedStartWake(ctx context.Context, t Todo, now time.Time
 // stuckSignalHolds: stuck signal g still names the to-do's current stretch, and for an escalation, one its supervisor
 // has not taken up since.
 func (s *Service) stuckSignalHolds(ctx context.Context, g supervisequeue.Signal) bool {
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	if !ok || t.Supervision == nil || t.Cancelled() || t.Supervision.StateOf(t) == todobook.ReviewUserCheck {
 		return false
 	}
@@ -562,7 +563,7 @@ func (s *Service) stuckSignalHolds(ctx context.Context, g supervisequeue.Signal)
 		return holds
 	}
 	// A signal restored from the outbox can reach delivery before the first watch pass prunes the old incident.
-	t, ok = s.todoNow(g.Todo)
+	t, ok = s.book().Now(g.Todo)
 	if !ok || t.Supervision == nil || t.DoneAt != nil || t.Cancelled() || t.CancelledAt != nil {
 		return false
 	}
@@ -589,7 +590,7 @@ func (s *Service) stuckSignalHolds(ctx context.Context, g supervisequeue.Signal)
 	return !at.IsZero() && !waiting && !at.After(wokeAt)
 }
 
-func (s *Service) deadlineHeld(t Todo) bool {
+func (s *Service) deadlineHeld(t todobook.Todo) bool {
 	a, readable, has := s.accept.Read(t.ID)
 	return !readable || has && a.Open(taskFacts(t)) || t.WaitState != nil && t.WaitState.WaitingOn == "user" ||
 		taskapp.OwnerActionHeld(t.Supervision.StateOf(t)) || t.Supervision.Parking() != nil

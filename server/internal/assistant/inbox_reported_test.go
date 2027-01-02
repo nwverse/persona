@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -79,7 +80,7 @@ func TestInboxReportedOnlyDefaultsToAssistant(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := reportedLast(t, h, it)
-	if e.Kind != ChainReported || e.Via != record.ViaAssistant || e.Detail != "Requester confirmed the schedule" ||
+	if e.Kind != record.ChainReported || e.Via != record.ViaAssistant || e.Detail != "Requester confirmed the schedule" ||
 		e.Text != "Assistant says: Requester confirmed the schedule" {
 		t.Fatalf("reported step: %+v", e)
 	}
@@ -100,11 +101,11 @@ func TestInboxReportedLocalizedText(t *testing.T) {
 		want string
 	}{
 		{"en assistant", i18n.En, record.ViaAssistant, "Assistant says: Requester confirmed"},
-		{"en agent", i18n.En, ViaAgent, "Assistant says: Requester confirmed"},
+		{"en agent", i18n.En, record.ViaAgent, "Assistant says: Requester confirmed"},
 		{"zh-Hans assistant", i18n.ZhHans, record.ViaAssistant, "助手说：Requester confirmed"},
-		{"zh-Hans agent", i18n.ZhHans, ViaAgent, "助手说：Requester confirmed"},
+		{"zh-Hans agent", i18n.ZhHans, record.ViaAgent, "助手说：Requester confirmed"},
 		{"ja assistant", i18n.Ja, record.ViaAssistant, "アシスタントによると：Requester confirmed"},
-		{"ja agent", i18n.Ja, ViaAgent, "アシスタントによると：Requester confirmed"},
+		{"ja agent", i18n.Ja, record.ViaAgent, "アシスタントによると：Requester confirmed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, _, it := handledHub(t)
@@ -115,7 +116,7 @@ func TestInboxReportedLocalizedText(t *testing.T) {
 				t.Fatal(err)
 			}
 			e := reportedLast(t, h, it)
-			if e.Kind != ChainReported || e.Via != tc.by || e.Detail != "Requester confirmed" || e.Text != tc.want {
+			if e.Kind != record.ChainReported || e.Via != tc.by || e.Detail != "Requester confirmed" || e.Text != tc.want {
 				t.Fatalf("reported step: %+v, want text %q and via %q", e, tc.want, tc.by)
 			}
 		})
@@ -142,7 +143,7 @@ func TestInboxReportedNormalizesAndClipsText(t *testing.T) {
 				t.Fatal(err)
 			}
 			e := reportedLast(t, h, it)
-			if e.Kind != ChainReported || e.Detail != tc.want || e.Text != "Assistant says: "+tc.want {
+			if e.Kind != record.ChainReported || e.Detail != tc.want || e.Text != "Assistant says: "+tc.want {
 				t.Fatalf("reported step: %+v, want detail %q", e, tc.want)
 			}
 			if tc.clipped && (len([]rune(e.Detail)) != 121 || !strings.HasSuffix(e.Detail, "…")) {
@@ -159,19 +160,19 @@ func TestInboxReportedWithRecapAndNaming(t *testing.T) {
 		"recap":    "The schedule is confirmed",
 		"title":    "Schedule confirmed",
 		"summary":  "The requester confirmed Friday",
-		"reported": map[string]any{"text": "Checked with the requester", "by": ViaAgent},
+		"reported": map[string]any{"text": "Checked with the requester", "by": record.ViaAgent},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	e := reportedLast(t, h, it)
-	if e.Kind != ChainReported || e.Via != ViaAgent || e.Detail != "Checked with the requester" {
+	if e.Kind != record.ChainReported || e.Via != record.ViaAgent || e.Detail != "Checked with the requester" {
 		t.Fatalf("reported step: %+v", e)
 	}
 	h.Service.inbox.Hold()
 	recap, title, summary, titleBy := it.Recap, it.Title, it.Summary, it.TitleBy
 	h.Service.inbox.Release()
 	if recap != "The schedule is confirmed" || title != "Schedule confirmed" ||
-		summary != "The requester confirmed Friday" || titleBy != TitleByAssistant {
+		summary != "The requester confirmed Friday" || titleBy != record.TitleByAssistant {
 		t.Fatalf("recap %q, title %q, summary %q, title_by %q", recap, title, summary, titleBy)
 	}
 }
@@ -182,7 +183,7 @@ func TestInboxReportedWithKind(t *testing.T) {
 	if _, err := reportedSuggest(t, h, map[string]any{
 		"kind":     record.SuggestReply,
 		"text":     "Friday works for me",
-		"reported": map[string]any{"text": "Checked the calendar", "by": ViaAgent},
+		"reported": map[string]any{"text": "Checked the calendar", "by": record.ViaAgent},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -190,12 +191,12 @@ func TestInboxReportedWithKind(t *testing.T) {
 	reported, handling := 0, 0
 	for _, e := range chain {
 		switch e.Kind {
-		case ChainReported:
+		case record.ChainReported:
 			reported++
-			if e.Detail != "Checked the calendar" || e.Via != ViaAgent {
+			if e.Detail != "Checked the calendar" || e.Via != record.ViaAgent {
 				t.Fatalf("reported step: %+v", e)
 			}
-		case ChainHandling:
+		case record.ChainHandling:
 			handling++
 		}
 	}
@@ -226,12 +227,12 @@ func TestInboxReportedWithFollow(t *testing.T) {
 	reported, waiting := 0, 0
 	for _, e := range reportedChain(h, it) {
 		switch e.Kind {
-		case ChainReported:
+		case record.ChainReported:
 			reported++
 			if e.Detail != "Asked for the final date" || e.Via != record.ViaAssistant {
 				t.Fatalf("reported step: %+v", e)
 			}
-		case ChainWaiting:
+		case record.ChainWaiting:
 			waiting++
 		}
 	}
@@ -244,10 +245,10 @@ func TestInboxReportedWithFollow(t *testing.T) {
 func TestInboxReportedBeforeConclusionDone(t *testing.T) {
 	h, _, it := handledHub(t)
 	if _, err := reportedSuggest(t, h, map[string]any{
-		"kind":     SuggestConclusion,
+		"kind":     record.SuggestConclusion,
 		"text":     "Nothing more is needed",
 		"outcome":  "done",
-		"reported": map[string]any{"text": "Checked the final state", "by": ViaAgent},
+		"reported": map[string]any{"text": "Checked the final state", "by": record.ViaAgent},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +257,7 @@ func TestInboxReportedBeforeConclusionDone(t *testing.T) {
 		t.Fatalf("chain is too short: %+v", chain)
 	}
 	reported, concluded, done := chain[len(chain)-3], chain[len(chain)-2], chain[len(chain)-1]
-	if reported.Kind != ChainReported || reported.Via != ViaAgent || reported.Detail != "Checked the final state" ||
+	if reported.Kind != record.ChainReported || reported.Via != record.ViaAgent || reported.Detail != "Checked the final state" ||
 		concluded.Kind != record.ChainConcluded || done.Kind != record.ChainDone {
 		t.Fatalf("chain suffix: reported %+v, concluded %+v, done %+v", reported, concluded, done)
 	}
@@ -328,7 +329,7 @@ func TestInboxReportedDeduplicatesOnlyLatestText(t *testing.T) {
 	h, _, it := handledHub(t)
 	first := "Requester confirmed the schedule"
 	if _, err := reportedSuggest(t, h, map[string]any{
-		"reported": map[string]any{"text": "  Requester confirmed\nthe schedule  ", "by": ViaAgent},
+		"reported": map[string]any{"text": "  Requester confirmed\nthe schedule  ", "by": record.ViaAgent},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +341,7 @@ func TestInboxReportedDeduplicatesOnlyLatestText(t *testing.T) {
 	}
 	before := len(reportedChain(h, it))
 	if _, err := reportedSuggest(t, h, map[string]any{
-		"reported": map[string]any{"text": "\tRequester confirmed   the schedule\n", "by": ViaAgent},
+		"reported": map[string]any{"text": "\tRequester confirmed   the schedule\n", "by": record.ViaAgent},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -348,18 +349,18 @@ func TestInboxReportedDeduplicatesOnlyLatestText(t *testing.T) {
 		t.Fatalf("an identical normalized report added a chain entry: %d → %d", before, after)
 	}
 	if _, err := reportedSuggest(t, h, map[string]any{
-		"reported": map[string]any{"text": "Asked for a different date", "by": ViaAgent},
+		"reported": map[string]any{"text": "Asked for a different date", "by": record.ViaAgent},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := reportedSuggest(t, h, map[string]any{
-		"reported": map[string]any{"text": first, "by": ViaAgent},
+		"reported": map[string]any{"text": first, "by": record.ViaAgent},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	var details []string
 	for _, e := range reportedChain(h, it) {
-		if e.Kind == ChainReported {
+		if e.Kind == record.ChainReported {
 			details = append(details, e.Detail)
 		}
 	}
@@ -380,12 +381,12 @@ func TestInboxReportedFromHandoff(t *testing.T) {
 	handOff(t, h, it)
 	if _, err := mainSuggest(h, "m1", reportedJSON(t, map[string]any{
 		"item":     it.ID,
-		"reported": map[string]any{"text": "Checked the request", "by": ViaAgent},
+		"reported": map[string]any{"text": "Checked the request", "by": record.ViaAgent},
 	})); err != nil {
 		t.Fatal(err)
 	}
 	e := reportedLast(t, h, it)
-	if e.Kind != ChainReported || e.Via != ViaAgent || e.Detail != "Checked the request" {
+	if e.Kind != record.ChainReported || e.Via != record.ViaAgent || e.Detail != "Checked the request" {
 		t.Fatalf("reported step: %+v", e)
 	}
 	h.Service.inbox.Hold()
@@ -400,7 +401,7 @@ func TestInboxReportedFromHandoff(t *testing.T) {
 func TestInboxReportedListedJSON(t *testing.T) {
 	h, _, it := handledHub(t)
 	if _, err := reportedSuggest(t, h, map[string]any{
-		"reported": map[string]any{"text": "Requester confirmed", "by": ViaAgent},
+		"reported": map[string]any{"text": "Requester confirmed", "by": record.ViaAgent},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -411,7 +412,7 @@ func TestInboxReportedListedJSON(t *testing.T) {
 		t.Fatal("the listed item has no chain")
 	}
 	e := listed.Chain[len(listed.Chain)-1]
-	if e.Kind != ChainReported || e.Via != ViaAgent {
+	if e.Kind != record.ChainReported || e.Via != record.ViaAgent {
 		t.Fatalf("listed chain entry: %+v", e)
 	}
 
@@ -424,7 +425,7 @@ func TestInboxReportedListedJSON(t *testing.T) {
 		t.Fatalf("GET chain: %v", out["chain"])
 	}
 	last, ok := chain[len(chain)-1].(map[string]any)
-	if !ok || last["kind"] != ChainReported || last["via"] != ViaAgent || last["detail"] != "Requester confirmed" {
+	if !ok || last["kind"] != record.ChainReported || last["via"] != record.ViaAgent || last["detail"] != "Requester confirmed" {
 		t.Fatalf("GET chain entry: %v", chain[len(chain)-1])
 	}
 }
@@ -486,7 +487,7 @@ func TestInboxReportedWithRefusedChangeKeepsNothing(t *testing.T) {
 		t.Fatalf("a refused change added chain entries: %v", kinds)
 	}
 	for _, k := range kinds {
-		if k == ChainReported {
+		if k == record.ChainReported {
 			t.Fatalf("a refused change recorded the reported step: %v", kinds)
 		}
 	}
@@ -500,7 +501,7 @@ func TestInboxReportedTrimsBy(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if e := reportedLast(t, h, it); e.Kind != ChainReported || e.Via != ViaAgent {
+	if e := reportedLast(t, h, it); e.Kind != record.ChainReported || e.Via != record.ViaAgent {
 		t.Fatalf("reported step: %+v", e)
 	}
 	if _, err := reportedSuggest(t, h, map[string]any{
@@ -517,7 +518,7 @@ func TestInboxReportedTrimsBy(t *testing.T) {
 func TestInboxReportedDeduplicatesAcrossBy(t *testing.T) {
 	h, _, it := handledHub(t)
 	if _, err := reportedSuggest(t, h, map[string]any{
-		"reported": map[string]any{"text": "Sent the corrected quote", "by": ViaAgent},
+		"reported": map[string]any{"text": "Sent the corrected quote", "by": record.ViaAgent},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -538,17 +539,17 @@ func TestInboxReportedOnlyKeepsWaiting(t *testing.T) {
 	now := time.Now().UTC()
 	at := now.Add(4 * time.Hour)
 	h.Service.inbox.Hold()
-	h.Service.inbox.WaitForOtherSideLocked(it, &InboxFollow{Who: "张三", CheckAt: &at}, record.ViaAssistant, now, time.UTC, false)
+	h.Service.inbox.WaitForOtherSideLocked(it, &assistantwire.InboxFollow{Who: "张三", CheckAt: &at}, record.ViaAssistant, now, time.UTC, false)
 	// The look the turn came from: the conversation is looking, and its place before was waiting.
 	it.Handling.State = record.HandlingLooking
 	it.Agent.Back, it.Agent.Wake = record.HandlingWaiting, true
 	h.Service.inbox.Release()
 	if _, err := reportedSuggest(t, h, map[string]any{
-		"reported": map[string]any{"text": "Called the supplier", "by": ViaAgent},
+		"reported": map[string]any{"text": "Called the supplier", "by": record.ViaAgent},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if e := reportedLast(t, h, it); e.Kind != ChainReported || e.Detail != "Called the supplier" {
+	if e := reportedLast(t, h, it); e.Kind != record.ChainReported || e.Detail != "Called the supplier" {
 		t.Fatalf("reported step: %+v", e)
 	}
 	state, wake, back := handlingNow(h, it)

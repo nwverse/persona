@@ -42,3 +42,35 @@ func OwnFullDevice(r *http.Request) bool {
 		strings.TrimSpace(r.Header.Get(assistantwire.DeviceIDHeader)) != "" &&
 		r.Header.Get(assistantwire.ExtensionHeader) == ""
 }
+
+// OwnPersonFullDevice reports whether r was relayed by the hub for one of the owner's own
+// signed-in full devices (matching the hub's PersonHeader contract: never a hub master token,
+// pairing code, extension, read-only/answer-only device, duplicated headers, or absent headers).
+func OwnPersonFullDevice(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	role, present, valid := assistantwire.SingleRoleHeader(r)
+	if !present || !valid || role != roleFull {
+		return false
+	}
+	personCount := 0
+	for k, vals := range r.Header {
+		switch {
+		case strings.EqualFold(k, assistantwire.ExtensionHeader):
+			for _, v := range vals {
+				if strings.TrimSpace(v) != "" {
+					return false
+				}
+			}
+		case strings.EqualFold(k, assistantwire.PersonHeader):
+			for _, v := range vals {
+				if strings.TrimSpace(v) != "1" {
+					return false
+				}
+				personCount++
+			}
+		}
+	}
+	return personCount == 1
+}

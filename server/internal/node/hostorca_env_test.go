@@ -113,7 +113,7 @@ func TestOrcaNewTerminalOpensInTheFolder(t *testing.T) {
 	repoDir := mkdir(t, filepath.Join(home, "proj"))
 	sub := mkdir(t, filepath.Join(repoDir, "src", "my dir"))
 	o.SetWorktrees(orcarttest.Worktree("wt-proj", repoDir, "refs/heads/main"))
-	if _, err := n.listPanes(context.Background()); err != nil {
+	if _, err := n.browser().ListPanes(context.Background(), n.defaultKind); err != nil {
 		t.Fatal(err)
 	}
 	res, err := request(t, n, "panes.new", map[string]any{"workspace_id": "wt-proj", "cwd": sub})
@@ -166,7 +166,7 @@ func TestOrcaNewTerminalOutsideAWorktree(t *testing.T) {
 	repoDir := mkdir(t, filepath.Join(home, "proj"))
 	other := mkdir(t, filepath.Join(home, "notes"))
 	o.SetWorktrees(orcarttest.Worktree("wt-proj", repoDir, "refs/heads/main"))
-	if _, err := n.listPanes(context.Background()); err != nil {
+	if _, err := n.browser().ListPanes(context.Background(), n.defaultKind); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := request(t, n, "panes.new", map[string]any{"cwd": other}); err != nil {

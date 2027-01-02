@@ -3,6 +3,7 @@ package logicalhistory
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -39,7 +40,7 @@ type projectionTestDevices struct {
 func (d *projectionTestDevices) Canonical(id string) string { return id }
 func (d *projectionTestDevices) Sessions(machine string) ([]proto.Session, bool) {
 	rows, ok := d.byMachine[machine]
-	return rows, ok
+	return slices.Clone(rows), ok
 }
 func (d *projectionTestDevices) Session(machine, id string) (proto.Session, bool) {
 	for _, row := range d.byMachine[machine] {
@@ -248,5 +249,134 @@ func TestLogicalExecutionMachineProjection(t *testing.T) {
 	if !found || back.MachineID != "origin-mac" || back.ExecutionMachineID() != "" {
 		t.Fatalf("switched back row = (%q, exec=%q, found=%v), want empty execution_machine_id",
 			back.MachineID, back.ExecutionMachineID(), found)
+	}
+}
+
+func TestLogicalProjectionRemapsParentAgentID(t *testing.T) {
+	const (
+		logicalID       = "10000000-0000-4000-8000-000000000010"
+		retiredPhysID   = "10000000-0000-4000-8000-000000000011"
+		activePhysID    = "agy-10000000-0000-4000-8000-000000000012"
+		deletedLogical  = "10000000-0000-4000-8000-000000000020"
+		deletedPhysID   = "agy-10000000-0000-4000-8000-000000000021"
+		remoteLogical   = "10000000-0000-4000-8000-000000000030"
+		remoteActiveSeg = "agy-10000000-0000-4000-8000-000000000031"
+		sideLogicalID   = "10000000-0000-4000-8000-000000000040"
+		sideActiveSeg   = "codex-10000000-0000-4000-8000-000000000041"
+	)
+
+	sideActive := proto.Session{MachineID: "mac-book", SessionID: "side-active", Assistant: true, Status: proto.StatusIdle}
+	sideActive.SetParentAgentID(activePhysID)
+
+	sideRetired := proto.Session{MachineID: "mac-book", SessionID: "side-retired", Assistant: true, Status: proto.StatusIdle}
+	sideRetired.SetParentAgentID(retiredPhysID)
+
+	sidePromoted := proto.Session{MachineID: "mac-book", SessionID: "side-promoted", Assistant: true, Status: proto.StatusIdle}
+
+	sideOrdinary := proto.Session{MachineID: "mac-book", SessionID: "side-ordinary", Assistant: true, Status: proto.StatusIdle}
+	sideOrdinary.SetParentAgentID("ordinary-chat")
+
+	sideDeletedParent := proto.Session{MachineID: "mac-book", SessionID: "side-deleted-parent", Assistant: true, Status: proto.StatusIdle}
+	sideDeletedParent.SetParentAgentID(deletedPhysID)
+
+	sideCrossMachine := proto.Session{MachineID: "mac-book", SessionID: "side-cross-machine", Assistant: true, Status: proto.StatusIdle}
+	sideCrossMachine.SetParentAgentID(remoteActiveSeg)
+
+	sideSwitchedRow := proto.Session{MachineID: "mac-book", SessionID: sideActiveSeg, Assistant: true, Status: proto.StatusIdle}
+	sideSwitchedRow.SetParentAgentID(activePhysID)
+
+	convs := []db.LogicalConversation{
+		{
+			MachineID: "mac-book", SessionID: logicalID, Epoch: 3, Revision: 15,
+			Segments: []logwire.Segment{
+				{ID: "seg-1", Ordinal: 1, MachineID: "mac-book", SessionID: logicalID, State: "retired"},
+				{ID: "seg-2", Ordinal: 2, MachineID: "mac-book", SessionID: retiredPhysID, State: "retired"},
+				{ID: "seg-3", Ordinal: 3, MachineID: "mac-book", SessionID: activePhysID, State: "active"},
+			},
+		},
+		{
+			MachineID: "mac-book", SessionID: deletedLogical, Epoch: 2, Deleted: true,
+			Segments: []logwire.Segment{
+				{ID: "del-1", Ordinal: 1, MachineID: "mac-book", SessionID: deletedLogical, State: "retired"},
+				{ID: "del-2", Ordinal: 2, MachineID: "mac-book", SessionID: deletedPhysID, State: "active"},
+			},
+		},
+		{
+			MachineID: "other-box", SessionID: remoteLogical, Epoch: 2,
+			Segments: []logwire.Segment{
+				{ID: "rem-1", Ordinal: 1, MachineID: "other-box", SessionID: remoteLogical, State: "retired"},
+				{ID: "rem-2", Ordinal: 2, MachineID: "mac-book", SessionID: remoteActiveSeg, State: "active"},
+			},
+		},
+		{
+			MachineID: "mac-book", SessionID: sideLogicalID, Epoch: 2,
+			Segments: []logwire.Segment{
+				{ID: "sseg-1", Ordinal: 1, MachineID: "mac-book", SessionID: sideLogicalID, State: "retired"},
+				{ID: "sseg-2", Ordinal: 2, MachineID: "mac-book", SessionID: sideActiveSeg, State: "active"},
+			},
+		},
+	}
+
+	ld, c, _, phys := newProjectionTestDevices(t, convs, map[string][]proto.Session{
+		"mac-book": {
+			{MachineID: "mac-book", SessionID: activePhysID, Assistant: true, Status: proto.StatusIdle},
+			{MachineID: "mac-book", SessionID: "ordinary-chat", Assistant: true, Status: proto.StatusIdle},
+			{MachineID: "mac-book", SessionID: remoteActiveSeg, Assistant: true, Status: proto.StatusIdle},
+			sideActive,
+			sideRetired,
+			sidePromoted,
+			sideOrdinary,
+			sideDeletedParent,
+			sideCrossMachine,
+			sideSwitchedRow,
+		},
+	})
+	c.LogicalChanged()
+
+	list, ok := ld.Sessions("mac-book")
+	if !ok {
+		t.Fatal("expected Sessions(mac-book) to be known")
+	}
+	byID := map[string]proto.Session{}
+	for _, row := range list {
+		byID[row.SessionID] = row
+	}
+	wantParents := map[string]string{
+		"side-active":         logicalID,
+		"side-retired":        logicalID,
+		"side-promoted":       "",
+		"side-ordinary":       "ordinary-chat",
+		"side-deleted-parent": deletedPhysID,
+		"side-cross-machine":  remoteActiveSeg,
+		sideLogicalID:         logicalID,
+	}
+	for id, want := range wantParents {
+		row, exists := byID[id]
+		if !exists {
+			t.Fatalf("missing row %s in projected list", id)
+		}
+		if got := row.ParentAgentID(); got != want {
+			t.Errorf("Sessions()[%s].ParentAgentID() = %q, want %q", id, got, want)
+		}
+		single, found := ld.Session("mac-book", id)
+		if !found {
+			t.Fatalf("Session(mac-book, %s) not found", id)
+		}
+		if got := single.ParentAgentID(); got != want {
+			t.Errorf("Session(%s).ParentAgentID() = %q, want %q", id, got, want)
+		}
+		noDB, found := c.NodeSessionNoDB("mac-book", id)
+		if !found {
+			t.Fatalf("NodeSessionNoDB(mac-book, %s) not found", id)
+		}
+		if got := noDB.ParentAgentID(); got != want {
+			t.Errorf("NodeSessionNoDB(%s).ParentAgentID() = %q, want %q", id, got, want)
+		}
+	}
+	// Verify copy-on-write: physical backing rows keep their original Hierarchy untouched.
+	for _, row := range phys.byMachine["mac-book"] {
+		if row.SessionID == "side-active" && row.ParentAgentID() != activePhysID {
+			t.Fatalf("physical row mutated in place: got %q, want %q", row.ParentAgentID(), activePhysID)
+		}
 	}
 }

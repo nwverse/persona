@@ -1,0 +1,400 @@
+{
+  "string": [
+    {
+      "name": "permission_policy_title",
+      "value": "Permissions"
+    },
+    {
+      "name": "permission_policy_scope_intro",
+      "value": "One place for what Persona may do for you. Choose a preset or adjust each area below; nothing changes until you save, and changes that give more access ask you to confirm first."
+    },
+    {
+      "name": "permission_policy_saved_state",
+      "value": "Saved to this assistant"
+    },
+    {
+      "name": "permission_policy_unsaved",
+      "value": "Unsaved changes"
+    },
+    {
+      "name": "permission_policy_save",
+      "value": "Save changes"
+    },
+    {
+      "name": "permission_policy_discard",
+      "value": "Discard"
+    },
+    {
+      "name": "permission_policy_saved",
+      "value": "Permissions saved"
+    },
+    {
+      "name": "permission_policy_save_failed",
+      "value": "Your changes are not saved. Check the connection and try again."
+    },
+    {
+      "name": "permission_policy_confirm_required",
+      "value": "These changes give more access. Confirm to continue."
+    },
+    {
+      "name": "permission_policy_confirm_title",
+      "value": "Allow more access?"
+    },
+    {
+      "name": "permission_policy_confirm_intro",
+      "value": "These changes let Persona do more without asking each time. These protections always stay on:"
+    },
+    {
+      "name": "permission_policy_confirm_action",
+      "value": "Confirm and save"
+    },
+    {
+      "name": "permission_policy_presets_title",
+      "value": "Quick presets"
+    },
+    {
+      "name": "permission_policy_current_preset",
+      "value": "Current preset: {preset}"
+    },
+    {
+      "name": "permission_policy_preset_strict_control",
+      "value": "Strict control"
+    },
+    {
+      "name": "permission_policy_preset_strict_control_desc",
+      "value": "Persona asks before almost everything. Best when you want tight oversight."
+    },
+    {
+      "name": "permission_policy_preset_developer_velocity",
+      "value": "Developer velocity"
+    },
+    {
+      "name": "permission_policy_preset_developer_velocity_desc",
+      "value": "Persona can work in your workspace without routine prompts while high-risk changes and personal areas still ask. Recommended for everyday work."
+    },
+    {
+      "name": "permission_policy_preset_full_custody",
+      "value": "Full custody"
+    },
+    {
+      "name": "permission_policy_preset_full_custody_desc",
+      "value": "Persona handles workspace, personal, and credential tasks on your behalf with the fewest prompts. The protections below still apply."
+    },
+    {
+      "name": "permission_policy_preset_custom",
+      "value": "Custom"
+    },
+    {
+      "name": "permission_policy_preset_custom_desc",
+      "value": "A mix of settings from this page."
+    },
+    {
+      "name": "permission_policy_value_custom",
+      "value": "Set on another device"
+    },
+    {
+      "name": "permission_policy_value_custom_desc",
+      "value": "This value was chosen by a newer version of Persona. Pick an option here to replace it."
+    },
+    {
+      "name": "permission_policy_block_workspace",
+      "value": "Workspace & Device"
+    },
+    {
+      "name": "permission_policy_block_workspace_desc",
+      "value": "What Persona may do with files, commands, and your computers."
+    },
+    {
+      "name": "permission_policy_block_personal",
+      "value": "Outward & Personal Domains"
+    },
+    {
+      "name": "permission_policy_block_personal_desc",
+      "value": "Separate limits for money, health and privacy, and acting or speaking as you."
+    },
+    {
+      "name": "permission_policy_block_credentials",
+      "value": "Credentials & Sovereignty"
+    },
+    {
+      "name": "permission_policy_block_credentials_desc",
+      "value": "How far Persona may go with passwords, verification codes, device locks, and permission changes."
+    },
+    {
+      "name": "permission_policy_block_trigger",
+      "value": "Triggers & Automation"
+    },
+    {
+      "name": "permission_policy_block_trigger_desc",
+      "value": "Who can wake Persona and what scheduled or outside-triggered work may do."
+    },
+    {
+      "name": "permission_policy_workspace_label_ask_every_time",
+      "value": "Ask every time"
+    },
+    {
+      "name": "permission_policy_workspace_label_auto_edit",
+      "value": "Auto-edit workspace"
+    },
+    {
+      "name": "permission_policy_workspace_label_full_access",
+      "value": "Full access"
+    },
+    {
+      "name": "permission_policy_workspace_desc_ask_every_time",
+      "value": "Persona asks before editing files or running commands."
+    },
+    {
+      "name": "permission_policy_workspace_desc_auto_edit",
+      "value": "Persona may edit files in your workspace, but still asks before running commands and before high-risk changes."
+    },
+    {
+      "name": "permission_policy_workspace_desc_full_access",
+      "value": "Persona may edit files and run commands without routine prompts."
+    },
+    {
+      "name": "permission_policy_confirm_high_risk_label",
+      "value": "Confirm high-risk changes"
+    },
+    {
+      "name": "permission_policy_confirm_high_risk_hint",
+      "value": "Still ask before force pushes, protected branch merges, production deploys, and irreversible deletes. Only available under Full access."
+    },
+    {
+      "name": "permission_policy_personal_domain_money_spending",
+      "value": "Money & spending"
+    },
+    {
+      "name": "permission_policy_personal_domain_health_privacy",
+      "value": "Health & privacy"
+    },
+    {
+      "name": "permission_policy_personal_domain_speaking_as_owner",
+      "value": "Acting as you"
+    },
+    {
+      "name": "permission_policy_personal_label_disabled",
+      "value": "Off"
+    },
+    {
+      "name": "permission_policy_personal_label_ask_every_time",
+      "value": "Ask every time"
+    },
+    {
+      "name": "permission_policy_personal_label_auto_within_scope",
+      "value": "Auto within limits"
+    },
+    {
+      "name": "permission_policy_personal_label_full_delegation",
+      "value": "Full delegation"
+    },
+    {
+      "name": "permission_policy_personal_desc_disabled",
+      "value": "Persona never acts in this area."
+    },
+    {
+      "name": "permission_policy_personal_desc_ask_every_time",
+      "value": "Persona asks before every action in this area."
+    },
+    {
+      "name": "permission_policy_personal_desc_auto_within_scope",
+      "value": "Persona may act on its own inside the limits and allowlists set on the hub."
+    },
+    {
+      "name": "permission_policy_personal_desc_full_delegation",
+      "value": "Persona may act in this area without routine prompts."
+    },
+    {
+      "name": "permission_policy_credential_domain_passwords_login",
+      "value": "Passwords & sign-in"
+    },
+    {
+      "name": "permission_policy_credential_domain_second_factor",
+      "value": "Two-factor codes"
+    },
+    {
+      "name": "permission_policy_credential_domain_device_physical_lock",
+      "value": "Device & physical locks"
+    },
+    {
+      "name": "permission_policy_credential_domain_policy_settings_mutation",
+      "value": "Permission changes"
+    },
+    {
+      "name": "permission_policy_credential_label_disabled",
+      "value": "Off"
+    },
+    {
+      "name": "permission_policy_credential_label_owner_isolated_only",
+      "value": "You only"
+    },
+    {
+      "name": "permission_policy_credential_label_managed_vault_auto_fill",
+      "value": "Autofill from vault"
+    },
+    {
+      "name": "permission_policy_credential_label_full_delegation",
+      "value": "Full delegation"
+    },
+    {
+      "name": "permission_policy_credential_desc_disabled",
+      "value": "Persona cannot use or change this."
+    },
+    {
+      "name": "permission_policy_credential_desc_owner_isolated_only",
+      "value": "Stays in your own isolated space; Persona never acts on your behalf."
+    },
+    {
+      "name": "permission_policy_credential_desc_managed_vault_auto_fill",
+      "value": "Persona may autofill saved items from your managed vault on allowlisted targets."
+    },
+    {
+      "name": "permission_policy_credential_desc_full_delegation",
+      "value": "Persona may handle this on your behalf without routine prompts."
+    },
+    {
+      "name": "permission_policy_external_title",
+      "value": "Outside input"
+    },
+    {
+      "name": "permission_policy_external_label_ignore",
+      "value": "Ignore"
+    },
+    {
+      "name": "permission_policy_external_label_read_only_draft",
+      "value": "Drafts only"
+    },
+    {
+      "name": "permission_policy_external_label_allowlisted",
+      "value": "Allowlisted only"
+    },
+    {
+      "name": "permission_policy_external_label_full_delegation",
+      "value": "Full delegation"
+    },
+    {
+      "name": "permission_policy_external_desc_ignore",
+      "value": "Outside input never starts work."
+    },
+    {
+      "name": "permission_policy_external_desc_read_only_draft",
+      "value": "Persona may draft a reply but never sends or changes anything."
+    },
+    {
+      "name": "permission_policy_external_desc_allowlisted",
+      "value": "Only actions on your allowlist may run from outside input."
+    },
+    {
+      "name": "permission_policy_external_desc_full_delegation",
+      "value": "Outside input may run allowed work without routine prompts."
+    },
+    {
+      "name": "permission_policy_automation_title",
+      "value": "Automation rules"
+    },
+    {
+      "name": "permission_policy_automation_label_draft",
+      "value": "Drafts only"
+    },
+    {
+      "name": "permission_policy_automation_label_rule_allowlist",
+      "value": "Allowlisted rules only"
+    },
+    {
+      "name": "permission_policy_automation_label_full_delegation",
+      "value": "Full delegation"
+    },
+    {
+      "name": "permission_policy_automation_desc_draft",
+      "value": "Automation may prepare drafts but waits for you before acting."
+    },
+    {
+      "name": "permission_policy_automation_desc_rule_allowlist",
+      "value": "Only the automation rules you explicitly listed may run."
+    },
+    {
+      "name": "permission_policy_automation_desc_full_delegation",
+      "value": "Automation may run allowed work without routine prompts."
+    },
+    {
+      "name": "permission_policy_boundaries_title",
+      "value": "Always protected"
+    },
+    {
+      "name": "permission_policy_boundary_read_only",
+      "value": "Read-only access never becomes permission to make changes; escalation requests stay read-only."
+    },
+    {
+      "name": "permission_policy_boundary_irreversible",
+      "value": "Irreversible plans always need your confirmation."
+    },
+    {
+      "name": "permission_policy_boundary_credentials",
+      "value": "Passwords, sign-in, and two-factor codes always need your confirmation."
+    },
+    {
+      "name": "permission_policy_boundary_physical_lock",
+      "value": "Physical locks and device unlock always need your confirmation."
+    },
+    {
+      "name": "permission_policy_boundary_privacy_outbound",
+      "value": "Anything sent out from a private space always needs your confirmation."
+    },
+    {
+      "name": "permission_policy_scope_notes_title",
+      "value": "How this applies"
+    },
+    {
+      "name": "permission_policy_scope_global",
+      "value": "This is the global policy for every Agent and Assistant on this assistant."
+    },
+    {
+      "name": "permission_policy_scope_session",
+      "value": "Temporary per-conversation and per-session permission switches stay separate."
+    },
+    {
+      "name": "permission_policy_scope_launcher",
+      "value": "A launcher with its own default (for example Cursor) keeps a separate per-launcher setting; review it in Launchers."
+    },
+    {
+      "name": "permission_policy_scope_legacy",
+      "value": "Older apps that still save the previous permission fields stay aligned with this policy; where old values disagreed, the safer choices apply until you confirm."
+    },
+    {
+      "name": "permission_policy_migration_title",
+      "value": "Your permission settings need a quick review"
+    },
+    {
+      "name": "permission_policy_migration_mixed_body",
+      "value": "Your older settings disagreed with each other. To keep you safe, the stricter values apply until you confirm or switch to Strict control."
+    },
+    {
+      "name": "permission_policy_migration_legacy_body",
+      "value": "We translated your older permission settings into the new model. Confirm them or switch to Strict control."
+    },
+    {
+      "name": "permission_policy_migration_invalid_body",
+      "value": "Your saved permission settings could not be read, so safer defaults apply until you confirm or switch to Strict control."
+    },
+    {
+      "name": "permission_policy_migration_reconfirm",
+      "value": "Confirm these settings"
+    },
+    {
+      "name": "permission_policy_migration_downgrade",
+      "value": "Switch to Strict control"
+    },
+    {
+      "name": "permission_policy_managed_title",
+      "value": "Permissions"
+    },
+    {
+      "name": "permission_policy_managed_hint",
+      "value": "Managed in Settings → Permissions. Tap to review or change."
+    },
+    {
+      "name": "settings_copy_permission_boundary_note",
+      "value": "Copying settings copies only these five portable switches. Permission levels and the permission policy are never copied."
+    }
+  ]
+}

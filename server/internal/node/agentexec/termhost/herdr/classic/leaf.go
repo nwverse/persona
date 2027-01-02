@@ -14,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/localpath"
-	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -23,7 +22,7 @@ import (
 // errTerminalFinished marks a terminal that has ended or disappeared. The node
 // aliases its own sentinel to the parent termhost/herdr value so errors.Is stays
 // true across the package boundary.
-var errTerminalFinished = termherdr.ErrTerminalFinished
+var errTerminalFinished = host.ErrTerminalFinished
 
 // Agent kinds the classic driver recognises. Literal values mirror the node
 // constants; they stay local so this package does not import internal/node.

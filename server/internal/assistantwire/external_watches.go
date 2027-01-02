@@ -52,11 +52,13 @@ type ExternalWatchView struct {
 	Keywords         []string            `json:"keywords,omitempty"`
 	Mentions         []string            `json:"mentions,omitempty"`
 	Kinds            []string            `json:"kinds,omitempty"`
+	Tags             map[string][]string `json:"tags,omitempty"`
 	MatchSummary     string              `json:"match_summary"`
 	OnMatch          ExternalWatchAction `json:"on_match"`
 	OnMatchLabel     string              `json:"on_match_label"`
 	Instruction      string              `json:"instruction,omitempty"`
 	AckText          string              `json:"ack_text,omitempty"`
+	DebounceSeconds  int                 `json:"debounce_seconds,omitempty"`
 	CooldownSeconds  int                 `json:"cooldown_seconds,omitempty"`
 	HasTargetSession bool                `json:"has_target_session,omitempty"`
 	OneShot          bool                `json:"one_shot"`

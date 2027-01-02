@@ -16,7 +16,7 @@ func (s *Service) conversationTopicTodoOpen(ctx context.Context, todoID string) 
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return false
 	}
-	todo, ok := s.todoNow(todoID)
+	todo, ok := s.book().Now(todoID)
 	return ok && todo.MergedInto == "" && todo.CancelledAt == nil
 }
 
@@ -29,7 +29,7 @@ func (s *Service) conversationTopicTodoJourney(ctx context.Context, todoID strin
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return topicprogress.JourneyInput{}, err
 	}
-	todo, ok := s.todoNow(todoID)
+	todo, ok := s.book().Now(todoID)
 	if !ok {
 		return topicprogress.JourneyInput{}, errors.New("linked to-do not found")
 	}

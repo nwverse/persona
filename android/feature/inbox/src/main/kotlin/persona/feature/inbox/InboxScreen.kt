@@ -13,6 +13,7 @@ import androidx.compose.ui.platform.LocalResources
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcons
+import persona.core.data.ProjectionAdapters
 import persona.core.domain.inbox.InboxGroups
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -253,7 +254,9 @@ fun InboxScreen(
     val filtering = query.isNotBlank() || source.isNotEmpty() || kind.isNotEmpty() || activeFolder.isNotEmpty()
     // The bar's choices and counts over the rows as shown (an older hub's AI-twin rows In progress), and what an empty
     // choice says; the hub's day counts keep Done in it while the list holds no done item.
-    val barView = InboxBar.bar(bySection, chosen, listSettings, if (filtering) null else history.days[historyManager]?.sumOf { it.count })
+    val doneDays = if (filtering) null else history.days[historyManager]?.sumOf { it.count }
+    val barView = InboxBar.bar(bySection, chosen, listSettings, doneDays)
+    if (ProjectionAdapters.enabled) ProjectionAdapters.inbox(items, snapshot, listSettings, result, bySection, chosen, doneDays, barView)
     val offerFolded = !foldedKnown && assistant.offline == null
     // An omitted list can't tell us whether the section has rows. Keep its existing entry points without a count.
     val choices = if (offerFolded) InboxBar.CHOICES.mapNotNull { id ->

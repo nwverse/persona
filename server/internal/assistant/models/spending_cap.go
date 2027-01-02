@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"reflect"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/aiwire"
@@ -15,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/spendcap"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
+	"github.com/nwverse/persona/server/internal/workflowbudget/budgetstore"
 )
 
 // withCard tags a push's card-ledger source through the shared platform context key the assistant root reads.
@@ -99,10 +101,7 @@ func (c *Component) workflowBudgetWiring() (*workflowbudget.Controller, func(con
 		return c.workflowBudget.WorkflowBudgetController(), c.workflowBudget.OnWorkflowBudgetResumed
 	}
 	if c != nil && c.host != nil {
-		var st workflowbudget.Store
-		if raw, ok := c.host.Store().(workflowbudget.Store); ok {
-			st = raw
-		}
+		st := workflowbudget.ResolveStore(c.host.Store())
 		var dst workflowbudget.DigestStore
 		if raw, ok := c.host.Store().(workflowbudget.DigestStore); ok {
 			dst = raw
@@ -154,12 +153,38 @@ func (c *Component) workflowModelUsageObserver(ctrl *workflowbudget.Controller) 
 	}
 }
 
+func sameRawStore(a, b any) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	return ta == tb && ta.Comparable() && a == b
+}
+
 func (c *Component) spendingCapWindowStore() spendcap.WindowStore {
 	if c == nil || c.host == nil {
 		return nil
 	}
-	ws, _ := c.host.Store().(spendcap.WindowStore)
-	return ws
+	raw := c.host.Store()
+	if ws, ok := raw.(spendcap.WindowStore); ok {
+		return ws
+	}
+	c.spendCapWindowMu.Lock()
+	defer c.spendCapWindowMu.Unlock()
+	if raw == nil {
+		c.spendCapRaw, c.spendCapWindow = nil, nil
+		return nil
+	}
+	if c.spendCapWindow != nil && sameRawStore(c.spendCapRaw, raw) {
+		return c.spendCapWindow
+	}
+	bs := budgetstore.StoreOf(raw)
+	if bs == nil {
+		c.spendCapRaw, c.spendCapWindow = nil, nil
+		return nil
+	}
+	c.spendCapRaw, c.spendCapWindow = raw, bs
+	return bs
 }
 
 func (c *Component) loadSpendingCapPolicy(ctx context.Context, lim *spendcap.Limiter) {

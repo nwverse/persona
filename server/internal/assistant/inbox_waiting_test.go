@@ -22,7 +22,7 @@ import (
 // the looks, and a "say something" whose turn only updates the recap goes back to where it was.
 
 // followOf is the item's follow, under the inbox's lock (nil when it has none).
-func followOf(h *inboxHub, it *record.InboxItem) *InboxFollow {
+func followOf(h *inboxHub, it *record.InboxItem) *assistantwire.InboxFollow {
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
 	if it.Follow == nil {
@@ -79,7 +79,7 @@ func TestInboxFollowWaitsOnTheOtherSide(t *testing.T) {
 	h.Service.inbox.Hold()
 	last := it.Chain[len(it.Chain)-1]
 	h.Service.inbox.Release()
-	if last.Kind != ChainWaiting || last.Via != record.ViaAssistant || last.Detail != "等他给报价" {
+	if last.Kind != record.ChainWaiting || last.Via != record.ViaAssistant || last.Detail != "等他给报价" {
 		t.Fatalf("waiting step: %+v", last)
 	}
 	if strings.TrimSpace(last.Text) == "" || !strings.Contains(last.Text, "张三") || strings.Contains(last.Text, "{") {
@@ -332,10 +332,10 @@ func TestInboxConfirmReplyWaitsWithTheDefaultFollow(t *testing.T) {
 	kinds := chainKinds(it)
 	wait := it.Chain[len(it.Chain)-1]
 	h.Service.inbox.Release()
-	if len(kinds) < 2 || kinds[len(kinds)-2] != ChainSent || kinds[len(kinds)-1] != ChainWaiting {
+	if len(kinds) < 2 || kinds[len(kinds)-2] != record.ChainSent || kinds[len(kinds)-1] != record.ChainWaiting {
 		t.Fatalf("chain after the send: %v", kinds)
 	}
-	if wait.Via != ViaUser || strings.TrimSpace(wait.Text) == "" {
+	if wait.Via != record.ViaUser || strings.TrimSpace(wait.Text) == "" {
 		t.Fatalf("the user's waiting step: %+v", wait)
 	}
 }
@@ -368,7 +368,7 @@ func TestInboxReplyWithAConversationWaits(t *testing.T) {
 	kinds := chainKinds(it)
 	wait := it.Chain[len(it.Chain)-1]
 	h.Service.inbox.Release()
-	if len(kinds) < 2 || kinds[len(kinds)-2] != ChainSent || kinds[len(kinds)-1] != ChainWaiting || wait.Via != ViaUser {
+	if len(kinds) < 2 || kinds[len(kinds)-2] != record.ChainSent || kinds[len(kinds)-1] != record.ChainWaiting || wait.Via != record.ViaUser {
 		t.Fatalf("chain after the user's reply: %v", kinds)
 	}
 	// The conversation is told what was sent, as a notice that does not start a turn: delivered (Pending drained),
@@ -404,7 +404,7 @@ func TestInboxReplyWithAConversationWaits(t *testing.T) {
 	h.Service.inbox.Hold()
 	l := it.Listed()
 	h.Service.inbox.Release()
-	if l.Status != StatusWorking || l.DoneAt != nil {
+	if l.Status != record.StatusWorking || l.DoneAt != nil {
 		t.Fatalf("listed: status %q done %v", l.Status, l.DoneAt)
 	}
 }
@@ -490,7 +490,7 @@ func TestInboxDirectReplyRepeatRecordsOnce(t *testing.T) {
 	h.Service.inbox.Hold()
 	kinds := chainKinds(it)
 	h.Service.inbox.Release()
-	if strings.Count(strings.Join(kinds, ","), ChainSent) != 1 || strings.Count(strings.Join(kinds, ","), ChainWaiting) != 1 {
+	if strings.Count(strings.Join(kinds, ","), record.ChainSent) != 1 || strings.Count(strings.Join(kinds, ","), record.ChainWaiting) != 1 {
 		t.Fatalf("chain after the repeat: %v", kinds)
 	}
 }
@@ -531,7 +531,7 @@ func TestInboxMailWaitingRepeatRecordsOnce(t *testing.T) {
 		t.Fatalf("the mail item after its reply: open %v, %q, follow %+v", open, state, follow)
 	}
 	joined := strings.Join(kinds, ",")
-	if strings.Count(joined, ChainSent) != 1 || strings.Count(joined, ChainWaiting) != 1 {
+	if strings.Count(joined, record.ChainSent) != 1 || strings.Count(joined, record.ChainWaiting) != 1 {
 		t.Fatalf("chain after the repeat: %v", kinds)
 	}
 }
@@ -581,7 +581,7 @@ func TestInboxMailWaitingInDoubtRetryWritesTheWait(t *testing.T) {
 	if !open || state != record.HandlingWaiting || follow == nil {
 		t.Fatalf("after the retry: open %v, %q, follow %+v", open, state, follow)
 	}
-	if strings.Count(joined, ChainSent) != 1 || strings.Count(joined, ChainWaiting) != 1 {
+	if strings.Count(joined, record.ChainSent) != 1 || strings.Count(joined, record.ChainWaiting) != 1 {
 		t.Fatalf("chain after the retry: %v", kinds)
 	}
 }
@@ -601,7 +601,7 @@ func TestInboxSecondDirectReplyRefreshesTheWait(t *testing.T) {
 	h.Service.inbox.Hold()
 	kinds := chainKinds(it)
 	h.Service.inbox.Release()
-	if strings.Count(strings.Join(kinds, ","), ChainWaiting) != 2 || kinds[len(kinds)-1] != ChainWaiting {
+	if strings.Count(strings.Join(kinds, ","), record.ChainWaiting) != 2 || kinds[len(kinds)-1] != record.ChainWaiting {
 		t.Fatalf("chain after two replies: %v", kinds)
 	}
 	if state, _, _ := handlingNow(h, it); state != record.HandlingWaiting {
@@ -685,7 +685,7 @@ func TestInboxRewritingTheWaitKeepsTheLooks(t *testing.T) {
 	h, _, it := handledHub(t)
 	old := time.Now().UTC().Add(time.Hour)
 	h.Service.inbox.Hold()
-	it.Follow = &InboxFollow{Who: "张三", Next: "等他回话", CheckAt: &old, Checks: 2, Due: true}
+	it.Follow = &assistantwire.InboxFollow{Who: "张三", Next: "等他回话", CheckAt: &old, Checks: 2, Due: true}
 	it.SetHandling(record.HandlingWaiting, "", time.Now())
 	h.Service.inbox.Release()
 
@@ -740,7 +740,7 @@ func TestInboxNewMessagesClearTheLooks(t *testing.T) {
 	h, _, it := handledHub(t)
 	at := time.Now().UTC().Add(time.Hour)
 	h.Service.inbox.Hold()
-	it.Follow = &InboxFollow{Who: "张三", Next: "等他回话", CheckAt: &at, Checks: 2, Due: true}
+	it.Follow = &assistantwire.InboxFollow{Who: "张三", Next: "等他回话", CheckAt: &at, Checks: 2, Due: true}
 	it.SetHandling(record.HandlingWaiting, "", time.Now())
 	it.Last, it.Context, it.UpdatedAt = "101", "飞书私聊（张三）的新消息：\n[11-05 11:00] 张三：在吗", time.Now()
 	h.Service.inbox.Release()
@@ -844,7 +844,7 @@ func TestInboxWaitingListedAsWaiting(t *testing.T) {
 	h.Service.inbox.Hold()
 	listed := it.Listed()
 	h.Service.inbox.Release()
-	if listed.Now != NowWaiting {
-		t.Fatalf("listed now = %q, want %q", listed.Now, NowWaiting)
+	if listed.Now != record.NowWaiting {
+		t.Fatalf("listed now = %q, want %q", listed.Now, record.NowWaiting)
 	}
 }

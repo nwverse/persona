@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/senders"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxtranslate"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
@@ -153,8 +154,6 @@ func (s *Service) storedMailTranslation(ctx context.Context, ref assistantwire.I
 	return s.inbox.sources.Translation(ref, target, fingerprint)
 }
 
-type inboxExpectedSenderKey struct{}
-
 var (
 	errInboxSenderChanged       = i18n.Err("assistant-outbound.scope_changed")
 	errOutboundUpgradeTransport = errors.New("message not sent: upgrade the extension manager before using outward-message settings")
@@ -173,7 +172,7 @@ func (s *Service) ConnectorReply(ctx context.Context, source string, r connector
 		}
 		params["sender_identity"] = identity
 	}
-	if expected, _ := ctx.Value(inboxExpectedSenderKey{}).(string); expected != "" && params["sender_identity"] != expected {
+	if expected := senders.Expected(ctx); expected != "" && params["sender_identity"] != expected {
 		return false, errInboxSenderChanged
 	}
 	approval, automatic := ctx.Value(approvaldurable.OutboundApprovalKey{}).(approvaldurable.OutboundApproval)

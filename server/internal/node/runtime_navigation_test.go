@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -131,7 +132,7 @@ func TestRuntimeNavigationRejectsRewritesAndIgnoredRanges(t *testing.T) {
 			if rewrite {
 				want = proto.CodeNavigationChanged
 			}
-			if rpcCode(err) != want {
+			if runtimeextras.RPCCode(err) != want {
 				t.Fatalf("runtime returned %+v, %v, want %s", result, err, want)
 			}
 		})

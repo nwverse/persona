@@ -53,35 +53,6 @@ func ClassifyStopPaneRecheck(id, expectedPane string, stillRunning bool, curPane
 	return StopPaneGone
 }
 
-// RecheckStopPane strictly refreshes expectedPane's host after a blocking stop-provenance readback
-// and verifies session id still owns expectedPane before any terminal key is sent.
-func RecheckStopPane(
-	ctx context.Context,
-	id, expectedPane string,
-	refresh func(context.Context, string) error,
-	currentAgent func(string) (pane string, ok bool),
-	paneOccupant func(string) (hasAgent bool, owner string),
-	absentVerdict func() error,
-	changedErr func() error,
-) (proceed bool, err error) {
-	if err := refresh(ctx, expectedPane); err != nil {
-		return false, err
-	}
-	curPane, still := currentAgent(id)
-	hasAgent, owner := paneOccupant(expectedPane)
-	switch ClassifyStopPaneRecheck(id, expectedPane, still, curPane, hasAgent, owner) {
-	case StopPaneConfirmed:
-		return true, nil
-	case StopPaneChanged:
-		return false, changedErr()
-	default:
-		if lerr := absentVerdict(); lerr != nil {
-			return false, lerr
-		}
-		return false, nil
-	}
-}
-
 // ConfirmPaneGone verifies after a pane_not_found reply that neither id is running elsewhere
 // nor the old pane is present in the refreshed layout.
 func ConfirmPaneGone(

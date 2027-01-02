@@ -97,7 +97,7 @@ func TestAgentsHighlightsExternalStart(t *testing.T) {
 	}
 	// List the two starts from the node. With equal working scores, the newer external session
 	// would sort first if the projection treated both starts as the owner's own work.
-	editSessions(h.localMachine("box"), func([]proto.Session) []proto.Session { return slices.Clone(rows) })
+	editSessions(h.reg().MachineByID("box"), func([]proto.Session) []proto.Session { return slices.Clone(rows) })
 	if got, want := focusedHighlightIDs(focusedHighlights(t, mux, ownerToken)), []string{"owner", "external"}; !slices.Equal(got, want) {
 		t.Fatalf("Focused after starts = %v, want %v", got, want)
 	}

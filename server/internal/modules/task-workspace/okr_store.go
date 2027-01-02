@@ -55,6 +55,7 @@ type importFlight struct {
 // okrDirectionReader is the narrow existence/tenure boundary supplied by the selected manager. A missing port means
 // record-only discovery; a lookup failure fails closed.
 type okrDirectionReader interface {
+	Directions(context.Context) ([]modapi.WorkspaceDirection, error)
 	Direction(context.Context, modapi.WorkspaceDirectionID) (modapi.WorkspaceDirection, error)
 }
 

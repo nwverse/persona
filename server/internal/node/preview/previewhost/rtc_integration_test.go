@@ -189,7 +189,7 @@ func previewRTCSignalParams(session, tab string, epoch, generation uint64) nodep
 	return nodeproto.PreviewRTCSignal{
 		Version: nodeproto.PreviewRTCSignalVersion,
 		Kind:    nodeproto.PreviewRTCSignalCandidate,
-		Session: session, Tab: tab, Epoch: epoch, Generation: generation,
+		Session: nodeproto.PreviewSessionID(session), Tab: nodeproto.PreviewTabID(tab), Epoch: epoch, Generation: generation,
 		Candidate: &nodeproto.PreviewRTCICECandidate{
 			Candidate: "candidate:1 1 udp 2122260223 127.0.0.1 54400 typ host", SDPMid: mid, SDPMLineIndex: &idx,
 		},

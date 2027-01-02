@@ -477,11 +477,11 @@ func TestDeliveryLoopWakeDoesNotAdvanceBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var recovery channelpace.Recovery
 		loop := recovery.NewDeliveryLoop()
-		var times []time.Time
+		times := make(chan time.Time, 3)
 		start := time.Now()
 		deliver := func(context.Context) error {
 			loop.Watch("worker")
-			times = append(times, time.Now())
+			times <- time.Now()
 			if len(times) < 3 {
 				return errors.New("still warming")
 			}
@@ -510,8 +510,13 @@ func TestDeliveryLoopWakeDoesNotAdvanceBackoff(t *testing.T) {
 		default:
 			t.Fatalf("backoff jumped past 5s after wake: elapsed=%v attempts=%d", time.Since(start), len(times))
 		}
-		if len(times) != 3 || times[2].Sub(times[1]) != 5*time.Second {
-			t.Fatalf("wait after wake = %v, want 5s", times[2].Sub(times[1]))
+		if len(times) != 3 {
+			t.Fatalf("attempt 3 count = %d", len(times))
+		}
+		<-times // The first attempt preceded the wake.
+		second, third := <-times, <-times
+		if gap := third.Sub(second); gap != 5*time.Second {
+			t.Fatalf("wait after wake = %v, want 5s", gap)
 		}
 	})
 }

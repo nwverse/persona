@@ -12,7 +12,7 @@ func (n *Node) transcriptHasTrailingClaudeRefusal(id string) bool {
 	if id == "" {
 		return false
 	}
-	path := n.transcriptPath(id)
+	path := n.TranscriptPath(id)
 	if path == "" {
 		return false
 	}
@@ -27,7 +27,7 @@ func (n *Node) healClaudeRefusalTranscript(id string) (pruned bool, hasCleanTurn
 	if id == "" {
 		return false, true
 	}
-	path := n.transcriptPath(id)
+	path := n.TranscriptPath(id)
 	if path == "" {
 		return false, true
 	}

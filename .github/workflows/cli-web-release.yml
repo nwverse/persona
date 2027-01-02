@@ -34,6 +34,11 @@ on:
           - self
           - required
         default: auto
+      supersedes:
+        description: "Optional reviewed off-main stable pins (comma-separated version=full-commit; auto-detected when empty)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -100,8 +105,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          REQUESTED_SUPERSEDES: ${{ inputs.supersedes }}
         run: |
           set -euo pipefail
+          supersedes_args=()
+          if [[ -n "$REQUESTED_SUPERSEDES" ]]; then
+            supersedes_args=(--supersedes "$REQUESTED_SUPERSEDES")
+          fi
           python3 scripts/operations/release_pr.py \
             --repository "$GITHUB_REPOSITORY" \
             dispatch-plan \
@@ -110,6 +120,7 @@ jobs:
             --build "${{ steps.build.outputs.build }}" \
             --root "$GITHUB_WORKSPACE" \
             --bridge "${{ inputs.bridge }}" \
+            ${supersedes_args[@]+"${supersedes_args[@]}"} \
             --out "$RUNNER_TEMP/plan.json"
 
       - name: Verify the complete CLI/Web build from the exact source
@@ -146,15 +157,20 @@ jobs:
           done
           cp build-publish/bin/latest.json release/evidence/cli-web-latest.json
           python3 - <<'PY'
-          import json, os
+          import json, os, sys
           from pathlib import Path
+          sys.path.insert(0, 'scripts/operations')
+          import release_pr
           manifest = json.loads(Path('release/downloads/latest.json').read_text())
+          plan = json.loads(Path(os.environ['RUNNER_TEMP'], 'plan.json').read_text())
+          release_pr.verify_manifest_supersedes(manifest, plan.get('supersedes'))
           evidence = {
               'platform': 'cli-web',
               'version': os.environ['RELEASE_VERSION'],
               'build': manifest.get('build'),
               'commit': manifest.get('commit'),
               'channel': manifest.get('channel'),
+              'supersedes': manifest.get('supersedes') or [],
               'manifest': 'latest.json',
               'archives': sorted(p.name for p in Path('release/downloads').glob('*.gz')),
           }

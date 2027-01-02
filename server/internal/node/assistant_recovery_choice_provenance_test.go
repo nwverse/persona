@@ -63,7 +63,7 @@ func recoveryChoiceHeld(n *Node, from, to modelExecution) *nodeassistant.Recover
 func recoveryChoiceAllTools(n *Node, p *nodeassistant.Process) {
 	const refused = "API Error: 400 tools.3.defer_loading: Extra inputs are not permitted"
 	verdict := assistantrecovery.ClassifyFailure(true, false, false, false, false, false, "claude", refused, "", time.Time{}, time.Now(), 0, nil)
-	attempt, _ := n.recoveries().Next(&n.processes, p, nil, nodeassistant.NewFailure(refused, nil), verdict)
+	attempt, _ := n.processes.Recoveries().Next(&n.processes, p, nil, nodeassistant.NewFailure(refused, nil), verdict)
 	if !attempt.AllTools() {
 		panic("the refusal of tool search began no resend with every tool")
 	}
@@ -349,7 +349,7 @@ func TestWorkerRecoveryChoiceProvenanceRetries(t *testing.T) {
 		if got := recoveryChoiceFail(t, n, p); !nodeassistant.SameChoice(got.Execution, picked.Execution) {
 			t.Fatalf("explicit pick's first failure selected %+v, want one same-choice retry %+v", got, picked)
 		}
-		if began, ok := n.recoveries().AskedFor(recoveryChoiceProvenanceID); !ok || !nodeassistant.SameChoice(began, picked.Execution) {
+		if began, ok := n.processes.Recoveries().AskedFor(recoveryChoiceProvenanceID); !ok || !nodeassistant.SameChoice(began, picked.Execution) {
 			t.Fatalf("the new turn inherited the old chain's provenance: %+v", began)
 		}
 	})
@@ -427,7 +427,7 @@ done
 			if got := recoveryChoiceFail(t, f.n, p); !nodeassistant.SameChoice(got.Execution, tc.to.Execution) {
 				t.Fatalf("delivered exact old-fallback pick did not get its own first retry: got %+v, want %+v", got, tc.to)
 			}
-			began, ok := f.n.recoveries().AskedFor(id)
+			began, ok := f.n.processes.Recoveries().AskedFor(id)
 			if !ok || !nodeassistant.SameChoice(began, tc.to.Execution) {
 				t.Fatalf("delivered exact old-fallback pick kept conversation-wide instead of per-turn provenance: %+v", began)
 			}
@@ -485,7 +485,7 @@ done
 		f.n.processes.PutMark(f.n.recoveryRecords(), recoveryChoiceProvenanceID, recoveryChoiceRecord(f.n, false))
 		old := recoveryChoiceHeld(f.n, from, to)
 		recoveryChoiceHold(f.n, from, to, now)
-		id, err := f.n.admitAssistant(withAssistantRecovery(context.Background(), old, false), assistantMessage{id: recoveryChoiceProvenanceID, cwd: cwd, launcher: "claude", text: "older held fallback turn"}, to)
+		id, err := f.n.admitAssistant(nodeassistant.WithRecovery(context.Background(), old, false), assistantMessage{id: recoveryChoiceProvenanceID, cwd: cwd, launcher: "claude", text: "older held fallback turn"}, to)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -503,7 +503,7 @@ done
 		if got := f.proc(id); got != p || !nodeassistant.SameChoice(nowOf(got).Model.Execution, to.Execution) {
 			t.Fatalf("the newer send replaced the older busy process or rewrote its execution: %+v", got)
 		}
-		if next, ok := recoveryPicks(t, f.n, p, recoveryChoiceFailure(p), "", assistantrecovery.RecordKind); ok || f.n.recoveries().Of(id) != nil {
+		if next, ok := recoveryPicks(t, f.n, p, recoveryChoiceFailure(p), "", assistantrecovery.RecordKind); ok || f.n.processes.Recoveries().Of(id) != nil {
 			t.Fatalf("older used-up chain sent another attempt on %q instead of exhausting: %+v", next.Model, next)
 		}
 		if marker := f.n.modelRecovery(id); marker != nil && marker.ChainExhausted {
@@ -532,7 +532,7 @@ done
 			n.processes.Register(recoveryChoiceProvenanceID, "", p)
 			p.HoldTurn()
 			recoveryChoiceHold(n, from, to, now)
-			n.cancelAssistantRecovery(recoveryChoiceProvenanceID) // the ordinary newer send's takeover
+			n.seat().CancelRecovery(recoveryChoiceProvenanceID) // the ordinary newer send's takeover
 			newer := workerRecoveryChoiceExecution("primary-model", "low", "fp-newer")
 			newer = recoveryChoiceClassify(n, "claude", newer)
 			st, _ := recordtest.Get(n.state, recoveryChoiceProvenanceID)
@@ -677,7 +677,7 @@ func (n *Node) recordRecoverySwitch(id, launcher, from, probeFrom, to, reason st
 	if !n.recoveryRecords().Protected(id) {
 		return
 	}
-	began, ok := n.recoveries().AskedFor(id)
+	began, ok := n.processes.Recoveries().AskedFor(id)
 	if len(original) > 0 {
 		began, ok = original[0].Execution, true
 	}

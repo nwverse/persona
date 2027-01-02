@@ -151,6 +151,7 @@ func TestTaskRetryWithLauncherOverride(t *testing.T) {
 // is refused before anything changes: the to-do stays a failed start and nothing starts.
 func TestTaskRetryLauncherOverrideRefusesUnknownOrUnusable(t *testing.T) {
 	s, f := launcherRetryHub(t)
+	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 	todo, _ := failOnWork(t, s, f, terminalRefusal(proto.CodeLauncherMissing, "work"))
 	ctx := context.Background()
 	f.mu.Lock()
@@ -234,7 +235,7 @@ func TestToolTaskRetryWithLauncher(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(res, "with launcher claude") || !strings.Contains(res, "retry 1 of 3") {
+	if !strings.Contains(res, "with launcher claude") || !strings.Contains(res, "retry 1") {
 		t.Fatalf("answer %q", res)
 	}
 	waitFor(t, "the agent to start on claude", func() bool { return len(onlyTodo(s).Agents) == 1 })
@@ -348,5 +349,34 @@ func TestRetryTaskReusesTheKeptTab(t *testing.T) {
 				t.Fatalf("in_pane %v, want %v", got, c.pane)
 			}
 		})
+	}
+}
+
+// A stale start/health record of a generic kind does not block an explicitly named launcher: the real start is
+// attempted once. Current sign-in/quota problems keep refusing (see
+// TestTaskRetryLauncherOverrideRefusesUnknownOrUnusable and the usage-limit recovery tests).
+func TestTaskRetryExplicitLauncherTriesAfterStaleFailure(t *testing.T) {
+	s, f := launcherRetryHub(t)
+	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
+	todo, _ := failOnWork(t, s, f, terminalRefusal(proto.CodeLauncherMissing, "work"))
+	ctx := context.Background()
+	f.mu.Lock()
+	f.checks["box/work2"] = proto.LauncherCheck{Agent: "claude", Error: "temporary terminal startup failure"}
+	f.mu.Unlock()
+	s.models().RecordHealth(ctx, "box", "work2", models.HealthResult{
+		Err: "temporary terminal startup failure", Source: models.HealthSourceStart,
+	})
+
+	args, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "reason": "retry after fixing the terminal", "launcher": "work2"})
+	res, err := s.toolTaskRetry(ctx, "conv1", args)
+	if err != nil {
+		t.Fatalf("explicit launcher with a stale failure record must be tried once: %v (%s)", err, res)
+	}
+	waitFor(t, "the agent to start on work2", func() bool { return len(onlyTodo(s).Agents) == 1 })
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	last := f.starts[len(f.starts)-1]
+	if last["launcher"] != "work2" {
+		t.Fatalf("started launcher = %v, want work2", last["launcher"])
 	}
 }

@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"maps"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -21,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -61,24 +61,19 @@ func archiveRecords(tb testing.TB, s *Service, n int, at time.Time) {
 		return
 	}
 	ctx := context.Background()
-	b := &s.agentArchives
-	if err := b.lock(ctx); err != nil {
+	var next map[string]archiveread.Record
+	if _, err := s.store().Setting(ctx, agentarchive.SettingKey, &next); err != nil {
 		tb.Fatal(err)
 	}
-	defer b.unlock()
-	if err := s.loadAgentArchivesLocked(ctx); err != nil {
-		tb.Fatal(err)
-	}
-	next := maps.Clone(b.records)
 	if next == nil {
-		next = map[string]agentArchive{}
+		next = map[string]archiveread.Record{}
 	}
 	for i := range n {
 		row := proto.Session{MachineID: "mac", SessionID: fmt.Sprintf("gone-%05d", i), Agent: "claude", Cwd: "/code/example",
 			Title: "Fix the login page crash", LastText: strings.Repeat("Example result. ", 12), UpdatedAt: at}
-		next[runtimeListID("mac", row.SessionID)] = agentArchive{Session: archiveread.KeepSession(archiveread.Snapshot(row)), Archived: true, ChangedAt: at}
+		next[archiveread.RuntimeListID("mac", row.SessionID)] = archiveread.Record{Session: archiveread.KeepSession(archiveread.Snapshot(row)), Archived: true, ChangedAt: at}
 	}
-	if err := s.saveAgentArchivesLocked(ctx, next); err != nil {
+	if err := s.store().PutSetting(ctx, agentarchive.SettingKey, next); err != nil {
 		tb.Fatal(err)
 	}
 }
@@ -170,30 +165,22 @@ func readsGoldenFleet(t *testing.T) *Service {
 	s.devs.(*fleetDevs).setSessions("mac", list)
 	ctx := context.Background()
 	s.agentPrefs().LoadPromoted(ctx) // as at startup: an unread worker read before it starts a background pass
-	b := &s.agentArchives
-	if err := b.lock(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.loadAgentArchivesLocked(ctx); err != nil {
-		t.Fatal(err)
-	}
-	rec := func(sess proto.Session, archived bool) agentArchive {
+	rec := func(sess proto.Session, archived bool) archiveread.Record {
 		sess.MachineID = "mac"
-		return agentArchive{Session: archiveread.KeepSession(archiveread.Snapshot(sess)), Archived: archived, ChangedAt: at.Add(-time.Hour)}
+		return archiveread.Record{Session: archiveread.KeepSession(archiveread.Snapshot(sess)), Archived: archived, ChangedAt: at.Add(-time.Hour)}
 	}
-	next := map[string]agentArchive{
-		runtimeListID("mac", "archived-listed"): rec(list[3], true),
-		runtimeListID("mac", "gone-archived"): rec(proto.Session{SessionID: "gone-archived", Agent: "claude",
+	next := map[string]archiveread.Record{
+		archiveread.RuntimeListID("mac", "archived-listed"): rec(list[3], true),
+		archiveread.RuntimeListID("mac", "gone-archived"): rec(proto.Session{SessionID: "gone-archived", Agent: "claude",
 			Cwd: "/code/old", Title: "Gone", UpdatedAt: at.Add(-72 * time.Hour)}, true),
-		runtimeListID("mac", "gone-restored"): rec(proto.Session{SessionID: "gone-restored", Agent: "codex",
+		archiveread.RuntimeListID("mac", "gone-restored"): rec(proto.Session{SessionID: "gone-restored", Agent: "codex",
 			Cwd: "/code/app", Title: "Restored", ParentSessionID: "plain", UpdatedAt: at.Add(-72 * time.Hour)}, false),
 	}
 	other := proto.Session{MachineID: "other", SessionID: "elsewhere", Agent: "claude", Title: "Another machine's", UpdatedAt: at}
-	next[runtimeListID("other", "elsewhere")] = agentArchive{Session: archiveread.KeepSession(archiveread.Snapshot(other)), Archived: true, ChangedAt: at}
-	if err := s.saveAgentArchivesLocked(ctx, next); err != nil {
+	next[archiveread.RuntimeListID("other", "elsewhere")] = archiveread.Record{Session: archiveread.KeepSession(archiveread.Snapshot(other)), Archived: true, ChangedAt: at}
+	if err := s.store().PutSetting(ctx, agentarchive.SettingKey, next); err != nil {
 		t.Fatal(err)
 	}
-	b.unlock()
 	s.publishListAtArchiveMark("mac") // separate reads of the same row share the published time
 	return s
 }

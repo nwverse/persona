@@ -142,14 +142,32 @@ struct AssistantTopBar: View {
         return shellPlacements.namesRunHistoryInDetails
     }
 
-    private func headerVisibility(_ action: ConversationHeaderPlacement) -> UIPlacementVisibility? {
-        // The trial has no separate New Chat shortcut. Move its existing action into More on this
-        // compact header only. Do not write a new placement or bring back a hidden item.
-        let placements = shellPlacements
-        if action == .newChat, usesPhoneChatHeader, placements.effectiveHeaderVisibility(action) == .pinned {
+    nonisolated static func resolvedHeaderVisibility(
+        _ action: ConversationHeaderPlacement,
+        placements: AppleShellPlacements,
+        usesPhoneChatHeader: Bool,
+        usesCompactFloatingTopBar: Bool,
+        newChatInSidebar: Bool = false
+    ) -> UIPlacementVisibility? {
+        // Phone Chats and Compact Floating top chrome have no separate direct New Chat shortcut.
+        // Move an existing pinned New Chat action into More on these compact headers only,
+        // without writing a new placement or bringing back a hidden item.
+        if action == .newChat,
+           usesPhoneChatHeader || (usesCompactFloatingTopBar && !newChatInSidebar),
+           placements.effectiveHeaderVisibility(action) == .pinned {
             return .more
         }
         return placements.headerVisibility(action)
+    }
+
+    private func headerVisibility(_ action: ConversationHeaderPlacement) -> UIPlacementVisibility? {
+        Self.resolvedHeaderVisibility(
+            action,
+            placements: shellPlacements,
+            usesPhoneChatHeader: usesPhoneChatHeader,
+            usesCompactFloatingTopBar: usesCompactFloatingTopBar,
+            newChatInSidebar: newChatInSidebar
+        )
     }
     #endif
 
