@@ -62,6 +62,7 @@ import persona.core.domain.answer.*
 import persona.core.domain.plainMarkdown
 import persona.core.domain.tasks.SessionReviewPresentation
 import persona.core.domain.views.AssistantFences
+import persona.feature.chat.policy.ApprovalPolicy
 import java.time.Duration
 import java.time.Instant
 import kotlinx.coroutines.delay
@@ -611,11 +612,7 @@ internal fun InteractionForm(
                     if (onTerminal != null) RequestExpiry.terminalLabel.text() else stringResource(R.string.chat_request_terminal_help),
                     { password = ""; if (onTerminal != null) onTerminal() else terminalHelp = true },
                 )
-                if (!interaction.noHandBack && ApprovalPolicy.actions(AnswerEntry.Conversation, interaction.kind, false).also {
-                    if (persona.core.data.ProjectionAdapters.enabled) {
-                        persona.core.data.ProjectionAdapters.approvalPolicy(AnswerEntry.Conversation, interaction.kind, false, it)
-                    }
-                }.any { it.id == ApprovalAction.Dismiss }) {
+                if (!interaction.noHandBack && ApprovalPolicy.actions(AnswerEntry.Conversation, interaction.kind, false).any { it.id == ApprovalAction.Dismiss }) {
                     LeaveToComputerButton(
                         enabled = enabled(AnswerAction.Dismiss),
                         onClick = { act(AnswerAction.Dismiss) },

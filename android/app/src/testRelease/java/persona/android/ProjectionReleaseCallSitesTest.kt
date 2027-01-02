@@ -74,6 +74,7 @@ class ProjectionReleaseCallSitesTest {
                     "persona/core/data/ShadowSessionActions", "persona/core/data/ShadowSessionInfoAdapter",
                     "persona/core/data/ShadowAgentBotsAdapter", "persona/core/data/ShadowPassedUpCardsAdapter",
                     "persona/core/data/ShadowDueGroupsAdapter", "persona/core/data/ShadowDueTasks", "observePersonalDue",
+                    "persona/feature/chat/policy/ApprovalPolicy",
                     "persona/core/data/ShadowApprovalPolicyAdapter", "persona/core/data/ShadowTodoWritesAdapter",
                     "persona/core/data/ShadowTokenCountAdapter", "projectApprovalPolicy", "projectTodoWrites", "projectTokenCount",
                     "projectAgentBots", "projectPassedUpCards", "projectDueGroups", "taskskernel/DueProjectionsKt",
