@@ -487,11 +487,23 @@ func TestStandingAutoPromoteSwitch(t *testing.T) {
 // #20694: write_policies in persona-extension.json equal the connector initialize manifest, name only rulebook
 // write actions the connector serves with a top-level string `rulebook` argument, and pass the hub's name checks.
 func TestWritePoliciesMatchInitializeManifest(t *testing.T) {
+	type managedLedger struct {
+		Type                 string   `json:"type"`
+		AllowedCallerRoles   []string `json:"allowed_caller_roles"`
+		AllowedResources     []string `json:"allowed_resources"`
+		EntriesArg           string   `json:"entries_arg"`
+		UndoArg              string   `json:"undo_arg"`
+		EntryForbiddenFields []string `json:"entry_forbidden_fields"`
+		MaxEntriesPerCall    int      `json:"max_entries_per_call"`
+		RollingWindowSeconds int      `json:"rolling_window_seconds"`
+		RollingMaxEntries    int      `json:"rolling_max_entries"`
+	}
 	type policy struct {
-		Action      string `json:"action"`
-		Reversible  bool   `json:"reversible"`
-		ResourceArg string `json:"resource_arg"`
-		Ledger      string `json:"ledger"`
+		Action        string         `json:"action"`
+		Reversible    bool           `json:"reversible"`
+		ResourceArg   string         `json:"resource_arg"`
+		Ledger        string         `json:"ledger"`
+		ManagedLedger *managedLedger `json:"managed_ledger"`
 	}
 	type connector struct {
 		ID            string   `json:"id"`

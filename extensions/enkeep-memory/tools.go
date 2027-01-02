@@ -289,7 +289,7 @@ func listed(list []tool, name string) bool {
 	return slices.ContainsFunc(list, func(t tool) bool { return t.Name == name })
 }
 
-const callerRolesWireKey = "caller_roles" // placeholder until platform freezes outer role wire key
+const callerRolesWireKey = "caller_roles"
 
 func decodeCallerRoles(raw json.RawMessage) (roles []string) {
 	var env map[string]json.RawMessage
@@ -307,6 +307,7 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 		RequestID      string          `json:"request_id"`
 		ConversationID string          `json:"conversation_id"`
 		CallerSession  string          `json:"caller_session"`
+		TurnSource     string          `json:"turn_source"`
 	}
 	if len(raw) > 0 {
 		dec := json.NewDecoder(bytes.NewReader(raw))
@@ -340,7 +341,7 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 		if !listed(writeTools, in.Name) {
 			return nil, &ext.Error{Code: "invalid", Message: "unknown action " + in.Name}
 		}
-		summary, err := a.describe(in.Name, in.Args, decodeCallerRoles(raw)...)
+		summary, err := a.describeWithSource(in.Name, in.Args, in.TurnSource, decodeCallerRoles(raw)...)
 		if err != nil {
 			return nil, &ext.Error{Code: "invalid", Message: err.Error()}
 		}
@@ -356,12 +357,21 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 			callerSession = strings.TrimSpace(in.CallerSession)
 		}
 		text, err := a.doOnce(ctx, in.RequestID, func() (string, error) {
-			return a.callToolWithMeta(ctx, in.Name, in.Args, in.RequestID, callerSession, decodeCallerRoles(raw)...)
+			return a.callToolWithMeta(ctx, in.Name, in.Args, in.RequestID, callerSession, in.TurnSource, decodeCallerRoles(raw)...)
 		})
 		if err != nil {
 			return nil, &ext.Error{Code: "invalid", Message: err.Error()}
 		}
-		return map[string]any{"text": text}, nil
+		out := map[string]any{"text": text}
+		if in.Name == "enkeep_correction_decide" {
+			var res struct {
+				OpID string `json:"op_id"`
+			}
+			if json.Unmarshal([]byte(text), &res) == nil && res.OpID != "" {
+				out["op_id"] = res.OpID
+			}
+		}
+		return out, nil
 	}
 	return nil, ext.UnknownMethod("connector." + method)
 }
@@ -417,6 +427,10 @@ func (a *app) doOnce(ctx context.Context, id string, run func() (string, error))
 // snapshot (no network, never the store's lock: a run holds it for tens of minutes). An error refuses the call before
 // the user is asked.
 func (a *app) describe(name string, raw json.RawMessage, callerRoles ...string) (string, error) {
+	return a.describeWithSource(name, raw, "", callerRoles...)
+}
+
+func (a *app) describeWithSource(name string, raw json.RawMessage, turnSource string, callerRoles ...string) (string, error) {
 	switch name {
 	case "enkeep_rerun":
 		var in struct {
@@ -526,7 +540,7 @@ func (a *app) describe(name string, raw json.RawMessage, callerRoles ...string) 
 		}
 		return "enkeep 记忆：把 " + period + " 的周报重新推送到你的手机（短摘要，全文在插件页「定期总览」）。", nil
 	case "enkeep_correction_decide":
-		in, err := parseDispositionCall(raw, callerRoles)
+		in, err := parseDispositionCall(raw, callerRoles, turnSource)
 		if err != nil {
 			return "", err
 		}
@@ -640,10 +654,10 @@ func strictDecode(raw json.RawMessage, out any) error {
 }
 
 func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (string, error) {
-	return a.callToolWithMeta(ctx, name, raw, "", "")
+	return a.callToolWithMeta(ctx, name, raw, "", "", "")
 }
 
-func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMessage, requestID, callerSession string, callerRoles ...string) (string, error) {
+func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMessage, requestID, callerSession, turnSource string, callerRoles ...string) (string, error) {
 	switch name {
 	case "enkeep_rule_list":
 		return a.ruleListTool(ctx, raw)
@@ -662,7 +676,7 @@ func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMes
 	case "enkeep_mark_wrong":
 		return a.markWrongTool(ctx, raw)
 	case "enkeep_correction_decide":
-		return a.dispositionWriteTool(ctx, raw, callerRoles)
+		return a.dispositionWriteTool(ctx, raw, callerRoles, turnSource)
 	case "enkeep_people_manage":
 		return a.peopleManageTool(ctx, raw)
 	case "enkeep_seed_import", "enkeep_seed_preview":

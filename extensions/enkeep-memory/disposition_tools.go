@@ -65,7 +65,7 @@ type dispositionArgs struct {
 	Decisions []dispositionDecision `json:"decisions"`
 }
 
-func parseDispositionCall(raw json.RawMessage, roles []string) (dispositionArgs, error) {
+func parseDispositionCall(raw json.RawMessage, roles []string, turnSource string) (dispositionArgs, error) {
 	var in dispositionArgs
 	if err := strictDecode(raw, &in); err != nil {
 		return in, err
@@ -78,6 +78,11 @@ func parseDispositionCall(raw json.RawMessage, roles []string) (dispositionArgs,
 	}
 	if (in.UndoOpID == "") == (len(in.Decisions) == 0) {
 		return in, errors.New("pass either undo_op_id or decisions")
+	}
+	if turnSource == "scheduled" && slices.ContainsFunc(in.Decisions, func(d dispositionDecision) bool {
+		return d.Destination != "" || d.Landed != "" || d.Target != ""
+	}) {
+		return in, errors.New("scheduled enkeep_correction_decide cannot set destination, landed, or target")
 	}
 	return in, nil
 }
@@ -634,8 +639,8 @@ func (a *app) registerDispositions(opID, at string, ds []dispositionDecision, li
 	return nil
 }
 
-func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage, callerRoles []string) (string, error) {
-	in, err := parseDispositionCall(raw, callerRoles)
+func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage, callerRoles []string, turnSource string) (string, error) {
+	in, err := parseDispositionCall(raw, callerRoles, turnSource)
 	if err != nil {
 		return "", err
 	}

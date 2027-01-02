@@ -12,7 +12,7 @@
     "memory"
   ],
   "engines": {
-    "persona": ">=202612020820",
+    "persona": ">=202701030000",
     "extension_protocol": 1
   },
   "runtime": {
