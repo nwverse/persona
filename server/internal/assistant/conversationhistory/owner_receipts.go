@@ -319,7 +319,7 @@ func (r OwnerReceipts) Matches(it proto.Item, allowFirstTurn bool) bool {
 			return true
 		}
 	}
-	if len(r.itemMatchRows(it, false, false)) > 0 {
+	if len(r.itemMatchRows(it, true, false)) > 0 {
 		return true
 	}
 	if allowFirstTurn && it.ClientMsgID == "" && r.hasFirstTurn {

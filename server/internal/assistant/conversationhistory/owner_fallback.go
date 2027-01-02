@@ -122,7 +122,7 @@ func (b *ReceiptBatch) exactMatch(it proto.Item, allowFirstTurn bool, origin ass
 		b.occupied[ri] = true
 		matched = true
 	}
-	for _, ri := range b.receipts.itemMatchRows(it, false, false) {
+	for _, ri := range b.receipts.itemMatchRows(it, true, false) {
 		b.occupied[ri] = true
 		matched = true
 	}
@@ -209,9 +209,10 @@ func (b *ReceiptBatch) Claim(ctx context.Context, store any) {
 	// different segments are not conflated.
 	stemCount := map[string]int{}
 	for _, ob := range b.obs {
-		// Count only eligible text candidates: image/non-text blocks from the same send (e.g. u1#media0) share the
-		// stem but are not separate coalesced text sends and must not suppress the claim.
-		if !ob.candidate {
+		// Count every user-text part sharing a scoped stem, including parts that already matched precisely or are
+		// truncated (candidate=false): coalesced sends are distinguished by #parts, and excluding those parts would
+		// let a remaining candidate bind the shared stem. Non-text media blocks are not sends and are excluded.
+		if ob.it.Role != "user" || ob.it.Kind != proto.KindText {
 			continue
 		}
 		if key := scopedStemKey(ob.it); key != "" {
