@@ -82,7 +82,7 @@ func (h *Manager) callMCPWrite(ctx context.Context, by asker, t offeredTool, arg
 	approvedArgs := slices.Clone(args)
 	approvedPayloadHash := mcpWritePayloadHash(string(t.ext.Record.ID), name, approvedArgs)
 	params := wire.MCPToolCallParams{Contribution: t.item.ID, Args: wire.MCPToolArguments(slices.Clone(approvedArgs))}
-	attachMCPToolCallContext(ctx, &params)
+	attachMCPToolCallContext(ctx, &params, true)
 
 	// Describe the action before any card is shown. A describe failure or a blank summary refuses the write and puts
 	// no card up, so the owner is never asked to approve an unknown action.
@@ -324,14 +324,13 @@ func verifyMCPWritePayloadHash(extID, toolName, approvedHash string, sentArgs js
 
 // attachMCPToolCallContext copies the calling conversation's context onto an mcp_tools.call/describe params, as
 // callMCPTool does for assistant calls, so the program can apply the same scene rules.
-func attachMCPToolCallContext(ctx context.Context, params *wire.MCPToolCallParams) {
-	cc, ok := connector.CallContextOf(ctx)
-	if !ok {
-		return
+func attachMCPToolCallContext(ctx context.Context, params *wire.MCPToolCallParams, assistant bool) {
+	if cc, ok := connector.CallContextOf(ctx); ok {
+		connector.SetCallerScene(&params.CallerScene, cc.CallerScene)
+		if assistant {
+			params.Categories, params.ConversationID, params.OriginDeviceID = cc.Categories, wire.ConnectorConversationID(cc.ConversationID), wire.ConnectorOriginDeviceID(cc.OriginDeviceID)
+		}
 	}
-	params.Categories = cc.Categories
-	params.ConversationID = wire.ConnectorConversationID(cc.ConversationID)
-	params.OriginDeviceID = wire.ConnectorOriginDeviceID(cc.OriginDeviceID)
 }
 
 // attachMCPWriteDoContext copies the snapshot of the original calling conversation's context onto do params. The
@@ -342,9 +341,9 @@ func attachMCPWriteDoContext(cc connector.CallContext, ok bool, params *wire.MCP
 	if !ok {
 		return
 	}
-	params.Categories = slices.Clone(cc.Categories)
-	params.ConversationID = wire.ConnectorConversationID(cc.ConversationID)
+	params.Categories, params.ConversationID = slices.Clone(cc.Categories), wire.ConnectorConversationID(cc.ConversationID)
 	params.OriginDeviceID = wire.ConnectorOriginDeviceID(cc.OriginDeviceID)
+	connector.SetCallerScene(&params.CallerScene, cc.CallerScene)
 }
 
 // recheckMCPWriteOffer is the Apply-time recheck approval.Operation requires immediately before changing anything.

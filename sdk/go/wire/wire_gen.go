@@ -7256,6 +7256,9 @@ type ConnectorCallParams struct {
 	// the turn did not come from a paired user device (scheduled task, channel, extension, or older hub). Set
 	// exclusively by the hub from verified credentials.
 	OriginDeviceID ConnectorOriginDeviceID `json:"origin_device_id,omitempty"`
+	// The hub-authenticated memory scene of the calling conversation. Set only by the hub from verified session
+	// ownership, never from model arguments; absent when no memory scene is resolved.
+	CallerScene MemoryCallerScene `json:"caller_scene,omitempty"`
 }
 
 // ConnectorCallResult: tools.call and actions.do.
@@ -7431,6 +7434,9 @@ type ConnectorDoParams struct {
 	// the turn did not come from a paired user device (scheduled task, channel, extension, or older hub). Set
 	// exclusively by the hub from verified credentials.
 	OriginDeviceID ConnectorOriginDeviceID `json:"origin_device_id,omitempty"`
+	// The hub-authenticated memory scene of the calling conversation. Set only by the hub from verified session
+	// ownership, never from model arguments; absent when no memory scene is resolved.
+	CallerScene MemoryCallerScene `json:"caller_scene,omitempty"`
 }
 
 // ConnectorRecallParams: recall: take back a message the connector's program sent in the user's name, which the
@@ -11770,9 +11776,9 @@ type AssistantConversation struct {
 	// The non-main space slug for a space conversation; omitted for the main conversation and direction-leader
 	// conversations, whose space is empty even when they plan work for a space.
 	Space string `json:"space,omitempty"`
-	// The Hub-resolved memory domain of space (work, life, health, or general): explicit domain when set, health for the
-	// built-in health space, and work for other named spaces; omitted for the main conversation, for direction-leader
-	// conversations, or on older hubs.
+	// The Hub-resolved memory domain of space (work, life, health, or general): explicit domain when set, and health for
+	// the built-in health space; omitted when space has no explicit domain, for the main conversation, for
+	// direction-leader conversations, or on older hubs.
 	SpaceDomain string `json:"space_domain,omitempty"`
 	// The bound knowledge-base project slug of a direction-leader conversation; omitted for the main conversation and
 	// ordinary conversations without that binding.
@@ -11819,8 +11825,9 @@ type AssistantSessionPlace struct {
 	// The non-main space slug; omitted for the main conversation and direction-leader conversations, whose space is
 	// empty.
 	Space string `json:"space,omitempty"`
-	// The Hub-resolved memory domain of space (work, life, health, or general): explicit domain when set, health for the
-	// built-in health space, and work for other named spaces; omitted when space is empty, not found, or on older hubs.
+	// The Hub-resolved memory domain of space (work, life, health, or general): explicit domain when set, and health for
+	// the built-in health space; omitted when space has no explicit domain, when space is empty, not found, or on older
+	// hubs.
 	SpaceDomain string `json:"space_domain,omitempty"`
 	// The bound knowledge-base project slug of a direction-leader conversation.
 	Project string `json:"project,omitempty"`
@@ -14775,7 +14782,9 @@ type MemoryTensionBriefParams struct {
 	IsOwnerPrivateSpace bool                 `json:"is_owner_private_space,omitempty"`
 	// The authoritative platform caller scene controlling access to life and health memories.
 	CallerScene MemoryCallerScene `json:"caller_scene,omitempty"`
-	Projects    []string          `json:"projects,omitempty"`
+	// Optional explicit privacy tiers granted when caller_scene is third_party_ext; ignored for other scenes.
+	AuthorizedTiers []string `json:"authorized_tiers,omitempty"`
+	Projects        []string `json:"projects,omitempty"`
 	// The current question or fork, not an entire conversation transcript.
 	CurrentFork         string                     `json:"current_fork"`
 	TensionPoles        []string                   `json:"tension_poles,omitempty"`
@@ -16570,6 +16579,9 @@ type MCPToolCallParams struct {
 	Categories     []string                `json:"categories,omitempty"`
 	ConversationID ConnectorConversationID `json:"conversation_id,omitempty"`
 	OriginDeviceID ConnectorOriginDeviceID `json:"origin_device_id,omitempty"`
+	// The hub-authenticated memory scene of the calling conversation. Set only by the platform from verified session
+	// ownership, never from the model arguments; absent when the caller has no resolved memory scene.
+	CallerScene MemoryCallerScene `json:"caller_scene,omitempty"`
 }
 
 // MCPToolDoParams: mcp_tools.do: the same fields as MCPToolCallParams plus request_id, the hub's id for this approved
@@ -16584,6 +16596,9 @@ type MCPToolDoParams struct {
 	Categories     []string                `json:"categories,omitempty"`
 	ConversationID ConnectorConversationID `json:"conversation_id,omitempty"`
 	OriginDeviceID ConnectorOriginDeviceID `json:"origin_device_id,omitempty"`
+	// The hub-authenticated memory scene of the calling conversation. Set only by the platform from verified session
+	// ownership, never from the model arguments; absent when the caller has no resolved memory scene.
+	CallerScene MemoryCallerScene `json:"caller_scene,omitempty"`
 }
 
 // MCPToolCallResult: the answer of mcp_tools.call and mcp_tools.do.

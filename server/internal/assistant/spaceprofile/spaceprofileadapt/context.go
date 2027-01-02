@@ -30,17 +30,11 @@ func AnchorSpace(slug, title, dirName string, c assistantwire.TrackKindConfig, a
 }
 
 // Context resolves a track's effective policy after kind and per-space overrides.
-// Explicit config_override.domain (or kind config domain) wins; otherwise main stays
-// unscoped, built-in health defaults to health, and all other named spaces default to work.
+// Explicit config_override.domain (or kind config domain) wins; otherwise main and
+// unset named spaces stay unscoped, while built-in health defaults to health.
 func Context(r Record, seat string) (Record, error) {
-	if r.Domain == "" {
-		switch r.Slug {
-		case "":
-		case "health":
-			r.Domain = r.Slug
-		default:
-			r.Domain = "work"
-		}
+	if r.Domain == "" && r.Slug == "health" {
+		r.Domain = r.Slug
 	}
 	policy, err := parseContext(r, seat)
 	if err != nil {

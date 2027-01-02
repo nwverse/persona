@@ -128,9 +128,9 @@ func TestResolvedSpaceDomain(t *testing.T) {
 		{name: "builtin health unset returns health", space: "health", configured: "", want: "health"},
 		{name: "builtin health uppercase returns health", space: " HEALTH ", configured: "", want: "health"},
 		{name: "builtin health overrides non-health config", space: "health", configured: "work", want: "health"},
-		{name: "unset named work-like space defaults work", space: "team-ops", configured: "", want: "work"},
-		{name: "unset life slug defaults work", space: "life", configured: "", want: "work"},
-		{name: "unset life-space slug defaults work", space: "life-space", configured: "", want: "work"},
+		{name: "unset named work-like space stays unscoped", space: "team-ops", configured: "", want: ""},
+		{name: "unset life slug stays unscoped", space: "life", configured: "", want: ""},
+		{name: "unset life-space slug stays unscoped", space: "life-space", configured: "", want: ""},
 		{name: "explicit work returned", space: "team-ops", configured: "work", want: "work"},
 		{name: "explicit life returned", space: "family-hub", configured: "life", want: "life"},
 		{name: "explicit work on life-space returned", space: "life-space", configured: "work", want: "work"},
@@ -219,9 +219,9 @@ func TestRunAndSessionPlacesEmitHubResolvedSpaceDomain(t *testing.T) {
 	res := Run(t.Context(), o, list)
 	want := map[string]string{
 		"conv-main":             "",
-		"conv-unset-work":       "work",
-		"conv-unset-life":       "work",
-		"conv-unset-life-space": "work",
+		"conv-unset-work":       "",
+		"conv-unset-life":       "",
+		"conv-unset-life-space": "",
 		"conv-explicit-work":    "work",
 		"conv-explicit-life":    "life",
 		"conv-health":           "health",
@@ -255,8 +255,8 @@ func TestRunAndSessionPlacesEmitHubResolvedSpaceDomain(t *testing.T) {
 	}
 	wantPlaces := map[string]string{
 		"conv-main":             "",
-		"conv-unset-work":       "work",
-		"conv-unset-life":       "work",
+		"conv-unset-work":       "",
+		"conv-unset-life":       "",
 		"conv-unset-life-space": "life",
 		"conv-explicit-life":    "life",
 		"conv-health":           "health",

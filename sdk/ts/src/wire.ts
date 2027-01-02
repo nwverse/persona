@@ -7274,6 +7274,11 @@ export interface ConnectorCallParams {
    * exclusively by the hub from verified credentials.
    */
   origin_device_id?: ConnectorOriginDeviceID;
+  /**
+   * The hub-authenticated memory scene of the calling conversation. Set only by the hub from verified session
+   * ownership, never from model arguments; absent when no memory scene is resolved.
+   */
+  caller_scene?: MemoryCallerScene;
 }
 
 /**
@@ -7487,6 +7492,11 @@ export interface ConnectorDoParams {
    * exclusively by the hub from verified credentials.
    */
   origin_device_id?: ConnectorOriginDeviceID;
+  /**
+   * The hub-authenticated memory scene of the calling conversation. Set only by the hub from verified session
+   * ownership, never from model arguments; absent when no memory scene is resolved.
+   */
+  caller_scene?: MemoryCallerScene;
 }
 
 /**
@@ -12119,8 +12129,8 @@ export interface AssistantConversation {
    */
   space?: string;
   /**
-   * The Hub-resolved memory domain of space (work, life, health, or general): explicit domain when set, health for
-   * the built-in health space, and work for other named spaces; omitted for the main conversation, for
+   * The Hub-resolved memory domain of space (work, life, health, or general): explicit domain when set, and health
+   * for the built-in health space; omitted when space has no explicit domain, for the main conversation, for
    * direction-leader conversations, or on older hubs.
    */
   space_domain?: string;
@@ -12180,9 +12190,9 @@ export interface AssistantSessionPlace {
    */
   space?: string;
   /**
-   * The Hub-resolved memory domain of space (work, life, health, or general): explicit domain when set, health for
-   * the built-in health space, and work for other named spaces; omitted when space is empty, not found, or on older
-   * hubs.
+   * The Hub-resolved memory domain of space (work, life, health, or general): explicit domain when set, and health
+   * for the built-in health space; omitted when space has no explicit domain, when space is empty, not found, or on
+   * older hubs.
    */
   space_domain?: string;
   /** The bound knowledge-base project slug of a direction-leader conversation. */
@@ -15092,6 +15102,8 @@ export interface MemoryTensionBriefParams {
   is_owner_private_space?: boolean;
   /** The authoritative platform caller scene controlling access to life and health memories. */
   caller_scene?: MemoryCallerScene;
+  /** Optional explicit privacy tiers granted when caller_scene is third_party_ext; ignored for other scenes. */
+  authorized_tiers?: string[];
   projects?: string[];
   /** The current question or fork, not an entire conversation transcript. */
   current_fork: string;
@@ -16964,6 +16976,11 @@ export interface MCPToolCallParams {
   categories?: string[];
   conversation_id?: ConnectorConversationID;
   origin_device_id?: ConnectorOriginDeviceID;
+  /**
+   * The hub-authenticated memory scene of the calling conversation. Set only by the platform from verified session
+   * ownership, never from the model arguments; absent when the caller has no resolved memory scene.
+   */
+  caller_scene?: MemoryCallerScene;
 }
 
 /**
@@ -16982,6 +16999,11 @@ export interface MCPToolDoParams {
   categories?: string[];
   conversation_id?: ConnectorConversationID;
   origin_device_id?: ConnectorOriginDeviceID;
+  /**
+   * The hub-authenticated memory scene of the calling conversation. Set only by the platform from verified session
+   * ownership, never from the model arguments; absent when the caller has no resolved memory scene.
+   */
+  caller_scene?: MemoryCallerScene;
 }
 
 /**

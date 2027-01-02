@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -13,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr/memoryrpc"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Generic transport for the optional memory methods. It deliberately knows no extension id and no vertical event
@@ -40,10 +42,12 @@ type memoryMethodCacheKey struct {
 }
 
 type memoryMethodCacheState struct {
-	runtime    Runtime
-	generation uint64
-	supported  bool
-	unknown    bool
+	runtime             Runtime
+	generation          uint64
+	supported           bool
+	unknown             bool
+	legacyNoSceneFields bool
+	legacyNoProjects    bool
 }
 
 func (t *Tracker) cachedMethod(runtime Runtime, extension, method string, generation uint64) memoryMethodCacheState {
@@ -77,9 +81,46 @@ func (t *Tracker) rememberMethod(target memoryMethodTarget, method string, suppo
 			break
 		}
 	}
-	t.methodCache[key] = memoryMethodCacheState{
+	prev := t.methodCache[key]
+	next := memoryMethodCacheState{
 		runtime: target.runtime, generation: target.generation, supported: supported, unknown: unknown,
 	}
+	if supported && !unknown && prev.runtime == target.runtime && prev.generation == target.generation {
+		next.legacyNoSceneFields = prev.legacyNoSceneFields
+		next.legacyNoProjects = prev.legacyNoProjects
+	}
+	t.methodCache[key] = next
+}
+
+func (ps *Sources) rememberCurrentBriefLegacy(target memoryMethodTarget, noScene, noProjects bool) {
+	if target.generation == 0 || ps.get(target.extension) != target.runtime || ps.tracker.procGeneration(target.runtime) != target.generation {
+		return
+	}
+	ps.tracker.methodMu.Lock()
+	defer ps.tracker.methodMu.Unlock()
+	if ps.tracker.methodCache == nil {
+		ps.tracker.methodCache = make(map[memoryMethodCacheKey]memoryMethodCacheState)
+	}
+	key := memoryMethodCacheKey{extension: target.extension, method: extwire.MethodMemoryTensionBrief}
+	if _, exists := ps.tracker.methodCache[key]; !exists && len(ps.tracker.methodCache) >= memoryMethodCacheMost {
+		for oldKey := range ps.tracker.methodCache {
+			delete(ps.tracker.methodCache, oldKey)
+			break
+		}
+	}
+	prev := ps.tracker.methodCache[key]
+	state := memoryMethodCacheState{
+		runtime:             target.runtime,
+		generation:          target.generation,
+		supported:           true,
+		legacyNoSceneFields: noScene,
+		legacyNoProjects:    noProjects,
+	}
+	if prev.runtime == target.runtime && prev.generation == target.generation {
+		state.legacyNoSceneFields = state.legacyNoSceneFields || prev.legacyNoSceneFields
+		state.legacyNoProjects = state.legacyNoProjects || prev.legacyNoProjects
+	}
+	ps.tracker.methodCache[key] = state
 }
 
 // rememberCurrentMethod writes only while target still identifies the current runtime and process generation.
@@ -258,9 +299,28 @@ func (h *Service) MemoryTensionBrief(ctx context.Context, provider string, param
 	defer cancel()
 	maxBytes := memoryrpc.PrepareBriefParams(&params, target.contribution, callCtx, memoryrpc.DefaultTimeout)
 
+	legacyNoScene := cached.legacyNoSceneFields
+	legacyNoProjects := cached.legacyNoProjects
+
 	if !target.declared && !cached.supported {
 		probe := memoryrpc.BriefProbe(target.contribution, time.Duration(params.BudgetMs)*time.Millisecond)
+		if legacyNoScene {
+			probe.CallerScene = ""
+		}
 		raw, callErr := callMemoryMethodRaw(callCtx, target, extwire.MemoryTensionBriefRawMethod, probe, timeout)
+		if callErr != nil && probe.CallerScene != "" {
+			if stripScene, _ := briefUnknownField(callErr); stripScene {
+				probe.CallerScene = ""
+				probe.BudgetMs = memoryrpc.MethodRemainingMS(callCtx, memoryrpc.DefaultTimeout)
+				raw, callErr = callMemoryMethodRaw(callCtx, target, extwire.MemoryTensionBriefRawMethod, probe, timeout)
+				if callErr == nil {
+					legacyNoScene = true
+					if h.sources.logf != nil {
+						h.sources.logf("memory: tension_brief legacy scene-field downgrade source=%s", target.extension)
+					}
+				}
+			}
+		}
 		if callErr != nil {
 			if errors.Is(callErr, ErrMemoryMethodUnknown) {
 				h.sources.rememberCurrentMethod(target, extwire.MethodMemoryTensionBrief, false, true)
@@ -270,22 +330,68 @@ func (h *Service) MemoryTensionBrief(ctx context.Context, provider string, param
 		if _, parseErr := memoryrpc.ParseTensionBrief(raw, memoryrpc.BriefMinMaxBytes); parseErr != nil {
 			return zero, parseErr
 		}
-		h.sources.rememberCurrentMethod(target, extwire.MethodMemoryTensionBrief, true, false)
+		if legacyNoScene {
+			h.sources.rememberCurrentBriefLegacy(target, true, legacyNoProjects)
+		} else {
+			h.sources.rememberCurrentMethod(target, extwire.MethodMemoryTensionBrief, true, false)
+		}
 	}
 
+	if legacyNoScene {
+		params.CallerScene = ""
+		params.AuthorizedTiers = nil
+	}
+	if legacyNoProjects {
+		params.Projects = nil
+	}
 	// The probe and real request share callCtx's single deadline. Report only the time left so the program never
 	// plans around a fresh full budget after a slow probe.
 	params.BudgetMs = memoryrpc.MethodRemainingMS(callCtx, memoryrpc.DefaultTimeout)
 	raw, err := callMemoryMethodRaw(callCtx, target, extwire.MemoryTensionBriefRawMethod, params, timeout)
+	downgraded := false
+	if err != nil {
+		// Older providers use DisallowUnknownFields on the request struct. Strip
+		// only the rejected additive scene/project fields for this read and
+		// remember the downgrade for the current process generation.
+		if stripScene, stripProjects := briefUnknownField(err); (stripScene && (params.CallerScene != "" || len(params.AuthorizedTiers) > 0)) || (stripProjects && len(params.Projects) > 0) {
+			if stripScene {
+				params.CallerScene = ""
+				params.AuthorizedTiers = nil
+				legacyNoScene = true
+			}
+			if stripProjects {
+				params.Projects = nil
+				legacyNoProjects = true
+			}
+			params.BudgetMs = memoryrpc.MethodRemainingMS(callCtx, memoryrpc.DefaultTimeout)
+			raw, err = callMemoryMethodRaw(callCtx, target, extwire.MemoryTensionBriefRawMethod, params, timeout)
+			downgraded = true
+			if err != nil && len(params.Projects) > 0 {
+				if _, stripProjects := briefUnknownField(err); stripProjects {
+					params.Projects = nil
+					legacyNoProjects = true
+					params.BudgetMs = memoryrpc.MethodRemainingMS(callCtx, memoryrpc.DefaultTimeout)
+					raw, err = callMemoryMethodRaw(callCtx, target, extwire.MemoryTensionBriefRawMethod, params, timeout)
+				}
+			}
+		}
+	}
 	if err != nil {
 		if errors.Is(err, ErrMemoryMethodUnknown) {
 			h.sources.rememberCurrentMethod(target, extwire.MethodMemoryTensionBrief, false, true)
 		}
 		return zero, err
 	}
+	if downgraded && h.sources.logf != nil {
+		h.sources.logf("memory: tension_brief legacy scene-field downgrade source=%s", target.extension)
+	}
 	result, err := memoryrpc.ParseTensionBrief(raw, maxBytes)
 	if err == nil {
-		h.sources.rememberCurrentMethod(target, extwire.MethodMemoryTensionBrief, true, false)
+		if legacyNoScene || legacyNoProjects {
+			h.sources.rememberCurrentBriefLegacy(target, legacyNoScene, legacyNoProjects)
+		} else {
+			h.sources.rememberCurrentMethod(target, extwire.MethodMemoryTensionBrief, true, false)
+		}
 	}
 	return result, err
 }
@@ -349,6 +455,24 @@ func (h *Service) MemoryLedgerFeedback(ctx context.Context, provider string, par
 		h.sources.rememberCurrentMethod(target, extwire.MethodMemoryLedgerFeedback, true, false)
 	}
 	return result, err
+}
+
+func briefUnknownField(err error) (stripScene, stripProjects bool) {
+	var re *rpc.Error
+	if !errors.As(err, &re) {
+		return false, false
+	}
+	msg := strings.ToLower(re.Message)
+	if !strings.Contains(msg, "unknown field") {
+		return false, false
+	}
+	if strings.Contains(msg, "caller_scene") || strings.Contains(msg, "authorized_tiers") {
+		return true, false
+	}
+	if strings.Contains(msg, "projects") {
+		return true, true
+	}
+	return false, false
 }
 
 func callMemoryMethodRaw[P any](ctx context.Context, target memoryMethodTarget, method buswire.Method[P, json.RawMessage], params P, timeout time.Duration) (json.RawMessage, error) {

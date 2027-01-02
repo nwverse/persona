@@ -159,7 +159,7 @@ func (c *Component) readSharedFacts(ctx context.Context, query string, scope wor
 	if !ok || !reader.PrimaryMemoryConfigured() {
 		return nil, false
 	}
-	params := wire.MemoryEntriesParams{Query: query, Layers: []string{"fact"}, AllSharedProjects: scope.all}
+	params := wire.MemoryEntriesParams{Query: query, Layers: []string{"fact"}, AllSharedProjects: scope.all, CallerScene: wire.MemoryCallerSceneDevAgentHandoff}
 	if !scope.all && scope.project != "" {
 		params.Projects = []string{scope.project}
 	}

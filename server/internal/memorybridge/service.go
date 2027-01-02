@@ -119,6 +119,13 @@ func (s *Service) spaceAllowed(ctx context.Context, space string) bool {
 	return !s.hidden(ctx, space)
 }
 
+func (s *Service) analogySpaceAllowed(ctx context.Context, space string, allowHealthSpace bool) bool {
+	if allowHealthSpace && blockedSpace(space) {
+		return s.hidden != nil
+	}
+	return s.spaceAllowed(ctx, space)
+}
+
 func (s *Service) sourcesAllowed(ctx context.Context, space string, refs []string) bool {
 	if len(refs) == 0 || len(refs) > 3 || s.authorize == nil {
 		return false

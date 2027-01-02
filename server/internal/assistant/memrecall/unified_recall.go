@@ -313,16 +313,19 @@ func ResolveRecallDomainFor(in SpaceOwnership) (wire.MemoryBriefDomain, bool) {
 	if role == "worker" || in.workScoped {
 		return wire.MemoryBriefDomainWork, true
 	}
+	if isLifeOrPersonalTag(space) && domain == "" && !in.isVerifiedOwnerSession() {
+		return "", false
+	}
 	if role == "leader" {
 		if space != "" {
-			return wire.MemoryBriefDomainWork, true
+			if domain == "" || domain == "general" {
+				return wire.MemoryBriefDomainGeneral, true
+			}
+			return "", false
 		}
 		if in.isVerifiedOwnerLeader() {
 			return wire.MemoryBriefDomainGeneral, true
 		}
-		return wire.MemoryBriefDomainWork, true
-	}
-	if space != "" {
 		return wire.MemoryBriefDomainWork, true
 	}
 	if domain == "" || domain == "general" {
@@ -613,7 +616,7 @@ func recallItemAllowedForScene(
 	itemDom := strings.ToLower(strings.TrimSpace(string(it.Domain)))
 	reqDom := strings.ToLower(strings.TrimSpace(requestedDomain))
 	switch reqDom {
-	case "work", "workspace":
+	case "", "general", "work", "workspace":
 		return itemDom == "" || itemDom == "general" || itemDom == "work"
 	default:
 		return itemDom == "" || itemDom == "general" || itemDom == reqDom

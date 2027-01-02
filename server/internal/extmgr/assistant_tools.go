@@ -329,9 +329,7 @@ func (hp *hubExtension) invokeMCPTool(ctx context.Context, by asker, t offeredTo
 	cctx, cancel := context.WithTimeout(ctx, mcpToolCallTimeout)
 	defer cancel()
 	params := wire.MCPToolCallParams{Contribution: t.item.ID, Args: wire.MCPToolArguments(args)}
-	if assistant {
-		attachMCPToolCallContext(ctx, &params)
-	}
+	attachMCPToolCallContext(ctx, &params, assistant)
 	if ticket := hp.issueReviewTicket(cctx, t.ext, by, assistant, params); ticket != "" {
 		params.ReviewTicket = ticket
 		defer hp.reviewTickets.Delete(ticket)

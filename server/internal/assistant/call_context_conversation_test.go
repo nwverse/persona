@@ -37,7 +37,7 @@ func (e *callCtxCaptureExt) CallTool(ctx context.Context, machine, session, name
 	return e.guestExt.CallTool(ctx, machine, session, name, args, assistant)
 }
 func TestMCPCallSetsCallContextConversationIDOnlyForOwnerAssistantConversations(t *testing.T) {
-	_, s, base := guestService(t)
+	f, s, base := guestService(t)
 	ext := &callCtxCaptureExt{guestExt: base}
 	s.SetExtensions(ext)
 	ctx := context.Background()
@@ -48,26 +48,26 @@ func TestMCPCallSetsCallContextConversationIDOnlyForOwnerAssistantConversations(
 		t.Fatal(err)
 	}
 	setSettings(t, s, func(v *Settings) { v.Main = "conv-main"; v.BackgroundSupervisor = "bg-sup-sess" })
+	f.setSessions("server", proto.Session{SessionID: "conv-main", Assistant: true, Status: proto.StatusIdle})
 	s.registerBackgroundRoundFork(ctx, "server", "bg-sup-fork-1", "bg-sup-sess")
 	for index, test := range []struct {
-		session          string
-		assistant, owner bool
-		conversation     string
+		session, conversation, scene string
+		assistant, owner             bool
 	}{
-		{"owner-side-conv", true, true, "owner-side-conv"},
-		{"guest-sess", true, false, ""},
-		{"agent-sess", false, false, ""},
-		{"room-sess", true, false, ""},
-		{"bg-sup-sess", true, true, ""},
-		{"bg-sup-fork-1", true, true, ""},
-		{"conv-main", true, true, "conv-main"},
+		{"owner-side-conv", "owner-side-conv", "work_space", true, true},
+		{"guest-sess", "", "outward", true, false},
+		{"agent-sess", "", "dev_agent_handoff", false, false},
+		{"room-sess", "", "outward", true, false},
+		{"bg-sup-sess", "", "work_space", true, true},
+		{"bg-sup-fork-1", "", "work_space", true, true},
+		{"conv-main", "conv-main", "owner_main", true, true},
 	} {
-		result := s.mcpCall(ctx, "server", test.session, "lark_agent_reply", json.RawMessage(`{}`), test.assistant)
+		result := s.mcpCall(ctx, "server", test.session, "lark_agent_reply", json.RawMessage(`{"caller_scene":"owner_main"}`), test.assistant)
 		if result.IsError || len(ext.calls) != index+1 {
 			t.Fatalf("%s: %+v, calls: %d", test.session, result, len(ext.calls))
 		}
-		if got := ext.calls[index]; !got.hasCallCtx || got.ownerCaller != test.owner || got.cc.ConversationID != test.conversation {
-			t.Errorf("%s: unexpected call context %+v", test.session, got)
+		if got := ext.calls[index]; !got.hasCallCtx || got.ownerCaller != test.owner || got.cc.ConversationID != test.conversation || string(got.cc.CallerScene) != test.scene {
+			t.Errorf("%s: unexpected call context %+v, want scene %q", test.session, got, test.scene)
 		}
 	}
 }
@@ -224,8 +224,8 @@ func TestExtensionToolsServiceBoundary(t *testing.T) {
 		t.Fatalf("the main call must reach CallTool once, got %d calls: %+v", len(ext.calls), ext.calls)
 	}
 	call := ext.calls[0]
-	if !call.hasCtx || call.cc.ConversationID != "ext-main" {
-		t.Fatalf("the main call must carry CallContext with ConversationID ext-main: %+v", call)
+	if !call.hasCtx || call.cc.ConversationID != "ext-main" || call.cc.CallerScene != "work_space" {
+		t.Fatalf("the main call must carry CallContext with ConversationID ext-main and caller_scene work_space: %+v", call)
 	}
 	if string(call.args) != `{"q":"notes"}` || !call.assistant {
 		t.Fatalf("the main call must forward args and the assistant flag: args=%s assistant=%v", call.args, call.assistant)

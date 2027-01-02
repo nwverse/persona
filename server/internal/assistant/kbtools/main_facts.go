@@ -243,7 +243,7 @@ func semanticMainFacts(ctx context.Context, lookup sessionPlaceLookup, e *kb.Eng
 			noteInjectReason(ctx, injectTimeout)
 			return semanticFacts{}
 		}
-		if project == "" && !entry.AutoFact(main) || project != "" && !entry.WorkerFact(project) {
+		if !entry.AutoFactInScene(params.CallerScene, project, main) {
 			continue
 		}
 		fact := entry.Assistant("")

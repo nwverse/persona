@@ -85,6 +85,7 @@ import (
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/healthhost"
@@ -241,6 +242,7 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 	if outward {
 		ctx = requestrole.WithVisitor(withOutwardReader(ctx), s.visitor(ctx, call.MachineID, call.SessionID)) // and a visitor's, whose tree
 	}
+	ctx = connector.WithCallerScene(ctx, s.assembleForConversation(ctx, call.SessionID, memoryapp.RoleRecall).Scene.CallerScene())
 	res, err := s.runWithBackgroundProgress(ctx, call, func() (string, error) {
 		return s.runTool(ctx, call.MachineID, call.SessionID, call.Name, args)
 	})

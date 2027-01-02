@@ -481,7 +481,7 @@ func (s *Service) rolePipelineReport(ctx context.Context, t todobook.Todo, machi
 }
 
 func (s *Service) rolePipelineRoutes() {
-	rolepipeline.RegisterRoutes(s.rolePipelineRouteHost(), sanitizeOriginDeviceID)
+	rolepipeline.RegisterRoutes(s.rolePipelineRouteHost(), connector.SanitizeOriginDeviceID)
 }
 
 // Both actions and detail reads use the list's task neighborhood. The pipeline comes
@@ -787,7 +787,7 @@ func (h personalHost) Message(ctx context.Context, p *assistantwire.RolePipeline
 func (h personalHost) Send(ctx context.Context, name string, args json.RawMessage, device string) (proto.ToolResult, bool) {
 	sid := cmp.Or(h.t.Origin, h.s.settings(ctx).Main)
 	cc := h.s.connectorCallContext(ctx, sid)
-	cc.OriginDeviceID = device
+	cc.OriginDeviceID, cc.CallerScene = device, connector.ResolveToolCallerScene(true, false, cc.CallerScene)
 	ctx = connector.WithCallContext(connector.WithoutOwnerCaller(ctx), cc)
 	if device != "" {
 		ctx = connector.ConfirmEach(ctx)

@@ -66,6 +66,7 @@ type Component struct {
 	host            Host
 	bridge          *memorybridge.Service
 	spaceDomain     func(context.Context, string) string
+	memoryCaller    func(context.Context, string, string) (string, []string)
 	outward         func(context.Context, string, string) bool
 	logicalOf       func() *logicalhistory.Component
 	modelsOf        func() *models.Component
@@ -112,6 +113,7 @@ func New(h Host, opts ...BridgeOption) *Component {
 		host:            h,
 		bridge:          newMemoryBridge(h, cfg),
 		spaceDomain:     cfg.spaceDomain,
+		memoryCaller:    cfg.memoryCaller,
 		outward:         cfg.outwardReader,
 		logicalOf:       cfg.logicalOf,
 		modelsOf:        cfg.modelsOf,

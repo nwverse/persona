@@ -391,6 +391,9 @@ func (s Scene) allowTrackOrConfirmedCategory(e Entry, privacy sceneuse.MemoryPri
 }
 
 func (s Scene) Includes(e Entry) bool {
+	if s.InSpace() && !ValidDomain(s.receiverDomain) {
+		return false
+	}
 	privacy := sceneuse.ClassifyMemoryPrivacy(e.record.Domain, e.record.Categories, e.record.OriginSpace, e.record.Subjects)
 	if !sceneuse.AllowMemoryInScene(privacy, s.params.CallerScene, s.params.Domain, s.params.AuthorizedTiers, false) {
 		if !s.allowTrackOrConfirmedCategory(e, privacy) {
@@ -398,7 +401,7 @@ func (s Scene) Includes(e Entry) bool {
 		}
 	}
 	d := e.domain()
-	if s.InSpace() && (s.receiverDomain == "" || s.receiverDomain == "work" && d == "" && !s.legacyWorkScope(e)) {
+	if s.InSpace() && s.receiverDomain == "work" && d == "" && !s.legacyWorkScope(e) {
 		return false
 	}
 	if s.params.Domain != "" && d != "" && d != "general" && d != s.params.Domain {
@@ -407,7 +410,7 @@ func (s Scene) Includes(e Entry) bool {
 	if len(s.params.Layers) > 0 && !slices.Contains(s.params.Layers, e.record.Layer) {
 		return false
 	}
-	if s.assembly == "track" && d != "" && d != "general" && e.record.OriginSpace != "" && e.record.OriginSpace != s.params.Space && (e.where == nil || e.where.Mode != proto.AssistantEntryApplicabilityLimited) {
+	if (s.assembly == "track" || s.InSpace()) && d != "general" && e.record.OriginSpace != "" && e.record.OriginSpace != s.params.Space && (e.where == nil || e.where.Mode != proto.AssistantEntryApplicabilityLimited) {
 		return false
 	}
 	if len(s.params.Projects) == 0 {
@@ -469,7 +472,7 @@ func (s Scene) Entries(entries []Entry, lang string) []proto.AssistantEntry {
 
 // Narrow intersects tool filters with the receiving space before any RPC.
 func (s *Scene) Narrow(domain string, layers []string, project string) bool {
-	if s.InSpace() && s.receiverDomain == "" {
+	if s.InSpace() && !ValidDomain(s.receiverDomain) {
 		return false
 	}
 	if domain != "" {
@@ -541,8 +544,32 @@ func WithTrustedStartContext(ctx context.Context) context.Context {
 // Searchable requires live, tagged query results. A provider fallback pool
 // carries no evidence that it was selected for this audience.
 func (e Entry) Searchable() bool {
+	return e.SearchableInScene(wire.MemoryCallerSceneWorkSpace, "", nil)
+}
+
+// SearchableInScene checks live, tagged query results against callerScene using
+// the shared sceneuse gate. Only owner_main and owner_leader admit health
+// entries released by the extension (with no non-health sensitive categories);
+// all other scenes stay fail-closed.
+func (e Entry) SearchableInScene(callerScene wire.MemoryCallerScene, requestedDomain string, authorizedTiers []string) bool {
 	r := e.record
-	return e.sceneMatched && r.Status == "active" && e.domain() != "health" && !slices.Contains(r.Subjects, "track:health") && len(r.Categories) == 0
+	if !e.sceneMatched || r.Status != "active" {
+		return false
+	}
+	for _, cat := range r.Categories {
+		if !sceneuse.IsHealthTag(cat) {
+			return false
+		}
+	}
+	privacy := sceneuse.ClassifyMemoryPrivacy(e.domain(), r.Categories, r.OriginSpace, r.Subjects)
+	if privacy.IsHealth() {
+		sc := sceneuse.NormalizeCallerScene(callerScene)
+		if sc != wire.MemoryCallerSceneOwnerMain && sc != wire.MemoryCallerSceneOwnerLeader {
+			return false
+		}
+		return sceneuse.AllowMemoryInScene(privacy, sc, requestedDomain, authorizedTiers, false)
+	}
+	return len(r.Categories) == 0
 }
 
 // StandaloneWorkflow identifies a provider-local workflow with no archive or project references.
@@ -557,11 +584,30 @@ func (e Entry) AutoFact(main bool) bool { return e.automaticFact("", true, main)
 // WorkerFact requires the authenticated project to match any location grant.
 func (e Entry) WorkerFact(project string) bool { return e.automaticFact(project, false, false) }
 
+// AutoFactInScene checks automatic-fact eligibility under callerScene.
+// owner_main and owner_leader admit extension-released health facts (including
+// OriginSpace=="health") while keeping standing, foreign non-health spaces, and
+// non-health sensitive categories blocked. All other scenes stay fail-closed.
+func (e Entry) AutoFactInScene(callerScene wire.MemoryCallerScene, project string, main bool) bool {
+	r := e.record
+	sc := sceneuse.NormalizeCallerScene(callerScene)
+	trustedHealth := sc == wire.MemoryCallerSceneOwnerMain || sc == wire.MemoryCallerSceneOwnerLeader
+	originAllowed := r.OriginSpace == "" || (trustedHealth && strings.EqualFold(r.OriginSpace, "health"))
+	if !e.SearchableInScene(sc, "", nil) || !originAllowed || r.Standing || e.who != nil || !main && (r.Layer != "fact" || e.when != nil) {
+		return false
+	}
+	return e.automaticFactLocation(project, project == "")
+}
+
 func (e Entry) automaticFact(project string, owner, main bool) bool {
 	r := e.record
 	if !e.Searchable() || r.OriginSpace != "" || r.Standing || e.who != nil || !main && (r.Layer != "fact" || e.when != nil) {
 		return false
 	}
+	return e.automaticFactLocation(project, owner)
+}
+
+func (e Entry) automaticFactLocation(project string, owner bool) bool {
 	w := e.where
 	if w == nil {
 		return true

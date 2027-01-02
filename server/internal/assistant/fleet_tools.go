@@ -490,6 +490,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 			} else {
 				ctx = connector.WithoutOwnerCaller(ctx)
 			}
+			connector.SetCallerScene(&cc.CallerScene, connector.ResolveToolCallerScene(assistant, guestErr != nil || callerGuest || visitor != "" || s.isRoom(session) || isOutwardReader(ctx) || s.outwardReader(ctx, machine, session), cc.CallerScene))
 			ctx = connector.WithCallContext(ctx, cc)
 		}
 		if name == secondopinionadapt.Alias || name == secondopinionadapt.Tool {

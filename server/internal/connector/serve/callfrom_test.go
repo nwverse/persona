@@ -60,7 +60,7 @@ func TestCallFromCrossesTheWire(t *testing.T) {
 	do := DoParams{
 		Name:      "x_write",
 		RequestID: "req-1",
-		CallFrom:  CallFromContext(connector.WithCallContext(context.Background(), connector.CallContext{Track: "main", ConversationID: "conv-do-1", OriginDeviceID: "dev_abc123def456"})),
+		CallFrom:  CallFromContext(connector.WithCallContext(context.Background(), connector.CallContext{Track: "main", ConversationID: "conv-do-1", OriginDeviceID: "dev_abc123def456", CallerScene: "owner_leader"})),
 	}
 	b, err := json.Marshal(do)
 	if err != nil {
@@ -71,7 +71,16 @@ func TestCallFromCrossesTheWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, ok := connector.CallContextOf(doBack.context(context.Background()))
-	if !ok || got.Track != "main" || got.ConversationID != "conv-do-1" || got.OriginDeviceID != "dev_abc123def456" {
+	if !ok || got.Track != "main" || got.ConversationID != "conv-do-1" || got.OriginDeviceID != "dev_abc123def456" || got.CallerScene != "owner_leader" {
 		t.Fatalf("DoParams round-trip got %+v (%v)", got, ok)
+	}
+	if bad := CallFromContext(connector.WithCallContext(context.Background(), connector.CallContext{Track: "main", CallerScene: "forged_scene"})); bad.CallerScene != "" {
+		t.Fatalf("CallFromContext did not clear invalid caller_scene: %+v", bad)
+	}
+	if _, ok := connector.CallContextOf(CallFrom{CallerScene: "forged_scene"}.context(context.Background())); ok {
+		t.Fatal("invalid caller_scene alone must not attach a CallContext")
+	}
+	if got, ok := connector.CallContextOf(CallFrom{Track: "main", CallerScene: "forged_scene"}.context(context.Background())); !ok || got.CallerScene != "" {
+		t.Fatalf("CallFrom.context did not clear invalid caller_scene: %+v (%v)", got, ok)
 	}
 }
