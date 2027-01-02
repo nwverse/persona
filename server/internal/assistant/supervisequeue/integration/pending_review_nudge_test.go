@@ -219,6 +219,16 @@ func TestPendingReviewSLARemindsMainOnceAcrossRestartAndNeverNeedsYou(t *testing
 		if gotLead, gotMain := countReviewNudgesTo(w.base, lead), countReviewNudgesTo(w.base, rewoundChat); gotLead != 1 || gotMain != 1 {
 			t.Fatalf("at 25h: lead=%d main=%d, want 1 and 1", gotLead, gotMain)
 		}
+		// Main may not review another supervisor's task, so its reminder names that supervisor and what main can do.
+		for _, sent := range w.base.snapshotSends() {
+			if !strings.Contains(sent.Text, "signal=review_nudge") {
+				continue
+			}
+			toMain := sent.SessionID == rewoundChat
+			if strings.Contains(sent.Text, "用 task_review 复核") == toMain || strings.Contains(sent.Text, "agent_transfer") != toMain || toMain && !strings.Contains(sent.Text, "负责它的主管（"+lead+"）") {
+				t.Fatalf("reminder to %s:\n%s", sent.SessionID, sent.Text)
+			}
+		}
 		if w.hub.pushCount() != 0 {
 			t.Fatalf("at 25h: user pushes=%d, want 0", w.hub.pushCount())
 		}

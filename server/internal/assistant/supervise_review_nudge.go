@@ -3,7 +3,6 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
@@ -50,9 +49,6 @@ func (s *Service) signalPendingReviewNudge(ctx context.Context, t todobook.Todo,
 	}
 	if !cardlessAgentsReachable(t, lists) || !cardlessWorkersStopped(agents) || s.reporterStopped(ctx, t.Origin) {
 		return
-	}
-	if sig.PendingReviewMain() {
-		sig.Detail = fmt.Sprintf("past %dh review threshold; supervisor %s", slaHours, short(sig.Recipient))
 	}
 	s.signal(sig)
 }

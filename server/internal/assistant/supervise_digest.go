@@ -1467,11 +1467,18 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g supervisequeue.Signa
 	if g.Kind == supervisequeue.SigEscalated || g.Kind == supervisequeue.SigLeaderStuck || g.Unreachable || g.Kind == supervisequeue.SigStuckEscalated || g.PendingReviewMain() {
 		seat, _ := s.activeSupervisor(ctx, v.Supervisor)
 		if s.privateSupervisor(ctx, cmp.Or(g.SpaceSlug, seat.Space)) || (g.Kind == supervisequeue.SigLeaderStuck || g.Unreachable && g.Recipient != "") && s.noticePrivate(ctx, g.SpaceSlug, g.RaisedBy) {
-			return prompts.SuperviseEntry{ID: t.ID, Kind: g.Kind, Title: s.privateSpaceName(ctx), Detail: g.Kind, SupervisorGone: g.Unreachable}, true, false
+			e := prompts.SuperviseEntry{ID: t.ID, Kind: g.Kind, Title: s.privateSpaceName(ctx), Detail: g.Kind, SupervisorGone: g.Unreachable}
+			if g.PendingReviewMain() {
+				e.LateSupervisor = &prompts.LateSupervisor{}
+			}
+			return e, true, false
 		}
 	}
 	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: g.Kind, Detail: g.Detail, Minutes: g.Minutes, DoneWhen: v.DoneWhen, Ask: needs,
 		Round: v.Round, Link: todoLink(web, t.ID), Quiet: t.Quiet, DriftCheck: driftCheck, UserStopped: g.UserStopped}
+	if g.PendingReviewMain() {
+		e.LateSupervisor = &prompts.LateSupervisor{ID: v.Supervisor}
+	}
 	if g.Kind == supervisequeue.SigOutageRecovery {
 		e.Detail = ""
 		e.OutageRecovery = outageRecoveryText
