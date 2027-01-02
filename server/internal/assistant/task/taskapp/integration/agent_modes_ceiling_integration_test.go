@@ -167,6 +167,7 @@ func (d *modesIntegDevices) Session(machine, id string) (proto.Session, bool) {
 // modesIntegTask is an open to-do worked on by session on mac.
 type modesIntegTask struct {
 	id, origin, inboxItem, session, source, via string
+	planOnly                                    bool // its plan reads for an untrusted source until the owner's Start
 }
 
 // ownTask is the main conversation's own task, a trusted source.
@@ -208,8 +209,17 @@ func modesIntegService(t *testing.T, hub *modesIntegHub, originSettings map[stri
 	t.Cleanup(svc.Close)
 	now := time.Now().UTC()
 	for _, task := range tasks {
+		raw, err := json.Marshal([]map[string]any{{"title": task.id, "prompt": "Read it", "machine": "mac", "todo_id": task.id, "plan_only": task.planOnly}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := database.CreateTaskPlan(ctx, db.TaskPlanRow{
+			ID: "plan_" + task.id, Conversation: "conv1", Tasks: raw, State: "started", CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
 		if err := database.CreateTodo(ctx, db.TodoRow{
-			ID: task.id, Title: task.id, Origin: task.origin, InboxItem: task.inboxItem, ItemType: db.ItemTypeTask,
+			ID: task.id, Title: task.id, Origin: task.origin, PlanID: "plan_" + task.id, InboxItem: task.inboxItem, ItemType: db.ItemTypeTask,
 			CreatedAt: now, UpdatedAt: now,
 		}); err != nil {
 			t.Fatal(err)
@@ -792,6 +802,7 @@ func TestAgentModesRaiseFollowsTaskSource(t *testing.T) {
 		{"a visitor's task", originOf("visitor-conv", conversationhistory.OriginLarkAgent), []modesIntegTask{{id: "todo_visitor", origin: "visitor-conv", session: sid}}, "default", false},
 		{"a worker of an Inbox item's leader", nil, []modesIntegTask{lead("conv1", "item:1"), worker}, "default", false},
 		{"a worker whose leader's task is unknown", nil, []modesIntegTask{worker}, "default", false},
+		{"a task that reads for an untrusted source", nil, []modesIntegTask{{id: "todo_reader", origin: "conv1", session: sid, planOnly: true}}, "default", false},
 		{"no task", nil, nil, "default", false},
 		{"an Inbox item's task in an unknown mode", nil, []modesIntegTask{{id: "todo_inbox", origin: "conv1", inboxItem: "item:1", session: sid}}, "", false},
 	} {

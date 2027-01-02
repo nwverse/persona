@@ -77,11 +77,17 @@ func setReader(t *testing.T, st *notesStore, agent string) {
 }
 
 // newReadingEnv is a hub whose reading roles run on agent: claude, which starts in plan, or omp, which takes no mode.
-func newReadingEnv(t *testing.T, from readingSource, agent string) *readingEnv {
+func newReadingEnv(t *testing.T, from readingSource, agent string, before ...db.TodoRow) *readingEnv {
 	t.Helper()
 	svc, st, hub := newNotesService(t, false, true)
 	hub.otherLaunchers = []proto.Launcher{{Name: "omp", Agent: "omp"}, {Name: "pi", Agent: "pi"}}
 	setReader(t, st, agent)
+	for _, row := range before {
+		row.ItemType, row.CreatedAt, row.UpdatedAt = db.ItemTypeTask, time.Now(), time.Now()
+		if err := st.CreateTodo(t.Context(), row); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if from.todo != nil {
 		row, now := *from.todo, time.Now()
 		row.ID, row.Title, row.ItemType, row.CreatedAt, row.UpdatedAt = "todo_target", "Look at it", db.ItemTypeTask, now, now
@@ -413,6 +419,23 @@ func TestUntrustedReadingWithoutPlanAsksTheOwner(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A prerequisite does not stand in for the owner: untrusted reading that waits for one still asks when its Agent takes no
+// plan mode, and is released to its queue when it does.
+func TestUntrustedGatedReadingWithoutPlanAsksTheOwner(t *testing.T) {
+	for _, agent := range []string{"omp", "claude"} {
+		t.Run(agent, func(t *testing.T) {
+			from := readingSource{name: "to-do of an inbox item", conv: "conv1", turn: ownerTurn,
+				todo: &db.TodoRow{Origin: "conv1", InboxItem: "ib_1", PartOf: "todo_root", After: []string{"todo_first"}}}
+			e := newReadingEnv(t, from, agent, db.TodoRow{ID: "todo_root", Title: "Request", RequireAcceptedAfter: true},
+				db.TodoRow{ID: "todo_first", Title: "First", Origin: "conv1", PartOf: "todo_root"})
+			said := e.plan(t, readTask)
+			if asks := strings.Contains(said, "needs the user's Start"); asks != (agent == "omp") || e.hub.startCount() != 0 {
+				t.Fatalf("asks the owner = %t, %d started: %s", asks, e.hub.startCount(), said)
+			}
+		})
 	}
 }
 
