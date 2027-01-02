@@ -30,6 +30,8 @@ const store = await import("../../lib/store");
 const feed = await import("./useTranscript");
 const { setToken } = await import("../../lib/api");
 const { ChatView } = await import("../shell/chat/ChatView");
+const { CLEAR_MAIN_FEATURE } = await import("../../lib/main-clear");
+const { answerAsk, getAsk } = await import("../../lib/node-ask");
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 class Socket {
@@ -50,7 +52,8 @@ const B = { id: "b", text: "Message B" };
 let queue: Waiting[];
 let sent: string[]; // the ids the node gave to the agent
 let requests: Record<string, unknown>[]; // the bodies of Send now
-let node: { names: boolean; unread: boolean; background: boolean; startsAtOnce: boolean };
+let posted: string[]; // the messages and queue actions the page asked for, in order
+let node: { names: boolean; unread: boolean; background: boolean; startsAtOnce: boolean; slow?: string };
 let assistant: boolean; // the chat is Persona's own, not a Codex Agent's
 let more: Partial<Session>; // what else the row says
 let relays: string[]; // what waits from other chats: only the complete row lists it
@@ -77,6 +80,9 @@ const refuse = (body: Record<string, unknown>) => Response.json(body, { status: 
 async function hub(input: string | URL | Request, init?: RequestInit): Promise<Response> {
   const url = new URL(String(input), "http://demo");
   const body = () => JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+  const asked = /\/main\/((?:messages|queue).*)$/.exec(url.pathname)?.[1];
+  if (init?.method === "POST" && asked) posted.push(asked);
+  if (node.slow && url.pathname.endsWith(node.slow)) await new Promise<void>((resolve) => held.push(resolve));
   switch (url.pathname) {
     case "/api/v1/assistant":
       return Response.json({ machine_id: "hub", main: "main", conversations: assistant ? [summary()] : [], tasks: [], memory: [] });
@@ -149,10 +155,16 @@ const type = async (text: string) => {
   return box;
 };
 
+const sendNowWith = async (box: HTMLElement) => {
+  await act(async () => { box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true })); });
+  await flush();
+};
+
 beforeEach(async () => {
   queue = [A];
   sent = [];
   requests = [];
+  posted = [];
   assistant = true;
   more = {};
   relays = [];
@@ -233,10 +245,9 @@ describe("a press on a queue that another device has replaced", () => {
 
   it("names the shown queue from the box's Ctrl+Enter too", async () => {
     await change([B]);
-    node.startsAtOnce = true; // the typed message starts a turn, so the queue stays as it is
+    node.startsAtOnce = true; // the typed message does not join the queue, as on an older node
     const box = await type("Mine");
-    await act(async () => { box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true })); });
-    await flush();
+    await sendNowWith(box);
     expect(requests).toEqual([{ expected_queue_revision: "queue:a" }]);
     expect(sent).toEqual([]);
   });
@@ -279,8 +290,7 @@ describe("a name that came without its queue", () => {
     expect(page()).toEqual([]);
     node.startsAtOnce = true;
     const box = await type("Mine");
-    await act(async () => { box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true })); });
-    await flush();
+    await sendNowWith(box);
     expect(requests).toEqual([{}]);
     expect(sent).toEqual([]);
   });
@@ -349,6 +359,49 @@ describe("a name that came without its queue", () => {
   });
 });
 
+describe("Ctrl+Enter while messages wait", () => {
+  it("sends the first one before the typed message, which would change the queue's name", async () => {
+    await sendNowWith(await type("Mine"));
+    expect(posted).toEqual(["queue/send-now", "messages"]);
+    expect(requests).toEqual([{ expected_queue_revision: "queue:a" }]);
+    expect(sent).toEqual(["a"]);
+    expect(queue.map((q) => q.text)).toEqual(["Mine"]);
+    expect(toastMock).not.toHaveBeenCalled();
+  });
+
+  it("sends nothing while a typed command still asks", async () => {
+    await act(async () => { Socket.last.push({ type: "hello", features: ["sessions_list", "sessions_lookup", CLEAR_MAIN_FEATURE] }); });
+    await sendNowWith(await type("/clear"));
+    const question = getAsk();
+    if (question?.kind !== "confirm") throw new Error("the page asks nothing");
+    expect(posted).toEqual([]);
+    await act(async () => { question.resolve(false); answerAsk(); });
+    await flush();
+    expect(posted).toEqual([]);
+  });
+
+  it("leaves the queue alone when the account changed while an earlier message was still going out", async () => {
+    node.slow = "messages";
+    await type("First");
+    await press(host.querySelector<HTMLElement>('[data-testid="composer-send"]'));
+    await sendNowWith(await type("Mine"));
+    await act(async () => setToken("another-account"));
+    held.splice(0).forEach((go) => go());
+    await flush();
+    expect(posted).toEqual(["messages"]);
+  });
+
+  it("keeps the typed message while the answer to Send now is out", async () => {
+    node.slow = "queue/send-now";
+    await sendNowWith(await type("Mine"));
+    expect(posted).toEqual(["queue/send-now"]);
+    expect(Object.keys(localStorage).some((key) => key.startsWith("outbox-msg:") && localStorage.getItem(key)!.includes("Mine"))).toBe(true);
+    held.splice(0).forEach((go) => go());
+    await flush();
+    expect(posted).toEqual(["queue/send-now", "messages"]);
+  });
+});
+
 it("asks a node that does not name its queue as before", async () => {
   node.names = false;
   await change([A], "answers");
@@ -356,4 +409,13 @@ it("asks a node that does not name its queue as before", async () => {
   await press(offered());
   expect(requests).toEqual([{}]);
   expect(sent).toEqual(["a"]);
+  await change([B], "answers");
+  await answer();
+  node.slow = "messages";
+  await sendNowWith(await type("Mine"));
+  expect(posted.slice(1)).toEqual(["messages"]);
+  held.splice(0).forEach((go) => go());
+  await flush();
+  expect(posted.slice(1)).toEqual(["messages", "queue/send-now"]);
+  expect(sent).toEqual(["a", "b"]);
 });

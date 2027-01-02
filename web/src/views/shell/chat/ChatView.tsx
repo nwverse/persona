@@ -104,7 +104,7 @@ import { conversationKey, pickedLauncher, pickedModel, usePickedLauncher, usePic
 import { splitSkillDraft } from "../../../lib/skill-mentions";
 import { openAsk, unlinkAgentFromTodo, waitsForOwner } from "../../../lib/todos";
 import { recoverUnsentDraft, sendDraft, type CommentImagePicker } from "../../../lib/drafts";
-import { isComposerDraftRecovery, markEdgeAuthRejected } from "../../../lib/composer-outgoing";
+import { isComposerDraftRecovery, markEdgeAuthRejected, runAttachedSendNow } from "../../../lib/composer-outgoing";
 import { backgroundSource, projectChatLines, emptyResponseKey, exchangeSteps, exhaustedEmptyOwnerIds, freshWords, isSaidOnDivider, isUserInput, openRecap, parseUserText, retryEmptyAllowed, savedReply, segments, trailingTurnError, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../../lib/turns";
 import { collectBlockedReviewIds } from "../../../lib/internal-card-review";
 import { foldsBackgroundRounds, relayNeedsAttention } from "../../../lib/background-fold";
@@ -3353,6 +3353,8 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
         setPending((ps) => ps.filter((x) => x.id !== id));
       });
       const beforeRetry = (lastError: unknown) => flight.recheckRetry(lastError, getSession(mid, sid));
+      // The message gives a queue with a name (Codex) another one, so the Send now pressed with it takes the turn before it.
+      if (out.sendNow && shownQueueRevision(row)) void inSendOrder(key, async () => { if (flight.current()) await runAttachedSendNow(out); });
       try {
         const reply = await inSendOrder(key, () => {
           cancelBeforePost.current.delete(id);
@@ -3862,7 +3864,8 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     return withdrawn.size ? filtered.filter((entry) => !withdrawn.has(entry.id.toLowerCase())) : filtered;
   }, [canShowQueueSurface, baseQueueSurfaceVisible, visibleOutbox, outbox, echoedMessageIds, removingQueuedIds, withdrawnQueuedIds]);
   const queueRevision = shownQueueRevision(session);
-  // Ctrl/⌘+Enter in the box: the queue panel's Send now (QueuePanel.tsx), after the message is queued
+  // Ctrl/⌘+Enter in the box: the queue panel's Send now (QueuePanel.tsx), after the message is queued, or before it on a
+  // queue with a name (`deliver`)
   const sendQueueNow = useCallback(async () => {
     try {
       const { sendQueuedNow } = await import("../../chat/queue-send-now");
