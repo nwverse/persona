@@ -520,6 +520,55 @@ func TestALaterTurnKeepsUntrustedReadingInPlan(t *testing.T) {
 	}
 }
 
+// A to-do that two started plans name has no one plan to ask, so it counts as held to plan.
+func TestReadingThatTwoPlansNameStaysInPlan(t *testing.T) {
+	for _, from := range []readingSource{untrustedSources()[0], trustedSources()[0]} {
+		for _, agent := range []string{"claude", "omp"} {
+			t.Run(from.name+"/"+agent, func(t *testing.T) {
+				e := newReadingEnv(t, from, "claude")
+				e.plan(t, readTask)
+				e.hub.waitStarts(t, 1)
+				waitLinkedSession(t, e.svc, e.hub, "notes-sess-1")
+				e.notes.markSessionStopped("notes-sess-1", "Stopped.")
+				id := e.todoID(t)
+				row, err := e.todos.GetTodo(t.Context(), id)
+				if err != nil || row == nil {
+					t.Fatalf("to-do: %v %v", row, err)
+				}
+				first, err := e.st.TaskPlan(t.Context(), row.PlanID)
+				if err != nil || first == nil {
+					t.Fatalf("plan: %v %v", first, err)
+				}
+				second := *first
+				second.ID = "plan_second"
+				if err := e.st.CreateTaskPlan(t.Context(), second); err != nil {
+					t.Fatal(err)
+				}
+				row.PlanID = ""
+				if err := e.todos.CreateTodo(t.Context(), *row); err != nil {
+					t.Fatal(err)
+				}
+				e.finishTodo(t, "the Agent did not start")
+				setReader(t, e.todos, agent)
+				e.from.turn = ownerTurn
+				again := maps.Clone(readTask)
+				again["todo_id"] = id
+				said := e.plan(t, again)
+				if agent == "omp" {
+					if n := e.hub.startCount(); n != 1 || !strings.Contains(said, "needs the user's Start") {
+						t.Errorf("%d started: %s", n, said)
+					}
+					return
+				}
+				e.hub.waitStarts(t, 2)
+				if mode := e.hub.startAt(1)["permission_mode"]; mode != proto.ModePlan {
+					t.Errorf("started in %v, want plan: %s", mode, said)
+				}
+			})
+		}
+	}
+}
+
 // The inbox's own conversation starts nothing itself, and nobody takes over a to-do it made without being handed it.
 func TestTheInboxStartsNoReading(t *testing.T) {
 	for _, from := range []readingSource{

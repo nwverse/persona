@@ -2,7 +2,6 @@ package assistant
 
 import (
 	"context"
-	"errors"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
@@ -45,10 +44,11 @@ func (s *Service) trustsTaskReviews(ctx context.Context, t *PlanTask) bool {
 	return !t.PlanOnly && s.trustsReviews(ctx, firstNonEmpty(todo.Origin, t.Origin, t.Supervisor), firstNonEmpty(todo.InboxItem, t.InboxItem), rolepipeline.Starting(ctx))
 }
 
-// planOnlyTodo reports whether todo, which is there, still waits in plan for the owner's Start (PlanOnly).
+// planOnlyTodo reports whether todo, which is there, still waits in plan for the owner's Start (PlanOnly), or may: its plan
+// is unreadable, or several name it.
 func (s *Service) planOnlyTodo(ctx context.Context, todo todobook.Todo) bool {
 	p, i, err := s.findPlanAssignment(ctx, todo, nil)
-	return err != nil && !errors.Is(err, errTaskNotInPlan) || err == nil && p != nil && i >= 0 && p.Tasks[i].PlanOnly && !p.Tasks[i].ownerApproved()
+	return err != nil || p != nil && i >= 0 && p.Tasks[i].PlanOnly && !p.Tasks[i].ownerApproved()
 }
 
 // trustsPlan is trustsTaskReviews for t as conversation starts it. A to-do that is there keeps its plan's PlanOnly.
@@ -78,8 +78,8 @@ func (s *Service) holdToPlan(ctx context.Context, t todobook.Todo, task *PlanTas
 	} else if p, i, err := s.findPlanAssignment(ctx, t, nil); err == nil && p != nil && i >= 0 {
 		task = &p.Tasks[i]
 		reads = reads || task.PlanOnly && task.onlyReads()
-	} else if task = (&PlanTask{TodoID: t.ID, Origin: t.Origin, InboxItem: t.InboxItem}); reads && err != nil && !errors.Is(err, errTaskNotInPlan) {
-		return err
+	} else {
+		task = &PlanTask{TodoID: t.ID, Origin: t.Origin, InboxItem: t.InboxItem, PlanOnly: err != nil}
 	}
 	if !reads || task.ownerApproved() || s.trustsTaskReviews(ctx, task) {
 		return nil
