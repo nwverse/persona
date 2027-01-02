@@ -10,7 +10,7 @@ import (
 )
 
 // The task files' side of the root package (#7891, #10511, internal/assistant/task/taskfiles): the to-do book's field
-// type, the names the rest of the package calls them by, and the Host they reach the rest of the assistant through.
+// type, the names the rest of the package calls them by, and the collaborator wiring for the component.
 // Which files a task's Agent hands over, their copies, what each task handed over so far and the turn's whole answer
 // are the component's.
 
@@ -32,10 +32,35 @@ func taskFilePrompts(files []taskFile) []prompts.TaskFile {
 	return taskfiles.Prompts(componentTaskFiles(files))
 }
 
-// taskFiles is the Service's task files. They hold no state but the to-do book's taskFiles field, so each use makes
-// them on that field, on a Service a test builds as a literal too.
+// taskFiles is the Service's task files. They hold no state but the to-do book's taskFileRecords field, so each use
+// makes them on that field, on a Service a test builds as a literal too.
 func (s *Service) taskFiles() *taskfiles.Component {
-	return taskfiles.New(taskFilesHost{s}, &s.tasks.taskFileRecords)
+	return taskfiles.New(s, &s.tasks.taskFileRecords,
+		taskfiles.WithRouting(
+			func(ctx context.Context, sid string) bool {
+				_, ok := s.reporterOf(ctx, sid)
+				return ok
+			},
+			func(ctx context.Context) string { return s.settings(ctx).Main },
+		),
+		taskfiles.WithMachines(
+			s.sameMachine,
+			func(id string) string {
+				if m, ok := s.fleetMachineByID(id, false); ok {
+					return m.Home
+				}
+				return ""
+			},
+		),
+		taskfiles.WithTransfer(
+			func(ctx context.Context, machine, p string) (string, []byte, error) {
+				name, _, data, err := s.readAttachment(ctx, machine, p)
+				return name, data, err
+			},
+			s.uploadBytesInto,
+			s.lastTurnItems,
+		),
+	)
 }
 
 // taskFilesTask is what the task files read of t: its id, the conversation that opened it, its supervisor's and
@@ -96,44 +121,4 @@ func componentTaskFiles(files []taskFile) []taskfiles.File {
 		out = append(out, taskfiles.File(f))
 	}
 	return out
-}
-
-// taskFilesHost is the task files' Host: the Service it forwards to, held in a field (platform_host.go says why).
-type taskFilesHost struct{ s *Service }
-
-var _ taskfiles.Host = taskFilesHost{}
-
-func (h taskFilesHost) Call(ctx context.Context, device, method string, params, out any) error {
-	return h.s.call(ctx, device, method, params, out)
-}
-
-func (h taskFilesHost) Logf(format string, args ...any) { h.s.logf(format, args...) }
-
-func (h taskFilesHost) Reporting(ctx context.Context, sid string) bool {
-	_, ok := h.s.reporterOf(ctx, sid)
-	return ok
-}
-
-func (h taskFilesHost) MainConversation(ctx context.Context) string { return h.s.settings(ctx).Main }
-
-func (h taskFilesHost) SameMachine(a, b string) bool { return h.s.sameMachine(a, b) }
-
-func (h taskFilesHost) MachineHome(id string) string {
-	if m, ok := h.s.fleetMachineByID(id, false); ok {
-		return m.Home
-	}
-	return ""
-}
-
-func (h taskFilesHost) ReadFile(ctx context.Context, machine, p string) (string, []byte, error) {
-	name, _, data, err := h.s.readAttachment(ctx, machine, p)
-	return name, data, err
-}
-
-func (h taskFilesHost) UploadFile(ctx context.Context, machine, name string, data []byte, dest string) (string, error) {
-	return h.s.uploadBytesInto(ctx, machine, name, data, dest)
-}
-
-func (h taskFilesHost) LastTurnItems(ctx context.Context, machine, sid string) ([]proto.Item, bool) {
-	return h.s.lastTurnItems(ctx, machine, sid)
 }
