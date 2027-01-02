@@ -39,7 +39,7 @@ func TestScheduleRoutineExecutionMachine(t *testing.T) {
 	c.host.(*hostST).serviceHostStub = serviceHostStub{Host: h}
 	setTasks(c)
 	ctx := t.Context()
-	if c.host.SettingsMachineID(ctx) != "server" {
+	if c.settingsMachineID(ctx) != "server" {
 		t.Fatal("expected offline default")
 	}
 	const create = `{"time":"09:00","title":"Check","prompt":"Check status",`

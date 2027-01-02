@@ -47,7 +47,7 @@ func NextTaskState(old *TaskStateNote, text string, now time.Time) *TaskStateNot
 
 func validateTaskState(text string) error {
 	if len(text) > TaskStateMaxBytes {
-		return fmt.Errorf("task state must be at most %d bytes", TaskStateMaxBytes)
+		return fmt.Errorf("task state must be at most %d UTF-8 bytes (got %d bytes); keep only cursors and conclusions in the state note and store long lists in the project knowledge base", TaskStateMaxBytes, len(text))
 	}
 	return nil
 }
@@ -124,9 +124,14 @@ func TaskStatePrompt(task Task) string {
 // (latestRunPrompt).
 const taskStateRunHead = "（At the end of this run, if the task state changed, call schedule_state_set with run_key " // i18n-ignore: English prompt delimiters, not Chinese copy
 
-const taskStateRunTail = " and text set to the updated state (the parameter is named text, not state; up to 4096 bytes). Keep cursors and what was already reported.）" // i18n-ignore: English prompt delimiters, not Chinese copy
+const taskStateRunTail = " and text set to the updated state (the parameter is named text, not state; up to 4096 UTF-8 bytes). Keep only cursors and conclusions in the state note; store long lists in the project knowledge base.）" // i18n-ignore: English prompt delimiters, not Chinese copy
 
-// taskStateRunTailLegacy is the previous wording ("the updated state text"), which models misread as a state
+// taskStateRunTailReported is the wording before UTF-8 byte counting and project-knowledge-base guidance were added.
+// It stays parseable so a hub upgrade still reads the key from a prompt an older hub sent for a run in flight
+// (#53522, rolling upgrade).
+const taskStateRunTailReported = " and text set to the updated state (the parameter is named text, not state; up to 4096 bytes). Keep cursors and what was already reported.）" // i18n-ignore: English prompt delimiters, not Chinese copy
+
+// taskStateRunTailLegacy is the oldest wording ("the updated state text"), which models misread as a state
 // parameter. It stays parseable so a hub upgrade still reads the key from a prompt an older hub sent for a run in
 // flight (#33593, rolling upgrade).
 const taskStateRunTailLegacy = " and the updated state text (up to 4096 bytes). Keep cursors and what was already reported.）" // i18n-ignore: English prompt delimiters, not Chinese copy
@@ -739,10 +744,11 @@ func runKeyIn(it proto.Item) string {
 	return ""
 }
 
-// runKeyFromTail reads the key between the head and the line's tail. It accepts the current tail and
-// taskStateRunTailLegacy so a hub upgrade still parses a prompt an older hub sent for a run in flight.
+// runKeyFromTail reads the key between the head and the line's tail. It accepts the current tail and the earlier
+// wordings (taskStateRunTailReported, taskStateRunTailLegacy) so a hub upgrade still parses a prompt an older hub
+// sent for a run in flight.
 func runKeyFromTail(rest string) (string, bool) {
-	for _, tail := range []string{taskStateRunTail, taskStateRunTailLegacy} {
+	for _, tail := range []string{taskStateRunTail, taskStateRunTailReported, taskStateRunTailLegacy} {
 		if key, ok := strings.CutSuffix(rest, tail); ok {
 			return key, true
 		}

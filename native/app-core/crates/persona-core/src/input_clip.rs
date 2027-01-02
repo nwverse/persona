@@ -73,6 +73,16 @@ pub fn clip(json: &str, encoding: Encoding) -> Result<String, &'static str> {
     Ok(out)
 }
 
+/// Decode a validated string token as encoding/json does, including unpaired UTF-16 escapes.
+#[cfg(feature = "halfclose-handoff-plan")]
+pub(crate) fn go_string(raw: &RawValue) -> Option<String> {
+    let token = raw.get();
+    if !token.starts_with('"') {
+        return None;
+    }
+    Some(Encoding::Go.read_text(token)?.decoded.into_owned())
+}
+
 fn note(bytes: usize) -> String {
     format!("\n…（已截断，共 {bytes} 字节）") // i18n-ignore: persisted transcript cut marker
 }

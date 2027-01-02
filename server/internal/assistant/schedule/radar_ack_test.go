@@ -57,7 +57,11 @@ func TestRoutineToolAcknowledgesAlertWithAudit(t *testing.T) {
 	occurred := time.Date(2030, 1, 2, 4, 0, 0, 0, time.UTC)
 	now := occurred.Add(time.Hour)
 	host := &radarAckTestHost{target: "conv_supervisor"}
-	component := New(host, WithRuntimeCallbacks(nil, nil, host.SnapshotOld, nil, nil, nil, nil))
+	component := New(host,
+		WithRuntimeCallbacks(nil, nil, host.SnapshotOld, nil, nil, nil, nil),
+		WithSpacePrivacy(host.CrossSpaceDenied, host.SelfSpace, nil, nil, nil),
+		WithSettingsQueries(nil, nil, nil, nil, host.ScheduleFailureTarget),
+	)
 	component.sched.Loaded = true
 	component.sched.Tasks = []Task{{ID: "routine_ack", Title: "Example", Enabled: true}}
 	component.sched.now = func() time.Time { return now }
@@ -83,7 +87,11 @@ func TestRoutineToolAcknowledgesAlertWithAudit(t *testing.T) {
 
 func newRadarAckComponent(target string) (*Component, *radarAckTestHost) {
 	host := &radarAckTestHost{target: target}
-	component := &Component{host: host}
+	component := New(host,
+		WithRuntimeCallbacks(nil, nil, host.SnapshotOld, nil, nil, nil, nil),
+		WithSpacePrivacy(host.CrossSpaceDenied, host.SelfSpace, nil, nil, nil),
+		WithSettingsQueries(nil, nil, nil, nil, host.ScheduleFailureTarget),
+	)
 	component.sched.Loaded = true
 	component.sched.Tasks = []Task{{ID: "routine_ack", Title: "Example", Enabled: true}}
 	component.sched.now = func() time.Time { return time.Date(2030, 1, 2, 5, 0, 0, 0, time.UTC) }

@@ -11,7 +11,8 @@ use serde_json::Value;
 #[cfg(any(
     feature = "chat-search",
     feature = "chat-replay",
-    feature = "lookup-background-presets"
+    feature = "lookup-background-presets",
+    feature = "halfclose-handoff-plan"
 ))]
 macro_rules! pattern {
     ($pattern:expr) => {{
@@ -20,6 +21,9 @@ macro_rules! pattern {
         &*RE
     }};
 }
+
+#[cfg(any(feature = "lookup-background-presets", feature = "halfclose-handoff-plan"))]
+pub(super) mod receipt;
 
 /// Embedded messages use Go struct decoding, not the item's own wire decoder. Validate every
 /// occurrence in wire order, including mixed-case keys. A map would discard a previous type

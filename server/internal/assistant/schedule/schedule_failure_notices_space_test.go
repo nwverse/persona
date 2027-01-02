@@ -67,7 +67,11 @@ func newSpaceRedactFailureNoticeService(t testing.TB, redacted ...string) (*Comp
 		red[sp] = true
 	}
 	sh := &spaceRedactHost{hostL4: baseHost, redactedSpaces: red}
-	return NewWithFeatures(sh, nil, nil, sh.PushRoutine, WithTestPorts()), f, sh
+	return NewWithFeatures(sh, nil, nil, sh.PushRoutine,
+		WithTestPorts(),
+		WithSpacePrivacy(sh.CrossSpaceDenied, nil, sh.ExitRedact, sh.RedactedNotice, nil),
+		WithSettingsQueries(nil, nil, nil, nil, sh.ScheduleFailureTarget),
+	), f, sh
 }
 
 func TestFailureNoticeRecoveryPreservesSpaceAndRedactsTitle(t *testing.T) {

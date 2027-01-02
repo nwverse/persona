@@ -4,6 +4,7 @@
 // and Web (`web/src/lib/main-chat-fold.ts`). Zero `@kit.*` or ArkUI imports.
 
 import type { TranscriptFold, TranscriptItem } from './Domain';
+import { projectedDetachCategory } from './MainChatBackgroundProjection.ts';
 
 export type MainChatDetachCategory =
   | ''
@@ -253,6 +254,10 @@ export function legacyToolNamesMayHideOwnerAlert(toolNames: readonly string[] | 
  * strictly fail-open: returns `''` whenever any signal is uncertain, owner-facing, or unrecognized.
  */
 export function classifyMainChatDetachEvidence(ev: MainChatDetachEvidence): MainChatDetachCategory {
+  return projectedDetachCategory(ev, () => classifyMainChatDetachEvidenceTS(ev));
+}
+
+function classifyMainChatDetachEvidenceTS(ev: MainChatDetachEvidence): MainChatDetachCategory {
   if (!ev || ev.has_items !== true) return '';
   if (ev.wake === true) return '';
   if (ev.supervision_user === true || ev.supervision_level === 'user') return '';

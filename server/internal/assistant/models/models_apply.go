@@ -546,7 +546,7 @@ func (c *Component) resolveFallbackLauncherBinding(ctx context.Context, purposeI
 		roomHere = c.roomLaunchers(ctx, machine, "", false)
 	}
 	var accounts []proto.UsageAccount
-	if dev := c.host.DeviceLayer(); dev != nil {
+	if dev := c.deviceLayer(); dev != nil {
 		accounts = dev.UsageAccounts(ctx)
 	}
 	now := time.Now()

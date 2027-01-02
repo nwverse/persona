@@ -23,10 +23,10 @@ import (
 
 // CapacitySnapshot is the current view; zero when there is no fleet or no pool data.
 func (c *Component) CapacitySnapshot(ctx context.Context) proto.CapacitySnapshot {
-	if c.host.DeviceLayer() == nil {
+	if c.deviceLayer() == nil {
 		return proto.CapacitySnapshot{}
 	}
-	return c.host.DeviceLayer().CapacitySnapshot(ctx)
+	return c.deviceLayer().CapacitySnapshot(ctx)
 }
 
 // LauncherProvider maps a launcher on a machine to the upstream provider id its pooled accounts are listed under
