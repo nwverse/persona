@@ -301,6 +301,7 @@ pub(super) fn history() -> Vec<Case> {
     task_notices(&mut rows);
     followups(&mut rows);
     turn_boundaries(&mut rows);
+    continuation_sources(&mut rows);
     rows
 }
 
@@ -314,8 +315,21 @@ fn task_notices(rows: &mut Vec<Case>) {
     let mut app = opening(&notice);
     app["client_msg_id"] = json!("app-id");
     add_turn(rows, "notice/client", app, None);
-    let known = format!("🔔 任务「Example」做完了\n{body}");
-    add_turn(rows, "notice/known", opening(&known), Some("system"));
+    for (name, text, system) in [
+        ("known", format!("🔔 任务「Example」做完了\n{body}"), true),
+        ("machine", format!("{header}（Example）\n{body}"), true),
+        ("empty-machine", format!("{header}（）\n{body}"), false),
+        ("empty-title", notice.replace("Example", ""), false),
+        ("extra-word", format!("{header} later\n{body}"), false),
+        ("quoted", format!("{OWNER}\n{notice}"), false),
+    ] {
+        add_turn(
+            rows,
+            &format!("notice/{name}"),
+            opening(&text),
+            system.then_some("system"),
+        );
+    }
 }
 
 const LIMIT: &str = "<persona-limit-continue />\nContinue";
@@ -363,6 +377,58 @@ fn followups(rows: &mut Vec<Case>) {
     }
 }
 
+fn continuation_sources(rows: &mut Vec<Case>) {
+    let embedded = r#"<persona-context kind="message-source">{"kind":"followup"}</persona-context>"#;
+    let malformed = r#"<persona-context kind="message-source">{</persona-context>"#;
+    let mut daily = followup(LIMIT);
+    daily["injected"] = json!({"kind":"followup","state":"daily"});
+    let mut peer = followup(LIMIT);
+    peer["from"] = json!("Example");
+    let mut image = followup(LIMIT);
+    image["kind"] = json!("image");
+    let mut scheduled = opening(LIMIT);
+    scheduled["source"] = json!({"kind":"scheduled_task"});
+    for (name, item, separate) in [
+        ("embedded", opening(&format!("{embedded}\n{LIMIT}")), false),
+        ("owner", followup(&format!("{OWNER}\n{LIMIT}")), true),
+        ("malformed", followup(&format!("{malformed}\n{LIMIT}")), true),
+        ("noncanonical-wake", followup(&WAKE.replace("title", "other")), true),
+        ("injected", daily, true),
+        ("from", peer, true),
+        ("image", image, true),
+        ("scheduler", scheduled, true),
+    ] {
+        rows.push(Case {
+            name: format!("source/{name}"),
+            input: json!({"items":[item],"origin_format":"wire","starred_item_ids":["u#0"]}),
+            want: position(Some("scheduled_task"), separate.then_some("starred")),
+            before_annotation: None,
+        });
+    }
+    // The raw reader only reparses followups. Project restores missing injections on other
+    // local text, too, but never infers one for an external scheduler's visible instructions.
+    for (kind, origin) in [("patrol", "scheduled_task"), ("conversation", "conversation")] {
+        let mut item = opening(LIMIT);
+        item["source"] = json!({"kind":kind});
+        rows.push(Case {
+            name: format!("source/{kind}"),
+            input: json!({"items":[item],"origin_format":"wire","starred_item_ids":["u#0"]}),
+            want: json!({"inputs":[]}),
+            before_annotation: Some(position(Some(origin), Some("starred"))),
+        });
+    }
+    for (name, item) in [("implicit", opening(LIMIT)), ("explicit", followup(LIMIT))] {
+        rows.push(Case {
+            name: format!("mixed/{name}"),
+            input: json!({"items":[item,
+                {"id":"u#1","seq":2,"role":"user","kind":"text","source":{"kind":"notice"},"text":"Update"}],
+                "origin_format":"wire","starred_item_ids":["u#0"]}),
+            want: position(Some("scheduled_task"), Some("starred")),
+            before_annotation: None,
+        });
+    }
+}
+
 fn turn_boundaries(rows: &mut Vec<Case>) {
     let mut structured = followup(LIMIT);
     structured["injected"] = json!({"kind":"followup","state":"limit_continue"});
@@ -372,13 +438,17 @@ fn turn_boundaries(rows: &mut Vec<Case>) {
     queued["queued"] = json!(true);
     let mut exchange = opening("System");
     exchange["source"] = json!({"kind":"system"});
+    let mut supervision = opening("Check again");
+    supervision["source"] = json!({"kind":"supervision"});
     for (name, mut next) in [
         ("whitespace", opening("  \t ")),
         ("continuation", opening(LIMIT)),
+        ("legacy-followup", followup(LIMIT)),
         ("structured", structured),
         ("queued", queued),
         ("wake-flag", wake),
-        ("exchange", exchange),
+        ("system", exchange),
+        ("supervision", supervision),
     ] {
         next["id"] = json!("v#0");
         next["seq"] = json!(2);
@@ -394,8 +464,10 @@ fn turn_boundaries(rows: &mut Vec<Case>) {
             // Go skips non-input groups before moving the end. An explicit wake still cuts off evidence.
             let want = match name {
                 "wake-flag" => position(None, None),
-                "exchange" => {
-                    json!({"inputs":[{"id":"u#0","seq":1},{"id":"v#0","seq":2,"marks":[mark],"origin":"system"}]})
+                // A decision alone cannot reveal a supervision turn, but it cannot leak backwards either.
+                "supervision" if mark == "decision" => position(None, None),
+                "system" | "supervision" => {
+                    json!({"inputs":[{"id":"u#0","seq":1},{"id":"v#0","seq":2,"marks":[mark],"origin":name}]})
                 }
                 _ => position(None, Some(mark)),
             };
@@ -672,7 +744,7 @@ pub(super) fn check(go: &Value, history: &[Case], replies: &[Case], overlays: &[
     assert!(errors.is_empty(), "{}", errors.join("\n"));
     assert_eq!(
         differences.len(),
-        17,
-        "10 recovery/approval rows and 7 owner-level digests"
+        19,
+        "10 recovery/approval rows, 7 owner-level digests and 2 restored continuations"
     );
 }
