@@ -166,6 +166,48 @@ func TestCodexQueueShowsAQueuedMessage(t *testing.T) {
 	}
 }
 
+func TestCodexQueueSendNowImmediatelyAfterAdd(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		q := startCodexQueue(t, true)
+		hold := make(chan struct{})
+		release := sync.OnceFunc(func() { close(hold) })
+		t.Cleanup(release)
+		q.mu.Lock()
+		q.hold = hold
+		q.mu.Unlock()
+		read(t, q.ask(send, q.id, map[string]any{"text": "follow-up", "steer": false, "client_msg_id": "queued-now", "origin_known": true}), queued)
+		row := q.row(q.id)
+		if c := row.Capabilities; !slices.Equal(row.Queued, []string{"follow-up"}) || c == nil || !c.QueueUnverified ||
+			c.QueueRevision != "" || c.QueueSendNow == nil || *c.QueueSendNow {
+			t.Fatalf("expected unverified text before the list returned, got %q %+v", row.Queued, c)
+		}
+		// Capture the first actionable row, without injecting a change notification or retrying the click.
+		release()
+		q.untilRow("Send now after the list", q.id, func(s proto.Session) bool {
+			row = s
+			return len(s.Queued) == 1 && s.Capabilities != nil && is(s.Capabilities.QueueSendNow)
+		})
+		if row.Capabilities.QueueUnverified || row.Capabilities.QueueRevision == "" {
+			t.Fatalf("actionable queue without a verified revision: %+v", row.Capabilities)
+		}
+		if replace {
+			q.queue.SeedInputs(map[string]any{"id": "replacement", "input": []map[string]any{{"type": "text", "text": "follow-up"}}})
+		}
+		err := q.sendsNowAt(row.Capabilities.QueueRevision)
+		left, deleted, _, steers, starts := q.queue.Snapshot()
+		if replace {
+			wantRefusal(t, err, "send_now_unrecognized")
+			var data struct{ Reason string }
+			if json.Unmarshal(err.(*rpc.Error).Data, &data) != nil || data.Reason != "codex_head_changed" ||
+				len(steers)+len(deleted)+len(starts) != 0 || len(left) != 1 || left[0]["id"] != "replacement" {
+				t.Fatalf("replaced head: reason=%q left=%v deleted=%v steers=%v starts=%v", data.Reason, left, deleted, steers, starts)
+			}
+		} else if err != nil || len(left) != 0 || len(deleted) != 1 || len(steers) != 1 || steers[0]["clientUserMessageId"] != "queued-now" {
+			t.Fatalf("first click at %q: err=%v left=%v deleted=%v steers=%v", row.Capabilities.QueueRevision, err, left, deleted, steers)
+		}
+	}
+}
+
 // Send now puts the first waiting message into the turn whole and takes it out of the queue. Without a turn it starts
 // the stored message by its id. With nothing waiting it is refused.
 func TestCodexQueueSendNow(t *testing.T) {

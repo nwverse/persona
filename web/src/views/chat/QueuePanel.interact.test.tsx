@@ -51,6 +51,48 @@ describe("Codex queue revisions", () => {
   });
   const revised = { ...codex, capabilities: { ...codex.capabilities, queue_revision: "new" } };
 
+  it("honors an older assistant node's Send now capability only on its projected head", async () => {
+    vi.mocked(api).mockResolvedValueOnce({});
+    const legacy = { ...codex, capabilities: { queue_edit: true, queue_expected: true, queue_send_now: true } };
+    const pending = [{ id: "local", raw: "A", queued: true }];
+    render(<QueuePanel session={{ ...legacy, queued: [] }} draftKey="legacy-send" canEdit optimistic={pending} />);
+    expect(host.querySelector("[data-send-now]")).toBeNull();
+    render(<QueuePanel session={{ ...legacy, capabilities: { ...legacy.capabilities, queue_unverified: true } }} draftKey="legacy-send" canEdit />);
+    expect(host.querySelector("[data-send-now]")).toBeNull();
+    render(<QueuePanel session={legacy} draftKey="legacy-send" canEdit />);
+    expect(host.querySelectorAll("[data-send-now]")).toHaveLength(1);
+    click(within(0, "[data-send-now]"));
+    await settle();
+    expect(calls()).toEqual([["/sessions/m/s/queue/send-now", {}]]);
+  });
+
+  it("offers Send now on the legacy assistant head when both fields are omitted and honors explicit false", async () => {
+    vi.mocked(api).mockResolvedValueOnce({});
+    const disabled = { ...codex, capabilities: { ...codex.capabilities, queue_send_now: false } };
+    render(<QueuePanel session={disabled} draftKey="legacy-default" canEdit />);
+    expect(host.querySelector("[data-send-now]")).toBeNull();
+    render(<QueuePanel session={codex} draftKey="legacy-default" canEdit />);
+    expect(host.querySelectorAll("[data-send-now]")).toHaveLength(1);
+    click(within(0, "[data-send-now]"));
+    await settle();
+    expect(calls()).toEqual([["/sessions/m/s/queue/send-now", {}]]);
+  });
+
+  it("sends the first actionable assistant head with its displayed revision", async () => {
+    vi.mocked(api).mockResolvedValueOnce({});
+    const pending = [{ id: "local", raw: "A", queued: true }];
+    render(<QueuePanel session={{ ...codex, queued: [] }} draftKey="immediate" canEdit optimistic={pending} />);
+    expect(texts()).toEqual(["A"]);
+    expect(host.querySelector("[data-send-now]")).toBeNull();
+    const unverified = { ...codex, capabilities: { ...codex.capabilities, queue_unverified: true, queue_send_now: false } };
+    render(<QueuePanel session={unverified} draftKey="immediate" canEdit />);
+    expect(host.querySelector("[data-send-now]")).toBeNull();
+    render(<QueuePanel session={revised} draftKey="immediate" canEdit />);
+    click(within(0, "[data-send-now]"));
+    await settle();
+    expect(calls()).toEqual([["/sessions/m/s/queue/send-now", { expected_queue_revision: "new" }]]);
+  });
+
   it("rejects a revisionless lookup overtaken by a push with the same text", async () => {
     let resolve!: (value: ReturnType<typeof page>) => void;
     vi.mocked(api).mockImplementationOnce(() => new Promise(done => { resolve = done; }));

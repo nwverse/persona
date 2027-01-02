@@ -315,7 +315,7 @@ function QueuePanelBody({
   // While the stale queue snapshot still contains rows already echoed, visible positions do not match full queue
   // indexes. Reordering by those indexes could move the wrong entry; wait for the snapshot to catch up.
   const echoHidden = shown.length < allShown.length;
-  // Codex supports steering even during POST (#21867). Other rows need positive queue evidence: a projected server
+  // Pane-driven Codex supports steering even during POST (#21867). Other rows need positive queue evidence: a projected server
   // index, an explicit queue receipt, or a client id named by the server's waiting list (queue_withdraw). An
   // unanswered receipt is not evidence: the node also omits `queued` when the agent became idle and took the message
   // as a new turn, so opening Send now on a stale working snapshot would offer a fake action.
@@ -327,9 +327,14 @@ function QueuePanelBody({
   );
   const isOffline = offline ?? storeOffline;
   const resumeInFlight = useRelayDeliverInFlight(session.session_id, "resume");
-  const canSend = (row: Row) => !row.unconfirmed && !sentNow.has(row.id) && !isEchoedRow(row) && !isOffline && (
-    row.i >= 0 || row.queued === true || session.agent === "codex"
-  );
+  const canSend = (row: Row) => {
+    if (row.unconfirmed || sentNow.has(row.id) || isEchoedRow(row) || isOffline) return false;
+    // takesNow handles legacy capabilities. Only a projected head can be sent.
+    if (session.assistant && session.agent === "codex" && !runtimeSource) {
+      return row.i === 0;
+    }
+    return row.i >= 0 || row.queued === true || session.agent === "codex";
+  };
   const nextInput = shown.find(canSend);
   const waiting = visibleOptimistic.filter((p) => !p.queued && !sentNow.has(p.id));
   // The header names only rows still visible after transcript echoes removed their own row.

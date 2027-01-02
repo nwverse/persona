@@ -237,6 +237,11 @@ func (c *CodexConn) ProjectCodexQueue(session, thread string, ttl time.Duration,
 		}
 		return ListedCodexQueueTexts(entries), nil, CodexQueueRevision(thread, entries), CodexInternalCount(entries), nil
 	}, func([]string, bool) { notify() })
+	// An acknowledged add can extend a fresh cache before the list supplies
+	// submission IDs. Show the text immediately, but keep that queue unverified.
+	if revision == "" && (len(texts) > 0 || internal > 0) {
+		unknown = true
+	}
 	return codexqueue.DisplayTexts(texts), revision, internal, unknown
 }
 
