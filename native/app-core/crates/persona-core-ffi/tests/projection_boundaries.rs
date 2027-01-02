@@ -515,6 +515,41 @@ fn c_abi_handoff_refusal_is_not_a_negative_decision_or_an_empty_inventory() {
     );
 }
 
+#[cfg(all(feature = "task-review-replay", not(feature = "release-android")))]
+#[test]
+fn repository_errors_and_disabled_actions_are_not_binding_failures() {
+    use persona_core::{
+        persona_core_project_question_review as review, persona_core_project_runtime_policy_rotation as rotation,
+        persona_core_project_task_repositories as repositories,
+    };
+    use serde_json::json;
+
+    for f in [repositories, review, rotation] {
+        assert_replay_refuses_malformed(f);
+        assert!(call(f, b"{}").is_none());
+    }
+    assert_eq!(
+        project(repositories, &json!({"operation":"alias","input":{"alias":".."}})),
+        false
+    );
+    assert_eq!(
+        project(
+            review,
+            &json!({"profile":"ios_current","interaction":{"id":"q","kind":"question",
+        "questions":[{"question":"Which?"}]},"operation":{"action":"submit"}})
+        ),
+        json!({"allowed":false,"resolution":null,"reviewing":false})
+    );
+    assert_eq!(
+        project(
+            rotation,
+            &json!({"caps":{},"assistant":true,"carries_policy":true,
+        "running":{"policy":"a","style":""}, "sending":{"policy":"","style":""}})
+        ),
+        json!({"running_text":"a","sending_text":"","rotates":false})
+    );
+}
+
 #[cfg(all(feature = "frame-replay", not(feature = "release-android")))]
 #[test]
 fn c_abi_lock_and_frame_replays_preserve_nulls_and_unsigned_numbers() {

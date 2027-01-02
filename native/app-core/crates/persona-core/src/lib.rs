@@ -22,6 +22,7 @@ mod markdown_syntax;
 mod projection_input;
 #[cfg(any(feature = "agent-bots", feature = "chat-search", feature = "session-search"))]
 mod search_card;
+mod sha256;
 mod todo;
 #[cfg(any(feature = "agent-bots", feature = "session-search"))]
 mod visible_text;
@@ -103,9 +104,13 @@ pub mod pref_scope;
 pub mod preview_handoff;
 pub mod prompt_cache;
 pub mod provider_import_link;
+#[cfg(feature = "task-review-replay")]
+pub mod question_review;
 pub mod recents;
 pub mod reply_language;
 pub mod rewind_edit;
+#[cfg(feature = "task-review-replay")]
+pub mod runtime_policy_rotation;
 pub mod screen_input;
 #[cfg(feature = "frame-replay")]
 pub mod screen_link;
@@ -127,6 +132,8 @@ pub mod stream_chunks;
 pub mod stream_repair;
 pub mod sync;
 pub mod task_index;
+#[cfg(feature = "task-review-replay")]
+pub mod task_repositories;
 pub mod time_rule;
 pub mod todo_counts;
 #[cfg(feature = "snapshot-replay")]

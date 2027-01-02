@@ -382,6 +382,13 @@ pub(super) fn optional_record<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d:
 #[serde(transparent)]
 pub(super) struct Record<T>(T);
 
+#[cfg(feature = "task-review-replay")]
+impl<T> Record<T> {
+    pub(super) fn into_inner(self) -> T {
+        self.0
+    }
+}
+
 impl<T> Deref for Record<T> {
     type Target = T;
 

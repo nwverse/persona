@@ -866,6 +866,13 @@ frame one microsecond beyond it: only the Web reader includes that frame in the 
 257 bursts before reading twice, too. Apple keeps the newest 256, Web returns all 257, and both drain on read.
 Keep those distinctions separate from agreement on the original fixtures.
 
+## Compare draft previews and manager writes separately (#53470)
+
+A custom URL can be pending on the Web but needs a resolved source when saved. A container alias can be
+previewed before there are any rows, but the manager rejects a checkout with no rows. Exercise both stages
+with the same inputs. Check the exact manager error too: a raw non-ASCII digit in a link changes Go's
+`RawPath`, so it fails the ownership check before the decimal-number check.
+
 ## Compare the preview offer before browser parsing (#53351)
 
 The node validates the page with a resolver that never looks up names. A private IP literal needs consent;

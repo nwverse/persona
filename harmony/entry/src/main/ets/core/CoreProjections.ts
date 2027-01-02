@@ -108,6 +108,9 @@ export interface CoreProjectionHooks {
   coreProjectPreviewHandoff?: ReplayHook;
   coreProjectPlanContinuation?: ReplayHook;
   coreProjectPersonaCards?: ReplayHook;
+  coreProjectTaskRepositories?: ReplayHook;
+  coreProjectQuestionReview?: ReplayHook;
+  coreProjectRuntimePolicyRotation?: ReplayHook;
   /** Optional replays only. Keep the hub's counts, effective settings and MIME authoritative. */
   coreProjectTodoCounts?: (input: string) => string;
   coreProjectPrefScope?: (input: string) => string;
@@ -206,6 +209,9 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectPreviewHandoff) next.coreProjectPreviewHandoff = source.coreProjectPreviewHandoff;
   if (source.coreProjectPlanContinuation) next.coreProjectPlanContinuation = source.coreProjectPlanContinuation;
   if (source.coreProjectPersonaCards) next.coreProjectPersonaCards = source.coreProjectPersonaCards;
+  if (source.coreProjectTaskRepositories) next.coreProjectTaskRepositories = source.coreProjectTaskRepositories;
+  if (source.coreProjectQuestionReview) next.coreProjectQuestionReview = source.coreProjectQuestionReview;
+  if (source.coreProjectRuntimePolicyRotation) next.coreProjectRuntimePolicyRotation = source.coreProjectRuntimePolicyRotation;
   if (source.coreProjectTodoCounts) next.coreProjectTodoCounts = source.coreProjectTodoCounts;
   if (source.coreProjectPrefScope) next.coreProjectPrefScope = source.coreProjectPrefScope;
   if (source.coreProjectFileTypesExt) next.coreProjectFileTypesExt = source.coreProjectFileTypesExt;
@@ -334,6 +340,12 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (handoff) merged.coreProjectPreviewHandoff = handoff;
   if (continuation) merged.coreProjectPlanContinuation = continuation;
   if (cards) merged.coreProjectPersonaCards = cards;
+  const repositories = optionalReplay(() => hooks.coreProjectTaskRepositories);
+  const review = optionalReplay(() => hooks.coreProjectQuestionReview);
+  const rotation = optionalReplay(() => hooks.coreProjectRuntimePolicyRotation);
+  if (repositories) merged.coreProjectTaskRepositories = repositories;
+  if (review) merged.coreProjectQuestionReview = review;
+  if (rotation) merged.coreProjectRuntimePolicyRotation = rotation;
   if (hooks.coreProjectTodoCounts) merged.coreProjectTodoCounts = hooks.coreProjectTodoCounts;
   if (hooks.coreProjectPrefScope) merged.coreProjectPrefScope = hooks.coreProjectPrefScope;
   if (hooks.coreProjectFileTypesExt) merged.coreProjectFileTypesExt = hooks.coreProjectFileTypesExt;
@@ -583,6 +595,18 @@ export function projectPlanContinuationOrFallback<T>(input: string, decode: (jso
 
 export function projectPersonaCardsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectPersonaCards, input, decode, pureTS);
+}
+
+export function projectTaskRepositoriesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectTaskRepositories, input, decode, pureTS);
+}
+
+export function projectQuestionReviewOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectQuestionReview, input, decode, pureTS);
+}
+
+export function projectRuntimePolicyRotationOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectRuntimePolicyRotation, input, decode, pureTS);
 }
 
 export function projectLookColorsOrFallback(rgba: Uint8Array, pureTS: () => string): string {

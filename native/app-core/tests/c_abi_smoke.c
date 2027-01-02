@@ -5059,8 +5059,144 @@ static void check_handoff(const char *fixtures, const char *manifest_path) {
     jfree(manifest);
 }
 
+/* Takes ownership of input. The independently sourced result stays outside the request. */
+static JValue *repository_request(const char *operation, JValue *input) {
+    JValue *request = jnew(J_OBJECT);
+    if (!jset(request, "input", input) || !jset(request, "operation", jstring(operation))) {
+        jfree(request);
+        return NULL;
+    }
+    return request;
+}
+
+static void repository_contract_case(const char *operation, JValue *input, JValue *expected) {
+    JValue *request = repository_request(operation, input);
+    JValue *actual = project_case(persona_core_project_task_repositories, request);
+    if (!actual || !expected || !jequal(actual, expected)) fail("task_repositories", operation, "contract differs");
+    jfree(actual);
+    jfree(expected);
+    jfree(request);
+}
+
+static void check_repository_contract(const char *fixtures) {
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/task-repositories/contract.json", fixtures);
+    JValue *doc = load_json(path);
+    const JValue *aliases = jget(doc, "aliases"), *refs = jget(doc, "refs");
+    long version = 0;
+    if (!jint(jget(doc, "schema_version"), &version) || version != 1 || jcount(refs) != 5 ||
+        jcount(jget(aliases, "valid")) != 4 || jcount(jget(aliases, "invalid")) != 9) {
+        fail("task_repositories", "contract", "wrong version, alias or ref count");
+        jfree(doc);
+        return;
+    }
+    for (int valid = 0; valid <= 1; ++valid) {
+        const JValue *names = jget(aliases, valid ? "valid" : "invalid");
+        for (size_t i = 0; i < jcount(names); ++i) {
+            JValue *query = jnew(J_OBJECT);
+            jset(query, "alias", jclone(jat(names, i)));
+            repository_contract_case("alias", query, jbool_value(valid));
+        }
+    }
+    for (size_t i = 0; i < jcount(refs); ++i) repository_contract_case("ref", jclone(jat(refs, i)), jclone(jat(refs, i)));
+    const struct { const char *layout, *alias; long count; const char *path; } layouts[] = {
+        {"root", "", 1, "."}, {"root", "", 2, NULL}, {"container", "web", 1, "web"}, {"container", "", 1, NULL},
+    };
+    for (size_t i = 0; i < sizeof(layouts) / sizeof(*layouts); ++i) {
+        JValue *query = jnew(J_OBJECT);
+        jset(query, "layout", jstring(layouts[i].layout));
+        jset(query, "count", jnumber(layouts[i].count));
+        jset(query, "alias", jstring(layouts[i].alias));
+        repository_contract_case("layout", query, layouts[i].path ? jstring(layouts[i].path) : jnew(J_NULL));
+    }
+    const char *const fields[] = {"catalog", "input", "selected", "snapshot_revision", NULL};
+    const char *const output[] = {"canonical_snapshot_payload", "snapshot_digest", "snapshot_revision", NULL};
+    JValue *selection = pick_fields(doc, fields);
+    jset(selection, "manager", jstring("assistant"));
+    jset(selection, "todo_id", jstring("todo_example"));
+    repository_contract_case("snapshot", selection, pick_fields(doc, output));
+    jfree(doc);
+}
+
+static void check_task_review(const char *fixtures, const char *manifest_path) {
+    static const struct { const char *kind, *file; size_t count; Projection project; } suites[] = {
+        {"task_repositories", "task-repositories/link-validation.json", 15, persona_core_project_task_repositories},
+        {"question_review", "question-review/review.json", 8, persona_core_project_question_review},
+        {"runtime_policy_rotation", "runtime-policy-rotation/cases.json", 9, persona_core_project_runtime_policy_rotation},
+    };
+    JValue *manifest = load_json(manifest_path);
+    if (!manifest || manifest->kind != J_OBJECT || jcount(manifest) != 3 || !jget(manifest, "task_repositories") ||
+        !jget(manifest, "question_review") || !jget(manifest, "runtime_policy_rotation")) {
+        fail("task_review", "manifest", "wrong suite set");
+        jfree(manifest);
+        return;
+    }
+    check_repository_contract(fixtures);
+    for (size_t s = 0; s < sizeof(suites) / sizeof(*suites); ++s) {
+        const char *kind = suites[s].kind;
+        Projection project = suites[s].project;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s", fixtures, suites[s].file);
+        JValue *doc = load_json(path);
+        const JValue *rows = project == persona_core_project_task_repositories ? doc : jget(doc, "cases");
+        const JValue *names = jget(manifest, kind);
+        long version = 0;
+        if (!ordered_manifest_matches(rows, names, suites[s].count) || (project == persona_core_project_question_review &&
+            (!jint(jget(doc, "schema_version"), &version) || version != 1))) {
+            fail(kind, "manifest", "invalid fixture or reordered cases");
+            jfree(doc);
+            continue;
+        }
+        reject_swapped_names(kind, "manifest", rows, names);
+        size_t matched = 0;
+        for (size_t i = 0; i < jcount(rows); ++i) {
+            const JValue *row = jat(rows, i);
+            const char *name = jstr(jat(names, i));
+            JValue *request, *want;
+            if (project == persona_core_project_task_repositories) {
+                const char *const keys[] = {"provider", "repository_url", "links", NULL};
+                int valid = 0;
+                request = repository_request("links", pick_fields(row, keys));
+                want = jnew(J_OBJECT);
+                if (!jbool(jget(row, "valid"), &valid) || !jset(want, "valid", jbool_value(valid)) ||
+                    !jset(want, valid ? "links" : "error", jclone(jget(row, valid ? "expected" : "error"))))
+                    fail(kind, name, "invalid link expectation");
+            } else if (project == persona_core_project_runtime_policy_rotation) {
+                const char *const keys[] = {"running", "sending", NULL};
+                const char *const output[] = {"running_text", "sending_text", "rotates", NULL};
+                request = pick_fields(row, keys);
+                JValue *caps = jnew(J_OBJECT);
+                jset(caps, "supervision_policy_rotates", jbool_value(1));
+                jset(request, "caps", caps);
+                jset(request, "assistant", jbool_value(1));
+                jset(request, "carries_policy", jbool_value(1));
+                want = pick_fields(row, output);
+            } else {
+                request = jclone(jget(row, "input"));
+                want = jclone(jget(row, "expected"));
+            }
+            if (!i && request) check_snapshot_limits(project, kind, request);
+            JValue *actual = project_case(project, request);
+            if (!actual || !want || !jequal(actual, want)) {
+                fail(kind, name, "complete result differs");
+            } else {
+                ++matched;
+                if (!jset(want, "unexpected", jbool_value(1)) || jequal(actual, want)) fail(kind, name, "wrong result accepted");
+            }
+            jfree(actual);
+            jfree(want);
+            jfree(request);
+        }
+        if (matched != suites[s].count) fail(kind, "manifest", "incomplete replay");
+        printf("c-abi: %s %zu/%zu complete results; verified manifest order, null, malformed and oversized inputs\n",
+               kind, matched, suites[s].count);
+        jfree(doc);
+    }
+    jfree(manifest);
+}
+
 int main(int argc, char **argv) {
-    if (argc != 35) {
+    if (argc != 36) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
@@ -5074,7 +5210,7 @@ int main(int argc, char **argv) {
                         "<to-do writes, comments and map tiles manifest> <screen tier manifest> "
                         "<meeting and capability manifest> "
                         "<alignment, highlights and push manifest> <lookup, background and presets manifest> "
-                        "<handoff manifest>\n");
+                        "<handoff manifest> <task review manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -5114,6 +5250,8 @@ int main(int argc, char **argv) {
         "speakers-align/cases.json", "agent-highlights/ranking.json", "todo-push/todo_decide_push.json",
         "people-lookup-bounds/cases.json", "main-chat-background/cases.json", "onboard-presets/cases.json",
         "preview-handoff/cases.json", "plan-continuation/cases.json", "persona-cards/cases.json",
+        "task-repositories/link-validation.json", "task-repositories/contract.json",
+        "question-review/review.json", "runtime-policy-rotation/cases.json",
     };
     for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
         char path[4096];
@@ -5167,6 +5305,7 @@ int main(int argc, char **argv) {
     check_alignment_highlights_push(argv[1], argv[32]);
     check_lookup_background_presets(argv[1], argv[33]);
     check_handoff(argv[1], argv[34]);
+    check_task_review(argv[1], argv[35]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();

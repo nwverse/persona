@@ -152,6 +152,7 @@ emulator results never fill the physical-device column.
 | `meeting_echo` / `meeting_transcription_problems` / `capability_matrix` | [25 echo decisions](../../spec/fixtures/meeting-echo/README.md), [9 transcription problems](../../spec/fixtures/meeting-transcription-problems/README.md), [6 snapshots](../../spec/fixtures/capability-matrix/cases.json) and bounded matrices | All 40 under CheckJNI, test declarations only | All 40, independent C11 client | | All 40 through the helper and explicitly registered hooks | Compile and declaration checks only | Offline replay only (#53189) | No device run |
 | `people_lookup_bounds` / `main_chat_background` / `onboard_presets` | [30 lookup boundaries](../../spec/fixtures/people-lookup-bounds/README.md), [46 detachment decisions](../../spec/fixtures/main-chat-background/cases.json), [7 preset previews](../../spec/fixtures/onboard-presets/cases.json) and bounded matrices | All 83 under CheckJNI, test declarations only | All 83, independent C11 client | | All 83 through the helper and optional hooks | Generated callbacks on Linux via Node-API, not a device | Offline replay only (#53266) | No device run |
 | `preview_handoff` / `plan_continuation` / `persona_cards` | [36 offers](../../spec/fixtures/preview-handoff/README.md), [37 plan pages](../../spec/fixtures/plan-continuation/README.md), [four card lists](../../spec/fixtures/persona-cards/README.md) and bounded checks | All 77 under CheckJNI, host/debug only | All 77, independent C11 client | | All 77 through the helper and explicitly registered hooks | Linux Node-API replay and OHOS declaration checks | Offline only (#53351) | No device run |
+| `task_repositories` / `question_review` / `runtime_policy_rotation` | [15 link cases and preparation contract](../../spec/fixtures/task-repositories/README.md), [8 review clicks](../../spec/fixtures/question-review/README.md), [9 rotations](../../spec/fixtures/runtime-policy-rotation/cases.json) and bounded checks | All under CheckJNI, test declarations only | All through an independent C11 client | | All through the helper and optional hooks | Linux Node-API callbacks and OHOS declaration checks | Offline only (#53470) | No device run |
 | `navigation` / `usage_windows` / `agent_names` | [Five catalogs](../../spec/fixtures/navigation/README.md), both alias spellings, four accounts and ten product names, bounded matrices | All fixtures under CheckJNI, debug/test only | All fixtures, independent C11 client | | All fixtures through the helper and registered hooks | Compile and declaration checks only | No production reader switch (#52648) | No device run |
 | `due_groups` / `attention_decay` / `screen_input` | [Nine lists](../../spec/fixtures/due-groups/cases.json), [four windows](../../spec/fixtures/attention-decay/cases.json), [11 policies](../../spec/fixtures/attention-decay-policy/cases.json), [15 records](../../spec/fixtures/screen-input/README.md) and bounded matrices | All 93 results under CheckJNI, host/debug only | All 93, independent C11 client | | All 93 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#52866) | No device run |
 | `approval_policy` / `screen_link` / `screen_video` | [80 approval cells](../../spec/fixtures/approval/README.md), [17 link](../../spec/fixtures/screen-link/README.md) and [20 video](../../spec/fixtures/screen-video/README.md) frames, bounds and malformed records | All 117 under CheckJNI, host/debug only | All 117, independent C11 client | | All 117 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#53038) | No device run |
@@ -1415,6 +1416,46 @@ node classifiers and the counts adapter, and Vite to load the Web event readers 
 all 77 cases and generated inputs without changing the reference packages. The last command additionally tests
 actual generated Node-API callbacks on Linux, not a device build.
 
+## Repository selection, question review and policy rotation (#53470)
+
+For native maintainers comparing existing contracts off the UI thread. `task-review-replay` enables three pure
+readers on C11, host JNI and HarmonyOS. It is off in Android Release; only the test source set declares the JNI
+methods. The [manifest](tests/task_review_manifest.json) pins names and order. A malformed request or more than
+512 KiB of UTF-8 returns empty C bytes, an empty JNI string or a NAPI error. Optional ArkTS hooks fall back to
+the caller's TypeScript reader once on absence, an exception or a rejected decode. No production page uses them.
+
+- `task_repositories` takes `{operation, input}`. `identity` reads `{provider, repository_url}`. `links` adds
+  `links` and optional `saved` links of that same repository. Return `{valid: true, links}` or `{valid: false, error}`
+  atomically. Keep decimal numbers as strings. Never reconstruct a custom address from a number. `draft` previews
+  Web edits, including pending custom URLs and browser path normalization for generic Git links only; a draft
+  preview is not a resolved manager link. `alias` checks `{alias}`;
+  `layout` maps `{layout, count, alias}` to a path or null. `draft_layout` also previews a container alias before
+  a row exists. `ref` normalizes a typed ref or returns null. `snapshot` takes `{manager, todo_id, snapshot_revision,
+  catalog, input, selected}` for new bindings. Return the revision, canonical payload and full SHA-256 digest, or
+  `{error}`. Selected IDs sort by bytes. The payload includes catalog revision, not association revision or links.
+  Only the manager can bind a task or freeze an operation; these checks cannot authorize or perform a checkout.
+- `question_review` takes the `ios_current` fixture input. Set `steps_enabled: false` to model a host without steps.
+  A click reports `allowed`, `reviewing`, `resolution` (null means no send), `next_page` on navigation or review
+  entry/exit, and the two draft maps on an accepted pick. The host schedules the single-choice page change. A
+  stale, incomplete review cannot send partial answers. The synchronous `answer` projection is unchanged.
+- `runtime_policy_rotation` takes `running` and `sending` pairs of `{policy, style}`, `caps`, `assistant` and
+  `carries_policy`. Compare the joined texts, not individual fields. `rotates` means a fresh native session with
+  the full context, only on a rotating assistant carrying the layer on this input. An absent layer differs from
+  an explicit clear. Session changes and delivery remain with the runtime.
+
+With cached Go dependencies, the locked Web dependencies, Node 24 and Swift installed, run from `native/app-core`:
+
+```sh
+cargo build --locked -p persona-core-ohos --example host_replay
+PERSONA_CORE_HOST_REPLAY="$PWD/target/debug/examples/host_replay" node --test tests/task_review_differential.mjs
+bash tests/snapshot_napi.sh
+```
+
+The [offline differential](tests/task_review_differential.mjs) loads the Web readers with Vite and calls Go through
+[a temporary test overlay](tests/task_review_go_test.go). It [compiles the Swift form methods](tests/task_review_swift.mjs)
+with the click driver from the Go fixture test, checks the resulting wire payloads with Go and runs the companion's
+`rotationNeeded` with its real fingerprint function. It does not launch the app, contact a provider or require a device.
+
 ## Filed counts, preference scope and file types (#52668)
 
 For native maintainers checking existing contracts offline. These synchronous replays belong off the UI thread.
@@ -2000,6 +2041,8 @@ and `persona_core_project_todo_push` for eight decisions,
 46 rounds and `persona_core_project_onboard_presets` for seven previews,
 `persona_core_project_preview_handoff` for 36 offers, `persona_core_project_plan_continuation` for 37 plan pages
 and `persona_core_project_persona_cards` for four pending-card lists,
+`persona_core_project_task_repositories` for 15 link batches and the preparation contract,
+`persona_core_project_question_review` for eight clicks and `persona_core_project_runtime_policy_rotation` for nine decisions,
 `persona_core_project_navigation` for five catalogs and both saved spellings, `persona_core_project_usage_windows`
 for the four account decisions and their visible windows, `persona_core_project_agent_names` for ten singles and three batches,
 `persona_core_project_todo_counts` for 11 lists, `persona_core_project_pref_scope` for nine snapshots and both reports,
