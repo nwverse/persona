@@ -56,13 +56,13 @@ func TestReleasedAuditWebSixCorrections(t *testing.T) {
 			t.Errorf("%s core/files.preview-toolbar preview-history = %s, want hidden", scope, vis["core/files.preview-history"])
 		}
 
-		// 2. core/usage.popover: refresh, scale-toggle, view-toggle.
+		// 2. core/usage.popover: refresh, hide-accounts, scale-toggle, view-toggle.
 		usage := findReleasedBucket(t, web, scope, "core/usage.popover")
 		wantUsagePrefix := []assistantwire.UIPlacementID{
-			"core/usage.refresh", "core/usage.scale-toggle", "core/usage.view-toggle",
+			"core/usage.refresh", "core/usage.hide-accounts", "core/usage.scale-toggle", "core/usage.view-toggle",
 		}
-		if !slices.Equal(entryIDs(usage.Entries)[:3], wantUsagePrefix) {
-			t.Errorf("%s core/usage.popover prefix = %v, want %v", scope, entryIDs(usage.Entries)[:3], wantUsagePrefix)
+		if !slices.Equal(entryIDs(usage.Entries)[:4], wantUsagePrefix) {
+			t.Errorf("%s core/usage.popover prefix = %v, want %v", scope, entryIDs(usage.Entries)[:4], wantUsagePrefix)
 		}
 
 		// 3. core/inbox.list-toolbar: search before filters.

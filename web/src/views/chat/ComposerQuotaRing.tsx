@@ -11,6 +11,7 @@ import {
   type AssistantLaunchers, type PillSetup,
 } from "../../lib/session-models";
 import { useUsageAlertAt } from "../../lib/sidebar-usage";
+import { maskUsageAccountText, useUsageAccountsHidden } from "../../lib/usage-account-mask";
 import { useStore } from "../../lib/store";
 import type { Session } from "../../lib/types";
 import { refreshUsageWindows } from "../../lib/usage-refresh";
@@ -23,6 +24,7 @@ import { placeBeside } from "../../ui/place-beside";
 import { useHoverPopover } from "../../ui/useHoverPopover";
 import { COMPOSER_QUOTA_RING, projectComposerQuotaRing } from "./composer-quota-ring-placements";
 import { TONE_TEXT } from "../UsageBars";
+import { UsageAccountText } from "../UsageAccountText";
 
 function windowReading(window: UsageWindow, alertAt: number) {
   const remaining = remainingPercent(window.used_percent);
@@ -62,6 +64,7 @@ export function ComposerQuotaRing({ machineId, selection, session, assistant }: 
   const machineName = useStore((s) => s.machines.find((m) => m.id === machineId)?.name);
   const windowMode = useComposerQuotaWindow();
   const alertAt = useUsageAlertAt();
+  const accountsHidden = useUsageAccountsHidden();
   useModelLists();
   const { engine, provider: launcher } = selection;
   const agent = !assistant;
@@ -85,10 +88,10 @@ export function ComposerQuotaRing({ machineId, selection, session, assistant }: 
   }, windowMode);
   if (!target) return null;
   return (
-    <QuotaDisclosure chip={quotaChip(target, alertAt)}>
-      {target.kind === "account" && <AccountList accounts={displayUsageAccounts(accounts).filter((a) => a.windows.length)} target={target} alertAt={alertAt} />}
-      {target.kind === "pool" && <PoolSeats pool={target} alertAt={alertAt} />}
-      {target.kind === "stale" && <StaleReadings stale={target} machineId={machineId} launcher={launcher} />}
+    <QuotaDisclosure chip={quotaChip(target, alertAt, accountsHidden)}>
+      {target.kind === "account" && <AccountList accounts={displayUsageAccounts(accounts).filter((a) => a.windows.length)} target={target} alertAt={alertAt} accountsHidden={accountsHidden} />}
+      {target.kind === "pool" && <PoolSeats pool={target} alertAt={alertAt} accountsHidden={accountsHidden} />}
+      {target.kind === "stale" && <StaleReadings stale={target} machineId={machineId} launcher={launcher} accountsHidden={accountsHidden} />}
     </QuotaDisclosure>
   );
 }
@@ -107,7 +110,7 @@ const poolSummary = ({ available, total, average, reported }: Extract<ComposerQu
   average !== undefined && (reported ? t("usage.composer_pool_average", { percent: percent(average) }) : t("usage.composer_pool_average_left", { percent: percent(average) })),
 ].filter(Boolean).join(" · ");
 
-function quotaChip(target: ComposerQuotaTarget, alertAt: number): QuotaChip {
+function quotaChip(target: ComposerQuotaTarget, alertAt: number, accountsHidden = false): QuotaChip {
   if (target.kind === "stale") {
     return { label: `${t("usage.remaining_quota")} · ${age(target.sampledAt)}`, text: [t("usage.composer_stale")] };
   }
@@ -122,10 +125,11 @@ function quotaChip(target: ComposerQuotaTarget, alertAt: number): QuotaChip {
   }
   const { account, window } = target;
   const { remaining, tone } = windowReading(window, alertAt);
+  const safeName = maskUsageAccountText(account.name, accountsHidden);
   return {
     label: window.label
-      ? t("usage.window_remaining_label", { name: account.name, window: window.label, percent: percent(remaining) })
-      : t("usage.remaining_label", { name: account.name, percent: percent(remaining) }),
+      ? t("usage.window_remaining_label", { name: safeName, window: window.label, percent: percent(remaining) })
+      : t("usage.remaining_label", { name: safeName, percent: percent(remaining) }),
     text: [percent(remaining)], value: remaining, tone,
   };
 }
@@ -191,13 +195,15 @@ function QuotaDisclosure({ chip: { label, text, value, tone }, children }: { chi
   );
 }
 
-function AccountList({ accounts, target: { account: active, window: selected, seat }, alertAt }: {
-  accounts: UsageAccount[]; target: Extract<ComposerQuotaTarget, { kind: "account" }>; alertAt: number;
+function AccountList({ accounts, target: { account: active, window: selected, seat }, alertAt, accountsHidden }: {
+  accounts: UsageAccount[]; target: Extract<ComposerQuotaTarget, { kind: "account" }>; alertAt: number; accountsHidden: boolean;
 }) {
   return accounts.map((account) => (
     <section key={account.id} aria-current={account.id === active.id}
       className={cx("space-y-1 rounded-control px-2 py-1.5", account.id === active.id && "bg-green/5 ring-1 ring-green/40")}>
-      <div className="break-words font-medium">{account.name} {account.account_label} {account.stale && t("usage.stale_title")}</div>
+      <div className="break-words font-medium">
+        <UsageAccountText text={account.name} hidden={accountsHidden} /> {account.account_label && <UsageAccountText text={account.account_label} hidden={accountsHidden} />} {account.stale && t("usage.stale_title")}
+      </div>
       {account.windows.map((w) => (
         <WindowRow
           key={[w.model, w.label, w.window_minutes, w.group].join(":")}
@@ -223,7 +229,7 @@ const SEAT_STATE = {
 /** Whether what is left of the seat's quota matters now; the rest are drawn without a tone. */
 const inPlay = (seat: QuotaSeat) => seat.state === "available" || seat.state === "cooling";
 
-function PoolSeats({ pool, alertAt }: { pool: Extract<ComposerQuotaTarget, { kind: "pool" }>; alertAt: number }) {
+function PoolSeats({ pool, alertAt, accountsHidden }: { pool: Extract<ComposerQuotaTarget, { kind: "pool" }>; alertAt: number; accountsHidden: boolean }) {
   // Those without a reading come without a name: only how many there are, and what the gateway says of them.
   const unnamed = new Map<QuotaSeat["state"], number>();
   for (const { account, state } of pool.seats) if (!account) unnamed.set(state, (unnamed.get(state) ?? 0) + 1);
@@ -237,7 +243,9 @@ function PoolSeats({ pool, alertAt }: { pool: Extract<ComposerQuotaTarget, { kin
       <ul className="space-y-1">
         {pool.seats.map((seat) => seat.account && (
           <li key={seat.key} data-quota-seat={seat.state} className={cx("space-y-1 px-2 py-1.5", !inPlay(seat) && "text-ink-3")}>
-            <div className="break-words font-medium">{seat.account.name} {seat.account.account_label}</div>
+            <div className="break-words font-medium">
+              <UsageAccountText text={seat.account.name} hidden={accountsHidden} /> {seat.account.account_label && <UsageAccountText text={seat.account.account_label} hidden={accountsHidden} />}
+            </div>
             {seat.window && <WindowRow window={seat.window} alertAt={alertAt} seat={seat} schedulable={pool.reported} />}
             <SeatStatus seat={seat} />
           </li>
@@ -266,8 +274,8 @@ function SeatStatus({ seat: { state, stale, account, window: w, headroom, remain
   return parts.length ? <div className={cx("text-submeta", state === "cooling" ? TONE_TEXT.red : "text-ink-2")}>{parts.join(" · ")}</div> : null;
 }
 
-function StaleReadings({ stale: { accounts, sampledAt, refresh }, machineId, launcher }: {
-  stale: Extract<ComposerQuotaTarget, { kind: "stale" }>; machineId: string; launcher: string;
+function StaleReadings({ stale: { accounts, sampledAt, refresh }, machineId, launcher, accountsHidden }: {
+  stale: Extract<ComposerQuotaTarget, { kind: "stale" }>; machineId: string; launcher: string; accountsHidden: boolean;
 }) {
   const [status, setStatus] = useState<"loading" | "unchanged" | "error">();
   // A newer reading replaces this panel, so whoever still sees it afterwards got none.
@@ -289,7 +297,9 @@ function StaleReadings({ stale: { accounts, sampledAt, refresh }, machineId, lau
       <ul>
         {accounts.map((account) => (
           <li key={account.id} data-quota-seat="stale" className="flex flex-wrap justify-between gap-x-2 px-2 py-1.5 text-ink-3">
-            <span className="min-w-0 break-words">{account.name} {account.account_label}</span>
+            <span className="min-w-0 break-words">
+              <UsageAccountText text={account.name} hidden={accountsHidden} /> {account.account_label && <UsageAccountText text={account.account_label} hidden={accountsHidden} />}
+            </span>
             <span className="text-submeta">{age(account.sampled_at)}</span>
           </li>
         ))}

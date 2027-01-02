@@ -956,6 +956,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
       count_rule: "none",
       entries: [
         { id: "core/usage.refresh", visibility: "pinned" },
+        { id: "core/usage.hide-accounts", visibility: "pinned" },
         { id: "core/usage.scale-toggle", visibility: "pinned" },
         { id: "core/usage.view-toggle", visibility: "pinned" },
         { id: "core/usage.pinned-bar", visibility: "pinned" },
@@ -969,6 +970,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
       count_rule: "none",
       entries: [
         { id: "core/usage.refresh", visibility: "pinned" },
+        { id: "core/usage.hide-accounts", visibility: "pinned" },
         { id: "core/usage.scale-toggle", visibility: "pinned" },
         { id: "core/usage.view-toggle", visibility: "pinned" },
         { id: "core/usage.pinned-bar", visibility: "pinned" },

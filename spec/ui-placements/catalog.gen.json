@@ -12453,6 +12453,7 @@
             "count_rule": "none",
             "order": [
               "core/usage.refresh",
+              "core/usage.hide-accounts",
               "core/usage.scale-toggle",
               "core/usage.view-toggle",
               "core/usage.pinned-bar",
@@ -12464,6 +12465,7 @@
             "count_rule": "none",
             "order": [
               "core/usage.refresh",
+              "core/usage.hide-accounts",
               "core/usage.view-toggle",
               "core/usage.scale-toggle",
               "core/usage.pinned-bar",
@@ -12477,6 +12479,7 @@
             "count_rule": "none",
             "order": [
               "core/usage.refresh",
+              "core/usage.hide-accounts",
               "core/usage.scale-toggle",
               "core/usage.view-toggle",
               "core/usage.pinned-bar",
@@ -12488,6 +12491,7 @@
             "count_rule": "none",
             "order": [
               "core/usage.refresh",
+              "core/usage.hide-accounts",
               "core/usage.view-toggle",
               "core/usage.scale-toggle",
               "core/usage.pinned-bar",
@@ -12500,6 +12504,27 @@
       "entries": [
         {
           "id": "core/usage.refresh",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "pinned"
+              },
+              "recommended": {
+                "visibility": "pinned"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "pinned"
+              },
+              "recommended": {
+                "visibility": "pinned"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/usage.hide-accounts",
           "scopes": {
             "web:compact": {
               "released": {

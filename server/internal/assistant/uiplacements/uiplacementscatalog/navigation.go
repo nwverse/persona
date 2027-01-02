@@ -200,16 +200,17 @@ func navigationRegionDecls() []regionDecl {
 			id: "core/usage.popover", domain: "navigation", countRule: CountRuleNone,
 			releasedOrders: map[assistantwire.UIPlacementScope][]assistantwire.UIPlacementID{
 				"web:compact": {
-					"core/usage.refresh", "core/usage.scale-toggle", "core/usage.view-toggle",
+					"core/usage.refresh", "core/usage.hide-accounts", "core/usage.scale-toggle", "core/usage.view-toggle",
 					"core/usage.pinned-bar", "core/usage.reset-timeline", "core/usage.unconnected",
 				},
 				"web:regular": {
-					"core/usage.refresh", "core/usage.scale-toggle", "core/usage.view-toggle",
+					"core/usage.refresh", "core/usage.hide-accounts", "core/usage.scale-toggle", "core/usage.view-toggle",
 					"core/usage.pinned-bar", "core/usage.reset-timeline", "core/usage.unconnected",
 				},
 			},
 			entries: []entryDecl{
 				webEntry("core/usage.refresh", pinned),
+				webEntry("core/usage.hide-accounts", pinned),
 				webEntry("core/usage.view-toggle", pinned),
 				webEntry("core/usage.scale-toggle", pinned),
 				webEntry("core/usage.pinned-bar", pinned),

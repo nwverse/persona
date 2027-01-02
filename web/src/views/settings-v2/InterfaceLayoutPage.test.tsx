@@ -591,6 +591,7 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     const usagePopoverRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/usage.popover")!;
     expect(usagePopoverRegion.items.map((i) => [i.id, i.defaultVisibility])).toEqual([
       ["core/usage.refresh", "pinned"],
+      ["core/usage.hide-accounts", "pinned"],
       ["core/usage.view-toggle", "pinned"],
       ["core/usage.scale-toggle", "pinned"],
       ["core/usage.pinned-bar", "pinned"],
@@ -3359,6 +3360,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
             scope: uIPlacementScope("global"),
             entries: [
               webEntry("core/usage.refresh", "pinned"),
+              webEntry("core/usage.hide-accounts", "pinned"),
               webEntry("core/usage.view-toggle", "pinned"),
               webEntry("core/usage.scale-toggle", "pinned"),
               webEntry("core/usage.pinned-bar", "pinned"),
