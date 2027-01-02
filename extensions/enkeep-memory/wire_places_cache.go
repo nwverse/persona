@@ -157,6 +157,7 @@ type wirePlacesState struct {
 	stateProjects     []entry.KBProject
 	stateProjHash     string
 	stateProjGen      uint64
+	stateProjSnapSeq  uint64
 	liveProjects      []entry.KBProject
 	indexGen          uint64
 	publishedGen      uint64
@@ -475,7 +476,7 @@ func (a *app) openWirePlaces(dir string, st *store.State) {
 // Pure in-memory (leaf mutex only; zero disk I/O, zero RPCs, safe while the
 // caller holds c.St.Lock()) so memory.entries never observes a stale
 // WirePlaceIndex during the async onPublish debounce window.
-func (a *app) syncWirePlaceIndexProjectsSync(st *store.State) bool {
+func (a *app) syncWirePlaceIndexProjectsSync(st *store.State, snapSeq uint64) bool {
 	if a == nil || st == nil {
 		return false
 	}
@@ -488,9 +489,12 @@ func (a *app) syncWirePlaceIndexProjectsSync(st *store.State) bool {
 	now := time.Now().UTC()
 
 	a.wirePlaces.mu.Lock()
-	if a.wirePlaces.closed {
+	if a.wirePlaces.closed || (snapSeq > 0 && snapSeq < a.wirePlaces.stateProjSnapSeq) {
 		a.wirePlaces.mu.Unlock()
 		return false
+	}
+	if snapSeq > a.wirePlaces.stateProjSnapSeq {
+		a.wirePlaces.stateProjSnapSeq = snapSeq
 	}
 	cacheExpired := a.wirePlaces.cache != nil && a.wirePlaces.cache.isExpired(now)
 	if a.wirePlaces.cache == nil || cacheExpired {
@@ -525,7 +529,7 @@ func (a *app) syncWirePlaceIndexProjectsSync(st *store.State) bool {
 // any sidecar data that has crossed wirePlacesSidecarMaxAge, and schedules an
 // async sidecar refresh if the cached hub coordinates are due for refresh.
 // Skipped completely when wire_applicability is inactive.
-func (a *app) syncWirePlaceIndexForState(st *store.State) {
+func (a *app) syncWirePlaceIndexForState(st *store.State, snapSeq uint64) {
 	if a == nil || st == nil || a.isClosed() {
 		return
 	}
@@ -533,7 +537,7 @@ func (a *app) syncWirePlaceIndexForState(st *store.State) {
 	if !active {
 		return
 	}
-	if a.syncWirePlaceIndexProjectsSync(st) {
+	if a.syncWirePlaceIndexProjectsSync(st, snapSeq) {
 		a.servedChanged(false, "wire_places")
 	}
 	now := time.Now().UTC()
