@@ -2,15 +2,162 @@ package models
 
 import (
 	"context"
+	"errors"
+	"reflect"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/proto"
 )
+
+var (
+	errLogicalHistoryUnavailable = errors.New("logical history collaborator unavailable")
+	errScheduleUnavailable       = errors.New("schedule collaborator unavailable")
+)
+
+func isNilInterfaceValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+func (c *Component) deviceLayer() DeviceLayer {
+	if c == nil || c.devicesFn == nil {
+		return nil
+	}
+	d := c.devicesFn()
+	if isNilInterfaceValue(d) {
+		return nil
+	}
+	return d
+}
+
+func (c *Component) physicalDeviceLayer() DeviceLayer {
+	if c == nil || c.physicalDevicesFn == nil {
+		return nil
+	}
+	d := c.physicalDevicesFn()
+	if isNilInterfaceValue(d) {
+		return nil
+	}
+	return d
+}
+
+func (c *Component) logicalHistory() LogicalHistoryCollaborator {
+	if c == nil || c.logicalHistoryFn == nil {
+		return nil
+	}
+	lh := c.logicalHistoryFn()
+	if isNilInterfaceValue(lh) {
+		return nil
+	}
+	return lh
+}
+
+func (c *Component) scheduleCollab() ScheduleCollaborator {
+	if c == nil || c.scheduleFn == nil {
+		return nil
+	}
+	sc := c.scheduleFn()
+	if isNilInterfaceValue(sc) {
+		return nil
+	}
+	return sc
+}
+
+func (c *Component) sameConversationMachine(sid, a, b string) bool {
+	if lh := c.logicalHistory(); lh != nil {
+		return lh.SameConversationMachine(sid, a, b)
+	}
+	return false
+}
+
+func (c *Component) logicalAdapterPick(ctx context.Context, machine string, row proto.Session, launcher string) error {
+	if lh := c.logicalHistory(); lh != nil {
+		return lh.LogicalAdapterPick(ctx, machine, row, launcher)
+	}
+	return errLogicalHistoryUnavailable
+}
+
+func (c *Component) logicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	if lh := c.logicalHistory(); lh != nil {
+		return lh.LogicalIndex()
+	}
+	return nil, nil, errLogicalHistoryUnavailable
+}
+
+func (c *Component) logicalLiveTarget(machine string) (string, string, bool) {
+	if lh := c.logicalHistory(); lh != nil {
+		return lh.LogicalLiveTarget(machine)
+	}
+	return "", "", false
+}
+
+func (c *Component) logicalPickConversation(ctx context.Context, machine, session string) (*db.LogicalConversation, error) {
+	if lh := c.logicalHistory(); lh != nil {
+		return lh.LogicalPickConversation(ctx, machine, session)
+	}
+	return nil, nil
+}
+
+func (c *Component) logicalUpdatePick(ctx context.Context, session string, change func(ModelPick, bool) (*ModelPick, bool)) (bool, error) {
+	if lh := c.logicalHistory(); lh != nil {
+		return lh.LogicalUpdatePick(ctx, session, change)
+	}
+	return false, nil
+}
+
+func (c *Component) taskModelOn(ctx context.Context, machine string, inherited assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
+	if sc := c.scheduleCollab(); sc != nil {
+		return sc.TaskModelOn(ctx, machine, inherited)
+	}
+	return assistantwire.ModelBinding{}, errScheduleUnavailable
+}
+
+func (c *Component) taskTierCandidates(ctx context.Context, tier, machine string, candidates []assistantwire.TierCandidate, requireCatalog bool) ([]assistantwire.TierCandidate, error) {
+	if sc := c.scheduleCollab(); sc != nil {
+		return sc.TaskTierCandidates(ctx, tier, machine, candidates, requireCatalog)
+	}
+	return nil, errScheduleUnavailable
+}
+
+func (c *Component) taskViews(ctx context.Context) []assistantwire.TaskView {
+	if sc := c.scheduleCollab(); sc != nil {
+		return sc.TaskViews(ctx)
+	}
+	return nil
+}
+
+func (c *Component) nameDesktopStart(machine string, started assistantwire.StartedSession) {
+	if c != nil && c.nameDesktopStartFn != nil {
+		c.nameDesktopStartFn(machine, started)
+	}
+}
+
+func (c *Component) profileChanged(ctx context.Context) {
+	if c != nil && c.profileChangedFn != nil {
+		c.profileChangedFn(ctx)
+	}
+}
+
+func (c *Component) startEventWrite(write func()) {
+	if c != nil && c.startEventWriteFn != nil && write != nil {
+		c.startEventWriteFn(write)
+	}
+}
 
 // WithRequestDeviceMemo shares the first inventory read and memoizes settings for this request (#22794).
 func WithRequestDeviceMemo(ctx context.Context) context.Context {
@@ -25,13 +172,11 @@ func WithoutRequestDeviceMemo(ctx context.Context) context.Context {
 	return context.WithValue(devicelist.WithoutInventoryMemo(ctx), SettingsMemoKey{}, nil)
 }
 
-func (c *Component) fleetOn() bool { return c.host != nil && c.host.DeviceLayer() != nil }
+func (c *Component) fleetOn() bool { return c.deviceLayer() != nil }
 
 func (c *Component) canonicalMachine(machine string) string {
-	if c.host != nil {
-		if devs := c.host.DeviceLayer(); devs != nil {
-			return devs.Canonical(machine)
-		}
+	if devs := c.deviceLayer(); devs != nil {
+		return devs.Canonical(machine)
 	}
 	return machine
 }
@@ -40,11 +185,11 @@ func (c *Component) samePhysicalMachine(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
-	if c.host != nil && c.host.DeviceLayer() != nil {
-		if phys := c.host.PhysicalDeviceLayer(); phys != nil {
+	if devs := c.deviceLayer(); devs != nil {
+		if phys := c.physicalDeviceLayer(); phys != nil {
 			return phys.Canonical(a) == phys.Canonical(b)
 		}
-		return c.host.DeviceLayer().Canonical(a) == c.host.DeviceLayer().Canonical(b)
+		return devs.Canonical(a) == devs.Canonical(b)
 	}
 	return a == b
 }

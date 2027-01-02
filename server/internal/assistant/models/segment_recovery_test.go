@@ -133,7 +133,10 @@ func (tc segmentCase) component(t *testing.T) *Component {
 	if tc.moving != "" {
 		conv.Switch = &db.ConversationSwitch{OperationID: "change", Phase: tc.moving}
 	}
-	c.host = segmentHost{resetHost: resetHost{profileHost{f}}, conv: conv, ran: tc.ran}
+	sh := segmentHost{resetHost: resetHost{profileHost{f}}, conv: conv, ran: tc.ran}
+	c.host = sh
+	c.logicalHistoryFn = func() LogicalHistoryCollaborator { return sh }
+	c.scheduleFn = func() ScheduleCollaborator { return sh }
 	c.directions = dirLeadHost{leads: map[string]bool{"chat": true}}
 	if tc.failing {
 		c.RecordHealth(t.Context(), "server", "own", HealthResult{Ok: false, Agent: "claude", Err: "upstream 503", Kind: ErrKindOther})
@@ -348,7 +351,10 @@ func TestSwitchWhileAMessageWaitsForTheLauncher(t *testing.T) {
 	} {
 		c := tc.component(t)
 		h := c.host.(segmentHost)
-		c.host = &changingHost{segmentHost: h, change: change}
+		ch := &changingHost{segmentHost: h, change: change}
+		c.host = ch
+		c.logicalHistoryFn = func() LogicalHistoryCollaborator { return ch }
+		c.scheduleFn = func() ScheduleCollaborator { return ch }
 		got, p, err := tc.send(t.Context(), c)
 		if name == "own" && (err != nil || got != "own") || name == "" && !conversationhistory.IsLogicalRefusal(err, "segment_clear_epoch_changed") {
 			t.Errorf("want launcher %q: on %q with %v (%v)", name, got, p, err)

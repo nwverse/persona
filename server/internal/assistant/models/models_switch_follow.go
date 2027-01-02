@@ -61,7 +61,7 @@ func (c *Component) conversationPicks(e modelEvaluator, providers []ModelProvide
 			targetKind := AssistantKind(c.LauncherAgent(ctx, execMachine, launcher))
 			currentKind := AssistantKind(c.LauncherAgent(ctx, execMachine, pick.Launcher))
 			if currentKind == "" && pick.Source == assistantwire.ModelPickSourceSwitch {
-				if lc, err := c.host.LogicalPickConversation(ctx, pick.MachineID, sid); err == nil && lc != nil {
+				if lc, err := c.logicalPickConversation(ctx, pick.MachineID, sid); err == nil && lc != nil {
 					if a, ok := lc.Active(); ok {
 						currentKind = AssistantKind(proto.AssistantEngineKind(a.Engine))
 					}

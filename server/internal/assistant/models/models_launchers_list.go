@@ -1300,7 +1300,7 @@ func (c *Component) InvalidateLauncherListCache(machine string) {
 			c.models.LauncherLists.Invalidate(canon)
 			c.InvalidateLocalDefault(canon, "")
 		}
-		if phys := c.host.PhysicalDeviceLayer(); phys != nil {
+		if phys := c.physicalDeviceLayer(); phys != nil {
 			if canon := phys.Canonical(machine); canon != "" && canon != machine {
 				c.models.LauncherLists.Invalidate(canon)
 				c.InvalidateLocalDefault(canon, "")
@@ -1310,10 +1310,10 @@ func (c *Component) InvalidateLauncherListCache(machine string) {
 }
 
 func (c *Component) DeviceConnectedAt(machine string) time.Time {
-	if c.host.DeviceLayer() == nil {
+	if c.deviceLayer() == nil {
 		return time.Time{}
 	}
-	return c.host.DeviceLayer().ConnectedAt(machine)
+	return c.deviceLayer().ConnectedAt(machine)
 }
 
 func (c *Component) fetchLauncherListRaw(ctx context.Context, machine, host string, refresh bool) (json.RawMessage, error) {

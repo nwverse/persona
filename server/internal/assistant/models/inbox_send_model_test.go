@@ -455,6 +455,7 @@ func TestPrepareInboxSessionSendModelSyncAndDivergence(t *testing.T) {
 		// Wrap host so LogicalPickConversation fails even though modelPicks book is already loaded in memory.
 		errHost := &inboxPickErrHost{Host: s.host, logicalErr: errors.New("logical lookup unavailable")}
 		s.host = errHost
+		s.logicalHistoryFn = func() LogicalHistoryCollaborator { return errHost }
 
 		params := map[string]any{"session_id": "s-logical-err", "text": "retry"}
 		cross, err := s.PrepareInboxSessionSend(ctx, "server", "s-logical-err", params)
@@ -1167,12 +1168,19 @@ func (s *inboxPickErrStore) Setting(ctx context.Context, key string, out any) (b
 
 type inboxPickErrHost struct {
 	Host
+	serviceHostStub
 	logicalErr error
 }
+
+func (h *inboxPickErrHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	return nil, nil, nil
+}
+
+func (h *inboxPickErrHost) LogicalLiveTarget(string) (string, string, bool) { return "", "", false }
 
 func (h *inboxPickErrHost) LogicalPickConversation(ctx context.Context, machine, sid string) (*db.LogicalConversation, error) {
 	if h.logicalErr != nil {
 		return nil, h.logicalErr
 	}
-	return h.Host.LogicalPickConversation(ctx, machine, sid)
+	return nil, nil
 }

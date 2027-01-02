@@ -52,25 +52,30 @@ type Host interface {
 	AdmissionLauncherGroups(ctx context.Context) ([]LauncherGroup, bool)
 	ConversationMachine(ctx context.Context, sid string, machine string) string
 	RootMachine(sid, machine string) string
-	SameConversationMachine(sid, a, b string) bool
-	DeviceLayer() DeviceLayer
 	ExternalScope(ctx context.Context, machine string, sid string, pick ModelPick) (allowed, starting bool)
-	LogicalAdapterPick(ctx context.Context, machine string, row proto.Session, launcher string) error
 	LogicalExecutionMachine(ctx context.Context, machine string, session string) string
-	LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error)
-	LogicalLiveTarget(machine string) (string, string, bool)
-	LogicalPickConversation(ctx context.Context, machine string, session string) (*db.LogicalConversation, error)
-	LogicalUpdatePick(ctx context.Context, session string, change func(ModelPick, bool) (*ModelPick, bool)) (bool, error)
 	MachinePending(ctx context.Context, machine string) bool
-	NameDesktopStart(machine string, started assistantwire.StartedSession)
 	NewLinkedTodo(ctx context.Context, title string, notes string, machine string, sid string, cwd string, agent string) (string, error)
 	NodeSessionsWhere(machine string, keep func(*proto.Session) bool) ([]proto.Session, int)
-	PhysicalDeviceLayer() DeviceLayer
-	ProfileChanged(p0 context.Context)
 	Settings(ctx context.Context) SettingsView
 	SpaceDispatchDefaults(ctx context.Context, space string) assistantwire.LaunchDefaultsInput
 	StartResolvedFrom(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, origin string) (proto.Session, error)
-	StartEventWrite(write func())
+}
+
+// LogicalHistoryCollaborator is the narrow logical-conversation surface models reads directly from
+// *logicalhistory.Component without routing through Host.
+type LogicalHistoryCollaborator interface {
+	SameConversationMachine(session, a, b string) bool
+	LogicalAdapterPick(ctx context.Context, machine string, row proto.Session, launcher string) error
+	LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error)
+	LogicalLiveTarget(machine string) (target, canonical string, ok bool)
+	LogicalPickConversation(ctx context.Context, machine, session string) (*db.LogicalConversation, error)
+	LogicalUpdatePick(ctx context.Context, session string, change func(ModelPick, bool) (*ModelPick, bool)) (bool, error)
+}
+
+// ScheduleCollaborator is the narrow schedule surface models reads directly from *schedule.Component
+// without routing through Host.
+type ScheduleCollaborator interface {
 	TaskModelOn(ctx context.Context, machine string, inherited assistantwire.ModelBinding) (assistantwire.ModelBinding, error)
 	TaskTierCandidates(ctx context.Context, tier string, machine string, candidates []assistantwire.TierCandidate, requireCatalog bool) ([]assistantwire.TierCandidate, error)
 	TaskViews(ctx context.Context) []assistantwire.TaskView
@@ -151,12 +156,54 @@ func WithRuntimeConfig(
 	}
 }
 
+// WithLogicalHistory wires the lazy logical-conversation collaborator (*logicalhistory.Component)
+// and its physical device-layer reader so they leave the Host interface.
+func WithLogicalHistory(logical func() LogicalHistoryCollaborator, physicalDevices func() DeviceLayer) Option {
+	return func(c *Component) {
+		c.logicalHistoryFn = logical
+		c.physicalDevicesFn = physicalDevices
+	}
+}
+
+// WithSchedule wires the lazy schedule collaborator (*schedule.Component) so its task model and view
+// queries leave the Host interface.
+func WithSchedule(sched func() ScheduleCollaborator) Option {
+	return func(c *Component) { c.scheduleFn = sched }
+}
+
+// WithDevices wires the lazy device-layer reader (Service.devs) so DeviceLayer leaves the Host interface.
+func WithDevices(devs func() DeviceLayer) Option {
+	return func(c *Component) { c.devicesFn = devs }
+}
+
+// WithDesktopNamer wires the one-way desktop-start naming callback (*agentnaming.Component.NameDesktopStart).
+func WithDesktopNamer(fn func(machine string, started assistantwire.StartedSession)) Option {
+	return func(c *Component) { c.nameDesktopStartFn = fn }
+}
+
+// WithProfileChanged wires the one-way profile/model-edit reload notification callback.
+func WithProfileChanged(fn func(context.Context)) Option {
+	return func(c *Component) { c.profileChangedFn = fn }
+}
+
+// WithStartEventWrite wires the one-way asynchronous event-write starter callback.
+func WithStartEventWrite(fn func(write func())) Option {
+	return func(c *Component) { c.startEventWriteFn = fn }
+}
+
 // Component is the assistant's model configuration and execution, with the state that was the Service's.
 type Component struct {
 	host               Host
 	directions         DirectionPort
 	policy             ConversationPolicyPort
 	workflowBudget     WorkflowBudgetPort
+	logicalHistoryFn   func() LogicalHistoryCollaborator
+	physicalDevicesFn  func() DeviceLayer
+	scheduleFn         func() ScheduleCollaborator
+	devicesFn          func() DeviceLayer
+	nameDesktopStartFn func(machine string, started assistantwire.StartedSession)
+	profileChangedFn   func(context.Context)
+	startEventWriteFn  func(write func())
 	assistantIDFn      func() string
 	standaloneFn       func() bool
 	storeFn            *atomic.Pointer[func() platform.Store]

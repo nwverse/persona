@@ -61,7 +61,7 @@ func (s *Component) OtherKindPick(ctx context.Context, machine, sid, launcher st
 	}
 	if conv == "" {
 		if c.SourceKind == proto.SourceRuntime {
-			return s.host.LogicalAdapterPick(ctx, machine, c, launcher)
+			return s.logicalAdapterPick(ctx, machine, c, launcher)
 		}
 		return nil
 	}
@@ -79,10 +79,10 @@ func (s *Component) OtherKindPick(ctx context.Context, machine, sid, launcher st
 	if picked == "" {
 		// A runtime must attest its connection even when its display kind is
 		// unknown. Native aliases still retain the no-guessing behavior.
-		return s.host.LogicalAdapterPick(ctx, machine, c, launcher)
+		return s.logicalAdapterPick(ctx, machine, c, launcher)
 	}
 	if picked == conv {
-		return s.host.LogicalAdapterPick(ctx, machine, c, launcher)
+		return s.logicalAdapterPick(ctx, machine, c, launcher)
 	}
 	return &LauncherOtherKind{conversationAgent: conv, launcher: launcher, launcherAgent: picked}
 }

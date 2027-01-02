@@ -239,7 +239,7 @@ func (s *Component) pickTierCandidateKeeping(ctx context.Context, p *ModelProfil
 	configured := slices.Clone(s.ReprojectCandidates(ctx, t.List()))
 	if facts.ScheduledChat {
 		var err error
-		configured, err = s.host.TaskTierCandidates(ctx, name, facts.Machine, configured, facts.RequireTaskCatalog)
+		configured, err = s.taskTierCandidates(ctx, name, facts.Machine, configured, facts.RequireTaskCatalog)
 		if err != nil {
 			return TierPick{}, err
 		}

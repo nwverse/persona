@@ -106,7 +106,7 @@ type quotaDocumentReader interface {
 // document is not quota/1 is left out: its candidates are read from their usage windows.
 func (c *Component) quotaSnapshots(now time.Time) []quotaSnapshot {
 	// The optional read is asked of the physical devices: a wrapper around them promotes only the base methods.
-	reader, ok := c.host.PhysicalDeviceLayer().(quotaDocumentReader)
+	reader, ok := c.physicalDeviceLayer().(quotaDocumentReader)
 	if !ok {
 		return nil
 	}

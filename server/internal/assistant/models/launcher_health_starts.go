@@ -60,7 +60,7 @@ func (c *Component) StartEnded(ctx context.Context, r assistantwire.StartEnded) 
 		return
 	}
 	if r.Started != nil {
-		c.host.NameDesktopStart(r.MachineID, *r.Started)
+		c.nameDesktopStart(r.MachineID, *r.Started)
 	}
 	c.RecordStartSuccess(ctx, r.MachineID, launcher)
 	if r.Result != nil && r.SessionID == "" && r.Result.SessionID != "" {
@@ -118,7 +118,7 @@ func (c *Component) startModelUsed(ctx context.Context, machine, launcher string
 		return
 	}
 	// Looking up the launcher's own list must not block session publication.
-	c.host.StartEventWrite(func() {
+	c.startEventWrite(func() {
 		c.ModelUsed(context.WithoutCancel(ctx), assistantwire.ModelUsed{MachineID: machine, Launcher: launcher, Model: model})
 	})
 }

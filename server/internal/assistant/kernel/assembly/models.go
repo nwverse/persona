@@ -6,12 +6,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
 )
 
-// ModelsPorts are the fleet, logical-conversation, settings, start and task questions the models ask of the root.
+// ModelsPorts are the fleet, settings, start, policy, direction, and budget questions the models ask of the root.
 // The exported alias names an unexported constructor record, keeping the composition API explicit without adding an
 // exported-field record to the domain ratchet.
 type ModelsPorts = modelsPorts
@@ -21,30 +20,16 @@ type modelsPorts struct {
 	ModelPurposeAllowed      func(ctx context.Context, purpose string) bool
 	ConversationMachine      func(ctx context.Context, sid string, machine string) string
 	RootMachine              func(sid, machine string) string
-	SameConversationMachine  func(sid, a, b string) bool
-	DeviceLayer              func() models.DeviceLayer
 	ExternalScope            func(ctx context.Context, machine string, sid string, pick models.ModelPick) (allowed, starting bool)
-	LogicalAdapterPick       func(ctx context.Context, machine string, row proto.Session, launcher string) error
 	LogicalExecutionMachine  func(ctx context.Context, machine string, session string) string
-	LogicalIndex             func() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error)
-	LogicalLiveTarget        func(machine string) (string, string, bool)
-	LogicalPickConversation  func(ctx context.Context, machine string, session string) (*db.LogicalConversation, error)
-	LogicalUpdatePick        func(ctx context.Context, session string, change func(models.ModelPick, bool) (*models.ModelPick, bool)) (bool, error)
 	MachinePending           func(ctx context.Context, machine string) bool
-	NameDesktopStart         func(machine string, started assistantwire.StartedSession)
 	NewLinkedTodo            func(ctx context.Context, title string, notes string, machine string, sid string, cwd string, agent string) (string, error)
 	NodeSessionsWhere        func(machine string, keep func(*proto.Session) bool) ([]proto.Session, int)
-	PhysicalDeviceLayer      func() models.DeviceLayer
-	ProfileChanged           func(ctx context.Context)
 	ModelPickChanged         func(ctx context.Context, sid string)
 	ReportedModelsChanged    func(ctx context.Context, launcher string)
 	Settings                 func(ctx context.Context) models.SettingsView
 	SpaceDispatchDefaults    func(ctx context.Context, space string) assistantwire.LaunchDefaultsInput
-	StartEventWrite          func(write func())
 	StartResolvedFrom        func(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, origin string) (proto.Session, error)
-	TaskModelOn              func(ctx context.Context, machine string, inherited assistantwire.ModelBinding) (assistantwire.ModelBinding, error)
-	TaskTierCandidates       func(ctx context.Context, tier string, machine string, candidates []assistantwire.TierCandidate, requireCatalog bool) ([]assistantwire.TierCandidate, error)
-	TaskViews                func(ctx context.Context) []assistantwire.TaskView
 	IsVisitorConversation    func(ctx context.Context, machine, sid string) bool
 	SwitchAllConversation    func(ctx context.Context, machine, sid string) (title string, role assistantwire.ModelConversationRole, purpose string)
 	DirectionLeads           func(ctx context.Context) []string
@@ -125,46 +110,16 @@ func (h modelsHost) RootMachine(sid, machine string) string {
 	return h.modelsPorts.RootMachine(sid, machine)
 }
 
-func (h modelsHost) SameConversationMachine(sid, a, b string) bool {
-	return h.modelsPorts.SameConversationMachine(sid, a, b)
-}
-
-func (h modelsHost) DeviceLayer() models.DeviceLayer { return h.modelsPorts.DeviceLayer() }
-
 func (h modelsHost) ExternalScope(ctx context.Context, machine string, sid string, pick models.ModelPick) (bool, bool) {
 	return h.modelsPorts.ExternalScope(ctx, machine, sid, pick)
-}
-
-func (h modelsHost) LogicalAdapterPick(ctx context.Context, machine string, row proto.Session, launcher string) error {
-	return h.modelsPorts.LogicalAdapterPick(ctx, machine, row, launcher)
 }
 
 func (h modelsHost) LogicalExecutionMachine(ctx context.Context, machine string, session string) string {
 	return h.modelsPorts.LogicalExecutionMachine(ctx, machine, session)
 }
 
-func (h modelsHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
-	return h.modelsPorts.LogicalIndex()
-}
-
-func (h modelsHost) LogicalLiveTarget(machine string) (string, string, bool) {
-	return h.modelsPorts.LogicalLiveTarget(machine)
-}
-
-func (h modelsHost) LogicalPickConversation(ctx context.Context, machine string, session string) (*db.LogicalConversation, error) {
-	return h.modelsPorts.LogicalPickConversation(ctx, machine, session)
-}
-
-func (h modelsHost) LogicalUpdatePick(ctx context.Context, session string, change func(models.ModelPick, bool) (*models.ModelPick, bool)) (bool, error) {
-	return h.modelsPorts.LogicalUpdatePick(ctx, session, change)
-}
-
 func (h modelsHost) MachinePending(ctx context.Context, machine string) bool {
 	return h.modelsPorts.MachinePending(ctx, machine)
-}
-
-func (h modelsHost) NameDesktopStart(machine string, started assistantwire.StartedSession) {
-	h.modelsPorts.NameDesktopStart(machine, started)
 }
 
 func (h modelsHost) NewLinkedTodo(ctx context.Context, title string, notes string, machine string, sid string, cwd string, agent string) (string, error) {
@@ -174,12 +129,6 @@ func (h modelsHost) NewLinkedTodo(ctx context.Context, title string, notes strin
 func (h modelsHost) NodeSessionsWhere(machine string, keep func(*proto.Session) bool) ([]proto.Session, int) {
 	return h.modelsPorts.NodeSessionsWhere(machine, keep)
 }
-
-func (h modelsHost) PhysicalDeviceLayer() models.DeviceLayer {
-	return h.modelsPorts.PhysicalDeviceLayer()
-}
-
-func (h modelsHost) ProfileChanged(ctx context.Context) { h.modelsPorts.ProfileChanged(ctx) }
 
 func (h modelsHost) ModelPickChanged(ctx context.Context, sid string) {
 	h.modelsPorts.ModelPickChanged(ctx, sid)
@@ -197,22 +146,8 @@ func (h modelsHost) SpaceDispatchDefaults(ctx context.Context, space string) ass
 	return h.modelsPorts.SpaceDispatchDefaults(ctx, space)
 }
 
-func (h modelsHost) StartEventWrite(write func()) { h.modelsPorts.StartEventWrite(write) }
-
 func (h modelsHost) StartResolvedFrom(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, origin string) (proto.Session, error) {
 	return h.modelsPorts.StartResolvedFrom(ctx, r, params, origin)
-}
-
-func (h modelsHost) TaskModelOn(ctx context.Context, machine string, inherited assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
-	return h.modelsPorts.TaskModelOn(ctx, machine, inherited)
-}
-
-func (h modelsHost) TaskTierCandidates(ctx context.Context, tier string, machine string, candidates []assistantwire.TierCandidate, requireCatalog bool) ([]assistantwire.TierCandidate, error) {
-	return h.modelsPorts.TaskTierCandidates(ctx, tier, machine, candidates, requireCatalog)
-}
-
-func (h modelsHost) TaskViews(ctx context.Context) []assistantwire.TaskView {
-	return h.modelsPorts.TaskViews(ctx)
 }
 
 func (h modelsHost) IsVisitorConversation(ctx context.Context, machine, sid string) bool {

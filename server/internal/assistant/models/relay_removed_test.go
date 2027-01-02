@@ -30,7 +30,10 @@ func relayed(t *testing.T, launcher string, typed func(params map[string]any) er
 	c := afterRemoval{def: "claude"}.component(t)
 	h := c.host.(segmentHost)
 	h.conv = switchedLogicalConversation("server", "chat", launcher, "claude", "claude", launcher, "", "high")
-	c.host = relayedHost{h}
+	rh := relayedHost{h}
+	c.host = rh
+	c.logicalHistoryFn = func() LogicalHistoryCollaborator { return rh }
+	c.scheduleFn = func() ScheduleCollaborator { return rh }
 	params = map[string]any{"text": "continue"}
 	err = c.Relay(t.Context(), "server", "chat", "assistant", false, true, params,
 		func(_ context.Context, machine, sid string, p map[string]any, _ i18n.Lang, supervisor, follows bool) (bool, error) {
@@ -150,7 +153,10 @@ func relayedAfterRemoval(t *testing.T, tc afterRemoval) *Component {
 	c := tc.component(t)
 	h := c.host.(segmentHost)
 	h.conv = switchedLogicalConversation("server", "chat", "own", "claude", "claude", "own", "", "high")
-	c.host = relayedHost{h}
+	rh := relayedHost{h}
+	c.host = rh
+	c.logicalHistoryFn = func() LogicalHistoryCollaborator { return rh }
+	c.scheduleFn = func() ScheduleCollaborator { return rh }
 	return c
 }
 

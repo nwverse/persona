@@ -173,7 +173,7 @@ func (e modelEvaluator) taskBaseline(parent, machine string, path []string) (ass
 	if err != nil || e.persisted != nil {
 		return b, err // persisted tasks can outlive their execution machines
 	}
-	return e.c.host.TaskModelOn(e.ctx, machine, b)
+	return e.c.taskModelOn(e.ctx, machine, b)
 }
 
 func (e modelEvaluator) rootBaseline(p ModelPurpose) (assistantwire.ModelBinding, string, error) {

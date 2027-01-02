@@ -35,7 +35,7 @@ func newDiscoveredSettingsComponent(t *testing.T) (*Component, *reviewPlanHost) 
 	planHost := &reviewPlanHost{reviewCodeHost: baseHost}
 	planHost.mux = http.NewServeMux()
 	h := &discoveredSettingsHost{reviewPlanHost: planHost}
-	c := New(h)
+	c := New(h, WithProfileChanged(h.ProfileChanged))
 	c.SetModelsSecret(secretkey.New(filepath.Join(t.TempDir(), "key")))
 	c.discoveredAllowAll = false
 	planHost.base.SetDevices(

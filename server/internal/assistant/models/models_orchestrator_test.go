@@ -30,6 +30,7 @@ func TestOrchestratorRoleCheckBeforeSave(t *testing.T) {
 	s, f, st := modelService(t)
 	h := &roleCheckHost{serviceHost: f}
 	s.host = h
+	s.logicalHistoryFn = func() LogicalHistoryCollaborator { return h }
 	ctx := t.Context()
 	f.sessions["owner"] = nil
 	f.hello.Assistant.Machines = []string{"server", "owner"}

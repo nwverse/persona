@@ -115,7 +115,11 @@ func (h *logicalUnlockHost) Call(_ context.Context, _ string, method string, par
 		return nil
 	}
 }
-func (h *logicalUnlockHost) Logf(string, ...any) {}
+func (h *logicalUnlockHost) Logf(string, ...any)                         {}
+func (h *logicalUnlockHost) SameConversationMachine(_, a, b string) bool { return a == b }
+func (h *logicalUnlockHost) LogicalLiveTarget(string) (string, string, bool) {
+	return "", "", false
+}
 func (h *logicalUnlockHost) PhysicalDeviceLayer() DeviceLayer {
 	return nil
 }
@@ -178,7 +182,7 @@ func TestLogicalModelPickReadersPreserveRuntimeAndChannel(t *testing.T) {
 	h.logicalRows = []db.LogicalConversation{*conv}
 	h.logicalByKey[[2]string{"server", "lead-1"}] = conv
 
-	c := New(h)
+	c := New(h, WithLogicalHistory(func() LogicalHistoryCollaborator { return h }, h.PhysicalDeviceLayer))
 
 	set, ok := c.ModelPicksSet()
 	if !ok {
@@ -207,7 +211,7 @@ func TestProjectSwitchSpecResolvesMachineAliasesAndSanitizesCrossEngineEffort(t 
 		{Name: "shell-opus", Source: "zshrc", Agent: "claude"},
 		{Name: "shell-codex", Source: "zshrc", Agent: "codex"},
 	}
-	c := New(h)
+	c := New(h, WithLogicalHistory(func() LogicalHistoryCollaborator { return h }, h.PhysicalDeviceLayer))
 	ctx := t.Context()
 	enableTestShellLaunchers(t, h, h.launcherList)
 	// Seed separate non-assistant and assistant cached rows to verify ExecDecl preserves the assistant purpose.
@@ -266,7 +270,7 @@ func TestResetLogicalPickUnlocksSameEngineDefaultAndPreservesCrossEngineBoundary
 			{Name: "shell-legacy", Source: "zshrc", Agent: "claude"},
 			{Name: "shell-opus", Source: "zshrc", Agent: "claude"},
 		}
-		c := New(h)
+		c := New(h, WithLogicalHistory(func() LogicalHistoryCollaborator { return h }, h.PhysicalDeviceLayer))
 		enableTestShellLaunchers(t, h, h.launcherList)
 		if err := c.SaveModelRecord(ctx, "assistant", 0, assistantwire.ModelBinding{
 			Provider: "launcher.shell-opus", Model: "claude-opus-5-5", Effort: "high",
@@ -288,7 +292,7 @@ func TestResetLogicalPickUnlocksSameEngineDefaultAndPreservesCrossEngineBoundary
 			{Name: "shell-legacy", Source: "zshrc", Agent: "claude"},
 			{Name: "agy", Source: "agy", Agent: "agy", Assistant: true, SupervisionPolicy: true},
 		}
-		c := New(h)
+		c := New(h, WithLogicalHistory(func() LogicalHistoryCollaborator { return h }, h.PhysicalDeviceLayer))
 		enableTestShellLaunchers(t, h, h.launcherList)
 		if err := c.SaveModelRecord(ctx, "assistant", 0, assistantwire.ModelBinding{
 			Provider: "launcher.agy", Model: "gemini-4-neon", Effort: "xhigh",
@@ -309,7 +313,7 @@ func TestResetLogicalPickUnlocksSameEngineDefaultAndPreservesCrossEngineBoundary
 
 	t.Run("non-default side conversation keeps own launcher and route", func(t *testing.T) {
 		h := newLogicalUnlockHost()
-		c := New(h)
+		c := New(h, WithLogicalHistory(func() LogicalHistoryCollaborator { return h }, h.PhysicalDeviceLayer))
 		if err := c.SaveModelRecord(ctx, "assistant", 0, assistantwire.ModelBinding{
 			Provider: "launcher.shell-opus", Model: "claude-opus-5-5",
 		}); err != nil {
@@ -340,7 +344,7 @@ func TestPickModelMachineScopedWireCheckAndProfileIsolation(t *testing.T) {
 			{ID: "claude-opus-5-5", Name: "Opus 5.5"},
 		},
 	}
-	c := New(h)
+	c := New(h, WithLogicalHistory(func() LogicalHistoryCollaborator { return h }, h.PhysicalDeviceLayer))
 	enableTestShellLaunchers(t, h, h.launcherList)
 	// Configure default assistant purpose on legacy launcher, then verify explicit conversation pick wins.
 	if err := c.SaveModelRecord(ctx, "assistant", 0, assistantwire.ModelBinding{

@@ -133,7 +133,8 @@ func (fallbackModelsHost) Call(context.Context, string, string, any, any) error 
 func newFallbackHarness(t *testing.T, on bool, runCtx context.Context) (*Component, *fallbackHost) {
 	t.Helper()
 	_, th, base := newTransientHarness(t, "job", runCtx)
-	th.models = models.New(fallbackModelsHost{&busyModelsHost{store: base.MemStore(), taskID: "job"}, base})
+	fmh := fallbackModelsHost{&busyModelsHost{store: base.MemStore(), taskID: "job"}, base}
+	th.models = models.New(fmh, models.WithSchedule(func() models.ScheduleCollaborator { return fmh }))
 	h := &fallbackHost{transientTestHost: th, on: on, starts: map[string]error{},
 		launchers: []assistantwire.ModelBinding{{Provider: "launcher.claude"}, {Provider: "launcher.codex"}}}
 	c := NewWithFeatures(h, nil, nil, h.PushRoutine, WithTestPorts())
@@ -1370,7 +1371,11 @@ func (outdatedModelsHost) PhysicalDeviceLayer() models.DeviceLayer { return outd
 // recovery fallback, and the start then says to update the computer.
 func TestTaskModelKeepsAnOutdatedComputersLocalLauncher(t *testing.T) {
 	_, th, base := newTransientHarness(t, "job", context.Background())
-	th.models = models.New(outdatedModelsHost{fallbackModelsHost{&busyModelsHost{store: base.MemStore(), taskID: "job"}, base}})
+	omh := outdatedModelsHost{fallbackModelsHost{&busyModelsHost{store: base.MemStore(), taskID: "job"}, base}}
+	th.models = models.New(omh,
+		models.WithSchedule(func() models.ScheduleCollaborator { return omh }),
+		models.WithLogicalHistory(nil, omh.PhysicalDeviceLayer),
+	)
 	if err := base.MemStore().PutSetting(t.Context(), models.LaunchersManagedKey, []models.StoredLauncher{{
 		ManagedLauncher: proto.ManagedLauncher{Name: "mycc", Agent: "claude", Local: true}, Share: models.ShareAll}}); err != nil {
 		t.Fatal(err)

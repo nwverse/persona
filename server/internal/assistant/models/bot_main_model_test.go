@@ -78,6 +78,7 @@ func newBotMainExternalFixture(t *testing.T) (*Component, *botMainTestHost, *cou
 	st := &countingPutStore{Store: f.Store()}
 	h := &botMainTestHost{serviceHost: f, store: st}
 	c.host = h
+	c.logicalHistoryFn = func() LogicalHistoryCollaborator { return h }
 	return c, h, st, l
 }
 

@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -52,6 +53,32 @@ func (h *brokenValueHost) SavedLauncher(ctx context.Context) (string, bool) {
 		return "", false
 	}
 	return v.Launcher, true
+}
+
+func newBrokenTestComponent(h *brokenValueHost) *Component {
+	return New(h,
+		WithRuntimeConfig(nil, h.Standalone, nil, nil, nil, nil, h.SavedLauncher, nil),
+		WithSchedule(func() ScheduleCollaborator { return h }),
+		WithLogicalHistory(func() LogicalHistoryCollaborator { return h }, nil),
+	)
+}
+
+func (h *brokenValueHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	return nil, nil, nil
+}
+func (h *brokenValueHost) LogicalLiveTarget(string) (string, string, bool) { return "", "", false }
+func (h *brokenValueHost) SameConversationMachine(_, a, b string) bool     { return a == b }
+func (h *brokenValueHost) LogicalAdapterPick(context.Context, string, proto.Session, string) error {
+	return nil
+}
+func (h *brokenValueHost) LogicalPickConversation(context.Context, string, string) (*db.LogicalConversation, error) {
+	return nil, nil
+}
+func (h *brokenValueHost) TaskModelOn(_ context.Context, _ string, inherited assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
+	return inherited, nil
+}
+func (h *brokenValueHost) TaskTierCandidates(_ context.Context, _, _ string, candidates []assistantwire.TierCandidate, _ bool) ([]assistantwire.TierCandidate, error) {
+	return candidates, nil
 }
 
 func (h *brokenValueHost) LogicalUpdatePick(_ context.Context, sid string, _ func(ModelPick, bool) (*ModelPick, bool)) (bool, error) {
@@ -186,7 +213,7 @@ func TestBrokenModelProfilesKeepActiveToolsAndSkipPruning(t *testing.T) {
 				t.Fatal(err)
 			}
 			mem.SetRaw(ModelProfilesKey, []byte(tc.rawProfiles))
-			c := New(h, WithRuntimeConfig(nil, h.Standalone, nil, nil, nil, nil, h.SavedLauncher, nil))
+			c := newBrokenTestComponent(h)
 
 			byName := map[string]proto.Launcher{}
 			for _, l := range launchers {
@@ -474,7 +501,7 @@ func TestBrokenModelRecordMixedWithHealthyKeepsToolsAndProtectsTool(t *testing.T
 				// Corrupt one active model record (agent.new).
 				mem.SetRaw(ModelRecordKey("agent.new"), []byte(tc.rawBrokenRecord))
 
-				c := New(h, WithRuntimeConfig(nil, h.Standalone, nil, nil, nil, nil, h.SavedLauncher, nil))
+				c := newBrokenTestComponent(h)
 
 				// Healthy records' tools must stay ON; unreferenced tool must stay OFF.
 				if !c.IsDiscoveredAllowed(ctx, "box-a", byName["work-shell"]) {
@@ -554,7 +581,7 @@ func TestBrokenDormantModelRecordDoesNotBlockSeeding(t *testing.T) {
 	// Dormant retired key with corrupt JSON must remain inert and never block seeding.
 	mem.SetRaw("model_config.task.rt_dormant", []byte(`{corrupt`))
 
-	c := New(h, WithRuntimeConfig(nil, h.Standalone, nil, nil, nil, nil, h.SavedLauncher, nil))
+	c := newBrokenTestComponent(h)
 	if got := healthRecordNames(c.HealthRecords(ctx, "", "")); !slices.Equal(got, []string{"work-shell"}) {
 		t.Fatalf("HealthRecords with broken dormant key = %v, want [work-shell]", got)
 	}
@@ -616,7 +643,7 @@ func TestDiscoveredNormalDecodeAndGrandfatheringUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c := New(h, WithRuntimeConfig(nil, h.Standalone, nil, nil, nil, nil, h.SavedLauncher, nil))
+	c := newBrokenTestComponent(h)
 	view := c.DiscoveredToolsView(ctx, "box-a")
 	refsByLauncher := map[string][]string{}
 	enabledByLauncher := map[string]bool{}
@@ -833,7 +860,7 @@ func TestDiscoveredBrokenValuesRapidProperties(t *testing.T) {
 			})
 		}
 
-		c := New(h, WithRuntimeConfig(nil, h.Standalone, nil, nil, nil, nil, h.SavedLauncher, nil))
+		c := newBrokenTestComponent(h)
 
 		// Invariant 1 & 2: exact allowlist for healthy + salvaged tools, no permission relaxation.
 		for _, l := range toolPool {

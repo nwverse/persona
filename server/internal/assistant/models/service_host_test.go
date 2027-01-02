@@ -56,6 +56,28 @@ type serviceHostStub struct{ Host }
 // PhysicalDeviceLayer is absent from this lightweight test host.
 func (serviceHostStub) PhysicalDeviceLayer() DeviceLayer { return nil }
 
+func (serviceHostStub) SameConversationMachine(_, a, b string) bool { return a == b }
+
+func (serviceHostStub) LogicalAdapterPick(context.Context, string, proto.Session, string) error {
+	return nil
+}
+
+func (serviceHostStub) LogicalPickConversation(context.Context, string, string) (*db.LogicalConversation, error) {
+	return nil, nil
+}
+
+func (serviceHostStub) LogicalUpdatePick(context.Context, string, func(ModelPick, bool) (*ModelPick, bool)) (bool, error) {
+	return false, nil
+}
+
+func (serviceHostStub) TaskModelOn(_ context.Context, _ string, inherited assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
+	return inherited, nil
+}
+
+func (serviceHostStub) TaskTierCandidates(_ context.Context, _, _ string, candidates []assistantwire.TierCandidate, _ bool) ([]assistantwire.TierCandidate, error) {
+	return candidates, nil
+}
+
 type serviceHost struct {
 	serviceHostStub
 	*platformtest.FakeBase
@@ -164,16 +186,26 @@ func newComponentOn(tb testing.TB, f *serviceHost, st platform.Store) *Component
 	f.SetStore(st)
 	f.mux = http.NewServeMux()
 	f.prefs.Store(&settingsBook{})
-	c := New(f, WithRuntimeConfig(
-		f.AssistantID,
-		f.Standalone,
-		nil,
-		func() (time.Duration, time.Duration, time.Duration) { return f.HistoryTimeout(), 0, 0 },
-		f.SecretRefs,
-		nil,
-		f.SavedLauncher,
-		f.AssistantDefaultLauncher,
-	))
+	c := New(f,
+		WithRuntimeConfig(
+			f.AssistantID,
+			f.Standalone,
+			nil,
+			func() (time.Duration, time.Duration, time.Duration) { return f.HistoryTimeout(), 0, 0 },
+			f.SecretRefs,
+			nil,
+			f.SavedLauncher,
+			f.AssistantDefaultLauncher,
+		),
+		WithLogicalHistory(
+			func() LogicalHistoryCollaborator { return f },
+			func() DeviceLayer { return f.PhysicalDeviceLayer() },
+		),
+		WithSchedule(func() ScheduleCollaborator { return f }),
+		WithDevices(func() DeviceLayer { return f.DeviceLayer() }),
+		WithProfileChanged(f.ProfileChanged),
+		WithStartEventWrite(f.StartEventWrite),
+	)
 	liveComponents.add(c)
 	tb.Cleanup(func() {
 		waitGatewayRefreshes(c)

@@ -106,6 +106,8 @@ func newOverrideRig(t *testing.T) *overrideRig {
 	c.assistantIDFn = h.AssistantID
 	c.directions = h
 	c.policy = h
+	c.logicalHistoryFn = func() LogicalHistoryCollaborator { return h }
+	c.scheduleFn = func() ScheduleCollaborator { return h }
 	rig := &overrideRig{t: t, url: url, db: d, c: c, h: h}
 	rig.launchers("inbox", proto.Launcher{Name: "claude", Source: "builtin", Agent: "claude"})
 	rig.launchers("server", proto.Launcher{Name: "claude", Source: "builtin", Agent: "claude"})

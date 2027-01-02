@@ -140,7 +140,7 @@ func (c *Component) writeOverrideError(w http.ResponseWriter, r *http.Request, e
 
 func (c *Component) overrideChanged(ctx context.Context) {
 	ctx = context.WithoutCancel(ctx)
-	c.host.ProfileChanged(ctx)
+	c.profileChanged(ctx)
 	state, _ := c.ReadModelProfileState(ctx)
 	c.ProfileEvent(ctx, state.Active)
 }

@@ -86,7 +86,7 @@ func (c *Component) unswitchedRow(ctx context.Context, machine, sid string) (pro
 	if !known || !c.keepsProfile(ctx, row.Launcher) {
 		return proto.Session{}, false
 	}
-	switched, err := c.host.LogicalPickConversation(ctx, machine, sid)
+	switched, err := c.logicalPickConversation(ctx, machine, sid)
 	return row, err == nil && switched == nil
 }
 
@@ -176,7 +176,11 @@ func (c *Component) SignedOutFallback(ctx context.Context, machine, target, ran 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	raw, err := c.host.PhysicalDeviceLayer().CallNode(ctx, machine, assistantwire.DeviceClaudeAuthStatus, params)
+	phys := c.physicalDeviceLayer()
+	if phys == nil {
+		return false
+	}
+	raw, err := phys.CallNode(ctx, machine, assistantwire.DeviceClaudeAuthStatus, params)
 	var st proto.ClaudeAuthStatus
 	return err == nil && json.Unmarshal(raw, &st) == nil && st.State == proto.ClaudeNotLoggedIn
 }

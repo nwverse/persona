@@ -236,7 +236,7 @@ func TestResetLogicalPickRecoversDeletedLauncherForSideConversation(t *testing.T
 
 	t.Run("prune context recovers non-default side segment to same-engine default", func(t *testing.T) {
 		h := newLogicalUnlockHost()
-		c := New(h)
+		c := New(h, WithLogicalHistory(func() LogicalHistoryCollaborator { return h }, nil))
 		putLaunchers(t, c,
 			StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw-new", Agent: "claude", BaseURL: "https://new.example", APIKey: "sk-new"}},
 		)
@@ -258,7 +258,7 @@ func TestResetLogicalPickRecoversDeletedLauncherForSideConversation(t *testing.T
 		h.launcherList = []proto.Launcher{
 			{Name: "claude", Source: "zshrc", Agent: "claude"},
 		}
-		c := New(h)
+		c := New(h, WithLogicalHistory(func() LogicalHistoryCollaborator { return h }, nil))
 		enableTestShellLaunchers(t, h, h.launcherList)
 		putLaunchers(t, c,
 			StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw-new", Agent: "claude", BaseURL: "https://new.example", APIKey: "sk-new"}},
@@ -279,7 +279,7 @@ func TestResetLogicalPickRecoversDeletedLauncherForSideConversation(t *testing.T
 			{Name: "claude", Source: "zshrc", Agent: "claude"},
 			{Name: "cx", Source: "zshrc", Agent: "codex"},
 		}
-		c := New(h)
+		c := New(h, WithLogicalHistory(func() LogicalHistoryCollaborator { return h }, nil))
 		enableTestShellLaunchers(t, h, h.launcherList)
 		setModel(t, c, "assistant", assistantwire.ModelBinding{Provider: "launcher.cx", Model: "gpt-5"})
 
@@ -296,7 +296,7 @@ func TestResetLogicalPickRecoversDeletedLauncherForSideConversation(t *testing.T
 
 	t.Run("still-configured managed launcher stays explicit refusal even under prune context", func(t *testing.T) {
 		h := newLogicalUnlockHost()
-		c := New(h)
+		c := New(h, WithLogicalHistory(func() LogicalHistoryCollaborator { return h }, nil))
 		putLaunchers(t, c,
 			StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw-own", Agent: "claude", BaseURL: "https://own.example", APIKey: "sk-own", OwnService: proto.OwnServiceSkip}},
 			StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw-new", Agent: "claude", BaseURL: "https://new.example", APIKey: "sk-new"}},
@@ -316,7 +316,7 @@ func TestResetLogicalPickRecoversDeletedLauncherForSideConversation(t *testing.T
 		h.launcherList = []proto.Launcher{
 			{Name: "agy-new", Source: "agy", Agent: "agy", Assistant: true, SupervisionPolicy: true},
 		}
-		c := New(h)
+		c := New(h, WithLogicalHistory(func() LogicalHistoryCollaborator { return h }, nil))
 		enableTestShellLaunchers(t, h, h.launcherList)
 		setModel(t, c, "assistant", assistantwire.ModelBinding{Provider: "launcher.agy-new", Model: "gemini-4-neon"})
 
@@ -335,7 +335,10 @@ func TestApplyLogicalSegmentDefaultWithAManagedLauncherOutOfScope(t *testing.T) 
 	for want, substitutes := range map[string][]string{"gw-key": {"claude"}, "gw-b": {"claude", "gw-b"}} {
 		s, f := profileFixture(t)
 		f.hello.Models.LauncherRecovery = map[string]assistantwire.LauncherRecovery{"server": {Fallbacks: map[string][]string{"gw-key": substitutes}}}
-		s.host = segmentHost{resetHost: resetHost{profileHost{f}}} // no switch is on its way
+		sh := segmentHost{resetHost: resetHost{profileHost{f}}} // no switch is on its way
+		s.host = sh
+		s.logicalHistoryFn = func() LogicalHistoryCollaborator { return sh }
+		s.scheduleFn = func() ScheduleCollaborator { return sh }
 		setModel(t, s, "assistant", assistantwire.ModelBinding{Provider: "launcher.claude"})
 		p := map[string]any{"text": "continue"}
 		launcher, _, err := s.ApplyLogicalSegmentDefault(t.Context(), "assistant", "server", "side-own", "server",
@@ -431,7 +434,7 @@ func TestPruneRemovedLauncherPicksLogicalSideSegment(t *testing.T) {
 			engineOf:          func(string) (string, error) { return "claude", nil },
 			writes:            map[string][]ModelPick{},
 		}
-		c := New(h)
+		c := New(h, WithLogicalHistory(func() LogicalHistoryCollaborator { return h }, nil))
 		h.c = c
 		putLaunchers(t, c,
 			StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw-new", Agent: "claude", BaseURL: "https://new.example", APIKey: "sk-new"}},
@@ -473,7 +476,7 @@ func TestPruneRemovedLauncherPicksLogicalSideSegment(t *testing.T) {
 			writes: map[string][]ModelPick{},
 		}
 		h.launcherList = []proto.Launcher{{Name: "cx", Source: "zshrc", Agent: "codex"}}
-		c := New(h)
+		c := New(h, WithLogicalHistory(func() LogicalHistoryCollaborator { return h }, nil))
 		h.c = c
 		if err := st.PutSetting(ctx, LaunchersZshrcKey, map[string][]proto.Launcher{"server": h.launcherList}); err != nil {
 			t.Fatal(err)
@@ -511,7 +514,7 @@ func TestPruneRemovedLauncherPicksLogicalSideSegment(t *testing.T) {
 				st.rows[0].Segments[1].Model = "claude-opus-5-5"
 			}
 		}
-		c := New(h)
+		c := New(h, WithLogicalHistory(func() LogicalHistoryCollaborator { return h }, nil))
 		h.c = c
 		if err := c.SetConversationPin(ctx, "side-race", ModelPick{MachineID: "server", Launcher: "gw-new"}, true); err != nil {
 			t.Fatal(err)

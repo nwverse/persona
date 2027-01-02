@@ -73,7 +73,7 @@ func (c *Component) SessionExecutionView(ctx context.Context, q assistantwire.Ch
 		if !fixed {
 			p = ModelPick{}
 		}
-		if _, index, err := c.host.LogicalIndex(); err == nil {
+		if _, index, err := c.logicalIndex(); err == nil {
 			if logical := index[[2]string{machine, sid}]; logical != nil {
 				if logical.Deleted {
 					return out, unavailable

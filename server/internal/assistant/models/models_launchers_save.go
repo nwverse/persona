@@ -597,7 +597,7 @@ func (c *Component) checkVia(in LauncherInput) error {
 	if in.Kind != "api" {
 		return i18n.Err("assistant-models_launchers.err_via_kind")
 	}
-	if c.host.DeviceLayer() == nil || !c.host.DeviceLayer().Has(id) {
+	if c.deviceLayer() == nil || !c.deviceLayer().Has(id) {
 		return ErrViaMachine(id)
 	}
 	return nil
@@ -873,7 +873,7 @@ func (c *Component) SaveLauncher(ctx context.Context, in LauncherInput, old *Sto
 		locked = false
 	}
 	if migrated.profileChanged {
-		c.host.ProfileChanged(ctx)
+		c.profileChanged(ctx)
 		c.ProfileEvent(ctx, migrated.active)
 	}
 	if reportedChanged {

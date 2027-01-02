@@ -23,8 +23,15 @@ type multiStageFollowHost struct {
 	resetFlags   []bool
 }
 
-func (h *multiStageFollowHost) FollowAcrossAgents(context.Context) bool { return h.acrossAgents }
-func (h *multiStageFollowHost) StoreInstalled() bool                    { return true }
+func (h *multiStageFollowHost) FollowAcrossAgents(context.Context) bool     { return h.acrossAgents }
+func (h *multiStageFollowHost) StoreInstalled() bool                        { return true }
+func (h *multiStageFollowHost) SameConversationMachine(_, a, b string) bool { return a == b }
+func (h *multiStageFollowHost) LogicalAdapterPick(context.Context, string, proto.Session, string) error {
+	return nil
+}
+func (h *multiStageFollowHost) LogicalLiveTarget(string) (string, string, bool) {
+	return "", "", false
+}
 func (h *multiStageFollowHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 	return h.logical, h.byKey, nil
 }
@@ -118,6 +125,7 @@ func TestConversationPicksAndPlanFollowMultiStageAndRuntime(t *testing.T) {
 	})
 	c.host = h
 	c.policy = h
+	c.logicalHistoryFn = func() LogicalHistoryCollaborator { return h }
 	ctx := t.Context()
 
 	// Seed an external-adapter pick alongside the multi-stage conversation.

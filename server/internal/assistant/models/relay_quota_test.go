@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -144,7 +145,15 @@ func TestSupervisionBindingDoesNotOverrideOtherSessionRuntime(t *testing.T) {
 	}
 }
 
-type unavailableAdapterHost struct{ Host }
+type unavailableAdapterHost struct {
+	Host
+	serviceHostStub
+}
+
+func (unavailableAdapterHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	return nil, nil, nil
+}
+func (unavailableAdapterHost) LogicalLiveTarget(string) (string, string, bool) { return "", "", false }
 
 func (unavailableAdapterHost) LogicalAdapterPick(context.Context, string, proto.Session, string) error {
 	return context.DeadlineExceeded
@@ -153,7 +162,9 @@ func (unavailableAdapterHost) LogicalAdapterPick(context.Context, string, proto.
 func TestSupervisionLookupFailureIsNotAModelMismatch(t *testing.T) {
 	s, f := profileFixture(t)
 	withRootHostM8(f)
-	s.host = unavailableAdapterHost{s.host}
+	uh := unavailableAdapterHost{Host: s.host}
+	s.host = uh
+	s.logicalHistoryFn = func() LogicalHistoryCollaborator { return uh }
 	setModel(t, s, PurposeSupervise, assistantwire.ModelBinding{Provider: "launcher.claude", Model: "opus"})
 	for _, sid := range []string{"native", "unlisted"} {
 		err := s.ApplyRelay(t.Context(), "server", sid, PurposeSupervise, true, false, map[string]any{})

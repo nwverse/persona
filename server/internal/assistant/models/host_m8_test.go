@@ -259,7 +259,7 @@ func (r rootHostM8) LogicalUpdatePick(ctx context.Context, session string, chang
 	if _, ok := r.h.Store().(logicalStoreM8); !ok {
 		return false, nil
 	}
-	return r.Host.LogicalUpdatePick(ctx, session, change)
+	return false, nil
 }
 
 // LogicalPickConversation is the root's logicalPickConversation (logical_pick.go) on a store that keeps no logical
@@ -268,7 +268,7 @@ func (r rootHostM8) LogicalPickConversation(ctx context.Context, machine, sessio
 	if _, ok := r.h.Store().(logicalStoreM8); !ok {
 		return nil, nil
 	}
-	return r.Host.LogicalPickConversation(ctx, machine, session)
+	return nil, nil
 }
 
 // LogicalIndex is the root's logicalIndex (logical_devices.go) on a store that keeps no logical conversations: none.
@@ -276,7 +276,7 @@ func (r rootHostM8) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.
 	if _, ok := r.h.Store().(logicalStoreM8); !ok {
 		return nil, nil, nil
 	}
-	return r.Host.LogicalIndex()
+	return nil, nil, nil
 }
 
 // StoreInstalled is the root's storeInstalled (service.go) for a Service made by New, as every one here is: New
