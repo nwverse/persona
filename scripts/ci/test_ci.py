@@ -778,12 +778,14 @@ class ManualWorkflowTests(unittest.TestCase):
                 'scripts/extensions/**',
                 '.github/workflows/extensions-publish.yml',
             ]}},
-            # #52660, #53167: read-only AI PR review workflow (authorized solely for this file via a targeted
-            # repository Actions event policy; opt-in via AI_REVIEW_AUTO_ENABLED or ai-review label; checks out
-            # only the trusted default branch).
+            # #52660, #53167, #53194: read-only AI PR review + exact-head auto-merge workflow (authorized solely for
+            # this file via a targeted repository Actions event policy; opt-in via AI_REVIEW_AUTO_ENABLED or ai-review
+            # label; checks out only the trusted default branch).
             'ai-review.yml': {'pull_request_target': {'types': [
                 'opened', 'reopened', 'synchronize', 'ready_for_review', 'labeled', 'unlabeled',
             ]}},
+            # #53194: scheduled 14-day stale PR cleanup and missed AI Review / auto-merge sweep (no pull_request_target).
+            'pr-maintenance.yml': {'schedule': [{'cron': '17 */2 * * *'}]},
         }
         for workflow in workflows:
             with self.subTest(workflow=workflow.name):

@@ -1,0 +1,89 @@
+# Scheduled PR maintenance: stale PR cleanup + missed AI Review / CI / auto-merge sweep (#53194).
+#
+# Security boundary:
+# - Uses ONLY `schedule` and `workflow_dispatch` (never `pull_request_target`).
+# - Checks out ONLY the trusted default branch and never executes untrusted PR code.
+# - Supports `dry_run` via workflow_dispatch for safe verification before/after rollout.
+name: PR Maintenance
+
+on:
+  schedule:
+    - cron: '17 */2 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Scan and report without mutating PRs or dispatching workflows'
+        required: false
+        type: boolean
+        default: true
+      stale_days:
+        description: 'Inactivity threshold in days before closing stale non-draft PRs'
+        required: false
+        type: string
+        default: '7'
+      max_dispatches:
+        description: 'Maximum missed AI Review workflows to dispatch per run'
+        required: false
+        type: string
+        default: '5'
+
+permissions: {}
+
+concurrency:
+  group: pr-maintenance-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  maintain:
+    name: Stale cleanup and review sweep
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: persona-linux-fast
+    timeout-minutes: 20
+    permissions:
+      actions: write
+      checks: read
+      contents: write
+      issues: write
+      pull-requests: write
+      statuses: read
+    steps:
+      - name: Checkout trusted default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Run PR maintenance (stale cleanup + missed review sweep)
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          AI_REVIEW_AUTO_MERGE_ENABLED: ${{ vars.AI_REVIEW_AUTO_MERGE_ENABLED }}
+          AI_REVIEW_REQUIRE_LOCAL_GATE: ${{ vars.AI_REVIEW_REQUIRE_LOCAL_GATE }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+          STALE_DAYS: ${{ github.event_name == 'workflow_dispatch' && inputs.stale_days || '7' }}
+          PR_MAINTENANCE_MAX_DISPATCHES: ${{ github.event_name == 'workflow_dispatch' && inputs.max_dispatches || '5' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$STALE_DAYS" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Invalid STALE_DAYS: must be a positive integer" >&2
+            exit 2
+          fi
+          if [[ ! "$PR_MAINTENANCE_MAX_DISPATCHES" =~ ^[0-9]+$ ]]; then
+            echo "Invalid PR_MAINTENANCE_MAX_DISPATCHES: must be a non-negative integer" >&2
+            exit 2
+          fi
+          args=(
+            --repo "$GITHUB_REPOSITORY"
+            --default-branch "$DEFAULT_BRANCH"
+            --root "$GITHUB_WORKSPACE"
+            --stale-days "$STALE_DAYS"
+            --max-dispatches "$PR_MAINTENANCE_MAX_DISPATCHES"
+          )
+          if [[ "$DRY_RUN" == "true" ]]; then
+            args+=(--dry-run)
+          fi
+          python3 -B scripts/ci/pr_maintenance.py "${args[@]}"

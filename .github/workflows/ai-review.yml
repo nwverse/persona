@@ -1,13 +1,20 @@
-# Read-only AI code review powered by Ark Managed Agents and the personaside-bot GitHub App (#52660, #53167).
+# Read-only AI code review + exact-head auto-merge powered by Ark Managed Agents and personaside-bot (#52660, #53167, #53194).
 #
 # Security boundary:
 # - Uses pull_request_target + workflow_dispatch so secrets are never exposed to untrusted PR code.
 #   On this public repository, pull_request_target is authorized exclusively for `.github/workflows/ai-review.yml`
 #   by a targeted repository Actions event policy (no other workflow is permitted to use pull_request_target).
-# - Checks out ONLY the repository's trusted default branch to execute scripts/ci/ai_review.py.
-# - Never checks out or executes PR code on the runner; zero GitHub write tokens enter the MA sandbox.
-# - Automatic pull_request_target runs require either repo variable AI_REVIEW_AUTO_ENABLED == 'true'
-#   or the 'ai-review' label on the PR; workflow_dispatch runs on demand from the default branch for any PR number.
+# - Both jobs check out ONLY the repository's trusted default branch; PR code is never checked out or executed
+#   on the runner.
+# - The `review` job runs with read-only GITHUB_TOKEN (`contents: read`), never passes any GitHub token into
+#   the Ark MA sandbox (`vault_ids: []`), and posts Check Runs / Summary / inline review comments via the
+#   `personaside-bot` GitHub App Installation Token.
+# - The `merge` job runs ONLY after `review` completes with `conclusion == 'success'` and repo variable
+#   `AI_REVIEW_AUTO_MERGE_ENABLED == 'true'`. It fetches immutable Git objects strictly for trusted default-branch
+#   gates (`privacy_check.py`, `changed_ratchets.py`, optional `merge_wire_types.py`), never executes PR code,
+#   never uses admin merge / ruleset edits / force-push, and uses `GITHUB_TOKEN` (`contents: write`,
+#   `pull-requests: write`, `issues: write`) to perform exact-head update-branch, squash merge, or native
+#   `enablePullRequestAutoMerge`.
 name: AI Review
 
 on:
@@ -51,9 +58,14 @@ jobs:
       group: ai-review-${{ github.repository }}-${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || github.event.pull_request.number }}
       cancel-in-progress: true
     runs-on: persona-linux-fast
-    timeout-minutes: 25
+    timeout-minutes: 30
     permissions:
       contents: read
+    outputs:
+      status: ${{ steps.run_review.outputs.status }}
+      conclusion: ${{ steps.run_review.outputs.conclusion }}
+      head_sha: ${{ steps.run_review.outputs.head_sha }}
+      pr_number: ${{ steps.run_review.outputs.pr_number }}
     steps:
       # checkout@v4 writes non-cone patterns directly into .git/info, absent on minimal runners.
       - name: Prepare Git's sparse checkout directory
@@ -72,6 +84,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Run read-only MA PR review
+        id: run_review
         shell: bash
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
@@ -92,4 +105,60 @@ jobs:
             echo "Invalid PR_NUMBER: must be a positive integer" >&2
             exit 2
           fi
+          printf 'pr_number=%s\n' "$PR_NUMBER" >> "$GITHUB_OUTPUT"
           python3 -I -B scripts/ci/ai_review.py --repo "$GITHUB_REPOSITORY" --pr "$PR_NUMBER"
+
+  merge:
+    name: MA Auto-Merge
+    needs: review
+    if: >-
+      needs.review.result == 'success'
+      && needs.review.outputs.status == 'completed'
+      && needs.review.outputs.conclusion == 'success'
+      && needs.review.outputs.head_sha != ''
+      && vars.AI_REVIEW_AUTO_MERGE_ENABLED == 'true'
+    concurrency:
+      group: ai-review-merge-${{ github.repository }}-${{ needs.review.outputs.pr_number }}
+      cancel-in-progress: false
+    runs-on: persona-linux-fast
+    timeout-minutes: 15
+    permissions:
+      actions: write
+      checks: read
+      contents: write
+      issues: write
+      pull-requests: write
+      statuses: read
+    steps:
+      - name: Checkout trusted default branch for gates
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Evaluate trusted gates and exact-head auto-merge
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          PR_NUMBER: ${{ needs.review.outputs.pr_number }}
+          REVIEWED_HEAD_SHA: ${{ needs.review.outputs.head_sha }}
+          AI_REVIEW_AUTO_MERGE_ENABLED: ${{ vars.AI_REVIEW_AUTO_MERGE_ENABLED }}
+          AI_REVIEW_REQUIRE_LOCAL_GATE: ${{ vars.AI_REVIEW_REQUIRE_LOCAL_GATE }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Invalid PR_NUMBER: must be a positive integer" >&2
+            exit 2
+          fi
+          if [[ ! "$REVIEWED_HEAD_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "Invalid REVIEWED_HEAD_SHA: must be a 40-char hex SHA" >&2
+            exit 2
+          fi
+          python3 -B scripts/ci/ai_review_merge.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --pr "$PR_NUMBER" \
+            --head-sha "$REVIEWED_HEAD_SHA" \
+            --root "$GITHUB_WORKSPACE"

@@ -1175,6 +1175,33 @@ class EndToEndDriverFlowTests(unittest.TestCase):
                 ai_review.http_request("GET", "https://api.example.invalid/pulls/1")
         self.assertEqual(calls, 4)
 
+        # Safe GET retries transient http.client.HTTPException (e.g. IncompleteRead on streaming poll).
+        incomplete_calls = 0
+
+        class _FakeResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                nonlocal incomplete_calls
+                incomplete_calls += 1
+                if incomplete_calls == 1:
+                    raise ai_review.http.client.IncompleteRead(b'{"partial":', 100)
+                return b'{"ok": true}'
+
+        with mock.patch.object(ai_review, "_urlopen_no_redirect", side_effect=lambda *a, **kw: _FakeResp()), mock.patch.object(
+            ai_review.time, "sleep"
+        ):
+            status, payload = ai_review.http_request("GET", "https://api.example.invalid/sessions/s1/events")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True})
+        self.assertEqual(incomplete_calls, 2)
+
     def test_p2_only_review_never_blocks_even_if_model_says_incorrect(self):
         agent_json = json.dumps(
             {
@@ -1548,6 +1575,177 @@ class GitHubAppJwtAndSecurityTests(unittest.TestCase):
             run_steps[0]["env"]["PR_NUMBER"],
             "${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || github.event.pull_request.number }}",
         )
+        self.assertEqual(job["timeout-minutes"], "30")
+        self.assertIn("outputs", job)
+        for key in ("status", "conclusion", "head_sha", "pr_number"):
+            self.assertIn(key, job["outputs"])
+
+        # Verify separated merge job security boundaries.
+        merge_job = wf["jobs"]["merge"]
+        self.assertEqual(merge_job["needs"], "review")
+        self.assertIn("needs.review.outputs.conclusion == 'success'", merge_job["if"])
+        self.assertIn("vars.AI_REVIEW_AUTO_MERGE_ENABLED == 'true'", merge_job["if"])
+        self.assertEqual(
+            merge_job["permissions"],
+            {
+                "actions": "write",
+                "checks": "read",
+                "contents": "write",
+                "issues": "write",
+                "pull-requests": "write",
+                "statuses": "read",
+            },
+        )
+        merge_checkouts = [s for s in merge_job["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
+        self.assertEqual(len(merge_checkouts), 1)
+        self.assertEqual(merge_checkouts[0]["with"]["ref"], "${{ github.event.repository.default_branch }}")
+        self.assertEqual(merge_checkouts[0]["with"]["persist-credentials"], "false")
+        self.assertNotIn("PERSONASIDE_BOT_PRIVATE_KEY", str(merge_job))
+        self.assertNotIn("MA_REVIEW_ARK_API_KEY", str(merge_job))
+        self.assertNotIn("GITHUB_TOKEN", str(job))
+
+    def test_resolve_review_thread_forbidden_degrades_gracefully(self):
+        # 1) Direct GitHubAppClient.resolve_review_thread degrades on FORBIDDEN after preserving reply.
+        graphql_calls: list[str] = []
+
+        def fake_req(method, url, **kwargs):
+            query = str((kwargs.get("body") or {}).get("query") or "")
+            graphql_calls.append(query)
+            if "addPullRequestReviewThreadReply" in query:
+                return 200, {"data": {"addPullRequestReviewThreadReply": {"comment": {"id": "c1"}}}}
+            if "resolveReviewThread" in query:
+                return 200, {
+                    "errors": [
+                        {
+                            "type": "FORBIDDEN",
+                            "path": ["resolveReviewThread"],
+                            "message": "Resource not accessible by integration",
+                        }
+                    ]
+                }
+            raise AssertionError(f"unexpected query: {query}")
+
+        client = ai_review.GitHubAppClient("example/repo", "ghs_tok", request_fn=fake_req)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            resolved = client.resolve_review_thread("PRRT_1", reply_body="Fixed on abcdef123456")
+        self.assertFalse(resolved)
+        self.assertEqual(len(graphql_calls), 2)
+        self.assertIn("Warning: resolveReviewThread forbidden", buf.getvalue())
+
+        # 2) End-to-end publish_review_outputs completes Summary + Check Run when resolve fails with FORBIDDEN,
+        # and does not duplicate the reply when the thread already carries RESOLVED_REPLY_MARKER.
+        fp_fixed = ai_review.compute_fingerprint_hash("server/app.py|fixed|old")
+        fp_already = ai_review.compute_fingerprint_hash("server/app.py|fixed|already")
+        threads = [
+            {
+                "id": "PRRT_need_reply",
+                "isResolved": False,
+                "comments": {
+                    "nodes": [
+                        {
+                            "author": {"login": "personaside-bot[bot]"},
+                            "body": f"Old finding\n<!-- personaside-bot:fp:{fp_fixed} -->",
+                        }
+                    ]
+                },
+            },
+            {
+                "id": "PRRT_already_replied",
+                "isResolved": False,
+                "comments": {
+                    "nodes": [
+                        {
+                            "author": {"login": "personaside-bot[bot]"},
+                            "body": f"Old finding 2\n<!-- personaside-bot:fp:{fp_already} -->",
+                        },
+                        {
+                            "author": {"login": "personaside-bot[bot]"},
+                            "body": f"Auto-resolved earlier\n\n{ai_review.RESOLVED_REPLY_MARKER}",
+                        },
+                    ]
+                },
+            },
+        ]
+
+        class ForbiddenResolveGH(FakeGitHubClient):
+            def resolve_review_thread(self, thread_id: str, *, reply_body: str | None = None):
+                self.resolved_threads.append((thread_id, reply_body))
+                raise ai_review.ReviewError(
+                    'GitHub GraphQL error: [{"type": "FORBIDDEN", "path": ["resolveReviewThread"], '
+                    '"message": "Resource not accessible by integration"}]'
+                )
+
+        gh = ForbiddenResolveGH(pr=make_pr(), threads=threads)
+        ark = FakeArkClient(
+            json.dumps(
+                {
+                    "summary": "All fixed now.",
+                    "findings": [],
+                    "overall_correctness": "patch is correct",
+                    "overall_explanation": "No issues left.",
+                }
+            )
+        )
+        outcome = ai_review.run_review(
+            make_config(),
+            gh_factory=lambda *a, **kw: gh,
+            ark_factory=lambda *a, **kw: ark,
+        )
+        self.assertEqual(outcome["status"], "completed")
+        self.assertEqual(outcome["conclusion"], "success")
+        self.assertEqual(outcome["resolved"], 0)
+        self.assertEqual(outcome["resolve_degraded"], 2)
+        self.assertEqual(len(gh.created_comments), 1)
+        self.assertIn("2 fixed thread(s) noted (auto-resolve unavailable)", gh.created_comments[0][1])
+        self.assertEqual(gh.updated_checks[-1][1]["conclusion"], "success")
+        replies_by_tid = dict(gh.resolved_threads)
+        self.assertIsNotNone(replies_by_tid["PRRT_need_reply"])
+        self.assertIn(ai_review.RESOLVED_REPLY_MARKER, replies_by_tid["PRRT_need_reply"])
+        self.assertIsNone(replies_by_tid["PRRT_already_replied"])
+
+    def test_ark_poll_timeout_reports_diagnostics_and_archives_session(self):
+        self.assertGreaterEqual(ai_review.DEFAULT_POLL_TIMEOUT_SECONDS, 1200.0)
+        archived: list[str] = []
+        interrupted: list[str] = []
+
+        def fake_req(method, url, **kwargs):
+            if method == "GET" and url.endswith("/sessions/sesn-timeout"):
+                return 200, {"id": "sesn-timeout", "status": "running"}
+            if method == "GET" and "/events?" in url:
+                return 200, {
+                    "data": [
+                        {"type": "session.status_running"},
+                        {"type": "agent.tool_use"},
+                        {"type": "user.message"},
+                    ]
+                }
+            if method == "POST" and url.endswith("/events"):
+                interrupted.append(url)
+                return 200, {}
+            if method == "POST" and url.endswith("/archive"):
+                archived.append(url)
+                return 200, {}
+            raise AssertionError(f"unexpected {method} {url}")
+
+        client = ai_review.ArkClient("https://ark.example.invalid/api/v3", "ark-key", request_fn=fake_req)
+        ticks = iter([0.0, 1.0, 2.0, 100.0, 100.0])
+        with mock.patch.object(ai_review.time, "monotonic", side_effect=lambda: next(ticks, 100.0)), mock.patch.object(
+            ai_review.time, "sleep"
+        ):
+            with self.assertRaises(ai_review.ReviewError) as ctx:
+                client.poll_until_done("sesn-timeout", timeout_seconds=50.0, interval_seconds=1.0)
+        msg = str(ctx.exception)
+        self.assertIn("timed out after 50s", msg)
+        self.assertIn("status=running", msg)
+        self.assertIn("seen_running=True", msg)
+        self.assertIn("recent_events=[session.status_running, agent.tool_use, user.message]", msg)
+
+        # Ensure archive_session interrupts active session and archives even after timeout.
+        with mock.patch.object(ai_review.time, "sleep"):
+            client.archive_session("sesn-timeout")
+        self.assertEqual(len(interrupted), 1)
+        self.assertEqual(len(archived), 1)
 
     def test_private_repo_bundle_timeout_never_leaks_credentials(self):
         secret_tok = "ghs_super_secret_install_token_123456"
