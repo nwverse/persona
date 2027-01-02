@@ -2496,6 +2496,40 @@ test('answerOf preserves multiSelect options containing commas and keeps mixed c
   )
 })
 
+test('session.image passes the full DSH attachment and the legacy ID for user and tool images', async (t) => {
+  const { n, ctl, rt } = await setup(t)
+  const user = { attachmentId: 'sha256:aa', mediaType: 'image/png', width: 10, height: 20, bytes: 300 }
+  const tool = { attachmentId: 'sha256:bb', mediaType: 'image/webp', width: 40, height: 30, bytes: 500, name: 'result.webp' }
+  const prompt = text(0, 'user', 'Inspect this image')
+  prompt.data.content.push({ type: 'image', attachment: user })
+  ctl.add('session-img', {}, [prompt, {
+    type: 'tool/result', seq: 1, time: 0, surfaceOp: 'append',
+    data: { message: { toolCallId: 'read', content: [
+      { type: 'text', text: 'Result' },
+      { type: 'image', attachment: tool },
+      { type: 'image', attachment: {} },
+    ] } },
+  }])
+  const requests = []
+  ctl.attachment = async (request) => {
+    requests.push(request)
+    return { attachment: request.attachment, data: 'AQID' }
+  }
+  rt.start()
+  await n.ready
+
+  const image = (item_id) => n.peer.call('session.image', { session_id: 'session-img', item_id })
+  for (const [id, attachment] of [['1#1', user], ['2#2', tool]]) {
+    const result = await image(id)
+    assert.deepEqual(requests.at(-1), { sessionId: 'session-img', attachment, attachmentId: attachment.attachmentId })
+    assert.deepEqual(result, { mime: attachment.mediaType, data: 'AQID' })
+  }
+  for (const id of ['2#0', '2#1', '2#3', '2#4']) {
+    await assert.rejects(image(id), (err) => err.code === 'not_found')
+  }
+  assert.equal(requests.length, 2)
+})
+
 test('session.image and session.item reject malformed item_id values with bad_request', async (t) => {
   const { n, ctl, rt } = await setup(t)
   ctl.add('session-img', {}, [{

@@ -17,6 +17,10 @@ Pitfalls hit while integrating DSH (`docs/integrations/dsh.md`) and node's runti
   `agent-instructions` are context DSH injects every turn; `agent-message` / `subagent-settled` are messages from sub-agents. A message queued in `agent/inbox/spliced`
   gets recorded again as a `user/message` when it enters the turn; showing both duplicates it.
 - **DSH's seq starts at 0**, while Persona's seq 0 means "nothing yet" (the zero value of `since_seq` / `before_seq`): map it to DSH seq + 1.
+- **DSH 0.3 needs the full image reference.** For `session.image`, use the item index directly in `user/message`.
+  Subtract one for `tool/result` because Persona reserves item zero for the result text. Pass the image block's
+  full `attachment` to `sessionController.attachment` and keep `attachmentId` for DSH 0.2. Tests must check the
+  controller's arguments for both event types. A stub that always returns an image hides missing fields.
 - **A DSH session log is a sequence of independent zstd frames** (one frame per write batch). `zlib.zstdDecompressSync` on the whole file only decodes the first frame, so it looks like "the log has only one line".
   To read a log by hand, split it at the frame magic `28 b5 2f fd` and decode frame by frame. The plugin doesn't read logs; it goes through `sessionController.page`.
 - **Machines without herdr never used to push the session list**: `pollAgents` did a straight `continue` when the host (herdr) didn't respond, so runtime sessions (and everything except the assistant) were listed only once, on connect.
