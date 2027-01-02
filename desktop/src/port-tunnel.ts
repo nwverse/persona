@@ -306,6 +306,22 @@ export class DesktopPortTunnel {
     return true;
   }
 
+  /** Verify an active listener still matches the window's unpinned Hub and token; close mismatched listeners. */
+  private ensureTunnelIdentity(tunnel: ActiveTunnel): boolean {
+    if (this.blockIfPinned()) return false;
+    if (tunnel.closed || this.tunnels.get(tunnel.key) !== tunnel) return false;
+    const hub = this.options.hub();
+    const token = this.options.token();
+    if (!sameIdentity(hub, token, tunnel.hub, tunnel.token)) {
+      for (const active of [...this.tunnels.values()]) {
+        if (!sameIdentity(hub, token, active.hub, active.token)) this.closeTunnel(active);
+      }
+      if (!tunnel.closed) this.closeTunnel(tunnel);
+      return false;
+    }
+    return true;
+  }
+
   /** Reuse an existing listener only after re-validating its authorization; concurrent reuses share one refresh. */
   private reuseTunnel(tunnel: ActiveTunnel, key: string): Promise<DesktopPortTunnelResult> {
     tunnel.shared = true;
@@ -336,7 +352,7 @@ export class DesktopPortTunnel {
     const token = this.options.token();
     if (!hub || !validToken(token) || token !== tunnel.token ||
       hub.url.origin !== tunnel.hub.url.origin || hub.prefix !== tunnel.hub.prefix) return fail();
-    const prepared = await this.prepare(hub, token, tunnel.request, AbortSignal.timeout(this.requestTimeoutMs));
+    const prepared = await this.prepare(hub, token, tunnel.request, AbortSignal.timeout(this.requestTimeoutMs), stale);
     if (this.blockIfPinned()) return { ok: false, reason: "unavailable" };
     if (stale()) return { ok: false, reason: "unavailable" };
     if (!sameIdentity(this.options.hub(), this.options.token(), tunnel.hub, tunnel.token)) return fail();
@@ -364,7 +380,7 @@ export class DesktopPortTunnel {
     const hub = this.options.hub();
     const token = this.options.token();
     if (!hub || !validToken(token)) return { ok: false, reason: "denied" };
-    const prepared = await this.prepare(hub, token, request, AbortSignal.timeout(this.requestTimeoutMs));
+    const prepared = await this.prepare(hub, token, request, AbortSignal.timeout(this.requestTimeoutMs), stale);
     if (this.blockIfPinned()) return { ok: false, reason: "unavailable" };
     if (stale()) return { ok: false, reason: "unavailable" };
     if (!sameIdentity(this.options.hub(), this.options.token(), hub, token)) return { ok: false, reason: "unavailable" };
@@ -444,9 +460,12 @@ export class DesktopPortTunnel {
     token: string,
     request: DesktopPortTunnelRequest,
     signal: AbortSignal,
+    stale: () => boolean,
   ): Promise<PrepareResult> {
     const machines = await this.hubRequest(hub, token, "GET", "/api/v1/machines", undefined, signal);
-    if (this.blockIfPinned()) return { ok: false, reason: "unavailable", transient: false };
+    if (this.blockIfPinned() || stale() || !sameIdentity(this.options.hub(), this.options.token(), hub, token)) {
+      return { ok: false, reason: "unavailable", transient: false };
+    }
     if (!machines.ok) return { ok: false, reason: failureReason(machines.status), transient: transientStatus(machines.status) };
     const list = record(machines.data)?.machines;
     if (!Array.isArray(list) || !list.some((machine) => record(machine)?.id === request.machineId)) {
@@ -460,7 +479,9 @@ export class DesktopPortTunnel {
       undefined,
       signal,
     );
-    if (this.blockIfPinned()) return { ok: false, reason: "unavailable", transient: false };
+    if (this.blockIfPinned() || stale() || !sameIdentity(this.options.hub(), this.options.token(), hub, token)) {
+      return { ok: false, reason: "unavailable", transient: false };
+    }
     if (!open.ok) return { ok: false, reason: failureReason(open.status), transient: transientStatus(open.status) };
     return { ok: true };
   }
@@ -543,17 +564,18 @@ export class DesktopPortTunnel {
   }
 
   private accept(tunnel: ActiveTunnel, socket: Socket): void {
-    if (
-      tunnel.closed ||
-      this.tunnels.get(tunnel.key) !== tunnel ||
-      this.totalConnections() >= this.maxConnections ||
-      tunnel.connections.size >= this.maxConnectionsPerTunnel
-    ) {
+    if (tunnel.closed || this.tunnels.get(tunnel.key) !== tunnel) {
       socket.destroy();
       return;
     }
-    const token = this.options.token();
-    if (!validToken(token) || this.options.pin?.()) {
+    if (!this.ensureTunnelIdentity(tunnel)) {
+      socket.destroy();
+      return;
+    }
+    if (
+      this.totalConnections() >= this.maxConnections ||
+      tunnel.connections.size >= this.maxConnectionsPerTunnel
+    ) {
       socket.destroy();
       return;
     }
@@ -781,7 +803,6 @@ export class DesktopPortTunnel {
     void this.connectConnection(
       state,
       tunnel,
-      token,
       writeRemote,
       finishRemote,
       () => {
@@ -794,20 +815,19 @@ export class DesktopPortTunnel {
   private async connectConnection(
     state: TunnelConnection,
     tunnel: ActiveTunnel,
-    token: string,
     writeRemote: (chunk: Buffer) => void,
     finishRemote: () => void,
     noteRemoteProgress: () => void,
     abort: () => void,
   ): Promise<void> {
     if (state.closed) return;
-    if (this.options.pin?.()) {
+    if (!this.ensureTunnelIdentity(tunnel)) {
       abort();
       return;
     }
-    const signed = await this.signedConnectURL(tunnel.hub, token, tunnel.request, AbortSignal.timeout(this.requestTimeoutMs));
+    const signed = await this.signedConnectURL(tunnel.hub, tunnel.token, tunnel.request, AbortSignal.timeout(this.requestTimeoutMs));
     if (state.closed) return;
-    if ("reason" in signed || this.options.pin?.()) {
+    if (!this.ensureTunnelIdentity(tunnel) || "reason" in signed) {
       abort();
       return;
     }
@@ -823,6 +843,10 @@ export class DesktopPortTunnel {
     ws.addEventListener("open", () => {
       if (state.closed) {
         try { ws.close(1000); } catch {}
+        return;
+      }
+      if (!this.ensureTunnelIdentity(tunnel)) {
+        abort();
         return;
       }
       state.opened = true;

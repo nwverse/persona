@@ -1615,3 +1615,460 @@ test("works with an injected WebSocket factory that reports socket errors and bi
   assert.equal((await readExactly(socket, 2)).toString(), "AB");
   assert.equal(createdURL, "wss://hub.example/api/v1/machines/m1/ports/5173/connect?sig=v1.x.y");
 });
+
+test("accepted connections enforce Hub/token identity and TLS pin and close stale listeners", async () => {
+  interface InvalidationCase {
+    readonly name: string;
+    readonly mutate: (state: {
+      setHub: (hub: HubAddress | undefined) => void;
+      setToken: (token: string | undefined) => void;
+      setPin: (pin: { origin: string; fp: string } | undefined) => void;
+      baseHub: HubAddress;
+    }) => void;
+  }
+  const cases: readonly InvalidationCase[] = [
+    { name: "token rotated", mutate: (s) => s.setToken(`${TOKEN}-rotated`) },
+    { name: "token cleared", mutate: (s) => s.setToken(undefined) },
+    { name: "Hub origin changed", mutate: (s) => s.setHub(parseHubAddress("https://hub-b.example/")) },
+    { name: "Hub prefix changed", mutate: (s) => s.setHub(parseHubAddress(`${s.baseHub.url.origin}/sub/`)) },
+    { name: "Hub cleared", mutate: (s) => s.setHub(undefined) },
+    {
+      name: "TLS pin configured",
+      mutate: (s) => s.setPin({ origin: s.baseHub.url.origin, fp: "P".repeat(43) }),
+    },
+  ];
+  for (const entry of cases) {
+    const hub = await startFakeHub();
+    let currentHub: HubAddress | undefined = hub.hub;
+    let token: string | undefined = TOKEN;
+    let pin: { origin: string; fp: string } | undefined;
+    const { manager, servers } = managerFor(hub, {
+      hub: () => currentHub,
+      token: () => token,
+      pin: () => pin,
+      maxConnectionsPerTunnel: 2,
+    });
+    try {
+      const first = await manager.open({ machineId: "m1", port: 5173 });
+      const other = await manager.open({ machineId: "m1", port: 5174 });
+      assert.equal(first.ok && other.ok, true, entry.name);
+      if (!first.ok || !other.ok) continue;
+
+      const existing = await connectLocal(first.localPort);
+      existing.write(Buffer.from("ok"));
+      assert.equal((await readExactly(existing, 2)).toString(), "ok", entry.name);
+      const otherConn = await connectLocal(other.localPort);
+      otherConn.write(Buffer.from("ok"));
+      assert.equal((await readExactly(otherConn, 2)).toString(), "ok", entry.name);
+
+      const requestsBefore = hub.requests.length;
+      const upgradesBefore = hub.upgrades.length;
+      entry.mutate({
+        setHub: (next) => { currentHub = next; },
+        setToken: (next) => { token = next; },
+        setPin: (next) => { pin = next; },
+        baseHub: hub.hub,
+      });
+
+      const incoming = await connectLocal(first.localPort);
+      await closed(incoming);
+      await closed(existing);
+      await closed(otherConn);
+      assert.equal(servers[0]?.listening, false, `${entry.name}: invalidated listener must close`);
+      assert.equal(servers[1]?.listening, false, `${entry.name}: mismatched sibling listener must also close`);
+      assert.equal(hub.requests.length, requestsBefore, `${entry.name}: must not send url-sign with stale/foreign credentials`);
+      assert.equal(hub.upgrades.length, upgradesBefore, `${entry.name}: must not upgrade WebSocket`);
+      await assert.rejects(() => connectLocal(first.localPort), entry.name);
+      await assert.rejects(() => connectLocal(other.localPort), entry.name);
+    } finally {
+      manager.closeAll();
+      await hub.close();
+    }
+  }
+
+  // Even when the per-tunnel connection cap is full, an invalidated listener still closes on incoming accept.
+  const capHub = await startFakeHub();
+  let capToken: string | undefined = TOKEN;
+  const { manager: capManager, servers: capServers } = managerFor(capHub, {
+    token: () => capToken,
+    maxConnectionsPerTunnel: 1,
+  });
+  try {
+    const opened = await capManager.open({ machineId: "m1", port: 5173 });
+    assert.equal(opened.ok, true);
+    if (!opened.ok) return;
+    const active = await connectLocal(opened.localPort);
+    active.write(Buffer.from("hi"));
+    assert.equal((await readExactly(active, 2)).toString(), "hi");
+    const requestsBefore = capHub.requests.length;
+    capToken = `${TOKEN}-rotated`;
+    const incoming = await connectLocal(opened.localPort);
+    await closed(incoming);
+    await closed(active);
+    assert.equal(capServers[0]?.listening, false, "cap-saturated listener must still close on identity mismatch");
+    assert.equal(capHub.requests.length, requestsBefore, "cap-saturated mismatch must not call url-sign");
+  } finally {
+    capManager.closeAll();
+    await capHub.close();
+  }
+});
+
+test("in-flight connection url-sign and WebSocket open abort and close stale listeners on identity or pin change", async () => {
+  class TrackingSocket extends FakeLocalSocket {
+    resumed = false;
+    override resume(): this {
+      this.resumed = true;
+      return this;
+    }
+  }
+  interface DeferredWS {
+    readonly ws: TunnelWebSocket;
+    closed: boolean;
+    fireOpen(): void;
+  }
+  const makeDeferredWS = (): DeferredWS => {
+    const listeners = new Map<string, Array<(event: unknown) => void>>();
+    let ready = 0;
+    const holder: DeferredWS = {
+      closed: false,
+      ws: {
+        binaryType: "",
+        get readyState() { return ready; },
+        bufferedAmount: 0,
+        send() {},
+        close() {
+          holder.closed = true;
+          if (ready === 3) return;
+          ready = 3;
+          for (const listener of listeners.get("close") ?? []) listener({});
+        },
+        addEventListener(type: string, listener: (event: unknown) => void) {
+          const list = listeners.get(type) ?? [];
+          list.push(listener);
+          listeners.set(type, list);
+        },
+      } as unknown as TunnelWebSocket,
+      fireOpen() {
+        if (ready !== 0 || holder.closed) return;
+        ready = 1;
+        for (const listener of listeners.get("open") ?? []) listener({});
+      },
+    };
+    return holder;
+  };
+  const baseHub = parseHubAddress("https://hub-a.example/");
+  const mutations: ReadonlyArray<{
+    readonly name: string;
+    readonly mutate: (s: {
+      setHub: (hub: HubAddress | undefined) => void;
+      setToken: (token: string | undefined) => void;
+      setPin: (pin: { origin: string; fp: string } | undefined) => void;
+    }) => void;
+  }> = [
+    { name: "token rotated", mutate: (s) => s.setToken(`${TOKEN}-rotated`) },
+    { name: "token cleared", mutate: (s) => s.setToken(undefined) },
+    { name: "Hub origin changed", mutate: (s) => s.setHub(parseHubAddress("https://hub-b.example/")) },
+    { name: "Hub prefix changed", mutate: (s) => s.setHub(parseHubAddress("https://hub-a.example/sub/")) },
+    { name: "Hub cleared", mutate: (s) => s.setHub(undefined) },
+    {
+      name: "TLS pin configured",
+      mutate: (s) => s.setPin({ origin: baseHub.url.origin, fp: "Q".repeat(43) }),
+    },
+  ];
+
+  for (const phase of ["in-flight-sign", "before-ws-open"] as const) {
+    for (const entry of mutations) {
+      let currentHub: HubAddress | undefined = baseHub;
+      let token: string | undefined = TOKEN;
+      let pin: { origin: string; fp: string } | undefined;
+      let releaseSign: (() => void) | undefined;
+      let signGate: Promise<void> | undefined;
+      let signCount = 0;
+      const servers: FakeLocalServer[] = [];
+      const createdWS: DeferredWS[] = [];
+      const fetchImpl: TunnelFetch = async (url, init) => {
+        if (url.endsWith("/api/v1/machines")) {
+          return { ok: true, status: 200, json: async () => ({ machines: [{ id: "m1" }] }) };
+        }
+        if (/\/ports\/\d+\/open$/.test(url)) {
+          return { ok: true, status: 200, json: async () => ({ listening: true }) };
+        }
+        if (url.endsWith("/api/v1/auth/url-sign")) {
+          signCount += 1;
+          if (signGate) {
+            const gate = signGate;
+            signGate = undefined;
+            await gate;
+          }
+          const body = JSON.parse(init.body ?? "{}") as { urls: string[] };
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ urls: body.urls.map((u) => `${u}?sig=${SIGNED}`) }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      };
+      const manager = new DesktopPortTunnel({
+        hub: () => currentHub,
+        token: () => token,
+        pin: () => pin,
+        createServer: () => {
+          const s = new FakeLocalServer();
+          servers.push(s);
+          return s as unknown as Server;
+        },
+        fetch: fetchImpl,
+        webSocket: () => {
+          const d = makeDeferredWS();
+          createdWS.push(d);
+          return d.ws;
+        },
+      });
+      try {
+        const first = await manager.open({ machineId: "m1", port: 5173 });
+        const second = await manager.open({ machineId: "m1", port: 5174 });
+        assert.equal(first.ok && second.ok, true, `${phase}/${entry.name}`);
+
+        const existing = new TrackingSocket();
+        servers[0]!.emit("connection", existing);
+        const sibling = new TrackingSocket();
+        servers[1]!.emit("connection", sibling);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(createdWS.length, 2, `${phase}/${entry.name}: existing and sibling connections create WS`);
+        createdWS[0]!.fireOpen();
+        createdWS[1]!.fireOpen();
+        assert.equal(existing.resumed, true, `${phase}/${entry.name}: existing connection opens`);
+        assert.equal(sibling.resumed, true, `${phase}/${entry.name}: sibling connection opens`);
+
+        const incoming = new TrackingSocket();
+        if (phase === "in-flight-sign") {
+          signGate = new Promise<void>((resolve) => { releaseSign = resolve; });
+          const signBefore = signCount;
+          servers[0]!.emit("connection", incoming);
+          assert.equal(signCount, signBefore + 1, `${phase}/${entry.name}: connection started url-sign`);
+          entry.mutate({
+            setHub: (next) => { currentHub = next; },
+            setToken: (next) => { token = next; },
+            setPin: (next) => { pin = next; },
+          });
+          releaseSign!();
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          assert.equal(createdWS.length, 2, `${phase}/${entry.name}: must not create WebSocket after invalidation`);
+        } else {
+          servers[0]!.emit("connection", incoming);
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          assert.equal(createdWS.length, 3, `${phase}/${entry.name}: WS constructed before invalidation`);
+          entry.mutate({
+            setHub: (next) => { currentHub = next; },
+            setToken: (next) => { token = next; },
+            setPin: (next) => { pin = next; },
+          });
+          createdWS[2]!.fireOpen();
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          assert.equal(createdWS[2]!.closed, true, `${phase}/${entry.name}: WS must close immediately on open`);
+        }
+
+        assert.equal(incoming.destroyed, true, `${phase}/${entry.name}: incoming socket must be destroyed`);
+        assert.equal(incoming.resumed, false, `${phase}/${entry.name}: invalidated socket must never resume`);
+        assert.equal(existing.destroyed, true, `${phase}/${entry.name}: existing connection must be destroyed`);
+        assert.equal(sibling.destroyed, true, `${phase}/${entry.name}: mismatched sibling connection must be destroyed`);
+        assert.equal(servers[0]!.closed, true, `${phase}/${entry.name}: stale listener must close`);
+        assert.equal(servers[1]!.closed, true, `${phase}/${entry.name}: mismatched sibling listener must also close`);
+      } finally {
+        releaseSign?.();
+        manager.closeAll();
+      }
+    }
+  }
+
+  // Sweeping mismatched listeners must preserve a sibling listener opened under the new identity.
+  let sweepToken = TOKEN;
+  const sweepServers: FakeLocalServer[] = [];
+  const sweepWS: DeferredWS[] = [];
+  const sweepManager = new DesktopPortTunnel({
+    hub: () => baseHub,
+    token: () => sweepToken,
+    createServer: () => {
+      const s = new FakeLocalServer();
+      sweepServers.push(s);
+      return s as unknown as Server;
+    },
+    fetch: async (url, init) => {
+      if (url.endsWith("/api/v1/machines")) return { ok: true, status: 200, json: async () => ({ machines: [{ id: "m1" }] }) };
+      if (/\/ports\/\d+\/open$/.test(url)) return { ok: true, status: 200, json: async () => ({ listening: true }) };
+      if (url.endsWith("/api/v1/auth/url-sign")) {
+        const body = JSON.parse(init.body ?? "{}") as { urls: string[] };
+        return { ok: true, status: 200, json: async () => ({ urls: body.urls.map((u) => `${u}?sig=${SIGNED}`) }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+    webSocket: () => {
+      const d = makeDeferredWS();
+      sweepWS.push(d);
+      return d.ws;
+    },
+  });
+  try {
+    assert.equal((await sweepManager.open({ machineId: "m1", port: 5173 })).ok, true);
+    sweepToken = `${TOKEN}-rotated`;
+    assert.equal((await sweepManager.open({ machineId: "m1", port: 5174 })).ok, true);
+    const freshConn = new TrackingSocket();
+    sweepServers[1]!.emit("connection", freshConn);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    sweepWS[0]!.fireOpen();
+    assert.equal(freshConn.resumed, true);
+
+    const staleIncoming = new TrackingSocket();
+    sweepServers[0]!.emit("connection", staleIncoming);
+    assert.equal(staleIncoming.destroyed, true, "stale listener rejects incoming connection");
+    assert.equal(sweepServers[0]!.closed, true, "stale listener closes on mismatch");
+    assert.equal(sweepServers[1]!.closed, false, "sibling listener matching the new identity stays open");
+    assert.equal(freshConn.destroyed, false, "sibling connection matching the new identity stays open");
+  } finally {
+    sweepManager.closeAll();
+  }
+});
+
+test("prepare stops before POST /open when identity changes or tunnel is closed during GET /machines", async () => {
+  const baseHub = parseHubAddress("https://hub-a.example/");
+  type Mutation = (s: {
+    manager: DesktopPortTunnel;
+    setHub: (hub: HubAddress | undefined) => void;
+    setToken: (token: string | undefined) => void;
+    setPin: (pin: { origin: string; fp: string } | undefined) => void;
+  }) => void;
+  const cases: ReadonlyArray<{ readonly name: string; readonly mutate: Mutation }> = [
+    { name: "token rotated", mutate: (s) => s.setToken(`${TOKEN}-rotated`) },
+    { name: "token cleared", mutate: (s) => s.setToken(undefined) },
+    { name: "Hub origin changed", mutate: (s) => s.setHub(parseHubAddress("https://hub-b.example/")) },
+    { name: "Hub prefix changed", mutate: (s) => s.setHub(parseHubAddress("https://hub-a.example/sub/")) },
+    { name: "Hub cleared", mutate: (s) => s.setHub(undefined) },
+    { name: "TLS pin configured", mutate: (s) => s.setPin({ origin: baseHub.url.origin, fp: "M".repeat(43) }) },
+    { name: "close(key)", mutate: (s) => s.manager.close({ machineId: "m1", port: 5173 }) },
+    { name: "closeAll()", mutate: (s) => s.manager.closeAll() },
+  ];
+
+  for (const mode of ["create", "refresh"] as const) {
+    for (const entry of cases) {
+      let currentHub: HubAddress | undefined = baseHub;
+      let token: string | undefined = TOKEN;
+      let pin: { origin: string; fp: string } | undefined;
+      let machinesGate: Promise<void> | undefined;
+      let releaseMachines: (() => void) | undefined;
+      let openPosts = 0;
+      const servers: FakeLocalServer[] = [];
+      const fetchImpl: TunnelFetch = async (url, init) => {
+        if (url.endsWith("/api/v1/machines")) {
+          if (machinesGate) {
+            const gate = machinesGate;
+            machinesGate = undefined;
+            await gate;
+          }
+          return { ok: true, status: 200, json: async () => ({ machines: [{ id: "m1" }] }) };
+        }
+        if (url.endsWith("/ports/5173/open")) {
+          openPosts += 1;
+          return { ok: true, status: 200, json: async () => ({ listening: true }) };
+        }
+        if (url.endsWith("/api/v1/auth/url-sign")) {
+          const body = JSON.parse(init.body ?? "{}") as { urls: string[] };
+          return { ok: true, status: 200, json: async () => ({ urls: body.urls.map((u) => `${u}?sig=${SIGNED}`) }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      };
+      const manager = new DesktopPortTunnel({
+        hub: () => currentHub,
+        token: () => token,
+        pin: () => pin,
+        createServer: () => {
+          const s = new FakeLocalServer();
+          servers.push(s);
+          return s as unknown as Server;
+        },
+        fetch: fetchImpl,
+      });
+      try {
+        if (mode === "refresh") {
+          const initial = await manager.open({ machineId: "m1", port: 5173 });
+          assert.equal(initial.ok, true, `${mode}/${entry.name}`);
+        }
+        const openPostsBefore = openPosts;
+        machinesGate = new Promise<void>((resolve) => { releaseMachines = resolve; });
+        const pending = manager.open({ machineId: "m1", port: 5173 });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        entry.mutate({
+          manager,
+          setHub: (next) => { currentHub = next; },
+          setToken: (next) => { token = next; },
+          setPin: (next) => { pin = next; },
+        });
+        releaseMachines!();
+        assert.deepEqual(await pending, { ok: false, reason: "unavailable" }, `${mode}/${entry.name}`);
+        assert.equal(openPosts, openPostsBefore, `${mode}/${entry.name}: must not send stale POST /open`);
+        assert.equal(servers.length, mode === "create" ? 0 : 1, `${mode}/${entry.name}: listener count`);
+        for (const server of servers) {
+          assert.equal(server.closed, true, `${mode}/${entry.name}: listener must be closed`);
+        }
+      } finally {
+        releaseMachines?.();
+        manager.closeAll();
+      }
+    }
+  }
+
+  // Replacing a tunnel while an earlier refresh is paused on GET /machines must not send a stale POST /open
+  // or close the replacement listener.
+  let releaseStaleMachines: (() => void) | undefined;
+  let staleMachinesGate: Promise<void> | undefined;
+  let replaceOpenPosts = 0;
+  const replaceServers: FakeLocalServer[] = [];
+  const replaceManager = new DesktopPortTunnel({
+    hub: () => baseHub,
+    token: () => TOKEN,
+    createServer: () => {
+      const s = new FakeLocalServer();
+      replaceServers.push(s);
+      return s as unknown as Server;
+    },
+    fetch: async (url, init) => {
+      if (url.endsWith("/api/v1/machines")) {
+        if (staleMachinesGate) {
+          const gate = staleMachinesGate;
+          staleMachinesGate = undefined;
+          await gate;
+        }
+        return { ok: true, status: 200, json: async () => ({ machines: [{ id: "m1" }] }) };
+      }
+      if (url.endsWith("/ports/5173/open")) {
+        replaceOpenPosts += 1;
+        return { ok: true, status: 200, json: async () => ({ listening: true }) };
+      }
+      if (url.endsWith("/api/v1/auth/url-sign")) {
+        const body = JSON.parse(init.body ?? "{}") as { urls: string[] };
+        return { ok: true, status: 200, json: async () => ({ urls: body.urls.map((u) => `${u}?sig=${SIGNED}`) }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+  try {
+    const initial = await replaceManager.open({ machineId: "m1", port: 5173 });
+    assert.equal(initial.ok, true);
+    staleMachinesGate = new Promise<void>((resolve) => { releaseStaleMachines = resolve; });
+    const staleRefresh = replaceManager.open({ machineId: "m1", port: 5173 });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    replaceManager.close({ machineId: "m1", port: 5173 });
+    const replacement = await replaceManager.open({ machineId: "m1", port: 5173 });
+    assert.equal(replacement.ok, true);
+    const postsAfterReplacement = replaceOpenPosts;
+    releaseStaleMachines!();
+    assert.deepEqual(await staleRefresh, { ok: false, reason: "unavailable" });
+    assert.equal(replaceOpenPosts, postsAfterReplacement, "stale refresh must not send POST /open after replacement");
+    assert.equal(replaceServers[0]?.closed, true, "closed original listener stays closed");
+    assert.equal(replaceServers[1]?.closed, false, "replacement listener stays open");
+  } finally {
+    releaseStaleMachines?.();
+    replaceManager.closeAll();
+  }
+});
