@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/stoploss"
+	"github.com/nwverse/persona/server/internal/stoploss/stoplossstore"
 )
 
 type fakeDetailedStopLossDevs struct {
@@ -219,5 +222,56 @@ func TestSweepExpiredStopLossUsesHealedSnapshotWhenExpireReturnsPositiveCount(t 
 	// Subsequent zero-expiration sweep sees no pending heal and does not re-broadcast.
 	if n2 := SweepExpiredStopLoss(t.Context(), ctrl, devs, nil); n2 != 0 || len(devs.broadcasts) != 1 {
 		t.Fatalf("subsequent steady-state sweep should not broadcast again: n=%d broadcasts=%+v", n2, devs.broadcasts)
+	}
+}
+
+type embeddedDBStopLossWrapper struct {
+	*db.DB
+}
+
+type providerStopLossWrapper struct {
+	s *stoplossstore.Store
+}
+
+func (p providerStopLossWrapper) StopLossStoreHandle() *stoplossstore.Store { return p.s }
+
+func TestEnsureStopLossControllerResolvesStoreVariants(t *testing.T) {
+	t.Run("nil_and_unrelated_create_in_memory_controller", func(t *testing.T) {
+		var slot atomic.Pointer[stoploss.Controller]
+		c := EnsureStopLossController(&slot, nil)
+		if c == nil || c.HasStore() {
+			t.Fatalf("EnsureStopLossController(nil) = %v (hasStore=%v), want in-memory controller", c, c != nil && c.HasStore())
+		}
+		var slotTypedNil atomic.Pointer[stoploss.Controller]
+		c2 := EnsureStopLossController(&slotTypedNil, (*db.DB)(nil))
+		if c2 == nil || c2.HasStore() {
+			t.Fatalf("EnsureStopLossController((*db.DB)(nil)) = %v (hasStore=%v), want in-memory controller", c2, c2 != nil && c2.HasStore())
+		}
+	})
+
+	t.Run("custom_stoploss_store_preserved", func(t *testing.T) {
+		var slot atomic.Pointer[stoploss.Controller]
+		st := &fallbackHealStore{rev: 9}
+		c := EnsureStopLossController(&slot, st)
+		if c == nil || !c.HasStore() || !c.IsHydrated() || c.Snapshot().Revision != 9 {
+			t.Fatalf("custom store controller = hasStore:%v hydrated:%v snap:%+v", c.HasStore(), c.IsHydrated(), c.Snapshot())
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		raw  any
+	}{
+		{name: "raw_db", raw: &db.DB{}},
+		{name: "embedded_db_wrapper", raw: &embeddedDBStopLossWrapper{DB: &db.DB{}}},
+		{name: "provider_handle", raw: providerStopLossWrapper{s: stoplossstore.NewFromDB(&db.DB{})}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var slot atomic.Pointer[stoploss.Controller]
+			c := EnsureStopLossController(&slot, tc.raw)
+			if c == nil || !c.HasStore() {
+				t.Fatalf("EnsureStopLossController(%s) = %v (hasStore=%v), want store-backed controller", tc.name, c, c != nil && c.HasStore())
+			}
+		})
 	}
 }

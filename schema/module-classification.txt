@@ -1362,6 +1362,7 @@ go server/internal/sqlitecli core
 go server/internal/startdir core
 go server/internal/startdir/settle core
 go server/internal/stoploss core
+go server/internal/stoploss/stoplossstore core
 go server/internal/streams core
 go server/internal/subscriptions core
 go server/internal/subscriptions/shaping core
