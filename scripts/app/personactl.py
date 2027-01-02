@@ -53,6 +53,7 @@ import secrets
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.error
@@ -120,11 +121,37 @@ class Ctl:
             return {}
 
     def _save(self):
-        os.makedirs(STATE_DIR, exist_ok=True)
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        os.chmod(STATE_DIR, 0o700)
         path = self._path()
-        with open(path, "w") as f:
-            json.dump({"port": self.port, "token": self.token, "hub": self.hub}, f)
-        os.chmod(path, 0o600)
+        payload = json.dumps({"port": self.port, "token": self.token, "hub": self.hub})
+        fd, tmp = tempfile.mkstemp(dir=STATE_DIR, prefix=f".{os.path.basename(path)}.", suffix=".tmp")
+        handle = None
+        try:
+            os.fchmod(fd, 0o600)
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+            fd = None
+            handle.write(payload)
+            handle.flush()
+            handle.close()
+            handle = None
+            os.replace(tmp, path)
+        except BaseException:
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+            elif fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     def call(self, cmd, _timeout=None, **args):
         """One request per connection: a JSON line out, a JSON line back. Raises CtlError when the app says no."""
