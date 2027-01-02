@@ -418,7 +418,7 @@ device, reusing the same sanitized preview-and-confirm `ownership-claim` flow:
   across the bounded relay so a concurrent `CreateOwnerSubject` cannot race with
   confirmation. The manager re-verifies unchanged projection and incarnation,
   commits immutable `session_share_ownership` under the session advisory lock
-  (`ConfirmOwnerSelfClaim` in `server/internal/db/session_share_claims.go`), and
+  (`ConfirmOwnerSelfClaim` in `server/internal/devices/shareclaimstore/store.go`), and
   writes an append-only `session_attribution_audit` entry with
   `actor_kind = 'owner_self_claim'`, `reason = 'owner_self_claimed'`,
   `credential_id`, and `binding_revision`. Existing ownership is immutable
