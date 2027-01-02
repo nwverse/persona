@@ -12,7 +12,7 @@ import (
 )
 
 // fenceConvergeStore mirrors the two production write statements in
-// server/internal/db/client_ops.go: FinishClientOp guards only the state, while
+// server/internal/hub/clientop/clientopstore/store.go: FinishClientOp guards only the state, while
 // FinishClientOpFenced additionally requires the pending row's updated_at token
 // to still match the snapshot the convergence read.
 type fenceConvergeStore struct {
