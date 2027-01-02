@@ -44,6 +44,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistant/topics"
+	"github.com/nwverse/persona/server/internal/assistant/undelivered"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistant/workouts"
@@ -1662,6 +1663,36 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 		}, func(p InboxTranslatePorts) { NewInboxTranslate(nonNilBase, nonNilRoutes, p) })
 		if NewInboxTranslate(nonNilBase, nonNilRoutes, full) == nil {
 			t.Fatal("NewInboxTranslate returned nil")
+		}
+	})
+
+	t.Run("NewUndelivered", func(t *testing.T) {
+		full := UndeliveredPorts{
+			ClaimSupervisorSettleLocked: func(undelivered.KeptMessage) func(context.Context) { return func(context.Context) {} },
+			ConversationAvailable:       func(context.Context, string, string) error { return nil },
+			DrainQueued:                 func(string, string) {},
+			MarkSupervisorSettleKept:    func(assistantwire.SessionRef, string, time.Time) {},
+			MessageParams: func(_ context.Context, p assistantwire.SendParams, _ bool) (map[string]any, error) {
+				return p.Params, nil
+			},
+			ReapSupervisorSettles: func(time.Time) {},
+			WithOwnerRelayLater: func(context.Context, string, string, string, map[string]any, bool) (func(bool), error) {
+				return func(bool) {}, nil
+			},
+		}
+		assertMissingPortPanic(t, "Base", func() { NewUndelivered(nil, nonNilRoutes, nil, full) })
+		assertMissingPortPanic(t, "Routes", func() { NewUndelivered(nonNilBase, nil, nil, full) })
+		assertRequiredPorts(t, full, []portDrop[UndeliveredPorts]{
+			{"ClaimSupervisorSettleLocked", func(p *UndeliveredPorts) { p.ClaimSupervisorSettleLocked = nil }},
+			{"ConversationAvailable", func(p *UndeliveredPorts) { p.ConversationAvailable = nil }},
+			{"DrainQueued", func(p *UndeliveredPorts) { p.DrainQueued = nil }},
+			{"MarkSupervisorSettleKept", func(p *UndeliveredPorts) { p.MarkSupervisorSettleKept = nil }},
+			{"MessageParams", func(p *UndeliveredPorts) { p.MessageParams = nil }},
+			{"ReapSupervisorSettles", func(p *UndeliveredPorts) { p.ReapSupervisorSettles = nil }},
+			{"WithOwnerRelayLater", func(p *UndeliveredPorts) { p.WithOwnerRelayLater = nil }},
+		}, func(p UndeliveredPorts) { NewUndelivered(nonNilBase, nonNilRoutes, nil, p) })
+		if NewUndelivered(nonNilBase, nonNilRoutes, nil, full) == nil {
+			t.Fatal("NewUndelivered returned nil")
 		}
 	})
 }

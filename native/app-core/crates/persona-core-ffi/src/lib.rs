@@ -859,6 +859,16 @@ export_replay!(
     REPLAY_LIMIT
 );
 export_replay!(persona_core_project_inbox_sources, inbox_sources, REPLAY_LIMIT);
+#[cfg(feature = "chat-replay")]
+export_replay!(persona_core_project_bot_sessions, bot_sessions, REPLAY_LIMIT);
+#[cfg(feature = "chat-replay")]
+export_replay!(persona_core_project_passed_up_cards, passed_up_cards, REPLAY_LIMIT);
+#[cfg(feature = "chat-replay")]
+export_replay!(
+    persona_core_project_chat_export,
+    chat_export,
+    persona_core_domain::chat_export::MAX_BYTES
+);
 
 /// Compute slot geometry and reading order from a normalized graph.
 ///
