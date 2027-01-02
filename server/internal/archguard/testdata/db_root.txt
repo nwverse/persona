@@ -1,4 +1,4 @@
 # Exported (*DB) / (DB) method count of server/internal/db (non-test Go files).
 # Lower only, with: python3 scripts/ci/lower_baselines.py --only db-root
 # See server/internal/archguard/db_root_test.go and docs/server/architecture.md "Database store boundary".
-db_exported_methods 1374
+db_exported_methods 1363

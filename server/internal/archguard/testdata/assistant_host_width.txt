@@ -17,7 +17,7 @@ schedule              36   # embeds platform.Base, platform.Routes, platform.Ses
 models                25   # embeds platform.Base, platform.Routes, platform.SessionLookup, platform.Request
 views                 10   # embeds platform.Base, platform.Routes, platform.SessionLookup
 knowledge             6    # embeds platform.Base
-topics                14   # embeds platform.Base, platform.Routes
+topics                6    # embeds platform.Base, platform.Routes
 webpublishadapt       7    # embeds platform.Base
 memorydream           10   # embeds platform.Base, platform.Routes
 agentswitch           4    # embeds platform.Base, platform.SessionLookup
@@ -44,7 +44,7 @@ platform.Store        14   # the assistant's durable state, the store interface 
 spaceclose            4    # embeds platform.Routes
 autocompact           4    # embeds nothing
 secrets               4    # embeds platform.Base
-task/recovery         13   # embeds platform.Base
+task/recovery         7    # embeds platform.Base
 task/workspace        6    # embeds platform.Base, platform.Routes
 entrysources          6    # embeds nothing
 agentnaming           6    # embeds platform.Base, platform.Routes, platform.SessionLookup

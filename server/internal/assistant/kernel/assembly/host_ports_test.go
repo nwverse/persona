@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/autofresh"
 	"github.com/nwverse/persona/server/internal/assistant/availability"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
-	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/assistant/exttranscribe"
@@ -1453,20 +1452,8 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			ConversationEvent:          func(context.Context, string, any) {},
 			HistoryEligible:            func(context.Context, string, string) bool { return false },
 			HistorySession:             func(context.Context, string, string) (proto.Session, bool) { return proto.Session{}, false },
-			IsBackgroundSession:        func(context.Context, string) bool { return false },
 			NoteSpace:                  func(context.Context, string, string, proto.Session, bool) bool { return false },
-			Persistent:                 func(context.Context, string, string) bool { return false },
-			RecoverySpace:              func(context.Context, assistantwire.ContextParams) (string, bool) { return "", false },
-			RequestMachine:             func(context.Context, string) string { return "m1" },
-			SourceExecutionIdentity:    func(context.Context, string, proto.Session, bool) (string, string) { return "", "" },
 			SpaceConversationOnMachine: func(context.Context, string, string, *string) (proto.Session, error) { return proto.Session{}, nil },
-			TodoJourney: func(context.Context, string) (topicprogress.JourneyInput, error) {
-				return topicprogress.JourneyInput{}, nil
-			},
-			TodoOpen: func(context.Context, string) bool { return false },
-			TodoViews: func(context.Context, []db.AssistantConversationTopicRow) map[string]assistantwire.ConversationTopicTodoProjection {
-				return nil
-			},
 		}
 		assertMissingPortPanic(t, "Base", func() { NewTopics(nil, nonNilRoutes, full) })
 		assertMissingPortPanic(t, "Routes", func() { NewTopics(nonNilBase, nil, full) })
@@ -1475,19 +1462,20 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			{"ConversationEvent", func(p *TopicsPorts) { p.ConversationEvent = nil }},
 			{"HistoryEligible", func(p *TopicsPorts) { p.HistoryEligible = nil }},
 			{"HistorySession", func(p *TopicsPorts) { p.HistorySession = nil }},
-			{"IsBackgroundSession", func(p *TopicsPorts) { p.IsBackgroundSession = nil }},
 			{"NoteSpace", func(p *TopicsPorts) { p.NoteSpace = nil }},
-			{"Persistent", func(p *TopicsPorts) { p.Persistent = nil }},
-			{"RecoverySpace", func(p *TopicsPorts) { p.RecoverySpace = nil }},
-			{"RequestMachine", func(p *TopicsPorts) { p.RequestMachine = nil }},
-			{"SourceExecutionIdentity", func(p *TopicsPorts) { p.SourceExecutionIdentity = nil }},
 			{"SpaceConversationOnMachine", func(p *TopicsPorts) { p.SpaceConversationOnMachine = nil }},
-			{"TodoJourney", func(p *TopicsPorts) { p.TodoJourney = nil }},
-			{"TodoOpen", func(p *TopicsPorts) { p.TodoOpen = nil }},
-			{"TodoViews", func(p *TopicsPorts) { p.TodoViews = nil }},
 		}, func(p TopicsPorts) { NewTopics(nonNilBase, nonNilRoutes, p) })
 		if NewTopics(nonNilBase, nonNilRoutes, full) == nil {
 			t.Fatal("NewTopics returned nil")
+		}
+		if NewTopics(nonNilBase, nonNilRoutes, full,
+			topics.WithDefaultLauncher(nil),
+			topics.WithTodoProjections(nil, nil, nil),
+			topics.WithBoardPolicy(nil, nil),
+			topics.WithRecoverySpace(nil),
+			topics.WithBackgroundSession(nil),
+		) == nil {
+			t.Fatal("NewTopics with options returned nil")
 		}
 	})
 

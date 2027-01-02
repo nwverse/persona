@@ -209,7 +209,7 @@ func (c *Component) conversationTopicProofFromItems(ctx context.Context, resolve
 			}
 		}
 	}
-	if topic.TodoID != "" && c.host.TodoOpen(ctx, topic.TodoID) {
+	if topic.TodoID != "" && c.todoOpen(ctx, topic.TodoID) {
 		return "todo"
 	}
 	topicTargetID := c.normalizeConversationTopicTarget(ctx, resolved, topic.TargetConversationID, topic.SourceItemID, items)
