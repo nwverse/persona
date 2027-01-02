@@ -423,9 +423,12 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// timeout or failure, mark info unknown so EvaluateKBWrite fails closed rather than storing untagged text.
 		// KB writes use the separate, more generous infoTagKBWriteBudget (#38389).
 		ctx = kbtools.WithWriteInspect(ctx, func(text string) ([]string, error) {
+			if kinds := outboundscan.CredentialKinds(text); len(kinds) != 0 {
+				return sceneuse.EvaluateKBWrite(usageTables, infoUse{}, kinds, nil)
+			}
 			cats, known, tagErr := infoTagOf(s).KBWriteTag(ctx, text, self, space, s.infoTagKBWriteBudget(ctx), !s.noInfoTag)
 			info := infoUse{Categories: cats, Known: known, SourceTrack: space, Rules: s.trackRules(ctx, space)}
-			return sceneuse.EvaluateKBWrite(usageTables, info, outboundscan.CredentialKinds(text), tagErr)
+			return sceneuse.EvaluateKBWrite(usageTables, info, nil, tagErr)
 		})
 		return s.toolKB(ctx, name, args)
 	case "interaction_answer":

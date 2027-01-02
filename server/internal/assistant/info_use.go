@@ -50,7 +50,10 @@ var infoTagExitTimeout = defaultInfoTagExitTimeout
 // default (which tests compress). A nil hub or an out-of-range hello value keeps the default; ownconfig validates the
 // manager.json value, so the range check here only guards a hello from an older or mismatched source.
 func (s *Service) infoTagExitBudget(ctx context.Context) time.Duration {
-	budget := infoTagExitTimeout
+	return s.configuredTagBudget(ctx, infoTagExitTimeout)
+}
+
+func (s *Service) configuredTagBudget(ctx context.Context, budget time.Duration) time.Duration {
 	if s.hub == nil {
 		return budget
 	}
@@ -84,20 +87,7 @@ func (s *Service) infoTagKBWriteBudget(ctx context.Context) time.Duration {
 	if infoTagExitTimeout < defaultInfoTagExitTimeout {
 		budget = infoTagExitTimeout
 	}
-	if s.hub == nil {
-		return budget
-	}
-	secs := s.hello(ctx).Assistant.InfoTagExitTimeoutSeconds
-	if secs == nil {
-		return budget
-	}
-	if *secs < ownconfig.InfoTagExitTimeoutMinSeconds || *secs > ownconfig.InfoTagExitTimeoutMaxSeconds {
-		return budget
-	}
-	if configured := time.Duration(*secs) * time.Second; configured > budget {
-		return configured
-	}
-	return budget
+	return max(budget, s.configuredTagBudget(ctx, budget))
 }
 
 // infoTagConfig resolves the active ai.Config for info.tag when tagging is enabled and usable.

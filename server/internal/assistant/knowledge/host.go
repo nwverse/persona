@@ -84,6 +84,8 @@ type EveningClocker interface {
 
 // Options configures the knowledge base and its direct collaborators wired at construction.
 type Options struct {
+	// RetryWrites processes a bounded batch of private, unclassified writes.
+	RetryWrites             func(context.Context, *kb.Engine)
 	Dir                     string                                         // data directory (~/.persona/data); "": none
 	KeyDir                  string                                         // handles.key directory; "": none kept
 	ModuleSwitch            moduleswitch.Set                               // modules row fixed at startup
@@ -104,7 +106,8 @@ type Options struct {
 // Component is the assistant's knowledge base: its engine, loop, routes and bus methods, with the state that was the
 // Service's (kb, kbDisk and the history import's layer).
 type Component struct {
-	host Host
+	retryWrites func(context.Context, *kb.Engine)
+	host        Host
 	// kernel is what the assistant's kernel registered this component through (module.go): its routes go through
 	// it, and their handlers read Full and BodyError from it. nil until Module.Register runs.
 	kernel *seam.Kernel
@@ -163,7 +166,7 @@ func (c *Component) searchContext(parent context.Context) context.Context {
 
 // New is the knowledge base kept as o says (Dir "": none) on h; it opens when it is first needed (Get).
 func New(h Host, o Options) *Component {
-	c := &Component{host: h}
+	c := &Component{host: h, retryWrites: o.RetryWrites}
 	c.kbPressure.sample = c.readKBResources
 	c.kb.kick = make(chan struct{}, 1)
 	c.kb.wake = make(chan struct{}, 1)

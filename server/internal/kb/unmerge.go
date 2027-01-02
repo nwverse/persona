@@ -85,53 +85,78 @@ func (e *Engine) ApplyUserWithRetain(kind, id string, u UserUpdate) (string, err
 }
 
 func (e *Engine) applyUser(kind, id string, u UserUpdate, ownerRetain bool) (string, error) {
+	saved, _, err := e.applyUserChecked(kind, id, u, ownerRetain, nil)
+	return saved, err
+}
+
+// WithApplyLock runs fn while the global user-write lock is held. It lets a
+// caller snapshot all write inputs (metadata and sidecars) atomically with the
+// updates that apply the same lock.
+func (e *Engine) WithApplyLock(fn func()) {
+	e.Store.applyMu.Lock()
+	defer e.Store.applyMu.Unlock()
+	fn()
+}
+
+// ApplyUserChecked applies a user update under applyMu. When fresh is non-nil it runs while the
+// same write lock is held; a false result skips the mutation and reports applied=false, letting a
+// caller revalidate a fingerprint atomically with the write.
+func (e *Engine) ApplyUserChecked(kind, id string, u UserUpdate, ownerRetain bool, fresh func() bool) (saved string, applied bool, err error) {
+	return e.applyUserChecked(kind, id, u, ownerRetain, fresh)
+}
+
+func (e *Engine) applyUserChecked(kind, id string, u UserUpdate, ownerRetain bool, fresh func() bool) (string, bool, error) {
 	if len(u.RetireMemory) > 0 {
 		// RetireMemory is a memory.jsonl tombstone operation handled by the kb_update tool before ApplyUser. The HTTP
 		// entity update must not silently drop it; the owner DELETE route follows in a later PR (#33599).
-		return "", errors.New("retire_memory is handled by the kb_update tool, not the kb entity update")
+		return "", false, errors.New("retire_memory is handled by the kb_update tool, not the kb entity update")
 	}
 	if e.Store.ReadOnly() {
-		return "", ErrReadOnly
+		return "", false, ErrReadOnly
 	}
 	if u.SummaryPolicy != nil {
 		if u.NotOwner {
-			return "", fmt.Errorf("%w: only the owner can set summary_policy", ErrInvalidProjectSource)
+			return "", false, fmt.Errorf("%w: only the owner can set summary_policy", ErrInvalidProjectSource)
 		}
 		if err := validateSummaryPolicy(*u.SummaryPolicy); err != nil {
-			return "", err
+			return "", false, err
 		}
 	}
 	if u.Refresh && u.NotOwner {
-		return "", ErrNotOwner
+		return "", false, ErrNotOwner
 	}
 	if u.RepublishSummary && (u.NotOwner || kind != KindProject) {
 		if u.NotOwner {
-			return "", ErrNotOwner
+			return "", false, ErrNotOwner
 		}
-		return "", errors.New("republish_summary applies to projects")
+		return "", false, errors.New("republish_summary applies to projects")
 	}
 	e.Store.enterContextDefer()
 	defer e.Store.leaveContextDefer()
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
+	if fresh != nil && !fresh() {
+		return "", false, nil
+	}
 	if u.AckTimelineThrough != nil || u.AckTimelineHash != "" {
-		return e.ackStandaloneLocked(kind, id, u)
+		saved, err := e.ackStandaloneLocked(kind, id, u)
+		return saved, true, err
 	}
 	// A local-only owner edit may retire a prior private revision, but must never publish its text.
 	retain := ownerRetain && !u.LocalOnly
 	u.retainSummary = retain
 	if u.RepublishSummary {
 		if u.createsEntity() {
-			return "", errors.New("kb_update: project create=true cannot be combined with republish_summary")
+			return "", true, errors.New("kb_update: project create=true cannot be combined with republish_summary")
 		}
 		if !ownerRetain {
-			return "", ErrNotOwner
+			return "", true, ErrNotOwner
 		}
 		slug, status, err := e.RepublishProjectSummary(id)
 		if err != nil {
-			return slug, err
+			return slug, true, err
 		}
-		return slug + ":" + status, nil
+		return slug + ":" + status, true, nil
 	}
 	var saved string
 	var err error
@@ -139,29 +164,29 @@ func (e *Engine) applyUser(kind, id string, u UserUpdate, ownerRetain bool) (str
 		saved, err = e.replayUserUpdate(kind, id, u)
 	} else {
 		if err := e.pinExistingProject(kind, id, &u); err != nil {
-			return "", err
+			return "", true, err
 		}
 		saved, err = e.applyUserLocked(kind, id, u)
 	}
 	if err == nil && retain && (kind == KindChat || kind == KindProject) && u.Summary != "" && !u.Unmerge && u.MergeInto == "" {
 		if err := e.Store.publishSummary(kind, saved, u.Summary); err != nil {
-			return saved, fmt.Errorf("saved %s/%s but its durable memory event failed: %w", kind, saved, err)
+			return saved, true, fmt.Errorf("saved %s/%s but its durable memory event failed: %w", kind, saved, err)
 		}
 	}
 	if err == nil && retain && kind == KindProject && u.Log != "" && !u.Unmerge && u.MergeInto == "" {
 		if err := e.Store.publishProjectLog(saved, u); err != nil {
-			return saved, fmt.Errorf("saved project log but its durable memory event failed: %w", err)
+			return saved, true, fmt.Errorf("saved project log but its durable memory event failed: %w", err)
 		}
 	}
 	if err == nil && ownerRetain && (u.Note != "" || (kind == KindTopic && u.Name != "")) {
 		switch kind {
 		case KindTopic, KindDoc, KindMeeting, KindEvent:
 			if err := e.Store.publishPrivateEdit(kind, saved, u); err != nil {
-				return saved, err
+				return saved, true, err
 			}
 		}
 	}
-	return saved, err
+	return saved, true, err
 }
 
 // Check a new update under applyMu. A replay already has a durable target

@@ -80,17 +80,19 @@ func relationGetPeople(ctx context.Context, engine *kb.Engine, kind, id string, 
 	return key, self
 }
 
+type relationArgs struct {
+	Kind            string              `json:"kind"`
+	ID              string              `json:"id"`
+	RelationsAdd    []relationAddArg    `json:"relations_add,omitempty"`
+	RelationsRemove []relationRemoveArg `json:"relations_remove,omitempty"`
+}
+
 func (c *Component) relationTool(ctx context.Context, engine *kb.Engine, args json.RawMessage) (string, error) {
 	caller := kbrel.CallerFromContext(ctx)
 	if !kbrel.CanWrite(caller) {
 		return "", errors.New("relations require a known writable assistant space; nothing was saved")
 	}
-	var a struct {
-		Kind            string              `json:"kind"`
-		ID              string              `json:"id"`
-		RelationsAdd    []relationAddArg    `json:"relations_add,omitempty"`
-		RelationsRemove []relationRemoveArg `json:"relations_remove,omitempty"`
-	}
+	var a relationArgs
 	if err := knowledge.DecodeParams("kb_relations", args, &a); err != nil {
 		return "", err
 	}
@@ -99,9 +101,15 @@ func (c *Component) relationTool(ctx context.Context, engine *kb.Engine, args js
 	}
 	if inspect := WriteInspectOf(ctx); inspect != nil {
 		if text := UpdateWriteText(args); text != "" {
+			// Pin before the model call so a relation edit during the wait is
+			// not folded into the stored baseline.
+			fp, fpErr := capturePendingFingerprint(engine, "kb_relations", args)
 			cats, err := inspect(text)
 			if err != nil {
-				return "", err
+				if validation := validateRelationPayload(engine, caller, a.Kind, a.ID, a.RelationsAdd, a.RelationsRemove); validation != nil {
+					return "", validation
+				}
+				return c.savePending(ctx, engine, "kb_relations", args, err, fp, fpErr)
 			}
 			if len(cats) > 0 {
 				return "", fmt.Errorf("this isn't written to knowledge-base relations: relation metadata carries sensitive categories (scene: kb_write, rule: deny, categories: %s); record sensitive notes on the entity with kb_update instead. Nothing was saved", strings.Join(cats, ", "))
@@ -150,23 +158,30 @@ func validateRelationPayload(engine *kb.Engine, caller *kbrel.Caller, fromKind, 
 }
 
 func applyRelationArgs(ctx context.Context, engine *kb.Engine, kind, id string, adds []relationAddArg, removes []relationRemoveArg) error {
+	_, err := applyRelationArgsGuarded(ctx, engine, kind, id, adds, removes, nil)
+	return err
+}
+
+// applyRelationArgsGuarded validates and normalizes relation edits, then runs
+// fresh while the relation ledger lock is held so the check and write are atomic.
+func applyRelationArgsGuarded(ctx context.Context, engine *kb.Engine, kind, id string, adds []relationAddArg, removes []relationRemoveArg, fresh func() bool) (bool, error) {
 	caller := kbrel.CallerFromContext(ctx)
 	if !kbrel.CanWrite(caller) {
-		return errors.New("relations require a known writable assistant space")
+		return false, errors.New("relations require a known writable assistant space")
 	}
 	if kind != kb.KindProject && kind != kb.KindPerson && kind != kb.KindTopic {
-		return errors.New("relations are supported only for projects, people and topics")
+		return false, errors.New("relations are supported only for projects, people and topics")
 	}
 	resolved, _ := engine.ResolveEntityID(kind, id, nil)
 	if !relationEntityExists(engine, kind, resolved) {
-		return fmt.Errorf("%s/%s: %w", kind, id, kb.ErrNotFound)
+		return false, fmt.Errorf("%s/%s: %w", kind, id, kb.ErrNotFound)
 	}
 	from := kbrel.Ref(kind, resolved)
 	normalizedAdds := make([]kbwire.Relation, 0, len(adds))
 	for _, arg := range adds {
 		to, err := resolveRelationTarget(engine, kind, arg.Kind, arg.To, true)
 		if err != nil {
-			return err
+			return false, err
 		}
 		normalizedAdds = append(normalizedAdds, kbwire.Relation{
 			From: from, Kind: kbwire.RelationKind(arg.Kind), To: to, Weight: arg.Weight, Basis: arg.Basis, Source: arg.Source,
@@ -177,13 +192,13 @@ func applyRelationArgs(ctx context.Context, engine *kb.Engine, kind, id string, 
 	for _, arg := range removes {
 		to, err := resolveRelationTarget(engine, kind, arg.Kind, arg.To, false)
 		if err != nil {
-			return err
+			return false, err
 		}
 		normalizedRemoves = append(normalizedRemoves, kbwire.Relation{
 			From: from, Kind: kbwire.RelationKind(arg.Kind), To: to, Origin: kbwire.RelationOriginAgent, Space: caller.Space,
 		})
 	}
-	return engine.Store.UpdateRelations(normalizedAdds, normalizedRemoves)
+	return engine.Store.UpdateRelationsIfFresh(normalizedAdds, normalizedRemoves, fresh)
 }
 
 func relationTargetKinds(fromKind, relationKind string) ([]string, error) {

@@ -185,6 +185,9 @@ func (c *Component) LaneSet(r *Rounds) *kbLanes {
 		&Lane{name: "recap", heavy: true, run: func(ctx context.Context, e *kb.Engine) { e.RecordingProvider().WriteDayRecaps(ctx, 1) }},
 		&Lane{name: "index", run: func(ctx context.Context, e *kb.Engine) { c.kbIndexLane(ctx, e, indexed) }},
 	}
+	if c.retryWrites != nil {
+		lanes = append(lanes, &Lane{name: "pending-writes", heavy: true, run: c.retryWrites})
+	}
 	if c.memoryRetainer != nil && c.memoryRetainer.MemoryRetainConfigured() {
 		lanes = append(lanes, c.sourceEventsLane(), c.memoryRetainLane(), c.memoryReceiptsLane())
 	}

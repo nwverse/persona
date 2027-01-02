@@ -5,6 +5,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -44,6 +45,11 @@ func newKnowledge(s *Service, o *knowledge.Options) *knowledge.Component {
 		return s.RecordingRuntime().RecordingConnectionIDs(ctx)
 	}
 	opts.BroadcastEvent = s.broadcastEvent
+	opts.RetryWrites = func(ctx context.Context, e *kb.Engine) {
+		if !s.noInfoTag {
+			kbtools.RetryPendingWrites(ctx, e, usageTables, s.trackUse, infoTagOf(s).RetryKBWrite, s.infoTagKBWriteBudget(ctx))
+		}
+	}
 	opts.Models = func() knowledge.PurposeModeler { return s.models() }
 	opts.InboxChats = func() knowledge.ChatInboxLookup { return s.inboxKBChats() }
 	opts.EveningClockProvider = func() knowledge.EveningClocker { return s.schedule() }
