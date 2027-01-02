@@ -515,6 +515,24 @@ fn c_abi_handoff_refusal_is_not_a_negative_decision_or_an_empty_inventory() {
     );
 }
 
+#[cfg(all(feature = "halfclose-handoff-plan", not(feature = "release-android")))]
+#[test]
+fn c_abi_plan_receipts_preserve_the_original_json_tokens() {
+    let doc: Value = serde_json::from_str(include_str!("../../../tests/plan_receipts_manifest.json")).unwrap();
+    let cases = doc["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 9);
+    for case in cases {
+        let bytes = case["raw"].as_str().unwrap().as_bytes();
+        let output = call(persona_core::persona_core_project_plan_snapshot, bytes).expect("missing C response");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output).unwrap(),
+            case["expected"],
+            "{}",
+            case["name"]
+        );
+    }
+}
+
 #[cfg(all(feature = "task-review-replay", not(feature = "release-android")))]
 #[test]
 fn repository_errors_and_disabled_actions_are_not_binding_failures() {

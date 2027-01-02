@@ -15,7 +15,8 @@ mod markdown_syntax;
     any(
         feature = "chat-search",
         feature = "chat-replay",
-        feature = "lookup-background-presets"
+        feature = "lookup-background-presets",
+        feature = "halfclose-handoff-plan"
     ),
     macro_use
 )]
@@ -65,6 +66,8 @@ pub mod fold_changes;
 pub mod fold_sources;
 pub mod forward;
 pub mod graph_layout;
+#[cfg(feature = "halfclose-handoff-plan")]
+pub mod handoff_todo_sync;
 #[rustfmt::skip]
 pub mod ids_wire;
 pub mod inbox;
@@ -99,6 +102,10 @@ pub mod permission_title;
 pub mod persona_cards;
 #[cfg(feature = "handoff-replay")]
 pub mod plan_continuation;
+#[cfg(feature = "halfclose-handoff-plan")]
+pub mod plan_snapshot;
+#[cfg(feature = "halfclose-handoff-plan")]
+pub mod port_halfclose;
 pub mod pref_scope;
 #[cfg(feature = "handoff-replay")]
 pub mod preview_handoff;

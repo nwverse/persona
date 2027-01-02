@@ -74,6 +74,8 @@ func newOverviewFixture(t *testing.T) *overviewFixture {
 	c := New(overviewStore{overviewHost: h, store: repositorystore.New(database)},
 		WithAssistantID(func() string { return assistantwire.AssistantID }),
 		WithPageRoutines(func() PageRoutines { return overviewPageRoutines{} }),
+		WithViewSettings(h.ViewSettings),
+		WithSidebar(h.ShowInSidebar),
 	)
 	st, ok := c.PageStore()
 	if !ok {

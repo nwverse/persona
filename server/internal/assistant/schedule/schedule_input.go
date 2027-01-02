@@ -129,10 +129,10 @@ func (s *Component) taskInputExecution(ctx context.Context, t Task, record *mode
 			var canonical struct {
 				Cwd string `json:"cwd"`
 			}
-			if s.host.SpaceCwd(ctx, d, t.Space) == "" {
+			if s.spaceCwd(ctx, d, t.Space) == "" {
 				return TaskInputTarget{}, i18n.Err("assistant-schedule.input_context_unavailable")
 			}
-			if c.Space != t.Space || s.host.Call(ctx, t.MachineID, assistantwire.DeviceAssistantDirectory, map[string]any{"path": s.host.SpaceCwd(ctx, d, t.Space)}, &canonical) != nil || canonical.Cwd != c.Cwd {
+			if c.Space != t.Space || s.host.Call(ctx, t.MachineID, assistantwire.DeviceAssistantDirectory, map[string]any{"path": s.spaceCwd(ctx, d, t.Space)}, &canonical) != nil || canonical.Cwd != c.Cwd {
 				return TaskInputTarget{}, i18n.Err("assistant-schedule.input_context_unavailable")
 			}
 			sourceCwd = canonical.Cwd
@@ -209,7 +209,7 @@ func (c *Component) taskInputDefaultDirectory(ctx context.Context, machine, spac
 	if !ok || !d.Online {
 		return "", i18n.Err("assistant-schedule.execution_offline")
 	}
-	cwd := c.host.SpaceCwd(ctx, d, space)
+	cwd := c.spaceCwd(ctx, d, space)
 	if space != "" && cwd == "" {
 		// A space without a directory (spaceCwd) never falls back to the assistant's.
 		return "", i18n.Err("assistant-schedule.input_context_unavailable")
@@ -231,7 +231,7 @@ func (c *Component) taskInputDefaultDirectory(ctx context.Context, machine, spac
 	if !errors.As(err, &nodeErr) || nodeErr.Code != assistantwire.CodeTaskDirectoryMissing {
 		return path, err
 	}
-	prepared, err := c.host.PrepareSpace(ctx, machine, space)
+	prepared, err := c.prepareSpace(ctx, machine, space)
 	if err != nil {
 		return "", err
 	}

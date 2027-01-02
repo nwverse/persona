@@ -131,7 +131,7 @@ func WithPages(caps []string, id string, svc *Component) []string {
 
 // DashboardsOn: the owner turned Dashboards on (Settings › Assistant, `dashboards`; off until then).
 func (c *Component) DashboardsOn(ctx context.Context) bool {
-	return c.host.ViewSettings(ctx).dashboardsOn() && c.PagesManager()
+	return c.viewSettings(ctx).dashboardsOn() && c.PagesManager()
 }
 
 // pagesHook is the pages as extmgr draws them; svc is read when it is called (the extensions start before the

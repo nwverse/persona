@@ -86,7 +86,7 @@ export interface Machine {
     enabled: boolean; installed?: boolean; daemon?: boolean; ready?: boolean; accessibility?: string; screen_recording?: string;
     desktop?: string; screen_sharing?: boolean; note?: string;
   };
-  /** ego lite (the hub's extension ego, docs/plans/plan-ego-browser.md): only while the extension is on and it is a Mac. */
+  /** ego lite (the hub's extension ego, docs/plans/plan-ego-browser.md): while the extension is on for a Mac, a Linux CDP computer or a capable Windows computer. */
   browser?: import("./browser").MachineBrowser;
   /** iPhone control (the hub's extension iphone, docs/extensions/iphone.md): only while the extension is on and the bridge runs on its system (macOS, Linux). */
   iphone?: import("./iphone").MachineIPhone;

@@ -109,6 +109,10 @@ export interface CoreProjectionHooks {
   coreProjectPreviewHandoff?: ReplayHook;
   coreProjectPlanContinuation?: ReplayHook;
   coreProjectPersonaCards?: ReplayHook;
+  /** Offline conformance only. No socket actions, list refreshes or live plan reconstruction. */
+  coreProjectPortHalfclose?: ReplayHook;
+  coreProjectHandoffTodoSync?: ReplayHook;
+  coreProjectPlanSnapshot?: ReplayHook;
   coreProjectTaskRepositories?: ReplayHook;
   coreProjectQuestionReview?: ReplayHook;
   coreProjectRuntimePolicyRotation?: ReplayHook;
@@ -210,6 +214,9 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectPreviewHandoff) next.coreProjectPreviewHandoff = source.coreProjectPreviewHandoff;
   if (source.coreProjectPlanContinuation) next.coreProjectPlanContinuation = source.coreProjectPlanContinuation;
   if (source.coreProjectPersonaCards) next.coreProjectPersonaCards = source.coreProjectPersonaCards;
+  if (source.coreProjectPortHalfclose) next.coreProjectPortHalfclose = source.coreProjectPortHalfclose;
+  if (source.coreProjectHandoffTodoSync) next.coreProjectHandoffTodoSync = source.coreProjectHandoffTodoSync;
+  if (source.coreProjectPlanSnapshot) next.coreProjectPlanSnapshot = source.coreProjectPlanSnapshot;
   if (source.coreProjectTaskRepositories) next.coreProjectTaskRepositories = source.coreProjectTaskRepositories;
   if (source.coreProjectQuestionReview) next.coreProjectQuestionReview = source.coreProjectQuestionReview;
   if (source.coreProjectRuntimePolicyRotation) next.coreProjectRuntimePolicyRotation = source.coreProjectRuntimePolicyRotation;
@@ -343,6 +350,12 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (handoff) merged.coreProjectPreviewHandoff = handoff;
   if (continuation) merged.coreProjectPlanContinuation = continuation;
   if (cards) merged.coreProjectPersonaCards = cards;
+  const halfclose = optionalReplay(() => hooks.coreProjectPortHalfclose);
+  const handoffSync = optionalReplay(() => hooks.coreProjectHandoffTodoSync);
+  const planSnapshot = optionalReplay(() => hooks.coreProjectPlanSnapshot);
+  if (halfclose) merged.coreProjectPortHalfclose = halfclose;
+  if (handoffSync) merged.coreProjectHandoffTodoSync = handoffSync;
+  if (planSnapshot) merged.coreProjectPlanSnapshot = planSnapshot;
   const repositories = optionalReplay(() => hooks.coreProjectTaskRepositories);
   const review = optionalReplay(() => hooks.coreProjectQuestionReview);
   const rotation = optionalReplay(() => hooks.coreProjectRuntimePolicyRotation);
@@ -598,6 +611,21 @@ export function projectPlanContinuationOrFallback<T>(input: string, decode: (jso
 
 export function projectPersonaCardsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectPersonaCards, input, decode, pureTS);
+}
+
+export function projectPortHalfcloseOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectPortHalfclose, input, decode, pureTS);
+}
+
+export function projectHandoffTodoSyncOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectHandoffTodoSync, input, decode, pureTS);
+}
+
+export function projectPlanSnapshotOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectPlanSnapshot, input, decode, pureTS);
 }
 
 export function projectTaskRepositoriesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {

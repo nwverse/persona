@@ -217,6 +217,8 @@ func newServiceOnL4(t testing.TB, f *hubL4, st platform.Store) *Component {
 		WithWorkoutCollaborators(host.KeepWorkoutReceipt, nil),
 		WithRuntimeCallbacks(host.Muted, nil, host.SnapshotOld, nil, host.WorkEntry, host.TransientTriageOn, nil),
 		WithInternalScheduleCaller(func(context.Context, string, string) bool { return false }),
+		WithSpacePrivacy(host.CrossSpaceDenied, nil, host.ExitRedact, nil, nil),
+		WithSettingsQueries(nil, nil, nil, nil, host.ScheduleFailureTarget),
 	)
 	c.keepNoticeFn = host.KeepNoticeLater
 	return c
