@@ -16,7 +16,7 @@ export const screenShare = defineModule({
   title: () => t("sidebar.module_screen_share"),
   description: () => t("sidebar.module_screen_share_hint"),
   standalonePages: ["screen"],
-  i18nNamespaces: ["screen-share-displays", "screen-share-screen", "screen-share-screenview", "screen-share-video"],
+  i18nNamespaces: ["screen-share-displays", "screen-share-drop", "screen-share-screen", "screen-share-screenview", "screen-share-video"],
   locales: byLanguage(import.meta.glob<CatalogModule>("../../i18n/locales/*/_meta.json", { query: "?catalog=module-screen-share" })),
   load: () => import("./standalone").then((m) => ({ Standalone: m.screenStandalone })),
 });

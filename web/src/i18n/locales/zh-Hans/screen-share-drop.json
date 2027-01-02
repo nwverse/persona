@@ -1,0 +1,20 @@
+{
+  "drop_title": "松手发送到 {name}",
+  "drop_hint": "文件会存到它的接收文件夹。不支持发送文件夹。",
+  "list_title": "发送到 {name}",
+  "waiting": "等待中",
+  "progress": "{sent} / {total}",
+  "saving": "正在保存…",
+  "saved": "已存到接收文件夹",
+  "saved_as": "已存到接收文件夹，名称为 {file}",
+  "cancel": "取消",
+  "close": "关闭",
+  "no_folders": "不支持发送文件夹，请拖入文件。",
+  "too_large": "超过 2 GB，未发送。",
+  "disabled": "{name} 的文件传输开关是关闭的，没有保存任何内容。请先为这台电脑打开开关，再试一次。",
+  "offline": "{name} 已离线，文件未保存。",
+  "stopped": "未完成就停止了。",
+  "checking": "正在确认目标电脑…",
+  "keep_open": "发送完成前请不要关闭本页面。",
+  "unconfirmed": "{name} 没有返回确认。文件可能已经保存，请先查看它的接收文件夹，再决定是否重发。"
+}

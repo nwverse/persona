@@ -1,0 +1,20 @@
+{
+  "drop_title": "Drop to send to {name}",
+  "drop_hint": "Files are saved in its receive folder. Folders can't be sent.",
+  "list_title": "Sending to {name}",
+  "waiting": "Waiting",
+  "progress": "{sent} of {total}",
+  "saving": "Saving…",
+  "saved": "Saved in the receive folder",
+  "saved_as": "Saved in the receive folder as {file}",
+  "cancel": "Cancel",
+  "close": "Close",
+  "no_folders": "Folders can't be sent. Drop files instead.",
+  "too_large": "Larger than 2 GB, so it wasn't sent.",
+  "disabled": "File transfer is turned off for {name}, so nothing was saved. Turn it on for that computer and try again.",
+  "offline": "{name} is offline, so the file wasn't saved.",
+  "stopped": "Stopped before it finished.",
+  "checking": "Checking the computer…",
+  "keep_open": "Keep this page open until the files are sent.",
+  "unconfirmed": "{name} didn't confirm. The file may have been saved: check its receive folder before sending it again."
+}
