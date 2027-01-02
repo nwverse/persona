@@ -2415,13 +2415,15 @@ unchanged plaintext fast path with zero overhead.
     (`http://127.0.0.1:<port>` or `http://[::1]:<port>`). Hostnames (including `localhost`), non-loopback IPs, `https://`,
     URL userinfo, base paths, query/fragment components, `..` traversal segments, control characters, proxies, and HTTP
     redirects are all rejected fail-closed.
-  - `token_file` (optional) must be an absolute path to a regular file (recommended mode `0600`, max 64 KiB). Trailing
+  - `token_file` (optional) must be an absolute path to a regular file (recommended mode `0600`, max 64 KiB; opened
+    non-blocking without following symlinks so FIFOs and links fail closed immediately). Trailing
     newlines are stripped, the value is sent as `Authorization: Bearer <token>` on every request, and the token is never
     logged or returned in errors. Missing, empty, or unreadable token files fail closed.
   - `timeout_ms` defaults to `5000` (5 s) and is capped at `30000` (30 s); negative or oversized values are rejected.
-  - If `kb.spi` is configured with an invalid endpoint or unreadable `token_file`, both read-write and read-only store
-    opens fail closed rather than silently falling back to plaintext. Read-only mode wires `BlobCodec` as well so sealed
-    archives remain readable.
+  - `kb.spi` is decoded strictly (`DisallowUnknownFields`) and an empty `kb.spi` object is rejected, so a typo such as
+    `blobCodec` or `tokenFile` never silently disables sealing or bearer auth. If `kb.spi` is configured with an unknown
+    key, invalid endpoint, or unreadable `token_file`, both read-write and read-only store opens fail closed rather than
+    silently falling back to plaintext. Read-only mode wires `BlobCodec` as well so sealed archives remain readable.
 - **Wire contract (`kb-spi/v1`)**: every request is a JSON `POST` carrying header `X-Persona-KB-SPI-Version: kb-spi/v1`.
   - **BlobCodec** (raw payload limit 32 MiB; HTTP body limit 48 MiB):
     - `POST /v1/blob/seal`: request `{"scope":"<KeyScope>","aad":"<std-base64>","plaintext":"<std-base64>"}` → `200 OK`

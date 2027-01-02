@@ -17,13 +17,13 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/localpath"
 )
 
 const (
@@ -54,10 +54,14 @@ const (
 
 // ValidateConfig checks a kb.spi configuration block without performing network I/O.
 // When an endpoint block is present, its endpoint URL, timeout_ms, and optional token_file
-// path syntax are validated fail-closed.
+// path syntax are validated fail-closed. An explicitly present but empty kb.spi block is
+// rejected so misconfigured blocks never silently fall back to plaintext.
 func ValidateConfig(cfg *kbwire.SPIConfig) error {
 	if cfg == nil {
 		return nil
+	}
+	if cfg.IsZero() {
+		return errors.New("kb.spi: at least one of blob_codec or context_backend must be configured")
 	}
 	if cfg.BlobCodec != nil {
 		if _, err := parseEndpointConfig("kb.spi.blob_codec", *cfg.BlobCodec); err != nil {
@@ -70,6 +74,29 @@ func ValidateConfig(cfg *kbwire.SPIConfig) error {
 		}
 	}
 	return nil
+}
+
+// DecodeConfig strictly decodes a raw JSON kb.spi object with DisallowUnknownFields and validates it.
+// An omitted or JSON null kb.spi value returns (nil, nil); an empty object or misspelled key fails closed.
+func DecodeConfig(raw json.RawMessage) (*kbwire.SPIConfig, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var cfg kbwire.SPIConfig
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		return nil, fmt.Errorf("kb.spi: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, errors.New("kb.spi: trailing data after JSON object")
+	}
+	if err := ValidateConfig(&cfg); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
 }
 
 type parsedEndpoint struct {
@@ -241,7 +268,7 @@ func readTokenFile(path string) (string, error) {
 	if path == "" {
 		return "", nil
 	}
-	f, err := os.Open(path)
+	f, err := localpath.OpenNoBlock(path)
 	if err != nil {
 		return "", fmt.Errorf("read token_file: %w", err)
 	}

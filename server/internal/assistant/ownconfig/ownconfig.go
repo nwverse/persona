@@ -235,10 +235,12 @@ func Read(file string, maxSupervisionBatchMinutes int) (Config, error) {
 			return c, err
 		}
 	}
-	if c.KB != nil && c.KB.SPI != nil {
-		if err := spibridge.ValidateConfig(c.KB.SPI); err != nil {
-			return c, err
-		}
+	spi, err := decodeKBSPIFromSections(b)
+	if err != nil {
+		return c, err
+	}
+	if c.KB != nil {
+		c.KB.SPI = spi
 	}
 	return c, c.ProjectReview.validate()
 }
@@ -349,9 +351,28 @@ func ReadCommandGatePolicy(file string, maxSupervisionBatchMinutes int) (proto.C
 	return c.Assistant.CommandGate.Clone(), nil
 }
 
+// decodeKBSPIFromSections strictly decodes the optional kb.spi object from managerconf.Sections output.
+// Unknown keys (for example a misspelled "blobCodec" or "tokenFile") and empty kb.spi objects fail closed
+// so a typo can never silently disable BlobCodec sealing or authentication.
+func decodeKBSPIFromSections(b []byte) (*kbwire.SPIConfig, error) {
+	var doc struct {
+		KB *struct {
+			SPI json.RawMessage `json:"spi"`
+		} `json:"kb"`
+	}
+	if err := json.Unmarshal(b, &doc); err != nil {
+		return nil, err
+	}
+	if doc.KB == nil || len(doc.KB.SPI) == 0 {
+		return nil, nil
+	}
+	return spibridge.DecodeConfig(doc.KB.SPI)
+}
+
 // ReadKBSPIConfig reads the file-only kb.spi section from manager.json.
-// A missing file or omitted kb.spi section returns the zero SPIConfig with a nil error.
-// An unreadable file, malformed JSON, or invalid kb.spi endpoint fails closed with an error.
+// A missing file or omitted/null kb.spi section returns the zero SPIConfig with a nil error.
+// An unreadable file, malformed JSON, unknown key under kb.spi, empty kb.spi object, or invalid
+// endpoint fails closed with an error.
 func ReadKBSPIConfig(file string) (kbwire.SPIConfig, error) {
 	if file == "" {
 		return kbwire.SPIConfig{}, nil
@@ -363,21 +384,11 @@ func ReadKBSPIConfig(file string) (kbwire.SPIConfig, error) {
 		}
 		return kbwire.SPIConfig{}, err
 	}
-	var doc struct {
-		KB *struct {
-			SPI *kbwire.SPIConfig `json:"spi,omitempty"`
-		} `json:"kb"`
-	}
-	if err := json.Unmarshal(b, &doc); err != nil {
+	spi, err := decodeKBSPIFromSections(b)
+	if err != nil || spi == nil {
 		return kbwire.SPIConfig{}, err
 	}
-	if doc.KB == nil || doc.KB.SPI == nil {
-		return kbwire.SPIConfig{}, nil
-	}
-	if err := spibridge.ValidateConfig(doc.KB.SPI); err != nil {
-		return kbwire.SPIConfig{}, err
-	}
-	return doc.KB.SPI.Clone(), nil
+	return spi.Clone(), nil
 }
 
 // positiveDays is m without its non-positive values (a source with 0 days keeps attachment_days); nil when none is

@@ -417,6 +417,18 @@ func TestKnowledgeComponentSPIFailClosedOnBadConfigOrMissingToken(t *testing.T) 
 		body string
 	}{
 		{
+			name: "misspelled blobCodec key",
+			body: `{"kb":{"spi":{"blobCodec":{"endpoint":"unix:///tmp/blob.sock"}}}}`,
+		},
+		{
+			name: "misspelled tokenFile key",
+			body: `{"kb":{"spi":{"blob_codec":{"endpoint":"http://127.0.0.1:9999","tokenFile":"/tmp/spi.token"}}}}`,
+		},
+		{
+			name: "empty kb.spi object",
+			body: `{"kb":{"spi":{}}}`,
+		},
+		{
 			name: "non-loopback blob_codec",
 			body: `{"kb":{"spi":{"blob_codec":{"endpoint":"http://example.com:8080"}}}}`,
 		},

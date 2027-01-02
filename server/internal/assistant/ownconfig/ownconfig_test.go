@@ -416,8 +416,24 @@ func TestReadKBSPIConfigFileOnlyAndValidation(t *testing.T) {
 		t.Fatalf("kb.spi leaked into Hello: %s", helloRaw)
 	}
 
-	// Invalid endpoints fail closed in both Read and ReadKBSPIConfig.
+	// Explicit null kb.spi is treated as disabled (same as omitted).
+	if err := os.WriteFile(file, []byte(`{"kb":{"spi":null}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Read(file, maxBatch); err != nil {
+		t.Fatalf("Read(kb.spi=null) failed: %v", err)
+	}
+	if nullSPI, err := ReadKBSPIConfig(file); err != nil || !nullSPI.IsZero() {
+		t.Fatalf("ReadKBSPIConfig(kb.spi=null) = (%+v, %v), want zero, nil", nullSPI, err)
+	}
+
+	// Invalid endpoints, misspelled keys, and empty kb.spi objects fail closed in both Read and ReadKBSPIConfig.
 	for _, bad := range []string{
+		`{"kb":{"spi":{}}}`,
+		`{"kb":{"spi":{"blobCodec":{"endpoint":"unix:///tmp/blob.sock"}}}}`,
+		`{"kb":{"spi":{"contextBackend":{"endpoint":"http://127.0.0.1:9123"}}}}`,
+		`{"kb":{"spi":{"blob_codec":{"endpoint":"unix:///tmp/blob.sock","tokenFile":"/tmp/blob.token"}}}}`,
+		`{"kb":{"spi":{"blob_codec":{"endpoint":"unix:///tmp/blob.sock","timeoutMs":1000}}}}`,
 		`{"kb":{"spi":{"blob_codec":{"endpoint":"https://example.com:8443"}}}}`,
 		`{"kb":{"spi":{"blob_codec":{"endpoint":"http://localhost:8080"}}}}`,
 		`{"kb":{"spi":{"context_backend":{"endpoint":"http://127.0.0.1:8080","timeout_ms":30001}}}}`,
