@@ -873,6 +873,17 @@ Feed both readers the same edge values. Check the original decimal spelling befo
 predicate: a JSON decoder rounding `0.9999999999999999` to `1` turned an invalid zoom hint into a valid limit.
 For coordinate transforms, compare the inclusion decision as well as both axes on either side of every box.
 
+## Compare Unicode versions on both sides of normalization (#53189)
+
+The locked NFKC table uses Unicode 18, the category table uses 16 and the Go reader uses 17. Updating only the
+letter and digit filter misses a newer compatibility character that NFKC already turned into a familiar letter.
+Check both standalone scalars and a base followed by a newer mark and an accent: an unassigned scalar must
+still break composition. Include the 30-nonstarter boundary when comparing with Go's stream-safe normalizer.
+
+Check stripped library sizes as well as exports. Two host readers without new dependencies still grew the
+Android Release exception table. Excluding the readers themselves at compile time, not just the C and JNI
+wrappers, kept the shipped libraries unchanged.
+
 ## Stream a large projection batch into Node (#52648)
 
 A Rust test can fill the stdin pipe while sending thousands of JSON cases. On Node 24 the synchronous

@@ -21,8 +21,15 @@ import (
 	mentionssvc "github.com/nwverse/persona/server/internal/modules/lark/mentions"
 )
 
+// wakeRequestFixture models the connector-to-hub wire payload, which keeps its legacy field
+// names (larkx_chat_id, larkx_message_id). It is intentionally independent of the assistant-facing
+// assistantwire.FeishuMentionWake shape.
 type wakeRequestFixture struct {
-	assistantwire.FeishuMentionWake
+	Question         string `json:"question"`
+	SourceChatID     string `json:"larkx_chat_id"`
+	SourceName       string `json:"source_name,omitempty"`
+	Quote            string `json:"quote,omitempty"`
+	Context          string `json:"context,omitempty"`
 	AppID            string `json:"app_id"`
 	ChatID           string `json:"open_chat_id"`
 	ChatName         string `json:"chat_name"`
@@ -38,9 +45,8 @@ func (w *wakeWorld) mentionWakeRequest(t *testing.T, chat, question, invitation 
 	wake := wakeRequestFixture{
 		AppID: "cli_test", ChatID: chat, LocalID: "7400000000000000001",
 		AtMS: at.UnixMilli(), Invitation: invitation, Invited: invitation == "joined",
-		FeishuMentionWake: assistantwire.FeishuMentionWake{
-			LarkxChatID: "7200000000000000001", Question: question, Quote: "A quoted detail", Context: "Earlier history",
-		},
+		SourceChatID: "7200000000000000001",
+		Question:     question, Quote: "A quoted detail", Context: "Earlier history",
 	}
 	for _, option := range options {
 		option(&wake)
@@ -101,6 +107,28 @@ func TestBotMentionWakeCorrelatesEitherArrivalOrder(t *testing.T) {
 				t.Fatalf("handover lost source context or thread: %+v", handed)
 			}
 		})
+	}
+}
+
+// The source name is host-attested: even when the connector request JSON carries a source_name
+// field, the handoff keeps the name resolved from the paired target rather than the request.
+func TestBotMentionWakeIgnoresRequestSourceName(t *testing.T) {
+	w := newWakeWorld(t)
+	at := time.Now()
+	req := w.mentionWakeRequest(t, askChat, "check", "already_in_chat", at, func(wake *wakeRequestFixture) {
+		wake.SourceName = "spoofed"
+	})
+	if err := w.botWake(req); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.messages) != 1 || w.messages[0].Wake == nil {
+		t.Fatalf("handoff = %+v", w.messages)
+	}
+	if got := w.messages[0].Wake.SourceName; got != "Lark" {
+		t.Fatalf("request source name was trusted: %q", got)
+	}
+	if got := w.messages[0].Wake.SourceChatID; got != "7200000000000000001" {
+		t.Fatalf("source chat id = %q", got)
 	}
 }
 
@@ -942,6 +970,7 @@ func (t wakeTarget) OwnerChatID() string        { return "oc_p2p" }
 func (t wakeTarget) PairedAt() time.Time        { return t.pairedAt }
 func (t wakeTarget) Blocked(chatID string) bool { return chatID != "" && chatID == t.world.blocked }
 func (t wakeTarget) Topic(chatID string) bool   { return chatID == topicChat && t.world.topic }
+func (t wakeTarget) SourceName() string         { return "Lark" }
 
 func newWakeWorld(t *testing.T) *wakeWorld {
 	t.Helper()
@@ -1049,6 +1078,10 @@ func (w *wakeWorld) checkWakeHandoff(t *testing.T, id string) {
 	}
 	if w.messages[0].From != assistantwire.FeishuFromMentionWake {
 		t.Fatalf("wrong ingress: %s", w.messages[0].From)
+	}
+	wake := w.messages[0].Wake
+	if wake == nil || wake.SourceChatID != "7200000000000000001" || wake.SourceName != "Lark" {
+		t.Fatalf("wake source fields = %+v", wake)
 	}
 }
 

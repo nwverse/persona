@@ -28,12 +28,19 @@ class AndroidPackageReportTests(unittest.TestCase):
         # Match the packaged library and notices, not the dev/test feature union.
         for target in ('aarch64-linux-android', 'x86_64-linux-android'):
             command = ['cargo', 'tree', '--locked', '--offline', '-p', 'persona-core-ffi',
-                       '--target', target, '-e', 'normal,build', '--prefix', 'none',
+                       '--target', target, '-e', 'normal,build', '--prefix', 'none', '--format', '{p}|{f}',
                        '--no-default-features', '--features', 'release-android']
             tree = subprocess.check_output(command, cwd=ROOT / 'native/app-core', text=True, timeout=60)
             packages = {line.split()[0] for line in tree.splitlines() if line.strip()}
             self.assertIn('persona-core', packages)
             self.assertNotIn('idna', packages, target)
+            self.assertNotIn('unicode-normalization', packages, target)
+            # Even a reader without new dependencies can add exception tables after its exports are removed.
+            for line in tree.splitlines():
+                if line.startswith('persona-core '):
+                    features = line.rsplit('|', 1)[1].removesuffix(' (*)').split(',')
+                    self.assertNotIn('meeting-echo', features, target)
+                    self.assertNotIn('status-replay', features, target)
 
     def test_release_rejects_extra_or_missing_jni_and_partial_abis(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -151,6 +158,10 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'Java_persona_core_rustcore_NativeBridge_projectTodoWrites', 'persona_core_project_todo_writes',
                                'Java_persona_core_rustcore_NativeBridge_projectComments', 'persona_core_project_comments',
                                'Java_persona_core_rustcore_NativeBridge_projectMapTiles', 'persona_core_project_map_tiles',
+                               'Java_persona_core_rustcore_NativeMeetingReplay_projectMeetingEcho', 'persona_core_project_meeting_echo',
+                               'Java_persona_core_rustcore_NativeMeetingReplay_projectMeetingTranscriptionProblems',
+                               'persona_core_project_meeting_transcription_problems',
+                               'Java_persona_core_rustcore_NativeMeetingReplay_projectCapabilityMatrix', 'persona_core_project_capability_matrix',
                                'Java_persona_core_rustcore_NativeBridge_projectTodoCounts', 'persona_core_project_todo_counts',
                                'Java_persona_core_rustcore_NativeBridge_projectPrefScope', 'persona_core_project_pref_scope',
                                'Java_persona_core_rustcore_NativeBridge_projectFileTypesExt', 'persona_core_project_file_types_ext',

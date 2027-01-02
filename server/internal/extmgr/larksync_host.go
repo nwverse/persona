@@ -8,12 +8,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/botport/syncstore"
 	"github.com/nwverse/persona/server/internal/capabilitywire"
 	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/cliwire"
 	"github.com/nwverse/persona/server/internal/connector/proc"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extmgr/syncsucc"
@@ -26,7 +26,7 @@ import (
 // and lazy lookup of the module's service behind botport. With the lark module left out or switched off, larkSync
 // returns nil, no routes or connector are registered, and the scheduler loop does nothing.
 
-var _ larksyncwire.Store = (*db.DB)(nil)
+var _ larksyncwire.Store = (*syncstore.Store)(nil)
 
 type larkSyncHost struct{ h *Manager }
 
@@ -41,7 +41,7 @@ func (a larkSyncHost) PutSetting(ctx context.Context, key string, v any) error {
 }
 
 func (a larkSyncHost) SyncStore() larksyncwire.Store {
-	st, _ := a.h.store.(larksyncwire.Store)
+	st, _ := syncstore.Resolve[larksyncwire.Store](a.h.store)
 	return st
 }
 

@@ -1,5 +1,12 @@
 # Lessons: Android
 
+## A final delivery frame is not a manager notification (#53184)
+
+Compare the ask reply before applying any early socket settlement. A successful `none` means the supervisor took
+it; a recorded refusal with `none` is a failed delivery. An empty operation ID has no receipt. A `todo_send_state`
+frame contains neither the manager event nor its `handed` bit. Never manufacture either from the status the
+tracker returned. Compare pending registration before any notification and count terminal frames as unsupported.
+
 ## A published bot row is not a node roster (#53045)
 
 Check the words the Agents list actually selected and the order of the filtered rows. The app has no
@@ -1587,3 +1594,10 @@ control that ends something for good must tell the two apart. `performTouchInput
 through the view's `accessibilityNodeProvider`. Do not refuse the click outright, since switch and voice control use it too: ask first
 (`QuestionCancellationTapGuard`). `isSensitiveData` alone does not help: it needs Android 14, and such a service may declare itself an
 accessibility tool.
+
+## Four times a text size is not four characters (#50400)
+
+`(fontSize * 4).toPx()` converts one 60sp size, not four 15sp ones. From Android 14 on, larger sizes grow less with the system's text
+size: at 2x a 15sp character is 28dp wide while 60sp stays near 68dp, so a floor meant for four characters held barely two and a half.
+At 1x both agree, and tests at the default size pass. Convert one character, then multiply: `fontSize.toPx() * 4`. Test such a width at
+1.15x and above, in a window wider than the widest case, since a `width` beyond the window is quietly cut to it.

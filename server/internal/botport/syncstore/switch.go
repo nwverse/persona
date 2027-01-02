@@ -1,4 +1,4 @@
-package db
+package syncstore
 
 import (
 	"context"
@@ -16,8 +16,12 @@ import (
 // in asLarkSyncOwner, and exclusively: a change waits for the writes under way and is the only one.
 
 // ReadLarkSync gives to all the tables hold, as of one moment.
-func (d *DB) ReadLarkSync(ctx context.Context, to larksyncwire.Saved) error {
-	return pgx.BeginTxFunc(ctx, d.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+func (s *Store) ReadLarkSync(ctx context.Context, to larksyncwire.Saved) error {
+	exec, err := s.executor()
+	if err != nil {
+		return err
+	}
+	return exec.ReadSnapshot(ctx, func(tx pgx.Tx) error {
 		return readLarkSync(ctx, tx, to)
 	})
 }
@@ -76,24 +80,34 @@ func readLarkSync(ctx context.Context, tx pgx.Tx, to larksyncwire.Saved) error {
 // changeLarkSyncOwner makes to the owner after held, once write has done what has to come with it. extension is the
 // public id of the extension when that is the owner, and "" clears the last one's. The shared owner transaction is in
 // capability_owner.go; this only supplies the sync's capability and its table copy.
-func (d *DB) changeLarkSyncOwner(ctx context.Context, held capabilitywire.Tenure, to capabilitywire.Owner, extension capabilitywire.SuccessorID, write func(pgx.Tx) error) (capabilitywire.Tenure, error) {
-	return d.ChangeCapabilityOwner(ctx, larksyncwire.CapabilitySync, held, to, extension, write)
+func (s *Store) changeLarkSyncOwner(ctx context.Context, held capabilitywire.Tenure, to capabilitywire.Owner, extension capabilitywire.SuccessorID, write func(pgx.Tx) error) (capabilitywire.Tenure, error) {
+	owner, err := s.capabilityOwner()
+	if err != nil {
+		return capabilitywire.Tenure{}, err
+	}
+	return owner.ChangeCapabilityOwner(ctx, larksyncwire.CapabilitySync, held, to, extension, write)
 }
 
 // HandOverLarkSync gives the sync to the extension to. check is given the tables as they are once nothing can write them any
 // more, so a run that was committed after they were copied is noticed, and refuses with its error.
-func (d *DB) HandOverLarkSync(ctx context.Context, held capabilitywire.Tenure, to capabilitywire.SuccessorID, check larksyncwire.Saved) (capabilitywire.Tenure, error) {
+func (s *Store) HandOverLarkSync(ctx context.Context, held capabilitywire.Tenure, to capabilitywire.SuccessorID, check larksyncwire.Saved) (capabilitywire.Tenure, error) {
+	if _, err := s.capabilityOwner(); err != nil {
+		return capabilitywire.Tenure{}, err
+	}
+	if err := checkExecutorAttached(s.exec); err != nil {
+		return capabilitywire.Tenure{}, err
+	}
 	if to == "" {
 		return capabilitywire.Tenure{}, larksyncwire.ErrNoSuccessor
 	}
-	return d.changeLarkSyncOwner(ctx, held, capabilitywire.OwnerExtension, to, func(tx pgx.Tx) error { return readLarkSync(ctx, tx, check) })
+	return s.changeLarkSyncOwner(ctx, held, capabilitywire.OwnerExtension, to, func(tx pgx.Tx) error { return readLarkSync(ctx, tx, check) })
 }
 
 // TakeBackLarkSync replaces the tables with what fill gives and makes the built-in the owner, at once or not at all.
 // check is given the new tables before that and refuses with its error. The sequence only ever moves forward, also when
 // the rest is undone.
-func (d *DB) TakeBackLarkSync(ctx context.Context, held capabilitywire.Tenure, fill func(larksyncwire.Saved) error, check larksyncwire.Saved) (capabilitywire.Tenure, error) {
-	return d.changeLarkSyncOwner(ctx, held, capabilitywire.OwnerBuiltin, "", func(tx pgx.Tx) error {
+func (s *Store) TakeBackLarkSync(ctx context.Context, held capabilitywire.Tenure, fill func(larksyncwire.Saved) error, check larksyncwire.Saved) (capabilitywire.Tenure, error) {
+	return s.changeLarkSyncOwner(ctx, held, capabilitywire.OwnerBuiltin, "", func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `DELETE FROM lark_sync_cursors; DELETE FROM lark_sync_index; DELETE FROM lark_sync_outbox`); err != nil {
 			return err
 		}

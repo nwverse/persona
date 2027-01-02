@@ -41,6 +41,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	todoevents "github.com/nwverse/persona/server/internal/assistant/todo/events"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
@@ -1988,6 +1989,14 @@ func (f *todoEventHub) TodoEvent(event string, params any) error {
 	return nil
 }
 
+func (f *todoEventHub) takeSent() []recordedKBEvent {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := f.sent
+	f.sent = nil
+	return out
+}
+
 type todoEventEnv struct {
 	*todoEnv
 	hub   *todoEventHub
@@ -2006,7 +2015,7 @@ func newTodoEventEnv(t *testing.T, st Store, modulesOff ...string) *todoEventEnv
 	s := New(opts)
 	clock := newFakeClock()
 	clock.install(s)
-	s.tevents.after = clock.After
+	// The fake clock is installed on tposts, whose timer seam backs the event outbox Host.
 	// Install before settings publish: a wall-clock callback left from setup can otherwise
 	// re-arm the direction tree in the middle of a fake-clock scheduling assertion.
 	directionsOn(s, time.Now, directiontest.After(clock.After))
@@ -2015,30 +2024,21 @@ func newTodoEventEnv(t *testing.T, st Store, modulesOff ...string) *todoEventEnv
 	return &todoEventEnv{todoEnv: &todoEnv{t: t, s: s, f: f.Hub.(*fakeHub)}, hub: f, clock: clock}
 }
 
-// told waits for the queue to reach the hub and returns what it has been told since the last call.
+// told drains the outbox worker and returns what the hub has taken since the last call.
 func (e *todoEventEnv) told() []recordedKBEvent {
 	e.t.Helper()
-	for until := time.Now().Add(5 * time.Second); time.Now().Before(until); time.Sleep(time.Millisecond) { // sleep-ok: poll interval of a deadline loop; moved unchanged from todo_events_test.go (#22546)
-		q := &e.s.tevents
-		q.qmu.Lock()
-		idle := !q.running && len(q.pending) == 0
-		q.qmu.Unlock()
-		if idle {
-			e.hub.mu.Lock()
-			defer e.hub.mu.Unlock()
-			out := e.hub.sent
-			e.hub.sent = nil
-			return out
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := e.s.tevents.Drain(ctx); err != nil {
+		e.t.Fatal(err)
 	}
-	e.t.Fatal("the todo events did not settle")
-	return nil
+	return e.hub.takeSent()
 }
 
 // settle lets the second after a change pass and returns what the extensions were told by it.
 func (e *todoEventEnv) settle() []recordedKBEvent {
 	e.t.Helper()
-	e.clock.advance(todoChangedSettle)
+	e.clock.advance(todoevents.ChangedSettle)
 	return e.told()
 }
 

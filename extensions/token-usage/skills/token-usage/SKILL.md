@@ -104,6 +104,23 @@ Check the returned dates and time zone. If `recorded_days` is zero, say that
 no matching records were found. If the tool cannot report that date, explain
 the limitation. Never substitute the leader for the whole period.
 
+## Busiest hour on one date
+
+For “When did usage peak that day?”, call `usage_summary` with
+`{"range":"date","date":"2026-11-11","group_by":"hour"}` using the requested date
+and filters. For today or yesterday, use that range and omit `date`.
+Compare `token_count` or the requested measure across all `by_hour` rows.
+Give all tied peaks in `time_zone`. Use the offset in `start` to distinguish
+repeated hours. Today's figures can still change.
+
+If any row has `compacted: true`, describe the peak as the largest saved hourly
+total. Explain that a time zone change may shift the displayed hour. Avoid
+claiming an exact local peak for compacted records.
+
+An empty list means no matching records. A missing hour cannot prove inactivity.
+If all recorded counts for the measure are zero, say so without naming a peak.
+If the command cannot give hours, explain that limitation.
+
 ## Between two dates
 
 For “Which model used the most tokens from March 7 through March 9?”, call

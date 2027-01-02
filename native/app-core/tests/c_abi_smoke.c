@@ -357,7 +357,8 @@ static JValue *parse_object(Parser *p, int depth) {
         char *key = NULL;
         size_t key_length = 0;
         if (!parse_string_raw(p, &key, &key_length)) { jfree(v); return NULL; }
-        (void)key_length;
+        /* Object lookup uses C strings. Reject keys that would alias a manifest name. */
+        if (memchr(key, 0, key_length)) { free(key); jfree(v); return NULL; }
         skip_ws(p);
         if (p->pos >= p->length || p->text[p->pos] != ':') { free(key); jfree(v); return NULL; }
         p->pos++;
@@ -4724,8 +4725,77 @@ static void check_screen_tiers(const char *fixtures, const char *manifest_path) 
     jfree(manifest);
 }
 
+static void check_meeting_capabilities(const char *fixtures, const char *manifest_path) {
+    static const struct {
+        const char *kind, *directory, *control;
+        size_t count;
+        Projection project;
+    } suites[] = {
+        {"meeting_echo", "meeting-echo", "echo", 25, persona_core_project_meeting_echo},
+        {"meeting_transcription_problems", "meeting-transcription-problems", "kind", 9,
+         persona_core_project_meeting_transcription_problems},
+        {"capability_matrix", "capability-matrix", "state", 6, persona_core_project_capability_matrix},
+    };
+    const size_t count = sizeof(suites) / sizeof(*suites);
+    JValue *manifest = load_json(manifest_path);
+    /* Several other slots also contain three suites. Require exactly these keys, not just the count. */
+    if (!manifest || manifest->kind != J_OBJECT || jcount(manifest) != count ||
+        !jget(manifest, "meeting_echo") || !jget(manifest, "meeting_transcription_problems") ||
+        !jget(manifest, "capability_matrix")) {
+        fail("meeting_capabilities", "manifest", "wrong suite set");
+        jfree(manifest);
+        return;
+    }
+    for (size_t s = 0; s < count; ++s) {
+        const char *kind = suites[s].kind;
+        Projection project = suites[s].project;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s/cases.json", fixtures, suites[s].directory);
+        JValue *doc = load_json(path);
+        const JValue *cases = jget(doc, "cases"), *names = jget(manifest, kind);
+        long version = 0;
+        if (!jint(jget(doc, "version"), &version) || version != 1 ||
+            !ordered_manifest_matches(cases, names, suites[s].count)) {
+            fail(kind, "manifest", "version, names or order differ");
+            jfree(doc);
+            continue;
+        }
+        reject_swapped_names(kind, "manifest", cases, names);
+        size_t matched = 0;
+        for (size_t i = 0; i < suites[s].count; ++i) {
+            const JValue *row = jat(cases, i);
+            const char *name = jstr(jat(names, i));
+            /* A job supplies only its extension code. Only the two phone-only rows supply a problem. */
+            int problems = project == persona_core_project_meeting_transcription_problems;
+            const char *const source[] = {jget(row, "extension_code") ? "extension_code" : "problem", NULL};
+            const char *const result[] = {"problem", "kind", NULL};
+            JValue *request = problems ? pick_fields(row, source) : jclone(jget(row, "input"));
+            JValue *want = problems ? pick_fields(row, result) : jclone(jget(row, "expected"));
+            JValue *got = project_case(project, request);
+            if (!got || !want || !jequal(got, want)) {
+                fail(kind, name, "complete result differs");
+            } else {
+                ++matched;
+                if (!jset(want, suites[s].control, jnumber(-1)) || jequal(got, want))
+                    fail(kind, name, "changed expectation not detected");
+            }
+            jfree(got);
+            jfree(request);
+            jfree(want);
+        }
+        check_display_errors(project, kind);
+        PersonaCoreBytes bad = project(NULL, 1);
+        if (bad.data || bad.length || bad.capacity) fail(kind, "null", "accepted null with nonzero length");
+        persona_core_bytes_free(bad);
+        printf("c-abi: %s %zu/%zu complete results; swapped names, null and malformed input checked\n",
+               kind, matched, suites[s].count);
+        jfree(doc);
+    }
+    jfree(manifest);
+}
+
 int main(int argc, char **argv) {
-    if (argc != 31) {
+    if (argc != 32) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
@@ -4736,7 +4806,8 @@ int main(int argc, char **argv) {
                         "<graph layout, minutes wait and prompt cache manifest> <agent summaries manifest> "
                         "<session, provider and Inbox sources manifest> <chat projections manifest> "
                         "<due, decay and scroll manifest> <approval and frame manifest> "
-                        "<to-do writes, comments and map tiles manifest> <screen tier manifest>\n");
+                        "<to-do writes, comments and map tiles manifest> <screen tier manifest> "
+                        "<meeting and capability manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -4772,6 +4843,7 @@ int main(int argc, char **argv) {
         "bot-sessions/cases.json", "passed-up-cards/cases.json", "chat-export/cases.json",
         "approval/ios_current.json", "approval/unified.json", "screen-link/messages.json", "screen-video/messages.json",
         "todo-writes/outcomes.json", "comments/cases.json", "map-tiles/descriptors.json", "map-tiles/gcj02.json",
+        "meeting-echo/cases.json", "meeting-transcription-problems/cases.json", "capability-matrix/cases.json",
     };
     for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
         char path[4096];
@@ -4821,6 +4893,7 @@ int main(int argc, char **argv) {
     check_approval_screen(argv[1], argv[28]);
     check_todo_comments_map(argv[29]);
     check_screen_tiers(argv[1], argv[30]);
+    check_meeting_capabilities(argv[1], argv[31]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();

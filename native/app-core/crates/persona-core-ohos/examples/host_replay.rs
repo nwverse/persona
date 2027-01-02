@@ -509,6 +509,14 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
         "todo_writes" => return persona_core::todo_writes::project_json(frame.input.get()).map_err(str::to_owned),
         "comments" => return persona_core::comments::project_json(frame.input.get()).map_err(str::to_owned),
         "map_tiles" => return persona_core::map_tiles::project_json(frame.input.get()).map_err(str::to_owned),
+        "meeting_echo" => return persona_core::meeting_echo::project_json(frame.input.get()).map_err(str::to_owned),
+        "meeting_transcription_problems" => {
+            return persona_core::meeting_transcription_problems::project_json(frame.input.get())
+                .map_err(str::to_owned);
+        }
+        "capability_matrix" => {
+            return persona_core::capability_matrix::project_json(frame.input.get()).map_err(str::to_owned);
+        }
         "reply_language" => {
             return persona_core::reply_language::project_json(frame.input.get()).map_err(str::to_owned);
         }

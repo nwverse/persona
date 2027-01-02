@@ -13,7 +13,6 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/nwverse/persona/server/internal/larkmeetingwire"
-	"github.com/nwverse/persona/server/internal/larksyncwire"
 	"github.com/nwverse/persona/server/internal/mailwire"
 	"github.com/nwverse/persona/server/internal/meetingwire"
 )
@@ -71,9 +70,10 @@ var sealedSettings = []SealedSetting{
 	{Key: "bots.feishu", Fields: []string{"secret_enc", "registration_device_enc", "registration_secret_enc"}}, // internal/extmgr FeishuBotSettings
 	{Key: mailwire.MicrosoftClientSetting, Fields: []string{mailwire.MicrosoftClientSealedField}},              // internal/extmgr/mailhost Microsoft setting
 	// internal/modules/lark/larksync: the user sync's primary-bot state, its extra bots and its bindings' user tokens.
-	{Key: larksyncwire.SettingPrefs, Fields: larksyncwire.SealedPrefsFields},
-	{Key: larksyncwire.SettingBots, List: true, Fields: larksyncwire.SealedBotsFields},
-	{Key: larksyncwire.SettingBindings, List: true, Fields: larksyncwire.SealedBindingsFields},
+	// Checked against larksyncwire.Setting* / Sealed*Fields by extmgr/larksync_module_test.go and larksync/service_sealed_test.go.
+	{Key: "bots.feishu.sync", Fields: []string{"registration_device_enc"}},
+	{Key: "bots.feishu.sync.bots", List: true, Fields: []string{"secret_enc", "registration_device_enc"}},
+	{Key: "bots.feishu.sync.bindings", List: true, Fields: []string{"access_token_enc", "refresh_token_enc", "auth_verifier_enc", "auth_device_enc", "auth_link_enc"}},
 	// internal/modules/lark/meetingbot: the joins the owner picked that wait for their meeting, with its password.
 	{Key: larkmeetingwire.SettingMeetingJoins, List: true, Fields: larkmeetingwire.SealedMeetingJoinFields},
 	// internal/meetings: the meetings the owner booked the assistant into ahead, with their passcode.
