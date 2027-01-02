@@ -893,7 +893,7 @@ extension RenameSessionAlert {
 
 /// Agents' Needs your input: every card but the assistant's, on the machine and hub picked. A card on no session (`personad
 /// ask` outside herdr) or on one not listed yet is here too, as the tab's badge counts it (#4059).
-enum AgentsNeedsYou {
+nonisolated enum AgentsNeedsYou {
     static func cards(_ all: [Interaction], session: (SessionKey) -> Session?, machine: String = "", hub: String? = nil,
                       excluding: Set<SessionKey> = []) -> [Interaction] {
         let matched = all.filter { ix in

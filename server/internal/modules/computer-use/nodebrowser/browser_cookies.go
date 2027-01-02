@@ -97,6 +97,9 @@ func cookieScript(set []cdpCookie, clear []string, clearAll bool) string {
 var runEgo = func(ctx context.Context, script, mark string) (map[string]json.RawMessage, error) {
 	bin := egoBin()
 	if bin == "" {
+		if browserOS == "windows" {
+			return nil, errors.New(windowsEgoBrowserMissingMsg)
+		}
 		return nil, errors.New("ego-browser 不在：先装 ego lite 并做完首次设置")
 	}
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -156,6 +159,9 @@ func cookiesCall(ctx context.Context, set []proto.BrowserCookie, clear []string,
 		// What failed in the script is ours to look at, not the user's: a JavaScript error said nothing they could act
 		// on (#1926). The log has it; no cookie's name or value is in such a message.
 		cookieLog("browser cookies: ego script failed: %s", osproc.OutputLine(msg, 2))
+		if browserOS == "windows" {
+			return nil, errors.New(windowsCookiesUnreadableMsg)
+		}
 		return nil, errors.New(cookiesUnreadable)
 	}
 	var cs []rawCookie
@@ -241,6 +247,9 @@ func egoBrowserCookiesExport(ctx context.Context, sites []string) (*proto.Browse
 			return nil, errors.New("你正在 ego 里接管 Persona 的任务空间：先交还，再同步")
 		}
 		cookieLog("browser cookies export: ego script failed: %s", osproc.OutputLine(msg, 2))
+		if browserOS == "windows" {
+			return nil, errors.New(windowsCookiesUnreadableMsg)
+		}
 		return nil, errors.New(cookiesUnreadable)
 	}
 	var all []cdpFullCookie

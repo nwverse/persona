@@ -818,6 +818,7 @@ go server/internal/depguard core
 go server/internal/devicecontrol core
 go server/internal/devices core
 go server/internal/devices/devicestest core
+go server/internal/devices/heldstore core
 go server/internal/devices/maintenance core
 go server/internal/devices/usagestore core
 go server/internal/devicewire core

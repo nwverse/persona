@@ -25,7 +25,7 @@ logicalhistory        13   # embeds platform.Base, platform.Routes
 convswitch            5    # embeds platform.Base, platform.Routes
 trackapi              10   # embeds nothing
 task/supervisionpolicy 20   # embeds nothing
-feed                  10   # embeds platform.Base
+feed                  6    # embeds platform.Base
 approvaldurable       4    # embeds platform.Base
 autofresh             4    # embeds platform.Base
 externalsources       10   # embeds platform.Base, platform.Request
@@ -51,7 +51,7 @@ agentnaming           6    # embeds platform.Base, platform.Routes, platform.Ses
 larkagentmodel        4    # embeds platform.Base
 aside                 4    # embeds platform.Base, platform.Routes
 mcpdiscovery          6    # embeds nothing
-notifygate            10   # embeds platform.Base
+notifygate            5    # embeds platform.Base
 readiness             4    # embeds platform.Base, platform.Routes
 healthtell            6    # embeds platform.Base
 durablehistory        9    # embeds platform.Base, platform.Routes

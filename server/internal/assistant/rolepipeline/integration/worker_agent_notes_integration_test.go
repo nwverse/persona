@@ -133,6 +133,7 @@ type notesTestHub struct {
 	notesMu        sync.Mutex
 	gitStatusCalls int
 	offline        bool
+	todosConfig    *assistantwire.TodosConfig
 	turn           []proto.Item // the turn every conversation is in, none when its computer cannot tell
 }
 
@@ -140,6 +141,9 @@ func (h *notesTestHub) Hello(ctx context.Context) (assistant.Hello, error) {
 	hello, err := h.roleBoundaryHub.Hello(ctx)
 	hello.Assistant.Machines = []string{"server"}
 	hello.KB = &assistantwire.KBSettings{}
+	if h.todosConfig != nil {
+		hello.Todos = h.todosConfig
+	}
 	return hello, err
 }
 

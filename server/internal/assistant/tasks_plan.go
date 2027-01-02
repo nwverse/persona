@@ -1450,7 +1450,8 @@ func (s *Service) reviewPlanPermissions(ctx context.Context, p *TaskPlan, edits 
 			if task.RolePipeline != nil && task.RolePipeline.Enabled {
 				var err error
 				pipe, err = s.previewRolePlan(ctx, cand)
-				if err != nil || pipe == nil || len(pipe.Stages) == 0 || pipe.Stages[0].PersonalAgent != nil || cand.ReuseTodo != "" {
+				todo, _ := s.book().Now(cand.ReuseTodo)
+				if _, linked := rolePipelineAgent(todo); err != nil || pipe == nil || len(pipe.Stages) == 0 || pipe.Stages[0].PersonalAgent != nil || cand.ReuseTodo != "" && cand.Continues != cand.ReuseTodo && linked {
 					return permconfirm.UnverifiedPreview(cand.Title, cand.Prompt, cand.Machine, cand.Cwd, cand.Workspace, cand.Launcher, taskRunDir(cand), requested, cand.RolePipeline), nil, nil
 				}
 				st := pipe.Stages[0]
