@@ -116,8 +116,9 @@ import Vision
 
         // AgentsTopBar phoneChats branch avoids `.shellTopBarScaled()` and stays free of per-frame pager reads.
         let barStart = try #require(topBarSource.range(of: "struct AgentsTopBar: View"))
-        let markHostStart = try #require(topBarSource.range(of: "struct AgentsStatusBarScreenshotMark: View"))
-        let barBody = String(topBarSource[barStart.lowerBound..<markHostStart.lowerBound])
+        let barRest = topBarSource[barStart.lowerBound...]
+        let barEnd = barRest.range(of: "\n}\n")?.upperBound ?? barRest.endIndex
+        let barBody = String(barRest[..<barEnd])
         #expect(!barBody.contains("pager.page"), "AgentsTopBar must not observe ShellPager.position on every frame")
 
         let phoneBranchStart = try #require(barBody.range(of: "} else if usesPhoneChatBar {"))
@@ -129,7 +130,10 @@ import Vision
 
         // Dedicated AgentsStatusBarScreenshotMark stays outside fading top-bar transitions, short-circuits on
         // bannerEnabled/moving/lingering/standIn before reading pager.page, and delegates to `.phoneScreenshotStatusBarMark`.
-        let markHostBody = String(topBarSource[markHostStart.lowerBound...])
+        let markHostStart = try #require(topBarSource.range(of: "struct AgentsStatusBarScreenshotMark: View"))
+        let markHostRest = topBarSource[markHostStart.lowerBound...]
+        let markHostEnd = markHostRest.range(of: "\n}\n")?.upperBound ?? markHostRest.endIndex
+        let markHostBody = String(markHostRest[..<markHostEnd])
         #expect(markHostBody.contains("ScreenshotBanner.wrapsPhoneStatusBar(bannerEnabled)"))
         #expect(markHostBody.contains("phoneScreenshotStatusBarMark(visible: visible)"))
         #expect(markHostBody.contains("guard !pager.moving, !pager.lingering, !standIn else { return false }"))
