@@ -48,6 +48,7 @@ import persona.core.contracts.generated.TodoAskAnswered
 import persona.core.contracts.generated.TodoAskOutcome
 import persona.core.contracts.generated.TodoBlockerID
 import persona.core.contracts.parseTime
+import persona.core.data.ProjectionAdapters
 import persona.core.domain.tasks.CoreTasksStore
 import persona.core.domain.tasks.TodoAnswerDeliveryTracker
 import persona.core.domain.tasks.isRecordedDeliveryRefusal
@@ -99,6 +100,7 @@ class CoreTasksController(
     fun onTodoSendStateEvent(event: TodoSendStateEvent, trustedHello: SocketHello?): TodoAnswerDeliveryRecord? {
         val settled = answerDeliveryTracker.onEvent(event, trustedHello)
         if (settled != null) {
+            if (ProjectionAdapters.enabled) ProjectionAdapters.todoSettlement(event, settled)
             mutableAnswerSettlements.tryEmit(settled)
         }
         return settled
@@ -341,14 +343,19 @@ class CoreTasksController(
                 reply.outcome != TodoAskOutcome.UNDONE &&
                 reply.outcome != TodoAskOutcome.LATER
             ) {
+                val delivery = TaskAnswerDelivery.fromWire(reply.delivered)
+                if (ProjectionAdapters.enabled) ProjectionAdapters.todoReply(operationId, reply, delivery)
                 recordDelivery(
                     address = address,
                     round = effectiveRound,
                     operationId = operationId,
                     chosen = choice,
-                    delivery = TaskAnswerDelivery.fromWire(reply.delivered),
+                    delivery = delivery,
                     deliveryRef = reply.deliveryRef,
                 )
+                if (ProjectionAdapters.enabled && reply.outcome == TodoAskOutcome.ANSWERED && reply.delivered == "pending") {
+                    ProjectionAdapters.todoPending(address, operationId, reply.deliveryRef, deliveryFor(address.id, effectiveRound))
+                }
             }
             refreshDetailAndList(address)
             reply
@@ -419,7 +426,7 @@ class CoreTasksController(
         val terminal = if (machineId != null && sessionId != null) {
             SessionKey(machineId, sessionId)
         } else null
-        answerDeliveryTracker.recordRefused(
+        val record = answerDeliveryTracker.recordRefused(
             todoId = address.id.raw,
             round = round,
             operationId = operationId,
@@ -428,6 +435,7 @@ class CoreTasksController(
             dialog = coded?.dialog,
             terminal = terminal,
         )
+        if (ProjectionAdapters.enabled) ProjectionAdapters.todoRefusal(operationId, coded, record)
     }
 
     suspend fun recordDecision(address: TaskAddress, input: CoreTaskDecisionInput): Result<CoreTaskDecisionWrite> =

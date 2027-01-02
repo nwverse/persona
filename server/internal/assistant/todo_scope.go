@@ -332,7 +332,7 @@ func (h toldHost) Retell(machine string) {
 
 func (h toldHost) Context() context.Context { return h.s.runCtx() }
 
-func (h toldHost) Later(d time.Duration, f func()) { h.s.tevents.later(d, f) }
+func (h toldHost) Later(d time.Duration, f func()) { h.s.tevents.Later(d, f) }
 
 // unshownConversations are those of conversations (a to-do's origin, supervisor or history; "" the assistant's own)
 // that are of a space hidden from extensions (true) or whose space cannot be told (false), as conversationSpaces tells
@@ -502,102 +502,6 @@ func (s *Service) todoScopedWith(fn http.HandlerFunc, allowed func(http.Response
 		}
 		fn(w, r)
 	})
-}
-
-// todoDecisionVerdict is todoVerdicts' of the event n (todo.decision or leader.report; todoShown for any other event):
-// it goes only to extensions granted todos.read / leaders.read, so it is not sent of a hidden-space to-do or leader,
-// and waits while that cannot be told. The queue's worker asks it, off the write that made the event, and holds one
-// behind an already-held event for the same to-do or leader so events keep their order; todoChangedFlush judges the
-// todo.changed it tells the same way.
-func (s *Service) todoDecisionVerdict(n todoNotice) todoVerdict {
-	switch p := n.params.(type) {
-	case assistantwire.TodoDecisionEvent:
-		e := &s.tevents
-		e.qmu.Lock()
-		behind := slices.ContainsFunc(e.held, func(h todoNotice) bool {
-			d, ok := h.params.(assistantwire.TodoDecisionEvent)
-			return ok && d.ID == p.ID
-		})
-		e.qmu.Unlock()
-		if behind {
-			return todoUntold
-		}
-		ctx, cancel := context.WithTimeout(s.runCtx(), todoNoticeTimeout)
-		defer cancel()
-		if err := s.ensureTodosLoaded(ctx); err != nil {
-			return todoUntold
-		}
-		id := p.ID.String()
-		return s.todoVerdicts(ctx, []string{id}, nil, nil)[id]
-	case assistantwire.LeaderReportEvent:
-		return s.leaderReportVerdict(p)
-	default:
-		return todoShown
-	}
-}
-
-func (s *Service) leaderReportVerdict(r assistantwire.LeaderReportEvent) todoVerdict {
-	e := &s.tevents
-	e.qmu.Lock()
-	behind := slices.ContainsFunc(e.held, func(h todoNotice) bool {
-		d, ok := h.params.(assistantwire.LeaderReportEvent)
-		if !ok {
-			return false
-		}
-		if r.Todo != "" {
-			return d.Todo == r.Todo || (d.Todo == "" && r.Leader != "" && d.Leader == r.Leader)
-		}
-		return d.Todo == "" && r.Leader != "" && d.Leader == r.Leader
-	})
-	e.qmu.Unlock()
-	if behind {
-		return todoUntold
-	}
-	ctx, cancel := context.WithTimeout(s.runCtx(), todoNoticeTimeout)
-	defer cancel()
-	verdict := todoShown
-	if r.Todo != "" {
-		if err := s.ensureTodosLoaded(ctx); err != nil {
-			return todoUntold
-		}
-		verdict = max(verdict, s.todoVerdicts(ctx, []string{r.Todo}, nil, nil)[r.Todo])
-		if verdict == todoHidden {
-			return todoHidden
-		}
-	}
-	if r.Leader != "" {
-		if d := s.directions().Of(r.Leader); d != nil && d.Outside != nil {
-			if d.Outside.MachineID != "" && d.Outside.SessionID != "" {
-				sids := map[string]bool{d.Outside.SessionID: true}
-				list, err := s.todoRunSessions(ctx, d.Outside.MachineID, sids)
-				found := false
-				if err == nil {
-					for _, c := range list {
-						if c.SessionID == d.Outside.SessionID {
-							found = true
-							if s.trackPolicy(ctx, runSpace(c)).HidesFromExtensions() {
-								return todoHidden
-							}
-							break
-						}
-					}
-				}
-				if !found {
-					verdict = max(verdict, todoUntold)
-				}
-			}
-			return verdict
-		}
-		bad := s.unshownConversations(ctx, []string{r.Leader})
-		if hidden, unshown := bad[r.Leader]; unshown {
-			if hidden {
-				return todoHidden
-			}
-			s.spaceBackfillWant([]string{r.Leader})
-			verdict = max(verdict, todoUntold)
-		}
-	}
-	return verdict
 }
 
 // todoTakeRefused says whether an extension's token may not take run c of computer mid onto a to-do (PUT

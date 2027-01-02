@@ -26,6 +26,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt/integration"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -379,6 +381,7 @@ func TestArtifactsTwoHubUnifiedWebPublishingAndIdentity(t *testing.T) {
 // memberBusWebPublishHost wires a real webpublishadapt.Port to a member hub's bus.Client
 // and a local mock computer (for source_path reads) that the center hub has NO connection to.
 type memberBusWebPublishHost struct {
+	platform.Base
 	busClient *bus.Client
 	hubClient webpublishadapt.HubClient
 	machineID string
@@ -391,14 +394,14 @@ type memberBusWebPublishHost struct {
 }
 
 func (h *memberBusWebPublishHost) portOptions() []webpublishadapt.Option {
+	if h.Base == nil {
+		h.Base = &platformtest.FakeBase{}
+	}
 	return []webpublishadapt.Option{
 		webpublishadapt.WithAssistantID(func() string { return assistantwire.AssistantID }),
 		webpublishadapt.WithHubClient(func() webpublishadapt.HubClient { return h.hubClient }),
+		webpublishadapt.WithCollaborators(nil, nil, nil, func(context.Context, string) error { return nil }, h.nodeCall),
 	}
-}
-func (h *memberBusWebPublishHost) CanonicalMachine(m string) string { return m }
-func (h *memberBusWebPublishHost) ExecutionMachine(_ context.Context, m, _ string, _ bool) string {
-	return m
 }
 func (h *memberBusWebPublishHost) Session(_ context.Context, _, id string) (proto.Session, bool) {
 	s, ok := h.sessions[id]
@@ -424,14 +427,10 @@ func (h *memberBusWebPublishHost) AgentParentSession(context.Context, string, st
 func (h *memberBusWebPublishHost) ConfirmOutboundOrErr(context.Context, string, string, string, string, string, string, string, json.RawMessage, string) error {
 	return nil
 }
-func (h *memberBusWebPublishHost) ReadViewHTML(context.Context, string, string, string, int64) (string, string, error) {
-	return "", "", errors.New("unused")
-}
 func (h *memberBusWebPublishHost) DeviceList(context.Context) []assistantwire.Device {
 	return []assistantwire.Device{{ID: h.machineID, Name: "Entry Workstation", Online: true}}
 }
-func (h *memberBusWebPublishHost) MachineTrust(context.Context, string) error { return nil }
-func (h *memberBusWebPublishHost) Call(_ context.Context, device, method string, params, out any) error {
+func (h *memberBusWebPublishHost) nodeCall(_ context.Context, device, method string, params, out any) error {
 	if device != h.machineID {
 		return errors.New("unknown device " + device)
 	}
