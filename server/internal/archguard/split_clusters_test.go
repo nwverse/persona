@@ -1789,6 +1789,17 @@ var movedClusters = []struct {
 		"a2aWakeSenderMax", "a2aAssistantWakeAllowed", "a2aCannotDeliverReason",
 		"a2aIsManagedWaitingReason", "a2aReportSuperseded",
 	}},
+	// The sentinel recovery (#43445, #18675): the bounded automatic resume of an Agent whose turn ended on the runtime's
+	// "No response requested." stand-in, with its budget document, its in-flight deliveries and their drain. The root
+	// keeps sentinel_wire.go (the Host and the accessor), which does not match the prefix. The check reads no methods,
+	// so the names are the package-level ones the old file declared.
+	{"assistant", "assistant/task/sentinel", []string{"supervise_sentinel_recovery"}, []string{
+		"sentinelRecoveryKey", "sentinelRecoveryMaxNudgesDefault", "sentinelRecoveryGapDefault",
+		"sentinelNotReadyMostDefault", "sentinelRecoveryPromptMarker", "sentinelRecoveryGap", "sentinelNotReadyMost",
+		"sentinelEpisode", "sentinelRecoveryDoc", "sentinelRecoveryMaxNudges", "sentinelRecoveryCap",
+		"sentinelNudgeDelivery", "sentinelReadyTarget", "firstAgentMachine", "sentinelWorkerUnreadable",
+		"sentinelNotReadyEscalationDetail", "firstAgentSession", "sentinelRecoveryMsgID",
+	}},
 	// Stage 2 PEER-1 (#34788): the stateful node dial/link/pair/tunnel/auth core
 	// converged into the existing hub/federation application package beside task
 	// reads. The root keeps the Hub lifecycle, route registration, store/secrets
