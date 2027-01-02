@@ -324,10 +324,14 @@ def run_stale_cleanup(
     continuation_targets = find_prs_with_open_continuation(open_prs)
     cutoff = now - timedelta(days=config.stale_days)
     candidates: list[int] = []
+    listed_head_by_pr: dict[int, str] = {}
     for pr in open_prs:
         pr_num = pr.get("number")
         if not isinstance(pr_num, int):
             continue
+        listed_head = str(((pr.get("head") or {}).get("sha")) or "")
+        if listed_head:
+            listed_head_by_pr[int(pr_num)] = listed_head
         if str(pr.get("state") or "").lower() != "open" or pr.get("draft"):
             continue
         if config.skip_label and has_label(pr, config.skip_label):
@@ -379,14 +383,20 @@ def run_stale_cleanup(
 
     for pr_number in candidates:
         try:
-            # 1) Live re-read before any write.
+            # 1) Live re-read before any write (also treat a changed head SHA vs. listing as new commit activity).
             live_pr, comments, still_stale, reason = _evaluate_live(pr_number)
-            if not still_stale:
-                log(f"PR #{pr_number} no longer stale on live re-read ({reason}); skipping")
+            live_head_sha = str(((live_pr.get("head") or {}).get("sha")) or "")
+            listed_head_sha = listed_head_by_pr.get(pr_number, "")
+            if not still_stale or (listed_head_sha and live_head_sha and live_head_sha != listed_head_sha):
+                log(
+                    f"PR #{pr_number} no longer stale on live re-read "
+                    f"(stale={still_stale}, head_changed={bool(listed_head_sha and live_head_sha != listed_head_sha)}, "
+                    f"reason={reason}); skipping"
+                )
                 rechecked_active.append(pr_number)
                 continue
 
-            initial_head_sha = str(((live_pr.get("head") or {}).get("sha")) or "")
+            initial_head_sha = live_head_sha
             log(f"Closing stale PR #{pr_number}: {reason} (dry_run={config.dry_run})")
             if not config.dry_run:
                 if not has_label(live_pr, config.stale_label):

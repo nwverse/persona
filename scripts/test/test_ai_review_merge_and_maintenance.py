@@ -432,9 +432,9 @@ class ExactHeadMergeGateTests(unittest.TestCase):
         self.assertIn("CHANGES_REQUESTED", res["reason"])
         self.assertEqual(gh_cr.squash_merges, [])
 
-        # 2) Public gate failure
+        # 2) Public gate failure also revokes pre-existing native auto-merge.
         gh_gate = FakeMergeGitHubClient(
-            pr=make_pr(),
+            pr=make_pr(auto_merge={"enabled_by": {"login": "maintainer"}}),
             check_runs=[
                 {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
                 {"id": 2, "name": "CI required", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
@@ -448,6 +448,8 @@ class ExactHeadMergeGateTests(unittest.TestCase):
         )
         self.assertEqual(res["action"], "blocked")
         self.assertIn("privacy_check", res["reason"])
+        self.assertTrue(res.get("disabled_preexisting_auto_merge"))
+        self.assertEqual(gh_gate.disabled_auto_merges, ["PR_kwDO_fake_101"])
         self.assertEqual(gh_gate.squash_merges, [])
 
         # 3) CI required failed -> neither merge nor enable auto-merge
@@ -923,6 +925,28 @@ class ExactHeadMergeGateTests(unittest.TestCase):
             self.assertFalse(ok_prompts)
             self.assertIn("Q1/Q2/Q3", reason_prompts)
 
+            # Wrapped PR-template question prompts across multiple lines must also fail closed.
+            ok_wrapped, reason_wrapped = ai_review_merge.check_core_admission_metadata(
+                ROOT,
+                base_sha=BASE_SHA,
+                head_sha=HEAD_SHA,
+                pr=make_pr(
+                    labels=["core-change"],
+                    body=(
+                        "Fixes #1\n\n## Why this must change the core\n\n"
+                        "Q1. Why can this neither extend an existing extensions/<id>/ nor ship as a new standalone\n"
+                        "extensions/<id>/ using the existing extension points and scopes?\n"
+                        "Name the missing capability or hard requirement.\n"
+                        "Q2. Why can it not be split into a minimal generic Core seam\n"
+                        "(an experimental single-domain seam is allowed) plus the business logic in an existing or new extensions/<id>/?\n"
+                        "Q3. Confirm the change does not hardcode one channel, one vendor or one vertical workflow\n"
+                        "into Core; name the domain-neutral capability it adds (domain-noun strip test).\n"
+                    ),
+                ),
+            )
+            self.assertFalse(ok_wrapped)
+            self.assertIn("Q1/Q2/Q3", reason_wrapped)
+
             # Complete Q1, Q2, Q3 answers pass.
             ok_good, _ = ai_review_merge.check_core_admission_metadata(
                 ROOT,
@@ -1196,6 +1220,21 @@ class PRMaintenanceTests(unittest.TestCase):
         self.assertEqual(summary2["stale"]["closed"], [44])
         self.assertEqual(summary2["stale"]["rechecked_active"], [43])
         self.assertEqual(gh2.closed_prs, [44])
+
+        # Force-push/reset that changes head SHA to an older commit still counts as live progress.
+        pr_rebased = make_pr(number=45, head_sha=HEAD_SHA, updated_at=old_ts)
+        pr_rebased["created_at"] = old_ts
+        pr_rebased_live = make_pr(number=45, head_sha=OTHER_SHA, updated_at=old_ts)
+        pr_rebased_live["created_at"] = old_ts
+        gh3 = FakeMaintenanceGitHubClient(
+            open_prs=[pr_rebased],
+            live_prs={45: pr_rebased_live},
+            commits_by_sha={OTHER_SHA: {"sha": OTHER_SHA, "commit": {"committer": {"date": old_ts}}}},
+        )
+        summary3 = pr_maintenance.run_maintenance(cfg, now=now, gh_factory=lambda *a, **kw: gh3)
+        self.assertEqual(summary3["stale"]["closed"], [])
+        self.assertEqual(summary3["stale"]["rechecked_active"], [45])
+        self.assertEqual(gh3.closed_prs, [])
 
     def test_main_ci_backfill_supplies_first_parent_base_and_comment_pagination_fails_closed(self):
         tip = "e" * 40

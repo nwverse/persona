@@ -955,12 +955,16 @@ def _strip_known_core_prompt(text: str) -> str:
 
 
 def missing_core_q1_q3_answers(body: str, *, heading: str, placeholder_re: re.Pattern[str]) -> list[str]:
-    """Return which of Q1, Q2, Q3 lack a substantive (non-placeholder, non-prompt) answer under `heading`."""
+    """Return which of Q1, Q2, Q3 lack a substantive (non-placeholder, non-prompt) answer under `heading`.
+
+    Aggregates all lines belonging to each question into one paragraph before stripping known
+    PR-template prompts so line-wrapped copies of the template questions never pass as answers.
+    """
     section_lines = extract_core_change_section_lines(body, heading)
     if not section_lines:
         return ["Q1", "Q2", "Q3"]
 
-    answers: dict[str, list[str]] = {"Q1": [], "Q2": [], "Q3": []}
+    raw_chunks: dict[str, list[str]] = {"Q1": [], "Q2": [], "Q3": []}
     current_q: str | None = None
     q_marker = re.compile(r"^(?:[-*>]\s*)?(?:\*\*|__)?(Q[123])(?:\*\*|__)?(?:\s*[:\-–—.]|\s+|$)(.*)$", re.IGNORECASE)
     for line in section_lines:
@@ -968,22 +972,18 @@ def missing_core_q1_q3_answers(body: str, *, heading: str, placeholder_re: re.Pa
         if match:
             current_q = match.group(1).upper()
             remainder = re.sub(r"^[\s:*_\-–—.]+", "", match.group(2)).strip()
-            cleaned = _strip_known_core_prompt(remainder)
-            if cleaned:
-                answers[current_q].append(cleaned)
+            if remainder:
+                raw_chunks[current_q].append(remainder)
         elif current_q is not None:
-            cleaned = _strip_known_core_prompt(re.sub(r"^[-*>]\s*", "", line).strip())
-            if cleaned:
-                answers[current_q].append(cleaned)
+            cleaned_line = re.sub(r"^[-*>]\s*", "", line).strip()
+            if cleaned_line:
+                raw_chunks[current_q].append(cleaned_line)
 
     missing: list[str] = []
     for q in ("Q1", "Q2", "Q3"):
-        substantive = [
-            part
-            for part in answers[q]
-            if part and not placeholder_re.fullmatch(part)
-        ]
-        if not substantive:
+        combined = " ".join(raw_chunks[q]).strip()
+        stripped = _strip_known_core_prompt(combined)
+        if not stripped or placeholder_re.fullmatch(stripped):
             missing.append(q)
     return missing
 
@@ -1307,6 +1307,27 @@ def run_exact_head_merge(
     gh = gh_factory(config.repo, config.token, api_base=config.api_base)
     pr = gh.get_pull_request(config.pr_number)
 
+    def _revoke_unsafe_preexisting_auto_merge(pr_obj: dict[str, Any], *, reason: str) -> bool:
+        """Disable any pre-existing native auto-merge request when a gate blocks or defers; raise on failure."""
+        if pr_obj.get("auto_merge") is None or config.dry_run:
+            return False
+        pr_node_id = str(pr_obj.get("node_id") or pr.get("node_id") or "")
+        if not pr_node_id:
+            raise MergeGateError(
+                f"PR #{config.pr_number} has unsafe pre-existing auto-merge ({reason}) but missing node_id to disable it"
+            )
+        gh.disable_pull_request_auto_merge(pr_node_id)
+        log(f"Disabled unsafe pre-existing native auto-merge on PR #{config.pr_number}: {reason}")
+        return True
+
+    def _block(pr_obj: dict[str, Any], reason: str, **extra: Any) -> dict[str, Any]:
+        disabled = _revoke_unsafe_preexisting_auto_merge(pr_obj, reason=reason)
+        log(f"Not merging PR #{config.pr_number}: {reason}")
+        payload: dict[str, Any] = {"action": "blocked", "reason": reason, **extra}
+        if disabled:
+            payload["disabled_preexisting_auto_merge"] = True
+        return payload
+
     ok, reason = check_merge_eligibility(
         pr,
         repo=config.repo,
@@ -1314,22 +1335,18 @@ def run_exact_head_merge(
         skip_label=config.skip_label,
     )
     if not ok:
-        log(f"Not merging PR #{config.pr_number}: {reason}")
-        return {"action": "blocked", "reason": reason}
+        return _block(pr, reason)
 
     # Confirm the latest MA Review check run on this exact head actually succeeded.
     check_runs = gh.list_check_runs(config.expected_head_sha)
     ma_ok, ma_reason = evaluate_ma_review_check(check_runs, config.expected_head_sha)
     if not ma_ok:
-        log(f"Not merging PR #{config.pr_number}: {ma_reason}")
-        return {"action": "blocked", "reason": ma_reason}
+        return _block(pr, ma_reason)
 
     # Reject any unresolved CHANGES_REQUESTED review.
     reviews = gh.list_reviews(config.pr_number)
     if has_unresolved_changes_requested(reviews, config.expected_head_sha):
-        reason = f"PR #{config.pr_number} has an unresolved CHANGES_REQUESTED review"
-        log(f"Not merging PR #{config.pr_number}: {reason}")
-        return {"action": "blocked", "reason": reason}
+        return _block(pr, f"PR #{config.pr_number} has an unresolved CHANGES_REQUESTED review")
 
     # Inspect mergeability state before running heavier gates or attempting merge.
     mergeable = pr.get("mergeable")
@@ -1416,8 +1433,7 @@ def run_exact_head_merge(
     )
     if not gates_ok:
         summary = "; ".join(gate_failures)
-        log(f"Public gates blocked PR #{config.pr_number}: {summary}")
-        return {"action": "blocked", "reason": summary, "gate_failures": gate_failures}
+        return _block(pr, summary, gate_failures=gate_failures)
 
     # Re-read PR, base SHA, and reviews immediately before merging / enabling auto-merge (anti-TOCTOU).
     latest_pr = gh.get_pull_request(config.pr_number)
@@ -1428,8 +1444,7 @@ def run_exact_head_merge(
         skip_label=config.skip_label,
     )
     if not ok_again:
-        log(f"TOCTOU recheck blocked PR #{config.pr_number}: {reason_again}")
-        return {"action": "blocked", "reason": reason_again}
+        return _block(latest_pr, reason_again)
 
     # Enforce Persona Core admission metadata (`core-change` label + non-placeholder Q1-Q3 section)
     # on the verified exact-head diff using the trusted default branch's `schema/core-paths.txt`.
@@ -1440,8 +1455,7 @@ def run_exact_head_merge(
         pr=latest_pr,
     )
     if not core_ok:
-        log(f"Core admission blocked PR #{config.pr_number}: {core_reason}")
-        return {"action": "blocked", "reason": core_reason}
+        return _block(latest_pr, core_reason)
 
     # Compare against the live target branch tip (`GET /git/ref/heads/<base_branch>`), not
     # `pr.base.sha`, which GitHub can leave at the PR's opening base after `main` advances.
@@ -1451,22 +1465,20 @@ def run_exact_head_merge(
             f"target branch '{base_branch}' tip moved from {fetched_base_sha[:12]} to {live_base_tip[:12]} "
             "while gates ran; refusing merge without fresh gate verification"
         )
-        log(f"TOCTOU base check blocked PR #{config.pr_number}: {reason}")
-        return {"action": "blocked", "reason": reason}
+        return _block(latest_pr, reason)
 
     latest_reviews = gh.list_reviews(config.pr_number)
     if has_unresolved_changes_requested(latest_reviews, config.expected_head_sha):
-        reason = f"PR #{config.pr_number} received an unresolved CHANGES_REQUESTED review during gate evaluation"
-        log(f"TOCTOU review check blocked PR #{config.pr_number}: {reason}")
-        return {"action": "blocked", "reason": reason}
+        return _block(
+            latest_pr,
+            f"PR #{config.pr_number} received an unresolved CHANGES_REQUESTED review during gate evaluation",
+        )
 
     latest_mergeable_state = str(latest_pr.get("mergeable_state") or mergeable_state).lower()
     if latest_mergeable_state == "dirty" or latest_pr.get("mergeable") is False:
-        reason = f"PR #{config.pr_number} became conflicted during gate evaluation"
-        log(reason)
-        return {"action": "blocked", "reason": reason}
+        return _block(latest_pr, f"PR #{config.pr_number} became conflicted during gate evaluation")
 
-    # Optional dedicated local-runner attestation gate (`persona/local-gate`).
+    # Dedicated local-runner attestation gate (`persona/local-gate`).
     if config.require_local_gate:
         lg_ok, lg_reason = verify_local_gate_attestation(
             gh,
@@ -1474,8 +1486,7 @@ def run_exact_head_merge(
             base_sha=fetched_base_sha,
         )
         if not lg_ok:
-            log(f"Local-gate attestation blocked PR #{config.pr_number}: {lg_reason}")
-            return {"action": "blocked", "reason": lg_reason}
+            return _block(latest_pr, lg_reason)
 
     # Check required CI status checks on exact head.
     latest_check_runs = gh.list_check_runs(config.expected_head_sha)
@@ -1486,9 +1497,7 @@ def run_exact_head_merge(
         config.required_checks,
     )
     if req_state == "failed":
-        reason = f"required checks failed: {json.dumps(req_details)}"
-        log(f"Not merging PR #{config.pr_number}: {reason}")
-        return {"action": "blocked", "reason": reason, "required_checks": req_details}
+        return _block(latest_pr, f"required checks failed: {json.dumps(req_details)}", required_checks=req_details)
 
     def _can_safely_enable_native_auto_merge() -> tuple[bool, str]:
         """Confirm branch ruleset enforces every required check (and local-gate when mandatory) before delegating."""
@@ -1519,19 +1528,6 @@ def run_exact_head_merge(
         except MergeGateError as err:
             log(f"Warning: could not determine changed paths for PR #{config.pr_number}: {err}")
             return None
-
-    def _revoke_unsafe_preexisting_auto_merge(pr_obj: dict[str, Any], *, reason: str) -> bool:
-        """Disable any pre-existing native auto-merge request when delegating is unsafe; raise on failure."""
-        if pr_obj.get("auto_merge") is None or config.dry_run:
-            return False
-        pr_node_id = str(pr_obj.get("node_id") or latest_pr.get("node_id") or "")
-        if not pr_node_id:
-            raise MergeGateError(
-                f"PR #{config.pr_number} has unsafe pre-existing auto-merge ({reason}) but missing node_id to disable it"
-            )
-        gh.disable_pull_request_auto_merge(pr_node_id)
-        log(f"Disabled unsafe pre-existing native auto-merge on PR #{config.pr_number}: {reason}")
-        return True
 
     if req_state == "green" and latest_mergeable_state in ("clean", "has_hooks", "unstable"):
         log(f"All required checks green; executing exact-head squash merge for PR #{config.pr_number}")
