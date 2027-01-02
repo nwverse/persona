@@ -361,7 +361,7 @@ func atspiRoleName(number uint32) string {
 	case 40:
 		return "password text"
 	case 43:
-		return "push button"
+		return "button"
 	case 44:
 		return "radio button"
 	case 45:
@@ -456,26 +456,45 @@ func (o atspiDBusOps) extents(ctx context.Context, ref dbusAccessibleRef) (int, 
 }
 
 var atspiInteractiveRoles = map[string]bool{
-	"push button":     true,
-	"toggle button":   true,
-	"check box":       true,
-	"radio button":    true,
-	"text":            true,
-	"entry":           true,
-	"password text":   true,
-	"combo box":       true,
-	"menu item":       true,
-	"check menu item": true,
-	"radio menu item": true,
-	"page tab":        true,
-	"link":            true,
-	"list item":       true,
-	"tree item":       true,
-	"slider":          true,
-	"spin button":     true,
-	"scroll bar":      true,
-	"table cell":      true,
-	"heading":         true,
+	// Canonical AT-SPI role names and the aliases current GTK4 and ATK bridges return from GetRoleName.
+	"push button":        true,
+	"button":             true,
+	"toggle button":      true,
+	"check box":          true,
+	"checkbox":           true,
+	"radio button":       true,
+	"radio":              true,
+	"switch":             true,
+	"text":               true,
+	"text box":           true,
+	"entry":              true,
+	"input":              true,
+	"search box":         true,
+	"password text":      true,
+	"password":           true,
+	"combo box":          true,
+	"menu item":          true,
+	"menu item checkbox": true,
+	"menu item radio":    true,
+	"check menu item":    true,
+	"radio menu item":    true,
+	"page tab":           true,
+	"tab":                true,
+	"link":               true,
+	"list item":          true,
+	"tree item":          true,
+	"slider":             true,
+	"spin button":        true,
+	"scroll bar":         true,
+	"table cell":         true,
+	"cell":               true,
+	"grid cell":          true,
+	"option":             true,
+	"heading":            true,
+}
+
+func atspiRoleInteractive(role string) bool {
+	return atspiInteractiveRoles[strings.ToLower(strings.TrimSpace(role))]
 }
 
 func readATSPITree(ctx context.Context, conn *dbus.Conn, target target) (treeSnapshot, error) {
@@ -593,7 +612,7 @@ func readATSPINode(ctx context.Context, conn *dbus.Conn, ref dbusAccessibleRef, 
 		}
 		children = append(children, nodes...)
 	}
-	if role == "" || !atspiInteractiveRoles[role] {
+	if role == "" || !atspiRoleInteractive(role) {
 		return children, nil
 	}
 	enabled := len(state) == 0 || atspiStateBit(state, 8)
@@ -665,7 +684,7 @@ func readATSPIScreen(ctx context.Context, ops atspiScreenOps) (screenSnapshot, e
 				return screenSnapshot{}, errors.New("accessibility window has no role")
 			}
 			switch frameRole {
-			case "frame", "window", "dialog", "alert", "file chooser":
+			case "frame", "window", "dialog", "alert", "alert dialog", "file chooser":
 			default:
 				continue
 			}

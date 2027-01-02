@@ -242,7 +242,7 @@ func TestATSPIRoleNameMappingUsesRealEnumValues(t *testing.T) {
 		37: "page tab",
 		39: "panel",
 		40: "password text",
-		43: "push button",
+		43: "button",
 		44: "radio button",
 		45: "radio menu item",
 		48: "scroll bar",
@@ -265,6 +265,25 @@ func TestATSPIRoleNameMappingUsesRealEnumValues(t *testing.T) {
 	}
 	if got := atspiRoleName(999); got != "" {
 		t.Errorf("atspiRoleName(999) = %q, want empty", got)
+	}
+}
+
+func TestATSPIRoleInteractiveAliases(t *testing.T) {
+	for _, role := range []string{
+		"button", "push button", "toggle button", "checkbox", "check box", "radio", "radio button",
+		"menu item", "menu item checkbox", "menu item radio", "check menu item", "radio menu item",
+		"text", "text box", "entry", "input", "search box", "password text", "password", "combo box",
+		"tab", "page tab", "switch", "link", "list item", "tree item", "slider", "spin button",
+		"scroll bar", "table cell", "cell", "grid cell", "option", "heading",
+	} {
+		if !atspiRoleInteractive(role) {
+			t.Errorf("atspiRoleInteractive(%q) = false, want true", role)
+		}
+	}
+	for _, role := range []string{"", "label", "panel", "frame", "window", "application"} {
+		if atspiRoleInteractive(role) {
+			t.Errorf("atspiRoleInteractive(%q) = true, want false", role)
+		}
 	}
 }
 
