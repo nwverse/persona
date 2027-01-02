@@ -283,7 +283,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
 		t.Continues, t.ContinuesWhy = strings.TrimSpace(t.Continues), clip(oneLine(t.ContinuesWhy), 300)
-		t.LauncherDefaultModel, t.StartPermission, t.PermissionSource, t.ExecutionDecisionID = false, "", "", ""
+		t.LauncherDefaultModel, t.StartPermission, t.PlanOnly, t.PermissionSource, t.ExecutionDecisionID = false, "", false, "", ""
 		t.PermissionConfirmation, t.PermissionDeferred, t.NativePermission, t.RetryFromAgent, t.RetryFromAllowAll = nil, false, "", "", false
 		t.normalizeReadonlyPermission()
 		if _, err := s.previewRolePlan(ctx, *t); err != nil {
@@ -786,7 +786,8 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	step := planOwnerStep(p.Tasks)
 	hardGate := gates.OwnerStartHardGate(confirmOutbound, step != "", standingRevoked,
 		scope == nil && hasWritable && turnProv == schedule.TurnUnknown,
-		slices.ContainsFunc(p.Tasks, func(task PlanTask) bool { return task.continuationNeedsOwner(orchestrates) }))
+		slices.ContainsFunc(p.Tasks, func(task PlanTask) bool { return task.continuationNeedsOwner(orchestrates) }),
+		scope == nil && slices.ContainsFunc(p.Tasks, func(task PlanTask) bool { return s.needsOwnerToRead(ctx, sessionID, task) }))
 	readonlyChange := slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.ReadonlyScopeChange })
 	needsOwner := hardGate || readonlyChange
 	var autoStartReasons []string
@@ -1010,9 +1011,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			fmt.Fprintf(&b, "- %s: automatic dispatch failed (%s) on %s: %s\n", t.Title, reason, t.Machine, t.Error)
 		} else if t.Queue != nil {
 			b.WriteString(s.queuedPlanReceipt(t))
-			fmt.Fprintf(&b, " Automatic release: %s; todo %s on %s.%s\n", reason, t.TodoID, t.Machine, s.models().EchoTask(ctx, t.Resolved, t.Permission, t.Readonly, t.preservePermission))
+			fmt.Fprintf(&b, " Automatic release: %s; todo %s on %s.%s\n", reason, t.TodoID, t.Machine, s.models().EchoTask(ctx, t.Resolved, map[bool]string{true: proto.ModePlan, false: t.Permission}[t.PlanOnly], t.Readonly, t.preservePermission || t.PlanOnly))
 		} else {
-			fmt.Fprintf(&b, "- %s: automatic start initiated (%s) → todo %s on %s (dispatching)%s\n", t.Title, reason, t.TodoID, t.Machine, s.models().EchoTask(ctx, t.Resolved, t.Permission, t.Readonly, t.preservePermission))
+			fmt.Fprintf(&b, "- %s: automatic start initiated (%s) → todo %s on %s (dispatching)%s\n", t.Title, reason, t.TodoID, t.Machine, s.models().EchoTask(ctx, t.Resolved, map[bool]string{true: proto.ModePlan, false: t.Permission}[t.PlanOnly], t.Readonly, t.preservePermission || t.PlanOnly))
 		}
 		if todo, ok := s.book().Now(t.TodoID); t.Error == "" && ok && todo.Supervision != nil {
 			supervisor = todo.Supervision.Supervisor

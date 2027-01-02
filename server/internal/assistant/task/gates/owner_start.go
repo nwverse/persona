@@ -4,12 +4,13 @@ import "github.com/nwverse/persona/server/internal/i18n"
 
 // OwnerStartHardGate reports whether a plan must wait for the owner's Start card. Each argument is one term of the
 // plan-level predicate: an outbound confirmation, a continuation owner step, a standing authorization revoked for a
-// target directory, a writable scope whose turn provenance is unknown, or a task that needs an owner continuation.
+// target directory, a writable scope whose turn provenance is unknown, a task that needs an owner continuation, or one
+// that reads for an untrusted source on an Agent that cannot start in plan.
 // A request gate is not itself an owner-Start reason: gated tasks wait in their own queue and start once prerequisites
 // pass; continuation owner steps still gate.
-func OwnerStartHardGate(confirmOutbound, ownerStep, standingRevoked, writableUnknownTurn, continuationOwnerStep bool) bool {
+func OwnerStartHardGate(confirmOutbound, ownerStep, standingRevoked, writableUnknownTurn, continuationOwnerStep, untrustedReader bool) bool {
 	return confirmOutbound || ownerStep || standingRevoked ||
-		writableUnknownTurn || continuationOwnerStep
+		writableUnknownTurn || continuationOwnerStep || untrustedReader
 }
 
 // RequestGateStartAllowed reports whether a gated request may start without the owner's Start. The owner's POST and an

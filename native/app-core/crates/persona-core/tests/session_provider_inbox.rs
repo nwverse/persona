@@ -472,6 +472,51 @@ fn retained_visibility_is_independent_for_each_source_and_choices_keep_order() {
 }
 
 #[test]
+fn borrowed_choices_preserve_joined_keys_and_fallback_on_open_rows() {
+    for label in ["tag", "\0", "part\0two", "🦀"] {
+        let joined = format!("b\0{label}");
+        for reverse in [false, true] {
+            let mut rows = vec![
+                json!({"source":" a\0b ", "source_label":label, "name":" first "}),
+                json!({"source":"a", "source_label":joined, "name":" second "}),
+            ];
+            if reverse {
+                rows.reverse();
+            }
+            let expected = run("options", json!({"source_options":rows}));
+            assert_eq!(expected.as_array().unwrap().len(), 1);
+            assert_eq!(expected[0]["display_label"], if reverse { "second" } else { "first" });
+            rows[0]["extra"] = json!([false]);
+            rows.push(json!({"source":7}));
+            assert_eq!(run("options", json!({"source_options":rows})), expected);
+        }
+    }
+    let raw = r#"{"operation":"options","input":{"source_options":[{"source":"a","name":"old","name":7}]}}"#;
+    assert_eq!(
+        inbox_sources::project_json(raw).unwrap(),
+        r#"[{"source":"a","source_label":"","name":"","display_label":"a"}]"#
+    );
+}
+
+#[test]
+fn copied_models_and_errors_decode_escaped_and_literal_fields_identically() {
+    let provider = r#"{"operation":"encode","input":{"provider":{"name":"example","source":"persona","kind":"api","api":"chat","base_url":"https://example.invalid","models":[{"id":"first","name":"First"},{"id":"second"}]}}}"#;
+    let error = r#"{"operation":"errors","input":{"target":{"machine_id":"m","session_id":"s"},"status":404,"body":"missing"}}"#;
+    for (project, input, from, to) in [
+        (
+            provider_import_link::project_json as Project,
+            provider,
+            "first",
+            r"f\u0069rst",
+        ),
+        (provider_import_link::project_json, provider, "First", r"\u0046irst"),
+        (session_info::project_json, error, "missing", r"miss\u0069ng"),
+    ] {
+        assert_eq!(project(input).unwrap(), project(&input.replace(from, to)).unwrap());
+    }
+}
+
+#[test]
 fn invalid_envelopes_are_not_business_refusals() {
     for op in ["detail", "errors", "server", "encode", "links", "presence", "options"] {
         for input in ["[]", "{}", "null", "{", "{}{}", "true"] {

@@ -132,7 +132,16 @@ final class AssistantDomainStore {
     /// Outside reporting directions by opaque direction id (#8236).
     var outsideDirections: [String: DirectionTree.Direction] = [:]
     /// The hub's direction tree (#4352, `GET /api/v1/assistant/directions/tree`).
-    var directionTree: DirectionTree?
+    var directionTree: DirectionTree? {
+        didSet {
+            if directionTree != oldValue {
+                directionTreeRevision &+= 1
+            }
+        }
+    }
+    /// Bumped whenever `directionTree` is replaced or cleared; views derive per-direction indexes from it once
+    /// per projection change instead of mapping tasks in `body` (P4).
+    var directionTreeRevision = 0
     /// Bumped whenever another page hands the user to a Persona conversation (`askPersona`).
     var assistantReveal = 0
     /// Bumped when the current assistant really changes.

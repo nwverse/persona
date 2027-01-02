@@ -7,7 +7,7 @@ One Rust library under the iOS, Android and HarmonyOS clients' native UIs. Desig
 
 | Crate | What it is |
 | --- | --- |
-| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `injected` / `star_prompt` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `reply_language` / `look_colors` / `navigation` / `usage_windows` / `agent_names` / `todo_counts` / `pref_scope` / `file_types` / `recents` / `agent_bots` / `attention`, `forward` / `time_rule` / `input_clip` / `rewind_edit`, `graph_layout` / `minutes_wait` / `prompt_cache`, `bot_sessions` / `passed_up_cards` / `chat_export`, `due_groups` / `attention_decay` / `screen_input`, `approval_policy` / `screen_link` / `screen_video`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
+| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `injected` / `star_prompt` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `reply_language` / `look_colors` / `navigation` / `usage_windows` / `agent_names` / `todo_counts` / `pref_scope` / `file_types` / `recents` / `agent_bots` / `attention`, `forward` / `time_rule` / `input_clip` / `rewind_edit`, `graph_layout` / `minutes_wait` / `prompt_cache`, `bot_sessions` / `passed_up_cards` / `chat_export`, `due_groups` / `attention_decay` / `screen_input`, `approval_policy` / `screen_link` / `screen_video`, `todo_writes` / `comments` / `map_tiles`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
 | `persona-core-runtime` | Runs `persona-core` on one worker thread. `dispatch` is lock-free on the caller: it pushes an encoded action onto the worker's channel, with the pending count and stop flag in atomics. The worker applies actions, sends requests to the client and builds each chat's patch. `changed` wakes the client once per batch, and the client pulls the patch with `drain`. `wire` holds every type that crosses the boundary. |
 | `persona-core-ffi` | The entry points, built as `libpersona_core`: C functions for Swift (`include/persona_core.h`) and JNI functions for Android's `persona.core.rustcore.NativeBridge`. Each catches panics and returns its failure value. The JNI dispatch moves the action bytes into the worker's channel without a second copy. |
 | `persona-core-ohos` | HarmonyOS's single NAPI library. Its default host build tests the close-safe runtime registry and all shared fixtures; the `ohos` feature adds ohos-rs's NAPI entry points and thread-safe callbacks, supplied by the device runtime. |
@@ -148,6 +148,7 @@ emulator results never fill the physical-device column.
 | `graph_layout` / `minutes_wait` / `prompt_cache` | [19 layouts](../../spec/fixtures/graph-layout/README.md), [17 lines](../../spec/fixtures/minutes-wait/README.md) and [6 estimates](../../spec/fixtures/prompt-cache/README.md), bounded matrices and refusals | All 42 under CheckJNI, debug/test only | All 42, independent C11 client | | All 42 through the helper and optional hooks | Compile and declaration checks only | Android Debug compares layouts; HarmonyOS reuses validated wait lines (#52981) | No device run |
 | `session_info` / `provider_import_link` / `inbox_sources` | [53 session decisions](../../spec/fixtures/session-info/README.md), [61 link cases](../../spec/fixtures/provider-import-link/README.md), [six visibility decisions](../../spec/fixtures/inbox-sources/presence.json), [one options list](../../spec/fixtures/inbox-sources/options.json) and bounded matrices | All 121 under CheckJNI, host/debug only | All 121, independent C11 client | | All 121 through the helper and optional hooks | Compile and declaration checks only | Android Debug compares session replies and Inbox presence; HarmonyOS reuses validated presence and choices (#52981) | No device run |
 | `bot_sessions` / `passed_up_cards` / `chat_export` | [30 rows](../../spec/fixtures/bot-sessions/README.md), [13 trays](../../spec/fixtures/passed-up-cards/README.md), [5 documents](../../spec/fixtures/chat-export/README.md), bounded matrices and refusals | All 48 under CheckJNI, plus Kotlin readers | All 48, independent C11 client | | All 48 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52945) | No device run |
+| `todo_writes` / `comments` / `map_tiles` | [24 replies and three settlements](../../spec/fixtures/todo-writes/README.md), [14 comment blocks](../../spec/fixtures/comments/README.md), [nine descriptors and 11 coordinates](../../spec/fixtures/map-tiles/README.md) and bounded matrices | All 61 under CheckJNI, host/debug only | All 61, independent C11 client | | All 61 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52982) | No device run |
 | `navigation` / `usage_windows` / `agent_names` | [Five catalogs](../../spec/fixtures/navigation/README.md), both alias spellings, four accounts and ten product names, bounded matrices | All fixtures under CheckJNI, debug/test only | All fixtures, independent C11 client | | All fixtures through the helper and registered hooks | Compile and declaration checks only | No production reader switch (#52648) | No device run |
 | `due_groups` / `attention_decay` / `screen_input` | [Nine lists](../../spec/fixtures/due-groups/cases.json), [four windows](../../spec/fixtures/attention-decay/cases.json), [11 policies](../../spec/fixtures/attention-decay-policy/cases.json), [15 records](../../spec/fixtures/screen-input/README.md) and bounded matrices | All 93 results under CheckJNI, host/debug only | All 93, independent C11 client | | All 93 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#52866) | No device run |
 | `approval_policy` / `screen_link` / `screen_video` | [80 approval cells](../../spec/fixtures/approval/README.md), [17 link](../../spec/fixtures/screen-link/README.md) and [20 video](../../spec/fixtures/screen-video/README.md) frames, bounds and malformed records | All 117 under CheckJNI, host/debug only | All 117, independent C11 client | | All 117 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#53038) | No device run |
@@ -1214,6 +1215,43 @@ android/gradlew -p android -PpersonaChatExportTrace="$trace_dir/exports.json" :s
   --tests '*SpaceProWave39TranscriptMutationsTest.canonicalChatExport*'
 ```
 
+## To-do write receipts, comment blocks and map tiles (#52982)
+
+For native maintainers comparing existing contracts off the UI thread. The [ordered names](tests/todo_comments_map_manifest.json)
+and [adapter](tests/todo_comments_map_cases.py) only repackage the original cases. Each call takes `{operation, input}`
+(up to 512 KiB of UTF-8). Invalid requests return empty bytes in C, a non-null empty string in JNI or a NAPI error.
+JSON `null` is a successful result. Each optional ArkTS reader runs its supplied TypeScript fallback once if the symbol
+is missing, a call fails or the decoder rejects the result. No live reader changes. Android Release excludes the six
+C and JNI replay symbols.
+
+- `todo_writes`: `outcome` takes `route` (`message` or `answer`), `op_id` from the header, and the manager's `status`,
+  `code?`, `delivered?` and `recorded?`. The fixture's manager fields are **inputs**, just as in the hub test. Never
+  infer them from a scene name. The result separates the final `state`, logical `receipt` and `retention` (keep or
+  forget the ID). An empty ID has no receipt (`null`). A successful handoff is delivered; only a pending 2xx with a
+  matching manager and reference can settle later. `settle` takes that `write`, `todo_id`, `manager`, `delivery_ref`
+  and ordered `events` (`role`, `manager`, `ref`, `delivered`, `handed?`). `settled_at` is the zero-based index of
+  the first applicable event. This does not authorize a write or replace the hub's digest, claim, storage or retry.
+- `comments`: `write` and `read` take the [shared draft and message shapes](../../spec/fixtures/comments/README.md).
+  Clamp notes at 4,000 UTF-16 units before trimming. A quoted blank separates a note from the selection. A bare blank
+  separates blocks; the next plain quote stays in the rest. Preserve the typed body on write, trim the rest on read.
+  No leading block returns `null`. Web-only attachments and Markdown anchor metadata are outside this shared model.
+- `map_tiles`: `descriptor` takes `config`, `lang` and the host's `defaults` (`url`, `en`, `ja`, `zh-Hans`). The
+  manager owns the default template and translations. Distinguish no section from an explicitly blank or refused
+  template. Reproduce the version from the trimmed source, coordinate system and zooms, not the attribution. Never
+  log the offline source or open it. `read_base` accepts `{map_tiles}` with the hub reply alone. Only a supported
+  hub path yields a base map. A zero upper zoom is a default in configuration and an actual limit in the reply.
+  `is_shifted`, `gcj02` and `from_gcj02` take `{lat, lon}` in degrees. Exclusions win on shared rectangle edges.
+
+The [optional differential](tests/todo_comments_map_differential.mjs) compares production readers using Go test
+layers, a test-only Kotlin source set and Web modules loaded without a browser. It checks manager notifications
+against the actual hub bus handler and passes the observed final state to Android both before and after tracking.
+From `native/app-core` with Go, JDK 21, the Android SDK, Node.js 24, Python 3 and the locked Web dependencies:
+
+```sh
+cargo build --locked -p persona-core-ohos --example host_replay
+PERSONA_CORE_HOST_REPLAY="$PWD/target/debug/examples/host_replay" node --test tests/todo_comments_map_differential.mjs
+```
+
 ## Filed counts, preference scope and file types (#52668)
 
 For native maintainers checking existing contracts offline. These synchronous replays belong off the UI thread.
@@ -1747,6 +1785,8 @@ and 54 pastes, `persona_core_project_inbox_sources` for six presence cases and o
 `persona_core_project_screen_input` for 24 results,
 `persona_core_project_approval_policy` for 80 cells, `persona_core_project_screen_link` for 17 frames and
 `persona_core_project_screen_video` for 20 frames, with both codecs checked in both directions,
+`persona_core_project_todo_writes` for 24 replies and three settlements, `persona_core_project_comments` for
+14 message cases, `persona_core_project_map_tiles` for nine sources and 11 points,
 `persona_core_project_navigation` for five catalogs and both saved spellings, `persona_core_project_usage_windows`
 for the four account decisions and their visible windows, `persona_core_project_agent_names` for ten singles and three batches,
 `persona_core_project_todo_counts` for 11 lists, `persona_core_project_pref_scope` for nine snapshots and both reports,
@@ -2108,7 +2148,7 @@ see [Android comparisons and HarmonyOS consumers](#android-comparisons-and-harmo
 
 ## Release hot paths on a Linux host
 
-From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs fifteen ignored tests serially with
+From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs eighteen ignored tests serially with
 `cargo test --locked --offline --release`. Populate the pinned toolchain and Cargo cache first (on a fresh connected
 host, run `cargo fetch --locked` in `native/app-core`). No new crate, runtime instrumentation or CI time limit is
 required. Set `PERSONA_BENCH_RAW=1` for the per-iteration nanoseconds as well as the summary. Compare builds on the
@@ -2261,6 +2301,54 @@ Count hidden nodes on the unpruned adjacency before reusing it for layout. A his
 only the prefix index, before inserting the selected suffix. See the PR linked to #52970 for the fixed-CPU
 results, including earlier rows and the separate C11 runs through the dynamic libraries.
 
+### Native reader replays (#53046)
+
+For maintainers of the native clients. `reader_hotpaths` uses [the same 27 batches](tests/hotpath_readers.py)
+for direct Rust `project_json`, the UTF-8 byte codec, the string codec and a separately linked C11 client.
+The string codec and direct Rust intentionally measure the same work in different builds. They do not include
+NAPI, JNI or a device. The Rust test also measures `PixelScroll` on 256 binary records in each direction and
+`boundary_wait_ms` on nine scalar inputs. One sample is an entire named batch, including dropping results.
+
+- Session detail, HTTP errors, hub decisions and a wide pending switch; link parsing, copying and model fallback;
+  Inbox presence and ordered choices with 512 rows and 256 distinct keys.
+- Bot and plain rows (one call per session), 512 cards folded across 256 sessions with mutes, Markdown documents,
+  128 tool calls with results and Unicode text on both sides of the 4,000-scalar limit.
+- Local day boundaries and client lists, waits, a 512-item spring transition, policy decisions, 2,048 events
+  spanning both ends of the 30-day window, and scroll records including refusals, signed zero and reserved bytes.
+
+Use the Cargo executables below with `reader_hotpaths` in place of `hotpaths` (omit the runtime) for these
+84 Rust rows only. For first use, run each integration binary twice more in new processes, setting
+`PERSONA_BENCH_COLD=time` and then `PERSONA_BENCH_COLD=count`. This measures just the first request per
+reader, before preflight, not process start or cold disk. Keep these nine single observations per process
+separate from the warm distributions. Use Python 3.10+ and a time zone database. On Linux with glibc, from
+`native/app-core`, use a distinct absolute `CARGO_TARGET_DIR` per revision for the following additional runs:
+
+```sh
+cargo build --locked --offline --release -p persona-core-ffi
+cargo build --locked --offline --release -p persona-core-ohos --example host_replay
+lib="$CARGO_TARGET_DIR/release"
+python3 -I tests/hotpath_readers.py > "$lib/readers.tsv"
+for mode in time count; do
+    flag=
+    if [ "$mode" = count ]; then flag=-DCOUNT_ALLOC; fi
+    cc -O3 -std=c11 -Wall -Wextra -Werror -pedantic $flag -Icrates/persona-core-ffi/include \
+        tests/hotpath_readers.c -L"$lib" -Wl,-rpath,'$ORIGIN' -lpersona_core -o "$lib/c11-$mode" || exit 1
+done
+ldd "$lib/c11-time"
+# In each alternating run, pin both executables to the same CPU as Rust.
+for mode in time count; do taskset -c "$cpu" "$lib/c11-$mode" < "$lib/readers.tsv" || exit 1; done
+```
+
+C includes the exported call and `persona_core_bytes_free`. Only the separate counting executable interposes
+glibc `malloc`, `calloc`, `realloc` and `posix_memalign`; `alloc` reports totals divided by the sample count
+at analysis time. `cold_ns` and `cold_alloc` precede each reader's first warm-up. Compare identical input files,
+use all raw warm samples for nearest-rank p50 and p95, and average allocation passes separately. To check both
+Rust `host_replay` binaries and their C11 clients, pass the two trusted `release` directories to
+`python3 -I tests/hotpath_reader_diff.py "$before" "$after"`. The script compares bytes before parsing,
+checks all 262 expanded fixture answers, then the measured batches, 4,096 generated requests per reader
+(seed 53046) and mutations including duplicate keys and every single-byte scroll substitution. Keep all inputs
+synthetic. Do not capture or print real provider links.
+
 ### Reproducing the paired host measurements
 
 Use two clean trees with the same lockfile and features. The optional `--no-run` flag emits Cargo JSON so an
@@ -2282,7 +2370,7 @@ while IFS= read -r binary; do
 done < "$out/binaries"
 ```
 
-Collect all fifteen tests and 175 rows per run. Alternate A/B and B/A three times; do not include initial profiling runs. Pool each case's
+Collect all eighteen tests and 259 rows per run. Alternate A/B and B/A three times; do not include initial profiling runs. Pool each case's
 nanoseconds across six runs per build and take rank `ceil(n * p / 100)` for p50 and p99, without trimming.
 Average the corresponding six allocation passes separately. Neither a CI timing gate nor a device latency estimate.
 

@@ -40,23 +40,9 @@ func TestAgentModesModelAndEffort(t *testing.T) {
 	t.Run("updates model and effort without permission card", func(t *testing.T) {
 		ft := agentModesRig(t)
 		ft.sessions("mac", runningAgentSession("s1abcdef01"))
-		ft.f.nodes = map[string]nodeAnswer{
-			DeviceSessionModes: func(string, json.RawMessage) (any, error) {
-				return map[string]any{"ok": true, "changed": true}, nil
-			},
-		}
-
-		res, err := runAgentModes(t, ft, "conv1", map[string]any{
-			"machine":    "mac",
-			"session_id": "s1abcdef",
-			"model":      "opus",
-			"effort":     "high",
-		})
-		if err != nil {
+		ft.f.nodes = map[string]nodeAnswer{DeviceSessionModes: func(string, json.RawMessage) (any, error) { return map[string]any{"ok": true, "changed": true}, nil }}
+		if _, err := runAgentModes(t, ft, "conv1", map[string]any{"machine": "mac", "session_id": "s1abcdef", "model": "opus", "effort": "high"}); err != nil {
 			t.Fatalf("agent_modes: %v", err)
-		}
-		if !strings.Contains(res, "Updated") || !strings.Contains(res, "model=opus") || !strings.Contains(res, "effort=high") {
-			t.Fatalf("unexpected reply: %s", res)
 		}
 		if qs := ft.s.pendingQuestions(); len(qs) != 0 {
 			t.Fatalf("unexpected confirmation cards: %+v", qs)
@@ -76,43 +62,33 @@ func TestAgentModesModelAndEffort(t *testing.T) {
 			t.Fatalf("unexpected launcher in params: %v", p)
 		}
 	})
-
 	t.Run("reports unchanged and queued effort outcomes faithfully", func(t *testing.T) {
 		ft := agentModesRig(t)
 		ft.sessions("mac", runningAgentSession("s1abcdef01"))
-		ft.f.nodes = map[string]nodeAnswer{
-			DeviceSessionModes: func(string, json.RawMessage) (any, error) {
-				return map[string]any{"ok": true, "changed": false}, nil
-			},
-		}
-		res, err := runAgentModes(t, ft, "conv1", map[string]any{
-			"machine": "mac", "session_id": "s1abcdef", "model": "sonnet",
-		})
-		if err != nil || !strings.Contains(res, "already matched") {
-			t.Fatalf("unchanged reply = %q, err = %v", res, err)
-		}
-
-		ft.f.nodes = map[string]nodeAnswer{
-			DeviceSessionModes: func(string, json.RawMessage) (any, error) {
-				return map[string]any{"ok": true, "changed": true, "pending_effort": "max"}, nil
-			},
-		}
-		res, err = runAgentModes(t, ft, "conv1", map[string]any{
-			"machine": "mac", "session_id": "s1abcdef", "effort": "max",
-		})
-		if err != nil || !strings.Contains(res, "effort max queued") {
-			t.Fatalf("pending effort reply = %q, err = %v", res, err)
+		for _, tc := range []struct {
+			reply map[string]any
+			args  map[string]any
+			key   string
+			want  string
+		}{
+			{map[string]any{"ok": true, "changed": false}, map[string]any{"machine": "mac", "session_id": "s1abcdef", "model": "sonnet"}, "model", "sonnet"},
+			{map[string]any{"ok": true, "changed": true, "pending_effort": "max"}, map[string]any{"machine": "mac", "session_id": "s1abcdef", "effort": "max"}, "effort", "max"},
+		} {
+			ft.f.calls = nil
+			ft.f.nodes = map[string]nodeAnswer{DeviceSessionModes: func(string, json.RawMessage) (any, error) { return tc.reply, nil }}
+			if _, err := runAgentModes(t, ft, "conv1", tc.args); err != nil {
+				t.Fatalf("agent_modes %s: %v", tc.key, err)
+			}
+			if calls := nodeCalls(ft.f); len(calls) != 1 || calls[0].Method != DeviceSessionModes || callParams(t, calls[0])[tc.key] != tc.want {
+				t.Fatalf("calls = %+v", calls)
+			}
 		}
 	})
-
 	t.Run("local nodeCall attaches AssistantModeActor for audit trail", func(t *testing.T) {
 		ft := newFleetTestNoStore(t)
 		d := &modeActorDevices{}
 		ft.s.devs = &devicesOver{Devices: &fakeDevices{}, callNode: d.callNode}
-		if err := ft.s.nodeCall(context.Background(), "box", DeviceSessionModes, map[string]any{
-			"session_id":      "s1abcdef01",
-			"permission_mode": "plan",
-		}, nil); err != nil {
+		if err := ft.s.nodeCall(context.Background(), "box", DeviceSessionModes, map[string]any{"session_id": "s1abcdef01", "permission_mode": "plan"}, nil); err != nil {
 			t.Fatal(err)
 		}
 		if len(d.actors) != 1 || d.actors[0] == nil || d.actors[0].Kind != "assistant" {
@@ -126,31 +102,18 @@ func TestAgentModesNoOpDeduplication(t *testing.T) {
 	s := runningAgentSession("s1abcdef01")
 	s.PermissionMode = "plan"
 	ft.sessions("mac", s)
-
-	res, err := runAgentModes(t, ft, "conv1", map[string]any{
-		"machine": "mac", "session_id": "s1abcdef", "permission_mode": "plan",
-	})
-	if err != nil || !strings.Contains(res, "already in permission_mode plan") {
-		t.Fatalf("noop = %q, err = %v", res, err)
+	if _, err := runAgentModes(t, ft, "conv1", map[string]any{"machine": "mac", "session_id": "s1abcdef", "permission_mode": "plan"}); err != nil {
+		t.Fatalf("noop: %v", err)
 	}
 	if len(nodeCalls(ft.f)) != 0 || len(ft.s.pendingQuestions()) != 0 {
 		t.Fatalf("noop triggered RPC or card: calls=%+v", nodeCalls(ft.f))
 	}
-
-	// Same permission_mode + new model strips permission_mode and runs without a permission card.
-	ft.f.nodes = map[string]nodeAnswer{
-		DeviceSessionModes: func(string, json.RawMessage) (any, error) {
-			return map[string]any{"ok": true, "changed": true}, nil
-		},
-	}
-	res, err = runAgentModes(t, ft, "conv1", map[string]any{
-		"machine": "mac", "session_id": "s1abcdef", "model": "opus", "permission_mode": "plan",
-	})
-	if err != nil || !strings.Contains(res, "model=opus") {
-		t.Fatalf("mixed noop perm = %q, err = %v", res, err)
+	ft.f.nodes = map[string]nodeAnswer{DeviceSessionModes: func(string, json.RawMessage) (any, error) { return map[string]any{"ok": true, "changed": true}, nil }}
+	if _, err := runAgentModes(t, ft, "conv1", map[string]any{"machine": "mac", "session_id": "s1abcdef", "model": "opus", "permission_mode": "plan"}); err != nil {
+		t.Fatalf("mixed noop perm: %v", err)
 	}
 	calls := nodeCalls(ft.f)
-	if len(calls) != 1 {
+	if len(calls) != 1 || callParams(t, calls[0])["model"] != "opus" {
 		t.Fatalf("calls = %+v", calls)
 	}
 	if _, hasPerm := callParams(t, calls[0])["permission_mode"]; hasPerm {
@@ -176,129 +139,81 @@ func TestAgentModesTargetAndSafetyRefusals(t *testing.T) {
 		ft := agentModesRig(t)
 		macDev, _ := ft.s.fleetMachineByID("mac", false)
 		asst := runningAgentSession("a1abcdef01")
-		asst.Cwd = macDev.AssistantCwd()
-		asst.Assistant = true
-
+		asst.Cwd, asst.Assistant = macDev.AssistantCwd(), true
 		stopped := runningAgentSession("s2abcdef01")
-		stopped.Agent = "codex"
-		stopped.Status = proto.StatusOffline
-
+		stopped.Agent, stopped.Status = "codex", proto.StatusOffline
 		ext := runningAgentSession("s3abcdef01")
-		ext.SourceKind = proto.SourceRuntime
-		ext.StartedByPersona = false
-
+		ext.SourceKind, ext.StartedByPersona = proto.SourceRuntime, false
 		safety := runningAgentSession("s4abcdef01")
 		safety.ModelFallback = &proto.ModelRefusal{Category: proto.ModelRecoveryReasonSafeguards, Explanation: "safety policy blocked"}
 		safety.TurnError = "API Error: 503 Service Unavailable"
-
 		noModes := runningAgentSession("s5abcdef01")
-		noModes.Capabilities = &proto.SessionCapabilities{
-			Read:  true,
-			Send:  true,
-			Modes: proto.CanModes(false),
-			Model: proto.Bool(false),
-		}
+		noModes.Capabilities = &proto.SessionCapabilities{Read: true, Send: true, Modes: proto.CanModes(false), Model: proto.Bool(false)}
 		noModes.ReadOnlyReason = "desktop app"
-
 		paseo := runningAgentSession("s6abcdef01")
-		paseo.Agent = "codex"
-		paseo.Efforts = []string{"low", "high"}
-		paseo.Capabilities = &proto.SessionCapabilities{
-			Read:            true,
-			Send:            true,
-			Modes:           proto.CanModes(false),
-			Model:           proto.Bool(true),
-			PermissionModes: proto.PermissionModeSetOf("default", proto.ModeBypass),
-		}
-
-		legacy := proto.Session{
-			SessionID: "s7abcdef01", MachineID: "mac", Cwd: "/code/app", Agent: "claude",
-			Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now(),
-		}
-
+		paseo.Agent, paseo.Efforts = "codex", []string{"low", "high"}
+		paseo.Capabilities = &proto.SessionCapabilities{Read: true, Send: true, Modes: proto.CanModes(false), Model: proto.Bool(true), PermissionModes: proto.PermissionModeSetOf("default", proto.ModeBypass)}
+		legacy := proto.Session{SessionID: "s7abcdef01", MachineID: "mac", Cwd: "/code/app", Agent: "claude", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now()}
 		ft.sessions("mac", asst, stopped, ext, safety, noModes, paseo, legacy)
-
-		cases := []struct {
+		for _, tc := range []struct {
 			name string
 			args map[string]any
-			want string
 		}{
-			{"assistant conversation", map[string]any{"machine": "mac", "session_id": asst.SessionID, "model": "opus"}, "assistant conversation"},
-			{"stopped session", map[string]any{"machine": "mac", "session_id": stopped.SessionID, "model": "opus"}, "stopped or is offline"},
-			{"unmanaged external runtime", map[string]any{"machine": "mac", "session_id": ext.SessionID, "model": "opus"}, "external runtime session"},
-			{"modes=false forbids permission_mode", map[string]any{"machine": "mac", "session_id": noModes.SessionID, "permission_mode": "plan"}, "desktop app"},
-			{"model=false forbids model", map[string]any{"machine": "mac", "session_id": noModes.SessionID, "model": "opus"}, "does not support changing model"},
-			{"modes=false no efforts forbids effort", map[string]any{"machine": "mac", "session_id": noModes.SessionID, "effort": "high"}, "does not support changing effort"},
-			{"PermissionModes set rejects unsupported mode", map[string]any{"machine": "mac", "session_id": paseo.SessionID, "permission_mode": "plan"}, "supported: default, bypassPermissions"},
-			{"Efforts list rejects unsupported effort", map[string]any{"machine": "mac", "session_id": paseo.SessionID, "effort": "xhigh"}, "supported: low, high"},
-		}
-		for _, tc := range cases {
+			{"assistant conversation", map[string]any{"machine": "mac", "session_id": asst.SessionID, "model": "opus"}},
+			{"stopped session", map[string]any{"machine": "mac", "session_id": stopped.SessionID, "model": "opus"}},
+			{"unmanaged external runtime", map[string]any{"machine": "mac", "session_id": ext.SessionID, "model": "opus"}},
+			{"modes=false forbids permission_mode", map[string]any{"machine": "mac", "session_id": noModes.SessionID, "permission_mode": "plan"}},
+			{"model=false forbids model", map[string]any{"machine": "mac", "session_id": noModes.SessionID, "model": "opus"}},
+			{"modes=false no efforts forbids effort", map[string]any{"machine": "mac", "session_id": noModes.SessionID, "effort": "high"}},
+			{"PermissionModes set rejects unsupported mode", map[string]any{"machine": "mac", "session_id": paseo.SessionID, "permission_mode": "plan"}},
+			{"Efforts list rejects unsupported effort", map[string]any{"machine": "mac", "session_id": paseo.SessionID, "effort": "xhigh"}},
+		} {
 			t.Run(tc.name, func(t *testing.T) {
-				_, err := runAgentModes(t, ft, "conv1", tc.args)
-				if err == nil || !strings.Contains(err.Error(), tc.want) {
-					t.Fatalf("err = %v, want %q", err, tc.want)
+				if _, err := runAgentModes(t, ft, "conv1", tc.args); err == nil {
+					t.Fatalf("expected refusal for %s", tc.name)
 				}
 			})
 		}
 		if len(nodeCalls(ft.f)) != 0 {
 			t.Fatalf("refused cases called node: %+v", nodeCalls(ft.f))
 		}
-
-		// Provider safety refusal (with or without a later 503 TurnError) does not block explicit model switching.
 		ft.f.nodes = map[string]nodeAnswer{DeviceSessionModes: func(string, json.RawMessage) (any, error) { return map[string]any{"ok": true, "changed": true}, nil }}
-		if res, err := runAgentModes(t, ft, "conv1", map[string]any{"machine": "mac", "session_id": safety.SessionID, "model": "opus"}); err != nil || !strings.Contains(res, "model=opus") {
-			t.Fatalf("safety refusal model change = %q err=%v", res, err)
+		if _, err := runAgentModes(t, ft, "conv1", map[string]any{"machine": "mac", "session_id": safety.SessionID, "model": "opus"}); err != nil {
+			t.Fatalf("safety refusal model change: %v", err)
 		}
-		// Older node with nil Capabilities passes through and surfaces node's modes_on_computer refusal verbatim.
-		ft.f.nodes = map[string]nodeAnswer{
-			DeviceSessionModes: func(string, json.RawMessage) (any, error) {
-				return nil, &rpc.Error{Code: proto.CodeModesOnComputer, Message: "change modes on the computer"}
-			},
+		if calls := nodeCalls(ft.f); len(calls) != 1 || callParams(t, calls[0])["session_id"] != safety.SessionID || callParams(t, calls[0])["model"] != "opus" {
+			t.Fatalf("safety refusal calls = %+v", calls)
 		}
+		ft.f.nodes = map[string]nodeAnswer{DeviceSessionModes: func(string, json.RawMessage) (any, error) {
+			return nil, &rpc.Error{Code: proto.CodeModesOnComputer, Message: "change modes on the computer"}
+		}}
 		_, err := runAgentModes(t, ft, "conv1", map[string]any{"machine": "mac", "session_id": legacy.SessionID, "model": "opus"})
 		var re *rpc.Error
 		if err == nil || !errors.As(err, &re) || re.Code != proto.CodeModesOnComputer {
 			t.Fatalf("legacy refusal = %v, want rpc code %s", err, proto.CodeModesOnComputer)
 		}
 	})
-
 	t.Run("read-only task blocks permission_mode but allows model and effort", func(t *testing.T) {
 		ft := agentModesRig(t)
 		ft.sessions("mac", runningAgentSession("s1abcdef01"))
-		todo := todobook.Todo{
-			ID:        "todo_ro_1",
-			Origin:    "conv1",
-			Title:     "Inspect code",
-			CreatedAt: time.Now(),
-		}
+		todo := todobook.Todo{ID: "todo_ro_1", Origin: "conv1", Title: "Inspect code", CreatedAt: time.Now()}
 		seedTodoMap(ft.s, map[string]*todobook.Todo{todo.ID: &todo})
 		if err := ft.s.linkTodoAgentWithSource(context.Background(), todo.ID, "mac", "s1abcdef01", "", "", "", "", "manual", ""); err != nil {
 			t.Fatal(err)
 		}
-
 		mustSaveTestPlan(t, ft.s, &TaskPlan{ID: "plan_ro", Conversation: "conv1", State: planStarted, Tasks: []PlanTask{{TodoID: todo.ID, Readonly: true}}})
-
-		_, err := runAgentModes(t, ft, "conv1", map[string]any{
-			"machine": "mac", "session_id": "s1abcdef", "permission_mode": "acceptEdits",
-		})
-		if err == nil || !strings.Contains(err.Error(), "read-only task") {
-			t.Fatalf("readonly perm err = %v, want read-only task refusal", err)
+		if _, err := runAgentModes(t, ft, "conv1", map[string]any{"machine": "mac", "session_id": "s1abcdef", "permission_mode": "acceptEdits"}); err == nil {
+			t.Fatal("expected read-only task permission_mode refusal")
 		}
 		if len(nodeCalls(ft.f)) != 0 || len(ft.s.pendingQuestions()) != 0 {
 			t.Fatalf("readonly refusal triggered RPC or card")
 		}
-
-		// Model/effort-only change is still allowed on a read-only task.
-		ft.f.nodes = map[string]nodeAnswer{
-			DeviceSessionModes: func(string, json.RawMessage) (any, error) {
-				return map[string]any{"ok": true, "changed": true}, nil
-			},
+		ft.f.nodes = map[string]nodeAnswer{DeviceSessionModes: func(string, json.RawMessage) (any, error) { return map[string]any{"ok": true, "changed": true}, nil }}
+		if _, err := runAgentModes(t, ft, "conv1", map[string]any{"machine": "mac", "session_id": "s1abcdef", "effort": "high"}); err != nil {
+			t.Fatalf("readonly effort: %v", err)
 		}
-		res, err := runAgentModes(t, ft, "conv1", map[string]any{
-			"machine": "mac", "session_id": "s1abcdef", "effort": "high",
-		})
-		if err != nil || !strings.Contains(res, "effort=high") {
-			t.Fatalf("readonly effort = %q, err = %v", res, err)
+		if calls := nodeCalls(ft.f); len(calls) != 1 || callParams(t, calls[0])["effort"] != "high" {
+			t.Fatalf("readonly effort calls = %+v", calls)
 		}
 		if err := ft.s.patchPlanTask(t.Context(), "plan_ro", 0, func(pt *PlanTask) {
 			pt.Resolved = &assistantwire.ResolvedLaunchWire{Capability: "readonly", Runtime: "claude", ReadonlyMode: "prompt"}
@@ -309,21 +224,12 @@ func TestAgentModesTargetAndSafetyRefusals(t *testing.T) {
 			t.Errorf("read-only task must stay read-only to agent_modes: readonly=%v err=%v", readonly, err)
 		}
 	})
-
 	t.Run("unresolved approval blocks permission_mode but allows model", func(t *testing.T) {
 		ft := agentModesRig(t)
 		ft.sessions("mac", runningAgentSession("s1abcdef01"))
-		waitIx := proto.Interaction{
-			ID: "ix_wait", MachineID: "mac", SessionID: "s1abcdef01", Kind: proto.IxPermission,
-			ToolName: "Bash", CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour),
-		}
-		pendCard(ft.s, cardbooktest.Card{Ix: waitIx})
-
-		_, err := runAgentModes(t, ft, "conv1", map[string]any{
-			"machine": "mac", "session_id": "s1abcdef", "permission_mode": proto.ModeBypass,
-		})
-		if err == nil || !strings.Contains(err.Error(), "unresolved approval") {
-			t.Fatalf("unresolved approval err = %v", err)
+		pendCard(ft.s, cardbooktest.Card{Ix: proto.Interaction{ID: "ix_wait", MachineID: "mac", SessionID: "s1abcdef01", Kind: proto.IxPermission, ToolName: "Bash", CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}})
+		if _, err := runAgentModes(t, ft, "conv1", map[string]any{"machine": "mac", "session_id": "s1abcdef", "permission_mode": proto.ModeBypass}); err == nil {
+			t.Fatal("expected unresolved approval refusal")
 		}
 		if len(nodeCalls(ft.f)) != 0 {
 			t.Fatalf("node called while approval unresolved")

@@ -6,6 +6,18 @@ mod codecs;
 mod meter;
 use persona_core_domain as domain;
 
+#[path = "../../../tests/hotpath_readers.rs"]
+mod readers;
+
+#[test]
+#[ignore = "host-only release benchmark; see native/app-core/README.md"]
+fn reader_hotpaths() {
+    readers::measure("ffi_codec", |project, input| {
+        let bytes = black_box(input.as_bytes());
+        project(std::str::from_utf8(bytes).unwrap()).unwrap().into_bytes()
+    });
+}
+
 #[test]
 #[ignore = "host-only release benchmark; see native/app-core/README.md"]
 fn byte_codec_hotpaths() {

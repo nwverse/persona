@@ -11,18 +11,19 @@ use super::{
     codec, trim, units,
 };
 use crate::agent_names::AgentKind;
-use crate::projection_input::{Record, optional_word, record, web_whitespace};
+use crate::projection_input::{Record, Text, optional_word, record, web_whitespace};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CopyRequest {
-    provider: Record<Provider>,
+struct CopyRequest<'a> {
+    #[serde(borrow)]
+    provider: Record<Provider<'a>>,
     // Only a separately pasted key can enter the link, never anything stored on the provider.
     key: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct Provider {
+struct Provider<'a> {
     name: String,
     display_name: Option<String>,
     driver: Option<Record<Driver>>,
@@ -34,7 +35,8 @@ struct Provider {
     api: Option<Api>,
     base_url: Option<String>,
     model: Option<String>,
-    models: Option<Vec<Record<Model>>>,
+    #[serde(borrow)]
+    models: Option<Vec<Record<Model<'a>>>>,
 }
 
 #[derive(Deserialize)]
@@ -52,7 +54,7 @@ fn driver_key(name: &str) -> String {
         .collect()
 }
 
-impl Provider {
+impl Provider<'_> {
     fn protocol(&self) -> Option<Protocol> {
         if !crate::compat::message_namespaces().contains(&self.source.as_deref()?) {
             return None;
@@ -114,20 +116,25 @@ impl Provider {
         let default = self.model.as_deref().map(trim).filter(|id| !id.is_empty());
         let first = default.map(|id| (id, list.iter().find(|m| trim(&m.id) == id)));
         let mut seen = BTreeSet::new();
-        first
-            .into_iter()
-            .chain(list.iter().map(|m| (trim(&m.id), Some(m))))
-            .filter(|(id, _)| !id.is_empty() && units(id) <= MAX_ID && seen.insert(*id))
-            .take(MAX_MODELS + 1)
-            .map(|(id, model)| model.map_or(LinkModel::Id(id), |m| m.describe(id)))
-            .collect()
+        let mut models = Vec::with_capacity((list.len() + usize::from(first.is_some())).min(MAX_MODELS + 1));
+        models.extend(
+            first
+                .into_iter()
+                .chain(list.iter().map(|m| (trim(&m.id), Some(m))))
+                .filter(|(id, _)| !id.is_empty() && units(id) <= MAX_ID && seen.insert(*id))
+                .take(MAX_MODELS + 1)
+                .map(|(id, model)| model.map_or(LinkModel::Id(id), |m| m.describe(id))),
+        );
+        models
     }
 }
 
 #[derive(Deserialize)]
-struct Model {
-    id: String,
-    name: Option<String>,
+struct Model<'a> {
+    #[serde(borrow)]
+    id: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    name: Option<Text<'a>>,
     context_window: Option<Value>,
     max_output_tokens: Option<Value>,
     image_input: Option<bool>,
@@ -147,12 +154,12 @@ fn count(number: Option<&Value>) -> Option<u64> {
     (f.fract() == 0. && f > 0. && f <= 9_007_199_254_740_991.).then_some(f as u64)
 }
 
-impl Model {
+impl Model<'_> {
     fn describe<'a>(&'a self, id: &'a str) -> LinkModel<'a> {
         let name = self
             .name
-            .as_deref()
-            .map(trim)
+            .as_ref()
+            .map(|s| trim(&s.0))
             .filter(|s| !s.is_empty() && *s != id && units(s) <= MAX_ID);
         let mut efforts = Vec::new();
         for &EffortWord(e) in self.efforts.iter().flatten() {

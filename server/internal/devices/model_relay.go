@@ -2,6 +2,7 @@ package devices
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,6 +57,16 @@ var errReservedModelRelayMethod = &rpc.Error{
 
 var errModelRelayCrossOriginRedirect = errors.New("model relay: cross-origin redirect blocked")
 
+// Bounded request-body buffering defaults on the manager (#53158). Buffering finishes reading slow cross-region
+// uploads over streams.Mux before ReverseProxy dials upstream, preventing upstream http.Server.ReadTimeout from
+// firing mid-upload while keeping memory strictly bounded.
+const (
+	defaultModelRelayMaxBufferPerReq  int64 = 32 << 20  // 32 MiB per buffered request body
+	defaultModelRelayMaxBufferGlobal  int64 = 256 << 20 // 256 MiB total concurrent buffered request bodies
+	defaultModelRelayMaxDecompressCap int64 = 128 << 20 // 128 MiB hard cap against gzip decompression bombs
+	modelRelayBufferReadChunk               = 32 << 10
+)
+
 type modelRelayPeerKey struct{}
 
 // modelRelayHost manages hub-relayed model gateway streams (#52666) terminated on the manager.
@@ -74,6 +86,59 @@ type modelRelayHost struct {
 	refusedTotal atomic.Int64
 	activeCount  atomic.Int64
 	serveCount   atomic.Int64
+
+	// Bounded request-body buffering budget and limits (zero uses defaults; tests may override before dialing).
+	bufferedBytes    atomic.Int64
+	maxBufferPerReq  int64
+	maxBufferGlobal  int64
+	maxDecompressCap int64
+}
+
+func (h *modelRelayHost) perReqBufferLimit() int64 {
+	if h != nil && h.maxBufferPerReq > 0 {
+		return h.maxBufferPerReq
+	}
+	return defaultModelRelayMaxBufferPerReq
+}
+
+func (h *modelRelayHost) globalBufferLimit() int64 {
+	if h != nil && h.maxBufferGlobal > 0 {
+		return h.maxBufferGlobal
+	}
+	return defaultModelRelayMaxBufferGlobal
+}
+
+func (h *modelRelayHost) decompressLimit() int64 {
+	if h != nil && h.maxDecompressCap > 0 {
+		return h.maxDecompressCap
+	}
+	return defaultModelRelayMaxDecompressCap
+}
+
+func (h *modelRelayHost) tryAcquireBuffer(n int64) bool {
+	if n <= 0 {
+		return true
+	}
+	if h == nil {
+		return n <= defaultModelRelayMaxBufferGlobal
+	}
+	limit := h.globalBufferLimit()
+	for {
+		cur := h.bufferedBytes.Load()
+		if cur+n > limit {
+			return false
+		}
+		if h.bufferedBytes.CompareAndSwap(cur, cur+n) {
+			return true
+		}
+	}
+}
+
+func (h *modelRelayHost) releaseBuffer(n int64) {
+	if h == nil || n <= 0 {
+		return
+	}
+	h.bufferedBytes.Add(-n)
 }
 
 type modelRelayKey struct {
@@ -434,12 +499,25 @@ func (m *Machine) onModelRelayDial(ctx context.Context, params json.RawMessage) 
 		}
 	}
 
+	acceptedEncoding := nodeproto.ModelRelayBodyEncodingNone
+	for _, offered := range req.RequestBodyEncodings {
+		switch offered.Normalize() {
+		case nodeproto.ModelRelayBodyEncodingGzip:
+			acceptedEncoding = nodeproto.ModelRelayBodyEncodingGzip
+		case nodeproto.ModelRelayBodyEncodingNone, nodeproto.ModelRelayBodyEncodingUnknown:
+			// Ignore absent or future unknown encodings; never accept an unrecognized encoding.
+		}
+		if acceptedEncoding != nodeproto.ModelRelayBodyEncodingNone {
+			break
+		}
+	}
+
 	trackedHTTP := &modelRelayTrackedNetConn{
 		Conn:    httpSide,
 		onClose: closeRelay,
 	}
 	ln = newSingleConnListener(trackedHTTP)
-	rp := newModelRelayReverseProxy(targetURL, rt)
+	rp := newModelRelayReverseProxy(targetURL, rt, &d.modelRelay)
 	srv = &http.Server{
 		Handler:           rp,
 		ReadHeaderTimeout: 30 * time.Second,
@@ -478,15 +556,19 @@ func (m *Machine) onModelRelayDial(ctx context.Context, params json.RawMessage) 
 		_ = srv.Serve(ln)
 	}()
 
-	return nodeproto.ModelRelayDialReply{StreamVersion: nodeproto.ModelStreamVersion}, nil
+	return nodeproto.ModelRelayDialReply{
+		StreamVersion:        nodeproto.ModelStreamVersion,
+		AcceptedBodyEncoding: acceptedEncoding,
+	}, nil
 }
 
 // newModelRelayReverseProxy creates a controlled ReverseProxy anchored strictly to targetURL:
+// - bounded request-body buffering (and transparent hop-by-hop gzip decompression) before dialing upstream (#53158);
 // - FlushInterval: -1 ensures immediate SSE chunk flushing with zero buffering;
 // - path traversal ("..", encoded dot-dot/slash/backslash) is rejected before forwarding;
 // - cross-origin 3xx redirects are blocked so an upstream cannot bounce the manager to an arbitrary host/loopback;
 // - incoming Host is rewritten to targetURL.Host and query parameters are merged cleanly.
-func newModelRelayReverseProxy(targetURL *url.URL, rt http.RoundTripper) http.Handler {
+func newModelRelayReverseProxy(targetURL *url.URL, rt http.RoundTripper, host *modelRelayHost) http.Handler {
 	targetCopy := *targetURL
 	upstreamOrigin := modelRelayOrigin(&targetCopy)
 	rawBase := targetCopy.EscapedPath()
@@ -522,6 +604,8 @@ func newModelRelayReverseProxy(targetURL *url.URL, rt http.RoundTripper) http.Ha
 			}
 			pr.Out.URL.RawQuery = mergeModelRelayQuery(targetCopy.RawQuery, pr.In.URL.RawQuery)
 			pr.Out.Host = targetCopy.Host
+			// Defense in depth: never leak the internal hop-by-hop encoding header to upstream gateways.
+			pr.Out.Header.Del(nodeproto.ModelRelayBodyEncodingHeader)
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
@@ -549,8 +633,246 @@ func newModelRelayReverseProxy(targetURL *url.URL, rt http.RoundTripper) http.Ha
 			http.Error(w, "invalid request path", http.StatusBadRequest)
 			return
 		}
+		release, status, errMsg, ok := prepareModelRelayRequestBody(r, host)
+		if release != nil {
+			defer release()
+		}
+		if !ok {
+			if status > 0 {
+				http.Error(w, errMsg, status)
+			}
+			return
+		}
 		rp.ServeHTTP(w, r)
 	})
+}
+
+// prepareModelRelayRequestBody strips the internal hop-by-hop encoding header, transparently decompresses negotiated
+// hop-by-hop gzip bodies (with a decompression bomb limit), and buffers bounded request bodies completely before
+// ReverseProxy contacts upstream (#53158).
+//
+// When a request body exceeds the per-request or global memory budget, it falls back seamlessly to streaming via
+// io.MultiReader(bufferedPrefix, remainingStream) without truncating valid large uploads. When the remote stream
+// aborts or disconnects mid-body, it returns ok=false with status=0 so ReverseProxy never dials upstream.
+func prepareModelRelayRequestBody(r *http.Request, host *modelRelayHost) (release func(), status int, errMsg string, ok bool) {
+	hopEnc, hopEncOK := nodeproto.ParseModelRelayBodyEncoding(r.Header.Get(nodeproto.ModelRelayBodyEncodingHeader))
+	// Always strip the internal hop-by-hop marker regardless of request method, upgrade, or fallback path.
+	r.Header.Del(nodeproto.ModelRelayBodyEncodingHeader)
+
+	if !hopEncOK || hopEnc == nodeproto.ModelRelayBodyEncodingUnknown {
+		return nil, http.StatusBadRequest, "unsupported model relay body encoding", false
+	}
+
+	// Never buffer or transform Upgrade/WebSocket connections or bodyless requests.
+	if isModelRelayUpgradeRequest(r) {
+		if hopEnc != nodeproto.ModelRelayBodyEncodingNone {
+			return nil, http.StatusBadRequest, "unsupported model relay body encoding on upgrade", false
+		}
+		return nil, 0, "", true
+	}
+	if r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
+		return nil, 0, "", true
+	}
+
+	origBody := r.Body
+	var src io.Reader = origBody
+	var gz *gzip.Reader
+	var decompLimit int64
+	switch hopEnc {
+	case nodeproto.ModelRelayBodyEncodingNone:
+	case nodeproto.ModelRelayBodyEncodingGzip:
+		var err error
+		gz, err = gzip.NewReader(origBody)
+		if err != nil {
+			if r.Context().Err() != nil || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+				// Client/stream aborted while sending the gzip header: do not dial upstream.
+				return nil, 0, "", false
+			}
+			return nil, http.StatusBadRequest, "invalid model relay compressed request body", false
+		}
+		decompLimit = host.decompressLimit()
+		src = &modelRelayLimitedReader{r: gz, max: decompLimit}
+	default:
+		return nil, http.StatusBadRequest, "unsupported model relay body encoding", false
+	}
+
+	perReqCap := host.perReqBufferLimit()
+	if hopEnc == nodeproto.ModelRelayBodyEncodingGzip && decompLimit > 0 && perReqCap > decompLimit {
+		perReqCap = decompLimit
+	}
+
+	var buf bytes.Buffer
+	var held int64
+	makeRelease := func(n int64) func() {
+		if n <= 0 {
+			return nil
+		}
+		return sync.OnceFunc(func() {
+			host.releaseBuffer(n)
+		})
+	}
+	closeDecomp := func() {
+		if gz != nil {
+			_ = gz.Close()
+		}
+	}
+
+	// Fast-path fallback: if uncompressed ContentLength is explicitly known to exceed perReqCap, stream directly.
+	if hopEnc == nodeproto.ModelRelayBodyEncodingNone && r.ContentLength > perReqCap {
+		return nil, 0, "", true
+	}
+
+	tmp := make([]byte, modelRelayBufferReadChunk)
+	for {
+		n, rerr := src.Read(tmp)
+		if n > 0 {
+			chunk := int64(n)
+			overPerReq := int64(buf.Len())+chunk > perReqCap
+			if overPerReq || !host.tryAcquireBuffer(chunk) {
+				// Exceeded per-request or global buffer cap: fall back to streaming (prefix + remainder)
+				// while holding the prefix bytes accounted in the global budget until ServeHTTP returns.
+				prefix := make([]byte, buf.Len()+n)
+				copy(prefix, buf.Bytes())
+				copy(prefix[buf.Len():], tmp[:n])
+				buf.Reset()
+				if overPerReq && host.tryAcquireBuffer(chunk) {
+					held += chunk
+				}
+				releaseFn := makeRelease(held)
+				rem := io.MultiReader(bytes.NewReader(prefix), src)
+				r.Body = &modelRelayFallbackBody{
+					Reader:  rem,
+					gz:      gz,
+					orig:    origBody,
+					onClose: releaseFn,
+				}
+				if hopEnc != nodeproto.ModelRelayBodyEncodingNone {
+					// Decompressed length is unknown in streaming fallback: switch to chunked transfer.
+					r.ContentLength = -1
+					r.TransferEncoding = nil
+					r.Header.Del("Content-Length")
+				}
+				return releaseFn, 0, "", true
+			}
+			held += chunk
+			_, _ = buf.Write(tmp[:n])
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			host.releaseBuffer(held)
+			closeDecomp()
+			if errors.Is(rerr, errModelRelayDecompressLimitExceeded) {
+				return nil, http.StatusRequestEntityTooLarge, "decompressed model relay request body too large", false
+			}
+			if hopEnc == nodeproto.ModelRelayBodyEncodingGzip && r.Context().Err() == nil && isGzipFormatError(rerr) {
+				return nil, http.StatusBadRequest, "invalid model relay compressed request body", false
+			}
+			// Stream aborted / client disconnected / pipe closed mid-upload: abort without dialing upstream.
+			return nil, 0, "", false
+		}
+	}
+
+	// Verify gzip trailer checksum (gzip.Reader verifies CRC/ISIZE on EOF) and close reader cleanly.
+	if gz != nil {
+		if err := gz.Close(); err != nil {
+			host.releaseBuffer(held)
+			return nil, http.StatusBadRequest, "invalid model relay compressed request body", false
+		}
+	}
+	// If the stream context was canceled right as EOF arrived (e.g., abrupt disconnect), abort before dialing upstream.
+	if r.Context().Err() != nil {
+		host.releaseBuffer(held)
+		return nil, 0, "", false
+	}
+
+	bodyBytes := buf.Bytes()
+	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	r.ContentLength = int64(len(bodyBytes))
+	r.TransferEncoding = nil
+	r.Header.Set("Content-Length", strconv.Itoa(len(bodyBytes)))
+	r.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(bodyBytes)), nil
+	}
+	return makeRelease(held), 0, "", true
+}
+
+var errModelRelayDecompressLimitExceeded = errors.New("model relay: decompressed request body limit exceeded")
+
+type modelRelayLimitedReader struct {
+	r    io.Reader
+	max  int64
+	read int64
+}
+
+func (l *modelRelayLimitedReader) Read(p []byte) (int, error) {
+	if l.max <= 0 {
+		return l.r.Read(p)
+	}
+	rem := l.max - l.read
+	if rem <= 0 {
+		var probe [1]byte
+		n, err := l.r.Read(probe[:])
+		if n > 0 {
+			return 0, errModelRelayDecompressLimitExceeded
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, nil
+	}
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := l.r.Read(p)
+	l.read += int64(n)
+	return n, err
+}
+
+type modelRelayFallbackBody struct {
+	io.Reader
+	gz      *gzip.Reader
+	orig    io.ReadCloser
+	onClose func()
+	once    sync.Once
+}
+
+func (b *modelRelayFallbackBody) Close() error {
+	var err error
+	b.once.Do(func() {
+		if b.gz != nil {
+			_ = b.gz.Close()
+		}
+		if b.orig != nil {
+			err = b.orig.Close()
+		}
+		if b.onClose != nil {
+			b.onClose()
+		}
+	})
+	return err
+}
+
+func isModelRelayUpgradeRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("Upgrade")) != "" {
+		return true
+	}
+	for _, v := range r.Header.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isGzipFormatError(err error) bool {
+	return errors.Is(err, gzip.ErrHeader) || errors.Is(err, gzip.ErrChecksum)
 }
 
 func modelRelayOrigin(u *url.URL) string {

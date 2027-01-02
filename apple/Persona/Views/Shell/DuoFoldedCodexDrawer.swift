@@ -91,9 +91,26 @@ nonisolated enum DuoFoldedCodexDrawerLayout {
         max(0, inset - railColumnWidth(inset: inset))
     }
 
-    /// Minimum top clearance beneath the cover screen's Dynamic Island, clock, and battery/signal ring.
-    static func railTopClearance(windowWidth: CGFloat) -> CGFloat {
-        TabSwitchLayout.systemBarTop(windowWidth: windowWidth)
+    /// Minimum top clearance beneath the cover screen's Dynamic Island, clock, and battery/signal ring,
+    /// dynamically following expanded Live Activities when live clearance or occlusion frames are available.
+    static func railTopClearance(
+        windowWidth: CGFloat,
+        edge: HorizontalEdge? = nil,
+        clearance: SideBarTopClearance? = nil,
+        occlusionFrames: [CGRect] = [],
+        pageHeight: CGFloat = 0,
+        sideSafeInset: CGFloat = 0,
+        rightToLeft: Bool = false
+    ) -> CGFloat {
+        TabSwitchLayout.systemBarTop(
+            windowWidth: windowWidth,
+            edge: edge,
+            clearance: clearance,
+            occlusionFrames: occlusionFrames,
+            pageHeight: pageHeight,
+            sideSafeInset: sideSafeInset,
+            rightToLeft: rightToLeft
+        )
     }
 
     /// Hit-test width of the open-drawer rail strip's blank-area tap-to-dismiss backdrop.
@@ -192,6 +209,8 @@ struct DuoFoldedCodexRailOverlay<Rail: View>: View {
     let edge: HorizontalEdge
     @ViewBuilder var content: () -> Rail
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.sideBarTopClearance) private var sideBarTopClearance
+    @Environment(\.layoutDirection) private var layoutDirection
 
     var body: some View {
         let progress = drawer.progress
@@ -203,7 +222,15 @@ struct DuoFoldedCodexRailOverlay<Rail: View>: View {
                 let inset = max(0, whole.size.width - inside.size.width)
                 let column = DuoFoldedCodexDrawerLayout.railColumnWidth(inset: inset)
                 let outerPad = DuoFoldedCodexDrawerLayout.railOuterPadding(inset: inset)
-                let topMin = DuoFoldedCodexDrawerLayout.railTopClearance(windowWidth: whole.size.width)
+                let topMin = DuoFoldedCodexDrawerLayout.railTopClearance(
+                    windowWidth: whole.size.width,
+                    edge: edge,
+                    clearance: sideBarTopClearance,
+                    occlusionFrames: whole.duoOcclusionFrames(),
+                    pageHeight: whole.size.height,
+                    sideSafeInset: inset,
+                    rightToLeft: layoutDirection == .rightToLeft
+                )
                 let dismissWidth = DuoFoldedCodexDrawerLayout.railBlankDismissWidth(inset: inset)
                 let canDismiss = DuoFoldedCodexDrawerLayout.allowsBlankAreaDismiss(progress: progress, inset: inset)
                 ZStack(alignment: alignment) {
@@ -229,6 +256,7 @@ struct DuoFoldedCodexRailOverlay<Rail: View>: View {
                         .padding(.bottom, Theme.Shell.sideRailFoot)
                         .padding(edge == .trailing ? .trailing : .leading, outerPad)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+                        .animation(reduceMotion ? nil : Theme.Motion.layout, value: topMin)
                         .opacity(opacity)
                         .scaleEffect(DuoFoldedCodexDrawerLayout.openRailScale(progress: progress, reduceMotion: reduceMotion))
                         .allowsHitTesting(interactive)

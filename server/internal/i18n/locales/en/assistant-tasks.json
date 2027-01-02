@@ -185,6 +185,7 @@
   "money_plan_owner_start": "Approve this money-spending task using its Start card.",
   "unknown_owner_step_owner_start": "Approve this task using its Start card.",
   "irreversible_plan_scope_changed": "These changes need a new Start card. Ask the Assistant to show the updated plan.",
+  "plan_mode_required": "This read-only task did not come from you, so its Agent must start in plan mode, and {launcher} has no plan mode. Nothing was started. Choose an Agent with plan mode, or start the work yourself from a task card.",
   "request_owner_start": "This request has prerequisites. Approve the start on its task plan card.",
   "request_edit_piece": "Edit the existing to-do's request links before planning its start. The plan cannot change them.",
   "request_new_plan": "Make a new plan on this to-do and approve its start on the card. This request does not support continuing or retrying a launch directly.",

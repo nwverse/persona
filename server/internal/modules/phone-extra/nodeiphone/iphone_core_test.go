@@ -644,3 +644,28 @@ func TestIPhoneCoreNeverWritesTheTypedText(t *testing.T) {
 		}
 	}
 }
+
+type failingCloseFile struct {
+	*os.File
+	closeErr error
+}
+
+func (f failingCloseFile) Close() error {
+	_ = f.File.Close()
+	return f.closeErr
+}
+
+func TestIPhoneSaveImageRemovesTempFileOnCloseError(t *testing.T) {
+	dir := t.TempDir()
+	f, err := os.CreateTemp(dir, "screenshot-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := f.Name()
+	if got := iphoneWriteAndClose(failingCloseFile{File: f, closeErr: errors.New("close failed")}, name, []byte("png")); got != "" {
+		t.Fatalf("expected empty path on Close error, got %q", got)
+	}
+	if _, err := os.Stat(name); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected temp file %q to be removed on Close error, stat err=%v", name, err)
+	}
+}
