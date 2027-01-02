@@ -654,8 +654,8 @@ it("distinguishes authoritative cleared list from older hub list lacking close_g
   const staleDetail: Todo = {
     ...full,
     updated_at: at,
-    close_guard: { code: "investigation_handoff_open" },
-    view: { phase: "todo", section: "todo", reason: "rest", rank: 0, close_guard: { code: "investigation_handoff_open" } },
+    close_guard: { code: "outside_decision_pending" },
+    view: { phase: "todo", section: "todo", reason: "rest", rank: 0, close_guard: { code: "outside_decision_pending" } },
   };
   const clearedCoreRow: Todo = {
     ...row,
@@ -681,7 +681,7 @@ it("distinguishes authoritative cleared list from older hub list lacking close_g
   };
   const failed = { data: staleDetail, loading: false, error: new Error("Detail unavailable") };
   expect(todoWithDetail(clearedCoreRow, failed).close_guard).toBeUndefined();
-  expect(todoWithDetail(oldHubCoreRow, failed).close_guard).toEqual({ code: "investigation_handoff_open" });
+  expect(todoWithDetail(oldHubCoreRow, failed).close_guard).toEqual({ code: "outside_decision_pending" });
   expect(todoWithDetail(clearedLegacyRow, failed).close_guard).toBeUndefined();
   expect(todoWithDetail(clearedLegacyRow, failed).view?.close_guard).toBeUndefined();
 });

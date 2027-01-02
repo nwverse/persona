@@ -85,11 +85,6 @@ func (s *Service) verifiedChatCancellation(ctx context.Context, t todobook.Todo,
 		relayfold.QuoteExcerpt(quote.Text, oneLine(d.Reason)) == "" {
 		return false
 	}
-	for _, received := range s.investigationReceivedFindings(t.ID) {
-		if quote.At.Before(received.Finding().ReportedAt.Truncate(time.Microsecond)) {
-			return false
-		}
-	}
 	s.logf("task %s: verified owner cancellation decision %s from conversation %s message %s", t.ID, d.ID, quote.Conversation, quote.MessageID)
 	return true
 }

@@ -428,7 +428,7 @@ describe('MCP proxy folded-upstream budget enforcement and proxy-hidden routing 
     const catalog = realLeaderCatalog();
     const rawTotal = catalog.reduce((s, x) => s + toolBytes(x), 0);
     assert.ok(rawTotal > 43_000, `fixture must reproduce >43 KB SceneLeader catalog (got ${rawTotal} B)`);
-    assert.ok(toolBytes(catalog.find((x) => x.name === 'task_review')) > 6_500);
+    assert.ok(toolBytes(catalog.find((x) => x.name === 'task_review')) > 6_000);
 
     const { call } = proxiedFoldedServer(t, [catalog], UPSTREAM_FOLDED);
     const listed = await call('tools/list', {});

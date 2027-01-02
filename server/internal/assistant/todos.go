@@ -278,29 +278,16 @@ func (s *Service) removeTodoIn(ctx context.Context, personal db.PersonalTodoStor
 	if err := s.book().Warm(ctx, id); err != nil {
 		return err
 	}
-	var staleChecked []todobook.TodoAgent
-	var staleGone bool
-	if pre, ok := s.book().Now(id); ok {
-		staleChecked, staleGone = s.probeConfirmedStaleWorkers(ctx, pre)
-	}
-	goneSnap, parents, err := s.book().Remove(ctx, todobook.NewRemoveRequest(todobook.WithRemoveRequestID(id), todobook.WithRemoveRequestPersonal(personal), todobook.WithRemoveRequestCheck(check), todobook.WithRemoveRequestCurrent(s.book().Now), todobook.WithRemoveRequestHasFindings(func(t todobook.Todo) bool { return len(s.investigationReceivedFindings(t.ID)) > 0 }), todobook.WithRemoveRequestCanRemove(func(ctx context.Context, current todobook.Todo) error {
-		err := s.receivedFindingsTransitionError(ctx, current, nil, current.Cancelled())
-		if err == nil {
-			err = s.investigationParentDeleteError(ctx, current)
-		}
-		if err == nil && current.Supervision != nil && current.Supervision.Investigation != nil &&
-			(current.Supervision.Investigation.Version != 0 || current.Supervision.Investigation.Stale) {
-			err = s.investigationTransitionErrorWithProbe(ctx, current, current.Supervision, nil, staleChecked, staleGone)
-		}
-		return err
-	}), todobook.WithRemoveRequestAbandonments(deletedAbandonmentHost{s}, s.supervisionDB(), s.todoDB() != nil), todobook.WithRemoveRequestDeletePipeline(func(ctx context.Context, todoID string) error {
-		s.deleteRolePipeline(ctx, todoID)
-		return nil
-	})),
-	)
-	for _, p := range parents {
-		s.ledgerCommitEffects(ctx, p.TodoID(), p.Result())
-	}
+	goneSnap, err := s.book().Remove(ctx, todobook.NewRemoveRequest(
+		todobook.WithRemoveRequestID(id),
+		todobook.WithRemoveRequestPersonal(personal),
+		todobook.WithRemoveRequestCheck(check),
+		todobook.WithRemoveRequestCurrent(s.book().Now),
+		todobook.WithRemoveRequestDeletePipeline(func(ctx context.Context, todoID string) error {
+			s.deleteRolePipeline(ctx, todoID)
+			return nil
+		}),
+	))
 	if err != nil {
 		return err
 	}
@@ -829,7 +816,7 @@ func (s *Service) todoRoutes() {
 			cur, ok := s.book().Now(id)
 			return cur.OwnerRequested, cur.WaitingKind, cur.WaitingOn, ok
 		},
-		func(ctx context.Context, w http.ResponseWriter, r *http.Request, id string, e db.TodoEdit, inProject *string, inPartOf, inAfter json.RawMessage, ownerCancelID string, closeWarnings *[]assistantwire.TodoCloseBlocker) (bool, error) {
+		func(ctx context.Context, w http.ResponseWriter, r *http.Request, id string, e db.TodoEdit, inProject *string, inPartOf, inAfter json.RawMessage, closeWarnings *[]assistantwire.TodoCloseBlocker) (bool, error) {
 			cur, ok := s.book().Now(id)
 			if !ok {
 				return false, db.ErrTodoNotFound
@@ -875,12 +862,7 @@ func (s *Service) todoRoutes() {
 				}
 				observation = s.observeTodoWrite(ctx, id, newParent, e.Done != nil)
 			}
-			var resTodo todobook.Todo
-			if ownerCancelID != "" {
-				resTodo, err = recoverOwnerCancelTodo(ctx, s, id, "", e.ExpectedVersion, ownerCancelID, false, true)
-			} else {
-				resTodo, err = s.editTodo(ctx, id, e)
-			}
+			resTodo, err := s.editTodo(ctx, id, e)
 			if err != nil {
 				return false, err
 			}
@@ -907,17 +889,10 @@ func (s *Service) todoRoutes() {
 		},
 		isOutsideStoreError,
 		func(err error) bool {
-			return errors.Is(err, errOutsideDecisionPending) || isInvestigationGuardError(err)
+			return errors.Is(err, errOutsideDecisionPending)
 		},
 		func(err error) bool { var hold *taskCloseHoldError; return errors.As(err, &hold) },
 		func(err error) bool { var pe *pieceError; return errors.As(err, &pe) },
-		func(ctx context.Context, r *http.Request, id string, done *bool, err error) {
-			if done != nil && *done && r.Header.Get(RoleHeader) != roleExtension && fullRole(r) {
-				if latest, ok := s.book().Now(id); ok {
-					s.notifySupervisorInvestigationReviewBlocked(ctx, latest, err)
-				}
-			}
-		},
 		func(ctx context.Context, w http.ResponseWriter, r *http.Request, id string, inPartOf, inAfter json.RawMessage) (error, bool) {
 			if r.Header.Get(RoleHeader) != roleExtension {
 				return nil, false
@@ -941,17 +916,11 @@ func (s *Service) todoRoutes() {
 			if !taskItemRequest(r) {
 				obs = s.observeTodoWrite(ctx, id, "", true)
 			}
-			if decisionID := lifecycleapi.OwnerCancelDecision(ctx); decisionID != "" {
-				if _, err := recoverOwnerCancelTodo(ctx, s, id, "", lifecycleapi.OwnerCancelExpectedVersion(ctx), decisionID, true, false); err != nil {
-					return err
-				}
-			} else {
-				if err := s.withdrawOutsideForOwnerBacking(ctx, id); err != nil {
-					return err
-				}
-				if err := s.deleteTodo(ctx, id); err != nil {
-					return err
-				}
+			if err := s.withdrawOutsideForOwnerBacking(ctx, id); err != nil {
+				return err
+			}
+			if err := s.deleteTodo(ctx, id); err != nil {
+				return err
 			}
 			if taskItemRequest(r) {
 				apierr.WriteJSON(w, assistantwire.TaskWriteOK{OK: true})
@@ -962,12 +931,7 @@ func (s *Service) todoRoutes() {
 		},
 		isOutsideStoreError,
 		func(err error) bool {
-			return errors.Is(err, errOutsideDecisionPending) || isInvestigationGuardError(err)
-		},
-		func(ctx context.Context, id string, err error) {
-			if latest, ok := s.book().Now(id); ok {
-				s.notifySupervisorInvestigationReviewBlocked(ctx, latest, err)
-			}
+			return errors.Is(err, errOutsideDecisionPending)
 		},
 	))
 
@@ -1421,11 +1385,6 @@ func (s *Service) autoDoneTodoWithGuard(ctx context.Context, id, reason string, 
 	}
 	s.fleet.list.LoadSeen(ctx, activityHost{s})
 	_ = s.loadTaskActivity(ctx)
-	var staleChecked []todobook.TodoAgent
-	var staleGone bool
-	if pre, ok := s.book().Now(id); ok && pre.DoneAt == nil {
-		staleChecked, staleGone = s.probeConfirmedStaleWorkers(ctx, pre)
-	}
 	guard := func() error {
 		if t, ok := s.book().Now(id); ok {
 			now := s.taskActivityNow()
@@ -1438,9 +1397,7 @@ func (s *Service) autoDoneTodoWithGuard(ctx context.Context, id, reason string, 
 		}
 		return nil
 	}
-	result, err := s.book().AutoDone(ctx, todobook.NewAutoDoneRequest(todobook.WithAutoDoneRequestID(id), todobook.WithAutoDoneRequestReason(reason), todobook.WithAutoDoneRequestWork(work), todobook.WithAutoDoneRequestRuns(runs), todobook.WithAutoDoneRequestCurrent(s.book().Now), todobook.WithAutoDoneRequestRefreshLogical(func() { s.logicalHistory().RefreshLogicalIndex() }), todobook.WithAutoDoneRequestCloseCheck(func(ctx context.Context, t todobook.Todo) error {
-		return s.investigationCloseErrorWithProbe(ctx, t, staleChecked, staleGone)
-	}), todobook.WithAutoDoneRequestCloseGuard(guard), todobook.WithAutoDoneRequestMemoryGuard(func(t todobook.Todo, row db.TodoRow) error {
+	result, err := s.book().AutoDone(ctx, todobook.NewAutoDoneRequest(todobook.WithAutoDoneRequestID(id), todobook.WithAutoDoneRequestReason(reason), todobook.WithAutoDoneRequestWork(work), todobook.WithAutoDoneRequestRuns(runs), todobook.WithAutoDoneRequestCurrent(s.book().Now), todobook.WithAutoDoneRequestRefreshLogical(func() { s.logicalHistory().RefreshLogicalIndex() }), todobook.WithAutoDoneRequestCloseGuard(guard), todobook.WithAutoDoneRequestMemoryGuard(func(t todobook.Todo, row db.TodoRow) error {
 		if err := s.taskCloseSnapshotError(t, s.taskActivityNow()); err != nil {
 			return err
 		}
@@ -1617,13 +1574,7 @@ func (h todoCancelHost) CancelAndReply(ctx context.Context, w http.ResponseWrite
 	if !taskItemRequest(r) {
 		obs = h.s.observeTodoWrite(ctx, id, "", true)
 	}
-	var out todobook.Todo
-	var err error
-	if decisionID := lifecycleapi.OwnerCancelDecision(ctx); decisionID != "" {
-		out, err = recoverOwnerCancelTodo(ctx, h.s, id, reason, expectedVersion, decisionID, false, false)
-	} else {
-		out, err = h.s.cancelTodo(ctx, id, reason, expectedVersion)
-	}
+	out, err := h.s.cancelTodo(ctx, id, reason, expectedVersion)
 	if err != nil {
 		if isOutsideStoreError(err) {
 			apierr.WriteCode(w, http.StatusServiceUnavailable, "store_unavailable", err)
@@ -1661,9 +1612,6 @@ func (h projectTodoHost) CompletionBlocked(ctx context.Context, id string) error
 		return errProjectTodoNotPlain // the mainline's close path has work here the integration does not do
 	case h.s.accept.OutsideWaits(id):
 		return errOutsideDecisionPending
-	}
-	if err := h.s.investigationCloseErrorWithProbe(ctx, t, nil, false); err != nil {
-		return err
 	}
 	if blocked, why := lifecycleapi.EvaluateAutoClose(h.s.todoCloseBlockers(t, nil, h.s.taskActivityNow())); blocked {
 		return &taskCloseHoldError{todo: id, why: why}

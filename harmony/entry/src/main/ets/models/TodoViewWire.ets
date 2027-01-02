@@ -357,7 +357,7 @@ export interface OwnerAsk {
  * Server guard blocking completion of an open to-do. Open: a newer hub may send other values.
  */
 export type TodoCloseGuardCode = string;
-export const TODO_CLOSE_GUARD_CODES: readonly string[] = ["outside_decision_pending", "investigation_review_required", "investigation_findings_open", "investigation_handoff_open"];
+export const TODO_CLOSE_GUARD_CODES: readonly string[] = ["outside_decision_pending"];
 
 /**
  * A server guard blocking completion of an open to-do; absent when completion is allowed or closed.
