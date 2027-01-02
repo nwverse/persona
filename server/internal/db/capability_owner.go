@@ -23,6 +23,9 @@ import (
 // CapabilityTenure reads the saved owner and generation of capability. A missing row is the
 // built-in's first tenure.
 func (d *DB) CapabilityTenure(ctx context.Context, capability string) (capabilitywire.Tenure, error) {
+	if d == nil || d.pool == nil {
+		return capabilitywire.Tenure{}, ErrNilExecutor
+	}
 	var held capabilitywire.Tenure
 	err := d.pool.QueryRow(ctx, `SELECT owner, generation, CASE WHEN owner = $2 THEN extension_id ELSE '' END
 		FROM capability_owners WHERE capability = $1`,
@@ -66,6 +69,9 @@ func (d *DB) SettingWithTenure(ctx context.Context, key, capability string, out 
 // until the transaction ends, so an owner change waits for writes under way, and writes that
 // begin after the change are refused. The row is locked before any other table.
 func (d *DB) AsCapabilityOwner(ctx context.Context, capability string, held capabilitywire.Tenure, write func(pgx.Tx) error) error {
+	if d == nil || d.pool == nil {
+		return ErrNilExecutor
+	}
 	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
 		if err := holdCapabilityTx(ctx, tx, &capabilitywire.Hold{Capability: capability, Tenure: held}); err != nil {
 			return err
@@ -119,6 +125,9 @@ func (d *DB) PutSettingsAsOwner(ctx context.Context, hold capabilitywire.Hold, v
 // generation and refuses with capabilitywire.ErrNotOwner when it no longer matches; the generation
 // grows by one at every change of owner.
 func (d *DB) ChangeCapabilityOwner(ctx context.Context, capability string, held capabilitywire.Tenure, to capabilitywire.Owner, extension capabilitywire.SuccessorID, write func(pgx.Tx) error) (capabilitywire.Tenure, error) {
+	if d == nil || d.pool == nil {
+		return capabilitywire.Tenure{}, ErrNilExecutor
+	}
 	next := capabilitywire.Tenure{Owner: to, Generation: held.Generation + 1, Extension: extension}
 	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `INSERT INTO capability_owners (capability, owner, generation) VALUES ($1, $2, $3)

@@ -32,17 +32,14 @@ func WithOutboundGate(g OutboundConfirmer) Option { return func(c *Component) { 
 // WithLauncherScope wires the launcher scope checker directly (*models.Component).
 func WithLauncherScope(s LauncherScopeChecker) Option { return func(c *Component) { c.scope = s } }
 
-// Host is what agentswitch takes from the assistant root (agent_switch.go): the platform.Base methods it uses,
-// fleet lookups and pending cards, task supervision check, and physical node capability readiness.
+// Host is what agentswitch takes from the assistant root (agent_switch.go) beyond platform.Base and
+// platform.SessionLookup: fleet agent lookup and pending cards, task supervision check, and physical node capability
+// readiness.
 type Host interface {
-	Store() platform.Store
-	Logf(format string, args ...any)
-	Call(ctx context.Context, device, method string, params, out any) error
-	Hello(ctx context.Context) assistantwire.Hello
-	DeviceList(ctx context.Context) []assistantwire.Device
-	Sessions(ctx context.Context, machine string) ([]proto.Session, error)
+	platform.Base
+	platform.SessionLookup
+
 	FindAgent(ctx context.Context, machine, id string) (assistantwire.Device, proto.Session, error)
-	DecoratedSession(machine, sid string) (proto.Session, bool)
 	PendingInteractions() []proto.Interaction
 	SupervisedElsewhere(ctx context.Context, self string, am assistantwire.Device, c proto.Session) (bool, error)
 	NodeReady(id, capability string) (connected, announced bool)

@@ -1,29 +1,32 @@
-//go:build !node_shard || node_assistant
-
-package node
+package metadata
 
 import (
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
-	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 )
+
+func answerTextReader(t *testing.T, home string) Reader {
+	t.Helper()
+	return New(&sync.Mutex{}, &transcriptindex.MetaCache[Meta, *Scan]{}, home, func(string) []string { return nil })
+}
 
 // The push for a finished main-chat turn carries the conversation row's LastText (assistant.fleet_push.go doneAlert).
 // A turn that wrote a long report, called agent_send and closed with a short line pushes from the report's first
 // words, cut to the snippet's length, not just the closing line.
 func TestAssistantRowSaysTheTurnsAnswerFromItsFirstWords(t *testing.T) {
-	t.Setenv("PERSONA_HOME", "")
-	n, _ := claudeHome(t)
-	n.transcriptMetaCache.ClearMetaAndScans()
+	home := t.TempDir()
+	n := answerTextReader(t, home)
 	q := func(s string) string { b, _ := json.Marshal(s); return string(b) }
 	report := "今天的进展：第一项已经合并，" + strings.Repeat("第二项在等 CI，第三项需要你决定是否上线。", 12)
-	dir := filepath.Join(n.home, ".claude", "projects", sessionexec.AssistantProjectName(n.home))
+	dir := filepath.Join(home, ".claude", "projects", sessionexec.AssistantProjectName(home))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -41,19 +44,18 @@ func TestAssistantRowSaysTheTurnsAnswerFromItsFirstWords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := n.metadata().Read(p, st)
+	m := n.Read(p, st)
 	if m.Tail().LastText != "已经发给它了。" {
 		t.Fatalf("lastText %q", m.Tail().LastText)
 	}
-	row := metadata.Snippet(nodeassistant.AnswerText(m.Tail().Answer, m.Tail().LastText)) // what AssistantSessionsIn puts in LastText
+	row := Snippet(nodeassistant.AnswerText(m.Tail().Answer, m.Tail().LastText))
 	if !strings.HasPrefix(row, "今天的进展：第一项已经合并，") || !strings.HasSuffix(row, "…") {
 		t.Fatalf("row %q: want the report's first words, cut", row)
 	}
 }
 
 func TestAssistantRowOmitsProgressBeforeCompleteReply(t *testing.T) {
-	n, _ := claudeHome(t)
-	n.transcriptMetaCache.ClearMetaAndScans()
+	n := answerTextReader(t, t.TempDir())
 	const update = "I've found the report builder at `internal/example/status_report_builder.go`. I'll compare its input with the results from the latest release checks."
 	const final = "Both release checks passed. The report includes the expected results for the build and upload, and no follow-up is required."
 	quoted, err := json.Marshal(update)
@@ -74,8 +76,8 @@ func TestAssistantRowOmitsProgressBeforeCompleteReply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := n.metadata().Read(p, st)
-	if got := metadata.Snippet(nodeassistant.AnswerText(m.Tail().Answer, m.Tail().LastText)); got != final {
+	m := n.Read(p, st)
+	if got := Snippet(nodeassistant.AnswerText(m.Tail().Answer, m.Tail().LastText)); got != final {
 		t.Fatalf("push row = %q, want %q", got, final)
 	}
 }

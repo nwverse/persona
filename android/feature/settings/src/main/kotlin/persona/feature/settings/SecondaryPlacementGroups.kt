@@ -61,10 +61,13 @@ val secondaryPlacementGroups = listOf(
 )
 
 /** Drawn at their own place in the page or not at all: there is no menu for More to move them to. */
-internal val inlineOnlyPlacements = setOf(SecondaryAction.ConversationDirectionMark.id, SecondaryAction.DirectoryBots.id)
+internal val inlineOnlyPlacements = setOf(
+    SecondaryAction.ConversationDirectionMark.id, SecondaryAction.ConversationOriginMark.id, SecondaryAction.DirectoryBots.id,
+)
 
 val SecondaryAction.layoutLabel: Int get() = when (this) {
     SecondaryAction.ConversationDirectionMark -> R.string.settings_layout_direction_badge
+    SecondaryAction.ConversationOriginMark -> R.string.settings_layout_origin_mark
     SecondaryAction.InboxFilters -> R.string.settings_layout_action_inbox_filters
     SecondaryAction.InboxSearch -> R.string.settings_layout_action_inbox_search
     SecondaryAction.InboxSources -> R.string.settings_layout_action_inbox_sources

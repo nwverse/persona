@@ -524,6 +524,14 @@ var movedClusters = []struct {
 		"UpdatePreparedApprovalExpiry", "GetPreparedApproval",
 		"ClaimPreparedApprovalExecution", "FinishPreparedApproval", "ScanPreparedApprovalsByState",
 	}},
+	// Lark user sync persistence and writer-handover table copy (#34788, #53153): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d) and the existing capability_owners methods on *db.DB.
+	{"db", "botport/syncstore", []string{"lark_sync"}, []string{
+		"LarkSyncOutbox", "LarkSyncChat", "LarkSyncDoc",
+		"LarkSyncTenure", "LarkSyncCursors", "DeleteLarkSyncCursors", "LarkSyncIndex",
+		"CommitLarkSyncRun", "LarkSyncOutboxAfter", "LarkSyncDocsSince", "PruneLarkSyncOutbox",
+		"ReadLarkSync", "HandOverLarkSync", "TakeBackLarkSync",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

@@ -127,6 +127,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistant/todo/categories"
+	todoevents "github.com/nwverse/persona/server/internal/assistant/todo/events"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistant/toolnodewait"
@@ -588,7 +589,7 @@ type Service struct {
 	channelBook        atomic.Pointer[channelbook.Book]  // what the channels are set to and wait for, made on first use (channels.go)
 	tposts             threadPoster                      // the lark module's thread_posts.go: what a todo tells its chat thread
 	lark               larkLayer                         // lark.go: the lark module's layer, the outbound channel port (s.chat())
-	tevents            todoEvents                        // todo_events.go: what the extensions are told of the todos
+	tevents            *todoevents.Outbox                // todo/events: what the extensions are told of the todos
 	tpush              todosPush                         // todos.go: the {"type":"todos"} waiting for the rest of its write
 	outbound           atomic.Pointer[outboundonce.Gate] // info_use.go, made at first use
 	dtree              directionTreeBook                 // direction_tree.go: the direction tree the apps were last told of
@@ -822,6 +823,7 @@ func New(o Options) *Service {
 	s.recoveryBootEpoch.Store(&bootEpoch)
 	s.tasks.timings = o.TaskTimings
 	s.setStore(o.Store)
+	s.tevents = todoevents.New(s.book(), s.currentStore(), todoEventsHost{s: s})
 	s.dismissals = newDismissals(s)
 	s.accept = newAcceptance(s)
 	s.writerLease.SetFence(o.WriterLeaseFence)
@@ -1102,6 +1104,9 @@ func (s *Service) setStore(fn func() Store) {
 		database.UseTodoState(statestore.Machine{})
 	}
 	s.storeFn.Store(&fn)
+	if s.tevents != nil {
+		s.tevents.BindStore(s.currentStore())
+	}
 	s.bindRelayBooks()
 	traytell.Invalidate()
 }

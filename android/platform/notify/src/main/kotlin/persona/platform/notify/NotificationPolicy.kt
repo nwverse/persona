@@ -4,6 +4,7 @@ import persona.core.contracts.Interaction
 import persona.core.contracts.NotifyEvent
 import persona.core.contracts.Resolution
 import persona.core.contracts.SessionKey
+import persona.core.data.ProjectionAdapters
 import persona.core.domain.answer.AnswerEntry
 import persona.core.domain.answer.AnswerRequirement
 import persona.core.domain.answer.ApprovalAction
@@ -40,8 +41,11 @@ internal data class NotificationAction(
 internal object NotificationPolicy {
     fun expired(ix: Interaction, now: Instant = Instant.now()): Boolean = RequestExpiry.expired(ix.expiresAt, now)
 
-    fun actions(ix: Interaction): List<NotificationAction> = if (ix.isSecretHandoff || ix.isSupervisorHeld || ix.isTerminalOnly) emptyList() else
-        ApprovalPolicy.actions(AnswerEntry.Notification, ix.kind, locked = true).sortedBy { order(it.id) }.flatMap { policy ->
+    fun actions(ix: Interaction): List<NotificationAction> {
+        if (ix.isSecretHandoff || ix.isSupervisorHeld || ix.isTerminalOnly) return emptyList()
+        val actions = ApprovalPolicy.actions(AnswerEntry.Notification, ix.kind, locked = true)
+        if (ProjectionAdapters.enabled) ProjectionAdapters.approvalPolicy(AnswerEntry.Notification, ix.kind, true, actions)
+        return actions.sortedBy { order(it.id) }.flatMap { policy ->
             fun action(key: String, label: String?, answer: AnswerAction, draft: AnswerDraft = AnswerDraft(), @StringRes labelRes: Int? = null) =
                 NotificationAction(
                     key, label, policy.authentication != Authentication.None,
@@ -73,6 +77,7 @@ internal object NotificationPolicy {
                 else -> emptyList()
             }
         }
+    }
 
     /**
      * Saying no on the left, yes on the right ("Deny" / "Allow", "Send back" / "Approve"), as in Android's dialogs and on the ongoing

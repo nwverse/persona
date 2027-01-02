@@ -50,6 +50,9 @@ import { bindAgentNamesCore, clearAgentNamesCore } from '../core/AgentNamesProje
 import { bindRewindEditCore, clearRewindEditCore } from '../core/RewindEditProjection';
 import { bindReplyLanguageCore, clearReplyLanguageCore } from '../core/ReplyLanguageProjection';
 import { bindFileTypesCore, clearFileTypesCore } from '../core/FileTypesProjection';
+import { bindBackgroundFoldCore, clearBackgroundFoldCore } from '../core/BackgroundFoldProjection';
+import { bindCardActionsCore, clearCardActionsCore } from '../core/CardActionsProjection';
+import { bindTriageCore, clearTriageCore } from '../core/TriageProjection';
 import { bindChatExportCore, clearChatExportCore } from '../core/ChatExportProjection';
 import { bindDueGroupsCore, clearDueGroupsCore } from '../core/DueGroupsProjection';
 import { bindGraphLayoutCore, clearGraphLayoutCore } from '../core/GraphLayoutProjection';
@@ -222,6 +225,33 @@ function projectGraphLayout(input: string): string {
 }
 
 @Concurrent
+function projectBackgroundFold(input: string): string {
+  try {
+    return native.coreProjectBackgroundFold(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectCardActions(input: string): string {
+  try {
+    return native.coreProjectCardActions(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectTriage(input: string): string {
+  try {
+    return native.coreProjectTriage(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
 function projectChatExport(input: string): string {
   try {
     return native.coreProjectChatExport(input);
@@ -356,6 +386,9 @@ function ensureProjectionTargetsAttached(): void {
     bindRewindEditCore(projectionWorker(hooks.coreProjectRewindEdit));
     bindReplyLanguageCore(projectionWorker(hooks.coreProjectReplyLanguage));
     bindFileTypesCore(projectionWorker(hooks.coreProjectFileTypesExt), byteWorker(hooks.coreProjectFileTypes));
+    bindBackgroundFoldCore(projectionWorker(hooks.coreProjectBackgroundFold));
+    bindCardActionsCore(projectionWorker(hooks.coreProjectCardActions));
+    bindTriageCore(projectionWorker(hooks.coreProjectTriage));
     bindChatExportCore(projectionWorker(hooks.coreProjectChatExport));
     bindDueGroupsCore(projectionWorker(hooks.coreProjectDueGroups));
     bindGraphLayoutCore(projectionWorker(hooks.coreProjectGraphLayout));
@@ -386,6 +419,9 @@ function ensureProjectionTargetsAttached(): void {
     clearRewindEditCore();
     clearReplyLanguageCore();
     clearFileTypesCore();
+    clearBackgroundFoldCore();
+    clearCardActionsCore();
+    clearTriageCore();
     clearChatExportCore();
     clearDueGroupsCore();
     clearGraphLayoutCore();
@@ -413,8 +449,9 @@ function displayReplay<I>(available: () => boolean, project: (input: I) => strin
 
 function buildNativeCoreHooks(): CoreProjectionHooks {
   const hooks: CoreProjectionHooks = {};
-  hooks.coreProjectBackgroundFold = displayReplay(() => typeof native.coreProjectBackgroundFold === 'function',
-    (input: string): string => native.coreProjectBackgroundFold(input));
+  hooks.coreProjectBackgroundFold = optionalWorker(() => typeof native.coreProjectBackgroundFold === 'function', projectBackgroundFold);
+  hooks.coreProjectCardActions = optionalWorker(() => typeof native.coreProjectCardActions === 'function', projectCardActions);
+  hooks.coreProjectTriage = optionalWorker(() => typeof native.coreProjectTriage === 'function', projectTriage);
   // Probe each replay separately. Neither older symbols nor these new ones may hide a sibling.
   bindLinkRouting(hooks);
   // Register the transferable functions themselves, not the replay wrapper's capturing closure.
@@ -537,16 +574,6 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
         }
       };
     }
-    if (typeof native.coreProjectTriage === 'function') {
-      hooks.coreProjectTriage = (input: string): string => {
-        try {
-          return native.coreProjectTriage(input);
-        } catch (_) {
-          // A failed replay is unavailable, not a successful snapshot with zero tasks.
-          return '';
-        }
-      };
-    }
     if (typeof native.coreProjectSidebarChats === 'function') {
       hooks.coreProjectSidebarChats = projectSidebarChats;
     }
@@ -575,16 +602,6 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
         try {
           return native.coreProjectFoldSources(input);
         } catch (_) {
-          return '';
-        }
-      };
-    }
-    if (typeof native.coreProjectCardActions === 'function') {
-      hooks.coreProjectCardActions = (input: string): string => {
-        try {
-          return native.coreProjectCardActions(input);
-        } catch (_) {
-          // Do not turn a failed replay into a successful result with no card.
           return '';
         }
       };
