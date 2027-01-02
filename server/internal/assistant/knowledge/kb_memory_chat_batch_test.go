@@ -3,6 +3,7 @@ package knowledge
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -28,7 +29,7 @@ func TestChatWindowRestartRetryAndRevoke(t *testing.T) {
 	lost := errors.New("lost response")
 	p := &retainTestProvider{configured: true, consumer: "writer", write: func(event kbwire.DurableEvent, m kbwire.RetainMaterial) error {
 		sent = append(sent, event.Position)
-		if !strings.Contains(m.Content, "last message") || !strings.Contains(m.Content, "first message") {
+		if !strings.Contains(m.Content, "Health check failures=2 alerts=3") || !strings.Contains(m.Content, "last message") || !strings.Contains(m.Content, "first message") {
 			t.Fatal("incomplete day")
 		}
 		if len(sent) == 1 {
@@ -48,7 +49,7 @@ func TestChatWindowRestartRetryAndRevoke(t *testing.T) {
 	e.Store.RecordSourceEvents = func() bool { return true }
 	at := time.Now().UTC().Truncate(24 * time.Hour).Add(time.Hour)
 	retainTestIngest(t, e, "thread", "one", "first message", at)
-	retainTestIngest(t, e, "thread", "two", "second message", at.Add(time.Minute))
+	retainTestIngest(t, e, "thread", "two", "Health check failures=2 alerts=3", at.Add(time.Minute))
 	retainTestIngest(t, e, "thread", "three", "last message", at.Add(2*time.Minute))
 	events, err := e.Store.SourceEventReceipts(0, 3)
 	if err != nil || len(events) != 3 || ordinaryChatUpdate(events[0]) {
@@ -207,4 +208,69 @@ func TestChatRetainOwnerSpeakerContext(t *testing.T) {
 		return
 	}
 	t.Fatal("missing archive day")
+}
+
+func TestMixedDayRetainRechecksSourceOnRetry(t *testing.T) {
+	ctx := t.Context()
+	f := newFakeHub()
+	f.setZone(t, "UTC")
+	c := newComponent(t, f, newKBStore(), Options{Dir: t.TempDir()})
+	e := kbEng(t, c)
+	e.Store.RecordSourceEvents = func() bool { return true }
+	p := &retainTestProvider{configured: true, consumer: "writer"}
+	c.BindExtensions(p)
+	at := time.Now().UTC().Truncate(24 * time.Hour).Add(time.Hour)
+	const reply = "Keep the previous schedule"
+	msgs := []kb.SourceMessage{
+		{ID: "1", Text: "Health check failures=2 alerts=3", SenderName: "Example", At: at},
+		{ID: "2", Text: reply, Mine: true, At: at.Add(time.Minute)},
+	}
+	if n, err := e.Ingest(ctx, kbSentSource{}, kb.SourceChat{ID: "chat", Kind: "dm"}, msgs); err != nil || n != 2 {
+		t.Fatal(n, err)
+	}
+	events, err := e.Store.SourceEventReceipts(0, 1)
+	if err != nil || len(events) != 1 {
+		t.Fatal(err)
+	}
+	refs := events[0].SourceRefs
+	i := slices.IndexFunc(refs, func(r kbwire.DurableSourceRef) bool { return r.Day != "" })
+	if i < 0 {
+		t.Fatal("missing day")
+	}
+	read := func(pending *kbwire.RetainPending, want bool) *kbwire.RetainMaterial {
+		t.Helper()
+		m, err := c.retainChatMaterial(ctx, e, p.consumer, refs[i], pending, events[0].Position)
+		if err != nil || (m != nil) != want || m != nil && !strings.Contains(m.Content, reply) {
+			t.Fatalf("material present=%v want=%v err=%v", m != nil, want, err)
+		}
+		return m
+	}
+	pending := pendingRetainMaterial(*read(nil, true))
+	read(pending, true)
+	p.allow = func([]string) bool { return false }
+	read(pending, false)
+	p.allow = nil
+	chat, ok := e.Store.Chat(string(refs[i].ChatID))
+	if !ok {
+		t.Fatal("missing chat")
+	}
+	for _, kind := range []string{kb.RuleBot, kb.ChatKindSystem, kb.RuleDM} {
+		chat.Kind = kind
+		if err := e.Store.PutChat(chat); err != nil {
+			t.Fatal(err)
+		}
+		read(nil, kind == kb.RuleDM)
+		read(pending, kind == kb.RuleDM)
+	}
+	if _, err := e.ApplyUser(kb.KindChat, chat.ID, kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
+		t.Fatal(err)
+	}
+	read(pending, false)
+	pending = pendingRetainMaterial(*read(nil, true))
+	read(pending, true)
+	if counts, err := e.ForgetSource("example"); err != nil || len(counts.Chats) != 1 {
+		t.Fatal(counts, err)
+	}
+	read(nil, false)
+	read(pending, false)
 }
