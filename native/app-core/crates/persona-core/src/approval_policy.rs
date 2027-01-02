@@ -157,7 +157,7 @@ impl Query {
         }
     }
 
-    fn actions(&self) -> Vec<Action> {
+    fn with_actions<T>(&self, emit: impl FnOnce(&[Action]) -> T) -> T {
         use ActionId::*;
         use Authentication::{None as NoAuth, PlatformDefault, Required};
         use Kind::*;
@@ -167,19 +167,22 @@ impl Query {
         let unified = self.profile == Profile::Unified;
         match self.entry {
             Entry::Conversation => {
-                let mut actions = match self.kind {
-                    Plan if unified => vec![
+                let dismiss = required(Dismiss);
+                match self.kind {
+                    Plan if unified => emit(&[
                         required(ApproveAll).requiring(&[FullPlanRead, FeedbackEmpty]),
                         required(ApproveEdits).requiring(&[FeedbackEmpty]),
                         required(ApproveStepwise).requiring(&[FeedbackEmpty]),
                         required(Reject),
-                    ],
-                    Plan => vec![
+                        dismiss,
+                    ]),
+                    Plan => emit(&[
                         required(ApproveAll).requiring(&[NotRejecting]),
                         required(ApproveEdits).requiring(&[NotRejecting]),
                         required(Reject),
-                    ],
-                    Permission => vec![
+                        dismiss,
+                    ]),
+                    Permission => emit(&[
                         required(Allow).requiring(if unified { &[ReasonEmpty] } else { &[] }),
                         required(Deny),
                         required(Always).requiring(if unified {
@@ -187,56 +190,58 @@ impl Query {
                         } else {
                             &[SessionPresent]
                         }),
-                    ],
-                    Question => vec![required(Answer)],
-                    Screen => vec![required(ScreenAnswer)],
-                };
-                actions.push(required(Dismiss));
-                actions
+                        dismiss,
+                    ]),
+                    Question => emit(&[required(Answer), dismiss]),
+                    Screen => emit(&[required(ScreenAnswer), dismiss]),
+                }
             }
             Entry::Notification | Entry::LockScreen => {
                 let notification = self.entry == Entry::Notification;
-                let mut actions = match self.kind {
-                    Plan if notification => vec![
+                let open = required(OpenApp);
+                match self.kind {
+                    Plan if notification => emit(&[
                         required(ApproveEdits),
                         self.action(Reject, if unified { NoAuth } else { Required })
                             .with_input(TextInput::Feedback),
-                    ],
-                    Plan => vec![required(ApproveEdits)],
-                    Permission => vec![
+                        open,
+                    ]),
+                    Plan => emit(&[required(ApproveEdits), open]),
+                    Permission => emit(&[
                         required(Allow),
                         self.action(Deny, NoAuth).with_input(if notification && unified {
                             TextInput::Message
                         } else {
                             TextInput::None
                         }),
-                    ],
-                    Question if notification && unified => {
-                        vec![required(ChooseOption).requiring(&[SingleQuestionSingleChoice, QuestionNotIrreversible])]
+                        open,
+                    ]),
+                    Question if notification && unified => emit(&[
+                        required(ChooseOption).requiring(&[SingleQuestionSingleChoice, QuestionNotIrreversible]),
+                        open,
+                    ]),
+                    Screen if notification && unified => {
+                        emit(&[required(ChooseOption).requiring(&[PlainDialogOption]), open])
                     }
-                    Screen if notification && unified => vec![required(ChooseOption).requiring(&[PlainDialogOption])],
-                    Question | Screen => vec![],
-                };
-                actions.push(required(OpenApp));
-                actions
+                    Question | Screen => emit(&[open]),
+                }
             }
             Entry::Watch => {
                 let yes = if unified { Required } else { PlatformDefault };
                 let no = if unified { NoAuth } else { PlatformDefault };
-                let mut actions = match self.kind {
-                    Plan => vec![self.action(ApproveEdits, yes), self.action(Reject, no)],
-                    Permission => vec![self.action(Allow, yes), self.action(Deny, no)],
-                    Question => vec![self.action(Answer, PlatformDefault)],
-                    Screen => vec![self.action(ScreenAnswer, PlatformDefault)],
-                };
-                actions.push(self.action(Dismiss, PlatformDefault));
-                actions
+                let dismiss = self.action(Dismiss, PlatformDefault);
+                match self.kind {
+                    Plan => emit(&[self.action(ApproveEdits, yes), self.action(Reject, no), dismiss]),
+                    Permission => emit(&[self.action(Allow, yes), self.action(Deny, no), dismiss]),
+                    Question => emit(&[self.action(Answer, PlatformDefault), dismiss]),
+                    Screen => emit(&[self.action(ScreenAnswer, PlatformDefault), dismiss]),
+                }
             }
-            Entry::SiriShortcut => vec![required(match self.kind {
+            Entry::SiriShortcut => emit(&[required(match self.kind {
                 Plan => ApproveEdits,
                 Permission => Allow,
                 Question | Screen => OpenApp,
-            })],
+            })]),
         }
     }
 }
@@ -245,17 +250,19 @@ impl Query {
 pub fn project_json(json: &str) -> Result<String, &'static str> {
     const INVALID: &str = "approval_policy: invalid input";
     #[derive(Serialize)]
-    struct Policy {
-        actions: Vec<Action>,
+    struct Policy<'a> {
+        actions: &'a [Action],
     }
     if json.len() > crate::REPLAY_LIMIT {
         return Err(INVALID);
     }
     let query: Query = record(json).ok_or(INVALID)?;
-    serde_json::to_string(&Policy {
-        actions: query.actions(),
+    query.with_actions(|actions| {
+        // One through five actions, with longer requirements on decisions made in the app.
+        let mut bytes = Vec::with_capacity(16 + 144 * actions.len());
+        serde_json::to_writer(&mut bytes, &Policy { actions }).map_err(|_| INVALID)?;
+        String::from_utf8(bytes).map_err(|_| INVALID)
     })
-    .map_err(|_| INVALID)
 }
 
 #[cfg(test)]
