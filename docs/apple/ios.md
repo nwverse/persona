@@ -2556,8 +2556,8 @@ words and states are the Web's (its `FrontLaneLine`).
   back is one line, "Taken back from <lead> and sent to Persona". A state this build does not know names the lead alone.
 - **Who declares it.** Only a message typed in the composer of the main conversation, while its manager decided the
   feature is on (`features`, else the stored `front_lane`), says `front_lane` in `X-Persona-Features`
-  (`AppModel.offerToFrontLane`, `declaresFrontLane`). The iPhone, iPad, Mac and Apple Vision Pro apps share that
-  composer and that feed. The watch, the share sheet, Siri and Shortcuts, a notification's reply, calls, CarPlay, cards
+  (`AppModel.offerToFrontLane`, `declaresFrontLane`). The message that takes one back from a lead says it too. The
+  iPhone, iPad, Mac and Apple Vision Pro apps share that composer and that feed. The watch, the share sheet, Siri and Shortcuts, a notification's reply, calls, CarPlay, cards
   and the messages the app writes itself send through paths that declare nothing, so they always go to the main chat.
   With the switch off, or an older manager, no send changes.
 - **One copy.** The hub answers such a send `{"ok":true,"front_lane":"answer"}`: the bubble leaves the outbox with no
@@ -2569,11 +2569,23 @@ words and states are the Web's (its `FrontLaneLine`).
   retry under one operation id to say the same. A message sent again under a new id names none.
 - **Send to Persona instead** shows while the lead waits. It queues the same words as an ordinary outbox message with
   `front_lane_back` and, for one of two requests, `front_lane_back_part`, both kept on disk, so Retry and a relaunch ask
-  the same (`AppModel.takeBackFromLead`). A second tap sends nothing while the first is on its way. It never resumes
-  or starts a conversation. When the lead has the message by now, the hub answers as above and the app says "The lead
-  may have it already, so it stays there".
+  the same, and the send declares `front_lane` (`AppModel.takeBackFromLead`). A message sent again under a new id keeps
+  both. It never resumes or starts a conversation. When the lead has the message by now, the hub answers as above and the
+  app says "The lead may have it already, so it stays there".
+- **One copy while it is taken back.** From the tap until that outbox message is gone, its bubble has the words, so the
+  receipt leaves its own copy of them out and offers no second Send to Persona instead (`AppModel.isTakingBack`,
+  `FrontLaneLine`). That covers a try that failed and waits for Retry. The receipt's words are back when the bubble went
+  and the main conversation did not take the message: the lead keeps it, or the owner deleted the failed try. Once the
+  main conversation has it, the receipt is the one line "Taken back from <lead> and sent to Persona".
+- **Placements.** The lead's name as a link and Send to Persona instead are the two entries of
+  `core/conversation.front-lane-receipt` (`FrontLaneReceiptPlacement` in `SecondaryPagePlacements.swift`), registered for
+  `ios:compact`, `ios:regular` and `macos:regular`. The region sits behind the feature `front_lane`
+  (`spec/ui-governance/parent-gates.json`), so both are offered from the start, as `more`: the line has no menu, and any
+  placement but hidden shows the control in place. Each shows unless this device's layout hides it
+  (`FrontLaneReceiptPlacement.shows(in:)`); hidden, the lead's name is plain text. No settings page lists the region while
+  the feature is a Lab.
 - **Labs.** The two switches are on the Web's Labs page. The app has no switch for a Lab of this stored kind.
-- Tests: `FrontLaneTests`.
+- Tests: `FrontLaneTests`, and `SecondaryPagePlacementsTests` for the placements.
 
 ## Briefing card (#2320)
 

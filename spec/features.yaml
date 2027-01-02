@@ -135,7 +135,7 @@ features:
     stage: dev
     audience: assistant
     scope: manager
-    clients: [server, web]
+    clients: [server, web, ios]
     kind: additive
     cost: model
     data_when_off: keep_readonly
