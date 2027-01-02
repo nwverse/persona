@@ -19,7 +19,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onRoot
@@ -41,13 +43,18 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowSystemClock
+import persona.core.designsystem.AppOverlayWindowRegistry
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.AppStyleStore
+import persona.core.designsystem.JFullScreen
+import persona.core.designsystem.LocalAppOverlayWindowRegistry
 import persona.core.designsystem.LocalAppStyleStore
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.PhoneScreenshotStatusBarLayout
 import persona.core.designsystem.StatusBarRectDp
 import java.io.File
+import java.time.Duration
 
 @RunWith(AndroidJUnit4::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -337,6 +344,89 @@ class AppScreenshotWatermarkTest {
         } finally {
             decoded.recycle()
         }
+    }
+
+    @Test fun fullScreenDialogHostsShareSaveOverlayInDialogWindowAndRecapturesWithoutPreviousBar() {
+        val store = AppStyleStore(context).apply { setScreenshotBannerEnabled(true) }
+        val observer = FakeAppScreenCaptureObserver()
+        val overlayRegistry = AppOverlayWindowRegistry()
+        val density = 2f
+        val widthPx = (412 * density).toInt()
+        val heightPx = (915 * density).toInt()
+        val slot = PhoneScreenshotStatusBarLayout.slot(
+            windowWidthDp = 412f,
+            windowHeightDp = 915f,
+            statusBarTopDp = 36f,
+        )!!
+        var overlayVisibleDuringCapture = false
+        var captureCount = 0
+        val capturer = AppWindowCapturer {
+            captureCount++
+            // On a second screenshot while the first Share/Save bar was visible, the bar must have
+            // already left the composition/frame tree before capture() runs.
+            val nodes = rule.onAllNodes(hasTestTag("app-screenshot-watermark-overlay"), useUnmergedTree = true)
+                .fetchSemanticsNodes()
+            if (nodes.isNotEmpty()) {
+                overlayVisibleDuringCapture = true
+            }
+            val bmp = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888).apply {
+                eraseColor(Color.BLACK)
+            }
+            AppWindowCapture(bitmap = bmp, density = density, slot = slot, darkOverride = true)
+        }
+        val sharedFiles = mutableListOf<File>()
+
+        rule.setContent {
+            CompositionLocalProvider(
+                LocalAppStyleStore provides store,
+                LocalAppOverlayWindowRegistry provides overlayRegistry,
+                LocalAppScreenCaptureObserver provides observer,
+                LocalAppWindowCapturer provides capturer,
+            ) {
+                PersonaTheme(darkTheme = false, reduceMotion = true, style = AppStyle.Glass) {
+                    Box(Modifier.fillMaxSize().background(PersonaTheme.palette.background)) {
+                        Text("Base Activity Page")
+                        JFullScreen(onDismiss = {}) {
+                            Text("Full-Screen Viewer / Search / Reader")
+                        }
+                        AppScreenshotWatermarkHost(
+                            blocked = false,
+                            onShareFiles = { files ->
+                                sharedFiles += files
+                                true
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+        assertNotNull(overlayRegistry.topEntry)
+        assertTrue(overlayRegistry.topEntry!!.fullScreen)
+
+        // First screenshot over JFullScreen: Share/Save bar must be hosted inside the Dialog window.
+        rule.runOnIdle { observer.fireCapture() }
+        awaitWatermarkReady()
+        rule.onNode(
+            hasTestTag("app-screenshot-watermark-overlay") and hasAnyAncestor(isDialog()),
+            useUnmergedTree = true,
+        ).assertIsDisplayed()
+        rule.onNode(
+            hasTestTag("app-screenshot-watermark-share") and hasAnyAncestor(isDialog()),
+            useUnmergedTree = true,
+        ).performClick()
+        assertEquals(1, sharedFiles.size)
+
+        // Second screenshot while the first bar is still showing (past debounce window):
+        // the previous bar must be hidden and flushed across frames before capture() executes.
+        ShadowSystemClock.advanceBy(Duration.ofMillis(1_000))
+        rule.runOnIdle { observer.fireCapture() }
+        awaitCondition { captureCount == 2 }
+        awaitWatermarkReady()
+        assertFalse(
+            "Previous Share/Save overlay must be removed from the frame before the second capture",
+            overlayVisibleDuringCapture,
+        )
     }
 
     @Test fun activityObserverDegradesSafelyBelowApi34() {

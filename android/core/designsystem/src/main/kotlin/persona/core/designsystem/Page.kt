@@ -435,7 +435,10 @@ fun JFullScreen(onDismiss: () -> Unit, content: @Composable () -> Unit) {
                 }
             }
             CompositionLocalProvider(LocalSplitDetail provides null) {
-                Box(Modifier.fillMaxSize().background(PersonaTheme.palette.background)) { content() }
+                Box(Modifier.fillMaxSize().background(PersonaTheme.palette.background)) {
+                    content()
+                    RegisterAppOverlayWindow(fullScreen = true, overlayModifier = Modifier.matchParentSize())
+                }
             }
         }
     }

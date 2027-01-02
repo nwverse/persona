@@ -228,6 +228,7 @@ fun JSheet(
                     JToastHost(toast, Modifier.align(Alignment.TopCenter).then(toastModifier))
                 }
             }
+            RegisterAppOverlayWindow(fullScreen = false, overlayModifier = Modifier.matchParentSize())
         }
         }
         }
@@ -451,7 +452,14 @@ fun JDialog(
     AlertDialog(
         onDismissRequest = dismissRequest, modifier = Modifier.hardwareShortcutDismiss(dismissRequest, shortcutHelpOwner),
         containerColor = palette.surfaceOpaque, shape = PersonaTheme.shapes.panelShape, tonalElevation = 0.dp,
-        title = { RetainedTextDensity(densities) { InterfaceContent { Text(title, style = PersonaTheme.type.title, color = palette.ink) } } },
+        title = {
+            RetainedTextDensity(densities) {
+                InterfaceContent {
+                    RegisterAppOverlayWindow(fullScreen = false, canHostOverlay = false)
+                    Text(title, style = PersonaTheme.type.title, color = palette.ink)
+                }
+            }
+        },
         text = if (text == null && content == null) null else ({
             RetainedTextDensity(densities) {
                 InterfaceContent {

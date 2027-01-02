@@ -12,6 +12,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.PixelCopy
+import android.view.View
+import android.view.Window
 import androidx.annotation.RequiresApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,6 +36,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
@@ -60,10 +63,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
+import persona.core.designsystem.AppOverlayWindowRegistry
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.FeedbackNotice
 import persona.core.designsystem.FeedbackStyle
 import persona.core.designsystem.JToastHost
+import persona.core.designsystem.LocalAppOverlayWindowRegistry
 import persona.core.designsystem.LocalAppStyleStore
 import persona.core.designsystem.LocalGlassSource
 import persona.core.designsystem.PersonaScreenshotRepoLockup
@@ -94,14 +99,16 @@ internal interface AppScreenCaptureObserver {
 /** Optional test override for app-wide screenshot detection. */
 internal val LocalAppScreenCaptureObserver = compositionLocalOf<AppScreenCaptureObserver?> { null }
 
-/** Snapshot of the full current Activity window alongside its resolved top status-bar watermark slot. */
+/** Snapshot of the visible application window(s) alongside the resolved top status-bar watermark slot. */
 internal data class AppWindowCapture(
     val bitmap: Bitmap,
     val density: Float,
     val slot: PhoneScreenshotStatusBarLayout?,
+    /** Optional override when the topmost window uses a fixed dark appearance (e.g. ImageViewer). */
+    val darkOverride: Boolean? = null,
 )
 
-/** Abstraction for capturing the current full window bitmap + status-bar layout (injectable in tests). */
+/** Abstraction for capturing the current visible window bitmap + status-bar layout (injectable in tests). */
 internal fun interface AppWindowCapturer {
     suspend fun capture(): AppWindowCapture?
 }
@@ -160,34 +167,112 @@ internal class ActivityAppScreenCaptureObserver(
 }
 
 /**
- * Captures the current full Activity window (keeping the page's real top bar intact) and resolves
- * its portrait status-bar watermark slot via [PhoneScreenshotStatusBarLayout.fromWindowInsets].
+ * Captures the currently visible application screen — including full-screen Compose Dialogs
+ * (`JFullScreen` viewers/search/full-text pages) and platform bottom sheets (`JSheet` /
+ * `JSettingsSheet` / `JPageSizedSettingsSheet`) tracked in [overlayRegistry] — and resolves the
+ * portrait status-bar watermark slot via [PhoneScreenshotStatusBarLayout.fromWindowInsets].
  */
 internal class ActivityAppWindowCapturer(
     private val activity: Activity,
+    private val overlayRegistry: AppOverlayWindowRegistry? = null,
 ) : AppWindowCapturer {
     override suspend fun capture(): AppWindowCapture? = withContext(Dispatchers.Main) {
         if (activity.isFinishing || activity.isDestroyed) return@withContext null
-        val window = activity.window ?: return@withContext null
-        val decor = window.decorView
-        val width = decor.width
-        val height = decor.height
-        if (width <= 0 || height <= 0) return@withContext null
+        val baseWindow = activity.window ?: return@withContext null
+        val baseDecor = baseWindow.decorView
+        val baseWidth = baseDecor.width
+        val baseHeight = baseDecor.height
+        if (baseWidth <= 0 || baseHeight <= 0) return@withContext null
+
         val density = activity.resources.displayMetrics.density.coerceAtLeast(1f)
+        val activeOverlays = overlayRegistry?.activeEntries.orEmpty()
+        val topOverlay = activeOverlays.lastOrNull()
+
+        // If a non-fullscreen alert/dialog is open that cannot host the Share/Save overlay, skip
+        // cleanly so we never capture an obscured window or trap the action bar behind an alert.
+        if (topOverlay != null && !topOverlay.canHostOverlay) {
+            return@withContext null
+        }
+
+        // Resolve status-bar slot from the topmost full-screen window if present, else the base Activity window.
+        val topOverlayWindow = topOverlay?.windowProvider?.invoke()
+        val slotWindow = if (topOverlay != null && topOverlay.fullScreen && topOverlayWindow != null) {
+            topOverlayWindow
+        } else {
+            baseWindow
+        }
+        val slotDecor = slotWindow.decorView
+        val slotWidth = slotDecor.width.takeIf { it > 0 } ?: baseWidth
+        val slotHeight = slotDecor.height.takeIf { it > 0 } ?: baseHeight
+        val slotInsets = slotDecor.rootWindowInsets ?: baseDecor.rootWindowInsets
         val slot = PhoneScreenshotStatusBarLayout.fromWindowInsets(
-            windowWidthPx = width,
-            windowHeightPx = height,
+            windowWidthPx = slotWidth,
+            windowHeightPx = slotHeight,
             density = density,
-            windowInsets = decor.rootWindowInsets,
+            windowInsets = slotInsets,
         ) ?: return@withContext null
 
-        val bitmap = captureWindowBitmap(window, decor, width, height) ?: return@withContext null
-        AppWindowCapture(bitmap = bitmap, density = density, slot = slot)
+        // If the topmost overlay is a full-screen dialog window (e.g. ImageViewer, ChatSearchScreen,
+        // FullTextReader), capture it directly. Otherwise capture the base Activity window and
+        // composite any open overlay windows (sheets/settings) on top at their screen offsets.
+        if (topOverlay != null && topOverlay.fullScreen) {
+            val dialogWindow = topOverlayWindow ?: return@withContext null
+            val dialogDecor = dialogWindow.decorView
+            if (dialogDecor.width <= 0 || dialogDecor.height <= 0) return@withContext null
+            val dialogBmp = captureWindowBitmap(dialogWindow, dialogDecor, dialogDecor.width, dialogDecor.height)
+                ?: return@withContext null
+            return@withContext AppWindowCapture(
+                bitmap = dialogBmp,
+                density = density,
+                slot = slot,
+                darkOverride = topOverlay.dark,
+            )
+        }
+
+        val composed = captureWindowBitmap(baseWindow, baseDecor, baseWidth, baseHeight)
+            ?: return@withContext null
+        if (activeOverlays.isNotEmpty()) {
+            val baseLoc = IntArray(2)
+            baseDecor.getLocationOnScreen(baseLoc)
+            val canvas = Canvas(composed)
+            for (overlay in activeOverlays) {
+                val overlayWindow = overlay.windowProvider() ?: run {
+                    if (!composed.isRecycled) composed.recycle()
+                    return@withContext null
+                }
+                val overlayDecor = overlayWindow.decorView
+                val ow = overlayDecor.width
+                val oh = overlayDecor.height
+                if (ow <= 0 || oh <= 0) {
+                    if (!composed.isRecycled) composed.recycle()
+                    return@withContext null
+                }
+                val overlayBmp = captureWindowBitmap(overlayWindow, overlayDecor, ow, oh) ?: run {
+                    if (!composed.isRecycled) composed.recycle()
+                    return@withContext null
+                }
+                try {
+                    val overlayLoc = IntArray(2)
+                    overlayDecor.getLocationOnScreen(overlayLoc)
+                    val dx = (overlayLoc[0] - baseLoc[0]).toFloat()
+                    val dy = (overlayLoc[1] - baseLoc[1]).toFloat()
+                    canvas.drawBitmap(overlayBmp, dx, dy, null)
+                } finally {
+                    if (!overlayBmp.isRecycled) overlayBmp.recycle()
+                }
+            }
+        }
+        AppWindowCapture(
+            bitmap = composed,
+            density = density,
+            slot = slot,
+            darkOverride = topOverlay?.dark,
+        )
     }
 
     private suspend fun captureWindowBitmap(
-        window: android.view.Window,
-        decor: android.view.View,
+        window: Window,
+        decor: View,
         width: Int,
         height: Int,
     ): Bitmap? {
@@ -353,16 +438,15 @@ private const val WATERMARK_CAPTURE_DEBOUNCE_MS = 600L
 private const val WATERMARK_OVERLAY_AUTO_DISMISS_MS = 12_000L
 
 /**
- * App-root screenshot watermark host (#53595) covering every mobile page (Assistant, Agents, More,
- * Inbox, To-dos, Knowledge, Settings, etc.).
+ * App-root screenshot watermark host (#53595) covering every mobile page — including separate
+ * platform Dialog/Sheet windows (`JFullScreen` image viewer, search, full-text reader, `JSheet` /
+ * `JSettingsSheet`) via [LocalAppOverlayWindowRegistry].
  *
  * When Settings › Appearance › "Persona banner in screenshots" is enabled and the user takes a
  * system screenshot on a portrait phone window (with safe status-bar room), this captures the
- * current full window (leaving the page's original top bar untouched), composites the centered
+ * topmost visible window(s) (leaving the page's original top bar untouched), composites the centered
  * single-line `GitHub mark + nwverse/persona` lockup into the top status-bar safe slot off the main
- * thread, and surfaces a lightweight dismissible Share / Save bar. On landscape, tablets, unfolded
- * foldables, hidden status bars, automation runs, or when a centered cutout leaves no safe room, it
- * skips quietly without showing an overlay.
+ * thread, and surfaces a lightweight dismissible Share / Save bar in that same topmost window.
  */
 @Composable
 internal fun AppScreenshotWatermarkHost(
@@ -379,14 +463,15 @@ internal fun AppScreenshotWatermarkHost(
 
     val styleStore = LocalAppStyleStore.current
     val enabled = styleStore?.screenshotBannerEnabled?.collectAsState()?.value == true
+    val overlayRegistry = LocalAppOverlayWindowRegistry.current
 
     val injectedObserver = LocalAppScreenCaptureObserver.current
     val observer = remember(context, injectedObserver) {
         injectedObserver ?: context.findActivity()?.let(::ActivityAppScreenCaptureObserver)
     }
     val injectedCapturer = LocalAppWindowCapturer.current
-    val capturer = remember(context, injectedCapturer) {
-        injectedCapturer ?: context.findActivity()?.let(::ActivityAppWindowCapturer)
+    val capturer = remember(context, injectedCapturer, overlayRegistry) {
+        injectedCapturer ?: context.findActivity()?.let { ActivityAppWindowCapturer(it, overlayRegistry) }
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -424,6 +509,7 @@ internal fun AppScreenshotWatermarkHost(
         onDispose {
             saveJob?.cancel()
             saveJob = null
+            overlayRegistry?.setOverlayFor(null, null)
             dismissOverlay()
         }
     }
@@ -451,8 +537,8 @@ internal fun AppScreenshotWatermarkHost(
         }
     }
 
-    // Capture the full window bitmap while the floating Share/Save overlay is hidden so the
-    // watermarked copy never includes our own overlay card.
+    // Capture the visible window bitmap only after any previously shown Share/Save overlay has been
+    // recomposed and drawn off screen so a second screenshot within 12s never captures our own bar.
     LaunchedEffect(pendingRunId, enabled, blocked) {
         val runId = pendingRunId
         if (runId == 0 || !enabled || blocked) return@LaunchedEffect
@@ -461,10 +547,12 @@ internal fun AppScreenshotWatermarkHost(
             return@LaunchedEffect
         }
         stageJob = null
-        // Hide any previous overlay before capturing the window cleanly.
         if (overlayState != WatermarkOverlayState.Hidden) {
             overlayState = WatermarkOverlayState.Hidden
-            yield()
+            // Wait two vsync frames so Compose commits the hidden state and RenderThread draws the
+            // clean frame without the previous floating bar before PixelCopy reads the surface.
+            withFrameNanos { }
+            withFrameNanos { }
         }
         try {
             val captured = activeCapturer.capture()
@@ -519,7 +607,7 @@ internal fun AppScreenshotWatermarkHost(
                     slot = activeSlot,
                     density = activeStage.capture.density,
                     lockupLayer = lockupLayer,
-                    dark = dark,
+                    dark = activeStage.capture.darkOverride ?: dark,
                     style = style,
                     onRecorded = {
                         if (stageLaidOutRun != activeStage.runId) stageLaidOutRun = activeStage.runId
@@ -565,11 +653,14 @@ internal fun AppScreenshotWatermarkHost(
     }
 
     val state = overlayState
-    if (state != WatermarkOverlayState.Hidden || toast.current != null) {
+    val showBar = state != WatermarkOverlayState.Hidden || toast.current != null
+    val topOverlayEntry = overlayRegistry?.topEntry?.takeIf { it.canHostOverlay }
+    val applyStatusBarPadding = topOverlayEntry == null || topOverlayEntry.fullScreen
+    val overlaySlotContent: @Composable () -> Unit = {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
+                .then(if (applyStatusBarPadding) Modifier.statusBarsPadding() else Modifier)
                 .padding(horizontal = Tokens.Space.page, vertical = Tokens.Space.s),
         ) {
             Column(
@@ -635,6 +726,25 @@ internal fun AppScreenshotWatermarkHost(
                 JToastHost(toast)
             }
         }
+    }
+
+    // When a separate platform Dialog/Sheet window is open on top of the Activity window, host the
+    // Share/Save overlay inside that topmost window so it stays visible and tappable; otherwise draw
+    // it directly in the Activity root window.
+    val currentOverlayContent by rememberUpdatedState(overlaySlotContent)
+    DisposableEffect(overlayRegistry, topOverlayEntry, showBar) {
+        if (overlayRegistry != null && topOverlayEntry != null && showBar) {
+            overlayRegistry.setOverlayFor(topOverlayEntry) { currentOverlayContent() }
+        } else {
+            overlayRegistry?.setOverlayFor(null, null)
+        }
+        onDispose {
+            overlayRegistry?.setOverlayFor(null, null)
+        }
+    }
+
+    if (showBar && topOverlayEntry == null) {
+        overlaySlotContent()
     }
 }
 
