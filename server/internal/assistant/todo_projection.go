@@ -666,7 +666,7 @@ func normalizeRepoGateURL(raw string) string {
 }
 
 func applyTodoProjectionSettings(f *projection.Facts, cfg Settings) {
-	f.ApplySLA(prioritizeOwnerRequestsOf(cfg), cfg.todosV2PendingReviewSLAHours(), cfg.todosV2CanWaitSLAHours())
+	f.ApplySLA(prioritizeOwnerRequestsOf(cfg), cfg.todosV2CanWaitSLAHours())
 }
 
 // todoFactsOf are the rows of list as the projection reads them, with their active runs' sessions and those runs'

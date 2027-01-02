@@ -63,9 +63,9 @@
     <string name="settings_push_grading_auto_seen_off">オフ</string>
     <string name="settings_push_grading_auto_seen_subtasks">サブタスクのみ</string>
     <string name="settings_push_grading_auto_seen_all">すべての自律タスク</string>
-    <string name="settings_push_grading_pending_review_label">確認をお願いするまでの待ち時間</string>
-    <string name="settings_push_grading_pending_review_hint">完了したタスクは、この時間が過ぎるまで「作業中」に残り、その後「要対応」に移って確認を求めます。</string>
-    <string name="settings_push_grading_pending_review_off">オフ（すぐ「要対応」へ）</string>
+    <string name="settings_push_grading_pending_review_label">未確認タスクのメイン会話リマインド</string>
+    <string name="settings_push_grading_pending_review_hint">確認待ちタスクは「作業中」に留まり、「要対応」には移りません。この時間を過ぎても未処理の場合、メイン会話に一度お知らせします。</string>
+    <string name="settings_push_grading_pending_review_off">オフ</string>
     <string name="settings_push_grading_can_wait_label">急がない判断を知らせるまでの待ち時間</string>
     <string name="settings_push_grading_can_wait_hint">急がない判断は、この時間が過ぎてから「要対応」に移します。</string>
     <string name="settings_push_grading_can_wait_off">オフ（要対応には移さない）</string>

@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"time"
 
@@ -10,20 +11,11 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Under todos_v2 (#14620), pending_review tasks stay in Working (not Needs you) for up to 24 hours so routine
-// supervisor reviews do not interrupt the user. To prevent silent starvation before the 24-hour escalation to
-// Needs you, the supervision watch sends the task's supervisor one lightweight reminder per review round once the
-// wait passes 2 hours. No user push is emitted and no extra database table is used; deduplication reuses the
-// supervision signal key (review_nudge@<pending_since>) in superviseBook and the durable relay fingerprint.
+// Pending-review tasks stay in Working (never Needs you) and never push the user. The watch sends the
+// task's supervisor one lightweight reminder after 2 hours, and once the configured SLA passes (default
+// 24 hours; 0 disables reminders) reminds the main conversation once per round via supervisequeue dedup keys.
 
-const (
-	pendingReviewNudgeAfter    = 2 * time.Hour
-	pendingReviewEscalateAfter = 24 * time.Hour
-)
-
-func pendingReviewNudgeKey(since time.Time) string {
-	return "review_nudge@" + since.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
-}
+const pendingReviewNudgeAfter = supervisequeue.PendingReviewNudgeAfter
 
 func (s *Service) signalPendingReviewNudge(ctx context.Context, t todobook.Todo, agents []proto.Session, lists machineSessions, now time.Time) {
 	v := t.Supervision
@@ -33,18 +25,21 @@ func (s *Service) signalPendingReviewNudge(ctx context.Context, t todobook.Todo,
 	if deliveryverify.SuppressAuthBlockedReviewWake(todoDeliveryVerification(t), func() bool { return s.githubAuthReady(ctx) }) {
 		return
 	}
-	slaHours := s.settings(ctx).todosV2PendingReviewSLAHours()
-	if slaHours <= 0 {
-		return
-	}
-	escalateAfter := time.Duration(slaHours) * time.Hour
-	nudgeAfter := min(pendingReviewNudgeAfter, escalateAfter/2)
+	cfg := s.settings(ctx)
+	slaHours := cfg.todosV2PendingReviewSLAHours()
 	since := cardlessSince(t)
-	if since.IsZero() {
+	if slaHours <= 0 || since.IsZero() {
 		return
 	}
-	age := now.Sub(since)
-	if age < nudgeAfter || age >= escalateAfter {
+	probe := supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReviewNudge}
+	var supervisor string
+	if lead, handled, _ := s.leaderRoute(probe); handled {
+		supervisor = leaderRef(lead.MachineID, lead.SessionID)
+	} else {
+		supervisor = cmp.Or(s.digestTarget(ctx, cfg, probe), s.effectiveSupervisor(ctx, cfg, t))
+	}
+	sig, ok := supervisequeue.PlanPendingReviewNudge(t.ID, since, now, slaHours, cfg.Main, supervisor)
+	if !ok {
 		return
 	}
 	if a, readable, ok := s.accept.Read(t.ID); !readable {
@@ -52,16 +47,8 @@ func (s *Service) signalPendingReviewNudge(ctx context.Context, t todobook.Todo,
 	} else if ok && !a.Stale(taskFacts(t)) && a.AcceptedAt.IsZero() {
 		return
 	}
-	if !cardlessAgentsReachable(t, lists) || !cardlessWorkersStopped(agents) {
+	if !cardlessAgentsReachable(t, lists) || !cardlessWorkersStopped(agents) || s.reporterStopped(ctx, t.Origin) {
 		return
 	}
-	if s.reporterStopped(ctx, t.Origin) {
-		return
-	}
-	s.signal(supervisequeue.Signal{
-		Todo:    t.ID,
-		Kind:    supervisequeue.SigReviewNudge,
-		Key:     pendingReviewNudgeKey(since),
-		Minutes: int(age.Minutes()),
-	})
+	s.signal(sig)
 }

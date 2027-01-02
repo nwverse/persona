@@ -102,8 +102,8 @@ func TestTodosV2ProjectionUnifyDirectionTree(t *testing.T) {
 	for _, task := range leadDir.Tasks {
 		stateByID[task.ID] = task.State
 	}
-	if stateByID[agedReviewID] != treeNeedsYou {
-		t.Fatalf("aged pending_review (>12h SLA): want %q, got %q (all=%v)", treeNeedsYou, stateByID[agedReviewID], stateByID)
+	if stateByID[agedReviewID] != treeReview {
+		t.Fatalf("aged pending_review (>12h SLA): want %q, got %q (all=%v)", treeReview, stateByID[agedReviewID], stateByID)
 	}
 	if stateByID[freshReviewID] != treeReview {
 		t.Fatalf("fresh pending_review (<12h SLA): want %q, got %q (all=%v)", treeReview, stateByID[freshReviewID], stateByID)
@@ -192,8 +192,8 @@ func TestTodosV2ProjectionUnifyLeaderReports(t *testing.T) {
 			stuckTodos[r.Todo] = r
 		}
 	}
-	if _, ok := stuckTodos[agedReviewID]; !ok {
-		t.Fatalf("expected stuck report for aged pending_review (>12h SLA), got %+v", got)
+	if _, ok := stuckTodos[agedReviewID]; ok {
+		t.Fatalf("unexpected stuck report for aged pending_review: %+v", got)
 	}
 	if _, ok := stuckTodos[freshReviewID]; ok {
 		t.Fatalf("unexpected stuck report for fresh pending_review (<12h SLA): %+v", stuckTodos[freshReviewID])
@@ -258,8 +258,8 @@ func TestTodosV2ProjectionUnifyTasksSnapshot(t *testing.T) {
 			Supervisor: "conv_lead_a", State: todobook.ReviewPending, PendingSince: &agedPendingSince, UpdatedAt: agedPendingSince,
 		},
 	}
-	if rule, _ := snapshotDoneRuleWithConfig(agedPending, nil, nil, nil, nil, now, time.UTC, cfgV2); rule != ruleOwnerDecides {
-		t.Fatalf("todos_v2=true aged pending_review (>12h SLA): want %q, got %q", ruleOwnerDecides, rule)
+	if rule, _ := snapshotDoneRuleWithConfig(agedPending, nil, nil, nil, nil, now, time.UTC, cfgV2); rule != ruleAgentRunning {
+		t.Fatalf("todos_v2=true aged pending_review (>12h SLA): want %q, got %q", ruleAgentRunning, rule)
 	}
 	freshPendingSince := now.Add(-3 * time.Hour)
 	freshPending := todobook.Todo{

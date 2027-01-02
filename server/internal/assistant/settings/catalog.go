@@ -802,8 +802,8 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Value: "off, subtasks or all_autonomous",
 		},
 		"assistant.todos_v2_pending_review_sla_hours": {
-			Title: "Pending review quiet SLA hours",
-			About: "how many hours pending_review tasks stay quiet in Working before escalating to Needs you: 0 (off, immediate Needs you), 12, 24 (default), or 48",
+			Title: "Pending review main-chat reminder hours",
+			About: "how many hours an unhandled pending_review task waits before reminding the main conversation once (stays in Working, never moves to Needs you): 0 (off, no reminder), 12, 24 (default), or 48",
 			Value: "0, 12, 24 or 48",
 		},
 		"assistant.todos_v2_can_wait_sla_hours": {

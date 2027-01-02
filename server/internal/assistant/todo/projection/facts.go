@@ -148,10 +148,6 @@ type Facts struct {
 	SupersededByTitle string `json:"-"`
 	// Loc is the owner's time zone, for a due day; nil is UTC.
 	Loc *time.Location `json:"-"`
-	// PendingReviewSLAHours overrides the default 24h pending_review quiet window when > 0 (#16098).
-	// PendingReviewSLADisabled disables pending_review quiet sinking so it surfaces immediately to needs_you.
-	PendingReviewSLAHours    int  `json:"-"`
-	PendingReviewSLADisabled bool `json:"-"`
 	// CanWaitSLAHours overrides the default 48h can_wait auto-escalation window when > 0 (#16098).
 	// CanWaitSLADisabled disables automatic aging of can_wait decisions into active needs_you.
 	CanWaitSLAHours    int  `json:"-"`
@@ -162,8 +158,6 @@ type Facts struct {
 
 func (f *Facts) stepWithSLA(index int) *Facts {
 	step := f.Steps[index]
-	step.PendingReviewSLAHours = f.PendingReviewSLAHours
-	step.PendingReviewSLADisabled = f.PendingReviewSLADisabled
 	step.CanWaitSLAHours = f.CanWaitSLAHours
 	step.CanWaitSLADisabled = f.CanWaitSLADisabled
 	return &step

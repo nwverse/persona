@@ -38,14 +38,9 @@ func ProjectSlugs(facts []Facts) map[string]bool {
 	return projects
 }
 
-// ApplySLA applies owner-priority and SLA settings to f.
-func (f *Facts) ApplySLA(prioritizeOwner bool, pendingReviewHours, canWaitHours int) {
+// ApplySLA applies owner-priority and can-wait SLA settings to f.
+func (f *Facts) ApplySLA(prioritizeOwner bool, canWaitHours int) {
 	f.PrioritizeOwnerRequests = prioritizeOwner
-	if pendingReviewHours == 0 {
-		f.PendingReviewSLADisabled = true
-	} else {
-		f.PendingReviewSLAHours = pendingReviewHours
-	}
 	if canWaitHours == 0 {
 		f.CanWaitSLADisabled = true
 	} else {

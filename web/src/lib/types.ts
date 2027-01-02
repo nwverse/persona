@@ -2028,7 +2028,7 @@ export interface AssistantInfo extends TodoReadMetadata {
   background_supervisor?: string;
   /** Auto-clear unseen badges for autonomously completed to-dos under todos_v2 (#16098, #16111); defaults to "all_autonomous". */
   todos_v2_auto_seen?: TodosV2AutoSeen;
-  /** Quiet window in hours before pending_review escalates to needs_you under todos_v2 (#16098, #16111); defaults to 24. */
+  /** Hours an unhandled pending_review waits before reminding the main chat once (#16098, #16111); 0 disables reminders, defaults to 24. */
   todos_v2_pending_review_sla_hours?: TodosV2PendingReviewSLAHours;
   /** Deferral window in hours before non-urgent can_wait decisions escalate under todos_v2 (#16098, #16111); defaults to 48. */
   todos_v2_can_wait_sla_hours?: TodosV2CanWaitSLAHours;

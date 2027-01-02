@@ -154,7 +154,7 @@ func TestReportedDoneDoesNotAcceptPendingReview(t *testing.T) {
 	f.Sessions[0].State = proto.StateIdle
 	f.Sessions[0].StateSince, f.Sessions[0].UpdatedAt = now, now
 	v := View(f, now)
-	if v.Section != assistantwire.TodoListSectionWorking || v.Reason != assistantwire.TodoReasonPersonaWorking || !v.NextChangeAt.Equal(f.CreatedAt.Add(24*time.Hour)) {
+	if v.Section != assistantwire.TodoListSectionWorking || v.Reason != assistantwire.TodoReasonPersonaWorking || !v.NextChangeAt.IsZero() {
 		t.Fatalf("a read receipt cannot bypass pending review: %+v", v)
 	}
 	if f.DoneAt != nil || f.Supervision.State != reviewPending {

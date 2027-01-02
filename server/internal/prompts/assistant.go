@@ -972,6 +972,7 @@ type SuperviseEntry struct {
 	Recommend       string              // escalated: the option the leader recommends
 	LeaderGone      bool                // decide: its task leader agent cannot be reached, so the supervisor takes the task over
 	SupervisorGone  bool                // decide: its assigned Assistant supervisor cannot receive the relay, so main takes over
+	LateSupervisor  *LateSupervisor     // review_nudge to main: whose review is late; nil when the reader itself reviews
 	Background      bool                // escalated: by the background supervisor, not a leader conversation (#4927)
 	Held            bool                // escalated: the decision is still held for the briefing (can_wait, no push or card yet) (#33596)
 	HeldTimeout     bool                // escalated with Held: told by the 2h no-briefing fallback, not because it blocked the only work
