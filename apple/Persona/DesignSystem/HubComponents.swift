@@ -47,6 +47,41 @@ struct MachineFilterFollowsHub: ViewModifier {
     }
 }
 
+/// One hub group as a row of the menus that switch hubs.
+nonisolated struct HubGroupOption: Identifiable, Equatable {
+    /// The group ("" the default one).
+    let id: String
+    let name: String
+
+    /// Stable whatever the group is called; the default group's is "hub.switcher.".
+    var accessibilityID: String { "hub.switcher." + id }
+
+    /// The groups in the order given.
+    static func options(groups: [String], name: (String) -> String) -> [HubGroupOption] {
+        groups.map { HubGroupOption(id: $0, name: name($0)) }
+    }
+}
+
+/// The hub groups as rows directly in the menu around them, the current one checked. Inline: left to itself, a menu may
+/// draw a `Picker` as a submenu under its title, one more step to reach a hub (#16487). Nothing with one group.
+struct HubGroupMenuItems: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if model.isMultiHub, let current = model.hub?.group {
+            Picker("hub", selection: Binding(get: { current }, set: { model.selectHub($0) })) {
+                ForEach(HubGroupOption.options(groups: model.groupIDs, name: model.groupName)) { option in
+                    Label(option.name, systemImage: Theme.Icon.hubGroup)
+                        .tag(option.id)
+                        .accessibilityIdentifier(option.accessibilityID)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        }
+    }
+}
+
 /// The group a hub-level page (Persona, Inbox, the hub's settings) shows, and the menu to pick another; nothing with
 /// one group. Each group has its own Persona, inbox and settings: they are not merged (docs/archive/operations/plan-hub-mesh.md 2.6).
 struct HubSwitcher: View {
@@ -59,11 +94,7 @@ struct HubSwitcher: View {
     var body: some View {
         if model.isMultiHub, let current = model.hub?.group {
             Menu {
-                Picker("hub", selection: Binding(get: { current }, set: { model.selectHub($0) })) {
-                    ForEach(model.groupIDs, id: \.self) { g in
-                        Label(model.groupName(g), systemImage: Theme.Icon.hubGroup).tag(g)
-                    }
-                }
+                HubGroupMenuItems()
             } label: {
                 HStack(spacing: Theme.Space.xs) {
                     ThemedIcon(Theme.Icon.hubGroup)
@@ -77,6 +108,7 @@ struct HubSwitcher: View {
                 .foregroundStyle(Color.secondary)
                 .fixedSize(horizontal: !fitsWidth, vertical: true)
             }
+            .labelOnlyMenu()
             .accessibilityIdentifier("hub.switcher")
             .accessibilityLabel("Current hub: \(model.groupName(current))")
         }

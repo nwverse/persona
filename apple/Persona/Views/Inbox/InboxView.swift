@@ -716,14 +716,7 @@ struct InboxPage: View {
         Menu {
             if layout.shows(.selectionActions, at: .more, native: selection ? .more : .pinned) { selectButton }
             if selection {
-                if model.isMultiHub, let current = model.hub?.group {
-                    Picker("hub", selection: Binding(get: { current }, set: { model.selectHub($0) })) {
-                        ForEach(model.groupIDs, id: \.self) { g in
-                            Label(model.groupName(g), systemImage: Theme.Icon.hubGroup).tag(g)
-                        }
-                    }
-                    .accessibilityIdentifier("hub.switcher")
-                }
+                HubGroupMenuItems()
                 Divider()
             }
             layoutMenuItems
