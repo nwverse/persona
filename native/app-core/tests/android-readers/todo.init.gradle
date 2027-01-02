@@ -1,0 +1,14 @@
+// Keep Android's real delivery tracker in its own module, without a binding test dependency.
+gradle.beforeProject { p ->
+    if (p.path != ':core:domain') return
+    def dir = p.file(p.providers.gradleProperty('personaContractTrace').get())
+    p.pluginManager.withPlugin('org.jetbrains.kotlin.jvm') {
+        p.kotlin.sourceSets.getByName('test').kotlin.srcDir(p.rootProject.file('../native/app-core/tests/android-readers/todo'))
+    }
+    p.tasks.withType(Test).configureEach { test ->
+        if (test.name != 'test') return
+        test.inputs.files(new File(dir, 'requests.json'), new File(dir, 'settle.json'))
+        test.systemProperty('persona.contract.trace', dir.absolutePath)
+        test.outputs.files(new File(dir, 'android-replies.json'), new File(dir, 'android-events.json'))
+    }
+}

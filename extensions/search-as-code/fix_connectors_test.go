@@ -103,6 +103,31 @@ func TestCursorCLIBlobBudget(t *testing.T) {
 	}
 }
 
+func TestCursorCLIFallbackReturnsNilOnRowsError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	first := jsonOf(t, map[string]any{"role": "user", "content": "<user_query>before iteration error</user_query>"})
+	db := mkdb(
+		t,
+		path,
+		`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)`,
+		`CREATE VIEW blobs AS
+			SELECT '1' AS id, CAST(`+sqliteQuote(first)+` AS BLOB) AS data
+			UNION ALL
+			SELECT '2' AS id, CAST(json('{invalid') AS BLOB) AS data`,
+	)
+	meta := hex.EncodeToString([]byte(jsonOf(t, map[string]any{"agentId": "agent-err"})))
+	if _, err := db.Exec(`INSERT INTO meta VALUES ('0', ?)`, meta); err != nil {
+		t.Fatal(err)
+	}
+	if rec := parseCursorCLI(path, "chat-err"); rec != nil {
+		t.Fatalf("fallback scan must return nil on rows.Err(), got %+v", rec)
+	}
+}
+
+func sqliteQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
 func TestCursorGlobalKeepsNewestComposersByTimestamp(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.vscdb")
 	db := mkdb(t, path, `CREATE TABLE cursorDiskKV (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)`)

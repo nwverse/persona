@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -521,6 +522,152 @@ func TestGoldenAgentInterruptResults(t *testing.T) {
 				}
 			})
 			return runJSON(t, s, "sleep-000-0000", r.tool, map[string]any{"machine": "box", "session_id": agent.SessionID})
+		})
+	}
+	r.check()
+}
+
+func TestGoldenAgentModesResults(t *testing.T) {
+	r := newToolResults(t, "agent_modes")
+	ft, _ := switchRig(t)
+	ft.f.hello.Locale = "en"
+	ft.f.hello.Assistant.MachineID = "server"
+	ft.d.add("server", "Server")
+	base := proto.Session{
+		SessionID: "s1abcdef01", MachineID: "mac", Cwd: "/code/app", Agent: "claude", Launcher: "claude",
+		PermissionMode: "default", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now(),
+		Capabilities: &proto.SessionCapabilities{Read: true, Send: true, Modes: proto.CanModes(true), Model: proto.Bool(true)},
+	}
+	asst := base
+	asst.SessionID, asst.Assistant = "a1abcdef01", true
+	if macDev, ok := ft.s.fleetMachineByID("mac", false); ok {
+		asst.Cwd = macDev.AssistantCwd()
+	}
+	stoppedCodex := base
+	stoppedCodex.SessionID, stoppedCodex.Agent, stoppedCodex.Status = "s2abcdef01", "codex", proto.StatusOffline
+	stoppedClaude := base
+	stoppedClaude.SessionID, stoppedClaude.Status, stoppedClaude.State = "s8abcdef01", proto.StatusOffline, proto.StateOffline
+	stoppedClaude.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true}
+	ext := base
+	ext.SessionID, ext.SourceKind, ext.StartedByPersona = "s3abcdef01", proto.SourceRuntime, false
+	noModes := base
+	noModes.SessionID, noModes.ReadOnlyReason = "s5abcdef01", "desktop app"
+	noModes.Capabilities = &proto.SessionCapabilities{Read: true, Send: true, Modes: proto.CanModes(false), Model: proto.Bool(false)}
+	paseo := base
+	paseo.SessionID, paseo.Agent, paseo.Efforts = "s6abcdef01", "codex", []string{"low", "high"}
+	paseo.Capabilities = &proto.SessionCapabilities{Read: true, Send: true, Modes: proto.CanModes(false), Model: proto.Bool(true), PermissionModes: proto.PermissionModeSetOf("default", proto.ModeBypass)}
+	planSess := base
+	planSess.SessionID, planSess.PermissionMode = "s9abcdef01", "plan"
+	roSess := base
+	roSess.SessionID = "srabcdef01"
+	waitSess := base
+	waitSess.SessionID = "swabcdef01"
+	healthChat := proto.Session{SessionID: "health-chat", MachineID: "server", Cwd: "/home/me/.persona/health", Assistant: true, Space: SpaceHealth, Status: proto.StatusIdle, UpdatedAt: time.Now()}
+	healthAgent := base
+	healthAgent.SessionID, healthAgent.Space = "h1abcdef01", SpaceHealth
+	defaultAgent := base
+	defaultAgent.SessionID = "d1abcdef01"
+	legacy := proto.Session{SessionID: "s7abcdef01", MachineID: "mac", Cwd: "/code/app", Agent: "claude", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now()}
+	ft.sessions("server", healthChat)
+	ft.sessions("mac", base, asst, stoppedCodex, stoppedClaude, ext, noModes, paseo, planSess, roSess, waitSess, healthAgent, defaultAgent, legacy)
+	todo := todobook.Todo{ID: "todo_ro_1", Origin: "conv1", Title: "Inspect code", CreatedAt: time.Now()}
+	seedTodoMap(ft.s, map[string]*todobook.Todo{todo.ID: &todo})
+	if err := ft.s.linkTodoAgentWithSource(t.Context(), todo.ID, "mac", roSess.SessionID, "", "", "", "", "manual", ""); err != nil {
+		t.Fatal(err)
+	}
+	mustSaveTestPlan(t, ft.s, &TaskPlan{ID: "plan_ro", Conversation: "conv1", State: planStarted, Tasks: []PlanTask{{TodoID: todo.ID, Readonly: true}}})
+	pendCard(ft.s, cardbooktest.Card{Ix: proto.Interaction{ID: "ix_wait", MachineID: "mac", SessionID: waitSess.SessionID, Kind: proto.IxPermission, ToolName: "Bash", CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}})
+	setNode := func(reply any, err error) {
+		ft.f.nodes = map[string]nodeAnswer{DeviceSessionModes: func(string, json.RawMessage) (any, error) { return reply, err }}
+	}
+	call := func(conv string, args map[string]any) (string, error) { return runJSON(t, ft.s, conv, r.tool, args) }
+	withCard := func(conv string, args map[string]any, ans proto.Resolution, mutate func()) (string, error) {
+		testGo(t, func() {
+			card, ok := awaitCard(ft.s)
+			if !ok || card.ToolName != r.tool {
+				t.Error("missing agent_modes card")
+				return
+			}
+			if mutate != nil {
+				mutate()
+			}
+			raw, _ := json.Marshal(ans)
+			if _, err := ft.s.Action(t.Context(), Action{Op: "answer", InteractionID: card.ID, Answer: raw}); err != nil {
+				t.Error(err)
+			}
+		})
+		return call(conv, args)
+	}
+	yes, no := true, false
+	for _, tc := range []struct {
+		name, conv string
+		args       map[string]any
+		reply      any
+		rpcErr     error
+	}{
+		{"updated model and effort", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "model": "opus", "effort": "high"}, map[string]any{"ok": true, "changed": true}, nil},
+		{"already matched", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "model": "sonnet"}, map[string]any{"ok": true, "changed": false}, nil},
+		{"effort queued", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "effort": "max"}, map[string]any{"ok": true, "changed": true, "pending_effort": "max"}, nil},
+		{"model queued", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "model": "opus"}, map[string]any{"ok": true, "changed": true, "queued": true}, nil},
+		{"codex model queued", "conv1", map[string]any{"machine": "mac", "session_id": paseo.SessionID, "model": "gpt-5"}, map[string]any{"ok": true, "changed": true, "applied": "queued"}, nil},
+		{"saved for next start", "conv1", map[string]any{"machine": "mac", "session_id": stoppedClaude.SessionID, "model": "opus", "effort": "high"}, map[string]any{"ok": true, "changed": true, "applied": "resume"}, nil},
+		{"already in permission_mode", "conv1", map[string]any{"machine": "mac", "session_id": planSess.SessionID, "permission_mode": "plan"}, nil, nil},
+		{"no mode field", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID}, nil, nil},
+		{"invalid effort", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "effort": "turbo"}, nil, nil},
+		{"invalid permission_mode", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "permission_mode": "root"}, nil, nil},
+		{"unknown field", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "model": "opus", "extra": true}, nil, nil},
+		{"model control character", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "model": "op\nus"}, nil, nil},
+		{"assistant conversation", "conv1", map[string]any{"machine": "mac", "session_id": asst.SessionID, "model": "opus"}, nil, nil},
+		{"stopped non-claude session", "conv1", map[string]any{"machine": "mac", "session_id": stoppedCodex.SessionID, "model": "opus"}, nil, nil},
+		{"external runtime session", "conv1", map[string]any{"machine": "mac", "session_id": ext.SessionID, "model": "opus"}, nil, nil},
+		{"unresolved approval", "conv1", map[string]any{"machine": "mac", "session_id": waitSess.SessionID, "permission_mode": proto.ModeBypass}, nil, nil},
+		{"read-only task", "conv1", map[string]any{"machine": "mac", "session_id": roSess.SessionID, "permission_mode": "acceptEdits"}, nil, nil},
+		{"permission_mode unsupported by capability set", "conv1", map[string]any{"machine": "mac", "session_id": paseo.SessionID, "permission_mode": "plan"}, nil, nil},
+		{"permission_mode disabled", "conv1", map[string]any{"machine": "mac", "session_id": noModes.SessionID, "permission_mode": "plan"}, nil, nil},
+		{"model disabled", "conv1", map[string]any{"machine": "mac", "session_id": noModes.SessionID, "model": "opus"}, nil, nil},
+		{"effort unsupported by list", "conv1", map[string]any{"machine": "mac", "session_id": paseo.SessionID, "effort": "xhigh"}, nil, nil},
+		{"effort disabled", "conv1", map[string]any{"machine": "mac", "session_id": noModes.SessionID, "effort": "high"}, nil, nil},
+		{"privacy space isolation", "conv1", map[string]any{"machine": "mac", "session_id": healthAgent.SessionID, "model": "opus"}, nil, nil},
+		{"privacy space isolation, health to default", "health-chat", map[string]any{"machine": "mac", "session_id": defaultAgent.SessionID, "model": "opus"}, nil, nil},
+		{"node rpc error", "conv1", map[string]any{"machine": "mac", "session_id": legacy.SessionID, "model": "opus"}, nil, &rpc.Error{Code: proto.CodeModesOnComputer, Message: "change modes on the computer"}},
+	} {
+		r.run(tc.name, func(*testing.T) (string, error) { setNode(tc.reply, tc.rpcErr); return call(tc.conv, tc.args) })
+	}
+	reset := func() {
+		ft.sessions("mac", base, asst, stoppedCodex, stoppedClaude, ext, noModes, paseo, planSess, roSess, waitSess, healthAgent, defaultAgent, legacy)
+	}
+	for _, tc := range []struct {
+		name, conv string
+		args       map[string]any
+		reply      any
+		ans        proto.Resolution
+		mutate     func()
+	}{
+		{"permission restart approved", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "permission_mode": proto.ModeBypass, "effort": "high"}, map[string]any{"ok": true, "changed": true, "applied": "restart"}, proto.Resolution{Allow: &yes}, nil},
+		{"permission queued approved", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "permission_mode": "acceptEdits"}, map[string]any{"ok": true, "changed": true, "applied": "queued"}, proto.Resolution{Allow: &yes}, nil},
+		{"permission declined", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "permission_mode": "plan"}, nil, proto.Resolution{Allow: &no}, nil},
+		{"permission card answered by assistant", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "permission_mode": "acceptEdits"}, nil, proto.Resolution{Allow: &yes, AnsweredBy: proto.AnsweredByAssistant}, nil},
+		{"permission card expired", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "permission_mode": "plan"}, nil, proto.Resolution{Dismiss: true, Reason: proto.DismissedExpired}, nil},
+		{"permission card closed without choice", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "permission_mode": "plan"}, nil, proto.Resolution{Dismiss: true}, nil},
+		{"health space model declined", "health-chat", map[string]any{"machine": "mac", "session_id": healthAgent.SessionID, "model": "opus"}, nil, proto.Resolution{Allow: &no}, nil},
+		{"permission already matched after confirmation", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "permission_mode": "acceptEdits"}, nil, proto.Resolution{Allow: &yes}, func() {
+			m := base
+			m.PermissionMode = "acceptEdits"
+			ft.sessions("mac", m, asst, stoppedCodex, stoppedClaude, ext, noModes, paseo, planSess, roSess, waitSess, healthAgent, legacy)
+		}},
+		{"target stopped during confirmation", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "permission_mode": "acceptEdits"}, nil, proto.Resolution{Allow: &yes}, func() {
+			m := base
+			m.Agent, m.Status = "codex", proto.StatusOffline
+			ft.sessions("mac", m, asst, stoppedCodex, stoppedClaude, ext, noModes, paseo, planSess, roSess, waitSess, healthAgent, legacy)
+		}},
+		{"target disappeared during confirmation", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "permission_mode": "acceptEdits"}, nil, proto.Resolution{Allow: &yes}, func() {
+			ft.sessions("mac", asst, stoppedCodex, stoppedClaude, ext, noModes, paseo, planSess, roSess, waitSess, healthAgent, legacy)
+		}},
+	} {
+		r.run(tc.name, func(*testing.T) (string, error) {
+			reset()
+			setNode(tc.reply, nil)
+			return withCard(tc.conv, tc.args, tc.ans, tc.mutate)
 		})
 	}
 	r.check()

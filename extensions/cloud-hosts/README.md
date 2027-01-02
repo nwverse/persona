@@ -2,7 +2,7 @@
 
 [Documentation](../../docs/extensions/cloud-hosts.md) · [All extensions](../../docs/README.md)
 
-Cloud Hosts is a provider for Persona's `cloud_hosts` extension point: it lists the servers and serverless containers you run, says whether each is running, and starts, shuts down, restarts or redeploys them, reads their addresses back, takes snapshots and opens their console, from the computers' page, the offline sheet's **Start and reconnect** and the assistant. It covers Amazon EC2, Lightsail and App Runner, Google Compute Engine and Cloud Run (Services and Jobs), Oracle Cloud Infrastructure (with a keep-alive check for Always Free instances), Fly.io Machines, Render, Lightning AI Studios, Pterodactyl / Pelican, SolusVM 1 and 2, Virtualizor, Proxmox VE, Hetzner Cloud, DigitalOcean, Vultr, and servers without an API through your own webhooks and reachability probes.
+Cloud Hosts is a provider for Persona's `cloud_hosts` extension point: it lists the servers and serverless containers you run, says whether each is running, and starts, shuts down, restarts or redeploys them, reads their addresses back, takes snapshots and opens their console, from the computers' page, the offline sheet's **Start and reconnect** and the assistant. It covers Amazon EC2, Lightsail and App Runner, Google Compute Engine and Cloud Run (Services and Jobs), Oracle Cloud Infrastructure (with a keep-alive check for Always Free instances), Fly.io Machines, Render, Lightning AI Studios, LiveTerminal, Pterodactyl / Pelican, SolusVM 1 and 2, Virtualizor, Proxmox VE, Hetzner Cloud, DigitalOcean, Vultr, and servers without an API through your own webhooks and reachability probes.
 
 Request signing (AWS Signature Version 4, Google service-account JWT, OCI HTTP signatures) is plain Go standard library; no vendor SDK is bundled. Credentials live in the hub's sealed secrets and never appear in an answer, an error, a log or a console link.
 
@@ -47,6 +47,15 @@ Read on 2026-12-25; Lightning can change them.
 
 Unclear in Lightning's pages: the free plan's storage limit ([Pricing](https://lightning.ai/pricing) says 50 GB, [Billing](https://lightning.ai/docs/platform/overview/faq/billing) 200 GB), the size of its credit grant, and whether the 4-hour limit stops a Studio or starts charging for it.
 
+## LiveTerminal
+
+The provider lists your VPSs and, with a write token, starts and stops them. It uses the [MCP server LiveTerminal documents](https://docs.liveterminal.ai/mcp/), because no REST reference for VPSs is published. The documentation names the tools but not the fields of their answers, so the adapter accepts the usual spellings and leaves out what it does not find. It has been tested against a fake server only, never against a real account.
+
+1. In the LiveTerminal dashboard, open **API tokens** and make a token with the **read** role (or run `lt auth token create --name persona --role read`).
+2. Paste it into this extension's **LiveTerminal API token** setting.
+
+The tools a token sees follow its scopes: with a read token Persona offers no Start or Shut down. Creating, resizing, sleeping, restoring and deleting are never offered, and neither is taking a snapshot. The console link opens the dashboard's start page.
+
 ## Layout
 
 ```text
@@ -58,6 +67,7 @@ internal/oci             OCI Compute, HTTP signatures, the keep-alive check
 internal/fly             Fly.io Machines
 internal/render          Render services
 internal/lightning       Lightning AI Studios
+internal/liveterminal    LiveTerminal, over its MCP server
 internal/pterodactyl     Pterodactyl and Pelican client API
 internal/solusvm         SolusVM 1 client API and SolusVM 2
 internal/virtualizor     Virtualizor end-user API

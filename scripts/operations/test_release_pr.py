@@ -1027,6 +1027,331 @@ class ReleasePRTests(unittest.TestCase):
 
         self.assertIsNone(release.find_release_pr("nwverse/persona", "v0.9.2", COMMIT, runner=runner))
 
+    def _run_stable_baseline_delta(
+        self,
+        *,
+        tag="v0.32.0",
+        tag_commit=COMMIT,
+        manifest=None,
+        compare=None,
+        compare_raw=None,
+        compare_error=None,
+        policies=None,
+        snapshot_error=None,
+        repository="nwverse/persona",
+        gh="gh",
+    ):
+        if manifest is None:
+            manifest = {"version": tag[1:], "commit": OTHER, "channel": "release"}
+        if compare is None and compare_raw is None and compare_error is None:
+            compare = {
+                "status": "ahead",
+                "behind_by": 0,
+                "ahead_by": 1,
+                "files": [
+                    {
+                        "filename": "apple/PersonaWatch/PersonaWatchApp.swift",
+                        "status": "modified",
+                    }
+                ],
+            }
+        policy_bytes = b'{"schema":1,"protocol":1}\n'
+        policy_map = (
+            {tag_commit: policy_bytes, OTHER: policy_bytes}
+            if policies is None
+            else dict(policies)
+        )
+        calls = []
+
+        def fake_check_output(argv, **kwargs):
+            calls.append(list(argv))
+            if argv[1] == "release":
+                return json.dumps(manifest)
+            endpoint = argv[2]
+            if f"repos/{repository}/compare/" in endpoint:
+                if compare_error is not None:
+                    raise compare_error
+                if compare_raw is not None:
+                    return compare_raw
+                return json.dumps(compare)
+            if f"repos/{repository}/contents/{release.POLICY_PATH}?ref=" in endpoint:
+                ref = endpoint.split("?ref=", 1)[1]
+                if snapshot_error is not None and ref in snapshot_error:
+                    raise snapshot_error[ref]
+                return json.dumps({"content": base64.b64encode(policy_map[ref]).decode()})
+            raise AssertionError(f"unexpected subprocess command: {argv}")
+
+        with patch.object(release, "latest_tag", return_value=tag), \
+                patch.object(release, "tag_commit", return_value=tag_commit), \
+                patch.object(subprocess, "check_output", side_effect=fake_check_output):
+            result = release.stable_baseline(repository, gh=gh)
+        return result, calls
+
+    def test_stable_baseline_allows_apple_only_tag_delta(self):
+        tag_commit = "5878364020058a2def616b861ad5d14331f3f0ad"
+        manifest_commit = "fc5d58e0132e4a5f73afb16c1807dd47aa649d82"
+        policy = b'{"schema":1,"protocol":3}\n'
+        result, calls = self._run_stable_baseline_delta(
+            tag="v0.32.0",
+            tag_commit=tag_commit,
+            manifest={"version": "0.32.0", "commit": manifest_commit, "channel": "release"},
+            policies={tag_commit: policy, manifest_commit: policy},
+            gh="/custom/gh",
+        )
+        self.assertEqual(result, ("v0.32.0", tag_commit, policy))
+        self.assertEqual(calls[0][0], "/custom/gh")
+        self.assertEqual(
+            calls[1],
+            ["/custom/gh", "api", f"repos/nwverse/persona/compare/{manifest_commit}...{tag_commit}"],
+        )
+        self.assertEqual(
+            calls[2],
+            ["/custom/gh", "api", f"repos/nwverse/persona/contents/{release.POLICY_PATH}?ref={tag_commit}"],
+        )
+        self.assertEqual(
+            calls[3],
+            ["/custom/gh", "api", f"repos/nwverse/persona/contents/{release.POLICY_PATH}?ref={manifest_commit}"],
+        )
+
+        # Multi-file delta including rename/copy within apple/, explicit None previous_filename,
+        # and upper-bound commit/file counts (ahead_by == 250, len(files) == 299).
+        many_files = [
+            {"filename": "apple/PersonaWatch/PersonaWatchApp.swift", "status": "modified", "previous_filename": None},
+            {"filename": "apple/Persona/New.swift", "status": "renamed", "previous_filename": "apple/Persona/Old.swift"},
+            {"filename": "apple/Persona/Copy.swift", "status": "copied", "previous_filename": "apple/Persona/Base.swift"},
+            *[
+                {"filename": f"apple/Persona/File{idx}.swift", "status": "modified"}
+                for idx in range(296)
+            ],
+        ]
+        self.assertEqual(len(many_files), 299)
+        result, _ = self._run_stable_baseline_delta(
+            compare={"status": "ahead", "behind_by": 0, "ahead_by": 250, "files": many_files},
+        )
+        self.assertEqual(result[:2], ("v0.32.0", COMMIT))
+
+        # Exact match never calls the compare endpoint.
+        result, calls = self._run_stable_baseline_delta(
+            manifest={"version": "0.32.0", "commit": COMMIT, "channel": "release"},
+        )
+        self.assertEqual(result[:2], ("v0.32.0", COMMIT))
+        self.assertFalse(any("/compare/" in arg for argv in calls for arg in argv))
+
+    def test_stable_baseline_apple_only_delta_works_with_publication_plan_and_check_baseline(self):
+        policy = b'{"schema":1,"protocol":3}\n'
+        candidate_commit = "c" * 40
+        descriptor = {"version": "0.33.0", "channel": "release", "commit": candidate_commit, "bridge": "none"}
+
+        def fake_check_output(argv, **kwargs):
+            if argv[1] == "release":
+                return json.dumps({"version": "0.32.0", "commit": OTHER, "channel": "release"})
+            endpoint = argv[2]
+            if endpoint == "repos/nwverse/persona/releases/latest":
+                return json.dumps({"tag_name": "v0.32.0", "prerelease": False, "draft": False})
+            if endpoint == f"repos/nwverse/persona/compare/{OTHER}...{COMMIT}":
+                return json.dumps({
+                    "status": "ahead",
+                    "behind_by": 0,
+                    "ahead_by": 1,
+                    "files": [{"filename": "apple/PersonaWatch/PersonaWatchApp.swift", "status": "modified"}],
+                })
+            if endpoint.startswith(f"repos/nwverse/persona/contents/{release.POLICY_PATH}?ref="):
+                return json.dumps({"content": base64.b64encode(policy).decode()})
+            raise AssertionError(f"unexpected subprocess command: {argv}")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(release, "tag_commit", return_value=COMMIT), \
+                patch.object(subprocess, "check_output", side_effect=fake_check_output):
+            plan = release.publication_plan(
+                Path(tmp) / "plan.json",
+                "nwverse/persona",
+                descriptor,
+                202612151200,
+                7,
+                candidate_commit,
+                candidate_commit,
+            )
+            self.assertEqual(plan["previous_stable"], release.baseline_record("v0.32.0", COMMIT, policy))
+            self.assertEqual((Path(tmp) / "previous-policy.json").read_bytes(), policy)
+            release.check_baseline(plan)
+
+    def test_stable_baseline_rejects_mismatched_version_channel_and_invalid_manifest_commit(self):
+        disagree = re.escape(release.BASELINE_DISAGREEMENT)
+        bad_manifests = [
+            [],
+            "not-a-dict",
+            {"version": "0.31.0", "commit": OTHER, "channel": "release"},
+            {"version": "0.32.0", "commit": OTHER, "channel": "beta"},
+            {"version": "0.32.0", "commit": COMMIT, "channel": "beta"},
+            {"version": "0.32.0", "channel": "release"},
+            {"version": "0.32.0", "commit": None, "channel": "release"},
+            {"version": "0.32.0", "commit": 123, "channel": "release"},
+            {"version": "0.32.0", "commit": True, "channel": "release"},
+            {"version": "0.32.0", "commit": "", "channel": "release"},
+            {"version": "0.32.0", "commit": "B" * 40, "channel": "release"},
+            {"version": "0.32.0", "commit": "b" * 39, "channel": "release"},
+            {"version": "0.32.0", "commit": "b" * 41, "channel": "release"},
+            {"version": "0.32.0", "commit": "g" * 40, "channel": "release"},
+            {"version": "0.32.0", "commit": "b" * 40 + "\n", "channel": "release"},
+        ]
+        for manifest in bad_manifests:
+            with self.subTest(manifest=manifest):
+                calls = []
+
+                def fake_check_output(argv, **kwargs):
+                    calls.append(list(argv))
+                    if argv[1] == "release":
+                        return json.dumps(manifest)
+                    raise AssertionError(f"compare or snapshot must not run for invalid manifest: {argv}")
+
+                with patch.object(release, "latest_tag", return_value="v0.32.0"), \
+                        patch.object(release, "tag_commit", return_value=COMMIT), \
+                        patch.object(subprocess, "check_output", side_effect=fake_check_output):
+                    with self.assertRaisesRegex(release.ReleaseError, disagree):
+                        release.stable_baseline("nwverse/persona")
+                self.assertEqual(len(calls), 1)
+
+    def test_stable_baseline_rejects_compare_errors_and_invalid_compare_metadata(self):
+        disagree = re.escape(release.BASELINE_DISAGREEMENT)
+        for label, kwargs in (
+            ("called-process-error", {"compare_error": subprocess.CalledProcessError(1, ["gh", "api"])}),
+            ("timeout-expired", {"compare_error": subprocess.TimeoutExpired(["gh", "api"], 60)}),
+            ("invalid-json", {"compare_raw": "{not-json"}),
+            ("json-list", {"compare_raw": "[]"}),
+            ("json-null", {"compare_raw": "null"}),
+            ("json-string", {"compare_raw": '"ahead"'}),
+            ("json-int", {"compare_raw": "1"}),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(release.ReleaseError, disagree):
+                    self._run_stable_baseline_delta(**kwargs)
+
+        valid_files = [{"filename": "apple/PersonaWatch/PersonaWatchApp.swift", "status": "modified"}]
+        bad_compares = [
+            {"behind_by": 0, "ahead_by": 1, "files": valid_files},
+            {"status": "identical", "behind_by": 0, "ahead_by": 1, "files": valid_files},
+            {"status": "behind", "behind_by": 0, "ahead_by": 1, "files": valid_files},
+            {"status": "diverged", "behind_by": 0, "ahead_by": 1, "files": valid_files},
+            {"status": None, "behind_by": 0, "ahead_by": 1, "files": valid_files},
+            {"status": "ahead", "ahead_by": 1, "files": valid_files},
+            {"status": "ahead", "behind_by": 1, "ahead_by": 1, "files": valid_files},
+            {"status": "ahead", "behind_by": -1, "ahead_by": 1, "files": valid_files},
+            {"status": "ahead", "behind_by": False, "ahead_by": 1, "files": valid_files},
+            {"status": "ahead", "behind_by": True, "ahead_by": 1, "files": valid_files},
+            {"status": "ahead", "behind_by": "0", "ahead_by": 1, "files": valid_files},
+            {"status": "ahead", "behind_by": 0.0, "ahead_by": 1, "files": valid_files},
+            {"status": "ahead", "behind_by": 0, "files": valid_files},
+            {"status": "ahead", "behind_by": 0, "ahead_by": 0, "files": valid_files},
+            {"status": "ahead", "behind_by": 0, "ahead_by": -1, "files": valid_files},
+            {"status": "ahead", "behind_by": 0, "ahead_by": 251, "files": valid_files},
+            {"status": "ahead", "behind_by": 0, "ahead_by": True, "files": valid_files},
+            {"status": "ahead", "behind_by": 0, "ahead_by": False, "files": valid_files},
+            {"status": "ahead", "behind_by": 0, "ahead_by": "1", "files": valid_files},
+            {"status": "ahead", "behind_by": 0, "ahead_by": 1.0, "files": valid_files},
+            {"status": "ahead", "behind_by": 0, "ahead_by": 1},
+            {"status": "ahead", "behind_by": 0, "ahead_by": 1, "files": None},
+            {"status": "ahead", "behind_by": 0, "ahead_by": 1, "files": {}},
+            {"status": "ahead", "behind_by": 0, "ahead_by": 1, "files": "apple/App.swift"},
+            {"status": "ahead", "behind_by": 0, "ahead_by": 1, "files": []},
+            {
+                "status": "ahead",
+                "behind_by": 0,
+                "ahead_by": 1,
+                "files": [{"filename": f"apple/F{idx}.swift"} for idx in range(300)],
+            },
+            {
+                "status": "ahead",
+                "behind_by": 0,
+                "ahead_by": 1,
+                "files": [{"filename": f"apple/F{idx}.swift"} for idx in range(301)],
+            },
+        ]
+        for compare in bad_compares:
+            with self.subTest(compare=compare):
+                with self.assertRaisesRegex(release.ReleaseError, disagree):
+                    self._run_stable_baseline_delta(compare=compare)
+
+    def test_stable_baseline_rejects_non_allowlisted_or_malformed_delta_files(self):
+        disagree = re.escape(release.BASELINE_DISAGREEMENT)
+        bad_file_lists = [
+            [None],
+            ["apple/App.swift"],
+            [123],
+            [[]],
+            [{}],
+            [{"filename": None}],
+            [{"filename": 123}],
+            [{"filename": ""}],
+            [{"filename": "apple"}],
+            [{"filename": "apple/"}],
+            [{"filename": "/apple/App.swift"}],
+            [{"filename": "apple\\App.swift"}],
+            [{"filename": "apple/sub\\App.swift"}],
+            [{"filename": "apple//App.swift"}],
+            [{"filename": "apple/./App.swift"}],
+            [{"filename": "apple/../server/main.go"}],
+            [{"filename": "apple/sub/../App.swift"}],
+            [{"filename": "apple/App.swift\x00"}],
+            [{"filename": "apple/App.swift\n"}],
+            [{"filename": "apple/App.swift\r"}],
+            [{"filename": "apple/App.swift\t"}],
+            [{"filename": "apple/App.swift\x7f"}],
+            [{"filename": "apple/App.swift\x85"}],
+            [{"filename": "apple2/App.swift"}],
+            [{"filename": "APPLE/App.swift"}],
+            [{"filename": "server/internal/hub/server.go"}],
+            [{"filename": "apple/App.swift"}, {"filename": "server/main.go"}],
+            [{"filename": "apple/New.swift", "status": "renamed", "previous_filename": "server/old.go"}],
+            [{"filename": "apple/New.swift", "status": "copied", "previous_filename": "server/old.go"}],
+            [{"filename": "apple/New.swift", "previous_filename": ""}],
+            [{"filename": "apple/New.swift", "previous_filename": 123}],
+            [{"filename": "apple/New.swift", "previous_filename": "apple/../server/old.go"}],
+            [{"filename": "apple/New.swift", "previous_filename": "/apple/old.swift"}],
+            [{"filename": "apple/New.swift", "previous_filename": "apple\\old.swift"}],
+            [{"filename": "apple/New.swift", "status": "renamed"}],
+            [{"filename": "apple/New.swift", "status": "renamed", "previous_filename": None}],
+            [{"filename": "apple/New.swift", "status": "copied"}],
+            [{"filename": "apple/New.swift", "status": "copied", "previous_filename": None}],
+        ]
+        for files in bad_file_lists:
+            with self.subTest(files=files):
+                with self.assertRaisesRegex(release.ReleaseError, disagree):
+                    self._run_stable_baseline_delta(
+                        compare={"status": "ahead", "behind_by": 0, "ahead_by": 1, "files": files},
+                    )
+
+    def test_stable_baseline_rejects_policy_mismatch_or_snapshot_errors_in_delta(self):
+        disagree = re.escape(release.BASELINE_DISAGREEMENT)
+        with self.assertRaisesRegex(release.ReleaseError, disagree):
+            self._run_stable_baseline_delta(
+                policies={
+                    COMMIT: b'{"schema":1,"protocol":2}\n',
+                    OTHER: b'{"schema":1,"protocol":1}\n',
+                },
+            )
+        with self.assertRaisesRegex(release.ReleaseError, disagree):
+            self._run_stable_baseline_delta(
+                policies={
+                    COMMIT: b'{"schema":1,"protocol":1}\n',
+                    OTHER: b'{"schema":1,"protocol":1} \n',
+                },
+            )
+        for failing_ref in (COMMIT, OTHER):
+            with self.subTest(failing_ref=failing_ref):
+                with self.assertRaisesRegex(release.ReleaseError, disagree):
+                    self._run_stable_baseline_delta(
+                        snapshot_error={failing_ref: subprocess.CalledProcessError(1, ["gh", "api"])},
+                    )
+        # BOOTSTRAP shortcut only applies to exact commit match, never to a tag delta.
+        tag, bootstrap_commit = release.BOOTSTRAP
+        with self.assertRaisesRegex(release.ReleaseError, disagree):
+            self._run_stable_baseline_delta(
+                tag=tag,
+                tag_commit=bootstrap_commit,
+                manifest={"version": tag[1:], "commit": OTHER, "channel": "release"},
+                snapshot_error={bootstrap_commit: subprocess.CalledProcessError(1, ["gh", "api"])},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

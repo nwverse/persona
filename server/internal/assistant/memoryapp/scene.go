@@ -204,7 +204,11 @@ func (e Entry) Assistant(lang string) proto.AssistantEntry {
 
 // Scene is computed by the hub. A tool or provider may narrow it, never widen it.
 type Scene struct {
-	taskContext     bool
+	taskContext bool
+	// queryCleaned means params.Query already passed ApplyTurnProvenance. Request must not run
+	// envelope cleaning a second time: the owner marker was removed by the first cleaning, so a
+	// pasted owner body that itself starts with an A2A header would otherwise be misclassified.
+	queryCleaned    bool
 	params          wire.MemoryEntriesParams
 	assembly        string
 	receiverDomain  string
@@ -296,6 +300,15 @@ func ResolveAssemblyCallerScene(assemblyRole int, memoryRole, space string, spac
 
 func (s Scene) WithQuery(query string) Scene {
 	s.params.Query = query
+	return s
+}
+
+// WithCleanedQuery attaches a query that already went through ApplyTurnProvenance. The query is
+// kept verbatim by Request instead of being envelope-cleaned again; callers must only pass the
+// cleaned owner-authored turn query returned alongside the provenance decision.
+func (s Scene) WithCleanedQuery(query string) Scene {
+	s.params.Query = strings.TrimSpace(query)
+	s.queryCleaned = true
 	return s
 }
 

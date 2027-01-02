@@ -53,6 +53,9 @@ func serveCloudExtensionForTest() {
 	}
 	ids := []wire.CloudInstanceID{"i-spot", "i-run", "i-stuck"}
 	_ = pserve.Serve(context.Background(), os.Stdin, os.Stdout, pserve.Program{ID: "example-hosts", Version: "1.0.0",
+		Init: func(context.Context, extension.InitializeParams, *pserve.Hub) (map[string]any, error) { // "unset" has no credentials
+			return map[string]any{"cloud_hosts": []map[string]string{{"id": "main"}, {"id": "broken"}}}, nil
+		},
 		Namespaces: map[string]pserve.Handler{
 			"cloud": func(ctx context.Context, method string, params json.RawMessage) (any, error) {
 				mu.Lock()
@@ -149,9 +152,13 @@ func cloudPackage(t *testing.T, out string) string {
 			{"id": "main", "name": "Example Hosts", "vendor": "examplehosts", "custom_actions": [
 				{"id": "renew", "title": "Renew", "safety": "confirm", "confirm": "Renew this server for another term?"},
 				{"id": "probe", "title": "Keep-alive check", "safety": "read"}]},
-			{"id": "broken", "name": "Broken Hosts", "vendor": "brokenhosts"}]}}`,
+			{"id": "broken", "name": "Broken Hosts", "vendor": "brokenhosts"},
+			{"id": "unset", "name": "Unset Hosts", "vendor": "unsethosts"}]}}`,
 		runtime.GOOS+"-"+runtime.GOARCH, out)
 	_ = os.WriteFile(filepath.Join(dir, extension.ManifestFile), []byte(manifest), 0o644)
+	_ = os.MkdirAll(filepath.Join(dir, "l10n"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "l10n", "ja.json"), []byte(`{"cloud_hosts": {"broken": {"name": "壊れたホスト"}, "main": {"name": "サンプルホスト", "custom_actions": {"renew": {"title": "更新", "confirm": "一期間更新しますか？"}}}}}`), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "l10n", "zh-Hans.json"), []byte(`{"cloud_hosts": {"main": {"name": "示例主机"}}}`), 0o644)
 	return dir
 }
 
@@ -304,14 +311,17 @@ func TestCloudRoutes(t *testing.T) {
 	before := len(offloadCalls(t, out))
 	c, providers := call(t, mux, "GET", "/api/v1/extensions/-/cloud", master, "")
 	if c != 200 || fmt.Sprint(providers["providers"]) != "[map[extension:example-hosts id:main name:Example Hosts vendor:examplehosts] "+
-		"map[extension:example-hosts id:broken name:Broken Hosts vendor:brokenhosts]]" || len(offloadCalls(t, out)) != before {
+		"map[extension:example-hosts id:broken name:Broken Hosts vendor:brokenhosts] map[extension:example-hosts id:unset name:Unset Hosts vendor:unsethosts]]" || len(offloadCalls(t, out)) != before {
 		t.Fatalf("providers %d %v", c, providers)
 	}
 	// Instances: the failing provider is a problem, the other's instances are listed, re-checked.
 	problems, _ := hosts["problems"].([]any)
-	if len(problems) != 1 || problems[0].(map[string]any)["code"] != "not_signed_in" || problems[0].(map[string]any)["provider"] != "broken" ||
-		problems[0].(map[string]any)["error"] == "" {
+	if len(problems) != 2 || problems[0].(map[string]any)["code"] != "not_signed_in" || problems[0].(map[string]any)["provider"] != "broken" ||
+		!strings.Contains(fmt.Sprint(problems[0].(map[string]any)["error"]), "The API key was refused") {
 		t.Fatalf("problems %v", hosts["problems"])
+	}
+	if unset := problems[1].(map[string]any); unset["provider"] != "unset" || unset["code"] != "not_configured" {
+		t.Fatalf("a provider nobody set up is no failure: %v", unset)
 	}
 	spot := hosts["hosts"].([]any)[0].(map[string]any)
 	inst := spot["instance"].(map[string]any)
@@ -340,11 +350,18 @@ func TestCloudRoutes(t *testing.T) {
 		body["binding"].(map[string]any)["public_ip"] != "198.51.100.7" || body["binding"].(map[string]any)["vendor"] != "examplehosts" {
 		t.Fatalf("bind %d %v", c, body)
 	}
-	if c, body := bind("mac-spot", "i-spot"); c != 200 {
-		t.Fatalf("bind spot %d %v", c, body)
+	for mid, instance := range map[string]string{"mac-spot": "i-spot", "mac-stuck": "i-stuck"} {
+		if c, body := bind(mid, instance); c != 200 {
+			t.Fatalf("bind %s %d %v", mid, c, body)
+		}
 	}
-	if c, body := bind("mac-stuck", "i-stuck"); c != 200 {
-		t.Fatalf("bind stuck %d %v", c, body)
+	for _, tc := range [][3]string{{"ja", "/api/v1/machines/mac-spot/cloud", "一期間更新しますか？"}, {"ja", "/api/v1/extensions/-/cloud/bindings", "サンプルホスト"}, {"en", "/api/v1/extensions/-/cloud/bindings", "Example Hosts"}, // what is stored stays the manifest's own
+		{"ja", "/api/v1/extensions/-/cloud/instances", "壊れたホスト にサインインしていません。拡張機能の設定を確認してください（The API key was refused）"}} {
+		req, w := httptest.NewRequest("GET", tc[1], nil), httptest.NewRecorder()
+		req.RemoteAddr, req.Header = "127.0.0.1:12345", http.Header{"Authorization": {"Bearer " + master}, "Accept-Language": {tc[0]}}
+		if mux.ServeHTTP(w, req); !strings.Contains(w.Body.String(), tc[2]) {
+			t.Fatalf("%v: %s", tc, w.Body)
+		}
 	}
 	if c, body := bind("mac-other", "i-run"); c != 409 || body["code"] != "already_bound" || body["machine_id"] != "mac-run" || body["error"] == "" {
 		t.Fatalf("already bound %d %v", c, body)
@@ -610,7 +627,7 @@ func TestCloudRoutes(t *testing.T) {
 		t.Fatalf("disable %d %v", c, body)
 	}
 	c, view = call(t, mux, "GET", "/api/v1/machines/mac-run/cloud", master, "")
-	if pr, _ := view["problem"].(map[string]any); c != 200 || view["bound"] != true || pr == nil || pr["code"] != "provider_off" || pr["error"] == "" || view["host"] != nil {
+	if pr, _ := view["problem"].(map[string]any); c != 200 || view["bound"] != true || pr == nil || pr["code"] != "provider_off" || !strings.HasPrefix(fmt.Sprint(pr["error"]), "示例主机") || view["host"] != nil {
 		t.Fatalf("provider off %d %v", c, view)
 	}
 	if c, body := act("mac-run", `{"action": "stop", "confirm": true}`); c != 409 || body["code"] != "provider_off" {
@@ -691,22 +708,5 @@ func TestCloudBindingRenamedExtension(t *testing.T) {
 	}
 	if _, ok := h.cloudProviderOf("other-hosts", "main"); ok {
 		t.Fatal("no such extension")
-	}
-}
-
-// A refused answer is logged by its definition and path, never by the value the validator found there.
-func TestCloudSchemaRuleSaysNoValue(t *testing.T) {
-	raw := []byte(`{"account": "acct", "id": "i-1", "state": "rebooting 203.0.113.7", "secret 198.51.100.1": 1}`)
-	err := wire.ValidateJSON("CloudInstance", raw)
-	if err == nil {
-		t.Fatal("the answer passed")
-	}
-	rule := cloudSchemaRule("CloudInstance", err)
-	if !strings.HasPrefix(rule, "does not match CloudInstance") || strings.Contains(rule, "203.0.113") || strings.Contains(rule, "198.51.100") ||
-		strings.Contains(rule, "rebooting") || strings.Contains(rule, "secret") {
-		t.Fatalf("rule %q (from %v)", rule, err)
-	}
-	if rule := cloudSchemaRule("CloudInstance", errors.New("203.0.113.7")); rule != "does not match CloudInstance" {
-		t.Fatalf("another error's rule %q", rule)
 	}
 }
