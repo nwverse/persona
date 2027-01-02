@@ -745,12 +745,13 @@ func TestDRPromoteInPlaceFlagValidationAndSecurity(t *testing.T) {
 		t.Fatalf("expected mismatched runtime TLS keypair refusal, got %v", err)
 	}
 
-	// 6. Running local hub configured in --home/hub.json is rejected before touching any database.
+	// 6. Running local hub configured in --home/hub.json is rejected before touching any database,
+	// even if it returns a non-200 HTTP status (e.g. 401 with a stale/mismatched token).
 	const tok = "local-running-hub-secret-tok"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/endpoints" && r.Header.Get("Authorization") == "Bearer "+tok {
+		if r.URL.Path == "/api/v1/health" && r.Header.Get("Authorization") == "Bearer "+tok {
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"endpoints":[]}`))
+			_, _ = w.Write([]byte(`{"ok":true}`))
 			return
 		}
 		w.WriteHeader(http.StatusUnauthorized)
@@ -764,6 +765,15 @@ func TestDRPromoteInPlaceFlagValidationAndSecurity(t *testing.T) {
 	err = Run(t.Context(), []string{"promote", "--in-place", "--home", liveHome, "--database-url", "postgres://127.0.0.1:5432/hub"}, &out, &errOut)
 	if err == nil || !strings.Contains(err.Error(), "still running") || strings.Contains(err.Error(), tok) {
 		t.Fatalf("expected running local hub refusal without leaking token, got %v", err)
+	}
+
+	staleTokHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(staleTokHome, "hub.json"), []byte(`{"listen":"`+addr+`","token":"wrong-stale-token"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(t.Context(), []string{"promote", "--in-place", "--home", staleTokHome, "--database-url", "postgres://127.0.0.1:5432/hub"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "still running") || strings.Contains(err.Error(), "wrong-stale-token") {
+		t.Fatalf("expected fail-closed refusal on 401 HTTP response from configured hub port, got %v", err)
 	}
 
 	// 7. Usage documents --in-place and --promote-pg.
@@ -984,6 +994,13 @@ func TestDRPromoteInPlaceSplitAndCombinedRealPG(t *testing.T) {
 	}
 	assertNoDBMutations(t, "wrong-sealing-key")
 
+	// Explicit --database-url/--manager-database-url WITHOUT --home must also fail closed when manager DB has sealing_key/sealed values.
+	err = Run(ctx, []string{"promote", "--in-place", "--database-url", hubURL, "--manager-database-url", mgrURL, "--json"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "sealing_key") {
+		t.Fatalf("expected sealing_key failure when --home is omitted for sealed manager DB, got %v", err)
+	}
+	assertNoDBMutations(t, "no-home-sealed-manager")
+
 	// Corrupt secret.key.prev also fails closed with zero DB mutations even when primary secret.key matches.
 	if err := secretkey.WriteKeys(filepath.Join(home, "managers", "assistant", "secret.key"), mgrKey); err != nil {
 		t.Fatal(err)
@@ -1203,14 +1220,26 @@ func TestDRPromoteInPlaceSplitAndCombinedRealPG(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Combined single-DB in-place promote with text output (non-JSON).
+	// Combined single-DB in-place promote with text output (non-JSON), also verifying that a post-commit
+	// event-mode tagging error does NOT abort hub fencing or fail the promotion.
+	origTagMode := tagDRPromoteMode
+	var tagCalls atomic.Int64
+	tagDRPromoteMode = func(context.Context, backup.Target, string, int64, string) error {
+		tagCalls.Add(1)
+		return context.DeadlineExceeded
+	}
 	out.Reset()
 	errOut.Reset()
-	if err := Run(ctx, []string{
+	combPromoteErr := Run(ctx, []string{
 		"promote", "--in-place", "--home", combHome, "--database-url", combURL,
 		"--self-hub-id", "hub-comb-ip", "--operator", "ops-comb",
-	}, &out, &errOut); err != nil {
-		t.Fatalf("combined single-DB in-place promote failed: %v stderr=%s", err, errOut.String())
+	}, &out, &errOut)
+	tagDRPromoteMode = origTagMode
+	if combPromoteErr != nil {
+		t.Fatalf("combined single-DB in-place promote must not fail on post-commit event tagging error: %v stderr=%s", combPromoteErr, errOut.String())
+	}
+	if tagCalls.Load() != 2 {
+		t.Fatalf("expected post-commit event mode tagging attempted for both manager and hub, got %d", tagCalls.Load())
 	}
 	if !strings.Contains(out.String(), "promoted DR databases in place") || !strings.Contains(out.String(), "databases=hub,manager") || !strings.Contains(out.String(), "quarantine=active") {
 		t.Fatalf("unexpected text output for in-place promote: %s", out.String())

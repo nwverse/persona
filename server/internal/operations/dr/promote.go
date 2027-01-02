@@ -367,6 +367,7 @@ var (
 		return promoted, err
 	}
 	probeLocalHubRunning = isLocalHubRunning
+	tagDRPromoteMode     = tagPromoteEventMode
 )
 
 func promoteInPlace(ctx context.Context, opts promoteOpts) (promoteResult, error) {
@@ -515,10 +516,8 @@ func promoteInPlace(ctx context.Context, opts promoteOpts) (promoteResult, error
 		}
 	}
 
-	if opts.home != "" {
-		if err := verifyInPlaceHomeKeys(ctx, opts.home, hasMgr || combinedMgr, mgrConn, hubConn, mgrWM.SealingKey); err != nil {
-			return promoteResult{}, err
-		}
+	if err := verifyInPlaceHomeKeys(ctx, opts.home, hasMgr || combinedMgr, mgrConn, hubConn, mgrWM.SealingKey); err != nil {
+		return promoteResult{}, err
 	}
 
 	// Phase 2: Optionally promote standby PostgreSQL instance(s) out of recovery.
@@ -571,13 +570,13 @@ func promoteInPlace(ctx context.Context, opts promoteOpts) (promoteResult, error
 			return promoteResult{}, fmt.Errorf("open manager database: %w", err)
 		}
 		mRes, pErr := mgrDB.PromoteManagerDBTx(ctx, promoteRef, operator, reason, now)
-		if pErr == nil {
-			pErr = tagPromoteEventMode(ctx, mgrTarget, "manager", mRes.EventSeq, promoteModeInPlace)
-		}
 		mgrDB.Close()
 		if pErr != nil {
 			return promoteResult{}, fmt.Errorf("promote manager database: %w", pErr)
 		}
+		// Best-effort post-commit audit tagging: never abort hub fencing or report
+		// failure after the manager promotion transaction has already committed.
+		_ = tagDRPromoteMode(ctx, mgrTarget, "manager", mRes.EventSeq, promoteModeInPlace)
 		mgrPromoteRes = &mRes
 	}
 
@@ -591,23 +590,19 @@ func promoteInPlace(ctx context.Context, opts promoteOpts) (promoteResult, error
 	}
 	if combinedMgr {
 		mRes, pErr := hubDB.PromoteManagerDBTx(ctx, promoteRef, operator, reason, now)
-		if pErr == nil {
-			pErr = tagPromoteEventMode(ctx, hubTarget, "manager", mRes.EventSeq, promoteModeInPlace)
-		}
 		if pErr != nil {
 			hubDB.Close()
 			return promoteResult{}, fmt.Errorf("promote combined manager tables: %w", pErr)
 		}
+		_ = tagDRPromoteMode(ctx, hubTarget, "manager", mRes.EventSeq, promoteModeInPlace)
 		mgrPromoteRes = &mRes
 	}
 	hubPromoteRes, pErr := hubDB.PromoteHubDBTx(ctx, promoteRef, opts.selfHubID, operator, reason, "")
-	if pErr == nil {
-		pErr = tagPromoteEventMode(ctx, hubTarget, "hub", hubPromoteRes.EventSeq, promoteModeInPlace)
-	}
 	hubDB.Close()
 	if pErr != nil {
 		return promoteResult{}, fmt.Errorf("promote hub database: %w", pErr)
 	}
+	_ = tagDRPromoteMode(ctx, hubTarget, "hub", hubPromoteRes.EventSeq, promoteModeInPlace)
 
 	// Phase 4: Apply optional TLS changes in --home.
 	tlsPin := existingTLSPin
@@ -774,22 +769,26 @@ func verifyExistingInPlaceTLSPair(home string) (string, error) {
 }
 
 func verifyInPlaceHomeKeys(ctx context.Context, home string, hasMgr bool, mgrConn, hubConn *pgx.Conn, mgrSealingKeyFP string) error {
-	homeAbs, err := filepath.Abs(home)
-	if err != nil {
-		return err
-	}
-	hubKeyPath := filepath.Join(homeAbs, managerconf.SecretKey)
-	if fi, err := os.Lstat(hubKeyPath); err == nil {
-		if !fi.Mode().IsRegular() {
-			return fmt.Errorf("runtime hub %s is not a regular file", managerconf.SecretKey)
-		}
-		raw, err := secretkey.ReadKey(hubKeyPath)
+	var homeAbs string
+	if home != "" {
+		var err error
+		homeAbs, err = filepath.Abs(home)
 		if err != nil {
-			return fmt.Errorf("verify runtime hub secret.key: %w", err)
+			return err
 		}
-		clear(raw)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("inspect runtime hub secret.key: %w", err)
+		hubKeyPath := filepath.Join(homeAbs, managerconf.SecretKey)
+		if fi, err := os.Lstat(hubKeyPath); err == nil {
+			if !fi.Mode().IsRegular() {
+				return fmt.Errorf("runtime hub %s is not a regular file", managerconf.SecretKey)
+			}
+			raw, err := secretkey.ReadKey(hubKeyPath)
+			if err != nil {
+				return fmt.Errorf("verify runtime hub secret.key: %w", err)
+			}
+			clear(raw)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("inspect runtime hub secret.key: %w", err)
+		}
 	}
 
 	if !hasMgr {
@@ -799,27 +798,30 @@ func verifyInPlaceHomeKeys(ctx context.Context, home string, hasMgr bool, mgrCon
 	if targetConn == nil {
 		targetConn = hubConn
 	}
-	mgrKeyPath := managerconf.OwnFile(homeAbs, managerconf.SecretKey)
-	if fi, err := os.Lstat(mgrKeyPath); errors.Is(err, os.ErrNotExist) {
-		mgrKeyPath = ""
-	} else if err != nil {
-		return fmt.Errorf("inspect runtime manager secret.key: %w", err)
-	} else if !fi.Mode().IsRegular() {
-		return fmt.Errorf("runtime manager %s is not a regular file", managerconf.SecretKey)
-	}
-	if mgrKeyPath != "" {
-		if prevInfo, err := os.Lstat(secretkey.PrevPath(mgrKeyPath)); err == nil && !prevInfo.Mode().IsRegular() {
-			return fmt.Errorf("runtime manager %s is not a regular file", managerconf.SecretKey+".prev")
-		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("inspect runtime manager secret.key.prev: %w", err)
+	var mgrKeyPath string
+	if homeAbs != "" {
+		mgrKeyPath = managerconf.OwnFile(homeAbs, managerconf.SecretKey)
+		if fi, err := os.Lstat(mgrKeyPath); errors.Is(err, os.ErrNotExist) {
+			mgrKeyPath = ""
+		} else if err != nil {
+			return fmt.Errorf("inspect runtime manager secret.key: %w", err)
+		} else if !fi.Mode().IsRegular() {
+			return fmt.Errorf("runtime manager %s is not a regular file", managerconf.SecretKey)
+		}
+		if mgrKeyPath != "" {
+			if prevInfo, err := os.Lstat(secretkey.PrevPath(mgrKeyPath)); err == nil && !prevInfo.Mode().IsRegular() {
+				return fmt.Errorf("runtime manager %s is not a regular file", managerconf.SecretKey+".prev")
+			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("inspect runtime manager secret.key.prev: %w", err)
+			}
 		}
 	}
 	return verifyManagerSealingKey(ctx, targetConn, mgrKeyPath, mgrSealingKeyFP)
 }
 
 func isLocalHubRunning(ctx context.Context, home string) (bool, string) {
-	hubURL, token := localHubCLIAuth(home)
-	if hubURL == "" || token == "" {
+	hubURL, token := localHubProbeURL(home)
+	if hubURL == "" {
 		return false, ""
 	}
 	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -836,20 +838,43 @@ func isLocalHubRunning(ctx context.Context, home string) (bool, string) {
 			return http.ErrUseLastResponse
 		},
 	}
-	req, err := http.NewRequestWithContext(pctx, http.MethodGet, strings.TrimRight(hubURL, "/")+"/api/v1/endpoints", nil)
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet, strings.TrimRight(hubURL, "/")+"/api/v1/health", nil)
 	if err != nil {
 		return false, ""
 	}
-	req.Header = managerconf.CLIHubHeaders(req.URL.Path, token)
+	if token != "" {
+		req.Header = managerconf.CLIHubHeaders(req.URL.Path, token)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return false, ""
 	}
 	_ = resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		return true, hubURL
+	// Fail closed on any HTTP response (including 401/403/404/500): something is
+	// actively listening on the configured local hub port.
+	return true, hubURL
+}
+
+func localHubProbeURL(home string) (hubURL, token string) {
+	raw, err := os.ReadFile(filepath.Join(home, "hub.json"))
+	if err != nil {
+		return "", ""
 	}
-	return false, ""
+	var cfg struct {
+		Listen string `json:"listen"`
+		Token  string `json:"token"`
+	}
+	if json.Unmarshal(raw, &cfg) != nil {
+		return "", ""
+	}
+	if strings.TrimSpace(cfg.Listen) == "" && strings.TrimSpace(cfg.Token) == "" {
+		return "", ""
+	}
+	u := managerconf.CLIHubURL(cfg.Listen)
+	if u == "" {
+		return "", ""
+	}
+	return u, strings.TrimSpace(cfg.Token)
 }
 
 func stageAndVerifyDatabase(ctx context.Context, target backup.Target, stagedDB, extracted string, entry drDatabaseEntry, mgrKeyPath string) error {
