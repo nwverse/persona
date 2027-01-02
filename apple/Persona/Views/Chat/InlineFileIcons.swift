@@ -178,4 +178,78 @@ extension EnvironmentValues {
     /// Set where a message's words link a file (`LinkedMarkdown`): the linked paths that are folders. Its blocks are drawn by
     /// `InlineFileIconRenderer`; nil everywhere else, as `drawsFormulas` is off and for the same cost.
     @Entry var fileIconFolders: Set<String>? = nil
+    /// True when the device-local Labs switch for pure TextKit 2 in-place text quoting is enabled.
+    @Entry var inlineQuoteEnabled = InlineQuotePrefs.enabledByDefault
+    /// Active inline quote highlights for the current conversation, observed narrowly so messages without quotes pay zero cost.
+    @Entry var inlineCommentHighlights: InlineCommentHighlights? = nil
+    /// Active inline quote comments targeting the current message (or part) for single-engine TextKit 2 same-layer drawing & hit-testing.
+    @Entry var inlineQuoteComments: [MessageComment]? = nil
+    /// Optional split-part index for the current message row (`AnswerPartView`).
+    @Entry var inlineQuotePartIndex: Int? = nil
+    /// True when rendering quiet assistant prose between work steps (`AssistantText(quiet: true)`).
+    @Entry var markdownQuiet = false
+}
+
+/// Holds active inline-quote comments & anchors for one chat conversation. Messages read `hasAny` first so when no
+/// inline quotes are pending in the composer (the common case), zero dictionary lookups or redraws occur.
+@Observable
+final class InlineCommentHighlights {
+    private(set) var hasAny = false
+    private var commentsByItem: [String: [MessageComment]] = [:]
+
+    func comments(for itemID: String, partIndex: Int? = nil) -> [MessageComment]? {
+        guard hasAny else { return nil }
+        guard let list = commentsByItem[itemID], !list.isEmpty else { return nil }
+        if let partIndex {
+            let matching = list.filter { $0.anchor?.partIndex == nil || $0.anchor?.partIndex == partIndex }
+            return matching.isEmpty ? nil : matching
+        }
+        return list
+    }
+
+    func anchors(for itemID: String, partIndex: Int? = nil) -> [TextAnchor]? {
+        guard let list = comments(for: itemID, partIndex: partIndex) else { return nil }
+        let anchors = list.compactMap(\.anchor)
+        return anchors.isEmpty ? nil : anchors
+    }
+
+    func update(with comments: [MessageComment]) {
+        var next: [String: [MessageComment]] = [:]
+        for c in comments {
+            if let a = c.anchor, !a.itemID.isEmpty, !a.exact.isEmpty {
+                next[a.itemID, default: []].append(c)
+            }
+        }
+        let changed = next.count != commentsByItem.count || next.contains { key, list in
+            guard let old = commentsByItem[key], old.count == list.count else { return true }
+            return zip(old, list).contains { $0.id != $1.id || $0 != $1 }
+        }
+        if changed {
+            commentsByItem = next
+        }
+        let any = !next.isEmpty
+        if any != hasAny {
+            hasAny = any
+        }
+    }
+}
+
+extension View {
+    /// Injects `inlineQuoteComments` for a message row when it has active inline quotes (nil otherwise, zero overhead).
+    func inlineCommentHighlights(itemID: String, partIndex: Int? = nil) -> some View {
+        modifier(InlineCommentHighlightScope(itemID: itemID, partIndex: partIndex))
+    }
+}
+
+private struct InlineCommentHighlightScope: ViewModifier {
+    @Environment(\.inlineCommentHighlights) private var highlights
+    let itemID: String
+    let partIndex: Int?
+
+    func body(content: Content) -> some View {
+        let comments = highlights?.comments(for: itemID, partIndex: partIndex)
+        content
+            .environment(\.inlineQuoteComments, comments)
+            .environment(\.inlineQuotePartIndex, partIndex)
+    }
 }

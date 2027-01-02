@@ -24,6 +24,28 @@
         }
       }
     },
+    "Add a quote note… [Inline Quote]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add a quote note…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用メモを入力…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入引用说明…"
+          }
+        }
+      }
+    },
     "Baseline [Direction OKR]": {
       "extractionState": "manual",
       "localizations": {
@@ -66,6 +88,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "方向の目標"
+          }
+        }
+      }
+    },
+    "Edit Quote [Inline Quote]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit Quote"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用を編集"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编辑引用"
           }
         }
       }
@@ -576,6 +620,28 @@
         }
       }
     },
+    "Remove Quote [Inline Quote]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove Quote"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用を削除"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除引用"
+          }
+        }
+      }
+    },
     "Retry [Direction OKR]": {
       "extractionState": "manual",
       "localizations": {
@@ -595,6 +661,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "再試行"
+          }
+        }
+      }
+    },
+    "Submit Quote [Inline Quote]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Submit Quote"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用を送信"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提交引用"
           }
         }
       }
