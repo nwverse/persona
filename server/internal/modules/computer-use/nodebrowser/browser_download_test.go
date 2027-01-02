@@ -94,6 +94,7 @@ func TestBrowserDownloadDirectoryRequiresAbsoluteHome(t *testing.T) {
 	for _, home := range []string{"", "relative"} {
 		t.Setenv("HOME", home)
 		t.Setenv("USERPROFILE", home)
+		t.Setenv("LOCALAPPDATA", home)
 		if got, err := ensureBrowserDownloadsDir(); err == nil {
 			t.Errorf("accepted home %q as download directory %q", home, got)
 		}

@@ -19,10 +19,58 @@ func BrowserDesktopAwayError(machine string) string {
 	)
 }
 
-// RefuseAwayBrowser returns a refusal message when a macOS ego browser's desktop is known to be "away" (login window or
-// another user on console). Before refusing from cached status, it re-probes via refreshBrowser (and refreshComputer
-// when only Computer.Desktop reported "away") so a user who just signed in is not stuck behind a stale snapshot.
-// Active, locked, unreported (older node), non-macOS, and Linux CDP browsers return "".
+// browserDesktopBlocking returns the desktop state that blocks a browser call: "away" on macOS, and "locked" or
+// "away" on Windows. Active, unknown, non-macOS/non-Windows and Linux CDP browsers return "".
+func browserDesktopBlocking(goos string, b *proto.Browser, c *proto.Computer) string {
+	var state string
+	switch goos {
+	case "darwin":
+		state = proto.MacBrowserDesktop(goos, b, c)
+	case "windows":
+		if b != nil && b.Backend != "cdp" {
+			if b.Desktop != "" {
+				state = b.Desktop
+			} else if c != nil {
+				state = c.Desktop
+			}
+		}
+	default:
+		return ""
+	}
+	if goos == "windows" {
+		if state == "locked" || state == "away" {
+			return state
+		}
+		return ""
+	}
+	if state == "away" {
+		return state
+	}
+	return ""
+}
+
+// browserDesktopRefusalMessage builds the refusal for a blocked desktop state without macOS-only guidance on Windows.
+func browserDesktopRefusalMessage(goos, machine, state string) string {
+	if goos == "windows" {
+		if state == "locked" {
+			return fmt.Sprintf(
+				"cannot run the browser on %s: this Windows desktop is locked, so ego lite cannot run. Unlock the desktop on that computer, then try again.",
+				machine,
+			)
+		}
+		return fmt.Sprintf(
+			"cannot run the browser on %s: no one is logged in to this Windows desktop, so ego lite cannot run. Sign in to the desktop on that computer, then try again.",
+			machine,
+		)
+	}
+	return BrowserDesktopAwayError(machine)
+}
+
+// RefuseAwayBrowser returns a refusal message when an ego browser's desktop is blocked: "away" (login window or
+// another user on console) on macOS, and "locked" or "away" on Windows. Before refusing from cached status, it
+// re-probes via refreshBrowser (and refreshComputer when only Computer.Desktop reported the blocking state) so a user
+// who just signed in or unlocked is not stuck behind a stale snapshot. Active, unreported (older node), non-macOS,
+// non-Windows and Linux CDP browsers return "".
 func RefuseAwayBrowser(
 	ctx context.Context,
 	goos, machine string,
@@ -31,19 +79,22 @@ func RefuseAwayBrowser(
 	refreshBrowser func(context.Context) *proto.Browser,
 	refreshComputer func(context.Context) *proto.Computer,
 ) string {
-	if proto.MacBrowserDesktop(goos, b, c) != "away" {
+	state := browserDesktopBlocking(goos, b, c)
+	if state == "" {
 		return ""
 	}
-	if b != nil && b.Desktop == "away" && refreshBrowser != nil {
+	if b != nil && b.Desktop == state && refreshBrowser != nil {
 		b = refreshBrowser(ctx)
+		state = browserDesktopBlocking(goos, b, c)
 	}
-	if (b == nil || b.Desktop == "") && c != nil && c.Desktop == "away" && refreshComputer != nil {
+	if (b == nil || b.Desktop == "") && c != nil && (c.Desktop == "away" || (goos == "windows" && c.Desktop == state)) && refreshComputer != nil {
 		c = refreshComputer(ctx)
+		state = browserDesktopBlocking(goos, b, c)
 	}
-	if proto.MacBrowserDesktop(goos, b, c) != "away" {
+	if state == "" {
 		return ""
 	}
-	return BrowserDesktopAwayError(machine)
+	return browserDesktopRefusalMessage(goos, machine, state)
 }
 
 // EnrichLinuxTakeover appends the hub VNC screen takeover path and hint when a Linux CDP browser result reports

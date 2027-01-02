@@ -20,10 +20,15 @@ import (
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/extmgr/agentbrowser"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const egoExtensionID = "ego"
+
+// browserWindowsSecretFillRefusal refuses op:// fills on Windows until sealed fill is verified there. It avoids
+// macOS-only and Linux-VNC-only recovery guidance.
+const browserWindowsSecretFillRefusal = "browser_run: op:// secret fill is not supported on Windows yet; complete sign-in in the browser on that computer, then run the script without secret references"
 
 func jsonString(value string) string {
 	raw, _ := json.Marshal(value)
@@ -31,20 +36,26 @@ func jsonString(value string) string {
 }
 
 // browserSupported reports whether the built-in browser plugin may probe m: on macOS (ego lite) and Linux (explicit
-// loopback Chromium CDP), while the extension and computer-use module are on and the node advertises ego.
+// loopback Chromium CDP), and on Windows only when the node advertises nodeproto.BrowserWindowsEgoV1, while the
+// extension and computer-use module are on and the node advertises ego. Older Windows nodes omit the capability and
+// are never probed or shown macOS install copy.
 func (h *Manager) browserSupported(m *Machine) bool {
 	s := h.machineExtension(egoExtensionID)
 	m.mu.Lock()
 	goos := m.info.OS
 	m.mu.Unlock()
-	return s.On && (goos == "darwin" || goos == "linux") &&
+	supportedOS := goos == "darwin" || goos == "linux" ||
+		(goos == "windows" && m.hasCapability(nodeproto.BrowserWindowsEgoV1))
+	return s.On && supportedOS &&
 		h.programModuleOn(egoExtensionID) && h.nodeAdvertisesBuiltin(m, egoExtensionID)
 }
 
 // browserOf is m's proto.Machine.Browser:
-//   - nil unless the plugin is on and m is a Mac or an explicitly configured Linux CDP computer;
+//   - nil unless the plugin is on and m is a Mac, an explicitly configured Linux CDP computer, or a Windows
+//     computer whose node advertises nodeproto.BrowserWindowsEgoV1;
 //   - on Linux, unconfigured nodes stay hidden (returning nil) so no client ever shows a macOS "Install ego lite" prompt;
-//   - on Linux with desktop VNC up, ScreenPath points to the hub's existing "/screen/<mid>" takeover route.
+//   - on Linux with desktop VNC up, ScreenPath points to the hub's existing "/screen/<mid>" takeover route;
+//   - on Windows, node status is clamped so a node cannot spoof Backend, ScreenPath, Desktop or macOS-only notes.
 func (h *Manager) browserOf(m *Machine) *proto.Browser {
 	if !h.browserSupported(m) {
 		return nil
@@ -82,11 +93,72 @@ func (h *Manager) browserOf(m *Machine) *proto.Browser {
 		if opensScreen(h.desktopOf(m)) {
 			b.ScreenPath = "/screen/" + url.PathEscape(m.cfg.ID)
 		}
+	} else if goos == "windows" {
+		b.Backend = ""
+		b.Desktop = clampWindowsBrowserDesktop(b.Desktop)
+		b.Note = windowsSafeBrowserNote(b)
 	} else {
 		// Clamp macOS node status so a node cannot spoof Backend or ScreenPath.
 		b.Backend = ""
 	}
 	return &b
+}
+
+func clampWindowsBrowserDesktop(state string) string {
+	switch state {
+	case "active", "locked", "away":
+		return state
+	default:
+		return ""
+	}
+}
+
+// windowsSafeBrowserNote keeps macOS-only node copy from ever reaching a Windows machine page or tool result.
+func windowsSafeBrowserNote(b proto.Browser) string {
+	if !hasMacOnlyBrowserCopy(b.Note) {
+		return b.Note
+	}
+	switch {
+	case !b.Installed:
+		return i18n.T(i18n.En, "hub-browser.rpc_windows_missing")
+	case !b.SetUp:
+		return i18n.T(i18n.En, "hub-browser.rpc_setup")
+	case b.Desktop == "locked":
+		return i18n.T(i18n.En, "hub-browser.rpc_windows_desktop_locked")
+	case b.Desktop == "away":
+		return i18n.T(i18n.En, "hub-browser.rpc_windows_desktop_away")
+	default:
+		return i18n.T(i18n.En, "hub-browser.rpc_unknown")
+	}
+}
+
+func hasMacOnlyBrowserCopy(note string) bool {
+	if note == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"macOS", "Touch ID", "biometrickitd", "ego lite.app", "/Applications", "Screen Sharing",
+		"\u89e6\u63a7 ID", "\u5c4f\u5e55\u5171\u4eab", "\u8fd9\u53f0 Mac",
+	} {
+		if strings.Contains(note, marker) {
+			return true
+		}
+	}
+	for i := 0; i+3 <= len(note); i++ {
+		if note[i:i+3] != "Mac" {
+			continue
+		}
+		beforeLetter := i > 0 && isASCIILetter(note[i-1])
+		afterLetter := i+3 < len(note) && isASCIILetter(note[i+3])
+		if !beforeLetter && !afterLetter {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIILetter(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
 // refreshBrowser asks m's node what it has of the browser now, while supported and m is online; the machine list goes
@@ -292,6 +364,12 @@ func (h *Manager) callBrowserTool(ctx context.Context, callerMachine, sessionID,
 			if b := h.browserOf(m); b != nil && b.Backend == CDPBrowserBackend {
 				return proto.TextResult("browser_run: op:// secret fill is only supported on macOS ego lite; on Linux complete sign-in via the machine's VNC screen or synced browser cookies", true)
 			}
+			m.mu.Lock()
+			goos := m.info.OS
+			m.mu.Unlock()
+			if goos == "windows" {
+				return proto.TextResult(browserWindowsSecretFillRefusal, true)
+			}
 			return h.callBrowserWithSecrets(ctx, callerMachine, m, sessionID, a.Script, in, refs)
 		}
 		first, _, _ := strings.Cut(strings.TrimSpace(a.Script), "\n")
@@ -316,7 +394,8 @@ func (h *Manager) callBrowserTool(ctx context.Context, callerMachine, sessionID,
 	return browserResult(&res)
 }
 
-// browserDesktopRefusal refuses macOS ego calls before launching ego when no user is logged in to the Mac's desktop.
+// browserDesktopRefusal refuses ego calls before launching ego when the computer's desktop is unavailable: nobody is
+// logged in on macOS, or the desktop is locked or nobody is logged in on Windows.
 func (h *Manager) browserDesktopRefusal(ctx context.Context, m *Machine) string {
 	m.mu.Lock()
 	goos := m.info.OS

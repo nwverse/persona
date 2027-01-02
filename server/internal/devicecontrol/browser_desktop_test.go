@@ -49,6 +49,52 @@ func TestRefuseAwayBrowser(t *testing.T) {
 		}
 	})
 
+	t.Run("windows locked and away refuse without mac guidance", func(t *testing.T) {
+		for _, state := range []string{"locked", "away"} {
+			refreshed := 0
+			b := &proto.Browser{Enabled: true, Desktop: state}
+			got := RefuseAwayBrowser(context.Background(), "windows", "Studio PC", b, nil,
+				func(context.Context) *proto.Browser { refreshed++; return b }, nil)
+			if refreshed != 1 {
+				t.Fatalf("%s refreshBrowser calls = %d, want 1", state, refreshed)
+			}
+			lower := strings.ToLower(got)
+			wantState := "locked"
+			if state == "away" {
+				wantState = "no one is logged in"
+			}
+			if !strings.Contains(got, "Studio PC") || !strings.Contains(got, "Windows desktop") ||
+				!strings.Contains(lower, wantState) || strings.Contains(got, "Mac") || strings.Contains(got, "Screen Sharing") ||
+				strings.Contains(got, "VNC") || strings.Contains(lower, "automatic login") {
+				t.Fatalf("%s refusal = %q", state, got)
+			}
+		}
+	})
+
+	t.Run("windows recovers when desktop becomes active", func(t *testing.T) {
+		b := &proto.Browser{Enabled: true, Desktop: "locked"}
+		got := RefuseAwayBrowser(context.Background(), "windows", "Studio PC", b, nil,
+			func(context.Context) *proto.Browser { return &proto.Browser{Enabled: true, Desktop: "active"} }, nil)
+		if got != "" {
+			t.Fatalf("expected recovery after unlock, got %q", got)
+		}
+	})
+
+	t.Run("windows falls back to computer desktop", func(t *testing.T) {
+		refreshed := 0
+		b := &proto.Browser{Enabled: true}
+		c := &proto.Computer{Enabled: true, Desktop: "locked"}
+		got := RefuseAwayBrowser(context.Background(), "windows", "Old PC", b, c,
+			func(context.Context) *proto.Browser {
+				t.Fatal("should not refresh browser when Browser.Desktop is empty")
+				return b
+			},
+			func(context.Context) *proto.Computer { refreshed++; return c })
+		if refreshed != 1 || !strings.Contains(got, "Old PC") || !strings.Contains(strings.ToLower(got), "locked") {
+			t.Fatalf("fallback refusal = (%d, %q)", refreshed, got)
+		}
+	})
+
 	t.Run("allows active, locked, empty, and linux cdp without refreshing", func(t *testing.T) {
 		cases := []struct {
 			name string
@@ -60,6 +106,8 @@ func TestRefuseAwayBrowser(t *testing.T) {
 			{"locked mac", "darwin", &proto.Browser{Enabled: true, Desktop: "locked"}, nil},
 			{"old node unreported", "darwin", &proto.Browser{Enabled: true}, nil},
 			{"linux cdp", "linux", &proto.Browser{Enabled: true, Backend: "cdp", Desktop: "away"}, &proto.Computer{Desktop: "away"}},
+			{"active windows", "windows", &proto.Browser{Enabled: true, Desktop: "active"}, &proto.Computer{Desktop: "locked"}},
+			{"unknown windows", "windows", &proto.Browser{Enabled: true}, nil},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
