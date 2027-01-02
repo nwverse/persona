@@ -30,10 +30,19 @@ func stripSystemEnvelope(raw string, preserveOwner bool) string {
 	if protected, delivered, body, marked := leadingMessageSource(s); delivered {
 		return ""
 	} else if protected {
+		// The owner marker only decides provenance; it must not let generated quote/context/
+		// attachment blocks that follow it survive into the query. Strip ordinary blocks and
+		// legacy channel suffixes from the owner body, but never classify the body as A2A here:
+		// an owner may have pasted an A2A-shaped question.
+		cleaned := strings.TrimSpace(stripLegacyChannelSuffix(StripContextBlocks(body, "\n", true)))
 		if preserveOwner {
-			return marked
+			if blocks, _ := FindLeadingContextBlocks(marked); len(blocks) > 0 {
+				marker := strings.TrimSpace(marked[blocks[0].Start():blocks[0].End()])
+				return strings.TrimSpace(marker + "\n" + cleaned)
+			}
+			return strings.TrimSpace(cleaned)
 		}
-		return body
+		return cleaned
 	}
 	if hasCanonicalRelayBlock(s) {
 		return ""

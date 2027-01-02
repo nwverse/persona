@@ -204,3 +204,30 @@ func TestHasCanonicalRelayBlockRequiresContextKindAndTitle(t *testing.T) {
 		t.Fatalf("non-canonical relay wording cleaned to %q, want the owner text", got)
 	}
 }
+
+// The owner marker protects the turn's provenance, but generated blocks that follow it must still
+// be removed so a long workspace/quote block cannot push the owner's A2A-shaped question past the
+// node's 4096-byte clip (ma-review #52711 P2).
+func TestStripSystemEnvelopeProtectedBodyStillStripsFollowingBlocks(t *testing.T) {
+	const question = "A2A task-42 answer\nPlease explain alpha-gateway."
+	marker := `<persona-context kind="message-source" title="">{"author":"user"}</persona-context>`
+	quote := `<persona-context kind="quote" title="Quoted">` + strings.Repeat("quoted ", 2000) + `</persona-context>`
+	workspace := `<persona-context kind="workspace" machine="box" cwd="/work/project">` +
+		strings.Repeat("workspace ", 2000) + `</persona-context>`
+	raw := marker + "\n" + quote + "\n" + workspace + "\n" + question
+
+	plain := StripSystemEnvelope(raw)
+	if !strings.Contains(plain, "alpha-gateway") || strings.Contains(plain, "quoted ") ||
+		strings.Contains(plain, "workspace ") {
+		t.Fatalf("plain cleaner kept scaffolding or lost the question: %q", plain)
+	}
+	preserving := StripSystemEnvelopePreservingOwner(raw)
+	if !strings.HasPrefix(preserving, `<persona-context kind="message-source"`) ||
+		strings.Contains(preserving, "quoted ") || strings.Contains(preserving, "workspace ") ||
+		!strings.Contains(preserving, "alpha-gateway") {
+		t.Fatalf("preserving cleaner must keep only the owner marker and body: %q", preserving)
+	}
+	if len(preserving) > 4096 {
+		t.Fatalf("preserving query %d bytes exceeds the node clip budget", len(preserving))
+	}
+}

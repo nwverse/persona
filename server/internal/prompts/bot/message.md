@@ -28,7 +28,5 @@ To-do title: {{ctx .Title}}
 </persona-context>
 {{end}}{{.Text}}{{if .Files}}{{if not (blank .Text)}}
 
-{{end}}<persona-context kind="skill-instructions">
-{{if eq .Language "日本語"}}添付ファイル（このコンピューターに保存済み）：{{else if .Language}}Attachments (saved on this computer):{{else}}附件（已存到这台电脑上）：{{end}}{{range .Files}}
-{{ctx .}}{{end}}
-</persona-context>{{end}}
+{{end}}{{if eq .Language "日本語"}}添付ファイル（このコンピューターに保存済み）：{{else if .Language}}Attachments (saved on this computer):{{else}}附件（已存到这台电脑上）：{{end}}{{range .Files}}
+{{ctx .}}{{end}}{{end}}

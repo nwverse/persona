@@ -98,24 +98,23 @@ describe("a context block's text cannot close it (#3676)", () => {
   });
 });
 
-// Channel/bot attachment and unsupported-item suffixes are model-facing metadata. The hub wraps
-// them in the cross-client hidden skill-instructions kind, so they must not become Quote rows or
-// inflate the context count in the transcript (ma-review #52711 P2-2).
+// Channel/bot attachment and unsupported-item suffixes stay ordinary outer message text (no
+// context tags), so Web/Android/Harmony render them as the message rather than Quote rows or
+// raw markup (ma-review #52711 P2-2).
 describe("channel suffix metadata stays out of Quote rows", () => {
-  it("drops attachment and channel-meta blocks for bot and channel turns", () => {
+  it("keeps plain-text attachment and unsupported notes in the message body", () => {
     const bot =
-      "Inspect alpha-gateway\n" +
-      '<persona-context kind="skill-instructions">Attachments (saved on this computer):\n/tmp/example-node/notes.txt</persona-context>';
+      "Inspect alpha-gateway\n\n" +
+      "Attachments (saved on this computer):\n/tmp/example-node/notes.txt";
     const channel =
-      bot +
-      '\n<persona-context kind="skill-instructions">(WeChat also sent these items, which the bot cannot forward: a video)</persona-context>';
+      bot + "\n\n(WeChat also sent these items, which the bot cannot forward: a video)";
 
     for (const raw of [bot, channel]) {
       const parsed = parseUserText(raw);
       expect(parsed.contexts).toHaveLength(0);
       expect(parsed.text).toContain("Inspect alpha-gateway");
-      expect(parsed.text).not.toContain("notes.txt");
-      expect(parsed.text).not.toContain("cannot forward");
+      expect(parsed.text).toContain("notes.txt");
     }
+    expect(parseUserText(channel).text).toContain("cannot forward");
   });
 });
