@@ -234,6 +234,13 @@ PersonaCoreBytes persona_core_project_port_halfclose(const uint8_t *input, size_
 PersonaCoreBytes persona_core_project_handoff_todo_sync(const uint8_t *input, size_t length);
 // {calls} -> {plan_snapshots}, at most 8 MiB. A null element means the call carried no revision.
 PersonaCoreBytes persona_core_project_plan_snapshot(const uint8_t *input, size_t length);
+// Retained-data replays only (512 KiB each). Free every result. A rejected request returns empty bytes.
+// {kind: "display" | "edit", input} -> ordered labels, edit preview with inverse, or {error, error_code}.
+PersonaCoreBytes persona_core_project_speakers_names(const uint8_t *input, size_t length);
+// {minutes} -> {layout, overview, markdown}. Unrenderable documents still return the cleaned view.
+PersonaCoreBytes persona_core_project_minutes_overview(const uint8_t *input, size_t length);
+// {minutes} -> {debates, markdown}. No disagreements means an empty array, not a rejected request.
+PersonaCoreBytes persona_core_project_minutes_debates(const uint8_t *input, size_t length);
 // One {rows, projects?, reader?} or {managers: [{manager, rows, projects?, reader?}, ...]} -> TodoPlaces.
 // The default hub reader rolls up immediate step alerts. apple_fallback uses only the carrier's own alert.
 PersonaCoreBytes persona_core_project_todo_counts(const uint8_t *input, size_t length);

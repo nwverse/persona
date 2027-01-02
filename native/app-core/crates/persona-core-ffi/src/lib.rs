@@ -946,6 +946,13 @@ export_replay!(persona_core_project_handoff_todo_sync, handoff_todo_sync, REPLAY
 #[cfg(feature = "halfclose-handoff-plan")]
 export_replay!(persona_core_project_plan_snapshot, plan_snapshot, REPLAY_LIMIT);
 
+#[cfg(feature = "meeting-replay")]
+export_replay!(persona_core_project_speakers_names, speakers_names, REPLAY_LIMIT);
+#[cfg(feature = "meeting-replay")]
+export_replay!(persona_core_project_minutes_overview, minutes_overview, REPLAY_LIMIT);
+#[cfg(feature = "meeting-replay")]
+export_replay!(persona_core_project_minutes_debates, minutes_debates, REPLAY_LIMIT);
+
 /// Compute slot geometry and reading order from a normalized graph.
 ///
 /// # Safety

@@ -881,6 +881,21 @@ export_replay!(
     Java_persona_core_rustcore_NativeHandoffReplay_projectPlanSnapshot,
     plan_snapshot
 );
+#[cfg(feature = "meeting-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectSpeakersNames,
+    speakers_names
+);
+#[cfg(feature = "meeting-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectMinutesOverview,
+    minutes_overview
+);
+#[cfg(feature = "meeting-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectMinutesDebates,
+    minutes_debates
+);
 
 #[cfg(not(feature = "release-android"))]
 #[unsafe(no_mangle)]

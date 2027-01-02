@@ -83,6 +83,9 @@ export interface PersonaCoreNative {
   coreProjectPortHalfclose(input: string): string;
   coreProjectHandoffTodoSync(input: string): string;
   coreProjectPlanSnapshot(input: string): string;
+  coreProjectSpeakersNames(input: string): string;
+  coreProjectMinutesOverview(input: string): string;
+  coreProjectMinutesDebates(input: string): string;
   coreProjectTodoCounts(input: string): string;
   coreProjectPrefScope(input: string): string;
   coreProjectFileTypesExt(input: string): string;

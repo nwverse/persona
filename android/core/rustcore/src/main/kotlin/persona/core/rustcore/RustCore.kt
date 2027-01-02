@@ -252,6 +252,13 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectPersonaCards(input: String): String
 
+    /** Off-thread host/debug replays of retained data. No edit is sent or persisted. */
+    @JvmStatic external fun projectSpeakersNames(input: String): String
+
+    @JvmStatic external fun projectMinutesOverview(input: String): String
+
+    @JvmStatic external fun projectMinutesDebates(input: String): String
+
     /** Host/debug replays only. These do not replace hub counts, settings or file previews. */
     @JvmStatic external fun projectTodoCounts(input: String): String
 

@@ -113,6 +113,10 @@ export interface CoreProjectionHooks {
   coreProjectPortHalfclose?: ReplayHook;
   coreProjectHandoffTodoSync?: ReplayHook;
   coreProjectPlanSnapshot?: ReplayHook;
+  /** Retained document and roster previews only. Call off the UI thread. */
+  coreProjectSpeakersNames?: (input: string) => string;
+  coreProjectMinutesOverview?: (input: string) => string;
+  coreProjectMinutesDebates?: (input: string) => string;
   /** Optional replays only. Keep the hub's counts, effective settings and MIME authoritative. */
   coreProjectTodoCounts?: (input: string) => string;
   coreProjectPrefScope?: (input: string) => string;
@@ -214,6 +218,9 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectPortHalfclose) next.coreProjectPortHalfclose = source.coreProjectPortHalfclose;
   if (source.coreProjectHandoffTodoSync) next.coreProjectHandoffTodoSync = source.coreProjectHandoffTodoSync;
   if (source.coreProjectPlanSnapshot) next.coreProjectPlanSnapshot = source.coreProjectPlanSnapshot;
+  if (source.coreProjectSpeakersNames) next.coreProjectSpeakersNames = source.coreProjectSpeakersNames;
+  if (source.coreProjectMinutesOverview) next.coreProjectMinutesOverview = source.coreProjectMinutesOverview;
+  if (source.coreProjectMinutesDebates) next.coreProjectMinutesDebates = source.coreProjectMinutesDebates;
   if (source.coreProjectTodoCounts) next.coreProjectTodoCounts = source.coreProjectTodoCounts;
   if (source.coreProjectPrefScope) next.coreProjectPrefScope = source.coreProjectPrefScope;
   if (source.coreProjectFileTypesExt) next.coreProjectFileTypesExt = source.coreProjectFileTypesExt;
@@ -350,6 +357,9 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (halfclose) merged.coreProjectPortHalfclose = halfclose;
   if (handoffSync) merged.coreProjectHandoffTodoSync = handoffSync;
   if (planSnapshot) merged.coreProjectPlanSnapshot = planSnapshot;
+  if (hooks.coreProjectSpeakersNames) merged.coreProjectSpeakersNames = hooks.coreProjectSpeakersNames;
+  if (hooks.coreProjectMinutesOverview) merged.coreProjectMinutesOverview = hooks.coreProjectMinutesOverview;
+  if (hooks.coreProjectMinutesDebates) merged.coreProjectMinutesDebates = hooks.coreProjectMinutesDebates;
   if (hooks.coreProjectTodoCounts) merged.coreProjectTodoCounts = hooks.coreProjectTodoCounts;
   if (hooks.coreProjectPrefScope) merged.coreProjectPrefScope = hooks.coreProjectPrefScope;
   if (hooks.coreProjectFileTypesExt) merged.coreProjectFileTypesExt = hooks.coreProjectFileTypesExt;
@@ -614,6 +624,18 @@ export function projectHandoffTodoSyncOrFallback<T>(input: string, decode: (json
 export function projectPlanSnapshotOrFallback<T>(input: string, decode: (json: string) => T | undefined,
   pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectPlanSnapshot, input, decode, pureTS);
+}
+
+export function projectSpeakersNamesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectSpeakersNames, input, decode, pureTS);
+}
+
+export function projectMinutesOverviewOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectMinutesOverview, input, decode, pureTS);
+}
+
+export function projectMinutesDebatesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectMinutesDebates, input, decode, pureTS);
 }
 
 export function projectLookColorsOrFallback(rgba: Uint8Array, pureTS: () => string): string {

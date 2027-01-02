@@ -86,6 +86,12 @@ pub mod markdown;
 pub mod meeting_echo;
 #[cfg(feature = "status-replay")]
 pub mod meeting_transcription_problems;
+#[cfg(feature = "meeting-replay")]
+mod minutes;
+#[cfg(feature = "meeting-replay")]
+pub mod minutes_debates;
+#[cfg(feature = "meeting-replay")]
+pub mod minutes_overview;
 pub mod minutes_wait;
 pub mod model_names;
 pub mod navigation;
@@ -128,6 +134,8 @@ pub mod sidebar_chats;
 pub mod sort;
 #[cfg(feature = "snapshot-replay")]
 pub mod speakers_align;
+#[cfg(feature = "meeting-replay")]
+pub mod speakers_names;
 pub mod star_prompt;
 pub mod state;
 pub mod stream_chunks;

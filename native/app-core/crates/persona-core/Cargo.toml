@@ -8,7 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["chat-replay", "chat-search", "link-routing", "session-search", "tool-names", "agent-bots", "frame-replay", "screen-tiers", "meeting-echo", "status-replay", "snapshot-replay", "lookup-background-presets", "handoff-replay", "halfclose-handoff-plan"]
+default = ["chat-replay", "chat-search", "link-routing", "session-search", "tool-names", "agent-bots", "frame-replay", "screen-tiers", "meeting-echo", "status-replay", "snapshot-replay", "lookup-background-presets", "handoff-replay", "halfclose-handoff-plan", "meeting-replay"]
 halfclose-handoff-plan = ["dep:regex-lite"]
 lookup-background-presets = ["dep:regex-lite"]
 handoff-replay = ["link-routing"]
@@ -17,6 +17,7 @@ status-replay = []
 frame-replay = []
 screen-tiers = []
 snapshot-replay = []
+meeting-replay = []
 chat-replay = ["dep:regex-lite"]
 chat-search = ["dep:regex-lite"]
 link-routing = ["dep:idna"]
@@ -44,6 +45,10 @@ required-features = ["snapshot-replay"]
 [[test]]
 name = "chat_projections"
 required-features = ["chat-replay"]
+
+[[test]]
+name = "meeting_projections"
+required-features = ["meeting-replay"]
 
 [[test]]
 name = "chat_search_projection"

@@ -27,6 +27,7 @@
 # people lookup (17 hrefs + 6 batches + 7 rewrites), main-chat background (46) and preset previews (7),
 # preview handoffs (36), plan continuation (37) and pending Persona cards (4),
 # port half-close (20 controls + 5 sequences), handoff sync (11) and plan snapshots (7),
+# speaker labels and roster edits (20), minutes overview (15) and disagreements (15),
 # plain_open_fence (5 explicit + 31 source-derived expectations, #9563), turns (57 static
 # cases with the checked-in current-iOS overlay applied by the client), task_index (5 complete expected objects plus
 # the background receipt), viewed_images
@@ -79,7 +80,8 @@ args=("$ROOT/spec/fixtures" "$WORK/tests/entries_manifest.json" \
   "$WORK/tests/alignment_highlights_push_manifest.json" \
   "$WORK/tests/lookup_background_presets_manifest.json" \
   "$WORK/tests/handoff_manifest.json" \
-  "$WORK/tests/halfclose_handoff_plan_manifest.json")
+  "$WORK/tests/halfclose_handoff_plan_manifest.json" \
+  "$WORK/tests/meeting_projections_manifest.json")
 "$OUT/c_abi_smoke" "${args[@]}"
 # Verify the positional contract with the compiled client too. Keep older argument slots intact.
 expect_failure() {
@@ -177,6 +179,15 @@ for bad in "$OUT/handoff_todo_sync.json" "$OUT/control.json"; do
   expect_failure 1 'FAIL halfclose_handoff_plan/manifest: wrong suite set' "${args[@]:0:34}" "$bad" "${args[@]:35}"
 done
 printf 'test-c-abi: ok missing or extra argument 35 (exit 2), swapped arguments 34/35, duplicate manifests, duplicate keys and bad JSON (exit 1)\n'
+expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:35}" "${args[@]:36}"
+# These manifests all have three keys. Check each reader alone, then require both errors on a swap.
+for other in 29 30 31 32 33 34; do
+  expect_failure 1 'FAIL meeting_projections/manifest' "${args[@]:0:35}" "${args[other]}" "${args[@]:36}"
+done
+expect_failure 1 'FAIL halfclose_handoff_plan/manifest: wrong suite set' "${args[@]:0:34}" "${args[35]}" "${args[@]:35}"
+expect_failure 1 'FAIL halfclose_handoff_plan/manifest: wrong suite set' "${args[@]:0:34}" "${args[35]}" "${args[34]}" "${args[@]:36}"
+grep -Fq 'FAIL meeting_projections/manifest:' "$OUT/negative.log"
+printf 'test-c-abi: ok missing argument 36 (exit 2), swapped arguments 35/36 and duplicate manifests (exit 1)\n'
 "$NM_BIN" -D --defined-only "$RELEASE" > "$OUT/exports.txt"
 python3 -I -c 'import pathlib,re,sys
 header=pathlib.Path(sys.argv[1]).read_text()
@@ -187,10 +198,13 @@ actual={fields[2] for fields in (line.split() for line in exports)
         if len(fields) == 3 and fields[1] in {"T", "W"} and fields[2].startswith("persona_core_")}
 missing=sorted(set(required)-actual)
 extra=sorted(actual-set(required))
+meeting={"persona_core_project_"+name for name in ("speakers_names", "minutes_overview", "minutes_debates")}
+if not meeting.issubset(required):
+    raise SystemExit(f"test-c-abi: FAIL incomplete header ({len(required)} entries), missing {sorted(meeting-set(required))}")
 if not required or missing or extra:
     raise SystemExit(f"test-c-abi: FAIL missing or non-function dynamic C exports: {missing}; unexpected: {extra}")
 # Detect a declaration and its definition disappearing together, too.
-expected = 90 + 3  # Existing C API plus port half-close, handoff sync and plan snapshots.
+expected = 93 + 3  # Existing C API plus speaker names and both minutes views.
 if len(actual) != expected:
     raise SystemExit(f"test-c-abi: FAIL expected {expected} dynamic C exports, got {len(actual)}")
 print("test-c-abi: ok independently compiled C client and",len(actual),"required dynamic exports")' \
