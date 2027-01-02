@@ -30,15 +30,8 @@ pub(super) fn prompt(mut text: &str, source: Option<Source>) -> bool {
     match head {
         "<persona-limit-continue />" | "<persona-limit-fallback />" => !rest.trim().is_empty(),
         _ if head.starts_with("<persona-wake") => !rest.trim().is_empty() && title_marker(head, "wake"),
-        // i18n-ignore: historical wire text from server/internal/prompts/injected.go.
-        _ if head.starts_with("🔔 任务「") => {
-            rest.contains("这是 Persona 的任务通知")
-                && pattern!(
-                    r"^🔔 任务「.+」(?:做完了|在等用户|被模型服务出错打断了|stopped in the agent|没开起来)(?:（.+）)?$"
-                )
-                .is_match(head)
-        }
         _ => {
+            // i18n-ignore: historical wire text from server/internal/prompts/injected.go.
             head.starts_with("⏰（Persona 叫你接着做）订阅的用量额度已经重置了")
                 || automatic_prompt(text)
                 || source == Some(Source::BoundSupervision) && routed_card(head, rest)

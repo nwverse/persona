@@ -6,7 +6,7 @@ use crate::background_fold::{
     text::{Opening, Prompt, legacy_prompt, opening},
 };
 use crate::legacy_notice::{Notice, automated_delivery, manager_id, recognize};
-use crate::projection_input::{message_source, optional_word, word};
+use crate::projection_input::{MessageSource, message_source, optional_word, word};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize)]
@@ -60,7 +60,9 @@ impl<'a> EncodedOrigin<'a> {
 #[serde(rename_all = "snake_case")]
 enum Provenance {
     Supervision,
-    #[serde(alias = "patrol", alias = "followup", alias = "scheduled_task")]
+    Followup,
+    Patrol,
+    #[serde(alias = "scheduled_task")]
     Scheduled,
     #[serde(alias = "conversation", alias = "side_conversation")]
     Relay,
@@ -193,7 +195,12 @@ impl Block {
             || source.is_none() && meta.is_some_and(|s| s.kind == "supervision" && matches_delivery(id, &s))
     }
 
-    fn provenance(&self, text: &Opening<'_>) -> Option<Provenance> {
+    fn provenance(
+        &self,
+        text: &Opening<'_>,
+        meta: Option<MessageSource>,
+        prompt: Option<Prompt>,
+    ) -> Option<Provenance> {
         if let Some(source) = &self.source {
             return Some(source.kind);
         }
@@ -202,8 +209,8 @@ impl Block {
             return injected;
         }
         let id = self.client_msg_id.as_str();
-        if let Some(raw) = text.source {
-            let Some(meta) = message_source(raw) else {
+        if text.source.is_some() {
+            let Some(meta) = meta else {
                 return injected;
             };
             if matches_delivery(id, &meta) {
@@ -237,10 +244,9 @@ impl Block {
         if text.relay {
             return Some(Provenance::Relay);
         }
-        match legacy_prompt(text.body) {
+        match prompt {
             Some(Prompt::User | Prompt::Supervision) => Some(Provenance::Supervision),
-            Some(Prompt::Continuation) => Some(Provenance::AutoContinue),
-            Some(Prompt::Followup) => Some(Provenance::Scheduled),
+            Some(Prompt::Followup | Prompt::Continuation) => Some(Provenance::Followup),
             _ => match recognize(text.body, true) {
                 Some(Notice::Extension) => Some(Provenance::Extension),
                 Some(Notice::System | Notice::Recovery | Notice::Approval) => Some(Provenance::System),
@@ -349,13 +355,30 @@ fn image_tail(text: &str) -> Option<&str> {
 impl Group {
     pub(super) fn observe(&mut self, item: &Block, index: usize) {
         let text = opening(&item.text);
-        let source = item.provenance(&text);
-        let continuation = item.injected.as_ref().is_some_and(|injection| {
+        let meta = text.source.and_then(message_source);
+        // ItemSource and ParseInjected answer different questions. A followup keeps
+        // its scheduled origin even when its body continues the previous turn.
+        let prompt = if item.injected.is_none()
+            && item.kind == Kind::Text
+            && item.client_msg_id.as_str().is_empty()
+            && item.from.is_empty()
+            && (text.source.is_none() || meta.is_some())
+        {
+            legacy_prompt(text.body)
+        } else {
+            None
+        };
+        let source = item.provenance(&text, meta, prompt);
+        let continuation = if let Some(injection) = &item.injected {
             matches!(
                 injection.state,
                 Some(State::Wake | State::LimitContinue | State::LimitFallback)
             )
-        });
+        } else {
+            // transcripttext.Project also fills in missing injections behind other
+            // sources, except for the visible instructions of an external scheduler.
+            source != Some(Provenance::Scheduled) && prompt == Some(Prompt::Continuation)
+        };
         let bot = item
             .botmux
             .as_ref()
@@ -363,7 +386,7 @@ impl Group {
         let body = input_text(text.body);
         let origin = match source {
             Some(Provenance::Supervision) => Origin::Supervision,
-            Some(Provenance::Scheduled) => Origin::Scheduled,
+            Some(Provenance::Scheduled | Provenance::Followup | Provenance::Patrol) => Origin::Scheduled,
             Some(Provenance::Relay) => Origin::Relay,
             Some(Provenance::Extension) => Origin::Extension,
             Some(Provenance::System) => Origin::System,

@@ -78,6 +78,21 @@ pub(crate) fn recognize(text: &str, allow_approval: bool) -> Option<Notice> {
                 .is_empty()
                 && rest.contains("这是 Persona 的收件箱通知")
         }
+        // This state exists in the hub grammar only. The four older states still go
+        // through automatic_prompt; the cache window must not infer the newer one.
+        _ if head.starts_with("🔔 任务「") => {
+            let task = head.strip_prefix("🔔 任务「")?;
+            rest.contains("这是 Persona 的任务通知")
+                && task.match_indices("」stopped in the agent").any(|(i, state)| {
+                    let suffix = &task[i + state.len()..];
+                    i > 0
+                        && (suffix.is_empty()
+                            || suffix
+                                .strip_prefix('（')
+                                .and_then(|s| s.strip_suffix('）'))
+                                .is_some_and(|s| !s.is_empty()))
+                })
+        }
         _ if head.starts_with("🔔 你 ") => {
             let (when, tail) = head.strip_prefix("🔔 你 ")?.rsplit_once(" 用 ask_user 问过用户")?;
             !when.is_empty()
