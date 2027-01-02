@@ -181,7 +181,8 @@ class HttpChatComposerService internal constructor(
         if (!readyToSend.value) throw ComposerOperationException(CoreText.of(Key.ComposerOffline))
         // The refused id is spent: the hub answers it again from its first try (the 409, or op_id_reused once
         // clear_draft is added), so the retry goes under a new one, as on iOS.
-        val retry = original.copy(clearDraft = clearable, opId = UUID.randomUUID().toString())
+        // A message sent again under a new id follows none (#52083): a later try of this id is built without it.
+        val retry = original.copy(clearDraft = clearable, opId = UUID.randomUUID().toString(), frontLaneFollows = null)
         onRetryStart(clientMessageId, retry.opId)
         onRetryDelivery(clientMessageId, ComposerDelivery(DeliveryState.Sending), retry.opId, null)
         record(original, ComposerDelivery(DeliveryState.Sending))

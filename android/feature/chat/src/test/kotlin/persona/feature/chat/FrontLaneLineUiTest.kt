@@ -168,7 +168,7 @@ class FrontLaneLineUiTest {
         show(handed("waiting", "busy"), host())
         rule.onAllNodesWithText("Move the download button up").assertCountEquals(1)
         rule.onNodeWithText("Handed to Website").assertIsDisplayed()
-        rule.onNodeWithTag("front-lane-lead-state").assertTextEquals("it is working and takes this next")
+        rule.onNodeWithTag("front-lane-lead-state").assertTextEquals("It is working and takes this next")
         rule.onNodeWithTag("front-lane-take-back").assertIsDisplayed()
         rule.onNodeWithText("Send to Persona instead").assertIsDisplayed()
     }
@@ -186,7 +186,7 @@ class FrontLaneLineUiTest {
 
     @Test fun onceTheLeadHasItThereIsNothingToTakeBack() {
         show(handed("handed"), host())
-        rule.onNodeWithTag("front-lane-lead-state").assertTextEquals("working on it, the result comes back here")
+        rule.onNodeWithTag("front-lane-lead-state").assertTextEquals("Working on it, the result comes back here")
         rule.onAllNodesWithTag("front-lane-take-back").assertCountEquals(0)
     }
 
@@ -233,7 +233,7 @@ class FrontLaneLineUiTest {
 
     @Test fun aConversationThatCannotSendOffersNoTakeBack() {
         show(handed("waiting"), host(onBack = null))
-        rule.onNodeWithTag("front-lane-lead-state").assertTextEquals("waiting for it to start")
+        rule.onNodeWithTag("front-lane-lead-state").assertTextEquals("Waiting for it to start")
         rule.onAllNodesWithTag("front-lane-take-back").assertCountEquals(0)
     }
 
@@ -260,7 +260,7 @@ class FrontLaneLineUiTest {
         rule.onAllNodesWithTag("front-lane-said").assertCountEquals(0)
         rule.onAllNodesWithText("Move the download button up").assertCountEquals(0)
         rule.onNodeWithText("Handed to Website").assertIsDisplayed()
-        rule.onNodeWithTag("front-lane-lead-state").assertTextEquals("it is working and takes this next")
+        rule.onNodeWithTag("front-lane-lead-state").assertTextEquals("It is working and takes this next")
         rule.onAllNodesWithTag("front-lane-take-back").assertCountEquals(0)
 
         // The owner deleted a failed one, or the lead kept the message: the bubble is gone and the receipt says the
@@ -320,7 +320,7 @@ class FrontLaneLineUiTest {
         // The receipt itself stays: the words, who has them and how it stands.
         rule.onAllNodesWithText("Move the download button up").assertCountEquals(1)
         rule.onNodeWithText("Handed to Website").assertIsDisplayed()
-        rule.onNodeWithTag("front-lane-lead-state").assertTextEquals("it is working and takes this next")
+        rule.onNodeWithTag("front-lane-lead-state").assertTextEquals("It is working and takes this next")
         rule.onAllNodesWithTag("front-lane-take-back").assertCountEquals(0)
         rule.onNodeWithTag("front-lane-lead-chat").performClick()
         assertTrue(opened.isEmpty())

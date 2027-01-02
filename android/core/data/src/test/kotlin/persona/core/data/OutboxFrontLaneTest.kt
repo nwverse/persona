@@ -14,6 +14,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import persona.core.contracts.HubScope
 import persona.core.contracts.SessionKey
+import persona.core.contracts.api.ComposerDelivery
 import persona.core.contracts.api.DeliveryState
 import persona.core.contracts.api.MessageRequest
 import persona.core.contracts.api.MessageTransport
@@ -220,6 +221,45 @@ class OutboxFrontLaneTest {
         assertTrue(sender.takeBackFromLead(direction, "book the dentist", "back-6", "m1", 1))
         runCurrent()
         assertEquals(listOf("back-1", "back-5", "back-6"), transport.requests.map { it.clientMessageId })
+        sender.close()
+    }
+
+    @Test fun undoDoesNotBringBackATakeBackThatWasAskedForAgain() = runTest {
+        val store = MemoryOutboxStore()
+        val offline = Transport().apply { readyToSend.value = false }
+        val sender = OutboxMessageSender(scope, store, offline, backgroundScope)
+        assertTrue(sender.takeBackFromLead(main, "book the dentist", "back-1", "m1", null))
+        runCurrent()
+        val deleted = sender.outbox.value.single()
+        assertTrue(sender.cancel("back-1"))
+        // Nothing else asks for it: Undo brings it back.
+        sender.restore(deleted)
+        runCurrent()
+        assertEquals(listOf("back-1"), sender.shown())
+
+        assertTrue(sender.cancel("back-1"))
+        assertTrue(sender.takeBackFromLead(main, "book the dentist", "back-2", "m1", null))
+        sender.restore(deleted)
+        runCurrent()
+        assertEquals("one copy of the words", listOf("back-2"), sender.shown())
+        assertEquals(OutboxState.Cancelled, store.state("back-1"))
+        sender.close()
+    }
+
+    @Test fun aTakeBackTheLeadHasByTheComposersRetryIsSaidToo() = runTest {
+        val store = MemoryOutboxStore()
+        val sender = OutboxMessageSender(scope, store, Transport(MessageTransportResult.HubError("input_draft", "none")), backgroundScope)
+        val kept = mutableListOf<SessionKey>()
+        backgroundScope.launch { sender.frontLaneKept.collect { kept += it } }
+        assertTrue(sender.takeBackFromLead(main, "book the dentist", "back-1", "m1", null))
+        runCurrent()
+        assertEquals(OutboxState.Refused, store.state("back-1"))
+
+        sender.beginComposerRetry("back-1", "again")
+        sender.recordComposerDelivery("back-1", ComposerDelivery(DeliveryState.Sent), "again", MessageTransportResult.AnsweredBeside)
+        runCurrent()
+        assertEquals(OutboxState.Kept, store.state("back-1"))
+        assertEquals(listOf(main), kept)
         sender.close()
     }
 

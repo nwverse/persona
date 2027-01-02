@@ -395,7 +395,20 @@ class OutboxMessageSender(
             else -> return
         }
         // The sender's own scope: the toast's Undo can come after the chat page that showed it has gone.
-        scope.launch { if (job.isActive) change(message.clientMessageId, setOf(OutboxState.Cancelled), to, message.error, message.reason) }
+        scope.launch {
+            if (job.isActive) change(message.clientMessageId, setOf(OutboxState.Cancelled), to, message.error, message.reason,
+                allowed = { !takenBackAgain(message.clientMessageId) })
+        }
+    }
+
+    /** Another take-back asks for the same message by now: bringing [id] back would show its words twice. */
+    private suspend fun takenBackAgain(id: String): Boolean {
+        val entries = store.entries.first()
+        val entry = entries.firstOrNull { it.clientMessageId == id }?.takeIf { it.frontLaneBack != null } ?: return false
+        return entries.any {
+            it.clientMessageId != id && it.session == entry.session && it.frontLaneBack == entry.frontLaneBack &&
+                it.frontLaneBackPart == entry.frontLaneBackPart && it.state != OutboxState.Cancelled
+        }
     }
 
     override suspend fun discard(clientMessageId: String): Boolean =
@@ -513,8 +526,10 @@ class OutboxMessageSender(
     /** [reason]: the hub's sentence for the refusal [error], which Undo puts back with it. */
     private suspend fun change(
         id: String, from: Set<OutboxState>, to: OutboxState, error: String? = null, reason: String? = null, opId: String? = null,
+        allowed: suspend () -> Boolean = { true },
     ): Boolean = lifecycle.withLock {
         check(job.isActive) { "Pairing scope is closed" }
+        if (!allowed()) return@withLock false
         when {
             reason != null -> store.transition(id, from, to, error, opId, reason)
             opId != null -> store.transition(id, from, to, error, opId)
@@ -709,6 +724,8 @@ class OutboxMessageSender(
             val current = store.entries.first().firstOrNull { it.clientMessageId == id }
             check(current?.state == OutboxState.Sending && current.operationId == opId) { "Message state changed" }
         } else check(moved) { "Message state changed" }
+        // The lead has it by now: said once, as after a send of the outbox's own.
+        if (beside && entry.frontLaneBack != null) mutableFrontLaneKept.tryEmit(entry.session)
         // Composer retries bypass attempt(), but their fresh operation still belongs to this same visible message.
         if (state == OutboxState.Sending) receiptState.begin(attempt, entry.mainTarget)
         else if (beside) receiptState.result(attempt, MessageTransportResult.AnsweredBeside)
