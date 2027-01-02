@@ -350,7 +350,7 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		if err := kb.ValidateUserUpdatePayload(args); err != nil {
 			return "", err
 		}
-		if a.AckTimelineThrough == nil && a.LockLists == nil { // a removal keeps out just that link; locking a whole list is the user's choice in the app
+		if (a.Create == nil || !*a.Create) && a.AckTimelineThrough == nil && a.LockLists == nil { // a removal keeps out just that link; locking a whole list is the user's choice in the app; project create=true rejects LockLists
 			a.LockLists = new(false)
 		}
 		if err := c.host.CheckWrite(ctx, args); err != nil {
