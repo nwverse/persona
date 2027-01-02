@@ -10,12 +10,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/projectreview"
+	"github.com/nwverse/persona/server/internal/assistant/projectreview/projectreviewstore"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -43,7 +43,7 @@ func projectReviewOwnerRef(id string) string {
 
 type projectReview struct {
 	projectReviewConfig
-	db   *db.DB
+	db   *projectreviewstore.Store
 	wake chan struct{}
 }
 
@@ -61,8 +61,7 @@ type projectReviewEvent struct {
 // ends, session rows) pass zero: the fleet reports them for the agent as it is assigned now, a first turn can end
 // before the hub writes the link, and a node clock can run behind the hub's.
 func (p *projectReview) taskBinding(ref SessionRef, task todobook.Todo, at time.Time) (projectReviewBinding, bool) {
-	if p == nil || !p.Enabled || ref == p.Target || task.Cancelled() || task.Origin == "" ||
-		!ownconfig.IsProjectReviewRef(task.ID) ||
+	if p == nil || !p.Enabled || ref == p.Target || task.Cancelled() || task.Origin == "" || !ownconfig.IsProjectReviewRef(task.ID) ||
 		!(task.Project == "" && p.ReviewUnassigned || slices.Contains(p.Projects, task.Project)) {
 		return projectReviewBinding{}, false
 	}
@@ -152,8 +151,7 @@ func (s *Service) projectReviewTurn(ctx context.Context, task todobook.Todo, row
 	// The task ledger already decided that this turn is the task's (task_turns.go); end.At is the node's clock.
 	b, ok := p.taskBinding(SessionRef{MachineID: row.MachineID, SessionID: row.SessionID}, task, time.Time{})
 	// A turn without its own id ends at an item; Codex names an aborted turn's item by position (line12#0).
-	if !ok || end.At.IsZero() || !ownconfig.IsProjectReviewRef(end.Key) && !proto.PositionalItemID(end.Key) ||
-		(state != turns.Done && state != turns.Interrupted) {
+	if !ok || end.At.IsZero() || !ownconfig.IsProjectReviewRef(end.Key) && !proto.PositionalItemID(end.Key) || (state != turns.Done && state != turns.Interrupted) {
 		return
 	}
 	kind, phase := "execution_completed", "completed"
@@ -421,7 +419,7 @@ type projectReviewPage struct {
 
 // Look for the exact native echo and the explicit receipt in the turn that it started.
 // Pages can split the turn; keep the parser state until that turn closes.
-func (s *Service) projectReviewReceipt(ctx context.Context, target SessionRef, model string, e db.ProjectReviewDelivery) (projectreview.Scan, error) {
+func (s *Service) projectReviewReceipt(ctx context.Context, target SessionRef, model string, e projectreviewstore.ProjectReviewDelivery) (projectreview.Scan, error) {
 	d := projectreview.NewDelivery(e.ID, e.Sends, *e.HistoryAfter, e.ReviewOnly, e.Downgraded)
 	fetchPage := func(ctx context.Context, after int) ([]proto.Item, bool, error) {
 		var page projectReviewPage
