@@ -2,7 +2,7 @@ import PersonaWire
 import SwiftUI
 
 /// What Hand to AI can be asked in one tap: the chip's short title and the ask it sends after the item.
-enum InboxAsk: CaseIterable {
+nonisolated enum InboxAsk: CaseIterable, Sendable {
     case summarize, background, handle
 
     var title: String {
@@ -27,6 +27,53 @@ enum InboxAsk: CaseIterable {
         case .background: Theme.Icon.search
         case .handle: Theme.Icon.handToAI
         }
+    }
+
+    /// The ask's wire id (`InboxHandoffPresetID`).
+    var id: String {
+        switch self {
+        case .summarize: "summarize"
+        case .background: "background"
+        case .handle: "handle"
+        }
+    }
+
+    /// The built-in ask with this wire id; nil for an id this client does not know.
+    init?(id: String) {
+        switch id {
+        case "summarize": self = .summarize
+        case "background": self = .background
+        case "handle": self = .handle
+        default: return nil
+        }
+    }
+
+    /// The built-in ask as a hand-off chip draws it.
+    var resolved: InboxHandOffAsk { InboxHandOffAsk(id: id, title: title, ask: ask) }
+}
+
+/// One one-tap ask a hand-off bar or sheet draws: its id, the chip's title and the words sent after the item.
+nonisolated struct InboxHandOffAsk: Equatable, Sendable {
+    var id: String
+    var title: String
+    var ask: String
+
+    /// The built-in asks' own icons; an ask this client does not know gets the general AI mark.
+    var symbol: String { InboxAsk(id: id)?.symbol ?? Theme.Icon.ai }
+}
+
+/// What a hand-off draws from its manager's offers (#19151): its valid presets in order, else this client's own asks.
+nonisolated enum InboxHandOffOffers {
+    /// This client's own asks, for a hub from before the manager sent presets (`InboxAsk.allCases`).
+    static var ownAsks: [InboxHandOffAsk] { InboxAsk.allCases.map(\.resolved) }
+
+    /// The manager's usable presets in its order (a blank ask is skipped, a blank title falls back to the ask), else
+    /// this client's own asks. An older hub's `nil` and an empty list both fall back.
+    static func asks(_ presets: [InboxHandOffPreset]?) -> [InboxHandOffAsk] {
+        let hub = (presets ?? []).filter(\.isUsable).map {
+            InboxHandOffAsk(id: $0.id, title: $0.resolvedTitle, ask: $0.ask)
+        }
+        return hub.isEmpty ? ownAsks : hub
     }
 }
 
@@ -169,15 +216,17 @@ struct InboxHandOffBar: View {
     // MARK: Chips
 
     private var chips: some View {
-        SidewaysScroll {
+        let asks = handOff.asks
+        let draftAfter = asks.firstIndex(where: { $0.id == "summarize" }) ?? asks.indices.last
+        return SidewaysScroll {
             HStack(spacing: Theme.Space.s) {
-                ForEach(InboxAsk.allCases, id: \.self) { a in
+                ForEach(Array(asks.enumerated()), id: \.offset) { offset, a in
                     FilterChip(title: a.title, symbol: a.symbol, on: false) { queue(a.ask, typed: false) }
-                        .accessibilityIdentifier("handoff-chip-\(a)")
+                        .accessibilityIdentifier("handoff-chip-\(a.id)")
                         #if os(iOS)
                         .disabled(!handOff.canSubmit)
                         #endif
-                    if a == .summarize, let draft {
+                    if offset == draftAfter, let draft {
                         FilterChip(title: draftTitle, symbol: Theme.Icon.draftReply, on: false, action: draft)
                             .accessibilityIdentifier("handoff-chip-draft")
                     }
@@ -417,7 +466,7 @@ struct InboxHandOffBar: View {
     private func openNewAgent() {
         guard !handOff.sending, handOff.queued == nil else { return }
         focused = false
-        let ask = trimmed.isEmpty ? InboxAsk.summarize.ask : trimmed
+        let ask = trimmed.isEmpty ? (handOff.asks.first?.ask ?? InboxAsk.summarize.ask) : trimmed
         Task { newAgent = await handOff.newAgent(ask: ask, group: model.hubGroup) }
     }
 

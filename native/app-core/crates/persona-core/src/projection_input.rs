@@ -327,6 +327,10 @@ pub(super) fn record<'a, T: Deserialize<'a>>(json: &'a str) -> Option<T> {
     Some(value)
 }
 
+pub(super) fn optional_record<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    Option::<Record<T>>::deserialize(d).map(|record| record.map(|Record(value)| value))
+}
+
 #[derive(Debug, Serialize)]
 #[serde(transparent)]
 pub(super) struct Record<T>(T);

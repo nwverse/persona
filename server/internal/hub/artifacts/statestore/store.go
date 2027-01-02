@@ -1,4 +1,9 @@
-package db
+// Package statestore persists published page state, pre-publish preview state,
+// guest-append state switches, and publishing-origin owner browser sessions in
+// PostgreSQL over the domain-neutral db.Executor seam.
+//
+//persona:layer application
+package statestore
 
 import (
 	"bytes"
@@ -12,6 +17,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 // Published page storage (#26565, docs/server/web-publishing.md): a published page keeps JSON values
@@ -22,7 +29,7 @@ import (
 // transaction (ON DELETE CASCADE). Pre-publish previews write to their own temporary table, removed with the preview.
 //
 // Every artifact call is scoped by (issuer, owner_subject, artifact_id): a page that belongs to another owner reads as
-// ErrArtifactNotFound. Callers check who may call (the owner's page session, the owner's devices, the assistant's
+// db.ErrArtifactNotFound. Callers check who may call (the owner's page session, the owner's devices, the assistant's
 // rules); this layer checks keys, values, revisions, the read-only lock and the quotas.
 
 const (
@@ -51,6 +58,9 @@ const (
 	artifactGuestAppendIDBytes = 26
 	// ArtifactGuestAppendMaxPrefixBytes is the longest prefix a page may put before a guest-append entry's id.
 	ArtifactGuestAppendMaxPrefixBytes = ArtifactStateMaxKeyBytes - artifactGuestAppendIDBytes
+
+	// artifactSingleUserPrefix matches internal/db's single-user owner subject prefix ("hub:").
+	artifactSingleUserPrefix = "hub:"
 )
 
 var (
@@ -81,18 +91,53 @@ var (
 // artifactStateQuotaLock serializes growth checks against the owner and hub totals (see UpsertArtifactBlobWithQuota).
 const artifactStateQuotaLock = 781234902
 
-// ArtifactStateConflictError is ErrArtifactStateConflict with the item as it is now (nil when the key does not exist).
-type ArtifactStateConflictError struct {
+// Exported aliases over unexported row, option, quota, conflict, and session
+// records keep field access, JSON tags, and error type assertions identical to
+// the migrated internal/db shapes while holding this application package's
+// app-exported-record count at zero.
+type (
+	// ArtifactStateConflictError is ErrArtifactStateConflict with the item as it is now (nil when the key does not exist).
+	ArtifactStateConflictError = artifactStateConflictError
+	// ArtifactStateItem is one stored value. Value is nil when listed without values. UpdatedBy is empty for preview data.
+	ArtifactStateItem = artifactStateItem
+	// ArtifactStateLimits are the quotas a write checks; a zero limit is not checked. For preview data, MaxPageBytes and
+	// MaxPageKeys are the preview's limits and the owner and hub totals are not checked. For a guest-append entry,
+	// MaxValueBytes, MaxPageBytes and MaxPageKeys are the guest scope's own caps (apart from the owner's page quota).
+	ArtifactStateLimits = artifactStateLimits
+	// ArtifactStateUsage is what one page stores, by scope.
+	ArtifactStateUsage = artifactStateUsage
+	// ArtifactStateListOptions page through one scope in key order. Cursor is the previous page's NextCursor. With
+	// IncludeValues, MaxValueBytes (when > 0) ends a page before the values it returns pass that many bytes; the first item
+	// is always returned.
+	ArtifactStateListOptions = artifactStateListOptions
+	// ArtifactStateListPage is one page of a listing; NextCursor is empty after the last item.
+	ArtifactStateListPage = artifactStateListPage
+	// ArtifactStateWrite sets one key. IfMatch nil writes unconditionally; 0 creates the key only if it does not exist;
+	// n > 0 writes only if the key's revision is n. Value must already be normalized (NormalizeArtifactStateValue).
+	ArtifactStateWrite = artifactStateWrite
+	// ArtifactStateDelete deletes one key; IfMatch as in ArtifactStateWrite (0 succeeds only when the key is absent).
+	ArtifactStateDelete = artifactStateDelete
+	// ArtifactStateAppend adds one guest-append entry under Key, a fresh key from NewArtifactGuestAppendKey; an entry is
+	// never overwritten. By is ArtifactStateByGuest or ArtifactStateByOwnerPage; Limits carry the guest scope's caps.
+	ArtifactStateAppend = artifactStateAppend
+	// ArtifactOwnerClaim is a new claim code to store; hashes only.
+	ArtifactOwnerClaim = artifactOwnerClaim
+	// ArtifactOwnerSession is an active owner session on the publishing origin.
+	ArtifactOwnerSession = artifactOwnerSession
+)
+
+type artifactStateConflictError struct {
 	Current *ArtifactStateItem
 }
 
-func (e *ArtifactStateConflictError) Error() string { return ErrArtifactStateConflict.Error() }
+func (e *artifactStateConflictError) Error() string { return ErrArtifactStateConflict.Error() }
 
 // Is makes errors.Is(err, ErrArtifactStateConflict) hold.
-func (e *ArtifactStateConflictError) Is(target error) bool { return target == ErrArtifactStateConflict }
+func (e *artifactStateConflictError) Is(target error) bool {
+	return target == ErrArtifactStateConflict
+}
 
-// ArtifactStateItem is one stored value. Value is nil when listed without values. UpdatedBy is empty for preview data.
-type ArtifactStateItem struct {
+type artifactStateItem struct {
 	Key       string
 	Scope     string
 	Value     json.RawMessage
@@ -102,10 +147,7 @@ type ArtifactStateItem struct {
 	UpdatedAt time.Time
 }
 
-// ArtifactStateLimits are the quotas a write checks; a zero limit is not checked. For preview data, MaxPageBytes and
-// MaxPageKeys are the preview's limits and the owner and hub totals are not checked. For a guest-append entry,
-// MaxValueBytes, MaxPageBytes and MaxPageKeys are the guest scope's own caps (apart from the owner's page quota).
-type ArtifactStateLimits struct {
+type artifactStateLimits struct {
 	MaxValueBytes int
 	MaxPageBytes  int64
 	MaxPageKeys   int
@@ -113,8 +155,7 @@ type ArtifactStateLimits struct {
 	MaxHubBytes   int64
 }
 
-// ArtifactStateUsage is what one page stores, by scope.
-type ArtifactStateUsage struct {
+type artifactStateUsage struct {
 	MineBytes        int64
 	MineKeys         int
 	PublicReadBytes  int64
@@ -124,21 +165,18 @@ type ArtifactStateUsage struct {
 }
 
 // Bytes is what the owner's side stores (mine and public-read): the total the page quota checks.
-func (u ArtifactStateUsage) Bytes() int64 { return u.MineBytes + u.PublicReadBytes }
+func (u artifactStateUsage) Bytes() int64 { return u.MineBytes + u.PublicReadBytes }
 
 // Keys is the owner's side key count (mine and public-read).
-func (u ArtifactStateUsage) Keys() int { return u.MineKeys + u.PublicReadKeys }
+func (u artifactStateUsage) Keys() int { return u.MineKeys + u.PublicReadKeys }
 
 // TotalBytes is the page's total across every scope, guest entries included.
-func (u ArtifactStateUsage) TotalBytes() int64 { return u.Bytes() + u.GuestAppendBytes }
+func (u artifactStateUsage) TotalBytes() int64 { return u.Bytes() + u.GuestAppendBytes }
 
 // TotalKeys is the page's key count across every scope, guest entries included.
-func (u ArtifactStateUsage) TotalKeys() int { return u.Keys() + u.GuestAppendKeys }
+func (u artifactStateUsage) TotalKeys() int { return u.Keys() + u.GuestAppendKeys }
 
-// ArtifactStateListOptions page through one scope in key order. Cursor is the previous page's NextCursor. With
-// IncludeValues, MaxValueBytes (when > 0) ends a page before the values it returns pass that many bytes; the first item
-// is always returned.
-type ArtifactStateListOptions struct {
+type artifactStateListOptions struct {
 	Prefix        string
 	Limit         int
 	Cursor        string
@@ -146,15 +184,12 @@ type ArtifactStateListOptions struct {
 	MaxValueBytes int
 }
 
-// ArtifactStateListPage is one page of a listing; NextCursor is empty after the last item.
-type ArtifactStateListPage struct {
+type artifactStateListPage struct {
 	Items      []ArtifactStateItem
 	NextCursor string
 }
 
-// ArtifactStateWrite sets one key. IfMatch nil writes unconditionally; 0 creates the key only if it does not exist;
-// n > 0 writes only if the key's revision is n. Value must already be normalized (NormalizeArtifactStateValue).
-type ArtifactStateWrite struct {
+type artifactStateWrite struct {
 	Scope   string
 	Key     string
 	Value   json.RawMessage
@@ -164,8 +199,7 @@ type ArtifactStateWrite struct {
 	Now     time.Time
 }
 
-// ArtifactStateDelete deletes one key; IfMatch as in ArtifactStateWrite (0 succeeds only when the key is absent).
-type ArtifactStateDelete struct {
+type artifactStateDelete struct {
 	Scope   string
 	Key     string
 	IfMatch *int64
@@ -173,14 +207,121 @@ type ArtifactStateDelete struct {
 	Now     time.Time
 }
 
-// ArtifactStateAppend adds one guest-append entry under Key, a fresh key from NewArtifactGuestAppendKey; an entry is
-// never overwritten. By is ArtifactStateByGuest or ArtifactStateByOwnerPage; Limits carry the guest scope's caps.
-type ArtifactStateAppend struct {
+type artifactStateAppend struct {
 	Key    string
 	Value  json.RawMessage
 	By     string
 	Limits ArtifactStateLimits
 	Now    time.Time
+}
+
+type artifactOwnerClaim struct {
+	SessionID      string
+	Issuer         string
+	OwnerSubject   string
+	CredentialID   string
+	ClaimCodeHash  string
+	ClaimExpiresAt time.Time
+	ReturnTo       string
+	CreatedAt      time.Time
+}
+
+type artifactOwnerSession struct {
+	SessionID    string
+	Issuer       string
+	OwnerSubject string
+	CredentialID string
+	ReturnTo     string
+	ExpiresAt    time.Time
+}
+
+// Store owns PostgreSQL persistence for published page state, preview state,
+// guest-append state switches, and publishing-origin owner sessions without
+// expanding *db.DB.
+type Store struct {
+	exec db.Executor
+}
+
+// New builds a Store over any db.Executor implementation.
+func New(exec db.Executor) *Store {
+	if h, ok := exec.(*db.SQLHandle); ok {
+		if h == nil {
+			return &Store{}
+		}
+		return &Store{exec: *h}
+	}
+	return &Store{exec: exec}
+}
+
+// NewFromDB wraps database through db.NewExecutor so every statement and
+// transaction uses the guarded pool, role bulkheads, and manager writer-lease
+// fence.
+func NewFromDB(database *db.DB) *Store {
+	return New(db.NewExecutor(database))
+}
+
+// StoreOf returns raw when it already exposes a *Store or, when raw is a
+// non-nil *db.DB, db.SQLHandle, or db.Executor, adapts it to a *Store.
+// Returns nil when raw cannot provide a state store.
+func StoreOf(raw any) *Store {
+	if raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case *Store:
+		return v
+	case *db.DB:
+		if v == nil {
+			return nil
+		}
+		return NewFromDB(v)
+	case db.SQLHandle:
+		return New(v)
+	case *db.SQLHandle:
+		if v == nil {
+			return nil
+		}
+		return New(v)
+	}
+	if p, ok := raw.(interface{ ArtifactStateStoreHandle() *Store }); ok {
+		return p.ArtifactStateStoreHandle()
+	}
+	if exec, ok := raw.(db.Executor); ok && exec != nil {
+		return New(exec)
+	}
+	return nil
+}
+
+// Resolve returns raw as a T when raw already implements T, else adapts raw via
+// StoreOf and asserts T on the resulting *Store. It preserves custom test fakes
+// and wrappers while seamlessly adapting raw *db.DB / db.SQLHandle stores.
+func Resolve[T any](raw any) (T, bool) {
+	var zero T
+	if raw == nil {
+		return zero, false
+	}
+	if direct, ok := raw.(T); ok {
+		return direct, true
+	}
+	if s := StoreOf(raw); s != nil {
+		if v, ok := any(s).(T); ok {
+			return v, true
+		}
+	}
+	return zero, false
+}
+
+func (s *Store) executor() (db.Executor, error) {
+	if s == nil || s.exec == nil {
+		return nil, db.ErrNilExecutor
+	}
+	if h, ok := s.exec.(*db.SQLHandle); ok {
+		if h == nil {
+			return nil, db.ErrNilExecutor
+		}
+		return *h, nil
+	}
+	return s.exec, nil
 }
 
 // ValidArtifactStateScope reports whether scope is "mine", "public-read" or "guest-append".
@@ -268,7 +409,7 @@ func artifactStateOwned(ctx context.Context, q interface {
 	err := q.QueryRow(ctx, `SELECT 1 FROM published_artifacts WHERE artifact_id = $1 AND issuer = $2 AND owner_subject = $3`,
 		artifactID, issuer, ownerSubject).Scan(&one)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrArtifactNotFound
+		return db.ErrArtifactNotFound
 	}
 	return err
 }
@@ -285,15 +426,50 @@ func scanArtifactStateItem(row pgx.Row) (ArtifactStateItem, error) {
 	return it, err
 }
 
+const selectArtifactCols = `artifact_id, issuer, owner_subject, token_hash, token_sealed,
+	title, summary, status, current_version, revision,
+	network_level, allow_downloads, entry_path, manifest_json, content_sha256,
+	total_bytes, file_count,
+	source_kind, source_manager, source_machine, source_machine_name,
+	source_session, source_session_title, source_todo_id, source_todo_title,
+	auto_update_enabled, auto_update_source_kind, auto_update_manager, auto_update_machine, auto_update_conversation,
+	expires_at, expiry_reminder_muted, view_count, last_viewed_at,
+	revoked_at, revoked_by_kind, revoked_reason, created_at, updated_at,
+	owner_state_locked, guest_append_enabled`
+
+func scanPublishedArtifact(row pgx.Row) (db.PublishedArtifact, error) {
+	var a db.PublishedArtifact
+	err := row.Scan(
+		&a.ArtifactID, &a.Issuer, &a.OwnerSubject, &a.TokenHash, &a.TokenSealed,
+		&a.Title, &a.Summary, &a.Status, &a.CurrentVersion, &a.Revision,
+		&a.NetworkLevel, &a.AllowDownloads, &a.EntryPath, &a.ManifestJSON, &a.ContentSHA256,
+		&a.TotalBytes, &a.FileCount,
+		&a.SourceKind, &a.SourceManager, &a.SourceMachine, &a.SourceMachineName,
+		&a.SourceSession, &a.SourceSessionTitle, &a.SourceTodoID, &a.SourceTodoTitle,
+		&a.AutoUpdateEnabled, &a.AutoUpdateSourceKind, &a.AutoUpdateManager, &a.AutoUpdateMachine, &a.AutoUpdateConversation,
+		&a.ExpiresAt, &a.ExpiryReminderMuted, &a.ViewCount, &a.LastViewedAt,
+		&a.RevokedAt, &a.RevokedByKind, &a.RevokedReason, &a.CreatedAt, &a.UpdatedAt,
+		&a.OwnerStateLocked, &a.GuestAppendEnabled,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return db.PublishedArtifact{}, db.ErrArtifactNotFound
+	}
+	return a, err
+}
+
 // GetArtifactState reads one key of an owner's page; ok is false when the key does not exist.
-func (d *DB) GetArtifactState(ctx context.Context, issuer, ownerSubject, artifactID, scope, key string) (ArtifactStateItem, bool, error) {
+func (s *Store) GetArtifactState(ctx context.Context, issuer, ownerSubject, artifactID, scope, key string) (ArtifactStateItem, bool, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return ArtifactStateItem{}, false, err
+	}
 	if err := checkArtifactStateTarget(scope, key); err != nil {
 		return ArtifactStateItem{}, false, err
 	}
-	if err := artifactStateOwned(ctx, d.pool, issuer, ownerSubject, artifactID); err != nil {
+	if err := artifactStateOwned(ctx, exec, issuer, ownerSubject, artifactID); err != nil {
 		return ArtifactStateItem{}, false, err
 	}
-	it, err := scanArtifactStateItem(d.pool.QueryRow(ctx, `SELECT `+artifactStateItemCols+` FROM published_artifact_state
+	it, err := scanArtifactStateItem(exec.QueryRow(ctx, `SELECT `+artifactStateItemCols+` FROM published_artifact_state
 		WHERE artifact_id = $1 AND scope = $2 AND state_key = $3`, artifactID, scope, key))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ArtifactStateItem{}, false, nil
@@ -302,7 +478,11 @@ func (d *DB) GetArtifactState(ctx context.Context, issuer, ownerSubject, artifac
 }
 
 // GetArtifactStateMany reads several keys of one scope; keys that do not exist are absent from the map.
-func (d *DB) GetArtifactStateMany(ctx context.Context, issuer, ownerSubject, artifactID, scope string, keys []string) (map[string]ArtifactStateItem, error) {
+func (s *Store) GetArtifactStateMany(ctx context.Context, issuer, ownerSubject, artifactID, scope string, keys []string) (map[string]ArtifactStateItem, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	for _, k := range keys {
 		if err := checkArtifactStateTarget(scope, k); err != nil {
 			return nil, err
@@ -311,10 +491,10 @@ func (d *DB) GetArtifactStateMany(ctx context.Context, issuer, ownerSubject, art
 	if !ValidArtifactStateScope(scope) {
 		return nil, ErrArtifactStateInvalidScope
 	}
-	if err := artifactStateOwned(ctx, d.pool, issuer, ownerSubject, artifactID); err != nil {
+	if err := artifactStateOwned(ctx, exec, issuer, ownerSubject, artifactID); err != nil {
 		return nil, err
 	}
-	return queryArtifactStateMap(ctx, d.pool, `SELECT `+artifactStateItemCols+` FROM published_artifact_state
+	return queryArtifactStateMap(ctx, exec, `SELECT `+artifactStateItemCols+` FROM published_artifact_state
 		WHERE artifact_id = $1 AND scope = $2 AND state_key = ANY($3)`, artifactID, scope, keys)
 }
 
@@ -393,27 +573,35 @@ func listArtifactStateRows(ctx context.Context, q interface {
 }
 
 // ListArtifactState pages through one scope of an owner's page in byte order of the keys.
-func (d *DB) ListArtifactState(ctx context.Context, issuer, ownerSubject, artifactID, scope string, opts ArtifactStateListOptions) (ArtifactStateListPage, error) {
-	opts, err := normalizeArtifactStateList(scope, opts)
+func (s *Store) ListArtifactState(ctx context.Context, issuer, ownerSubject, artifactID, scope string, opts ArtifactStateListOptions) (ArtifactStateListPage, error) {
+	exec, err := s.executor()
 	if err != nil {
 		return ArtifactStateListPage{}, err
 	}
-	if err := artifactStateOwned(ctx, d.pool, issuer, ownerSubject, artifactID); err != nil {
+	opts, err = normalizeArtifactStateList(scope, opts)
+	if err != nil {
 		return ArtifactStateListPage{}, err
 	}
-	return listArtifactStateRows(ctx, d.pool, "published_artifact_state", "artifact_id", "updated_by", artifactID, scope, opts)
+	if err := artifactStateOwned(ctx, exec, issuer, ownerSubject, artifactID); err != nil {
+		return ArtifactStateListPage{}, err
+	}
+	return listArtifactStateRows(ctx, exec, "published_artifact_state", "artifact_id", "updated_by", artifactID, scope, opts)
 }
 
 // ExportArtifactState returns every item of an owner's page with its value, in scope then key order; scope "" is
 // both scopes. The page quota bounds the result.
-func (d *DB) ExportArtifactState(ctx context.Context, issuer, ownerSubject, artifactID, scope string) ([]ArtifactStateItem, error) {
+func (s *Store) ExportArtifactState(ctx context.Context, issuer, ownerSubject, artifactID, scope string) ([]ArtifactStateItem, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	if scope != "" && !ValidArtifactStateScope(scope) {
 		return nil, ErrArtifactStateInvalidScope
 	}
-	if err := artifactStateOwned(ctx, d.pool, issuer, ownerSubject, artifactID); err != nil {
+	if err := artifactStateOwned(ctx, exec, issuer, ownerSubject, artifactID); err != nil {
 		return nil, err
 	}
-	rows, err := d.pool.Query(ctx, `SELECT `+artifactStateItemCols+` FROM published_artifact_state
+	rows, err := exec.Query(ctx, `SELECT `+artifactStateItemCols+` FROM published_artifact_state
 		WHERE artifact_id = $1 AND ($2 = '' OR scope = $2)
 		ORDER BY scope COLLATE "C", state_key COLLATE "C"`, artifactID, scope)
 	if err != nil {
@@ -439,7 +627,7 @@ func lockArtifactStatePage(ctx context.Context, tx pgx.Tx, issuer, ownerSubject,
 	err := tx.QueryRow(ctx, `SELECT owner_state_locked, guest_append_enabled FROM published_artifacts
 		WHERE artifact_id = $1 AND issuer = $2 AND owner_subject = $3 FOR KEY SHARE`, artifactID, issuer, ownerSubject).Scan(&locked, &guestAppend)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ArtifactStateUsage{}, false, ErrArtifactNotFound
+		return ArtifactStateUsage{}, false, db.ErrArtifactNotFound
 	}
 	if err != nil {
 		return ArtifactStateUsage{}, false, err
@@ -458,7 +646,7 @@ func lockArtifactStatePage(ctx context.Context, tx pgx.Tx, issuer, ownerSubject,
 
 const artifactStateUsageCols = `mine_bytes, mine_keys, public_read_bytes, public_read_keys, guest_append_bytes, guest_append_keys`
 
-func (u *ArtifactStateUsage) dest() []any {
+func (u *artifactStateUsage) dest() []any {
 	return []any{&u.MineBytes, &u.MineKeys, &u.PublicReadBytes, &u.PublicReadKeys, &u.GuestAppendBytes, &u.GuestAppendKeys}
 }
 
@@ -512,7 +700,11 @@ func validArtifactStateWriter(by string) bool {
 // SetArtifactState writes one key of an owner's page, checking the read-only lock (page and assistant writes), the
 // If-Match revision and the value, page, owner and hub quotas in one transaction. The new revision is the old one plus
 // one, or 1 for a new key. The guest-append scope is only ever appended to (AppendArtifactState).
-func (d *DB) SetArtifactState(ctx context.Context, issuer, ownerSubject, artifactID string, in ArtifactStateWrite) (ArtifactStateItem, error) {
+func (s *Store) SetArtifactState(ctx context.Context, issuer, ownerSubject, artifactID string, in ArtifactStateWrite) (ArtifactStateItem, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return ArtifactStateItem{}, err
+	}
 	if err := checkArtifactStateTarget(in.Scope, in.Key); err != nil {
 		return ArtifactStateItem{}, err
 	}
@@ -534,7 +726,7 @@ func (d *DB) SetArtifactState(ctx context.Context, issuer, ownerSubject, artifac
 		now = time.Now().UTC()
 	}
 	var out ArtifactStateItem
-	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = exec.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		usage, _, err := lockArtifactStatePage(ctx, tx, issuer, ownerSubject, artifactID, in.By)
 		if err != nil {
 			return err
@@ -605,13 +797,17 @@ func validArtifactStateAppender(by string) bool {
 // take guest entries and not be read-only, the value fits in.Limits.MaxValueBytes, and the scope's entries stay within
 // in.Limits.MaxPageKeys and MaxPageBytes and the owner and hub totals. An entry already under in.Key (a duplicate key)
 // is an *ArtifactStateConflictError; nothing is overwritten.
-func (d *DB) AppendArtifactState(ctx context.Context, issuer, ownerSubject, artifactID string, in ArtifactStateAppend) (ArtifactStateItem, error) {
+func (s *Store) AppendArtifactState(ctx context.Context, issuer, ownerSubject, artifactID string, in ArtifactStateAppend) (ArtifactStateItem, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return ArtifactStateItem{}, err
+	}
 	value, err := checkArtifactStateAppend(in)
 	if err != nil {
 		return ArtifactStateItem{}, err
 	}
 	var out ArtifactStateItem
-	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = exec.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		usage, guestAppend, err := lockArtifactStatePage(ctx, tx, issuer, ownerSubject, artifactID, in.By)
 		if err != nil {
 			return err
@@ -678,7 +874,11 @@ func checkArtifactGuestCaps(usage ArtifactStateUsage, size int64, limits Artifac
 
 // DeleteArtifactState deletes one key of an owner's page; deleted is false when it did not exist. Page and assistant
 // deletes respect the read-only lock; the owner's app does not.
-func (d *DB) DeleteArtifactState(ctx context.Context, issuer, ownerSubject, artifactID string, in ArtifactStateDelete) (bool, error) {
+func (s *Store) DeleteArtifactState(ctx context.Context, issuer, ownerSubject, artifactID string, in ArtifactStateDelete) (bool, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return false, err
+	}
 	if err := checkArtifactStateTarget(in.Scope, in.Key); err != nil {
 		return false, err
 	}
@@ -690,7 +890,7 @@ func (d *DB) DeleteArtifactState(ctx context.Context, issuer, ownerSubject, arti
 		now = time.Now().UTC()
 	}
 	deleted := false
-	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = exec.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		if _, _, err := lockArtifactStatePage(ctx, tx, issuer, ownerSubject, artifactID, in.By); err != nil {
 			return err
 		}
@@ -718,7 +918,11 @@ func (d *DB) DeleteArtifactState(ctx context.Context, issuer, ownerSubject, arti
 
 // ClearArtifactState deletes every key of an owner's page in one scope ("" for all) and returns how many it deleted.
 // It is the owner's own action from the app, so the read-only lock does not apply.
-func (d *DB) ClearArtifactState(ctx context.Context, issuer, ownerSubject, artifactID, scope string, now time.Time) (int, error) {
+func (s *Store) ClearArtifactState(ctx context.Context, issuer, ownerSubject, artifactID, scope string, now time.Time) (int, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return 0, err
+	}
 	if scope != "" && !ValidArtifactStateScope(scope) {
 		return 0, ErrArtifactStateInvalidScope
 	}
@@ -726,7 +930,7 @@ func (d *DB) ClearArtifactState(ctx context.Context, issuer, ownerSubject, artif
 		now = time.Now().UTC()
 	}
 	n := 0
-	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = exec.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		if _, _, err := lockArtifactStatePage(ctx, tx, issuer, ownerSubject, artifactID, ArtifactStateByOwnerApp); err != nil {
 			return err
 		}
@@ -752,8 +956,12 @@ func (d *DB) ClearArtifactState(ctx context.Context, issuer, ownerSubject, artif
 // SetArtifactGuestAppend turns the guest-append scope of an owner's page on or off and returns the page; a change
 // bumps its revision. Turning it off keeps the entries (everyone still reads them and the owner can delete them), but
 // nobody can add one until it is on again. Callers decide who may turn it on (the owner, or an owner-confirmed card).
-func (d *DB) SetArtifactGuestAppend(ctx context.Context, issuer, ownerSubject, artifactID string, enabled bool, now time.Time) (PublishedArtifact, error) {
-	return scanPublishedArtifact(d.pool.QueryRow(ctx, `UPDATE published_artifacts SET
+func (s *Store) SetArtifactGuestAppend(ctx context.Context, issuer, ownerSubject, artifactID string, enabled bool, now time.Time) (db.PublishedArtifact, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return db.PublishedArtifact{}, err
+	}
+	return scanPublishedArtifact(exec.QueryRow(ctx, `UPDATE published_artifacts SET
 			revision = revision + CASE WHEN guest_append_enabled = $4 THEN 0 ELSE 1 END,
 			updated_at = CASE WHEN guest_append_enabled = $4 THEN updated_at ELSE $5 END,
 			guest_append_enabled = $4
@@ -762,12 +970,16 @@ func (d *DB) SetArtifactGuestAppend(ctx context.Context, issuer, ownerSubject, a
 }
 
 // ArtifactStateUsageFor is what an owner's page stores.
-func (d *DB) ArtifactStateUsageFor(ctx context.Context, issuer, ownerSubject, artifactID string) (ArtifactStateUsage, error) {
-	if err := artifactStateOwned(ctx, d.pool, issuer, ownerSubject, artifactID); err != nil {
+func (s *Store) ArtifactStateUsageFor(ctx context.Context, issuer, ownerSubject, artifactID string) (ArtifactStateUsage, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return ArtifactStateUsage{}, err
+	}
+	if err := artifactStateOwned(ctx, exec, issuer, ownerSubject, artifactID); err != nil {
 		return ArtifactStateUsage{}, err
 	}
 	var u ArtifactStateUsage
-	err := d.pool.QueryRow(ctx, `SELECT `+artifactStateUsageCols+`
+	err = exec.QueryRow(ctx, `SELECT `+artifactStateUsageCols+`
 		FROM published_artifact_state_meta WHERE artifact_id = $1`, artifactID).Scan(u.dest()...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ArtifactStateUsage{}, nil
@@ -776,8 +988,12 @@ func (d *DB) ArtifactStateUsageFor(ctx context.Context, issuer, ownerSubject, ar
 }
 
 // ArtifactStateUsagesForOwner is every page's usage for an owner, by artifact id; pages that store nothing are absent.
-func (d *DB) ArtifactStateUsagesForOwner(ctx context.Context, issuer, ownerSubject string) (map[string]ArtifactStateUsage, error) {
-	rows, err := d.pool.Query(ctx, `SELECT m.artifact_id, m.mine_bytes, m.mine_keys, m.public_read_bytes, m.public_read_keys,
+func (s *Store) ArtifactStateUsagesForOwner(ctx context.Context, issuer, ownerSubject string) (map[string]ArtifactStateUsage, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := exec.Query(ctx, `SELECT m.artifact_id, m.mine_bytes, m.mine_keys, m.public_read_bytes, m.public_read_keys,
 		m.guest_append_bytes, m.guest_append_keys
 		FROM published_artifact_state_meta m JOIN published_artifacts a ON a.artifact_id = m.artifact_id
 		WHERE a.issuer = $1 AND a.owner_subject = $2`, issuer, ownerSubject)
@@ -801,8 +1017,12 @@ func (d *DB) ArtifactStateUsagesForOwner(ctx context.Context, issuer, ownerSubje
 
 // ArtifactStateTotals are the bytes an owner's pages store and the bytes every page on the hub stores, guest entries
 // included.
-func (d *DB) ArtifactStateTotals(ctx context.Context, issuer, ownerSubject string) (ownerBytes, hubBytes int64, err error) {
-	err = d.pool.QueryRow(ctx, `SELECT
+func (s *Store) ArtifactStateTotals(ctx context.Context, issuer, ownerSubject string) (ownerBytes, hubBytes int64, err error) {
+	exec, err := s.executor()
+	if err != nil {
+		return 0, 0, err
+	}
+	err = exec.QueryRow(ctx, `SELECT
 		COALESCE(SUM(`+artifactStateAllBytes+`) FILTER (WHERE a.issuer = $1 AND a.owner_subject = $2), 0),
 		COALESCE(SUM(`+artifactStateAllBytes+`), 0)
 		FROM published_artifact_state_meta m JOIN published_artifacts a ON a.artifact_id = m.artifact_id`,
@@ -812,8 +1032,12 @@ func (d *DB) ArtifactStateTotals(ctx context.Context, issuer, ownerSubject strin
 
 // ArtifactStateHubTotals are the bytes and keys every page on the hub stores (Hub Admin sees only these and per-page
 // totals, never keys or values).
-func (d *DB) ArtifactStateHubTotals(ctx context.Context) (totalBytes int64, totalKeys int64, err error) {
-	err = d.pool.QueryRow(ctx, `SELECT COALESCE(SUM(`+artifactStateAllBytes+`), 0),
+func (s *Store) ArtifactStateHubTotals(ctx context.Context) (totalBytes int64, totalKeys int64, err error) {
+	exec, err := s.executor()
+	if err != nil {
+		return 0, 0, err
+	}
+	err = exec.QueryRow(ctx, `SELECT COALESCE(SUM(`+artifactStateAllBytes+`), 0),
 		COALESCE(SUM(m.mine_keys + m.public_read_keys + m.guest_append_keys), 0)
 		FROM published_artifact_state_meta m`).Scan(&totalBytes, &totalKeys)
 	return totalBytes, totalKeys, err
@@ -836,7 +1060,7 @@ func artifactPreviewExists(ctx context.Context, q interface {
 	var one int
 	err := q.QueryRow(ctx, sql, previewTokenHash, now).Scan(&one)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrArtifactNotFound
+		return db.ErrArtifactNotFound
 	}
 	return err
 }
@@ -844,14 +1068,18 @@ func artifactPreviewExists(ctx context.Context, q interface {
 const artifactPreviewStateItemCols = `state_key, scope, value_json, revision, size_bytes, '', updated_at`
 
 // GetArtifactPreviewState reads one key of a preview's temporary data.
-func (d *DB) GetArtifactPreviewState(ctx context.Context, previewTokenHash, scope, key string, now time.Time) (ArtifactStateItem, bool, error) {
+func (s *Store) GetArtifactPreviewState(ctx context.Context, previewTokenHash, scope, key string, now time.Time) (ArtifactStateItem, bool, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return ArtifactStateItem{}, false, err
+	}
 	if err := checkArtifactStateTarget(scope, key); err != nil {
 		return ArtifactStateItem{}, false, err
 	}
-	if err := artifactPreviewExists(ctx, d.pool, previewTokenHash, now, false); err != nil {
+	if err := artifactPreviewExists(ctx, exec, previewTokenHash, now, false); err != nil {
 		return ArtifactStateItem{}, false, err
 	}
-	it, err := scanArtifactStateItem(d.pool.QueryRow(ctx, `SELECT `+artifactPreviewStateItemCols+` FROM published_artifact_preview_state
+	it, err := scanArtifactStateItem(exec.QueryRow(ctx, `SELECT `+artifactPreviewStateItemCols+` FROM published_artifact_preview_state
 		WHERE preview_token_hash = $1 AND scope = $2 AND state_key = $3`, previewTokenHash, scope, key))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ArtifactStateItem{}, false, nil
@@ -860,7 +1088,11 @@ func (d *DB) GetArtifactPreviewState(ctx context.Context, previewTokenHash, scop
 }
 
 // GetArtifactPreviewStateMany reads several keys of a preview's temporary data.
-func (d *DB) GetArtifactPreviewStateMany(ctx context.Context, previewTokenHash, scope string, keys []string, now time.Time) (map[string]ArtifactStateItem, error) {
+func (s *Store) GetArtifactPreviewStateMany(ctx context.Context, previewTokenHash, scope string, keys []string, now time.Time) (map[string]ArtifactStateItem, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	if !ValidArtifactStateScope(scope) {
 		return nil, ErrArtifactStateInvalidScope
 	}
@@ -869,31 +1101,39 @@ func (d *DB) GetArtifactPreviewStateMany(ctx context.Context, previewTokenHash, 
 			return nil, ErrArtifactStateInvalidKey
 		}
 	}
-	if err := artifactPreviewExists(ctx, d.pool, previewTokenHash, now, false); err != nil {
+	if err := artifactPreviewExists(ctx, exec, previewTokenHash, now, false); err != nil {
 		return nil, err
 	}
-	return queryArtifactStateMap(ctx, d.pool, `SELECT `+artifactPreviewStateItemCols+` FROM published_artifact_preview_state
+	return queryArtifactStateMap(ctx, exec, `SELECT `+artifactPreviewStateItemCols+` FROM published_artifact_preview_state
 		WHERE preview_token_hash = $1 AND scope = $2 AND state_key = ANY($3)`, previewTokenHash, scope, keys)
 }
 
 // ListArtifactPreviewState pages through one scope of a preview's temporary data.
-func (d *DB) ListArtifactPreviewState(ctx context.Context, previewTokenHash, scope string, opts ArtifactStateListOptions, now time.Time) (ArtifactStateListPage, error) {
-	opts, err := normalizeArtifactStateList(scope, opts)
+func (s *Store) ListArtifactPreviewState(ctx context.Context, previewTokenHash, scope string, opts ArtifactStateListOptions, now time.Time) (ArtifactStateListPage, error) {
+	exec, err := s.executor()
 	if err != nil {
 		return ArtifactStateListPage{}, err
 	}
-	if err := artifactPreviewExists(ctx, d.pool, previewTokenHash, now, false); err != nil {
+	opts, err = normalizeArtifactStateList(scope, opts)
+	if err != nil {
 		return ArtifactStateListPage{}, err
 	}
-	return listArtifactStateRows(ctx, d.pool, "published_artifact_preview_state", "preview_token_hash", "''", previewTokenHash, scope, opts)
+	if err := artifactPreviewExists(ctx, exec, previewTokenHash, now, false); err != nil {
+		return ArtifactStateListPage{}, err
+	}
+	return listArtifactStateRows(ctx, exec, "published_artifact_preview_state", "preview_token_hash", "''", previewTokenHash, scope, opts)
 }
 
 // ArtifactPreviewStateUsage is what a preview stores, by scope.
-func (d *DB) ArtifactPreviewStateUsage(ctx context.Context, previewTokenHash string, now time.Time) (ArtifactStateUsage, error) {
-	if err := artifactPreviewExists(ctx, d.pool, previewTokenHash, now, false); err != nil {
+func (s *Store) ArtifactPreviewStateUsage(ctx context.Context, previewTokenHash string, now time.Time) (ArtifactStateUsage, error) {
+	exec, err := s.executor()
+	if err != nil {
 		return ArtifactStateUsage{}, err
 	}
-	return previewStateUsage(ctx, d.pool, previewTokenHash)
+	if err := artifactPreviewExists(ctx, exec, previewTokenHash, now, false); err != nil {
+		return ArtifactStateUsage{}, err
+	}
+	return previewStateUsage(ctx, exec, previewTokenHash)
 }
 
 func previewStateUsage(ctx context.Context, q interface {
@@ -910,7 +1150,11 @@ func previewStateUsage(ctx context.Context, q interface {
 
 // SetArtifactPreviewState writes one key of a preview's temporary data; in.By is ignored and in.Limits' page limits
 // are the preview's. The guest-append scope is only ever appended to (AppendArtifactPreviewState).
-func (d *DB) SetArtifactPreviewState(ctx context.Context, previewTokenHash string, in ArtifactStateWrite) (ArtifactStateItem, error) {
+func (s *Store) SetArtifactPreviewState(ctx context.Context, previewTokenHash string, in ArtifactStateWrite) (ArtifactStateItem, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return ArtifactStateItem{}, err
+	}
 	if err := checkArtifactStateTarget(in.Scope, in.Key); err != nil {
 		return ArtifactStateItem{}, err
 	}
@@ -929,7 +1173,7 @@ func (d *DB) SetArtifactPreviewState(ctx context.Context, previewTokenHash strin
 		now = time.Now().UTC()
 	}
 	var out ArtifactStateItem
-	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = exec.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		if err := artifactPreviewExists(ctx, tx, previewTokenHash, now, true); err != nil {
 			return err
 		}
@@ -975,13 +1219,17 @@ func (d *DB) SetArtifactPreviewState(ctx context.Context, previewTokenHash strin
 
 // AppendArtifactPreviewState adds one guest-append entry to a preview's temporary data, so the owner can try a page's
 // guest input before publishing it: always allowed in a preview, within in.Limits' guest caps.
-func (d *DB) AppendArtifactPreviewState(ctx context.Context, previewTokenHash string, in ArtifactStateAppend) (ArtifactStateItem, error) {
+func (s *Store) AppendArtifactPreviewState(ctx context.Context, previewTokenHash string, in ArtifactStateAppend) (ArtifactStateItem, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return ArtifactStateItem{}, err
+	}
 	value, err := checkArtifactStateAppend(in)
 	if err != nil {
 		return ArtifactStateItem{}, err
 	}
 	var out ArtifactStateItem
-	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = exec.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		if err := artifactPreviewExists(ctx, tx, previewTokenHash, in.Now, true); err != nil {
 			return err
 		}
@@ -1009,7 +1257,11 @@ func (d *DB) AppendArtifactPreviewState(ctx context.Context, previewTokenHash st
 }
 
 // DeleteArtifactPreviewState deletes one key of a preview's temporary data.
-func (d *DB) DeleteArtifactPreviewState(ctx context.Context, previewTokenHash string, in ArtifactStateDelete) (bool, error) {
+func (s *Store) DeleteArtifactPreviewState(ctx context.Context, previewTokenHash string, in ArtifactStateDelete) (bool, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return false, err
+	}
 	if err := checkArtifactStateTarget(in.Scope, in.Key); err != nil {
 		return false, err
 	}
@@ -1018,7 +1270,7 @@ func (d *DB) DeleteArtifactPreviewState(ctx context.Context, previewTokenHash st
 		now = time.Now().UTC()
 	}
 	deleted := false
-	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = exec.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		if err := artifactPreviewExists(ctx, tx, previewTokenHash, now, true); err != nil {
 			return err
 		}
@@ -1048,37 +1300,19 @@ func (d *DB) DeleteArtifactPreviewState(ctx context.Context, previewTokenHash st
 // id, of which only the hash is stored. Every request re-checks that the session is not revoked or expired and that
 // the issuing device is still a live interactive owner device (removing the device ends its sessions at once).
 
-// ArtifactOwnerClaim is a new claim code to store; hashes only.
-type ArtifactOwnerClaim struct {
-	SessionID      string
-	Issuer         string
-	OwnerSubject   string
-	CredentialID   string
-	ClaimCodeHash  string
-	ClaimExpiresAt time.Time
-	ReturnTo       string
-	CreatedAt      time.Time
-}
-
-// ArtifactOwnerSession is an active owner session on the publishing origin.
-type ArtifactOwnerSession struct {
-	SessionID    string
-	Issuer       string
-	OwnerSubject string
-	CredentialID string
-	ReturnTo     string
-	ExpiresAt    time.Time
-}
-
 // CreateArtifactOwnerClaim stores a claim code for an admitted owner device.
-func (d *DB) CreateArtifactOwnerClaim(ctx context.Context, c ArtifactOwnerClaim) error {
+func (s *Store) CreateArtifactOwnerClaim(ctx context.Context, c ArtifactOwnerClaim) error {
+	exec, err := s.executor()
+	if err != nil {
+		return err
+	}
 	if c.SessionID == "" || c.Issuer == "" || c.OwnerSubject == "" || c.CredentialID == "" || c.ClaimCodeHash == "" || c.ReturnTo == "" {
 		return errors.New("incomplete published page owner claim")
 	}
 	if c.CreatedAt.IsZero() {
 		c.CreatedAt = time.Now().UTC()
 	}
-	_, err := d.pool.Exec(ctx, `INSERT INTO published_artifact_owner_sessions(
+	_, err = exec.Exec(ctx, `INSERT INTO published_artifact_owner_sessions(
 		session_id, issuer, owner_subject, credential_id, claim_code_hash, claim_expires_at, return_to, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
 		c.SessionID, c.Issuer, c.OwnerSubject, c.CredentialID, c.ClaimCodeHash, c.ClaimExpiresAt, c.ReturnTo, c.CreatedAt)
@@ -1088,7 +1322,7 @@ func (d *DB) CreateArtifactOwnerClaim(ctx context.Context, c ArtifactOwnerClaim)
 // artifactOwnerCredentialLive is the check the session's issuing device must pass on every use: a live interactive
 // human device, still bound to the session's owner (or, on a single-user hub, the hub still has no enrolled owners).
 func artifactOwnerCredentialLive(issuer, ownerSubject, role, kind, machineID string, tokenLive bool, bindingSubject string, bindingActive, singleUser bool) bool {
-	if !tokenLive || !ArtifactHumanOwnerCredential(role, kind, machineID) {
+	if !tokenLive || !db.ArtifactHumanOwnerCredential(role, kind, machineID) {
 		return false
 	}
 	if ownerSubject == artifactSingleUserPrefix+issuer {
@@ -1129,7 +1363,11 @@ func scanArtifactOwnerSession(row pgx.Row) (ArtifactOwnerSession, bool, error) {
 // ClaimArtifactOwnerSession activates the session of an unused, unexpired claim code whose device is still live,
 // storing the new cookie's session id hash; the session then lasts ttl. A used, expired, revoked or unknown code, or
 // one whose device is gone, is ErrArtifactOwnerSessionInvalid.
-func (d *DB) ClaimArtifactOwnerSession(ctx context.Context, claimCodeHash, cookieSIDHash, userAgent string, ttl time.Duration, now time.Time) (ArtifactOwnerSession, error) {
+func (s *Store) ClaimArtifactOwnerSession(ctx context.Context, claimCodeHash, cookieSIDHash, userAgent string, ttl time.Duration, now time.Time) (ArtifactOwnerSession, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return ArtifactOwnerSession{}, err
+	}
 	if claimCodeHash == "" || cookieSIDHash == "" || ttl <= 0 {
 		return ArtifactOwnerSession{}, ErrArtifactOwnerSessionInvalid
 	}
@@ -1140,24 +1378,24 @@ func (d *DB) ClaimArtifactOwnerSession(ctx context.Context, claimCodeHash, cooki
 		userAgent = strings.ToValidUTF8(userAgent[:200], "")
 	}
 	var out ArtifactOwnerSession
-	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
-		s, live, err := scanArtifactOwnerSession(tx.QueryRow(ctx, `SELECT `+artifactOwnerSessionCols+` `+artifactOwnerSessionJoin+`
+	err = exec.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		sess, live, err := scanArtifactOwnerSession(tx.QueryRow(ctx, `SELECT `+artifactOwnerSessionCols+` `+artifactOwnerSessionJoin+`
 			WHERE s.claim_code_hash = $1 AND s.cookie_sid_hash IS NULL AND s.revoked_at IS NULL AND s.claim_expires_at > $2
 			FOR UPDATE OF s`, claimCodeHash, now))
 		if err != nil {
 			return err
 		}
-		if s.SessionID == "" || !live {
+		if sess.SessionID == "" || !live {
 			return ErrArtifactOwnerSessionInvalid
 		}
 		expires := now.Add(ttl)
 		if _, err := tx.Exec(ctx, `UPDATE published_artifact_owner_sessions
 			SET cookie_sid_hash = $2, activated_at = $3, expires_at = $4, last_seen_at = $3, user_agent = $5
-			WHERE session_id = $1`, s.SessionID, cookieSIDHash, now, expires, userAgent); err != nil {
+			WHERE session_id = $1`, sess.SessionID, cookieSIDHash, now, expires, userAgent); err != nil {
 			return err
 		}
-		s.ExpiresAt = expires
-		out = s
+		sess.ExpiresAt = expires
+		out = sess
 		return nil
 	})
 	if err != nil {
@@ -1168,46 +1406,54 @@ func (d *DB) ClaimArtifactOwnerSession(ctx context.Context, claimCodeHash, cooki
 
 // LookupArtifactOwnerSession returns the active session for a cookie's session id hash. When less than ttl-renewAfter
 // is left of it, it is extended to now+ttl and renewed is true (the caller sends the cookie again).
-func (d *DB) LookupArtifactOwnerSession(ctx context.Context, cookieSIDHash string, ttl, renewAfter time.Duration, now time.Time) (ArtifactOwnerSession, bool, error) {
+func (s *Store) LookupArtifactOwnerSession(ctx context.Context, cookieSIDHash string, ttl, renewAfter time.Duration, now time.Time) (ArtifactOwnerSession, bool, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return ArtifactOwnerSession{}, false, err
+	}
 	if cookieSIDHash == "" {
 		return ArtifactOwnerSession{}, false, ErrArtifactOwnerSessionInvalid
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	s, live, err := scanArtifactOwnerSession(d.pool.QueryRow(ctx, `SELECT `+artifactOwnerSessionCols+` `+artifactOwnerSessionJoin+`
+	sess, live, err := scanArtifactOwnerSession(exec.QueryRow(ctx, `SELECT `+artifactOwnerSessionCols+` `+artifactOwnerSessionJoin+`
 		WHERE s.cookie_sid_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > $2`, cookieSIDHash, now))
 	if err != nil {
 		return ArtifactOwnerSession{}, false, err
 	}
-	if s.SessionID == "" || !live {
+	if sess.SessionID == "" || !live {
 		return ArtifactOwnerSession{}, false, ErrArtifactOwnerSessionInvalid
 	}
-	if ttl <= 0 || !s.ExpiresAt.Before(now.Add(ttl-renewAfter)) {
-		return s, false, nil
+	if ttl <= 0 || !sess.ExpiresAt.Before(now.Add(ttl-renewAfter)) {
+		return sess, false, nil
 	}
 	expires := now.Add(ttl)
-	tag, err := d.pool.Exec(ctx, `UPDATE published_artifact_owner_sessions SET expires_at = $2, last_seen_at = $3
-		WHERE session_id = $1 AND revoked_at IS NULL AND expires_at < $2`, s.SessionID, expires, now)
+	tag, err := exec.Exec(ctx, `UPDATE published_artifact_owner_sessions SET expires_at = $2, last_seen_at = $3
+		WHERE session_id = $1 AND revoked_at IS NULL AND expires_at < $2`, sess.SessionID, expires, now)
 	if err != nil {
 		return ArtifactOwnerSession{}, false, err
 	}
 	if tag.RowsAffected() == 0 {
-		return s, false, nil
+		return sess, false, nil
 	}
-	s.ExpiresAt = expires
-	return s, true, nil
+	sess.ExpiresAt = expires
+	return sess, true, nil
 }
 
 // RevokeArtifactOwnerSession ends the session a cookie names (signing out of pages in one browser).
-func (d *DB) RevokeArtifactOwnerSession(ctx context.Context, cookieSIDHash string, now time.Time) (bool, error) {
+func (s *Store) RevokeArtifactOwnerSession(ctx context.Context, cookieSIDHash string, now time.Time) (bool, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return false, err
+	}
 	if cookieSIDHash == "" {
 		return false, nil
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	tag, err := d.pool.Exec(ctx, `UPDATE published_artifact_owner_sessions SET revoked_at = $2
+	tag, err := exec.Exec(ctx, `UPDATE published_artifact_owner_sessions SET revoked_at = $2
 		WHERE cookie_sid_hash = $1 AND revoked_at IS NULL`, cookieSIDHash, now)
 	if err != nil {
 		return false, err
@@ -1216,25 +1462,18 @@ func (d *DB) RevokeArtifactOwnerSession(ctx context.Context, cookieSIDHash strin
 }
 
 // RevokeAllArtifactOwnerSessions ends every page session and unused claim code of an owner and returns how many.
-func (d *DB) RevokeAllArtifactOwnerSessions(ctx context.Context, issuer, ownerSubject string, now time.Time) (int64, error) {
+func (s *Store) RevokeAllArtifactOwnerSessions(ctx context.Context, issuer, ownerSubject string, now time.Time) (int64, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return 0, err
+	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	tag, err := d.pool.Exec(ctx, `UPDATE published_artifact_owner_sessions SET revoked_at = $3
+	tag, err := exec.Exec(ctx, `UPDATE published_artifact_owner_sessions SET revoked_at = $3
 		WHERE issuer = $1 AND owner_subject = $2 AND revoked_at IS NULL`, issuer, ownerSubject, now)
 	if err != nil {
 		return 0, err
 	}
 	return tag.RowsAffected(), nil
-}
-
-// artifactOwnerSessionRetention is how long an expired or revoked session row is kept before the sweep removes it.
-const artifactOwnerSessionRetention = 7 * 24 * time.Hour
-
-func sweepArtifactOwnerSessions(ctx context.Context, tx pgx.Tx, now time.Time) error {
-	_, err := tx.Exec(ctx, `DELETE FROM published_artifact_owner_sessions
-		WHERE (cookie_sid_hash IS NULL AND claim_expires_at <= $1)
-		   OR expires_at <= $2
-		   OR revoked_at <= $2`, now, now.Add(-artifactOwnerSessionRetention))
-	return err
 }

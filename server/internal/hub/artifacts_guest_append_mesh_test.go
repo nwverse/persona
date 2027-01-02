@@ -22,6 +22,7 @@ import (
 	artifactowner "github.com/nwverse/persona/server/internal/hub/artifacts"
 	artifactapp "github.com/nwverse/persona/server/internal/hub/artifacts/app"
 	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -310,7 +311,7 @@ func TestArtifactsTwoHubGuestAppend(t *testing.T) {
 
 	// The assistant on the entry hub reads and deletes entries directly, and never writes one.
 	listRes, err := fx.port.Execute(ctx, caller, assistantwire.WebPublishRequest{Action: assistantwire.WebPublishActionStateList, TargetArtifactID: artID, Scope: assistantwire.ArtifactStateScopeGuestAppend, IncludeValues: true})
-	if err != nil || listRes.DataTrust != assistantwire.ArtifactStateDataTrust || len(listRes.StateItems) != int(artifactrules.RateGuestAppend.Burst())+1 || listRes.StateItems[0].UpdatedBy != db.ArtifactStateByGuest {
+	if err != nil || listRes.DataTrust != assistantwire.ArtifactStateDataTrust || len(listRes.StateItems) != int(artifactrules.RateGuestAppend.Burst())+1 || listRes.StateItems[0].UpdatedBy != statestore.ArtifactStateByGuest {
 		t.Fatalf("state_list guest-append via entry = %+v %v", listRes, err)
 	}
 	if getRes, err := fx.port.Execute(ctx, caller, assistantwire.WebPublishRequest{Action: assistantwire.WebPublishActionStateGet, TargetArtifactID: artID, Scope: assistantwire.ArtifactStateScopeGuestAppend, Key: key}); err != nil || getRes.Status != assistantwire.WebPublishOutcomeStateRead || getRes.StateItem == nil || !strings.Contains(string(getRes.StateItem.Value), "entry") {
@@ -319,7 +320,7 @@ func TestArtifactsTwoHubGuestAppend(t *testing.T) {
 	if delRes, err := fx.port.Execute(ctx, caller, assistantwire.WebPublishRequest{Action: assistantwire.WebPublishActionStateDelete, TargetArtifactID: artID, Scope: assistantwire.ArtifactStateScopeGuestAppend, Key: key}); err != nil || delRes.Status != assistantwire.WebPublishOutcomeStateDeleted {
 		t.Fatalf("state_delete guest-append via entry = %+v %v", delRes, err)
 	}
-	if _, found, _ := fx.store.GetArtifactState(ctx, fx.issuer, fx.sub.Subject, string(artID), db.ArtifactStateGuestAppend, key); found {
+	if _, found, _ := statestore.NewFromDB(fx.store).GetArtifactState(ctx, fx.issuer, fx.sub.Subject, string(artID), statestore.ArtifactStateGuestAppend, key); found {
 		t.Fatal("deleted entry still on the center")
 	}
 	if _, err := fx.host.hubClient.ArtifactsStateSet(ctx, assistantwire.ArtifactStateSetParams{

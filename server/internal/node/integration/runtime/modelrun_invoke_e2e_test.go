@@ -201,6 +201,7 @@ type dynamicNode struct {
 	hub          *rpc.Peer
 	registry     *agentexec.Registry
 	home, socket string
+	conns        chan<- net.Conn // the node serves each as a connection of its hub
 }
 
 func startDynamicNode(t *testing.T) dynamicNode {
@@ -277,7 +278,7 @@ func startDynamicNode(t *testing.T) dynamicNode {
 		t.Fatalf("bind node with launchers.list: %v", err)
 	}
 	callCancel()
-	return dynamicNode{ctx: ctx, hub: hub, registry: registry, home: home, socket: cfg.RuntimePath}
+	return dynamicNode{ctx: ctx, hub: hub, registry: registry, home: home, socket: cfg.RuntimePath, conns: extra}
 }
 
 // swapOnLookup is a second driver on the same runtime id. It serves nothing: the registry copies it while

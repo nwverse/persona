@@ -490,6 +490,9 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
         }
         "screen_link" => return persona_core::screen_link::project_json(frame.input.get()).map_err(str::to_owned),
         "screen_video" => return persona_core::screen_video::project_json(frame.input.get()).map_err(str::to_owned),
+        "todo_writes" => return persona_core::todo_writes::project_json(frame.input.get()).map_err(str::to_owned),
+        "comments" => return persona_core::comments::project_json(frame.input.get()).map_err(str::to_owned),
+        "map_tiles" => return persona_core::map_tiles::project_json(frame.input.get()).map_err(str::to_owned),
         "reply_language" => {
             return persona_core::reply_language::project_json(frame.input.get()).map_err(str::to_owned);
         }

@@ -8,6 +8,7 @@ mod compat;
 mod fold_input;
 #[cfg(feature = "frame-replay")]
 mod frame_replay;
+mod hub_url;
 mod legacy_notice;
 mod markdown_syntax;
 #[cfg_attr(any(feature = "chat-search", feature = "chat-replay"), macro_use)]
@@ -41,6 +42,7 @@ pub mod card_actions_wire;
 pub mod chat_export;
 #[cfg(feature = "chat-search")]
 pub mod chat_search;
+pub mod comments;
 pub mod continuity;
 pub mod counts_views;
 pub mod deep_links;
@@ -62,6 +64,7 @@ pub mod item;
 #[cfg(feature = "link-routing")]
 pub mod link_routing;
 pub mod look_colors;
+pub mod map_tiles;
 #[cfg(feature = "markdown")]
 pub mod markdown;
 pub mod minutes_wait;
@@ -99,6 +102,7 @@ pub mod time_rule;
 pub mod timeline_highlights;
 pub mod todo_counts;
 pub mod todo_wait;
+pub mod todo_writes;
 pub mod token_count;
 #[cfg(feature = "tool-names")]
 pub mod tool_names;

@@ -162,10 +162,13 @@ def create_github_app_jwt(
     )
     signing_input = f"{header}.{payload}".encode("ascii")
 
+    key_fd: int | None
     key_fd, key_path = tempfile.mkstemp(prefix="gh-app-key-", suffix=".pem")
     try:
-        os.chmod(key_path, 0o600)
-        with os.fdopen(key_fd, "w", encoding="utf-8") as handle:
+        os.fchmod(key_fd, 0o600)
+        handle = os.fdopen(key_fd, "w", encoding="utf-8")
+        key_fd = None
+        with handle:
             handle.write(pem + "\n")
         proc = subprocess.run(
             ["openssl", "dgst", "-sha256", "-sign", key_path],
@@ -178,6 +181,11 @@ def create_github_app_jwt(
         signature = b64url_encode(proc.stdout)
         return f"{header}.{payload}.{signature}"
     finally:
+        if key_fd is not None:
+            try:
+                os.close(key_fd)
+            except OSError:
+                pass
         try:
             os.unlink(key_path)
         except OSError:
