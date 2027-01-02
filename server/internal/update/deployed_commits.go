@@ -368,9 +368,12 @@ func readDeployedCommitsFile(path string) ([]byte, *DeploymentHistory, error) {
 }
 
 func deployedCommitsMatchesCommit(list *DeploymentHistory, wantCommit string) error {
+	if list == nil {
+		return fmt.Errorf("missing %s history", DeployedCommitsName)
+	}
 	want := strings.TrimSuffix(strings.TrimSpace(wantCommit), "-dirty")
 	if want == "" {
-		return nil
+		return fmt.Errorf("missing commit for %s", DeployedCommitsName)
 	}
 	if IsFullCommitSHA(want) {
 		if !strings.EqualFold(list.Head(), want) {
@@ -395,6 +398,9 @@ func describeDeployedCommits(dir, wantCommit string) (File, bool, error) {
 	}
 	if err != nil {
 		return File{}, false, err
+	}
+	if !IsFullCommitSHA(wantCommit) {
+		return File{}, false, fmt.Errorf("release manifest commit %q is not a full SHA for %s", wantCommit, DeployedCommitsName)
 	}
 	if err := deployedCommitsMatchesCommit(list, wantCommit); err != nil {
 		return File{}, false, err

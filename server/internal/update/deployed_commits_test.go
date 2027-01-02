@@ -345,6 +345,103 @@ func TestBuildManifestAndVerifyDeployedCommits(t *testing.T) {
 	}
 }
 
+func TestDeployedCommitsRequiresValidReleaseCommit(t *testing.T) {
+	otherPlat := "plan9-arm"
+	if runtime.GOOS+"-"+runtime.GOARCH == otherPlat {
+		otherPlat = "freebsd-amd64"
+	}
+	const build = 202612271200
+	dir := t.TempDir()
+	bin := []byte("stub binary build 202612271200")
+	if err := os.WriteFile(filepath.Join(dir, "personad-"+otherPlat+".gz"), testGzip(t, bin), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dc := testDeployedCommitsText(newHub, oldHub+" fix: Previous release (#28000)")
+	if err := os.WriteFile(filepath.Join(dir, DeployedCommitsName), dc, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	list := parseDeployedCommits(string(dc))
+	if list == nil {
+		t.Fatal("parseDeployedCommits returned nil for valid fixture")
+	}
+
+	// deployedCommitsMatchesCommit must fail closed on missing, blank, or invalid commits.
+	for _, bad := range []string{"", "   ", "-dirty", "  -dirty  ", "not-a-sha", "abc123", oldHub, oldHub[:12]} {
+		if err := deployedCommitsMatchesCommit(list, bad); err == nil {
+			t.Errorf("deployedCommitsMatchesCommit(list, %q) = nil, want error", bad)
+		}
+	}
+	for _, good := range []string{newHub, strings.ToUpper(newHub), newHub[:12], newHub + "-dirty", newHub[:12] + "-dirty"} {
+		if err := deployedCommitsMatchesCommit(list, good); err != nil {
+			t.Errorf("deployedCommitsMatchesCommit(list, %q) = %v, want nil", good, err)
+		}
+	}
+
+	// Build a valid baseline manifest with deployed_commits so VerifyRelease tests only the Commit mutation.
+	validManifest, err := BuildManifest(dir, Manifest{Version: "0.27.0", Build: build, Commit: newHub})
+	if err != nil {
+		t.Fatalf("BuildManifest baseline: %v", err)
+	}
+	if err := VerifyRelease(context.Background(), dir, validManifest); err != nil {
+		t.Fatalf("VerifyRelease baseline: %v", err)
+	}
+
+	// Release manifests listing deployed_commits must bind to a full 40-hex commit matching deployed-commits.txt,
+	// matching scripts/operations/tag_release.py and DownloadDeployedCommits.
+	badReleaseCommits := []struct {
+		name   string
+		commit string
+	}{
+		{name: "empty", commit: ""},
+		{name: "whitespace", commit: "   "},
+		{name: "bare dirty suffix", commit: "-dirty"},
+		{name: "padded dirty suffix", commit: "  -dirty  "},
+		{name: "dirty full sha", commit: newHub + "-dirty"},
+		{name: "short sha", commit: newHub[:12]},
+		{name: "padded full sha", commit: " " + newHub + " "},
+		{name: "non-hex", commit: "not-a-commit"},
+		{name: "mismatched full sha", commit: oldHub},
+	}
+	for _, tc := range badReleaseCommits {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := describeDeployedCommits(dir, tc.commit); err == nil {
+				t.Fatalf("describeDeployedCommits accepted commit %q", tc.commit)
+			}
+			if _, err := BuildManifest(dir, Manifest{Version: "0.27.0", Build: build, Commit: tc.commit}); err == nil {
+				t.Fatalf("BuildManifest accepted commit %q with %s present", tc.commit, DeployedCommitsName)
+			}
+			badManifest := *validManifest
+			badManifest.Commit = tc.commit
+			if err := VerifyRelease(context.Background(), dir, &badManifest); err == nil {
+				t.Fatalf("VerifyRelease accepted commit %q with deployed_commits", tc.commit)
+			}
+		})
+	}
+
+	// Uppercase full 40-hex SHA remains valid and matches case-insensitively.
+	upperManifest := *validManifest
+	upperManifest.Commit = strings.ToUpper(newHub)
+	if err := VerifyRelease(context.Background(), dir, &upperManifest); err != nil {
+		t.Fatalf("VerifyRelease rejected uppercase full SHA: %v", err)
+	}
+
+	// Legacy / no-changelog releases without deployed-commits.txt or deployed_commits stay unaffected.
+	legacyDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(legacyDir, "personad-"+otherPlat+".gz"), testGzip(t, bin), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyManifest, err := BuildManifest(legacyDir, Manifest{Version: "0.27.0", Build: build})
+	if err != nil {
+		t.Fatalf("BuildManifest without deployed-commits.txt: %v", err)
+	}
+	if legacyManifest.DeployedCommits != nil {
+		t.Fatalf("unexpected DeployedCommits on legacy manifest: %+v", legacyManifest.DeployedCommits)
+	}
+	if err := VerifyRelease(context.Background(), legacyDir, legacyManifest); err != nil {
+		t.Fatalf("VerifyRelease without deployed_commits: %v", err)
+	}
+}
+
 func TestDownloadDeployedCommitsVerification(t *testing.T) {
 	ctx := context.Background()
 	dc := testDeployedCommitsText(newHub, oldHub+" fix: Prior release (#28000)")
