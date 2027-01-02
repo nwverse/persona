@@ -83,8 +83,8 @@ func TestCaptionClockMedianOffsetCalibration(t *testing.T) {
 	if !clk.MaybeCalibrate(joined.Add(5*time.Minute), captions) {
 		t.Fatal("expected MaybeCalibrate to apply offset at 5 minutes")
 	}
-	if math.Abs(clk.offsetSec-2.5) > 0.01 {
-		t.Fatalf("offsetSec = %v, want ~2.5", clk.offsetSec)
+	if math.Abs(clk.offsetSec()-2.5) > 0.01 {
+		t.Fatalf("offsetSec = %v, want ~2.5", clk.offsetSec())
 	}
 	s, e := clk.CaptionSpan(captions[0].startTimeMs, captions[0].endTimeMs, joined.Add(15*time.Second))
 	if s != 12.5 || e != 15.5 {
@@ -116,11 +116,11 @@ func TestCaptionClockArrivalTimeFinalCalibration(t *testing.T) {
 	if !clk.CalibrateFinal(joined.Add(3*time.Minute), captions) {
 		t.Fatal("expected CalibrateFinal to apply offset at wrap-up")
 	}
-	if clk.offsetSec != 0 {
-		t.Fatalf("offsetSec = %v, want 0 (arrival-time lag must stay separate)", clk.offsetSec)
+	if clk.offsetSec() != 0 {
+		t.Fatalf("offsetSec = %v, want 0 (arrival-time lag must stay separate)", clk.offsetSec())
 	}
-	if math.Abs(clk.arrivalOffsetSec-(-35.0)) > 0.01 {
-		t.Fatalf("arrivalOffsetSec = %v, want ~-35.0", clk.arrivalOffsetSec)
+	if math.Abs(clk.arrivalOffsetSec()-(-35.0)) > 0.01 {
+		t.Fatalf("arrivalOffsetSec = %v, want ~-35.0", clk.arrivalOffsetSec())
 	}
 	s, e := clk.CaptionSpan(0, 0, captions[0].seenAt)
 	if math.Abs(s-5.0) > 0.01 || math.Abs(e-5.0) > 0.01 {
@@ -171,8 +171,8 @@ func TestCalibrateFinalAlwaysRecalibratesAfterPeriodicPass(t *testing.T) {
 	if !clk.MaybeCalibrate(joined.Add(5*time.Minute), captions) {
 		t.Fatal("expected periodic calibration at 5m")
 	}
-	if math.Abs(clk.arrivalOffsetSec-(-20.0)) > 0.01 {
-		t.Fatalf("periodic arrivalOffsetSec = %v, want -20", clk.arrivalOffsetSec)
+	if math.Abs(clk.arrivalOffsetSec()-(-20.0)) > 0.01 {
+		t.Fatalf("periodic arrivalOffsetSec = %v, want -20", clk.arrivalOffsetSec())
 	}
 
 	// Additional captions arrive with 40 s lag only 2 minutes later (within calibrateEvery = 10m).
@@ -190,8 +190,8 @@ func TestCalibrateFinalAlwaysRecalibratesAfterPeriodicPass(t *testing.T) {
 	if !clk.CalibrateFinal(joined.Add(7*time.Minute), captions) {
 		t.Fatal("expected CalibrateFinal to recalibrate even within calibrateEvery")
 	}
-	if math.Abs(clk.arrivalOffsetSec-(-40.0)) > 0.01 {
-		t.Fatalf("final arrivalOffsetSec = %v, want -40", clk.arrivalOffsetSec)
+	if math.Abs(clk.arrivalOffsetSec()-(-40.0)) > 0.01 {
+		t.Fatalf("final arrivalOffsetSec = %v, want -40", clk.arrivalOffsetSec())
 	}
 }
 
@@ -228,7 +228,7 @@ func TestCalibratedArrivalCaptionWithBelowMedianLagStillDeduplicates(t *testing.
 	got := recordingwire.TranscriptOfRecord(true, device, hub)
 	for _, sg := range got {
 		if sg.Source == recordingwire.SourceDevice {
-			t.Errorf("lagged duplicate stayed after calibration: [%v] %q (arrival offset %v)", sg.Start, sg.Text, clk.arrivalOffsetSec)
+			t.Errorf("lagged duplicate stayed after calibration: [%v] %q (arrival offset %v)", sg.Start, sg.Text, clk.arrivalOffsetSec())
 		}
 	}
 }

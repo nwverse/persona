@@ -164,7 +164,7 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/navigation.conversation-delete=more`},
 		{"core/navigation.mobile-tab-bar", "core/navigation.phone-messages=hidden core/navigation.phone-external-chats=pinned"},
 		{"core/usage.popover", `
-			core/usage.refresh=pinned core/usage.view-toggle=pinned core/usage.scale-toggle=pinned
+			core/usage.refresh=pinned core/usage.hide-accounts=hidden core/usage.view-toggle=pinned core/usage.scale-toggle=pinned
 			core/usage.pinned-bar=pinned core/usage.reset-timeline=pinned core/usage.unconnected=pinned`},
 	} {
 		t.Run(tc.region.String(), func(t *testing.T) {
