@@ -248,14 +248,14 @@ func (c *Component) kbCompressionLane(ctx context.Context, e *kb.Engine, scans *
 	if scans.writer == writer && !scans.due(now) {
 		return
 	}
-	// The full chat scan takes the same heavy-disk lock the archive scan held upstream (kb_heavy_disk.go): a host
-	// tool (backup/snapshot) holding it defers this pass, and because ran is not called the scan stays due.
+	// Host work defers admission. Each disk phase reacquires independently;
+	// settings, extension calls and models never inherit a held session.
 	session, ok := c.beginHeavyDisk(ctx, e, kbHeavyScan, true)
 	if !ok {
 		return
 	}
 	defer session.End()
-	ctx = heavydisk.WithSession(ctx, session)
+	ctx = heavydisk.WithPhases(ctx, session)
 	scans.writer = writer
 	scans.ran(now, c.compressChats(ctx, e, writer, scans))
 }
@@ -275,16 +275,26 @@ func (c *Component) compressChats(ctx context.Context, e *kb.Engine, writer *cha
 			if !ok {
 				return true
 			}
-			func() {
+			err := func() error {
 				defer release()
+				defer e.Store.DeferContextCallbacks()()
+				_, end, err := heavydisk.BeginPhase(ctx)
+				if err != nil {
+					return err
+				}
+				defer end()
 				if scans.startupStep == 0 {
-					if n := e.RetagMail(); n > 0 {
+					if n := e.RetagMail(ctx); n > 0 {
 						c.host.Logf("kb: %d mail chat(s) queued to be tagged again under the current rules", n)
 					}
-				} else if n := e.ClearStaleCompressBackoff(); n > 0 {
+				} else if n := e.ClearStaleCompressBackoff(ctx); n > 0 {
 					c.host.Logf("kb: cleared stale compression backoff on %d chat(s) for re-run", n)
 				}
+				return nil
 			}()
+			if err != nil {
+				return c.diskRetryImmediately(ctx, kbHeavyScan, err)
+			}
 			scans.startupStep++
 		}
 		compressor = e.ModelChatCompressor()
@@ -295,7 +305,14 @@ func (c *Component) compressChats(ctx context.Context, e *kb.Engine, writer *cha
 	if compressor == nil {
 		return false
 	}
-	for i, chat := range e.DueForCompression(time.Now()) {
+	chats, scanErr := e.DueForCompressionContext(ctx, time.Now())
+	if scanErr != nil {
+		immediate := c.diskRetryImmediately(ctx, kbHeavyScan, scanErr)
+		if len(chats) == 0 || ctx.Err() != nil || !errors.Is(scanErr, heavydisk.ErrPhase) || !errors.Is(scanErr, context.DeadlineExceeded) {
+			return immediate
+		}
+	}
+	for i, chat := range chats {
 		if c.archiveControl.paused() || i >= kbCompressMax {
 			return true
 		}
@@ -310,6 +327,10 @@ func (c *Component) compressChats(ctx context.Context, e *kb.Engine, writer *cha
 			defer release()
 			return e.CompressWith(ctx, chat, compressor)
 		}()
+		if errors.Is(err, heavydisk.ErrPhase) || errors.Is(err, heavydisk.ErrBusy) {
+			c.diskRetryImmediately(ctx, kbHeavyScan, err)
+			return true // Stop further model calls; the uncommitted chat stays due.
+		}
 		if ai.IsPaused(err) || ai.IsNotConfigured(err) {
 			break // keep the work due until a model is available
 		}
@@ -317,7 +338,10 @@ func (c *Component) compressChats(ctx context.Context, e *kb.Engine, writer *cha
 			c.host.Logf("kb: compress %s: %v", chat.ID, err)
 		}
 	}
-	return false
+	if ctx.Err() == nil {
+		c.heavyDisk.ran(c.kbLogf(), kbHeavyScan+"_phase")
+	}
+	return scanErr != nil || ctx.Err() != nil
 }
 
 type kbProjectScans struct {
@@ -332,24 +356,49 @@ func (c *Component) kbProjectUpkeep(ctx context.Context, e *kb.Engine, scans *kb
 	defer done()
 	now := time.Now()
 	if scans.due(now) {
-		// Share the disk lock with compression, but keep independent pressure deadlines.
+		// Admit the scan, then release the lock before any model or hub work.
 		session, ok := c.beginHeavyDisk(ctx, e, kbHeavyProjects, true)
 		if !ok {
 			return
 		}
 		defer session.End()
-		ctx = heavydisk.WithSession(ctx, session)
+		ctx = heavydisk.WithPhases(ctx, session)
 		more := false
-		c.guarded(ctx, func() { more = e.RefreshProjects(ctx, kbRefreshProjectsMax) >= kbRefreshProjectsMax })
+		var refreshErr error
+		c.guarded(ctx, func() {
+			var n int
+			n, refreshErr = e.RefreshProjectsWithError(ctx, kbRefreshProjectsMax)
+			more = refreshErr != nil || n >= kbRefreshProjectsMax
+		})
 		if ctx.Err() != nil {
 			return
 		}
+		if refreshErr != nil {
+			scans.ran(now, c.diskRetryImmediately(ctx, kbHeavyProjects, refreshErr))
+			return
+		}
+		c.heavyDisk.ran(c.kbLogf(), kbHeavyProjects+"_phase")
 		// A finished source can close a quiet project, unless an unfinished to-do keeps it open (#9427).
+		var finishErr error
 		c.guarded(ctx, func() {
-			if done := e.FinishProjects(now, c.ProjectBusy(ctx, e)); len(done) > 0 {
+			busy := c.ProjectBusy(ctx, e)
+			if ctx.Err() != nil {
+				return
+			}
+			done, err := e.FinishProjectsWithError(ctx, now, busy)
+			finishErr = err
+			if len(done) > 0 {
 				c.host.Logf("kb: finished %d project(s) whose chats have all ended: %s", len(done), strings.Join(done, ", "))
 			}
 		})
+		if ctx.Err() != nil {
+			return
+		}
+		if finishErr != nil {
+			immediate := c.diskRetryImmediately(ctx, kbHeavyProjects, finishErr)
+			scans.ran(now, immediate)
+			return
+		}
 		scans.ran(now, more)
 	}
 	if ctx.Err() == nil && now.Sub(scans.links) >= kbItemsPoll {
