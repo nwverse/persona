@@ -1578,6 +1578,130 @@ class CoreUIGovernanceTests(CommandCase):
                 self.assertEqual(code, 1, error)
                 self.assertIn(path + ":", error)
 
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_binding_a_shortcut_to_a_shipped_palette_app_command_is_not_a_new_entry(self):
+        # #53640: binding a Web keyboard shortcut in shortcuts.ts (and migrating its palette eligibility in palette.ts)
+        # for an app:<id> already listed in the trusted base's existingCommands attaches a keybinding to an existing
+        # command rather than adding a new optional UI entry. Unknown ids, same-PR existingCommands additions,
+        # duplicates, handler-bearing entries, and other files must still fail closed.
+        shortcuts_path = "web/src/lib/shortcuts.ts"
+        palette_path = "web/src/lib/palette.ts"
+        base_shortcuts = (
+            'export const SHORTCUTS = [\n'
+            '  { id: "jump", chord: "Mod+K", scope: "global" },\n'
+            '];\n'
+        )
+        base_palette = (
+            'const existingShortcuts = ["jump"];\n'
+            'const existingCommands = ["app:new-agent", "app:new-conversation"];\n'
+            'export function appCommands(input) {\n'
+            '  const out = [];\n'
+            '  for (const def of input.shortcuts) {\n'
+            '    if (!(def.paletteEnabled ?? existingShortcuts.includes(def.id))) continue;\n'
+            '    out.push({ id: `app:${def.id}`, title: def.label, run: () => input.run(def.id) });\n'
+            '  }\n'
+            '  for (const command of input.extra ?? []) {\n'
+            '    if (command.paletteEnabled ?? existingCommands.includes(command.id)) out.push(command);\n'
+            '  }\n'
+            '  return out;\n'
+            '}\n'
+        )
+
+        def seed():
+            self.write(shortcuts_path, base_shortcuts)
+            self.write(palette_path, base_palette)
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+
+        # Positive: bind a shortcut for an already-shipped app command and migrate it to existingShortcuts.
+        valid_shortcuts = (
+            'export const SHORTCUTS = [\n'
+            '  { id: "jump", chord: "Mod+K", scope: "global" },\n'
+            '  { id: "new-conversation", chord: "Mod+N", byWindow: true, scope: "global", icon: "compose" },\n'
+            '];\n'
+        )
+        valid_palette = base_palette.replace(
+            'const existingShortcuts = ["jump"];',
+            'const existingShortcuts = ["jump", "new-conversation"];',
+        )
+        self.write(shortcuts_path, valid_shortcuts)
+        self.write(palette_path, valid_palette)
+        self.commit("Bind shortcut for already-shipped app:new-conversation command")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+
+        refused = {
+            "unknown shortcut id not in trusted existingCommands": {
+                shortcuts_path: base_shortcuts.replace(
+                    "];",
+                    '  { id: "brand-new", chord: "Mod+Alt+X", scope: "global" },\n];',
+                ),
+                palette_path: base_palette,
+            },
+            "same-PR self-authorization adding to existingCommands and SHORTCUTS together": {
+                shortcuts_path: base_shortcuts.replace(
+                    "];",
+                    '  { id: "self-added", chord: "Mod+Alt+X", scope: "global" },\n];',
+                ),
+                palette_path: base_palette.replace(
+                    '"app:new-conversation"]',
+                    '"app:new-conversation", "app:self-added"]',
+                ).replace(
+                    'const existingShortcuts = ["jump"];',
+                    'const existingShortcuts = ["jump", "self-added"];',
+                ),
+            },
+            "duplicate SHORTCUTS entry for the same shipped command": {
+                shortcuts_path: valid_shortcuts.replace(
+                    "];",
+                    '  { id: "new-conversation", chord: "Mod+Alt+N", scope: "global" },\n];',
+                ),
+                palette_path: valid_palette,
+            },
+            "duplicate SHORTCUTS entry with distinct slot/position field": {
+                shortcuts_path: valid_shortcuts.replace(
+                    "];",
+                    '  { id: "new-conversation", chord: "Mod+Alt+N", scope: "global", slot: "extra" },\n];',
+                ),
+                palette_path: valid_palette,
+            },
+            "SHORTCUTS entry carrying a UI action/run handler": {
+                shortcuts_path: base_shortcuts.replace(
+                    "];",
+                    '  { id: "new-conversation", chord: "Mod+N", scope: "global", run: () => openChat() },\n];',
+                ),
+                palette_path: base_palette,
+            },
+            "unknown id added to existingShortcuts in palette.ts": {
+                shortcuts_path: base_shortcuts,
+                palette_path: base_palette.replace(
+                    'const existingShortcuts = ["jump"];',
+                    'const existingShortcuts = ["jump", "not-shipped"];',
+                ),
+            },
+            "another file declaring SHORTCUTS with the same id": {
+                shortcuts_path: base_shortcuts,
+                palette_path: base_palette,
+                "web/src/lib/other-shortcuts.ts": (
+                    'export const SHORTCUTS = [{ id: "new-conversation", chord: "Mod+N", scope: "global" }];\n'
+                ),
+            },
+        }
+        for name, files in refused.items():
+            with self.subTest(refused=name):
+                self.write(shortcuts_path, base_shortcuts)
+                self.write(palette_path, base_palette)
+                extra_path = "web/src/lib/other-shortcuts.ts"
+                if (self.repo / extra_path).exists():
+                    (self.repo / extra_path).unlink()
+                for rel, text in files.items():
+                    self.write(rel, text)
+                self.commit("Refused shortcut governance case: " + name)
+                code, _, error = self.ui()
+                self.assertEqual(code, 1, f"{name}: expected failure, got exit 0")
+                self.assertIn("Use the registered placement for this slot.", error)
+
     ROWS = "web/src/views/shell/navigation/SidebarRows.tsx"
     ROW_LIST = "web/src/views/shell/navigation/AllChatsPopover.tsx"
     ROW_FILE = """import { cx } from "../../../ui/atoms";

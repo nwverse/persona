@@ -43,6 +43,8 @@ PREVIEW_SCENES_PREFIX = "web/src/views/settings-v2/layout-workbench/preview/scen
 WORKBENCH_CATALOG = "web/src/views/settings-v2/interface-layout-catalog.ts"
 VALID_WORKBENCH_CLIENTS = frozenset({"web", "ios", "android", "harmony", "macos"})
 WINDOWED_ROWS = "web/src/views/WindowedRows.tsx"
+SHORTCUTS_REGISTRY = "web/src/lib/shortcuts.ts"
+PALETTE_COMMANDS = "web/src/lib/palette.ts"
 
 
 @dataclass(frozen=True)
@@ -1071,9 +1073,32 @@ def reused_row(item, path, module, registered, locate, claimed):
     return not mark and symbol in registered.parts[source]
 
 
+def shipped_palette_app_commands(read, parse):
+    """App command ids (`app:<id>` -> `<id>`) already in the trusted base's `existingCommands` (#53640).
+
+    Read strictly from the trusted base copy of `web/src/lib/palette.ts` so a PR cannot invent a new
+    command in `existingCommands` and bind a shortcut to it in the same change.
+    """
+    text = read([PALETTE_COMMANDS]).get(PALETTE_COMMANDS)
+    if not text:
+        return frozenset()
+    module = parse(PALETTE_COMMANDS, text)
+    return frozenset(
+        item["id"][4:]
+        for item in module["entries"]
+        if item.get("kind") == "item existingCommands"
+        and item.get("owner") == "existingCommands"
+        and not item.get("condition")
+        and not item.get("target")
+        and isinstance(item.get("id"), str)
+        and item["id"].startswith("app:")
+        and len(item["id"]) > 4
+    )
+
+
 def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
                  locate=candidates, prior_locate=candidates, row_ids=None, banner_ids=None,
-                 projection_facts=None, canon=None, reusable=None):
+                 projection_facts=None, canon=None, reusable=None, shipped_commands=frozenset()):
     """Unregistered siblings still count when one slot in the file is registered."""
     def binding(path, module, local, resolve):
         if local not in module["imports"]:
@@ -1442,6 +1467,16 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
                     and all(c in VALID_WORKBENCH_CLIENTS for c in wb_clients)
                     and all((wb["region"], entry_id) in workbench_pairs for entry_id in wb_items)
                 )
+            # Binding a keyboard shortcut in web/src/lib/shortcuts.ts (and migrating its palette eligibility
+            # in web/src/lib/palette.ts) to a command already shipped in the trusted base's existingCommands
+            # attaches a keybinding to an existing action rather than introducing a new optional UI entry (#53640).
+            if shipped_commands and not target and not item["condition"] and not item["position"]:
+                if (path == SHORTCUTS_REGISTRY and kind == "item SHORTCUTS" and item["owner"] == "SHORTCUTS"
+                        and item["id"].startswith("id=") and item["id"][3:] in shipped_commands):
+                    registered = True
+                elif (path == PALETTE_COMMANDS and kind == "item existingShortcuts"
+                        and item["owner"] == "existingShortcuts" and item["id"] in shipped_commands):
+                    registered = True
             if is_preview_scene and item.get("preview"):
                 kind = "preview choice"
                 choice_key = tuple(item["preview"])
@@ -1636,15 +1671,22 @@ def check(change, config, discover=(), owners=None, catalog=None, *, exact=True,
             # Without a registration in the base there is no row to reuse, and every mount counts.
             trusted = change.repo.blobs(change.base, [slots.PATH]).get(slots.PATH)
             reusable = registered_rows(slots.Catalog(trusted), read, merged, parse) if trusted else None
+            shipped_commands = (
+                shipped_palette_app_commands(read, parse)
+                if (SHORTCUTS_REGISTRY in discover or PALETTE_COMMANDS in discover)
+                else frozenset()
+            )
             old, filters = page_entries(prior, parse, owners, catalog, locate=prior_locate, reusable=reusable,
                                         banner_ids=banner_placements(read, parse) if banners else None,
                                         row_ids=row_placements(read, parse) if rows else None,
-                                        projection_facts=facts_before, canon=canon)
+                                        projection_facts=facts_before, canon=canon,
+                                        shipped_commands=shipped_commands)
             new, kept = page_entries(merged(discover), parse, owners, catalog, merged, prior,
                                      locate=locate, prior_locate=prior_locate, reusable=reusable,
                                      banner_ids=banner_placements(merged, parse) if banners else None,
                                      row_ids=row_placements(merged, parse) if rows else None,
-                                     projection_facts=facts_after, canon=canon)
+                                     projection_facts=facts_after, canon=canon,
+                                     shipped_commands=shipped_commands)
             if canon is not None:
                 filters = canon.filters(filters)
                 kept = canon.filters(kept)

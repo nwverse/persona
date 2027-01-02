@@ -399,6 +399,20 @@ a second list of rows in the same container and a row in a list that is not regi
 The check cannot follow the values of the props: that a reused row's `go` and `to` open the conversation it
 shows is for the reviewer.
 
+Binding a Web keyboard shortcut to a command already shipped in the command palette is not a new optional UI
+entry (#53640, owner confirmation on 2027-01-02 for #53593). `shipped_palette_app_commands()` in
+`web_host_guard.py` reads `existingCommands` from the **trusted base** copy of `web/src/lib/palette.ts` and
+accepts only:
+
+- one unconditional, target-less `SHORTCUTS` entry in `web/src/lib/shortcuts.ts` whose `id` matches an
+  `app:<id>` entry already present in the trusted base's `existingCommands`;
+- moving that same `<id>` into `existingShortcuts` in `web/src/lib/palette.ts` so the palette renders its
+  active keybinding once rather than duplicating the action.
+
+A PR cannot add a command to `existingCommands` and bind a shortcut to it in the same change (the list comes
+strictly from the trusted base), nor bind a shortcut for an unknown ID, add a duplicate `SHORTCUTS` entry,
+or add any control or command elsewhere.
+
 The catalog requires a nonempty `slots` array. Each record must specify the client,
 surface, adapter and binding. This example registers a watchOS supplier.
 
