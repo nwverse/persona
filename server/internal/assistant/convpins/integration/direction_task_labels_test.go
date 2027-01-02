@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -164,6 +166,78 @@ func TestDeletedRefillCountsInItsDirection(t *testing.T) {
 		counted, _ := h.stored("assistant.autopull_replenish_state")["directions"].(map[string]any)
 		h.want("after "+step.id, slices.Sorted(maps.Keys(counted)), step.want)
 	}
+}
+
+// The handoff of today records no takeover, so a conversation that leads again goes on under its own id, and a to-do that
+// keeps its name is its own: what is made for x is never y's. The handoff moves the open to-dos to y by rewriting them
+// and leaves the ended ones with x, whose page lists them.
+func TestTasksAfterTodaysHandoffAreTheirLeads(t *testing.T) {
+	store, observer, _ := postgres(t)
+	seedSessionProfile(t, store, "x")
+	h := &handedOver{T: t, store: store, observer: observer}
+	began := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	for id, state := range map[string]string{"open": "working", "ended": "accepted"} {
+		if err := store.CreateTodo(t.Context(), db.TodoRow{ID: id, Title: id, Origin: "x", DirectionID: "x", DirectionStored: true, CreatedAt: began, UpdatedAt: began}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.PutTodoSupervision(t.Context(), db.TodoSupervisionRow{TodoID: id, Supervisor: "x", SupervisorSource: "plan", State: state, UpdatedAt: began}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := observer.Exec(t.Context(), `UPDATE todos SET done_at=$1, done_by='review' WHERE id='ended'`, began); err != nil {
+		t.Fatal(err)
+	}
+	h.svc, _ = newHandoffService(t, store, idleAssistant("main-0001"), idleAssistant("x"), idleAssistant("y"))
+	ended := func(direction string) []string {
+		t.Helper()
+		ids := []string{}
+		for _, row := range h.http("GET", "/api/v1/assistant/directions/"+direction, "", 200)["ended_tasks"].([]any) {
+			ids = append(ids, row.(map[string]any)["id"].(string))
+		}
+		slices.Sort(ids)
+		return ids
+	}
+
+	postHandoff(t, h.svc, "x", w.DirectionHandoffRequest{TargetConversationID: "y"}, 200)
+	h.http("POST", "/api/v1/assistant/conversations/x/unarchive", "", 200)
+	h.http("POST", "/api/v1/assistant/directions/x/make", `{"title":"Second"}`, 200)
+	var takeovers int
+	if err := observer.QueryRow(t.Context(), `SELECT count(*) FROM assistant_direction_successions`).Scan(&takeovers); err != nil || takeovers != 0 {
+		t.Fatalf("takeovers = %d (%v): a to-do made for x must be kept under the id of the direction x leads now, not under x", takeovers, err)
+	}
+
+	byName := h.http("POST", "/api/v1/todos", `{"title":"By name","direction_id":"x"}`, 200)["todo"].(map[string]any)["id"].(string)
+	made := h.svc.Tool(t.Context(), assistant.ToolCall{MachineID: "mac", SessionID: "x", Name: "todo_create", Arguments: json.RawMessage(`{"title":"By x itself"}`)})
+	if made.IsError {
+		t.Fatal(made.Content[0].Text)
+	}
+	kept := map[string]string{}
+	rows, err := observer.Query(t.Context(), `SELECT id, title, direction_id FROM todos`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id, title, label string
+	if _, err := pgx.ForEachRow(rows, []any{&id, &title, &label}, func() error {
+		kept[title] = label
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.want("kept under", kept, map[string]string{"open": "y", "ended": "x", "By name": "x", "By x itself": "x"})
+	for label := range map[string]bool{"x": true, "y": true} { // as every reader of a to-do's label reads it
+		if lead := h.seats().Filed(t.Context(), label, t.Logf); lead != label {
+			t.Errorf("a to-do kept as %q is %q's", label, lead)
+		}
+	}
+
+	h.want("y's ended tasks", ended("y"), []string{})
+	h.want("x's ended tasks", ended("x"), []string{"ended"})
+	h.http("PATCH", "/api/v1/todos/open", `{"done":true}`, 200)
+	h.http("PATCH", "/api/v1/todos/"+byName, `{"done":true}`, 200)
+	h.want("y's ended tasks once the one it took over is done", ended("y"), []string{"open"})
+	want := []string{"ended", byName}
+	slices.Sort(want)
+	h.want("x's ended tasks once its new one is done", ended("x"), want)
 }
 
 // labelled is a book with one to-do for each label, named after it.
