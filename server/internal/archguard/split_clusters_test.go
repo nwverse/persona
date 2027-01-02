@@ -615,6 +615,16 @@ var movedClusters = []struct {
 		"ReserveProjectReviewHistory", "DowngradeProjectReview",
 		"BeginProjectReviewSend", "ConfirmProjectReviewSend", "AdvanceProjectReviewHistory",
 	}},
+	// Conversation-start deduplication receipt persistence (#34788, #53509): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d).
+	{"db", "assistant/startops/startopstore", []string{"assistant_start_ops.go"}, []string{
+		"AssistantStartOpState", "AssistantStartOpPending", "AssistantStartOpDone",
+		"AssistantStartOpFailed", "AssistantStartOpUnknown", "ParseAssistantStartOpState",
+		"AssistantStartOp",
+		"BeginAssistantStartOp", "BindAssistantStartTarget", "FinishAssistantStartOp",
+		"ForgetAssistantStartOp", "ReconcileAssistantStartOp", "DeleteExpiredAssistantStartOp",
+		"RecoverAssistantStartOps", "CleanupAssistantStartOps",
+	}},
 	// Client operation idempotency receipt persistence (#34788, #53514): extracted out of internal/db onto
 	// db.Executor / db.NewExecutor(d) and removed from hub.Store.
 	{"db", "hub/clientop/clientopstore", []string{"client_ops.go"}, []string{
