@@ -26,12 +26,20 @@ final class ScreenshotBannerUITests: XCTestCase {
     }
 
     private static var isPhone: Bool { UIDevice.current.userInterfaceIdiom == .phone }
+    private static let compactFloatingArgs = ["-chat.compactFloatingChrome", "YES"]
+    private static let nonCompactArgs = ["-chat.compactFloatingChrome", "NO"]
+    private static let compactFloatingCapsuleID = "compact-floating-top-capsule"
 
+    /// Explicit full-width top-bar Assistant chat (`-chat.compactFloatingChrome NO`): preserves the full-width
+    /// `assistant-new` tap-through and top-bar stability assertions on iPhone, and banner replacement on iPad.
     @MainActor func testAssistantChat() throws {
+        let args = Self.nonCompactArgs + ["-openAssistant", Self.main]
         for scheme in ["light", "dark"] {
-            let off = try look(banner: false, scheme: scheme, page: "assistant", ["-openAssistant", Self.main], control: "assistant-new")
-            let on = try look(banner: true, scheme: scheme, page: "assistant", ["-openAssistant", Self.main], control: "assistant-new",
-                              tapThrough: "assistant-welcome")
+            let off = try look(banner: false, scheme: scheme, page: "assistant", args, control: "assistant-new",
+                               expectCompactFloatingCapsule: Self.isPhone ? false : nil)
+            let on = try look(banner: true, scheme: scheme, page: "assistant", args, control: "assistant-new",
+                              tapThrough: "assistant-welcome",
+                              expectCompactFloatingCapsule: Self.isPhone ? false : nil)
             XCTAssertGreaterThan(off.spread, 40, "\(scheme): with the switch off the screenshot has the bar's New Chat")
             if Self.isPhone {
                 // iPhone keeps the original top bar in place and adds the repo lockup centered in the top status-bar gap.
@@ -46,39 +54,97 @@ final class ScreenshotBannerUITests: XCTestCase {
         }
     }
 
-    /// Default compact iPhone navigation (`-app.navigation tabs`): Assistant chat renders the floating capsule bar
-    /// (`moshiBar(opaqueBackdrop: true)`). Verifies both light and dark system screenshots keep the capsule top bar
-    /// intact while toggling the centered status-bar repository mark with the switch.
+    /// Compact iPhone tabs navigation (`-app.navigation tabs`) with Compact Floating Capsules explicitly enabled
+    /// (`-chat.compactFloatingChrome YES`): Assistant chat renders the top-left floating capsule
+    /// (`compact-floating-top-capsule` containing `assistant-sidebar-button` and `assistant-top-more`). Verifies both
+    /// light and dark system screenshots keep the floating capsule intact and tappable while toggling the centered
+    /// status-bar repository mark with the screenshot-banner switch.
     @MainActor func testAssistantChatTabsLayout() throws {
         guard Self.isPhone else { throw XCTSkip("iPhone compact tabs layout") }
-        let args = ["-app.navigation", "tabs", "-openAssistant", Self.main]
+        let args = Self.compactFloatingArgs + ["-app.navigation", "tabs", "-openAssistant", Self.main]
         for scheme in ["light", "dark"] {
-            let off = try look(banner: false, scheme: scheme, page: "assistant-tabs", args, control: "assistant-new")
-            let on = try look(banner: true, scheme: scheme, page: "assistant-tabs", args, control: "assistant-new",
-                              tapThrough: "assistant-welcome")
-            XCTAssertGreaterThan(off.spread, 40, "\(scheme) tabs: with the switch off the screenshot has the capsule bar's New Chat")
-            XCTAssertGreaterThan(on.spread, 40, "\(scheme) tabs: with it on the capsule bar's New Chat stays visible")
-            XCTAssertLessThan(on.changed(from: off), 0.12, "\(scheme) tabs: capsule top bar layout stays unchanged")
+            let off = try look(banner: false, scheme: scheme, page: "assistant-tabs", args,
+                               control: "assistant-sidebar-button", measureControl: Self.compactFloatingCapsuleID,
+                               expectCompactFloatingCapsule: true)
+            let on = try look(banner: true, scheme: scheme, page: "assistant-tabs", args,
+                              control: "assistant-sidebar-button", measureControl: Self.compactFloatingCapsuleID,
+                              tapThrough: "assistant-sidebar", expectCompactFloatingCapsule: true)
+            XCTAssertGreaterThan(off.spread, 40, "\(scheme) tabs: with the switch off the screenshot has the floating top capsule")
+            XCTAssertGreaterThan(on.spread, 40, "\(scheme) tabs: with it on the floating top capsule stays visible")
+            XCTAssertLessThan(on.changed(from: off), 0.12, "\(scheme) tabs: floating top capsule layout stays unchanged")
+            XCTAssertLessThan(abs(on.controlFrame.minX - off.controlFrame.minX), 2, "\(scheme) tabs: floating top capsule X shifted")
+            XCTAssertLessThan(abs(on.controlFrame.minY - off.controlFrame.minY), 2, "\(scheme) tabs: floating top capsule Y shifted")
             if let onShot = lastShot, let offShot = secondLastShot {
                 try verifyPhoneStatusBarMark(onShot: onShot, offShot: offShot, topBarMinY: on.controlFrame.minY, scheme: scheme, page: "assistant-tabs")
             }
         }
     }
 
-    @MainActor func testAgentChat() throws {
-        let args = ["-openSession", Self.agent, "-holdChromeOpen", "YES"]
+    /// Explicit non-floating compact iPhone tabs layout (`-chat.compactFloatingChrome NO`): verifies `moshiBar` keeps
+    /// `assistant-new` visible and tappable without mounting the floating top capsule while toggling the centered
+    /// status-bar repository mark.
+    @MainActor func testAssistantChatTabsLegacyTopBar() throws {
+        guard Self.isPhone else { throw XCTSkip("iPhone compact tabs legacy bar") }
+        let args = Self.nonCompactArgs + ["-app.navigation", "tabs", "-openAssistant", Self.main]
         for scheme in ["light", "dark"] {
-            let off = try look(banner: false, scheme: scheme, page: "agent", args, control: "chat.more")
-            let on = try look(banner: true, scheme: scheme, page: "agent", args, control: "chat.more")
-            XCTAssertGreaterThan(off.spread, 40, "\(scheme): with the switch off the screenshot has the header's ⋯")
+            let off = try look(banner: false, scheme: scheme, page: "assistant-tabs-legacy", args, control: "assistant-new",
+                               expectCompactFloatingCapsule: false)
+            let on = try look(banner: true, scheme: scheme, page: "assistant-tabs-legacy", args, control: "assistant-new",
+                              tapThrough: "assistant-welcome", expectCompactFloatingCapsule: false)
+            XCTAssertGreaterThan(off.spread, 40, "\(scheme) tabs legacy: with the switch off the screenshot has the bar's New Chat")
+            XCTAssertGreaterThan(on.spread, 40, "\(scheme) tabs legacy: with it on the bar's New Chat stays visible")
+            XCTAssertLessThan(on.changed(from: off), 0.12, "\(scheme) tabs legacy: top bar layout stays unchanged")
+            if let onShot = lastShot, let offShot = secondLastShot {
+                try verifyPhoneStatusBarMark(onShot: onShot, offShot: offShot, topBarMinY: on.controlFrame.minY, scheme: scheme, page: "assistant-tabs-legacy")
+            }
+        }
+    }
+
+    /// Agent chat: on iPhone with Compact Floating Capsules explicitly enabled (`-chat.compactFloatingChrome YES`),
+    /// verifies the top-left floating capsule and its `chat.more` button stay intact and stable while the centered
+    /// status-bar mark toggles with the screenshot-banner switch; on iPad, preserves the original full-width banner
+    /// replacement check over `chat.more`.
+    @MainActor func testAgentChat() throws {
+        let baseArgs = ["-openSession", Self.agent, "-holdChromeOpen", "YES"]
+        let args = Self.isPhone ? Self.compactFloatingArgs + baseArgs : baseArgs
+        let measureID: String? = Self.isPhone ? Self.compactFloatingCapsuleID : nil
+        let expectCapsule: Bool? = Self.isPhone ? true : nil
+        for scheme in ["light", "dark"] {
+            let off = try look(banner: false, scheme: scheme, page: "agent", args, control: "chat.more",
+                               measureControl: measureID, expectCompactFloatingCapsule: expectCapsule)
+            let on = try look(banner: true, scheme: scheme, page: "agent", args, control: "chat.more",
+                              measureControl: measureID, expectCompactFloatingCapsule: expectCapsule)
+            XCTAssertGreaterThan(off.spread, 40, "\(scheme): with the switch off the screenshot has the Agent top controls")
             if Self.isPhone {
-                XCTAssertGreaterThan(on.spread, 40, "\(scheme): iPhone keeps the original Agent header ⋯ visible in screenshots")
-                XCTAssertLessThan(on.changed(from: off), 0.12, "\(scheme): iPhone Agent header layout stays unchanged")
+                XCTAssertGreaterThan(on.spread, 40, "\(scheme): iPhone keeps the floating Agent capsule visible in screenshots")
+                XCTAssertLessThan(on.changed(from: off), 0.12, "\(scheme): iPhone Agent floating capsule stays unchanged")
+                XCTAssertLessThan(abs(on.controlFrame.minX - off.controlFrame.minX), 2, "\(scheme): Agent floating capsule X shifted")
+                XCTAssertLessThan(abs(on.controlFrame.minY - off.controlFrame.minY), 2, "\(scheme): Agent floating capsule Y shifted")
                 if let onShot = lastShot, let offShot = secondLastShot {
                     try verifyPhoneStatusBarMark(onShot: onShot, offShot: offShot, topBarMinY: on.controlFrame.minY, scheme: scheme, page: "agent")
                 }
             } else {
                 XCTAssertGreaterThan(on.changed(from: off), Self.gone, "\(scheme): with it on the screenshot has the banner where ⋯ is")
+            }
+        }
+    }
+
+    /// Explicit non-floating full-width iPhone Agent chat (`-chat.compactFloatingChrome NO`): preserves `ChromeHeader` /
+    /// `devChrome` `chat.more` assertions (and verifies the floating top capsule is absent) alongside centered
+    /// status-bar repository mark coverage.
+    @MainActor func testAgentChatLegacyTopBar() throws {
+        guard Self.isPhone else { throw XCTSkip("iPhone non-floating Agent header") }
+        let args = Self.nonCompactArgs + ["-openSession", Self.agent, "-holdChromeOpen", "YES"]
+        for scheme in ["light", "dark"] {
+            let off = try look(banner: false, scheme: scheme, page: "agent-legacy", args, control: "chat.more",
+                               expectCompactFloatingCapsule: false)
+            let on = try look(banner: true, scheme: scheme, page: "agent-legacy", args, control: "chat.more",
+                              expectCompactFloatingCapsule: false)
+            XCTAssertGreaterThan(off.spread, 40, "\(scheme) agent legacy: with the switch off the screenshot has the header's ⋯")
+            XCTAssertGreaterThan(on.spread, 40, "\(scheme) agent legacy: iPhone keeps the original Agent header ⋯ visible in screenshots")
+            XCTAssertLessThan(on.changed(from: off), 0.12, "\(scheme) agent legacy: iPhone Agent header layout stays unchanged")
+            if let onShot = lastShot, let offShot = secondLastShot {
+                try verifyPhoneStatusBarMark(onShot: onShot, offShot: offShot, topBarMinY: on.controlFrame.minY, scheme: scheme, page: "agent-legacy")
             }
         }
     }
@@ -93,7 +159,7 @@ final class ScreenshotBannerUITests: XCTestCase {
     /// `screenshot-banner-workflow-<open|folded>-<look>.png`.
     @MainActor func testAgentChatKeepsItsWorkflowSection() throws {
         let look = ProcessInfo.processInfo.environment["PERSONA_LOOKS"] ?? "system"
-        let app = launch(["-ui.scheme", "system", "-openSession", Self.workflowAgent, "-holdChromeOpen", "YES"], banner: true)
+        let app = launch(Self.nonCompactArgs + ["-ui.scheme", "system", "-openSession", Self.workflowAgent, "-holdChromeOpen", "YES"], banner: true)
         XCTAssertTrue(app.descendants(matching: .any)["chat.more"].firstMatch.waitForExistence(timeout: 30), "no header")
         let section = app.descendants(matching: .any)["workflow.section"].firstMatch
         guard section.waitForExistence(timeout: 15) else {
@@ -115,7 +181,7 @@ final class ScreenshotBannerUITests: XCTestCase {
         XCTAssertTrue(above.contains { $0.contains(Self.repository) }, "no banner above the workflow section: \(above)")
 
         // Folded by itself after its idle seconds: the slim bar's banner, the section gone with the open header.
-        let folded = launch(["-ui.scheme", "system", "-openSession", Self.workflowAgent, "-holdChromeOpen", "NO"], banner: true)
+        let folded = launch(Self.nonCompactArgs + ["-ui.scheme", "system", "-openSession", Self.workflowAgent, "-holdChromeOpen", "NO"], banner: true)
         defer { folded.terminate() }
         let slim = folded.buttons.matching(NSPredicate(format: "label ENDSWITH %@", "显示标题和标签")).firstMatch
         XCTAssertTrue(slim.waitForExistence(timeout: 30), "the header did not fold")
@@ -238,8 +304,9 @@ final class ScreenshotBannerUITests: XCTestCase {
         return (request.results ?? []).compactMap { o in o.topCandidates(1).first.map { ($0.string, o.boundingBox) } }
     }
 
-    /// Settings › Appearance & Navigation has the switch (on: the UI tests pass it, a fresh install's default is
-    /// `ScreenshotBannerPrefs.enabledByDefault`, ScreenshotBannerTests).
+    /// Settings › Appearance & Navigation has the switch (on by default: `ScreenshotBannerPrefs.enabledByDefault`,
+    /// verified in `ScreenshotBannerTests`). Scrolls until both the switch row (with its full detail text) and the
+    /// dual-card live preview (`settings-preview-capture-header`) are fully on screen before saving the screenshot.
     @MainActor func testTheSwitch() throws {
         for scheme in ["light", "dark"] {
             let app = launch(["-ui.scheme", scheme, "-tab", "settings", "-app.tab", "settings"], banner: true)
@@ -248,10 +315,26 @@ final class ScreenshotBannerUITests: XCTestCase {
             XCTAssertTrue(appearance.exists, "no Appearance & Navigation on the Settings home")
             appearance.tap()
             let toggle = app.switches["settings-screenshot-banner"].firstMatch
+            let preview = app.descendants(matching: .any)["settings-preview-capture-header"].firstMatch
             XCTAssertTrue(app.descendants(matching: .any)["settings-style"].firstMatch.waitForExistence(timeout: 15), "no Appearance & Display")
-            for _ in 0..<6 where !toggle.isHittable { app.swipeUp() }
+            let visibleBottom = app.frame.maxY - 24
+            func fullyVisible() -> Bool {
+                guard toggle.exists, preview.exists else { return false }
+                let tf = toggle.frame
+                let pf = preview.frame
+                return !tf.isEmpty && !pf.isEmpty
+                    && tf.minY >= app.frame.minY + 44
+                    && pf.maxY <= visibleBottom
+            }
+            for _ in 0..<8 where !fullyVisible() {
+                app.swipeUp()
+            }
             XCTAssertTrue(toggle.exists, "no Persona Banner in Screenshots switch")
+            XCTAssertTrue(toggle.isHittable, "\(scheme): Persona Banner in Screenshots switch not hittable")
             XCTAssertEqual(toggle.value as? String, "1")
+            XCTAssertTrue(preview.exists, "\(scheme): no CaptureHeaderSettingsPreview below switch")
+            XCTAssertLessThanOrEqual(preview.frame.maxY, visibleBottom, "\(scheme): CaptureHeaderSettingsPreview clipped below fold")
+            RunLoop.current.run(until: Date().addingTimeInterval(0.4))
             save(app.screenshot(), "screenshot-banner-settings-\(scheme)")
         }
     }
@@ -269,8 +352,8 @@ final class ScreenshotBannerUITests: XCTestCase {
         let hub = hub
         addTeardownBlock { _ = try? await Self.rename(hub, "助手") } // the mock's own name for it
         let pages: [(page: String, args: [String], control: String)] = [
-            ("assistant", ["-openAssistant", Self.main], "assistant-new"),
-            ("agent", ["-openSession", Self.agent, "-holdChromeOpen", "YES"], "chat.more"),
+            ("assistant", Self.nonCompactArgs + ["-openAssistant", Self.main], "assistant-new"),
+            ("agent", Self.nonCompactArgs + ["-openSession", Self.agent, "-holdChromeOpen", "YES"], "chat.more"),
         ]
         for (label, name) in [("short", nil), ("long", "家庭生活、研究资料与日程整理全能助理")] as [(String, String?)] {
             if let name {
@@ -369,31 +452,156 @@ final class ScreenshotBannerUITests: XCTestCase {
     }
 
     /// Opens the page, checks its bar is on screen (it takes taps, VoiceOver reaches it) and the banner is not in the
-    /// accessibility tree, takes a system screenshot and returns the control's square in it. `measure: false` only
-    /// waits for the control and keeps the screenshot (at xxxLarge the Assistant bar lays New Chat out of reach).
+    /// accessibility tree, takes a system screenshot and returns the control's square in it. `measureControl` lets a
+    /// test tap/verify an inner button (`control`) while cropping the surrounding visible capsule (`measureControl`).
+    /// When `expectCompactFloatingCapsule` is non-nil (used on iPhone cases), asserts that `compact-floating-top-capsule`
+    /// is mounted (`true`) or absent (`false`) so floating and full-width paths cannot silently pass on the wrong chrome.
+    /// `measure: false` only waits for the control and keeps the screenshot (at xxxLarge the Assistant bar lays New Chat
+    /// out of reach).
     @MainActor @discardableResult
     private func look(banner: Bool, scheme: String, page: String, _ extra: [String], control id: String,
-                      tapThrough: String? = nil, name: String? = nil, measure: Bool = true) throws -> Crop {
+                      measureControl: String? = nil, tapThrough: String? = nil, name: String? = nil,
+                      measure: Bool = true, expectCompactFloatingCapsule: Bool? = nil) throws -> Crop {
         let app = launch(["-ui.scheme", scheme] + extra, banner: banner)
         defer { app.terminate() }
         let el = app.descendants(matching: .any)[id].firstMatch
         XCTAssertTrue(el.waitForExistence(timeout: 30), "\(page): no \(id)")
         if measure { XCTAssertTrue(el.isHittable, "\(page): \(id) is on screen") }
+        let capsule = app.descendants(matching: .any)[Self.compactFloatingCapsuleID].firstMatch
+        if let expectCompactFloatingCapsule {
+            if expectCompactFloatingCapsule {
+                XCTAssertTrue(capsule.waitForExistence(timeout: 10), "\(page): expected \(Self.compactFloatingCapsuleID)")
+            } else {
+                XCTAssertFalse(capsule.exists, "\(page): unexpected \(Self.compactFloatingCapsuleID) in full-width top-bar mode")
+            }
+        }
+        let measuredEl: XCUIElement
+        if let measureControl {
+            measuredEl = app.descendants(matching: .any)[measureControl].firstMatch
+            XCTAssertTrue(measuredEl.waitForExistence(timeout: 10), "\(page): no \(measureControl)")
+        } else {
+            measuredEl = el
+        }
         XCTAssertFalse(app.staticTexts[Self.repository].exists, "\(page): the banner is out of VoiceOver's reach")
         RunLoop.current.run(until: Date().addingTimeInterval(2))
         let shot = Self.screenshot(of: app)
         secondLastShot = lastShot
         lastShot = shot
         save(shot, name ?? "screenshot-banner-\(page)-\(banner ? "on" : "off")-\(scheme)")
-        guard measure else { return Crop(luma: [], controlFrame: el.frame) }
-        var crop = try Self.crop(shot, el.frame.insetBy(dx: 4, dy: 4))
-        crop.controlFrame = el.frame
+        let measuredFrame = measuredEl.frame
+        guard measure else { return Crop(luma: [], controlFrame: measuredFrame) }
+        var crop = try Self.crop(shot, measuredFrame.insetBy(dx: 4, dy: 4))
+        crop.controlFrame = measuredFrame
         if let tapThrough {
             // The bar in the capture layer still takes its taps.
             el.tap()
             XCTAssertTrue(app.descendants(matching: .any)[tapThrough].firstMatch.waitForExistence(timeout: 10), "\(page): \(id) took no tap")
         }
         return crop
+    }
+
+    /// Verifies that on a Dynamic Island iPhone, when another app (`PERSONA_ISLAND_PEER`, e.g. `dev.example.islandpeer`
+    /// from `apple/IslandPeer`) displays a real Live Activity while a Persona chat is in the foreground:
+    /// - Idle: switch ON draws `nwverse/persona` centered in the status-bar gap; switch OFF does not;
+    /// - Occupied by a peer Live Activity: the system Dynamic Island pill appears in the `XCUIScreen` capture and
+    ///   completely covers the centered mark with zero luminance-threshold (`abs(Δluma) > 42`) pixel leak and zero
+    ///   OCR leak outside the pill, while the app's own top bar / floating capsule stays intact.
+    @MainActor func testDynamicIslandOccupiedByPeerLiveActivity() throws {
+        guard Self.isPhone else { throw XCTSkip("iPhone Dynamic Island Live Activity check") }
+        let env = ProcessInfo.processInfo.environment
+        guard let peerID = env["PERSONA_ISLAND_PEER"], !peerID.isEmpty else {
+            throw XCTSkip("set PERSONA_ISLAND_PEER=dev.example.islandpeer")
+        }
+        let endPeer: () -> Void = {
+            let peer = XCUIApplication(bundleIdentifier: peerID)
+            peer.terminate()
+            peer.launchArguments = ["-end"]
+            peer.launch()
+            RunLoop.current.run(until: Date().addingTimeInterval(2.5))
+            peer.terminate()
+            XCUIDevice.shared.press(.home)
+            RunLoop.current.run(until: Date().addingTimeInterval(1.0))
+        }
+        let startPeer: () -> Void = {
+            let peer = XCUIApplication(bundleIdentifier: peerID)
+            peer.terminate()
+            peer.launchArguments = []
+            peer.launch()
+            RunLoop.current.run(until: Date().addingTimeInterval(2.5))
+            XCUIDevice.shared.press(.home)
+            RunLoop.current.run(until: Date().addingTimeInterval(2.0))
+        }
+
+        endPeer()
+        defer { endPeer() }
+
+        let pages: [(name: String, args: [String], control: String, measureControl: String?, expectCapsule: Bool)] = [
+            ("assistant-tabs", Self.compactFloatingArgs + ["-app.navigation", "tabs", "-openAssistant", Self.main],
+             "assistant-sidebar-button", Self.compactFloatingCapsuleID, true),
+            ("assistant-sidebar", Self.compactFloatingArgs + ["-app.navigation", "sidebar", "-openAssistant", Self.main],
+             "assistant-sidebar-button", Self.compactFloatingCapsuleID, true),
+            ("agent", Self.compactFloatingArgs + ["-openSession", Self.agent, "-holdChromeOpen", "YES"],
+             "chat.more", Self.compactFloatingCapsuleID, true),
+            ("assistant-tabs-legacy", Self.nonCompactArgs + ["-app.navigation", "tabs", "-openAssistant", Self.main],
+             "assistant-new", nil, false),
+            ("agent-legacy", Self.nonCompactArgs + ["-openSession", Self.agent, "-holdChromeOpen", "YES"],
+             "chat.more", nil, false),
+        ]
+
+        // 1) Idle island: verify mark shows when ON and stays absent when OFF.
+        for scheme in ["light", "dark"] {
+            for p in pages {
+                let off = try look(banner: false, scheme: scheme, page: p.name, p.args, control: p.control,
+                                   measureControl: p.measureControl, name: "island-idle-\(p.name)-off-\(scheme)",
+                                   measure: true, expectCompactFloatingCapsule: p.expectCapsule)
+                let on = try look(banner: true, scheme: scheme, page: p.name, p.args, control: p.control,
+                                  measureControl: p.measureControl, name: "island-idle-\(p.name)-on-\(scheme)",
+                                  measure: true, expectCompactFloatingCapsule: p.expectCapsule)
+                XCTAssertGreaterThan(off.spread, 40, "idle \(scheme) \(p.name): top bar control missing with switch off")
+                XCTAssertGreaterThan(on.spread, 40, "idle \(scheme) \(p.name): top bar control missing with switch on")
+                if let onShot = lastShot, let offShot = secondLastShot {
+                    try verifyPhoneStatusBarMark(onShot: onShot, offShot: offShot, topBarMinY: on.controlFrame.minY,
+                                                 scheme: scheme, page: "idle-\(p.name)")
+                }
+            }
+        }
+
+        // 2) Start third-party peer Live Activity and capture SpringBoard proof.
+        startPeer()
+        save(XCUIScreen.main.screenshot(), "island-peer-springboard-proof")
+
+        // 3) Occupied island: verify pill is present and banner ON vs OFF have zero luminance-threshold pixel leak in the status-bar center.
+        for scheme in ["light", "dark"] {
+            for p in pages {
+                let off = try look(banner: false, scheme: scheme, page: p.name, p.args, control: p.control,
+                                   measureControl: p.measureControl, name: "island-occupied-\(p.name)-off-\(scheme)",
+                                   measure: true, expectCompactFloatingCapsule: p.expectCapsule)
+                let on = try look(banner: true, scheme: scheme, page: p.name, p.args, control: p.control,
+                                  measureControl: p.measureControl, name: "island-occupied-\(p.name)-on-\(scheme)",
+                                  measure: true, expectCompactFloatingCapsule: p.expectCapsule)
+                XCTAssertGreaterThan(off.spread, 40, "occupied \(scheme) \(p.name): top bar control missing with switch off")
+                XCTAssertGreaterThan(on.spread, 40, "occupied \(scheme) \(p.name): top bar control missing with switch on")
+                guard let onShot = lastShot, let offShot = secondLastShot else { continue }
+                let size = onShot.image.size
+                guard size.height > size.width, on.controlFrame.minY >= PhoneScreenshotStatusBarLayoutTestConstants.minimumSafeTop else { continue }
+                let centerRect = CGRect(x: size.width * 0.27, y: 0, width: size.width * 0.46, height: min(on.controlFrame.minY, 62))
+                // Confirm the Dynamic Island black pill actually rendered in the system capture.
+                let pillCrop = try Self.crop(offShot, CGRect(x: size.width * 0.40, y: 20, width: size.width * 0.20, height: 24))
+                let darkPixels = pillCrop.luma.filter { $0 < 25 }.count
+                XCTAssertGreaterThan(Double(darkPixels) / Double(max(1, pillCrop.luma.count)), 0.80,
+                                     "occupied \(scheme) \(p.name): Dynamic Island pill did not appear in XCUIScreen capture")
+                // Confirm the system Dynamic Island layer covers the mark with zero luminance-threshold (`Δluma > 42`)
+                // residual leak (note: strict RGB channel comparison is run separately in offline image verification).
+                let offCenter = try Self.crop(offShot, centerRect)
+                let onCenter = try Self.crop(onShot, centerRect)
+                let leakedRatio = onCenter.changed(from: offCenter)
+                XCTAssertEqual(leakedRatio, 0, accuracy: 0.0001,
+                               "occupied \(scheme) \(p.name): status-bar mark leaked outside Dynamic Island pill (luma-threshold ratio=\(leakedRatio))")
+                let onLines = try Self.text(in: onShot, centerRect).map(\.text)
+                XCTAssertFalse(onLines.contains { $0.localizedCaseInsensitiveContains("nwverse") || $0.localizedCaseInsensitiveContains("persona") },
+                               "occupied \(scheme) \(p.name): repository text leaked outside Dynamic Island pill: \(onLines)")
+            }
+        }
     }
 
     private static func crop(_ shot: XCUIScreenshot, _ rect: CGRect) throws -> Crop {

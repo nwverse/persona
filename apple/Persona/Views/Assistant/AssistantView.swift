@@ -513,6 +513,14 @@ struct AssistantView: View {
         }
         // A space conversation's categories under the bar (#13500); the conversation leaves their height free.
         .overlay(alignment: .top) { spaceCategories.modifier(BesideStatusBar()) }
+        #if os(iOS)
+        // Compact Floating Capsules puts only a narrow top-left capsule in `AssistantTopBar`, so mount the
+        // non-interactive iPhone status-bar screenshot mark on the full-width conversation host without widening
+        // the capsule or rebuilding the conversation when toggling the preference.
+        .phoneScreenshotStatusBarMarkOverlay(visible: topBarFloatingCorner && shell?.phoneEditorOpen != true) {
+            Theme.pageBackground
+        }
+        #endif
         .stackSegment()
         // The progress summary the hub pins is no longer drawn here (#25535): the capsule row's Summary entry opens it.
         #if os(iOS)

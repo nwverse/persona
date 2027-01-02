@@ -286,6 +286,19 @@ import UIKit
         let notchInWindow = notch.rect.offsetBy(dx: 0, dy: 47)
         #expect(abs(notchInWindow.midX - 195) <= 1)
         #expect(notchInWindow.minY >= 4 && notchInWindow.maxY <= 47)
+
+        // Full-width 1 pt top-edge host (Compact Floating Capsules overlay on conversation host)
+        // resolves to the exact same window-space slot as a full-width top bar at `safe.top`.
+        let compactOverlay = try #require(PhoneScreenshotStatusBarLayout.slot(
+            hostFrameInWindow: CGRect(x: 0, y: 62, width: 402, height: Theme.Size.line),
+            windowBounds: CGRect(x: 0, y: 0, width: 402, height: 874),
+            safeAreaInsets: UIEdgeInsets(top: 62, left: 0, bottom: 34, right: 0),
+            contentWidth: PhoneScreenshotStatusBarLayout.minimumCenterWidth
+        ))
+        let compactInWindow = compactOverlay.rect.offsetBy(dx: 0, dy: 62)
+        #expect(abs(compactInWindow.midX - 201) <= 1)
+        #expect(compactInWindow.minY >= 4 && compactInWindow.maxY <= 62)
+        #expect(compactInWindow.width >= PhoneScreenshotStatusBarLayout.minimumCenterWidth)
     }
 
     @Test func phoneStatusBarSlotSkipsWhenUnsafeOrTight() {
@@ -339,6 +352,13 @@ import UIKit
             contentWidth: 132
         ) == nil)
 
+        // Narrow top-left floating capsule itself (does not span window width) -> skip.
+        #expect(PhoneScreenshotStatusBarLayout.slot(
+            hostFrameInWindow: CGRect(x: 12, y: 62, width: 152, height: 44),
+            windowBounds: portraitBounds,
+            safeAreaInsets: portraitSafe
+        ) == nil)
+
         // Sheet or split column not spanning window top edge -> skip.
         #expect(PhoneScreenshotStatusBarLayout.slot(
             hostFrameInWindow: CGRect(x: 0, y: 120, width: 402, height: 58),
@@ -354,13 +374,14 @@ import UIKit
 
     @Test func phoneStatusBarLockupRendersRepositoryText() throws {
         let renderer = ImageRenderer(content: PersonaScreenshotRepoLockup()
-            .padding(Theme.Space.xs)
             .background(Color.white)
             .environment(AppModel.shared))
         renderer.scale = 2
         let image = try #require(renderer.uiImage)
-        #expect(image.size.width > 80 && image.size.width < 170)
-        #expect(image.size.height > 12 && image.size.height < 30)
+        // Must stay readable while fitting strictly inside even the narrowest active Dynamic Island pill
+        // (~122 pt at mid-height on iPhone 18 Pro) so system compositing covers the whole mark without edge leak.
+        #expect(image.size.width > 80 && image.size.width <= 120)
+        #expect(image.size.height > 10 && image.size.height <= PhoneScreenshotStatusBarLayout.slotHeight)
     }
 
     private func allViews(_ v: UIView) -> [UIView] { [v] + v.subviews.flatMap(allViews) }

@@ -61,13 +61,15 @@ struct PersonaBrandLockup: View {
 }
 
 /// Compact single-line GitHub mark + repository name used in the iPhone top status-bar screenshot overlay.
-/// Kept as one tight horizontal lockup at caption scale so it reads crisply and fits between the clock and battery.
+/// Kept as one tight horizontal lockup at label scale (`Theme.Font.labelStrong`, `Theme.Size.markXS`) so it stays
+/// crisp when idle yet narrow enough to sit cleanly inside the active Dynamic Island pill (including iPhone 18 Pro's
+/// narrower compact pill) without leaking edge pixels past its rounded ends.
 struct PersonaScreenshotRepoLockup: View {
     var body: some View {
         HStack(spacing: Theme.Space.xs) {
-            BrandMark(Theme.Brand.github, side: Theme.Size.markS, scaled: false)
+            BrandMark(Theme.Brand.github, side: Theme.Size.markXS, scaled: false)
             Text(verbatim: PersonaBrandLockup.repository)
-                .font(Theme.Font.captionStrong)
+                .font(Theme.Font.labelStrong)
         }
         .foregroundStyle(.secondary)
         .lineLimit(1)

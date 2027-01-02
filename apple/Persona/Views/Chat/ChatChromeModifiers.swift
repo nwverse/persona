@@ -198,6 +198,19 @@ extension ChatView {
                 #endif
             }
             #if os(iOS)
+            // Compact Floating Capsules renders only a narrow top-left corner capsule, so attach the non-interactive
+            // iPhone status-bar screenshot mark on the full-width chat surface host without widening the capsule or
+            // duplicating `ChromeHeader`'s non-compact mark.
+            .phoneScreenshotStatusBarMarkOverlay(
+                visible: style == .dev
+                    && compactFloatingActive
+                    && host == nil
+                    && !(horizontalSizeClass == .regular && pane != .chat)
+            ) {
+                Theme.pageBackground
+            }
+            #endif
+            #if os(iOS)
             // On unfolded Duo / iPad regular width (`columns == .detailOnly` portrait), replacing `conversationPage` with
             // an Agent `ChatView` root can leave UIKit's `UINavigationBar` frame uncollapsed (~106 pt ghost safe-area inset)
             // despite `.toolbarVisibility(.hidden, for: .navigationBar)`. Collapse it via `HiddenNavBarBridge`.
