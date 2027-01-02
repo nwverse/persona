@@ -31,7 +31,9 @@ struct FrontLaneTests {
 
     private func bodies(_ hub: FakeHub) throws -> [[String: Any]] {
         try hub.sent("POST", path).map { post in
-            try #require(JSONSerialization.jsonObject(with: try #require(post.body)) as? [String: Any])
+            // Two steps: one #require inside another does not compile.
+            let body = try #require(post.body)
+            return try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
         }
     }
 
