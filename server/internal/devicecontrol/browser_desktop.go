@@ -13,6 +13,10 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func normalizeBrowserOS(goos string) string {
+	return strings.ToLower(strings.TrimSpace(goos))
+}
+
 // BrowserDesktopAwayError explains why a macOS ego lite browser call is refused when nobody is logged in to the Mac's
 // graphical desktop (login window), and gives the safe recovery steps without recommending automatic login.
 func BrowserDesktopAwayError(machine string) string {
@@ -25,6 +29,7 @@ func BrowserDesktopAwayError(machine string) string {
 // browserDesktopBlocking returns the desktop state that blocks a browser call: "away" on macOS, and "locked" or
 // "away" on Windows. Active, unknown, non-macOS/non-Windows and Linux CDP browsers return "".
 func browserDesktopBlocking(goos string, b *proto.Browser, c *proto.Computer) string {
+	goos = normalizeBrowserOS(goos)
 	var state string
 	switch goos {
 	case "darwin":
@@ -54,7 +59,7 @@ func browserDesktopBlocking(goos string, b *proto.Browser, c *proto.Computer) st
 
 // browserDesktopRefusalMessage builds the refusal for a blocked desktop state without macOS-only guidance on Windows.
 func browserDesktopRefusalMessage(goos, machine, state string) string {
-	if goos == "windows" {
+	if normalizeBrowserOS(goos) == "windows" {
 		if state == "locked" {
 			return fmt.Sprintf(
 				"cannot run the browser on %s: this Windows desktop is locked, so ego lite cannot run. Unlock the desktop on that computer, then try again.",
@@ -82,6 +87,7 @@ func RefuseAwayBrowser(
 	refreshBrowser func(context.Context) *proto.Browser,
 	refreshComputer func(context.Context) *proto.Computer,
 ) string {
+	goos = normalizeBrowserOS(goos)
 	state := browserDesktopBlocking(goos, b, c)
 	if state == "" {
 		return ""
@@ -143,7 +149,7 @@ const (
 // always supported; Windows only when the node advertises nodeproto.BrowserWindowsEgoV1. Older Windows nodes omit the
 // capability and stay hidden and unprobed.
 func SupportsOS(goos string, hasCapability func(string) bool) bool {
-	switch goos {
+	switch normalizeBrowserOS(goos) {
 	case "darwin", "linux":
 		return true
 	case "windows":
@@ -158,7 +164,7 @@ func SupportsOS(goos string, hasCapability func(string) bool) bool {
 // messages; other systems (macOS) keep the rest of the node status unchanged.
 func ClampStatus(goos string, b proto.Browser) proto.Browser {
 	b.Backend, b.ScreenPath = "", ""
-	if goos != "windows" {
+	if normalizeBrowserOS(goos) != "windows" {
 		return b
 	}
 	b.Desktop = clampWindowsDesktop(b.Desktop)
@@ -167,16 +173,20 @@ func ClampStatus(goos string, b proto.Browser) proto.Browser {
 }
 
 // SecretFillRefusal returns the refusal for an op:// browser_run when the browser backend or platform cannot fill
-// secrets, or "" when the existing secret-fill path is allowed. A Linux CDP browser keeps its established refusal;
-// Windows is refused with Windows-only recovery guidance.
-func SecretFillRefusal(b *proto.Browser, windows bool) string {
+// secrets, or "" only for macOS without an active CDP backend. A Linux CDP browser keeps its established refusal;
+// Windows is refused with Windows-only recovery guidance and other non-macOS platforms fail closed.
+func SecretFillRefusal(goos string, b *proto.Browser) string {
 	if b != nil && b.Backend == cdpBackend {
 		return linuxCDPSecretFillRefusal
 	}
-	if windows {
+	switch normalizeBrowserOS(goos) {
+	case "darwin":
+		return ""
+	case "windows":
 		return windowsSecretFillRefusal
+	default:
+		return linuxCDPSecretFillRefusal
 	}
-	return ""
 }
 
 func clampWindowsDesktop(state string) string {

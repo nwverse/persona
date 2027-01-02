@@ -273,18 +273,30 @@ func TestClampStatusKeepsMacNoteAndClampsFields(t *testing.T) {
 }
 
 func TestSecretFillRefusal(t *testing.T) {
-	if got := SecretFillRefusal(&proto.Browser{Backend: "cdp"}, false); got != linuxCDPSecretFillRefusal {
-		t.Fatalf("Linux CDP refusal = %q", got)
-	}
-	if got := SecretFillRefusal(&proto.Browser{Backend: "cdp"}, true); got != linuxCDPSecretFillRefusal {
-		t.Fatalf("CDP precedence refusal = %q", got)
-	}
-	for _, b := range []*proto.Browser{nil, {}, {Backend: "ego"}} {
-		if got := SecretFillRefusal(b, true); got != windowsSecretFillRefusal {
-			t.Fatalf("Windows refusal for %+v = %q", b, got)
+	for _, goos := range []string{"windows", "Windows", " WINDOWS ", "\tWiNdOwS\n"} {
+		for _, b := range []*proto.Browser{nil, {}, {Backend: "ego"}} {
+			if got := SecretFillRefusal(goos, b); got != windowsSecretFillRefusal {
+				t.Fatalf("Windows refusal for goos %q browser %+v = %q", goos, b, got)
+			}
 		}
-		if got := SecretFillRefusal(b, false); got != "" {
-			t.Fatalf("non-Windows non-CDP refusal for %+v = %q, want empty", b, got)
+	}
+	for _, goos := range []string{"darwin", " Darwin "} {
+		for _, b := range []*proto.Browser{nil, {}, {Backend: "ego"}} {
+			if got := SecretFillRefusal(goos, b); got != "" {
+				t.Fatalf("macOS refusal for goos %q browser %+v = %q, want empty", goos, b, got)
+			}
+		}
+	}
+	for _, goos := range []string{"linux", "", " ", "freebsd"} {
+		for _, b := range []*proto.Browser{nil, {}, {Backend: "ego"}} {
+			if got := SecretFillRefusal(goos, b); got != linuxCDPSecretFillRefusal {
+				t.Fatalf("other-platform refusal for goos %q browser %+v = %q", goos, b, got)
+			}
+		}
+	}
+	for _, goos := range []string{"windows", " Windows ", "darwin", "linux", ""} {
+		if got := SecretFillRefusal(goos, &proto.Browser{Backend: "cdp"}); got != linuxCDPSecretFillRefusal {
+			t.Fatalf("CDP precedence refusal for goos %q = %q", goos, got)
 		}
 	}
 	for _, forbidden := range []string{"Mac", "Screen Sharing", "VNC"} {
