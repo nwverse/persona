@@ -343,11 +343,19 @@ struct ChatLinesCacheTests {
         private(set) var held = 0
         /// The inputs that made each projection: the fields of the lines' key that had changed.
         private(set) var reasons: [[String]] = []
+        /// The model the newest reply's model line says was picked, in the last projection.
+        private(set) var picked: String?
         private var scrolled: ((ScrollPhase, ScrollPhase) -> Void)?
 
-        init(_ name: String, style: ChatStyle, items: [Item]) async throws {
+        /// `asked`: the model the session was asked to run.
+        init(_ name: String, style: ChatStyle, items: [Item], asked: String? = nil) async throws {
             key = SessionKey(group: "\(name)-\(UUID().uuidString)", machineID: "box", sessionID: "\(name)-\(UUID().uuidString)")
             let model = AppModel(stateFolder: FileManager.default.temporaryDirectory.appending(path: "chat-\(name)-\(UUID().uuidString)"))
+            if let asked {
+                let json = #"{"machine_id":"box","session_id":"\#(key.sessionID)","agent":"claude","state":"idle","cwd":"/tmp","#
+                    + #""updated_at":"2026-12-01T10:00:00Z","requested_model":"\#(asked)"}"#
+                model.applySessions([key.machineRef: [try JSON.decoder.decode(Session.self, from: Data(json.utf8))]])
+            }
             store = model.chat(key)
             store.stopCaching()
             store.merge(items, backlog: true, hasMore: false, authoritative: true)
@@ -361,6 +369,9 @@ struct ChatLinesCacheTests {
                 if !hit { self.projections.append(count) }
             }
             ChatScratch.debugLinesHeldObserver = { [weak self] key in if key == self?.key { self?.held += 1 } }
+            ChatScratch.debugLinesObserver = { [weak self] key, lines in
+                if key == self?.key { self?.picked = lines.last { $0.replyModel != nil }?.replyModel?.picked }
+            }
             ChatScratch.debugMissObserver = { [weak self] key, had, now in if key == self?.key { self?.reasons.append(Self.changed(had, now)) } }
             ChatScratch.debugScrollHandler = { [weak self] key, handler in if key == self?.key { self?.scrolled = handler } }
             window.rootViewController = UIHostingController(rootView: NavigationStack { ChatView(key: key, style: style) }.environment(model))
@@ -372,6 +383,7 @@ struct ChatLinesCacheTests {
         func close() {
             ChatScratch.debugLinesCacheObserver = nil
             ChatScratch.debugLinesHeldObserver = nil
+            ChatScratch.debugLinesObserver = nil
             ChatScratch.debugMissObserver = nil
             ChatScratch.debugScrollHandler = nil
             window.isHidden = true
@@ -460,6 +472,23 @@ struct ChatLinesCacheTests {
         page.store.tasks.started.insert("call-1")
         try await page.rest()
         #expect(page.projections.count == before + 1, "projected for \(page.reasons.dropFirst(before))")
+    }
+
+    /// A frozen chat that is projected all the same (the turn ended, a card came) keeps the newest reply's model line: taken
+    /// away, it moved what was being read by its height.
+    @Test(arguments: [ChatStyle.assistant, .dev])
+    func aFrozenChatKeepsItsModelLineWhenProjected(style: ChatStyle) async throws {
+        var items = conversation
+        items[items.count - 1].model = "claude-sonnet-5-5"
+        let page = try await Page("models", style: style, items: items, asked: "claude-opus-5-5")
+        defer { page.close() }
+        #expect(page.picked == "claude-opus-5-5", "the reply's model line names the model that was asked for")
+        try await page.finger(down: true)
+        let before = page.projections.count
+        page.store.tasks.started.insert("call-1") // any change that projects a frozen chat
+        try await page.rest()
+        #expect(page.projections.count == before + 1)
+        #expect(page.picked == "claude-opus-5-5", "projected while frozen, the line is as it was")
     }
 
     /// A message that arrives unsettles the feed until its rows are built, and `U7.LiveTimeline.project` moves the timeline's

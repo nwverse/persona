@@ -165,6 +165,30 @@ struct ChatView: View {
         var failedAt: [String: String] = [:]
         /// Where failed server-kept undelivered messages were drawn: the line each sat before (`ChatLines.placeFrozenUndelivered`).
         var undeliveredAt: [String: String] = [:]
+        /// What the session said of its models, and the mode changes drawn: the replies keep their model lines and the chat
+        /// its mode lines however it is projected meanwhile. Without them those lines went when the turn ended, and what was
+        /// being read moved by their height (#53195).
+        var models = ReplyModels()
+        var modes: [ChatScratch.ModeStamp] = []
+    }
+
+    /// What the session says of its models, for the newest reply's model line (`ModelChanges.markReplyModels`).
+    struct ReplyModels: Equatable {
+        var asked: String?
+        var agent: String?
+        var fallback: ModelRefusal?
+        var reported: [String: String]?
+    }
+
+    /// The session's models now.
+    var replyModelsNow: ReplyModels {
+        ReplyModels(asked: ModelNames.effectiveRequestedModel(session: session), agent: session?.agent,
+                    fallback: session?.modelFallback, reported: session?.reportedModels)
+    }
+
+    /// The mode changes this chat draws while nothing is held back.
+    var modeStampsNow: [ChatScratch.ModeStamp] {
+        shownModes(until: nil).map { ChatScratch.ModeStamp(kind: $0.kind, at: $0.at) }
     }
     /// The user dragged the list at least once: only then does reaching the top load older pages (a lazy stack may
     /// lay out the top row while settling at the bottom, which used to chain-load history on entry).
@@ -705,7 +729,8 @@ struct ChatView: View {
             modeStamps = []
         } else if let cut = frozenCut {
             let until = store.items[..<cut].last(where: { $0.ts != nil })?.ts ?? .distantPast
-            modeStamps = rawModes.compactMap { $0.at <= until ? ChatScratch.ModeStamp(kind: $0.kind, at: $0.at) : nil }
+            modeStamps = rawModes.map { ChatScratch.ModeStamp(kind: $0.kind, at: $0.at) }
+                .filter { $0.at <= until || frozen?.modes.contains($0) == true }
         } else {
             modeStamps = rawModes.map { ChatScratch.ModeStamp(kind: $0.kind, at: $0.at) }
         }
@@ -724,11 +749,8 @@ struct ChatView: View {
         let engineHistoryKey = ""
         let engineHistoryVersion = 0
         #endif
-        let liveModelState = !viewingBranchHistory && frozen == nil && viewing == nil
-        let askedModel = liveModelState ? ModelNames.effectiveRequestedModel(session: session) : nil
-        let replyModelAgent = liveModelState ? session?.agent : nil
-        let activeModelFallback = liveModelState ? session?.modelFallback : nil
-        let reportedModels = liveModelState ? session?.reportedModels : nil
+        let liveModelState = !viewingBranchHistory && viewing == nil
+        let models = liveModelState ? (frozen?.models ?? replyModelsNow) : ReplyModels()
         let transcript = ChatScratch.Transcript(store, frozenCut: frozenCut, usesPublishedBlocks: usesPublishedBlocks)
         let phoneProcess = phoneProcessActive
         #if os(iOS)
@@ -803,9 +825,9 @@ struct ChatView: View {
                                        botmuxMode: botmuxMode, botmuxSession: isBotmuxSession, branchStamp: branchStamp,
                                        collaborationRoles: model.collaborationRolesEnabled(for: shownKey),
                                        engineHistoryKey: engineHistoryKey, engineHistoryVersion: engineHistoryVersion,
-                                       askedModel: askedModel, replyModelAgent: replyModelAgent,
-                                       activeModelFallback: activeModelFallback,
-                                       reportedModels: reportedModels,
+                                       askedModel: models.asked, replyModelAgent: models.agent,
+                                       activeModelFallback: models.fallback,
+                                       reportedModels: models.reported,
                                        backgroundFoldStatesVersion: store.backgroundFoldStatesVersion,
                                        plansRevision: plansRevision,
                                        pendingInteractions: pendingInteractionStamps,
@@ -936,7 +958,8 @@ struct ChatView: View {
             allFeed = []
         }
         let feedEarliest = feedWindow.earliest
-        let modes: [APIClient.ModeChange] = modeStamps.isEmpty ? [] : shownModes(until: frozenCut == nil ? nil : items[..<cut].last(where: { $0.ts != nil })?.ts ?? .distantPast)
+        let modes: [APIClient.ModeChange] = modeStamps.isEmpty ? [] : shownModes(until: nil)
+            .filter { modeStamps.contains(ChatScratch.ModeStamp(kind: $0.kind, at: $0.at)) }
         var blocks = store.blocks
         if branchView != nil {
             blocks = ChatStore.rebuild(items, settled: nil).blocks
@@ -1161,6 +1184,7 @@ struct ChatView: View {
         }
         #if DEBUG
         ChatScratch.debugLinesCacheObserver?(shownKey, false, lines.count)
+        ChatScratch.debugLinesObserver?(shownKey, lines)
         #endif
         ChatTrace.shared.note(shownKey, ChatTrace.screen(lines, live: key.minimalReplies ? 0 : store.liveText.count,
                                                          streaming: key.streaming, running: key.live != nil,

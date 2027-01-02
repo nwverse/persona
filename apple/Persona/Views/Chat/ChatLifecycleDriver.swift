@@ -1434,6 +1434,8 @@ final class ChatScratch {
     @MainActor static var debugLinesCacheObserver: ((SessionKey, Bool, Int) -> Void)?
     /// The lines on screen were kept for a chat that froze (`holdDrawnLines`).
     @MainActor static var debugLinesHeldObserver: ((SessionKey) -> Void)?
+    /// The lines of each projection.
+    @MainActor static var debugLinesObserver: ((SessionKey, [ChatLine]) -> Void)?
     /// The key the lines had and the one they are projected for now.
     @MainActor static var debugMissObserver: ((SessionKey, LinesKey?, LinesKey) -> Void)?
     /// Hands over the page's `handleScrollPhaseChange`, so a test can scroll it as a finger does.

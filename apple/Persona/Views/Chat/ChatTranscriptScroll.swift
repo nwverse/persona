@@ -2443,7 +2443,8 @@ extension ChatView {
                                 text: drawsLive && liveShown ? store.liveText : "",
                                 minimalReplyProgress: showsMinimalReplyProgress,
                                 pending: Set(store.pending.map(ChatLines.frozenKey)), failedAt: ChatLines.failedLines(failed),
-                                undeliveredAt: ChatLines.failedUndeliveredLines(undeliveredFailed))
+                                undeliveredAt: ChatLines.failedUndeliveredLines(undeliveredFailed),
+                                models: replyModelsNow, modes: modeStampsNow)
             }
         }
         // Split the long dot-continuation tail into staged expressions (#21353, same split as #2971): a single
