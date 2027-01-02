@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(PersonaNavigationSchedules)
+import PersonaNavigationSchedules
+#endif
 import PersonaWire
 import SwiftUI
 import Testing
@@ -342,6 +345,139 @@ import Testing
             #expect(!bar.editing && bar.tabs.map(\.id) == ["assistant", "agents", "more"])
         }
     }
+
+    #if os(iOS) && canImport(PersonaNavigationSchedules)
+    @Test func phoneBarCatalogIgnoresSidebarEnabledWhileHonoringOmissionsPutAwayMessagesAndNoDuplicates() throws {
+        func card(_ id: String) -> MorePage.Card {
+            .init(id: id, title: id, symbol: Theme.Icon.inbox, color: Theme.Hue.orange, target: .route(.inbox))
+        }
+        let mainSource = ["home", "recordings", "published-pages", "inbox", "todos", "health", "p:notes/index"].map(card)
+        let awaySource = ["routines", "kb"].map(card)
+        let healthHome = SidebarNavigationCatalog.healthExtensionHome
+
+        // Empty or partial sidebar_enabled keeps every offered non-omitted built-in and extension page in More
+        // (unlike the pre-fix behavior where empty sidebar_enabled left only Agents and offered Meetings).
+        for enabled: Set<NavigationPageID> in [[], [SidebarNavigationCatalog.inbox]] {
+            let visible = MorePage.visibleCards(
+                main: mainSource, away: awaySource,
+                omitting: [], enabling: enabled,
+                healthExtensionBacked: true,
+                places: SidebarPlaceAvailability(showsLibrary: true, recordingRuns: false)
+            )
+            let built = PhoneBarCatalog.assembleCards(
+                visibleMain: visible.main, visibleAway: visible.away,
+                omitting: [], agentsWaiting: 2, showsMessages: false, messagesInMore: true
+            )
+            #expect(built.main.map(\.id) == [
+                "agents", "home", "recordings", "published-pages", "inbox", "todos", "health", "p:notes/index", "messages"
+            ])
+            #expect(built.away.map(\.id) == ["routines", "kb"])
+
+            // Pinned shortcuts move onto the bottom bar and never duplicate in More; Messages in More is not pinned.
+            let order = PhoneBarCatalog.resolveOrder(
+                saved: ["agents", healthHome.rawValue, "kb"],
+                main: built.main, away: built.away, showsMessages: false
+            )
+            #expect(order.visible == ["agents", "health", "kb"])
+            let catalog = PhoneBarCatalog(
+                scope: nil, main: built.main, away: built.away, initial: order,
+                assistant: card("assistant"), more: card("more")
+            )
+            let byID = Dictionary((built.main + built.away).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let display = catalog.project(draft: nil, lift: nil, slot: nil, byID: byID, query: "")
+            #expect(display.tabs.map(\.id) == ["assistant", "agents", "health", "kb", "more"])
+            #expect(!display.main.contains { $0.id == "agents" || $0.id == "health" })
+            #expect(!display.away.contains { $0.id == "kb" })
+            #expect(display.away.map(\.id) == ["routines"])
+            #expect(display.main.contains { $0.id == "messages" })
+        }
+
+        // Explicit sidebar_omitted (including route aliases published -> published-pages, p:health/home, agents, messages)
+        // and unavailable capabilities (recordings off) still remove entries from More and the bar.
+        let omitted: Set<NavigationPageID> = [
+            NavigationPageID(rawValue: "agents"),
+            NavigationPageID(rawValue: "published"),
+            NavigationPageID(rawValue: "messages"),
+            NavigationPageID(rawValue: "kb"),
+            healthHome
+        ]
+        let filtered = MorePage.visibleCards(
+            main: mainSource, away: awaySource,
+            omitting: omitted, enabling: [SidebarNavigationCatalog.inbox, healthHome],
+            healthExtensionBacked: true,
+            places: SidebarPlaceAvailability(showsLibrary: false, recordingRuns: false)
+        )
+        let builtFiltered = PhoneBarCatalog.assembleCards(
+            visibleMain: filtered.main, visibleAway: filtered.away,
+            omitting: omitted, showsMessages: false, messagesInMore: true
+        )
+        #expect(builtFiltered.main.map(\.id) == ["home", "inbox", "todos", "p:notes/index"])
+        #expect(builtFiltered.away.map(\.id) == ["routines"])
+
+        // When Messages is pinned to the tab bar (showsMessages: true), it stays on the bar and never duplicates in More.
+        let withPinnedMessages = PhoneBarCatalog.assembleCards(
+            visibleMain: filtered.main, visibleAway: filtered.away,
+            omitting: omitted, showsMessages: true, messagesInMore: false
+        )
+        let orderWithMessages = PhoneBarCatalog.resolveOrder(
+            saved: ["inbox"], main: withPinnedMessages.main, away: withPinnedMessages.away, showsMessages: true
+        )
+        #expect(orderWithMessages.visible == ["messages", "inbox"])
+        let pinnedCatalog = PhoneBarCatalog(
+            scope: nil, main: withPinnedMessages.main, away: withPinnedMessages.away, initial: orderWithMessages,
+            assistant: card("assistant"), more: card("more")
+        )
+        let pinnedByID = Dictionary((withPinnedMessages.main + withPinnedMessages.away).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let pinnedDisplay = pinnedCatalog.project(draft: nil, lift: nil, slot: nil, byID: pinnedByID, query: "")
+        #expect(pinnedDisplay.tabs.map(\.id) == ["assistant", "messages", "inbox", "more"])
+        #expect(!pinnedDisplay.main.contains { $0.id == "messages" || $0.id == "inbox" })
+
+        // Restoring an omitted page brings it back into More without requiring sidebar_enabled.
+        let restored = MorePage.visibleCards(
+            main: mainSource, away: awaySource,
+            omitting: [], enabling: [],
+            healthExtensionBacked: true,
+            places: SidebarPlaceAvailability(showsLibrary: true, recordingRuns: false)
+        )
+        let builtRestored = PhoneBarCatalog.assembleCards(
+            visibleMain: restored.main, visibleAway: restored.away,
+            omitting: [], showsMessages: false, messagesInMore: true
+        )
+        #expect(builtRestored.main.contains { $0.id == "agents" })
+        #expect(builtRestored.main.contains { $0.id == "published-pages" })
+        #expect(builtRestored.main.contains { $0.id == "health" })
+        #expect(builtRestored.main.contains { $0.id == "messages" })
+        #expect(builtRestored.away.contains { $0.id == "kb" })
+    }
+
+    @Test func phoneBarCatalogFollowsModelWithEmptySidebarEnabledAndKeepsSidebarDefaultHidden() throws {
+        try withPhone { model, _ in
+            let nav = SidebarNavigationController.shared
+            nav.bind(hub: nil)
+            defer { nav.bind(hub: nil) }
+            let bar = PhoneBarEditor()
+            let scope = try #require(model.phoneChatScope)
+            model.phoneChats.saveBar([], for: scope)
+            bar.follow(model)
+            defer { bar.stop() }
+            // With an isolated empty sidebar_enabled/sidebar_omitted state, Chats-first More includes Overview
+            // and standard built-in pages, not just Agent.
+            #expect(bar.main.contains { $0.id == "agents" })
+            #expect(bar.main.contains { $0.id == "home" })
+            #expect(bar.main.contains { $0.id == "inbox" })
+            #expect(bar.main.contains { $0.id == "kb" })
+            #expect(bar.main.contains { $0.id == "machines" })
+            // Sidebar default-hidden rule stays untouched for the same empty sidebar_enabled state.
+            let pages = SidebarNavigationCatalog.availablePages(
+                hasMessages: false, hasStarred: false, hasTodos: true, todosSplit: false,
+                hasPersonalTodos: false, hasHealth: false, extensionPages: []
+            )
+            #expect(SidebarNavigationCatalog.visiblePages(
+                pages, using: nav.confirmedArrangement, sidebarOmitted: [], sidebarEnabled: []
+            ).isEmpty)
+        }
+    }
+    #endif
 
     @Test func historySplitsPinnedCustomGroupsAndChatsWithSingleSlotUniqueness() throws {
         let main = try session("main")

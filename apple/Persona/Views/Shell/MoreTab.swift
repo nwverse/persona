@@ -100,10 +100,8 @@ struct MorePage: View {
             main: pages,
             away: catalog.away,
             omitting: nav.effectiveSidebarOmitted(features: model.hubFeatures),
-            enabling: nav.effectiveSidebarEnabled(features: model.hubFeatures),
             healthExtensionBacked: SidebarNavigationCatalog.hasHealthExtensionHomeSlot(in: ExtensionSlots.shared.pages),
             arrangement: nav.confirmedArrangement,
-            legacySidebar: nav.usesLegacySidebarVisibility(features: model.hubFeatures),
             places: .current
         )
         #else
@@ -370,10 +368,10 @@ struct MorePage: View {
     }
 
     #if os(iOS) && canImport(PersonaNavigationSchedules)
-    /// Apply place availability, v2 opt-in visibility (`sidebar_enabled`), and omissions (`sidebar_omitted`) to both
-    /// grids after resolving pins from the complete catalog. Optional sidebar cards (built-in and extension `p:`) stay
-    /// hidden unless explicitly enabled (and not omitted), while offered Meetings (`recordings`) stays visible unless
-    /// explicitly omitted (#13430, #15214, #48742).
+    /// Apply place availability and explicit omissions (`sidebar_omitted`) to both More grids after resolving pins from
+    /// the complete catalog. Mobile More already stows pages off the bottom bar, so it stays independent of the
+    /// sidebar's v2 default-hidden opt-in list (`sidebar_enabled`); explicit omissions (including route aliases and
+    /// Health `health` / `p:health/home` compatibility) and capability availability still apply (#50343).
     static func visibleCards(
         main: [Card],
         away: [Card],
@@ -385,11 +383,12 @@ struct MorePage: View {
         legacySidebar: Bool = false,
         places: SidebarPlaceAvailability = .allOffered
     ) -> (main: [Card], away: [Card]) {
+        _ = (enabled, legacySidebar)
         func included(_ card: Card) -> Bool {
             places.offers(card.id) && SidebarNavigationCatalog.showsEntry(
-                card.id, omitting: omitted, enabling: enabled,
+                card.id, omitting: omitted,
                 healthExtensionBacked: healthExtensionBacked, arrangement: arrangement,
-                placementRule: placementRule, legacySidebar: legacySidebar
+                placementRule: placementRule
             )
         }
         return (main.filter(included), away.filter(included))

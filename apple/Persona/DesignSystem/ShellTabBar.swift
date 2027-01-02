@@ -170,45 +170,99 @@ struct PhoneBarCatalog: Equatable {
     let assistant: Card
     let more: Card
 
+    init(
+        scope: PhoneChatResume.Scope?,
+        main: [Card],
+        away: [Card],
+        initial: PhoneBarOrder,
+        assistant: Card,
+        more: Card
+    ) {
+        self.scope = scope
+        self.main = main
+        self.away = away
+        self.initial = initial
+        self.assistant = assistant
+        self.more = more
+    }
+
     init(model: AppModel, showsMessages: Bool) {
         let nav = SidebarNavigationController.shared
         let source = MorePage.cards(model: model)
-        let enabled = nav.effectiveSidebarEnabled(features: model.hubFeatures)
         let omitted = nav.effectiveSidebarOmitted(features: model.hubFeatures)
         let cards = MorePage.visibleCards(
-            main: source.main, away: source.away, omitting: omitted, enabling: enabled,
+            main: source.main, away: source.away, omitting: omitted,
             healthExtensionBacked: SidebarNavigationCatalog.hasHealthExtensionHomeSlot(in: ExtensionSlots.shared.pages),
             arrangement: nav.confirmedArrangement,
-            legacySidebar: nav.usesLegacySidebarVisibility(features: model.hubFeatures),
             places: .current
         )
+        let spaceCards: [Card] = SpaceStore.shared.showsSidebar
+            ? SpaceStore.shared.sidebar.map { track in
+                Card(id: "space:" + track.slug, title: track.name, symbol: SpaceIcon.symbol(of: track),
+                     color: Theme.Hue.purple, target: .space(track.slug))
+            } + [Card(id: "new-space", title: String(localized: "New space"), symbol: Theme.Icon.add,
+                      color: Theme.Hue.purple, target: .space(nil))]
+            : []
+        let built = Self.assembleCards(
+            visibleMain: cards.main,
+            visibleAway: cards.away,
+            omitting: omitted,
+            agentsWaiting: model.agentsWaiting ?? 0,
+            spaceCards: spaceCards,
+            showsMessages: showsMessages,
+            messagesInMore: ShellTabBar.messagesPlacement(on: model) == .more
+        )
+        main = built.main
+        away = built.away
+        scope = model.phoneChats.scope
+        initial = Self.resolveOrder(
+            saved: model.phoneChats.bar ?? nav.tabs.pages.map(\.rawValue),
+            main: built.main,
+            away: built.away,
+            showsMessages: showsMessages
+        )
+        assistant = Card(id: "assistant", title: String(localized: "Chats"), symbol: Theme.Icon.conversation,
+                         color: .primary, count: model.badges.assistant ?? 0, needs: true, target: .shell(.assistant))
+        more = Card(id: "more", title: ShellTabBar.title(.more), symbol: Theme.Icon.topicGeneral,
+                    color: .primary, target: .shell(.more))
+    }
+
+    /// Pure assembly for Chats-first More & bar candidates: keeps Agents and More-placed Messages independent of
+    /// `sidebar_enabled` while still honoring explicit `sidebar_omitted` and preserving the existing card order (#50343).
+    static func assembleCards(
+        visibleMain: [Card],
+        visibleAway: [Card],
+        omitting omitted: Set<NavigationPageID>,
+        agentsWaiting: Int = 0,
+        spaceCards: [Card] = [],
+        showsMessages: Bool = false,
+        messagesInMore: Bool = false
+    ) -> (main: [Card], away: [Card]) {
         var pages: [Card] = []
-        if SidebarNavigationCatalog.showsEntry("agents", omitting: omitted, enabling: enabled) {
+        if SidebarNavigationCatalog.showsEntry("agents", omitting: omitted) {
             pages.append(Card(id: "agents", title: String(localized: "Agent"), symbol: Theme.Icon.terminal,
-                              color: Theme.Hue.indigo, count: model.agentsWaiting ?? 0, needs: true, target: .shell(.agents)))
+                              color: Theme.Hue.indigo, count: agentsWaiting, needs: true, target: .shell(.agents)))
         }
-        pages += cards.main
-        if SpaceStore.shared.showsSidebar {
-            for track in SpaceStore.shared.sidebar {
-                pages.append(Card(id: "space:" + track.slug, title: track.name, symbol: SpaceIcon.symbol(of: track),
-                                  color: Theme.Hue.purple, target: .space(track.slug)))
-            }
-            pages.append(Card(id: "new-space", title: String(localized: "New space"), symbol: Theme.Icon.add,
-                              color: Theme.Hue.purple, target: .space(nil)))
-        }
-        if showsMessages || (ShellTabBar.messagesPlacement(on: model) == .more
-            && SidebarNavigationCatalog.showsEntry("messages", omitting: omitted, enabling: enabled)) {
+        pages += visibleMain
+        pages += spaceCards
+        if showsMessages || (messagesInMore && SidebarNavigationCatalog.showsEntry("messages", omitting: omitted)) {
             pages.append(MorePage.messagesCard)
         }
-        main = pages
-        away = cards.away
-        scope = model.phoneChats.scope
-        var available = Set((pages + cards.away).map(\.id))
+        return (pages, visibleAway)
+    }
+
+    static func resolveOrder(
+        saved rawSaved: [String],
+        main: [Card],
+        away: [Card],
+        showsMessages: Bool
+    ) -> PhoneBarOrder {
+        var available = Set((main + away).map(\.id))
         available.remove("new-space")
         if !showsMessages { available.remove("messages") }
         // Saved Health pins may use either legacy `health` or extension `p:health/home`; show whichever card exists.
-        let rawSaved = model.phoneChats.bar ?? nav.tabs.pages.map(\.rawValue)
         let saved = rawSaved.map { id -> String in
+            #if canImport(PersonaNavigationSchedules)
             if id == SidebarNavigationCatalog.healthExtensionHome.rawValue,
                available.contains(SidebarNavigationCatalog.health.rawValue) {
                 return SidebarNavigationCatalog.health.rawValue
@@ -217,13 +271,10 @@ struct PhoneBarCatalog: Equatable {
                available.contains(SidebarNavigationCatalog.healthExtensionHome.rawValue) {
                 return SidebarNavigationCatalog.healthExtensionHome.rawValue
             }
+            #endif
             return id
         }
-        initial = PhoneBarOrder(saved, available: available, messages: showsMessages)
-        assistant = Card(id: "assistant", title: String(localized: "Chats"), symbol: Theme.Icon.conversation,
-                         color: .primary, count: model.badges.assistant ?? 0, needs: true, target: .shell(.assistant))
-        more = Card(id: "more", title: ShellTabBar.title(.more), symbol: Theme.Icon.topicGeneral,
-                    color: .primary, target: .shell(.more))
+        return PhoneBarOrder(saved, available: available, messages: showsMessages)
     }
 }
 

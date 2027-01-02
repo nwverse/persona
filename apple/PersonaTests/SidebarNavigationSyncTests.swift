@@ -246,15 +246,17 @@ import Testing
         #expect(!SidebarNavigationCatalog.showsEntry("settings", omitting: omitted, enabling: enabled))
         #expect(!SidebarNavigationCatalog.showsEntry("settings", omitting: [], enabling: []))
         #expect(SidebarNavigationCatalog.showsEntry("settings", omitting: [], enabling: [SidebarNavigationCatalog.settings]))
-        // Extension pages (`p:*`) are default-hidden under v2 until explicitly listed in sidebar_enabled.
+        // Mobile More already stows pages off the tab bar: it ignores sidebar_enabled and only excludes explicit
+        // sidebar_omitted (including route aliases such as published -> published-pages), while sidebar still honors v2.
         let more = MorePage.visibleCards(main: main, away: ["routines", "kb"].map(card), omitting: omitted, enabling: enabled)
-        #expect(more.main.map(\.id) == ["todos"])
+        #expect(more.main.map(\.id) == ["todos", "p:notes/index"])
         #expect(more.away.map(\.id) == ["kb"])
-        let moreWithExt = MorePage.visibleCards(
+        let moreWithEmptyEnabled = MorePage.visibleCards(
             main: main, away: ["routines", "kb"].map(card),
-            omitting: omitted, enabling: enabled.union([NavigationPageID(rawValue: "p:notes/index")])
+            omitting: omitted, enabling: []
         )
-        #expect(moreWithExt.main.map(\.id) == ["todos", "p:notes/index"])
+        #expect(moreWithEmptyEnabled.main.map(\.id) == ["todos", "p:notes/index"])
+        #expect(moreWithEmptyEnabled.away.map(\.id) == ["kb"])
         let moreWithOmittedExt = MorePage.visibleCards(
             main: main, away: ["routines", "kb"].map(card),
             omitting: omitted.union([NavigationPageID(rawValue: "p:notes/index")]),
@@ -700,7 +702,8 @@ import Testing
         let mainCards = ["home", "recordings", "published-pages", "terminal", "inbox", "todos", "p:markets/watchlist"].map(card)
         let awayCards = ["routines", "kb"].map(card)
 
-        // 1. Hub grants `module.recording` and `sidebar_enabled` is empty/unset: Meetings visible in sidebar, More, and EditorPages.
+        // 1. Hub grants `module.recording` and `sidebar_enabled` is empty/unset: Meetings visible in sidebar, More, and EditorPages;
+        //    mobile More also keeps all other offered non-omitted built-in and extension cards visible (#50343).
         let grantedAllowance = RecordingAllowance(hub: HubModules(hello: ["modules", "module.recording"]))
         #expect(grantedAllowance.offersWrites)
         let grantedPlaces = SidebarPlaceAvailability(showsLibrary: grantedAllowance.offersWrites, recordingRuns: false)
@@ -711,16 +714,15 @@ import Testing
                 main: mainCards, away: awayCards, omitting: [], enabling: [],
                 legacySidebar: legacy, places: grantedPlaces
             )
-            let expectedMain = legacy ? ["recordings", "p:markets/watchlist"] : ["recordings"]
-            #expect(more.main.map(\.id) == expectedMain)
-            #expect(more.away.isEmpty)
+            #expect(more.main.map(\.id) == mainCards.map(\.id))
+            #expect(more.away.map(\.id) == awayCards.map(\.id))
             let editor = SidebarNavigationCatalog.EditorPages(
                 catalog, arrangement: NavigationArrangement(), omitted: [], enabled: [],
                 places: grantedPlaces, legacySidebar: legacy
             )
             #expect(editor.pages.contains { $0.id == recordings })
             #expect(!editor.hidden.contains { $0.id == recordings })
-            // Other built-in pages remain default-hidden under both v2 and legacy paths.
+            // Other built-in pages remain default-hidden in the sidebar under both v2 and legacy paths.
             for builtIn in ["home", "inbox", "todos", "routines", "kb", "machines", "published", "terminal", "settings"] {
                 #expect(!SidebarNavigationCatalog.showsEntry(builtIn, omitting: [], enabling: [], legacySidebar: legacy))
             }
@@ -734,7 +736,8 @@ import Testing
         let moreWithHistory = MorePage.visibleCards(
             main: mainCards, away: awayCards, omitting: [], enabling: [], places: localHistoryPlaces
         )
-        #expect(moreWithHistory.main.map(\.id) == ["recordings"])
+        #expect(moreWithHistory.main.map(\.id) == mainCards.map(\.id))
+        #expect(moreWithHistory.away.map(\.id) == awayCards.map(\.id))
 
         // 3. No grant and empty library, but a recording is actively running: Meetings stays reachable to stop and save.
         let runningPlaces = SidebarPlaceAvailability(showsLibrary: false, recordingRuns: true)
@@ -742,7 +745,8 @@ import Testing
         let moreWhileRunning = MorePage.visibleCards(
             main: mainCards, away: awayCards, omitting: [], enabling: [], places: runningPlaces
         )
-        #expect(moreWhileRunning.main.map(\.id) == ["recordings"])
+        #expect(moreWhileRunning.main.map(\.id) == mainCards.map(\.id))
+        #expect(moreWhileRunning.away.map(\.id) == awayCards.map(\.id))
         let editorWhileRunning = SidebarNavigationCatalog.EditorPages(
             catalog, arrangement: NavigationArrangement(), omitted: [], enabled: [], places: runningPlaces
         )
@@ -1326,14 +1330,14 @@ import Testing
             ).main.map(\.id)
         }
 
-        // Installed Health extension stays hidden when sidebar_enabled lacks p:health/home,
-        // even if pages.shown contains p:health/home.
+        // Installed Health extension stays hidden in the sidebar when sidebar_enabled lacks p:health/home
+        // (even if pages.shown contains p:health/home), while mobile More keeps it reachable unless omitted (#50343).
         #expect(!visibleHealth())
-        #expect(moreIDs().isEmpty)
+        #expect(moreIDs() == [health.rawValue])
         state.shown = [healthHomeID.rawValue]
         await controller.refresh()?.value
         #expect(!visibleHealth())
-        #expect(moreIDs().isEmpty)
+        #expect(moreIDs() == [health.rawValue])
 
         // Enabling p:health/home shows Health in both sidebar and More.
         state.enabled.insert(healthHomeID.rawValue)
@@ -1581,7 +1585,7 @@ import Testing
         )
         #expect(MorePage.visibleCards(
             main: [card], away: [], omitting: [], enabling: [], healthExtensionBacked: true
-        ).main.isEmpty)
+        ).main.map(\.id) == [health.rawValue])
         #expect(MorePage.visibleCards(
             main: [card], away: [], omitting: [healthHomeID], enabling: [healthHomeID], healthExtensionBacked: true
         ).main.isEmpty)
@@ -1898,16 +1902,17 @@ import Testing
             } else {
                 notOmitted = true
             }
-            let included = notOmitted && (enabled.contains(home) || enabled.contains(health))
+            let sidebarIncluded = notOmitted && (enabled.contains(home) || enabled.contains(health))
             let visibilityHidden = hidden.contains(home)
                 || (!shown.contains(home) && hidden.contains(health))
-            let more = !included ? "none" : (visibilityHidden ? "away" : "main")
-            return (included && !visibilityHidden, more)
+            let more = !notOmitted ? "none" : (visibilityHidden ? "away" : "main")
+            return (sidebarIncluded && !visibilityHidden, more)
         }
-        let included = !omitted.contains(health) && enabled.contains(health)
+        let notOmitted = !omitted.contains(health)
+        let sidebarIncluded = notOmitted && enabled.contains(health)
         let visibilityHidden = hidden.contains(health)
-        let more = !included ? "none" : (visibilityHidden ? "away" : "main")
-        return (included && !visibilityHidden, more)
+        let more = !notOmitted ? "none" : (visibilityHidden ? "away" : "main")
+        return (sidebarIncluded && !visibilityHidden, more)
     }
 
     @Test func healthExtensionPlacementMatchesWebSpecAcrossSeededMatrix() throws {
