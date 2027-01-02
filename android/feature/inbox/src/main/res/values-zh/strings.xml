@@ -310,6 +310,18 @@
     <string name="inbox_suggestion_say_hint">比如：别这么回，先问时间</string>
     <string name="inbox_suggestion_say_send">告诉 AI</string>
     <string name="inbox_suggestion_stale">建议已更新</string>
+    <string name="inbox_suggestion_attempt_sending">正在发送回复…</string>
+    <string name="inbox_suggestion_attempt_sending_hint">该回复正在发送中，请等待结果后再试。</string>
+    <string name="inbox_suggestion_attempt_uncertain">无法确认是否已送达</string>
+    <string name="inbox_suggestion_attempt_uncertain_hint">请先到原会话确认，避免重复发送。</string>
+    <string name="inbox_suggestion_attempt_failed">回复未发送</string>
+    <string name="inbox_suggestion_attempt_retry_hint">重试会发送上次确认的同一条回复。</string>
+    <string name="inbox_suggestion_attempt_failed_hint">请在收件箱或原会话查看需要处理的问题。</string>
+    <string name="inbox_suggestion_attempt_target_changed_hint">会话有新消息，原回复建议已过期，请先查看或重新起草。</string>
+    <plurals name="inbox_suggestion_attempt_retry_after">
+        <item quantity="other">来源建议在 %1$d 秒后重试。</item>
+    </plurals>
+    <string name="inbox_suggestion_attempt_sent">已以你的名义回复</string>
     <string name="inbox_event_recap">总结</string>
     <string name="inbox_event_chain">处理时间线</string>
     <string name="inbox_event_chain_all">展开全部（%1$d）</string>

@@ -310,6 +310,18 @@
     <string name="inbox_suggestion_say_hint">例：この返信はやめて、先に時間を確認して</string>
     <string name="inbox_suggestion_say_send">AIに伝える</string>
     <string name="inbox_suggestion_stale">提案が更新されました</string>
+    <string name="inbox_suggestion_attempt_sending">返信を送信中…</string>
+    <string name="inbox_suggestion_attempt_sending_hint">返信を送信しています。結果が出るまでお待ちください。</string>
+    <string name="inbox_suggestion_attempt_uncertain">送信を確認できません</string>
+    <string name="inbox_suggestion_attempt_uncertain_hint">重複送信を避けるため、再送信する前に元の会話を確認してください。</string>
+    <string name="inbox_suggestion_attempt_failed">返信は送信されませんでした</string>
+    <string name="inbox_suggestion_attempt_retry_hint">再試行すると、前に確認した同じ返信を送信します。</string>
+    <string name="inbox_suggestion_attempt_failed_hint">受信箱または元の会話で、対応が必要な内容を確認してください。</string>
+    <string name="inbox_suggestion_attempt_target_changed_hint">会話に新しいメッセージが届きました。送信する前に内容を確認し、下書きを作り直してください。</string>
+    <plurals name="inbox_suggestion_attempt_retry_after">
+        <item quantity="other">送信元は %1$d 秒後の再試行を推奨しています。</item>
+    </plurals>
+    <string name="inbox_suggestion_attempt_sent">あなたとして返信しました</string>
     <string name="inbox_event_recap">まとめ</string>
     <string name="inbox_event_chain">処理の流れ</string>
     <string name="inbox_event_chain_all">すべて表示（%1$d）</string>

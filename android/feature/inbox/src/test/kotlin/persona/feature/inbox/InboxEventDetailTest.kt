@@ -24,6 +24,7 @@ import persona.core.contracts.InboxChainLink
 import persona.core.contracts.InboxEventFields
 import persona.core.contracts.InboxHandling
 import persona.core.contracts.InboxSuggestion
+import persona.core.contracts.InboxSuggestionAttempt
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.InboxEntry
@@ -482,5 +483,569 @@ class InboxEventDetailTest {
         rule.onNodeWithText("The result is unconfirmed. Check in the session.", useUnmergedTree = true).assertDoesNotExist()
         rule.onNodeWithText("Undo").performClick()
         rule.waitForIdle()
+    }
+
+    private fun replyRecord(
+        version: Long = 2L,
+        text: String = "Original draft",
+        attempts: List<InboxSuggestionAttempt> = emptyList(),
+    ): InboxRecord {
+        val event = InboxEventFields(
+            status = "action",
+            now = "confirm_reply",
+            handling = InboxHandling(state = "done"),
+            suggestion = InboxSuggestion(version = version, kind = "reply", text = text),
+            recap = "Needs reply",
+            suggestionAttempts = attempts,
+        )
+        return InboxRecord(
+            InboxItem(
+                "reply-1",
+                kind = "group",
+                title = "Reply event",
+                sender = "Alex",
+                preview = "Please confirm",
+                summary = "Summary",
+                status = "action",
+            ),
+            source = "chat",
+            sourceLabel = "Team chat",
+            event = event,
+        )
+    }
+
+    @Test fun sendingAndUnknownAttemptsLockSendAndShowFrozenText() {
+        val sending = replyRecord(
+            attempts = listOf(
+                InboxSuggestionAttempt(
+                    version = 2L,
+                    status = "sending",
+                    retryable = false,
+                    text = "Frozen edited reply",
+                    at = "2026-11-18T13:00:00Z",
+                ),
+            ),
+        )
+        val repo = SuggestionRepo(sending)
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, darkTheme = false, reduceMotion = true) {
+                Box { InboxEventScreen(repo, InboxEventRoute("reply-1"), navigator) }
+            }
+        }
+        rule.onNodeWithText("Sending reply…", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Frozen edited reply", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Original draft", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("This reply is being sent. Wait for its result before trying again.", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Send", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Edit", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Reject", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Retry", useUnmergedTree = true).assertDoesNotExist()
+
+        repo.snapshot.value = InboxSnapshot(
+            records = listOf(
+                replyRecord(
+                    attempts = listOf(
+                        InboxSuggestionAttempt(
+                            version = 2L,
+                            status = "unknown",
+                            retryable = false,
+                            code = "assistant_in_doubt",
+                            text = "Frozen edited reply",
+                            at = "2026-11-18T13:01:00Z",
+                        ),
+                    ),
+                ),
+            ),
+        )
+        rule.waitForIdle()
+        rule.onNodeWithText("Delivery not confirmed", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Frozen edited reply", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Check the source before sending again to avoid a duplicate reply.", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Send", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Retry", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    @Test fun retryableFailedEditedAttemptShowsFrozenTextAndRetriesWithEditedPayloadAndStableClientId() {
+        val repo = SuggestionRepo(replyRecord(version = 2L, text = "Original draft"))
+        var calls = 0
+        repo.onSuggestion = { req ->
+            calls++
+            if (calls <= 2) {
+                repo.snapshot.value = InboxSnapshot(
+                    records = listOf(
+                        replyRecord(
+                            version = 2L,
+                            text = "Original draft",
+                            attempts = listOf(
+                                InboxSuggestionAttempt(
+                                    version = 2L,
+                                    status = "failed",
+                                    retryable = true,
+                                    code = "inbox_send_rate_limited",
+                                    text = req.text ?: "Original draft",
+                                    at = "2026-11-18T13:00:00Z",
+                                    retryAfter = 5,
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+                throw HubFailure(
+                    HubError.RateLimited,
+                    "rate limited",
+                    status = 429,
+                    code = "inbox_send_rate_limited",
+                    retryable = true,
+                    delivered = "none",
+                    retryAfterSeconds = 5,
+                )
+            }
+            repo.snapshot.value = InboxSnapshot(
+                records = listOf(
+                    replyRecord(
+                        version = 2L,
+                        text = "Original draft",
+                        attempts = listOf(
+                            InboxSuggestionAttempt(
+                                version = 2L,
+                                status = "sent",
+                                retryable = false,
+                                text = req.text ?: "Original draft",
+                                at = "2026-11-18T13:01:00Z",
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            SuggestionOutcome.Done
+        }
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, darkTheme = false, reduceMotion = true) {
+                Box { InboxEventScreen(repo, InboxEventRoute("reply-1"), navigator) }
+            }
+        }
+
+        // Edit the suggestion and confirm; server records a retryable failure with the edited text.
+        rule.onNodeWithText("Edit").performClick()
+        rule.waitForIdle()
+        rule.onNode(hasSetTextAction() and hasText("Original draft")).performTextReplacement("Edited final reply")
+        rule.onNode(hasText("Send") and hasClickAction() and hasAnyAncestor(isDialog())).performClick()
+        rule.waitForIdle()
+
+        assertEquals(1, repo.requests.size)
+        assertEquals("Edited final reply", repo.requests[0].text)
+        // Editor closes; card displays frozen edited text (not Original draft) with Retry only.
+        rule.onNodeWithText("Reply not sent", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Edited final reply", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Original draft", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Retry sends the same reply you confirmed before. The source suggests retrying after 5 seconds.", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Send", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Edit", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Reject", useUnmergedTree = true).assertDoesNotExist()
+
+        // First retry (fails retryably again): sends the exact edited text and preserves clientId.
+        rule.onNodeWithText("Retry").performClick()
+        rule.waitForIdle()
+        assertEquals(2, repo.requests.size)
+        assertEquals("Edited final reply", repo.requests[1].text)
+        assertEquals(repo.requests[0].clientId, repo.requests[1].clientId)
+
+        // Second retry succeeds: still sends the exact edited text with the same clientId and transitions to sent.
+        rule.onNodeWithText("Retry").performClick()
+        rule.waitForIdle()
+        assertEquals(3, repo.requests.size)
+        assertEquals("Edited final reply", repo.requests[2].text)
+        assertEquals(repo.requests[0].clientId, repo.requests[2].clientId)
+        rule.onNodeWithText("Replied as you", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Retry", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Send", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    @Test fun nonRetryableFailedAndUncertainRetryLockCardWithoutRetry() {
+        val repo = SuggestionRepo(
+            replyRecord(
+                version = 2L,
+                text = "Original draft",
+                attempts = listOf(
+                    InboxSuggestionAttempt(
+                        version = 2L,
+                        status = "failed",
+                        retryable = false,
+                        text = "Blocked reply",
+                        at = "2026-11-18T13:00:00Z",
+                    ),
+                ),
+            ),
+        )
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, darkTheme = false, reduceMotion = true) {
+                Box { InboxEventScreen(repo, InboxEventRoute("reply-1"), navigator) }
+            }
+        }
+        rule.onNodeWithText("Reply not sent", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Blocked reply", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Open the Inbox or the source to see what needs attention.", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Retry", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Send", useUnmergedTree = true).assertDoesNotExist()
+
+        // Retryable failed attempt whose Retry response is lost (uncertain) locks locally without Retry.
+        repo.snapshot.value = InboxSnapshot(
+            records = listOf(
+                replyRecord(
+                    version = 2L,
+                    text = "Original draft",
+                    attempts = listOf(
+                        InboxSuggestionAttempt(
+                            version = 2L,
+                            status = "failed",
+                            retryable = true,
+                            text = "Edited reply",
+                            at = "2026-11-18T13:00:00Z",
+                        ),
+                    ),
+                ),
+            ),
+        )
+        rule.waitForIdle()
+        repo.onSuggestion = {
+            throw HubFailure(HubError.Timeout, "timeout", delivered = "unknown", retryable = false)
+        }
+        rule.onNodeWithText("Retry").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Delivery not confirmed", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Edited reply", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Retry", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Send", useUnmergedTree = true).assertDoesNotExist()
+
+        // A newer suggestion version (v3) is unaffected by v2's attempt.
+        repo.snapshot.value = InboxSnapshot(
+            records = listOf(
+                replyRecord(
+                    version = 3L,
+                    text = "Fresh v3 reply",
+                    attempts = listOf(
+                        InboxSuggestionAttempt(version = 2L, status = "unknown", retryable = false, text = "Edited reply"),
+                    ),
+                ),
+            ),
+        )
+        rule.waitForIdle()
+        rule.onNodeWithText("Fresh v3 reply", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Send", useUnmergedTree = true).assertExists()
+    }
+
+    @Test fun initialUncertainFailureUnlocksWhenServerPushesNewFailedAttempt() {
+        val repo = SuggestionRepo(replyRecord(version = 2L, text = "Original draft"))
+        repo.onSuggestion = {
+            throw HubFailure(HubError.Timeout, "timeout", delivered = "unknown", retryable = false)
+        }
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, darkTheme = false, reduceMotion = true) {
+                Box { InboxEventScreen(repo, InboxEventRoute("reply-1"), navigator) }
+            }
+        }
+
+        // Initial confirm loses response -> locks locally as Delivery not confirmed.
+        rule.onNodeWithText("Send").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Delivery not confirmed", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Send", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Retry", useUnmergedTree = true).assertDoesNotExist()
+
+        // Hub subsequently persists and pushes a retryable failed receipt -> clears local lock and restores Retry.
+        repo.snapshot.value = InboxSnapshot(
+            records = listOf(
+                replyRecord(
+                    version = 2L,
+                    text = "Original draft",
+                    attempts = listOf(
+                        InboxSuggestionAttempt(
+                            version = 2L,
+                            status = "failed",
+                            retryable = true,
+                            code = "inbox_send_rate_limited",
+                            text = "Original draft",
+                            at = "2026-11-18T13:01:00Z",
+                        ),
+                    ),
+                ),
+            ),
+        )
+        rule.waitForIdle()
+        rule.onNodeWithText("Delivery not confirmed", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Reply not sent", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Retry", useUnmergedTree = true).assertExists()
+    }
+
+    @Test fun retryUncertainFailureStaysLockedOnSameFailedAndUnlocksOnNewerFailed() {
+        val oldFailed = InboxSuggestionAttempt(
+            version = 2L,
+            status = "failed",
+            retryable = true,
+            code = "inbox_send_rate_limited",
+            text = "Edited reply",
+            at = "2026-11-18T13:00:00Z",
+        )
+        val repo = SuggestionRepo(replyRecord(version = 2L, text = "Original draft", attempts = listOf(oldFailed)))
+        repo.onSuggestion = {
+            throw HubFailure(HubError.Timeout, "retry lost", delivered = "unknown", retryable = false)
+        }
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, darkTheme = false, reduceMotion = true) {
+                Box { InboxEventScreen(repo, InboxEventRoute("reply-1"), navigator) }
+            }
+        }
+
+        // Retrying an existing failed receipt loses response -> locks locally.
+        rule.onNodeWithText("Retry").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Delivery not confirmed", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Retry", useUnmergedTree = true).assertDoesNotExist()
+
+        // Re-receiving the exact same stale failed receipt (same at/fields) must NOT unlock.
+        repo.snapshot.value = InboxSnapshot(
+            records = listOf(
+                replyRecord(version = 2L, text = "Original draft", attempts = listOf(oldFailed.copy())).let {
+                    it.copy(event = it.event.copy(recap = "Unrelated recap refresh"))
+                },
+            ),
+        )
+        rule.waitForIdle()
+        rule.onNodeWithText("Delivery not confirmed", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Retry", useUnmergedTree = true).assertDoesNotExist()
+
+        // Receiving a newly persisted failed receipt (updated at) supersedes the baseline and unlocks Retry.
+        val newerFailed = oldFailed.copy(at = "2026-11-18T13:01:00Z", retryAfter = 10)
+        repo.snapshot.value = InboxSnapshot(
+            records = listOf(replyRecord(version = 2L, text = "Original draft", attempts = listOf(newerFailed))),
+        )
+        rule.waitForIdle()
+        rule.onNodeWithText("Delivery not confirmed", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Reply not sent", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Edited reply", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Retry", useUnmergedTree = true).assertExists()
+    }
+
+    @Test fun localUncertainLockSurvivesItemSwitchAndRemount() {
+        val first = replyRecord(version = 2L, text = "First reply")
+        val second = replyRecord(version = 1L, text = "Second reply").let {
+            it.copy(item = it.item.copy(id = "reply-2", title = "Second event"))
+        }
+        val repo = SuggestionRepo(first)
+        repo.snapshot.value = InboxSnapshot(records = listOf(first, second))
+        repo.onSuggestion = {
+            throw HubFailure(HubError.Protocol, "response body exceeded limit")
+        }
+        var activeItemId by mutableStateOf("reply-1")
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, darkTheme = false, reduceMotion = true) {
+                Box { InboxEventScreen(repo, InboxEventRoute(activeItemId), navigator) }
+            }
+        }
+
+        // Confirming reply-1 hits a 2xx decode/Protocol failure -> locks locally.
+        rule.onNodeWithText("Send").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Delivery not confirmed", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Send", useUnmergedTree = true).assertDoesNotExist()
+
+        // Switch away to reply-2 (unmounting reply-1's card) and switch back to reply-1.
+        activeItemId = "reply-2"
+        rule.waitForIdle()
+        rule.onNodeWithText("Second reply", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Send", useUnmergedTree = true).assertExists()
+
+        activeItemId = "reply-1"
+        rule.waitForIdle()
+        // Lock must survive switching items / remounting the card.
+        rule.onNodeWithText("Delivery not confirmed", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("First reply", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Send", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Retry", useUnmergedTree = true).assertDoesNotExist()
+
+        // Once hub pushes a retryable failed receipt, the persisted lock clears.
+        repo.snapshot.value = InboxSnapshot(
+            records = listOf(
+                replyRecord(
+                    version = 2L,
+                    text = "First reply",
+                    attempts = listOf(
+                        InboxSuggestionAttempt(
+                            version = 2L,
+                            status = "failed",
+                            retryable = true,
+                            text = "First reply",
+                            at = "2026-11-18T13:02:00Z",
+                        ),
+                    ),
+                ),
+                second,
+            ),
+        )
+        rule.waitForIdle()
+        rule.onNodeWithText("Reply not sent", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Retry", useUnmergedTree = true).assertExists()
+    }
+
+    @Test fun pinnedManagerItemKeepsLocalUncertainLockAcrossLeaveAndReenter() {
+        val managerItemId = InboxItemKey.of("reply-mgr", "m-2")
+        val managerRecord = replyRecord(version = 2L, text = "Manager reply").let {
+            it.copy(
+                item = it.item.copy(id = managerItemId, title = "Manager event"),
+                manager = "m-2",
+            )
+        }
+        val defaultRecord = replyRecord(version = 2L, text = "Default reply").let {
+            it.copy(
+                item = it.item.copy(id = "reply-mgr", title = "Default event"),
+                manager = "assistant",
+            )
+        }
+        val repo = SuggestionRepo(managerRecord)
+        repo.snapshot.value = InboxSnapshot(records = listOf(managerRecord, defaultRecord))
+        repo.onSuggestion = {
+            throw HubFailure(HubError.Timeout, "lost response", delivered = "unknown", retryable = false)
+        }
+        var mounted by mutableStateOf(true)
+        var routeId by mutableStateOf(managerItemId)
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, darkTheme = false, reduceMotion = true) {
+                Box {
+                    if (mounted) {
+                        val pinned = pinnedForItem(repo, routeId)
+                        InboxEventScreen(pinned, InboxEventRoute(routeId), navigator)
+                    }
+                }
+            }
+        }
+
+        // Send on manager-stamped item via pinnedForItem -> uncertain failure locks locally.
+        rule.onNodeWithText("Send").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Delivery not confirmed", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Send", useUnmergedTree = true).assertDoesNotExist()
+
+        // Completely unmount InboxEventScreen, then re-enter so pinnedForItem creates a brand new PinnedInboxRepository.
+        mounted = false
+        rule.waitForIdle()
+        mounted = true
+        rule.waitForIdle()
+        rule.onNodeWithText("Delivery not confirmed", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Manager reply", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Send", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Retry", useUnmergedTree = true).assertDoesNotExist()
+
+        // Default manager item with the same hub id must NOT be locked by m-2's lock.
+        routeId = "reply-mgr"
+        rule.waitForIdle()
+        rule.onNodeWithText("Default reply", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Send", useUnmergedTree = true).assertExists()
+    }
+
+    @Test fun leavingScreenMidFlightKeepsReplyLockedUntilResolved() {
+        val repo = SuggestionRepo(replyRecord(version = 2L, text = "In-flight reply"))
+        val gate = CompletableDeferred<SuggestionOutcome>()
+        repo.onSuggestion = { gate.await() }
+        var mounted by mutableStateOf(true)
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, darkTheme = false, reduceMotion = true) {
+                Box {
+                    if (mounted) {
+                        InboxEventScreen(repo, InboxEventRoute("reply-1"), navigator)
+                    }
+                }
+            }
+        }
+
+        // Start sending, then leave the detail screen before the request settles (cancelling the page scope).
+        rule.onNodeWithText("Send").performClick()
+        rule.waitForIdle()
+        assertEquals(1, repo.requests.size)
+
+        mounted = false
+        rule.waitForIdle()
+
+        // Re-enter while still in flight: card must remain locked and cannot offer Send again.
+        mounted = true
+        rule.waitForIdle()
+        rule.onNodeWithText("Send", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Retry", useUnmergedTree = true).assertDoesNotExist()
+
+        // Request subsequently fails with lost response: transitions to Delivery not confirmed and stays locked.
+        gate.completeExceptionally(HubFailure(HubError.Timeout, "lost response", delivered = "unknown", retryable = false))
+        rule.waitForIdle()
+        rule.onNodeWithText("Delivery not confirmed", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("In-flight reply", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Send", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Retry", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    @Test fun replyTargetChangedKeepsSendLockedWhileAllowingRejectAndRedraftInstruction() {
+        val targetChangedAttempt = InboxSuggestionAttempt(
+            version = 2L,
+            status = "failed",
+            retryable = false,
+            code = "reply_target_changed",
+            text = "Edited draft before conflict",
+            at = "2026-11-18T13:00:00Z",
+        )
+        val repo = SuggestionRepo(
+            replyRecord(version = 2L, text = "Original draft", attempts = listOf(targetChangedAttempt)),
+        )
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, darkTheme = false, reduceMotion = true) {
+                Box { InboxEventScreen(repo, InboxEventRoute("reply-1"), navigator) }
+            }
+        }
+
+        // Direct Send and Retry remain hidden; frozen draft and target-changed guidance are shown.
+        rule.onNodeWithText("Reply not sent", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Edited draft before conflict", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Original draft", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText(
+            "New messages arrived in this conversation. Review them and update the draft before sending.",
+            useUnmergedTree = true,
+        ).assertExists()
+        rule.onNodeWithText("Send", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Retry", useUnmergedTree = true).assertDoesNotExist()
+
+        // Recovery via "Tell the AI" opens the sheet without a Send button and submits SuggestionAction.Instruct.
+        rule.onNodeWithText("Tell the AI").performClick()
+        rule.waitForIdle()
+        rule.onNode(hasText("Send") and hasAnyAncestor(isDialog())).assertDoesNotExist()
+        rule.onNode(hasSetTextAction() and hasAnyAncestor(isDialog())).performTextReplacement("Update with latest messages")
+        rule.onNode(hasText("Tell AI") and hasClickAction() and hasAnyAncestor(isDialog())).performClick()
+        rule.waitForIdle()
+        assertEquals(1, repo.requests.size)
+        assertEquals(2L, repo.requests[0].version)
+        assertEquals(SuggestionAction.Instruct, repo.requests[0].action)
+        assertEquals("Update with latest messages", repo.requests[0].text)
+
+        // Recovery via "Reject" dismisses the outdated draft via SuggestionAction.Reject.
+        rule.onNodeWithText("Reject").performClick()
+        rule.waitForIdle()
+        assertEquals(2, repo.requests.size)
+        assertEquals(2L, repo.requests[1].version)
+        assertEquals(SuggestionAction.Reject, repo.requests[1].action)
+        assertEquals(null, repo.requests[1].text)
+
+        // Ordinary non-retryable terminal failure stays locked with no recovery actions.
+        repo.snapshot.value = InboxSnapshot(
+            records = listOf(
+                replyRecord(
+                    version = 2L,
+                    text = "Original draft",
+                    attempts = listOf(
+                        targetChangedAttempt.copy(code = "inbox_send_denied"),
+                    ),
+                ),
+            ),
+        )
+        rule.waitForIdle()
+        rule.onNodeWithText("Open the Inbox or the source to see what needs attention.", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Send", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Retry", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Tell the AI", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Reject", useUnmergedTree = true).assertDoesNotExist()
     }
 }

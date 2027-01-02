@@ -1,5 +1,6 @@
 package persona.feature.inbox
 
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -7,7 +8,9 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
@@ -15,11 +18,14 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import persona.core.contracts.InboxChainEntry
 import persona.core.contracts.InboxChainLink
 import persona.core.contracts.InboxSuggestion
+import persona.core.contracts.InboxSuggestionAttempt
 import persona.core.contracts.JsonCodec
 import persona.core.contracts.inboxEventFields
 import persona.core.domain.inbox.InboxItem
 import persona.core.domain.inbox.buildInboxList
 import persona.core.domain.inbox.InboxListSettings
+import persona.core.hub.HubError
+import persona.core.hub.HubFailure
 import persona.core.navigation.ChatRoute
 import persona.core.navigation.RouteSource
 import java.time.Instant
@@ -178,5 +184,155 @@ class InboxEventsTest {
         val at = "2026-11-04T23:45:00Z"
         assertEquals("Nov 4, 23:45", chainTime(at, Locale.US, now, ZoneOffset.UTC))
         assertEquals("01:45", chainTime(at, Locale.US, now, ZoneOffset.ofHours(2)))
+    }
+
+    @Test fun suggestionAttemptPresentationAndRetryRulesAlignWithServerStates() {
+        val reply = InboxSuggestion(version = 2L, kind = "reply", text = "Original draft")
+        val attempts = listOf(
+            InboxSuggestionAttempt(version = 1L, status = "sent", text = "Old v1"),
+            InboxSuggestionAttempt(version = 2L, status = "failed", retryable = true, text = "Edited draft", retryAfter = 10),
+        )
+        assertEquals(2L, suggestionAttemptFor(reply, attempts)?.version)
+        assertNull(suggestionAttemptFor(reply.copy(handback = true), attempts))
+        assertNull(suggestionAttemptFor(reply.copy(kind = "agent"), attempts))
+        assertNull(suggestionAttemptFor(reply.copy(version = 3L), attempts))
+
+        val retryable = suggestionAttemptPresentation(reply, attempts[1])
+        assertEquals(SuggestionAttemptKind.FailedRetryable, retryable.kind)
+        assertEquals("Edited draft", retryable.displayText)
+        assertTrue(retryable.canRetry)
+        assertEquals(10, retryable.retryAfterSeconds)
+        assertEquals("Edited draft", retryConfirmText(reply, attempts[1]))
+        assertNull(retryConfirmText(reply, attempts[1].copy(text = "  Original draft  ")))
+
+        val sending = suggestionAttemptPresentation(reply, InboxSuggestionAttempt(version = 2L, status = "sending", text = "Edited draft"))
+        assertEquals(SuggestionAttemptKind.Sending, sending.kind)
+        assertFalse(sending.canRetry)
+
+        val unknown = suggestionAttemptPresentation(reply, InboxSuggestionAttempt(version = 2L, status = "unknown", text = ""))
+        assertEquals(SuggestionAttemptKind.Unknown, unknown.kind)
+        assertEquals("Original draft", unknown.displayText)
+        assertFalse(unknown.canRetry)
+
+        val terminal = suggestionAttemptPresentation(reply, attempts[1].copy(retryable = false, retryAfter = 0))
+        assertEquals(SuggestionAttemptKind.FailedTerminal, terminal.kind)
+        assertFalse(terminal.canRetry)
+        assertFalse(terminal.canRecover)
+        assertNull(terminal.retryAfterSeconds)
+
+        val targetChanged = suggestionAttemptPresentation(
+            reply,
+            attempts[1].copy(retryable = false, code = REPLY_TARGET_CHANGED_CODE, retryAfter = 0),
+        )
+        assertEquals(SuggestionAttemptKind.FailedTargetChanged, targetChanged.kind)
+        assertEquals("Edited draft", targetChanged.displayText)
+        assertEquals(R.string.inbox_suggestion_attempt_target_changed_hint, targetChanged.hintLabel)
+        assertFalse(targetChanged.canRetry)
+        assertTrue(targetChanged.canRecover)
+        assertNull(targetChanged.retryAfterSeconds)
+        // Even if retryable were set on reply_target_changed, direct retry stays disabled while recovery stays enabled.
+        val targetChangedRetryable = suggestionAttemptPresentation(
+            reply,
+            attempts[1].copy(retryable = true, code = REPLY_TARGET_CHANGED_CODE),
+        )
+        assertEquals(SuggestionAttemptKind.FailedTargetChanged, targetChangedRetryable.kind)
+        assertFalse(targetChangedRetryable.canRetry)
+        assertTrue(targetChangedRetryable.canRecover)
+        // Done item or non-failed status does not offer target-change recovery; mail target conflict stays terminal.
+        val targetChangedDone = suggestionAttemptPresentation(
+            reply,
+            attempts[1].copy(retryable = false, code = REPLY_TARGET_CHANGED_CODE),
+            itemDone = true,
+        )
+        assertEquals(SuggestionAttemptKind.FailedTerminal, targetChangedDone.kind)
+        assertFalse(targetChangedDone.canRecover)
+        assertFalse(
+            suggestionAttemptPresentation(
+                reply,
+                attempts[1].copy(status = "unknown", retryable = false, code = REPLY_TARGET_CHANGED_CODE),
+            ).canRecover,
+        )
+        val mailTargetChanged = suggestionAttemptPresentation(
+            reply,
+            attempts[1].copy(retryable = false, code = "mail_reply_target_changed"),
+        )
+        assertEquals(SuggestionAttemptKind.FailedTerminal, mailTargetChanged.kind)
+        assertFalse(mailTargetChanged.canRecover)
+
+        val doneItem = suggestionAttemptPresentation(reply, attempts[1], itemDone = true)
+        assertEquals(SuggestionAttemptKind.FailedTerminal, doneItem.kind)
+        assertFalse(doneItem.canRetry)
+        assertFalse(doneItem.canRecover)
+
+        val sent = suggestionAttemptPresentation(reply, InboxSuggestionAttempt(version = 2L, status = "sent", text = "Sent draft"))
+        assertEquals(SuggestionAttemptKind.Sent, sent.kind)
+        assertNull(sent.hintLabel)
+        assertFalse(sent.canRetry)
+
+        assertFalse(isUncertainReplyFailure(HubFailure(HubError.RateLimited, status = 429, delivered = "none")))
+        assertFalse(isUncertainReplyFailure(HubFailure(HubError.Server, status = 400)))
+        assertFalse(isUncertainReplyFailure(HubFailure(HubError.Protocol, status = 400)))
+        assertFalse(isUncertainReplyFailure(HubFailure(HubError.Protocol, delivered = "none")))
+        assertFalse(isUncertainReplyFailure(HubFailure(HubError.NoNetwork)))
+        assertFalse(isUncertainReplyFailure(IllegalArgumentException("pair a hub first")))
+        assertTrue(isUncertainReplyFailure(HubFailure(HubError.Server, status = 502, code = "assistant_in_doubt", delivered = "unknown")))
+        assertTrue(isUncertainReplyFailure(HubFailure(HubError.Timeout)))
+        assertTrue(isUncertainReplyFailure(HubFailure(HubError.Protocol)))
+        assertTrue(isUncertainReplyFailure(HubFailure(HubError.Protocol, status = 200)))
+        assertTrue(isUncertainReplyFailure(SerializationException("2xx response decode failed")))
+        assertTrue(isUncertainReplyFailure(IllegalStateException("dropped")))
+
+        val base = record("lark:oc_demo1:100")
+        val withAttempt = base.copy(
+            event = base.event.copy(
+                suggestionAttempts = listOf(InboxSuggestionAttempt(version = 2L, status = "failed", retryable = true, text = "Edited preview line\nSecond line")),
+            ),
+        )
+        assertEquals(EventMark.Suggests(R.string.inbox_suggestion_reply, "Edited preview line"), eventMark(withAttempt))
+    }
+
+    @Test fun localUncertainAttemptStoreReconcilesAgainstBaselineAttempt() {
+        val store = LocalUncertainAttemptStore()
+        val unknown = InboxSuggestionAttempt(version = 2L, status = "unknown", retryable = false, text = "Edited")
+        val oldFailed = InboxSuggestionAttempt(version = 2L, status = "failed", retryable = true, text = "Edited", at = "2026-11-18T13:00:00Z")
+        val newerFailed = oldFailed.copy(at = "2026-11-18T13:01:00Z")
+
+        // Initial send lock (baseline = null) clears as soon as any failed attempt arrives.
+        store.lock("item-1", null, 2L, unknown, baselineAttempt = null)
+        assertEquals("unknown", resolveEffectiveSuggestionAttempt("item-1", null, 2L, null, store.snapshot.value)?.status)
+        assertEquals(oldFailed, resolveEffectiveSuggestionAttempt("item-1", null, 2L, oldFailed, store.snapshot.value))
+        store.reconcile("item-1", null, 2L, oldFailed)
+        assertTrue(store.snapshot.value.uncertain.isEmpty())
+
+        // Retry lock (baseline = oldFailed) holds on identical oldFailed, clears on newerFailed.
+        store.lock("item-1", null, 2L, unknown, baselineAttempt = oldFailed)
+        assertEquals("unknown", resolveEffectiveSuggestionAttempt("item-1", null, 2L, oldFailed, store.snapshot.value)?.status)
+        store.reconcile("item-1", null, 2L, oldFailed)
+        assertEquals(1, store.snapshot.value.uncertain.size)
+        assertEquals(newerFailed, resolveEffectiveSuggestionAttempt("item-1", null, 2L, newerFailed, store.snapshot.value))
+        store.reconcile("item-1", null, 2L, newerFailed)
+        assertTrue(store.snapshot.value.uncertain.isEmpty())
+
+        // Manager isolation and tray snapshot check: m-2 lock does not lock assistant on the same hub id.
+        val m2Record = InboxRecord(
+            InboxItem(InboxItemKey.of("item-1", "m-2"), title = "M2"),
+            event = persona.core.contracts.InboxEventFields(suggestion = InboxSuggestion(2L, "reply", "Hi")),
+            manager = "m-2",
+        )
+        val assistantRecord = InboxRecord(
+            InboxItem("item-1", title = "Assistant"),
+            event = persona.core.contracts.InboxEventFields(suggestion = InboxSuggestion(2L, "reply", "Hi")),
+            manager = "assistant",
+        )
+        store.lock(m2Record.item.id, m2Record.manager, 2L, unknown, baselineAttempt = null)
+        assertTrue(store.snapshot.value.isLocked(m2Record, 2L))
+        assertFalse(store.snapshot.value.isLocked(assistantRecord, 2L))
+        assertFalse(store.snapshot.value.isLocked(m2Record, 3L))
+
+        // Clearing an item removes only that manager's item locks.
+        store.lock("item-2", null, 1L, unknown.copy(version = 1L), baselineAttempt = null)
+        store.clearItem(m2Record.item.id, m2Record.manager)
+        assertFalse(store.snapshot.value.isLocked(m2Record, 2L))
+        assertEquals("unknown", store.snapshot.value.uncertain[suggestionAttemptLockKey("item-2", null, 1L)]?.attempt?.status)
     }
 }

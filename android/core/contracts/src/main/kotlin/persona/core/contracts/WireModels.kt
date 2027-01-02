@@ -262,6 +262,7 @@ data class InboxItem(
     val follow: InboxFollow? = null,
     val now: String? = null,
     @SerialName("linked_tasks") val linkedTasks: List<InboxLinkedTask> = emptyList(),
+    @SerialName("suggestion_attempts") val suggestionAttempts: List<InboxSuggestionAttempt> = emptyList(),
 )
 
 @KeepGeneratedSerializer
