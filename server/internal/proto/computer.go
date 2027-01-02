@@ -70,20 +70,21 @@ type Computer struct {
 // PersonaControlError holds a short, non-secret refusal reason from the persona_native control backend.
 type PersonaControlError string
 
-// PersonaDisplayBackend is the closed set of Linux display input backends reported in PersonaControlStatus.
+// PersonaDisplayBackend is the closed set of display input backends reported in PersonaControlStatus.
 type PersonaDisplayBackend string
 
 // PersonaControlStatus.DisplayBackend values.
 const (
 	PersonaDisplayBackendWaylandPortal PersonaDisplayBackend = "wayland-portal"
 	PersonaDisplayBackendX11           PersonaDisplayBackend = "x11"
+	PersonaDisplayBackendWindowsUIA    PersonaDisplayBackend = "windows-uia"
 	PersonaDisplayBackendUnavailable   PersonaDisplayBackend = "unavailable"
 )
 
 // Valid reports whether b is empty (not reported by this platform) or one of the closed display backends.
 func (b PersonaDisplayBackend) Valid() bool {
 	switch b {
-	case "", PersonaDisplayBackendWaylandPortal, PersonaDisplayBackendX11, PersonaDisplayBackendUnavailable:
+	case "", PersonaDisplayBackendWaylandPortal, PersonaDisplayBackendX11, PersonaDisplayBackendWindowsUIA, PersonaDisplayBackendUnavailable:
 		return true
 	default:
 		return false
@@ -139,8 +140,8 @@ type PersonaControlStatus struct {
 	// DiffSupported reports whether the helper can return an observation image for the frame tracker. PR1
 	// Persona Input carries no screen frames; the hub must not claim dirty-rect diffs for this backend.
 	DiffSupported bool `json:"diff_supported,omitempty"`
-	// DisplayBackend is the Linux display input backend: "wayland-portal", "x11", or "unavailable". Empty on
-	// platforms that do not report it. Additive and optional.
+	// DisplayBackend is the native display input backend: "wayland-portal", "x11", "windows-uia", or
+	// "unavailable". Empty on platforms that do not report it. Additive and optional.
 	DisplayBackend PersonaDisplayBackend `json:"display_backend,omitempty"`
 	// Consent is the XDG Desktop Portal RemoteDesktop consent state: "required", "granted", "denied",
 	// "unavailable", or "not_required". Empty on platforms that do not report it. Additive and optional.
@@ -783,11 +784,14 @@ type PersonaControlElement struct {
 	Enabled    bool                    `json:"enabled,omitempty"`
 	Focused    bool                    `json:"focused,omitempty"`
 	Secure     bool                    `json:"secure,omitempty"`
-	X          int                     `json:"x,omitempty"`
-	Y          int                     `json:"y,omitempty"`
-	Width      int                     `json:"width,omitempty"`
-	Height     int                     `json:"height,omitempty"`
-	Children   []string                `json:"children,omitempty"`
+	// Settable reports the element exposes an editable value that a set_value fill may replace. Optional and
+	// additive; platforms that do not report it leave false so callers fail closed.
+	Settable bool     `json:"settable,omitempty"`
+	X        int      `json:"x,omitempty"`
+	Y        int      `json:"y,omitempty"`
+	Width    int      `json:"width,omitempty"`
+	Height   int      `json:"height,omitempty"`
+	Children []string `json:"children,omitempty"`
 }
 
 // PersonaControlTree is the trimmed interactive semantic tree for one target window plus a revision and stable refs.

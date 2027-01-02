@@ -7,6 +7,7 @@ func TestPersonaControlStatusClosedSets(t *testing.T) {
 		"",
 		PersonaDisplayBackendWaylandPortal,
 		PersonaDisplayBackendX11,
+		PersonaDisplayBackendWindowsUIA,
 		PersonaDisplayBackendUnavailable,
 	} {
 		if !backend.Valid() {

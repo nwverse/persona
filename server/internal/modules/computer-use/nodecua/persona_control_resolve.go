@@ -191,19 +191,21 @@ function run(a) {
   return JSON.stringify({name: String(name), bundle: String(bundle)});
 }`
 
-// platformLookupAppByPID asks AppKit's NSRunningApplication for pid's localized name and bundle identifier through
-// JXA (osascript -l JavaScript) on macOS. The script is fixed and the pid travels as one argv argument, so no shell
-// is involved and no input is interpolated into code. The call is bounded by a short timeout and never takes a node
-// lock. Non-darwin builds and invalid, terminated or unknown pids fail closed.
+// platformLookupAppByPID resolves a running process id to its app name and bundle identifier. macOS uses AppKit
+// through JXA; Windows resolves the process image path; other platforms fail closed.
 func platformLookupAppByPID(pid int) (string, string, bool) {
+	if runtime.GOOS == "windows" {
+		return platformLookupWindowsAppByPID(pid)
+	}
 	return platformLookupAppIdentity(pid, pidLookupScript)
 }
 
-// platformLookupAppByWindowID resolves windowID to its owner process and app identity through a fixed JXA script on
-// macOS using CoreGraphics window metadata and AppKit's NSRunningApplication. The fixed script receives only the
-// numeric window id as one argv argument, is bounded by a short timeout and never takes a node lock. Non-darwin
-// builds and invalid, missing or terminated windows fail closed.
+// platformLookupAppByWindowID resolves windowID to its owner process and app identity. macOS uses CoreGraphics and
+// AppKit through JXA; Windows resolves the HWND's process image path; other platforms fail closed.
 func platformLookupAppByWindowID(windowID int) (string, string, bool) {
+	if runtime.GOOS == "windows" {
+		return platformLookupWindowsAppByWindowID(windowID)
+	}
 	return platformLookupAppIdentity(windowID, windowLookupScript)
 }
 
