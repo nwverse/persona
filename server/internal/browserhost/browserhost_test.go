@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/netaddr"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 func proxyClient(t *testing.T, p *Proxy) *http.Client {
@@ -622,6 +623,12 @@ func TestProfileLockNotInheritedAcrossExec(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if held, err := LockProfile(path, "bbb peer\n"); err == nil {
+		held.Release()
+		t.Fatal("second lock succeeded while first lock was held")
+	} else if !errors.Is(err, ErrProfileLocked) {
+		t.Fatalf("second lock error = %v, want ErrProfileLocked", err)
+	}
 	child := exec.Command("sleep", "30")
 	if err := child.Start(); err != nil {
 		lock.Release()
@@ -631,10 +638,20 @@ func TestProfileLockNotInheritedAcrossExec(t *testing.T) {
 		_ = child.Process.Kill()
 		_ = child.Wait()
 	})
-	lock.Release()
-	next, err := LockProfile(path, "bbb parent\n")
-	if err != nil {
-		t.Fatalf("reacquire while child process survives: %v", err)
+	if !osproc.Alive(child.Process.Pid) {
+		t.Fatal("child process is not alive before closing the parent lock descriptor")
 	}
-	next.Release()
+	// Close the parent descriptor without LOCK_UN, as a crashed node would. If the child inherited the lock FD
+	// (O_CLOEXEC missing), the kernel flock stays held and this reacquire fails while the child is alive.
+	if err := lock.f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !osproc.Alive(child.Process.Pid) {
+		t.Fatal("child process exited before the parent lock takeover check")
+	}
+	next, err := LockProfile(path, "ccc parent\n")
+	if err != nil {
+		t.Fatalf("reacquire after parent descriptor close while child survives: %v", err)
+	}
+	t.Cleanup(next.Release)
 }
