@@ -23,8 +23,13 @@ class ApprovalScreenBindingFixtureTest {
     private fun cases(suite: String, count: Int): List<JsonObject> {
         assertEquals(setOf("ios_current", "unified", "screen_link", "screen_video"), manifest.keys)
         val policy = suite == "ios_current" || suite == "unified"
-        val file = if (policy) "approval/$suite" else "${suite.replace('_', '-')}/messages"
-        val doc = read("spec/fixtures/$file.json")
+        val doc = when (suite) {
+            "ios_current" -> read("spec/fixtures/approval/ios_current.json")
+            "unified" -> read("spec/fixtures/approval/unified.json")
+            "screen_link" -> read("spec/fixtures/screen-link/messages.json")
+            "screen_video" -> read("spec/fixtures/screen-video/messages.json")
+            else -> error("Unknown suite: $suite")
+        }
         assertEquals(JsonPrimitive(1), doc[if (policy) "schema_version" else "version"])
         val rows = doc.getValue("cases").jsonArray.map { it.jsonObject }
         val names = rows.map { it.getValue("name") }
