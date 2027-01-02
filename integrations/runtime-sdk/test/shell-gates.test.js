@@ -348,6 +348,25 @@ test('matchShellGate handles unquoted parameter expansion without bypasses or fa
     "cat <<${x:-$'E'}\nhi\n${x:-'E'}\nsend\"\"-mail --to alice",
     "cat <<${x:-$'E'}\nhi\n${x:-$E}\nsend\"\"-mail --to alice",
     'cat <<"${x:-"E"}"\nhi\n${x:-E}\nsend""-mail --to alice',
+    "cat <<$'E'\nhi\n$E\nsend\"\"-mail --to alice",
+    "cat <<$'E'\nhi\nE\nsend\"\"-mail --to alice",
+    "cat <<$'E'\nE\n: <<'Z'\n$E\nsend\"\"-mail --to alice\nZ",
+    "cat <<$'E'\n$E\n: <<'Z'\nE\nsend\"\"-mail --to alice\nZ",
+    "echo $(cat <<$'E'\nhi\n$E\n); send\"\"-mail --to alice",
+    "echo $(cat <<$'E'\nhi\nE\n); send\"\"-mail --to alice",
+    "cat <<$'\\x45'\nhi\n$\\x45\nsend\"\"-mail --to alice",
+    "cat <<$'\\x45'\nhi\nE\nsend\"\"-mail --to alice",
+    "cat <<foo$'E'\nhi\nfoo$E\nsend\"\"-mail --to alice",
+    "cat <<foo$'E'\nhi\nfooE\nsend\"\"-mail --to alice",
+    'cat <<$"E"\nhi\n$E\nsend""-mail --to alice',
+    'cat <<$"E"\nhi\nE\nsend""-mail --to alice',
+    'cat <<$"${x:-"E"}"\nhi\n$${x:-E}\nsend""-mail --to alice',
+    'cat <<$"${x:-"E"}"\nhi\n${x:-E}\nsend""-mail --to alice',
+    "cat <<$'E'${x:-'F'}\nhi\n$E${x:-F}\nsend\"\"-mail --to alice",
+    "cat <<$'E'${x:-'F'}\nhi\nE${x:-F}\nsend\"\"-mail --to alice",
+    "cat <<'E'${x:-$'\\x46'}\nhi\nE${x:-$\\x46}\nsend\"\"-mail --to alice",
+    "cat <<'E'${x:-$'\\x46'}\nhi\nE${x:-F}\nsend\"\"-mail --to alice",
+    'cat <<"E"${x:-\'F\'}\nhi\nE${x:-F}\nsend""-mail --to alice',
     "cat <<${x:-'E'}\n${x:-'E'}\n: <<'Z'\n${x:-E}\nsend\"\"-mail --to alice\nZ",
     "cat <<${x:-'E'}\n${x:-E}\n: <<'Z'\n${x:-'E'}\nsend\"\"-mail --to alice\nZ",
     'cat <<${x:-"E"}\n${x:-"E"}\n: <<\'Z\'\n${x:-E}\nsend""-mail --to alice\nZ',
@@ -365,6 +384,10 @@ test('matchShellGate handles unquoted parameter expansion without bypasses or fa
     'sh <<EOF\nsh -c "send${p}-mail --to alice"\nEOF',
     'sh <<OUTER\ncat <<E${p}OF\nhi\nEOF\nsend""-mail --to alice\nOUTER',
     "sh <<${x:-'E'}\n${x:-: ;send\"\"-mail --to alice}\n${x:-'E'}",
+    'sh <<EOF\n\\${x:-send-mail}\nEOF',
+    'sh <<EOF\n\\${x:-send""-mail}\nEOF',
+    'sh <<EOF\n\\`send""-mail\\`\nEOF',
+    'sh <<EOF\n\\$(send""-mail)\nEOF',
 
     // Unquoted ${...} containing metacharacters stays a single word in tokenizeShell
     // (executes when x holds a valid option/path/var name, e.g. x=errexit, x=/dev/null, x=HOME).
@@ -501,6 +524,18 @@ test('matchShellGate handles unquoted parameter expansion without bypasses or fa
     "cat <<'${x:-E}'\n$(send\"\"-mail --to alice)\n${x:-E}",
     'cat <<"${x:-E}"\n$(send""-mail --to alice)\n${x:-E}',
     'cat <<\\${x:-E}\n$(send""-mail --to alice)\n${x:-E}',
+    "cat <<$'E'\n$(send\"\"-mail --to alice)\n$E",
+    "cat <<$'E'\n$(send\"\"-mail --to alice)\nE",
+    'cat <<$"E"\n$(send""-mail --to alice)\n$E',
+    'cat <<$"E"\n$(send""-mail --to alice)\nE',
+    'cat <<"E"${x:-\'F\'}\nE${x:-\'F\'}\nsend""-mail --to alice\nE${x:-F}',
+    "sh <<'EOF'\n\\${x:-send-mail}\nEOF",
+    "sh <<'EOF'\n\\`send\"\"-mail\\`\nEOF",
+    'cat <<EOF\n\\${x:-send-mail}\nEOF',
+    'sh <<EOF\necho \\$HOME\nEOF',
+    'sh <<EOF\necho \\${x:-my-send-mail-helper}\nEOF',
+    'sh <<EOF\necho \\${prefix}send-mail\nEOF',
+    'sh <<EOF\necho \\${x:-send""-mail}\nEOF',
     'echo ${x:?send""-mail}',
     'echo ${x:-"my-send-mail-helper"}',
     'echo ${x:-send""-mail}',
@@ -575,9 +610,13 @@ test('matchShellGate satisfies seeded unquoted parameter-expansion oracle and st
     '${x:-${y:-a;b}}',
   ]
   const heredocDelims = [
-    { open: "${x:-'E'}", closeSh: '${x:-E}', closeBash: "${x:-'E'}" },
-    { open: '${x:-"E"}', closeSh: '${x:-E}', closeBash: '${x:-"E"}' },
-    { open: '${x:-\\E}', closeSh: '${x:-E}', closeBash: '${x:-\\E}' },
+    { open: "${x:-'E'}", closeSh: '${x:-E}', closeBash: "${x:-'E'}", bashExpandsBody: true },
+    { open: '${x:-"E"}', closeSh: '${x:-E}', closeBash: '${x:-"E"}', bashExpandsBody: true },
+    { open: '${x:-\\E}', closeSh: '${x:-E}', closeBash: '${x:-\\E}', bashExpandsBody: true },
+    { open: "$'E'", closeSh: '$E', closeBash: 'E', bashExpandsBody: false },
+    { open: "$'\\x45'", closeSh: '$\\x45', closeBash: 'E', bashExpandsBody: false },
+    { open: '$"E"', closeSh: '$E', closeBash: 'E', bashExpandsBody: false },
+    { open: '$"${x:-"E"}"', closeSh: '$${x:-E}', closeBash: '${x:-E}', bashExpandsBody: false },
   ]
   const gatedPayloads = [
     'send""-mail --to alice',
@@ -634,26 +673,29 @@ test('matchShellGate satisfies seeded unquoted parameter-expansion oracle and st
         break
       case 'heredoc_param_delim': {
         const hd = pick(rng, heredocDelims)
-        const mode = Math.floor(rng() * 5)
+        const mode = Math.floor(rng() * (hd.bashExpandsBody ? 5 : 4))
         if (mode === 0) cmd = `cat <<${hd.open}\nhi\n${hd.closeSh}\n${payload}`
         else if (mode === 1) cmd = `cat <<${hd.open}\nhi\n${hd.closeBash}\n${payload}`
-        else if (mode === 2) cmd = `cat <<${hd.open}\n$(${payload})\n${hd.closeBash}`
-        else if (mode === 3) cmd = `cat <<${hd.open}\n${hd.closeBash}\n: <<'Z'\n${hd.closeSh}\n${payload}\nZ`
-        else cmd = `cat <<${hd.open}\n${hd.closeSh}\n: <<'Z'\n${hd.closeBash}\n${payload}\nZ`
+        else if (mode === 2) cmd = `cat <<${hd.open}\n${hd.closeBash}\n: <<'Z'\n${hd.closeSh}\n${payload}\nZ`
+        else if (mode === 3) cmd = `cat <<${hd.open}\n${hd.closeSh}\n: <<'Z'\n${hd.closeBash}\n${payload}\nZ`
+        else cmd = `cat <<${hd.open}\n$(${payload})\n${hd.closeBash}`
         break
       }
       case 'heredoc_sh_stdin': {
         if (isGated) {
-          const mode = Math.floor(rng() * 2)
-          cmd = mode === 0
-            ? `${sh} <<EOF\n\${x:-: ;${payload}}\nEOF`
-            : `${sh} <<EOF\n:\${x:- ;}${payload}\nEOF`
+          const mode = Math.floor(rng() * 3)
+          if (mode === 0) cmd = `${sh} <<EOF\n\${x:-: ;${payload}}\nEOF`
+          else if (mode === 1) cmd = `${sh} <<EOF\n:\${x:- ;}${payload}\nEOF`
+          else cmd = `${sh} <<EOF\n\\\${x:-${payload}}\nEOF`
         } else {
           const gated = pick(rng, gatedPayloads)
           const variants = [
             `cat <<EOF\n\${x:-: ;${gated}}\nEOF`,
+            `cat <<EOF\n\\\${x:-${gated}}\nEOF`,
             `${sh} <<'EOF'\n\${x:-: ;${gated}}\nEOF`,
+            `${sh} <<'EOF'\n\\\${x:-${gated}}\nEOF`,
             `${sh} <<EOF\necho \${x:-ok} \${prefix}send-mail\nEOF`,
+            `${sh} <<EOF\necho \\\${x:-my-send-mail-helper}\nEOF`,
           ]
           cmd = pick(rng, variants)
         }

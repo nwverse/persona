@@ -106,10 +106,10 @@ function scanHeredocBody(body, embedded, delimMode = 'posix', delimState = null)
   return { hasParam, operandBody, emptyBody }
 }
 
-function resolveHeredocDelim(cur, curUnq, curBash, outerQuoted, delimMode, delimState) {
+function resolveHeredocDelim(cur, curUnq, curBash, curBashUnq, outerQuoted, delimMode, delimState) {
   const posixDelim = curUnq
   const posixQuoted = outerQuoted || curUnq !== cur
-  const bashDelim = outerQuoted ? curUnq : curBash
+  const bashDelim = outerQuoted ? curBashUnq : curBash
   const bashQuoted = outerQuoted
   if (delimState && (posixDelim !== bashDelim || posixQuoted !== bashQuoted)) {
     delimState.ambiguous = true
@@ -141,11 +141,11 @@ function consumeHeredocs(command, start, heredocs, embedded, delimMode = 'posix'
     if (hd.target) hd.target.push({ text: body, prefixOnly: false })
     if (!hd.quoted && (embedded || hd.target)) {
       const scanned = scanHeredocBody(body, embedded, delimMode, delimState)
-      if (hd.target && scanned.hasParam) {
+      if (hd.target) {
         if (scanned.operandBody.trim() && scanned.operandBody !== body) {
           hd.target.push({ text: scanned.operandBody, prefixOnly: false })
         }
-        if (scanned.emptyBody.trim() && scanned.emptyBody !== body && scanned.emptyBody !== scanned.operandBody) {
+        if (scanned.hasParam && scanned.emptyBody.trim() && scanned.emptyBody !== body && scanned.emptyBody !== scanned.operandBody) {
           hd.target.push({ text: scanned.emptyBody, prefixOnly: true })
         }
       }
@@ -163,6 +163,7 @@ function readCommandSub(command, start, delimMode = 'posix', delimState = null) 
   let word = ''
   let wordUnq = ''
   let wordBash = ''
+  let wordBashUnq = ''
   let hasWord = false
   let wordQuoted = false
   let expectHeredoc = false
@@ -173,11 +174,12 @@ function readCommandSub(command, start, delimMode = 'posix', delimState = null) 
     word += s
     wordUnq += s
     wordBash += s
+    wordBashUnq += s
   }
   const finishWord = () => {
     if (!hasWord) return
     if (expectHeredoc) {
-      const resolved = resolveHeredocDelim(word, wordUnq, wordBash, wordQuoted, delimMode, delimState)
+      const resolved = resolveHeredocDelim(word, wordUnq, wordBash, wordBashUnq, wordQuoted, delimMode, delimState)
       heredocs.push({ delim: resolved.delim, stripTabs: heredocStrip, quoted: resolved.quoted })
       expectHeredoc = false
     } else {
@@ -202,6 +204,7 @@ function readCommandSub(command, start, delimMode = 'posix', delimState = null) 
     word = ''
     wordUnq = ''
     wordBash = ''
+    wordBashUnq = ''
     hasWord = false
     wordQuoted = false
   }
@@ -300,7 +303,12 @@ function readCommandSub(command, start, delimMode = 'posix', delimState = null) 
         hasWord = true
         wordQuoted = true
         const ansi = readAnsiC(command, next + 1)
-        appendWord(ansi.text)
+        const rawEnd = ansi.end > next + 1 && command[ansi.end - 1] === "'" ? ansi.end - 1 : ansi.end
+        const rawSq = command.slice(next + 1, rawEnd)
+        word += ansi.text
+        wordUnq += `$${rawSq}`
+        wordBash += ansi.text
+        wordBashUnq += ansi.text
         i = ansi.end
         continue
       }
@@ -315,6 +323,7 @@ function readCommandSub(command, start, delimMode = 'posix', delimState = null) 
         word += sub.text
         wordUnq += sub.unquotedText
         wordBash += sub.bashText
+        wordBashUnq += sub.bashUnqText
         i = sub.end
         continue
       }
@@ -323,8 +332,9 @@ function readCommandSub(command, start, delimMode = 'posix', delimState = null) 
         wordQuoted = true
         const dq = readDoubleQuoted(command, next + 1, null, delimMode, delimState)
         word += dq.text
-        wordUnq += dq.unquotedText
-        wordBash += dq.text
+        wordUnq += `$${dq.unquotedText}`
+        wordBash += dq.unquotedText
+        wordBashUnq += dq.unquotedText
         i = dq.end
         continue
       }
@@ -345,7 +355,8 @@ function readCommandSub(command, start, delimMode = 'posix', delimState = null) 
       const dq = readDoubleQuoted(command, i + 1, null, delimMode, delimState)
       word += dq.text
       wordUnq += dq.unquotedText
-      wordBash += dq.text
+      wordBash += dq.unquotedText
+      wordBashUnq += dq.unquotedText
       i = dq.end
       continue
     }
@@ -423,6 +434,7 @@ function readParamSub(command, start, embedded, inDoubleQuotes = true, delimMode
   let text = '${'
   let unquotedText = '${'
   let bashText = '${'
+  let bashUnqText = '${'
   let header = ''
   let headerDead = false
   let inBracket = false
@@ -445,6 +457,7 @@ function readParamSub(command, start, embedded, inDoubleQuotes = true, delimMode
       text += rawEsc
       unquotedText += unqEsc
       bashText += rawEsc
+      bashUnqText += unqEsc
       if (opActive) {
         if (inDoubleQuotes) {
           operandText += unqEsc
@@ -467,6 +480,7 @@ function readParamSub(command, start, embedded, inDoubleQuotes = true, delimMode
       text += sq
       unquotedText += sq
       bashText += sq
+      bashUnqText += sq
       if (i < n) {
         text += "'"
         bashText += "'"
@@ -481,6 +495,7 @@ function readParamSub(command, start, embedded, inDoubleQuotes = true, delimMode
       text += `"${dq.text}"`
       unquotedText += dq.unquotedText
       bashText += `"${dq.text}"`
+      bashUnqText += dq.unquotedText
       if (opActive) {
         if (inDoubleQuotes) {
           operandText += dq.operandText
@@ -508,6 +523,7 @@ function readParamSub(command, start, embedded, inDoubleQuotes = true, delimMode
         text += sub.text
         unquotedText += sub.unquotedText
         bashText += sub.bashText
+        bashUnqText += sub.bashUnqText
         if (opActive) {
           if (inDoubleQuotes) {
             if (sub.hasOperand) {
@@ -534,6 +550,7 @@ function readParamSub(command, start, embedded, inDoubleQuotes = true, delimMode
         text += `$'${ansi.text}'`
         unquotedText += `$${rawSq}`
         bashText += `'${ansi.text}'`
+        bashUnqText += ansi.text
         if (opActive) opExp.addText(ansi.text, true)
         else headerDead = true
         i = ansi.end
@@ -544,6 +561,7 @@ function readParamSub(command, start, embedded, inDoubleQuotes = true, delimMode
         text += `$"${dq.text}"`
         unquotedText += `$${dq.unquotedText}`
         bashText += `"${dq.text}"`
+        bashUnqText += dq.unquotedText
         if (opActive) {
           if (inDoubleQuotes) {
             operandText += dq.operandText
@@ -568,6 +586,7 @@ function readParamSub(command, start, embedded, inDoubleQuotes = true, delimMode
     text += ch
     unquotedText += ch
     bashText += ch
+    bashUnqText += ch
     i++
     if (opActive) {
       if (inDoubleQuotes) {
@@ -595,12 +614,14 @@ function readParamSub(command, start, embedded, inDoubleQuotes = true, delimMode
     text += '}'
     unquotedText += '}'
     bashText += '}'
+    bashUnqText += '}'
     i++
   }
   return {
     text,
     unquotedText,
     bashText,
+    bashUnqText,
     hasOperand: opActive,
     operandText,
     operandRawText,
@@ -693,6 +714,7 @@ function tokenizeShell(command, delimMode = 'posix', delimState = null) {
   let cur = ''
   let curUnq = ''
   let curBash = ''
+  let curBashUnq = ''
   let emptyCur = ''
   let opExp = makeExpander()
   let wordHasParam = false
@@ -719,21 +741,23 @@ function tokenizeShell(command, delimMode = 'posix', delimState = null) {
     cur += s
     curUnq += s
     curBash += s
+    curBashUnq += s
     emptyCur += s
     opExp.addText(s, true)
   }
-  const appendDoubleQuoted = (dq) => {
+  const appendDoubleQuoted = (dq, locale = false) => {
     if (dq.hasParam) wordHasParam = true
     cur += dq.text
-    curUnq += dq.unquotedText
-    curBash += dq.text
+    curUnq += locale ? `$${dq.unquotedText}` : dq.unquotedText
+    curBash += dq.unquotedText
+    curBashUnq += dq.unquotedText
     emptyCur += dq.emptyText
     opExp.addText(dq.operandText, true, dq.operandRawText)
   }
   const flush = (asRedir = false) => {
     if (hasToken) {
       if (expectHeredoc) {
-        const resolved = resolveHeredocDelim(cur, curUnq, curBash, quoted, delimMode, delimState)
+        const resolved = resolveHeredocDelim(cur, curUnq, curBash, curBashUnq, quoted, delimMode, delimState)
         heredocs.push({
           delim: resolved.delim,
           stripTabs: heredocStrip,
@@ -785,6 +809,7 @@ function tokenizeShell(command, delimMode = 'posix', delimState = null) {
       cur = ''
       curUnq = ''
       curBash = ''
+      curBashUnq = ''
       emptyCur = ''
       opExp = makeExpander()
       wordHasParam = false
@@ -906,6 +931,7 @@ function tokenizeShell(command, delimMode = 'posix', delimState = null) {
         cur += sub.text
         curUnq += sub.unquotedText
         curBash += sub.bashText
+        curBashUnq += sub.bashUnqText
         if (sub.hasOperand) {
           opExp.addSub(sub.operandSegs)
         } else {
@@ -919,7 +945,14 @@ function tokenizeShell(command, delimMode = 'posix', delimState = null) {
         quoted = true
         paramOnly = false
         const ansi = readAnsiC(command, next + 1)
-        appendLiteral(ansi.text)
+        const rawEnd = ansi.end > next + 1 && command[ansi.end - 1] === "'" ? ansi.end - 1 : ansi.end
+        const rawSq = command.slice(next + 1, rawEnd)
+        cur += ansi.text
+        curUnq += `$${rawSq}`
+        curBash += ansi.text
+        curBashUnq += ansi.text
+        emptyCur += ansi.text
+        opExp.addText(ansi.text, true)
         i = ansi.end
         continue
       }
@@ -928,7 +961,7 @@ function tokenizeShell(command, delimMode = 'posix', delimState = null) {
         quoted = true
         paramOnly = false
         const dq = readDoubleQuoted(command, next + 1, embedded, delimMode, delimState)
-        appendDoubleQuoted(dq)
+        appendDoubleQuoted(dq, true)
         i = dq.end
         continue
       }
@@ -1386,13 +1419,12 @@ function matchCommand(cmdArgs, stdins, gates, depth, vanishSkip, prefixOnly = fa
       const sub = matchShellGateAt(scriptArgs.slice(i + 1).join(' '), gates, depth + 1, visited, scriptPrefixOnly)
       if (sub) return sub
     } else if (base === 'env') {
-      const stdinKey = stdins.length ? stdins.map((s) => `${s.prefixOnly ? 1 : 0}:${s.text}`).join('\0') : ''
       for (const expanded of envSplitExpansions(cmdArgs, i, vanishSkip, scriptArgs)) {
         if (!prefixOnly) {
           const direct = matchTokens(expanded.args, gates)
           if (direct) return direct
         }
-        const expKey = `E:${prefixOnly ? 1 : 0}:${scriptPrefixOnly ? 1 : 0}:${expanded.args.join('\0')}:${expanded.scriptArgs.join('\0')}:${expanded.vanishSkip.join(',')}:${stdinKey}`
+        const expKey = JSON.stringify(['E', prefixOnly ? 1 : 0, scriptPrefixOnly ? 1 : 0, expanded.args, expanded.scriptArgs, expanded.vanishSkip, stdins])
         const prevExp = visited.get(expKey)
         if (prevExp === undefined || prevExp > depth + 1) {
           visited.set(expKey, depth + 1)
@@ -1401,7 +1433,7 @@ function matchCommand(cmdArgs, stdins, gates, depth, vanishSkip, prefixOnly = fa
         }
         const envEmptyArgs = expanded.args.map((a) => a.replace(/\$\{[A-Za-z_][A-Za-z0-9_]*\}/g, ''))
         if (envEmptyArgs.some((a, idx) => a !== expanded.args[idx])) {
-          const emptyKey = `E:1:${scriptPrefixOnly ? 1 : 0}:${envEmptyArgs.join('\0')}:${expanded.scriptArgs.join('\0')}:${expanded.vanishSkip.join(',')}:${stdinKey}`
+          const emptyKey = JSON.stringify(['E', 1, scriptPrefixOnly ? 1 : 0, envEmptyArgs, expanded.scriptArgs, expanded.vanishSkip, stdins])
           const prevEmpty = visited.get(emptyKey)
           if (prevEmpty === undefined || prevEmpty > depth + 1) {
             visited.set(emptyKey, depth + 1)
