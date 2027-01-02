@@ -55,7 +55,12 @@ class MeetingProjectionsBindingFixtureTest {
     private fun replay(suite: String, count: Int, method: String, project: (String) -> String) {
         assertTrue(ManagementFactory.getRuntimeMXBean().inputArguments.contains("-Xcheck:jni"))
         assertEquals(setOf("speakers_names", "minutes_overview", "minutes_debates"), manifest.keys)
-        val doc = read("spec/fixtures/${suite.replace('_', '-')}/cases.json")
+        val doc = when (suite) {
+            "speakers_names" -> read("spec/fixtures/speakers-names/cases.json")
+            "minutes_overview" -> read("spec/fixtures/minutes-overview/cases.json")
+            "minutes_debates" -> read("spec/fixtures/minutes-debates/cases.json")
+            else -> error("Unknown meeting projection: $suite")
+        }
         assertEquals(JsonPrimitive(1), doc["version"])
         val rows = doc.getValue("cases").jsonArray.map { it.jsonObject }
         val names = rows.map { it.getValue("name").jsonPrimitive.content }
