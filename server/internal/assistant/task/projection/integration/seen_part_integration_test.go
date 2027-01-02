@@ -325,3 +325,39 @@ func TestExtensionRowsCarryPartOfWithAShownParent(t *testing.T) {
 		}
 	}
 }
+
+func TestTaskGetSnapshotRechecksAccess(t *testing.T) {
+	e := newSeenPartEnv(t)
+	id := e.create("Check the sample")
+	call := func(id, token string) proto.ToolResult {
+		t.Helper()
+		args := fmt.Sprintf(`{"id":%q,"if_snapshot":%q}`, id, token)
+		return e.svc.Tool(t.Context(), assistant.ToolCall{Name: "task_get", MachineID: "server", SessionID: "conv1", Arguments: json.RawMessage(args)})
+	}
+	read := func(token string) (string, string) {
+		t.Helper()
+		got := call(id, token)
+		var out struct{ Snapshot string }
+		text := got.Content[0].Text
+		if got.IsError || json.Unmarshal([]byte(text), &out) != nil || out.Snapshot == "" {
+			t.Fatalf("task_get: %s", text)
+		}
+		return out.Snapshot, text
+	}
+	token, _ := read("")
+	if _, text := read(token); !strings.Contains(text, `"unchanged":true`) {
+		t.Fatalf("unchanged read: %s", text)
+	}
+	e.must(http.MethodPatch, "/api/v1/tasks/"+id, `{"notes":"New evidence"}`, nil)
+	next, text := read(token)
+	if token == next || !strings.Contains(text, "New evidence") {
+		t.Fatalf("missed edit: %s", text)
+	}
+	if got := call("missing", next); !got.IsError {
+		t.Fatalf("missing task: %+v", got)
+	}
+	e.must(http.MethodPut, assistantwire.ToolVisibilityRoute, `{"tool_visibility":{"sessions":[{"machine":"server","session":"conv1","denylist":["task_get"]}]}}`, nil)
+	if got := call(id, next); !got.IsError || strings.Contains(got.Content[0].Text, next) || strings.Contains(got.Content[0].Text, "New evidence") {
+		t.Fatalf("revoked read: %+v", got)
+	}
+}

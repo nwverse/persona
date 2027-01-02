@@ -2,6 +2,8 @@ package projection
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -36,9 +38,9 @@ func ReplyJSON(result any, err error) (string, error) {
 	return string(raw), err
 }
 
-// TaskGetReply renders a task_get MCP result. An empty view means summary. Unknown views are rejected instead of
-// silently returning an unexpected shape.
-func TaskGetReply(view string, reply any) (string, error) {
+// TaskGetReply renders the detail already authorized for this caller. Only an explicit if_snapshot opts
+// into conditional summaries. Full reads always return the original JSON.
+func TaskGetReply(view string, ifSnapshot *string, now time.Time, reply any) (string, error) {
 	raw, err := json.Marshal(reply)
 	if err != nil {
 		return "", err
@@ -47,7 +49,7 @@ func TaskGetReply(view string, reply any) (string, error) {
 	case TaskGetFull:
 		return string(raw), nil
 	case "", TaskGetSummary:
-		compacted, err := compactTaskGet(raw)
+		compacted, err := compactTaskGet(raw, ifSnapshot, now)
 		if err != nil {
 			return "", err
 		}
@@ -57,7 +59,7 @@ func TaskGetReply(view string, reply any) (string, error) {
 	}
 }
 
-func compactTaskGet(raw []byte) ([]byte, error) {
+func compactTaskGet(raw []byte, ifSnapshot *string, now time.Time) ([]byte, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var root map[string]any
@@ -68,6 +70,16 @@ func compactTaskGet(raw []byte) ([]byte, error) {
 
 	task, _ := root["task"].(map[string]any)
 	if task != nil {
+		criteria, _ := root["criteria"].([]any)
+		if id, _ := task["id"].(string); ifSnapshot != nil && id != "" && criteria != nil {
+			if snapshot := taskSnapshot(raw, task, now); snapshot != "" {
+				if *ifSnapshot == snapshot {
+					return json.Marshal(map[string]any{"id": id, "snapshot": snapshot, "unchanged": true})
+				}
+				root["snapshot"] = snapshot
+			}
+		}
+		deduplicateCriteria(task, criteria)
 		for _, key := range []string{"done_reason", "cancelled_reason", "start_error", "result_report", "ask", "decision_review",
 			"decision_later", "check", "delivery", "wait_state", "external_run", "start_failure", "retry_with"} {
 			if value, present := task[key]; present {
@@ -77,14 +89,18 @@ func compactTaskGet(raw []byte) ([]byte, error) {
 		if brief, ok := task["brief"].(map[string]any); ok {
 			delete(brief, "log") // the chronological scope log is the largest historical field
 			if result, ok := brief["result"].(map[string]any); ok {
-				clipJSONTree(result, summaryProgressRunes)
+				for key, value := range result {
+					if key != "criteria" {
+						result[key] = clipJSONTree(value, summaryProgressRunes)
+					}
+				}
 			}
 		}
 		if supervision, ok := task["supervision"].(map[string]any); ok {
 			keepLastArrayItem(supervision, "reviews")
 			// Preserve the last review and compare the original criteria, including evidence.
 			for key, value := range supervision {
-				if key != "reviews" && key != "criteria" {
+				if key != "reviews" && key != "criteria" && key != "done_when" {
 					supervision[key] = clipJSONTree(value, summaryProgressRunes)
 				}
 			}
@@ -100,6 +116,69 @@ func compactTaskGet(raw []byte) ([]byte, error) {
 	keepLastArrayItems(root, "decisions", 10)
 	keepLastArrayItems(root, "handoffs", 1)
 	return marshalTaskSummary(root, task)
+}
+
+// Hash the entire visible detail before clipping, including evidence beyond the summary and caller-specific
+// review permissions. A wake or deadline can pass without a write. Count elapsed boundaries for this exact
+// payload, never the continuously moving clock.
+func taskSnapshot(raw []byte, task map[string]any, now time.Time) string {
+	brief, _ := task["brief"].(map[string]any)
+	wait, _ := task["wait"].(map[string]any)
+	state, _ := task["wait_state"].(map[string]any)
+	supervision, _ := task["supervision"].(map[string]any)
+	parked, _ := supervision["parked"].(map[string]any)
+	var elapsed byte
+	for _, value := range []any{task["due_at"], brief["due_at"], brief["estimate_due_at"], wait["wake_at"],
+		wait["until"], state["until"], parked["until"], supervision["quiet_until"]} {
+		if value == nil {
+			continue
+		}
+		text, _ := value.(string)
+		at, err := time.Parse(time.RFC3339Nano, text)
+		if err != nil || now.IsZero() {
+			return ""
+		}
+		if !now.Before(at) {
+			elapsed++
+		}
+	}
+	h := sha256.New()
+	h.Write([]byte{elapsed})
+	h.Write(raw)
+	return "v1." + base64.RawURLEncoding.EncodeToString(h.Sum(nil))
+}
+
+// Only drop exact copies. Structured rows may carry additional evidence, and a brief's original scope can
+// differ from both the current labels and the ledger. Compare before trimming or clipping anything.
+func deduplicateCriteria(task map[string]any, criteria []any) {
+	if len(criteria) == 0 {
+		return
+	}
+	brief, _ := task["brief"].(map[string]any)
+	result, _ := brief["result"].(map[string]any)
+	supervision, _ := task["supervision"].(map[string]any)
+	for _, record := range []map[string]any{supervision, result} {
+		if reflect.DeepEqual(record["criteria"], criteria) {
+			delete(record, "criteria")
+		}
+	}
+	labels := make([]any, 0, len(criteria))
+	for _, item := range criteria {
+		row, _ := item.(map[string]any)
+		label, ok := row["criterion"].(string)
+		if !ok || label == "" || row["state"] == "dropped" {
+			return
+		}
+		labels = append(labels, label)
+	}
+	if reflect.DeepEqual(brief["criteria"], labels) {
+		delete(brief, "criteria")
+	}
+	for _, record := range []map[string]any{brief, supervision} {
+		if reflect.DeepEqual(record["done_when"], labels) {
+			delete(record, "done_when")
+		}
+	}
 }
 
 // Keep live and failed starts outside the history quota. Release order can differ
@@ -171,25 +250,24 @@ func marshalTaskSummary(root, task map[string]any) ([]byte, error) {
 	if err != nil || len(raw) <= summaryBudgetBytes {
 		return raw, err
 	}
-	supervision, _ := task["supervision"].(map[string]any)
-	if criteria, ok := root["criteria"].([]any); ok && reflect.DeepEqual(criteria, supervision["criteria"]) {
-		delete(supervision, "criteria")
-		raw, err = json.Marshal(root)
-	}
-	for _, limit := range []int{800, 400, 200} {
-		if err != nil || len(raw) <= summaryBudgetBytes {
+	for _, limit := range []int{800, 400, 200, 0} {
+		if len(raw) <= summaryBudgetBytes {
 			break
 		}
 		if len(notes) <= limit {
 			continue
 		}
-		task["notes"] = string(notes[:limit]) + summaryNotesCut
+		if limit == 0 {
+			task["notes"] = "[truncated; request view=full for notes]"
+		} else {
+			task["notes"] = string(notes[:limit]) + summaryNotesCut
+		}
 		shorter, err := json.Marshal(root)
 		if err != nil {
 			return nil, err
 		}
 		// Close to a rung, the marker can cost more than the text it replaces.
-		if len(shorter) < len(raw) {
+		if len(shorter) < len(raw) && (limit > 0 || len(shorter) <= summaryBudgetBytes) {
 			raw = shorter
 		}
 	}

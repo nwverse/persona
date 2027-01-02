@@ -613,7 +613,7 @@
   },
   "task_get/en": {
     "Name": "task_get",
-    "Description": "Read task state, criteria and progress. Use full for notes and history. Find IDs with task_list.\nid=\"a\", view=\"full\" (default summary)\nids=[\"a\",\"b\"] compact, no view",
+    "Description": "Read task state, criteria and progress. Use full for notes and history. Find IDs with task_list.\nid=\"a\" view=full\nids=[\"a\",\"b\"] no view",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -627,6 +627,9 @@
             "type": "string"
           },
           "maxItems": 20
+        },
+        "if_snapshot": {
+          "type": "string"
         },
         "view": {
           "type": "string",
@@ -640,7 +643,7 @@
   },
   "task_get/ja": {
     "Name": "task_get",
-    "Description": "ID で状態・基準・進捗を確認。full で完全なメモと履歴。ID 不明は task_list。\nid=\"a\", view=\"full\" (default summary)\nids=[\"a\",\"b\"] compact, no view",
+    "Description": "ID で状態・基準・進捗を確認。full で完全なメモと履歴。ID 不明は task_list。\nid=\"a\" view=full\nids=[\"a\",\"b\"] no view",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -654,6 +657,9 @@
             "type": "string"
           },
           "maxItems": 20
+        },
+        "if_snapshot": {
+          "type": "string"
         },
         "view": {
           "type": "string",
@@ -667,7 +673,7 @@
   },
   "task_get/zh-Hans": {
     "Name": "task_get",
-    "Description": "id=\"a\", view=\"full\" (default summary)\nids=[\"a\",\"b\"] compact, no view",
+    "Description": "id=\"a\" view=full\nids=[\"a\",\"b\"] no view",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -681,6 +687,9 @@
             "type": "string"
           },
           "maxItems": 20
+        },
+        "if_snapshot": {
+          "type": "string"
         },
         "view": {
           "type": "string",

@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestTaskGetSummaryKeepsDecisionsAndDropsHistory(t *testing.T) {
@@ -39,7 +40,7 @@ func TestTaskGetSummaryKeepsDecisionsAndDropsHistory(t *testing.T) {
 		"links": []any{map[string]any{"url": "https://example.invalid/pr/1", "title": "Delivery PR"}},
 	}
 
-	out, err := TaskGetReply("", full)
+	out, err := TaskGetReply("", nil, time.Time{}, full)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,21 +92,21 @@ func TestTaskGetSummaryKeepsDecisionsAndDropsHistory(t *testing.T) {
 		t.Fatalf("key links lost: %+v", got.Links)
 	}
 
-	complete, err := TaskGetReply(TaskGetFull, full)
+	complete, err := TaskGetReply(TaskGetFull, nil, time.Time{}, full)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(complete, notes) || !strings.Contains(complete, `"log"`) {
 		t.Fatal("full view did not preserve notes and history")
 	}
-	if _, err := TaskGetReply("verbose", full); err == nil {
+	if _, err := TaskGetReply("verbose", nil, time.Time{}, full); err == nil {
 		t.Fatal("unknown view must be rejected")
 	}
 }
 
 func readTaskSummary(t *testing.T, input any) (map[string]any, int) {
 	t.Helper()
-	raw, err := TaskGetReply("", input)
+	raw, err := TaskGetReply("", nil, time.Time{}, input)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +135,7 @@ func TestTaskGetSummaryKeepsLiveFailedAndRecentAgents(t *testing.T) {
 	if !reflect.DeepEqual(task["agents"], want) || task["released_agents_omitted"] != float64(2) {
 		t.Fatalf("wrong agents or omission count: %v", task)
 	}
-	full, err := TaskGetReply(TaskGetFull, input)
+	full, err := TaskGetReply(TaskGetFull, nil, time.Time{}, input)
 	original, _ := json.Marshal(input)
 	if err != nil || full != string(original) {
 		t.Fatalf("full changed: %v", err)
@@ -144,13 +145,13 @@ func TestTaskGetSummaryKeepsLiveFailedAndRecentAgents(t *testing.T) {
 func TestTaskGetSummaryBudgetStages(t *testing.T) {
 	for _, tc := range []struct {
 		size, keep int
-		duplicate  bool
 	}{
-		{9000, 1600, true},
-		{9001, 1600, false},
-		{10000, 800, false},
-		{12500, 400, false},
-		{13800, 200, false},
+		{9000, 1600},
+		{9001, 1600},
+		{10000, 800},
+		{12500, 400},
+		{13800, 200},
+		{14200, 0},
 	} {
 		t.Run(fmt.Sprint(tc.size), func(t *testing.T) {
 			criteria := []any{map[string]any{"criterion": "verify", "state": "met", "evidence": strings.Repeat("证", 200)}}
@@ -170,12 +171,13 @@ func TestTaskGetSummaryBudgetStages(t *testing.T) {
 			delete(input, "view")
 			summary, size := readTaskSummary(t, input)
 			got := summary["task"].(map[string]any)
-			nested, present := got["supervision"].(map[string]any)["criteria"]
-			if present != tc.duplicate || present && !reflect.DeepEqual(nested, criteria) {
-				t.Fatal("wrong criteria deduplication stage")
+			if _, present := got["supervision"].(map[string]any)["criteria"]; present {
+				t.Fatal("summary repeated the root criteria")
 			}
 			want := strings.Repeat("记", tc.keep)
-			if tc.keep < 1600 {
+			if tc.keep == 0 {
+				want = "[truncated; request view=full for notes]"
+			} else if tc.keep < 1600 {
 				want += " … [truncated]"
 			}
 			if got["notes"] != want || size > 9000 {
@@ -245,5 +247,115 @@ func TestTaskGetSummaryFitsProxyAfterLongHistory(t *testing.T) {
 				t.Fatal("expected only the latest review after deduplication")
 			}
 		})
+	}
+}
+
+func TestTaskGetSummaryRepeatedCriteria(t *testing.T) {
+	labels := []string{"Build the sample", "Check the output", "Publish the report"}
+	var criteria []any
+	for _, label := range labels {
+		criteria = append(criteria, map[string]any{"criterion": label, "state": "met", "evidence": strings.Repeat("proof ", 40)})
+	}
+	brief := map[string]any{"criteria": labels, "done_when": labels, "request": map[string]any{"text": strings.Repeat("scope ", 100)}}
+	supervision := map[string]any{"criteria": criteria, "done_when": labels, "progress": map[string]any{"text": "Ready for review"}}
+	task := map[string]any{"id": "sample", "title": "Sample", "phase": "idle", "notes": strings.Repeat("note ", 200), "brief": brief, "supervision": supervision}
+	input := map[string]any{"task": task, "criteria": criteria, "review": map[string]any{"here": true}}
+	summary, size := readTaskSummary(t, input)
+	full, err := TaskGetReply(TaskGetFull, nil, time.Time{}, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, present := summary["snapshot"]; present || !reflect.DeepEqual(summary["criteria"], criteria) {
+		t.Fatal("unexpected conditional fields or missing canonical evidence")
+	}
+	got := summary["task"].(map[string]any)
+	for _, key := range []string{"brief", "supervision"} {
+		row := got[key].(map[string]any)
+		if row["criteria"] != nil || row["done_when"] != nil {
+			t.Fatalf("%s repeats the root criteria", key)
+		}
+	}
+	read := func(view string, token *string) string {
+		t.Helper()
+		raw, err := TaskGetReply(view, token, time.Time{}, input)
+		if err != nil || !json.Valid([]byte(raw)) {
+			t.Fatalf("invalid reply %q: %v", raw, err)
+		}
+		return raw
+	}
+	token := ""
+	first := read("", &token)
+	var receipt struct{ Snapshot string }
+	if err := json.Unmarshal([]byte(first), &receipt); err != nil || receipt.Snapshot == "" {
+		t.Fatalf("missing snapshot: %s", first)
+	}
+	token = receipt.Snapshot
+	same := read("", &token)
+	if same != fmt.Sprintf(`{"id":"sample","snapshot":%q,"unchanged":true}`, token) {
+		t.Fatalf("unchanged = %s", same)
+	}
+	if read(TaskGetFull, &token) != full {
+		t.Fatal("conditional read changed full")
+	}
+	batch, err := TaskGet(json.RawMessage(`{"ids":["sample"]}`), func(json.RawMessage) (string, error) {
+		return read("", nil), nil
+	})
+	if err != nil || strings.Contains(batch, "snapshot") {
+		t.Fatalf("batch: %s %v", batch, err)
+	}
+	t.Logf("full=%d summary=%d ids=%d conditional=%d unchanged=%d", len(full), size, len(batch), len(first), len(same))
+
+	brief["done_when"] = []string{"Original scope"}
+	proof := strings.Repeat("distinct", 180)
+	brief["result"] = map[string]any{"criteria": []any{map[string]any{"criterion": labels[0], "evidence": proof}}}
+	supervision["done_when"] = []string{labels[1], labels[0], labels[2]}
+	changed := read("", nil)
+	if !strings.Contains(changed, proof) || !strings.Contains(changed, "Original scope") ||
+		!strings.Contains(changed, `"done_when":["Check the output","Build the sample"`) {
+		t.Fatal("distinct evidence or scope lost")
+	}
+}
+
+func TestTaskGetSnapshotTracksVisibleChanges(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	brief := map[string]any{"due_at": now.Add(time.Hour)}
+	progress := map[string]any{"text": strings.Repeat("x", summaryProgressRunes)}
+	supervision := map[string]any{"progress": progress}
+	task := map[string]any{"id": "sample", "phase": "waiting", "brief": brief, "supervision": supervision}
+	input := map[string]any{"task": task, "criteria": []any{}, "review": ReviewStateOf("a", true, false)}
+	read := func(token string) string {
+		t.Helper()
+		raw, err := TaskGetReply("", &token, now, input)
+		var out struct {
+			Task      json.RawMessage
+			Snapshot  string
+			Unchanged bool
+		}
+		if err != nil || json.Unmarshal([]byte(raw), &out) != nil || out.Unchanged || out.Task == nil || out.Snapshot == token {
+			t.Fatalf("expected fresh detail: %s %v", raw, err)
+		}
+		return out.Snapshot
+	}
+	token := read("")
+	for _, change := range []func(){
+		func() { now = now.Add(time.Hour) },
+		func() { brief["overdue_at"] = now },
+		func() { brief["estimate_due_told_at"] = now },
+		func() { task["wait_state"] = map[string]any{"reason": "new target"} },
+		func() { progress["evidence"] = []string{"new proof"} },
+		func() { progress["text"] = strings.Repeat("x", summaryProgressRunes) + "a" },
+		func() { progress["text"] = strings.Repeat("x", summaryProgressRunes) + "b" },
+		func() { supervision["criteria"] = []any{map[string]any{"return_pending": true}} },
+		func() { input["review"] = ReviewStateOf("a", true, true) },
+		func() { input["review"] = ReviewStateOf("a", false, true) },
+		func() { input["links"] = []any{map[string]any{"label": "delivery"}} },
+		func() { task["start_error"] = "failed to start" },
+	} {
+		change()
+		token = read(token)
+	}
+	brief["due_at"] = "unknown"
+	if read(token) != "" {
+		t.Fatal("unreliable deadline issued a snapshot")
 	}
 }

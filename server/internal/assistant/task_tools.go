@@ -20,10 +20,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-type taskToolTarget struct {
-	ID assistantwire.TaskID `json:"id"`
-}
-
 func (s *Service) toolKernelTask(ctx context.Context, machine, self, name string, args json.RawMessage) (string, error) {
 	switch name {
 	case "task_list":
@@ -99,10 +95,11 @@ func (s *Service) toolTaskList(ctx context.Context, args json.RawMessage) (strin
 
 func (s *Service) toolTaskGet(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	var in struct {
-		taskToolTarget
-		View string `json:"view"`
+		ID         assistantwire.TaskID `json:"id"`
+		View       string               `json:"view"`
+		IfSnapshot *string              `json:"if_snapshot"`
 	}
-	if err := reqbody.DecodeTaskArgsWithAlias(args, &in, "id", "todo_id", "id*, view"); err != nil {
+	if err := reqbody.DecodeTaskArgsWithAlias(args, &in, "id", "todo_id", "id*, view, if_snapshot"); err != nil {
 		return "", err
 	}
 	t, _, found, err := s.viewedTodoRuns(ctx, strings.TrimSpace(in.ID.String()), false, false)
@@ -122,7 +119,10 @@ func (s *Service) toolTaskGet(ctx context.Context, self string, args json.RawMes
 		}
 		detail.StartFailure, detail.RetryWith = s.taskStartFailureOf(ctx, t.Todo)
 	}
-	return taskview.TaskGetReply(in.View, struct {
+	if outward || t.blockerReadFailed {
+		in.IfSnapshot = nil
+	}
+	return taskview.TaskGetReply(in.View, in.IfSnapshot, s.viewBook.Now(), struct {
 		Task     taskDetailRow                  `json:"task"`
 		Criteria []briefs.BriefCriterion        `json:"criteria"`
 		Links    []assistantwire.TaskLinkRecord `json:"links,omitempty"`

@@ -15,7 +15,12 @@ the current turn. Let it finish and confirm it has stopped before parking.
 
 Main assigns work to existing directions and creates a direction only at the owner's request. Use the work-log card for a direction summary when available.
 
-{{if .TasksKernel}}Use `task_get(id)` for task details and criteria.
+{{if .TasksKernel}}For status only, use `task_get(ids=["a","b"])` in small batches, even for one task. Send only `ids`.
+For a repeated single-task summary, start with `task_get(id, if_snapshot="")` and pass the returned `snapshot`
+as `if_snapshot` on the next check of that task. Use `unchanged` only with the prior summary in hand.
+On a change, warning, overdue reminder or error, read `task_get(id)` for the current criteria and evidence.
+Before acceptance, check the evidence against each criterion. Use `task_get(id, view="full")` for complete
+notes, history or clipped evidence. A compact row or unchanged reply alone cannot justify acceptance.
 
 - `task_gates(id, action, kind?, target?, condition?, gate_id?)` — `list` needs no other fields. `add` takes `kind` and `target` (prerequisite ID for `todo_done`, PR URL for `pr_merged`, check reference for `manual_wait`). `remove`/`satisfy` need `gate_id`. Satisfy only owner-confirmed manual waits.
 - `task_links(id, action, link?)` — `list` needs no other fields. `add` takes `link.kind` and `link.external_ref` without `link.id`. `update` replaces mutable fields by `link.id`. `remove` takes only `link.id`. Use `role: "delivery"` for the task's own output and for `delivery_state`.
