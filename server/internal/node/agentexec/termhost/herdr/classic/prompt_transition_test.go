@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,6 +67,7 @@ func TestWindowsPromptRegistration(t *testing.T) {
 			var logs []string
 			c := &herdr.Client{Socket: f.sock, Log: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }}
 			h := NewHost(c, nil)
+			attachFakePromptClock(h, nil)
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			err := h.PromptPlatform(ctx, host.PaneRef{Kind: host.Herdr, ID: "w1:p1"}, "private-prompt-sentinel\nsecond line", true)
@@ -149,4 +151,214 @@ func TestPromptRefusalMetadata(t *testing.T) {
 		t.Fatalf("unexpected metadata: %s", got)
 	}
 	logPromptRefusal(nil, "after_no_agent", before, nil, time.Now())
+}
+
+func attachFakePromptClock(h *Host, onSleep func(step int, d time.Duration) error) *[]time.Duration {
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	var sleeps []time.Duration
+	h.now = func() time.Time { return now }
+	h.sleep = func(ctx context.Context, d time.Duration) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		sleeps = append(sleeps, d)
+		if onSleep != nil {
+			if err := onSleep(len(sleeps), d); err != nil {
+				return err
+			}
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		now = now.Add(d)
+		return nil
+	}
+	return &sleeps
+}
+
+func TestWindowsPromptPreCheckRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replies []any
+	}{
+		{
+			name: "unknown status settles to idle",
+			replies: []any{
+				map[string]any{"agent": claudeAgent("", "unknown", "w1:p1", "w1:t1", "w1", "/tmp/project", "")},
+				map[string]any{"agent": claudeAgent("", "unknown", "w1:p1", "w1:t1", "w1", "/tmp/project", "")},
+				map[string]any{"agent": claudeAgent("", "idle", "w1:p1", "w1:t1", "w1", "/tmp/project", "")},
+			},
+		},
+		{
+			name: "empty status settles to working",
+			replies: []any{
+				map[string]any{"agent": claudeAgent("", "", "w1:p1", "w1:t1", "w1", "/tmp/project", "")},
+				map[string]any{"agent": claudeAgent("", "working", "w1:p1", "w1:t1", "w1", "/tmp/project", "")},
+			},
+		},
+		{
+			name: "transient agent_not_found then unknown settles to idle",
+			replies: []any{
+				herdrFail{Code: "agent_not_found", Message: "agent target w1:p1 not found"},
+				herdrFail{Code: "agent_not_found", Message: "agent target w1:p1 not found"},
+				map[string]any{"agent": claudeAgent("", "unknown", "w1:p1", "w1:t1", "w1", "/tmp/project", "")},
+				map[string]any{"agent": claudeAgent("registered-session", "idle", "w1:p1", "w1:t1", "w1", "/tmp/project", "")},
+			},
+		},
+		{
+			name: "transient rpc error settles to done",
+			replies: []any{
+				herdrFail{Code: "internal_error", Message: "synthetic transient lookup"},
+				map[string]any{"agent": claudeAgent("registered-session", "done", "w1:p1", "w1:t1", "w1", "/tmp/project", "")},
+			},
+		},
+		{
+			name: "empty agent before detection settles to idle",
+			replies: []any{
+				map[string]any{"agent": map[string]any{"pane_id": "w1:p1", "agent": "", "agent_status": "unknown"}},
+				map[string]any{"agent": claudeAgent("", "idle", "w1:p1", "w1:t1", "w1", "/tmp/project", "")},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeHerdr(t)
+			var attempt atomic.Int32
+			f.handle("agent.get", func(map[string]any) any {
+				idx := int(attempt.Add(1)) - 1
+				if idx >= len(tc.replies) {
+					idx = len(tc.replies) - 1
+				}
+				return tc.replies[idx]
+			})
+			c := &herdr.Client{Socket: f.sock}
+			h := NewHost(c, nil)
+			sleeps := attachFakePromptClock(h, nil)
+			err := h.PromptPlatform(context.Background(), host.PaneRef{Kind: host.Herdr, ID: "w1:p1"}, "first task\nline two", true)
+			if err != nil {
+				t.Fatalf("expected recovery after transient startup state, got err=%v (agent.get calls=%d)", err, attempt.Load())
+			}
+			if got := int(attempt.Load()); got != len(tc.replies)+1 {
+				t.Fatalf("expected %d agent.get calls (%d pre-check + 1 post-paste), got %d", len(tc.replies)+1, len(tc.replies), got)
+			}
+			if len(*sleeps) != len(tc.replies) {
+				t.Fatalf("expected %d waits (%d retries + 1 paste gap), got %v", len(tc.replies), len(tc.replies)-1, *sleeps)
+			}
+			if submits := f.trace("pane.send_keys"); len(submits) != 1 || !strings.Contains(submits[0], "enter") {
+				t.Fatalf("expected one submit after recovery: calls=%v", submits)
+			}
+		})
+	}
+}
+
+func TestWindowsPromptPreCheckTimeoutRefusesBeforeUnknownStatus(t *testing.T) {
+	f := newFakeHerdr(t)
+	var calls atomic.Int32
+	f.handle("agent.get", func(map[string]any) any {
+		calls.Add(1)
+		return map[string]any{"agent": claudeAgent("", "unknown", "w1:p1", "w1:t1", "w1", "/tmp/project", "")}
+	})
+	var logs []string
+	c := &herdr.Client{Socket: f.sock, Log: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }}
+	h := NewHost(c, nil)
+	sleeps := attachFakePromptClock(h, nil)
+
+	err := h.PromptPlatform(context.Background(), host.PaneRef{Kind: host.Herdr, ID: "w1:p1"}, "first task", true)
+	if !errors.Is(err, host.ErrNotDelivered) || errors.Is(err, host.ErrNoAgent) {
+		t.Fatalf("timeout refusal must be ErrNotDelivered without ErrNoAgent: %v", err)
+	}
+	if calls.Load() < 2 {
+		t.Fatalf("expected multiple agent.get attempts before refusal, got %d", calls.Load())
+	}
+	var total time.Duration
+	for _, d := range *sleeps {
+		total += d
+	}
+	if total != promptBeforeWait {
+		t.Fatalf("expected bounded retry window %s, slept %s (%v)", promptBeforeWait, total, *sleeps)
+	}
+	if len(f.trace("pane.send_text", "pane.send_keys")) != 0 {
+		t.Fatalf("timed-out unknown agent received terminal input: %v", f.trace("pane.send_text", "pane.send_keys"))
+	}
+	found := false
+	for _, line := range logs {
+		if strings.Contains(line, "classic_prompt_refused reason=before_unknown_status ") && strings.Contains(line, "elapsed_ms=3000") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected before_unknown_status refusal log with elapsed_ms=3000, got %v", logs)
+	}
+}
+
+func TestWindowsPromptPreCheckRespectsContextCancel(t *testing.T) {
+	f := newFakeHerdr(t)
+	var calls atomic.Int32
+	f.handle("agent.get", func(map[string]any) any {
+		calls.Add(1)
+		return map[string]any{"agent": claudeAgent("", "unknown", "w1:p1", "w1:t1", "w1", "/tmp/project", "")}
+	})
+	var logs []string
+	c := &herdr.Client{Socket: f.sock, Log: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }}
+	h := NewHost(c, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	attachFakePromptClock(h, func(step int, _ time.Duration) error {
+		if step == 2 {
+			cancel()
+			return ctx.Err()
+		}
+		return nil
+	})
+
+	err := h.PromptPlatform(ctx, host.PaneRef{Kind: host.Herdr, ID: "w1:p1"}, "first task", true)
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, host.ErrNotDelivered) || errors.Is(err, host.ErrNoAgent) {
+		t.Fatalf("expected canceled ErrNotDelivered without ErrNoAgent, got %v", err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected retry loop to stop on cancel after 2 calls, got %d", calls.Load())
+	}
+	if len(f.trace("pane.send_text", "pane.send_keys")) != 0 {
+		t.Fatalf("canceled pre-check sent terminal input: %v", f.trace("pane.send_text", "pane.send_keys"))
+	}
+	found := false
+	for _, line := range logs {
+		if strings.Contains(line, "classic_prompt_refused reason=before_canceled ") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected before_canceled refusal log, got %v", logs)
+	}
+}
+
+func TestWindowsPromptPreCheckDoesNotRetryPermanentRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply any
+	}{
+		{name: "pane gone", reply: herdrFail{Code: "pane_not_found", Message: "pane closed"}},
+		{name: "blocked dialog", reply: map[string]any{"agent": claudeAgent("", "blocked", "w1:p1", "w1:t1", "w1", "/tmp/project", "")}},
+		{name: "offline status", reply: map[string]any{"agent": claudeAgent("", "offline", "w1:p1", "w1:t1", "w1", "/tmp/project", "")}},
+		{name: "launch pending", reply: map[string]any{"agent": map[string]any{"pane_id": "w1:p1", "agent": "claude", "agent_status": "unknown", "launch_pending": true}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeHerdr(t)
+			var calls atomic.Int32
+			f.handle("agent.get", func(map[string]any) any {
+				calls.Add(1)
+				return tc.reply
+			})
+			c := &herdr.Client{Socket: f.sock}
+			h := NewHost(c, nil)
+			sleeps := attachFakePromptClock(h, nil)
+
+			err := h.PromptPlatform(context.Background(), host.PaneRef{Kind: host.Herdr, ID: "w1:p1"}, "first task", true)
+			if err == nil {
+				t.Fatal("expected refusal")
+			}
+			if calls.Load() != 1 || len(*sleeps) != 0 {
+				t.Fatalf("permanent refusal retried: calls=%d sleeps=%v", calls.Load(), *sleeps)
+			}
+		})
+	}
 }
