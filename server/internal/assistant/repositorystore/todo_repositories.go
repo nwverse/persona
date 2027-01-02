@@ -12,7 +12,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/bgjob/jobstore"
-	"github.com/nwverse/persona/server/internal/assistant/conversation/frontlane"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/frontlane/claimstore"
 	"github.com/nwverse/persona/server/internal/assistant/externalsourcestore"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -41,9 +40,6 @@ type workflowBudgetStore = budgetstore.Store
 type sentStore = sentstore.Store
 type frontLaneStore = claimstore.Store
 type subStore = substore.Store
-
-// The front lane reaches its claims through the manager's store (assistant/route.go).
-var _ frontlane.Store = (*Store)(nil)
 
 // Store adds repository persistence to the manager's ordinary database store.
 // Embedding preserves every unrelated assistant store capability on the same connection pool.
