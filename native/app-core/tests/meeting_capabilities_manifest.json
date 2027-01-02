@@ -1,0 +1,48 @@
+{
+  "meeting_echo": [
+    "exact_echo",
+    "asr_punctuation_and_case",
+    "participant_inside_span",
+    "just_outside_margin",
+    "overlap_only_within_margin_after",
+    "overlap_only_within_margin_before",
+    "merged_with_participant_below_threshold",
+    "merged_with_short_interjection_above_threshold",
+    "containment_exactly_at_threshold",
+    "containment_below_threshold",
+    "chinese_echo",
+    "chinese_participant_inside_span",
+    "japanese_halfwidth_echo",
+    "japanese_participant_inside_span",
+    "mixed_chinese_english_echo",
+    "mixed_chinese_english_participant",
+    "zero_length_line_inside",
+    "zero_length_line_outside",
+    "legacy_span_time_rule",
+    "legacy_span_less_than_half",
+    "legacy_span_has_no_margin",
+    "words_of_another_span",
+    "single_character_in_answer",
+    "single_character_not_in_answer",
+    "punctuation_only_line"
+  ],
+  "meeting_transcription_problems": [
+    "refused",
+    "busy",
+    "unreachable",
+    "no_upstream",
+    "failed",
+    "bad_frame",
+    "unknown_extension_code",
+    "unknown_problem",
+    "no_interim"
+  ],
+  "capability_matrix": [
+    "no-model",
+    "no-launcher",
+    "hub-offline",
+    "no-push",
+    "no-channel",
+    "all-healthy"
+  ]
+}

@@ -751,3 +751,21 @@ func TestUltracodeListKeyTracksAllFields(t *testing.T) {
 		seen[key] = name
 	}
 }
+
+func TestListKeyRuntimeMetadataChangesArePublished(t *testing.T) {
+	row := proto.Session{SessionID: "runtime-session", SourceKind: "runtime", Cwd: "/work/project", Launcher: "runtime"}
+	before := listKey([]proto.Session{row})
+	for name, change := range map[string]func(*proto.Session){
+		"directory": func(s *proto.Session) { s.Cwd = "/work/.persona/assistant" },
+		"launcher":  func(s *proto.Session) { s.Launcher = "saved-launcher" },
+		"ownership": func(s *proto.Session) { s.StartedByPersona = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := row
+			change(&changed)
+			if listKey([]proto.Session{changed}) == before {
+				t.Fatal("runtime metadata change was suppressed")
+			}
+		})
+	}
+}

@@ -597,12 +597,8 @@ type webPublishHost struct {
 	s *Service
 }
 
-func (h webPublishHost) CanonicalMachine(machine string) string { return h.s.canonical(machine) }
 func (h webPublishHost) ConfirmOutboundOrErr(ctx context.Context, machine, self, targetMachine, targetSession, tool, text, summary string, args json.RawMessage, nothing string) error {
 	return h.s.confirmOutboundOrErr(ctx, machine, self, targetMachine, targetSession, tool, text, summary, args, nothing)
-}
-func (h webPublishHost) ExecutionMachine(ctx context.Context, machine, session string, assistant bool) string {
-	return h.s.fileTransferCallerMachine(ctx, machine, session, assistant)
 }
 
 func (h webPublishHost) Session(ctx context.Context, machine, id string) (proto.Session, bool) {
@@ -753,12 +749,6 @@ func (h webPublishHost) AgentParentSession(ctx context.Context, machine, session
 	return parentMachine, parentSession, origin, ok && parentSession != "", nil
 }
 
-func (h webPublishHost) ReadViewHTML(ctx context.Context, machine, session, viewID string, version int64) (string, string, error) {
-	return h.s.viewsComp().ReadViewHTML(ctx, machine, session, viewID, version)
-}
-func (h webPublishHost) MachineTrust(ctx context.Context, id string) error {
-	return h.s.machineTrust(ctx, id)
-}
 func (h webPublishHost) AskQuestion(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
 	return h.s.Ask(ctx, ix)
 }
