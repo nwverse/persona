@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // TaskAgentSettledIn is taskAgentSettled for c, one of task t's current agents (agents, without the superseded ones):
@@ -133,6 +134,19 @@ func TodoObservedPRState(t Todo, url string) (stages.TodoPRStatus, bool) {
 		}
 	}
 	return stages.TodoPRStatus{}, false
+}
+
+// ObservedPRHead returns the latest observed head OID for url on to-do t, or "".
+func (t Todo) ObservedPRHead(url string) string {
+	f, _ := TodoObservedPRState(t, url)
+	return f.HeadOID
+}
+
+// HasLinkedMachine reports whether machine has a non-dismissed agent linked to t.
+func (t Todo) HasLinkedMachine(machine wireids.MachineID) bool {
+	return slices.ContainsFunc(t.Agents, func(agent TodoAgent) bool {
+		return agent.MachineID == string(machine) && agent.DismissedAt == nil
+	})
 }
 
 func (t Todo) WaitingAfter() bool {

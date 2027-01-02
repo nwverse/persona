@@ -317,7 +317,7 @@ func CriterionVerification(state assistantwire.TodoStoryCriterionState, by strin
 	v := storyCriterionVerification(state, by, false)
 	if state == assistantwire.TodoStoryCriterionMet && v == assistantwire.TodoStoryVerificationVerified {
 		for _, artifact := range artifacts {
-			if artifact.Stale || artifact.ObservedState == assistantwire.CriterionObservedStateNotIn {
+			if artifact.Stale || artifact.ObservedState == assistantwire.CriterionObservedStateNotIn || artifact.VersionUnverified {
 				return assistantwire.TodoStoryVerificationUnknown
 			}
 		}

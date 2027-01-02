@@ -70,7 +70,7 @@ func CleanCriterionArtifactsWithBase(input []assistantwire.CriterionArtifact, de
 		if len(a.Label) > 200 || len(a.URL) > 2048 || len(a.Path) > 4096 || len(a.HeadOid) > 128 || len(a.Build) > 256 {
 			return nil, fmt.Errorf("%s (%s): field too long", loc, a.Kind)
 		}
-		a.CurrentBuild, a.Stale = "", false
+		a.CurrentBuild, a.Stale, a.VersionUnverified = "", false, false
 		a.CurrentHeadOid, a.ObservedState, a.ObservedAt, a.VersionChangedAt = "", "", "", ""
 		if a.URL != "" {
 			u, err := url.Parse(a.URL)
@@ -210,4 +210,27 @@ func artifactPathStrictlyInside(cleanBase, candidate string) bool {
 	}
 	prefix := strings.TrimRight(baseKey, sep) + sep
 	return strings.HasPrefix(candKey, prefix) && len(candKey) > len(prefix)
+}
+
+// FormatArtifactWarnings formats deduplicated artifact sanitization reminders for tool receipts.
+func FormatArtifactWarnings(warnings []string) string {
+	var unique []string
+	for _, w := range warnings {
+		w = strings.TrimSpace(w)
+		if w != "" && !slices.Contains(unique, w) {
+			unique = append(unique, w)
+		}
+	}
+	if len(unique) == 0 {
+		return ""
+	}
+	return " Note: " + strings.Join(unique, " ")
+}
+
+// AppendArtifactWarnings appends formatted artifact warnings to a successful tool receipt.
+func AppendArtifactWarnings(out string, err error, warnings []string) string {
+	if err != nil {
+		return out
+	}
+	return out + FormatArtifactWarnings(warnings)
 }

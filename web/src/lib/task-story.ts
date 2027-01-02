@@ -128,7 +128,7 @@ function freshObservation(at: string | undefined, now: number): boolean {
 
 function contradictoryArtifacts(entry: StoryCriterionEntry): boolean {
   return entry.mark === "stale" || (entry.artifacts ?? []).some((artifact) =>
-    artifact.stale === true || artifact.observed_state === "not_in");
+    artifact.stale === true || artifact.version_unverified === true || artifact.observed_state === "not_in");
 }
 
 /** Only a complete set of pinned, fresh, included deployment observations supports artifact-based promotion.
