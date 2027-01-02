@@ -59,6 +59,6 @@ Any website, hosted service, package, or app store listing outside official nwve
 
 If you would like to request written permission for a use of the Persona Marks not covered by this policy, or if you want to report suspected trademark misuse or impersonation, please contact:
 
-- **Email:** `hi` [at] `personaside.com` (also linked on the official site at <https://personaside.com/#contact>)
+- **Contact:** <https://personaside.com/#contact>
 
 nwverse reserves all rights not expressly granted in this policy and may update this policy from time to time.
