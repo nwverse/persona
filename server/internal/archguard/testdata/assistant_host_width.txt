@@ -23,7 +23,7 @@ memorydream           10   # embeds platform.Base, platform.Routes
 agentswitch           4    # embeds platform.Base, platform.SessionLookup
 logicalhistory        13   # embeds platform.Base, platform.Routes
 convswitch            5    # embeds platform.Base, platform.Routes
-trackapi              10   # embeds nothing
+trackapi              5    # embeds platform.Base, platform.Routes
 task/supervisionpolicy 20   # embeds nothing
 feed                  10   # embeds platform.Base
 approvaldurable       4    # embeds platform.Base

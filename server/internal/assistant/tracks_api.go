@@ -2,11 +2,9 @@ package assistant
 
 import (
 	"context"
-	"net/http"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
-	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/trackapi"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -19,9 +17,10 @@ import (
 // holds only its Host and explicit collaborator options, then the tracks' other routes.
 func (s *Service) trackRoutes() {
 	trackapi.New(
-		&trackAPIHost{s},
+		&trackAPIHost{Base: s, Routes: s, s: s},
 		trackapi.WithMessages(s),
 		trackapi.WithSchedule(s.schedule),
+		trackapi.WithSupervisors(s.supervisors),
 		trackapi.WithManagerID(s.id),
 	).Routes()
 	s.trackSpaceMDRoutes()      // track_space_md.go
@@ -59,15 +58,15 @@ func (r *trackRow) Override() []byte                      { return r.e.Override 
 func (r *trackRow) CaptureTarget() bool                   { return r.e.Config.CaptureTarget }
 func (r *trackRow) Dir() string                           { return trackRel(r.e) }
 
-// trackAPIHost is the tracks API's Host: the Service it forwards to, held in a field (platform_host.go says why).
-type trackAPIHost struct{ s *Service }
+// trackAPIHost is the tracks API's Host: platform.Base and platform.Routes from *Service, with *Service held in a
+// field so the compiler writes no wrapper for the Service's other methods (platform_host.go).
+type trackAPIHost struct {
+	platform.Base
+	platform.Routes
+	s *Service
+}
 
 var _ trackapi.Host = (*trackAPIHost)(nil)
-
-func (h *trackAPIHost) Handle(pattern string, fn http.HandlerFunc)  { h.s.handle(pattern, fn) }
-func (h *trackAPIHost) Store() platform.Store                       { return h.s.store() }
-func (h *trackAPIHost) Logf(format string, args ...any)             { h.s.logf(format, args...) }
-func (h *trackAPIHost) Location(ctx context.Context) *time.Location { return h.s.location(ctx) }
 
 func (h *trackAPIHost) Tracks(ctx context.Context) []trackapi.Track {
 	list := h.s.tracks(ctx)
@@ -100,7 +99,3 @@ func (h *trackAPIHost) TracksChanged(slug, kind string) {
 }
 
 func (h *trackAPIHost) PrepareTrackSoon(slug string) { h.s.prepareTrackSoon(slug) }
-
-func (h *trackAPIHost) Supervisors(ctx context.Context) supervisionstore.Directory {
-	return h.s.supervisors(ctx)
-}
