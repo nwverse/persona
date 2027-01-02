@@ -1,5 +1,13 @@
 # HarmonyOS client lessons
 
+## An equal projection can still belong to a different view (#53045)
+
+A graph layout contains endpoint pairs, not the edge labels or actions on this render. Validate all seven
+fields against the cold result, rebuild maps in reading order and take edge objects from the current view.
+For an export, keep the sheet header and require an exact round trip through both separator conventions.
+For older-hub due groups, key by the caller's next local midnight, not a fixed day length. A validated
+`null` wait means stop, while a missing result still needs the local reader.
+
 ## A retained counts view is not a decoded view (#52981)
 
 The shared reducer keeps the original JSON. The local parser validates row details, wraps unknown held reasons

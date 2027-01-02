@@ -421,14 +421,19 @@ func TestPromoteManagerDBTxRealPG(t *testing.T) {
 
 	// 3. In-flight prepared_approvals -> 'uncertain', unclaimable, and completed row untouched.
 	for _, id := range []string{"ix-composing", "ix-pending", "ix-executing"} {
-		claimed, state, err := d.ClaimPreparedApprovalExecution(ctx, id, now, now)
-		if err != nil || claimed || state != PreparedApprovalUncertain {
-			t.Fatalf("Claim(%s) = (claimed=%v, state=%q, err=%v), want (false, uncertain, nil)", id, claimed, state, err)
+		tag, err := d.pool.Exec(ctx, `UPDATE prepared_approvals SET state = 'executing', updated_at = clock_timestamp()
+			WHERE interaction_id = $1 AND created_at = $2 AND state = 'pending' AND expires_at > clock_timestamp()`, id, now.UTC())
+		if err != nil || tag.RowsAffected() != 0 {
+			t.Fatalf("claim SQL(%s) = (affected=%d, err=%v), want (0, nil)", id, tag.RowsAffected(), err)
+		}
+		var state string
+		if err := d.pool.QueryRow(ctx, `SELECT state FROM prepared_approvals WHERE interaction_id = $1`, id).Scan(&state); err != nil || state != preparedApprovalUncertain {
+			t.Fatalf("prepared_approvals(%s) state = (%q, %v), want %q", id, state, err, preparedApprovalUncertain)
 		}
 	}
-	stCompleted, _, _, _, found, err := d.GetPreparedApproval(ctx, "ix-completed")
-	if err != nil || !found || stCompleted != PreparedApprovalCompleted {
-		t.Fatalf("ix-completed = (%q, %v, %v)", stCompleted, found, err)
+	var stCompleted string
+	if err := d.pool.QueryRow(ctx, `SELECT state FROM prepared_approvals WHERE interaction_id = $1`, "ix-completed").Scan(&stCompleted); err != nil || stCompleted != "completed" {
+		t.Fatalf("ix-completed = (%q, %v), want completed", stCompleted, err)
 	}
 
 	// 4. sent_messages and sent_as_user transitions.

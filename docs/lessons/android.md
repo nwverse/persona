@@ -1,5 +1,13 @@
 # Lessons: Android
 
+## A published bot row is not a node roster (#53045)
+
+Check the words the Agents list actually selected and the order of the filtered rows. The app has no
+node home ID or folder grant, so a text replay cannot verify reachability, status or permission to send.
+Use the published row ID for pins. For a tray, sample pending cards before ownership filtering, not just
+those the tray kept. For a due refresh, compare one clock sample and the returned board together. Never
+start a second timer or another request to observe the delay.
+
 ## A null session row loses the reason (#52981)
 
 `lookupLink` returns the same empty row for a deleted session and a non-detail. A 404 on the exact list can also

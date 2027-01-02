@@ -18,6 +18,7 @@ import (
 	"github.com/emersion/go-imap/v2/imapserver/imapmemserver"
 
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable/approvalstore"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/db"
@@ -42,7 +43,6 @@ func receiptSMTP(t *testing.T, ack bool) (int, *atomic.Int32, <-chan string) {
 				return
 			}
 			serveSubmission(conn, ack, messages, &attempts)
-
 		}
 	}()
 	return ln.Addr().(*net.TCPAddr).Port, &attempts, messages
@@ -218,8 +218,8 @@ func TestMailSendAttachmentTargetsNeedSeparateApproval(t *testing.T) {
 // T7 exercises the production prepared_approvals claim across a manager restart.
 // A missing DATA reply is uncertain. A missing QUIT reply after 250 is a receipt.
 func TestMailOutboundReceiptsPostgres(t *testing.T) {
-	store := storagePostgres(t)
-	ctx := t.Context()
+	store, ctx := storagePostgres(t), t.Context()
+	approvals := approvalstore.NewFromDB(store)
 	for _, ack := range []bool{false, true} {
 		t.Run(fmt.Sprintf("queued=%v", ack), func(t *testing.T) {
 			port, attempts, messages := receiptSMTP(t, ack)
@@ -239,11 +239,11 @@ func TestMailOutboundReceiptsPostgres(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := store.SavePreparedApproval(ctx, card.ID, card.CreatedAt, card.ExpiresAt, d.Family(), d.ToolName(), d.MachineID(), d.SessionID(), key, envelope); err != nil {
+			if err := approvals.SavePreparedApproval(ctx, card.ID, card.CreatedAt, card.ExpiresAt, d.Family(), d.ToolName(), d.MachineID(), d.SessionID(), key, envelope); err != nil {
 				t.Fatal(err)
 			}
-			state, created, expires, saved, ok, err := store.GetPreparedApproval(ctx, card.ID)
-			if err != nil || !ok || state != db.PreparedApprovalPending {
+			state, created, expires, saved, ok, err := approvals.GetPreparedApproval(ctx, card.ID)
+			if err != nil || !ok || state != approvalstore.PreparedApprovalPending {
 				t.Fatalf("load receipt: %s %v", state, err)
 			}
 			var restored approval.Durable
@@ -260,13 +260,13 @@ func TestMailOutboundReceiptsPostgres(t *testing.T) {
 				t.Fatalf("expired approval: %v", err)
 			}
 			expiredID := card.ID + ":expired"
-			if err := store.SavePreparedApproval(ctx, expiredID, created, time.Now().UTC().Add(-time.Minute), d.Family(), d.ToolName(), d.MachineID(), d.SessionID(), key+":expired", envelope); err != nil {
+			if err := approvals.SavePreparedApproval(ctx, expiredID, created, time.Now().UTC().Add(-time.Minute), d.Family(), d.ToolName(), d.MachineID(), d.SessionID(), key+":expired", envelope); err != nil {
 				t.Fatal(err)
 			}
-			if claimed, _, err := store.ClaimPreparedApprovalExecution(ctx, expiredID, created, expires); err != nil || claimed || attempts.Load() != 0 {
+			if claimed, _, err := approvals.ClaimPreparedApprovalExecution(ctx, expiredID, created, expires); err != nil || claimed || attempts.Load() != 0 {
 				t.Fatalf("expired claim: %v %v", claimed, err)
 			}
-			if claimed, _, err := store.ClaimPreparedApprovalExecution(ctx, card.ID, created, time.Now()); err != nil || !claimed {
+			if claimed, _, err := approvals.ClaimPreparedApprovalExecution(ctx, card.ID, created, time.Now()); err != nil || !claimed {
 				t.Fatalf("claim: %v %v", claimed, err)
 			}
 			_, applyErr := h.ExecuteDurableApproval(ctx, restored, answer)
@@ -285,17 +285,17 @@ func TestMailOutboundReceiptsPostgres(t *testing.T) {
 			if !strings.HasSuffix(id, "@example.com") {
 				t.Fatalf("invalid id: %q", id)
 			}
-			terminal := db.PreparedApprovalCompleted
+			terminal := approvalstore.PreparedApprovalCompleted
 			if !ack {
-				terminal = db.PreparedApprovalFailed
+				terminal = approvalstore.PreparedApprovalFailed
 				if applyErr == nil || !strings.Contains(applyErr.Error(), "maybe_sent") || !strings.Contains(applyErr.Error(), id) {
 					t.Fatalf("uncertain receipt: %v", applyErr)
 				}
 			}
-			if err := store.FinishPreparedApproval(ctx, card.ID, created, terminal); err != nil {
+			if err := approvals.FinishPreparedApproval(ctx, card.ID, created, terminal); err != nil {
 				t.Fatal(err)
 			}
-			if claimed, state, err := store.ClaimPreparedApprovalExecution(ctx, card.ID, created, time.Now()); err != nil || claimed || state != terminal {
+			if claimed, state, err := approvals.ClaimPreparedApprovalExecution(ctx, card.ID, created, time.Now()); err != nil || claimed || state != terminal {
 				t.Fatalf("duplicate claim: %v %s %v", claimed, state, err)
 			}
 			rows, err := sentstore.NewFromDB(store).SentAsUsersForInteractions(ctx, []string{card.ID}, created.Add(-time.Second))
