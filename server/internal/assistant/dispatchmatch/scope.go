@@ -192,3 +192,206 @@ func SameDirectoryMatch(machine, dir string, agents []Location, sameMachine func
 	}
 	return false
 }
+
+// ScopeTarget carries one execution workspace for scope-disjointness checks.
+type ScopeTarget struct {
+	machine  string
+	flexible bool
+	dir      string
+	altDir   string
+	repo     string
+	scratch  bool
+}
+
+// NewScopeTarget constructs a ScopeTarget for scope-disjointness checks.
+func NewScopeTarget(machine string, flexible bool, dir, altDir, repo string, scratch bool) ScopeTarget {
+	return ScopeTarget{machine: machine, flexible: flexible, dir: dir, altDir: altDir, repo: repo, scratch: scratch}
+}
+
+// BuildLocations converts eligible entries into scope locations.
+func BuildLocations(count int, at func(int) (machine, dir string, ok bool)) []Location {
+	var out []Location
+	for i := range count {
+		if m, d, ok := at(i); ok {
+			out = append(out, NewLocation(m, d))
+		}
+	}
+	return out
+}
+
+// BuildTaskScopeTarget normalizes a task's machine, run directory, original cwd and repo into a ScopeTarget.
+func BuildTaskScopeTarget(machine string, flexible bool, runDir, cwd, repo string, scratch bool,
+	resolve func(machine, dir string) (string, string)) ScopeTarget {
+	m, dir := resolve(machine, runDir)
+	_, altDir := resolve(machine, cwd)
+	if altDir == dir {
+		altDir = ""
+	}
+	_, resolvedRepo := resolve(machine, repo)
+	return NewScopeTarget(m, flexible, dir, altDir, resolvedRepo, scratch)
+}
+
+// HomeScopeResolvers returns a machine/directory normalizer and a cached-repo lookup that expand "~"
+// and fold linked-home aliases (HomeReal -> Home) via proto.HomeNamed so lexically distinct aliases of
+// the same directory or cached repository are compared under one canonical spelling.
+func HomeScopeResolvers(
+	machineInfo func(machine string) (id, home, homeReal string),
+	rawCachedRepo func(machine, dir string) string,
+) (resolve func(machine, dir string) (string, string), cachedRepo func(machine, dir string) string) {
+	resolve = func(machine, dir string) (string, string) {
+		machine, dir = strings.TrimSpace(machine), strings.TrimSpace(dir)
+		if id, home, homeReal := machineInfo(machine); id != "" || home != "" || homeReal != "" {
+			if id != "" {
+				machine = id
+			}
+			if dir != "" {
+				dir = proto.HomeNamed(proto.ExpandHome(dir, home), home, homeReal)
+			}
+		}
+		return machine, dir
+	}
+	cachedRepo = func(machine, dir string) string {
+		if rawCachedRepo == nil || strings.TrimSpace(dir) == "" {
+			return ""
+		}
+		m, normDir := resolve(machine, dir)
+		repo := rawCachedRepo(m, normDir)
+		if repo == "" {
+			if _, home, homeReal := machineInfo(m); home != "" && homeReal != "" {
+				if alt := proto.HomeNamed(normDir, homeReal, home); alt != normDir {
+					repo = rawCachedRepo(m, alt)
+				}
+			}
+		}
+		if repo == "" {
+			return ""
+		}
+		_, normRepo := resolve(m, repo)
+		return normRepo
+	}
+	return resolve, cachedRepo
+}
+
+// BuildTodoScopeTargets collects normalized scope targets from a to-do's non-dismissed agents, enriching
+// same-machine entries with planTarget metadata and falling back to planTarget before any agent links.
+func BuildTodoScopeTargets(agents int, agentAt func(int) (machine, dir string, eligible bool), planTarget *ScopeTarget,
+	resolve func(machine, dir string) (string, string), sameMachine func(string, string) bool) []ScopeTarget {
+	var targets []ScopeTarget
+	for i := range agents {
+		aMachine, aDir, ok := agentAt(i)
+		if !ok {
+			continue
+		}
+		machine, dir := resolve(aMachine, aDir)
+		var altDir, repo string
+		var scratch bool
+		if planTarget != nil && sameMachine(machine, planTarget.machine) {
+			repo = planTarget.repo
+			scratch = planTarget.scratch
+			if planTarget.dir != "" && planTarget.dir != dir {
+				altDir = planTarget.dir
+			} else if planTarget.altDir != "" && planTarget.altDir != dir {
+				altDir = planTarget.altDir
+			}
+		}
+		targets = append(targets, NewScopeTarget(machine, false, dir, altDir, repo, scratch))
+	}
+	if len(targets) == 0 && planTarget != nil {
+		targets = append(targets, *planTarget)
+	}
+	return targets
+}
+
+// ScopesProvablyDisjoint reports whether task and every target in todoTargets are provably disjoint in
+// machine, directory and repository scope. Any missing, relative, flexible-machine, scratch, same-machine
+// host-directory or overlapping path fails closed (returns false) so the read-only scope gate remains intact
+// whenever overlap cannot be ruled out.
+func ScopesProvablyDisjoint(task ScopeTarget, todoTargets []ScopeTarget,
+	isHost, sameMachine func(string, string) bool, cachedRepo func(string, string) string) bool {
+	if len(todoTargets) == 0 {
+		return false
+	}
+	taskMachine := strings.TrimSpace(task.machine)
+	if taskMachine == "" {
+		return false
+	}
+	taskDirRaw := cleanLookupPath(task.dir)
+	taskAltDirRaw := cleanLookupPath(task.altDir)
+	taskScratch := task.scratch || isScratchDir(taskDirRaw) || isScratchDir(taskAltDirRaw)
+	taskRepoRaw := cleanLookupPath(task.repo)
+	if taskRepoRaw == "" && !taskScratch && cachedRepo != nil {
+		if taskDirRaw != "" {
+			taskRepoRaw = cleanLookupPath(cachedRepo(taskMachine, taskDirRaw))
+		}
+		if taskRepoRaw == "" && taskAltDirRaw != "" {
+			taskRepoRaw = cleanLookupPath(cachedRepo(taskMachine, taskAltDirRaw))
+		}
+	}
+
+	for _, todo := range todoTargets {
+		todoMachine := strings.TrimSpace(todo.machine)
+		if todoMachine == "" {
+			return false
+		}
+		if !sameMachine(taskMachine, todoMachine) {
+			if task.flexible || todo.flexible {
+				return false
+			}
+			continue
+		}
+		todoDirRaw := cleanLookupPath(todo.dir)
+		todoAltDirRaw := cleanLookupPath(todo.altDir)
+		todoScratch := todo.scratch || isScratchDir(todoDirRaw) || isScratchDir(todoAltDirRaw)
+		if taskScratch || todoScratch {
+			return false
+		}
+		todoRepoRaw := cleanLookupPath(todo.repo)
+		if todoRepoRaw == "" && cachedRepo != nil {
+			if todoDirRaw != "" {
+				todoRepoRaw = cleanLookupPath(cachedRepo(todoMachine, todoDirRaw))
+			}
+			if todoRepoRaw == "" && todoAltDirRaw != "" {
+				todoRepoRaw = cleanLookupPath(cachedRepo(todoMachine, todoAltDirRaw))
+			}
+		}
+
+		taskPaths, ok := concreteScopePaths(taskMachine, taskDirRaw, taskAltDirRaw, taskRepoRaw, isHost)
+		if !ok {
+			return false
+		}
+		todoPaths, ok := concreteScopePaths(todoMachine, todoDirRaw, todoAltDirRaw, todoRepoRaw, isHost)
+		if !ok {
+			return false
+		}
+		for _, tp := range taskPaths {
+			for _, op := range todoPaths {
+				if DirsOverlap(tp, op) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func concreteScopePaths(machine, dir, altDir, repo string, isHost func(string, string) bool) ([]string, bool) {
+	if dir == "" || !proto.NodeAbs(dir) || isHost(machine, dir) {
+		return nil, false
+	}
+	paths := []string{dir}
+	if altDir != "" {
+		if !proto.NodeAbs(altDir) || isHost(machine, altDir) {
+			return nil, false
+		}
+		paths = append(paths, altDir)
+	}
+	if repo != "" {
+		if !proto.NodeAbs(repo) {
+			return nil, false
+		}
+		if !isHost(machine, repo) {
+			paths = append(paths, repo)
+		}
+	}
+	return paths, true
+}

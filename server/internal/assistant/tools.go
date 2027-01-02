@@ -1254,6 +1254,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		origin := s.callerOrigin(ctx, self)
 		intent := PlanTask{Prompt: a.Prompt, DistinctFrom: a.DistinctFrom}
+		if a.Pool == "" && (a.Workspace == nil || !(&PlanTask{Workspace: a.Workspace}).spaceWorkspace()) {
+			intent.Machine = strings.TrimSpace(a.Machine)
+			intent.Cwd = strings.TrimSpace(a.Cwd)
+		}
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return "", err
 		}

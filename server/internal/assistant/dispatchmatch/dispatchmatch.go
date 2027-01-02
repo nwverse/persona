@@ -198,6 +198,57 @@ func ReadonlyClosedAutonomousAllowed(todoID string, closed, fromPlan, eligible b
 		strings.TrimSpace(reasons[id]) != strings.TrimSpace(overrideReason)
 }
 
+// ReadonlyOverlapCleared reports whether any narrow separation or owner-approval exception clears the
+// execution-time read-only overlap gate for todoID.
+func ReadonlyOverlapCleared(todoID string, todoDone, closedForGood, parked, fromPlan, ownerApproved, ownerStart, ownerView bool,
+	reasons map[string]string, overrideReason string, isInternalClosed, autonomousAdmit func() bool) bool {
+	if ReadonlyParkedDistinctSatisfied(todoID, todoDone, parked, reasons, overrideReason) ||
+		ReadonlyGateSatisfied(todoID, todoDone, reasons, ownerStart || ownerView, overrideReason) ||
+		ReadonlyClosedApproved(todoID, closedForGood, fromPlan, ownerApproved, reasons) {
+		return true
+	}
+	if ownerView {
+		return ReadonlyClosedAutonomousAllowed(todoID, closedForGood, fromPlan, isInternalClosed(), reasons, overrideReason)
+	}
+	return autonomousAdmit != nil && autonomousAdmit()
+}
+
+// AdmitReadonlyReviews verifies every closed read-only review named in reasons so a single winning match
+// cannot hide another unapproved closed read-only review.
+func AdmitReadonlyReviews(matchedID string, reasons map[string]string, overrideReason string,
+	lookup func(id string) (ok, closedForGood, readonly, ownerApproved, internalClosed bool),
+	admitMatch func(id string) bool) bool {
+	for id := range reasons {
+		ok, closedForGood, readonly, ownerApproved, internalClosed := lookup(id)
+		if !ok {
+			return false
+		}
+		if id != matchedID && (!closedForGood || !readonly || ownerApproved) {
+			continue
+		}
+		if !ReadonlyClosedAutonomousAllowed(id, closedForGood, true, internalClosed, reasons, overrideReason) || !admitMatch(id) {
+			return false
+		}
+	}
+	return true
+}
+
+// ReusableSession reports whether a linked Agent session can still be reused for dispatch matching.
+func ReusableSession(reachable, archived, deleted, full, compactable, mayResume, idleOrDone, workingOrNeedsYou, stoppedWithCaps bool) bool {
+	if !reachable || archived || deleted || full && !compactable || !mayResume {
+		return false
+	}
+	return idleOrDone && !workingOrNeedsYou || stoppedWithCaps
+}
+
+// OverlapCertainty maps a confirmed-scope flag to the wire overlap certainty.
+func OverlapCertainty(confirmed bool) assistantwire.PlanOverlapCertainty {
+	if confirmed {
+		return assistantwire.PlanOverlapCertaintyConfirmed
+	}
+	return assistantwire.PlanOverlapCertaintySuspected
+}
+
 // ReadonlyOverlapErrorKey returns the i18n catalog key for a read-only scope mismatch refusal.
 // A closed read-only to-do cannot be modified with task_scope, so callers are directed to a Start-gated separate plan.
 func ReadonlyOverlapErrorKey(todoDone bool) string {
