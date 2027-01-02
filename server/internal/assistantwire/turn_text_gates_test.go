@@ -26,6 +26,10 @@ var gateTexts = []string{
 	"⚠️ RESOURCE_EXHAUSTED (code 429): Third-party quota reached for this model",
 	"RESOURCE_EXHAUSTED: Individual quota reached",
 	"The individual quota reached its end, the reply says",
+	"⚠ You have exhausted your quota on this model.",
+	"You have exhausted your capacity on this model. Resets in 2h.",
+	"You have exhausted your quota on this model. The rerun passed.",
+	"⚠ agent executor error: Error 429, Message: quota, Status: RESOURCE_EXHAUSTED, Details: []",
 	"Prompt is too long",
 	"prompt is too long.",
 	"PROMPT IS TOO LONG · automatic compaction failed: no summary",
@@ -70,6 +74,7 @@ func TestClassifierGatesAnswerAsTheirPatterns(t *testing.T) {
 			return usageLimitLine().MatchString(trimmed(s)) || GatewayQuotaText(s) || agyQuotaLine().MatchString(trimmed(s))
 		}},
 		{"AgyQuotaText", AgyQuotaText, func(s string) bool { return agyQuotaLine().MatchString(trimmed(s)) }},
+		{"AgyExhaustedText", AgyExhaustedText, func(s string) bool { return agyExhaustedLine().MatchString(trimmed(s)) }},
 		{"ContextTooLongCanonicalLine", ContextTooLongCanonicalLine, func(s string) bool {
 			return contextTooLongCanonicalLineRe().MatchString(trimmed(s))
 		}},
@@ -115,13 +120,14 @@ func cutOffByPatterns(answer string) bool {
 	}
 	return startsWithAny(answer, APIErrorMarkers) || startsWithAny(answer, refusalMarkers) ||
 		usageLimitLine().MatchString(answer) || GatewayQuotaText(answer) || agyQuotaLine().MatchString(answer) ||
+		agyExhaustedLine().MatchString(answer) ||
 		contextTooLongCanonicalLineRe().MatchString(answer) || inlineMediaBudgetCanonicalLineRe().MatchString(media) ||
 		unsupportedAccountModel().MatchString(answer)
 }
 
 // gateWords are the patterns' own words, in the spellings a fold or a near miss could take, and what stands around them.
 var gateWords = []string{"You've hit your ", "You’ve hit your ", "you", "session limit", " limit", " · resets 4pm", "Individual ",
-	"Third-party ", "quota reached", "QUOTA REACHED", "RESOURCE_EXHAUSTED (code 429): ", "⚠️ ", "⚠ ", "Prompt is too long",
+	"Third-party ", "quota reached", "QUOTA REACHED", "RESOURCE_EXHAUSTED (code 429): ", "⚠️ ", "⚠ ", "You have exhausted your quota on this model", "agent executor error: ", "Error 429, Message: ", ", Status: RESOURCE_EXHAUSTED, Details: []", "Prompt is too long",
 	"prompt iſ too long", "PROMPT IS TOO LONG", " · automatic compaction failed", ": no summary", " (timeout)", ".", "mediaResolve: ",
 	"MEDIARESOLVE:", "mediareſolve: ", "pre-invocation hook: x: ", "resolving message[3] media: ", "request inline media budget exceeded",
 	"Request Inline Media Budget Exceeded", "inline media budget exceeded", "request media exceeds limit", " 25165824", "API Error: ",
@@ -146,6 +152,7 @@ func TestClassifierGatesNeverDropAMatch(t *testing.T) {
 				return usageLimitLine().MatchString(trimmed(s)) || GatewayQuotaText(s) || agyQuotaLine().MatchString(trimmed(s))
 			}},
 			"AgyQuotaText":                {AgyQuotaText, func(s string) bool { return agyQuotaLine().MatchString(trimmed(s)) }},
+			"AgyExhaustedText":            {AgyExhaustedText, func(s string) bool { return agyExhaustedLine().MatchString(trimmed(s)) }},
 			"ContextTooLongCanonicalLine": {ContextTooLongCanonicalLine, func(s string) bool { return contextTooLongCanonicalLineRe().MatchString(trimmed(s)) }},
 			"InlineMediaBudgetErrorText":  {InlineMediaBudgetErrorText, func(s string) bool { return inlineMediaBudgetRe().MatchString(trimmed(s)) }},
 		} {

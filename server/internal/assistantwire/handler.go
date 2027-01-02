@@ -422,8 +422,8 @@ func BareNotFound(text string) bool {
 }
 
 // CutOff: an agent's answer is the model API error that ended its turn (it starts with one, APIErrorMarkers or
-// refusalMarkers, is Claude Code's usage-limit line, or is the anchored canonical "Prompt is too long" line with
-// its optional compaction-failed suffix).
+// refusalMarkers, is Claude Code's usage-limit line, is the whole of Antigravity's exhausted-quota line, or is the
+// anchored canonical "Prompt is too long" line with its optional compaction-failed suffix).
 func CutOff(answer string) bool {
 	answer = strings.TrimSpace(answer)
 	const sealedPrefix = "this conversation was compacted natively by "
@@ -433,7 +433,7 @@ func CutOff(answer string) bool {
 	}
 	return startsWithAny(answer, APIErrorMarkers) || startsWithAny(answer, refusalMarkers) ||
 		strings.HasPrefix(answer, "⚠ ") && BareNotFound(answer) ||
-		UsageLimitText(answer) || ContextTooLongCanonicalLine(answer) || InlineMediaBudgetCanonicalLine(answer) ||
+		UsageLimitText(answer) || AgyExhaustedText(answer) || ContextTooLongCanonicalLine(answer) || InlineMediaBudgetCanonicalLine(answer) ||
 		strings.HasPrefix(answer, "The '") && unsupportedAccountModel().MatchString(answer)
 }
 

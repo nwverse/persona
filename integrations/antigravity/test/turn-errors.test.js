@@ -1029,6 +1029,59 @@ test('an API error agy streams as text is the turn error, settles idle and stays
   assert.ok((await items()).items.some((item) => item.id === notice.id && item.text === notice.text))
 })
 
+const QUOTA = 'You have exhausted your quota on this model.'
+const QUOTA_EXECUTOR = `agent executor error: generating and executing: Error 429, Message: ${QUOTA}, Status: RESOURCE_EXHAUSTED, Details: []`
+
+test('agy\'s exhausted quota lines read as rate-limit errors, and replies about them do not', () => {
+  for (const text of [QUOTA, QUOTA_EXECUTOR, 'You have exhausted your capacity on this model. Your quota will reset after 3h22m.',
+    'You have exhausted your capacity on this model. Resets in 2h.'])
+    for (const prefix of ['\n⚠ ', '⚠️ '])
+      assert.deepEqual(streamedErrorInfo(`${prefix}${text}\n`), { turn_error: text, turn_error_code: 'rate_limited' }, text)
+  for (const text of [QUOTA, `The last run said: ⚠ ${QUOTA}`, `⚠ ${QUOTA}\nIts rerun passed.`, `⚠ ${QUOTA} Its rerun passed.`,
+    `Done.\n⚠ ${QUOTA}`, `⚠ ${QUOTA_EXECUTOR}\nIts rerun passed.`, `⚠ ${QUOTA_EXECUTOR} Its rerun passed.`, '⚠ You have exhausted your quota on this model family.',
+    '⚠ agent executor error: generating and executing: Error 400, Message: bad request, Status: INVALID_ARGUMENT, Details: []'])
+    assert.equal(streamedErrorInfo(text), null, text)
+})
+
+for (const reused of [false, true]) {
+  test(`an exhausted quota in a ${reused ? 'reused' : 'fresh'} conversation never settles as a reply (#53376)`, async (t) => {
+    const { node, row, items, idle, state, refresh } = await fixture(t, { initialCount: 1,
+      nativeError: { type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE', errorMessage: { error: { userErrorMessage: QUOTA, errorCode: 429 } } },
+      promptQueue: [
+        ...(reused ? [{ export: true, reply: 'Earlier report.' }] : []),
+        { export: true, streamOnly: true, reply: `\n⚠ ${QUOTA}\n` },
+        { export: true, reply: 'Next report.' },
+      ] })
+    if (reused) {
+      await node.peer.call('session.send', { session_id: SESSION, text: 'Earlier run.' })
+      await until('earlier run settled', () => idle() && row()?.last_text === 'Earlier report.')
+    }
+    const before = node.all('runtime.sessions').length
+    await node.peer.call('session.send', { session_id: SESSION, text: 'Scheduled run.' })
+    await until('quota error published', () => idle() && row()?.turn_error)
+    const check = async () => {
+      assert.equal(row().turn_error, QUOTA)
+      assert.equal(row().turn_error_code, 'rate_limited')
+      const page = (await items()).items
+      assert.equal(page.some((item) => item.role === 'assistant' && item.text?.startsWith('⚠')), false)
+      assert.equal(page.filter((item) => item.text === `API Error: ${QUOTA}`).length, 1, 'the error is shown once')
+    }
+    await check()
+    state(reused ? 5 : 3) // the native service now has more steps than the export: its own record of the error is read
+    await refresh()
+    await check()
+    for (const { sessions } of node.all('runtime.sessions').slice(before)) {
+      const seen = sessions.find((entry) => entry.session_id === SESSION)
+      assert.ok(!seen?.last_text?.includes(QUOTA) || seen.turn_error || seen.status === 'working',
+        'no settled row may show the error as its reply')
+    }
+
+    await node.peer.call('session.send', { session_id: SESSION, text: 'Next run.' })
+    await until('successor settled', () => idle() && row()?.last_text === 'Next report.')
+    assert.equal(row().turn_error, undefined)
+  })
+}
+
 test('a reply that only mentions an error after other words stays a reply', async (t) => {
   const reply = `The last run said: ⚠ ${STREAMED}`
   const { node, row, idle } = await fixture(t, { initialCount: 1, promptPlan: [{ export: true, reply }] })

@@ -5,6 +5,10 @@ const STEP_DESYNC_RE =
 const STREAMED_ERROR_RE = /^⚠ ([A-Z][A-Z_]* \(code (\d{3})\): [^\n]+)$/;
 const STREAMED_TRANSPORT_ERROR_RE =
   /^⚠\uFE0F?\s+((?:API error \(attempt \d+\): )?transport error \([A-Za-z][A-Za-z0-9_]*, HTTP (\d{3})\): [^\n]+)$/;
+// An exhausted model quota (HTTP 429) names no status in front: agy streams the provider's sentence at once, or its
+// executor's wrapping of it after its own retries (#53376). The hub's AgyExhaustedText reads the same lines.
+const STREAMED_QUOTA_RE =
+  /^⚠\uFE0F?\s+(You have exhausted your (?:quota|capacity) on this model\.?(?: (?:Your quota will reset after|Resets in) [\w ]+\.?)?|agent executor error: [^\n]*\bError 429, Message: [^\n]+, Status: RESOURCE_EXHAUSTED, Details: \[[^\n]*\])$/;
 const STREAMED_VERIFICATION_REQUIRED_RE = /^⚠\uFE0F?\s+(Verification Required\b[^\n]*)$/i;
 const VERIFICATION_REQUIRED_TEXT_RE = /^(?:⚠\uFE0F?\s*)?Verification Required\b/i;
 const CANCELLED_STATUSES = ["CORTEX_STEP_STATUS_CANCELLED", "CORTEX_STEP_STATUS_CANCELED"] as const;
@@ -351,6 +355,12 @@ function streamedErrorInfo(text: unknown): TurnErrorInfo | null {
     const turnError: TurnErrorInfo = { turn_error: match[1] };
     if (streamedNotFound(trimmed)) turnError.turn_error_kind = "transient";
     applyHttpErrorClassification(turnError, Number(match[2]));
+    return turnError;
+  }
+  const quota = STREAMED_QUOTA_RE.exec(trimmed)?.[1];
+  if (quota) {
+    const turnError: TurnErrorInfo = { turn_error: quota };
+    applyHttpErrorClassification(turnError, 429);
     return turnError;
   }
   const verifyMatch = trimmed ? STREAMED_VERIFICATION_REQUIRED_RE.exec(trimmed) : null;
