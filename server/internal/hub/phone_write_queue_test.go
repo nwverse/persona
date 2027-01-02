@@ -148,7 +148,7 @@ func TestPhoneWriteQueueOptInAndManagement(t *testing.T) {
 	listed := h.callPhone(context.Background(), "phone_write_queue_list", json.RawMessage(`{}`))
 	var list struct {
 		Items        []phonewritestore.PhoneWrite `json:"items"`
-		PendingCount int             `json:"pending_count"`
+		PendingCount int                          `json:"pending_count"`
 	}
 	if listed.IsError || json.Unmarshal([]byte(textOf(listed)), &list) != nil || len(list.Items) != 1 || list.PendingCount != 1 {
 		t.Fatalf("list = %+v", listed)
