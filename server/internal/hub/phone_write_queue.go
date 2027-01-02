@@ -90,35 +90,35 @@ func (h *Hub) enqueuePhoneWrite(ctx context.Context, name string, args json.RawM
 	if h.admin.dr.Quarantined() {
 		return proto.TextResult("Phone write queue unavailable during DR quarantine safe mode.", true)
 	}
-	if st := h.phoneWriteStore(); st == nil {
+	st := h.phoneWriteStore()
+	if st == nil {
 		return proto.TextResult("Phone write queue unavailable: no database.", true)
-	} else {
-		hints := h.phoneDeviceHints()
-		skipIPad := taskcaps.PhoneToolSkipsIPad(name)
-		h.mu.Lock()
-		known := false
-		for _, reg := range h.phoneTools {
-			if skipIPad && h.isRegIPadLocked(reg, hints) {
-				continue
-			}
-			for _, tool := range reg.Tools {
-				known = known || tool.Name == name
-			}
-		}
-		h.mu.Unlock()
-		if !known {
-			return proto.TextResult("This phone write tool has no registered provider. Open the Persona app to register it first.", true)
-		}
-		ctx, cancel := context.WithTimeout(ctx, phoneToolsTimeout)
-		defer cancel()
-		write, err := st.EnqueuePhoneWrite(ctx, randomHex(16), name, args)
-		if err != nil {
-			return proto.TextResult(err.Error(), true)
-		}
-		h.wakePhoneWrites()
-		go h.requestPhoneWake(name)
-		return phoneWriteResult(write)
 	}
+	hints := h.phoneDeviceHints()
+	skipIPad := taskcaps.PhoneToolSkipsIPad(name)
+	h.mu.Lock()
+	known := false
+	for _, reg := range h.phoneTools {
+		if skipIPad && h.isRegIPadLocked(reg, hints) {
+			continue
+		}
+		for _, tool := range reg.Tools {
+			known = known || tool.Name == name
+		}
+	}
+	h.mu.Unlock()
+	if !known {
+		return proto.TextResult("This phone write tool has no registered provider. Open the Persona app to register it first.", true)
+	}
+	ctx, cancel := context.WithTimeout(ctx, phoneToolsTimeout)
+	defer cancel()
+	write, err := st.EnqueuePhoneWrite(ctx, randomHex(16), name, args)
+	if err != nil {
+		return proto.TextResult(err.Error(), true)
+	}
+	h.wakePhoneWrites()
+	go h.requestPhoneWake(name)
+	return phoneWriteResult(write)
 }
 
 func phoneQueueOption(name string, args json.RawMessage) (json.RawMessage, bool, error) {
@@ -166,7 +166,7 @@ func (h *Hub) withPhoneWriteTools(tools []proto.Tool) []proto.Tool {
 		tools[i].InputSchema, _ = json.Marshal(schema)
 		tools[i].Description = prompts.RenderPhoneQueuedWrite(tool.Description)
 	}
-	if h.store != nil {
+	if h.phoneWriteStore() != nil {
 		for _, name := range []string{"phone_write_queue_list", "phone_write_queue_cancel"} {
 			tool := prompts.Tool(name)
 			tools = append(tools, proto.Tool{Name: tool.Name, Description: tool.Description, InputSchema: tool.InputSchema})

@@ -511,7 +511,7 @@ func TestPhoneWriteQueueDuplicateAfterReconnectKeepsReceipt(t *testing.T) {
 
 func TestGoldenPhoneWriteQueueTools(t *testing.T) {
 	h := newTestHub(t)
-	h.store = newMeshStore()
+	h.store = &primaryQueueStore{meshStore: newMeshStore()}
 	tools := h.withPhoneWriteTools([]proto.Tool{{
 		Name:        "phone_reminders_create",
 		Description: "Create a reminder after confirmation on the phone.",
