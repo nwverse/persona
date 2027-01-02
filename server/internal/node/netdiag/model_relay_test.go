@@ -1,6 +1,8 @@
 package netdiag
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -404,4 +407,209 @@ func TestModelRelayConcurrentRouteURLAndPersist(t *testing.T) {
 			}
 		}
 	}
+}
+
+// bindFakeModelRelayManagerWithEncoding extends bindFakeModelRelayManager so tests can verify both negotiated gzip
+// compression and fallback to plain uncompressed bodies against an older manager that ignores RequestBodyEncodings.
+func bindFakeModelRelayManagerWithEncoding(t *testing.T, proxy *ModelRelayProxy, upstream *httptest.Server, acceptGzip bool) (stop func(), offeredEncodings *sync.Map) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	n2mR, n2mW := io.Pipe()
+	m2nR, m2nW := io.Pipe()
+
+	nodePeer := rpc.New("node", n2mW)
+	nodeMux := streams.New(nodePeer.Notify)
+	mgrPeer := rpc.New("mgr", m2nW)
+	mgrMux := streams.New(mgrPeer.Notify)
+	offered := &sync.Map{}
+
+	mgrPeer.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
+		if method != nodeproto.MethodModelRelayDial {
+			return nil, &rpc.Error{Code: "unknown", Message: method}
+		}
+		var req nodeproto.ModelRelayDial
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, &rpc.Error{Code: "bad_request", Message: err.Error()}
+		}
+		offered.Store(req.Provider, append([]string(nil), req.RequestBodyEncodings...))
+		rawConn, err := net.DialTimeout("tcp", upstream.Listener.Addr().String(), 2*time.Second)
+		if err != nil {
+			return nil, &rpc.Error{Code: "failed", Message: err.Error()}
+		}
+		tc := rawConn.(*net.TCPConn)
+		if err := mgrMux.Open(string(req.ID)); err != nil {
+			_ = tc.Close()
+			return nil, &rpc.Error{Code: "failed", Message: err.Error()}
+		}
+		mgrMux.StartHalfClose(string(req.ID), tc, false)
+		reply := nodeproto.ModelRelayDialReply{StreamVersion: nodeproto.ModelStreamVersion}
+		if acceptGzip && slices.Contains(req.RequestBodyEncodings, nodeproto.ModelRelayBodyEncodingGzip) {
+			reply.AcceptedBodyEncoding = nodeproto.ModelRelayBodyEncodingGzip
+		}
+		return reply, nil
+	}
+	mgrPeer.OnEvent = func(ev string, p json.RawMessage) { mgrMux.Event(ev, p) }
+	nodePeer.OnEvent = func(ev string, p json.RawMessage) { nodeMux.Event(ev, p) }
+
+	go func() { _ = nodePeer.Serve(ctx, m2nR) }()
+	go func() { _ = mgrPeer.Serve(ctx, n2mR) }()
+
+	conn := NewModelRelayConn(nodeMux, nodePeer, func() bool { return true })
+	proxy.Bind(conn)
+
+	stop = func() {
+		proxy.Unbind(conn)
+		cancel()
+		nodeMux.CloseAll()
+		mgrMux.CloseAll()
+		_ = n2mW.Close()
+		_ = m2nW.Close()
+		_ = n2mR.Close()
+		_ = m2nR.Close()
+	}
+	t.Cleanup(stop)
+	return stop, offered
+}
+
+// TestModelRelayNodeHopByHopGzipNegotiationAndFallback verifies node-side hop-by-hop compression rules (#53158):
+//   - when the manager accepts gzip, uncompressed bodies >= 4 KiB are sent gzipped with X-Persona-Model-Relay-Encoding: gzip;
+//   - small bodies (< 4 KiB) and bodies that already carry Content-Encoding are sent verbatim without hop-by-hop encoding;
+//   - when talking to an older manager (AcceptedBodyEncoding == ""), even the very first large request is sent plain.
+func TestModelRelayNodeHopByHopGzipNegotiationAndFallback(t *testing.T) {
+	t.Run("negotiated_gzip", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			lastHopEnc  string
+			lastCE      string
+			lastRawBody []byte
+		)
+		// The fake manager forwards the raw HTTP stream directly to this server so we inspect the exact hop bytes.
+		hopReceiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			lastHopEnc = r.Header.Get(nodeproto.ModelRelayBodyEncodingHeader)
+			lastCE = r.Header.Get("Content-Encoding")
+			lastRawBody = b
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer hopReceiver.Close()
+
+		p := NewModelRelayProxy(nil)
+		defer p.Close()
+		_, offered := bindFakeModelRelayManagerWithEncoding(t, p, hopReceiver, true)
+		base := p.RouteURL("gzip_gw")
+
+		// 1. Large compressible JSON (>= 4 KiB) -> compressed on the wire even on the first request.
+		large := bytes.Repeat([]byte(`{"msg":"large-json-context-payload"}`), 400)
+		resp, err := http.Post(base+"/v1/messages", "application/json", bytes.NewReader(large))
+		if err != nil {
+			t.Fatalf("large POST: %v", err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("large POST status=%d, want 200", resp.StatusCode)
+		}
+		if v, ok := offered.Load("gzip_gw"); !ok || !slices.Contains(v.([]string), nodeproto.ModelRelayBodyEncodingGzip) {
+			t.Fatalf("expected node to offer gzip in ModelRelayDial, got %#v", v)
+		}
+		mu.Lock()
+		hopEnc, ce, wire := lastHopEnc, lastCE, append([]byte(nil), lastRawBody...)
+		mu.Unlock()
+		if hopEnc != nodeproto.ModelRelayBodyEncodingGzip {
+			t.Fatalf("hop header = %q, want %q", hopEnc, nodeproto.ModelRelayBodyEncodingGzip)
+		}
+		if ce != "" {
+			t.Fatalf("Content-Encoding = %q, want empty", ce)
+		}
+		if len(wire) >= len(large)/4 {
+			t.Fatalf("expected compressed wire body to be much smaller: wire=%d raw=%d", len(wire), len(large))
+		}
+		gzr, err := gzip.NewReader(bytes.NewReader(wire))
+		if err != nil {
+			t.Fatalf("wire body is not valid gzip: %v", err)
+		}
+		decoded, err := io.ReadAll(gzr)
+		_ = gzr.Close()
+		if err != nil || !bytes.Equal(decoded, large) {
+			t.Fatalf("decompressed wire body mismatch: err=%v len=%d want=%d", err, len(decoded), len(large))
+		}
+
+		// 2. Small JSON (< 4 KiB) -> uncompressed without hop header.
+		small := []byte(`{"small":true}`)
+		resp, err = http.Post(base+"/v1/messages", "application/json", bytes.NewReader(small))
+		if err != nil {
+			t.Fatalf("small POST: %v", err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		mu.Lock()
+		hopEnc, wire = lastHopEnc, append([]byte(nil), lastRawBody...)
+		mu.Unlock()
+		if hopEnc != "" || !bytes.Equal(wire, small) {
+			t.Fatalf("small body should not be compressed: hopEnc=%q wire=%q", hopEnc, wire)
+		}
+
+		// 3. Pre-compressed request with Content-Encoding: gzip -> passthrough untouched, no hop header.
+		var preBuf bytes.Buffer
+		gzw := gzip.NewWriter(&preBuf)
+		_, _ = gzw.Write(large)
+		_ = gzw.Close()
+		req, _ := http.NewRequest(http.MethodPost, base+"/v1/messages", bytes.NewReader(preBuf.Bytes()))
+		req.Header.Set("Content-Encoding", "gzip")
+		resp, err = http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("precompressed POST: %v", err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		mu.Lock()
+		hopEnc, ce, wire = lastHopEnc, lastCE, append([]byte(nil), lastRawBody...)
+		mu.Unlock()
+		if hopEnc != "" || ce != "gzip" || !bytes.Equal(wire, preBuf.Bytes()) {
+			t.Fatalf("precompressed passthrough failed: hopEnc=%q ce=%q len=%d want=%d", hopEnc, ce, len(wire), preBuf.Len())
+		}
+	})
+
+	t.Run("legacy_manager_fallback_plain", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			lastHopEnc  string
+			lastRawBody []byte
+		)
+		hopReceiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			lastHopEnc = r.Header.Get(nodeproto.ModelRelayBodyEncodingHeader)
+			lastRawBody = b
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer hopReceiver.Close()
+
+		p := NewModelRelayProxy(nil)
+		defer p.Close()
+		bindFakeModelRelayManagerWithEncoding(t, p, hopReceiver, false)
+		base := p.RouteURL("legacy_gw")
+
+		large := bytes.Repeat([]byte(`{"msg":"legacy-manager-plain-payload"}`), 400)
+		resp, err := http.Post(base+"/v1/messages", "application/json", bytes.NewReader(large))
+		if err != nil {
+			t.Fatalf("legacy manager large POST: %v", err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("legacy manager status=%d, want 200", resp.StatusCode)
+		}
+		mu.Lock()
+		hopEnc, wire := lastHopEnc, append([]byte(nil), lastRawBody...)
+		mu.Unlock()
+		if hopEnc != "" || !bytes.Equal(wire, large) {
+			t.Fatalf("legacy manager received compressed/altered body: hopEnc=%q len=%d want=%d", hopEnc, len(wire), len(large))
+		}
+	})
 }

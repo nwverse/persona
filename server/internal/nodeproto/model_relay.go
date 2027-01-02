@@ -58,17 +58,33 @@ const (
 // ModelStreamID names one hub-relayed model stream on the node↔manager link (ModelStreamInitiatorPrefix…).
 type ModelStreamID string
 
+// Hop-by-hop request body compression between the node's loopback ModelRelayProxy and the manager's modelRelayHost
+// (#53158). Negotiated per stream via ModelRelayDial / ModelRelayDialReply with omitempty fields so older nodes and
+// older managers interoperate unchanged with plain uncompressed bodies.
+const (
+	// ModelRelayBodyEncodingGzip identifies hop-by-hop gzip request body compression across the model-* stream.
+	ModelRelayBodyEncodingGzip = "gzip"
+	// ModelRelayBodyEncodingHeader is the internal hop-by-hop HTTP header carrying the negotiated encoding across
+	// the node -> manager stream. The manager always strips it before forwarding to any upstream gateway.
+	ModelRelayBodyEncodingHeader = "X-Persona-Model-Relay-Encoding"
+)
+
 // ModelRelayDial asks the manager to open one HTTP/1.1 stream to the authoritative upstream of Provider on behalf of
 // the connection's machine. ID names the stream the asking node opened on its Mux before calling; it must start with
 // ModelStreamInitiatorPrefix. Provider is the logical managed launcher/alias name (never a host, IP, port or URL).
-// StreamVersion must be ModelStreamVersion.
+// StreamVersion must be ModelStreamVersion. RequestBodyEncodings lists optional hop-by-hop encodings the node can apply
+// to large uncompressed request bodies on this stream; older managers ignore it.
 type ModelRelayDial struct {
-	ID            ModelStreamID `json:"id"`
-	Provider      string        `json:"provider"`
-	StreamVersion int           `json:"stream_version"`
+	ID                   ModelStreamID `json:"id"`
+	Provider             string        `json:"provider"`
+	StreamVersion        int           `json:"stream_version"`
+	RequestBodyEncodings []string      `json:"request_body_encodings,omitempty"`
 }
 
 // ModelRelayDialReply confirms that the manager accepted the stream and started serving HTTP/1.1 on it.
+// AcceptedBodyEncoding names the hop-by-hop request body encoding chosen from the node's RequestBodyEncodings (empty
+// when the manager does not support or did not select hop-by-hop body compression).
 type ModelRelayDialReply struct {
-	StreamVersion int `json:"stream_version"`
+	StreamVersion        int    `json:"stream_version"`
+	AcceptedBodyEncoding string `json:"accepted_body_encoding,omitempty"`
 }
