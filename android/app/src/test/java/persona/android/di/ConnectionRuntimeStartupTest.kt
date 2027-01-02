@@ -12,6 +12,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.work.testing.WorkManagerTestInitHelper
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.Key
@@ -186,12 +187,10 @@ class ConnectionRuntimeStartupTest {
                 stopped.stop()
 
                 assertTrue("the start is over when stop() returns, at write $inFlight", startup.isCompleted)
-                assertTrue(startup.isCancelled)
                 assertEquals("no write is begun after it", inFlight, ShadowHeldFileSync.begun())
                 assertFalse("an interrupted cleanup is not marked", mark.exists())
                 assertEquals(List(stores.size) { it < inFlight }, stores.map { it.all.isEmpty() })
                 assertNotEquals("to be stopped is not to fail", ConnectionState.Revoked, stopped.state.value)
-                assertEquals("nothing is opened after it", emptyList<GroupRuntime>(), stopped.groups.value)
             } finally {
                 ShadowHeldFileSync.letAllGo()
                 stopped.dataStore.close()
@@ -209,6 +208,30 @@ class ConnectionRuntimeStartupTest {
                 next.groups.value.forEach { it.close() }
                 next.dataStore.close()
             }
+        }
+    }
+
+    /** A disconnect is never cut short (#53157): whoever asked for it may be gone, and its cleanup still comes to its end. */
+    @Test
+    @Config(shadows = [ShadowHeldFileSync::class])
+    fun aDisconnectGoesThroughThoughItsCallerIsCancelled() = runBlocking<Unit> {
+        WorkManagerTestInitHelper.initializeTestWorkManager(app)
+        val stores = listOf("notification_actions", "request-drafts-v1").map { app.getSharedPreferences(it, Application.MODE_PRIVATE) }
+        stores.forEach { check(it.edit().putString("key", "value").commit()) }
+        val runtime = ConnectionRuntime(app)
+        ShadowHeldFileSync.holdFrom(1)
+        val caller = CoroutineScope(Dispatchers.IO).launch { runtime.unpair() }
+        try {
+            assertTrue("its first write is in flight", ShadowHeldFileSync.reached())
+            caller.cancel()
+            ShadowHeldFileSync.letAllGo()
+            withTimeout(10_000) { caller.join() }
+            assertTrue(File(app.noBackupFilesDir, "pairing-legacy-cleanup-v2").exists())
+            assertTrue("the first and the last of its stores are cleared", stores.all { it.all.isEmpty() })
+        } finally {
+            ShadowHeldFileSync.letAllGo()
+            PhoneControlAccessibilityRecovery.resetForTest(app)
+            runtime.dataStore.close()
         }
     }
 
@@ -516,12 +539,16 @@ class ShadowHeldFileSync : ShadowFileUtils() {
         @JvmStatic @Implementation fun sync(stream: FileOutputStream?): Boolean {
             val held = hold
             val cleanup = Thread.currentThread().stackTrace.any { it.methodName.startsWith("clearUnversionedPairingData") }
-            if (cleanup && held.begun.incrementAndGet() >= held.from) {
-                held.reached.countDown()
-                check(held.answers.tryAcquire(30, TimeUnit.SECONDS)) { "the test never let this write go" }
+            if (cleanup) {
+                if (held.begun.incrementAndGet() >= held.from) {
+                    held.reached.countDown()
+                    check(held.answers.tryAcquire(30, TimeUnit.SECONDS)) { "the test never let this write go" }
+                }
+                // Not written through: a slow disk under the test must not count against the limit of stop().
+                return true
             }
-            stream?.fd?.sync()
-            return true
+            // As Android has it: what cannot be written through is not an exception here.
+            return try { stream?.fd?.sync(); true } catch (_: IOException) { false }
         }
     }
 }

@@ -78,21 +78,27 @@ class PairingCleanupTest {
         }
     }
 
-    /** A start can be cancelled before any of its writes (#53157): what is left of the cleanup is neither done nor marked, and the next start does it all. */
+    /** A start can be cancelled at any time (#53157): no more than one thing is done after that, nothing is marked, and the next start does it all. */
     @Test fun aStartCutShortAnywhereIsNotMarkedAndIsDoneAgain() {
         seedSensitivePairingPrefs()
         val scoped = listOf(app.filesDir, app.cacheDir, app.noBackupFilesDir).map { File(it, "hub-data/hub/generation/inbox-replies/kept") }
-        // It is asked before each write, and once more before the mark.
-        for (last in 1..startupStores.size + 1) {
+        seedUnversionedData()
+        var asks = 0
+        clearUnversionedPairingData(app, ensureActive = { asks++ })
+        assertCleanedUp()
+
+        var before = 0
+        for (last in 1..asks) {
             seedUnversionedData()
             var asked = 0
             assertThrows(CancellationException::class.java) {
                 clearUnversionedPairingData(app, ensureActive = { if (++asked == last) throw CancellationException("stopped") })
             }
-            assertEquals(last, asked)
             assertFalse("cut short at $last", cleanupMark.exists())
-            assertEquals(startupStores.take(last - 1), clearedStores())
-            if (last == 1) assertTrue("a start that is cancelled already begins nothing", unversionedFiles.all(File::exists))
+            val done = unversionedFiles.count { !it.exists() } + clearedStores().size
+            if (last == 1) assertEquals("a start that is cancelled already does nothing", 0, done)
+            assertTrue("it is asked between any two things, also at $last: $before, $done", done - before in 0..1)
+            before = done
 
             scoped.forEach(::write)
             clearUnversionedPairingData(app)
@@ -100,6 +106,7 @@ class PairingCleanupTest {
             scoped.forEach { assertTrue("what belongs to a pairing stays: $it", it.exists()) }
             sensitivePairingPrefs.forEach { assertFalse(it, app.getSharedPreferences(it, Application.MODE_PRIVATE).all.isEmpty()) }
         }
+        assertEquals("only the mark was missing at the last one", unversionedFiles.size + startupStores.size, before)
     }
 
     @Test fun aStartAfterAWholeCleanupWritesNothing() {
@@ -125,7 +132,9 @@ class PairingCleanupTest {
 
     /** In the order in which a start clears them, with one write each. */
     private val startupStores = listOf("chat-cache-scope", "settings-readiness", "notify_recovery", "notification_actions")
-    private val unversionedFiles = listOf(File(app.filesDir, "chat-images/old"), File(app.cacheDir, "inbox-downloads/old"), File(app.noBackupFilesDir, "list-snapshots/old"))
+    private val unversionedFiles = listOf(app.filesDir, app.cacheDir, app.noBackupFilesDir).flatMap { root ->
+        listOf("chat-data", "inbox-downloads", "inbox-replies", "list-snapshots", "chat-images").map { File(root, "$it/old") }
+    } + File(app.filesDir, "datastore/agents_list.preferences_pb")
 
     private fun seedUnversionedData() {
         check(!cleanupMark.exists() || cleanupMark.delete())

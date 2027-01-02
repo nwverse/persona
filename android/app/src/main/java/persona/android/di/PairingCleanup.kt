@@ -6,18 +6,18 @@ import java.io.File
 /**
  * Unversioned data cannot safely be assigned to the current pairing.
  *
- * [ensureActive] is for the start, which can be cancelled while no write to disk can: it is asked before each one and throws, so that the
- * start ends with the write in flight (#53157). Only a cleanup that came to its end is marked, and the next start does any other again
- * from the beginning. A disconnect does not pass it and always goes through.
+ * [ensureActive] is for the start, which can be cancelled while nothing it does on the disk can. It is asked before each folder is deleted
+ * and each store is cleared, and throws, so that the start ends with the one in hand (#53157). Only a cleanup that came to its end is
+ * marked, and the next start does any other again from the beginning. A disconnect does not pass it and always goes through.
  */
 internal fun clearUnversionedPairingData(app: Application, disconnect: Boolean = false, ensureActive: () -> Unit = {}) {
     val marker = File(app.noBackupFilesDir, "pairing-legacy-cleanup-v2")
     if (!marker.exists()) {
-        ensureActive()
-        persona.android.data.clearLegacyData(app)
+        persona.android.data.clearLegacyData(app, ensureActive)
         val directories = listOf("chat-data", "inbox-downloads", "inbox-replies", "list-snapshots", "chat-images")
         listOf(app.filesDir, app.cacheDir, app.noBackupFilesDir).forEach { root ->
             directories.forEach { name ->
+                ensureActive()
                 val file = File(root, name)
                 check(!file.exists() || file.deleteRecursively()) { "Cannot remove legacy pairing data" }
             }
