@@ -39,8 +39,8 @@ func (h *fakeModelsHost) Settings(context.Context) models.SettingsView {
 	return models.SettingsView{}
 }
 
-// fakeHost is the suggestion's Host on the platform's fake: configurable watched / nextSuggestionsOn / models so both
-// explicit closeout proposals and Hub fallback model transitions can be verified directly.
+// fakeHost holds the platform fake and collaborator state for tests so both explicit closeout proposals and Hub
+// fallback model transitions can be verified directly.
 type fakeHost struct {
 	*platformtest.FakeBase
 	mu        sync.Mutex
@@ -52,45 +52,49 @@ type fakeHost struct {
 
 var _ Host = (*fakeHost)(nil)
 
-// DeliveryCloseout takes a reply's record from its last "<closeout" on; the root reads the record's ownership rules.
-func (h *fakeHost) DeliveryCloseout(text string) string {
-	if i := strings.LastIndex(text, "<closeout"); i >= 0 {
-		return text[i:]
+func (h *fakeHost) options() []Option {
+	return []Option{
+		WithTranscript(
+			func(items []proto.Item) []proto.Item { return items },
+			func(context.Context, string, string, string) (proto.Item, error) {
+				return proto.Item{}, errors.New("no whole item in this fake")
+			},
+			func(text string) string {
+				if i := strings.LastIndex(text, "<closeout"); i >= 0 {
+					return text[i:]
+				}
+				return ""
+			},
+			func(sess proto.Session) bool { return sess.TurnError != "" },
+		),
+		WithSessionPolicy(
+			func(string, string) bool {
+				h.mu.Lock()
+				defer h.mu.Unlock()
+				return h.watched
+			},
+			func(context.Context) bool {
+				h.mu.Lock()
+				defer h.mu.Unlock()
+				return h.suggestOn
+			},
+			func(machine string) {
+				h.mu.Lock()
+				defer h.mu.Unlock()
+				h.published = append(h.published, machine)
+			},
+		),
+		WithModels(func() *models.Component {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			return h.mc
+		}),
 	}
-	return ""
 }
 
-func (h *fakeHost) FullItem(context.Context, string, string, string) (proto.Item, error) {
-	return proto.Item{}, errors.New("no whole item in this fake")
+func newComponentForFake(h *fakeHost) *Component {
+	return New(h, h.options()...)
 }
-
-func (h *fakeHost) LastTurn(items []proto.Item) []proto.Item { return items }
-
-func (h *fakeHost) Models() *models.Component {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.mc
-}
-
-func (h *fakeHost) NextSuggestionsOn(context.Context) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.suggestOn
-}
-
-func (h *fakeHost) PublishSessions(machine string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.published = append(h.published, machine)
-}
-
-func (h *fakeHost) SessionWatched(string, string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.watched
-}
-
-func (h *fakeHost) TurnFailed(sess proto.Session) bool { return sess.TurnError != "" }
 
 func writeOpenAISSE(w http.ResponseWriter, text string) {
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -146,7 +150,7 @@ func newFake(t *testing.T, step string) (*Component, *fakeHost, chan string) {
 		record := "Reviewed.\n<closeout status=\"done\">\nnext: " + step + "\n</closeout>"
 		return map[string]any{"items": []proto.Item{{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: record}}}, nil
 	})
-	c := New(h)
+	c := newComponentForFake(h)
 	ended := make(chan string, 4)
 	c.nextSug.done = func(_, _, text string) { ended <- text }
 	return c, h, ended
@@ -247,7 +251,7 @@ func TestObserveSessionDefersFallbackWhileNativePendingAndCancelsOnNativeArrival
 				return nil, ctx.Err()
 			}
 		})
-		c := New(h)
+		c := newComponentForFake(h)
 		ended := make(chan string, 4)
 		c.nextSug.done = func(_, _, text string) { ended <- text }
 
@@ -295,7 +299,7 @@ func TestObserveSessionDefersFallbackWhileNativePendingAndCancelsOnNativeArrival
 				return nil, ctx.Err()
 			}
 		})
-		c := New(h)
+		c := newComponentForFake(h)
 		ended := make(chan string, 4)
 		c.nextSug.done = func(_, _, text string) { ended <- text }
 
@@ -341,7 +345,7 @@ func TestObserveSessionDefersFallbackWhileNativePendingAndCancelsOnNativeArrival
 		h.HandleCalls(func(_ context.Context, _, _ string, _ any) (any, error) {
 			return dialogueItems("All green."), nil
 		})
-		c := New(h)
+		c := newComponentForFake(h)
 		ended := make(chan string, 4)
 		c.nextSug.done = func(_, _, text string) { ended <- text }
 
@@ -399,7 +403,7 @@ func TestObserveSessionDefersFallbackWhileNativePendingAndCancelsOnNativeArrival
 		h.HandleCalls(func(_ context.Context, _, _ string, _ any) (any, error) {
 			return dialogueItems("Build succeeded."), nil
 		})
-		c := New(h)
+		c := newComponentForFake(h)
 		ended := make(chan string, 4)
 		c.nextSug.done = func(_, _, text string) { ended <- text }
 
@@ -471,7 +475,7 @@ func TestObserveSessionDefersFallbackWhileNativePendingAndCancelsOnNativeArrival
 					}
 					return dialogueItems("Done."), nil
 				})
-				c := New(h)
+				c := newComponentForFake(h)
 				ended := make(chan string, 4)
 				c.nextSug.done = func(_, _, text string) { ended <- text }
 
@@ -551,7 +555,7 @@ func TestObserveSessionFallbackEligibilityRejections(t *testing.T) {
 			h.HandleCalls(func(_ context.Context, _, _ string, _ any) (any, error) {
 				return dialogueItems("Done."), nil
 			})
-			c := New(h)
+			c := newComponentForFake(h)
 			ended := make(chan string, 4)
 			c.nextSug.done = func(_, _, text string) { ended <- text }
 

@@ -14,6 +14,9 @@ import (
 
 // OnCallEndForTest makes f see every suggestion call end: the session and its suggestion, "" for none.
 func (c *Component) OnCallEndForTest(f func(machine, sid, text string)) {
+	if c == nil {
+		return
+	}
 	b := &c.nextSug
 	b.mu.Lock()
 	b.done = f

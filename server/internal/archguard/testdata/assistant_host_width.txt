@@ -62,7 +62,7 @@ infoaccess            9    # embeds nothing
 kbtools               8    # embeds nothing
 ownerwords/progress   8    # embeds triage.Host
 searchindex           8    # embeds platform.Base, platform.Routes
-suggestnext           8    # embeds platform.Base
+suggestnext           0    # embeds platform.Base
 task/routes           8    # embeds platform.Base, platform.Routes
 tonecards             8    # embeds nothing
 infotag               7    # embeds platform.Base, platform.SessionLookup

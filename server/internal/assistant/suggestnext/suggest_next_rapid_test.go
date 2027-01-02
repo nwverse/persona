@@ -90,7 +90,7 @@ func TestSuggestNextStateMachineProperties(t *testing.T) {
 			return dialogueItems("Done."), nil
 		})
 
-		c := New(h)
+		c := newComponentForFake(h)
 		doneCh := make(chan string, 32)
 		c.nextSug.done = func(_, _, text string) {
 			select {
