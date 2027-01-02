@@ -83,21 +83,4 @@ func TestMaintenanceNamespaceCannotAuthorizeOwnerOperations(t *testing.T) {
 			t.Fatalf("namespace authorized owner operation %s: %+v %v", tool, r, err)
 		}
 	}
-	for _, flag := range []string{"secret", "outward", "owner", "form"} {
-		ix := proto.Interaction{Kind: proto.IxPermission, InternalReversible: true, ToolName: "enkeep_rerun", ExpiresAt: time.Now().Add(time.Minute),
-			ToolInput: json.RawMessage(`{"force":true}`)}
-		switch flag {
-		case "secret":
-			ix.Secret = true
-		case "outward":
-			ix.OutwardWrite = true
-		case "owner":
-			ix.OwnerProposal = true
-		case "form":
-			ix.Kind = proto.IxElicitation
-		}
-		if proto.InternalMaintenanceApproval(ix) {
-			t.Fatalf("maintenance bypassed %s boundary", flag)
-		}
-	}
 }

@@ -61,12 +61,7 @@ type BatchGrantStore interface {
 	Save(ctx context.Context, grants []PersistedBatchGrant) error
 }
 
-// LedgerDecision fails closed when the writer service or its grant is unavailable.
-type LedgerDecision struct {
-	Allowed          bool
-	AllowedRoles     []string
-	Ledger, Resource string
-}
+type LedgerDecision = connectorwire.LedgerDecision
 
 type LedgerGuard func(context.Context, string, LetThrough) LedgerDecision
 
@@ -314,7 +309,12 @@ func ledgerDecision(ctx context.Context, guard LedgerGuard, c Connector, name st
 	if p.ValidPreview() && c.Manifest().InternalAction(name) {
 		msg += " For validation only, retry with " + p.DryRunArg + "=true."
 	}
-	res := proto.ErrorResult(proto.ToolErrorDeclined, msg, 0)
+	decision.Allowed, decision.Ledger, decision.Resource = false, t.Ledger, t.Resource
+	body, _ := json.Marshal(struct {
+		LedgerDecision
+		Message string `json:"message"`
+	}{decision, msg})
+	res := proto.ErrorResult(proto.ToolErrorDeclined, string(body), 0)
 	return LetThrough{}, &res
 }
 

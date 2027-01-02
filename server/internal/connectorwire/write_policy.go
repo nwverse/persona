@@ -8,6 +8,14 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// LedgerDecision is the writer service result for one exact resource.
+type LedgerDecision struct {
+	Allowed      bool     `json:"allowed"`
+	AllowedRoles []string `json:"allowed_roles,omitempty"`
+	Ledger       string   `json:"ledger"`
+	Resource     string   `json:"resource"`
+}
+
 // WritePolicy is what a connector declares about one of its write actions (Manifest.WritePolicies,
 // docs/extensions/connectors.md "Write policies"). It is a promise the owner sees at install, and the hub holds the
 // connector to the parts it can check; it never lets a write through on its own.

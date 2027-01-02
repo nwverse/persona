@@ -139,3 +139,23 @@ func TestInternalMaintenanceApprovalRejectsDecisionClass(t *testing.T) {
 		t.Fatal("DecisionClass-stamped interaction must not be treated as internal maintenance")
 	}
 }
+
+func TestInternalApprovalRejectsOwnerBoundaries(t *testing.T) {
+	for _, flag := range []string{"secret", "outward", "owner", "form"} {
+		ix := Interaction{Kind: IxPermission, InternalReversible: true, ToolName: "sample_rebuild",
+			ToolInput: json.RawMessage(`{"force":true}`)}
+		switch flag {
+		case "secret":
+			ix.Secret = true
+		case "outward":
+			ix.OutwardWrite = true
+		case "owner":
+			ix.OwnerProposal = true
+		case "form":
+			ix.Kind = IxElicitation
+		}
+		if InternalMaintenanceApproval(ix) {
+			t.Fatalf("maintenance bypassed %s boundary", flag)
+		}
+	}
+}

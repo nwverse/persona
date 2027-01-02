@@ -2040,6 +2040,14 @@ data class ExtensionConnectorWritePolicy(
      */
     val reversible: Boolean? = null,
     /**
+     * All effects stay inside the hub. A managed ledger implies this restriction.
+     */
+    @SerialName("internal_only") val internalOnly: Boolean? = null,
+    /**
+     * Only boolean true requests an isolated read-only preview. Owner-only and external actions are ineligible.
+     */
+    @SerialName("dry_run_arg") val dryRunArg: String? = null,
+    /**
      * The top-level string argument naming the resource it writes to.
      */
     @SerialName("resource_arg") val resourceArg: String? = null,
