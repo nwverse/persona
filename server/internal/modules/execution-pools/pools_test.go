@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"pgregory.net/rapid"
 )
 
 func TestModuleManifest(t *testing.T) {
@@ -1443,4 +1444,245 @@ func TestResolveTaskPlacementConflictRequiresKnownPoolMembers(t *testing.T) {
 			}
 		})
 	}
+}
+
+
+func TestResolveExecutionPoolDiskPrecheckProperty(t *testing.T) {
+	allMachines := []string{"m1", "m2", "m3", "m4"}
+	rapid.Check(t, func(rt *rapid.T) {
+		h := newFakeHost(t)
+		svc := New(h)
+		ctx := context.Background()
+
+		// Build randomized fleet inventory (including empty inventory), online state, runtime readiness, and disk state.
+		h.decl.machines = map[string]bool{}
+		h.decl.blocked = map[string]bool{}
+		h.names = map[string]string{}
+		diskRefusals := map[string]*i18n.Message{}
+		for _, m := range allMachines {
+			if rapid.Bool().Draw(rt, "known_"+m) {
+				h.decl.machines[m] = rapid.Bool().Draw(rt, "online_"+m)
+				if rapid.Bool().Draw(rt, "runtime_blocked_"+m) {
+					h.decl.blocked[m+"|codex|gw"] = true
+				}
+			}
+			switch rapid.IntRange(0, 2).Draw(rt, "disk_state_"+m) {
+			case 1:
+				diskRefusals[m] = &i18n.Message{Key: "assistant-tasks.admission_free_disk", Args: i18n.Args{"mount": "/data", "free": "1 GiB", "limit": "10 GiB"}}
+			case 2:
+				diskRefusals[m] = &i18n.Message{Key: "assistant-tasks.admission_free_disk_unknown", Args: i18n.Args{"limit": "10 GiB"}}
+			}
+		}
+
+		diskChecksEnabled := rapid.Bool().Draw(rt, "disk_checker_enabled")
+		diskCalls := 0
+		if diskChecksEnabled {
+			h.diskCheck = func(m string) *i18n.Message {
+				diskCalls++
+				return diskRefusals[m]
+			}
+		}
+
+		// Randomized pool definition: auto or explicit subset of m1..m4.
+		explicitMode := rapid.Bool().Draw(rt, "explicit_mode")
+		var poolMachines []string
+		if explicitMode {
+			poolMachines = rapid.SliceOfNDistinct(rapid.SampledFrom(allMachines), 1, len(allMachines), func(s string) string { return s }).Draw(rt, "pool_members")
+		}
+		poolBody := map[string]any{
+			"spec": map[string]any{"runtime": "codex", "channel": "gw", "model": "m1"},
+		}
+		if explicitMode {
+			poolBody["member_mode"] = "explicit"
+			poolBody["machines"] = poolMachines
+		}
+		rawPool, err := json.Marshal(poolBody)
+		if err != nil {
+			rt.Fatal(err)
+		}
+		if code, body := callRoute(t, svc, http.MethodPut, "/api/v1/execution/pools/prop-pool", string(rawPool), "full"); code != http.StatusOK {
+			rt.Fatalf("PUT pool = %d %s", code, body)
+		}
+
+		// Optional project route and AllowedMachines filters.
+		useProject := rapid.Bool().Draw(rt, "use_project")
+		var projMachines []string
+		if useProject {
+			for _, m := range allMachines {
+				if rapid.Bool().Draw(rt, "proj_member_"+m) {
+					projMachines = append(projMachines, m)
+				}
+			}
+			topoBody, err := json.Marshal(map[string]any{
+				"revision": 0,
+				"project_routes": []map[string]any{{
+					"id":       "proj-a",
+					"name":     "ProjA",
+					"machines": projMachines,
+				}},
+			})
+			if err != nil {
+				rt.Fatal(err)
+			}
+			if code, body := callRoute(t, svc, http.MethodPut, "/api/v1/execution/topology", string(topoBody), "full"); code != http.StatusOK {
+				rt.Fatalf("PUT topology = %d %s", code, body)
+			}
+		}
+
+		useAllowed := rapid.Bool().Draw(rt, "use_allowed")
+		var reqAllowed []string
+		if useAllowed {
+			for _, m := range allMachines {
+				if rapid.Bool().Draw(rt, "req_allowed_"+m) {
+					reqAllowed = append(reqAllowed, m)
+				}
+			}
+		}
+		sticky := rapid.SampledFrom([]string{"", "m1", "m2", "m3", "m4"}).Draw(rt, "sticky")
+		pinned := rapid.Bool().Draw(rt, "pinned")
+
+		req := proto.ExecutionPoolResolveRequest{
+			Pool:            "prop-pool",
+			StickyMachine:   sticky,
+			AllowedMachines: reqAllowed,
+			MachinePinned:   pinned,
+		}
+		if useProject {
+			req.Project = "proj-a"
+		}
+
+		out, outcome, err := svc.resolveExecutionPoolWorking(ctx, req, i18n.En)
+		if err != nil {
+			rt.Fatalf("resolveExecutionPoolWorking error: %v", err)
+		}
+
+		// Independent model of expected baseMachines, placement constraint intersection, and viable set.
+		var baseMachines []string
+		if explicitMode {
+			baseMachines = slices.Clone(poolMachines)
+		} else {
+			baseMachines = h.decl.MachineIDs()
+		}
+		projConstrained := useProject && len(projMachines) > 0
+		reqConstrained := len(reqAllowed) > 0
+		constrained := projConstrained || reqConstrained
+		var allowed []string
+		if projConstrained {
+			allowed = slices.Clone(projMachines)
+		}
+		if reqConstrained {
+			if len(allowed) == 0 && !projConstrained {
+				allowed = slices.Clone(reqAllowed)
+			} else {
+				var inter []string
+				for _, m := range allowed {
+					if slices.Contains(reqAllowed, m) {
+						inter = append(inter, m)
+					}
+				}
+				allowed = inter
+			}
+		}
+		var narrowed []string
+		if constrained && len(allowed) == 0 {
+			narrowed = nil
+		} else if len(allowed) == 0 {
+			narrowed = slices.Clone(baseMachines)
+		} else {
+			for _, m := range baseMachines {
+				if slices.Contains(allowed, m) {
+					narrowed = append(narrowed, m)
+				}
+			}
+		}
+
+		// Invariant 1: placementConflict is strictly fail-closed on known inventory + non-empty base + constraint elimination.
+		wantConflict := constrained && len(h.decl.machines) > 0 && len(baseMachines) > 0 && len(narrowed) == 0
+		if outcome.placementConflict != wantConflict {
+			rt.Fatalf("placementConflict = %v, want %v (constrained=%v inv=%d base=%v narrowed=%v)",
+				outcome.placementConflict, wantConflict, constrained, len(h.decl.machines), baseMachines, narrowed)
+		}
+
+		// Invariant 2: explicit pin bypasses DiskChecker completely.
+		if pinned && diskCalls != 0 {
+			rt.Fatalf("pinned resolution called DiskChecker %d times, want 0", diskCalls)
+		}
+
+		// Determine viable machines under the spec.
+		var expectedViable []string
+		anyDiskRefusal := false
+		for _, m := range narrowed {
+			var disk *i18n.Message
+			if !pinned && diskChecksEnabled {
+				disk = diskRefusals[m]
+				if disk != nil {
+					anyDiskRefusal = true
+				}
+			}
+			_, known := h.decl.machines[m]
+			runtimeBlocked := !known || h.decl.blocked[m+"|codex|gw"]
+			if !runtimeBlocked && disk == nil {
+				expectedViable = append(expectedViable, m)
+			}
+		}
+
+		if len(expectedViable) > 0 {
+			// Invariant 3 & 4: must choose a viable machine inside narrowed that passes runtime and disk.
+			if out.Reason == poolReasonNoReadyMachine || out.Machine == "" {
+				rt.Fatalf("expected viable pick from %v, got machine=%q reason=%q", expectedViable, out.Machine, out.Reason)
+			}
+			if !slices.Contains(expectedViable, out.Machine) {
+				rt.Fatalf("picked %q not in expected viable set %v", out.Machine, expectedViable)
+			}
+			if !pinned && diskChecksEnabled && diskRefusals[out.Machine] != nil {
+				rt.Fatalf("automatic selection picked low-disk machine %q", out.Machine)
+			}
+			if outcome.diskRefusal != nil {
+				rt.Fatalf("viable pick unexpectedly carried diskRefusal %v", outcome.diskRefusal)
+			}
+		} else {
+			// Invariant 5: no viable machine -> refused; diskRefusal set iff any narrowed machine failed disk.
+			if out.Reason != poolReasonNoReadyMachine {
+				rt.Fatalf("no viable machines: reason = %q, want %q", out.Reason, poolReasonNoReadyMachine)
+			}
+			if anyDiskRefusal {
+				if outcome.diskRefusal == nil {
+					rt.Fatalf("expected diskRefusal when narrowed machines failed disk")
+				}
+				if out.Machine != "" {
+					rt.Fatalf("disk refusal must leave out.Machine empty, got %q", out.Machine)
+				}
+				if outcome.placementConflict {
+					rt.Fatalf("disk refusal must not set placementConflict")
+				}
+			} else if outcome.diskRefusal != nil {
+				rt.Fatalf("unexpected diskRefusal %v without disk failure", outcome.diskRefusal)
+			}
+		}
+
+		// Invariant 6: public HTTP resolve endpoint always strips MachinePinned=true.
+		if pinned && diskChecksEnabled && len(narrowed) > 0 {
+			allLow := true
+			for _, m := range narrowed {
+				if diskRefusals[m] == nil {
+					allLow = false
+					break
+				}
+			}
+			if allLow {
+				body, _ := json.Marshal(req)
+				code, respBody := callRoute(t, svc, http.MethodPost, "/api/v1/execution/pools/resolve", string(body), "full")
+				if code != http.StatusOK {
+					rt.Fatalf("POST resolve = %d %s", code, respBody)
+				}
+				var got proto.ExecutionPoolResolveResult
+				if err := json.Unmarshal([]byte(respBody), &got); err != nil {
+					rt.Fatalf("decode resolve response: %v", err)
+				}
+				if got.Reason != poolReasonNoReadyMachine || got.Machine != "" {
+					rt.Fatalf("public resolve honored forged machine_pinned: %+v", got)
+				}
+			}
+		}
+	})
 }

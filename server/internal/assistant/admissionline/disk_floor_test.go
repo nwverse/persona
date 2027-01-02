@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"pgregory.net/rapid"
 )
 
 type stubResourceReader struct {
@@ -130,4 +131,108 @@ func TestMachineDiskFloorChecker(t *testing.T) {
 	if why := outWindow("m1"); why != nil {
 		t.Fatalf("nil sample under exemption = %v, want nil", why)
 	}
+}
+
+
+func TestMachineDiskFloorCheckerProperty(t *testing.T) {
+	int64Ptr := func(v int64) *int64 { return &v }
+	boolPtr := func(v bool) *bool { return &v }
+	now := time.Now().UTC()
+	freshMax := 30 * time.Second
+	rapid.Check(t, func(rt *rapid.T) {
+		enabled := rapid.Bool().Draw(rt, "enabled")
+		globalFloor := rapid.Int64Range(0, 100).Draw(rt, "global_floor")
+		hasOverride := rapid.Bool().Draw(rt, "has_machine_override")
+		overrideFloor := rapid.Int64Range(0, 100).Draw(rt, "machine_override_floor")
+		managed := rapid.Bool().Draw(rt, "managed")
+		sampleKind := rapid.IntRange(0, 2).Draw(rt, "sample_kind") // 0=nil, 1=stale, 2=fresh
+
+		cfg := assistantwire.AdmissionSettings{
+			Enabled: boolPtr(enabled),
+		}
+		if globalFloor > 0 {
+			cfg.MinFreeDiskBytes = int64Ptr(globalFloor)
+		}
+		if hasOverride {
+			cfg.Machines = map[string]assistantwire.MachineAdmission{
+				"m1": {MinFreeDiskBytes: int64Ptr(overrideFloor)},
+			}
+		}
+
+		devs := &stubResourceReader{
+			machines: map[string]*proto.Machine{},
+			samples:  map[string]*proto.MetricSample{},
+		}
+		if managed {
+			devs.machines["m1"] = &proto.Machine{ID: "m1", System: &proto.System{OS: "linux"}}
+		}
+		hasWritable := false
+		minWritableFree := int64(1<<62 - 1)
+		if sampleKind > 0 {
+			ts := now.Unix()
+			if sampleKind == 1 {
+				ts = now.Add(-time.Hour).Unix()
+			}
+			nDisks := rapid.IntRange(0, 3).Draw(rt, "num_disks")
+			var disks []proto.DiskSpace
+			for i := 0; i < nDisks; i++ {
+				valid := rapid.Bool().Draw(rt, "valid_disk")
+				free := rapid.Int64Range(0, 120).Draw(rt, "free")
+				total := int64(0)
+				if valid {
+					total = free + rapid.Int64Range(1, 100).Draw(rt, "used")
+				}
+				disks = append(disks, proto.DiskSpace{
+					Mount: "/" + string(rune(97+i)),
+					Total: total,
+					Free:  free,
+				})
+				if valid && total > 0 {
+					hasWritable = true
+					if free < minWritableFree {
+						minWritableFree = free
+					}
+				}
+			}
+			devs.samples["m1"] = &proto.MetricSample{T: ts, Disks: disks}
+		}
+
+		checker := MachineDiskFloorChecker(cfg, "hub", now, time.UTC, freshMax, devs)
+		if !enabled {
+			if checker != nil {
+				rt.Fatal("disabled admission must return nil checker")
+			}
+			return
+		}
+		if checker == nil {
+			rt.Fatal("enabled admission with non-nil reader must return checker")
+		}
+
+		got := checker("m1")
+		effFloor := globalFloor
+		if hasOverride {
+			effFloor = overrideFloor
+		}
+		if !managed || effFloor <= 0 {
+			if got != nil {
+				rt.Fatalf("managed=%v effFloor=%d got refusal %v, want nil", managed, effFloor, got)
+			}
+			return
+		}
+		if sampleKind != 2 || !hasWritable {
+			if got == nil || got.Key != FreeDiskUnknownKey {
+				rt.Fatalf("sampleKind=%d hasWritable=%v effFloor=%d got %v, want FreeDiskUnknownKey", sampleKind, hasWritable, effFloor, got)
+			}
+			return
+		}
+		if minWritableFree < effFloor {
+			if got == nil || got.Key != FreeDiskKey {
+				rt.Fatalf("minWritableFree=%d < effFloor=%d got %v, want FreeDiskKey", minWritableFree, effFloor, got)
+			}
+			return
+		}
+		if got != nil {
+			rt.Fatalf("minWritableFree=%d >= effFloor=%d got %v, want nil", minWritableFree, effFloor, got)
+		}
+	})
 }
