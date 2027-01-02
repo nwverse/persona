@@ -73,7 +73,7 @@ func wantTold(t *testing.T, h *Manager, seen *int, what string, want ...string) 
 // The list, a session and the paged list carry each bot as its computer's roster last had it, and ask no computer: with
 // two bots a list used to cost a call for each.
 func TestOrcaBotRowsComeFromTheRoster(t *testing.T) {
-	h, peer := orcaBotsManager(t, true)
+	h, peer := orcaBotsManager(t, true, "on")
 	peer.set(func(p *orcaBotsPeer) { p.roster = twoBots() })
 	blocked := false
 	h.opts.BlocksAgentSession = func(machine, _, folder string) bool {
@@ -135,7 +135,7 @@ func TestOrcaBotRowsComeFromTheRoster(t *testing.T) {
 
 // The apps are told of the bots whose rows changed and of no other, once, and of none after a read with nothing new.
 func TestOrcaBotsTellOnlyWhatChanged(t *testing.T) {
-	h, peer := orcaBotsManager(t, true)
+	h, peer := orcaBotsManager(t, true, "on")
 	peer.set(func(p *orcaBotsPeer) { p.roster = twoBots() })
 	h.initAgents()
 	h.discoverOrcaBots(t.Context())
@@ -175,7 +175,7 @@ func TestOrcaBotsTellOnlyWhatChanged(t *testing.T) {
 // A computer that goes offline keeps its bots, which say they cannot be reached, and are read again as soon as it is
 // back. The apps are told of each both times, and of nothing when it was back before anybody could see it gone.
 func TestOrcaBotsOfAComputerThatGoesOffline(t *testing.T) {
-	h, peer := orcaBotsManager(t, true)
+	h, peer := orcaBotsManager(t, true, "on")
 	peer.set(func(p *orcaBotsPeer) { p.roster = twoBots() })
 	seen, kept := 0, false
 	h.opts.KeepsChatTitle = func(machine, session, folder string) bool { return kept || folder != "/home/example/.orca/bots/helper" }
@@ -248,7 +248,7 @@ func TestOrcaBotsOfAComputerThatGoesOffline(t *testing.T) {
 
 // A node that says its bots changed has them read at once, not at the next look. Any other event is still left to the hub.
 func TestOrcaBotsAreReadWhenTheirNodeSaysSo(t *testing.T) {
-	h, peer := orcaBotsManager(t, true)
+	h, peer := orcaBotsManager(t, true, "on")
 	h.initAgents()
 	h.discoverOrcaBots(t.Context())
 	peer.set(func(p *orcaBotsPeer) { p.roster.Bots[0].Paused, p.roster.Bots[0].NeedsYou = true, 0 })
@@ -265,37 +265,39 @@ func TestOrcaBotsAreReadWhenTheirNodeSaysSo(t *testing.T) {
 	h.NodeEvent("machine-gone", proto.EventOrcaBotsChanged, json.RawMessage(`{}`)) // a computer nobody knows: nothing
 }
 
-// An endpoint registered by hand for a bot has the same row, also with discovery off, when only such bots are read; one
-// for a session keeps asking its computer and has no `bot`. When the bot's Orca stops, the first says so.
+// Hand-registered bot_id endpoints keep their row when discovery is off (default empty or "off"); session_id endpoints
+// skip agentbot.roster and keep working without `bot`.
 func TestOrcaBotRegisteredByHandHasTheSameRow(t *testing.T) {
-	h, peer := orcaBotsManager(t, true)
-	peer.set(func(p *orcaBotsPeer) { p.roster = twoBots() })
-	h.cfg.Bots.Discovery = "off"
-	h.cfg.Bots.Endpoints = []agents.BotRegistration{{ID: "mine", Provider: "orca", Title: "My helper", MachineID: "machine-b", BotID: "bot-1"}}
-	h.initAgents()
-	h.discoverOrcaBots(t.Context())
-	list, err := h.agents.Sessions(t.Context(), "", "")
-	if err != nil || len(list) != 1 || list[0].Title != "My helper" || list[0].Bot == nil || list[0].Bot.Status != proto.BotNeedsYou || list[0].Bot.SessionID != "persona-1" {
-		t.Fatalf("rows %+v %v", list, err)
-	}
-	if len(h.orcaBots.found) != 0 || h.orcaBots.held.Len() != 1 {
-		t.Fatalf("discovery is off: found %v, kept %v", h.orcaBots.found, h.orcaBots.held.Len())
-	}
-	peer.set(func(p *orcaBotsPeer) { p.roster = proto.OrcaBotRoster{Running: false} })
-	h.discoverOrcaBots(t.Context())
-	if list, err = h.agents.Sessions(t.Context(), "bot_mine", ""); err != nil || len(list) != 1 || list[0].Bot.Status != proto.BotUnavailable || list[0].CanSend {
-		t.Fatalf("after Orca stopped: %+v %v", list, err)
-	}
-
-	h, peer = orcaBotsManager(t, true)
-	h.cfg.Bots.Discovery = "off"
-	h.cfg.Bots.Endpoints = []agents.BotRegistration{{ID: "chat", Provider: "orca", Title: "One chat", MachineID: "machine-b", SessionID: "chat-home"}}
-	h.initAgents()
-	done, stop := context.WithTimeout(t.Context(), 5*time.Second)
-	defer stop()
-	h.orcaBotsLoop(done) // nobody wants a bot: it returns at once
-	h.discoverOrcaBots(t.Context())
-	if done.Err() != nil || slices.ContainsFunc(peer.calls, func(c string) bool { return strings.HasPrefix(c, "agentbot.roster") }) {
-		t.Fatalf("with discovery off and no bot registered the computer was asked: %v", peer.calls)
+	for _, discovery := range []string{"", "off"} {
+		h, peer := orcaBotsManager(t, true, discovery)
+		peer.set(func(p *orcaBotsPeer) { p.roster = twoBots() })
+		h.cfg.Bots.Endpoints = []agents.BotRegistration{{ID: "mine", Provider: "orca", Title: "My helper", MachineID: "machine-b", BotID: "bot-1"}}
+		h.initAgents()
+		h.discoverOrcaBots(t.Context())
+		if list, err := h.agents.Sessions(t.Context(), "", ""); err != nil || len(list) != 1 || list[0].Title != "My helper" || list[0].Bot == nil || list[0].Bot.Status != proto.BotNeedsYou || list[0].Bot.SessionID != "persona-1" {
+			t.Fatalf("discovery %q rows %+v %v", discovery, list, err)
+		}
+		if len(h.orcaBots.found) != 0 || h.orcaBots.held.Len() != 1 || len(h.orcaBotTools()) != 0 {
+			t.Fatalf("discovery %q is off: found %v, kept %v, tools %v", discovery, h.orcaBots.found, h.orcaBots.held.Len(), h.orcaBotTools())
+		}
+		peer.set(func(p *orcaBotsPeer) { p.roster = proto.OrcaBotRoster{Running: false} })
+		h.discoverOrcaBots(t.Context())
+		if list, err := h.agents.Sessions(t.Context(), "bot_mine", ""); err != nil || len(list) != 1 || list[0].Bot.Status != proto.BotUnavailable || list[0].CanSend {
+			t.Fatalf("discovery %q after Orca stopped: %+v %v", discovery, list, err)
+		}
+		h, peer = orcaBotsManager(t, true, discovery)
+		h.cfg.Bots.Endpoints = []agents.BotRegistration{{ID: "chat", Provider: "orca", Title: "One chat", MachineID: "machine-b", SessionID: "chat-home"}}
+		h.initAgents()
+		done, stop := context.WithTimeout(t.Context(), 5*time.Second)
+		h.orcaBotsLoop(done) // nobody wants a bot: it returns at once
+		h.discoverOrcaBots(t.Context())
+		if done.Err() != nil || slices.ContainsFunc(peer.calls, func(c string) bool { return strings.HasPrefix(c, "agentbot.roster") }) {
+			stop()
+			t.Fatalf("discovery %q with no bot_id registered asked the computer: %v", discovery, peer.calls)
+		}
+		stop()
+		if list, err := h.agents.Sessions(t.Context(), "bot_chat", ""); err != nil || len(list) != 1 || list[0].Title != "One chat" || list[0].Bot != nil {
+			t.Fatalf("discovery %q session endpoint rows %+v %v", discovery, list, err)
+		}
 	}
 }

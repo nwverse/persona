@@ -59,7 +59,7 @@ func changeOrcaBot(rt *rapid.T, bots []proto.OrcaBot) []proto.OrcaBot {
 }
 
 func TestRapidOrcaBotRowsReachTheApps(t *testing.T) {
-	h, peer := orcaBotsManager(t, true)
+	h, peer := orcaBotsManager(t, true, "on")
 	h.cfg.Bots.Endpoints = []agents.BotRegistration{{ID: "mine", Provider: "orca", Title: "Mine", MachineID: "machine-b", BotID: "bot-1"}}
 	h.initAgents()
 	ctx, m, hub := t.Context(), h.machineByID("machine-b"), hubOf(h)
