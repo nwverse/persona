@@ -321,7 +321,7 @@ func (s *Service) commitExpiredQuestionAnswer(ctx context.Context, st todoStore,
 	// Side effects happen only after the whole answer commits. Do not call askTodoDecided per question: this
 	// submission is already terminal and owns exactly one complete relay, including when its to-do was deleted.
 	for _, row := range effects.Inserted() {
-		s.todoDecisionEvent(row)
+		s.tevents.Decision(row)
 		s.parkDecided(context.WithoutCancel(ctx), row)
 		if postable(row) {
 			s.postThreadEvent(ctx, row.TodoID, row.SourceMachine, row.SourceSession, larkhost.ThreadEvent{Kind: larkhost.ThreadDecision, Text: decisionformat.Line(row.Question, row.Choice)})

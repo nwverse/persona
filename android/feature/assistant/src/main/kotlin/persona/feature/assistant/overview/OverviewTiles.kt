@@ -24,6 +24,7 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import persona.core.contracts.TokenFormat
+import persona.core.data.ProjectionAdapters
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcon
@@ -127,7 +128,11 @@ private fun Computers(data: ComputerSummary) {
 private fun TokensToday(morning: OverviewMorning) {
     val days = morning.days
     val today = days?.lastOrNull()
-    Metric(today?.let { TokenFormat.count(it.total) } ?: stringResource(R.string.assistant_morning_missing))
+    Metric(today?.let {
+        val label = TokenFormat.count(it.total)
+        if (ProjectionAdapters.enabled) ProjectionAdapters.tokenCount(it.total, label)
+        label
+    } ?: stringResource(R.string.assistant_morning_missing))
     if (days != null && days.size > 1) {
         JSparkline(JSpark(days.map { it.total.toDouble() }, hue = Tile.Tokens.hue, fill = true),
             Modifier.fillMaxWidth().padding(top = Tokens.Space.xs).height(SparkSize.height))

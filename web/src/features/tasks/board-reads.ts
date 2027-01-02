@@ -42,6 +42,9 @@ function workspaceModuleState(manager: string, features: readonly string[]): "on
  *  projection instead of reading the legacy list. A transient or absent route keeps the previous projection. */
 export async function refreshScopedTodoBoard(manager: string, source: TodoBoardProjection) {
   if (getState().boardsByManager || getState().todoBoard !== source) return;
+  // the list read already fetched this manager's board (store.ts boardScope): reading it again is the same request (#53191)
+  const held = getState().scopedTodoBoard;
+  if (held && held.board === source && sameManager(held.manager, manager)) return;
   if (requested?.manager === manager && requested.source === source) return;
   const workspaceDomain = workspaceModuleState(manager, getState().features);
   if (workspaceDomain === "off") return;

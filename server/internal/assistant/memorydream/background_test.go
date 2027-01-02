@@ -111,7 +111,6 @@ func (dreamKnowledgeHost) SavedProfile(context.Context) (knowledge.SavedProfileV
 func (dreamKnowledgeHost) RecordingRetention() knowledge.RecordingRetentionView {
 	return knowledge.NewRecordingRetentionView(0, 0, 0)
 }
-func (dreamKnowledgeHost) PurposeModel(string) *ai.Client { return ai.New(ai.Config{}) }
 
 type dreamOwnerStyleHost struct{ ownerstyle.Host }
 

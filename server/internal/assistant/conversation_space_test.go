@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	todoevents "github.com/nwverse/persona/server/internal/assistant/todo/events"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -186,12 +187,12 @@ func TestQuietConversationsEventsAreTold(t *testing.T) {
 		decide(q.ghost, "Which drawer?", "The top one")
 		decide(q.health, "Which night?", "Friday")
 		told("never listed", e.settle())
-		e.clock.advance(todoRetryAfter)
+		e.clock.advance(todoevents.RetryAfter)
 		told("never listed, judged again", e.told())
 		ghost := scopeSession("ghost", "Papers", "")
 		ghost.Assistant = true
 		e.sessions("server", ghost)
-		e.clock.advance(todoRetryDelay(1))
+		e.clock.advance(todoevents.RetryDelay(1))
 		got := e.told()
 		told("listed at last", got, append(decided(q.ghost), changed(q.ghost))...)
 		for _, ev := range got {
@@ -202,7 +203,7 @@ func TestQuietConversationsEventsAreTold(t *testing.T) {
 				t.Errorf("what waited: %+v", c)
 			}
 		}
-		e.clock.advance(todoRetryMost)
+		e.clock.advance(todoevents.RetryMost)
 		told("nothing more", e.told())
 	})
 }
