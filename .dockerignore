@@ -1,6 +1,5 @@
-# Only server/, web/, deploy/docker/, the shared cases the web tests read (spec/fixtures/) and the desktop bridge's types, the extension schema
-# the web build uses (schema/extension/) and the runtime packages' sources (integrations/, go generate) go into the hub
-# image (Dockerfile), along with the browser extension that Settings distributes.
+# The hub builds from server/, web/, deploy/docker/, the web test fixtures, the desktop bridge types, the extension schema
+# and the runtime sources. Include the browser extension and local Go modules used by the build stages.
 *
 !server/
 !web/
@@ -19,6 +18,7 @@ browser-extension/package.json
 !integrations/runtime-sdk/
 # the extension SDK's wire types: server/go.mod replaces its module with ../sdk/go (Dockerfile)
 !sdk/go/
+!extensions/imessage/
 # the shared cases the web app's tests import: the web build's tsc checks the tests too (Dockerfile)
 !spec/fixtures/
 # the desktop bridge's types, which the web app's desktop-types.d.ts re-exports (Dockerfile)

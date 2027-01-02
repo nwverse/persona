@@ -4,16 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
-const (
-	machineBackfillLimit = 1
-	hubBackfillLimit     = 2
-)
+const machineBackfillLimit = 1
 
 // readPriorityGate serializes bulk history backfills and yields them to active
-// foreground session reads and watches without polling or goroutine leaks.
-// The zero value is ready to use.
+// foreground session reads and watches on a single target machine without
+// polling or goroutine leaks. Each Machine owns its own gate so a slow or
+// degraded machine never blocks foreground or background reads on another
+// machine, and the gate's lifecycle ends automatically when the Machine is
+// removed or replaced. The zero value is ready to use.
 type readPriorityGate struct {
 	mu     sync.Mutex
 	fg     int
@@ -76,6 +78,9 @@ func (g *readPriorityGate) tryAcquireBackfill(limit int) (func(), <-chan struct{
 }
 
 func (g *readPriorityGate) acquireBackfill(ctx context.Context, limit int) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -92,88 +97,56 @@ func (g *readPriorityGate) acquireBackfill(ctx context.Context, limit int) (func
 	}
 }
 
-func acquireBackfillPaired(ctx context.Context, local *readPriorityGate, localLimit int, global *readPriorityGate, globalLimit int) (func(), error) {
-	if global == nil {
-		return local.acquireBackfill(ctx, localLimit)
-	}
-	for {
-		releaseLocal, err := local.acquireBackfill(ctx, localLimit)
-		if err != nil {
-			return nil, err
-		}
-		releaseGlobal, waitGlobal := global.tryAcquireBackfill(globalLimit)
-		if releaseGlobal != nil {
-			var once sync.Once
-			return func() {
-				once.Do(func() {
-					releaseGlobal()
-					releaseLocal()
-				})
-			}, nil
-		}
-		releaseLocal()
-		select {
-		case <-waitGlobal:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-}
-
-type backfillItemsCheck struct {
+type itemsProbeCheck struct {
 	AfterSeq   *int `json:"after_seq"`
 	BeforeSeq  int  `json:"before_seq"`
 	ThroughSeq int  `json:"through_seq"`
 	Turns      int  `json:"turns"`
 	Limit      int  `json:"limit"`
-	FoldWork   bool `json:"fold_work"`
-	UserInputs bool `json:"user_inputs"`
-	StrictRead bool `json:"strict_read"`
 }
 
-// isBackfillItemsParams reports whether raw session.items parameters describe a
-// sequential bulk history backfill scan rather than an interactive foreground read.
-func isBackfillItemsParams(raw json.RawMessage) bool {
+func isGenerationProbeParams(raw json.RawMessage) bool {
 	if len(raw) == 0 {
 		return false
 	}
-	var p backfillItemsCheck
+	var p itemsProbeCheck
 	if json.Unmarshal(raw, &p) != nil {
 		return false
 	}
-	return p.AfterSeq != nil && (*p.AfterSeq == 0 || p.Limit >= 200) &&
-		p.Turns <= 0 && p.BeforeSeq <= 0 && p.ThroughSeq <= 0 &&
-		!p.FoldWork && !p.UserInputs && !p.StrictRead
+	return p.BeforeSeq == 1 && p.Limit == 1 && p.AfterSeq == nil && p.Turns <= 0 && p.ThroughSeq <= 0
+}
+
+func isBackfillDeviceCall(method string, backfill bool) bool {
+	return method == "session.items" && backfill
+}
+
+func isForegroundDeviceCallRead(method string, params json.RawMessage) bool {
+	switch method {
+	case "session.watch", "session.unwatch", proto.MethodSessionItemsWindow, proto.MethodSessionInputPreviews:
+		return true
+	case "session.items":
+		return !isGenerationProbeParams(params)
+	default:
+		return false
+	}
 }
 
 func (h *Hub) enterForegroundRead(m *Machine) func() {
-	var releaseGlobal, releaseLocal func()
-	if h != nil {
-		releaseGlobal = h.backfillGate.enterForeground()
+	if m == nil {
+		return func() {}
 	}
-	if m != nil {
-		releaseLocal = m.readSched.enterForeground()
-	}
-	return func() {
-		if releaseLocal != nil {
-			releaseLocal()
-		}
-		if releaseGlobal != nil {
-			releaseGlobal()
-		}
-	}
+	return m.readSched.enterForeground()
 }
 
 func (h *Hub) acquireBackfillRead(ctx context.Context, m *Machine) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if m == nil {
-		if h == nil {
-			return func() {}, nil
-		}
-		return h.backfillGate.acquireBackfill(ctx, hubBackfillLimit)
+		return func() {}, nil
 	}
-	var global *readPriorityGate
-	if h != nil {
-		global = &h.backfillGate
-	}
-	return acquireBackfillPaired(ctx, &m.readSched, machineBackfillLimit, global, hubBackfillLimit)
+	return m.readSched.acquireBackfill(ctx, machineBackfillLimit)
 }

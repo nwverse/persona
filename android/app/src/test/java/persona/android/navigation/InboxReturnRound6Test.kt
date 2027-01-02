@@ -1,5 +1,6 @@
 package persona.android.navigation
 
+import android.app.Application
 import android.content.Context
 import androidx.navigation3.runtime.NavKey
 import androidx.test.core.app.ApplicationProvider
@@ -19,7 +20,7 @@ import java.io.File
 
 /** Cold-restore regressions for inbox return provenance. */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35])
+@Config(application = Application::class, sdk = [35])
 class InboxReturnRound6Test {
     private val context = ApplicationProvider.getApplicationContext<Context>()
 

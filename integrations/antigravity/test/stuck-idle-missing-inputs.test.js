@@ -282,7 +282,18 @@ async function setupHarness(t, { sessions = [RAW_A], runtimeOpts = {} } = {}) {
   )
 
   const setPlan = (rawId, plan) => writeFileSync(join(home, `plan-${rawId}.json`), JSON.stringify(plan))
-  const events = () => readFileSync(join(home, 'events.jsonl'), 'utf8').split('\n').filter(Boolean).map(JSON.parse)
+  const events = () => {
+    const out = []
+    for (const line of readFileSync(join(home, 'events.jsonl'), 'utf8').split('\n')) {
+      if (!line.trim()) continue
+      try {
+        out.push(JSON.parse(line))
+      } catch {
+        // Ignore a partially flushed trailing JSONL line while a child worker is still appending.
+      }
+    }
+    return out
+  }
   const row = (sessionId) => node.last('runtime.sessions')?.sessions.find((s) => s.session_id === sessionId)
   const ageFiles = (rawId, agoMs = 60_000) => {
     const past = new Date(Date.now() - agoMs)
@@ -560,7 +571,7 @@ test('periodic reaper self-heals a wedged single-session worker (including stder
         exportReply: 'Finished reply.',
         holdForever: true,
         ignoreCancel: true,
-        emitStuckLog: { count: 2, stderr: true },
+        emitStuckLog: { count: 2, stderr: true, delayMs: 20 },
       },
       { reply: 'Fresh worker reply.' },
     ],
@@ -656,7 +667,6 @@ test('recycling a wedged assistant session leaves sibling active assistant sessi
         exportReply: 'A settled.',
         holdForever: true,
         ignoreCancel: true,
-        emitStuckLog: { count: 3 },
       },
       { reply: 'A recovered.' },
     ],
@@ -677,12 +687,18 @@ test('recycling a wedged assistant session leaves sibling active assistant sessi
     SLOW,
   )
 
-  const pidA = fx.runtime._debugAcp(RAW_A)?.proc?.pid
+  const acpA = fx.runtime._debugAcp(RAW_A)
+  const pidA = acpA?.proc?.pid
   const pidB = fx.runtime._debugAcp(RAW_B)?.proc?.pid
-  assert.ok(pidA > 0 && pidB > 0 && pidA !== pidB)
+  const nativeLogA = acpA?.nativeLogs.get(acpA.proc)?.file
+  assert.ok(pidA > 0 && pidB > 0 && pidA !== pidB && nativeLogA)
 
   const oldIso = fx.ageFiles(RAW_A, 60_000)
   fx.setSummary(RAW_A, 'CASCADE_RUN_STATUS_IDLE', 4, { notFullyIdle: 1, modifiedAt: oldIso })
+  appendFileSync(
+    nativeLogA,
+    `Session ${RAW_A}: IDLE while 1 of the turn's 4 user inputs are still to arrive; waiting for the turn's run\n`.repeat(3),
+  )
 
   // Wait for A's wedged worker to be recycled automatically while B is still actively running.
   await until('A wedged worker recycled', () => isPidDead(pidA), SLOW)
@@ -754,7 +770,6 @@ test('shared pooled worker with another loaded session is NOT killed, while a so
         exportReply: 'Solo C settled.',
         holdForever: true,
         ignoreCancel: true,
-        emitStuckLog: { count: 3 },
       },
       { reply: 'Solo C recovered.' },
     ],
@@ -762,11 +777,17 @@ test('shared pooled worker with another loaded session is NOT killed, while a so
 
   await soloFx.node.peer.call('session.send', { session_id: SESSION_C, text: 'Solo start' })
   await until('solo C settled', () => soloFx.row(SESSION_C)?.status === 'done', SLOW)
-  const soloPid = soloFx.runtime._debugAcp(RAW_C)?.proc?.pid
-  assert.ok(soloPid > 0)
+  const soloAcp = soloFx.runtime._debugAcp(RAW_C)
+  const soloPid = soloAcp?.proc?.pid
+  const soloLog = soloAcp?.nativeLogs.get(soloAcp.proc)?.file
+  assert.ok(soloPid > 0 && soloLog)
 
   const oldSoloIso = soloFx.ageFiles(RAW_C, 60_000)
   soloFx.setSummary(RAW_C, 'CASCADE_RUN_STATUS_IDLE', 4, { notFullyIdle: 1, modifiedAt: oldSoloIso })
+  appendFileSync(
+    soloLog,
+    `Session ${RAW_C}: IDLE while 1 of the turn's 4 user inputs are still to arrive; waiting for the turn's run\n`.repeat(3),
+  )
 
   await until('sole pooled worker recycled', () => isPidDead(soloPid) && soloFx.runtime.idle(), SLOW)
   await soloFx.node.peer.call('session.send', { session_id: SESSION_C, text: 'Solo follow-up' })

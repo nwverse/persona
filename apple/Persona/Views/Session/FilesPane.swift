@@ -1,4 +1,5 @@
 import PersonaModuleAPI
+import PersonaWire
 import PhotosUI
 import SwiftUI
 
@@ -40,7 +41,7 @@ struct FilesPane: View {
     }
     /// The item to mark after opening a folder (a found file, Show in Files Page, a link's real location).
     @State private var highlight: String?
-    @AppStorage("files.showHidden") private var storedShowHidden = false
+    @StoredValue(.filesShowHidden) private var storedShowHidden
     private var layout: SecondaryLayout<FileBrowserPlacement> { SecondaryLayout(model.link(group)) }
     private var showHidden: Bool { layout.choice(.hiddenFiles) != .hidden && storedShowHidden }
     @State private var transfers: FolderTransfers

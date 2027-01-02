@@ -3,6 +3,10 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +20,10 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/healthhost"
+	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
+	"github.com/nwverse/persona/server/internal/testkit/claimtest"
 )
 
 // These are the D2 release gates from the formal top-level Program binaries:
@@ -277,4 +285,229 @@ func cleanupRecordConsumerRows(ctx context.Context, database *db.DB, id string) 
 		}
 		return nil
 	})
+}
+
+// TestClaimedHealthWithOneFeatureOff drives the real write gate of a claimed Health: a feature that is off stops alone.
+func TestClaimedHealthWithOneFeatureOff(t *testing.T) {
+	h, ctx, key := newRecordConsumerHarness(t, "health", "../../../extensions/health"), t.Context(), newMarketKey(t)
+	useOfficialMarket(t, "github:example/plugins", key.text)
+	h.manager.extensions.markets = markets{loaded: true, byID: map[string]*marketState{"official": {rec: extension.MarketRecord{ID: "official", Spec: "github:example/plugins"}}}}
+	p := h.manager.extensions.reg.SnapshotExact("health")
+	row, root, contract := p.Record, t.TempDir(), healthhost.ClaimedModule(nil).Contract()
+	row.Origin, row.MarketKey, row.PackageDigest, row.GrantedDigest = extension.MarketOrigin("official", "health"), key.text, "sha256:package", extension.Digest(p.Full)
+	dir, reg := filepath.Join(root, "installed", row.StorageKey(), row.Version), extension.NewRegistry(root, h.database, nil, 0)
+	if err := errors.Join(h.database.PutExtension(ctx, row), os.MkdirAll(dir, 0o755), os.WriteFile(filepath.Join(dir, extension.ManifestFile), row.Manifest, 0o644), reg.Load(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	h.manager.extensions.reg = reg
+	run := func() { // the program as the registry has it now
+		h.restart()
+		if _, err := h.render("home", ""); err != nil {
+			t.Fatal(err)
+		}
+		p = reg.SnapshotExact("health")
+		rt := h.manager.extensions.runtimeAt("health")
+		rt.recallNotBefore, rt.recordUpdatedAt = p.Record.InstalledAt, p.Record.UpdatedAt
+	}
+	run()
+	space, _, err := h.database.ExtensionStorageSpaceID(ctx, row.StorageKey(), row.InstalledAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := claimtest.Target(p, contract)
+	target.SpaceID = modapi.StorageSpaceID(space)
+	h.manager.opts.ClaimedModule = &testClaimedPolicy{contract: contract, ownership: modapi.ModuleOwnership{State: modapi.ModuleOwnershipClaimed, Epoch: 3,
+		Target: target, Evidence: modapi.PackageEvidence{PackageDigest: row.PackageDigest}}}
+	module := func(set moduleswitch.Set) { h.manager.moduleSwitch.Store(&set) }
+	write := func(action string) bool { // whether the archive's switch was stored
+		view, before := &wire.View{}, h.highSeq("archive_settings")
+		if view, err = h.render("home", `{"page":"archive"}`); err == nil {
+			_, err = h.action("home", view.State, action, nil)
+		}
+		return err == nil && h.highSeq("archive_settings") > before
+	}
+	press := func(id string, request wire.QuickRequest) (*wire.QuickResult, error) {
+		quick := withPrincipal(ctx, principal{ID: "watch-1", Hub: "hub-1", Role: roleAnswer})
+		answer, err := h.manager.shortcutCall(quick, "health", id, wire.ShortcutRequest{Quick: &request})
+		return answer.Quick, err
+	}
+
+	module(moduleswitch.Off("health"))
+	if write("settings.enable") {
+		t.Fatal("Health wrote while its own switch is off")
+	}
+	module(moduleswitch.Set{})
+	if !write("settings.enable") {
+		t.Fatalf("everything on: %v", err)
+	}
+	if !h.manager.moduleCallAllowed(ctx, p, false) || h.manager.moduleCallAllowed(ctx, p, true) {
+		t.Fatal("a call that is not the running program's must be refused, and only that")
+	}
+	if err := reg.SetContribution(ctx, "health", "shortcuts", "water_today", false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	if _, err := press("water_today", wire.QuickRequest{Mode: wire.QuickModeSnapshot}); !errors.Is(err, errNoShortcut) {
+		t.Fatalf("the feature that is off answered: %v", err)
+	}
+	drink := wire.QuickRequest{Mode: wire.QuickModePrepare, OperationID: "operation-drink", Input: &wire.QuickInput{OptionID: "cup"}}
+	ready, err := press("water_drink", drink)
+	if err == nil {
+		_, err = press("water_drink", wire.QuickRequest{Mode: wire.QuickModeExecute, OperationID: drink.OperationID, Ticket: ready.Ticket.Token})
+	}
+	if err != nil || h.recordCount("entries") != 1 {
+		t.Fatalf("water_drink stopped with water_today: %v", err)
+	}
+	if !write("settings.disable") {
+		t.Fatalf("the archive stopped with water_today: %v", err)
+	}
+	if err := reg.SetContribution(ctx, "health", "shortcuts", "water_today", true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	if _, err := press("water_today", wire.QuickRequest{Mode: wire.QuickModeSnapshot}); err != nil {
+		t.Fatalf("water_today after it is switched on again: %v", err)
+	}
+
+	for _, feature := range contract.RequiredContributions { // all eight: the program is told that nothing is on
+		point, item, _ := strings.Cut(feature, "/")
+		if err := reg.SetContribution(ctx, "health", point, item, false, "test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run()
+	for _, older := range [][3]string{{"intake/ui", `{}`, "503"}, {"tell", `{"client_id":"client-all-off","text":"hello"}`, "503"},
+		{"water/reminder", `{"reminder":"r-1","action":"drink"}`, "503"}, {"water/reminder", `{"reminder":"r-1","action":"log","amount":"200"}`, "503"},
+		{"water/reminder", `{"reminder":"r-1","action":"snooze"}`, "503"}, {"intake", "", "200"}} {
+		method := http.MethodPost
+		if older[1] == "" {
+			method = http.MethodGet
+		}
+		req, err := http.NewRequestWithContext(ctx, method, "http://health.invalid/__health_compat/v1/assistant/health/"+older[0], strings.NewReader(older[1]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Persona-Health-Compat", "1")
+		answer, err := h.proc.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(answer.Body)
+		_ = answer.Body.Close()
+		if fmt.Sprint(answer.StatusCode) != older[2] || older[2] == "503" && !strings.Contains(string(body), `"unavailable"`) {
+			t.Errorf("everything off: %s %s = %d %s", older[0], older[1], answer.StatusCode, body)
+		}
+	}
+	if !write("settings.enable") {
+		t.Fatalf("the archive stopped with everything off: %v", err)
+	}
+}
+
+// A real on-startup program must see the selected space on its first run.
+func TestCapturesReconnectOnInstallPostgres(t *testing.T) {
+	ctx, store, m := t.Context(), isolatedExtensionStore(t), newTestManager(t)
+	m.store, m.opts.Store = store, store
+	m.build.Number = 202612310000
+	startTestExtensions(t, m)
+	dir := t.TempDir()
+	build := exec.CommandContext(ctx, "go", "build", "-o", filepath.Join(dir, "bin", "captures-"+extension.Platform()), ".")
+	build.Dir, build.Env = "../../../extensions/captures", append(os.Environ(), "GOWORK=off", "GOPROXY=off")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build captures: %v %s", err, out)
+	}
+	raw, err := os.ReadFile(filepath.Join(build.Dir, extension.ManifestFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := extension.PackagedManifest(raw, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(dir, extension.ManifestFile), string(manifest))
+	installForTest(t, m, dir)
+	h := &recordConsumerHarness{t: t, database: store, id: "captures", proc: m.extensions.get("captures").proc}
+	save := func(op string) {
+		t.Helper()
+		if _, err := h.action("inbox", `{"operation":"`+op+`"}`, "save", map[string]string{"note": op}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("first-capture-before-reinstall")
+	reg := m.extensions.reg
+	if err := reg.Uninstall(ctx, h.id, true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	retry := previewJob{kind: opInstall, id: h.id, run: func(ctx context.Context) (*extension.Preview, error) {
+		return reg.Preview(ctx, "dir:"+dir, "")
+	}}
+	if op, _, err := m.launch(ctx, retry, &extOp{}, false); !errors.Is(err, extension.ErrStorageChoiceRequired) || op.v.ErrorCode != "storage_choice_required" || op.v.Retryable {
+		t.Fatal("retry did not direct the owner to the admin console", err)
+	}
+	admin := adminRoutes(m)
+	code, pv := adminCall(t, admin, "POST", "/api/v1/admin/extensions/preview", `{"source":"dir:`+dir+`"}`)
+	if code != 200 {
+		t.Fatal(code, pv)
+	}
+	const install = "/api/v1/admin/extensions/install"
+	legacy := fmt.Sprintf(`{"preview_id":%q,"permissions_digest":%q}`, pv["preview_id"], pv["permissions_digest"])
+	if code, reply := adminCall(t, admin, "POST", install, legacy); code != 409 || reply["code"] != "storage_choice_required" || reg.SnapshotExact(h.id) != nil {
+		t.Fatalf("missing decision: %d %v", code, reply["code"])
+	}
+	offer, _ := pv["reconnect"].(map[string]any)
+	items, _ := offer["items"].([]any)
+	if len(items) != 1 || offer["empty_request_id"] == nil {
+		t.Fatal("missing owner choices", offer)
+	}
+	item := items[0].(map[string]any)
+	consent := fmt.Sprintf(`{"permissions_digest":%q,"storage_confirmation":{"preview_id":%q,"choices":{%q:%q}}}`,
+		pv["permissions_digest"], pv["preview_id"], pv["preview_id"], item["request_id"])
+	if code, _ := call(t, admin, "POST", "/api/v1/extensions/-/install", deviceToken("ordinary", roleFull), consent); code != 403 {
+		t.Fatalf("ordinary install accepted a private confirmation: %d", code)
+	}
+	if code, out := adminCall(t, admin, "POST", install, consent); code != 200 {
+		t.Fatal(code, out)
+	}
+	h.proc = m.extensions.get(h.id).proc
+	view, err := h.render("inbox", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(view)
+	if !strings.Contains(string(body), "1 waiting") || h.recordCount("captures") != 1 {
+		t.Fatalf("empty first render: %s", body)
+	}
+	save("another-capture-after-reinstall")
+	if h.recordCount("captures") != 2 {
+		t.Fatal("new capture did not join old capture")
+	}
+	if code, _ := adminCall(t, admin, "POST", install, consent); code == 200 || h.recordCount("captures") != 2 {
+		t.Fatal("consumed preview ran again")
+	}
+
+	// Simulate an older client that reinstalled before this feature shipped.
+	if err := reg.Uninstall(ctx, h.id, true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	code, pv = adminCall(t, admin, "POST", "/api/v1/admin/extensions/preview", `{"source":"dir:`+dir+`"}`)
+	if code != 200 {
+		t.Fatal(code)
+	}
+	empty := pv["reconnect"].(map[string]any)["empty_request_id"]
+	blank := fmt.Sprintf(`{"permissions_digest":%q,"storage_confirmation":{"preview_id":%q,"choices":{%q:%q}}}`,
+		pv["permissions_digest"], pv["preview_id"], pv["preview_id"], empty)
+	code, detail := adminCall(t, admin, "POST", install, blank)
+	if code != 200 || detail["reconnect"] == nil {
+		t.Fatal("missing detail", code, detail["code"])
+	}
+	item = detail["reconnect"].(map[string]any)["items"].([]any)[0].(map[string]any)
+	const reconnect = "/api/v1/admin/extensions/captures/reconnect"
+	if code, _ := adminCall(t, admin, "POST", reconnect, fmt.Sprintf(`{"source":%q,"request_id":"stale"}`, item["source"])); code != 409 {
+		t.Fatal("accepted stale review", code)
+	}
+	for range 2 {
+		code, reply := adminCall(t, admin, "POST", reconnect, fmt.Sprintf(`{"source":%q,"request_id":%q}`, item["source"], item["request_id"]))
+		if code != 200 || h.recordCount("captures") != 2 {
+			t.Fatal("detail or replay failed", code, reply["code"])
+		}
+	}
 }

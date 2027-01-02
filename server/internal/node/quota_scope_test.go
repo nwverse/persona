@@ -2,27 +2,36 @@ package node
 
 import (
 	"path/filepath"
-	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// The quota-scope precedence rule lives in the quota owner; this root case
+// verifies the node-bound Claude/Codex profile sources feed it correctly. The
+// owner-side table runs with local fakes in agentexec/usagequota.
 func TestTerminalQuotaScopeWiredToProfileSources(t *testing.T) {
 	home := t.TempDir()
 	claudePath := filepath.Join(home, ".claude", "projects", "-home", "s1.jsonl")
 	codexHome := filepath.Join(home, ".codex")
-	n := &Node{
-		mu:      sync.Mutex{},
-		paths:   map[string]string{"s1": claudePath},
-		codices: &codexRegistry{mu: sync.Mutex{}, threads: map[string]codexSource{"t1": {home: codexHome}}},
-	}
+	n := &Node{home: home}
+	resetCodexPool(n)
+	const thread = "abcdef01-1111-4222-8000-000000000020"
+	fixtureSource(n.codexPool, thread, codexdaemon.NewSource(codexHome, thread, ""))
+	n.localTranscripts.Paths().Replace(map[string]string{"s1": claudePath}, nil)
 	for _, tc := range []struct {
 		id, agent, want string
 	}{
-		{"s1", "claude", quotaProfileScope("claude", filepath.Join(home, ".claude"))},
-		{"s1", "", quotaProfileScope("claude", filepath.Join(home, ".claude"))},
-		{"t1", "codex", quotaProfileScope("codex", codexHome)},
+		{"s1", "claude", usagequota.ProfileScopeForDir("claude", filepath.Join(home, ".claude"), realPath)},
+		{"s1", "", usagequota.ProfileScopeForDir("claude", filepath.Join(home, ".claude"), realPath)},
+		{thread, "codex", usagequota.ProfileScopeForDir("codex", codexHome, realPath)},
 		{"s1", "cursor", ""},
 		{"missing", "codex", ""},
 	} {
@@ -35,16 +44,16 @@ func TestTerminalQuotaScopeWiredToProfileSources(t *testing.T) {
 }
 
 func TestAgyProfileRuntimeScopeSurvivesUpdatesHistoryAndReconnect(t *testing.T) {
-	host := &runtimeConn{hello: runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent}}
-	node := &Node{state: newState()}
+	host := linkRuntime(t, newRuntimeDir(), nil, 0, runtimewire.Hello{Runtime: agyRuntimeID, Agent: agyAgent})
+	node := &Node{state: newRecords()}
 	row := proto.Session{SessionID: "agy-limited", Launcher: "agy", TurnErrorKind: proto.TurnErrorUsageLimit}
 	offline := normalizeRuntimeSessions(host, []proto.Session{row})[0]
-	node.state.merge(map[string]sessionState{row.SessionID: {Launcher: "agy@work"}})
+	recordtest.Load(node.state, map[string]recordtest.Row{row.SessionID: {Launcher: "agy@work"}})
 	node.decorateState(&offline, false)
-	live := node.normalizeRuntimeSessionsWithForkDenied(host, []proto.Session{row}, nil)[0]
-	history := node.normalizeRuntimeRowsWithForkDenied(host, []proto.Session{row}, func(_, text string) string { return text }, nil)[0]
+	live := firstRow(node.normalizeRuntimeSessionsWithForkDenied(host, []proto.Session{row}, nil))
+	history := firstRow(node.NormalizeRuntimeRowsWithForkDenied(host, []proto.Session{row}, func(_, text string) string { return text }, nil))
 	row.Launcher, row.TurnErrorKind = "", ""
-	recovered := node.normalizeRuntimeSessionsWithForkDenied(host, []proto.Session{row}, nil)[0]
+	recovered := firstRow(node.normalizeRuntimeSessionsWithForkDenied(host, []proto.Session{row}, nil))
 	for _, session := range []proto.Session{offline, live, history, recovered} {
 		if session.Launcher != "agy@work" || session.QuotaScope() != "agy-profile:work" {
 			t.Fatalf("launcher %q, scope %q", session.Launcher, session.QuotaScope())
@@ -55,9 +64,11 @@ func TestAgyProfileRuntimeScopeSurvivesUpdatesHistoryAndReconnect(t *testing.T) 
 func TestCodexAliasQuotaScopesUseConfiguredHomes(t *testing.T) {
 	dir := t.TempDir()
 	first, second := filepath.Join(dir, "one"), filepath.Join(dir, "two")
-	aliases, _ := parseCodexAliases("one\x1fCODEX_HOME=" + first + "\x1fcodex\x1f\x1etwo\x1fCODEX_HOME=" + second + "\x1fcodex\x1f")
-	if len(aliases) != 2 || aliases[0].QuotaScope != quotaProfileScope("codex", first) ||
-		aliases[1].QuotaScope != quotaProfileScope("codex", second) || aliases[0].QuotaScope == aliases[1].QuotaScope {
+	aliases, _ := launchers.ParseCodexAliases("one\x1fCODEX_HOME=" + first + "\x1fcodex\x1f\x1etwo\x1fCODEX_HOME=" + second + "\x1fcodex\x1f")
+	if len(aliases) != 2 || aliases[0].QuotaScope != usagequota.ProfileScopeForDir("codex", first, realPath) ||
+		aliases[1].QuotaScope != usagequota.ProfileScopeForDir("codex", second, realPath) || aliases[0].QuotaScope == aliases[1].QuotaScope {
 		t.Fatalf("Codex accounts: %+v", aliases)
 	}
 }
+
+func firstRow(rows []proto.Session, _ runtimeowner.RowNotes) proto.Session { return rows[0] }

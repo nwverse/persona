@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -14,17 +16,17 @@ import (
 // #18675: a supervised coding task can end a mid-task turn with the runtime's whole-reply "No response requested."
 // sentinel (a known stand-in emitted after an interrupted tool call or an OOM cascade) while its done_when criteria
 // are still unmet. Without this recovery the deterministic judgment classifies the turn as not-done and the generic
-// unsure path raises sigUnjudged, after which the task sits idle until a human sends a follow-up.
+// unsure path raises supervisequeue.SigUnjudged, after which the task sits idle until a human sends a follow-up.
 //
 // The recovery is deliberately narrow and model-free:
 //   - the sentinel is classified in taskDoneWithoutModel (done.go) via transcript.ReplyPlaceholder, and only when the
-//     feature switch is on (so turning it off restores the legacy model-judged sigUnjudged path);
+//     feature switch is on (so turning it off restores the legacy model-judged supervisequeue.SigUnjudged path);
 //   - a durable per-task episode budget (settings KV, no migration) allows at most sentinelRecoveryMaxNudgesDefault
 //     automatic resume nudges;
 //   - the supervision watch loads the budget document once per tick and only touches tasks that have an episode, so
 //     the hot 30s path issues no per-task settings read;
 //   - each nudge is sent through the supervised-task native send path (sendToTask, which resumes a stopped agent);
-//   - when the budget is exhausted by another sentinel/abnormal stop, the existing user-level sigInterrupted signal
+//   - when the budget is exhausted by another sentinel/abnormal stop, the existing user-level supervisequeue.SigInterrupted signal
 //     tells the owner with a sanitized cause (no new signal kind, so the shared routing/digest contracts are untouched).
 //
 // All read-modify-write of the shared budget document is serialized by superviseBook.sentinelMu and reloaded inside the
@@ -71,7 +73,7 @@ type sentinelEpisode struct {
 	LastMsgID string `json:"last_msg_id,omitempty"`
 	// NotReady is the number of consecutive planner sweeps on which the armed target could not be read or had not
 	// settled (offline machine, session-list error, busy/unsettled agents). Unlike Attempts it advances without a
-	// delivery; reaching sentinelNotReadyMost converges to the same one-time sigInterrupted escalation so an
+	// delivery; reaching sentinelNotReadyMost converges to the same one-time supervisequeue.SigInterrupted escalation so an
 	// unreachable worker does not strand the task silently after the ordinary stop signal was suppressed
 	// (#19627 ARK R8 P2). Any sweep that reaches the nudge dispatch path resets it to zero.
 	NotReady int `json:"not_ready,omitempty"`
@@ -88,7 +90,7 @@ var sentinelRecoveryMaxNudges = sentinelRecoveryMaxNudgesDefault
 
 // sentinelRecoveryEnabled reports whether the bounded recovery is on. The setting is unset means on (like the
 // transient retry switch); an explicit false disables the deterministic classification and the planner, restoring the
-// historical model-judged sigUnjudged behavior.
+// historical model-judged supervisequeue.SigUnjudged behavior.
 func (s *Service) sentinelRecoveryEnabled(ctx context.Context) bool {
 	cfg := s.settings(ctx)
 	return cfg.SentinelRecovery == nil || *cfg.SentinelRecovery
@@ -146,7 +148,7 @@ func (s *Service) loadSentinelRecovery(ctx context.Context) sentinelRecoveryDoc 
 // mutateSentinelDoc instead.
 func (s *Service) saveSentinelRecovery(ctx context.Context, doc sentinelRecoveryDoc) {
 	if st := s.store(); st != nil {
-		s.tasks.turns.judging.LogErr(s.tasks.turns.judging.DetachPut(ctx, 5*time.Second, st, sentinelRecoveryKey, doc), s.logf, "sentinel recovery: save budget: %v")
+		s.tasks.judging.LogErr(s.tasks.judging.DetachPut(ctx, 5*time.Second, st, sentinelRecoveryKey, doc), s.logf, "sentinel recovery: save budget: %v")
 		return
 	}
 	// Storeless fallback: publish the document through the atomic pointer. Production writes reach here only
@@ -174,15 +176,15 @@ func (s *Service) mutateSentinelDoc(ctx context.Context, mutate func(doc sentine
 // noteSentinelTurn is called from superviseJudged when the gated deterministic classifier flagged a sentinel final
 // reply. It records/advances the episode budget but performs no RPC under the judgment lock: the watch planner sends
 // nudges. Returns true when the caller should suppress the generic stop signal (the recovery owns this turn).
-func (s *Service) noteSentinelTurn(ctx context.Context, t Todo, work time.Time) bool {
+func (s *Service) noteSentinelTurn(ctx context.Context, t todobook.Todo, work time.Time) bool {
 	if !s.sentinelRecoveryEnabled(ctx) || t.DoneAt != nil || t.Supervision == nil {
 		return false
 	}
-	state := t.Supervision.state(t)
+	state := t.Supervision.StateOf(t)
 	// reviewClosing (timeout_closing) is a held/authoritative state exactly like reviewTimedOut: closeStalledTask
 	// has just stopped the terminal agent with stop_cause=timeout, and autoDoneSkip treats both as held from the
 	// judge. An armed episode must not auto-resume that deliberately stopped agent (#19627 ARK R11 P2).
-	if state == reviewPending || state == reviewNeedsUser || state == reviewParked || state == reviewUserCheck || state == reviewTimedOut || state == reviewClosing {
+	if state == todobook.ReviewPending || state == todobook.ReviewNeedsUser || state == todobook.ReviewParked || state == todobook.ReviewUserCheck || state == reviewTimedOut || state == reviewClosing {
 		return false
 	}
 	workKey := work.UTC().Format(time.RFC3339Nano)
@@ -244,28 +246,28 @@ func (s *Service) pruneSentinelRecovery(ctx context.Context, openIDs map[string]
 
 // maybeSentinelRecovery is the test/direct entry: it loads the document itself and delegates to the doc-driven planner.
 // The production watch loads the document once per tick and calls maybeSentinelRecoveryDoc.
-func (s *Service) maybeSentinelRecovery(ctx context.Context, t Todo, agents []proto.Session, lists machineSessions, now time.Time) {
+func (s *Service) maybeSentinelRecovery(ctx context.Context, t todobook.Todo, agents []proto.Session, lists machineSessions, now time.Time) {
 	s.maybeSentinelRecoveryDoc(ctx, t, agents, lists, now, s.loadSentinelRecovery(ctx))
 }
 
 // maybeSentinelRecoveryDoc is the watch-driven planner for one task using the sweep's preloaded budget document. It
 // either sends the next bounded resume nudge or, at the cap, emits the one-time interrupted escalation.
-func (s *Service) maybeSentinelRecoveryDoc(ctx context.Context, t Todo, agents []proto.Session, lists machineSessions, now time.Time, doc sentinelRecoveryDoc) {
+func (s *Service) maybeSentinelRecoveryDoc(ctx context.Context, t todobook.Todo, agents []proto.Session, lists machineSessions, now time.Time, doc sentinelRecoveryDoc) {
 	if ctx.Err() != nil || t.DoneAt != nil || t.Supervision == nil {
 		return
 	}
 	if !s.sentinelRecoveryEnabled(ctx) {
 		return
 	}
-	state := t.Supervision.state(t)
+	state := t.Supervision.StateOf(t)
 	// reviewClosing is the timeout-closing state where closeStalledTask deliberately stopped the agent with
 	// StopTimeout; hold/clear the armed episode here exactly like reviewTimedOut so the sentinel path cannot
 	// restart that agent (#19627 ARK R11 P2, inline 4814060758).
-	if state == reviewPending || state == reviewNeedsUser || state == reviewParked || state == reviewUserCheck || state == reviewTimedOut || state == reviewClosing {
+	if state == todobook.ReviewPending || state == todobook.ReviewNeedsUser || state == todobook.ReviewParked || state == todobook.ReviewUserCheck || state == reviewTimedOut || state == reviewClosing {
 		s.clearSentinelRecovery(ctx, t.ID)
 		return
 	}
-	if t.Supervision.State == reviewAccepted || t.Supervision.State == reviewCancelled {
+	if t.Supervision.State == todobook.ReviewAccepted || t.Supervision.State == todobook.ReviewCancelled {
 		s.clearSentinelRecovery(ctx, t.ID)
 		return
 	}
@@ -377,20 +379,20 @@ func (s *Service) maybeSentinelRecoveryDoc(ctx context.Context, t Todo, agents [
 	})
 }
 
-// escalateSentinelRecovery emits the one-time user-level sigInterrupted escalation for an exhausted or
+// escalateSentinelRecovery emits the one-time user-level supervisequeue.SigInterrupted escalation for an exhausted or
 // unprogressable episode and persists the durable Escalated flag. It is the single escalation seam shared by the
 // nudge-attempt cap and the consecutive-not-ready bound; the signal key is the episode key so turn-signal dedupe
 // and the existing exactly-once tests apply to both paths.
-func (s *Service) escalateSentinelRecovery(ctx context.Context, t Todo, agents []proto.Session, now time.Time, ep sentinelEpisode, detail string) {
+func (s *Service) escalateSentinelRecovery(ctx context.Context, t todobook.Todo, agents []proto.Session, now time.Time, ep sentinelEpisode, detail string) {
 	if ep.Escalated {
 		return
 	}
 	if s.reporterStopped(ctx, t.Origin) {
 		return
 	}
-	s.signal(superviseSignal{
+	s.signal(supervisequeue.Signal{
 		Todo:    t.ID,
-		Kind:    sigInterrupted,
+		Kind:    supervisequeue.SigInterrupted,
 		Key:     "sentinel-recovery-exhausted@" + ep.EpisodeKey,
 		Detail:  detail,
 		Machine: firstAgentMachine(agents),
@@ -410,7 +412,7 @@ func (s *Service) escalateSentinelRecovery(ctx context.Context, t Todo, agents [
 // The count is durable and consecutive (a later ready sweep resets it); at sentinelNotReadyMost it converges to the
 // same one-time escalation as the attempt cap so an offline/unsettled worker — the OOM/outage case the feature
 // targets — cannot leave the task silently waiting after its ordinary stop signal was suppressed (#19627 ARK R8 P2).
-func (s *Service) noteSentinelNotReady(ctx context.Context, t Todo, agents []proto.Session, now time.Time, ep sentinelEpisode) {
+func (s *Service) noteSentinelNotReady(ctx context.Context, t todobook.Todo, agents []proto.Session, now time.Time, ep sentinelEpisode) {
 	if ep.Escalated || s.reporterStopped(ctx, t.Origin) {
 		return
 	}
@@ -468,7 +470,7 @@ func (s *Service) sentinelNudgeInFlight(todoID string) bool {
 // dispatchSentinelNudge starts one nudge delivery off the supervision loop unless a delivery for the same task is
 // already in flight. The in-flight set is process-local: a hub restart loses it, and the durable Pending episode
 // re-arms the nudge on the next sweep (the attempt count is only advanced when a delivery settles).
-func (s *Service) dispatchSentinelNudge(sweepCtx context.Context, t Todo, d sentinelNudgeDelivery) {
+func (s *Service) dispatchSentinelNudge(sweepCtx context.Context, t todobook.Todo, d sentinelNudgeDelivery) {
 	b := &s.supervise
 	b.sentinelInflightMu.Lock()
 	if b.sentinelInflight == nil {
@@ -497,7 +499,7 @@ func (s *Service) dispatchSentinelNudge(sweepCtx context.Context, t Todo, d sent
 			delete(b.sentinelInflight, t.ID)
 			b.sentinelInflightMu.Unlock()
 		}()
-		nctx, cancel := s.tasks.turns.judging.Ctx(context.WithoutCancel(sweepCtx))
+		nctx, cancel := s.tasks.judging.Ctx(context.WithoutCancel(sweepCtx))
 		defer cancel()
 		s.deliverSentinelNudge(nctx, t, d)
 	}()
@@ -505,7 +507,7 @@ func (s *Service) dispatchSentinelNudge(sweepCtx context.Context, t Todo, d sent
 
 // deliverSentinelNudge performs the nudge RPC and records the outcome in the durable episode budget. It runs on a
 // worker goroutine; all budget read-modify-write still goes through the serialized mutateSentinelDoc seam.
-func (s *Service) deliverSentinelNudge(ctx context.Context, t Todo, d sentinelNudgeDelivery) {
+func (s *Service) deliverSentinelNudge(ctx context.Context, t todobook.Todo, d sentinelNudgeDelivery) {
 	// settle records the outcome only while the budget episode is still the exact stretch this delivery was
 	// dispatched for. While the RPC was out (a stopped resume can take minutes), a later sweep may have cleared the
 	// episode (task reached review/closed, reopen generation changed) or a newer sentinel stretch may have replaced
@@ -588,7 +590,7 @@ func (s *Service) sentinelTurnSuperseded(ctx context.Context, todoID, workKey st
 	if workKey == "" {
 		return false
 	}
-	turn, ok := s.turnOf(ctx, todoID)
+	turn, ok, _ := s.tasks.turns.Lookup(ctx, todoID)
 	if !ok || turn.Work.IsZero() {
 		return false
 	}
@@ -596,7 +598,7 @@ func (s *Service) sentinelTurnSuperseded(ctx context.Context, todoID, workKey st
 		return false
 	}
 	// A newer turn exists. If it was judged and its check is not the sentinel classification, the armed nudge is stale.
-	if turn.Judged != nil && !turn.Judged.Check.sentinelTurn {
+	if turn.Judged != nil && !turn.Judged.Check.SentinelTurn {
 		return true
 	}
 	// A newer turn that is still running or unjudged is not yet a completed replacement; keep the nudge armed.
@@ -607,7 +609,7 @@ func (s *Service) sentinelTurnSuperseded(ctx context.Context, todoID, workKey st
 // is settled and reachable. The target is the most recently updated settled agent (the one that produced the sentinel
 // turn in the single-agent case); with multiple agents, if ANY session is working / needs-you / has queued or pending
 // work, the planner waits rather than injecting into an active turn or letting pickTaskAgent rank the busy session.
-func sentinelReadyTarget(t Todo, agents []proto.Session, lists machineSessions) (proto.Session, bool) {
+func sentinelReadyTarget(t todobook.Todo, agents []proto.Session, lists machineSessions) (proto.Session, bool) {
 	if len(agents) == 0 || !cardlessAgentsReachable(t, lists) {
 		return proto.Session{}, false
 	}
@@ -615,7 +617,7 @@ func sentinelReadyTarget(t Todo, agents []proto.Session, lists machineSessions) 
 	var haveTarget bool
 	for _, c := range agents {
 		if c.State == proto.StateWorking || strings.EqualFold(strings.TrimSpace(c.Status), proto.StatusWorking) ||
-			c.State == proto.StateNeedsYou || c.PendingInteractions > 0 || len(c.Queued) > 0 || c.Starting {
+			c.State == proto.StateNeedsYou || c.PendingInteractions > 0 || proto.HasQueuedInput(c) || c.Starting {
 			return proto.Session{}, false
 		}
 		if !haveTarget || c.UpdatedAt.After(target.UpdatedAt) {
@@ -641,7 +643,7 @@ func firstAgentMachine(agents []proto.Session) string {
 // reachable one. It is true when the task has no live agent sessions at all, or the machine session-list read failed
 // (machine offline / hub-to-node read error, surfaced as machineList.err by the watch). A reachable list whose
 // sessions are merely working/needs-you/queued/starting returns false and stays on the active-turn wait path.
-func sentinelWorkerUnreadable(t Todo, agents []proto.Session, lists machineSessions) bool {
+func sentinelWorkerUnreadable(t todobook.Todo, agents []proto.Session, lists machineSessions) bool {
 	if !cardlessAgentsReachable(t, lists) {
 		return true
 	}

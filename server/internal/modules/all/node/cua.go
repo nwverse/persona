@@ -32,6 +32,7 @@ func wireCua() {
 	cuaWiringOnce.Do(func() {
 		nodecua.SetHost(computerport.CuaHost())
 		nodecua.SetFillTaker(computerport.TakeFill)
+		nodecua.SetControlDialer(computerport.ControlHost())
 	})
 }
 
@@ -67,17 +68,17 @@ func (cuaBridge) Cancel(ctx context.Context, params json.RawMessage) proto.Compu
 	return nodecua.Cancel(ctx, params)
 }
 
-func (cuaBridge) Clipboard(ctx context.Context, params json.RawMessage) (any, error) {
+func (cuaBridge) Clipboard(ctx context.Context, params json.RawMessage) (proto.ComputerClipboardResult, error) {
 	wireCua()
 	return nodecua.Clipboard(ctx, params)
 }
 
-func (cuaBridge) Cursor(ctx context.Context, params json.RawMessage) (any, error) {
+func (cuaBridge) Cursor(ctx context.Context, params json.RawMessage) (proto.ComputerCursorResult, error) {
 	wireCua()
 	return nodecua.Cursor(ctx, params)
 }
 
-func (cuaBridge) NoLock(ctx context.Context, params json.RawMessage) (any, error) {
+func (cuaBridge) NoLock(ctx context.Context, params json.RawMessage) (proto.ComputerNoLockResult, error) {
 	wireCua()
 	return nodecua.NoLock(ctx, params)
 }

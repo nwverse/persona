@@ -428,11 +428,11 @@ test('settledTurns reclaims once native summary catches up, and live.listedExpor
 
   let renameSeq = 0
   const listOnce = async () => {
-    const before = node.all('runtime.sessions').length
-    await node.peer.call('session.rename', { session_id: sid, title: `Settled Test #${++renameSeq}` })
+    const title = `Settled Test #${++renameSeq}`
+    await node.peer.call('session.rename', { session_id: sid, title })
     return until('sessions list delivered', () => {
-      const msgs = node.all('runtime.sessions')
-      return msgs.length > before ? msgs.at(-1).sessions : null
+      const sessions = node.last('runtime.sessions')?.sessions
+      return sessions?.some((s) => s.session_id === sid && s.title === title) ? sessions : null
     }, 10_000)
   }
 
@@ -1121,11 +1121,11 @@ rl.on('line', (raw) => {
 
   let renameSeq = 0
   const listOnce = async () => {
-    const before = node.all('runtime.sessions').length
-    await node.peer.call('session.rename', { session_id: sid, title: `Intermediate #${++renameSeq}` })
+    const title = `Intermediate #${++renameSeq}`
+    await node.peer.call('session.rename', { session_id: sid, title })
     return until('sessions list delivered', () => {
-      const msgs = node.all('runtime.sessions')
-      return msgs.length > before ? msgs.at(-1).sessions : null
+      const sessions = node.last('runtime.sessions')?.sessions
+      return sessions?.some((s) => s.session_id === sid && s.title === title) ? sessions : null
     }, 10_000)
   }
 

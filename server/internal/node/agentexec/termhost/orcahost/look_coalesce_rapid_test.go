@@ -25,8 +25,7 @@ func TestRapidLookCoalescingInvariants(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		clk := newFakeClock()
 		local := &syncTestLocal{}
-		h := New(&orcart.Client{MetaPath: fake.MetaPath}, local)
-		h.clock = clk.Now
+		h := newSyncTestHost(fake.MetaPath, local, clk.Now)
 		notify := attachWaiterNotify(h)
 
 		var failList atomic.Bool
@@ -403,8 +402,7 @@ func TestRapidWriteOutcomeClassificationAndInvalidation(t *testing.T) {
 				"tab1:leaf1": {NewProcess(3001, "claude", orcaCwd, clk.Now().Add(-time.Minute), "b1")},
 				"tab2:leaf2": {NewProcess(3002, "codex", orcaCwd, clk.Now().Add(-time.Minute), "b2")},
 			})
-			h := New(&orcart.Client{MetaPath: fake.MetaPath}, local)
-			h.clock = clk.Now
+			h := newSyncTestHost(fake.MetaPath, local, clk.Now)
 
 			// Clear any previous RPC overrides before warmup.
 			for _, m := range []string{"terminal.create", "terminal.rename", "terminal.close", "worktree.create", "worktree.rm", "folderWorkspace.delete"} {

@@ -67,6 +67,7 @@ type asideNodeResult struct {
 	Launcher       string `json:"launcher"`
 	Model          string `json:"model"`
 	Parent         string `json:"parent"`
+	Source         string `json:"source"`
 	Cwd            string `json:"cwd"`
 	PermissionMode string `json:"permission_mode"`
 	Effort         string `json:"effort"`
@@ -103,7 +104,7 @@ func (c *Component) Routes() {
 		if apierr.ImagesOverLimit(w, proto.HubImageLimits.For(""), len(in.Images)) {
 			return
 		}
-		lang := c.host.AppLang(r.Context(), in.Lang)
+		lang := c.appLang(r.Context(), in.Lang)
 		ctx := i18n.With(r.Context(), lang)
 		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute) // a copy, then a process to start for its first message
 		defer cancel()
@@ -146,7 +147,7 @@ func (s *Component) openAside(ctx context.Context, machine, id string, in asideR
 	}
 	sideID := codereview.NewUUID()
 	// Noted first: should the response be lost, the copy still has a recorded source.
-	s.host.OriginSet(ctx, machine, sideID, conversationhistory.OriginAside, id, "")
+	s.originSet(ctx, machine, sideID, conversationhistory.OriginAside, id, "")
 	title := asideTitle(text)
 	if title == "" && len(in.Images) > 0 {
 		title = i18n.T(lang, "assistant-aside.image_title")
@@ -163,7 +164,7 @@ func (s *Component) openAside(ctx context.Context, machine, id string, in asideR
 	note := prompts.AssistantAside{SourceID: id, Language: string(lang), Parent: parentTitle, Message: text}
 	if made.SessionID != "" {
 		if made.SessionID != sideID { // a node that picked its own id: noted as well before the first message
-			s.host.OriginSet(ctx, machine, made.SessionID, conversationhistory.OriginAside, id, "")
+			s.originSet(ctx, machine, made.SessionID, conversationhistory.OriginAside, id, "")
 		}
 		note.Forked, note.MidTurn = true, made.MidTurn
 		res := asideResult{SessionID: made.SessionID}
@@ -188,18 +189,22 @@ func (s *Component) openAside(ctx context.Context, machine, id string, in asideR
 		return asideResult{}, err
 	}
 	parent := textfmt.FirstNonEmpty(made.Parent, id)
-	if err := s.host.Call(ctx, sess.MachineID, DeviceAssistantAsideLink, map[string]any{"session_id": sess.SessionID, "side_of": parent}, nil); err != nil {
+	link := map[string]any{"session_id": sess.SessionID, "side_of": parent}
+	if made.Source != "" && made.Source != parent {
+		link["source_id"] = made.Source
+	}
+	if err := s.host.Call(ctx, sess.MachineID, DeviceAssistantAsideLink, link, nil); err != nil {
 		s.host.Logf("assistant: link side chat %s to %s: %v", textfmt.Short(sess.SessionID), textfmt.Short(parent), err)
 	}
 	return asideResult{SessionID: sess.SessionID}, nil
 }
 
-// asideNodeReady: machine's node makes assistant side chats (nodeproto.AssistantAside, which the Host asks).
+// asideNodeReady: machine's node makes assistant side chats (nodeproto.AssistantAside).
 func (c *Component) asideNodeReady(machine string) bool {
 	if c.asideAnnounced != nil {
 		return c.asideAnnounced(machine)
 	}
-	return c.host.NodeAnnounced(machine)
+	return c.nodeAnnounced(machine)
 }
 
 // asideEligible refuses a side chat of a conversation that cannot have one: not an assistant conversation of this
@@ -215,7 +220,7 @@ func (s *Component) asideEligible(ctx context.Context, machine, id string) error
 	if !ok || !c.Assistant || c.IsDeleted() || c.Archived {
 		return unsupported
 	}
-	if s.host.IsBackground(ctx, id) || s.host.IsRoom(id) {
+	if s.host.IsBackground(ctx, id) || s.isRoom(id) {
 		return unsupported
 	}
 	if closed, err := s.host.GuestOrVisitor(ctx, machine, id); err != nil {
@@ -223,7 +228,7 @@ func (s *Component) asideEligible(ctx context.Context, machine, id string) error
 	} else if closed {
 		return unsupported
 	}
-	origin, ok := s.host.OriginOf(ctx, id)
+	origin, ok := s.originOf(ctx, id)
 	if !ok {
 		return errors.New("the conversations' origins could not be read")
 	}

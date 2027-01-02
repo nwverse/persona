@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -35,7 +36,7 @@ func newInboxAgentStoppedHub(t *testing.T) (*inboxHub, *record.InboxItem, proto.
 func inboxAgentStoppedCount(it *record.InboxItem) int {
 	n := 0
 	for _, e := range it.Chain {
-		if e.Kind == ChainAgentStopped {
+		if e.Kind == record.ChainAgentStopped {
 			n++
 		}
 	}
@@ -45,7 +46,7 @@ func inboxAgentStoppedCount(it *record.InboxItem) int {
 func latestInboxAgentStop(t *testing.T, it *record.InboxItem) record.InboxChainEntry {
 	t.Helper()
 	for i := len(it.Chain) - 1; i >= 0; i-- {
-		if it.Chain[i].Kind == ChainAgentStopped {
+		if it.Chain[i].Kind == record.ChainAgentStopped {
 			return it.Chain[i]
 		}
 	}
@@ -93,7 +94,7 @@ func TestInboxAgentStoppedRecordsAndWakesOnce(t *testing.T) {
 
 	snapshot := inboxAgentStoppedSnapshot(t, h, it)
 	e := latestInboxAgentStop(t, &snapshot)
-	if e.Via != ViaAgent || e.Link == nil || e.Link.MachineID != "box" || e.Link.SessionID != "s-sub" ||
+	if e.Via != record.ViaAgent || e.Link == nil || e.Link.MachineID != "box" || e.Link.SessionID != "s-sub" ||
 		e.Text != "Agent 停了" || e.Detail != sess.LastText || e.TurnAt == nil || !e.TurnAt.Equal(sess.UpdatedAt) {
 		t.Fatalf("stop entry: %+v", e)
 	}
@@ -148,7 +149,7 @@ func TestInboxAgentStoppedWaitsForMoreWork(t *testing.T) {
 		{"pending interaction", func(_ *inboxHub, s *proto.Session) { s.PendingInteractions = 1 }},
 		{"blocked", func(_ *inboxHub, s *proto.Session) { s.Status = proto.StatusBlocked }},
 		{"queued input", func(_ *inboxHub, s *proto.Session) { s.Queued = []string{"continue"} }},
-		{"queued relay", func(h *inboxHub, _ *proto.Session) { h.Service.queueRelay("s-sub", relayMsg{From: "another"}) }},
+		{"queued relay", func(h *inboxHub, _ *proto.Session) { h.Service.queueRelay("s-sub", relay.Message{From: "another"}) }},
 		{"background", func(_ *inboxHub, s *proto.Session) { s.Background = []proto.BackgroundTask{{}} }},
 	}
 	for _, tc := range tests {
@@ -193,8 +194,8 @@ func TestInboxAgentStoppedAfterWorkingAgain(t *testing.T) {
 func TestInboxAgentStopDedupUsesOnlyNodeTime(t *testing.T) {
 	turn := time.Date(2026, 11, 13, 10, 0, 0, 0, time.UTC)
 	it := &record.InboxItem{Chain: []record.InboxChainEntry{
-		{Kind: ChainAgent, At: turn.Add(time.Hour), Link: &record.InboxChainLink{Type: LinkSession, MachineID: "box", SessionID: "s-sub"}},
-		{Kind: ChainAgentStopped, At: turn.Add(2 * time.Hour), TurnAt: &turn, Link: &record.InboxChainLink{Type: LinkSession, MachineID: "box", SessionID: "s-sub"}},
+		{Kind: record.ChainAgent, At: turn.Add(time.Hour), Link: &record.InboxChainLink{Type: record.LinkSession, MachineID: "box", SessionID: "s-sub"}},
+		{Kind: record.ChainAgentStopped, At: turn.Add(2 * time.Hour), TurnAt: &turn, Link: &record.InboxChainLink{Type: record.LinkSession, MachineID: "box", SessionID: "s-sub"}},
 	}}
 	sess := proto.Session{MachineID: "box", SessionID: "s-sub", UpdatedAt: turn}
 	if linked, duplicate := it.AgentStopKnown(sess); !linked || !duplicate {
@@ -233,8 +234,8 @@ func TestInboxAgentStoppedDeduplicatesAfterItemReload(t *testing.T) {
 func TestInboxAgentStoppedIsDeduplicatedPerItem(t *testing.T) {
 	h, first, sess := newInboxAgentStoppedHub(t)
 	second := actionItem("second-item", time.Now())
-	second.Chain = []record.InboxChainEntry{{Kind: ChainAgent, At: time.Now(),
-		Link: &record.InboxChainLink{Type: LinkSession, MachineID: "box", SessionID: "s-sub"}}}
+	second.Chain = []record.InboxChainEntry{{Kind: record.ChainAgent, At: time.Now(),
+		Link: &record.InboxChainLink{Type: record.LinkSession, MachineID: "box", SessionID: "s-sub"}}}
 	h.Service.inbox.Hold()
 	h.Service.inbox.look().Items()[second.ID] = second
 	h.Service.inbox.Release()
@@ -306,7 +307,7 @@ func TestInboxAgentSweepSessionStates(t *testing.T) {
 			}
 			h.Service.sweepInboxAgents(context.Background(), InboxAgentConfig{Enabled: true}, time.Now())
 			if tc.wantFail {
-				if it.Handling.State != HandlingFailed || it.Agent.State != AgentFailed || inboxAgentStoppedCount(it) != 0 {
+				if it.Handling.State != record.HandlingFailed || it.Agent.State != AgentFailed || inboxAgentStoppedCount(it) != 0 {
 					t.Fatalf("missing session did not get the bounded timeout: handling %+v, agent %+v, chain %+v", it.Handling, it.Agent, it.Chain)
 				}
 			} else if it.Handling.State != record.HandlingAgent || it.Agent.State == AgentFailed || inboxAgentStoppedCount(it) != 0 {
@@ -322,7 +323,7 @@ func TestInboxAgentSweepEvictedLinkUsesTheBoundedTimeout(t *testing.T) {
 	it.Agent.StartedAt = &started
 	it.Chain = nil // the old Agent link was evicted by the chain cap
 	h.Service.sweepInboxAgents(context.Background(), InboxAgentConfig{Enabled: true}, time.Now())
-	if it.Handling.State != HandlingFailed || it.Agent.State != AgentFailed {
+	if it.Handling.State != record.HandlingFailed || it.Agent.State != AgentFailed {
 		t.Fatalf("an evicted link left the item stuck: handling %+v, agent %+v", it.Handling, it.Agent)
 	}
 }
@@ -347,7 +348,7 @@ func TestInboxAgentSweepRetriesAnUndoneStop(t *testing.T) {
 	previousStore := h.Service.storeAccessor()
 	h.Service.setStore(func() Store { return store })
 	t.Cleanup(func() {
-		h.Service.deliverNotes(context.Background(), it) // finish tellSoon's save before restoring the store it reads
+		h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(it)) // finish tellSoon's save before restoring the store it reads
 		h.Service.setStore(previousStore)
 	})
 	h.Service.sweepInboxAgents(context.Background(), InboxAgentConfig{Enabled: true}, time.Now())
@@ -380,7 +381,7 @@ func wakeSlotsAgentTestBusy(t *testing.T, h *inboxHub) *record.InboxItem {
 	h.Service.inbox.look().Items()[busy.ID] = busy
 	busy.SetHandling(record.HandlingLooking, "", now)
 	h.Service.inbox.Release()
-	if failed := h.Service.inbox.Save(context.Background(), []*record.InboxItem{busy}); failed[busy.ID] {
+	if failed := h.Service.inbox.Save(context.Background(), h.Service.inbox.inboxRefs([]*record.InboxItem{busy})); failed[busy.ID] {
 		t.Fatal("the busy conversation was not persisted")
 	}
 	return busy
@@ -409,7 +410,7 @@ func wakeSlotsAgentTestStoredItem(t *testing.T, h *inboxHub, id string) record.I
 func wakeSlotsAgentTestStopEntries(it *record.InboxItem) []record.InboxChainEntry {
 	var out []record.InboxChainEntry
 	for _, entry := range it.Chain {
-		if entry.Kind == ChainAgentStopped {
+		if entry.Kind == record.ChainAgentStopped {
 			out = append(out, entry)
 		}
 	}
@@ -473,7 +474,7 @@ func wakeSlotsAgentTestRelease(t *testing.T, h *inboxHub, busy *record.InboxItem
 	h.Service.inbox.Hold()
 	busy.SetHandling(record.HandlingWaiting, "", time.Now().UTC())
 	h.Service.inbox.Release()
-	if failed := h.Service.inbox.Save(context.Background(), []*record.InboxItem{busy}); failed[busy.ID] {
+	if failed := h.Service.inbox.Save(context.Background(), h.Service.inbox.inboxRefs([]*record.InboxItem{busy})); failed[busy.ID] {
 		t.Fatal("the released conversation was not persisted")
 	}
 }

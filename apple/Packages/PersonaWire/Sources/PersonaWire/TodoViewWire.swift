@@ -662,6 +662,52 @@ public nonisolated struct OwnerAskOption: Codable, Hashable, Sendable {
     }
 }
 
+/// Optional link kind for an external http(s) link attached to an owner ask.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum OwnerAskLinkKind: Codable, Hashable, Sendable {
+    case preview
+    case recording
+    case report
+    case dashboard
+    case diff
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [OwnerAskLinkKind] = [.preview, .recording, .report, .dashboard, .diff]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "preview": self = .preview
+        case "recording": self = .recording
+        case "report": self = .report
+        case "dashboard": self = .dashboard
+        case "diff": self = .diff
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .preview: "preview"
+        case .recording: "recording"
+        case .report: "report"
+        case .dashboard: "dashboard"
+        case .diff: "diff"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
 /// One validated external http(s) link attached to an owner ask.
 public nonisolated struct OwnerAskLink: Codable, Hashable, Sendable {
     /// Human-readable label for the link.
@@ -669,9 +715,9 @@ public nonisolated struct OwnerAskLink: Codable, Hashable, Sendable {
     /// Validated http(s) URL.
     public var url: String
     /// Optional link kind (preview, recording, report, dashboard, diff).
-    public var kind: String?
+    public var kind: OwnerAskLinkKind?
 
-    public init(label: String = "", url: String = "", kind: String? = nil) {
+    public init(label: String = "", url: String = "", kind: OwnerAskLinkKind? = nil) {
         self.label = label
         self.url = url
         self.kind = kind
@@ -687,7 +733,7 @@ public nonisolated struct OwnerAskLink: Codable, Hashable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.label = (try? c.decodeIfPresent(String.self, forKey: .label)) ?? ""
         self.url = (try? c.decodeIfPresent(String.self, forKey: .url)) ?? ""
-        self.kind = try? c.decodeIfPresent(String.self, forKey: .kind)
+        self.kind = try? c.decodeIfPresent(OwnerAskLinkKind.self, forKey: .kind)
     }
 }
 
@@ -801,10 +847,7 @@ public nonisolated struct OwnerAsk: Codable, Hashable, Sendable {
 /// Server guard blocking completion of an open to-do. Open: a newer hub may send other values.
 public nonisolated enum TodoCloseGuardCode {
     public static let outsideDecisionPending = "outside_decision_pending"
-    public static let investigationReviewRequired = "investigation_review_required"
-    public static let investigationFindingsOpen = "investigation_findings_open"
-    public static let investigationHandoffOpen = "investigation_handoff_open"
-    public static let all = ["outside_decision_pending", "investigation_review_required", "investigation_findings_open", "investigation_handoff_open"]
+    public static let all = ["outside_decision_pending"]
 }
 
 /// A server guard blocking completion of an open to-do; absent when completion is allowed or closed.

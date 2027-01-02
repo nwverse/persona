@@ -62,8 +62,9 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
     val routingConnection = wiring?.connection ?: session.connection
     val routingState by routingConnection.state.collectAsStateWithLifecycle()
     val routingFeatures = routingConnection.lastHello?.features.orEmpty()
-    val home = rememberChildSessionHome(SessionKey(route.machineId, route.sessionId), sessions, actions,
-        routingFeatures, routingState == ConnectionState.Online, side = route.side, directSubagent = route.subagentDetail,
+    val routed = SessionKey(route.machineId, route.sessionId)
+    val home = rememberChildSessionHome(routed, sessions, actions,
+        routingFeatures, routingState == ConnectionState.Online, side = route.side || rememberStaysOnBotChat(routed, sessions), directSubagent = route.subagentDetail,
         archives = archives)
     // A link to a side session (#7944: a notification, Needs you, a search hit) opens its parent, then the side over it,
     // once: Back from the side comes to the parent.
@@ -178,6 +179,11 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
     }
     fun closeFiles() { pane = null; openedFileMachine = null; openedPath = null; openedLine = null }
     if (editor != null && storedComposer == null) return
+    rememberBotInOrca(key, metadata, wiring?.bots)?.let { bot ->
+        val outbox by session.sender.outbox.collectAsStateWithLifecycle()
+        BotInOrcaPage(bot, storedComposer, outbox.unsentTo(key)) { if (!closed) navigator.back() }
+        return
+    }
     val hostAbilities by session.hostAbilities.collectAsStateWithLifecycle()
     val translationSettings = wiring?.translationSettings
     val translationPrefs = translationSettings?.prefs?.collectAsStateWithLifecycle()?.value
@@ -240,7 +246,11 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
                     handoffTasks = wiring?.tasks,
                     handoffManager = managerId.orEmpty(),
                     leaderConversations = assistantSnapshot.leaders.toSet(),
+                    mutes = agentPreferences.mutes,
                     onOpenSession = { navigator.navigate(ChatRoute(it.machineId, it.sessionId)) },
+                    bots = wiring?.bots?.let { ChatBotBindings(it, wiring?.botChats) { chat ->
+                        navigator.navigate(ChatRoute(chat.machineId, chat.sessionId, ConversationKind.Agent, side = true))
+                    } },
                     onOpenSubagent = { navigator.navigate(ChatRoute(it.machineId, it.sessionId, ConversationKind.Agent, subagentDetail = true)) },
                     openSubagents = route.openSubagents,
                     onOpenSide = { navigator.navigate(ChatRoute(it.machineId, it.sessionId, ConversationKind.Agent, side = true)) },
@@ -313,6 +323,17 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
                         )
                         AssistDraftBus.claim(AssistDraftTarget.Session(target))
                         navigator.navigate(conversationRoute(target, assistant = true))
+                    },
+                    peopleLookup = wiring?.peopleLookup,
+                    canOpenMessagingSource = ::supportsNativeMessagingSource,
+                    onOpenMessagingChat = { source, conversationId ->
+                        if (supportsNativeMessagingSource(source)) {
+                            if (conversationId.isNotBlank()) {
+                                navigator.navigate(LarkChatRoute(conversationId))
+                            } else {
+                                navigator.navigate(LarkMessagesRoute)
+                            }
+                        }
                     }),
                 renderStyle = if (assistant) ChatRenderStyle.Assistant else ChatRenderStyle.Agent,
                 historyReadOnly = historyOnly,

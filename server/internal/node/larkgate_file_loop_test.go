@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -53,21 +54,21 @@ func TestLarkFileLoopAndVariableNoteOtherModes(t *testing.T) {
 			const sid = "11111111-1111-4111-8111-111111111111"
 			cfg := olCfg()
 			cfg.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"}
-			n.larkRisks = map[string]string{"\x00docs +fetch": "read", "\x00docs +create": "write"}
+			knowsRisks(t, n, map[string]string{"\x00docs +fetch": "read", "\x00docs +create": "write"})
 			n.mu.Lock()
 			n.setPolicy(cfg, time.Now().Add(time.Hour))
 			if tc.assistant {
-				n.processes.Register(sid, "", &assistantProc{id: sid, agent: "claude", exited: make(chan struct{})})
+				n.processes.Register(sid, "", testProc(agentexec.ProcessStart{ID: sid, Agent: "claude"}))
 			}
 			n.mu.Unlock()
-			n.persistModes(sid, tc.mode, "")
+			n.writeModes(sid, "", tc.mode, "", false, false)
 			if tc.space {
-				n.gates().markSpace(sid)
+				n.commandLink().Proxy().MarkSpace(sid)
 			}
 			fh.mu.Lock()
 			fh.answer = func(proto.Interaction) proto.Resolution { no := false; return proto.Resolution{Allow: &no} }
 			fh.mu.Unlock()
-			decision, reason, err := n.larkCheck(context.Background(), sid, t.TempDir(), tc.command,
+			decision, reason, err := n.commandGate().Check(context.Background(), sid, t.TempDir(), tc.command,
 				proto.Interaction{SessionID: sid, ExpiresAt: time.Now().Add(time.Minute)})
 			cards := fh.interactions()
 			if err != nil || decision != tc.want || len(cards) != tc.cards {

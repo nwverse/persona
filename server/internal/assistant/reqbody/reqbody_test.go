@@ -3,12 +3,13 @@ package reqbody
 import (
 	"bytes"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/recordingwire"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/recordingwire"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/proto"

@@ -11,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -27,7 +30,6 @@ func TestLiveCodexNativeArchive(t *testing.T) {
 		t.Skip("codex is not on PATH")
 	}
 	n := remoteTestNode(t)
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true } // nothing else has the throwaway home open
 	if err := os.MkdirAll(n.codexHome(), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -57,19 +59,12 @@ func TestLiveCodexNativeArchive(t *testing.T) {
 	t.Cleanup(stop)
 	spec := proto.CodexServer{ID: "live", Home: home, Endpoint: fmt.Sprintf("ws://127.0.0.1:%d", port)}
 	deadline := time.Now().Add(30 * time.Second)
-	var c *codexRemote
+	var c *codexdaemon.Remote
 	for c == nil {
-		n.ensureCodexRemote(context.Background(), spec)
+		n.codexPool.AttachServers(context.Background(), []proto.CodexServer{spec})
 		time.Sleep(300 * time.Millisecond)
-		n.codices.mu.Lock()
-		r := n.codices.remotes["live"]
-		n.codices.mu.Unlock()
-		if r != nil {
-			r.mu.Lock()
-			if r.ready {
-				c = r
-			}
-			r.mu.Unlock()
+		if r := fixtureRemote(n, "live"); r != nil && r.LoadedThreads() != nil {
+			c = r
 		}
 		if c == nil && time.Now().After(deadline) {
 			t.Fatal("the app-server did not come up")
@@ -82,16 +77,16 @@ func TestLiveCodexNativeArchive(t *testing.T) {
 	}
 	cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer ccancel()
-	if err := c.wire.call(cctx, "thread/start", map[string]any{"cwd": home}, &started); err != nil {
+	if err := c.Call(cctx, "thread/start", map[string]any{"cwd": home}, &started); err != nil {
 		t.Fatal(err)
 	}
 	thread := started.Thread.ID
-	if err := c.wire.call(cctx, "thread/name/set", map[string]any{"threadId": thread, "name": "persona archive check"}, nil); err != nil {
+	if err := c.Call(cctx, "thread/name/set", map[string]any{"threadId": thread, "name": "persona archive check"}, nil); err != nil {
 		t.Fatal(err) // writes the rollout, so the thread is on disk
 	}
-	id := n.registerCodex(home, thread, "")
+	id := n.codexPool.Register(home, thread, "")
 	at := func() string {
-		p := rolloutPath(home, thread)
+		p := codexhistory.RolloutPath(home, thread)
 		if p == "" {
 			return "missing"
 		}
@@ -102,11 +97,11 @@ func TestLiveCodexNativeArchive(t *testing.T) {
 	}
 	check := func(archive bool, via, want string) {
 		t.Helper()
-		res, err := n.nativeArchive(context.Background(), id, archive)
-		if err != nil || res.Native != nativeArchiveDone || res.Via != via || at() != want {
+		res, err := n.archives().Native(context.Background(), id, archive)
+		if err != nil || res.Native != startflow.NativeArchiveDone || res.Via != via || at() != want {
 			t.Fatalf("archive=%v: %+v %v, rollout in %s", archive, res, err, at())
 		}
-		again, err := n.nativeArchive(context.Background(), id, archive)
+		again, err := n.archives().Native(context.Background(), id, archive)
 		if err != nil || !again.Already {
 			t.Fatalf("again archive=%v: %+v %v", archive, again, err)
 		}
@@ -118,10 +113,7 @@ func TestLiveCodexNativeArchive(t *testing.T) {
 	check(false, "app_server", "sessions")
 
 	stop()
-	c.close()
-	n.codices.mu.Lock()
-	delete(n.codices.remotes, "live")
-	n.codices.mu.Unlock()
+	waitFor(t, "server shutdown", func() bool { return fixtureRemote(n, "live") == nil })
 	check(true, "cli", "archived")
 	check(false, "cli", "sessions")
 	t.Logf("thread %s archived and restored through the app-server and the codex command", thread)

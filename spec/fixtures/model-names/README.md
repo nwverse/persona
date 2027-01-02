@@ -37,4 +37,6 @@ and whether the model that answered is the one picked.
 
 Checked by the hub (`server/internal/modelname`: `Display`, `CompactDisplay`, `ContextSize`, `Same`), the web
 (`web/src/lib/model-display.test.ts`), Android (`ModelNamesFixtureTest`), Harmony (`harmony/tests/reply-model.test.mjs`),
-and Apple (`ModelNamesFixtureTests`). A new client implements the same file before it names a model.
+Apple (`ModelNamesFixtureTests`) and the [shared Rust core](../../../native/app-core/README.md) with C11, host JNI
+and ArkTS replays (#52423). Each replay sends only the inputs, not the expected name, size or comparison.
+A new client implements the same file before it names a model.

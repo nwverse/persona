@@ -13,6 +13,8 @@ import n1_compat  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
 import host_bash  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test"))
+import fake_exe  # noqa: E402
 
 
 class ChoosePreviousTests(unittest.TestCase):
@@ -36,12 +38,12 @@ class WorkflowTagTests(unittest.TestCase):
 
     def fetch_steps(self):
         workflow = yaml.safe_load((n1_compat.ROOT / ".github/workflows/server-test.yml").read_text(encoding="utf-8"))
-        for name in ("server", "build"):
+        for name in ("build",):
             steps = workflow["jobs"][name]["steps"]
             names = [step.get("name") for step in steps]
             at = names.index("Fetch the latest stable release tags for the N-1 check")
             self.assertLess(at, names.index("Server checks"))
-            self.assertEqual(steps[at]["if"], "matrix.shard == 'build'")
+            self.assertEqual(steps[at]["if"], "matrix.shard == 'build-n1'")
             yield name, steps[at]["run"]
 
     def test_the_build_shards_fetch_the_previous_stable_release_into_a_shallow_checkout(self):
@@ -59,7 +61,7 @@ class WorkflowTagTests(unittest.TestCase):
                                    capture_output=True, timeout=60)
                     with patch.object(n1_compat, "ROOT", checkout):
                         tags = n1_compat.stable_tags_with_commits()
-                    self.assertEqual(len(tags), 2)
+                    self.assertEqual(len(tags), 1)
                     head = self.git("-C", str(checkout), "rev-parse", "HEAD")
                     self.assertEqual(n1_compat.choose_previous(tags, head), expected)
 
@@ -96,8 +98,7 @@ class WorkflowTagTests(unittest.TestCase):
             hooks_dir = repo / "scripts" / "hooks"
             hooks_dir.mkdir(parents=True)
             hook = hooks_dir / "post-checkout"
-            hook.write_text(f"#!/bin/sh\necho ran > '{marker}'\n", encoding="utf-8")
-            hook.chmod(0o755)
+            fake_exe.write(hook, f"#!/bin/sh\necho ran > '{marker}'\n")
             self.git("-C", str(repo), "add", "-A")
             self.git("-C", str(repo), "commit", "-q", "-m", "v0.10.0")
             self.git("-C", str(repo), "tag", "v0.10.0")
@@ -181,6 +182,152 @@ class PostgresCleanupTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "env failed"):
                 n1_compat.main()
         self.assertIn([n1_compat.DOCKER, "rm", "-f", expected_container], calls)
+
+    def test_start_postgres_retries_transient_psql_timeout_and_bounds_probe_timeouts(self):
+        now = [0.0]
+        exec_calls = []
+        sleeps = []
+        calls = []
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv)
+            if argv[1] == "run":
+                return subprocess.CompletedProcess(argv, 0, "cid\n", "")
+            if argv[1] == "exec":
+                timeout = kwargs["timeout"]
+                exec_calls.append((argv, timeout))
+                attempt = len(exec_calls)
+                if attempt <= 2:
+                    now[0] += timeout
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                if attempt == 3:
+                    now[0] = 83.0
+                    return subprocess.CompletedProcess(argv, 2, "", "database system is starting up")
+                return subprocess.CompletedProcess(argv, 0, "1\n", "")
+            if argv[1] == "port":
+                return subprocess.CompletedProcess(argv, 0, "127.0.0.1:54321\n", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with patch.object(n1_compat.subprocess, "run", side_effect=fake_run), \
+                patch.object(n1_compat.time, "monotonic", side_effect=lambda: now[0]), \
+                patch.object(n1_compat.time, "sleep", side_effect=fake_sleep):
+            url = n1_compat.start_postgres("persona-n1-retry")
+
+        self.assertEqual(url, "postgres://persona:n1-only@127.0.0.1:54321/persona?sslmode=disable")
+        self.assertEqual(len(exec_calls), 4)
+        self.assertEqual([timeout for _, timeout in exec_calls], [20, 20, 20, 6.5])
+        self.assertEqual(
+            [argv[3] for argv, _ in exec_calls],
+            ["PGCONNECT_TIMEOUT=10", "PGCONNECT_TIMEOUT=10", "PGCONNECT_TIMEOUT=10", "PGCONNECT_TIMEOUT=6"],
+        )
+        self.assertEqual(sleeps, [0.5, 0.5, 0.5])
+        self.assertNotIn([n1_compat.DOCKER, "rm", "-f", "persona-n1-retry"], calls)
+
+    def test_start_postgres_readiness_timeout_reports_container_logs_and_handles_log_timeout(self):
+        for logs_timed_out in (False, True):
+            with self.subTest(logs_timed_out=logs_timed_out):
+                now = [0.0]
+                calls = []
+                attempts = [0]
+
+                def fake_sleep(seconds):
+                    now[0] += seconds
+
+                def fake_run(argv, **kwargs):
+                    calls.append(argv)
+                    if argv[1] == "run":
+                        return subprocess.CompletedProcess(argv, 0, "cid\n", "")
+                    if argv[1] == "exec":
+                        attempts[0] += 1
+                        if attempts[0] == 1:
+                            now[0] += kwargs["timeout"]
+                            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+                        now[0] = 90.0
+                        return subprocess.CompletedProcess(argv, 2, "", "still starting")
+                    if argv[1] == "logs":
+                        if logs_timed_out:
+                            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+                        return subprocess.CompletedProcess(argv, 0, "initdb: ok\n", "FATAL: init failed\n")
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+
+                with patch.object(n1_compat.subprocess, "run", side_effect=fake_run), \
+                        patch.object(n1_compat.time, "monotonic", side_effect=lambda: now[0]), \
+                        patch.object(n1_compat.time, "sleep", side_effect=fake_sleep):
+                    with self.assertRaises(n1_compat.Failed) as ctx:
+                        n1_compat.start_postgres("persona-n1-diag")
+
+                msg = str(ctx.exception)
+                self.assertIn("Postgres readiness timed out", msg)
+                self.assertIn("attempts=2, probe_timeouts=1, last_exit=2", msg)
+                self.assertIn("still starting", msg)
+                self.assertIn("docker logs --tail 50 persona-n1-diag:", msg)
+                if logs_timed_out:
+                    self.assertIn("<docker logs unavailable:", msg)
+                else:
+                    self.assertIn("FATAL: init failed", msg)
+                self.assertIn([n1_compat.DOCKER, "rm", "-f", "persona-n1-diag"], calls)
+
+    def test_start_postgres_cleanup_runs_on_failure_without_masking_original_error(self):
+        with self.subTest(case="cleanup_timeout_does_not_mask_probe_error"):
+            calls = []
+
+            def fake_run(argv, **kwargs):
+                calls.append(argv)
+                if argv[1] == "run":
+                    return subprocess.CompletedProcess(argv, 0, "cid\n", "")
+                if argv[1] == "exec":
+                    raise OSError("exec failed")
+                if argv[1] == "rm":
+                    raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            with patch.object(n1_compat.subprocess, "run", side_effect=fake_run), \
+                    patch.object(n1_compat.sys, "stderr"):
+                with self.assertRaisesRegex(OSError, "exec failed"):
+                    n1_compat.start_postgres("persona-n1-mask")
+            self.assertIn([n1_compat.DOCKER, "rm", "-f", "persona-n1-mask"], calls)
+
+        with self.subTest(case="docker_run_timeout_still_attempts_cleanup"):
+            calls = []
+
+            def fake_run(argv, **kwargs):
+                calls.append(argv)
+                if argv[1] == "run":
+                    raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            with patch.object(n1_compat.subprocess, "run", side_effect=fake_run):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    n1_compat.start_postgres("persona-n1-run-timeout")
+            self.assertIn([n1_compat.DOCKER, "rm", "-f", "persona-n1-run-timeout"], calls)
+
+        with self.subTest(case="main_cleans_up_container_when_start_postgres_fails_after_run"):
+            calls = []
+            expected_container = f"persona-n1-{os.getpid()}"
+
+            def fake_run(argv, **kwargs):
+                calls.append(argv)
+                if argv[1] == "run":
+                    return subprocess.CompletedProcess(argv, 0, "cid\n", "")
+                if argv[1] == "exec":
+                    return subprocess.CompletedProcess(argv, 1, "", "starting")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            with patch.dict(os.environ, {"N1_PREVIOUS_TAG": "v0.16.0"}, clear=False), \
+                    patch.object(n1_compat, "git", return_value=subprocess.CompletedProcess([], 0, "a" * 40 + "\n", "")), \
+                    patch.object(n1_compat, "clean_environment", return_value={}), \
+                    patch.object(n1_compat, "add_previous_worktree"), \
+                    patch.object(n1_compat.subprocess, "run", side_effect=fake_run), \
+                    patch.object(n1_compat.time, "monotonic", side_effect=[0.0, 91.0]), \
+                    patch.object(n1_compat.time, "sleep"):
+                os.environ.pop("PERSONA_N1_DATABASE_URL", None)
+                with self.assertRaisesRegex(n1_compat.Failed, "readiness timed out"):
+                    n1_compat.main()
+            self.assertIn([n1_compat.DOCKER, "rm", "-f", expected_container], calls)
 
 
 if __name__ == "__main__":

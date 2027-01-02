@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
@@ -326,13 +326,13 @@ func Label(markdown, sectionKey, storedLabel, quoteText string) string {
 
 // Enrich fills every comment's section label from the snapshot markdown, recovering the section from the
 // quoted text when the stored anchor points elsewhere.
-func Enrich(comments []db.ReviewComment, markdown string) []db.ReviewComment {
+func Enrich(comments []reviewstore.ReviewComment, markdown string) []reviewstore.ReviewComment {
 	blocks := parseReviewMarkdownBlocks(markdown)
 	labels := make(map[string]string, len(blocks))
 	for _, b := range blocks {
 		labels[b.key] = b.label
 	}
-	out := make([]db.ReviewComment, len(comments))
+	out := make([]reviewstore.ReviewComment, len(comments))
 	for i, c := range comments {
 		c.SectionLabel = resolveCommentSectionLabelFromBlocks(c.SectionKey, c.SectionLabel, c.QuoteText, blocks, labels)
 		out[i] = c

@@ -58,7 +58,7 @@ runtime budget enforcing every notification.
 | Memory | [`kb/`](../../server/internal/kb/), [knowledge guide](../assistant/knowledge.md) |
 | Inputs | [`assistant/`](../../server/internal/assistant/), [`connector/`](../../server/internal/connector/), [feature map](../feature-map.md) |
 | Computers | [`devices/`](../../server/internal/devices/), [`node/`](../../server/internal/node/), [`host/`](../../server/internal/host/) |
-| Attention | [`attention.go`](../../server/internal/assistant/attention.go), [`attentionmode/attention.go`](../../server/internal/assistant/attentionmode/attention.go), [`northstar/north_star.go`](../../server/internal/assistant/northstar/north_star.go), [`hub/push_attention.go`](../../server/internal/hub/push_attention.go) |
+| Attention | [`attention.go`](../../server/internal/assistant/attention.go), [`attentionmode/attention.go`](../../server/internal/assistant/attentionmode/attention.go), [`northstar/north_star.go`](../../server/internal/assistant/northstar/north_star.go), [`hub/push/push_attention.go`](../../server/internal/hub/push/push_attention.go) |
 | Core membership / optional features | [Core and modules](core-and-modules.md) |
 
 ## 2. Work: from request to accepted outcome
@@ -93,8 +93,6 @@ runtime budget enforcing every notification.
                  +-- needs_user -> owner decision on a card
                  +-- parked ----> external condition / person / date
                  +-- cancelled -> end task without claiming success
-                 +-- findings --> review investigation findings;
-                 |                not task acceptance
 ```
 
 | Stage | Source |
@@ -105,15 +103,12 @@ runtime budget enforcing every notification.
 | Supervision / review | [`assistant/supervise.go`](../../server/internal/assistant/supervise.go), [`assistant/supervise_accept_guard.go`](../../server/internal/assistant/supervise_accept_guard.go) |
 | Personal acceptance / closeout | [`assistant/acceptance_supervisor.go`](../../server/internal/assistant/acceptance_supervisor.go), [`assistant/task_result_reporting.go`](../../server/internal/assistant/task_result_reporting.go) |
 
-The six labels are accepted `task_review` verdicts. `findings` records/reviews
-investigation findings and does not itself accept or close the task. `accepted`
-still requires current evidence, delivery/decision checks and any personal
+The labels above are accepted `task_review` verdicts. `accepted` still requires current evidence, delivery/decision checks and any personal
 `user_check`; that check is not limited to visual work. Only the authorized
 supervisor may review. Rework, external waits and cancellation have their own
 policy rather than counting as completed work.
 
-Additional sources: [`supervise_review.go`](../../server/internal/assistant/supervise_review.go),
-[`investigation_findings.go`](../../server/internal/assistant/investigation_findings.go)
+Additional sources: [`supervise_review.go`](../../server/internal/assistant/supervise_review.go)
 and [task workflow](../assistant/unified-entry.md).
 
 ## 3. Authority: owner policy, scoped supervision, execution
@@ -141,8 +136,8 @@ and [task workflow](../assistant/unified-entry.md).
 
 | Role | Source |
 | --- | --- |
-| Engine interaction adapter | [`node/hooks.go`](../../server/internal/node/hooks.go), [`node/assistant_codex.go`](../../server/internal/node/assistant_codex.go), [`node/runtimehost.go`](../../server/internal/node/runtimehost.go) |
-| Owning service / gate | [`assistant/`](../../server/internal/assistant/), [`node/gateproxy.go`](../../server/internal/node/gateproxy.go) |
+| Engine interaction adapter | [`node/hooks/dispatch.go`](../../server/internal/node/hooks/dispatch.go), [`node/assistant_codex.go`](../../server/internal/node/assistant_codex.go), [`node/runtimehost.go`](../../server/internal/node/runtimehost.go) |
+| Owning service / gate | [`assistant/`](../../server/internal/assistant/), [`node/larkgate/gate_proxy.go`](../../server/internal/node/larkgate/gate_proxy.go) |
 | Client decision routing | [`hub/`](../../server/internal/hub/), [interaction protocol](../protocol/protocol.md) |
 
 Owner grants policy and authority; a supervisor acts only within its current
@@ -157,7 +152,7 @@ owning manager's caller/task checks. A tool result is evidence, never a grant.
 
 | Authorization boundary | Source |
 | --- | --- |
-| Standing grants / revocation | [`standing_authorizations.go`](../../server/internal/assistant/standing_authorizations.go), [`standing_authorization_route.go`](../../server/internal/assistant/standing_authorization_route.go) |
+| Standing grants / revocation | [`standing_authorizations.go`](../../server/internal/assistant/settings/standing/standing_authorizations.go), [`standing_authorization_route.go`](../../server/internal/assistant/standing_authorization_route.go) |
 | Outbound message scope | [`outbound_settings_approval.go`](../../server/internal/assistant/outbound_settings_approval.go) |
 | Owner / supervisor / Agent decisions | [`decision.go`](../../server/internal/assistant/decision.go), [`decision_supervisor_reply.go`](../../server/internal/assistant/decision_supervisor_reply.go), [`decision_agent_reply.go`](../../server/internal/assistant/decision_agent_reply.go) |
 | External input and write gates | [connector protocol](../protocol/connector-protocol.md), [feature map](../feature-map.md) |
@@ -241,7 +236,7 @@ section below.
 | Connector | An external source supplies status, read tools, incoming content or separately gated actions. A hidden tool is not thereby unauthorized; exposure and authorization are separate checks. | [connectors](../extensions/connectors.md), [connector protocol](../protocol/connector-protocol.md), [`connector/registry.go`](../../server/internal/connector/registry.go) |
 | Channel | A messaging surface delivers user input and receives output through the owning conversation and service policies. It is not another authoritative task store. | [channels](../extensions/channels.md) and [extension contracts](../extensions/extensions.md) |
 | Agent runtime | A driver owns terminal-free sessions and their content, declares supported controls and can opt into Assistant with the required policy isolation. | [runtimes](../integrations/runtimes.md), [`runtime-sdk`](../../integrations/runtime-sdk/), [`node/assistant_runtime.go`](../../server/internal/node/assistant_runtime.go) |
-| Claude hooks / MCP | A started Agent reports lifecycle or asks for a decision; its scoped MCP tools route to Persona capabilities. It does not gain every extension or another session's authority. | [Claude integration](../integrations/claude-integration.md), [`node/hooks.go`](../../server/internal/node/hooks.go), [`mcpserver`](../../server/internal/mcpserver/mcpserver.go) |
+| Claude hooks / MCP | A started Agent reports lifecycle or asks for a decision; its scoped MCP tools route to Persona capabilities. It does not gain every extension or another session's authority. | [Claude integration](../integrations/claude-integration.md), [`node/hooks/dispatch.go`](../../server/internal/node/hooks/dispatch.go), [`mcpserver`](../../server/internal/mcpserver/mcpserver.go) |
 
 Connectors are manifest-driven sources with read tools and gated actions, not
 just Inbox readers. Channels feed the shared Assistant conversation pipeline
@@ -277,7 +272,7 @@ is not automatically served. Disabling a module retains its data.
 | Machine / node | [`node/`](../../server/internal/node/), [`link/`](../../server/internal/link/), [`nodeclient/`](../../server/internal/nodeclient/) |
 | Session hosting | [`host/`](../../server/internal/host/), [`node/hostherdr.go`](../../server/internal/node/hostherdr.go); headless paths in [`node/assistant.go`](../../server/internal/node/assistant.go), [`node/assistant_codex.go`](../../server/internal/node/assistant_codex.go), [`node/runtimehost.go`](../../server/internal/node/runtimehost.go) |
 | Agent engine | Node adapters above and [`integrations/`](../../integrations/); engine selection follows the [launcher contract](../integrations/launchers.md) |
-| Models / tools | [`node/launcherenv.go`](../../server/internal/node/launcherenv.go), [`node/gateproxy.go`](../../server/internal/node/gateproxy.go), [`node/assistant_mcp.go`](../../server/internal/node/assistant_mcp.go), [`mcpserver/`](../../server/internal/mcpserver/) |
+| Models / tools | [`node/machineops/launchers/launcherenv.go`](../../server/internal/node/machineops/launchers/launcherenv.go), [`node/larkgate/gate_proxy.go`](../../server/internal/node/larkgate/gate_proxy.go), [`node/assistant/mcp_mounts.go`](../../server/internal/node/assistant/mcp_mounts.go), [`mcpserver/`](../../server/internal/mcpserver/) |
 
 The hub transports/authenticates/routes; managers own business state and can run
 separately. Node RPC can use Persona Link or other supported paths. Containers
@@ -289,7 +284,7 @@ hosting paths; herdr is neither the Agent brain nor the control plane.
 | --- | --- | --- |
 | hub | Client API, pairing and authentication, connections, routing, fan-out and push delivery. It forwards manager-owned business requests. | [`server/internal/hub/`](../../server/internal/hub/) |
 | node | Access to one computer's processes, engines, Agent sessions and local resources. The manager reaches it through the node client. | [`server/internal/node/`](../../server/internal/node/), [`server/internal/nodeclient/`](../../server/internal/nodeclient/) |
-| hook | Short-lived Claude Code hook adapter: report turn signals or wait for a structured decision. | [`server/internal/node/hooks.go`](../../server/internal/node/hooks.go) and the command entry point |
+| hook | Short-lived Claude Code hook adapter: report turn signals or wait for a structured decision. | [`server/internal/node/hooks/dispatch.go`](../../server/internal/node/hooks/dispatch.go) and the command entry point |
 | mcp | Expose scoped Persona tools over MCP; route a call to its owning service or device. | [`server/internal/mcpserver/`](../../server/internal/mcpserver/) |
 
 ### One machine, multiple sessions
@@ -357,8 +352,8 @@ Implementation: [Agent states](../protocol/agent-states.md),
 [workspace locks](../../server/internal/node/taskworkspace/local/task_workspace_session.go),
 [scoped workers](../../server/internal/assistant/task_spawn.go),
 [usage](../../server/internal/proto/usage.go),
-[terminal send guards](../../server/internal/node/sendsafe.go) and
-[workspace stop evidence](../../server/internal/node/workspace_local.go).
+[terminal send guards](../../server/internal/node/sessionexec/terminal/send.go) and
+[workspace stop evidence](../../server/internal/node/taskworkspace/local/launch_stop_service.go).
 
 </details>
 
@@ -401,8 +396,8 @@ also deliver real values into an Agent environment.
 | Proposed responsibility | Existing source boundary to extend |
 | --- | --- |
 | Owning control-plane services | [`assistant/`](../../server/internal/assistant/), [`devices/`](../../server/internal/devices/), [`extmgr/`](../../server/internal/extmgr/) |
-| Node and sandbox | [`node/managed.go`](../../server/internal/node/managed.go), [`node/runtimehost.go`](../../server/internal/node/runtimehost.go), [`extension/sandbox/`](../../server/internal/extension/sandbox/) |
-| Scoped proxies and tool processes | [`node/gateproxy.go`](../../server/internal/node/gateproxy.go), [`node/assistant_mcp.go`](../../server/internal/node/assistant_mcp.go), [`mcpserver/`](../../server/internal/mcpserver/) |
+| Node and sandbox | [`node/machineops/launchers/managed.go`](../../server/internal/node/machineops/launchers/managed.go), [`node/runtimehost.go`](../../server/internal/node/runtimehost.go), [`extension/sandbox/`](../../server/internal/extension/sandbox/) |
+| Scoped proxies and tool processes | [`node/larkgate/gate_proxy.go`](../../server/internal/node/larkgate/gate_proxy.go), [`node/assistant/mcp_mounts.go`](../../server/internal/node/assistant/mcp_mounts.go), [`mcpserver/`](../../server/internal/mcpserver/) |
 
 **Current:** the opt-in Agent sandbox masks selected secrets. Linux retains
 network, PID visibility, host HOME and development tools; macOS uses its documented
@@ -413,10 +408,10 @@ profiles do not constitute a universal signed task profile.
 
 Sources: [Agent sandbox and limitations](../server/agent-sandbox.md),
 [Linux implementation](../../server/internal/extension/sandbox/agent_bwrap.go),
-[command-gate proxy](../../server/internal/node/gateproxy.go),
-[secret handoff](../../server/internal/node/secretenv.go),
+[command-gate proxy](../../server/internal/node/larkgate/gate_proxy.go),
+[secret handoff](../../server/internal/node/secgate/secrets/handoff.go),
 [channel credentials](../../server/internal/assistant/models/execution_channel_credentials.go)
-and [MCP configuration](../../server/internal/node/assistant_mcp.go).
+and [MCP configuration](../../server/internal/node/assistant/mcp_mounts.go).
 
 **[P]:** sign task-bound profiles for engine/model, MCP/tools, skills, pinned
 hooks, network targets, credential scopes and isolation level. Keep owner secrets
@@ -473,7 +468,7 @@ a disconnect or finished turn does not authorize deletion.
 | Phone / other client | [`apple/`](../../apple/), [`web/`](../../web/); other clients use the same hub boundary |
 | Hub | [`hub/session_routes.go`](../../server/internal/hub/session_routes.go) |
 | Manager | [`assistant/service.go`](../../server/internal/assistant/service.go) |
-| Node / engine adapter | [`node/assistant.go`](../../server/internal/node/assistant.go), [`node/assistant_codex.go`](../../server/internal/node/assistant_codex.go), [`node/hooks.go`](../../server/internal/node/hooks.go) |
+| Node / engine adapter | [`node/assistant.go`](../../server/internal/node/assistant.go), [`node/assistant_codex.go`](../../server/internal/node/assistant_codex.go), [`node/hooks/dispatch.go`](../../server/internal/node/hooks/dispatch.go) |
 
 Receipt, node delivery and execution are distinct. Tool calls in this drawing
 are Persona-managed calls; the engine cannot grant authority. The service/gate
@@ -598,7 +593,7 @@ that every integration has the same limitations.
    app-server requests, runtime interactions and terminal fallback do not offer
    identical coverage. A question may remain in a local interface; an interrupt
    request is not a settled stop. Missing capabilities must stay explicit.
-   Sources: [`node/hooks.go`](../../server/internal/node/hooks.go),
+   Sources: [`node/hooks/dispatch.go`](../../server/internal/node/hooks/dispatch.go),
    [`node/assistant_codex.go`](../../server/internal/node/assistant_codex.go) and
    [Agent states](../protocol/agent-states.md).
 5. **A node is not a universal sandbox.** It starts Agents under the selected

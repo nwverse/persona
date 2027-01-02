@@ -250,7 +250,7 @@ test('quota and other model errors after a silent receipt stay visible', () => {
 })
 
 const FAKE_SCRIPT = `
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, existsSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 
 const args = process.argv.slice(2)
@@ -290,6 +290,51 @@ rl.on('line', (line) => {
   }
   if (msg.method === 'session/prompt') {
     const text = (msg.params?.prompt || []).map((b) => b.text || '').join('')
+    const deferredKind = ['DEFERRED_SILENT_TAIL', 'DEFERRED_SILENT_QUOTA'].find((marker) => text.includes(marker))
+    if (deferredKind) {
+      promptId = msg.id
+      const resumeFlag = record + '.resume'
+      const waitResume = setInterval(() => {
+        if (!existsSync(resumeFlag)) return
+        clearInterval(waitResume)
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: SESSION,
+            update: {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'tc-sf-deferred',
+              name: 'mcp_persona_supervision_finish',
+              status: 'in_progress',
+              rawInput: { visibility: 'silent', summary: 'Checked quietly.' },
+            },
+          },
+        })
+        setTimeout(() => {
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: SESSION,
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'tc-sf-deferred',
+                status: 'completed',
+                content: [{ type: 'content', content: { type: 'text', text: '{"level":"triage","summary":"Checked quietly.","visibility":"silent"}' } }],
+              },
+            },
+          })
+          setTimeout(() => {
+            const message = deferredKind === 'DEFERRED_SILENT_TAIL'
+              ? 'response encountered a generation error'
+              : 'quota_exhausted: usage limit reached'
+            send({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message } })
+          }, 30)
+        }, 20)
+      }, 20)
+      return
+    }
     const silentKind = ['SILENT_CLEAN', 'SILENT_TAIL', 'SILENT_PROMOTED', 'SILENT_NOOP', 'SILENT_QUOTA', 'PARALLEL_TOOLS']
       .find((marker) => text.includes(marker))
     if (silentKind) {
@@ -376,7 +421,7 @@ rl.on('line', (line) => {
 })
 `
 
-async function startRuntime(t) {
+async function startRuntime(t, runtimeOptions = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'agy-silent-native-'))
   const record = join(dir, 'record.jsonl')
   const fakePath = join(dir, 'fake-acp.mjs')
@@ -399,11 +444,11 @@ async function startRuntime(t) {
   })
 
   const n = await startFakeNode(t)
-  const runtime = createAgyRuntime({ agyBin, agyDir, home: dir, socketPath: n.path, log: (line) => logs.push(String(line)) })
+  const runtime = createAgyRuntime({ agyBin, agyDir, home: dir, socketPath: n.path, log: (line) => logs.push(String(line)), ...runtimeOptions })
   t.after(() => runtime.stop())
   runtime.start()
   await n.ready
-  return { n, runtime, received, logs }
+  return { n, runtime, received, logs, resume: () => writeFileSync(record + '.resume', '') }
 }
 
 const sessionRow = (n, pid) =>
@@ -454,3 +499,68 @@ for (const [marker, { expectError, label }] of [
     assert.equal(received().filter((m) => m.method === 'session/cancel').length, 0)
   })
 }
+
+for (const [marker, { expectError, label }] of [
+  ['DEFERRED_SILENT_TAIL', { expectError: false, label: 'tail generation error after deferred finishPending settles quietly' }],
+  ['DEFERRED_SILENT_QUOTA', { expectError: true, label: 'quota error after deferred finishPending stays visible' }],
+]) {
+  test(`deferred finishPending: ${label} (#50484)`, { timeout: 10_000 }, async (t) => {
+    const { n, runtime, received, resume } = await startRuntime(t, {
+      foregroundLimitMs: 100,
+      promptInactivityMs: 0,
+      exportPollMs: 20,
+    })
+    const { session } = await n.peer.call('session.start', { cwd: tmpdir(), prompt: marker, assistant: true })
+    const pid = session.session_id
+    await until('foreground yielded before silent_finish', () => sessionRow(n, pid)?.turn_error_code === 'foreground_unconfirmed', SLOW)
+    const beforeResume = n.all('runtime.sessions').length
+    resume()
+    await until('deferred turn settled idle', () => runtime.idle(), SLOW)
+    const row = await until('post-idle sessions row reflects deferred outcome', () => {
+      const current = sessionRow(n, pid)
+      if (!current || n.all('runtime.sessions').length <= beforeResume || current.status === 'working' || current.turn_error_code === 'foreground_unconfirmed') {
+        return false
+      }
+      return expectError ? (String(current.turn_error || '').length > 0 ? current : false) : current
+    }, SLOW)
+    if (expectError) {
+      assert.match(String(row.turn_error || ''), /quota_exhausted/)
+    } else {
+      assert.equal(row.turn_error || '', '')
+    }
+    assert.equal(received().filter((m) => m.method === 'session/cancel').length, 0)
+  })
+}
+
+test('stepsToItems and transcriptStateEvidence fold trailing generation errors after atomic silent interaction_answer and preserve fail-visible boundaries', () => {
+  const answerCall = {
+    step_index: 1,
+    type: 'PLANNER_RESPONSE',
+    status: 'DONE',
+    created_at: '2026-12-21T11:20:04Z',
+    model: 'gemini-4-neon-medium',
+    tool_calls: [{ name: 'mcp_persona_interaction_answer', args: { interaction_id: 'ix1', allow: true, reason: 'Safe.', finish_silent: true } }],
+  }
+  const silentSteps = [
+    explicitInput(0, 'routed card'),
+    answerCall,
+    receiptStep(2, '{"level":"triage","result":"Allowed.","summary":"Safe.","visibility":"silent"}'),
+    generationErrorStep(3),
+  ]
+  const mappedSilent = stepsToItems(silentSteps)
+  assert.equal(mappedSilent.turnError, undefined)
+  assert.equal(mappedSilent.items.some((it) => typeof it.text === 'string' && it.text.includes('API Error')), false)
+  assert.equal(transcriptStateEvidence(silentSteps).last?.failed, false)
+
+  for (const [label, body] of [
+    ['promoted', '{"downgraded":true,"level":"user","noop":true,"result":"Allowed.","visibility":"user"}'],
+    ['noop', '{"noop":true,"ok":true,"result":"Allowed."}'],
+    ['finish_error', '{"finish_error":"hold expired","noop":true,"ok":true,"result":"Allowed."}'],
+    ['plain_text', 'Allowed; delivered.'],
+  ]) {
+    const steps = [explicitInput(0, 'routed card'), answerCall, receiptStep(2, body), generationErrorStep(3)]
+    const mapped = stepsToItems(steps)
+    assert.match(String(mapped.turnError?.turn_error || ''), /generation error/, `${label} must preserve trailing generation error`)
+    assert.equal(transcriptStateEvidence(steps).last?.failed, true, `${label} must stay failed`)
+  }
+})

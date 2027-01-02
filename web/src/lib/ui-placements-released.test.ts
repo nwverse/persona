@@ -98,6 +98,7 @@ import {
 } from "../views/chat/message-process-blocks-placements";
 import { projectRewind } from "../views/chat/rewind-placements";
 import { projectNavRailBucket } from "../views/chat/nav-rail-bucket-placements";
+import { projectQueueWait } from "../views/chat/queue-wait-placements";
 import {
   releasedSelectionToolbarSpec,
   resolveSelectionToolbarPlacements,
@@ -106,6 +107,11 @@ import { projectHealthStarter } from "../views/health-starter-placements";
 import { projectInboxDetailToolbar } from "../views/inbox/inbox-detail-toolbar-placements";
 import { projectInboxListToolbar } from "../views/inbox/inbox-list-toolbar-placements";
 import { projectWebPreviewToolbar } from "../views/link/web-preview-toolbar-placements";
+import {
+  LINK_ROUTING_CHOOSE_MACHINE,
+  LINK_ROUTING_REMEMBER_RULE,
+  projectLinkRouting,
+} from "../views/link/link-routing-placements";
 import { projectDevicesActions } from "../views/machines/devices-actions-placements";
 import { projectOnlineMeetings } from "../views/meetings/online-meetings-placements";
 import { projectMessagesWorkspaceToolbar } from "../views/messages/messages-workspace-placements";
@@ -523,18 +529,19 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
     const res = projectUsagePopover(undefined, formFactor);
     assertBooleanVisibility(gen, {
       "core/usage.refresh": res.showRefresh,
+      "core/usage.hide-accounts": res.showHideAccounts,
       "core/usage.view-toggle": res.showViewToggle,
       "core/usage.scale-toggle": res.showScaleToggle,
       "core/usage.pinned-bar": res.showPinnedBar,
       "core/usage.reset-timeline": res.showResetTimeline,
       "core/usage.unconnected": res.showUnconnected,
     });
-    const headerIds = new Set(["core/usage.refresh", "core/usage.view-toggle", "core/usage.scale-toggle"]);
+    const headerIds = new Set(["core/usage.refresh", "core/usage.hide-accounts", "core/usage.view-toggle", "core/usage.scale-toggle"]);
     expect(res.headerActionOrder).toEqual(
       gen.entries.filter((e) => headerIds.has(e.id) && e.visibility !== "hidden").map((e) => e.id),
     );
     const lim = projectUsagePopover(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.headerActionOrder.length === 3 ? "none" : "truncate");
+    assertObservedCountRule(gen.count_rule, lim.headerActionOrder.length === 4 ? "none" : "truncate");
   });
 
   // 9. core/usage.task-outcomes
@@ -738,10 +745,9 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
     const res = projectTasksDirectionOkr(undefined, formFactor);
     assertBooleanVisibility(gen, {
       "module/task-workspace/direction-okr": res.shown,
-      "module/task-workspace/direction-okr-collection": res.collectionShown,
     });
     const lim = projectTasksDirectionOkr(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.shown && lim.collectionShown ? "none" : "truncate");
+    assertObservedCountRule(gen.count_rule, lim.shown ? "none" : "truncate");
   });
 
   // 24. core/tasks.detail-toolbar
@@ -875,6 +881,16 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
     assertObservedCountRule(gen.count_rule, lim.showPin ? "none" : "truncate");
   });
 
+  // 32d. core/conversation.queue-wait
+  checkSecondary("core/conversation.queue-wait", ({ formFactor, gen, limitProbe }) => {
+    const res = projectQueueWait(undefined, formFactor);
+    assertBooleanVisibility(gen, {
+      "core/conversation.queue-view-output": res.showViewOutput,
+    });
+    const lim = projectQueueWait(limitProbe, formFactor);
+    assertObservedCountRule(gen.count_rule, lim.showViewOutput ? "none" : "truncate");
+  });
+
   // 33. core/web-and-document-preview.toolbar
   checkSecondary("core/web-and-document-preview.toolbar", ({ formFactor, gen, limitProbe }) => {
     const res = projectWebPreviewToolbar(undefined, formFactor);
@@ -883,6 +899,18 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
     expect(res.more).toEqual(gen.entries.filter((e) => e.visibility === "more").map((e) => e.id));
     const lim = projectWebPreviewToolbar(limitProbe, formFactor);
     assertObservedCountRule(gen.count_rule, lim.pinned.length === 0 && lim.more.length === gen.entries.length ? "overflow" : "none");
+  });
+
+  // cross-machine link routing: both entries are hidden by default; the projection is the positive gate.
+  checkSecondary("core/link-routing", ({ formFactor, gen, limitProbe }) => {
+    const res = projectLinkRouting(undefined, formFactor);
+    assertBooleanVisibility(gen, {
+      [LINK_ROUTING_CHOOSE_MACHINE]: res.showChooseMachine,
+      [LINK_ROUTING_REMEMBER_RULE]: res.showRememberRule,
+    });
+    const lim = projectLinkRouting(limitProbe, formFactor);
+    expect(lim.showChooseMachine).toBe(true);
+    expect(lim.showRememberRule).toBe(true);
   });
 
   // 34-42. controls that keep their place
@@ -950,6 +978,7 @@ const SECONDARY_PROJECTORS: ReadonlyArray<
 > = [
   ["core/conversation.checkpoint-fork", projectCheckpointFork],
   ["core/conversation.nav-rail-bucket", projectNavRailBucket],
+  ["core/conversation.queue-wait", projectQueueWait],
   ["core/navigation.page-pin", projectPagePin],
   ["core/conversation.rewind", projectRewind],
   ["core/conversation.compact-window", projectCompactWindow],
@@ -984,6 +1013,7 @@ const SECONDARY_PROJECTORS: ReadonlyArray<
   ["core/media.online-meetings", projectOnlineMeetings],
   ["core/media.health-starter", projectHealthStarter],
   ["core/web-and-document-preview.toolbar", projectWebPreviewToolbar],
+  ["core/link-routing", (placements, formFactor) => projectLinkRouting(placements, formFactor)],
   ...FIXED_BINDINGS.map((binding): [string, (p: PublicPlacements | undefined, f: UIPlacementFormFactor) => unknown] =>
     [binding.region, (placements, formFactor) => projectFixedPlacements(binding, placements, formFactor)]),
 ];

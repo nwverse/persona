@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -31,13 +32,13 @@ const (
 // autoReviewTarget finds the worker and directory whose changes the task can account for.
 // Inspect every current worker for a loop and the target node's whole inventory
 // for other sessions. A verified directory alone says nothing about ownership.
-func (s *Service) autoReviewTarget(ctx context.Context, t Todo) (proto.Session, string, string) {
+func (s *Service) autoReviewTarget(ctx context.Context, t todobook.Todo) (proto.Session, string, string) {
 	c, dir, _, why := s.autoReviewTargetWithList(ctx, t)
 	return c, dir, why
 }
 
-func (s *Service) autoReviewTargetWithList(ctx context.Context, t Todo) (proto.Session, string, []proto.Session, string) {
-	if t.Supervision.state(t) == reviewParked {
+func (s *Service) autoReviewTargetWithList(ctx context.Context, t todobook.Todo) (proto.Session, string, []proto.Session, string) {
+	if t.Supervision.StateOf(t) == todobook.ReviewParked {
 		return proto.Session{}, "", nil, whyReviewParked
 	}
 	p, i, err := s.currentPlanAssignment(ctx, t)
@@ -57,8 +58,8 @@ func (s *Service) autoReviewTargetWithList(ctx context.Context, t Todo) (proto.S
 	}
 	lists := machineSessions{}
 	agents := s.taskAgentsIn(ctx, t, lists)
-	gone := supersededAgents(t, agents)
-	for _, c := range currentTaskAgents(agents, gone) {
+	gone := todobook.SupersededAgents(t, agents)
+	for _, c := range todobook.CurrentTaskAgents(agents, gone) {
 		if c.Loop != nil {
 			return proto.Session{}, "", nil, whyReviewLoop
 		}
@@ -66,7 +67,7 @@ func (s *Service) autoReviewTargetWithList(ctx context.Context, t Todo) (proto.S
 	if !s.taskAgentsSettledCurrent(t, agents, gone) {
 		return proto.Session{}, "", nil, whyReviewUnknown
 	}
-	c := pickTaskAgent(currentTaskAgents(agents, gone))
+	c := pickTaskAgent(todobook.CurrentTaskAgents(agents, gone))
 	if c.MachineID == "" || c.SessionID == "" {
 		return proto.Session{}, "", nil, whyReviewUnknown
 	}
@@ -118,7 +119,7 @@ func (s *Service) autoReviewTargetWithList(ctx context.Context, t Todo) (proto.S
 // (such as a multi-repository container workspace, a parent project folder containing repository
 // checkouts, or a non-code task directory) so runAutoReview can resolve bound/child repositories
 // or gracefully skip pure non-code work without failing as "not a Git repository".
-func (s *Service) autoReviewNonGitTarget(ctx context.Context, t Todo, task PlanTask, c proto.Session, workerDir string, key func(string) string, lists machineSessions) (proto.Session, string, []proto.Session, string) {
+func (s *Service) autoReviewNonGitTarget(ctx context.Context, t todobook.Todo, task PlanTask, c proto.Session, workerDir string, key func(string) string, lists machineSessions) (proto.Session, string, []proto.Session, string) {
 	if !proto.NodeAbs(workerDir) {
 		return proto.Session{}, "", nil, whyReviewUnknown
 	}
@@ -169,9 +170,13 @@ func (s *Service) reviewDirOccupied(ctx context.Context, todoID string, worker p
 	if s.tasks.workspaces.OtherClaim(machine, todoID, usesPath) {
 		return true
 	}
-	for _, other := range s.todosWhere(ctx, "*", func(t *Todo) bool { return t.ID != todoID && t.DoneAt == nil }) {
+	var otherOpen []todobook.Todo
+	if s.ensureTodosLoaded(ctx) == nil {
+		otherOpen = s.book().OtherOpen(ctx, todoID)
+	}
+	for _, other := range otherOpen {
 		for _, link := range other.Agents {
-			if !link.active() || s.effectiveBoardMachine(link.MachineID) != machine {
+			if !link.Active() || s.effectiveBoardMachine(link.MachineID) != machine {
 				continue
 			}
 			if row, ok := findListedSession(list, link.SessionID); ok {
@@ -187,7 +192,7 @@ func (s *Service) reviewDirOccupied(ctx context.Context, todoID string, worker p
 }
 
 // A run stays tied to its reviewed worker and source tree across a restart.
-func (s *Service) autoReviewSource(ctx context.Context, t Todo, run AutoReview) (proto.Session, []proto.Session, string) {
+func (s *Service) autoReviewSource(ctx context.Context, t todobook.Todo, run todobook.AutoReview) (proto.Session, []proto.Session, string) {
 	target := s.autoReviewConfigTarget(ctx)
 	if runAllowed, _, _ := codereview.EvaluatePolicy(s.todoDirectionPolicy(ctx, t), target.Configured); !runAllowed {
 		return proto.Session{}, nil, codereview.WhyReviewDisabled
@@ -197,7 +202,7 @@ func (s *Service) autoReviewSource(ctx context.Context, t Todo, run AutoReview) 
 		return c, list, why
 	}
 	key := s.taskDirKey(ctx, c.MachineID)
-	if c.SessionID != run.workerSessionID || c.MachineID != run.MachineID || key(dir) != key(run.Cwd) {
+	if c.SessionID != run.WorkerSessionID || c.MachineID != run.MachineID || key(dir) != key(run.Cwd) {
 		return c, list, whyReviewMoved
 	}
 	if run.RepoRoot != "" && key(run.RepoRoot) != key(run.Cwd) {

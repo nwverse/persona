@@ -14,9 +14,14 @@ export type ShortcutOn<Surface extends typeof SHORTCUTS[Shortcut]["surface"]> = 
   [K in Shortcut]: typeof SHORTCUTS[K]["surface"] extends Surface ? K : never
 }[Shortcut];
 export const ISLAND = "island";
+export const SKYDIVE = "skydive";
 
 export const FILE = {
   browser: "file_play_browser", player: "file_play_default", reveal: "file_show_finder",
+} as const;
+
+export const LINK = {
+  copy: "link_copy",
 } as const;
 
 // Always reachable. Open brings back the current window, connects or returns to recovery.

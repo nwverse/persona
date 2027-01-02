@@ -319,7 +319,7 @@ func (s *Service) toolTodoRepositories(ctx context.Context, machine, self, name 
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return "", err
 	}
-	todo, ok := s.todoNow(strings.TrimSpace(in.ID))
+	todo, ok := s.book().Now(strings.TrimSpace(in.ID))
 	if !ok {
 		return "", db.ErrTodoNotFound
 	}

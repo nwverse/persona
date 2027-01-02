@@ -641,7 +641,8 @@ public nonisolated extension U7 {
                 let persisted = priorSettled.contains(card.id) && !replacementIDs.contains(card.id)
                 if anchorIndex[anchorID] != nil {
                     resolved.insert(card.id)
-                } else if input.hasMore, let earliest = input.earliest, card.timestamp.key.bucket == 0,
+                } else if input.hasMore, let earliest = input.earliest, earliest.key.bucket == 0,
+                          card.timestamp.key.bucket == 0,
                           card.timestamp.key.valueNs < earliest.key.valueNs {
                     // The page with its anchor can still load. A failed turn at the end is no reason to draw it there.
                     continue

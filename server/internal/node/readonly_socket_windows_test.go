@@ -15,11 +15,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
-	"golang.org/x/sys/windows"
 )
 
 func readonlySocketTestDir(t *testing.T) string {
@@ -30,59 +36,6 @@ func readonlySocketTestDir(t *testing.T) string {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	return dir
-}
-
-func TestReadonlyCodexSocketRejectsBroadSIDs(t *testing.T) {
-	for _, sid := range []string{"S-1-1-0", "S-1-5-32-545", "S-1-5-21-1-2-3", "S-1-5-21-1-2-3-4294967296", ""} {
-		home := t.TempDir()
-		body, _ := json.Marshal(map[string]string{"readonly": sid})
-		if err := os.WriteFile(filepath.Join(home, "cap_sid"), body, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := readonlyCodexSID(home); err == nil {
-			t.Fatalf("accepted broad or malformed capability %q", sid)
-		}
-	}
-	if _, err := readonlyCodexSID(t.TempDir()); !os.IsNotExist(err) {
-		t.Fatalf("missing capability did not remain distinguishable: %v", err)
-	}
-}
-
-func TestReadonlyCodexSocketOnlyChangesSocketObject(t *testing.T) {
-	dir := readonlySocketTestDir(t)
-	path := filepath.Join(dir, "tools.sock")
-	ln, err := net.Listen("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-	sid, _ := windows.StringToSid("S-1-5-21-100-200-300-400")
-	group, _ := windows.CreateWellKnownSid(windows.WinBuiltinUsersSid)
-	dacl := func(path string) string {
-		t.Helper()
-		sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return sd.String()
-	}
-	beforeParent := dacl(dir)
-	regular := filepath.Join(dir, "project.txt")
-	if err := os.WriteFile(regular, []byte("unchanged"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	beforeFile := dacl(regular)
-	for _, target := range []string{dir, regular} {
-		if err := grantReadonlySocketData(target, sid, group); err == nil {
-			t.Fatalf("granted socket permissions to %s", target)
-		}
-	}
-	if err := grantReadonlySocketData(path, sid, group); err != nil {
-		t.Fatal(err)
-	}
-	if dacl(dir) != beforeParent || dacl(regular) != beforeFile {
-		t.Fatal("socket grant changed a directory or project file ACL")
-	}
 }
 
 func TestReadonlyToolSocketRejectsOtherProtocolsAndUnknownAgents(t *testing.T) {
@@ -116,10 +69,13 @@ func TestReadonlyToolSocketKeepsAgentScope(t *testing.T) {
 	}
 	n := codexTestNode(t)
 	hub := withFakeHub(t, n)
-	thread, public := "10000000-0000-0000-0000-000000000001", "c0de-10000000000000000000000000000001"
-	n.codices = newCodexRegistry()
-	n.codices.threads[public] = codexSource{thread: thread, home: t.TempDir()}
-	n.codices.byPanePID, n.codices.byPanePIDStart = map[string]int{"w:p1": os.Getpid()}, map[string]string{"w:p1": procStartMarkOf(os.Getpid())}
+	thread := "10000000-0000-0000-0000-000000000001"
+	resetCodexPool(n)
+	public := n.codexPool.Register(t.TempDir(), thread, "")
+	if public == "" || public == thread {
+		t.Fatal("missing opaque Codex session")
+	}
+	fixturePaneProcess(n, n.codexHome(), "w:p1", os.Getpid(), procStartMarkOf(os.Getpid()))
 	n.panes = boundPanes(map[string]string{"w:p1": public})
 	ln, err := net.Listen("unix", filepath.Join(readonlySocketTestDir(t), "test.sock"))
 	if err != nil {
@@ -163,36 +119,42 @@ func TestReadonlyToolSocketKeepsAgentScope(t *testing.T) {
 
 func TestReadonlyToolProcessBindingRejectsSpoofedAndReusedIdentity(t *testing.T) {
 	n := codexTestNode(t)
-	n.codices = newCodexRegistry()
+	resetCodexPool(n)
 	threadA, threadB := "10000000-0000-0000-0000-000000000001", "20000000-0000-0000-0000-000000000002"
-	publicA, publicB := "c0de-10000000000000000000000000000001", "c0de-20000000000000000000000000000002"
-	n.codices.threads[publicA], n.codices.threads[publicB] = codexSource{thread: threadA}, codexSource{thread: threadB}
-	n.codices.byPanePID, n.codices.byPanePIDStart = map[string]int{"w:p1": os.Getpid()}, map[string]string{"w:p1": procStartMarkOf(os.Getpid())}
+	publicA := n.codexPool.Register(t.TempDir(), threadA, "")
+	if publicA == "" || publicA == threadA {
+		t.Fatal("missing opaque Codex session")
+	}
+	publicB := n.codexPool.Register(t.TempDir(), threadB, "")
+	if publicB == "" || publicB == threadB {
+		t.Fatal("missing opaque Codex session")
+	}
+	fixturePaneProcess(n, n.codexHome(), "w:p1", os.Getpid(), procStartMarkOf(os.Getpid()))
 	n.panes = boundPanes(map[string]string{"w:p1": publicA, "w:p2": publicB})
-	if got := n.readonlyAgentCaller(os.Getpid(), sockRequest{CodexThreadID: threadA}); got != publicA {
+	if got, _, _ := n.reportProcesses().Binding(os.Getpid(), sockRequest{CodexThreadID: threadA}); got != publicA {
 		t.Fatalf("own session denied: %q", got)
 	}
 	for _, req := range []sockRequest{{CodexThreadID: threadB}, {Pane: "w:p2"}, {CodexThreadID: threadB, Pane: "w:p2"}} {
-		if got := n.readonlyAgentCaller(os.Getpid(), req); got != "" {
+		if got, _, _ := n.reportProcesses().Binding(os.Getpid(), req); got != "" {
 			t.Fatalf("spoofed identity admitted: %q", got)
 		}
 	}
-	n.codices.byPanePIDStart["w:p1"] = "reused"
-	if got := n.readonlyAgentCaller(os.Getpid(), sockRequest{CodexThreadID: threadA}); got != "" {
+	fixturePaneProcess(n, n.codexHome(), "w:p1", os.Getpid(), "reused")
+	if got, _, _ := n.reportProcesses().Binding(os.Getpid(), sockRequest{CodexThreadID: threadA}); got != "" {
 		t.Fatalf("reused PID admitted: %q", got)
 	}
-	n.codices.byPanePIDStart["w:p1"] = ""
-	if got := n.readonlyAgentCaller(os.Getpid(), sockRequest{CodexThreadID: threadA}); got != "" {
+	fixturePaneProcess(n, n.codexHome(), "w:p1", os.Getpid(), "")
+	if got, _, _ := n.reportProcesses().Binding(os.Getpid(), sockRequest{CodexThreadID: threadA}); got != "" {
 		t.Fatalf("missing PID start admitted: %q", got)
 	}
-	if _, err := peerRestrictedSIDs(os.Getpid()); err != nil {
+	if _, err := readonlyreport.PeerRestrictedSIDs(os.Getpid()); err != nil {
 		t.Fatalf("query real token: %v", err)
 	}
 }
 
 func TestWindowsReadonlyRemoteRejectedBeforeTerminal(t *testing.T) {
 	n := codexTestNode(t)
-	_, err := n.startCodex(t.Context(), nil, t.TempDir(), "codex", []string{"codex", "--remote", "unix://remote"}, modelExecution{}, "task", "", "", "plan")
+	_, err := n.codexStarter().Launch(t.Context(), nil, t.TempDir(), "codex", []string{"codex", "--remote", "unix://remote"}, modelExecution{}, "task", "", "", "plan")
 	if err == nil || !strings.Contains(err.Error(), "--remote") {
 		t.Fatalf("explicit remote did not fail before terminal creation: %v", err)
 	}
@@ -212,7 +174,7 @@ func TestReadonlySocketNormalTokenKeepsGeneralProtocol(t *testing.T) {
 			return
 		}
 		defer c.Close()
-		done <- n.restrictReadonlySocket(t.Context(), c)
+		done <- readonlyreport.RestrictSocket(t.Context(), c, n.serveReadonlyTool)
 	}()
 	c, err := net.Dial("unix", ln.Addr().String())
 	if err != nil {
@@ -231,9 +193,9 @@ func TestReadonlySocketNormalTokenKeepsGeneralProtocol(t *testing.T) {
 
 func TestReadonlySocketUnknownRestrictedTokenCannotUseGeneralProtocol(t *testing.T) {
 	n := codexTestNode(t)
-	old := readonlyPeerRestrictedSIDs
-	t.Cleanup(func() { readonlyPeerRestrictedSIDs = old })
-	readonlyPeerRestrictedSIDs = func(int) ([]string, error) { return []string{"S-1-5-21-9-8-7-6"}, nil }
+	old := readonlyreport.RestrictedSIDs
+	t.Cleanup(func() { readonlyreport.RestrictedSIDs = old })
+	readonlyreport.RestrictedSIDs = func(int) ([]string, error) { return []string{"S-1-5-21-9-8-7-6"}, nil }
 	ln, err := net.Listen("unix", filepath.Join(readonlySocketTestDir(t), "unknown.sock"))
 	if err != nil {
 		t.Fatal(err)
@@ -246,7 +208,7 @@ func TestReadonlySocketUnknownRestrictedTokenCannotUseGeneralProtocol(t *testing
 			return
 		}
 		defer c.Close()
-		done <- n.restrictReadonlySocket(t.Context(), c)
+		done <- readonlyreport.RestrictSocket(t.Context(), c, n.serveReadonlyTool)
 	}()
 	c, err := net.Dial("unix", ln.Addr().String())
 	if err != nil {
@@ -269,33 +231,33 @@ func TestReadonlySocketUnknownRestrictedTokenCannotUseGeneralProtocol(t *testing
 func TestReadonlyToolAuthenticatesRealWindowsDescendant(t *testing.T) {
 	n := codexTestNode(t)
 	thread := "10000000-0000-0000-0000-000000000001"
-	public := "c0de-10000000000000000000000000000001"
-	n.codices = newCodexRegistry()
-	n.codices.threads[public] = codexSource{thread: thread}
-	n.codices.byPanePID = map[string]int{"w:p1": os.Getpid()}
-	n.codices.byPanePIDStart = map[string]string{"w:p1": procStartMarkOf(os.Getpid())}
+	resetCodexPool(n)
+	public := n.codexPool.Register(t.TempDir(), thread, "")
+	if public == "" || public == thread {
+		t.Fatal("missing opaque Codex session")
+	}
+	fixturePaneProcess(n, n.codexHome(), "w:p1", os.Getpid(), procStartMarkOf(os.Getpid()))
 	n.panes = boundPanes(map[string]string{"w:p1": public})
 	cmd := exec.CommandContext(t.Context(), filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-Command", "Start-Sleep -Seconds 20")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
-	if got := n.readonlyAgentCaller(cmd.Process.Pid, sockRequest{CodexThreadID: thread}); got != public {
-		t.Fatalf("real Windows child lost verified parent: got %q lineage %v", got, readonlyProcessLineage(cmd.Process.Pid))
+	if got, _, _ := n.reportProcesses().Binding(cmd.Process.Pid, sockRequest{CodexThreadID: thread}); got != public {
+		t.Fatalf("real Windows child lost verified parent: got %q lineage %v", got, readonlyreport.ProcessLineage(cmd.Process.Pid, procStartMarkOf))
 	}
 }
 
 func TestWindowsReadonlyClearKeepsFreshLazyThreadBinding(t *testing.T) {
 	n, f, home, cwd := clearCodexNode(t)
-	n.codices = newCodexRegistry()
-	n.codices.config.LegacyHome = filepath.Join(home, ".codex")
-	n.codices.config.Homes = []string{filepath.Join(home, ".codex")}
-	n.codices.scan = func() []codexProcess { return nil }
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	n.state.update(sidB, func(st *sessionState) bool { st.AppMode = proto.ModePlan; return true })
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{LegacyHome: filepath.Join(home, ".codex"), Homes: []string{filepath.Join(home, ".codex")}})
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
+	recordtest.Edit(n.state, sidB, func(st *recordtest.Row) bool { st.AppMode = proto.ModePlan; return true })
 	var mu sync.Mutex
 	seen := map[string]bool{}
-	var files []codexStartFile
+	var files []codexstart.StartFile
 	// Windows sends an escaped PowerShell command. Read the production start
 	// file when it is submitted instead of applying a POSIX-only command regex.
 	f.after(func(c herdrCall) {
@@ -310,7 +272,7 @@ func TestWindowsReadonlyClearKeepsFreshLazyThreadBinding(t *testing.T) {
 				continue
 			}
 			body, err := os.ReadFile(path)
-			var start codexStartFile
+			var start codexstart.StartFile
 			if err != nil || json.Unmarshal(body, &start) != nil {
 				mu.Unlock()
 				continue
@@ -326,14 +288,14 @@ func TestWindowsReadonlyClearKeepsFreshLazyThreadBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	id, _ := reply["session_id"].(string)
-	if reply["ok"] != true || reply["previous_session_id"] != sidB || !isCodexWaitID(id) || id == sidB {
+	if reply["ok"] != true || reply["previous_session_id"] != sidB || !codexask.IsWaitID(id) || id == sidB {
 		t.Fatalf("clear did not create a fresh waiting identity: %+v", reply)
 	}
 	w := n.panes.View().WaitByID(id)
 	if w == nil || w.Pane() != clearPaneID || w.Excluded() != sidB {
 		t.Fatalf("clear lost its previous-thread exclusion: %+v", w)
 	}
-	if n.attachCodexWait(t.Context(), w, sidB, "stale report") {
+	if n.waitDriver().Attach(t.Context(), w, sidB, "stale report") {
 		t.Fatal("read-only clear accepted the previous thread")
 	}
 	rows := listSessions(t, n)
@@ -347,26 +309,26 @@ func TestWindowsReadonlyClearKeepsFreshLazyThreadBinding(t *testing.T) {
 		t.Fatalf("fresh waiting row is not visible to the client: %+v", waiting)
 	}
 	mu.Lock()
-	starts := append([]codexStartFile(nil), files...)
+	starts := append([]codexstart.StartFile(nil), files...)
 	mu.Unlock()
-	if len(starts) != 1 || codexOnRemote(starts[0].Argv) {
+	if len(starts) != 1 || codexstart.OnRemote(starts[0].Argv) {
 		t.Fatalf("read-only clear did not submit one local start: %+v; commands=%v", starts, f.trace("pane.send_input"))
 	}
 	var profileBits uint8
 	for i := 1; i+1 < len(starts[0].Argv); i++ {
 		if starts[0].Argv[i] == "-c" {
-			profileBits |= codexReadOnlyNetworkConfigBit(starts[0].Argv[i+1])
+			profileBits |= codex.ReadOnlyNetworkConfigBit(starts[0].Argv[i+1])
 			i++
 		}
 	}
-	reason := codexSandboxModeReason(starts[0].Argv, []string{"CODEX_HOME=" + filepath.Join(home, ".codex")}, home)
-	if profileBits != codexReadOnlyNetworkConfigAllBits || reason == nil || reason.Args["mode"] != "read-only" {
+	reason := secgate.CodexSandboxModeReason(starts[0].Argv, []string{"CODEX_HOME=" + filepath.Join(home, ".codex")}, home)
+	if profileBits != codex.ReadOnlyNetworkConfigAllBits || reason == nil || reason.Args["mode"] != "read-only" {
 		t.Fatalf("clear lost its read-only profile: %q (%+v)", starts[0].Argv, reason)
 	}
 	writeThread(t, home, switchedThread, cwd, "")
 	f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf("codex", switchedThread, proto.StatusIdle, clearPaneID, "w1:t1", "w1", cwd, "")}, nil))
 	_ = listSessions(t, n)
-	n.lookForCodexThreadsOnce(t.Context(), []*panes.Wait{w}, true)
+	n.waitDriver().Probe(t.Context(), []*panes.Wait{w}, true)
 	if got := n.panes.View().Attached(id); got != switchedThread {
 		t.Fatalf("discovery did not replace the waiting identity: %q", got)
 	}
@@ -379,11 +341,11 @@ func TestWindowsReadonlyClearKeepsFreshLazyThreadBinding(t *testing.T) {
 	if len(current) != 1 || current[0].SessionID != switchedThread || current[0].AwaitingFirstMessage {
 		t.Fatalf("native thread did not replace the waiting row: %+v", current)
 	}
-	st, _ := n.state.get(switchedThread)
+	st, _ := recordtest.Get(n.state, switchedThread)
 	if st.AppMode != proto.ModePlan || st.Model != "gpt-6" || st.ModelEffort != "high" || st.InheritedTitle != "My agent" || st.Pane != clearPaneID {
 		t.Fatalf("clear lost permissions or metadata: %+v", st)
 	}
-	if old, _ := n.state.get(sidB); old.Pane != "" {
+	if old, _ := recordtest.Get(n.state, sidB); old.Pane != "" {
 		t.Fatalf("previous thread retained the pane: %+v", old)
 	}
 	closesNothing(t, f)

@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/workflowbudget/budgetstore"
 )
 
 type shadowWarnTestClock struct {
@@ -33,7 +33,7 @@ func (c *shadowWarnTestClock) Advance(d time.Duration) {
 }
 
 func observeShadow(ctrl *Controller, wf assistantwire.WorkflowID, dim Dimension) {
-	ctrl.afterMutation(ModeShadow, db.WorkflowBudgetResult{
+	ctrl.afterMutation(ModeShadow, budgetstore.WorkflowBudgetResult{
 		Snapshot:          assistantwire.WorkflowBudgetSnapshot{WorkflowID: wf, ShadowBreachCount: 10},
 		BreachedDimension: assistantwire.BudgetDimension(dim.String()), ShadowBreached: dim != DimNone,
 	}, reservationDimensions)
@@ -202,7 +202,7 @@ func TestShadowWarningsCloseOnModeExitAndCompletion(t *testing.T) {
 	for range 2 {
 		observeShadow(ctrl, "wf", DimAttempts)
 	}
-	ctrl.afterMutation(ModeShadow, db.WorkflowBudgetResult{Snapshot: assistantwire.WorkflowBudgetSnapshot{
+	ctrl.afterMutation(ModeShadow, budgetstore.WorkflowBudgetResult{Snapshot: assistantwire.WorkflowBudgetSnapshot{
 		WorkflowID: "wf", State: assistantwire.BudgetStateCompleted,
 	}}, nil)
 	if strings.Count(logs.String(), "level=WARN") != 3 || len(ctrl.shadowWarnings) != 0 ||
@@ -215,14 +215,14 @@ func TestShadowWarningsCloseOnModeExitAndCompletion(t *testing.T) {
 
 type shadowStore struct {
 	Store
-	result db.WorkflowBudgetResult
+	result budgetstore.WorkflowBudgetResult
 }
 
-func (s *shadowStore) ReserveWorkflowBudget(context.Context, db.WorkflowBudgetReserveParams) (db.WorkflowBudgetResult, error) {
+func (s *shadowStore) ReserveWorkflowBudget(context.Context, budgetstore.WorkflowBudgetReserveParams) (budgetstore.WorkflowBudgetResult, error) {
 	return s.result, nil
 }
 
-func (s *shadowStore) RecordWorkflowUsage(context.Context, db.WorkflowUsageParams) (db.WorkflowBudgetResult, error) {
+func (s *shadowStore) RecordWorkflowUsage(context.Context, budgetstore.WorkflowUsageParams) (budgetstore.WorkflowBudgetResult, error) {
 	return s.result, nil
 }
 
@@ -238,7 +238,7 @@ func TestShadowWarningsOnlyRecoverEvaluatedDimensions(t *testing.T) {
 	sc := TodoScope("root", "", "", 0)
 	s := assistantwire.WorkflowBudgetSnapshot{WorkflowID: sc.WorkflowID(), ShadowBreachCount: 9, Revision: 10}
 	for _, dim := range []Dimension{DimAttempts, DimTokens} {
-		store.result = db.WorkflowBudgetResult{Allowed: true, ShadowBreached: true, BreachedDimension: assistantwire.BudgetDimension(dim.String()), Snapshot: s}
+		store.result = budgetstore.WorkflowBudgetResult{Allowed: true, ShadowBreached: true, BreachedDimension: assistantwire.BudgetDimension(dim.String()), Snapshot: s}
 		for range 2 {
 			got, err := ctrl.Reserve(t.Context(), NewReservation(sc, 0, 1, 0))
 			if err != nil || !got.Allowed() || !got.ShadowBreached() || got.Dimension() != dim || got.Snapshot().DTO() != s {
@@ -247,7 +247,7 @@ func TestShadowWarningsOnlyRecoverEvaluatedDimensions(t *testing.T) {
 		}
 	}
 	// A pure release applies no usage. A stale success cannot clear a newer breach either.
-	store.result = db.WorkflowBudgetResult{Allowed: true, Snapshot: s}
+	store.result = budgetstore.WorkflowBudgetResult{Allowed: true, Snapshot: s}
 	if _, err := ctrl.RecordModelUsage(t.Context(), sc, NewUsageDelta(0, 0, 0, 0, 0, 1)); err != nil {
 		t.Fatal(err)
 	}

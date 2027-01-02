@@ -652,7 +652,7 @@ func (q *machineEventQueue) run() {
 }
 
 func (q *machineEventQueue) dispatch(ev queuedMachineEvent) {
-	if ev.listGap && q.onListGap != nil {
+	if ev.listGap && q.onListGap != nil && !ev.fromClosedPeer() {
 		q.onListGap()
 	}
 	if ev.resync {
@@ -734,6 +734,9 @@ func (m *Machine) dispatchPeerEventWithEpoch(peer *rpc.Peer, mgrEpoch uint64, ev
 	if m.onNetStreamEvent(event, params) {
 		return // tunnel stream events stay on the O(1) in-memory bridge path
 	}
+	if m.onModelStreamEvent(event, params) {
+		return // model relay stream events stay on the O(1) in-memory relay path
+	}
 	if peer != nil {
 		select {
 		case <-peer.Done():
@@ -787,6 +790,8 @@ func (m *Machine) handleQueuedPeerEvent(peer *rpc.Peer, event string, params jso
 }
 
 func (m *Machine) handleQueuedPeerEventWithEpoch(peer *rpc.Peer, mgrEpoch uint64, event string, params json.RawMessage) {
+	m.eventRetire.Lock()
+	defer m.eventRetire.Unlock()
 	if peer != nil && event != "state.put" {
 		select {
 		case <-peer.Done():

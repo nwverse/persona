@@ -12,8 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -288,9 +290,7 @@ func TestAcceptanceRetryRoundGuards(t *testing.T) {
 		s, f, lark, id := retryService(t, acceptSend{err: errLarkDown})
 		deployedCardless(t, s, f, id)
 		done := time.Now()
-		s.todos.mu.Lock()
-		s.todos.todos[id].DoneAt, s.todos.todos[id].DoneBy = &done, ""
-		s.todos.mu.Unlock()
+		bookEditRow(s, id, func(t *todobook.Todo) { t.DoneAt, t.DoneBy = &done, "" })
 		dropped(t, s, lark, id)
 	})
 	t.Run("closed by the hub's judge is posted", func(t *testing.T) {
@@ -333,9 +333,7 @@ func TestAcceptanceRetryRoundGuards(t *testing.T) {
 		deployedCardless(t, s, f, id)
 		old := askOf(s, id)
 		done := time.Now()
-		s.todos.mu.Lock()
-		s.todos.todos[id].DoneAt, s.todos.todos[id].DoneBy = &done, ""
-		s.todos.mu.Unlock()
+		bookEditRow(s, id, func(t *todobook.Todo) { t.DoneAt, t.DoneBy = &done, "" })
 		fired := false
 		s.acceptSweepHook = func(hid string) {
 			if fired || hid != id {
@@ -385,7 +383,7 @@ func TestAcceptanceReloadedAsks(t *testing.T) {
 	needsLarkLayer(t)
 	ctx := context.Background()
 	f := newFakeHub()
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	st := &memStore{}
 	// Stored before the service starts, as after a restart (since #39257 its first work count reads the book).
 	asked := time.Now().UTC().Add(-5 * time.Minute)
@@ -413,11 +411,9 @@ func TestAcceptanceReloadedAsks(t *testing.T) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
 	for _, id := range []string{"todo_wait", "todo_card", "todo_claim", "todo_nil"} {
-		s.todos.todos[id] = &Todo{ID: id, Title: "修登录崩溃", Origin: "conv1"}
+		putTodo(s, todobook.Todo{ID: id, Title: "修登录崩溃", Origin: "conv1"})
 	}
-	s.todos.mu.Unlock()
 	if rows := s.awaitingAcceptance(ctx); len(rows) != 2 || rows[0].todo != "todo_card" || rows[1].todo != "todo_wait" {
 		t.Fatalf("board after the load: %+v", rows)
 	}
@@ -449,7 +445,7 @@ func TestAcceptanceReloadedAsks(t *testing.T) {
 		t.Fatalf("saved after the retry: %v", saved)
 	}
 	// The task whose claim was dropped is asked again by its next deploy.
-	td, _ := s.todoNow("todo_claim")
+	td, _ := s.book().Now("todo_claim")
 	s.askAcceptance(context.Background(), td, "box", "s1", deployedReply)
 	if a := askOf(s, "todo_claim"); a == nil || a.AskedAt.IsZero() || a.MessageID == "" {
 		t.Fatalf("the task with a dropped claim was not asked: %+v", a)

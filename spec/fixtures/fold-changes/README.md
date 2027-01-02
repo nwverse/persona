@@ -3,7 +3,7 @@
 What a run of an Agent's work changed, by file: the changed-files card at the end of a finished Agent exchange (web,
 #5157) and the `changes` a fold carries (`docs/protocol/protocol.md` "Folded work"). The hub's node counts a folded run
 (`server/internal/transcript/fold_changes.go` `foldChanges`); the web counts the same calls when they are on the page
-(`web/src/views/chat/TurnChanges.tsx` `turnChanges`). Both read these cases, so the card says the same before a reload
+(`web/src/lib/turn-changes.ts` `turnChanges`). Both read these cases, so the card says the same before a reload
 (the calls came live) and after it (the page came folded). All data is made up.
 
 ## Rules
@@ -33,5 +33,6 @@ empty list (no card); the hub sends the empty list.
 - Web: `cd web && npx vitest run src/views/chat/TurnChanges.test.tsx` (each case unfolded, the same case as a fold
   carrying the expected list, and each call's count against the diff its row draws)
 - Mock hub: `scripts/mock/mock_hub.py` `fold_changes` counts the same way for its folded pages.
+- [Native replay](../../../native/app-core/README.md#transcript-fold-summaries-52259): Rust, C11, host JNI and the ArkTS host check all 13 cases in [manifest order](../../../native/app-core/tests/fold_summary_manifest.json).
 
 To add a case, write the items by hand with the counts worked out by hand, then run both checks.

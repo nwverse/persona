@@ -8,6 +8,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/echomatch"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 )
 
 // appendTranscript adds lines at the end of id's transcript, as Claude writes them (the guide and confirm tests watch
@@ -119,7 +122,7 @@ func TestSendAPromptStuckInTheBoxIsNotReportedDelivered(t *testing.T) {
 	if err == nil {
 		t.Fatal("send answered success for a prompt still in the box")
 	}
-	if _, data := refusalOf(t, err); data["delivered"] != deliveredUnknown || !strings.Contains(err.Error(), "输入框") {
+	if _, data := refusalOf(t, err); data["delivered"] != sessionexec.DeliveredUnknown || !strings.Contains(err.Error(), "输入框") {
 		t.Fatalf("delivered %v: %v", data["delivered"], err)
 	}
 	if enters() != 1 {
@@ -194,7 +197,7 @@ func TestSendAPictureOnlyPromptLeftInTheBoxGetsEnter(t *testing.T) {
 			if err == nil {
 				t.Fatal("send answered success for a picture-only prompt still in the box")
 			}
-			if _, data := refusalOf(t, err); data["delivered"] != deliveredUnknown {
+			if _, data := refusalOf(t, err); data["delivered"] != sessionexec.DeliveredUnknown {
 				t.Fatalf("delivered %v: %v", data["delivered"], err)
 			}
 		})
@@ -273,7 +276,7 @@ func TestPromptWatchKnowsItsPrompt(t *testing.T) {
 		_, _ = f.WriteString(strings.Join(lines, "\n") + "\n")
 	}
 	long := strings.Repeat("修一下那个不稳定的测试，然后把文档也改了 ", 10)
-	w := &promptWatch{path: p, off: int64(len(before)), want: echoWords(long + "\n\n<attached_images>\n/tmp/a.png\n</attached_images>")}
+	w := &promptWatch{path: p, off: int64(len(before)), want: echomatch.Words(long + "\n\n<attached_images>\n/tmp/a.png\n</attached_images>")}
 	if w.took() {
 		t.Fatal("the line from before counted")
 	}
@@ -299,7 +302,7 @@ func TestPromptWatchKnowsItsPrompt(t *testing.T) {
 	if !w.took() || !w.took() {
 		t.Fatal("the prompt's line, notes and chips and all, not seen (or not kept)")
 	}
-	pictures := &promptWatch{path: p, off: int64(len(before)), want: echoWords("<attached_images>\n/tmp/a.png\n</attached_images>")}
+	pictures := &promptWatch{path: p, off: int64(len(before)), want: echomatch.Words("<attached_images>\n/tmp/a.png\n</attached_images>")}
 	if !pictures.took() {
 		t.Fatal("a prompt of pictures only: the message with a picture not seen")
 	}
@@ -323,16 +326,16 @@ func TestPromptWatchIgnoresToolPicturesAndRewrites(t *testing.T) {
 	_, _ = f.WriteString(`{"type":"user","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + data + `"}}]}]}}` + "\n" +
 		`{"type":"queue-operation","operation":"enqueue","timestamp":"2026-01-01T00:00:01Z","content":"[Pasted text #1 +40 lines]"}` + "\n")
 	f.Close()
-	pictures := &promptWatch{path: p, off: int64(len(before)), want: echoWords("<attached_images>\n/tmp/a.png\n</attached_images>")}
+	pictures := &promptWatch{path: p, off: int64(len(before)), want: echomatch.Words("<attached_images>\n/tmp/a.png\n</attached_images>")}
 	if pictures.took() {
 		t.Fatal("a tool result's picture or a paste counted for a prompt of pictures")
 	}
 
-	w := &promptWatch{path: p, off: int64(len(before)), want: echoWords("fix the flaky test")}
+	w := &promptWatch{path: p, off: int64(len(before)), want: echomatch.Words("fix the flaky test")}
 	if err := os.WriteFile(p, []byte(before[:len(before)/2]), 0o600); err != nil { // written anew, shorter
 		t.Fatal(err)
 	}
-	if w.took() || w.usable() {
+	if w.took() || w.Usable() {
 		t.Fatal("a transcript written anew still confirms")
 	}
 	if err := os.WriteFile(p, []byte(before+before), 0o600); err != nil { // the old prompt's line, again
@@ -345,7 +348,7 @@ func TestPromptWatchIgnoresToolPicturesAndRewrites(t *testing.T) {
 
 func TestPromptWatchReplacedFoldedDraft(t *testing.T) {
 	prompt := strings.Repeat("review the draft\n", 3)
-	w := &promptWatch{prompt: prompt, want: echoWords(prompt)}
+	w := &promptWatch{prompt: prompt, want: echomatch.Words(prompt)}
 	w.noteBox("[Pasted text #7 +2 lines]", prompt)
 	w.noteBox("[Pasted text #8 +2 lines]", prompt)
 	line := []byte(`{"type":"queue-operation","operation":"enqueue","content":"[Pasted text #8 +2 lines]"}`)
@@ -358,10 +361,10 @@ func TestLostPromptWatchOmitsQueueReceipt(t *testing.T) {
 	n, _, home, cwd := guideNode(t, true)
 	n.claudeTiming.Grace, n.claudeTiming.Window = 0, 0
 	writeTranscript(t, home, cwd, sidA, time.Now(), `{"type":"queue-operation","operation":"enqueue","content":"keep going"}`)
-	p := n.transcriptPath(sidA)
+	p := n.TranscriptPath(sidA)
 	st, _ := os.Stat(p)
 	w := &promptWatch{path: p, identity: st, seen: true, lost: true, enqueued: "keep going", enqueueRaw: "keep going"}
-	ctx, queued := withSendQueued(t.Context())
+	ctx, queued := sessionexec.WithQueuedFlag(t.Context())
 	if confirmed, err := n.afterPrompt(ctx, sidA, "w1:p1", "keep going", time.Now(), w); !confirmed || err != nil || *queued {
 		t.Fatalf("confirmed=%v err=%v queued=%v", confirmed, err, *queued)
 	}

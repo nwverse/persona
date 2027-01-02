@@ -383,3 +383,30 @@ func CompositeOneShotSuppressed(ctx context.Context) bool {
 	suppressed, _ := ctx.Value(noCompositeOneShotKey{}).(bool)
 	return suppressed
 }
+
+// IssueFacts are the machine id and logger the one-shot issuance needs.
+type IssueFacts interface {
+	HubMachineID(ctx context.Context) string
+	Logf(format string, args ...any)
+}
+
+// IssueDecision mints one human-decision one-shot grant from the selected
+// follow-up. It owns the grant id and machine projection; callers only decide
+// whether the human path is allowed and pass the selected message.
+func (b *CompositeOneShotBook) IssueDecision(ctx context.Context, p IssueFacts, todoID, origin, supervisor, decisionID string, raw *assistantwire.CompositeBotMessage) bool {
+	if raw == nil {
+		return false
+	}
+	owner := OutboundApproval{
+		ID:       "cos_" + randomHex(8),
+		Todo:     todoID,
+		Decision: decisionID,
+		Machine:  strings.TrimSpace(p.HubMachineID(ctx)),
+		Session:  strings.TrimSpace(origin),
+	}
+	if err := b.Issue(owner, supervisor, *raw); err != nil {
+		p.Logf("task %s: composite one-shot skipped: %v", todoID, err)
+		return false
+	}
+	return true
+}

@@ -222,9 +222,10 @@ func fakeEgoHome(t *testing.T, setUp, imported, stats bool, cli string) string {
 		_ = os.MkdirAll(bin, 0o700)
 		_ = os.WriteFile(filepath.Join(bin, "ego-browser"), []byte(cli), 0o755)
 	}
-	old := egoHome
+	old, oldDesktop := egoHome, consoleDesktop
 	egoHome = func() string { return home }
-	t.Cleanup(func() { egoHome = old })
+	consoleDesktop = func(context.Context) string { return "active" }
+	t.Cleanup(func() { egoHome, consoleDesktop = old, oldDesktop })
 	return home
 }
 
@@ -298,6 +299,63 @@ func runBrowserSiteGuardScript(t *testing.T, scenario, script, policy string, si
 	return text, result
 }
 
+func runBrowserReadOnlyScript(t *testing.T, script string) (string, map[string]any) {
+	t.Helper()
+	node, err := osexec.LookPath("node")
+	if err != nil {
+		t.Skip("node is needed for the browser site guard harness")
+	}
+	harness, err := filepath.Abs(filepath.Join("testdata", "browser_site_guard.mjs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "wrapped.js")
+	wrapped := browserScriptMode("agent-0123456789abcdef01234567-main", script, false, false, false, "", "",
+		"allowlist", []string{"https://allowed.example"}, scriptMode{readOnly: true})
+	if err := os.WriteFile(path, []byte(wrapped), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := osexec.Command(node, harness, path)
+	cmd.Env = append(os.Environ(), "PERSONA_BROWSER_SITE_SCENARIO=allow")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node harness: %v\n%s", err, out)
+	}
+	text, result := splitBrowserOutput(string(out))
+	if result == nil {
+		t.Fatalf("no result line:\n%s", out)
+	}
+	return text, result
+}
+
+func TestBrowserScriptReadOnlyRuntimeGate(t *testing.T) {
+	text, result := runBrowserReadOnlyScript(t, `const title = await page.title(); return { title: title, url: await page.url(), snapshot: await page.snapshot() };`)
+	value, ok := result["value"].(map[string]any)
+	if !ok || value["title"] != "Fake page" || value["url"] != "about:blank" || value["snapshot"] != "snapshot" || result["code"] != nil {
+		t.Fatalf("read-only positive result = %+v console=%q", result, text)
+	}
+	for _, script := range []string{
+		`await page.goto("https://allowed.example/"); return "ran";`,
+		`const m=['ev','aluate'].join(''); return await page[m]('1+1');`,
+		`const m='go'+'to'; await page[m]('https://allowed.example/'); return 'ran';`,
+		`await page.evaluate("() => 1"); return "ran";`,
+		`await page.reload(); return "ran";`,
+		`await page.click("@1"); return "ran";`,
+		`await page.screenshot({ path: "/tmp/pwn" }); return "ran";`,
+		`const p = await task.page("p1"); await p.screenshot({ path: "/tmp/pwn" }); return "ran";`,
+		`const fn = Reflect.get(page, 'goto'); await fn('https://allowed.example/'); return 'ran';`,
+		`const { goto } = page; await goto('https://allowed.example/'); return 'ran';`,
+		`const p = task.newPage(); return "ran";`,
+		`const l = page.locator("@1"); await l.click(); return "ran";`,
+		`await task.finish({ keep: [] }); return "ran";`,
+	} {
+		text, result := runBrowserReadOnlyScript(t, script)
+		if result["value"] == "ran" || result["code"] != "browser_read_only_denied" {
+			t.Fatalf("read-only script %q = %+v console=%q", script, result, text)
+		}
+	}
+}
+
 func TestBrowserScriptRefusesUndeclaredAndAllowsDeclaredSites(t *testing.T) {
 	text, result := runBrowserSiteGuardScript(t, "deny", `await page.goto("https://evil.example/settings"); return "should not run";`, "allowlist", []string{"https://allowed.example"})
 	if result["code"] != browsersite.CodeDenied || result["origin"] != "https://evil.example" {
@@ -307,6 +365,47 @@ func TestBrowserScriptRefusesUndeclaredAndAllowsDeclaredSites(t *testing.T) {
 	_, result = runBrowserSiteGuardScript(t, "allow", `await page.goto("https://allowed.example/path?q=1"); return "ok";`, "allowlist", []string{"https://allowed.example"})
 	if result["value"] != "ok" || result["code"] != nil {
 		t.Fatalf("allowed result = %v", result)
+	}
+}
+
+// A new task space's first tab opens on the browser's own new tab page, which no extension can declare. Only that page,
+// and only while the tab has been nowhere else, is left for about:blank; the site policy holds for everything after it.
+func TestBrowserScriptStartsFromAnUnusedNewTabPage(t *testing.T) {
+	const script = `const at = await page.url(); await page.goto("https://allowed.example/"); return at;`
+	allowed := []string{"https://allowed.example"}
+	for _, start := range []string{"chrome://newtab/", "chrome://new-tab-page/"} {
+		t.Setenv("PERSONA_BROWSER_SITE_START", start)
+		t.Setenv("PERSONA_BROWSER_SITE_VISITED", "1")
+		if _, result := runBrowserSiteGuardScript(t, "allow", script, "allowlist", allowed); result["value"] != "about:blank" || result["code"] != nil {
+			t.Errorf("%s: %v, want the script run from about:blank", start, result)
+		}
+		_, result := runBrowserSiteGuardScript(t, "allow", `await page.goto("https://evil.example/"); return "should not run";`, "allowlist", allowed)
+		if result["code"] != browsersite.CodeDenied || result["origin"] != "https://evil.example" {
+			t.Errorf("%s, then an undeclared site: %v, want it refused", start, result)
+		}
+		_, result = runBrowserSiteGuardScript(t, "redirect", `await page.goto("https://allowed.example/"); await page.waitForTimeout(150); return 1;`, "allowlist", allowed)
+		if result["code"] != browsersite.CodeDenied || result["origin"] != "https://evil.example" {
+			t.Errorf("%s, then a redirect to an undeclared site: %v, want it refused", start, result)
+		}
+	}
+	for _, tt := range []struct{ name, start, visited string }{
+		{"a used tab back on the new tab page", "chrome://new-tab-page/", "2"},
+		{"a new tab page whose history cannot be read", "chrome://new-tab-page/", "0"},
+		{"another internal page", "chrome://settings/", "1"},
+		{"a page under the new tab page's host", "chrome://new-tab-page/x", "1"},
+		{"a new tab page with a query", "chrome://newtab/?q=1", "1"},
+		{"an extension's page", "chrome-extension://abcdefghijklmnop/newtab.html", "1"},
+		{"a site named like it", "https://newtab/", "1"},
+		{"an undeclared site already open", "https://evil.example/", "1"},
+		{"a local file", "file:///tmp/newtab", "1"},
+		{"a data page", "data:text/html,newtab", "1"},
+	} {
+		t.Setenv("PERSONA_BROWSER_SITE_START", tt.start)
+		t.Setenv("PERSONA_BROWSER_SITE_VISITED", tt.visited)
+		_, result := runBrowserSiteGuardScript(t, "allow", `return "should not run";`, "allowlist", allowed)
+		if result["code"] != browsersite.CodeDenied || result["value"] != nil {
+			t.Errorf("%s (%s): %v, want it refused", tt.name, tt.start, result)
+		}
 	}
 }
 
@@ -716,7 +815,7 @@ func TestBrowserScriptLegacyHasNoSiteGuard(t *testing.T) {
 		t.Fatalf("legacy result = %v", result)
 	}
 	script := browserScript("legacy", "return 1", false, false, false, "", "", "legacy", nil)
-	if !strings.Contains(script, `__personaBrowserSiteInit("legacy", [], "legacy")`) {
+	if !strings.Contains(script, `__personaBrowserSiteInit("legacy", [], "legacy", false)`) {
 		t.Fatal("legacy policy does not reach the wrapper")
 	}
 }
@@ -1133,5 +1232,91 @@ func TestEgoTestHelpersPinDarwinWhenHostIsLinux(t *testing.T) {
 	})
 	if browserOS != "linux" {
 		t.Fatalf("browserOS after withDarwinBrowser cleanup = %q, want linux", browserOS)
+	}
+}
+
+func TestBrowserDesktopStateProbeAndFastRefusal(t *testing.T) {
+	resetProbe := func(t *testing.T) {
+		t.Helper()
+		egoProbe.mu.Lock()
+		at, ok, note := egoProbe.at, egoProbe.ok, egoProbe.note
+		egoProbe.at, egoProbe.ok, egoProbe.note = time.Time{}, false, ""
+		egoProbe.mu.Unlock()
+		t.Cleanup(func() {
+			egoProbe.mu.Lock()
+			egoProbe.at, egoProbe.ok, egoProbe.note = at, ok, note
+			egoProbe.mu.Unlock()
+		})
+	}
+	withDesktop := func(t *testing.T, state string) {
+		t.Helper()
+		old := consoleDesktop
+		consoleDesktop = func(context.Context) string { return state }
+		t.Cleanup(func() { consoleDesktop = old })
+	}
+
+	t.Run("away reports login window and skips ego probe and call", func(t *testing.T) {
+		resetProbe(t)
+		marker := filepath.Join(t.TempDir(), "ego-ran")
+		fakeEgoHome(t, true, false, false, "#!/bin/sh\necho ran > "+osproc.ShellQuote(marker)+"\nprintf 'ready 1\\n'\n")
+		fakeEgoTarget(t, "15.0", t.TempDir())
+		withDesktop(t, "away")
+
+		b := Status(t.Context())
+		if b.Desktop != "away" || b.Ready || b.Note != egoDesktopAwayMessage {
+			t.Fatalf("Status(away) = %+v", b)
+		}
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("probeEgo ran while desktop is away (stat err=%v)", err)
+		}
+		if err := openEgo(t.Context(), func(step string) { t.Fatalf("openEgo reached step %q while away", step) }); err == nil || err.Error() != egoDesktopAwayMessage {
+			t.Fatalf("openEgo(away) = %v, want %q", err, egoDesktopAwayMessage)
+		}
+		if _, err := browserCall(t.Context(), json.RawMessage(`{"session":"persona-away","script":"return 1"}`)); err == nil ||
+			!strings.Contains(err.Error(), "no one is logged in to this Mac's desktop (login window)") ||
+			!strings.Contains(err.Error(), "Screen Sharing") || strings.Contains(strings.ToLower(err.Error()), "automatic login") {
+			t.Fatalf("browserCall(away) = %v", err)
+		}
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("browserCall launched ego-browser while desktop is away (stat err=%v)", err)
+		}
+	})
+
+	for _, state := range []string{"active", "locked", ""} {
+		t.Run("allows desktop="+state, func(t *testing.T) {
+			resetProbe(t)
+			fakeEgoHome(t, true, false, false, "#!/bin/sh\ncat >/dev/null\nprintf 'ready 1\\n@@persona-browser@@{\"value\":\"ok\"}\\n'\n")
+			fakeEgoTarget(t, "15.0", t.TempDir())
+			withDesktop(t, state)
+
+			b := Status(t.Context())
+			if b.Desktop != state || !b.Ready || b.Note != "" {
+				t.Fatalf("Status(%q) = %+v, want ready with desktop=%q", state, b, state)
+			}
+			res, err := browserCall(t.Context(), json.RawMessage(`{"session":"persona-ok","script":"return 'ok'"}`))
+			if err != nil || !strings.Contains(string(res.Output), "ok") {
+				t.Fatalf("browserCall(%q) = (%+v, %v)", state, res, err)
+			}
+		})
+	}
+
+	t.Run("linux CDP leaves desktop empty", func(t *testing.T) {
+		oldOS := browserOS
+		browserOS = "linux"
+		t.Cleanup(func() { browserOS = oldOS })
+		withDesktop(t, "away")
+		t.Setenv("PERSONA_BROWSER_CDP_URL", "")
+		t.Setenv("PERSONA_BROWSER_CDP_PORT", "")
+		b := Status(t.Context())
+		if b.Desktop != "" {
+			t.Fatalf("Linux CDP Status().Desktop = %q, want empty", b.Desktop)
+		}
+	})
+}
+
+func TestBrowserScriptReadOnlyRejectsScreenshotWrite(t *testing.T) {
+	text, result := runBrowserReadOnlyScript(t, `await page.screenshot({ path: "/tmp/pwn" }); return "ran";`)
+	if result["value"] == "ran" || result["code"] != "browser_read_only_denied" {
+		t.Fatalf("read-only screenshot write = %+v console=%q", result, text)
 	}
 }

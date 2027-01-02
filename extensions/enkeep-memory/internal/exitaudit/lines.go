@@ -341,8 +341,8 @@ func (a *auditor) membersReadingFor(id string, self *entry.Entry, tops []*entry.
 	ctx.Corrections = a.corrections(id)
 	if a.useClaims {
 		ctx.MainSpaceNames = settle.NormalizeMainSpaceNames(ctx.MainSpaceNames)
-		skipRootID := ""
-		if self != nil {
+		skipRootID := strings.TrimSpace(id)
+		if self != nil && strings.TrimSpace(self.ID) != "" {
 			skipRootID = strings.TrimSpace(self.ID)
 		}
 		raw := a.buildIndependentContractMembers(tops, skipRootID)

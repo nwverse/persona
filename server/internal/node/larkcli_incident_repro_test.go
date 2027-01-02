@@ -6,6 +6,9 @@ import (
 	"os/exec"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/larkgateport"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -37,7 +40,7 @@ func TestIncidentRuntimeApproval(t *testing.T) {
 						} else {
 							cmd := exec.Command(cwd+"/lark-cli", args...)
 							if entry == "shell" {
-								cmd = exec.Command("sh", "-c", "lark-cli "+shellJoinCLI(args))
+								cmd = exec.Command("sh", "-c", "lark-cli "+larkgateport.ShellJoinCLI(args, shellQuote))
 							}
 							cmd.Dir = cwd
 							cmd.Env = append(os.Environ(), "PERSONA_TEST_LARK_SHIM=1", "PERSONA_LARK_CLI_GATE="+base, "PATH="+cwd+":"+os.Getenv("PATH"))
@@ -70,7 +73,7 @@ func TestLarkCLICodexProgrammingMode(t *testing.T) {
 		{"untrusted", "danger-full-access", proto.ModeBypass},
 		{"untrusted", "workspace-write", proto.ModeDefault},
 	} {
-		got, _ := n.currentModes(testThread, quickMeta{mode: tc.approval, sandbox: tc.sandbox})
+		got, _ := n.currentModes(testThread, metadata.FromTail(transcripttail.QuickMeta{Mode: tc.approval, Sandbox: tc.sandbox}))
 		if got != tc.want {
 			t.Errorf("%s with %s: got %q, want %q", tc.approval, tc.sandbox, got, tc.want)
 		}

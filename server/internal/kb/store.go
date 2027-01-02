@@ -6,6 +6,7 @@ package kb
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -295,6 +296,7 @@ type Store struct {
 	historyRevision         uint64
 	prompt                  atomic.Pointer[promptSnapshot]
 	readOnly                bool
+	missingAtOpen           atomic.Bool // only a read-only store may start without an archive
 	Dir                     string
 	projectList, peopleList entryIndex       // immutable rows, published under metaMu
 	entryBudget             entryIndexBudget // shared byte ceiling for both indexes
@@ -410,6 +412,21 @@ type Store struct {
 	// meta.mu, both leaves.
 	chatFactsIdx chatFactsIndex
 	sources      sourceCatalogCache
+	reads        readIndexes
+
+	// spiMu guards optional, disabled-by-default SPI hooks (spi_hooks.go). It is a leaf lock; hooks are
+	// copied under spiMu.RLock and never invoked while holding any Store lock.
+	spiMu             sync.RWMutex
+	blobCodec         BlobCodec
+	blobScope         func(kind, id, relPath string) KeyScope
+	contextBackend    ContextBackend
+	contextBackendErr func(op string, ref EntityRef, err error)
+
+	// ctxDeferMu serializes the outer-lock deferral depth and pending post-commit ContextBackend events
+	// so callbacks are never invoked while any outer Store lock (applyMu, chatMu, ingestMu, etc.) is held.
+	ctxDeferMu      sync.Mutex
+	ctxDeferDepth   int
+	ctxDeferPending []pendingContextEvent
 }
 
 // MutationVersion returns the store's monotonic write counter for cache invalidation.
@@ -443,12 +460,47 @@ func (s *Store) bumpCountsVersion() {
 
 func NewStore(dir string) (*Store, error) { return NewStoreWithEvents(dir, nil) }
 func NewStoreWithEvents(dir string, enabled func() bool) (*Store, error) {
+	return NewStoreWithOptions(dir, enabled)
+}
+
+// StoreOption configures a Store before startup recovery and read-only validation run.
+type StoreOption func(*Store)
+
+// WithBlobCodec installs an optional storage-layer envelope codec before startup recovery
+// (NewStoreWithOptions) or read-only metadata validation (OpenReadOnlyWithOptions).
+func WithBlobCodec(codec BlobCodec, scopeResolver func(kind, id, relPath string) KeyScope) StoreOption {
+	return func(s *Store) {
+		s.SetBlobCodec(codec, scopeResolver)
+	}
+}
+
+// WithContextBackend installs an optional post-commit ContextBackend before the Store is returned.
+func WithContextBackend(b ContextBackend) StoreOption {
+	return func(s *Store) {
+		s.SetContextBackend(b)
+	}
+}
+
+// WithContextBackendErrorHandler installs an optional observer for ContextBackend callback errors.
+func WithContextBackendErrorHandler(fn func(op string, ref EntityRef, err error)) StoreOption {
+	return func(s *Store) {
+		s.SetContextBackendErrorHandler(fn)
+	}
+}
+
+// NewStoreWithOptions opens a writable Store with opts applied before recording/ingest recovery runs.
+func NewStoreWithOptions(dir string, enabled func() bool, opts ...StoreOption) (*Store, error) {
 	for _, k := range []string{KindChat, KindPerson, KindProject, KindDoc, KindMeeting, KindEvent, KindRecording, KindTopic} {
 		if err := os.MkdirAll(filepath.Join(dir, k), 0o700); err != nil {
 			return nil, err
 		}
 	}
 	s := &Store{Dir: dir, RecordSourceEvents: enabled}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
 	s.configureCacheLimits()
 	if err := s.recoverRecordings(); err != nil {
 		return nil, err
@@ -581,6 +633,14 @@ func (s *Store) readMetaStrict(p string, out any) (bool, error) {
 		}
 		return false, err
 	}
+	if codec, _ := s.blobCodecConfig(); codec != nil {
+		if kind, id, file, ok := s.blobTarget(p); ok {
+			raw, err = s.openBlob(kind, id, file, raw)
+			if err != nil {
+				return false, &fs.PathError{Op: "open metadata", Path: p, Err: err}
+			}
+		}
+	}
 	if err := json.Unmarshal(raw, out); err != nil {
 		return false, &fs.PathError{Op: "decode metadata", Path: p, Err: err}
 	}
@@ -602,6 +662,15 @@ func writeJSON(p string, v any) error {
 // .json, so listings and search skip it. It does not fsync: it backs frequent small writes (metadata, judged files,
 // handles). Rewrites of archive text that holds live lines go through archiveWrite, which does.
 func writeFile(p string, data []byte) error {
+	// The 14 KB summary.md cap is enforced at every atomic write, including derived paths that do not go through
+	// saveSummary. Callers that own a model-derived summary clamp it beforehand so the write succeeds.
+	if err := checkSummaryBytes(p, data); err != nil {
+		return err
+	}
+	return writeFileRaw(p, data)
+}
+
+func writeFileRaw(p string, data []byte) error {
 	dir := filepath.Dir(p)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -660,7 +729,7 @@ func (s *Store) PutChat(c *Chat) error { return s.putEntity(KindChat, c.ID, c, &
 
 func (s *Store) Person(id string) (*Person, bool) {
 	var p Person
-	ok, err := readJSON(s.path(KindPerson, id, "meta.json"), &p)
+	ok, err := s.readCodecJSON(s.path(KindPerson, id, "meta.json"), &p)
 	if !ok || err != nil {
 		return nil, false
 	}
@@ -678,7 +747,7 @@ func (s *Store) PersonStrict(id string) (*Person, bool, error) {
 		return nil, false, fmt.Errorf("invalid person id %q", id)
 	}
 	var p Person
-	ok, err := readRegularJSONStrict(s.path(KindPerson, id, "meta.json"), &p)
+	ok, err := s.readCodecJSONStrict(s.path(KindPerson, id, "meta.json"), &p)
 	if err != nil || !ok {
 		return nil, false, err
 	}
@@ -718,18 +787,18 @@ func (s *Store) ProjectStrict(slug string) (*Project, bool, error) {
 	return &p, true, nil
 }
 
-func (s *Store) PutProject(p *Project) error {
+func (s *Store) PutProject(p *Project, callCtx ...context.Context) error {
 	if err := validateSummaryPolicy(p.SummaryPolicy); err != nil {
 		return err
 	}
 	p.Updated = time.Now().UTC()
-	return s.putEntity(KindProject, p.Slug, p, &p.Tagging, false)
+	return s.putEntityContext(callbackOrigin(callCtx), KindProject, p.Slug, p, &p.Tagging, false)
 }
 
 func (s *Store) Item(kind, id string) (*Item, bool) {
 	s.itemFullReads.Add(1)
 	var it Item
-	ok, err := readJSON(filepath.Join(s.Dir, kind, SafeID(id)+".json"), &it)
+	ok, err := s.readCodecJSON(filepath.Join(s.Dir, kind, SafeID(id)+".json"), &it)
 	if !ok || err != nil {
 		return nil, false
 	}
@@ -750,7 +819,7 @@ func (s *Store) ItemStrict(kind, id string) (*Item, bool, error) {
 		return nil, false, fmt.Errorf("invalid item %q/%q", kind, id)
 	}
 	var it Item
-	ok, err := readRegularJSONStrict(filepath.Join(s.Dir, kind, SafeID(id)+".json"), &it)
+	ok, err := s.readCodecJSONStrict(filepath.Join(s.Dir, kind, SafeID(id)+".json"), &it)
 	if err != nil || !ok {
 		return nil, false, err
 	}
@@ -781,6 +850,11 @@ func (s *Store) IDs(kind string) []string {
 }
 
 func (s *Store) entityIDs(kind string) ([]string, error) {
+	return s.cachedIDs(kind)
+}
+
+func (s *Store) scanIDs(kind string) ([]string, error) {
+	s.reads.count(directoryScan)
 	entries, err := os.ReadDir(filepath.Join(s.Dir, kind))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
@@ -804,12 +878,15 @@ func (s *Store) entityIDs(kind string) ([]string, error) {
 
 // Summary is the compressed context of a chat, person or project ("" when there is none yet).
 func (s *Store) Summary(kind, id string) string {
-	raw, _ := os.ReadFile(s.path(kind, id, "summary.md"))
+	raw, ok, err := s.readSummaryBytes(kind, id)
+	if err != nil || !ok {
+		return ""
+	}
 	return string(raw)
 }
 
-func (s *Store) PutSummary(kind, id, text string) error {
-	return s.putSummary(kind, id, text, false)
+func (s *Store) PutSummary(kind, id, text string, callCtx ...context.Context) error {
+	return s.saveSummaryContext(callbackOrigin(callCtx), kind, id, text, false, true)
 }
 
 // Match only explicit main-chat headers. A date or time alone may be part of the update.
@@ -843,7 +920,34 @@ func (s *Store) appendProjectLog(slug string, at time.Time, source, line, opID s
 	if s.readOnly {
 		return ErrReadOnly
 	}
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.metaMu.Lock()
+	target, exists, resolveErr := s.resolveLiveProjectSlug(slug)
+	if resolveErr != nil {
+		s.metaMu.Unlock()
+		return resolveErr
+	}
+	if exists && target != slug {
+		// Keyed replay crash recovery may re-enter appendProjectLog on a merged stub whose line was already
+		// durable before the merge (pendingAppendTarget). Treat that existing line as an idempotent no-op,
+		// and never append new timeline entries to a merged stub.
+		if opID != "" {
+			record := keyedProjectLogRecord(source, line, opID)
+			s.mu.Lock()
+			raw, readErr := os.ReadFile(s.path(KindProject, slug, "log.md"))
+			s.mu.Unlock()
+			if readErr == nil && hasKeyedProjectLog(raw, record) {
+				s.metaMu.Unlock()
+				return nil
+			}
+		}
+		if target == "" {
+			s.metaMu.Unlock()
+			return fmt.Errorf("project %s is merged with no live target: %w", slug, ErrNotFound)
+		}
+		slug = target
+	}
 	if err := s.checkProjectDetailWrite(slug, "log"); err != nil {
 		s.metaMu.Unlock()
 		return err
@@ -907,9 +1011,17 @@ func (s *Store) scanLog(slug string, f func(line []byte) bool) {
 	if !validProjectSlug(slug) {
 		return
 	}
+	s.enterContextDefer()
 	s.lockArchive()
 	_, _ = s.settleLogLocked(slug)
 	s.unlockArchive()
+	s.leaveContextDefer()
+	s.scanSettledLog(slug, f)
+}
+
+// scanSettledLog reads a timeline whose zone has already been settled. Callers
+// holding metaMu use it to avoid reacquiring the archive locks through scanLog.
+func (s *Store) scanSettledLog(slug string, f func(line []byte) bool) {
 	stopped := false
 	visit := func(line []byte) bool {
 		if !f(line) {
@@ -1193,6 +1305,8 @@ func (s *Store) PruneBySource(now time.Time, textDays int, attachmentDays func(s
 			s.syncIndexIfExists()
 		}
 	}()
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.chatMu.Lock()
 	defer s.chatMu.Unlock()
 	s.lockArchive()
@@ -1226,6 +1340,7 @@ func (s *Store) PruneBySource(now time.Time, textDays int, attachmentDays func(s
 		_ = s.pruneReceipts(id, textCut, zone)
 		if s.pruneChatReactionRefsLocked(id, zone) {
 			refsPruned = true
+			s.notifyContextPut(KindChat, id, nil, "", false)
 		}
 		_ = s.compactLedgerDelta(id, true)
 		entries, _ := os.ReadDir(s.path(KindChat, id, "attachments"))

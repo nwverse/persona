@@ -5,10 +5,71 @@ use serde::{Deserialize, Serialize};
 
 pub use persona_core::Item;
 pub use persona_core::continuity::Request;
+pub use persona_core::sync::{self, State as SyncState, SyncEffect, SyncInput};
 
-/// How the core is set up. The continuity slice has no timers; reserved for later independently justified domains.
+/// One hub group per runtime. Start once; close the runtime to discard it. `now` is a
+/// nondecreasing millisecond offset supplied by the host. Inspection is opt-in, not a per-frame cost.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum SyncCommand {
+    Start { features: String },
+    Step { now: u64, input: SyncInput, inspect: bool },
+}
+
+/// Start returns the fresh state and no actions. A step always returns its ordered actions, even
+/// when empty; only an inspected step includes the full post-step state (including pending tickets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncReply<S = SyncState> {
+    pub state: Option<S>,
+    pub actions: Vec<SyncEffect>,
+}
+
+/// The original zero-byte config. Existing hosts start with no disk access.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {}
+
+/// Optional creation-time alternative to `Config` followed by `AddScope` actions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreConfig {
+    pub scopes: Vec<StorageScope>,
+}
+
+impl CoreConfig {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.is_empty() {
+            Ok(Self::default())
+        } else {
+            decode(bytes)
+        }
+    }
+}
+
+/// `path` is the complete sandbox cache directory for this opaque ID, not a path derived from the ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageScope {
+    pub id: String,
+    pub path: String,
+}
+
+/// Host-owned JSON. In particular, the sessions array keeps the host's native envelopes intact.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchSnapshot {
+    pub machines_json: String,
+    pub sessions_json: String,
+    pub interactions_json: String,
+    pub assistant_json: Option<String>,
+    pub managers_json: Option<String>,
+    pub default_manager: Option<String>,
+    pub picked_json: Option<String>,
+    pub picked_manager: Option<String>,
+    pub saved_at_unix: i64,
+}
+
+/// Drained separately from chat patches. A nonzero version with no snapshot is a completed cache miss.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchPatch {
+    pub version: u64,
+    pub snapshot: Option<LaunchSnapshot>,
+}
 
 /// Into the core, through `dispatch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +108,29 @@ pub enum Action {
         chat: String,
         seq: u64,
     },
+    // Append only: the discriminants of existing actions are part of the bincode contract.
+    AddScope {
+        id: String,
+        path: String,
+    },
+    RemoveScope {
+        id: String,
+    },
+    /// `scope|machine/session`, or `machine/session` for the empty scope ID.
+    OpenChatStored {
+        chat: String,
+    },
+    SaveLaunch {
+        scope: String,
+        snapshot: LaunchSnapshot,
+    },
+    RestoreLaunch {
+        scope: String,
+    },
+    Tick {
+        now_unix: i64,
+    },
+    FlushStorage,
 }
 
 /// A chat's cached state. `items_json` is a JSON array of the hub's items.

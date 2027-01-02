@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mdp/qrterminal/v3"
+
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 

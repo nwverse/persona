@@ -1042,23 +1042,16 @@ public nonisolated struct TodoDecisionOption: Codable, Hashable, Sendable {
     public var leadsTo: String
     public var grantsExecute: Bool?
     public var executionPermission: TodoExecutionPermission?
-    /// Investigation finding IDs this option drops only on an explicit owner press.
-    public var dropsFindings: [String]?
-    /// Exact localized fallback prefixed to leads_to and appended to question for clients without structured scope
-    /// rendering.
-    public var findingDropNotice: String?
     /// The owner's explicit option confirms an external deployment or release is live; used as an owner-attested
     /// deployment proof for the delivery gate.
     public var attestsDelivery: Bool?
 
-    public init(id: TodoDecisionOptionID? = nil, label: String = "", leadsTo: String = "", grantsExecute: Bool? = nil, executionPermission: TodoExecutionPermission? = nil, dropsFindings: [String]? = nil, findingDropNotice: String? = nil, attestsDelivery: Bool? = nil) {
+    public init(id: TodoDecisionOptionID? = nil, label: String = "", leadsTo: String = "", grantsExecute: Bool? = nil, executionPermission: TodoExecutionPermission? = nil, attestsDelivery: Bool? = nil) {
         self.id = id
         self.label = label
         self.leadsTo = leadsTo
         self.grantsExecute = grantsExecute
         self.executionPermission = executionPermission
-        self.dropsFindings = dropsFindings
-        self.findingDropNotice = findingDropNotice
         self.attestsDelivery = attestsDelivery
     }
 
@@ -1068,8 +1061,6 @@ public nonisolated struct TodoDecisionOption: Codable, Hashable, Sendable {
         case leadsTo = "leads_to"
         case grantsExecute = "grants_execute"
         case executionPermission = "execution_permission"
-        case dropsFindings = "drops_findings"
-        case findingDropNotice = "finding_drop_notice"
         case attestsDelivery = "attests_delivery"
     }
 
@@ -1080,8 +1071,6 @@ public nonisolated struct TodoDecisionOption: Codable, Hashable, Sendable {
         self.leadsTo = (try? c.decodeIfPresent(String.self, forKey: .leadsTo)) ?? ""
         self.grantsExecute = try? c.decodeIfPresent(Bool.self, forKey: .grantsExecute)
         self.executionPermission = try? c.decodeIfPresent(TodoExecutionPermission.self, forKey: .executionPermission)
-        self.dropsFindings = try? c.decodeIfPresent([String].self, forKey: .dropsFindings)
-        self.findingDropNotice = try? c.decodeIfPresent(String.self, forKey: .findingDropNotice)
         self.attestsDelivery = try? c.decodeIfPresent(Bool.self, forKey: .attestsDelivery)
     }
 }
@@ -1882,11 +1871,36 @@ public nonisolated struct TodoWriteDelta: Codable, Hashable, Sendable {
     }
 }
 
+/// A recorded owner decision identifier.
+/// It encodes as the bare string.
+public nonisolated struct TodoDecisionID: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public init(_ rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
 /// The owner's explicit, round-bound confirmation that an external deployment target the hub cannot inspect is live.
 /// Written only from an owner card answer.
 public nonisolated struct TodoOwnerAttestation: Codable, Hashable, Sendable {
-    public var decisionId: String?
-    public var askId: String
+    public var decisionId: TodoDecisionID?
+    public var askId: TodoAskID
     public var optionLabel: String
     public var whyOwner: String?
     public var completionMode: String
@@ -1897,7 +1911,7 @@ public nonisolated struct TodoOwnerAttestation: Codable, Hashable, Sendable {
     public var repoRevision: Int?
     public var attestedAt: String?
 
-    public init(decisionId: String? = nil, askId: String = "", optionLabel: String = "", whyOwner: String? = nil, completionMode: String = "", gate: String = "", deliveryPrs: [String]? = nil, deliveryIssues: [String]? = nil, prHeads: [String: String]? = nil, repoRevision: Int? = nil, attestedAt: String? = nil) {
+    public init(decisionId: TodoDecisionID? = nil, askId: TodoAskID = TodoAskID(""), optionLabel: String = "", whyOwner: String? = nil, completionMode: String = "", gate: String = "", deliveryPrs: [String]? = nil, deliveryIssues: [String]? = nil, prHeads: [String: String]? = nil, repoRevision: Int? = nil, attestedAt: String? = nil) {
         self.decisionId = decisionId
         self.askId = askId
         self.optionLabel = optionLabel
@@ -1927,8 +1941,8 @@ public nonisolated struct TodoOwnerAttestation: Codable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.decisionId = try? c.decodeIfPresent(String.self, forKey: .decisionId)
-        self.askId = (try? c.decodeIfPresent(String.self, forKey: .askId)) ?? ""
+        self.decisionId = try? c.decodeIfPresent(TodoDecisionID.self, forKey: .decisionId)
+        self.askId = (try? c.decodeIfPresent(TodoAskID.self, forKey: .askId)) ?? TodoAskID("")
         self.optionLabel = (try? c.decodeIfPresent(String.self, forKey: .optionLabel)) ?? ""
         self.whyOwner = try? c.decodeIfPresent(String.self, forKey: .whyOwner)
         self.completionMode = (try? c.decodeIfPresent(String.self, forKey: .completionMode)) ?? ""

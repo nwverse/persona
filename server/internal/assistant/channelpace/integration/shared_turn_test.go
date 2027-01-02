@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
-	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -76,7 +75,7 @@ func (h *conversationHub) AppCall(_ context.Context, call assistant.AppCall) (js
 	defer h.mu.Unlock()
 	switch {
 	case call.AppID == assistant.AppChannels && call.Method == assistant.ChannelsList:
-		return json.Marshal(map[string]any{"channels": []channel.View{{ID: "examplechat", Name: "Example Chat", Kind: channel.KindIM,
+		return json.Marshal(map[string]any{"channels": []channel.View{{ID: channel.Feishu, Kind: channel.KindIM, Source: channel.SourceBuiltin, Installed: true}, {ID: "examplechat", Name: "Example Chat", Kind: channel.KindIM,
 			Source: channel.SourcePlugin, Installed: true, State: channel.StateConnected, Capabilities: channel.Capabilities{MaxText: 4000, Threads: true}}}})
 	case call.AppID == assistant.AppChannels && call.Method == assistant.ChannelsSend:
 		var p struct {
@@ -154,7 +153,7 @@ func following(t *testing.T, h *conversationHub, runs []*channel.Run) *assistant
 
 func followingOn(t *testing.T, h assistant.Hub, runs []*channel.Run) *assistant.Service {
 	t.Helper()
-	anchors := channelroute.Anchors{}.With(machine, session, assistantwire.ChannelAnchor{Contribution: "examplechat", ReplyTo: runs[0].ReplyTo, Sequence: 1})
+	anchors := channel.Anchors{}.With(machine, session, assistantwire.ChannelAnchor{Contribution: "examplechat", ReplyTo: runs[0].ReplyTo, Sequence: 1})
 	raw, err := json.Marshal(map[string]any{"runs": runs, "channel_anchor": anchors})
 	if err != nil {
 		t.Fatal(err)
@@ -389,6 +388,7 @@ func TestAFailedAskLetsTheNextRunAsk(t *testing.T) {
 // A turn that took in the app's message ends without an answer. The turn that answers the ask is the run's own: its
 // steps show on the progress card, after those from before the app's message.
 func TestTheAskedTurnShowsItsSteps(t *testing.T) {
+	skipWithoutLarkModule(t)
 	t.Parallel()
 	step := func(id, command string) []proto.Item {
 		return []proto.Item{{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: id, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"` + command + `"}`)},

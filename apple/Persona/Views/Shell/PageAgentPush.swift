@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// An Agent's chat opened from inside a page is a drill-down (#9971, #12006): it goes on top of that page with Back to

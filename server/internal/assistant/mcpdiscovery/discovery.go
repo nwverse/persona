@@ -36,13 +36,13 @@ func (c *Component) Discover(ctx context.Context, machine, session string, assis
 		c.host.GuardDeniedForDiscovery(admission, machine, session)
 	}
 	for waited := false; ; waited = true {
-		base, changed := c.host.ToolsSnapshot()
-		view := c.host.CaptureModules(c.host.DiscoveryContext(ctx, machine, session, assistant))
+		base, changed := c.toolsSnapshot()
+		view := c.captureModules(c.host.DiscoveryContext(ctx, machine, session, assistant))
 		decision := c.host.ToolVisibilityDecision(view, machine, session, true)
 		if decision.Mode == assistantwire.ToolVisibilityFailClosed {
 			return c.VisibilityFailure(view, decision)
 		}
-		language := c.host.ToolLanguage(view)
+		language, _ := c.host.Languages(view)
 		watch := since != "" && !waited && assistant && !guest && machine != "" && session != ""
 		tools, track, err := c.host.VisibleTools(view, machine, session, assistant, guest, decision, language, watch)
 		if err != nil {
@@ -71,15 +71,15 @@ func (c *Component) Discover(ctx context.Context, machine, session string, assis
 		if waited {
 			return out
 		}
-		c.host.WatchEvent("wait")
-		timer := time.NewTimer(c.host.Heartbeat())
+		c.noteWatchEvent("wait")
+		timer := time.NewTimer(c.heartbeat())
 		defer timer.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return out
 			case <-timer.C:
-				c.host.WatchEvent("heartbeat")
+				c.noteWatchEvent("heartbeat")
 			case <-track.changed:
 				if track.current == nil || !track.current() {
 					track = TrackWatch{}
@@ -95,8 +95,9 @@ func (c *Component) Discover(ctx context.Context, machine, session string, assis
 // VisibilityFailure is the answer to a discovery whose visibility policy fails closed: the error in the user's
 // language, and the decision.
 func (c *Component) VisibilityFailure(ctx context.Context, decision assistantwire.ToolVisibilityDecision) map[string]any {
+	_, lang := c.host.Languages(ctx)
 	return map[string]any{
-		"error":           i18n.T(c.host.Lang(ctx), "assistant-tool_visibility.unavailable"),
+		"error":           i18n.T(lang, "assistant-tool_visibility.unavailable"),
 		"tool_visibility": decision,
 	}
 }

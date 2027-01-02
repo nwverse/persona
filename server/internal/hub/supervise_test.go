@@ -60,7 +60,7 @@ func TestSupervisedTaskOverTheBus(t *testing.T) {
 	// The main conversation supervises its own tasks here: the background supervisor that takes them by default (#4927)
 	// is internal/assistant/supervise_background_test.go's.
 	mainSupervises := true
-	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: "main-1", Timezone: "Asia/Shanghai",
+	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: "main-1", Zone: zoneNamed("Asia/Shanghai"),
 		MainSupervisesOwnTasks: &mainSupervises}); err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func TestSupervisedTaskOverTheBus(t *testing.T) {
 		return ts[0]
 	}
 	agent := func(status, text string) {
-		box := h.byID["box"]
+		box := h.reg().MachineByID("box")
 		st := proto.StateUnread
 		if status == proto.StatusWorking {
 			st = proto.StateWorking
@@ -248,7 +248,7 @@ func TestSupervisedTaskOverTheBusUnconfirmedTranscriptReleasesHold(t *testing.T)
 	n.known["main-1"], n.items = true, []proto.Item{{Role: "user", Kind: proto.KindText, Text: "部署 hub"}}
 	box := connectTaskNode(t, h, "box")
 	mainSupervises := true
-	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: "main-1", Timezone: "Asia/Shanghai",
+	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: "main-1", Zone: zoneNamed("Asia/Shanghai"),
 		MainSupervisesOwnTasks: &mainSupervises}); err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +268,7 @@ func TestSupervisedTaskOverTheBusUnconfirmedTranscriptReleasesHold(t *testing.T)
 	eventually(t, 10*time.Second, "the agent", func() bool { s, _ := box.calls(); return len(s) == 1 })
 	eventually(t, 10*time.Second, "the link", func() bool { ts := taskTodos(h); return len(ts) == 1 && len(ts[0].Agents) == 1 })
 
-	boxMachine := h.byID["box"]
+	boxMachine := h.reg().MachineByID("box")
 	boxMachine.setSessions([]proto.Session{{SessionID: "s1", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking,
 		UpdatedAt: time.Now()}})
 	boxMachine.setSessions([]proto.Session{{SessionID: "s1", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone, State: proto.StateUnread,

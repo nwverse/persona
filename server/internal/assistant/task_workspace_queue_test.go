@@ -13,6 +13,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -66,7 +68,7 @@ func TestTaskWorkspaceSerialQueueParksWithoutNeedsYouError(t *testing.T) {
 			t.Fatalf("queued task must not emit a failure receipt: %s", feedKinds(s, "conv1"))
 		}
 		// Task card shows waiting (not failed) with the localized owner-naming reason.
-		items := []FeedItem{{ID: "plan", Kind: feedPlan, Ref: p.ID, At: time.Now()}}
+		items := []assistantwire.FeedItem{{ID: "plan", Kind: feedPlan, Ref: p.ID, At: time.Now()}}
 		cards, err := s.taskCards(ctx, items, map[string]*TaskPlan{p.ID: saved})
 		if err != nil || len(cards) != 1 || cards[0].State != "waiting" || cards[0].Reason != pt.Queue.Reason {
 			t.Fatalf("card = %+v, err=%v; want waiting with %q", cards, err, pt.Queue.Reason)
@@ -115,7 +117,7 @@ func TestTaskWorkspaceSerialQueueFIFOAcrossThreeTasksAndCancellation(t *testing.
 		if loaded2.Tasks[0].Queue != nil {
 			t.Fatalf("cancelled queued task must clear its queue entry: %+v", loaded2.Tasks[0].Queue)
 		}
-		cards2, err := s.taskCards(ctx, []FeedItem{{ID: "plan2", Kind: feedPlan, Ref: p2.ID, At: time.Now()}}, map[string]*TaskPlan{p2.ID: loaded2})
+		cards2, err := s.taskCards(ctx, []assistantwire.FeedItem{{ID: "plan2", Kind: feedPlan, Ref: p2.ID, At: time.Now()}}, map[string]*TaskPlan{p2.ID: loaded2})
 		if err != nil || len(cards2) != 1 || cards2[0].State != "cancelled" {
 			t.Fatalf("cancelled queued card = %+v, err=%v", cards2, err)
 		}
@@ -222,7 +224,7 @@ func TestTaskWorkspaceSerialQueueAfterImplicitOptInAndRequestGraph(t *testing.T)
 		}
 		s.maybeEmitTodoReady(ctx, beforeB)
 		s.supervise.mu.Lock()
-		_, readyPending := s.supervise.pending[taskBID+"|"+sigTodoReady]
+		_, readyPending := s.supervise.pending[taskBID+"|"+supervisequeue.SigTodoReady]
 		s.supervise.mu.Unlock()
 		if readyPending {
 			t.Fatal("auto-started workspace-queued task must not also emit a duplicate todo_ready supervision signal")
@@ -406,28 +408,7 @@ func TestTaskWorkspaceSerialQueueRestartDurabilityAndIdempotency(t *testing.T) {
 			}
 			mustSaveTestPlan(t, restarted, &cloned)
 		}
-		s.todos.mu.RLock()
-		restarted.todos.mu.Lock()
-		if restarted.todos.todos == nil {
-			restarted.todos.todos = map[string]*Todo{}
-		}
-		if restarted.todos.activeBySession == nil {
-			restarted.todos.activeBySession = map[[2]string]string{}
-		}
-		for id, td := range s.todos.todos {
-			cp := copyTodoLocked(td)
-			restarted.todos.todos[id] = &cp
-			if cp.DoneAt == nil {
-				for _, a := range cp.Agents {
-					if a.active() {
-						restarted.todos.activeBySession[[2]string{a.MachineID, a.SessionID}] = cp.ID
-					}
-				}
-			}
-		}
-		restarted.todos.loaded = true
-		restarted.todos.mu.Unlock()
-		s.todos.mu.RUnlock()
+		replaceTodoRowsForTest(restarted, todoRowsForTest(s))
 		setSettings(t, restarted, func(v *Settings) { v.Main = "conv1" })
 
 		if err := restarted.recoverTaskStarts(ctx, time.Now().UTC().Add(time.Second)); err != nil {
@@ -443,9 +424,7 @@ func TestTaskWorkspaceSerialQueueRestartDurabilityAndIdempotency(t *testing.T) {
 		// Owner finished during downtime (mark done directly, then trigger recovery sweeps concurrently):
 		// Q1 must start strictly once and Q2 must remain queued.
 		now := time.Now().UTC()
-		restarted.todos.mu.Lock()
-		restarted.todos.todos[owner.ID].DoneAt = &now
-		restarted.todos.mu.Unlock()
+		setDoneAtForTest(restarted, owner.ID, now)
 		var wg sync.WaitGroup
 		for range 6 {
 			wg.Go(func() { restarted.sweepAdmissionQueue(ctx) })

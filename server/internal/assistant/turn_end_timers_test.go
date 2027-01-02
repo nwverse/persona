@@ -11,6 +11,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -72,7 +75,7 @@ func TestTaskReceiptAndRetryAfterTheWindow(t *testing.T) {
 		f := newFakeHub()
 		f.sessions["box"] = nil
 		f.ownModels = true
-		f.settings = &Settings{Timezone: "Asia/Shanghai"}
+		f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 		s := newStorelessService(t, f)
 		startedTask(t, s, f)
 		const delay = time.Minute
@@ -84,7 +87,7 @@ func TestTaskReceiptAndRetryAfterTheWindow(t *testing.T) {
 		receipts := func() int { return strings.Count(feedKinds(s, "conv1"), "receipt") }
 		end := func(text string, retry bool) {
 			elapse(time.Second) // more work, after the last receipt
-			s.taskWorking(ctx, "box", "s1", startRow{})
+			s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 			done := proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone,
 				LastText: text, UpdatedAt: time.Now()}
 			f.setSessions("box", done)
@@ -94,7 +97,7 @@ func TestTaskReceiptAndRetryAfterTheWindow(t *testing.T) {
 				s.tasks.mu.Lock()
 				s.tasks.awaitingAnswer = map[SessionRef]bool{ref: true}
 				s.tasks.mu.Unlock()
-				s.setSessions("box", []proto.Session{done})
+				listRows(s, "box", []proto.Session{done})
 			}
 			synctest.Wait()
 		}

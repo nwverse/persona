@@ -7,6 +7,9 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -15,7 +18,7 @@ import (
 // fallback used by non-Claude/non-Codex runtimes whose transcript has no
 // turn_duration item. The task link carries the same runtime identity as the
 // live row, just as writeTodoAgentLink persists it in production.
-func ownerReplyCloseTask(t *testing.T, devs Devices) (*Service, *fakeHub, Todo, time.Time) {
+func ownerReplyCloseTask(t *testing.T, devs Devices) (*Service, *fakeHub, todobook.Todo, time.Time) {
 	t.Helper()
 	s, f := newQuietServiceWithOpts(t, nil, heldSuperviseTimings(), Options{Devices: devs})
 	t.Cleanup(func() { todosTold(t, s) })
@@ -25,11 +28,11 @@ func ownerReplyCloseTask(t *testing.T, devs Devices) (*Service, *fakeHub, Todo, 
 	f.mu.Unlock()
 
 	agent := todoNow(s, todo.ID).Agents[0]
-	s.todos.mu.Lock()
-	for i := range s.todos.todos[todo.ID].Agents {
-		s.todos.todos[todo.ID].Agents[i].Agent = "agy"
-	}
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) {
+		for i := range t.Agents {
+			t.Agents[i].Agent = "agy"
+		}
+	})
 
 	setStatus := func(status, state, text string) {
 		f.mu.Lock()
@@ -46,7 +49,7 @@ func ownerReplyCloseTask(t *testing.T, devs Devices) (*Service, *fakeHub, Todo, 
 		}
 	}
 	setStatus(proto.StatusWorking, proto.StateWorking, "")
-	s.taskWorking(t.Context(), agent.MachineID, agent.SessionID, startRow{})
+	s.taskWorking(t.Context(), agent.MachineID, agent.SessionID, turns.StartRow{})
 	reportCleanFindings(t, s, todo)
 	now := time.Now().UTC()
 	items := ownerDeliveryReply(ownerDeliveryInput(now, false), now)
@@ -54,8 +57,8 @@ func ownerReplyCloseTask(t *testing.T, devs Devices) (*Service, *fakeHub, Todo, 
 	ownerDeliveryHistory(f, agent.SessionID, items...)
 	setStatus(proto.StatusDone, proto.StateUnread, investigationAnswer)
 	s.taskTurnEnded(t.Context(), agent.MachineID, agent.SessionID)
-	waitFor(t, "supervisor review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
-	turn, ok := s.turnOf(t.Context(), todo.ID)
+	waitFor(t, "supervisor review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
+	turn, ok, _ := s.tasks.turns.Lookup(t.Context(), todo.ID)
 	if want := "reply:" + items[len(items)-1].ID; !ok || turn.Key != want {
 		t.Fatalf("missing reply-closed Agent turn: got %+v, want key %q", turn, want)
 	}
@@ -66,14 +69,14 @@ func ownerReplyCloseTask(t *testing.T, devs Devices) (*Service, *fakeHub, Todo, 
 // with no transcript close. Its named ledger receipt is not an exact unnamed
 // receipt, so the archived proof must not reinterpret the final reply as a new
 // runtime-independent close.
-func removeOwnerDeliveryClose(t *testing.T, s *Service, f *fakeHub, todo Todo, runtime string) {
+func removeOwnerDeliveryClose(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo, runtime string) {
 	t.Helper()
 	agent := todoNow(s, todo.ID).Agents[0]
-	s.todos.mu.Lock()
-	for i := range s.todos.todos[todo.ID].Agents {
-		s.todos.todos[todo.ID].Agents[i].Agent = runtime
-	}
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) {
+		for i := range t.Agents {
+			t.Agents[i].Agent = runtime
+		}
+	})
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	items := f.sentItems[agent.SessionID]

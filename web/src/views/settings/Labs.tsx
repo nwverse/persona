@@ -25,6 +25,7 @@ import { verifyDrawerLabsSource } from "../../lib/labs-verify-drawer";
 import { uiLabSource } from "../../lib/ui-lab-source";
 import { reviewReportLabsSource } from "../../lib/labs-review-report";
 import { sessionInsightsLabsSource } from "../../lib/labs-session-insights";
+import { extensionConversationSource } from "../../lib/labs-extension-conversation";
 import { graphNarrowLabsSource } from "../../lib/labs-graph-narrow";
 import { workflowPhaseBarsLabsSource } from "../../lib/labs-workflow-phase-bars";
 import { readableWorkRowsLabsSource } from "../../lib/labs-readable-work-rows";
@@ -32,7 +33,6 @@ import { timelineHighlightsLabsSource } from "../../lib/labs-timeline-highlights
 import { mainContextMenuLabsSource } from "../../lib/labs-main-context-menu";
 import { mainTrayExcludeDirectionsLabsSource } from "../../lib/labs-main-tray-exclude-directions";
 import { normalizeVisualAnswersDensity, visualAnswersLabsSource } from "../../lib/labs-visual-answers";
-import { healthMainChatLabsSource } from "../../lib/labs-health-main-chat";
 import { useChosenManager, useKnownDefault, useShownManager, sameManager } from "../../lib/manager-choice";
 import { resolveFeaturePlacement, settledAdvancedFeatureIds } from "../../lib/settings/feature-targets";
 import { MODEL_ROLES_FEATURE } from "../../lib/model-profiles";
@@ -48,7 +48,7 @@ import { TERMINAL_LOCAL_OUTPUT_FIELD, terminalLocalOutputLabsSource } from "../.
 import { Icon } from "../../ui/icons";
 import { Button, cx, Dialog, Loading } from "../../ui/atoms";
 import { ConfigurationForm, ConfigurationFormView, FieldMarksContext } from "./configuration/ConfigurationForm";
-import { FeatureChannelChoice, useFeatureMarks } from "./FeatureChannel";
+import { FeatureChannelChoice, useFeatureChannels, useFeatureMarks } from "./FeatureChannel";
 import { CollaborationWorkspacePreview, type CollaborationWorkspacePreviewField } from "./CollaborationWorkspacePreviews";
 import { VisualCardStylePreview, VisualDensityPreview } from "./VisualAnswerPreviews";
 import { GraphNarrowPreview } from "./GraphNarrowPreview";
@@ -388,9 +388,10 @@ function LabCards({
   newIds?: readonly LabId[];
   labCard: boolean;
 }) {
-  const healthManager = useKnownDefault();
-  const decisions = useStore(({ assistant }) =>
+  const storeDecisions = useStore(({ assistant }) =>
     assistant && (!manager || sameManager(assistant.manager, manager)) ? assistant.features : undefined);
+  const channels = useFeatureChannels(manager);
+  const decisions = channels?.features ?? storeDecisions;
   const agentsHighlightsPlacement = resolveFeaturePlacement("agents_highlights", decisions);
   const sidebarKeepPlacePlacement = resolveFeaturePlacement("sidebar_keep_place", decisions);
   const badge = (id: LabId, field: string = id) => newIds.includes(id)
@@ -407,6 +408,7 @@ function LabCards({
   );
 
   // The order here also preserves the existing full Labs dialog.
+  const discussions = useStore((state) => state.features.includes("extension_ui_conversation_v1"));
   const cards = {
     timeline_highlights: manager && form(timelineHighlightsLabsSource(manager), { fieldBadge: badge("timeline_highlights") }),
     switch_reference_handoff: manager && anchored("switch-reference-handoff-lab",
@@ -433,8 +435,6 @@ function LabCards({
     meeting_auto_join: anchored("meeting-auto-join-lab", form(meetingAutoJoin)),
     online_meetings: anchored("online-meetings-lab", form(onlineMeetings)),
     readable_work_rows: manager && anchored("readable-work-rows-lab", form(readableWorkRowsLabsSource(manager))),
-    health_main_chat: healthManager && anchored("health-main-chat-lab",
-      form(healthMainChatLabsSource(healthManager))),
     terminal_local_output: form(terminalLocalOutput, { fieldBadge: badge(TERMINAL_LOCAL_OUTPUT_LABS_ID, TERMINAL_LOCAL_OUTPUT_FIELD) }),
     sidebar_keep_place: sidebarKeepPlacePlacement.placement === "labs"
       ? targeted(sidebarKeepPlacePlacement.target?.target, form(sidebarKeepPlaceLabsSource(manager), { fieldBadge: badge("sidebar_keep_place", "keep_place") }))
@@ -443,6 +443,7 @@ function LabCards({
     kb_topic_tree: form(kbTopicTreeLabsSource(manager), { fieldBadge: badge("kb_topic_tree", "topic_tree") }),
     code_projects: form(codeProjectsLabsSource(manager), { fieldBadge: badge("code_projects", "enabled") }),
     verify_drawer: anchored("verify-drawer-lab", form(verifyDrawerLabsSource(manager), { fieldBadge: badge("verify_drawer", "enabled") })),
+    extension_conversation: discussions && form(extensionConversationSource(manager), { fieldBadge: badge("extension_conversation") }),
     side_workspace: anchored("side-workspace-lab", form(workspaceLabsSource(manager), { fieldBadge: badge("side_workspace", "enabled") })),
     review_report: anchored("review-report-lab", form(reviewReportLabsSource(manager), { fieldBadge: badge("review_report") })),
     session_insights: anchored("session-insights-lab", form(sessionInsightsLabsSource(manager), { fieldBadge: badge("session_insights") })),
@@ -464,12 +465,12 @@ function LabCards({
 
   const categoryCards: Partial<Record<V2CategoryId, readonly (keyof typeof cards)[]>> = {
     appearance: ["rpg_role_icons", "visual_answers", "readable_work_rows", "graph_narrow"],
-    "interface-layout": ["focused_directions", "sidebar_keep_place", "code_projects", "side_workspace", "task_detail_tabs", "verify_drawer"],
+    "interface-layout": ["focused_directions", "sidebar_keep_place", "code_projects", "side_workspace", "extension_conversation", "task_detail_tabs", "verify_drawer"],
     assistant: ["timeline_highlights", "switch_reference_handoff", "main_context_menu", "main_tray_exclude_directions", "session_insights", "selection_menu", "selection_autofocus", "direction_outline"],
     knowledge: ["project_workspace", "kb_topic_tree"],
     automation: ["collaboration_workspace", "covered_by_task", "review_report"],
     agents: ["agents_highlights", "terminal_local_output", "workflow_phase_bars"],
-    integrations: ["meeting_auto_join", "online_meetings", "health_main_chat"],
+    integrations: ["meeting_auto_join", "online_meetings"],
   };
   return (
     <>
@@ -515,17 +516,21 @@ function LabsVisit({ manager }: { manager: string }) {
 }
 
 export function LabsSettings({
+  manager: explicitManager,
   modules,
   trackVisit = true,
   inDialog = false,
 }: {
+  manager?: string;
   modules?: readonly LabsModule[];
   trackVisit?: boolean;
   inDialog?: boolean;
 }) {
   const chosen = useChosenManager();
   const knownDefault = useKnownDefault();
-  const manager = chosen ?? knownDefault;
+  const shown = useShownManager();
+  const manager = explicitManager ?? chosen ?? knownDefault;
+  const isLinkedOther = Boolean(explicitManager && !sameManager(explicitManager, shown));
   // The feature channel heads the page and marks each registered lab (docs/architecture/feature-channels.md).
   const marks = useFeatureMarks(manager);
   return (
@@ -535,7 +540,7 @@ export function LabsSettings({
         <div key={source.key} className="mb-6">
           <ConfigurationForm source={source} guidance={guidance} tocTitle={labTocTitle} />
         </div>
-      )) : trackVisit ? <LabsVisit key={manager} manager={manager} /> : <LabCards manager={manager} labCard={!inDialog} />}
+      )) : trackVisit && !isLinkedOther ? <LabsVisit key={manager} manager={manager} /> : <LabCards key={manager} manager={manager} labCard={!inDialog} />}
     </FieldMarksContext>
   );
 }

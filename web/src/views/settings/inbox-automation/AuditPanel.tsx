@@ -68,7 +68,7 @@ export function AuditPanel({ entries }: { entries: AuditEntry[] }) {
   return (
     <div className="flex flex-col gap-3" data-inbox-audit>
       <div className="flex items-center justify-between gap-2 px-1">
-        <h2 className="text-label font-medium text-ink-3">{t("settings-inbox-automation.audit_ring_title")}</h2>
+        <h2 className="text-body font-semibold text-ink">{t("settings-inbox-automation.audit_ring_title")}</h2>
         <span className="rounded-chip bg-inset px-2 py-0.5 text-submeta tabular-nums text-ink-2">
           {t("settings-inbox-automation.audit_ring_count", { count: entries.length })}
         </span>

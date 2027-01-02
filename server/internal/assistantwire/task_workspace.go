@@ -14,6 +14,7 @@ func init() {
 		"GET "+TaskWorkspacePath+"/capabilities",
 		"GET "+TaskWorkspacePath+"/directions",
 		"GET "+TaskWorkspacePath+"/directions/{id}",
+		"GET "+TaskWorkspacePath+"/directions/{id}/okr",
 		"POST "+TaskWorkspacePath+"/directions",
 		"PUT "+TaskWorkspacePath+"/directions/{id}/name",
 		"PUT "+TaskWorkspacePath+"/directions/{id}/notes",
@@ -40,19 +41,7 @@ func init() {
 		"GET "+TaskWorkspacePath+"/triage/window",
 		"POST "+TaskWorkspacePath+"/triage/corrections",
 		"GET "+TaskWorkspacePath+"/okr/directions/{id}",
-		"POST "+TaskWorkspacePath+"/okr/directions/{id}/cycles",
-		"PUT "+TaskWorkspacePath+"/okr/directions/{id}/controls",
-		"POST "+TaskWorkspacePath+"/okr/directions/{id}/collection/authorize",
-		"POST "+TaskWorkspacePath+"/okr/directions/{id}/collection/run",
-		"POST "+TaskWorkspacePath+"/okr/directions/{id}/observations",
-		"POST "+TaskWorkspacePath+"/okr/directions/{id}/artifacts",
-		"GET "+TaskWorkspacePath+"/okr/directions/{id}/history",
-		"GET "+TaskWorkspacePath+"/okr/directions/{id}/guidance",
-		"POST "+TaskWorkspacePath+"/okr/directions/{id}/guidance",
-		"POST "+TaskWorkspacePath+"/okr/directions/{id}/guidance/unmute",
-		"POST "+TaskWorkspacePath+"/okr/directions/{id}/proposals",
-		"POST "+TaskWorkspacePath+"/okr/directions/{id}/proposals/{proposal_id}/decide",
-		"POST "+TaskWorkspacePath+"/okr/directions/{id}/cycles/{cycle_id}/rollover",
+		"GET "+TaskWorkspacePath+"/okr/overview",
 	)
 }
 

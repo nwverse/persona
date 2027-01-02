@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"slices"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // A Mac process's executable is KERN_PROCARGS2's executable path, never its name: Paseo's supervisor renames itself
@@ -14,11 +16,11 @@ func TestDarwinExecPathIsWhatTheKernelRan(t *testing.T) {
 	binary.NativeEndian.PutUint32(data, 2)
 	data = append(data, []byte(exe+"\x00\x00\x00\x00")...)
 	data = append(data, []byte("Paseo Supervisor\x00\x00\x00\x00\x00\x00PASEO_HOME=/x\x00")...) // the title over its arguments
-	if got, err := ParseDarwinExecPath(data); err != nil || got != exe {
+	if got, err := osproc.ParseDarwinExecPath(data); err != nil || got != exe {
 		t.Fatalf("got %q %v", got, err)
 	}
 	for _, bad := range [][]byte{nil, data[:3], data[:4], append(slices.Clone(data[:4]), 0, 'x')} {
-		if got, err := ParseDarwinExecPath(bad); err == nil {
+		if got, err := osproc.ParseDarwinExecPath(bad); err == nil {
 			t.Fatalf("%q read from %q", got, bad)
 		}
 	}

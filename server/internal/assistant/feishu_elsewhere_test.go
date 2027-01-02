@@ -13,8 +13,11 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	"github.com/nwverse/persona/server/internal/assistant/task/sourcereport"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -51,10 +54,10 @@ func TestElsewhereOpensATopicAndATodo(t *testing.T) {
 		if todo.Title != "修登录崩溃" || todo.Notes != "修登录崩溃" || todo.Origin != "mask" || todo.DoneAt != nil {
 			t.Fatalf("todo %+v", todo)
 		}
-		if want := (TodoThread{Channel: channel.Feishu, ChatID: askHome, ThreadID: "omt_home", Title: todo.Title}); todo.Thread == nil || *todo.Thread != want {
+		if want := (db.TodoThread{Channel: channel.Feishu, ChatID: askHome, ThreadID: "omt_home", Title: todo.Title}); todo.Thread == nil || *todo.Thread != want {
 			t.Fatalf("thread %+v, want %+v", todo.Thread, want)
 		}
-		if want := (TodoSource{Channel: channel.Feishu, ChatID: askSrc, MessageID: "om_ask1", Handoff: "om_root1"}); todo.Source == nil || *todo.Source != want {
+		if want := (db.TodoSource{Channel: channel.Feishu, ChatID: askSrc, MessageID: "om_ask1", Handoff: "om_root1"}); todo.Source == nil || *todo.Source != want {
 			t.Fatalf("source %+v, want %+v", todo.Source, want)
 		}
 		if todo.Supervision == nil || todo.Supervision.Supervisor != "mask" {
@@ -100,7 +103,7 @@ func TestElsewhereOpensATopicAndATodo(t *testing.T) {
 		if h.machine != "server" || h.session != "mask" || !strings.Contains(h.text, "修登录崩溃") || !strings.Contains(h.text, todo.ID) {
 			t.Fatalf("handed over %+v", h)
 		}
-		runs := e.s.channelRuns(channel.Feishu)
+		runs := e.s.channels().Runs(channel.Feishu)
 		if len(runs) != 1 || runs[0].ReplyTo != "om_root1" || runs[0].Ext["chat"] != askHome || runs[0].Ext["thread"] != "omt_home" {
 			t.Fatalf("runs %+v", runs)
 		}
@@ -133,7 +136,7 @@ func TestElsewhereThroughTheHubsCall(t *testing.T) {
 	for todoCount(e.s) == 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	e.s.todos.titling.Wait()
+	e.s.tasks.titling.Wait()
 	if todo := onlyTodo(e.s); todo.Source == nil || todo.Source.MessageID != "om_ask2" {
 		t.Fatalf("todo %+v", todo)
 	}
@@ -283,7 +286,7 @@ func TestElsewhereWithNoHomeGroupIsTakenInThePrivateChat(t *testing.T) {
 		if todo.Title != "修登录崩溃" || todo.Notes != "修登录崩溃" || todo.Origin != "mask" || todo.DoneAt != nil || todo.Thread != nil {
 			t.Fatalf("todo %+v", todo)
 		}
-		if want := (TodoSource{Channel: channel.Feishu, ChatID: askSrc, MessageID: "om_nh1", Anchor: "om_dm1"}); todo.Source == nil || *todo.Source != want {
+		if want := (db.TodoSource{Channel: channel.Feishu, ChatID: askSrc, MessageID: "om_nh1", Anchor: "om_dm1"}); todo.Source == nil || *todo.Source != want {
 			t.Fatalf("source %+v, want %+v", todo.Source, want)
 		}
 		if todo.Supervision == nil || todo.Supervision.Supervisor != "mask" {
@@ -320,7 +323,7 @@ func TestElsewhereWithNoHomeGroupIsTakenInThePrivateChat(t *testing.T) {
 		if h.machine != "server" || h.session != "mask" || !strings.Contains(h.text, "修登录崩溃") || !strings.Contains(h.text, todo.ID) || !strings.Contains(h.text, "没有绑话题") {
 			t.Fatalf("handed over %+v", h)
 		}
-		runs := e.s.channelRuns(channel.Feishu)
+		runs := e.s.channels().Runs(channel.Feishu)
 		if len(runs) != 1 || runs[0].ReplyTo != "om_dm1" || runs[0].Ext["chat"] != "" || runs[0].Ext["thread"] != "" {
 			t.Fatalf("runs %+v", runs)
 		}
@@ -430,7 +433,7 @@ func TestElsewhereFailuresAreAnsweredWhereAskedAndLeaveNothing(t *testing.T) {
 		if err := database.CreateTodo(context.Background(), db.TodoRow{ID: "todo_other", Title: "x", CreatedAt: now, UpdatedAt: now}); err != nil {
 			t.Fatal(err)
 		}
-		if err := database.SetTodoThread(context.Background(), "todo_other", TodoThread{Channel: channel.Feishu, ChatID: askHome, ThreadID: "omt_home"}, now); err != nil {
+		if err := database.SetTodoThread(context.Background(), "todo_other", db.TodoThread{Channel: channel.Feishu, ChatID: askHome, ThreadID: "omt_home"}, now); err != nil {
 			t.Fatal(err)
 		}
 		e.ask(ownerAsk("om_f5", "/ai 查一下"))
@@ -934,7 +937,7 @@ func TestSourceReportIsClaimedOnce(t *testing.T) {
 	if ok, err := database.PlanTodoSourceReport(context.Background(), id, "别处说过了", time.Now(), false, onlyTodo(e.s).DoneAt); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	if _, _, _, ok, err := database.ClaimTodoSourceReport(context.Background(), id, time.Now().Add(time.Hour), sourceReportTries); err != nil || !ok {
+	if _, _, _, ok, err := database.ClaimTodoSourceReport(context.Background(), id, time.Now().Add(time.Hour), sourcereport.Tries); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
 	e.closeDone(id)
@@ -1073,11 +1076,9 @@ func TestSourceReportSkipsReopenedAndOld(t *testing.T) {
 	e2 := newAskEnv(t, nil)
 	e2.ask(ownerAsk("om_sk2", "/ai 修登录崩溃"))
 	id = onlyTodo(e2.s).ID
-	e2.s.todos.mu.Lock()
 	old := time.Now().Add(-sourceReportKeep - time.Hour)
-	e2.s.todos.todos[id].DoneAt = &old
-	e2.s.todos.mu.Unlock()
-	e2.s.sourceReportNow(id)
+	bookEditRow(e2.s, id, func(t *todobook.Todo) { t.DoneAt = &old })
+	e2.s.sourceReportStep(id, false)
 	e2.s.sweepSourceReports()
 	e2.clock.advance(time.Hour)
 	if got := reportsTo(e2.f, askSrc, "om_sk2"); len(got) != 0 || len(e2.notices()) != 0 {
@@ -1113,9 +1114,8 @@ func TestSourceReportLoopFindsALostTimer(t *testing.T) {
 	e.clock.mu.Lock()
 	e.clock.timers = nil // lost
 	e.clock.mu.Unlock()
-	e.s.todos.reportMu.Lock()
-	e.s.todos.reporting = nil
-	e.s.todos.reportMu.Unlock()
+	// A restarted process starts with an empty report owner; the lost timer is rediscovered by the real loop.
+	restartBookKeepingRowsForTest(e.s)
 	old := sourceReportEvery
 	sourceReportEvery = 10 * time.Millisecond
 	defer func() { sourceReportEvery = old }()

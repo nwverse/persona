@@ -56,17 +56,8 @@ func TestCountDirectionTurns(t *testing.T) {
 	}
 }
 
-func TestResolveLaunchPermissionModeAndListParams(t *testing.T) {
+func TestA2AListParams(t *testing.T) {
 	sentinel := errors.New("invalid")
-	if got, err := ResolveLaunchPermissionMode("plan", false, "", "s1", "", sentinel); err != nil || got != "plan" {
-		t.Fatalf("plan mode = (%q, %v), want (plan, nil)", got, err)
-	}
-	if _, err := ResolveLaunchPermissionMode("bypassPermissions", true, "s1", "s1", "prompting", sentinel); !errors.Is(err, sentinel) {
-		t.Fatalf("prompting requesting bypass = %v, want invalid", err)
-	}
-	if got, err := ResolveLaunchPermissionMode("bypassPermissions", true, "s1", "s1", "bypass", sentinel); err != nil || got != "bypassPermissions" {
-		t.Fatalf("bypass requesting bypass = (%q, %v), want (bypassPermissions, nil)", got, err)
-	}
 	if limit, state, err := ParseA2AListParams(0, "", "TASK_STATE_WORKING", sentinel); err != nil || limit != 50 || state != "working" {
 		t.Fatalf("ParseA2AListParams = (%d, %q, %v), want (50, working, nil)", limit, state, err)
 	}

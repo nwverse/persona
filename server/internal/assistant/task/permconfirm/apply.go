@@ -175,14 +175,20 @@ func ApplyConfirmedTask(
 }
 
 // BindGrantFields writes a verified execution decision grant onto task fields.
+// A grant recorded from a read-only role keeps the writable role a continuation chose; every other grant pins the
+// recorded role.
 func BindGrantFields(
 	grant db.TodoDecisionRow,
+	readonlyGrant bool,
 	machine, machinePolicy, tier, launcher, execDecisionID, permSource, permission *string,
 	callerPermission **string,
 	readonlyApproved, preservePermission *bool,
 	fixedMachine string,
 ) {
-	*machine, *machinePolicy, *tier = grant.SourceMachine, fixedMachine, grant.ExecutionRole
+	*machine, *machinePolicy = grant.SourceMachine, fixedMachine
+	if !readonlyGrant {
+		*tier = grant.ExecutionRole
+	}
 	if *tier == "" {
 		*launcher = grant.ExecutionLauncher
 	}
@@ -221,7 +227,7 @@ func ConfirmPlanTasks[T any](
 	setExcluded func(int),
 	markDeferred func(*T, bool),
 	prepareStage func(int, *T, assistantwire.RolePipelineStage),
-	applyConfirmed func(*T, assistantwire.TaskPermissionPreview),
+	applyConfirmed func(t *T, fresh assistantwire.TaskPermissionPreview, readingStage bool),
 ) error {
 	_ = ctx
 	w := review.review
@@ -244,10 +250,11 @@ func ConfirmPlanTasks[T any](
 			continue
 		}
 		if !isSkipped(t) && !slices.Contains(skipIndices, i) {
-			if stage, ok := review.InitialStage(i); ok {
+			stage, ok := review.InitialStage(i)
+			if ok {
 				prepareStage(i, t, stage)
 			}
-			applyConfirmed(t, fresh)
+			applyConfirmed(t, fresh, ok && stage.ReadOnly)
 		}
 	}
 	return nil

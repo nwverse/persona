@@ -13,6 +13,8 @@ import {
   taskDetailToTodoRow,
   taskDomainBackboneEnabled,
   taskSummaryToTodo,
+  waitingCardRows,
+  withLinkedAgents,
 } from "./todo-domain-wire";
 import { splitTodoPatchByDomain } from "./todo-patch-split";
 import { failedToStart, todoStatus } from "./todos";
@@ -399,5 +401,112 @@ describe("task freshness wire", () => {
     } as unknown as TaskDetailRow);
     expect(detail?.freshness).toBe("recheck");
     expect(detail?.freshness_reason).toBe("needs_recheck_age");
+  });
+});
+
+describe("multi-manager same-ID isolation", () => {
+  it("keeps same-ID Core tasks distinct across managers through waitingCardRows, enrichDomainTaskRows, and mergeDomainTodoRows", () => {
+    const sA = summary({
+      id: "dup" as TaskSummary["id"],
+      manager: "mgr-a" as TaskSummary["manager"],
+      phase: "needs_you",
+      ask_pending: true,
+      updated_at: "2026-12-30T10:00:00Z",
+    });
+    const sB = summary({
+      id: "dup" as TaskSummary["id"],
+      manager: "mgr-b" as TaskSummary["manager"],
+      phase: "needs_you",
+      ask_pending: true,
+      updated_at: "2026-12-30T11:00:00Z",
+    });
+    const cards = [
+      {
+        id: "dup",
+        manager: "mgr-a",
+        version: "va",
+        task: { ...sA, notes: "A notes", ask: { asked_at: "2026-12-30T10:00:00Z", question: "From A" } } as unknown as TaskDetailRow,
+      },
+      {
+        id: "dup",
+        manager: "mgr-b",
+        version: "vb",
+        task: { ...sB, notes: "B notes", ask: { asked_at: "2026-12-30T11:00:00Z", question: "From B" } } as unknown as TaskDetailRow,
+      },
+    ];
+    const details = waitingCardRows([sA, sB], cards);
+    const enriched = enrichDomainTaskRows([sA, sB], details);
+    expect(enriched).toHaveLength(2);
+    expect(enriched[0].manager).toBe("mgr-a");
+    expect(enriched[0].ask?.question).toBe("From A");
+    expect(enriched[1].manager).toBe("mgr-b");
+    expect(enriched[1].ask?.question).toBe("From B");
+
+    const merged = mergeDomainTodoRows(enriched, [
+      personalItemToTodo({ id: "dup", title: "Personal dup", created_at: "2026-12-30T09:00:00Z", updated_at: "2026-12-30T09:00:00Z" }),
+      personalItemToTodo({ id: "p-only", title: "Personal only", created_at: "2026-12-30T09:00:00Z", updated_at: "2026-12-30T09:00:00Z" }),
+    ]);
+    expect(merged.map((r) => `${r.manager ?? ""}:${r.id}`)).toEqual(["mgr-a:dup", "mgr-b:dup", ":p-only"]);
+  });
+});
+
+describe("taskSummaryToTodo with planning", () => {
+  it("flattens planning fields and preserves non-empty planning agents", () => {
+    const row = taskSummaryToTodo(summary({
+      planning: {
+        notes: "Your words: Ship cleanly",
+        after: ["todo_prev" as TaskSummary["id"]],
+        prerequisite_blockers: ["todo_prev" as never],
+        require_accepted_after: true,
+        dependencies_complete: true,
+        start_error: "launcher timeout",
+        due_date: "2026-12-31",
+        agents: [{
+          machine_id: "mac" as never,
+          session_id: "s1" as never,
+          title: "Prior agent",
+          cwd: "/repo",
+          linked_at: "2026-12-01T00:00:00Z",
+          released_at: "2026-12-01T01:00:00Z",
+        }],
+      },
+    }));
+    expect(row).toMatchObject({
+      notes: "Your words: Ship cleanly",
+      after: ["todo_prev"],
+      prerequisite_blockers: ["todo_prev"],
+      require_accepted_after: true,
+      start_error: "launcher timeout",
+      due_date: "2026-12-31",
+    });
+    expect(row.agents).toHaveLength(1);
+    expect(row.agents?.[0].released_at).toBe("2026-12-01T01:00:00Z");
+  });
+
+  it("leaves agents undefined when planning.agents is empty so withLinkedAgents attaches live sessions", () => {
+    const row = taskSummaryToTodo(summary({
+      id: "todo_live" as TaskSummary["id"],
+      planning: {
+        notes: "",
+        after: [],
+        prerequisite_blockers: [],
+        require_accepted_after: false,
+        dependencies_complete: true,
+        agents: [],
+      },
+    }));
+    expect(row.agents).toBeUndefined();
+    const linked = withLinkedAgents([row], [{
+      machine_id: "mac",
+      session_id: "s_live",
+      manager: "m1",
+      todo: { id: "todo_live", title: "Live" },
+      started_at: "2026-12-01T00:00:00Z",
+      title: "Live worker",
+      cwd: "/repo",
+      agent: "claude",
+    }]);
+    expect(linked[0].agents).toHaveLength(1);
+    expect(linked[0].agents?.[0].session_id).toBe("s_live");
   });
 });

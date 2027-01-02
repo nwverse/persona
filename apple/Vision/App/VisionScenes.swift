@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// A conversation in a window of its own (docs/apple/mac.md「Separate chat windows」, the same idea on Apple Vision Pro):

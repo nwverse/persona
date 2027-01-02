@@ -14,7 +14,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -37,13 +39,13 @@ func seedHandoffTargets(t *testing.T, s *Service, f *fakeHub, includeProcessing 
 		{SessionID: "agent-1", Assistant: false, Title: "Coding agent", Status: proto.StatusIdle},
 	}
 	if includeProcessing {
-		sess = append([]proto.Session{{SessionID: "s1", Assistant: true, Origin: OriginInbox, Status: proto.StatusWorking}}, sess...)
+		sess = append([]proto.Session{{SessionID: "s1", Assistant: true, Origin: conversationhistory.OriginInbox, Status: proto.StatusWorking}}, sess...)
 	}
 	f.setSessions("server", sess...)
 	if _, err := s.archive().Set(context.Background(), "server", "lead-arch", true, titleByUser); err != nil {
 		t.Fatalf("archive lead-arch: %v", err)
 	}
-	putTodo(s, Todo{ID: "todo_1", Title: "Fix login crash", Origin: "task-chat-1"})
+	putTodo(s, todobook.Todo{ID: "todo_1", Title: "Fix login crash", Origin: "task-chat-1"})
 }
 
 func handoffSuggestHub(t *testing.T) (*inboxHub, *extensionLark, *record.InboxItem) {
@@ -81,10 +83,10 @@ func TestInboxSuggestHandoffEligibleTargetsWaitForConfirmation(t *testing.T) {
 			h.Service.inbox.Hold()
 			l, handoffs, last := it.Listed(), len(it.Handoffs), it.Chain[len(it.Chain)-1]
 			h.Service.inbox.Release()
-			if handoffs != 0 || l.Suggestion == nil || l.Suggestion.Kind != SuggestHandoff || l.Suggestion.MachineID != "server" ||
+			if handoffs != 0 || l.Suggestion == nil || l.Suggestion.Kind != record.SuggestHandoff || l.Suggestion.MachineID != "server" ||
 				l.Suggestion.SessionID != tc.session || l.Suggestion.TargetTitle != tc.wantTitle || l.Suggestion.Text != "Follow up with the customer" ||
-				l.Suggestion.Conversation != nil || l.Status != StatusAction || l.Now != NowConfirmHandoff ||
-				last.Kind != ChainHandling || last.Text != tc.wantChain || last.Link == nil || last.Link.SessionID != "s1" {
+				l.Suggestion.Conversation != nil || l.Status != record.StatusAction || l.Now != record.NowConfirmHandoff ||
+				last.Kind != record.ChainHandling || last.Text != tc.wantChain || last.Link == nil || last.Link.SessionID != "s1" {
 				t.Fatalf("listed=%+v handoffs=%d last=%+v", l, handoffs, last)
 			}
 		})
@@ -133,7 +135,7 @@ func TestInboxSuggestHandoffRefusesIneligibleTargets(t *testing.T) {
 		})
 	}
 	h.Service.inbox.Hold()
-	it.Handoffs = []InboxHandoff{{MachineID: "server", SessionID: "m1", At: time.Now().UTC()}}
+	it.Handoffs = []assistantwire.InboxHandoff{{MachineID: "server", SessionID: "m1", At: time.Now().UTC()}}
 	h.Service.inbox.Release()
 	if _, err := mainSuggest(h, "m1", `{"item":"lark:f1:100","kind":"handoff","machine":"server","session":"lead-1","text":"Pass on"}`); err == nil || !strings.Contains(err.Error(), "processes the item") {
 		t.Fatalf("handed-off conversation proposing handoff: %v", err)
@@ -142,7 +144,7 @@ func TestInboxSuggestHandoffRefusesIneligibleTargets(t *testing.T) {
 	it.Handoffs = nil
 	h.Service.inbox.Release()
 	doneAt := time.Now().UTC()
-	putTodo(h.Service, Todo{ID: "todo_1", Title: "Fix login crash", Origin: "task-chat-1", DoneAt: &doneAt})
+	putTodo(h.Service, todobook.Todo{ID: "todo_1", Title: "Fix login crash", Origin: "task-chat-1", DoneAt: &doneAt})
 	if _, err := suggestTool(t, h, `{"kind":"handoff","machine":"server","session":"task-chat-1","text":"Still about login"}`); err == nil || !strings.Contains(err.Error(), "not an eligible handoff target") {
 		t.Fatalf("closed task conversation: %v", err)
 	}
@@ -189,10 +191,10 @@ func TestInboxSuggestHandoffConfirmDeliversAndAllowsWriteBack(t *testing.T) {
 			var handedEntry, confirmedEntry *record.InboxChainEntry
 			for i := range it.Chain {
 				e := &it.Chain[i]
-				if e.Kind == ChainConfirmed {
+				if e.Kind == record.ChainConfirmed {
 					confirmedEntry = e
 				}
-				if e.Kind == ChainHandling && e.Link != nil && e.Link.SessionID == tc.session {
+				if e.Kind == record.ChainHandling && e.Link != nil && e.Link.SessionID == tc.session {
 					handedEntry = e
 				}
 			}
@@ -252,8 +254,8 @@ func TestInboxSuggestHandoffConfirmFailsIfTargetArchivedOrSendFails(t *testing.T
 		}
 		h.Service.inbox.Hold()
 		defer h.Service.inbox.Release()
-		if len(it.Handoffs) != 0 || it.Handling.State != HandlingFailed || chainKindCount(it, ChainConfirmed) != 0 {
-			t.Fatalf("handoffs=%d handling=%q confirmed=%d", len(it.Handoffs), it.Handling.State, chainKindCount(it, ChainConfirmed))
+		if len(it.Handoffs) != 0 || it.Handling.State != record.HandlingFailed || chainKindCount(it, record.ChainConfirmed) != 0 {
+			t.Fatalf("handoffs=%d handling=%q confirmed=%d", len(it.Handoffs), it.Handling.State, chainKindCount(it, record.ChainConfirmed))
 		}
 	})
 	t.Run("send failure records no handoff", func(t *testing.T) {
@@ -270,8 +272,8 @@ func TestInboxSuggestHandoffConfirmFailsIfTargetArchivedOrSendFails(t *testing.T
 		}
 		h.Service.inbox.Hold()
 		defer h.Service.inbox.Release()
-		if len(it.Handoffs) != 0 || it.Handling.State != HandlingFailed || chainKindCount(it, ChainConfirmed) != 1 {
-			t.Fatalf("handoffs=%d handling=%q confirmed=%d", len(it.Handoffs), it.Handling.State, chainKindCount(it, ChainConfirmed))
+		if len(it.Handoffs) != 0 || it.Handling.State != record.HandlingFailed || chainKindCount(it, record.ChainConfirmed) != 1 {
+			t.Fatalf("handoffs=%d handling=%q confirmed=%d", len(it.Handoffs), it.Handling.State, chainKindCount(it, record.ChainConfirmed))
 		}
 	})
 }
@@ -313,9 +315,9 @@ func TestInboxSuggestHandoffRecoverableFailurePreservesCardAndRetries(t *testing
 				t.Fatalf("GET inbox after recovery: %d", w.Code)
 			}
 			h.Service.inbox.Hold()
-			sug, state, confirmed, failed, hs := it.Suggestion, it.Handling.State, chainKindCount(it, ChainConfirmed), chainKindCount(it, ChainFailed), len(it.Handoffs)
+			sug, state, confirmed, failed, hs := it.Suggestion, it.Handling.State, chainKindCount(it, record.ChainConfirmed), chainKindCount(it, record.ChainFailed), len(it.Handoffs)
 			h.Service.inbox.Release()
-			if sug == nil || sug.Version != 1 || state == HandlingFailed || confirmed != 0 || failed != 0 || hs != 0 {
+			if sug == nil || sug.Version != 1 || state == record.HandlingFailed || confirmed != 0 || failed != 0 || hs != 0 {
 				t.Fatalf("after %s: sug=%+v state=%q confirmed=%d failed=%d handoffs=%d", tc.name, sug, state, confirmed, failed, hs)
 			}
 			// Clearing the transient refusal lets the exact same card succeed cleanly with one ChainConfirmed.
@@ -326,7 +328,7 @@ func TestInboxSuggestHandoffRecoverableFailurePreservesCardAndRetries(t *testing
 				t.Fatalf("retry after %s: %d %v", tc.name, code, res)
 			}
 			h.Service.inbox.Hold()
-			confirmed, hs = chainKindCount(it, ChainConfirmed), len(it.Handoffs)
+			confirmed, hs = chainKindCount(it, record.ChainConfirmed), len(it.Handoffs)
 			h.Service.inbox.Release()
 			if confirmed != 1 || hs != 1 {
 				t.Fatalf("after retry: confirmed=%d handoffs=%d", confirmed, hs)
@@ -387,9 +389,9 @@ func TestInboxSuggestHandoffPermanentOrInDoubtFailures(t *testing.T) {
 				t.Fatalf("%s: %d %v", tc.name, code, out)
 			}
 			h.Service.inbox.Hold()
-			state, confirmed, hs := it.Handling.State, chainKindCount(it, ChainConfirmed), len(it.Handoffs)
+			state, confirmed, hs := it.Handling.State, chainKindCount(it, record.ChainConfirmed), len(it.Handoffs)
 			h.Service.inbox.Release()
-			if state != HandlingFailed || confirmed != tc.wantConfirmed || hs != 0 {
+			if state != record.HandlingFailed || confirmed != tc.wantConfirmed || hs != 0 {
 				t.Fatalf("%s: state=%q confirmed=%d handoffs=%d", tc.name, state, confirmed, hs)
 			}
 		})
@@ -399,10 +401,7 @@ func TestInboxSuggestHandoffPermanentOrInDoubtFailures(t *testing.T) {
 func TestInboxProcessingConversationCannotDelegateDirectly(t *testing.T) {
 	h, _, it := handoffSuggestHub(t)
 	ctx := context.Background()
-	h.Service.origins.mu.Lock()
-	h.Service.origins.loaded = true
-	h.Service.origins.m = map[string]*convOrigin{"s1": {MachineID: "server", Origin: OriginInbox, Ref: it.ID, At: time.Now().UTC()}}
-	h.Service.origins.mu.Unlock()
+	storeOrigin(t, h.Service, "s1", map[string]any{"machine_id": "server", "origin": conversationhistory.OriginInbox, "ref": it.ID, "at": time.Now().UTC()})
 	for _, denied := range []string{"conversation_send", "agent_start", "schedule_followup", "schedule_routine"} {
 		res := h.Service.tool(ctx, ToolCall{MachineID: "server", SessionID: "s1", Name: denied, Arguments: json.RawMessage(`{}`)})
 		if !res.IsError || !strings.Contains(res.Content[0].Text, "inbox_suggest") {
@@ -451,7 +450,7 @@ func TestInboxHandoffTargetUsesTransferredTaskSupervisor(t *testing.T) {
 	h.f.mu.Lock()
 	h.f.sessions["server"] = append(h.f.sessions["server"], proto.Session{SessionID: "sup-chat-2", Assistant: true, Title: "Transferred owner", Status: proto.StatusIdle})
 	h.f.mu.Unlock()
-	putTodo(h.Service, Todo{ID: "todo_1", Title: "Fix login crash", Origin: "task-chat-1", Supervision: &Supervision{Supervisor: "sup-chat-2", SupervisorSource: "transfer"}})
+	putTodo(h.Service, todobook.Todo{ID: "todo_1", Title: "Fix login crash", Origin: "task-chat-1", Supervision: &todobook.Supervision{Supervisor: "sup-chat-2", SupervisorSource: "transfer"}})
 	var sessions []string
 	for _, tgt := range h.Service.inboxPromptHandoffTargets(context.Background(), "todo_1") {
 		sessions = append(sessions, tgt.Role+":"+tgt.Session)
@@ -485,7 +484,7 @@ func TestInboxSuggestHandoffSurvivesReload(t *testing.T) {
 	h.Service.inbox.Hold()
 	reloaded := h.Service.inbox.look().Items()[it.ID]
 	h.Service.inbox.Release()
-	if reloaded == nil || reloaded.Suggestion == nil || reloaded.Suggestion.Kind != SuggestHandoff || reloaded.Suggestion.MachineID != "server" ||
+	if reloaded == nil || reloaded.Suggestion == nil || reloaded.Suggestion.Kind != record.SuggestHandoff || reloaded.Suggestion.MachineID != "server" ||
 		reloaded.Suggestion.SessionID != "lead-1" || reloaded.Suggestion.TargetTitle != "Release Ops" || reloaded.Suggestion.Text != "Keep across restart" {
 		t.Fatalf("reloaded suggestion = %+v", reloaded)
 	}

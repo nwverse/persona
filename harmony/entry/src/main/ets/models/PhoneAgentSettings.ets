@@ -18,6 +18,34 @@ import {
   type UnifiedPermissionTierState,
   verifyUnifiedPermissionTierEcho
 } from '../core/UnifiedPermissionTier';
+import {
+  buildPermissionPolicyPresetPayload,
+  buildPermissionPolicyReconfirmPayload,
+  buildPermissionPolicyWritePayload,
+  decodePermissionPolicyState,
+  draftFromPermissionState,
+  isPermissionPolicyConfirmationRequiredError,
+  permissionPolicyDraftDirty,
+  permissionPolicyDraftEscalates,
+  selectPermissionPresetInDraft,
+  setDraftAutomationTier,
+  setDraftConfirmHighRisk,
+  setDraftCredentialTier,
+  setDraftExternalTier,
+  setDraftPersonalTier,
+  setDraftWorkspaceTier,
+  verifyPermissionPolicyEcho,
+  type AutomationTier,
+  type CredentialSubDomain,
+  type CredentialTier,
+  type ExternalTriggerTier,
+  type OutwardSubDomain,
+  type PermissionPolicyDraft,
+  type PermissionPolicyState,
+  type PersonalTier,
+  type SelectablePermissionPreset,
+  type WorkspaceTier
+} from '../core/PermissionPolicy';
 
 const MACHINE_PAGES: Record<string,string> = {
   'phone_agent_folders':'agent-dirs/hidden', 'phone_claude_config':'claude-settings',
@@ -80,6 +108,11 @@ export class PhoneAgentSettings {
   @Trace savingAgentPermissions:boolean = false;
   @Trace agentPermissionsNotice:string = '';
   @Trace fullAccessConfirmationRequired:boolean = false;
+  @Trace permissionPolicyDraft:PermissionPolicyDraft = draftFromPermissionState(decodePermissionPolicyState({}));
+  @Trace permissionPolicySaving:boolean = false;
+  @Trace permissionPolicyNotice:string = '';
+  @Trace permissionPolicyConfirmationRequired:boolean = false;
+  private pendingPermissionPolicyPayload:Record<string,Object> | null = null;
   private model?:ClientModel;
   private scope:string = '';
   private generation:number = -1;
@@ -121,6 +154,9 @@ export class PhoneAgentSettings {
     this.agentDefaultPurpose = {}; this.modelRolesView = {}; this.modelConfigPermissionTier = '';
     this.permissionsLoaded = false; this.savingAgentPermissions = false; this.agentPermissionsNotice = '';
     this.fullAccessConfirmationRequired = false;
+    this.permissionPolicyDraft = draftFromPermissionState(decodePermissionPolicyState({}));
+    this.permissionPolicySaving = false; this.permissionPolicyNotice = '';
+    this.permissionPolicyConfirmationRequired = false; this.pendingPermissionPolicyPayload = null;
     this.loading = false; this.saving = false;
   }
 
@@ -276,6 +312,7 @@ export class PhoneAgentSettings {
           this.data={};this.error='request_updated';
         }
         else this.data = result;
+        this.resetPermissionPolicyDraft();
       }
     } catch (_) { if (this.current(serial)) this.error='failed'; }
     finally {
@@ -353,6 +390,189 @@ export class PhoneAgentSettings {
       if (this.savingSerial === serial) {
         this.savingSerial = 0;
         this.saving = false;
+      }
+    }
+  }
+
+  permissionPolicyState():PermissionPolicyState {
+    return decodePermissionPolicyState(this.data);
+  }
+
+  private resetPermissionPolicyDraft():void {
+    this.permissionPolicyDraft = draftFromPermissionState(this.permissionPolicyState());
+    this.permissionPolicyNotice = '';
+    this.clearPermissionPolicyConfirmation();
+  }
+
+  private clearPermissionPolicyConfirmation():void {
+    this.permissionPolicyConfirmationRequired = false;
+    this.pendingPermissionPolicyPayload = null;
+  }
+
+  permissionPolicyDirty():boolean {
+    return permissionPolicyDraftDirty(this.permissionPolicyState(), this.permissionPolicyDraft);
+  }
+
+  permissionPolicyEscalationRequired():boolean {
+    return permissionPolicyDraftEscalates(this.permissionPolicyState(), this.permissionPolicyDraft);
+  }
+
+  selectPermissionPolicyPreset(preset:SelectablePermissionPreset):void {
+    this.permissionPolicyDraft = selectPermissionPresetInDraft(this.permissionPolicyDraft, preset);
+    this.clearPermissionPolicyConfirmation();
+    this.permissionPolicyNotice = '';
+  }
+
+  setPermissionPolicyWorkspaceTier(tier:WorkspaceTier):void {
+    this.permissionPolicyDraft = setDraftWorkspaceTier(this.permissionPolicyDraft, tier);
+    this.clearPermissionPolicyConfirmation();
+    this.permissionPolicyNotice = '';
+  }
+
+  setPermissionPolicyConfirmHighRisk(enabled:boolean):void {
+    this.permissionPolicyDraft = setDraftConfirmHighRisk(this.permissionPolicyDraft, enabled);
+    this.clearPermissionPolicyConfirmation();
+    this.permissionPolicyNotice = '';
+  }
+
+  setPermissionPolicyPersonalTier(domain:OutwardSubDomain, tier:PersonalTier):void {
+    this.permissionPolicyDraft = setDraftPersonalTier(this.permissionPolicyDraft, domain, tier);
+    this.clearPermissionPolicyConfirmation();
+    this.permissionPolicyNotice = '';
+  }
+
+  setPermissionPolicyCredentialTier(domain:CredentialSubDomain, tier:CredentialTier):void {
+    this.permissionPolicyDraft = setDraftCredentialTier(this.permissionPolicyDraft, domain, tier);
+    this.clearPermissionPolicyConfirmation();
+    this.permissionPolicyNotice = '';
+  }
+
+  setPermissionPolicyAutomationTier(tier:AutomationTier):void {
+    this.permissionPolicyDraft = setDraftAutomationTier(this.permissionPolicyDraft, tier);
+    this.clearPermissionPolicyConfirmation();
+    this.permissionPolicyNotice = '';
+  }
+
+  setPermissionPolicyExternalTier(tier:ExternalTriggerTier):void {
+    this.permissionPolicyDraft = setDraftExternalTier(this.permissionPolicyDraft, tier);
+    this.clearPermissionPolicyConfirmation();
+    this.permissionPolicyNotice = '';
+  }
+
+  discardPermissionPolicyDraft():void {
+    this.permissionPolicyDraft = draftFromPermissionState(this.permissionPolicyState());
+    this.permissionPolicyNotice = '';
+    this.clearPermissionPolicyConfirmation();
+  }
+
+  cancelPermissionPolicyConfirmation():void {
+    this.clearPermissionPolicyConfirmation();
+    if (this.permissionPolicyNotice === 'permission_policy_confirm_required') this.permissionPolicyNotice = '';
+  }
+
+  private canWritePermissionPolicy():boolean {
+    const model = this.model;
+    return !!model?.connected && this.current(this.serial) && this.page === 'phone_default_permissions' &&
+      !this.loading && !this.saving && !this.permissionPolicySaving && !this.error && !Wire.bool(this.data, 'read_only');
+  }
+
+  /**
+   * Saves the unsaved 3+1 draft. Escalating drafts require explicit confirmation first; the
+   * draft is never marked saved until the server echoes the authoritative `permission_policy`.
+   */
+  async savePermissionPolicy(confirmEscalation:boolean = false):Promise<boolean> {
+    if (!this.canWritePermissionPolicy()) return false;
+    const state = this.permissionPolicyState();
+    if (!state.available) return false;
+    const payload = buildPermissionPolicyWritePayload(state, this.permissionPolicyDraft);
+    if (!payload) return !permissionPolicyDraftDirty(state, this.permissionPolicyDraft);
+    const escalates = permissionPolicyDraftEscalates(state, this.permissionPolicyDraft);
+    if (escalates && !confirmEscalation) {
+      this.pendingPermissionPolicyPayload = payload;
+      this.permissionPolicyConfirmationRequired = true;
+      this.permissionPolicyNotice = 'permission_policy_confirm_required';
+      return false;
+    }
+    return await this.writePermissionPolicyPayload(payload, confirmEscalation);
+  }
+
+  /** 1-click migration banner actions: re-confirm the projected policy or downgrade to Strict control. */
+  async applyPermissionPolicyMigrationAction(action:'reconfirm' | 'strict_control'):Promise<boolean> {
+    if (!this.canWritePermissionPolicy()) return false;
+    const state = this.permissionPolicyState();
+    if (!state.available) return false;
+    if (permissionPolicyDraftDirty(state, this.permissionPolicyDraft)) return false;
+    const payload = action === 'reconfirm'
+      ? buildPermissionPolicyReconfirmPayload(state)
+      : buildPermissionPolicyPresetPayload('strict_control');
+    if (!payload) return false;
+    this.pendingPermissionPolicyPayload = payload;
+    return await this.writePermissionPolicyPayload(payload, false);
+  }
+
+  async confirmPendingPermissionPolicySave():Promise<boolean> {
+    if (!this.canWritePermissionPolicy()) return false;
+    const payload = this.pendingPermissionPolicyPayload;
+    if (!payload) return false;
+    return await this.writePermissionPolicyPayload(payload, true);
+  }
+
+  private async writePermissionPolicyPayload(policyPayload:Record<string,Object>, confirmEscalation:boolean):Promise<boolean> {
+    const model = this.model;
+    if (!model || !this.canWritePermissionPolicy()) return false;
+    const before = this.data;
+    const serial = ++this.serial;
+    this.savingSerial = serial;
+    const ownsSlot = ():boolean => this.serial === serial && this.model === model;
+    this.permissionPolicySaving = true;
+    this.permissionPolicyNotice = '';
+    this.permissionPolicyConfirmationRequired = false;
+    this.pendingPermissionPolicyPayload = policyPayload;
+    const body:Record<string,Object> = {};
+    body['permission_policy'] = policyPayload;
+    if (confirmEscalation) body['confirm_autonomous'] = true;
+    try {
+      const reply = await model.repo().call('/api/v1/assistant', 'PUT', body, '', () => this.current(serial), false);
+      if (!this.current(serial)) {
+        if (ownsSlot()) this.data = before;
+        return false;
+      }
+      const verified = verifyPermissionPolicyEcho(reply, model.profile.manager || '');
+      if (!verified) throw new Error('unconfirmed');
+      const merged = Wire.parse(JSON.stringify(reply));
+      this.data = merged;
+      this.permissionPolicyDraft = draftFromPermissionState(decodePermissionPolicyState(merged));
+      this.permissionPolicyNotice = '';
+      this.pendingPermissionPolicyPayload = null;
+      this.permissionPolicyConfirmationRequired = false;
+      const modelRec = model as Object as Record<string, Object>;
+      if (typeof modelRec['acceptAssistantSettings'] === 'function') {
+        model.acceptAssistantSettings(merged, true);
+      }
+      if (typeof modelRec['refreshAssistantSettings'] === 'function') {
+        void model.refreshAssistantSettings().catch(() => {});
+      }
+      return true;
+    } catch (failure) {
+      if (this.current(serial)) {
+        this.data = before;
+        const status = Wire.number(failure as Object as Record<string, Object>, 'status');
+        const code = Wire.text(failure as Object as Record<string, Object>, 'code');
+        if (isPermissionPolicyConfirmationRequiredError(status, code)) {
+          this.permissionPolicyConfirmationRequired = true;
+          this.pendingPermissionPolicyPayload = policyPayload;
+          this.permissionPolicyNotice = 'permission_policy_confirm_required';
+        } else {
+          this.permissionPolicyNotice = 'permission_policy_save_failed';
+        }
+      } else if (ownsSlot()) {
+        this.data = before;
+      }
+      return false;
+    } finally {
+      if (this.savingSerial === serial) {
+        this.savingSerial = 0;
+        this.permissionPolicySaving = false;
       }
     }
   }

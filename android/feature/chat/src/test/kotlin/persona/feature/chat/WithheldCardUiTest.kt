@@ -1,0 +1,179 @@
+package persona.feature.chat
+
+import android.graphics.Bitmap
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import java.io.File
+import java.time.Instant
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.serialization.json.JsonObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import persona.core.contracts.Delegate
+import persona.core.contracts.FeedItem
+import persona.core.contracts.FeedResponse
+import persona.core.contracts.Interaction
+import persona.core.contracts.JsonCodec
+import persona.core.contracts.Question
+import persona.core.contracts.ServerEvent
+import persona.core.contracts.Session
+import persona.core.contracts.SessionKey
+import persona.core.contracts.TaskPlan
+import persona.core.contracts.Todo
+import persona.core.contracts.api.ConnectionState
+import persona.core.contracts.api.HubConnection
+import persona.core.contracts.api.TasksApi
+import persona.core.designsystem.AppStyle
+import persona.core.designsystem.PersonaTheme
+import persona.core.domain.sort.AgentPreferences
+import persona.core.domain.tasks.TasksStore
+import persona.core.domain.tasks.passedUpAskers
+import persona.core.domain.tasks.passedUpFrom
+
+/** What is drawn while nothing says whether a card belongs in the main chat, and of a task whose Agent's row is lost (#51926). */
+@RunWith(AndroidJUnit4::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35], qualifiers = "en-w400dp-h900dp-xhdpi", application = QuestionTestApplication::class)
+class WithheldCardUiTest {
+    @get:Rule val rule = createComposeRule()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+    private var style by mutableStateOf(AppStyle.Glass)
+    private var dark by mutableStateOf(false)
+
+    @After fun stop() = scope.cancel()
+
+    private val card = Interaction("up", "box", "helper", sessionTitle = "Quiet garden", kind = "question", foldedUnder = "trip",
+        questions = listOf(Question(question = "Which seeds should I order?")), delegate = Delegate(reason = "Only the owner knows."), createdAt = "2026-11-10T08:00:00Z")
+
+    private fun shoot(name: String) {
+        val output = File(System.getProperty("persona.shots") ?: "build/withheld-card-shots").also { it.mkdirs() }
+        for (choice in AppStyle.entries) for (night in listOf(false, true)) {
+            rule.runOnIdle { style = choice; dark = night }
+            val bitmap = rule.onRoot().captureToImage().asAndroidBitmap()
+            File(output, "$name-${choice.name.lowercase()}-${if (night) "dark" else "light"}.png").outputStream()
+                .use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        }
+        rule.runOnIdle { style = AppStyle.Glass; dark = false }
+    }
+
+    @Test fun theStackSaysOnlyThatAnotherConversationAsksUntilItIsOpened() {
+        val from = passedUpFrom(setOf("trip"), emptyList(), SessionKey("hub", "main"), AgentPreferences(), asked = setOf(card.sessionKey))
+        var opened by mutableStateOf(emptySet<String>())
+        val state = ToDecideState().apply { show(listOf("up")) }
+        rule.setContent {
+            PersonaTheme(style = style, darkTheme = dark, reduceMotion = true) {
+                Column(Modifier.fillMaxWidth().background(PersonaTheme.palette.background)) {
+                    val cards = toDecideCards(emptyList(), listOf(card), emptySet(), from.copy(opened = opened)) { it.sessionTitle }
+                    val ids = cards.map(ToDecideCard::id)
+                    if (state.isCollapsed(ids)) return@Column
+                    if (cards[0].withheld) ToDecideWithheld(cards[0], ids, 0, state) { opened = setOf("up") }
+                    else ToDecidePanel(cards[0], ids, 0, state, 510.dp, null, busy = false, uncertain = false, linkVisible = false,
+                        blocked = null, onViewSource = null, onAnswer = {})
+                }
+            }
+        }
+        rule.onNodeWithText("Another conversation").assertIsDisplayed()
+        for (words in listOf("Which seeds should I order?", "Quiet garden", "Only the owner knows.")) rule.onAllNodesWithText(words, substring = true).assertCountEquals(0)
+        shoot("stack")
+        rule.onNodeWithTag("to-decide-withheld-open").performClick()
+        rule.onAllNodesWithText("Which seeds should I order?").onFirst().assertIsDisplayed()
+        rule.runOnIdle { opened = emptySet() }
+        rule.onNodeWithText("Collapse").performClick()
+        rule.onNodeWithTag("to-decide-withheld").assertDoesNotExist()
+    }
+
+    private fun host(todos: List<Todo> = emptyList()): AssistantTaskHost {
+        val api = object : TasksApi {
+            override val features = MutableStateFlow(setOf("sessions_lookup"))
+            override suspend fun todos() = todos
+            override suspend fun feed(conversation: String, since: String?) = FeedResponse()
+            override suspend fun startPlan(id: String, remember: Boolean): TaskPlan = error("must not start")
+            override suspend fun dismissPlan(id: String): TaskPlan = error("unused")
+            override suspend fun retryTask(todoId: String): Todo = error("must not start")
+            override suspend fun removeTask(todoId: String) = Unit
+            override suspend fun route(conversation: String, todoId: String, text: String): FeedItem = error("unused")
+            override suspend fun today(conversation: String): FeedItem = error("unused")
+            override suspend fun mainConversation(): String = "main"
+            override suspend fun inboxReply(itemId: String, text: String, card: String?) = Unit
+        }
+        val connection = object : HubConnection {
+            override val state = MutableStateFlow(ConnectionState.WaitingForNetwork)
+            override val events = MutableSharedFlow<ServerEvent>()
+            override fun reconnect() = Unit
+            override fun send(message: JsonObject) = true
+        }
+        val tasks = TasksStore(api, connection, scope).also {
+            it.mainConversation.value = "main"
+            it.reloadTodos()
+        }
+        return AssistantTaskHost(tasks, "main", emptyList(), { "Computer" }, {}, {}, {}, sheet = mutableStateOf(null))
+    }
+
+    private fun trays(host: AssistantTaskHost, tray: AssistantTray, requests: List<Interaction> = emptyList(), onReview: (Interaction) -> Unit = {}) {
+        val sessions = listOf(Session("hub", "trip", assistant = true))
+        val from = passedUpFrom(setOf("trip"), sessions, SessionKey("hub", "main"), AgentPreferences(), asked = passedUpAskers(requests, SessionKey("hub", "main"), setOf("trip")))
+        val state = AssistantTrayState().apply { expanded = tray }
+        rule.setContent {
+            PersonaTheme(style = style, darkTheme = dark, reduceMotion = true) {
+                Column(Modifier.fillMaxWidth().background(PersonaTheme.palette.background)) {
+                    AssistantTrays(host, state, requests, emptyList(), { 600.dp }, busy = false, enabled = true,
+                        onApprove = { error("never by itself") }, onReview = onReview, onSend = {}, passedUpFrom = from)
+                }
+            }
+        }
+        rule.waitForIdle()
+    }
+
+    @Test fun theTrayListsAndCountsItWithoutItsWords() {
+        var reviewed: Interaction? = null
+        trays(host(), AssistantTray.NeedsYou, listOf(card)) { reviewed = it }
+        rule.onNodeWithText("Another conversation").assertIsDisplayed()
+        for (words in listOf("Which seeds should I order?", "Quiet garden")) rule.onAllNodesWithText(words, substring = true).assertCountEquals(0)
+        shoot("tray")
+        rule.onNodeWithTag("assistant-decision-up").performClick()
+        assertEquals("the way to it is its own", SessionKey("box", "helper") to "up", reviewed?.let { it.sessionKey to it.id })
+        assertFalse(reviewed.toString().contains("seeds"))
+    }
+
+    @Test fun aTaskWhoseAgentHasNoRowIsNotCalledStopped() {
+        val at = Instant.now().minusSeconds(600) // a task idle for long is put away
+        val todo = JsonCodec.decodeFromString(Todo.serializer(), """{"id":"t","title":"Plant the beds","origin":"main","created_at":"$at",
+            "updated_at":"$at","agents":[{"machine_id":"box","session_id":"w","linked_at":"$at"}]}""")
+        val host = host(listOf(todo))
+        host.tasks.watchAgents(setOf(SessionKey("box", "w")))
+        trays(host, AssistantTray.Running)
+        rule.onNodeWithText("Plant the beds").assertIsDisplayed()
+        rule.onNodeWithText("Unknown").assertIsDisplayed()
+        rule.onAllNodesWithText("Stopped").assertCountEquals(0)
+        shoot("task")
+    }
+}

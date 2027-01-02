@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -35,7 +36,7 @@ func testInboxAssociationOutboundChat(t *testing.T, recalled bool) {
 	todo := agentTask(t, s, f)
 	ref := todo.Agents[0]
 	now := time.Now()
-	store.rows = []db.SentAsUser{{Connector: connector.Lark, At: now.Add(-time.Minute),
+	store.rows = []connectorwire.SentAsUser{{Connector: connector.Lark, At: now.Add(-time.Minute),
 		Target: replyJSON(t, map[string]string{"method": "POST", "path": "/conversations/test-chat/messages"}),
 		Origin: replyJSON(t, SessionRef{MachineID: ref.MachineID, SessionID: ref.SessionID})}}
 	if recalled {
@@ -92,7 +93,7 @@ func TestInboxAssociationJudgeOnlyWakesEvidencedHighConfidence(t *testing.T) {
 			s.inbox.look().Items()[it.ID] = it
 			s.inbox.Release()
 			tasks := []prompts.InboxTask{{ID: todo.ID, Title: "Complete the rollout", State: "active"}}
-			if !s.linkTaskFor(ctx, it, tasks, nil) || it.Agent.TodoID != "" {
+			if !s.linkTaskFor(ctx, s.inbox.inboxRef(it), tasks, nil) || it.Agent.TodoID != "" {
 				t.Fatalf("expected the Inbox judge to keep TodoID empty for a suggested link: %+v", it.Agent)
 			}
 			if call := onlyCall(t, calls()); !strings.Contains(call.System, "event_evidence") {
@@ -101,12 +102,12 @@ func TestInboxAssociationJudgeOnlyWakesEvidencedHighConfidence(t *testing.T) {
 			before := len(sentToAgent(f))
 			s.forwardInboxToTodos(ctx)
 			s.forwardInboxToTodos(ctx)
-			s.superviseInbox(ctx, []*record.InboxItem{it}, nil)
+			s.superviseInbox(ctx, s.inbox.inboxRefs([]*record.InboxItem{it}), nil)
 			done := true
 			if _, err := s.editTodo(ctx, todo.ID, db.TodoEdit{Done: &done}); err != nil {
 				t.Fatal(err)
 			}
-			s.fileTaskDone(ctx, []*record.InboxItem{it})
+			s.fileTaskDone(ctx, s.inbox.inboxRefs([]*record.InboxItem{it}))
 			if got := len(sentToAgent(f)) - before; got != 0 {
 				t.Fatalf("suggested judge link triggered %d Agent deliveries, want 0", got)
 			}
@@ -114,7 +115,7 @@ func TestInboxAssociationJudgeOnlyWakesEvidencedHighConfidence(t *testing.T) {
 				t.Fatalf("suggested judge match triggered automation: fwd=%+v pending=%v open=%t", it.TodoForward, pendingKinds(s, todo.ID), it.Open())
 			}
 			it.Agent.TodoID = todo.ID
-			s.fileTaskDone(ctx, []*record.InboxItem{it})
+			s.fileTaskDone(ctx, s.inbox.inboxRefs([]*record.InboxItem{it}))
 			if it.Open() {
 				t.Fatal("confirmed link did not auto-file when its task finished")
 			}

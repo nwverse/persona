@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 
+	"github.com/nwverse/persona/server/internal/assistant/spacestore/spacedocstore"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	doc "github.com/nwverse/persona/server/internal/spacedoc/spacedocadapt"
 )
@@ -16,17 +16,17 @@ func (s *Store) InitNew(ctx context.Context, slug, initial string) error {
 	l := s.lane(slug)
 	l.serial.Lock()
 	defer l.serial.Unlock()
-	_, err := s.db.InitSpaceDoc(ctx, db.SpaceDoc{Slug: slug, Content: initial, Digest: doc.Read(initial).Digest, Source: "template"})
+	_, err := s.db.InitSpaceDoc(ctx, spacedocstore.SpaceDoc{Slug: slug, Content: initial, Digest: doc.Read(initial).Digest, Source: "template"})
 	if err == nil {
 		s.Signal(slug, true)
 	}
 	return err
 }
 
-func (s *Store) ensure(ctx context.Context, slug string) (db.SpaceDoc, string, error) {
+func (s *Store) ensure(ctx context.Context, slug string) (spacedocstore.SpaceDoc, string, error) {
 	dir := s.fleet.Directory(ctx, slug)
 	if dir == "" {
-		return db.SpaceDoc{}, w.SpaceMDMissing, nil
+		return spacedocstore.SpaceDoc{}, w.SpaceMDMissing, nil
 	}
 	v, err := s.db.SpaceDoc(ctx, slug)
 	if err != nil || v.Revision > 0 && !v.Provisional {
@@ -45,7 +45,7 @@ func (s *Store) ensure(ctx context.Context, slug string) (db.SpaceDoc, string, e
 			return v, "", err
 		}
 		next, why, err := s.probe(ctx, v, slug, targets)
-		if errors.Is(err, db.ErrSpaceDocChanged) {
+		if errors.Is(err, spacedocstore.ErrSpaceDocChanged) {
 			v = next
 			continue
 		}
@@ -58,14 +58,14 @@ func (s *Store) ensure(ctx context.Context, slug string) (db.SpaceDoc, string, e
 }
 
 // probe runs under the lane lock. Only positive missing replies count as absence.
-func (s *Store) probe(ctx context.Context, v db.SpaceDoc, slug string, targets []target) (db.SpaceDoc, string, error) {
+func (s *Store) probe(ctx context.Context, v spacedocstore.SpaceDoc, slug string, targets []target) (spacedocstore.SpaceDoc, string, error) {
 	dir := s.fleet.Directory(ctx, slug)
 	initial := s.fleet.Template(ctx, slug)
 	if dir == "" {
 		return v, w.SpaceMDMissing, nil
 	}
-	next := db.SpaceDoc{Slug: slug, Content: initial, Source: "template"}
-	var original db.SpaceDoc
+	next := spacedocstore.SpaceDoc{Slug: slug, Content: initial, Source: "template"}
+	var original spacedocstore.SpaceDoc
 	// Probe original computers first, regardless of catalog order. A session
 	// host may have seeded a template before a rename or language change.
 	// Its bytes alone cannot establish ownership while an original is pending.

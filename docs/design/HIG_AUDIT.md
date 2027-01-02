@@ -666,12 +666,12 @@ Each block lists: Severity, Platform, Location, Violates, Problem, Evidence, Fix
 
 #### HIG-072 Time Sensitive is set on every interaction push
 - **Severity**: P2. **Platform**: iOS, watchOS.
-- **Location**: `server/internal/hub/push_payload.go:85`, `server/internal/hub/push_payload.go:250`, `apple/Persona/Resources/Persona.entitlements:11`, `apple/Persona/App/PushRegistrar.swift:26`, `server/internal/hub/quiethours.go:151`, `apple/Persona/Views/Settings/NotificationSettingsView.swift:174`.
+- **Location**: `server/internal/hub/push/push_payload.go:85`, `server/internal/hub/push/push_payload.go:250`, `apple/Persona/Resources/Persona.entitlements:11`, `apple/Persona/App/PushRegistrar.swift:26`, `server/internal/hub/push/quiethours.go:151`, `apple/Persona/Views/Settings/NotificationSettingsView.swift:174`.
 - **Violates**: [Managing notifications][notif]: represent urgency honestly.
 - **Problem**: approvals, questions, plans, screens, elicitations and the to-do decision push all break through Focus. Defensible when an agent is blocked on a person, and quiet hours downgrade to passive, but form-fill and recommendation cards are lower urgency. The per-kind selection code was not reviewed. No in-app per-kind setting exists; the view points to system Settings.
 - **Evidence**: `"interruption-level": "time-sensitive"`.
 - **Fix**: keep time-sensitive for permission and plan approvals; use active for the rest; optionally add a per-kind break-through preference.
-- **Resolved** (#18008): `time-sensitive` only for P0 permissions and screen dialogs; questions, plans, forms and decisions are `active`, P2 cards and summaries `passive` (`server/internal/hub/push_interruption.go`). Plans stay `active`: a plan waits for the user without holding a tool call. In the foreground, another chat's non-urgent notification is an in-app banner (`apple/Persona/App/ForegroundNotice.swift`).
+- **Resolved** (#18008): `time-sensitive` only for P0 permissions and screen dialogs; questions, plans, forms and decisions are `active`, P2 cards and summaries `passive` (`server/internal/hub/push/push_interruption.go`). Plans stay `active`: a plan waits for the user without holding a tool call. In the foreground, another chat's non-urgent notification is an in-app banner (`apple/Persona/App/ForegroundNotice.swift`).
 
 #### HIG-073 Notification Deny action is styled destructive
 - **Severity**: P2. **Platform**: iOS.

@@ -1,7 +1,9 @@
 import Foundation
 @testable import Persona
 import PersonaWire
+import SwiftUI
 import Testing
+import UIKit
 
 /// The token calendar (#9506, docs/server/machines.md "Token usage history"): the steps by rank, where each day and
 /// hour goes, its token counts in K / M / B, and the reads against a hub in memory.
@@ -262,5 +264,59 @@ struct TokenCalendarTests {
 
         let detail = try await api.usageProjectDetail("git:github.com/acme/app")
         #expect(detail.project.name == "acme/app")
+    }
+
+    /// `UsageCalendar` and `TokenCalendarCard` must never lock wide after measuring a full-year container (e.g.
+    /// unfolded Duo landscape without sidebar) and then shrinking into a narrower split detail column or folded screen.
+    @Test func usageCalendarAndCardShrinkCleanlyFromWideToNarrowContainers() async throws {
+        #expect(TokenCalendarLayout.gridWidth(weeks: 0) == 0)
+        #expect(TokenCalendarLayout.gridWidth(weeks: -4) == 0)
+        #expect(TokenCalendarLayout.gridWidth(weeks: Theme.Heat.maxWeeks) > 700)
+
+        let cal = TokenCalendarLayout.calendar(locale: Locale(identifier: "en_US"))
+        let end = try #require(TokenCalendarLayout.date("2026-12-31", cal))
+        let yearDays: [UsageDay] = (0..<365).compactMap { offset in
+            guard let date = cal.date(byAdding: .day, value: -364 + offset, to: end) else { return nil }
+            return UsageDay(date: TokenCalendarLayout.key(date, cal), tokens: UsageTokens(output: Int64(offset + 1) * 1000))
+        }
+        let usageDays = UsageDays(zone: "UTC", days: yearDays)
+
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 920, height: 400)
+        let container = UIViewController()
+        let host = UIHostingController(rootView: TokenCalendarCard(days: usageDays, open: {}))
+        container.addChild(host)
+        container.view.addSubview(host.view)
+        host.didMove(toParent: container)
+        window.rootViewController = container
+        window.isHidden = false
+        defer { window.isHidden = true }
+
+        // Phase 1: lay out at full unfolded Duo landscape width (~900 pt) so `UsageCalendar` expands to maxWeeks (53).
+        host.view.frame = CGRect(x: 0, y: 0, width: 900, height: 220)
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        window.layoutIfNeeded()
+
+        // Phase 2: shrink to split detail column width (sidebar open, ~520 pt) — must fit without horizontal blowout.
+        let splitFit = host.sizeThatFits(in: CGSize(width: 520, height: 300))
+        #expect(splitFit.width <= 520.5, Comment(rawValue: "TokenCalendarCard blew out split width: \(Double(splitFit.width))"))
+        host.view.frame = CGRect(x: 0, y: 0, width: 520, height: 220)
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        window.layoutIfNeeded()
+        let splitSettled = host.sizeThatFits(in: CGSize(width: 520, height: 300))
+        #expect(splitSettled.width <= 520.5, Comment(rawValue: "TokenCalendarCard remained oversized after split settle: \(Double(splitSettled.width))"))
+
+        // Phase 3: shrink further to folded Duo cover width (~340 pt) — must continue shrinking cleanly.
+        let foldedFit = host.sizeThatFits(in: CGSize(width: 340, height: 300))
+        #expect(foldedFit.width <= 340.5, Comment(rawValue: "TokenCalendarCard blew out folded width: \(Double(foldedFit.width))"))
+        host.view.frame = CGRect(x: 0, y: 0, width: 340, height: 220)
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        window.layoutIfNeeded()
+        let foldedSettled = host.sizeThatFits(in: CGSize(width: 340, height: 300))
+        #expect(foldedSettled.width <= 340.5, Comment(rawValue: "TokenCalendarCard remained oversized after folded settle: \(Double(foldedSettled.width))"))
     }
 }

@@ -15,9 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/healthhost"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -218,12 +220,12 @@ func TestExplicitAssistantStartAuthority(t *testing.T) {
 	if !s.assistantCaller(ctx, "other", "") {
 		t.Fatal("explicit start cannot bootstrap")
 	}
-	s.originSet(ctx, "other", "started", OriginUser, "", "")
+	s.originSet(ctx, "other", "started", conversationhistory.OriginUser, "", "")
 	finish()
 	if s.assistantCaller(ctx, "other", "") || !s.assistantCaller(ctx, "other", "started") {
 		t.Fatal("start authority not scoped to the recorded session")
 	}
-	s.origins.m["backfilled"] = &convOrigin{MachineID: "other", By: originByBackfill}
+	backfillOrigin(t, s, "other", "backfilled", "An ordinary chat")
 	if s.assistantCaller(ctx, "other", "backfilled") {
 		t.Fatal("node-derived backfill grants authority")
 	}
@@ -344,9 +346,9 @@ func TestCustomCwdHubStartedAssistantAuthorization(t *testing.T) {
 	s.setStore(func() Store { return st })
 	d.machines["twin"].home = "" // remote machine before home directory is reported
 	for _, r := range [][3]string{
-		{"server", "local-custom", OriginTask}, {"other", "remote-custom", OriginTask}, {"twin", "remote-nohome", OriginTask},
-		{"server", "pane-custom", OriginTask}, {"server", "guest-custom", OriginExtension},
-		{"server", "guest-pane", OriginExtension}, {"server", "guest-expired", OriginExtension},
+		{"server", "local-custom", conversationhistory.OriginTask}, {"other", "remote-custom", conversationhistory.OriginTask}, {"twin", "remote-nohome", conversationhistory.OriginTask},
+		{"server", "pane-custom", conversationhistory.OriginTask}, {"server", "guest-custom", conversationhistory.OriginExtension},
+		{"server", "guest-pane", conversationhistory.OriginExtension}, {"server", "guest-expired", conversationhistory.OriginExtension},
 	} {
 		s.originSet(ctx, r[0], r[1], r[2], "", "")
 	}
@@ -355,9 +357,7 @@ func TestCustomCwdHubStartedAssistantAuthorization(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s.origins.mu.Lock()
-	s.origins.m["backfilled-custom"] = &convOrigin{MachineID: "server", Origin: OriginTask, By: originByBackfill}
-	s.origins.mu.Unlock()
+	backfillOrigin(t, s, "server", "backfilled-custom", "⏰ An old scheduled run")
 	d.setSessions("server", []proto.Session{
 		{SessionID: "local-custom", Cwd: customCwd}, {SessionID: "pane-custom", Cwd: customCwd, PaneID: "pane-1"},
 		{SessionID: "ordinary-custom", Cwd: customCwd}, {SessionID: "backfilled-custom", Cwd: customCwd},
@@ -369,7 +369,7 @@ func TestCustomCwdHubStartedAssistantAuthorization(t *testing.T) {
 	d.setSessions("twin", []proto.Session{{SessionID: "remote-nohome", Cwd: customCwd}})
 	checkAuth := func(svc *Service, machine, sid string, want bool) {
 		t.Helper()
-		fm, _ := svc.fleetMachine(machine)
+		fm, _ := svc.fleetMachineByID(machine, false)
 		row, found, err := svc.fleetSessionRow(ctx, fm, sid)
 		if err != nil || svc.assistantCaller(ctx, machine, sid) != want || svc.assistantDiscovery(ctx, machine, sid) != want ||
 			slices.Contains(privacyTools(t, svc, machine, sid, true), "kb_search") != want ||
@@ -390,7 +390,7 @@ func TestCustomCwdHubStartedAssistantAuthorization(t *testing.T) {
 		checkAuth(s, tc.m, tc.sid, tc.want)
 	}
 	for machine, wantID := range map[string]string{"server": "local-custom", "other": "remote-custom"} {
-		fm, _ := s.fleetMachine(machine)
+		fm, _ := s.fleetMachineByID(machine, false)
 		if got := s.assistantSessions(ctx, fm); len(got) != 1 || got[0].SessionID != wantID {
 			t.Fatalf("assistantSessions(%s)=%+v, want [%s]", machine, got, wantID)
 		}
@@ -422,6 +422,61 @@ func TestCustomCwdHubStartedAssistantAuthorization(t *testing.T) {
 		want   bool
 	}{{"server", "local-custom", true}, {"other", "remote-custom", true}, {"twin", "remote-nohome", true}, {"server", "pane-custom", false}, {"server", "guest-expired", false}} {
 		checkAuth(restarted, tc.m, tc.sid, tc.want)
+	}
+}
+
+func TestRejectedCommandGateOwnerNotice(t *testing.T) {
+	ctx := t.Context()
+	file := filepath.Join(t.TempDir(), "manager.json")
+	write := func(raw string) {
+		t.Helper()
+		if err := os.WriteFile(file, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`{"assistant":{"command_gate":{"rules":[{"action":"deny","executable":"demo"}]}}}`)
+	hub := newFakeHub()
+	st := &planMemStore{memStore: &memStore{}}
+	s := newServiceOnOpts(t, hub, st, Options{RepositoryConfig: file})
+	policy := s.commandGate.Policy()
+	if len(policy.Rules) != 1 {
+		t.Fatal("initial rule missing")
+	}
+	const invalid = `{"assistant":{"command_gate":{"rules":[{"action":"deny","regex":"[private-pattern","reason":"private-value"}]}}}`
+	write(invalid)
+	s.commandGate.Sync(ctx, true)
+	if len(st.feed) != 0 {
+		t.Fatal("wrote a notice without a main conversation")
+	}
+	setSettings(t, s, func(v *Settings) { v.Main = "owner-main" })
+	seen := map[string]bool{}
+	for i, lang := range []string{"en", "zh-Hans", "ja"} {
+		hub.setLocale(lang)
+		if i == 1 {
+			write(`{"assistant":{"notes":"private-value",`)
+		} else if i == 2 {
+			write(invalid)
+		}
+		s.commandGate.Sync(ctx, false)
+		s.commandGate.Sync(ctx, true)
+		if len(st.feed) != i+1 || !s.commandGate.Policy().Equal(policy) {
+			t.Fatalf("%s: got %d notices, want %d with the original rule", lang, len(st.feed), i+1)
+		}
+		row := st.feed[i]
+		want := i18n.T(i18n.Lang(lang), "assistant-profile.command_gate_rejected")
+		body, err := json.Marshal(noticeBody{Text: want})
+		if err != nil || seen[want] || want == "" || row.Conversation != "owner-main" || row.Kind != feedNotice ||
+			row.Ref != "" || string(row.Body) != string(body) {
+			t.Fatalf("%s: expected only a localized notice in the main conversation", lang)
+		}
+		seen[want] = true
+	}
+	items, plans, err := s.feed(ctx, "owner-main", time.Time{})
+	if err != nil || len(items) != 3 {
+		t.Fatalf("owner feed: %d notices, err=%v", len(items), err)
+	}
+	if visible, _, _ := s.extensionFeed(ctx, items, plans); len(visible) != 0 {
+		t.Fatal("owner notices visible to an extension")
 	}
 }
 
@@ -481,7 +536,7 @@ func TestAssistantLarkInjectsPolicyAndForwardsToOtherMachine(t *testing.T) {
 			t.Fatalf("other machine leaked %q: %s", secret, wire)
 		}
 	}
-	setSettings(t, s, func(v *Settings) { m := proto.OutboundVoiceGateModeStrict; v.OutboundVoiceGate = &m })
+	setSettings(t, s, func(v *Settings) { v.OutboundVoice.SetMode(proto.OutboundVoiceGateModeStrict) })
 	if pStrict, err := s.assistantLark(ctx, "server"); err != nil || pStrict.OutboundVoiceGate != proto.OutboundVoiceGateModeStrict {
 		t.Fatalf("primary strict voice gate = %q, err=%v", pStrict.OutboundVoiceGate, err)
 	}

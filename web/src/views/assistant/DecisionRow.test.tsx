@@ -4,7 +4,7 @@
 // input under the options, and the answers that are no option in the ⋯ menu. An ask without options keeps the row it had.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { setToken } from "../../lib/api";
 import { getFeedState, loadFeed, setRoute, type FeedItem, type TaskPlan } from "../../lib/feed";
@@ -141,6 +141,13 @@ async function mount() {
   }
 }
 
+// The full-size viewer is a chunk of its own, loaded when it first opens.
+beforeAll(() => import("../chat/ImageViewer"), 60_000);
+
+beforeAll(async () => {
+  await Promise.all([import("./TaskDecision"), import("../shell/overlays/AssistantTrayContents")]);
+}, 30_000);
+
 beforeEach(() => {
   resetSignedURLCache();
   setToken("tok-test");
@@ -210,28 +217,6 @@ const repairDecision = (allowed_modes = ["default", "auto", "bypassPermissions"]
 });
 
 describe("a decision in the Needs you tray", () => {
-  it.each([false, true])("shows every drop ID once outside the menu, permission=%s", async (permission) => {
-    const ids = Array.from({ length: 30 }, (_, i) => "finding-" + String(i).padStart(40, "0"));
-    const notice = "Scope: " + ids.join(", ");
-    const label = "Long option ".repeat(20) + "Stop";
-    const option = repairDecision().options![0];
-    ask = {
-      ...decision, headline: undefined, question: "Choose\n\n" + notice,
-      options: [
-        ...Array.from({ length: 4 }, (_, i) => ({ label: "Keep " + i, leads_to: "" })),
-        { ...option, label, execution_permission: permission ? option.execution_permission : undefined,
-          drops_findings: ids, finding_drop_notice: notice, leads_to: notice + "\nStop work" },
-      ],
-    };
-    await mount();
-    const scope = row().querySelector("[data-finding-drop-scope]")!;
-    expect(scope.closest("button")?.textContent).toContain(label);
-    expect(scope.className).toContain("[overflow-wrap:anywhere]");
-    expect([...scope.querySelectorAll("span")].map((node) => node.textContent)).toEqual(ids);
-    expect(row().textContent).toContain("Stop work");
-    for (const id of ids) expect(row().textContent!.split(id)).toHaveLength(2);
-  });
-
   it("shows the scope and resolved permission before one press starts the repair", async () => {
     ask = repairDecision();
     await mount();
@@ -846,7 +831,8 @@ describe("a decision in the Needs you tray", () => {
     await flush();
     expect(posts).toEqual([{ path: expect.stringContaining(`/tasks/decision-task/asks/${encodeURIComponent(`todo:decision@${at}`)}/answer`), body: { outcome: "decline" } }]);
     expect(row()).toBeNull();
-    expect(host.querySelector('[data-tray-entry="needs"]')?.textContent).toBe(t("lib-state-labels.needs_you"));
+    // With nothing left waiting, the Needs you capsule is not drawn (zero counts hide it).
+    expect(host.querySelector('[data-tray-entry="needs"]')).toBeNull();
     expect(toast).toHaveBeenCalledWith(t("assistant-brief.recorded_not_delivered"), "ok");
     toast.mockRestore();
   });

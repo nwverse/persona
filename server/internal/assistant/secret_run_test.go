@@ -8,15 +8,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/secrets"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/proto"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/secrets"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // secret_run (secrets/secret_run.go) and the hardening of cards with secret fields that came with it (#1137). The password is a made-up value; every test checks it never shows up where it must not.
@@ -754,10 +755,20 @@ func TestSecretRunNamesTheComputerUnambiguously(t *testing.T) {
 			r.f.mu.Unlock()
 			args, want := secretArgs, "Mac mini (mac)"
 			if name == "same name" {
-				if res := <-r.call(secretArgs); !res.IsError || !strings.Contains(resultText(res), "unknown machine") {
-					t.Fatalf("duplicate name = %+v, want refusal", res)
+				select {
+				case res := <-r.call(secretArgs):
+					if !res.IsError || !strings.Contains(resultText(res), "unknown machine") {
+						t.Fatalf("duplicate name = %+v, want refusal", res)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for secret_run to refuse the duplicate name")
 				}
-				r.wantNoRun()
+				if pending := len(r.s.pendingQuestions()); pending != 0 {
+					t.Fatalf("duplicate name left %d pending questions", pending)
+				}
+				if checks, runs, owner := r.counts(); checks != 0 || runs != 0 || owner != 0 {
+					t.Fatalf("duplicate name triggered %d node checks, %d runs and %d owner actions", checks, runs, owner)
+				}
 				args = strings.Replace(secretArgs, `"Mac mini"`, `"mac"`, 1)
 			} else if name == "no other match" {
 				want = "Mac mini"

@@ -49,6 +49,7 @@ func (c SpaceCall) SessionID() string { return c.sessionID }
 // Offer is what one resolution of the manager's offers says about one extension tool. The zero Offer is an ordinary
 // write tool that no isolated space admits.
 type Offer struct {
+	access     string
 	readOnly   bool
 	spaceBound bool
 	admits     func(context.Context, SpaceCall, SpaceBinding) bool
@@ -59,8 +60,12 @@ type Offer struct {
 // product, never offered in main or to coding Agents. admits decides whether the exact installation behind this
 // offer is the live one a binding names, with its space grant and kind still active; nil admits no space.
 func NewOffer(access string, spaceBound bool, admits func(context.Context, SpaceCall, SpaceBinding) bool) Offer {
-	return Offer{readOnly: access == wire.MCPToolAccessRead, spaceBound: spaceBound, admits: admits}
+	return Offer{access: access, readOnly: access == wire.MCPToolAccessRead, spaceBound: spaceBound, admits: admits}
 }
+
+// AccessClass returns the manifest access class (read, write or mixed) the offer was built from. An offer built by a
+// partial fake without a manifest access class returns "" so capability derivation falls back to write.
+func (o Offer) AccessClass() string { return o.access }
 
 // allowed is the space decision for an offered tool (SpaceCallAllowed has the rules).
 func (o Offer) allowed(ctx context.Context, call SpaceCall, binding SpaceBinding) bool {
@@ -137,12 +142,22 @@ func FilterSpaceTools(ctx context.Context, tools []proto.Tool, owner any, call S
 	})
 }
 
-// BeforeSpaceCall is BeforeCall with verified space binding and unknown-space handling. extTool is true for every
+// BeforeSpaceCall applies verified space binding and unknown-space handling to a call. extTool is true for every
 // offered mcp_tools name so the root attaches connector context; refuse carries the model-facing denial.
 func BeforeSpaceCall(ctx context.Context, owner any, call SpaceCall, name string, binding SpaceBinding) (extTool bool, result proto.ToolResult, refuse bool) {
 	offer, extTool := offerLookup(owner)(name)
-	if extTool && !offer.allowed(ctx, call, binding) {
-		return true, NotOfferedResult(name), true
+	if extTool {
+		if res, refused := ToolCapabilityRefusal(owner, name); refused {
+			return true, res, true
+		}
+		if !offer.allowed(ctx, call, binding) {
+			return true, NotOfferedResult(name), true
+		}
+	}
+	if co, ok := owner.(ConnectorOwner); ok && co.ConnectorTool(name) {
+		if res, refused := ToolCapabilityRefusal(owner, name); refused {
+			return false, res, true
+		}
 	}
 	return extTool, proto.ToolResult{}, false
 }

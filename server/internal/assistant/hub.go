@@ -37,9 +37,9 @@ type (
 	Snapshot            = assistantwire.Snapshot
 	TaskView            = assistantwire.TaskView
 	SessionView         = assistantwire.SessionView
+	SessionRef          = assistantwire.SessionRef
 	SnapshotResult      = assistantwire.SnapshotResult
 	ToolCall            = assistantwire.ToolCall
-	SessionRef          = assistantwire.SessionRef
 	ContextParams       = assistantwire.ContextParams
 	ContextResult       = assistantwire.ContextResult
 	Action              = assistantwire.Action

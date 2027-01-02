@@ -50,6 +50,53 @@ RATCHET_SCRIPTS = ("_proc.py", "changed_ratchets.py", "sleep_ratchet.py", "web_f
                    "voice_package_record.py", "ratchet_base.py")  # scripts/ci
 GO_TEST = "server/internal/demo/demo_test.go"
 
+# Throwaway local git operations and merge-pr.sh runs execute under multi-worker CI shard contention where
+# host I/O spikes can exceed 30s without a real hang (#53502). Keep generous per-command caps that stay
+# below scripts/ci/python-tests.py's default 180s per-suite watchdog (leaving setup/cleanup headroom so
+# timeout diagnostics remain reachable), and disable throwaway-repo fsync/gc/pack contention in the
+# isolated test gitconfig.
+GIT_TIMEOUT = 90
+MERGE_PR_TIMEOUT = 120
+MERGE_VERIFY_TIMEOUT = 120
+LOCK_HOLD_WAIT_TIMEOUT = 5
+NODE_TIMEOUT = 90
+TEST_GIT_CONFIG = (
+    "[commit]\n"
+    "\tgpgSign = false\n"
+    "[core]\n"
+    "\tfsync = none\n"
+    "\tcompression = 0\n"
+    "[gc]\n"
+    "\tauto = 0\n"
+    "[maintenance]\n"
+    "\tauto = false\n"
+    "[receive]\n"
+    "\tautogc = false\n"
+    "[pack]\n"
+    "\tcompression = 0\n"
+    "\tthreads = 1\n"
+)
+
+
+def _decode_output(data):
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def _format_timeout(exc):
+    out = _decode_output(exc.stdout)
+    err = _decode_output(exc.stderr)
+    details = [f"command timed out after {exc.timeout}s: {exc.cmd!r}"]
+    if out:
+        details.append(f"stdout:\n{out}")
+    if err:
+        details.append(f"stderr:\n{err}")
+    return "\n".join(details)
+
+
 class MergePrTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="merge-pr-test-")
@@ -60,11 +107,14 @@ class MergePrTests(unittest.TestCase):
             d.mkdir()
         fake_gh.write(bin_dir)
         self.state, self.log = root / "state.json", root / "gh.log"
+        gitconfig = self.home / ".gitconfig"
+        gitconfig.write_text(TEST_GIT_CONFIG, encoding="utf-8", newline="\n")
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(("GIT_", "GH_", "PYTHON")) and k not in CONFIG_ENV}
         self.env.update({"HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home / ".config"),
                          "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
-                         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": str(gitconfig),
+                         "GIT_TERMINAL_PROMPT": "0",
                          "GIT_AUTHOR_NAME": "Test User", "GIT_AUTHOR_EMAIL": "test@example.com",
                          "GIT_COMMITTER_NAME": "Test User", "GIT_COMMITTER_EMAIL": "test@example.com",
                          "PERSONA_MERGE_SKIP_VERIFY": "1",
@@ -74,7 +124,6 @@ class MergePrTests(unittest.TestCase):
         words.write_text(WORD + "\n", encoding="utf-8")
         self.git("init", "-q", "--bare", str(self.origin))
         self.git("init", "-q", "-b", "main")
-        self.git("config", "commit.gpgSign", "false")
         self.git("remote", "add", "origin", str(self.origin))
         (self.repo / "scripts").mkdir()
         shutil.copy2(SCRIPTS / "privacy_check.py", self.repo / "scripts/privacy_check.py")
@@ -96,11 +145,24 @@ class MergePrTests(unittest.TestCase):
         self.git("commit", "-q", "-m", "Initial")
         self.git("push", "-q", "origin", "main")
 
-    def git(self, *args):
-        result = subprocess.run(("git",) + args, cwd=self.repo, env=self.env, capture_output=True, encoding="utf-8",
-                                timeout=30)
+    def _run(self, cmd, *, cwd=None, env=None, timeout=GIT_TIMEOUT, input=None):
+        try:
+            return subprocess.run(
+                cmd,
+                cwd=self.repo if cwd is None else cwd,
+                env=self.env if env is None else env,
+                input=input,
+                capture_output=True,
+                encoding="utf-8",
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            self.fail(_format_timeout(exc))
+
+    def git(self, *args, cwd=None):
+        result = self._run(("git",) + args, cwd=cwd, timeout=GIT_TIMEOUT)
         if result.returncode:
-            self.fail(result.stdout + result.stderr)
+            self.fail(f"git {' '.join(args)} failed (exit {result.returncode}):\n{result.stdout}{result.stderr}")
         return result.stdout.strip()
 
     def open_pr(self, message="Add notes", content="Public notes.\n", files=None):
@@ -121,8 +183,8 @@ class MergePrTests(unittest.TestCase):
 
     def merge_pr(self, pr, at_merge=None, arg="7", extra_args=()):
         self.state.write_text(json.dumps({"pr": pr, "at_merge": at_merge}), encoding="utf-8")
-        result = subprocess.run([host_bash.bash(), str(self.repo / "scripts/hooks/merge-pr.sh")] + list(extra_args) + [arg],
-                                cwd=self.repo, env=self.env, capture_output=True, encoding="utf-8", timeout=60)
+        result = self._run([host_bash.bash(), str(self.repo / "scripts/hooks/merge-pr.sh")] + list(extra_args) + [arg],
+                           timeout=MERGE_PR_TIMEOUT)
         calls = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()] if self.log.exists() else []
         return result, calls
 
@@ -135,8 +197,8 @@ class MergePrTests(unittest.TestCase):
         head = self.open_pr(files={f: ("package x\n" if f.endswith(".go") else "x\n") for f in files})
         pr = self.view(head, body=body, labels=[{"name": n} for n in labels])
         self.state.write_text(json.dumps({"pr": pr, "files": rows(*(api_files or []))}), encoding="utf-8")
-        result = subprocess.run([host_bash.bash(), str(self.repo / "scripts/hooks/merge-pr.sh"), "7"], cwd=self.repo, env=self.env,
-                                capture_output=True, encoding="utf-8", timeout=60)
+        result = self._run([host_bash.bash(), str(self.repo / "scripts/hooks/merge-pr.sh"), "7"],
+                           timeout=MERGE_PR_TIMEOUT)
         calls = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()] if self.log.exists() else []
         return result, calls
 
@@ -259,7 +321,7 @@ class MergePrTests(unittest.TestCase):
         self.assertEqual(merge["body"], "Adds notes.\n\nFixes #6")
         # Git Bash's / is its install folder, as Windows Python sees it.
         root = "/" if os.name != "nt" else os.path.normpath(
-            subprocess.run([host_bash.bash(), "-c", "cd / && pwd -W"], capture_output=True, encoding="utf-8").stdout.strip())
+            self._run([host_bash.bash(), "-c", "cd / && pwd -W"], timeout=GIT_TIMEOUT).stdout.strip())
         self.assertEqual(merge["cwd"], root)
         self.assertEqual(len([c for c in calls if c["argv"][:2] == ["pr", "view"]]), 1)  # one snapshot
         self.assertIn(["api", "-X", "DELETE", "repos/example/persona/git/refs/heads/fix/7-notes"],
@@ -561,13 +623,37 @@ class MergePrTests(unittest.TestCase):
                     proc = subprocess.Popen([host_bash.bash(), str(self.repo / "scripts/hooks/merge-pr.sh"), "7"],
                                             cwd=self.repo, env=self.env, stdout=subprocess.PIPE,
                                             stderr=subprocess.PIPE, encoding="utf-8")
-                    self.addCleanup(lambda p=proc: p.poll() is None and p.kill())
-                    with self.assertRaises(subprocess.TimeoutExpired):
-                        proc.wait(timeout=3)
+                    def _cleanup_proc(p=proc):
+                        if p.poll() is None:
+                            p.kill()
+                            try:
+                                p.wait(timeout=10)
+                            except subprocess.TimeoutExpired:
+                                pass
+                        for stream in (p.stdout, p.stderr):
+                            if stream is not None and not stream.closed:
+                                stream.close()
+                    self.addCleanup(_cleanup_proc)
+                    try:
+                        rc = proc.wait(timeout=LOCK_HOLD_WAIT_TIMEOUT)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    else:
+                        out, err = proc.communicate(timeout=GIT_TIMEOUT)
+                        self.fail(f"merge-pr.sh exited {rc} while {name} held the lock:\n{out}{err}")
                     self.assertFalse(self.log.exists())  # gh has not run
                 finally:
                     release()
-                out, err = proc.communicate(timeout=60)
+                try:
+                    out, err = proc.communicate(timeout=MERGE_PR_TIMEOUT)
+                except subprocess.TimeoutExpired as exc:
+                    proc.kill()
+                    try:
+                        out, err = proc.communicate(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        out, err = _decode_output(exc.stdout), _decode_output(exc.stderr)
+                    self.fail(f"merge-pr.sh timed out after {MERGE_PR_TIMEOUT}s waiting to finish after {name} "
+                              f"released the lock:\n{out}{err}")
                 self.assertEqual(proc.returncode, 0, out + err)
                 calls = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
                 self.assertEqual(len(self.merges(calls)), 1)
@@ -613,8 +699,8 @@ class MergePrTests(unittest.TestCase):
         no_node_env = dict(self.env, PATH=os.pathsep.join([str(Path(self.env["PATH"].split(os.pathsep)[0])),
                                                            str(Path(sys.executable).parent), "/usr/bin", "/bin"]))
         self.state.write_text(json.dumps({"pr": self.view(stale_head), "at_merge": None}), encoding="utf-8")
-        stale_res = subprocess.run([host_bash.bash(), str(self.repo / "scripts/hooks/merge-pr.sh"), "7"],
-                                   cwd=self.repo, env=no_node_env, capture_output=True, encoding="utf-8", timeout=60)
+        stale_res = self._run([host_bash.bash(), str(self.repo / "scripts/hooks/merge-pr.sh"), "7"],
+                              env=no_node_env, timeout=MERGE_PR_TIMEOUT)
         stale_calls = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()] if self.log.exists() else []
         self.assertNotEqual(stale_res.returncode, 0)
         self.assertEqual(self.merges(stale_calls), [])
@@ -624,8 +710,8 @@ class MergePrTests(unittest.TestCase):
         self.log.unlink(missing_ok=True)
         synced_head = self.open_pr(files={**stale_files, "integrations/antigravity/lib/mod.js": js})
         self.state.write_text(json.dumps({"pr": self.view(synced_head), "at_merge": None}), encoding="utf-8")
-        ok_res = subprocess.run([host_bash.bash(), str(self.repo / "scripts/hooks/merge-pr.sh"), "7"],
-                                cwd=self.repo, env=no_node_env, capture_output=True, encoding="utf-8", timeout=60)
+        ok_res = self._run([host_bash.bash(), str(self.repo / "scripts/hooks/merge-pr.sh"), "7"],
+                           env=no_node_env, timeout=MERGE_PR_TIMEOUT)
         ok_calls = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()] if self.log.exists() else []
         self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
         self.assertEqual(len(self.merges(ok_calls)), 1)
@@ -655,8 +741,8 @@ class MergePrTests(unittest.TestCase):
         if extra_env:
             env.update(extra_env)
         self.state.write_text(json.dumps({"pr": pr, "at_merge": None}), encoding="utf-8")
-        result = subprocess.run([host_bash.bash(), str(self.repo / "scripts/hooks/merge-pr.sh"), "7"],
-                                cwd=self.repo, env=env, capture_output=True, encoding="utf-8", timeout=90)
+        result = self._run([host_bash.bash(), str(self.repo / "scripts/hooks/merge-pr.sh"), "7"],
+                           env=env, timeout=MERGE_VERIFY_TIMEOUT)
         calls = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()] if self.log.exists() else []
         return result, calls
 
@@ -759,10 +845,9 @@ class MergePrTests(unittest.TestCase):
         })
         mover = self.home / "mover"
         self.git("clone", "-q", "-b", "main", str(self.origin), str(mover))
-        subprocess.run(["git", "-C", str(mover), "config", "commit.gpgSign", "false"], check=True, env=self.env)
         (mover / "out_of_lock.txt").write_text("moved\n", encoding="utf-8", newline="\n")
-        subprocess.run(["git", "-C", str(mover), "add", "out_of_lock.txt"], check=True, env=self.env)
-        subprocess.run(["git", "-C", str(mover), "commit", "-q", "-m", "Out-of-lock merge"], check=True, env=self.env)
+        self.git("add", "out_of_lock.txt", cwd=mover)
+        self.git("commit", "-q", "-m", "Out-of-lock merge", cwd=mover)
 
         work_tmp = self.home / "verify-basemove-tmp"
         work_tmp.mkdir()
@@ -780,7 +865,7 @@ class MergePrTests(unittest.TestCase):
                 f"flag = pathlib.Path({str(moved_flag)!r})\n"
                 "if args[:1] == ['build'] and not flag.exists():\n"
                 "    flag.write_text('1', encoding='utf-8')\n"
-                f"    subprocess.run(['git', '-C', {str(mover)!r}, 'push', '-q', 'origin', 'main'], check=True)\n"
+                f"    subprocess.run(['git', '-C', {str(mover)!r}, 'push', '-q', 'origin', 'main'], check=True, timeout={GIT_TIMEOUT})\n"
                 "    raise SystemExit(0)\n"
                 "if args[:1] == ['list']:\n"
                 "    print('example.com/mergepr/server/pkg/api\\t' + str(pathlib.Path('pkg/api').resolve()) + '\\t\\t\\t')\n"
@@ -825,8 +910,11 @@ class PrTextCheckTests(unittest.TestCase):
         program = workflow[start:end] + (
             "\nconst cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
             "\nprocess.stdout.write(JSON.stringify(cases.map((b) => linkedIssues(b, 'example', 'persona'))));\n")
-        result = subprocess.run([node, "-e", program], input=json.dumps(ISSUE_BODIES), capture_output=True, encoding="utf-8",
-                                timeout=30)
+        try:
+            result = subprocess.run([node, "-e", program], input=json.dumps(ISSUE_BODIES), capture_output=True,
+                                    encoding="utf-8", timeout=NODE_TIMEOUT)
+        except subprocess.TimeoutExpired as exc:
+            self.fail(_format_timeout(exc))
         self.assertEqual(result.returncode, 0, result.stderr)
         expected = json.loads(result.stdout)
         self.assertEqual([pr_text_check.linked_issues(b, "example", "persona") for b in ISSUE_BODIES], expected)

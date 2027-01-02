@@ -146,10 +146,9 @@ func newAssistantNode(t *testing.T, h *Hub) *assistantNode {
 	})
 	n.m = newMachine(h, MachineConfig{ID: "server", Name: "server", Kind: "local"})
 	n.m.peer = hubSide
-	h.fleet.mu.Lock()
-	h.machines = append(h.machines, n.m)
-	h.byID["server"] = n.m
-	h.fleet.mu.Unlock()
+
+	h.reg().AddRosterMachine("server", n.m)
+
 	return n
 }
 

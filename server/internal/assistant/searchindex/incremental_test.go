@@ -434,9 +434,10 @@ func (m *memIndexStore) cursor(active bool, session string) (db.SearchCursorRow,
 // testHost is the component Host with a mutable conversation list and deletion/non-visibility answers.
 type testHost struct {
 	*fakeHost
-	mu      sync.Mutex
-	deleted map[string]bool
-	denied  map[string]bool
+	mu         sync.Mutex
+	deleted    map[string]bool
+	denied     map[string]bool
+	deletedErr error
 }
 
 func newTestHost(t testing.TB, list ...proto.Session) *testHost {
@@ -451,6 +452,9 @@ func newTestHost(t testing.TB, list ...proto.Session) *testHost {
 func (h *testHost) ConversationAvailable(_ context.Context, _ string, id string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.deletedErr != nil {
+		return h.deletedErr
+	}
 	if h.deleted[id] {
 		return db.ErrConversationDeleted
 	}
@@ -463,10 +467,30 @@ func (h *testHost) ConversationAvailable(_ context.Context, _ string, id string)
 func (h *testHost) ConversationDeleted(_ context.Context, _ string, id string) (bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.deletedErr != nil {
+		return false, h.deletedErr
+	}
 	return h.deleted[id], nil
 }
 
+func (h *testHost) DeletionLedger(_ context.Context) func(string, string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.deletedErr != nil || len(h.deleted) == 0 {
+		return nil
+	}
+	snap := make(map[string]bool, len(h.deleted))
+	for id, ok := range h.deleted {
+		if ok {
+			snap[id] = true
+		}
+	}
+	return func(_ string, session string) bool { return snap[session] }
+}
+
 func (h *testHost) Conversations(context.Context) ([]proto.Session, string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	return slices.Clone(h.list), "main"
 }
 

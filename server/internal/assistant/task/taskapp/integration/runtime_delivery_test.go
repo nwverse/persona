@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	wire "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -15,9 +17,9 @@ import (
 
 func mergedRuntimeStage(pr string, now time.Time) map[string]any {
 	return map[string]any{
-		"pr": pr, "pr_status": assistant.TodoPRStatus{URL: pr, State: "merged", CheckedAt: now},
+		"pr": pr, "pr_status": stages.TodoPRStatus{URL: pr, State: "merged", CheckedAt: now},
 		"deploy":   map[string]any{"pr": pr, "state": "out", "hub": "build", "checked_at": now, "gate": "Watch the release"},
-		"delivery": assistant.TodoDelivery{State: "merged", Gate: "Watch the release", Unblock: "other", At: now},
+		"delivery": stages.TodoDelivery{State: "merged", Gate: "Watch the release", Unblock: "other", At: now},
 	}
 }
 
@@ -38,9 +40,9 @@ func TestReportTaskRuntimeSurvivesReloadWithSavedLabsPreferences(test *testing.T
 		mustSeedSetting(test, store.PutSetting(ctx, "assistant", map[string]any{"machine_id": "dev-box", "todos_v2": on, "delivery_gate": gate}))
 		return newService(assistant.Options{Hub: hub, Devices: devices.New(devices.Options{}), Store: func() assistant.Store { return store }})
 	}
-	read := func(service *assistant.Service) assistant.Todo {
+	read := func(service *assistant.Service) todobook.Todo {
 		return request[struct {
-			Todos []assistant.Todo `json:"todos"`
+			Todos []todobook.Todo `json:"todos"`
 		}](test, service, "GET", "/api/v1/todos", "full", nil, 200).Todos[0]
 	}
 	service := restart(true, "live")
@@ -79,7 +81,7 @@ func TestRuntimeDeploymentRecoveryRealPG(test *testing.T) {
 	const pr = "https://github.com/example/app/pull/12"
 	const other = "https://github.com/example/app/pull/13"
 	now := time.Now().UTC().Truncate(time.Second)
-	stages := map[string]any{}
+	saved := map[string]any{}
 	waits := map[string]wire.TaskWaitState{}
 	for _, id := range []string{"automatic", "explicit", "user", "date", "dependency", "checks", "legacy"} {
 		mustSeedSetting(test, database.CreateTodo(ctx, db.TodoRow{ID: id, Title: id, ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now}))
@@ -88,7 +90,7 @@ func TestRuntimeDeploymentRecoveryRealPG(test *testing.T) {
 		switch id {
 		case "checks":
 			stage["prs"] = []string{other}
-			stage["prs_status"] = map[string]assistant.TodoPRStatus{other: {URL: other, State: "open", Checks: "pending", CheckedAt: now}}
+			stage["prs_status"] = map[string]stages.TodoPRStatus{other: {URL: other, State: "open", Checks: "pending", CheckedAt: now}}
 			wait.Target.Ref, wait.Reason = other, "Running checks"
 		case "user", "date", "dependency":
 			wait.WaitingOn, wait.Until = wire.WaitKind(id), now.Add(time.Hour)
@@ -97,7 +99,7 @@ func TestRuntimeDeploymentRecoveryRealPG(test *testing.T) {
 			waits[id] = wait
 			stage["phase"], stage["wait_state"], stage["observed_wait"] = "waiting", wait, id == "automatic" || id == "checks"
 		}
-		stages[id] = stage
+		saved[id] = stage
 	}
 	for _, change := range []bool{false, true} {
 		floor := "merged"
@@ -105,13 +107,13 @@ func TestRuntimeDeploymentRecoveryRealPG(test *testing.T) {
 			floor = "live"
 		}
 		mustSeedSetting(test, store.PutSetting(ctx, "assistant", map[string]any{"delivery_gate": floor}))
-		mustSeedSetting(test, store.PutSetting(ctx, db.TodoStagesKey, stages))
+		mustSeedSetting(test, store.PutSetting(ctx, db.TodoStagesKey, saved))
 		svc := newService(assistant.Options{Hub: inboxHub{}, Store: func() assistant.Store { return store }})
-		read := func() map[string]assistant.Todo {
+		read := func() map[string]todobook.Todo {
 			rows := request[struct {
-				Todos []assistant.Todo `json:"todos"`
+				Todos []todobook.Todo `json:"todos"`
 			}](test, svc, "GET", "/api/v1/todos", "full", nil, 200)
-			out := map[string]assistant.Todo{}
+			out := map[string]todobook.Todo{}
 			for _, row := range rows.Todos {
 				out[row.ID] = row
 			}
@@ -124,7 +126,7 @@ func TestRuntimeDeploymentRecoveryRealPG(test *testing.T) {
 			request[any](test, svc, "PUT", "/api/v1/assistant?manager=assistant", "full", map[string]string{"delivery_gate": "merged"}, 200)
 		}
 		rows := read()
-		for id := range stages {
+		for id := range saved {
 			row := rows[id]
 			if row.ID == "" || row.DoneAt != nil {
 				test.Fatalf("%s: missing or closed", id)

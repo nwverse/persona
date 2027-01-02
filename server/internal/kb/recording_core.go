@@ -163,6 +163,12 @@ func (c recordingCore) Path(id recordingwire.ID, f recordingwire.File) string {
 	return c.e.Store.path(KindRecording, string(id), string(f))
 }
 
+// ReadRecordingMetaLocked reads recording id's meta.json through the store's codec and active undo overlays.
+// The caller holds Locks().Files (read or write). Returns (nil, nil) when meta.json does not exist.
+func (c recordingCore) ReadRecordingMetaLocked(id recordingwire.ID) ([]byte, error) {
+	return c.e.Store.recordingReadLocked(string(id), "meta.json")
+}
+
 // portFiles is a snapshot's files under the port's type; nil stays nil.
 func portFiles(files map[string][]byte) recordingwire.Files {
 	if files == nil {

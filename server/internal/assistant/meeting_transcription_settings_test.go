@@ -185,8 +185,8 @@ func (f *settingsTranscribers) set(info extwire.TranscriptionInfo, err error) {
 // startRecording has the recording extension's process run and be verified, as the extension manager does (#39639). Meeting
 // transcription is looked at only while it is (#38778).
 func startRecording(s *Service) {
-	runtime := meetingbook.NewRecordingRuntime(true, meetingbook.WriterCandidate, nil)
-	runtime.BindCandidateRun("run", 1)
+	runtime := meetingbook.NewRecordingRuntime(true, true, nil)
+	runtime.BindCandidateRun("run", 1, nil, func() bool { return true })
 	runtime.SetCandidateReady("run", 1, true)
 	s.backgroundComponents.recordingRuntime = runtime
 }

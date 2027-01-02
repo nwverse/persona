@@ -13,10 +13,8 @@ import (
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
-	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A direction's notes (#10086; docs/assistant/unified-entry.md "Direction notes"): what the owner writes for one
@@ -172,30 +170,6 @@ func (s *Service) hasActiveConversationNotes(ctx context.Context, id string) boo
 	return d != nil && convpins.ShouldApplyConversationNotes(s.isLeader(ctx, id), true, d.ConversationOnly, d.EndedAt != nil, d.Outside != nil, d.Notes != "")
 }
 
-// leaderPolicy is the policy in effect for a direction's or noted conversation. Notes and the leader/side role move together on
-// a send that finds it idle. A busy send keeps both the role and notes already running, and the same in-flight outcome
-// handling puts back a move the node refused. That covers ending and re-pinning a direction in either order.
-func (s *Service) leaderPolicy(ctx context.Context, id, policy string, idle bool, role supervisionrole.Role, cfg Settings) (string, error) {
-	if policy == "" || id == "" {
-		return policy, nil
-	}
-	block := ""
-	if s.isLeader(ctx, id) || s.hasActiveConversationNotes(ctx, id) {
-		block = prompts.RenderDirectionNotes(s.directionPrompt(ctx, id))
-	}
-	block, held, err := s.directions().NotesInEffect(ctx, id, block, idle, role)
-	if err != nil {
-		return "", err
-	}
-	if held != role {
-		policy = s.supervisionPolicyOf().PolicyForRole(held, cfg.supervisionPolicyFor(held))
-	}
-	if block != "" {
-		policy += "\n\n" + block
-	}
-	return policy, nil
-}
-
 // directionRolesChanged has the records take over the roles of the conversations that joined or left the leaders, once
 // that membership is committed (Owner.RolesMoved).
 func (s *Service) directionRolesChanged(ctx context.Context, before, after []string) {
@@ -206,10 +180,6 @@ func (s *Service) directionRolesChanged(ctx context.Context, before, after []str
 		}
 	}
 	s.directions().RolesMoved(ctx, before, after, machines)
-}
-
-func leadIdle(c proto.Session, known bool) bool {
-	return convpins.LeadIdle(c, known, backgroundRunning(c))
 }
 
 // directionContext is the block a new Agent gets for the directions its work belongs to: the direction of lead (the
@@ -237,7 +207,7 @@ func (s *Service) directionContext(ctx context.Context, lead string, slugs []str
 			continue
 		}
 		d := s.directionPrompt(ctx, id)
-		d.Lookup = s.knowledge.WorkerLookup(d.ProjectSlug, s.workerMemoryEnabled(ctx), cfg.AgentBackgroundSearch)
+		d.Lookup = s.knowledge.WorkerLookup(d.ProjectSlug, s.workerMemoryEnabled(ctx), cfg.Knowledge.BackgroundSearch())
 		if block := prompts.RenderTodoDirection(d); block != "" {
 			blocks = append(blocks, block)
 		}

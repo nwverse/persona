@@ -7,13 +7,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
 const (
-	briefEstimateLearned = "learned"
+	briefEstimateLearned = briefs.EstimateLearned
 	estimateHistoryAge   = 90 * 24 * time.Hour
 	estimateHistoryLimit = 256
 	estimateRepairLimit  = 32
@@ -53,7 +55,7 @@ func (s *Service) taskEstimateDB() taskEstimateStore {
 
 func (s *Service) taskEstimateCohort(t PlanTask) db.TaskEstimateCohort {
 	return db.TaskEstimateCohort{
-		Kind: taskStageKind(t.Readonly, firstNonEmpty(t.Goal, t.Title), t.DoneWhen, false), Readonly: t.Readonly,
+		Kind: taskapp.TaskStageKind(t.Readonly, firstNonEmpty(t.Goal, t.Title), t.DoneWhen, false), Readonly: t.Readonly,
 		Role: t.Role, Tier: t.Tier, Machine: s.canonical(t.Machine), Repository: t.Repo,
 	}
 }
@@ -187,7 +189,7 @@ func (s *Service) learnAcceptedEstimate(ctx context.Context, todoID string) {
 	if store == nil {
 		return
 	}
-	todo, ok := s.todoNow(todoID)
+	todo, ok := s.book().Now(todoID)
 	if !ok || todo.DoneAt == nil || todo.DoneBy != db.DoneByReview || todo.Cancelled() || todo.StartError != "" || todo.Supervision == nil {
 		return
 	}

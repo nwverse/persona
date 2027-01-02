@@ -304,6 +304,58 @@ mod apple_source_regressions {
     }
 
     #[test]
+    fn answer_removal_keeps_step_order_and_timestamp_precedence() {
+        // Every mix of interim answers, thoughts, queued inputs and trailing refusals after an opening wake.
+        for pattern in 0..4usize.pow(5) {
+            let mut items = vec![json!({"id":"w", "seq":0, "kind":"notice", "role":"user", "wake":true})];
+            let mut ordered = vec!["w".to_owned()];
+            let mut steps = ordered.clone();
+            let (mut users, mut trailing, mut answers) = (Vec::new(), Vec::new(), Vec::new());
+            let mut first_step = None;
+            let mut last_step = None;
+            for seq in 1..=5 {
+                let id = seq.to_string();
+                let tag = (pattern >> (2 * (seq - 1))) & 3;
+                let kind = ["text", "thinking", "text", "notice"][tag];
+                let ts = format!("2026-01-01T01:00:0{seq}.123400+01:00");
+                items.push(json!({"id":id, "seq":seq, "kind":kind, "ts":ts,
+                    "role":if tag == 2 { "user" } else { "assistant" }, "queued":tag == 2,
+                    "wake":tag == 3, "model_refusal":(tag == 3).then_some(true)}));
+                if tag != 3 {
+                    ordered.push(id.clone());
+                }
+                match tag {
+                    2 => users.push(id),
+                    3 => trailing.push(id),
+                    _ => {
+                        first_step.get_or_insert(id.clone());
+                        last_step = Some(id.clone());
+                        if tag == 0 {
+                            answers.push(id.clone());
+                        }
+                        steps.push(id);
+                    }
+                }
+            }
+            let answer = answers.pop();
+            steps.retain(|id| Some(id) != answer.as_ref());
+            let time = |id: &String| format!("2026-01-01T00:00:0{id}.1234Z");
+            let output = project(json!(items));
+            assert_eq!(
+                output,
+                json!([{
+                    "id":"w", "wake_ids":["w"], "user_ids":users, "process_ids":steps, "trailing_ids":trailing,
+                    "answer_id":answer, "ordered_ids":ordered, "interim_count":answers.len(), "tool_count":0,
+                    "thought_count":steps.len() - answers.len() - 1, "has_pending_wake":false, "tail_ids":[],
+                    "start":users.first().or(first_step.as_ref()).map(time),
+                    "end":trailing.last().or(last_step.as_ref()).map(time)
+                }]),
+                "pattern {pattern}"
+            );
+        }
+    }
+
+    #[test]
     fn frozen_cut_precedes_tool_pairing_and_ordered_timestamps() {
         let mut input: Input = serde_json::from_value(json!({
             "frozen":{"seq":2,"part":0},
@@ -326,6 +378,46 @@ mod apple_source_regressions {
         assert_eq!(turns[0]["process_ids"], json!(["tools-t2#0"]));
         assert_eq!(turns[0]["start"], "2026-01-01T00:00:10Z");
         assert_eq!(turns[0]["end"], "2026-01-01T00:00:30Z");
+    }
+
+    #[test]
+    fn last_matching_result_in_each_visible_prefix_owns_the_end() {
+        let call = "2026-01-01T00:00:01Z";
+        let finish = "2026-01-01T00:00:02Z";
+        for first in [None, Some("a"), Some("b")] {
+            for last in [None, Some("a"), Some("b")] {
+                for last_time in [Some(finish), Some("invalid"), None] {
+                    let mut input: Input = serde_json::from_value(json!({"items":[
+                        {"id":"t","seq":1,"role":"assistant","kind":"tool_use","tool_use_id":"a","ts":call},
+                        {"id":"r1","seq":2,"role":"user","kind":"tool_result","tool_use_id":first,"ts":finish},
+                        {"id":"r2","seq":3,"role":"user","kind":"tool_result","tool_use_id":last,"ts":last_time}
+                    ]}))
+                    .unwrap();
+                    let mut expected = call;
+                    for seq in 1..=3 {
+                        if seq == 2 && first == Some("a") {
+                            expected = finish;
+                        }
+                        if seq == 3 && last == Some("a") {
+                            expected = if last_time == Some(finish) { finish } else { call };
+                        }
+                        input.frozen = Some(persona_core::turns::Frozen { seq, part: 0 });
+                        assert_eq!(persona_core::turns::project(&input)[0]["end"], expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn turn_times_normalize_offsets_and_skip_malformed_results() {
+        let turns = project(json!([
+            {"id":"u1#0","seq":1,"role":"user","kind":"text","ts":"2024-03-01T07:59:59.123+08:00"},
+            {"id":"t2#0","seq":2,"role":"assistant","kind":"tool_use","tool_use_id":"call","ts":"2024-02-29T18:30:00.123456-05:30"},
+            {"id":"r3#0","seq":3,"role":"user","kind":"tool_result","tool_use_id":"call","ts":"2024-03-01T00:00:01+24:00"}
+        ]));
+        assert_eq!(turns[0]["start"], "2024-02-29T23:59:59.123Z");
+        assert_eq!(turns[0]["end"], "2024-03-01T00:00:00.123456Z");
     }
 
     #[test]

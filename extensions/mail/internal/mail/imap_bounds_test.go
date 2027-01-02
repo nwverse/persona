@@ -475,7 +475,10 @@ func TestGetMessageBoundaryMultiSectionAndTransportError(t *testing.T) {
 					case "EXAMINE", "SELECT":
 						fmt.Fprint(peer, "* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n")
 					case "UID":
-						if n == 1 {
+						switch n {
+						case 1:
+							// 4 MiB unexpected literal on a small message (< MaxMessageBytes):
+							// protocol anomaly, not HTTP 413 message too large.
 							fmt.Fprintf(peer, "* 1 FETCH (UID 1 RFC822.SIZE 100 BODY[] {%d}\r\n", 4<<20)
 							rem := 4 << 20
 							for rem > 0 {
@@ -487,11 +490,21 @@ func TestGetMessageBoundaryMultiSectionAndTransportError(t *testing.T) {
 								rem -= w
 							}
 							return
+						case 2:
+							// Two 3 KiB unexpected literals exceed the 4 KiB cumulative Phase 1 cap
+							// on a small message: protocol anomaly, not HTTP 413 message too large.
+							part := strings.Repeat("u", 3<<10)
+							_, _ = fmt.Fprintf(peer, "* 1 FETCH (UID 1 RFC822.SIZE 100 BODY[] {%d}\r\n%s BODY[TEXT] {%d}\r\n%s)\r\n", len(part), part, len(part), part)
+							return
+						default:
+							// Genuine oversized RFC822.SIZE (> MaxMessageBytes) on matching UID confirms
+							// the message itself exceeds MaxMessageBytes and reports 413 even when an
+							// unexpected literal also appears in Phase 1.
+							const confirmedOversized = 60 << 20
+							part := strings.Repeat("y", 8<<10)
+							_, _ = fmt.Fprintf(peer, "* 1 FETCH (UID 1 RFC822.SIZE %d BODY[] {%d}\r\n%s)\r\n", confirmedOversized, len(part), part)
+							return
 						}
-						// Two 3 KiB unexpected literals exceed the 4 KiB cumulative Phase 1 cap.
-						part := strings.Repeat("u", 3<<10)
-						_, _ = fmt.Fprintf(peer, "* 1 FETCH (UID 1 RFC822.SIZE 100 BODY[] {%d}\r\n%s BODY[TEXT] {%d}\r\n%s)\r\n", len(part), part, len(part), part)
-						return
 					}
 					fmt.Fprintf(peer, "%s OK done\r\n", fields[0])
 				}
@@ -511,65 +524,68 @@ func TestGetMessageBoundaryMultiSectionAndTransportError(t *testing.T) {
 		})
 
 		_, err := s.GetMessage(ctx, "p1-lit", 1, "INBOX", 0)
-		if !errors.Is(err, ErrUnexpectedFetchResponse) {
-			t.Fatalf("Phase 1 giant literal err = %v, want ErrUnexpectedFetchResponse", err)
-		}
-		if errors.Is(err, ErrMessageTooLarge) {
-			t.Fatalf("Phase 1 giant literal on small email misclassified as ErrMessageTooLarge: %v", err)
-		}
+		var tooLarge *MessageTooLargeError
 		var unreachable *UnreachableError
-		if errors.As(err, &unreachable) {
-			t.Fatalf("Phase 1 giant literal masked as UnreachableError: %v", err)
-		}
-		if got := dials.Load(); got != 1 {
-			t.Fatalf("Phase 1 giant literal dials = %d, want 1", got)
+		if !errors.Is(err, ErrUnexpectedFetchResponse) || errors.Is(err, ErrMessageTooLarge) || errors.As(err, &tooLarge) || errors.As(err, &unreachable) {
+			t.Fatalf("Phase 1 4 MiB unexpected literal err = %v (%#v), want protocol error distinct from ErrMessageTooLarge and UnreachableError", err, tooLarge)
 		}
 		if got := bytesSent.Load(); got > 512<<10 {
 			t.Fatalf("Phase 1 transferred %d bytes, want <= 512 KiB", got)
 		}
+		if host.cached.client != nil {
+			t.Fatal("polluted connection remained cached after Phase 1 unexpected literal")
+		}
+		if got := dials.Load(); got != 1 {
+			t.Fatalf("dials after Phase 1 unexpected literal = %d, want 1 (must not retry)", got)
+		}
+
 		// Second call exercises cumulative Phase 1 cap across two 3 KiB unexpected literals.
 		_, err = s.GetMessage(ctx, "p1-lit", 1, "INBOX", 0)
-		if !errors.Is(err, ErrUnexpectedFetchResponse) {
-			t.Fatalf("Phase 1 cumulative unexpected literals err = %v, want ErrUnexpectedFetchResponse", err)
+		if !errors.Is(err, ErrUnexpectedFetchResponse) || errors.Is(err, ErrMessageTooLarge) || errors.As(err, &tooLarge) || errors.As(err, &unreachable) {
+			t.Fatalf("Phase 1 cumulative unexpected literals err = %v, want protocol error distinct from ErrMessageTooLarge", err)
 		}
-		if errors.Is(err, ErrMessageTooLarge) {
-			t.Fatalf("Phase 1 cumulative unexpected literals misclassified as ErrMessageTooLarge: %v", err)
+		if host.cached.client != nil || dials.Load() != 2 {
+			t.Fatalf("after cumulative Phase 1 abort: cached=%v dials=%d, want nil and 2", host.cached.client != nil, dials.Load())
 		}
-		if got := dials.Load(); got != 2 {
-			t.Fatalf("Phase 1 cumulative dials = %d, want 2", got)
+
+		// Third call confirms >MaxMessageBytes unexpected literal on matching UID reports 413.
+		_, err = s.GetMessage(ctx, "p1-lit", 1, "INBOX", 0)
+		if !errors.As(err, &tooLarge) || tooLarge.Size != 60<<20 || tooLarge.Limit != MaxMessageBytes || tooLarge.HTTPStatus() != http.StatusRequestEntityTooLarge {
+			t.Fatalf("Phase 1 confirmed oversized literal err = %v (%#v), want MessageTooLargeError 60 MiB / 413", err, tooLarge)
 		}
-		if host.cached.client != nil {
-			t.Fatal("polluted connection remained cached after Phase 1 abort")
+		if host.cached.client != nil || dials.Load() != 3 {
+			t.Fatalf("after confirmed oversized Phase 1 abort: cached=%v dials=%d, want nil and 3", host.cached.client != nil, dials.Load())
 		}
 	})
 }
 
-type fastCloseSpyConn struct {
+type tlsAbortSpyConn struct {
 	net.Conn
-	streaming             *atomic.Bool
-	writesDuringStream    *atomic.Int32
-	deadlinesDuringStream *atomic.Int32
-	closeOnce             sync.Once
-	closed                chan struct{}
+	closeOnce           sync.Once
+	closed              chan struct{}
+	streaming           *atomic.Bool
+	writesAfterStream   *atomic.Int32
+	deadlineAfterStream *atomic.Int32
 }
 
-func (c *fastCloseSpyConn) Write(p []byte) (int, error) {
+func (c *tlsAbortSpyConn) Write(p []byte) (int, error) {
 	if c.streaming.Load() {
-		c.writesDuringStream.Add(1)
+		c.writesAfterStream.Add(1)
 	}
 	return c.Conn.Write(p)
 }
 
-func (c *fastCloseSpyConn) SetWriteDeadline(t time.Time) error {
-	if c.streaming.Load() && !t.IsZero() {
-		c.deadlinesDuringStream.Add(1)
+func (c *tlsAbortSpyConn) SetWriteDeadline(t time.Time) error {
+	if !t.IsZero() && c.streaming.Load() {
+		c.deadlineAfterStream.Add(1)
 	}
 	return c.Conn.SetWriteDeadline(t)
 }
 
-func (c *fastCloseSpyConn) Close() error {
+func (c *tlsAbortSpyConn) Close() error {
+	err := c.Conn.Close()
 	c.closeOnce.Do(func() { close(c.closed) })
-	return c.Conn.Close()
+	return err
 }
 
 func TestAbortFetchOverTLSClosesImmediatelyWithoutCloseNotifyStall(t *testing.T) {
@@ -600,27 +616,26 @@ func TestAbortFetchOverTLSClosesImmediatelyWithoutCloseNotifyStall(t *testing.T)
 	cliTLS := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: "example.test", RootCAs: roots}
 
 	// Peer stops reading while streaming an oversized literal over TLS.
-	// fastCloseTLSConn must close the raw transport directly without calling
-	// tls.Conn.closeNotify() (which would set a write deadline and write an alert).
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	// Production dialIMAP wraps the TLS client in fastCloseTLSConn so abortFetch
+	// closes the raw transport directly without attempting tls.Conn.closeNotify().
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	a := &MailAccount{ID: "tls-abort", Email: "me@example.com", Username: "me", Password: "pw", IMAPHost: "example.test", IMAPPort: 993, IMAPSecurity: "tls"}
 	var wg sync.WaitGroup
 	var bytesWritten atomic.Int64
 	var streaming atomic.Bool
-	var writesDuringStream, deadlinesDuringStream atomic.Int32
+	var writesAfterStream, deadlineAfterStream atomic.Int32
 	rawClosed := make(chan struct{})
 	peerDone := make(chan struct{})
 	chunk := make([]byte, 32<<10)
-	host := newReaderHost(t, a)
-	host.dial = func(ctx context.Context, _ *MailAccount) (*imapclient.Client, error) {
+	dialRaw := func(ctx context.Context, _ string) (net.Conn, error) {
 		rawClient, rawPeer := net.Pipe()
-		spy := &fastCloseSpyConn{
-			Conn:                  rawClient,
-			streaming:             &streaming,
-			writesDuringStream:    &writesDuringStream,
-			deadlinesDuringStream: &deadlinesDuringStream,
-			closed:                rawClosed,
+		spy := &tlsAbortSpyConn{
+			Conn:                rawClient,
+			closed:              rawClosed,
+			streaming:           &streaming,
+			writesAfterStream:   &writesAfterStream,
+			deadlineAfterStream: &deadlineAfterStream,
 		}
 		wg.Add(1)
 		go func() {
@@ -631,7 +646,7 @@ func TestAbortFetchOverTLSClosesImmediatelyWithoutCloseNotifyStall(t *testing.T)
 			if err := tlsPeer.HandshakeContext(ctx); err != nil {
 				return
 			}
-			fmt.Fprint(tlsPeer, "* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")
+			fmt.Fprint(tlsPeer, "* OK [CAPABILITY IMAP4rev1] ready\r\n")
 			sc := bufio.NewScanner(tlsPeer)
 			for sc.Scan() {
 				line := sc.Text()
@@ -640,14 +655,21 @@ func TestAbortFetchOverTLSClosesImmediatelyWithoutCloseNotifyStall(t *testing.T)
 					continue
 				}
 				switch fields[1] {
+				case "CAPABILITY":
+					fmt.Fprint(tlsPeer, "* CAPABILITY IMAP4rev1\r\n")
+				case "LOGIN":
+					if _, err := fmt.Fprintf(tlsPeer, "%s OK [CAPABILITY IMAP4rev1] done\r\n", fields[0]); err != nil {
+						return
+					}
+					continue
 				case "EXAMINE", "SELECT":
 					fmt.Fprint(tlsPeer, "* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n")
 				case "UID":
 					if !strings.Contains(line, "BODY.PEEK") {
 						fmt.Fprint(tlsPeer, "* 1 FETCH (UID 1 RFC822.SIZE 100)\r\n")
 					} else {
-						// Stream 52 MiB without reading client writes; any closeNotify write
-						// on the client side would register on fastCloseSpyConn and block.
+						// Mark streaming after receiving the Phase 2 command; peer now stops reading
+						// while streaming 52 MiB, so any closeNotify write would both record and stall.
 						streaming.Store(true)
 						fmt.Fprintf(tlsPeer, "* 1 FETCH (UID 1 FLAGS () BODY[] {%d}\r\n", 52<<20)
 						rem := 52 << 20
@@ -667,13 +689,11 @@ func TestAbortFetchOverTLSClosesImmediatelyWithoutCloseNotifyStall(t *testing.T)
 				}
 			}
 		}()
-		tc := tls.Client(spy, cliTLS)
-		if err := tc.HandshakeContext(ctx); err != nil {
-			spy.Close()
-			return nil, err
-		}
-		c := imapclient.New(&fastCloseTLSConn{Conn: tc, raw: spy}, nil)
-		return c, c.WaitGreeting()
+		return spy, nil
+	}
+	host := newReaderHost(t, a)
+	host.dial = func(ctx context.Context, a *MailAccount) (*imapclient.Client, error) {
+		return dialIMAP(ctx, a, dialRaw, func() (string, error) { return "", nil }, nil, cliTLS)
 	}
 	s := NewIMAP(host, IMAPLimits{MaxAge: time.Hour, IdleTimeout: 10 * time.Minute, ProbeAfter: time.Minute, ProbeWait: time.Second})
 	t.Cleanup(func() {
@@ -690,13 +710,13 @@ func TestAbortFetchOverTLSClosesImmediatelyWithoutCloseNotifyStall(t *testing.T)
 	select {
 	case <-rawClosed:
 	default:
-		t.Fatal("raw transport was not closed before GetMessage returned")
+		t.Fatal("underlying raw transport was not closed before GetMessage returned")
 	}
-	if got := writesDuringStream.Load(); got != 0 {
-		t.Fatalf("raw transport saw %d Write calls during TLS abort (closeNotify should be bypassed)", got)
+	if got := writesAfterStream.Load(); got != 0 {
+		t.Fatalf("raw transport saw %d writes during TLS abort (unexpected closeNotify alert)", got)
 	}
-	if got := deadlinesDuringStream.Load(); got != 0 {
-		t.Fatalf("raw transport saw %d SetWriteDeadline calls during TLS abort (closeNotify should be bypassed)", got)
+	if got := deadlineAfterStream.Load(); got != 0 {
+		t.Fatalf("raw transport saw %d SetWriteDeadline calls during TLS abort (unexpected closeNotify path)", got)
 	}
 	select {
 	case <-peerDone:
@@ -729,7 +749,7 @@ func TestListOneBoundsOversizedHeaderAndFallsBack(t *testing.T) {
 	var dials atomic.Int32
 	var headerBytesSent atomic.Int64
 	var fetchMu sync.Mutex
-	var recordedFetches []string
+	var fetchLog []string
 	var wg sync.WaitGroup
 	chunk := make([]byte, 32<<10)
 	for i := range chunk {
@@ -756,33 +776,33 @@ func TestListOneBoundsOversizedHeaderAndFallsBack(t *testing.T) {
 					fmt.Fprint(peer, "* CAPABILITY IMAP4rev1\r\n")
 				case "LOGIN":
 				case "EXAMINE", "SELECT":
-					fmt.Fprint(peer, "* 2 EXISTS\r\n* OK [UIDVALIDITY 15] ok\r\n")
+					fmt.Fprint(peer, "* 3 EXISTS\r\n* OK [UIDVALIDITY 15] ok\r\n")
 				case "UID":
 					switch fields[2] {
 					case "SEARCH":
-						fmt.Fprint(peer, "* SEARCH 1 2\r\n")
+						fmt.Fprint(peer, "* SEARCH 1 2 3\r\n")
 					case "FETCH":
 						reqUIDs := parseTestUIDSet(fields[3])
 						hasPeek := strings.Contains(line, "BODY.PEEK")
 						fetchMu.Lock()
-						recordedFetches = append(recordedFetches, fmt.Sprintf("%v peek=%t", reqUIDs, hasPeek))
+						fetchLog = append(fetchLog, fmt.Sprintf("%s peek=%t", fields[3], hasPeek))
 						fetchMu.Unlock()
-						// Reply strictly for the requested UIDs in descending order so UID 2
-						// completes before UID 1 overflows when both are fetched together.
-						replyUIDs := slices.Clone(reqUIDs)
-						slices.Reverse(replyUIDs)
-						for _, u := range replyUIDs {
+						// Reply strictly for requested UIDs, newest first so UID 3 commits before UID 2 overflows.
+						for _, u := range []uint32{3, 2, 1} {
+							if !slices.Contains(reqUIDs, u) {
+								continue
+							}
 							switch u {
+							case 3:
+								if hasPeek {
+									fmt.Fprint(peer, `* 3 FETCH (UID 3 FLAGS () ENVELOPE ("Wed, 04 Jan 2006 15:04:05 -0700" "Healthy Before" (("Bob" NIL "bob" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<h3@example.com>") BODY[HEADER.FIELDS (CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] {26}`+"\r\nContent-Type: text/plain\r\n BODY[TEXT]<0> {2}\r\nok)\r\n")
+								} else {
+									fmt.Fprint(peer, `* 3 FETCH (UID 3 FLAGS () ENVELOPE ("Wed, 04 Jan 2006 15:04:05 -0700" "Healthy Before" (("Bob" NIL "bob" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<h3@example.com>"))`+"\r\n")
+								}
 							case 2:
 								if hasPeek {
-									fmt.Fprint(peer, `* 2 FETCH (UID 2 FLAGS () ENVELOPE ("Tue, 03 Jan 2006 15:04:05 -0700" "Healthy" (("Bob" NIL "bob" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<h@example.com>") BODY[HEADER.FIELDS (CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] {26}`+"\r\nContent-Type: text/plain\r\n BODY[TEXT]<0> {2}\r\nok)\r\n")
-								} else {
-									fmt.Fprint(peer, `* 2 FETCH (UID 2 FLAGS () ENVELOPE ("Tue, 03 Jan 2006 15:04:05 -0700" "Healthy" (("Bob" NIL "bob" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<h@example.com>"))`+"\r\n")
-								}
-							case 1:
-								if hasPeek {
 									prefix := "Content-Type: text/plain; x="
-									fmt.Fprintf(peer, `* 1 FETCH (UID 1 FLAGS () ENVELOPE ("Mon, 02 Jan 2006 15:04:05 -0700" "Poison Header" (("Alice" NIL "alice" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<p@example.com>") BODY[HEADER.FIELDS (CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] {%d}`+"\r\n%s", hugeHeaderBytes, prefix)
+									fmt.Fprintf(peer, `* 2 FETCH (UID 2 FLAGS () ENVELOPE ("Tue, 03 Jan 2006 15:04:05 -0700" "Poison Header" (("Alice" NIL "alice" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<p@example.com>") BODY[HEADER.FIELDS (CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] {%d}`+"\r\n%s", hugeHeaderBytes, prefix)
 									rem := hugeHeaderBytes - len(prefix)
 									for rem > 0 {
 										n := min(len(chunk), rem)
@@ -797,7 +817,13 @@ func TestListOneBoundsOversizedHeaderAndFallsBack(t *testing.T) {
 										return
 									}
 								} else {
-									fmt.Fprint(peer, `* 1 FETCH (UID 1 FLAGS () ENVELOPE ("Mon, 02 Jan 2006 15:04:05 -0700" "Poison Header" (("Alice" NIL "alice" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<p@example.com>"))`+"\r\n")
+									fmt.Fprint(peer, `* 2 FETCH (UID 2 FLAGS () ENVELOPE ("Tue, 03 Jan 2006 15:04:05 -0700" "Poison Header" (("Alice" NIL "alice" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<p@example.com>"))`+"\r\n")
+								}
+							case 1:
+								if hasPeek {
+									fmt.Fprint(peer, `* 1 FETCH (UID 1 FLAGS () ENVELOPE ("Mon, 02 Jan 2006 15:04:05 -0700" "Healthy After" (("Carol" NIL "carol" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<h1@example.com>") BODY[HEADER.FIELDS (CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] {26}`+"\r\nContent-Type: text/plain\r\n BODY[TEXT]<0> {5}\r\nafter)\r\n")
+								} else {
+									fmt.Fprint(peer, `* 1 FETCH (UID 1 FLAGS () ENVELOPE ("Mon, 02 Jan 2006 15:04:05 -0700" "Healthy After" (("Carol" NIL "carol" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<h1@example.com>"))`+"\r\n")
 								}
 							}
 						}
@@ -830,27 +856,33 @@ func TestListOneBoundsOversizedHeaderAndFallsBack(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListMessages with oversized header: %v", err)
 	}
-	if len(res.Messages) != 2 || res.Messages[0].UID != 2 || res.Messages[1].UID != 1 || res.Messages[1].Subject != "Poison Header" {
-		t.Fatalf("ListMessages = %+v, want exactly 2 unique summaries [UID 2, UID 1]", res.Messages)
+	if len(res.Messages) != 3 ||
+		res.Messages[0].UID != 3 || res.Messages[0].Subject != "Healthy Before" ||
+		res.Messages[1].UID != 2 || res.Messages[1].Subject != "Poison Header" ||
+		res.Messages[2].UID != 1 || res.Messages[2].Subject != "Healthy After" {
+		t.Fatalf("ListMessages = %+v, want exactly 3 unique summaries [UID 3, UID 2, UID 1]", res.Messages)
 	}
 	if res.Messages[0].Snippet != "ok" {
-		t.Fatalf("healthy UID 2 snippet = %q, want %q", res.Messages[0].Snippet, "ok")
+		t.Fatalf("healthy UID 3 snippet = %q, want %q", res.Messages[0].Snippet, "ok")
 	}
 	if res.Messages[1].Snippet != "" {
-		t.Fatalf("poison UID 1 snippet = %q, want empty", res.Messages[1].Snippet)
+		t.Fatalf("poison UID 2 snippet = %q, want empty", res.Messages[1].Snippet)
+	}
+	if res.Messages[2].Snippet != "after" {
+		t.Fatalf("healthy UID 1 snippet = %q, want %q", res.Messages[2].Snippet, "after")
+	}
+	fetchMu.Lock()
+	gotFetches := slices.Clone(fetchLog)
+	fetchMu.Unlock()
+	wantFetches := []string{"1:3 peek=true", "2 peek=false", "1 peek=true"}
+	if !slices.Equal(gotFetches, wantFetches) {
+		t.Fatalf("FETCH sequence = %v, want %v (retry with BODY.PEEK must request only healthy UID 1)", gotFetches, wantFetches)
 	}
 	if got := headerBytesSent.Load(); got > 512<<10 {
 		t.Fatalf("listOne read %d bytes of oversized header, want <= 512 KiB", got)
 	}
 	if got := dials.Load(); got != 2 {
-		t.Fatalf("dials = %d, want 2 (abort polluted conn + isolated fallback for UID 1)", got)
-	}
-	fetchMu.Lock()
-	gotFetches := slices.Clone(recordedFetches)
-	fetchMu.Unlock()
-	wantFetches := []string{"[1 2] peek=true", "[1] peek=false"}
-	if !slices.Equal(gotFetches, wantFetches) {
-		t.Fatalf("fetches = %v, want %v (only poison UID 1 should retry without BODY.PEEK)", gotFetches, wantFetches)
+		t.Fatalf("dials = %d, want 2 (abort polluted conn + isolated retry for UID 2 and healthy UID 1)", got)
 	}
 }
 
@@ -1077,8 +1109,6 @@ func TestListOneIsolatesPoisonUIDAcrossBatchesAndCapsGlobalOverflow(t *testing.T
 		const hugeHeaderBytes = 4 << 20
 		var dials atomic.Int32
 		var headerBytesSent atomic.Int64
-		var fetchMu sync.Mutex
-		var recordedFetches []string
 		var wg sync.WaitGroup
 		chunk := make([]byte, 32<<10)
 		for i := range chunk {
@@ -1113,9 +1143,6 @@ func TestListOneIsolatesPoisonUIDAcrossBatchesAndCapsGlobalOverflow(t *testing.T
 						case "FETCH":
 							reqUIDs := parseTestUIDSet(fields[3])
 							hasPeek := strings.Contains(line, "BODY.PEEK")
-							fetchMu.Lock()
-							recordedFetches = append(recordedFetches, fmt.Sprintf("%v peek=%t", reqUIDs, hasPeek))
-							fetchMu.Unlock()
 							hdr := "Content-Type: text/plain\r\n\r\n"
 							for _, u := range reqUIDs {
 								if hasPeek && u == 5 {
@@ -1196,13 +1223,6 @@ func TestListOneIsolatesPoisonUIDAcrossBatchesAndCapsGlobalOverflow(t *testing.T
 		if got := headerBytesSent.Load(); got > 512<<10 {
 			t.Fatalf("transferred %d bytes for poison header, want <= 512 KiB", got)
 		}
-		fetchMu.Lock()
-		gotFetches := slices.Clone(recordedFetches)
-		fetchMu.Unlock()
-		wantFetches := []string{"[4 5 6] peek=true", "[5] peek=false", "[6] peek=true", "[1 2 3] peek=true"}
-		if !slices.Equal(gotFetches, wantFetches) {
-			t.Fatalf("fetches = %v, want %v", gotFetches, wantFetches)
-		}
 	})
 
 	t.Run("server ignoring Partial on every message falls back page-wide within retry budget", func(t *testing.T) {
@@ -1220,6 +1240,8 @@ func TestListOneIsolatesPoisonUIDAcrossBatchesAndCapsGlobalOverflow(t *testing.T
 		}
 		const hugeBodyBytes = 2 << 20
 		var dials atomic.Int32
+		var fetchMu sync.Mutex
+		var fetchLog []string
 		var wg sync.WaitGroup
 		chunk := make([]byte, 32<<10)
 
@@ -1251,6 +1273,9 @@ func TestListOneIsolatesPoisonUIDAcrossBatchesAndCapsGlobalOverflow(t *testing.T
 						case "FETCH":
 							reqUIDs := parseTestUIDSet(fields[3])
 							hasPeek := strings.Contains(line, "BODY.PEEK")
+							fetchMu.Lock()
+							fetchLog = append(fetchLog, fmt.Sprintf("%s peek=%t", fields[3], hasPeek))
+							fetchMu.Unlock()
 							for _, u := range reqUIDs {
 								if hasPeek {
 									fmt.Fprintf(peer, `* %d FETCH (UID %d FLAGS () ENVELOPE ("Mon, 02 Jan 2006 15:04:%02d -0700" "Msg %d" (("Bob" NIL "bob" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<g%d@example.com>") BODY[TEXT]<0> {%d}`+"\r\n", u, u, u, u, u, hugeBodyBytes)
@@ -1298,8 +1323,304 @@ func TestListOneIsolatesPoisonUIDAcrossBatchesAndCapsGlobalOverflow(t *testing.T
 		if len(res.Messages) != 4 {
 			t.Fatalf("len(messages) = %d, want 4 (%+v)", len(res.Messages), res.Messages)
 		}
-		if got := dials.Load(); got > ConnTries+2 {
-			t.Fatalf("dials = %d, exceeded fixed budget %d", got, ConnTries+2)
+		for i, wantUID := range []uint32{4, 3, 2, 1} {
+			m := res.Messages[i]
+			wantSubj := fmt.Sprintf("Msg %d", wantUID)
+			if m.UID != wantUID || m.Subject != wantSubj || m.From.Email != "bob@example.com" || m.Snippet != "" {
+				t.Fatalf("messages[%d] = %+v, want UID %d Subject %q From bob@example.com empty snippet", i, m, wantUID, wantSubj)
+			}
+		}
+		fetchMu.Lock()
+		gotFetches := slices.Clone(fetchLog)
+		fetchMu.Unlock()
+		wantFetches := []string{"1:4 peek=true", "1 peek=false", "2:4 peek=true", "2:4 peek=false"}
+		if !slices.Equal(gotFetches, wantFetches) {
+			t.Fatalf("FETCH sequence = %v, want %v", gotFetches, wantFetches)
+		}
+		if got := dials.Load(); got != 3 || got > ConnTries+2 {
+			t.Fatalf("dials = %d, want 3 (<= %d)", got, ConnTries+2)
+		}
+	})
+
+	t.Run("transport drop plus BODYSTRUCTURE fallback plus global preview overflow disables previews for final try", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		a := &MailAccount{
+			ID:           "list-stacked-fallbacks",
+			Email:        "me@example.com",
+			Username:     "me",
+			Password:     "pw",
+			IMAPHost:     "example.test",
+			IMAPPort:     143,
+			IMAPSecurity: "none",
+		}
+		const hugeBodyBytes = 2 << 20
+		var dials atomic.Int32
+		var fetchMu sync.Mutex
+		var fetchLog []string
+		var wg sync.WaitGroup
+		chunk := make([]byte, 32<<10)
+
+		dial := func(context.Context, string) (net.Conn, error) {
+			client, peer := net.Pipe()
+			n := dials.Add(1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer peer.Close()
+				fmt.Fprint(peer, "* OK [CAPABILITY IMAP4rev1] ready\r\n")
+				sc := bufio.NewScanner(peer)
+				for sc.Scan() {
+					line := sc.Text()
+					fields := strings.Fields(line)
+					if len(fields) < 2 {
+						continue
+					}
+					switch fields[1] {
+					case "CAPABILITY":
+						fmt.Fprint(peer, "* CAPABILITY IMAP4rev1\r\n")
+					case "LOGIN":
+					case "EXAMINE", "SELECT":
+						fmt.Fprint(peer, "* 3 EXISTS\r\n* OK [UIDVALIDITY 25] ok\r\n")
+					case "UID":
+						switch fields[2] {
+						case "SEARCH":
+							fmt.Fprint(peer, "* SEARCH 1 2 3\r\n")
+						case "FETCH":
+							reqUIDs := parseTestUIDSet(fields[3])
+							hasStruct := strings.Contains(line, "BODYSTRUCTURE")
+							hasPeek := strings.Contains(line, "BODY.PEEK")
+							fetchMu.Lock()
+							fetchLog = append(fetchLog, fmt.Sprintf("dial%d:%s struct=%t peek=%t", n, fields[3], hasStruct, hasPeek))
+							fetchMu.Unlock()
+							switch n {
+							case 1:
+								// Ordinary mid-fetch transport drop consumes the normal retry.
+								return
+							case 2:
+								// Malformed BODYSTRUCTURE triggers BodyStructure fallback.
+								fmt.Fprint(peer, "* 1 FETCH (UID 1 BODYSTRUCTURE NIL)\r\n")
+								_, _ = io.Copy(io.Discard, peer)
+								return
+							case 3, 4:
+								// First preview overflow on dial 3 isolates UID 1; second overflow
+								// on dial 4 (UID 2) disables BodySection page-wide for dial 5.
+								for _, u := range reqUIDs {
+									if hasPeek {
+										fmt.Fprintf(peer, `* %d FETCH (UID %d FLAGS () ENVELOPE ("Mon, 02 Jan 2006 15:04:%02d -0700" "Stacked %d" (("Bob" NIL "bob" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<s%d@example.com>") BODY[TEXT]<0> {%d}`+"\r\n", u, u, u, u, u, hugeBodyBytes)
+										rem := hugeBodyBytes
+										for rem > 0 {
+											w, err := peer.Write(chunk[:min(len(chunk), rem)])
+											if err != nil {
+												return
+											}
+											rem -= w
+										}
+										return
+									}
+									fmt.Fprintf(peer, `* %d FETCH (UID %d FLAGS () ENVELOPE ("Mon, 02 Jan 2006 15:04:%02d -0700" "Stacked %d" (("Bob" NIL "bob" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<s%d@example.com>"))`+"\r\n", u, u, u, u, u)
+								}
+							default:
+								if hasStruct || hasPeek {
+									t.Errorf("final dial %d still requested stripped fields: %s", n, line)
+								}
+								for _, u := range reqUIDs {
+									fmt.Fprintf(peer, `* %d FETCH (UID %d FLAGS () ENVELOPE ("Mon, 02 Jan 2006 15:04:%02d -0700" "Stacked %d" (("Bob" NIL "bob" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<s%d@example.com>"))`+"\r\n", u, u, u, u, u)
+								}
+							}
+						}
+					}
+					if _, err := fmt.Fprintf(peer, "%s OK done\r\n", fields[0]); err != nil {
+						return
+					}
+				}
+			}()
+			return client, nil
+		}
+
+		host := newReaderHost(t, a)
+		host.dial = func(ctx context.Context, a *MailAccount) (*imapclient.Client, error) {
+			return DialIMAP(ctx, a, dial, func() (string, error) { return "", nil }, nil)
+		}
+		s := NewIMAP(host, IMAPLimits{MaxAge: time.Hour, IdleTimeout: 10 * time.Minute, ProbeAfter: time.Minute, ProbeWait: time.Second})
+		t.Cleanup(func() {
+			if host.cached.client != nil {
+				host.cached.client.Close()
+			}
+			wg.Wait()
+		})
+
+		res, err := s.ListMessages(ctx, ListOptions{AccountID: a.ID, Mailbox: "INBOX", Limit: 10})
+		if err != nil {
+			t.Fatalf("ListMessages with stacked drop+BODYSTRUCTURE+overflow: %v", err)
+		}
+		if len(res.Messages) != 3 {
+			t.Fatalf("len(messages) = %d, want 3 (%+v)", len(res.Messages), res.Messages)
+		}
+		for i, wantUID := range []uint32{3, 2, 1} {
+			m := res.Messages[i]
+			wantSubj := fmt.Sprintf("Stacked %d", wantUID)
+			if m.UID != wantUID || m.Subject != wantSubj || m.Snippet != "" {
+				t.Fatalf("messages[%d] = %+v, want UID %d Subject %q empty snippet", i, m, wantUID, wantSubj)
+			}
+		}
+		fetchMu.Lock()
+		gotFetches := slices.Clone(fetchLog)
+		fetchMu.Unlock()
+		wantFetches := []string{
+			"dial1:1:3 struct=true peek=true",
+			"dial2:1:3 struct=true peek=true",
+			"dial3:1:3 struct=false peek=true",
+			"dial4:1 struct=false peek=false",
+			"dial4:2:3 struct=false peek=true",
+			"dial5:2:3 struct=false peek=false",
+		}
+		if !slices.Equal(gotFetches, wantFetches) {
+			t.Fatalf("FETCH sequence = %v, want %v", gotFetches, wantFetches)
+		}
+		if got := dials.Load(); got != maxFallbackTries {
+			t.Fatalf("dials = %d, want %d", got, maxFallbackTries)
+		}
+	})
+
+	t.Run("UIDVALIDITY change restores preview fetching and still caps total retries", func(t *testing.T) {
+		for _, newGenOverflows := range []bool{false, true} {
+			name := "healthy new generation gets previews"
+			if newGenOverflows {
+				name = "overflowing new generation falls back within retry cap"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+
+				a := &MailAccount{
+					ID:           "list-uidvalidity-reset",
+					Email:        "me@example.com",
+					Username:     "me",
+					Password:     "pw",
+					IMAPHost:     "example.test",
+					IMAPPort:     143,
+					IMAPSecurity: "none",
+				}
+				const hugeBodyBytes = 2 << 20
+				var dials atomic.Int32
+				var fetchMu sync.Mutex
+				var fetchLog []string
+				var wg sync.WaitGroup
+				chunk := make([]byte, 32<<10)
+
+				dial := func(context.Context, string) (net.Conn, error) {
+					client, peer := net.Pipe()
+					n := dials.Add(1)
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						defer peer.Close()
+						fmt.Fprint(peer, "* OK [CAPABILITY IMAP4rev1] ready\r\n")
+						sc := bufio.NewScanner(peer)
+						for sc.Scan() {
+							line := sc.Text()
+							fields := strings.Fields(line)
+							if len(fields) < 2 {
+								continue
+							}
+							switch fields[1] {
+							case "CAPABILITY":
+								fmt.Fprint(peer, "* CAPABILITY IMAP4rev1\r\n")
+							case "LOGIN":
+							case "EXAMINE", "SELECT":
+								if n <= 2 {
+									fmt.Fprint(peer, "* 2 EXISTS\r\n* OK [UIDVALIDITY 30] ok\r\n")
+								} else {
+									fmt.Fprint(peer, "* 2 EXISTS\r\n* OK [UIDVALIDITY 31] ok\r\n")
+								}
+							case "UID":
+								switch fields[2] {
+								case "SEARCH":
+									if n <= 2 {
+										fmt.Fprint(peer, "* SEARCH 1 2\r\n")
+									} else {
+										fmt.Fprint(peer, "* SEARCH 10 11\r\n")
+									}
+								case "FETCH":
+									reqUIDs := parseTestUIDSet(fields[3])
+									hasPeek := strings.Contains(line, "BODY.PEEK")
+									fetchMu.Lock()
+									fetchLog = append(fetchLog, fmt.Sprintf("dial%d:%s peek=%t", n, fields[3], hasPeek))
+									fetchMu.Unlock()
+									hdr := "Content-Type: text/plain\r\n\r\n"
+									for _, u := range reqUIDs {
+										overflow := (n <= 2 && hasPeek) || (n >= 3 && newGenOverflows && hasPeek)
+										if overflow {
+											fmt.Fprintf(peer, `* %d FETCH (UID %d FLAGS () ENVELOPE ("Mon, 02 Jan 2006 15:04:%02d -0700" "Msg %d" (("Bob" NIL "bob" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<u%d@example.com>") BODY[TEXT]<0> {%d}`+"\r\n", u, u, u%60, u, u, hugeBodyBytes)
+											rem := hugeBodyBytes
+											for rem > 0 {
+												w, err := peer.Write(chunk[:min(len(chunk), rem)])
+												if err != nil {
+													return
+												}
+												rem -= w
+											}
+											return
+										}
+										if hasPeek {
+											snip := fmt.Sprintf("fresh-%d", u)
+											fmt.Fprintf(peer, `* %d FETCH (UID %d FLAGS () ENVELOPE ("Mon, 02 Jan 2006 15:04:%02d -0700" "Fresh %d" (("Bob" NIL "bob" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<u%d@example.com>") BODY[HEADER.FIELDS (CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] {%d}`+"\r\n%s BODY[TEXT]<0> {%d}\r\n%s)\r\n", u, u, u%60, u, u, len(hdr), hdr, len(snip), snip)
+										} else {
+											fmt.Fprintf(peer, `* %d FETCH (UID %d FLAGS () ENVELOPE ("Mon, 02 Jan 2006 15:04:%02d -0700" "Fresh %d" (("Bob" NIL "bob" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<u%d@example.com>"))`+"\r\n", u, u, u%60, u, u)
+										}
+									}
+								}
+							}
+							if _, err := fmt.Fprintf(peer, "%s OK done\r\n", fields[0]); err != nil {
+								return
+							}
+						}
+					}()
+					return client, nil
+				}
+
+				host := newReaderHost(t, a)
+				host.dial = func(ctx context.Context, a *MailAccount) (*imapclient.Client, error) {
+					return DialIMAP(ctx, a, dial, func() (string, error) { return "", nil }, nil)
+				}
+				s := NewIMAP(host, IMAPLimits{MaxAge: time.Hour, IdleTimeout: 10 * time.Minute, ProbeAfter: time.Minute, ProbeWait: time.Second})
+				t.Cleanup(func() {
+					if host.cached.client != nil {
+						host.cached.client.Close()
+					}
+					wg.Wait()
+				})
+
+				res, err := s.ListMessages(ctx, ListOptions{AccountID: a.ID, Mailbox: "INBOX", Limit: 10})
+				if err != nil {
+					t.Fatalf("ListMessages across UIDVALIDITY change: %v", err)
+				}
+				if res.UIDValidity != 31 || len(res.Messages) != 2 || res.Messages[0].UID != 11 || res.Messages[1].UID != 10 {
+					t.Fatalf("result = %+v, want UIDVALIDITY 31 with UIDs [11, 10]", res)
+				}
+				fetchMu.Lock()
+				gotFetches := slices.Clone(fetchLog)
+				fetchMu.Unlock()
+				if !newGenOverflows {
+					if res.Messages[0].Snippet != "fresh-11" || res.Messages[1].Snippet != "fresh-10" {
+						t.Fatalf("new generation lost restored previews: %+v", res.Messages)
+					}
+					wantFetches := []string{"dial1:1:2 peek=true", "dial2:1 peek=false", "dial2:2 peek=true", "dial3:10:11 peek=true"}
+					if !slices.Equal(gotFetches, wantFetches) || dials.Load() != 3 {
+						t.Fatalf("fetches=%v dials=%d, want %v and 3", gotFetches, dials.Load(), wantFetches)
+					}
+				} else {
+					if res.Messages[0].Snippet != "" || res.Messages[1].Snippet != "" {
+						t.Fatalf("expected summary-only fallback on overflowing new generation: %+v", res.Messages)
+					}
+					wantFetches := []string{"dial1:1:2 peek=true", "dial2:1 peek=false", "dial2:2 peek=true", "dial3:10:11 peek=true", "dial4:10 peek=false", "dial4:11 peek=true", "dial5:11 peek=false"}
+					if !slices.Equal(gotFetches, wantFetches) || dials.Load() != maxFallbackTries {
+						t.Fatalf("fetches=%v dials=%d, want %v and %d", gotFetches, dials.Load(), wantFetches, maxFallbackTries)
+					}
+				}
+			})
 		}
 	})
 }
@@ -1349,18 +1670,20 @@ func TestListOneMidLiteralTruncationReconnectAndExhaustion(t *testing.T) {
 							reqUIDs := parseTestUIDSet(fields[3])
 							hdr := "Content-Type: text/plain\r\n\r\n"
 							if n == 1 {
-								fmt.Fprintf(peer, `* 2 FETCH (UID 2 FLAGS () ENVELOPE ("Tue, 03 Jan 2006 15:04:05 -0700" "Second" (("Bob" NIL "bob" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<t2@example.com>") BODY[HEADER.FIELDS (CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] {%d}`+"\r\n%s BODY[TEXT]<0> {6}\r\nsnip-2)\r\n", len(hdr), hdr)
-								// Truncate UID 1's valid-sized literal mid-stream and drop the connection.
-								fmt.Fprint(peer, `* 1 FETCH (UID 1 FLAGS () ENVELOPE ("Mon, 02 Jan 2006 15:04:05 -0700" "First" (("Alice" NIL "alice" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<t1@example.com>") BODY[HEADER.FIELDS (CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] {4096}`+"\r\nContent-Type: text/plain")
-								return
-							}
-							for _, u := range reqUIDs {
-								switch u {
-								case 2:
+								if slices.Contains(reqUIDs, 2) {
 									fmt.Fprintf(peer, `* 2 FETCH (UID 2 FLAGS () ENVELOPE ("Tue, 03 Jan 2006 15:04:05 -0700" "Second" (("Bob" NIL "bob" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<t2@example.com>") BODY[HEADER.FIELDS (CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] {%d}`+"\r\n%s BODY[TEXT]<0> {6}\r\nsnip-2)\r\n", len(hdr), hdr)
-								case 1:
-									fmt.Fprintf(peer, `* 1 FETCH (UID 1 FLAGS () ENVELOPE ("Mon, 02 Jan 2006 15:04:05 -0700" "First" (("Alice" NIL "alice" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<t1@example.com>") BODY[HEADER.FIELDS (CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] {%d}`+"\r\n%s BODY[TEXT]<0> {6}\r\nsnip-1)\r\n", len(hdr), hdr)
 								}
+								if slices.Contains(reqUIDs, 1) {
+									// Truncate UID 1's valid-sized literal mid-stream and drop the connection.
+									fmt.Fprint(peer, `* 1 FETCH (UID 1 FLAGS () ENVELOPE ("Mon, 02 Jan 2006 15:04:05 -0700" "First" (("Alice" NIL "alice" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<t1@example.com>") BODY[HEADER.FIELDS (CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] {4096}`+"\r\nContent-Type: text/plain")
+									return
+								}
+							}
+							if slices.Contains(reqUIDs, 2) {
+								fmt.Fprintf(peer, `* 2 FETCH (UID 2 FLAGS () ENVELOPE ("Tue, 03 Jan 2006 15:04:05 -0700" "Second" (("Bob" NIL "bob" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<t2@example.com>") BODY[HEADER.FIELDS (CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] {%d}`+"\r\n%s BODY[TEXT]<0> {6}\r\nsnip-2)\r\n", len(hdr), hdr)
+							}
+							if slices.Contains(reqUIDs, 1) {
+								fmt.Fprintf(peer, `* 1 FETCH (UID 1 FLAGS () ENVELOPE ("Mon, 02 Jan 2006 15:04:05 -0700" "First" (("Alice" NIL "alice" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<t1@example.com>") BODY[HEADER.FIELDS (CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] {%d}`+"\r\n%s BODY[TEXT]<0> {6}\r\nsnip-1)\r\n", len(hdr), hdr)
 							}
 						}
 					}

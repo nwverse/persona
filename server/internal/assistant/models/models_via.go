@@ -31,9 +31,27 @@ func (s *Component) AiClient(c ai.Config) *ai.Client {
 		return s.RunClient(c)
 	}
 	if c.ViaMachine == "" {
-		return ai.New(c)
+		transport, err := launcherProxyTransport(c.Proxy, c.NoProxy)
+		if err != nil {
+			return ai.NewWith(c, failingRoundTripper{err: ErrProxy})
+		}
+		if transport == nil {
+			return ai.New(c)
+		}
+		// The helper disables idle keep-alives for its one-off transports. AiClient can be resolved per request, so
+		// retaining a separate idle pool for each resolution would leak connections and file descriptors.
+		return ai.NewWith(c, transport)
+	}
+	if err := checkViaProxy(c.ViaMachine, c.Proxy, c.NoProxy); err != nil {
+		return ai.NewWith(c, failingRoundTripper{err: err})
 	}
 	return ai.NewWith(c, ViaNode{S: s, Machine: c.ViaMachine})
+}
+
+type failingRoundTripper struct{ err error }
+
+func (f failingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, f.err
 }
 
 // ViaNode sends a request through a computer's node: one model.http call, its answer read to the end there.
@@ -62,10 +80,10 @@ func (v ViaNode) RoundTrip(r *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	var out json.RawMessage
-	if v.S.host.DeviceLayer() == nil {
+	if v.S.deviceLayer() == nil {
 		err = devices.ErrNoMachine
 	} else {
-		out, err = v.S.host.DeviceLayer().CallNode(ctx, v.Machine, proto.MethodModelHTTP, raw)
+		out, err = v.S.deviceLayer().CallNode(ctx, v.Machine, proto.MethodModelHTTP, raw)
 	}
 	clear(raw) // it holds the key
 	if err != nil {

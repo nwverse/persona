@@ -15,6 +15,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/mainchat"
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -90,6 +92,24 @@ func (st *handoffStore) PendingMachineHandoffs(context.Context) ([]db.FeedRow, e
 	return st.pending(), st.pendingErr
 }
 
+func (st *handoffStore) FeedItem(_ context.Context, id string) (*db.FeedRow, error) {
+	st.h.mu.Lock()
+	defer st.h.mu.Unlock()
+	if st.h.feedErr != nil {
+		return nil, st.h.feedErr
+	}
+	it, ok := st.h.feed[id]
+	if !ok {
+		return nil, nil
+	}
+	if st.h.hideFeed > 0 {
+		st.h.hideFeed--
+		return nil, nil
+	}
+	row := feedwindow.FeedRowOfItem(it)
+	return &row, nil
+}
+
 func (st *handoffStore) UpdateMachineHandoff(_ context.Context, id string, before, after json.RawMessage, at time.Time) (bool, error) {
 	st.h.mu.Lock()
 	defer st.h.mu.Unlock()
@@ -131,7 +151,11 @@ func (h *fakeHost) HandoffTodo(machine, session string) (string, string, bool) {
 	return t.id, t.title, ok
 }
 
-func (h *fakeHost) Main(context.Context) (string, error) { return h.main, h.mainErr }
+func (h *fakeHost) component() *Component {
+	c := New(h, WithWake(h.wake))
+	c.reserveMainHook = func(context.Context) (string, error) { return h.main, h.mainErr }
+	return c
+}
 
 func (h *fakeHost) AppendFeedItem(_ context.Context, id string, once bool, conversation, kind, ref string, body any, at time.Time) (assistantwire.FeedItem, bool, error) {
 	h.mu.Lock()
@@ -152,30 +176,11 @@ func (h *fakeHost) AppendFeedItem(_ context.Context, id string, once bool, conve
 	return it, true, nil
 }
 
-func (h *fakeHost) FeedItem(_ context.Context, id string) (*assistantwire.FeedItem, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.feedErr != nil {
-		return nil, h.feedErr
-	}
-	it, ok := h.feed[id]
-	if !ok {
-		return nil, nil
-	}
-	if h.hideFeed > 0 {
-		h.hideFeed--
-		return nil, nil
-	}
-	return &it, nil
-}
-
 func (h *fakeHost) BroadcastFeedItem(_ context.Context, conversation string, item assistantwire.FeedItem) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.broadcasts = append(h.broadcasts, broadcast{conversation, item})
 }
-
-func (h *fakeHost) Wake() chan struct{} { return h.wake }
 
 func (h *fakeHost) HandoffByOp(_ context.Context, todoID, operationID string) (*assistantwire.TodoContextHandoff, error) {
 	h.mu.Lock()
@@ -267,7 +272,7 @@ func TestValidMachineHandoffChecksTheRequest(t *testing.T) {
 
 func TestRouteChecksTheCallerAndTheBody(t *testing.T) {
 	h, _ := newHost(t)
-	New(h).Routes()
+	h.component().Routes()
 	if got := h.Patterns(); !reflect.DeepEqual(got, []string{assistantwire.MachineHandoffRoute}) {
 		t.Fatalf("routes %v", got)
 	}
@@ -321,7 +326,7 @@ func TestEnqueueWritesTheJobOnceAndWakesTheLoop(t *testing.T) {
 	h.SetSessions("box", proto.Session{SessionID: "a1", Title: "Shown title"}, proto.Session{SessionID: "a3", Title: "Lone agent"})
 	h.todos[assistantwire.SessionRef{MachineID: "box", SessionID: "a1"}] = todoRow{"t1", "First to-do"}
 	h.todos[assistantwire.SessionRef{MachineID: "box", SessionID: "a2"}] = todoRow{"t2", "Second to-do"}
-	c := New(h)
+	c := h.component()
 	before := time.Now()
 	item, status, err := c.enqueueMachineHandoff(ctx, request("a1", "a2", "a3"))
 	if err != nil || status != 0 {
@@ -372,7 +377,7 @@ func TestEnqueueWaitsForAnOfflineSource(t *testing.T) {
 	h, _ := newHost(t)
 	h.SetDevices(assistantwire.Device{ID: "box", Name: "Old computer"}, assistantwire.Device{ID: "server", Name: "New computer", Reachable: true})
 	h.todos[assistantwire.SessionRef{MachineID: "box", SessionID: "a1"}] = todoRow{"t1", "First to-do"}
-	item, _, err := New(h).enqueueMachineHandoff(context.Background(), request("a1", "a2"))
+	item, _, err := h.component().enqueueMachineHandoff(context.Background(), request("a1", "a2"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,7 +392,7 @@ func TestEnqueueWaitsForAnOfflineSource(t *testing.T) {
 
 func TestEnqueueTakesTheItemAnotherRequestWroteMeanwhile(t *testing.T) {
 	h, _ := newHost(t)
-	c := New(h)
+	c := h.component()
 	first, _, err := c.enqueueMachineHandoff(context.Background(), request("a1"))
 	if err != nil {
 		t.Fatal(err)
@@ -433,7 +438,7 @@ func TestEnqueueRefuses(t *testing.T) {
 	} {
 		h, _ := newHost(t)
 		tc.setup(h)
-		item, status, err := New(h).enqueueMachineHandoff(context.Background(), request("a1"))
+		item, status, err := h.component().enqueueMachineHandoff(context.Background(), request("a1"))
 		if status != tc.status || err == nil || errKey(err) != tc.key || !reflect.DeepEqual(item, assistantwire.FeedItem{}) {
 			t.Errorf("%s: item %+v status %d err %v, want %d %q", tc.name, item, status, err, tc.status, tc.key)
 		}
@@ -446,7 +451,7 @@ func TestEnqueueRefuses(t *testing.T) {
 	}
 	h, _ := newHost(t)
 	h.mainErr = errors.New("no main")
-	_, _, _ = New(h).enqueueMachineHandoff(context.Background(), request("a1"))
+	_, _, _ = h.component().enqueueMachineHandoff(context.Background(), request("a1"))
 	if logs := h.Logs(); len(logs) != 1 || logs[0] != "machine handoff: main conversation: no main" {
 		t.Fatalf("logs %q", logs)
 	}
@@ -482,7 +487,7 @@ func TestAdvanceMovesEachAgentAndTellsTheApps(t *testing.T) {
 		},
 	})
 	before := time.Now()
-	New(h).advanceMachineHandoff(ctx, st, row)
+	h.component().advanceMachineHandoff(ctx, st, row)
 	if len(h.executes) != 2 {
 		t.Fatalf("handoffs %+v", h.executes)
 	}
@@ -569,14 +574,14 @@ func TestAdvanceWaitsForTheSourceADay(t *testing.T) {
 			},
 		}
 		row := savedRow(t, h, time.Now().Add(-23*time.Hour), job)
-		New(h).advanceMachineHandoff(ctx, st, row)
+		h.component().advanceMachineHandoff(ctx, st, row)
 		job.Items[0].State, job.State = assistantwire.MachineHandoffItemStateWaitingForSource, assistantwire.MachineHandoffStatePending
 		if got := decodeJob(t, h.feed[row.ID].Body); !reflect.DeepEqual(got, job) || len(h.broadcasts) != 1 {
 			t.Fatalf("saved %+v, want %+v; %d broadcasts", got, job, len(h.broadcasts))
 		}
 
 		row = savedRow(t, h, time.Now().Add(-machineHandoffWait), job)
-		New(h).advanceMachineHandoff(ctx, st, row)
+		h.component().advanceMachineHandoff(ctx, st, row)
 		for i := range job.Items {
 			job.Items[i].State, job.Items[i].Reason = assistantwire.MachineHandoffItemStateFailed, assistantwire.MachineHandoffReasonSourceUnavailable
 		}
@@ -602,7 +607,7 @@ func TestAdvanceLeavesALiveAttemptAndSettlesAnExpiredOne(t *testing.T) {
 		},
 	}
 	row := savedRow(t, h, time.Now(), job)
-	New(h).advanceMachineHandoff(ctx, st, row)
+	h.component().advanceMachineHandoff(ctx, st, row)
 	if !bytes.Equal(h.feed[row.ID].Body, row.Body) || len(h.broadcasts) != 0 || len(h.byOpAsked) != 0 {
 		t.Fatalf("a live attempt was touched: %s, %d broadcasts, asked %v", h.feed[row.ID].Body, len(h.broadcasts), h.byOpAsked)
 	}
@@ -610,7 +615,7 @@ func TestAdvanceLeavesALiveAttemptAndSettlesAnExpiredOne(t *testing.T) {
 	job.Items[0].AttemptUntil = time.Now().Add(-time.Minute).UTC()
 	row = savedRow(t, h, time.Now(), job)
 	h.byOp["t1 machine_handoff_r1-0"] = &assistantwire.TodoContextHandoff{DeliveryStatus: assistantwire.TodoHandoffDeliveryAccepted, TargetSession: "new1"}
-	New(h).advanceMachineHandoff(ctx, st, row)
+	h.component().advanceMachineHandoff(ctx, st, row)
 	want := assistantwire.MachineHandoffJob{
 		SourceMachineID: "box", TargetMachineID: "server", State: assistantwire.MachineHandoffStateFinished, Total: 2, Moved: 1, Unconfirmed: 1,
 		Items: []assistantwire.MachineHandoffItem{
@@ -625,7 +630,7 @@ func TestAdvanceLeavesALiveAttemptAndSettlesAnExpiredOne(t *testing.T) {
 
 	h.byOpErr = errors.New("unreadable")
 	row = savedRow(t, h, time.Now(), job)
-	New(h).advanceMachineHandoff(ctx, st, row)
+	h.component().advanceMachineHandoff(ctx, st, row)
 	if !bytes.Equal(h.feed[row.ID].Body, row.Body) {
 		t.Fatalf("an unreadable handoff settled the attempt: %s", h.feed[row.ID].Body)
 	}
@@ -683,7 +688,7 @@ func TestSaveStepCountsAndKeepsAChangedRow(t *testing.T) {
 		{SessionID: "a2", State: assistantwire.MachineHandoffItemStateQueued},
 	}}
 	row := savedRow(t, h, time.Now(), job)
-	c := New(h)
+	c := h.component()
 	if !c.saveMachineHandoffStep(ctx, st, &row, &job) || job.Moved != 1 || job.State != assistantwire.MachineHandoffStatePending ||
 		!bytes.Equal(row.Body, h.feed[row.ID].Body) || len(h.broadcasts) != 1 {
 		t.Fatalf("saved %v, job %+v, row %s, %d broadcasts", row.Body, job, h.feed[row.ID].Body, len(h.broadcasts))
@@ -718,7 +723,7 @@ func TestLoopRunsThePendingJobsWhenWoken(t *testing.T) {
 		}
 		h.SetStore(&platformtest.MemStore{})
 		done := make(chan struct{})
-		go func() { New(h).Loop(t.Context()); close(done) }()
+		go func() { h.component().Loop(t.Context()); close(done) }()
 		synctest.Wait()
 		select {
 		case <-done:
@@ -738,7 +743,7 @@ func TestLoopRunsThePendingJobsWhenWoken(t *testing.T) {
 		st.pendingErr = errors.New("partly read")
 		ctx, cancel := context.WithCancel(t.Context())
 		done = make(chan struct{})
-		go func() { New(h).Loop(ctx); close(done) }()
+		go func() { h.component().Loop(ctx); close(done) }()
 		synctest.Wait()
 		locked(func() {
 			if len(h.broadcasts) != 1 || st.pendings != 1 {
@@ -764,6 +769,79 @@ func TestLoopRunsThePendingJobsWhenWoken(t *testing.T) {
 		}
 		if logs := h.Logs(); len(logs) != 2 || logs[0] != "machine handoff: load pending: partly read" {
 			t.Fatalf("logs %q", logs)
+		}
+	})
+}
+
+func TestNilCollaboratorsFailClosed(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("nil mainChat option fails closed without appending or waking", func(t *testing.T) {
+		h, _ := newHost(t)
+		c := New(h, WithWake(h.wake))
+		item, status, err := c.enqueueMachineHandoff(ctx, request("a1"))
+		if status != http.StatusServiceUnavailable || errKey(err) != "assistant-machine_handoff.main_unavailable" ||
+			!reflect.DeepEqual(item, assistantwire.FeedItem{}) {
+			t.Fatalf("item %+v status %d err %v, want 503 main_unavailable", item, status, err)
+		}
+		if len(h.appends) != 0 || len(h.wake) != 0 {
+			t.Fatalf("nil mainChat appended %d items or sent %d wakes", len(h.appends), len(h.wake))
+		}
+		if logs := h.Logs(); len(logs) != 1 || !strings.Contains(logs[0], "main conversation:") {
+			t.Fatalf("logs %q", logs)
+		}
+	})
+
+	t.Run("mainChat getter returning nil fails closed", func(t *testing.T) {
+		h, _ := newHost(t)
+		c := New(h, WithWake(h.wake), WithMainChat(func() *mainchat.Chat { return nil }))
+		item, status, err := c.enqueueMachineHandoff(ctx, request("a1"))
+		if status != http.StatusServiceUnavailable || errKey(err) != "assistant-machine_handoff.main_unavailable" ||
+			!reflect.DeepEqual(item, assistantwire.FeedItem{}) {
+			t.Fatalf("item %+v status %d err %v, want 503 main_unavailable", item, status, err)
+		}
+		if len(h.appends) != 0 || len(h.wake) != 0 {
+			t.Fatalf("nil mainChat result appended %d items or sent %d wakes", len(h.appends), len(h.wake))
+		}
+	})
+
+	t.Run("nil wake channel does not panic on enqueue or Loop", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h, st := newHost(t)
+			c := New(h)
+			c.reserveMainHook = func(context.Context) (string, error) { return "m1", nil }
+			item, status, err := c.enqueueMachineHandoff(ctx, request("a1"))
+			if err != nil || status != 0 || item.ID == "" {
+				t.Fatalf("enqueue with nil wake: item %+v status %d err %v", item, status, err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan struct{})
+			go func() { c.Loop(ctx); close(done) }()
+			synctest.Wait()
+			cancel()
+			synctest.Wait()
+			select {
+			case <-done:
+			default:
+				t.Fatal("Loop with nil wake did not exit when context canceled")
+			}
+			if st.pendings != 1 {
+				t.Fatalf("Loop with nil wake ran %d pending reads, want 1", st.pendings)
+			}
+		})
+	})
+
+	t.Run("nil store fails closed on replay and enqueue", func(t *testing.T) {
+		h, _ := newHost(t)
+		h.SetStore(nil)
+		c := New(h)
+		if item, status, err := c.enqueueMachineHandoff(ctx, request("a1")); status != http.StatusServiceUnavailable ||
+			errKey(err) != "assistant-machine_handoff.unavailable" || !reflect.DeepEqual(item, assistantwire.FeedItem{}) {
+			t.Fatalf("enqueue with nil store: item %+v status %d err %v", item, status, err)
+		}
+		if got, status, err := c.replayMachineHandoff(ctx, "missing", request("a1")); got != nil ||
+			status != http.StatusServiceUnavailable || errKey(err) != "assistant-machine_handoff.unavailable" {
+			t.Fatalf("replay with nil store: got %+v status %d err %v", got, status, err)
 		}
 	})
 }

@@ -17,14 +17,14 @@ import (
 //
 // The transcript read is a warm cache hit for a live row: sessionListIn already called n.meta for this id earlier in
 // the same pass (sessions.go). "" means nothing new is known; fillCurrentGitPlace then no-ops against the start cwd.
-func (n *Node) currentCwdForRow(s *proto.Session, a host.Agent, pass *codexListPass) string {
+func (n *Node) currentCwdForRow(s *proto.Session, a host.Agent, pass *listRound) string {
 	if s == nil || s.Assistant {
 		return ""
 	}
 	transcriptCwd := ""
 	if p := n.transcriptPathIn(s.SessionID, pass); p != "" {
-		if st, err := pass.stat(p); err == nil {
-			transcriptCwd = n.meta(p, st).cwd
+		if st, err := pass.files().Stat(p); err == nil {
+			transcriptCwd = n.metadata().Read(p, st).Tail().Cwd
 		}
 	}
 	return currentCwdChoice(a.Agent, a.ForegroundCwd, transcriptCwd)

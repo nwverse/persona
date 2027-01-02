@@ -8,8 +8,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistant/memoryread"
+	"github.com/nwverse/persona/server/internal/assistant/privacy"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -77,35 +77,43 @@ func (s *Service) memoryDreams() *memorydream.Component {
 				return s.confirmedMainMachine(ctx, cfg)
 			}).WithLeaderSources(s.supervisors(ctx), s.directionMachineNow).
 				WithManagerID(s.id).
+				WithMachineIdentity(s.canonical, func(ctx context.Context) (string, string, func(string) string) {
+					cfg := s.settings(ctx)
+					return cfg.MachineID, cfg.mainRouteMachine(), func(session string) string {
+						return s.directionMachine(ctx, cfg, session)
+					}
+				}).
 				WithExecution(s.sameMachine, s.schedule().SessionBusy, s.spaceCwd)
 		},
-		ConversationAvailable:   s.conversationAvailable,
-		ConversationIDAvailable: s.conversationIDAvailable,
-		ConversationRowSpace: func(ctx context.Context, row proto.Session) (string, bool) {
-			return s.logicalHistory().ConversationRowSpace(ctx, row)
+		ConversationAvailable: func(ctx context.Context, machine, id string) (error, bool) {
+			return s.memoryDreamConversationAvailable(ctx, machine, id)
 		},
-		HasBotInboxItem:  s.ownerStyleHasBotInboxItem,
-		HistorySession:   s.historySession,
-		HoldDeletes:      s.conversationGuard.HoldRead,
-		InboxConfigFresh: s.inboxConfigFresh,
-		IsAssistantRow:   s.isAssistantRow,
-		JustMeNow:        s.meetingHooks().JustMeNow,
-		KBWriteAllowed:   s.memoryDreamStyleKBWriteAllowed,
-		Knowledge:        func() *knowledge.Component { return s.knowledge },
-		LogicalIndex: func() (map[[2]string]*db.LogicalConversation, error) {
-			_, rows, err := s.logicalHistory().ReadLogicalIndex(false)
-			return rows, err
+		HistorySession: s.memoryDreamHistorySession,
+		KBWriteFacts:   s.memoryDreamKBWriteFacts,
+		OriginSpace:    s.memoryDreamOriginSpace,
+	}, memorydream.WithCollaborators(
+		func() *knowledge.Component { return s.knowledge },
+		s.models,
+		s.ownerstyle,
+		s.logicalHistory,
+		s.inboxAccess,
+		s.meetingHooks,
+		s.conversationGuard.HoldRead,
+	), memorydream.WithOriginCollaborators(
+		s.origins,
+		s.meetingSession,
+		&s.infoTagWaiting,
+		&s.convSpaces.known,
+		&s.convSpaces.mu,
+		func(ctx context.Context, machine, session string) (string, bool, error) {
+			del, found, err := s.deletedConversation(ctx, machine, session)
+			return del.Space, found, err
 		},
-		Models:               s.models,
-		OriginBlocked:        s.checkDreamStyleOriginBlocked,
-		OwnerStyle:           s.ownerstyle,
-		PhysicalLogicalIndex: s.physicalLogicalIndex,
-		QueryInboxConfig:     s.queryInboxConfig,
-		ReadNotedSpaces:      s.readNotedSpaces,
-		ShadowedAssistant: func(ctx context.Context, machine, id string) bool {
-			return s.isShadowedAssistant(s.settings(ctx), machine, id)
-		},
-	})
+		s.ensureTodosLoaded,
+		s.book,
+		s.inboxConfigFresh,
+		s.queryInboxConfig,
+	))
 	if s.backgroundComponents.memoryDream.CompareAndSwap(nil, c) {
 		return c
 	}
@@ -119,4 +127,50 @@ func (s *Service) memoryDreamingOn(ctx context.Context, v Settings) bool {
 		return *v.MemoryDreaming
 	}
 	return !s.hello(ctx).Assistant.MemoryDreamingOff
+}
+
+// What the memory dreaming's origin gate and knowledge-base write gate read from the rest of the assistant. The
+// composition of those facts is the component's own (memorydream/origin.go); these methods only read the other
+// owners' state and keep their fail-closed errors.
+
+func (s *Service) memoryDreamConversationAvailable(ctx context.Context, machine, id string) (error, bool) {
+	if machine == "" {
+		return s.conversationIDAvailable(ctx, id), false
+	}
+	if err := s.conversationAvailable(ctx, machine, id); err != nil {
+		return err, false
+	}
+	return nil, s.isShadowedAssistant(s.settings(ctx), machine, id)
+}
+
+func (s *Service) memoryDreamHistorySession(ctx context.Context, machine, sid string) (proto.Session, bool, bool) {
+	row, ok := s.historySession(ctx, machine, sid)
+	if !ok {
+		return proto.Session{}, false, false
+	}
+	return row, s.isAssistantRow(row), true
+}
+
+func (s *Service) memoryDreamOriginSpace(ctx context.Context, session string, direction func(string) string) (string, string, string) {
+	if sp, _ := s.selfSpace(ctx, session); sp != "" {
+		return sp, "", ""
+	}
+	dirMach := direction(session)
+	return "", s.callerCwd(ctx, dirMach, session), dirMach
+}
+
+// memoryDreamKBWriteFacts reads the information policy for the style gate. A pending tag or a non-empty session
+// space ends before the text is tagged, exactly as the old ordered check did.
+func (s *Service) memoryDreamKBWriteFacts(ctx context.Context, text, session string) (bool, bool, bool, bool, string) {
+	if session != "" && s.infoTagWaiting.Has(session) {
+		return false, false, false, true, ""
+	}
+	if session != "" {
+		if space, _ := s.selfSpace(ctx, session); space != "" {
+			return false, false, false, false, space
+		}
+	}
+	info, tagState := s.exitUseTagged(ctx, text, "", "")
+	pol := usageTables.PolicyOf(info)
+	return pol.DeniesKBWrite(), pol.Redacts(), tagState == privacy.TagTimedOut(), false, ""
 }

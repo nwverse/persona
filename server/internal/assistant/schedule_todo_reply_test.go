@@ -9,7 +9,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/schedule/scheduletest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -48,8 +52,6 @@ func sourceRun(t *testing.T, s *Service, f *fakeHub, task schedule.Task, key str
 	f.page = func(int) []proto.Item { return page }
 	f.mu.Unlock()
 	task.StateRunKey = key
-	before, _ := s.scheduledTodoSnapshot(t.Context(), task, schedule.ScheduleRun{})
-	task.TodoBefore = &before
 	run := schedule.ScheduleRun{RefID: task.ID, At: time.Now().UTC(), Status: schedule.RunOK, MachineID: "server", SessionID: "conv1",
 		Conversation: "source", TodoProgress: &schedule.ScheduleTodoAssessment{TodoID: task.TodoID, State: "pending"}}
 	run.ID = s.schedule().RecordRun(run)
@@ -66,7 +68,7 @@ func sourceRun(t *testing.T, s *Service, f *fakeHub, task schedule.Task, key str
 
 func TestLinkedRunsInOneConversationKeepTheirOwnReasons(t *testing.T) {
 	s, f, backfill := scheduledTodoFixture(t)
-	other := Todo{ID: "todo-other", Title: "Validate the first ad", Origin: "conv1", Supervision: &Supervision{Supervisor: "conv1"}}
+	other := todobook.Todo{ID: "todo-other", Title: "Validate the first ad", Origin: "conv1", Supervision: &todobook.Supervision{Supervisor: "conv1"}}
 	putTodo(s, other)
 	backfillTask := todoProgressTask(backfill.ID)
 	backfillTask.SessionID, backfillTask.MachineID = "conv1", "server"
@@ -86,7 +88,7 @@ func TestLinkedRunsInOneConversationKeepTheirOwnReasons(t *testing.T) {
 	cur := todoNow(s, backfill.ID)
 	cur.Supervision.Criteria[0].State = "met"
 	putTodo(s, cur)
-	s.noteProgress(t.Context(), other.ID, TaskProgress{Kind: upReportProgress, Text: "Compared the first fields", Step: 1, Steps: 3, At: time.Now()})
+	s.noteProgress(t.Context(), other.ID, todobook.TaskProgress{Kind: supervisequeue.UpReportProgress, Text: "Compared the first fields", Step: 1, Steps: 3, At: time.Now()})
 	if mine, theirs := run(1); mine.State != "progress" || mine.Reason != backfillReply || theirs.State != "progress" || theirs.Reason != otherReply {
 		t.Fatalf("a run quoted another run's reply: backfill %+v, other %+v", mine, theirs)
 	}
@@ -98,7 +100,7 @@ func TestLinkedRunsInOneConversationKeepTheirOwnReasons(t *testing.T) {
 			t.Fatalf("round %d: the backfill run's assessment %+v, want the hub's evidence as the reason", round, mine)
 		}
 	}
-	waitFor(t, "the owner decision", func() bool { return todoNow(s, backfill.ID).Supervision.State == reviewNeedsUser })
+	waitFor(t, "the owner decision", func() bool { return todoNow(s, backfill.ID).Supervision.State == todobook.ReviewNeedsUser })
 	reviews := todoNow(s, backfill.ID).Supervision.Reviews
 	review := reviews[len(reviews)-1]
 	if strings.Contains(review.Reason, "930,000") || strings.Contains(review.Note, "930,000") ||
@@ -138,4 +140,25 @@ func TestLinkedRunWithoutItsOwnTurn(t *testing.T) {
 	if own.State != "progress" || own.Reason != "Nothing was started because execution slots are busy." {
 		t.Fatalf("a run in its own conversation lost its latest turn's reply: %+v", own)
 	}
+}
+
+func hubRunPrompt(key, state string) string {
+	task := schedule.Task{ID: "patrol", Title: "Patrol", Prompt: "Report only new issues", Repeat: schedule.RepeatInterval, EveryMinutes: 30}
+	if state != "" {
+		task.StateNote = &schedule.TaskStateNote{Text: state, Revision: 1}
+	}
+	task.StateRunKey = key
+	at := time.Date(2026, 11, 16, 8, 0, 0, 0, time.UTC)
+	return prompts.MessageSourceText(schedule.TaskPrompt(task, at, at, time.UTC, false, false, true), schedule.TaskMessageSource(task))
+}
+
+type runChat struct{ *scheduletest.RunChat }
+
+func newRunChat(codex bool) *runChat               { return &runChat{RunChat: scheduletest.NewRunChat(codex)} }
+func (c *runChat) user(text string, snapshot bool) { c.User(text, snapshot) }
+func (c *runChat) reply(text string)               { c.Reply(text) }
+func (c *runChat) queued(text string)              { c.Queued(text) }
+func (c *runChat) page(t *testing.T) []proto.Item {
+	t.Helper()
+	return c.Page(t, schedule.TaskStateTurns)
 }

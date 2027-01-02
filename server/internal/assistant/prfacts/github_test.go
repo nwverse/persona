@@ -421,6 +421,18 @@ func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
 			wantDigest:      "go archguard delta gate:cancelled",
 		},
 		{
+			name: "timed out run is not a real failure either",
+			pages: []string{`{"total_count":2,"check_runs":[` +
+				`{` + gha + `"id":100,"name":"Go Tests","status":"completed","conclusion":"timed_out","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}},` +
+				`{` + gha + `"id":101,"name":"Lint","status":"completed","conclusion":"failure","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}}` +
+				`]}`},
+			wantChecks:      "failure",
+			wantFailingName: "Go Tests, Lint",
+			wantFailingID:   100,
+			wantFailingCnt:  2,
+			wantDigest:      "go tests:cancelled,lint",
+		},
+		{
 			name: "mixed checks report only the genuinely failing check",
 			pages: []string{`{"total_count":3,"check_runs":[` +
 				`{` + gha + `"id":201,"name":"Go archguard Delta Gate","status":"completed","conclusion":"success","started_at":"2026-12-17T22:40:27Z","check_suite":{"id":20}},` +
@@ -702,6 +714,137 @@ func TestReadGitHubChecksTimedOutJobNotHiddenBySameNamedJobInOtherWorkflow(t *te
 			fc := got.FailingCheck()
 			if got.Checks() != "failure" || fc.Name() != "build" || fc.Digest() != "build:cancelled" {
 				t.Fatalf("Checks()=%q name=%q digest=%q, want failure/build/build:cancelled", got.Checks(), fc.Name(), fc.Digest())
+			}
+		})
+	}
+}
+
+func TestReadGitHubChecksPendingWorkflowRunWithoutMatchingJob(t *testing.T) {
+	const noStatus = `{"state":"success","total_count":0}`
+	oldGate := checkRunJSON(101, "Go archguard Delta Gate", "completed", "cancelled",
+		"2026-12-28T08:11:27Z", "2026-12-28T08:11:27Z", 10, 1000)
+	oldChecks := checkRunJSON(102, "Go archguard Checks", "completed", "cancelled",
+		"2026-12-28T08:11:26Z", "2026-12-28T08:11:26Z", 10, 1000)
+	newOtherJob := checkRunJSON(201, "Python Static Delta Guards", "completed", "success",
+		"2026-12-28T08:16:05Z", "2026-12-28T08:16:22Z", 20, 2000)
+	newUnrelatedJob := checkRunJSON(203, "Core UI Governance", "completed", "success",
+		"2026-12-28T08:16:05Z", "2026-12-28T08:16:22Z", 20, 2000)
+	newSameName := checkRunJSON(202, "Go archguard Delta Gate", "in_progress", "",
+		"2026-12-28T08:35:38Z", "", 20, 2000)
+	realFailure := checkRunJSON(301, "TestDistBudget measured ceiling", "completed", "failure",
+		"2026-12-28T08:17:24Z", "2026-12-28T08:18:45Z", 30, 3000)
+	ranCancelledGate := checkRunJSON(104, "Python Static Delta Guards", "completed", "cancelled",
+		"2026-12-28T18:54:35Z", "2026-12-28T18:57:36Z", 10, 1000)
+	timeoutGate := checkRunJSON(103, "iOS build", "completed", "cancelled",
+		"2026-12-28T08:00:00Z", "2026-12-28T08:30:00Z", 10, 1000)
+
+	workflowRuns := func(newWorkflowID int64, newStatus string) string {
+		return fmt.Sprintf(`{"total_count":3,"workflow_runs":[`+
+			`{"id":1000,"workflow_id":1001,"check_suite_id":10,"status":"completed","conclusion":"cancelled","created_at":"2026-12-28T08:11:24Z"},`+
+			`{"id":2000,"workflow_id":%d,"check_suite_id":20,"status":%q,"created_at":"2026-12-28T08:16:00Z"},`+
+			`{"id":3000,"workflow_id":446121730,"check_suite_id":30,"status":"completed","conclusion":"failure","created_at":"2026-12-28T08:11:24Z"}]}`,
+			newWorkflowID, newStatus)
+	}
+
+	cases := []struct {
+		name        string
+		runs        []string
+		newWorkflow int64
+		newStatus   string
+		workflowErr bool
+		wantChecks  string
+		wantID      int64
+		wantName    string
+		wantDigest  string
+		wantCount   int
+		wantReqs    int32
+	}{
+		{
+			name: "all old jobs cancelled while replacement run is running before same-name job appears",
+			runs: []string{newOtherJob, oldGate, oldChecks}, newWorkflow: 1001, newStatus: "in_progress",
+			wantChecks: "pending", wantReqs: 1,
+		},
+		{
+			name: "replacement run is queued before same-name job appears",
+			runs: []string{newOtherJob, oldGate, oldChecks}, newWorkflow: 1001, newStatus: "queued",
+			wantChecks: "pending", wantReqs: 1,
+		},
+		{
+			name: "completed replacement run without same-name job stays failure",
+			runs: []string{newOtherJob, oldGate, oldChecks}, newWorkflow: 1001, newStatus: "completed",
+			wantChecks: "failure", wantID: 102,
+			wantDigest: "go archguard checks:cancelled,go archguard delta gate:cancelled", wantCount: 2, wantReqs: 1,
+		},
+		{
+			name: "ran job cancelled after minutes while replacement run is active",
+			runs: []string{newUnrelatedJob, ranCancelledGate}, newWorkflow: 1001, newStatus: "in_progress",
+			wantChecks: "pending", wantReqs: 1,
+		},
+		{
+			name: "real timeout cancellation is waiting while replacement runs",
+			runs: []string{newOtherJob, timeoutGate}, newWorkflow: 1001, newStatus: "in_progress",
+			wantChecks: "pending", wantReqs: 1,
+		},
+		{
+			name: "real timeout cancellation is failure after replacement completes without same-name check",
+			runs: []string{newOtherJob, timeoutGate}, newWorkflow: 1001, newStatus: "completed",
+			wantChecks: "failure", wantID: 103, wantDigest: "ios build:cancelled", wantCount: 1, wantReqs: 1,
+		},
+		{
+			name:       "timeout cancellation without replacement run fails immediately",
+			runs:       []string{timeoutGate},
+			wantChecks: "failure", wantID: 103, wantDigest: "ios build:cancelled", wantCount: 1, wantReqs: 0,
+		},
+		{
+			name: "same-name job in another workflow does not wait for this workflow",
+			runs: []string{newSameName, oldGate}, newWorkflow: 2002, newStatus: "in_progress",
+			wantChecks: "failure", wantID: 101, wantDigest: "go archguard delta gate:cancelled", wantCount: 1, wantReqs: 1,
+		},
+		{
+			name: "real failure beside pending replacement keeps failing",
+			runs: []string{newOtherJob, oldGate, oldChecks, realFailure}, newWorkflow: 1001, newStatus: "in_progress",
+			wantChecks: "failure", wantID: 301, wantName: "TestDistBudget", wantDigest: "testdistbudget measured ceiling",
+			wantCount: 1, wantReqs: 1,
+		},
+		{
+			name: "workflow lookup failure keeps cancelled failure",
+			runs: []string{newOtherJob, oldGate}, newWorkflow: 1001, newStatus: "in_progress", workflowErr: true,
+			wantChecks: "failure", wantID: 101, wantDigest: "go archguard delta gate:cancelled", wantCount: 1, wantReqs: 1,
+		},
+		{
+			name:       "cancelled run without replacement run does not call workflow API",
+			runs:       []string{oldGate},
+			wantChecks: "failure", wantID: 101, wantDigest: "go archguard delta gate:cancelled", wantCount: 1, wantReqs: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var actionsReqs atomic.Int32
+			var handler func(http.ResponseWriter, *http.Request)
+			if tc.wantReqs > 0 {
+				handler = func(w http.ResponseWriter, _ *http.Request) {
+					if tc.workflowErr {
+						http.Error(w, "server error", http.StatusInternalServerError)
+						return
+					}
+					_, _ = fmt.Fprint(w, workflowRuns(tc.newWorkflow, tc.newStatus))
+				}
+			}
+			got := readCheckRunsFixtureWithWorkflows(t, noStatus, handler, &actionsReqs,
+				checkRunsPageJSON(len(tc.runs), tc.runs...))
+			if got.Checks() != tc.wantChecks {
+				t.Fatalf("Checks()=%q, want %q (failing=%+v)", got.Checks(), tc.wantChecks, got.FailingCheck())
+			}
+			fc := got.FailingCheck()
+			if fc.ID() != tc.wantID || fc.Count() != tc.wantCount || fc.Digest() != tc.wantDigest {
+				t.Fatalf("FailingCheck()=%+v, want id=%d count=%d digest=%q", fc, tc.wantID, tc.wantCount, tc.wantDigest)
+			}
+			if tc.wantName != "" && !strings.Contains(fc.Name(), tc.wantName) {
+				t.Fatalf("FailingCheck().Name()=%q, want contains %q", fc.Name(), tc.wantName)
+			}
+			if int32(actionsReqs.Load()) != tc.wantReqs {
+				t.Fatalf("actions/runs requests = %d, want %d", actionsReqs.Load(), tc.wantReqs)
 			}
 		})
 	}
@@ -1237,6 +1380,60 @@ func TestReadGitHubPRStatusReviewerBotCaseDeletedAndOrder(t *testing.T) {
 			t.Fatalf("Review() = %q, want changes_requested", got.Review())
 		}
 	})
+
+	t.Run("submittedReview filters self-COMMENTED and empty-body bot COMMENTED", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			reviews   string
+			wantID    int64
+			wantState string
+		}{
+			{
+				name:    "PR author self-COMMENTED ignored regardless of case or body",
+				reviews: `[{"id":31,"state":"COMMENTED","body":"Addressed feedback","commit_id":"deadbeef","submitted_at":"2026-12-27T10:00:00Z","user":{"login":"author","type":"User"}}]`,
+			},
+			{
+				name:    "bot empty-body COMMENTED ignored (e.g. auto-resolved thread reply)",
+				reviews: `[{"id":32,"state":"COMMENTED","body":"   ","commit_id":"deadbeef","submitted_at":"2026-12-27T10:00:00Z","user":{"login":"personaside-bot[bot]","type":"Bot"}}]`,
+			},
+			{
+				name: "later non-qualifying COMMENTED does not overwrite earlier qualifying review",
+				reviews: `[
+					{"id":33,"state":"APPROVED","body":"","commit_id":"deadbeef","submitted_at":"2026-12-27T10:00:00Z","user":{"login":"alice","type":"User"}},
+					{"id":34,"state":"COMMENTED","body":"","commit_id":"deadbeef","submitted_at":"2026-12-27T10:05:00Z","user":{"login":"personaside-bot[bot]","type":"Bot"}},
+					{"id":35,"state":"COMMENTED","body":"Thanks","commit_id":"deadbeef","submitted_at":"2026-12-27T10:06:00Z","user":{"login":"Author","type":"User"}}
+				]`,
+				wantID:    33,
+				wantState: "APPROVED",
+			},
+			{
+				name:      "bot non-empty COMMENTED still qualifies",
+				reviews:   `[{"id":36,"state":"COMMENTED","body":"MA Review found 1 issue(s) on deadbeef","commit_id":"deadbeef","submitted_at":"2026-12-27T10:00:00Z","user":{"login":"personaside-bot[bot]","type":"Bot"}}]`,
+				wantID:    36,
+				wantState: "COMMENTED",
+			},
+			{
+				name:      "bot CHANGES_REQUESTED with empty body still qualifies",
+				reviews:   `[{"id":37,"state":"CHANGES_REQUESTED","body":"","commit_id":"deadbeef","submitted_at":"2026-12-27T10:00:00Z","user":{"login":"personaside-bot[bot]","type":"Bot"}}]`,
+				wantID:    37,
+				wantState: "CHANGES_REQUESTED",
+			},
+			{
+				name:      "human reviewer empty-body COMMENTED still qualifies for inline findings",
+				reviews:   `[{"id":38,"state":"COMMENTED","body":"","commit_id":"deadbeef","submitted_at":"2026-12-27T10:00:00Z","user":{"login":"alice","type":"User"}}]`,
+				wantID:    38,
+				wantState: "COMMENTED",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := serve(t, tc.reviews)
+				sr := got.SubmittedReview()
+				if sr.ID() != tc.wantID || sr.State() != tc.wantState {
+					t.Fatalf("SubmittedReview() = {id:%d state:%q}, want {id:%d state:%q}", sr.ID(), sr.State(), tc.wantID, tc.wantState)
+				}
+			})
+		}
+	})
 }
 
 func TestReadGitHubChecksWorkflowRunIDFromQueryFragmentAndPathCollisionURLs(t *testing.T) {
@@ -1293,6 +1490,7 @@ func TestRapidReadGitHubPRStatusReviewPermutationInvariance(t *testing.T) {
 	type reviewRow struct {
 		ID          int64  `json:"id"`
 		State       string `json:"state"`
+		Body        string `json:"body"`
 		CommitID    string `json:"commit_id"`
 		SubmittedAt string `json:"submitted_at"`
 		User        struct {
@@ -1307,13 +1505,15 @@ func TestRapidReadGitHubPRStatusReviewPermutationInvariance(t *testing.T) {
 		n := rapid.IntRange(1, 8).Draw(rt, "n")
 		rows := make([]reviewRow, n)
 		for i := range rows {
-			loginBase := rapid.SampledFrom([]string{"alice", "ALICE", "bob", "Bob", "helper[bot]", ""}).Draw(rt, "login")
+			loginBase := rapid.SampledFrom([]string{"alice", "ALICE", "bob", "Bob", "author", "Author", "helper[bot]", ""}).Draw(rt, "login")
 			state := rapid.SampledFrom([]string{"APPROVED", "CHANGES_REQUESTED", "DISMISSED", "COMMENTED"}).Draw(rt, "state")
 			userType := rapid.SampledFrom([]string{"User", "Bot", "bot", ""}).Draw(rt, "type")
-			offsetSec := rapid.IntRange(0, 60).Draw(rt, "offsetSec")
+			body := rapid.SampledFrom([]string{"", "  ", "Looks good", "MA Review found 1 issue(s)"}).Draw(rt, "body")
+			offsetSec := rapid.IntRange(0, 5).Draw(rt, "offsetSec")
 			r := reviewRow{
 				ID:          int64(i + 1),
 				State:       state,
+				Body:        body,
 				CommitID:    head,
 				SubmittedAt: baseTime.Add(time.Duration(offsetSec) * time.Second).Format(time.RFC3339),
 			}
@@ -1358,6 +1558,39 @@ func TestRapidReadGitHubPRStatusReviewPermutationInvariance(t *testing.T) {
 		}
 		if a.ActionableReview() != b.ActionableReview() {
 			rt.Fatalf("ActionableReview() depended on order: forward=%+v reverse=%+v", a.ActionableReview(), b.ActionableReview())
+		}
+		if a.SubmittedReview() != b.SubmittedReview() {
+			rt.Fatalf("SubmittedReview() depended on order: forward=%+v reverse=%+v", a.SubmittedReview(), b.SubmittedReview())
+		}
+
+		var wantID int64
+		var wantState string
+		var wantAt time.Time
+		for _, r := range rows {
+			login := strings.TrimSpace(r.User.Login)
+			if login == "" || (r.State != "APPROVED" && r.State != "CHANGES_REQUESTED" && r.State != "COMMENTED") {
+				continue
+			}
+			if r.State == "COMMENTED" {
+				if strings.EqualFold(login, "author") {
+					continue
+				}
+				if prfacts.BotReviewAuthor(login, r.User.Type) && strings.TrimSpace(r.Body) == "" {
+					continue
+				}
+			}
+			at, err := time.Parse(time.RFC3339, r.SubmittedAt)
+			if err != nil {
+				rt.Fatal(err)
+			}
+			if at.After(wantAt) || (at.Equal(wantAt) && r.ID > wantID) {
+				wantID, wantState, wantAt = r.ID, r.State, at.UTC()
+			}
+		}
+		gotSR := a.SubmittedReview()
+		if gotSR.ID() != wantID || gotSR.State() != wantState || !gotSR.SubmittedAt().Equal(wantAt) {
+			rt.Fatalf("SubmittedReview() = {id:%d state:%q at:%v}, want {id:%d state:%q at:%v}",
+				gotSR.ID(), gotSR.State(), gotSR.SubmittedAt(), wantID, wantState, wantAt)
 		}
 	})
 }

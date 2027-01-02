@@ -164,7 +164,11 @@ func ToolNames(t testing.TB, ctx context.Context, req NodeRequest, machine, sess
 // it fails the test when the call gets no result.
 func MCPCall(t testing.TB, ctx context.Context, req NodeRequest, machine, session, name, args string, assistant bool) proto.ToolResult {
 	t.Helper()
-	in, err := json.Marshal(map[string]any{"assistant": assistant, "session_id": session, "name": name, "args": json.RawMessage(args)})
+	call := map[string]any{"assistant": assistant, "session_id": session, "name": name, "args": json.RawMessage(args)}
+	if name == "dispatch_start" {
+		call["source_permission"] = proto.SourcePermission{At: time.Now().UTC(), Session: session, Generation: "test-caller", Class: "bypass", Digest: proto.SourceCallDigest(name, json.RawMessage(args))}
+	}
+	in, err := json.Marshal(call)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,6 +373,15 @@ func (f *FailingSettings) PutSetting(ctx context.Context, key string, v any) err
 		return errors.New("the database cannot write " + key)
 	}
 	return f.DB.PutSetting(ctx, key, v)
+}
+
+func (f *FailingSettings) PutSettings(ctx context.Context, values map[string]any) error {
+	for key := range values {
+		if slices.Contains(f.Unwritable, key) {
+			return errors.New("the database cannot write " + key)
+		}
+	}
+	return f.DB.PutSettings(ctx, values)
 }
 
 // VisitorLiveState is the connectors' live state of the owner's own life: an unread Lark chat that names them, a meeting

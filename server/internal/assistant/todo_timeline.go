@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -12,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/rounds"
 	"github.com/nwverse/persona/server/internal/assistant/todo/timeline/history"
@@ -121,14 +121,6 @@ func (s *Service) todoRoundsHandler(w http.ResponseWriter, r *http.Request) {
 	apierr.WriteJSON(w, assistantwire.TodoTimeline{Rounds: page, More: more})
 }
 
-// supervisorOf is the conversation that follows to-do t up ("" none).
-func supervisorOf(t Todo) string {
-	if t.Supervision == nil {
-		return ""
-	}
-	return t.Supervision.Supervisor
-}
-
 // conversationSpace is the space of the conversation a to-do names, id ("" the assistant's own, as for no
 // conversation), and whether it could be told, as conversationSpaces tells it.
 func (s *Service) conversationSpace(ctx context.Context, id string) (string, bool) {
@@ -163,19 +155,14 @@ func (s *Service) sessionRuns(sessions map[string]bool) (runs spacework.Runs) {
 }
 
 func (s *Service) sessionRunsOf(ctx context.Context, sessions map[string]bool) (spacework.Runs, error) {
-	b := &s.todos
-	return b.window.SessionRuns(ctx, sessions, &b.mu, &b.todos, func(t *Todo, add func(string, string, string)) {
-		for _, a := range t.Agents {
-			add(a.SessionID, a.MachineID, a.Cwd)
-		}
-	})
+	return s.book().SessionRuns(ctx, sessions)
 }
 
 // todoItemDetail is what GET /api/v1/todos/{id} answers beside to-do t's row raw, whose active runs' sessions are
 // sessions (assistantwire.TodoItemDetail): the rounds the paper shows (history.Latest), how many there are in all, its
 // results and what changed since the owner looked; for an extension (ext) as todoTimelineOf reads it. Nothing when its
 // history cannot be read: the row still answers, and the paper draws what it has as from an older manager.
-func (s *Service) todoItemDetail(ctx context.Context, t Todo, raw json.RawMessage, sessions []proto.Session, ext bool) assistantwire.TodoItemDetail {
+func (s *Service) todoItemDetail(ctx context.Context, t todobook.Todo, raw json.RawMessage, sessions []proto.Session, ext bool) assistantwire.TodoItemDetail {
 	d, err := s.todoTimelineOf(ctx, raw, sessions, ext)
 	if err != nil {
 		s.logf("todo %s: timeline: %v", t.ID, err)
@@ -226,7 +213,7 @@ func (s *Service) todoFeed(ctx context.Context, id string, ext bool) ([]timeline
 	if ext {
 		kinds = slices.DeleteFunc(kinds, func(k string) bool { return k == feedAnswered })
 	}
-	var items []FeedItem
+	var items []assistantwire.FeedItem
 	if st := s.store(); st != nil {
 		rows, err := st.FeedByRef(ctx, id, kinds, todoTimelineFeedCap)
 		if err != nil {
@@ -234,17 +221,7 @@ func (s *Service) todoFeed(ctx context.Context, id string, ext bool) ([]timeline
 		}
 		items = feedwindow.FeedItemsOfRows(rows, id)
 	} else {
-		s.tasks.mu.Lock()
-		for _, list := range s.tasks.feed {
-			for _, it := range list {
-				if it.Ref == id && slices.Contains(kinds, it.Kind) {
-					items = append(items, it)
-				}
-			}
-		}
-		s.tasks.mu.Unlock()
-		slices.SortFunc(items, func(a, b FeedItem) int { return cmp.Or(b.At.Compare(a.At), strings.Compare(b.ID, a.ID)) })
-		items = items[:min(len(items), todoTimelineFeedCap)]
+		items = s.tasks.memory.Timeline(id, kinds, todoTimelineFeedCap)
 	}
 	out := make([]timelinewire.FeedItem, 0, len(items))
 	for _, it := range items {

@@ -2,7 +2,8 @@
 
 ## Container security profiles
 
-`deploy/docker/extension-seccomp.json` and `deploy/docker/persona-hub.apparmor` derive from `moby/profiles` at
+`deploy/docker/extension-seccomp.json`, `deploy/docker/persona-hub.apparmor` and its AppArmor 3.x variant
+`deploy/docker/persona-hub-3x.apparmor` derive from `moby/profiles` at
 `9ee3204f0d0cfa19ca2c6a7b0fcf5a2b353954ae` (Apache-2.0), with additional
 namespace and mount setup rules for non-root bubblewrap. Its license is in
 `deploy/docker/MOBY-LICENSE`.
@@ -119,7 +120,8 @@ a license file.
   release scan (`scripts/release/check_bundle_privacy.py`) refuses email addresses in it.
 
 The client also includes the unmodified Latin variable WOFF2 subsets of Inter and JetBrains Mono from
-Fontsource 5.3.0. Their SIL Open Font License 1.1 texts are included beside their sources in
+Fontsource 5.3.0, and Source Serif 4 from Fontsource 6.0.2 (loaded on demand for the serif reading preset
+and literary verse blocks). Their SIL Open Font License 1.1 texts are included beside their sources in
 `web/src/ui/font-assets/` and in the generated `third-party-licenses.txt`.
 
 `web/public/agent-embed/tailwindcss.min.js` is an unmodified browser build of Tailwind CSS (MIT License,
@@ -271,10 +273,14 @@ beside it.
 
 ## KaTeX, Mermaid and Phosphor Icons
 
-The apps draw formulas and diagrams offline with copies of KaTeX 0.16.22 (`katex.min.js`, `katex.min.css`) and Mermaid
-12.3.0 (`mermaid.min.js`) in `apple/Persona/Resources/Render`, `android/core/designsystem/src/main/assets/render`, and
-`harmony/entry/src/main/resources/rawfile/render` (the same files), each with its license beside it (`KaTeX-LICENSE.txt`,
-`mermaid-LICENSE.txt`). The web client takes the npm packages instead (see "Web client").
+The apps draw formulas and diagrams offline with copies of KaTeX 0.16.22 (`katex.min.js`, `katex.min.css`) in
+`apple/Persona/Resources/Render`, `android/core/designsystem/src/main/assets/render`, and
+`harmony/entry/src/main/resources/rawfile/render` (the same files), and one shared compressed copy of Mermaid 12.3.0
+(`spec/render/mermaid.min.js.gz`, with its license in `spec/render/mermaid-LICENSE.txt` and beside each client's render
+assets) that each client build decompresses into its app bundle as `mermaid.min.js` (`scripts/assets/extract_mermaid.py`
+for Apple and HarmonyOS, and Gradle's `extractSharedMermaidAsset` task in `android/core/designsystem/build.gradle.kts`
+for Android). Each directory keeps the license files (`KaTeX-LICENSE.txt`, `mermaid-LICENSE.txt`). The web client takes
+the npm packages instead (see "Web client").
 
 `mermaid.min.js` is Mermaid's own bundle and carries its dependencies, among them DOMPurify, used under Apache-2.0, and
 elkjs, used under EPL-2.0 (source at https://github.com/kieler/elkjs). The web client's generated notices list the same

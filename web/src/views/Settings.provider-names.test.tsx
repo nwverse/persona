@@ -49,7 +49,7 @@ import { loadPages } from "../lib/lazy-page";
 import { SettingsV2Shell as Settings } from "./settings-v2/SettingsV2Shell";
 
 // Each Settings category is a chunk of its own (settings-v2/category-pages.ts): load them first so a render draws the page.
-beforeAll(() => loadPages());
+beforeAll(() => loadPages(), 30_000);
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let host: HTMLDivElement;
@@ -81,7 +81,7 @@ describe("model providers by their display names", () => {
     history.replaceState(null, "", "/settings?tab=models");
     await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
     await flush();
-    const search = document.querySelector<HTMLInputElement>('input[aria-label="搜索供应商"]')!;
+    const search = document.querySelector<HTMLInputElement>('input[aria-label="搜索连接"]')!;
     expect(host.textContent).toContain("cc_glm");
     act(() => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "中转");

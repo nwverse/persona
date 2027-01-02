@@ -44,6 +44,8 @@ type botThread struct {
 	Target botTarget `json:"target"`
 	Title  string    `json:"title,omitempty"`
 	At     time.Time `json:"at"`
+	// Chat-level channel routes keep their top-level reply positions while the built-in owns the bot.
+	ChatRoots []assistantwire.ChannelAnchor `json:"chat_roots,omitempty"`
 }
 
 // botState is the chat's state (botStateKey).

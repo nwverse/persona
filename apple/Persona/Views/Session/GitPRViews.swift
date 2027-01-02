@@ -1,4 +1,5 @@
 import PersonaKit
+import PersonaWire
 import SwiftUI
 
 /// The branch's pull request in the Git tab (#7014): one row with its number and title, its state, checks and open

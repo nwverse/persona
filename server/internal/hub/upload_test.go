@@ -109,7 +109,7 @@ func uploadHubHandler(t *testing.T, handler rpc.Handler) (*Hub, *Machine, http.H
 	go nodePeer.Serve(ctx, toNode)
 	m := newMachine(h, MachineConfig{ID: "m1", Name: "box"})
 	m.peer = hubPeer
-	h.byID["m1"] = m
+	h.reg().PutMachine("m1", m)
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/machines/{mid}/files", h.withMachine(h.uploadFile))
 	return h, m, mux
@@ -123,7 +123,7 @@ func TestHealthUploadInTheMachinesManagersSpace(t *testing.T) {
 		h, m, mux := uploadHubOf(t, f)
 		h.cfg.Machines = []MachineConfig{{ID: "m1", Name: "box"}}
 		if owner != "" {
-			_ = h.devices.owners.Transfer(context.Background(), nil, "m1", owner, "")
+			h.restoreOwner("m1", owner)
 		}
 		m.info = info
 		rec := httptest.NewRecorder()

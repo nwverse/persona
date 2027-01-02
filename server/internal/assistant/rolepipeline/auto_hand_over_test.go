@@ -109,7 +109,7 @@ func (h *handOverHost) put(t fataler, p *assistantwire.RolePipeline, now time.Ti
 // refuse records that the current stage was refused with why.
 func (h *handOverHost) refuse(t fataler, why string, now time.Time) {
 	p := h.doc(t)
-	if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: p.Current, Kind: assistantwire.RoleReceiptBlocked, Summary: "refused", NotStarted: why}, now); err != nil {
+	if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: p.Current, Kind: assistantwire.RoleReceiptBlocked, Summary: "refused", NotStarted: why}, now); err != nil {
 		t.Fatal(err)
 	}
 	h.put(t, p, now)
@@ -436,7 +436,7 @@ func TestTheNextStageIsHandedOverToo(t *testing.T) {
 	h.refuse(t, assistantwire.RolePipelineStartRefused, now)
 	h.sweep(t, now)
 	p := h.doc(t)
-	if _, err := decideForSupervisor(p, supervisorID, &assistantwire.RolePipelineStageResult{Round: 1, Verdict: "pass", Reviewed: "looked", ArtifactRef: "notes.md"}, now); err != nil {
+	if _, err := decideForSupervisor(p, supervisorID, &assistantwire.RolePipelineStageResult{Round: 1, Verdict: "pass", Reviewed: "looked", ArtifactRef: "notes.md"}, cleanLook(p), now); err != nil {
 		t.Fatal(err)
 	}
 	h.put(t, p, now)
@@ -471,10 +471,10 @@ func TestTheNextRoundIsHandedOverAgain(t *testing.T) {
 	h, now := refusedReview(t)
 	h.sweep(t, now)
 	p := h.doc(t)
-	if _, err := decideForSupervisor(p, supervisorID, &assistantwire.RolePipelineStageResult{StageIndex: 2, Round: 1, Verdict: "changes", Reviewed: "read it", Head: devHead, Findings: []string{"fix it"}}, now); err != nil {
+	if _, err := decideForSupervisor(p, supervisorID, &assistantwire.RolePipelineStageResult{StageIndex: 2, Round: 1, Verdict: "changes", Reviewed: "read it", Head: devHead, Findings: []string{"fix it"}}, nil, now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: strings.Repeat("c", 40)}, now.Add(time.Second)); err != nil {
+	if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: strings.Repeat("c", 40)}, now.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	h.put(t, p, now)
@@ -608,7 +608,7 @@ func TestHandOverAmongEverythingElse(t *testing.T) {
 						in.Verdict, in.Findings = "changes", []string{"fix it"}
 					}
 				}
-				if _, err := Decide(p, in, now); err != nil {
+				if _, err := decideClean(p, in, now); err != nil {
 					rt.Fatal(err)
 				}
 				h.put(rt, p, now)
@@ -632,7 +632,7 @@ func TestHandOverAmongEverythingElse(t *testing.T) {
 					in.Verdict, in.Findings = "changes", []string{"fix it"}
 				}
 				where := at(p)
-				if _, err := decideForSupervisor(p, assistantwire.RolePipelineSessionID(p.Supervisor), in, now); err != nil {
+				if _, err := decideForSupervisor(p, assistantwire.RolePipelineSessionID(p.Supervisor), in, cleanLook(p), now); err != nil {
 					rt.Fatal(err)
 				}
 				owned[where] = owned[where] || at(p) == where // out of rework rounds: settled, and still there for the owner

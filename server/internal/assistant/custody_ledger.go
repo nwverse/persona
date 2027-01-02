@@ -8,10 +8,13 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome" // the package's tests declare an outcome
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -77,11 +80,11 @@ func (s *Service) noteTodoCustody(ctx context.Context, todoID, machine, session,
 	if source == sourceSpawned {
 		return
 	}
-	t, ok := s.todoNow(todoID)
+	t, ok := s.book().Now(todoID)
 	if !ok {
 		return
 	}
-	kind, mid, sid := todoCustodyParent(cmp.Or(supervisorOf(t), t.Origin))
+	kind, mid, sid := todoCustodyParent(cmp.Or(todobook.SupervisorOf(t), t.Origin))
 	s.noteCustody(ctx, db.CustodyRow{ChildMachine: machine, ChildSession: session, ParentKind: kind, ParentMachine: mid, ParentSession: sid, Origin: "todo", TodoID: todoID})
 }
 
@@ -107,9 +110,7 @@ func (s *Service) custodyParentKind(ctx context.Context, machine, session string
 	}
 	key := [2]string{machine, session}
 	launched := s.fleet.subagents.Has(key[0], key[1])
-	s.todos.mu.RLock()
-	_, working := s.todos.activeBySession[key]
-	s.todos.mu.RUnlock()
+	_, _, working := s.book().SessionWork(machine, session)
 	if launched || working {
 		return db.CustodyParentAgent
 	}
@@ -166,14 +167,7 @@ func (s *Service) custodyOfTodo(ctx context.Context, machine, session string, st
 		s.custodyParentKind(ctx, link.ParentMachine, link.ParentSession) == db.CustodyParentAgent {
 		return db.CustodyRow{}, false
 	}
-	s.todos.mu.RLock()
-	id := s.todos.activeBySession[[2]string{machine, session}]
-	t := s.todos.todos[id]
-	var parent string
-	if t != nil {
-		parent = cmp.Or(supervisorOf(*t), t.Origin)
-	}
-	s.todos.mu.RUnlock()
+	id, parent, _ := s.book().SessionWork(machine, session)
 	if id == "" || parent == "" {
 		return db.CustodyRow{}, false
 	}
@@ -247,9 +241,9 @@ func (s *Service) supervisors(ctx context.Context) supervisionstore.Directory {
 	return s.directions().ShareSeats(supervisionstore.Open(s.store(), cfg.Main, cfg.BackgroundSupervisor, func(ctx context.Context, id string) bool {
 		origin, guest := s.conversationAgyRestriction(ctx, id)
 		_, _, external, err := s.externalAgentOriginOf(ctx, "", id)
-		source, _, _, _, _, sourceErr := s.conversationOriginOf(ctx, "", id)
-		return guest || origin == OriginInbox || external || err != nil || sourceErr != nil ||
-			supervisionstore.RestrictedOrigin(source) || s.activeTodoOf(cfg.MachineID, id) != "" || isRouterSessionRestricted(ctx, s, id)
+		source, sourceErr := s.origins().On(ctx, "", id)
+		return guest || origin == conversationhistory.OriginInbox || external || err != nil || sourceErr != nil ||
+			supervisionstore.RestrictedOrigin(source.Kind()) || s.ActiveTodoOf(cfg.MachineID, id) != "" || isRouterSessionRestricted(ctx, s, id)
 	}), cfg.Leaders, func(ctx context.Context, add func(string, string, string)) {
 		for _, e := range s.tracks(ctx) {
 			if !e.Archived {
@@ -273,7 +267,7 @@ func (s *Service) migrateSupervisors(ctx context.Context) {
 	s.supervisors(ctx).Migrate(ctx, func(slug string, err error) {
 		s.logf("space supervisor migration %q: %v", slug, err)
 		if main := s.settings(ctx).Main; main != "" && errors.Is(err, supervisionstore.ErrAssignment) {
-			s.relayOrQueue(ctx, main, relayMsg{From: "supervisors", FromTitle: "Persona", Tool: taskEndTool, WakeReason: "supervisor_migration:" + slug, Text: i18n.T(s.lang(ctx), "assistant-supervisors.warning", i18n.Args{"space": slug}), At: time.Now().UTC()})
+			s.relayOrQueue(ctx, main, relay.Message{From: "supervisors", FromTitle: "Persona", Tool: relay.TaskEndTool, WakeReason: "supervisor_migration:" + slug, Text: i18n.T(s.lang(ctx), "assistant-supervisors.warning", i18n.Args{"space": slug}), At: time.Now().UTC()})
 		}
 	})
 	s.tracksChanged()

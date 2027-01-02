@@ -28,6 +28,22 @@ struct FleetStateTests {
         #expect(legacy.interactionCreatedAt == nil)
     }
 
+    /// A blocked bot's rows (#50237) keep their places and the counts, and say the bot and where it is handled.
+    @Test func aBlockedBotsRowSaysNothingOfItsChat() {
+        let state = FleetState(phase: .needsYou, needsYou: 2, working: 1, items: [
+            .init(id: "m/side", title: "Private plan", place: "Studio · private", kind: .permission, detail: "Paint the wall", interaction: "ix1", interactionCreatedAt: "t", allowBlocked: true),
+            .init(id: "m/open", title: "Site", kind: .question, detail: "Which color?", interaction: "ix2"),
+            .init(id: "m/home", title: "Private work", kind: .working, detail: "Paint · 1/2", background: true, progress: .init(done: 1, started: 2)),
+        ])
+        let shut = state.withholding(saying: "Orca") { $0.id == "m/open" ? nil : "Helper" }
+        #expect(shut.items.map(\.id) == state.items.map(\.id) && shut.items.map(\.kind) == state.items.map(\.kind))
+        #expect(shut.needsYou == 2 && shut.working == 1 && shut.phase == .needsYou)
+        #expect(shut.items.map(\.title) == ["Helper", "Site", "Helper"] && shut.items.allSatisfy(\.place.isEmpty))
+        #expect(shut.items.map(\.detail) == ["Orca", "Which color?", ""])
+        #expect(shut.items.compactMap(\.interaction) == ["ix2"])
+        #expect(shut.items.allSatisfy { $0.actionButtons == nil && $0.progress == nil } && shut.items[1] == state.items[1])
+    }
+
     /// A newer hub must never kill the activity: unknown phases / kinds and missing fields decode to something.
     @Test func lenientDecoding() throws {
         let s = try JSONDecoder().decode(FleetState.self, from: Data(#"{"phase":"later","items":[{"id":"a/b","kind":"teleport"}]}"#.utf8))

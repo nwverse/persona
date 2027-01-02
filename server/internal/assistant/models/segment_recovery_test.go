@@ -10,6 +10,7 @@ import (
 
 	"pgregory.net/rapid"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -34,14 +35,16 @@ func (h segmentHost) TaskViews(ctx context.Context) []assistantwire.TaskView {
 	return tasks
 }
 
-func (h segmentHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+func (h segmentHost) LogicalIndex(bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 	if h.conv == nil {
 		return nil, nil, nil
 	}
 	return []db.LogicalConversation{*h.conv}, nil, nil
 }
 
-func (segmentHost) LogicalRefusal(_ context.Context, code string) error { return errors.New(code) }
+func (h segmentHost) ReadLogicalIndex(useLastGood bool, _ ...bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	return h.LogicalIndex(useLastGood)
+}
 
 func (h segmentHost) Session(_ context.Context, _, sid string) (proto.Session, bool) {
 	return proto.Session{SessionID: sid, Assistant: true, Launcher: h.ran}, sid == "chat"
@@ -134,7 +137,10 @@ func (tc segmentCase) component(t *testing.T) *Component {
 	if tc.moving != "" {
 		conv.Switch = &db.ConversationSwitch{OperationID: "change", Phase: tc.moving}
 	}
-	c.host = segmentHost{resetHost: resetHost{profileHost{f}}, conv: conv, ran: tc.ran}
+	sh := segmentHost{resetHost: resetHost{profileHost{f}}, conv: conv, ran: tc.ran}
+	c.host = sh
+	c.logicalHistoryFn = func() LogicalHistoryCollaborator { return sh }
+	c.scheduleFn = func() ScheduleCollaborator { return sh }
 	c.directions = dirLeadHost{leads: map[string]bool{"chat": true}}
 	if tc.failing {
 		c.RecordHealth(t.Context(), "server", "own", HealthResult{Ok: false, Agent: "claude", Err: "upstream 503", Kind: ErrKindOther})
@@ -349,9 +355,12 @@ func TestSwitchWhileAMessageWaitsForTheLauncher(t *testing.T) {
 	} {
 		c := tc.component(t)
 		h := c.host.(segmentHost)
-		c.host = &changingHost{segmentHost: h, change: change}
+		ch := &changingHost{segmentHost: h, change: change}
+		c.host = ch
+		c.logicalHistoryFn = func() LogicalHistoryCollaborator { return ch }
+		c.scheduleFn = func() ScheduleCollaborator { return ch }
 		got, p, err := tc.send(t.Context(), c)
-		if name == "own" && (err != nil || got != "own") || name == "" && (err == nil || err.Error() != "segment_clear_epoch_changed") {
+		if name == "own" && (err != nil || got != "own") || name == "" && !conversationhistory.IsLogicalRefusal(err, "segment_clear_epoch_changed") {
 			t.Errorf("want launcher %q: on %q with %v (%v)", name, got, p, err)
 		}
 	}
@@ -364,11 +373,15 @@ type changingHost struct {
 	looks  int
 }
 
-func (h *changingHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+func (h *changingHost) LogicalIndex(useLastGood bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 	if h.looks++; h.looks == 2 {
 		h.change(h.conv)
 	}
-	return h.segmentHost.LogicalIndex()
+	return h.segmentHost.LogicalIndex(useLastGood)
+}
+
+func (h *changingHost) ReadLogicalIndex(useLastGood bool, _ ...bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	return h.LogicalIndex(useLastGood)
 }
 
 // The same while the default is over its limit, and the next message is on the default again once it is not. A backup
@@ -620,6 +633,7 @@ func TestQueuedSegmentSend(t *testing.T) {
 	defer cancel()
 	for name, tc := range map[string]struct {
 		segmentCase
+		pin   ModelPick
 		want  string
 		model string // the one it is delivered with
 		own   bool   // the caller puts the segment's execution on it
@@ -631,13 +645,19 @@ func TestQueuedSegmentSend(t *testing.T) {
 		"refused, on the default":    {segmentCase: segmentCase{listed: []string{"same"}, def: "own", defModel: "m-default", follows: true}, want: "own", model: "m-default"},
 		"the default's backup":       {segmentCase: segmentCase{listed: []string{"same"}, def: "own", backup: "same", follows: true}, want: "same"},
 		"it follows, on another one": {segmentCase: segmentCase{listed: []string{"same"}, def: "same", follows: true}, want: "same"},
+		"a pin":                      {segmentCase: segmentCase{listed: []string{"own", "same", "same2"}, def: "same"}, pin: ModelPick{MachineID: "server", Launcher: "same2", Model: "m-kept", Effort: "low"}, want: "same2", model: "m-kept"},
+		"a pin, its launcher gone":   {segmentCase: segmentCase{listed: []string{"same", "same2"}, def: "same", follows: true, substitutes: []string{"same"}}, pin: ModelPick{MachineID: "server", Launcher: "same2"}, want: "same2"},
+		"a pin that is refused":      {segmentCase: segmentCase{listed: []string{"same"}, def: "own", backup: "same", follows: true}, pin: ModelPick{MachineID: "server", Launcher: "same2", Model: "m-kept", Effort: "low"}, want: "same"},
 	} {
 		c := tc.component(t)
-		p := map[string]any{"text": "continue", "launcher": "queued-with", "model": "queued-model", "exec": "queued", "model_fingerprint": "queued"}
+		p := map[string]any{"text": "continue", "launcher": "queued-with", "model": "queued-model", "exec": "queued", "model_fingerprint": "queued", NamedModelParam: true}
 		own := c.QueuedSegmentSend(ctx, "assistant", "server", "chat", "server",
-			ModelPick{Launcher: "own", Runtime: "claude", Channel: "shell:own", Model: tc.segmentCase.model, Effort: "high"}, "claude", "plan", tc.follows, p, segmentEngine)
+			ModelPick{Launcher: "own", Runtime: "claude", Channel: "shell:own", Model: tc.segmentCase.model, Effort: "high"}, tc.pin, "claude", "plan", tc.follows, p, segmentEngine)
 		if p["launcher"] != tc.want || p["model"] != tc.model && !(tc.model == "" && p["model"] == "") || own != tc.own || p["permission_mode"] != "plan" || p["model_fingerprint"] == "queued" {
 			t.Errorf("%s: delivered with %v, own %v; want %s with the model %q, own %v", name, p, own, tc.want, tc.model, tc.own)
+		}
+		if effort, _ := p["effort"].(string); (effort == "low") != (tc.pin.Effort != "" && tc.want == tc.pin.Launcher) || p[NamedModelParam] != nil {
+			t.Errorf("%s: delivered with %v, want the pin's effort on the pin only, and no mark", name, p)
 		}
 	}
 }

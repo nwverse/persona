@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/availability"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -26,7 +27,7 @@ func limitStartFixture(t *testing.T) (*Service, *fakeHub) {
 	putLaunchers(t, s,
 		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: "https://gw.example", Model: "m1"}},
 		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw2", BaseURL: "https://gw2.example", Model: "m2"}})
-	setSettings(t, s, func(v *Settings) { v.LimitFallbacks = []string{"gw2"} })
+	setSettings(t, s, func(v *Settings) { v.Fallbacks.SetLaunchers([]string{"gw2"}) })
 	return s, f
 }
 
@@ -103,7 +104,7 @@ func TestNewConversationStartsOnABackupWhileItsLauncherIsLimited(t *testing.T) {
 	})
 	t.Run("setting off", func(t *testing.T) {
 		s, f := limitStartFixture(t)
-		setSettings(t, s, func(v *Settings) { v.LimitFallbacks, v.LimitFallbacksOff = nil, true })
+		setSettings(t, s, func(v *Settings) { v.Fallbacks.SetLaunchers(nil) })
 		setLimitHealth(s, "gw", time.Now().Add(2*time.Hour))
 		startApp(t, s, `{"prompt":"plan the trip"}`)
 		if p := f.lastSend(t); p["launcher"] != "gw" {
@@ -122,7 +123,7 @@ func TestNewConversationStartsOnABackupWhileItsLauncherIsLimited(t *testing.T) {
 	t.Run("not the owner's start", func(t *testing.T) {
 		s, f := limitStartFixture(t)
 		setLimitHealth(s, "gw", time.Now().Add(2*time.Hour))
-		if _, err := s.Start(context.Background(), StartParams{Text: "daily digest", Origin: OriginTask}); err != nil {
+		if _, err := s.Start(context.Background(), StartParams{Text: "daily digest", Origin: conversationhistory.OriginTask}); err != nil {
 			t.Fatal(err)
 		}
 		if p := f.lastSend(t); p["launcher"] != "gw" {
@@ -151,15 +152,11 @@ func TestNewConversationFirstRoundIsTheOwners(t *testing.T) {
 		name := map[bool]string{false: "round under way before the start answered", true: "round ended before the start answered"}[ended]
 		t.Run(name, func(t *testing.T) {
 			s, _ := limitStartFixture(t)
-			k := [2]string{"server", "fresh"}
-			s.avail.mu.Lock()
-			s.avail.init()
 			if ended {
-				s.avail.ended[k] = availRound{source: roundOther, started: time.Now()}
+				s.avail.rounds.RecordEnded("server", "fresh", roundOther, time.Now())
 			} else {
-				s.avail.rounds[k] = availRound{source: roundOther, started: time.Now()}
+				s.avail.rounds.Start("server", "fresh", roundOther, time.Now())
 			}
-			s.avail.mu.Unlock()
 			s.availStartedBy("server", "fresh", availability.RoundOwner, time.Now())
 			if !ended {
 				s.availability().AvailTurnEnded(ctx, "server", "fresh", time.Now())
@@ -178,10 +175,7 @@ func TestLimitFallbackEligibleForTheOwnersNewChat(t *testing.T) {
 	row := proto.Session{SessionID: "new-chat", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 	f.setSessions("server", row)
 	now := time.Now()
-	s.avail.mu.Lock()
-	s.avail.init()
-	s.avail.ended[[2]string{"server", "new-chat"}] = availRound{source: roundOther, started: now}
-	s.avail.mu.Unlock()
+	s.avail.rounds.RecordEnded("server", "new-chat", roundOther, now)
 	if s.limitFallbackEligible(ctx, "server", "new-chat", row) {
 		t.Fatal("a first round nobody vouched for is eligible")
 	}

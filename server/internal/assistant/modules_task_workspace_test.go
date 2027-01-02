@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -254,9 +255,9 @@ func TestTaskWorkspaceBoardRepositoryUnionPostgres(t *testing.T) {
 		}
 		if seed.needsDecision {
 			asks[seed.id] = acceptance.Ask{AskedAt: now, Conclusion: true, Outcome: acceptance.OutcomeDecide,
-				Reason: "When should we ship?", Options: []DecisionOption{{Label: "Friday"}, {Label: "Monday"}}}
+				Reason: "When should we ship?", Options: []todobook.DecisionOption{{Label: "Friday"}, {Label: "Monday"}}}
 			mustDo(t, st.PutTodoSupervision(ctx, db.TodoSupervisionRow{
-				TodoID: seed.id, State: reviewNeedsUser, UpdatedAt: now,
+				TodoID: seed.id, State: todobook.ReviewNeedsUser, UpdatedAt: now,
 			}))
 			storeTodoViewState(t, st.DB, seed.id, db.TodoStateRecord{
 				Lifecycle: "open", ExecutionState: "waiting_owner", AskID: projection.DecisionAskID(now), CanWait: new(bool),

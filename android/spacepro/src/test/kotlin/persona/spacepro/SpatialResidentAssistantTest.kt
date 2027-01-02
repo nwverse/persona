@@ -21,6 +21,7 @@ import persona.core.contracts.Interaction
 import persona.core.contracts.NotifyEvent
 import persona.core.contracts.api.ConnectionState
 import persona.core.domain.answer.AnswerAction
+import persona.core.domain.answer.AnswerEntry
 import persona.spacepro.headset.HeadsetAppTarget
 import persona.spacepro.headset.HeadsetLocalActionBackend
 import persona.spacepro.headset.HeadsetLocalActionRegistry
@@ -102,6 +103,7 @@ class SpatialResidentAssistantTest {
     private class Host : SpatialResidentHost {
         val prompts = mutableListOf<String>()
         val answers = mutableListOf<Triple<String, AnswerAction, Boolean>>()
+        val entries = mutableListOf<AnswerEntry>()
         val voice = mutableListOf<String>()
         var microphoneFree = true
         var overviewOpened = 0
@@ -110,8 +112,9 @@ class SpatialResidentAssistantTest {
         override fun stopVoiceAndSend() { voice += "stop" }
         override fun cancelVoice() { voice += "cancel" }
         override fun dispatchPrompt(text: String, hubGen: Long?) = prompts.add(text)
-        override fun resolve(interaction: Interaction, action: AnswerAction, hubGen: Long, spoken: Boolean) {
+        override fun resolve(interaction: Interaction, action: AnswerAction, hubGen: Long, spoken: Boolean, entry: AnswerEntry) {
             answers += Triple(interaction.id, action, spoken)
+            entries += entry
         }
         override suspend fun fetchPending(hubGen: Long): List<Interaction>? = null
         override fun reconnectHub() = Unit
@@ -199,6 +202,7 @@ class SpatialResidentAssistantTest {
         pinched.resident.respondToCard("card-1", PopupResponse.Approve)
         runCurrent()
         assertEquals(listOf(Triple("card-1", AnswerAction.Allow, false)), pinched.host.answers)
+        assertEquals(listOf(AnswerEntry.Notification), pinched.host.entries)
 
         val spoken = shownCard()
         assertTrue(spoken.resident.onVoiceUtterance("拒绝", 7L)) // i18n-ignore: on-device speech phrase

@@ -11,24 +11,17 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/agenthighlights/agenthighlightsadapt"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/domainkit/clock"
 	"github.com/nwverse/persona/server/internal/domainkit/instant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-const highlightsUrgentDueWindow = 24 * time.Hour
-
 func (s *Service) agentsHighlightsRoutes() {
 	s.handle("GET /api/v1/agents/highlights", func(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteJSON(w, s.agentsHighlightsAt(r.Context(), time.Now().UTC(), clock.System{}.Now()))
 	})
-}
-
-type highlightsTodoInfo struct {
-	title       string
-	urgent      bool
-	directionID string
 }
 
 func (s *Service) agentsHighlightsAt(ctx context.Context, nowTime time.Time, now instant.Now) assistantwire.AgentsHighlights {
@@ -45,7 +38,7 @@ func (s *Service) agentsHighlightsAt(ctx context.Context, nowTime time.Time, now
 		pinSpaces[k] = true
 	}
 
-	engagements := s.engagementSnapshot(ctx)
+	engagements := s.fleet.list.HighlightActivity(ctx, activityHost{s})
 	cfg := s.settings(ctx)
 	currentDir := func(id string) bool {
 		return id != "" && id != cfg.Main && slices.Contains(cfg.Leaders, id)
@@ -75,16 +68,13 @@ func (s *Service) agentsHighlightsAt(ctx context.Context, nowTime time.Time, now
 	var originErr error // retry a failed origin-book load on the next request
 
 	for _, m := range s.listFleetMachines(false) { // fleet machine IDs are already canonical
-		mark := s.archiveMark()
+		mark := s.archives().Mark()
 		shown, _, _ := s.decoratedApart(m.ID, mark)
 		roundForks := s.hiddenBackgroundRoundForks(ctx, m.ID, shown)
 
 		visible := make([]proto.Session, 0, len(shown))
-		for _, sess := range shown {
-			if s.sessionHiddenByHubDeletion(m.ID, sess) {
-				continue
-			}
-			if reviewers[[2]string{m.ID, sess.SessionID}] || roundForks[[2]string{m.ID, sess.SessionID}] {
+		for _, sess := range fleetinventory.WithoutBlockedBots(m.ID, shown, s.agentDirs) {
+			if s.sessionHiddenByHubDeletion(m.ID, sess) || reviewers[[2]string{m.ID, sess.SessionID}] || roundForks[[2]string{m.ID, sess.SessionID}] {
 				continue
 			}
 			if reviewWorktrees[[2]string{m.ID, cmp.Or(sess.WorkspaceCwd, sess.Cwd)}] {
@@ -153,27 +143,12 @@ func (s *Service) agentsHighlightsAt(ctx context.Context, nowTime time.Time, now
 
 func (s *Service) highlightsTodoIndex(ctx context.Context, now time.Time) (map[string]highlightsTodoInfo, map[[2]string]string) {
 	_, _ = s.loadTodoInventory(ctx)
-	t := &s.todos
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	byID := make(map[string]highlightsTodoInfo, len(t.todos))
-	for id, td := range t.todos {
-		if td == nil || td.DoneAt != nil || td.Quiet {
-			continue
-		}
-		byID[id] = highlightsTodoInfo{
-			title:       strings.TrimSpace(td.Title),
-			urgent:      todoIsUrgent(td, now),
-			directionID: strings.TrimSpace(td.DirectionID),
-		}
+	rows, sessions := s.book().HighlightIndex(now)
+	out := make(map[string]highlightsTodoInfo, len(rows))
+	for id, info := range rows {
+		out[id] = highlightsTodoInfo{title: info.Title, urgent: info.Urgent, directionID: info.DirectionID}
 	}
-	bySession := make(map[[2]string]string, len(t.activeBySession))
-	for k, id := range t.activeBySession {
-		if _, ok := byID[id]; ok {
-			bySession[k] = id
-		}
-	}
-	return byID, bySession
+	return out, sessions
 }
 
 func todoIDForSession(sess *proto.Session, activeID string) string {
@@ -181,24 +156,6 @@ func todoIDForSession(sess *proto.Session, activeID string) string {
 		return sess.Todo.ID
 	}
 	return activeID
-}
-
-func todoIsUrgent(td *Todo, now time.Time) bool {
-	if strings.EqualFold(td.Priority, "high") || strings.EqualFold(td.Priority, "urgent") {
-		return true
-	}
-	if td.DueAt != nil && !td.DueAt.IsZero() && !td.DueAt.After(now.Add(highlightsUrgentDueWindow)) {
-		return true
-	}
-	if td.DueDate != "" {
-		if day, err := time.Parse("2006-01-02", td.DueDate); err == nil {
-			endOfDay := day.Add(24*time.Hour - time.Second)
-			if !endOfDay.After(now.Add(highlightsUrgentDueWindow)) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func (s *Service) highlightsDirectionSessions(ctx context.Context, cfg Settings, currentDir func(string) bool) map[[2]string]string {
@@ -220,4 +177,10 @@ func (s *Service) highlightsDirectionSessions(ctx context.Context, cfg Settings,
 		}
 	}
 	return out
+}
+
+type highlightsTodoInfo struct {
+	title       string
+	urgent      bool
+	directionID string
 }

@@ -156,9 +156,12 @@ internal class IdleRewindTestChat(assistant: Boolean) {
     })
 
     fun longPressMessage(rule: ComposeContentTestRule) {
+        val expectedMinRows = if (sender.outbox.value.isNotEmpty()) 4 else 1
         rule.waitUntil(10_000) {
             val messagesReady = rule.onAllNodesWithTag("chat-message-list", useUnmergedTree = true)
-                .fetchSemanticsNodes().any { (it.config.getOrNull(SemanticsProperties.CollectionInfo)?.rowCount ?: 0) > 0 }
+                .fetchSemanticsNodes().any {
+                    (it.config.getOrNull(SemanticsProperties.CollectionInfo)?.rowCount ?: 0) >= expectedMinRows
+                }
             messagesReady && rule.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty()
         }
         // The earlier message can be outside the reverse-layout list's viewport at the largest reading size.

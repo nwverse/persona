@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,7 +27,7 @@ func TestClaudeCanBypassReadsTheProcess(t *testing.T) {
 		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 		// Start can return between fork and exec, when the kernel still has no argv for the child.
 		waitFor(t, "the child's process arguments", func() bool {
-			_, err := updateProcessArgv(cmd.Process.Pid)
+			_, err := doctor.ProcessArgv(cmd.Process.Pid)
 			return err == nil
 		})
 		return cmd.Process.Pid
@@ -66,7 +67,7 @@ func TestHookTurnsReadBypassOncePerProcess(t *testing.T) {
 	if nilTurns.CanBypass("s") {
 		t.Fatal("a node without hook state says a session can bypass")
 	}
-	h := newHookTurns()
+	h := hooks.NewTurns(canBypassHook)
 	if h.CanBypass("s") {
 		t.Fatal("no hook yet: unknown is false")
 	}
@@ -86,12 +87,12 @@ func TestHookTurnsReadBypassOncePerProcess(t *testing.T) {
 	}
 
 	n := assistantNode(t)
-	n.hooks = newHookTurns()
-	n.hooks.Agent("a", 100, "linux:7", now)
-	n.hooks.Agent("b", 200, "linux:9", now)
+	n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
+	n.flow.Turns().Agent("a", 100, "linux:7", now)
+	n.flow.Turns().Agent("b", 200, "linux:9", now)
 	for id, want := range map[string]bool{"a": true, "b": false, "c": false} {
 		s := proto.Session{SessionID: id, Cwd: "/work/app"}
-		n.decorate(&s)
+		n.decorateIn(&s, nil)
 		if s.BypassAvailable != want {
 			t.Errorf("session %s listed with bypass_available %v, want %v", id, s.BypassAvailable, want)
 		}

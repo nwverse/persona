@@ -92,7 +92,11 @@ func ParseLarkCLIArgs(args []string, risk LarkRisk, remote, actual bool) (c Lark
 	return parseLarkCLIArgsWithOpts(args, risk, LarkDownloadOpts{Remote: remote}, actual)
 }
 
-func SplitLarkCLIArgs(args []string) ([]string, []string, bool) {
+// LarkCLIFlagsUnresolved refuses a call whose flags leave its command or route in doubt (SplitCLIArgs).
+const LarkCLIFlagsUnresolved = "Persona could not tell which lark-cli command these flags lead to. " +
+	"Put the command words first and write each flag separately, in its long form (--output FILE, --jq EXPR)."
+
+func SplitLarkCLIArgs(args []string) (words, flags []string, leadingUnknown, unresolved bool) {
 	return larkgateport.SplitCLIArgs(args, LarkCLIKnownBoolFlags, LarkCLIKnownValueFlags)
 }
 
@@ -105,7 +109,10 @@ func parseLarkCLIArgsWithOpts(args []string, risk LarkRisk, opts LarkDownloadOpt
 	// The command words are collected with Cobra/pflag interspersed semantics: a flag may sit between the domain,
 	// resource and verb (`im --as user +messages-send`), and a bare value flag consumes the next token. Stopping at
 	// the first flag used to truncate the route to its domain, which let a send hide behind an interspersed flag.
-	words, flags, leadingUnknown := SplitLarkCLIArgs(args)
+	words, flags, leadingUnknown, unresolved := SplitLarkCLIArgs(args)
+	if unresolved {
+		return c, LarkCLIFlagsUnresolved, false
+	}
 	if leadingUnknown {
 		return c, "", false // an unrecognized leading option could move or hide the command path
 	}
@@ -711,7 +718,8 @@ func LarkCLIDynamicFlagsUnsafe(flags []string) bool {
 			return true
 		}
 		if inline {
-			if LarkCLISensitiveFlags[key] && strings.Contains(val, "$") {
+			// A short flag's inline value may be an attached one (-o$X), which stays unclassified.
+			if (LarkCLISensitiveFlags[key] || !strings.HasPrefix(key, "--")) && strings.Contains(val, "$") {
 				return true
 			}
 			continue
@@ -789,15 +797,6 @@ const LarkLoginPATHRetry = 5 * time.Minute
 // LarkLoginPATHMark starts the line the login shell prints its PATH on, apart from what the user's shell startup
 // prints.
 const LarkLoginPATHMark = "__PERSONA_LOGIN_PATH__"
-
-// larkLoginPATH is the login shell's PATH directories: the ones the assistant's Bash resolves programs in. Claude Code
-// runs each command through the user's shell snapshot (larkgate_env.go), which restores that PATH, and an npm global
-// lark-cli and the node it starts live in a version manager's directory that this process's own PATH need not have
-// (#12483). Asked at most once per LarkLoginPATHRetry; nil when the shell cannot say.
-
-// larkTrustedPATH returns the login shell's PATH directories plus the directory of the configured or resolved
-// lark-cli binary, so explicit PATH prefixes pointing at lark-cli's bin directory stay trusted even when the login
-// shell defaults to another version or accesses HOME through a symlink.
 
 // ParseLoginPATH reads the last marked line of a login shell's output: its PATH directories. Anything else the shell
 // printed (a profile's greeting) counts for nothing, and only absolute directories are kept. nil when the line is not

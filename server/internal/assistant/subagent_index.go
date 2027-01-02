@@ -4,7 +4,9 @@ import (
 	"context"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -33,7 +35,7 @@ func (s *Service) ensureLegacySubagentsLoaded(ctx context.Context) {
 		legacy = append(legacy, legacySubagent{dt.Machine, dt.Session, dt.FromMachine, dt.FromSession, "", proto.SubagentOriginDispatch})
 	}
 	noteAgentSource := func(machine, session, source string) {
-		if machine != "" && session != "" && (source == "assistant_start" || source == sourceSpawned || source == sourceReview || source == "dispatched") {
+		if machine != "" && session != "" && (source == "assistant_start" || source == sourceSpawned || source == todobook.SourceReview || source == "dispatched") {
 			legacy = append(legacy, legacySubagent{machine, session, "", "", "", source})
 		}
 	}
@@ -53,38 +55,21 @@ func (s *Service) ensureLegacySubagentsLoaded(ctx context.Context) {
 	// run todo startup side effects (supervision backfills, session-list republishing) nor pull
 	// ensureTodosLoaded into decorateInventory's static call-graph SCC (which causes escape
 	// analysis to spill listedSession's single-row []proto.Session{row} onto the heap).
+	links, todosLoaded := s.book().AgentLinks()
 	todosOK := false
-	s.todos.mu.RLock()
-	todosLoaded := s.todos.loaded
-	if todosLoaded {
-		for _, td := range s.todos.todos {
-			for _, a := range td.Agents {
-				addSpawned(a.MachineID, a.SessionID, a.Source, a.Via)
-			}
+	st := s.todoDB()
+	if todosLoaded || st == nil {
+		for _, l := range links {
+			addSpawned(l.MachineID, l.SessionID, l.Source, l.Via)
 		}
 		todosOK = true
-	}
-	s.todos.mu.RUnlock()
-	if !todosLoaded {
-		if st := s.todoDB(); st != nil {
-			if alist, err := st.ListAllTodoAgents(ctx); err != nil {
-				s.logf("subagent index: load legacy todo agents: %v", err)
-			} else {
-				for _, a := range alist {
-					addSpawned(a.MachineID, a.SessionID, a.Source, a.Via)
-				}
-				todosOK = true
-			}
-		} else {
-			s.todos.mu.RLock()
-			for _, td := range s.todos.todos {
-				for _, a := range td.Agents {
-					addSpawned(a.MachineID, a.SessionID, a.Source, a.Via)
-				}
-			}
-			s.todos.mu.RUnlock()
-			todosOK = true
+	} else if alist, err := st.ListAllTodoAgents(ctx); err != nil {
+		s.logf("subagent index: load legacy todo agents: %v", err)
+	} else {
+		for _, a := range alist {
+			addSpawned(a.MachineID, a.SessionID, a.Source, a.Via)
 		}
+		todosOK = true
 	}
 	for _, item := range legacy {
 		idx.MergeLegacy(item.machine, item.session, item.parentMachine, item.parentSession, item.taskID, item.origin)
@@ -105,7 +90,7 @@ func (s *Service) ensureSubagentsChecked(ctx context.Context, machine string, se
 	if s.store() == nil {
 		return
 	}
-	st, err := s.a2aStore()
+	st, err := s.a2aHop.A2AStore()
 	if err != nil {
 		return
 	}
@@ -121,10 +106,10 @@ func (s *Service) ensureSubagentsChecked(ctx context.Context, machine string, se
 	s.applyLoadedA2ALaunches(machine, missing, rows)
 }
 
-func (s *Service) applyLoadedA2ALaunches(machine string, checked []string, rows []db.A2ARow) {
+func (s *Service) applyLoadedA2ALaunches(machine string, checked []string, rows []assistantwire.A2ARow) {
 	seenTarget := map[string]bool{}
 	for i := range rows {
-		t, err := decodeA2A(&rows[i], nil)
+		t, err := a2ahop.DecodeA2A(&rows[i], nil)
 		if err != nil || t == nil || t.Launch == nil || t.SourceSession == "" || t.TargetSession == "" {
 			continue
 		}
@@ -145,7 +130,7 @@ func (s *Service) applyLoadedA2ALaunches(machine string, checked []string, rows 
 // recordA2ASubagent records a newly created or resolved A2A/dispatch launch in the in-memory
 // subagent index so decoration immediately tags the target session without waiting for a reload, and its custody
 // record beside it (custody_ledger.go). A launch not started yet has no target session and records nothing.
-func (s *Service) recordA2ASubagent(t *a2aTask) {
+func (s *Service) recordA2ASubagent(t *a2ahop.Task) {
 	if t == nil || t.Launch == nil || t.SourceSession == "" || t.TargetMachine == "" || t.TargetSession == "" {
 		return
 	}
@@ -201,7 +186,7 @@ func (s *Service) lookupSubagentLink(ctx context.Context, machine, session strin
 }
 
 // isA2ASubagent reports whether ref is a session launched as a subagent by an A2A (or A2A-backed dispatch) task.
-func (s *Service) isA2ASubagent(ctx context.Context, ref a2aRef) bool {
+func (s *Service) isA2ASubagent(ctx context.Context, ref a2ahop.Ref) bool {
 	if ref.Machine == "" || ref.Session == "" {
 		return false
 	}
@@ -218,7 +203,7 @@ func (s *Service) decorateSubagents(ctx context.Context, machine string, list []
 	}
 	s.ensureLegacySubagentsLoaded(ctx)
 	if s.store() != nil {
-		if st, err := s.a2aStore(); err == nil {
+		if st, err := s.a2aHop.A2AStore(); err == nil {
 			if missing := s.fleet.subagents.MissingRows(machine, list); len(missing) > 0 {
 				if rows, err := st.A2ALaunchesForTargets(ctx, machine, missing); err != nil {
 					s.logf("subagent index: load A2A launches for %s: %v", machine, err)
@@ -240,30 +225,18 @@ func (s *Service) pruneSubagentChecked(machine string, list []proto.Session, arc
 	if idx.Count(machine) == 0 {
 		return
 	}
-	listed := make(map[string]struct{}, len(list)+len(archived.Rows))
+	listed := make(map[string]struct{}, len(list)+len(archived.Rows()))
 	for i := range list {
 		if sid := list[i].SessionID; sid != "" {
 			listed[sid] = struct{}{}
 		}
 	}
-	for i := range archived.Rows {
-		if sid := archived.Rows[i].SessionID; sid != "" {
+	for i := range archived.Rows() {
+		if sid := archived.Rows()[i].SessionID; sid != "" {
 			listed[sid] = struct{}{}
 		}
 	}
-	// Query archived.Records directly via the zero-allocation lookupRuntimeListID path so
-	// Hello.ArchivedApart publishes never copy or iterate thousands of archive-only tail keys.
-	defer archived.Read()()
-	checkArchiveRecords := len(archived.Keys) > 0 && len(archived.Records) > 0
-	archiveHit := func(sid string) bool {
-		if !checkArchiveRecords {
-			return false
-		}
-		if rec, ok := lookupRuntimeListID(archived.Records, machine, sid); ok && rec.Archived && rec.Session.MachineID == machine && rec.Session.SessionID == sid {
-			return true
-		}
-		return false
-	}
+	archiveHit := func(sid string) bool { return archived.Retains(machine, sid) }
 	idx.Prune(machine, func(sid string) bool { _, ok := listed[sid]; return ok }, archiveHit)
 }
 

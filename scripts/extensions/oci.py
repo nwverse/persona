@@ -5,6 +5,7 @@ No external publisher binary, mutable latest tag, Docker image, Release creation
 """
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -20,8 +21,12 @@ LAYER_TYPE = "application/vnd.persona.extension.package.v1+gzip"
 MANIFEST_TYPE = "application/vnd.oci.image.manifest.v1+json"
 CONFIG_TYPE = "application/vnd.oci.empty.v1+json"
 EMPTY_CONFIG = b"{}"
-SOURCE = "https://github.com/nwverse/persona-extensions"
-PREFIX = "nwverse/persona-extensions/"
+SOURCE = "https://github.com/nwverse/persona"
+LEGACY_SOURCE = "https://github.com/nwverse/persona-extensions"
+PREFIX = "nwverse/persona/extensions/"
+LEGACY_PREFIX = "nwverse/persona-extensions/"
+ALLOWED_PREFIXES = (PREFIX, LEGACY_PREFIX)
+ALLOWED_SOURCES = (SOURCE, LEGACY_SOURCE)
 MAX_BLOB = catalog.PACKAGE_MOST
 _DNS_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _TRUSTED_BLOB_SUFFIXES = (".blob.core.windows.net", ".githubusercontent.com")
@@ -57,10 +62,29 @@ def digest(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def repository(extension_id):
+def repository(extension_id, prefix=PREFIX):
+    if prefix not in ALLOWED_PREFIXES:
+        raise ValueError("registry prefix is outside official namespace")
     if not isinstance(extension_id, str) or len(extension_id) > 32 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", extension_id):
         raise ValueError("unsafe extension registry path")
-    return PREFIX + extension_id
+    return prefix + extension_id
+
+
+def source_for_prefix(prefix):
+    if prefix == PREFIX:
+        return SOURCE
+    if prefix == LEGACY_PREFIX:
+        return LEGACY_SOURCE
+    raise ValueError("registry prefix is outside official namespace")
+
+
+def prefix_for_path(path):
+    if not isinstance(path, str):
+        raise ValueError("registry path is outside official namespace")
+    for prefix in ALLOWED_PREFIXES:
+        if path.startswith(prefix) and repository(path[len(prefix):], prefix=prefix) == path:
+            return prefix
+    raise ValueError("registry path is outside official namespace")
 
 
 def filename(extension_id, version, platform="any"):
@@ -79,7 +103,9 @@ def version_tag(version, platform="any"):
     return version if platform == "any" else "p_" + platform + "_" + version
 
 
-def manifest(extension_id, version, archive_digest, size, platform="any"):
+def manifest(extension_id, version, archive_digest, size, platform="any", source=SOURCE):
+    if source not in ALLOWED_SOURCES:
+        raise ValueError("invalid OCI manifest source")
     if (not isinstance(archive_digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", archive_digest) or
             type(size) is not int or not 0 < size <= MAX_BLOB):
         raise ValueError("invalid archive descriptor")
@@ -88,7 +114,7 @@ def manifest(extension_id, version, archive_digest, size, platform="any"):
             "config": {"mediaType": CONFIG_TYPE, "digest": digest(EMPTY_CONFIG), "size": len(EMPTY_CONFIG)},
             "layers": [{"mediaType": LAYER_TYPE, "digest": archive_digest, "size": size,
                         "annotations": {"org.opencontainers.image.title": title}}],
-            "annotations": {"org.opencontainers.image.source": SOURCE,
+            "annotations": {"org.opencontainers.image.source": source,
                             "org.opencontainers.image.title": title,
                             "org.opencontainers.image.version": version}}
 
@@ -117,29 +143,32 @@ def fetch(method, url, headers=None, data=None, limit=MAX_BLOB):
     opener = urllib.request.build_opener(NoRedirect)
     try:
         response = opener.open(request, timeout=60)
+        with response:
+            if method == "HEAD":
+                return response.status, dict(response.headers), b""
+            declared_values = [v for k, v in response.headers.items() if k.lower() == "content-length"]
+            if len(declared_values) > 1:
+                raise ValueError("invalid OCI Content-Length")
+            declared = declared_values[0] if declared_values else None
+            if declared is not None:
+                if not isinstance(declared, str) or not re.fullmatch(r"[0-9]+", declared):
+                    raise ValueError("invalid OCI Content-Length")
+                if int(declared) > limit:
+                    raise ValueError("OCI response exceeds size limit")
+            body = response.read(limit + 1)
+            if len(body) > limit:
+                raise ValueError("OCI response exceeds size limit")
+            return response.status, dict(response.headers), body
     except urllib.error.HTTPError as error:
         # Callers handle only specific status codes; do not log body/URL (which can contain credentials).
-        status, response_headers = error.code, dict(error.headers)
-        error.close()
+        try:
+            status = error.code
+            response_headers = dict(error.headers.items()) if error.headers else {}
+        finally:
+            error.close()
         return status, response_headers, b""
-    except (urllib.error.URLError, TimeoutError, OSError):
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
         raise ValueError("OCI transport failed") from None
-    with response:
-        if method == "HEAD":
-            return response.status, dict(response.headers), b""
-        declared_values = [v for k, v in response.headers.items() if k.lower() == "content-length"]
-        if len(declared_values) > 1:
-            raise ValueError("invalid OCI Content-Length")
-        declared = declared_values[0] if declared_values else None
-        if declared is not None:
-            if not isinstance(declared, str) or not re.fullmatch(r"[0-9]+", declared):
-                raise ValueError("invalid OCI Content-Length")
-            if int(declared) > limit:
-                raise ValueError("OCI response exceeds size limit")
-        body = response.read(limit + 1)
-        if len(body) > limit:
-            raise ValueError("OCI response exceeds size limit")
-        return response.status, dict(response.headers), body
 
 
 def header(headers, key):
@@ -148,8 +177,7 @@ def header(headers, key):
 
 class Registry:
     def __init__(self, path, credential=None, username=None, transport=fetch, sleeper=time.sleep):
-        if not isinstance(path, str) or not path.startswith(PREFIX) or repository(path[len(PREFIX):]) != path:
-            raise ValueError("registry path is outside official namespace")
+        self.prefix = prefix_for_path(path)
         if credential is not None:
             if not isinstance(credential, str) or not credential or _has_control_chars(credential):
                 raise ValueError("invalid registry credential")
@@ -310,30 +338,42 @@ class Registry:
         return actual
 
 
-def package_url(extension_id, manifest_digest):
+def package_url(extension_id, manifest_digest, prefix=PREFIX):
     if not isinstance(manifest_digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", manifest_digest):
         raise ValueError("invalid OCI manifest digest")
-    return "oci:ghcr.io/" + repository(extension_id) + "@" + manifest_digest
+    return "oci:ghcr.io/" + repository(extension_id, prefix=prefix) + "@" + manifest_digest
+
+
+def parse_url_with_repo(url, extension_id):
+    if not isinstance(url, str):
+        raise ValueError("package registry path differs from extension id")
+    for prefix in ALLOWED_PREFIXES:
+        repo = repository(extension_id, prefix=prefix)
+        full_prefix = "oci:ghcr.io/" + repo + "@"
+        if url.startswith(full_prefix):
+            ref = url[len(full_prefix):]
+            if not re.fullmatch(r"sha256:[0-9a-f]{64}", ref):
+                raise ValueError("package must reference an OCI manifest digest")
+            return repo, ref
+    raise ValueError("package registry path differs from extension id")
 
 
 def parse_url(url, extension_id):
-    prefix = "oci:ghcr.io/" + repository(extension_id) + "@"
-    if not isinstance(url, str) or not url.startswith(prefix):
-        raise ValueError("package registry path differs from extension id")
-    ref = url[len(prefix):]
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", ref):
-        raise ValueError("package must reference an OCI manifest digest")
+    _, ref = parse_url_with_repo(url, extension_id)
     return ref
 
 
 def verify_package(registry, extension_id, version, package, archive_validator=None):
-    ref = parse_url(package["url"], extension_id)
+    repo, ref = parse_url_with_repo(package["url"], extension_id)
+    if registry.path != repo:
+        raise ValueError("package registry path differs from registry client")
     actual, body = registry.read_manifest(ref)
     sha256 = package["sha256"]
     if not isinstance(sha256, str):
         raise ValueError("invalid archive descriptor")
+    source = source_for_prefix(prefix_for_path(repo))
     expected = manifest(extension_id, version, "sha256:" + sha256, package["size"],
-                        catalog.package_platform(package))
+                        catalog.package_platform(package), source=source)
     if catalog.canonical_json(catalog.loads(body)) != catalog.canonical_json(expected):
         raise ValueError("OCI manifest does not match catalog archive descriptor and metadata")
     registry.read_blob(expected["config"]["digest"], expected["config"]["size"])

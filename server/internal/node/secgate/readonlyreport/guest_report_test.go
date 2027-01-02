@@ -35,7 +35,7 @@ func (h *guestCaptureHost) GuestOf(string) bool {
 	return h.guestSession
 }
 
-func (h *guestCaptureHost) AcceptReport(_ context.Context, _, _, _ string, _ json.RawMessage, guest bool) any {
+func (h *guestCaptureHost) AcceptReport(_ context.Context, _, _, _ string, _ json.RawMessage, guest bool) proto.ToolResult {
 	h.acceptCalled = true
 	h.acceptGuest = guest
 	if guest {
@@ -56,7 +56,7 @@ func TestHandleRPCPropagatesHostGuestToAcceptReport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reg.Bind(token, testPane, testSess1, false) {
+	if !reg.bind(token, testPane, testSess1, false, 0) {
 		t.Fatal("Bind failed")
 	}
 	p := readyPresence(
@@ -85,7 +85,7 @@ func TestRapidHandleRPCGuestPropagationConsistentAcrossTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reg.Bind(token, testPane, testSess1, false) {
+	if !reg.bind(token, testPane, testSess1, false, 0) {
 		t.Fatal("Bind failed")
 	}
 	p := readyPresence(

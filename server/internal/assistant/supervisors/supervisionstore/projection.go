@@ -47,7 +47,7 @@ func SpaceTrees[T any](ctx context.Context, seats []Record, groups []T, private 
 		row.Scope, row.SpaceSlug = wire.SupervisorProjectionScopeSpace, seats[i].Space
 		row.Private = private(ctx, row.SpaceSlug)
 		if row.Private {
-			row.Name, row.Tasks = "", []wire.SupervisorProjectionTask{}
+			row.Name, row.Tasks, row.Progress = "", []wire.SupervisorProjectionTask{}, nil
 		} else {
 			row.Progress = progress(row.SpaceSlug + "/" + string(row.ID))
 		}

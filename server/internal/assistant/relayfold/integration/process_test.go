@@ -144,13 +144,32 @@ func TestRealProcessKilled(t *testing.T) {
 					_ = os.Remove(r)
 				}
 			}
-			wait("the next manager to settle the message", 4*time.Minute, func() bool { return realSettled(t, manager) })
-			n := 0
-			for _, it := range readTook(dir) {
-				if strings.Contains(it.Item.Text, mark) {
-					n++
+			countArrived := func() int {
+				n := 0
+				for _, it := range readTook(dir) {
+					if strings.Contains(it.Item.Text, mark) {
+						n++
+					}
+				}
+				return n
+			}
+			if tc.unreadable {
+				// An unreadable transcript must not authorize a retry even after reaching LookLimit read failures.
+				wait("the next manager to record unreadable transcript checks", 3*time.Minute, func() bool {
+					return realUnreadablePending(t, manager, 3)
+				})
+				if realSettled(t, manager) {
+					t.Fatal("message settled while transcript was unreadable")
+				}
+				if got := countArrived(); got != 1 {
+					t.Fatalf("arrived %d time(s) while transcript was unreadable, want 1", got)
+				}
+				if err := os.Remove(filepath.Join(dir, "unreadable")); err != nil {
+					t.Fatal(err)
 				}
 			}
+			wait("the next manager to settle the message", 4*time.Minute, func() bool { return realSettled(t, manager) })
+			n := countArrived()
 			(&rig{t: t}).judge("real process killed/"+tc.name, tc.class, n, "")
 			res, err := http.Get("http://" + addr + "/api/v1/health")
 			if err != nil || res.StatusCode != http.StatusOK {
@@ -199,6 +218,19 @@ func seedReal(t *testing.T, state string, approval bool) (hubDSN string, manager
 			"text": mark, "hop": 1, "at": at, "queued_at": at}}}})
 	}
 	return hubDSN, pg
+}
+
+func realUnreadablePending(t *testing.T, pg *db.DB, minFailures int) bool {
+	t.Helper()
+	var doc struct {
+		Queue map[string][]struct {
+			ReadFailures int `json:"read_failures"`
+		} `json:"queue"`
+	}
+	if _, err := pg.Setting(context.Background(), relayKey, &doc); err != nil {
+		t.Fatal(err)
+	}
+	return len(doc.Queue["side"]) == 1 && doc.Queue["side"][0].ReadFailures >= minFailures
 }
 
 func realSettled(t *testing.T, pg *db.DB) bool {

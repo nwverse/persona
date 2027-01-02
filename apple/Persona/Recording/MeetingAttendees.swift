@@ -1,5 +1,6 @@
 #if os(iOS)
 import Foundation
+import PersonaWire
 
 /// Who can attend a meeting (#2981, docs/assistant/meeting-minutes.md「What the phone does」): the main chat, Persona's
 /// other open chats, and the Agents that take messages now; only those the hub would let attend ("Sessions that never

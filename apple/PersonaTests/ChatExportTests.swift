@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import PersonaKit
 @testable import Persona
+import PersonaWire
 
 /// Select Messages, Include Questions, Copy and Export Image (#9468): which questions a pick brings, the copied text,
 /// the parts a reply is drawn in, a picture's size in the words, and where a long picture's pages break.
@@ -141,6 +142,12 @@ struct ChatExportTests {
         }
         #expect(ExportMath.formulas(p) == ["e^{i\\pi}+1=0"])
         #expect(list.contains("`x^2`") && !list.contains(MathMarkdown.scheme))
+    }
+
+    /// A formula in a list item's second paragraph stays with its list: cut out, the rest of the item would be code.
+    @Test func aFormulaDeepInAListLeavesItWhole() {
+        let parts = ExportParts.blocks(MathMarkdown.rewrite("1.  Step\n\n    so $y$ holds\n\n    then run it\n\n2.  Next"))
+        #expect(parts == [.markdown("1.  Step\n\n    so `y` holds\n\n    then run it\n\n2.  Next")])
     }
 
     @Test func aFenceStaysWholeAndALongOneIsDrawnInPieces() {

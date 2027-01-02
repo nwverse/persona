@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"io"
 	"net/http"
 	"os"
@@ -34,7 +35,7 @@ func TestOrganizationSnapshotRouteIsFullCredentialsOnly(t *testing.T) {
 	}
 	_, path, _ := strings.Cut(pattern, " ")
 	for _, role := range []string{roleAnswer, roleLink, roleLinkPair, federation.RolePeer, federation.RolePeerPair} {
-		if allowed(principal{Role: role}, http.MethodGet, path) {
+		if httpauth.Allowed(role, http.MethodGet, path) {
 			t.Errorf("%s may read the organization snapshot", role)
 		}
 	}

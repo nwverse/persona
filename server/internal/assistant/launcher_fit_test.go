@@ -119,7 +119,7 @@ func TestScopedManagedLauncherAvailability(t *testing.T) {
 			p := newPlacement("l4", "fixed")
 			params := map[string]any{"launcher": "managed", "model": "managed-model"}
 			m, _ := s.device(ctx, "l4")
-			note, _, err := s.models().FitLauncher(context.WithValue(ctx, placementKey{}, p), m, models.StartPick{}, params)
+			note, _, err := s.models().FitLauncher(withPlacement(ctx, p), m, models.StartPick{}, params)
 			if err != nil || params["launcher"] != "claude" || note == "" ||
 				!slices.ContainsFunc(p.candidate("l4").Hits, func(h placementHit) bool { return h.Key == "launcher_missing" && h.Args["launcher"] == "managed" }) {
 				t.Errorf("l4 default fit = %v, note %q, error %v, placement %+v", params, note, err, p.Candidates)
@@ -368,8 +368,8 @@ func TestExplicitTierOnAnUnreadableLauncherListIsNotRefused(t *testing.T) {
 // removed between selection and the fit.
 func TestStartDefaultsPresetTierMissingLauncherIsRefused(t *testing.T) {
 	s, f := defaultsHub(t)
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return fullDefaults("deep"), true })
-	s.startCandidates = stubCandidateSource{rows: map[string]startCandidate{
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) { return fullDefaults("deep"), true })
+	s.startCandidates = stubCandidateSource{rows: map[string]models.Candidate{
 		"deep": {Name: "deep", Launcher: "gateway", Agent: "codex", Available: true},
 	}}
 	task := defaultsTask()

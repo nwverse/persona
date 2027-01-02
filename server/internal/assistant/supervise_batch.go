@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 )
 
 const maxSupervisionBatchMinutes = settings.MaxSupervisionBatchMinutes
@@ -16,7 +18,7 @@ func (b *superviseBook) syncBatchInterval(interval time.Duration) {
 	if b.batchInterval > 0 && interval <= 0 {
 		clear(b.batch)
 		for id, g := range b.pending {
-			g.batchTo, g.batchUntil = "", time.Time{}
+			g.BatchTo, g.BatchUntil = "", time.Time{}
 			b.pending[id] = g
 		}
 	}
@@ -58,11 +60,11 @@ func supervisionBatchMinutesOf(v Settings) int {
 // digestWaitWithBatch is digestWait while optional batching is off. With it on, recipient batch deadlines replace the
 // legacy shared last-message gap, so one recipient cannot hold up another. New routine signals make one scheduling pass
 // after the ordinary gather, where gateDigestBatches assigns their recipient's deadline.
-func digestWaitWithBatch(now, last time.Time, pending []superviseSignal, p superviseTimings, batch time.Duration) (time.Duration, bool) {
+func digestWaitWithBatch(now, last time.Time, pending []supervisequeue.Signal, p superviseTimings, batch time.Duration) (time.Duration, bool) {
 	return digestWaitWithBatchEnabled(now, last, pending, p, batch, false)
 }
 
-func digestWaitWithBatchEnabled(now, last time.Time, pending []superviseSignal, p superviseTimings, batch time.Duration,
+func digestWaitWithBatchEnabled(now, last time.Time, pending []supervisequeue.Signal, p superviseTimings, batch time.Duration,
 	digestEnabled bool) (time.Duration, bool) {
 	if batch > 0 {
 		last = time.Time{} // per-recipient deadlines replace the shared cooldown
@@ -72,17 +74,17 @@ func digestWaitWithBatchEnabled(now, last time.Time, pending []superviseSignal, 
 
 // supervisionBatchDeferred reports whether g stays pending while another recipient or an immediate signal is delivered.
 // The optional urgency verdict belongs to the enabled digest only; the legacy path uses custody class alone.
-func supervisionBatchDeferred(g superviseSignal, now time.Time, digestEnabled bool) bool {
-	atOnce := g.immediate()
+func supervisionBatchDeferred(g supervisequeue.Signal, now time.Time, digestEnabled bool) bool {
+	atOnce := relay.SignalClass(g).AtOnce()
 	if digestEnabled {
-		atOnce = g.digestAtOnce()
+		atOnce = relay.DigestAtOnce(g)
 	}
-	return !atOnce && g.batchUntil.After(now.Add(time.Second))
+	return !atOnce && g.BatchUntil.After(now.Add(time.Second))
 }
 
 // Legacy callers share one recipient deadline. Both policies use the
 // same release path, including the per-key checkpoint and retry guards.
-func (s *Service) gateDigestBatches(order []string, groups map[string][]superviseSignal, now time.Time, interval, cooldown time.Duration) []string {
+func (s *Service) gateDigestBatches(order []string, groups map[string][]supervisequeue.Signal, now time.Time, interval, cooldown time.Duration) []string {
 	return s.gateDigestBatchesForPolicy(context.Background(), order, groups, now, supervisionDigestPolicy{Batch: interval}, cooldown)
 }
 

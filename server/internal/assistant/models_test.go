@@ -149,7 +149,7 @@ func TestAutoTabNameLive(t *testing.T) {
 	for _, p := range []string{"iPhone Duo 展开点击切换 agent，侧边会先收起再展开请修复", "把终端从 tab 栏去掉",
 		"研究和实现怎么做飞书的 AI 分身：自动收集重要信息，判断是否需要处理，用 agent 处理并草拟回复", "fix the flaky login test on CI"} {
 		start := time.Now()
-		name := s.tabName(context.Background(), p)
+		name := s.agentNaming().TabNameSynchronously(context.Background(), p)
 		t.Logf("%-6s %q ← %s", time.Since(start).Round(10*time.Millisecond), name, p)
 		if name == "" {
 			t.Errorf("no name for %q", p)

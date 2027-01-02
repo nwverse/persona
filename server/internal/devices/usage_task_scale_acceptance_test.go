@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // countingTaskStore wraps the fake and counts every Store read method. It lets
@@ -30,11 +32,11 @@ func (c *countingTaskStore) Setting(ctx context.Context, key string, out any) (b
 	c.count("Setting")
 	return c.fakeTaskStore.Setting(ctx, key, out)
 }
-func (c *countingTaskStore) UsageBucketsRange(ctx context.Context, f, t time.Time, m, mo, a, d []string) ([]db.UsageBucketRow, error) {
+func (c *countingTaskStore) UsageBucketsRange(ctx context.Context, f, t time.Time, m, mo, a, d []string) ([]usagestore.UsageBucketRow, error) {
 	c.count("UsageBucketsRange")
 	return c.fakeTaskStore.UsageBucketsRange(ctx, f, t, m, mo, a, d)
 }
-func (c *countingTaskStore) UsageSessionShardsRange(ctx context.Context, f, t time.Time, m []string) ([]db.UsageSessionShardRow, error) {
+func (c *countingTaskStore) UsageSessionShardsRange(ctx context.Context, f, t time.Time, m []string) ([]usagestore.UsageSessionShardRow, error) {
 	c.count("UsageSessionShardsRange")
 	return c.fakeTaskStore.UsageSessionShardsRange(ctx, f, t, m)
 }
@@ -88,11 +90,11 @@ func buildScaleFixture(nTasks, minutesPerTask int, base time.Time) *fakeTaskStor
 			cw := int64(20)
 			out := int64(10)
 			req := 1
-			parent := db.UsageBucketRow{MachineID: "m-scale", Ts: ts, Step: 60, Model: "seed", Agent: "claude", Dir: dir,
+			parent := usagestore.UsageBucketRow{MachineID: "m-scale", Ts: ts, Step: 60, Model: "seed", Agent: "claude", Dir: dir,
 				Input: in, CacheWrite: cw, CacheRead: cr, Output: out, Requests: req}
 			st.buckets = append(st.buckets, parent)
-			st.shards = append(st.shards, db.UsageSessionShardRow{
-				MachineID: "m-scale", Ts: ts, Model: "seed", Agent: "claude", Dir: dir, SessionID: sess,
+			st.shards = append(st.shards, usagestore.UsageSessionShardRow{
+				MachineID: "m-scale", Ts: ts, Model: "seed", Agent: "claude", Dir: dir, SessionID: wireids.SessionID(sess),
 				Input: in, CacheWrite: cw, CacheRead: cr, Output: out, Requests: req,
 			})
 		}

@@ -23,6 +23,7 @@ registerHooks({
 const composerIdentityMod = await import('../entry/src/main/ets/core/ComposerIdentity.ts');
 const blockedCodexDirsMod = await import('../entry/src/main/ets/core/BlockedCodexDirs.ts');
 const startDefaultsMod = await import('../entry/src/main/ets/core/StartDefaults.ts');
+const { projectedInboxChoices, projectedInboxVisibility } = await import('../entry/src/main/ets/core/InboxSourcesProjection.ts');
 const topicsMod = await import('../entry/src/main/ets/core/ConversationTopics.ts');
 
 function readEts(relPath) {
@@ -518,8 +519,9 @@ test('InboxSources aligns with spec/fixtures/inbox-sources/options.json and pres
     }
   };
 
-  const fn = new Function('__Wire', 'segment', `${cleanSrc}\nreturn { InboxSourceChoiceEntry, InboxStoredSourcesState, parseInboxSourceChoiceEntries, parseInboxStoredSourcesState, inboxStoredSourceVisibility };`);
-  const inboxMod = fn(fakeWire, (s) => encodeURIComponent(s));
+  const fn = new Function('__Wire', 'segment', 'projectedInboxChoices', 'projectedInboxVisibility',
+    `${cleanSrc}\nreturn { InboxSourceChoiceEntry, InboxStoredSourcesState, parseInboxSourceChoiceEntries, parseInboxStoredSourcesState, inboxStoredSourceVisibility };`);
+  const inboxMod = fn(fakeWire, (s) => encodeURIComponent(s), projectedInboxChoices, projectedInboxVisibility);
 
   // Replay spec/fixtures/inbox-sources/options.json
   const optionsFixture = readJson(join(REPO_ROOT, 'spec/fixtures/inbox-sources/options.json'));

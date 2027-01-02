@@ -65,7 +65,7 @@ func TestManagerProxyInstallJoinAndBus(t *testing.T) {
 	t.Cleanup(proxy.Close)
 	client := proxy.Client()
 	const id = "m-abc123"
-	code, _, err := h.newInstallCode(t.Context(), id, "Work")
+	code, _, err := h.installCodeService().New(t.Context(), id, "Work")
 	requireNoError(t, err)
 	script, err := client.Get(proxy.URL + "/i/" + code)
 	requireNoError(t, err)
@@ -88,8 +88,7 @@ func TestManagerProxyInstallJoinAndBus(t *testing.T) {
 	defer ws.CloseNow()
 	hello := `{"id":"s1","method":"manager.hello","params":{"id":"` + id + `"}}`
 	requireNoError(t, ws.Write(ctx, websocket.MessageText, []byte(hello)))
-	_, reply, err := ws.Read(ctx)
-	requireNoError(t, err)
+	reply := readManagerHelloAnswer(t, ctx, ws)
 	requireThat(t, strings.Contains(string(reply), `"result"`), "manager hello failed: %s", reply)
 }
 
@@ -102,7 +101,7 @@ func TestManagerProxyPublicRestrictions(t *testing.T) {
 	// A public peer claiming HTTPS still exposes the code, so a later TLS join must fail.
 	const public = "198.51.100.23:1234"
 	for _, method := range []string{"GET", "POST"} {
-		code, _, err := h.newInstallCode(t.Context(), "m-abc123", "Work")
+		code, _, err := h.installCodeService().New(t.Context(), "m-abc123", "Work")
 		requireNoError(t, err)
 		body := `{"code":"` + code + `"}`
 		path, payload := bus.JoinPath, body
@@ -117,7 +116,7 @@ func TestManagerProxyPublicRestrictions(t *testing.T) {
 	// TLS termination on this host grants no local privileges.
 	const local = "127.0.0.1:1234"
 	h.cfg.Assistant.Mode, h.cfg.Assistant.External = AssistantModeService, false
-	code, _, err := h.newInstallCode(t.Context(), assistantwire.AssistantID, "Assistant")
+	code, _, err := h.installCodeService().New(t.Context(), assistantwire.AssistantID, "Assistant")
 	requireNoError(t, err)
 	builtin := `{"code":"` + code + `","builtin":true}`
 	requireCode(t, securityRequest(forwarded, "POST", bus.JoinPath, "", builtin, local, false), 403, "builtin_local_only")

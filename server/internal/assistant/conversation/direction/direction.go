@@ -1,13 +1,23 @@
 package direction
 
 import (
+	"cmp"
 	"errors"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
+
+// StoreOf returns an opened knowledge store without dereferencing a missing engine.
+func StoreOf(engine *kb.Engine) *kb.Store {
+	if engine != nil {
+		return engine.Store
+	}
+	return nil
+}
 
 // Who filed a direction.
 const (
@@ -41,14 +51,18 @@ type DirectionOutside struct {
 
 // Direction is one leader's record. Told is what the extensions were last told of it (nil: nothing yet).
 type Direction struct {
-	MachineID   string            `json:"machine_id,omitempty"`
-	Outside     *DirectionOutside `json:"-"`
-	Project     string            `json:"project,omitempty"`
-	By          string            `json:"by"`
-	At          time.Time         `json:"at"`
-	EndedAt     *time.Time        `json:"ended_at,omitempty"`
-	LastEndedAt *time.Time        `json:"last_ended_at,omitempty"`
-	Told        *LeaderTold       `json:"told,omitempty"`
+	MachineID string            `json:"machine_id,omitempty"`
+	Outside   *DirectionOutside `json:"-"`
+	Project   string            `json:"project,omitempty"`
+	// ProjectExplicit marks Project as chosen through the conversation-project book (owner API, conversation_tags_set
+	// or workspace_directions), including an explicit unbind (Project ""). The hub's task-majority inference then never
+	// refills or overrides it.
+	ProjectExplicit bool        `json:"project_explicit,omitempty"`
+	By              string      `json:"by"`
+	At              time.Time   `json:"at"`
+	EndedAt         *time.Time  `json:"ended_at,omitempty"`
+	LastEndedAt     *time.Time  `json:"last_ended_at,omitempty"`
+	Told            *LeaderTold `json:"told,omitempty"`
 	// Name: the name the owner or the secretary gave the direction (#3679, "" none: ShownName falls back); NameBy
 	// who gave it (ByUser or ByAssistant).
 	Name   string `json:"name,omitempty"`
@@ -88,6 +102,52 @@ func (d *Direction) ShownName(title string, projects map[string]string, known bo
 		return d.Told.Name
 	}
 	return convpins.DirectionName(d.Name, title, projects[d.Project])
+}
+
+func (d *Direction) NamesConversation() bool { return d != nil && d.Outside == nil && d.EndedAt == nil }
+
+// OriginName preserves a stored direction name for historical task origins.
+func (d *Direction) OriginName() string {
+	if d == nil {
+		return ""
+	}
+	return d.Name
+}
+
+// DisplayNames resolves current conversation leaders, optionally including ended records for task attribution.
+type projectStore interface {
+	Project(string) (*kb.Project, bool)
+}
+
+func DisplayNames(all map[string]Direction, leaders []string, main string, includeEnded bool, title func(string) string, available bool, projectsStore projectStore, live string) map[string]string {
+	records := make(map[string]Direction, len(leaders))
+	for _, id := range leaders {
+		d := all[id]
+		if !includeEnded && !d.NamesConversation() {
+			continue
+		}
+		records[id] = d
+	}
+	if includeEnded {
+		for id, d := range all {
+			records[id] = d
+		}
+	}
+	delete(records, "")
+	delete(records, main)
+	projects, names := map[string]string{}, make(map[string]string, len(records))
+	for id, d := range records {
+		if available && d.Name == "" && d.Project != "" {
+			if _, known := projects[d.Project]; !known && projectsStore != nil {
+				projects[d.Project] = "" // negative cache: one lookup per missing project
+				if p, ok := projectsStore.Project(d.Project); ok {
+					projects[d.Project] = p.Name
+				}
+			}
+		}
+		names[id] = d.ShownName(cmp.Or(title(id), live), projects, available)
+	}
+	return names
 }
 
 // copied is d as a caller gets it: nothing in it is shared with the record.

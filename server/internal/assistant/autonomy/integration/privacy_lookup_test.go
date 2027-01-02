@@ -8,7 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant"
-	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -19,13 +19,13 @@ import (
 // this manager's fleet does not follow: only that lookup asks for it (the session.get route resolves it by id, and
 // finds none), while the card's own title check reads the followed machines' rows.
 func TestPrivacySpaceIsAskedOnlyOfAutonomousCallers(t *testing.T) {
-	for _, tier := range []string{settings.OrchestrationGuided, settings.LegacyOrchestrationModelLed, settings.OrchestrationAutonomous} {
+	for _, tier := range []string{permissions.OrchestrationGuided, permissions.LegacyOrchestrationModelLed, permissions.OrchestrationAutonomous} {
 		t.Run(tier, func(t *testing.T) {
 			svc, hub, _ := seedTrustedService(t, tier)
 			hub.mu.Lock()
 			hub.devices = append(hub.devices, assistant.Device{ID: "spare", Name: "Spare", Home: "/home/dev", Online: true, Reachable: true})
 			hub.mu.Unlock()
-			autonomous := tier == settings.OrchestrationAutonomous
+			autonomous := tier == permissions.OrchestrationAutonomous
 			for _, space := range []string{"", assistant.SpaceHealth} {
 				hub.mu.Lock()
 				for i, row := range hub.sessions["server"] {
@@ -59,8 +59,10 @@ var privacyEntries = []struct {
 	run  func(t *testing.T, svc *assistant.Service, hub *autonomyTestHub, id string) bool
 }{
 	{"prepared_card", func(t *testing.T, svc *assistant.Service, hub *autonomyTestHub, id string) bool {
-		ix := privacyCard(id, "mail_send", `{"account_id":"work","to":[{"email":"me@example.com"}],"subject":"Q4","text":"notes"}`)
+		mailInput := `{"account_id":"work","to":[{"email":"me@example.com"}],"subject":"Q4","text":"notes"}`
+		ix := privacyCard(id, "mail_send", mailInput)
 		ix.OutwardWrite = true
+		ix.MessagePreview = mailOutwardPreview(json.RawMessage(mailInput))
 		return autonomously(t, hub, id, func(ctx context.Context) bool {
 			ran := false
 			_, err := svc.AskPreparedCard(ctx, ix, approval.Operation{Apply: func(_ context.Context, r proto.Resolution) (string, error) {

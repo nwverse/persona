@@ -29,6 +29,16 @@ func artifactKinds(t *Task) []string {
 	return kinds
 }
 
+// sessionStartTestHub starts sessions over HTTP with the real client.
+type sessionStartTestHub struct {
+	*fakeHub
+	client *hubClient
+}
+
+func (h *sessionStartTestHub) CreateSession(ctx context.Context, req sessionRequest) (string, error) {
+	return h.client.CreateSession(ctx, req)
+}
+
 type todoAttachTestHub struct {
 	*fakeHub
 	client *hubClient
@@ -643,6 +653,54 @@ func TestSessionCreationRejectionDoesNotChangeEngineOrPermission(t *testing.T) {
 	}
 	if len(r.hub.created) != 0 || len(r.hub.attached) != 0 {
 		t.Fatalf("a refused session was used: created %+v attached %+v", r.hub.created, r.hub.attached)
+	}
+}
+
+// The hub's answers are its real ones, read by the real client. Only the refusal of the start plan ends the task: a
+// gateway failure with the same status keeps its retry and its launcher cooldown.
+func TestReadonlyStartRefusalIsNotAGatewayFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, class, state string
+		cooled                   bool
+	}{
+		{"refused", `{"code":"internal","error":"start plan exceeds the requested permissions"}`, "start_refused", StateFailed, false},
+		{"refused, localized", `{"code":"internal","error":"The request could not be completed. Open details for the diagnostic.","detail":"start plan exceeds the requested permissions"}`, "start_refused", StateFailed, false},
+		{"gateway", `<html>502 Bad Gateway</html>`, "gateway_error", StateQueued, true},
+		{"connection", `{"code":"internal","error":"dial tcp: connection refused"}`, "gateway_error", StateQueued, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sent map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method != http.MethodPost || req.URL.Path != "/api/v1/sessions" || json.NewDecoder(req.Body).Decode(&sent) != nil {
+					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+				}
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			r := newRig(t)
+			r.cfg.Launcher = "primary"
+			r.d.api = &sessionStartTestHub{fakeHub: r.hub, client: newHubClient(srv.URL, "test-token")}
+			task := r.enqueue(EnqueueInput{Title: "Check the project"})
+			r.tick()
+
+			if sent["capability"] != "readonly" || sent["permission_mode"] != "plan" || sent["agent_type"] != AgentClaude || sent["async"] != true {
+				t.Fatalf("read-only start request: %v", sent)
+			}
+			got := r.task(task.ID)
+			if got.State != tc.state || got.FailureReason != tc.class || got.AttemptNo != 1 {
+				t.Fatalf("after the hub's 502: state=%s reason=%q attempt=%d", got.State, got.FailureReason, got.AttemptNo)
+			}
+			st := r.d.probeCache[testMachine+"\x00primary"]
+			if cooled := !st.reachable && r.now.Before(st.until); cooled != tc.cooled {
+				t.Fatalf("launcher cooled down = %t, want %t", cooled, tc.cooled)
+			}
+			r.now = r.now.Add(time.Hour)
+			r.tick()
+			if again := r.task(task.ID).AttemptNo > 1; again != (tc.state == StateQueued) {
+				t.Fatalf("tried again = %t in state %s", again, tc.state)
+			}
+		})
 	}
 }
 
@@ -1467,12 +1525,13 @@ func TestAgentRunningTooLongIsInterruptedAndTimesOut(t *testing.T) {
 	}
 }
 
-func TestWatchMissingSessionAfterOfflineFailsAsLost(t *testing.T) {
+func TestWatchMissingSessionAfterOfflineKeepsOriginalDeadline(t *testing.T) {
+	const recoveryGrace = 2 * time.Minute
 	for _, tc := range []struct {
 		name       string
 		offlineFor time.Duration
 	}{
-		{name: "returns after grace", offlineFor: lostSessionAfter + dispatchInterval},
+		{name: "returns after grace", offlineFor: recoveryGrace + dispatchInterval},
 		{name: "returns within grace", offlineFor: refreshInterval},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1480,9 +1539,9 @@ func TestWatchMissingSessionAfterOfflineFailsAsLost(t *testing.T) {
 			zero := 0
 			task := r.enqueue(EnqueueInput{MaxRetries: &zero})
 			r.tick()
-			sid := r.task(task.ID).Exec.SessionID
+			e := r.task(task.ID).Exec
 			r.hub.machines[0].Online = false
-			delete(r.hub.sessions, sid)
+			delete(r.hub.sessions, e.SessionID)
 			r.now = r.now.Add(refreshInterval)
 			r.tick()
 			offlineAt := r.now
@@ -1490,8 +1549,8 @@ func TestWatchMissingSessionAfterOfflineFailsAsLost(t *testing.T) {
 				t.Fatalf("offline timestamp was not recorded at %v: %+v", offlineAt, got.Exec)
 			}
 
-			if tc.offlineFor > lostSessionAfter {
-				r.now = offlineAt.Add(lostSessionAfter - dispatchInterval)
+			if tc.offlineFor > recoveryGrace {
+				r.now = offlineAt.Add(recoveryGrace - dispatchInterval)
 				r.tick()
 				if got := r.task(task.ID); got.State != StateRunning {
 					t.Fatalf("attempt ended while the machine was still offline: %+v", got)
@@ -1502,19 +1561,27 @@ func TestWatchMissingSessionAfterOfflineFailsAsLost(t *testing.T) {
 			r.d.refreshMachines(t.Context())
 			r.tick()
 
-			if tc.offlineFor < lostSessionAfter {
+			if tc.offlineFor < recoveryGrace {
 				if got := r.task(task.ID); got.State != StateRunning {
 					t.Fatalf("attempt ended before the grace period: %+v", got)
 				}
-				r.now = offlineAt.Add(lostSessionAfter - dispatchInterval)
+				r.now = offlineAt.Add(recoveryGrace - dispatchInterval)
 				r.tick()
 				if got := r.task(task.ID); got.State != StateRunning {
 					t.Fatalf("attempt ended at the grace period boundary: %+v", got)
 				}
 				r.tick()
 			}
-			if got := r.task(task.ID); got.State != StateFailed || got.FailureReason != "lost" || got.AttemptNo != 1 {
-				t.Fatalf("missing session did not fail as lost after grace: %+v", got)
+			if got := r.task(task.ID); got.State != StateRunning || got.AttemptNo != 1 || got.Exec == nil ||
+				got.Exec.SessionID != e.SessionID || got.Exec.Worktree != e.Worktree || !got.Exec.PhaseSince.Equal(e.PhaseSince) ||
+				len(r.hub.detached) != 0 || len(r.hub.interrupts) != 0 || slices.Contains(r.nodes.calls, "ats.release") {
+				t.Fatalf("an empty page ended a recovering attempt after grace: %+v", got)
+			}
+			r.now = e.PhaseSince.Add(r.cfg.taskTimeout() - dispatchInterval)
+			r.tick()
+			if got := r.task(task.ID); got.State != StateFailed || got.FailureReason != "timeout" || got.AttemptNo != 1 ||
+				!slices.Equal(r.hub.interrupts, []string{e.SessionID}) {
+				t.Fatalf("missing session did not time out at the original deadline: %+v", got)
 			}
 		})
 	}
@@ -1583,7 +1650,7 @@ func TestDispatcherUsesConfiguredOfflineGraceAndRefreshesSlots(t *testing.T) {
 			r.hub.machines = append(r.hub.machines, hubMachine{ID: alternate})
 			task := r.enqueue(EnqueueInput{})
 			r.tick()
-			r.hub.set("session-1", func(s *hubSession) { s.State = "unknown" })
+			r.hub.set("session-1", func(s *hubSession) { s.State = "offline" })
 			r.tick()
 			offlineAt := r.now
 			r.hub.machines[1].Online = true
@@ -1591,7 +1658,7 @@ func TestDispatcherUsesConfiguredOfflineGraceAndRefreshesSlots(t *testing.T) {
 			r.now = offlineAt.Add(tc.grace - 2*dispatchInterval)
 			r.tick()
 			if got := r.task(task.ID); got.Exec == nil || got.AttemptNo != 1 || got.Exec.OfflineSince == nil || !got.Exec.OfflineSince.Equal(offlineAt) {
-				t.Fatalf("unknown session did not wait through the grace period: %+v", got)
+				t.Fatalf("offline session did not wait through the grace period: %+v", got)
 			}
 			r.tick()
 			if got := r.task(task.ID); got.Exec == nil || got.Exec.MachineID != alternate || got.AttemptNo != 2 {
@@ -2196,7 +2263,8 @@ func TestWatchUsesRateLimitResetHints(t *testing.T) {
 					return
 				}
 				writeJSON(w, http.StatusOK, map[string]any{"sessions": []map[string]string{{
-					"session_id": sessionID, "state": "idle", "turn_error": tc.message, "turn_error_resets_at": tc.resetsAt,
+					"machine_id": testMachine, "session_id": sessionID, "state": "idle",
+					"turn_error": tc.message, "turn_error_resets_at": tc.resetsAt,
 				}}})
 			}))
 			defer srv.Close()

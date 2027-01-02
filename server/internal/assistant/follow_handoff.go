@@ -51,7 +51,7 @@ func (s *Service) followHandoff(ctx context.Context, machine, sid string, p map[
 	if !ok {
 		return false
 	}
-	switch _, err = s.beginLogicalSwitchWithBinding(ctx, machine, sid, req, &binding); {
+	switch _, err = s.logicalHistory().BeginLogicalSwitchWithBinding(ctx, machine, sid, req, &binding); {
 	case isLogicalRefusal(err, "busy") || errors.Is(err, db.ErrConversationSwitchBusy):
 		s.logf("[%s] %s: busy, handing it off to %s on a later message", machine, short(sid), req.Launcher)
 		return false

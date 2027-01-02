@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
@@ -137,7 +138,7 @@ func TestShouldReopenIntoLooking(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := inboxreconcile.ShouldReopenIntoLooking(
-				tc.twinDisabled, tc.twinNever, tc.source, tc.kind,
+				tc.twinDisabled, tc.twinNever, tc.source == "larkcli", tc.kind,
 				tc.sessionID, tc.itemCtx, tc.externallyRouted, tc.visibilityExcluded,
 				tc.agentOf, tc.itemLast,
 			)
@@ -507,7 +508,7 @@ func newMockReplyPolicyModel(t *testing.T, category, reason string, classifyCall
 
 func hasFailedChain(it record.InboxItem) bool {
 	return slices.ContainsFunc(it.Chain, func(e record.InboxChainEntry) bool {
-		return e.Kind == assistant.ChainFailed
+		return e.Kind == record.ChainFailed
 	})
 }
 
@@ -731,7 +732,7 @@ func TestServiceReopenGenuineNoDraftAndTimeoutStillDetectedAfterNewRoundStarts(t
 
 			waitUntil(t, 5*time.Second, "genuine failure detected on reopened round", func() bool {
 				it := readStoredInboxItem(t, st, itemID)
-				return it.Handling != nil && it.Handling.State == assistant.HandlingFailed
+				return it.Handling != nil && it.Handling.State == record.HandlingFailed
 			})
 
 			failed := readStoredInboxItem(t, st, itemID)
@@ -1427,7 +1428,7 @@ func TestServiceAdoptionRefreshesStaleStartedAtBeforeSweep(t *testing.T) {
 	_ = st.PutSetting(ctx, "assistant.origins", map[string]any{
 		"s-adopted": map[string]any{
 			"machine_id": "server",
-			"origin":     assistant.OriginInbox,
+			"origin":     conversationhistory.OriginInbox,
 			"ref":        itemID,
 			"by":         "start",
 			"at":         now.Add(-20 * time.Minute),

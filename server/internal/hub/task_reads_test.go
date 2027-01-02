@@ -215,7 +215,7 @@ func TestCoreTaskReadsRouteAndMergeByManager(t *testing.T) {
 	setKernel(b, "team", 2, true)
 
 	// No prior list read or global to-do owner lookup is required for a cold read.
-	h.noteTodoOwner("same", personal)
+	h.listReads.NoteTodoOwner("same", personal)
 	for _, suffix := range []string{"", "/timeline", "/rounds", "/reports/r1"} { // W2-S3 rounds/reports are task-item reads
 		_, body := get("/api/v1/tasks/same"+suffix+"?manager="+team, http.StatusOK, "")
 		if !strings.Contains(string(body), `"manager":"`+team+`"`) {

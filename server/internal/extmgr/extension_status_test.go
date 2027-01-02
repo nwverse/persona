@@ -132,11 +132,14 @@ func TestExtensionMarketAndSandboxStatusLanguage(t *testing.T) {
 	oldProbe := sandboxProbe
 	t.Cleanup(func() { sandboxProbe = oldProbe })
 	sandboxProbe = func() sandbox.Support {
-		return sandbox.Support{OS: "linux", Why: i18n.T(i18n.Default, "extension-status.sandbox_no_bwrap")}
+		return sandbox.Support{OS: "linux", Why: i18n.T(i18n.Default, "extension-status.sandbox_no_bwrap"), Reason: sandbox.NewStatusReason("extension-status.sandbox_no_bwrap", nil)}
 	}
 	h.extensions.sandboxes.settings.On = map[string]bool{"example-sandbox": true}
 	manifest := &extension.Manifest{ID: "example-sandbox", Runtime: &extension.Runtime{}}
-	p := &extension.Extension{Record: extension.Record{ID: manifest.ID, Source: extension.SourceInstalled}, Manifest: manifest, Full: manifest}
+	p := &extension.Extension{Record: extension.Record{ID: manifest.ID, Source: extension.SourceInstalled, Enabled: true}, Manifest: manifest, Full: manifest}
+	hp := &hubExtension{status: host.StateError}
+	hp.err = h.extensions.confine(i18n.With(t.Context(), i18n.ZhHans), p, hp, &host.Spec{})
+	h.extensions.byID[manifest.ID] = hp
 	for _, l := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		code, out := extensionLanguageRequest(t, server, h.cfg.Token, l, "GET", "/api/v1/extensions/-/markets", "")
 		markets, _ := out["markets"].([]any)
@@ -147,6 +150,14 @@ func TestExtensionMarketAndSandboxStatusLanguage(t *testing.T) {
 		want := i18n.T(l, "hub-extension_sandbox.start_blocked", i18n.Args{"why": i18n.T(l, "extension-status.sandbox_no_bwrap")})
 		if state.Why != want {
 			t.Fatalf("sandbox %s: %q; want %q", l, state.Why, want)
+		}
+		ctx := i18n.With(t.Context(), l)
+		if got := h.extensions.summaryView(ctx, p).Error; got != want {
+			t.Errorf("sandbox view %s: %q, want %q", l, got, want)
+		}
+		err := h.waitStarted(ctx, manifest.ID, false, &extOp{v: ExtensionOperation{Name: manifest.ID}})
+		if got := i18n.Localize(err, l); got != i18n.T(l, "hub-extension_operations.start_failed", i18n.Args{"name": manifest.ID, "why": want}) {
+			t.Errorf("install failure %s: %q, want reason %q", l, got, want)
 		}
 	}
 	if ms.byID["example-market"].rec.Error != canonical {
@@ -223,8 +234,18 @@ func TestExtensionUILocaleAndDiagnosticsHTTP(t *testing.T) {
 			t.Fatalf("header/body/fallback composition %s: %v", l, fallback)
 		}
 		code, out = extensionLanguageRequest(t, server, h.cfg.Token, l, "POST", "/api/v1/extensions/example-ui/-/ui/broken", `{}`)
-		if code != 502 || out["code"] != "plugin_failed" || out["error"] != i18n.T(l, "extension-status.view_invalid") || out["detail"] == nil {
+		if code != 502 || out["code"] != "plugin_failed" || out["error"] != i18n.T(l, "extension-status.view_invalid") || out["detail"] == nil || out["user_message"] != nil {
 			t.Fatalf("SDK diagnostic: HTTP %d %v", code, out)
+		}
+	}
+	// What the extension says to people, its own diagnostics, and a client that names no language (programerr has the codes).
+	failed := i18n.T(i18n.En, "extension-status.failed")
+	for _, c := range [][5]any{{i18n.En, "fail:permission_denied", "原文", nil, "原文"}, {i18n.En, "fail:unavailable", "原文", nil, "原文"},
+		{i18n.En, "fail:invalid", failed, "原文", nil}, {i18n.En, "fail:internal", failed, "原文", nil}, {i18n.En, "fail:own_code", failed, "原文", nil}, {i18n.En, "fail:", failed, "原文", nil},
+		{i18n.Lang(""), "fail:unavailable", "原文", nil, nil}, {i18n.Lang(""), "fail:invalid", "原文", nil, nil}, {i18n.Lang(""), "fail:", "原文", nil, nil}} {
+		code, out := extensionLanguageRequest(t, server, h.cfg.Token, c[0].(i18n.Lang), "POST", "/api/v1/extensions/example-ui/-/ui/home", fmt.Sprintf(`{"action":%q,"state":"原文"}`, c[1]))
+		if code != 502 || out["code"] != "plugin_failed" || out["error"] != c[2] || out["detail"] != c[3] || out["user_message"] != c[4] {
+			t.Fatalf("%v: HTTP %d %v", c, code, out)
 		}
 	}
 	code, legacy := extensionLanguageRequest(t, server, h.cfg.Token, "", "POST", "/api/v1/extensions/example-ui/-/ui/nav", `{"context":{"locale":"en-US","ui_version":5}}`)

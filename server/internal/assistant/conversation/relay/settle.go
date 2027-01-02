@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"slices"
 	"time"
 )
 
@@ -11,6 +12,7 @@ type Outcome[M any] struct {
 	accepted, arrived, leaves, refused, untried  bool
 	failed, originRefused, projected, refusesNow bool
 	letOthers, makesWay, workSeen, goneOnce      bool
+	told                                         bool
 	backoff, retry                               time.Duration
 }
 
@@ -23,6 +25,9 @@ func (o Outcome[M]) Arrived() Outcome[M]  { o.accepted, o.arrived = false, true;
 
 // Leaves: it leaves the queue, whatever came of it.
 func (o Outcome[M]) Leaves() Outcome[M] { o.leaves = true; return o }
+
+// Told: somebody hears what came of it, or the receiver has it. When it cannot leave, the next try has nothing to tell.
+func (o Outcome[M]) Told() Outcome[M] { o.told = true; return o }
 
 // After has it tried again after wait, 0: when a list tells.
 func (o Outcome[M]) After(wait time.Duration) Outcome[M] { o.retry = wait; return o }
@@ -73,17 +78,20 @@ type Hearing[M any] interface {
 }
 
 // Settled is what an outcome came to.
-type Settled struct{ left, moved, absent, more, turnEnded, lookAgain bool }
+type Settled struct {
+	left, moved, absent, more, turnEnded, lookAgain, noted bool
+}
 
 // Left: the message left the queue, and that is saved. Moved: the head was another one by then, or is it again. Absent: it
 // is not in the queue, whoever took it out. More: others wait. TurnEnded: the turn it started is over already. LookAgain:
-// its origin is to be looked at, this once.
+// its origin is to be looked at, this once. Noted: the sender's update of the head was adopted in this settlement.
 func (s Settled) Left() bool      { return s.left }
 func (s Settled) Moved() bool     { return s.moved }
 func (s Settled) Absent() bool    { return s.absent }
 func (s Settled) More() bool      { return s.more }
 func (s Settled) TurnEnded() bool { return s.turnEnded }
 func (s Settled) LookAgain() bool { return s.lookAgain }
+func (s Settled) Noted() bool     { return s.noted }
 
 const (
 	// reloadWithin bounds reading the state again when an answer committed while the message was on its way.
@@ -101,7 +109,7 @@ func (d Delivery[M, S]) Settle(o Outcome[M], w Waiting[M], shelf Shelf[M, S], fr
 	to := w.To()
 	ctx, cancel := context.WithTimeout(context.Background(), reloadWithin)
 	defer cancel()
-	if !d.queues.Load(ctx) {
+	if !d.load(ctx) {
 		d.sending.GiveUp(to, d.clock())
 		h.Again(d.gap)
 		return Settled{}, false
@@ -111,7 +119,7 @@ func (d Delivery[M, S]) Settle(o Outcome[M], w Waiting[M], shelf Shelf[M, S], fr
 	d.tries.tried(to)
 	if o.arrived {
 		d.tries.took(to, id)
-		if h.Took(shelf.Queue()) && !o.leaves {
+		if h.Took(slices.Clone(queueOf(shelf))) && !o.leaves {
 			shelf.SaveSoon()
 		}
 	}
@@ -126,13 +134,16 @@ func (d Delivery[M, S]) Settle(o Outcome[M], w Waiting[M], shelf Shelf[M, S], fr
 	again, look := time.Duration(0), false
 	if o.leaves {
 		left, requeued, err := Retire(to, o.now, shelf, from, d.tries, d.sending)
-		s.left, s.moved = left, requeued || err == nil && !left && len(shelf.Queue()) > 0
+		s.left, s.moved = left, requeued || err == nil && !left && len(queueOf(shelf)) > 0
 		if left {
 			h.Retired(d.clock())
+		} else if o.told && hasID(queueOf(shelf), id, from.ID) {
+			setIn(&d.tries.stuck, to, id, from.ID)
 		}
 		again, look = ResaveAfter, err != nil || s.moved
 	} else {
-		if Note(shelf.Queue(), o.was, o.now, from.Unchanged) {
+		s.noted = Note(queueOf(shelf), o.was, o.now, from.Unchanged)
+		if s.noted {
 			shelf.SaveSoon()
 		}
 		if !o.untried {
@@ -141,15 +152,15 @@ func (d Delivery[M, S]) Settle(o Outcome[M], w Waiting[M], shelf Shelf[M, S], fr
 	}
 	d.sending.Release(to)
 	switch {
-	case o.letOthers && len(shelf.Queue()) > 1:
+	case o.letOthers && len(queueOf(shelf)) > 1:
 		now := d.clock()
 		setIn(&d.tries.msgFailed, to, id, now)
-		_, again = d.Next(w, shelf.Queue(), now)
+		_, again = d.Next(w, queueOf(shelf), now)
 		look = true
 	case o.retry > 0:
 		again, look = o.retry, true
-		if o.makesWay && len(shelf.Queue()) > 1 {
-			if at, _ := d.Next(w, shelf.Queue(), d.clock()); at > 0 {
+		if o.makesWay && len(queueOf(shelf)) > 1 {
+			if at, _ := d.Next(w, queueOf(shelf), d.clock()); at > 0 {
 				again = 0
 			}
 		}
@@ -159,9 +170,9 @@ func (d Delivery[M, S]) Settle(o Outcome[M], w Waiting[M], shelf Shelf[M, S], fr
 	if look {
 		h.Again(again)
 	}
-	s.more = len(shelf.Queue()) > 0
+	s.more = len(queueOf(shelf)) > 0
 	s.turnEnded = d.sending.TurnEnded(to, s.left && s.more && o.accepted, d.clock(), d.gap)
-	s.absent = !hasID(shelf.Queue(), id, from.ID)
+	s.absent = !hasID(queueOf(shelf), id, from.ID)
 	return s, true
 }
 

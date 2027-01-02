@@ -30,7 +30,7 @@ func TestManagerStartsWhileListingThePublishingTools(test *testing.T) {
 		}
 	}
 	var manager *extmgr.Manager
-	port := webpublishadapt.Bind(newFakeHost(newFakeHubClient()), func() any { return manager }, nil)
+	port := bindTestPort(newFakeHost(newFakeHubClient()), func() any { return manager }, nil)
 	ctx, cancel := context.WithCancel(test.Context())
 	defer cancel()
 	list := func() []proto.Tool { return port.Tools(ctx) }

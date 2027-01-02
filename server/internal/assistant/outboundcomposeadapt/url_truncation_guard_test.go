@@ -15,7 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kb"
 )
 
@@ -26,10 +27,10 @@ type urlGuardFakeStore struct {
 	inboxErr        error
 	inboxWait       time.Duration
 	lastTargetForms []string
-	sentRows        []db.SentAsUser
+	sentRows        []connectorwire.SentAsUser
 	sentErr         error
 	sentWait        time.Duration
-	lastSendQuery   db.SendFactQuery
+	lastSendQuery   sentstore.SendFactQuery
 	sendQueryCount  int
 }
 
@@ -50,7 +51,7 @@ func (s *urlGuardFakeStore) RecentInboxItems(ctx context.Context, _ []string, ta
 	return s.inboxRows, nil
 }
 
-func (s *urlGuardFakeStore) QuerySendFacts(ctx context.Context, q db.SendFactQuery) ([]db.SentAsUser, error) {
+func (s *urlGuardFakeStore) QuerySendFacts(ctx context.Context, q sentstore.SendFactQuery) ([]connectorwire.SentAsUser, error) {
 	s.mu.Lock()
 	s.lastSendQuery = q
 	s.sendQueryCount++
@@ -264,7 +265,7 @@ func TestCheckMessageSendURLTruncationSourcesAndFailOpen(t *testing.T) {
 				matchingInbox, otherChatInbox, otherAcctInbox, emptyAcctInbox,
 				olAcct2Inbox, foreignPrefixInbox, mergedInbox, botHandoffInbox, dmInbox,
 			},
-			sentRows: []db.SentAsUser{
+			sentRows: []connectorwire.SentAsUser{
 				{
 					ID:        1,
 					Connector: "larkcli",
@@ -553,7 +554,7 @@ func TestCheckMessageSendURLTruncationSourcesAndFailOpen(t *testing.T) {
 			t.Fatal(err)
 		}
 		fakeSt := &urlGuardFakeStore{
-			sentRows: []db.SentAsUser{
+			sentRows: []connectorwire.SentAsUser{
 				{ID: 1, Connector: "larkcli", Text: "https://tracker.example.com/item?id=msg1"},
 				{ID: 2, Connector: "larkcli", Text: "https://tracker.example.com/item?id=msg2"},
 				{ID: 3, Connector: "larkcli", Text: "https://tracker.example.com/item?id=msg3"},
@@ -595,7 +596,7 @@ func TestCheckMessageSendURLTruncationSourcesAndFailOpen(t *testing.T) {
 		// 1. Cross-alias exclusion: target is "ou_alice" / "feed_9", sent_as_user row resolves to excluded "oc_excluded".
 		// 2. DirectChats fail-closed: untagged {} and malformed JSON rows must be rejected when DirectChats=true.
 		fakeSt := &urlGuardFakeStore{
-			sentRows: []db.SentAsUser{
+			sentRows: []connectorwire.SentAsUser{
 				{
 					ID:        1,
 					Connector: "larkcli",

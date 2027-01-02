@@ -108,7 +108,9 @@ func (s *Component) countedClientWithHealth(purpose, operation, provider string,
 			result, level = "error", "ERROR"
 		}
 		model := cmp.Or(reply.Model, c.Model)
-		s.host.Logf("%s model_usage purpose=%s operation=%s route=%s provider=%s model=%s result=%s usage_reported=%t input_tokens=%d output_tokens=%d cache_read_input_tokens=%d cache_creation_input_tokens=%d%s",
+		// Keep "model_usage" immediately after the logger timestamp so external log scanners
+		// can parse the timestamp prefix before " model_usage ", while level=%s preserves errreport.lineLevel.
+		s.host.Logf("model_usage level=%s purpose=%s operation=%s route=%s provider=%s model=%s result=%s usage_reported=%t input_tokens=%d output_tokens=%d cache_read_input_tokens=%d cache_creation_input_tokens=%d%s",
 			level, textfmt.LogIdent(purpose), textfmt.LogIdent(operation), route, textfmt.LogIdent(provider), textfmt.LogIdent(model), result, u != (ai.Usage{}),
 			u.InputTokens, u.OutputTokens, u.CacheReadInputTokens, u.CacheCreationInputTokens, modelUsageError(err))
 		if bestEffortTimeout && u == (ai.Usage{}) {
@@ -126,7 +128,7 @@ func (s *Component) countedClientWithHealth(purpose, operation, provider string,
 		call := db.ModelCall{Judge: sample, Purpose: purpose, Route: route, Provider: provider, Model: model,
 			Failed: err != nil && !bestEffortTimeout, InputTokens: int64(u.InputTokens), OutputTokens: int64(u.OutputTokens),
 			CacheReadInputTokens: int64(u.CacheReadInputTokens), CacheCreationInputTokens: int64(u.CacheCreationInputTokens)}
-		s.host.StartEventWrite(func() {
+		s.startEventWrite(func() {
 			ctx, cancel := context.WithTimeout(s.host.RunCtx(), db.BackgroundWriteTimeout)
 			defer cancel()
 			if err := db.AddModelCallBatched(ctx, st, at, call); err != nil {

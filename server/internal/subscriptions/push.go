@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -29,12 +30,14 @@ const CodePushSource = "push_source"
 
 // The limits of a push.
 const (
-	pushItemsMost   = 20  // items one push takes
-	pushPerHourMost = 300 // items a device pushes an hour
-	pushAppMost     = 100
-	pushKeyMost     = 128
-	pushLinkMost    = 2000
-	pushAhead       = 5 * time.Minute // a time further ahead than this is taken as now
+	pushItemsMost     = 20  // items one push takes
+	pushPerHourMost   = 300 // items a device pushes an hour
+	pushAppMost       = 100
+	pushKeyMost       = 128 // longer keys are hashed under a disjoint prefix instead of truncated
+	pushLinkMost      = 2000
+	pushAhead         = 5 * time.Minute // a time further ahead than this is taken as now
+	pushUIDPrefix     = "push:"
+	pushHashUIDPrefix = "push-hash:"
 )
 
 // PushItem is one item a device hands in.
@@ -240,14 +243,26 @@ func pushedItem(p PushItem, now time.Time) (Item, bool) {
 	if p.Time != nil && !p.Time.IsZero() && !p.Time.After(now.Add(pushAhead)) {
 		when = p.Time.UTC()
 	}
-	key := clip(strings.TrimSpace(p.Key), pushKeyMost)
-	if key == "" {
-		key = hashOf(app, title, body, when.Truncate(time.Minute).Format(time.RFC3339))[:32]
-	}
-	it := Item{UID: "push:" + key, Thread: "app:" + hashOf(app, title)[:16], Title: title, Sender: app, Time: &when,
+	uid := pushItemUID(p.Key, app, title, body, when)
+	it := Item{UID: uid, Thread: "app:" + hashOf(app, title)[:16], Title: title, Sender: app, Time: &when,
 		Body: clip(body, shaping.BodyMax), Kind: wire.ConnectorSubscriptionKindSubNotice}
 	if u, err := url.Parse(strings.TrimSpace(p.Link)); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && len(p.Link) <= pushLinkMost {
 		it.Link = u.String()
 	}
 	return it, true
+}
+
+// pushItemUID returns a bounded dedup UID for a pushed item. Trimmed keys up to pushKeyMost runes keep the legacy
+// "push:<key>" format; longer keys are hashed in full under the disjoint "push-hash:" prefix so distinct keys sharing
+// a 128-rune prefix do not collide.
+func pushItemUID(rawKey, app, title, body string, when time.Time) string {
+	key := strings.TrimSpace(rawKey)
+	switch {
+	case key == "":
+		return pushUIDPrefix + hashOf(app, title, body, when.Truncate(time.Minute).Format(time.RFC3339))[:32]
+	case utf8.RuneCountInString(key) > pushKeyMost:
+		return pushHashUIDPrefix + hashOf("push-key", key)
+	default:
+		return pushUIDPrefix + key
+	}
 }

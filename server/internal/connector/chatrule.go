@@ -45,7 +45,7 @@ func UserRuleNow() time.Time { return userRuleNow() }
 // ChatRuleFor says so with a reason.
 
 // githubConnector and githubComment are the GitHub connector's id and its action that comments on an issue or a pull
-// request (server/extensions/github).
+// request (extensions/github).
 const (
 	githubConnector = "github"
 	githubComment   = "github_comment"
@@ -360,7 +360,7 @@ func noChatRule(code, format string, args ...any) error {
 }
 
 // ChatRuleFor is the narrowest rule that lets writes into the chat a ledger row went to through without a card, from
-// the row's connector, action and target (db.SentAsUser's fields), or a *NoChatRuleError saying why the row offers
+// the row's connector, action and target (connectorwire.SentAsUser's fields), or a *NoChatRuleError saying why the row offers
 // none. Pure: nothing is stored and the clock is not read (At is the caller's).
 //
 // The row's target.command (the gated command a Lark write went through) is not looked at here: this package does not

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/machineops/displays"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -106,16 +107,63 @@ func useLCU(backend string) bool {
 	}
 }
 
-// computerStatusFor is computer.status. backend is the plugin's choice: cua, lcu, or auto.
+// computerStatusFor is computer.status. backend is the plugin's choice: cua, lcu, auto, or persona_native.
+// persona_native (explicit or auto's deterministic first preference when available) reports the first-party kernel
+// status; auto falls back gracefully to lcu/cua when the helper is unavailable, and cua/lcu stay unchanged.
 func computerStatusFor(ctx context.Context, backend string) proto.Computer {
+	if backend == personaNativeBackend {
+		return personaNativeStatus(ctx)
+	}
+	if backend == "auto" && personaNativeAvailable(ctx) {
+		return personaNativeStatus(ctx)
+	}
 	if useLCU(backend) {
-		return lcuStatus(ctx)
+		c := lcuStatus(ctx)
+		c.PersonaControl = personaControlStatus(ctx)
+		return c
 	}
 	c := computerStatus(ctx)
 	if c.Backend == "" {
 		c.Backend = "cua"
 	}
+	c.PersonaControl = personaControlStatus(ctx)
 	return c
+}
+
+// personaNativeAvailable reports whether the node has a usable Persona Input control helper.
+func personaNativeAvailable(ctx context.Context) bool {
+	return controlSvc.ControlStatus(ctx).Available
+}
+
+// personaNativeStatus is the explicit persona_native status. When the helper is available it reports the native
+// backend itself as installed and ready, independent of whether Cua Driver is installed. When the helper is unavailable
+// it fails closed: Ready is false and Note names the actionable fix, so the hub does not pretend the backend can operate
+// this Mac.
+func personaNativeStatus(ctx context.Context) proto.Computer {
+	c := computerStatus(ctx)
+	c.Backend = personaNativeBackend
+	c.PersonaControl = personaControlStatus(ctx)
+	if c.PersonaControl.Available {
+		c.Installed = true
+		c.Ready = true
+		c.Note = "persona_native 后端可用：Persona Input 辅助程序已就绪，由第一方原生控制内核执行"
+		return c
+	}
+	c.Ready = false
+	c.Note = "persona_native 后端不可用：需要在这台 Mac 上安装并授权 Persona Input 辅助程序，或把操控后端切回 Cua Driver/自动"
+	return c
+}
+
+// personaControlStatus reports the first-party kernel status; the native backend is opt-in and reports unavailable
+// when no control dialer is wired (e.g. a build without the Persona Input helper).
+func personaControlStatus(ctx context.Context) *proto.PersonaControlStatus {
+	st := controlSvc.ControlStatus(ctx)
+	if st.Available {
+		return &st
+	}
+	// Still report the arbiter shape (idle) so the hub can show the backend as present but not ready.
+	st.Available = false
+	return &st
 }
 
 func lcuStatus(ctx context.Context) proto.Computer {
@@ -127,9 +175,7 @@ func lcuStatus(ctx context.Context) proto.Computer {
 		c.Daemon = true
 	}
 	if installOS == "darwin" {
-		if out, err := exec.CommandContext(ctx, "/usr/sbin/ioreg", "-n", "Root", "-d1").Output(); err == nil {
-			c.Desktop = parseConsole(string(out), os.Getuid())
-		}
+		c.Desktop = osproc.ConsoleDesktop(ctx)
 		c.ScreenSharing = host.ScreenSharing(ctx)
 		c.Displays = displays.ScreenDisplays(ctx, c.ScreenSharing)
 		c.ScreenVideo = host.ScreenVideo(ctx) // #3954: nil until advertiseScreenVideo

@@ -135,7 +135,8 @@ def list_entries(data):
 RATCHETS = (
     Ratchet("sleep", "fixed time.Sleep calls in Go tests", ["scripts/ci/sleep_baseline.json"],
             [PYTHON, "scripts/ci/sleep_ratchet.py", "--update"], timeout=300),
-    Ratchet("web-font", "hard-coded px font sizes in web/src", ["scripts/ci/web_font_baseline.json"],
+    Ratchet("web-font", "hard-coded px font sizes in web/src, and those under 11 px or in rem",
+            ["scripts/ci/web_font_baseline.json", "scripts/ci/web_font_strict_baseline.json"],
             [PYTHON, "scripts/ci/web_font_ratchet.py", "--update"], timeout=300),
     Ratchet("web-tokens", "hex colors, arbitrary radii, shadows and motion past the web tokens",
             ["scripts/ci/web_token_baseline.json"],
@@ -229,6 +230,14 @@ RATCHETS = (
             ["server/internal/archguard/testdata/node_interface_escapes.txt"],
             ["go", "test", "-count=1", "-run", "^TestNodeInterfaceEscapesOnlyShrink$", "./internal/archguard/"],
             cwd="server", env={"NODE_INTERFACE_ESCAPES_UPDATE": "1"}, needs=("go",), parse=list_entries),
+    Ratchet("db-root", "exported *DB methods in server/internal/db",
+            ["server/internal/archguard/testdata/db_root.txt"],
+            ["go", "test", "-count=1", "-run", "^TestDBExportedMethodsOnlyShrink$", "./internal/archguard/"],
+            cwd="server", env={"DB_ROOT_UPDATE": "1"}, needs=("go",), parse=key_counts, partial=True),
+    Ratchet("db-imports", "repository-internal non-test imports of server/internal/db",
+            ["server/internal/archguard/testdata/db_imports.txt"],
+            ["go", "test", "-count=1", "-run", "^TestDBInternalImportsOnlyShrink$", "./internal/archguard/"],
+            cwd="server", env={"DB_IMPORTS_UPDATE": "1"}, needs=("go",), parse=list_entries),
 )
 
 

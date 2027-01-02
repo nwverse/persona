@@ -8,13 +8,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 )
 
@@ -81,11 +81,11 @@ func TestPushRegisterInFlightDuringRevocationDoesNotResurrectDevice(t *testing.T
 	go func() {
 		defer close(revokeDone)
 		_, _ = store.RevokeDeviceToken(context.Background(), credID)
-		h.revoked(credID)
+		h.devtok.devices.RevokeCredential(credID, h.revocationDeps())
 	}()
 
 	waitUntil(t, "revocation marked in h.devtok", func() bool {
-		return h.isDeviceRevoked(credID)
+		return h.devtok.devices.Revoked(credID)
 	})
 	unblock()
 
@@ -104,7 +104,7 @@ func TestPushRegisterInFlightDuringRevocationDoesNotResurrectDevice(t *testing.T
 	if status != http.StatusUnauthorized {
 		t.Fatalf("POST /api/v1/devices status = %d, want 401", status)
 	}
-	if _, ok := h.push.device("phone-1"); ok {
+	if _, ok := h.push.DeviceByID("phone-1"); ok {
 		t.Fatal("revoked device remained in h.push.devices")
 	}
 	if d, ok := storeHasDevice(t, store, "phone-1"); ok {
@@ -160,11 +160,11 @@ func TestPushPrefsUpdateInFlightDuringRevocationDoesNotResurrectDevice(t *testin
 	go func() {
 		defer close(revokeDone)
 		_, _ = store.RevokeDeviceToken(context.Background(), credID)
-		h.revoked(credID)
+		h.devtok.devices.RevokeCredential(credID, h.revocationDeps())
 	}()
 
 	waitUntil(t, "revocation marked in h.devtok", func() bool {
-		return h.isDeviceRevoked(credID)
+		return h.devtok.devices.Revoked(credID)
 	})
 	unblock()
 
@@ -183,7 +183,7 @@ func TestPushPrefsUpdateInFlightDuringRevocationDoesNotResurrectDevice(t *testin
 	if status != http.StatusUnauthorized {
 		t.Fatalf("PUT /prefs status = %d, want 401", status)
 	}
-	if d, ok := h.push.device("browser-prefs"); ok {
+	if d, ok := h.push.DeviceByID("browser-prefs"); ok {
 		t.Fatalf("revoked device resurrected via prefs in h.push.devices: %+v", d)
 	}
 	if d, ok := storeHasDevice(t, store, "browser-prefs"); ok {
@@ -207,11 +207,11 @@ func TestPushConflictForRevokedCredentialReturnsUnauthorized(t *testing.T) {
 		revokeOnce1.Do(func() {
 			go func() {
 				defer close(revokeDone1)
-				h.revoked(credID)
+				h.devtok.devices.RevokeCredential(credID, h.revocationDeps())
 			}()
 		})
 		waitUntil(t, "credID marked revoked during UpsertDevice conflict", func() bool {
-			return h.isDeviceRevoked(credID)
+			return h.devtok.devices.Revoked(credID)
 		})
 		return db.ErrPushRegistrationConflict
 	}
@@ -245,11 +245,11 @@ func TestPushConflictForRevokedCredentialReturnsUnauthorized(t *testing.T) {
 		revokeOnce2.Do(func() {
 			go func() {
 				defer close(revokeDone2)
-				h.revoked(credID2)
+				h.devtok.devices.RevokeCredential(credID2, h.revocationDeps())
 			}()
 		})
 		waitUntil(t, "credID2 marked revoked during SetDevicePrefs conflict", func() bool {
-			return h.isDeviceRevoked(credID2)
+			return h.devtok.devices.Revoked(credID2)
 		})
 		return db.ErrPushRegistrationConflict
 	}
@@ -270,90 +270,11 @@ func TestPushConflictForRevokedCredentialReturnsUnauthorized(t *testing.T) {
 	}
 }
 
-// signedOut for an old credential must not delete a device registration that has already been
-// re-registered under a newer credential for the same device_id.
-func TestSignedOutDoesNotClobberNewerCredentialForSameDeviceID(t *testing.T) {
-	for range 8 {
-		h, store := newPushRevokeTestHub(t)
-		if err := h.push.register(Device{
-			DeviceID: "phone-1", Name: "Old", Kind: "phone",
-			APNSToken: "tok-old", Credential: "cred_old", CredentialID: "cred_old",
-		}); err != nil {
-			t.Fatal(err)
-		}
-		upsertEntered := make(chan struct{})
-		releaseUpsert := make(chan struct{})
-		var enterOnce, releaseOnce sync.Once
-		unblock := func() { releaseOnce.Do(func() { close(releaseUpsert) }) }
-
-		store.mu.Lock()
-		store.onUpsert = func(d db.Device) error {
-			if d.Credential == "cred_new" {
-				enterOnce.Do(func() { close(upsertEntered) })
-				<-releaseUpsert
-			}
-			return nil
-		}
-		store.mu.Unlock()
-
-		regDone := make(chan error, 1)
-		go func() {
-			regDone <- h.push.register(Device{
-				DeviceID: "phone-1", Name: "New", Kind: "phone",
-				APNSToken: "tok-new", Credential: "cred_new", CredentialID: "cred_new",
-			})
-		}()
-
-		select {
-		case <-upsertEntered:
-		case <-time.After(3 * time.Second):
-			unblock()
-			t.Fatal("new registration did not enter UpsertDevice")
-		}
-
-		// Start signedOut("cred_old") while cred_new holds saveMu (before cred_new updates p.devices).
-		signedOutStarted := make(chan struct{})
-		signedOutDone := make(chan struct{})
-		go func() {
-			defer close(signedOutDone)
-			close(signedOutStarted)
-			h.push.signedOut("cred_old")
-		}()
-
-		<-signedOutStarted
-		for range 32 {
-			runtime.Gosched()
-		}
-		unblock()
-
-		if err := <-regDone; err != nil {
-			t.Fatalf("new registration failed: %v", err)
-		}
-		select {
-		case <-signedOutDone:
-		case <-time.After(3 * time.Second):
-			t.Fatal("signedOut did not complete")
-		}
-
-		got, ok := h.push.device("phone-1")
-		if !ok {
-			t.Fatal("signedOut(cred_old) clobbered cred_new's registration in h.push.devices")
-		}
-		if got.Credential != "cred_new" || got.APNSToken != "tok-new" {
-			t.Fatalf("unexpected device after signedOut(cred_old): %+v", got)
-		}
-		stored, ok := storeHasDevice(t, store, "phone-1")
-		if !ok || stored.Credential != "cred_new" {
-			t.Fatalf("signedOut(cred_old) clobbered cred_new in store: ok=%v stored=%+v", ok, stored)
-		}
-	}
-}
-
 // webPusher.subscribe must refuse a credential that has already been revoked.
 func TestWebPushSubscribeRejectsRevokedCredential(t *testing.T) {
 	h, _ := newPushRevokeTestHub(t)
-	h.revoked("cred_web_revoked")
-	err := h.push.web.Subscribe(webSub{
+	h.devtok.devices.RevokeCredential("cred_web_revoked", h.revocationDeps())
+	err := h.push.WebPusher().Subscribe(push.Subscription{
 		Device:     "web-1",
 		Credential: "cred_web_revoked",
 		Endpoint:   "https://fcm.googleapis.com/revoked",
@@ -361,7 +282,7 @@ func TestWebPushSubscribeRejectsRevokedCredential(t *testing.T) {
 	if !errors.Is(err, pushapp.ErrCredentialRevoked) {
 		t.Fatalf("webPusher.subscribe err = %v, want %v", err, pushapp.ErrCredentialRevoked)
 	}
-	if _, ok := h.push.web.Get("web-1"); ok {
+	if _, ok := h.push.WebPusher().Get("web-1"); ok {
 		t.Fatal("revoked credential's web push subscription was stored")
 	}
 }
@@ -372,10 +293,10 @@ func TestWebPushSubscribeRejectsRevokedCredential(t *testing.T) {
 func TestWebPushSubscribeInFlightDuringRevocationRollsBackWithoutPublishing(t *testing.T) {
 	h, store := newPushRevokeTestHub(t)
 	base := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
-	for i := range webPushMax {
+	for i := range pushapp.WebPushMax {
 		ts := base.Add(time.Duration(i) * time.Minute)
-		h.push.web.SetClock(func() time.Time { return ts })
-		if err := h.push.web.Subscribe(webSub{
+		h.push.WebPusher().SetClock(func() time.Time { return ts })
+		if err := h.push.WebPusher().Subscribe(push.Subscription{
 			Device:     fmt.Sprintf("web-%02d", i),
 			Credential: fmt.Sprintf("cred-valid-%02d", i),
 			Endpoint:   fmt.Sprintf("https://fcm.googleapis.com/valid-%02d", i),
@@ -383,7 +304,7 @@ func TestWebPushSubscribeInFlightDuringRevocationRollsBackWithoutPublishing(t *t
 			t.Fatalf("seed web-%02d: %v", i, err)
 		}
 	}
-	h.push.web.SetClock(func() time.Time { return base.Add(time.Hour) })
+	h.push.WebPusher().SetClock(func() time.Time { return base.Add(time.Hour) })
 
 	putEntered := make(chan struct{})
 	releasePut := make(chan struct{})
@@ -393,7 +314,7 @@ func TestWebPushSubscribeInFlightDuringRevocationRollsBackWithoutPublishing(t *t
 
 	store.mu.Lock()
 	store.onPutSetting = func(key string) error {
-		if key == webPushSubsSetting {
+		if key == pushapp.WebPushSubsSetting {
 			enterOnce.Do(func() { close(putEntered) })
 			<-releasePut
 		}
@@ -403,7 +324,7 @@ func TestWebPushSubscribeInFlightDuringRevocationRollsBackWithoutPublishing(t *t
 
 	subDone := make(chan error, 1)
 	go func() {
-		subDone <- h.push.web.Subscribe(webSub{
+		subDone <- h.push.WebPusher().Subscribe(push.Subscription{
 			Device:     "web-revoked-new",
 			Credential: "cred_web_inflight",
 			Endpoint:   "https://fcm.googleapis.com/revoked-new",
@@ -419,10 +340,10 @@ func TestWebPushSubscribeInFlightDuringRevocationRollsBackWithoutPublishing(t *t
 	revokeDone := make(chan struct{})
 	go func() {
 		defer close(revokeDone)
-		h.revoked("cred_web_inflight")
+		h.devtok.devices.RevokeCredential("cred_web_inflight", h.revocationDeps())
 	}()
 	waitUntil(t, "web revocation marked in h.devtok", func() bool {
-		return h.isDeviceRevoked("cred_web_inflight")
+		return h.devtok.devices.Revoked("cred_web_inflight")
 	})
 
 	// Clear hook before releasing so rollback PutSetting proceeds cleanly.
@@ -446,24 +367,24 @@ func TestWebPushSubscribeInFlightDuringRevocationRollsBackWithoutPublishing(t *t
 	if !errors.Is(err, pushapp.ErrCredentialRevoked) {
 		t.Fatalf("subscribe err = %v, want %v", err, pushapp.ErrCredentialRevoked)
 	}
-	if _, ok := h.push.web.Get("web-revoked-new"); ok {
+	if _, ok := h.push.WebPusher().Get("web-revoked-new"); ok {
 		t.Fatal("revoked web push subscription leaked into w.subs")
 	}
-	if _, ok := h.push.web.Get("web-00"); !ok {
+	if _, ok := h.push.WebPusher().Get("web-00"); !ok {
 		t.Fatal("oldest valid web push subscription web-00 was evicted by a revoked subscribe")
 	}
-	if got := len(h.push.web.List()); got != webPushMax {
-		t.Fatalf("len(w.list()) = %d, want %d", got, webPushMax)
+	if got := len(h.push.WebPusher().List()); got != pushapp.WebPushMax {
+		t.Fatalf("len(w.list()) = %d, want %d", got, pushapp.WebPushMax)
 	}
 
 	// Verify persisted setting rolled back to prev (contains web-00, excludes web-revoked-new).
-	var persisted []webSub
-	ok, serr := store.Setting(context.Background(), webPushSubsSetting, &persisted)
+	var persisted []push.Subscription
+	ok, serr := store.Setting(context.Background(), pushapp.WebPushSubsSetting, &persisted)
 	if serr != nil || !ok {
 		t.Fatalf("store.Setting: ok=%v err=%v", ok, serr)
 	}
-	if len(persisted) != webPushMax {
-		t.Fatalf("persisted web push count = %d, want %d", len(persisted), webPushMax)
+	if len(persisted) != pushapp.WebPushMax {
+		t.Fatalf("persisted web push count = %d, want %d", len(persisted), pushapp.WebPushMax)
 	}
 	var sawOldest, sawRevoked bool
 	for _, s := range persisted {

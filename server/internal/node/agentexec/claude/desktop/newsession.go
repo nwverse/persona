@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,6 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -92,9 +94,8 @@ func seedEnv(env, extraDrop []string, caseInsensitive bool) []string {
 // StampMode rewrites the user lines of the transcript at path that name no
 // permissionMode, writing mode into them, so the desktop app imports the
 // session in mode. Every other line is kept byte for byte and the file is
-// replaced whole through writeAtomic (the node kernel supplies its atomic
-// writer). It returns the same refusals as the node original.
-func StampMode(path, mode string, writeAtomic func(string, []byte) error) error {
+// replaced whole.
+func StampMode(path, mode string) error {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -109,7 +110,7 @@ func StampMode(path, mode string, writeAtomic func(string, []byte) error) error 
 		}
 		return errors.New("the transcript has no user line to carry it")
 	}
-	return writeAtomic(path, out)
+	return localpath.WriteAtomic(path, bytes.NewReader(out))
 }
 
 // stampModeBytes applies the permission-mode stamp to one transcript body. It
@@ -186,4 +187,17 @@ func stampModeBytes(b []byte, mode string) (out []byte, stamped bool, lastMode s
 		return nil, false, lastMode, errors.New("the transcript could not be stamped in plan mode")
 	}
 	return bytes.Join(lines, nil), stamped, lastMode, nil
+}
+
+// StampStart writes the mode a session is imported in into its transcript; one
+// that cannot be written leaves the app's own. resume is the start's resume id,
+// used only to keep the historical log wording.
+func StampStart(permissionMode, resume, id, path string) {
+	if err := StampMode(path, StartMode(permissionMode)); err != nil {
+		how := "new"
+		if resume != "" {
+			how = "resume"
+		}
+		log.Printf("%s desktop session %s: permission mode not written: %v", how, id, err)
+	}
 }

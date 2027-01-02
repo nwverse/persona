@@ -5,7 +5,7 @@ import { HubUnreachableError, isNetworkFailure } from "../lib/network-failure";
 import { currentLanguage, t } from "../i18n";
 import { previewConsent } from "../lib/extension-model";
 import { catalogOf, catalogQuery, marketView, type Catalog, type Market, type ExtensionRemovalResult } from "../lib/extension-market";
-import type { AddedMachine, AdminArtifactPermanentDeleteResponse, AdminArtifactRevokeResponse, AdminArtifactsListResponse, AdminArtifactsPauseResponse, AdminExtension, AdminExtensions, AdminManagersView, AdminOwnerOverviewResponse, AdminSessionsResponse, AdminShareRevokeResult, ConnectorRepair, DeviceOwnerBinding, ExtensionMetrics, ExtensionPreview, LinkPair, LogLine, LogsPage, ManagerOwnerBinding, MeshView, MetricsOverview, MetricsWindow, OwnerSubject, OwnershipInspection, SessionAttributionResult, UsageSource, UsageSourceInput, UsageSources, UsageSourceType, UsageTestResult } from "./types";
+import type { AddedMachine, AdminArtifactPermanentDeleteResponse, AdminArtifactRevokeResponse, AdminArtifactsListResponse, AdminArtifactsPauseResponse, AdminExtension, AdminExtensions, AdminManagersView, AdminOwnerOverviewResponse, AdminSessionsResponse, AdminShareRevokeResult, ConnectorRepair, DeviceOwnerBinding, ExtensionMetrics, ExtensionPreview, LinkPair, LogLine, LogsPage, MailNameRecoveryView, ManagerOwnerBinding, MeshView, MetricsOverview, MetricsWindow, OwnerSubject, OwnershipInspection, SessionAttributionResult, UsageSource, UsageSourceInput, UsageSources, UsageSourceType, UsageTestResult } from "./types";
 
 export class AdminError extends Error {
   status: number;
@@ -233,6 +233,18 @@ export async function getExtensions(assistantId?: string): Promise<AdminExtensio
   return read(await adminApi<AdminExtensions>(await extRoot(assistantId), "GET", undefined, assistantId));
 }
 
+export async function getMailNameRecovery(id: string, assistantId?: string): Promise<MailNameRecoveryView> {
+  return adminApi<MailNameRecoveryView>(`${await extRoot(assistantId)}/${enc(id)}/storage/mail-names`, "GET", undefined, assistantId);
+}
+
+export async function restoreMailNameRecovery(id: string, accountID: string, generation: string, assistantId?: string): Promise<void> {
+  await adminApi(`${await extRoot(assistantId)}/${enc(id)}/storage/mail-names/restore`, "POST", {
+    account_id: accountID,
+    generation,
+    confirm_same_account: true,
+  }, assistantId);
+}
+
 // previewExtension stages source (dir: / file: / https://…#sha256= / remote:) on the hub: what it may do, before anything
 // installs. upgrade: the installed extension's id when this is its new version.
 export const previewExtension = async (source: string, upgrade?: string, assistantId?: string) =>
@@ -241,11 +253,22 @@ export const previewExtension = async (source: string, upgrade?: string, assista
 export const uploadExtension = async (file: File, upgrade?: string, assistantId?: string) =>
   adminUpload<ExtensionPreview>(`${await extRoot(assistantId)}/upload`, file, { name: file.name, upgrade: upgrade ?? "" }, assistantId);
 
-export const installExtension = async (pv: ExtensionPreview, assistantId?: string) =>
-  adminApi<AdminExtension>(`${await extRoot(assistantId)}/install`, "POST", previewConsent(pv), assistantId);
+function installConsent(pv: ExtensionPreview, choices?: Record<string, string>) {
+  const consent = previewConsent(pv);
+  if (!pv.reconnect && !pv.bundle?.some((member) => member.reconnect)) return consent;
+  // An older hub ignoring storage_confirmation cannot install without a preview ID.
+  const { preview_id, ...rest } = consent;
+  return { ...rest, storage_confirmation: { preview_id, choices } };
+}
 
-export const upgradeExtension = async (id: string, pv: ExtensionPreview, assistantId?: string) =>
-  adminApi<AdminExtension>(`${await extRoot(assistantId)}/${enc(pv.rename_from || id)}/upgrade`, "POST", previewConsent(pv), assistantId);
+export const reconnectExtension = async (id: string, source: string, request_id: string, assistantId?: string) =>
+  adminApi<{ restored: boolean }>(`${await extRoot(assistantId)}/${enc(id)}/reconnect`, "POST", { source, request_id }, assistantId);
+
+export const installExtension = async (pv: ExtensionPreview, assistantId?: string, choices?: Record<string, string>) =>
+  adminApi<AdminExtension>(`${await extRoot(assistantId)}/install`, "POST", installConsent(pv, choices), assistantId);
+
+export const upgradeExtension = async (id: string, pv: ExtensionPreview, assistantId?: string, choices?: Record<string, string>) =>
+  adminApi<AdminExtension>(`${await extRoot(assistantId)}/${enc(pv.rename_from || id)}/upgrade`, "POST", installConsent(pv, choices), assistantId);
 
 export const rollbackExtension = async (id: string, assistantId?: string) => adminApi<AdminExtension>(`${await extRoot(assistantId)}/${enc(id)}/rollback`, "POST", undefined, assistantId);
 

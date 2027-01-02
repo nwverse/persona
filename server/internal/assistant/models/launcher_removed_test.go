@@ -13,6 +13,7 @@ import (
 
 	"pgregory.net/rapid"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -265,7 +266,10 @@ func (tc afterRemoval) component(t *testing.T) *Component {
 		}
 	}
 	c := newServiceOn(t, f, st)
-	c.host = segmentHost{resetHost: resetHost{profileHost{f}}, task: tc.task}
+	sh := segmentHost{resetHost: resetHost{profileHost{f}}, task: tc.task}
+	c.host = sh
+	c.logicalHistoryFn = func() LogicalHistoryCollaborator { return sh }
+	c.scheduleFn = func() ScheduleCollaborator { return sh }
 	if tc.limited {
 		for i, reply := range []string{"reply-1", "reply-2"} { // one alone does not count
 			c.PurposeHealthState().RecordObservedFailure(PurposeHealthKey{Purpose: "assistant", Provider: "launcher." + tc.def, Model: tc.defModel},
@@ -412,15 +416,16 @@ func (sideHost) LogicalPickConversation(context.Context, string, string) (*db.Lo
 	return nil, nil
 }
 
-func (sideHost) LogicalRefusal(_ context.Context, code string) error { return errors.New(code) }
-
 // sideFixture is one conversation that never switched, "side", on the deleted "own" with a model and effort of its own.
 func (tc afterRemoval) sideFixture(t *testing.T) *Component {
 	t.Helper()
 	c := tc.component(t)
 	f := c.host.(segmentHost).serviceHost
 	f.setSessions("server", proto.Session{SessionID: "side", Assistant: true, Agent: "claude", Launcher: "own", Model: "m-old", Effort: "max"})
-	c.host = sideHost{resetHost{profileHost{f}}, tc.task}
+	sh := sideHost{resetHost{profileHost{f}}, tc.task}
+	c.host = sh
+	c.logicalHistoryFn = func() LogicalHistoryCollaborator { return sh }
+	c.scheduleFn = func() ScheduleCollaborator { return sh }
 	return c
 }
 
@@ -559,7 +564,7 @@ func TestPickOutOfADeletedGatewaysProfile(t *testing.T) {
 	for profile, refused := range map[string]bool{"key": false, "login": true, "": false} {
 		c := afterRemoval{profile: profile, def: "claude"}.sideFixture(t)
 		err := c.privateProfilePickRefusal(t.Context(), "server", "side", proto.ModelPick{Launcher: "shell"})
-		if (err != nil) != refused || refused && err.Error() != "explicit_switch_required" {
+		if (err != nil) != refused || refused && !conversationhistory.IsLogicalRefusal(err, "explicit_switch_required") {
 			t.Errorf("profile %q: %v, want refused %v", profile, err, refused)
 		}
 	}

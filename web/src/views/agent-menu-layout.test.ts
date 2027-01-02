@@ -40,25 +40,32 @@ it("keeps a panel's own Delete separate from deleting the Agent chat", () => {
   expect(children.find((it) => it.key === "pane:delete")!.onSelect).toBe(removeTask.onSelect);
 });
 
-it("lays a Persona conversation's menu out with Share first and the developer items in one submenu, every item once", () => {
+it("lays a Persona conversation's menu out with Share first and session details merged into Context, every item once", () => {
   // the order the chat builds them in (ChatView `own`, AssistantChat useAssistantMenu)
   const built = ["profile", "kb", "main", "archive", "new-segment", "compact", "copyinfo", "stop", "search", "export", "info", "rename", "sid", "cwd", "resume", "conversation-project", "extension-thing", "share"];
   const items = groupAssistantMenu(built.map(action));
-  expect(keys(items)).toEqual(["share", "kb", "profile", "search", "conversation-project", "main", "context", "rename", "export", "stop", "developer", "archive"]);
-  expect(items.filter((item) => item.divider).map((item) => item.key)).toEqual(["context", "rename", "developer", "archive"]);
+  expect(keys(items)).toEqual(["share", "kb", "profile", "search", "conversation-project", "main", "context", "rename", "export", "stop", "archive"]);
+  expect(items.filter((item) => item.divider).map((item) => item.key)).toEqual(["context", "rename", "archive"]);
   const context = items.find((item) => item.key === "context")!.children as MenuItem[];
-  expect(keys(context)).toEqual(["compact", "new-segment"]);
-  const developer = items.find((item) => item.key === "developer")!.children as MenuItem[];
-  expect(keys(developer)).toEqual(["info", "cwd", "copyinfo", "sid", "resume"]);
-  expect(developer.some((item) => item.divider)).toBe(false);
+  expect(keys(context)).toEqual(["compact", "new-segment", "info", "cwd", "copyinfo", "sid", "resume"]);
+  expect(context.filter((item) => item.divider).map((item) => item.key)).toEqual(["info"]);
   // the main conversation: no way back, no Archive, its context section whole
   const main = groupAssistantMenu(["profile", "kb", "compact", "clear", "newmain", "copyinfo", "background-activity", "info", "sid", "cwd", "share", CONVERSATION_TASKS].map(action));
-  expect(keys(main)).toEqual(["share", "kb", "profile", "background-activity", CONVERSATION_TASKS, "context", "developer"]);
-  expect(keys(main.find((item) => item.key === "context")!.children as MenuItem[])).toEqual(["compact", "clear", "newmain"]);
-  expect(main.filter((item) => item.divider).map((item) => item.key)).toEqual(["context", "developer"]);
+  expect(keys(main)).toEqual(["share", "kb", "profile", "background-activity", CONVERSATION_TASKS, "context"]);
+  const mainContext = main.find((item) => item.key === "context")!.children as MenuItem[];
+  expect(keys(mainContext)).toEqual(["compact", "clear", "newmain", "info", "cwd", "copyinfo", "sid"]);
+  expect(mainContext.filter((item) => item.divider).map((item) => item.key)).toEqual(["info"]);
+  expect(main.filter((item) => item.divider).map((item) => item.key)).toEqual(["context"]);
   // Ask on the side… heads the context section
   const side = groupAssistantMenu(["profile", "kb", "side-chat", "compact", "copyinfo", "info"].map(action));
-  expect(keys(side)).toEqual(["kb", "profile", "side-chat", "context", "developer"]);
+  expect(keys(side)).toEqual(["kb", "profile", "side-chat", "context"]);
+  expect(keys(side.find((item) => item.key === "context")!.children as MenuItem[])).toEqual(["compact", "info", "copyinfo"]);
+  // when only session details/copy actions are present, Context is still built with no leading divider
+  const detailsOnly = groupAssistantMenu(["share", "sid", "copyinfo", "info"].map(action));
+  expect(keys(detailsOnly)).toEqual(["share", "context"]);
+  const detailsOnlyContext = detailsOnly.find((item) => item.key === "context")!.children as MenuItem[];
+  expect(keys(detailsOnlyContext)).toEqual(["info", "copyinfo", "sid"]);
+  expect(detailsOnlyContext.some((item) => item.divider)).toBe(false);
   expect(groupAssistantMenu([])).toEqual([]);
 });
 
@@ -88,32 +95,50 @@ it("lays an Agent's sections out the same in More and in a task panel's full lis
   expect(rows(listed)).toEqual(["panel:open-window", "stop", "rename", "pin", ...sections, "archive", "panel:remove", "close"]);
   // every item once, each section under its heading, a hairline above each group but the first
   expect(new Set(keys(listed)).size).toBe(listed.length);
-  expect(listed.filter((it) => it.heading).map((it) => it.label)).toEqual(["对话", "查看", "整理", "开发者"]); // i18n-ignore
+  expect(listed.filter((it) => it.heading).map((it) => it.label)).toEqual(["对话", "查看", "整理"]); // i18n-ignore
   expect(listed.filter((it) => it.divider).map((it) => it.key)).toEqual([
     "stop", "section:agentmenus.section_conversation", "section:agentmenus.section_view", "section:agentmenus.section_organize",
-    "section:agentmenus.developer", "archive"]);
+    "archive"]);
   // the shortcut and a disabled item's reason stay
   expect(listed.find((it) => it.key === "stop")).toMatchObject({ hint: "Esc" });
   expect(listed.find((it) => it.key === "archive")).toMatchObject({ disabled: true, detail: "busy" });
   expect(listAgentMenu([])).toEqual([]);
 });
 
-it("groups only offered context controls and keeps copy actions separate during the main chat trial", () => {
+it("groups offered context controls, prior mains, and copy actions together under Context", () => {
   const items = groupAssistantMenu(["compact", "newmain", "sid", "copyinfo", "cwd"].map(action), {
     priorMains: [action("prior-1"), action("prior-2")],
   });
-  expect(keys(items)).toEqual(["context", "developer"]);
-  expect(rows(items[0].children as MenuItem[])).toEqual(["compact", "newmain", "prior-1", "prior-2"]);
-  expect(rows(items[1].children as MenuItem[])).toEqual(["cwd", "copyinfo", "sid"]);
+  expect(keys(items)).toEqual(["context"]);
+  const children = items[0].children as MenuItem[];
+  expect(rows(children)).toEqual(["compact", "newmain", "prior-1", "prior-2", "cwd", "copyinfo", "sid"]);
+  expect(children.filter((item) => item.divider).map((item) => item.key)).toEqual(["section:previous-main-chats", "cwd"]);
 });
 
-it("keeps pinned sidebar controls outside the trial submenus and preserves the final action", () => {
+it("keeps pinned sidebar controls outside Context and merges unpinned copy into Context", () => {
   const items = groupMainSidebarMenu(
     ["clear", "compact", "copy", "end"].map(action), new Set(["clear"]), [action("prior")],
   );
-  expect(keys(items)).toEqual(["clear", "context", "developer", "end"]);
-  expect(rows(items[1].children as MenuItem[])).toEqual(["compact", "prior"]);
-  expect(rows(items[2].children as MenuItem[])).toEqual(["copy"]);
+  expect(keys(items)).toEqual(["clear", "context", "end"]);
+  const contextChildren = items[1].children as MenuItem[];
+  expect(rows(contextChildren)).toEqual(["compact", "prior", "copy"]);
+  expect(contextChildren.filter((item) => item.divider).map((item) => item.key)).toEqual(["section:previous-main-chats", "copy"]);
+
+  // Pinned copy stays top-level without duplication inside Context.
+  const pinnedCopy = groupMainSidebarMenu(
+    ["compact", "copy", "end"].map(action), new Set(["copy"]), [],
+  );
+  expect(keys(pinnedCopy)).toEqual(["context", "copy", "end"]);
+  expect(rows(pinnedCopy[0].children as MenuItem[])).toEqual(["compact"]);
+
+  // When only copy is unpinned and no context controls exist, Context still holds copy cleanly.
+  const copyOnly = groupMainSidebarMenu(
+    ["open-tab", "copy", "end"].map(action), new Set(), [],
+  );
+  expect(keys(copyOnly)).toEqual(["open-tab", "context", "end"]);
+  const copyOnlyChildren = copyOnly[1].children as MenuItem[];
+  expect(rows(copyOnlyChildren)).toEqual(["copy"]);
+  expect(copyOnlyChildren.some((item) => item.divider)).toBe(false);
 });
 
 it("rejects unregistered fixed actions in each menu while keeping data-driven children", () => {

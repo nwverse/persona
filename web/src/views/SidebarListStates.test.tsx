@@ -19,6 +19,7 @@ import type { Machine, Session } from "../lib/types";
 import { Sidebar } from "./shell/navigation/Sidebar";
 import { chatListParts } from "./agents/AgentFilterEntry";
 import { checkedGrouping, openGroupingMenu } from "./sidebar-grouping.testkit";
+import { loadSidebarParts } from "../test/sidebar-parts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -105,8 +106,11 @@ const online = (features: string[] = []) => {
   sock.push({ type: "sessions", machine_id: "mac", sessions: [agent] });
 };
 
+beforeAll(loadSidebarParts, 60_000);
+
 beforeEach(() => {
   localStorage.clear();
+  localStorage.setItem("sidebar.agents.always_show", "1");
   writeSidebarDerivedNav(false);
   reset();
   // Settings › Agents: the Filter is on for these tests (it is off until the hub says so)

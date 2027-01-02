@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/traytell"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -71,22 +73,22 @@ func TestCurrentPlanAssignmentReadsOnlyMatchingPlans(t *testing.T) {
 	}
 	for _, fixture := range []struct {
 		name         string
-		todo         Todo
+		todo         todobook.Todo
 		wantBinding  bool
 		bindingReads int64
 	}{
-		{"no plan ID", Todo{ID: "reused", Origin: "current-owner"}, true, 1},
-		{"previous owner", Todo{ID: "reused", PlanID: "binding", Origin: "current-owner"}, true, 1},
-		{"direct match", Todo{ID: "reused", PlanID: "binding", Origin: "previous-owner"}, true, 0},
-		{"missing plan", Todo{ID: "reused", PlanID: "removed"}, true, 1},
-		{"not bound", Todo{ID: "missing"}, false, 1},
-		{"ambiguous in different plans", Todo{ID: "ambiguous"}, false, 1},
-		{"ambiguous within a plan", Todo{ID: "duplicate"}, false, 1},
-		{"ambiguous within its own plan", Todo{ID: "duplicate", PlanID: "binding", Origin: "previous-owner"}, false, 0},
-		{"own plan dismissed", Todo{ID: "reused", PlanID: "dismissed"}, true, 1},
-		{"own plan open", Todo{ID: "reused", PlanID: "open"}, true, 1},
-		{"only a dismissed plan", Todo{ID: "missing", PlanID: "dismissed"}, false, 1},
-		{"only an open legacy plan", Todo{ID: "legacy", PlanID: "open-legacy"}, false, 1},
+		{"no plan ID", todobook.Todo{ID: "reused", Origin: "current-owner"}, true, 1},
+		{"previous owner", todobook.Todo{ID: "reused", PlanID: "binding", Origin: "current-owner"}, true, 1},
+		{"direct match", todobook.Todo{ID: "reused", PlanID: "binding", Origin: "previous-owner"}, true, 0},
+		{"missing plan", todobook.Todo{ID: "reused", PlanID: "removed"}, true, 1},
+		{"not bound", todobook.Todo{ID: "missing"}, false, 1},
+		{"ambiguous in different plans", todobook.Todo{ID: "ambiguous"}, false, 1},
+		{"ambiguous within a plan", todobook.Todo{ID: "duplicate"}, false, 1},
+		{"ambiguous within its own plan", todobook.Todo{ID: "duplicate", PlanID: "binding", Origin: "previous-owner"}, false, 0},
+		{"own plan dismissed", todobook.Todo{ID: "reused", PlanID: "dismissed"}, true, 1},
+		{"own plan open", todobook.Todo{ID: "reused", PlanID: "open"}, true, 1},
+		{"only a dismissed plan", todobook.Todo{ID: "missing", PlanID: "dismissed"}, false, 1},
+		{"only an open legacy plan", todobook.Todo{ID: "legacy", PlanID: "open-legacy"}, false, 1},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
 			historyBefore, bindingsBefore := store.reads.Load(), store.bindingReads.Load()
@@ -114,7 +116,7 @@ func TestSharedPlanHistoryChecksExactBindings(t *testing.T) {
 	store := &planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{"binding": binding, "other": {ID: "other", State: planStarted, Tasks: marshalPlanTasks([]PlanTask{{TodoID: "ambiguous"}})}}}
 	service := withKnowledge(&Service{})
 	service.setStore(func() Store { return store })
-	todo := Todo{ID: "reused", Origin: "current-owner", CreatedAt: time.Now().Add(-31 * 24 * time.Hour)}
+	todo := todobook.Todo{ID: "reused", Origin: "current-owner", CreatedAt: time.Now().Add(-31 * 24 * time.Hour)}
 	plan, index, err := service.currentPlanAssignmentIn(t.Context(), todo, func(context.Context) ([]*TaskPlan, error) { return nil, nil })
 	if want := planFromRow(binding); err != nil || index != 1 || !reflect.DeepEqual(plan, want) {
 		t.Fatalf("cold assignment = %+v at %d (%v); want exact binding at 1", plan, index, err)
@@ -124,7 +126,7 @@ func TestSharedPlanHistoryChecksExactBindings(t *testing.T) {
 		plans[i] = new(TaskPlan)
 	}
 	plans[0] = planFromRow(binding)
-	todo = Todo{ID: "ambiguous", Origin: "current-owner", CreatedAt: time.Now()}
+	todo = todobook.Todo{ID: "ambiguous", Origin: "current-owner", CreatedAt: time.Now()}
 	plan, _, err = service.currentPlanAssignmentIn(t.Context(), todo, func(context.Context) ([]*TaskPlan, error) { return plans, nil })
 	if !errors.Is(err, errTaskNotInPlan) || plan != nil {
 		t.Fatalf("truncated assignment error = %v; want the exact duplicate check", err)
@@ -133,7 +135,7 @@ func TestSharedPlanHistoryChecksExactBindings(t *testing.T) {
 	recent := db.TaskPlanRow{ID: "recent", Conversation: "previous-owner", State: planStarted, CreatedAt: now.Add(-31 * 24 * time.Hour),
 		UpdatedAt: now, Tasks: marshalPlanTasks([]PlanTask{{TodoID: "recent"}})}
 	store.plans["recent"] = recent
-	todo = Todo{ID: "recent", PlanID: "recent", Origin: "current-owner", CreatedAt: now}
+	todo = todobook.Todo{ID: "recent", PlanID: "recent", Origin: "current-owner", CreatedAt: now}
 	plan, index, err = service.currentPlanAssignmentIn(t.Context(), todo, service.planHistoryOnce())
 	if err != nil || index != 0 || plan == nil || plan.ID != "recent" {
 		t.Fatalf("recent assignment at %d (%v); want the recently active old plan", index, err)
@@ -149,7 +151,7 @@ func recoveryStore(t *testing.T, backend string) Store {
 	return nil
 }
 
-func failedDirectionTodoStart(t *testing.T, e *threadEnv, failure error) (Todo, *TaskPlan) {
+func failedDirectionTodoStart(t *testing.T, e *threadEnv, failure error) (todobook.Todo, *TaskPlan) {
 	t.Helper()
 	ctx := context.Background()
 	setSettings(t, e.s, func(v *Settings) { v.Leaders = []string{"c1x1x1"} })
@@ -475,7 +477,7 @@ func TestSuperviseTickSeesPlanUpdatedByExpiredRemedy(t *testing.T) {
 
 	s.superviseWatch(ctx, time.Now().Add(stuckAfter/2))
 
-	if todo := todoNow(s, expiring.TodoID); !todo.failedStart() {
+	if todo := todoNow(s, expiring.TodoID); !todo.FailedStart() {
 		t.Fatalf("the expired remedy did not fail its start: %+v", todo)
 	}
 	if reads := counting.reads.Load(); reads != 1 {
@@ -500,10 +502,8 @@ func TestPlanReadsDecodeOncePerGeneration(t *testing.T) {
 	reads := s.planReads()
 	var decoded [3]int
 	path := 0
-	reads.decode = func(row db.TaskPlanRow) *TaskPlan {
-		decoded[path]++
-		return planFromRow(row)
-	}
+	reads.decode = func(row db.TaskPlanRow) *TaskPlan { decoded[path]++; return planFromRow(row) }
+	reads.decodeRoute = func(row db.TaskPlanRow) *traytell.Route { decoded[1]++; return traytell.DecodeRoute(row) }
 	check := func(title string, want int) {
 		t.Helper()
 		path = 0
@@ -511,9 +511,8 @@ func TestPlanReadsDecodeOncePerGeneration(t *testing.T) {
 		if err != nil || len(list) != 2 || list["missing"] != nil || list["plan"].Tasks[0].Title != title {
 			t.Fatalf("list %v, %v", list, err)
 		}
-		path = 1
 		history, err := reads.recent(ctx)
-		if err != nil || len(history) != 1 || history[0].Tasks[0].Title != title {
+		if err != nil || len(history) != 1 || history[0].TaskTitle(0) != title {
 			t.Fatalf("history %v, %v", history, err)
 		}
 		path = 2

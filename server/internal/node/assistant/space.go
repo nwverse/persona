@@ -10,21 +10,13 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/localpath"
 )
 
 // A track's directory (#13472, nodeproto.TrackSpaces, docs/assistant/health.md "Tracks and kinds"): the manager
 // names it on assistant.prepare with space; the node keeps its folders, writes its SPACE.md once, and writes CLAUDE.md
 // and AGENTS.md as the instructions given followed by the SPACE.md it reads, so an edit of SPACE.md reaches the next
 // conversation without the manager reading the file.
-
-// SpacePrepare is assistant.prepare's space.
-type SpacePrepare struct {
-	// Slug is the track's: the directory must be that track's (tracks/<slug>).
-	Slug string `json:"slug"`
-	// InitialSpaceMD is the SPACE.md written when there is none; an existing one is never overwritten.
-	InitialSpaceMD string `json:"initial_space_md"`
-}
 
 // SpaceFolders are the folders every track's directory has: what the user files into it, its recordings, and the
 // platform's own (the SPACE.md history).
@@ -33,9 +25,10 @@ var SpaceFolders = []string{"inbox", "recordings", filepath.Join(".space", "hist
 // SpaceMDLimit bounds the SPACE.md that goes into the instructions; a longer one is cut there, saying so.
 const SpaceMDLimit = 64 << 10
 
-// PrepareSpaceDir keeps track directory dir (made already) as sp names it and answers its SPACE.md.
-func PrepareSpaceDir(dir string, sp SpacePrepare) (string, error) {
-	if err := CheckSpaceDir(dir, sp.Slug); err != nil {
+// PrepareSpaceDir checks the track directory and returns its SPACE.md.
+// Only a newly created file receives the initial content.
+func PrepareSpaceDir(dir, slug, initialSpaceMD string) (string, error) {
+	if err := CheckSpaceDir(dir, slug); err != nil {
 		return "", err
 	}
 	if err := os.Chmod(dir, 0o700); err != nil {
@@ -52,7 +45,7 @@ func PrepareSpaceDir(dir string, sp SpacePrepare) (string, error) {
 	}
 	md := filepath.Join(dir, "SPACE.md")
 	if f, err := os.OpenFile(md, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); err == nil {
-		_, err = io.WriteString(f, sp.InitialSpaceMD)
+		_, err = io.WriteString(f, initialSpaceMD)
 		if cerr := f.Close(); err == nil {
 			err = cerr
 		}
@@ -73,10 +66,10 @@ func CheckSpaceDir(dir, slug string) error {
 	return nil
 }
 
-// ReadSpaceMD reads a track's SPACE.md: a plain file (never a link, nor one put in its place meanwhile: openNoBlock),
+// ReadSpaceMD reads a track's SPACE.md: a plain file (never a link, nor one put in its place meanwhile: localpath.OpenNoBlock),
 // cut at SpaceMDLimit.
 func ReadSpaceMD(path string) (string, error) {
-	f, err := nodekit.OpenNoBlock(path)
+	f, err := localpath.OpenNoBlock(path)
 	if err != nil {
 		return "", err
 	}

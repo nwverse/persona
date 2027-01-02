@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -23,10 +24,10 @@ func TestLiveContextSnapshotIncludesOpenTodoRoster(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s.todos.mu.Lock()
-	s.todos.todos["todo_old_live"].UpdatedAt = time.Now().Add(-30 * 24 * time.Hour)
-	s.todos.todos["todo_parked_live"].Supervision = &Supervision{State: reviewParked, UpdatedAt: time.Now(), Supervisor: "conversation"}
-	s.todos.mu.Unlock()
+	bookEditFull(s, "todo_old_live", func(t *todobook.Todo) { t.UpdatedAt = time.Now().Add(-30 * 24 * time.Hour) })
+	bookEditFull(s, "todo_parked_live", func(t *todobook.Todo) {
+		t.Supervision = &todobook.Supervision{State: todobook.ReviewParked, UpdatedAt: time.Now(), Supervisor: "conversation"}
+	})
 
 	done := make(chan struct{})
 	go s.takeSnapshot(done)
@@ -59,14 +60,13 @@ func TestSnapshotOpenTodoRosterIncludesOldAdoptedPersonalAndParked(t *testing.T)
 		if _, err := s.newTodoAs(ctx, id, "fixture "+id, "", origin, "", false); err != nil {
 			t.Fatal(err)
 		}
-		s.todos.mu.Lock()
-		row := s.todos.todos[id]
+		row, _ := s.book().Resident(id)
 		row.CreatedAt = now.Add(-time.Duration(i+1) * 24 * time.Hour)
 		row.UpdatedAt = now.Add(-30 * 24 * time.Hour)
 		if id == "todo_parked" {
-			row.Supervision = &Supervision{State: reviewParked, UpdatedAt: now, Supervisor: "conversation"}
+			row.Supervision = &todobook.Supervision{State: todobook.ReviewParked, UpdatedAt: now, Supervisor: "conversation"}
 		}
-		s.todos.mu.Unlock()
+		seedTodoMap(s, map[string]*todobook.Todo{id: &row})
 	}
 	for i := 0; i < 35; i++ {
 		id := fmt.Sprintf("todo_recent_%02d", i)
@@ -102,9 +102,7 @@ func TestSnapshotTaskDetailsKeepOldAndOriginlessOpenTodos(t *testing.T) {
 			t.Fatal(err)
 		}
 		if id == "todo_old" {
-			s.todos.mu.Lock()
-			s.todos.todos[id].UpdatedAt = time.Now().Add(-30 * 24 * time.Hour)
-			s.todos.mu.Unlock()
+			bookEditFull(s, id, func(t *todobook.Todo) { t.UpdatedAt = time.Now().Add(-30 * 24 * time.Hour) })
 		}
 	}
 	got := s.snapshotTasks(ctx, "")
@@ -151,21 +149,17 @@ func TestSnapshotTaskDetailsPrioritizeOpenTodosAndKeepTwelveDetailLimit(t *testi
 		if _, err := s.newTodoAs(ctx, id, "open fixture", "", "", "", false); err != nil {
 			t.Fatal(err)
 		}
-		s.todos.mu.Lock()
-		s.todos.todos[id].Kind = db.KindConcern // a tracked task uses a detail slot beyond the unstarted preview
-		s.todos.todos[id].CreatedAt = now.Add(-time.Duration(i) * time.Hour)
-		s.todos.todos[id].UpdatedAt = now.Add(-30 * 24 * time.Hour)
-		s.todos.mu.Unlock()
+		bookEditFull(s, id, func(t *todobook.Todo) { t.Kind = db.KindConcern }) // a tracked task uses a detail slot beyond the unstarted preview
+		bookEditFull(s, id, func(t *todobook.Todo) { t.CreatedAt = now.Add(-time.Duration(i) * time.Hour) })
+		bookEditFull(s, id, func(t *todobook.Todo) { t.UpdatedAt = now.Add(-30 * 24 * time.Hour) })
 	}
 	closed, err := s.newTodoAs(ctx, "todo_closed", "closed fixture", "", "conversation", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
 	closedAt := now.Add(-time.Hour)
-	s.todos.todos[closed.ID].DoneAt = &closedAt
-	s.todos.todos[closed.ID].UpdatedAt = now
-	s.todos.mu.Unlock()
+	bookEditFull(s, closed.ID, func(t *todobook.Todo) { t.DoneAt = &closedAt })
+	bookEditFull(s, closed.ID, func(t *todobook.Todo) { t.UpdatedAt = now })
 
 	got := scopeSnapshot(prompts.Snapshot{Tasks: s.snapshotTasks(ctx, "")}, "").Tasks
 	if len(got) != snapshotTaskLimit {
@@ -283,19 +277,18 @@ func TestSnapshotCountsAFailedStartOpenAsTheAppDoes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s.todos.mu.Lock()
 	fail := func(id string, at time.Time) {
-		row := s.todos.todos[id]
-		row.DoneAt, row.StartError, row.UpdatedAt, row.CreatedAt = &at, "没开起来", at, at
+		bookEditFull(s, id, func(row *todobook.Todo) {
+			row.DoneAt, row.StartError, row.UpdatedAt, row.CreatedAt = &at, "没开起来", at, at
+		})
 	}
 	fail("todo_failed", now.Add(-time.Hour))
 	fail("todo_failed_old", now.Add(-72*time.Hour))
 	fail("todo_failed_superseded", now.Add(-time.Hour))
 	fail("todo_failed_cancelled", now.Add(-time.Hour))
-	s.todos.todos["todo_failed_cancelled"].CancelledAt = &now
+	bookEditFull(s, "todo_failed_cancelled", func(t *todobook.Todo) { t.CancelledAt = &now })
 	finished := now.Add(-time.Minute)
-	s.todos.todos["todo_superseder"].DoneAt = &finished
-	s.todos.mu.Unlock()
+	bookEditFull(s, "todo_superseder", func(t *todobook.Todo) { t.DoneAt = &finished })
 
 	rows, total := s.snapshotOpenTodos(ctx, "")
 	if total != 3 || len(rows) != 3 {

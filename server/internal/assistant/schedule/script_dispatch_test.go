@@ -69,7 +69,16 @@ func newScriptScheduleHarness(t *testing.T, machine string) (*Component, *script
 	}
 	c := NewWithFeatures(h, nil, nil, func(context.Context, string, assistantwire.Notification, string, string, string, assistantwire.NotificationRunStatus, string, bool) error {
 		return nil
-	})
+	},
+		WithTestPorts(),
+		WithModels(h.Models),
+		WithTaskKnowledge(h.TaskKnowledge),
+		WithWorkoutCollaborators(h.KeepWorkoutReceipt, nil),
+		WithRuntimeCallbacks(nil, nil, h.SnapshotOld, nil, nil, nil, nil),
+		WithSpacePrivacy(nil, nil, h.ExitRedact, nil, nil),
+		WithSpaceWorkspace(h.PrepareSpace, nil, nil),
+		WithSettingsQueries(h.SettingsMachineID, h.KnownMain, nil, nil, h.ScheduleFailureTarget),
+	)
 	c.sched.Loaded = true
 	c.SetScriptManagerID("mgr-test")
 	c.SetScriptNodeCapable(func(id string) bool { return id == machine })

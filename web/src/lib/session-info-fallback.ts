@@ -5,6 +5,7 @@ import { noteArchived } from "./agent-archive-state";
 import { isUUID } from "./format";
 import { MANAGER_HEADER } from "./manager-choice";
 import { navigate } from "./router";
+import type { LookupMode } from "./runtime-session";
 import { MIN_PREFIX } from "./session-link";
 import type { Session } from "./types";
 
@@ -32,12 +33,14 @@ export function normalizeArchivedRow(row: Session): Session {
 export async function resolveMissingSession(
   mid: string,
   sid: string,
-  opts: { signal?: AbortSignal; manager?: string; archives: boolean; lookup: boolean },
+  opts: { signal?: AbortSignal; manager?: string; archives: boolean; lookup: boolean; mode?: LookupMode },
 ): Promise<{ row: Session | undefined; liveUnlisted?: boolean }> {
   let infoMissing = false;
+  const dedupe = opts.mode !== "fresh";
   try {
     const info = await api<Session>(`${sessionPath(mid, sid)}/info`, {
       signal: opts.signal,
+      dedupe,
       ...(opts.manager && { headers: { [MANAGER_HEADER]: opts.manager } }),
     });
     // Reject mismatched session/machine identity before inspecting deletion markers or archive/unlisted fields.
@@ -74,7 +77,7 @@ export async function resolveMissingSession(
   // Short-prefix `/s/<mid>/<8-char-prefix>` links to archived sessions resolve via the machine's archived list.
   if (opts.archives && infoMissing && sid.length >= MIN_PREFIX && !isUUID(sid) && !sid.includes("/")) {
     try {
-      const res = await api<{ sessions?: Session[] }>(`/sessions/archived?machine_id=${enc(mid)}`, { signal: opts.signal });
+      const res = await api<{ sessions?: Session[] }>(`/sessions/archived?machine_id=${enc(mid)}`, { signal: opts.signal, dedupe });
       const matches = (res.sessions ?? []).filter((s) => s.machine_id === mid && s.session_id.startsWith(sid));
       if (matches.length === 1) {
         const hit = normalizeArchivedRow({ ...matches[0], archived: true });

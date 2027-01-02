@@ -6,6 +6,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/connector"
 )
 
@@ -69,7 +70,7 @@ func TestInboxGroupFallbackTitleWithoutItsOwnTitle(t *testing.T) {
 	h.waitGrouping()
 
 	if fresh := h.Service.inbox.look().Items()["examplechat:chat:C1#m2"]; fresh == nil || fresh.Title != "示例群：最新一句" ||
-		fresh.Where != "示例群" || fresh.TitleBy != TitleByRules {
+		fresh.Where != "示例群" || fresh.TitleBy != record.TitleByRules {
 		t.Fatalf("new event %+v", fresh)
 	}
 }

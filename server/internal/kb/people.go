@@ -13,6 +13,8 @@ import (
 // person not on disk is create's (nil: left alone, nothing is written). f returns whether to write. It returns the
 // person as changed (as written when it wrote), nil when there was none, and whether it was written.
 func (s *Store) updatePerson(id string, manual bool, create func() *Person, f func(p *Person) bool, replay ...replayMetadataEdit) (*Person, bool, error) {
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.personMu.Lock()
 	defer s.personMu.Unlock()
 	var p *Person
@@ -55,13 +57,17 @@ func (e *Engine) externalPeople(ids []string) []string {
 }
 
 func (e *Engine) notePersonNote(c *Chat, name, note string) {
-	_, _ = e.notePersonNoteWritten(c, name, note)
+	p, written := e.notePersonNoteWritten(c, name, note)
+	if written {
+		e.index(KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
+	}
 }
 
-func (e *Engine) notePersonNoteWritten(c *Chat, name, note string) (string, bool) {
+// notePersonNoteWritten persists a note without invoking remote index callbacks.
+func (e *Engine) notePersonNoteWritten(c *Chat, name, note string) (*Person, bool) {
 	name, note = strings.TrimSpace(name), strings.TrimSpace(note)
 	if name == "" || note == "" {
-		return "", false
+		return nil, false
 	}
 	normalized := oneLine(note)
 	for _, pid := range c.People {
@@ -80,13 +86,12 @@ func (e *Engine) notePersonNoteWritten(c *Chat, name, note string) (string, bool
 		})
 		if named {
 			if written {
-				e.index(KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
-				return p.ID, true
+				return p, true
 			}
-			return p.ID, false
+			return p, false
 		}
 	}
-	return "", false
+	return nil, false
 }
 
 // WritePersonSummary renders people/<id>/summary.md from what is known (no model call): who, where, which projects,
@@ -110,6 +115,8 @@ func (e *Engine) writePersonSummary(pid string) error {
 }
 
 func (e *Engine) savePersonSummary(pid string, retain bool) error {
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.personMu.Lock()
 	defer e.Store.personMu.Unlock()
 	p, ok, err := e.Store.PersonStrict(pid)

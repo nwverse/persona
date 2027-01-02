@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/lcuconfirm"
 	"github.com/nwverse/persona/server/internal/mcpwait"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -80,10 +81,15 @@ func defaultLCUSession(ask lcuElicit) *lcuSession {
 	return lcuDefault
 }
 
-// Call routes one computer.call to the chosen backend: LCU when params.backend selects it (or auto finds lcu), else
-// the Cua Driver path. The LCU branch invokes the node-supplied lcu caller so its confirmations reach the current hub.
+// Call routes one computer.call to the chosen backend: persona_native when explicitly selected (or auto prefers it
+// for the tools it serves while the helper is available), LCU when params.backend selects it (or auto finds lcu),
+// else the Cua Driver path. The LCU branch invokes the node-supplied lcu caller so its confirmations reach the hub.
 func Call(ctx context.Context, params json.RawMessage, lcu LCUCaller) (*proto.ComputerResult, error) {
 	backend := computerBackend(params)
+	if backend == personaNativeBackend ||
+		(backend == "auto" && nodeproto.SupportsPersonaNativeTool(computerCallTool(params)) && personaNativeAvailable(ctx)) {
+		return NativeCall(ctx, params)
+	}
 	if useLCU(backend) {
 		if lcu == nil {
 			return nil, errors.New("LCU 还没连上 hub，确认卡片发不出去")
@@ -91,6 +97,15 @@ func Call(ctx context.Context, params json.RawMessage, lcu LCUCaller) (*proto.Co
 		return lcu(ctx, params)
 	}
 	return computerCall(ctx, params)
+}
+
+// computerCallTool reads the tool name from a computer.call envelope without decoding its args.
+func computerCallTool(params json.RawMessage) string {
+	var p struct {
+		Tool string `json:"tool"`
+	}
+	_ = json.Unmarshal(params, &p)
+	return p.Tool
 }
 
 // lcuCallTimeout is how long one LCU call may wait, including the person answering on the phone. The card itself

@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -190,8 +191,8 @@ func newFleetPost(t *testing.T) *fleetPost {
 	clk := newFakeClock()
 	clk.install(ft.s)
 	seedTopicAnchor(t, ft.s, ft.f, testChat, testThread, "om_anchor")
-	putTodo(ft.s, Todo{ID: "todo_f", Title: "修登录", Thread: &TodoThread{Channel: "feishu", ChatID: testChat, ThreadID: testThread},
-		Agents: []TodoAgent{{MachineID: "mac", SessionID: "s1"}}})
+	putTodo(ft.s, todobook.Todo{ID: "todo_f", Title: "修登录", Thread: &db.TodoThread{Channel: "feishu", ChatID: testChat, ThreadID: testThread},
+		Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: "s1"}}})
 	return &fleetPost{ft, clk}
 }
 
@@ -292,12 +293,8 @@ func TestThreadPostsNeedsYouWithNoCardNeverQuotesAPermission(t *testing.T) {
 func TestThreadPostsNeedsYouNotHiddenByAnotherTopicsRun(t *testing.T) {
 	needsLarkLayer(t)
 	p := newFleetPost(t)
-	c := &p.ft.s.chans
-	c.mu.Lock()
-	p.ft.s.loadChannelStateLocked(context.Background())
-	c.st.Runs = append(c.st.Runs, &channel.Run{ID: "run_o", Channel: channel.Feishu, MachineID: "mac", SessionID: "s1",
+	keepRuns(p.ft.s, time.Now, &channel.Run{ID: "run_o", Channel: channel.Feishu, MachineID: "mac", SessionID: "s1",
 		Started: time.Now(), ReplyTo: "om_other", Ext: map[string]string{"chat": testChat, "thread": "omt_other"}})
-	c.mu.Unlock()
 	p.ask(t, "ix_5", "要不要删除缓存")
 	p.clk.waitPending(t, 1)
 	p.clk.advance(threadPostSettle)
@@ -319,12 +316,8 @@ func TestThreadPostsNeedsYouNotHiddenByAnotherTopicsRun(t *testing.T) {
 func TestThreadPostsNoLineForACardInTheTopicItself(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	p := newFleetPost(t)
-	c := &p.ft.s.chans
-	c.mu.Lock()
-	p.ft.s.loadChannelStateLocked(context.Background())
-	c.st.Runs = append(c.st.Runs, &channel.Run{ID: "run_t", Channel: channel.Feishu, MachineID: "mac", SessionID: "s1",
+	keepRuns(p.ft.s, time.Now, &channel.Run{ID: "run_t", Channel: channel.Feishu, MachineID: "mac", SessionID: "s1",
 		Started: time.Now(), Ext: map[string]string{"chat": testChat, "thread": testThread}})
-	c.mu.Unlock()
 	p.ask(t, "ix_2", "要不要删除缓存")
 	p.clk.advance(time.Hour)
 	if got := p.lines(); len(got) != 0 {
@@ -337,14 +330,10 @@ func TestThreadPostsNoLineForACardInTheTopicItself(t *testing.T) {
 func TestThreadPostsNoLineWhenTheCardWentToTheDM(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	p := newFleetPost(t)
-	c := &p.ft.s.chans
-	c.mu.Lock()
-	p.ft.s.loadChannelStateLocked(context.Background())
-	c.st.Runs = append(c.st.Runs,
+	keepRuns(p.ft.s, time.Now,
 		&channel.Run{ID: "run_p", Channel: channel.Feishu, MachineID: "mac", SessionID: "s1", Started: time.Now(), ReplyTo: "om_dm"},
 		&channel.Run{ID: "run_t", Channel: channel.Feishu, MachineID: "mac", SessionID: "s1", Started: time.Now(), ReplyTo: "om_topic",
 			Ext: map[string]string{"chat": testChat, "thread": testThread}})
-	c.mu.Unlock()
 	p.ask(t, "ix_3", "要不要删除缓存")
 	p.clk.advance(time.Hour)
 	for _, l := range p.lines() {

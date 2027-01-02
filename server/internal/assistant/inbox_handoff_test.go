@@ -12,8 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -56,7 +58,7 @@ func handedChain(h *inboxHub, it *record.InboxItem) int {
 	defer h.Service.inbox.Release()
 	n := 0
 	for _, e := range it.Chain {
-		if e.Kind == ChainHandling && e.Text == "交给了 Persona 主对话" {
+		if e.Kind == record.ChainHandling && e.Text == "交给了 Persona 主对话" {
 			n++
 		}
 	}
@@ -206,10 +208,10 @@ func TestInboxSuggestFromAHandoff(t *testing.T) {
 	l := it.Listed()
 	h.Service.inbox.Release()
 	if g == nil || g.Version != 1 || g.Kind != record.SuggestReply || g.Conversation == nil || g.Conversation.SessionID != "m1" || recap != "张三要报价" ||
-		l.Suggestion.Conversation == nil || l.Status != StatusAction {
+		l.Suggestion.Conversation == nil || l.Status != record.StatusAction {
 		t.Fatalf("suggestion: %+v / %+v", g, l)
 	}
-	if e.Kind != ChainHandling || e.Link == nil || e.Link.SessionID != "m1" || e.Detail != "可以，周五上午给你" {
+	if e.Kind != record.ChainHandling || e.Link == nil || e.Link.SessionID != "m1" || e.Detail != "可以，周五上午给你" {
 		t.Fatalf("chain: %+v", e)
 	}
 	if a.State != agent.State || a.SessionID != "s1" || a.Draft != "" || hd.State != handling.State || hd.SessionID != "s1" {
@@ -262,7 +264,7 @@ func TestInboxSuggestFromAHandoffKinds(t *testing.T) {
 		if _, err := mainSuggest(h, "m1", args); err != nil {
 			t.Fatalf("%s: %v", args, err)
 		}
-		if e := lastChain(h, it); e.Kind != ChainHandling || e.Link == nil || e.Link.SessionID != "m1" {
+		if e := lastChain(h, it); e.Kind != record.ChainHandling || e.Link == nil || e.Link.SessionID != "m1" {
 			t.Fatalf("%s: chain %+v", args, e)
 		}
 	}
@@ -272,7 +274,7 @@ func TestInboxSuggestFromAHandoffKinds(t *testing.T) {
 	h.Service.inbox.Hold()
 	st, kind, agent, handling := it.Section(), it.Suggestion.Kind, it.Agent, it.Handling
 	h.Service.inbox.Release()
-	if st != StatusFYI || kind != SuggestConclusion || agent != nil || handling != nil {
+	if st != record.StatusFYI || kind != record.SuggestConclusion || agent != nil || handling != nil {
 		t.Fatalf("fyi: %s %s %+v %+v", st, kind, agent, handling)
 	}
 	if code, out := suggestionCall(t, h, it.ID, `{"version":3,"action":"confirm"}`); code != 200 || out["done_by"] != "user" {
@@ -286,7 +288,7 @@ func TestInboxSuggestFromAHandoffKinds(t *testing.T) {
 	}
 	h2.Service.inbox.Hold()
 	defer h2.Service.inbox.Release()
-	if it2.Open() || it2.DoneBy != doneByManager || it2.Agent != nil || it2.Handling != nil {
+	if it2.Open() || it2.DoneBy != record.DoneByManager || it2.Agent != nil || it2.Handling != nil {
 		t.Fatalf("done: %v %q", it2.Open(), it2.DoneBy)
 	}
 }
@@ -363,7 +365,7 @@ func TestInboxSuggestTodoWithItem(t *testing.T) {
 		}
 		h.Service.inbox.Hold()
 		defer h.Service.inbox.Release()
-		if it.Suggestion == nil || it.Suggestion.Kind != SuggestTodo || it.Suggestion.Text != "Send the quote" ||
+		if it.Suggestion == nil || it.Suggestion.Kind != record.SuggestTodo || it.Suggestion.Text != "Send the quote" ||
 			it.Suggestion.Due != "2026-11-15" || it.Suggestion.Conversation != nil || it.Handling.State != record.HandlingDone {
 			t.Fatalf("unexpected item state: suggestion=%+v handling=%+v", it.Suggestion, it.Handling)
 		}
@@ -376,7 +378,7 @@ func TestInboxSuggestTodoWithItem(t *testing.T) {
 		}
 		h.Service.inbox.Hold()
 		defer h.Service.inbox.Release()
-		if it.Suggestion == nil || it.Suggestion.Kind != SuggestTodo || it.Suggestion.Conversation != nil {
+		if it.Suggestion == nil || it.Suggestion.Kind != record.SuggestTodo || it.Suggestion.Conversation != nil {
 			t.Fatalf("unexpected suggestion: %+v", it.Suggestion)
 		}
 	})
@@ -400,7 +402,7 @@ func TestInboxSuggestTodoWithItem(t *testing.T) {
 		}
 		h.Service.inbox.Hold()
 		defer h.Service.inbox.Release()
-		if it.Suggestion == nil || it.Suggestion.Kind != SuggestTodo || it.Suggestion.Conversation != nil {
+		if it.Suggestion == nil || it.Suggestion.Kind != record.SuggestTodo || it.Suggestion.Conversation != nil {
 			t.Fatalf("unexpected suggestion: %+v", it.Suggestion)
 		}
 	})
@@ -549,7 +551,7 @@ func TestInboxSuggestTodoStartingItemWithHandoff(t *testing.T) {
 		}
 		h.Service.inbox.Hold()
 		defer h.Service.inbox.Release()
-		if it.Suggestion == nil || it.Suggestion.Kind != SuggestTodo || it.Suggestion.Text != "Send the quote" ||
+		if it.Suggestion == nil || it.Suggestion.Kind != record.SuggestTodo || it.Suggestion.Text != "Send the quote" ||
 			it.Suggestion.Due != "2026-11-15" || it.Suggestion.Conversation != nil ||
 			it.Suggestion.Owner == nil || it.Suggestion.Owner.SessionID != "s1" ||
 			it.Handling == nil || it.Handling.State != record.HandlingDone {
@@ -691,7 +693,7 @@ func TestInboxHandedSuggestionNotes(t *testing.T) {
 	if n := strings.Count(strings.Join(told, "\n"), "驳回了你的建议"); n != 1 || !strings.Contains(told[len(told)-1], `item: "lark:f1:100"`) {
 		t.Fatalf("told %d times:\n%s", n, told[len(told)-1])
 	}
-	if e := lastChain(h, it); e.Kind != ChainRejected {
+	if e := lastChain(h, it); e.Kind != record.ChainRejected {
 		t.Fatalf("chain: %+v", e)
 	}
 	if _, err := mainSuggest(h, "m1", `{"item":"lark:f1:100","kind":"reply","text":"周四"}`); err != nil {
@@ -739,7 +741,7 @@ func TestInboxHandedAgentSuggestion(t *testing.T) {
 		t.Fatalf("%d agents started", starts)
 	}
 	e := lastChain(h, it)
-	if e.Kind != ChainAgent || e.Link == nil || e.Link.SessionID == "" || !strings.Contains(e.Text, "查一下报价单") {
+	if e.Kind != record.ChainAgent || e.Link == nil || e.Link.SessionID == "" || !strings.Contains(e.Text, "查一下报价单") {
 		t.Fatalf("chain: %+v", e)
 	}
 	note := toldMain(t, h, "Agent 已经开了")
@@ -767,7 +769,7 @@ func TestInboxSweepLeavesAHandoffAlone(t *testing.T) {
 	h.Service.sweepInboxAgents(context.Background(), InboxAgentConfig{Enabled: true}, time.Now().Add(24*time.Hour))
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
-	if it.Agent != nil || it.Handling != nil || it.Suggestion == nil || len(it.Chain) != chain || it.Section() != StatusAction {
+	if it.Agent != nil || it.Handling != nil || it.Suggestion == nil || len(it.Chain) != chain || it.Section() != record.StatusAction {
 		t.Fatalf("the sweep moved it: %+v %+v %v", it.Agent, it.Handling, chainKinds(it))
 	}
 }
@@ -786,13 +788,13 @@ func TestGoldenInboxHandoff(t *testing.T) {
 }
 
 // handoffCards are the write-back cards in conversation sid's feed, oldest first.
-func handoffCards(t *testing.T, h *inboxHub, sid string) []handoffCard {
+func handoffCards(t *testing.T, h *inboxHub, sid string) []assist.HandoffCard {
 	t.Helper()
 	items, err := h.Service.feedItems(context.Background(), sid, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out []handoffCard
+	var out []assist.HandoffCard
 	for _, it := range items {
 		if it.Kind != feedInboxSuggestion {
 			continue
@@ -800,7 +802,7 @@ func handoffCards(t *testing.T, h *inboxHub, sid string) []handoffCard {
 		if it.Ref != "lark:f1:100" {
 			t.Fatalf("a card about %q", it.Ref)
 		}
-		var c handoffCard
+		var c assist.HandoffCard
 		if err := json.Unmarshal(it.Body, &c); err != nil {
 			t.Fatal(err)
 		}
@@ -855,7 +857,7 @@ func TestInboxHandoffCard(t *testing.T) {
 	if _, err := mainSuggest(h2, "m1", `{"item":"lark:f1:100","kind":"conclusion","text":"只是通知，不用回","outcome":"done"}`); err != nil {
 		t.Fatal(err)
 	}
-	if got := handoffCards(t, h2, "m1"); len(got) != 1 || got[0].Kind != SuggestConclusion || got[0].Outcome != "done" || got[0].Text != "只是通知，不用回" {
+	if got := handoffCards(t, h2, "m1"); len(got) != 1 || got[0].Kind != record.SuggestConclusion || got[0].Outcome != "done" || got[0].Text != "只是通知，不用回" {
 		t.Fatalf("conclusion card: %+v", got)
 	}
 }
@@ -870,5 +872,64 @@ func TestInboxHandoffCardNotForTheProcessingConversation(t *testing.T) {
 		if got := handoffCards(t, h, sid); len(got) != 0 {
 			t.Fatalf("%s: %+v", sid, got)
 		}
+	}
+}
+
+func TestInboxQueuedHandoffReplacementDuringVisibility(t *testing.T) {
+	h := agentHub(t)
+	h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = &assistantwire.InboxVisibilityConfig{} })
+
+	id := "lark:synthetic-private:queue-replacement"
+	original := actionItem(id, time.Now())
+	original.Source, original.Lark = "lark", &InboxLark{FeedID: "synthetic-private"}
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[id] = original
+	h.Service.inbox.Release()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	h.in.configHook = func() {
+		close(entered)
+		<-release
+	}
+
+	in := queuedInboxHandoff{
+		Item:    id,
+		Main:    false,
+		Session: &SessionRef{MachineID: "other-machine", SessionID: "other-session"},
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- h.Service.validateQueuedHandoff(context.Background(), in) }()
+
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.Fatal("the fresh configuration read did not start")
+	}
+
+	// Replace the same-id object while visibility reads are blocked.
+	replaced := *original
+	replaced.Title = "replaced while configuration was read"
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[id] = &replaced
+	h.Service.inbox.Release()
+	close(release)
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, record.ErrSuggestionStale) {
+			t.Fatalf("want ErrSuggestionStale for the replaced object, got %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("validateQueuedHandoff did not return after the configuration read")
+	}
+
+	h.Service.inbox.Hold()
+	current := h.Service.inbox.look().Items()[id]
+	h.Service.inbox.Release()
+	if current == original {
+		t.Fatal("the original object was acted on instead of the replacement")
 	}
 }

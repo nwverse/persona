@@ -359,7 +359,8 @@ func ApplyRuntimeRowCapabilities(s *proto.Session, rt, agent, cursorAgent, paseo
 	if !modes {
 		s.Efforts = nil
 	}
-	claudeModes := modes && runtimereg.Modes(modesCap, rt, agent, *s, subagentSep, paseoRuntimeID)
+	// Antigravity Desktop switches between its own approval and Turbo alone, never Claude Code's modes or an effort.
+	claudeModes := modes && rt != AgyDesktopRuntimeID && agent != AgyDesktopRuntimeID && runtimereg.Modes(modesCap, rt, agent, *s, subagentSep, paseoRuntimeID)
 	permissionModes := own.PermissionModes
 	if !modes || (claudeModes && s.Agent != agyAgentID && agent != agyAgentID &&
 		s.Agent != cursorAgent && agent != cursorAgent) {
@@ -628,8 +629,13 @@ func ResolveAskCwd(rowCwd, stateCwd, rawCwd, home string) (sessionCwd, execCwd, 
 	return sessionCwd, execCwd, raw
 }
 
-// ResolveAskCardIdentity fills the interaction's display agent/label from the handshake and the live row.
-func ResolveAskCardIdentity(ix *proto.Interaction, helloAgent, helloName, runtimeID string, hasRow bool, row proto.Session) {
+// ResolveAskCardIdentity fills the interaction's display agent/label from the handshake and the live row. The bot it says
+// it is from stands only where the runtime runs the bots (ofBots: it is the built-in Orca bridge that runs now): any other
+// could pass for a bot in the Inbox.
+func ResolveAskCardIdentity(ix *proto.Interaction, helloAgent, helloName, runtimeID string, ofBots, hasRow bool, row proto.Session) {
+	if ix.Bot = ix.Bot.Sanitized(); !ofBots {
+		ix.Bot = nil
+	}
 	agent, label := helloAgent, helloName
 	if agent == "" {
 		agent = runtimeID
@@ -658,6 +664,7 @@ func ResolveAskCardIdentity(ix *proto.Interaction, helloAgent, helloName, runtim
 // SanitizeAskInteraction clears caller-supplied card presentation fields and pins the cwd the apps display.
 func SanitizeAskInteraction(ix proto.Interaction, isAssistantSession bool, sessionCwd, execCwd string) proto.Interaction {
 	ix.MachineID, ix.Screen, ix.Dialog, ix.Secret, ix.OutwardWrite, ix.DecisionClass, ix.EditableText, ix.SenderOptions, ix.DefaultSender = "", "", nil, false, false, "", "", nil, ""
+	ix.OutboundReviewState = ""
 	ix.LintReport, ix.DraftSHA256 = nil, ""
 	ix.GatedCommand, ix.ReadOnlyCommand, ix.ReadPathsUnconfirmed, ix.MessagePreview, ix.RequiresReview = nil, false, false, nil, false
 	ix.LoopPathsVerified, ix.WorkspaceWriteVerified, ix.ReadPathsVerified, ix.ExternalReadVerified = false, false, false, false

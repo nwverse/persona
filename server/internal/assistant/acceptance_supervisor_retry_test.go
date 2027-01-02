@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -269,8 +270,8 @@ func TestSupervisorCheckedConclusionRetryExclusions(t *testing.T) {
 		lark := newCardLark(f, "结论：", acceptSend{err: errLarkDown})
 		a := supervisorConclusion(t, s, todo.ID)
 		reviewTask(t, s, todo.ID, map[string]any{"verdict": "cancelled", "note": "不做了"})
-		if cur := todoNow(s, todo.ID); cur.Supervision.state(cur) != reviewCancelled {
-			t.Fatalf("state %q", cur.Supervision.state(cur))
+		if cur := todoNow(s, todo.ID); cur.Supervision.StateOf(cur) != todobook.ReviewCancelled {
+			t.Fatalf("state %q", cur.Supervision.StateOf(cur))
 		}
 		s.retryAcceptance(a.AskedAt.Add(10 * time.Minute))
 		if _, keys := lark.sent(); len(keys) != 1 {
@@ -312,7 +313,7 @@ func TestSupervisorPassedPleaseVerifyRetried(t *testing.T) {
 		f.judge = `{"verdict":"done","reason":"已部署"}`
 		agentTurn(s, f, proto.StatusWorking, "", 0)
 		turnWithRecordedDeployment(t, s, f)
-		waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+		waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 		res := reviewTask(t, s, todo.ID, map[string]any{"verdict": "accepted", "note": "上线了", "checks": completeReviewChecks(todoNow(s, todo.ID))})
 		if !strings.Contains(res, "marked verified by you") {
 			t.Fatalf("the review's answer: %s", res)
@@ -355,31 +356,4 @@ func TestSupervisorPassedPleaseVerifyRetried(t *testing.T) {
 			t.Fatalf("redrawn %q: want the card once, passed", got)
 		}
 	})
-}
-
-// Ask.CardDue, ask by ask: a card is due for an ask waiting for its first card that nobody but the supervisor passed.
-func TestAcceptCardDue(t *testing.T) {
-	at := time.Date(2026, 11, 16, 9, 0, 0, 0, time.UTC)
-	for _, c := range []struct {
-		name string
-		a    *acceptance.Ask
-		want bool
-	}{
-		{"none", nil, false},
-		{"waiting for its card", &acceptance.Ask{AskedAt: at}, true},
-		{"a claim in flight", &acceptance.Ask{Earlier: []string{"om_old"}}, false},
-		{"its card went out", &acceptance.Ask{AskedAt: at, MessageID: "om_1", Messages: []string{"om_1"}}, false},
-		{"no card due", &acceptance.Ask{AskedAt: at, NoCard: true}, false},
-		{"passed by the owner", &acceptance.Ask{AskedAt: at, AcceptedAt: at}, false},
-		{"passed by the supervisor", &acceptance.Ask{AskedAt: at, AcceptedAt: at, BySupervisor: true}, true},
-		{"a conclusion the supervisor checked", &acceptance.Ask{AskedAt: at, AcceptedAt: at, BySupervisor: true, Conclusion: true, Outcome: acceptance.OutcomeDone}, true},
-		{"passed by the supervisor, card-less", &acceptance.Ask{AskedAt: at, AcceptedAt: at, BySupervisor: true, NoCard: true}, false},
-		{"passed by the supervisor, its card out", &acceptance.Ask{AskedAt: at, AcceptedAt: at, BySupervisor: true, MessageID: "om_1"}, false},
-		{"passed by the assistant", &acceptance.Ask{AskedAt: at, AcceptedAt: at, ByAssistant: true, NoCard: true}, false},
-		{"a decision settled", &acceptance.Ask{AskedAt: at, AcceptedAt: at, Conclusion: true, Outcome: acceptance.OutcomeDecide}, false},
-	} {
-		if got := c.a.CardDue(); got != c.want {
-			t.Errorf("%s: acceptCardDue = %v, want %v", c.name, got, c.want)
-		}
-	}
 }

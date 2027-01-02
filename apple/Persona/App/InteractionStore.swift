@@ -26,9 +26,16 @@ final class InteractionStore {
     /// Wired by `AppModel` to trigger cross-domain reactions (snapshot, badges, notification withdrawal, diff prewarm, lookups).
     @ObservationIgnored var onInteractionsChanged: ((_ settled: [String: Interaction], _ added: [Interaction]) -> Void)?
 
+    #if DEBUG
+    @ObservationIgnored var interactionsDidSetCountForTests = 0
+    #endif
+
     /// Pending interactions by `uid` (the hub's id, prefixed with the group for secondary hubs).
     var interactions: [String: Interaction] = [:] {
         didSet {
+            #if DEBUG
+            interactionsDidSetCountForTests += 1
+            #endif
             let settled = oldValue.filter { interactions[$0.key] == nil }
             let wasDeferred = deferLivePendingRefresh
             deferLivePendingRefresh = true
@@ -88,6 +95,8 @@ final class InteractionStore {
     @ObservationIgnored var cardLookupsStale: Set<SessionKey> = []
     @ObservationIgnored var cardSessionsListed: Set<SessionKey> = []
     @ObservationIgnored var lastListedRows: [String: [SessionKey: Session]] = [:]
+    /// Each hub's listed rows by key, and the lists they were read from (`SessionListModel.rowsStamp`).
+    @ObservationIgnored var listedRowsIndex: [String: (stamps: Set<UInt64>, rows: [SessionKey: Session])] = [:]
     @ObservationIgnored var cardSessionsGone: Set<SessionKey> = []
 
     /// When each group's whole list of pending interactions was last asked for (`NotificationWithdrawal.stale`).
@@ -310,7 +319,11 @@ final class InteractionStore {
     }
 
     func noteAnswerDelivery(_ ix: Interaction, replacing previous: Interaction) {
-        guard ix.answerDelivery != previous.answerDelivery else { return }
+        guard ix.answerDelivery != previous.answerDelivery
+            || ix.answerQueuedAt != previous.answerQueuedAt
+            || ix.answerWaitReason != previous.answerWaitReason
+            || ix.canInterruptAnswer != previous.canInterruptAnswer
+        else { return }
         answerDeliveryChangedAt[ix.uid] = .now
         if ix.answerDeliveryState?.blocksAnswer == true, case .failed? = answerAttempts.progress(ix.uid) {
             answerAttempts.finishEvent(ix.uid, occurrence: ix.createdAtWire)

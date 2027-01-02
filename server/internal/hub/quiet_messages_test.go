@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 // quiet_external_messages is a manager capability, not something a non-default manager or extension report can promise.
@@ -74,7 +75,7 @@ func TestQuietMessagesRouteScopeAndNamedOnly(t *testing.T) {
 	if extension.InEveryScope(extension.ScopeConversationsQuietWrite) {
 		t.Fatal("conversations.quiet_write must be named-only (excluded from extension.InEveryScope)")
 	}
-	if !deviceAgentScope(extwire.ScopeConversationsQuietWrite) {
+	if !httpauth.DeviceAgentScope(extwire.ScopeConversationsQuietWrite) {
 		t.Fatal("conversations.quiet_write must be assignable to scoped device tokens")
 	}
 	data, err := os.ReadFile("testdata/route_scopes.txt")

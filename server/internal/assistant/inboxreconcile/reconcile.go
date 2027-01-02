@@ -31,6 +31,11 @@ const (
 	doneByManager       = "manager"
 )
 
+// OwedReplyWarning is the non-blocking result notice for a closure that leaves an apparent reply or
+// follow-up obligation outstanding. The assistant must relay it to the owner rather than claim the
+// conversation was fully answered.
+const OwedReplyWarning = "this item still appears to owe an external reply or a promised follow-up; it was marked done anyway, so tell the owner and make sure that reply or follow-up is handled"
+
 // Sentinel errors returned by EvaluateDoneGuard and UndoMatches.
 var (
 	ErrAlreadyDone    = errors.New("inbox item is already done")
@@ -152,9 +157,6 @@ func ParseAndValidateRequest(raw json.RawMessage, now time.Time) (ParsedRequest,
 
 	evURL := strings.TrimSpace(in.EvidenceURL)
 	evRef := strings.TrimSpace(in.EvidenceRef)
-	if evURL == "" && evRef == "" {
-		return ParsedRequest{}, errors.New("auditable evidence is required: supply evidence_url or evidence_ref")
-	}
 	if evURL != "" {
 		if !validEvidenceURL(evURL) {
 			return ParsedRequest{}, errors.New("evidence_url must be a valid http(s) URL without userinfo or control characters")
@@ -170,17 +172,19 @@ func ParseAndValidateRequest(raw json.RawMessage, now time.Time) (ParsedRequest,
 
 	rawResolved := strings.TrimSpace(in.ResolvedAt)
 	if rawResolved == "" {
-		return ParsedRequest{}, errors.New("resolved_at is required for action \"done\" (RFC 3339 timestamp)")
+		// The closure is stamped at the current time; an omitted resolution time needs no client clock.
+		req.resolvedAt = now.UTC()
+	} else {
+		resolvedAt, err := time.Parse(time.RFC3339Nano, rawResolved)
+		if err != nil {
+			return ParsedRequest{}, fmt.Errorf("resolved_at %q must be a valid RFC 3339 timestamp", rawResolved)
+		}
+		resolvedUTC := resolvedAt.UTC()
+		if !now.IsZero() && resolvedUTC.After(now.UTC().Add(futureSkewTolerance)) {
+			return ParsedRequest{}, errors.New("resolved_at cannot be in the future")
+		}
+		req.resolvedAt = resolvedUTC
 	}
-	resolvedAt, err := time.Parse(time.RFC3339Nano, rawResolved)
-	if err != nil {
-		return ParsedRequest{}, fmt.Errorf("resolved_at %q must be a valid RFC 3339 timestamp", rawResolved)
-	}
-	resolvedUTC := resolvedAt.UTC()
-	if !now.IsZero() && resolvedUTC.After(now.UTC().Add(futureSkewTolerance)) {
-		return ParsedRequest{}, errors.New("resolved_at cannot be in the future")
-	}
-	req.resolvedAt = resolvedUTC
 	return req, nil
 }
 
@@ -196,6 +200,7 @@ type ItemSnapshot struct {
 	updatedAt          time.Time
 	doneBy             string
 	inFlight           bool
+	allowOverride      bool
 	hasSuggestion      bool
 	hasOwnerResponse   bool
 	canReply           bool
@@ -257,6 +262,37 @@ func (s ItemSnapshot) WithLatestDone(chainID, by string, matchesDoneAt bool) Ite
 	return s
 }
 
+// WithOwnerOverride attaches the manager's setting, never a tool argument.
+func (s ItemSnapshot) WithOwnerOverride(allowed bool) ItemSnapshot {
+	s.allowOverride = allowed
+	return s
+}
+
+// DoneDetail records actual use only. Keep the markers even when the evidence is long. A still-owed
+// external reply is recorded as a reminder, never as a refusal.
+func (s ItemSnapshot) DoneDetail(detail string) string {
+	prefix := ""
+	if s.allowOverride && s.pendingWork() != nil {
+		prefix = "override=true · "
+	}
+	suffix := ""
+	if OwesExternalReply(s) {
+		suffix = " · reply_owed=true"
+	}
+	if prefix == "" && suffix == "" {
+		return clipRunes(detail, maxDetailRunes)
+	}
+	budget := maxDetailRunes - utf8.RuneCountInString(prefix) - utf8.RuneCountInString(suffix)
+	if budget < 0 {
+		budget = 0
+	}
+	body := clipRunes(detail, budget)
+	if budget == 0 {
+		body = ""
+	}
+	return prefix + body + suffix
+}
+
 // EvaluateGuard dispatches EvaluateDoneGuard or EvaluateUndoGuard based on req.Action().
 func EvaluateGuard(req ParsedRequest, snap ItemSnapshot) error {
 	if req.action == assistantwire.InboxReconcileUndo {
@@ -293,14 +329,20 @@ func EvaluateDoneGuard(req ParsedRequest, snap ItemSnapshot) error {
 	if snap.inFlight {
 		return errors.New("item has an active handling turn in flight; wait until it settles before reconciling")
 	}
+	if snap.allowOverride {
+		return nil
+	}
+	return snap.pendingWork()
+}
+
+// pendingWork is the complete set of checks the owner may lift. An owed external reply is not one of
+// them: closing is allowed and the closure carries a reminder instead.
+func (snap ItemSnapshot) pendingWork() error {
 	if snap.hasSuggestion {
 		return errors.New("item holds a pending suggestion awaiting owner confirmation; cannot bypass it")
 	}
 	if snap.hasOwnerResponse {
 		return errors.New("item has an unjudged owner response pending settlement; cannot bypass it")
-	}
-	if owesExternalReply(snap) {
-		return errors.New("owed-reply guard: item still owes an external reply and cannot be silently reconciled")
 	}
 	return nil
 }
@@ -331,9 +373,10 @@ func EvaluateUndoGuard(req ParsedRequest, snap ItemSnapshot) error {
 	return nil
 }
 
-// owesExternalReply mirrors inboxfollow's strict reply-obligation boundary so inbox_reconcile can never
-// close an item that still owes a human reply or promised follow-up step.
-func owesExternalReply(snap ItemSnapshot) bool {
+// OwesExternalReply reports whether the item still owes a human reply or promised follow-up step. It no
+// longer blocks closure: callers record the reminder in the audit detail and result warning. It mirrors
+// inboxfollow's strict reply-obligation boundary.
+func OwesExternalReply(snap ItemSnapshot) bool {
 	if snap.followNext != "" {
 		return true
 	}

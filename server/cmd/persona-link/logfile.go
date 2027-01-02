@@ -59,9 +59,16 @@ func (r *rotating) Write(p []byte) (int, error) {
 		}
 	}
 	if r.size > 0 && r.size+int64(len(p)) > r.max {
-		_ = r.f.Close()
+		err := r.f.Close()
 		r.f, r.size = nil, 0
-		_ = os.Rename(r.path, r.path+".1")
+		if err != nil {
+			return 0, err
+		}
+		// A removed log can be recreated. Otherwise reopening after a failed rename
+		// would append to the same full file on every retry.
+		if err := os.Rename(r.path, r.path+".1"); err != nil && !os.IsNotExist(err) {
+			return 0, err
+		}
 		if err := r.open(); err != nil {
 			return 0, err
 		}
@@ -80,6 +87,18 @@ func (r *rotating) Close() error {
 	err := r.f.Close()
 	r.f = nil
 	return err
+}
+
+// childStderr keeps os/exec draining the child's pipe when a rename fails.
+// Drop that chunk so the next one can retry rotation without restarting the child.
+type childStderr struct{ log *rotating }
+
+func (w childStderr) Write(p []byte) (int, error) {
+	n, err := w.log.Write(p)
+	if _, ok := err.(*os.LinkError); ok {
+		return len(p), nil
+	}
+	return n, err
 }
 
 // logs prints the end of persona-link's log and, with -f, what is added to it after, across a rotation, until
@@ -129,7 +148,7 @@ const tailReadMax = 64 << 20
 // tailFile writes the last n lines of path and, when follow is set, what is appended until ctx ends; a file moved
 // aside and started over (rotating) is followed from its start.
 func tailFile(ctx context.Context, w io.Writer, path string, n int, follow bool, poll time.Duration) error {
-	f, err := os.Open(path)
+	f, err := openLogReader(path)
 	if err != nil {
 		return err
 	}
@@ -163,7 +182,7 @@ func tailFile(ctx context.Context, w io.Writer, path string, n int, follow bool,
 			continue
 		}
 		if !os.SameFile(at, now) || now.Size() < offset {
-			nf, err := os.Open(path)
+			nf, err := openLogReader(path)
 			if err != nil {
 				continue
 			}

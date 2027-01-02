@@ -22,12 +22,15 @@ import persona.core.contracts.SessionKey
 import persona.core.contracts.api.ChatRepository
 import persona.core.contracts.api.ChatSnapshot
 import persona.core.contracts.parseTime
+import persona.core.domain.tasks.PassedUpFrom
 import persona.core.domain.tasks.isPassedUpFrom
+import persona.core.domain.tasks.withoutWords
 import persona.core.navigation.DecisionSource
 import persona.core.navigation.MessageJumps
 import java.time.Instant
 
-internal data class ToDecideCard(val request: Interaction, val task: Boolean, val title: String? = null) {
+/** [withheld]: nothing says yet whether its asker is hidden or muted ([PassedUpFrom.withholds]); [request] is without its words. */
+internal data class ToDecideCard(val request: Interaction, val task: Boolean, val title: String? = null, val withheld: Boolean = false) {
     val id: String get() = request.id
 }
 
@@ -35,11 +38,12 @@ private val TaskDecisionKinds = setOf("question", "plan", "permission", "screen"
 
 /**
  * Preserve the conversation's own order and use stable oldest-first order for its tasks. The cards passed up to the owner
- * from the conversations of [passedUpFrom] ([isPassedUpFrom]) come with the tasks': another session asks them too. One
- * with a display copy among [own] is shown once, as the original, which is the card the tray lists.
+ * of [passedUpFrom] ([isPassedUpFrom]) come with the tasks': another session asks them too. One
+ * with a display copy among [own] is shown once, as the original, which is the card the tray lists. One of an unsettled
+ * asker comes without words or name, in its place; a task's own card is the task's whatever its asker is.
  */
 internal fun toDecideCards(
-    own: List<Interaction>, requests: List<Interaction>, taskKeys: Set<SessionKey>, passedUpFrom: Set<String> = emptySet(),
+    own: List<Interaction>, requests: List<Interaction>, taskKeys: Set<SessionKey>, passedUpFrom: PassedUpFrom = PassedUpFrom(),
     taskTitle: (Interaction) -> String?,
 ): List<ToDecideCard> {
     val passedUp = requests.filter { it.isPassedUpFrom(passedUpFrom) }.mapTo(HashSet()) { it.id }
@@ -52,7 +56,10 @@ internal fun toDecideCards(
                 .thenBy { it.sessionKey.sessionId }
                 .thenBy { it.id },
         )
-        .map { ToDecideCard(it, task = true, title = taskTitle(it)) }
+        .map {
+            if (it.sessionKey !in taskKeys && passedUpFrom.withholds(it)) ToDecideCard(it.withoutWords(), task = true, withheld = true)
+            else ToDecideCard(it, task = true, title = taskTitle(it))
+        }
         .toList()
         ).distinctBy(ToDecideCard::id)
 }
@@ -63,11 +70,14 @@ internal class ToDecideState(
     index: Int = 0,
     folded: Set<String> = emptySet(),
     initiallyInitialized: Boolean = false,
+    openedByHand: Boolean = false,
 ) {
     private var current by mutableStateOf(current)
     private var index by mutableIntStateOf(index)
     private var folded by mutableStateOf(folded)
     private var initialized = initiallyInitialized
+    /** Whether the user opened the stack since it was last folded or empty: a card without words is never what opens it. */
+    private var openedByHand by mutableStateOf(openedByHand)
 
     fun selected(ids: List<String>): Int? {
         if (ids.isEmpty()) return null
@@ -103,14 +113,21 @@ internal class ToDecideState(
     }
 
     fun isCollapsed(ids: List<String>): Boolean = ids.any { it in folded }
+    /** Whether [ids] are open, [withheld] of them without words: those alone only by the user's hand. */
+    fun isOpen(ids: List<String>, withheld: Set<String>): Boolean = !isCollapsed(ids) && (openedByHand || ids.any { it !in withheld })
     fun newSinceCollapse(ids: List<String>): Int = if (isCollapsed(ids)) ids.count { it !in folded } else 0
     fun collapse(ids: List<String>) {
         initialized = true
+        openedByHand = false
         folded = ids.toSet()
     }
 
+    /** Nothing waits any more: what comes next is opened by its own right. */
+    fun emptied() { openedByHand = false }
+
     fun show(ids: List<String>, id: String? = null) {
         initialized = true
+        openedByHand = true
         folded = emptySet()
         if (id != null) select(ids, ids.indexOf(id))
     }
@@ -140,13 +157,14 @@ internal class ToDecideState(
 
     companion object {
         val Saver: Saver<ToDecideState, Any> = listSaver(
-            save = { listOf(it.current.orEmpty(), it.index, ArrayList(it.folded), it.initialized) },
+            save = { listOf(it.current.orEmpty(), it.index, ArrayList(it.folded), it.initialized, it.openedByHand) },
             restore = { saved ->
                 ToDecideState(
                     (saved[0] as String).ifEmpty { null }, saved[1] as Int,
                     (saved[2] as List<*>).filterIsInstance<String>().toSet(),
                     // State saved by older builds has no initialization flag; preserve its restored presentation.
                     initiallyInitialized = saved.getOrNull(3) as? Boolean ?: true,
+                    openedByHand = saved.getOrNull(4) as? Boolean ?: false,
                 )
             },
         )
@@ -164,9 +182,12 @@ internal class ToDecideAutoShow(
     private val state: ToDecideState,
     private val shown: DecisionShownCache,
 ) {
-    fun onCards(ids: List<String>) {
-        if (ids.isEmpty()) return
-        val unseen = shown.unshown(session, ids)
+    /** [withheld] ones neither open the stack nor count as shown: each does once it is settled that it belongs here. */
+    fun onCards(ids: List<String>, withheld: Set<String> = emptySet()) {
+        if (ids.isEmpty()) return state.emptied()
+        val settled = ids.filterNot { it in withheld }
+        if (settled.isEmpty()) return
+        val unseen = shown.unshown(session, settled)
         if (state.autoShow(ids, unseen)) shown.markShown(session, unseen)
     }
 }

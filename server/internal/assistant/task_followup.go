@@ -5,7 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 // Only a confirmed send from this task's supervisor resets its unattended-stop clock.
@@ -16,34 +16,18 @@ func (s *Service) noteTaskFollowup(ctx context.Context, self, mid, sid string) {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	s.supervise.writeMu.Lock()
-	defer s.supervise.writeMu.Unlock()
-	t, ok = s.todoNow(t.ID)
-	if !ok || t.DoneAt != nil || t.Supervision == nil || t.Supervision.Supervisor != self {
+	now := time.Now().UTC()
+	changed, err := s.book().RecordTaskFollowup(ctx, t.ID, self, now, s.supervisionDB(), s.todoDB() != nil)
+	if err != nil {
+		s.logf("task %s: record supervisor follow-up: %v", t.ID, err)
 		return
 	}
-	now := time.Now().UTC()
-	v := t.Supervision.clone()
-	v.FollowedUpAt = &now
-	// UpdatedAt identifies the review round. A send is follow-up, not a new review.
-	if st := s.supervisionDB(); st != nil && s.todoDB() != nil {
-		if err := records.SaveReviews(ctx, st, v.row(t.ID), &v.Reviews); err != nil {
-			s.logf("task %s: record supervisor follow-up: %v", t.ID, err)
-			return
-		}
+	if changed {
+		s.todosChanged(ctx)
 	}
-	s.todos.mu.Lock()
-	if cur := s.todos.todos[t.ID]; cur != nil && cur.Supervision != nil {
-		next := cur.Supervision.clone()
-		next.FollowedUpAt = &now
-		next.Reviews = v.Reviews
-		cur.Supervision = next
-	}
-	s.todos.mu.Unlock()
-	s.todosChanged(ctx)
 }
 
-func (s *Service) isSupervisorDirectiveSender(ctx context.Context, self string, t Todo) bool {
+func (s *Service) isSupervisorDirectiveSender(ctx context.Context, self string, t todobook.Todo) bool {
 	if self == "" || t.Supervision == nil {
 		return false
 	}
@@ -58,7 +42,7 @@ func (s *Service) isSupervisorDirectiveSender(ctx context.Context, self string, 
 }
 
 // noteSupervisorDirective records the directive timestamp for a confirmed supervisor agent_send to agent mid/sid
-// and retracts that agent's pending/queued sigIdle or sigReport signals belonging to the prior/same turn. Another
+// and retracts that agent's pending/queued supervisequeue.SigIdle or supervisequeue.SigReport signals belonging to the prior/same turn. Another
 // agent of the task keeps what it said (#48903); a task's only agent stands for the whole task.
 func (s *Service) noteSupervisorDirective(ctx context.Context, self, mid, sid string, sentAt time.Time) {
 	t, ok := s.taskOf(ctx, mid, sid)
@@ -68,7 +52,7 @@ func (s *Service) noteSupervisorDirective(ctx context.Context, self, mid, sid st
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	agent := supervisequeue.ScopedTurnAgent(len(t.Agents), s.canonical(mid), sid)
-	s.recordTurnDirective(ctx, t.ID, agent, sentAt)
+	s.tasks.turns.RecordDirective(ctx, t.ID, agent, sentAt)
 	if !s.retractSupervisedTurnSignals(ctx, t.ID, supervisequeue.DirectiveRetraction(agent, sentAt)) {
 		s.logf("task %s: could not retire turn signals before supervisor directive; durable forms stay for retry", t.ID)
 	}

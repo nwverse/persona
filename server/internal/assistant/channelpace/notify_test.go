@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"pgregory.net/rapid"
+
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -29,6 +31,7 @@ type mirrorPort struct {
 	items      []proto.Item
 	channels   []string
 	replied    map[string]bool
+	group      string
 	failOnce   string
 	mu         sync.Mutex
 	attempts   []mirrorDelivery
@@ -41,16 +44,41 @@ func (p *mirrorPort) TextChannels(context.Context) []channel.View {
 	for _, id := range p.channels {
 		views = append(views, channel.View{
 			ID: id, Name: id, Capabilities: channel.Capabilities{Push: true},
-			Features: []channel.Feature{{ID: channel.FeatureSync, On: true}},
+			Features: []channel.Feature{{ID: channel.FeatureSync, On: true}, {ID: channel.FeaturePushes, On: true}},
 		})
 	}
 	return views
 }
 
-func (*mirrorPort) IsMainOn(context.Context, string, string) bool             { return true }
-func (*mirrorPort) TaskOfConversation(context.Context, string, string) string { return "" }
-func (*mirrorPort) QuietTaskTurn(context.Context, string, string) bool        { return false }
-func (p *mirrorPort) RepliedLately(ch, _, _ string) bool                      { return p.replied[ch] }
+func (*mirrorPort) IsMainOn(context.Context, string, string) bool { return true }
+func (p *mirrorPort) TaskOfConversation(context.Context, string, string) (string, string) {
+	return "", p.group
+}
+func (p *mirrorPort) ChannelsNow(ctx context.Context) ([]channel.View, error) {
+	return p.TextChannels(ctx), nil
+}
+func (*mirrorPort) MarkPushed(string, string, string)        {}
+func (*mirrorPort) PushedLately(string, string, string) bool { return false }
+
+func TestRapidGroupTaskCannotBecomeAPrivateCopy(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		p := &mirrorPort{items: []proto.Item{answerItem("answer", "Ready")}, channels: []string{channel.Feishu}}
+		group := rapid.Bool().Draw(t, "group destination")
+		if group {
+			p.group = channel.Feishu
+		}
+		if rapid.Bool().Draw(t, "unavailable") {
+			p.failOnce = channel.Feishu
+		}
+		channelpace.PushTold(t.Context(), p, "m", "s", "subject", "body", "ref", nil, nil)
+		channelpace.MirrorChecked(t.Context(), p, "m", "s", false)
+		if group && len(p.attempts) != 0 || !group && len(p.attempts) != 2 {
+			t.Fatalf("group=%v attempts=%v", group, p.attempts)
+		}
+	})
+}
+func (*mirrorPort) QuietTaskTurn(context.Context, string, string) bool { return false }
+func (p *mirrorPort) RepliedLately(ch, _, _ string) bool               { return p.replied[ch] }
 func (*mirrorPort) Session(context.Context, string, string) (proto.Session, bool) {
 	return proto.Session{}, true
 }

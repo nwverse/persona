@@ -15,6 +15,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/decisionbridge"
 	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	"github.com/nwverse/persona/server/internal/assistant/todo/visual"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -50,7 +53,7 @@ func (s *Service) todoDecisionRoutes() {
 			db.TodoDecisionRow
 			PhaseCompletedAt *time.Time `json:"phase_completed_at,omitempty"`
 		}
-		todo, hasTodo := s.todoNow(id)
+		todo, hasTodo := s.book().Now(id)
 		views := make([]decisionView, 0, len(list))
 		var earlierLabel string
 		for _, row := range list {
@@ -70,8 +73,8 @@ func (s *Service) todoDecisionRoutes() {
 	})
 
 	// POST /api/v1/todos/{id}/decisions: write one {question, choice, reason?, supersedes_id?, source?, ref?,
-	// owner_cancel_intent?, expected_version?}. A device writes manual (default), outcome, reported (concerns.go),
-	// or a full-device owner_cancel_intent decision; an extension (todos.write) writes outcomes only with optional ref.
+	// expected_version?}. A device writes manual (default), outcome or reported (concerns.go) decisions;
+	// an extension (todos.write) writes outcomes only with optional ref.
 	s.handleTodoAndTask("POST /api/v1/todos/{id}/decisions", assistantwire.RouteTaskRecordDecision, lifecycleapi.ServeTodoDecisionCreate(
 		todoWriter,
 		func(ctx context.Context, w http.ResponseWriter) (any, bool) {
@@ -86,18 +89,13 @@ func (s *Service) todoDecisionRoutes() {
 			}
 			return st, true
 		},
-		func(id string) bool { _, ok := s.todoNow(id); return ok },
+		func(id string) bool { _, ok := s.book().Now(id); return ok },
 		s.reportConcernRoute,
 		func() string { return "dec_" + randomHex(8) },
 		decisionNow,
 		decisionText,
 		func(ctx context.Context, store any, row db.TodoDecisionRow) (bool, error) {
 			return s.saveTodoDecision(ctx, store.(todoStore), row)
-		},
-		func(ctx context.Context, row db.TodoDecisionRow) {
-			s.bridgeTodoDecision(ctx, bridgeEventTodoDecisionCreated, row)
-			s.todoDecisionEvent(row)
-			s.decisionsChanged(ctx, row.TodoID, row.CreatedAt)
 		},
 		decisionErr,
 	))
@@ -132,7 +130,7 @@ func (s *Service) todoDecisionRoutes() {
 		s.decisionsChanged(r.Context(), id, updatedAt)
 		// PATCH updates an existing row via SetTodoDecisionSupersedes, so decisionInserted does not run.
 		if row != nil {
-			s.bridgeTodoDecision(r.Context(), bridgeEventTodoDecisionUpdated, *row)
+			s.dbridge.Decision(r.Context(), decisionbridge.Updated, *row)
 		}
 		apierr.WriteJSON(w, map[string]any{"decision": row})
 	})
@@ -164,7 +162,7 @@ func (s *Service) reportConcernRoute(w http.ResponseWriter, r *http.Request, id,
 	case err != nil:
 		apierr.Write(w, http.StatusInternalServerError, err)
 	default:
-		apierr.WriteJSON(w, map[string]any{"todo": t, "closed": closed})
+		apierr.WriteJSON(w, map[string]any{"todo": t.Told(r.Context(), s.taskRunLinks), "closed": closed})
 	}
 }
 
@@ -181,7 +179,7 @@ func (s *Service) decisionTodo(w http.ResponseWriter, r *http.Request) (todoStor
 		return nil, "", false
 	}
 	id := r.PathValue("id")
-	if _, ok := s.todoNow(id); !ok {
+	if _, ok := s.book().Now(id); !ok {
 		apierr.Write(w, http.StatusNotFound, errors.New("todo not found"))
 		return nil, "", false
 	}
@@ -202,10 +200,6 @@ func decisionErr(w http.ResponseWriter, err error) {
 // decisionRefMax bounds an extension's ref.
 const decisionRefMax = lifecycleapi.DecisionRefMax
 
-// ownerFindingDropRequest reports whether r is a validated non-extension owner-app
-// request allowed to mint owner-finding-drop provenance.
-func ownerFindingDropRequest(r *http.Request) bool { return lifecycleapi.OwnPersonFullDevice(r) }
-
 // decisionNow is now as Postgres keeps it (microseconds), so the order checks compare what was stored.
 func decisionNow() time.Time { return time.Now().UTC().Truncate(time.Microsecond) }
 
@@ -213,13 +207,13 @@ func decisionNow() time.Time { return time.Now().UTC().Truncate(time.Microsecond
 func decisionText(s string) string { return clip(strings.TrimSpace(s), decisionTextMax) }
 
 // bindInteractionTodo fixes an interaction to the todo its agent owns at creation, or restores its recorded binding.
-func (s *Service) bindInteractionTodo(ctx context.Context, ix proto.Interaction) proto.Interaction {
+func (s *Service) BindInteractionTodo(ctx context.Context, ix proto.Interaction) proto.Interaction {
 	recorder, _ := s.store().(interactionRecorder)
 	return askround.BindInteraction(ctx, recorder, ix, historyTimeout, func(ctx context.Context) (wireids.TodoID, error) {
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return "", err
 		}
-		return wireids.TodoID(s.activeTodoOf(ix.MachineID, ix.SessionID)), nil
+		return wireids.TodoID(s.ActiveTodoOf(ix.MachineID, ix.SessionID)), nil
 	}, s.logf)
 }
 
@@ -240,7 +234,7 @@ func (s *Service) recordCardTodoDecisions(ctx context.Context, ix proto.Interact
 	// End the bound owner wait and wake the supervisor first: this must not depend on the decision-row eligibility
 	// or on a configured decision store.
 	if todoID := string(ix.TodoID); todoID != "" && s.clearAskUserOwnerWait(ctx, ix, r) {
-		s.signal(superviseSignal{Todo: todoID, Kind: sigOwnerWords, Key: ownerwait.CardAnswerWakeKey(ix.ID),
+		s.signal(supervisequeue.Signal{Todo: todoID, Kind: supervisequeue.SigOwnerWords, Key: ownerwait.CardAnswerWakeKey(ix.ID),
 			Detail: "The owner answered the task's ask_user card."})
 	}
 	var last time.Time
@@ -304,7 +298,7 @@ func (s *Service) agentDecisionTool(ctx context.Context, machine, session, name 
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return "", errTodosUnavailable
 	}
-	t, ok := s.openTodoOfAgent(machine, session)
+	t, ok := s.book().ActiveTodo([2]string{machine, session})
 	if name == "todo_visual" {
 		return visual.AgentTool(ctx, st, t, ok, machine, session, args, now)
 	}
@@ -391,11 +385,7 @@ type agentDecisionView = assistantwire.TodoAgentDecisionView
 // decisionsChanged: the store bumped the todo's updated_at with its decisions; the kept todo follows, and the apps
 // refetch (they reload a todo's decisions when its updated_at moves).
 func (s *Service) decisionsChanged(ctx context.Context, todoID string, at time.Time) {
-	s.todos.mu.Lock()
-	if t, ok := s.todos.todos[todoID]; ok && at.After(t.UpdatedAt) {
-		t.UpdatedAt = at
-	}
-	s.todos.mu.Unlock()
+	s.book().DecisionChanged(todoID, at)
 	s.todosChanged(ctx)
 }
 
@@ -421,12 +411,12 @@ func (s *Service) renderTodoDecisionsContext(ctx context.Context, todoID string,
 	if history.Empty() {
 		return ""
 	}
-	todos := map[string]Todo{}
+	todos := map[string]todobook.Todo{}
 	agents := map[[2]string]string{}
 	for _, id := range ids {
-		if t, ok := s.todoNow(id); ok {
+		if t, ok := s.book().Now(id); ok {
 			todos[id] = t
-			for _, a := range t.Agents {
+			for _, a := range s.taskRunLinks(ctx, t.Agents) {
 				agents[[2]string{a.MachineID, a.SessionID}] = a.Title
 			}
 		}
@@ -489,7 +479,7 @@ func (s *Service) withTodoDecisionsForAgent(ctx context.Context, todoID, agent, 
 func (s *Service) observeRecoveryCard(ctx context.Context, ix proto.Interaction, status string, r proto.Resolution, last time.Time) {
 	if ix.TodoID == "" && (ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan || ix.Kind == proto.IxElicitation) {
 		if t, ok := s.taskOf(ctx, ix.MachineID, ix.SessionID); ok {
-			if at := taskRepositoryAgentLinkedAt(t, ix.MachineID, ix.SessionID); !at.IsZero() && !at.After(ix.CreatedAt) {
+			if at := todobook.TaskRepositoryAgentLinkedAt(t, ix.MachineID, ix.SessionID); !at.IsZero() && !at.After(ix.CreatedAt) {
 				ix.TodoID = wireids.TodoID(t.ID)
 			}
 		}

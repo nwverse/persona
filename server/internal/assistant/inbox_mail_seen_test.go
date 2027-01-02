@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -49,7 +50,7 @@ func (h *inboxHub) needsYouAndUnread() (needsYou, unread int) {
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
 	for _, it := range h.Service.inbox.look().Items() {
-		if it.Section() == StatusAction {
+		if it.Section() == record.StatusAction {
 			needsYou++
 		}
 		if it.Open() && !it.Read {
@@ -76,7 +77,7 @@ func TestInboxMailReadOnArrivalIsFiled(t *testing.T) {
 		t.Fatalf("first round: items for UIDs %v, want only the unread mail's", keysOf(items))
 	}
 	var kept map[string]uint32
-	if ok, err := st.Setting(context.Background(), inboxMailBaselinesKey, &kept); !ok || err != nil || kept["a1"] != 2 {
+	if ok, err := st.Setting(context.Background(), source.MailBaselinesKey, &kept); !ok || err != nil || kept["a1"] != 2 {
 		t.Fatalf("baseline stored: %v %v %v", kept, ok, err)
 	}
 	asked := len(model.asked())
@@ -95,7 +96,7 @@ func TestInboxMailReadOnArrivalIsFiled(t *testing.T) {
 	h.Service.inbox.Hold()
 	open, read, by, tier, status := it.Open(), it.Read, it.DoneBy, it.Tier, it.Section()
 	h.Service.inbox.Release()
-	if open || !read || by != "read" || tier != TierNoise || status == StatusAction || !st.saved(it.ID) {
+	if open || !read || by != "read" || tier != TierNoise || status == record.StatusAction || !st.saved(it.ID) {
 		t.Fatalf("the read code: open %v read %v done_by %q tier %q status %q saved %v", open, read, by, tier, status, st.saved(it.ID))
 	}
 	if n, u := h.needsYouAndUnread(); n != needsYou || u != unread {

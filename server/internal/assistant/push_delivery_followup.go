@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/notifygate"
 	"github.com/nwverse/persona/server/internal/assistant/notifylog"
@@ -24,15 +25,8 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// pushPageAlert pushes a watch page's alert, tagged as the card ledger's page_alert (views/pages_alert.go).
-func (s *Service) pushPageAlert(ctx context.Context, n Notification) {
-	s.push(withCard(ctx, cardPageAlert), n)
-}
-
 const (
-	// pushDeliveryFailedTool marks the manager's follow-up note sent to wake a conversation after a notify_user
-	// push finishes with zero accepted devices. Refused in turn, it leaves delivery without emitting another push.
-	pushDeliveryFailedTool = "push_delivery_failed"
+
 	// maxFeishuFallbackBodyRunes bounds the body summary included in a P0 Feishu bot fallback DM.
 	maxFeishuFallbackBodyRunes = 400
 	// maxFollowupBodyExcerptRunes bounds the notification excerpt included in a conversation follow-up note.
@@ -120,10 +114,10 @@ func (s *Service) processNotificationDeliveryFailure(ctx context.Context, id ass
 		FallbackFailed: wakeRec.FallbackStatus == assistantwire.PushFallbackFailed,
 		FallbackReason: strings.TrimSpace(wakeRec.FallbackReason),
 	})
-	s.relayOrQueueOn(ctx, string(wakeRec.MachineID), string(wakeRec.SessionID), relayMsg{
+	s.relayOrQueueOn(ctx, string(wakeRec.MachineID), string(wakeRec.SessionID), relay.Message{
 		From:      string(wakeRec.ID),
 		FromTitle: "Persona",
-		Tool:      pushDeliveryFailedTool,
+		Tool:      relay.PushDeliveryFailedTool,
 		Text:      text,
 		OnceID:    "pushfail:" + string(wakeRec.ID),
 		At:        time.Now().UTC(),
@@ -134,6 +128,9 @@ func (s *Service) runP0FeishuFallback(ctx context.Context, rec assistantwire.Not
 	if s.notificationFeishuCopied(string(rec.ID)) {
 		s.logf("assistant: P0 Feishu fallback skipped duplicate send for %s (already copied to Feishu)", rec.ID)
 		return assistantwire.PushFallbackSent, ""
+	}
+	if _, ok := s.pluginChannel(ctx, channel.Feishu); ok {
+		return assistantwire.PushFallbackNotConfigured, ""
 	}
 	if s.larkAbsent() {
 		return assistantwire.PushFallbackNotConfigured, ""
@@ -272,7 +269,7 @@ func (s *Service) maybeExternalReceipt(ctx context.Context, machine, session str
 	if running {
 		return
 	}
-	st, ok := s.store().(outboundreceipt.Store)
+	st, ok := outboundreceipt.StoreOf(s.store())
 	if !ok {
 		return
 	}

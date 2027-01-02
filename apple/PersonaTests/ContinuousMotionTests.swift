@@ -7,9 +7,9 @@ import Testing
 /// has the loop fails too: take it out rather than leave a stale line. Reads the sources, like `HoldSourceTests`.
 struct ContinuousMotionTests {
     private static let apple = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-    /// The app targets; `Packages/` (BeautifulUI) is a library with its own rules.
+    /// The app targets and their shared design sources. BeautifulUI has its own rules.
     private static let dirs = ["Persona", "Modules", "PersonaWatch", "PersonaWidgets", "PersonaWatchWidgets", "LiveActivity",
-                               "Shared", "Vision", "PersonaVisionWidgets", "PersonaLink"]
+                               "Shared", "Vision", "PersonaVisionWidgets", "PersonaLink", "Packages/PersonaDesign/Sources"]
     private static let loop = try! NSRegularExpression(
         pattern: #"repeatForever|TimelineView\(\.animation|phaseAnimator|repeatCount = \.infinity|startAnimating\(\)"#)
 
@@ -33,8 +33,8 @@ struct ContinuousMotionTests {
         "Persona/Views/Assistant/PersonaFaceMotion.swift": Entry(count: 1, why: "The built-in persona thinking, working or needing you in the render server", stillIn: "Persona/Views/Assistant/AssistantAvatar.swift"),
         "Shared/Design/PersonaFace.swift": Entry(count: 1, why: "The built-in persona's blink", stillIn: "Persona/Views/Assistant/AssistantAvatar.swift"),
         "Persona/Persona/PersonaViews.swift": Entry(count: 1, why: "A downloaded persona's frames for its state", stillIn: "Persona/Persona/PersonaViews.swift"),
-        "Persona/Views/Assistant/AssistantView.swift": Entry(count: 1, why: "The assistant thinking (typing dots)", stillIn: "Persona/Views/Assistant/AssistantView.swift"),
-        "Persona/Views/Chat/ChatView.swift": Entry(count: 1, why: "A chat loading (skeleton)", stillIn: "Persona/Views/Chat/ChatView.swift"),
+        "Persona/Views/Assistant/AssistantHomeViews.swift": Entry(count: 1, why: "The assistant thinking (typing dots)", stillIn: "Persona/Views/Assistant/AssistantHomeViews.swift"),
+        "Persona/Views/Chat/ChatTranscriptScroll.swift": Entry(count: 1, why: "A chat loading (skeleton)", stillIn: "Persona/Views/Chat/ChatTranscriptScroll.swift"),
         "Persona/Views/Chat/ImagePager.swift": Entry(count: 1, why: "An image loading (the system spinner)", stillIn: nil),
         "PersonaWatch/WatchPetView.swift": Entry(count: 1, why: "The Milk Frog's page on the watch", stillIn: "PersonaWatch/WatchPetView.swift"),
         "Persona/DesignSystem/ShellComponents.swift": Entry(count: 1, why: "iPhone Duo's tab bar: the lens gliding to a newly chosen item, for its 0.65 s, then paused", stillIn: "Persona/DesignSystem/ShellComponents.swift"),

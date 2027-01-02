@@ -108,7 +108,7 @@ func (c *Component) storedOn(ctx context.Context) func(machine, name string) boo
 // localNodeAnnounced says whether machine's connected node runs local launchers. A node that does not would ignore
 // Local and start it as a gateway launcher with no gateway. Offline and unknown count as no.
 func (c *Component) localNodeAnnounced(machine string) bool {
-	nodes, ok := c.host.PhysicalDeviceLayer().(interface {
+	nodes, ok := c.physicalDeviceLayer().(interface {
 		NodeAnnounced(id, capability string) bool
 	})
 	return ok && nodes.NodeAnnounced(machine, nodeproto.LocalLaunchers)
@@ -117,7 +117,7 @@ func (c *Component) localNodeAnnounced(machine string) bool {
 // localNodeOutdated: machine's node is connected and does not run local launchers. An offline one is not called old:
 // what it runs is known when it is back, and asked again before anything starts there.
 func (c *Component) localNodeOutdated(machine string) bool {
-	nodes := c.host.PhysicalDeviceLayer()
+	nodes := c.physicalDeviceLayer()
 	if nodes == nil {
 		return false
 	}
@@ -183,7 +183,7 @@ func (in LauncherInput) checkLocal() error {
 	// Auth "api_key" is the default an app sends with every edit; it names nothing.
 	if strings.TrimSpace(in.BaseURL) != "" || keyGiven(in.APIKey) || keyGiven(in.APIKeyReference) || in.Auth != "" && in.Auth != "api_key" ||
 		given(in.MachineKeys) || given(in.MachineKeyReferences) || text(in.Headers) || text(in.Proxy) || text(in.NoProxy) ||
-		text(in.RemoteBaseURL) || given(in.MachineBaseURLs) || text(in.ViaMachine) || in.Preset != "" {
+		text(in.RemoteBaseURL) || given(in.MachineBaseURLs) || (in.HubRelay != nil && func(m proto.HubRelayMode) bool { return m != "" && m != proto.HubRelayOff }(proto.HubRelayMode(strings.TrimSpace(string(*in.HubRelay))))) || (in.HubRelayMachines != nil && len(*in.HubRelayMachines) > 0) || text(in.ViaMachine) || in.Preset != "" {
 		return i18n.Err("assistant-models_launchers.err_local_gateway")
 	}
 	if in.OwnService != nil && *in.OwnService != proto.OwnServiceUse {

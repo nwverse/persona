@@ -4,9 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/db/todohistory"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/db/todohistory"
 )
 
 type syntheticEvent struct {

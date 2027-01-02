@@ -9,10 +9,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance"
-	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance/provenancestore"
+	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistant/spaceborrow"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -70,13 +70,14 @@ type PreferencesHost interface {
 }
 
 type Preferences struct {
-	journal     Journal
-	store       Store
-	host        PreferencesHost
-	evidence    bool
-	evidenceGen func(context.Context, string) (preferenceEvidenceResult, error)
-	progressKey string
-	scope       string
+	journal       Journal
+	store         Store
+	host          PreferencesHost
+	evidence      bool
+	evidenceGen   func(context.Context, string) (preferenceEvidenceResult, error)
+	progressKey   string
+	scope         string
+	autoMemoryOff func(context.Context) bool
 }
 
 func PreferencesOn(store Store, host PreferencesHost) Preferences {
@@ -102,6 +103,10 @@ func (p Preferences) key() string {
 		return ProgressKey
 	}
 	return p.progressKey
+}
+
+func (p Preferences) automaticMemoryDisabled(ctx context.Context) bool {
+	return p.autoMemoryOff != nil && p.autoMemoryOff(ctx)
 }
 
 func (p Preferences) Run(ctx context.Context, machine, session, cwd, assistant string) {
@@ -145,6 +150,9 @@ func (p Preferences) Run(ctx context.Context, machine, session, cwd, assistant s
 		wait(assistantwire.MemoryDreamReasonNoInput, time.Time{})
 		return
 	}
+	if p.automaticMemoryDisabled(ctx) {
+		return
+	}
 	snapshot, err := p.host.Memory(ctx, machine, cwd)
 	if err != nil {
 		wait(assistantwire.MemoryDreamReasonMemory, time.Time{})
@@ -185,6 +193,10 @@ func (p Preferences) Run(ctx context.Context, machine, session, cwd, assistant s
 		return
 	}
 	wait(assistantwire.MemoryDreamReasonDailyLimit, progress.CheckedAt.Add(Interval))
+	if p.automaticMemoryDisabled(ctx) {
+		finish(assistantwire.MemoryDreamStateFailed, assistantwire.MemoryDreamReasonInterrupted)
+		return
+	}
 	var body string
 	var evidenceIDs []string
 	if p.evidence {
@@ -254,6 +266,10 @@ func (p Preferences) Run(ctx context.Context, machine, session, cwd, assistant s
 	var provenanceErr error
 	blocked := false
 	lockErr := provenance.WithArtifactLock(pStore, dreamArtifactID(machine, change.Cwd), func() error {
+		if p.automaticMemoryDisabled(ctx) {
+			state = Missing
+			return nil
+		}
 		if hasProv {
 			if berr := ensureDreamBaselineLocked(ctx, pStore, machine, session, change); berr != nil {
 				p.host.Log("memory dreaming: seed baseline provenance: %v", berr)
@@ -454,7 +470,7 @@ func isOwnerPinnedDreamLocked(ctx context.Context, pStore provenance.Store, mach
 		return false, nil
 	}
 	latest, err := pStore.LatestArtifactProvenanceVersion(ctx, dreamArtifactID(machine, cwd))
-	if errors.Is(err, db.ErrArtifactProvenanceNotFound) {
+	if errors.Is(err, provenancestore.ErrArtifactProvenanceNotFound) {
 		return false, nil
 	}
 	if err != nil {
@@ -476,7 +492,7 @@ func ensureDreamBaselineLocked(ctx context.Context, pStore provenance.Store, mac
 	if err == nil {
 		return nil
 	}
-	if !errors.Is(err, db.ErrArtifactProvenanceNotFound) {
+	if !errors.Is(err, provenancestore.ErrArtifactProvenanceNotFound) {
 		return err
 	}
 	req := provenance.NewWriteRequest(
@@ -492,10 +508,10 @@ func ensureDreamBaselineLocked(ctx context.Context, pStore provenance.Store, mac
 
 func recordDreamProvenanceDedupLocked(ctx context.Context, pStore provenance.Store, req provenance.WriteRequest, runID assistantwire.MemoryDreamOperationID, content string) error {
 	latest, err := pStore.LatestArtifactProvenanceVersion(ctx, req.ArtifactID())
-	if err == nil && latest.LineageID == assistantwire.ProvenanceLineageID(runID) && latest.ContentDigest == db.ArtifactContentDigest(content) {
+	if err == nil && latest.LineageID == assistantwire.ProvenanceLineageID(runID) && latest.ContentDigest == provenancestore.ArtifactContentDigest(content) {
 		return nil
 	}
-	if err != nil && !errors.Is(err, db.ErrArtifactProvenanceNotFound) {
+	if err != nil && !errors.Is(err, provenancestore.ErrArtifactProvenanceNotFound) {
 		return err
 	}
 	_, err = provenance.RecordVersionLocked(ctx, pStore, req)

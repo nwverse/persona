@@ -85,6 +85,9 @@ nonisolated enum CallWindowMode: Equatable, Sendable {
         hiding?.cancel()
         hiding = nil
         let w = window ?? make(scene, over: shell)
+        if w.overrideUserInterfaceStyle != shell.overrideUserInterfaceStyle {
+            w.overrideUserInterfaceStyle = shell.overrideUserInterfaceStyle
+        }
         let wasHidden = w.isHidden
         w.mode = mode
         w.barRect = state.barFrame
@@ -320,11 +323,11 @@ final class CallWindowHost: UIHostingController<CallWindowRoot> {
     private var passing: Bool { mode() == .bar || mode() == .none }
 
     override var preferredStatusBarStyle: UIStatusBarStyle {
-        passing ? (under?.preferredStatusBarStyle ?? .default) : .default
+        passing ? ToastWindowStatusBar.resolvedStatusBarStyle(in: shell()) : .default
     }
 
     override var prefersStatusBarHidden: Bool {
-        passing ? (under?.prefersStatusBarHidden ?? false) : false
+        passing ? ToastWindowStatusBar.shouldHideStatusBar(in: shell()) : false
     }
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {

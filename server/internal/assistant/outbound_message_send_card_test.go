@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,6 +20,7 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -57,10 +61,10 @@ func TestFirstTurnMessageSendKeepsItsStartsCard(t *testing.T) {
 	h, st, _, _ := outboundTestHub(t)
 	styleFleet(h.Service, "server")
 	ctx, yes, tc := context.Background(), true, h.Service.tonecards()
-	if err := st.PutSetting(ctx, outboundIdentityKey, "user"); err != nil {
+	if err := st.PutSetting(ctx, standing.IdentityKey, "user"); err != nil {
 		t.Fatal(err)
 	}
-	for i, origin := range []string{OriginLarkAgent, OriginExtension, OriginUser} {
+	for i, origin := range []string{conversationhistory.OriginLarkAgent, conversationhistory.OriginExtension, conversationhistory.OriginUser} {
 		started, err := h.Service.Start(ctx, StartParams{Text: "Hello", Origin: origin})
 		if err != nil {
 			t.Fatal(err)
@@ -69,7 +73,7 @@ func TestFirstTurnMessageSendKeepsItsStartsCard(t *testing.T) {
 		if _, err := h.Service.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes})}); err != nil {
 			t.Fatal(err)
 		}
-		want := map[bool]proto.ToneCardID{true: "tc_00000000000000b1", false: "tc_00000000000000b2"}[origin == OriginUser]
+		want := map[bool]proto.ToneCardID{true: "tc_00000000000000b1", false: "tc_00000000000000b2"}[origin == conversationhistory.OriginUser]
 		if res := <-done; res.err != nil || len(st.audit) != i+1 || st.audit[i].ToneCard != want || st.audit[i].ToneCardVersion != 1 {
 			t.Fatalf("%s: %v %+v", origin, res.err, st.audit)
 		}
@@ -78,14 +82,14 @@ func TestFirstTurnMessageSendKeepsItsStartsCard(t *testing.T) {
 	h.f.mu.Lock()
 	h.f.onAssistantSend = func(_ *fakeHub, p map[string]any) { id, _ := p["new_session_id"].(string); early = tc.Spoken(id) }
 	h.f.mu.Unlock()
-	if _, err := h.Service.Start(ctx, StartParams{Text: "Hello", Origin: OriginExtension, NewSessionID: "s_chosen"}); err != nil ||
+	if _, err := h.Service.Start(ctx, StartParams{Text: "Hello", Origin: conversationhistory.OriginExtension, NewSessionID: "s_chosen"}); err != nil ||
 		early != (proto.ToneCardRef{ID: "tc_00000000000000b2", Version: 1}) || tc.Spoken("s_chosen") != early {
 		t.Fatalf("a chosen id's card before the start returned: %v %+v", err, early)
 	}
 	h.f.mu.Lock()
 	h.f.failAssistant = errors.New("the launcher is missing")
 	h.f.mu.Unlock()
-	if _, err := h.Service.Start(ctx, StartParams{Text: "Hello", Origin: OriginExtension, NewSessionID: "s_failed"}); err == nil ||
+	if _, err := h.Service.Start(ctx, StartParams{Text: "Hello", Origin: conversationhistory.OriginExtension, NewSessionID: "s_failed"}); err == nil ||
 		early != (proto.ToneCardRef{ID: "tc_00000000000000b2", Version: 1}) || tc.Spoken("s_failed") != (proto.ToneCardRef{}) {
 		t.Fatalf("a failed start kept its card: %v %+v", err, tc.Spoken("s_failed"))
 	}
@@ -136,9 +140,10 @@ func TestMessageSendCardSetsEditableTextAndSendsEditedBodyWithAudit(t *testing.T
 		h, st, _, _ := outboundTestHub(t)
 		setSettings(t, h.Service, func(v *Settings) {
 			m := proto.OutboundVoiceGateModeStrict
-			v.Main, v.MainMachineID, v.MachineID, v.OutboundVoiceGate = "s_main", "server", "server", &m
+			v.Main, v.MainMachineID, v.MachineID = "s_main", "server", "server"
+			v.OutboundVoice.SetMode(m)
 		})
-		if err := st.PutSetting(context.Background(), outboundIdentityKey, "user"); err != nil {
+		if err := st.PutSetting(context.Background(), standing.IdentityKey, "user"); err != nil {
 			t.Fatal(err)
 		}
 		h.Service.tonecards().Spoke("s_main", proto.ToneCardRef{ID: "tc_00000000000000e1", Version: 2}) // the card its prompt carried (#28985)
@@ -291,8 +296,8 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 		if !strings.HasPrefix(cleaned, "Stop now ") || !strings.HasSuffix(cleaned, "…") {
 			t.Fatalf("sanitizeOwnerDenyNote unexpected shape: %q", cleaned[:min(len(cleaned), 40)])
 		}
-		if got := utf8.RuneCountInString(cleaned); got > clarifyQuestionRunes {
-			t.Fatalf("sanitizeOwnerDenyNote rune count = %d, want <= %d", got, clarifyQuestionRunes)
+		if got := utf8.RuneCountInString(cleaned); got > cardpolicy.ClarifyQuestionRunes {
+			t.Fatalf("sanitizeOwnerDenyNote rune count = %d, want <= %d", got, cardpolicy.ClarifyQuestionRunes)
 		}
 		if got := sanitizeOwnerDenyNote("\x1b[31m\u202e\x00 \r\n\t"); got != "" {
 			t.Fatalf("control-only note = %q, want empty", got)
@@ -727,7 +732,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		}
 
 		// Owner clicks "Have a question".
-		if err := clarifyFlow.ClarifyAt(resolvePortFor(h.Service), context.Background(), card.ID, "Did staging checks pass?", "owner-q-send-1", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(h.Service), context.Background(), card.ID, "Did staging checks pass?", "owner-q-send-1", nil, nil); err != nil {
 			t.Fatalf("clarify failed: %v", err)
 		}
 		select {
@@ -777,7 +782,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		if !ok || !card.CanClarify {
 			t.Fatalf("missing clarifiable card: %+v", card)
 		}
-		if err := clarifyFlow.ClarifyAt(resolvePortFor(h.Service), context.Background(), card.ID, "Wait, which release is this?", "owner-q-send-2", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(h.Service), context.Background(), card.ID, "Wait, which release is this?", "owner-q-send-2", nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -819,7 +824,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		if !ok || !card.CanClarify {
 			t.Fatalf("missing clarifiable card: %+v", card)
 		}
-		if err := clarifyFlow.ClarifyAt(resolvePortFor(h.Service), context.Background(), card.ID, "Sending as bot?", "owner-q-send-3", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(h.Service), context.Background(), card.ID, "Sending as bot?", "owner-q-send-3", nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -830,7 +835,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("tool did not release on clarify")
 		}
-		if err := st.PutSetting(context.Background(), outboundIdentityKey, "user"); err != nil {
+		if err := st.PutSetting(context.Background(), standing.IdentityKey, "user"); err != nil {
 			t.Fatal(err)
 		}
 		h.f.setSessions("server", proto.Session{MachineID: "server", SessionID: "s1", Assistant: true, Agent: "claude", Status: proto.StatusIdle})
@@ -869,7 +874,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		if !ok || !card.CanClarify {
 			t.Fatalf("missing clarifiable card: %+v", card)
 		}
-		// Let approvalInitialWait elapse so clarifyFlow.DetachPreparedGen releases the turn.
+		// Let approvalInitialWait elapse so (approvaldurable.ClarifyFlow{}).DetachPreparedGen releases the turn.
 		select {
 		case res := <-done:
 			if res.err != nil || !strings.HasPrefix(res.out, approvalops.WaitingText+" ") || !strings.Contains(res.out, card.ID) {
@@ -1104,7 +1109,7 @@ func TestMessageSendStructuredBriefVoiceGate(t *testing.T) {
 		if out, err := h.Service.runTool(context.Background(), "server", "s1", "message_send", json.RawMessage(raw)); err != nil || out != `{"sent":true}` || len(c.got) != 1 {
 			t.Fatalf("default off standing grant blocked: out=%q err=%v got=%+v", out, err, c.got)
 		}
-		_ = st.PutSetting(context.Background(), outboundIdentityKey, "user")
+		_ = st.PutSetting(context.Background(), standing.IdentityKey, "user")
 		cardOff, doneOff := startMessageSendCard(t, h.Service, "server", "s1", `{"channel":"larkcli","target":"oc_example_group","text":"要不我先帮你改一下文档。","idempotency_key":"brief-off-card"}`) // i18n-ignore: test fixture
 		if cardOff.LintReport != nil || cardOff.DraftSHA256 == "" || cardOff.EditableText != "要不我先帮你改一下文档。" {                                                                                // i18n-ignore: test fixture
 			t.Fatalf("default off card mutated or linted: %+v", cardOff)
@@ -1112,7 +1117,7 @@ func TestMessageSendStructuredBriefVoiceGate(t *testing.T) {
 		no, yes := false, true
 		_, _ = h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: cardOff.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
 		<-doneOff
-		setSettings(t, h.Service, func(v *Settings) { m := proto.OutboundVoiceGateModeAdvisory; v.OutboundVoiceGate = &m })
+		setSettings(t, h.Service, func(v *Settings) { v.OutboundVoice.SetMode(proto.OutboundVoiceGateModeAdvisory) })
 		cardAdv, doneAdv := startMessageSendCard(t, h.Service, "server", "s1", `{"channel":"larkcli","target":"oc_example_group","text":"要不我先帮你改一下文档。","idempotency_key":"brief-adv-card"}`) // i18n-ignore: test fixture
 		if cardAdv.LintReport == nil || len(cardAdv.LintReport.HardBlocks) != 0 || len(cardAdv.LintReport.SoftHints) == 0 {
 			t.Fatalf("advisory card must downgrade hard blocks to soft hints: %+v", cardAdv.LintReport)
@@ -1130,7 +1135,7 @@ func TestMessageSendStructuredBriefVoiceGate(t *testing.T) {
 
 	t.Run("source_facts polarity flip blocks standing grant and re-lints edits", func(t *testing.T) {
 		h, st, c, _ := outboundTestHub(t)
-		setSettings(t, h.Service, func(v *Settings) { m := proto.OutboundVoiceGateModeStrict; v.OutboundVoiceGate = &m })
+		setSettings(t, h.Service, func(v *Settings) { v.OutboundVoice.SetMode(proto.OutboundVoiceGateModeStrict) })
 		putMessageGrant(t, st, "assistant_message")
 		raw := `{"channel":"larkcli","target":"oc_example_group","text":"deviceModel 存的是设备型号和电话号码","idempotency_key":"brief-pol-1","msg_type":"reply","source_facts":["deviceModel 存的是设备型号，不是电话号码"]}` // i18n-ignore: test fixture
 		card, done := startMessageSendCard(t, h.Service, "server", "s1", raw)
@@ -1158,8 +1163,8 @@ func TestMessageSendStructuredBriefVoiceGate(t *testing.T) {
 
 	t.Run("notify ask-tail and allow_long wired on user card", func(t *testing.T) {
 		h, st, _, _ := outboundTestHub(t)
-		setSettings(t, h.Service, func(v *Settings) { m := proto.OutboundVoiceGateModeStrict; v.OutboundVoiceGate = &m })
-		_ = st.PutSetting(context.Background(), outboundIdentityKey, "user")
+		setSettings(t, h.Service, func(v *Settings) { v.OutboundVoice.SetMode(proto.OutboundVoiceGateModeStrict) })
+		_ = st.PutSetting(context.Background(), standing.IdentityKey, "user")
 		card, done := startMessageSendCard(t, h.Service, "server", "s1",
 			`{"channel":"larkcli","target":"oc_example_group","text":"发布完成了，你看下行吗？","idempotency_key":"brief-notify","msg_type":"notify"}`) // i18n-ignore: test fixture
 		if card.LintReport == nil || len(card.LintReport.SoftHints) == 0 || card.LintReport.SoftHints[0].Code != proto.VoiceLintSoftHintCodeNOTIFYASKTAIL {

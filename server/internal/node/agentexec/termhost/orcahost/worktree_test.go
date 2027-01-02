@@ -12,21 +12,19 @@ import (
 
 // The source already has a free local branch. The fake runtime observes the two ways
 // a folder project can be recognized, before worktree.create or from its reply.
-type folderCheckoutLocal struct{ testLocal }
-
-func (*folderCheckoutLocal) Git(context.Context, string, ...string) (string, error) {
-	return "", nil
-}
-
-func (*folderCheckoutLocal) AddWorktree(context.Context, string, ...string) (string, error) {
-	return "", nil
+func newFolderCheckoutHost(metaPath string) *Host {
+	local := &testLocal{}
+	h := New(&orcart.Client{MetaPath: metaPath}, local, local)
+	h.gitFn = func(context.Context, string, ...string) (string, error) { return "", nil }
+	h.addWorktreeFn = func(context.Context, string, ...string) (string, error) { return "", nil }
+	return h
 }
 
 func TestFolderProjectAttachesToTheOriginalInstance(t *testing.T) {
 	for _, kind := range []string{"folder", "git"} {
 		t.Run(kind, func(t *testing.T) {
 			f := orcarttest.New(t)
-			h := New(&orcart.Client{MetaPath: f.MetaPath}, &folderCheckoutLocal{})
+			h := newFolderCheckoutHost(f.MetaPath)
 			src := orcarttest.Worktree("app::/app", "/app", "main")
 			path := filepath.Join(t.TempDir(), "review")
 			instance := func(id, path, key string) orcarttest.Params {

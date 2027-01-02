@@ -16,10 +16,12 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -286,7 +288,7 @@ func TestNorthStarBriefingOpensWithIt(t *testing.T) {
 	ctx := context.Background()
 	s, database, _ := northStarDB(t)
 	loc := shanghai(t)
-	setSettings(t, s, func(v *Settings) { v.Timezone = "Asia/Shanghai" })
+	setSettings(t, s, func(v *Settings) { v.Zone = timezone.Named("Asia/Shanghai") })
 	midnight := time.Date(2026, 11, 11, 0, 0, 0, 0, loc)
 	now := midnight.Add(9 * time.Hour)
 	mustDo(t, database.PutSetting(ctx, northstar.RecordingStartKey, northstar.RecordingStart{At: midnight.Add(-48 * time.Hour), Build: "b1"}))
@@ -383,7 +385,7 @@ func TestGoldenNorthStarBriefFacts(t *testing.T) {
 func TestNorthStarCommandReadsReadOnly(t *testing.T) {
 	ctx := context.Background()
 	s, _, dsn := northStarDB(t)
-	setSettings(t, s, func(v *Settings) { v.Timezone = "Asia/Shanghai" })
+	setSettings(t, s, func(v *Settings) { v.Zone = timezone.Named("Asia/Shanghai") })
 	loc := shanghai(t)
 	hubURL := newMigratedDatabase(t, db.HubSet)
 	hubDB, err := db.Open(ctx, hubURL, db.HubSet)
@@ -659,7 +661,7 @@ func TestNorthStarProactiveSyncReadAndOmission(t *testing.T) {
 		"fresh": asOf.Add(-time.Hour), "old": asOf.Add(-48 * time.Hour),
 	}}))
 	st := s.store().(northstar.ReadoutStore)
-	ns, err := northstar.ReadQuery(ctx, st, northstar.ReadoutQuery{Since: dayStart(asOf), Until: asOf, Loc: loc, SyncAt: asOf})
+	ns, err := northstar.ReadQuery(ctx, st, northstar.ReadoutQuery{Since: feedwindow.DayStart(asOf), Until: asOf, Loc: loc, SyncAt: asOf})
 	mustDo(t, err)
 	ps := ns.ProactiveSync
 	if ps == nil {
@@ -672,7 +674,7 @@ func TestNorthStarProactiveSyncReadAndOmission(t *testing.T) {
 		t.Fatalf("rate = %v, want 1", ps.Rate)
 	}
 
-	omitted, err := northstar.ReadQuery(ctx, st, northstar.ReadoutQuery{Since: dayStart(asOf), Until: asOf, Loc: loc})
+	omitted, err := northstar.ReadQuery(ctx, st, northstar.ReadoutQuery{Since: feedwindow.DayStart(asOf), Until: asOf, Loc: loc})
 	mustDo(t, err)
 	if omitted.ProactiveSync != nil {
 		t.Fatalf("zero SyncAt must omit ProactiveSync, got %+v", omitted.ProactiveSync)

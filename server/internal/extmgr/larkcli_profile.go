@@ -9,7 +9,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/cliwire"
-
 	"github.com/nwverse/persona/server/internal/connector"
 )
 
@@ -316,6 +315,7 @@ func (h *Manager) newLarkCLIConnector(profile string) cliport.Connector {
 		}
 	}
 	lc.SetStateStore(h.store)
+	lc.SetInboxSuccessor(h.successorRule().InboxSuccessor(cliwire.ConnectorID, h.successorRuntime(), &h.feeds))
 	lc.SetInboxSource(h.cfg.Lark.Prefer, func(ctx context.Context) bool {
 		gateway := h.connectors.Get(connector.Lark)
 		if gateway == nil {
@@ -447,8 +447,8 @@ func (h *Manager) larkCLIView(ctx context.Context, botAppID string, fromExtensio
 	appID := ""
 	cli := h.cfg.Lark.CLI
 	r := cliport.NewRunner(cliwire.Config{Bin: cli.Bin, Profile: profile, Timeout: 5 * time.Second, ResolveProfile: h.larkCLIExecutionProfile})
-	if auth, err := r.AuthStatus(ctx); err == nil {
-		appID = auth.AppID
+	if id, err := r.AppID(ctx); err == nil {
+		appID = id
 	}
 	profiles, err := r.Profiles(ctx)
 	if err != nil {

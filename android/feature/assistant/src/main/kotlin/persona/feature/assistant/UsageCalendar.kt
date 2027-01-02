@@ -37,6 +37,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import persona.core.contracts.Machine
 import persona.core.contracts.api.*
+import persona.core.data.ProjectionAdapters
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.navigation.Navigator
@@ -290,12 +291,26 @@ internal fun UsageCalendarDestination(navigator: Navigator) {
     val host = LocalAssistantHost.current
     val choice by AssistantManagerChoice.current.collectAsStateWithLifecycle()
     val management = remember(host?.management, choice.shown) { host?.management?.forManager(choice.shown) }
-    key(management) { UsageCalendarPage(management?.usageHistory, navigator::back) }
+    val letterActions = rememberUsageAnnualReviewLetterActions(host, navigator)
+    key(management) {
+        UsageCalendarPage(
+            api = management?.usageHistory,
+            onBack = navigator::back,
+            scopeKey = "${choice.hubId}:${choice.shown}",
+            letterActions = letterActions,
+        )
+    }
 }
 
 /** The full usage page. It reads on every resumed appearance and offers pull-to-refresh, never a timer. */
 @Composable
-internal fun UsageCalendarPage(api: UsageHistoryApi?, onBack: () -> Unit, listState: LazyListState = rememberLazyListState()) {
+internal fun UsageCalendarPage(
+    api: UsageHistoryApi?,
+    onBack: () -> Unit,
+    listState: LazyListState = rememberLazyListState(),
+    scopeKey: String = "",
+    letterActions: AnnualReviewLetterActions? = null,
+) {
     if (api == null) {
         JListPage(title = stringResource(R.string.assistant_usage_title), onBack = onBack) {
             item("unavailable") {
@@ -306,8 +321,10 @@ internal fun UsageCalendarPage(api: UsageHistoryApi?, onBack: () -> Unit, listSt
     }
     val model = remember(api) { UsageCalendarModel(api) }
     val projectsModel = remember(api) { UsageProjectsModel(api) }
+    val annualReviewModel = remember(api, scopeKey) { AnnualReviewModel(api = api, scopeKey = scopeKey) }
     val state by model.state.collectAsStateWithLifecycle()
     val projectsState by projectsModel.state.collectAsStateWithLifecycle()
+    val annualReviewState by annualReviewModel.state.collectAsStateWithLifecycle()
     val lifecycle = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     var range by rememberSaveable { mutableStateOf(USAGE_PROJECT_DEFAULT_RANGE) }
@@ -318,11 +335,12 @@ internal fun UsageCalendarPage(api: UsageHistoryApi?, onBack: () -> Unit, listSt
             projects?.ranges?.asSequence()?.flatMap { it.projects.asSequence() }?.firstOrNull { it.key == key }
         }
     }
-    LaunchedEffect(model, projectsModel, lifecycle) {
+    LaunchedEffect(model, projectsModel, annualReviewModel, lifecycle) {
         lifecycle.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             coroutineScope {
                 launch { model.loadDetails() }
                 launch { projectsModel.loadProjects() }
+                launch { annualReviewModel.loadForUsageBanner() }
             }
         }
     }
@@ -355,12 +373,22 @@ internal fun UsageCalendarPage(api: UsageHistoryApi?, onBack: () -> Unit, listSt
                 coroutineScope {
                     launch { model.loadDetails() }
                     launch { projectsModel.loadProjects() }
+                    launch { annualReviewModel.loadForUsageBanner() }
                 }
             }
         }) {
         if (state.failure) item("failure") {
             JNotice(stringResource(R.string.assistant_usage_read_failed), status = Status.NeedsYou,
                 actionLabel = stringResource(R.string.assistant_usage_retry), onAction = { scope.launch { model.loadDetails() } })
+        }
+        annualReviewState.review?.takeIf { annualReviewState.canReenter }?.let { review ->
+            item("annual-review-banner") {
+                AnnualReviewReentryBanner(
+                    review = review,
+                    onOpen = { annualReviewModel.open() },
+                    modifier = Modifier.padding(bottom = Tokens.Space.m),
+                )
+            }
         }
         if (days == null && state.loading) item("loading") { JLoading() }
         if (days != null) {
@@ -420,6 +448,26 @@ internal fun UsageCalendarPage(api: UsageHistoryApi?, onBack: () -> Unit, listSt
             }
         }
     }
+    val annualReview = annualReviewState.review
+    if (annualReviewState.visible && annualReview != null) {
+        AnnualReviewSheet(
+            review = annualReview,
+            sending = annualReviewState.sending,
+            sendError = annualReviewState.sendError,
+            onDismiss = { annualReviewModel.dismiss(letterActions?.seenScope ?: scope) },
+            onSendLetter = letterActions?.let { actions ->
+                { prompt ->
+                    annualReviewModel.sendLetter(
+                        prompt = prompt,
+                        seenScope = actions.seenScope,
+                        startConversation = actions.startConversation,
+                        sendMessage = actions.sendMessage,
+                        onOpened = actions.onOpened,
+                    )
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -474,7 +522,11 @@ internal fun usageZone(raw: String): ZoneId = raw.takeIf { it.isNotBlank() }
     ?: ZoneId.systemDefault()
 
 @Composable
-internal fun compactTokens(value: Long): String = persona.core.contracts.TokenFormat.count(value)
+internal fun compactTokens(value: Long): String {
+    val label = persona.core.contracts.TokenFormat.count(value)
+    if (ProjectionAdapters.enabled) ProjectionAdapters.tokenCount(value, label)
+    return label
+}
 
 @Composable
 private fun formatDay(date: String, zone: ZoneId, full: Boolean = true): String {

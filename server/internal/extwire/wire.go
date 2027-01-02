@@ -107,12 +107,19 @@ var Routes = []string{
 	"/api/v1/subscriptions/",
 	"/api/v1/text-lookup",
 	"/api/v1/text-lookup/",
+	"/api/v1/people-lookup/",
 	"/api/v1/avatars/",   // AvatarsRoute
 	"/api/v1/map-tiles",  // MapTilesRoute
 	"/api/v1/map-tiles/", // MapTileRoute
 	// A Feishu document for the native reader, read through the manager's lark-cli (feature lark_docs, #22873). A Lark
 	// gateway extension that takes the lark prefix answers it instead (migratablePrefixes).
 	"GET /api/v1/lark/raw/documents/read",
+	// Skydive real-time co-pilot control plane: mode state, emergency stop and the ControlBatch gate.
+	"GET /api/v1/skydive/state",
+	"POST /api/v1/skydive/mode",
+	"POST /api/v1/skydive/emergency-stop",
+	"POST /api/v1/skydive/reset",
+	"POST /api/v1/machines/{mid}/skydive/batch",
 	// The cross-extension read-only cursor (assistantwire.AggregateCursorPath): registered only while
 	// assistant.aggregate_cursor is on; an extension's token reads it with agents.read.
 	"GET /api/v1/assistant/extensions/aggregate-cursor",
@@ -472,13 +479,34 @@ type LookPackage struct {
 	Files         map[string][]byte `json:"files"`
 }
 
+// LookItemJSON is the raw JSON bytes of one extension look manifest entry.
+type LookItemJSON []byte
+
+// MarshalJSON writes the look item JSON verbatim, or null when empty.
+func (j LookItemJSON) MarshalJSON() ([]byte, error) {
+	if len(j) == 0 {
+		return []byte("null"), nil
+	}
+	return json.RawMessage(j).MarshalJSON()
+}
+
+// UnmarshalJSON copies the raw look item JSON bytes.
+func (j *LookItemJSON) UnmarshalJSON(data []byte) error {
+	var raw json.RawMessage
+	if err := raw.UnmarshalJSON(data); err != nil {
+		return err
+	}
+	*j = LookItemJSON(raw)
+	return nil
+}
+
 // LookRef is one extension's validated look descriptor (metadata + content digest only, without inline file bytes).
 type LookRef struct {
-	Extension     string          `json:"extension"`
-	ExtensionName string          `json:"extension_name"`
-	Version       string          `json:"version"`
-	Item          json.RawMessage `json:"item"`
-	Digest        string          `json:"digest"`
+	Extension     string       `json:"extension"`
+	ExtensionName string       `json:"extension_name"`
+	Version       string       `json:"version"`
+	Item          LookItemJSON `json:"item"`
+	Digest        string       `json:"digest"`
 	// Tiered is true when the look ships a tiered persona.json so the hub can wake persona tier polling without
 	// pulling the bundle during report handling.
 	Tiered bool `json:"tiered,omitempty"`
@@ -489,7 +517,7 @@ type LookBundle struct {
 	Extension     string            `json:"extension"`
 	ExtensionName string            `json:"extension_name"`
 	Version       string            `json:"version"`
-	Item          json.RawMessage   `json:"item"`
+	Item          LookItemJSON      `json:"item"`
 	Digest        string            `json:"digest"`
 	Files         map[string][]byte `json:"files"`
 }

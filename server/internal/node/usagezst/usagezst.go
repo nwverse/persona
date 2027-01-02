@@ -16,15 +16,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/klauspost/compress/zstd"
+	"github.com/nwverse/persona/server/internal/transcript"
 
 	"github.com/nwverse/persona/server/internal/tokenuse"
-)
-
-const (
-	// MaxWindow and MaxMemory bound per-decoder allocations in the shared zstd pool.
-	MaxWindow = 32 << 20
-	MaxMemory = 64 << 20
 )
 
 // ErrLimitExceeded is returned when a compressed rollout exceeds the decompressed
@@ -32,8 +26,6 @@ const (
 var ErrLimitExceeded = errors.New("compressed rollout exceeded decompression limit")
 
 var (
-	decoders sync.Pool
-
 	limitsMu   sync.RWMutex
 	minLimit   int64 = 64 << 20
 	maxRatio   int64 = 128
@@ -84,49 +76,6 @@ func SetLimitsForTest(minBytes, ratio int64, maxCacheRecords int) func() {
 		minLimit, maxRatio, cacheLimit = oldMin, oldRatio, oldCache
 		limitsMu.Unlock()
 	}
-}
-
-// NewReader wraps r in a pooled single-threaded bounded zstd decoder. Callers must invoke the returned close func.
-func NewReader(r io.Reader) (io.Reader, func(), error) {
-	var dec *zstd.Decoder
-	if v := decoders.Get(); v != nil {
-		dec = v.(*zstd.Decoder)
-		if err := dec.Reset(r); err != nil {
-			dec.Close()
-			return nil, func() {}, err
-		}
-	} else {
-		var err error
-		dec, err = zstd.NewReader(r,
-			zstd.WithDecoderConcurrency(1),
-			zstd.WithDecoderMaxWindow(MaxWindow),
-			zstd.WithDecoderMaxMemory(MaxMemory),
-		)
-		if err != nil {
-			return nil, func() {}, err
-		}
-	}
-	var once sync.Once
-	return dec, func() {
-		once.Do(func() {
-			if dec.Reset(nil) == nil {
-				decoders.Put(dec)
-			} else {
-				dec.Close()
-			}
-		})
-	}, nil
-}
-
-// OpenFile returns a streaming reader for f, decompressing through the shared zstd pool when f.Name() ends in .zst.
-func OpenFile(f *os.File) (io.Reader, func(), error) {
-	if f == nil {
-		return nil, func() {}, errors.New("usagezst: nil file")
-	}
-	if !IsZst(f.Name()) {
-		return f, func() {}, nil
-	}
-	return NewReader(f)
 }
 
 // LimitReader wraps r with a +1 sentinel byte (saturated at math.MaxInt64) so callers can detect cap truncation via lr.N == 0.
@@ -218,7 +167,7 @@ func StreamLive(path string, compressedSize int64, open func(string) (*os.File, 
 		return 0, false
 	}
 	defer fh.Close()
-	reader, closeReader, err := NewReader(fh)
+	reader, closeReader, err := transcript.NewZstdReader(fh)
 	if err != nil {
 		return 0, true
 	}
@@ -311,7 +260,7 @@ func HeadCwd(path string, open func(string) (*os.File, error), headMost int) str
 	}
 	defer f.Close()
 	if IsZst(path) {
-		reader, closeReader, err := NewReader(f)
+		reader, closeReader, err := transcript.NewZstdReader(f)
 		if err != nil {
 			return ""
 		}
@@ -372,7 +321,7 @@ func ReadHead(
 	if wrap != nil {
 		src = wrap(fh)
 	}
-	reader, closeReader, err := NewReader(src)
+	reader, closeReader, err := transcript.NewZstdReader(src)
 	if err != nil {
 		return time.Time{}, ""
 	}
@@ -536,7 +485,7 @@ func (s *BackfillState) ScanSlice(
 	if wrap != nil {
 		src = wrap(fh)
 	}
-	dec, closeReader, err := NewReader(src)
+	dec, closeReader, err := transcript.NewZstdReader(src)
 	if err != nil {
 		if ctx.Err() == nil && s != nil {
 			s.scanned, s.nextStart, s.horizon, s.pending = true, end, time.Time{}, nil

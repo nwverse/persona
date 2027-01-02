@@ -118,7 +118,7 @@ func TestRepoMirrorEnsureTTLPruneStatusAndRemove(t *testing.T) {
 	}
 
 	// Verify ~/.persona/repos/ is protected from remote file-browsing APIs.
-	if err := n.offLimits(wantPath); err == nil {
+	if err := n.pathGuard().OffLimits(wantPath); err == nil {
 		t.Fatal("expected ~/.persona/repos mirror path to be off-limits")
 	}
 

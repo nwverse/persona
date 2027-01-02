@@ -1,4 +1,5 @@
 import Foundation
+import os
 import PersonaClientInfo
 import PersonaWire
 
@@ -85,7 +86,22 @@ nonisolated struct HubHello: Hashable, Sendable {
 nonisolated struct PairedHub: Codable, Hashable, Sendable, Identifiable {
     /// The app's own id for the pairing (stable; the hub's `hub_id` is only known once it answered).
     var id: String
-    var config: ServerConfig
+    private var savedConfig: ServerConfig
+    private enum CodingKeys: String, CodingKey {
+        case id, savedConfig = "config", group, hubID, hubName, deviceID, watch, watchDeviceID, mesh
+        case addedAt, ssh, inAppTunnel, localProxy, tradedPairing, addresses, automaticAddresses
+    }
+
+    // Plain direct connections retain their original configuration.
+    private var routeID: String? { ssh != nil || inAppTunnel != nil || localProxy != nil ? id : nil }
+
+    // The pairing ID survives reconnects and credential rotation. A copied configuration
+    // must not carry its previous owner's route into this pairing or the keychain.
+    var config: ServerConfig {
+        get { savedConfig.scoped(to: routeID) }
+        set { savedConfig = newValue.scoped(to: nil) }
+    }
+
     /// The group it is in ("" = the default group).
     var group: String = ""
     var hubID: String?
@@ -119,7 +135,7 @@ nonisolated struct PairedHub: Codable, Hashable, Sendable, Identifiable {
     init(id: String = PairedHub.newID(), config: ServerConfig, group: String = "", hubID: String? = nil, hubName: String? = nil,
          deviceID: String? = nil, watch: ServerConfig? = nil, mesh: [MeshHub]? = nil, addedAt: Date = .now) {
         self.id = id
-        self.config = config
+        self.savedConfig = config.scoped(to: nil)
         self.group = group
         self.hubID = hubID
         self.hubName = hubName
@@ -147,7 +163,8 @@ nonisolated struct PairedHub: Codable, Hashable, Sendable, Identifiable {
     /// credential and only its own Cloudflare Access token.
     var configs: [ServerConfig] {
         [config] + (addresses ?? []).map {
-            ServerConfig(url: $0.url, token: config.token, access: $0.access, spkiPin: $0.spkiPin, spkiPinNext: $0.spkiPinNext)
+            ServerConfig(url: $0.url, token: savedConfig.token, access: $0.access, spkiPin: $0.spkiPin, spkiPinNext: $0.spkiPinNext)
+                .scoped(to: routeID)
         }
     }
 
@@ -942,8 +959,24 @@ nonisolated enum HubRoute {
         HubAddressScope.isPrivate(url) ? privateProbeTimeout : publicProbeTimeout
     }
 
+    #if DEBUG
+    private nonisolated struct ProbeProtocolBox: @unchecked Sendable {
+        var classes: [AnyClass] = []
+    }
+    private static let probeProtocols = OSAllocatedUnfairLock(initialState: ProbeProtocolBox())
+
+    /// Registers a `URLProtocol` subclass on ephemeral `healthInspect` probe sessions in unit tests.
+    static func registerProbeProtocolForTests(_ cls: AnyClass) {
+        probeProtocols.withLock { box in
+            if !box.classes.contains(where: { $0 === cls }) { box.classes.insert(cls, at: 0) }
+        }
+    }
+    #endif
+
     /// Runs `GET /api/v1/health` for `candidate`, returning both its `HubOutcome` and parsed `HealthIdentity`.
-    static func healthInspect(_ candidate: Candidate, direct: Bool = true, session: URLSession = .shared)
+    /// When no custom `session` is passed, uses a fresh ephemeral `URLSession` invalidated on return so network switches
+    /// never reuse stale pooled connections from `URLSession.shared`.
+    static func healthInspect(_ candidate: Candidate, direct: Bool = true, session: URLSession? = nil)
         async -> (outcome: HubOutcome, identity: HealthIdentity?) {
         let config = candidate.config
         var req = URLRequest(url: APIClient(config: config).url("/api/v1/health", direct: direct),
@@ -952,9 +985,39 @@ nonisolated enum HubRoute {
         req.httpMethod = "GET"
         RequestClientMetadata.current.apply(to: &req)
         CloudflareAccess.apply(config.access, to: &req, hub: config.url) // Access in front would answer with its login
+        let ownedSession: URLSession?
+        let probeSession: URLSession
+        if let session {
+            ownedSession = nil
+            probeSession = config.session(for: req, otherwise: session)
+        } else {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.urlCache = nil
+            configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+            configuration.waitsForConnectivity = false
+            #if DEBUG
+            let extra = probeProtocols.withLock { $0.classes }
+            if !extra.isEmpty {
+                configuration.protocolClasses = extra + (configuration.protocolClasses ?? [])
+            }
+            #endif
+            let delegate: URLSessionDelegate? = if let pinSet = config.spkiPinSet, CloudflareAccess.sameOrigin(req.url, config.url) {
+                HubPinnedRedirectDelegate(policy: .sameOrigin, origin: config.url, pinSet: pinSet)
+            } else {
+                HubOriginRedirects.strict
+            }
+            let ephemeral = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+            ownedSession = ephemeral
+            probeSession = ephemeral
+        }
+        defer { ownedSession?.finishTasksAndInvalidate() }
         let data: Data, resp: URLResponse
         do {
-            (data, resp) = try await config.session(for: req, otherwise: session).data(for: req, delegate: HubOriginRedirects.strict)
+            if ownedSession != nil {
+                (data, resp) = try await probeSession.data(for: req)
+            } else {
+                (data, resp) = try await probeSession.data(for: req, delegate: HubOriginRedirects.strict)
+            }
         } catch {
             // URLSession reports a rejected trust challenge as cancelled, independently of probe cancellation.
             if config.spkiPin != nil, CloudflareAccess.sameOrigin(req.url, config.url),

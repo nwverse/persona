@@ -10,10 +10,13 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -55,6 +58,7 @@ func TestTriageRules(t *testing.T) {
 // the error, which the node reported with Codex's kind.
 func codexFailedTurn(id, errText, kind string) proto.Session {
 	c := stopped(id, "我先跑一下测试")
+	c.StartedByPersona = true
 	c.Agent, c.TurnError, c.TurnErrorKind = "codex", errText, kind
 	return c
 }
@@ -477,16 +481,19 @@ func TestBackfillTriagesUnread(t *testing.T) {
 	}
 
 	// It connects again: the next tick looks again at once, not a minute later.
+	base := time.Now()
 	later := apiErrorTurn("s6", "API Error: 503 upstream")
-	later.UpdatedAt = time.Now().Add(-time.Minute)
+	later.UpdatedAt = base.Add(-time.Minute)
 	f.setSessions("box", c, old, seen, later)
-	s.workTick(context.Background(), time.Now().Add(time.Second))
-	time.Sleep(200 * time.Millisecond)
-	if _, ok := s.workEntry([2]string{"box", "s6"}); ok {
-		t.Fatal("looked again before a minute without a reconnect")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		s.workTick(context.Background(), base.Add(time.Second))
+		elapse(200 * time.Millisecond)
+		if _, ok := s.workEntry([2]string{"box", "s6"}); ok {
+			t.Fatal("looked again before a minute without a reconnect")
+		}
+	})
 	s.workReconnected()
-	s.workTick(context.Background(), time.Now().Add(2*time.Second))
+	s.workTick(context.Background(), base.Add(2*time.Second))
 	waitForTriage(t, s, "s6")
 }
 
@@ -1074,7 +1081,7 @@ func TestApprovedWaitIsNotAskedAgain(t *testing.T) {
 
 const testBrokenModelRouteError = "There's an issue with the selected model (provider/missing-model). It may not exist or you may not have access to it. Run /model to pick a different model."
 
-func brokenModelCardFixture(t *testing.T, supervised bool) (*Service, *fakeHub, Todo, proto.Interaction) {
+func brokenModelCardFixture(t *testing.T, supervised bool) (*Service, *fakeHub, todobook.Todo, proto.Interaction) {
 	t.Helper()
 	ft := newFleetTest(t)
 	s, f := ft.s, ft.f
@@ -1086,15 +1093,15 @@ func brokenModelCardFixture(t *testing.T, supervised bool) (*Service, *fakeHub, 
 	ft.d.setSessions("mac", []proto.Session{row})
 	f.setSessions("mac", row)
 
-	var todo Todo
+	var todo todobook.Todo
 	if supervised {
 		f.settings = &Settings{Main: "main-conv"}
-		todo = Todo{
+		todo = todobook.Todo{
 			ID:          "todo_broken_model",
 			Title:       "Arbitrate report",
 			Origin:      "main-conv",
-			Supervision: &Supervision{Supervisor: "main-conv"},
-			Agents: []TodoAgent{{
+			Supervision: &todobook.Supervision{Supervisor: "main-conv"},
+			Agents: []todobook.TodoAgent{{
 				MachineID: "mac",
 				SessionID: row.SessionID,
 			}},
@@ -1177,9 +1184,7 @@ func TestModelRouteCustomAnswerHandsOffToSupervisor(t *testing.T) {
 	if !ok || !stored.Work.Deferred {
 		t.Fatalf("expected deferred work entry after handoff, got ok=%v work=%+v", ok, stored.Work)
 	}
-	s.supervise.mu.Lock()
-	g, pending := s.supervise.pending[todo.ID+"|"+sigIdle]
-	s.supervise.mu.Unlock()
+	g, pending := pendingSuperviseSignal(s, todo.ID, supervisequeue.SigIdle)
 	if !pending || !g.Handoff || !strings.Contains(g.Detail, "Switch to Gemini 4") {
 		t.Fatalf("supervisor signal missing replacement instruction: pending=%v signal=%+v", pending, g)
 	}
@@ -1216,9 +1221,7 @@ func TestModelRouteReanswerHandsOffToSupervisor(t *testing.T) {
 	if !strings.Contains(f.eventTypes(), "interaction_reanswered") {
 		t.Fatalf("missing interaction_reanswered event: %s", f.eventTypes())
 	}
-	s.supervise.mu.Lock()
-	g, pending := s.supervise.pending[todo.ID+"|"+sigIdle]
-	s.supervise.mu.Unlock()
+	g, pending := pendingSuperviseSignal(s, todo.ID, supervisequeue.SigIdle)
 	if !pending || !g.Handoff || !strings.Contains(g.Detail, "Switch to Gemini 4") {
 		t.Fatalf("supervisor signal missing reanswer handoff: pending=%v signal=%+v", pending, g)
 	}

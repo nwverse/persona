@@ -5,8 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sync"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 )
 
 func TestRecoverSeedRejectsChangedThread(t *testing.T) {
@@ -145,7 +146,7 @@ func TestSubmissionPendingClientIDAndPaginationBounds(t *testing.T) {
 		}
 	})
 
-	t.Run("stops at codexQueueMaxPages instead of paginating unboundedly", func(t *testing.T) {
+	t.Run("stops at queueMaxPages instead of paginating unboundedly", func(t *testing.T) {
 		errLoop := errors.New("unbounded pagination loop")
 		pages := 0
 		call := func(_ context.Context, method string, _ any, result any) error {
@@ -153,16 +154,16 @@ func TestSubmissionPendingClientIDAndPaginationBounds(t *testing.T) {
 				t.Fatalf("unexpected %s", method)
 			}
 			pages++
-			if pages > codexQueueMaxPages+5 {
+			if pages > queueMaxPages+5 {
 				return errLoop
 			}
 			reply := fmt.Sprintf(`{"data":[],"nextCursor":"cursor-%d"}`, pages)
 			return json.Unmarshal([]byte(reply), result)
 		}
 		found, err := SubmissionPending(t.Context(), call, "thread", "wanted")
-		if found || !errors.Is(err, ErrQueuePaginationIncomplete) || errors.Is(err, errLoop) || pages != codexQueueMaxPages {
+		if found || !errors.Is(err, ErrQueuePaginationIncomplete) || errors.Is(err, errLoop) || pages != queueMaxPages {
 			t.Fatalf("page limit = (%v, %v) after %d pages, want (false, ErrQueuePaginationIncomplete) after %d pages",
-				found, err, pages, codexQueueMaxPages)
+				found, err, pages, queueMaxPages)
 		}
 	})
 
@@ -183,7 +184,7 @@ func TestSubmissionPendingClientIDAndPaginationBounds(t *testing.T) {
 		}
 
 		pages = 0
-		unsupported := NewRPCError(-32601, "method not found")
+		unsupported := &serverError{Code: -32601, Message: "method not found"}
 		callUnsupported := func(_ context.Context, _ string, _ any, result any) error {
 			pages++
 			if pages == 1 {
@@ -203,30 +204,8 @@ func TestEnqueueCodexDesktopNoFallbackOnIncompletePagination(t *testing.T) {
 	home := t.TempDir()
 	const threadID = "11111111-2222-4333-8444-555555555555"
 
-	origPaginated := CodexPaginatedThreadOf
-	origWithoutGone := WithoutGoneRollout
-	origAppThread := CodexAppThreadOf
-	origStamp := CodexSQLiteStamp
-	origQuery := QuerySQLite
-	origBundled := BundledCodexCLIs
-	origStart := StartCodexStdio
-	origOpen := OpenCodexQueueThread
-	t.Cleanup(func() {
-		CodexPaginatedThreadOf = origPaginated
-		WithoutGoneRollout = origWithoutGone
-		CodexAppThreadOf = origAppThread
-		CodexSQLiteStamp = origStamp
-		QuerySQLite = origQuery
-		BundledCodexCLIs = origBundled
-		StartCodexStdio = origStart
-		OpenCodexQueueThread = origOpen
-	})
-
-	CodexPaginatedThreadOf = func(Source) (AppThread, bool) { return AppThread{}, false }
-	WithoutGoneRollout = func(src Source, _ *CodexListPass) Source { return src }
-	CodexAppThreadOf = func(Source) (AppThread, bool) { return AppThread{}, false }
-	CodexSQLiteStamp = func() string { return "" }
-	QuerySQLite = func(context.Context, string, string, any) error { return errors.New("no db") }
+	origBundled, origStart, origOpen := BundledCodexCLIs, openQueueSession, OpenCodexQueueThread
+	t.Cleanup(func() { BundledCodexCLIs, openQueueSession, OpenCodexQueueThread = origBundled, origStart, origOpen })
 	BundledCodexCLIs = func() []string { return nil }
 
 	cases := []struct {
@@ -250,7 +229,7 @@ func TestEnqueueCodexDesktopNoFallbackOnIncompletePagination(t *testing.T) {
 			wantUncert:   true,
 		},
 		{
-			name: "exhausted codexQueueMaxPages does not fall back to blind CLI enqueue",
+			name: "exhausted queueMaxPages does not fall back to blind CLI enqueue",
 			callFn: func(pages *int) func(context.Context, string, any, any) error {
 				return func(_ context.Context, method string, _ any, out any) error {
 					if method != "thread/queue/list" {
@@ -301,16 +280,16 @@ func TestEnqueueCodexDesktopNoFallbackOnIncompletePagination(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			pages := 0
 			fallbackOpened := false
-			StartCodexStdio = func(context.Context, string, string, string) (*CodexStdio, error) {
-				return NewCodexStdio(tc.callFn(&pages), func() {}), nil
+			openQueueSession = func(context.Context, string, string, string) (queueSession, error) {
+				return testSession(tc.callFn(&pages)), nil
 			}
 			OpenCodexQueueThread = func(context.Context, string, Source) error {
 				fallbackOpened = true
 				return errors.New("fallback stop")
 			}
 
-			d := NewDriver(NewDeps(nil, &sync.Mutex{}, home, newQueueFakeCache(), queueFakeWithdrawals{}, nil, nil, nil, nil))
-			ctx := d.withSendTrace(t.Context(), "client-msg-1")
+			d := NewDriver(idleChats{}, idleChats{}, t.Logf)
+			ctx := sessionexec.WithSendTrace(t.Context(), "client-msg-1")
 			err := d.EnqueueCodexDesktop(ctx, "/usr/local/bin/codex", Source{home: home, thread: threadID}, []TurnInput{turnTextInput{Type: "text", Text: "hello"}})
 			if err == nil {
 				t.Fatal("EnqueueCodexDesktop succeeded unexpectedly")
@@ -324,3 +303,8 @@ func TestEnqueueCodexDesktopNoFallbackOnIncompletePagination(t *testing.T) {
 		})
 	}
 }
+
+type testSession func(context.Context, string, any, any) error
+
+func (s testSession) Call(ctx context.Context, m string, p, v any) error { return s(ctx, m, p, v) }
+func (testSession) Close() error                                         { return nil }

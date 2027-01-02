@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -106,7 +107,7 @@ func TestPaneScreenReadsNeedAFullDevice(t *testing.T) {
 func TestNewShellIsAFullDevicesAndNamesNoDirectory(t *testing.T) {
 	tn := newTermNode(t)
 	h := tn.hub
-	m := h.byID["m1"]
+	m := h.reg().MachineByID("m1")
 	post := func(role, body string) int {
 		r := httptest.NewRequest("POST", "/api/v1/machines/m1/panes", strings.NewReader(body))
 		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, principal{Role: role, ID: "dev"}))
@@ -146,7 +147,7 @@ func TestPaneRoutesAreNotForAnswerOnlyDevices(t *testing.T) {
 		{http.MethodGet, "/api/v1/machines/m1/panes"}, {http.MethodPost, "/api/v1/machines/m1/panes"},
 		{http.MethodGet, "/api/v1/sessions/m1/pane:w1:p2/screen"}, {http.MethodPost, "/api/v1/sessions/m1/pane:w1:p2/screen/before"},
 	} {
-		if allowed(principal{ID: "dev_watch", Role: roleAnswer}, tc[0], tc[1]) {
+		if httpauth.Allowed(principal{ID: "dev_watch", Role: roleAnswer}.Role, tc[0], tc[1]) {
 			t.Errorf("an answer-only device may %s %s", tc[0], tc[1])
 		}
 	}
@@ -314,7 +315,7 @@ func TestHerdrCleanupPreviewUsesTheAuthenticatedDevice(t *testing.T) {
 	if err := store.CreatePairToken(t.Context(), hashToken("jp_synthetic"), time.Now().Add(time.Hour), ""); err != nil {
 		t.Fatal(err)
 	}
-	phone, ok := tn.hub.authenticate(t.Context(), "synthetic-enrolled-phone")
+	phone, ok := tn.hub.devtok.devices.Authenticate[principal](t.Context(), "synthetic-enrolled-phone", tn.hub.credentialLookupDeps())
 	if !ok || !phone.registeredDevice {
 		t.Fatal("missing authenticated device")
 	}
@@ -350,7 +351,7 @@ func TestHerdrCleanupPreviewUsesTheAuthenticatedDevice(t *testing.T) {
 	}
 	preview := `{"kind":"herdr","workspace_id":"w","locale":"en","preview":true,"preview_device":"dev"}`
 	for i, token := range []string{"synthetic-master", "jp_synthetic"} {
-		actor, ok := tn.hub.authenticate(t.Context(), token)
+		actor, ok := tn.hub.devtok.devices.Authenticate[principal](t.Context(), token, tn.hub.credentialLookupDeps())
 		if !ok || actor.registeredDevice || actor.Role != roleFull {
 			t.Fatalf("unexpected principal for legacy full credential: %+v", actor)
 		}
@@ -381,10 +382,10 @@ func TestNodeActionRoutesAreFullCredentialsOnly(t *testing.T) {
 	}
 	for path := range nodeActions {
 		url := "/api/v1/machines/m1/" + path
-		if allowed(principal{ID: "dev_watch", Role: roleAnswer}, http.MethodPost, url) {
+		if httpauth.Allowed(principal{ID: "dev_watch", Role: roleAnswer}.Role, http.MethodPost, url) {
 			t.Errorf("an answer-only device may POST %s", url)
 		}
-		if allowed(principal{ID: "dev_link", Role: roleLink}, http.MethodPost, url) {
+		if httpauth.Allowed(principal{ID: "dev_link", Role: roleLink}.Role, http.MethodPost, url) {
 			t.Errorf("a link may POST %s", url)
 		}
 		line := "-                    POST /api/v1/machines/{mid}/" + path + "\n"

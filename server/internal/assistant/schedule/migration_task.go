@@ -48,7 +48,7 @@ const (
 // migrationTaskSelection selects only enabled user tasks explicitly pinned to source or attached to a selected source
 // conversation. Module-owned schedules have their own lifecycle and never move through the generic migration path.
 func migrationTaskSelection(t Task, source string, selectedConversations map[string]struct{}) int {
-	if !t.Enabled || t.owned() {
+	if !t.Enabled || t.hasModuleOwner() {
 		return migrationTaskNotSelected
 	}
 	if source != "" && t.ExecutionMachineID == source {
@@ -180,8 +180,12 @@ func cloneMigrationTask(t Task) (Task, error) {
 }
 
 func (c *Component) readMigrationTaskState(ctx context.Context, taskID string) (migrationTaskState, error) {
-	c.host.Models().LockModels()
-	defer c.host.Models().UnlockModels()
+	m := c.modelsComp()
+	if m == nil {
+		return migrationTaskState{}, errModelsUnavailable
+	}
+	m.LockModels()
+	defer m.UnlockModels()
 	sc, err := c.LockedSchedule(ctx)
 	if err != nil {
 		return migrationTaskState{}, err
@@ -190,6 +194,10 @@ func (c *Component) readMigrationTaskState(ctx context.Context, taskID string) (
 	i := sc.IndexLocked(taskID)
 	if i < 0 {
 		return migrationTaskState{}, fmt.Errorf("%w: scheduled task %s no longer exists", errTaskEditGone, taskID)
+	}
+	if sc.Tasks[i].hasModuleOwner() {
+		// Module-owned tasks stay untouched by the generic migration capture/rebind/restore path.
+		return migrationTaskState{}, ErrOwnedTask
 	}
 	task, err := cloneMigrationTask(sc.Tasks[i])
 	if err != nil {
@@ -253,7 +261,11 @@ func (c *Component) MigrationInspect(ctx context.Context, source string, convers
 		if migrationTaskSelection(task, source, selected) == migrationTaskNotSelected {
 			continue
 		}
-		record, err := c.host.Models().ModelRecord(ctx, "task."+task.ID)
+		m := c.modelsComp()
+		if m == nil {
+			return nil, errModelsUnavailable
+		}
+		record, err := m.ModelRecord(ctx, "task."+task.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -300,8 +312,12 @@ func preserveMigrationModelFields(edit *taskExecutionEdit, old models.ModelRecor
 // a later read could already contain the next scheduler run or a user edit.
 func (c *Component) commitMigrationTaskRebind(ctx context.Context, before migrationTaskSnapshot, next Task,
 	edit taskExecutionEdit) (json.RawMessage, error) {
-	c.host.Models().LockModels()
-	defer c.host.Models().UnlockModels()
+	m := c.modelsComp()
+	if m == nil {
+		return nil, errModelsUnavailable
+	}
+	m.LockModels()
+	defer m.UnlockModels()
 	sc, err := c.LockedSchedule(ctx)
 	if err != nil {
 		return nil, err
@@ -421,8 +437,12 @@ func (c *Component) MigrationRestore(ctx context.Context, taskID string, beforeR
 		return fmt.Errorf("scheduled task %s migration snapshot changes an absent model record to a present one", taskID)
 	}
 
-	c.host.Models().LockModels()
-	defer c.host.Models().UnlockModels()
+	m := c.modelsComp()
+	if m == nil {
+		return errModelsUnavailable
+	}
+	m.LockModels()
+	defer m.UnlockModels()
 	sc, err := c.LockedSchedule(ctx)
 	if err != nil {
 		return err

@@ -10,6 +10,10 @@ traps the compiler does not stop, each with what to write instead.
   nil *notFound pointer" where the failure is made. A core's failures are struct values over a kit base, made where the
   rule breaks (`invalid{fail.NewInvalids(…)}`, as the scaffold writes them), never pointer types or a variable that may
   still be nil.
+- **Exporting a field for a move changes what is stored.** A struct that is saved as JSON may keep process-only values in
+  unexported fields, which `encoding/json` skips. Moved to another package and exported, each of them is written under its
+  Go name, and an older version reads it back. It compiles, and a golden made from the new code agrees with it. Give such
+  a field `json:"-"`, and take the golden from the version before the move (`TestLedgerSignalRevision`).
 - **`json.Marshal` of a domain value gives `{}` and no error**, because every field is unexported, and `%v` prints the
   fields anyway (`{{mac} {s1}}` for an `agentref.Ref`). Both look like a way out of the domain and are wrong in opposite
   directions: nothing marshals or prints a domain value. An adapter fills the contract (`agentrefadapt.Wire`) or writes

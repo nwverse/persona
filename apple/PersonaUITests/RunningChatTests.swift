@@ -139,12 +139,70 @@ final class RunningChatTests: XCTestCase {
         XCTAssertGreaterThan(rose, y0 / 2, "the header goes up for its steps to show")
     }
 
+    /// Whether `id` is a work line's own header row (`w-<anchor>`, not one of its `w-<anchor>/<step>` steps).
+    private static func isWorkHeader(_ id: String?) -> Bool {
+        guard let id else { return false }
+        return id.hasPrefix("w-") && !id.contains("/")
+    }
+
+    /// Watches the designed one-time rise (`ChatView.workRise` / `ChatPin.hold`) right after opening a running work
+    /// line at the newest end: checks every sample from `t = 0` for blank frames (#754), an empty list, or bouncing
+    /// back to the newest end, and waits until the work line's own header settles under the top bar. Returns the
+    /// settled probe state so `sample` checks stability continuously from that point on.
+    private func awaitOpenedWorkRise(from y0: CGFloat, minSettle: Double = 1.5, timeout: Double = 4.0, label: String,
+                                     file: StaticString = #filePath, line: UInt = #line) -> Rows? {
+        var blank: [Double] = [], jumps: [String] = [], inks: [Double] = []
+        var last: Rows?
+        var settled: Rows?
+        let start = Date.now
+        while Date.now.timeIntervalSince(start) < timeout {
+            let t = Date.now.timeIntervalSince(start)
+            let k = ink()
+            inks.append(k)
+            if inks.count % 7 == 1 {
+                let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+                shot.name = String(format: "\(label) %.1f s", t)
+                shot.lifetime = .keepAlways
+                add(shot)
+            }
+            if k >= 0, k < ContentInk.blank { blank.append(t) }
+            if let r = app.probe("chat-rows", as: Rows.self, page: "assistant") ?? app.probe("chat-rows", as: Rows.self) {
+                if r.visible == 0 {
+                    jumps.append(String(format: "%.1f s: no line on screen (%d lines, offset %d of content %d, frozen %d) ",
+                                        t, r.lines, r.offset ?? -1, r.content ?? -1, (r.frozen ?? false) ? 1 : 0) + (r.ids ?? []).joined(separator: ",") + " x \(r.x ?? 0)")
+                }
+                if let l = last, !l.newest, r.newest {
+                    jumps.append(String(format: "%.1f s: back at the newest during rise", t))
+                }
+                let atHeader = !r.newest && Self.isWorkHeader(r.top) && (r.topY.map { $0 > 0 && Double($0) < y0 / 2 } ?? false)
+                if atHeader, t >= minSettle,
+                   let l = last, !l.newest, l.top == r.top,
+                   let a = l.topY, let b = r.topY, abs(a - b) <= 2 {
+                    settled = r
+                    break
+                }
+                last = r
+            }
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+        let sorted = inks.filter { $0 >= 0 }.sorted()
+        print(String(format: "TRUTH %@: %d samples, ink min %.4f median %.4f, blank %d, jumps %d, settled %@",
+                     label, sorted.count, sorted.first ?? -1, sorted.isEmpty ? -1 : sorted[sorted.count / 2],
+                     blank.count, jumps.count, settled.map(Self.state) ?? "no (\(last.map(Self.state) ?? "no probe"))"))
+        for j in jumps.prefix(20) { print("TRUTH \(label): " + j) }
+        XCTAssertTrue(blank.isEmpty, label + ": the content area went blank at " + blank.map { String(format: "%.1f s", $0) }.joined(separator: ", "), file: file, line: line)
+        XCTAssertTrue(jumps.isEmpty, label + ": the chat moved unexpectedly during rise:\n" + jumps.prefix(12).joined(separator: "\n"), file: file, line: line)
+        XCTAssertNotNil(settled, label + ": the opened work line did not settle under the top bar (last: " + (last.map(Self.state) ?? "no probe") + ")", file: file, line: line)
+        return settled
+    }
+
     /// Samples the content area's ink and `probe.chat-rows` for `seconds`: fails on a blank content area, a line-less
     /// list, or the top line moving by itself (away from the newest).
     /// `settle`: a blank in the first seconds does not count.
-    private func sample(seconds: Double, label: String, settle: Double = 0, file: StaticString = #filePath, line: UInt = #line) {
+    /// `initial`: the previous probe state to compare the first sample against, when continuing from a prior phase.
+    private func sample(seconds: Double, label: String, settle: Double = 0, initial: Rows? = nil, file: StaticString = #filePath, line: UInt = #line) {
         var blank: [Double] = [], jumps: [String] = [], inks: [Double] = []
-        var last: Rows?
+        var last: Rows? = initial
         let start = Date.now
         while Date.now.timeIntervalSince(start) < seconds {
             let t = Date.now.timeIntervalSince(start)
@@ -180,14 +238,15 @@ final class RunningChatTests: XCTestCase {
         print(String(format: "TRUTH %@: %d samples, ink min %.4f median %.4f, blank %d, jumps %d",
                      label, sorted.count, sorted.first ?? -1, sorted.isEmpty ? -1 : sorted[sorted.count / 2], blank.count, jumps.count))
         for j in jumps.prefix(20) { print("TRUTH \(label): " + j) }
-        XCTAssertTrue(blank.isEmpty, label + ": the content area went blank at " + blank.map { String(format: "%.1f s", $0) }.joined(separator: ", "))
-        XCTAssertTrue(jumps.isEmpty, label + ": the chat moved by itself:\n" + jumps.prefix(12).joined(separator: "\n"))
+        XCTAssertTrue(blank.isEmpty, label + ": the content area went blank at " + blank.map { String(format: "%.1f s", $0) }.joined(separator: ", "), file: file, line: line)
+        XCTAssertTrue(jumps.isEmpty, label + ": the chat moved by itself:\n" + jumps.prefix(12).joined(separator: "\n"), file: file, line: line)
     }
 
     /// Opening a running work line from its header and folding it again, in a conversation that fits on one screen
     /// folded (a new one, MOCK_ASSISTANT_RUN=alone), as the user did (2026-11-03): folded, the chat went blank and
-    /// stayed so until the app was killed (#686). Opened, the header stays on screen and the chat is never blank, not
-    /// even for the frame right after the tap (#754).
+    /// stayed so until the app was killed (#686). Opened, the work line rises once under the top bar by design
+    /// (`ChatView.workRise`), stays settled there while steps arrive, keeps its header on screen and tappable, and the
+    /// chat is never blank, not even for the frame right after the tap (#754, #27496).
     func testFoldingARunningWorkLineKeepsTheChat() throws {
         guard ProcessInfo.processInfo.environment["PERSONA_RUN_ALONE"] == "1" else {
             throw XCTSkip("needs MOCK_ASSISTANT_RUN=alone (PERSONA_RUN_ALONE=1)")
@@ -206,10 +265,14 @@ final class RunningChatTests: XCTestCase {
         let y0 = work.frame.minY
         work.tap() // open
         if ProcessInfo.processInfo.environment["PERSONA_TRACE"] == "1" { trace(seconds: 4, label: "open") }
-        sample(seconds: 3, label: "opened")
+        let settled = awaitOpenedWorkRise(from: y0, label: "opening")
+        sample(seconds: 3, label: "opened", initial: settled)
         XCTAssertTrue(work.exists && work.isHittable, "the header stays on screen when its work line opens")
         if work.exists {
+            let rose = y0 - work.frame.minY
             print(String(format: "TRUTH opened: header moved %.0f pt", work.frame.minY - y0))
+            XCTAssertGreaterThan(rose, y0 / 2, "the header rises under the top bar when its work line opens")
+            XCTAssertGreaterThan(work.frame.minY, 0, "the header stays below the top of the screen")
         }
         if work.exists && work.isHittable {
             work.tap() // and folded again

@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 )
 
 // pruneSources are real (scrubbed) transcripts: one with background tasks still running (the start of
@@ -68,7 +70,7 @@ func heapInUse() int64 {
 // as they were.
 func TestPruneGoneMetas(t *testing.T) {
 	const count = 1000
-	n := &Node{metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}}
+	n := &Node{}
 	dir := filepath.Join(t.TempDir(), "projects", "-work-project")
 	paths := writePruneTranscripts(t, dir, count+1, time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC))
 	kept, paths := paths[count], paths[:count]
@@ -79,9 +81,9 @@ func TestPruneGoneMetas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		n.meta(p, st)
+		n.metadata().Read(p, st)
 	}
-	if len(n.bgScans[paths[0]].meta.Background) == 0 || n.metas[paths[1]].lastText == "" || n.metas[paths[1]].title == "" {
+	if n.transcriptMetaCache.Scans().Value(paths[0]).BackgroundCount() == 0 || n.transcriptMetaCache.Metas().Value(paths[1]).Tail().LastText == "" || n.transcriptMetaCache.Metas().Value(paths[1]).Tail().Title == "" {
 		t.Fatal("the fixtures should give running background tasks, a title and last words")
 	}
 	for _, p := range paths {
@@ -90,11 +92,11 @@ func TestPruneGoneMetas(t *testing.T) {
 		}
 	}
 	before := n.dirsByUse()
-	keptMeta := n.metas[kept]
+	keptMeta := n.transcriptMetaCache.Metas().Value(kept)
 	wantDirs := map[string]time.Time{} // each deleted transcript's directory, with its newest one's mtime
 	for _, p := range paths {
-		if m := n.metas[p]; m.cwd != "" && m.mtime.After(wantDirs[m.cwd]) {
-			wantDirs[m.cwd] = m.mtime
+		if m := n.transcriptMetaCache.Metas().Value(p); m.Tail().Cwd != "" && m.Tail().Mtime.After(wantDirs[m.Tail().Cwd]) {
+			wantDirs[m.Tail().Cwd] = m.Tail().Mtime
 		}
 	}
 	if len(wantDirs) < 2 {
@@ -102,21 +104,21 @@ func TestPruneGoneMetas(t *testing.T) {
 	}
 	held := heapInUse() - start
 
-	n.pruneGoneMetas(map[string]bool{kept: true})
+	n.metadata().PruneGone(map[string]bool{kept: true})
 	left := heapInUse() - start
 	t.Logf("%d transcripts read, then deleted: the node held %.1f MB (%.1f KB each); after the prune it holds %.1f KB (%.0f B each)",
 		count, float64(held)/(1<<20), float64(held)/count/1024, float64(left)/1024, float64(left)/count)
 
-	if len(n.bgScans) != 1 || n.bgScans[kept] == nil {
-		t.Fatalf("background-task scans left: %d, want only the existing transcript's", len(n.bgScans))
+	if n.transcriptMetaCache.Scans().Len() != 1 || n.transcriptMetaCache.Scans().Value(kept) == nil {
+		t.Fatalf("background-task scans left: %d, want only the existing transcript's", n.transcriptMetaCache.Scans().Len())
 	}
-	if len(n.metas) != 1 {
-		t.Fatalf("metas: %d entries, want only the existing transcript's", len(n.metas))
+	if n.transcriptMetaCache.Metas().Len() != 1 {
+		t.Fatalf("metas: %d entries, want only the existing transcript's", n.transcriptMetaCache.Metas().Len())
 	}
-	if !reflect.DeepEqual(n.goneDirs, wantDirs) {
-		t.Errorf("directories of the gone transcripts\n got %v\nwant %v", n.goneDirs, wantDirs)
+	if !reflect.DeepEqual(n.transcriptMetaCache.GoneDirs().Snapshot(), wantDirs) {
+		t.Errorf("directories of the gone transcripts\n got %v\nwant %v", n.transcriptMetaCache.GoneDirs().Snapshot(), wantDirs)
 	}
-	if !reflect.DeepEqual(n.metas[kept], keptMeta) {
+	if !reflect.DeepEqual(n.transcriptMetaCache.Metas().Value(kept), keptMeta) {
 		t.Error("an existing transcript's meta changed")
 	}
 	if after := n.dirsByUse(); !reflect.DeepEqual(after, before) {
@@ -136,80 +138,19 @@ func TestPruneGoneMetas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := n.meta(back, st)
-	m.readAt, m.mtime = keptMeta.readAt, keptMeta.mtime
+	m := n.metadata().Read(back, st)
+	m = m.WithStampOf(keptMeta)
 	if !reflect.DeepEqual(m, keptMeta) {
 		t.Errorf("a transcript back at a pruned path\n got %+v\nwant %+v", m, keptMeta)
 	}
-	if sc := n.bgScans[back]; sc == nil || sc.off != st.Size() {
+	if sc := n.transcriptMetaCache.Scans().Value(back); sc == nil || sc.Offset() != st.Size() {
 		t.Error("a transcript back at a pruned path should be scanned for background tasks again")
 	}
 }
 
-// An entry read again between the snapshot and the re-lock is left alone (the file may be back by then); a gone one
-// leaves the cache and is not stat'ed again, its directory kept.
-func TestPruneGoneMetasKeepsEntriesReadMeanwhile(t *testing.T) {
-	dir := t.TempDir()
-	n := &Node{metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}}
-	back, gone := filepath.Join(dir, "back.jsonl"), filepath.Join(dir, "gone.jsonl")
-	at := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
-	for _, p := range []string{back, gone} {
-		n.metas[p] = quickMeta{size: 10, cwd: "/work/project/f1", mtime: at, title: "old", readAt: time.Now()}
-		n.bgScans[p] = &bgScan{}
-	}
-	check := n.pruneCandidates(nil)
-	if len(check) != 2 {
-		t.Fatalf("candidates: %v", check)
-	}
-	fresh := quickMeta{size: 20, cwd: "/work/project/f1", title: "new", readAt: time.Now().Add(time.Second)}
-	n.metas[back] = fresh // what n.meta leaves when it reads the file again in between
-	n.dropGoneMetas(check, []string{back, gone})
-	if !reflect.DeepEqual(n.metas[back], fresh) || n.bgScans[back] == nil {
-		t.Errorf("an entry read again was pruned: %+v", n.metas[back])
-	}
-	if m, ok := n.metas[gone]; ok || n.bgScans[gone] != nil {
-		t.Errorf("gone entry not pruned: %+v", m)
-	}
-	if want := map[string]time.Time{"/work/project/f1": at}; !reflect.DeepEqual(n.goneDirs, want) {
-		t.Errorf("directories of the gone transcripts: %v, want %v", n.goneDirs, want)
-	}
-	if check := n.pruneCandidates(nil); len(check) != 1 {
-		t.Errorf("candidates after the prune: %v, want only the entry read again", check)
-	}
-}
-
-// backgroundTasks forgets a transcript that was deleted, so a file made again at that path is scanned from its start.
-func TestBackgroundTasksForgetsDeletedTranscript(t *testing.T) {
-	src := pruneSources(t)[0]
-	path := filepath.Join(t.TempDir(), "s.jsonl")
-	if err := os.WriteFile(path, src, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	n := &Node{bgScans: map[string]*bgScan{}}
-	n.backgroundTasks(path)
-	if sc := n.bgScans[path]; sc == nil || len(sc.meta.Background) == 0 {
-		t.Fatal("the fixture should have background tasks")
-	}
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	n.backgroundTasks(path)
-	if len(n.bgScans) != 0 {
-		t.Fatalf("a deleted transcript's scan stays: %d entries", len(n.bgScans))
-	}
-	if err := os.WriteFile(path, src, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	n.backgroundTasks(path)
-	if sc := n.bgScans[path]; sc == nil || sc.off != int64(len(src)) || len(sc.meta.Background) == 0 {
-		t.Fatal("a transcript made again is scanned from its start")
-	}
-}
-
-// scanOffline prunes at most once a minute, and the transcripts it globs are not stat'ed for it.
 func TestScanOfflinePrunesGoneMetas(t *testing.T) {
 	n, _ := claudeHome(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	dir := filepath.Join(n.home, ".claude", "projects", "-work-project")
 	paths := writePruneTranscripts(t, dir, 8, time.Now()) // inside the offline window: listed, so read through n.meta
 	if len(n.scanOffline()) == 0 {
@@ -218,7 +159,7 @@ func TestScanOfflinePrunesGoneMetas(t *testing.T) {
 	read := cachedMetas(n)
 	deleted := 0
 	for _, p := range paths[:4] {
-		if _, ok := n.metas[p]; ok {
+		if _, ok := n.transcriptMetaCache.Metas().Get(p); ok {
 			deleted++
 		}
 		if err := os.Remove(p); err != nil {
@@ -232,15 +173,13 @@ func TestScanOfflinePrunesGoneMetas(t *testing.T) {
 	if cached := cachedMetas(n); cached != read {
 		t.Fatalf("pruned again within a minute: %d metas, want %d", cached, read)
 	}
-	metaPruneAt.Lock()
-	metaPruneAt.at = time.Time{}
-	metaPruneAt.Unlock()
+	metadata.ResetPruneTime()
 	n.scanOffline()
 	if cached := cachedMetas(n); cached != read-deleted {
 		t.Fatalf("%d metas after the prune, want %d", cached, read-deleted)
 	}
 	for _, p := range paths[:4] {
-		if _, ok := n.bgScans[p]; ok {
+		if _, ok := n.transcriptMetaCache.Scans().Get(p); ok {
 			t.Errorf("%s: background-task scan kept", filepath.Base(p))
 		}
 	}
@@ -249,5 +188,5 @@ func TestScanOfflinePrunesGoneMetas(t *testing.T) {
 func cachedMetas(n *Node) int {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return len(n.metas)
+	return n.transcriptMetaCache.Metas().Len()
 }

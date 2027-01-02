@@ -7,7 +7,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // TestTaskOutcomesWindowDeliveryPartitionCounterexamples pins the window
@@ -74,10 +76,10 @@ func TestTaskOutcomesWindowDeliveryPartitionCounterexamples(t *testing.T) {
 
 	st := &fakeTaskStore{enabled: true}
 	for _, s := range specs {
-		b := db.UsageBucketRow{MachineID: "m1", Ts: s.minute, Step: 60, Model: "m", Agent: "claude", Dir: "~/work/" + s.id,
+		b := usagestore.UsageBucketRow{MachineID: "m1", Ts: s.minute, Step: 60, Model: "m", Agent: "claude", Dir: "~/work/" + s.id,
 			Input: s.in, Output: 10, Requests: s.req}
-		sh := db.UsageSessionShardRow{MachineID: "m1", Ts: s.minute, Model: "m", Agent: "claude", Dir: "~/work/" + s.id,
-			SessionID: s.session, Input: s.in, Output: 10, Requests: s.req}
+		sh := usagestore.UsageSessionShardRow{MachineID: "m1", Ts: s.minute, Model: "m", Agent: "claude", Dir: "~/work/" + s.id,
+			SessionID: wireids.SessionID(s.session), Input: s.in, Output: 10, Requests: s.req}
 		st.buckets = append(st.buckets, b)
 		st.shards = append(st.shards, sh)
 		release := s.minute.Add(time.Hour)

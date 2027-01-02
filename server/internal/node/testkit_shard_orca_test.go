@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +11,10 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
+	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 )
 
 // Universal orca helpers for every node compile shard. Mechanically split from the former
@@ -232,7 +234,7 @@ func orcaWorktreeNode(t *testing.T) *orcaWorktreeFixture {
 		if _, err := git(t.Context(), repo, "show-ref", "--verify", "--quiet", "refs/heads/"+branch); err == nil {
 			args = []string{"worktree", "add", "--", path, branch}
 		}
-		if out, err := gitRun(t.Context(), repo, gitOpTimeout, args...); err != nil {
+		if out, err := scan.GitRun(t.Context(), repo, scan.GitOpTimeout, args...); err != nil {
 			return orcarttest.Fail{Code: "git: " + out}
 		}
 		id := "repo1::" + path
@@ -268,8 +270,8 @@ func startLineIn(o *orcarttest.Fake) string {
 func isKept(n *Node, pane string) (until time.Time, kept bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	k, ok := n.keptStarts[pane]
-	return k.until, ok && !k.taken
+	until, taken, _, ok := n.sessionLaunch.Reservation(pane)
+	return until, ok && !taken
 }
 
 func keptOrcaStart(t *testing.T, used bool) (*Node, *orcaHost, *orcarttest.Fake, *host.Created, string) {
@@ -288,7 +290,7 @@ func keptOrcaStart(t *testing.T, used bool) (*Node, *orcaHost, *orcarttest.Fake,
 			t.Fatal(err)
 		}
 	}
-	n.keepStartTab(h, c, "", "")
+	n.sessionLaunch.Tabs(&n.mu, &n.panes).Keep(h, c, "", "")
 	withStartWaits(n, 100*time.Millisecond, 100*time.Millisecond)
 	return n, h, o, c, root
 }

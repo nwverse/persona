@@ -172,6 +172,42 @@ describe("signing out without the revoke", () => {
     expect(location.href).toBe("/");
   });
 
+  it("clears the installed PWA app badge before redirecting on sign-out and ignores Badging API errors", async () => {
+    const pageAtClear: string[] = [];
+    const clearAppBadge = vi.fn(() => {
+      pageAtClear.push(location.href);
+      return Promise.resolve();
+    });
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("navigator", { userAgent: "", clearAppBadge });
+    signOutHere("dev_browser");
+    expect(clearAppBadge).toHaveBeenCalledOnce();
+    expect(pageAtClear).toEqual(["/settings"]);
+    expect(location.href).toBe("/");
+
+    // Rejected promise or synchronous throw must never block sign-out.
+    location.href = "/settings";
+    vi.stubGlobal("navigator", { userAgent: "", clearAppBadge: vi.fn(() => Promise.reject(new Error("blocked"))) });
+    expect(() => signOutHere()).not.toThrow();
+    expect(location.href).toBe("/");
+    await Promise.resolve();
+
+    location.href = "/settings";
+    vi.stubGlobal("navigator", { userAgent: "", clearAppBadge: vi.fn(() => { throw new Error("unsupported"); }) });
+    expect(() => signOutHere()).not.toThrow();
+    expect(location.href).toBe("/");
+
+    // Electron desktop hosts use personaDesktop.setBadge(0) instead of navigator.clearAppBadge().
+    location.href = "/settings";
+    const setBadge = vi.fn();
+    const pwaClear = vi.fn();
+    vi.stubGlobal("window", { personaDesktop: { setBadge } });
+    vi.stubGlobal("navigator", { userAgent: "", clearAppBadge: pwaClear });
+    signOutHere();
+    expect(setBadge).toHaveBeenCalledWith(0);
+    expect(pwaClear).not.toHaveBeenCalled();
+  });
+
   it("still resets store and redirects to sign-in when localStorage throws SecurityError or is undefined", () => {
     vi.mocked(reset).mockClear();
     vi.stubGlobal("localStorage", {
@@ -263,5 +299,40 @@ describe("signing out without the revoke", () => {
     expect(stored[UNREVOKED_KEY]).toBe("dev_browser");
     expect(reset).toHaveBeenCalledOnce();
     expect(location.href).toBe("/");
+  });
+});
+
+describe("signing out in the desktop app", () => {
+  it("asks the app to forget the shared sign-in and still signs out when that fails", async () => {
+    for (const forgetHubSignIn of [vi.fn(async () => {}), vi.fn(async () => { throw new Error("gone"); }), vi.fn(() => { throw new Error("gone"); })]) {
+      location.href = "/settings";
+      storeCredentials("jd_browser", "dev_browser");
+      vi.stubGlobal("window", { personaDesktop: { forgetHubSignIn } });
+      signOutHere();
+      expect(forgetHubSignIn).toHaveBeenCalledExactlyOnceWith();
+      expect(storedCredentials().token).toBe("");
+      await vi.waitFor(() => expect(location.href).toBe("/"));
+    }
+  });
+
+  it("leaves the page only after the app forgot the sign-in, and never waits for long", async () => {
+    vi.useFakeTimers();
+    try {
+      let forgotten = () => {};
+      vi.stubGlobal("window", { personaDesktop: { forgetHubSignIn: () => new Promise<void>((resolve) => { forgotten = resolve; }) } });
+      location.href = "/settings";
+      signOutHere();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(location.href).toBe("/settings");
+      forgotten();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(location.href).toBe("/");
+      location.href = "/settings";
+      signOutHere();
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(location.href).toBe("/");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

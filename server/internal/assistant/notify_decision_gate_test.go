@@ -6,18 +6,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/northstar"
-	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
-	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/proto"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/northstar"
+	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type phoneNotifyGateStore struct {
@@ -464,20 +465,6 @@ func TestDecisionGateHeldAnswerLocalized(t *testing.T) {
 			if strings.Contains(out, "Notification sent.") {
 				t.Fatalf("lang=%s reason=%s: misleading sent answer: %q", lang, reason, out)
 			}
-		}
-	}
-}
-
-// The gate reads a conversation's task from the origin book (push_quiet.go): an OriginTask ref on its own machine or with either machine unknown, and nothing for another machine or origin.
-func TestNotifyTaskOrigin(t *testing.T) {
-	s, ctx := newTestService(t, newFakeHub().withMachine()), t.Context()
-	s.originSet(ctx, "server", "o-run", OriginTask, "rt_x", "")
-	s.originSet(ctx, "", "o-any", OriginTask, "rt_y", "")
-	s.originSet(ctx, "server", "o-chat", OriginUser, "", "")
-	for _, tc := range []struct{ machine, session, ref string }{
-		{"server", "o-run", "rt_x"}, {"", "o-run", "rt_x"}, {"laptop", "o-run", ""}, {"laptop", "o-any", "rt_y"}, {"server", "o-chat", ""}, {"server", "o-none", ""}} {
-		if ref := s.notifyTaskOrigin(tc.machine, tc.session); ref != tc.ref {
-			t.Errorf("TaskOrigin(%q, %q) = %q, want %q", tc.machine, tc.session, ref, tc.ref)
 		}
 	}
 }

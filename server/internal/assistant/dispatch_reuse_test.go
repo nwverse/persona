@@ -9,47 +9,21 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
-
-func TestDispatchReuseStopsPlanAndDirectStart(t *testing.T) {
-	calls := []struct {
-		name string
-		args any
-	}{
-		{"task_plan", briefTask(nil)},
-		{"agent_start", map[string]any{"machine": "box", "cwd": "/code/app", "prompt": "Investigate coverage",
-			"worktree": map[string]string{"branch": "new-work"}}},
-	}
-	for _, call := range calls {
-		t.Run(call.name, func(t *testing.T) {
-			s, f, _ := briefService(t, "")
-			todo := mustCreateTodo(t, t.Context(), s, "Investigate coverage", "")
-			session := "01a20000-0000-7000-8000-000000000001"
-			if err := s.linkTodoAgent(t.Context(), todo.ID, "box", session, "coverage", "/code/app", "claude"); err != nil {
-				t.Fatal(err)
-			}
-			for _, reference := range []string{todo.ID, session, session[:8]} {
-				f.setItems(proto.Item{ID: "request", Role: "user", Kind: proto.KindText, Text: "Continue work on " + reference})
-				got, refused := tool(t, s, call.name, call.args)
-				if !refused || !strings.Contains(got, todo.ID) || !strings.Contains(got, "distinct_from") {
-					t.Fatalf("expected reuse choice for %s: %v %s", reference, refused, got)
-				}
-				if n := todoCount(s); n != 1 || len(f.started()) != 0 {
-					t.Fatalf("refusal changed state: todos=%d starts=%d", n, len(f.started()))
-				}
-			}
-		})
-	}
-}
 
 func TestDispatchReuseRechecksSavedPlanAtStart(t *testing.T) {
 	s, f, _ := briefService(t, "")
 	todo := mustCreateTodo(t, t.Context(), s, "Existing investigation", "")
 	orig := briefs.BriefRequest{Text: "Continue related work", Conversation: "conv1", MessageID: "owner-turn"}
 	f.setItems(proto.Item{ID: orig.MessageID, Role: "user", Kind: proto.KindText, Text: orig.Text})
-	got, refused := tool(t, s, "task_plan", briefTask(map[string]any{"owner_step": "outward"}))
+	got, refused := tool(t, s, "task_plan", briefTask(map[string]any{
+		"title": "Existing investigation", "owner_step": "outward",
+	}))
 	if refused {
 		t.Fatalf("plan failed before the binding: %s", got)
 	}
@@ -58,16 +32,29 @@ func TestDispatchReuseRechecksSavedPlanAtStart(t *testing.T) {
 		t.Fatalf("no waiting plan: %s", got)
 	}
 	id := fields[1]
+	// The Agent starts after the plan is saved: Start rechecks the saved plan against the live Agent.
+	if err := s.linkTodoAgent(t.Context(), todo.ID, "box", "sess-running", "Existing investigation", "/code/app", "claude"); err != nil {
+		t.Fatal(err)
+	}
+	f.setSessions("box", proto.Session{SessionID: "sess-running", MachineID: "box", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking})
 	s.briefFor(t.Context(), briefs.BriefRecord{Request: &orig, StartedBy: briefs.ByOwner}, todo, nil, 0)
-	if _, err := s.startPlan(t.Context(), id, nil, false); err == nil || !strings.Contains(err.Error(), todo.ID) {
-		t.Fatalf("Start accepted a new binding: %v", err)
+	// The same request and title is the same launch operation: Start returns the original task entry
+	// (auto-covered) instead of starting a second Agent.
+	if _, err := s.startPlan(t.Context(), id, nil, false); err != nil && !errors.Is(err, errPlanNotOpen) {
+		t.Fatalf("Start replay failed: %v", err)
 	}
 	if n := todoCount(s); n != 1 || len(f.started()) != 0 {
 		t.Fatalf("Start changed state: todos=%d starts=%d", n, len(f.started()))
 	}
 	p, err := s.loadPlan(t.Context(), id)
-	if err != nil || p.State != planOpen {
-		t.Fatalf("plan did not stay open: %+v %v", p, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.State != planDismissed {
+		t.Fatalf("replayed plan should be dismissed as covered, got state=%s tasks=%+v", p.State, p.Tasks)
+	}
+	if len(p.Tasks) != 1 || p.Tasks[0].CoveredBy == nil || p.Tasks[0].CoveredBy.TodoID != wireids.TodoID(todo.ID) {
+		t.Fatalf("task was not attributed to the original to-do: %+v", p.Tasks)
 	}
 }
 
@@ -81,7 +68,7 @@ func TestDispatchReuseAllowsSeparateWorkAndKeepsReason(t *testing.T) {
 	if refused {
 		t.Fatalf("separate work was refused: %s", got)
 	}
-	for _, candidate := range s.todos.todos {
+	for _, candidate := range todoRowsForTest(s) {
 		if candidate.ID != todo.ID {
 			b, _ := s.tbriefs.OfTodo(s, candidate.ID)
 			if len(b.DistinctFrom) == 1 && b.DistinctFrom[0].Reason == reason {
@@ -97,58 +84,49 @@ func TestDispatchReuseAllowsSeparateWorkAndKeepsReason(t *testing.T) {
 func TestDispatchReuseDistinctFromDoesNotBypassReadonlyGate(t *testing.T) {
 	s, _, _ := briefService(t, "")
 	old := mustCreateTodo(t, t.Context(), s, "Read-only investigation", "")
-	s.reports.mu.Lock()
-	s.reports.loaded = true
-	s.reports.stages = map[string]todoStage{old.ID: {Readonly: true}}
-	s.reports.mu.Unlock()
+	setStage(s, old.ID, stages.TodoStage{Readonly: true})
 
-	cur, ok := s.todoNow(old.ID)
-	if !ok {
-		t.Fatal("todo missing")
-	}
+	cur := mustNow(t, s, old.ID)
 	task := PlanTask{Title: "Implement the fix", Readonly: false,
 		DistinctFrom: []briefs.TaskDistinctFrom{{TodoID: old.ID, Reason: "read-only vs code changes"}}}
 
 	// Planning keeps the #18725 contract: a distinct declaration may draw the writable follow-up plan.
-	if err := s.checkMatchedDispatchReuseAt(t.Context(), "conv1", 0, task, cur, false, "", false, false, true); err != nil {
+	if err := s.checkMatchedDispatchReuseAt(t.Context(), "conv1", 0, task, cur, false, "", false, false, false, true); err != nil {
 		t.Fatalf("planning should allow a distinct_from separation: %v", err)
 	}
 
 	// Execution/Start: the declaration is covered, but the stronger readonly gate still refuses.
-	err := s.checkMatchedDispatchReuseAt(t.Context(), "conv1", 0, task, cur, false, "", true, true, true)
+	err := s.checkMatchedDispatchReuseAt(t.Context(), "conv1", 0, task, cur, false, "", true, false, true, true)
 	var overlap dispatchOverlap
 	if !errors.As(err, &overlap) || overlap.todoID != old.ID || !overlap.hardIdentity {
 		t.Fatalf("bare distinct_from bypassed the readonly gate at start: %v", err)
 	}
 
 	// A parked historical investigation may be separated with a normal reason even though it remains open.
-	s.todos.mu.Lock()
-	s.todos.todos[old.ID].Supervision = &Supervision{State: reviewParked, Reviews: []TaskReview{{Verdict: reviewParked}}}
-	s.todos.mu.Unlock()
-	parked, ok := s.todoNow(old.ID)
-	if !ok {
-		t.Fatal("parked todo missing")
-	}
-	if err := s.checkMatchedDispatchReuseAt(t.Context(), "conv1", 0, task, parked, false, "", true, true, true); err != nil {
+	bookEditFull(s, old.ID, func(t *todobook.Todo) {
+		t.Supervision = &todobook.Supervision{State: todobook.ReviewParked, Reviews: []todobook.TaskReview{{Verdict: todobook.ReviewParked}}}
+	})
+	parked := mustNow(t, s, old.ID)
+	if err := s.checkMatchedDispatchReuseAt(t.Context(), "conv1", 0, task, parked, false, "", true, false, true, true); err != nil {
 		t.Fatalf("parked historical read-only todo with distinct_from should pass: %v", err)
 	}
 
 	// Quoting the internal override wording is still refused without an owner Start.
 	task.DistinctFrom[0].Reason = ownerOverlapOverrideReason
-	err = s.checkMatchedDispatchReuseAt(t.Context(), "conv1", 0, task, parked, false, "", false, true, true)
+	err = s.checkMatchedDispatchReuseAt(t.Context(), "conv1", 0, task, parked, false, "", false, false, true, true)
 	if !errors.As(err, &overlap) || overlap.todoID != old.ID {
 		t.Fatalf("parked readonly todo accepted spoofed override wording: %v", err)
 	}
 
 	// The owner Start override wording is the one explicit escape.
 	ownerCtx := context.WithValue(t.Context(), ownerStartKey{}, true)
-	if err := s.checkMatchedDispatchReuseAt(ownerCtx, "conv1", 0, task, parked, false, "", false, true, true); err != nil {
+	if err := s.checkMatchedDispatchReuseAt(ownerCtx, "conv1", 0, task, parked, false, "", false, false, true, true); err != nil {
 		t.Fatalf("owner Start override should pass: %v", err)
 	}
 
 	// A writable task that stays read-only does not hit the mismatch gate.
 	task.Readonly = true
-	if err := s.checkMatchedDispatchReuseAt(t.Context(), "conv1", 0, task, parked, false, "", false, true, true); err != nil {
+	if err := s.checkMatchedDispatchReuseAt(t.Context(), "conv1", 0, task, parked, false, "", false, false, true, true); err != nil {
 		t.Fatalf("same read-only scope should not refuse: %v", err)
 	}
 }

@@ -3,10 +3,11 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"strings"
 	"testing"
 	"time"
+
+	approvalops "github.com/nwverse/persona/server/internal/approval"
 
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -77,7 +78,7 @@ func TestSettingCardExpiringUnansweredIsNoDecline(t *testing.T) {
 		status, _, _ := a.mem.InteractionOutcome(context.Background(), ix.ID)
 		return status == "expired"
 	})
-	if a.s.settings(context.Background()).LeaderAcceptancePrompt != "" {
+	if a.s.settings(context.Background()).SupervisionPrompts.LeaderAcceptance() != "" {
 		t.Error("the setting changed without the user's approval")
 	}
 }

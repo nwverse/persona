@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -20,9 +22,9 @@ import (
 // 10 minutes while a supervised todo was open.
 
 // workingSupervisedTodo seeds an open todo supervised by "leader" with a working agent.
-func workingSupervisedTodo(f *fakeHub, id string) Todo {
+func workingSupervisedTodo(f *fakeHub, id string) todobook.Todo {
 	f.setSessions("box", proto.Session{SessionID: "agent", Status: proto.StatusWorking, State: proto.StateWorking})
-	return Todo{ID: id, Supervision: &Supervision{Supervisor: "leader"}, Agents: []TodoAgent{{MachineID: "box", SessionID: "agent"}}}
+	return todobook.Todo{ID: id, Supervision: &todobook.Supervision{Supervisor: "leader"}, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "agent"}}}
 }
 
 func TestIntervalFollowupKeepsConfiguredCadenceUnderOpenSupervision(t *testing.T) {
@@ -31,7 +33,7 @@ func TestIntervalFollowupKeepsConfiguredCadenceUnderOpenSupervision(t *testing.T
 	for _, minutes := range []int{30, 60} {
 		t.Run(ruleName(minutes), func(t *testing.T) {
 			f := newFakeHub()
-			f.settings = &Settings{Main: "main", Leaders: []string{"leader"}, Timezone: "UTC"}
+			f.settings = &Settings{Main: "main", Leaders: []string{"leader"}, Zone: timezone.Named("UTC")}
 			s := newStorelessService(t, f)
 			firstAt := now.Add(time.Duration(minutes) * time.Minute)
 			setTasks(s, schedule.Task{ID: "fu_patrol", Title: "巡检", Prompt: "跑 detect.sh", Repeat: schedule.RepeatInterval, EveryMinutes: minutes,
@@ -79,7 +81,7 @@ func TestIntervalFollowupViewsShowConfiguredSchedule(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 	f := newFakeHub()
-	f.settings = &Settings{Main: "main", Leaders: []string{"leader"}, Timezone: "UTC"}
+	f.settings = &Settings{Main: "main", Leaders: []string{"leader"}, Zone: timezone.Named("UTC")}
 	s := newStorelessService(t, f)
 	originalAt := now.Add(3 * time.Hour)
 	setTasks(s, schedule.Task{ID: "fu_patrol", Prompt: "inspect", Repeat: schedule.RepeatInterval, EveryMinutes: 180,
@@ -107,7 +109,7 @@ func TestIntervalFollowupRunPromptStatesConfiguredInterval(t *testing.T) {
 	} {
 		t.Run(ruleName(tt.minutes), func(t *testing.T) {
 			f := readyHub()
-			f.settings = &Settings{Main: "main", Leaders: []string{"leader"}, Timezone: "UTC"}
+			f.settings = &Settings{Main: "main", Leaders: []string{"leader"}, Zone: timezone.Named("UTC")}
 			s := newStorelessService(t, f)
 			setTasks(s, schedule.Task{ID: "fu_patrol", Title: "巡检", Prompt: "巡检", Repeat: schedule.RepeatInterval, EveryMinutes: tt.minutes,
 				At: now.Add(time.Duration(tt.minutes) * time.Minute), Enabled: true, MachineID: "server", SessionID: "leader"})
@@ -150,7 +152,7 @@ func TestIntervalFollowupCadenceDoesNotAffectOtherSchedules(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newFakeHub()
-			f.settings = &Settings{Main: "main", Leaders: []string{"leader"}, Timezone: "UTC"}
+			f.settings = &Settings{Main: "main", Leaders: []string{"leader"}, Zone: timezone.Named("UTC")}
 			s := newStorelessService(t, f)
 			tt.task.CreatedAt = now
 			setTasks(s, tt.task)
@@ -174,7 +176,7 @@ func TestIntervalFollowupPostgresHonorsConfiguredInterval(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := newFakeHub()
-	f.settings = &Settings{Main: "main", Leaders: []string{"leader"}, Timezone: "UTC"}
+	f.settings = &Settings{Main: "main", Leaders: []string{"leader"}, Zone: timezone.Named("UTC")}
 	f.setSessions("box", proto.Session{SessionID: "agent", Status: proto.StatusWorking, State: proto.StateWorking})
 	s := newServiceOn(t, f, database)
 	firstAt := now.Add(30 * time.Minute)

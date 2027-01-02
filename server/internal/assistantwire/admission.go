@@ -124,9 +124,9 @@ type AdmissionSettings struct {
 	// the slot estimate without refusing on it, and enforces it together with automatic process limits when on.
 	// Empty means shadow.
 	DynamicSlots string `json:"dynamic_slots,omitempty"`
-	// Spill controls movable-task overflow: off or on_refusal (move immediately after the named machine refuses).
-	// proactive is reserved for a follow-up and is rejected until its placement path is enabled. It has no effect
-	// unless dynamic slots are on. Empty means off.
+	// Spill controls movable-task placement: off, on_refusal (move after the named machine refuses), or proactive
+	// (also move before that first claim when an eligible machine has at least the configured slot advantage).
+	// Explicitly fixed and machine-local work never moves. It has no effect unless dynamic slots are on. Empty means off.
 	Spill string `json:"spill,omitempty"`
 	// RepoPaths maps a repository remote to each machine's checkout path: remote -> machine id -> absolute path.
 	// It is the fallback when the source workspace's Git remote cannot be read or has no automatic mapping.
@@ -250,10 +250,22 @@ type AdmissionMachineView struct {
 	TimezoneSource        string             `json:"timezone_source,omitempty"`
 }
 
+// QuotaConcurrency compares one global group's current occupancy with its advisory limit.
+// Only the configured cap governs admission. InFlight includes starts awaiting a task link.
+type QuotaConcurrency struct {
+	Group          string `json:"group"`
+	Cap            int    `json:"cap"`
+	MaxConcurrency int    `json:"max_concurrency"`
+	SuggestedCap   int    `json:"suggested_cap"`
+	InFlight       int    `json:"in_flight"`
+	OverLimit      bool   `json:"over_limit"`
+}
+
 // AdmissionView is GET /api/v1/assistant/admission's answer and the write's answer after a successful save.
 type AdmissionView struct {
-	Revision int64                  `json:"revision"`
-	Settings AdmissionSettings      `json:"settings"`
-	Defaults AdmissionDefaults      `json:"defaults"`
-	Machines []AdmissionMachineView `json:"machines"`
+	Revision         int64                  `json:"revision"`
+	Settings         AdmissionSettings      `json:"settings"`
+	Defaults         AdmissionDefaults      `json:"defaults"`
+	Machines         []AdmissionMachineView `json:"machines"`
+	QuotaConcurrency []QuotaConcurrency     `json:"quota_concurrency,omitempty"`
 }

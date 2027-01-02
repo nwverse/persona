@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 )
 
@@ -19,21 +21,21 @@ import (
 // every message goes on the route the settings give it, as conversation_send does.
 func routedChain(t *testing.T) (*Service, func(from, to string) (int, error)) {
 	t.Helper()
-	s := newTestService(t, newFakeHub())
+	s, f := newQuietService(t)
 	leaders := []string{}
 	for _, n := range []string{"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"} {
 		leaders = append(leaders, "lead-"+n)
 	}
-	route := func(from string) relayRoute {
+	route := func(from string) relay.Route {
 		if from == "main" {
-			return relayRoute{fromMain: true, leaders: leaders}
+			return relay.Route{FromMain: true, Supervisors: leaders}
 		}
-		return relayRoute{}
+		return relay.Route{}
 	}
 	send := func(from, to string) (int, error) {
-		hop, answer, err := s.relayAllowedOn(route(from), from, to, time.Now())
-		if err == nil {
-			s.relayDelivered(context.Background(), to, relayMsg{From: from, Tool: "conversation_send", Hop: hop, Answer: answer, At: time.Now().UTC()})
+		hop, answer, err := allowRelay(s, route(from), from, to, time.Now())
+		if f.setKnown(to); err == nil {
+			err = s.deliverRelay(context.Background(), "server", to, relay.Message{From: from, Tool: "conversation_send", Hop: hop, Answer: answer, At: time.Now().UTC()})
 		}
 		return hop, err
 	}
@@ -49,27 +51,27 @@ func TestRelayMainNotCutOffAtTheLastHop(t *testing.T) {
 		if i%2 == 1 {
 			from, to = to, from
 		}
-		forgetRate(s)
+		forgetRate(t, s)
 		if hop, err := send(from, to); err != nil || hop != want {
 			t.Fatalf("message %d, %s → %s: hop %d, %v (want hop %d)", i+1, from, to, hop, err, want)
 		}
 	}
 	// main works on hop 3 from lead-1 and owes it the answer: to another leader it is a request past the limit.
-	if hop, err := send("main", "lead-2"); err != nil || hop != relayMaxHops {
-		t.Fatalf("main → lead-2 after a hop-3 report: hop %d, %v (want hop %d)", hop, err, relayMaxHops)
+	if hop, err := send("main", "lead-2"); err != nil || hop != autonomy.DefaultRelayMaxHops {
+		t.Fatalf("main → lead-2 after a hop-3 report: hop %d, %v (want hop %d)", hop, err, autonomy.DefaultRelayMaxHops)
 	}
-	if hop, _, err := s.relayAllowedOn(relayRoute{fromMain: true}, "main", relayNewKey, time.Now()); err != nil || hop != relayMaxHops {
+	if hop, _, err := allowRelay(s, relay.Route{FromMain: true}, "main", relay.NewKey, time.Now()); err != nil || hop != autonomy.DefaultRelayMaxHops {
 		t.Fatalf("main's conversation_new after a hop-3 report: hop %d, %v", hop, err)
 	}
 	// lead-2 may answer main, but can't go further.
-	if hop, err := send("lead-2", "main"); err != nil || hop != relayMaxHops {
+	if hop, err := send("lead-2", "main"); err != nil || hop != autonomy.DefaultRelayMaxHops {
 		t.Fatalf("lead-2's answer: hop %d, %v", hop, err)
 	}
 	if _, err := send("lead-2", "other"); err == nil || !strings.Contains(err.Error(), "hop 4") {
 		t.Fatalf("lead-2 went further than the last hop: %v", err)
 	}
 	// Any other conversation is still cut at the last hop: lead-1 sent at hop 3, main answers, lead-1's next is hop 4.
-	if hop, err := send("main", "lead-1"); err != nil || hop != relayMaxHops {
+	if hop, err := send("main", "lead-1"); err != nil || hop != autonomy.DefaultRelayMaxHops {
 		t.Fatalf("main's answer to lead-1: hop %d, %v", hop, err)
 	}
 	if _, err := send("lead-1", "main"); err == nil || !strings.Contains(err.Error(), "hop 4") {
@@ -81,8 +83,8 @@ func TestRelayMainNotCutOffAtTheLastHop(t *testing.T) {
 // conversation's own messages to it stay under the per-pair cap.
 func TestRelayMainAndLeaderStillCutOff(t *testing.T) {
 	s, send := routedChain(t)
-	checkRelayExchanges(t, s, send, "lead-1", "main", relayMaxHops)
-	forgetRate(s)
+	checkRelayExchanges(t, s, send, "lead-1", "main", autonomy.DefaultRelayMaxHops)
+	forgetRate(t, s)
 	for i := range relayPairMax {
 		if _, err := send("main", "lead-3"); err != nil {
 			t.Fatalf("main → lead-3, message %d: %v", i+1, err)
@@ -172,48 +174,45 @@ func TestConversationNewBudgetAndFailedStarts(t *testing.T) {
 // conversation cut off by the hops can't schedule itself a minute ahead again and again to keep a loop going.
 func TestScheduledWakeStartsANewChain(t *testing.T) {
 	s, send := relayChain(t)
-	for i := range 2 * relayMaxHops {
+	for i := range 2 * autonomy.DefaultRelayMaxHops {
 		from, to := "a", "b"
 		if i%2 == 1 {
 			from, to = to, from
 		}
-		forgetRate(s)
+		forgetRate(t, s)
 		if _, err := send(from, to); err != nil {
 			t.Fatalf("message %d: %v", i+1, err)
 		}
 	}
-	forgetRate(s)
+	forgetRate(t, s)
 	if _, err := send("a", "b"); err == nil || !strings.Contains(err.Error(), "hop 4") {
 		t.Fatalf("a's fourth request went: %v", err)
 	}
 	now := time.Now()
-	s.scheduledWake("a", now)
+	s.relays.ScheduledWake("a", now)
 	if hop, err := send("a", "b"); err != nil || hop != 1 {
 		t.Fatalf("after a's follow-up woke it: hop %d, %v (want a new chain at hop 1)", hop, err)
 	}
 	// A second wake in the same window does not start another chain.
 	for i := range 2 {
-		forgetRate(s)
+		forgetRate(t, s)
 		if _, err := send("b", "a"); err != nil && i == 0 {
 			t.Fatal(err)
 		}
-		forgetRate(s)
+		forgetRate(t, s)
 		_, _ = send("a", "b")
 	}
-	s.relays.mu.Lock()
-	before := s.relays.st.Hops["a"]
-	s.relays.mu.Unlock()
-	s.scheduledWake("a", now.Add(time.Minute))
-	s.relays.mu.Lock()
-	after, kept := s.relays.st.Hops["a"]
-	s.relays.mu.Unlock()
+	rs := relayNow(t, s)
+	before := rs.Hops["a"]
+	s.relays.ScheduledWake("a", now.Add(time.Minute))
+	rs = relayNow(t, s)
+	after, kept := rs.Hops["a"]
 	if !kept || after.Hop != before.Hop {
 		t.Fatalf("a second wake within the window reset the chain: %+v → %+v", before, after)
 	}
-	s.scheduledWake("a", now.Add(relayWindow+time.Second))
-	s.relays.mu.Lock()
-	_, kept = s.relays.st.Hops["a"]
-	s.relays.mu.Unlock()
+	s.relays.ScheduledWake("a", now.Add(relay.RateWindow+time.Second))
+	rs = relayNow(t, s)
+	_, kept = rs.Hops["a"]
 	if kept {
 		t.Fatal("a wake after the window did not start a new chain")
 	}
@@ -222,12 +221,12 @@ func TestScheduledWakeStartsANewChain(t *testing.T) {
 // The scheduler calls it: a follow-up run into its own conversation (new_conversation=false) clears the hop.
 func TestFollowupRunIntoItsConversationStartsANewChain(t *testing.T) {
 	h := newSpawnHarness(t)
-	h.s.relays.mu.Lock()
-	if !h.s.relayLocked(context.Background()) {
-		t.Fatal("relay state")
-	}
-	h.s.relays.st.Hops["parent-1"] = relayHop{Hop: relayMaxHops, At: time.Now().UTC(), From: "lead-1"}
-	h.s.relays.mu.Unlock()
+	editRelay(t, h.s, func(rs *savedRelay) {
+		if !h.s.relays.EnsureLoaded(context.Background()) {
+			t.Fatal("relay state")
+		}
+		rs.Hops["parent-1"] = savedHop{Hop: autonomy.DefaultRelayMaxHops, At: time.Now().UTC(), From: "lead-1"}
+	})
 	task := schedule.Task{ID: "fu_1", Title: "check on the leaders", Prompt: "check", Repeat: schedule.RepeatOnce, Enabled: true,
 		MachineID: "server", SessionID: "parent-1", At: time.Now()}
 	setTasks(h.s, task)
@@ -235,7 +234,7 @@ func TestFollowupRunIntoItsConversationStartsANewChain(t *testing.T) {
 	if err != nil || sess.SessionID != "parent-1" {
 		t.Fatalf("follow-up run: %+v %v", sess, err)
 	}
-	if hop, _, err := h.s.relayAllowed("parent-1", "lead-1", time.Now()); err != nil || hop != 1 {
+	if hop, _, err := allowRelay(h.s, relay.Route{}, "parent-1", "lead-1", time.Now()); err != nil || hop != 1 {
 		t.Fatalf("after the follow-up woke it: hop %d, %v (want hop 1)", hop, err)
 	}
 }

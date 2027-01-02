@@ -105,11 +105,13 @@ type docRef struct {
 // searchSnap is the index as one search sees it. Never changed once published.
 type searchSnap struct {
 	segs  []*indexSeg
-	where map[string]docRef    // by path: the file's entry in the newest segment that has one
+	where locations            // by path: the file's entry in the newest segment that has one
 	log   map[string]*builtDoc // by path: the files in the log; they come before where
 }
 
-func (s *searchSnap) empty() bool { return s == nil || len(s.where) == 0 && len(s.log) == 0 }
+func (s *searchSnap) empty() bool {
+	return s == nil || len(s.where.base)+len(s.where.delta) == 0 && len(s.log) == 0
+}
 
 // indexState is what a store knows of the index on disk: the snapshot searches use, and what the next update goes
 // on from. Never changed once stored: loading and publishing store another.
@@ -147,7 +149,9 @@ type searchIndex struct {
 	purge atomic.Bool
 	// content remembers recent files' content digests and the stat that produced them, so a metadata-only rewrite
 	// can avoid tokenization and a new index entry. Only UpdateSearchIndex accesses it, under update.
-	content map[string]indexedContent
+	content      map[string]indexedContent
+	contentOrder []string
+	contentBytes int64
 	// Unlike the pending flag, this changes on every purge, even before an update.
 	purgeEpoch atomic.Uint64
 	// hook is nil but in a test, which sets it before the store is used: it is called at the moments named below
@@ -222,23 +226,33 @@ func (ix *searchIndex) snapshotContext(ctx context.Context, dir string, follow b
 // lockMutexContext waits for a short critical section without making a canceled caller wait on a sync.Mutex that
 // another goroutine holds while reading the index or walking directories.
 func lockMutexContext(ctx context.Context, mu *sync.Mutex) bool {
+	if mu.TryLock() {
+		return true
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if ctx.Err() != nil {
+		return false
+	}
+	delay := 50 * time.Microsecond
+	const maxDelay = 10 * time.Millisecond
+	t := time.NewTimer(delay)
+	defer t.Stop()
 	for {
-		if mu.TryLock() {
-			return true
-		}
-		if err := ctx.Err(); err != nil {
-			return false
-		}
-		t := time.NewTimer(10 * time.Millisecond)
 		select {
 		case <-ctx.Done():
-			t.Stop()
 			return false
 		case <-t.C:
 		}
+		if mu.TryLock() {
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		delay = min(delay*2, maxDelay)
+		t.Reset(delay)
 	}
 }
 
@@ -375,7 +389,7 @@ func indexNamed(name, kind, ext string) bool {
 }
 
 // whereOf maps every path of segs to its entry in the newest segment that has one.
-func whereOf(segs []*indexSeg) map[string]docRef {
+func whereOf(segs []*indexSeg) locations {
 	n := 0
 	for _, s := range segs {
 		n += len(s.docs)
@@ -386,7 +400,7 @@ func whereOf(segs []*indexSeg) map[string]docRef {
 			where[d.name] = docRef{seg: int32(i), id: uint32(id), mod: d.mod, size: d.size}
 		}
 	}
-	return where
+	return locations{base: where}
 }
 
 // readIndexLog reads the log at path: its files (the last entry of each), how many of its bytes are whole entries,
@@ -504,17 +518,64 @@ func decodeLogEntry(b []byte) (*builtDoc, bool) {
 	return d, len(b) == 0
 }
 
+// stageFilterClause is the exact index predicate for one searchPlan stage:
+//   - any: true iff the stage matches when a file holds any clause (fallbackRelaxedOR).
+//   - aliasGroups: non-nil iff the stage uses an aliasQuery (AND of OR groups, where each
+//     alternative is an AND of whitespace-free word clauses so multi-word lexicon aliases stay sound).
+//   - clauses: used when aliasGroups is nil (AND of clauses when !any, OR of clauses when any).
+type stageFilterClause struct {
+	clauses     []gramClause
+	aliasGroups [][][]gramClause
+	any         bool
+}
+
 // searchFilter is the index asked one query: skip says which files a search need not read.
+// When stages is non-nil (a multi-stage plan filter), a file can match iff it satisfies at least
+// one stage in stages[:activeStages]; tightening activeStages never widens the set and requires
+// no disk I/O once per-stage bitsets are computed.
 type searchFilter struct {
-	snap    *searchSnap
-	clauses []gramClause
-	cand    []bitset // per segment: the files that can hold the query (all clauses when !any, any clause when any)
-	any     bool
+	snap       *searchSnap
+	clauses    []gramClause
+	cand       []bitset // per segment: the files that can hold the query (all clauses when !any, any clause when any)
+	any        bool
+	stages     []stageFilterClause
+	stageCands [][]bitset   // per stage, per segment bitset (nil when single-mode)
+	active     atomic.Int32 // active stage prefix length for multi-stage filters
 }
 
 // skip reports whether the file at name (relative to the data dir, with slashes), whose stat is st now, cannot match
 // the query. False for a file the index did not read as it is now.
 func (f *searchFilter) skip(name string, st fileTime) bool {
+	if len(f.stages) > 0 {
+		n := int(f.active.Load())
+		if n <= 0 || n > len(f.stages) {
+			n = len(f.stages)
+		}
+		if d := f.snap.log[name]; d != nil {
+			if d.mod != st.mod || d.size != st.size {
+				return false
+			}
+			for i := range n {
+				if stageKeysMay(d.keys, f.stages[i]) {
+					return false
+				}
+			}
+			return true
+		}
+		r, ok := f.snap.where.lookup(name)
+		if !ok || r.mod != st.mod || r.size != st.size {
+			return false
+		}
+		if n == len(f.stages) {
+			return !f.cand[r.seg].has(r.id)
+		}
+		for i := range n {
+			if f.stageCands[i][r.seg].has(r.id) {
+				return false
+			}
+		}
+		return true
+	}
 	if d := f.snap.log[name]; d != nil {
 		if d.mod != st.mod || d.size != st.size {
 			return false
@@ -524,8 +585,46 @@ func (f *searchFilter) skip(name string, st fileTime) bool {
 		}
 		return !keysMay(d.keys, f.clauses)
 	}
-	r, ok := f.snap.where[name]
+	r, ok := f.snap.where.lookup(name)
 	return ok && r.mod == st.mod && r.size == st.size && !f.cand[r.seg].has(r.id)
+}
+
+// tighten restricts a multi-stage filter to its first n stages (called after p.stages is truncated).
+func (f *searchFilter) tighten(n int) {
+	if f == nil || len(f.stages) == 0 || n <= 0 {
+		return
+	}
+	for {
+		cur := int(f.active.Load())
+		if n >= cur {
+			return
+		}
+		if f.active.CompareAndSwap(int32(cur), int32(n)) {
+			return
+		}
+	}
+}
+
+func stageKeysMay(keys []uint64, st stageFilterClause) bool {
+	if len(st.aliasGroups) > 0 {
+		for _, g := range st.aliasGroups {
+			matched := false
+			for _, alt := range g {
+				if keysMay(keys, alt) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+		}
+		return true
+	}
+	if st.any {
+		return keysMayAny(keys, st.clauses)
+	}
+	return keysMay(keys, st.clauses)
 }
 
 func clauseMay(keys []uint64, c gramClause) bool {
@@ -661,6 +760,119 @@ func (e *Engine) searchFilterModeContext(ctx context.Context, ws []string, any b
 	return f
 }
 
+func planStageClauses(stages []*tieredScan) ([]stageFilterClause, bool) {
+	if len(stages) == 0 {
+		return nil, false
+	}
+	out := make([]stageFilterClause, 0, len(stages))
+	for _, st := range stages {
+		if st.alias != nil {
+			groups := make([][][]gramClause, 0, len(st.alias.groups))
+			for _, g := range st.alias.groups {
+				alts := make([][]gramClause, 0, len(g))
+				for _, term := range g {
+					ws := strings.Fields(term)
+					cs, ok := queryClauses(ws)
+					if !ok {
+						return nil, false
+					}
+					alts = append(alts, cs)
+				}
+				if len(alts) == 0 {
+					return nil, false
+				}
+				groups = append(groups, alts)
+			}
+			if len(groups) == 0 {
+				return nil, false
+			}
+			out = append(out, stageFilterClause{aliasGroups: groups})
+			continue
+		}
+		cs, ok := queryClauses(st.ws)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, stageFilterClause{clauses: cs, any: st.mode == fallbackRelaxedOR})
+	}
+	return out, true
+}
+
+// filterPlanContext builds a searchFilter matching the exact surviving stages of a searchPlan.
+// When only one non-alias stage survives, it delegates directly to the single-mode filter (AND or OR)
+// with zero extra bitset overhead. When multiple stages survive, each stage keeps its own bitset so
+// tightening p.stages immediately narrows index pruning without re-reading segments.
+func (ix *searchIndex) filterPlanContext(ctx context.Context, dir string, stages []*tieredScan, follow bool) *searchFilter {
+	if len(stages) == 1 && stages[0].alias == nil {
+		return ix.filterModeContext(ctx, dir, stages[0].ws, stages[0].mode == fallbackRelaxedOR, follow)
+	}
+	stats := searchStatsFromContext(ctx)
+	indexStart := time.Now()
+	defer stats.indexDone(indexStart)
+	spec, ok := planStageClauses(stages)
+	if !ok || ctx.Err() != nil {
+		return nil
+	}
+	for range 3 {
+		if ctx.Err() != nil {
+			return nil
+		}
+		snap := ix.snapshotContext(ctx, dir, follow)
+		if snap.empty() {
+			return nil
+		}
+		f := &searchFilter{
+			snap:       snap,
+			cand:       make([]bitset, len(snap.segs)),
+			stages:     spec,
+			stageCands: make([][]bitset, len(spec)),
+		}
+		f.active.Store(int32(len(spec)))
+		for si := range spec {
+			f.stageCands[si] = make([]bitset, len(snap.segs))
+		}
+		var err error
+		for i, seg := range snap.segs {
+			var perStage []bitset
+			perStage, f.cand[i], err = seg.candidatesStages(spec)
+			if err != nil {
+				break
+			}
+			for si := range spec {
+				f.stageCands[si][i] = perStage[si]
+			}
+		}
+		if err == nil {
+			return f
+		}
+		if ix.current() != snap {
+			continue
+		}
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errSegmentOther) {
+			ix.reloadContext(ctx, dir, snap)
+			continue
+		}
+		if damaged(err) {
+			ix.at(hookDamaged, "")
+			if !ix.spoil(snap) {
+				continue
+			}
+		}
+		return nil
+	}
+	return nil
+}
+
+func (e *Engine) searchFilterPlanContext(ctx context.Context, stages []*tieredScan) *searchFilter {
+	ix := &e.Store.search
+	was := ix.broken.Load()
+	f := ix.filterPlanContext(ctx, e.Store.searchDir(), stages, e.Store.readOnly)
+	if !was && ix.broken.Load() {
+		e.logf("search index: a check failed; searching without it until it is built again")
+	}
+	return f
+}
+
 // SearchIndexReady reports whether the archive has a search index: an update has finished since it was started (or
 // started again after a check failed), so searches read only what changed since and what can hold their words.
 func (s *Store) SearchIndexReady() bool {
@@ -707,19 +919,24 @@ func (s *Store) DiscardSearchIndex() error {
 	if s.ReadOnly() {
 		return ErrReadOnly
 	}
+	s.SearchIndexPurge()
 	ix := &s.search
 	ix.update.Lock()
 	defer ix.update.Unlock()
 	ix.mu.Lock()
-	defer ix.mu.Unlock()
 	if err := os.RemoveAll(s.searchDir()); err != nil {
+		ix.mu.Unlock()
 		return err
 	}
 	ix.state.Store(nil)
 	ix.content = nil
+	ix.contentOrder = nil
+	ix.contentBytes = 0
 	ix.ready.Store(false)
 	ix.broken.Store(false)
 	ix.purge.Store(true)
+	ix.mu.Unlock()
+	s.SearchIndexPurge()
 	return nil
 }
 
@@ -783,13 +1000,41 @@ func SearchIndexFileKind(path string) string {
 }
 
 // cloneWhere copies where for a new snapshot that adds seg (at index i) to it.
-func cloneWhere(where map[string]docRef, i int, seg *indexSeg) map[string]docRef {
-	out := maps.Clone(where)
-	if out == nil {
-		out = make(map[string]docRef, len(seg.docs))
+func cloneWhere(where locations, i int, seg *indexSeg) locations {
+	if len(where.base) == 0 && i == 0 {
+		return whereOf([]*indexSeg{seg})
 	}
+	out := make(map[string]docRef, len(where.delta)+len(seg.docs))
+	maps.Copy(out, where.delta)
 	for id, d := range seg.docs {
 		out[d.name] = docRef{seg: int32(i), id: uint32(id), mod: d.mod, size: d.size}
 	}
-	return out
+	return locations{base: where.base, delta: out}
+}
+
+// Opening or merging segments establishes an immutable base. Only the newer
+// names are copied on append. Log entries still take priority over both.
+type locations struct {
+	base, delta map[string]docRef
+}
+
+func (w locations) lookup(name string) (docRef, bool) {
+	if r, ok := w.delta[name]; ok {
+		return r, true
+	}
+	r, ok := w.base[name]
+	return r, ok
+}
+
+func (w locations) entries(yield func(string, docRef) bool) {
+	for name, r := range w.delta {
+		if !yield(name, r) {
+			return
+		}
+	}
+	for name, r := range w.base {
+		if _, shadowed := w.delta[name]; !shadowed && !yield(name, r) {
+			return
+		}
+	}
 }

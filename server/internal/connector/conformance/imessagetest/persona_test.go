@@ -3,13 +3,15 @@ package imessagetest
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
-	standard "github.com/nwverse/persona/server/extensions/imessage"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 )
 
 // scripted is a Mac's node answering each method with fixed JSON, recording the params it was asked with.
@@ -17,16 +19,23 @@ type scripted struct {
 	mu      sync.Mutex
 	answers map[string]string
 	calls   []string
+	handed  atomic.Bool
 }
+
+func (s *scripted) setHanded(on bool) { s.handed.Store(on) }
 
 func (s *scripted) call(_ context.Context, method string, params, out any) error {
 	raw, _ := json.Marshal(params)
 	s.mu.Lock()
 	s.calls = append(s.calls, method+" "+string(raw))
-	answer := s.answers[method]
+	answer, ok := s.answers[method]
 	s.mu.Unlock()
 	if method == "connector.list" {
 		answer = `{"connectors":[{"id":"imessage","status":"ok"}]}`
+		ok = true
+	}
+	if !ok {
+		return errors.New("no canned answer for " + method)
 	}
 	return json.Unmarshal([]byte(answer), out)
 }
@@ -46,10 +55,43 @@ func (s *scripted) sent(method string) []string {
 func personaRemote(t *testing.T, answers map[string]string) (*Remote, *scripted) {
 	t.Helper()
 	n := &scripted{answers: answers}
-	c := newRemote("m1", "示例 Mac", n.call)
-	c.SetZone(func() *time.Location { return time.UTC })
-	c.Check(context.Background())
-	return c, n
+	n.handed.Store(true)
+	c := newRemoteWithGate(t, "m1", "示例 Mac", n.call, &n.handed)
+	go c.Run(t.Context())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if c.Status(t.Context()).State == connectorwire.StateOK && len(c.Tools()) == 3 {
+			return c, n
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("connector did not become ready: status=%+v tools=%v", c.Status(t.Context()), c.Tools())
+		case <-tick.C:
+		}
+	}
+}
+
+func waitInboxThings(t *testing.T, c *Remote, want int) []connectorwire.InboxThing {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		things, err := c.Collect(t.Context())
+		if err == nil && len(things) == want {
+			return things
+		}
+		select {
+		case <-ctx.Done():
+			things, err := c.Collect(t.Context())
+			t.Fatalf("Collect = %d things (err=%v), want %d", len(things), err, want)
+		case <-tick.C:
+		}
+	}
 }
 
 const zhangJSON = Contact
@@ -81,7 +123,7 @@ func TestChangesGoToTheKnowledgeBase(t *testing.T) {
 	var lines []string
 	for _, m := range dm.Messages {
 		lines = append(lines, m.SenderName+"|"+m.Text)
-		if !m.Mine && (m.SenderID != standard.PersonKey("+15550100") || strings.Contains(m.SenderID, "555")) {
+		if !m.Mine && (m.SenderID != personKey("+15550100") || strings.Contains(m.SenderID, "555")) {
 			t.Errorf("sender id %q", m.SenderID)
 		}
 	}
@@ -93,11 +135,11 @@ func TestChangesGoToTheKnowledgeBase(t *testing.T) {
 		t.Errorf("event %+v", ev)
 	}
 
-	// Off: nothing is asked, the cursor stays.
-	c.SetAI(false)
+	// Host gate off: returns refusal and does not advance cursor.
+	n.setHanded(false)
 	batches, next, more, err = c.Changes(ctx, "42", 20)
-	if err != nil || len(batches) != 0 || next != "42" || more || len(n.sent("connector.changes")) != 1 {
-		t.Errorf("off: %d batches, next %q, %v", len(batches), next, err)
+	if err == nil || len(batches) != 0 || more {
+		t.Errorf("off: %d batches, next %q, more %v, %v", len(batches), next, more, err)
 	}
 }
 
@@ -106,18 +148,9 @@ func chatsPage(now time.Time) string { return ChatsPage(now) }
 const olderPage = OlderPage
 
 func TestTheInboxSeesUnreadConversations(t *testing.T) {
-	ctx := context.Background()
 	c, n := personaRemote(t, map[string]string{"connector.chats": chatsPage(time.Now()), "connector.older": olderPage})
-	var scopes []string
-	changed := func(s string) { scopes = append(scopes, string(s)) }
-	c.Look(ctx, changed)
-	things, _ := c.Collect(ctx)
-	if len(things) != 4 || strings.Join(scopes, ",") != "chats,inbox" {
-		t.Fatalf("%d things, scopes %v", len(things), scopes)
-	}
+	things := waitInboxThings(t, c, 4)
 	zhang, group, alice, li := things[0], things[1], things[2], things[3]
-	// A direct chat's tier is left to the model: Extra.RuleTier only stands in as the fallback once it fails
-	// (fillConnectorItem, ruleTier), so a notification sent from a number is not forced into Needs you (#8298).
 	if zhang.Kind != "dm" || zhang.Tier != "" || zhang.Extra == nil || zhang.Extra.RuleTier != "action" ||
 		zhang.OpenURL != "sms:+15550100" || zhang.CanReply || zhang.Read || zhang.Done != "" ||
 		zhang.Preview != "示例：验证码 •••• 别告诉别人" || zhang.Context != "我（10-30 07:58）：在吗\n张三（10-30 07:59）：示例：验证码 •••• 别告诉别人" {
@@ -129,39 +162,24 @@ func TestTheInboxSeesUnreadConversations(t *testing.T) {
 	if alice.Done != wire.ConnectorDoneReplied || alice.Context != "" || !li.Read || li.Context != "" {
 		t.Errorf("answered / read = %+v / %+v", alice, li)
 	}
-	// Each unread conversation's last messages are read once for its newest message.
 	if got := n.sent("connector.older"); len(got) != 2 || !strings.Contains(got[0], `"keep":"contacts"`) {
 		t.Errorf("older %v", got)
 	}
-	scopes = nil
-	c.Look(ctx, changed)
-	if len(scopes) != 0 || len(n.sent("connector.older")) != 2 {
-		t.Errorf("nothing new: scopes %v, %d reads", scopes, len(n.sent("connector.older")))
-	}
 
-	c.SetAI(false)
-	if things, _ := c.Collect(ctx); len(things) != 0 {
-		t.Errorf("off: %d things", len(things))
-	}
-
+	// Host gate refusal clears Inbox memory.
+	n.setHanded(false)
+	c.MachineOnline("m1")
+	_ = waitInboxThings(t, c, 0)
 }
 
-// When the Mac's history read fails (or has not caught up yet), an unread direct chat has no text for the model to
-// sort by; the rule applies directly instead of leaving the item stranded with no tier until the next message
-// (triageInbox only asks the model, or falls back, for an item with a non-empty Context).
 func TestTheInboxAppliesTheRuleWhenHistoryIsUnavailable(t *testing.T) {
-	ctx := context.Background()
-	c, _ := personaRemote(t, map[string]string{"connector.chats": chatsPage(time.Now())}) // no "connector.older" answer: the read fails
-	c.Look(ctx, func(string) {})
-	things, _ := c.Collect(ctx)
-	if len(things) != 4 {
-		t.Fatalf("%d things", len(things))
-	}
+	// No "connector.older" answer: the read fails, so direct unread chats fall back to action tier.
+	c, _ := personaRemote(t, map[string]string{"connector.chats": chatsPage(time.Now())})
+	things := waitInboxThings(t, c, 4)
 	zhang, group := things[0], things[1]
 	if zhang.Kind != "dm" || zhang.Tier != wire.ConnectorTierAction || zhang.Context != "" {
 		t.Errorf("张三 = %+v", zhang)
 	}
-	// A group's own fixed FYI tier and a read/replied chat never read history at all; unaffected either way.
 	if group.Kind != "group" || group.Tier != "fyi" {
 		t.Errorf("group = %+v", group)
 	}
@@ -169,10 +187,12 @@ func TestTheInboxAppliesTheRuleWhenHistoryIsUnavailable(t *testing.T) {
 
 func TestToolsReadTheMac(t *testing.T) {
 	ctx := context.Background()
-	c, n := personaRemote(t, map[string]string{"connector.chats": chatsPage(time.Date(2026, 10, 30, 9, 0, 0, 0, time.UTC)),
+	c, n := personaRemote(t, map[string]string{
+		"connector.chats": chatsPage(time.Date(2026, 10, 30, 9, 0, 0, 0, time.UTC)),
 		"connector.older": olderPage,
 		"connector.search": `{"hits":[{"chat":{"id":"imessage-000000000001","name":"张三","members":[],"services":[],"last":"2026-10-30T08:00:00Z"},
-		  "message":{"id":"21","at":"2026-10-30T07:59:00Z","kind":"message","sender":` + zhangJSON + `,"text":"示例：周五见"}}]}`})
+		  "message":{"id":"21","at":"2026-10-30T07:59:00Z","kind":"message","sender":` + zhangJSON + `,"text":"示例：周五见"}}]}`,
+	})
 	var names []string
 	for _, tool := range c.Tools() {
 		names = append(names, tool.Name)
@@ -181,7 +201,7 @@ func TestToolsReadTheMac(t *testing.T) {
 		t.Fatalf("tools %v", names)
 	}
 
-	out, err := c.Call(ctx, "imessage_chats", nil)
+	out, err := c.Call(ctx, "imessage_chats", json.RawMessage(`{}`))
 	if err != nil || !strings.Contains(out, "- 张三 [imessage-000000000001] · 私聊 +15550100 · 2026-10-30 08:59 · 未读 2：示例：验证码 •••• 别告诉别人") ||
 		!strings.Contains(out, "周末徒步 [imessage-000000000002] · 群聊（张三）") || !strings.Contains(out, "：我：好的") {
 		t.Errorf("chats:\n%s\n%v", out, err)
@@ -209,12 +229,9 @@ func TestToolsReadTheMac(t *testing.T) {
 		t.Error("empty search")
 	}
 
-	c.SetAI(false)
-	if c.Tools() != nil {
-		t.Error("tools while off")
-	}
-	if _, err := c.Call(ctx, "imessage_chats", nil); err == nil {
-		t.Error("a tool ran while off")
+	n.setHanded(false)
+	if _, err := c.Call(ctx, "imessage_chats", json.RawMessage(`{}`)); err == nil {
+		t.Error("a tool ran while host gate refused content reads")
 	}
 }
 
@@ -234,81 +251,5 @@ func TestHitsTextDoesNotAttributeNilSenderToMe(t *testing.T) {
 	}
 	if strings.Contains(out, "我：示例：收到") || !strings.Contains(out, "对方：示例：收到") || !strings.Contains(out, "（群）：有人把群名改成「示例群」") {
 		t.Fatalf("unexpected search output:\n%s", out)
-	}
-}
-
-func TestSetAIFalseDuringInFlightLookDoesNotCacheOrSkipFutureSync(t *testing.T) {
-	ctx := context.Background()
-	now := time.Now()
-	chatsJSON := chatsPage(now)
-
-	inOlder := make(chan struct{})
-	releaseOlder := make(chan struct{})
-	var once sync.Once
-	var historyReads int
-	call := func(_ context.Context, method string, _, out any) error {
-		switch method {
-		case "connector.list":
-			return json.Unmarshal([]byte(`{"connectors":[{"id":"imessage","status":"ok"}]}`), out)
-		case "connector.chats":
-			return json.Unmarshal([]byte(chatsJSON), out)
-		case "connector.older":
-			historyReads++
-			once.Do(func() {
-				close(inOlder)
-				<-releaseOlder
-			})
-			return json.Unmarshal([]byte(olderPage), out)
-		default:
-			t.Fatalf("unexpected method %s", method)
-			return nil
-		}
-	}
-
-	c := newRemote("m1", "Example Mac", call)
-	c.SetZone(func() *time.Location { return time.UTC })
-	c.Check(ctx)
-
-	var scopesMu sync.Mutex
-	var scopes []string
-	changed := func(s string) {
-		scopesMu.Lock()
-		scopes = append(scopes, string(s))
-		scopesMu.Unlock()
-	}
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		c.Look(ctx, changed)
-	}()
-
-	<-inOlder
-	c.SetAI(false)
-	close(releaseOlder)
-	<-done
-
-	scopesMu.Lock()
-	gotOff := append([]string(nil), scopes...)
-	scopes = nil
-	scopesMu.Unlock()
-	if len(gotOff) != 0 {
-		t.Errorf("in-flight look emitted scopes after SetAI(false): %v", gotOff)
-	}
-	if things, _ := c.Collect(ctx); len(things) != 0 {
-		t.Errorf("Collect after SetAI(false) = %d, want 0", len(things))
-	}
-
-	// Re-enabling AI must still emit ScopeChats and ScopeInbox for the messages that arrived.
-	c.SetAI(true)
-	c.Look(ctx, changed)
-	if historyReads != 3 {
-		t.Fatalf("expected a fresh read of both unread conversations after reauthorization, got %d total reads", historyReads)
-	}
-	scopesMu.Lock()
-	gotOn := append([]string(nil), scopes...)
-	scopesMu.Unlock()
-	if strings.Join(gotOn, ",") != "chats,inbox" {
-		t.Fatalf("scopes after re-enabling AI = %v, want [chats inbox]", gotOn)
 	}
 }

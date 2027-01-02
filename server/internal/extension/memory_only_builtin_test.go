@@ -90,6 +90,35 @@ func TestMemoryOnlyFirstSwitchInsertsOnce(t *testing.T) {
 	}
 }
 
+func TestWriteKeepsStopShellRevisionDistinct(t *testing.T) {
+	at := time.Date(2026, 12, 31, 1, 2, 3, 0, time.UTC)
+	now := at.Add(500 * time.Nanosecond)
+	for _, tc := range []struct {
+		name string
+		row  Record
+	}{
+		{name: "fresh shell", row: Record{ID: "fresh-shell", Source: SourceBuiltin, InstalledAt: at, Config: json.RawMessage(`{}`)}},
+		{name: "first row", row: Record{ID: "first-row", Source: SourceBuiltin, Config: json.RawMessage(`{}`)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newMemStore()
+			reg := NewRegistry(t.TempDir(), store, nil, 0)
+			reg.now = func() time.Time { return now }
+			revision, err := reg.write(t.Context(), tc.row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			written := store.rows[tc.row.ID]
+			if !written.InstalledAt.Equal(written.InstalledAt.Truncate(time.Microsecond)) {
+				t.Fatalf("installed_at has sub-microsecond precision: %s", written.InstalledAt)
+			}
+			if !revision.After(written.InstalledAt) || !written.UpdatedAt.Equal(revision) {
+				t.Fatalf("revision %s is not after installation %s; stored %s", revision, written.InstalledAt, written.UpdatedAt)
+			}
+		})
+	}
+}
+
 func TestMemoryOnlyFirstWriteFailurePublishesNothing(t *testing.T) {
 	store := &firstWriteStore{memStore: newMemStore(), putErr: errors.New("write failed")}
 	reg := firstWriteRegistry(t, store)

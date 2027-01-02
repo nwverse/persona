@@ -3,6 +3,7 @@ package runtime
 import (
 	"time"
 
+	"github.com/nwverse/persona/server/internal/cronrule"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -10,7 +11,7 @@ func AllStoppedSince(c proto.Session, now time.Time) (time.Time, bool) {
 	background := c.BackgroundWorking || c.BackgroundWaiting || BackgroundRunning(c)
 	if c.State != proto.StateIdle && c.State != proto.StateUnread && !(c.State == proto.StateWorking && background) ||
 		c.Status != proto.StatusIdle && c.Status != proto.StatusDone || c.Starting ||
-		c.PendingInteractions > 0 || c.AwaitsReply || len(c.Queued) > 0 || c.Loop != nil ||
+		c.PendingInteractions > 0 || c.AwaitsReply || proto.HasQueuedInput(c) || c.Loop != nil ||
 		c.TurnErrorResumes {
 		return time.Time{}, false
 	}
@@ -42,7 +43,9 @@ func AllStoppedSince(c proto.Session, now time.Time) (time.Time, bool) {
 // Background labels alone do not prove progress. Use observed activity where it
 // exists, otherwise the start time. Without either, the parent's known stop bounds
 // the age: its background work started before it stopped. A monitor with a future
-// expiry is a timed wake. Activity timestamps also rearm deduplication.
+// expiry or a declared future schedule wake (one-shot timer or recurring cron) is
+// a timed wake; a missed cron wake behaves like a missed Work.WakeAt and must be
+// overdue for the full quiet interval. Activity timestamps also rearm deduplication.
 func AllStoppedBackground(c proto.Session, now time.Time) (latest time.Time, waiting bool) {
 	latest = c.UpdatedAt
 	advance := func(at time.Time) {
@@ -58,9 +61,6 @@ func AllStoppedBackground(c proto.Session, now time.Time) (latest time.Time, wai
 		advance(*c.ActivityAt)
 	}
 	for b := range c.BlockingBackground() {
-		if b.Kind == "monitor" && b.ExpiresAt != nil && b.ExpiresAt.After(now) {
-			return latest, true
-		}
 		advance(b.StartedAt)
 	}
 	for _, a := range c.Subagents {
@@ -89,5 +89,20 @@ func AllStoppedBackground(c proto.Session, now time.Time) (latest time.Time, wai
 	if w := c.Work; w != nil && (w.InteractionID != "" || !w.WakeAt.IsZero() && w.WakeAt.After(now)) {
 		return latest, true
 	}
+	base := latest
+	var missedWake time.Time
+	for b := range c.BlockingBackground() {
+		if b.Kind != proto.BackgroundTaskKindMonitor {
+			continue
+		}
+		wake, recurring := cronrule.MonitorWake(b.Description, b.StartedAt, b.ExpiresAt, base, now.Location())
+		if wake.After(now) {
+			return latest, true
+		}
+		if recurring && wake.After(missedWake) {
+			missedWake = wake
+		}
+	}
+	advance(missedWake)
 	return latest, false
 }

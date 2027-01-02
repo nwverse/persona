@@ -6,7 +6,7 @@
 import { pinDraftPreview } from "../../test/composer-placements";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Item, Session } from "../../lib/types";
 import { setQuotes } from "../../lib/drafts";
 import { storedValue } from "../../lib/compatibility";
@@ -59,10 +59,10 @@ const flush = async () => {
   for (let i = 0; i < 4; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 };
 const box = () => host.querySelector<HTMLTextAreaElement>("textarea")!;
-const typeInto = (text: string) =>
+const typeInto = (text: string, field = box()) =>
   act(() => {
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box(), text);
-    box().dispatchEvent(new Event("input", { bubbles: true }));
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, text);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
   });
 const sendButton = () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-composer.send")}"]`)!;
 const pressEnter = () => act(() => void box().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
@@ -99,6 +99,17 @@ const sendRefused = async (text: string) => {
   expect(dialogOpen()).toBe(true);
   expect(clearAndSend()).toBeDefined();
 };
+
+// The chat's lazy parts, so that no case starts with their first load.
+beforeAll(() => Promise.all([
+  import("../../lib/compare-runs"), import("../../lib/image-scale"), import("../../lib/outbox-ask"), import("../../lib/outbox-receipts"), import("../../lib/payload-images-idb"),
+  import("../../lib/saved-prompts"), import("../../ui/coding-agent-avatar-parts"),
+  import("../assistant/DecisionPager"), import("../assistant/MainRuntimeBadge"), import("../assistant/urgent-calls"), import("../session/TerminalPanel"),
+  import("../shell/chat/AgentStatusLine"), import("../shell/chat/QueuePanel"), import("../shell/chat/ReadOnlyAgentLine"), import("../shell/chat/ReplyBar"), import("../shell/chat/RunningStatusBar"),
+  import("./ChatEmptyState"), import("./ChatNavRail"), import("./CommentMarks"), import("./ComposerOverlays"), import("./ComposerQuotaRing"), import("./ForwardCard"), import("./InboxBack"),
+  import("./mode-changes"), import("./QuestionMarksHost"), import("./session-mode-writes"), import("./staged-scroll"), import("./SwarmBoardBar"),
+  import("./transcript-catch-up"), import("./TurnStatusCapsuleBody"),
+]), 60_000);
 
 beforeEach(() => {
   localStorage.clear();
@@ -162,8 +173,8 @@ it.each(["disconnected", "terminal-ready"] as const)(
   },
 );
 
-// A stopped Agent that can be resumed keeps the composer, and its next message resumes it (#40706); one that cannot gets
-// the read-only footer. The draft survives both.
+// A stopped Agent that can be resumed keeps the composer, and its next message resumes it (#40706); one that cannot
+// keeps the focused composer until blur (#36245) and then shows the read-only footer. The draft survives both.
 it.each([false, true])("keeps the saved draft while the Agent is stopped and on recovery (resumable %s)", async (terminal) => {
   answering();
   const writable = captured.session;
@@ -177,10 +188,16 @@ it.each([false, true])("keeps the saved draft while the Agent is stopped and on 
   captured.session = { ...writable, status: "offline", state: "offline", capabilities: { read: true, send: false, terminal } };
   await render();
   await flush();
+  expect(box().value).toBe("keep this draft");
   if (terminal) {
-    expect(box().value).toBe("keep this draft");
     await saved(); // the composer is still open, so the draft is stored by its own timer, not by closing
-  } else expect(box()).toBeNull();
+  } else {
+    // While focused, #36245 preserves the composer with sending disabled; blurring switches to the read-only footer.
+    expect(sendButton().disabled).toBe(true);
+    act(() => box().blur());
+    await flush();
+    expect(box()).toBeNull();
+  }
   expect(storedValue(DRAFT_KEY)).toBe("keep this draft");
   captured.session = writable;
   await render();
@@ -209,7 +226,7 @@ describe("Markdown drafts in Assistant conversations", () => {
     try {
       await act(async () => show());
       const field = host.querySelector<HTMLTextAreaElement>("textarea[data-composer-input]")!;
-      typeInto("**selected** draft");
+      typeInto("**selected** draft", field); // the waiting card, above it, has a box of its own
       field.setSelectionRange(2, 10);
       await act(async () => vi.dynamicImportSettled());
       await act(async () => preview()!.click());
@@ -251,7 +268,11 @@ describe("Markdown drafts in Assistant conversations", () => {
     transcript.items = [{ id: "first", seq: 1, role: "assistant", kind: "text", text: "Hello" }];
     answering(ok);
     await act(async () => root.render(<Shell />));
-    if (collapse) act(() => host.querySelector<HTMLButtonElement>("[data-composer-collapsed-bar]")!.click());
+    if (collapse) {
+      act(() => host.querySelector<HTMLButtonElement>("[data-composer-collapsed-bar]")!.click());
+      // Opening focuses the box a frame later. Collapsed again before that frame, it would open once more.
+      await act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    }
     const field = box();
     const source = "# Weekend";
     typeInto(source);

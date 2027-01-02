@@ -15,11 +15,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/webpush"
@@ -127,10 +129,10 @@ func (f *fakePushService) browser(t *testing.T, path string) *webpushtest.Browse
 }
 
 // webPushHub is a test hub whose Web Push posts to f, without waits between tries.
-func webPushHub(t *testing.T, f *fakePushService) *Hub {
+func webPushHub(t *testing.T, f *fakePushService, wiring ...func(*push.Config)) *Hub {
 	t.Helper()
-	h := newTestHub(t)
-	w := h.push.web
+	h := testPush(newTestHub(t), wiring...)
+	w := h.push.WebPusher()
 	w.SetHTTPClient(f.srv.Client())
 	host, _ := url.Parse(f.srv.URL)
 	w.SetEndpointChecker(func(raw string) (string, error) {
@@ -146,7 +148,7 @@ func webPushHub(t *testing.T, f *fakePushService) *Hub {
 // subscribeBody is what a page PUTs for b.
 func subscribeBody(t *testing.T, h *Hub, b *webpushtest.Browser, extra string) string {
 	t.Helper()
-	key, err := h.push.web.Key(context.Background())
+	key, err := h.push.WebPusher().Key(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,14 +196,14 @@ func TestWebPushDeliversNotifyEventsToASubscribedBrowser(t *testing.T) {
 	if st["current"] != true || st["browser"] != "Chrome on macOS" || st["host"] != "127.0.0.1" {
 		t.Fatalf("status %v", st)
 	}
-	if s, _ := h.push.web.Get("web-one"); len(s.Features) != 1 || s.Features[0] != "elicitation" || s.Locale != "en" {
+	if s, _ := h.push.WebPusher().Get("web-one"); len(s.Features) != 1 || s.Features[0] != "elicitation" || s.Locale != "en" {
 		t.Fatalf("kept %+v", s)
 	}
 
-	h.notifyDone(assistantwire.AssistantID, "done", "m1", "Laptop", "s1", "Fix the login", "All tests pass", pushWants{Kind: "done", Took: time.Hour, Long: time.Minute})
+	h.notifyDone(assistantwire.AssistantID, "done", "m1", "Laptop", "s1", "Fix the login", "All tests pass", push.Wants{Kind: "done", Took: time.Hour, Long: time.Minute})
 	r := f.next(t)
 	msg := webOpened(t, b, r)
-	want := donePayloadIn(i18n.En, "m1", "Laptop", "s1", "Fix the login", "All tests pass")["aps"].(map[string]any)["alert"].(map[string]any)
+	want := pushburst.DonePayloadIn(i18n.En, "m1", "Laptop", "s1", "Fix the login", "All tests pass")["aps"].(map[string]any)["alert"].(map[string]any)
 	if msg["kind"] != "done" || msg["machine_id"] != "m1" || msg["session_id"] != "s1" || msg["title"] != want["title"] || msg["body"] != want["body"] || msg["quiet"] != nil {
 		t.Fatalf("done push %v, alert %v", msg, want)
 	}
@@ -217,7 +219,7 @@ func TestWebPushDeliversNotifyEventsToASubscribedBrowser(t *testing.T) {
 	h.notifyInteraction(assistantwire.AssistantID, ix, "Laptop", false)
 	r = f.next(t)
 	msg = webOpened(t, b, r)
-	alert := interactionPayloadIn(i18n.En, ix, "Laptop")["aps"].(map[string]any)["alert"].(map[string]any)
+	alert := pushburst.InteractionPayloadIn(i18n.En, ix, "Laptop")["aps"].(map[string]any)["alert"].(map[string]any)
 	if msg["kind"] != "interaction" || msg["interaction_id"] != "ix1" || msg["title"] != alert["title"] || msg["body"] != alert["body"] {
 		t.Fatalf("card push %v, alert %v", msg, alert)
 	}
@@ -250,7 +252,7 @@ func TestWebPushSkipsABrowserWithAPageOpen(t *testing.T) {
 	b := f.browser(t, "/push/open")
 	subscribe(t, h, mux, "web-open", b, "")
 	done := func() {
-		h.notifyDone(assistantwire.AssistantID, "done", "m1", "Laptop", "s1", "t", "x", pushWants{Kind: "done", Took: time.Hour, Long: time.Minute})
+		h.notifyDone(assistantwire.AssistantID, "done", "m1", "Laptop", "s1", "t", "x", push.Wants{Kind: "done", Took: time.Hour, Long: time.Minute})
 	}
 	page := &client{device: "credential-1", out: make(chan []byte, 8)}
 	h.mu.Lock()
@@ -268,9 +270,9 @@ func TestWebPushSkipsABrowserWithAPageOpen(t *testing.T) {
 	webOpened(t, b, f.next(t))
 
 	// A page from before device_id, signed in with the credential that subscribed.
-	s, _ := h.push.web.Get("web-open")
+	s, _ := h.push.WebPusher().Get("web-open")
 	s.Credential = "credential-2"
-	requireNoError(t, h.push.web.Subscribe(s))
+	requireNoError(t, h.push.WebPusher().Subscribe(s))
 	old := &client{device: "credential-2", out: make(chan []byte, 8)}
 	h.mu.Lock()
 	h.clients[old] = struct{}{}
@@ -292,34 +294,34 @@ func TestWebPushFollowsTheBrowsersSettings(t *testing.T) {
 		h.notifyInteraction(assistantwire.AssistantID, proto.Interaction{ID: id, MachineID: "m1", SessionID: "s1", Kind: proto.IxQuestion, Summary: "Which one?"}, "Laptop", false)
 	}
 	finished := func(took time.Duration) {
-		h.notifyDone(assistantwire.AssistantID, "done", "m1", "Laptop", "s1", "t", "x", pushWants{Kind: "done", Took: took, Long: time.Minute})
+		h.notifyDone(assistantwire.AssistantID, "done", "m1", "Laptop", "s1", "t", "x", push.Wants{Kind: "done", Took: took, Long: time.Minute})
 	}
-	set := func(p NotifyPrefs) {
+	set := func(p push.NotifyPrefs) {
 		t.Helper()
-		if err := h.push.setPrefs("web-prefs", p); err != nil {
+		if err := setPrefs(h.push, "web-prefs", p); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	set(NotifyPrefs{Input: false, Done: DoneAlways})
+	set(push.NotifyPrefs{Input: false, Done: push.DoneAlways})
 	card("q1")
 	f.none(t)
 	finished(time.Second)
 	webOpened(t, b, f.next(t))
 
-	set(NotifyPrefs{Input: true, Done: DoneLong})
+	set(push.NotifyPrefs{Input: true, Done: push.DoneLong})
 	finished(time.Second)
 	f.none(t)
 	card("q2")
 	webOpened(t, b, f.next(t))
 
-	set(NotifyPrefs{Input: true, Done: DoneAlways, MutedManagers: []string{assistantwire.AssistantID}})
+	set(push.NotifyPrefs{Input: true, Done: push.DoneAlways, MutedManagers: []string{assistantwire.AssistantID}})
 	card("q3")
 	finished(time.Hour)
 	f.none(t)
 
-	set(NotifyPrefs{Input: true, Done: DoneAlways, Quiet: QuietHours{Enabled: true, Start: "00:00", End: "23:59", TZ: "UTC"}})
-	h.push.now = func() time.Time { return time.Date(2026, 11, 14, 12, 0, 0, 0, time.UTC) }
+	set(push.NotifyPrefs{Input: true, Done: push.DoneAlways, Quiet: push.QuietHours{Enabled: true, Start: "00:00", End: "23:59", TZ: "UTC"}})
+	setPushClock(h, func() time.Time { return time.Date(2026, 11, 14, 12, 0, 0, 0, time.UTC) })
 	finished(time.Hour)
 	f.none(t)
 	card("q4")
@@ -335,26 +337,26 @@ func TestWebPushUsesRegistrationPreferencesForSubscriptionCredential(t *testing.
 	disablePushGradingForTest(t, h.push)
 	b := f.browser(t, "/push/credential-prefs")
 	subscribe(t, h, h.routes(), "browser-client-id", b, "")
-	s, _ := h.push.web.Get("browser-client-id")
+	s, _ := h.push.WebPusher().Get("browser-client-id")
 	s.Credential = credential
-	requireNoError(t, h.push.web.Subscribe(s))
-	requireNoError(t, h.push.register(Device{DeviceID: registration, CredentialID: credential, Credential: credential}))
-	h.push.now = func() time.Time { return time.Date(2026, time.December, 5, 12, 0, 0, 0, time.UTC) }
-	payload := notifyPayload(notifyRequest{Title: "notice"}, "", "")
+	requireNoError(t, h.push.WebPusher().Subscribe(s))
+	requireNoError(t, register(h.push, push.Device{DeviceID: registration, CredentialID: credential, Credential: credential}))
+	setPushClock(h, func() time.Time { return time.Date(2026, time.December, 5, 12, 0, 0, 0, time.UTC) })
+	payload := pushburst.NotifyPayload(extwire.NotifyRequest{Title: "notice"}, "", "")
 	build := func(i18n.Lang) map[string]any { return payload }
-	input := pushWants{Kind: "input"}.fn()
+	input := push.Wants{Kind: "input"}.Takes()
 
-	requireNoError(t, h.push.setPrefs(registration, NotifyPrefs{Input: false}))
-	h.notifyWSFrom("manager", kindAlert, build, input, quietNone)
+	requireNoError(t, setPrefs(h.push, registration, push.NotifyPrefs{Input: false}))
+	h.notifyWSFrom("manager", push.KindAlert, build, input, push.QuietNone)
 	f.none(t)
 
-	requireNoError(t, h.push.setPrefs(registration, NotifyPrefs{Input: true, MutedManagers: []string{"manager"}}))
-	h.notifyWSFrom("manager", kindAlert, build, input, quietNone)
+	requireNoError(t, setPrefs(h.push, registration, push.NotifyPrefs{Input: true, MutedManagers: []string{"manager"}}))
+	h.notifyWSFrom("manager", push.KindAlert, build, input, push.QuietNone)
 	f.none(t)
 
-	requireNoError(t, h.push.setPrefs(registration, NotifyPrefs{Input: true,
-		Quiet: QuietHours{Enabled: true, Start: "00:00", End: "23:59", TZ: "UTC"}}))
-	h.notifyWSFrom("manager", kindAlert, build, input, quietHush)
+	requireNoError(t, setPrefs(h.push, registration, push.NotifyPrefs{Input: true,
+		Quiet: push.QuietHours{Enabled: true, Start: "00:00", End: "23:59", TZ: "UTC"}}))
+	h.notifyWSFrom("manager", push.KindAlert, build, input, push.QuietHush)
 	if msg := webOpened(t, b, f.next(t)); msg["quiet"] != true {
 		t.Fatalf("quiet-hours Web Push = %v", msg)
 	}
@@ -364,8 +366,8 @@ func TestWebPushUsesRegistrationPreferencesForSubscriptionCredential(t *testing.
 	addTestClient(h, page)
 	h.onClientMessage(context.Background(), page, []byte(`{"type":"client_hello","device_id":"browser-client-id","features":["ws_notify"]}`))
 	<-page.out // client_hello_ack
-	requireNoError(t, h.push.setPrefs(registration, NotifyPrefs{Input: true}))
-	h.notifyWSFrom("manager", kindAlert, build, input, quietNone)
+	requireNoError(t, setPrefs(h.push, registration, push.NotifyPrefs{Input: true}))
+	h.notifyWSFrom("manager", push.KindAlert, build, input, push.QuietNone)
 	f.none(t)
 	requireEqual(t, len(ringDecoded(t, ringSent(page))), 1, "live notifications")
 	requireEqual(t, len(h.rings.devices[credential].events), 0, "retained duplicate notifications")
@@ -384,8 +386,8 @@ func TestWebPushIsWrittenInTheBrowsersLanguage(t *testing.T) {
 	ix := proto.Interaction{ID: "p1", MachineID: "m1", SessionID: "s1", Kind: proto.IxPermission, Summary: "Bash: ls"}
 	h.notifyInteraction(assistantwire.AssistantID, ix, "Laptop", false)
 	msg := webOpened(t, b, f.next(t))
-	ja := interactionPayloadIn(i18n.Ja, ix, "Laptop")["aps"].(map[string]any)["alert"].(map[string]any)
-	en := interactionPayloadIn(i18n.En, ix, "Laptop")["aps"].(map[string]any)["alert"].(map[string]any)
+	ja := pushburst.InteractionPayloadIn(i18n.Ja, ix, "Laptop")["aps"].(map[string]any)["alert"].(map[string]any)
+	en := pushburst.InteractionPayloadIn(i18n.En, ix, "Laptop")["aps"].(map[string]any)["alert"].(map[string]any)
 	if msg["title"] != ja["title"] || ja["title"] == en["title"] {
 		t.Fatalf("title %v, ja %v, en %v", msg["title"], ja["title"], en["title"])
 	}
@@ -397,14 +399,14 @@ func TestWebPushRetriesAndDropsAGoneSubscription(t *testing.T) {
 	f := newFakePushService(t)
 	h := webPushHub(t, f)
 	disablePushGradingForTest(t, h.push)
-	h.push.web.SetRetryWaits([]time.Duration{time.Millisecond, time.Millisecond})
+	h.push.WebPusher().SetRetryWaits([]time.Duration{time.Millisecond, time.Millisecond})
 	mux := h.routes()
 	b := f.browser(t, "/push/gone")
 	subscribe(t, h, mux, "web-gone", b, "")
 	results := make(chan int, 8)
-	h.push.web.SetOnSent(func(_ string, status int, _ error) { results <- status })
+	h.push.WebPusher().SetOnSent(func(_ string, status int, _ error) { results <- status })
 	done := func() {
-		h.notifyDone(assistantwire.AssistantID, "done", "m1", "Laptop", "s1", "t", "x", pushWants{Kind: "done", Took: time.Hour, Long: time.Minute})
+		h.notifyDone(assistantwire.AssistantID, "done", "m1", "Laptop", "s1", "t", "x", push.Wants{Kind: "done", Took: time.Hour, Long: time.Minute})
 	}
 	f.answer(http.StatusServiceUnavailable)
 	done()
@@ -420,7 +422,7 @@ func TestWebPushRetriesAndDropsAGoneSubscription(t *testing.T) {
 	if s := <-results; s != http.StatusGone {
 		t.Fatalf("gone: %d", s)
 	}
-	if _, ok := h.push.web.Get("web-gone"); ok {
+	if _, ok := h.push.WebPusher().Get("web-gone"); ok {
 		t.Fatal("a gone subscription was kept")
 	}
 	done()
@@ -468,7 +470,7 @@ func TestWebPushDispatchFinishesAnOlderAlertBeforeANewerOne(t *testing.T) {
 			f := newFakePushService(t)
 			h := webPushHub(t, f)
 			disablePushGradingForTest(t, h.push)
-			h.push.web.SetRetryWaits([]time.Duration{500 * time.Millisecond})
+			h.push.WebPusher().SetRetryWaits([]time.Duration{500 * time.Millisecond})
 			mux := h.routes()
 			b := f.browser(t, "/push/fifo")
 			subscribe(t, h, mux, "web-fifo", b, "")
@@ -513,7 +515,7 @@ func TestWebPushDispatchAdvancesAfterTerminalFailure(t *testing.T) {
 				err    error
 			}
 			outcomes := make(chan outcome, 2)
-			h.push.web.SetOnSent(func(_ string, status int, err error) { outcomes <- outcome{status, err} })
+			h.push.WebPusher().SetOnSent(func(_ string, status int, err error) { outcomes <- outcome{status, err} })
 
 			notifyWebAlert(t, h, mux, "old", "progress")
 			if title := webOpened(t, b, f.next(t))["title"]; title != "old" {
@@ -538,7 +540,7 @@ func TestWebPushDispatchAdvancesAfterTerminalFailure(t *testing.T) {
 				requireThat(t, got[1].status == http.StatusCreated && got[1].err == nil, "second outcome %+v", got[1])
 				requireEqual(t, webOpened(t, b, f.next(t))["title"], any("new"), "next notification")
 			}
-			_, subscribed := h.push.web.Get("web-terminal")
+			_, subscribed := h.push.WebPusher().Get("web-terminal")
 			if subscribed == (status == http.StatusGone) {
 				t.Fatalf("after %d, subscribed = %v", status, subscribed)
 			}
@@ -550,16 +552,15 @@ func TestNotifyWebPushRechecksBeforeQueuedDeliveryAndRetry(t *testing.T) {
 	for _, retire := range []string{"sign out", "revoke credential"} {
 		t.Run(retire, func(t *testing.T) {
 			f := newFakePushService(t)
-			w := webPushHub(t, f).push.web
-			b := f.browser(t, "/push/held")
 			var revoked atomic.Bool
-			w.revoked = func(string) bool { return revoked.Load() }
+			w := webPushHub(t, f, func(c *push.Config) { c.Revoked = func(string) bool { return revoked.Load() } }).push.WebPusher()
+			b := f.browser(t, "/push/held")
 			w.SetRetryWaits([]time.Duration{0})
 			results := make(chan error, 2)
 			w.SetOnSent(func(_ string, _ int, err error) { results <- err })
-			requireNoError(t, w.Subscribe(webSub{Device: "browser", Credential: "previous", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth}))
+			requireNoError(t, w.Subscribe(push.Subscription{Device: "browser", Credential: "previous", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth}))
 			sub, _ := w.Get("browser")
-			m := webpush.Message{TTL: webPushTTL}
+			m := webpush.Message{TTL: push.AwayFor}
 			hold := f.hold("/push/held")
 			release := sync.OnceFunc(func() { close(hold) })
 			defer release()
@@ -588,7 +589,7 @@ func TestWebPushDispatchAdvancesAfterTimeout(t *testing.T) {
 	disablePushGradingForTest(t, h.push)
 	client := f.srv.Client()
 	client.Timeout = 75 * time.Millisecond
-	h.push.web.SetHTTPClient(client)
+	h.push.WebPusher().SetHTTPClient(client)
 	mux := h.routes()
 	b := f.browser(t, "/push/timeout")
 	subscribe(t, h, mux, "web-timeout", b, "")
@@ -599,7 +600,7 @@ func TestWebPushDispatchAdvancesAfterTimeout(t *testing.T) {
 		err    error
 	}
 	outcomes := make(chan outcome, 2)
-	h.push.web.SetOnSent(func(_ string, status int, err error) { outcomes <- outcome{status, err} })
+	h.push.WebPusher().SetOnSent(func(_ string, status int, err error) { outcomes <- outcome{status, err} })
 
 	notifyWebAlert(t, h, mux, "old", "progress")
 	if title := webOpened(t, b, f.next(t))["title"]; title != "old" {
@@ -676,23 +677,23 @@ func TestWebPushDispatchDoesNotBlockAnotherSubscription(t *testing.T) {
 			blockedBrowser := f.browser(t, "/push/blocked")
 			otherBrowser := f.browser(t, "/push/other")
 			subscribe(t, h, mux, "web-one", blockedBrowser, "")
-			blocked, _ := h.push.web.Get("web-one")
+			blocked, _ := h.push.WebPusher().Get("web-one")
 			otherDevice := "web-two"
 			if rotated {
 				otherDevice = "web-one"
 			}
 			hold := f.hold("/push/blocked")
 			outcomes := make(chan int, 2)
-			h.push.web.SetOnSent(func(_ string, status int, _ error) { outcomes <- status })
-			message := webpush.Message{TTL: webPushTTL, Topic: webpush.TopicFor("alert:progress")}
+			h.push.WebPusher().SetOnSent(func(_ string, status int, _ error) { outcomes <- status })
+			message := webpush.Message{TTL: push.AwayFor, Topic: webpush.TopicFor("alert:progress")}
 
-			h.push.web.Dispatch(blocked, []byte(`{"kind":"alert","id":"progress","title":"old"}`), message)
+			h.push.WebPusher().Dispatch(blocked, []byte(`{"kind":"alert","id":"progress","title":"old"}`), message)
 			if title := webOpened(t, blockedBrowser, f.next(t))["title"]; title != "old" {
 				t.Fatalf("blocked alert %v", title)
 			}
 			subscribe(t, h, mux, otherDevice, otherBrowser, "")
-			other, _ := h.push.web.Get(otherDevice)
-			h.push.web.Dispatch(other, []byte(`{"kind":"alert","id":"progress","title":"other"}`), message)
+			other, _ := h.push.WebPusher().Get(otherDevice)
+			h.push.WebPusher().Dispatch(other, []byte(`{"kind":"alert","id":"progress","title":"other"}`), message)
 			var r pushedRequest
 			select {
 			case r = <-f.got:
@@ -728,7 +729,7 @@ func TestWebPushDispatchRetainsDifferentAndUntaggedAlerts(t *testing.T) {
 	subscribe(t, h, mux, "web-retain", b, "")
 	hold := f.hold("/push/retain")
 	outcomes := make(chan int, 3)
-	h.push.web.SetOnSent(func(_ string, status int, _ error) { outcomes <- status })
+	h.push.WebPusher().SetOnSent(func(_ string, status int, _ error) { outcomes <- status })
 
 	notifyWebAlert(t, h, mux, "old", "shared")
 	requests := []pushedRequest{f.next(t)}
@@ -811,13 +812,13 @@ func TestWebPushSubscribeChecksWhatItIsGiven(t *testing.T) {
 		"plain http":       {"web-a", strings.Replace(good, "https://fcm", "http://fcm", 1), "bad_endpoint", 400},
 		"bad keys":         {"web-a", strings.Replace(good, b.Sub.P256DH, "AAAA", 1), "bad_keys", 400},
 		"bad device":       {"web%20a", good, "bad_device", 400},
-		"stale key":        {"web-a", strings.Replace(good, h.push.web.CurrentKey(), "BOldKey", 1), "key_changed", 409},
+		"stale key":        {"web-a", strings.Replace(good, h.push.WebPusher().CurrentKey(), "BOldKey", 1), "key_changed", 409},
 	} {
 		code, out := call(t, mux, "PUT", "/api/v1/push/web/"+tc.device, h.cfg.Token, tc.body)
 		if code != tc.status || out["code"] != tc.code {
 			t.Errorf("%s: %d %v", name, code, out)
 		}
-		if tc.code == "key_changed" && out["key"] != h.push.web.CurrentKey() {
+		if tc.code == "key_changed" && out["key"] != h.push.WebPusher().CurrentKey() {
 			t.Errorf("stale key answer %v", out)
 		}
 	}
@@ -832,142 +833,24 @@ func TestWebPushSubscribeChecksWhatItIsGiven(t *testing.T) {
 	}
 }
 
-// A subscription is its credential's: another may replace or drop it only by presenting its endpoint (the same
-// browser, signed in again). Revoking the credential drops it; one endpoint is one row; the hub keeps webPushMax.
-func TestWebPushSubscriptionsBelongToTheirCredential(t *testing.T) {
-	w := newWebPusher(nil, t.Logf)
-	sub := func(device, credential, endpoint string) webSub {
-		return webSub{Device: device, Credential: credential, Endpoint: endpoint, Browser: device}
-	}
-	if err := w.Subscribe(sub("web-1", "cred-a", "https://fcm.googleapis.com/a")); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Subscribe(sub("web-1", "cred-b", "https://fcm.googleapis.com/b")); !errors.Is(err, pushapp.ErrWebPushOwned) {
-		t.Fatalf("another credential replaced it: %v", err)
-	}
-	if _, err := w.Unsubscribe("web-1", "cred-b", ""); !errors.Is(err, pushapp.ErrWebPushOwned) {
-		t.Fatalf("another credential dropped it: %v", err)
-	}
-	if err := w.Subscribe(sub("web-1", "cred-b", "https://fcm.googleapis.com/a")); err != nil {
-		t.Fatalf("the same browser signed in again: %v", err)
-	}
-	if s, _ := w.Get("web-1"); s.Credential != "cred-b" {
-		t.Fatalf("kept %+v", s)
-	}
-	if ok, err := w.Unsubscribe("web-1", "cred-a", "https://fcm.googleapis.com/a"); !ok || err != nil {
-		t.Fatalf("drop with its endpoint: %v %v", ok, err)
-	}
-
-	// The same endpoint under a new device id (the browser's storage was cleared) replaces the old row.
-	_ = w.Subscribe(sub("web-2", "cred-a", "https://fcm.googleapis.com/two"))
-	_ = w.Subscribe(sub("web-3", "cred-a", "https://fcm.googleapis.com/two"))
-	if _, ok := w.Get("web-2"); ok || len(w.List()) != 1 {
-		t.Fatalf("one endpoint, two rows: %v", w.List())
-	}
-	w.SignedOut("cred-a")
-	if len(w.List()) != 0 {
-		t.Fatalf("signed out, kept %v", w.List())
-	}
-
-	// At the cap, the one renewed longest ago goes.
-	at := time.Date(2026, 11, 14, 0, 0, 0, 0, time.UTC)
-	for i := range webPushMax + 1 {
-		w.SetClock(func() time.Time { return at.Add(time.Duration(i) * time.Minute) })
-		if err := w.Subscribe(sub(fmt.Sprintf("web-%02d", i), "", fmt.Sprintf("https://fcm.googleapis.com/%d", i))); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, ok := w.Get("web-00"); ok || len(w.List()) != webPushMax {
-		t.Fatalf("%d kept, oldest there: %v", len(w.List()), ok)
-	}
-}
-
 // Revoking a browser's device token (Settings › Devices) drops its subscription with its other pushes.
 func TestWebPushSignedOutWithItsCredential(t *testing.T) {
 	h := newTestHub(t)
-	_ = h.push.web.Subscribe(webSub{Device: "web-x", Credential: "cred-x", Endpoint: "https://fcm.googleapis.com/x"})
-	_ = h.push.web.Subscribe(webSub{Device: "web-y", Credential: "cred-y", Endpoint: "https://fcm.googleapis.com/y"})
-	h.push.signedOut("cred-x")
-	if _, ok := h.push.web.Get("web-x"); ok {
+	_ = h.push.WebPusher().Subscribe(push.Subscription{Device: "web-x", Credential: "cred-x", Endpoint: "https://fcm.googleapis.com/x"})
+	_ = h.push.WebPusher().Subscribe(push.Subscription{Device: "web-y", Credential: "cred-y", Endpoint: "https://fcm.googleapis.com/y"})
+	h.push.SignedOut("cred-x")
+	if _, ok := h.push.WebPusher().Get("web-x"); ok {
 		t.Fatal("kept a signed-out browser")
 	}
-	if _, ok := h.push.web.Get("web-y"); !ok {
+	if _, ok := h.push.WebPusher().Get("web-y"); !ok {
 		t.Fatal("dropped another browser")
-	}
-}
-
-// webPushStore keeps settings as JSON, as Postgres does; failWrite fails the next write.
-type webPushStore struct {
-	memStore
-	mu        sync.Mutex
-	values    map[string]json.RawMessage
-	failWrite bool
-}
-
-func (s *webPushStore) Setting(_ context.Context, key string, out any) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	v, ok := s.values[key]
-	if !ok {
-		return false, nil
-	}
-	return true, json.Unmarshal(v, out)
-}
-
-func (s *webPushStore) PutSetting(_ context.Context, key string, v any) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.failWrite {
-		s.failWrite = false
-		return errors.New("synthetic write failure")
-	}
-	b, err := json.Marshal(v)
-	if err == nil {
-		s.values[key] = b
-	}
-	return err
-}
-
-// The key is made once and kept; the subscriptions are kept whole and read back at the next start; a write that
-// fails changes nothing.
-func TestWebPushKeepsItsKeyAndSubscriptionsInTheHubsSettings(t *testing.T) {
-	store := &webPushStore{memStore: *newMemStore(), values: map[string]json.RawMessage{}}
-	w := newWebPusher(store, t.Logf)
-	k1, err := w.Key(context.Background())
-	if err != nil || !k1.Valid() {
-		t.Fatal(k1, err)
-	}
-	if _, ok := store.values[webPushKeysSetting]; !ok {
-		t.Fatal("key not stored")
-	}
-	if err := w.Subscribe(webSub{Device: "web-1", Credential: "c", Endpoint: "https://fcm.googleapis.com/1", Key: k1.Public}); err != nil {
-		t.Fatal(err)
-	}
-	store.failWrite = true
-	if err := w.Subscribe(webSub{Device: "web-2", Endpoint: "https://fcm.googleapis.com/2", Key: k1.Public}); err == nil {
-		t.Fatal("a failed write was taken")
-	}
-	if _, ok := w.Get("web-2"); ok {
-		t.Fatal("a failed write changed the list")
-	}
-
-	again := newWebPusher(store, t.Logf)
-	k2, _ := again.Key(context.Background())
-	if k2 != k1 {
-		t.Fatal("a second start made another key")
-	}
-	if s, ok := again.Get("web-1"); !ok || s.Credential != "c" || s.Key != k1.Public {
-		t.Fatalf("read back %+v %v", s, ok)
-	}
-	if _, ok := again.Get("web-2"); ok {
-		t.Fatal("read back the failed one")
 	}
 }
 
 // GET /api/v1/devices/push lists the browsers too, for `hub doctor`.
 func TestDevicesPushListsTheBrowsers(t *testing.T) {
 	h := newTestHub(t)
-	_ = h.push.web.Subscribe(webSub{Device: "web-1", Endpoint: "https://web.push.apple.com/x", Browser: "Safari on iPhone"})
+	_ = h.push.WebPusher().Subscribe(push.Subscription{Device: "web-1", Endpoint: "https://web.push.apple.com/x", Browser: "Safari on iPhone"})
 	code, out := call(t, h.routes(), "GET", "/api/v1/devices/push", h.cfg.Token, "")
 	web, _ := out["web"].([]any)
 	if code != 200 || len(web) != 1 {
@@ -983,12 +866,12 @@ func TestDevicesPushListsTheBrowsers(t *testing.T) {
 // push did not go out or that subscribed with an earlier key.
 func TestDoctorListsWebPushBrowsers(t *testing.T) {
 	h := newTestHub(t)
-	key, _ := h.push.web.Key(context.Background())
-	_ = h.push.web.Subscribe(webSub{Device: "web-ok", Endpoint: "https://fcm.googleapis.com/ok", Key: key.Public, Browser: "Chrome on macOS"})
-	_ = h.push.web.Subscribe(webSub{Device: "web-old", Endpoint: "https://web.push.apple.com/old", Key: "BOlder", Browser: "Safari on iPhone"})
-	_ = h.push.web.Subscribe(webSub{Device: "web-bad", Endpoint: "https://updates.push.services.mozilla.com/bad", Key: key.Public, Browser: "Firefox on Linux"})
-	s, _ := h.push.web.Get("web-bad")
-	h.push.web.Noted(s, 401, errors.New("401 invalid token"))
+	key, _ := h.push.WebPusher().Key(context.Background())
+	_ = h.push.WebPusher().Subscribe(push.Subscription{Device: "web-ok", Endpoint: "https://fcm.googleapis.com/ok", Key: key.Public, Browser: "Chrome on macOS"})
+	_ = h.push.WebPusher().Subscribe(push.Subscription{Device: "web-old", Endpoint: "https://web.push.apple.com/old", Key: "BOlder", Browser: "Safari on iPhone"})
+	_ = h.push.WebPusher().Subscribe(push.Subscription{Device: "web-bad", Endpoint: "https://updates.push.services.mozilla.com/bad", Key: key.Public, Browser: "Firefox on Linux"})
+	s, _ := h.push.WebPusher().Get("web-bad")
+	h.push.WebPusher().Noted(s, 401, errors.New("401 invalid token"))
 	srv := httptest.NewServer(h.routes())
 	defer srv.Close()
 	get := func(ctx context.Context, path string) (*http.Response, error) {
@@ -1049,7 +932,7 @@ func TestWebPushUntaggedNoticesHaveNoTopic(t *testing.T) {
 		if msg["kind"] != "assistant" || msg["title"] != title {
 			t.Fatalf("push %v, want the assistant notice %q", msg, title)
 		}
-		if tag := webPushTag(msg); tag != "" {
+		if tag := pushburst.WebTag(msg); tag != "" {
 			t.Fatalf("tag %q, want none: this notice replaces nothing", tag)
 		}
 		return r
@@ -1064,99 +947,10 @@ func TestWebPushUntaggedNoticesHaveNoTopic(t *testing.T) {
 	}
 }
 
-type webPushRoundTripFunc func(*http.Request) (*http.Response, error)
-
-func (fn webPushRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
-
-func TestWebPushCancelDuringRetryBackoffSkipsPostOnceAndPreservesStatus(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		w := newWebPusher(nil, func(string, ...any) {})
-		w.SetRetryWaits([]time.Duration{5 * time.Second})
-
-		var checkCalls, rtCalls atomic.Int32
-		w.SetEndpointChecker(func(endpoint string) (string, error) {
-			checkCalls.Add(1)
-			return "push.example.test", nil
-		})
-		w.SetHTTPClient(&http.Client{
-			Transport: webPushRoundTripFunc(func(r *http.Request) (*http.Response, error) {
-				if err := r.Context().Err(); err != nil {
-					return nil, err
-				}
-				rtCalls.Add(1)
-				return &http.Response{
-					StatusCode: http.StatusServiceUnavailable,
-					Body:       io.NopCloser(strings.NewReader("refused for the test")),
-					Header:     http.Header{},
-					Request:    r,
-				}, nil
-			}),
-		})
-
-		keys, err := w.Key(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		b, err := webpushtest.NewBrowser("https://push.example.test/cancel-backoff")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := w.Subscribe(webSub{
-			Device: "web-cancel", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth, Key: keys.Public,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		sub, ok := w.Get("web-cancel")
-		if !ok {
-			t.Fatal("subscription missing")
-		}
-		checkCalls.Store(0)
-
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-
-		type res struct {
-			status int
-			err    error
-		}
-		done := make(chan res, 1)
-		go func() {
-			st, err := w.Push(ctx, sub, []byte(`{"v":1,"kind":"test"}`), webpush.Message{TTL: webPushTTL})
-			done <- res{st, err}
-		}()
-
-		// Wait until attempt 1 has returned 503 and deliver is durably blocked in the 5s retry backoff select.
-		synctest.Wait()
-		if calls := rtCalls.Load(); calls != 1 {
-			t.Fatalf("attempt count before cancel = %d, want 1", calls)
-		}
-		cancel()
-		synctest.Wait()
-
-		select {
-		case got := <-done:
-			if got.status != http.StatusServiceUnavailable || got.err == nil || !strings.Contains(got.err.Error(), "503") {
-				t.Fatalf("push after backoff cancel = (%d, %v), want (503, 503 error)", got.status, got.err)
-			}
-		default:
-			t.Fatal("push did not return promptly after context cancellation during retry backoff")
-		}
-		if calls := checkCalls.Load(); calls != 1 {
-			t.Fatalf("postOnce check calls = %d, want 1 (must not retry with canceled ctx)", calls)
-		}
-		if calls := rtCalls.Load(); calls != 1 {
-			t.Fatalf("HTTP round trips = %d, want 1", calls)
-		}
-		if del := w.Delivery("web-cancel"); del.Status != http.StatusServiceUnavailable {
-			t.Fatalf("recorded delivery status = %d (err=%q), want 503", del.Status, del.Error)
-		}
-	})
-}
-
 func TestWebPushPostOnceShortCircuitsCanceledContext(t *testing.T) {
 	f := newFakePushService(t)
 	h := webPushHub(t, f)
-	w := h.push.web
+	w := h.push.WebPusher()
 
 	origCheck := w.EndpointChecker()
 	var checkCalls atomic.Int32
@@ -1176,7 +970,7 @@ func TestWebPushPostOnceShortCircuitsCanceledContext(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	status, err := w.Push(ctx, sub, []byte(`{"v":1,"kind":"test"}`), webpush.Message{TTL: webPushTTL})
+	status, err := w.Push(ctx, sub, []byte(`{"v":1,"kind":"test"}`), webpush.Message{TTL: push.AwayFor})
 	if status != 0 || !errors.Is(err, context.Canceled) {
 		t.Fatalf("push(canceled) = (%d, %v), want (0, context.Canceled)", status, err)
 	}
@@ -1188,37 +982,36 @@ func TestWebPushPostOnceShortCircuitsCanceledContext(t *testing.T) {
 func TestWebPushNotifyChecksAllRequiredFeatures(t *testing.T) {
 	f := newFakePushService(t)
 	h := webPushHub(t, f)
-	w := h.push.web
+	w := h.push.WebPusher()
 	b1 := f.browser(t, "/push/feat-one")
 	b2 := f.browser(t, "/push/feat-both")
 	key, err := w.Key(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := w.Subscribe(webSub{
+	if err := w.Subscribe(push.Subscription{
 		Device: "web-one-feat", Endpoint: b1.Sub.Endpoint, P256DH: b1.Sub.P256DH, Auth: b1.Sub.Auth,
 		Key: key.Public, Features: []string{"elicitation"},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.Subscribe(webSub{
+	if err := w.Subscribe(push.Subscription{
 		Device: "web-both-feat", Endpoint: b2.Sub.Endpoint, P256DH: b2.Sub.P256DH, Auth: b2.Sub.Auth,
 		Key: key.Public, Features: []string{"elicitation", urgentCallRingFeature},
 	}); err != nil {
 		t.Fatal(err)
 	}
 
+	build := func(i18n.Lang) map[string]any {
+		return map[string]any{"aps": map[string]any{"alert": map[string]any{"title": "Multi", "body": "Check"}}}
+	}
 	h.mu.Lock()
-	sent, capable := h.webPushNotify(
-		"alert",
-		[]string{"elicitation", urgentCallRingFeature},
-		func(string) (bool, bool) { return true, false },
-		func(i18n.Lang) map[string]any { return map[string]any{"title": "Multi", "body": "Check"} },
-	)
+	went := h.push.NotifyBrowsers(push.LiveNotice{Kind: push.KindAlert, Build: build, Features: []string{"elicitation", urgentCallRingFeature}},
+		func(string, string) (bool, bool) { return true, false }, nil, h.openWebDevicesLocked)
 	h.mu.Unlock()
 
-	if sent != 1 || capable != 1 {
-		t.Fatalf("webPushNotify = (sent=%d, capable=%d), want (1, 1)", sent, capable)
+	if went.Selected != 1 || went.Reachable != 1 {
+		t.Fatalf("NotifyBrowsers = %+v, want selected=1 reachable=1", went)
 	}
 	r := f.next(t)
 	if r.path != "/push/feat-both" {
@@ -1229,17 +1022,15 @@ func TestWebPushNotifyChecksAllRequiredFeatures(t *testing.T) {
 	// notifyWSFrom must apply the same all-features check (and ignore empty entries).
 	reach := h.notifyWSFrom(
 		"manager",
-		kindAlert,
-		func(i18n.Lang) map[string]any {
-			return map[string]any{"aps": map[string]any{"alert": map[string]any{"title": "Multi", "body": "Check"}}}
-		},
+		push.KindAlert,
+		build,
 		nil,
-		quietNone,
+		push.QuietNone,
 		"elicitation",
 		"",
 		urgentCallRingFeature,
 	)
-	if reach.selected != 1 || reach.reachable != 1 {
+	if reach.Selected != 1 || reach.Reachable != 1 {
 		t.Fatalf("notifyWSFrom reach = %+v, want selected=1 reachable=1", reach)
 	}
 	r = f.next(t)

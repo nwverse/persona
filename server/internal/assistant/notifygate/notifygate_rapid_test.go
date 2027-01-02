@@ -29,6 +29,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/attentiondecay"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
@@ -258,7 +259,7 @@ const (
 )
 
 func rapidNGOwnerSubscribed(t schedule.Task) bool {
-	if t.PageID != "" || t.TodoID != "" || t.WorkoutID != "" || t.Internal {
+	if t.PageID != "" || t.TodoID != "" || t.WorkoutID != "" || t.Internal || t.Visitor || t.DMVisitor != "" {
 		return false
 	}
 	return t.CreatedBy != "device"
@@ -567,6 +568,7 @@ func TestRapidClassifyDecisionGateMonotonicity(t *testing.T) {
 		runSessions := []string{"", "task-chat", "origin-chat"}
 		runMachines := []string{"", "box", "other"}
 		creators := []string{"", "user", "device"}
+		dmVisitors := []string{"", "visitor-session", "   "}
 		for i := range nTasks {
 			sc.tasks = append(sc.tasks, schedule.Task{
 				ID: fmt.Sprintf("rt_%c", 'a'+i), Title: "Task", Repeat: schedule.RepeatDaily, Enabled: true,
@@ -574,6 +576,8 @@ func TestRapidClassifyDecisionGateMonotonicity(t *testing.T) {
 				RunMachineID: runMachines[rapid.IntRange(0, len(runMachines)-1).Draw(rt, fmt.Sprintf("runMachine%d", i))],
 				Internal:     rapid.Bool().Draw(rt, fmt.Sprintf("internal%d", i)),
 				CreatedBy:    creators[rapid.IntRange(0, len(creators)-1).Draw(rt, fmt.Sprintf("creator%d", i))],
+				Visitor:      rapid.Bool().Draw(rt, fmt.Sprintf("visitor%d", i)),
+				DMVisitor:    dmVisitors[rapid.IntRange(0, len(dmVisitors)-1).Draw(rt, fmt.Sprintf("dmVisitor%d", i))],
 			})
 		}
 		if len(sc.tasks) > 0 && rapid.Bool().Draw(rt, "hasOrigin") {
@@ -1303,7 +1307,7 @@ func TestRapidDecayEventStoreBoundsAndIdempotency(t *testing.T) {
 
 	// Deterministic witnesses: empty store, prune boundaries, idempotent second prune.
 	st := &platformtest.MemStore{}
-	store := decayEventStore{st}
+	store := attentiondecay.NewSettingsStore(st)
 	events, err := store.Events(ctx, base, base.Add(time.Hour))
 	if err != nil || len(events) != 0 {
 		t.Fatalf("empty Events = %v, %v", events, err)
@@ -1373,7 +1377,7 @@ func TestRapidDecayEventStoreBoundsAndIdempotency(t *testing.T) {
 	}
 	hits.hit("audit_restore_utc")
 
-	var nilEvent decayEventStore
+	nilEvent := attentiondecay.NewSettingsStore(nil)
 	if _, err := nilEvent.Events(ctx, base, base); err == nil {
 		t.Fatal("nil event store read succeeded")
 	}
@@ -1411,7 +1415,7 @@ func TestRapidDecayEventStoreBoundsAndIdempotency(t *testing.T) {
 		offsets := []time.Duration{-3 * time.Hour, -2 * time.Hour, -time.Hour, 0, time.Hour, 2 * time.Hour}
 		events := make([]assistantwire.AttentionDecayEvent, 0, n)
 		store := &platformtest.MemStore{}
-		es := decayEventStore{store}
+		es := attentiondecay.NewSettingsStore(store)
 		for i := range n {
 			ev := eventAt(offsets[rapid.IntRange(0, len(offsets)-1).Draw(rt, fmt.Sprintf("offset%d", i))],
 				[]assistantwire.AttentionDecayOutcome{assistantwire.AttentionDecayDismissed, assistantwire.AttentionDecayActed}[rapid.IntRange(0, 1).Draw(rt, fmt.Sprintf("outcome%d", i))])
@@ -1805,11 +1809,11 @@ func TestRapidIsInternalScheduleCaller(t *testing.T) {
 // decoding bounds and phone_notify schema augmentation invariants.
 func TestRapidDecodeDecayEventsAndAugmentPhoneNotifyTools(t *testing.T) {
 	hits := rapidNGHits{}
-	if got, err := decodeDecayEvents(nil); err != nil || got == nil || len(got) != 0 {
-		t.Fatalf("decodeDecayEvents(nil) = %v, %v; want empty non-nil", got, err)
+	if got, err := attentiondecay.DecodeEvents(nil); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("attentiondecay.DecodeEvents(nil) = %v, %v; want empty non-nil", got, err)
 	}
 	hits.hit("decode_empty")
-	if _, err := decodeDecayEvents(json.RawMessage("{")); err == nil {
+	if _, err := attentiondecay.DecodeEvents(json.RawMessage("{")); err == nil {
 		t.Fatal("invalid decay JSON decoded")
 	}
 	hits.hit("decode_invalid")
@@ -1828,7 +1832,7 @@ func TestRapidDecodeDecayEventsAndAugmentPhoneNotifyTools(t *testing.T) {
 		if err != nil {
 			rt.Fatalf("marshal: %v", err)
 		}
-		got, err := decodeDecayEvents(raw)
+		got, err := attentiondecay.DecodeEvents(raw)
 		if err != nil || len(got) != len(events) {
 			rt.Fatalf("decodeDecayEvents = %d, %v; want %d", len(got), err, len(events))
 		}

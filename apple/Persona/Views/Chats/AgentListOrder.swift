@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// The Agents list's order, folds and sections (By Status / By Machine), as plain functions of the sessions and the user's pins
 /// and mutes, so they are unit-tested (`AgentListOrderTests`) apart from the view.

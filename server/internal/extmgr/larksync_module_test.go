@@ -4,6 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/capabilitywire"
+	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/larksyncwire"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -11,12 +17,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/botcard"
-	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/larksyncwire"
-	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
 // larkSyncMemStore is botStore with the sync's Postgres tables in memory for extmgr integration tests.
@@ -27,7 +27,7 @@ type larkSyncMemStore struct {
 	lmu       sync.Mutex
 	cursors   map[string]map[string]string
 	index     map[string]larksyncwire.IndexRecord
-	outbox    []db.LarkSyncOutbox
+	outbox    []larksyncwire.OutboxRow
 	seq       int64
 	commitErr error
 }
@@ -43,8 +43,8 @@ func newLarkSyncMemStore(now func() time.Time) *larkSyncMemStore {
 
 var _ larksyncwire.Store = (*larkSyncMemStore)(nil)
 
-func (s *larkSyncMemStore) LarkSyncTenure(context.Context) (larksyncwire.Tenure, error) {
-	return larksyncwire.FirstTenure(), nil
+func (s *larkSyncMemStore) LarkSyncTenure(context.Context) (capabilitywire.Tenure, error) {
+	return capabilitywire.FirstTenure(), nil
 }
 
 func (s *larkSyncMemStore) LarkSyncCursors(_ context.Context, binding string) (map[string]string, error) {
@@ -57,7 +57,7 @@ func (s *larkSyncMemStore) LarkSyncCursors(_ context.Context, binding string) (m
 	return out, nil
 }
 
-func (s *larkSyncMemStore) DeleteLarkSyncCursors(_ context.Context, _ larksyncwire.Tenure, binding string) error {
+func (s *larkSyncMemStore) DeleteLarkSyncCursors(_ context.Context, _ capabilitywire.Tenure, binding string) error {
 	s.lmu.Lock()
 	defer s.lmu.Unlock()
 	delete(s.cursors, binding)
@@ -76,7 +76,7 @@ func (s *larkSyncMemStore) LarkSyncIndex(_ context.Context, keys []string) (map[
 	return out, nil
 }
 
-func (s *larkSyncMemStore) CommitLarkSyncRun(_ context.Context, _ larksyncwire.Tenure, binding string, cursors map[string]string, recs []larksyncwire.IndexRecord, outbox []db.LarkSyncOutbox) error {
+func (s *larkSyncMemStore) CommitLarkSyncRun(_ context.Context, _ capabilitywire.Tenure, binding string, cursors map[string]string, recs []larksyncwire.IndexRecord, outbox []larksyncwire.OutboxRow) error {
 	s.lmu.Lock()
 	defer s.lmu.Unlock()
 	if s.commitErr != nil {
@@ -106,10 +106,10 @@ func (s *larkSyncMemStore) CommitLarkSyncRun(_ context.Context, _ larksyncwire.T
 	return nil
 }
 
-func (s *larkSyncMemStore) LarkSyncOutboxAfter(_ context.Context, kind larksyncwire.OutboxKind, after int64, limit int) ([]db.LarkSyncOutbox, error) {
+func (s *larkSyncMemStore) LarkSyncOutboxAfter(_ context.Context, kind larksyncwire.OutboxKind, after int64, limit int) ([]larksyncwire.OutboxRow, error) {
 	s.lmu.Lock()
 	defer s.lmu.Unlock()
-	var out []db.LarkSyncOutbox
+	var out []larksyncwire.OutboxRow
 	for _, o := range s.outbox {
 		if o.Kind == kind && o.Seq > after && len(out) < limit {
 			out = append(out, o)
@@ -118,28 +118,28 @@ func (s *larkSyncMemStore) LarkSyncOutboxAfter(_ context.Context, kind larksyncw
 	return out, nil
 }
 
-func (s *larkSyncMemStore) LarkSyncDocsSince(_ context.Context, since time.Time) ([]db.LarkSyncOutbox, error) {
+func (s *larkSyncMemStore) LarkSyncDocsSince(_ context.Context, since time.Time) ([]larksyncwire.OutboxRow, error) {
 	s.lmu.Lock()
 	defer s.lmu.Unlock()
-	latest := map[string]db.LarkSyncOutbox{}
+	latest := map[string]larksyncwire.OutboxRow{}
 	for _, o := range s.outbox {
-		if o.Kind == db.LarkSyncDoc && !o.CreatedAt.Before(since) {
+		if o.Kind == larksyncwire.OutboxDoc && !o.CreatedAt.Before(since) {
 			latest[o.CanonicalKey] = o
 		}
 	}
-	var out []db.LarkSyncOutbox
+	var out []larksyncwire.OutboxRow
 	for _, o := range latest {
 		out = append(out, o)
 	}
-	slices.SortFunc(out, func(a, b db.LarkSyncOutbox) int { return int(a.Seq - b.Seq) })
+	slices.SortFunc(out, func(a, b larksyncwire.OutboxRow) int { return int(a.Seq - b.Seq) })
 	return out, nil
 }
 
-func (s *larkSyncMemStore) PruneLarkSyncOutbox(_ context.Context, _ larksyncwire.Tenure, before time.Time) (int64, error) {
+func (s *larkSyncMemStore) PruneLarkSyncOutbox(_ context.Context, _ capabilitywire.Tenure, before time.Time) (int64, error) {
 	s.lmu.Lock()
 	defer s.lmu.Unlock()
 	n := len(s.outbox)
-	s.outbox = slices.DeleteFunc(s.outbox, func(o db.LarkSyncOutbox) bool { return o.CreatedAt.Before(before) })
+	s.outbox = slices.DeleteFunc(s.outbox, func(o larksyncwire.OutboxRow) bool { return o.CreatedAt.Before(before) })
 	return int64(n - len(s.outbox)), nil
 }
 

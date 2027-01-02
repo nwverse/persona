@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
+	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/actionbatchhost"
@@ -20,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
@@ -101,14 +106,14 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 					apierr.WriteCode(w, http.StatusConflict, "answer_queued", i18n.Err("assistant-codex_delivery.queued"))
 				}
 			case cardanswer.IsReadOnly(err):
-				apierr.WriteCode(w, http.StatusConflict, "terminal_only", err)
+				cardanswer.WriteReadOnly(w, err)
 			case errors.Is(err, errNativeQuestionUnavailable):
 				apierr.WriteCode(w, http.StatusConflict, "question_source_unavailable", i18n.Err("assistant-codex_delivery.unavailable_source"))
 			case errors.Is(err, errCodexAnswerUnconfirmed):
 				apierr.WriteCode(w, http.StatusConflict, proto.AnswerUnconfirmed, err)
 			case errors.Is(err, errInvalidCodexQuestionAnswer):
 				apierr.Write(w, http.StatusBadRequest, err)
-			case errors.Is(err, errOutboundSettingsChanged):
+			case errors.Is(err, standing.ErrSettingsChanged):
 				apierr.WriteCode(w, http.StatusConflict, "outbound_settings_changed", err)
 			case errors.Is(err, outboundvoice.ErrApprovedTextMismatch):
 				apierr.WriteCode(w, http.StatusConflict, "approved_text_mismatch", err)
@@ -162,7 +167,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if err := clarifyFlow.ClarifyAt(resolvePortFor(s), r.Context(), r.PathValue("id"), in.Text, strings.TrimSpace(in.ClientMsgID), nil, expected); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(s), r.Context(), r.PathValue("id"), in.Text, strings.TrimSpace(in.ClientMsgID), nil, expected); err != nil {
 			switch {
 			case errors.Is(err, cardbook.ErrCannotAsk):
 				apierr.Write(w, http.StatusGone, err)
@@ -182,7 +187,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 	})
 	mux.HandleFunc("GET /api/v1/interactions/history", s.serveInteractionHistory) // interaction_history.go
 	mux.HandleFunc("POST /api/v1/sessions/{mid}/{sid}/seen", func(w http.ResponseWriter, r *http.Request) {
-		m, ok := s.fleetMachine(r.PathValue("mid"))
+		m, ok := s.fleetMachineByID(r.PathValue("mid"), false)
 		if !ok {
 			apierr.Write(w, http.StatusNotFound, errors.New("unknown machine"))
 			return
@@ -259,11 +264,11 @@ func (s *Service) localSessionsComplete(ctx context.Context, machine string) (li
 	if !s.fleetOn() || machine == DeviceAll {
 		return nil, nil, false, false, nil
 	}
-	m, found := s.fleetMachine(machine)
+	m, found := s.fleetMachineByID(machine, false)
 	if !found {
 		return nil, map[string]bool{}, false, true, ErrNoDevice
 	}
-	mark := s.archiveMark()
+	mark := s.archives().Mark()
 	raw, known, complete := s.decoratedUnarchivedSnapshot(m.ID, false)
 	if known {
 		var aerr error
@@ -295,7 +300,7 @@ func (s *Service) localFleetDeviceCall(ctx context.Context, p DeviceCall) (json.
 			out, err := json.Marshal(map[string]any{"interactions": s.visiblePendingInteractions()})
 			return out, true, err
 		}
-		m, ok := s.fleetMachine(p.Device)
+		m, ok := s.fleetMachineByID(p.Device, false)
 		if !ok {
 			return nil, true, ErrNoDevice
 		}
@@ -307,7 +312,7 @@ func (s *Service) localFleetDeviceCall(ctx context.Context, p DeviceCall) (json.
 	case p.Device == DeviceAll:
 		return nil, false, nil
 	case p.Method == DeviceSessionFollow || p.Method == DeviceSessionUnfollow:
-		m, ok := s.fleetMachine(p.Device)
+		m, ok := s.fleetMachineByID(p.Device, false)
 		if !ok {
 			return nil, true, ErrNoDevice
 		}
@@ -327,7 +332,7 @@ func (s *Service) localFleetDeviceCall(ctx context.Context, p DeviceCall) (json.
 		out, err := fleetinventory.MarshalSessionsListReply(list, muted, complete)
 		return out, true, err
 	case p.Method == DeviceSessionGet:
-		m, ok := s.fleetMachine(p.Device)
+		m, ok := s.fleetMachineByID(p.Device, false)
 		if !ok {
 			return nil, true, ErrNoDevice
 		}
@@ -351,7 +356,7 @@ func (s *Service) localFleetDeviceCall(ctx context.Context, p DeviceCall) (json.
 				sess, ok = proto.Session{}, false
 			}
 			if ok {
-				clearStoppedAgentFromAssistant(&sess)
+				fleetstate.ClearStoppedAgentFromAssistant(&sess)
 				s.logicalHistory().ApplyRewindSwitch(ctx, &sess)
 			}
 		}
@@ -573,9 +578,9 @@ func (s *Service) channelClarifyAt(ctx context.Context, ch, id, text, clientMsgI
 	}
 	var err error
 	if expected == nil {
-		err = clarifyFlow.ClarifyAt(resolvePortFor(s), ctx, id, text, clientMsgID, origin, nil)
+		err = (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(s), ctx, id, text, clientMsgID, origin, nil)
 	} else {
-		err = clarifyFlow.ClarifyAt(resolvePortFor(s), ctx, id, text, clientMsgID, origin, expected)
+		err = (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(s), ctx, id, text, clientMsgID, origin, expected)
 	}
 	if err != nil {
 		if errors.Is(err, cardbook.ErrCannotAsk) {
@@ -588,8 +593,10 @@ func (s *Service) channelClarifyAt(ctx context.Context, ch, id, text, clientMsgI
 
 func (s *Service) reactionGate() toolscope.ReactionEligibility {
 	return toolscope.ReactionEligibility{
-		Visitor: s.visitor, Aside: s.asideAuthority, InboxModel: s.isInboxModelCall,
-		Guest: s.guestOf, IsRoom: s.isRoom, Session: s.session, MeetingRoomCwd: isMeetingRoomCwd,
+		Visitor: s.visitor, Aside: s.asideAuthority, InboxModel: func(ctx context.Context, machine, session, originHint string) bool {
+			return s.inboxAccess().IsModelCall(ctx, machine, session, originHint)
+		},
+		Guest: s.guestOf, IsRoom: s.isRoom, Session: s.session, MeetingRoomCwd: sessionauth.IsMeetingRoomCwd,
 		VisibilityRole: s.toolVisibilityRole, FoldingScene: s.toolFoldingScene,
 	}
 }
@@ -597,14 +604,17 @@ func (s *Service) reactionGate() toolscope.ReactionEligibility {
 func (s *Service) reactions() agentdelivery.Reactions {
 	gate := s.reactionGate()
 	return agentdelivery.Reactions{
-		Store: func() any { return s.currentStore() }, Session: s.session, Call: s.call, Log: s.logf, NotSent: sendNotTaken,
+		Store: func() any { return s.currentStore() }, Session: s.session, Log: s.logf, NotSent: sendNotTaken,
+		Call: func(ctx context.Context, m, method string, params, out any) error {
+			return s.call(models.WithRelayedSend(ctx), m, method, params, out) // Prepare resolves a wake as a relay
+		},
 		Eligible: func(ctx context.Context, m, id string) bool { _, _, ok := gate.Allowed(ctx, m, id, ""); return ok },
 		Broadcast: func(ctx context.Context, m, id, h string, rev int64) {
-			s.conversationEvent(ctx, id, map[string]any{"type": "assistant_message_reactions", "machine_id": m, "session_id": id, "history": h, "revision": rev})
+			s.conversationEvent(ctx, id, assistantwire.MessageReactionsEvent{Type: assistantwire.MessageReactionsChanged, MachineID: assistantwire.ReactionMachineID(m), SessionID: assistantwire.ReactionSessionID(id), History: h, Revision: rev})
 		},
 		Silent: func(ctx context.Context, m, id string) { s.conversationAttention().TrackReaction(ctx, m, id) },
 		Prepare: func(ctx context.Context, m, id string, p map[string]any) error {
-			return s.models().ApplyRelay(ctx, m, id, s.conversationModelPurpose(ctx, m, id), false, s.supervisionRoleOf(ctx, id).IsLeader(), p)
+			return s.models().Relay(ctx, m, id, s.conversationModelPurpose(ctx, m, id), false, s.supervisionRoleOf(ctx, id).IsLeader(), p, s.resolveLogicalSendModel)
 		},
 	}
 }

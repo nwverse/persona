@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -65,10 +64,10 @@ func TestAssistantProfileSeedSerializesConcurrentStarts(t *testing.T) {
 		writerDone <- err
 	}()
 
-	var mu sync.Mutex
+	var owner Owner
 	profile := filepath.Join(t.TempDir(), "profiles", "claude")
 	start := func(ch chan<- error) {
-		ch <- PrepareProfile(&mu, profile, source, source, []string{source}, nil, nil, nil)
+		ch <- owner.PrepareProfile(setupProfiles(home), profile, []string{source}, nil)
 	}
 	first := make(chan error, 1)
 	go start(first)

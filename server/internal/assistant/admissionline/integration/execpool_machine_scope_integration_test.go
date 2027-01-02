@@ -17,7 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
-	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -169,10 +169,12 @@ func (*poolScopeHub) Snapshot(context.Context, assistant.Snapshot) (assistant.Sn
 }
 
 type poolScopeDevices struct {
-	hub      *poolScopeHub
-	mu       sync.Mutex
-	machines map[string]*proto.Machine
-	samples  map[string]*proto.MetricSample
+	quotaDocs   []devices.UsageQuotaDocument
+	gatewayURLs map[string]string
+	hub         *poolScopeHub
+	mu          sync.Mutex
+	machines    map[string]*proto.Machine
+	samples     map[string]*proto.MetricSample
 }
 
 var _ assistant.Devices = (*poolScopeDevices)(nil)
@@ -235,7 +237,31 @@ func (d *poolScopeDevices) UsageAccounts(context.Context) []proto.UsageAccount {
 func (d *poolScopeDevices) UsageGatewayAccounts() proto.GatewayAccounts {
 	return proto.GatewayAccounts{}
 }
-func (d *poolScopeDevices) UsageGatewaySourceForURL(string) (string, bool)     { return "", false }
+func (d *poolScopeDevices) UsageGatewaySourcesForURL(baseURL string) []string {
+	want := strings.ToLower(proto.MessagesBaseURL(proto.APIBaseURL(baseURL, "responses")))
+	if want == "" {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var matched []string
+	for src, raw := range d.gatewayURLs {
+		if strings.ToLower(proto.MessagesBaseURL(proto.APIBaseURL(raw, "responses"))) != want {
+			continue
+		}
+		if !slices.Contains(matched, src) {
+			matched = append(matched, src)
+		}
+	}
+	return matched
+}
+func (d *poolScopeDevices) UsageGatewaySourceForURL(baseURL string) (string, bool) {
+	matched := d.UsageGatewaySourcesForURL(baseURL)
+	if len(matched) != 1 {
+		return "", false
+	}
+	return matched[0], true
+}
 func (d *poolScopeDevices) GatewayRetryAt(string, string, time.Time) time.Time { return time.Time{} }
 func (d *poolScopeDevices) Follow(context.Context, string, string, bool) error { return nil }
 func (d *poolScopeDevices) SetAttention(link.Attention)                        {}
@@ -477,7 +503,7 @@ func newPoolScopeEnv(t *testing.T, adm map[string]any, assistantExtra map[string
 	asstCfg := map[string]any{
 		"machine_id":           "machine-a",
 		"main":                 "main-sess",
-		"orchestration_policy": settings.OrchestrationAutonomous,
+		"orchestration_policy": permissions.OrchestrationAutonomous,
 	}
 	for k, v := range assistantExtra {
 		asstCfg[k] = v
@@ -888,7 +914,7 @@ func TestExecPoolAndGlobalLauncherGroupStackingAndReserveParity(t *testing.T) {
 	if err := st.PutSetting(ctx, "assistant", map[string]any{
 		"machine_id":           "machine-a",
 		"main":                 "main-sess",
-		"orchestration_policy": settings.OrchestrationAutonomous,
+		"orchestration_policy": permissions.OrchestrationAutonomous,
 	}); err != nil {
 		t.Fatal(err)
 	}

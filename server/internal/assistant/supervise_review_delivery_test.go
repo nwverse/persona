@@ -17,6 +17,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -176,7 +178,7 @@ func TestAcceptedNeedsTheTasksPRLive(t *testing.T) {
 			}
 			failSupervisionIf(t, err == nil || !strings.Contains(err.Error(), tc.refuse) || (tc.forge.err == nil && !strings.Contains(err.Error(), "external_event")), "accepted (%v): %s", err, res)
 			failSupervisionIf(t, got.DoneAt != nil, "closed at %v", got.DoneAt)
-			if v := got.Supervision; v != nil && v.State == reviewAccepted {
+			if v := got.Supervision; v != nil && v.State == todobook.ReviewAccepted {
 				t.Fatalf("the ledger says accepted: %+v", v)
 			}
 		})
@@ -280,8 +282,8 @@ func TestAcceptedRemovesConfirmedNonPR(t *testing.T) {
 				defer server.Close()
 				s.deploy.forge = githubForge{base: server.URL, client: server.Client()}
 				ctx := context.Background()
-				s.watchDeploy(ctx, todo.ID, deployWatch{PR: "https://github.com/o/r/pull/9", Since: time.Now()})
-				s.setTaskDelivery(ctx, todo.ID, TodoDelivery{State: deliveryMerged})
+				s.stages().WatchDeploy(ctx, todo.ID, stages.DeployWatch{PR: "https://github.com/o/r/pull/9", Since: time.Now()})
+				s.setTaskDelivery(ctx, todo.ID, stages.TodoDelivery{State: stages.DeliveryMerged})
 				if kind == "cached outage" {
 					s.deploy.githubDown = time.Now().Add(time.Hour)
 				}
@@ -289,8 +291,8 @@ func TestAcceptedRemovesConfirmedNonPR(t *testing.T) {
 					t.Fatalf("confirmed non-PR still blocked acceptance: %v (%s)", err, res)
 				}
 				got := todoNow(s, todo.ID)
-				failSupervisionIf(t, got.DoneAt == nil || got.PRURL != "" || len(got.PRs) != 0 || got.Supervision.State != reviewAccepted, "not accepted without the false PR: %+v", got)
-				stages := s.todoStages(ctx)
+				failSupervisionIf(t, got.DoneAt == nil || got.PRURL != "" || len(got.PRs) != 0 || got.Supervision.State != todobook.ReviewAccepted, "not accepted without the false PR: %+v", got)
+				stages := s.stages().All(ctx)
 				if st := stages[todo.ID]; st.PR != "" || len(st.PRs) != 0 || st.Deploy != nil {
 					t.Fatalf("false PR survived in stage storage: %+v", st)
 				}
@@ -387,7 +389,7 @@ func TestForgetTaskPRKeepsStateOnWriteFailure(t *testing.T) {
 	if got := todoNow(s, todo.ID); got.PRURL != pr {
 		t.Fatalf("in-memory task changed on failed write: %+v", got)
 	}
-	if got := s.todoStages(ctx)[todo.ID]; got.PR != pr {
+	if got := s.taskStage(ctx, todo.ID); got.PR != pr {
 		t.Fatalf("stage book changed on failed write: %+v", got)
 	}
 }
@@ -403,10 +405,10 @@ func TestForgetTaskPRPersistsRemoval(t *testing.T) {
 	s.setTaskStage(ctx, todo.ID, "review", pr)
 	s.setTaskStage(ctx, todo.ID, "review", real)
 	s.setTaskStage(ctx, todo.ID, "review", pr)
-	s.watchDeploy(ctx, todo.ID, deployWatch{PR: pr, Since: time.Now()})
+	s.stages().WatchDeploy(ctx, todo.ID, stages.DeployWatch{PR: pr, Since: time.Now()})
 	requireSupervisionOK(t, s.forgetTaskPR(ctx, todo.ID, pr, real))
 	restarted, _ := newTaskServiceOn(t, st)
-	got := restarted.todoStages(ctx)[todo.ID]
+	got := restarted.taskStage(ctx, todo.ID)
 	failSupervisionIf(t, got.PR != real || slices.Contains(got.PRs, pr) || got.Deploy != nil, "non-PR removal did not survive restart: %+v", got)
 	if current := todoNow(s, todo.ID); current.PRURL != real || slices.Contains(current.PRs, pr) {
 		t.Fatalf("task disagrees with persisted stages: %+v", current)
@@ -433,7 +435,7 @@ func TestDefaultMergedDeliveryGate(t *testing.T) {
 	}
 }
 
-func newDeliveryGateTask(t *testing.T, task map[string]any, forge *fakeForge, links ...repository.LinkInput) (*Service, *memRepoStore, Todo) {
+func newDeliveryGateTask(t *testing.T, task map[string]any, forge *fakeForge, links ...repository.LinkInput) (*Service, *memRepoStore, todobook.Todo) {
 	t.Helper()
 	st := newMemRepoStore()
 	s, f := newQuietServiceOn(t, st)
@@ -467,7 +469,7 @@ func TestDeliveryGateChecksLinkedRepositoryIssuesAndPRs(t *testing.T) {
 			"done_when": []string{"PR merged and issue #42 closed"},
 		}, forge, repository.LinkInput{URL: "https://github.com/o/r/issues/42"}, repository.LinkInput{URL: "https://github.com/o/r/pull/9"})
 		setDeliveryGate(t, s, deliveryGateOff)
-		checks := []ReviewCheck{{Criterion: "PR merged and issue #42 closed", Met: true, Evidence: "PR #9 merged"}}
+		checks := []todobook.ReviewCheck{{Criterion: "PR merged and issue #42 closed", Met: true, Evidence: "PR #9 merged"}}
 		_, err := acceptReview(s, todo.ID, map[string]any{"checks": checks})
 		failSupervisionIf(t, err == nil || !strings.Contains(err.Error(), "https://github.com/o/r/issues/42") || !strings.Contains(err.Error(), "still open") || !strings.Contains(err.Error(), "external_event"), "open linked issue did not block acceptance: %v", err)
 		if got := todoNow(s, todo.ID); got.DoneAt != nil {
@@ -488,7 +490,7 @@ func TestDeliveryGateChecksLinkedRepositoryIssuesAndPRs(t *testing.T) {
 		s, _, todo := newDeliveryGateTask(t, map[string]any{
 			"title": "Ship fix", "prompt": "Ship fix", "done_when": []string{"Fix merged"},
 		}, &fakeForge{merged: false}, repository.LinkInput{URL: "https://github.com/o/r/pull/15"})
-		checks := []ReviewCheck{{Criterion: "Fix merged", Met: true, Evidence: "opened PR #15"}}
+		checks := []todobook.ReviewCheck{{Criterion: "Fix merged", Met: true, Evidence: "opened PR #15"}}
 		if _, err := acceptReview(s, todo.ID, map[string]any{"checks": checks}); err == nil || !strings.Contains(err.Error(), "not merged") {
 			t.Fatalf("unmerged repository PR link did not block: %v", err)
 		}
@@ -506,14 +508,14 @@ func TestDeliveryGateChecksLinkedRepositoryIssuesAndPRs(t *testing.T) {
 		st.sets[roTodo.ID].Repositories[0].Links[0].Role = repository.LinkRoleReference
 		st.mu.Unlock()
 		reportCleanFindings(t, s, roTodo)
-		if _, err := acceptReview(s, roTodo.ID, map[string]any{"checks": []ReviewCheck{}, "user_check": true}); err != nil {
+		if _, err := acceptReview(s, roTodo.ID, map[string]any{"checks": []todobook.ReviewCheck{}, "user_check": true}); err != nil {
 			t.Fatalf("read-only task was blocked under default merged: %v", err)
 		}
 		s2, _, prOnlyTodo := newDeliveryGateTask(t, map[string]any{
 			"title": "Open draft PR", "prompt": "Prepare a draft PR", "done_when": []string{"仅提交草稿 PR 并附测试日志"},
 		}, &fakeForge{merged: false})
 		s2.setTaskStage(context.Background(), prOnlyTodo.ID, "review", "https://github.com/o/r/pull/21")
-		checks := []ReviewCheck{{Criterion: "仅提交草稿 PR 并附测试日志", Met: true, Evidence: "draft PR #21"}}
+		checks := []todobook.ReviewCheck{{Criterion: "仅提交草稿 PR 并附测试日志", Met: true, Evidence: "draft PR #21"}}
 		for _, gate := range []string{deliveryGateLive, deliveryGateMerged} {
 			setDeliveryGate(t, s2, gate)
 			if _, err := acceptReview(s2, prOnlyTodo.ID, map[string]any{"checks": checks}); err == nil || !strings.Contains(err.Error(), "not merged") {
@@ -531,7 +533,7 @@ func TestDeliveryGateChecksLinkedRepositoryIssuesAndPRs(t *testing.T) {
 		s, _, todo := newDeliveryGateTask(t, map[string]any{
 			"title": "Fix bug #42", "prompt": "Fix issue #42", "done_when": []string{"Issue #42 closed"},
 		}, &fakeForge{merged: true, sha: mergeSHA, issueStateErr: fmt.Errorf("%w: no gh auth", errGitHubUnconfigured)}, repository.LinkInput{URL: "https://github.com/o/r/issues/42"})
-		checks := []ReviewCheck{{Criterion: "Issue #42 closed", Met: true, Evidence: "verified"}}
+		checks := []todobook.ReviewCheck{{Criterion: "Issue #42 closed", Met: true, Evidence: "verified"}}
 		for _, gate := range []string{deliveryGateLive, deliveryGateMerged} {
 			setDeliveryGate(t, s, gate)
 			_, err := acceptReview(s, todo.ID, map[string]any{"checks": checks})
@@ -547,7 +549,7 @@ func TestDeliveryGateChecksLinkedRepositoryIssuesAndPRs(t *testing.T) {
 		st.mu.Lock()
 		st.todoReposErr = errors.New("db connection reset")
 		st.mu.Unlock()
-		checks := []ReviewCheck{{Criterion: "Fix merged", Met: true, Evidence: "merged"}}
+		checks := []todobook.ReviewCheck{{Criterion: "Fix merged", Met: true, Evidence: "merged"}}
 		res, err := acceptReview(s, todo.ID, map[string]any{"checks": checks})
 		failSupervisionIf(t, err == nil || !strings.Contains(err.Error(), "db connection reset") ||
 			(!strings.Contains(err.Error(), "暂时无法验证") && !strings.Contains(err.Error(), "temporarily cannot be verified")), "repository store failure did not fail closed: res=%q err=%v", res, err)
@@ -572,7 +574,7 @@ func TestReferenceIssueDoesNotBlockAcceptance(t *testing.T) {
 		"title": "Fix bug #42", "prompt": "Fix issue #42", "done_when": []string{"Issue #42 closed"},
 	}, &fakeForge{issueStates: map[string]string{"o/r#42": "open"}}, repository.LinkInput{URL: issueURL, Role: repository.LinkRoleReference})
 	requireSupervisionEqual(t, linkRoles(t, s, todo.ID)[issueURL], repository.LinkRoleReference, "issue stored as %q, want reference")
-	checks := []ReviewCheck{{Criterion: "Issue #42 closed", Met: true, Evidence: "reference only"}}
+	checks := []todobook.ReviewCheck{{Criterion: "Issue #42 closed", Met: true, Evidence: "reference only"}}
 	if _, err := acceptReview(s, todo.ID, map[string]any{"checks": checks}); err != nil {
 		t.Fatalf("open reference issue blocked acceptance: %v", err)
 	}
@@ -594,9 +596,9 @@ func TestDeliveryGateSettingsAndBackwardCompat(t *testing.T) {
 		}
 	}
 	checkGate(deliveryGateMerged)
-	setSettings(t, s, func(v *Settings) { v.DoneNeedsDelivery = new(true) })
+	setSettings(t, s, func(v *Settings) { v.Delivery.SetDoneNeedsDelivery(true) })
 	checkGate(deliveryGateLive)
-	setSettings(t, s, func(v *Settings) { v.DoneNeedsDelivery = new(false) })
+	setSettings(t, s, func(v *Settings) { v.Delivery.SetDoneNeedsDelivery(false) })
 	checkGate(deliveryGateOff)
 
 	// persona_settings get/set for assistant.delivery_gate.
@@ -673,7 +675,7 @@ func TestDefaultMergedGateParkAndWakeCloseoutLoop(t *testing.T) {
 	ctx := context.Background()
 	prURL := "https://github.com/o/r/pull/9"
 	s.setTaskStage(ctx, todo.ID, "review", prURL)
-	forge := &statusForge{status: TodoPRStatus{State: "open"}}
+	forge := &statusForge{status: stages.TodoPRStatus{State: "open"}}
 	s.deploy.forge = forge
 	s.deploy.hubBuild = func(context.Context) (string, string, error) { return "dev", "", nil }
 	s.deploy.listPaths = []string{}
@@ -701,16 +703,16 @@ func TestDefaultMergedGateParkAndWakeCloseoutLoop(t *testing.T) {
 	if _, err := s.runTool(ctx, "server", "conv1", "task_review", parkArgs); err != nil {
 		t.Fatalf("park failed: %v", err)
 	}
-	if got := todoNow(s, todo.ID); got.Supervision == nil || got.Supervision.State != reviewParked {
+	if got := todoNow(s, todo.ID); got.Supervision == nil || got.Supervision.State != todobook.ReviewParked {
 		t.Fatalf("task not parked: %+v", got.Supervision)
 	}
 
 	// 3. PR merges -> sweepPRStatuses wakes supervision to reviewPending.
-	forge.status = TodoPRStatus{State: "merged"}
+	forge.status = stages.TodoPRStatus{State: "merged"}
 	forge.merged = true
 	forge.sha = mergeSHA
 	s.sweepPRStatuses(ctx, time.Now().Add(time.Minute))
-	if got := todoNow(s, todo.ID); got.Supervision.State != reviewPending {
+	if got := todoNow(s, todo.ID); got.Supervision.State != todobook.ReviewPending {
 		t.Fatalf("parked PR did not wake on merge: state=%q", got.Supervision.State)
 	}
 

@@ -126,11 +126,19 @@ else
   export CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS='-Clink-arg=-Wl,-z,max-page-size=16384'
 fi
 
+# Do not pull host replay code (including the Markdown parser) into the shipped libraries.
+BUILD_ARGS=(--locked --profile "$PROFILE" -p persona-core-ffi)
+if [[ $PROFILE == release ]]; then
+  BUILD_ARGS+=(--no-default-features --features release-android)
+fi
+if [[ -n $CARGO_FEATURES && ! ( $PROFILE == release && $CARGO_FEATURES == release-android ) ]]; then
+  BUILD_ARGS+=(--features "$CARGO_FEATURES")
+fi
 for pair in "${PAIRS[@]}"; do
   abi=${pair%%:*}
   target=${pair#*:}
   printf 'Android core build: building %s (%s, profile %s)\n' "$abi" "$target" "$PROFILE"
-  (cd "$WORKSPACE" && cargo +"$RUST_TOOLCHAIN" build --locked --profile "$PROFILE" --target "$target" -p persona-core-ffi ${CARGO_FEATURES:+--features "$CARGO_FEATURES"})
+  (cd "$WORKSPACE" && cargo +"$RUST_TOOLCHAIN" build --target "$target" "${BUILD_ARGS[@]}")
   # A custom profile's output directory is its name, like release's.
   raw=$CARGO_OUTPUT/$target/$PROFILE/libpersona_core.so
   destination=$OUTPUT/$abi

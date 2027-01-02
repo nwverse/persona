@@ -68,7 +68,7 @@ func TestMainFactsLogsTimings(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs []string
 			c := NewWithSync(h, tc.reader, WithLogger(func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }))
-			c.MainFacts(WithMemoryPersonal(t.Context(), true), tc.query, nil)
+			c.MainFacts(WithMemoryPersonal(t.Context(), true), tc.query)
 			if len(logs) != 1 {
 				t.Fatalf("want one line, got %v", logs)
 			}
@@ -96,11 +96,39 @@ func TestAssemblyGateReasonOrder(t *testing.T) {
 		{"named space", AssemblyGateReason(false, false, true, true, false, true, false, false), InjectSpaceScoped},
 		{"not eligible", AssemblyGateReason(false, false, true, false, false, false, false, false), InjectNotEligible},
 		{"eligible", AssemblyGateReason(false, false, true, true, false, false, false, false), ""},
+		{"ordinary non-main eligible", AssemblyGateReason(false, false, true, false, true, false, false, false), ""},
+		{"ordinary pending clear allowed", AssemblyGateReason(false, false, false, false, true, false, true, false), ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.got != tc.want {
 				t.Fatalf("got %q, want %q", tc.got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOrdinaryRecallEligible(t *testing.T) {
+	for _, tc := range []struct {
+		name                                                                   string
+		main, leader                                                           bool
+		role                                                                   string
+		inSpace, personal, ordinarySide, topicEmpty, localPrimary, wantAllowed bool
+	}{
+		{"clean owner ordinary", false, false, "", false, true, true, true, false, true},
+		{"loopback sensitive history", false, false, "", false, true, true, false, true, true},
+		{"non-local sensitive history blocked", false, false, "", false, true, true, false, false, false},
+		{"not personal blocked", false, false, "", false, false, true, true, false, false},
+		{"ineligible side blocked", false, false, "", false, true, false, true, false, false},
+		{"space scoped blocked", false, false, "", true, true, true, true, false, false},
+		{"worker role blocked", false, false, "worker", false, true, true, true, false, false},
+		{"background role blocked", false, false, "background", false, true, true, true, false, false},
+		{"main does not take ordinary branch", true, false, "main", false, true, true, true, false, false},
+		{"leader does not take ordinary branch", false, true, "leader", false, true, true, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := OrdinaryRecallEligible(tc.main, tc.leader, tc.role, tc.inSpace, tc.personal, tc.ordinarySide, tc.topicEmpty, tc.localPrimary); got != tc.wantAllowed {
+				t.Fatalf("OrdinaryRecallEligible = %v, want %v", got, tc.wantAllowed)
 			}
 		})
 	}
@@ -140,57 +168,5 @@ func TestEmitAutoInjectNeverContainsContent(t *testing.T) {
 	}, "source_backoff", 12*time.Millisecond)
 	if !strings.Contains(line, "reason=source_backoff") || !strings.Contains(line, "elapsed_ms=12") {
 		t.Fatalf("unexpected log line: %q", line)
-	}
-}
-
-func TestMainFactsRecentFallback(t *testing.T) {
-	const query = "What did we decide about that one?"
-	wait := func(ctx context.Context) []string {
-		<-ctx.Done()
-		return []string{"Orchard schedule"}
-	}
-	for _, tc := range []struct {
-		name   string
-		recent func(context.Context) []string
-		want   string
-	}{
-		{"timeout", wait, "recent=timeout"},
-		{"unavailable", nil, "recent=unavailable"},
-		{"empty", func(context.Context) []string { return nil }, "recent=unavailable"},
-		{"sensitive", func(context.Context) []string { return []string{"Orchard private key", "Orchard schedule"} }, "recent=filtered"},
-		{"total deadline", wait, "reason=timeout"},
-		{"already canceled", nil, "reason=timeout"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var logs []string
-			var queries []string
-			r := semanticReadFunc(func(p wire.MemoryEntriesParams, personal bool) []wire.MemoryEntriesResult {
-				queries = append(queries, p.Query)
-				return enginePage("The team chose Thursday.")(p, personal)
-			})
-			c := NewWithSync(newHost(t), r, WithLogger(func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }))
-			ctx := WithMemoryPersonal(t.Context(), true)
-			if tc.name == "total deadline" {
-				timed, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-				defer cancel()
-				ctx = timed
-			} else if tc.name == "already canceled" {
-				canceled, cancel := context.WithCancel(ctx)
-				cancel()
-				ctx = canceled
-			}
-			c.MainFacts(ctx, query, nil, tc.recent)
-			t.Logf("calls=%d logs=%v", len(queries), logs)
-			if len(logs) != 1 || !strings.Contains(logs[0], tc.want) || strings.Contains(logs[0], "Orchard") || strings.Contains(logs[0], "private key") || strings.Contains(logs[0], query) {
-				t.Errorf("unexpected trace: %v", logs)
-			}
-			if tc.want == "reason=timeout" {
-				if len(queries) != 0 {
-					t.Error("expired turn reached provider")
-				}
-			} else if len(queries) != 1 || queries[0] != query || !strings.Contains(strings.Join(logs, " "), "entries=1 reason=delivered") {
-				t.Errorf("expected one current-only search, got %q", queries)
-			}
-		})
 	}
 }

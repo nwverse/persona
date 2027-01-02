@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr/sourcesubs"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -44,7 +45,7 @@ func (h *Manager) subscriptionsShown() bool { return h.subs.Shown() }
 // startSubscriptions makes the service and starts its runner (after the connectors, so it finds them).
 func (h *Manager) startSubscriptions(ctx context.Context) {
 	var store subscriptions.Store
-	if d, ok := h.store.(subscriptions.DB); ok {
+	if d, ok := subscriptions.DBOf(h.store); ok {
 		store = subscriptions.NewDBStore(d)
 	} else {
 		store = subscriptions.NewMemStore() // no database (tests): kept in memory only
@@ -154,7 +155,7 @@ func (s subscriptionHost) Caller(ctx context.Context) (by subscriptions.Actor, d
 func (s subscriptionHost) ReadPage(w http.ResponseWriter, r *http.Request, v any) bool {
 	return readExtensionJSON(w, r, v)
 }
-func (s subscriptionHost) Unsupported(raw []string) []string { return sanitizeUnsupported(raw) }
+func (s subscriptionHost) Unsupported(raw []string) []string { return extension.KnownComponents(raw) }
 
 func (s subscriptionHost) Confirm(ctx context.Context, ix proto.Interaction, op approval.Operation) (approval.Outcome, error) {
 	return s.h.waitPrepared(ctx, ix, op)

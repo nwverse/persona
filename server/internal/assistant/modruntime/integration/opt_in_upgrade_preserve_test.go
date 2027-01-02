@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -106,6 +107,7 @@ func TestOptInUpgradePreservesRecordingAndHealthLifecycle(t *testing.T) {
 	})
 
 	t.Run("existing deployment upgrade preserves recording and health and stays idempotent", func(t *testing.T) {
+		requireBuiltinModules(t, "health", "recording")
 		st := &platformtest.MemStore{}
 		if err := st.PutSetting(ctx, "extension_sandbox", map[string]any{"seeded": true}); err != nil {
 			t.Fatal(err)
@@ -145,6 +147,7 @@ func TestOptInUpgradePreservesRecordingAndHealthLifecycle(t *testing.T) {
 	})
 
 	t.Run("existing deployment explicit disable is never overwritten on upgrade", func(t *testing.T) {
+		requireBuiltinModules(t, "health", "recording")
 		st := &platformtest.MemStore{}
 		if err := st.PutSetting(ctx, db.BuiltinPriorManagerKey, true); err != nil {
 			t.Fatal(err)
@@ -168,9 +171,8 @@ func TestOptInUpgradePreservesRecordingAndHealthLifecycle(t *testing.T) {
 
 	t.Run("historical health data without prior-manager markers stays off without deleting data", func(t *testing.T) {
 		st := newPluginLifecycleStore()
-		if _, _, err := st.InsertHealthTell(ctx, db.HealthTell{
-			ID: "tell_nomarker_001", ClientID: "nomarker-1", Text: "walked 5km", Source: "shortcut",
-		}); err != nil {
+		retained := map[string]string{"unit": "ml"}
+		if err := st.PutSetting(ctx, "health.intake", retained); err != nil {
 			t.Fatal(err)
 		}
 		if err := st.PutSetting(ctx, db.ModulesSettingKey, assistant.ModuleSwitch{Disabled: []string{"lark"}}); err != nil {
@@ -188,8 +190,9 @@ func TestOptInUpgradePreservesRecordingAndHealthLifecycle(t *testing.T) {
 		if slices.Contains(view.Loaded, "recording") || slices.Contains(view.Loaded, "health") {
 			t.Fatalf("store without prior-manager markers enabled opt-in modules: %+v", view)
 		}
-		if pending, err := st.HealthTellsPending(ctx, 10); err != nil || len(pending) != 1 {
-			t.Fatalf("retained health tells mutated: err=%v rows=%+v", err, pending)
+		var kept map[string]string
+		if ok, err := st.Setting(ctx, "health.intake", &kept); err != nil || !ok || !maps.Equal(kept, retained) {
+			t.Fatalf("retained health data changed: ok=%v err=%v kept=%v", ok, err, kept)
 		}
 	})
 }

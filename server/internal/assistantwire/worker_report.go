@@ -1,15 +1,11 @@
 package assistantwire
 
 import (
-	"encoding/json"
 	"time"
 )
 
 // WorkerReportID is the idempotency key of a queued worker report.
 type WorkerReportID string
-
-// ReportedFindings carries supplied entries until admission validates each finding.
-type ReportedFindings []json.RawMessage
 
 // WorkerReportArgs is the full report_to_supervisor input; the Hub admits it through supervisequeue.
 type WorkerReportArgs struct {
@@ -19,7 +15,6 @@ type WorkerReportArgs struct {
 	ReportedAt time.Time           `json:"reported_at"`
 	Criteria   []CriterionReport   `json:"criteria"`
 	Handoff    *TaskHandoffReceipt `json:"handoff_receipt"`
-	Findings   *ReportedFindings   `json:"findings"`
 	Watch      *AgentWatchRequest  `json:"watch"`
 }
 

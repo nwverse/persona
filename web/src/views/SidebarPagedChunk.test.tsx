@@ -43,6 +43,8 @@ async function reload(kept: boolean) {
   const { writeSidebarDerivedNav } = await import("../lib/labs");
   const snapshot = await import("../lib/agents-snapshot");
   const store = await import("../lib/store");
+  const { preloadSidebarTree } = await import("./SidebarTreeLazy");
+  await preloadSidebarTree();
   const { Sidebar } = await import("./shell/navigation/Sidebar");
   writeSidebarDerivedNav(false);
   if (kept) {
@@ -76,6 +78,7 @@ async function reload(kept: boolean) {
 
 beforeEach(() => {
   localStorage.clear();
+  localStorage.setItem("sidebar.agents.always_show", "1");
   localStorage.setItem("persona.token", "token");
   localStorage.setItem("persona.agentGrouping", "machine");
   vi.stubGlobal("WebSocket", FakeSocket);

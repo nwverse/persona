@@ -7,6 +7,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -34,21 +35,15 @@ func relayLeaseRig(t *testing.T, reclaim func(context.Context) error) (s *Servic
 	return s, base, client, lost, expire
 }
 
-// queueBestEffort adds a message to conversation to's queue and saves it the best-effort way.
+// queueBestEffort adds a message to conversation to's queue that is kept in memory when it cannot be saved at once.
 func queueBestEffort(s *Service, to, text string) {
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	if s.relays.st.Queue == nil {
-		s.relays.st.Queue = map[string][]relayMsg{}
-	}
-	s.relays.st.Queue[to] = append(s.relays.st.Queue[to], relayMsg{From: "src", Tool: "conversation_send", Text: text, At: time.Now().UTC()})
-	s.saveRelayBestEffortLocked()
+	s.relays.Enqueue(to, relay.Message{From: "src", Tool: relay.NoticeTool, Text: text, At: time.Now().UTC()})
 }
 
-func storedRelayQueue(t *testing.T, st *casTestStore, to string) []relayMsg {
+func storedRelayQueue(t *testing.T, st *casTestStore, to string) []relay.Message {
 	t.Helper()
-	var stored relayState
-	if _, err := st.Setting(context.Background(), relayKey, &stored); err != nil {
+	var stored savedRelay
+	if _, err := st.Setting(context.Background(), relayStateKey, &stored); err != nil {
 		t.Fatal(err)
 	}
 	return stored.Queue[to]

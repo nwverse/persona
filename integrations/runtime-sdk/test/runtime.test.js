@@ -420,6 +420,66 @@ test('content rewritten under another history goes out even where its seq did no
   assert.equal(n.all('session.items').length, 3)
 })
 
+test('append carries committed_to_seq including zero, and omits it when absent or not below to_seq', async (t) => {
+  const n = await startFakeNode(t)
+  const rt = createRuntime(minimal({ cursor: async () => ({ history: 'h', to_seq: 2 }) }), { runtime: 'toy', socketPath: n.path, retryMs: 20 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  await n.peer.call('session.watch', { session_id: 's1' })
+  rt.append('s1', { items: [{ id: 'i3', seq: 3 }], fromSeq: 2, toSeq: 3, history: 'h', committedToSeq: 0 })
+  await until('zero watermark frame', () => n.all('session.items').length === 1)
+  assert.equal(n.all('session.items')[0].committed_to_seq, 0, 'zero is a valid committed watermark')
+  assert.equal(n.all('session.items')[0].to_seq, 3)
+  rt.append('s1', { items: [{ id: 'i4', seq: 4 }], fromSeq: 3, toSeq: 4, history: 'h', committedToSeq: 4 })
+  await until('watermark equal to to_seq frame', () => n.all('session.items').length === 2)
+  assert.equal('committed_to_seq' in n.all('session.items')[1], false)
+  rt.append('s1', { items: [{ id: 'i5', seq: 5 }], fromSeq: 4, toSeq: 5, history: 'h' })
+  await until('omitted watermark frame', () => n.all('session.items').length === 3)
+  assert.equal('committed_to_seq' in n.all('session.items')[2], false)
+})
+
+test('a change of committed watermark does not merge into the same frame', async (t) => {
+  const n = await startFakeNode(t)
+  const rt = createRuntime(minimal({ cursor: async () => ({ history: 'h', to_seq: 2 }) }), { runtime: 'toy', socketPath: n.path, retryMs: 20 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  await n.peer.call('session.watch', { session_id: 's1' })
+  rt.append('s1', {
+    items: [{ id: 'synthetic#3', seq: 3 }, { id: 'synthetic#4', seq: 4 }],
+    fromSeq: 2, toSeq: 4, history: 'h', committedToSeq: 2,
+  })
+  rt.append('s1', {
+    items: [{ id: 'exported#3', seq: 3 }, { id: 'exported#4', seq: 4 }],
+    fromSeq: 4, toSeq: 4, history: 'h', update: true,
+  })
+  await until('two frames', () => n.all('session.items').length === 2)
+  const [synthetic, settled] = n.all('session.items')
+  assert.deepEqual(synthetic.items.map((i) => i.id), ['synthetic#3', 'synthetic#4'])
+  assert.equal(synthetic.committed_to_seq, 2)
+  assert.deepEqual(settled.items.map((i) => i.id), ['exported#3', 'exported#4'])
+  assert.equal('committed_to_seq' in settled, false)
+})
+
+test('a pure watermark promotion with the same to_seq and no items is still queued and flushed', async (t) => {
+  const n = await startFakeNode(t)
+  const rt = createRuntime(minimal({ cursor: async () => ({ history: 'h', to_seq: 2 }) }), { runtime: 'toy', socketPath: n.path, retryMs: 20 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  await n.peer.call('session.watch', { session_id: 's1' })
+  rt.append('s1', { items: [], fromSeq: 2, toSeq: 4, history: 'h', committedToSeq: 2 })
+  await until('synthetic watermark frame', () => n.all('session.items').length === 1)
+  assert.equal(n.all('session.items')[0].committed_to_seq, 2)
+  rt.append('s1', { items: [], fromSeq: 4, toSeq: 4, history: 'h' })
+  await until('promoted watermark frame', () => n.all('session.items').length === 2)
+  const promoted = n.all('session.items')[1]
+  assert.equal(promoted.to_seq, 4)
+  assert.equal(promoted.items.length, 0)
+  assert.equal('committed_to_seq' in promoted, false)
+})
+
 test('a wake batch reaches a watcher before the first live text of the new exchange', async (t) => {
   const n = await startFakeNode(t)
   const rt = createRuntime(minimal({ items: async () => ({ items: [], history: 'h', to_seq: 0 }) }), { runtime: 'toy', socketPath: n.path })
@@ -2030,6 +2090,21 @@ test('supervision_policy_rotates is advertised only beside supervision_policy', 
   assert.equal((await hello({ assistant: true, supervisionPolicy: true })).supervision_policy_rotates, undefined, 'absent unless opted in')
   assert.equal((await hello({ assistant: true, supervisionPolicyRotates: true })).supervision_policy_rotates, undefined, 'never without a policy channel')
   assert.equal((await hello({ assistant: false, supervisionPolicy: true, supervisionPolicyRotates: true })).supervision_policy_rotates, undefined)
+})
+
+test('task_instructions is advertised only when opted in with start support', async (t) => {
+  const hello = async (driverOverrides, options) => {
+    const node = await startFakeNode(t)
+    const rt = createRuntime(minimal(driverOverrides), { runtime: 'task-inst', socketPath: node.path, retryMs: 20, ...options })
+    t.after(() => rt.stop())
+    rt.start()
+    await node.ready
+    return node.hello.caps
+  }
+  const start = async () => ({ session: { session_id: 's1', status: 'idle' } })
+  assert.equal((await hello({ start }, { taskInstructions: true })).task_instructions, true)
+  assert.equal((await hello({ start }, {})).task_instructions, undefined, 'absent unless opted in')
+  assert.equal((await hello({}, { taskInstructions: true })).task_instructions, undefined, 'never without start')
 })
 
 test('remote_agent is an explicit assistant-only capability that excludes a local environment and listening', async (t) => {

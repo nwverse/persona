@@ -62,6 +62,9 @@ type Shell struct {
 	cwd   string
 }
 
+// NewShell records a single observation of the shell and its process birth mark.
+func NewShell(pid int, start, cwd string) Shell { return Shell{pid: pid, start: start, cwd: cwd} }
+
 // PID is the shell pid.
 func (s Shell) PID() int { return s.pid }
 
@@ -137,7 +140,7 @@ func (c CloseInspector) Inspect(ctx context.Context, owner TerminalOwner, agentP
 	if !termhost.OrcaCloseForeground(foreground) {
 		return Shell{}, false
 	}
-	current := Shell{pid: shell, start: mark(shell)}
+	current := NewShell(shell, mark(shell), "")
 	if agentPID == 0 {
 		current.cwd = termhost.OrcaCloseCwd(ctx, shell)
 	}

@@ -37,21 +37,28 @@ func (c *Component) readinessProbeTarget(ctx context.Context, machine, conversat
 	defer cancel()
 	p := map[string]any{}
 	if conversation != "" {
-		if err := c.host.SendModel(ctx, machine, conversation, p, c.host.Models().RequestCtxLang(ctx)); err != nil {
+		if err := c.host.SendModel(ctx, machine, conversation, p, c.requestCtxLang(ctx)); err != nil {
 			if other := (*models.LauncherOtherKind)(nil); errors.As(err, &other) {
 				return readinessTarget{}, other.Message()
 			}
 			return readinessTarget{}, err
 		}
+		if m := c.modelsComp(); m != nil {
+			m.WithNewConversationProfile(ctx, machine, p)
+		}
 	} else {
-		if err := c.host.Models().ApplyModel(ctx, models.PurposeMain, p); err != nil {
+		m := c.modelsComp()
+		if m == nil {
+			return readinessTarget{}, errModelsUnavailable
+		}
+		if err := m.ApplyModel(ctx, models.PurposeMain, p); err != nil {
 			return readinessTarget{}, err
 		}
-		if _, err := c.host.Models().FinishMainChatModel(ctx, machine, models.PurposeMain, p, false); err != nil {
+		if _, err := m.FinishMainChatModel(ctx, machine, models.PurposeMain, p, false); err != nil {
 			return readinessTarget{}, err
 		}
+		m.WithNewConversationProfile(ctx, machine, p)
 	}
-	c.host.Models().WithNewConversationProfile(ctx, machine, p)
 	t := readinessTarget{conversation: conversation}
 	t.launcher, _ = p["launcher"].(string)
 	t.model, _ = p["model"].(string)
@@ -118,7 +125,7 @@ func (c *Component) readinessCheckShaped(ctx context.Context, machine, launcher,
 // mainLauncher.
 func (c *Component) readinessTurnLauncher(ctx context.Context, machine, mainLauncher string) string {
 	if _, main, _ := c.host.MainChat(ctx); main != "" {
-		if pick, ok := c.host.Models().ModelPickOf(ctx, machine, main); ok && pick.Launcher != "" && !proto.IsExternalLauncher(pick.Launcher) {
+		if pick, ok := c.modelPickOf(ctx, machine, main); ok && pick.Launcher != "" && !proto.IsExternalLauncher(pick.Launcher) {
 			return pick.Launcher
 		}
 	}
@@ -131,7 +138,7 @@ func (c *Component) readinessTurnLauncher(ctx context.Context, machine, mainLaun
 // launcher's default. ok is false when the kept pick runs on another launcher: no probe of launcher speaks for it.
 func (c *Component) readinessTurnModel(ctx context.Context, machine, launcher string, binding assistantwire.ModelBinding) (string, bool) {
 	if _, main, _ := c.host.MainChat(ctx); main != "" {
-		if pick, ok := c.host.Models().ModelPickOf(ctx, machine, main); ok {
+		if pick, ok := c.modelPickOf(ctx, machine, main); ok {
 			if pick.Launcher != launcher {
 				return "", false
 			}

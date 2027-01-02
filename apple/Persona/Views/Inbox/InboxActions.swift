@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // What can be done with one inbox item besides reading it (docs/assistant/inbox.md): AI Draft Reply (a reply in the user's voice,
@@ -15,7 +16,7 @@ struct InboxActionBar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.s) {
             if let s = item.lineSummary, !s.isEmpty {
-                (Text(Image(systemName: Theme.Icon.ai)).foregroundStyle(Theme.ai) + Text(" " + s))
+                (Text(Theme.Icon.image(Theme.Icon.ai)).foregroundStyle(Theme.ai) + Text(" " + s))
                     .font(Theme.Font.secondary)
                     .lineLimit(3)
                     .lookUpWords(plain: "\u{FFFC} " + s) // the mark is one attachment character (#10977)
@@ -27,7 +28,7 @@ struct InboxActionBar: View {
                 // Nor has a mail while the hub's mail module is off: its reply could not go out (#15995).
                 if !MailModule.access.offersReply(to: item) {
                     EmptyView()
-                } else if item.connector.map({ $0.canReply == true }) ?? true {
+                } else if item.offersDraft {
                     action(item.agentDraft == nil ? String(localized: "AI Draft Reply") : String(localized: "View Draft"), symbol: Theme.Icon.draftReply, prominent: true, perform: draft)
                 } else if let open = item.connector?.openURL, let url = Self.systemURL(open, draft: item.agentDraft) {
                     // Answered in the source's own app (Reply in Messages: Messages with the number, and the AI twin's draft;
@@ -84,6 +85,16 @@ struct InboxActionBar: View {
 
 // MARK: - AI Draft Reply
 
+/// Submission gate for `InboxDraftSheet`: the list row's folded four-line preview never sends directly; the sheet
+/// shows the full text and requires a selected available sender whenever the item offers sender options (U1 A2).
+nonisolated enum InboxDraftSendGate {
+    static func canSend(text: String, hasKeptChanges: Bool, eligibleSenders: Bool, senderCanSend: Bool, loading: Bool) -> Bool {
+        if loading { return false }
+        if eligibleSenders, !senderCanSend { return false }
+        return hasKeptChanges || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
 /// The drafted reply, editable; Rewrite asks again with an instruction; Send replies in the Feishu chat or by mail and
 /// files the item as done.
 struct InboxDraftSheet: View {
@@ -106,6 +117,15 @@ struct InboxDraftSheet: View {
     private var proposed: [InboxItem.DocChange] { item.agentDraft == nil ? [] : item.agent?.changes ?? [] }
     private var eligibleSenders: Bool { keptChanges.isEmpty && OutboundSenderRules.isEligibleInboxItem(item) }
     private var senderTaskKey: String { "\(item.key)|\(eligibleSenders)|\(OutboundSendersCache.shared.revision)" }
+    private var canSend: Bool {
+        InboxDraftSendGate.canSend(
+            text: text,
+            hasKeptChanges: !keptChanges.isEmpty,
+            eligibleSenders: eligibleSenders,
+            senderCanSend: senderState.canSend,
+            loading: loading
+        )
+    }
 
     var body: some View {
         NavigationStack {
@@ -166,7 +186,7 @@ struct InboxDraftSheet: View {
                     Button { Task { await send() } } label: {
                         Text("Send").lineLimit(1)
                     }
-                    .disabled(loading || (eligibleSenders && !senderState.canSend) || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && keptChanges.isEmpty)
+                    .disabled(!canSend)
                 }
             }
             .task(id: senderTaskKey) {
@@ -184,7 +204,7 @@ struct InboxDraftSheet: View {
     private func agentNote(_ a: InboxItem.Agent) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             if let note = a.note, !note.isEmpty {
-                (Text(Image(systemName: Theme.Icon.ai)).foregroundStyle(Theme.accent) + Text(" " + note))
+                (Text(Theme.Icon.image(Theme.Icon.ai)).foregroundStyle(Theme.accent) + Text(" " + note))
                     .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(4)
             }
             if let key = a.sessionKey {
@@ -278,7 +298,7 @@ struct InboxDraftSheet: View {
     }
 
     private func send() async {
-        guard !eligibleSenders || senderState.canSend else { return }
+        guard canSend else { return }
         let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let it = item, changes = keptChanges
         let selected = eligibleSenders ? senderState.effectiveSelected : nil
@@ -326,7 +346,8 @@ struct InboxHandOffSheet: View {
         _handOff = State(initialValue: InboxHandOffModel.live(item, model: .shared))
     }
 
-    private static let presets = InboxAsk.allCases.map(\.ask)
+    /// The first ask, or this client's own when the hub sent none: what an empty field sends.
+    private var defaultAsk: String { handOff.asks.first?.ask ?? InboxAsk.summarize.ask }
 
     #if !os(iOS)
     /// The latest Agents, and the one this source went to last time even when it is older than those.
@@ -353,16 +374,16 @@ struct InboxHandOffSheet: View {
         NavigationStack {
             Form {
                 Section("Instructions") {
-                    TextField(Self.presets[0], text: $instruction, axis: .vertical).lineLimit(2...6)
+                    TextField(handOff.asks.first?.ask ?? InboxAsk.summarize.ask, text: $instruction, axis: .vertical).lineLimit(2...6)
                         #if os(iOS)
                         .focused($instructionFocused)
                         .accessibilityIdentifier("handoff-instruction")
                         #endif
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: Theme.Space.s) {
-                            ForEach(Self.presets, id: \.self) { p in
-                                Button { instruction = p } label: {
-                                    Text(p).font(Theme.Font.caption).lineLimit(1)
+                            ForEach(Array(handOff.asks.enumerated()), id: \.offset) { _, p in
+                                Button { instruction = p.ask } label: {
+                                    Text(p.title).font(Theme.Font.caption).lineLimit(1)
                                         .padding(.horizontal, Theme.Space.m).padding(.vertical, Theme.Space.sm)
                                         .background(Color.secondary.opacity(0.12), in: .capsule)
                                 }
@@ -482,7 +503,8 @@ struct InboxHandOffSheet: View {
 
     private func send() async {
         let ask = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard await handOff.send(ask: ask.isEmpty ? Self.presets[0] : ask) else { return }
+        let words = ask.isEmpty ? defaultAsk : ask
+        guard await handOff.send(ask: words) else { return }
         #if os(iOS)
         handOff.route?.rememberSource(handOff.target)
         #else
@@ -524,7 +546,7 @@ struct InboxHandOffSheet: View {
     private func openNewAgent() {
         guard !handOff.sending else { return }
         let ask = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
-        Task { newAgent = await handOff.newAgent(ask: ask.isEmpty ? Self.presets[0] : ask, group: model.hubGroup) }
+        Task { newAgent = await handOff.newAgent(ask: ask.isEmpty ? defaultAsk : ask, group: model.hubGroup) }
     }
 
     /// New Agent's page has gone: when it started an Agent, carry on from there. This sheet closes only once that one is

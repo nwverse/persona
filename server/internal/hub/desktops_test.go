@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/hub/push"
 )
 
 // nextOfType reads c's queued events until one of type typ (or fails when none is queued).
@@ -149,23 +151,23 @@ func TestDropNonDesktopIsQuiet(t *testing.T) {
 // "Phone Muted" (WeChat's): while a desktop is online a phone that chose it gets none of the pushes its settings pick;
 // with no desktop, or without the choice, the settings decide as before; what was asked for explicitly still goes.
 func TestMuteWhileDesktop(t *testing.T) {
-	input := func(p NotifyPrefs) bool { return p.Input }
-	muted := NotifyPrefs{Input: true, MuteWhileDesktop: true}
-	plain := NotifyPrefs{Input: true}
+	input := func(p push.NotifyPrefs) bool { return p.Input }
+	muted := push.NotifyPrefs{Input: true, MuteWhileDesktop: true}
+	plain := push.NotifyPrefs{Input: true}
 	for _, c := range []struct {
 		name    string
-		prefs   NotifyPrefs
+		prefs   push.NotifyPrefs
 		desktop bool
-		wants   func(NotifyPrefs) bool
+		wants   func(push.NotifyPrefs) bool
 		want    bool
 	}{
 		{"muted, Mac online", muted, true, input, false},
 		{"muted, no Mac", muted, false, input, true},
 		{"not muted, Mac online", plain, true, input, true},
-		{"muted but the setting is off anyway", NotifyPrefs{MuteWhileDesktop: true}, false, input, false},
+		{"muted but the setting is off anyway", push.NotifyPrefs{MuteWhileDesktop: true}, false, input, false},
 		{"explicit reminder, muted, Mac online", muted, true, nil, true},
 	} {
-		if got := alertWanted(c.wants, c.desktop)(c.prefs); got != c.want {
+		if got := push.AlertWanted(c.wants, c.desktop)(c.prefs); got != c.want {
 			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
 		}
 	}
@@ -177,10 +179,10 @@ func TestMuteWhileDesktop(t *testing.T) {
 	if aps := startPayload(st, time.Now(), false)["aps"].(map[string]any); aps["alert"] == nil {
 		t.Fatal("an unmuted start keeps its alert")
 	}
-	if p := devicePrefs(json.RawMessage(`{"mute_while_desktop":true}`)); !p.MuteWhileDesktop {
+	if p := push.DecodePrefs(json.RawMessage(`{"mute_while_desktop":true}`)); !p.MuteWhileDesktop {
 		t.Fatal("mute_while_desktop is stored")
 	}
-	if defaultPrefs().MuteWhileDesktop {
+	if push.DecodePrefs(nil).MuteWhileDesktop {
 		t.Fatal("off until the phone turns it on")
 	}
 }

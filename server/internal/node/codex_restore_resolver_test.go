@@ -14,6 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -42,9 +46,9 @@ func TestCodexStartAndHerdrRestoreUseEffortProbeResolver(t *testing.T) {
 			t.Setenv("PATH", filepath.Dir(sh)+":/usr/bin:/bin")
 			cwd := mkdir(t, filepath.Join(home, "project"))
 			writeFile(t, filepath.Join(cwd, ".git", "HEAD"), "ref: refs/heads/main\n")
-			writeFile(t, n.codexConfigPath(), "model_reasoning_effort = \"high\"\n")
+			writeFile(t, codexhome.ConfigPath(n.codexHome()), "model_reasoning_effort = \"high\"\n")
 
-			// codexCLIExecutable recognizes npm's official launcher by its resolved path.
+			// codexdiscovery.IsCLIExecutable recognizes npm's official launcher by its resolved path.
 			cli := writeExecutable(t, filepath.Join(home, "node_modules/@openai/codex/bin/codex.js"), `#!/bin/sh
 printf '%s\0' "$PERSONA_CODEX_START" "${HERDR_AGENT-unset}" "${ALIAS_SETTING-unset}" "$@" > "$HOME/received"
 `)
@@ -69,7 +73,7 @@ exec `+shellQuote(os.Args[0])+" -test.run=^TestCodexStartHelper$ -- \"$@\"\n")
 			n.setManaged([]proto.ManagedLauncher{{Name: "managed", Agent: "codex"}, {Name: "cx", Agent: "codex"}})
 			t.Setenv("PERSONA_CODEX_START_HELPER", "1")
 			for _, pane := range [][]string{nil, codexPaneEnv(&herdrHost{})} {
-				if !n.codexEffortInherited(t.Context(), []string{"codex"}, pane, cwd, "high") {
+				if !n.codexCommands().EffortInherited(t.Context(), []string{"codex"}, pane, cwd, "high") {
 					t.Fatalf("effort probe selected the wrapper with pane env %q", pane)
 				}
 			}
@@ -95,11 +99,11 @@ exec `+shellQuote(os.Args[0])+" -test.run=^TestCodexStartHelper$ -- \"$@\"\n")
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			out, err := scanLaunchers(ctx)
+			out, err := localShell.Scan(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, launchers, _, _ := mergeLaunchers(string(out))
+			_, launchers, _, _ := localShell.Merge(string(out))
 			withCodexLaunchers(t, launchers)
 			for _, tc := range []struct {
 				name string
@@ -114,7 +118,7 @@ exec `+shellQuote(os.Args[0])+" -test.run=^TestCodexStartHelper$ -- \"$@\"\n")
 					t.Fatalf("missing launcher %s", tc.name)
 				}
 				file := filepath.Join(home, "start.json")
-				b, err := json.Marshal(codexStartFile{Argv: words, Prompt: "first message", Agent: "codex", Dir: cwd})
+				b, err := json.Marshal(codexstart.StartFile{Argv: words, Prompt: "first message", Agent: "codex", Dir: cwd})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -126,7 +130,7 @@ exec `+shellQuote(os.Args[0])+" -test.run=^TestCodexStartHelper$ -- \"$@\"\n")
 				if !ok || len(argv) != 2 || argv[0] != "eval" || strings.Contains(argv[1], "alias-value") {
 					t.Fatalf("invalid restore command for %s: %q", tc.name, argv)
 				}
-				runPane(argv[1], append(tc.want, "-c", codexTaskConfig(rules), "resume", startID))
+				runPane(argv[1], append(tc.want, "-c", codexterminal.TaskConfig(rules), "resume", startID))
 			}
 			// A node can rebuild the persisted command before its first launcher scan.
 			withCodexLaunchers(t, nil)

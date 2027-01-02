@@ -218,6 +218,8 @@ extension APIClient {
         if query.legacy {
             return SessionListPage(sessions: try await personalAgentSessions(), remove: [], hasMore: nil, nextCursor: nil, revision: nil, total: nil)
         }
+        let blocks = (bots ?? Self.bots) as? BotBlocks
+        let asked = blocks?.ask(page: cursor, of: .rows(group))
         var parameters = query.parameters
         if let limit { parameters["limit"] = String(limit) }
         if let cursor { parameters["cursor"] = cursor }
@@ -228,13 +230,31 @@ extension APIClient {
             data = try await request("GET", "/api/v1/agents/sessions")
         }
         let response = data
-        return try await Task.detached(priority: .userInitiated) {
+        let page = try await Task.detached(priority: .userInitiated) {
             try JSON.decoder.decode(SessionListPage<PersonalAgentSession>.self, from: response)
         }.value
+        if let blocks, let asked { blocks.hear(rows: page.sessions.map { BotWord($0, group: group) }, next: page.nextCursor, group: group, asked: asked) }
+        return page
     }
 
+    /// One row by its id, as the hub has it now, whether or not a list has it.
+    @discardableResult func personalAgentRow(_ id: BotRowID) async throws -> PersonalAgentSession {
+        struct Answer: Decodable { var session: PersonalAgentSession }
+        let blocks = (bots ?? Self.bots) as? BotBlocks
+        let asked = blocks?.ask()
+        let row = try await get(Self.agentPath(id.rawValue), as: Answer.self).session
+        guard row.id == id.rawValue else { throw BotChatError.mismatch }
+        if let blocks, let asked { blocks.hear([BotWord(row, group: group)], group: group, asked: asked) }
+        return row
+    }
+
+    /// Every row at once: what a view reads that searches, pins, groups, sorts or filters them itself, and what Siri lists.
     func personalAgentSessions() async throws -> [PersonalAgentSession] {
-        try await get("/api/v1/agents/sessions", as: AgentSessions.self).sessions
+        let blocks = (bots ?? Self.bots) as? BotBlocks
+        let asked = blocks?.ask()
+        let rows = try await get("/api/v1/agents/sessions", as: AgentSessions.self).sessions
+        if let blocks, let asked { blocks.hear(rows.map { BotWord($0, group: group) }, group: group, asked: asked) }
+        return rows
     }
 
     func personalAgentMessages(_ id: String, cursor: String? = nil, limit: Int = 30) async throws -> PersonalAgentPage {

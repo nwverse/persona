@@ -3,7 +3,6 @@ package schedule
 import (
 	"context"
 	"encoding/json"
-	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
@@ -12,28 +11,23 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// briefingOwnerHost answers OwnerFindingDropRequest by the owner's person header, the part of the root's
-// ownerFindingDropRequest (todo_decisions.go) this test varies; the root also requires the full role and no extension.
-type briefingOwnerHost struct{ *tagsTestHost }
-
-func (h *briefingOwnerHost) OwnerFindingDropRequest(r *http.Request) bool {
-	return r.Header.Get(assistantwire.PersonHeader) == "1"
-}
 
 func TestTaskBriefingNoticeRequiresOwnerConfiguration(t *testing.T) {
 	c := newServiceOnL4(t, newFakeHubL4(), &platformtest.MemStore{})
 	base := c.host.(*hostL4).FakeBase
 	c.host.(*hostL4).models = models.New(&tagsModelHost{&modelsTestHost{base: base}})
-	c.host = &briefingOwnerHost{&tagsTestHost{c.host.(*hostL4)}}
+	c.host = &tagsTestHost{c.host.(*hostL4)}
 	c.ScheduleRoutes()
 	save := func(method, path, body string, owner bool) Task {
 		t.Helper()
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
 		if owner {
+			r.Header.Set(assistantwire.RoleHeader, "full")
 			r.Header.Set(assistantwire.PersonHeader, "1")
 		}
 		route := method + " /api/v1/assistant/tasks"
@@ -107,6 +101,7 @@ func newNoticeTurn(t *testing.T, words string, vouched bool, tasks ...Task) (*Co
 	}
 	h := &noticeTurnHost{ownerTurnHost: turn, pause: pause}
 	c.host = h
+	wireOwnerTurnHost(c, h.ownerTurnHost)
 	return c, h
 }
 
@@ -117,7 +112,7 @@ func scheduleRoutine(t *testing.T, c *Component, args map[string]any) (string, e
 }
 
 var morningBriefing = Task{ID: "rt_brief", Title: "Morning briefing", Prompt: "Summarize my day", Repeat: RepeatDaily,
-	Time: "09:00", Enabled: true, Push: PushAsked}
+	Time: "09:00", Enabled: true, Push: PushAsked, OriginMachineID: "server", OriginSessionID: "chat"}
 
 // A routine the owner asked for in this turn, in words the hub vouches for (the check user_requested needs to skip
 // the consent card), records its low-distraction notice grant for what is saved without asking on another card: a new
@@ -197,6 +192,64 @@ func TestScheduleRoutineNoticeCardWithoutOwnerTurn(t *testing.T) {
 				}
 			} else if tasks, _ := scheduleState(c); len(tasks) != 1 || !tasks[0].ScheduledBriefingAllowed() {
 				t.Fatalf("approved briefing notice did not persist grant: %+v", tasks)
+			}
+		})
+	}
+}
+
+func TestScheduledBriefingAllowedExcludesNonOwnerTasks(t *testing.T) {
+	owner := Task{
+		ID: "rt_brief_owner", Title: "Morning briefing", Prompt: "Summarize my day", Repeat: RepeatDaily,
+		Time: "09:00", Enabled: true, EveryRunNotice: true,
+	}
+	owner.NoticeGrant = owner.NoticeBasis()
+	if !owner.ScheduledBriefingAllowed() {
+		t.Fatalf("owner briefing with valid NoticeGrant was rejected: %+v", owner)
+	}
+
+	takenByNotOwner := owner
+	takenByNotOwner.markNotOwner(requestrole.WithNotOwner(context.Background(), true))
+	if takenByNotOwner.NoticeGrant != takenByNotOwner.NoticeBasis() {
+		t.Fatalf("precondition failed: expected markNotOwner to preserve NoticeGrant match")
+	}
+
+	takenByDMVisitor := owner
+	takenByDMVisitor.markNotOwner(requestrole.WithVisitor(requestrole.WithNotOwner(context.Background(), true), "visitor-session"))
+	if takenByDMVisitor.NoticeGrant != takenByDMVisitor.NoticeBasis() {
+		t.Fatalf("precondition failed: expected DM visitor markNotOwner to preserve NoticeGrant match")
+	}
+
+	builtIn := TasksFrom(DefaultRoutines(i18n.En), nil)[0]
+	if !builtIn.ScheduledBriefingAllowed() {
+		t.Fatalf("built-in owner morning routine was rejected: %+v", builtIn)
+	}
+	builtInVisitor := builtIn
+	builtInVisitor.Visitor = true
+	builtInDMVisitor := builtIn
+	builtInDMVisitor.DMVisitor = "visitor-session"
+
+	visitorWithGrant := owner
+	visitorWithGrant.Visitor = true
+	dmVisitorWithGrant := owner
+	dmVisitorWithGrant.DMVisitor = "visitor-session"
+	wsDMVisitorWithGrant := owner
+	wsDMVisitorWithGrant.DMVisitor = "   "
+
+	for _, tc := range []struct {
+		name string
+		task Task
+	}{
+		{"visitor bool with valid grant", visitorWithGrant},
+		{"dm visitor without bool with valid grant", dmVisitorWithGrant},
+		{"whitespace dm visitor without bool with valid grant", wsDMVisitorWithGrant},
+		{"taken over by not-owner keeping matching grant", takenByNotOwner},
+		{"taken over by dm visitor keeping matching grant", takenByDMVisitor},
+		{"built-in morning routine marked visitor", builtInVisitor},
+		{"built-in morning routine marked dm visitor", builtInDMVisitor},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.task.ScheduledBriefingAllowed() {
+				t.Fatalf("ScheduledBriefingAllowed() = true for %s (%+v), want false", tc.name, tc.task)
 			}
 		})
 	}

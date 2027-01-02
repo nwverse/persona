@@ -29,6 +29,8 @@
   "updates_paused": "Updates paused after a refusal",
   "updates_waiting": "{count} waiting",
   "resume_updates": "Resume updates",
+  "resume_updates_confirm_title": "Resume updates?",
+  "resume_updates_confirm_body": "Allows a queued or future automatic update to start a new model call in this conversation.",
   "updates_resumed": "Resuming paused updates",
   "updates_resume_failed": "Couldn't resume updates right now"
 }

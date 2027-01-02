@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 )
 
 // A cut-off chain-of-thought line coming back from any of the three short naming purposes is dropped at its own
@@ -42,11 +43,11 @@ func TestShortTitleSitesDropThinkingLeaks(t *testing.T) {
 	f := newFakeHub()
 	f.tabReply = "We need answer title"
 	s := newTestService(t, f)
-	if got := s.tabNameWithTimeout(ctx, "fix the login crash", time.Second); got != "" {
+	if got := s.agentNaming().TabName(ctx, "fix the login crash", time.Second); got != "" {
 		t.Fatalf("leaked tab name = %q, want empty", got)
 	}
 	f.tabReply = "Fix Login Crash"
-	if got := s.tabNameWithTimeout(ctx, "fix the login crash", time.Second); got != "Fix Login Crash" {
+	if got := s.agentNaming().TabName(ctx, "fix the login crash", time.Second); got != "Fix Login Crash" {
 		t.Fatalf("normal tab name = %q, want Fix Login Crash", got)
 	}
 
@@ -93,7 +94,7 @@ func titleCaptureService(t *testing.T) (*Service, *[]map[string]any, *sync.Mutex
 		t.Fatal(err)
 	}
 	f := newFakeHub()
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	f.hello.Models.AI = ai.Config{BaseURL: srv.URL, APIKeyFile: key, Model: "claude-haiku-5-5"}
 	return newTestService(t, f), &bodies, &mu
 }
@@ -122,7 +123,7 @@ func TestShortTitleRequestsDisableThinkingWire(t *testing.T) {
 
 	t.Run("agent.title", func(t *testing.T) {
 		s, bodies, mu := titleCaptureService(t)
-		_ = s.tabNameWithTimeout(ctx, "fix the login crash", 5*time.Second)
+		_ = s.agentNaming().TabName(ctx, "fix the login crash", 5*time.Second)
 		mu.Lock()
 		defer mu.Unlock()
 		if len(*bodies) == 0 {

@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
@@ -86,8 +87,8 @@ func (s *Service) postTodoAskAnswer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if ownerFindingDropRequest(r) {
-		ctx = context.WithValue(withOwnerFindingDrop(ctx), ownerDecisionCardKey{}, true)
+	if lifecycleapi.OwnPersonFullDevice(r) {
+		ctx = context.WithValue(ctx, ownerDecisionCardKey{}, true)
 	}
 	if strings.TrimSpace(r.Header.Get(ExtensionHeader)) != "" {
 		ctx = approvaldurable.WithoutCompositeOneShot(ctx)
@@ -102,7 +103,7 @@ func (s *Service) postTodoAskAnswer(w http.ResponseWriter, r *http.Request) {
 		writeTypedNothing(w, http.StatusServiceUnavailable, "", errTodosUnavailable)
 		return
 	}
-	if _, ok := s.todoNow(id); !ok {
+	if _, ok := s.book().Now(id); !ok {
 		writeTypedNothing(w, http.StatusNotFound, "todo_not_found", errors.New("todo not found"))
 		return
 	}
@@ -116,7 +117,7 @@ func (s *Service) postTodoAskAnswer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ctx, ok = permconfirm.ParseRouteExecution(ctx, in.ExecutionMode, in.ExecutionRevision,
-		in.Option == "" || ask.kind != assistantwire.OwnerAskKindDecision || isAskTodo(ask.todo) || !ownerFindingDropRequest(r),
+		in.Option == "" || ask.kind != assistantwire.OwnerAskKindDecision || isAskTodo(ask.todo) || !lifecycleapi.OwnPersonFullDevice(r),
 		func() { writeTypedNothing(w, http.StatusBadRequest, "", errDecisionOption) }); !ok {
 		return
 	}
@@ -154,7 +155,7 @@ func (s *Service) ownAskOf(row, id string) (ownAsk, error) {
 	todo := row
 	if rest, ok := strings.CutPrefix(id, askStepPrefix); ok {
 		step, inner, ok := strings.Cut(rest, "/")
-		if t, found := s.todoNow(step); !ok || !found || t.PartOf != row || strings.HasPrefix(inner, askStepPrefix) {
+		if t, found := s.book().Now(step); !ok || !found || t.PartOf != row || strings.HasPrefix(inner, askStepPrefix) {
 			return ownAsk{}, errAskNotFound
 		}
 		todo, id = step, inner
@@ -317,7 +318,7 @@ func (s *Service) dismissOwnAsk(ctx context.Context, ask ownAsk, receipt string,
 	if err != nil {
 		return nil, err
 	}
-	t, ok := s.todoNow(ask.todo)
+	t, ok := s.book().Now(ask.todo)
 	if a == nil || !ok {
 		return nil, acceptance.ErrRoundOver
 	}
@@ -346,8 +347,8 @@ func (s *Service) answerRetry(ctx context.Context, ask ownAsk, in assistantwire.
 		return errAnswerNotForThis
 	}
 	at, _ := time.Parse(timeKeyLayout, ask.round) // ownAskOf checked it
-	t, ok := s.todoNow(ask.todo)
-	if !ok || !t.failedStart() || !t.DoneAt.Equal(at) || s.todoSuperseded(t) {
+	t, ok := s.book().Now(ask.todo)
+	if !ok || !t.FailedStart() || !t.DoneAt.Equal(at) || s.todoSuperseded(t) {
 		return acceptance.ErrRoundOver
 	}
 	if in.Outcome == answerLater {
@@ -391,8 +392,6 @@ func (s *Service) writeAnswerError(w http.ResponseWriter, r *http.Request, id st
 		s.writeAskStale(w, r, id, err)
 	case errors.Is(err, errCloseNotConfirmed):
 		writeTypedNothing(w, http.StatusUnprocessableEntity, "todo_close_not_confirmed", err)
-	case errors.Is(err, errFindingDropOwnerRequired):
-		writeTypedNothing(w, http.StatusBadGateway, "accept_not_taken", err)
 	case errors.Is(err, errNotDeclinable):
 		writeTypedNothing(w, http.StatusConflict, "not_declinable", err)
 	case errors.As(err, new(answerRecorded)):

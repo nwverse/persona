@@ -26,10 +26,13 @@ func TestLocalWiringContract(t *testing.T) {
 	if bus := read("../../bus.go"); !strings.Contains(bus, "assistantwire.CapabilityDaemonAlertWake") {
 		t.Fatal("manager.hello does not advertise daemon_alert_wake")
 	}
-	if routes := read("../../../node/local_routes.go"); !strings.Contains(routes, `"conversation.daemon_alert"`) {
+	if routes := read("../../../node/local_socket.go"); !strings.Contains(routes, `"conversation.daemon_alert"`) {
 		t.Fatal("node.sock owner route does not accept conversation.daemon_alert")
 	}
-	if conversations := read("../../conversations.go"); !strings.Contains(conversations, "s.relays.daemonAlerts.MarkDelivered") {
+	if conversations := read("../../conversations.go"); !strings.Contains(conversations, "s.relays.DaemonDelivered(to, msg.From, msg.Key, msg.State)") {
+		t.Fatal("relay delivery does not pass the delivered alert to the relay ledger")
+	}
+	if ledger := read("../../conversation/relay/reachability.go"); !strings.Contains(ledger, "b.alerts.MarkDelivered(to, from, key, state, b.alerts.Clock())") {
 		t.Fatal("relay delivery does not record the daemon-alert cooldown")
 	}
 	if relayPolicy := read("../../supervisequeue/relay_policy.go"); !strings.Contains(relayPolicy, "case assistantwire.DaemonAlertTool:") {

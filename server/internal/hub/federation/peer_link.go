@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/streams"
@@ -27,8 +28,8 @@ import (
 
 // Peers run RPC over a pinned WebSocket. The smaller dialer's connection wins a simultaneous dial.
 const (
-	peerPath                                = "/api/v1/peer"
-	peerPairPath                            = "/api/v1/peer/pair"
+	peerPath                                = httpauth.PeerPath
+	peerPairPath                            = httpauth.PeerPairPath
 	peerQueueLimit                          = 8192
 	peerCloseDuplicate websocket.StatusCode = 4011
 	peerCloseUnpaired  websocket.StatusCode = 4012
@@ -119,7 +120,7 @@ func (h *peer) peerHello() peerHello {
 		Epoch:    epoch,
 		Center:   wireids.HubID(g.Center),
 		Term:     g.Term,
-		Instance: h.Host.DRCenterInstance(),
+		Instance: h.centerInstance(g, h.DRCenterInstance()),
 	}
 }
 
@@ -186,7 +187,7 @@ func (l *peerLink) keepAlive(socketCtx context.Context) {
 // runPeerLink serves one link until it ends, and says why.
 func (h *peer) runPeerLink(parent context.Context, conn *websocket.Conn, hubID, dialer, address, tokenID string) error {
 	defer conn.CloseNow()
-	if h.Host.DRSelfFenced() {
+	if h.drSelfFenced() {
 		_ = conn.Close(websocket.StatusPolicyViolation, "dr self-fenced")
 		return ErrDRSelfFenced
 	}
@@ -265,14 +266,14 @@ func (h *peer) runPeerLink(parent context.Context, conn *websocket.Conn, hubID, 
 		err = info.checkIdentity(hubID)
 	}
 	if err == nil {
-		err = h.Host.CheckDRPeerHello(hubID, info)
+		err = h.CheckDRPeerHello(hubID, info)
 	}
 	if err != nil {
 		_ = conn.Close(websocket.StatusPolicyViolation, "hello failed")
 		return fmt.Errorf("hello: %w", err)
 	}
 	l.Out = make(chan peerOut, peerQueueLimit)
-	h.setupPeerHTTP(l)
+	h.SetupPeerHTTP(l)
 	defer l.Transport.CloseIdleConnections()
 	if err := h.registerLink(l); err != nil {
 		switch {
@@ -288,7 +289,7 @@ func (h *peer) runPeerLink(parent context.Context, conn *websocket.Conn, hubID, 
 		return err
 	}
 	defer h.unregisterLink(l)
-	if err := h.Host.ApplyDRPeerHello(l); err != nil {
+	if err := h.ApplyDRPeerHello(l); err != nil {
 		l.close(websocket.StatusPolicyViolation, "dr self-fenced")
 		return fmt.Errorf("hello: %w", err)
 	}
@@ -338,7 +339,7 @@ func (h *peer) registerLink(l *peerLink) error {
 		h.mu.Unlock()
 		return errLinkStopping
 	}
-	if h.Host.DRSelfFenced() {
+	if h.drSelfFenced() {
 		h.mu.Unlock()
 		return ErrDRSelfFenced
 	}
@@ -446,7 +447,7 @@ func (h *peer) peerRequest(ctx context.Context, l *peerLink, method string, para
 	if method == peerMethodHello {
 		var remote peerHello
 		if len(params) > 0 && json.Unmarshal(params, &remote) == nil {
-			if err := h.Host.CheckDRPeerHello(l.HubID, remote); err != nil {
+			if err := h.CheckDRPeerHello(l.HubID, remote); err != nil {
 				l.close(websocket.StatusPolicyViolation, "dr self-fenced")
 				return nil, &rpc.Error{Code: assistantwire.CodeDRSelfFenced, Message: err.Error()}
 			}
@@ -469,7 +470,7 @@ func (h *peer) peerRequest(ctx context.Context, l *peerLink, method string, para
 		if err := json.Unmarshal(params, &p); err != nil || p.ID == "" {
 			return nil, errors.New("stream.open needs an id")
 		}
-		return buswire.None{}, h.acceptPeerStream(l, p.ID)
+		return buswire.None{}, h.AcceptPeerStream(l, p.ID)
 	case peerMethodRelay:
 		var req meshRelayReq
 		if err := json.Unmarshal(params, &req); err != nil {
@@ -568,7 +569,7 @@ func (h *peer) stopPeerLinks() {
 	h.dialers = map[string]*peerDialer{}
 	h.running = false
 	h.mu.Unlock()
-	h.Host.StopHandoverRetry()
+	h.stopHandoverRetry()
 	for _, d := range dialers {
 		d.cancel()
 	}

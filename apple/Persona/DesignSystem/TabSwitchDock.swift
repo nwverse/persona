@@ -38,6 +38,28 @@ nonisolated enum TabSwitchLayout {
         windowWidth < Theme.Shell.outerDisplayWidest ? Theme.Shell.systemBarTopOuter : Theme.Shell.systemBarTopInner
     }
 
+    /// Dynamic top clearance for the vertical side-bar column: tracks live Dynamic Island / status-bar expansion via
+    /// `SideBarTopClearance` and active occlusion regions when available, falling back to `systemBarTop(windowWidth:)`.
+    static func systemBarTop(
+        windowWidth: CGFloat,
+        edge: HorizontalEdge?,
+        clearance: SideBarTopClearance? = nil,
+        occlusionFrames: [CGRect] = [],
+        pageHeight: CGFloat = 0,
+        sideSafeInset: CGFloat = 0,
+        rightToLeft: Bool = false
+    ) -> CGFloat {
+        SideBarTopClearance.resolvedTop(
+            windowWidth: windowWidth,
+            edge: edge,
+            measured: clearance,
+            occlusionFrames: occlusionFrames,
+            pageHeight: pageHeight,
+            sideSafeInset: sideSafeInset,
+            rightToLeft: rightToLeft
+        )
+    }
+
     /// How many of a page's buttons stand in the side column over the tab bar (#9837), out of `count`, besides Back (when
     /// `back`) and ⋯, which always stay: the system puts them down the column from its top, Back alone and the rest in one
     /// glass (`Theme.Shell.systemBarItem`…), and that glass stays `Theme.Space.s` clear of the tab bar, `room` below the
@@ -59,12 +81,35 @@ nonisolated enum TabSwitchLayout {
 @MainActor @Observable final class SideColumn {
     /// The tab bar's top from the safe area's, per rail on screen.
     @ObservationIgnored private var tops: [UUID: CGFloat] = [:]
+    /// Dynamic top clearance per rail on screen so one rail disappearing never wipes another active rail's clearance.
+    @ObservationIgnored private var clearances: [UUID: CGFloat] = [:]
+    @ObservationIgnored private var lastWindowWidth: CGFloat = 0
     /// From the system's first item's top down to the tab bar's (`TabSwitchLayout.pageButtons`); nil without a tab bar.
     private(set) var room: CGFloat?
 
-    func report(_ rail: UUID, top: CGFloat?, windowWidth: CGFloat) {
+    func report(_ rail: UUID, top: CGFloat?, windowWidth: CGFloat, topClearance: CGFloat? = nil) {
         tops[rail] = top
-        let room = tops.values.min().map { $0 - TabSwitchLayout.systemBarTop(windowWidth: windowWidth) }
+        lastWindowWidth = windowWidth
+        if top == nil {
+            clearances[rail] = nil
+        } else if let topClearance, topClearance.isFinite, topClearance > 0 {
+            clearances[rail] = topClearance
+        } else {
+            clearances[rail] = nil
+        }
+        recomputeRoom()
+    }
+
+    func updateTopClearance(_ topClearance: CGFloat, for rail: UUID, windowWidth: CGFloat) {
+        lastWindowWidth = windowWidth
+        guard tops[rail] != nil else { return }
+        clearances[rail] = (topClearance.isFinite && topClearance > 0) ? topClearance : nil
+        recomputeRoom()
+    }
+
+    private func recomputeRoom() {
+        let effectiveTop = clearances.values.max() ?? TabSwitchLayout.systemBarTop(windowWidth: lastWindowWidth)
+        let room = tops.values.min().map { $0 - effectiveTop }
         if room != self.room { self.room = room }
     }
 }

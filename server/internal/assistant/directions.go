@@ -8,10 +8,12 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/swarmboard"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -131,12 +133,13 @@ func (s *Service) assistantMachines(ctx context.Context, cfg Settings) []string 
 type leaderEvents struct{ s *Service }
 
 func (e leaderEvents) LeaderChanged(ev assistantwire.LeaderChangedEvent) {
-	e.s.todoQueue(todoNotice{assistantwire.EventLeaderChanged, ev})
+	e.s.tevents.Queue(assistantwire.EventLeaderChanged, ev)
 }
 
 // directionsSync compares the leaders with their records and tells the extensions what changed (Owner.Sync).
 func (s *Service) directionsSync(ctx context.Context) {
 	s.directions().Began()
+	s.reconcileDirectionProjects(ctx)
 	if !s.todosLoaded() {
 		return // the projects come from the todos: the next publish after they load compares again
 	}
@@ -149,7 +152,7 @@ func (s *Service) directionsSync(ctx context.Context) {
 	if !ok {
 		return
 	}
-	projects := s.leaderProjects()
+	projects := s.book().LeaderProjects()
 	pnames, pok := s.projectNames(ctx, s.directions().Projects(ctx, slices.Collect(maps.Values(projects))...)...)
 	at := time.Now().UTC()                 // before the lookups below: what the owner edits meanwhile is newer than a record made here
 	var events directionowner.LeaderEvents // none: the extensions hear of nothing now, and of all of it later
@@ -171,8 +174,8 @@ func (s *Service) directionsSync(ctx context.Context) {
 		host := s.directionMachine(ctx, cfg, id)
 		// Routing may fall back to the manager. Never record a deleted location as this
 		// direction's host: a later reconciliation would mistake that guess for deletion proof.
-		if len(deleted) != 0 && slices.ContainsFunc(s.physicalAliases(host), func(alias string) bool {
-			row, ok := lookupRuntimeListID(deleted, alias, id)
+		if len(deleted) != 0 && slices.ContainsFunc(s.PhysicalAliases(host), func(alias string) bool {
+			row, ok := archiveread.LookupRuntimeListID(deleted, alias, id)
 			return ok && !row.Hidden
 		}) {
 			continue
@@ -192,20 +195,50 @@ func (s *Service) directionsSync(ctx context.Context) {
 	}
 }
 
-// leaderProjects is, for each conversation that supervises tasks, the knowledge-base project most of its tasks are
-// filed under (ties: the most recent task's); "" when none is. A direction the hub files itself starts there.
-func (s *Service) leaderProjects() map[string]string {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	return convpins.TallyLeaderProjects(func(add func(string, string, time.Time)) {
-		for _, t := range s.todos.todos {
-			if t.Supervision != nil {
-				add(t.Supervision.Supervisor, t.Project, t.CreatedAt)
-			}
+// reconcileDirectionProjects converges the conversation-project book with direction records for rows written before
+// they were synchronized (#32649): an explicit book binding wins and marks the record explicit; an owner-filed project
+// the book lacks is backfilled into it. The hub's task-majority inference is never copied into the book.
+func (s *Service) reconcileDirectionProjects(ctx context.Context) {
+	host := convProjectHost{s}
+	book := map[string]string{}
+	if err := s.convProjects.Each(ctx, host.Store(), func(id, _, project string) {
+		book[id] = project
+	}); err != nil {
+		s.logf("read conversation projects: %v", err)
+		return
+	}
+	records, loaded := s.directions().All(ctx)
+	if !loaded {
+		return
+	}
+	now := time.Now().UTC()
+	for id, d := range records {
+		if d.Outside != nil {
+			continue // outside directions have no Persona conversation the book keys
 		}
-	})
+		if slug, ok := book[id]; ok {
+			if d.Project != slug || !d.ProjectExplicit {
+				if _, err := s.directions().SetProject(ctx, id, slug); err != nil && !errors.Is(err, directionowner.ErrNoDirection) {
+					s.logf("reconcile direction project %s: %v", id, err)
+				}
+			}
+			continue
+		}
+		if d.Project == "" || d.By != directionowner.ByUser {
+			continue
+		}
+		machine := d.MachineID
+		if machine == "" {
+			machine = s.directionMachineNow(ctx, id)
+		}
+		if _, err := s.convProjects.Set(ctx, host.Store(), machine, id, d.Project, titleByUser, now); err != nil {
+			s.logf("backfill conversation project for %s: %v", id, err)
+		}
+	}
 }
 
+// leaderProjects is, for each conversation that supervises tasks, the knowledge-base project most of its tasks are
+// filed under (ties: the most recent task's); "" when none is. A direction the hub files itself starts there.
 // leaderView is a leader as GET /api/v1/assistant/leaders lists it: what leader.changed says of it, and its record.
 type leaderView struct {
 	assistantwire.LeaderChangedEvent
@@ -289,7 +322,7 @@ func (s *Service) directionList(ctx context.Context) ([]leaderView, error) {
 }
 
 // todoDirectionPolicy returns the auto-review policy configured on the direction supervising t (or inherit "").
-func (s *Service) todoDirectionPolicy(_ context.Context, t Todo) assistantwire.AutoReviewPolicy {
+func (s *Service) todoDirectionPolicy(_ context.Context, t todobook.Todo) assistantwire.AutoReviewPolicy {
 	if t.Supervision == nil {
 		return assistantwire.AutoReviewPolicyInherit
 	}
@@ -362,7 +395,7 @@ func (s *Service) lookupConversationMachine(ctx context.Context, cfg Settings, s
 	}
 	return swarmboard.ResolveMachine(sid, mode, cfg.Main, cfg.mainRouteMachine(), cfg.BackgroundSupervisor, cfg.BackgroundSupervisorMachineID, cfg.MachineID,
 		find, func(rows []proto.Session) []proto.Session { return s.dedupeAssistantConversations(cfg, rows) }, logical,
-		dirM, func() string { return s.originMachine(ctx, sid) }, func() string { return s.titleMachine(ctx, sid) },
+		dirM, func() string { o, _ := s.origins().Of(ctx, sid); return o.Machine() }, func() string { return s.titleMachine(ctx, sid) },
 		func(m string) bool { _, ok := s.device(ctx, m); return ok })
 }
 

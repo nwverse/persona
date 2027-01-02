@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -45,7 +47,7 @@ func checkLeaderReviewDelivery(t *testing.T, status string, confirmed bool) {
 	f.setSessions("box",
 		proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusIdle},
 		proto.Session{SessionID: worker, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now()})
-	s.taskWorking(ctx, "box", worker, startRow{})
+	s.taskWorking(ctx, "box", worker, turns.StartRow{})
 	stopLeader(f, worker)
 	f.setSessions("box",
 		proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: status, Capabilities: &proto.SessionCapabilities{Read: true, Terminal: true}, UpdatedAt: time.Now()},
@@ -76,7 +78,7 @@ func checkLeaderReviewDelivery(t *testing.T, status string, confirmed bool) {
 		}
 		s.supervise.dedupMu.Lock()
 		s.supervise.dedupMu.Unlock()
-		turn, ok := s.turnOf(ctx, w.ID)
+		turn, ok, _ := s.tasks.turns.Lookup(ctx, w.ID)
 		if !ok || turn.Signal == nil || turn.Signal.Told != nil {
 			t.Fatalf("while the send was in flight, Told changed: %+v", turn.Signal)
 		}
@@ -93,8 +95,8 @@ func checkLeaderReviewDelivery(t *testing.T, status string, confirmed bool) {
 	}
 	if confirmed {
 		waitFor(t, "the confirmed review to be persisted as Told", func() bool {
-			var ledger taskTurnsDoc
-			_, err := database.Setting(ctx, taskTurnsKey, &ledger)
+			var ledger turns.TaskTurnsDoc
+			_, err := database.Setting(ctx, turns.Key, &ledger)
 			return err == nil && ledger.Turns[w.ID].Signal != nil && ledger.Turns[w.ID].Signal.Told != nil
 		})
 		if got := deliveredTo(f, "s1"); len(got) != 1 {
@@ -121,7 +123,7 @@ func checkLeaderReviewDelivery(t *testing.T, status string, confirmed bool) {
 	s.supervise.mu.Unlock()
 	s.supervise.dedupMu.Lock()
 	s.supervise.dedupMu.Unlock()
-	beforeTurn, beforeOK := s.turnOf(ctx, w.ID)
+	beforeTurn, beforeOK, _ := s.tasks.turns.Lookup(ctx, w.ID)
 	s.supervise.mu.Lock()
 	beforePending, beforePendingOK := s.supervise.pending[w.ID+"|review"]
 	beforeSent := s.supervise.sent[w.ID+"|review"]
@@ -135,20 +137,19 @@ func checkLeaderReviewDelivery(t *testing.T, status string, confirmed bool) {
 	// profileTaskStore persists settings and plans but not the todo tables.
 	// Seed the new manager with the same todo rows so this fixture exercises
 	// the persisted turn and deduplication ledgers.
-	s.todos.mu.RLock()
-	restarted.todos.todos = make(map[string]*Todo, len(s.todos.todos))
-	for id, row := range s.todos.todos {
-		cloned := copyTodoLocked(row)
-		restarted.todos.todos[id] = &cloned
+	rows := s.book().TreeRows()
+	seed := make(map[string]*todobook.Todo, len(rows))
+	for i := range rows {
+		cloned := rows[i]
+		seed[cloned.ID] = &cloned
 	}
-	restarted.todos.loaded = true
-	s.todos.mu.RUnlock()
+	seedTodoMap(restarted, seed)
 	hub.setSessions("box",
 		proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusIdle, UpdatedAt: time.Now()},
 		proto.Session{SessionID: worker, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone, State: proto.StateUnread, LastText: "做完了，PR https://github.com/o/r/pull/7 已合并", UpdatedAt: time.Now()})
 	restarted.superviseWatch(ctx, time.Now())
 	turnsQuiet(t, restarted, w.ID)
-	afterTurn, afterOK := restarted.turnOf(ctx, w.ID)
+	afterTurn, afterOK, _ := restarted.tasks.turns.Lookup(ctx, w.ID)
 	restarted.supervise.mu.Lock()
 	afterPending, afterPendingOK := restarted.supervise.pending[w.ID+"|review"]
 	afterSent := restarted.supervise.sent[w.ID+"|review"]

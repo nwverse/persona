@@ -6,7 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RunStep } from "../../lib/run-step";
 import { Icon, iconStroke } from "../../ui/icons";
 import { FADE_OUT_MS, LINGER_MS } from "../../ui/motion";
-import { formatBackgroundWhat, RunningStatusView, statusWords, WaitingView } from "../shell/chat/RunningStatusBar";
+import { reset } from "../../lib/store";
+import { formatBackgroundWhat, RunningStatusBar, RunningStatusView, statusWords, WaitingView } from "../shell/chat/RunningStatusBar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -432,14 +433,46 @@ describe("the bar of an agent waiting in the background (#6045)", () => {
   it("is still: what it waits on, the time since it began, no breath and no tokens", () => {
     const html = renderToStaticMarkup(<WaitingView wait={{ what: "等 PR #7 的检查跑完", more: 2, since: new Date(Date.now() - 90_000).toISOString() }} />);
     expect(html).toContain('data-running-background="waiting"');
+    // the clock uses the waiting status token, matching the sidebar clock mark
+    expect(html).toContain("text-status-waiting");
     // the header's title line says the state: the line says what it waits on (#3956)
     expect(html).toContain("等 PR #7 的检查跑完 · 还有 2 个");
     expect(html).not.toContain("后台等待中");
-    // a wait without words of its own still says what it is
-    expect(renderToStaticMarkup(<WaitingView wait={{ what: "", more: 0 }} />)).toContain("后台等待中");
+    // a wait without words of its own still says what it is, and omits any fake elapsed clock when since is absent
+    const fallback = renderToStaticMarkup(<WaitingView wait={{ what: "", more: 0 }} />);
+    expect(fallback).toContain("后台等待中");
+    expect(fallback).not.toContain("data-running-elapsed");
     expect(html).toMatch(/data-running-elapsed[^>]*>1 分 30 秒</);
     expect(html).not.toContain("tok");
     expect(html).not.toContain("status-breath");
+  });
+
+  it("keeps blocking shell and monitor command waits and their timers", () => {
+    const now = Date.parse("2026-12-02T12:00:00Z");
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      const monitorWait = { what: "", more: 0, since: "2026-12-02T11:58:00Z" };
+      act(() => root.render(
+        <RunningStatusBar mid="hub" sid="conv_cmd" working wait={monitorWait} />,
+      ));
+      expect(host.querySelector("[data-running-verb]")?.textContent).toBe("后台等待中");
+      expect(host.querySelector("[data-running-elapsed]")?.textContent).toBe("2 分 0 秒");
+
+      const shellWait = { what: "Watch PR checks", more: 0, since: "2026-12-02T11:58:00Z" };
+      act(() => root.render(
+        <RunningStatusBar mid="hub" sid="conv_cmd" working wait={shellWait} />,
+      ));
+      expect(host.querySelector("[data-running-verb]")?.textContent).toBe("Watch PR checks");
+      expect(host.querySelector("[data-running-elapsed]")?.textContent).toBe("2 分 0 秒");
+    } finally {
+      act(() => root.unmount());
+      host.remove();
+      reset();
+    }
   });
 });
 

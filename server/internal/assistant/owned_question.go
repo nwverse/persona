@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,7 +24,7 @@ func (s *Service) waitOwnedQuestionReady(ctx context.Context, ix proto.Interacti
 			return proto.Resolution{}, fmt.Errorf("read owned question outcome: %w", err)
 		}
 		if status != "" && status != "pending" {
-			s.finishInteraction(ix.ID)
+			s.FinishInteraction(ix.ID)
 			if kept != nil && (status == "resolved" || status == "cancelled" && kept.Cancel) {
 				return *kept, nil
 			}
@@ -39,7 +40,7 @@ func (s *Service) waitOwnedQuestionReady(ctx context.Context, ix proto.Interacti
 			close(ready)
 		}
 		if approval {
-			return resolveFlow.Await(resolvePortFor(s), ctx, card, true)
+			return (approvaldurable.ResolveFlow{}).Await(resolvePortFor(s), ctx, card, true)
 		}
 		return s.await(ctx, card)
 	}

@@ -32,7 +32,7 @@ func RemedyReason(reason string) (string, error) {
 // node/startremedy.go) rather than in a new tab that would stop on the same shell question (#10365). Its question still
 // there, the node refuses at once and keeps the tab.
 func KeptTab(code string, args map[string]string, now time.Time) (string, time.Time) {
-	if args["reason"] == "hooks_review" || code != proto.CodeShellWaiting && code != proto.CodeAgentStartStalled {
+	if terminalReviewReason(args["reason"], args["terminal_action"]) || code != proto.CodeShellWaiting && code != proto.CodeAgentStartStalled {
 		return "", time.Time{}
 	}
 	until, err := time.Parse(time.RFC3339, args["kept_until"])
@@ -74,7 +74,7 @@ func PlanWaitReceiptFooter(planID string, ordinaryWritable bool) string {
 // ReviewerCanRetry excludes owner-only prompts and failures requiring a different
 // launch. The independent reviewer may retry a transient failure with the same binding.
 func ReviewerCanRetry(code string, args map[string]string) bool {
-	if args["reason"] == "hooks_review" || code == "cancelled" {
+	if terminalReviewReason(args["reason"], args["terminal_action"]) || code == "cancelled" {
 		return false
 	}
 	// Fail closed on unclassified refusals. A different model or configuration
@@ -129,7 +129,10 @@ func RetryReceipt(inPane, launcher string, attempt, most int) string {
 	if launcher != "" {
 		where += " with launcher " + launcher
 	}
-	return fmt.Sprintf("starting again in %s (retry %d of %d); how it ends comes as a supervision message", where, attempt, max(attempt, most))
+	if most > 0 {
+		return fmt.Sprintf("starting again in %s (retry %d of %d); how it ends comes as a supervision message", where, attempt, max(attempt, most))
+	}
+	return fmt.Sprintf("starting again in %s (retry %d); how it ends comes as a supervision message", where, attempt)
 }
 
 // ReadScreen decodes the read-only inspection request, which may omit its reason.

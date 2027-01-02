@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -65,7 +66,7 @@ func TestDecisionChatAnswerSettlesOnlyItsOriginalRound(t *testing.T) {
 		rows[0].Choice != "Use the alternative with a smaller limit." || rows[0].SourceMessage == "" {
 		t.Fatalf("task decision: %+v, %v", rows, err)
 	}
-	if listedAsk(t, s, todo.ID) != nil || todoNow(s, todo.ID).Supervision.State == reviewNeedsUser {
+	if listedAsk(t, s, todo.ID) != nil || todoNow(s, todo.ID).Supervision.State == todobook.ReviewNeedsUser {
 		t.Fatal("the answered decision is still waiting for the owner")
 	}
 	if len(sentToAgent(f)) != sent+1 {
@@ -115,7 +116,7 @@ func TestDecisionChatFailedDeliveryKeepsTheCard(t *testing.T) {
 	}
 	rows, err := database.ListTodoDecisions(context.Background(), todo.ID, false)
 	if err != nil || len(rows) != 1 || listedAsk(t, s, todo.ID) != nil ||
-		todoNow(s, todo.ID).Supervision.State == reviewNeedsUser {
+		todoNow(s, todo.ID).Supervision.State == todobook.ReviewNeedsUser {
 		t.Fatalf("recorded answer did not settle the round: %+v, %v", rows, err)
 	}
 	before.Undone = true // the completed answer clears the temporary dismissal, persisted with the round
@@ -140,18 +141,19 @@ func TestDecisionChatEndedAskKeepsDismissal(t *testing.T) {
 			if kind == "accepted" {
 				acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.AcceptedAt = time.Now() })
 			} else {
-				s.todos.mu.Lock()
 				switch kind {
 				case "reopened":
 					at := asked.Add(time.Second)
-					s.todos.todos[todo.ID].ReopenedAt = &at
+					bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.ReopenedAt = &at })
+
 				case "closed":
 					at := time.Now()
-					s.todos.todos[todo.ID].DoneAt = &at
+					bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.DoneAt = &at })
+
 				case "ended review":
-					s.todos.todos[todo.ID].Supervision.State = reviewRework
+					bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Supervision.State = todobook.ReviewRework })
+
 				}
-				s.todos.mu.Unlock()
 			}
 			sent := len(sentToAgent(f))
 			_, _, err := s.routeDecisionAnswer(context.Background(), "conv1", todo.ID, asked.Format(timeKeyLayout), "Use the alternative.")
@@ -182,9 +184,7 @@ func TestDecisionChatCheckedRoutingKeepsDismissal(t *testing.T) {
 	f.mu.Lock()
 	f.afterList = map[string]func(){todo.Agents[0].MachineID: func() {
 		at := asked.Add(time.Second)
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].ReopenedAt = &at
-		s.todos.mu.Unlock()
+		bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.ReopenedAt = &at })
 	}}
 	f.mu.Unlock()
 	ctx, cancel := context.WithTimeout(listHooked(t.Context()), 5*time.Second)

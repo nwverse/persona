@@ -143,9 +143,12 @@ func isDirectInstantChatRef(ref string) bool {
 	if !ok || rest == "" {
 		return false
 	}
+	if strings.HasSuffix(ch, "wechat") {
+		return true
+	}
 	switch ch {
 	case "lark", "larksync", "feishu",
-		"wechat", "openwechat", "wx", "weixin",
+		"wx", "weixin",
 		"imessage", "telegram", "tg", "whatsapp",
 		"signal", "slack", "discord", "dingtalk", "qq", "orca":
 		return true

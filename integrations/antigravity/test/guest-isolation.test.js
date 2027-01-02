@@ -197,7 +197,16 @@ rl.on('close', () => process.exit(0))
 
 function readRecords(recordFile) {
   if (!existsSync(recordFile)) return []
-  return readFileSync(recordFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line))
+  const out = []
+  for (const line of readFileSync(recordFile, 'utf8').split('\n')) {
+    if (!line.trim()) continue
+    try {
+      out.push(JSON.parse(line))
+    } catch {
+      // Ignore a partially flushed trailing JSONL line while the child worker is still appending.
+    }
+  }
+  return out
 }
 
 async function setupGuestFixture(t, options = {}) {

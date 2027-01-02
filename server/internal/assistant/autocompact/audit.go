@@ -60,7 +60,8 @@ func (c *Component) audit(ctx context.Context, ref maincompact.Ref, h auditHost,
 		Summary string `json:"summary"`
 		Partial bool   `json:"partial"`
 	}
-	if h.AuditRead(ctx, source.Machine(), assistantwire.DeviceAssistantHandoff, map[string]any{"session_id": source.Session(), "skip_background": true}, &answer) != nil || ctx.Err() != nil || answer.Partial || !truth.ClaimsWait(answer.Summary) {
+	params := map[string]any{"session_id": source.Session(), "skip_background": true, "summary_only": true}
+	if h.AuditRead(ctx, source.Machine(), assistantwire.DeviceAssistantHandoff, params, &answer) != nil || ctx.Err() != nil || answer.Partial || !truth.ClaimsWait(answer.Summary) {
 		return
 	}
 	if current, revision, ok := auditSource(ctx, h, ref); ok && source == current && epoch == revision {

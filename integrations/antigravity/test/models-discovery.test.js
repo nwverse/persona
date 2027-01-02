@@ -15,7 +15,7 @@ import { createAgyRuntime } from '../lib/runtime.js'
 
 function fixture(t, mode = 'good') {
   const directory = mkdtempSync(join(tmpdir(), 'agy-discovery-'))
-  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  t.after(() => rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 }))
   const received = join(directory, 'received.json')
   const control = join(directory, 'mode')
   const started = join(directory, 'started')
@@ -344,7 +344,10 @@ test('a failed channel probe serves its own last good catalog', { timeout: 5000 
   assert.deepEqual(channelGood.models.map((model) => model.id), ['recovered-high'])
   t.mock.timers.tick(100)
   writeFileSync(control, 'silent-exit')
+  const failuresBefore = f.failures.length
   assert.deepEqual(await f.list({ channel }), channelGood)
+  // Wait for the background refresh spawned by the expired channel lookup to settle before t.after removes directory (#52100).
+  await until('the background channel refresh fails', () => f.failures.length > failuresBefore)
   assert.deepEqual(f.advertised(), native.models.map((model) => model.id))
 })
 

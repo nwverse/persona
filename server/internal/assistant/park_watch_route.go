@@ -10,9 +10,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // A watch command's approval card (park_watch.go approveParkWatch) goes to an internal reviewer before the owner, never
@@ -57,7 +59,7 @@ func (s *Service) reviewerMachine(ctx context.Context, id string) string {
 // parkWatchSummary is the card's first screen: the direction and task it is for, the computer and the exact command,
 // what the watch waits for, and who decides it. scope is parkWatchScopeReviewer, parkWatchScopeOwner, or "" for a
 // card no reviewer sees first.
-func (s *Service) parkWatchSummary(ctx context.Context, ask parkWatchAsk, w *parkWatch, scope string) string {
+func (s *Service) parkWatchSummary(ctx context.Context, ask parkWatchAsk, w *todobook.ParkWatch, scope string) string {
 	l := s.lang(ctx)
 	waiting := []string{}
 	for _, part := range []string{ask.Target, ask.Wake} {
@@ -88,7 +90,7 @@ func (s *Service) parkWatchSummary(ctx context.Context, ask parkWatchAsk, w *par
 }
 
 // parkWatchDirection is the name of the direction task t belongs to, or the main conversation's label when none.
-func (s *Service) parkWatchDirection(ctx context.Context, t Todo) string {
+func (s *Service) parkWatchDirection(ctx context.Context, t todobook.Todo) string {
 	cfg := s.settings(ctx)
 	labels := s.todoDirectionLabels(ctx, cfg)
 	name := strings.TrimSpace(labels[t.DirectionID])
@@ -104,7 +106,7 @@ func (s *Service) parkWatchDirection(ctx context.Context, t Todo) string {
 // parkWatchReviewInput is card ix's binding when it is a watch command card that goes to a reviewer first.
 func parkWatchReviewInput(ix proto.Interaction) (parkWatchPermission, bool) {
 	var in parkWatchPermission
-	if ix.ToolName != "park_watch" || ix.Kind != proto.IxPermission || ix.DecisionClass.Valid() ||
+	if !toolcaps.ForQuestion(ix.ToolName).Park() || ix.Kind != proto.IxPermission || ix.DecisionClass.Valid() ||
 		json.Unmarshal(ix.ToolInput, &in) != nil || in.Reviewer == "" || in.Requester != ix.SessionID || in.Reviewer == in.Requester {
 		return parkWatchPermission{}, false
 	}
@@ -132,25 +134,25 @@ func (s *Service) routeParkWatchCard(ix proto.Interaction) bool {
 	shown, routed := s.fleet.cards.RouteReview(ix, cardbook.NewReview("", home, to).For(askHoldFor, 2*superviseTick), now)
 	switch routed {
 	case cardbook.RouteNoTime:
-		s.show(shown)
+		s.ShowCard(shown)
 		s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_unavailable", map[string]any{"id": ix.ID, "source": cardParkWatchApproval, "to": to})
 		return true
 	case cardbook.RouteAttached:
 	default:
 		return true // a stale announcement never becomes owner work
 	}
-	s.show(shown)
+	s.ShowCard(shown)
 	msg := routedCardRelay(ix, cardParkWatchApproval, now, prompts.RoutedCard{Language: string(s.lang(ctx))})
 	if _, err := s.queueRelayDurable(to, msg); err != nil {
 		// The reviewer cannot be told: the card is the owner's in the app, never silently lost.
 		if back, ok := s.fleet.cards.UnrouteUnsent(ix.ID, now); ok {
 			shown = back
 		}
-		s.show(shown)
+		s.ShowCard(shown)
 		s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_delivery_failed", map[string]any{"id": ix.ID, "to": to, "reason": "queue_not_durable"})
 		return true
 	}
-	s.drainAfter(home, to, 0)
+	s.relays.ArmDrain(home, to, 0)
 	s.publish(ctx)
 	s.workEvent(ix.MachineID, ix.SessionID, "ask_routed_nonowner", map[string]any{"to": to, "source": cardParkWatchApproval, "kind": ix.Kind, "id": ix.ID})
 	return true

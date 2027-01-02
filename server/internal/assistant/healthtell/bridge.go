@@ -24,7 +24,8 @@ const namespace = "health."
 
 // TellPort is the subset of the Tell component the bridge needs.
 type TellPort interface {
-	DeliverClaimed(ctx context.Context, id, text, key string) (ClaimedDelivery, error)
+	SyncPreferences(assistantwire.HealthPreferencesSyncParams)
+	DeliverClaimed(ctx context.Context, id, text, key string, receivedAt time.Time) (ClaimedDelivery, error)
 	ClaimedReceipt(ctx context.Context, key string) (found bool, deliveryID string, accepted bool, at time.Time, err error)
 }
 
@@ -66,6 +67,16 @@ func (b *Bridge) Request(ctx context.Context, method string, params json.RawMess
 	case "workout.task":
 		out, err := b.workoutTask(ctx, params)
 		return out, true, err
+	case "preferences.sync":
+		in, err := decode[assistantwire.HealthPreferencesSyncParams](params)
+		if err != nil || !in.Valid() {
+			return nil, true, &rpc.Error{Code: "invalid_params", Message: "a conversation preference and positive revision are required"}
+		}
+		if b.tell == nil {
+			return nil, true, &rpc.Error{Code: "unavailable", Message: "health preferences unavailable"}
+		}
+		b.tell.SyncPreferences(in)
+		return struct{}{}, true, nil
 	case "state":
 		out, err := b.healthState(ctx, params)
 		return out, true, err
@@ -95,8 +106,8 @@ func (b *Bridge) tellDeliver(ctx context.Context, params json.RawMessage) (any, 
 	if b.tell == nil {
 		return nil, &rpc.Error{Code: "unavailable", Message: "health tell delivery unavailable"}
 	}
-	out, err := b.tell.DeliverClaimed(ctx, string(in.TellID), in.Text, in.IdempotencyKey)
-	if errors.Is(err, ErrHealthDisabled) {
+	out, err := b.tell.DeliverClaimed(ctx, string(in.TellID), in.Text, in.IdempotencyKey, in.ReceivedAt)
+	if errors.Is(err, ErrHealthDisabled) || errors.Is(err, ErrDeliveryWaits) {
 		return assistantwire.HealthTellDeliverResult{Disabled: true}, nil
 	}
 	if err != nil {
@@ -127,7 +138,7 @@ func (b *Bridge) tellReceipt(ctx context.Context, params json.RawMessage) (any, 
 		return nil, err
 	}
 	res := assistantwire.HealthTellReceiptResult{Found: found, DeliveryID: assistantwire.HealthDeliveryID(deliveryID), Accepted: accepted}
-	if found && !at.IsZero() {
+	if accepted {
 		res.DeliveredAt = at.UTC().Format(time.RFC3339)
 	}
 	return res, nil

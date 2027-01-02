@@ -275,6 +275,11 @@ nonisolated enum ChildSessions {
         }
     }
 
+    /// Whether `row` stands under some other session: no row without this is in any `children(of:in:)`.
+    static func folds(_ row: Session) -> Bool {
+        row.foldedUnder?.isEmpty == false || row.isSubagent == true
+    }
+
     /// Children folded under `parent` (same-machine, cross-machine, and archived-parent orphans), oldest first.
     /// A later copy of the same session replaces an older `rev`.
     static func children(of parent: SessionKey, in rows: [Session]) -> [Session] {

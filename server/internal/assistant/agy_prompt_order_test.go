@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -93,7 +95,7 @@ func TestAgyTaskSuccessorKeepsWorkflowCommandBeforeHandoff(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.sessions["box"] = nil
 	s := newStorelessService(t, f)
-	todo := Todo{ID: "todo-agy-successor", Title: "Ship"}
+	todo := todobook.Todo{ID: "todo-agy-successor", Title: "Ship"}
 	putTodo(s, todo)
 	last := proto.Session{MachineID: "box", SessionID: "old", Cwd: "/code", Launcher: "agy",
 		Agent: agentprompt.Antigravity, LastText: "half done"}
@@ -120,7 +122,7 @@ func TestAgyMainSendKeepsWorkflowCommandBeforeHandoff(t *testing.T) {
 	f.launcherList = []proto.Launcher{{Name: "agy-rt", Source: "agy", Agent: agentprompt.Antigravity, Assistant: true}}
 	s := newServiceOn(t, f, &memStore{})
 	setSettings(t, s, func(v *Settings) { v.Main, v.MainMachineID, v.MachineID = "main-empty", "server", "server" })
-	s.originSet(ctx, "server", "main-empty", OriginUser, "", "")
+	s.originSet(ctx, "server", "main-empty", conversationhistory.OriginUser, "", "")
 	send := func(text string) string {
 		t.Helper()
 		if err := s.store().PutSetting(ctx, "assistant.main_handoff", mainHandoff{From: "old-main", For: "main-empty", MachineID: "server", Summary: "old work", Until: time.Now().UTC()}); err != nil {

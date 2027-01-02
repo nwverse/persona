@@ -31,6 +31,7 @@ type hubMachine struct {
 
 // hubSession is what the dispatcher reads of a session in the hub's list.
 type hubSession struct {
+	MachineID           string `json:"machine_id"`
 	SessionID           string `json:"session_id"`
 	Model               string `json:"model,omitempty"`
 	Launcher            string `json:"launcher,omitempty"`
@@ -41,6 +42,7 @@ type hubSession struct {
 	StartError          string `json:"start_error"`
 	TurnError           string `json:"turn_error"`
 	TurnErrorKind       string `json:"turn_error_kind"`
+	TurnErrorResetsAt   string `json:"turn_error_resets_at"`
 	PendingInteractions int    `json:"pending_interactions"`
 	BackgroundWorking   bool   `json:"background_working"`
 	UpdatedAt           string `json:"updated_at"`
@@ -86,7 +88,7 @@ type hubTurn struct {
 type hubAPI interface {
 	Machines(ctx context.Context) ([]hubMachine, error)
 	CreateSession(ctx context.Context, req sessionRequest) (string, error)
-	// Session returns nil when the hub no longer lists the session.
+	// A nil Session means the list had no matching row. It says nothing about whether the agent stopped.
 	Session(ctx context.Context, machineID, sessionID string) (*hubSession, error)
 	LastTurn(ctx context.Context, machineID, sessionID string, readReply bool) (hubTurn, error)
 	SendMessage(ctx context.Context, machineID, sessionID, text string) error
@@ -122,6 +124,28 @@ type hubAPIError struct {
 
 func (e *hubAPIError) Error() string {
 	return fmt.Sprintf("%s %s: HTTP %d (%s) %s", e.Method, e.Path, e.Status, e.Code, e.Message)
+}
+
+// startRefusedClass is a start the hub's own admission refused. Nothing ran and no gateway was involved, so another
+// attempt or launcher would be refused the same way until the hub changes.
+const startRefusedClass = "start_refused"
+
+// startPlanRefusal is how a hub words a start whose resolved permissions go beyond the requested ones. Hubs that do
+// not limit a read-only start's plan_then answer it as an uncoded 502 while the owner's default is Full access.
+const startPlanRefusal = "start plan exceeds the requested permissions"
+
+// isStartPlanRefusal reads the refusal from the hub's answer. When the hub words the error in the owner's language,
+// its original text is in detail.
+func isStartPlanRefusal(err error) bool {
+	var refused *hubAPIError
+	if !errors.As(err, &refused) {
+		return false
+	}
+	var body struct {
+		Error  string `json:"error"`
+		Detail string `json:"detail"`
+	}
+	return json.Unmarshal(refused.Body, &body) == nil && (body.Error == startPlanRefusal || body.Detail == startPlanRefusal)
 }
 
 func sessionStartTimeout(agentType string) time.Duration {
@@ -235,6 +259,9 @@ func (c *hubClient) CreateSession(ctx context.Context, req sessionRequest) (stri
 }
 
 func (c *hubClient) Session(ctx context.Context, machineID, sessionID string) (*hubSession, error) {
+	if machineID == "" || sessionID == "" {
+		return nil, nil
+	}
 	var out struct {
 		Sessions []hubSession `json:"sessions"`
 	}
@@ -242,8 +269,9 @@ func (c *hubClient) Session(ctx context.Context, machineID, sessionID string) (*
 	if err := c.do(ctx, http.MethodGet, "/api/v1/sessions?"+q.Encode(), nil, &out); err != nil {
 		return nil, err
 	}
+	// Older hubs may ignore the query and return an ordinary page. Session IDs are local to a computer.
 	for i := range out.Sessions {
-		if out.Sessions[i].SessionID == sessionID {
+		if out.Sessions[i].MachineID == machineID && out.Sessions[i].SessionID == sessionID {
 			return &out.Sessions[i], nil
 		}
 	}

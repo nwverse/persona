@@ -561,8 +561,8 @@ enum HomeWidgetActions {
 
 /// The Agents widget's rows, as the Agents tab lists them: who waits for you first (oldest first, one row per session,
 /// `AgentsNeedsYou`), then who works and who finished unread (both newest first); only what the
-/// tab's badge counts (`TabBadges.place`: no muted agents, no quiet task's agents). Past `HomeSnapshot.Agents.cap` rows
-/// are counted, not listed.
+/// tab's badge counts (`AgentsNeedsYou.counts`: no muted agents, no quiet task's agents, no row whose cards are all
+/// held). Past `HomeSnapshot.Agents.cap` rows are counted, not listed.
 enum HomeAgents {
     static func build(needsYou: [AgentsNeedsYou.Row], sessions: [Session], place: (SessionKey) -> TabBadges.Place,
                       session: (SessionKey) -> Session?, machineName: (String) -> String?,
@@ -570,7 +570,9 @@ enum HomeAgents {
         var rows: [HomeSnapshot.AgentRow] = []
         for r in needsYou where AgentsNeedsYou.counts(r, session: session, place: place) {
             let s = session(r.key)
-            rows.append(.init(id: r.key.machineID + "/" + r.key.sessionID, title: s?.displayTitle ?? r.cards.first?.title ?? "",
+            // A bot's card is not called by its session's title, which the server may keep from it (`BotChatName.asking`).
+            let title = r.cards.first?.botChatName(s) ?? s?.displayTitle ?? r.cards.first?.title ?? ""
+            rows.append(.init(id: r.key.machineID + "/" + r.key.sessionID, title: title,
                               state: .needsYou, kind: isTask(r.key) ? .assistant : .coding, machine: r.key.machineID,
                               place: machineName(r.key.machineID), since: r.since?.timeIntervalSince1970,
                               ask: r.cards.first?.title ?? InteractionKind.screen.title))
@@ -637,4 +639,3 @@ enum HomeInbox {
     }
 }
 #endif
-import PersonaWire

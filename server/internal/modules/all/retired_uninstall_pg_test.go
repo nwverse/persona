@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/builtinext"
+	"github.com/nwverse/persona/server/internal/connector/accountstore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/extension"
@@ -96,13 +98,33 @@ func seedRetiredEvidence(t *testing.T, d *db.DB, id string, proofs []extension.R
 				t.Fatal(err)
 			}
 		case extension.RetiredEvidenceAccountTable:
-			if proof.Ref() != "mail_accounts" {
+			switch proof.Ref() {
+			case "mail_accounts":
+				if err := accountstore.NewFromDB(d).ReplaceMailAccounts(ctx, []accountstore.MailAccountRow{{
+					ID: "acc-" + id, Email: "me@example.com",
+					Data: []byte(`{"id":"acc-` + id + `"}`), PasswordEnc: "synthetic-sealed",
+				}}); err != nil {
+					t.Fatal(err)
+				}
+			case "assistant_space_recordings":
+				if _, err := d.PutSpaceRecording(ctx, db.SpaceRecording{
+					ID: "6f1c2a3b-0000-4000-8000-000000001234", Slug: "track", FileName: "rec.md",
+					Revision: 1, StartedAt: time.Now().UTC(),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			default:
 				t.Fatalf("unexpected account table %q", proof.Ref())
 			}
-			if err := d.ReplaceMailAccounts(ctx, []db.MailAccountRow{{
-				ID: "acc-" + id, Email: "me@example.com",
-				Data: []byte(`{"id":"acc-` + id + `"}`), PasswordEnc: "synthetic-sealed",
-			}}); err != nil {
+		case extension.RetiredEvidenceModuleEnabled:
+			var sw db.ModuleSwitch
+			if _, err := d.Setting(ctx, db.ModulesSettingKey, &sw); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(sw.Enabled, proof.Ref()) {
+				sw.Enabled = append(sw.Enabled, proof.Ref())
+			}
+			if err := d.PutSetting(ctx, db.ModulesSettingKey, sw); err != nil {
 				t.Fatal(err)
 			}
 		default:
@@ -207,7 +229,7 @@ func TestRetiredBuiltinMarketUninstallBlocksRestart(t *testing.T) {
 			// Mail's legacy global account table is outside the scoped storage
 			// deletion, so its evidence also survives a discard-data uninstall.
 			if id == "mail" {
-				accounts, err := d.MailAccounts(ctx)
+				accounts, err := accountstore.NewFromDB(d).MailAccounts(ctx)
 				if err != nil {
 					t.Fatal(err)
 				}

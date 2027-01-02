@@ -2,6 +2,7 @@ import XCTest
 import Synchronization
 @testable import Persona
 import PersonaCoreTestSupport
+import PersonaWire
 
 @MainActor
 final class PersonaCoreContinuityTests: XCTestCase {
