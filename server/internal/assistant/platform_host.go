@@ -582,6 +582,19 @@ func (s *Service) logicalHistory() *logicalhistory.Component {
 		logicalhistory.WithScheduleServices(w),
 		logicalhistory.WithSwitchPlatformServices(w),
 		logicalhistory.WithCollaborators(s.durableHistory, func() ports.Hub { return s.hub }),
+		logicalhistory.WithBranchFeed(s.tasks.memory.History, s.rawFeedAll, func(ctx context.Context, items []assistantwire.FeedItem) {
+			for i, item := range items {
+				items[i] = s.presentFeedItem(ctx, item, nil)
+			}
+			s.settleCards(ctx, items)
+			s.fileCards(ctx, items)
+		}),
+		logicalhistory.WithSupersedeQuotes(s.supersedeQuotes),
+		logicalhistory.WithHiddenFromExtension(s.feedHiddenFromExtension),
+		logicalhistory.WithConversationRoles(func(ctx context.Context, machine, sid string) bool {
+			cfg := s.settings(ctx)
+			return sid == cfg.Main && (machine == "" || machine == cfg.mainRouteMachine())
+		}, s.supervises),
 		logicalhistory.WithPendingInteractions(s.pendingInteractionsForSession),
 		logicalhistory.WithOpenPlanIDs(s.openPlanIDsForSession),
 		logicalhistory.WithReplyMarks(s.mainBackgroundFolded, func(ctx context.Context) bool {

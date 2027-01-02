@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
 	"time"
@@ -25,17 +27,11 @@ type fakeHost struct {
 
 var errNoFake = errors.New("logicalhistory test: not faked")
 
-func (fakeHost) CachedFeed(string, []proto.FeedID) []assistantwire.FeedItem { return nil }
-
 func (fakeHost) ConversationAvailable(context.Context, string, string) error { return nil }
-
-func (fakeHost) HiddenFromExtension(context.Context, string) bool { return false }
 
 func (fakeHost) HistoryAnswer(context.Context, string, string, json.RawMessage) (json.RawMessage, bool, error) {
 	return nil, false, nil
 }
-
-func (fakeHost) IsMain(context.Context, string, string) bool { return false }
 
 func (fakeHost) ListedSession(context.Context, string, string) (proto.Session, bool) {
 	return proto.Session{}, false
@@ -45,21 +41,11 @@ func (fakeHost) LogicalRewind(context.Context, string, devicewire.NodeCall) (jso
 	return nil, false, nil
 }
 
-func (fakeHost) PresentFeed(context.Context, []assistantwire.FeedItem) {}
-
-func (fakeHost) RawFeed(context.Context, string, time.Time) ([]assistantwire.FeedItem, error) {
-	return nil, nil
-}
-
 func (fakeHost) ReadPhysical(context.Context, string, string, any) (json.RawMessage, error) {
 	return nil, errNoFake
 }
 
 func (fakeHost) Refusal(_ context.Context, code string) error { return errors.New(code) }
-
-func (fakeHost) SupersedeQuotes(context.Context, string, []string) {}
-
-func (fakeHost) Supervises(context.Context, string) bool { return false }
 
 // testDevices wraps a fake ports.Devices as DeviceServices for unit tests that supply physical devices directly.
 type testDevices struct {
@@ -77,25 +63,38 @@ type stubDevices struct{ ports.Devices }
 
 func (stubDevices) Canonical(machine string) string { return machine }
 
-// TestNilCollaboratorsFailClosed locks down construction with no options, a nil option, WithCollaborators(nil, nil),
-// and nil-returning collaborator getters so every collaborator path degrades safely without panicking.
+// TestNilCollaboratorsFailClosed locks down nil Component, nil Host, omitted options, nil options, and nil/nil-returning
+// collaborator callbacks so every collaborator path degrades safely without panicking and privacy gates fail closed.
 func TestNilCollaboratorsFailClosed(t *testing.T) {
 	ctx := t.Context()
 	cases := []struct {
 		name string
-		opts []Option
+		make func(t *testing.T) *Component
 	}{
-		{name: "no_options"},
-		{name: "nil_option", opts: []Option{nil}},
-		{name: "all_nil_collaborators", opts: []Option{WithCollaborators(nil, nil)}},
-		{name: "nil_returning_getters", opts: []Option{WithCollaborators(
-			func() *durablehistory.Component { return nil },
-			func() ports.Hub { return nil },
-		)}},
+		{name: "nil_component", make: func(*testing.T) *Component { return nil }},
+		{name: "nil_host", make: func(*testing.T) *Component { return New(nil) }},
+		{name: "no_options", make: func(t *testing.T) *Component { return New(fakeHost{platformtest.NewBase(t)}) }},
+		{name: "nil_option", make: func(t *testing.T) *Component { return New(fakeHost{platformtest.NewBase(t)}, nil) }},
+		{name: "all_nil_collaborators", make: func(t *testing.T) *Component {
+			return New(
+				fakeHost{platformtest.NewBase(t)},
+				WithCollaborators(nil, nil),
+				WithBranchFeed(nil, nil, nil),
+				WithSupersedeQuotes(nil),
+				WithHiddenFromExtension(nil),
+				WithConversationRoles(nil, nil),
+			)
+		}},
+		{name: "nil_returning_getters", make: func(t *testing.T) *Component {
+			return New(fakeHost{platformtest.NewBase(t)}, WithCollaborators(
+				func() *durablehistory.Component { return nil },
+				func() ports.Hub { return nil },
+			))
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			c := New(fakeHost{platformtest.NewBase(t)}, tc.opts...)
+			c := tc.make(t)
 			if got := c.canonical("mac-1"); got != "mac-1" {
 				t.Fatalf("canonical = %q, want mac-1", got)
 			}
@@ -106,11 +105,52 @@ func TestNilCollaboratorsFailClosed(t *testing.T) {
 			if c.hub() != nil {
 				t.Fatal("hub() != nil")
 			}
-			if _, err := c.dispatchSessionRewind(ctx, "mac-1", devicewire.NodeCall{Method: assistantwire.DeviceSessionRewind}, nil); !errors.Is(err, errNoDevices) {
-				t.Fatalf("dispatchSessionRewind without devices or hub = %v, want %v", err, errNoDevices)
+			// Privacy gate must fail closed (hidden == true) when HiddenFromExtension is unset/nil.
+			if !c.hiddenFromExtension(ctx, "chat") {
+				t.Fatal("hiddenFromExtension = false, want true (fail-closed)")
 			}
-			if items, history, whole := c.readBack(ctx, "mac-1", "chat", nil, false, func([]proto.Item, bool) bool { return false }); len(items) != 0 || history != "" || whole {
-				t.Fatalf("readBack without devices or hub = %v, %q, %v; want empty", items, history, whole)
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/assistant/devices/mac-1/sessions/chat/branches/br_1", nil)
+			req.SetPathValue("mid", "mac-1")
+			req.SetPathValue("sid", "chat")
+			req.SetPathValue("branch_id", "br_1")
+			req.Header.Set(assistantwire.RoleHeader, roleExtension)
+			rec := httptest.NewRecorder()
+			c.handleGetConversationBranch(rec, req)
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("extension branch request status = %d, want %d (fail-closed)", rec.Code, http.StatusNotFound)
+			}
+			// Conversation role predicates must fail closed (false) when unset/nil.
+			if c.isMain(ctx, "mac-1", "chat") {
+				t.Fatal("isMain = true, want false")
+			}
+			if c.supervises(ctx, "chat") {
+				t.Fatal("supervises = true, want false")
+			}
+			if c.isRewindAssistantConversation(ctx, "mac-1", "chat") {
+				t.Fatal("isRewindAssistantConversation = true, want false")
+			}
+			if c.marksReplies("chat") {
+				t.Fatal("marksReplies = true, want false")
+			}
+			// Feed and quote collaborators must be nil-safe without panicking.
+			if got := c.cachedFeed("chat", []proto.FeedID{"f1"}); got != nil {
+				t.Fatalf("cachedFeed = %v, want nil", got)
+			}
+			if got, err := c.rawFeed(ctx, "chat", time.Time{}); got != nil || err != nil {
+				t.Fatalf("rawFeed = %v, %v; want nil, nil", got, err)
+			}
+			c.presentFeed(ctx, []assistantwire.FeedItem{{ID: "f1"}})
+			c.supersedeQuotes(ctx, "chat", []string{"u1#0"})
+			if got := c.branchFeedItems(ctx, "chat", []proto.FeedID{"f1"}); len(got) != 0 {
+				t.Fatalf("branchFeedItems = %v, want empty", got)
+			}
+			if c != nil {
+				if _, err := c.dispatchSessionRewind(ctx, "mac-1", devicewire.NodeCall{Method: assistantwire.DeviceSessionRewind}, nil); !errors.Is(err, errNoDevices) {
+					t.Fatalf("dispatchSessionRewind without devices or hub = %v, want %v", err, errNoDevices)
+				}
+				if items, history, whole := c.readBack(ctx, "mac-1", "chat", nil, false, func([]proto.Item, bool) bool { return false }); len(items) != 0 || history != "" || whole {
+					t.Fatalf("readBack without devices or hub = %v, %q, %v; want empty", items, history, whole)
+				}
 			}
 		})
 	}
@@ -165,6 +205,53 @@ func TestWithCollaboratorsAndSunkHelpers(t *testing.T) {
 	activeHub = replacement
 	if c.hub() != replacement {
 		t.Fatal("hub() did not observe live getter update")
+	}
+
+	// Verify explicit WithHiddenFromExtension / WithConversationRoles / WithBranchFeed / WithSupersedeQuotes options.
+	var presented, superseded []string
+	c2 := New(
+		fakeHost{platformtest.NewBase(t)},
+		WithHiddenFromExtension(func(_ context.Context, id string) bool { return id == "secret" }),
+		WithConversationRoles(
+			func(_ context.Context, m, sid string) bool { return m == "canon-mac" && sid == "main" },
+			func(_ context.Context, id string) bool { return id == "leader" },
+		),
+		WithBranchFeed(
+			func(conv string, ids []proto.FeedID) []assistantwire.FeedItem {
+				return []assistantwire.FeedItem{{ID: string(ids[0]), Conversation: conv}}
+			},
+			func(_ context.Context, conv string, _ time.Time) ([]assistantwire.FeedItem, error) {
+				return []assistantwire.FeedItem{{ID: "raw-" + conv}}, nil
+			},
+			func(_ context.Context, items []assistantwire.FeedItem) {
+				for _, it := range items {
+					presented = append(presented, it.ID)
+				}
+			},
+		),
+		WithSupersedeQuotes(func(_ context.Context, _ string, ids []string) {
+			superseded = append(superseded, ids...)
+		}),
+	)
+	if !c2.hiddenFromExtension(t.Context(), "secret") || c2.hiddenFromExtension(t.Context(), "public") {
+		t.Fatal("WithHiddenFromExtension did not delegate as expected")
+	}
+	if !c2.isMain(t.Context(), "canon-mac", "main") || c2.isMain(t.Context(), "other", "main") {
+		t.Fatal("WithConversationRoles isMain did not delegate as expected")
+	}
+	if !c2.supervises(t.Context(), "leader") || c2.supervises(t.Context(), "worker") {
+		t.Fatal("WithConversationRoles supervises did not delegate as expected")
+	}
+	if raw, err := c2.rawFeed(t.Context(), "c1", time.Time{}); err != nil || len(raw) != 1 || raw[0].ID != "raw-c1" {
+		t.Fatalf("WithBranchFeed raw = %+v, %v", raw, err)
+	}
+	if cached := c2.cachedFeed("c1", []proto.FeedID{"f1"}); len(cached) != 1 || cached[0].ID != "f1" {
+		t.Fatalf("WithBranchFeed cached = %+v", cached)
+	}
+	c2.presentFeed(t.Context(), []assistantwire.FeedItem{{ID: "p1"}})
+	c2.supersedeQuotes(t.Context(), "c1", []string{"q1", "q2"})
+	if !slices.Equal(presented, []string{"p1"}) || !slices.Equal(superseded, []string{"q1", "q2"}) {
+		t.Fatalf("presented=%v superseded=%v", presented, superseded)
 	}
 }
 
