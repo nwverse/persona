@@ -113,12 +113,9 @@ block merging. Use the existing trusted verification path and preserve any stric
   no new internal vertical package other than an admitted built-in module.
 - The helper's applicable doc, formatting, build/test, and other repository checks; do not replace affected-area
   local verification with a clean mergeability indicator or an empty hosted-check list.
-- Mandatory dedicated runner attestation for automatic Persona merges via the local maintainer watcher (`pr_watch.py`): the latest exact-head
+- Mandatory dedicated runner attestation for automatic Persona merges: the latest exact-head
   `persona/local-gate` status must be a valid success from a repository writer, as specified in
-  `docs/operations/pr-review-automation.md`, "Dedicated local-runner merge evidence". (For CI-native
-  auto-merge under `.github/workflows/ai-review.yml`, hosted `CI required` enforced by the `main`
-  branch ruleset satisfies the verification check, with `AI_REVIEW_REQUIRE_LOCAL_GATE=true` available
-  when local-runner attestation is also required.) Publish no attestation
+  `docs/operations/pr-review-automation.md`, "Dedicated local-runner merge evidence". Publish no attestation
   without the completed runner result. A permitted base-failure exception requires actual same-shard/base
   comparison and the current base SHA; it is not a passing test or a waiver for a PR-owned failure.
 

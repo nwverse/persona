@@ -783,6 +783,83 @@ class ExactHeadMergeGateTests(unittest.TestCase):
             )
             self.assertTrue(ok_good)
 
+    def test_pr_text_check_blocks_non_english_title_or_body(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            hooks_dir = repo_root / "scripts" / "hooks"
+            hooks_dir.mkdir(parents=True)
+            (hooks_dir / "pr_text_check.py").write_text(
+                (ROOT / "scripts" / "hooks" / "pr_text_check.py").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            ok_bad, failures_bad = ai_review_merge.run_trusted_public_gates(
+                repo_root,
+                base_sha=BASE_SHA,
+                head_sha=HEAD_SHA,
+                squash_message="修复边界问题 (#1)\n\nFixes #2",
+                repo="example/repo",
+                pr_title="修复边界问题",
+                pr_body="Fixes #2",
+                is_bot=False,
+                repo_kind="auto",
+            )
+            self.assertFalse(ok_bad)
+            self.assertTrue(any("pr_text_check failed" in f for f in failures_bad))
+
+            ok_good, failures_good = ai_review_merge.run_trusted_public_gates(
+                repo_root,
+                base_sha=BASE_SHA,
+                head_sha=HEAD_SHA,
+                squash_message="fix: handle edge case (#1)\n\nFixes #2",
+                repo="example/repo",
+                pr_title="fix: handle edge case",
+                pr_body="Fixes #2",
+                is_bot=False,
+                repo_kind="auto",
+            )
+            self.assertTrue(ok_good, failures_good)
+
+    def test_resolve_require_local_gate_fails_closed_for_persona_and_respects_explicit_override(self):
+        # Persona repo (with schema/core-paths.txt) fails closed to True when env is unset.
+        self.assertTrue(
+            ai_review_merge.resolve_require_local_gate(
+                repo="nwverse/persona", repo_kind="auto", root=ROOT, env_value=None
+            )
+        )
+        # Explicit false overrides for repositories transitioning to hosted CI required.
+        self.assertFalse(
+            ai_review_merge.resolve_require_local_gate(
+                repo="nwverse/persona", repo_kind="auto", root=ROOT, env_value="false"
+            )
+        )
+        # Generic repository without schema/core-paths.txt defaults to False.
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertFalse(
+                ai_review_merge.resolve_require_local_gate(
+                    repo="nwverse/persona-extensions", repo_kind="auto", root=Path(tmp), env_value=None
+                )
+            )
+
+    def test_extensions_pr_defers_native_auto_merge_while_checks_pending(self):
+        gh = FakeMergeGitHubClient(
+            pr=make_pr(mergeable_state="blocked"),
+            check_runs=[
+                {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+                {"id": 2, "name": "CI required", "head_sha": HEAD_SHA, "status": "in_progress", "conclusion": None},
+            ],
+            files=["extensions/health/manifest.json"],
+        )
+        res = ai_review_merge.run_exact_head_merge(
+            make_merge_config(),
+            gh_factory=lambda *a, **kw: gh,
+            object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
+            gate_runner=lambda *a, **kw: (True, []),
+            core_admission_checker=_pass_core_admission,
+        )
+        self.assertEqual(res["action"], "deferred")
+        self.assertIn("extension publication paths", res["reason"])
+        self.assertEqual(gh.auto_merges, [])
+
 
 class PRMaintenanceTests(unittest.TestCase):
     def test_stale_cleanup_double_reads_live_pr_respects_ma_skip_and_closes_drafts(self):

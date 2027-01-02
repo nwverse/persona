@@ -443,14 +443,20 @@ def load_config_from_env(argv: list[str] | None = None) -> MaintenanceConfig:
     if args.max_dispatches < 0:
         raise MaintenanceError("--max-dispatches must be >= 0")
 
+    root_path = Path(args.root).resolve()
     dry_run_env = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes")
     auto_merge_enabled = os.environ.get("AI_REVIEW_AUTO_MERGE_ENABLED", "").strip().lower() == "true"
-    require_local_gate = os.environ.get("AI_REVIEW_REQUIRE_LOCAL_GATE", "").strip().lower() == "true"
+    require_local_gate = ai_review_merge.resolve_require_local_gate(
+        repo=repo,
+        repo_kind=args.repo_kind,
+        root=root_path,
+        env_value=os.environ.get("AI_REVIEW_REQUIRE_LOCAL_GATE"),
+    )
 
     return MaintenanceConfig(
         repo=repo,
         token=token,
-        root=Path(args.root).resolve(),
+        root=root_path,
         api_base=os.environ.get("GITHUB_API_URL", "https://api.github.com").strip(),
         default_branch=args.default_branch.strip() or "main",
         stale_days=args.stale_days,

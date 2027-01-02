@@ -578,14 +578,40 @@ def fetch_pr_objects_for_gates(
         return proc.stdout.strip()
 
     # Fetch base branch and PR head with enough commit history to compute merge-base and diffs.
-    run_git(
+    # If the runner checked out the default branch with `fetch-depth: 1`, deepen/unshallow the
+    # fetched commit graph (blobless) so `git merge-base` succeeds even when `main` has advanced.
+    is_shallow = run_git("rev-parse", "--is-shallow-repository") == "true"
+    fetch_cmd = [
         "fetch",
         "-q",
         "--no-tags",
-        source,
-        f"+refs/heads/{base_branch}:{base_ref}",
-        f"+refs/pull/{pr_number}/head:{head_ref}",
+        "--filter=blob:none",
+    ]
+    if is_shallow:
+        fetch_cmd.append("--unshallow")
+    fetch_cmd.extend(
+        [
+            source,
+            f"+refs/heads/{base_branch}:{base_ref}",
+            f"+refs/pull/{pr_number}/head:{head_ref}",
+        ]
     )
+    try:
+        run_git(*fetch_cmd)
+    except MergeGateError:
+        if is_shallow:
+            # Fallback if remote/shallow boundary does not accept --unshallow with explicit refspecs.
+            run_git(
+                "fetch",
+                "-q",
+                "--no-tags",
+                "--deepen=200",
+                source,
+                f"+refs/heads/{base_branch}:{base_ref}",
+                f"+refs/pull/{pr_number}/head:{head_ref}",
+            )
+        else:
+            raise
     fetched_base = run_git("rev-parse", base_ref)
     fetched_head = run_git("rev-parse", head_ref)
     if not SHA_RE.match(fetched_base) or not SHA_RE.match(fetched_head):
@@ -594,6 +620,26 @@ def fetch_pr_objects_for_gates(
         raise MergeGateError(
             f"PR #{pr_number} head moved while fetching objects "
             f"(expected {expected_head_sha[:12]}, got {fetched_head[:12]})"
+        )
+    # Verify merge-base is reachable; if still shallow, deepen incrementally until reachable.
+    for depth_step in (500, 2000):
+        mb_proc = subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", "-C", str(root), "merge-base", fetched_base, fetched_head],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if mb_proc.returncode == 0 and SHA_RE.match(mb_proc.stdout.strip()):
+            break
+        run_git(
+            "fetch",
+            "-q",
+            "--no-tags",
+            f"--deepen={depth_step}",
+            source,
+            f"+refs/heads/{base_branch}:{base_ref}",
+            f"+refs/pull/{pr_number}/head:{head_ref}",
         )
     return fetched_base, fetched_head
 
@@ -604,11 +650,15 @@ def run_trusted_public_gates(
     base_sha: str,
     head_sha: str,
     squash_message: str,
+    repo: str = "",
+    pr_title: str = "",
+    pr_body: str = "",
+    is_bot: bool = False,
     repo_kind: str = "auto",
     run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     which_fn: Callable[[str], str | None] = shutil.which,
 ) -> tuple[bool, list[str]]:
-    """Run trusted default-branch repository gates (`privacy_check`, `changed_ratchets`, `merge_wire_types`).
+    """Run trusted default-branch repository gates (`privacy_check`, `pr_text_check`, `changed_ratchets`, `merge_wire_types`).
 
     Adapts gracefully across repositories (such as `nwverse/persona-extensions`) by running each
     optional script only when present in the trusted checkout. In `persona` mode (or when a
@@ -623,6 +673,42 @@ def run_trusted_public_gates(
     with tempfile.TemporaryDirectory(prefix="ai-review-merge-gates-") as tmp:
         msg_path = Path(tmp) / "squash-message.txt"
         msg_path.write_text(squash_message, encoding="utf-8")
+
+        text_check_script = root / "scripts" / "hooks" / "pr_text_check.py"
+        if text_check_script.is_file() and repo:
+            title_path = Path(tmp) / "pr-title.txt"
+            body_path = Path(tmp) / "pr-body.txt"
+            title_path.write_text(pr_title, encoding="utf-8")
+            body_path.write_text(pr_body, encoding="utf-8")
+            text_cmd = [
+                sys.executable,
+                "-I",
+                "-B",
+                str(text_check_script),
+                "--repo",
+                repo,
+                "--title-file",
+                str(title_path),
+                "--body-file",
+                str(body_path),
+            ]
+            if is_bot:
+                text_cmd.append("--bot")
+            if pr_title.strip().startswith("release:"):
+                text_cmd.append("--release")
+            proc = run_cmd(
+                text_cmd,
+                cwd=str(root),
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout).strip()[-1000:]
+                failures.append(f"pr_text_check failed (exit {proc.returncode}): {detail}")
+        elif repo_kind == "persona" and repo:
+            failures.append("pr_text_check script missing in trusted persona checkout")
 
         privacy_script = root / "scripts" / "privacy_check.py"
         if privacy_script.is_file():
@@ -1057,6 +1143,10 @@ def run_exact_head_merge(
         base_sha=fetched_base_sha,
         head_sha=fetched_head_sha,
         squash_message=full_message,
+        repo=config.repo,
+        pr_title=str(pr.get("title") or ""),
+        pr_body=str(pr.get("body") or ""),
+        is_bot=is_bot_pr(pr),
         repo_kind=config.repo_kind,
     )
     if not gates_ok:
@@ -1237,6 +1327,26 @@ def run_exact_head_merge(
             "required_checks": req_details,
         }
 
+    # Native auto-merge enabled via GITHUB_TOKEN also suppresses downstream push events on `main`,
+    # so defer native auto-merge for PRs touching extension-publish paths and let the post-CI
+    # direct merge path handle both squash merge and explicit extensions-publish.yml dispatch.
+    try:
+        pending_changed_paths = gh.list_pull_files(config.pr_number)
+    except MergeGateError:
+        pending_changed_paths = []
+    if config.extensions_publish_workflow and touches_extensions_publish_paths(pending_changed_paths):
+        reason = (
+            f"PR #{config.pr_number} touches extension publication paths; deferring native auto-merge "
+            "so direct merge can dispatch extensions-publish.yml once required checks pass"
+        )
+        log(reason)
+        return {
+            "action": "deferred",
+            "reason": reason,
+            "head_sha": config.expected_head_sha,
+            "required_checks": req_details,
+        }
+
     if latest_pr.get("auto_merge") is not None:
         log(f"Native auto-merge already enabled on PR #{config.pr_number} ({config.expected_head_sha[:12]})")
         return {
@@ -1272,6 +1382,34 @@ def _parse_required_checks(raw: str) -> tuple[str, ...]:
     return tuple(items)
 
 
+def resolve_require_local_gate(
+    *,
+    repo: str,
+    repo_kind: str,
+    root: Path,
+    env_value: str | None,
+) -> bool:
+    """Resolve whether exact-head `persona/local-gate` writer attestation is mandatory.
+
+    Fail closed (True) by default for Persona repositories (repo_kind == 'persona', or
+    repo_kind == 'auto' when `schema/core-paths.txt` exists in the trusted checkout) so an
+    unset variable never weakens the documented Persona local-gate requirement. Operators may
+    explicitly set `AI_REVIEW_REQUIRE_LOCAL_GATE=false` (or `true`) as a repository variable
+    when transitioning to hosted `CI required` ruleset enforcement.
+    """
+    raw = (env_value or "").strip().lower()
+    if raw in ("true", "1", "yes"):
+        return True
+    if raw in ("false", "0", "no"):
+        return False
+    if repo_kind == "persona":
+        return True
+    if repo_kind == "generic":
+        return False
+    # Auto-detect Persona repository from trusted checkout structure.
+    return (Path(root) / "schema" / "core-paths.txt").is_file() or repo.lower().endswith("/persona")
+
+
 def load_config_from_env(argv: list[str] | None = None) -> MergeConfig:
     parser = argparse.ArgumentParser(description="Run exact-head auto-merge gates after MA Review passes.")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""), help="owner/repo")
@@ -1303,16 +1441,22 @@ def load_config_from_env(argv: list[str] | None = None) -> MergeConfig:
     if not token:
         raise MergeGateError("GITHUB_TOKEN is required for exact-head auto-merge")
 
+    root_path = Path(args.root).resolve()
     enabled_raw = os.environ.get("AI_REVIEW_AUTO_MERGE_ENABLED", "true").strip().lower()
     enable_auto_merge = enabled_raw == "true"
-    require_local_gate = os.environ.get("AI_REVIEW_REQUIRE_LOCAL_GATE", "").strip().lower() == "true"
+    require_local_gate = resolve_require_local_gate(
+        repo=repo,
+        repo_kind=args.repo_kind,
+        root=root_path,
+        env_value=os.environ.get("AI_REVIEW_REQUIRE_LOCAL_GATE"),
+    )
 
     return MergeConfig(
         repo=repo,
         pr_number=pr_number,
         expected_head_sha=head_sha,
         token=token,
-        root=Path(args.root).resolve(),
+        root=root_path,
         api_base=os.environ.get("GITHUB_API_URL", "https://api.github.com").strip(),
         skip_label=os.environ.get("MA_REVIEW_SKIP_LABEL", DEFAULT_SKIP_LABEL).strip(),
         required_checks=_parse_required_checks(args.required_checks),
