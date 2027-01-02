@@ -196,8 +196,8 @@ struct StatusBarRowTests {
         }
 
         func measure(row: StatusBarRow) async throws -> MeasuredFrames {
-            final class Box { var frames = MeasuredFrames() }
-            let box = Box()
+            final class FrameCapture { var frames = MeasuredFrames() }
+            let capture = FrameCapture()
 
             let content = Color.clear
                 .frame(width: Self.duoPortraitWidth, height: Self.duoPortraitHeight)
@@ -237,16 +237,16 @@ struct StatusBarRowTests {
                                 action: {}
                             )
                             .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("capsule-test-space")) } action: {
-                                box.frames.info = $0
+                                capture.frames.info = $0
                             }
                             ConversationTopBarCircleLabel(symbol: Theme.Icon.more)
                                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("capsule-test-space")) } action: {
-                                    box.frames.more = $0
+                                    capture.frames.more = $0
                                 }
                         }
                     }
                     .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("capsule-test-space")) } action: {
-                        box.frames.capsule = $0
+                        capture.frames.capsule = $0
                     }
                     .modifier(StatusBarRowMargins(least: Theme.Space.m))
                     .padding(.top, AssistantTopBar.topInset)
@@ -266,7 +266,7 @@ struct StatusBarRowTests {
                 try await Task.sleep(for: .milliseconds(50))
                 window.layoutIfNeeded()
             }
-            return box.frames
+            return capture.frames
         }
 
         let restingRow = StatusBarRow(lift: 58, leading: 16, trailing: 144)
