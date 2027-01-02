@@ -115,7 +115,7 @@ func TestPR1HomeStructureAndCopy(t *testing.T) {
 	if !titles["我的画像"] || !titles["助手规则"] {
 		t.Fatalf("home entry tiles = %v, want 我的画像 and 助手规则", titles)
 	}
-	for _, want := range []string{"助手如何理解我", "待确认", "管理记忆", "近期回顾"} {
+	for _, want := range []string{"助手如何理解我", "建议先看", "管理记忆", "近期回顾"} {
 		if !strings.Contains(zh, want) {
 			t.Errorf("home missing %q", want)
 		}
@@ -162,13 +162,27 @@ func TestPR1ManagePageEntries(t *testing.T) {
 	}
 }
 
-// The topics landing has no chart: exact-number cards independently navigate to each facet.
-func TestPR1TopicsCardsOnly(t *testing.T) {
+// The topics landing shows a stacked two-series bar chart in count mode plus exact-number
+// cards that independently navigate to each facet.
+func TestPR1TopicsChartAndCards(t *testing.T) {
 	a := v4App(t)
 	seed(a)
 	v, zh := render(t, a, page{Tab: tabFacets}, "zh-Hans")
-	if chart := findChart(v); chart != nil {
-		t.Fatalf("topics overview must not carry a chart: %+v", chart)
+	chart := findChart(v)
+	if chart == nil {
+		t.Fatal("topics overview has no chart")
+	}
+	if chart.Kind != wire.ChartKindBar || !chart.Stacked {
+		t.Fatalf("chart must be a stacked bar, got kind=%s stacked=%v", chart.Kind, chart.Stacked)
+	}
+	if len(chart.Series) != 2 {
+		t.Fatalf("chart must have two series, got %d", len(chart.Series))
+	}
+	if chart.Series[0].Name != "已确定" || chart.Series[1].Name != "仍在观察" {
+		t.Fatalf("unexpected series names %q / %q", chart.Series[0].Name, chart.Series[1].Name)
+	}
+	if len(chart.Series[0].Points) != len(facetsShown) {
+		t.Fatalf("chart points = %d, want %d facets", len(chart.Series[0].Points), len(facetsShown))
 	}
 	if !strings.Contains(zh, "按分类查看") {
 		t.Fatal("topics overview missing card section title")
@@ -181,41 +195,46 @@ func TestPR1TopicsCardsOnly(t *testing.T) {
 		if tile.Action == nil || tile.Action.Push == nil {
 			t.Errorf("facet card %q must navigate", tile.Title)
 		}
-		if strings.ContainsAny(tile.Title, "①②③④⑤⑥") {
-			t.Errorf("facet card %q carries a numeric prefix", tile.Title)
-		}
 	}
 }
 
-// A facet card's number is exactly the unfiltered list total, including entries
-// that are no longer live and concrete child actions.
-func TestPR1FacetCardTotalMatchesList(t *testing.T) {
+// Switching the chart to share mode stores the mode and renders percentages.
+func TestPR1ChartModeSwitch(t *testing.T) {
 	a := v4App(t)
 	a.c.St.S.Entries = map[string]*entry.Entry{
-		"one":     {ID: "one", Facet: entry.Interaction, Status: entry.Stable},
-		"two":     {ID: "two", Facet: entry.Interaction, Status: entry.Candidate},
-		"three":   {ID: "three", Facet: entry.Interaction, Status: entry.Candidate},
-		"four":    {ID: "four", Facet: entry.Interaction, Status: entry.Candidate},
-		"retired": {ID: "retired", Facet: entry.Interaction, Status: entry.Retired, ValidTo: "2026-12-01"},
-		"child":   {ID: "child", Facet: entry.Interaction, Grain: entry.Action, Parent: "one", Status: entry.Candidate},
+		"one":   {ID: "one", Facet: entry.Interaction, Status: entry.Stable},
+		"two":   {ID: "two", Facet: entry.Interaction, Status: entry.Candidate},
+		"three": {ID: "three", Facet: entry.Interaction, Status: entry.Candidate},
+		"four":  {ID: "four", Facet: entry.Interaction, Status: entry.Candidate},
 	}
-	v, topicsZH := render(t, a, page{Tab: tabFacets}, "zh-Hans")
-	cards := findGrid(v, 3)
-	var got string
-	for _, tile := range cards.Tiles {
-		if tile.Title == "合作方式" {
-			got = tile.Value
+	_, next := act(t, a, page{Tab: tabFacets}, "facet:chart", map[string]string{"chart_mode": "share"}, "zh-Hans")
+	if next.Class != chartModeShare {
+		t.Fatalf("next.Class = %q, want share", next.Class)
+	}
+	v, _ := render(t, a, next, "zh-Hans")
+	chart := findChart(v)
+	if chart == nil || chart.Unit != "%" {
+		t.Fatalf("share chart must use percent unit, got %+v", chart)
+	}
+	if len(chart.Series) != 2 {
+		t.Fatalf("share series: %+v", chart.Series)
+	}
+	for i, series := range chart.Series {
+		if len(series.Points) != len(facetsShown) {
+			t.Fatalf("missing topics: %+v", series)
+		}
+		for j, point := range series.Points {
+			want := 0.0
+			if facetsShown[j] == entry.Interaction {
+				want = []float64{25, 75}[i]
+			}
+			if point.Value != want || point.Display != fmt.Sprintf("%.0f%%", want) {
+				t.Errorf("%s / %s = %+v, want %.0f%%", series.Name, point.Label, point, want)
+			}
 		}
 	}
-	if got != "6" {
-		t.Fatalf("facet card value = %q, want 6", got)
-	}
-	if !strings.Contains(topicsZH, "另有 2 条") {
-		t.Fatalf("card does not explain the 2 entries outside established/learning: %s", topicsZH)
-	}
-	_, list := render(t, a, page{Tab: tabFacets, Facet: string(entry.Interaction)}, "zh-Hans")
-	if !strings.Contains(list, "全部记忆（6）") {
-		t.Fatalf("opened list does not show all 6 entries: %s", list)
+	if got := chartMode("bogus"); got != chartModeCount {
+		t.Fatalf("chartMode(bogus) = %q, want count", got)
 	}
 }
 
@@ -441,12 +460,12 @@ func TestPR1PriorityOnlyMarksDisplayedProposals(t *testing.T) {
 		st.Proposals = append(st.Proposals, &store.Proposal{ID: fmt.Sprintf("K-risk-%03d", i), Status: "pending", Risk: "high"})
 	}
 	st.Proposals = append(st.Proposals, &store.Proposal{ID: "K-kind", Status: "pending", Kind: "portrait_fact", Risk: "low"})
-	render(t, a, page{Tab: tabStart}, "en")
+	home, _ := render(t, a, page{Tab: tabStart}, "en")
 	if st.Proposal("K-risk-000").Shown != "" {
 		t.Fatal("home started expiry")
 	}
-	// Open the priority group directly; the home reminder now opens the decidable All queue.
-	priorityState := page{Tab: tabReview, Show: reviewPriority}
+	// Home opens the priority group through a pushed row (a legal one-level push).
+	priorityState := pr1Destination(t, home, "open:review")
 	first, raw := render(t, a, priorityState, "en")
 	if first.Title != "Review first" || strings.Contains(raw, "review:batch_high_leverage") || strings.Contains(raw, "K-normal") || strings.Contains(raw, "K-later") || strings.Contains(raw, "K-kind") {
 		t.Fatal("unexpected first page or global batch action")
@@ -481,9 +500,8 @@ func TestPR1PriorityOnlyMarksDisplayedProposals(t *testing.T) {
 	}
 	// The priority page's "view all" row now switches groups in place.
 	_, allState := act(t, a, nextState, reviewGroupAction+":"+reviewGroupAll, nil, "en")
-	_, allState = act(t, a, allState, "review:next", nil, "en")
 	allView, raw := render(t, a, allState, "en")
-	if allState.Tab != tabReview || allState.Show != reviewGroupAll || allState.Sub != "100" || !strings.Contains(raw, "K-normal-000") {
+	if allState.Tab != tabReview || allState.Show != reviewGroupAll || allState.Sub != "" || !strings.Contains(raw, "K-normal-000") {
 		t.Fatalf("cannot return to all: %+v", allState)
 	}
 	if allView.Title != "Review" {
@@ -640,9 +658,8 @@ func TestPR1LegacyTopicsRoundTrip(t *testing.T) {
 				c.want(t, page{Tab: tabStart})
 				c.tap(t, "tab", map[string]string{"tab": tabFacets})
 				c.want(t, page{Tab: tabFacets})
-				raw, _ := json.Marshal(c.view)
-				if !strings.Contains(string(raw), "按分类查看") {
-					t.Fatal("topic cards not restored")
+				if findChart(c.view) == nil {
+					t.Fatal("topic overview not restored")
 				}
 			}
 		})
@@ -699,15 +716,15 @@ func TestPR1LegacyHealthRoundTrip(t *testing.T) {
 		c := pr1Home(t, a, version)
 		c.tap(t, "管理记忆", nil)
 		c.tap(t, "记忆体检", nil)
-		for _, title := range []string{"现在整理昨天", "现在整理上周"} {
-			if toast := c.tap(t, title, nil); !strings.Contains(toast, "自动整理现在暂停着") {
+		for _, title := range []string{"现在跑一次日级（昨天）", "现在跑一次周级（上周）"} {
+			if toast := c.tap(t, title, nil); !strings.Contains(toast, "pause_background") {
 				t.Fatalf("v%d missing health action response for %s: %q", version, title, toast)
 			}
 		}
 		a.SetPauseBackground(false)
 		toast := c.tap(t, "试跑这一天", map[string]string{"day": "2026-11-03"})
 		waitUntilIdle(t, a, 20*time.Second)
-		if !strings.Contains(toast, "开始试跑 2026-11-03") || !strings.Contains(toast, "不写知识库，不改已有的记忆，会留一份试跑报告") || !strings.Contains(a.lastTrial, "试跑 2026-11-03") {
+		if !strings.Contains(toast, "开始试跑 2026-11-03") || !strings.Contains(a.lastTrial, "试跑 2026-11-03") {
 			t.Fatalf("v%d trial: %q, %q, %q", version, toast, a.lastTrial, a.lastErr)
 		}
 		c.want(t, page{Tab: tabStart, Open: "health"})

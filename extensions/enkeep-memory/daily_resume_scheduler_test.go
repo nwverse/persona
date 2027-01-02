@@ -259,7 +259,7 @@ func TestUnfinishedCheckpointWarningAppearsInStatusAndUI(t *testing.T) {
 	}
 	raw, _ := json.Marshal(view)
 	page := string(raw)
-	if !strings.Contains(page, "Unfinished daily checkpoints") || !strings.Contains(page, "count=6/7") {
-		t.Fatalf("health page missing unfinished-checkpoint warning: %s", page)
+	if strings.Contains(page, "Unfinished daily checkpoints") || strings.Contains(page, "count=6/7") {
+		t.Fatalf("health page should use the shared plain status instead of raw checkpoint metrics: %s", page)
 	}
 }

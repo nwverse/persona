@@ -42,14 +42,14 @@ var ProposalKinds = map[string]struct {
 	"remove_alias":      {"low", "删掉不像名字的别名", true},
 	"remove_members":    {"medium", "项目成员瘦身", true},
 	"project_pause":     {"high", "项目长期没动静，改成暂停", true},
-	"not_a_person":      {"high", "移出重点人物", false},
+	"not_a_person":      {"high", "Exclude from Focus Roster", false},
 	"owner_as_person":   {"high", "这个人其实是你", true},
 	"item_conflict":     {"medium", "两条说法矛盾", false},
 	"graph_conflict":    {"medium", "关系矛盾", false},
 	"graph_merge":       {"medium", "可能是同一个", false},
 	"portrait_fact":     {"low", "确认画像事实或历史假设", false},
-	"guardrail_new":     {"low", "确认新的易误解边界", false},
-	"rule_promote_hard": {"medium", "规则升级为必须遵守", false},
+	"guardrail_new":     {"low", "确认新的防误读边界", false},
+	"rule_promote_hard": {"medium", "规则升级为硬红线", false},
 	"rule_reconcile":    {"medium", "规则合并或反例降级", false},
 }
 
@@ -387,7 +387,7 @@ func (c *Curator) decideLocked(ctx context.Context, id, action, value string) (s
 	case action == "accept" || action == "edit" || strings.HasPrefix(action, "keep:"):
 		if p.Shadow && ProposalKinds[p.Kind].KB {
 			p.Verdict = "right"
-			msg = "试运行期：记成判对，不写知识库"
+			msg = "影子期：记成判对，不写知识库"
 			break
 		}
 		if action == "edit" {
@@ -2660,7 +2660,7 @@ func (c *Curator) AutoApplyBreakerWarning(kind string) string {
 	if reason == "" {
 		reason = "触发负反馈熔断"
 	}
-	return fmt.Sprintf("%s 自动同步已于 %s 暂停（%s），已切回手动确认", kind, day, reason)
+	return fmt.Sprintf("%s 自动写回已于 %s 暂停（%s），已切回手动确认", kind, day, reason)
 }
 
 // ResetAutoApplyBreaker clears a tripped circuit breaker for kind so future auto-apply runs may resume.

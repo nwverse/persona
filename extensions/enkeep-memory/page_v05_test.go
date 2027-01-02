@@ -231,7 +231,7 @@ func TestV05StartPortraitLedgerPeoplePagesBothLanguages(t *testing.T) {
 		}
 	}
 	// The old engineering-wording hero stack must no longer be on the home page.
-	for _, gone := range []string{"我的画像（我是谁与易误解边界）", "协作规矩与定期总览", "硬规则 1 · 生效 1", "违规待转硬", "定期跨事总览（Overview）"} {
+	for _, gone := range []string{"我的画像（我是谁与防误读边界）", "协作规矩与定期总览", "硬规则 1 · 生效 1", "违规待转硬", "定期跨事总览（Overview）"} {
 		if strings.Contains(startZH, gone) {
 			t.Errorf("start tab still shows old wording/section %q", gone)
 		}
@@ -240,7 +240,7 @@ func TestV05StartPortraitLedgerPeoplePagesBothLanguages(t *testing.T) {
 	_, portZH := render(t, a, page{Tab: tabStart, Open: "portrait"}, "zh-Hans")
 	for _, want := range []string{
 		"立即刷新画像",
-		"易误解边界（置顶）",
+		"防误读边界（置顶）",
 		"常驻生效",
 		"我是谁（总览）",
 		"身份与转型处境",
@@ -273,7 +273,7 @@ func TestV05StartPortraitLedgerPeoplePagesBothLanguages(t *testing.T) {
 	// 6. People tab honest status bar, Focus/Standard groups, alias search, and 7-block card with [转述 · 来自 ...].
 	_, pplZH := render(t, a, page{Tab: tabPeople}, "zh-Hans")
 	for _, want := range []string{
-		"重点画像 1 人 · 已写入知识库人物页 0 人 · 待确认 0 人 · 自动同步：",
+		"重点画像 1 人 · 已写入知识库人物页 0 人 · 待确认 0 人 · 自动写回：",
 		"立即同步人物页",
 		"添加人物 / 绑定别名",
 		"重点人物（1）",
@@ -323,14 +323,9 @@ func TestV05StartPortraitLedgerPeoplePagesBothLanguages(t *testing.T) {
 		t.Fatalf("health view failed CheckView: %v", err)
 	}
 	hb, _ := json.Marshal(hv)
-	for _, want := range []string{"整理记录", "自动整理与使用范围"} {
+	for _, want := range []string{"待重读的更新录音：1 条", "S3 会话读取异常或空读：1 条", "ExitTrace"} {
 		if !strings.Contains(string(hb), want) {
-			t.Errorf("health page missing actionable link %q", want)
-		}
-	}
-	for _, gone := range []string{"待重读的更新录音", "S3 会话读取异常或空读", "ExitTrace", "VmRSS", "owner_aliases"} {
-		if strings.Contains(string(hb), gone) {
-			t.Errorf("health page still exposes diagnostic %q", gone)
+			t.Errorf("health page missing %q", want)
 		}
 	}
 }

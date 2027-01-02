@@ -27,7 +27,7 @@ func TestStartCardCounts(t *testing.T) {
 		st.Entries[e.ID] = e
 	}
 	c := facetCounts(st)[entry.Judgement]
-	if c != (facetCount{Settled: 1, Watching: 3, SeenTwice: 1, Listed: 7}) {
+	if c != (facetCount{Settled: 1, Watching: 3, SeenTwice: 1}) {
 		t.Fatalf("%+v", c)
 	}
 	if _, ok := facetCounts(st)[entry.Workflow]; ok {

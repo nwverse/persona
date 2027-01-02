@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
@@ -61,7 +62,7 @@ func lifecycleBadge(t tr, lc string) *wire.Badge {
 func (a *app) overviewPage(t tr) *wire.View {
 	v := &wire.View{Title: t.s("定期总览", "Periodic overview")}
 	if a.ov == nil {
-		v.Sections = append(v.Sections, wire.Section{Items: []wire.Component{empty(t.s("总览的状态读不了，先关着；稍后再试", "The overview's state could not be read; try again later"))}})
+		v.Sections = append(v.Sections, wire.Section{Items: []wire.Component{empty(t.s("总览的状态读不了，先关着；看 hub 日志", "The overview's state could not be read; see the hub's log"))}})
 		return v
 	}
 	s := a.ov.Snapshot()
@@ -109,7 +110,7 @@ func (a *app) overviewPage(t tr) *wire.View {
 			items = append(items, secondary(t.s("还没有：数据攒够跨场景的证据后会出现", "None yet: they appear once evidence spans scenes")))
 		}
 		v.Sections = append(v.Sections, wire.Section{
-			Title:  t.facetLabel(f),
+			Title:  facetLabelOf(t, string(f)),
 			Footer: t.f("在用 %d，观察中 %d，在变 %d", "used %d, watching %d, drifting %d", m[overview.Core]+m[overview.Scoped], m[overview.Candidate], m[overview.Drifting]),
 			Items:  items})
 	}
@@ -188,4 +189,17 @@ func chunks(text string, n int) []string {
 		out = append(out, string(cur))
 	}
 	return out
+}
+
+func facetLabelOf(t tr, f string) string {
+	names := map[string][2]string{
+		"interaction": {"和 AI 打交道", "Working with the AI"}, "tools": {"AI 和工具", "The AI and tools"},
+		"judgement": {"默认判断", "Default judgements"}, "workflow": {"做事方式", "How things are done"},
+		"world": {"人、项目和事实", "People, projects and facts"}, "persona": {"关于你", "About you"},
+	}
+	n, ok := names[f]
+	if !ok {
+		return fmt.Sprint(f)
+	}
+	return t.s(n[0], n[1])
 }

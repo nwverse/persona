@@ -67,8 +67,8 @@ func TestV06LedgerUI_BasisEscalationAndShadow(t *testing.T) {
 		t.Fatalf("health view failed CheckView: %v", err)
 	}
 	hb, _ := json.Marshal(hv)
-	if !strings.Contains(string(hb), "自动整理与使用范围") || strings.Contains(string(hb), "仅记录建议，暂不自动生效") {
-		t.Fatal("health page should keep actionable links without the old shadow diagnostic block")
+	if !strings.Contains(string(hb), "仅记录建议，暂不自动生效") {
+		t.Fatal("health page lacks the shadow mode state")
 	}
 
 	// Hot switch through the hub's config update: active shows the open gate and drops cached extras.
