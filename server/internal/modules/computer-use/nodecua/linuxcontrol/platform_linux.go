@@ -29,11 +29,12 @@ import (
 )
 
 const (
-	portalDest         = "org.freedesktop.portal.Desktop"
-	portalPath         = "/org/freedesktop/portal/desktop"
-	portalRemoteIface  = "org.freedesktop.portal.RemoteDesktop"
-	portalRequestIface = "org.freedesktop.portal.Request"
-	portalSessionIface = "org.freedesktop.portal.Session"
+	portalDest            = "org.freedesktop.portal.Desktop"
+	portalPath            = "/org/freedesktop/portal/desktop"
+	portalRemoteIface     = "org.freedesktop.portal.RemoteDesktop"
+	portalScreenCastIface = "org.freedesktop.portal.ScreenCast"
+	portalRequestIface    = "org.freedesktop.portal.Request"
+	portalSessionIface    = "org.freedesktop.portal.Session"
 
 	atspiRegistryDest        = "org.a11y.atspi.Registry"
 	atspiRootPath            = "/org/a11y/atspi/accessible/root"
@@ -654,17 +655,40 @@ func atspiState(ctx context.Context, conn *dbus.Conn, ref dbusAccessibleRef) ([]
 	return state, nil
 }
 
-// AtspiStateType values from at-spi2-core atspi/atspi-constants.h. The enum starts at INVALID=0, so ACTIVE is bit 1
-// and ARMED is bit 2.
+// AtspiStateType values from at-spi2-core atspi/atspi-constants.h (0..30). The enum starts at INVALID=0, so ACTIVE
+// is bit 1 and ARMED is bit 2.
 const (
-	atspiStateInvalid  = 0
-	atspiStateActive   = 1
-	atspiStateArmed    = 2
-	atspiStateEnabled  = 8
-	atspiStateFocused  = 12
-	atspiStateSelected = 23
-	atspiStateShowing  = 25
-	atspiStateVisible  = 30
+	atspiStateInvalid  = iota // 0: ATSPI_STATE_INVALID
+	atspiStateActive          // 1: ATSPI_STATE_ACTIVE
+	atspiStateArmed           // 2: ATSPI_STATE_ARMED
+	_                         // 3: ATSPI_STATE_BUSY
+	_                         // 4: ATSPI_STATE_CHECKED
+	_                         // 5: ATSPI_STATE_COLLAPSED
+	_                         // 6: ATSPI_STATE_DEFUNCT
+	_                         // 7: ATSPI_STATE_EDITABLE
+	atspiStateEnabled         // 8: ATSPI_STATE_ENABLED
+	_                         // 9: ATSPI_STATE_EXPANDABLE
+	_                         // 10: ATSPI_STATE_EXPANDED
+	_                         // 11: ATSPI_STATE_FOCUSABLE
+	atspiStateFocused         // 12: ATSPI_STATE_FOCUSED
+	_                         // 13: ATSPI_STATE_HAS_TOOLTIP
+	_                         // 14: ATSPI_STATE_HORIZONTAL
+	_                         // 15: ATSPI_STATE_ICONIFIED
+	_                         // 16: ATSPI_STATE_MODAL
+	_                         // 17: ATSPI_STATE_MULTI_LINE
+	_                         // 18: ATSPI_STATE_MULTISELECTABLE
+	_                         // 19: ATSPI_STATE_OPAQUE
+	_                         // 20: ATSPI_STATE_PRESSED
+	_                         // 21: ATSPI_STATE_RESIZABLE
+	_                         // 22: ATSPI_STATE_SELECTABLE
+	atspiStateSelected        // 23: ATSPI_STATE_SELECTED
+	_                         // 24: ATSPI_STATE_SENSITIVE
+	atspiStateShowing         // 25: ATSPI_STATE_SHOWING
+	_                         // 26: ATSPI_STATE_SINGLE_LINE
+	_                         // 27: ATSPI_STATE_STALE
+	_                         // 28: ATSPI_STATE_TRANSIENT
+	_                         // 29: ATSPI_STATE_VERTICAL
+	atspiStateVisible         // 30: ATSPI_STATE_VISIBLE
 )
 
 func atspiStateBit(state []uint32, bit int) bool {
@@ -1126,13 +1150,26 @@ func (p *linuxPlatform) startPortalSession(ctx context.Context) (inputBackend, e
 		p.setPortalFailure(err)
 		return nil, err
 	}
-	if err := portalStart(consentCtx, conn, session, p.nextToken); err != nil {
+	if err := portalSelectSources(consentCtx, conn, session, p.nextToken); err != nil {
 		_ = conn.Close()
 		p.setPortalFailure(err)
 		return nil, err
 	}
+	results, err := portalStart(consentCtx, conn, session, p.nextToken)
+	if err != nil {
+		_ = conn.Close()
+		p.setPortalFailure(err)
+		return nil, err
+	}
+	stream, ok := portalStreamID(results)
+	if !ok {
+		_ = conn.Close()
+		err := errors.New("desktop portal did not return a screen cast stream")
+		p.setPortalFailure(err)
+		return nil, err
+	}
 	p.setPortalSuccess()
-	return &portalInput{platform: p, conn: conn, session: session}, nil
+	return &portalInput{platform: p, conn: conn, session: session, stream: stream}, nil
 }
 
 func portalConsentForError(err error) string {
@@ -1260,14 +1297,56 @@ func portalSelectDevices(ctx context.Context, conn *dbus.Conn, session dbus.Obje
 	return err
 }
 
-func portalStart(ctx context.Context, conn *dbus.Conn, session dbus.ObjectPath, nextToken func() string) error {
+func portalSelectSources(ctx context.Context, conn *dbus.Conn, session dbus.ObjectPath, nextToken func() string) error {
+	options := map[string]dbus.Variant{
+		"handle_token": dbus.MakeVariant(nextToken()),
+		"types":        dbus.MakeVariant(uint32(1)), // monitor
+	}
+	_, err := portalCall(ctx, conn, portalScreenCastIface+".SelectSources", func() []any {
+		return []any{session, options}
+	})
+	return err
+}
+
+func portalStart(ctx context.Context, conn *dbus.Conn, session dbus.ObjectPath, nextToken func() string) (map[string]dbus.Variant, error) {
 	options := map[string]dbus.Variant{
 		"handle_token": dbus.MakeVariant(nextToken()),
 	}
-	_, err := portalCall(ctx, conn, portalRemoteIface+".Start", func() []any {
+	return portalCall(ctx, conn, portalRemoteIface+".Start", func() []any {
 		return []any{session, "", options}
 	})
-	return err
+}
+
+func streamIDFromValue(value any) (uint32, bool) {
+	list, ok := value.([]interface{})
+	if !ok {
+		return 0, false
+	}
+	for _, item := range list {
+		tuple, ok := item.([]interface{})
+		if !ok || len(tuple) == 0 {
+			continue
+		}
+		switch id := tuple[0].(type) {
+		case uint32:
+			if id != 0 {
+				return id, true
+			}
+		case int32:
+			if id > 0 {
+				return uint32(id), true
+			}
+		}
+	}
+	return 0, false
+}
+
+func portalStreamID(results map[string]dbus.Variant) (uint32, bool) {
+	variant, ok := results["streams"]
+	if !ok {
+		return 0, false
+	}
+	return streamIDFromValue(variant.Value())
 }
 
 func variantString(variant dbus.Variant) string {
@@ -1286,6 +1365,7 @@ type portalInput struct {
 	mu       sync.Mutex
 	conn     *dbus.Conn
 	session  dbus.ObjectPath
+	stream   uint32
 	closed   bool
 }
 
@@ -1349,7 +1429,7 @@ func (b *portalInput) TypeText(ctx context.Context, text string) error {
 }
 
 func (b *portalInput) Move(ctx context.Context, x, y int) error {
-	return b.call(ctx, "NotifyPointerMotionAbsolute", b.session, map[string]dbus.Variant{}, uint32(0), float64(x), float64(y))
+	return b.call(ctx, "NotifyPointerMotionAbsolute", b.session, map[string]dbus.Variant{}, b.stream, float64(x), float64(y))
 }
 
 func (b *portalInput) Button(ctx context.Context, button string, down bool) error {
@@ -1800,9 +1880,34 @@ func parseShellGeometry(out string) (x, y, width, height int, err error) {
 	return x, y, width, height, nil
 }
 
+func processNameFromCmdline(raw []byte) string {
+	arg := string(raw)
+	if idx := strings.IndexByte(arg, 0); idx >= 0 {
+		arg = arg[:idx]
+	}
+	arg = strings.TrimSpace(arg)
+	if arg == "" {
+		return ""
+	}
+	base := filepath.Base(arg)
+	if base == "." || base == "/" {
+		return ""
+	}
+	return base
+}
+
 func processName(pid int) (string, error) {
 	if pid <= 0 {
 		return "", errors.New("pid is invalid")
+	}
+	if file, err := os.Open(fmt.Sprintf("/proc/%d/cmdline", pid)); err == nil {
+		raw, readErr := io.ReadAll(io.LimitReader(file, 4096))
+		_ = file.Close()
+		if readErr == nil {
+			if name := processNameFromCmdline(raw); name != "" {
+				return name, nil
+			}
+		}
 	}
 	file, err := os.Open(fmt.Sprintf("/proc/%d/comm", pid))
 	if err != nil {

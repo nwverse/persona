@@ -259,8 +259,19 @@ func TestATSPITreeWindowGeometryUsesTargetFrame(t *testing.T) {
 }
 
 func TestATSPIStateActiveBitIsOneNotZero(t *testing.T) {
-	if atspiStateInvalid != 0 || atspiStateActive != 1 || atspiStateArmed != 2 {
-		t.Fatalf("state enum constants invalid: invalid=%d active=%d armed=%d", atspiStateInvalid, atspiStateActive, atspiStateArmed)
+	for name, tc := range map[string]struct{ got, want int }{
+		"invalid":  {atspiStateInvalid, 0},
+		"active":   {atspiStateActive, 1},
+		"armed":    {atspiStateArmed, 2},
+		"enabled":  {atspiStateEnabled, 8},
+		"focused":  {atspiStateFocused, 12},
+		"selected": {atspiStateSelected, 23},
+		"showing":  {atspiStateShowing, 25},
+		"visible":  {atspiStateVisible, 30},
+	} {
+		if tc.got != tc.want {
+			t.Fatalf("state enum constant %s = %d, want %d", name, tc.got, tc.want)
+		}
 	}
 	if atspiStateBit([]uint32{1 << atspiStateInvalid}, atspiStateActive) {
 		t.Fatal("INVALID bit 0 must not mark ACTIVE")
@@ -771,6 +782,48 @@ func TestDialSessionBusPersistentHangingBusTimesOut(t *testing.T) {
 	caps := platform.capabilities(context.Background())
 	if !caps.Available || caps.Consent != "required" || !strings.Contains(caps.LastError, "timed out") {
 		t.Fatalf("hanging bus left backend sticky: %+v", caps)
+	}
+}
+
+func TestPortalStreamIDParsing(t *testing.T) {
+	cases := []struct {
+		name  string
+		value any
+		want  uint32
+		ok    bool
+	}{
+		{"first stream", []interface{}{[]interface{}{uint32(42), map[string]dbus.Variant{}}}, 42, true},
+		{"second stream", []interface{}{[]interface{}{uint32(0), map[string]dbus.Variant{}}, []interface{}{uint32(7), map[string]dbus.Variant{}}}, 7, true},
+		{"int32 stream", []interface{}{[]interface{}{int32(9), map[string]dbus.Variant{}}}, 9, true},
+		{"empty streams", []interface{}{}, 0, false},
+		{"zero stream", []interface{}{[]interface{}{uint32(0), map[string]dbus.Variant{}}}, 0, false},
+		{"malformed", "not-a-stream-list", 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := streamIDFromValue(tc.value)
+			if ok != tc.ok || got != tc.want {
+				t.Fatalf("streamIDFromValue(%s) = %d ok=%v, want %d ok=%v", tc.name, got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+	if _, ok := portalStreamID(map[string]dbus.Variant{}); ok {
+		t.Fatal("missing streams result reported a stream")
+	}
+}
+
+func TestProcessNameFromCmdlinePreservesLongProtectedNames(t *testing.T) {
+	name := processNameFromCmdline([]byte("/usr/bin/gnome-control-center\x00--overview\x00"))
+	if name != "gnome-control-center" {
+		t.Fatalf("processNameFromCmdline = %q", name)
+	}
+	if !isProtectedLinuxApp(name, "") {
+		t.Fatalf("long protected app name %q not recognized", name)
+	}
+	for _, raw := range [][]byte{nil, []byte("\x00"), []byte("/")} {
+		if got := processNameFromCmdline(raw); got != "" {
+			t.Fatalf("processNameFromCmdline(%q) = %q, want empty", raw, got)
+		}
 	}
 }
 
