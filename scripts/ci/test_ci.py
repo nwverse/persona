@@ -25,6 +25,9 @@ import fake_exe  # noqa: E402
 
 # scripts/test/go_trimpath.sh --test's addition for the steps that only build and run test binaries (#26136).
 DWARF_OFF = "-gcflags=github.com/nwverse/persona/server/internal/assistant=-dwarf=false -ldflags=-w"
+# Subprocess budget for non-timeout-testing bash/python CI harness invocations under 6-worker parallel CI shard
+# contention (#53468); intentional timeout assertions (such as RunnerTests.test_timeout_is_not_a_pass) keep tight bounds.
+SUBPROCESS_TIMEOUT_SECONDS = 60
 
 
 class TrustedSourceRootTests(unittest.TestCase):
@@ -43,17 +46,19 @@ class TrustedSourceRootTests(unittest.TestCase):
             (target / "scripts/test").mkdir()
             (target / "scripts/test/target.py").write_text("raise RuntimeError('worker modified the checker')\n")
             (implementation / "scripts/ci/guards.sh").write_text(
-                "#!/bin/bash\nsource \"$(dirname \"$0\")/common.sh\"\nci_run Target 10 ci_python scripts/test/target.py\n")
+                "#!/bin/bash\nsource \"$(dirname \"$0\")/common.sh\"\nci_run Target 30 ci_python scripts/test/target.py\n")
             (implementation / "scripts/ci/guards.sh").chmod(0o755)
             environment = dict(os.environ, PERSONA_CI_SOURCE_ROOT=str(target))
             result = subprocess.run([host_bash.bash(), str(implementation / "scripts/ci/guards.sh")],
-                                    cwd=implementation, env=environment, capture_output=True, text=True, timeout=30)
+                                    cwd=implementation, env=environment, capture_output=True, text=True,
+                                    timeout=SUBPROCESS_TIMEOUT_SECONDS)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("implementation-target=target", result.stdout)
             self.assertNotIn("target=implementation", result.stdout)
             environment.pop("PERSONA_CI_SOURCE_ROOT")
             result = subprocess.run([host_bash.bash(), str(implementation / "scripts/ci/guards.sh")],
-                                    cwd=implementation, env=environment, capture_output=True, text=True, timeout=30)
+                                    cwd=implementation, env=environment, capture_output=True, text=True,
+                                    timeout=SUBPROCESS_TIMEOUT_SECONDS)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("implementation-target=implementation", result.stdout)
 
@@ -1267,7 +1272,8 @@ class ManualWorkflowTests(unittest.TestCase):
         if host_bash.WINDOWS:
             with tempfile.TemporaryDirectory() as home:
                 shasum = subprocess.run([host_bash.bash(), '-lc', 'command -v shasum'], env=dict(os.environ, HOME=home),
-                                        capture_output=True, text=True, timeout=20).stdout.strip()
+                                        capture_output=True, text=True,
+                                        timeout=SUBPROCESS_TIMEOUT_SECONDS).stdout.strip()
         else:
             shasum = shutil.which('shasum')
         self.assertTrue(shasum, 'the step hashes with shasum, which this computer does not have')
@@ -1316,7 +1322,7 @@ raise SystemExit(2)
                 result = subprocess.run([host_bash.bash(), '-c', upload['run']], cwd=fixture,
                                         env={'PATH': str(fake_bin) + ':' + host_path, 'FIXTURE': str(fixture),
                                              'GH_REPO': 'example/project', 'RELEASE_TAG': 'v1.2.3', 'GH_TOKEN': 'fixture'},
-                                        capture_output=True, text=True, timeout=20)
+                                        capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS)
                 attempts = (fixture / 'uploads.log').read_text().splitlines() if (fixture / 'uploads.log').exists() else []
                 return result, attempts
 
@@ -1515,7 +1521,8 @@ if [ "$1" = run ]; then exit "$FIXTURE_RUN_STATUS"; fi
                                    TMPDIR=str(fixtures), FIXTURE_DOCKER_CALLS=str(log),
                                    FIXTURE_RUN_STATUS=str(run_status), FIXTURE_READY_STATUS=str(ready_status))
                 result = subprocess.run([host_bash.bash(), str(root / "server.sh"), "managers"], cwd=root,
-                                        env=environment, capture_output=True, text=True, timeout=10)
+                                        env=environment, capture_output=True, text=True,
+                                        timeout=SUBPROCESS_TIMEOUT_SECONDS)
                 self.assertEqual(result.returncode, run_status or ready_status, result.stderr)
                 calls = [line.split() for line in log.read_text().splitlines()]
                 self.assertEqual(len(calls), 2, calls)
@@ -1548,7 +1555,8 @@ class ServerShardBudgetTests(unittest.TestCase):
                                    TMPDIR=str(fixtures), FIXTURE_STEPS=str(log), GOFLAGS="-mod=readonly")
                 environment.pop("PERSONA_GO_TEST_DWARF", None)
                 result = subprocess.run([host_bash.bash(), str(root / "server.sh"), lane], cwd=root,
-                                        env=environment, capture_output=True, text=True, timeout=10)
+                                        env=environment, capture_output=True, text=True,
+                                        timeout=SUBPROCESS_TIMEOUT_SECONDS)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 label = f"Server {shard} tests with Postgres" + (", core only" if core else "")
                 steps = [line.split("|", 2) for line in log.read_text().splitlines()]
@@ -1829,8 +1837,11 @@ class HubImageFixtureRootTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
-    def invoke(self, command, timeout=5):
-        return subprocess.run([sys.executable, str(Path(__file__).with_name("run.py")), "--label", "fixture", "--timeout", str(timeout), "--", sys.executable, "-c", command], capture_output=True, text=True, timeout=10)
+    def invoke(self, command, timeout=30):
+        return subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("run.py")), "--label", "fixture", "--timeout", str(timeout), "--", sys.executable, "-c", command],
+            capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        )
 
     def test_success_and_failure(self):
         self.assertEqual(self.invoke("pass").returncode, 0)
