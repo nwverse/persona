@@ -44,7 +44,7 @@ platform.Store        14   # the assistant's durable state, the store interface 
 spaceclose            4    # embeds platform.Routes
 autocompact           4    # embeds nothing
 secrets               4    # embeds platform.Base
-task/recovery         13   # embeds platform.Base
+task/recovery         7    # embeds platform.Base
 task/workspace        13   # embeds platform.Base, platform.Routes
 entrysources          6    # embeds nothing
 agentnaming           6    # embeds platform.Base, platform.Routes, platform.SessionLookup
