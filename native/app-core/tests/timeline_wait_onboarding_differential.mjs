@@ -19,8 +19,9 @@ try {
   writeFileSync(overlay, JSON.stringify({ Replace }));
   // Exercise the raw transcript reader and the hub's actual legacy annotation pass separately.
   const history = input.history.flatMap(row => [row, { ...row, annotate: true }]);
-  writeFileSync(join(dir, 'timeline.json'), JSON.stringify([...input.timeline, ...history]));
-  writeFileSync(join(dir, 'waits.json'), JSON.stringify([...input.waits, ...input.replySteps]));
+  // Only the manager sanitizes older snapshots and decides whether a concern has settled.
+  writeFileSync(join(dir, 'timeline.json'), JSON.stringify([...input.timeline, ...history, ...input.overlays]));
+  writeFileSync(join(dir, 'waits.json'), JSON.stringify([...input.waits, ...input.replySteps, ...input.concerns]));
   writeFileSync(join(dir, 'traces.json'), JSON.stringify(input.traces));
   execFileSync('python3', ['scripts/heavy_slot.py', 'run', '--kind', 'go', '--', 'go', '-C', 'server', 'test',
     '-count=1', '-overlay', overlay, '-run', '^TestNative(Timeline|Wait|Setup)Replay$',
@@ -31,8 +32,12 @@ try {
   const timeline = results('timeline');
   const waits = results('wait');
   const traces = results('setup');
+  const overlays = timeline.splice(input.timeline.length + history.length);
+  const concerns = waits.splice(input.waits.length + input.replySteps.length);
   const historical = timeline.splice(input.timeline.length);
   const replySteps = waits.splice(input.waits.length);
+  assert.equal(overlays.length, input.overlays.length);
+  assert.equal(concerns.length, input.concerns.length);
   assert.equal(historical.length, history.length);
   assert.equal(replySteps.length, input.replySteps.length);
   assert.equal(timeline.length, input.timeline.length);
@@ -63,7 +68,7 @@ try {
       }
     }
   }
-  process.stdout.write(JSON.stringify({ timeline, harmony, display, waits, traces, historical, replySteps }));
+  process.stdout.write(JSON.stringify({ timeline, harmony, display, waits, traces, historical, replySteps, overlays, concerns }));
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

@@ -1,6 +1,6 @@
 //! Review regressions. Requests alone go to the real Go classifiers; the same cases run in normal CI.
 
-use super::{LATER, NOW, Value, json, parked, timeline, wait};
+use super::{LATER, NOW, Value, WAITS, cases, json, parked, timeline, wait};
 
 pub(super) struct Case {
     name: String,
@@ -363,6 +363,89 @@ pub(super) fn reply_steps() -> Vec<Case> {
     rows
 }
 
+pub(super) fn overlays() -> Vec<Case> {
+    [
+        ("scheduled_task", Some("starred")),
+        ("", Some("future")),
+        ("future", None),
+        ("future", Some("future")),
+        ("future", Some("starred")),
+        ("system", Some("future")),
+        ("system", None),
+    ]
+    .into_iter()
+    .map(|(origin, mark)| {
+        let marks = mark.as_slice();
+        let mut position = json!({"seq":1,"id":"test#0"});
+        if !origin.is_empty() {
+            position["origin"] = json!(origin);
+        }
+        if mark.is_some() {
+            position["marks"] = json!(marks);
+        }
+        let visible = origin.is_empty() || mark.is_some();
+        Case {
+            name: format!("overlay/{origin}/{mark:?}"),
+            input: json!({"inputs":[{"seq":1,"id":"test#0","marks":marks,"origin":origin}],
+                          "stars":[],"origin_format":"wire"}),
+            want: json!({"inputs":visible.then_some(position).as_slice()}),
+            before_annotation: None,
+        }
+    })
+    .collect()
+}
+
+pub(super) fn concerns() -> Vec<Case> {
+    let seed = cases("todo_wait", WAITS, 14)
+        .into_iter()
+        .find(|row| row["name"] == "pr_open_with_review_and_checks")
+        .unwrap();
+    let mut rows = Vec::new();
+    for concern in [false, true] {
+        for evidence in ["none", "live", "accepted"] {
+            let mut input = seed["input"].clone();
+            let task = &mut input["todo"];
+            if concern {
+                task["kind"] = json!("concern");
+            }
+            let at = task["updated_at"].clone();
+            match evidence {
+                "live" => task["delivery"] = json!({"state":"live","at":at}),
+                "accepted" => {
+                    task["supervision"] = json!({"state":"accepted","updated_at":at,
+                        "reviews":[{"verdict":"accepted","at":at}]});
+                }
+                _ => (),
+            }
+            rows.push(Case {
+                name: format!("concern/{concern}/{evidence}"),
+                input,
+                want: if concern || evidence == "none" {
+                    seed["expected"]["wait"].clone()
+                } else {
+                    Value::Null
+                },
+                before_annotation: None,
+            });
+        }
+    }
+    rows
+}
+
+#[test]
+fn future_overlay_metadata_survives_until_filtering() {
+    for case in overlays() {
+        assert_eq!(timeline(&case.input), case.want, "{}", case.name);
+    }
+}
+
+#[test]
+fn an_open_concern_is_not_settled_by_delivery_or_acceptance() {
+    for case in concerns() {
+        assert_eq!(wait(&case.input), case.want, "{}", case.name);
+    }
+}
+
 #[test]
 fn historical_openings() {
     for case in history() {
@@ -377,7 +460,21 @@ fn child_reply_is_less_urgent_than_a_wait() {
     }
 }
 
-pub(super) fn check(go: &Value, history: &[Case], replies: &[Case]) {
+fn compare(go: &Value, key: &str, cases: &[Case], project: fn(&Value) -> Value, errors: &mut Vec<String>) {
+    let results = go[key].as_array().unwrap();
+    assert_eq!(results.len(), cases.len());
+    let before = errors.len();
+    for (case, reference) in cases.iter().zip(results) {
+        assert_eq!(reference, &case.want, "Go {key}: {}", case.name);
+        let actual = project(&case.input);
+        if actual != *reference {
+            errors.push(format!("{}: Rust={actual}, Go={reference}", case.name));
+        }
+    }
+    println!("Go {key}: {} cases; {} mismatches", cases.len(), errors.len() - before);
+}
+
+pub(super) fn check(go: &Value, history: &[Case], replies: &[Case], overlays: &[Case], concerns: &[Case]) {
     let mut errors = Vec::new();
     let mut differences = Vec::new();
     assert_eq!(go["historical"].as_array().unwrap().len(), history.len() * 2);
@@ -396,23 +493,15 @@ pub(super) fn check(go: &Value, history: &[Case], replies: &[Case]) {
             ));
         }
     }
-    assert_eq!(go["replySteps"].as_array().unwrap().len(), replies.len());
-    for (i, case) in replies.iter().enumerate() {
-        let actual = wait(&case.input);
-        let reference = &go["replySteps"][i];
-        if actual != *reference || *reference != case.want {
-            errors.push(format!(
-                "{}: Rust={actual}, Go={reference}, expected={}",
-                case.name, case.want
-            ));
-        }
-    }
+    compare(go, "replySteps", replies, wait, &mut errors);
     println!(
         "Review regressions: {} historical inputs (Go raw vs hub differences: {differences:?}), {} parent waits; {} mismatches",
         history.len(),
         replies.len(),
         errors.len()
     );
+    compare(go, "overlays", overlays, timeline, &mut errors);
+    compare(go, "concerns", concerns, wait, &mut errors);
     assert!(errors.is_empty(), "{}", errors.join("\n"));
     assert_eq!(
         differences.len(),

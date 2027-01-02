@@ -826,6 +826,8 @@ fn differential_against_go_and_harmony() {
     traces.extend(setup_matrix());
     let history = regressions::history();
     let reply_steps = regressions::reply_steps();
+    let overlays = regressions::overlays();
+    let concerns = regressions::concerns();
     let mut child = Command::new("node")
         .arg("../../tests/timeline_wait_onboarding_differential.mjs")
         .env("TZ", "UTC")
@@ -838,7 +840,9 @@ fn differential_against_go_and_harmony() {
         &mut pipe,
         &json!({"timeline":turns,"waits":waits,"nativeWaits":native,"traces":traces,
             "history": history.iter().map(|r| &r.input).collect::<Vec<_>>(),
-            "replySteps": reply_steps.iter().map(|r| &r.input).collect::<Vec<_>>() }),
+            "replySteps": reply_steps.iter().map(|r| &r.input).collect::<Vec<_>>(),
+            "overlays": overlays.iter().map(|r| &r.input).collect::<Vec<_>>(),
+            "concerns": concerns.iter().map(|r| &r.input).collect::<Vec<_>>() }),
     )
     .unwrap();
     pipe.flush().unwrap();
@@ -846,7 +850,7 @@ fn differential_against_go_and_harmony() {
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "reference process: {}", output.status);
     let go: Value = serde_json::from_slice(&output.stdout).unwrap();
-    regressions::check(&go, &history, &reply_steps);
+    regressions::check(&go, &history, &reply_steps, &overlays, &concerns);
     assert_eq!(go["timeline"].as_array().unwrap().len(), turns.len());
     assert_eq!(go["harmony"].as_array().unwrap().len(), turns.len());
     assert_eq!(go["display"].as_array().unwrap().len(), turns.len());
