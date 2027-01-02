@@ -26,38 +26,46 @@ type deltaHost struct {
 	sessions map[string]proto.Session
 }
 
-func (h *deltaHost) ConversationAvailable(context.Context, string, string) error { return nil }
-func (h *deltaHost) Eligible(_ context.Context, _, sid string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	c, ok := h.sessions[sid]
-	return ok && c.Assistant && c.PaneID == "" && !c.IsDeleted()
-}
-func (h *deltaHost) ListedSession(_ context.Context, _, sid string) (proto.Session, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	c, ok := h.sessions[sid]
-	return c, ok
-}
-func (h *deltaHost) ListedSessions(_ context.Context, _ string) ([]proto.Session, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	list := make([]proto.Session, 0, len(h.sessions))
-	for _, c := range h.sessions {
-		list = append(list, c)
-	}
-	return list, true
-}
-func (h *deltaHost) LogicalConversation(context.Context, string, string) (*db.LogicalConversation, error) {
-	return nil, nil
-}
-func (h *deltaHost) ObserveLogical(context.Context, string, string, string, string, int, int64) error {
-	return nil
-}
-func (h *deltaHost) PhysicalAliases(machine string) []string { return []string{machine} }
-func (h *deltaHost) SameMachine(a, b string) bool            { return a == b }
-func (h *deltaHost) Shadows(context.Context) func(string, string) bool {
-	return func(string, string) bool { return false }
+func (h *deltaHost) opts(extra ...Option) []Option {
+	all := make([]Option, 0, 4+len(extra))
+	all = append(all,
+		WithAvailability(
+			func(context.Context, string, string) error { return nil },
+			func(_ context.Context, _, sid string) bool {
+				h.mu.Lock()
+				defer h.mu.Unlock()
+				c, ok := h.sessions[sid]
+				return ok && c.Assistant && c.PaneID == "" && !c.IsDeleted()
+			},
+			func(context.Context) func(string, string) bool { return func(string, string) bool { return false } },
+		),
+		WithFleetSessions(
+			func(_ context.Context, _, sid string) (proto.Session, bool) {
+				h.mu.Lock()
+				defer h.mu.Unlock()
+				c, ok := h.sessions[sid]
+				return c, ok
+			},
+			func(_ context.Context, _ string) ([]proto.Session, bool) {
+				h.mu.Lock()
+				defer h.mu.Unlock()
+				list := make([]proto.Session, 0, len(h.sessions))
+				for _, c := range h.sessions {
+					list = append(list, c)
+				}
+				return list, true
+			},
+		),
+		WithLogicalHistory(
+			func(context.Context, string, string) (*db.LogicalConversation, error) { return nil, nil },
+			func(context.Context, string, string, string, string, int, int64) error { return nil },
+		),
+		WithMachineIdentity(
+			func(machine string) []string { return []string{machine} },
+			func(a, b string) bool { return a == b },
+		),
+	)
+	return append(all, extra...)
 }
 
 func (h *deltaHost) setSession(c proto.Session) {
@@ -186,7 +194,7 @@ func newDeltaFixture(t *testing.T) (*Component, *deltaHost, *deltaNode, *pageSto
 	host := &deltaHost{FakeBase: base, sessions: map[string]proto.Session{}}
 	node := &deltaNode{}
 	base.HandleCalls(node.answer)
-	return New(host), host, node, st
+	return New(host, host.opts()...), host, node, st
 }
 
 func deltaItems(n int) []proto.Item {

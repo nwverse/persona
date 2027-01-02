@@ -20,12 +20,6 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(dbtest.Main(m)) }
 
-type highlightHost struct{ fakeHost }
-
-func (highlightHost) ListedSession(context.Context, string, string) (proto.Session, bool) {
-	return proto.Session{Rev: 100}, true
-}
-
 func TestDurableHighlightsLongConversation(t *testing.T) {
 	dsn := os.Getenv(dbtest.Env)
 	if dsn == "" {
@@ -37,9 +31,12 @@ func TestDurableHighlightsLongConversation(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(store.Close)
-	host := highlightHost{fakeHost{platformtest.NewBase(t)}}
+	host := fakeHost{platformtest.NewBase(t)}
 	host.SetStore(store)
-	c := New(host)
+	c := New(host, append(fakeHostOpts(), WithFleetSessions(
+		func(context.Context, string, string) (proto.Session, bool) { return proto.Session{Rev: 100}, true },
+		nil,
+	))...)
 
 	// A decision spans the old 5,000-row page boundary. The star belongs to
 	// a large unrelated result, and a wake ends the turn before another star.
