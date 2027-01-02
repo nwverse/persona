@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -32,6 +33,8 @@ type op struct {
 
 // fakeHost answers from its fields and records every call it takes, in order.
 type fakeHost struct {
+	platformtest.FakeBase
+
 	mu  sync.Mutex
 	ops []op
 
@@ -45,6 +48,14 @@ type fakeHost struct {
 	turns     map[string][]proto.Item // "machine/session" -> the latest turn's items
 	full      map[string]proto.Item   // "session/item" -> what session.item answers
 	callErr   error                   // what every node call fails with
+}
+
+func (h *fakeHost) component(book *Book) *Component {
+	return New(h, book,
+		WithRouting(h.Reporting, h.MainConversation),
+		WithMachines(h.SameMachine, h.MachineHome),
+		WithTransfer(h.ReadFile, h.UploadFile, h.LastTurnItems),
+	)
 }
 
 func (h *fakeHost) record(o op) {
@@ -312,7 +323,7 @@ func TestReceiverIsWhoHearsOfTheTask(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &fakeHost{reporting: tc.reporting, main: tc.main}
-			same(t, "receiver", New(h, &Book{}).Receiver(t.Context(), tc.task), tc.want)
+			same(t, "receiver", h.component(&Book{}).Receiver(t.Context(), tc.task), tc.want)
 			same(t, "host calls", h.take(), tc.ops)
 		})
 	}
@@ -323,7 +334,7 @@ func TestDeliverCopiesWhatTheReplyNames(t *testing.T) {
 	h := &fakeHost{homes: map[string]string{"box": "/home/me"},
 		files: map[string][]byte{"box:/home/me/a.md": a, "box:/abs/b.png": b, "box:/abs/c.md": c}}
 	book := &Book{}
-	tf := New(h, book)
+	tf := h.component(book)
 	task := NewTask("todo_1", "conv1", "", false)
 
 	// The copy outlives the caller: a context that has ended still copies, bounded by its own 90 seconds.
@@ -371,7 +382,7 @@ func TestDeliverCopiesNothingWhereTheFilesAlreadyAre(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &fakeHost{computers: map[string]string{"box-alias": "box"}, homes: map[string]string{"box": "/home/me"},
 				files: map[string][]byte{"box:/home/me/a.md": []byte("a")}}
-			got := New(h, &Book{}).Deliver(t.Context(), NewTask("todo_1", "conv1", "", false), tc.from, tc.to,
+			got := h.component(&Book{}).Deliver(t.Context(), NewTask("todo_1", "conv1", "", false), tc.from, tc.to,
 				"file: ~/a.md\nfile: /tmp/b.md\n")
 			same(t, "files", got, []File{{Name: "a.md", Path: "~/a.md"}, {Name: "b.md", Path: "/tmp/b.md"}})
 			same(t, "host calls", h.take(), tc.ops)
@@ -384,7 +395,7 @@ func TestDeliverSaysWhyAFileDidNotCome(t *testing.T) {
 	h := &fakeHost{files: map[string][]byte{"box:/a.md": data, "box:/b.md": data},
 		uploadErr: map[string]error{proto.UploadDestFile: errors.New("disk full")}}
 	book := &Book{}
-	tf := New(h, book)
+	tf := h.component(book)
 	task := NewTask("todo_1", "conv1", "", false)
 
 	// No home known: a path is read as the reply wrote it.
@@ -416,7 +427,7 @@ func TestDeliverToAnOldNodePastesIntoTheTerminal(t *testing.T) {
 	data := []byte("a")
 	h := &fakeHost{files: map[string][]byte{"box:/a.md": data},
 		uploadErr: map[string]error{proto.UploadDestFile: errors.New(`Unknown upload destination "file"`)}}
-	got := New(h, &Book{}).Deliver(t.Context(), NewTask("todo_1", "conv1", "", false), "box", "server", "file: /a.md")
+	got := h.component(&Book{}).Deliver(t.Context(), NewTask("todo_1", "conv1", "", false), "box", "server", "file: /a.md")
 	same(t, "files", got, []File{{Name: "n-a.md", Path: "/a.md", Local: "/up/terminal/n-a.md", Size: 1}})
 	same(t, "host calls", h.take(), []op{
 		{Kind: "same", Args: []string{"box", "server"}}, {Kind: "home", Machine: "box"},
@@ -431,7 +442,7 @@ func TestDeliverKeepsToTheSizeLimits(t *testing.T) {
 	big := make([]byte, taskFileMostBytes+1)
 	most := big[:taskFileMostBytes] // one file at the limit, read three times
 	h := &fakeHost{files: map[string][]byte{"box:/big": big, "box:/one": most, "box:/two": most, "box:/three": most}}
-	got := New(h, &Book{}).Deliver(t.Context(), NewTask("todo_1", "conv1", "", false), "box", "server",
+	got := h.component(&Book{}).Deliver(t.Context(), NewTask("todo_1", "conv1", "", false), "box", "server",
 		"file: /big\nfile: /one\nfile: /two\nfile: /three\n")
 	over := fmt.Sprintf("over %d MB", taskFilesMostBytes>>20)
 	same(t, "files", got, []File{
@@ -454,7 +465,7 @@ func TestDeliverKeepsToTheSizeLimits(t *testing.T) {
 	rest := make([]byte, taskFilesMostBytes-taskFileMostBytes)
 	h = &fakeHost{files: map[string][]byte{"box:/one": most, "box:/two": most, "box:/rest": rest},
 		nameErr: map[string]error{"n-one": errors.New("disk full")}}
-	got = New(h, &Book{}).Deliver(t.Context(), NewTask("todo_1", "conv1", "", false), "box", "server",
+	got = h.component(&Book{}).Deliver(t.Context(), NewTask("todo_1", "conv1", "", false), "box", "server",
 		"file: /one\nfile: /two\nfile: /rest\n")
 	same(t, "files after a failed upload", got, []File{
 		{Name: "one", Path: "/one", Error: "disk full"},
@@ -554,7 +565,7 @@ func TestLastTurnAnswer(t *testing.T) {
 			{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: " cut ", FullSize: 4000}},
 		"box/s2": {{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: " short answer "}},
 	}, full: map[string]proto.Item{"s1/a1": {ID: "a1", Text: "the whole answer"}}}
-	tf := New(h, &Book{})
+	tf := h.component(&Book{})
 	same(t, "a cut answer", tf.LastTurnAnswer(t.Context(), "box", "s1"), "the whole answer")
 	same(t, "host calls of a cut answer", h.take(), []op{{Kind: "items", Machine: "box", Args: []string{"s1"}},
 		{Kind: "call", Machine: "box", Args: []string{"session.item"}, Params: map[string]any{"session_id": "s1", "item_id": "a1"},

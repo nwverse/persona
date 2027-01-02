@@ -123,6 +123,9 @@ type Book struct {
 
 // Now is task id's files, oldest first.
 func (b *Book) Now(id string) []File {
+	if b == nil {
+		return nil
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return append([]File(nil), b.files[id]...)
@@ -133,6 +136,9 @@ func (b *Book) Now(id string) []File {
 func (b *Book) Keep(id string, files []File) []File {
 	if id == "" || len(files) == 0 {
 		return b.Now(id)
+	}
+	if b == nil {
+		return append([]File(nil), files...)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -176,11 +182,11 @@ func (c *Component) Receiver(ctx context.Context, t Task) string {
 	if t.supervisor != "" {
 		return t.supervisor
 	}
-	if c.host.Reporting(ctx, t.origin) {
+	if c.reporting(ctx, t.origin) {
 		return t.origin
 	}
 	if t.quiet {
-		if main := c.host.MainConversation(ctx); main != "" {
+		if main := c.mainConversation(ctx); main != "" {
 			return main
 		}
 	}
@@ -193,24 +199,24 @@ func (c *Component) Receiver(ctx context.Context, t Task) string {
 func (c *Component) Deliver(ctx context.Context, t Task, from, to, reply string) []File {
 	paths := Paths(reply)
 	if len(paths) == 0 {
-		return c.book.Now(t.id)
+		return c.bookNow(t.id)
 	}
-	return c.book.Keep(t.id, c.copyTaskFiles(ctx, t, from, to, paths))
+	return c.bookKeep(t.id, c.copyTaskFiles(ctx, t, from, to, paths))
 }
 
 // copyTaskFiles copies paths (on from, the Agent's computer) to to (the conversation's), skipping the ones the task
 // already handed over. Empty from or to, or one computer for both, copies nothing: those files are already where the
 // conversation is.
 func (c *Component) copyTaskFiles(ctx context.Context, t Task, from, to string, paths []string) []File {
-	prior := c.book.Now(t.id)
+	prior := c.bookNow(t.id)
 	done := map[string]bool{}
 	for _, f := range prior {
 		if f.Error == "" { // a failed entry is tried again when a later turn names the file
 			done[f.Path] = true
 		}
 	}
-	same := from == "" || to == "" || c.host.SameMachine(from, to)
-	home := c.host.MachineHome(from)
+	same := from == "" || to == "" || c.sameMachine(from, to)
+	home := c.machineHome(from)
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
 	defer cancel()
 	var out []File
@@ -228,7 +234,7 @@ func (c *Component) copyTaskFiles(ctx context.Context, t Task, from, to string, 
 		if home != "" {
 			src = proto.ExpandHome(p, home)
 		}
-		name, data, err := c.host.ReadFile(cctx, from, src)
+		name, data, err := c.readFile(cctx, from, src)
 		if err != nil {
 			f.Error = err.Error()
 			out = append(out, f)
@@ -240,10 +246,10 @@ func (c *Component) copyTaskFiles(ctx context.Context, t Task, from, to string, 
 			continue
 		}
 		total += int64(len(data))
-		at, err := c.host.UploadFile(cctx, to, name, data, proto.UploadDestFile)
+		at, err := c.uploadFile(cctx, to, name, data, proto.UploadDestFile)
 		if err != nil && oldNodeUpload(err) {
 			// A node from before dest=file: a terminal paste is what it knows, and swept after 7 days.
-			at, err = c.host.UploadFile(cctx, to, name, data, proto.UploadDestTerminal)
+			at, err = c.uploadFile(cctx, to, name, data, proto.UploadDestTerminal)
 		}
 		if err != nil {
 			f.Error = err.Error()
@@ -252,7 +258,7 @@ func (c *Component) copyTaskFiles(ctx context.Context, t Task, from, to string, 
 		}
 		f.Name, f.Local, f.Size = name, at, int64(len(data))
 		out = append(out, f)
-		c.host.Logf("task %s: file %s copied from %s to %s", t.id, src, from, at)
+		c.logf("task %s: file %s copied from %s to %s", t.id, src, from, at)
 	}
 	return out
 }
@@ -298,7 +304,7 @@ func (c *Component) AnswerWhole(ctx context.Context, machine, sid string, items 
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	var full proto.Item
-	if err := c.host.Call(cctx, machine, "session.item", map[string]any{"session_id": sid, "item_id": id}, &full); err != nil ||
+	if err := c.call(cctx, machine, "session.item", map[string]any{"session_id": sid, "item_id": id}, &full); err != nil ||
 		full.FullSize > 0 || strings.TrimSpace(full.Text) == "" || full.ID != "" && full.ID != id {
 		return text, false
 	}
@@ -307,7 +313,7 @@ func (c *Component) AnswerWhole(ctx context.Context, machine, sid string, items 
 
 // LastTurnAnswer is the latest turn's answer whole (lastTurn with the paged tail read again).
 func (c *Component) LastTurnAnswer(ctx context.Context, machine, sid string) string {
-	items, ok := c.host.LastTurnItems(ctx, machine, sid)
+	items, ok := c.lastTurnItems(ctx, machine, sid)
 	if !ok {
 		return ""
 	}

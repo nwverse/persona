@@ -57,7 +57,7 @@ healthtell            6    # embeds platform.Base
 durablehistory        0    # embeds platform.Base, platform.Routes
 pageroutine           0    # embeds platform.Base, platform.SessionLookup
 secretfill            0    # embeds platform.Base
-task/taskfiles        9    # embeds nothing
+task/taskfiles        0    # embeds platform.Base
 infoaccess            9    # embeds nothing
 kbtools               0    # embeds platform.Base
 ownerwords/progress   8    # embeds triage.Host
