@@ -146,6 +146,51 @@ func TestQueuedRelayRunsWhereADirectOneDoes(t *testing.T) {
 	}
 }
 
+// A message whose origin the queue does not know runs on the segment, never on the pin: one that a manager from before the
+// pin was asked for here left waiting, which may be a relay or name its launcher, and one sent without a launcher resolved for it.
+func TestQueuedMessageOfUnknownOriginStaysOnTheSegment(t *testing.T) {
+	pin := assistantwire.ModelDirectionPin{DirectionID: "chat", Provider: "launcher.claude-work", Model: "claude-pinned", Effort: "high"}
+	codexPin := assistantwire.ModelDirectionPin{DirectionID: "chat", Provider: "launcher.codex-work", Model: "gpt-pinned"}
+	for name, tc := range map[string]struct {
+		launcher, engine string // the active segment's
+		pin              assistantwire.ModelDirectionPin
+		first            bool
+		older            string // the row an older manager left, as it wrote it
+		want             string
+	}{
+		"an older manager's message": {launcher: "claude", engine: "claude", pin: pin, want: "claude",
+			older: `{"method":"assistant.send","params":{"text":"kept","client_msg_id":"kept","launcher":"claude","model":"","permission_mode":"acceptEdits"}}`},
+		"an older manager's relay": {launcher: "claude", engine: "claude", pin: pin, first: true, want: "claude",
+			older: `{"method":"assistant.send","params":{"text":"kept","client_msg_id":"kept","once_id":"kept","message_source":{"kind":"conversation"}}}`},
+		"an older manager's named model": {launcher: "codex", engine: "codex", pin: codexPin, want: "codex",
+			older: `{"method":"assistant.send","params":{"text":"kept","client_msg_id":"kept","launcher":"codex","model":"gpt-named"}}`},
+		"an older manager's, the segment's launcher deleted": {launcher: "gw", engine: "claude", pin: pin, want: "claude", // the default
+			older: `{"method":"assistant.send","params":{"text":"kept","client_msg_id":"kept","launcher":"gw"}}`},
+		"no launcher resolved for it": {launcher: "claude", engine: "claude", pin: pin, want: "claude"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newQueuedPinRig(t, tc.launcher, tc.engine, "", tc.pin, false, tc.first)
+			if tc.older != "" {
+				must(t, r.mem.EnqueueConversationInput(t.Context(), "server", "chat", "kept", 2, json.RawMessage(tc.older)))
+				r.start() // the manager that came after
+			} else {
+				r.waits(t, "earlier")
+				var reply struct{ Queued bool }
+				must(t, r.Call(t.Context(), "server", assistant.DeviceAssistantSend, map[string]any{"session_id": "chat", "text": "kept", "client_msg_id": "kept"}, &reply))
+				if !reply.Queued {
+					t.Fatal("the message did not wait in the queue")
+				}
+			}
+			startServiceLoops(t, r.relayRig)
+			r.settle(t, "the message leaves the queue", func() bool { return r.sentAs("kept") != nil })
+			p := r.sentAs("kept")
+			if model, _ := p["model"].(string); p["launcher"] != tc.want || model != "" || p["session_id"] != "active" {
+				t.Fatalf("it runs on %v with model %q in %v, want %s with its own in the active segment", p["launcher"], model, p["session_id"], tc.want)
+			}
+		})
+	}
+}
+
 // The wake for a reaction takes its launcher as a relayed message does, also from the queue.
 func TestQueuedReactionWakeStaysOnTheSegment(t *testing.T) {
 	r := newQueuedPinRig(t, "claude", "claude", "", assistantwire.ModelDirectionPin{DirectionID: "chat", Provider: "launcher.claude-work", Model: "claude-pinned"}, false, true)

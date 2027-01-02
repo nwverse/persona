@@ -1379,9 +1379,14 @@ func (sw *Component) DrainLogicalInput(ctx context.Context, st LogicalSwitchStor
 		// computer would refuse the message (missing_generation). That one input goes to the segment's launcher.
 		var pin models.ModelPick
 		unwritten := hasHandoff && proto.AssistantEngineKind(a.Engine) == "codex"
-		// A relayed message stays on the segment like one relayed directly, unless the segment's launcher was deleted.
-		stays := queued.Relayed && !sw.models.Models().RelayedAsTyped(ctx, a.Launcher)
-		if !unwritten && !stays && queued.Params[models.NamedModelParam] == nil {
+		// The pin is for a message known to name no launcher or model, not for one that says nothing of it: an older manager
+		// queued it, or no launcher was resolved for it. A relayed one stays on the segment like one relayed directly,
+		// unless the segment's launcher was deleted.
+		named, known := queued.Params[models.NamedModelParam].(bool)
+		if queued.Relayed {
+			known = sw.models.Models().RelayedAsTyped(ctx, a.Launcher)
+		}
+		if !unwritten && known && !named {
 			pin, _ = convswitch.LogicalLeadPin(ctx, sw.models.Models(), c.MachineID, c.SessionID, a, sw.models.SegmentEngine)
 		}
 		if sw.models.Models().QueuedSegmentSend(ctx, purpose, c.MachineID, c.SessionID, a.MachineID, pick, pin, a.Engine, a.PermissionMode, follows, queued.Params, sw.models.SegmentEngine(ctx, a.MachineID)) {

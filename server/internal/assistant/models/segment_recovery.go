@@ -310,8 +310,9 @@ func (c *Component) followedInstead(ctx context.Context, t segmentTurn, args i18
 
 type recoveryWaitedKey struct{}
 
-// NamedModelParam marks a switched conversation's message that names its own launcher or model. In the switch queue that looks
-// like what was resolved for it, and a direction pin must not take its place. The manager's own: no computer is sent it.
+// NamedModelParam says whether a switched conversation's message names its own launcher or model. In the switch queue that
+// looks like what was resolved for it, and a direction pin must not take its place. A queued message without it has an origin
+// nobody recorded: an older manager's, or one no launcher was resolved for. The manager's own: no computer is sent it.
 const NamedModelParam = "model_named"
 
 // QueuedSegmentSend finishes p, a queued message, for the active segment of switched conversation sid that takes it. What

@@ -1345,12 +1345,16 @@ func TestLogicalInputIdentityDoesNotIncludeAutomaticRole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := marshalLogicalInput(models.WithRelayedSend(t.Context()), DeviceSessionSend, map[string]any{"text": "same content", "client_msg_id": "same-id", "supervision_instructions": "new role"})
+	second, err := marshalLogicalInput(models.WithRelayedSend(t.Context()), DeviceSessionSend, map[string]any{"text": "same content", "client_msg_id": "same-id", "supervision_instructions": "new role", models.NamedModelParam: false})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(first) != string(second) || strings.Contains(string(first), "role") {
 		t.Fatalf("automatic policy retained in input identity: %s / %s", first, second)
+	}
+	// Receipts an older manager wrote must still match, and the other way round.
+	if want := `{"method":"session.send","params":{"client_msg_id":"same-id","text":"same content"}}`; string(first) != want {
+		t.Fatalf("input identity is %s, was %s", first, want)
 	}
 }
 

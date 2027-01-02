@@ -43,6 +43,7 @@ func TestCanonicalizeLogicalInputParams(t *testing.T) {
 		{"agy_mode": "teamwork"},
 		{"lang": "ja"},
 		{models.NamedModelParam: true},
+		{models.NamedModelParam: false},
 	} {
 		attempt := maps.Clone(input)
 		maps.Copy(attempt, policy)

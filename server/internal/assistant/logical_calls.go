@@ -685,9 +685,7 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 	askedModel, _ := p["model"].(string)
 	askedModel = strings.TrimSpace(askedModel)
 	named := askedLauncher != "" || askedModel != "" || inherited
-	if delete(p, models.NamedModelParam); named {
-		p[models.NamedModelParam] = true // the switch queue can't tell it from what is resolved below
-	}
+	p[models.NamedModelParam] = named // the switch queue can't tell it from what is resolved below
 	if a.Ordinal == 1 && a.SessionID == c.SessionID && a.MachineID == c.MachineID {
 		return false, nil
 	}
