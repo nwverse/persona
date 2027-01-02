@@ -13,14 +13,9 @@ import (
 )
 
 // quotaHost answers only what the quota asks.
-type quotaHost struct {
-	Host
-	store Settings
-}
+type quotaHost struct{ Host }
 
-func (h quotaHost) ReviewSettings() Settings                { return h.store }
-func (h quotaHost) Now() time.Time                          { return time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC) }
-func (h quotaHost) Location(context.Context) *time.Location { return time.UTC }
+func (quotaHost) Location(context.Context) *time.Location { return time.UTC }
 
 // The day's reviews of a direction count for it whoever asks: x handed its direction to y and leads another.
 func TestReviewQuotaIsTheDirections(t *testing.T) {
@@ -41,7 +36,8 @@ func TestReviewQuotaIsTheDirections(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	p := NewClient(quotaHost{store: store})
+	p := NewClient(quotaHost{}, WithCollaborators(func() Settings { return store }, nil, nil, nil, nil),
+		WithClock(func() time.Time { return time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC) }))
 	asked := func(lead string, want int) {
 		t.Helper()
 		got, err := p.reserveReview(t.Context(), assistantwire.SecondOpinionDirectionID(lead), "", nil, func() bool { return true })

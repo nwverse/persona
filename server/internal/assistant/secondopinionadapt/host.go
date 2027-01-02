@@ -18,12 +18,10 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/ai"
-	"github.com/nwverse/persona/server/internal/assistant/isolatedreview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -51,18 +49,11 @@ type Settings interface {
 }
 
 type Host interface {
-	ReviewSettings() Settings
-	ResolveReviewPlan(ctx context.Context) (assistantwire.ModelBinding, ai.Config, string, error)
-	AIClient(cfg ai.Config) *ai.Client
-	Fleet() isolatedreview.Fleet
 	Location(ctx context.Context) *time.Location
 	LoadPlan(ctx context.Context, id assistantwire.PlanID, scope *ReviewScope) (assistantwire.SecondOpinionPlanInput, bool, error)
 	LoadDecision(ctx context.Context, id wireids.TodoID, scope *ReviewScope) (assistantwire.SecondOpinionDecisionInput, bool, error)
 	SessionWorktree(ctx context.Context, machine wireids.MachineID, session wireids.SessionID) (assistantwire.SecondOpinionSessionWorktree, bool)
-	GitIdentity(ctx context.Context, machine wireids.MachineID, cwd string) (proto.RepositoryIdentity, error)
-	ReadTrackedFiles(ctx context.Context, machine wireids.MachineID, params proto.WorktreeReadTrackedParams) (proto.WorktreeReadTrackedResult, error)
 	RecordWorkEvent(ctx context.Context, e db.WorkEvent)
-	Now() time.Time
 }
 
 type cacheEntry struct {
@@ -84,20 +75,29 @@ type Client struct {
 	extensions func() any
 	language   func(context.Context) i18n.Lang
 	host       Host
+	deps       collaborators
 	mu         sync.Mutex
 }
 
-func NewClient(host Host) *Client { return &Client{host: host} }
+func NewClient(host Host, opts ...Option) *Client {
+	c := &Client{host: host}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
 
 func (p *Client) setting(ctx context.Context, key string, dst any) (bool, error) {
-	store := p.host.ReviewSettings()
+	store := p.reviewSettings()
 	if store == nil {
 		return false, reviewUnavailable
 	}
 	return store.Setting(ctx, settingKey(ctx, key), dst)
 }
 func (p *Client) putSetting(ctx context.Context, key string, value any) error {
-	store := p.host.ReviewSettings()
+	store := p.reviewSettings()
 	if store == nil {
 		return reviewUnavailable
 	}
@@ -121,8 +121,8 @@ func ClassifyDecisionAcceptAction(option, response, recommend string, hasAnswers
 }
 
 func (p *Client) now() time.Time {
-	if p != nil && p.host != nil {
-		if t := p.host.Now(); !t.IsZero() {
+	if p != nil && p.deps.nowFn != nil {
+		if t := p.deps.nowFn(); !t.IsZero() {
 			return t
 		}
 	}
@@ -150,7 +150,7 @@ func (p *Client) directModel(ctx context.Context) (reviewModel, bool) {
 	if p == nil || p.host == nil {
 		return reviewModel{}, false
 	}
-	binding, cfg, fingerprint, err := p.host.ResolveReviewPlan(ctx)
+	binding, cfg, fingerprint, err := p.resolveReviewPlan(ctx)
 	return reviewModel{binding, cfg, fingerprint}, err == nil && binding.Provider != "" && cfg.RunLauncher == "" && cfg.Configured()
 }
 

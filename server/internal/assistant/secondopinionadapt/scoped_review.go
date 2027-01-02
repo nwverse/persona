@@ -30,18 +30,14 @@ const (
 	reviewReplyBytes = 128 << 10
 )
 
-type pendingMachines interface {
-	PendingMachineIDs(context.Context) ([]string, error)
-}
-
 type reviewFleet struct {
 	ports.Devices
-	pendingMachines
+	PendingMachines
 }
 
-func ReviewFleet(devices ports.Devices, trust pendingMachines) isolatedreview.Fleet {
+func ReviewFleet(devices ports.Devices, trust PendingMachines) isolatedreview.Fleet {
 	if trust == nil {
-		trust, _ = devices.(pendingMachines)
+		trust, _ = devices.(PendingMachines)
 	}
 	if devices == nil || trust == nil {
 		return nil
@@ -171,16 +167,20 @@ func (p *Client) runModel(ctx context.Context, scope *ReviewScope, target review
 	var empty wire.ReviewRunResult
 	current := scope.current
 	binding, cfg := model.binding, model.cfg
+	modelsComp := p.reviewModels()
+	if modelsComp == nil {
+		return empty, reviewUnavailable
+	}
 	result, err := p.reserveReview(ctx, target.direction, binding.Provider, allowed, current)
 	if err != nil {
 		return empty, err
 	}
-	reviewer := isolatedreview.NewAPIReviewer(p.host.Fleet(), func(context.Context) (ai.Config, error) {
+	reviewer := isolatedreview.NewAPIReviewer(p.fleet(), func(context.Context) (ai.Config, error) {
 		if !current() {
 			return ai.Config{}, reviewDenied
 		}
 		return cfg, nil
-	}, p.host.AIClient)
+	}, modelsComp.AiClient)
 	reply, err := reviewer.Review(ctx, assistantwire.IsolatedReviewRequest{
 		System: request.Instructions, User: target.document, BoundOutput: true,
 		// An unknown model limit (common behind relays) keeps the extension's budget; only a reported smaller
@@ -223,7 +223,7 @@ func (p *Client) reviewBudgetLocked(ctx context.Context, direction assistantwire
 		budget.policy = defaultPolicy()
 	}
 	// A direction's reviews of the day are counted under the id it keeps, whoever leads it (#52733).
-	ids, err := supervisionstore.ReadIdentities(ctx, p.host.ReviewSettings())
+	ids, err := supervisionstore.ReadIdentities(ctx, p.reviewSettings())
 	if err != nil {
 		return budget, reviewUnavailable
 	}

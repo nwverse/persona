@@ -11,6 +11,8 @@
   "unsupported": "这台服务器现在不能这样操作",
   "not_found": "{name} 找不到这台服务器",
   "not_signed_in": "{name} 没有登录，请检查这个扩展的设置",
+  "not_configured": "{name} 还没有设置，请在这个扩展的设置里填写",
+  "problem_reason": "{error}（{reason}）",
   "invalid_state": "服务器当前的状态不能这样操作",
   "rate_limited": "对 {name} 的请求太频繁，请稍后再试",
   "capacity": "{name} 现在没有足够的容量，请稍后再试",
