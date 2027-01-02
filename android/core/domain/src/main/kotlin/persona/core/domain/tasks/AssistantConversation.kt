@@ -41,6 +41,9 @@ data class AssistantConversation(
         ): AssistantConversation {
             val quiet = mutableSetOf<String>()
             val hints = mutableSetOf<String>()
+            val refused = mutableSetOf<String>()
+            val refusedQuietRoundOf = mutableMapOf<String, String>()
+            val refusedRoundOf = mutableMapOf<String, String>()
             val quietRoundOf = mutableMapOf<String, String>()
             val quietRounds = mutableMapOf<String, MutableList<Item>>()
             var quietRound: String? = null
@@ -90,6 +93,7 @@ data class AssistantConversation(
                     inOwnerExchange = true
                     absorbedRound = null
                 }
+                var refusedItem = false
                 if (item.kind == "text" && item.role == "user") {
                     val injected = item.injected
                     val metadata = sourceMetadata(item.text.orEmpty())
@@ -105,9 +109,12 @@ data class AssistantConversation(
                     if (systemHint) hints += item.id
                     else if (refusedSystemNotice) {
                         // Keep Persona action refusals visible once in the main conversation (matching Web and
-                        // Android Agent chat) without breaking the surrounding owner exchange.
-                        round = null
-                        quietRound = null
+                        // Android Agent chat) without breaking the surrounding owner exchange or detaching
+                        // subsequent background work from its active round.
+                        refusedItem = true
+                        refused += item.id
+                        quietRound?.let { refusedQuietRoundOf[item.id] = it }
+                        round?.let { refusedRoundOf[item.id] = it }
                     } else {
                         if (!ownInput) {
                             if (ownerReplyCandidate) ownerAwaitingReply = false
@@ -165,8 +172,10 @@ data class AssistantConversation(
                     quietRound = null
                     round = null
                 }
-                quietRound?.let { id -> quietRoundOf[item.id] = id; quietRounds.getValue(id) += item }
-                round?.let { id -> roundOf[item.id] = id; rounds.getValue(id).second += item }
+                if (!refusedItem) {
+                    quietRound?.let { id -> quietRoundOf[item.id] = id; quietRounds.getValue(id) += item }
+                    round?.let { id -> roundOf[item.id] = id; rounds.getValue(id).second += item }
+                }
                 // An upstream refusal (#2528) is the user's to see in Persona's chats too, as on the web.
                 // A silent model_switch notice (#26575) stays until ModelChanges.markReplyModels folds it onto the next reply.
                 if ((item.role == "system" || item.kind == "notice" || item.kind == "recap") &&
@@ -203,14 +212,18 @@ data class AssistantConversation(
                         line is ChatLine.Work && line.live && (
                             (line.id == persona.core.domain.lines.LiveWorkId && quietRound == id) ||
                                 quietRoundOf[line.id.removePrefix("w-")] == id ||
-                                line.steps.any { quietRoundOf[it.originalId()] == id }
+                                line.steps.any { quietRoundOf[it.originalId()] == id } ||
+                                (line.steps.isEmpty() && refusedQuietRoundOf[line.id.removePrefix("w-")] == id)
                             )
                     }
                     if (id !in answeredAbsorbedRounds && !supervisionVisible(ordered, results, live)) ordered.mapTo(quiet) { it.id }
                 }
             }
             val quietGroups = lines.filterIsInstance<ChatLine.Work>().filter { line ->
-                line.id.removePrefix("w-") in quiet || line.steps.any { it.originalId() in quiet }
+                val originId = line.id.removePrefix("w-")
+                originId in quiet ||
+                    line.steps.any { it.originalId() in quiet } ||
+                    (line.steps.isEmpty() && refusedQuietRoundOf[originId] in quiet)
             }.mapTo(mutableSetOf()) { it.id }
             if (quietRound != null && quietRound in quiet) quietGroups += persona.core.domain.lines.LiveWorkId
             val record = mutableListOf<ChatLine>()
@@ -245,7 +258,7 @@ data class AssistantConversation(
             if (rounds.isEmpty() && !hasUnifiedServerFolds) return AssistantConversation(visible, record)
             val activities = mutableMapOf<String, SupervisionActivity>()
             val foreground = fold(visible, items, folding, roundOf, rounds, absorbedOwnerIdsByRound.keys, answeredAbsorbedRounds, liveRound = round,
-                activities = activities.takeIf { collaborationRoles })
+                refused = refused, refusedRoundOf = refusedRoundOf, activities = activities.takeIf { collaborationRoles })
             return AssistantConversation(foreground, record, activities)
         }
 
@@ -258,6 +271,7 @@ data class AssistantConversation(
             lines: List<ChatLine>, items: List<Item>, folding: BackgroundFolding, roundOf: Map<String, String>,
             rounds: Map<String, Pair<MessageSource, List<Item>>>, absorbedRounds: Set<String>,
             answeredAbsorbedRounds: Set<String>, liveRound: String?,
+            refused: Set<String>, refusedRoundOf: Map<String, String>,
             activities: MutableMap<String, SupervisionActivity>?,
         ): List<ChatLine> {
             val workRound = mutableMapOf<String, String>()
@@ -266,7 +280,12 @@ data class AssistantConversation(
                 is ChatLine.UserImages -> line.images.firstNotNullOfOrNull { roundOf[it.id] }
                 // Working with nothing of this run yet: the run belongs to the round the last input started.
                 is ChatLine.Work -> (if (line.id == persona.core.domain.lines.LiveWorkId) liveRound
-                    else roundOf[line.id.removePrefix("w-")] ?: line.steps.firstNotNullOfOrNull { roundOf[it.originalId()] })
+                    else {
+                        val originId = line.id.removePrefix("w-")
+                        roundOf[originId]
+                            ?: line.steps.firstNotNullOfOrNull { roundOf[it.originalId()] }
+                            ?: refusedRoundOf[originId]?.takeIf { line.steps.isEmpty() }
+                    })
                     ?.also { workRound[line.id] = it }
                 is ChatLine.Collaboration -> roundOf[line.call.use.id]
                 is ChatLine.Step -> workRound[line.groupId]
@@ -294,11 +313,14 @@ data class AssistantConversation(
                 val open: Boolean,
             )
 
+            fun keepsOutsideFold(line: ChatLine): Boolean =
+                line is ChatLine.Collaboration || (line is ChatLine.Row && line.id in refused)
+
             fun emitRoundBlock(block: FoldedBlock) {
                 val round = block.round ?: return
                 out += ChatLine.Extra(block.lineId, round)
                 if (block.open) out += block.members
-                else out += block.members.filterIsInstance<ChatLine.Collaboration>()
+                else out += block.members.filter(::keepsOutsideFold)
             }
 
             var groupBuffer = ArrayList<FoldedBlock>()
@@ -332,8 +354,8 @@ data class AssistantConversation(
                         }
                     }
                 } else {
-                    // Keep the rare role-activity collaboration rows visible under the summary.
-                    blocks.forEach { b -> out += b.members.filterIsInstance<ChatLine.Collaboration>() }
+                    // Keep the rare role-activity collaboration rows and Persona action refusals visible under the summary.
+                    blocks.forEach { b -> out += b.members.filter(::keepsOutsideFold) }
                 }
             }
 
@@ -503,7 +525,7 @@ data class AssistantConversation(
                         best?.value?.let { assessTimelineEntry(it, timelinePolicy).classId }
                     }
                 } else null
-                val record = members.filterNot { it is ChatLine.Collaboration }
+                val record = members.filterNot(::keepsOutsideFold)
                 val summary = if (live || source.kind == "reaction") null else backgroundSummary(ordered, results, source)
                 val round = BackgroundRound(lineId, source, live, open, record, summary, resolvedTimelineClass)
                 val resolvedCategory = category ?: BackgroundFoldCategories.NOTICE

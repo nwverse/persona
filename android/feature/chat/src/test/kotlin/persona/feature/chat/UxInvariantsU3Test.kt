@@ -157,6 +157,50 @@ class UxInvariantsU3Test {
         assertTrue("the refusal row is not an owner input", row.row.item?.item?.role == "system")
     }
 
+    @Test fun injectedActionRefusalStaysVisibleOnceWithoutDetachingBackgroundRound() {
+        val refusedText = "Persona stopped an action. Nothing ran."
+        val refused = Item(
+            id = "ref2#0", seq = 2, role = "user", kind = "text", text = refusedText, queued = true,
+            injected = Injected(kind = "system", state = "refused", line = refusedText),
+        )
+        assertFalse("an injected action refusal is never an owner bubble", isOwnMessage(refused))
+        val items = listOf(
+            Item(
+                id = "s1#0", seq = 1, role = "user", kind = "text", text = "Supervision check",
+                source = persona.core.contracts.MessageSource("supervision"),
+                injected = Injected(kind = "system", state = "supervise", line = "Supervision", level = "triage"),
+            ),
+            refused,
+            Item(
+                id = "t3#0", seq = 3, role = "assistant", kind = "tool_use", toolUseId = "call-finish",
+                toolName = "mcp__persona__supervision_finish",
+                toolInput = buildJsonObject { put("visibility", "silent") },
+            ),
+            Item("r4#0", seq = 4, role = "user", kind = "tool_result", toolUseId = "call-finish", text = """{"visibility":"silent"}"""),
+            Item("a5#0", seq = 5, role = "assistant", kind = "text", text = "Quiet background wrap-up."),
+        )
+        val lines = chatLines(items.map(::LineItem)).lines
+        val projected = AssistantConversation.project(
+            lines,
+            items,
+            folding = BackgroundFolding(rounds = true, unified = true),
+            inline = true,
+            supervisingConversation = true,
+        )
+        assertEquals("refused action notice appears exactly once in foreground",
+            1, projected.foreground.count { it.id == "ref2#0" })
+        assertTrue("refused action notice never enters background",
+            projected.background.none { it.id == "ref2#0" })
+        assertFalse("subsequent background reply stays folded in its supervision round",
+            projected.foreground.any { it.id == "a5#0" })
+        val folded = projected.foreground
+            .mapNotNull { (it as? ChatLine.Extra)?.payload as? persona.core.domain.tasks.BackgroundRound }
+            .single()
+        assertEquals("bg-s1#0", folded.id)
+        assertTrue("folded round keeps post-refusal reply", folded.lines.any { it.id == "a5#0" })
+        assertTrue("folded round excludes the visible refusal row", folded.lines.none { it.id == "ref2#0" })
+    }
+
     @Test fun supervisionFallbackBodyStripsRawSelfClosingAndPairedMarkersAndKeepsOwnerWords() {
         val raw = "Supervision from an older hub\n<persona-supervision level=\"triage\" />\nCheck the fictional task."
         assertNull("an older frame is not parsed as the structured supervision prompt", parseSupervisionPrompt(raw))

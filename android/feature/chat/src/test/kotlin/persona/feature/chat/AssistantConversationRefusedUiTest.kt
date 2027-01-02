@@ -84,4 +84,50 @@ class AssistantConversationRefusedUiTest {
         rule.onNodeWithText("Background tasks stopped").assertDoesNotExist()
         rule.onNodeWithText("Stopped.").assertIsDisplayed()
     }
+
+    @Test fun refusedMidFoldedSupervisionRoundRendersOnceWhilePostRefusalReplyStaysFolded() {
+        val refusedText = "Persona stopped an action. Nothing ran."
+        val hiddenReply = "Internal supervision summary after refusal."
+        val items = listOf(
+            Item("s1", 1, ts = "2026-11-10T08:50:00Z", role = "user", kind = "text", text = "Supervision",
+                source = MessageSource("supervision"),
+                injected = Injected("system", "supervise", line = "Supervision", level = "triage")),
+            Item("r2", 2, ts = "2026-11-10T08:50:05Z", role = "user", kind = "text", text = refusedText, queued = true,
+                injected = Injected("system", "refused", line = refusedText)),
+            Item("a3", 3, ts = "2026-11-10T08:50:08Z", role = "assistant", kind = "text", text = hiddenReply),
+        )
+        val projected = AssistantConversation.project(
+            chatLines(items.map(::LineItem)).lines,
+            items,
+            folding = BackgroundFolding(rounds = true, unified = true),
+            inline = true,
+            supervisingConversation = true,
+        )
+
+        rule.setContent {
+            PersonaTheme(darkTheme = false, reduceMotion = true, style = AppStyle.Glass) {
+                val context = LocalContext.current
+                val loader = remember { ImageLoader.Builder(context).build() }
+                Column(Modifier.width(400.dp)) {
+                    projected.foreground.forEach { line ->
+                        ChatLineContent(
+                            line,
+                            SessionKey("mac", "main"),
+                            loader,
+                            recordedDuration = null,
+                            onToggle = {},
+                            onFold = {},
+                            folding = emptySet(),
+                            foldErrors = emptyMap(),
+                            onFullText = {},
+                        )
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+        rule.onAllNodesWithText(refusedText).assertCountEquals(1)
+        rule.onNodeWithText(refusedText).assertIsDisplayed()
+        rule.onNodeWithText(hiddenReply).assertDoesNotExist()
+    }
 }
