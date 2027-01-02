@@ -26,6 +26,8 @@ const Usage = `  personad dr keygen --output <file> [--force] [--json]
                            decrypt and restore an archive into isolated temporary databases and verify watermarks
   personad dr promote --archive <file> (--key-file <file> | --passphrase-env <VAR>) [options]
                            restore an encrypted DR archive, bump epochs/terms, and activate quarantine safe mode
+  personad dr promote --in-place [--promote-pg] [options]
+                           promote an in-place warm-standby PostgreSQL database pair, bump epochs/terms, and activate quarantine safe mode
   personad dr uncertain list [--state <state>] [--promote-ref <ref>] [--limit N] [--json] [database options]
                            list uncertain side effects quarantined by DR promotion
   personad dr uncertain resolve --seq <N> --state confirmed_sent|discarded|reconciled [--note <text>] [options]
@@ -183,6 +185,8 @@ func runPromote(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	var asJSON bool
 	bindTargetFlags(fs, &opts.targetOpts)
 	fs.StringVar(&opts.archive, "archive", "", "encrypted PSDR0001 DR archive path")
+	fs.BoolVar(&opts.inPlace, "in-place", false, "promote local warm-standby databases in place without an archive")
+	fs.BoolVar(&opts.promotePG, "promote-pg", false, "promote a standby PostgreSQL instance out of recovery before DR fencing (--in-place only)")
 	fs.StringVar(&opts.key.keyFile, "key-file", "", "path to 32-byte DR decryption key file")
 	fs.StringVar(&opts.key.passphraseEnv, "passphrase-env", "", "environment variable holding DR decryption passphrase")
 	fs.StringVar(&opts.selfHubID, "self-hub-id", "", "hub_id to seed/bump in mesh_group if not already present")
@@ -199,17 +203,30 @@ func runPromote(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	finalizeTargetFlags(fs, &opts.targetOpts)
 	if fs.NArg() != 0 {
-		return clitext.UsageError("usage: personad dr promote --archive <file> (--key-file <file> | --passphrase-env <VAR>) [options]")
+		return clitext.UsageError("usage: personad dr promote (--archive <file> (--key-file <file> | --passphrase-env <VAR>) | --in-place [--promote-pg]) [options]")
 	}
 	if opts.databaseURL != "" && !opts.homeExplicit {
 		opts.home = ""
 	}
-	res, err := promoteArchive(ctx, opts)
+	var (
+		res promoteResult
+		err error
+	)
+	if opts.inPlace {
+		res, err = promoteInPlace(ctx, opts)
+	} else {
+		res, err = promoteArchive(ctx, opts)
+	}
 	if err != nil {
 		return redactCommandError(err, opts.targetOpts, opts.key)
 	}
 	if asJSON {
 		return writeJSONOut(stdout, res)
+	}
+	if res.Mode == promoteModeInPlace {
+		fmt.Fprintf(stdout, "promoted DR databases in place (promote_ref=%s, databases=%s, mesh_term=%d, bus_epoch=%d, unresolved_uncertain=%d, pg_promoted=%t, quarantine=active)\n",
+			res.PromoteRef, strings.Join(res.Databases, ","), res.Hub.MeshTerm, res.Hub.MaxBusEpoch, res.UnresolvedUncertain, res.PGPromoted)
+		return nil
 	}
 	fmt.Fprintf(stdout, "promoted DR archive %s (promote_ref=%s, databases=%s, mesh_term=%d, bus_epoch=%d, unresolved_uncertain=%d, quarantine=active)\n",
 		res.Archive, res.PromoteRef, strings.Join(res.Databases, ","), res.Hub.MeshTerm, res.Hub.MaxBusEpoch, res.UnresolvedUncertain)

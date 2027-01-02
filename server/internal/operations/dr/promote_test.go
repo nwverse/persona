@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/operations/backup"
@@ -629,4 +630,601 @@ func TestDRPromoteUncertainAndUnquarantineRealPG(t *testing.T) {
 func formatInt64(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+func TestDRPromoteInPlaceFlagValidationAndSecurity(t *testing.T) {
+	var out, errOut bytes.Buffer
+
+	keyPath := filepath.Join(t.TempDir(), "dr.key")
+	if _, err := generateKeyFile(keyPath, false); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PERSONA_DR_INPLACE_TEST_PASS", "test-passphrase")
+
+	// 1. Neither --archive nor --in-place.
+	err := Run(t.Context(), []string{"promote"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "--archive or --in-place") {
+		t.Fatalf("expected missing mode error, got %v", err)
+	}
+
+	// 2. --promote-pg without --in-place.
+	err = Run(t.Context(), []string{"promote", "--archive", "/nonexistent", "--key-file", keyPath, "--promote-pg"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "--promote-pg requires --in-place") {
+		t.Fatalf("expected --promote-pg requires --in-place error, got %v", err)
+	}
+
+	// 3. --in-place mutually exclusive with --archive, --key-file, --passphrase-env.
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "in-place with archive",
+			args: []string{"promote", "--in-place", "--archive", "/tmp/a.psdr"},
+			want: "--in-place cannot be combined with --archive",
+		},
+		{
+			name: "in-place with key-file",
+			args: []string{"promote", "--in-place", "--key-file", keyPath},
+			want: "--in-place cannot be combined with --key-file or --passphrase-env",
+		},
+		{
+			name: "in-place with passphrase-env",
+			args: []string{"promote", "--in-place", "--passphrase-env", "PERSONA_DR_INPLACE_TEST_PASS"},
+			want: "--in-place cannot be combined with --key-file or --passphrase-env",
+		},
+		{
+			name: "in-place conflicting TLS flags",
+			args: []string{"promote", "--in-place", "--promote-next-tls", "--tls-cert", "a", "--tls-key", "b"},
+			want: "--promote-next-tls",
+		},
+		{
+			name: "in-place unpaired tls-cert",
+			args: []string{"promote", "--in-place", "--tls-cert", "a"},
+			want: "--tls-cert and --tls-key",
+		},
+		{
+			name: "in-place promote-next-tls without home when database-url given",
+			args: []string{"promote", "--in-place", "--database-url", "postgres://127.0.0.1:5432/hub", "--promote-next-tls"},
+			want: "--home is required",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out.Reset()
+			errOut.Reset()
+			err := Run(t.Context(), tc.args, &out, &errOut)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("args=%v: got %v, want substring %q", tc.args, err, tc.want)
+			}
+		})
+	}
+
+	// 4. Symlink refusal under --home (root symlink and nested symlink under tls/).
+	realHome := t.TempDir()
+	symHome := filepath.Join(t.TempDir(), "sym-home")
+	if err := os.Symlink(realHome, symHome); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(t.Context(), []string{"promote", "--in-place", "--home", symHome, "--database-url", "postgres://127.0.0.1:5432/hub"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected root symlink refusal, got %v", err)
+	}
+
+	nestedHome := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(nestedHome, "tls"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	otherFile := filepath.Join(t.TempDir(), "outside.key")
+	if err := os.WriteFile(otherFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(otherFile, filepath.Join(nestedHome, "tls", "hub.key")); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(t.Context(), []string{"promote", "--in-place", "--home", nestedHome, "--database-url", "postgres://127.0.0.1:5432/hub"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected nested tls/hub.key symlink refusal, got %v", err)
+	}
+
+	// 5. Corrupt existing TLS keypair in --home is rejected before touching any database.
+	badTLSHome := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(badTLSHome, "tls"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	certA, _, _ := generateTestECDSACert(t, "cert-a")
+	_, keyB, _ := generateTestECDSACert(t, "key-b")
+	if err := os.WriteFile(filepath.Join(badTLSHome, "tls", "hub.crt"), certA, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badTLSHome, "tls", "hub.key"), keyB, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(t.Context(), []string{"promote", "--in-place", "--home", badTLSHome, "--database-url", "postgres://127.0.0.1:5432/hub"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "verify runtime TLS keypair") {
+		t.Fatalf("expected mismatched runtime TLS keypair refusal, got %v", err)
+	}
+
+	// 6. Running local hub configured in --home/hub.json is rejected before touching any database.
+	const tok = "local-running-hub-secret-tok"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/endpoints" && r.Header.Get("Authorization") == "Bearer "+tok {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"endpoints":[]}`))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	liveHome := t.TempDir()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	if err := os.WriteFile(filepath.Join(liveHome, "hub.json"), []byte(`{"listen":"`+addr+`","token":"`+tok+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(t.Context(), []string{"promote", "--in-place", "--home", liveHome, "--database-url", "postgres://127.0.0.1:5432/hub"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "still running") || strings.Contains(err.Error(), tok) {
+		t.Fatalf("expected running local hub refusal without leaking token, got %v", err)
+	}
+
+	// 7. Usage documents --in-place and --promote-pg.
+	out.Reset()
+	if err := Run(t.Context(), []string{"--help"}, &out, &errOut); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "personad dr promote --in-place") {
+		t.Fatalf("help missing in-place promote usage: %s", out.String())
+	}
+}
+
+func TestDRPromoteInPlaceSplitAndCombinedRealPG(t *testing.T) {
+	baseURL := os.Getenv("PERSONA_TEST_DATABASE_URL")
+	if baseURL == "" {
+		t.Skip("PERSONA_TEST_DATABASE_URL not set")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+
+	var rb [6]byte
+	if _, err := rand.Read(rb[:]); err != nil {
+		t.Fatal(err)
+	}
+	sfx := hex.EncodeToString(rb[:])
+
+	hubName := "pdr_ip_hub_" + sfx
+	mgrName := "pdr_ip_mgr_" + sfx
+	combName := "pdr_ip_comb_" + sfx
+	hubURL := replaceDBName(t, baseURL, hubName)
+	mgrURL := replaceDBName(t, baseURL, mgrName)
+	combURL := replaceDBName(t, baseURL, combName)
+
+	hubT, err := backup.MakeTarget("hub", hubURL, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgrT, err := backup.MakeTarget("manager", mgrURL, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	combT, err := backup.MakeTarget("hub", combURL, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, pair := range []struct {
+		t    backup.Target
+		name string
+	}{{hubT, hubName}, {mgrT, mgrName}, {combT, combName}} {
+		if err := backup.CreateDatabase(ctx, pair.t, pair.name); err != nil {
+			t.Fatal(err)
+		}
+		target, name := pair.t, pair.name
+		t.Cleanup(func() {
+			cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer ccancel()
+			_ = backup.DropDatabase(cctx, target, name)
+		})
+	}
+
+	// Seed split Hub + Manager DBs representing a warm standby replica.
+	hubDB, err := db.Open(ctx, hubURL, db.HubSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgrDB, err := db.Open(ctx, mgrURL, db.ManagerSet)
+	if err != nil {
+		hubDB.Close()
+		t.Fatal(err)
+	}
+	if err := hubDB.SaveMeshGroup(ctx, "hub-ha-1", "hub-ha-1", 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := hubDB.SaveBusIdentity(ctx, db.BusIdentity{ID: "assistant", Role: "manager", Name: "Assistant"}, "hash-ip-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := hubDB.PutSetting(ctx, db.DRInstanceSettingKey, "orig-instance-id"); err != nil {
+		t.Fatal(err)
+	}
+	if err := hubDB.PutSetting(ctx, "hub.event_log", map[string]any{"seq": 99}); err != nil {
+		t.Fatal(err)
+	}
+	hubConn, err := backup.Connect(ctx, hubT, hubName, "dr-inplace-seed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hubConn.Exec(ctx, `UPDATE bus_identities SET bus_epoch = 6, writer_epoch = 4 WHERE id = 'assistant'`); err != nil {
+		_ = hubConn.Close(ctx)
+		t.Fatal(err)
+	}
+	_ = hubConn.Close(ctx)
+
+	mgrConn, err := backup.Connect(ctx, mgrT, mgrName, "dr-inplace-seed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgrConn.Exec(ctx, `INSERT INTO manager_writer_leases (lease_key, epoch, holder, token, acquired_at, expires_at, released, updated_at)
+		VALUES ('assistant.writer_lease', 8, 'primary-mgr', 'tok-primary', now(), now() + interval '1 hour', false, now())
+		ON CONFLICT (lease_key) DO UPDATE SET epoch = 8, released = false`); err != nil {
+		_ = mgrConn.Close(ctx)
+		t.Fatal(err)
+	}
+	if err := mgrDB.OutboxAdd(ctx, db.OutboxItem{
+		ID: "ip-push-1", Kind: "push", Body: []byte(`{"id":"ip-push-1"}`), CreatedAt: time.Now().UTC(),
+	}, 100, time.Now().UTC().Add(-time.Hour)); err != nil {
+		_ = mgrConn.Close(ctx)
+		t.Fatal(err)
+	}
+	if _, err := mgrDB.ClaimSend(ctx, "ip-send-1", "m1", "s1"); err != nil {
+		_ = mgrConn.Close(ctx)
+		t.Fatal(err)
+	}
+
+	home := t.TempDir()
+	hubKey, err := secretkey.Fresh()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgrKey, err := secretkey.Fresh()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongMgrKey, err := secretkey.Fresh()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := secretkey.WriteKeys(filepath.Join(home, "secret.key"), hubKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, "managers", "assistant"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := secretkey.WriteKeys(filepath.Join(home, "managers", "assistant", "secret.key"), mgrKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "hub.json"), []byte(`{"database_url":"`+hubURL+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "managers", "assistant", "manager.json"), []byte(`{"database_url":"`+mgrURL+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sealedVal, err := secretkey.SealWithAAD(mgrKey, "standby-sealed-secret", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgrConn.Exec(ctx, `INSERT INTO sealing_key (one, fingerprint) VALUES (true, $1) ON CONFLICT (one) DO UPDATE SET fingerprint = EXCLUDED.fingerprint`, secretkey.Fingerprint(mgrKey)); err != nil {
+		_ = mgrConn.Close(ctx)
+		t.Fatal(err)
+	}
+	if _, err := mgrConn.Exec(ctx, `INSERT INTO connector_secrets (connector, sealed) VALUES ('ip-test-conn', $1)`, sealedVal); err != nil {
+		_ = mgrConn.Close(ctx)
+		t.Fatal(err)
+	}
+	_ = mgrConn.Close(ctx)
+
+	curCert, curKey, _ := generateTestECDSACert(t, "standby-cur")
+	nextCert, nextKey, nextPin := generateTestECDSACert(t, "standby-next")
+	tlsDir := filepath.Join(home, "tls")
+	if err := os.MkdirAll(tlsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tlsDir, "hub.crt"), curCert, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tlsDir, "hub.key"), curKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tlsDir, "hub.next.crt"), nextCert, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tlsDir, "hub.next.key"), nextKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hubDB.Close()
+	mgrDB.Close()
+
+	assertNoDBMutations := func(t *testing.T, label string) {
+		t.Helper()
+		hDB, err := db.AttachReadOnly(ctx, hubURL, db.HubSet)
+		if err != nil {
+			t.Fatalf("%s: attach hub: %v", label, err)
+		}
+		defer hDB.Close()
+		hq, err := hDB.GetDRQuarantineFor(ctx, "hub")
+		if err != nil || hq.Active {
+			t.Fatalf("%s: hub quarantine mutated unexpectedly: %+v err=%v", label, hq, err)
+		}
+		wmH, err := hDB.ReadDRWatermark(ctx, "hub")
+		if err != nil || wmH.MeshTerm != 7 || wmH.MaxBusEpoch != 6 {
+			t.Fatalf("%s: hub watermark mutated unexpectedly: %+v err=%v", label, wmH, err)
+		}
+		mDB, err := db.AttachReadOnly(ctx, mgrURL, db.ManagerSet)
+		if err != nil {
+			t.Fatalf("%s: attach manager: %v", label, err)
+		}
+		defer mDB.Close()
+		mq, err := mDB.GetDRQuarantineFor(ctx, "manager")
+		if err != nil || mq.Active {
+			t.Fatalf("%s: manager quarantine mutated unexpectedly: %+v err=%v", label, mq, err)
+		}
+		wmM, err := mDB.ReadDRWatermark(ctx, "manager")
+		if err != nil || wmM.LeaseEpoch != 8 {
+			t.Fatalf("%s: manager watermark mutated unexpectedly: %+v err=%v", label, wmM, err)
+		}
+	}
+
+	var out, errOut bytes.Buffer
+
+	// Case A: Sealing key mismatch fails closed with zero DB mutations.
+	if err := secretkey.WriteKeys(filepath.Join(home, "managers", "assistant", "secret.key"), wrongMgrKey); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(ctx, []string{"promote", "--in-place", "--home", home, "--json"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "sealing_key") {
+		t.Fatalf("expected sealing_key mismatch failure, got %v", err)
+	}
+	assertNoDBMutations(t, "wrong-sealing-key")
+
+	// Corrupt secret.key.prev also fails closed with zero DB mutations even when primary secret.key matches.
+	if err := secretkey.WriteKeys(filepath.Join(home, "managers", "assistant", "secret.key"), mgrKey); err != nil {
+		t.Fatal(err)
+	}
+	prevKeyPath := secretkey.PrevPath(filepath.Join(home, "managers", "assistant", "secret.key"))
+	if err := os.WriteFile(prevKeyPath, []byte("corrupt-prev"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(ctx, []string{"promote", "--in-place", "--home", home, "--json"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "secret.key.prev") {
+		t.Fatalf("expected corrupt secret.key.prev failure, got %v", err)
+	}
+	assertNoDBMutations(t, "corrupt-prev-sealing-key")
+	_ = os.Remove(prevKeyPath)
+
+	// Case B: Replacement TLS keypair mismatch fails closed with zero DB mutations.
+	badCertPath := filepath.Join(t.TempDir(), "bad.crt")
+	badKeyPath := filepath.Join(t.TempDir(), "bad.key")
+	if err := os.WriteFile(badCertPath, curCert, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(badKeyPath, nextKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(ctx, []string{"promote", "--in-place", "--home", home, "--tls-cert", badCertPath, "--tls-key", badKeyPath}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "verify replacement TLS keypair") {
+		t.Fatalf("expected replacement TLS keypair failure, got %v", err)
+	}
+	assertNoDBMutations(t, "bad-replacement-tls")
+
+	// Case C: pg_is_in_recovery() = true without --promote-pg fails closed with zero DB mutations.
+	origQueryRecovery := queryPGInRecovery
+	origExecPromote := execPGPromote
+	t.Cleanup(func() {
+		queryPGInRecovery = origQueryRecovery
+		execPGPromote = origExecPromote
+	})
+
+	var promoteCalls atomic.Int64
+	queryPGInRecovery = func(context.Context, *pgx.Conn) (bool, error) { return true, nil }
+	execPGPromote = func(context.Context, *pgx.Conn, int) (bool, error) {
+		promoteCalls.Add(1)
+		return true, nil
+	}
+	err = Run(ctx, []string{"promote", "--in-place", "--home", home}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "still in recovery") {
+		t.Fatalf("expected pg_is_in_recovery refusal without --promote-pg, got %v", err)
+	}
+	if promoteCalls.Load() != 0 {
+		t.Fatalf("pg_promote must not be invoked without --promote-pg; calls=%d", promoteCalls.Load())
+	}
+	assertNoDBMutations(t, "in-recovery-without-promote-pg")
+
+	// Case C2: pg_promote returns false (timeout) fails closed with zero DB mutations.
+	execPGPromote = func(context.Context, *pgx.Conn, int) (bool, error) {
+		promoteCalls.Add(1)
+		return false, nil
+	}
+	err = Run(ctx, []string{"promote", "--in-place", "--promote-pg", "--home", home}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "did not complete before timeout") {
+		t.Fatalf("expected pg_promote timeout refusal, got %v", err)
+	}
+	assertNoDBMutations(t, "pg-promote-timeout")
+	promoteCalls.Store(0)
+
+	// Case D: pg_is_in_recovery() = true WITH --promote-pg invokes pg_promote, confirms recovery exit,
+	// and completes split-DB promotion + --promote-next-tls + uncertain/unquarantine end-to-end.
+	var simulatedInRecovery atomic.Bool
+	simulatedInRecovery.Store(true)
+	queryPGInRecovery = func(context.Context, *pgx.Conn) (bool, error) {
+		return simulatedInRecovery.Load(), nil
+	}
+	execPGPromote = func(_ context.Context, _ *pgx.Conn, waitSec int) (bool, error) {
+		if waitSec <= 0 {
+			t.Errorf("expected positive pg_promote wait seconds, got %d", waitSec)
+		}
+		promoteCalls.Add(1)
+		simulatedInRecovery.Store(false)
+		return true, nil
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if err := Run(ctx, []string{
+		"promote", "--in-place", "--promote-pg", "--home", home,
+		"--self-hub-id", "hub-ha-1", "--operator", "ops-ha", "--promote-next-tls", "--json",
+	}, &out, &errOut); err != nil {
+		t.Fatalf("in-place promote with --promote-pg failed: %v stderr=%s", err, errOut.String())
+	}
+	if promoteCalls.Load() != 1 {
+		t.Fatalf("expected pg_promote to be called once on shared PG cluster, got %d", promoteCalls.Load())
+	}
+	var pRes promoteResult
+	if err := json.Unmarshal(out.Bytes(), &pRes); err != nil {
+		t.Fatalf("decode in-place promote result: %v raw=%s", err, out.String())
+	}
+	if pRes.Mode != promoteModeInPlace || pRes.Archive != "" || !pRes.PGPromoted || !pRes.QuarantineActive {
+		t.Fatalf("unexpected in-place promote envelope: %+v", pRes)
+	}
+	if pRes.Hub.MeshTerm != 7+db.DRPromoteEpochBump || pRes.Hub.MaxBusEpoch != 6+db.DRPromoteEpochBump || pRes.Hub.MaxWriterEpoch != 4+db.DRPromoteEpochBump {
+		t.Fatalf("unexpected hub epochs: %+v", pRes.Hub)
+	}
+	if pRes.Hub.Instance == "" || pRes.Hub.Instance == "orig-instance-id" {
+		t.Fatalf("expected dr.instance_id rotation, got %q", pRes.Hub.Instance)
+	}
+	if pRes.Manager == nil || pRes.Manager.LeaseEpoch != 8+db.DRPromoteEpochBump || pRes.Manager.OutboxMoved != 1 || pRes.UnresolvedUncertain < 2 {
+		t.Fatalf("unexpected manager promote result: %+v unresolved=%d", pRes.Manager, pRes.UnresolvedUncertain)
+	}
+	if !pRes.TLSPromotedFromNext || pRes.TLSPin != nextPin {
+		t.Fatalf("expected TLS promoted from next (%s), got promoted=%t pin=%s", nextPin, pRes.TLSPromotedFromNext, pRes.TLSPin)
+	}
+
+	// Verify hub.event_log cleared, dr.instance_id rotated, and promote event detail carries mode="in_place".
+	hCheck, err := db.AttachReadOnly(ctx, hubURL, db.HubSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evLog any
+	if found, err := hCheck.Setting(ctx, "hub.event_log", &evLog); err != nil || found {
+		hCheck.Close()
+		t.Fatalf("expected hub.event_log deleted after in-place promote: found=%t err=%v", found, err)
+	}
+	var newInst string
+	if found, err := hCheck.Setting(ctx, db.DRInstanceSettingKey, &newInst); err != nil || !found || newInst != pRes.Hub.Instance {
+		hCheck.Close()
+		t.Fatalf("dr.instance_id mismatch: found=%t got=%q want=%q err=%v", found, newInst, pRes.Hub.Instance, err)
+	}
+	hEvents, err := hCheck.ListHubDREvents(ctx, db.DREventKindPromote, 5)
+	if err != nil || len(hEvents) == 0 {
+		hCheck.Close()
+		t.Fatalf("expected hub promote event, got %+v err=%v", hEvents, err)
+	}
+	var hDetail map[string]any
+	if err := json.Unmarshal(hEvents[0].Detail, &hDetail); err != nil || hDetail["mode"] != promoteModeInPlace {
+		hCheck.Close()
+		t.Fatalf("expected hub promote event detail mode=%q, got %s err=%v", promoteModeInPlace, string(hEvents[0].Detail), err)
+	}
+	hCheck.Close()
+
+	// Verify manager promote event also carries mode="in_place".
+	mCheck, err := db.AttachReadOnly(ctx, mgrURL, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mEvents, err := mCheck.ListManagerDREvents(ctx, db.DREventKindPromote, 5)
+	if err != nil || len(mEvents) == 0 {
+		mCheck.Close()
+		t.Fatalf("expected manager promote event, got %+v err=%v", mEvents, err)
+	}
+	var mDetail map[string]any
+	if err := json.Unmarshal(mEvents[0].Detail, &mDetail); err != nil || mDetail["mode"] != promoteModeInPlace {
+		mCheck.Close()
+		t.Fatalf("expected manager promote event detail mode=%q, got %s err=%v", promoteModeInPlace, string(mEvents[0].Detail), err)
+	}
+	mCheck.Close()
+
+	// Verify uncertain list/resolve + unquarantine --confirm flow works seamlessly after in-place promote.
+	out.Reset()
+	if err := Run(ctx, []string{"uncertain", "list", "--state", "uncertain", "--home", home, "--json"}, &out, &errOut); err != nil {
+		t.Fatalf("dr uncertain list after in-place promote failed: %v", err)
+	}
+	var listRes uncertainListResult
+	if err := json.Unmarshal(out.Bytes(), &listRes); err != nil || len(listRes.Items) < 2 {
+		t.Fatalf("unexpected uncertain list: %+v err=%v", listRes, err)
+	}
+	for _, it := range listRes.Items {
+		out.Reset()
+		if err := Run(ctx, []string{
+			"uncertain", "resolve", "--seq", formatInt64(it.Seq), "--state", "discarded",
+			"--operator", "ops-ha", "--note", "standby cutover verified", "--home", home, "--json",
+		}, &out, &errOut); err != nil {
+			t.Fatalf("resolve seq=%d failed: %v", it.Seq, err)
+		}
+	}
+	out.Reset()
+	if err := Run(ctx, []string{"unquarantine", "--confirm", "--operator", "ops-ha", "--home", home, "--json"}, &out, &errOut); err != nil {
+		t.Fatalf("dr unquarantine after in-place promote failed: %v", err)
+	}
+	var uRes unquarantineResult
+	if err := json.Unmarshal(out.Bytes(), &uRes); err != nil || !uRes.HubCleared || !uRes.ManagerCleared || uRes.UnresolvedUncertain != 0 {
+		t.Fatalf("unexpected unquarantine result: %+v err=%v", uRes, err)
+	}
+
+	// Restore real recovery hooks for Case E (combined single-DB layout).
+	queryPGInRecovery = origQueryRecovery
+	execPGPromote = origExecPromote
+
+	combDB, err := db.Open(ctx, combURL, db.AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := combDB.SaveMeshGroup(ctx, "hub-comb-ip", "hub-comb-ip", 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := combDB.OutboxAdd(ctx, db.OutboxItem{
+		ID: "comb-push-1", Kind: "push", Body: []byte(`{"id":"comb-push-1"}`), CreatedAt: time.Now().UTC(),
+	}, 100, time.Now().UTC().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	combKey, err := secretkey.Fresh()
+	if err != nil {
+		t.Fatal(err)
+	}
+	combConn, err := backup.Connect(ctx, combT, combName, "dr-inplace-comb-seed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := combConn.Exec(ctx, `INSERT INTO sealing_key (one, fingerprint) VALUES (true, $1) ON CONFLICT (one) DO UPDATE SET fingerprint = EXCLUDED.fingerprint`, secretkey.Fingerprint(combKey)); err != nil {
+		_ = combConn.Close(ctx)
+		t.Fatal(err)
+	}
+	_ = combConn.Close(ctx)
+	combDB.Close()
+
+	combHome := t.TempDir()
+	if err := secretkey.WriteKeys(filepath.Join(combHome, "secret.key"), combKey); err != nil {
+		t.Fatal(err)
+	}
+
+	// Combined single-DB in-place promote with text output (non-JSON).
+	out.Reset()
+	errOut.Reset()
+	if err := Run(ctx, []string{
+		"promote", "--in-place", "--home", combHome, "--database-url", combURL,
+		"--self-hub-id", "hub-comb-ip", "--operator", "ops-comb",
+	}, &out, &errOut); err != nil {
+		t.Fatalf("combined single-DB in-place promote failed: %v stderr=%s", err, errOut.String())
+	}
+	if !strings.Contains(out.String(), "promoted DR databases in place") || !strings.Contains(out.String(), "databases=hub,manager") || !strings.Contains(out.String(), "quarantine=active") {
+		t.Fatalf("unexpected text output for in-place promote: %s", out.String())
+	}
+
+	out.Reset()
+	if err := Run(ctx, []string{"status", "--database-url", combURL, "--json"}, &out, &errOut); err != nil {
+		t.Fatalf("dr status on combined DB after in-place promote failed: %v", err)
+	}
+	var combSt drStatusReport
+	if err := json.Unmarshal(out.Bytes(), &combSt); err != nil {
+		t.Fatal(err)
+	}
+	if !combSt.Hub.Quarantine.Active || combSt.Manager == nil || !combSt.Manager.Quarantine.Active || combSt.Manager.UnresolvedUncertain != 1 {
+		t.Fatalf("unexpected combined DB status after in-place promote: %+v", combSt)
+	}
 }

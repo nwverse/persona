@@ -29,9 +29,19 @@ import (
 	"github.com/nwverse/persona/server/internal/secretkey"
 )
 
+const (
+	promoteModeArchive = "archive"
+	promoteModeInPlace = "in_place"
+
+	defaultPGPromoteWaitSec = 60
+	maxPGPromoteWaitSec     = 300
+)
+
 type promoteOpts struct {
 	targetOpts
 	archive        string
+	inPlace        bool
+	promotePG      bool
 	key            keySpec
 	selfHubID      string
 	promoteRef     string
@@ -44,8 +54,9 @@ type promoteOpts struct {
 }
 
 type promoteResult struct {
-	Archive             string                     `json:"archive"`
-	ArchiveSHA256       string                     `json:"archive_sha256"`
+	Mode                string                     `json:"mode,omitempty"`
+	Archive             string                     `json:"archive,omitempty"`
+	ArchiveSHA256       string                     `json:"archive_sha256,omitempty"`
 	PromoteRef          string                     `json:"promote_ref"`
 	Databases           []string                   `json:"databases"`
 	PreviousHubDB       string                     `json:"previous_hub_db,omitempty"`
@@ -55,12 +66,16 @@ type promoteResult struct {
 	UnresolvedUncertain int64                      `json:"unresolved_uncertain"`
 	TLSPin              string                     `json:"tls_pin,omitempty"`
 	TLSPromotedFromNext bool                       `json:"tls_promoted_from_next,omitempty"`
+	PGPromoted          bool                       `json:"pg_promoted,omitempty"`
 	QuarantineActive    bool                       `json:"quarantine_active"`
 }
 
 func promoteArchive(ctx context.Context, opts promoteOpts) (promoteResult, error) {
+	if opts.promotePG {
+		return promoteResult{}, errors.New("--promote-pg requires --in-place")
+	}
 	if opts.archive == "" {
-		return promoteResult{}, errors.New("--archive is required")
+		return promoteResult{}, errors.New("--archive or --in-place is required")
 	}
 	if err := opts.key.verifyReadable(); err != nil {
 		return promoteResult{}, err
@@ -323,6 +338,7 @@ func promoteArchive(ctx context.Context, opts promoteOpts) (promoteResult, error
 		unresolved = mgrPromoteRes.UnresolvedUncertain
 	}
 	return promoteResult{
+		Mode:                promoteModeArchive,
 		Archive:             opts.archive,
 		ArchiveSHA256:       archiveSHA,
 		PromoteRef:          promoteRef,
@@ -336,6 +352,504 @@ func promoteArchive(ctx context.Context, opts promoteOpts) (promoteResult, error
 		TLSPromotedFromNext: opts.promoteNextTLS,
 		QuarantineActive:    true,
 	}, nil
+}
+
+// Hooks for unit testing PostgreSQL recovery state and pg_promote paths without requiring a standby cluster.
+var (
+	queryPGInRecovery = func(ctx context.Context, conn *pgx.Conn) (bool, error) {
+		var inRecovery bool
+		err := conn.QueryRow(ctx, `SELECT pg_is_in_recovery()`).Scan(&inRecovery)
+		return inRecovery, err
+	}
+	execPGPromote = func(ctx context.Context, conn *pgx.Conn, waitSeconds int) (bool, error) {
+		var promoted bool
+		err := conn.QueryRow(ctx, `SELECT pg_promote(true, $1)`, waitSeconds).Scan(&promoted)
+		return promoted, err
+	}
+	probeLocalHubRunning = isLocalHubRunning
+)
+
+func promoteInPlace(ctx context.Context, opts promoteOpts) (promoteResult, error) {
+	if opts.archive != "" {
+		return promoteResult{}, errors.New("--in-place cannot be combined with --archive")
+	}
+	if opts.key.keyFile != "" || opts.key.passphraseEnv != "" {
+		return promoteResult{}, errors.New("--in-place cannot be combined with --key-file or --passphrase-env")
+	}
+	if opts.promoteNextTLS && (opts.tlsCert != "" || opts.tlsKey != "") {
+		return promoteResult{}, errors.New("--promote-next-tls cannot be combined with --tls-cert or --tls-key")
+	}
+	if (opts.tlsCert != "") != (opts.tlsKey != "") {
+		return promoteResult{}, errors.New("--tls-cert and --tls-key must be provided together")
+	}
+	if opts.databaseURL != "" && !opts.homeExplicit && opts.home == identity.HomeDir() {
+		opts.home = ""
+	}
+	if opts.home == "" && (opts.tlsCert != "" || opts.promoteNextTLS) {
+		return promoteResult{}, errors.New("--home is required with --tls-cert, --tls-key, or --promote-next-tls")
+	}
+
+	var replacementCertBytes, replacementKeyBytes []byte
+	defer func() { clear(replacementKeyBytes) }()
+	var replacementPin string
+	if opts.tlsCert != "" {
+		var err error
+		replacementCertBytes, replacementKeyBytes, replacementPin, err = loadAndVerifyTLSPair(opts.tlsCert, opts.tlsKey)
+		if err != nil {
+			return promoteResult{}, fmt.Errorf("verify replacement TLS keypair: %w", err)
+		}
+	}
+
+	var nextCertBytes, nextKeyBytes []byte
+	defer func() { clear(nextKeyBytes) }()
+	var nextPin string
+	var existingTLSPin string
+	if opts.home != "" {
+		if err := validateInPlaceHomePaths(opts.home); err != nil {
+			return promoteResult{}, err
+		}
+		if opts.promoteNextTLS {
+			nextCertPath, nextKeyPath, err := locateInPlaceNextTLSPair(opts.home)
+			if err != nil {
+				return promoteResult{}, err
+			}
+			nextCertBytes, nextKeyBytes, nextPin, err = loadAndVerifyTLSPair(nextCertPath, nextKeyPath)
+			if err != nil {
+				return promoteResult{}, fmt.Errorf("verify next TLS keypair: %w", err)
+			}
+		} else if opts.tlsCert == "" {
+			pin, err := verifyExistingInPlaceTLSPair(opts.home)
+			if err != nil {
+				return promoteResult{}, err
+			}
+			existingTLSPin = pin
+		}
+	}
+
+	if opts.timeout <= 0 {
+		opts.timeout = defaultDRTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, opts.timeout)
+	defer cancel()
+
+	// Refuse if a local hub process configured for --home is currently running.
+	if opts.home != "" {
+		running, addr := probeLocalHubRunning(ctx, opts.home)
+		if running {
+			return promoteResult{}, fmt.Errorf("local hub for %s is still running at %s; stop it before running 'personad dr promote --in-place'", opts.home, addr)
+		}
+	}
+
+	hubTarget, mgrTarget, hasMgr, err := resolveTargets(opts.targetOpts)
+	if err != nil {
+		return promoteResult{}, err
+	}
+
+	// Phase 1: Read-only pre-flight checks BEFORE promoting Postgres or mutating any database.
+	// Note that ReadDRWatermarkTx, hasManagerDRTables, and verifyManagerSealingKey are all read-only
+	// and succeed even on a hot-standby PostgreSQL instance (pg_is_in_recovery() = true), so any
+	// uninitialized schema, missing/corrupt sealing key, or mismatched fingerprint fails closed
+	// with zero changes to PostgreSQL recovery state or data.
+	hubConn, err := backup.Connect(ctx, hubTarget, hubTarget.Database, "personad-dr-promote")
+	if err != nil {
+		return promoteResult{}, err
+	}
+	defer func() { _ = hubConn.Close(context.WithoutCancel(ctx)) }()
+
+	hubInRecovery, err := queryPGInRecovery(ctx, hubConn)
+	if err != nil {
+		return promoteResult{}, fmt.Errorf("check hub PostgreSQL recovery state: %w", err)
+	}
+	if hubInRecovery && !opts.promotePG {
+		return promoteResult{}, errors.New("hub PostgreSQL database is still in recovery (pg_is_in_recovery() = true); promote PostgreSQL first or pass --promote-pg")
+	}
+
+	var hubWM db.DRWatermark
+	if err := pgx.BeginTxFunc(ctx, hubConn, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		var rErr error
+		hubWM, rErr = db.ReadDRWatermarkTx(ctx, tx, "hub")
+		return rErr
+	}); err != nil {
+		return promoteResult{}, fmt.Errorf("verify hub database watermark: %w", err)
+	}
+	_ = hubWM
+
+	combinedMgr := false
+	if !hasMgr {
+		if err := hubConn.QueryRow(ctx, `SELECT to_regclass('public.manager_dr_quarantine') IS NOT NULL AND to_regclass('public.dr_uncertain_side_effects') IS NOT NULL`).Scan(&combinedMgr); err != nil {
+			return promoteResult{}, fmt.Errorf("check combined manager tables: %w", err)
+		}
+	}
+
+	var mgrConn *pgx.Conn
+	var mgrInRecovery bool
+	var mgrWM db.DRWatermark
+	if hasMgr {
+		mgrConn, err = backup.Connect(ctx, mgrTarget, mgrTarget.Database, "personad-dr-promote")
+		if err != nil {
+			return promoteResult{}, err
+		}
+		defer func() { _ = mgrConn.Close(context.WithoutCancel(ctx)) }()
+
+		mgrInRecovery, err = queryPGInRecovery(ctx, mgrConn)
+		if err != nil {
+			return promoteResult{}, fmt.Errorf("check manager PostgreSQL recovery state: %w", err)
+		}
+		if mgrInRecovery && !opts.promotePG {
+			return promoteResult{}, errors.New("manager PostgreSQL database is still in recovery (pg_is_in_recovery() = true); promote PostgreSQL first or pass --promote-pg")
+		}
+		if err := pgx.BeginTxFunc(ctx, mgrConn, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+			var rErr error
+			mgrWM, rErr = db.ReadDRWatermarkTx(ctx, tx, "manager")
+			return rErr
+		}); err != nil {
+			return promoteResult{}, fmt.Errorf("verify manager database watermark: %w", err)
+		}
+	} else if combinedMgr {
+		if err := pgx.BeginTxFunc(ctx, hubConn, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+			var rErr error
+			mgrWM, rErr = db.ReadDRWatermarkTx(ctx, tx, "manager")
+			return rErr
+		}); err != nil {
+			return promoteResult{}, fmt.Errorf("verify combined manager watermark: %w", err)
+		}
+	}
+
+	if opts.home != "" {
+		if err := verifyInPlaceHomeKeys(ctx, opts.home, hasMgr || combinedMgr, mgrConn, hubConn, mgrWM.SealingKey); err != nil {
+			return promoteResult{}, err
+		}
+	}
+
+	// Phase 2: Optionally promote standby PostgreSQL instance(s) out of recovery.
+	pgPromoted := false
+	waitSec := pgPromoteWaitSeconds(ctx)
+	if hubInRecovery {
+		if err := promotePGOutOfRecovery(ctx, hubConn, "hub", waitSec); err != nil {
+			return promoteResult{}, err
+		}
+		pgPromoted = true
+	}
+	if mgrConn != nil {
+		// Re-check manager recovery state after hub promotion (they often share the same PG cluster).
+		stillInRec, err := queryPGInRecovery(ctx, mgrConn)
+		if err != nil {
+			return promoteResult{}, fmt.Errorf("re-check manager PostgreSQL recovery state: %w", err)
+		}
+		if stillInRec {
+			if err := promotePGOutOfRecovery(ctx, mgrConn, "manager", waitSec); err != nil {
+				return promoteResult{}, err
+			}
+			pgPromoted = true
+		}
+	}
+	// Close pre-flight connections before opening pooled db.DB handles for transactional promotion.
+	_ = hubConn.Close(context.WithoutCancel(ctx))
+	if mgrConn != nil {
+		_ = mgrConn.Close(context.WithoutCancel(ctx))
+	}
+
+	promoteRef := strings.TrimSpace(opts.promoteRef)
+	if promoteRef == "" {
+		promoteRef = newPromoteRef()
+	}
+	operator := strings.TrimSpace(opts.operator)
+	if operator == "" {
+		operator = "dr-promote"
+	}
+	reason := strings.TrimSpace(opts.reason)
+	if reason == "" {
+		reason = db.DRQuarantineCausePromote
+	}
+
+	// Phase 3: Run atomic DR promotion transactions directly on the writable databases.
+	now := time.Now().UTC()
+	var mgrPromoteRes *db.DRPromoteManagerResult
+	if hasMgr {
+		mgrDB, err := db.Open(ctx, mgrTarget.URL, db.ManagerSet)
+		if err != nil {
+			return promoteResult{}, fmt.Errorf("open manager database: %w", err)
+		}
+		mRes, pErr := mgrDB.PromoteManagerDBTx(ctx, promoteRef, operator, reason, now)
+		if pErr == nil {
+			pErr = tagPromoteEventMode(ctx, mgrTarget, "manager", mRes.EventSeq, promoteModeInPlace)
+		}
+		mgrDB.Close()
+		if pErr != nil {
+			return promoteResult{}, fmt.Errorf("promote manager database: %w", pErr)
+		}
+		mgrPromoteRes = &mRes
+	}
+
+	hubSet := db.HubSet
+	if combinedMgr {
+		hubSet = db.AllSets
+	}
+	hubDB, err := db.Open(ctx, hubTarget.URL, hubSet)
+	if err != nil {
+		return promoteResult{}, fmt.Errorf("open hub database: %w", err)
+	}
+	if combinedMgr {
+		mRes, pErr := hubDB.PromoteManagerDBTx(ctx, promoteRef, operator, reason, now)
+		if pErr == nil {
+			pErr = tagPromoteEventMode(ctx, hubTarget, "manager", mRes.EventSeq, promoteModeInPlace)
+		}
+		if pErr != nil {
+			hubDB.Close()
+			return promoteResult{}, fmt.Errorf("promote combined manager tables: %w", pErr)
+		}
+		mgrPromoteRes = &mRes
+	}
+	hubPromoteRes, pErr := hubDB.PromoteHubDBTx(ctx, promoteRef, opts.selfHubID, operator, reason, "")
+	if pErr == nil {
+		pErr = tagPromoteEventMode(ctx, hubTarget, "hub", hubPromoteRes.EventSeq, promoteModeInPlace)
+	}
+	hubDB.Close()
+	if pErr != nil {
+		return promoteResult{}, fmt.Errorf("promote hub database: %w", pErr)
+	}
+
+	// Phase 4: Apply optional TLS changes in --home.
+	tlsPin := existingTLSPin
+	if opts.home != "" {
+		switch {
+		case opts.tlsCert != "":
+			if err := installTLSPair(opts.home, replacementCertBytes, replacementKeyBytes); err != nil {
+				return promoteResult{}, fmt.Errorf("databases promoted in place (%s), but installing replacement TLS keypair failed: %w", promoteRef, err)
+			}
+			tlsPin = replacementPin
+		case opts.promoteNextTLS:
+			if err := installTLSPair(opts.home, nextCertBytes, nextKeyBytes); err != nil {
+				return promoteResult{}, fmt.Errorf("databases promoted in place (%s), but promoting next TLS keypair failed: %w", promoteRef, err)
+			}
+			_ = os.Remove(filepath.Join(opts.home, "tls", "hub.next.crt"))
+			_ = os.Remove(filepath.Join(opts.home, "tls", "hub.next.key"))
+			tlsPin = nextPin
+		}
+	}
+
+	dbs := []string{"hub"}
+	if hasMgr || combinedMgr {
+		dbs = append(dbs, "manager")
+	}
+	var unresolved int64
+	if mgrPromoteRes != nil {
+		unresolved = mgrPromoteRes.UnresolvedUncertain
+	}
+	return promoteResult{
+		Mode:                promoteModeInPlace,
+		PromoteRef:          promoteRef,
+		Databases:           dbs,
+		Hub:                 hubPromoteRes,
+		Manager:             mgrPromoteRes,
+		UnresolvedUncertain: unresolved,
+		TLSPin:              tlsPin,
+		TLSPromotedFromNext: opts.promoteNextTLS,
+		PGPromoted:          pgPromoted,
+		QuarantineActive:    true,
+	}, nil
+}
+
+func tagPromoteEventMode(ctx context.Context, target backup.Target, part string, seq int64, mode string) error {
+	if seq <= 0 || mode == "" {
+		return nil
+	}
+	eTable, err := db.DREventsTable(part)
+	if err != nil {
+		return err
+	}
+	conn, err := backup.Connect(ctx, target, target.Database, "personad-dr-promote")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
+	_, err = conn.Exec(ctx, `UPDATE `+eTable+` SET detail = detail || jsonb_build_object('mode', $1::text) WHERE seq = $2`, mode, seq)
+	return err
+}
+
+func pgPromoteWaitSeconds(ctx context.Context) int {
+	if deadline, ok := ctx.Deadline(); ok {
+		rem := int(time.Until(deadline).Seconds())
+		if rem > 0 {
+			return min(rem, maxPGPromoteWaitSec)
+		}
+		return 1
+	}
+	return defaultPGPromoteWaitSec
+}
+
+func promotePGOutOfRecovery(ctx context.Context, conn *pgx.Conn, part string, waitSeconds int) error {
+	if waitSeconds <= 0 {
+		waitSeconds = defaultPGPromoteWaitSec
+	}
+	promoted, err := execPGPromote(ctx, conn, waitSeconds)
+	if err != nil {
+		return fmt.Errorf("promote %s PostgreSQL out of recovery: %w", part, err)
+	}
+	if !promoted {
+		return fmt.Errorf("pg_promote(true, %d) on %s PostgreSQL did not complete before timeout", waitSeconds, part)
+	}
+	stillInRec, err := queryPGInRecovery(ctx, conn)
+	if err != nil {
+		return fmt.Errorf("verify %s PostgreSQL exited recovery: %w", part, err)
+	}
+	if stillInRec {
+		return fmt.Errorf("%s PostgreSQL is still in recovery after pg_promote", part)
+	}
+	return nil
+}
+
+func validateInPlaceHomePaths(home string) error {
+	homeAbs, err := filepath.Abs(home)
+	if err != nil {
+		return err
+	}
+	fi, err := os.Lstat(homeAbs)
+	if err != nil {
+		return fmt.Errorf("inspect --home %s: %w", homeAbs, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return fmt.Errorf("refusing symlink or non-directory home path %s", homeAbs)
+	}
+	for _, rel := range []string{
+		"hub.json",
+		managerconf.SecretKey,
+		managerconf.SecretKey + ".prev",
+		"managers/assistant/manager.json",
+		"managers/assistant/" + managerconf.SecretKey,
+		"managers/assistant/" + managerconf.SecretKey + ".prev",
+		"tls",
+		"tls/hub.crt",
+		"tls/hub.key",
+		"tls/hub.next.crt",
+		"tls/hub.next.key",
+	} {
+		if err := ensureNoSymlinkPath(homeAbs, rel); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func locateInPlaceNextTLSPair(home string) (certPath, keyPath string, err error) {
+	if err := ensureNoSymlinkPath(home, "tls/hub.next.crt"); err != nil {
+		return "", "", err
+	}
+	if err := ensureNoSymlinkPath(home, "tls/hub.next.key"); err != nil {
+		return "", "", err
+	}
+	certPath = filepath.Join(home, "tls", "hub.next.crt")
+	keyPath = filepath.Join(home, "tls", "hub.next.key")
+	ci, cErr := os.Lstat(certPath)
+	ki, kErr := os.Lstat(keyPath)
+	if cErr != nil || kErr != nil {
+		return "", "", errors.New("--promote-next-tls requires both tls/hub.next.crt and tls/hub.next.key in the home directory")
+	}
+	if !ci.Mode().IsRegular() || !ki.Mode().IsRegular() {
+		return "", "", fmt.Errorf("refusing non-regular next TLS keypair (%s, %s)", certPath, keyPath)
+	}
+	return certPath, keyPath, nil
+}
+
+func verifyExistingInPlaceTLSPair(home string) (string, error) {
+	certPath := filepath.Join(home, "tls", "hub.crt")
+	keyPath := filepath.Join(home, "tls", "hub.key")
+	_, cErr := os.Lstat(certPath)
+	_, kErr := os.Lstat(keyPath)
+	if errors.Is(cErr, os.ErrNotExist) && errors.Is(kErr, os.ErrNotExist) {
+		return "", nil
+	}
+	if cErr != nil {
+		return "", fmt.Errorf("verify runtime TLS certificate: %w", cErr)
+	}
+	if kErr != nil {
+		return "", fmt.Errorf("verify runtime TLS private key: %w", kErr)
+	}
+	_, keyBuf, pin, err := loadAndVerifyTLSPair(certPath, keyPath)
+	clear(keyBuf)
+	if err != nil {
+		return "", fmt.Errorf("verify runtime TLS keypair: %w", err)
+	}
+	return pin, nil
+}
+
+func verifyInPlaceHomeKeys(ctx context.Context, home string, hasMgr bool, mgrConn, hubConn *pgx.Conn, mgrSealingKeyFP string) error {
+	homeAbs, err := filepath.Abs(home)
+	if err != nil {
+		return err
+	}
+	hubKeyPath := filepath.Join(homeAbs, managerconf.SecretKey)
+	if fi, err := os.Lstat(hubKeyPath); err == nil {
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("runtime hub %s is not a regular file", managerconf.SecretKey)
+		}
+		raw, err := secretkey.ReadKey(hubKeyPath)
+		if err != nil {
+			return fmt.Errorf("verify runtime hub secret.key: %w", err)
+		}
+		clear(raw)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect runtime hub secret.key: %w", err)
+	}
+
+	if !hasMgr {
+		return nil
+	}
+	targetConn := mgrConn
+	if targetConn == nil {
+		targetConn = hubConn
+	}
+	mgrKeyPath := managerconf.OwnFile(homeAbs, managerconf.SecretKey)
+	if fi, err := os.Lstat(mgrKeyPath); errors.Is(err, os.ErrNotExist) {
+		mgrKeyPath = ""
+	} else if err != nil {
+		return fmt.Errorf("inspect runtime manager secret.key: %w", err)
+	} else if !fi.Mode().IsRegular() {
+		return fmt.Errorf("runtime manager %s is not a regular file", managerconf.SecretKey)
+	}
+	if mgrKeyPath != "" {
+		if prevInfo, err := os.Lstat(secretkey.PrevPath(mgrKeyPath)); err == nil && !prevInfo.Mode().IsRegular() {
+			return fmt.Errorf("runtime manager %s is not a regular file", managerconf.SecretKey+".prev")
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("inspect runtime manager secret.key.prev: %w", err)
+		}
+	}
+	return verifyManagerSealingKey(ctx, targetConn, mgrKeyPath, mgrSealingKeyFP)
+}
+
+func isLocalHubRunning(ctx context.Context, home string) (bool, string) {
+	hubURL, token := localHubCLIAuth(home)
+	if hubURL == "" || token == "" {
+		return false, ""
+	}
+	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	tr := &http.Transport{
+		Proxy:       nil,
+		DialContext: managerconf.CLIDial,
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet, strings.TrimRight(hubURL, "/")+"/api/v1/endpoints", nil)
+	if err != nil {
+		return false, ""
+	}
+	req.Header = managerconf.CLIHubHeaders(req.URL.Path, token)
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, ""
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		return true, hubURL
+	}
+	return false, ""
 }
 
 func stageAndVerifyDatabase(ctx context.Context, target backup.Target, stagedDB, extracted string, entry drDatabaseEntry, mgrKeyPath string) error {
