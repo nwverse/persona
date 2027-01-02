@@ -40,9 +40,9 @@ func (n *Node) desktopSession(id string) bool {
 	return named || len(x.Earlier[id]) > 0
 }
 
-// markStoppedIn makes a stopped agent's row read-only: it can be read and its terminal opened (the shell it left, or
+// MarkStoppedIn makes a stopped agent's row read-only: it can be read and its terminal opened (the shell it left, or
 // Resume when there is none), nothing else.
-func (n *Node) markStoppedIn(s *proto.Session, pass *listRound) {
+func (n *Node) MarkStoppedIn(s *proto.Session, pass *listRound) {
 	if s.SourceKind != "" || s.Assistant || s.Capabilities != nil || s.PaneID != "" || s.AgentSurface == "desktop" {
 		return
 	}

@@ -3,12 +3,11 @@ package node
 import (
 	"context"
 	"runtime"
-	"sync"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,50 +22,19 @@ import (
 //
 // Kept ten minutes (a minute when it could not tell).
 
-var ownServiceCache struct {
-	sync.Mutex
-	at map[string]time.Time
-	st map[string]proto.OwnServiceState
-}
-
-var (
-	ownServiceFresh = 10 * time.Minute
-	ownServiceRetry = time.Minute
-)
+var ownServiceCache probe.OwnServiceCache
 
 // OwnService is what agent's harness has of its own here (cached).
 func (n *Node) OwnService(ctx context.Context, agent string) proto.OwnServiceState {
 	key := n.home + "\x00" + agent
-	ownServiceCache.Lock()
-	if at, ok := ownServiceCache.at[key]; ok {
-		st := ownServiceCache.st[key]
-		fresh := ownServiceFresh
-		if !st.Known {
-			fresh = ownServiceRetry
-		}
-		if time.Since(at) < fresh {
-			ownServiceCache.Unlock()
-			return st
-		}
+	if agent == "" {
+		agent = "claude" // Legacy empty agent means the plain Claude harness.
 	}
-	ownServiceCache.Unlock()
-	st := n.findOwnService(ctx, agent)
-	ownServiceCache.Lock()
-	if ownServiceCache.at == nil {
-		ownServiceCache.at, ownServiceCache.st = map[string]time.Time{}, map[string]proto.OwnServiceState{}
-	}
-	ownServiceCache.at[key], ownServiceCache.st[key] = time.Now(), st
-	ownServiceCache.Unlock()
-	return st
+	return ownServiceCache.Lookup(ctx, key, agent, n.findOwnService)
 }
 
 func (n *Node) findOwnService(ctx context.Context, agent string) proto.OwnServiceState {
 	st := proto.OwnServiceState{Agent: agent}
-	if agent == "" {
-		// Legacy empty agent means the plain Claude harness; the name heuristic
-		// is not used here because this is an explicit family query, not a name.
-		st.Agent, agent = "claude", "claude"
-	}
 	family, err := launchers.FamilyForDeclaration(n.driverRegistry, agent, "")
 	if err != nil {
 		// An explicit family this build does not recognize keeps the historical

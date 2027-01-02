@@ -8,16 +8,14 @@ import (
 	"maps"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
-
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -159,22 +157,6 @@ func (n *Node) placeIn(s *proto.Session, a host.Agent) {
 	}
 }
 
-// unplaced: a claude in a terminal (not a background session, not parked) runs a session no pane is named after.
-func unplaced(procs []claudeProc, agents []host.Agent) bool {
-	named := map[string]bool{}
-	for _, a := range agents {
-		if id := a.SessionID(); id != "" {
-			named[id] = true
-		}
-	}
-	for _, c := range procs {
-		if c.Kind == "interactive" && c.ParkedJobID == "" && validID(c.SessionID) && !named[c.SessionID] {
-			return true
-		}
-	}
-	return false
-}
-
 // setAgents maps live claude agents to session ids: the host's own report when it knows (herdr's claude integration),
 // else what our hooks told us about the pane, else the newest transcript in the agent's project directory.
 func (n *Node) setAgents(agents []host.Agent) {
@@ -195,208 +177,20 @@ func (n *Node) setAgentsAt(agents []host.Agent, epoch uint64, heard map[string]b
 // setAgentsAtGen is setAgentsAt for merge gen of the hosts' rows (0: none). It sets nothing (committed false) when a newer
 // merge was written already, and says when the engine changed since (epochChanged).
 func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[string]bool) (committed, epochChanged bool) {
-	m, onList := map[string]host.Agent{}, map[string]bool{}
-	var unknown, codex, family, opencode, cursorAgents, botmux []host.Agent
-	cursorBound := map[string]string{}
-	other := map[string]host.Agent{} // terminal-only agents by their row id (opencode.go)
-	contested := contest{}           // sessions live in two hosts at once: an owner is picked below (ownership.go)
 	procs := n.liveClaudes()
-	liveByPID := make(map[int]claudeProc, len(procs))
+	liveByPID := make(map[int]string, len(procs))
+	var interactive []string
 	for _, p := range procs {
 		if p.pid > 0 && p.SessionID != "" {
-			liveByPID[p.pid] = p
+			liveByPID[p.pid] = p.SessionID
+		}
+		if p.Kind == "interactive" && p.ParkedJobID == "" {
+			interactive = append(interactive, p.SessionID)
 		}
 	}
-	fromProcess := func(pane string) string {
-		if heard == nil || heard[host.ParsePane(pane).Kind] {
-			return n.sessionFromProcessIn(pane, liveByPID)
-		}
-		return n.sessionFromKnownProcessIn(pane, liveByPID)
-	}
-	parked := parkedClaudeSessions(procs)                                     // claudebg.go
-	botmuxThreads := n.botmux().Threads(agents, traexAgent, n.botmuxRollouts) // hostbotmux_bridge.go
-	// What the claude in each pane says it runs, for the panes herdr names a session for: herdr takes the session from
-	// a SessionStart hook that reported HERDR_PANE_ID, and a claude elsewhere that inherited the variable (botmux's
-	// tmux server, first started in a herdr pane, 2026-11-04) reports into the pane too. The pane's own claude wins.
-	// Asked only while a terminal claude runs a session herdr names for no pane (the pane's own one, then): one
-	// process lookup per pane, kept a minute.
-	own := map[string]string{}
-	if unplaced(procs, agents) {
-		for _, a := range agents {
-			if a.Agent == "claude" && a.SessionID() != "" && a.PaneID != "" {
-				if id := fromProcess(a.PaneID); id != "" {
-					own[a.PaneID] = id
-				}
-			}
-		}
-	}
-	n.mu.Lock()
-	v := n.panes.View()
-	for _, a := range agents {
-		if (a.Agent == "codex" || a.Agent == traexAgent) && host.ParsePane(a.PaneID).Kind == host.Botmux || cursor.IsBotmux(a) {
-			botmux = append(botmux, a) // after the panes that run their thread themselves
-			continue
-		}
-		if a.Agent == "codex" {
-			codex = append(codex, a)
-			continue
-		}
-		if a.Agent == cursorAgent { // its native conversation id (cursor-cli-<uuid>), falling back to cursor-<pane> (cursor_pane.go)
-			cursorAgents = append(cursorAgents, a)
-			if a.PaneID != "" {
-				cursorBound[a.PaneID] = v.Session(a.PaneID)
-			}
-			continue
-		}
-		if a.Agent == agyAgent { // a work agent herdr detects (workagent.go): its own row
-			if id := otherSession(a); id != "" {
-				other[id] = a
-			}
-			continue
-		}
-		if light.IsPiFamily(a.Agent) { // its session: herdr's integration, or the extension in it (pi.go, pifamily.go)
-			family = append(family, a)
-			continue
-		}
-		if a.Agent == opencodeAgent { // its session: herdr's opencode plugin, or the Persona plugin in the server (opencode.go)
-			opencode = append(opencode, a)
-			continue
-		}
-		if a.Agent == traexAgent { // found by its process, which names its session (the compatible CLI integration)
-			if id := a.SessionID(); id != "" {
-				m[id] = a
-			}
-			continue
-		}
-		if a.Agent != "claude" {
-			// An agent nothing here reads is still an agent the user runs: listed with its terminal (opencode.go).
-			if otherAgent(a) {
-				if id := otherSession(a); id != "" {
-					other[id] = a
-				}
-			}
-			continue
-		}
-		if id := a.SessionID(); id != "" {
-			if p := own[a.PaneID]; p != "" && p != id {
-				id = p // reported by a claude outside the pane (above)
-			}
-			if j, ok := parked[id]; ok {
-				// its claude sent the session to the background: the pane shows Claude's agents view, or the job
-				if bg := j.ShownIn(a.Title, validID); bg != "" {
-					if !liveTaken(m, bg) {
-						m[bg] = a
-					}
-				} else if !liveTaken(m, id) {
-					m[id], onList[id] = claude.OnAgentsList(a), true
-				}
-				continue
-			}
-			if liveTaken(m, id) && a.AgentStatus == proto.StatusOffline {
-				continue // the same session runs in another host's pane (botmux's parked row, herdr's resume)
-			}
-			if crossHost(m, id, a) {
-				contested.add(id, m[id], a) // live in another host too: its owner is picked below
-				continue
-			}
-			m[id] = a
-			continue
-		}
-		unknown = append(unknown, a)
-	}
-	n.observations.Observe(unknown, time.Now())
-	n.mu.Unlock()
-	var omps []familyNote
-	for _, a := range family {
-		id := n.piSession(a)
-		if a.Agent == ompAgent && a.PaneID != "" {
-			omps = append(omps, familyNote{pane: a.PaneID, session: id}) // the panes that may write a file ompdisk.go lists
-		}
-		if id == "" {
-			id = otherSession(a) // nothing reported its session yet: the pane is the row, terminal only (pi.go)
-		}
-		if id != "" {
-			if _, taken := m[id]; !taken {
-				m[id] = a
-			}
-		}
-	}
-	n.noteFamilyPanes(omps)
-	for _, a := range opencode {
-		id := n.opencodeSession(a)
-		if id == "" {
-			id = otherSession(a) // herdr reported no session id (an older integration): the pane is the row, terminal only
-		}
-		if id != "" {
-			if _, taken := m[id]; !taken {
-				m[id] = a
-			}
-		}
-	}
-	for _, a := range cursorAgents {
-		id := n.cursor.PaneSessionID(n.home, a, cursorBound[a.PaneID], n.cursorRecord)
-		if id == "" || liveTaken(m, id) {
-			id = otherSession(a)
-		}
-		if id != "" {
-			if _, taken := m[id]; !taken {
-				m[id] = a
-			}
-		}
-	}
-	for id, a := range other {
-		if _, taken := m[id]; !taken {
-			m[id] = a
-		}
-	}
-	for _, a := range unknown {
-		// Without herdr's claude integration the pane's claude process says which session it runs. A pane binding
-		// (our start, a hook) comes after it: the bindings of sessions Persona started are kept in the hub's
-		// database and come back when node restarts, long after another claude took the pane (2026-10-31: after a
-		// redeploy two panes showed sessions they had run days earlier). A guess (title, then newest transcript in
-		// the directory) is the last resort — six agents in one repo got each other's tab names that way.
-		id := fromProcess(a.PaneID)
-		if id != "" {
-			// The process file is the pane's session. Remember it so the next empty read (a missed scan, a pid of 0,
-			// the socket down) does not fall through to a stale hook binding or the newest transcript — often the
-			// parent this pane forked from, whose files stay newer. A new file (/resume, a fork) replaces it.
-			n.observations.Remember(a.PaneID, id)
-		} else if remembered := n.observations.Session(a.PaneID); remembered != "" {
-			id = remembered
-		}
-		if j, ok := parked[id]; ok { // the same, as the pane's own claude tells it
-			if bg := j.ShownIn(a.Title, validID); bg != "" {
-				if !liveTaken(m, bg) {
-					m[bg] = a
-				}
-			} else if !liveTaken(m, id) {
-				m[id], onList[id] = claude.OnAgentsList(a), true
-			}
-			continue
-		}
-		if id != "" && crossHost(m, id, a) { // its own claude runs a session another host's pane lists
-			contested.add(id, m[id], a)
-			continue
-		}
-		if id == "" {
-			id = n.panes.View().Session(a.PaneID)
-			if codexask.IsWaitID(id) {
-				id = "" // a Codex that waited for its first message ran here (codex_waiting.go); this agent is another
-			}
-		}
-		if id == "" || liveTaken(m, id) {
-			if n.observations.Fresh(a.PaneID) {
-				continue // its claude has not written sessions/<pid>.json yet; the newest transcript is an older session
-			}
-			id = n.guessSession(a, m)
-		}
-		if id != "" {
-			m[id] = a
-		}
-	}
-	n.resolve(m, contested) // the owner of every session live in two hosts (ownership.go)
-	// Codex panes: the thread named in the title (what the pane shows now: a /resume in Codex changes it), else what
-	// herdr's Codex integration or our own start said. An unidentified Codex in a herdr tab has its own waiting row.
+	claims := n.listPolicy.Claim(&n.mu, &n.panes, &n.observations, &n.owners, n.logger, agents, heard, interactive, liveByPID,
+		parkedClaudeSessions(procs), n.botmux().Threads(agents, traexAgent, n.botmuxRollouts), claudeCLI{plainCLI{n}}, n, &n.cursor, n.home, n.cursorRecord)
+	codex := claims.CodexPanes()
 	if n.codexPool != nil {
 		n.codexPaneReads.Retain(codex)
 	}
@@ -409,7 +203,6 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			return n.codexPool.PaneProcess(pane)
 		})
 	}
-	baseM := m
 	var (
 		after            []func()
 		releasedBindings [][2]string
@@ -424,137 +217,24 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 		hookBefore := n.hookBook.Bindings()
 		n.mu.Unlock()
 		paneUpdate, restartedCodex, leftCodex := n.codexPanes.PlanObserve(codex, maps.Collect(view.All()), view.Starting, pidOf, heard, time.Now(), view.IdlePaneAllowed)
-		prevByPane := codexhome.PrevCodexAgentsByPane(view.Agents(), codexask.IsWaitID)
-		curM := maps.Clone(baseM)
-		var (
-			unnamed, manual []host.Agent
-			named           = map[*panes.Wait]codexterminal.PaneMatch{}
-			codexReleases   [][2]string
-			dropManualWaits []*panes.Wait
-			restoreWaits    []*panes.Wait
-		)
-		unknownCodex = nil
-		for _, a := range codex {
-			w, needRestore := n.waitDriver().Plan(view, a.PaneID)
-			bound, reported := view.Session(a.PaneID), a.SessionID()
-			replacedID, isRestarted := restartedCodex[a.PaneID]
-			isRestarted = isRestarted && !view.Starting(a.PaneID)
-			if isRestarted {
-				if excludedPublic := firstNonEmpty(prevByPane[a.PaneID], bound, replacedID); excludedPublic != "" && !codexask.IsWaitID(excludedPublic) {
-					restartedCodex[a.PaneID] = excludedPublic
-					paneUpdate.SetExcluded(a.PaneID, excludedPublic)
-				}
-				if w != nil && w.Manual() {
-					dropManualWaits = append(dropManualWaits, w)
-					w, needRestore, bound = nil, false, ""
-				}
-				if bound != "" && !codexask.IsWaitID(bound) {
-					codexReleases = append(codexReleases, [2]string{a.PaneID, bound})
-					bound = ""
-				}
-			}
-			if w != nil && needRestore {
-				restoreWaits = append(restoreWaits, w)
-			}
-			if w == nil && reported == "" && codexask.IsWaitID(bound) {
-				curM[bound] = a
-				continue
-			}
-			excludedID := n.codexPanes.ExcludedIDFrom(paneUpdate, a.PaneID)
-			aForID, reported, ignoreHook := codexhome.IsolateRestartedAgent(a, reported, excludedID, hookBefore[a.PaneID], isRestarted)
-			look, ok := n.identityReader().PaneIdentity(aForID, bound, w != nil, curM, paneDeadline, ignoreHook)
-			if ok && excludedID != "" {
-				look.ID, look.Named, look.Titled = codexhome.FilterExcludedIdentity(excludedID, look.ID, look.Named, look.Titled)
-			}
-			if w != nil {
-				if ok {
-					named[w] = look
-				}
-				curM[w.ID()] = a
-				continue
-			}
-			if !ok {
-				if preserved := codexhome.PreservedUnknownSession(bound, prevByPane[a.PaneID], isRestarted, codexask.IsWaitID); preserved != "" {
-					if unknownCodex == nil {
-						unknownCodex = map[string]string{}
-					}
-					unknownCodex[a.PaneID] = preserved
-				}
-				continue
-			}
-			id := look.ID
-			if _, taken := curM[id]; id == "" || taken {
-				kind := host.ParsePane(a.PaneID).Kind
-				if kind == host.Herdr || kind == host.HerdrCore {
-					if a.PaneID != "" && reported == "" && bound == "" && a.AgentStatus != proto.StatusOffline {
-						manual = append(manual, a)
-					}
-				} else {
-					unnamed = append(unnamed, a)
-				}
-				continue
-			}
-			curM[id] = a
-		}
-		for _, a := range botmux {
-			id := botmuxThreads[a.PaneID]
-			if id == "" || (a.AgentStatus == proto.StatusOffline && liveTaken(curM, id)) {
-				continue
-			}
-			curM[id] = a
-		}
-		postByCwd := codexhome.PostStartupCwdCounts(unnamed, view.Starting, func(pane string) time.Time {
-			return n.codexPanes.AppearedAtFrom(paneUpdate, pane)
-		})
-		guessedCodex = nil
-		for _, a := range unnamed {
-			if view.Starting(a.PaneID) {
-				continue
-			}
-			if !n.codexPanes.AppearedAtFrom(paneUpdate, a.PaneID).IsZero() && postByCwd[firstNonEmpty(a.ForegroundCwd, a.Cwd)] > 1 {
-				continue // multiple post-startup candidate panes in one directory: refuse to guess
-			}
-			if id := n.identityReader().Guess(paneUpdate, a, curM); id != "" {
-				curM[id] = a
-				if guessedCodex == nil {
-					guessedCodex = map[string]string{}
-				}
-				guessedCodex[a.PaneID] = id
-			}
-		}
+		decision := claims.Resolve(view, &n.codexPanes, paneUpdate, restartedCodex, hookBefore, paneDeadline, n.waitDriver(), n.identityReader())
+		curM := decision.Rows()
+		guessedCodex, unknownCodex = decision.Provenance()
 		grants := n.reports().SweepingGrants(n.reports().ResolveCodexRows(curM))
 		releasedBindings = releasedBindings[:0]
 		n.mu.Lock()
-		plan, moves, then := n.judgeScanWithRestartedLocked(view, epoch, gen, curM, onList, manual, heard, restartedCodex)
-		for _, w := range restoreWaits {
-			plan = plan.WithRestoreWait(w)
-		}
-		for _, w := range dropManualWaits {
-			plan = plan.WithDropManualWait(w)
-		}
-		for _, r := range codexReleases {
-			plan = plan.WithReleaseIdle(r[0], r[1])
-		}
-		for pane := range unknownCodex {
-			plan = plan.WithPreserveManual(pane)
-		}
-		for id, prev := range view.Agents() {
-			if codexhome.IsCodexAgent(prev.Agent) && prev.PaneID != "" && curM[id].PaneID != prev.PaneID && unknownCodex[prev.PaneID] == "" {
-				plan = plan.WithReleaseIdle(prev.PaneID, id)
-			}
-		}
+		plan, moves, then := n.judgeScanWithRestartedLocked(view, epoch, gen, curM, claims.Parked(), decision.Manual(), heard, restartedCodex)
+		plan = decision.Apply(view, plan)
 		plan = plan.WithOnRelease(func(pane, session string) {
 			releasedBindings = append(releasedBindings, [2]string{pane, session})
 		}).WithOnCommit(func(cv panes.View) {
 			committedView = cv
 			n.codexPanes.Commit(paneUpdate, guessedCodex, unknownCodex)
 		})
-		for w, look := range named {
-			plan = plan.WithHeard(w, look.Named, look.Titled)
-		}
+		plan = decision.WithHeard(plan)
 		if outcome = n.panes.CommitScan(grants, plan); outcome == panes.ScanCommitted {
 			n.hookBook.Prune(hookBefore, leftCodex, restartedCodex)
-			if len(restoreWaits) > 0 {
+			if decision.RestoresWaits() {
 				n.waitDriver().Start()
 			}
 			after = then
@@ -590,7 +270,7 @@ func (n *Node) judgeScanWithRestartedLocked(v panes.View, epoch, gen uint64, fou
 			// The look for threads won a concurrent refresh. Follow the current binding, including a pane that left.
 			delete(m, id)
 			_, isRestarted := restartedCodex[a.PaneID]
-			if bound := v.Session(a.PaneID); bound != "" && !isRestarted && !codexask.IsWaitID(bound) && !liveTaken(m, bound) {
+			if bound := v.Session(a.PaneID); bound != "" && !isRestarted && !codexask.IsWaitID(bound) && !sessionlist.LiveTaken(m, bound) {
 				m[bound] = a
 			}
 		}
@@ -605,7 +285,7 @@ func (n *Node) judgeScanWithRestartedLocked(v panes.View, epoch, gen uint64, fou
 		}
 		_, isRestarted := restartedCodex[a.PaneID]
 		if bound := v.Session(a.PaneID); bound != "" && !isRestarted {
-			if !liveTaken(m, bound) {
+			if !sessionlist.LiveTaken(m, bound) {
 				m[bound] = a // another refresh already created its row or attached its thread
 			}
 			continue
@@ -743,9 +423,11 @@ func (n *Node) agyScan(v panes.View, m map[string]host.Agent, heard map[string]b
 	return panes.NewAgyScan(rows, own, heard, restarting, time.Now())
 }
 
-// liveTaken: a running agent already has session id in m. An offline one (a parked botmux session) gives way to the
-// pane that runs it.
-func liveTaken(m map[string]host.Agent, id string) bool {
-	a, ok := m[id]
-	return ok && a.AgentStatus != proto.StatusOffline
+// ProcessSession skips process I/O on hosts that did not answer this survey.
+func (c claudeCLI) ProcessSession(pane string, probe bool, byPID map[int]string) string {
+	if probe {
+		return c.n.sessionFromProcessIn(pane, byPID)
+	}
+	return c.n.sessionFromKnownProcessIn(pane, byPID)
 }
+func (c claudeCLI) DefaultHost() string { return c.n.engineChoice().Default }

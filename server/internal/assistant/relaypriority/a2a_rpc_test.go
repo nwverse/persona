@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop/a2astore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 )
 
 // rpcErrs stands in for the root package's six session sentinels. The root
@@ -102,7 +102,7 @@ func TestRPCFailureCodes(t *testing.T) {
 		{errCancel, CodeTaskCancel, errCancel.Error()},
 		{ErrPush, CodePushUnsupported, ErrPush.Error()},
 		{ErrUnsupported, CodeOperationBusy, ErrUnsupported.Error()},
-		{db.ErrA2ATargetBusy, CodeOperationBusy, db.ErrA2ATargetBusy.Error()},
+		{a2astore.ErrA2ATargetBusy, CodeOperationBusy, a2astore.ErrA2ATargetBusy.Error()},
 		{ErrContent, CodeContentRejected, ErrContent.Error()},
 		{errInvalid, CodeInvalidParams, errInvalid.Error()},
 		{errDuplicate, CodeInvalidParams, errDuplicate.Error()},

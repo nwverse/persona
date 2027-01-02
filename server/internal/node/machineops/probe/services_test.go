@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -245,4 +246,328 @@ func TestMachineServiceLaunchdPlistFileLogs(t *testing.T) {
 	if res.Source != "file" || res.Content != "line3\nline4" || !res.Truncated {
 		t.Errorf("got %#v", res)
 	}
+}
+
+func TestMachineServiceSystemdBuiltinManagerLogFileAndFallbacks(t *testing.T) {
+	// Realistic systemd 241 `systemctl --user show` output: no *File / *FileToAppend properties.
+	const (
+		show241Append  = "LoadState=loaded\nNeedDaemonReload=no\nStandardOutput=append\nStandardError=append\n"
+		show241File    = "LoadState=loaded\nNeedDaemonReload=no\nStandardOutput=file\nStandardError=file\n"
+		show241Journal = "LoadState=loaded\nNeedDaemonReload=no\nStandardOutput=journal\nStandardError=inherit\n"
+		show241Reload  = "LoadState=loaded\nNeedDaemonReload=yes\nStandardOutput=append\nStandardError=append\n"
+		show241Missing = "LoadState=not-found\nNeedDaemonReload=no\nStandardOutput=journal\nStandardError=inherit\n"
+	)
+	catUnit := func(logPath, dropIn string) string {
+		esc := strings.ReplaceAll(logPath, "%", "%%")
+		out := "# /home/tester/.config/systemd/user/persona-manager-assistant.service\n" +
+			"[Service]\n" +
+			"StandardOutput=append:" + esc + "\n" +
+			"StandardError=append:" + esc + "\n"
+		if dropIn != "" {
+			out += "\n# /home/tester/.config/systemd/user/persona-manager-assistant.service.d/10-override.conf\n" + dropIn + "\n"
+		}
+		return out
+	}
+
+	t.Run("built-in assistant reads expected regular manager.log on systemd 241 shape", func(t *testing.T) {
+		dataDir := filepath.Join(t.TempDir(), "50%data", ".persona")
+		logDir := filepath.Join(dataDir, "managers", "assistant")
+		if err := os.MkdirAll(logDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		logFile := filepath.Join(logDir, "manager.log")
+		if err := os.WriteFile(logFile, []byte("m1\nm2\nm3\nm4\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var journalCalls, showCalls, catCalls []string
+		runner := machineServiceRunner{
+			goos:     "linux",
+			dataDir:  dataDir,
+			lookPath: func(bin string) (string, error) { return "/usr/bin/" + bin, nil },
+			run: func(_ context.Context, _ int, name string, args ...string) ([]byte, bool, error) {
+				call := name + " " + strings.Join(args, " ")
+				if name == "systemctl" && len(args) >= 2 {
+					switch args[1] {
+					case "show":
+						if strings.Contains(call, "File") {
+							t.Fatalf("show query must not rely on non-existent *File properties: %s", call)
+						}
+						showCalls = append(showCalls, call)
+						return []byte(show241Append), false, nil
+					case "cat":
+						catCalls = append(catCalls, call)
+						return []byte(catUnit(logFile, "")), false, nil
+					}
+				}
+				journalCalls = append(journalCalls, call)
+				return []byte("journal-line\n"), false, nil
+			},
+		}
+
+		legacyUnit := proto.ServiceID(managerconf.BuiltinSystemdUnits()[1])
+		for _, id := range []proto.ServiceID{
+			"persona-manager-assistant.service",
+			"persona-manager-assistant",
+			legacyUnit,
+		} {
+			res, err := runner.logs(t.Context(), proto.MachineServiceLogsParams{Kind: "systemd", ID: id, Lines: 2})
+			if err != nil {
+				t.Fatalf("logs(%q) error: %v", id, err)
+			}
+			if res.Source != "file" || res.Content != "m3\nm4" || !res.Truncated {
+				t.Errorf("logs(%q) = %#v, want file tail m3\\nm4 truncated=true", id, res)
+			}
+		}
+		if len(showCalls) != 3 || len(catCalls) != 3 || len(journalCalls) != 0 {
+			t.Fatalf("showCalls=%v catCalls=%v journalCalls=%v", showCalls, catCalls, journalCalls)
+		}
+	})
+
+	t.Run("supported symlinked data root resolves root while still opening fixed regular log", func(t *testing.T) {
+		realDataDir := filepath.Join(t.TempDir(), "real-state")
+		logDir := filepath.Join(realDataDir, "managers", "assistant")
+		if err := os.MkdirAll(logDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(logDir, "manager.log"), []byte("s1\ns2\ns3\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		linkedDataDir := filepath.Join(t.TempDir(), ".persona")
+		if err := os.Symlink(realDataDir, linkedDataDir); err != nil {
+			t.Skipf("symlink not supported in this test environment: %v", err)
+		}
+		expectedLog := managerconf.BuiltinLogPath(linkedDataDir)
+
+		var journalCalls int
+		runner := machineServiceRunner{
+			goos:     "linux",
+			dataDir:  linkedDataDir,
+			lookPath: func(bin string) (string, error) { return "/usr/bin/" + bin, nil },
+			run: func(_ context.Context, _ int, name string, args ...string) ([]byte, bool, error) {
+				if name == "systemctl" && len(args) >= 2 {
+					switch args[1] {
+					case "show":
+						return []byte(show241Append), false, nil
+					case "cat":
+						return []byte(catUnit(expectedLog, "")), false, nil
+					}
+				}
+				journalCalls++
+				return []byte("journal-line\n"), false, nil
+			},
+		}
+
+		res, err := runner.logs(t.Context(), proto.MachineServiceLogsParams{
+			Kind:  "systemd",
+			ID:    "persona-manager-assistant.service",
+			Lines: 2,
+		})
+		if err != nil {
+			t.Fatalf("logs error: %v", err)
+		}
+		if res.Source != "file" || res.Content != "s2\ns3" || !res.Truncated || journalCalls != 0 {
+			t.Fatalf("got %#v (journalCalls=%d), want file tail s2\\ns3 truncated=true", res, journalCalls)
+		}
+
+		// Symlinks inside the resolved data root must still be rejected by O_NOFOLLOW.
+		outsideFile := filepath.Join(t.TempDir(), "outside.log")
+		if err := os.WriteFile(outsideFile, []byte("secret-outside\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		logPath := filepath.Join(logDir, "manager.log")
+		if err := os.Remove(logPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideFile, logPath); err != nil {
+			t.Fatal(err)
+		}
+		res, err = runner.logs(t.Context(), proto.MachineServiceLogsParams{
+			Kind:  "systemd",
+			ID:    "persona-manager-assistant.service",
+			Lines: 2,
+		})
+		if err != nil {
+			t.Fatalf("logs(symlinked log) error: %v", err)
+		}
+		if res.Source != "journalctl" || res.Content != "journal-line\n" || journalCalls != 1 {
+			t.Fatalf("symlinked log inside symlinked root = %#v (journalCalls=%d), want fallback to journalctl", res, journalCalls)
+		}
+	})
+
+	t.Run("unrelated service skips file lookup and uses journalctl", func(t *testing.T) {
+		dataDir := filepath.Join(t.TempDir(), ".persona")
+		var systemctlCalls, journalCalls int
+		runner := machineServiceRunner{
+			goos:     "linux",
+			dataDir:  dataDir,
+			lookPath: func(bin string) (string, error) { return "/usr/bin/" + bin, nil },
+			run: func(_ context.Context, _ int, name string, _ ...string) ([]byte, bool, error) {
+				if name == "systemctl" {
+					systemctlCalls++
+					return []byte(show241Append), false, nil
+				}
+				journalCalls++
+				return []byte("journal-line\n"), false, nil
+			},
+			openBuiltinLog: func(string, ...string) (*os.File, error) {
+				t.Fatal("unrelated service must never attempt to open manager.log")
+				return nil, errors.New("unexpected")
+			},
+		}
+
+		res, err := runner.logs(t.Context(), proto.MachineServiceLogsParams{Kind: "systemd", ID: "other.service", Lines: 10})
+		if err != nil {
+			t.Fatalf("logs error: %v", err)
+		}
+		if res.Source != "journalctl" || strings.TrimSpace(res.Content) != "journal-line" || systemctlCalls != 0 || journalCalls != 1 {
+			t.Fatalf("got %#v (systemctlCalls=%d journalCalls=%d)", res, systemctlCalls, journalCalls)
+		}
+	})
+
+	t.Run("unknown target, drop-in override, overwrite mode, pre-240 journald, command errors, and open/type errors fall back to journalctl", func(t *testing.T) {
+		outside := filepath.Join(t.TempDir(), "outside.txt")
+		if err := os.WriteFile(outside, []byte("unrelated\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cases := []struct {
+			name        string
+			showOut     func() ([]byte, bool, error)
+			catOut      func(expectedLog string) ([]byte, bool, error)
+			openFn      func(t *testing.T, dataDir string) func(string, ...string) (*os.File, error)
+			prepareDisk func(t *testing.T, dataDir string)
+		}{
+			{
+				name:    "append mode with rewritten outside target rejected",
+				showOut: func() ([]byte, bool, error) { return []byte(show241Append), false, nil },
+				catOut:  func(string) ([]byte, bool, error) { return []byte(catUnit(outside, "")), false, nil },
+			},
+			{
+				name:    "drop-in overrides StandardError to outside target",
+				showOut: func() ([]byte, bool, error) { return []byte(show241Append), false, nil },
+				catOut: func(expectedLog string) ([]byte, bool, error) {
+					return []byte(catUnit(expectedLog, "[Service]\nStandardError=append:"+outside)), false, nil
+				},
+			},
+			{
+				name:    "overwrite file mode rejected",
+				showOut: func() ([]byte, bool, error) { return []byte(show241File), false, nil },
+			},
+			{
+				name:    "pre-240 or journald unit",
+				showOut: func() ([]byte, bool, error) { return []byte(show241Journal), false, nil },
+			},
+			{
+				name:    "NeedDaemonReload=yes rejected",
+				showOut: func() ([]byte, bool, error) { return []byte(show241Reload), false, nil },
+			},
+			{
+				name:    "unit not loaded",
+				showOut: func() ([]byte, bool, error) { return []byte(show241Missing), false, nil },
+			},
+			{
+				name:    "systemctl show error",
+				showOut: func() ([]byte, bool, error) { return nil, false, errors.New("exit status 1") },
+			},
+			{
+				name:    "systemctl show truncated",
+				showOut: func() ([]byte, bool, error) { return []byte(show241Append), true, nil },
+			},
+			{
+				name:    "systemctl cat error",
+				showOut: func() ([]byte, bool, error) { return []byte(show241Append), false, nil },
+				catOut:  func(string) ([]byte, bool, error) { return nil, false, errors.New("exit status 1") },
+			},
+			{
+				name:    "systemctl cat truncated",
+				showOut: func() ([]byte, bool, error) { return []byte(show241Append), false, nil },
+				catOut:  func(expectedLog string) ([]byte, bool, error) { return []byte(catUnit(expectedLog, "")), true, nil },
+			},
+			{
+				name:    "missing regular manager.log",
+				showOut: func() ([]byte, bool, error) { return []byte(show241Append), false, nil },
+				catOut:  func(expectedLog string) ([]byte, bool, error) { return []byte(catUnit(expectedLog, "")), false, nil },
+			},
+			{
+				name:    "manager.log is a directory (non-regular)",
+				showOut: func() ([]byte, bool, error) { return []byte(show241Append), false, nil },
+				catOut:  func(expectedLog string) ([]byte, bool, error) { return []byte(catUnit(expectedLog, "")), false, nil },
+				prepareDisk: func(t *testing.T, dataDir string) {
+					if err := os.MkdirAll(filepath.Join(dataDir, "managers", "assistant", "manager.log"), 0o700); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name:    "injected open error falls back to journalctl",
+				showOut: func() ([]byte, bool, error) { return []byte(show241Append), false, nil },
+				catOut:  func(expectedLog string) ([]byte, bool, error) { return []byte(catUnit(expectedLog, "")), false, nil },
+				openFn: func(*testing.T, string) func(string, ...string) (*os.File, error) {
+					return func(string, ...string) (*os.File, error) {
+						return nil, errors.New("injected open rejection")
+					}
+				},
+			},
+			{
+				name:    "injected non-regular opened handle rejected before read",
+				showOut: func() ([]byte, bool, error) { return []byte(show241Append), false, nil },
+				catOut:  func(expectedLog string) ([]byte, bool, error) { return []byte(catUnit(expectedLog, "")), false, nil },
+				openFn: func(t *testing.T, _ string) func(string, ...string) (*os.File, error) {
+					dir := t.TempDir()
+					return func(string, ...string) (*os.File, error) {
+						return os.Open(dir)
+					}
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dataDir := filepath.Join(t.TempDir(), ".persona")
+				if err := os.MkdirAll(dataDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if tc.prepareDisk != nil {
+					tc.prepareDisk(t, dataDir)
+				}
+				expectedLog := filepath.Join(dataDir, "managers", "assistant", "manager.log")
+				var journalCalls int
+				runner := machineServiceRunner{
+					goos:     "linux",
+					dataDir:  dataDir,
+					lookPath: func(bin string) (string, error) { return "/usr/bin/" + bin, nil },
+					run: func(_ context.Context, _ int, name string, args ...string) ([]byte, bool, error) {
+						if name == "systemctl" && len(args) >= 2 {
+							switch args[1] {
+							case "show":
+								return tc.showOut()
+							case "cat":
+								if tc.catOut == nil {
+									t.Fatalf("unexpected systemctl cat call for case %q", tc.name)
+								}
+								return tc.catOut(expectedLog)
+							}
+						}
+						journalCalls++
+						return []byte("journal-line\n"), false, nil
+					},
+				}
+				if tc.openFn != nil {
+					runner.openBuiltinLog = tc.openFn(t, dataDir)
+				}
+				res, err := runner.logs(t.Context(), proto.MachineServiceLogsParams{
+					Kind:  "systemd",
+					ID:    "persona-manager-assistant.service",
+					Lines: 10,
+				})
+				if err != nil {
+					t.Fatalf("logs error: %v", err)
+				}
+				if res.Source != "journalctl" || strings.TrimSpace(res.Content) != "journal-line" || journalCalls != 1 {
+					t.Errorf("got %#v (journalCalls=%d), want journalctl fallback", res, journalCalls)
+				}
+			})
+		}
+	})
 }

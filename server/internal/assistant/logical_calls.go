@@ -42,7 +42,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -604,6 +603,7 @@ func marshalLogicalInput(ctx context.Context, method string, p map[string]any) (
 func marshalQueuedInput(ctx context.Context, method string, params map[string]any, forReceipt bool) (json.RawMessage, error) {
 	params, mem := memoryapp.PrepareQueuedDispatch(ctx, params, forReceipt)
 	queued := logicalInput{Method: method, Params: params, Memory: mem, Transport: logicalhistory.InputTransport(ctx, forReceipt)}
+	queued.Relayed = !forReceipt && models.RelayedSend(ctx) // no part of the identity: a retry may find it queued without
 	if wake, ok := ctx.Value(routedWakeKey{}).(routedWake); ok {
 		queued.Wake = &wake
 	}
@@ -637,6 +637,7 @@ type logicalInput struct {
 	Memory    *memoryapp.QueuedDispatch `json:"memory,omitempty"`
 	Transport *devicewire.NodeCall      `json:"transport,omitempty"`
 	Wake      *routedWake               `json:"card_wake,omitempty"`
+	Relayed   bool                      `json:"relayed,omitempty"`
 }
 
 // Called only after the node/hub authenticated the actual physical caller.
@@ -678,19 +679,21 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 	if !ok || c.Deleted {
 		return true, logicalRefusal(ctx, "unavailable")
 	}
-	if a.Ordinal == 1 && a.SessionID == c.SessionID && a.MachineID == c.MachineID {
-		return false, nil
-	}
-	follows := followsSetting && !s.schedule().KeepsFollowupModel(ctx, machine, session, p)
 	inherited, _ := p[larkAgentInheritedModelKey].(bool)
 	askedLauncher, _ := p["launcher"].(string)
 	askedModel, _ := p["model"].(string)
 	askedModel = strings.TrimSpace(askedModel)
-	if askedLauncher == "" && askedModel == "" && !inherited {
+	named := askedLauncher != "" || askedModel != "" || inherited
+	p[models.NamedModelParam] = named // the switch queue can't tell it from what is resolved below
+	if a.Ordinal == 1 && a.SessionID == c.SessionID && a.MachineID == c.MachineID {
+		return false, nil
+	}
+	follows := followsSetting && !s.schedule().KeepsFollowupModel(ctx, machine, session, p)
+	if !named {
 		hasLeadPin := false
 		if supervisor {
 			if _, hasLeadPin = s.models().DirectionModelPin(ctx, session); hasLeadPin {
-				if pin, ok := s.logicalLeadPinPick(ctx, machine, session, a.MachineID, a.Launcher, a.Engine, a.Model); ok {
+				if pin, ok := convswitch.LogicalLeadPin(ctx, s.models(), machine, session, a, s.segmentEngine); ok {
 					return true, s.sendOnLogicalPin(ctx, machine, session, p, a, pin, lang)
 				}
 			}
@@ -893,20 +896,18 @@ func (s *Service) segmentsEnabled(ctx context.Context) bool {
 // also for a Service a test builds as a literal.
 func (s *Service) larkAgentModel() *larkagentmodel.Component {
 	return assembly.NewLarkAgentModel(s, assembly.LarkAgentModelPorts{
-		ConversationSwitchResolver: s.conversationSwitchResolver,
-		Convswitch:                 s.convswitch,
-		HistoryWake:                s.historyWake,
-		LarkAgentConversation:      s.larkAgentConversation,
-		LarkxChannelOrigin:         s.larkAgentChannelOrigin,
-		LogicalChanged:             func() { s.logicalHistory().LogicalChanged() },
-		LogicalEngine:              s.logicalEngine,
+		LarkAgentConversation: s.larkAgentConversation,
+		LarkxChannelOrigin:    s.larkAgentChannelOrigin,
+		LogicalEngine:         s.logicalEngine,
 		LogicalSendModel: func(ctx context.Context, machine, session string, p map[string]any) (bool, error) {
 			return s.resolveLogicalSendModel(ctx, machine, session, p, i18n.From(ctx), false, false)
 		},
-		Models:             s.models,
-		SegmentsEnabled:    s.segmentsEnabled,
-		SessionEngineAgent: proto.SessionEngineAgent,
-	})
+	}, larkagentmodel.WithCollaborators(
+		s.convswitch,
+		s.models,
+		func() larkagentmodel.HistoryWaker { return s.durableHistory() },
+		func() larkagentmodel.LogicalObserver { return s.logicalHistory() },
+	))
 }
 
 // convswitch gets the conversation switch book on first use, including for a Service a test builds as a literal.
@@ -918,20 +919,8 @@ func (s *Service) convswitch() *convswitch.Component {
 		AccessibleConversationOnMachine: func(ctx context.Context, machine, self, id string) (proto.Session, error) {
 			return s.accessibleConversationOnMachine(ctx, machine, self, id)
 		},
-		AutoFresh: func() convswitch.RotationPolicy {
-			return s.autoFresh()
-		},
-		ConversationSwitch: func() convswitch.ConversationSwitch {
-			if _, ok := s.store().(logicalhistory.LogicalSwitchStore); !ok {
-				return nil
-			}
-			return s.logicalHistory()
-		},
-		ConfirmOutbound:           s.outboundGate().Confirm,
-		ConversationSwitchBlocked: s.conversationSwitchBlocked,
-		DirectionMachine:          s.directionMachineNow,
-		HistoryWake:               s.historyWake,
-		KnownSpace:                s.knownSpace,
+		DirectionMachine: s.directionMachineNow,
+		KnownSpace:       s.knownSpace,
 		LimitFallbackStatus: func(ctx context.Context, item convswitch.ConversationSwitchItem, row proto.Session,
 			fb convswitch.ConversationSwitchFallback) (valid, held bool) {
 			machine, id := item.Machine, item.ConversationID
@@ -940,25 +929,31 @@ func (s *Service) convswitch() *convswitch.Component {
 			return valid, fb.FailedTurnAt.IsZero() &&
 				(s.logicalHistory().ConversationSwitchBusy(machine, id, row) || s.meetingHooks().TurnNow(machine, id))
 		},
-		LimitRestoreNodeOffline: s.limitRestoreNodeOffline,
-		LinkDown: func(err error) bool {
-			linkErr := busError(err)
-			return errors.Is(linkErr, apierr.ErrOffline) || errors.Is(linkErr, rpc.ErrClosed)
-		},
-		LogicalChanged: func() { s.logicalHistory().LogicalChanged() },
 		MachineID: func(ctx context.Context) string {
 			return s.settings(ctx).MachineID
 		},
-		Models:              func() convswitch.SwitchModels { return s.models() },
-		PendingBatchCleared: func(ctx context.Context, id string) { s.resumeSetupRelays(ctx, "", id) },
-		Refusal:             logicalRefusal,
-	}, s.settleLimitFallbacks, s.settleMachineFallbacks, s.autoFresh().Settle))
+	},
+		convswitch.WithCollaborators(
+			func() convswitch.RotationPolicy { return s.autoFresh() },
+			func() convswitch.SwitchModels { return s.models() },
+			func() convswitch.ConversationSwitch {
+				if _, ok := s.store().(logicalhistory.LogicalSwitchStore); !ok {
+					return nil
+				}
+				return s.logicalHistory()
+			},
+			func() convswitch.OutboundConfirmer { return s.outboundGate() },
+			func() convswitch.ExecutionObserver { return s.logicalHistory() },
+			func() convswitch.HistoryWaker { return s.durableHistory() },
+			func(ctx context.Context, id string) { s.resumeSetupRelays(ctx, "", id) },
+		),
+		convswitch.WithPolicies(s.settleLimitFallbacks, s.settleMachineFallbacks, s.autoFresh().Settle),
+	))
 	return s.convswitchComponent.Load()
 }
 
 func (s *Service) conversationSwitchBlocked(machine, id string, row proto.Session, fresh bool) (blocked, needsYou bool) {
-	v := s.logicalHistory().ConversationExecutionView(machine, id, row, fresh)
-	return v.SwitchBlocked(), v.NeedsYou()
+	return s.logicalHistory().ConversationSwitchBlocked(machine, id, row, fresh)
 }
 
 func (s *Service) logicalSwitchRoutes() {
@@ -1092,14 +1087,8 @@ func (w historyWire) CachedFeed(conversation string, ids []proto.FeedID) []assis
 
 }
 
-func (w historyWire) Canonical(machine string) string { return w.canonical(machine) }
-
 func (w historyWire) ConversationAvailable(ctx context.Context, machine string, id string) error {
 	return w.conversationAvailable(ctx, machine, id)
-}
-
-func (w historyWire) Handoff(summary string, recent []prompts.HandoffTurn, partial bool) (json.RawMessage, error) {
-	return logicalhistory.MarshalBoundedHandoff(summary, recent, partial)
 }
 
 func (w historyWire) HiddenFromExtension(ctx context.Context, id string) bool {
@@ -1108,17 +1097,6 @@ func (w historyWire) HiddenFromExtension(ctx context.Context, id string) bool {
 
 func (w historyWire) HistoryAnswer(ctx context.Context, machine string, method string, raw json.RawMessage) (json.RawMessage, bool, error) {
 	return w.historyCall(ctx, machine, method, raw)
-}
-
-func (w historyWire) HistoryRewound(machine, sid string) {
-
-	w.historyChanged(machine, sid)
-	w.historyWake()
-
-}
-
-func (w historyWire) Hub() ports.Hub {
-	return w.hub
 }
 
 func (w historyWire) IsMain(ctx context.Context, machine string, sid string) bool {
@@ -1132,23 +1110,9 @@ func (w historyWire) ListedSession(ctx context.Context, machine string, sid stri
 	return w.historySession(ctx, machine, sid)
 }
 
-func (w historyWire) LogicalChanged() {
-	w.logicalHistory().LogicalChanged()
-}
-
-func (w historyWire) LogicalConversation(ctx context.Context, st ports.LogicalConversationStore, machine string, session string) (*db.LogicalConversation, error) {
-	return w.physicalLogicalConversation(ctx, st, machine, session)
-}
-
 func (w historyWire) LogicalRewind(ctx context.Context, machine string, call devicewire.NodeCall) (json.RawMessage, bool, error) {
 
 	return w.logicalCall(context.WithValue(ctx, logicalTransportKey{}, call), machine, call.Method, call.Params)
-
-}
-
-func (w historyWire) PhysicalDevices() ports.Devices {
-
-	return w.logicalHistory().PhysicalDevices()
 
 }
 
@@ -1177,12 +1141,6 @@ func (w historyWire) SupersedeQuotes(ctx context.Context, conversation string, t
 }
 
 func (w historyWire) Supervises(ctx context.Context, id string) bool { return w.supervises(ctx, id) }
-
-func (w historyWire) UnwrittenSegmentReadable(ctx context.Context, c *db.LogicalConversation, seg logwire.Segment) bool {
-
-	return w.logicalHistory().IsUnwrittenSegmentReadable(ctx, c, seg)
-
-}
 
 func (w historyWire) DeviceLayer() ports.Devices {
 	return w.devs
@@ -1382,10 +1340,6 @@ var (
 	_ logicalhistory.ScheduleServices       = historyWire{}
 	_ logicalhistory.SwitchPlatformServices = historyWire{}
 )
-
-func (w historyWire) MissingTranscript(err error) bool {
-	return logicalhistory.IsMissingTranscriptErr(err)
-}
 
 func (w historyWire) AppendFeedOnce(ctx context.Context, id, conversation, kind, ref string, body any) (bool, error) {
 	return w.appendFeedOnce(ctx, id, conversation, kind, ref, body)

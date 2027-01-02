@@ -54,7 +54,7 @@ func TestOmpLiveAttachesToHerdrAndRuntime(t *testing.T) {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	findJoinedRow := func() (proto.Session, bool) {
-		for _, s := range n.sessionList(ctx, true) {
+		for _, s := range n.listing().List(ctx, true) {
 			if s.Agent == ompAgent && s.PaneID != "" && s.SpaceKind == "herdr" && s.ReadOnlyReason == "" {
 				return s, true
 			}

@@ -90,6 +90,29 @@ fn number(n: f64, encoding: Encoding) -> String {
     format!("{sign}{digits}")
 }
 
+// Export uses the SDK's original object order and number spellings, not the transport
+// clipping budget. Pick the first nonblank string by priority, not by insertion order.
+#[cfg(feature = "chat-replay")]
+pub(crate) fn sdk_arguments(raw: &RawValue, fields: &[&str]) -> Option<(String, Option<String>)> {
+    use crate::projection_input::web_whitespace;
+    let doc = Document::read(raw, Encoding::Sdk)?;
+    let subject = match &doc.nodes[0].part {
+        Part::Object(ids) => fields.iter().find_map(|field| {
+            let i = ids.binary_search_by(|&i| doc.nodes[i].name().cmp(field)).ok()?;
+            match &doc.nodes[ids[i]].part {
+                Part::Text(s) if !s.decoded.trim_matches(web_whitespace).is_empty() => Some(s.decoded.to_string()),
+                _ => None,
+            }
+        }),
+        Part::Array(_) | Part::Text(_) => None,
+        // Object.keys on a number or boolean has no enumerable properties.
+        Part::Atom(_) => return Some((String::new(), None)),
+        Part::Detached => return None,
+    };
+    let size = doc.encoded_size();
+    Some((doc.render(size), subject))
+}
+
 impl<'a> Document<'a> {
     pub fn read(raw: &'a RawValue, encoding: Encoding) -> Option<Self> {
         let mut doc = Self {

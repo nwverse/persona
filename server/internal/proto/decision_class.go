@@ -174,6 +174,7 @@ func SettingDecisionClass(key, action string, hasFields bool) DecisionClass {
 		key == "agents.blocked_claude_dirs",
 		key == "agents.blocked_codex_dirs",
 		key == "agents.op_guard",
+		key == "agents.model_run_slots",
 		strings.HasPrefix(key, "extension."):
 		return DecisionOwnerKnows
 	}

@@ -89,6 +89,10 @@ func (s *hubRecordStore) Insert(ctx context.Context, scope Scope, capture Captur
 	if err := s.checkScope(scope); err != nil {
 		return Capture{}, false, err
 	}
+	if err := capture.validateMetadata(); err != nil {
+		return Capture{}, false, err
+	}
+	capture.Tags, _ = normalizeTags(capture.Tags)
 	existing, found, err := s.GetByOperation(ctx, scope, capture.ClientOperationID)
 	if err != nil {
 		return Capture{}, false, err
@@ -175,6 +179,9 @@ func (s *hubRecordStore) List(ctx context.Context, scope Scope, filter Filter) (
 	if err := s.checkScope(scope); err != nil {
 		return nil, err
 	}
+	if err := validateProject(filter.Project); err != nil {
+		return nil, err
+	}
 	if filter.Limit < 0 {
 		return nil, nil
 	}
@@ -209,7 +216,8 @@ func (s *hubRecordStore) List(ctx context.Context, scope Scope, filter Filter) (
 		collection, order = recordCollectionCaptures, "sort_desc"
 	}
 	rows, err := s.scan(ctx, collection, order, lower, nil, func(capture Capture) bool {
-		return (len(filter.Statuses) == 0 || recordContainsStatus(filter.Statuses, capture.Status)) &&
+		return (filter.Project == "" || capture.Project == filter.Project) &&
+			(len(filter.Statuses) == 0 || recordContainsStatus(filter.Statuses, capture.Status)) &&
 			(filter.UpdatedSince.IsZero() || !capture.UpdatedAt.Before(filter.UpdatedSince))
 	}, stop)
 	if err != nil {
@@ -229,8 +237,11 @@ const historyPageMost = 100
 // HistoryPage reads the main captures collection in its creation-time order and keysets after the cursor. The main
 // collection holds every status, including filed and dismissed rows, so the owner history is complete without a
 // second index.
-func (s *hubRecordStore) HistoryPage(ctx context.Context, scope Scope, cursor HistoryCursor, limit int) (HistoryPage, error) {
+func (s *hubRecordStore) HistoryPage(ctx context.Context, scope Scope, cursor HistoryCursor, limit int, project string) (HistoryPage, error) {
 	if err := s.checkScope(scope); err != nil {
+		return HistoryPage{}, err
+	}
+	if err := validateProject(project); err != nil {
 		return HistoryPage{}, err
 	}
 	if limit <= 0 {
@@ -256,7 +267,7 @@ func (s *hubRecordStore) HistoryPage(ctx context.Context, scope Scope, cursor Hi
 		upper = captureSortKey(position.CreatedAt.Add(time.Nanosecond))
 	}
 	rows, err := s.scan(ctx, recordCollectionCaptures, "sort_desc", nil, upper, func(capture Capture) bool {
-		return position == nil || isOlderCapture(capture, *position)
+		return (project == "" || capture.Project == project) && (position == nil || isOlderCapture(capture, *position))
 	}, limit+1)
 	if err != nil {
 		return HistoryPage{}, err
@@ -354,7 +365,7 @@ func (s *hubRecordStore) work(ctx context.Context, scope Scope, collection strin
 
 func (s *hubRecordStore) SaveClassification(ctx context.Context, scope Scope, id CaptureID, result Classification, notify bool, at time.Time) (bool, error) {
 	return s.update(ctx, scope, id, func(capture *Capture) bool {
-		if capture.Status != StatusNew && capture.Status != StatusSorted {
+		if (capture.AutoTag != nil && !*capture.AutoTag) || (capture.Status != StatusNew && capture.Status != StatusSorted) {
 			return false
 		}
 		if notify && capture.Status == StatusNew {
@@ -651,9 +662,16 @@ func decodeCapture(record wire.StorageRecord) (Capture, error) {
 		return Capture{}, errors.New("capture record is corrupt: invalid UTF-8")
 	}
 	var capture Capture
+	if !validMetadataJSON(data) {
+		return Capture{}, errors.New("invalid capture metadata")
+	}
 	if err := json.Unmarshal(data, &capture); err != nil {
 		return Capture{}, fmt.Errorf("capture record is corrupt: %w", err)
 	}
+	if err := capture.validateMetadata(); err != nil {
+		return Capture{}, err
+	}
+	capture.Tags, _ = normalizeTags(capture.Tags)
 	if capture.ID == "" {
 		return Capture{}, errors.New("capture record is corrupt: missing id")
 	}

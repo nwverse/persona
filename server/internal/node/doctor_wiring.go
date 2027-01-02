@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/localext/program"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -43,7 +44,7 @@ func DefaultDoctorOptions() (doctor.Options, error) {
 		NodeSock: nodeSock, RuntimeSock: RuntimeSocketPath(), HerdrSock: herdr.SocketPath(),
 		ClaudeConfigDir: nodeclient.ClaudeDir(home), ClaudeVersion: claudeVersion, ClaudeProbe: claudeProbe,
 		Orca:          func(ctx context.Context) proto.Engine { return orcaEngine(ctx, orcaClient()) },
-		SessionRoutes: sessionRoutesCheckFromNode(nodeSock),
+		SessionRoutes: sessionlist.SessionRoutesCheckFromNode(nodeSock),
 		CodexHooks:    codexHooksCheckFromNode(nodeSock, home),
 		CodexHooksFix: codexHooksFixFor(home, dir, bin),
 		ClaudePlugin:  doctorClaudePlugin,
@@ -154,7 +155,7 @@ func (n *Node) doctorOptions() doctor.Options {
 		NodeSock: nodeclient.SocketPath(), RuntimeSock: RuntimeSocketPath(), HerdrSock: herdr.SocketPath(),
 		ClaudeConfigDir: nodeclient.ClaudeDir(n.home), ClaudeVersion: claudeVersion, ClaudeProbe: claudeProbe,
 		Orca:          func(ctx context.Context) proto.Engine { return orcaEngine(ctx, orcaClient()) },
-		SessionRoutes: n.sessionRoutesCheckIn,
+		SessionRoutes: n.routes().SessionRoutesCheckIn,
 		CodexHooks: func(ctx context.Context, lang i18n.Lang) (doctor.Check, bool) {
 			return doctor.CodexHooksCheck(ctx, lang, n.hookSource())
 		},

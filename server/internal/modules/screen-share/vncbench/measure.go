@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"image"
 	"math"
 	"os"
@@ -52,10 +53,7 @@ func (r *recorder) write(b []byte) {
 func (r *recorder) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if err := r.w.Flush(); err != nil {
-		return err
-	}
-	return r.f.Close()
+	return errors.Join(r.w.Flush(), r.f.Close())
 }
 
 func itoa(n int) string {

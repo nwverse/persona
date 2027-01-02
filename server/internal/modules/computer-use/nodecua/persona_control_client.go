@@ -205,10 +205,29 @@ func (s *controlService) ControlStatus(ctx context.Context) proto.PersonaControl
 	out.Accessibility = s.accessibility
 	s.sessMu.Unlock()
 	if dialer := currentControlDialer(); dialer != nil {
-		if checker, ok := dialer.(interface{ ControlAvailable(context.Context) bool }); ok {
-			out.Available = checker.ControlAvailable(ctx)
-		} else {
-			out.Available = true
+		applied := false
+		if provider, ok := dialer.(interface {
+			ControlStatus(context.Context) proto.PersonaControlStatus
+		}); ok {
+			remote := provider.ControlStatus(ctx)
+			if remote.Backend != "" || remote.Available || remote.Accessibility != "" ||
+				remote.DisplayBackend != "" || remote.Consent != "" || remote.LastError != "" {
+				out.Available = remote.Available
+				if remote.Accessibility != "" {
+					out.Accessibility = remote.Accessibility
+				}
+				out.DisplayBackend = remote.DisplayBackend
+				out.Consent = remote.Consent
+				out.LastError = remote.LastError
+				applied = true
+			}
+		}
+		if !applied {
+			if checker, ok := dialer.(interface{ ControlAvailable(context.Context) bool }); ok {
+				out.Available = checker.ControlAvailable(ctx)
+			} else {
+				out.Available = true
+			}
 		}
 	}
 	return out

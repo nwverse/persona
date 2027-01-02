@@ -1,1155 +1,472 @@
 import Foundation
-import PersonaExtensionWire
 import PersonaWire
 import TasksKernel
 
-// MARK: - Direction OKR Query
+// MARK: - Direction OKR reads
 
-/// Read-only query for `GET /api/v1/modules/task-workspace/okr/directions/{id}` (#41219).
-/// By default `includePresentation` is `false` so no custom presentation or fact rows are requested.
-/// When the user explicitly expands custom details, `includePresentation: true` sends `presentation=view`
-/// along with 1-indexed `page` and optional pinned `observation_id` to prevent cross-batch mixing.
-public struct DirectionOKRBoardQuery: Equatable, Sendable {
-    public let tenureID: String?
-    public let includePresentation: Bool
-    public let page: Int?
-    public let observationID: String?
+/// Read query for `GET /api/v1/modules/task-workspace/directions/{id}/okr`.
+/// The full snapshot is read without an ID filter. A KR ID reads only its notes page; a metric ID reads only its points page.
+public struct DirectionOKRPageRequest: Equatable, Sendable {
+    public let krID: String?
+    public let metricID: String?
+    public let cursor: String?
+    public let limit: Int?
 
     public init(
-        tenureID: String? = nil,
-        includePresentation: Bool = false,
-        page: Int? = nil,
-        observationID: String? = nil
+        krID: String? = nil,
+        metricID: String? = nil,
+        cursor: String? = nil,
+        limit: Int? = nil
     ) {
-        self.tenureID = NonEmptyString.normalize(tenureID)
-        self.includePresentation = includePresentation
-        if includePresentation, let page, page >= 1 {
-            self.page = page
+        self.krID = NonEmptyString.normalize(krID)
+        self.metricID = NonEmptyString.normalize(metricID)
+        self.cursor = NonEmptyString.normalize(cursor)
+        if let limit, (1...100).contains(limit) {
+            self.limit = limit
         } else {
-            self.page = nil
-        }
-        if includePresentation, let trimmedObs = NonEmptyString.normalize(observationID) {
-            self.observationID = trimmedObs
-        } else {
-            self.observationID = nil
+            self.limit = nil
         }
     }
 
     var queryItems: [URLQueryItem] {
         var items: [URLQueryItem] = []
-        if let tenureID {
-            items.append(URLQueryItem(name: "tenure_id", value: tenureID))
+        if let krID {
+            items.append(URLQueryItem(name: "kr_id", value: krID))
         }
-        if includePresentation {
-            items.append(URLQueryItem(name: "presentation", value: "view"))
-            if let page {
-                items.append(URLQueryItem(name: "page", value: String(page)))
-            }
-            if let observationID {
-                items.append(URLQueryItem(name: "observation_id", value: observationID))
-            }
+        if let metricID {
+            items.append(URLQueryItem(name: "metric_id", value: metricID))
+        }
+        if let cursor {
+            items.append(URLQueryItem(name: "cursor", value: cursor))
+        }
+        if let limit {
+            items.append(URLQueryItem(name: "limit", value: String(limit)))
         }
         return items
     }
 }
 
-// MARK: - Unavailable Error Classification
-
-/// Returns `true` when the Direction OKR endpoint is disabled, missing on an older Hub,
-/// or record storage / direction is unavailable (404 / 501 / 503).
+/// Returns true when the direction OKR endpoint is missing, disabled, or its record store is unavailable.
+/// Such a Hub must keep the direction task and chat UI working and simply hide the OKR card.
 public func isDirectionOKRUnavailable(_ error: any Error) -> Bool {
     guard let requestError = error as? TaskRequestError else { return false }
     guard case .http(let status, let code, _) = requestError else { return false }
     if status == 404 || status == 501 || status == 503 {
         return true
     }
-    return code == "storage_unavailable" || code == "direction_not_found"
+    return code == "storage_unavailable"
+        || code == "direction_not_found"
+        || code == "not_found"
+        || code == "unavailable"
 }
 
-// MARK: - Wire Enums (Forward-Compatible)
+// MARK: - Snapshot models
 
-public enum DirectionOKRCyclePhase: UnknownFallbackEnum {
-    case planning
-    case tracking
-    case review
-    case closed
-    case unknown(String)
-
-    public init?(knownWireValue: String) {
-        switch knownWireValue {
-        case "planning": self = .planning
-        case "tracking": self = .tracking
-        case "review": self = .review
-        case "closed": self = .closed
-        default: return nil
-        }
-    }
-
-    public static func unknownFallback(_ rawValue: String) -> Self { .unknown(rawValue) }
-}
-
-public enum DirectionOKRCycleStatus: UnknownFallbackEnum {
-    case draft
-    case active
+/// The server-owned status of a key result. The client never derives status from tasks, notes or metrics.
+public enum DirectionOKRKRStatus: UnknownFallbackEnum, Sendable {
+    case met
+    case partial
+    case notMet
     case paused
-    case completed
-    case archived
     case unknown(String)
 
-    public init?(knownWireValue: String) {
-        switch knownWireValue {
-        case "draft": self = .draft
-        case "active": self = .active
+    public init?(knownWireValue value: String) {
+        switch value {
+        case "met": self = .met
+        case "partial": self = .partial
+        case "not_met": self = .notMet
         case "paused": self = .paused
-        case "completed": self = .completed
-        case "archived": self = .archived
         default: return nil
         }
     }
 
     public static func unknownFallback(_ rawValue: String) -> Self { .unknown(rawValue) }
-}
 
-public enum DirectionOKRMetricDirection: UnknownFallbackEnum {
-    case lowerIsBetter
-    case higherIsBetter
-    case unknown(String)
-
-    public init?(knownWireValue: String) {
-        switch knownWireValue {
-        case "lower_is_better": self = .lowerIsBetter
-        case "higher_is_better": self = .higherIsBetter
-        default: return nil
-        }
-    }
-
-    public static func unknownFallback(_ rawValue: String) -> Self { .unknown(rawValue) }
-}
-
-public enum DirectionOKRSeriesRole: UnknownFallbackEnum {
-    case primary
-    case control
-    case history
-    case unknown(String)
-
-    public init?(knownWireValue: String) {
-        switch knownWireValue {
-        case "primary": self = .primary
-        case "control": self = .control
-        case "history": self = .history
-        default: return nil
-        }
-    }
-
-    public static func unknownFallback(_ rawValue: String) -> Self { .unknown(rawValue) }
-}
-
-public enum DirectionOKRMeasurementTrust: UnknownFallbackEnum {
-    case missing
-    case trusted
-    case provisional
-    case untrusted
-    case definitionChanged
-    case unknown(String)
-
-    public init?(knownWireValue: String) {
-        switch knownWireValue {
-        case "missing": self = .missing
-        case "trusted": self = .trusted
-        case "provisional": self = .provisional
-        case "untrusted": self = .untrusted
-        case "definition_changed": self = .definitionChanged
-        default: return nil
-        }
-    }
-
-    public static func unknownFallback(_ rawValue: String) -> Self { .unknown(rawValue) }
-}
-
-public enum DirectionOKRTargetStatus: UnknownFallbackEnum {
-    case notConfigured
-    case noBaseline
-    case noMeasurement
-    case achieved
-    case notAchieved
-    case incomparable
-    case unknown(String)
-
-    public init?(knownWireValue: String) {
-        switch knownWireValue {
-        case "not_configured": self = .notConfigured
-        case "no_baseline": self = .noBaseline
-        case "no_measurement": self = .noMeasurement
-        case "achieved": self = .achieved
-        case "not_achieved": self = .notAchieved
-        case "incomparable": self = .incomparable
-        default: return nil
-        }
-    }
-
-    public static func unknownFallback(_ rawValue: String) -> Self { .unknown(rawValue) }
-}
-
-public enum DirectionOKRBudgetStatus: UnknownFallbackEnum {
-    case notConfigured
-    case unknown
-    case within
-    case exceeded
-    case other(String)
-
-    public init?(knownWireValue: String) {
-        switch knownWireValue {
-        case "not_configured": self = .notConfigured
-        case "unknown": self = .unknown
-        case "within": self = .within
-        case "exceeded": self = .exceeded
-        default: return nil
-        }
-    }
-
-    public static func unknownFallback(_ rawValue: String) -> Self { .other(rawValue) }
-}
-
-public enum DirectionOKRBudgetAnomaly: UnknownFallbackEnum {
-    case notConfigured
-    case unknown
-    case none
-    case pendingRetest
-    case persistentExceeded
-    case other(String)
-
-    public init?(knownWireValue: String) {
-        switch knownWireValue {
-        case "not_configured": self = .notConfigured
-        case "unknown": self = .unknown
-        case "none": self = .none
-        case "pending_retest": self = .pendingRetest
-        case "persistent_exceeded": self = .persistentExceeded
-        default: return nil
-        }
-    }
-
-    public static func unknownFallback(_ rawValue: String) -> Self { .other(rawValue) }
-}
-
-public enum DirectionOKRChangeSignificance: UnknownFallbackEnum {
-    case observing
-    case normalJitter
-    case pendingRetest
-    case confirmedChange
-    case noChange
-    case incomparable
-    case unknown(String)
-
-    public init?(knownWireValue: String) {
-        switch knownWireValue {
-        case "observing": self = .observing
-        case "normal_jitter": self = .normalJitter
-        case "pending_retest": self = .pendingRetest
-        case "confirmed_change": self = .confirmedChange
-        case "no_change": self = .noChange
-        case "incomparable": self = .incomparable
-        default: return nil
-        }
-    }
-
-    public static func unknownFallback(_ rawValue: String) -> Self { .unknown(rawValue) }
-}
-
-public enum DirectionOKRAttributionStatus: UnknownFallbackEnum {
-    case none
-    case verifiedSelf
-    case verifiedExternal
-    case mixed
-    case unverified
-    case unknown(String)
-
-    public init?(knownWireValue: String) {
-        switch knownWireValue {
-        case "none": self = .none
-        case "verified_self": self = .verifiedSelf
-        case "verified_external": self = .verifiedExternal
-        case "mixed": self = .mixed
-        case "unverified": self = .unverified
-        default: return nil
-        }
-    }
-
-    public static func unknownFallback(_ rawValue: String) -> Self { .unknown(rawValue) }
-}
-
-public enum DirectionOKRFreshnessState: UnknownFallbackEnum {
-    case fresh
-    case stale
-    case missing
-    case unknown(String)
-
-    public init?(knownWireValue: String) {
-        switch knownWireValue {
-        case "fresh": self = .fresh
-        case "stale": self = .stale
-        case "missing": self = .missing
-        default: return nil
-        }
-    }
-
-    public static func unknownFallback(_ rawValue: String) -> Self { .unknown(rawValue) }
-}
-
-public enum DirectionOKRCollectionState: UnknownFallbackEnum {
-    case active
-    case unauthorized
-    case offline
-    case unconfigured
-    case unknown(String)
-
-    public init?(knownWireValue: String) {
-        switch knownWireValue {
-        case "active": self = .active
-        case "unauthorized": self = .unauthorized
-        case "offline": self = .offline
-        case "unconfigured": self = .unconfigured
-        default: return nil
-        }
-    }
-
-    public static func unknownFallback(_ rawValue: String) -> Self { .unknown(rawValue) }
-}
-
-public enum DirectionOKRBindingState: UnknownFallbackEnum {
-    case off
-    case unbound
-    case unavailable
-    case bound
-    case unknown(String)
-
-    public init?(knownWireValue: String) {
-        switch knownWireValue {
-        case "off": self = .off
-        case "unbound": self = .unbound
-        case "unavailable": self = .unavailable
-        case "bound": self = .bound
-        default: return nil
-        }
-    }
-
-    public static func unknownFallback(_ rawValue: String) -> Self { .unknown(rawValue) }
-}
-
-public enum DirectionOKRPresentationKind: UnknownFallbackEnum {
-    case table
-    case matrixGrid
-    case chart
-    case unknown(String)
-
-    public init?(knownWireValue: String) {
-        switch knownWireValue {
-        case "table": self = .table
-        case "matrix_grid": self = .matrixGrid
-        case "chart": self = .chart
-        default: return nil
-        }
-    }
-
-    public static func unknownFallback(_ rawValue: String) -> Self { .unknown(rawValue) }
-}
-
-public enum DirectionOKRPresentationStatus: UnknownFallbackEnum {
-    case active
-    case unconfigured
-    case contractChanged
-    case coherenceConflict
-    case noFacts
-    case viewTooLarge
-    case unknown(String)
-
-    public init?(knownWireValue: String) {
-        switch knownWireValue {
-        case "active": self = .active
-        case "unconfigured": self = .unconfigured
-        case "contract_changed": self = .contractChanged
-        case "coherence_conflict": self = .coherenceConflict
-        case "no_facts": self = .noFacts
-        case "view_too_large": self = .viewTooLarge
-        default: return nil
-        }
-    }
-
-    public static func unknownFallback(_ rawValue: String) -> Self { .unknown(rawValue) }
-}
-
-// MARK: - Wire Structs
-
-public struct DirectionOKRControls: Decodable, Equatable, Sendable {
-    public let uiVisible: Bool
-    public let targetAccepted: Bool
-    public let collectionAuthorized: Bool
-    public let alertsSubscribed: Bool
-
-    public init(
-        uiVisible: Bool = true,
-        targetAccepted: Bool = false,
-        collectionAuthorized: Bool = false,
-        alertsSubscribed: Bool = false
-    ) {
-        self.uiVisible = uiVisible
-        self.targetAccepted = targetAccepted
-        self.collectionAuthorized = collectionAuthorized
-        self.alertsSubscribed = alertsSubscribed
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case uiVisible = "ui_visible"
-        case targetAccepted = "target_accepted"
-        case collectionAuthorized = "collection_authorized"
-        case alertsSubscribed = "alerts_subscribed"
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.uiVisible = c.decodeLossy(Bool.self, forKey: .uiVisible, default: true)
-        self.targetAccepted = c.decodeLossy(Bool.self, forKey: .targetAccepted, default: false)
-        self.collectionAuthorized = c.decodeLossy(Bool.self, forKey: .collectionAuthorized, default: false)
-        self.alertsSubscribed = c.decodeLossy(Bool.self, forKey: .alertsSubscribed, default: false)
-    }
-}
-
-public struct DirectionOKRCollectionBinding: Decodable, Equatable, Sendable {
-    public let state: DirectionOKRBindingState
-    public let nextRunAt: Date?
-    public let lastAttemptAt: Date?
-    public let lastMeasuredAt: Date?
-
-    private enum CodingKeys: String, CodingKey {
-        case state
-        case nextRunAt = "next_run_at"
-        case lastAttemptAt = "last_attempt_at"
-        case lastMeasuredAt = "last_measured_at"
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.state = try c.decode(DirectionOKRBindingState.self, forKey: .state)
-        self.nextRunAt = decodeOptionalOKRDate(from: c, forKey: .nextRunAt)
-        self.lastAttemptAt = decodeOptionalOKRDate(from: c, forKey: .lastAttemptAt)
-        self.lastMeasuredAt = decodeOptionalOKRDate(from: c, forKey: .lastMeasuredAt)
-    }
-}
-
-public struct DirectionOKRCycle: Decodable, Equatable, Sendable {
-    public let id: String
-    public let directionID: String
-    public let tenureID: String
-    public let title: String
-    public let objective: String?
-    public let phase: DirectionOKRCyclePhase
-    public let periodStart: Date?
-    public let periodEnd: Date?
-    public let status: DirectionOKRCycleStatus
-    public let revision: UInt64?
-
-    private enum CodingKeys: String, CodingKey {
-        case id
-        case directionID = "direction_id"
-        case tenureID = "tenure_id"
-        case title
-        case objective
-        case phase
-        case periodStart = "period_start"
-        case periodEnd = "period_end"
-        case status
-        case revision
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try c.decode(String.self, forKey: .id)
-        self.directionID = c.decodeLossy(String.self, forKey: .directionID, default: "")
-        self.tenureID = c.decodeLossy(String.self, forKey: .tenureID, default: "")
-        self.title = try c.decode(String.self, forKey: .title)
-        self.objective = c.decodeLossyIfPresent(String.self, forKey: .objective)
-        self.phase = try c.decode(DirectionOKRCyclePhase.self, forKey: .phase)
-        self.periodStart = decodeOptionalOKRDate(from: c, forKey: .periodStart)
-        self.periodEnd = decodeOptionalOKRDate(from: c, forKey: .periodEnd)
-        self.status = try c.decode(DirectionOKRCycleStatus.self, forKey: .status)
-        self.revision = c.decodeLossyIfPresent(UInt64.self, forKey: .revision)
-    }
-}
-
-public struct DirectionOKRCycleSnapshot: Decodable, Equatable, Sendable {
-    public let cycle: DirectionOKRCycle
-    public let metrics: [DirectionOKRMetricSpec]
-    public let revision: UInt64
-    public let updatedAt: Date?
-
-    private enum CodingKeys: String, CodingKey {
-        case cycle
-        case metrics
-        case revision
-        case updatedAt = "updated_at"
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.cycle = try c.decode(DirectionOKRCycle.self, forKey: .cycle)
-        self.metrics = c.decodeLossy([DirectionOKRMetricSpec].self, forKey: .metrics, default: [])
-        self.revision = c.decodeLossy(UInt64.self, forKey: .revision, default: 0)
-        self.updatedAt = decodeOptionalOKRDate(from: c, forKey: .updatedAt)
-    }
-}
-
-public struct DirectionOKRMetricSpec: Decodable, Equatable, Identifiable, Sendable {
-    public let id: String
-    public let directionID: String
-    public let title: String
-    public let unit: String?
-    public let statistic: String?
-    public let direction: DirectionOKRMetricDirection
-    public let baseline: Double?
-    public let target: Double?
-    public let budgetLimit: Double?
-    public let definitionVersion: String
-
-    private enum CodingKeys: String, CodingKey {
-        case id
-        case directionID = "direction_id"
-        case title
-        case unit
-        case statistic
-        case direction
-        case baseline
-        case target
-        case budgetLimit = "budget_limit"
-        case definitionVersion = "definition_version"
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try c.decode(String.self, forKey: .id)
-        self.directionID = c.decodeLossy(String.self, forKey: .directionID, default: "")
-        self.title = try c.decode(String.self, forKey: .title)
-        self.unit = c.decodeLossyIfPresent(String.self, forKey: .unit)
-        self.statistic = c.decodeLossyIfPresent(String.self, forKey: .statistic)
-        self.direction = c.decodeLossy(DirectionOKRMetricDirection.self, forKey: .direction, default: .higherIsBetter)
-        self.baseline = c.decodeLossyIfPresent(Double.self, forKey: .baseline)
-        self.target = c.decodeLossyIfPresent(Double.self, forKey: .target)
-        self.budgetLimit = c.decodeLossyIfPresent(Double.self, forKey: .budgetLimit)
-        self.definitionVersion = c.decodeLossy(String.self, forKey: .definitionVersion, default: "")
-    }
-}
-
-public struct DirectionOKRMetricSeries: Decodable, Equatable, Identifiable, Sendable {
-    public let id: String
-    public let metricID: String
-    public let envFingerprint: String
-    public let role: DirectionOKRSeriesRole
-    public let baselineObservationID: String?
-
-    private enum CodingKeys: String, CodingKey {
-        case id
-        case metricID = "metric_id"
-        case envFingerprint = "env_fingerprint"
-        case role
-        case baselineObservationID = "baseline_observation_id"
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try c.decode(String.self, forKey: .id)
-        self.metricID = c.decodeLossy(String.self, forKey: .metricID, default: "")
-        self.envFingerprint = c.decodeLossy(String.self, forKey: .envFingerprint, default: "")
-        self.role = c.decodeLossy(DirectionOKRSeriesRole.self, forKey: .role, default: .primary)
-        self.baselineObservationID = c.decodeLossyIfPresent(String.self, forKey: .baselineObservationID)
-    }
-}
-
-/// Authoritative server-computed series reconciliation. Clients render these values directly
-/// and never recompute business completion rates from fact rows.
-public struct DirectionOKRSeriesState: Decodable, Equatable, Sendable {
-    public let series: DirectionOKRMetricSeries
-    public let baseline: Double
-    public let current: Double?
-    public let netChange: Double?
-    public let verifiedSelf: Double
-    public let verifiedExternal: Double
-    public let unverified: Double
-    public let progressRatio: Double?
-    public let changeRate: Double?
-    public let measurementTrust: DirectionOKRMeasurementTrust
-    public let targetStatus: DirectionOKRTargetStatus
-    public let budgetStatus: DirectionOKRBudgetStatus
-    public let budgetAnomaly: DirectionOKRBudgetAnomaly?
-    public let changeSignificance: DirectionOKRChangeSignificance
-    public let attributionStatus: DirectionOKRAttributionStatus
-    public let baselineObservationID: String?
-    public let currentObservationID: String?
-    public let lastMeasuredAt: Date?
-    public let freshnessState: DirectionOKRFreshnessState?
-    public let collectionState: DirectionOKRCollectionState?
-    public let updatedAt: Date?
-
-    /// True only when the series carries a real current measurement rather than an absent value
-    /// (or an older server's baseline/zero fallback, including definition-migration fallbacks
-    /// without a backing current observation).
-    public var hasCurrentMeasurement: Bool {
-        guard let current, current.isFinite else { return false }
-        if measurementTrust == .missing || targetStatus == .noMeasurement || targetStatus == .noBaseline {
-            return false
-        }
-        if (measurementTrust == .untrusted || measurementTrust == .definitionChanged) &&
-            (currentObservationID == nil || currentObservationID?.isEmpty == true) {
-            return false
-        }
+    public var isKnown: Bool {
+        if case .unknown = self { return false }
         return true
     }
+}
+
+public struct DirectionOKRKeyResult: Decodable, Sendable, Identifiable {
+    public let id: String
+    public let title: String
+    public let scale: String?
+    public let status: DirectionOKRKRStatus?
+    public let criteria: [String]
+    public let linkedTaskIDs: [String]
 
     private enum CodingKeys: String, CodingKey {
-        case series
-        case baseline
-        case current
-        case netChange = "net_change"
-        case verifiedSelf = "verified_self"
-        case verifiedExternal = "verified_external"
-        case unverified
-        case progressRatio = "progress_ratio"
-        case changeRate = "change_rate"
-        case measurementTrust = "measurement_trust"
-        case targetStatus = "target_status"
-        case budgetStatus = "budget_status"
-        case budgetAnomaly = "budget_anomaly"
-        case changeSignificance = "change_significance"
-        case attributionStatus = "attribution_status"
-        case baselineObservationID = "baseline_observation_id"
-        case currentObservationID = "current_observation_id"
-        case lastMeasuredAt = "last_measured_at"
-        case freshnessState = "freshness_state"
-        case collectionState = "collection_state"
+        case id, title, scale, status, criteria
+        case linkedTaskIDs = "linked_task_ids"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        scale = try c.decodeIfPresent(String.self, forKey: .scale)
+        status = try c.decodeIfPresent(DirectionOKRKRStatus.self, forKey: .status)
+        criteria = Self.stringArray(c, forKey: .criteria)
+        linkedTaskIDs = DirectionOKRModel.uniqueIDs(Self.stringArray(c, forKey: .linkedTaskIDs))
+    }
+
+    private static func stringArray(_ c: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> [String] {
+        (try? c.decodeIfPresent([String].self, forKey: key)) ?? []
+    }
+}
+
+public struct DirectionOKRRecord: Decodable, Sendable {
+    public let directionID: String
+    public let revision: UInt64
+    public let enabled: Bool
+    public let objective: String
+    public let guardrails: [String]
+    public let outOfScope: [String]
+    public let keyResults: [DirectionOKRKeyResult]
+    public let updatedAt: Date?
+
+    private enum CodingKeys: String, CodingKey {
+        case directionID = "direction_id"
+        case revision, enabled, objective, guardrails
+        case outOfScope = "out_of_scope"
+        case keyResults = "key_results"
         case updatedAt = "updated_at"
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.series = try c.decode(DirectionOKRMetricSeries.self, forKey: .series)
-        self.baseline = c.decodeLossy(Double.self, forKey: .baseline, default: 0)
-        self.current = c.decodeLossyIfPresent(Double.self, forKey: .current)
-        self.netChange = c.decodeLossyIfPresent(Double.self, forKey: .netChange)
-        self.verifiedSelf = c.decodeLossy(Double.self, forKey: .verifiedSelf, default: 0)
-        self.verifiedExternal = c.decodeLossy(Double.self, forKey: .verifiedExternal, default: 0)
-        self.unverified = c.decodeLossy(Double.self, forKey: .unverified, default: 0)
-        self.progressRatio = c.decodeLossyIfPresent(Double.self, forKey: .progressRatio)
-        self.changeRate = c.decodeLossyIfPresent(Double.self, forKey: .changeRate)
-        self.measurementTrust = c.decodeLossy(DirectionOKRMeasurementTrust.self, forKey: .measurementTrust, default: .missing)
-        self.targetStatus = c.decodeLossy(DirectionOKRTargetStatus.self, forKey: .targetStatus, default: .notConfigured)
-        self.budgetStatus = c.decodeLossy(DirectionOKRBudgetStatus.self, forKey: .budgetStatus, default: .notConfigured)
-        self.budgetAnomaly = c.decodeLossyIfPresent(DirectionOKRBudgetAnomaly.self, forKey: .budgetAnomaly)
-        self.changeSignificance = c.decodeLossy(DirectionOKRChangeSignificance.self, forKey: .changeSignificance, default: .observing)
-        self.attributionStatus = c.decodeLossy(DirectionOKRAttributionStatus.self, forKey: .attributionStatus, default: .none)
-        self.baselineObservationID = NonEmptyString.normalize(c.decodeLossyIfPresent(String.self, forKey: .baselineObservationID))
-        self.currentObservationID = NonEmptyString.normalize(c.decodeLossyIfPresent(String.self, forKey: .currentObservationID))
-        self.lastMeasuredAt = decodeOptionalOKRDate(from: c, forKey: .lastMeasuredAt)
-        self.freshnessState = c.decodeLossyIfPresent(DirectionOKRFreshnessState.self, forKey: .freshnessState)
-        self.collectionState = c.decodeLossyIfPresent(DirectionOKRCollectionState.self, forKey: .collectionState)
-        self.updatedAt = decodeOptionalOKRDate(from: c, forKey: .updatedAt)
+        directionID = (try? c.decodeIfPresent(String.self, forKey: .directionID)) ?? ""
+        revision = (try? c.decodeIfPresent(UInt64.self, forKey: .revision)) ?? 0
+        enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? false
+        objective = (try? c.decodeIfPresent(String.self, forKey: .objective)) ?? ""
+        guardrails = Self.stringArray(c, forKey: .guardrails)
+        outOfScope = Self.stringArray(c, forKey: .outOfScope)
+        keyResults = (try? c.decodeIfPresent([DirectionOKRKeyResult].self, forKey: .keyResults)) ?? []
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
+    }
+
+    private static func stringArray(_ c: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> [String] {
+        (try? c.decodeIfPresent([String].self, forKey: key)) ?? []
     }
 }
 
-public struct DirectionOKRMetricBoard: Decodable, Equatable, Identifiable, Sendable {
-    public let metric: DirectionOKRMetricSpec
-    @NonEmptyString public private(set) var primarySeriesID: String? = nil
-    @DefaultEmpty public private(set) var series: [DirectionOKRSeriesState] = []
-
-    public var id: String { metric.id }
-
-    /// Picks the primary comparable series matching `primary_series_id`, then `.primary` role, else first.
-    public var primarySeries: DirectionOKRSeriesState? {
-        if let primarySeriesID,
-           let exact = series.first(where: { $0.series.id == primarySeriesID }) {
-            return exact
-        }
-        return series.first(where: { $0.series.role == .primary }) ?? series.first
-    }
+public struct DirectionOKRNote: Decodable, Sendable, Identifiable {
+    public let id: String
+    public let directionID: String
+    public let krID: String
+    public let text: String
+    public let at: Date?
 
     private enum CodingKeys: String, CodingKey {
-        case metric
-        case primarySeriesID = "primary_series_id"
-        case series
+        case id
+        case directionID = "direction_id"
+        case krID = "kr_id"
+        case text, at
     }
 }
 
-public struct DirectionOKRPresentationView: Decodable, Equatable, Sendable {
-    public let status: DirectionOKRPresentationStatus
-    public let reason: String?
-    public let layoutRevision: UInt64?
-    public let schemaVersion: String?
-    public let contractFingerprint: String?
-    public let observationID: String?
-    public let factDigest: String?
-    public let measuredAt: Date?
-    public let freshnessState: DirectionOKRFreshnessState?
-    public let kind: DirectionOKRPresentationKind?
-    public let page: Int?
-    public let pageSize: Int?
-    public let totalRows: Int?
-    public let hasMore: Bool?
-    public let view: ExtensionView?
-    public let rawView: JSONValue?
-
-    public init(
-        status: DirectionOKRPresentationStatus,
-        reason: String? = nil,
-        layoutRevision: UInt64? = nil,
-        schemaVersion: String? = nil,
-        contractFingerprint: String? = nil,
-        observationID: String? = nil,
-        factDigest: String? = nil,
-        measuredAt: Date? = nil,
-        freshnessState: DirectionOKRFreshnessState? = nil,
-        kind: DirectionOKRPresentationKind? = nil,
-        page: Int? = nil,
-        pageSize: Int? = nil,
-        totalRows: Int? = nil,
-        hasMore: Bool? = nil,
-        view: ExtensionView? = nil,
-        rawView: JSONValue? = nil
-    ) {
-        self.status = status
-        self.reason = reason
-        self.layoutRevision = layoutRevision
-        self.schemaVersion = schemaVersion
-        self.contractFingerprint = contractFingerprint
-        self.observationID = observationID
-        self.factDigest = factDigest
-        self.measuredAt = measuredAt
-        self.freshnessState = freshnessState
-        self.kind = kind
-        self.page = page
-        self.pageSize = pageSize
-        self.totalRows = totalRows
-        self.hasMore = hasMore
-        self.view = view
-        self.rawView = rawView
-    }
+public struct DirectionOKRMetric: Decodable, Sendable, Identifiable {
+    public let id: String
+    public let title: String
+    public let unit: String?
+    public let baseline: Double?
+    public let target: Double?
 
     private enum CodingKeys: String, CodingKey {
-        case status
-        case reason
-        case layoutRevision = "layout_revision"
-        case schemaVersion = "schema_version"
-        case contractFingerprint = "contract_fingerprint"
-        case observationID = "observation_id"
-        case factDigest = "fact_digest"
-        case measuredAt = "measured_at"
-        case freshnessState = "freshness_state"
-        case kind
-        case page
-        case pageSize = "page_size"
-        case totalRows = "total_rows"
-        case hasMore = "has_more"
-        case view
+        case id, title, unit, baseline, target
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.status = try c.decode(DirectionOKRPresentationStatus.self, forKey: .status)
-        self.reason = NonEmptyString.normalize(c.decodeLossyIfPresent(String.self, forKey: .reason))
-        let rev = c.decodeLossyIfPresent(UInt64.self, forKey: .layoutRevision)
-        self.layoutRevision = (rev ?? 0) > 0 ? rev : nil
-        self.schemaVersion = NonEmptyString.normalize(c.decodeLossyIfPresent(String.self, forKey: .schemaVersion))
-        self.contractFingerprint = NonEmptyString.normalize(c.decodeLossyIfPresent(String.self, forKey: .contractFingerprint))
-        self.observationID = NonEmptyString.normalize(c.decodeLossyIfPresent(String.self, forKey: .observationID))
-        self.factDigest = NonEmptyString.normalize(c.decodeLossyIfPresent(String.self, forKey: .factDigest))
-        self.measuredAt = decodeOptionalOKRDate(from: c, forKey: .measuredAt)
-        self.freshnessState = c.decodeLossyIfPresent(DirectionOKRFreshnessState.self, forKey: .freshnessState)
-        self.kind = c.decodeLossyIfPresent(DirectionOKRPresentationKind.self, forKey: .kind)
-        if let rawPage = c.decodeLossyIfPresent(Int.self, forKey: .page), rawPage >= 1 {
-            self.page = rawPage
-        } else {
-            self.page = nil
-        }
-        if let rawPageSize = c.decodeLossyIfPresent(Int.self, forKey: .pageSize), rawPageSize >= 1 {
-            self.pageSize = rawPageSize
-        } else {
-            self.pageSize = nil
-        }
-        if let rawTotalRows = c.decodeLossyIfPresent(Int.self, forKey: .totalRows), rawTotalRows >= 0 {
-            self.totalRows = rawTotalRows
-        } else {
-            self.totalRows = nil
-        }
-        self.hasMore = c.decodeLossyIfPresent(Bool.self, forKey: .hasMore)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        unit = try c.decodeIfPresent(String.self, forKey: .unit)
+        baseline = DirectionOKRMetric.optionalFiniteDouble(c, forKey: .baseline)
+        target = DirectionOKRMetric.optionalFiniteDouble(c, forKey: .target)
+    }
 
-        // Decode `view` whether emitted as a nested JSON object or as an encoded JSON string.
-        let decodedRaw: JSONValue?
-        if let rawValue = c.decodeLossyIfPresent(JSONValue.self, forKey: .view) {
-            switch rawValue {
-            case .object:
-                decodedRaw = rawValue
-            case .string(let jsonString):
-                if let data = jsonString.data(using: .utf8),
-                   let parsed = try? JSON.plainDecoder.decode(JSONValue.self, from: data),
-                   case .object = parsed {
-                    decodedRaw = parsed
-                } else {
-                    decodedRaw = nil
-                }
-            default:
-                decodedRaw = nil
-            }
-        } else {
-            decodedRaw = nil
+    private static func optionalFiniteDouble(_ c: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> Double? {
+        guard let value = try? c.decodeIfPresent(Double.self, forKey: key), value.isFinite else {
+            return nil
         }
-        self.rawView = decodedRaw
-        if let decodedRaw,
-           let encoded = try? JSON.plainEncoder.encode(decodedRaw),
-           let parsedView = try? JSON.plainDecoder.decode(ExtensionView.self, from: encoded) {
-            self.view = parsedView
-        } else {
-            self.view = nil
-        }
+        return value
     }
 }
 
-public struct DirectionOKRBoard: Decodable, Equatable, Sendable {
+public struct DirectionOKRMetricPoint: Decodable, Sendable, Identifiable {
+    public let id: String
     public let directionID: String
-    public let tenureID: String
-    public let controls: DirectionOKRControls
-    public let controlsRevision: UInt64
-    public let collectionBinding: DirectionOKRCollectionBinding?
-    public let cycle: DirectionOKRCycleSnapshot?
-    public let metrics: [DirectionOKRMetricBoard]
-    public let presentation: DirectionOKRPresentationView?
+    public let metricID: String
+    /// Zero is a real reading and must survive decoding.
+    public let value: Double
+    public let at: Date?
+    public let order: UInt64?
+    public let note: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case directionID = "direction_id"
+        case metricID = "metric_id"
+        case value, at, order, note
+    }
+
+    public init(
+        id: String,
+        directionID: String,
+        metricID: String,
+        value: Double,
+        at: Date?,
+        order: UInt64?,
+        note: String?
+    ) {
+        self.id = id
+        self.directionID = directionID
+        self.metricID = metricID
+        self.value = value
+        self.at = at
+        self.order = order
+        self.note = note
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        directionID = (try? c.decodeIfPresent(String.self, forKey: .directionID)) ?? ""
+        metricID = try c.decode(String.self, forKey: .metricID)
+        value = try c.decode(Double.self, forKey: .value)
+        at = try c.decodeIfPresent(Date.self, forKey: .at)
+        order = try c.decodeIfPresent(UInt64.self, forKey: .order)
+        note = try c.decodeIfPresent(String.self, forKey: .note)
+    }
+}
+
+public struct DirectionOKRMetricTable: Decodable, Sendable {
+    public let title: String?
+    public let columns: [String]
+    public let rows: [[String]]
+
+    private enum CodingKeys: String, CodingKey {
+        case title, columns, rows
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+        columns = (try? c.decodeIfPresent([String].self, forKey: .columns)) ?? []
+        rows = (try? c.decodeIfPresent([[String]].self, forKey: .rows)) ?? []
+    }
+}
+
+public struct DirectionOKRMetrics: Decodable, Sendable {
+    public let directionID: String
+    public let revision: UInt64
+    public let enabled: Bool
+    public let metrics: [DirectionOKRMetric]
+    public let table: DirectionOKRMetricTable?
+    public let updatedAt: Date?
 
     private enum CodingKeys: String, CodingKey {
         case directionID = "direction_id"
-        case tenureID = "tenure_id"
-        case controls
-        case controlsRevision = "controls_revision"
-        case collectionBinding = "collection_binding"
-        case cycle
-        case metrics
-        case presentation
+        case revision, enabled, metrics, table
+        case updatedAt = "updated_at"
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.directionID = c.decodeLossy(String.self, forKey: .directionID, default: "")
-        self.tenureID = c.decodeLossy(String.self, forKey: .tenureID, default: "")
-        self.controls = c.decodeLossy(DirectionOKRControls.self, forKey: .controls, default: DirectionOKRControls())
-        self.controlsRevision = c.decodeLossy(UInt64.self, forKey: .controlsRevision, default: 0)
-        self.collectionBinding = c.decodeLossyIfPresent(DirectionOKRCollectionBinding.self, forKey: .collectionBinding)
-        self.cycle = c.decodeLossyIfPresent(DirectionOKRCycleSnapshot.self, forKey: .cycle)
-        self.metrics = c.decodeLossy([DirectionOKRMetricBoard].self, forKey: .metrics, default: [])
-        self.presentation = c.decodeLossyIfPresent(DirectionOKRPresentationView.self, forKey: .presentation)
-    }
-
-    /// True when the board carries a cycle, at least one metric, or an active/meaningful presentation.
-    public var hasDisplayableContent: Bool {
-        guard controls.uiVisible else { return false }
-        if cycle != nil || !metrics.isEmpty { return true }
-        if let presentation, presentation.status != .unconfigured { return true }
-        return false
+        directionID = (try? c.decodeIfPresent(String.self, forKey: .directionID)) ?? ""
+        revision = (try? c.decodeIfPresent(UInt64.self, forKey: .revision)) ?? 0
+        enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? false
+        metrics = (try? c.decodeIfPresent([DirectionOKRMetric].self, forKey: .metrics)) ?? []
+        table = try c.decodeIfPresent(DirectionOKRMetricTable.self, forKey: .table)
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
     }
 }
 
-// MARK: - Pagination Anchor & Drift Detection
+public struct DirectionOKRPage<Item: Decodable & Sendable>: Decodable, Sendable {
+    public let items: [Item]
+    public let nextCursor: String?
 
-public struct DirectionOKRPresentationAnchor: Equatable, Sendable {
-    public let observationID: String
-    public let factDigest: String
-    public let layoutRevision: UInt64
-    public let contractFingerprint: String
-
-    public init(
-        observationID: String,
-        factDigest: String,
-        layoutRevision: UInt64,
-        contractFingerprint: String
-    ) {
-        self.observationID = observationID
-        self.factDigest = factDigest
-        self.layoutRevision = layoutRevision
-        self.contractFingerprint = contractFingerprint
+    private enum CodingKeys: String, CodingKey {
+        case items
+        case nextCursor = "next_cursor"
     }
 
-    public static func extract(from presentation: DirectionOKRPresentationView?) -> Self? {
-        guard let presentation, presentation.status == .active else { return nil }
-        let obs = presentation.observationID ?? ""
-        let digest = presentation.factDigest ?? ""
-        let rev = presentation.layoutRevision ?? 0
-        let fp = presentation.contractFingerprint ?? ""
-        guard !obs.isEmpty || !digest.isEmpty || rev > 0 || !fp.isEmpty else { return nil }
-        return Self(observationID: obs, factDigest: digest, layoutRevision: rev, contractFingerprint: fp)
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        items = (try? c.decodeIfPresent([Item].self, forKey: .items)) ?? []
+        do {
+            let cursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
+            nextCursor = cursor?.isEmpty == false ? cursor : nil
+        } catch {
+            nextCursor = nil
+        }
     }
 }
 
-public enum DirectionOKRPresentationDrift: Equatable, Sendable {
-    case snapshotChanged
-    case layoutChanged
+public struct DirectionOKRSnapshot: Decodable, Sendable {
+    public let directionID: String
+    public let okr: DirectionOKRRecord?
+    public let notes: [String: DirectionOKRPage<DirectionOKRNote>]
+    public let metrics: DirectionOKRMetrics?
+    public let points: [String: DirectionOKRPage<DirectionOKRMetricPoint>]
+    public let legacyChanged: Bool
 
-    public static func detect(
-        anchor: DirectionOKRPresentationAnchor?,
-        incoming: DirectionOKRPresentationView?
-    ) -> Self? {
-        guard let anchor, let incoming else { return nil }
-        if incoming.status == .contractChanged { return .layoutChanged }
-        if incoming.status == .coherenceConflict { return .snapshotChanged }
-        guard incoming.status == .active else { return nil }
+    private enum CodingKeys: String, CodingKey {
+        case directionID = "direction_id"
+        case okr, notes, metrics, points
+        case legacyChanged = "legacy_changed"
+    }
 
-        if anchor.layoutRevision > 0,
-           let incomingRev = incoming.layoutRevision,
-           incomingRev != anchor.layoutRevision {
-            return .layoutChanged
-        }
-        if !anchor.contractFingerprint.isEmpty,
-           let incomingFP = incoming.contractFingerprint,
-           incomingFP != anchor.contractFingerprint {
-            return .layoutChanged
-        }
-        if !anchor.observationID.isEmpty,
-           let incomingObs = incoming.observationID,
-           incomingObs != anchor.observationID {
-            return .snapshotChanged
-        }
-        if !anchor.factDigest.isEmpty,
-           let incomingDigest = incoming.factDigest,
-           incomingDigest != anchor.factDigest {
-            return .snapshotChanged
-        }
-        return nil
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        directionID = (try? c.decodeIfPresent(String.self, forKey: .directionID)) ?? ""
+        okr = try c.decodeIfPresent(DirectionOKRRecord.self, forKey: .okr)
+        notes = (try? c.decodeIfPresent([String: DirectionOKRPage<DirectionOKRNote>].self, forKey: .notes)) ?? [:]
+        metrics = try c.decodeIfPresent(DirectionOKRMetrics.self, forKey: .metrics)
+        points = (try? c.decodeIfPresent([String: DirectionOKRPage<DirectionOKRMetricPoint>].self, forKey: .points)) ?? [:]
+        legacyChanged = (try? c.decodeIfPresent(Bool.self, forKey: .legacyChanged)) ?? false
     }
 }
 
-public struct DirectionOKRPresentationPageRange: Equatable, Sendable {
-    public let page: Int
-    public let pageSize: Int
-    public let totalRows: Int
-    public let totalPages: Int
-    public let startRow: Int
-    public let endRow: Int
-    public let isCompleteScope: Bool
-    public let hasPrev: Bool
-    public let hasNext: Bool
+// MARK: - All-directions overview
 
-    public static func compute(from presentation: DirectionOKRPresentationView) -> Self {
-        let page = max(1, presentation.page ?? 1)
-        let pageSize = max(1, presentation.pageSize ?? 1)
-        let totalRows = max(0, presentation.totalRows ?? 0)
-        let totalPages = totalRows > 0 ? max(1, (totalRows + pageSize - 1) / pageSize) : 1
-        let startRow = totalRows > 0 ? min(totalRows, (page - 1) * pageSize + 1) : 0
-        let endRow = totalRows > 0 ? min(totalRows, startRow + pageSize - 1) : 0
-        let hasPrev = page > 1
-        let hasNext = (presentation.hasMore == true) || (totalRows > 0 && endRow < totalRows)
-        let isCompleteScope = totalRows > 0 && startRow == 1 && endRow == totalRows && !hasNext
-        return Self(
-            page: page,
-            pageSize: pageSize,
-            totalRows: totalRows,
-            totalPages: totalPages,
-            startRow: startRow,
-            endRow: endRow,
-            isCompleteScope: isCompleteScope,
-            hasPrev: hasPrev,
-            hasNext: hasNext
-        )
+public struct DirectionOKROverviewKeyResult: Decodable, Sendable, Identifiable {
+    public let id: String
+    public let title: String
+    public let scale: String?
+    public let status: DirectionOKRKRStatus?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, scale, status
     }
 }
 
-// MARK: - Whole-View Atomic Degradation Validator
+public struct DirectionOKROverviewItem: Decodable, Sendable, Identifiable {
+    public var id: String { directionID }
+    public let directionID: String
+    public let directionName: String
+    public let objective: String
+    public let keyResults: [DirectionOKROverviewKeyResult]
+    public let updatedAt: Date?
+    public let legacyChanged: Bool
 
-public enum DirectionOKRPresentationDegradeReason: Equatable, Sendable {
-    case missingView
-    case forbiddenActiveContent
-    case unsupportedComponent
-    case emptyRenderableContent
-}
-
-public enum DirectionOKRPresentationRenderDecision: Equatable, Sendable {
-    case render(ExtensionView)
-    case fallbackText(String, reason: DirectionOKRPresentationDegradeReason)
-    case nativeHeaderOnly(reason: DirectionOKRPresentationDegradeReason)
-}
-
-/// Validates a server-projected OKR `ExtensionView` as an atomic unit before handing it to
-/// `ExtensionEvidenceView`. If any visible component is unknown/unsupported/dropped, or any
-/// malformed section or active/expression key is present, the entire view degrades atomically
-/// to its plain-text `fallback` or to the native scalar header.
-public enum DirectionOKRPresentationValidator {
-    private static let maxDepth = 32
-    private static let maxFallbackCharacters = 2000
-
-    private static let forbiddenActiveKeys: Set<String> = [
-        "__proto__", "constructor", "prototype", "$expr", "action", "actions", "model",
-        "pages", "push", "pop", "set", "button", "buttons", "control", "expand", "load",
-        "comment", "reply", "context", "mark_viewed", "draft", "navigate", "line_url",
-    ]
-
-    private static let supportedEvidenceTypes: Set<String> = [
-        "text", "markdown", "table", "chart", "stat_grid", "cell_strip", "matrix_grid",
-        "diagram", "formula", "metric", "progress", "loading", "header", "row", "empty",
-        "code", "breadcrumb", "image", "grid", "carousel", "graph",
-    ]
-
-    public static func evaluate(_ presentation: DirectionOKRPresentationView?) -> DirectionOKRPresentationRenderDecision {
-        guard let presentation, presentation.status == .active else {
-            return .nativeHeaderOnly(reason: .missingView)
-        }
-        return evaluate(view: presentation.view, rawView: presentation.rawView)
+    private enum CodingKeys: String, CodingKey {
+        case directionID = "direction_id"
+        case directionName = "direction_name"
+        case objective
+        case keyResults = "key_results"
+        case updatedAt = "updated_at"
+        case legacyChanged = "legacy_changed"
     }
 
-    public static func evaluate(
-        view: ExtensionView?,
-        rawView: JSONValue?
-    ) -> DirectionOKRPresentationRenderDecision {
-        let fallback = normalizedFallback(view: view, rawView: rawView)
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        directionID = try c.decode(String.self, forKey: .directionID)
+        directionName = (try? c.decodeIfPresent(String.self, forKey: .directionName)) ?? directionID
+        objective = (try? c.decodeIfPresent(String.self, forKey: .objective)) ?? ""
+        keyResults = (try? c.decodeIfPresent([DirectionOKROverviewKeyResult].self, forKey: .keyResults)) ?? []
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
+        legacyChanged = (try? c.decodeIfPresent(Bool.self, forKey: .legacyChanged)) ?? false
+    }
+}
 
-        func degrade(_ reason: DirectionOKRPresentationDegradeReason) -> DirectionOKRPresentationRenderDecision {
-            if let fallback {
-                return .fallbackText(fallback, reason: reason)
-            }
-            return .nativeHeaderOnly(reason: reason)
-        }
+public struct DirectionOKROverviewResponse: Decodable, Sendable {
+    public let items: [DirectionOKROverviewItem]
 
-        guard let rawView, case .object(let root) = rawView else {
-            return degrade(.missingView)
-        }
-        guard isSafeStaticData(rawView, depth: 0) else {
-            return degrade(.forbiddenActiveContent)
-        }
-        guard case .array(let rawSections)? = root["sections"] else {
-            return degrade(.unsupportedComponent)
-        }
+    private enum CodingKeys: String, CodingKey { case items }
 
-        var expectedVisibleItems = 0
-        for rawSection in rawSections {
-            guard case .object(let sectionObj) = rawSection,
-                  case .array(let rawItems)? = sectionObj["items"] else {
-                // Fail closed even for malformed hidden sections (matches Web ContextViewBody).
-                return degrade(.unsupportedComponent)
-            }
-            if case .bool(false)? = sectionObj["visible"] {
-                continue
-            }
-            for rawItem in rawItems {
-                guard case .object(let itemObj) = rawItem else {
-                    return degrade(.unsupportedComponent)
-                }
-                if case .bool(false)? = itemObj["visible"] {
-                    continue
-                }
-                guard case .string(let typeName)? = itemObj["type"],
-                      supportedEvidenceTypes.contains(typeName) else {
-                    return degrade(.unsupportedComponent)
-                }
-                expectedVisibleItems += 1
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        items = (try? c.decodeIfPresent([DirectionOKROverviewItem].self, forKey: .items)) ?? []
+    }
+}
+
+// MARK: - Pure ordering and merge helpers
+
+public enum DirectionOKRModel {
+    /// Appends only IDs not already present, preserving the first page's canonical order.
+    public static func mergeByID<Item: Identifiable>(existing: [Item], incoming: [Item]) -> [Item] where Item.ID == String {
+        var seen = Set(existing.map(\.id))
+        var merged = existing
+        for item in incoming where seen.insert(item.id).inserted {
+            merged.append(item)
+        }
+        return merged
+    }
+
+    /// Notes are newest first. Notes without a timestamp keep the server's relative position.
+    public static func sortedNotes(_ notes: [DirectionOKRNote]) -> [DirectionOKRNote] {
+        notes.sorted { lhs, rhs in
+            switch (lhs.at, rhs.at) {
+            case (let left?, let right?):
+                return left > right || (left == right && lhs.id < rhs.id)
+            case (nil, .some):
+                return false
+            case (.some, nil):
+                return true
+            case (nil, nil):
+                return false
             }
         }
+    }
 
-        guard expectedVisibleItems > 0, var decoded = view else {
-            return degrade(.emptyRenderableContent)
-        }
-
-        var renderedVisibleItems = 0
-        for section in decoded.sections {
-            guard ExtensionVisibility.shows(section.visible, model: [:]) else { continue }
-            for item in section.items {
-                guard ExtensionVisibility.shows(item.visibility, model: [:]) else { continue }
-                guard isRenderableEvidenceComponent(item) else {
-                    return degrade(.unsupportedComponent)
+    /// Canonical reading order matches the server's descending scan: timed readings first, then legacy order-only readings.
+    public static func orderedPoints(_ points: [DirectionOKRMetricPoint]) -> [DirectionOKRMetricPoint] {
+        points.sorted { lhs, rhs in
+            switch (lhs.at, rhs.at) {
+            case (let left?, let right?):
+                return left > right || (left == right && lhs.id < rhs.id)
+            case (.some, nil):
+                return true
+            case (nil, .some):
+                return false
+            case (nil, nil):
+                if let leftOrder = lhs.order, let rightOrder = rhs.order {
+                    return leftOrder > rightOrder || (leftOrder == rightOrder && lhs.id < rhs.id)
                 }
-                renderedVisibleItems += 1
+                if lhs.order != nil { return true }
+                if rhs.order != nil { return false }
+                return lhs.id < rhs.id
             }
         }
-
-        guard renderedVisibleItems == expectedVisibleItems, renderedVisibleItems > 0 else {
-            return degrade(.unsupportedComponent)
-        }
-
-        // Avoid repeating an identical heading when a single-section projection mirrors `view.title`.
-        if let rootTitle = decoded.title, !rootTitle.isEmpty,
-           decoded.sections.count == 1,
-           decoded.sections[0].title == rootTitle {
-            decoded.sections[0].title = nil
-        }
-        return .render(decoded)
     }
 
-    private static func normalizedFallback(view: ExtensionView?, rawView: JSONValue?) -> String? {
-        let candidate: String?
-        if let rawView, case .object(let root) = rawView, case .string(let rawFallback)? = root["fallback"] {
-            candidate = rawFallback
-        } else {
-            candidate = view?.fallback
-        }
-        guard let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-            return nil
-        }
-        if trimmed.count <= maxFallbackCharacters {
-            return trimmed
-        }
-        return String(trimmed.prefix(maxFallbackCharacters))
+    public static func latestPoint(in points: [DirectionOKRMetricPoint]) -> DirectionOKRMetricPoint? {
+        orderedPoints(points).first
     }
 
-    private static func isSafeStaticData(_ value: JSONValue, depth: Int) -> Bool {
-        guard depth <= maxDepth else { return false }
-        switch value {
-        case .null, .bool, .string:
-            return true
-        case .number(let n):
-            return n.isFinite
-        case .array(let items):
-            return items.allSatisfy { isSafeStaticData($0, depth: depth + 1) }
-        case .object(let dict):
-            for (key, entry) in dict {
-                if forbiddenActiveKeys.contains(key.lowercased()) {
-                    return false
-                }
-                if !isSafeStaticData(entry, depth: depth + 1) {
-                    return false
-                }
-            }
-            return true
-        }
+    public static func chartValues(_ points: [DirectionOKRMetricPoint]) -> [Double] {
+        orderedPoints(points).reversed().map(\.value)
     }
 
-    /// Mirrors `ExtensionEvidenceView.displayItem(_:)` so any item that would be dropped
-    /// triggers atomic whole-view degradation instead of partial rendering.
-    private static func isRenderableEvidenceComponent(_ item: ExtensionComponent) -> Bool {
-        switch item {
-        case .text(let text): return !text.text.isEmpty
-        case .markdown(let markdown): return !markdown.text.isEmpty
-        case .table(let table): return !table.columns.isEmpty
-        case .chart(let chart): return !chart.series.isEmpty
-        case .statGrid(let grid): return !grid.stats.isEmpty
-        case .cellStrip(let strip): return !strip.cells.isEmpty
-        case .matrixGrid(let matrix): return !matrix.cells.isEmpty
-        case .diagram(let diagram): return !diagram.nodes.isEmpty
-        case .formula(let formula): return !formula.terms.isEmpty
-        case .metric, .progress, .loading, .header, .row, .empty, .code, .breadcrumb, .image:
-            return true
-        case .grid(let grid): return !grid.tiles.isEmpty
-        case .carousel(let carousel): return !carousel.tiles.isEmpty
-        case .graph(let graph): return graph.nodes.contains(where: { !$0.id.isEmpty })
-        case .button, .link, .field, .divider, .segmented, .html, .fileTree, .diff, .commentThread,
-             .composer, .scene, .map, .controlBar, .unknown:
-            return false
-        }
+    /// Padded y-axis domain for the chart, derived once alongside the cached values (P4: no filter/min/max in body).
+    public static func chartDomain(for values: [Double]) -> (lower: Double, upper: Double) {
+        let finite = values.filter(\.isFinite)
+        let minimum = finite.min() ?? 0
+        let maximum = finite.max() ?? 1
+        let pad = maximum == minimum ? max(abs(minimum), 1) : (maximum - minimum) * 0.1
+        return (minimum - pad, maximum + pad)
     }
-}
 
-// MARK: - Internal Helpers
+    /// Short stable placeholder for a task the current workspace projection does not know.
+    public static func shortTaskID(_ id: String) -> String {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Split on both underscores and hyphens: `split("_").last` alone always returns the whole hyphenated id.
+        let bare = trimmed.split { $0 == "_" || $0 == "-" }.last.map(String.init) ?? trimmed
+        let tail = String(bare.suffix(8))
+        return tail.isEmpty ? String(trimmed.suffix(8)) : tail
+    }
 
-private func decodeOptionalOKRDate<K: CodingKey>(
-    from container: KeyedDecodingContainer<K>,
-    forKey key: K
-) -> Date? {
-    guard let raw = container.decodeLossyIfPresent(String.self, forKey: key),
-          let trimmed = NonEmptyString.normalize(raw),
-          let date = JSON.parseDate(trimmed) else {
-        return nil
+    /// Preserves the first occurrence of each ID (hub payloads may repeat a `linked_task_ids` entry, while the
+    /// SwiftUI row list keys rows by ID).
+    public static func uniqueIDs(_ ids: [String]) -> [String] {
+        var seen = Set<String>()
+        return ids.filter { seen.insert($0).inserted }
     }
-    // Go's encoding/json emits "0001-01-01T00:00:00Z" for zero time.Time with omitempty.
-    if date.timeIntervalSince1970 < -62_000_000_000 {
-        return nil
+
+    /// Columns to render. A table without a header still carries rows, so the widest row determines the grid.
+    public static func tableColumnCount(_ table: DirectionOKRMetricTable) -> Int {
+        max(table.columns.count, table.rows.map(\.count).max() ?? 0)
     }
-    return date
 }

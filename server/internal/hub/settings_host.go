@@ -134,7 +134,7 @@ func (h *Hub) selfSettings() *httpauth.SelfSettings {
 	}
 	httpauth.HubSelfSettingSpecs(h.userLang, pushOn, setPush, rd, wr, h.assistantUpdated, rm, sm, out.AddScalar)
 	if withStore {
-		httpauth.OpGuardSetting(h.userLang, h.reg().MachineList, func(id string) string {
+		httpauth.MachineSettings(h.userLang, h.reg().MachineList, func(id string) string {
 			if m := h.reg().MachineByID(id); m != nil {
 				return m.cfg.ID
 			}

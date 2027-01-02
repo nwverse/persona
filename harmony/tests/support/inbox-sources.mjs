@@ -11,10 +11,14 @@ function definitions(file, start, end) {
   return stripTypeScriptTypes(source.slice(first, last), { mode: 'transform' });
 }
 
-const source = definitions('Wire', 'export class Wire {', 'export class ImageLimits') + '\n' +
-  definitions('InboxSources', 'export interface InboxSourceVisibility', 'export class InboxSourcesFrame') +
+const projection = new URL('../../entry/src/main/ets/core/InboxSourcesProjection.ts', import.meta.url);
+const source = `import { projectedInboxChoices, projectedInboxVisibility } from '${projection.href}';\n` +
+  definitions('Wire', 'export class Wire {', 'export class ImageLimits') + '\n' +
+  definitions('InboxSources', 'export class InboxSourceChoiceEntry', 'export class InboxSourcesFrame') +
   '\nexport { parseInboxSourceChoiceEntries, parseInboxStoredSourcesState };';
 const readers = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+
+export const { InboxSourceChoiceEntry, inboxStoredSourceVisibility, parseInboxSourceChoiceEntries } = readers;
 
 export function harmonyInboxSources({ operation, input }) {
   switch (operation) {

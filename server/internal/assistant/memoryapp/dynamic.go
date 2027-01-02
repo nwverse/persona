@@ -25,7 +25,11 @@ func (s Scene) Request(auto bool) wire.MemoryEntriesParams {
 	if auto {
 		p.Layers = []string{"domain_principle", "stance"}
 	}
-	p.Query = TurnEntityQuery(p.Query)
+	if s.queryCleaned {
+		p.Query = strings.TrimSpace(p.Query)
+	} else {
+		p.Query = TurnEntityQuery(p.Query)
+	}
 	return p
 }
 
@@ -149,16 +153,27 @@ func ApplyTurnProvenance(own memrecall.SpaceOwnership, query string) (memrecall.
 			return own, ""
 		}
 	}
-	if blocks, end := compat.FindLeadingContextBlocks(query); len(blocks) > 0 {
-		query = strings.TrimSpace(query[end:])
-		if !userAuthored {
+	a2aSystem := false
+	if !userAuthored {
+		a2aSystem = compat.IsA2ASystemEnvelope(query)
+		if blocks, end := compat.FindLeadingContextBlocks(query); len(blocks) > 0 {
+			query = strings.TrimSpace(query[end:])
 			if own, ok := nonOwnerTurnOwnership(own, query); ok {
 				return own, ""
 			}
 		}
+		if hasUnclosedLeadingContext(query) {
+			return own.WithAutomated(true), ""
+		}
+		if a2aSystem || compat.IsA2ASystemEnvelope(query) {
+			return own.WithAutomated(true), ""
+		}
 	}
-	if !userAuthored && hasUnclosedLeadingContext(query) {
-		return own.WithAutomated(true), ""
+	query = compat.StripSystemEnvelope(query)
+	if !userAuthored {
+		if own, ok := nonOwnerTurnOwnership(own, query); ok {
+			return own, ""
+		}
 	}
 	return own, strings.TrimSpace(query)
 }

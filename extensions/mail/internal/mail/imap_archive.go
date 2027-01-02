@@ -13,8 +13,9 @@ import (
 )
 
 const (
-	ArchivePageSize  = 40
-	ArchivePageLimit = 5
+	ArchivePageSize         = 40
+	ArchiveNonInboxPageSize = 10
+	ArchivePageLimit        = 5
 )
 
 // Archive owns a private working copy of one poll's checkpoint. The caller
@@ -122,8 +123,12 @@ func (a *Archive) ReadFolder(ctx context.Context, account MailAccountID, box str
 	if st.epoch != 0 && st.validity == 0 {
 		return result, errors.New("mail archive identity epoch has no known validity")
 	}
+	pageSize := ArchivePageSize
+	if box != "INBOX" {
+		pageSize = ArchiveNonInboxPageSize
+	}
 	list := func(before uint32) (*ListResult, error) {
-		page, err := a.list(ctx, ListOptions{AccountID: account, Mailbox: box, Limit: ArchivePageSize, BeforeUID: before})
+		page, err := a.list(ctx, ListOptions{AccountID: account, Mailbox: box, Limit: pageSize, BeforeUID: before})
 		if err == nil && page.HasMore && (page.NextBeforeUID == 0 || before != 0 && page.NextBeforeUID >= before) {
 			return nil, errors.New("mail: invalid page boundary")
 		}

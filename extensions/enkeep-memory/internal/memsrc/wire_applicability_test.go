@@ -3540,3 +3540,162 @@ func TestWireApplicabilityDeadlinesClauseCountsRunesNotBytes(t *testing.T) {
 		t.Fatalf("deadlines clause >= MaxText runes must omit whole with %s: res=%+v audit=%+v", WireNoSendDeadlinesClauseOverflow, resOver, auditOver)
 	}
 }
+
+func TestWireMemberInheritedExclusionEndToEnd(t *testing.T) {
+	now := "2026-12-15"
+	ownerEv := func(ref string) []entry.Evidence {
+		return []entry.Evidence{{
+			Source: entry.SrcChat, Ref: ref, Day: "2026-12-01",
+			Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDirectHuman,
+		}}
+	}
+	nonOwnerEv := func(ref string) []entry.Evidence {
+		return []entry.Evidence{{
+			Source: entry.SrcChat, Ref: ref, Day: "2026-12-01",
+			Who: entry.WhoSelf, Role: "assistant", SessionClass: entry.SessionDirectHuman,
+		}}
+	}
+	makeEntry := func(id string, scopeKind, scopeName string, evs []entry.Evidence, members []string) *entry.Entry {
+		e := &entry.Entry{
+			ID: id, Facet: entry.Workflow, Kind: entry.KindRule, Status: entry.Stable,
+			Text: "Synthetic member exclusion rule " + id, Count: max(1, len(evs)),
+			First: "2026-12-01", Last: "2026-12-02", Evidence: evs, Members: members,
+		}
+		if len(members) > 0 {
+			e.Grain = entry.Class
+		}
+		if scopeKind != "" {
+			e.Scopes = []entry.Scope{{Kind: scopeKind, Name: scopeName}}
+		}
+		return e
+	}
+
+	mRestricted := makeEntry("e-mem-r", entry.ScopeGlobal, "", ownerEv("chats/synth-r"), nil)
+	mRestricted.Origin = entry.SelfReport
+	mOwnerProj := makeEntry("e-mem-owner", entry.ScopeProject, "project-greenhouse", ownerEv("chats/synth-o"), nil)
+	mAssistant := makeEntry("e-mem-asst", entry.ScopeGlobal, "", nonOwnerEv("chats/synth-asst"), nil)
+	mAssistant.Origin = entry.SelfReport
+
+	cRecovered := makeEntry("e-cont-recovered", "", "", nil, []string{mRestricted.ID, mOwnerProj.ID})
+	cNonOwner := makeEntry("e-cont-nonowner", "", "", nil, []string{mRestricted.ID, mAssistant.ID})
+	cSole := makeEntry("e-cont-sole", "", "", nil, []string{mRestricted.ID})
+
+	entries := map[string]*entry.Entry{
+		mRestricted.ID: mRestricted,
+		mOwnerProj.ID:  mOwnerProj,
+		mAssistant.ID:  mAssistant,
+		cRecovered.ID:  cRecovered,
+		cNonOwner.ID:   cNonOwner,
+		cSole.ID:       cSole,
+	}
+	corrs := []settle.ApplicabilityLogEvent{
+		{
+			ID: "ac-m-r-actor", At: "2026-12-05T10:00:00Z", Group: mRestricted.ID,
+			Type: settle.ApplicabilityNotHere, Dimension: settle.CorrectionDimensionActor,
+			Actor: settle.ActorWorker, By: "user",
+		},
+		{
+			ID: "ac-m-r-place", At: "2026-12-05T10:01:00Z", Group: mRestricted.ID,
+			Type: settle.ApplicabilityNotHere, Place: &settle.Place{System: settle.SystemPersona}, By: "user",
+		},
+	}
+	src := &exitline.ClaimsSource{
+		Mode:              exitline.ClaimsReadOn,
+		Lookup:            func(id string) *entry.Entry { return entries[id] },
+		Corrections:       corrs,
+		CorrectionIndex:   settle.NewApplicabilityCorrectionIndex(corrs),
+		CorrectionsLoaded: true,
+		KnownProjects:     []string{"project-greenhouse"},
+		ReadCache:         exitline.NewClaimsReadCache(64),
+	}
+
+	t.Run("restricted_member_stripped_and_owner_sibling_emits_narrowed_wire_scope", func(t *testing.T) {
+		rr := exitline.ReadingFromEntriesResolved(src, cRecovered.ID, []*entry.Entry{cRecovered}, settle.ClaimsContext{})
+		var audit WireApplicabilityAudit
+		res := FoldResolvedReadingForWire(cRecovered.ID, rr, WireFoldOptions{Now: now, HubReincluded: true}, &audit)
+		if res.NoSend {
+			t.Fatalf("expected recovered container to emit on wire, got NoSend audit=%+v", audit)
+		}
+		if res.Where == nil || res.Where.Mode != settle.WireModeLimited || len(res.Where.Places) != 1 || res.Where.Places[0].ID != "project-greenhouse" {
+			t.Fatalf("wire where must be narrowed to remaining owner sibling only, got %+v", res.Where)
+		}
+		if res.Who == nil || res.Who.Mode != settle.WireModeUnstated {
+			t.Fatalf("wire who = %+v, want unstated", res.Who)
+		}
+	})
+
+	t.Run("restricted_member_plus_non_owner_sibling_omitted_on_wire", func(t *testing.T) {
+		rr := exitline.ReadingFromEntriesResolved(src, cNonOwner.ID, []*entry.Entry{cNonOwner}, settle.ClaimsContext{})
+		var audit WireApplicabilityAudit
+		res := FoldResolvedReadingForWire(cNonOwner.ID, rr, WireFoldOptions{Now: now, HubReincluded: true}, &audit)
+		if !res.NoSend {
+			t.Fatalf("container backed only by non-owner sibling must be omitted on wire, got where=%+v who=%+v", res.Where, res.Who)
+		}
+	})
+
+	t.Run("sole_restricted_member_and_hub_page_end_to_end", func(t *testing.T) {
+		rrSole := exitline.ReadingFromEntriesResolved(src, cSole.ID, []*entry.Entry{cSole}, settle.ClaimsContext{})
+		var audit WireApplicabilityAudit
+		resSole := FoldResolvedReadingForWire(cSole.ID, rrSole, WireFoldOptions{Now: now, HubReincluded: true}, &audit)
+		if !resSole.NoSend {
+			t.Fatalf("sole restricted member must be omitted on wire, got %+v", resSole)
+		}
+		st := &store.State{
+			Entries: entries,
+			Exits:   &entry.Exits{Projects: []entry.KBProject{{ID: "project-greenhouse", Name: "project-greenhouse"}}},
+		}
+		page, _, err := HubPageWith(st, nil, nil, Params{
+			Contribution:      "memory",
+			Limit:             50,
+			ResidentBytes:     4096,
+			AsOfDay:           now,
+			ClaimsSource:      src,
+			WireApplicability: true,
+			WireSource:        src,
+			WireBase:          WireReadingBase{KnownProjects: []string{"project-greenhouse"}},
+		})
+		if err != nil {
+			t.Fatalf("HubPageWith: %v", err)
+		}
+		byID := map[string]Entry{}
+		for _, item := range page.Entries {
+			byID[item.ID] = item
+		}
+		gotRec, ok := byID[cRecovered.ID]
+		if !ok {
+			t.Fatalf("HubPageWith omitted recovered container %s; got IDs=%v", cRecovered.ID, byID)
+		}
+		if gotRec.Where == nil || gotRec.Where.Mode != settle.WireModeLimited || len(gotRec.Where.Places) != 1 || gotRec.Where.Places[0].ID != "project-greenhouse" {
+			t.Fatalf("HubPageWith recovered container where = %+v, want limited [project-greenhouse]", gotRec.Where)
+		}
+		if _, leaked := byID[cNonOwner.ID]; leaked {
+			t.Fatalf("HubPageWith leaked non-owner-backed container %s", cNonOwner.ID)
+		}
+		if _, leaked := byID[cSole.ID]; leaked {
+			t.Fatalf("HubPageWith leaked sole-restricted container %s", cSole.ID)
+		}
+	})
+
+	t.Run("session_recall_claims_drop_reason_matches_send", func(t *testing.T) {
+		sessGH := settle.SessionFacts{Place: settle.Place{System: settle.SystemPersona, Project: "project-greenhouse"}, Actor: settle.ActorMain, Now: now}
+		sessOther := settle.SessionFacts{Place: settle.Place{System: settle.SystemPersona, Project: "project-other"}, Actor: settle.ActorMain, Now: now}
+
+		rrRec := exitline.ReadingFromEntriesResolved(src, cRecovered.ID, []*entry.Entry{cRecovered}, settle.ClaimsContext{})
+		if drop := claimsDropReasonWithSource(src, rrRec, now, &sessGH, false, nil, cRecovered.ID); drop != "" {
+			t.Fatalf("session recall dropped recovered container at project-greenhouse: %q", drop)
+		}
+		if drop := claimsDropReasonWithSource(src, rrRec, now, &sessOther, false, nil, cRecovered.ID); drop == "" {
+			t.Fatal("session recall widened recovered container to project-other via stripped global member")
+		}
+
+		rrNonOwner := exitline.ReadingFromEntriesResolved(src, cNonOwner.ID, []*entry.Entry{cNonOwner}, settle.ClaimsContext{})
+		if drop := claimsDropReasonWithSource(src, rrNonOwner, now, nil, true, nil, cNonOwner.ID); drop == "" {
+			t.Fatal("sessionless standing gate leaked non-owner-backed restricted container")
+		}
+
+		rrSole := exitline.ReadingFromEntriesResolved(src, cSole.ID, []*entry.Entry{cSole}, settle.ClaimsContext{})
+		if drop := claimsDropReasonWithSource(src, rrSole, now, &sessGH, false, nil, cSole.ID); drop == "" {
+			t.Fatal("session recall leaked sole-restricted container")
+		}
+	})
+}

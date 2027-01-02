@@ -216,3 +216,84 @@ func TestWindowColdHeaderCacheHitRevalidateAndInvalidate(t *testing.T) {
 		t.Fatalf("after Ensure(cold_1), missing = %+v, want only cold_2", afterPromote)
 	}
 }
+
+func TestMergeRowsDoesNotMutateInputsAndConcurrentColdCacheReads(t *testing.T) {
+	hotVal, coldVal, overrideVal := "hot-only", "cold-only", "hot-wins"
+	hot := map[string]*string{"hot_1": &hotVal, "shared": &overrideVal}
+	extra := map[string]*string{"cold_1": &coldVal, "shared": &coldVal}
+
+	merged := MergeRows(hot, extra)
+	if len(merged) != 3 || *merged["hot_1"] != "hot-only" || *merged["cold_1"] != "cold-only" || *merged["shared"] != "hot-wins" {
+		t.Fatalf("MergeRows returned unexpected map: %+v", merged)
+	}
+	if len(extra) != 2 || extra["hot_1"] != nil || *extra["shared"] != "cold-only" {
+		t.Fatalf("MergeRows mutated extra map in place: %+v", extra)
+	}
+	if len(hot) != 2 || hot["cold_1"] != nil {
+		t.Fatalf("MergeRows mutated hot map in place: %+v", hot)
+	}
+
+	// Concurrent MergeRows and SelectMergedLocked against a shared Window coldCache snapshot.
+	ctx := WithHeaderOnly(t.Context())
+	st := &coldCacheStub{
+		seq:        "seq-1",
+		coldVer:    "cold-v1",
+		coldTitles: map[string]string{"cold_1": "Archived 1", "cold_2": "Archived 2"},
+	}
+	var mu sync.RWMutex
+	var gen atomic.Uint64
+	hotRows := map[string]*string{"hot_1": &hotVal}
+	var w Window[string]
+	w.Bind(st, &mu, &gen, hotRows, func(_ context.Context, ids []string, _ bool) (map[string]*string, error) {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		out := make(map[string]*string, len(ids))
+		for _, id := range ids {
+			v := st.coldTitles[id]
+			out[id] = &v
+		}
+		return out, nil
+	}, nil)
+
+	if _, err := w.Missing(ctx, nil); err != nil {
+		t.Fatalf("warm coldCache: %v", err)
+	}
+
+	const workers = 12
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 25 {
+				cached, err := w.Missing(ctx, nil)
+				if err != nil {
+					t.Errorf("Missing: %v", err)
+					return
+				}
+				mu.RLock()
+				gotMerged := MergeRows(hotRows, cached)
+				gotSelected := SelectMergedLocked(hotRows, cached, nil, nil, func(v *string) (string, bool) {
+					return *v, true
+				})
+				mu.RUnlock()
+				if len(gotMerged) != 3 || len(gotSelected) != 3 {
+					t.Errorf("unexpected counts: merged=%d selected=%d", len(gotMerged), len(gotSelected))
+					return
+				}
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	cachedAfter, err := w.Missing(ctx, nil)
+	if err != nil {
+		t.Fatalf("post Missing: %v", err)
+	}
+	if len(cachedAfter) != 2 || cachedAfter["hot_1"] != nil {
+		t.Fatalf("coldCache snapshot polluted: %+v", cachedAfter)
+	}
+}

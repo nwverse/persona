@@ -231,7 +231,7 @@ func (s *Component) clearDirection(ctx context.Context, id string, p assistantwi
 	if p.MachineID != s.platform.Settings(ctx).MachineID || !s.DirectionClearEligible(ctx, id) {
 		return clearRefusal(ctx, out, clearIneligible), nil
 	}
-	c, err := s.host.LogicalConversation(ctx, st, rootMachine, id)
+	c, err := s.physicalLogicalConversation(ctx, st, rootMachine, id)
 	if err != nil {
 		return out, err
 	}

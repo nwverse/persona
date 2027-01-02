@@ -1,8 +1,6 @@
 {
-  "intro": "所有会在后台调用模型的能力，统一在这里查看。默认关闭，开启需要你明确授权；本页可直接修改开关和模型覆盖，由配置文件或扩展管理的项目仍只读。",
   "stats_enabled": "已知开启 {count} 项",
   "stats_calls_7d": "模型用途近 7 天共 {calls} 次调用",
-  "usage_attribution_note": "用量来自 model_usage，仅覆盖已归因的调用",
   "loading_model_state": "正在读取模型与设置状态…",
   "load_error": "读取失败：{error}。请确认中枢已连接后刷新。",
   "model_unconfirmed": "用途未确认",
@@ -36,7 +34,6 @@
   "settings_save_failed": "设置保存失败：{error}",
   "recording_load_failed": "录音模块读取失败：{error}",
   "model_save_failed": "模型保存失败（{name}）：{error}",
-  "usage_footer": "请求量是近似值：共享用途可能被多张能力卡引用，顶部汇总按用途去重；CLI Agent、主会话和部分扩展的调用尚未全部归因，也没有费用数据。",
   "error_load_failed": "加载失败",
   "error_read_failed": "读取失败",
   "error_save_failed": "保存失败",

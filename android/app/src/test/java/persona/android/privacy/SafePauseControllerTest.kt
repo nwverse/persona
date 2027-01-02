@@ -1,5 +1,6 @@
 package persona.android.privacy
 
+import android.app.Application
 import android.app.Notification
 import android.app.NotificationManager
 import android.content.Context
@@ -58,7 +59,7 @@ internal class InMemorySafePauseSettings(
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(application = Application::class, sdk = [34])
 class SafePauseControllerTest {
     private lateinit var context: Context
     private var controller: SafePauseControllerImpl? = null

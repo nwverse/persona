@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -46,10 +47,10 @@ func terminalRewindNode(t *testing.T, sim *claudeSim, lines []string) (*Node, st
 	n.localTranscripts.Paths().Replace(map[string]string{terminalRewindID: p}, nil)
 	n.transcriptMetaCache.ClearMetaAndScans()
 	n.localTranscripts.Files().Replace(map[string]*transcript.File{})
-	n.watchBook.ReplaceActive(map[string]*watch{})
+	n.watchBook.ReplaceActive(map[string]*stream.Watch[watchCLI]{})
 	row := func() proto.Session {
 		t.Helper()
-		for _, s := range n.sessionList(context.Background(), false) {
+		for _, s := range n.listing().List(context.Background(), false) {
 			if s.SessionID == terminalRewindID {
 				return s
 			}
@@ -158,7 +159,7 @@ func TestTerminalRewindUndoneWhenClaudeGoesOn(t *testing.T) {
 	}
 	n.mu.Lock()
 	m := n.transcriptMetaCache.Metas().Value(p)
-	m.readAt = time.Time{} // not the few seconds a growing file's row may lag (metaMinInterval)
+	m = m.WithReadAt(time.Time{}) // not the few seconds a growing file's row may lag (metaMinInterval)
 	n.transcriptMetaCache.Metas().Put(p, m)
 	n.mu.Unlock()
 	var s proto.Session
@@ -170,7 +171,7 @@ func TestTerminalRewindUndoneWhenClaudeGoesOn(t *testing.T) {
 	if s.LastText != "好了" {
 		t.Fatalf("after Claude went on: %q", s.LastText)
 	}
-	n.refresh(terminalRewindID, n.localTranscripts.Files().Get(terminalRewindID))
+	n.output().Refresh(terminalRewindID, n.localTranscripts.Files().Get(terminalRewindID))
 	if items, _, span := n.localTranscripts.Files().Get(terminalRewindID).Page(0, 100); itemTexts(items) != "一|答一|按这个做|API Error: the reply ended during reasoning|再试一次|好了" || strings.Contains(span.History, ".r") {
 		t.Fatalf("transcript: %q, history %q", itemTexts(items), span.History)
 	}

@@ -1,8 +1,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-
 	"cmp"
 	"context"
 	"encoding/json"
@@ -10,6 +8,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -72,7 +72,7 @@ func (r runtimeNavigation) nav() runtimeextras.RuntimeNavigation {
 		func(sid string, items []proto.Item, allow func() bool) {
 			r.node.ttft.annotateOwnedIf(cmp.Or(r.scopeKey, sid), r.serial, r.gen, items, false, allow)
 		},
-		func(items []proto.Item) { markTextLang(items) },
+		func(items []proto.Item) { stream.MarkTextLang(items) },
 	)
 }
 
@@ -121,7 +121,7 @@ func (n *Node) acquireRuntimeBackfill(ctx context.Context, h *runtimeowner.Conn)
 // and the sessions Paseo forked it from. The fork-line cache, reader and alias
 // merge rules live in runtimereg; this file keeps the node transcript-path wiring.
 
-func (n *Node) aliasesOf(id, t string, earlier []string, listed func(string) bool) []string {
+func (n *Node) AliasesOf(id, t string, earlier []string, listed func(string) bool) []string {
 	var line []string
 	if p := n.ownTranscriptPath(t); p != "" && n.runtimes != nil {
 		line = n.runtimes.ForkLineCache().Line(p, n.ownTranscriptPath, validID)

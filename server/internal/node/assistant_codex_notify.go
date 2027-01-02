@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -126,8 +127,8 @@ func (n *Node) codexNotified(c *nodeassistant.CodexConn, method string, params j
 				n.emitLive(p, "")
 			}
 		}
-		if f, err := n.file(p.ID()); err == nil {
-			n.refresh(p.ID(), f)
+		if f, err := n.files().Open(p.ID()); err == nil {
+			n.output().Refresh(p.ID(), f)
 		}
 	case "turn/completed":
 		n.ttft.clearPending(p.ID())
@@ -159,10 +160,10 @@ func (n *Node) codexNotified(c *nodeassistant.CodexConn, method string, params j
 		manual, turnOK := p.CodexTurnEnded(recovering, ev.TurnStatus() == "completed", failure, failureKind)
 		n.processes.ClearExitErrorByProcess(p)
 		if manual && !n.successorCompacts(p) { // the turn the compaction ran in ended before its item came: done, unless it failed
-			n.compactions().EndCompaction(p.ID(), snippet(failure))
+			n.compactions().EndCompaction(p.ID(), metadata.Snippet(failure))
 		}
-		if f, err := n.file(p.ID()); err == nil {
-			n.refresh(p.ID(), f)
+		if f, err := n.files().Open(p.ID()); err == nil {
+			n.output().Refresh(p.ID(), f)
 		}
 		n.emitLive(p, "")
 		if !recovering {

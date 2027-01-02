@@ -63,7 +63,7 @@ func (g permissionGate) TranscriptTitle(sid string) string {
 	n := g.n
 	if p := n.TranscriptPath(sid); p != "" {
 		if st, err := os.Stat(p); err == nil {
-			return n.meta(p, st).title
+			return n.metadata().Read(p, st).Tail().Title
 		}
 	}
 	return ""

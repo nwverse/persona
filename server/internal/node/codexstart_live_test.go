@@ -140,7 +140,7 @@ func liveStartRound(t *testing.T, n *Node, c *herdr.Client, work, launcher, vari
 		return fmt.Errorf("the first message arrived as %q", first[:min(len(first), 300)])
 	}
 	// One session for the pane, this one, and none left starting.
-	list := n.sessionList(bg, true)
+	list := n.listing().List(bg, true)
 	count := 0
 	for _, x := range list {
 		if x.PaneID == s.PaneID || x.SessionID == s.SessionID {

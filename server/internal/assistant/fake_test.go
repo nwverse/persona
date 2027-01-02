@@ -1991,6 +1991,9 @@ func installBookForTest(s *Service, b *todobook.Book) {
 		b.RefreshSupervision(context.Background(), "", fixtureLedgerRows{{}})
 	}
 	s.workBook.Store(b)
+	if s.tevents != nil {
+		s.tevents.BindBook(b)
+	}
 	if sent, ok := tokenSyncs.Load(s); ok {
 		b.WireTokens(sent.(*tokens.Sync))
 	} else {

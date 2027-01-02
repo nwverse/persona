@@ -468,6 +468,73 @@ fn future_card_kinds_round_trip_without_inventing_a_known_action() {
 }
 
 #[test]
+fn attention_keeps_full_rank_and_mute_precedence_across_the_index_threshold() {
+    for count in [1, 16, 17, 41] {
+        let sessions: Vec<_> = (0..count)
+            .rev()
+            .map(|i| {
+                json!({
+                    "machine_id":"m","session_id":format!("s/{i:02}"),"space_name":"room","state":"needs_you"
+                })
+            })
+            .collect();
+        let cards: Vec<_> = (0..count)
+            .map(|i| {
+                json!({
+                    "machine_id":"m","session_id":format!("s/{i:02}"),"id":format!("c{i}"),"kind":"question",
+                    "created_at":"2026-01-01T00:00:00.001Z"
+                })
+            })
+            .collect();
+        let mut input = json!({"sessions":sessions, "interactions":cards,
+            "mutes":{"spaces":["m/room"],"sessions":["m/s/00"],"allowed":["m/s/00","m/s/01"]}});
+        for cap in [0, 1, 3, count] {
+            input["cap"] = json!(cap);
+            let result = summary(&input);
+            assert_eq!(result["needs_you"], count);
+            assert_eq!(result["more"], count - cap.min(count));
+            for (i, item) in result["items"].as_array().unwrap().iter().enumerate() {
+                assert_eq!(item["route"], format!("/s/m/s%2F{i:02}"));
+                assert_eq!(item["interaction_id"], format!("c{i}"));
+                assert_eq!(item["muted"], i != 1);
+                assert_eq!(item["notify"], i == 1);
+            }
+        }
+        input["cap"] = json!(0);
+        input["interactions"][count - 1]["id"] = json!(if count == 1 { " " } else { "c0" });
+        assert_eq!(
+            attention::project_json(&input.to_string()).unwrap_err(),
+            "attention: invalid interaction"
+        );
+    }
+}
+
+#[cfg(feature = "agent-bots")]
+#[test]
+fn chat_preview_cuts_by_scalar_but_validates_beyond_the_visible_slice() {
+    let mut chats: Vec<_> = (0..201)
+        .map(|i| json!({"chat_id":format!("c{i}"),"title":"Plain title 2"}))
+        .collect();
+    chats[1]["title"] = json!(format!("{} é", "🦀".repeat(200)));
+    chats[2]["title"] = json!(" **Review**   the\n  next step ");
+    chats[3]["title"] = json!("NO_REPLY");
+    let mut input =
+        json!({"operation":"chats", "machineId":"m", "mayCreate":true, "node":{"bot_id":"b","chats":chats}});
+    let result = bots(&input);
+    let visible = result["chats"].as_array().unwrap();
+    assert_eq!(visible.len(), 200);
+    assert_eq!(visible[0]["title"], "Plain title 2");
+    assert_eq!(visible[1]["title"], format!("{}…", "🦀".repeat(200)));
+    assert_eq!(visible[2]["title"], "Review the next step");
+    assert!(visible[3].get("title").is_none());
+    input["node"]["chats"][200]["chat_id"] = json!("c0");
+    assert_eq!(
+        agent_bots::project_json(&input.to_string()).unwrap_err(),
+        "agent_bots: invalid chat identity"
+    );
+}
+
+#[test]
 fn malformed_records_do_not_become_empty_summaries() {
     let mut input = snapshot();
     let session = input["sessions"][0].clone();

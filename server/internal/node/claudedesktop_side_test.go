@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -70,7 +71,7 @@ func TestSideSessionsNameTheSessionThatStartedThem(t *testing.T) {
 		loopB: "", self: "", unlisted: "", detached: "", kept: parent, ofDetach: detached}
 	for round := range 2 { // the second list comes from the cached scan: the link is set again, on the row's own copy
 		rows := map[string]proto.Session{}
-		for _, s := range n.sessionList(context.Background(), false) {
+		for _, s := range n.listing().List(context.Background(), false) {
 			rows[s.SessionID] = s
 		}
 		if _, ok := rows[gone]; ok {
@@ -91,9 +92,9 @@ func TestSideSessionsNameTheSessionThatStartedThem(t *testing.T) {
 		}
 	}
 	// The cached scan's rows never carry the link: it is set on each list's copies.
-	offlineCache.Lock()
-	defer offlineCache.Unlock()
-	for _, s := range offlineCache.list {
+	sessionlist.CachedScan().Lock()
+	defer sessionlist.CachedScan().Unlock()
+	for _, s := range sessionlist.CachedScan().Rows() {
 		if s.ParentAgentID() != "" {
 			t.Errorf("the cached row %s carries parent_agent_id %q", s.SessionID, s.ParentAgentID())
 		}
@@ -150,7 +151,7 @@ func TestDesktopForksNestUnderTheSessionTheyCameFrom(t *testing.T) {
 	writeDesktopEntry(t, third, odd, odd, false, nil, `,"forkedFromSessionId":{"sessionId":"local_`+parent+`"}`)
 
 	rows := map[string]proto.Session{}
-	for _, s := range n.sessionList(context.Background(), false) {
+	for _, s := range n.listing().List(context.Background(), false) {
 		rows[s.SessionID] = s
 	}
 	if _, ok := rows[gone]; ok {
@@ -208,7 +209,7 @@ func TestScheduledTaskRunsFoldUnderTheNewest(t *testing.T) {
 	writeDesktopEntry(t, third, spawned, spawned, false, nil, task("daily", 500)+`,"spawnedFrom":{"sessionId":"local_`+starter+`"}`)
 
 	rows := map[string]proto.Session{}
-	for _, s := range n.sessionList(context.Background(), false) {
+	for _, s := range n.listing().List(context.Background(), false) {
 		rows[s.SessionID] = s
 	}
 	if _, ok := rows[done]; ok {
@@ -304,7 +305,7 @@ func TestSideSessionsFollowTheNewestEntryOfTheirParent(t *testing.T) {
 
 	want := map[string]string{earlyS: early, lateS: late, closedS: "", openedS: opened, tieS: tie}
 	rows := map[string]proto.Session{}
-	for _, s := range n.sessionList(context.Background(), false) {
+	for _, s := range n.listing().List(context.Background(), false) {
 		rows[s.SessionID] = s
 	}
 	for id, p := range want {

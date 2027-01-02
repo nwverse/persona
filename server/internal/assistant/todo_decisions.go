@@ -99,7 +99,7 @@ func (s *Service) todoDecisionRoutes() {
 		},
 		func(ctx context.Context, row db.TodoDecisionRow) {
 			s.dbridge.Decision(ctx, decisionbridge.Created, row)
-			s.todoDecisionEvent(row)
+			s.tevents.Decision(row)
 			s.decisionsChanged(ctx, row.TodoID, row.CreatedAt)
 		},
 		decisionErr,

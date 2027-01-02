@@ -152,3 +152,9 @@ func Unsupported(err error) bool {
 	}
 	return false
 }
+
+// MayHaveTaken counts only a delivery the node itself marked as possible or confirmed.
+func MayHaveTaken(err error) bool {
+	d := Delivered(err)
+	return d == "unknown" || d == "yes"
+}

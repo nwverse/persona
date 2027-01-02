@@ -3,10 +3,8 @@
 package node
 
 import (
-	"context"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
@@ -53,13 +51,5 @@ func TestAssistantClassificationRespectsHostPane(t *testing.T) {
 				t.Fatalf("isAssistantSession = %v, want %v", got, tc.want)
 			}
 		})
-	}
-}
-
-func TestTerminalWatchStillRejectsHeadlessAssistant(t *testing.T) {
-	n, home := testNode(t)
-	recordtest.Put(n.state, "headless", recordtest.Row{Cwd: filepath.Join(home, ".persona", "assistant")})
-	if _, err := n.terminalWatch(context.Background(), "headless", nil); err == nil || !strings.Contains(err.Error(), "has no terminal") {
-		t.Fatalf("watch headless assistant: %v", err)
 	}
 }

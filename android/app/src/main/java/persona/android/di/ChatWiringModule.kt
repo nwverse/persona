@@ -11,6 +11,7 @@ import dagger.hilt.components.SingletonComponent
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.*
 import persona.core.data.ChatDataRepositories
+import persona.core.data.ProjectionAdapters
 import persona.core.data.ScopedHubData
 import persona.core.data.PersistentChatRecoveryService
 import persona.core.data.askerCache
@@ -113,8 +114,11 @@ internal suspend fun createChatWiring(
             onPairingExpired = { if (current()) connection.revoke() }, isCurrent = ::current,
             onHeld = { session, held -> if (current()) repositories.sessions.showHeld(session, held) })
     }
+    val http = HttpChatActions(connection)
+    val actions = if (ProjectionAdapters.enabled) ProjectionAdapters.sessionActions(http, connection) else http
+    val tasksApi = persona.core.hub.HttpTasksApi(connection)
     return ChatAppBindings(data.scope, data.coroutineScope, data.drafts, group,
-        repositories.chats.trackActions(HttpChatActions(connection)), repositories.chats.trackComposer(composer),
+        repositories.chats.trackActions(actions), repositories.chats.trackComposer(composer),
         PersistentChatRecoveryService(HttpChatRecoveryService(connection), data.operations, HubChatTransport(connection)),
         RoutedAssistantManagement(data, connection, ::current), data.messages,
         mainUploadTarget = { data.messages.prepareMainConversation() },
@@ -136,7 +140,7 @@ internal suspend fun createChatWiring(
         // Recent targets of Forward live in the pairing's own preferences, erased with it (#3901).
         forwardMemory = PreferencesForwardMemory(data.listPreferences),
         tasks = persona.core.domain.tasks.TasksStore(
-            persona.core.hub.HttpTasksApi(connection),
+            if (ProjectionAdapters.enabled) ProjectionAdapters.dueTasks(tasksApi) else tasksApi,
             group,
             data.coroutineScope,
             repositories.snapshots.todoCache(),

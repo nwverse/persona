@@ -98,7 +98,7 @@ internal object ExtensionGraphLayout {
             val to = structure.index.getValue(edge.to)
             visible[from] && visible[to] && from !in foldedNodes
         }
-        return ExtensionGraphLayoutResult(
+        val result = ExtensionGraphLayoutResult(
             at = at,
             size = size,
             edges = drawn,
@@ -107,6 +107,8 @@ internal object ExtensionGraphLayout {
             folds = folds,
             frames = placement.frames,
         )
+        if (persona.core.data.ProjectionAdapters.enabled) observeGraphLayout(graph, folded, result)
+        return result
     }
 
     private class Structure(

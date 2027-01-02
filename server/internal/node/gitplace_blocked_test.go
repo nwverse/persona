@@ -34,7 +34,7 @@ func TestBlockedGitHeadDoesNotHideWorkingSession(t *testing.T) {
 	setAgentsListMarker(n, id, true)
 	received := false
 	rows := make(chan []proto.Session, 1)
-	go func() { rows <- n.sessionList(context.Background(), false) }()
+	go func() { rows <- n.listing().List(context.Background(), false) }()
 	// Always release the diagnostic read, including the old synchronous path
 	// used by the negative control, before restoring the shared cache.
 	defer func() {

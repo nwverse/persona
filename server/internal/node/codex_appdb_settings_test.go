@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -56,12 +56,12 @@ func TestCodexAppChatEffortOrder(t *testing.T) {
 	seedCodexAppRows(src.Home(), map[string]appdb.Thread{appChat: {ID: appChat, Model: "gpt-db", Effort: "low"}}, nil, nil)
 	t.Cleanup(func() { appdb.StateRows.Invalidate(src.Home()) })
 	s := proto.Session{SessionID: id, Model: "gpt-x", Capabilities: &proto.SessionCapabilities{Send: true}}
-	n.codexApp.Decorate(&s, src.Home(), n.metaOf(id).desktopObservation(src, nil))
+	n.codexApp.Decorate(&s, src.Home(), desktopObservation(n.metaOf(id), src, nil))
 	if s.Model != "gpt-x" || s.Effort != "high" {
 		t.Fatalf("rollout over database: %q %q", s.Model, s.Effort)
 	}
 	s = proto.Session{SessionID: id, Capabilities: &proto.SessionCapabilities{Send: true}}
-	n.codexApp.Decorate(&s, src.Home(), quickMeta{}.desktopObservation(src, nil))
+	n.codexApp.Decorate(&s, src.Home(), desktopObservation(metadata.Meta{}, src, nil))
 	if s.Model != "gpt-db" || s.Effort != "low" {
 		t.Fatalf("nothing else said: %q %q", s.Model, s.Effort)
 	}
