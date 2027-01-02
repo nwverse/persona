@@ -23,18 +23,18 @@ func TestCodex175RateLimitRestingRefusalAndStaleAnswer(t *testing.T) {
 		t.Run(status, func(t *testing.T) {
 			n, f, _ := codexNode(t, status)
 			f.setScreen(cxPane, text)
-			n.sessionList(t.Context(), false)
-			n.dialogs.mu.Lock()
-			p := n.dialogs.m[cxPane]
+			n.listing().List(t.Context(), false)
+
+			p := n.listPolicy.Dialog(cxPane)
 			if p != nil {
-				p.at = time.Now().Add(-time.Minute)
+				n.listPolicy.Reschedule(p, time.Now().Add(-time.Minute))
 			}
-			n.dialogs.mu.Unlock()
+
 			if p == nil {
 				t.Fatal("resting Codex not polled")
 			}
 			waitFor(t, "rate-limit picker blocked", func() bool {
-				for _, row := range n.sessionList(t.Context(), false) {
+				for _, row := range n.listing().List(t.Context(), false) {
 					if row.SessionID == cxID && row.Status == proto.StatusBlocked && row.AttentionReason == "Approaching rate limits" {
 						return true
 					}
@@ -61,7 +61,7 @@ func TestCodex175RateLimitRestingRefusalAndStaleAnswer(t *testing.T) {
 			if n.waitsOnUser(t.Context(), cxID) {
 				t.Fatal("cleared picker still blocks close")
 			}
-			if err := n.codexReady(t.Context(), cxPane, true); err != nil {
+			if err := n.composer().Ready(t.Context(), cxPane, true); err != nil {
 				t.Fatal(err)
 			}
 			f.mu.Lock()

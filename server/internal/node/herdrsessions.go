@@ -6,26 +6,23 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 )
 
-func (n *Node) blockedSessions() scan.Blocking {
-	return n.namedSessions.At(&n.mu, n.dir, n.logger)
-}
-
 func (n *Node) setBlockedHerdrSessions(names []string) {
-	if n.blockedSessions().Apply(names, n.hosts, &n.panes, &n.terms, n.peer) {
-		forgetOfflineScan()
+	if n.namedSessions.At(n.dir, n.logger).Apply(names, n.hosts, &n.panes, &n.terms, n.peer) {
+		sessionlist.ForgetOfflineScan()
 	}
 }
 
 func (n *Node) noteHerdrSessionID(sid, sess string) {
-	if n.blockedSessions().Note(sid, sess) {
-		forgetOfflineScan()
+	if n.namedSessions.At(n.dir, n.logger).Note(sid, sess) {
+		sessionlist.ForgetOfflineScan()
 	}
 }
 
 func (n *Node) herdrSessionIDBlocked(sid string) bool {
-	return n.blockedSessions().Contains(sid, n.state) && !n.isAssistantSession(sid) && !n.listPolicy.KeepHas(sid)
+	return n.namedSessions.At(n.dir, n.logger).Contains(sid, n.state) && !n.isAssistantSession(sid) && !n.listPolicy.KeepHas(sid)
 }
 
 // claudeProcHerdrSession reads the named herdr session of a running claude process from its environment ("" if none).
@@ -46,8 +43,10 @@ func init() {
 	})
 }
 
-func (n *Node) herdrSessionBlocked(name string) bool { return n.blockedSessions().Has(name) }
-func (n *Node) paneHerdrSession(pane string) string  { return scan.PaneSession(pane) }
+func (n *Node) herdrSessionBlocked(name string) bool {
+	return n.namedSessions.At(n.dir, n.logger).Has(name)
+}
+func (n *Node) paneHerdrSession(pane string) string { return scan.PaneSession(pane) }
 func (n *Node) paneHerdrSessionBlocked(pane string) bool {
-	return n.blockedSessions().PaneBlocked(pane)
+	return n.namedSessions.At(n.dir, n.logger).PaneBlocked(pane)
 }

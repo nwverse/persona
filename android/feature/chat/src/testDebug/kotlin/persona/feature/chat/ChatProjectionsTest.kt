@@ -23,6 +23,23 @@ class ChatProjectionsTest {
         .jsonObject.getValue("cases").jsonArray.map { it.jsonObject }
     private fun JsonObject.text(key: String) = getValue(key).jsonPrimitive.content
 
+    @Test fun onlyAssistantRepliesSubmitTheActualLanguageDecisionOncePerItem() {
+        val reply = Item("id", role = "assistant", kind = "text", text = "short", fullSize = 700, textLang = "en")
+        val other = reply.copy(id = "old", textLang = null, fullSize = null)
+        val ignored = listOf(reply.copy(kind = "tool_result"), reply.copy(role = "user"), reply.copy(text = null),
+            reply.copy(withdrawn = true), reply.copy(kind = "thinking"), reply.copy(text = ""))
+        val decisions = mutableListOf<String>()
+        repeat(100) {
+            for (item in ignored + reply + other) {
+                observeReplyLanguage(item, "en-US", item.textLang == null) { text, size, hint, locale, offer ->
+                    assertEquals("short", text)
+                    decisions += "$size:$hint:$locale:$offer"
+                }
+            }
+        }
+        assertEquals(listOf("700:en:en-US:false", "0:null:en-US:true"), decisions)
+    }
+
     @Test fun classifyActualChatUrlsWithoutOpeningAnything() {
         val cases = cases("spec/fixtures/link-routing/url-classification.json")
         assertEquals(50, cases.size)

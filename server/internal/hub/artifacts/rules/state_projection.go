@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 )
 
 // StateItemDTO is one stored value as the page and the owner's apps see it; UpdatedBy only for the owner.
@@ -27,14 +27,14 @@ type stateItemDTO struct {
 }
 
 // StateItemOf projects one stored state item. withWriter adds the owner-only UpdatedBy field.
-func StateItemOf(it db.ArtifactStateItem, withWriter bool) StateItemDTO {
+func StateItemOf(it statestore.ArtifactStateItem, withWriter bool) StateItemDTO {
 	dto := StateItemDTO{Key: it.Key, Scope: it.Scope, Value: it.Value, Rev: it.Revision, Bytes: it.Bytes, UpdatedAt: it.UpdatedAt.UTC()}
 	if withWriter {
 		dto.UpdatedBy = it.UpdatedBy
 	}
-	if it.Scope == db.ArtifactStateGuestAppend {
+	if it.Scope == statestore.ArtifactStateGuestAppend {
 		dto.By = "owner"
-		if it.UpdatedBy == db.ArtifactStateByGuest {
+		if it.UpdatedBy == statestore.ArtifactStateByGuest {
 			dto.By = "guest"
 		}
 	}
@@ -50,7 +50,7 @@ type stateListDTO struct {
 }
 
 // StateListOf projects a stored page, encoding its next cursor as raw URL-safe base64.
-func StateListOf(page db.ArtifactStateListPage, withWriter bool) StateListDTO {
+func StateListOf(page statestore.ArtifactStateListPage, withWriter bool) StateListDTO {
 	out := StateListDTO{Items: make([]StateItemDTO, 0, len(page.Items))}
 	for _, it := range page.Items {
 		out.Items = append(out.Items, StateItemOf(it, withWriter))

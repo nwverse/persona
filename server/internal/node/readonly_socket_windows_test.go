@@ -6,9 +6,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
-	"github.com/nwverse/persona/server/internal/node/secgate"
-	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"net"
 	"os"
 	"os/exec"
@@ -19,6 +16,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -152,7 +154,7 @@ func TestReadonlyToolProcessBindingRejectsSpoofedAndReusedIdentity(t *testing.T)
 
 func TestWindowsReadonlyRemoteRejectedBeforeTerminal(t *testing.T) {
 	n := codexTestNode(t)
-	_, err := n.startCodex(t.Context(), nil, t.TempDir(), "codex", []string{"codex", "--remote", "unix://remote"}, modelExecution{}, "task", "", "", "plan")
+	_, err := n.codexStarter().Launch(t.Context(), nil, t.TempDir(), "codex", []string{"codex", "--remote", "unix://remote"}, modelExecution{}, "task", "", "", "plan")
 	if err == nil || !strings.Contains(err.Error(), "--remote") {
 		t.Fatalf("explicit remote did not fail before terminal creation: %v", err)
 	}
@@ -255,7 +257,7 @@ func TestWindowsReadonlyClearKeepsFreshLazyThreadBinding(t *testing.T) {
 	recordtest.Edit(n.state, sidB, func(st *recordtest.Row) bool { st.AppMode = proto.ModePlan; return true })
 	var mu sync.Mutex
 	seen := map[string]bool{}
-	var files []codexStartFile
+	var files []codexstart.StartFile
 	// Windows sends an escaped PowerShell command. Read the production start
 	// file when it is submitted instead of applying a POSIX-only command regex.
 	f.after(func(c herdrCall) {
@@ -270,7 +272,7 @@ func TestWindowsReadonlyClearKeepsFreshLazyThreadBinding(t *testing.T) {
 				continue
 			}
 			body, err := os.ReadFile(path)
-			var start codexStartFile
+			var start codexstart.StartFile
 			if err != nil || json.Unmarshal(body, &start) != nil {
 				mu.Unlock()
 				continue
@@ -286,14 +288,14 @@ func TestWindowsReadonlyClearKeepsFreshLazyThreadBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	id, _ := reply["session_id"].(string)
-	if reply["ok"] != true || reply["previous_session_id"] != sidB || !isCodexWaitID(id) || id == sidB {
+	if reply["ok"] != true || reply["previous_session_id"] != sidB || !codexask.IsWaitID(id) || id == sidB {
 		t.Fatalf("clear did not create a fresh waiting identity: %+v", reply)
 	}
 	w := n.panes.View().WaitByID(id)
 	if w == nil || w.Pane() != clearPaneID || w.Excluded() != sidB {
 		t.Fatalf("clear lost its previous-thread exclusion: %+v", w)
 	}
-	if n.attachCodexWait(t.Context(), w, sidB, "stale report") {
+	if n.waitDriver().Attach(t.Context(), w, sidB, "stale report") {
 		t.Fatal("read-only clear accepted the previous thread")
 	}
 	rows := listSessions(t, n)
@@ -307,9 +309,9 @@ func TestWindowsReadonlyClearKeepsFreshLazyThreadBinding(t *testing.T) {
 		t.Fatalf("fresh waiting row is not visible to the client: %+v", waiting)
 	}
 	mu.Lock()
-	starts := append([]codexStartFile(nil), files...)
+	starts := append([]codexstart.StartFile(nil), files...)
 	mu.Unlock()
-	if len(starts) != 1 || codexOnRemote(starts[0].Argv) {
+	if len(starts) != 1 || codexstart.OnRemote(starts[0].Argv) {
 		t.Fatalf("read-only clear did not submit one local start: %+v; commands=%v", starts, f.trace("pane.send_input"))
 	}
 	var profileBits uint8
@@ -326,7 +328,7 @@ func TestWindowsReadonlyClearKeepsFreshLazyThreadBinding(t *testing.T) {
 	writeThread(t, home, switchedThread, cwd, "")
 	f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf("codex", switchedThread, proto.StatusIdle, clearPaneID, "w1:t1", "w1", cwd, "")}, nil))
 	_ = listSessions(t, n)
-	n.lookForCodexThreadsOnce(t.Context(), []*panes.Wait{w}, true)
+	n.waitDriver().Probe(t.Context(), []*panes.Wait{w}, true)
 	if got := n.panes.View().Attached(id); got != switchedThread {
 		t.Fatalf("discovery did not replace the waiting identity: %q", got)
 	}

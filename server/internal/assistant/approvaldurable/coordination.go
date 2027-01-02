@@ -698,7 +698,7 @@ func (c *Component) QueryConfirmSendFacts(ctx context.Context, chatKey TargetKey
 	if c == nil || c.host == nil || !chatKey.Valid() {
 		return nil, nil
 	}
-	st, ok := c.host.Store().(sendFactReadStore)
+	st, ok := c.sentStore().(sendFactReadStore)
 	if !ok {
 		return nil, nil
 	}

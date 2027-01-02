@@ -30,7 +30,7 @@ func newAssistantCodexQueueProcIn(t *testing.T, turn string, texts ...string) (*
 
 func codexAssistantRow(t *testing.T, n *Node) proto.Session {
 	t.Helper()
-	for _, s := range n.assistantSessionsIn(nil) {
+	for _, s := range n.AssistantSessionsIn(nil) {
 		if s.SessionID == testThread {
 			return s
 		}

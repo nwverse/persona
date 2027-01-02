@@ -3,6 +3,9 @@ package logicalhistory
 import (
 	"context"
 	"encoding/json"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
@@ -11,8 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
-	"strings"
-	"time"
 )
 
 // Physical notifications remain synchronization hints. Only an authoritative pull
@@ -73,7 +74,8 @@ func (s *Component) NodeEvent(machine, event string, raw json.RawMessage) bool {
 		// Capture the list on the device worker, but leave all database reads
 		// and projections to the same FIFO as revisions and channel progress.
 		s.logical.index.InvalidateCoalesced()
-		s.logical.projCache.Invalidate()
+		// Physical versions already cover this machine and dependent roots.
+		// Only structural changes invalidate every projected list.
 		e := s.captureSessionListEvent(machine, time.Now())
 		s.events.put(orderedTask{list: &e, run: func() { s.projectSessionLists(e) }})
 		return false
@@ -84,7 +86,7 @@ func (s *Component) NodeEvent(machine, event string, raw json.RawMessage) bool {
 			ctx, cancel := context.WithTimeout(fleetinventory.BackgroundContext(context.Background()), 10*time.Second)
 			defer cancel()
 			byMachine, ok := histguard.ProjectRevs(raw, func(sid string, rev int64) (string, string, int64, bool) {
-				c, err := s.host.LogicalConversation(ctx, st, machine, sid)
+				c, err := s.physicalLogicalConversation(ctx, st, machine, sid)
 				if err != nil {
 					return "", "", 0, false
 				}
@@ -95,7 +97,7 @@ func (s *Component) NodeEvent(machine, event string, raw json.RawMessage) bool {
 				if !found || !s.devices.PhysicalSameMachine(a.MachineID, machine) || a.SessionID != sid || st.ObserveConversationRevision(ctx, a.MachineID, a.SessionID, rev) != nil {
 					return "", "", 0, false
 				}
-				if c, err = s.host.LogicalConversation(ctx, st, machine, sid); err != nil || c == nil {
+				if c, err = s.physicalLogicalConversation(ctx, st, machine, sid); err != nil || c == nil {
 					return "", "", 0, false
 				}
 				return c.MachineID, c.SessionID, c.Revision, true
@@ -124,7 +126,7 @@ func (s *Component) NodeEvent(machine, event string, raw json.RawMessage) bool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	c, err := s.host.LogicalConversation(ctx, st, machine, sid)
+	c, err := s.physicalLogicalConversation(ctx, st, machine, sid)
 	if err != nil {
 		return false
 	}
@@ -163,7 +165,9 @@ func (s *Component) NodeEvent(machine, event string, raw json.RawMessage) bool {
 	}
 	if s.devices.NodeEvent(c.MachineID, event, projected) {
 		projected = s.markLiveReplies(c.MachineID, c.SessionID, c.History, p, live, projected)
-		s.host.Hub().Tell(devicewire.EventNode, devicewire.NodeEvent{MachineID: c.MachineID, Event: event, Params: projected})
+		if h := s.hub(); h != nil {
+			h.Tell(devicewire.EventNode, devicewire.NodeEvent{MachineID: c.MachineID, Event: event, Params: projected})
+		}
 	}
 	return false
 }
@@ -171,7 +175,7 @@ func (s *Component) NodeEvent(machine, event string, raw json.RawMessage) bool {
 // captureSessionListEvent copies the device list and connection generation at event arrival. The projection must not
 // read the newest list later: a reconnect or a newer whole list could otherwise be attributed to this event.
 func (s *Component) captureSessionListEvent(machine string, at time.Time) sessionListEvent {
-	physical := s.host.PhysicalDevices()
+	physical := s.PhysicalDevices()
 	if physical == nil {
 		physical = s.devices.DeviceLayer()
 	}
@@ -208,7 +212,7 @@ func (s *Component) projectSessionLists(event sessionListEvent) {
 	// A queued event from an older connection must not update the new connection's previous-row book. The new
 	// connection's own first list remains the authority for reconnect stop verification.
 	current := func() bool {
-		physical := s.host.PhysicalDevices()
+		physical := s.PhysicalDevices()
 		return physical == nil || sameConnection(event, physical, machine)
 	}
 	if !current() {
@@ -263,7 +267,7 @@ func (s *Component) eventSessions(event sessionListEvent, rows []db.LogicalConve
 			event.byID[event.list[i].SessionID] = i
 		}
 		return func(root string) ([]proto.Session, bool) {
-			list, known, _, _, _ := d.projectSessionsStateFromPhysical(nil, root, &event, rows, index, nil)
+			list, known, _, _, _ := d.projectSessionsStateFromPhysical(nil, root, &event, rows, index, nil, nil)
 			return list, known
 		}
 	}
@@ -283,7 +287,9 @@ func (c *Component) LogicalEmit(machine, event string, value any) {
 		return
 	}
 	if c.devices.NodeEvent(machine, event, raw) {
-		c.host.Hub().Tell(devicewire.EventNode, devicewire.NodeEvent{MachineID: machine, Event: event, Params: raw})
+		if h := c.hub(); h != nil {
+			h.Tell(devicewire.EventNode, devicewire.NodeEvent{MachineID: machine, Event: event, Params: raw})
+		}
 	}
 }
 
@@ -333,7 +339,7 @@ func (s *Component) LogicalRebind(ctx context.Context, c *db.LogicalConversation
 }
 
 func (s *Component) ActiveLogicalState(ctx context.Context, st LogicalConversationStore, machine, sid string) (histguard.ActiveLogicalState, bool) {
-	c, err := s.host.LogicalConversation(ctx, st, machine, sid)
+	c, err := s.physicalLogicalConversation(ctx, st, machine, sid)
 	if err != nil || c == nil || c.Deleted {
 		return histguard.ActiveLogicalState{}, false
 	}

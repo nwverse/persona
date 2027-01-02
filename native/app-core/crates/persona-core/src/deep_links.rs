@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-mod codec;
+pub(crate) mod codec;
 mod parse;
 mod route;
 mod vocabulary;
@@ -145,7 +145,10 @@ enum SessionView {
 }
 
 fn path(root: &str, segments: &[&str], pairs: &[(&str, &str)]) -> Result<String, &'static str> {
-    let mut result = root.to_owned();
+    // Link summaries build a path for every retained row. Reserve the ordinary
+    // segment bytes and separators together; escapes and queries can grow it.
+    let mut result = String::with_capacity(root.len() + segments.iter().map(|s| 1 + s.len()).sum::<usize>());
+    result.push_str(root);
     for &segment in segments {
         if segment.trim().is_empty() || matches!(segment, "." | "..") {
             return Err("deep_links: missing or invalid path segment");
@@ -166,6 +169,11 @@ fn path(root: &str, segments: &[&str], pairs: &[(&str, &str)]) -> Result<String,
     Ok(result)
 }
 
+/// A Persona Link item uses the same escaped session path as a page link, without a scroll target.
+pub(crate) fn session_path(machine: &MachineID, session: &SessionID, at: &str) -> Result<String, &'static str> {
+    path("/s", &[machine.as_str(), session.as_str()], &[("at", at)])
+}
+
 fn build(page: &Page) -> Result<String, &'static str> {
     match page {
         Page::Persona {} => Ok("/persona".into()),
@@ -182,7 +190,7 @@ fn build(page: &Page) -> Result<String, &'static str> {
         ),
         Page::Session {
             machine, session, at, ..
-        } => path("/s", &[machine.as_str(), session.as_str()], &[("at", at)]),
+        } => session_path(machine, session, at),
         Page::Agents {} => Ok("/agents".into()),
         Page::Inbox {} => Ok("/inbox".into()),
         Page::InboxItem { id, manager } => path("/inbox", &[id.as_str()], &[("manager", manager)]),

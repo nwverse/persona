@@ -8,11 +8,8 @@ import (
 // BlockedState is the connection-owned blocked named-session list and the remembered
 // session-id -> named-session mappings.
 //
-// The connection's node mutex (n.mu) serializes every operation: replacing the list is one
-// step together with snapshotting the pane table, remembering live session ids and removing
-// terminal streams, and those panes/terms are guarded by the same mutex. Giving this state its
-// own lock would not make the compound operation atomic against pane/term writers, so the
-// original single connection lock is retained and documented.
+// The caller serializes updates to the list and the remembered IDs. Names,
+// IDs and Disk return copies that can be used after the owner releases its lock.
 type BlockedState struct {
 	names []string
 	ids   map[string]string

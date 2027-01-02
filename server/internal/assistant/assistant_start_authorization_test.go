@@ -4,16 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
-	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/botcard"
-	"github.com/nwverse/persona/server/internal/rpc"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/rpc"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -146,8 +148,8 @@ func TestTaskConversationFeishuFailureKeepsTheOriginalTask(t *testing.T) {
 	if route.SessionID != "s1" || route.Kind != targetPersona || e.s.larkModule().Route("", "").Kind != targetMain {
 		t.Fatalf("task intake lost its binding: %+v", route)
 	}
-	if len(e.s.todos.todos) != 1 {
-		t.Fatalf("partial start created %d tasks", len(e.s.todos.todos))
+	if len(e.s.book().TreeRows()) != 1 {
+		t.Fatalf("partial start created %d tasks", len(e.s.book().TreeRows()))
 	}
 }
 
@@ -159,7 +161,7 @@ func TestTaskConversationRetainsPrivateOriginAndRedactsEveryReminderCopy(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, ok := e.s.todoNow(taskapp.ConversationID(session))
+	task, ok := e.s.book().Now(taskapp.ConversationID(session))
 	if !ok || task.Origin != session.SessionID || task.Supervision != nil {
 		t.Fatalf("private task lost its source or gained a main supervisor: %+v", task)
 	}
@@ -234,8 +236,8 @@ func TestTaskConversationRespectsContextNone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	unknown := Todo{ID: taskapp.ConversationID(proto.Session{MachineID: "server", SessionID: "unknown-sess"}), Agents: []TodoAgent{{MachineID: "server", SessionID: "unknown-sess", Via: taskapp.ConversationVia}}}
-	if task, ok := e.s.todoNow(taskapp.ConversationID(privSess)); !ok || driftTrackPolicyBlocked(e.s.trackPolicy(t.Context(), "isolated-space")) || task.Supervision != nil || strings.Contains(feedKinds(e.s, "conv1"), feedTask) || (taskConversationHost{e.s}).Supervisor(t.Context(), proto.Session{MachineID: "server", SessionID: "unknown-sess"}) != "" || e.s.todoPolicy(t.Context(), unknown) != sceneuse.StrictPolicy() {
+	unknown := todobook.Todo{ID: taskapp.ConversationID(proto.Session{MachineID: "server", SessionID: "unknown-sess"}), Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: "unknown-sess", Via: taskapp.ConversationVia}}}
+	if task, ok := e.s.book().Now(taskapp.ConversationID(privSess)); !ok || driftTrackPolicyBlocked(e.s.trackPolicy(t.Context(), "isolated-space")) || task.Supervision != nil || strings.Contains(feedKinds(e.s, "conv1"), feedTask) || (taskConversationHost{e.s}).Supervisor(t.Context(), proto.Session{MachineID: "server", SessionID: "unknown-sess"}) != "" || e.s.todoPolicy(t.Context(), unknown) != sceneuse.StrictPolicy() {
 		t.Fatalf("space_privacy or unknown source leaked to main: %+v feed=%q", task, feedKinds(e.s, "conv1"))
 	}
 }

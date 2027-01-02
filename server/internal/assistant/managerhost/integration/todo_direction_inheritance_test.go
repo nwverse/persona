@@ -3,13 +3,15 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
-	"github.com/jackc/pgx/v5"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
@@ -234,7 +236,7 @@ func TestTodoDirectionInheritanceFromSupervisionChainPostgres(t *testing.T) {
 	rec = httptest.NewRecorder()
 	svc.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v1/todos", nil))
 	var listed struct {
-		Todos []assistant.Todo `json:"todos"`
+		Todos []todobook.Todo `json:"todos"`
 	}
 	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &listed) != nil {
 		t.Fatalf("list linked todos: %d %s", rec.Code, rec.Body.String())

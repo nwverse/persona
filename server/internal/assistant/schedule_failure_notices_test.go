@@ -53,10 +53,10 @@ func TestFailureAndRecoveryNoticesUseTheTaskOriginSession(t *testing.T) {
 
 func TestFailureAndRecoveryNoticesUseTheTaskOriginMachine(t *testing.T) {
 	s, _ := newQuietService(t)
-	putTodo(s, Todo{
+	putTodo(s, todobook.Todo{
 		ID: "todo-origin", Title: "Patrol", Origin: "origin-session",
-		Agents:      []TodoAgent{{MachineID: "source-box", SessionID: "origin-session"}},
-		Supervision: &Supervision{Supervisor: "supervisor"},
+		Agents:      []todobook.TodoAgent{{MachineID: "source-box", SessionID: "origin-session"}},
+		Supervision: &todobook.Supervision{Supervisor: "supervisor"},
 	})
 	task := failureNoticeTask()
 	task.MachineID, task.SessionID = "source-box", "origin-session"
@@ -65,12 +65,12 @@ func TestFailureAndRecoveryNoticesUseTheTaskOriginMachine(t *testing.T) {
 
 func TestScheduleFailureTargetHonorsOnlyActiveBindings(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	for _, td := range []Todo{
-		{ID: "accepted", Supervision: &Supervision{State: todobook.ReviewAccepted}},
-		{ID: "cancelled", Supervision: &Supervision{State: todobook.ReviewCancelled}},
-		{ID: "done", DoneAt: new(time.Now()), Supervision: &Supervision{}},
-		{ID: "withdrawn", CancelledAt: new(time.Now()), Supervision: &Supervision{}},
-		{ID: "active", Supervision: &Supervision{}},
+	for _, td := range []todobook.Todo{
+		{ID: "accepted", Supervision: &todobook.Supervision{State: todobook.ReviewAccepted}},
+		{ID: "cancelled", Supervision: &todobook.Supervision{State: todobook.ReviewCancelled}},
+		{ID: "done", DoneAt: new(time.Now()), Supervision: &todobook.Supervision{}},
+		{ID: "withdrawn", CancelledAt: new(time.Now()), Supervision: &todobook.Supervision{}},
+		{ID: "active", Supervision: &todobook.Supervision{}},
 	} {
 		td.Supervision.Supervisor = "bound"
 		putTodo(e.s, td)
@@ -150,10 +150,10 @@ func TestRunTaskFailureNoticeKeepsOriginAcrossDispatchMutations(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _ := newQuietService(t)
 			setSettings(t, s, func(v *Settings) { v.Main, v.Former = "wrong-main", tc.former })
-			putTodo(s, Todo{
+			putTodo(s, todobook.Todo{
 				ID: "todo-origin", Title: "Patrol", Origin: "origin-session",
-				Agents:      []TodoAgent{{MachineID: "source-box", SessionID: "origin-session"}},
-				Supervision: &Supervision{Supervisor: "supervisor"},
+				Agents:      []todobook.TodoAgent{{MachineID: "source-box", SessionID: "origin-session"}},
+				Supervision: &todobook.Supervision{Supervisor: "supervisor"},
 			})
 			tasks := append([]schedule.Task{tc.task}, tc.extra...)
 			setTasks(s, tasks...)
@@ -199,10 +199,10 @@ func TestFailureNoticePendingKeepsOriginAcrossCoalescingAndRestart(t *testing.T)
 	}
 
 	restarted := newServiceOn(t, f, st)
-	putTodo(restarted, Todo{
+	putTodo(restarted, todobook.Todo{
 		ID: "todo-origin", Title: "Patrol", Origin: "origin-session",
-		Agents:      []TodoAgent{{MachineID: "source-box", SessionID: "origin-session"}},
-		Supervision: &Supervision{Supervisor: "supervisor"},
+		Agents:      []todobook.TodoAgent{{MachineID: "source-box", SessionID: "origin-session"}},
+		Supervision: &todobook.Supervision{Supervisor: "supervisor"},
 	})
 	setSettings(t, restarted, func(v *Settings) { v.Main = "wrong-main" })
 	restarted.schedule().SweepFailureNotices(t.Context(), now.Add(schedule.FailureNoticeMaxDelay))

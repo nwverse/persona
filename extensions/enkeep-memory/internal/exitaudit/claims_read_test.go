@@ -324,3 +324,39 @@ func TestExitAuditOffShadowDoesNotPruneTopLeavesLiteral(t *testing.T) {
 		t.Fatalf("claims_read=on must prune leaf under excluded class C: pass=%v failures=%+v", onRep.Pass, onRep.Failures)
 	}
 }
+
+func TestExitAuditMultiEntryOwnExclusionMatchesSend(t *testing.T) {
+	eRoot := synthEntry("synth-audit-root", "Keep bench dry.")
+	eRoot.Origin = entry.SelfReport
+	eRoot.Scopes = []entry.Scope{{Kind: entry.ScopeGlobal}}
+	eOther := synthEntry("synth-audit-other", "Other note.")
+	eOther.Origin = entry.SelfReport
+	eOther.Scopes = []entry.Scope{{Kind: entry.ScopeProject, Name: "project-greenhouse"}}
+	ev := settle.ApplicabilityLogEvent{
+		ID: "ev-audit-own", At: "2026-12-05T10:00:00Z", Group: eRoot.ID,
+		Type: settle.ApplicabilityNotHere, Place: &settle.Place{System: settle.SystemPersona, Project: "project-compost"},
+		By: settle.ApplicabilityByUser,
+	}
+	in := Input{
+		Today:      auditToday,
+		ClaimsRead: exitline.ClaimsReadOn,
+		Exits:      []Exit{perTurn(line(eRoot.ID, eRoot.Text, eRoot.ID, eOther.ID))},
+		Entries:    entriesOf(eRoot, eOther),
+		Log:        []settle.ApplicabilityLogEvent{ev},
+		GroupOf:    settle.DefaultCorrectionGroupID,
+		PerTurn:    PerTurn{List: "legacy", Room: 1400},
+	}
+	a := newAuditor(in)
+	r := a.membersReading(eRoot.ID, []*entry.Entry{eRoot, eOther})
+	if len(r.Groups) == 0 {
+		t.Fatalf("exitaudit membersReading dropped own groups: %+v", r)
+	}
+	mainSess := settle.SessionFacts{Place: settle.Place{System: settle.SystemPersona}, MainConversation: true, Actor: settle.ActorMain, Now: auditToday}
+	if m := settle.MatchClaims(r, mainSess); !m.Shown {
+		t.Fatalf("exitaudit MatchClaims at main = %+v, want Shown=true", m)
+	}
+	compostSess := settle.SessionFacts{Place: settle.Place{System: settle.SystemPersona, Project: "project-compost"}, Actor: settle.ActorMain, Now: auditToday}
+	if m := settle.MatchClaims(r, compostSess); m.Shown || m.Reason != settle.HidePlaceCorrected {
+		t.Fatalf("exitaudit MatchClaims at project-compost = %+v, want Shown=false HidePlaceCorrected", m)
+	}
+}

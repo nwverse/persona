@@ -9,6 +9,7 @@ internal/botcard
 internal/botcard/diagramimage
 internal/botcard/overviewcard
 internal/browsercookies
+internal/browserhost
 internal/browsersite
 internal/capturetext
 internal/channel
@@ -21,6 +22,7 @@ internal/identity
 internal/lazyre
 internal/localpath
 internal/modelretry
+internal/netaddr
 internal/netproxy
 internal/node/nodekit
 internal/osproc

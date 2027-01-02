@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
@@ -102,12 +103,14 @@ func (s *Service) cardBurstScope(ctx context.Context, ix proto.Interaction) stri
 func (s *Service) noteCardBurstCoalesced(ix proto.Interaction, v cardburst.Verdict, surface string) {
 	s.workEvent(ix.MachineID, ix.SessionID, "card_burst_coalesced", map[string]any{"id": ix.ID, "kind": ix.Kind, "surface": surface, "count": v.Count(), "suppressed": v.Suppressed(), "pattern": v.Label(), "sample": v.Sample()})
 }
+
+// NoteCardBurstTripped records the supervisor notice for a burst verdict (the durable prepared-flow seam).
 func (s *Service) NoteCardBurstTripped(ix proto.Interaction, v cardburst.Verdict) {
-	if !v.JustTripped() {
+	if !v.JustNoticed() {
 		return
 	}
-	s.logf("card burst circuit breaker tripped (%s): %d similar requests (%s)", v.Scope(), v.Count(), v.Label())
-	s.workEvent(ix.MachineID, ix.SessionID, "card_burst_tripped", map[string]any{"id": ix.ID, "kind": ix.Kind, "count": v.Count(), "suppressed": v.Suppressed(), "pattern": v.Label(), "sample": v.Sample(), "cooldown_sec": int(v.CooldownRemaining().Seconds())})
+	s.logf("card burst threshold reached (%s): %d similar requests (%s); merged and routed to the supervisor", v.Scope(), v.Count(), v.Label())
+	s.workEvent(ix.MachineID, ix.SessionID, "card_burst_supervisor_notice", map[string]any{"id": ix.ID, "kind": ix.Kind, "count": v.Count(), "suppressed": v.Suppressed(), "pattern": v.Label(), "sample": v.Sample()})
 }
 
 // holdUnroutedInternalAgentCard keeps a non-six-class Agent card on the apps when no supervisor route can hold it.
@@ -564,16 +567,9 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 		return proto.Resolution{Dismiss: true}, nil
 	}
 	if !again && restoredHandoff == nil {
-		if burst := s.cardBurstTracker().Observe(s.cardBurstScope(ctx, ix), ix); burst.Tripped() {
-			if res, ok := burst.FailClosedResolution(ix); ok {
-				s.NoteCardBurstTripped(ix, burst)
-				if prepared != nil {
-					prepared.Refused(res)
-				}
-				releaseAdmission()
-				return res, nil
-			}
-		} else if note := burst.CoalesceNote(); note != "" {
+		burst := s.cardBurstTracker().Observe(s.cardBurstScope(ctx, ix), ix)
+		s.NoteCardBurstTripped(ix, burst)
+		if note := burst.CoalesceNote(); note != "" {
 			ix.Reason = strings.TrimSpace(ix.Reason + " " + note)
 		}
 	}

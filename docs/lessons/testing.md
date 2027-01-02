@@ -266,6 +266,11 @@
 
 - When most of a web test file fails with an empty host and React logs `overlapping act() calls`, fix the first case that timed out, not the blank ones (2026-12-15, #32679). Vitest moves on after a timeout but leaves the case's body running. Its pending `await act(…)` overlaps the next case's, and React 19 keeps the act scope in module-level state (`actScopeDepth`, `actQueue`): after the overlap the depth never returns to 0, so no later render in the file is flushed. On Windows, `Machines.test` failed 33 of 36 cases with `expected '' to contain …` behind one case that opened the computer page and six lazy tool panels cold (7–39 s alone with the limit lifted). Load such chunks in a `beforeAll` with its own budget. Import the modules the cases open rather than calling `loadPages()` when the file's graph registers far more pages than they need (155 there).
 
+- Random web shard failures had two causes, told apart by how long the failing case took (2027-01-01, #52631).
+  - **About 15 s (`Test timed out in 15000ms`): the whole shard paused.** No worker finished a test for 10 to 48 seconds, while a test that loaded nothing kept its normal speed. The host's ext4 journal was full, and every call that had to write waited in `__jbd2_log_wait_for_space`, with no CPU throttling. Two kinds of call do that in a test run. One creates a file or folder: Vitest's `forks` pool makes a temporary file for each module, and each new worker made the compile cache's folder. The other is **the first read of a file since checkout**: under `relatime` Linux then updates its access time, which is a write. In a probe on the shards, creating a file and a first read both took up to 48 s, while in the same pauses a repeated read, or a first read with `O_NOATIME`, never took more than 21 ms. So `readFileSync` of a small JSON file alone can time a test out. Look for a gap in the log's timestamps before blaming the test that timed out. `Timeout terminating … worker` in the log is the same pause: a process waiting for the disk cannot be killed until the wait ends.
+  - **Milliseconds, or 1 s in `vi.waitFor`: the test raced the first load of a lazy part.** It passes when another file in the shard loaded that part earlier. Shards are balanced by file size, so an unrelated edit can take that file away, and the test then fails run after run. Delaying only the modules first requested after the tests began reproduced each of these failures with CI's own message; slowing the CPU often did not. Import the lazy parts a file's cases draw in `beforeAll(..., 60_000)`. For the sidebar, `beforeAll(loadSidebarParts, 60_000)` (`web/src/test/sidebar-parts.ts`) loads the parts it draws.
+  - A preload can show what a test relied on. In `ChatView.draft-refusal`, the first `textarea` on the page was the composer's only until the waiting card's chunk arrived. Name the element the test means.
+
 - When a web test fakes first-screen deadlines, leave Node's `setImmediate` on the real clock because React's async `act` caches it on first use and can keep waiting on the old fake clock after timer restoration.
 
 - Keep startup test fixtures scoped to the import they hold (#24776). A held diagnostics import can start the real reporter during teardown. Tests that observe requests while the language catalog loads can use a no-op diagnostics module. Diagnostics handoff tests keep their own held import.
@@ -820,6 +825,64 @@ An offline link check needs the same fake resolver as the Go fixture. The node b
 than Web, and the client title tables cover different routes. Compare every shared row, then pin each reader's
 result on the disagreement cases too. In particular, the node applies simple lowercase before IDNA. Using full
 lowercase for a dotted capital I can add a combining dot and change a metadata block to a public result.
+
+## Check the bits when replaying a binary float (#52866)
+
+JSON equality alone cannot tell a negative zero from a positive one. For scroll records, compare the canonical
+bytes too: the three reserved bytes reset to zero, but both finite deltas keep their exact bits. Swift passes
+non-finite values through while the node refuses them. Test both readers before comparing Rust with the node.
+
+## Keep an ordinary message distinct from a failed native call (#52502)
+
+An unrecognized transcript line returns the four JSON bytes `null`. Compare the complete parsed value, but first
+assert that the C buffer or JNI string is present. In the ArkTS decoder, only `undefined` asks for a fallback.
+Replaying a known user line with a fallback that fails the test catches accidental `null` coalescing.
+
+## Compare slot and time values as numbers, not JSON spellings (#52893)
+
+The reference can write a depth as `2` and the same coordinate as `2.0`. Compare numeric leaves within the
+fixture tolerance while still checking key sets, array order and types. Check rounding thresholds separately:
+`119.99999999999999` seconds can become `120` in a default JSON decoder. Parse the original number in the
+projection and feed the published JSON straight into the display reader to catch a one-minute jump.
+
+## Check the full offline reply and measure the actual bytes (#52938)
+
+`ResolveInfo` returns a sparse map on an archive overlay but serializes a `proto.Session` on RPC failure.
+Checking just the archive flag and IDs misses the required scalars and zero times in that snapshot. Compare
+both complete bodies against the Go reader. For a byte-limited binding, pad a valid multilingual request
+using its UTF-8 size, not the JVM string length; otherwise even the supposed at-limit control can be over budget.
+
+## Compare frame bytes separately from the projected message (#53038)
+
+An unknown link message projects only its type code. A fixed example payload can pass the shared case but
+lose every other unknown body. Vary the opaque bytes and supply them separately when testing the encoder.
+For JSON measurements, an internally tagged enum can round a number before the field decoder sees it.
+Read the original token before that step and compare the result through the other client's real decoder.
+
+## Test overlapping measurement windows and unread samples (#53105)
+
+The shared tier fixtures cover a single keyframe's wake. Add two keyframes with a shorter second wake and a
+frame one microsecond beyond it: only the Web reader includes that frame in the 95th percentile. Accumulate
+257 bursts before reading twice, too. Apple keeps the newest 256, Web returns all 257, and both drain on read.
+Keep those distinctions separate from agreement on the original fixtures.
+
+## Keep map source settings distinct from client hints (#52982)
+
+`max_zoom: 0` selects the default upper bound in a manager configuration but means zoom zero in a hub reply.
+Feed both readers the same edge values. Check the original decimal spelling before applying the Web integer
+predicate: a JSON decoder rounding `0.9999999999999999` to `1` turned an invalid zoom hint into a valid limit.
+For coordinate transforms, compare the inclusion decision as well as both axes on either side of every box.
+
+## Compare Unicode versions on both sides of normalization (#53189)
+
+The locked NFKC table uses Unicode 18, the category table uses 16 and the Go reader uses 17. Updating only the
+letter and digit filter misses a newer compatibility character that NFKC already turned into a familiar letter.
+Check both standalone scalars and a base followed by a newer mark and an accent: an unassigned scalar must
+still break composition. Include the 30-nonstarter boundary when comparing with Go's stream-safe normalizer.
+
+Check stripped library sizes as well as exports. Two host readers without new dependencies still grew the
+Android Release exception table. Excluding the readers themselves at compile time, not just the C and JNI
+wrappers, kept the shipped libraries unchanged.
 
 ## Stream a large projection batch into Node (#52648)
 

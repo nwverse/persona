@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -242,7 +243,7 @@ func TestHerdrTaskWorktreeWithoutSourceWorkspace(t *testing.T) {
 func TestHerdrTaskResumeDoesNotAdoptAUserWorkspace(t *testing.T) {
 	n, f, _, cwd := startHerdrWorkspaceSession(t, true)
 	h := n.hosts.Get(host.Herdr).(*herdrHost)
-	ctx, _ := withTaskSpace(context.Background(), "todo-1", "w-task", "Ship the change")
+	ctx, _ := startflow.WithSpace(context.Background(), "todo-1", "w-task", "Ship the change")
 	ctx = withAdoptedPane(ctx, &host.Created{SpaceID: "w-user", SlotID: "w-user:t1", Pane: host.PaneRef{Kind: host.Herdr, ID: "w-user:p1"}}, nil)
 	if _, err := n.newTab(ctx, h, cwd, "", "", startID); err != nil {
 		t.Fatal(err)
@@ -250,7 +251,7 @@ func TestHerdrTaskResumeDoesNotAdoptAUserWorkspace(t *testing.T) {
 	if resumed := n.fillResume(startID, resumed{taskID: "todo-1", workspaceID: "w-user"}); resumed.workspaceID != "w-task" {
 		t.Fatalf("conflicting resume request replaced the recorded task workspace: %+v", resumed)
 	}
-	n.state.StartOtherAgent(startID, n.resolveAlias, startPlaceOf(ctx, h, "w-user:p1", startID), "claude", cwd, "", "", true)
+	n.state.StartOtherAgent(startID, n.ResolveAlias, startPlaceOf(ctx, h, "w-user:p1", startID), "claude", cwd, "", "", true)
 	state, _ := recordtest.Get(n.state, startID)
 	if state.TaskID != "todo-1" || state.WorkspaceID != "w-task" {
 		t.Fatalf("adopted shell transferred task ownership to a user workspace: %+v", state)
@@ -263,9 +264,9 @@ func TestHerdrTaskResumeDoesNotAdoptAUserWorkspace(t *testing.T) {
 			t.Fatalf("user workspace reached herdr close: %v", call)
 		}
 	}
-	other, place := withTaskSpace(ctx, "todo-2", "", "Another change")
-	place.adopted = true
-	n.state.StartOtherAgent(startID, n.resolveAlias, startPlaceOf(other, h, "w-user:p1", startID), "claude", cwd, "", "", true)
+	other, place := startflow.WithSpace(ctx, "todo-2", "", "Another change")
+	place.Adopt()
+	n.state.StartOtherAgent(startID, n.ResolveAlias, startPlaceOf(other, h, "w-user:p1", startID), "claude", cwd, "", "", true)
 	if state, _ = recordtest.Get(n.state, startID); state.TaskID != "todo-2" || state.WorkspaceID != "" || state.WorkspaceLabel != "Another change" {
 		t.Fatalf("another task took over the workspace of the one before: %+v", state)
 	}

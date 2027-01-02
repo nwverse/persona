@@ -619,6 +619,7 @@ func TestQueuedSegmentSend(t *testing.T) {
 	defer cancel()
 	for name, tc := range map[string]struct {
 		segmentCase
+		pin   ModelPick
 		want  string
 		model string // the one it is delivered with
 		own   bool   // the caller puts the segment's execution on it
@@ -630,13 +631,19 @@ func TestQueuedSegmentSend(t *testing.T) {
 		"refused, on the default":    {segmentCase: segmentCase{listed: []string{"same"}, def: "own", defModel: "m-default", follows: true}, want: "own", model: "m-default"},
 		"the default's backup":       {segmentCase: segmentCase{listed: []string{"same"}, def: "own", backup: "same", follows: true}, want: "same"},
 		"it follows, on another one": {segmentCase: segmentCase{listed: []string{"same"}, def: "same", follows: true}, want: "same"},
+		"a pin":                      {segmentCase: segmentCase{listed: []string{"own", "same", "same2"}, def: "same"}, pin: ModelPick{MachineID: "server", Launcher: "same2", Model: "m-kept", Effort: "low"}, want: "same2", model: "m-kept"},
+		"a pin, its launcher gone":   {segmentCase: segmentCase{listed: []string{"same", "same2"}, def: "same", follows: true, substitutes: []string{"same"}}, pin: ModelPick{MachineID: "server", Launcher: "same2"}, want: "same2"},
+		"a pin that is refused":      {segmentCase: segmentCase{listed: []string{"same"}, def: "own", backup: "same", follows: true}, pin: ModelPick{MachineID: "server", Launcher: "same2", Model: "m-kept", Effort: "low"}, want: "same"},
 	} {
 		c := tc.component(t)
-		p := map[string]any{"text": "continue", "launcher": "queued-with", "model": "queued-model", "exec": "queued", "model_fingerprint": "queued"}
+		p := map[string]any{"text": "continue", "launcher": "queued-with", "model": "queued-model", "exec": "queued", "model_fingerprint": "queued", NamedModelParam: true}
 		own := c.QueuedSegmentSend(ctx, "assistant", "server", "chat", "server",
-			ModelPick{Launcher: "own", Runtime: "claude", Channel: "shell:own", Model: tc.segmentCase.model, Effort: "high"}, "claude", "plan", tc.follows, p, segmentEngine)
+			ModelPick{Launcher: "own", Runtime: "claude", Channel: "shell:own", Model: tc.segmentCase.model, Effort: "high"}, tc.pin, "claude", "plan", tc.follows, p, segmentEngine)
 		if p["launcher"] != tc.want || p["model"] != tc.model && !(tc.model == "" && p["model"] == "") || own != tc.own || p["permission_mode"] != "plan" || p["model_fingerprint"] == "queued" {
 			t.Errorf("%s: delivered with %v, own %v; want %s with the model %q, own %v", name, p, own, tc.want, tc.model, tc.own)
+		}
+		if effort, _ := p["effort"].(string); (effort == "low") != (tc.pin.Effort != "" && tc.want == tc.pin.Launcher) || p[NamedModelParam] != nil {
+			t.Errorf("%s: delivered with %v, want the pin's effort on the pin only, and no mark", name, p)
 		}
 	}
 }

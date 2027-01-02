@@ -1,5 +1,6 @@
 package persona.android.platform
 
+import android.app.Application
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioManager
@@ -10,11 +11,13 @@ import org.junit.Assert.assertSame
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
 import persona.core.moduleapi.AudioBroker
 import persona.core.moduleapi.AudioUse
 
 /** Android's audio focus behind the core's broker (#13847): the request each use makes, and giving it back. */
 @RunWith(AndroidJUnit4::class)
+@Config(application = Application::class)
 class AndroidAudioFocusTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
     private val manager = context.getSystemService(AudioManager::class.java)

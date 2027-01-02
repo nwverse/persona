@@ -287,7 +287,8 @@ func (l changedLocal) BotsChanged(ofBots map[string]proto.BotRef) {
 // its items read at once, since it may have left its owner a question.
 func TestBridgeTellsOfChangedBots(t *testing.T) {
 	told := 0
-	b := NewBridge(nil, nil, changedLocal{told: &told}, t.Logf)
+	c := changedLocal{told: &told}
+	b := NewBridge(nil, nil, testBridgeDeps(c, c), t.Logf)
 	chat := func(state, said string, since int64) []orcaChat {
 		return []orcaChat{{orca: "home", agent: "claude", tree: orcart.Worktree{WorktreeID: "folder:w", Path: "/home/example/.orca/bots/mybot"},
 			row: &orcart.AgentRow{AgentType: "claude", State: state, LastAssistantMessage: said, StateStartedAt: since}}}
@@ -348,7 +349,8 @@ func TestBridgeTellsOfChangedBots(t *testing.T) {
 func TestReadBotsTellsOfWaitingItems(t *testing.T) {
 	o := orcaisotest.NewBots(t)
 	told := 0
-	b := NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, nil, changedLocal{told: &told}, t.Logf)
+	c := changedLocal{told: &told}
+	b := NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, nil, testBridgeDeps(c, c), t.Logf)
 	step := func(name string, want int) {
 		t.Helper()
 		before := told

@@ -15,9 +15,9 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -305,108 +305,7 @@ func CodexInnerReason(argv, env []string, cwd, home string) *sandbox.StatusReaso
 // Resolve the local mode separately from the outer-sandbox compatibility decision:
 // the shared daemon also enforces workspace-write and needs the same preflight.
 func CodexSandboxModeReason(argv, env []string, home string, configPaths ...string) *sandbox.StatusReason {
-	codexHome := proto.ExpandHome(codexstart.EnvValue(env, "CODEX_HOME"), home)
-	if codexHome == "" {
-		codexHome = filepath.Join(home, ".codex")
-	}
-	mode, profile, override := "", "", ""
-	for i := 1; i < len(argv); i++ {
-		a := argv[i]
-		next := func() string {
-			if i+1 < len(argv) {
-				i++
-				return argv[i]
-			}
-			return ""
-		}
-		flag, val, hasVal := strings.Cut(a, "=")
-		switch {
-		case a == "--":
-			i = len(argv)
-		case a == "--dangerously-bypass-approvals-and-sandbox" || a == "--yolo":
-			return nil
-		case flag == "-s" || flag == "--sandbox":
-			if !hasVal {
-				val = next()
-			}
-			if mode == "" {
-				mode = val
-			}
-		case a == "--full-auto":
-			if mode == "" {
-				mode = "workspace-write"
-			}
-		case flag == "-p" || flag == "--profile":
-			if !hasVal {
-				val = next()
-			}
-			profile = val
-		case flag == "-c" || flag == "--config":
-			kv := val
-			if !hasVal {
-				kv = next()
-			}
-			k, v, _ := strings.Cut(kv, "=")
-			k = strings.TrimSpace(k)
-			switch {
-			case k == "default_permissions" && tomlWord(v) == codex.ReadOnlyNetworkProfile:
-				if mode == "" {
-					mode = "read-only"
-				}
-			case k == "sandbox_mode":
-				override = tomlWord(v)
-			case k == "profile":
-				if profile == "" {
-					profile = tomlWord(v)
-				}
-			case strings.HasPrefix(k, "profiles."):
-				return sandbox.NewStatusReason("node-doctor.sandbox_codex_profile_override", i18n.Args{"key": k})
-			}
-		}
-	}
-	if mode == "" {
-		if len(configPaths) == 0 {
-			configPaths = []string{filepath.Join(codexHome, "config.toml")}
-		}
-		cfg := codexConfig{profiles: map[string]string{}}
-		for _, path := range configPaths {
-			b, err := os.ReadFile(path)
-			if err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return sandbox.NewStatusReason("node-doctor.sandbox_codex_config_unreadable", nil)
-			}
-			layer, ok := codexSandboxConfig(string(b))
-			if !ok {
-				return sandbox.NewStatusReason("node-doctor.sandbox_codex_config_invalid_profile", nil)
-			}
-			if layer.mode != "" {
-				cfg.mode = layer.mode
-			}
-			if layer.profile != "" {
-				cfg.profile = layer.profile
-			}
-			for name, mode := range layer.profiles {
-				cfg.profiles[name] = mode
-			}
-		}
-		if profile == "" {
-			profile = cfg.profile
-		}
-		switch {
-		case profile != "" && cfg.profiles[profile] != "":
-			mode = cfg.profiles[profile]
-		case override != "":
-			mode = override
-		default:
-			mode = cfg.mode
-		}
-	}
-	if mode == "danger-full-access" {
-		return nil
-	}
-	if mode == "" {
-		return sandbox.NewStatusReason("node-doctor.sandbox_codex_own_default", nil)
-	}
-	return sandbox.NewStatusReason("node-doctor.sandbox_codex_own", i18n.Args{"mode": mode})
+	return codexterminal.SandboxModeReason(argv, env, home, configPaths...)
 }
 
 // codexConfig is what a config.toml says about the sandbox.

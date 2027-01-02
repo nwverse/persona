@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 )
 
 func TestWebBundleReviewNodeDoesNotExposeOrResumeItsSession(t *testing.T) {
@@ -17,7 +19,7 @@ func TestWebBundleReviewNodeDoesNotExposeOrResumeItsSession(t *testing.T) {
 		{"assistant.send", "session_id"}, {"assistant.send", "new_session_id"},
 		{"session.send", "session_id"}, {"session.start", "resume_session_id"},
 	} {
-		if _, err := n.handleMethod(context.Background(), c.method, arg(c.key)); err != errWebBundleReviewSession {
+		if _, err := n.handleMethod(context.Background(), c.method, arg(c.key)); err != startflow.ErrReserved {
 			t.Fatalf("%s with %s: %v", c.method, c.key, err)
 		}
 	}

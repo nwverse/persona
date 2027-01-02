@@ -60,7 +60,7 @@ func checkScriptTask(t *Task) error {
 	if t.Prompt != "" || t.PromptSelections || t.SessionID != "" || t.RunSessionID != "" ||
 		t.RunMachineID != "" || t.RunLauncher != "" || t.Launcher != "" || t.Model != "" ||
 		t.Effort != "" || t.Tier != "" || t.PermissionMode != "" || t.Facts || t.Report ||
-		t.PageID != "" || t.RunIf != nil || t.WakeOn != nil || t.StartGrant != nil ||
+		t.PageID != "" || t.RunIf != nil || t.WakeOn != nil ||
 		t.FreshEachRun || t.WorkoutID != "" || t.Delivery != nil || t.Inbox != InboxOff ||
 		t.TodoID != "" {
 		return errUnsupportedTaskMode
@@ -399,7 +399,7 @@ func (c *Component) runScriptTaskOnce(t Task, due, now time.Time, manual, retrie
 	defer cancel()
 	var result proto.ScheduledScriptResult
 	if err := c.host.NodeCall(callCtx, machine, proto.MethodScheduledScript, program, &result); err != nil {
-		outErr, unknown := classifyScriptCallError(baseCtx, callCtx, err, c.host.SendUnknown)
+		outErr, unknown := classifyScriptCallError(baseCtx, callCtx, err, c.sendUnknown)
 		return c.settleScriptOutcome(cur, run, outErr, unknown, "")
 	}
 

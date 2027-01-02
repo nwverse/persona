@@ -44,7 +44,8 @@ export function registerSnapshotTaskpool() {
         return resolveArkTSImport(specifier, context.parentURL);
       if (context.parentURL?.includes('/ets/core/') && /^\.\.?\/[\w-]+$/.test(specifier))
         return resolveArkTSImport(specifier, context.parentURL);
-      if (context.parentURL?.endsWith('/Compatibility.ets') && specifier === '../core/EngineSwitch.ts')
+      if (context.parentURL?.endsWith('/Compatibility.ets') &&
+          (specifier === '../core/EngineSwitch.ts' || specifier === '../core/ChatForwardWire.ts'))
         return { url: new URL(specifier, context.parentURL).href, shortCircuit: true };
       if (specifier === '../platform/SessionSnapshotWorker') return { url: worker, shortCircuit: true };
       if (context.parentURL === worker && specifier === '@kit.ArkTS') return { url: import.meta.url, shortCircuit: true };

@@ -172,7 +172,7 @@ func (s *Service) dispatchPlacementRecommendations(ctx context.Context, snaps []
 		},
 		assistantWorkspace,
 		func(ctx context.Context, machine, dir string) string {
-			return s.taskDirectoryStatus(context.WithValue(ctx, placementKey{}, probe), machine, dir)
+			return s.taskDirectoryStatus(withPlacement(ctx, probe), machine, dir)
 		}).WithAdaptivePlacement(admissionline.ResolveAdaptivePlacement(cfg)).WithDynamicSlotsMode(admissionline.DynamicSlotsMode(cfg)).WithManifestObserve(func(machineID string, hits []placementrank.Hit) {
 		s.logf("placement manifest_would_exclude machine=%s reasons=%s", machineID, placementrank.FormatHits(hits))
 	})

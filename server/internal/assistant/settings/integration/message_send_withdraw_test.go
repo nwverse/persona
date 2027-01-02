@@ -18,6 +18,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable/approvalstore"
 	"github.com/nwverse/persona/server/internal/assistant/convpins/pintest"
 	g "github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
@@ -35,11 +36,11 @@ import (
 type withdrawMemStore struct {
 	*stale410Store
 	lcMu    sync.Mutex
-	lcRows  map[string]db.PreparedApprovalLifecycle
+	lcRows  map[string]approvalstore.PreparedApprovalLifecycle
 	recs    map[string]*db.InteractionRecord
 	logical map[[2]string]*db.LogicalConversation
 	sends   map[string]string
-	sent    []db.SentAsUser
+	sent    []connectorwire.SentAsUser
 	nextSeq int64
 }
 
@@ -47,7 +48,7 @@ func newWithdrawMemStore(t *testing.T) *withdrawMemStore {
 	t.Helper()
 	return &withdrawMemStore{
 		stale410Store: newStale410Store(t),
-		lcRows:        map[string]db.PreparedApprovalLifecycle{},
+		lcRows:        map[string]approvalstore.PreparedApprovalLifecycle{},
 		recs:          map[string]*db.InteractionRecord{},
 		logical:       map[[2]string]*db.LogicalConversation{},
 		sends:         map[string]string{},
@@ -119,22 +120,22 @@ func (st *withdrawMemStore) InteractionRecord(_ context.Context, id string) (*db
 }
 
 func (st *withdrawMemStore) SavePreparedApproval(ctx context.Context, id string, createdAt, expiresAt time.Time, family, toolName, machineID, sessionID, token string, envelope []byte) error {
-	return st.SavePreparedApprovalTracked(ctx, db.PreparedApprovalLifecycle{
+	return st.SavePreparedApprovalTracked(ctx, approvalstore.PreparedApprovalLifecycle{
 		InteractionID: id, CreatedAt: createdAt, ExpiresAt: expiresAt,
 		Family: family, ToolName: toolName, MachineID: machineID, SessionID: sessionID,
 		IdempotencyToken: token, Envelope: envelope,
 	})
 }
 
-func (st *withdrawMemStore) SavePreparedApprovalTracked(_ context.Context, rec db.PreparedApprovalLifecycle) error {
+func (st *withdrawMemStore) SavePreparedApprovalTracked(_ context.Context, rec approvalstore.PreparedApprovalLifecycle) error {
 	st.lcMu.Lock()
 	defer st.lcMu.Unlock()
 	if old, ok := st.lcRows[rec.InteractionID]; ok {
-		if old.State == db.PreparedApprovalComposing || old.State == db.PreparedApprovalPending || old.State == db.PreparedApprovalExecuting || old.State == db.PreparedApprovalWithdrawn || !old.CreatedAt.Before(rec.CreatedAt) {
+		if old.State == approvalstore.PreparedApprovalComposing || old.State == approvalstore.PreparedApprovalPending || old.State == approvalstore.PreparedApprovalExecuting || old.State == approvalstore.PreparedApprovalWithdrawn || !old.CreatedAt.Before(rec.CreatedAt) {
 			return errors.New("already active, withdrawn, or newer")
 		}
 	}
-	rec.State = db.PreparedApprovalPending
+	rec.State = approvalstore.PreparedApprovalPending
 	rec.CreatedAt = rec.CreatedAt.UTC()
 	rec.ExpiresAt = rec.ExpiresAt.UTC()
 	rec.Envelope = slices.Clone(rec.Envelope)
@@ -142,13 +143,13 @@ func (st *withdrawMemStore) SavePreparedApprovalTracked(_ context.Context, rec d
 	return nil
 }
 
-func (st *withdrawMemStore) ReservePreparedApprovalComposing(_ context.Context, rec db.PreparedApprovalLifecycle) error {
+func (st *withdrawMemStore) ReservePreparedApprovalComposing(_ context.Context, rec approvalstore.PreparedApprovalLifecycle) error {
 	st.lcMu.Lock()
 	defer st.lcMu.Unlock()
 	if _, ok := st.lcRows[rec.InteractionID]; ok {
 		return errors.New("already exists")
 	}
-	rec.State = db.PreparedApprovalComposing
+	rec.State = approvalstore.PreparedApprovalComposing
 	rec.CreatedAt = rec.CreatedAt.UTC()
 	rec.ExpiresAt = rec.ExpiresAt.UTC()
 	if len(rec.Envelope) == 0 {
@@ -162,10 +163,10 @@ func (st *withdrawMemStore) CancelComposingPreparedApproval(_ context.Context, i
 	st.lcMu.Lock()
 	defer st.lcMu.Unlock()
 	rec, ok := st.lcRows[id]
-	if !ok || !rec.CreatedAt.Truncate(time.Microsecond).Equal(createdAt.UTC().Truncate(time.Microsecond)) || rec.State != db.PreparedApprovalComposing {
+	if !ok || !rec.CreatedAt.Truncate(time.Microsecond).Equal(createdAt.UTC().Truncate(time.Microsecond)) || rec.State != approvalstore.PreparedApprovalComposing {
 		return false, nil
 	}
-	rec.State = db.PreparedApprovalCancelled
+	rec.State = approvalstore.PreparedApprovalCancelled
 	st.lcRows[id] = rec
 	return true, nil
 }
@@ -177,10 +178,10 @@ func (st *withdrawMemStore) PromotePreparedApprovalFromComposing(_ context.Conte
 	if !ok || !rec.CreatedAt.Truncate(time.Microsecond).Equal(createdAt.UTC().Truncate(time.Microsecond)) {
 		return false, "", nil
 	}
-	if rec.State != db.PreparedApprovalComposing {
+	if rec.State != approvalstore.PreparedApprovalComposing {
 		return false, rec.State, nil
 	}
-	rec.State = db.PreparedApprovalPending
+	rec.State = approvalstore.PreparedApprovalPending
 	rec.ExpiresAt = expiresAt.UTC()
 	rec.Envelope = slices.Clone(envelope)
 	st.lcRows[id] = rec
@@ -191,7 +192,7 @@ func (st *withdrawMemStore) UpdatePreparedApprovalExpiry(_ context.Context, id s
 	st.lcMu.Lock()
 	defer st.lcMu.Unlock()
 	rec, ok := st.lcRows[id]
-	if !ok || rec.State != db.PreparedApprovalPending {
+	if !ok || rec.State != approvalstore.PreparedApprovalPending {
 		return errors.New("not pending")
 	}
 	rec.ExpiresAt = expiresAt.UTC()
@@ -216,10 +217,10 @@ func (st *withdrawMemStore) ClaimPreparedApprovalExecution(_ context.Context, id
 	if !ok {
 		return false, "", nil
 	}
-	if rec.State != db.PreparedApprovalPending || !rec.ExpiresAt.After(now.UTC()) {
+	if rec.State != approvalstore.PreparedApprovalPending || !rec.ExpiresAt.After(now.UTC()) {
 		return false, rec.State, nil
 	}
-	rec.State = db.PreparedApprovalExecuting
+	rec.State = approvalstore.PreparedApprovalExecuting
 	st.lcRows[id] = rec
 	return true, rec.State, nil
 }
@@ -232,7 +233,7 @@ func (st *withdrawMemStore) FinishPreparedApproval(_ context.Context, id string,
 		return nil
 	}
 	switch rec.State {
-	case db.PreparedApprovalComposing, db.PreparedApprovalPending, db.PreparedApprovalExecuting:
+	case approvalstore.PreparedApprovalComposing, approvalstore.PreparedApprovalPending, approvalstore.PreparedApprovalExecuting:
 		rec.State = state
 		st.lcRows[id] = rec
 	}
@@ -241,7 +242,7 @@ func (st *withdrawMemStore) FinishPreparedApproval(_ context.Context, id string,
 
 func (st *withdrawMemStore) ScanPreparedApprovalsByState(_ context.Context, state string, visit func(string, time.Time, time.Time, []byte) error) error {
 	st.lcMu.Lock()
-	var list []db.PreparedApprovalLifecycle
+	var list []approvalstore.PreparedApprovalLifecycle
 	for _, rec := range st.lcRows {
 		if rec.State == state {
 			list = append(list, rec)
@@ -256,15 +257,15 @@ func (st *withdrawMemStore) ScanPreparedApprovalsByState(_ context.Context, stat
 	return nil
 }
 
-func (st *withdrawMemStore) WithdrawPreparedApproval(_ context.Context, id, reason string, now time.Time) (bool, db.PreparedApprovalLifecycle, bool, error) {
+func (st *withdrawMemStore) WithdrawPreparedApproval(_ context.Context, id, reason string, now time.Time) (bool, approvalstore.PreparedApprovalLifecycle, bool, error) {
 	st.lcMu.Lock()
 	defer st.lcMu.Unlock()
 	rec, ok := st.lcRows[id]
 	if !ok {
-		return false, db.PreparedApprovalLifecycle{}, false, nil
+		return false, approvalstore.PreparedApprovalLifecycle{}, false, nil
 	}
-	if rec.State == db.PreparedApprovalComposing || (rec.State == db.PreparedApprovalPending && rec.ExpiresAt.After(now.UTC())) {
-		rec.State = db.PreparedApprovalWithdrawn
+	if rec.State == approvalstore.PreparedApprovalComposing || (rec.State == approvalstore.PreparedApprovalPending && rec.ExpiresAt.After(now.UTC())) {
+		rec.State = approvalstore.PreparedApprovalWithdrawn
 		rec.WithdrawReason = reason
 		rec.UpdatedAt = now.UTC()
 		st.lcRows[id] = rec
@@ -273,20 +274,20 @@ func (st *withdrawMemStore) WithdrawPreparedApproval(_ context.Context, id, reas
 	return false, rec, true, nil
 }
 
-func (st *withdrawMemStore) GetPreparedApprovalLifecycle(_ context.Context, id string) (db.PreparedApprovalLifecycle, bool, error) {
+func (st *withdrawMemStore) GetPreparedApprovalLifecycle(_ context.Context, id string) (approvalstore.PreparedApprovalLifecycle, bool, error) {
 	st.lcMu.Lock()
 	defer st.lcMu.Unlock()
 	rec, ok := st.lcRows[id]
 	return rec, ok, nil
 }
 
-func (st *withdrawMemStore) FindActiveMessageSendByOrigin(_ context.Context, lms []string, ls, targetKey, draftHash, sendID string, now time.Time) (*db.PreparedApprovalLifecycle, *db.PreparedApprovalLifecycle, error) {
+func (st *withdrawMemStore) FindActiveMessageSendByOrigin(_ context.Context, lms []string, ls, targetKey, draftHash, sendID string, now time.Time) (*approvalstore.PreparedApprovalLifecycle, *approvalstore.PreparedApprovalLifecycle, error) {
 	st.lcMu.Lock()
 	defer st.lcMu.Unlock()
 	if len(lms) == 0 || ls == "" {
 		return nil, nil, nil
 	}
-	var bySend, byHash *db.PreparedApprovalLifecycle
+	var bySend, byHash *approvalstore.PreparedApprovalLifecycle
 	for _, rec := range st.lcRows {
 		if rec.Family != approvalops.FamilyMessageSend || !slices.Contains(lms, rec.LogicalMachine) || rec.LogicalSession != ls {
 			continue
@@ -297,7 +298,7 @@ func (st *withdrawMemStore) FindActiveMessageSendByOrigin(_ context.Context, lms
 				bySend = &cp
 			}
 		}
-		active := rec.State == db.PreparedApprovalComposing || (rec.State == db.PreparedApprovalPending && rec.ExpiresAt.After(now.UTC()))
+		active := rec.State == approvalstore.PreparedApprovalComposing || (rec.State == approvalstore.PreparedApprovalPending && rec.ExpiresAt.After(now.UTC()))
 		if active && targetKey != "" && draftHash != "" && rec.TargetKey == targetKey && rec.DraftPayloadHash == draftHash {
 			cp := rec
 			if byHash == nil || rec.CreatedAt.After(byHash.CreatedAt) {
@@ -308,15 +309,15 @@ func (st *withdrawMemStore) FindActiveMessageSendByOrigin(_ context.Context, lms
 	return bySend, byHash, nil
 }
 
-func (st *withdrawMemStore) ListActiveMessageSendApprovalsForOrigin(_ context.Context, lms []string, ls string, now time.Time, limit int) ([]db.PreparedApprovalLifecycle, error) {
+func (st *withdrawMemStore) ListActiveMessageSendApprovalsForOrigin(_ context.Context, lms []string, ls string, now time.Time, limit int) ([]approvalstore.PreparedApprovalLifecycle, error) {
 	st.lcMu.Lock()
 	defer st.lcMu.Unlock()
-	var out []db.PreparedApprovalLifecycle
+	var out []approvalstore.PreparedApprovalLifecycle
 	for _, rec := range st.lcRows {
 		if rec.Family != approvalops.FamilyMessageSend || !slices.Contains(lms, rec.LogicalMachine) || rec.LogicalSession != ls {
 			continue
 		}
-		if rec.State == db.PreparedApprovalComposing || (rec.State == db.PreparedApprovalPending && rec.ExpiresAt.After(now.UTC())) {
+		if rec.State == approvalstore.PreparedApprovalComposing || (rec.State == approvalstore.PreparedApprovalPending && rec.ExpiresAt.After(now.UTC())) {
 			out = append(out, rec)
 		}
 	}
@@ -353,7 +354,7 @@ func (st *withdrawMemStore) SettleSend(_ context.Context, id, state string) erro
 	return nil
 }
 
-func (st *withdrawMemStore) RecordSentAsUser(_ context.Context, s db.SentAsUser) (int64, error) {
+func (st *withdrawMemStore) RecordSentAsUser(_ context.Context, s connectorwire.SentAsUser) (int64, error) {
 	st.lcMu.Lock()
 	defer st.lcMu.Unlock()
 	st.nextSeq++
@@ -366,10 +367,10 @@ func (st *withdrawMemStore) SetSentAsUserOutcome(_ context.Context, _ int64, _ s
 	return nil
 }
 
-func (st *withdrawMemStore) SentAsUsersForInteractions(_ context.Context, ids []string, _ time.Time) ([]db.SentAsUser, error) {
+func (st *withdrawMemStore) SentAsUsersForInteractions(_ context.Context, ids []string, _ time.Time) ([]connectorwire.SentAsUser, error) {
 	st.lcMu.Lock()
 	defer st.lcMu.Unlock()
-	var out []db.SentAsUser
+	var out []connectorwire.SentAsUser
 	for _, row := range st.sent {
 		for _, id := range ids {
 			if strings.Contains(string(row.LetThrough), id) {
@@ -854,7 +855,7 @@ func TestMessageSendWithdrawAcrossLogicalRotationAndRealPostgresCAS(t *testing.T
 	// 0. Seed an orphaned composing row BEFORE booting the manager so startup FleetUp ->
 	// restoreInteractions -> ReconcileInterruptedWithAbort cancels it on real Postgres.
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	if err := database.ReservePreparedApprovalComposing(ctx, db.PreparedApprovalLifecycle{
+	if err := st.ReservePreparedApprovalComposing(ctx, approvalstore.PreparedApprovalLifecycle{
 		InteractionID: "ix_pg_orphan_1", CreatedAt: now, ExpiresAt: now.Add(time.Hour),
 		Family: approvalops.FamilyMessageSend, ToolName: "message_send",
 		MachineID: "server", SessionID: "seg-2",
@@ -875,8 +876,8 @@ func TestMessageSendWithdrawAcrossLogicalRotationAndRealPostgresCAS(t *testing.T
 	ticker := time.NewTicker(15 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		orphanRow, found, err := database.GetPreparedApprovalLifecycle(ctx, "ix_pg_orphan_1")
-		if err == nil && found && orphanRow.State == db.PreparedApprovalCancelled {
+		orphanRow, found, err := st.GetPreparedApprovalLifecycle(ctx, "ix_pg_orphan_1")
+		if err == nil && found && orphanRow.State == approvalstore.PreparedApprovalCancelled {
 			break
 		}
 		select {
@@ -887,7 +888,7 @@ func TestMessageSendWithdrawAcrossLogicalRotationAndRealPostgresCAS(t *testing.T
 	}
 
 	// 1. Seed a live composing reservation originally created on retired segment conv-rot (same logical root conv-rot).
-	if err := database.ReservePreparedApprovalComposing(ctx, db.PreparedApprovalLifecycle{
+	if err := st.ReservePreparedApprovalComposing(ctx, approvalstore.PreparedApprovalLifecycle{
 		InteractionID: "ix_pg_comp_1", CreatedAt: now, ExpiresAt: now.Add(time.Hour),
 		Family: approvalops.FamilyMessageSend, ToolName: "message_send",
 		MachineID: "server", SessionID: "conv-rot",
@@ -913,8 +914,8 @@ func TestMessageSendWithdrawAcrossLogicalRotationAndRealPostgresCAS(t *testing.T
 		t.Fatalf("rotated withdraw body = %+v", actBody)
 	}
 	// Late promotion on withdrawn composing row MUST fail (anti-resurrection!).
-	promoted, state, err := database.PromotePreparedApprovalFromComposing(ctx, "ix_pg_comp_1", now, now.Add(2*time.Hour), []byte(`{"ok":true}`))
-	if err != nil || promoted || state != db.PreparedApprovalWithdrawn {
+	promoted, state, err := st.PromotePreparedApprovalFromComposing(ctx, "ix_pg_comp_1", now, now.Add(2*time.Hour), []byte(`{"ok":true}`))
+	if err != nil || promoted || state != approvalstore.PreparedApprovalWithdrawn {
 		t.Fatalf("Promote after withdraw = (promoted=%v, state=%q, err=%v), want (false, withdrawn, nil)", promoted, state, err)
 	}
 
@@ -1149,7 +1150,7 @@ func TestMessageSendNonLivePendingWithdrawAndCrashRecoveryRealPostgres(t *testin
 		VALUES ($1, 'server', 'conv-nl', 'server', 'conv-nl', 1, true)`, crashIx.ID); err != nil {
 		t.Fatalf("insert route(crash): %v", err)
 	}
-	if err := database.SavePreparedApprovalTracked(ctx, db.PreparedApprovalLifecycle{
+	if err := st.SavePreparedApprovalTracked(ctx, approvalstore.PreparedApprovalLifecycle{
 		InteractionID: crashIx.ID, CreatedAt: now, ExpiresAt: expires,
 		Family: approvalops.FamilyMessageSend, ToolName: "message_send",
 		MachineID: "server", SessionID: "conv-nl", LogicalMachine: "server", LogicalSession: "conv-nl",
@@ -1159,7 +1160,7 @@ func TestMessageSendNonLivePendingWithdrawAndCrashRecoveryRealPostgres(t *testin
 		t.Fatalf("SavePreparedApprovalTracked(crash): %v", err)
 	}
 	// Simulate withdrawal CAS succeeding right before crash (leaving interaction pending + journal unfinished).
-	if won, _, _, err := database.WithdrawPreparedApproval(ctx, crashIx.ID, "crashed after cas", now.Add(time.Second)); err != nil || !won {
+	if won, _, _, err := st.WithdrawPreparedApproval(ctx, crashIx.ID, "crashed after cas", now.Add(time.Second)); err != nil || !won {
 		t.Fatalf("WithdrawPreparedApproval(crash) = (won=%v, err=%v)", won, err)
 	}
 	var jb approvaldurable.JournalBook
@@ -1221,7 +1222,7 @@ func TestMessageSendNonLivePendingWithdrawAndCrashRecoveryRealPostgres(t *testin
 		VALUES ($1, 'server', 'conv-nl', 'server', 'conv-nl', 1, true)`, nlIx.ID); err != nil {
 		t.Fatalf("insert route(nonlive): %v", err)
 	}
-	if err := database.SavePreparedApprovalTracked(ctx, db.PreparedApprovalLifecycle{
+	if err := st.SavePreparedApprovalTracked(ctx, approvalstore.PreparedApprovalLifecycle{
 		InteractionID: nlIx.ID, CreatedAt: nlAt, ExpiresAt: expires,
 		Family: approvalops.FamilyMessageSend, ToolName: "message_send",
 		MachineID: "server", SessionID: "conv-nl", LogicalMachine: "server", LogicalSession: "conv-nl",
@@ -1331,7 +1332,7 @@ func TestMessageSendWithdrawnRecoveryOccurrenceGuardAndTransientRetryRealPostgre
 		VALUES ($1, 'server', 'conv-guard', 'server', 'conv-guard', 1, true)`, newRepIx.ID); err != nil {
 		t.Fatalf("insert route(newRep): %v", err)
 	}
-	if err := database.SavePreparedApprovalTracked(ctx, db.PreparedApprovalLifecycle{
+	if err := baseStore.SavePreparedApprovalTracked(ctx, approvalstore.PreparedApprovalLifecycle{
 		InteractionID: oldRepIx.ID, CreatedAt: t1, ExpiresAt: expires,
 		Family: approvalops.FamilyMessageSend, ToolName: "message_send",
 		MachineID: "server", SessionID: "conv-guard", LogicalMachine: "server", LogicalSession: "conv-guard",
@@ -1340,7 +1341,7 @@ func TestMessageSendWithdrawnRecoveryOccurrenceGuardAndTransientRetryRealPostgre
 	}); err != nil {
 		t.Fatalf("SavePreparedApprovalTracked(oldRep): %v", err)
 	}
-	if won, _, _, err := database.WithdrawPreparedApproval(ctx, oldRepIx.ID, "superseded", t1.Add(time.Second)); err != nil || !won {
+	if won, _, _, err := baseStore.WithdrawPreparedApproval(ctx, oldRepIx.ID, "superseded", t1.Add(time.Second)); err != nil || !won {
 		t.Fatalf("WithdrawPreparedApproval(oldRep) = (won=%v, err=%v)", won, err)
 	}
 	var jb approvaldurable.JournalBook
@@ -1365,7 +1366,7 @@ func TestMessageSendWithdrawnRecoveryOccurrenceGuardAndTransientRetryRealPostgre
 		VALUES ($1, 'server', 'conv-guard', 'server', 'conv-guard', 1, true)`, retryIx.ID); err != nil {
 		t.Fatalf("insert route(retry): %v", err)
 	}
-	if err := database.SavePreparedApprovalTracked(ctx, db.PreparedApprovalLifecycle{
+	if err := baseStore.SavePreparedApprovalTracked(ctx, approvalstore.PreparedApprovalLifecycle{
 		InteractionID: retryIx.ID, CreatedAt: t1, ExpiresAt: expires,
 		Family: approvalops.FamilyMessageSend, ToolName: "message_send",
 		MachineID: "server", SessionID: "conv-guard", LogicalMachine: "server", LogicalSession: "conv-guard",
@@ -1374,7 +1375,7 @@ func TestMessageSendWithdrawnRecoveryOccurrenceGuardAndTransientRetryRealPostgre
 	}); err != nil {
 		t.Fatalf("SavePreparedApprovalTracked(retry): %v", err)
 	}
-	if won, _, _, err := database.WithdrawPreparedApproval(ctx, retryIx.ID, "crashed after cas", t1.Add(time.Second)); err != nil || !won {
+	if won, _, _, err := baseStore.WithdrawPreparedApproval(ctx, retryIx.ID, "crashed after cas", t1.Add(time.Second)); err != nil || !won {
 		t.Fatalf("WithdrawPreparedApproval(retry) = (won=%v, err=%v)", won, err)
 	}
 	if err := jb.Start(ctx, baseStore, retryIx, t1, "", expires); err != nil {

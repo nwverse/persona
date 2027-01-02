@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 )
 
 // pruneVirtualPrompt is a user row Claude Code writes itself (a summary line, a tool note): no turn starts there.
@@ -37,7 +40,7 @@ func TestHealClearsTheCaches(t *testing.T) {
 	n := assistantNode(t)
 	path := writePruneFile(t, append(refusalTurnLines("one"), pruningLine("summary", `"s":"x"`)))
 	n.localTranscripts.Paths().SetNow(pruneID, path)
-	n.transcriptMetaCache.Metas().Put(path, quickMeta{})
+	n.transcriptMetaCache.Metas().Put(path, metadata.Meta{})
 	pruned, hasClean := n.healClaudeRefusalTranscript(pruneID)
 	if !pruned || hasClean {
 		t.Fatalf("pruned=%v hasClean=%v", pruned, hasClean)
@@ -59,7 +62,7 @@ func TestHealLeavesACleanSession(t *testing.T) {
 	n := assistantNode(t)
 	path := writePruneFile(t, cleanTurn("one"))
 	n.localTranscripts.Paths().SetNow(pruneID, path)
-	n.transcriptMetaCache.Metas().Put(path, quickMeta{})
+	n.transcriptMetaCache.Metas().Put(path, metadata.Meta{})
 	if pruned, _ := n.healClaudeRefusalTranscript(pruneID); pruned {
 		t.Fatal("a clean session was pruned")
 	}
@@ -96,7 +99,7 @@ func TestAssistantSendHealsTheRefusalAndRestartsTheProcess(t *testing.T) {
 	}
 	f.n.mu.Lock()
 	f.n.localTranscripts.Paths().SetNow(id, path)
-	f.n.transcriptMetaCache.Metas().Put(path, quickMeta{})
+	f.n.transcriptMetaCache.Metas().Put(path, metadata.Meta{})
 	f.n.mu.Unlock()
 	if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, launcher: "claude", text: "second"}, cliExec()); err != nil {
 		t.Fatal(err)
@@ -134,7 +137,7 @@ func TestAssistantRecoveryResendKeepsRefusedTurnForFallbackModel(t *testing.T) {
 	f.n.mu.Unlock()
 	rec := f.n.failTurn(f.proc(id)).Recovery()
 
-	rctx := withAssistantRecovery(context.Background(), rec, false)
+	rctx := nodeassistant.WithRecovery(context.Background(), rec, false)
 	nextExec := cliExec()
 	nextExec.Model = "fallback-model"
 	if _, err := f.n.admitAssistant(rctx, assistantMessage{id: id, launcher: "claude", text: "continue the request above"}, nextExec); err != nil {

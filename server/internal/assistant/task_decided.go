@@ -69,11 +69,11 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return "", err
 	}
-	t, ok := s.todoNow(a.TodoID)
+	t, ok := s.book().Now(a.TodoID)
 	if !ok {
 		return "", fmt.Errorf("no task %q", a.TodoID)
 	}
-	supervisor := cmp.Or(supervisorOf(t), t.Origin)
+	supervisor := cmp.Or(todobook.SupervisorOf(t), t.Origin)
 	// The main conversation (where the owner talks), or the task's supervisor, as for task_scope.
 	if supervisor != self && !s.isMain(ctx, self) && !s.backgroundSupervises(ctx, self, t) {
 		return "", fmt.Errorf("task %s is supervised by another conversation: record the owner's answer from the main conversation or its supervisor", t.ID)
@@ -107,7 +107,7 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 		}
 	}
 	if ok && asked.Check == "" && decisionformat.EndsTask(a.Option) && decisionformat.EndsTask(a.Said) &&
-		slices.ContainsFunc(asked.Options, func(option DecisionOption) bool { return option.Label == a.Option }) {
+		slices.ContainsFunc(asked.Options, func(option todobook.DecisionOption) bool { return option.Label == a.Option }) {
 		return s.cancelFromChatDecision(ctx, t, asked, machine, self, a.Option, a.Said)
 	}
 	var result acceptResult
@@ -162,7 +162,7 @@ func (s *Service) toolTaskDecidedUserCheck(ctx context.Context, machine, self, i
 	policy := s.settings(ctx).Permissions.SavedPolicy()
 	turn := s.accept.BeginTurn(id)
 	defer turn.End()
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	asked, askOK := s.accept.Ask(id)
 	closed := ok && t.DoneAt != nil // its review or the auto-judge closed it; the round may still wait (acceptAskEndedForPolicy)
 	if !ok || !closed && t.Supervision.StateOf(t) != todobook.ReviewUserCheck ||
@@ -224,10 +224,10 @@ func (s *Service) decisionToldLocked(ctx context.Context, id, label, machine, se
 	if err := manualDecisionError(a, label); err != nil {
 		return acceptResult{}, err
 	}
-	if label != "" && !slices.ContainsFunc(a.Options, func(o DecisionOption) bool { return o.Label == label }) {
+	if label != "" && !slices.ContainsFunc(a.Options, func(o todobook.DecisionOption) bool { return o.Label == label }) {
 		return acceptResult{}, errDecisionOption
 	}
-	t, _ := s.todoNow(id)
+	t, _ := s.book().Now(id)
 	completeDismissal, err := s.dismissals.Answering(ctx, t.ID, currentDecisionReview(t))
 	if err != nil {
 		return acceptResult{}, err
@@ -262,7 +262,7 @@ func (s *Service) answerDecisionWords(ctx context.Context, id, asked, said strin
 	turn := s.accept.BeginTurn(id)
 	defer turn.End()
 	st := s.todoDB()
-	if t, ok := s.todoNow(id); st != nil && ok {
+	if t, ok := s.book().Now(id); st != nil && ok {
 		_, result, err := s.answerDecisionTextLocked(ctx, st, t, asked, said, true)
 		return result, err
 	}

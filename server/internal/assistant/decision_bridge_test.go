@@ -17,6 +17,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/decisionbridge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -44,13 +45,13 @@ func writeTokenFile(t *testing.T, content string, mode os.FileMode) string {
 // origin checks unchanged.
 func TestTodosConfigDefaultOffPreservesReusableTodoRefusals(t *testing.T) {
 	e := newThreadEnv(t, nil)
-	putTodo(e.s, Todo{
+	putTodo(e.s, todobook.Todo{
 		ID:     "todo_busy",
 		Title:  "Busy Todo",
 		Origin: "m1",
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "agent01"}},
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "agent01", LinkedAt: time.Now()}},
 	})
-	putTodo(e.s, Todo{
+	putTodo(e.s, todobook.Todo{
 		ID:     "todo_other_conv",
 		Title:  "Other Conv Todo",
 		Origin: "conv_other",
@@ -70,15 +71,15 @@ func TestTodosConfigDefaultOffPreservesReusableTodoRefusals(t *testing.T) {
 // conversations) while keeping the serialized Todo JSON 100% compatible with existing iOS clients.
 func TestTodosConfigMultiAgentReuseAndSoftBindingIOSCompatible(t *testing.T) {
 	now := time.Now().UTC().Add(-time.Minute)
-	seedTodo := Todo{
+	seedTodo := todobook.Todo{
 		ID:        "todo_shared",
 		Title:     "Shared Goal",
 		Notes:     "initial notes",
 		Origin:    "other_conv",
 		CreatedAt: now,
 		UpdatedAt: now,
-		Spaces:    []TodoSpace{},
-		Agents:    []TodoAgent{{MachineID: "box", SessionID: "agent_existing", LinkedAt: now, Title: "Worker 1", Source: "manual"}},
+		Spaces:    []todobook.TodoSpace{},
+		Agents:    []todobook.TodoAgent{{MachineID: "box", SessionID: "agent_existing", LinkedAt: now, Title: "Worker 1", Source: "manual"}},
 	}
 
 	// Capture baseline GET /api/v1/todos JSON keys with all todos switches off (default).
@@ -148,7 +149,7 @@ func TestTodosConfigMultiAgentReuseAndSoftBindingIOSCompatible(t *testing.T) {
 			t.Fatalf("missing required iOS Todo JSON key %q", req)
 		}
 	}
-	var decoded Todo
+	var decoded todobook.Todo
 	if err := json.Unmarshal(payload.Todos[0], &decoded); err != nil {
 		t.Fatalf("unmarshal Todo: %v", err)
 	}
@@ -449,9 +450,9 @@ func (h *bridgeRecorder) requests() []capturedBridgeReq {
 func installTestBridge(s *Service, rt http.RoundTripper) {
 	s.dbridge = decisionbridge.New(
 		s.todosConfig,
-		s.todos.activeTodoForSession,
+		s.book().ActiveTodoForSession,
 		func(id string) string {
-			if todo, ok := s.todoNow(id); ok {
+			if todo, ok := s.book().Now(id); ok {
 				return todo.Title
 			}
 			return ""

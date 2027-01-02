@@ -2,10 +2,8 @@ package assistant
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -15,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -44,8 +43,8 @@ type inboxTodoTarget struct {
 // inboxTodoMade is one to-do made from a row. Item is an object, {"id": …}: the iPhone app decodes it so (#7215), and
 // an app installed before #8310 fails the whole answer on a bare string id.
 type inboxTodoMade struct {
-	Item inboxTodoRow `json:"item"`
-	Todo Todo         `json:"todo"`
+	Item inboxTodoRow  `json:"item"`
+	Todo todobook.Todo `json:"todo"`
 }
 
 type inboxTodoRow struct {
@@ -79,8 +78,8 @@ func todoFromItem(it *record.InboxItem, title string) (string, string) {
 // addInboxTodos makes a to-do of each open target (one each, sharing plan) and files the rows. A row that cannot be filed
 // (gone, filed already, new messages since the list) gets no to-do: the to-do made for it is deleted again.
 func (s *Service) addInboxTodos(ctx context.Context, targets []inboxTodoTarget, plan db.TodoEdit, fields db.PersonalTodoFieldsEdit, now time.Time) (inboxTodoReply, error) {
-	made := map[string]Todo{}
-	created := map[string]Todo{}
+	made := map[string]todobook.Todo{}
+	created := map[string]todobook.Todo{}
 	var bulk []inboxBulkTarget
 	seen := map[string]bool{}
 	todoOf := map[string]string{}
@@ -132,7 +131,7 @@ func (s *Service) addInboxTodos(ctx context.Context, targets []inboxTodoTarget, 
 	return out, nil
 }
 
-func (s *Service) rollbackTodos(ctx context.Context, made map[string]Todo) {
+func (s *Service) rollbackTodos(ctx context.Context, made map[string]todobook.Todo) {
 	for _, td := range made {
 		if err := s.deleteTodoIn(context.WithoutCancel(ctx), s.personalStore(), td.ID, nil); err != nil {
 			s.logf("inbox: to-do %s made for a row not kept, not deleted: %v", td.ID, err)
@@ -146,7 +145,7 @@ func (s *Service) undoInboxTodos(ctx context.Context, items []inboxTodoUndoItem,
 	var back []inboxBulkTarget
 	failed := map[string]bool{}
 	for _, u := range items {
-		if td, ok := s.todoNow(u.Todo); ok && td.InboxItem == u.ID {
+		if td, ok := s.book().Now(u.Todo); ok && td.InboxItem == u.ID {
 			if err := s.deleteTodo(ctx, u.Todo); err != nil && !errors.Is(err, db.ErrTodoNotFound) {
 				s.logf("inbox: to-do %s not deleted by Undo: %v", u.Todo, err)
 				failed[u.ID] = true
@@ -269,7 +268,7 @@ func (s *Service) confirmTodo(ctx context.Context, r ledger.Ref, text, due strin
 	res := s.setInboxBulkTodos(ctx, bulkTodo, []inboxBulkTarget{{ID: r.ID()}}, nil, time.Time{}, time.Now(), map[string]string{r.ID(): td.ID})
 	if len(res.Changed) == 0 {
 		if newTodo && promise == nil {
-			s.rollbackTodos(ctx, map[string]Todo{r.ID(): td})
+			s.rollbackTodos(ctx, map[string]todobook.Todo{r.ID(): td})
 		}
 		return record.InboxItem{}, ledger.ErrNotPersisted
 	}
@@ -279,30 +278,26 @@ func (s *Service) confirmTodo(ctx context.Context, r ledger.Ref, text, due strin
 // A promise's stable task id makes a repeated tap or a restart after task
 // creation retry the filing without creating a second to-do.
 func (s *Service) createTodoForInbox(ctx context.Context, source, inboxID, title, notes string, plan db.TodoEdit,
-	fields db.PersonalTodoFieldsEdit, promise *connectorwire.OwnerPromise, message string) (Todo, bool, error) {
+	fields db.PersonalTodoFieldsEdit, promise *connectorwire.OwnerPromise, message string) (todobook.Todo, bool, error) {
 	row := newPlannedTodo(title, notes, plan)
 	row.InboxItem, row.ItemType = inboxID, db.ItemTypePersonal
-	s.todos.writing.Lock()
-	if promise != nil {
-		digest := sha256.Sum256([]byte("owner-promise-todo\n" + inboxID))
-		row.ID = fmt.Sprintf("todo_%x", digest[:8])
-		if existing, ok := s.todoNow(row.ID); ok && existing.InboxItem == inboxID {
-			s.todos.writing.Unlock()
-			return existing, false, nil
-		}
+	td, created, err := s.book().CreateFromInbox(ctx, todobook.NewCreateFromInboxRequest(todobook.WithCreateFromInboxRequestRow(row), todobook.WithCreateFromInboxRequestFields(&fields), todobook.WithCreateFromInboxRequestPromise(promise), todobook.WithCreateFromInboxRequestMessage(message), todobook.WithCreateFromInboxRequestPersonal(s.personalStore()), todobook.WithCreateFromInboxRequestPrepareRow(s.setCreatedDirection), todobook.WithCreateFromInboxRequestCovered(func() bool {
 		requestItems, _ := s.inbox.sources.PromiseRequestItems(source, promise)
-		if s.ownerPromiseCovered(requestItems, promise, message, inboxID) {
-			s.todos.writing.Unlock()
-			return Todo{}, false, i18n.Err("assistant-owner_promise.covered")
-		}
+		return s.ownerPromiseCovered(requestItems, promise, message, inboxID)
+	})),
+	)
+	if errors.Is(err, todobook.ErrOwnerPromiseCovered) {
+		return todobook.Todo{}, false, i18n.Err("assistant-owner_promise.covered")
 	}
-	td, err := s.putPersonalTodo(ctx, s.personalStore(), row, &fields)
-	s.todos.writing.Unlock()
-	if err == nil {
+	if err != nil {
+		return todobook.Todo{}, false, err
+	}
+	if created {
+		td = formatOwnedTodo(td)
 		s.categoryAfterTodoWrite(ctx, td.ID)
 		s.todosChangedImmediate(ctx)
 	}
-	return td, err == nil, err
+	return td, created, nil
 }
 
 var (

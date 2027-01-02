@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -34,26 +35,24 @@ func TestOSC7501GatesClaudeDialogPolling(t *testing.T) {
 		}
 	}
 	row := func() proto.Session {
-		return byID(n.sessionList(t.Context(), false))[sidA]
+		return byID(n.listing().List(t.Context(), false))[sidA]
 	}
 	waitRead := func() {
 		t.Helper()
 		eventually(t, "dialog read finished", func() bool {
-			n.dialogs.mu.Lock()
-			defer n.dialogs.mu.Unlock()
-			p := n.dialogs.m[pane]
-			return p != nil && !p.reading
+
+			p := n.listPolicy.Dialog(pane)
+			return p != nil && !n.listPolicy.Reading(p)
 		})
 	}
 	age := func(d time.Duration) {
 		t.Helper()
-		n.dialogs.mu.Lock()
-		defer n.dialogs.mu.Unlock()
-		p := n.dialogs.m[pane]
-		if p == nil || p.reading {
+
+		p := n.listPolicy.Dialog(pane)
+		if p == nil || n.listPolicy.Reading(p) {
 			t.Fatalf("no resting probe to age: %+v", p)
 		}
-		p.at = time.Now().Add(-d)
+		n.listPolicy.Reschedule(p, time.Now().Add(-d))
 	}
 
 	setStatus("working", "")
@@ -94,7 +93,7 @@ func TestOSC7501GatesClaudeDialogPolling(t *testing.T) {
 	if s := row(); s.AttentionReason != "" {
 		t.Fatalf("old question leaked into resting row: %+v", s)
 	}
-	age(oscRestingDialogEvery)
+	age(sessionlist.OSCRestingDialogEvery)
 	row()
 	waitRead()
 	if s := row(); s.Status != proto.StatusBlocked || s.AttentionReason != notice {
@@ -138,16 +137,15 @@ func TestOSC7501DiscardsReadFromPreviousBlock(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("blocked report did not start a read")
 	}
-	n.dialogs.mu.Lock()
-	p := n.dialogs.m[pane]
-	n.dialogs.mu.Unlock()
+
+	p := n.listPolicy.Dialog(pane)
+
 	a.OSC7501 = &dialogwire.OSC7501Status{State: dialogwire.OSC7501Idle, Authoritative: true}
 	n.claudeDialogOn(sidA, a, true)
 	unblock()
 	eventually(t, "previous read finished", func() bool {
-		n.dialogs.mu.Lock()
-		defer n.dialogs.mu.Unlock()
-		return !p.reading
+
+		return !n.listPolicy.Reading(p)
 	})
 	if head := n.claudeDialogOn(sidA, a, true); head != "" {
 		t.Fatalf("old block supplied a dialog after idle: %q", head)
@@ -168,7 +166,7 @@ func TestADialogOnARestingClaudeNeedsYou(t *testing.T) {
 	n.hosts = herdrHosts(f.serve(t))
 	seedLiveAgents(n, map[string]host.Agent{id: {Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusDone}})
 	row := func() proto.Session {
-		for _, s := range n.sessionList(context.Background(), false) {
+		for _, s := range n.listing().List(context.Background(), false) {
 			if s.SessionID == id {
 				return s
 			}
@@ -200,9 +198,8 @@ func TestADialogOnARestingClaudeNeedsYou(t *testing.T) {
 	// A working Claude's screen is not read for a dialog; neither is one Persona drives itself (a picker it opened).
 	n.ForgetDialog("w1:p1")
 	looked := func() bool {
-		n.dialogs.mu.Lock()
-		defer n.dialogs.mu.Unlock()
-		_, ok := n.dialogs.m["w1:p1"]
+
+		ok := n.listPolicy.Dialog("w1:p1") != nil
 		return ok
 	}
 	seedLiveAgent(n, id, host.Agent{Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusWorking})
@@ -236,7 +233,7 @@ func TestALostFirstMessageIsListedWithItsDialog(t *testing.T) {
 			t.Helper()
 			var s proto.Session
 			for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
-				for _, r := range n.sessionList(context.Background(), false) {
+				for _, r := range n.listing().List(context.Background(), false) {
 					if r.SessionID == id {
 						s = r
 					}

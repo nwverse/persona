@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -31,14 +32,14 @@ func (s *Service) agentKnowledgeDestination(ctx context.Context, machine string)
 }
 
 func (s *Service) withAgentNotes(ctx context.Context, m Device, cwd, todoID string, named []string, prompt string) string {
-	todo, _ := s.todoNow(todoID)
+	todo, _ := s.book().Now(todoID)
 	if !s.agentKnowledgeDestination(ctx, m.ID) || !knowledge.AllowOwnerContext(false, s.visitorTodo(ctx, todoID), []string{todo.Origin}, func(c string) (bool, bool) { return s.notOwnerSession(ctx, "", c) }) {
 		return prompt
 	}
 	return s.knowledge.AppendAgentNotes(ctx, m, cwd, todo.Project, named, settings.AgentNotesDispatchBudget(s.settings(ctx).AgentNotesDispatchBytes), repoLookup, prompt)
 }
 
-func (s *Service) planTaskForTodo(ctx context.Context, t Todo, confirmed *PlanTask) *PlanTask {
+func (s *Service) planTaskForTodo(ctx context.Context, t todobook.Todo, confirmed *PlanTask) *PlanTask {
 	plans, _ := s.planAssignmentCandidates(ctx, t.ID)
 	return agentdelivery.ResolvePlanTask(confirmed, plans, func(p *TaskPlan) (PlanTask, time.Time, time.Time, bool) {
 		if p != nil && planIsStarted(p) {
@@ -54,17 +55,17 @@ func (s *Service) planTaskForTodo(ctx context.Context, t Todo, confirmed *PlanTa
 		return PlanTask{}, false
 	})
 }
-func (s *Service) todoAllowsOwnerContext(ctx context.Context, todo Todo, planTask *PlanTask, extraConvs ...string) bool {
-	convs := append([]string{todo.Origin, supervisorOf(todo)}, extraConvs...)
+func (s *Service) todoAllowsOwnerContext(ctx context.Context, todo todobook.Todo, planTask *PlanTask, extraConvs ...string) bool {
+	convs := append([]string{todo.Origin, todobook.SupervisorOf(todo)}, extraConvs...)
 	_, guest := s.taskOriginAndGuestFor(ctx, planTask, convs...)
 	if planTask != nil {
 		convs = append(convs, planTask.Origin, planTask.Supervisor)
 	}
 	return knowledge.AllowOwnerContext(guest, s.visitorTodo(ctx, todo.ID), convs, func(c string) (bool, bool) { return s.notOwnerSession(ctx, "", c) })
 }
-func (s *Service) withTodoAgentNotes(ctx context.Context, m Device, cwd, todoID string, planTask *PlanTask, reopen *Todo, prompt string) string {
-	todo, ok := s.todoNow(todoID)
-	if !s.settings(ctx).NotesEnabled() || !ok || todo.Origin == "" || (todo.DoneAt != nil && (reopen == nil || reopen.ID != todo.ID || !hubClosedTask(reopen) || !hubClosedTask(&todo) || !sameInstant(*todo.DoneAt, *reopen.DoneAt))) || !s.todoAllowsOwnerContext(ctx, todo, planTask) {
+func (s *Service) withTodoAgentNotes(ctx context.Context, m Device, cwd, todoID string, planTask *PlanTask, reopen *todobook.Todo, prompt string) string {
+	todo, ok := s.book().Now(todoID)
+	if !s.settings(ctx).NotesEnabled() || !ok || todo.Origin == "" || (todo.DoneAt != nil && (reopen == nil || reopen.ID != todo.ID || !todobook.HubClosedTask(reopen) || !todobook.HubClosedTask(&todo) || !sameInstant(*todo.DoneAt, *reopen.DoneAt))) || !s.todoAllowsOwnerContext(ctx, todo, planTask) {
 		return prompt
 	}
 	return s.withAgentNotes(ctx, m, cwd, todo.ID, agentdelivery.CopyOrZero(planTask).AgentNotes, prompt)
@@ -86,7 +87,7 @@ func (s *Service) taskHandoffBackground(ctx context.Context, machine, cwd string
 			return s.projectHandoffContextForTodoMode(ctx, machine, cwd, dir, s.todoForPlanContext(t), sIdx)
 		},
 		func(p string, sIdx bool) string {
-			return s.projectHandoffContextForTodoMode(ctx, machine, p, dir, Todo{}, sIdx)
+			return s.projectHandoffContextForTodoMode(ctx, machine, p, dir, todobook.Todo{}, sIdx)
 		},
 		func() string { return s.todoHandoffDecisionsContext(ctx, t.TodoID) },
 		func() string { carried = s.handOffMemory(ctx, *t, machine); return carried.dispatch.Slot() },

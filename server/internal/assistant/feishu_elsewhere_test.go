@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/assistant/task/sourcereport"
@@ -52,7 +54,7 @@ func TestElsewhereOpensATopicAndATodo(t *testing.T) {
 		if todo.Title != "修登录崩溃" || todo.Notes != "修登录崩溃" || todo.Origin != "mask" || todo.DoneAt != nil {
 			t.Fatalf("todo %+v", todo)
 		}
-		if want := (TodoThread{Channel: channel.Feishu, ChatID: askHome, ThreadID: "omt_home", Title: todo.Title}); todo.Thread == nil || *todo.Thread != want {
+		if want := (db.TodoThread{Channel: channel.Feishu, ChatID: askHome, ThreadID: "omt_home", Title: todo.Title}); todo.Thread == nil || *todo.Thread != want {
 			t.Fatalf("thread %+v, want %+v", todo.Thread, want)
 		}
 		if want := (db.TodoSource{Channel: channel.Feishu, ChatID: askSrc, MessageID: "om_ask1", Handoff: "om_root1"}); todo.Source == nil || *todo.Source != want {
@@ -134,7 +136,7 @@ func TestElsewhereThroughTheHubsCall(t *testing.T) {
 	for todoCount(e.s) == 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	e.s.todos.titling.Wait()
+	e.s.tasks.titling.Wait()
 	if todo := onlyTodo(e.s); todo.Source == nil || todo.Source.MessageID != "om_ask2" {
 		t.Fatalf("todo %+v", todo)
 	}
@@ -431,7 +433,7 @@ func TestElsewhereFailuresAreAnsweredWhereAskedAndLeaveNothing(t *testing.T) {
 		if err := database.CreateTodo(context.Background(), db.TodoRow{ID: "todo_other", Title: "x", CreatedAt: now, UpdatedAt: now}); err != nil {
 			t.Fatal(err)
 		}
-		if err := database.SetTodoThread(context.Background(), "todo_other", TodoThread{Channel: channel.Feishu, ChatID: askHome, ThreadID: "omt_home"}, now); err != nil {
+		if err := database.SetTodoThread(context.Background(), "todo_other", db.TodoThread{Channel: channel.Feishu, ChatID: askHome, ThreadID: "omt_home"}, now); err != nil {
 			t.Fatal(err)
 		}
 		e.ask(ownerAsk("om_f5", "/ai 查一下"))
@@ -1074,10 +1076,8 @@ func TestSourceReportSkipsReopenedAndOld(t *testing.T) {
 	e2 := newAskEnv(t, nil)
 	e2.ask(ownerAsk("om_sk2", "/ai 修登录崩溃"))
 	id = onlyTodo(e2.s).ID
-	e2.s.todos.mu.Lock()
 	old := time.Now().Add(-sourceReportKeep - time.Hour)
-	e2.s.todos.todos[id].DoneAt = &old
-	e2.s.todos.mu.Unlock()
+	bookEditRow(e2.s, id, func(t *todobook.Todo) { t.DoneAt = &old })
 	e2.s.sourceReportStep(id, false)
 	e2.s.sweepSourceReports()
 	e2.clock.advance(time.Hour)
@@ -1115,7 +1115,7 @@ func TestSourceReportLoopFindsALostTimer(t *testing.T) {
 	e.clock.timers = nil // lost
 	e.clock.mu.Unlock()
 	// A restarted process starts with an empty report owner; the lost timer is rediscovered by the real loop.
-	e.s.todos.reports = sourcereport.Reports{}
+	restartBookKeepingRowsForTest(e.s)
 	old := sourceReportEvery
 	sourceReportEvery = 10 * time.Millisecond
 	defer func() { sourceReportEvery = old }()

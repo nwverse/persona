@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -38,7 +39,7 @@ func TestInternalRelaysStayOutOfTheComposerQueue(t *testing.T) {
 	if !ok || len(lines) != 2 || strings.Contains(all, "internal") || strings.Contains(all, "Card ledger") || strings.Contains(all, "督办") || strings.Contains(all, "supervision") || !strings.Contains(all, "visible later note") || !strings.Contains(all, "visible queue note") {
 		t.Fatalf("unexpected visible queue lines (ok=%v) = %v", ok, lines)
 	}
-	if s.taskAgentsSettledCurrent(Todo{Agents: []TodoAgent{{MachineID: "server", SessionID: "conv1"}}}, []proto.Session{{MachineID: "server", SessionID: "conv1", Assistant: true, Status: proto.StatusDone}}, nil) {
+	if s.taskAgentsSettledCurrent(todobook.Todo{Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: "conv1"}}}, []proto.Session{{MachineID: "server", SessionID: "conv1", Assistant: true, Status: proto.StatusDone}}, nil) {
 		t.Fatal("queued supervision relay failed to veto task settlement")
 	}
 	rs := relayNow(t, s)

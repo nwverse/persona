@@ -4,11 +4,13 @@ package node
 
 import (
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -19,7 +21,7 @@ func TestCodexInventoryArchiveRestoreAndStaleRegistry(t *testing.T) {
 	home := n.codexHome()
 	writeRollout(t, n.home, remoteRaw, "/work/project", time.Now(), time.Now())
 	writeRollout(t, n.home, remoteOther, "/other/project", time.Now(), time.Now())
-	codexapptest.CheckArchiveRestore(t, home, remoteRaw, remoteOther, rolloutPath, expireRollouts, func() []proto.Session {
+	codexapptest.CheckArchiveRestore(t, home, remoteRaw, remoteOther, codexhistory.RolloutPath, codexhistory.Expire, func() []proto.Session {
 		return n.codexSessions(map[string]bool{})
 	})
 }
@@ -28,7 +30,7 @@ func TestCodexInventoryArchiveOverridesLoadedCache(t *testing.T) {
 	n := remoteTestNode(t)
 	home := n.codexHome()
 	writeRollout(t, n.home, remoteRaw, "/work/project", time.Now(), time.Now())
-	active := rolloutPath(home, remoteRaw)
+	active := codexhistory.RolloutPath(home, remoteRaw)
 	_, c := connectRemoteFixture(t, n, home, "one", remoteRaw, remoteOther)
 	rows := n.codexSessions(map[string]bool{})
 	if len(rows) != 2 {
@@ -69,11 +71,11 @@ func TestCodexArchivedChildDoesNotRemoveParent(t *testing.T) {
 		t.Fatalf("valid parent lost: %+v", rows)
 	}
 	parentID := rows[0].SessionID
-	activeChild := filepath.Join(filepath.Dir(rolloutPath(home, remoteRaw)), filepath.Base(p))
+	activeChild := filepath.Join(filepath.Dir(codexhistory.RolloutPath(home, remoteRaw)), filepath.Base(p))
 	if err := os.Rename(p, activeChild); err != nil {
 		t.Fatal(err)
 	}
-	parent := rolloutPath(home, remoteRaw)
+	parent := codexhistory.RolloutPath(home, remoteRaw)
 	if err := os.Rename(parent, filepath.Join(home, "archived_sessions", filepath.Base(parent))); err != nil {
 		t.Fatal(err)
 	}
@@ -104,8 +106,8 @@ func TestCodexDesktopNativeQuestionArchive(t *testing.T) {
 	appendLine(t, path, cxToday(cxAsyncItemLine))
 	n.claudeDirs = newTestClaudeDirs(n)
 	codexapptest.CheckNativeQuestionArchive(t, src.Home(), id, path, appArchived, n.claudeDirsOwner().SetBlockedClaude, func() {
-		expireRollouts(src.Home(), true)
-		n.sessionList(t.Context(), false)
+		codexhistory.Expire(src.Home(), true)
+		n.listing().List(t.Context(), false)
 	}, archiveQuestionPublisher(t, n))
 }
 
@@ -128,7 +130,7 @@ func TestCodexDesktopNativeQuestionArchiveColdStart(t *testing.T) {
 		sqliteWrite(t, filepath.Join(home, "state_5.sqlite"), codexAppSchema+codexAppRow(appChat, "", cwd, "Archived", at.Add(-time.Hour), 1)+
 			codexAppRow(appArchived, "", cwd, "Unrelated", at, 1)+
 			fmt.Sprintf("ALTER TABLE threads ADD COLUMN archived_at INTEGER; UPDATE threads SET archived_at = %d;", at.Unix()))
-		check(t, n, codexhome.SourceID(home, appChat, n.legacyCodexHome()), at)
+		check(t, n, codexhome.SourceID(home, appChat, n.identityReader().LegacyHome()), at)
 	})
 }
 
@@ -137,7 +139,7 @@ func archiveQuestionPublisher(t *testing.T, n *Node) func(string, int) proto.Cod
 	hub := newScriptHub(t, answerWith(proto.Resolution{}), notifyOK)
 	n.peer = hub.n.peer
 	return func(step string, index int) proto.CodexInteractions {
-		n.syncCodexCards(t.Context())
+		n.codexQuestions().Publish(t.Context())
 		waitFor(t, step, func() bool {
 			hub.mu.Lock()
 			defer hub.mu.Unlock()

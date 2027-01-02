@@ -62,7 +62,7 @@ func TestPreferenceRunStopsWhenAutoMemoryTurnsOff(t *testing.T) {
 					return nil, fmt.Errorf("unexpected device call %s (%v)", method, params)
 				}
 			})
-			New(h).memoryDream(ctx)
+			h.newComponent().memoryDream(ctx)
 			if reads != tc.wantReads || int(models.Load()) != tc.wantReads || applies != 0 {
 				t.Errorf("preference reads/models/applies = %d/%d/%d, want %d/%d/0", reads, models.Load(), applies, tc.wantReads, tc.wantReads)
 			}

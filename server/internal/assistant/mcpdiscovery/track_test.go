@@ -3,10 +3,11 @@ package mcpdiscovery
 import (
 	"context"
 	"errors"
+	"testing"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
-	"testing"
 )
 
 type discoveryScopeStore struct {
@@ -83,7 +84,7 @@ func TestRevokedTrackSignalRetainsOrdinaryWait(t *testing.T) {
 		cancel()
 		return false
 	})
-	out := New(h).Discover(ctx, "mac", "s1", true, false, first)
+	out := newTestComponent(h).Discover(ctx, "mac", "s1", true, false, first)
 	if out["unchanged"] != true || out["revision"] != first || out["tools"] != nil {
 		t.Fatal("revoked track caused a relist")
 	}

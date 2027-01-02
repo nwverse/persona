@@ -1,5 +1,6 @@
 package persona.android.assist
 
+import android.app.Application
 import android.content.Intent
 import android.net.Uri
 import android.view.WindowManager
@@ -16,7 +17,7 @@ import org.robolectric.annotation.Config
 import persona.feature.chat.AssistDraftBus
 
 @RunWith(AndroidJUnit4::class)
-@Config(sdk = [35])
+@Config(application = Application::class, sdk = [35])
 class AssistActivityTest {
     @After
     fun cleanUp() {

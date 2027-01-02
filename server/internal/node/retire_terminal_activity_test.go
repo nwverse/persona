@@ -40,7 +40,7 @@ func TestAutomaticTerminalCloseRechecksInputBeforeClosing(t *testing.T) {
 					case "input":
 						input = make(chan error, 1)
 						go func() {
-							unlock, err := n.execution().InputTurn(ctx, sidA, &n.starts, n.books().Switches())
+							unlock, err := n.execution().InputTurn(ctx, sidA, &n.sessionLaunch, n.books().Switches())
 							if err == nil {
 								unlock()
 							}

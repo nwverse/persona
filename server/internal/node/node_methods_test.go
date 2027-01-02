@@ -160,9 +160,9 @@ func TestMethodsMovedToTheTableAnswerAsBefore(t *testing.T) {
 		want   string // the error both answer ("": none)
 	}{
 		{"sessions.history", `{"since":"2026-01-01T00:00:00Z","source":"runtime","limit":1}`, plain,
-			func(n *Node, ctx context.Context, p json.RawMessage) (any, error) { return n.sessionsHistory(ctx, p) }, ""},
+			func(n *Node, ctx context.Context, p json.RawMessage) (any, error) { return n.history().Page(ctx, p) }, ""},
 		{"sessions.history", `{"since":`, plain,
-			func(n *Node, ctx context.Context, p json.RawMessage) (any, error) { return n.sessionsHistory(ctx, p) }, "sessions.history: malformed params"},
+			func(n *Node, ctx context.Context, p json.RawMessage) (any, error) { return n.history().Page(ctx, p) }, "sessions.history: malformed params"},
 		{"workspace.naming.resolve", `{`, plain, localRPC((*localws.Service).ResolveWorkspaceNaming), "unexpected end of JSON input"},
 		{"node.doctor", `{"fix":"yes"}`, plain,
 			func(n *Node, ctx context.Context, p json.RawMessage) (any, error) { return n.doctor(ctx, p, false) }, "bad node.doctor params"},
@@ -316,15 +316,12 @@ func TestBindDrainsAfterReplyWrite(t *testing.T) {
 	waitFor(t, "reply to release admission", func() bool { return n.reload.admitted() == 0 })
 }
 
-// InstallHelper lets fakeLinkMedia (screenlink_test.go) answer screen.helper_install, driven from this file.
-func (m *fakeLinkMedia) InstallHelper(context.Context, json.RawMessage) (any, error) {
-	return "installed", nil
-}
-
 func TestScreenHelperInstallReachesTheInstaller(t *testing.T) {
 	needsScreenLinkModule(t)
-	if out, err := (&Node{media: &fakeLinkMedia{}}).handle(t.Context(), "screen.helper_install", json.RawMessage(`{}`)); err != nil || out != "installed" {
-		t.Fatalf("answered %v, %v, want installed", out, err)
+	if out, err := (&Node{media: &fakeLinkMedia{}}).handle(t.Context(), "screen.helper_install", json.RawMessage(`{}`)); err != nil {
+		t.Fatalf("answered %v, %v", out, err)
+	} else if raw, merr := json.Marshal(out); merr != nil || string(raw) != `{"version":"1.0.0","sha256":"installed"}` {
+		t.Fatalf("marshaled %s (%v), want version/sha256", raw, merr)
 	}
 }
 

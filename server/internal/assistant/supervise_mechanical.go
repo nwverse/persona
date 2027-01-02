@@ -53,8 +53,8 @@ func (s *Service) screenMechanicalSignals(ctx context.Context, list []superviseq
 			s.tasks.turns.SettleReceipts(ctx, turnReceipts([]supervisequeue.Signal{g}), turns.Batch{})
 			s.logf("supervise: task %s %s handled without a model", g.Todo, g.Kind)
 		default:
-			if t, ok := s.todoNow(g.Todo); ok && !actionable[g.Todo] {
-				if a := lastAutomatic(t.Supervision); a != nil && a.Count >= maxAutomaticParks {
+			if t, ok := s.book().Now(g.Todo); ok && !actionable[g.Todo] {
+				if a := todobook.LastAutomatic(t.Supervision); a != nil && a.Count >= maxAutomaticParks {
 					g.Detail += " Automatic-parking limit reached (three unchanged attempts)."
 				}
 			}
@@ -124,7 +124,7 @@ func (s *Service) mechanicalCheckAt(ctx context.Context, g *supervisequeue.Signa
 	if g.Kind == supervisequeue.SigIdle && (g.Handoff || g.SupervisorFollowUp()) || g.ReportedBlock() {
 		return false, time.Time{}
 	}
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	if !ok || t.DoneAt != nil || t.Supervision == nil || g.Ask != "" {
 		return false, time.Time{}
 	}
@@ -179,7 +179,7 @@ func (s *Service) mechanicalCheckAt(ctx context.Context, g *supervisequeue.Signa
 }
 
 // Callers establish reachability; both paths require the same safely stopped inventory.
-func (s *Service) mechanicalAgents(ctx context.Context, t Todo, agents []proto.Session, now time.Time) ([]proto.Session, time.Time, bool) {
+func (s *Service) mechanicalAgents(ctx context.Context, t todobook.Todo, agents []proto.Session, now time.Time) ([]proto.Session, time.Time, bool) {
 	v := t.Supervision
 	st := v.StateOf(t)
 	if st != "" && st != todobook.ReviewRework || v.Waits != nil || v.AutoReview != nil && v.AutoReview.State == todobook.AutoRunning {
@@ -229,7 +229,7 @@ func (s *Service) mechanicalAgents(ctx context.Context, t Todo, agents []proto.S
 	return agents, wake, true
 }
 
-func (s *Service) mechanicalPR(ctx context.Context, t Todo, agents []proto.Session, now time.Time, wake time.Time) (bool, time.Time) {
+func (s *Service) mechanicalPR(ctx context.Context, t todobook.Todo, agents []proto.Session, now time.Time, wake time.Time) (bool, time.Time) {
 	if t.HasTaskRuntime() {
 		return false, wake // PR and deployment observations already update the stage ledger
 	}
@@ -269,9 +269,9 @@ func (s *Service) mechanicalPR(ctx context.Context, t Todo, agents []proto.Sessi
 		return false, time.Time{}
 	}
 	// Read again after the remote check: a new turn or another review must win over this old wait.
-	cur, exists := s.todoNow(t.ID)
+	cur, exists := s.book().Now(t.ID)
 	latest, present := s.session(ctx, c.MachineID, c.SessionID)
-	sameAgents := slices.EqualFunc(cur.Agents, t.Agents, func(a, b TodoAgent) bool {
+	sameAgents := slices.EqualFunc(cur.Agents, t.Agents, func(a, b todobook.TodoAgent) bool {
 		return a.MachineID == b.MachineID && a.SessionID == b.SessionID &&
 			(a.ReleasedAt == nil) == (b.ReleasedAt == nil) && (a.DismissedAt == nil) == (b.DismissedAt == nil)
 	})

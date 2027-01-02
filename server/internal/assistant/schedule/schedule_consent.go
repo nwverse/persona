@@ -51,13 +51,13 @@ func (c *Component) recurringCallUnattended(ctx context.Context, machine, sessio
 	if machine == "" || session == "" {
 		return true
 	}
-	if c.roundUnderWay(machine, session) || c.CleanRoundSession(session) {
+	if c.roundUnderWay(machine, session) {
 		return true
 	}
 	if _, waking := c.host.ActiveExternalWatchWake(machine, session, time.Now()); waking {
 		return true
 	}
-	if c.host.HandedOver(session) {
+	if c.handedOver(session) {
 		return true
 	}
 	if c.host.IsInboxAgent(session) || c.host.IsInboxModelCall(ctx, machine, session, "") {
@@ -66,7 +66,7 @@ func (c *Component) recurringCallUnattended(ctx context.Context, machine, sessio
 	if c.pages != nil && c.pages.IsSession(ctx, session) {
 		return true
 	}
-	if c.host.IsGuest(ctx, machine, session) {
+	if c.isGuest(ctx, machine, session) {
 		return true
 	}
 	return false
@@ -157,7 +157,7 @@ func (c *Component) verifiedOwnerTurn(ctx context.Context, machine, session stri
 		}
 		line := sharedelegation.HandoffLine(it.ID)
 		if it.Kind == proto.KindImage {
-			if !c.host.HumanSentHas(session, it.ClientMsgID, "", true, line) {
+			if !c.humanSentHas(session, it.ClientMsgID, "", true, line) {
 				return nil, false
 			}
 			continue
@@ -166,10 +166,10 @@ func (c *Component) verifiedOwnerTurn(ctx context.Context, machine, session stri
 			return nil, false
 		}
 		if it.ClientMsgID != "" {
-			if !c.host.HumanSentHas(session, it.ClientMsgID, it.Text, false, line) {
+			if !c.humanSentHas(session, it.ClientMsgID, it.Text, false, line) {
 				return nil, false
 			}
-		} else if idx != 0 || !c.host.HumanSentFirst(session, it.Text, line) {
+		} else if idx != 0 || !c.humanSentFirst(session, it.Text, line) {
 			return nil, false
 		}
 		if cleaned := strings.TrimSpace(sharedelegation.WithoutContext(it.Text)); cleaned != "" {

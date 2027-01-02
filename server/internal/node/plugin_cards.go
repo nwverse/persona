@@ -117,10 +117,10 @@ func (n *Node) runCCPluginPermission(entry *resident.Perm, claude claudeProc, in
 	ix := ccplugin.Card(in, entry.PID(), entry.ReqID(), entry.CreatedAt(), time.Now())
 	if p := n.TranscriptPath(sid); p != "" {
 		if st, err := os.Stat(p); err == nil {
-			m := n.meta(p, st)
-			ix.SessionTitle = m.title
+			m := n.metadata().Read(p, st)
+			ix.SessionTitle = m.Tail().Title
 			if ix.Cwd == "" {
-				ix.Cwd = m.cwd
+				ix.Cwd = m.Tail().Cwd
 			}
 		}
 	}
@@ -138,8 +138,8 @@ func (n *Node) runCCPluginPermission(entry *resident.Perm, claude claudeProc, in
 }
 
 func (n *Node) BeforePluginQuestion(ctx context.Context, sid string) {
-	if n.cx.hasOutsideAsk(sid) {
-		n.syncCodexCards(ctx)
+	if n.questionBook.HasOutsideAsk(sid) {
+		n.codexQuestions().Publish(ctx)
 	}
 }
 
@@ -211,12 +211,12 @@ func (n *Node) outsideAskIDFor(sessionID, toolUseID string) string {
 
 func (n *Node) DismissOutsideAskFor(sessionID, toolUseID string) {
 	if id := n.outsideAskIDFor(sessionID, toolUseID); id != "" {
-		n.cx.dismiss(sessionID, id)
+		n.questionBook.Dismiss(sessionID, id)
 	}
 }
 
 func (n *Node) HoldOutsideAskFor(sessionID, toolUseID string) {
 	if id := n.outsideAskIDFor(sessionID, toolUseID); id != "" {
-		n.cx.hold(sessionID, id)
+		n.questionBook.Hold(sessionID, id)
 	}
 }

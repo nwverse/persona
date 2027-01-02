@@ -133,7 +133,7 @@ func (c *Component) enqueueMachineHandoff(ctx context.Context, a assistantwire.M
 		job.Items = append(job.Items, item)
 	}
 	countMachineHandoff(&job)
-	main, err := c.host.Main(ctx)
+	main, err := c.reserveMain(ctx)
 	if err != nil {
 		c.host.Logf("machine handoff: main conversation: %v", err)
 		return assistantwire.FeedItem{}, http.StatusServiceUnavailable, i18n.Err("assistant-machine_handoff.main_unavailable")
@@ -150,26 +150,33 @@ func (c *Component) enqueueMachineHandoff(ctx context.Context, a assistantwire.M
 		}
 		item = *old
 	}
-	select {
-	case c.host.Wake() <- struct{}{}:
-	default:
+	if c.wake != nil {
+		select {
+		case c.wake <- struct{}{}:
+		default:
+		}
 	}
 	return item, 0, nil
 }
 
 func (c *Component) replayMachineHandoff(ctx context.Context, id string, a assistantwire.MachineHandoffRequest) (*assistantwire.FeedItem, int, error) {
-	item, err := c.host.FeedItem(ctx, id)
+	st := c.host.Store()
+	if st == nil {
+		return nil, http.StatusServiceUnavailable, i18n.Err("assistant-machine_handoff.unavailable")
+	}
+	row, err := st.FeedItem(ctx, id)
 	if err != nil {
 		return nil, http.StatusServiceUnavailable, i18n.Err("assistant-machine_handoff.unavailable")
 	}
-	if item == nil {
+	if row == nil {
 		return nil, 0, nil
 	}
+	item := feedwindow.FeedItemOfRow(*row)
 	var job assistantwire.MachineHandoffJob
 	if item.Kind != assistantwire.MachineHandoffFeedKind || json.Unmarshal(item.Body, &job) != nil || !sameMachineHandoff(a, job) {
 		return nil, http.StatusConflict, i18n.Err("assistant-machine_handoff.request_changed")
 	}
-	return item, 0, nil
+	return &item, 0, nil
 }
 
 func countMachineHandoff(job *assistantwire.MachineHandoffJob) {
@@ -190,7 +197,7 @@ func countMachineHandoff(job *assistantwire.MachineHandoffJob) {
 	}
 }
 
-// Loop runs the jobs until ctx ends: at once, then every 15 seconds and whenever a request was queued (Host.Wake).
+// Loop runs the jobs until ctx ends: at once, then every 15 seconds and whenever a request was queued (WithWake).
 func (c *Component) Loop(ctx context.Context) {
 	st, ok := c.host.Store().(Store)
 	if !ok {
@@ -209,7 +216,7 @@ func (c *Component) Loop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-c.host.Wake():
+		case <-c.wake:
 		case <-ticker.C:
 		}
 	}

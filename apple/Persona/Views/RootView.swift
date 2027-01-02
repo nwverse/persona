@@ -62,22 +62,72 @@ struct RootView: View {
     #if os(iOS)
     /// Settings › Appearance › Sidebar (#6332, #4206): Merged or Separate; empty, nothing picked (`NavigationLayout.effective`).
     @StoredValue(NavigationLayout.key) private var navigation = ""
+    /// Settings › Appearance › Compact Floating Capsules: on iPhone Duo's folded cover screen, routes into `SidebarRoot`
+    /// so the legacy horizontal `ShellPager` and floating `ShellMovingBar` side rail never appear while keeping full
+    /// Agents, Messages, Conversations, Places, and Settings access in the frosted Codex drawer.
+    @StoredValue(CompactFloatingChromePrefs.enabledKey) private var compactFloatingChrome = CompactFloatingChromePrefs.enabledByDefault
+    /// The window's vertical bar edge when the app was last active (`.none` until first active frame; `.some(edge)`
+    /// once captured), matching `activeWidthClass` so cold launch uses the live edge on frame 0 while background
+    /// snapshots keep the captured edge (#2836).
+    @State private var activeBarEdge: HorizontalEdge??
     #endif
+
+    /// Resolves the effective vertical bar edge without triggering a cold-launch tree swap (`capturedActive == nil`
+    /// while `scenePhase == .inactive`) or a background-snapshot tree swap (`capturedActive == .some(edge)`).
+    nonisolated static func resolvedBarEdge(
+        live: HorizontalEdge?,
+        capturedActive: HorizontalEdge??,
+        isAway: Bool
+    ) -> HorizontalEdge? {
+        guard isAway else { return live }
+        return capturedActive ?? live
+    }
+
+    /// Decides whether `RootView` mounts `SidebarRoot` (Merged unified sidebar / frosted drawer) instead of
+    /// `ShellView` or `RootTabs`.
+    static func usesSidebarLayout(
+        offered: Bool,
+        isPhone: Bool,
+        usesShell: Bool,
+        usesPhoneChats: Bool,
+        compactFloatingChrome: Bool,
+        railEdge: HorizontalEdge?,
+        navigation: String
+    ) -> Bool {
+        guard offered else { return false }
+        let foldedDuoCompactFloating = usesShell && CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: compactFloatingChrome,
+            isPhone: isPhone,
+            isCompactWidth: true,
+            railEdge: railEdge
+        )
+        if foldedDuoCompactFloating {
+            return true
+        }
+        return !(usesShell && usesPhoneChats)
+            && NavigationLayout.effective(picked: navigation, regular: !usesShell) == .sidebar
+    }
 
     /// The Sidebar layout instead of the shell or the tabs (#6332): one root at every width, the drawer on a phone's
     /// width and the column beside the page at regular width (`ChatsView` under `\.unifiedSidebar`).
-    private var usesSidebar: Bool {
+    private func usesSidebar(barEdge: HorizontalEdge?) -> Bool {
         #if os(iOS)
-        // Nothing picked: Merged where wide, the shell at compact width (#4206).
-        NavigationLayout.offered && !(usesShell && model.usesPhoneChats)
-            && NavigationLayout.effective(picked: navigation, regular: !((heldWidthClass ?? widthClass) == .compact || flipped)) == .sidebar
+        Self.usesSidebarLayout(
+            offered: NavigationLayout.offered,
+            isPhone: UIDevice.current.userInterfaceIdiom == .phone,
+            usesShell: usesShell,
+            usesPhoneChats: model.usesPhoneChats,
+            compactFloatingChrome: compactFloatingChrome,
+            railEdge: barEdge,
+            navigation: navigation
+        )
         #else
         false
         #endif
     }
 
     /// The shell is the root: the iPhone's width in the Separate layout.
-    private var showsShell: Bool { usesShell && !usesSidebar }
+    private func showsShell(barEdge: HorizontalEdge?) -> Bool { usesShell && !usesSidebar(barEdge: barEdge) }
 
     /// The iPhone-width shell; regular-width and other platforms keep their own navigation. In the Sidebar layout the
     /// same width is its drawer's (`showsShell`).
@@ -112,13 +162,15 @@ struct RootView: View {
 
     /// The shell is on screen, and with it its toast window (`ToastWindow`): not on the welcome page, the engine step or
     /// the checklist after pairing (the same branches as `body`).
-    private var shellShown: Bool { showsShell && model.isPaired && model.pairingEngineMachine == nil && !model.showsChecklist }
+    private func shellShown(barEdge: HorizontalEdge?) -> Bool {
+        showsShell(barEdge: barEdge) && model.isPaired && model.pairingEngineMachine == nil && !model.showsChecklist
+    }
 
     /// The tabs are on screen at regular width (iPad, iPhone Duo open), with a toast window of
     /// their own (`ToastWindowHook`): the same branches as `body`, with no extension page in the app's place.
-    private var tabsToastWindow: Bool {
+    private func tabsToastWindow(barEdge: HorizontalEdge?) -> Bool {
         #if os(iOS)
-        !showsShell && model.isPaired && model.pairingEngineMachine == nil && !model.showsChecklist && model.extensionOpen == nil
+        !showsShell(barEdge: barEdge) && model.isPaired && model.pairingEngineMachine == nil && !model.showsChecklist && model.extensionOpen == nil
         #else
         false
         #endif
@@ -126,7 +178,15 @@ struct RootView: View {
 
     /// The toasts are drawn in this view's overlay: where no toast window is up (the welcome page, the engine step, the
     /// checklist, an extension page in the app's place, the Mac, Apple Vision Pro).
-    private var overlayToasts: Bool { model.extensionOpen != nil || !(shellShown || tabsToastWindow) }
+    private func overlayToasts(barEdge: HorizontalEdge?) -> Bool {
+        model.extensionOpen != nil || !(shellShown(barEdge: barEdge) || tabsToastWindow(barEdge: barEdge))
+    }
+
+    #if os(iOS)
+    private func effectiveBarEdge(_ liveBarEdge: HorizontalEdge?) -> HorizontalEdge? {
+        Self.resolvedBarEdge(live: liveBarEdge, capturedActive: activeBarEdge, isAway: isAway)
+    }
+    #endif
 
     typealias Body = AnyView
 
@@ -136,8 +196,9 @@ struct RootView: View {
 
     // Keep the shell choice in a computed child view. Body has a direct, small witness, avoiding the opaque conditional
     // tree's View.Body resolution in the iOS 27 TestFlight crash after applying the template.
-    private var rootPages: some View {
-        Group {
+    private func rootPages(barEdge: HorizontalEdge?) -> some View {
+        let usesSidebar = self.usesSidebar(barEdge: barEdge)
+        return Group {
             if let ref = model.pairingEngineMachine {
                 PairingEngineView(ref: ref)
             } else if model.isPaired, model.showsChecklist {
@@ -183,8 +244,8 @@ struct RootView: View {
         .id(model.look)
     }
 
-    private var rootWithNavigation: some View {
-        rootPages
+    private func rootWithNavigation(liveBarEdge: HorizontalEdge?, barEdge: HorizontalEdge?) -> some View {
+        rootPages(barEdge: barEdge)
         #if os(iOS)
         // The Agents page's New Session, presented here, above the shell / tabs swap: a fold or an unfold while it is open
         // builds the page again, and the sheet went with it, what was typed in it too (#2836). It still goes when something
@@ -211,12 +272,18 @@ struct RootView: View {
         // snapshots it in on its way to the background build nothing again.
         .transformEnvironment(\.horizontalSizeClass) { width in if let held = heldWidthClass { width = held } }
         .onChange(of: widthClass, initial: true) { _, now in if !isAway { activeWidthClass = now } }
-        .onChange(of: isAway) { _, nowAway in if !nowAway { activeWidthClass = widthClass } }
+        .onChange(of: liveBarEdge, initial: true) { _, now in if !isAway { activeBarEdge = .some(now) } }
+        .onChange(of: isAway) { _, nowAway in
+            if !nowAway {
+                activeWidthClass = widthClass
+                activeBarEdge = .some(liveBarEdge)
+            }
+        }
         #endif
     }
 
-    private var rootWithTreeProbes: some View {
-        rootWithNavigation
+    private func rootWithTreeProbes(liveBarEdge: HorizontalEdge?, barEdge: HorizontalEdge?) -> some View {
+        rootWithNavigation(liveBarEdge: liveBarEdge, barEdge: barEdge)
         #if DEBUG
         .task {
             let at = UserDefaults.standard.double(forKey: "swapTreeAt")
@@ -241,7 +308,7 @@ struct RootView: View {
             }
             swaps.count += 1
         }
-        .onChange(of: showsShell) { swaps.rebuilt += 1 }
+        .onChange(of: showsShell(barEdge: barEdge)) { swaps.rebuilt += 1 }
         .screenProbe("tree", swaps)
         .confirmationDialogLabelProbe()
         // LookBlink drives UIWindowScene overrides, so it only exists on iOS and visionOS.
@@ -249,9 +316,9 @@ struct RootView: View {
         #endif
     }
 
-    private var styledRoot: some View {
+    private func styledRoot(liveBarEdge: HorizontalEdge?, barEdge: HorizontalEdge?) -> some View {
         let readingTypeSize = model.textSize.applied(to: systemTypeSize)
-        return rootWithTreeProbes
+        return rootWithTreeProbes(liveBarEdge: liveBarEdge, barEdge: barEdge)
         .tint(Theme.accent)
         .fontDesign(model.style.fontDesign)
         // The interface stops at xxxLarge; reading content takes the chosen size on to AX5 (`readingContent()`).
@@ -266,14 +333,20 @@ struct RootView: View {
         // On iOS the shell and the tabs show the toasts in a window of their own (`ToastWindow`), over their covers and
         // sheets too: drawn here, the tabs' Saved to Photos was under the image viewer and the share card (#1492). Where
         // there is no such window they are drawn here: a pairing link that failed on the welcome page said nothing (#4273).
-        .overlay(alignment: .top) { if overlayToasts { ToastOverlay().padding(.top, toastClearance) } }
+        .overlay(alignment: .top) { if overlayToasts(barEdge: barEdge) { ToastOverlay().padding(.top, toastClearance) } }
         // Persistent Demo Mode strip (#25136, Guideline 2.1(a)): labels the bundled sample data on every screen and
         // offers one-tap exit back to the pairing page. Demo Mode is only reachable from the unpaired WelcomeView.
         .modifier(DemoStripAbove(shown: model.isDemo))
     }
 
     private var rootWithWindowUpdates: some View {
-        styledRoot
+        WithVerticalBarEdge { liveBarEdge in
+            #if os(iOS)
+            styledRoot(liveBarEdge: liveBarEdge, barEdge: effectiveBarEdge(liveBarEdge))
+            #else
+            styledRoot(liveBarEdge: nil, barEdge: nil)
+            #endif
+        }
         // Settings › Appearance › Light & Dark on this scene's window (and any other open one) as it first shows.
         .onAppear {
             model.colorScheme.apply()
@@ -355,6 +428,7 @@ struct RootView: View {
         }
         #if os(iOS)
         .environment(\.splitSideBars, barEdge != nil) // the columns' top margin under side bars (#4853)
+        .readsSideBarTop(edge: barEdge)
         .readsVerticalBarEdge($barEdge)
         .modifier(PadRoutes(router: pad))
         .onAppear { agentsPart.linedUpWith = personaPart } // one head line on both tabs (#8596)
@@ -381,6 +455,7 @@ struct RootView: View {
             .environment(\.unifiedSidebar, unified)
             .environment(\.splitSideBars, barEdge != nil) // the columns' top margin there (#4853)
             .environment(\.splitSideBarEdge, barEdge)
+            .readsSideBarTop(edge: barEdge)
             .modifier(SideColumnScope(own: barEdge != nil))
             .readsVerticalBarEdge($barEdge)
             .modifier(PadRoutes(router: pad))

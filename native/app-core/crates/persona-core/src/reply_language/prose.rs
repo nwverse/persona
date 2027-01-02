@@ -2,10 +2,10 @@
 
 use std::borrow::Cow;
 
-use super::script;
+use super::{Counts, script};
 
-pub(super) fn extract(sample: &str) -> String {
-    let mut prose = String::with_capacity(sample.len());
+pub(super) fn count(sample: &str) -> Counts {
+    let mut counts = Counts::default();
     let mut fence: Option<&str> = None;
     for line in sample.split_inclusive('\n') {
         let marker = fence_marker(line);
@@ -17,11 +17,11 @@ pub(super) fn extract(sample: &str) -> String {
             fence = marker;
         } else {
             let line = drop_inline_code(line);
-            words(&drop_targets(&line), &mut prose);
-            prose.push('\n');
+            words(&drop_targets(&line), &mut counts);
+            counts.finish_word();
         }
     }
-    prose
+    counts
 }
 
 fn fence_marker(line: &str) -> Option<&str> {
@@ -101,20 +101,27 @@ fn address(run: &str) -> bool {
 
 // CJK characters and punctuation delimit address runs even without surrounding spaces. Keep the
 // delimiters themselves: some (including full-width Latin) still carry a letter for the counter.
-fn words(line: &str, out: &mut String) {
+fn words(line: &str, counts: &mut Counts) {
     let mut start = 0;
     for (i, c) in line.char_indices().chain([(line.len(), ' ')]) {
         let space = c.is_whitespace();
-        if space || script::han(c) || script::kana(c) || matches!(c as u32, 0x3000..=0x303f | 0xff00..=0xffef) {
+        if space
+            || (!c.is_ascii()
+                && (script::han(c) || script::kana(c) || matches!(c as u32, 0x3000..=0x303f | 0xff00..=0xffef)))
+        {
             if start < i {
                 let run = &line[start..i];
                 if !address(run) {
-                    out.push_str(run);
+                    for letter in run.chars() {
+                        counts.push(letter);
+                    }
                 }
-                out.push(' ');
+                // Only nonempty runs emitted a space. A full-width Latin delimiter can
+                // still start a word that continues into the next run, even across spaces.
+                counts.finish_word();
             }
             if !space {
-                out.push(c);
+                counts.push(c);
             }
             start = i + c.len_utf8();
         }

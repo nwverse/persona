@@ -1,13 +1,65 @@
-//! Opt-in host release measurements. Parse once; time the shared projections, not the bindings or JSON codec.
+//! Opt-in host release measurements. Use parsed inputs except where the API itself takes JSON.
 
+#[path = "../../../tests/hotpath_batches.rs"]
+mod batches;
+#[path = "../../../tests/hotpath_corpus.rs"]
+mod inputs;
 #[path = "../../../tests/hotpath_meter.rs"]
 mod meter;
+#[path = "../../../tests/hotpath_replays.rs"]
+mod replays;
 
 use std::hint::black_box;
 
 use meter::{SAMPLES, bench};
 use persona_core::{entries, inbox, sidebar_chats, triage};
 use serde_json::{Value, json};
+
+#[cfg(feature = "chat-replay")]
+use persona_core as domain;
+#[cfg(feature = "chat-replay")]
+#[path = "../../../tests/hotpath_readers.rs"]
+mod readers;
+
+#[cfg(feature = "chat-replay")]
+#[test]
+#[ignore = "host-only release benchmark; see native/app-core/README.md"]
+fn reader_hotpaths() {
+    use persona_core::screen_input::PixelScroll;
+    readers::measure("rust", |project, input| project(input).unwrap());
+    if std::env::var_os("PERSONA_BENCH_COLD").is_some() {
+        return;
+    }
+    let bytes: Vec<_> = (0..256)
+        .map(|i| {
+            let mut record = [200, 1, 1, 2, (i % 4) as u8, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0];
+            record[8..12].copy_from_slice(&(i as f32 / 4.0).to_be_bytes());
+            record[12..].copy_from_slice(&(-(i as f32) / 8.0).to_be_bytes());
+            record
+        })
+        .collect();
+    let records: Vec<_> = bytes.iter().map(|b| PixelScroll::decode(b).unwrap()).collect();
+    for (r, mut b) in records.iter().zip(bytes.iter().copied()) {
+        b[5..8].fill(0);
+        assert_eq!(r.encode().unwrap(), b);
+    }
+    corpus("binary.decode256", &bytes, |b| PixelScroll::decode(b).unwrap());
+    corpus("binary.encode256", &records, |r| r.encode().unwrap());
+    let waits = [
+        (None, 0),
+        (Some(21_600_001), 0),
+        (Some(21_600_000), 0),
+        (Some(1), 0),
+        (Some(0), 0),
+        (Some(-1), 0),
+        (Some(-1), 1),
+        (Some(-1), 2),
+        (Some(-1), 3),
+    ];
+    corpus("scalar.wait9", &waits, |&(at, tried)| {
+        persona_core::due_groups::boundary_wait_ms(at, 0, tried)
+    });
+}
 
 const NOW: &str = "2026-01-01T12:00:00Z";
 
@@ -490,6 +542,345 @@ fn counts() {
     }
     assert_eq!(tokens.len(), 52);
     corpus("token_count.labels52", &tokens, |&(rounding, n)| rounding.count(n));
+}
+
+#[test]
+#[ignore = "host-only release benchmark; see native/app-core/README.md"]
+fn native_projection_hotpaths() {
+    use persona_core::star_prompt::{StarPromptEvent, StarPromptState};
+    use persona_core::{agent_names::Reader, injected, look_colors, navigation, reply_language, usage_windows};
+
+    assert!(!black_box(cfg!(debug_assertions)), "use --release");
+    println!("\ncase,n,mean_us,p50_us,p99_us,alloc_calls,requested_bytes");
+    let replies = inputs::replies();
+    let texts: Vec<_> = replies
+        .iter()
+        .map(|r| (r["text"].as_str().unwrap(), r["full_size"].as_u64().unwrap_or(0)))
+        .collect();
+    let languages: Vec<_> = texts[22..].iter().map(|&(s, n)| reply_language::detect(s, n)).collect();
+    assert_eq!(json!(languages), json!(["en", "en", "zh", "ja"]));
+    corpus("reply_language.replies26", &texts, |&(s, n)| {
+        reply_language::detect(s, n)
+    });
+
+    let crops = inputs::crops();
+    for (rgba, expected) in &crops {
+        assert_eq!(look_colors::project_json(rgba).unwrap(), json!(expected).to_string());
+    }
+    corpus("look_colors.png5", &crops[..5], |(rgba, _)| {
+        look_colors::seed(rgba).unwrap()
+    });
+    corpus("look_colors.crop128", &crops[5..], |(rgba, _)| {
+        look_colors::seed(rgba).unwrap()
+    });
+
+    let arrangements = inputs::sidebars();
+    let sidebars: Vec<navigation::Input> = arrangements
+        .iter()
+        .cloned()
+        .map(|r| serde_json::from_value(r).unwrap())
+        .collect();
+    let out = navigation::arrange_sidebar(&sidebars[5]);
+    assert_eq!(
+        (
+            out.visible_keys.len(),
+            out.shown.len() + out.more.len(),
+            out.sections.len()
+        ),
+        (84, 84, 13)
+    );
+    corpus("navigation.sidebars6", &sidebars, navigation::arrange_sidebar);
+    let aliases = inputs::aliases();
+    let mut keys: Vec<_> = aliases
+        .iter()
+        .flat_map(|a| a["pages"]["order"].as_array().unwrap())
+        .collect();
+    keys.extend(
+        arrangements[5]["catalog"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|page| &page["k"]),
+    );
+    let keys: Vec<_> = keys.iter().map(|k| k.as_str().unwrap()).collect();
+    assert_eq!(keys.len(), 137);
+    corpus("navigation.keys137", &keys, |key| navigation::canonical_page_key(key));
+
+    let usage: Vec<usage_windows::Input> = inputs::usage()
+        .into_iter()
+        .map(|r| serde_json::from_value(r).unwrap())
+        .collect();
+    let out = usage_windows::project(&usage[1]);
+    assert_eq!(out.visible.len(), 32);
+    assert_eq!(out.rows[0].windows, [0, 1, 3]);
+    corpus("usage_windows.accounts4+64", &usage, usage_windows::project);
+
+    let names: Vec<(Reader, Vec<String>)> = inputs::names()
+        .into_iter()
+        .map(|mut r| {
+            (
+                serde_json::from_value(r["reader"].take()).unwrap(),
+                serde_json::from_value(r["kinds"].take()).unwrap(),
+            )
+        })
+        .collect();
+    assert!(names.iter().all(|(_, kinds)| kinds.len() == 138));
+    corpus("agent_names.3x138", &names, |(reader, kinds)| reader.names(kinds));
+
+    let messages = inputs::messages();
+    let texts: Vec<_> = messages.iter().map(|r| r["text"].as_str().unwrap()).collect();
+    assert_eq!(
+        texts.iter().filter(|s| injected::parse(s).unwrap().is_some()).count(),
+        31
+    );
+    corpus("injected.messages146", &texts, |s| injected::parse(s).unwrap());
+
+    let steps: Vec<(StarPromptState, Option<StarPromptEvent>, i64)> = inputs::prompts()
+        .into_iter()
+        .map(|mut r| {
+            (
+                serde_json::from_value(r["state"].take()).unwrap(),
+                serde_json::from_value(r["event"].take()).unwrap(),
+                r["now"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(steps.len(), 141);
+    corpus("star_prompt.steps141", &steps, |&(state, event, now)| {
+        state.step(event, now).unwrap()
+    });
+}
+
+fn forwarding() {
+    use persona_core::{forward, injected};
+    let counts: Vec<_> = (1..=30).collect();
+    assert_eq!((forward::limit(1), forward::limit(30)), (Some(20_000), Some(2_000)));
+    corpus("forward.budgets30", &counts, |&count| forward::limit(count));
+
+    // The shared leading-context scanner is crate-private. Use its text-only consumer
+    // with a known notice at the end so a failure to consume the entire prefix is visible.
+    let reads = batches::reads();
+    let notice = inputs::messages()[0]["text"].as_str().unwrap().to_owned();
+    let prefixes: Vec<_> = reads
+        .iter()
+        .map(|r| format!("{}\n{notice}", r["message"].as_str().unwrap()))
+        .collect();
+    assert!(prefixes.iter().all(|s| injected::parse(s).unwrap().is_some()));
+    corpus("forward.prefix2", &prefixes, |s| injected::parse(s).unwrap());
+
+    // These two operations have no public typed entry. Include the production JSON codec.
+    let writes = batches::writes().iter().map(Value::to_string).collect::<Vec<_>>();
+    for (raw, count) in writes.iter().zip([1, 30]) {
+        let out = forward::project_json(raw).unwrap();
+        assert_eq!(out.matches("cut &lt;/persona-context>").count(), count);
+        assert_eq!(out.matches("</persona-context>").count(), count);
+    }
+    corpus("forward.write_json2", &writes, |s| forward::project_json(s).unwrap());
+    let reads: Vec<_> = reads.iter().map(Value::to_string).collect();
+    for (raw, groups) in reads.iter().zip([0, 6]) {
+        let out: Value = serde_json::from_str(&forward::project_json(raw).unwrap()).unwrap();
+        assert_eq!(out["rest"], "");
+        assert_eq!(out["groups"].as_array().unwrap().len(), groups);
+    }
+    corpus("forward.read_json2", &reads, |s| forward::project_json(s).unwrap());
+}
+
+fn relative_times() {
+    use persona_core::{state::utc_timestamp, time_rule};
+    let inputs = batches::times();
+    let times: Vec<_> = inputs
+        .iter()
+        .map(|r| {
+            (
+                r["at"].as_str().unwrap(),
+                r["now"].as_str().unwrap(),
+                serde_json::from_value(r["calendar"].clone()).unwrap(),
+            )
+        })
+        .collect();
+    corpus("time_rule.parse280", &times, |(at, now, _)| {
+        (utc_timestamp(at).unwrap(), utc_timestamp(now).unwrap())
+    });
+    corpus("time_rule.forms140", &times, |(at, now, calendar)| {
+        time_rule::classify(at, now, calendar).unwrap()
+    });
+}
+
+fn tool_arguments() {
+    use persona_core::input_clip::{Encoding, MAX_INPUT, clip};
+    for (name, encoding) in [("go", Encoding::Go), ("sdk", Encoding::Sdk)] {
+        let inputs = batches::arguments(name);
+        let docs: Vec<_> = inputs.iter().map(|r| r["json"].as_str().unwrap()).collect();
+        assert_eq!(clip(docs[0], encoding).unwrap(), docs[0]);
+        for (i, doc) in docs.iter().enumerate().skip(1) {
+            let out = clip(doc, encoding).unwrap();
+            assert!(out.len() <= MAX_INPUT && out.len() < doc.len());
+            assert_eq!(out.contains("zz_persona_clipped"), matches!(i, 2 | 3));
+        }
+        corpus(&format!("input_clip.{name}5"), &docs, |s| clip(s, encoding).unwrap());
+    }
+}
+
+fn filed_and_preferences() {
+    use persona_core::{pref_scope, todo_counts};
+    let lists: Vec<todo_counts::Input> = batches::filed()
+        .into_iter()
+        .map(|r| serde_json::from_value(r).unwrap())
+        .collect();
+    let out = todo_counts::project(&lists[1]).unwrap();
+    assert_eq!(out.in_progress(), 64);
+    assert_eq!(out.section(todo_counts::Section::NeedsYou), 64);
+    corpus("todo_counts.filed8", &lists[..1], |s| todo_counts::project(s).unwrap());
+    corpus("todo_counts.merge2x256", &lists[1..], |s| {
+        todo_counts::project(s).unwrap()
+    });
+
+    let requests = batches::preferences();
+    let singles: Vec<_> = requests[..9]
+        .iter()
+        .map(|r| {
+            (
+                r["enabled"].as_bool().unwrap(),
+                serde_json::from_value(r["preference"].clone()).unwrap(),
+            )
+        })
+        .collect();
+    corpus("pref_scope.resolve9", &singles, |(enabled, p)| {
+        pref_scope::resolve(*enabled, p).unwrap()
+    });
+    let lists: Vec<(bool, Vec<pref_scope::Preference>)> = requests[9..]
+        .iter()
+        .step_by(2)
+        .map(|r| {
+            (
+                r["enabled"].as_bool().unwrap(),
+                serde_json::from_value(r["preferences"].clone()).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        lists
+            .iter()
+            .map(|(on, p)| pref_scope::drift(*on, p).unwrap().len())
+            .sum::<usize>(),
+        32
+    );
+    corpus("pref_scope.reports32", &lists, |(on, p)| {
+        (
+            pref_scope::resolve_all(*on, p).unwrap(),
+            pref_scope::drift(*on, p).unwrap(),
+        )
+    });
+}
+
+#[test]
+#[ignore = "host-only release benchmark; see native/app-core/README.md"]
+fn message_and_list_hotpaths() {
+    use persona_core::file_types;
+    assert!(!black_box(cfg!(debug_assertions)), "use --release");
+    println!("\ncase,n,mean_us,p50_us,p99_us,alloc_calls,requested_bytes");
+    forwarding();
+    relative_times();
+    tool_arguments();
+    filed_and_preferences();
+    corpus("file_types.extensions12", &batches::EXTENSIONS, |s| {
+        file_types::script_or_stream_ext(s)
+    });
+    let probes = batches::probes();
+    for (bytes, mime) in &probes {
+        assert_eq!(json!(file_types::script_or_stream(bytes)), *mime);
+    }
+    corpus("file_types.probes12", &probes, |(bytes, _)| {
+        file_types::script_or_stream(bytes)
+    });
+}
+
+// The four snapshot readers only expose project_json. Use that production entry rather than
+// cloning their private logic for a benchmark. Keep setup and shape checks outside the clock.
+fn replay_json(
+    batches: impl IntoIterator<Item = (&'static str, Vec<Value>)>,
+    project: fn(&str) -> Result<String, &'static str>,
+    check: impl Fn(&[Value]),
+) {
+    for (name, batch) in batches {
+        let requests: Vec<_> = batch.iter().map(Value::to_string).collect();
+        let out: Vec<_> = requests
+            .iter()
+            .map(|r| serde_json::from_str(&project(r).unwrap()).unwrap())
+            .collect();
+        check(&out);
+        corpus(&format!("{name}.json"), &requests, |s| project(s).unwrap());
+    }
+}
+
+#[test]
+#[ignore = "host-only release benchmark; see native/app-core/README.md"]
+fn snapshot_hotpaths() {
+    use persona_core::{attention, graph_layout, minutes_wait, prompt_cache, rewind_edit};
+    assert!(!black_box(cfg!(debug_assertions)), "use --release");
+    println!("\ncase,n,mean_us,p50_us,p99_us,alloc_calls,requested_bytes");
+    replay_json(replays::rewind(), rewind_edit::project_json, |out| match out.len() {
+        36 => assert_eq!(out[0]["can_edit_in_place"], true),
+        26 => assert!(out.iter().any(|v| v["needs_stop"] == true)),
+        8 => assert_eq!(out[1]["composer_read_only"], true),
+        1 => {
+            assert_eq!(out[0]["visible_item_ids"].as_array().unwrap().len(), 512);
+            assert_eq!(out[0]["visible_feed_ids"].as_array().unwrap().len(), 97);
+            assert_eq!(out[0]["switchers"]["old-0#0"]["current_index"], 1);
+        }
+        _ => unreachable!(),
+    });
+    for ((name, batch), count) in replays::graphs().into_iter().zip([6, 97, 154, 90, 300]) {
+        replay_json([(name, batch)], graph_layout::project_json, |out| {
+            assert_eq!(out[0]["order"].as_array().unwrap().len(), count);
+            assert_eq!(out[0]["depth"].as_object().unwrap().len(), count);
+            match count {
+                97 => assert_eq!(out[0]["frames"].as_array().unwrap().len(), 3),
+                154 => assert_eq!(out[0]["folds"]["p1"], 24),
+                300 => assert_eq!(out[0]["edges"].as_array().unwrap().len(), 600),
+                _ => (),
+            }
+        });
+    }
+    replay_json(replays::minutes(), minutes_wait::project_json, |out| match out.len() {
+        10 => assert_eq!(out[3]["final_done"], 6312.5),
+        17 => assert_eq!(out[0]["total_minutes"], 105),
+        64 => {
+            assert_eq!(out[0]["done_minutes"], 1);
+            assert_eq!(out[1]["done_minutes"], 2);
+            assert_eq!(out[3], json!({"line":"checking"}));
+        }
+        _ => unreachable!(),
+    });
+    replay_json(replays::cache(), prompt_cache::project_json, |out| {
+        assert_eq!(
+            out.iter().filter(|v| v["expired"] == true).count(),
+            if out.len() == 6 { 5 } else { 48 }
+        );
+    });
+    #[cfg(feature = "agent-bots")]
+    for (name, batch) in replays::bots() {
+        use persona_core::agent_bots;
+        let requests: Vec<agent_bots::Input> = batch.into_iter().map(|r| serde_json::from_value(r).unwrap()).collect();
+        let first = json!(agent_bots::project(&requests[0]).unwrap());
+        match name {
+            "bots.preview" => assert_eq!(first["previewText"].as_str().unwrap().chars().count(), 201),
+            "bots.order256" => assert_eq!(first["needsYou"], 64),
+            "bots.chats201" => assert_eq!(first["chats"].as_array().unwrap().len(), 200),
+            _ => (),
+        }
+        corpus(name, &requests, |r| agent_bots::project(r).unwrap());
+    }
+    for ((name, batch), (total, more)) in replays::attention()
+        .into_iter()
+        .zip([(1, 0), (8, 0), (56, 0), (224, 204)])
+    {
+        let requests: Vec<attention::Input> = batch.into_iter().map(|r| serde_json::from_value(r).unwrap()).collect();
+        let first = json!(attention::project(&requests[0]).unwrap());
+        assert_eq!(first["needs_you"], total);
+        assert_eq!(first["more"], more);
+        corpus(name, &requests, |r| attention::project(r).unwrap());
+    }
 }
 
 #[test]

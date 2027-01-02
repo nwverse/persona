@@ -11,7 +11,6 @@ import (
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -30,15 +29,16 @@ type orcaHost struct {
 	procsAt           time.Time
 }
 
+type orcaProcessProbe struct{ *orcaHost }
 type orcaLocal struct{ *orcaHost }
 
-func newOrcaEngineHost(logf engineLog) host.Host {
+func newOrcaEngineHost(logf func(string, ...any)) host.Host {
 	return newOrcaHost(orcahost.Client(logf))
 }
 
 func newOrcaHost(client *orcahost.Runtime) *orcaHost {
 	h := &orcaHost{c: client, scan: orcaScan, inspectCloseShell: orcaCloseInspector().Inspect}
-	h.Host = orcahost.New(client, orcaLocal{h})
+	h.Host = orcahost.New(client, orcaProcessProbe{h}, orcaLocal{h})
 	return h
 }
 
@@ -75,19 +75,12 @@ var (
 	errBoxUnfenced                     = orcahost.ErrBoxUnfenced
 )
 
-func (orcaLocal) Foreground(pid int) bool { return termhost.OrcaCloseForeground(pid) }
-func (orcaLocal) ProcessCwd(ctx context.Context, pid int) string {
+func (orcaProcessProbe) Foreground(pid int) bool { return termhost.OrcaCloseForeground(pid) }
+func (orcaProcessProbe) ProcessCwd(ctx context.Context, pid int) string {
 	return termhost.OrcaCloseCwd(ctx, pid)
 }
 func (orcaLocal) PasteGap(text string) time.Duration { return orcaPasteGap(text) }
-func (orcaLocal) Refusal(code, message string, _ *orcawire.RefusalData) error {
-	// The historical node refusal stamps delivered=none on every host refusal; the typed builder keeps that wire
-	// shape. The incoming RefusalData.Delivered is overridden by that stamp, exactly as refusal did.
-	return orca.CodedError(code, message, struct {
-		Delivered string `json:"delivered"`
-	}{Delivered: "none"})
-}
-func (orcaLocal) Missing(err error) error { return orcaMissing(err) }
+func (orcaLocal) Missing(err error) error            { return orcaMissing(err) }
 
 func (h *orcaHost) agentWorktreeAt(ctx context.Context, path string) *orcahost.Worktree {
 	w, _ := h.AgentWorktreeAt(ctx, path) // status is best effort, removal checks the error
@@ -123,7 +116,7 @@ func (h *orcaHost) ProcessesIf(maxAge time.Duration, commitGuard func(func())) (
 // ShellName names a terminal's shell from its process (Orca's evidence fence): its argv[0], "-zsh" for a login
 // shell, else the user's shell, which Orca opens by default (as a start into a fresh Orca terminal assumes,
 // freshPaneShells); "" when neither is known.
-func (orcaLocal) ShellName(pid int) string {
+func (orcaProcessProbe) ShellName(pid int) string {
 	if pid > 0 {
 		if argv, err := processArgv(pid); err == nil && len(argv) > 0 && argv[0] != "" {
 			return argv[0]

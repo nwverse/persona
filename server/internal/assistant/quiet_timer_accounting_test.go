@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 func TestQuietTimerStopDrainsRegisteredCallback(t *testing.T) {
@@ -23,7 +25,7 @@ func TestQuietTimerStopDrainsRegisteredCallback(t *testing.T) {
 	st.block = true
 	st.mu.Unlock()
 
-	s.quietNotify(context.Background(), Todo{ID: "quiet-drain", Title: "Quiet callback", Origin: "conv1", Quiet: true}, "box", "done", "", "Verified", nil)
+	s.quietNotify(context.Background(), todobook.Todo{ID: "quiet-drain", Title: "Quiet callback", Origin: "conv1", Quiet: true}, "box", "done", "", "Verified", nil)
 	select {
 	case <-st.started:
 	case <-time.After(5 * time.Second):

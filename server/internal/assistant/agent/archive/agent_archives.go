@@ -232,14 +232,14 @@ func (svc *Owner) ListHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if changed {
-			svc.host.PublishList(m)
+			svc.host.PublishListAtArchiveMark(m)
 		}
-		for _, row := range svc.host.Visible(m, list) {
+		for _, row := range fleetinventory.WithoutBlockedBots(m, list, svc.agentDirs()) {
 			if ctx.Err() != nil {
 				return
 			}
 			if row.Archived && !row.Assistant && (!row.IsHidden() || r.URL.Query().Get("include_hidden") == "1") && !(ext && svc.host.ExtensionHides(ctx, spacework.RunSpace(row))) {
-				row.Manager = svc.host.Manager()
+				row.Manager = svc.managerID()
 				row.NativeArchive = svc.native.View(m, archiveread.SessionIDOf(row))
 				out = append(out, row)
 			}
@@ -332,7 +332,7 @@ func (svc *Owner) Set(ctx context.Context, mid, sid string, archived bool) (prot
 	} else {
 		row.SetArchiveSource(nil)
 	}
-	svc.host.PublishList(row.MachineID)
+	svc.host.PublishListAtArchiveMark(row.MachineID)
 	svc.host.RefreshDirectionTree(false)
 	return row, nil
 }
@@ -433,7 +433,7 @@ func (svc *Owner) RecordAt(ctx context.Context, s proto.Session, archived bool) 
 		svc.host.EndDepartedCodexQuestions(s.MachineID)
 		svc.host.MarkRead(ctx, s)
 		if !s.Assistant && s.Cwd != "" && s.Status == proto.StatusOffline {
-			svc.host.Reclaim(ctx, s.MachineID, snapshot.SessionID, s.Cwd)
+			svc.reclaimOnArchiveAsync(ctx, s.MachineID, snapshot.SessionID, s.Cwd)
 		}
 	}
 	return changedAt, nil

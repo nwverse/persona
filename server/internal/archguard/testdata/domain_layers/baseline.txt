@@ -27,14 +27,14 @@ internal/ai app-exported-record 6
 internal/ai app-named-primitive 1
 internal/apns app-exported-record 4
 internal/approval app-exported-record 2
-internal/assistant app-exported-record 23
+internal/assistant app-exported-record 18
 internal/assistant app-exported-record ConcernDirection #15068
 internal/assistant app-exported-record ConcernView #15068
 internal/assistant app-exported-record ConcernWord #15068
 internal/assistant app-exported-record InboxFeedback #4512
 internal/assistant app-exported-record InboxProgress #4512
 internal/assistant app-exported-record TaskFollow #15068
-internal/assistant app-lifecycle-write 8
+internal/assistant app-lifecycle-write 5
 internal/assistant app-named-primitive 14
 internal/assistant/agentnaming app-exported-record 1
 internal/assistant/agentwait app-exported-record 1
@@ -201,7 +201,7 @@ internal/netproxy app-exported-record 1
 internal/netshape app-exported-record 1
 internal/netshape app-named-primitive 1
 internal/node app-exported-record 3
-internal/node app-named-primitive 3
+internal/node app-named-primitive 1
 internal/node/agentexec/claude/desktop app-exported-record 5
 internal/node/agentexec/termhost/herdr/classic app-exported-record 3
 internal/node/assistant app-exported-record 1
@@ -211,6 +211,7 @@ internal/node/machineops/local app-exported-record 2
 internal/node/machineops/local/machinefile app-exported-record 1
 internal/node/machineops/probe app-exported-record 1
 internal/node/netdiag app-exported-record 2
+internal/node/sessionexec/startflow app-exported-record 1
 internal/node/subagentlife app-named-primitive 2
 internal/node/transcriptindex app-exported-record 1
 internal/node/workspace app-exported-record 1

@@ -742,239 +742,368 @@ struct ChatLines {
     static func transcriptItems(_ row: ChatRow) -> [Item] { row.items }
 
     func flatLines(_ blocks: [ChatBlock], live liveID: String?, streaming: Bool = false,
-                           following: ChatBlock? = nil) -> [ChatLine] {
+                   following: ChatBlock? = nil) -> [ChatLine] {
         var out: [ChatLine] = []
         for (blockIndex, block) in blocks.enumerated() {
             switch block {
             case .row(let r):
-                if case .backgroundFold(let item) = r {
-                    out.append(.backgroundFold(item))
-                    continue
-                }
-                if botmuxSession, botmuxMode == .decoded, case .assistant(let item) = r,
-                   BotmuxDisplay.hidesSentinel(item.text, role: item.role, mode: botmuxMode) { continue }
-                if !SubagentDelivery.isWake(r) { out.append(inputActivity(r, live: false)) }
-            case .turn(var t):
-                // Work a background task woke the agent for opens with that notice, where a message would be (a
-                // subagent's report that woke it is drawn under its call, so that one opens with the work).
-                var woke: Item?
-                let blockStart = out.count
-                if let first = t.ordered.first, case .notice(let n) = first, n.wake == true {
-                    if !SubagentDelivery.isWake(first) { out.append(.row(first)) }
-                    t.ordered.removeFirst()
-                    woke = n
-                }
-                let wokeAt = woke?.ts
-                var segments = Self.segments(t.ordered)
-                // Woken and at work with nothing of it here yet: its work line.
-                if segments.isEmpty, woke != nil, t.id == liveID { segments = [(nil, [])] }
-                for (k, original) in segments.enumerated() {
-                    var seg = original
-                    let replies = botmuxMode == .decoded ? BotmuxPresentation.replies(seg.rows) : []
-                    if botmuxMode == .decoded, botmuxSession || seg.user?.userInput?.botmux != nil || !replies.isEmpty {
-                        seg.rows.removeAll { row in
-                            guard case .assistant(let item) = row else { return false }
-                            return BotmuxDisplay.hidesSentinel(item.text, role: item.role, mode: botmuxMode)
-                        }
-                    }
-                    let firstLine = out.count
-                    let live = t.id == liveID && k == segments.count - 1
-                    // The work a wake opened is known by the wake: its line keeps its id from before its first step.
-                    let opening = k == 0 && seg.user == nil ? woke?.id : nil
-                    // Photos sent with the message (Claude inlines a pasted image path as an image block) sit above
-                    // its text, as they did while it was being sent — not in the agent's work.
-                    let photos = Self.photos(seg.rows)
-                    #if os(iOS)
-                    let inputLine = firstLine + (seg.user != nil && !photos.isEmpty ? 1 : 0)
-                    #endif
-                    if !photos.isEmpty {
-                        var line = ChatLine.userImages(id: "img-" + photos[0].id, items: photos)
-                        // A photo with no text is an input of its own; photos beside text stay before its divider.
-                        line.startsExchange = seg.user == nil
-                        out.append(line)
-                    }
-                    if let u = seg.user {
-                        out.append(inputActivity(u, live: live, replies: seg.rows,
-                                                 trailing: k == segments.count - 1 ? t.trailing : [],
-                                                 following: blocks.dropFirst(blockIndex + 1).first ?? following))
-                    }
-                    let processStart = out.count
-                    let anchor = seg.user?.id ?? opening ?? seg.rows.first?.id ?? t.id
-                    let needsAttention = latestReplyNeedsAttention && k == segments.count - 1
-                        && blockIndex == blocks.count - 1 && following == nil
-                    let holdsNarration = minimalReplies && live && !needsAttention
-                    let lastAnswer = live && (streaming || holdsNarration) ? nil : seg.rows.lastIndex(where: \.isAnswer)
-                    // Prefer the text row immediately preceding any trailing pages as `last` (so words+page keeps words
-                    // as `tail`, while a page-only answer leaves `last == nil` and uses `finalAnswerRows`, #41874).
-                    let last: Int?
-                    if let answerIndex = lastAnswer {
-                        if case .assistant = seg.rows[answerIndex] {
-                            last = answerIndex
-                        } else {
-                            var cursor = answerIndex
-                            while cursor > 0, case .page = seg.rows[cursor - 1] { cursor -= 1 }
-                            if cursor > 0, case .assistant = seg.rows[cursor - 1] {
-                                last = cursor - 1
-                            } else {
-                                last = nil
-                            }
-                        }
-                    } else {
-                        last = nil
-                    }
-                    var tail = last
-                    // An interrupted minimal reply keeps its narration in the trace too.
-                    if let index = last, (minimalReplies && !needsAttention) || isOpen("w-" + anchor, live: live) {
-                        let later = seg.rows.dropFirst(index + 1)
-                        if later.contains(where: isWorkAfterNarration),
-                           live || (k == segments.count - 1 && Self.interrupted(
-                               seg.rows, trailing: t.trailing, following: blocks.dropFirst(blockIndex + 1).first ?? following)) {
-                            tail = nil
-                        }
-                    }
-                    // The contiguous answer rows at the end of the segment (final text + trailing pages, or trailing
-                    // page-only answer). Earlier pages before tool work stay outside this range.
-                    let finalAnswerRows: ClosedRange<Int>?
-                    if let answerIndex = lastAnswer {
-                        if let tail {
-                            var start = tail
-                            if case .assistant(let tailItem) = seg.rows[tail] {
-                                while start > 0, case .page(let p) = seg.rows[start - 1],
-                                      p.role == tailItem.role, p.seq == tailItem.seq {
-                                    start -= 1
-                                }
-                            }
-                            finalAnswerRows = start...answerIndex
-                        } else if last == nil {
-                            var start = answerIndex
-                            while start > 0, case .page = seg.rows[start - 1] { start -= 1 }
-                            finalAnswerRows = start...answerIndex
-                        } else {
-                            finalAnswerRows = nil
-                        }
-                    } else {
-                        finalAnswerRows = nil
-                    }
-                    // Only an idle compaction with no later work belongs after the answer. A running turn's
-                    // latest narration is not its final answer, and tools can follow it before compaction.
-                    let idleCompaction = !live && lastAnswer.map { index in
-                        seg.rows.dropFirst(index + 1).allSatisfy { row in
-                            if case .notice(let item) = row { return item.compact != nil }
-                            return false
-                        }
-                    } == true
-                    let after = Set(seg.rows.indices.filter { n in
-                        guard idleCompaction, let l = lastAnswer, n > l, case .notice(let i) = seg.rows[n] else { return false }
-                        return i.compact != nil
-                    })
-                    let work = seg.rows.enumerated().filter { $0.offset != tail && !after.contains($0.offset) }.map(\.element)
-                    // An HTML page a reply shows is part of the answer, never folded into the work (super rule 2): one shown
-                    // on the way stands before the last words, one of the last words after them, as on Android.
-                    let pages = seg.rows.indices.filter { if case .page = seg.rows[$0] { true } else { false } }
-                    let words = last ?? seg.rows.endIndex
-                    let allItems = Self.workItems(work)
-                    let activity = activityLines(allItems)
-                    let items = activity.work
-                    let workIndex = out.count + (activity.workOffset ?? 0)
-                    var workBelowReply: ChatLine?
-                    out += activity.collaboration
-                    if !live, !items.isEmpty, items.allSatisfy(Self.isCompaction) {
-                        // Only compactions (/compact): dividers across the chat, no work line to open.
-                        let dividers = work.filter { if case .notice(let i) = $0 { i.compact != nil } else { false } }.map { ChatLine.row($0) }
-                        out.insert(contentsOf: dividers, at: workIndex)
-                    } else if items.contains(where: { !$0.isPlanResult }) || live || (!activity.collaboration.isEmpty && !childPlaces.isEmpty) {
-                        // The answer and an interrupt end the exchange too; an idle compaction after it does not.
-                        let ending = seg.rows.indices.filter { !after.contains($0) }.map { seg.rows[$0] }
-                            + (k == segments.count - 1 ? t.trailing : [])
-                        let line = ChatLine.work(id: "w-" + anchor, items: items, live: live,
-                                                 start: seg.user?.firstTS ?? (k == 0 ? wokeAt : nil) ?? seg.rows.first?.firstTS ?? t.startedAt,
-                                                 end: Self.workEnd(ending) ?? seg.rows.last?.lastTS)
-                        let hasFinalAnswer = tail != nil || (finalAnswerRows != nil && idleCompaction)
-                        if minimalReplies, !live, !needsAttention, hasFinalAnswer,
-                           ChatLines.apiError(tail.flatMap { seg.rows[$0].errorCandidate?.text }) == nil {
-                            workBelowReply = line
-                        } else {
-                            out.insert(line, at: workIndex)
-                        }
-                    }
-                    // Between the work and the answer: what the work looked at and out-of-band tool UI views. Its id
-                    // stays as items arrive so the row updates in place while the turn runs.
-                    out += Self.viewed("vi-" + anchor, allItems)
-                    out += Self.toolViews("tv-" + anchor, allItems)
-                    let tailItem = tail.flatMap { seg.rows[$0].answerItem }
-                    #if os(iOS)
-                    var answerLineIndices: [Int] = []
-                    #endif
-                    func appendPage(at rowIndex: Int) {
-                        var line = ChatLine.row(seg.rows[rowIndex])
-                        if let tailItem, case .page(let page) = seg.rows[rowIndex],
-                           page.role == tailItem.role, page.seq == tailItem.seq {
-                            line.pageOwnerID = tailItem.id
-                        }
-                        let outIndex = out.count
-                        out.append(line)
-                        #if os(iOS)
-                        if let finalAnswerRows, finalAnswerRows.contains(rowIndex) {
-                            answerLineIndices.append(outIndex)
-                        }
-                        #endif
-                    }
-                    for rowIndex in pages where rowIndex < words { appendPage(at: rowIndex) }
-                    if let tail {
-                        let outIndex = out.count
-                        out.append(.row(seg.rows[tail]))
-                        #if os(iOS)
-                        if let finalAnswerRows, finalAnswerRows.contains(tail) {
-                            answerLineIndices.append(outIndex)
-                        }
-                        #endif
-                    }
-                    for rowIndex in pages where rowIndex > words { appendPage(at: rowIndex) }
-                    #if os(iOS)
-                    if idleCompaction, let finalAnswerRows, !answerLineIndices.isEmpty,
-                       let input = seg.user?.userInput ?? photos.first {
-                        let answeredAt = seg.rows[finalAnswerRows].reversed().compactMap { $0.answerItem?.ts }.first
-                        if let receipt = ChatQuestionReadTarget(inputID: input.id, answeredAt: answeredAt) {
-                            out[inputLine].questionRead = receipt
-                            let span: ChatQuestionReadSpan? = answerLineIndices.count > 1
-                                ? ChatQuestionReadSpan(firstID: out[answerLineIndices[0]].id,
-                                                       lastID: out[answerLineIndices[answerLineIndices.count - 1]].id)
-                                : nil
-                            for outIndex in answerLineIndices {
-                                out[outIndex].questionRead = receipt
-                                out[outIndex].questionReadSpan = span
-                            }
-                        }
-                    }
-                    #endif
-                    if let finalAnswer = tail ?? (idleCompaction ? lastAnswer : nil),
-                       includeTurnChanges, processLayout?.shows(.turnChanges) != false, !live, idleCompaction,
-                       seg.user != nil || seg.rows.first?.userInput != nil,
-                       !(k == segments.count - 1 && !t.trailing.isEmpty),
-                       let answer = seg.rows[finalAnswer].answerItem,
-                       ChatLines.apiError(tail.flatMap { seg.rows[$0].errorCandidate?.text }) == nil,
-                       let changes = TurnChanges.of(items, cwd: turnChangesCwd) {
-                        let id = "tc-" + (seg.user?.id ?? seg.rows.first?.userInput?.id ?? answer.id)
-                        out.append(.turnChanges(id: id, changes: changes))
-                    }
-                    if let workBelowReply { out.append(workBelowReply) }
-                    if processLayout != nil || (phoneProcess && workBelowReply != nil) {
-                        for index in processStart..<out.count { out[index].processExchange = anchor }
-                    }
-                    // Match the web: the model's final words precede the messages actually sent to Lark.
-                    out += replies.filter { !BotmuxDisplay.hidesSentinel($0.text, role: $0.role, mode: botmuxMode) }
-                        .map { .row(.assistant($0)) }
-                    out += after.sorted().map { .row(seg.rows[$0]) }
-                    if opening != nil, out.count > firstLine {
-                        // A wake opens where a message would be, whether its notice is drawn or only its work/reply is.
-                        out[firstLine].startsExchange = true
-                    }
-                }
-                out += t.trailing.map { .row($0) }
-                Self.markExchanges(t, woke: woke, in: &out, from: blockStart)
+                appendRowBlock(r, to: &out)
+            case .turn(let t):
+                appendTurnBlock(t, blockIndex: blockIndex, blocks: blocks, live: liveID,
+                                streaming: streaming, following: following, to: &out)
             }
         }
         return Self.foldRecaps(Self.foldAPIErrors(out))
+    }
+
+    @inline(never) private func appendRowBlock(_ r: ChatRow, to out: inout [ChatLine]) {
+        if case .backgroundFold(let item) = r {
+            out.append(.backgroundFold(item))
+            return
+        }
+        if botmuxSession, botmuxMode == .decoded, case .assistant(let item) = r,
+           BotmuxDisplay.hidesSentinel(item.text, role: item.role, mode: botmuxMode) { return }
+        if !SubagentDelivery.isWake(r) { out.append(inputActivity(r, live: false)) }
+    }
+
+    @inline(never) private func appendTurnBlock(
+        _ originalTurn: Turn,
+        blockIndex: Int,
+        blocks: [ChatBlock],
+        live liveID: String?,
+        streaming: Bool,
+        following: ChatBlock?,
+        to out: inout [ChatLine]
+    ) {
+        var t = originalTurn
+        // Work a background task woke the agent for opens with that notice, where a message would be (a
+        // subagent's report that woke it is drawn under its call, so that one opens with the work).
+        var woke: Item?
+        let blockStart = out.count
+        if let first = t.ordered.first, case .notice(let n) = first, n.wake == true {
+            if !SubagentDelivery.isWake(first) { out.append(.row(first)) }
+            t.ordered.removeFirst()
+            woke = n
+        }
+        let wokeAt = woke?.ts
+        var segments = Self.segments(t.ordered)
+        // Woken and at work with nothing of it here yet: its work line.
+        if segments.isEmpty, woke != nil, t.id == liveID { segments = [(nil, [])] }
+        let nextBlock = blocks.dropFirst(blockIndex + 1).first ?? following
+        let isLastBlock = blockIndex == blocks.count - 1 && following == nil
+        for (k, original) in segments.enumerated() {
+            appendTurnSegment(
+                original,
+                index: k,
+                segmentCount: segments.count,
+                turn: t,
+                woke: woke,
+                wokeAt: wokeAt,
+                nextBlock: nextBlock,
+                isLastBlock: isLastBlock,
+                liveID: liveID,
+                streaming: streaming,
+                to: &out
+            )
+        }
+        out += t.trailing.map { .row($0) }
+        Self.markExchanges(t, woke: woke, in: &out, from: blockStart)
+    }
+
+    private struct SegmentAnswerLayout {
+        var lastAnswer: Int?
+        var last: Int?
+        var tail: Int?
+        var finalAnswerRows: ClosedRange<Int>?
+        var idleCompaction: Bool
+        var after: Set<Int>
+    }
+
+    @inline(never) private func resolveSegmentAnswers(
+        rows: [ChatRow],
+        anchor: String,
+        live: Bool,
+        streaming: Bool,
+        needsAttention: Bool,
+        isLastSegment: Bool,
+        trailing: [ChatRow],
+        nextBlock: ChatBlock?
+    ) -> SegmentAnswerLayout {
+        let holdsNarration = minimalReplies && live && !needsAttention
+        let lastAnswer = live && (streaming || holdsNarration) ? nil : rows.lastIndex(where: \.isAnswer)
+        // Prefer the text row immediately preceding any trailing pages as `last` (so words+page keeps words
+        // as `tail`, while a page-only answer leaves `last == nil` and uses `finalAnswerRows`, #41874).
+        let last: Int?
+        if let answerIndex = lastAnswer {
+            if case .assistant = rows[answerIndex] {
+                last = answerIndex
+            } else {
+                var cursor = answerIndex
+                while cursor > 0, case .page = rows[cursor - 1] { cursor -= 1 }
+                if cursor > 0, case .assistant = rows[cursor - 1] {
+                    last = cursor - 1
+                } else {
+                    last = nil
+                }
+            }
+        } else {
+            last = nil
+        }
+        var tail = last
+        // An interrupted minimal reply keeps its narration in the trace too.
+        if let index = last, (minimalReplies && !needsAttention) || isOpen("w-" + anchor, live: live) {
+            let later = rows.dropFirst(index + 1)
+            if later.contains(where: isWorkAfterNarration),
+               live || (isLastSegment && Self.interrupted(rows, trailing: trailing, following: nextBlock)) {
+                tail = nil
+            }
+        }
+        // The contiguous answer rows at the end of the segment (final text + trailing pages, or trailing
+        // page-only answer). Earlier pages before tool work stay outside this range.
+        let finalAnswerRows: ClosedRange<Int>?
+        if let answerIndex = lastAnswer {
+            if let tail {
+                var start = tail
+                if case .assistant(let tailItem) = rows[tail] {
+                    while start > 0, case .page(let p) = rows[start - 1],
+                          p.role == tailItem.role, p.seq == tailItem.seq {
+                        start -= 1
+                    }
+                }
+                finalAnswerRows = start...answerIndex
+            } else if last == nil {
+                var start = answerIndex
+                while start > 0, case .page = rows[start - 1] { start -= 1 }
+                finalAnswerRows = start...answerIndex
+            } else {
+                finalAnswerRows = nil
+            }
+        } else {
+            finalAnswerRows = nil
+        }
+        // Only an idle compaction with no later work belongs after the answer. A running turn's
+        // latest narration is not its final answer, and tools can follow it before compaction.
+        let idleCompaction = !live && lastAnswer.map { index in
+            rows.dropFirst(index + 1).allSatisfy { row in
+                if case .notice(let item) = row { return item.compact != nil }
+                return false
+            }
+        } == true
+        let after = Set(rows.indices.filter { n in
+            guard idleCompaction, let l = lastAnswer, n > l, case .notice(let i) = rows[n] else { return false }
+            return i.compact != nil
+        })
+        return SegmentAnswerLayout(lastAnswer: lastAnswer, last: last, tail: tail,
+                                   finalAnswerRows: finalAnswerRows, idleCompaction: idleCompaction, after: after)
+    }
+
+    @inline(never) private func appendSegmentWork(
+        seg: (user: ChatRow?, rows: [ChatRow]),
+        index k: Int,
+        isLastSegment: Bool,
+        turn: Turn,
+        wokeAt: Date?,
+        anchor: String,
+        live: Bool,
+        needsAttention: Bool,
+        layout: SegmentAnswerLayout,
+        to out: inout [ChatLine]
+    ) -> (items: [WorkItem], workBelowReply: ChatLine?) {
+        let work = seg.rows.enumerated().filter { $0.offset != layout.tail && !layout.after.contains($0.offset) }.map(\.element)
+        let allItems = Self.workItems(work)
+        let activity = activityLines(allItems)
+        let items = activity.work
+        let workIndex = out.count + (activity.workOffset ?? 0)
+        var workBelowReply: ChatLine?
+        out += activity.collaboration
+        if !live, !items.isEmpty, items.allSatisfy(Self.isCompaction) {
+            // Only compactions (/compact): dividers across the chat, no work line to open.
+            let dividers = work.filter { if case .notice(let i) = $0 { i.compact != nil } else { false } }.map { ChatLine.row($0) }
+            out.insert(contentsOf: dividers, at: workIndex)
+        } else if items.contains(where: { !$0.isPlanResult }) || live || (!activity.collaboration.isEmpty && !childPlaces.isEmpty) {
+            // The answer and an interrupt end the exchange too; an idle compaction after it does not.
+            let ending = seg.rows.indices.filter { !layout.after.contains($0) }.map { seg.rows[$0] }
+                + (isLastSegment ? turn.trailing : [])
+            let line = ChatLine.work(id: "w-" + anchor, items: items, live: live,
+                                     start: seg.user?.firstTS ?? (k == 0 ? wokeAt : nil) ?? seg.rows.first?.firstTS ?? turn.startedAt,
+                                     end: Self.workEnd(ending) ?? seg.rows.last?.lastTS)
+            let hasFinalAnswer = layout.tail != nil || (layout.finalAnswerRows != nil && layout.idleCompaction)
+            if minimalReplies, !live, !needsAttention, hasFinalAnswer,
+               ChatLines.apiError(layout.tail.flatMap { seg.rows[$0].errorCandidate?.text }) == nil {
+                workBelowReply = line
+            } else {
+                out.insert(line, at: workIndex)
+            }
+        }
+        // Between the work and the answer: what the work looked at and out-of-band tool UI views. Its id
+        // stays as items arrive so the row updates in place while the turn runs.
+        out += Self.viewed("vi-" + anchor, allItems)
+        out += Self.toolViews("tv-" + anchor, allItems)
+        return (items, workBelowReply)
+    }
+
+    @inline(never) private func appendSegmentAnswers(
+        seg: (user: ChatRow?, rows: [ChatRow]),
+        photos: [Item],
+        inputLine: Int,
+        isLastSegment: Bool,
+        trailing: [ChatRow],
+        live: Bool,
+        items: [WorkItem],
+        layout: SegmentAnswerLayout,
+        to out: inout [ChatLine]
+    ) {
+        // An HTML page a reply shows is part of the answer, never folded into the work (super rule 2): one shown
+        // on the way stands before the last words, one of the last words after them, as on Android.
+        let pages = seg.rows.indices.filter { if case .page = seg.rows[$0] { true } else { false } }
+        let words = layout.last ?? seg.rows.endIndex
+        let tailItem = layout.tail.flatMap { seg.rows[$0].answerItem }
+        #if os(iOS)
+        var answerLineIndices: [Int] = []
+        #endif
+        func appendPage(at rowIndex: Int) {
+            var line = ChatLine.row(seg.rows[rowIndex])
+            if let tailItem, case .page(let page) = seg.rows[rowIndex],
+               page.role == tailItem.role, page.seq == tailItem.seq {
+                line.pageOwnerID = tailItem.id
+            }
+            let outIndex = out.count
+            out.append(line)
+            #if os(iOS)
+            if let finalAnswerRows = layout.finalAnswerRows, finalAnswerRows.contains(rowIndex) {
+                answerLineIndices.append(outIndex)
+            }
+            #endif
+        }
+        for rowIndex in pages where rowIndex < words { appendPage(at: rowIndex) }
+        if let tail = layout.tail {
+            let outIndex = out.count
+            out.append(.row(seg.rows[tail]))
+            #if os(iOS)
+            if let finalAnswerRows = layout.finalAnswerRows, finalAnswerRows.contains(tail) {
+                answerLineIndices.append(outIndex)
+            }
+            #endif
+        }
+        for rowIndex in pages where rowIndex > words { appendPage(at: rowIndex) }
+        #if os(iOS)
+        if layout.idleCompaction, let finalAnswerRows = layout.finalAnswerRows, !answerLineIndices.isEmpty,
+           let input = seg.user?.userInput ?? photos.first {
+            let answeredAt = seg.rows[finalAnswerRows].reversed().compactMap { $0.answerItem?.ts }.first
+            if let receipt = ChatQuestionReadTarget(inputID: input.id, answeredAt: answeredAt) {
+                out[inputLine].questionRead = receipt
+                let span: ChatQuestionReadSpan? = answerLineIndices.count > 1
+                    ? ChatQuestionReadSpan(firstID: out[answerLineIndices[0]].id,
+                                           lastID: out[answerLineIndices[answerLineIndices.count - 1]].id)
+                    : nil
+                for outIndex in answerLineIndices {
+                    out[outIndex].questionRead = receipt
+                    out[outIndex].questionReadSpan = span
+                }
+            }
+        }
+        #endif
+        if let finalAnswer = layout.tail ?? (layout.idleCompaction ? layout.lastAnswer : nil),
+           includeTurnChanges, processLayout?.shows(.turnChanges) != false, !live, layout.idleCompaction,
+           seg.user != nil || seg.rows.first?.userInput != nil,
+           !(isLastSegment && !trailing.isEmpty),
+           let answer = seg.rows[finalAnswer].answerItem,
+           ChatLines.apiError(layout.tail.flatMap { seg.rows[$0].errorCandidate?.text }) == nil,
+           let changes = TurnChanges.of(items, cwd: turnChangesCwd) {
+            let id = "tc-" + (seg.user?.id ?? seg.rows.first?.userInput?.id ?? answer.id)
+            out.append(.turnChanges(id: id, changes: changes))
+        }
+    }
+
+    @inline(never) private func appendTurnSegment(
+        _ original: (user: ChatRow?, rows: [ChatRow]),
+        index k: Int,
+        segmentCount: Int,
+        turn t: Turn,
+        woke: Item?,
+        wokeAt: Date?,
+        nextBlock: ChatBlock?,
+        isLastBlock: Bool,
+        liveID: String?,
+        streaming: Bool,
+        to out: inout [ChatLine]
+    ) {
+        var seg = original
+        let replies = botmuxMode == .decoded ? BotmuxPresentation.replies(seg.rows) : []
+        if botmuxMode == .decoded, botmuxSession || seg.user?.userInput?.botmux != nil || !replies.isEmpty {
+            seg.rows.removeAll { row in
+                guard case .assistant(let item) = row else { return false }
+                return BotmuxDisplay.hidesSentinel(item.text, role: item.role, mode: botmuxMode)
+            }
+        }
+        let firstLine = out.count
+        let isLastSegment = k == segmentCount - 1
+        let live = t.id == liveID && isLastSegment
+        // The work a wake opened is known by the wake: its line keeps its id from before its first step.
+        let opening = k == 0 && seg.user == nil ? woke?.id : nil
+        // Photos sent with the message (Claude inlines a pasted image path as an image block) sit above
+        // its text, as they did while it was being sent — not in the agent's work.
+        let photos = Self.photos(seg.rows)
+        let inputLine = firstLine + (seg.user != nil && !photos.isEmpty ? 1 : 0)
+        if !photos.isEmpty {
+            var line = ChatLine.userImages(id: "img-" + photos[0].id, items: photos)
+            // A photo with no text is an input of its own; photos beside text stay before its divider.
+            line.startsExchange = seg.user == nil
+            out.append(line)
+        }
+        if let u = seg.user {
+            out.append(inputActivity(u, live: live, replies: seg.rows,
+                                     trailing: isLastSegment ? t.trailing : [],
+                                     following: nextBlock))
+        }
+        let processStart = out.count
+        let anchor = seg.user?.id ?? opening ?? seg.rows.first?.id ?? t.id
+        let needsAttention = latestReplyNeedsAttention && isLastSegment && isLastBlock
+        let layout = resolveSegmentAnswers(
+            rows: seg.rows,
+            anchor: anchor,
+            live: live,
+            streaming: streaming,
+            needsAttention: needsAttention,
+            isLastSegment: isLastSegment,
+            trailing: t.trailing,
+            nextBlock: nextBlock
+        )
+        let (items, workBelowReply) = appendSegmentWork(
+            seg: seg,
+            index: k,
+            isLastSegment: isLastSegment,
+            turn: t,
+            wokeAt: wokeAt,
+            anchor: anchor,
+            live: live,
+            needsAttention: needsAttention,
+            layout: layout,
+            to: &out
+        )
+        appendSegmentAnswers(
+            seg: seg,
+            photos: photos,
+            inputLine: inputLine,
+            isLastSegment: isLastSegment,
+            trailing: t.trailing,
+            live: live,
+            items: items,
+            layout: layout,
+            to: &out
+        )
+        if let workBelowReply { out.append(workBelowReply) }
+        if processLayout != nil || (phoneProcess && workBelowReply != nil) {
+            for index in processStart..<out.count { out[index].processExchange = anchor }
+        }
+        // Match the web: the model's final words precede the messages actually sent to Lark.
+        out += replies.filter { !BotmuxDisplay.hidesSentinel($0.text, role: $0.role, mode: botmuxMode) }
+            .map { .row(.assistant($0)) }
+        out += layout.after.sorted().map { .row(seg.rows[$0]) }
+        if opening != nil, out.count > firstLine {
+            // A wake opens where a message would be, whether its notice is drawn or only its work/reply is.
+            out[firstLine].startsExchange = true
+        }
     }
 
     /// Where a finished work line's time stops (#5119): the latest thing its exchange recorded, the answer included,

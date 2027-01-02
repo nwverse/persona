@@ -4,7 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"slices"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/askround/askroundwire"
+	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/toolnodewait"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -12,8 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
-	"slices"
-	"time"
 )
 
 func CheckReservedWebBundleSessions(ids ...string) error {
@@ -360,12 +362,12 @@ func (s *Component) LogicalPublishInteraction(ctx context.Context, ix proto.Inte
 	}
 	sameOccurrence := func(other proto.Interaction) bool {
 		// Legacy zero-time non-resumable duplicates retain ID-only joining.
-		return (!ix.Detachable && ix.CreatedAt.IsZero()) || askround.SameOccurrence(ix, other) || sameOwnerOperation(other)
+		return (!ix.Detachable && ix.CreatedAt.IsZero()) || commandgate.SameOccurrence(ix, other) || sameOwnerOperation(other)
 	}
 	liveIX, liveLocal, liveGraceEnded, live := s.supervision.FleetInteraction(ix.ID)
 	if live {
 		if liveLocal || !sameOccurrence(liveIX) {
-			return false, fmt.Errorf("%w: %s", askround.ErrInteractionIDReused, ix.ID)
+			return false, fmt.Errorf("%w: %s", askroundwire.ErrInteractionIDReused, ix.ID)
 		}
 		if liveGraceEnded {
 			return false, nil
@@ -404,7 +406,7 @@ func (s *Component) LogicalPublishInteraction(ctx context.Context, ix proto.Inte
 		// only a replay of the same pending occurrence is restart restoration.
 		fresh = record == nil || (record.Status != "pending" && !sameOccurrence(record.Interaction))
 		if record != nil && record.Status == "pending" && !sameOccurrence(record.Interaction) {
-			return fmt.Errorf("%w: %s", askround.ErrInteractionIDReused, ix.ID)
+			return fmt.Errorf("%w: %s", askroundwire.ErrInteractionIDReused, ix.ID)
 		}
 		if ix.Kind == proto.IxElicitation && !s.supervision.ElicitationReachable(ix) {
 			if live {
@@ -422,7 +424,7 @@ func (s *Component) LogicalPublishInteraction(ctx context.Context, ix proto.Inte
 					return err
 				}
 				if !matched {
-					return fmt.Errorf("%w: %s", askround.ErrInteractionIDReused, ix.ID)
+					return fmt.Errorf("%w: %s", askroundwire.ErrInteractionIDReused, ix.ID)
 				}
 			}
 			return nil
@@ -444,7 +446,7 @@ func (s *Component) LogicalPublishInteraction(ctx context.Context, ix proto.Inte
 			return err
 		}
 		if record == nil || !sameOccurrence(record.Interaction) {
-			return fmt.Errorf("%w: %s", askround.ErrInteractionIDReused, ix.ID)
+			return fmt.Errorf("%w: %s", askroundwire.ErrInteractionIDReused, ix.ID)
 		}
 		return nil
 	}()

@@ -67,7 +67,7 @@ func (n *Node) launcherGateway(ctx context.Context, launcher string) (base, key,
 // The transcript cache and launcher command both belong to the connection.
 func (n *Node) assistantFallbackFit(ctx context.Context, id, launcher string, list proto.LauncherModels, attempt *nodeassistant.Attempt) assistantrecovery.Fit {
 	m := n.metaOf(id)
-	fit, err := attempt.FallbackFit(n.home, list, m.contextTokens, m.contextWindow, func() ([]byte, error) {
+	fit, err := attempt.FallbackFit(n.home, list, m.Tail().ContextTokens, m.Tail().ContextWindow, func() ([]byte, error) {
 		return codexDebugModels(ctx, n, launcher)
 	})
 	if err != nil {

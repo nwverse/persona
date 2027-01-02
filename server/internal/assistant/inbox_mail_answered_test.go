@@ -66,7 +66,7 @@ func TestInboxMailSeenOnlyKeepsReadElsewhere(t *testing.T) {
 func TestInboxMailAnsweredButHandledStays(t *testing.T) {
 	h, it := offPageHub(t, record.TierAction, time.Now().Add(-time.Hour))
 	h.Service.inbox.Hold()
-	it.Handling = &InboxHandling{State: record.HandlingWaiting}
+	it.Handling = &assistantwire.InboxHandling{State: record.HandlingWaiting}
 	h.Service.inbox.Release()
 	h.markMail(true, true)
 	h.collectInbox(context.Background(), roundFull)

@@ -1068,6 +1068,7 @@ func TestCCPluginPermissionIdleAbandonmentCancelsCard(t *testing.T) {
 // Replacing an already-published clq_ fallback card withdraws clq_ strictly before publishing the plugin's
 // ix_ card, and handing back (dismissing) the plugin's AskUserQuestion prevents clq_ from resurrecting.
 func TestCCPluginAskWithdrawsPublishedCLQBeforePublishAndDismissDoesNotResurrect(t *testing.T) {
+	var listed string
 	n, f, home := herdrNode(t)
 	noPaneEnv(t)
 	t.Cleanup(func() { <-n.notifySessionsSoon() })
@@ -1124,8 +1125,8 @@ func TestCCPluginAskWithdrawsPublishedCLQBeforePublishAndDismissDoesNotResurrect
 	c := pluginSocket(t, n)
 
 	// 1. Before plugin interception, syncCodexCards publishes the clq_ fallback card.
-	n.syncCodexCards(context.Background())
-	if !n.cx.hasOutsideAsk(sidA) {
+	n.codexQuestions().Publish(context.Background())
+	if !n.questionBook.HasOutsideAsk(sidA) {
 		t.Fatal("expected clq_ fallback card to be published before plugin permission arrives")
 	}
 
@@ -1154,8 +1155,8 @@ func TestCCPluginAskWithdrawsPublishedCLQBeforePublishAndDismissDoesNotResurrect
 	}
 
 	// 3. Subsequent syncCodexCards must NOT resurrect clq_ while the handed-back question is still open.
-	n.syncCodexCards(context.Background())
-	if n.cx.hasOutsideAsk(sidA) || n.cx.sent != "" {
-		t.Fatalf("handed-back plugin AskUserQuestion resurrected clq_ card: hasOutsideAsk=%v sent=%q", n.cx.hasOutsideAsk(sidA), n.cx.sent)
+	listed, _ = n.codexQuestions().Publish(context.Background())
+	if n.questionBook.HasOutsideAsk(sidA) || listed != "" {
+		t.Fatalf("handed-back plugin AskUserQuestion resurrected clq_ card: hasOutsideAsk=%v sent=%q", n.questionBook.HasOutsideAsk(sidA), listed)
 	}
 }

@@ -39,15 +39,29 @@ func (s *Service) Durable() *approvaldurable.Component {
 	if c := s.durables.Load(); c != nil {
 		return c
 	}
-	s.durables.CompareAndSwap(nil, approvaldurable.New(approvaldurableHost{
-		Base:                  s,
-		approvalBindings:      approvalBindings{s: s},
-		approvalSettingsHooks: s,
-		preparedLiveCards:     &s.fleet.cards,
-		strictEndRecorder:     s,
-		resolvedTeller:        s,
-		s:                     s,
-	}))
+	bindings := approvalBindings{s: s}
+	s.durables.CompareAndSwap(nil, approvaldurable.New(
+		approvaldurableHost{Base: s, approvalSettingsHooks: s, strictEndRecorder: s, s: s},
+		approvaldurable.WithCollaborators(
+			func() approvaldurable.SourceExecutor { return s.externalSources() },
+			func() approvaldurable.MessageExecutor {
+				return approvaldurable.NewMessageExecutor(messageSendPortFor(s), func() approvaldurable.DiscardRecorder {
+					return s.outboundComposers()
+				})
+			},
+			&s.fleet.cards,
+			bindings.Journal,
+			func() approvaldurable.HubSettingBridge {
+				if bridge, ok := s.hub.(hubPreparedBridge); ok {
+					return hubSettingBridgeAdapter{bridge: bridge}
+				}
+				return nil
+			},
+			s.TellResolved,
+			func() time.Duration { return approvalWaitingWindow },
+			bindings.HistoryTimeout,
+		),
+	))
 	return s.durables.Load()
 }
 
@@ -115,7 +129,7 @@ func messageSendPortFor(s *Service) messageSendPort {
 }
 
 // approvalBindings supplies the journal steps/port pair and the adjustable
-// history timeout shared by the Host and the resolve/replay ports.
+// history timeout shared by the resolve/replay ports.
 type approvalBindings struct{ s *Service }
 
 func (b approvalBindings) Journal() (approvaldurable.JournalSteps, approvaldurable.JournalPort) {
@@ -124,34 +138,22 @@ func (b approvalBindings) Journal() (approvaldurable.JournalSteps, approvaldurab
 
 func (b approvalBindings) HistoryTimeout() time.Duration { return historyTimeout }
 
-// The host takes the Service's real settings hooks and history/end writes and
-// the card book's live timestamps as embedded narrow capabilities; the hub
-// bridge and the lazy executors below stay root-owned.
+// The host takes the Service's real settings hooks and strict history-end writes
+// as embedded narrow capabilities; independent collaborators are wired in Durable.
 type approvalSettingsHooks interface {
 	BatchSettingsHooks(call assistantwire.ToolCall) settings.BatchHooks
-}
-
-type preparedLiveCards interface {
-	LivePreparedCreatedAt(id string) (time.Time, bool)
 }
 
 type strictEndRecorder interface {
 	RecordEndOccurrenceStrictBy(ix proto.Interaction, status, by string, kept *proto.Resolution) error
 }
 
-type resolvedTeller interface {
-	TellResolved(done assistantwire.FleetResolved)
-}
-
-// approvaldurableHost is the durable approvals' Host. It embeds the shared
-// journal bindings and only the narrow capabilities the component asks for.
+// approvaldurableHost is the durable approvals' Host. It embeds only the narrow
+// root capabilities the component asks for.
 type approvaldurableHost struct {
 	platform.Base
-	approvalBindings
 	approvalSettingsHooks
-	preparedLiveCards
 	strictEndRecorder
-	resolvedTeller
 	s *Service
 }
 
@@ -164,12 +166,16 @@ type hubPreparedBridge interface {
 	discardPreparedHub(ctx context.Context, interactionID, status string)
 }
 
-func (h approvaldurableHost) ApplyHubSetting(ctx context.Context, interactionID string, r proto.Resolution) (string, error) {
-	bridge, ok := h.s.hub.(hubPreparedBridge)
-	if !ok {
-		return "", fmt.Errorf("%w: hub prepared approval bridge is unavailable", approvalops.ErrNotApplied)
-	}
-	return bridge.applyPreparedHub(ctx, interactionID, r)
+type hubSettingBridgeAdapter struct {
+	bridge hubPreparedBridge
+}
+
+func (a hubSettingBridgeAdapter) ApplyHubSetting(ctx context.Context, interactionID string, r proto.Resolution) (string, error) {
+	return a.bridge.applyPreparedHub(ctx, interactionID, r)
+}
+
+func (a hubSettingBridgeAdapter) DiscardHubSetting(ctx context.Context, interactionID, status string) {
+	a.bridge.discardPreparedHub(ctx, interactionID, status)
 }
 
 func (h approvaldurableHost) PrepareOwnSetting(ctx context.Context, call assistantwire.ToolCall, action, key string, value json.RawMessage, lang string) (string, string, func(context.Context) (string, error), error) {
@@ -200,24 +206,6 @@ func (h approvaldurableHost) PrepareOwnSetting(ctx context.Context, call assista
 	return proposal, digest, fresh.apply, nil
 }
 
-func (h approvaldurableHost) ApprovalWaitingWindow() time.Duration { return approvalWaitingWindow }
-
-func (h approvaldurableHost) DiscardHubSetting(ctx context.Context, interactionID, status string) {
-	if bridge, ok := h.s.hub.(hubPreparedBridge); ok {
-		bridge.discardPreparedHub(ctx, interactionID, status)
-	}
-}
-
-func (h approvaldurableHost) Messages() approvaldurable.MessageExecutor {
-	return approvaldurable.NewMessageExecutor(messageSendPortFor(h.s), func() approvaldurable.DiscardRecorder {
-		return h.s.outboundComposers()
-	})
-}
-
-func (h approvaldurableHost) Sources() approvaldurable.SourceExecutor {
-	return h.s.externalSources()
-}
-
 // SaveBinding decodes the repository binding metadata and persists it. The
 // component turns a duplicate into ErrStale.
 func (h approvaldurableHost) SaveBinding(ctx context.Context, meta json.RawMessage) (string, bool, error) {
@@ -239,11 +227,6 @@ func (h approvaldurableHost) SaveBinding(ctx context.Context, meta json.RawMessa
 		RepoID repository.RepositoryID `json:"repo_id"`
 	}{saved.view(), repository.RepositoryID(saved.ID)})
 	return string(out), false, err
-}
-
-func (h approvaldurableHost) HubKeepsSettings() bool {
-	_, ok := h.s.hub.(hubPreparedBridge)
-	return ok
 }
 
 // journalPort binds the journal flow to the production Delivery. Construction
@@ -428,7 +411,7 @@ type compositeFacts struct {
 }
 
 func (f compositeFacts) CompositeTask(todoID, machine, session string) (found, cancelled, reviewCancelledTask, bound, active bool) {
-	cur, ok := f.s.todoNow(todoID)
+	cur, ok := f.s.book().Now(todoID)
 	if !ok || cur.Cancelled() || cur.Supervision.StateOf(cur) == todobook.ReviewCancelled {
 		return false, false, false, false, false
 	}
@@ -558,8 +541,9 @@ func (s *Service) MirrorSupport(ctx context.Context) (bool, error) {
 
 // mirrorsFor assembles the mirror projection with the root read catalogues.
 func mirrorsFor(s *Service) approvaldurable.Mirrors {
+	inboxReads, phoneReads := access.ReadOnlyCatalog()
 	return approvaldurable.NewMirrors(
-		s, s, &s.fleet.cards, access.ReadOnlyTools, access.ReadOnlyPhoneTools, historyTimeout,
+		s, s, &s.fleet.cards, inboxReads, phoneReads, historyTimeout,
 	)
 }
 

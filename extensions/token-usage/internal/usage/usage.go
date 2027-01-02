@@ -5,6 +5,8 @@ package usage
 
 import (
 	"cmp"
+	"errors"
+	"maps"
 	"math"
 	"slices"
 	"time"
@@ -67,7 +69,8 @@ type Share struct {
 type DayTotal struct {
 	Date string `json:"date"`
 	Tokens
-	recorded bool // distinguishes matching zero counts from a gap in the trend
+	recorded       bool // distinguishes matching zero counts from a gap in the trend
+	beforeRecorded bool // same offset in the preceding span
 }
 
 // Filter keeps the buckets a view shows. An empty field keeps all of that kind.
@@ -91,12 +94,69 @@ type Range struct {
 	Trend               []DayTotal // one entry per day of the span, oldest first, days with nothing included
 	Models              []Share    // largest first
 	Machines, Launchers []Share
+	beforeStart         time.Time // first date of the preceding span, as a UTC calendar label
+
+	// Hours is non-nil only for an explicit single-day hourly breakdown.
+	Hours []HourTotal `json:"-"`
 }
 
 // The page uses empty strings for all names. Assistant filters can also
 // select a terminal session explicitly. Both run before any aggregation.
 type bucketFilter interface {
 	keeps(machine string, b store.Bucket) bool
+}
+
+// HourTotal labels each recorded interval by its local start and UTC offset.
+type HourTotal struct {
+	Start     string `json:"start"`
+	Compacted bool   `json:"compacted,omitempty"`
+	Counts
+}
+
+// SummarizeHours uses the ordinary daily summary and its exact snapshot.
+// Check neighboring dates too. A change between UTC-12 and UTC+14 can
+// move a saved observation by up to two calendar dates in either direction.
+func SummarizeHours(st *store.State, day time.Time, loc *time.Location, f bucketFilter) (Range, error) {
+	r := Summarize(st, day, 1, loc, f)
+	date := dateOf(day, loc)
+	first, last := date.AddDate(0, 0, -2).Format(time.DateOnly), date.AddDate(0, 0, 2).Format(time.DateOnly)
+	hours := make(map[time.Time]*HourTotal)
+	for _, d := range st.Days {
+		if d.Date < first || d.Date > last {
+			continue
+		}
+		for _, b := range d.Buckets {
+			if !f.keeps(d.Machine, b) {
+				continue
+			}
+			at := time.Unix(b.Minute, 0)
+			if d.Date != r.Trend[0].Date {
+				// A saved hour starting on a different date might overlap this one.
+				if dateOf(at, loc) == date || (d.Hourly && dateOf(at.Add(time.Hour-time.Second), loc) == date) {
+					return Range{}, errors.New("records from another saved date overlap the requested date")
+				}
+				continue
+			}
+			start := b.HourStart(loc)
+			if dateOf(start, loc) != date || (d.Hourly && start.Unix() != b.Minute) {
+				return Range{}, errors.New("saved records do not align with the requested date and time zone")
+			}
+			row := hours[start]
+			if row == nil {
+				row = &HourTotal{Start: start.Format(time.RFC3339)}
+				hours[start] = row
+			}
+			row.Compacted = row.Compacted || d.Hourly
+			row.Tokens.add(b)
+		}
+	}
+	r.Hours = make([]HourTotal, 0, len(hours))
+	for _, start := range slices.SortedFunc(maps.Keys(hours), time.Time.Compare) {
+		row := hours[start]
+		row.TokenCount = row.Total()
+		r.Hours = append(r.Hours, *row)
+	}
+	return r, nil
 }
 
 // Summarize counts usage for the span ending today and the equally long span before it.
@@ -108,7 +168,7 @@ func Summarize(st *store.State, today time.Time, days int, loc *time.Location, f
 	end := dateOf(today, loc)
 	start := end.AddDate(0, 0, -(days - 1))
 	before := start.AddDate(0, 0, -days)
-	r := Range{Days: days, Trend: make([]DayTotal, days)}
+	r := Range{Days: days, Trend: make([]DayTotal, days), beforeStart: before}
 	for i := range r.Trend {
 		r.Trend[i].Date = start.AddDate(0, 0, i).Format("2006-01-02")
 	}
@@ -134,12 +194,57 @@ func Summarize(st *store.State, today time.Time, days int, loc *time.Location, f
 				add(machines, d.Machine, b)
 				add(launchers, b.Launcher, b)
 			} else {
+				r.Trend[days+i].beforeRecorded = true
 				r.Before.add(b)
 			}
 		}
 	}
 	r.Models, r.Machines, r.Launchers = ranked(models), ranked(machines), ranked(launchers)
 	return r
+}
+
+// DateCoverage describes matching records, irrespective of the token counts.
+type DateCoverage struct {
+	StartDate           string   `json:"start_date"`
+	EndDate             string   `json:"end_date"`
+	RecordedDays        int      `json:"recorded_days"`
+	DatesWithoutRecords []string `json:"dates_without_records"`
+}
+
+// ReportCoverage follows the periods returned by a summary.
+type ReportCoverage struct {
+	TimeZone string        `json:"time_zone"`
+	Current  DateCoverage  `json:"current"`
+	Previous *DateCoverage `json:"previous,omitempty"`
+}
+
+// Coverage builds the date lists only on request, from the same buckets as the totals.
+func (r Range) Coverage(loc *time.Location, includePrevious bool) ReportCoverage {
+	c := ReportCoverage{TimeZone: loc.String(), Current: DateCoverage{
+		StartDate: r.Trend[0].Date, EndDate: r.Trend[len(r.Trend)-1].Date,
+		RecordedDays: r.RecordedDays, DatesWithoutRecords: []string{},
+	}}
+	if includePrevious {
+		c.Previous = &DateCoverage{
+			StartDate:           r.beforeStart.Format(time.DateOnly),
+			EndDate:             r.beforeStart.AddDate(0, 0, r.Days-1).Format(time.DateOnly),
+			DatesWithoutRecords: []string{},
+		}
+	}
+	for i, day := range r.Trend {
+		if !day.recorded {
+			c.Current.DatesWithoutRecords = append(c.Current.DatesWithoutRecords, day.Date)
+		}
+		if includePrevious {
+			if day.beforeRecorded {
+				c.Previous.RecordedDays++
+			} else {
+				date := r.beforeStart.AddDate(0, 0, i).Format(time.DateOnly)
+				c.Previous.DatesWithoutRecords = append(c.Previous.DatesWithoutRecords, date)
+			}
+		}
+	}
+	return c
 }
 
 // DayShares returns only dates with matching buckets, in calendar order.

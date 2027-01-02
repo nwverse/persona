@@ -26,7 +26,7 @@ func TestPRReviewWakeMessageDoesNotCompleteCriteria(t *testing.T) {
 				"Revalidate and merge the original delivery PR after the prerequisite repair",
 				"Deploy and verify the delivery in production",
 			}
-			if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+			if _, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 				v.DoneWhen = criteria
 				return true
 			}); err != nil {

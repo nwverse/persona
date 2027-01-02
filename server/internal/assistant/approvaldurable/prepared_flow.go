@@ -4,18 +4,17 @@ package approvaldurable
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable/approvalstore"
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -145,14 +144,9 @@ func (v Prepared) Publish(ctx context.Context, ix proto.Interaction, op approval
 			ix.Resumable = true
 		}
 	}
-	if burst := v.burst.ObserveBurst(ctx, ix); burst.Tripped() {
-		if res, ok := burst.FailClosedResolution(ix); ok {
-			v.p.Durable().Finish(ctx, ix, durable, db.PreparedApprovalCancelled)
-			v.burst.NoteCardBurstTripped(ix, burst)
-			return errors.New(res.Message) //nolint:err113 // fixed product message
-		}
-	} else if note := burst.CoalesceNote(); note != "" {
-		ix.Reason = strings.TrimSpace(ix.Reason + " " + note)
+	// Repeated cards are coalesced and noticed; they are never auto-denied on the owner's behalf (#51797).
+	if burst := v.burst.ObserveBurst(ctx, ix); burst.CoalesceNote() != "" {
+		ix.Reason = strings.TrimSpace(ix.Reason + " " + burst.CoalesceNote())
 	}
 	var waitingUntil time.Time
 	if ix.Resumable && durable != nil {
@@ -160,7 +154,7 @@ func (v Prepared) Publish(ctx context.Context, ix proto.Interaction, op approval
 	}
 	steps, jp := v.p.Journal()
 	if err := steps.Start(jp, ctx, ix, waitingUntil); err != nil {
-		v.p.Durable().Finish(ctx, ix, durable, db.PreparedApprovalCancelled)
+		v.p.Durable().Finish(ctx, ix, durable, approvalstore.PreparedApprovalCancelled)
 		return err
 	}
 	draft := cardbook.NewDraft(ix, time.Time{}).Prepared(cardbook.NewRetained(v.p.RunCtx(), op, durable, deadline)).Kept(v.p.Windows(), false)

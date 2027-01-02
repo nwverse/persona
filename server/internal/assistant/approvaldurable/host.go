@@ -6,8 +6,8 @@
 // reconcile of an execution a restart interrupted; and the descriptors of the assistant's own settings (one of its own
 // or a batch of them, one the hub keeps). It moved out of the root package as one component
 // (docs/server/architecture.md "The assistant root package"): it reaches the rest of the assistant only through its
-// Host, and the root reaches it only through its exported names. A file or function a comment here names without a
-// package is the root's unless this package declares it.
+// Host and wired collaborators, and the root reaches it only through its exported names. A file or function a comment
+// here names without a package is the root's unless this package declares it.
 //
 //persona:layer application
 package approvaldurable
@@ -25,46 +25,20 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Host is what the durable approvals take from the rest of the assistant: the platform's base and what they ask of
-// the other parts, the hub among them, each one narrow question in values (docs/server/architecture.md "The
-// assistant root package"). The fleet's pending cards and the approval journal stay the root's. The root's
-// approvaldurable_wire.go implements it.
+// Host is what the durable approvals ask of the assistant root beyond platform.Base and their construction-time
+// collaborators (docs/server/architecture.md "The assistant root package"). approvaldurable_wire.go implements it.
 type Host interface {
 	platform.Base
 
-	// ApplyHubSetting carries out the setting the hub keeps for prepared card
-	// interactionID once the owner answered r: ErrStale when the hub finds it
-	// stale, ErrNotApplied when the hub keeps no settings.
-	ApplyHubSetting(ctx context.Context, interactionID string, r proto.Resolution) (string, error)
-	// PrepareOwnSetting validates and re-prepares the own-setting change at the
-	// current state. The proposal/digest are compared by the durable flow; apply
-	// performs the one fresh application. Missing or inapplicable yields empty
-	// proposal/digest and a nil apply with no error.
+	// PrepareOwnSetting validates and re-prepares the own-setting change at the current state. Missing or inapplicable
+	// yields empty proposal/digest and a nil apply with no error.
 	PrepareOwnSetting(ctx context.Context, call assistantwire.ToolCall, action, key string, value json.RawMessage, lang string) (proposal, digest string, apply func(context.Context) (string, error), err error)
-	// ApprovalWaitingWindow is how long a prepared card waits once the caller stopped waiting.
-	ApprovalWaitingWindow() time.Duration
 	// BatchSettingsHooks are the settings tool's hooks for a batch of own settings.
 	BatchSettingsHooks(call assistantwire.ToolCall) settings.BatchHooks
-	// DiscardHubSetting drops the hub-kept setting for an ended interaction when supported.
-	DiscardHubSetting(ctx context.Context, interactionID, status string)
-
-	// Messages and Sources lazily expose the family executors at execution time.
-	Messages() MessageExecutor
-	Sources() SourceExecutor
-
 	// SaveBinding persists a repository-add binding and returns its view text.
 	SaveBinding(ctx context.Context, meta json.RawMessage) (text string, duplicate bool, err error)
-
-	// Journal gives the state steps and their delivery port.
-	Journal() (JournalSteps, JournalPort)
-
-	HistoryTimeout() time.Duration
-	HubKeepsSettings() bool
-	LivePreparedCreatedAt(id string) (time.Time, bool)
 	// RecordEndOccurrenceStrictBy writes the strict history end for occurrence ix.
 	RecordEndOccurrenceStrictBy(ix proto.Interaction, status, by string, kept *proto.Resolution) error
-	// TellResolved tells the apps that a card ended (fleet.resolved).
-	TellResolved(done assistantwire.FleetResolved)
 }
 
 // SourceExecutor executes an external-sources durable approval.
@@ -78,15 +52,25 @@ type MessageExecutor interface {
 	DiscardMessageSend(ctx context.Context, d approvalops.Durable, status string)
 }
 
+// HubSettingBridge applies or discards hub-retained prepared settings across manager restarts.
+type HubSettingBridge interface {
+	ApplyHubSetting(ctx context.Context, interactionID string, r proto.Resolution) (string, error)
+	DiscardHubSetting(ctx context.Context, interactionID, status string)
+}
+
 // DiscardRecorder records a card discard for notification bookkeeping.
 type DiscardRecorder interface {
 	RecordCardDiscarded(actionID, status string)
 }
 
+// Option configures direct construction-time collaborators on a Component.
+type Option func(*Component)
+
 // Component is the durable approvals: the executors by family, which a Service gets at their first use (the root's
 // approvaldurable_wire.go).
 type Component struct {
-	host          Host
+	host Host
+	collaborators
 	preparedExec  preparedExecutorBook
 	sendFacts     sendFactCoordinator
 	coord         coordinationState
@@ -96,5 +80,13 @@ type Component struct {
 	originLocks   map[string]*originLockEntry
 }
 
-// New is the durable approvals on h.
-func New(h Host) *Component { return &Component{host: h} }
+// New is the durable approvals on h configured with opts.
+func New(h Host, opts ...Option) *Component {
+	c := &Component{host: h}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}

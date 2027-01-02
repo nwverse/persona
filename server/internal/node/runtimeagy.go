@@ -12,8 +12,9 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexrewrite"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
-	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
@@ -23,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -42,7 +44,7 @@ import (
 // parseAgyConversation validates a runtime session row naming an Antigravity CLI conversation UUID, normalizing the
 // UUID to lowercase. A row whose own session id is already agy-<conversation> is ignored so it cannot suppress itself.
 func parseAgyConversation(id, conv string) (string, bool) {
-	if !runtimeowner.ValidID(id) || !rolloutUUID(conv) {
+	if !runtimeowner.ValidID(id) || !codexrewrite.IsUUID(conv) {
 		return "", false
 	}
 	norm := strings.ToLower(conv)
@@ -81,9 +83,9 @@ func (n *Node) agyCompanionRowDriving(s *proto.Session, owner *runtimeowner.Conn
 	return (s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked) && (!source.ACPKnown || source.ACPActive)
 }
 
-// agyClaimedByRuntime reports whether a local Antigravity companion row should be suppressed in favor of a local
+// AgyClaimedByRuntime reports whether a local Antigravity companion row should be suppressed in favor of a local
 // runtime session claiming its conversation through agy_conversation.
-func (n *Node) agyClaimedByRuntime(s *proto.Session, claims map[string]runtimewire.AgyClaim, companion map[string]runtimewire.AgyCompanionRow, pass *listRound) bool {
+func (n *Node) AgyClaimedByRuntime(s *proto.Session, claims map[string]runtimewire.AgyClaim, companion map[string]runtimewire.AgyCompanionRow, pass *listRound) bool {
 	if len(claims) == 0 || s == nil || s.PaneID != "" || s.Assistant || s.SourceKind != proto.SourceRuntime || s.SourceInstanceID != agyRuntimeID {
 		return false
 	}
@@ -107,23 +109,6 @@ func (n *Node) agyClaimedByRuntime(s *proto.Session, claims map[string]runtimewi
 		return true
 	}
 	return !n.agyCompanionRowDriving(s, owner, source)
-}
-
-// reparentClaimedAgy redirects Antigravity subagent links (ParentSessionID, RootSessionID, and AskingParentSessionID)
-// from a suppressed agy-<conversation> row to the live herdr pane or runtime session owning that conversation, before
-// hierarchy resolution propagates RootSessionID and space metadata.
-func reparentClaimedAgy(sessions []proto.Session, claims map[string]runtimewire.AgyClaim, agyRuntimeIDs map[string]string) {
-	if (len(claims) == 0 && len(agyRuntimeIDs) == 0) || len(sessions) == 0 {
-		return
-	}
-	var mapped map[string]agysubagent.Claim
-	if len(claims) > 0 {
-		mapped = make(map[string]agysubagent.Claim, len(claims))
-		for conv, claim := range claims {
-			mapped[conv] = agysubagent.NewClaim(claim.Session, claim.Live)
-		}
-	}
-	agysubagent.ReparentSessions(sessions, mapped, agyRuntimeIDs)
 }
 
 // agyRuntimeColdCallTimeout bounds node → Antigravity companion calls (session.send, /compact, session.modes) that may cold-start an agy acp worker through agy_cold_start_gate, initialize, origin attestation and loadSession.
@@ -207,11 +192,12 @@ func (agyRuntime) localPromptFiles(n *Node, h *runtimeowner.Conn) bool {
 		at := h.Facts()
 		inst := at.Hello().Instance
 		peer := at.PID()
-		cur := n.runtimeHost.builtinAgyInstance()
+		status := n.runtimeHost.companions.AgyStatus()
+		cur := status.Instance()
 		if cur == "" || cur != inst {
 			return false
 		}
-		if spawned := n.runtimeHost.builtinAgyPID(); spawned > 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
+		if spawned := status.PID(); spawned > 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
 			if peer <= 0 || (peer != spawned && !toolgate.StrictDescendant(peer, spawned, parentPID)) {
 				return false
 			}
@@ -233,7 +219,7 @@ func (agyRuntime) startOptions(ctx context.Context, n *Node, h *runtimeowner.Con
 	}
 	sandbox, _ := params["readonly_sandbox"].([]string)
 	account.sandboxed = len(sandbox) > 0
-	if ch, ok := params["channel"].(*agyChannelSpec); ok && ch != nil {
+	if ch, ok := params["channel"].(*panebind.ChannelSpec); ok && ch != nil {
 		account.scope = ch.Scope
 	}
 	return account, nil
@@ -245,7 +231,7 @@ func (agyRuntime) limitTurn(ctx context.Context, n *Node, h *runtimeowner.Conn, 
 		return termflow.ReadonlyStartUnsupported()
 	}
 	ctx = n.withSessionAgySource(ctx, sid)
-	var ch *agyChannelSpec
+	var ch *panebind.ChannelSpec
 	if launcher != "" && (setChannel || enforceRO) {
 		if ch, err = n.agyChannelForRuntime(ctx, h, launcher); err != nil {
 			return err
@@ -310,10 +296,10 @@ func (n *Node) agyUnlistedInfoDeps(h *runtimeowner.Conn) agy.UnlistedInfoDeps {
 		n.sessionScope != nil, h != nil && h.AgyDataDir() != "", listed,
 		n.startWait(), agyPresenceNow, sessionassistant.UUIDPattern.MatchString, runtimeowner.IsAgyDesktopSessionID, agyHasConversation, n.agyDesktopRootFor,
 		func(id, conv string) bool {
-			r := n.starts.get(id)
+			starting := n.sessionLaunch.Starting(id)
 			_, liveAgent := n.agent(id)
-			if n.switching().UnderWay(id) || n.processes.ExternalStartPending(id) || n.startsBegun.within(id, n.startWait()) ||
-				(r != nil && r.ended.IsZero()) || liveAgent ||
+			if n.switching().UnderWay(id) || n.processes.ExternalStartPending(id) || n.sessionLaunch.Recent().Within(id, time.Now(), n.startWait(), 0) ||
+				starting || liveAgent ||
 				(h != nil && n.runtimes != nil && (n.runtimes.MayBeStarting(h, id) || n.runtimes.AgyTurnActive(h, id))) {
 				return true
 			}
@@ -345,7 +331,7 @@ func (n *Node) agyUnlistedInfoDeps(h *runtimeowner.Conn) agy.UnlistedInfoDeps {
 				u.Compactions(), u.Turns(), u.ContextTokens(), u.OutputTokens(), u.HasUsage(), row.ContextBreakdown(),
 			), true
 		},
-		promptTitle,
+		metadata.PromptTitle,
 		func(id string) bool { return n.runtimeAssistant(id) || n.isAssistantSession(id) },
 		func(id string) string { return runtimeextras.AgyShownMode("", n.agyRuntimeMode(id)) },
 	)

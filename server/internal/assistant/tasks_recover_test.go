@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -168,7 +169,7 @@ func TestRecoverTaskStartsLeavesOtherTasksAlone(t *testing.T) {
 	before := time.Now().Add(time.Second)
 	type unchanged struct {
 		plan *TaskPlan
-		todo Todo
+		todo todobook.Todo
 	}
 	var controls []unchanged
 	for _, name := range []string{"linked", "completed", "cancelled", "remedying", "remedied", "plan_error", "todo_error", "old", "new",

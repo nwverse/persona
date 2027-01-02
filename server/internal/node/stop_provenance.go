@@ -7,9 +7,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -22,24 +22,8 @@ func (n *Node) observedRunning(id string) {
 		return // Never clear a user stop while its close/quit is still in progress.
 	}
 	defer release()
-	n.recordRunning(id)
+	n.sessionLaunch.Branches(&n.mu, n.state).Running(id)
 }
-
-func (n *Node) recordRunning(id string) {
-	now := time.Now()
-	n.uncertainResumes.Seen(id)
-	n.mu.Lock()
-	delete(n.freshForks, id) // a branch seen running has run, whichever way it started (a Resume as well as a message)
-	n.mu.Unlock()
-	n.state.ObserveRunning(id, now)
-}
-
-// restartWindow: how long before this node started an Agent
-// may last have been seen running for its end to count as the restart's (markInterruptedIn). A quick restart or upgrade
-// falls inside it; a machine that was off for longer leaves the cause unknown.
-const (
-	restartWindow = 2 * record.RanAtEvery
-)
 
 // Verify the exact revision sent by state.put before changing the terminal or consuming a resume. wrote gets it before that check.
 func (n *Node) SaveStopCause(ctx context.Context, id string, cause proto.StopCause, wrote ...func(at int64, was proto.StopCause)) error {
@@ -78,11 +62,11 @@ func (n *Node) stopCause(id string) proto.StopCause {
 // codexHistoryStopCause reports the stop provenance for a resumable Codex history row. Any saved state (including an
 // explicit user stop or a previously consumed resume) is authoritative; only an idle, unowned Codex App thread Persona
 // never owned before whose rollout ended its turn cleanly is eligible for supervised resume (#13772).
-func (n *Node) codexHistoryStopCause(id string, src codexdaemon.Source, m quickMeta, resumable bool) proto.StopCause {
+func (n *Node) codexHistoryStopCause(id string, src codexdaemon.Source, m metadata.Meta, resumable bool) proto.StopCause {
 	if st, ok := n.state.Get(id); ok {
 		return st.StopCause()
 	}
-	if resumable && codexAppOriginIn(src, nil) && src.Path() != "" && m.turnClosed && !m.turnOpen {
+	if resumable && codexAppOriginIn(src, nil) && src.Path() != "" && m.Tail().TurnClosed && !m.Tail().TurnOpen {
 		return proto.StopTaskCompleted
 	}
 	return proto.StopUnknown
@@ -94,11 +78,7 @@ func (n *Node) effectiveStopCause(id string) proto.StopCause {
 	if st, ok := n.state.Get(id); ok {
 		return st.StopCause()
 	}
-	src, m, ok := n.idleAppHistory(id)
-	if !ok {
-		return proto.StopUnknown
-	}
-	return n.codexHistoryStopCause(id, src, m, n.codexResumableIn(context.Background(), id, nil))
+	return n.idleAppStopCause(id)
 }
 
 // noteGatewayRunning keeps a live observation after a gateway error even inside recordRunning's five-minute
@@ -163,12 +143,12 @@ func (n *Node) supervisorResumeAllowed(id, mode, launcher string) error {
 	if cause == proto.StopUnknown {
 		// A Codex thread archived in Codex itself was put away there, likely by the user: as an Agent archived in
 		// Persona (the hub's resumeAllowed), only a recorded non-user stop lets the assistant restore and resume it.
-		if home, _, ok := n.codexThread(id); ok && codexArchived(home, n.codexPath(id)) {
+		if n.archivedRollout(id) {
 			return sessionexec.Refusal("resume_not_allowed", "Supervisor resume of an archived Codex session needs a recorded "+
 				"non-user stop; stop cause is unknown. Use the owner's Resume.", nil)
 		}
 	}
-	if cause == proto.StopUnknown && n.uncertainResumes.Settling(id, time.Now()) {
+	if cause == proto.StopUnknown && n.sessionLaunch.Resumes().Settling(id, time.Now()) {
 		// An earlier start of it ended uncertain (a line typed into a shell, a stalled Agent, an unanswered call): it may
 		// still come up, and a second resume must not start it twice (#8214).
 		return sessionexec.Refusal("resume_not_allowed", fmt.Sprintf("An earlier resume of the session may still be starting; "+
@@ -199,15 +179,15 @@ func (n *Node) noteResumeFailed(id string, err error) {
 }
 
 // idleAppHistory loads the on-disk evidence for an App session without a saved stop cause.
-func (n *Node) idleAppHistory(id string) (codexdaemon.Source, quickMeta, bool) {
+func (n *Node) idleAppStopCause(id string) proto.StopCause {
 	src, ok := n.codexPool.Source(id)
 	if !ok || src.Path() == "" || !codexAppOriginIn(src, nil) {
-		return src, quickMeta{}, false
+		return proto.StopUnknown
 	}
 	st, err := os.Stat(src.Path())
 	if err != nil {
-		return src, quickMeta{}, false
+		return proto.StopUnknown
 	}
-	m := n.meta(src.Path(), st)
-	return src, m, true
+	m := n.metadata().Read(src.Path(), st)
+	return n.codexHistoryStopCause(id, src, m, n.handoff().Resumable(context.Background(), id, n.inspectList(nil)))
 }

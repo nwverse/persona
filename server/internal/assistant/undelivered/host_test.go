@@ -2,14 +2,18 @@ package undelivered
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
+	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -29,13 +33,12 @@ type fakeHost struct {
 	withOwnerRelayLater func(context.Context, string, string, string, map[string]any, bool) (func(bool), error)
 	messageParams       func(context.Context, assistantwire.SendParams, bool) (map[string]any, error)
 	hub                 ports.Hub
+	computers           ports.Devices
 
 	disabledMu      sync.Mutex
 	conversationOff bool
 	disabledChecks  int
 }
-
-func (h *fakeHost) AppLang(context.Context, string) i18n.Lang { return i18n.En }
 
 func (h *fakeHost) ClaimSupervisorSettleLocked(KeptMessage) func(context.Context) {
 	held := !h.mu.TryLock()
@@ -47,8 +50,6 @@ func (h *fakeHost) ClaimSupervisorSettleLocked(KeptMessage) func(context.Context
 	h.record.Unlock()
 	return func(context.Context) {}
 }
-
-func (h *fakeHost) Computers() ports.Devices { return nil }
 
 func (h *fakeHost) ConversationAvailable(context.Context, string, string) error { return h.gone }
 
@@ -78,16 +79,6 @@ func (h *fakeHost) DrainQueued(machine string, id string) {
 	h.record.Unlock()
 }
 
-func (h *fakeHost) ForgetOwnerRelayLater(context.Context, string, string) {}
-
-func (h *fakeHost) Hub() ports.Hub { return h.hub }
-
-func (h *fakeHost) LogicalOwnerAction(http.ResponseWriter, *http.Request, string, string, bool) bool {
-	return false
-}
-
-func (h *fakeHost) LogicalSwitchUnderWay(context.Context, string, string) bool { return false }
-
 func (h *fakeHost) MarkSupervisorSettleKept(assistantwire.SessionRef, string, time.Time) {}
 
 func (h *fakeHost) MessageParams(ctx context.Context, p assistantwire.SendParams, owner bool) (map[string]any, error) {
@@ -99,15 +90,11 @@ func (h *fakeHost) MessageParams(ctx context.Context, p assistantwire.SendParams
 
 func (h *fakeHost) ReapSupervisorSettles(time.Time) {}
 
-func (h *fakeHost) RelayLaterOwnerOutcome(context.Context, string, string, bool) {}
-
 func (h *fakeHost) SettleReaction(_ context.Context, r assistantwire.ConversationSent) {
 	h.record.Lock()
 	h.reactions = append(h.reactions, r)
 	h.record.Unlock()
 }
-
-func (h *fakeHost) VoidHumanSend(string, string) {}
 
 func (h *fakeHost) WithOwnerRelayLater(ctx context.Context, machine, sid, mid string, p map[string]any, allowNew bool) (func(bool), error) {
 	if h.withOwnerRelayLater != nil {
@@ -118,8 +105,14 @@ func (h *fakeHost) WithOwnerRelayLater(ctx context.Context, machine, sid, mid st
 
 // newBook is the kept messages on a fake Host and a MemStore, under a lock of the test's, as the root hands its own.
 func newBook(t *testing.T) (*Component, *fakeHost) {
-	h := &fakeHost{FakeBase: platformtest.NewBase(t), mu: new(sync.Mutex)}
-	return New(h, h.mu), h
+	base := platformtest.NewBase(t)
+	base.SetHello(assistantwire.Hello{Locale: string(i18n.En)})
+	h := &fakeHost{FakeBase: base, mu: new(sync.Mutex)}
+	return New(h, h.mu, WithCollaborators(
+		func() ports.Devices { return h.computers },
+		func() ports.Hub { return h.hub },
+		nil, nil, nil, nil,
+	)), h
 }
 
 func keep(t *testing.T, c *Component, id, text string) proto.UndeliveredMessage {
@@ -204,5 +197,134 @@ func TestKeptMessageGoesInAndIsClaimedUnderTheSharedLock(t *testing.T) {
 	}
 	if !slices.Equal(h.drained, []string{"server/conv1"}) {
 		t.Fatalf("drained %v: the conversation's queue goes once nothing is kept ahead of it", h.drained)
+	}
+}
+
+// TestNilCollaboratorsFailClosed locks down construction with no options, a nil option, WithCollaborators(all nil),
+// and nil-returning getters: every collaborator access must be panic-free and fail closed (in particular, a kept
+// message carrying a CredentialID must fail its revocation check rather than delivering when no hub is wired).
+func TestNilCollaboratorsFailClosed(t *testing.T) {
+	ctx := t.Context()
+
+	cases := []struct {
+		name string
+		make func(h *fakeHost) *Component
+	}{
+		{"no_options", func(h *fakeHost) *Component { return New(h, h.mu) }},
+		{"nil_option", func(h *fakeHost) *Component { return New(h, h.mu, nil) }},
+		{"all_nil_collaborators", func(h *fakeHost) *Component {
+			return New(h, h.mu, WithCollaborators(nil, nil, nil, nil, nil, nil))
+		}},
+		{"nil_returning_getters", func(h *fakeHost) *Component {
+			return New(h, h.mu, WithCollaborators(
+				func() ports.Devices { return nil },
+				func() ports.Hub { return nil },
+				func() *relay.Ledger { return nil },
+				nil, nil,
+				nil,
+			))
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := platformtest.NewBase(t)
+			base.SetHello(assistantwire.Hello{Locale: string(i18n.En)})
+			h := &fakeHost{FakeBase: base, mu: new(sync.Mutex)}
+			c := tc.make(h)
+
+			// AppLang localizes via platform.Base.Lang and i18n.Lang.Or.
+			if got := c.appLang(ctx, "ja"); got != i18n.Ja {
+				t.Fatalf("appLang(ja) = %q, want %q", got, i18n.Ja)
+			}
+			if got := c.appLang(ctx, ""); got != i18n.En {
+				t.Fatalf("appLang('') = %q, want %q", got, i18n.En)
+			}
+
+			// Logical switch check fails closed (false) without store/logical collaborator.
+			if c.logicalSwitchUnderWay(ctx, "server", "conv1") {
+				t.Fatal("logicalSwitchUnderWay returned true with nil collaborators")
+			}
+
+			// Credential revocation check MUST fail closed when hub is nil and CredentialID is non-empty,
+			// so deliverKept refuses to send without verifying revocation.
+			sendCalls := 0
+			h.HandleCalls(func(_ context.Context, _, method string, _ any) (any, error) {
+				if method == assistantwire.DeviceSessionSend {
+					sendCalls++
+				}
+				return nil, nil
+			})
+			revoked, err := c.keptCredentialRevoked(ctx, "cred-1")
+			if revoked || err == nil {
+				t.Fatalf("keptCredentialRevoked(cred-1) = (%v, %v), want (false, non-nil error)", revoked, err)
+			}
+			doubt, _, err := c.deliverKept(ctx, KeptMessage{
+				ID: "m-cred", Machine: "server", Session: "conv1",
+				CredentialID: "cred-1", Human: true, Params: map[string]any{"text": "secret"},
+			})
+			if doubt || !errors.Is(err, errKeptCredentialCheck) {
+				t.Fatalf("deliverKept with nil hub = (doubt=%v, err=%v), want errKeptCredentialCheck", doubt, err)
+			}
+			if sendCalls != 0 {
+				t.Fatalf("deliverKept sent %d times despite missing hub credential check", sendCalls)
+			}
+
+			// A locally recorded revocation still reports revoked=true even with a nil hub.
+			c.RecordRevocationOnly("cred-revoked")
+			revoked, err = c.keptCredentialRevoked(ctx, "cred-revoked")
+			if !revoked || err == nil {
+				t.Fatalf("keptCredentialRevoked(cred-revoked) = (%v, %v), want (true, non-nil error)", revoked, err)
+			}
+
+			// Nil computers/relays/humanSends/logical collaborators are panic-free and return safe empty results.
+			if _, _, ok := c.RetainedViews(ctx, nil); !ok {
+				t.Fatal("RetainedViews failed with nil computers")
+			}
+			c.forgetOwnerRelayLater(ctx, "conv1", "msg-1")
+			c.relayLaterOwnerOutcome(ctx, "conv1", "msg-1", true)
+			c.voidHumanSend("conv1", "msg-1")
+
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodDelete, "/api/v1/assistant/conversations/conv1/undelivered/msg-1", nil)
+			if c.logicalOwnerAction(rec, req, "conv1", "msg-1", false) {
+				t.Fatal("logicalOwnerAction returned true with nil logical collaborator")
+			}
+			if c.heldAction(rec, req, "conv1", "msg-1", false) {
+				t.Fatal("heldAction returned true with nil computers collaborator")
+			}
+		})
+	}
+}
+
+// TestWiredVoidHumanSendClearsHumanSendsAndShareTurn verifies that the wired sharedelegation.HumanSends and
+// sharedelegation.Book collaborators are both cleared when a kept message's credential is revoked after preparation.
+func TestWiredVoidHumanSendClearsHumanSendsAndShareTurn(t *testing.T) {
+	ctx := t.Context()
+	base := platformtest.NewBase(t)
+	base.SetHello(assistantwire.Hello{Locale: string(i18n.En)})
+	h := &fakeHost{FakeBase: base, mu: new(sync.Mutex)}
+	var humanSends sharedelegation.HumanSends
+	var shareTurns sharedelegation.Book
+	humanSends.Note("conv1", "m-void", "hello owner")
+	shareTurns.Set("conv1", "m-void", sharedelegation.NewTurnToken("tok-1", "iss-1", "sub-1"))
+
+	c := New(h, h.mu, WithCollaborators(nil, func() ports.Hub { return activeCredentialHub{} }, nil, &humanSends, &shareTurns, nil))
+	h.withOwnerRelayLater = func(context.Context, string, string, string, map[string]any, bool) (func(bool), error) {
+		c.RecordRevocationOnly("cred-void")
+		return func(bool) {}, nil
+	}
+	doubt, _, err := c.deliverKept(ctx, KeptMessage{
+		ID: "m-void", Machine: "server", Session: "conv1",
+		CredentialID: "cred-void", Human: true, Params: map[string]any{"text": "hello owner"},
+	})
+	if doubt || !errors.Is(err, errKeptSignedOut) {
+		t.Fatalf("deliverKept = (doubt=%v, err=%v), want errKeptSignedOut", doubt, err)
+	}
+	if humanSends.Has("conv1", "m-void", "hello owner", false, "line-1") {
+		t.Fatal("humanSends entry was not voided on revocation")
+	}
+	if _, ok := shareTurns.Get("conv1", "m-void"); ok {
+		t.Fatal("shareTurns entry was not cleared on revocation")
 	}
 }

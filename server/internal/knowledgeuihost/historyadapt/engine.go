@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/history"
@@ -40,6 +41,17 @@ type session struct {
 	backed           bool
 	method, callChat string
 	leaseSource      *grant
+	restLimitCheck   func() error
+}
+
+func (r *session) compatibleRestLimit(src history.KBHistorySource) bool {
+	if src.VerySlowRestSeconds <= 0 {
+		return true
+	}
+	if r.restLimitCheck == nil {
+		r.restLimitCheck = sync.OnceValue(func() error { return checkRestLimit(r.ctx, r.slot) })
+	}
+	return r.restLimitCheck() == nil
 }
 
 type grant struct {
@@ -216,12 +228,34 @@ func (r *session) open() error {
 		return nil
 	}
 	var archives []history.ArchiveSource
+	unavailableControl := false
+	// File-level read failures must reach getStatus under an approved grant,
+	// where the existing persistence-stop path records and reports them.
+	saved, _ := sourceStatus(a.DataDir())
 	for _, src := range cfg.Sources {
 		if r.releaseOnly != "" && src.Name != r.releaseOnly {
 			continue
 		}
 		plan, found, err := a.LoadPlan(src.Name)
 		if err != nil || !found || plan.ApprovedAt() == nil {
+			continue
+		}
+		if row, exists := saved[src.Name]; exists {
+			if row == nil {
+				unavailableControl = true
+				h.Logf("history source control status unavailable")
+				continue
+			}
+			raw, _ := json.Marshal(row)
+			var control lineStatus
+			if json.Unmarshal(raw, &control) != nil {
+				unavailableControl = true
+				h.Logf("history source control status unavailable")
+				continue
+			}
+		}
+		if !r.compatibleRestLimit(src) {
+			notifyImport(r.ctx, h, plan, errVersion)
 			continue
 		}
 		if archives == nil {
@@ -256,6 +290,9 @@ func (r *session) open() error {
 		}
 		r.sources[g.ref] = g
 		r.order = append(r.order, g.ref)
+	}
+	if len(r.order) == 0 && unavailableControl {
+		return errStep
 	}
 	return nil
 }
@@ -315,6 +352,10 @@ func (r *session) env() (any, error) {
 			return nil, err
 		}
 		src := g.config
+		if !r.compatibleRestLimit(src) {
+			notifyImport(r.ctx, r.ctl.host, g.plan, errVersion)
+			continue
+		}
 		switch src.Profile {
 		case "", "standard", "local", "careful", "steady":
 		default:
@@ -468,7 +509,7 @@ func (r *session) answer(op engineOp) (any, error) {
 		if r.lock == nil || r.backed {
 			return nil, errStep
 		}
-		_, err := backupKB(r.assets.DataDir(), r.now())
+		_, err := ensureKBBackup(r.assets.DataDir(), r.now())
 		r.backed = err == nil
 		return struct{}{}, err
 	case "beginCall":

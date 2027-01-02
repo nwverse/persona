@@ -3,6 +3,7 @@
 package node
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -32,7 +33,7 @@ func TestCodexAppHistoryDistinguishesRecordedAndInheritedQuestionTimes(t *testin
 		items: [][2]string{ask("recorded"), ask("inherited")}}})
 	sqliteWrite(t, filepath.Join(home, "thread_history_1.sqlite"), "UPDATE thread_items SET created_at_ms = 0 WHERE rollout_ordinal = 1;")
 	id, _ := readChat(t, n, appChat)
-	src, _, ok := n.codexAppHistoryChat(id)
+	src, _, ok := n.CodexAppHistoryChat(id)
 	if !ok {
 		t.Fatal("missing desktop history source")
 	}
@@ -85,7 +86,7 @@ func TestCodexAppChatHistoryComesFromTheAppsDatabase(t *testing.T) {
 	if entries, _ := os.ReadDir(filepath.Join(n.dir, "codex-app-history")); len(entries) != 0 {
 		t.Fatalf("the list wrote %d files", len(entries))
 	}
-	f, err := n.file(id)
+	f, err := n.files().Open(id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +125,7 @@ func TestCodexAppChatHistoryComesFromTheAppsDatabase(t *testing.T) {
 		f.Close()
 		t.Log("the database stays readable here: whether it was asked is not seen")
 	}
-	if _, err := n.file(id); err != nil {
+	if _, err := n.files().Open(id); err != nil {
 		t.Fatal(err)
 	}
 	_, asked := codexhistory.AppHistoryFailures.Get(p)
@@ -145,7 +146,7 @@ func TestCodexAppChatHistoryComesFromTheAppsDatabase(t *testing.T) {
 	turns = append(turns, historyTurn{thread: appChat, id: "t5", status: "completed", ordinal: 5, items: [][2]string{userItem("u5", "thanks")}})
 	writeCodexHistory(t, home, turns)
 	writeCodexApp(t, home, project, "DELETE FROM threads;"+codexAppRow(appChat, "", project, "Alpha chat", updated.Add(time.Hour), 0))
-	if _, err := n.file(id); err != nil {
+	if _, err := n.files().Open(id); err != nil {
 		t.Fatal(err)
 	}
 	more, err := f.Refresh()
@@ -214,7 +215,7 @@ func TestCodexAppHistoryRebuildsLegacyMarks(t *testing.T) {
 	if id == "" {
 		t.Fatal("the chat is not listed")
 	}
-	if _, err := n.file(id); err != nil {
+	if _, err := n.files().Open(id); err != nil {
 		t.Fatal(err)
 	}
 	p := n.TranscriptPath(id)
@@ -234,7 +235,7 @@ func TestCodexAppHistoryRebuildsLegacyMarks(t *testing.T) {
 	if err := codexhistory.WriteMark(p, mark); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.refreshCodexAppHistory(id); err != nil {
+	if err := n.RefreshCodexAppHistory(id); err != nil {
 		t.Fatal(err)
 	}
 	rebuilt, err := os.ReadFile(p)
@@ -312,10 +313,10 @@ func TestCodexAppHistoryPathIneligible(t *testing.T) {
 			src := codexdaemon.NewSource(home, tc.thread, "")
 			pass := newListRound()
 			pass.rollouts.paginated[home] = map[string]appdb.Thread{src.Thread(): {ID: src.Thread(), RolloutPath: continuation, Paginated: true}}
-			pass.fs.statPath = func(path string) (os.FileInfo, error) {
+			pass.fs.UseStatPath(func(path string) (os.FileInfo, error) {
 				t.Fatalf("ineligible row probed %q", path)
 				return nil, os.ErrNotExist
-			}
+			})
 			if got := tc.node.codexAppHistoryFile(src); got != "" {
 				t.Fatalf("App history file = %q, want empty", got)
 			}
@@ -337,7 +338,7 @@ func ordinaryCodexAppHistoryRow(t testing.TB) (*Node, codexdaemon.Source, *listR
 	pass := n.newPollRound()
 	// An earlier lookup in the same list pass already found no paginated threads and confirmed that the rollout exists.
 	pass.rollouts.paginated[home] = nil
-	if _, err := pass.files().stat(src.Path()); err != nil {
+	if _, err := pass.files().Stat(src.Path()); err != nil {
 		t.Fatal(err)
 	}
 	return n, src, pass
@@ -388,11 +389,11 @@ func TestCodexAppChatHistoryAfterItsRolloutWasDeleted(t *testing.T) {
 	if err := os.Remove(rollout); err != nil {
 		t.Fatal(err)
 	}
-	expireRollouts(home, true)
+	codexhistory.Expire(home, true)
 	if got := n.codexAppHistoryPath(src, newListRound().rolloutFacts()); got != "" {
 		t.Fatalf("found App history before it was written: %q", got)
 	}
-	f, err := n.file(id)
+	f, err := n.files().Open(id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -434,7 +435,7 @@ func TestCodexAppChatWithoutReadableHistoryHasNoTranscript(t *testing.T) {
 					id = s.SessionID
 				}
 			}
-			if _, err := n.file(id); err == nil {
+			if _, err := n.files().Open(id); err == nil {
 				t.Fatal("a transcript without a readable history")
 			}
 			entries, _ := os.ReadDir(filepath.Join(n.dir, "codex-app-history"))
@@ -457,12 +458,12 @@ func TestCodexAppChatWithoutReadableHistoryHasNoTranscript(t *testing.T) {
 			if first.IsZero() {
 				t.Fatal("the failure is not remembered")
 			}
-			n.file(id)
+			n.files().Open(id)
 			if !failedAt().Equal(first) {
 				t.Fatal("asked again for the same change")
 			}
 			writeCodexApp(t, home, project, "DELETE FROM threads;"+codexAppRow(appChat, "", project, "Alpha chat", time.Now().Add(time.Minute), 0))
-			n.file(id)
+			n.files().Open(id)
 			if failedAt().Equal(first) {
 				t.Fatal("not asked again after the chat changed")
 			}
@@ -489,7 +490,7 @@ func TestCodexAppChatFailedTurnAndRunningOnly(t *testing.T) {
 	for _, s := range n.codexSessions(map[string]bool{}) {
 		ids[s.SourceThreadID] = s.SessionID
 	}
-	f, err := n.file(ids[appChat])
+	f, err := n.files().Open(ids[appChat])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -499,13 +500,13 @@ func TestCodexAppChatFailedTurnAndRunningOnly(t *testing.T) {
 	if m := f.Meta(); m.TurnError == "" {
 		t.Fatalf("the failed turn's error is lost: %+v", m)
 	}
-	if _, err := n.file(ids[appOld]); err == nil {
+	if _, err := n.files().Open(ids[appOld]); err == nil {
 		t.Fatal("a transcript for a chat whose only turn still runs")
 	}
 	setProcesses(n, func() []codexdiscovery.Process { return []codexdiscovery.Process{{Home: home, Desktop: true}} })
 	sqliteWrite(t, codexhistory.HistoryDBPath(home, codexNumberedDBGlob), "UPDATE thread_items SET created_at_ms = CAST(strftime('%s','now') AS INTEGER) * 1000;")
 	hub := withHub(t, n)
-	if err := n.watch(ids[appOld], 0); err != nil {
+	if err := n.WatchFor(context.Background(), ids[appOld], 0); err != nil {
 		t.Fatal(err)
 	}
 	defer n.unwatch(ids[appOld])
@@ -539,7 +540,7 @@ func TestCodexAppChatHistoryFollowsTheDatabase(t *testing.T) {
 	turns[2].status = "completed"
 	turns[2].items = append(turns[2].items, answerItem("a2", "done now"))
 	writeCodexHistory(t, home, turns)
-	f, _ := n.file(id)
+	f, _ := n.files().Open(id)
 	more, _ := f.Refresh()
 	if s := historyText(more); !strings.Contains(s, "assistant:text:done now") || strings.Contains(s, "next one") {
 		t.Fatalf("after the turn finished = %s", s)
@@ -617,11 +618,11 @@ func TestWatchedCodexAppHistoryShowsTheLatestActiveReply(t *testing.T) {
 	}
 	writeCodexHistory(t, home, turns)
 	id, hub := n.codexPool.Register(home, appChat, segment), withHub(t, n)
-	if err := n.watch(id, 0); err != nil {
+	if err := n.WatchFor(context.Background(), id, 0); err != nil {
 		t.Fatal(err)
 	}
 	defer n.unwatch(id)
-	if err := n.refreshCodexAppHistory(id); err == nil || strings.Contains(historyText(hub.got()), "Abandoned reply") {
+	if err := n.RefreshCodexAppHistory(id); err == nil || strings.Contains(historyText(hub.got()), "Abandoned reply") {
 		t.Fatalf("unverified continuation leaked history: err=%v items=%s", err, historyText(hub.got()))
 	}
 	writeFile(t, segment, header)
@@ -629,7 +630,7 @@ func TestWatchedCodexAppHistoryShowsTheLatestActiveReply(t *testing.T) {
 		g := historyText(hub.got())
 		return strings.Contains(g, "user:text:Please check") && strings.Contains(g, "assistant:text:"+first) && !strings.Contains(g, "Abandoned reply")
 	})
-	src, _, _ := n.codexAppHistoryChat(id)
+	src, _, _ := n.CodexAppHistoryChat(id)
 	projected, beforeAppend := n.codexAppHistoryFile(src), statOf(t, n.codexAppHistoryFile(src))
 	turns[2].items = append(turns[2].items, userItem("steer", "Also verify edge cases"), answerItem("step2", "Checked edge cases"))
 	writeCodexHistory(t, home, turns)
@@ -700,7 +701,7 @@ func TestCodexAppChatOpenedByManyAtOnce(t *testing.T) {
 	}
 	errs := make(chan error, 4)
 	for range 4 {
-		go func() { _, err := n.file(id); errs <- err }()
+		go func() { _, err := n.files().Open(id); errs <- err }()
 	}
 	for range 4 {
 		if err := <-errs; err != nil {
@@ -753,7 +754,7 @@ func TestCodexAppChatHistoryMidChange(t *testing.T) {
 	// Rolled back to its first message, asked again and still running: no finished turn, no transcript.
 	writeCodexHistory(t, home, []historyTurn{{thread: appChat, id: "t0b", status: "inProgress", ordinal: 0, items: [][2]string{userItem("u0b", "asked again")}}})
 	p := n.TranscriptPath(id)
-	n.file(id)
+	n.files().Open(id)
 	if _, err := os.Stat(p); !os.IsNotExist(err) {
 		t.Fatalf("the rolled back turns' file stays: %v", err)
 	}
@@ -777,14 +778,14 @@ func TestAWatchedCodexAppChatWhoseRolloutGoes(t *testing.T) {
 		t.Fatalf("registered with %q, want its rollout", src.Path())
 	}
 	hub := withHub(t, n)
-	if err := n.watch(id, 0); err != nil {
+	if err := n.WatchFor(context.Background(), id, 0); err != nil {
 		t.Fatal(err)
 	}
 	defer n.unwatch(id)
 	if err := os.Remove(rollout); err != nil {
 		t.Fatal(err)
 	}
-	expireRollouts(home, true)
+	codexhistory.Expire(home, true)
 	turns = append(turns, historyTurn{thread: appChat, id: "t1", status: "completed", ordinal: 1,
 		items: [][2]string{userItem("u1", "second"), answerItem("a1", "after the rollout went")}})
 	writeCodexHistory(t, home, turns)
@@ -835,7 +836,7 @@ func TestCodexAppChatHistoryFailureBackoffAndLockErrors(t *testing.T) {
 	codexAppHistoryLockWait = 3 * time.Second
 	writeCodexApp(t, home, project, "DELETE FROM threads;"+codexAppRow(appChat, "", project, "Alpha chat", time.Now().Add(time.Minute), 0))
 	start := time.Now()
-	n.file(id)
+	n.files().Open(id)
 	if d := time.Since(start); d > time.Second {
 		t.Fatalf("waited %v on a lock that cannot be taken", d)
 	}
@@ -855,7 +856,7 @@ func TestCodexAppTerminalPaginatedRunningTurn(t *testing.T) {
 	if !strings.Contains(text, "keep working") || !strings.Contains(text, "Checking files") {
 		t.Fatalf("running transcript = %q", text)
 	}
-	src, _, _ := n.codexAppHistoryChat(id)
+	src, _, _ := n.CodexAppHistoryChat(id)
 	if data, err := os.ReadFile(n.codexAppHistoryFile(src)); err != nil || strings.Contains(string(data), "task_complete") {
 		t.Fatalf("running turn was completed: %s, %v", data, err)
 	}

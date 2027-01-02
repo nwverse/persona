@@ -26,10 +26,16 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"golang.org/x/sys/windows"
 )
@@ -119,16 +125,16 @@ func TestCodexStartWindowsLive(t *testing.T) {
 	defer func() { n.codexPool = nil }()
 	n.logger = log.New(liveLog{t}, "node: ", 0)
 	identify, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	session := n.failedCodexSession(identify, failed.pane.String(), failed.began)
+	session := n.startCleanup().FailedSession(identify, failed.pane.String(), failed.began)
 	cancel()
 	if session != n.codexPool.PublicID(codexHome, failed.id) {
 		t.Fatalf("the failed start's pane identifies thread %q, want %s", session, failed.id)
 	}
-	if other := n.failedCodexSession(context.Background(), host.PaneRef{Kind: host.Orca, ID: "persona-test-none"}.String(), failed.began); other != "" {
+	if other := n.startCleanup().FailedSession(context.Background(), host.PaneRef{Kind: host.Orca, ID: "persona-test-none"}.String(), failed.began); other != "" {
 		t.Fatalf("a pane with no Codex identifies thread %s", other)
 	}
 	h := &liveHost{t: t, consoles: map[string]*liveCodex{failed.pane.ID: failed, neighbor.pane.ID: neighbor}}
-	if err := n.closeFailedCodexStart(context.Background(), codexAbandonedStart{launch: h, created: &host.Created{Pane: failed.pane}, session: session}); err != nil {
+	if err := n.startCleanup().Close(context.Background(), codexterminal.FailedStart{Launch: h, Created: &host.Created{Pane: failed.pane}, Session: session}); err != nil {
 		t.Fatalf("failed-start cleanup: %v", err)
 	}
 	if !slices.Equal(h.closed, []string{failed.pane.ID}) {
@@ -161,7 +167,7 @@ func TestCodexStartWindowsLive(t *testing.T) {
 				t.Fatal(err)
 			}
 			began := time.Now()
-			file := startLiveFile(t, root, codexStartFile{Argv: c.argv, Prompt: c.prompt, Dir: dir, IsolateHooks: true})
+			file := startLiveFile(t, root, codexstart.StartFile{Argv: c.argv, Prompt: c.prompt, Dir: dir, IsolateHooks: true})
 			con := openLiveArgv(t, dir, liveEnv(root, "persona-test-"+newUUID()), bin, "codex-start", file)
 			defer con.close()
 			if code, ok := con.wait(30 * time.Second); !ok || code == 0 {
@@ -172,9 +178,9 @@ func TestCodexStartWindowsLive(t *testing.T) {
 			if failure == nil || !strings.Contains(failure.Error(), c.want) {
 				t.Fatalf("the node reads %v off the screen, want %q\n%s", failure, c.want, text)
 			}
-			for _, r := range rollouts(codexHome) {
-				if sameDir(r.cwd, dir) && !r.mtime.Before(began) {
-					t.Fatalf("a failed start left thread %s", r.id)
+			for _, r := range codexhistory.Rollouts(codexHome) {
+				if sameDir(r.Cwd, dir) && !r.Mtime.Before(began) {
+					t.Fatalf("a failed start left thread %s", r.ID)
 				}
 			}
 			t.Logf("refused before Codex ran: %v", failure)
@@ -221,7 +227,7 @@ func rolloutFiles(home, id string) (live, archived []string) {
 	return live, archived
 }
 
-func startLiveFile(t *testing.T, root string, f codexStartFile) string {
+func startLiveFile(t *testing.T, root string, f codexstart.StartFile) string {
 	t.Helper()
 	dir, err := os.MkdirTemp(root, "codex-start-")
 	if err != nil {
@@ -267,11 +273,11 @@ func startLiveCodex(t *testing.T, n *Node, bin, cwd, prompt, name string, gitBas
 	t.Helper()
 	codexHome := filepath.Join(n.home, ".codex")
 	taken := map[string]bool{}
-	for _, r := range rollouts(codexHome) {
-		taken[r.id] = true
+	for _, r := range codexhistory.Rollouts(codexHome) {
+		taken[r.ID] = true
 	}
 	began := time.Now()
-	file := startLiveFile(t, n.dir, codexStartFile{Argv: []string{"codex"}, Prompt: prompt, Dir: cwd, IsolateHooks: true})
+	file := startLiveFile(t, n.dir, codexstart.StartFile{Argv: []string{"codex"}, Prompt: prompt, Dir: cwd, IsolateHooks: true})
 	c := &liveCodex{pane: host.PaneRef{Kind: host.Orca, ID: "persona-test-" + newUUID()}, began: began}
 	argv := []string{bin, "codex-start", file}
 	if gitBash {
@@ -289,17 +295,17 @@ func startLiveCodex(t *testing.T, n *Node, bin, cwd, prompt, name string, gitBas
 	c.liveConsole = openLiveArgv(t, cwd, liveEnv(n.dir, c.pane.ID), argv...)
 	var answered time.Time // keys sent to a dialog: not again until its screen has had a moment to change
 	waitWithin(t, 150*time.Second, name+"'s thread with the first message", func() bool {
-		for _, r := range rollouts(codexHome) {
-			if taken[r.id] || !sameDir(r.cwd, cwd) {
+		for _, r := range codexhistory.Rollouts(codexHome) {
+			if taken[r.ID] || !sameDir(r.Cwd, cwd) {
 				continue
 			}
-			at, first := codexThreadStart(r.path)
+			at, first := codexterminal.ThreadStart(r.Path)
 			if at.Before(began.Add(-2*time.Second)) || first == "" {
 				continue
 			}
-			c.id, c.rollout = r.id, r.path
+			c.id, c.rollout = r.ID, r.Path
 			t.Logf("%s: thread %s (session_meta %s, %.1fs after the start), first user message %d lines, %d characters, %d UTF-8 bytes, sha256 %s",
-				name, r.id, at.Format(time.RFC3339), at.Sub(began).Seconds(), strings.Count(first, "\n")+1,
+				name, r.ID, at.Format(time.RFC3339), at.Sub(began).Seconds(), strings.Count(first, "\n")+1,
 				utf8.RuneCountInString(first), len(first), liveSHA(first))
 			if first != prompt {
 				t.Errorf("%s: the first user message differs from the message sent\n%s", name, firstDifference(prompt, first))
@@ -421,14 +427,14 @@ func archiveLiveCodex(t *testing.T, n *Node, id string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	var res nativeArchiveResult
+	var res inputwire.ArchiveResult
 	var err error
 	// The closed process releases its rollout a moment later: until then the archive refuses it as still open.
 	waitWithin(t, time.Minute, "the archive of "+id, func() bool {
-		res, err = n.nativeArchive(ctx, id, true)
+		res, err = n.archives().Native(ctx, id, true)
 		return err == nil
 	})
-	if res.Native != nativeArchiveDone {
+	if res.Native != startflow.NativeArchiveDone {
 		t.Fatalf("archive of %s: %+v", id, res)
 	}
 	t.Logf("archived %s: %+v", id, res)

@@ -776,6 +776,10 @@ func parseCursorCLI(path, id string) *SessionRecord {
 				msgs = append(msgs, d)
 			}
 		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil
+		}
 		rows.Close()
 	}
 	rec := &SessionRecord{

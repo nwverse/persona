@@ -3,21 +3,19 @@ package node
 import (
 	"context"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
-
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // modelCheckProbe is the model the override check asks the launcher to pass on (model_probe.go): any name the
 // launcher does not fix itself.
-const modelCheckProbe = "persona-model-override-check"
 
-// launcherModels is the launcher's model list. agentType is the agent the user said the launcher runs (the hub's
+// LauncherModels is the launcher's model list. agentType is the agent the user said the launcher runs (the hub's
 // machine config); empty: what it runs. A launcher whose agent has no list to ask for (a compatible CLI, a runtime's) answers
 // with its agent and no models.
 func (n *Node) launcherModels(ctx context.Context, name, agentType string, refresh bool) (proto.LauncherModels, error) {
@@ -37,10 +35,10 @@ func (n *Node) launcherModels(ctx context.Context, name, agentType string, refre
 		}
 		return result, nil
 	}
-	if isDesktopLauncher(name) {
+	if desktopLauncher(name) {
 		return n.claudeDesktopLauncherModels(ctx, refresh)
 	}
-	if isCodexAppLauncher(name) {
+	if codexAppLauncher(name) {
 		return n.codexAppLauncherModels(ctx, refresh)
 	}
 	// A runtime's launcher, as a start in ctx's host runs it (where that host's engine runs only its own launchers, its
@@ -101,11 +99,11 @@ func (n *Node) knownLauncher(ctx context.Context, name string) bool {
 	if _, ok := n.managed.Launcher(name); ok {
 		return true
 	}
-	if isDesktopLauncher(name) {
+	if desktopLauncher(name) {
 		_, offered := n.withDesktopLauncher(nil)
 		return offered
 	}
-	if isCodexAppLauncher(name) {
+	if codexAppLauncher(name) {
 		_, offered := codexdesktop.OfferLauncher(nil, n.sessionScope != nil, n.codexHome(), codexAppCLI)
 		return offered
 	}
@@ -124,7 +122,7 @@ func (n *Node) launcherModelsAgent(ctx context.Context, name, agentType string) 
 	if kind := n.launcherConfig().CatalogAgent(name, agentType); kind != "" {
 		return kind
 	}
-	if _, ok := n.codexLauncher(ctx, name); ok {
+	if _, ok := n.codexCommands().Launcher(ctx, name); ok {
 		return "codex"
 	}
 	if !runtimeowner.ShellLauncherNames()[name] {

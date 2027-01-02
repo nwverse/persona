@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -153,9 +154,9 @@ func normalizeOutsideDecision(in assistantwire.OutsideDecisionRequest) (reviewDe
 			}
 		}
 	}
-	options := make([]DecisionOption, 0, len(in.Options))
+	options := make([]todobook.DecisionOption, 0, len(in.Options))
 	for _, o := range in.Options {
-		options = append(options, DecisionOption{ID: assistantwire.TodoDecisionOptionID(o.ID), Label: o.Label, LeadsTo: o.LeadsTo})
+		options = append(options, todobook.DecisionOption{ID: assistantwire.TodoDecisionOptionID(o.ID), Label: o.Label, LeadsTo: o.LeadsTo})
 	}
 	d, err := readDecision(in.WhyOwner, in.Title, in.Recommend, in.CostOfWaiting, options)
 	if err != nil {
@@ -267,7 +268,7 @@ func (o *outsideRaise) Open(ctx context.Context) (none acceptance.OutsideDecisio
 	todoID := strings.TrimSpace(string(in.TodoID))
 	origin := ""
 	if todoID != "" {
-		parent, ok := s.todoNow(todoID)
+		parent, ok := s.book().Now(todoID)
 		switch {
 		case !ok:
 			return none, outsideErr(http.StatusNotFound, "todo_not_found", db.ErrTodoNotFound)
@@ -358,7 +359,7 @@ func (s *Service) answerOutside(ctx context.Context, id, asked string, answer as
 	}
 	s.askChanged(ctx)
 	s.updateAskCards(ctx, id, cp)
-	if answer.Response != respondExplainFirst {
+	if answer.Response != todobook.RespondExplainFirst {
 		s.todoPushOver(id)
 		s.recordOutsideDecision(ctx, id, &cp)
 		s.closeOutsideBacking(ctx, id)
@@ -425,21 +426,18 @@ func (s *Service) withdrawOutsideForOwnerBacking(ctx context.Context, id string)
 }
 
 func (s *Service) closeOutsideBacking(ctx context.Context, id string) {
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	if !ok || t.DoneAt != nil {
 		return
 	}
 	now := time.Now().UTC()
-	done := true
-	_, err := s.markTodo(ctx, id, func(st todoStore) (*db.TodoRow, error) {
-		return st.UpdateTodo(ctx, id, nil, nil, &done, now)
-	}, func(row *db.TodoRow) error {
-		row.DoneAt, row.UpdatedAt = &now, now
-		row.StateRevision++
-		return nil
-	})
+	effects, applied, err := s.book().CloseOutsideBacking(ctx, id, now)
 	if err != nil && !errors.Is(err, db.ErrTodoNotFound) {
 		s.logf("outside decision backing to-do %s: close: %v", id, err)
+		return
+	}
+	if applied {
+		_, _ = s.publishMark(ctx, effects, true)
 	}
 }
 

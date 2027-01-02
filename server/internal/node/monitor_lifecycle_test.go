@@ -45,7 +45,7 @@ func TestBackgroundMonitorEventsAndLifecycle(t *testing.T) {
 	}
 	read := func() []proto.BackgroundTask {
 		t.Helper()
-		tasks, _, _, pending := n.backgroundTasks(path)
+		tasks, _, _, pending := n.metadata().BackgroundTasks(path)
 		if pending {
 			t.Fatal("small synthetic transcript unexpectedly scanned asynchronously")
 		}

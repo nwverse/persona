@@ -7,7 +7,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -26,7 +25,7 @@ func TestWebPublishVisibleWriteObservation(t *testing.T) {
 		Unpublished: true,
 	}
 	host := newFakeHost(hub)
-	p := webpublishadapt.NewPort(host)
+	p := newTestPort(host)
 
 	var mu sync.Mutex
 	var logs []string

@@ -221,10 +221,8 @@ func TestClosedTaskAgentWaitsForOwnerThenArchivesWithReason(t *testing.T) {
 			if err := s.sendToSession(ctx, "mac", row.SessionID, "Please check one more thing"); err != nil {
 				t.Fatalf("closed task conversation cannot continue: %v", err)
 			}
-			s.todos.mu.Lock()
 			old := time.Now().Add(-time.Hour)
-			s.todos.todos[todo.ID].DoneAt = &old
-			s.todos.mu.Unlock()
+			bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.DoneAt = &old })
 			seen = doneSeen{{"mac", row.SessionID}: {done: old, running: old}}
 
 			// Even an old, idle closed task stays usable while the owner is there.

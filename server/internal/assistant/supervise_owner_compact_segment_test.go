@@ -22,7 +22,7 @@ import (
 // turnStartHeard reports an unclosed newer start and ownerResultDelivery used
 // to return nil before reading any delivery proof. The worker page then holds
 // the original result turn followed by compaction meta notices only.
-func installCompactTailPoison(t *testing.T, s *Service, f *fakeHub, todo Todo, endAt time.Time, tail ...proto.Item) {
+func installCompactTailPoison(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo, endAt time.Time, tail ...proto.Item) {
 	t.Helper()
 	agent := todoNow(s, todo.ID).Agents[0]
 	f.mu.Lock()

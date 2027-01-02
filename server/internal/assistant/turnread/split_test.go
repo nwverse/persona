@@ -1,8 +1,9 @@
 package turnread
 
 import (
-	"github.com/nwverse/persona/server/internal/proto"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func text(role, value string) proto.Item {

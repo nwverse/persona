@@ -88,7 +88,7 @@ func TestCodexNativeQueueSurvivesUnavailableHomeAndRefresh(t *testing.T) {
 	read := func(want []string) {
 		t.Helper()
 		pass := newListRound()
-		for _, row := range n.codexSessionsIn(map[string]bool{}, pass) {
+		for _, row := range (codexCLI{plainCLI{n}}).CodexSessionsIn(map[string]bool{}, pass) {
 			if row.SourceThreadID != remoteRaw {
 				continue
 			}
@@ -197,11 +197,11 @@ func TestCodexQueueExternalDeleteMarksWithdrawnAndFreesEcho(t *testing.T) {
 	}
 	_, _ = f.WriteString(`{"timestamp":"` + sentAt2.Add(time.Second).UTC().Format(time.RFC3339Nano) + `","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"user-msg-2","content":[{"type":"text","text":"delete me"}]}}}` + "\n")
 	_ = f.Close()
-	tf, err := n.file(sid)
-	if err != nil || n.refresh(sid, tf) != nil {
+	tf, err := n.files().Open(sid)
+	if err != nil || n.output().Refresh(sid, tf) != nil {
 		t.Fatalf("refresh: %v", err)
 	}
-	n.echoed(sid, tf, nil)
+	n.messages().Tag(sid, tf, nil)
 	if rec, ok := n.echoes.Record(sid, cidDeleted); !ok || rec.Line != "" || rec.Withdrawn.IsZero() {
 		t.Fatalf("withdrawn record must stay unmatched: %+v", rec)
 	}
@@ -230,7 +230,7 @@ func TestCodexQueueExternalDeleteMarksWithdrawnAndFreesEcho(t *testing.T) {
 	}
 	_, _ = f.WriteString(`{"timestamp":"` + lateAt.Add(time.Second).UTC().Format(time.RFC3339Nano) + `","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"user-msg-3","content":[{"type":"text","text":"slow flush"}]}}}` + "\n")
 	_ = f.Close()
-	if got := n.readEcho(t.Context(), sid, "cid-late").state; got != proto.EchoSeen {
+	if got := n.messages().Read(t.Context(), sid, "cid-late").State(); got != proto.EchoSeen {
 		t.Fatalf("late rollout readEcho = %q, want %q", got, proto.EchoSeen)
 	}
 	if rec, ok := n.echoes.Record(sid, "cid-late"); !ok || rec.Line == "" || !rec.Withdrawn.IsZero() {
@@ -252,7 +252,7 @@ func afterRestart(t interface{ Fatal(...any) }, rec transcriptindex.EchoRecord) 
 		t.Fatal(err)
 	}
 	n := &Node{}
-	n.restoreEchoes(back)
+	n.messages().Restore(back)
 	return n
 }
 
@@ -307,7 +307,7 @@ func TestMarkCodexQueuedWithdrawnFencedByCommitCallback(t *testing.T) {
 	if rec, ok := n.echoes.Record("s1", "cid-requeued"); !ok || !rec.Withdrawn.IsZero() {
 		t.Fatalf("rejected commit polluted echo record: %+v", rec)
 	}
-	n.notifyEcho(transcriptindex.EchoRecord{SessionID: "s1", ClientMsgID: "after"}) // in order: whatever came before it has arrived too
+	n.messages().Notify(transcriptindex.EchoRecord{SessionID: "s1", ClientMsgID: "after"}) // in order: whatever came before it has arrived too
 	waitFor(t, "the later notification", func() bool { return len(hub.got()) > 0 })
 	if got := hub.got(); len(got) != 1 || got[0].ClientMsgID != "after" {
 		t.Fatalf("rejected commit emitted echo notifications: %+v", got)

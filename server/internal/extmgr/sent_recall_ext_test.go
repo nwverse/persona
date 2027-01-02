@@ -15,20 +15,16 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	pserve "github.com/nwverse/persona/server/internal/extension/serve"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// Taking back what an extension's program sent (docs/extensions/connectors.md "Sent as the user"), end to end: a real extension
-// (this test binary run as its program, as PERSONA_TEST_PLUGIN=recall) installed through the hub's routes, rows written
-// the three ways the ledger gets them, and RecallSent asking the program.
+// Taking back what an extension's program sent (docs/extensions/connectors.md "Sent as the user"), end to end.
 
-// serveRecallExtensionForTest is the program of an extension whose connector sends (actions.do answers the message ref the
-// arguments name) and can take a message back: it writes the params of every recall as they came to PERSONA_TEST_RECALL_LOG,
-// and answers by the message ref.
+// serveRecallExtensionForTest is a test extension whose connector sends and supports recall, logging calls to PERSONA_TEST_RECALL_LOG.
 func serveRecallExtensionForTest() {
 	logFile := os.Getenv("PERSONA_TEST_RECALL_LOG")
 	_ = pserve.Serve(context.Background(), os.Stdin, os.Stdout, pserve.Program{ID: os.Getenv("PERSONA_TEST_RECALL_ID"), Version: cmp.Or(os.Getenv("PERSONA_TEST_RECALL_VERSION"), "1.0.0"),
@@ -151,24 +147,23 @@ type recallExtStore struct {
 	led *sentLedgerStore
 }
 
-func (s recallExtStore) RecordSentAsUser(ctx context.Context, r db.SentAsUser) (int64, error) {
+func (s recallExtStore) RecordSentAsUser(ctx context.Context, r connectorwire.SentAsUser) (int64, error) {
 	return s.led.RecordSentAsUser(ctx, r)
 }
-func (s recallExtStore) SentAsUsers(ctx context.Context, before int64, limit int, c string) ([]db.SentAsUser, int64, error) {
+func (s recallExtStore) SentAsUsers(ctx context.Context, before int64, limit int, c string) ([]connectorwire.SentAsUser, int64, error) {
 	return s.led.SentAsUsers(ctx, before, limit, c)
 }
 func (s recallExtStore) PruneSentAsUser(ctx context.Context, before time.Time) (int64, error) {
 	return s.led.PruneSentAsUser(ctx, before)
 }
-func (s recallExtStore) SentAsUserByID(ctx context.Context, id int64) (db.SentAsUser, bool, error) {
+func (s recallExtStore) SentAsUserByID(ctx context.Context, id int64) (connectorwire.SentAsUser, bool, error) {
 	return s.led.SentAsUserByID(ctx, id)
 }
 func (s recallExtStore) MarkSentAsUserRecalled(ctx context.Context, id int64, at time.Time) (bool, error) {
 	return s.led.MarkSentAsUserRecalled(ctx, id, at)
 }
 
-// recallHub is a hub that runs extensions, lets every write of a connector through the gate and keeps the ledger, with a
-// computer "box" connected for the node's gate proxy to report from.
+// recallHub sets up a hub with extensions, in-memory ledger, and computer "box" for node gate reports.
 func recallHub(t *testing.T) (*Manager, *sentLedgerStore) {
 	t.Helper()
 	h := newTestManager(t)
@@ -324,7 +319,7 @@ func TestRecallSentAsksTheExtensionOfEachSource(t *testing.T) {
 			t.Errorf("%s: legacy recall missing from the ledger", row.name)
 		}
 		confirmed := 0
-		got, err := h.RecallSent(context.Background(), row.id, func(context.Context, db.SentAsUser) error {
+		got, err := h.RecallSent(context.Background(), row.id, func(context.Context, connectorwire.SentAsUser) error {
 			confirmed++
 			if len(asksOf(t, logFile+".can")) != asked || len(asksOf(t, logFile)) != asked {
 				t.Errorf("%s: the program was asked before the user agreed", row.name)
@@ -355,7 +350,7 @@ func TestRecallSentAsksTheExtensionOfEachSource(t *testing.T) {
 		}
 	}
 	id := rows[2].id
-	_, err := h.RecallSent(context.Background(), id, func(context.Context, db.SentAsUser) error { t.Error("asked again"); return nil })
+	_, err := h.RecallSent(context.Background(), id, func(context.Context, connectorwire.SentAsUser) error { t.Error("asked again"); return nil })
 	if codeOf(err) != RecallAlreadyRecalled || len(asksOf(t, logFile)) != 3 {
 		t.Fatalf("a second recall: %v, asked %d times", err, len(asksOf(t, logFile)))
 	}
@@ -374,7 +369,7 @@ func TestRecallSentTellsWhatTheExtensionAnswered(t *testing.T) {
 		{"refused", RecallRefused, "the service said no"},
 	} {
 		id := sendThrough(t, h, led, "lark", tc.ref)
-		_, err := h.RecallSent(context.Background(), id, func(context.Context, db.SentAsUser) error { return nil })
+		_, err := h.RecallSent(context.Background(), id, func(context.Context, connectorwire.SentAsUser) error { return nil })
 		if codeOf(err) != tc.code || !strings.Contains(err.Error(), tc.text) || recalledAtOf(led, id) != nil {
 			t.Errorf("%s: %v (code %q), marked %v", tc.ref, err, codeOf(err), recalledAtOf(led, id))
 		}
@@ -395,7 +390,10 @@ func refusedRecall(t *testing.T, h *Manager, led *sentLedgerStore, what string, 
 		return n
 	}
 	before := asked()
-	_, err := h.RecallSent(context.Background(), id, func(context.Context, db.SentAsUser) error { t.Errorf("%s: the user was asked", what); return nil })
+	_, err := h.RecallSent(context.Background(), id, func(context.Context, connectorwire.SentAsUser) error {
+		t.Errorf("%s: the user was asked", what)
+		return nil
+	})
 	if codeOf(err) != RecallNotRecallable || recalledAtOf(led, id) != nil || asked() != before {
 		t.Errorf("%s: %v (code %q), marked %v, extensions asked %d times", what, err, codeOf(err), recalledAtOf(led, id), asked()-before)
 	}
@@ -405,15 +403,12 @@ func refusedRecall(t *testing.T, h *Manager, led *sentLedgerStore, what string, 
 func recallable(t *testing.T, h *Manager, led *sentLedgerStore, what string, id int64, logFile string) {
 	t.Helper()
 	before := len(asksOf(t, logFile))
-	if _, err := h.RecallSent(context.Background(), id, func(context.Context, db.SentAsUser) error { return nil }); err != nil || recalledAtOf(led, id) == nil || len(asksOf(t, logFile)) != before+1 {
+	if _, err := h.RecallSent(context.Background(), id, func(context.Context, connectorwire.SentAsUser) error { return nil }); err != nil || recalledAtOf(led, id) == nil || len(asksOf(t, logFile)) != before+1 {
 		t.Fatalf("%s: %v, marked %v, asked %d (was %d)", what, err, recalledAtOf(led, id), len(asksOf(t, logFile)), before)
 	}
 }
 
-// The gate a node's proxy reported a write through must be one of the extension that provides the row's connector (a
-// row's connector is lark whatever gate it went through): another extension's gate, one nobody has, and a row that names
-// none are not taken back and nothing is sent to any extension; the user is not asked either. Only a gate row is held to
-// this: a write through an extension's own connector is taken back by it.
+// A gate-proxy row's command must belong to the extension providing the row's connector; unrelated gates are refused.
 func TestRecallSentOfAGateRowNeedsTheGateOfTheConnectorsExtension(t *testing.T) {
 	needsLarkModule(t)
 	h, led := recallHub(t)
@@ -440,12 +435,12 @@ func TestRecallSentOfAGateRowWhoseTargetNamesNoReadableGate(t *testing.T) {
 	logFile := filepath.Join(t.TempDir(), "a.log")
 	installRecall(t, h, recallPkg{id: "ext-a", conn: "lark", gate: "examplecli", recall: true, log: logFile}.write(t), "lark")
 	for _, target := range []string{`null`, `{}`, `[]`, `7`, `"examplecli"`, `{"command": ""}`, `{"command": null}`, `{"command": 5}`, `{"command": ["examplecli"]}`} {
-		id, _ := led.RecordSentAsUser(context.Background(), db.SentAsUser{At: time.Now(), Connector: "lark", Action: "POST /conversations/c3/messages",
+		id, _ := led.RecordSentAsUser(context.Background(), connectorwire.SentAsUser{At: time.Now(), Connector: "lark", Action: "POST /conversations/c3/messages",
 			Target: json.RawMessage(target), MessageRef: "ok"})
 		refusedRecall(t, h, led, "the target "+target, id, logFile)
 	}
 	// What is not a gate row is not held to this, whatever its target: the extension's own record of a send names none.
-	id, _ := led.RecordSentAsUser(context.Background(), db.SentAsUser{At: time.Now(), Connector: "lark", Action: "sent.record", Target: json.RawMessage(`[]`), MessageRef: "ok"})
+	id, _ := led.RecordSentAsUser(context.Background(), connectorwire.SentAsUser{At: time.Now(), Connector: "lark", Action: "sent.record", Target: json.RawMessage(`[]`), MessageRef: "ok"})
 	recallable(t, h, led, "a row that is not a gate's", id, logFile)
 }
 
@@ -552,7 +547,7 @@ func TestRecallSentWhenTheExtensionIsOffRemovedOrInstalledAgain(t *testing.T) {
 	logFile := filepath.Join(t.TempDir(), "recalls.log")
 	pkg := recallPkg{id: "ext-a", conn: "lark", gate: "examplecli", recall: true, log: logFile}
 	installRecall(t, h, pkg.write(t), "lark")
-	yes := func(context.Context, db.SentAsUser) error { return nil }
+	yes := func(context.Context, connectorwire.SentAsUser) error { return nil }
 
 	id := sendThrough(t, h, led, "lark", "ok")
 	if code, out := call(t, mux, "PUT", "/api/v1/plugins/ext-a/-/enabled", h.cfg.Token, `{"enabled": false}`); code != 200 {
@@ -613,7 +608,7 @@ func TestRecallSentAfterAnUpgradeThatDeclaresRecall(t *testing.T) {
 	if hasPermission(pv["permissions"], "recalls_sent") {
 		t.Fatalf("shown for an extension that cannot: %v", pv["permissions"])
 	}
-	yes := func(context.Context, db.SentAsUser) error { return nil }
+	yes := func(context.Context, connectorwire.SentAsUser) error { return nil }
 	id := sendThrough(t, h, led, "lark", "ok")
 	if _, err := h.RecallSent(context.Background(), id, yes); codeOf(err) != RecallNotRecallable || len(asksOf(t, logFile)) != 0 {
 		t.Fatalf("an extension that does not declare it: %v, asked %d", err, len(asksOf(t, logFile)))
@@ -672,7 +667,7 @@ func TestRecallSentBeforeTheInstallIsRefusedForAnInstalledExtensionOnly(t *testi
 	ctx := context.Background()
 	before := time.Now().Add(-time.Hour)
 	sentBefore := func(conn string) int64 {
-		id, _ := led.RecordSentAsUser(ctx, db.SentAsUser{At: before, Connector: conn, Action: conn + "_send", Target: json.RawMessage(`{}`), MessageRef: "ok"})
+		id, _ := led.RecordSentAsUser(ctx, connectorwire.SentAsUser{At: before, Connector: conn, Action: conn + "_send", Target: json.RawMessage(`{}`), MessageRef: "ok"})
 		return id
 	}
 	rows := map[string]int64{"chatinstalled": sentBefore("chatinstalled"), "chatdev": sentBefore("chatdev"), "chatbuiltin": sentBefore("chatbuiltin")}
@@ -725,19 +720,22 @@ func TestRecallSentOfAGateRowOfAConnectorNoExtensionProvides(t *testing.T) {
 		t.Fatal(err)
 	}
 	put := func(action, target string) int64 {
-		id, _ := led.RecordSentAsUser(context.Background(), db.SentAsUser{At: time.Now(), Connector: "example", Action: action, Target: json.RawMessage(target), MessageRef: "41"})
+		id, _ := led.RecordSentAsUser(context.Background(), connectorwire.SentAsUser{At: time.Now(), Connector: "example", Action: action, Target: json.RawMessage(target), MessageRef: "41"})
 		return id
 	}
 	for what, command := range map[string]string{"a gate nobody has": "nobodycli", "a gate only an extension has": "examplecli"} {
 		_, err := h.RecallSent(context.Background(), put("POST /conversations/c3/messages", `{"method":"POST","command":"`+command+`"}`),
-			func(context.Context, db.SentAsUser) error { t.Errorf("%s: the user was asked", what); return nil })
+			func(context.Context, connectorwire.SentAsUser) error {
+				t.Errorf("%s: the user was asked", what)
+				return nil
+			})
 		if codeOf(err) != RecallNotRecallable || c.askedCount() != 0 || len(asksOf(t, logFile)) != 0 {
 			t.Fatalf("%s, a row of a built-in connector: %v, asked %d and %d", what, err, c.askedCount(), len(asksOf(t, logFile)))
 		}
 	}
 	// Its own write is taken back, as the gate does not come into it.
 	own := put("example_send", `{}`)
-	if _, err := h.RecallSent(context.Background(), own, func(context.Context, db.SentAsUser) error { return nil }); err != nil || c.askedCount() != 1 {
+	if _, err := h.RecallSent(context.Background(), own, func(context.Context, connectorwire.SentAsUser) error { return nil }); err != nil || c.askedCount() != 1 {
 		t.Fatalf("its own write: %v, asked %d", err, c.askedCount())
 	}
 }
@@ -763,17 +761,14 @@ func ledgerPage(t *testing.T, h *Manager) map[int64]map[string]any {
 	return rows
 }
 
-// The ledger's page says of each row of an extension's connector what a recall of it would say before anyone is asked
-// (can_recall is recallCheck's answer): a row from before the extension's install is not offered, nor a gate row that
-// names no gate, a gate nobody has, or a gate two extensions have; the extension's own rows are, and what the page does not
-// offer a recall refuses too.
+// The ledger page's can_recall matches recallCheck: pre-install, unowned, and ambiguous gate rows are refused.
 func TestSentLedgerPageOffersRecallOfAnExtensionsRowsAsARecallWouldAllow(t *testing.T) {
 	needsLarkModule(t)
 	h, led := recallHub(t)
 	ctx := context.Background()
 	logA, logB := filepath.Join(t.TempDir(), "a.log"), filepath.Join(t.TempDir(), "b.log")
 	put := func(at time.Time, action, target string) int64 {
-		id, err := led.RecordSentAsUser(ctx, db.SentAsUser{At: at, Connector: "lark", Action: action, Target: json.RawMessage(target), MessageRef: "ok"})
+		id, err := led.RecordSentAsUser(ctx, connectorwire.SentAsUser{At: at, Connector: "lark", Action: action, Target: json.RawMessage(target), MessageRef: "ok"})
 		if err != nil {
 			t.Fatal(err)
 		}

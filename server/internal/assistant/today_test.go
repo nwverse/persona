@@ -44,7 +44,7 @@ func TestTodayCardListsPendingReviewBeforeAgentState(t *testing.T) {
 			todo := startedTask(t, s, f)
 			ctx, entered := context.Background(), time.Now().Add(-time.Minute).Truncate(time.Second) // when it began to wait for review
 			f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", State: tc.state, TurnError: tc.turnError})
-			if _, _, err := s.updateSupervisionAt(ctx, todo.ID, entered, func(v *Supervision) bool {
+			if _, _, err := s.updateSupervisionAt(ctx, todo.ID, entered, func(v *todobook.Supervision) bool {
 				v.State = todobook.ReviewPending
 				return true
 			}); err != nil {
@@ -100,7 +100,7 @@ func TestTodayCardPendingReviewScopeAndOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 		if tc.review != "" {
-			if _, _, err := s.updateSupervisionAt(ctx, todo.ID, at, func(v *Supervision) bool {
+			if _, _, err := s.updateSupervisionAt(ctx, todo.ID, at, func(v *todobook.Supervision) bool {
 				v.Supervisor, v.State = tc.origin, tc.review
 				return true
 			}); err != nil {
@@ -108,12 +108,10 @@ func TestTodayCardPendingReviewScopeAndOrder(t *testing.T) {
 			}
 		}
 		// Review waits are not limited to the overnight window used for completed tasks.
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].CreatedAt = at
+		bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.CreatedAt = at })
 		if tc.closed {
-			s.todos.todos[todo.ID].DoneAt = &now
+			bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.DoneAt = &now })
 		}
-		s.todos.mu.Unlock()
 		if tc.agentState != "" {
 			if err := s.linkTodoAgent(ctx, todo.ID, "box", todo.ID, tc.title, "/code/app", "claude"); err != nil {
 				t.Fatal(err)

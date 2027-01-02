@@ -40,7 +40,7 @@ func (n *Node) AppInput(ctx context.Context, id string, msg inputwire.Message, s
 	}
 	if route, ok := sessionexec.RouteFrom(ctx); !ok || route.Kind != proto.SessionRouteTerminal {
 		if n.externalCodex(id) {
-			if n.codexResumableIn(ctx, id, nil) { // nothing runs it: a stopped agent takes no messages (stopped.go, #4754)
+			if n.handoff().Resumable(ctx, id, n.inspectList(nil)) { // nothing runs it: a stopped agent takes no messages (stopped.go, #4754)
 				return true, termflow.StoppedRefusal(id)
 			}
 			return true, telemetry.NodeSendOf(ctx).Via("codex_app").Handed(n.codexPool.SendInput(ctx, id, msg.Text, msg.Images, steer))
@@ -85,7 +85,7 @@ func (n *Node) RuntimeInput(ctx context.Context, id string, msg inputwire.Messag
 
 func (n *Node) ResumeInput(ctx context.Context, id string, msg inputwire.Message, opts inputwire.SendOptions, skills string) error {
 	r := n.resumeWith(id, opts)
-	fresh := n.freshFork(id)
+	fresh := n.sessionLaunch.Branches(&n.mu, n.state).Pending(id)
 	s, err := n.start(ctx, r.cwd, r.launcher, "", id, r.workspaceID, r.mode, r.effort, r.tab, "", "", r.execution)
 	if err != nil {
 		if fresh {
@@ -93,7 +93,7 @@ func (n *Node) ResumeInput(ctx context.Context, id string, msg inputwire.Message
 		}
 		return err
 	}
-	n.forkStarted(id)
+	n.sessionLaunch.Branches(&n.mu, n.state).Started(id)
 	// start returns early when Claude comes up blocked (a dialog of its own): the text would answer it.
 	if err := n.terminalInput().Check(ctx, s.PaneID, n.cli("claude"), inputwire.SendOptions{}); err != nil {
 		return err
@@ -112,16 +112,20 @@ func (n *Node) InputAccess(ctx context.Context, id string) error {
 		return assistantguest.ErrAgent
 	}
 
-	return n.relay().Recheck(ctx, id, n.sessionList)
+	return n.relay().Recheck(ctx, id, n.listing().List)
 }
 
 func (n *Node) AssistantInput(id string) bool {
 	return n.isAssistantSession(id) || n.runtimeAssistant(id)
 }
 
-func (n *Node) RequiresResume(id string) bool { return n.codexPath(id) != "" || n.traexPath(id) != "" }
+func (n *Node) RequiresResume(id string) bool {
+	return n.identityReader().Path(id) != "" || n.traexPath(id) != ""
+}
 
-func (n *Node) CanOpen(id string) bool { return n.freshFork(id) || n.desktopSession(id) }
+func (n *Node) CanOpen(id string) bool {
+	return n.sessionLaunch.Branches(&n.mu, n.state).Pending(id) || n.desktopSession(id)
+}
 
 func (n *Node) HasHistory(id string) bool {
 	return n.claudeTranscript(id, true) != "" || n.RequiresResume(id)

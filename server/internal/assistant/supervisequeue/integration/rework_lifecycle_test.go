@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -287,7 +288,7 @@ func TestReworkRetryConsumesOneUnsentAttempt(t *testing.T) {
 			cold := assistant.New(assistant.Options{Hub: h, Devices: autoReviewDevices{hub: h}, Store: func() assistant.Store { return st }, Logf: h.logf})
 			view := callTodoGet(t, cold, arTodoID)
 			st.mu.Lock()
-			var reviews []assistant.TaskReview
+			var reviews []todobook.TaskReview
 			err := json.Unmarshal(st.supervision[0].Reviews, &reviews)
 			st.mu.Unlock()
 			if err != nil || len(reviews) != 1 || reviews[0].Delivery.Attempt == "" {

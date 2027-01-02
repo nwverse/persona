@@ -47,10 +47,10 @@ func (s *Service) conclusionQuestion(ctx context.Context, ev *botcard.MessageEve
 	if !ask.Conclusion || text == "" {
 		return false
 	}
-	todo, ok := s.todoNow(id)
+	todo, ok := s.book().Now(id)
 	literal := unquoteOption(text)
 	question := strings.ContainsAny(text, "?？") // i18n-ignore: question marks in the owner's reply, never shown
-	if manualTerminalAnswer(&ask, text, todo.Agents) && (!question || literal == ask.Recommend || slices.ContainsFunc(ask.Options, func(o DecisionOption) bool { return o.Label == literal })) {
+	if manualTerminalAnswer(&ask, text, todo.Agents) && (!question || literal == ask.Recommend || slices.ContainsFunc(ask.Options, func(o todobook.DecisionOption) bool { return o.Label == literal })) {
 		return false // acceptReply refuses the option; a question must repeat the displayed label verbatim
 	}
 	if !question {
@@ -68,7 +68,7 @@ func (s *Service) conclusionQuestion(ctx context.Context, ev *botcard.MessageEve
 	}
 	cfg := s.settings(ctx)
 	target := botTarget{Kind: targetMain, TodoID: id}
-	supervisor := cmp.Or(supervisorOf(todo), cfg.Main)
+	supervisor := cmp.Or(todobook.SupervisorOf(todo), cfg.Main)
 	if supervisor == cfg.Main {
 		supervisor = s.ownSupervisor(cfg)
 	}
@@ -112,7 +112,7 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		s.noteAlreadyHandled(ctx, messageID, l, id, ids...)
 		return true
 	}
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	ask, _ := s.accept.Ask(id)
 	card := slices.IndexFunc(ids, func(mid string) bool { return mid != "" && slices.Contains(ask.Messages, mid) })
 	if card < 0 {
@@ -355,7 +355,7 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 }
 
 // resumeUserCheckFeedbackRound recovers one persisted owner feedback round: reopen the task, apply the pipeline rework under the round's operation key (or recognize it already applied), then append its feed item once.
-func (s *Service) resumeUserCheckFeedbackRound(ctx context.Context, t Todo, conversation string, round acceptfeedback.Round) (assistantwire.FeedItem, error) {
+func (s *Service) resumeUserCheckFeedbackRound(ctx context.Context, t todobook.Todo, conversation string, round acceptfeedback.Round) (assistantwire.FeedItem, error) {
 	key := acceptfeedback.Key(t.ID, round.AskedAt)
 	rerouted, err := s.preflightUserCheckFeedbackPipelineRequest(ctx, t, round.Text, key, round.At)
 	if err != nil {
@@ -368,7 +368,7 @@ func (s *Service) resumeUserCheckFeedbackRound(ctx context.Context, t Todo, conv
 		return assistantwire.FeedItem{}, err
 	}
 	cur := t
-	if latest, ok := s.todoNow(t.ID); ok {
+	if latest, ok := s.book().Now(t.ID); ok {
 		cur = latest
 	}
 	res, err := s.syncRolePipelineTaskReviewRequest(ctx, cur, todobook.ReviewRework, round.Text, nil, key, round.At)
@@ -472,7 +472,7 @@ func (s *Service) withdrawDecisionHandoff(ctx context.Context, id string, askedA
 }
 
 func (s *Service) handoffSuppressedOrTold(ctx context.Context, g supervisequeue.Signal) bool {
-	t, known := s.todoNow(g.Todo)
+	t, known := s.book().Now(g.Todo)
 	if !s.supervisionAllowed(ctx, g) || known && s.reporterStopped(ctx, t.Origin) {
 		return true
 	}
@@ -544,13 +544,13 @@ func (s *Service) applyAcceptanceLocked(ctx context.Context, id, card string, as
 		return t.Supervision != nil && (t.Supervision.State == todobook.ReviewUserCheck || a.PassPending(taskFacts(t)))
 	}
 	ownerCheck := func() bool { return verifying() && !a.Conclusion } // the owner's Pass is what accepts the task
-	deliverable := func() *TaskReview {                               // the delivery the Pass is for; nil: it cannot be passed as it is
+	deliverable := func() *todobook.TaskReview {                      // the delivery the Pass is for; nil: it cannot be passed as it is
 		if r := todobook.OwnerDeliveryReview(t.Supervision); r != nil && !r.Cannot && a.Outcome != acceptance.OutcomeCannot && r.DeliveryRecheck == nil {
 			return r
 		}
 		return nil
 	}
-	var delivery *reviewDelivery
+	var delivery *todobook.ReviewDelivery
 	if ownerCheck() && t.DoneAt == nil {
 		review := deliverable()
 		if review == nil {
@@ -559,7 +559,7 @@ func (s *Service) applyAcceptanceLocked(ctx context.Context, id, card string, as
 		if delivery, err = s.resolveOwnerPassDelivery(ctx, t, review.VerifiedDelivery); err != nil {
 			return acceptResult{}, err
 		}
-		t, _ = s.todoNow(id)
+		t, _ = s.book().Now(id)
 		if a, ok, err = s.accept.Passable(ctx, id, a.AskedAt, card, byDefault, taskFacts(t)); err != nil || !ok {
 			return acceptResult{}, err
 		}
@@ -594,7 +594,7 @@ func (s *Service) applyAcceptanceLocked(ctx context.Context, id, card string, as
 			return acceptResult{}, db.ErrTodoNotFound
 		}
 		leadsTo := ""
-		if option := slices.IndexFunc(a.Options, func(o DecisionOption) bool { return o.Label == a.Recommend }); option >= 0 {
+		if option := slices.IndexFunc(a.Options, func(o todobook.DecisionOption) bool { return o.Label == a.Recommend }); option >= 0 {
 			leadsTo = fullOptionLeadsTo(&a, option)
 		}
 		return s.settleFindingDrop(ctx, t, &a, a.Recommend, leadsTo, false)
@@ -620,7 +620,7 @@ func (s *Service) applyAcceptanceLocked(ctx context.Context, id, card string, as
 
 // takeDecision sends the recommendation of decision a of task id (t, as last read) and ends it once that is on its way. The decision stays
 // visible while it is sent, so that clients never fall back to legacy missing-options copy during a slow delivery.
-func (s *Service) takeDecision(ctx context.Context, id string, t Todo, a acceptance.Ask, byDefault bool, completeDismissal func()) (acceptResult, error) {
+func (s *Service) takeDecision(ctx context.Context, id string, t todobook.Todo, a acceptance.Ask, byDefault bool, completeDismissal func()) (acceptResult, error) {
 	asked := a.AskedAt
 	a, ok, err := s.accept.Take(ctx, id, asked, byDefault, taskFacts(t))
 	if err != nil || !ok {
@@ -636,7 +636,7 @@ func (s *Service) takeDecision(ctx context.Context, id string, t Todo, a accepta
 	}
 	// Ordinary decisions already have a saved answer receipt. A recurring
 	// check needs its answer saved here before it can authorize a follow-up.
-	idx := slices.IndexFunc(a.Options, func(o DecisionOption) bool { return o.Label == a.Recommend })
+	idx := slices.IndexFunc(a.Options, func(o todobook.DecisionOption) bool { return o.Label == a.Recommend })
 	var taken acceptance.Ask
 	if a.Check != "" && !a.ByDefault && a.FollowUp(idx) != nil {
 		taken, err = s.accept.EndAnswered(ctx, id, asked, "", "", "", nil)
@@ -663,7 +663,7 @@ func (s *Service) takeDecision(ctx context.Context, id string, t Todo, a accepta
 
 // passRound accepts round a of task id, which is no decision and whose to-do t may be gone, and does what follows: for one the owner was to verify
 // (ownerCheck) the task closes on delivery, or its round waits again.
-func (s *Service) passRound(ctx context.Context, id string, t Todo, a acceptance.Ask, ownerCheck bool, delivery *reviewDelivery, completeDismissal func()) (acceptResult, error) {
+func (s *Service) passRound(ctx context.Context, id string, t todobook.Todo, a acceptance.Ask, ownerCheck bool, delivery *todobook.ReviewDelivery, completeDismissal func()) (acceptResult, error) {
 	before := a.AcceptedAt // before: set when an interrupted Pass is followed through
 	a, ok, err := s.accept.Pass(ctx, id, a.AskedAt, taskFacts(t))
 	if err != nil || !ok {
@@ -692,14 +692,14 @@ func (s *Service) passRound(ctx context.Context, id string, t Todo, a acceptance
 				s.accept.TakePassBack(ctx, id, a.AskedAt, before)
 				s.askChanged(ctx)
 				if isInvestigationGuardError(err) {
-					if cur, ok := s.todoNow(id); ok {
+					if cur, ok := s.book().Now(id); ok {
 						s.notifySupervisorInvestigationReviewBlocked(ctx, cur, err)
 					}
 					return acceptResult{}, err
 				}
 				return acceptResult{}, fmt.Errorf("%w: %w", acceptance.ErrStore, err)
 			}
-		} else if cur, ok := s.todoNow(id); ok {
+		} else if cur, ok := s.book().Now(id); ok {
 			if err := s.investigationCloseError(ctx, cur); err != nil {
 				if before.IsZero() {
 					s.accept.TakePassBack(ctx, id, a.AskedAt, before)
@@ -708,18 +708,15 @@ func (s *Service) passRound(ctx context.Context, id string, t Todo, a acceptance
 				return acceptResult{}, err
 			}
 		}
-		v, changed, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
-			if v.State != todobook.ReviewUserCheck {
-				return false
-			}
-			v.State = todobook.ReviewAccepted
-			return true
-		})
+		out, changed, err := s.book().AcceptRound(ctx, id, s.supervisionDB(), s.todoDB() != nil)
 		if err != nil {
 			s.logf("task %s: owner verification: %v", id, err)
 			return acceptResult{}, fmt.Errorf("%w: %w", acceptance.ErrStore, err)
 		}
-		if cur, ok := s.todoNow(id); ok {
+		s.ledgerCommitEffects(ctx, id, out)
+		s.notifyLedgerProgress(out.Progress())
+		v := out.Ledger()
+		if cur, ok := s.book().Now(id); ok {
 			if pipelineErr := s.syncOwnerPassPipeline(ctx, cur); pipelineErr != nil {
 				s.logf("task %s: owner Pass collaboration pipeline: %v", id, pipelineErr)
 				s.askChanged(ctx)
@@ -741,7 +738,7 @@ func (s *Service) passRound(ctx context.Context, id string, t Todo, a acceptance
 }
 
 // syncOwnerPassPipeline completes an owner Pass's collaboration pipeline and returns any save failure, so the owner is never told the Pass succeeded before the pipeline accepted it. A retry of the same acceptance round reruns this idempotently.
-func (s *Service) syncOwnerPassPipeline(ctx context.Context, t Todo) error {
+func (s *Service) syncOwnerPassPipeline(ctx context.Context, t todobook.Todo) error {
 	if !s.rolePipelineOn(ctx) {
 		return nil
 	}
@@ -766,7 +763,7 @@ func (s *Service) redrawAskCards(ctx context.Context, id string) {
 
 // updateAskCards redraws every card of task id's ask a as it is now and reports any failed update.
 func (s *Service) updateAskCards(ctx context.Context, id string, a acceptance.Ask) error {
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	if !ok {
 		return db.ErrTodoNotFound
 	}

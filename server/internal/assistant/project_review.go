@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/projectreview"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -59,7 +60,7 @@ type projectReviewEvent struct {
 // hub's own clock (an owner input as the hub queued it) and must not predate the assignment. Node times (turn
 // ends, session rows) pass zero: the fleet reports them for the agent as it is assigned now, a first turn can end
 // before the hub writes the link, and a node clock can run behind the hub's.
-func (p *projectReview) taskBinding(ref SessionRef, task Todo, at time.Time) (projectReviewBinding, bool) {
+func (p *projectReview) taskBinding(ref SessionRef, task todobook.Todo, at time.Time) (projectReviewBinding, bool) {
 	if p == nil || !p.Enabled || ref == p.Target || task.Cancelled() || task.Origin == "" ||
 		!ownconfig.IsProjectReviewRef(task.ID) ||
 		!(task.Project == "" && p.ReviewUnassigned || slices.Contains(p.Projects, task.Project)) {
@@ -146,7 +147,7 @@ func (s *Service) projectReviewOwnerInput(ctx context.Context, in assistantwire.
 	return p.record(ctx, b, "owner_input", projectReviewOwnerRef(string(in.MessageID)), "", time.Time{})
 }
 
-func (s *Service) projectReviewTurn(ctx context.Context, task Todo, row proto.Session, end turns.TurnClose, state string) {
+func (s *Service) projectReviewTurn(ctx context.Context, task todobook.Todo, row proto.Session, end turns.TurnClose, state string) {
 	p := s.projectReview
 	// The task ledger already decided that this turn is the task's (task_turns.go); end.At is the node's clock.
 	b, ok := p.taskBinding(SessionRef{MachineID: row.MachineID, SessionID: row.SessionID}, task, time.Time{})

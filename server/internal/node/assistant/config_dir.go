@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -122,14 +123,22 @@ func IsManagedAPIKeyClaude(l proto.ManagedLauncher, providerEnv ProviderEnv) boo
 // A nil scope leaves the choice to the launcher and conversation. An explicit
 // "default" means Claude's unset directory, including its home-level login.
 type Profiles struct {
+	owner                      *Owner
 	home, dir, bin, defaultDir string
 	scope, start               *string
 	managed                    *machineops.ManagedLaunchers
 	probe                      func(context.Context, string) (mprobe.Probe, error)
+	shell                      ShellLauncherLister
+	logger                     *log.Logger
 }
 
-func NewProfiles(home, dir, bin, defaultDir string, scope, start *string, managed *machineops.ManagedLaunchers, probe func(context.Context, string) (mprobe.Probe, error)) Profiles {
-	return Profiles{home: home, dir: dir, bin: bin, defaultDir: defaultDir, scope: scope, start: start, managed: managed, probe: probe}
+// ShellLauncherLister is the login-shell discovery fact used to recognize another launcher's profile.
+type ShellLauncherLister interface {
+	List(context.Context, ...bool) ([]proto.Launcher, error)
+}
+
+func (o *Owner) Profiles(home, dir, bin, defaultDir string, scope, start *string, managed *machineops.ManagedLaunchers, probe func(context.Context, string) (mprobe.Probe, error), shell ShellLauncherLister, logger *log.Logger) Profiles {
+	return Profiles{owner: o, home: home, dir: dir, bin: bin, defaultDir: defaultDir, scope: scope, start: start, managed: managed, probe: probe, shell: shell, logger: logger}
 }
 
 func (d Profiles) Root() string {

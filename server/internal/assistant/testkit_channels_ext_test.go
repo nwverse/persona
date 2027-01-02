@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -827,7 +828,8 @@ func newBoardEnvOn(t *testing.T, st *memStore) *boardEnv {
 	e.d.setSessions("server", []proto.Session{{SessionID: "asm", Cwd: "/home/u/.persona/assistant"}})
 	e.d.setSessions("box", []proto.Session{{SessionID: "ag1", Cwd: "/code", PaneID: "%1", Title: "登录修复"}, {SessionID: "ag2", Cwd: "/code2", PaneID: "%2"}})
 	e.s = withSettings(t, e.f, New(Options{Hub: e.f, Store: func() Store { return e.st }, Logf: testLogf(t), Devices: e.d}))
-	e.s.todos.loaded, e.s.todos.todos, e.s.todos.activeBySession = true, map[string]*Todo{}, map[[2]string]string{}
+	replaceTodoRowsForTest(e.s, map[string]*todobook.Todo{})
+	replaceActiveForTest(e.s, map[[2]string]string{})
 	e.s.setBoardTimer(t, e.clk.Now, e.clk.After)
 	e.s.fleetUp.Store(true) // the fleet is up; the tests of a start before it say otherwise
 	return e
@@ -1105,7 +1107,7 @@ func ownerAsk(id, text string) botcard.MessageEvent {
 func (e *askEnv) ask(ev botcard.MessageEvent) {
 	e.t.Helper()
 	feishuHand(e.t, e.s, e.f, ev, assistantwire.FeishuFromElsewhere)
-	e.s.todos.titling.Wait()
+	e.s.tasks.titling.Wait()
 }
 
 // textsTo are the texts the bot wrote into chat (feishu.text with that chat_id).
@@ -1690,7 +1692,7 @@ func rootEvent(id, text string) botcard.MessageEvent {
 func (e *threadEnv) deliver(ev botcard.MessageEvent) {
 	e.t.Helper()
 	feishuSay(e.t, e.s, e.f, nil, ev, "")
-	e.s.todos.titling.Wait() // the model naming a to-do a topic opened (the fake has none to ask: the title stays)
+	e.s.tasks.titling.Wait() // the model naming a to-do a topic opened (the fake has none to ask: the title stays)
 }
 
 // handoff is a message sent on to a conversation.
@@ -1790,7 +1792,7 @@ func (s *Service) feishuCardWanted(ctx context.Context, ix proto.Interaction) bo
 }
 
 // newLarkBatchDecisionEnv: an in-memory Service with n supervised tasks, each with an active agent, for -race tests of Feishu batch decision cards.
-func newLarkBatchDecisionEnv(t *testing.T, n int) (*Service, *fakeHub, []Todo) {
+func newLarkBatchDecisionEnv(t *testing.T, n int) (*Service, *fakeHub, []todobook.Todo) {
 	t.Helper()
 	s, f := newQuietServiceOn(t, nil)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
@@ -1820,24 +1822,20 @@ func newLarkBatchDecisionEnv(t *testing.T, n int) (*Service, *fakeHub, []Todo) {
 		}
 	}
 	waitFor(t, "all task agent links", func() bool {
-		s.todos.mu.RLock()
-		defer s.todos.mu.RUnlock()
 		linked := 0
-		for _, td := range s.todos.todos {
+		for _, td := range todoRowsForTest(s) {
 			if len(td.Agents) == 1 {
 				linked++
 			}
 		}
 		return linked == n
 	})
-	var todos []Todo
-	s.todos.mu.RLock()
-	for _, td := range s.todos.todos {
+	var todos []todobook.Todo
+	for _, td := range todoRowsForTest(s) {
 		if len(td.Agents) == 1 {
 			todos = append(todos, *td)
 		}
 	}
-	s.todos.mu.RUnlock()
 	if len(todos) != n {
 		t.Fatalf("got %d linked todos, want %d", len(todos), n)
 	}

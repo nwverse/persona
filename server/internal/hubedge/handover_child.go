@@ -297,15 +297,15 @@ func isHandoverAudioDeferErr(ctx context.Context, err error) bool {
 }
 
 // RunChildHandoverSwitch coordinates Child Mode hot handover around Slot.SwitchWithHandover:
-// calls manager.handover.prepare with caller's full ctx (never truncating valid 2h D3 audio deferral),
-// aborts non-forced updates with ErrBusy when prepare defers/times out on active audio instead of cold-killing
-// audio, and invokes bypass-hold manager.handover.abort + local hold cleanup on any prepare/switch failure.
+// Only preparation spends the activity budget. The actual switch and abort
+// retain their own contexts, including after audio used the remaining time.
 func RunChildHandoverSwitch(
 	ctx context.Context,
 	slot *Slot,
 	target string,
 	build int64,
 	idle bool,
+	deadline time.Time,
 	prepareBuiltin bool,
 	isHolding func() bool,
 	callAsIs func(ctx context.Context, method string, params, out any) error,
@@ -331,14 +331,21 @@ func RunChildHandoverSwitch(
 		}
 	}
 	var handoverGen int64
-	if assistantwire.HotHandoverEnabled() && prepareBuiltin && callAsIs != nil {
+	withinGrace := func() bool { return deadline.IsZero() || time.Now().Before(deadline) }
+	if assistantwire.HotHandoverEnabled() && prepareBuiltin && callAsIs != nil && withinGrace() {
+		prepCtx := ctx
+		if !deadline.IsZero() {
+			var cancel context.CancelFunc
+			prepCtx, cancel = context.WithDeadline(ctx, deadline)
+			defer cancel()
+		}
 		var prep assistantwire.ManagerHandoverPrepareReply
-		perr := callAsIs(ctx, assistantwire.MethodManagerHandoverPrepare, assistantwire.ManagerHandoverPrepareRequest{Reason: "hub_update"}, &prep)
+		perr := callAsIs(prepCtx, assistantwire.MethodManagerHandoverPrepare, assistantwire.ManagerHandoverPrepareRequest{Reason: "hub_update"}, &prep)
 		if perr != nil {
 			if isHolding != nil && isHolding() {
 				runAbort(0, perr.Error())
 			}
-			if idle && isHandoverAudioDeferErr(ctx, perr) {
+			if idle && withinGrace() && isHandoverAudioDeferErr(prepCtx, perr) {
 				logf("update: hot handover prepare deferred on active audio (%v); waiting for idle", perr)
 				return fmt.Errorf("%w: %v", ErrBusy, perr)
 			}
@@ -347,7 +354,7 @@ func RunChildHandoverSwitch(
 			handoverGen = prep.Generation
 		}
 	}
-	err := slot.SwitchWithHandover(ctx, target, "", KindUpdate, build, handoverGen, idle)
+	err := slot.SwitchWithHandover(ctx, target, "", KindUpdate, build, handoverGen, idle && withinGrace())
 	if err != nil && (handoverGen > 0 || (isHolding != nil && isHolding())) {
 		runAbort(handoverGen, err.Error())
 	}

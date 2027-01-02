@@ -11,11 +11,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable/approvalstore"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -280,7 +280,7 @@ func TestPersonaSettingsDiscoveredOptInRejectsStaleSignatureAndAutonomousBypass(
 
 	// Verify durable approval envelope was persisted for the pending card.
 	state, _, _, _, found, err := store.GetPreparedApproval(ctx, card.ID)
-	if err != nil || !found || state != db.PreparedApprovalPending {
+	if err != nil || !found || state != approvalstore.PreparedApprovalPending {
 		t.Fatalf("durable approval not saved: found=%v state=%q err=%v", found, state, err)
 	}
 

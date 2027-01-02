@@ -3,14 +3,15 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 
 	"github.com/nwverse/persona/server/internal/localpath"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 )
 
 // knowsConversation: the node has conversation id already (a process, or its transcript): a start under it is that
@@ -46,7 +47,7 @@ func (n *Node) sessionFlags() nodeassistant.SessionFlags {
 	if n == nil {
 		return nodeassistant.SessionFlags{}
 	}
-	return nodeassistant.NewSessionFlags(n.state, &n.processes, &n.mu, subagentSep)
+	return nodeassistant.NewSessionFlags(n.state, &n.processes, stream.SubagentSep)
 }
 
 func (n *Node) guestPaths(pass *listRound) assistantguest.Paths {
@@ -55,7 +56,7 @@ func (n *Node) guestPaths(pass *listRound) assistantguest.Paths {
 	if pass != nil {
 		fs := pass.files()
 		if fs != nil {
-			r = sessionassistant.PathResolver{DiskCase: func(path string) string { return localpath.DiskCaseIn(path, &fs.diskNames) }, RealPath: fs.realPath}
+			r = sessionassistant.PathResolver{DiskCase: func(path string) string { return localpath.DiskCaseIn(path, fs.DiskNames()) }, RealPath: fs.RealPath}
 		}
 		memo = &pass.guests
 	}
@@ -66,7 +67,7 @@ func (n *Node) guestPaths(pass *listRound) assistantguest.Paths {
 }
 
 func (n *Node) guests(pass *listRound) assistantguest.Sessions {
-	return assistantguest.NewSessions(n.guestPaths(pass), n.state, n.runtimes, n.claudeTranscript, subagentSep)
+	return assistantguest.NewSessions(n.guestPaths(pass), n.state, n.runtimes, n.claudeTranscript, stream.SubagentSep)
 }
 
 func (n *Node) deleteRoom(ctx context.Context, params json.RawMessage) (any, error) {
@@ -77,7 +78,7 @@ func (n *Node) deleteRoom(ctx context.Context, params json.RawMessage) (any, err
 	if err != nil {
 		return nil, err
 	}
-	n.cancelAssistantRecovery(room.SessionID())
+	n.seat().CancelRecovery(room.SessionID())
 	err = room.Remove(func(id string, remote bool) bool {
 		if remote {
 			if n.runtimes != nil {
@@ -87,8 +88,8 @@ func (n *Node) deleteRoom(ctx context.Context, params json.RawMessage) (any, err
 			}
 			return false
 		}
-		p := n.takeAssistant(id)
-		return p != nil && stopAndWait([]*nodeassistant.Process{p}) > 0
+		p := n.seat().Take(id)
+		return p != nil && nodeassistant.StopAndWait([]*nodeassistant.Process{p}, keeperStopGrace, keeperKillWait) > 0
 	})
 	if err != nil {
 		return nil, err

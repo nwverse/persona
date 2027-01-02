@@ -2,6 +2,15 @@
 
 Pitfalls, unusual behavior, and the trade-offs made at the time (originally in "Lessons" in `CLAUDE.md`; see the index in `docs/lessons/README.md`). Add new lessons to the relevant section, or start a section if none fits.
 
+## An edit label is not a rewind decision (#52822)
+
+A busy conversation can still show Edit, and a message with images on an older node can show Edit as new
+while allowing a conversation rewind. Check both decisions independently. Only a peer advertising any-point
+rewind can offer a stop, and only owner text goes back into the composer.
+
+Older branch payloads can omit the anchor already present in the active version group. An empty anchor is
+explicit: it precedes the first message. Missing or invalid time hints must not hide explicitly anchored cards.
+
 ## A tool name must be a string (#52259)
 
 Serde can decode `{"Edit":null}` as the unit variant `Edit`. That would turn a malformed tool name into a
@@ -49,6 +58,11 @@ passed because its mock hub always sent a verdict. A mock must leave out what th
 When comparing a settled round across readers (#52221), check the hub's lock separately from its display mark.
 An unpaired command has no failure to mark. Compare a page using the actual timeline entry, then replay the raw
 items too: a lock can conceal a broken local failure detector, and a raw read cannot recover every page verdict.
+
+A bound delivery is not by itself permission to fold (#52456). `prompts.StructuredItemSource` recognizes
+scheduler segments that raw `ItemSource` does not. Check `FormalReplies` on the original items, not a copy with
+an inferred source: the latter would hide a difference between the readers. An unpaired owner action can also
+invalidate a later silent finish. Put a generation error after that receipt to check the mark as well as the lock.
 
 ## Inline HTML is not one Markdown node (#9420)
 
@@ -328,7 +342,7 @@ A view that fetches once per id cannot recover when the store puts the same id b
   an agent started normally must keep whatever its launcher decided.
 - Symptom to recognize: a pane whose Claude works and herdr reports an id, and a `sessions/<pid>.json` that names a session
   id whose `projects/…/<id>.jsonl` never appears. (The pid file has no transcript path; node derives it from the session id —
-  `transcriptPath` in `node/transcript_files.go` looks for `<config dir>/projects/*/<id>.jsonl`.) Check the node's own environment
+  `transcriptPath` in `node/transcriptindex/stream/paths.go` looks for `<config dir>/projects/*/<id>.jsonl`.) Check the node's own environment
   for the child flag first (`/proc/<pid>/environ`, on macOS `KERN_PROCARGS2`), then the pane shell's.
 
 ## A session's cwd follows `cd` (#2368, Claude Code 2.1.319)
@@ -503,6 +517,9 @@ A view that fetches once per id cannot recover when the store puts the same id b
 
 ## Structural tool-input clipping must count its own marker (#2907)
 
+- Count bytes in the reader's own encoding (#52736). For example `1e20` costs four bytes on the incoming wire but
+  21 after `JSON.stringify`. A line separator costs three bytes in the SDK and six in Go. Check entire outputs from
+  both readers; a matching kept count alone can hide a wrong original size in the note.
 - A size-indexed clip pass must include the appended marker, its root comma and every change in the omission counts before
   deciding to stop. Excluding the marker makes an exactly full result cross the budget only when the final JSON is encoded.
   Keep the marker as a fixed root suffix: ordinary tail removal would otherwise delete it when the root is the widest object.

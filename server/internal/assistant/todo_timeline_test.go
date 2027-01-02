@@ -470,9 +470,7 @@ func TestTodoTimelineHiddenFromAnExtension(t *testing.T) {
 			// The same leader agent also worked in the health space on another task: every link counts, so the hidden
 			// one decides the composite ref however the todo map is ordered (#35958).
 			at := time.Now().UTC()
-			e.s.todos.mu.Lock()
-			e.s.todos.todos["todo_hotfix"] = &Todo{ID: "todo_hotfix", Title: "Ship the hotfix", CreatedAt: at, UpdatedAt: at, DoneAt: &at, Spaces: []TodoSpace{}, Agents: []TodoAgent{{MachineID: "server", SessionID: "lead1", Cwd: health, Source: sourceLeader, LinkedAt: at, ReleasedAt: &at}}}
-			e.s.todos.mu.Unlock()
+			putTodoAt(e.s, "todo_hotfix", todobook.Todo{ID: "todo_hotfix", Title: "Ship the hotfix", CreatedAt: at, UpdatedAt: at, DoneAt: &at, Spaces: []todobook.TodoSpace{}, Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: "lead1", Cwd: health, Source: sourceLeader, LinkedAt: at, ReleasedAt: &at}}})
 			ctx := context.Background()
 			if got := e.s.unshownConversations(ctx, []string{leaderRef("server", "lead1")}); !got["server/lead1"] {
 				t.Fatalf("a hidden linked space must block the composite ref: %v", got)

@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/missingreply"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
@@ -94,6 +95,7 @@ type ownChange struct {
 	stage        func(*settings.BatchRows) error
 	summary      string                   // for the assistant: the change made nothing to do
 	cardText     func(l i18n.Lang) string // what the card says, in the user's language
+	cardNote     func(l i18n.Lang) string // transient advisory lines shown on the card, excluded from stale checks
 	apply        func(ctx context.Context) (string, error)
 	// Exact batches advance the captured revision once per preceding modelProfileWrite.
 	// An external write still conflicts.
@@ -241,6 +243,19 @@ func (c *ownChange) card(l i18n.Lang) string {
 	return c.summary
 }
 
+func (s *Service) setHideDispatchedAgents(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	ch, err := settings.HideDispatchedAgentsSet(s.agentPrefs, adaptSettingsChange)(ctx, raw)
+	if err != nil || ch == nil || ch.apply == nil {
+		return ch, err
+	}
+	before, after, restoreArgs, ok := settings.HideDispatchedAgentsReversal(ctx, s.agentPrefs, raw)
+	if !ok {
+		return ch, nil
+	}
+	ch.reversible = &reversibleSetting{before: reversibleSettingJSON(before), after: reversibleSettingJSON(after), customSave: ch.apply, restoreTool: settings.ToolName, restoreArgs: restoreArgs}
+	return ch, nil
+}
+
 func (s *Service) ownSettings(ctx context.Context) []ownSetting {
 	values := moduleValues(s, ctx)
 	return slices.DeleteFunc(s.allOwnSettings(ctx), func(o ownSetting) bool {
@@ -332,7 +347,7 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 			set: s.setOutboundDocBriefMode},
 		s.hiddenDirSetting(),
 		s.blockedHerdrSessionsSetting(),
-		{Setting: settings.ManagerEntry(settings.HideDispatchedAgentsKey, getSet), get: settings.HideDispatchedAgentsGet(s.agentPrefs), set: settings.HideDispatchedAgentsSet(s.agentPrefs, adaptSettingsChange)},
+		{Setting: settings.ManagerEntry(settings.HideDispatchedAgentsKey, getSet), get: settings.HideDispatchedAgentsGet(s.agentPrefs), set: s.setHideDispatchedAgents},
 		{Setting: settings.ManagerEntry(modulesKey, getSet),
 			get: func(ctx context.Context) (string, error) { return s.moduleChanges.JSON(ctx, s.store()) }, set: s.setModuleSwitch},
 		{Setting: settings.ManagerEntry(standing.Key, getSet),
@@ -713,6 +728,24 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		{Setting: settings.ManagerEntry("assistant.limit_fallbacks", getSet), get: s.getLimitFallbacks, set: s.setLimitFallbacks},
 		{Setting: settings.ManagerEntry("assistant.rulebooks", getSet), get: s.rulebooks().GetRulebooks, set: s.setRulebooks},
 		{Setting: settings.ManagerEntry("assistant.factbooks", getSet), get: s.rulebooks().GetFactbooks, set: s.setFactbooks},
+		{Setting: settings.ManagerEntry(settings.MachineIDKey, getSet),
+			get: settings.MachineIDGet(func(ctx context.Context) (string, string, string, string, []Device) {
+				cfg := s.settings(ctx)
+				return cfg.MachineID, s.launcherNow(ctx), cfg.Main, cfg.mainRouteMachine(), s.devices(ctx)
+			}),
+			set: settings.MachineIDSet(settings.NewMachineIDHost(s.registeredDefaultMachine,
+				func(ctx context.Context) (string, string, string, bool) {
+					b, ok := s.settingsLastGood(ctx)
+					b = s.effective(ctx, b)
+					return b.MachineID, b.Main, settings.PreservedMainMachine(s.confirmedMainMachine(ctx, b), b.Main, b.MachineID, true), ok
+				}, errAssistantSettingsUnread, func() bool { return s.store() != nil }, s.launcherNow,
+				func(ctx context.Context, id, l string) string { return s.models().MissingAssistantLauncher(ctx, id, l) },
+				s.machineApprovalNames, s.lang, func(id, l, bm, mm string) func(*Settings) error {
+					return func(v *Settings) error { s.assignDefaultMachine(ctx, v, id, l, bm, mm); return nil }
+				}, s.updatePreparedSetting, s.settingsChanged),
+				func(sum string, ct, cn func(i18n.Lang) string, cd func(i18n.Lang) *settings.CardDiff, det json.RawMessage, dig, app string, assign func(*Settings) error, apply func(context.Context) (string, error)) *ownChange {
+					return &ownChange{summary: sum, decisionClass: proto.DecisionInPerson, preview: &settingChangePreview{details: det}, proposalDigest: dig, cardText: ct, cardNote: cn, cardDiff: cd, apply: apply, batchProfile: &reversibleSetting{assign: assign, applied: app}}
+				})},
 		{Setting: settings.ManagerEntry("assistant.machine_fallbacks", getSet), get: s.getMachineFallbacks, set: s.setMachineFallbacks},
 		{Setting: settings.ManagerEntry("assistant.machine_fallback_minutes", getSet), get: func(ctx context.Context) (string, error) {
 			return fmt.Sprint(s.settings(ctx).Fallbacks.MachineMinutes()), nil
@@ -1114,12 +1147,12 @@ func (s *Service) prepareManagedSettingForBatch(ctx context.Context, action, key
 	}
 	sensitive := settings.SensitiveKey(o.Key) || (ch.preview != nil && ch.preview.redacted)
 	title := settingCardTitle(o, l)
-	cardSummary := proposal
+	cardSummary := settings.AppendCardNoteFunc(proposal, ch.cardNote, l)
 	if sensitive {
 		cardSummary = settings.RedactSensitiveSummary(title, action)
 	}
 	prev := ch.approvalPreview(l, title, "", sensitive)
-	entry := settings.NewBatchCardEntry(title, o.Key, action, cardSummary, value, prev, sensitive, digest)
+	entry := settings.NewBatchCardEntry(title, o.Key, action, cardSummary, value, prev, sensitive, digest).WithProposal(proposal)
 	return settings.NewPreparedSetting(entry, ch.decisionClass, ch.applyChecksProposal, ch.apply).WithLayoutRestore(ch.layoutRestore), nil
 }
 
@@ -1131,7 +1164,7 @@ func (s *Service) runBatchPersonaSettings(ctx context.Context, call ToolCall, re
 			if err != nil {
 				return nil
 			}
-			return approvaldurable.BuildAssistantSetting(call, settings.ToolName, settings.BatchAction, "", rawBatch, l, plan.Summary(), plan.Digest(), plan.Sensitive(), false, card, replacement, denied, unanswered)
+			return approvaldurable.BuildAssistantSetting(call, settings.ToolName, settings.BatchAction, "", rawBatch, l, plan.Proposal(), plan.Digest(), plan.Sensitive(), false, card, replacement, denied, unanswered)
 		})
 }
 
@@ -1234,6 +1267,7 @@ func (s *Service) ownSettingActionExact(ctx context.Context, call ToolCall, o ow
 	if change.apply == nil {
 		return change.summary, nil // nothing to change
 	}
+	cardSummary = settings.CardSummaryWithNote(cardSummary, sensitive, change.cardNote, l)
 	class := change.decisionClass
 	if !class.Valid() {
 		class = proto.SettingDecisionClass(o.Key, action, false)
@@ -1752,13 +1786,9 @@ func boolSetting(s *Service, key, changeKey string, actions []string, current fu
 	}
 }
 
-// conversationTopicsContextOn reports whether open conversation topics are added to the model's context (#24589).
-func (s *Service) conversationTopicsContextOn(ctx context.Context) bool {
-	return s.settings(ctx).Topics.Context()
-}
-
-func (s *Service) conversationTopicsAutoOn(ctx context.Context) bool {
-	return s.settings(ctx).Topics.Auto()
+// conversationTopicsSettings reads the conversation topics switches in one settings read (#24589).
+func (s *Service) conversationTopicsSettings(ctx context.Context) topics.TopicSettings {
+	return s.settings(ctx).Topics
 }
 
 const approvalPlainExplainKey = "assistant.approval_plain_explain"
@@ -2648,7 +2678,7 @@ func (s *Service) setTodosV2DigestWindowMinutes(ctx context.Context, v json.RawM
 
 // launchers are the launchers of the assistant's machine, as the apps list them.
 func (s *Service) launchers(ctx context.Context) ([]proto.Launcher, error) {
-	machine := s.settings(ctx).MachineID
+	machine := cmp.Or(settings.BatchTargetMachine(ctx), s.settings(ctx).MachineID)
 	if _, ok := s.device(ctx, machine); !ok {
 		return nil, errors.New("the assistant's machine is not configured")
 	}
@@ -2701,7 +2731,7 @@ func (s *Service) setLauncher(ctx context.Context, v json.RawMessage) (*ownChang
 		return nil, fmt.Errorf("no launcher %q on the assistant's machine (get lists them): %w", name, i18n.Err("assistant-models.err_provider_unsupported"))
 	}
 	provider, _ := json.Marshal(models.LauncherProvider(name))
-	prep, err := s.models().PrepareModelGroupPatch(ctx, "assistant", models.ModelPatch{Provider: provider}, false, false)
+	prep, err := s.models().PrepareModelGroupPatch(models.WithTargetMachine(ctx, settings.BatchTargetMachine(ctx)), "assistant", models.ModelPatch{Provider: provider}, false, false)
 	if err != nil {
 		return nil, err
 	}
@@ -2835,34 +2865,39 @@ func (s *Service) rulebooks() *rulebooks.Component {
 		return c
 	}
 	books := assembly.NewRulebooks(s, assembly.RulebooksPorts{
-		NodeCall:       s.nodeCall,
-		Running:        func() bool { return s.running.Load() != nil },
-		StoreInstalled: s.storeInstalled,
-		SavedRulebooks: func(ctx context.Context) []assistantwire.RulebookConfig {
-			return s.settings(ctx).Rulebooks.Books()
-		},
-		SavedFactbooks: func(ctx context.Context) []assistantwire.FactbookConfig {
-			return s.settings(ctx).Factbooks.Books()
+		NodeCall: s.nodeCall,
+		Settings: func(ctx context.Context) rulebooks.SettingsSnapshot {
+			cfg := s.settings(ctx)
+			return rulebooks.NewSettingsSnapshot(cfg.Rulebooks.Books(), cfg.Factbooks.Books(), cfg.MachineID, cfg.Main)
 		},
 		SaveRulebooks: func(ctx context.Context, books []assistantwire.RulebookConfig) error {
-			_, err := s.updateSettings(ctx, func(v *Settings) error { v.Rulebooks.Save(books); return nil })
-			return err
+			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Rulebooks.Save(books); return nil }); err != nil {
+				return err
+			}
+			s.settingsChanged(ctx)
+			return nil
 		},
 		SaveFactbooks: func(ctx context.Context, books []assistantwire.FactbookConfig) error {
-			_, err := s.updateSettings(ctx, func(v *Settings) error { v.Factbooks.Save(books); return nil })
-			return err
+			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Factbooks.Save(books); return nil }); err != nil {
+				return err
+			}
+			s.settingsChanged(ctx)
+			return nil
 		},
-		SettingsChanged:  s.settingsChanged,
-		OwnMachine:       func(ctx context.Context) string { return s.settings(ctx).MachineID },
-		MainConversation: func(ctx context.Context) string { return s.settings(ctx).Main },
-		OwnerReader:      s.rulebookOwnerReader,
 		IsLeader: func(ctx context.Context, id string) bool {
 			return s.supervisionRoleOf(ctx, id).IsLeader()
 		},
-		DirectionProject:  s.rulebookDirectionProject,
-		EntriesReadAccess: func(id string) (bool, bool) { return s.entries().ReadAccess(id) },
-		EntriesChanged:    s.rulebookEntriesChanged,
-	}).WithAdvisor(s.models(), s.directionLeadIDs, s.directionMachineNow, s.outwardReader)
+	}, rulebooks.WithCollaborators(
+		&s.running,
+		s.storeInstalled,
+		func() *meetingbook.Port { p := s.guestBook(); return &p },
+		s.directions,
+		s.entries,
+		func() rulebooks.EntriesEventPublisher {
+			pub, _ := s.hub.(rulebooks.EntriesEventPublisher)
+			return pub
+		},
+	)).WithAdvisor(s.models(), s.directionLeadIDs, s.directionMachineNow, s.outwardReader)
 	s.rulebooksComponent.CompareAndSwap(nil, books)
 	return s.rulebooksComponent.Load()
 }
@@ -2889,26 +2924,6 @@ func bookChange(c *rulebooks.Change, err error) (*ownChange, error) {
 	}
 	summary, cardText, apply := c.Parts()
 	return &ownChange{summary: summary, cardText: cardText, apply: apply}, nil
-}
-
-func (s *Service) rulebookOwnerReader(ctx context.Context, machine string, session string) bool {
-	_, guest, err := s.guestOf(ctx, machine, session)
-	return err == nil && !guest && !isOutwardReader(ctx)
-}
-
-func (s *Service) rulebookDirectionProject(ctx context.Context, id string) (string, bool) {
-	if d, ok, _ := s.directions().Snapshot(ctx, id); ok {
-		return d.Project, d.EndedAt == nil
-	}
-	return "", false
-}
-
-func (s *Service) rulebookEntriesChanged(ev assistantwire.AssistantEntriesChanged) error {
-	publisher, ok := s.hub.(entriesEventPublisher)
-	if !ok {
-		return nil
-	}
-	return publisher.EntriesEvent(assistantwire.EventAssistantEntriesChanged, ev)
 }
 
 func (s *Service) getPermissionPolicy(ctx context.Context) (string, error) {

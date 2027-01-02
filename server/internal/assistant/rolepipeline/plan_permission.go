@@ -26,13 +26,14 @@ func SkipReadonlyStageConfirmation(pipelineEnabled, taskReadonly, readingStage b
 type AgentEmitter = func(func(machine, session string))
 
 // ResolveAutonomousStagePermission computes the (mode, planCap) for a writable rolepipeline stage
-// using either prior bypass custody or unrestricted global Full access inheritance.
+// using either prior bypass custody or unrestricted global Full access inheritance. planGrants says that the plan
+// in force has the to-do's task and that no other started plan gave it read-only work, so a writable task grants writes.
 func ResolveAutonomousStagePermission(
 	ctx context.Context,
 	h ManagerHost,
 	todoID string,
 	emitAgents AgentEmitter,
-	planOK, planReadonly, planDeferred bool,
+	planOK, planGrants, planReadonly, planDeferred bool,
 	planPermission, planCapability string,
 	globalTier, callerCeiling string,
 	callerRestricted bool,
@@ -43,9 +44,11 @@ func ResolveAutonomousStagePermission(
 	if stageRole != "" && tiers != nil {
 		roleMode = tiers[strings.TrimPrefix(stageRole, "@")].PermissionMode
 	}
+	hasBypass := HasBypassWriterCustody(ctx, h, todoID, emitAgents)
+	mayWrite := hasBypass || planOK && planGrants && !dispatchcap.ReadonlyIntent(planReadonly, planPermission, planCapability)
 	return StagePermissionDecision(
-		HasBypassWriterCustody(ctx, h, todoID, emitAgents),
-		HasRestrictedWriterCustody(ctx, h, todoID, emitAgents),
+		hasBypass,
+		HasRestrictedWriterCustody(ctx, h, todoID, mayWrite, emitAgents),
 		planOK, planReadonly, planDeferred, planPermission, planCapability,
 		globalTier, callerCeiling, callerRestricted, roleMode,
 	)
@@ -60,9 +63,10 @@ func ResolveAutonomousStagePermission(
 //     bypassPermissions or when the caller ceiling is full and neither the plan nor a prior writer restricts it.
 //   - When no prior writer has run yet (no bypass custody, no restricted custody) and no plan/caller boundary
 //     restricts writes: if the global permission tier is Full access (bypassPermissions) and the caller has
-//     full capability without guest/outward/inbox/taint restrictions, return ("", "") when the target role sets
-//     an explicit lower PermissionMode (so launch resolution respects the role's ceiling without escalating it),
-//     or return (bypassPermissions, full) when no lower role PermissionMode restricts it.
+//     full capability without guest/outward/inbox/taint restrictions (eligible owner channels cleared via ownerChannel=true),
+//     return ("", "") when the target role sets an explicit lower PermissionMode (so launch resolution respects
+//     the role's ceiling without escalating it), or return (bypassPermissions, full) when no lower role
+//     PermissionMode restricts it.
 //   - Otherwise fail closed to ("", "workspace") so restricted contexts, non-full tiers, unread/ambiguous plans,
 //     explicitly restricted plans, or restricted prior writers can never silently escalate.
 func StagePermissionDecision(
@@ -193,8 +197,11 @@ func HasBypassWriterCustody(ctx context.Context, h ManagerHost, todoID string, e
 }
 
 // HasRestrictedWriterCustody returns true when a prior writable stage session or linked agent on
-// this to-do was explicitly launched/observed under a restricted workspace or prompting mode.
-func HasRestrictedWriterCustody(ctx context.Context, h ManagerHost, todoID string, emitAgents func(func(machine, session string))) bool {
+// this to-do was explicitly launched/observed under a restricted workspace or prompting mode. mayWrite says that the
+// to-do was already granted writes, by a writable task of its plan or a prior bypass writer: an investigation or a
+// separate review linked to it then restricts nothing while it stays read-only (readonlyBystander). On a to-do with
+// only read-only history such an agent still restricts, so a pipeline cannot pass its read-only-to-write approval.
+func HasRestrictedWriterCustody(ctx context.Context, h ManagerHost, todoID string, mayWrite bool, emitAgents func(func(machine, session string))) bool {
 	isRestricted := func(machine, session string) bool {
 		if machine == "" || session == "" {
 			return false
@@ -227,9 +234,27 @@ func HasRestrictedWriterCustody(ctx context.Context, h ManagerHost, todoID strin
 	}
 	restricted := false
 	emitAgents(func(machine, session string) {
-		if !restricted && !readonlySessions[[2]string{machine, session}] && isRestricted(machine, session) {
-			restricted = true
+		if restricted || readonlySessions[[2]string{machine, session}] || mayWrite && readonlyBystander(h, machine, session, todoID) {
+			return
 		}
+		restricted = isRestricted(machine, session)
 	})
 	return restricted
+}
+
+// readonlyBystander reports whether a linked agent was launched readonly for this to-do, neither recorded (an offline one
+// is not observed) nor seen in a mode that edits files: such a one may write, and a launch for another to-do proves
+// nothing here. A launcher without a sandbox runs a readonly agent in default or bypass, held by instructions.
+func readonlyBystander(h ManagerHost, machine, session, todoID string) bool {
+	r, ok := h.ResolvedLaunchFor(machine, session)
+	if !ok || r.Capability != "readonly" || r.Todo != "" && r.Todo != todoID {
+		return false
+	}
+	switch r.LegacyMode {
+	case "", proto.ModePlan, proto.ModeDefault, proto.ModeBypass:
+	default:
+		return false
+	}
+	live := h.ObservedMode(machine, session)
+	return live == "" || live == proto.ModePlan || live == proto.ModeBypass
 }

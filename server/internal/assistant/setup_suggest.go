@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/availability"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
@@ -141,7 +143,7 @@ type setupEvidence struct {
 	reviews   []db.WorkEvent
 	decisions []db.TodoDecisionRow
 	plans     []*TaskPlan
-	todos     []Todo
+	todos     []todobook.Todo
 	// scopeOf says where a to-do works, as a standing authorization names it (ruleTodoScope); health: the plan's
 	// conversation is in a space that confirms what leaves it, whose plans wait for Start whatever is trusted.
 	scopeOf func(todo string) (machineID, directory string, ok bool)
@@ -370,7 +372,7 @@ func (s *Service) setupRead(ctx context.Context, now time.Time) (setupEvidence, 
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return ev, err
 	}
-	ev.todos = s.todosOf(ctx, "*")
+	ev.todos = s.book().ConversationHistory(ctx, "*")
 	if ev.trusted, err = s.tasks.trust.Read(ctx); err != nil {
 		return ev, err
 	}
@@ -380,7 +382,7 @@ func (s *Service) setupRead(ctx context.Context, now time.Time) (setupEvidence, 
 	}
 	seen := map[string]*TaskPlan{}
 	ev.scopeOf = func(todo string) (string, string, bool) {
-		t, found := s.todoNow(todo)
+		t, found := s.book().Now(todo)
 		if !found {
 			return "", "", false
 		}

@@ -17,7 +17,7 @@ import (
 // The route handlers read Full and BodyError from the same Kernel, so the component asks its Host for nothing the
 // kernel offers.
 //
-// What does not come through the kernel yet, and why: the internal path-only fallbacks (Host.HandleFallback), since
+// What does not come through the kernel yet, and why: the internal path-only fallbacks (Options.HandleFallback), since
 // seam.NewRoute takes only a pattern the hub relays. The root still builds the component (its newKnowledge) and its
 // features call it directly, as the port it is (Get, Dir, Writable, AgentTurn for a turn the manager saw end, Wake).
 //

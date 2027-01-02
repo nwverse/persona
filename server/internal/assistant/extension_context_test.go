@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/inboxsend"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -93,7 +94,7 @@ func TestInboxDraftNeverQuote(t *testing.T) {
 		}{
 			{"clean", []string{"OK, I'll send it Friday."}, "OK, I'll send it Friday.", nil, 1},
 			{"rewritten", []string{"Sure. (THINKS the vendor is unreliable!)", "Sure, Friday works."}, "Sure, Friday works.", nil, 2},
-			{"withheld", []string{"thinks the vendor is ＵＮＲＥＬＩＡＢＬＥ", "Thinks  the vendor, is unreliable."}, "", errDraftWithheld, 2},
+			{"withheld", []string{"thinks the vendor is ＵＮＲＥＬＩＡＢＬＥ", "Thinks  the vendor, is unreliable."}, "", inboxsend.ErrDraftWithheld, 2},
 		} {
 			h := goldenInbox(t)
 			h.f.hello.Locale = locale

@@ -43,7 +43,7 @@ func findingHTTPPass(s *Service, id string, ask *acceptance.Ask) *httptest.Respo
 
 func setFindingTestCriterion(t *testing.T, s *Service, id, criterion string) {
 	t.Helper()
-	if _, _, err := s.updateSupervision(context.Background(), id, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(context.Background(), id, func(v *todobook.Supervision) bool {
 		v.DoneWhen = append(v.DoneWhen, criterion)
 		return true
 	}); err != nil {
@@ -53,31 +53,34 @@ func setFindingTestCriterion(t *testing.T, s *Service, id, criterion string) {
 
 func optIntoFindingReports(t *testing.T, s *Service, id string) {
 	t.Helper()
-	if _, _, err := s.updateSupervision(context.Background(), id, func(v *Supervision) bool {
-		if v.Investigation != nil {
-			return false
+	cur := mustResident(t, s, id)
+
+	ledger := todobook.Supervision{}
+	if cur.Supervision != nil {
+		ledger = *cur.Supervision
+	}
+	if ledger.Investigation == nil {
+		ledger.Investigation = &todobook.InvestigationFindings{Required: true}
+		if _, _, err := seedSupervisionValue(context.Background(), s, id, ledger); err != nil {
+			t.Fatal(err)
 		}
-		v.Investigation = &investigationFindings{Required: true}
-		return true
-	}); err != nil {
-		t.Fatal(err)
 	}
 }
 
-func completeTestFinding(t *testing.T, s *Service, id string, version uint64, finding investigationFinding, evidence string) {
+func completeTestFinding(t *testing.T, s *Service, id string, version uint64, finding todobook.InvestigationFinding, evidence string) {
 	t.Helper()
 	setFindingTestCriterion(t, s, id, finding.Next)
 	if _, err := reviewErr(s, id, map[string]any{
 		"verdict":         reviewFindings,
-		"findings_review": findingReview{Version: version, Dispositions: []findingDisposition{{ID: finding.ID, Done: evidence}}},
-		"checks":          []ReviewCheck{{Criterion: finding.Next, Met: true, Evidence: evidence}},
+		"findings_review": todobook.FindingReview{Version: version, Dispositions: []todobook.FindingDisposition{{ID: finding.ID, Done: evidence}}},
+		"checks":          []todobook.ReviewCheck{{Criterion: finding.Next, Met: true, Evidence: evidence}},
 	}); err != nil {
 		t.Fatal(err)
 	}
 }
 
 var (
-	investigateRollout = investigationFinding{ID: "rollout", Summary: "External rollout", Next: "Check rollout result", Source: "report#rollout"}
+	investigateRollout = todobook.InvestigationFinding{ID: "rollout", Summary: "External rollout", Next: "Check rollout result", Source: "report#rollout"}
 )
 
 func TestInvestigationGuardSupervisorMessages(t *testing.T) {
@@ -116,14 +119,14 @@ func TestInvestigationGuardSupervisorMessages(t *testing.T) {
 				{"investigation_review_required", 0},
 				{"investigation_findings_open", 1},
 			} {
-				v := &Supervision{Supervisor: tc.supervisor, Investigation: &investigationFindings{
-					Version: 1, Confirmed: guard.confirmed, Items: []recordedFinding{{InvestigationFinding: investigateLogs}},
+				v := &todobook.Supervision{Supervisor: tc.supervisor, Investigation: &todobook.InvestigationFindings{
+					Version: 1, Confirmed: guard.confirmed, Items: []todobook.RecordedFinding{{InvestigationFinding: investigateLogs}},
 				}}
 				if !tc.legacy {
 					v.SupervisorSource = "plan"
 				}
 				// Attribution and the origin can differ from the supervisor that must act now.
-				todo := Todo{DirectionID: "lead0001", Origin: "lead0001", Supervision: v}
+				todo := todobook.Todo{DirectionID: "lead0001", Origin: "lead0001", Supervision: v}
 				err := s.investigationTransitionError(ctx, todo, v, nil)
 				var msg *i18n.Message
 				if !isInvestigationGuardError(err) || !errors.As(err, &msg) {
@@ -159,7 +162,7 @@ func TestInvestigationGuardSupervisorMessages(t *testing.T) {
 func TestInvestigationGuardSupervisorHTTP(t *testing.T) {
 	s, _, todo := acceptedForUserCheck(t)
 	optIntoFindingReports(t, s, todo.ID)
-	findings := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+	findings := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 	ask := askOf(s, todo.ID)
 	if ask == nil {
 		t.Fatal("no verification request")
@@ -205,7 +208,7 @@ func TestInvestigationGuardSupervisorHTTP(t *testing.T) {
 	}
 	// #33522 reverses this: an explicit supervisor park passes the unconfirmed-report gate without
 	// writing state, so the owner Pass flow below still runs; the tool watch path is tested separately.
-	mustDo(t, s.investigationTransitionError(t.Context(), todoNow(s, todo.ID), todoNow(s, todo.ID).Supervision, &ParkEvidence{SupervisorInitiated: true}))
+	mustDo(t, s.investigationTransitionError(t.Context(), todoNow(s, todo.ID), todoNow(s, todo.ID).Supervision, &todobook.ParkEvidence{SupervisorInitiated: true}))
 	completeTestFinding(t, s, todo.ID, findings.Version, investigateLogs, "Verified request log exists.")
 	res := answerAsk(s, todo.ID, map[string]string{})
 	if res.Code != http.StatusOK || todoNow(s, todo.ID).DoneAt == nil {
@@ -230,18 +233,18 @@ func TestInvestigationFindingsParkAndAcceptRequireEveryDisposition(t *testing.T)
 		}
 	}
 	mustBlock(park, "Review the current investigation")
-	r := reportFindings(t, s, todo, []investigationFinding{investigateRollout, investigateLogs})
-	if again := reportFindings(t, s, todo, []investigationFinding{investigateRollout}); again.Version != r.Version || len(again.Items) != 2 {
+	r := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateRollout, investigateLogs})
+	if again := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateRollout}); again.Version != r.Version || len(again.Items) != 2 {
 		t.Fatalf("replayed subset changed the list: %+v", again)
 	}
-	mustDo(t, s.investigationTransitionError(ctx, todoNow(s, todo.ID), todoNow(s, todo.ID).Supervision, &ParkEvidence{SupervisorInitiated: true}))
+	mustDo(t, s.investigationTransitionError(ctx, todoNow(s, todo.ID), todoNow(s, todo.ID).Supervision, &todobook.ParkEvidence{SupervisorInitiated: true}))
 	if _, err := confirmTestFindings(s, todo.ID, r.Version+1); err == nil || !strings.Contains(err.Error(), "current version") {
 		t.Fatalf("stale review result: %v", err)
 	}
-	if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: "rollout", WaitTarget: "design team"}); err != nil {
+	if _, err := confirmTestFindings(s, todo.ID, r.Version, todobook.FindingDisposition{ID: "rollout", WaitTarget: "design team"}); err != nil {
 		t.Fatal(err)
 	}
-	mustDo(t, s.investigationTransitionError(ctx, todoNow(s, todo.ID), todoNow(s, todo.ID).Supervision, &ParkEvidence{SupervisorInitiated: true}))
+	mustDo(t, s.investigationTransitionError(ctx, todoNow(s, todo.ID), todoNow(s, todo.ID).Supervision, &todobook.ParkEvidence{SupervisorInitiated: true}))
 	follow, err := s.newTodo(ctx, "Investigate logs", "", "conv1", "", false)
 	if err != nil {
 		t.Fatal(err)
@@ -250,13 +253,13 @@ func TestInvestigationFindingsParkAndAcceptRequireEveryDisposition(t *testing.T)
 	if _, err := s.editTodo(ctx, follow.ID, db.TodoEdit{After: &after}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: "logs", FollowUp: follow.ID}); err == nil || !strings.Contains(err.Error(), `verdict="findings"`) || strings.Contains(err.Error(), `verdict="accepted"`) {
+	if _, err := confirmTestFindings(s, todo.ID, r.Version, todobook.FindingDisposition{ID: "logs", FollowUp: follow.ID}); err == nil || !strings.Contains(err.Error(), `verdict="findings"`) || strings.Contains(err.Error(), `verdict="accepted"`) {
 		t.Fatalf("expected a findings retry for an unsupervised successor: %v", err)
 	}
 	if err := s.superviseTodo(ctx, follow.ID, "conv1", []string{investigateLogs.Next}, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: "logs", FollowUp: follow.ID}); err != nil {
+	if _, err := confirmTestFindings(s, todo.ID, r.Version, todobook.FindingDisposition{ID: "logs", FollowUp: follow.ID}); err != nil {
 		t.Fatal(err)
 	}
 	mustBlock(accept, "rollout (External rollout)")
@@ -266,7 +269,7 @@ func TestInvestigationFindingsParkAndAcceptRequireEveryDisposition(t *testing.T)
 	if got := todoNow(s, todo.ID); got.Supervision.StateOf(got) != todobook.ReviewParked || got.DoneAt != nil {
 		t.Fatalf("valid park did not stick: %+v", got.Supervision)
 	}
-	if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: "rollout", Done: "   "}); err == nil {
+	if _, err := confirmTestFindings(s, todo.ID, r.Version, todobook.FindingDisposition{ID: "rollout", Done: "   "}); err == nil {
 		t.Fatal("blank done_evidence was accepted as completion evidence")
 	}
 	completeTestFinding(t, s, todo.ID, r.Version, investigateRollout, "Observed the new rollout result.")
@@ -309,7 +312,7 @@ func TestInvestigationFindingsOwnerPassRemainsAnswerable(t *testing.T) {
 	ctx := context.Background()
 	s, _, todo := acceptedForUserCheck(t)
 	optIntoFindingReports(t, s, todo.ID)
-	r := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+	r := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 	ask := askOf(s, todo.ID)
 	if ask == nil {
 		t.Fatal("no verification request")
@@ -329,10 +332,10 @@ func TestInvestigationFindingsOwnerPassRemainsAnswerable(t *testing.T) {
 func TestInvestigationFindingsAutomaticParkAndClosure(t *testing.T) {
 	ctx := context.Background()
 	s, _, todo, c, at := automaticFixture(t, automaticCloseout("deployment rollout-42", "build https://example.org/deployments/rollout-42", nil))
-	_, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	_, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.Supervisor = "conv1"
-		v.Investigation = &investigationFindings{Version: 1, Confirmed: 1, ReportedAt: time.Now().UTC(),
-			Items: []recordedFinding{{InvestigationFinding: investigateLogs}}}
+		v.Investigation = &todobook.InvestigationFindings{Version: 1, Confirmed: 1, ReportedAt: time.Now().UTC(),
+			Items: []todobook.RecordedFinding{{InvestigationFinding: investigateLogs}}}
 		return true
 	})
 	if err != nil {
@@ -351,9 +354,9 @@ func TestInvestigationFindingsAutomaticParkAndClosure(t *testing.T) {
 	}
 	setFindingTestCriterion(t, s, todo.ID, investigateLogs.Next)
 	evidence := "Found and verified the trace."
-	review := &findingReview{Version: 1, Dispositions: []findingDisposition{{ID: "logs", Done: evidence}}}
-	checks := []ReviewCheck{{Criterion: investigateLogs.Next, Met: true, Evidence: evidence}}
-	if _, err := s.reviewInvestigationFindings(ctx, todo, review, checks, "conv1", func(Todo) bool { return true }); err != nil {
+	review := &todobook.FindingReview{Version: 1, Dispositions: []todobook.FindingDisposition{{ID: "logs", Done: evidence}}}
+	checks := []todobook.ReviewCheck{{Criterion: investigateLogs.Next, Met: true, Evidence: evidence}}
+	if _, err := s.reviewInvestigationFindings(ctx, todo, review, checks, "conv1", func(todobook.Todo) bool { return true }); err != nil {
 		t.Fatal(err)
 	}
 	todo = todoNow(s, todo.ID)
@@ -366,12 +369,12 @@ func TestInvestigationFindingsFreshReportAndOwnerDrop(t *testing.T) {
 	ctx := context.Background()
 	d := todoTestDB(t)
 	s, todo := findingTask(t, d)
-	first := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+	first := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 	if _, err := confirmTestFindings(s, todo.ID, first.Version); err != nil {
 		t.Fatal(err)
 	}
 	s.supervisedWorking(ctx, todoNow(s, todo.ID))
-	next := reportFindings(t, s, todo, []investigationFinding{})
+	next := reportFindings(t, s, todo, []todobook.InvestigationFinding{})
 	if next.Version <= first.Version || len(next.Items) != 1 {
 		t.Fatalf("new report lost its earlier unresolved finding: %+v", next)
 	}
@@ -388,11 +391,11 @@ func TestInvestigationFindingsFreshReportAndOwnerDrop(t *testing.T) {
 		}
 	}
 	writeDrop("dec_finding_by_agent", db.DecisionAgent)
-	if _, err := confirmTestFindings(s, todo.ID, next.Version, findingDisposition{ID: "logs", Drop: "dec_finding_by_agent"}); err == nil {
+	if _, err := confirmTestFindings(s, todo.ID, next.Version, todobook.FindingDisposition{ID: "logs", Drop: "dec_finding_by_agent"}); err == nil {
 		t.Fatal("an agent's decision dropped the finding")
 	}
 	writeDrop("dec_relayed_as_manual", db.DecisionManual)
-	if _, err := confirmTestFindings(s, todo.ID, next.Version, findingDisposition{ID: "logs", Drop: "dec_relayed_as_manual"}); err == nil {
+	if _, err := confirmTestFindings(s, todo.ID, next.Version, todobook.FindingDisposition{ID: "logs", Drop: "dec_relayed_as_manual"}); err == nil {
 		t.Fatal("a model-attributed manual record dropped the finding")
 	}
 	request := httptest.NewRequest("POST", "/api/v1/todos/"+todo.ID+"/decisions",
@@ -407,7 +410,7 @@ func TestInvestigationFindingsFreshReportAndOwnerDrop(t *testing.T) {
 	if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &owner) != nil || owner.Decision.ID == "" {
 		t.Fatalf("owner manual decision was not recorded: %d %s", response.Code, response.Body)
 	}
-	if _, err := confirmTestFindings(s, todo.ID, next.Version, findingDisposition{ID: "logs", Drop: owner.Decision.ID}); err != nil {
+	if _, err := confirmTestFindings(s, todo.ID, next.Version, todobook.FindingDisposition{ID: "logs", Drop: owner.Decision.ID}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": todobook.ReviewAccepted, "note": "Report accepted."}); err != nil {
@@ -418,7 +421,7 @@ func TestInvestigationFindingsFreshReportAndOwnerDrop(t *testing.T) {
 func TestInvestigationFindingsExplicitEmptyAndLegacy(t *testing.T) {
 	s, f, todo := findingTaskWithHub(t, nil)
 	f.setSessions("box", reviewWorker(proto.StatusIdle))
-	r := reportFindings(t, s, todo, []investigationFinding{})
+	r := reportFindings(t, s, todo, []todobook.InvestigationFinding{})
 	if _, err := confirmTestFindings(s, todo.ID, r.Version); err != nil {
 		t.Fatal(err)
 	}
@@ -440,7 +443,7 @@ func TestInvestigationFindingsStaleDeadWorkerRecovery(t *testing.T) {
 	t.Run("orphaned_stale_findings_allow_review_and_brief_accept_422_then_200", func(t *testing.T) {
 		s, _, todo := acceptedForUserCheck(t)
 		optIntoFindingReports(t, s, todo.ID)
-		r := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+		r := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 		s.supervisedWorking(ctx, todoNow(s, todo.ID))
 		if got := todoNow(s, todo.ID).Supervision.Investigation; !got.Stale {
 			t.Fatal("expected findings to be marked stale")
@@ -487,7 +490,7 @@ func TestInvestigationFindingsStaleDeadWorkerRecovery(t *testing.T) {
 
 	t.Run("stopped_worker_allows_stale_cancel_while_handoff_receiver_stays_protected", func(t *testing.T) {
 		s, f, todo := findingTaskWithHub(t, todoTestDB(t))
-		r := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+		r := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 		follow, err := s.newTodo(ctx, "Follow up logs", "", "conv1", "", false)
 		if err != nil {
 			t.Fatal(err)
@@ -495,7 +498,7 @@ func TestInvestigationFindingsStaleDeadWorkerRecovery(t *testing.T) {
 		if err := s.superviseTodo(ctx, follow.ID, "conv1", []string{investigateLogs.Next}, 0); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: "logs", FollowUp: follow.ID}); err != nil {
+		if _, err := confirmTestFindings(s, todo.ID, r.Version, todobook.FindingDisposition{ID: "logs", FollowUp: follow.ID}); err != nil {
 			t.Fatal(err)
 		}
 		s.supervisedWorking(ctx, todoNow(s, todo.ID))
@@ -534,7 +537,7 @@ func TestInvestigationFindingsStaleLiveWorkerReview(t *testing.T) {
 	}
 	const evidence = "Verified the log source."
 	completeTestFinding(t, s, todo.ID, report.Version, investigateLogs, evidence)
-	conflicting := findingDisposition{ID: investigateLogs.ID, Done: evidence, WaitTarget: "another team"}
+	conflicting := todobook.FindingDisposition{ID: investigateLogs.ID, Done: evidence, WaitTarget: "another team"}
 	if _, err := confirmTestFindings(s, todo.ID, report.Version, conflicting); err == nil ||
 		!strings.Contains(err.Error(), "only one disposition") {
 		t.Fatalf("review with an invalid disposition: %v", err)
@@ -561,7 +564,7 @@ func TestInvestigationFindingsStaleLiveWorkerCancel(t *testing.T) {
 	}
 }
 
-func staleFindingsWithLiveWorker(t *testing.T) (*Service, Todo, *investigationFindings) {
+func staleFindingsWithLiveWorker(t *testing.T) (*Service, todobook.Todo, *todobook.InvestigationFindings) {
 	t.Helper()
 	ctx := context.Background()
 	s, f, todo := findingTaskWithHub(t, todoTestDB(t))
@@ -569,7 +572,7 @@ func staleFindingsWithLiveWorker(t *testing.T) (*Service, Todo, *investigationFi
 	f.mu.Lock()
 	f.sessions[worker.MachineID] = []proto.Session{{SessionID: worker.SessionID, Status: proto.StatusWorking}}
 	f.mu.Unlock()
-	report := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+	report := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 	s.supervisedWorking(ctx, todoNow(s, todo.ID))
 	todo = todoNow(s, todo.ID)
 	if got := todo.Supervision.Investigation; !got.Stale || got.Version != report.Version {
@@ -584,7 +587,7 @@ func staleFindingsWithLiveWorker(t *testing.T) (*Service, Todo, *investigationFi
 func TestInvestigationAcceptanceRequiresFindingDecisionDestination(t *testing.T) {
 	s, todo := findingTask(t, nil)
 	finding := investigateLogs
-	r := reportFindings(t, s, todo, []investigationFinding{finding})
+	r := reportFindings(t, s, todo, []todobook.InvestigationFinding{finding})
 	accept := func() error {
 		_, err := reviewErr(s, todo.ID, map[string]any{"verdict": todobook.ReviewAccepted, "user_check": true})
 		return err
@@ -593,7 +596,7 @@ func TestInvestigationAcceptanceRequiresFindingDecisionDestination(t *testing.T)
 		t.Fatal("unreviewed investigation accepted for verification")
 	}
 	decision := createRequestAndPiece(t, s, "conv1", "Decide investigation follow-up", "", todo.ID, nil)
-	disposition := findingDisposition{ID: finding.ID, NeedsUser: decision.ID}
+	disposition := todobook.FindingDisposition{ID: finding.ID, NeedsUser: decision.ID}
 	if _, err := confirmTestFindings(s, todo.ID, r.Version, disposition); err == nil {
 		t.Fatal("recorded a destination without a decision card")
 	}
@@ -602,7 +605,7 @@ func TestInvestigationAcceptanceRequiresFindingDecisionDestination(t *testing.T)
 	}
 	if _, err := reviewErr(s, decision.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict": "needs_user", "why_owner": "irreversible", "reason": finding.Next, "recommend": "Proceed",
-		"options":         []DecisionOption{{Label: "Proceed", LeadsTo: "Start the follow-up"}, {Label: "Drop", LeadsTo: "Leave it as is"}},
+		"options":         []todobook.DecisionOption{{Label: "Proceed", LeadsTo: "Start the follow-up"}, {Label: "Drop", LeadsTo: "Leave it as is"}},
 		"cost_of_waiting": "The follow-up remains open",
 	}); err != nil {
 		t.Fatal(err)
@@ -639,18 +642,20 @@ func TestInvestigationFindingsResumedOwnerPassStillChecksFindings(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			s, _, todo := acceptedForUserCheck(t)
 			optIntoFindingReports(t, s, todo.ID)
-			r := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+			r := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 			ask := askOf(s, todo.ID)
 			if ask == nil {
 				t.Fatal("no verification request")
 			}
 			now := time.Now().UTC()
 			acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.AcceptedAt = now })
-			s.todos.mu.Lock()
-			s.todos.todos[todo.ID].DoneAt = &now
-			s.todos.todos[todo.ID].Supervision.State = tc.state
-			s.todos.todos[todo.ID].StageVerified = false
-			s.todos.mu.Unlock()
+			setDoneAtForTest(s, todo.ID, now)
+			ledger := seedSupervisionCopy(t, s, todo.ID)
+			{
+				ledger.State = tc.state
+			}
+			_, _, _ = seedSupervisionValue(ctx, s, todo.ID, ledger)
+			setStageVerifiedForTest(s, todo.ID, false)
 
 			result, err := s.acceptTry(ctx, todo.ID, "")
 			if err == nil || !isInvestigationGuardError(err) || result.taken {
@@ -682,7 +687,7 @@ func TestInvestigationFindingsResumedOwnerPassStillChecksFindings(t *testing.T) 
 func TestInvestigationFindingsParentDeleteBlockedUntilFollowUpResolved(t *testing.T) {
 	ctx := context.Background()
 	s, todo := findingTask(t, todoTestDB(t))
-	r := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+	r := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 	follow, err := s.newTodo(ctx, "Follow up missing log", "", "conv1", "", false)
 	if err != nil {
 		t.Fatal(err)
@@ -690,7 +695,7 @@ func TestInvestigationFindingsParentDeleteBlockedUntilFollowUpResolved(t *testin
 	if err := s.superviseTodo(ctx, follow.ID, "conv1", []string{investigateLogs.Next}, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: "logs", FollowUp: follow.ID}); err != nil {
+	if _, err := confirmTestFindings(s, todo.ID, r.Version, todobook.FindingDisposition{ID: "logs", FollowUp: follow.ID}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": todobook.ReviewAccepted, "note": "Handed off"}); err != nil {
@@ -707,7 +712,7 @@ func TestInvestigationFindingsParentDeleteBlockedUntilFollowUpResolved(t *testin
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("DELETE parent with unresolved follow-up = %d %s, want 409", rec.Code, rec.Body.String())
 	}
-	if _, ok := s.todoNow(todo.ID); !ok {
+	if _, ok := s.book().Now(todo.ID); !ok {
 		t.Fatal("parent todo was deleted while follow-up remained unresolved")
 	}
 	if _, err := reviewErr(s, follow.ID, map[string]any{"verdict": todobook.ReviewCancelled, "note": "Drop follow-up"}); err == nil {
@@ -839,7 +844,7 @@ func TestInvestigationFindingsWorkerGoneFailClosedOnUnknownAndReconnect(t *testi
 
 func TestInvestigationFindingsOwnerDropRequiresOwnerAppIdentity(t *testing.T) {
 	s, todo := findingTask(t, todoTestDB(t))
-	r := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+	r := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 	body := `{"question":"Drop investigation finding logs?","choice":"Drop","reason":"No longer needed."}`
 	manualBody := `{"question":"Drop investigation finding logs?","choice":"Drop","reason":"No longer needed.","source":"manual"}`
 
@@ -915,7 +920,7 @@ func TestInvestigationFindingsOwnerDropRequiresOwnerAppIdentity(t *testing.T) {
 				if strings.HasPrefix(dec.SourceMessage, findingOwnerDecisionPrefix) {
 					t.Fatalf("non-owner-app request minted owner-drop provenance: %+v", dec)
 				}
-				if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: "logs", Drop: dec.ID}); err == nil {
+				if _, err := confirmTestFindings(s, todo.ID, r.Version, todobook.FindingDisposition{ID: "logs", Drop: dec.ID}); err == nil {
 					t.Fatalf("non-owner-app decision %s dropped the finding", dec.ID)
 				}
 			}
@@ -927,7 +932,7 @@ func TestInvestigationFindingsOwnerDropRequiresOwnerAppIdentity(t *testing.T) {
 	if rec.Code != http.StatusOK || dec.ID == "" {
 		t.Fatalf("owner app manual drop failed: %d %s", rec.Code, rec.Body.String())
 	}
-	if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: "logs", Drop: dec.ID}); err != nil {
+	if _, err := confirmTestFindings(s, todo.ID, r.Version, todobook.FindingDisposition{ID: "logs", Drop: dec.ID}); err != nil {
 		t.Fatalf("owner app drop decision rejected: %v", err)
 	}
 }
@@ -935,10 +940,10 @@ func TestInvestigationFindingsOwnerDropRequiresOwnerAppIdentity(t *testing.T) {
 func TestInvestigationFindingsClosedFollowUpAllowsOwnerPassAndSupervisorAccept(t *testing.T) {
 	ctx := context.Background()
 
-	setupInvestigationWithFollowUp := func(t *testing.T, finding investigationFinding) (*Service, Todo, Todo, *investigationFindings, *acceptance.Ask) {
+	setupInvestigationWithFollowUp := func(t *testing.T, finding todobook.InvestigationFinding) (*Service, todobook.Todo, todobook.Todo, *todobook.InvestigationFindings, *acceptance.Ask) {
 		t.Helper()
 		s, todo := findingTask(t, todoTestDB(t))
-		r := reportFindings(t, s, todo, []investigationFinding{finding})
+		r := reportFindings(t, s, todo, []todobook.InvestigationFinding{finding})
 		follow, err := s.newTodo(ctx, "Fix finding follow-up", "", "conv1", "", false)
 		if err != nil {
 			t.Fatal(err)
@@ -946,7 +951,7 @@ func TestInvestigationFindingsClosedFollowUpAllowsOwnerPassAndSupervisorAccept(t
 		if err := s.superviseTodo(ctx, follow.ID, "conv1", []string{finding.Next}, 0); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: finding.ID, FollowUp: follow.ID}); err != nil {
+		if _, err := confirmTestFindings(s, todo.ID, r.Version, todobook.FindingDisposition{ID: finding.ID, FollowUp: follow.ID}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := reviewErr(s, todo.ID, map[string]any{
@@ -984,7 +989,7 @@ func TestInvestigationFindingsClosedFollowUpAllowsOwnerPassAndSupervisorAccept(t
 
 	markStalePersisted := func(t *testing.T, s *Service, todoID string) {
 		t.Helper()
-		if _, _, err := s.updateSupervision(ctx, todoID, func(v *Supervision) bool {
+		if _, _, err := s.updateSupervision(ctx, todoID, func(v *todobook.Supervision) bool {
 			v.Investigation.Stale = true
 			return true
 		}); err != nil {
@@ -1003,9 +1008,7 @@ func TestInvestigationFindingsClosedFollowUpAllowsOwnerPassAndSupervisorAccept(t
 		}
 
 		// A completed follow-up whose After references the still-open parent must also remain resolved.
-		s.todos.mu.Lock()
-		s.todos.todos[follow.ID].After = []string{todo.ID}
-		s.todos.mu.Unlock()
+		bookEditFull(s, follow.ID, func(t *todobook.Todo) { t.After = []string{todo.ID} })
 
 		rec := findingHTTPPass(s, todo.ID, ask)
 		if rec.Code != http.StatusOK {
@@ -1041,9 +1044,9 @@ func TestInvestigationFindingsClosedFollowUpAllowsOwnerPassAndSupervisorAccept(t
 					t.Fatalf("HTTP owner Pass while stale = %d %s, want 422", rec.Code, rec.Body.String())
 				}
 
-				disp := findingDisposition{ID: investigateLogs.ID, FollowUp: follow.ID}
+				disp := todobook.FindingDisposition{ID: investigateLogs.ID, FollowUp: follow.ID}
 				if mode == "done_evidence" {
-					disp = findingDisposition{ID: investigateLogs.ID, Done: "Completed in " + follow.ID + " and passed owner check."}
+					disp = todobook.FindingDisposition{ID: investigateLogs.ID, Done: "Completed in " + follow.ID + " and passed owner check."}
 				}
 				if _, err := confirmTestFindings(s, todo.ID, r.Version, disp); err != nil {
 					t.Fatalf("confirming stale findings with %s after follow-up closed failed: %v", mode, err)
@@ -1073,7 +1076,7 @@ func TestInvestigationFindingsClosedFollowUpAllowsOwnerPassAndSupervisorAccept(t
 
 	t.Run("closed_followup_guards_stay_fail_closed", func(t *testing.T) {
 		s, todo := findingTask(t, todoTestDB(t))
-		r := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+		r := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 
 		// 1. Open follow-up (even in user_check with supervisor-met criteria) cannot satisfy done_evidence.
 		openFollow, err := s.newTodo(ctx, "Open follow-up", "", "conv1", "", false)
@@ -1088,7 +1091,7 @@ func TestInvestigationFindingsClosedFollowUpAllowsOwnerPassAndSupervisorAccept(t
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{
+		if _, err := confirmTestFindings(s, todo.ID, r.Version, todobook.FindingDisposition{
 			ID: investigateLogs.ID, Done: "Open follow-up " + openFollow.ID + " in user_check.",
 		}); err != nil {
 			t.Fatalf("done_evidence is an independent auto-bound supervisor proof (#33522), not a follow-up close claim: %v", err)
@@ -1105,10 +1108,10 @@ func TestInvestigationFindingsClosedFollowUpAllowsOwnerPassAndSupervisorAccept(t
 		if _, err := reviewErr(s, cancelledFollow.ID, map[string]any{"verdict": todobook.ReviewCancelled, "note": "Dropped"}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: investigateLogs.ID, FollowUp: cancelledFollow.ID}); err == nil {
+		if _, err := confirmTestFindings(s, todo.ID, r.Version, todobook.FindingDisposition{ID: investigateLogs.ID, FollowUp: cancelledFollow.ID}); err == nil {
 			t.Fatal("cancelled follow-up satisfied follow_up_todo_id")
 		}
-		if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: investigateLogs.ID, Done: "Cancelled " + cancelledFollow.ID}); err != nil {
+		if _, err := confirmTestFindings(s, todo.ID, r.Version, todobook.FindingDisposition{ID: investigateLogs.ID, Done: "Cancelled " + cancelledFollow.ID}); err != nil {
 			t.Fatalf("done_evidence is independent supervisor proof; the cancelled-follow-up guard stays on follow_up_todo_id: %v", err)
 		}
 
@@ -1121,7 +1124,7 @@ func TestInvestigationFindingsClosedFollowUpAllowsOwnerPassAndSupervisorAccept(t
 			t.Fatal(err)
 		}
 		now := time.Now().UTC()
-		if _, _, err := s.updateSupervision(ctx, agentOnlyFollow.ID, func(v *Supervision) bool {
+		if _, _, err := s.updateSupervision(ctx, agentOnlyFollow.ID, func(v *todobook.Supervision) bool {
 			v.Criteria = []db.TodoCriterion{{Criterion: investigateLogs.Next, State: "met", Evidence: "Agent self-report", At: &now, By: "agent:box/s1"}}
 			return true
 		}); err != nil {
@@ -1131,10 +1134,10 @@ func TestInvestigationFindingsClosedFollowUpAllowsOwnerPassAndSupervisorAccept(t
 		if _, err := s.editTodo(ctx, agentOnlyFollow.ID, db.TodoEdit{Done: &done}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: investigateLogs.ID, FollowUp: agentOnlyFollow.ID}); err == nil {
+		if _, err := confirmTestFindings(s, todo.ID, r.Version, todobook.FindingDisposition{ID: investigateLogs.ID, FollowUp: agentOnlyFollow.ID}); err == nil {
 			t.Fatal("closed follow-up without supervisor check satisfied follow_up_todo_id")
 		}
-		if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: investigateLogs.ID, Done: "Closed " + agentOnlyFollow.ID}); err != nil {
+		if _, err := confirmTestFindings(s, todo.ID, r.Version, todobook.FindingDisposition{ID: investigateLogs.ID, Done: "Closed " + agentOnlyFollow.ID}); err != nil {
 			t.Fatalf("done_evidence is independent supervisor proof; the agent-only follow-up guard stays on follow_up_todo_id: %v", err)
 		}
 
@@ -1151,10 +1154,10 @@ func TestInvestigationFindingsClosedFollowUpAllowsOwnerPassAndSupervisorAccept(t
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: investigateLogs.ID, FollowUp: otherCriterionFollow.ID}); err == nil {
+		if _, err := confirmTestFindings(s, todo.ID, r.Version, todobook.FindingDisposition{ID: investigateLogs.ID, FollowUp: otherCriterionFollow.ID}); err == nil {
 			t.Fatal("completed follow-up with non-verbatim criterion satisfied follow_up_todo_id")
 		}
-		if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: investigateLogs.ID, Done: "Completed " + otherCriterionFollow.ID}); err != nil {
+		if _, err := confirmTestFindings(s, todo.ID, r.Version, todobook.FindingDisposition{ID: investigateLogs.ID, Done: "Completed " + otherCriterionFollow.ID}); err != nil {
 			t.Fatalf("done_evidence is independent supervisor proof; the non-verbatim-criterion guard stays on follow_up_todo_id: %v", err)
 		}
 	})
@@ -1164,7 +1167,7 @@ func TestInvestigationFindingsClosedFollowUpAllowsOwnerPassAndSupervisorAccept(t
 		closeFollowUpByOwnerPass(t, s, follow.ID)
 
 		// A newer finding version bumps Version past Confirmed and blocks owner Pass again.
-		next := reportFindings(t, s, todo, []investigationFinding{investigateLogs, investigateRollout})
+		next := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs, investigateRollout})
 		if next.Version <= next.Confirmed {
 			t.Fatalf("expected new unconfirmed findings version, got %+v", next)
 		}
@@ -1182,15 +1185,15 @@ func TestInvestigationFindingsClosedFollowUpAllowsOwnerPassAndSupervisorAccept(t
 func TestInvestigationConfirmedStaleDeadWorkerUnblocksPassCloseDeleteAndFailsClosed(t *testing.T) {
 	ctx := context.Background()
 
-	findingA := investigationFinding{ID: "finding-auth", Summary: "Missing token check", Next: "Add token validation guard", Source: "audit#1"}
-	findingB := investigationFinding{ID: "finding-retry", Summary: "Unbounded retry loop", Next: "Cap retry backoff attempts", Source: "audit#2"}
-	findingC := investigationFinding{ID: "finding-p0", Summary: "P0 leak in error path", Next: "Strip credential from error response", Source: "audit#3"}
-	allThree := []investigationFinding{findingA, findingB, findingC}
+	findingA := todobook.InvestigationFinding{ID: "finding-auth", Summary: "Missing token check", Next: "Add token validation guard", Source: "audit#1"}
+	findingB := todobook.InvestigationFinding{ID: "finding-retry", Summary: "Unbounded retry loop", Next: "Cap retry backoff attempts", Source: "audit#2"}
+	findingC := todobook.InvestigationFinding{ID: "finding-p0", Summary: "P0 leak in error path", Next: "Strip credential from error response", Source: "audit#3"}
+	allThree := []todobook.InvestigationFinding{findingA, findingB, findingC}
 
 	type deadlockFixture struct {
 		s          *Service
 		f          *fakeHub
-		primary    Todo
+		primary    todobook.Todo
 		followUpID string
 		ask        *acceptance.Ask
 	}
@@ -1204,7 +1207,7 @@ func TestInvestigationConfirmedStaleDeadWorkerUnblocksPassCloseDeleteAndFailsClo
 	setupConfirmedStaleDeadlock := func(t *testing.T, workerState string, closeFollowUp bool) deadlockFixture {
 		t.Helper()
 		s, f, primary := findingTaskWithHub(t, nil)
-		_ = reportFindings(t, s, primary, []investigationFinding{findingA})
+		_ = reportFindings(t, s, primary, []todobook.InvestigationFinding{findingA})
 		r := reportFindings(t, s, primary, allThree)
 		if r.Version != 2 {
 			t.Fatalf("expected report version 2, got %d", r.Version)
@@ -1213,9 +1216,9 @@ func TestInvestigationConfirmedStaleDeadWorkerUnblocksPassCloseDeleteAndFailsClo
 		mustNoErr(t, err)
 		mustNoErr(t, s.superviseTodo(ctx, follow.ID, "conv1", []string{findingA.Next, findingB.Next, findingC.Next}, 0))
 		_, err = confirmTestFindings(s, primary.ID, r.Version,
-			findingDisposition{ID: findingA.ID, FollowUp: follow.ID},
-			findingDisposition{ID: findingB.ID, FollowUp: follow.ID},
-			findingDisposition{ID: findingC.ID, FollowUp: follow.ID},
+			todobook.FindingDisposition{ID: findingA.ID, FollowUp: follow.ID},
+			todobook.FindingDisposition{ID: findingB.ID, FollowUp: follow.ID},
+			todobook.FindingDisposition{ID: findingC.ID, FollowUp: follow.ID},
 		)
 		mustNoErr(t, err)
 		_, err = reviewErr(s, primary.ID, map[string]any{"verdict": todobook.ReviewAccepted, "user_check": true, "note": "Findings tracked in follow-up."})
@@ -1227,7 +1230,7 @@ func TestInvestigationConfirmedStaleDeadWorkerUnblocksPassCloseDeleteAndFailsClo
 				t.Fatalf("follow-up not closed as accepted: done_at=%v done_by=%q", got.DoneAt, got.DoneBy)
 			}
 		}
-		_, _, err = s.updateSupervision(ctx, primary.ID, func(v *Supervision) bool { v.Investigation.Stale = true; return true })
+		_, _, err = s.updateSupervision(ctx, primary.ID, func(v *todobook.Supervision) bool { v.Investigation.Stale = true; return true })
 		mustNoErr(t, err)
 
 		worker := todoNow(s, primary.ID).Agents[0]
@@ -1312,7 +1315,7 @@ func TestInvestigationConfirmedStaleDeadWorkerUnblocksPassCloseDeleteAndFailsClo
 			if rec.Code != http.StatusOK {
 				t.Fatalf("HTTP Delete failed (%s): %d %s", workerState, rec.Code, rec.Body.String())
 			}
-			if _, ok := fx.s.todoNow(fx.primary.ID); ok {
+			if _, ok := fx.s.book().Now(fx.primary.ID); ok {
 				t.Fatal("primary still existed after DELETE")
 			}
 		})
@@ -1337,29 +1340,29 @@ func TestInvestigationConfirmedStaleDeadWorkerUnblocksPassCloseDeleteAndFailsClo
 		fu3 := makeFollow("todo_followup_3", findingC.Next, false) // STILL OPEN!
 
 		_, err := confirmTestFindings(s, primary.ID, r.Version,
-			findingDisposition{ID: findingA.ID, FollowUp: fu1},
-			findingDisposition{ID: findingB.ID, FollowUp: fu2},
-			findingDisposition{ID: findingC.ID, FollowUp: fu3},
+			todobook.FindingDisposition{ID: findingA.ID, FollowUp: fu1},
+			todobook.FindingDisposition{ID: findingB.ID, FollowUp: fu2},
+			todobook.FindingDisposition{ID: findingC.ID, FollowUp: fu3},
 		)
 		mustNoErr(t, err)
 		_, err = reviewErr(s, primary.ID, map[string]any{"verdict": todobook.ReviewAccepted, "user_check": true})
 		mustNoErr(t, err)
-		_, _, err = s.updateSupervision(ctx, primary.ID, func(v *Supervision) bool { v.Investigation.Stale = true; return true })
+		_, _, err = s.updateSupervision(ctx, primary.ID, func(v *todobook.Supervision) bool { v.Investigation.Stale = true; return true })
 		mustNoErr(t, err)
 		worker := todoNow(s, primary.ID).Agents[0]
 		f.setSessions(worker.MachineID, proto.Session{SessionID: worker.SessionID, MachineID: worker.MachineID, Status: proto.StatusOffline})
 		assertAllBlocked(t, s, primary.ID, askOf(s, primary.ID), "with 1 open follow-up")
 	})
 
-	mutateSup := func(t *testing.T, s *Service, id string, fn func(*Supervision)) {
+	mutateSup := func(t *testing.T, s *Service, id string, fn func(*todobook.Supervision)) {
 		t.Helper()
-		_, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool { fn(v); return true })
+		_, _, err := s.updateSupervision(ctx, id, func(v *todobook.Supervision) bool { fn(v); return true })
 		mustNoErr(t, err)
 	}
 
 	t.Run("fail_closed_when_confirmed_mismatch_version", func(t *testing.T) {
 		fx := setupConfirmedStaleDeadlock(t, "offline", true)
-		mutateSup(t, fx.s, fx.primary.ID, func(v *Supervision) { v.Investigation.Confirmed = 1 }) // Version is 2
+		mutateSup(t, fx.s, fx.primary.ID, func(v *todobook.Supervision) { v.Investigation.Confirmed = 1 }) // Version is 2
 		assertAllBlocked(t, fx.s, fx.primary.ID, fx.ask, "with confirmed!=version")
 	})
 
@@ -1373,7 +1376,7 @@ func TestInvestigationConfirmedStaleDeadWorkerUnblocksPassCloseDeleteAndFailsClo
 	t.Run("fail_closed_when_reopened_or_newer_round", func(t *testing.T) {
 		fx := setupConfirmedStaleDeadlock(t, "offline", true)
 		// Newer supervision round must stay fail-closed.
-		mutateSup(t, fx.s, fx.primary.ID, func(v *Supervision) { v.Round = v.Investigation.Round + 1 })
+		mutateSup(t, fx.s, fx.primary.ID, func(v *todobook.Supervision) { v.Round = v.Investigation.Round + 1 })
 		if rec := httpPass(fx.s, fx.primary.ID, fx.ask); rec.Code != http.StatusUnprocessableEntity {
 			t.Fatalf("Pass with newer round = %d %s, want 422", rec.Code, rec.Body.String())
 		}
@@ -1384,9 +1387,7 @@ func TestInvestigationConfirmedStaleDeadWorkerUnblocksPassCloseDeleteAndFailsClo
 		// Reset round, simulate reopen after ReportedAt -> still fail-closed!
 		fx2 := setupConfirmedStaleDeadlock(t, "offline", true)
 		reopenedAt := fx2.primary.Supervision.Investigation.ReportedAt.Add(time.Minute)
-		fx2.s.todos.mu.Lock()
-		fx2.s.todos.todos[fx2.primary.ID].ReopenedAt = &reopenedAt
-		fx2.s.todos.mu.Unlock()
+		setReopenedAtForTest(fx2.s, fx2.primary.ID, reopenedAt)
 		if rec := httpClose(fx2.s, fx2.primary.ID); rec.Code != http.StatusConflict {
 			t.Fatalf("Close after reopen = %d %s, want 409", rec.Code, rec.Body.String())
 		}
@@ -1398,17 +1399,17 @@ func TestInvestigationConfirmedStaleDeadWorkerUnblocksPassCloseDeleteAndFailsClo
 	t.Run("fail_closed_when_p0_finding_uncovered", func(t *testing.T) {
 		fx := setupConfirmedStaleDeadlock(t, "offline", true)
 		// Clear the P0 finding's disposition.
-		mutateSup(t, fx.s, fx.primary.ID, func(v *Supervision) {
+		mutateSup(t, fx.s, fx.primary.ID, func(v *todobook.Supervision) {
 			for i := range v.Investigation.Items {
 				if v.Investigation.Items[i].ID == findingC.ID {
-					v.Investigation.Items[i].Disposition = findingDisposition{ID: findingC.ID}
+					v.Investigation.Items[i].Disposition = todobook.FindingDisposition{ID: findingC.ID}
 				}
 			}
 		})
 		assertAllBlocked(t, fx.s, fx.primary.ID, fx.ask, "with uncovered P0 finding")
 	})
 
-	// P0-1: Verify worker-liveness RPC never runs while holding s.todos.writing or s.supervise.writeMu,
+	// P0-1: Verify worker-liveness RPC never runs while holding s.book().writing or s.supervise.writeMu,
 	// and TOCTOU linking of a new worker between pre-probe and write lock fails closed.
 	for _, op := range []string{"pass", "close", "delete", "supervisor_accept"} {
 		t.Run("no_write_lock_held_during_worker_probe_"+op, func(t *testing.T) {
@@ -1422,15 +1423,11 @@ func TestInvestigationConfirmedStaleDeadWorkerUnblocksPassCloseDeleteAndFailsClo
 					return
 				}
 				probed.Add(1)
-				if !fx.s.todos.writing.TryLock() {
+				if !bookWriterFree(fx.s) {
 					writingHeld.Store(true)
-				} else {
-					fx.s.todos.writing.Unlock()
 				}
-				if !fx.s.supervise.writeMu.TryLock() {
+				if !bookLedgerFree(fx.s) {
 					writeMuHeld.Store(true)
-				} else {
-					fx.s.supervise.writeMu.Unlock()
 				}
 			}
 			fx.f.mu.Unlock()
@@ -1474,11 +1471,11 @@ func TestInvestigationConfirmedStaleDeadWorkerUnblocksPassCloseDeleteAndFailsClo
 				return
 			}
 			// Simulate a concurrent replacement worker attaching right after the pre-probe reads sessions.
-			fx.s.todos.mu.Lock()
-			fx.s.todos.todos[fx.primary.ID].Agents = append(fx.s.todos.todos[fx.primary.ID].Agents, TodoAgent{
-				MachineID: "box", SessionID: "worker-concurrent", LinkedAt: time.Now().UTC().Add(time.Second),
+			editInventoryForTest(fx.s, func(rows map[string]*todobook.Todo, _ map[[2]string]string) {
+				rows[fx.primary.ID].Agents = append(rows[fx.primary.ID].Agents, todobook.TodoAgent{
+					MachineID: "box", SessionID: "worker-concurrent", LinkedAt: time.Now().UTC().Add(time.Second),
+				})
 			})
-			fx.s.todos.mu.Unlock()
 		}
 		fx.f.mu.Unlock()
 		if rec := httpClose(fx.s, fx.primary.ID); rec.Code != http.StatusConflict {
@@ -1495,7 +1492,7 @@ func TestInvestigationConfirmedStaleDeadWorkerUnblocksPassCloseDeleteAndFailsClo
 		}
 		t.Run("fail_closed_in_non_user_check_state_"+name, func(t *testing.T) {
 			fx := setupConfirmedStaleDeadlock(t, "offline", true)
-			mutateSup(t, fx.s, fx.primary.ID, func(v *Supervision) { v.State = state })
+			mutateSup(t, fx.s, fx.primary.ID, func(v *todobook.Supervision) { v.State = state })
 			if rec := httpClose(fx.s, fx.primary.ID); rec.Code != http.StatusConflict {
 				t.Fatalf("Close in state %q = %d %s, want 409", state, rec.Code, rec.Body.String())
 			}
@@ -1514,7 +1511,7 @@ func TestInvestigationConfirmedStaleDeadWorkerUnblocksPassCloseDeleteAndFailsClo
 			fx := setupConfirmedStaleDeadlock(t, "offline", true)
 			afterReport := fx.primary.Supervision.Investigation.ReportedAt.Add(time.Minute)
 			endedAt := afterReport.Add(time.Minute)
-			replacement := TodoAgent{
+			replacement := todobook.TodoAgent{
 				MachineID: "box", SessionID: "worker-replacement", LinkedAt: afterReport,
 			}
 			if mode == "released" {
@@ -1522,9 +1519,9 @@ func TestInvestigationConfirmedStaleDeadWorkerUnblocksPassCloseDeleteAndFailsClo
 			} else {
 				replacement.DismissedAt = &endedAt
 			}
-			fx.s.todos.mu.Lock()
-			fx.s.todos.todos[fx.primary.ID].Agents = append(fx.s.todos.todos[fx.primary.ID].Agents, replacement)
-			fx.s.todos.mu.Unlock()
+			editInventoryForTest(fx.s, func(rows map[string]*todobook.Todo, _ map[[2]string]string) {
+				rows[fx.primary.ID].Agents = append(rows[fx.primary.ID].Agents, replacement)
+			})
 			assertAllBlocked(t, fx.s, fx.primary.ID, fx.ask, "with "+mode+" replacement worker")
 		})
 	}
@@ -1534,28 +1531,25 @@ func TestInvestigationConfirmedStaleDeadWorkerUnblocksPassCloseDeleteAndFailsClo
 		s, f, primary := findingTaskWithHub(t, nil)
 		store := &memOwnerDropStore{profileTaskStore: &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}, autoDone: true}
 
-		r := reportFindings(t, s, primary, []investigationFinding{findingA})
+		r := reportFindings(t, s, primary, []todobook.InvestigationFinding{findingA})
 		decisionTodo := createRequestAndPiece(t, s, "conv1", "Decide finding disposition", "", primary.ID, nil)
 		if _, err := reviewErr(s, decisionTodo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 			"verdict": todobook.ReviewNeedsUser, "why_owner": "irreversible", "reason": findingA.Next, "recommend": "Proceed",
-			"options":         []DecisionOption{{Label: "Proceed", LeadsTo: "Apply change"}, {Label: "Skip", LeadsTo: "Leave unchanged"}},
+			"options":         []todobook.DecisionOption{{Label: "Proceed", LeadsTo: "Apply change"}, {Label: "Skip", LeadsTo: "Leave unchanged"}},
 			"cost_of_waiting": "Finding stays pending",
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := confirmTestFindings(s, primary.ID, r.Version, findingDisposition{ID: findingA.ID, NeedsUser: decisionTodo.ID}); err != nil {
+		if _, err := confirmTestFindings(s, primary.ID, r.Version, todobook.FindingDisposition{ID: findingA.ID, NeedsUser: decisionTodo.ID}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := reviewErr(s, primary.ID, map[string]any{"verdict": todobook.ReviewAccepted, "user_check": true}); err != nil {
 			t.Fatal(err)
 		}
-		mutateSup(t, s, primary.ID, func(v *Supervision) { v.Investigation.Stale = true })
+		mutateSup(t, s, primary.ID, func(v *todobook.Supervision) { v.Investigation.Stale = true })
 		worker := todoNow(s, primary.ID).Agents[0]
 		f.setSessions(worker.MachineID, proto.Session{SessionID: worker.SessionID, MachineID: worker.MachineID, Status: proto.StatusOffline})
 		ask := askOf(s, primary.ID)
-		s.todos.mu.Lock()
-		s.todos.loaded = true
-		s.todos.mu.Unlock()
 		s.setStore(func() Store { return store })
 
 		// While child decision is still open/unanswered -> Pass, Close, and Delete MUST stay blocked.
@@ -1586,7 +1580,7 @@ func TestAcceptTryBlockedByInvestigationReviewAutoWakesSupervisorDeduped(t *test
 	s, f, todo := acceptedForUserCheck(t)
 	s.stopSuperviseTimers()
 	optIntoFindingReports(t, s, todo.ID)
-	r := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+	r := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 	if r.Version != 1 || r.Confirmed != 0 {
 		t.Fatalf("expected unconfirmed findings v1, got %+v", r)
 	}
@@ -1666,7 +1660,7 @@ func TestAcceptTryBlockedByInvestigationReviewAutoWakesSupervisorDeduped(t *test
 	}
 
 	// When a newer findings version is reported (v2), a blocked Pass wakes the supervisor again once.
-	r2 := reportFindings(t, s, todo, []investigationFinding{investigateLogs, investigateRollout})
+	r2 := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs, investigateRollout})
 	if r2.Version != 2 {
 		t.Fatalf("expected v2, got %+v", r2)
 	}
@@ -1723,7 +1717,7 @@ func TestInvestigationWakesCacheBoundedAndHandoffFingerprintIsolated(t *testing.
 	// with oldest entries evicted.
 	for i := range maxInvestigationWakes + 44 {
 		id := fmt.Sprintf("todo_cap_%03d", i)
-		todo := Todo{ID: id, Origin: "conv1", Supervision: &Supervision{Supervisor: "conv1", Investigation: &investigationFindings{Version: 1}}}
+		todo := todobook.Todo{ID: id, Origin: "conv1", Supervision: &todobook.Supervision{Supervisor: "conv1", Investigation: &todobook.InvestigationFindings{Version: 1}}}
 		s.notifySupervisorInvestigationReviewBlocked(ctx, todo, guardErr)
 		s.supervise.mu.Lock()
 		rec := s.supervise.investigationWakes[id]
@@ -1753,7 +1747,7 @@ func TestInvestigationWakesCacheBoundedAndHandoffFingerprintIsolated(t *testing.
 	}
 	kOrd, _ := digestFingerprint(prompts.SuperviseEntry{Machine: "box", AgentID: "worker-exited", Last: "Done."}, ordinary)
 	if kOrd == kEmpty {
-		t.Fatalf("handoff fingerprint collided with ordinary sigIdle: %q", kOrd)
+		t.Fatalf("handoff fingerprint collided with ordinary supervisequeue.SigIdle: %q", kOrd)
 	}
 }
 
@@ -1765,7 +1759,7 @@ func TestMainFindingsTakeoverForUnavailableParentSupervisor(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	createParentChild := func(t *testing.T, s *Service, sup string) (Todo, Todo, Todo) {
+	createParentChild := func(t *testing.T, s *Service, sup string) (todobook.Todo, todobook.Todo, todobook.Todo) {
 		t.Helper()
 		parent, err := s.newTodo(ctx, "Parent audit", "", sup, "", false)
 		must(t, err)
@@ -1780,9 +1774,9 @@ func TestMainFindingsTakeoverForUnavailableParentSupervisor(t *testing.T) {
 		reassigned, err := s.newTodo(ctx, investigateLogs.Next, "", "conv1", "", false)
 		must(t, err)
 		must(t, s.superviseTodo(ctx, reassigned.ID, "conv1", []string{investigateLogs.Next}, 0, "plan"))
-		_, _, err = s.updateSupervision(ctx, parent.ID, func(v *Supervision) bool {
-			v.Investigation = &investigationFindings{Version: 1, Confirmed: 1, ReportedAt: time.Now().UTC(), Items: []recordedFinding{{
-				InvestigationFinding: investigateLogs, Disposition: findingDisposition{ID: investigateLogs.ID, FollowUp: child.ID}, ReportedAt: time.Now().UTC(),
+		_, _, err = s.updateSupervision(ctx, parent.ID, func(v *todobook.Supervision) bool {
+			v.Investigation = &todobook.InvestigationFindings{Version: 1, Confirmed: 1, ReportedAt: time.Now().UTC(), Items: []todobook.RecordedFinding{{
+				InvestigationFinding: investigateLogs, Disposition: todobook.FindingDisposition{ID: investigateLogs.ID, FollowUp: child.ID}, ReportedAt: time.Now().UTC(),
 			}}}
 			return true
 		})
@@ -1791,7 +1785,7 @@ func TestMainFindingsTakeoverForUnavailableParentSupervisor(t *testing.T) {
 		must(t, err)
 		return todoNow(s, parent.ID), todoNow(s, child.ID), todoNow(s, reassigned.ID)
 	}
-	setup := func(t *testing.T, sup string, leader bool) (*Service, *fakeHub, Todo, Todo, Todo) {
+	setup := func(t *testing.T, sup string, leader bool) (*Service, *fakeHub, todobook.Todo, todobook.Todo, todobook.Todo) {
 		t.Helper()
 		s, f := newQuietServiceOn(t, &memStore{})
 		holdDigest(s)
@@ -1807,10 +1801,10 @@ func TestMainFindingsTakeoverForUnavailableParentSupervisor(t *testing.T) {
 		parent, child, reassigned := createParentChild(t, s, sup)
 		return s, f, parent, child, reassigned
 	}
-	reviewFindingsAs := func(t *testing.T, s *Service, caller, todoID string, disp ...findingDisposition) (string, error) {
+	reviewFindingsAs := func(t *testing.T, s *Service, caller, todoID string, disp ...todobook.FindingDisposition) (string, error) {
 		args := map[string]any{"todo_id": todoID, "verdict": reviewFindings}
 		if len(disp) > 0 {
-			args["findings_review"] = findingReview{Version: 1, Dispositions: disp}
+			args["findings_review"] = todobook.FindingReview{Version: 1, Dispositions: disp}
 		}
 		return runJSON(t, s, caller, "task_review", args)
 	}
@@ -1836,17 +1830,17 @@ func TestMainFindingsTakeoverForUnavailableParentSupervisor(t *testing.T) {
 			if _, err := runJSON(t, s, "conv1", "task_review", map[string]any{"todo_id": child.ID, "verdict": todobook.ReviewAccepted, "outcome": acceptance.OutcomeCannot, "note": "Blocked"}); err == nil || !strings.Contains(err.Error(), "Complete or reassign the investigation finding") {
 				t.Fatalf("expected follow-up close deadlock, got %v", err)
 			}
-			_, err := reviewFindingsAs(t, s, "side2", parent.ID, findingDisposition{ID: investigateLogs.ID, FollowUp: reassigned.ID})
+			_, err := reviewFindingsAs(t, s, "side2", parent.ID, todobook.FindingDisposition{ID: investigateLogs.ID, FollowUp: reassigned.ID})
 			assertNotHandedOut(t, err, "non-main reviewed unavailable parent")
 			_, err = runJSON(t, s, "conv1", "task_review", map[string]any{"todo_id": parent.ID, "verdict": todobook.ReviewCancelled, "note": "Cancel"})
 			assertNotHandedOut(t, err, "main executed non-findings verdict")
-			if _, err := reviewFindingsAs(t, s, "conv1", parent.ID, findingDisposition{ID: investigateLogs.ID}); err == nil {
+			if _, err := reviewFindingsAs(t, s, "conv1", parent.ID, todobook.FindingDisposition{ID: investigateLogs.ID}); err == nil {
 				t.Fatal("main cleared finding disposition on done parent")
 			}
 			if out, err := reviewFindingsAs(t, s, "conv1", parent.ID); err != nil || !strings.Contains(out, investigateLogs.ID) {
 				t.Fatalf("main read parent findings = (%q, %v)", out, err)
 			}
-			_, err = reviewFindingsAs(t, s, "conv1", parent.ID, findingDisposition{ID: investigateLogs.ID, FollowUp: reassigned.ID})
+			_, err = reviewFindingsAs(t, s, "conv1", parent.ID, todobook.FindingDisposition{ID: investigateLogs.ID, FollowUp: reassigned.ID})
 			must(t, err)
 			_, err = runJSON(t, s, "conv1", "task_review", map[string]any{"todo_id": child.ID, "verdict": todobook.ReviewAccepted, "outcome": acceptance.OutcomeCannot, "note": "Reassigned"})
 			must(t, err)
@@ -1857,13 +1851,13 @@ func TestMainFindingsTakeoverForUnavailableParentSupervisor(t *testing.T) {
 	}
 	t.Run("active_supervisor_remains_refused_for_main", func(t *testing.T) {
 		s, f, parent, _, reassigned := setup(t, "dir1", true)
-		_, err := reviewFindingsAs(t, s, "conv1", parent.ID, findingDisposition{ID: investigateLogs.ID, FollowUp: reassigned.ID})
+		_, err := reviewFindingsAs(t, s, "conv1", parent.ID, todobook.FindingDisposition{ID: investigateLogs.ID, FollowUp: reassigned.ID})
 		assertNotHandedOut(t, err, "main reviewed active direction")
 		f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-		_, err = reviewFindingsAs(t, s, "conv1", parent.ID, findingDisposition{ID: investigateLogs.ID, FollowUp: reassigned.ID})
+		_, err = reviewFindingsAs(t, s, "conv1", parent.ID, todobook.FindingDisposition{ID: investigateLogs.ID, FollowUp: reassigned.ID})
 		assertNotHandedOut(t, err, "main reviewed unlisted active direction")
 	})
-	setupLogical := func(t *testing.T, lc db.LogicalConversation, leader bool, physicalSessions []proto.Session) (*Service, *logicalHistoryMemStore, *fleetDevs, Todo, Todo, Todo) {
+	setupLogical := func(t *testing.T, lc db.LogicalConversation, leader bool, physicalSessions []proto.Session) (*Service, *logicalHistoryMemStore, *fleetDevs, todobook.Todo, todobook.Todo, todobook.Todo) {
 		t.Helper()
 		st := newLogicalHistoryMemStore(lc)
 		s, f := newQuietServiceOn(t, st)
@@ -1906,11 +1900,11 @@ func TestMainFindingsTakeoverForUnavailableParentSupervisor(t *testing.T) {
 		if _, err := runJSON(t, s, "conv1", "task_review", map[string]any{"todo_id": child.ID, "verdict": todobook.ReviewAccepted, "outcome": acceptance.OutcomeCannot, "note": "Blocked"}); err == nil || !strings.Contains(err.Error(), "Complete or reassign the investigation finding") {
 			t.Fatalf("expected follow-up close deadlock, got %v", err)
 		}
-		_, err := reviewFindingsAs(t, s, "side2", parent.ID, findingDisposition{ID: investigateLogs.ID, FollowUp: reassigned.ID})
+		_, err := reviewFindingsAs(t, s, "side2", parent.ID, todobook.FindingDisposition{ID: investigateLogs.ID, FollowUp: reassigned.ID})
 		assertNotHandedOut(t, err, "non-main reviewed logical placeholder parent")
 		_, err = runJSON(t, s, "conv1", "task_review", map[string]any{"todo_id": parent.ID, "verdict": todobook.ReviewCancelled, "note": "Cancel"})
 		assertNotHandedOut(t, err, "main executed non-findings verdict on logical placeholder parent")
-		_, err = reviewFindingsAs(t, s, "conv1", parent.ID, findingDisposition{ID: investigateLogs.ID, FollowUp: reassigned.ID})
+		_, err = reviewFindingsAs(t, s, "conv1", parent.ID, todobook.FindingDisposition{ID: investigateLogs.ID, FollowUp: reassigned.ID})
 		must(t, err)
 		_, err = runJSON(t, s, "conv1", "task_review", map[string]any{"todo_id": child.ID, "verdict": todobook.ReviewAccepted, "outcome": acceptance.OutcomeCannot, "note": "Reassigned"})
 		must(t, err)
@@ -1920,10 +1914,10 @@ func TestMainFindingsTakeoverForUnavailableParentSupervisor(t *testing.T) {
 	})
 	t.Run("logical_placeholder_agy_segment_checks_real_agy_inventory", func(t *testing.T) {
 		s, _, physical, parent, _, reassigned := setupLogical(t, baseLC("agy-seg-2", "agy", "agy"), false, basePhys)
-		_, err := reviewFindingsAs(t, s, "conv1", parent.ID, findingDisposition{ID: investigateLogs.ID, FollowUp: reassigned.ID})
+		_, err := reviewFindingsAs(t, s, "conv1", parent.ID, todobook.FindingDisposition{ID: investigateLogs.ID, FollowUp: reassigned.ID})
 		assertNotHandedOut(t, err, "Claude-only inventory allowed agy logical placeholder takeover")
 		physical.setSessions("server", append(append([]proto.Session(nil), basePhys...), proto.Session{SessionID: "agy-live", MachineID: "server", Cwd: asstDir, Assistant: true, Agent: "agy", Status: proto.StatusIdle}))
-		_, err = reviewFindingsAs(t, s, "conv1", parent.ID, findingDisposition{ID: investigateLogs.ID, FollowUp: reassigned.ID})
+		_, err = reviewFindingsAs(t, s, "conv1", parent.ID, todobook.FindingDisposition{ID: investigateLogs.ID, FollowUp: reassigned.ID})
 		must(t, err)
 	})
 	for _, mode := range []string{"placeholder_only", "active_leader", "zero_turn", "switching", "machine_offline", "live_physical"} {
@@ -1964,7 +1958,7 @@ func TestMainFindingsTakeoverForUnavailableParentSupervisor(t *testing.T) {
 					t.Fatalf("precondition failed: expected live physical row, got (%+v, %v)", ns, ok)
 				}
 			}
-			_, err := reviewFindingsAs(t, s, "conv1", parent.ID, findingDisposition{ID: investigateLogs.ID, FollowUp: reassigned.ID})
+			_, err := reviewFindingsAs(t, s, "conv1", parent.ID, todobook.FindingDisposition{ID: investigateLogs.ID, FollowUp: reassigned.ID})
 			assertNotHandedOut(t, err, "mode "+mode)
 		})
 	}
@@ -1973,15 +1967,15 @@ func TestMainFindingsTakeoverForUnavailableParentSupervisor(t *testing.T) {
 func TestReviewInvestigationFindingsCoalescesBoundCriteriaFeed(t *testing.T) {
 	ctx := t.Context()
 	s, todo := findingTask(t, nil)
-	report := reportFindings(t, s, todo, []investigationFinding{
+	report := reportFindings(t, s, todo, []todobook.InvestigationFinding{
 		{ID: "f1", Summary: "Log 1", Next: "Check log 1", Source: "report#f1"},
 		{ID: "f2", Summary: "Log 2", Next: "Check log 2", Source: "report#f2"},
 		{ID: "f3", Summary: "Log 3", Next: "Check log 3", Source: "report#f3"},
 	})
 	if _, err := confirmTestFindings(s, todo.ID, report.Version,
-		findingDisposition{ID: "f1", Done: "Checked 1"},
-		findingDisposition{ID: "f2", Done: "Checked 2"},
-		findingDisposition{ID: "f3", Done: "Checked 3"},
+		todobook.FindingDisposition{ID: "f1", Done: "Checked 1"},
+		todobook.FindingDisposition{ID: "f2", Done: "Checked 2"},
+		todobook.FindingDisposition{ID: "f3", Done: "Checked 3"},
 	); err != nil {
 		t.Fatalf("confirm findings: %v", err)
 	}
@@ -2010,7 +2004,7 @@ func TestCloseoutAutoBindRootWithChildrenSkipsPartOfAndBindsNote(t *testing.T) {
 	ctx := t.Context()
 	s, parent := findingTask(t, nil)
 	next := "Inspect missing logs"
-	report := reportFindings(t, s, parent, []investigationFinding{{ID: "f_root", Summary: "Log gap", Next: next, Source: "report#f_root"}})
+	report := reportFindings(t, s, parent, []todobook.InvestigationFinding{{ID: "f_root", Summary: "Log gap", Next: next, Source: "report#f_root"}})
 
 	rootTarget, err := s.newTodo(ctx, "Existing root task", "generic notes", "conv1", "", false)
 	if err != nil {
@@ -2027,7 +2021,7 @@ func TestCloseoutAutoBindRootWithChildrenSkipsPartOfAndBindsNote(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := confirmTestFindings(s, parent.ID, report.Version, findingDisposition{ID: "f_root", FollowUp: rootTarget.ID}); err != nil {
+	if _, err := confirmTestFindings(s, parent.ID, report.Version, todobook.FindingDisposition{ID: "f_root", FollowUp: rootTarget.ID}); err != nil {
 		t.Fatalf("review findings targeting root with children failed: %v", err)
 	}
 	updatedRoot := todoNow(s, rootTarget.ID)
@@ -2052,7 +2046,7 @@ func TestCloseoutAutoBindConcurrentChildFallbackWritesNote(t *testing.T) {
 	ctx := t.Context()
 	s, parent := findingTask(t, nil)
 	next := "Audit retry backoff"
-	report := reportFindings(t, s, parent, []investigationFinding{{ID: "f_race", Summary: "Retry gap", Next: next, Source: "report#f_race"}})
+	report := reportFindings(t, s, parent, []todobook.InvestigationFinding{{ID: "f_race", Summary: "Retry gap", Next: next, Source: "report#f_race"}})
 
 	target, err := s.newTodo(ctx, "Initially childless root", "initial notes", "conv1", "", false)
 	if err != nil {
@@ -2078,7 +2072,7 @@ func TestCloseoutAutoBindConcurrentChildFallbackWritesNote(t *testing.T) {
 		}
 	}
 
-	if _, err := confirmTestFindings(s, parent.ID, report.Version, findingDisposition{ID: "f_race", FollowUp: target.ID}); err != nil {
+	if _, err := confirmTestFindings(s, parent.ID, report.Version, todobook.FindingDisposition{ID: "f_race", FollowUp: target.ID}); err != nil {
 		t.Fatalf("review findings should fall back to note bind after concurrent part_of rejection: %v", err)
 	}
 	if !hookFired {

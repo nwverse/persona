@@ -1,10 +1,11 @@
 package settings
 
 import (
-	"github.com/nwverse/persona/server/internal/i18n"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // Disambiguate repeated display names and use short IDs when a name is unavailable.

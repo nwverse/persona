@@ -81,7 +81,7 @@ func TestImportRemindersRequests(t *testing.T) {
 	if w := e.doAs("answer", "POST", importPath, `{"items":[]}`); w.Code != http.StatusForbidden {
 		t.Fatalf("a read-only device: %d", w.Code)
 	}
-	if len(e.s.todosOf(t.Context(), "")) != 0 {
+	if len(e.s.book().ConversationHistory(t.Context(), "")) != 0 {
 		t.Fatal("a refused batch made a to-do")
 	}
 }
@@ -97,7 +97,7 @@ func TestImportRemindersRouteErrorCompatibility(t *testing.T) {
 		if w.Code != http.StatusOK {
 			t.Fatalf("duplicate items key: %d %s", w.Code, w.Body.String())
 		}
-		todos := e.s.todosOf(e.t.Context(), "")
+		todos := e.s.book().ConversationHistory(e.t.Context(), "")
 		if len(todos) != 1 || todos[0].Title != "B" {
 			t.Fatalf("stored todos = %+v, want exactly one titled B", todos)
 		}

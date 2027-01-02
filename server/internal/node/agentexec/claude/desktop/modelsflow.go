@@ -13,13 +13,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/secretref"
 )
 
 // This file sinks the Claude Desktop model-list fetch/probe engines that used
 // to live in internal/node/claudedesktop_models.go. The shared launcher model
 // cache stays in the node kernel (it also serves agy/workagent/recovery); the
-// node cache calls these engines through its adapter. The process/HTTP
-// transport helpers remain node-owned and arrive via DesktopModelsPort.
+// node cache calls these engines through its adapter. The narrow platform
+// process/HTTP hooks arrive via DesktopModelsHost and DesktopExecDeps.
 
 // DesktopExecDeps are the executable-discovery primitives the sink needs. The
 // node adapter supplies the GOOS-split program/CLI helpers and the test
@@ -31,20 +32,11 @@ type DesktopExecDeps interface {
 	Dirs(home string) []string
 }
 
-// DesktopModelsPort is the node capability surface for the model engines.
-type DesktopModelsPort interface {
-	DesktopExecDeps
-
-	Home() string
+// DesktopModelsHost is the narrow node capability surface for the model
+// engines, kept separate from DesktopExecDeps so each port stays compact.
+type DesktopModelsHost interface {
 	Logf(format string, args ...any)
-	Redact(s string) string
-
-	// Gateway transport and timeouts (read live node knobs).
 	GatewayClient(env map[string]string) *http.Client
-	GatewayTimeout() time.Duration
-
-	// Headless CLI probe.
-	CLITimeout() time.Duration
 	SeedEnv(env []string) []string
 	PrepareChild(cmd *exec.Cmd)
 	KillGroup(cmd *exec.Cmd)
@@ -53,12 +45,20 @@ type DesktopModelsPort interface {
 
 // DesktopModelsFlow runs the gateway/CLI model fetch engines.
 type DesktopModelsFlow struct {
-	port DesktopModelsPort
+	home       string
+	cliTimeout time.Duration
+	exec       DesktopExecDeps
+	host       DesktopModelsHost
 }
 
 // NewDesktopModelsFlow builds the flow for a node adapter.
-func NewDesktopModelsFlow(port DesktopModelsPort) *DesktopModelsFlow {
-	return &DesktopModelsFlow{port: port}
+func NewDesktopModelsFlow(home string, cliTimeout time.Duration, execDeps DesktopExecDeps, host DesktopModelsHost) *DesktopModelsFlow {
+	return &DesktopModelsFlow{
+		home:       home,
+		cliTimeout: cliTimeout,
+		exec:       execDeps,
+		host:       host,
+	}
 }
 
 // DesktopModelsExecutable locates the CLI that writes/seeds a desktop session:
@@ -91,7 +91,7 @@ func (f *DesktopModelsFlow) queryGatewayModels(ctx context.Context, cfg AppConfi
 	if base == "" || cfg.apiKey == "" {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), f.port.GatewayTimeout())
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), GatewayModelsTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/models", nil)
 	if err != nil {
@@ -108,14 +108,14 @@ func (f *DesktopModelsFlow) queryGatewayModels(ctx context.Context, cfg AppConfi
 			env[k] = v
 		}
 	}
-	resp, err := f.port.GatewayClient(env).Do(req)
+	resp, err := f.host.GatewayClient(env).Do(req)
 	if err != nil {
-		f.port.Logf("launcher %s: desktop gateway model list: %v", DesktopLauncherName, f.port.Redact(err.Error()))
+		f.host.Logf("launcher %s: desktop gateway model list: %v", DesktopLauncherName, secretref.MaskFreeText(err.Error()))
 		return nil
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		f.port.Logf("launcher %s: desktop gateway model list answered %d", DesktopLauncherName, resp.StatusCode)
+		f.host.Logf("launcher %s: desktop gateway model list answered %d", DesktopLauncherName, resp.StatusCode)
 		return nil
 	}
 	return mapGatewayModels(io.LimitReader(resp.Body, 16<<20), cfg)
@@ -124,7 +124,7 @@ func (f *DesktopModelsFlow) queryGatewayModels(ctx context.Context, cfg AppConfi
 // ListCLIModels asks the desktop CLI (or PATH claude) for its model list via a
 // headless stream-json probe with a hooks-disabled settings file.
 func (f *DesktopModelsFlow) ListCLIModels(ctx context.Context) ([]proto.AgentModel, error) {
-	exe, err := DesktopModelsExecutable(f.port.Home(), f.port)
+	exe, err := DesktopModelsExecutable(f.home, f.exec)
 	if err != nil {
 		return nil, err
 	}
@@ -137,18 +137,18 @@ func (f *DesktopModelsFlow) ListCLIModels(ctx context.Context) ([]proto.AgentMod
 	if err := os.WriteFile(ours, []byte(`{"disableAllHooks":true}`), 0o600); err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), f.port.CLITimeout())
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), f.cliTimeout)
 	defer cancel()
-	program, prefix, err := f.port.Program(exe)
+	program, prefix, err := f.exec.Program(exe)
 	if err != nil {
 		return nil, err
 	}
 	argv := append(prefix, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--settings", ours)
 	cmd := exec.CommandContext(ctx, program, argv...)
 	cmd.Dir = dir
-	cmd.Env = f.port.SeedEnv(os.Environ())
-	f.port.KillGroup(cmd)
-	f.port.PrepareChild(cmd)
+	cmd.Env = f.host.SeedEnv(os.Environ())
+	f.host.KillGroup(cmd)
+	f.host.PrepareChild(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -170,7 +170,7 @@ func (f *DesktopModelsFlow) ListCLIModels(ctx context.Context) ([]proto.AgentMod
 	}
 	done := make(chan result, 1)
 	go func() {
-		models, err := f.port.ModelList(stdin, stdout)
+		models, err := f.host.ModelList(stdin, stdout)
 		done <- result{models, err}
 	}()
 	select {

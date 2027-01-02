@@ -152,10 +152,8 @@ func TestTodoTopologyPostgresSplitRollbackAndRetry(t *testing.T) {
 	if rows, err := st.ListTodos(ctx); err != nil || len(rows) != 1 || rows[0].Notes != source.Notes {
 		t.Fatalf("failed split wrote to PostgreSQL: rows=%+v err=%v", rows, err)
 	}
-	e.s.todos.mu.RLock()
-	liveCount := len(e.s.todos.todos)
-	e.s.todos.mu.RUnlock()
-	if live, ok := e.s.todoNow(source.ID); !ok || liveCount != 1 || live.Notes != source.Notes {
+	liveCount := len(e.s.book().TreeRows())
+	if live, ok := e.s.book().Now(source.ID); !ok || liveCount != 1 || live.Notes != source.Notes {
 		t.Fatalf("failed split published to memory: count=%d source=%+v", liveCount, live)
 	}
 	if rows, err := st.ListActiveTodoBlockers(ctx); err != nil || len(rows) != 1 || rows[0].ID != blocker.ID {
@@ -212,7 +210,7 @@ func TestTodoTopologyPostgresMergeRollbackAndRetry(t *testing.T) {
 	check := func(wantParent string, merged bool) {
 		t.Helper()
 		for _, expected := range []struct {
-			todo   Todo
+			todo   todobook.Todo
 			parent string
 		}{{source, ""}, {target, ""}, {child, wantParent}} {
 			wantClosed := merged && expected.todo.ID == source.ID
@@ -220,7 +218,7 @@ func TestTodoTopologyPostgresMergeRollbackAndRetry(t *testing.T) {
 			if (durable.DoneAt != nil) != wantClosed || durable.PartOf != expected.parent {
 				t.Fatalf("unexpected stored row: row=%+v", durable)
 			}
-			live, ok := e.s.todoNow(expected.todo.ID)
+			live, ok := e.s.book().Now(expected.todo.ID)
 			if !ok || (live.DoneAt != nil) != wantClosed || live.PartOf != expected.parent || live.Notes != durable.Notes {
 				t.Fatalf("stored and live topology differ for %s: live=%+v durable=%+v", expected.todo.ID, live, durable)
 			}
@@ -301,7 +299,7 @@ func TestTodoTopologyPostgresReorganizeRollback(t *testing.T) {
 		if rows, err := st.ListTodoSupervision(ctx); err != nil || len(rows) != 1 || rows[0].TodoID != first.ID || rows[0].Supervisor != want {
 			t.Fatalf("stored supervision: %+v, %v", rows, err)
 		}
-		if cur, ok := e.s.todoNow(first.ID); !ok || cur.Supervision == nil || cur.Supervision.Supervisor != want {
+		if cur, ok := e.s.book().Now(first.ID); !ok || cur.Supervision == nil || cur.Supervision.Supervisor != want {
 			t.Fatalf("live supervision: %+v", cur.Supervision)
 		}
 	}
@@ -309,7 +307,7 @@ func TestTodoTopologyPostgresReorganizeRollback(t *testing.T) {
 	requireTopologyConstraint(t, err, "reorganize_test_direction")
 	checkLeader("conv1")
 	for _, id := range in.IDs {
-		if live, ok := e.s.todoNow(id); !ok || live.PartOf != "" || live.DirectionID != "" {
+		if live, ok := e.s.book().Now(id); !ok || live.PartOf != "" || live.DirectionID != "" {
 			t.Fatalf("failed reorganize published to memory: %+v", live)
 		}
 		if row := mustTodoRow(t, ctx, st.DB, id); row.PartOf != "" || row.DirectionID != "" {
@@ -557,13 +555,14 @@ func TestTodoTopologyPostgresCriticalPathIgnoresHierarchy(t *testing.T) {
 	old := createRequestAndPiece(t, e.s, "conv1", "Older decision", "", "", nil)
 	step := createRequestAndPiece(t, e.s, "conv1", "Release step", "", parent.ID, nil)
 	now := time.Now().UTC()
-	e.s.todos.mu.Lock()
-	for i, task := range []Todo{old, step} {
+	for i, task := range []todobook.Todo{old, step} {
 		at := now.Add(time.Duration(i-2) * time.Hour)
-		e.s.todos.todos[task.ID].Supervision = &Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser,
-			UpdatedAt: at, Reviews: []TaskReview{{At: at, Verdict: todobook.ReviewNeedsUser, Reason: "Choose a release date"}}}
+		bookEditFull(e.s, task.ID, func(t *todobook.Todo) {
+			t.Supervision = &todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser,
+				UpdatedAt: at, Reviews: []todobook.TaskReview{{At: at, Verdict: todobook.ReviewNeedsUser, Reason: "Choose a release date"}}}
+		})
+
 	}
-	e.s.todos.mu.Unlock()
 
 	ranks := func() map[string]int {
 		t.Helper()
@@ -575,7 +574,7 @@ func TestTodoTopologyPostgresCriticalPathIgnoresHierarchy(t *testing.T) {
 				ranks[item.ID] = item.View.Rank
 			}
 		}
-		for _, task := range []Todo{old, step} {
+		for _, task := range []todobook.Todo{old, step} {
 			if _, ok := ranks[task.ID]; !ok {
 				t.Fatalf("missing decision %q in Needs you: %+v", task.Title, ranks)
 			}
@@ -597,7 +596,7 @@ func TestTodoTopologyPostgresCriticalPathIgnoresHierarchy(t *testing.T) {
 func TestTodoMergeClosesTheSourceAsBefore(t *testing.T) {
 	check := func(t *testing.T, s *Service, from, to time.Time, targetID, sourceID string) {
 		t.Helper()
-		got, ok := s.todoNow(sourceID)
+		got, ok := s.book().Now(sourceID)
 		if !ok || got.DoneAt == nil {
 			t.Fatalf("the merged source is not closed: %+v (found %t)", got, ok)
 		}
@@ -653,7 +652,7 @@ func TestMatterWatchPostgres(t *testing.T) {
 	s.supervise.stopped = true // inspect the durable queue before the timer can drain it
 	s.supervise.mu.Unlock()
 	root := createRequestAndPiece(t, s, "lead", "Work", "", "", nil)
-	_, _, err := s.updateSupervision(ctx, root.ID, func(v *Supervision) bool { v.Supervisor = "lead"; return true })
+	_, _, err := s.updateSupervision(ctx, root.ID, func(v *todobook.Supervision) bool { v.Supervisor = "lead"; return true })
 	mustDo(t, err)
 	check := func(at time.Time, want string, lists machineSessions) {
 		t.Helper()
@@ -664,32 +663,32 @@ func TestMatterWatchPostgres(t *testing.T) {
 		}
 	}
 	old := now.Add(-time.Hour)
-	for _, v := range []*Supervision{
+	for _, v := range []*todobook.Supervision{
 		{State: todobook.ReviewPending, PendingSince: &now},
-		{State: "", AutoReview: &AutoReview{State: todobook.AutoRunning}},
-		{State: todobook.ReviewRework, UpdatedAt: old, AutoReview: &AutoReview{State: todobook.AutoRunning}},
+		{State: "", AutoReview: &todobook.AutoReview{State: todobook.AutoRunning}},
+		{State: todobook.ReviewRework, UpdatedAt: old, AutoReview: &todobook.AutoReview{State: todobook.AutoRunning}},
 		{State: todobook.ReviewRework, UpdatedAt: now},
-		{Waits: &OwnerWait{At: now}},
-		{Waits: &OwnerWait{InteractionID: "ask", At: old}},
+		{Waits: &todobook.OwnerWait{At: now}},
+		{Waits: &todobook.OwnerWait{InteractionID: "ask", At: old}},
 	} {
 		v.Supervisor, root.Supervision = "lead", v
 		check(now, "ok", nil)
 	}
-	root.Supervision = &Supervision{Supervisor: "lead", State: todobook.ReviewParked, Reviews: []TaskReview{{Verdict: todobook.ReviewParked, WaitingOn: parkCoveredBy}}}
-	cover := Todo{ID: "cover", Agents: []TodoAgent{{MachineID: "server", SessionID: "new"}}}
+	root.Supervision = &todobook.Supervision{Supervisor: "lead", State: todobook.ReviewParked, Reviews: []todobook.TaskReview{{Verdict: todobook.ReviewParked, WaitingOn: parkCoveredBy}}}
+	cover := todobook.Todo{ID: "cover", Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: "new"}}}
 	root.CoveredBy = cover.ID
 	putTodo(s, cover)
 	check(now, "ok", nil)
 	cover.DoneAt = &now
 	putTodo(s, cover)
 	failSupervisionIf(t, s.matterReviewActive(root, now), "closed coverage")
-	root.Supervision, root.Agents = &Supervision{Supervisor: "lead", State: todobook.ReviewRework, UpdatedAt: old}, cover.Agents
+	root.Supervision, root.Agents = &todobook.Supervision{Supervisor: "lead", State: todobook.ReviewRework, UpdatedAt: old}, cover.Agents
 	check(now, "ok", machineSessions{"server": {list: []proto.Session{{MachineID: "server", SessionID: "new", Starting: true}}}})
 	check(now, "ok", machineSessions{"server": {err: context.DeadlineExceeded}})
 	e.f.mu.Lock()
 	e.f.sessionsFail["box"] = 100
 	e.f.mu.Unlock()
-	root.Agents = []TodoAgent{{MachineID: "box", SessionID: "new"}}
+	root.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "new"}}
 	cache := machineSessions{}
 	check(now, "ok", cache)
 	failSupervisionIf(t, len(cache) != 0, "short read leaked into shared cache")
@@ -723,28 +722,28 @@ func TestMatterWatchPostgres(t *testing.T) {
 	failSupervisionIf(t, !ok || entry.ID != "" || main.Todo != "" || strings.Contains(entry.Title, root.ID), "entry=%+v main=%+v", entry, main)
 	_, ok = s.digestEntry(ctx, g, "")
 	failSupervisionIf(t, ok, "old incident still deliverable")
-	root.Supervision = &Supervision{Supervisor: "lead", State: todobook.ReviewPending, PendingSince: &old}
+	root.Supervision = &todobook.Supervision{Supervisor: "lead", State: todobook.ReviewPending, PendingSince: &old}
 	check(now.Add(31*time.Minute), "escalated", nil)
-	root.Supervision = &Supervision{Supervisor: "lead", Waits: &OwnerWait{InteractionID: "ask", CardlessToldAt: &now}}
+	root.Supervision = &todobook.Supervision{Supervisor: "lead", Waits: &todobook.OwnerWait{InteractionID: "ask", CardlessToldAt: &now}}
 	check(now.Add(32*time.Minute), "escalated", nil)
-	root.Supervision = &Supervision{Supervisor: "lead", Waits: &OwnerWait{InteractionID: "ask"}}
+	root.Supervision = &todobook.Supervision{Supervisor: "lead", Waits: &todobook.OwnerWait{InteractionID: "ask"}}
 	check(now.Add(33*time.Minute), "ok", nil)
 	_, ok = s.digestEntry(ctx, main, "")
 	failSupervisionIf(t, ok, "recovered escalation still deliverable")
-	root.Supervision = &Supervision{Supervisor: "lead", Waits: &OwnerWait{At: old}}
+	root.Supervision = &todobook.Supervision{Supervisor: "lead", Waits: &todobook.OwnerWait{At: old}}
 	putTodo(s, root)
 	s.signalAgain(ctx, supervisequeue.Signal{Todo: root.ID, Kind: supervisequeue.SigOrphaned, Key: "wait-held"}, now.Add(34*time.Minute))
 	check(now.Add(34*time.Minute), "violation", nil)
 	// A signal held back only for recent owner input counts when raising it would add it to the outbox; wait-suppressed signals do not.
 	at := now.Add(time.Hour)
-	root.Agents, root.Supervision = []TodoAgent{{MachineID: "server", SessionID: "chat"}}, &Supervision{Supervisor: "lead"}
+	root.Agents, root.Supervision = []todobook.TodoAgent{{MachineID: "server", SessionID: "chat"}}, &todobook.Supervision{Supervisor: "lead"}
 	heldBack := func(kind, told string, want ...string) {
 		t.Helper()
 		g := supervisequeue.Signal{Todo: root.ID, Kind: kind, Key: "the stretch"}
 		s.supervise.sent = map[string]string{g.ID(): told} // a restart knows of none
 		for _, state := range want {
 			at = at.Add(31 * time.Minute)
-			root.Supervision.OwnerWork = []ownerSessionWork{{MachineID: "server", SessionID: "chat", Instruction: &ownerInstruction{At: at}}}
+			root.Supervision.OwnerWork = []todobook.OwnerSessionWork{{MachineID: "server", SessionID: "chat", Instruction: &todobook.OwnerInstruction{At: at}}}
 			putTodo(s, root)
 			s.signalAgain(ctx, g, at)
 			check(at, state, nil)
@@ -759,7 +758,7 @@ func TestMatterWatchPostgres(t *testing.T) {
 	heldBack(supervisequeue.SigStalled, "", "violation", "escalated")
 	setSettings(t, s, func(v *Settings) { v.AutoSupervisionMode = supervisionModeAll })
 	heldBack(supervisequeue.SigOrphaned, "", "ok")
-	root.Supervision.Waits = &OwnerWait{At: old} // wait-suppressed signals do not mask unattended tasks even with recent owner input
+	root.Supervision.Waits = &todobook.OwnerWait{At: old} // wait-suppressed signals do not mask unattended tasks even with recent owner input
 	heldBack(supervisequeue.SigOrphaned, "", "violation", "escalated")
 	root.Supervision.Waits = nil
 	heldBack(supervisequeue.SigOrphaned, "", "ok")
@@ -871,12 +870,12 @@ func TestTodoTopologyPostgresHoldsColdRows(t *testing.T) {
 	seedTodos(t, st.DB, db.TodoRow{ID: "todo_cold", Title: "Previously finished", CreatedAt: old, UpdatedAt: old, DoneAt: &old})
 	sweep := func() error { return e.s.sweepTodoHistory(ctx, time.Now()) }
 	_, err := e.s.writeTodoTopology(ctx, []string{"todo_cold"}, sweep, func(*todoTopologyWrite) error {
-		_, held = e.s.todos.resident("todo_cold")
+		_, held = e.s.book().Resident("todo_cold")
 		return nil
 	})
 	mustDo(t, err)
 	mustDo(t, sweep())
-	if _, after := e.s.todos.resident("todo_cold"); !held || after {
+	if _, after := e.s.book().Resident("todo_cold"); !held || after {
 		t.Fatalf("in memory during the write = %t, after the next sweep = %t", held, after)
 	}
 	if _, err := e.s.finishExplicitBlocker(ctx, "todo_cold", "missing", true); !errors.Is(err, topology.ErrBlockerNotFound) {

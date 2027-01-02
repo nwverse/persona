@@ -13,24 +13,25 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/usageledger"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestBackgroundAgentStop(t *testing.T) {
 	n, parent, dir := subagentTree(t)
-	n.transcriptMetaCache.Scans().Replace(map[string]*bgScan{})
+	n.transcriptMetaCache.Scans().Replace(map[string]*metadata.Scan{})
 	path := n.localTranscripts.Paths().Path(parent)
 	writeSubagent(t, dir, "child", `{"toolUseId":"start","requestShape":"background"}`, time.Minute)
 	writeFile(t, path, `{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Agent","id":"start","input":{}}]}}
 {"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"start","content":[{"type":"text","text":"Async agent launched\nagentId: child"}]}]},"toolUseResult":{"agentId":"child","isAsync":true,"status":"async_launched"}}
 {"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"TaskStop","id":"stop","input":{"task_id":"child"}}]}}
 `)
-	n.backgroundTasks(path)
+	n.metadata().BackgroundTasks(path)
 	if got := n.subagentsInPass(parent, nil); len(got) != 1 || !got[0].Running {
 		t.Fatalf("pending: %+v", got)
 	}
 	appendFile(t, path, `{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"stop","content":"Stopped"}]},"toolUseResult":{"task_id":"child"}}`+"\n")
-	n.backgroundTasks(path)
+	n.metadata().BackgroundTasks(path)
 	if got := n.subagentsInPass(parent, nil); len(got) != 1 || got[0].Running {
 		t.Fatalf("stopped: %+v", got)
 	}

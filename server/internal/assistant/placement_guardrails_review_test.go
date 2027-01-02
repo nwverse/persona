@@ -37,7 +37,7 @@ func TestPlacementForcedHealthRerouteAuditsFinalTarget(t *testing.T) {
 	task := admissionPlanTask("busy", machineFlexible)
 	task.ForceMachine, task.ForceReason = true, "owner approved both maintenance checks"
 	p := newPlacement("busy", "enforce")
-	ctx := context.WithValue(context.Background(), placementKey{}, p)
+	ctx := withPlacement(context.Background(), p)
 	m, err := s.placePlanStart(ctx, task, task.launchPick(), map[string]any{"launcher": "work"}, false)
 	if task.admissionRelease != nil {
 		defer task.admissionRelease()
@@ -152,7 +152,7 @@ func TestPlacementGuardrailAdmissionRerouteRechecksTarget(t *testing.T) {
 	}
 	task := admissionPlanTask("busy", machineFlexible)
 	p := newPlacement("busy", "enforce")
-	ctx := context.WithValue(context.Background(), placementKey{}, p)
+	ctx := withPlacement(context.Background(), p)
 	_, err := s.placePlanStart(ctx, task, task.launchPick(), map[string]any{"launcher": "work"}, false)
 	if task.admissionRelease != nil {
 		defer task.admissionRelease()

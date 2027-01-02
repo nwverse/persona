@@ -159,6 +159,58 @@ test("switching from negative temperature to mass or currency keeps converter st
   } finally { h.p.close(); }
 });
 
+test("large unit conversion renders exact decimal display without binary float rounding", async () => {
+  const h = await setup();
+  try {
+    const metricOf = (snap: Snapshot) => {
+      const item = snap.view.sections.flatMap(section => section.items).find(item => item.key === "currency-value");
+      assert.ok(item && "label" in item && "value" in item, JSON.stringify(snap.view));
+      return { label: item.label, value: item.value };
+    };
+
+    const session = "large-decimal-en";
+    await h.call("ui.page.mount", { session, params: { contribution: "converter", locale: "en", ui_version: 3 } });
+    let snapshot = await settled(h, session, "currency-welcome-text");
+    await h.call("ui.page.event", { session, ticket: "host-ticket", interaction: interaction(snapshot, "currency-mode", { tab: "units" }) });
+    snapshot = (await h.call("ui.page.snapshot", { session })).result;
+
+    await h.call("ui.page.event", { session, ticket: "host-ticket", interaction: interaction(snapshot, "currency-convert", { amount: "99999999999999999", from: "cm", to: "m" }) });
+    snapshot = await settled(h, session, "currency-local");
+    assert.deepEqual(metricOf(snapshot), {
+      label: "99999999999999999 cm",
+      value: "999,999,999,999,999.99 m",
+    });
+
+    await h.call("ui.page.event", { session, ticket: "host-ticket", interaction: interaction(snapshot, "currency-convert", { amount: "99999999999999901", from: "cm", to: "m" }) });
+    const frame2 = await until(
+      () => h.call("ui.page.snapshot", { session }),
+      frame => !!frame.error || (JSON.stringify(frame.result).includes("99999999999999901") && JSON.stringify(frame.result).includes("999,999,999,999,999.01 m")),
+    );
+    assert.equal(frame2.error, undefined, JSON.stringify(frame2));
+    snapshot = frame2.result;
+    assert.deepEqual(metricOf(snapshot), {
+      label: "99999999999999901 cm",
+      value: "999,999,999,999,999.01 m",
+    });
+    assert.equal(h.fixture.hits.size, 0);
+    await h.call("ui.page.dispose", { session });
+
+    const deSession = "large-decimal-de";
+    await h.call("ui.page.mount", { session: deSession, params: { contribution: "converter", locale: "de", ui_version: 3 } });
+    let deSnap = await settled(h, deSession, "currency-welcome-text");
+    await h.call("ui.page.event", { session: deSession, ticket: "host-ticket", interaction: interaction(deSnap, "currency-mode", { tab: "units" }) });
+    deSnap = (await h.call("ui.page.snapshot", { session: deSession })).result;
+    await h.call("ui.page.event", { session: deSession, ticket: "host-ticket", interaction: interaction(deSnap, "currency-convert", { amount: "99999999999999999", from: "cm", to: "m" }) });
+    deSnap = await settled(h, deSession, "currency-local");
+    assert.deepEqual(metricOf(deSnap), {
+      label: "99999999999999999 cm",
+      value: "999.999.999.999.999,99 m",
+    });
+    assert.equal(h.fixture.hits.size, 0);
+    await h.call("ui.page.dispose", { session: deSession });
+  } finally { h.p.close(); }
+});
+
 test("shared connector tools and cache, trusted tickets and replay controls", async () => {
   const h = await setup();
   try {
