@@ -75,13 +75,6 @@ func TestMatterContractLifecycleAndWriterEpoch(t *testing.T) {
 	check("ok", true)
 	create("step", "root")
 	check("ok", false)
-	if _, err := d.pool.Exec(ctx, "UPDATE matter_contracts SET self_contained=true WHERE todo_id='root'"); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.BindMatterSteps(ctx, "root"); err != nil {
-		t.Fatal(err)
-	}
-	check("ok", false)
 	if err := d.RegisterMatterHandoff(ctx, "step", "lead", "receiver"); err != nil {
 		t.Fatal(err)
 	}
@@ -110,9 +103,6 @@ func TestMatterContractLifecycleAndWriterEpoch(t *testing.T) {
 	fresh, err := other.TakeoverManagerWriterLease(ctx, "replacement", time.Minute)
 	if err != nil || fresh == nil || fresh.Epoch <= lease.Epoch {
 		t.Fatal(err)
-	}
-	if err := d.BindMatterSteps(ctx, "root"); !errors.Is(err, ErrWriterLeaseLost) {
-		t.Fatalf("stale contract repair: %v", err)
 	}
 	for _, scoped := range []bool{false, true} {
 		create := func(tx pgx.Tx) error {
@@ -155,9 +145,6 @@ func TestMatterEditSignalsAndOutsideDecisions(t *testing.T) {
 			t.Fatalf("%s: %s %v", id, state, err)
 		}
 	}
-	if err := d.BindMatterSteps(ctx, "todo_od_b2"); !errors.Is(err, ErrTodoStateConflict) {
-		t.Fatal(err)
-	}
 	after, wait, on := []string{"child"}, WaitingKindExternal, "release"
 	for id, e := range map[string]TodoEdit{"after": {After: &after}, "wait": {WaitingKind: &wait, WaitingOn: &on}} {
 		if _, err := d.EditTodo(ctx, id, e, now.Add(time.Second)); err != nil {
@@ -165,6 +152,61 @@ func TestMatterEditSignalsAndOutsideDecisions(t *testing.T) {
 		}
 		if state, _, err := d.MatterContract(ctx, id); err != nil || state != "ok" {
 			t.Fatalf("%s: %s %v", id, state, err)
+		}
+	}
+}
+
+// A root an older manager left without a contract gets it back when its step is attached, edited, reviewed or closed.
+func TestMatterContractOfALegacyRootIsRestoredByItsStep(t *testing.T) {
+	now, done := time.Now().UTC().Truncate(time.Microsecond), true
+	d, ctx := open(t), t.Context()
+	create := func(id, parent string) {
+		t.Helper()
+		if err := d.CreateTodo(ctx, TodoRow{ID: id, Title: id, PartOf: parent, ItemType: ItemTypeTask, CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, root := range []string{"root", "over", "middle"} {
+		create(root, "")
+		create(root+"_step", root)
+	}
+	create("moved", "")
+	if _, err := d.EditTodo(ctx, "over", TodoEdit{Done: &done}, now); err != nil {
+		t.Fatal(err)
+	}
+	parent := "root"
+	if _, err := d.EditTodo(ctx, "middle", TodoEdit{PartOf: &parent}, now); err != nil {
+		t.Fatal(err)
+	}
+	accept := func(step string) error {
+		row, _, err := d.ReviewTodo(ctx, step, "Checked", true, now.Add(time.Second), nil, nil, TodoReviewGuard{}, nil)
+		if err == nil && (row == nil || row.DoneAt == nil) {
+			err = errors.New("not closed")
+		}
+		return err
+	}
+	edit := func(step string, e TodoEdit) error {
+		_, err := d.EditTodo(ctx, step, e, now.Add(time.Second))
+		return err
+	}
+	for _, tc := range []struct {
+		name, root, want string
+		write            func() error
+	}{
+		{"attached", "root", "ok", func() error { create("root_new", "root"); return nil }},
+		{"moved in", "root", "ok", func() error { return edit("moved", TodoEdit{PartOf: &parent}) }},
+		{"accepted", "root", "ok", func() error { return accept("root_step") }},
+		{"closed root", "over", "", func() error { return edit("over_step", TodoEdit{Done: &done}) }},
+		{"not a root", "middle", "", func() error { return edit("middle_step", TodoEdit{Done: &done}) }},
+	} {
+		if _, err := d.pool.Exec(ctx, "DELETE FROM matter_contracts"); err != nil {
+			t.Fatal(err)
+		}
+		if err := tc.write(); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if state, single, err := d.MatterContract(ctx, tc.root); err != nil || state != tc.want || single {
+			t.Fatalf("%s: state=%q single=%v err=%v, want %q", tc.name, state, single, err, tc.want)
 		}
 	}
 }

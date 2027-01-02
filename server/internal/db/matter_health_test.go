@@ -66,15 +66,6 @@ func TestMatterJobHealth(t *testing.T) {
 		if _, err := d.pool.Exec(ctx, `UPDATE supervised_jobs SET todo_id=$1,observed_state=$2,alert_state=$3,enabled=$4,shadow=$5 WHERE id='job'`, tc.bind, tc.observed, tc.alert, tc.enabled, tc.shadow); err != nil {
 			t.Fatal(err)
 		}
-		ok, err := d.MatterJobContinues(ctx, "root", "closing")
-		if err != nil || ok != tc.live {
-			t.Fatalf("%+v: %v %v", tc, ok, err)
-		}
-		if tc.bind == "step" {
-			if ok, err := d.MatterJobContinues(ctx, "root", "step"); ok || err != nil {
-				t.Fatal(ok, err)
-			}
-		}
 		if tc.live {
 			check("ok", true)
 		} else {
@@ -100,16 +91,7 @@ func TestMatterContinuityThroughClosedSteps(t *testing.T) {
 	exec(`INSERT INTO todo_supervision(todo_id,supervisor) VALUES('root','lead');
  INSERT INTO supervised_jobs(id,supervisor_id,todo_id,title,probe_kind,probe_target,dedup_key,observed_state)
  VALUES ('job','lead','leaf','Sync','builtin','target','key','running')`)
-	continues := func(want bool) {
-		t.Helper()
-		ok, err := d.MatterJobContinues(ctx, "root", "middle")
-		if err != nil || ok != want {
-			t.Fatal(ok, err)
-		}
-	}
-	continues(true)
 	exec("UPDATE todos SET done_at=$1 WHERE id='middle'", now)
-	continues(true)
 	seen := []string{"root", "leaf"}
 	check := func(minutes int, live []string, complete, main bool, state string, emit bool) {
 		t.Helper()
@@ -124,7 +106,6 @@ func TestMatterContinuityThroughClosedSteps(t *testing.T) {
 	}
 	check(0, nil, true, true, "ok", false)
 	exec("UPDATE supervised_jobs SET todo_id='middle'")
-	continues(false)
 	check(1, []string{"leaf"}, true, true, "ok", false)
 	check(2, []string{"middle"}, true, true, "violation", true)
 	check(31, nil, true, true, "violation", false)

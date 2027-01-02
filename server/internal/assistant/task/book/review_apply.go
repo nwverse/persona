@@ -75,16 +75,15 @@ func (b *Book) checkToolReviewGuard(ctx context.Context, tx *ledgerTx, in Review
 		return false
 	}
 	if f.followUpID != "" {
-		followUp, err := h.ValidateFollowUpDisposition(ctx, cur, f.followUpID, f.followUpMode)
-		if err != nil {
-			out.followUpErr = err
-			return false
+		followUp, liveCarrier, notice := h.InspectFollowUpDisposition(ctx, cur, f.followUpID, f.followUpMode)
+		out.followUpNotice = notice
+		if liveCarrier {
+			criteria := []string(nil)
+			if followUp.Supervision != nil {
+				criteria = followUp.Supervision.DoneWhen
+			}
+			out.gapDisposition = out.gapDisposition.WithFollowUp(followUp.Title, followUp.Notes, criteria...)
 		}
-		criteria := []string(nil)
-		if followUp.Supervision != nil {
-			criteria = followUp.Supervision.DoneWhen
-		}
-		out.gapDisposition = out.gapDisposition.WithFollowUp(followUp.Title, followUp.Notes, criteria...)
 	}
 	if f.coverTargetID != "" {
 		target, err := h.ValidateCoveredByTarget(cur.ID, f.coverTargetID)
@@ -138,9 +137,6 @@ func (b *Book) checkToolReviewGuard(ctx context.Context, tx *ledgerTx, in Review
 	}
 	if f.verdict == ReviewAccepted {
 		out.refusedErr = h.DeliveryHoldAcceptError(cur, f.outcome, f.userCheck, f.withdraw, false, f.note, f.reason)
-		if out.refusedErr == nil && !f.userCheck {
-			out.refusedErr = h.AcceptMatterStep(ctx, cur, out.gapDisposition, f.coverTargetID != "", false)
-		}
 		if out.refusedErr != nil {
 			return false
 		}
@@ -153,11 +149,19 @@ func (b *Book) checkLeaderReviewGuard(ctx context.Context, tx *ledgerTx, in Revi
 	cur := tx.t
 	f := in.facts
 	out.curOpen = cur.DoneAt == nil || cur.FollowUpStartFailed()
+	if f.followUpID != "" {
+		followUp, liveCarrier, notice := h.InspectFollowUpDisposition(ctx, cur, f.followUpID, f.followUpMode)
+		out.followUpNotice = notice
+		if liveCarrier {
+			criteria := []string(nil)
+			if followUp.Supervision != nil {
+				criteria = followUp.Supervision.DoneWhen
+			}
+			out.gapDisposition = out.gapDisposition.WithFollowUp(followUp.Title, followUp.Notes, criteria...)
+		}
+	}
 	if out.curOpen && f.verdict == ReviewAccepted {
 		out.refusedErr = h.DeliveryHoldAcceptError(cur, "", false, false, true, f.note, f.reason)
-		if out.refusedErr == nil {
-			out.refusedErr = h.AcceptMatterStep(ctx, cur, acceptgap.Disposition{}, false, true)
-		}
 		if out.refusedErr != nil {
 			return false
 		}
@@ -185,9 +189,14 @@ func sameOptionalTime(a, b *time.Time) bool {
 	return a.Equal(*b)
 }
 
-func (b *Book) acceptDisposition(in ReviewInput, ownerDecisionID string) codereview.AcceptDisposition {
+// acceptDisposition is how the review may accept past an active auto-review. Only a follow-up that the guard had nothing to
+// note about carries the findings: a missing, unlinked or idle one is a remark on the review, no reason to pass the gate.
+func (b *Book) acceptDisposition(in ReviewInput, out *ReviewOutcome) codereview.AcceptDisposition {
 	f := in.facts
-	d := codereview.NewAcceptDisposition(f.outcome, f.followUpID, f.deferredScope, f.coverTargetID, ownerDecisionID,
+	if out.followUpNotice != "" {
+		f.followUpID = ""
+	}
+	d := codereview.NewAcceptDisposition(f.outcome, f.followUpID, f.deferredScope, f.coverTargetID, out.ownerDecisionID,
 		codereview.WaiverReason(f.autoReviewWaiver), f.userCheck).
 		WithReviewTarget(f.autoReviewID, f.autoReviewRound, f.autoTaskRound)
 	if f.followUpID != "" {
@@ -209,6 +218,15 @@ func (b *Book) acceptDisposition(in ReviewInput, ownerDecisionID string) coderev
 		}
 	}
 	return d
+}
+
+// recordedFollowUpMode leaves decide out of the record when the follow-up carries no decision: cards and the owner's
+// instructions read the mode as "another decision is still open".
+func recordedFollowUpMode(f ReviewFacts, out *ReviewOutcome) string {
+	if f.followUpMode == taskapp.FollowUpModeDecide && (f.followUpID == "" || out.followUpNotice != "") {
+		return ""
+	}
+	return f.followUpMode
 }
 
 func criteriaCurrent(f ReviewFacts, t Todo) bool {
@@ -263,7 +281,7 @@ func (b *Book) applyToolReview(ctx context.Context, tx *ledgerTx, in ReviewInput
 	}
 	if verdict == ReviewAccepted && v.AutoReview != nil {
 		inView := v.AutoReview.ViewInput(t.ID, time.Now().UTC())
-		disposition := b.acceptDisposition(in, out.ownerDecisionID)
+		disposition := b.acceptDisposition(in, out)
 		if err := codereview.AcceptQualityRefusal(inView, v.AutoReview.Round, v.Round, disposition, f.reviewFallback); err != nil {
 			out.autoReviewErr = err
 			return false
@@ -349,7 +367,7 @@ func (b *Book) applyToolReview(ctx context.Context, tx *ledgerTx, in ReviewInput
 		By: h.ScheduledReviewBy(ctx),
 		At: time.Now().UTC(), Verdict: verdict, Checks: f.checks, Note: f.note, Reason: f.reason,
 		UserCheck: f.userCheck, DeferredScope: f.deferredScope, FollowUpTodoID: f.followUpID,
-		FollowUpMode: f.followUpMode, WithdrewNeedsUser: f.withdraw, Cannot: f.outcome == acceptance.OutcomeCannot,
+		FollowUpMode: recordedFollowUpMode(f, out), WithdrewNeedsUser: f.withdraw, Cannot: f.outcome == acceptance.OutcomeCannot,
 		VerifiedDelivery: f.delivery, DeliveryVerification: f.reviewEvidence, AutoReviewDisposition: out.autoDisposition,
 		EvidenceDetail: strings.TrimSpace(f.acceptedGaps.SkippedNote()),
 	}
@@ -450,7 +468,7 @@ func (b *Book) applyLeaderReview(ctx context.Context, tx *ledgerTx, in ReviewInp
 	verdict := f.verdict
 	if verdict == ReviewAccepted && v.AutoReview != nil {
 		inView := v.AutoReview.ViewInput(t.ID, time.Now().UTC())
-		disposition := f.acceptDisposition
+		disposition := b.acceptDisposition(in, out)
 		if err := codereview.AcceptQualityRefusal(inView, v.AutoReview.Round, v.Round, disposition, f.reviewFallback); err != nil {
 			out.autoReviewErr = err
 			return false
@@ -472,8 +490,9 @@ func (b *Book) applyLeaderReview(ctx context.Context, tx *ledgerTx, in ReviewInp
 			out.criteriaErr = taskapp.CompleteReviewCriteriaError(v.DoneWhen, f.givenChecks)
 		}
 		if out.criteriaErr == nil {
+			out.gapDisposition = out.gapDisposition.WithDoneWhen(v.DoneWhen)
 			out.criteriaErr = f.acceptedGaps.Recheck(f.givenChecks, f.givenNote, f.reason,
-				h.AcceptanceGapDisposition(v.DoneWhen), acceptlanding.DeclinesGap)
+				out.gapDisposition, acceptlanding.DeclinesGap)
 		}
 		if out.criteriaErr != nil {
 			return false
@@ -487,6 +506,7 @@ func (b *Book) applyLeaderReview(ctx context.Context, tx *ledgerTx, in ReviewInp
 		}
 	}
 	r := TaskReview{At: time.Now().UTC(), Verdict: verdict, Checks: f.checks, Note: f.note, Reason: f.reason,
+		DeferredScope: f.deferredScope, FollowUpTodoID: f.followUpID, FollowUpMode: recordedFollowUpMode(f, out),
 		VerifiedDelivery: f.delivery, DeliveryVerification: f.reviewEvidence, AutoReviewDisposition: out.autoDisposition,
 		EvidenceDetail: strings.TrimSpace(f.acceptedGaps.SkippedNote())}
 	out.reviewedAt = r.At

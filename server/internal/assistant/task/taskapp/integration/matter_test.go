@@ -44,29 +44,36 @@ func TestMatterLastStepAndSibling(t *testing.T) {
 	svc, database := matterSiblings(t, false)
 	ctx := t.Context()
 	matterReview(t, svc, `{"todo_id":"first","verdict":"accepted","note":"Reviewed the first step","deferred_scope":"Verify the release","follow_up_todo_id":"second"}`, "")
-	result := matterReview(t, svc, `{"todo_id":"second","verdict":"accepted","note":"Reviewed the second step"}`, "continuation_required")
-	if !json.Valid([]byte(result)) || strings.Contains(result, "covered_by_todo_id") {
-		t.Fatal(result)
-	}
+	matterReview(t, svc, `{"todo_id":"second","verdict":"accepted","note":"Reviewed the second step"}`, "")
 	for _, id := range []string{"first", "second", "root"} {
 		row, err := database.GetTodo(ctx, id)
-		if err != nil || (row.DoneAt != nil) != (id == "first") {
+		if err != nil || (row.DoneAt != nil) != (id != "root") {
 			t.Fatalf("after review %s: %+v %v", id, row, err)
 		}
 	}
 }
 
-func TestMatterInertSiblingNeedsExplicitCommitment(t *testing.T) {
-	svc, _ := matterSiblings(t, true)
-	matterReview(t, svc, `{"todo_id":"first","verdict":"accepted","note":"Checked delivery"}`, "continuation_required")
-	matterReview(t, svc, `{"todo_id":"first","verdict":"accepted","note":"Checked delivery","deferred_scope":"Finish verification","follow_up_todo_id":"second"}`, "")
+func TestMatterInertSiblingAcceptsWithoutFollowUp(t *testing.T) {
+	svc, database := matterSiblings(t, true)
+	matterReview(t, svc, `{"todo_id":"first","verdict":"accepted","note":"Checked delivery"}`, "")
+	row, err := database.GetTodo(t.Context(), "first")
+	if err != nil || row.DoneAt == nil {
+		t.Fatalf("first was not closed: %+v %v", row, err)
+	}
+	root, err := database.GetTodo(t.Context(), "root")
+	if err != nil || root.DoneAt != nil {
+		t.Fatalf("root should remain open: %+v %v", root, err)
+	}
 }
 
-func TestMatterEmptyLedgerNeedsExplicitCommitment(t *testing.T) {
+func TestMatterEmptyLedgerAcceptsWithoutFollowUp(t *testing.T) {
 	svc, database := matterSiblings(t, true)
 	mustSeedSetting(t, database.PutTodoSupervision(t.Context(), db.TodoSupervisionRow{TodoID: "second", Supervisor: "owner", UpdatedAt: time.Now().UTC()}))
-	matterReview(t, svc, `{"todo_id":"first","verdict":"accepted","note":"Checked delivery"}`, "continuation_required")
-	matterReview(t, svc, `{"todo_id":"first","verdict":"accepted","note":"Checked delivery","deferred_scope":"Finish verification","follow_up_todo_id":"second"}`, "")
+	matterReview(t, svc, `{"todo_id":"first","verdict":"accepted","note":"Checked delivery"}`, "")
+	row, err := database.GetTodo(t.Context(), "first")
+	if err != nil || row.DoneAt == nil {
+		t.Fatalf("first was not closed: %+v %v", row, err)
+	}
 }
 
 func TestMatterLastStepOwnerVerification(t *testing.T) {
@@ -92,16 +99,14 @@ func TestMatterLastStepOwnerVerification(t *testing.T) {
 	t.Fatal("no pending owner verification")
 }
 
-func TestMatterCloseRootThenLastStep(t *testing.T) {
+func TestMatterAcceptChildrenThenCloseRoot(t *testing.T) {
 	svc, database := matterSiblings(t, false)
 	matterReview(t, svc, `{"todo_id":"first","verdict":"accepted","note":"First step complete"}`, "")
-	last := `{"todo_id":"second","verdict":"accepted","note":"Second step complete"}`
-	refusal := matterReview(t, svc, last, "continuation_required")
-	if !strings.Contains(refusal, "todo_id=root") || !strings.Contains(refusal, "close the root first") {
-		t.Fatal(refusal)
+	matterReview(t, svc, `{"todo_id":"second","verdict":"accepted","note":"Second step complete"}`, "")
+	if root, err := database.GetTodo(t.Context(), "root"); err != nil || root.DoneAt != nil {
+		t.Fatalf("root closed prematurely: %+v %v", root, err)
 	}
 	matterReview(t, svc, `{"todo_id":"root","verdict":"accepted","note":"All root criteria verified"}`, "")
-	matterReview(t, svc, last, "")
 	for _, id := range []string{"root", "first", "second"} {
 		row, err := database.GetTodo(t.Context(), id)
 		if err != nil || row.DoneAt == nil || row.DoneBy != db.DoneByReview {
@@ -122,20 +127,19 @@ func TestMatterConcurrentLastSteps(t *testing.T) {
 		}()
 	}
 	close(start)
-	refused := 0
 	for range 2 {
 		res := <-replies
 		if res.IsError {
-			if len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "continuation_required") {
-				t.Fatalf("unexpected refusal: %+v", res)
-			}
-			refused++
+			t.Fatalf("unexpected refusal: %+v", res)
 		}
 	}
 	var open int
 	err := database.QueryRow(ctx, "SELECT count(*) FROM todos WHERE part_of='root' AND done_at IS NULL").Scan(&open)
-	if err != nil || open != 1 || refused != 1 {
-		t.Fatalf("open=%d refused=%d err=%v", open, refused, err)
+	if err != nil || open != 0 {
+		t.Fatalf("open=%d err=%v", open, err)
+	}
+	if root, err := database.GetTodo(ctx, "root"); err != nil || root.DoneAt != nil {
+		t.Fatalf("root closed prematurely: %+v %v", root, err)
 	}
 }
 

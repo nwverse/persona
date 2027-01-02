@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/acceptgap"
 	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
+	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
@@ -30,11 +31,13 @@ func coveredByGapDisposition(d acceptanceGapDisposition, t todobook.Todo) accept
 	return d.WithCoveredBy(t.ID, t.Title, t.Notes, doneWhenOf(t)...)
 }
 
-func (s *Service) acceptanceGapDisposition(doneWhen []string, scope, followUpID string) acceptanceGapDisposition {
+func (s *Service) acceptanceGapDisposition(parent todobook.Todo, doneWhen []string, scope, followUpID string) acceptanceGapDisposition {
 	d := acceptgap.NewDisposition(doneWhen, scope, followUpID)
 	if followUpID != "" {
-		followUp, _ := s.book().Now(followUpID)
-		d = d.WithFollowUp(followUp.Title, followUp.Notes, doneWhenOf(followUp)...)
+		if followUp, ok := s.book().Now(followUpID); ok && followUp.ID != parent.ID && followUp.DoneAt == nil &&
+			(gate.Linked(parent.ID, parent.PartOf, followUp.PartOf, followUp.After) || followUp.ID == parent.PartOf) {
+			d = d.WithFollowUp(followUp.Title, followUp.Notes, doneWhenOf(followUp)...)
+		}
 	}
 	return d
 }

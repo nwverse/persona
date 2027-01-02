@@ -1,4 +1,4 @@
-// Package gate checks supervised step acceptance against the live task graph.
+// Package gate checks task linkage and park wait boundaries.
 //
 //persona:layer application
 package gate
@@ -6,7 +6,6 @@ package gate
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -18,68 +17,10 @@ import (
 	"github.com/nwverse/persona/server/internal/domainkit/instant"
 )
 
-// Host reconciles the durable root while the caller holds the task writer.
-type Host interface {
-	MatterContract(context.Context, string) (string, bool, error)
-	BindMatterSteps(context.Context, string) error
-}
-
 // Linked preserves the existing child and prerequisite forms. Two unrelated
 // roots with empty parent IDs do not constitute siblings.
 func Linked(step, parent, nextParent string, after []string) bool {
 	return nextParent == step || slices.Contains(after, step) || parent != "" && parent == nextParent
-}
-
-// Accept is called for a real child of an open task. The live child link
-// takes precedence over a stale single-step projection after a rolling upgrade.
-func Accept(ctx context.Context, h Host, root string, carried, leader bool, closing string) error {
-	state := contract.InvariantStateOk()
-	if h != nil {
-		raw, single, err := h.MatterContract(ctx, root)
-		if err != nil {
-			return err
-		}
-		if single || raw == "" {
-			if err := h.BindMatterSteps(ctx, root); err != nil {
-				return err
-			}
-		}
-		switch raw {
-		case "", "ok":
-		case "violation":
-			state = contract.InvariantStateViolation()
-		case "escalated":
-			state = contract.InvariantStateEscalated()
-		case "closed":
-			return errors.New("the matter changed during review; reload its tasks")
-		default:
-			return errors.New("unknown matter state; reload its tasks")
-		}
-	}
-	if jobs, ok := h.(interface {
-		MatterJobContinues(context.Context, string, string) (bool, error)
-	}); ok && !carried && closing != "" {
-		var err error
-		carried, err = jobs.MatterJobContinues(ctx, root, closing)
-		if err != nil {
-			return err
-		}
-	}
-	c := contract.ContinuationAbsent()
-	if carried {
-		c = contract.ContinuationActive()
-	}
-	if state.CanAccept(c) {
-		return nil
-	}
-	if leader {
-		return autonomy.Refuse("continuation_required", true, "Use verdict=needs_user with reason and recommend so the supervisor can arrange the next step.")
-	}
-	return autonomy.Refuse("continuation_required", false,
-		fmt.Sprintf("If the whole task is complete, verify all root criteria and call task_review with todo_id=%s and verdict=accepted to close the root first. Then retry verdict=accepted on this step.", root),
-		"Retry verdict=accepted with deferred_scope and follow_up_todo_id naming an open linked step.",
-		"Use verdict=parked with reason, waiting_on, evidence and until for a bounded wait.",
-		"Use verdict=needs_user with why_owner, reason, recommend, options, cost_of_waiting, prior_decision and new_context for an owner decision.")
 }
 
 // Decisions only lists the decisions still in effect on this task.

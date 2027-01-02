@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/acceptgap"
-	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -45,8 +44,7 @@ type ReviewHost interface {
 	CanReviewLedger(context.Context, Todo, string, *Supervision) bool
 	VerifiedOwnerAutoReviewDecision(context.Context, Todo, string, time.Time) string
 	DeliveryHoldAcceptError(Todo, string, bool, bool, bool, string, string) error
-	AcceptMatterStep(context.Context, Todo, acceptgap.Disposition, bool, bool) error
-	ValidateFollowUpDisposition(context.Context, Todo, string, string) (Todo, error)
+	InspectFollowUpDisposition(context.Context, Todo, string, string) (Todo, bool, string)
 	ValidateCoveredByTarget(string, string) (Todo, error)
 	TaskWorkCurrent(string, time.Time) bool
 	TaskStartOnWay(string) bool
@@ -93,7 +91,6 @@ type ReviewFacts struct {
 	reversible             *bool
 	pipelinePlannedVerdict string
 	autoReviewWaiver       *assistantwire.AutoReviewWaiver
-	acceptDisposition      codereview.AcceptDisposition
 	delivery               *ReviewDelivery
 
 	park              Parked
@@ -202,7 +199,7 @@ type ReviewOutcome struct {
 	carryFindings      bool
 	refusedErr         error
 	criteriaErr        error
-	followUpErr        error
+	followUpNotice     string
 	coverTargetErr     error
 	parkTargetErr      error
 	autoReviewErr      error
@@ -627,8 +624,8 @@ func (v ReviewOutcome) Expected() db.TodoReviewGuard { return v.expected }
 // RefusedErr is why the review was not recorded.
 func (v ReviewOutcome) RefusedErr() error { return v.refusedErr }
 
-// FollowUpErr returns FollowUpErr without exposing request storage.
-func (v ReviewOutcome) FollowUpErr() error { return v.followUpErr }
+// FollowUpNotice returns any non-blocking receipt reminder for optional follow-up arguments.
+func (v ReviewOutcome) FollowUpNotice() string { return v.followUpNotice }
 
 // JudgedDone returns JudgedDone without exposing request storage.
 func (v ReviewOutcome) JudgedDone() bool { return v.judgedDone }
@@ -780,11 +777,6 @@ func (v ReviewClose) OwnerDelivery() *OwnerResultDelivery { return v.ownerDelive
 
 // Reason returns Reason without exposing request storage.
 func (v ReviewClose) Reason() string { return v.reason }
-
-// WithAcceptDisposition sets AcceptDisposition on a new ReviewFacts.
-func WithReviewFactsAcceptDisposition(v codereview.AcceptDisposition) func(*ReviewFacts) {
-	return func(o *ReviewFacts) { o.acceptDisposition = v }
-}
 
 // WithAcceptedGaps sets AcceptedGaps on a new ReviewFacts.
 func WithReviewFactsAcceptedGaps(v acceptgap.AcceptedGapCheck) func(*ReviewFacts) {

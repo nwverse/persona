@@ -90,9 +90,10 @@ func TestAcceptanceGapsDispositions(t *testing.T) {
 			case "unrelated decision":
 				fields["note"] = "No follow-up: Documentation polish. It has no value."
 			}
-			_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, fields))
-			refuse := disposition == "unrelated decision" || disposition == "invalid follow-up" || disposition == "unrelated scope"
+			res, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, fields))
+			refuse := disposition == "unrelated decision" || disposition == "unrelated scope"
 			failSupervisionIf(t, (err != nil) != refuse, "disposition=%s err=%v", disposition, err)
+			failSupervisionIf(t, disposition == "invalid follow-up" && !strings.Contains(res, "not linked"), "missing unlinked note: %s", res)
 			current := todoNow(s, todo.ID)
 			if (current.DoneAt == nil) != refuse {
 				t.Fatalf("wrong completion: %+v", current.Supervision)
@@ -144,37 +145,22 @@ func TestAcceptanceGapsDeferredScopeAliases(t *testing.T) {
 
 func TestAcceptanceGapsDeferredScopeAliasRejectsWrongHandoff(t *testing.T) {
 	for _, policy := range []string{permissions.OrchestrationGuided, permissions.OrchestrationAutonomous} {
-		for _, route := range []string{"unlinked", "closed", "semantically unrelated"} {
-			t.Run(policy+"/"+route, func(t *testing.T) {
-				s, _, todo := acceptanceGapTask(t, "The analysis is ready.")
-				setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.With(v.Permissions, "orchestration_policy", policy) })
-				checks := metChecks()
-				checks[0].Met, checks[0].Evidence = false, "Not run"
-				parent, title, scope := todo.ID, checks[0].Criterion, checks[0].Criterion
-				switch route {
-				case "unlinked":
-					parent = ""
-				case "semantically unrelated":
-					title, scope = "Documentation polish", "Documentation polish"
-				}
-				next := createRequestAndPiece(t, s, "conv1", title, "", parent, nil)
-				if route == "closed" {
-					if closed, err := s.reviewDoneTodo(t.Context(), next.ID, "No longer needed", false); err != nil || !closed {
-						t.Fatalf("close follow-up: closed=%v err=%v", closed, err)
-					}
-				}
-				before := len(todoNow(s, todo.ID).Supervision.Reviews)
-				_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
-					"verdict": todobook.ReviewAccepted, "checks": checks, "note": "Transferred elsewhere.",
-					"deferred_scope": scope, "follow_up_todo_id": next.ID,
-				}))
-				if err == nil || todoNow(s, todo.ID).DoneAt != nil || len(todoNow(s, todo.ID).Supervision.Reviews) != before {
-					t.Fatalf("%s follow-up incorrectly covered the gap: err=%v", route, err)
-				}
-				failSupervisionIf(t, route == "semantically unrelated" && !strings.Contains(err.Error(), "outstanding acceptance gap"), "unrelated hand-off failed for the wrong reason: %v", err)
-				failSupervisionIf(t, route != "semantically unrelated" && !strings.Contains(err.Error(), "must be open and linked"), "%s follow-up failed for the wrong reason: %v", route, err)
-			})
-		}
+		t.Run(policy+"/semantically unrelated", func(t *testing.T) {
+			s, _, todo := acceptanceGapTask(t, "The analysis is ready.")
+			setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.With(v.Permissions, "orchestration_policy", policy) })
+			checks := metChecks()
+			checks[0].Met, checks[0].Evidence = false, "Not run"
+			next := createRequestAndPiece(t, s, "conv1", "Documentation polish", "", todo.ID, nil)
+			before := len(todoNow(s, todo.ID).Supervision.Reviews)
+			_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
+				"verdict": todobook.ReviewAccepted, "checks": checks, "note": "Transferred elsewhere.",
+				"deferred_scope": "Documentation polish", "follow_up_todo_id": next.ID,
+			}))
+			if err == nil || todoNow(s, todo.ID).DoneAt != nil || len(todoNow(s, todo.ID).Supervision.Reviews) != before {
+				t.Fatalf("semantically unrelated follow-up incorrectly covered the gap: err=%v", err)
+			}
+			failSupervisionIf(t, !strings.Contains(err.Error(), "outstanding acceptance gap"), "unrelated hand-off failed for the wrong reason: %v", err)
+		})
 	}
 }
 

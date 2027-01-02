@@ -235,20 +235,14 @@ func TestOrchestrationPolicyClassBCeremonySoftening(t *testing.T) {
 				},
 			})
 			res, err := s.toolTaskReview(ctx, "conv1", args)
-			if policy == permissions.OrchestrationGuided {
-				if err == nil {
-					t.Fatalf("guided allowed deferred_scope without follow_up_todo_id: %s", res)
-				}
-			} else {
-				if err != nil {
-					t.Fatalf("model_led refused deferred_scope without follow_up_todo_id: %v", err)
-				}
-				if !strings.Contains(res, "deferred_scope was recorded without a linked follow_up_todo_id") {
-					t.Fatalf("model_led missing deferred_scope advisory: %s", res)
-				}
+			if err != nil {
+				t.Fatalf("%s refused deferred_scope without follow_up_todo_id: %v", policy, err)
+			}
+			if !strings.Contains(res, "deferred_scope was recorded without a linked follow_up_todo_id") {
+				t.Fatalf("%s missing deferred_scope advisory: %s", policy, res)
 			}
 		}
-		// Invalid non-empty follow_up_todo_id is STILL refused even in model_led.
+		// Non-existent follow_up_todo_id is noted in the receipt rather than refusing acceptance.
 		s, _, todo := newSupervisedService(t)
 		setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
 		badArgs, _ := json.Marshal(map[string]any{
@@ -258,8 +252,9 @@ func TestOrchestrationPolicyClassBCeremonySoftening(t *testing.T) {
 			"deferred_scope":    "Benchmarks deferred",
 			"follow_up_todo_id": "todo_nonexistent",
 		})
-		if _, err := s.toolTaskReview(ctx, "conv1", badArgs); err == nil {
-			t.Fatal("model_led must still validate an explicitly supplied follow_up_todo_id")
+		res, err := s.toolTaskReview(ctx, "conv1", badArgs)
+		if err != nil || !strings.Contains(res, `follow_up_todo_id "todo_nonexistent" was not found`) {
+			t.Fatalf("missing follow_up_todo_id should accept with reminder: res=%q err=%v", res, err)
 		}
 	})
 
