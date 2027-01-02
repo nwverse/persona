@@ -160,6 +160,14 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     },
     {
       ...items(
+        "core/conversation.front-lane-receipt",
+        "core/conversation.front-lane-lead-chat",
+        "core/conversation.front-lane-take-back",
+      ),
+      migratedHosts: ["web/src/views/assistant/FrontLaneLine.tsx"],
+    },
+    {
+      ...items(
         "core/conversation.checkpoint-fork",
         "core/conversation.checkpoint-fork-adopt",
         "core/conversation.checkpoint-fork-discard",

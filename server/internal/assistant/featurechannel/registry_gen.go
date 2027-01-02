@@ -55,7 +55,7 @@ func FeatureMainTrayExcludeDirections() Feature {
 }
 
 // FeatureFrontLane is front_lane: Answer the owner's messages beside the main conversation while it works, when what
-// can be read has the answer.
+// can be read has the answer, or hand them to the direction lead they belong to.
 func FeatureFrontLane() Feature {
 	return Feature{feature: "front_lane"}
 }

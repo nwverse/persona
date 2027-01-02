@@ -97,6 +97,7 @@ import {
   projectMessageProcessBlocks,
 } from "../views/chat/message-process-blocks-placements";
 import { projectRewind } from "../views/chat/rewind-placements";
+import { projectFrontLaneReceipt } from "../views/assistant/front-lane-receipt-placements";
 import { projectNavRailBucket } from "../views/chat/nav-rail-bucket-placements";
 import { projectQueueWait } from "../views/chat/queue-wait-placements";
 import {
@@ -870,6 +871,17 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
     assertObservedCountRule(gen.count_rule, lim.jump && lim.retry ? "none" : "truncate");
   });
 
+  // 32b2. core/conversation.front-lane-receipt
+  checkSecondary("core/conversation.front-lane-receipt", ({ formFactor, gen, limitProbe }) => {
+    const res = projectFrontLaneReceipt(undefined, formFactor);
+    assertBooleanVisibility(gen, {
+      "core/conversation.front-lane-lead-chat": res.leadChat,
+      "core/conversation.front-lane-take-back": res.takeBack,
+    });
+    const lim = projectFrontLaneReceipt(limitProbe, formFactor);
+    assertObservedCountRule(gen.count_rule, lim.leadChat && lim.takeBack ? "none" : "truncate");
+  });
+
   // 32c. core/navigation.page-pin
   checkSecondary("core/navigation.page-pin", ({ formFactor, gen, limitProbe }) => {
     const res = projectPagePin(undefined, formFactor);
@@ -977,6 +989,7 @@ const SECONDARY_PROJECTORS: ReadonlyArray<
 > = [
   ["core/conversation.checkpoint-fork", projectCheckpointFork],
   ["core/conversation.nav-rail-bucket", projectNavRailBucket],
+  ["core/conversation.front-lane-receipt", projectFrontLaneReceipt],
   ["core/conversation.queue-wait", projectQueueWait],
   ["core/navigation.page-pin", projectPagePin],
   ["core/conversation.rewind", projectRewind],

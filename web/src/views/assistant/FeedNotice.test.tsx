@@ -6,7 +6,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FeedItem } from "../../lib/feed";
 import { closePanel, getPanel } from "../../lib/panel";
-import { refresh } from "../../lib/store";
+import { getState, refresh, upsertSession } from "../../lib/store";
+import type { Session } from "../../lib/types";
 import { t } from "../../i18n";
 import { FeedLineView } from "./Tasks";
 
@@ -102,6 +103,59 @@ describe("FeedLineView notice", () => {
     expect(line?.textContent).toContain("Two: Alpha and Beta.");
     expect(line?.textContent).toContain(t("assistant-tasks.front_lane_answered"));
     expect(host.querySelector('[data-testid="feed-notice"]')).toBeNull();
+  });
+
+  it.each([
+    ["waiting", "busy", "front_lane_busy", true],
+    ["waiting", "offline", "front_lane_offline", true],
+    ["waiting", undefined, "front_lane_waiting", true],
+    ["handed", undefined, "front_lane_handed", false],
+    ["answered", undefined, "front_lane_lead_answered", false],
+    ["refused", undefined, "front_lane_refused", false],
+    [undefined, undefined, undefined, false],
+  ] as const)("shows a message handed to a lead: %s %s", async (state, waits, words, back) => {
+    for (const session_id of ["c1", "lead-1"]) upsertSession({ machine_id: "m", session_id, assistant: true, status: "idle" } as Session);
+    const front_lane = { client_msg_id: "m1", said: "Move the button", lead: { id: "lead-1", title: "Website", state, waits } };
+    await act(async () => root.render(<FeedLineView item={item("notice", { text: "Handed on", front_lane })} />));
+    await vi.waitFor(() => expect(host.querySelector('[data-testid="front-lane-lead"]')).not.toBeNull());
+    const line = host.querySelector('[data-testid="front-lane-lead"]');
+    expect(line?.textContent).toContain("Move the button");
+    expect(line?.querySelector("a")?.textContent).toBe("Website");
+    if (words) expect(line?.textContent).toContain(t(`assistant-tasks.${words}`));
+    expect(Boolean(line?.querySelector("button"))).toBe(back);
+  });
+
+  it("shows a message that was taken back as one line, for it is further down", async () => {
+    const front_lane = { client_msg_id: "m1", said: "Move the button", lead: { id: "lead-1", title: "Website", state: "returned" } };
+    await act(async () => root.render(<FeedLineView item={item("notice", { text: "Handed on", front_lane })} />));
+    await vi.waitFor(() => expect(host.querySelector('[data-testid="front-lane-lead"]')).not.toBeNull());
+    expect(host.textContent).toBe(t("assistant-tasks.front_lane_returned", { lead: "Website" }));
+  });
+
+  it("leaves a message's words to its own bubble while it goes back to the main chat", async () => {
+    upsertSession({ machine_id: "m", session_id: "c1", assistant: true, status: "idle" } as Session);
+    const front_lane = { client_msg_id: "m1", said: "Move the button", lead: { id: "lead-1", title: "Website", state: "waiting", waits: "busy" } };
+    await act(async () => root.render(<FeedLineView item={item("notice", { text: "Handed on", front_lane })} />));
+    await vi.waitFor(() => expect(host.querySelector('[data-testid="front-lane-lead"] button')).not.toBeNull());
+    const button = () => host.querySelector<HTMLButtonElement>('[data-testid="front-lane-lead"] button')!;
+    expect(host.textContent).toContain("Move the button");
+
+    let answer!: (r: Response) => void;
+    const json = { headers: { "Content-Type": "application/json" } };
+    vi.stubGlobal("fetch", vi.fn((url: string) => String(url).endsWith("/messages")
+      ? new Promise<Response>((resolve) => { answer = resolve; }) : Promise.resolve(new Response("{}", json))));
+    click(button());
+    await vi.waitFor(() => expect(answer).toBeTypeOf("function"));
+    expect(getState().outbox["m/c1"]).toMatchObject([{ state: "sending", text: "Move the button", frontLaneBack: "m1" }]);
+    expect(host.textContent).not.toContain("Move the button");
+    expect(host.textContent).toContain("Website");
+    expect(button().disabled).toBe(true);
+
+    // the lead has it after all: its own bubble goes, so the words are here again
+    await act(async () => { answer(new Response(JSON.stringify({ ok: true, front_lane: "answer" }), json)); });
+    await vi.waitFor(() => expect(getState().outbox["m/c1"] ?? []).toEqual([]));
+    await act(async () => {});
+    expect(host.textContent).toContain("Move the button");
   });
 
   it("still skips a kind it does not know", () => {

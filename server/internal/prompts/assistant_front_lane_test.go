@@ -12,5 +12,6 @@ func TestGoldenFrontLane(t *testing.T) {
 		Leads: []RouteLeader{{ID: "lead-1", Title: "Website", Project: "site"}}, Todos: "- Blue button: in review", Followups: "- 10:00 weekly summary",
 		Searched: true, Notes: "- The button is blue.", Earlier: []FrontLaneAnswered{{Said: "Which one?", Answer: "The blue one."}}, Message: "How far is it?"}))
 	assistantGolden(t, "front_lane_question.bare", RenderFrontLaneQuestion(FrontLaneQuestion{Message: "Hello"}))
-	assistantGolden(t, "front_lane_told", RenderFrontLaneTold([]FrontLaneAnswered{{Said: "Which one?", Answer: "The blue one."}, {Said: "How far is it?", Answer: "In review."}}))
+	assistantGolden(t, "front_lane_told", RenderFrontLaneTold([]FrontLaneAnswered{{Said: "Which one?", Answer: "The blue one."}, {Said: "Move it up", Lead: "Website"}}))
+	assistantGolden(t, "front_lane_lead", RenderFrontLaneLead())
 }

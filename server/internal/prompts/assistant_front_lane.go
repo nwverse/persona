@@ -15,8 +15,8 @@ func RenderFrontLaneRoute() string { return render("assistant/front_lane_route",
 // RenderFrontLaneInput is the message it decides about.
 func RenderFrontLaneInput(in FrontLaneInput) string { return render("assistant/front_lane_input", in) }
 
-// FrontLaneAnswered is a message the front lane answered.
-type FrontLaneAnswered struct{ Said, Answer string }
+// FrontLaneAnswered is a message the front lane answered, or handed to the lead called Lead.
+type FrontLaneAnswered struct{ Said, Answer, Lead string }
 
 // FrontLaneQuestion is what the front lane answers from.
 type FrontLaneQuestion struct {
@@ -38,7 +38,10 @@ func RenderFrontLaneQuestion(in FrontLaneQuestion) string {
 	return render("assistant/front_lane_question", in)
 }
 
-// RenderFrontLaneTold tells the main conversation what was answered for it, in front of the owner's next message.
+// RenderFrontLaneLead tells a lead why an owner's message, quoted above it, came straight to it.
+func RenderFrontLaneLead() string { return render("assistant/front_lane_lead", nil) }
+
+// RenderFrontLaneTold tells the main conversation what was answered for it or handed to a lead, in front of the owner's next message.
 func RenderFrontLaneTold(answered []FrontLaneAnswered) string {
 	return render("assistant/front_lane_told", answered)
 }

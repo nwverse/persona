@@ -275,6 +275,26 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
       ],
     },
   },
+  "core/conversation.front-lane-receipt": {
+    "web:compact": {
+      region_id: "core/conversation.front-lane-receipt",
+      scope: "web:compact",
+      count_rule: "none",
+      entries: [
+        { id: "core/conversation.front-lane-lead-chat", visibility: "pinned" },
+        { id: "core/conversation.front-lane-take-back", visibility: "pinned" },
+      ],
+    },
+    "web:regular": {
+      region_id: "core/conversation.front-lane-receipt",
+      scope: "web:regular",
+      count_rule: "none",
+      entries: [
+        { id: "core/conversation.front-lane-lead-chat", visibility: "pinned" },
+        { id: "core/conversation.front-lane-take-back", visibility: "pinned" },
+      ],
+    },
+  },
   "core/conversation.checkpoint-fork": {
     "web:compact": {
       region_id: "core/conversation.checkpoint-fork",

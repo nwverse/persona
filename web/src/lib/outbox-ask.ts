@@ -79,7 +79,7 @@ export async function sendEntry(mid: string, sid: string, e: OutboxEntry, flight
     const st = getState();
     const row = st.sessions?.[mid]?.find((s) => s.session_id === sid);
     const machine = st.machines?.find((m) => m.id === mid);
-    const resume = row && !sessionCan(row, "send") && canResumeOnSend(row, { assistant: Boolean(row.assistant), machine });
+    const resume = row && !e.frontLaneBack && !sessionCan(row, "send") && canResumeOnSend(row, { assistant: Boolean(row.assistant), machine });
     const json = resume ? resumeMessageBody(mid, sid, row, { text: e.text, images: e.images, id: e.id, model: e.model }) : {
       text: e.text,
       images: e.images.length ? e.images : undefined,
@@ -89,10 +89,12 @@ export async function sendEntry(mid: string, sid: string, e: OutboxEntry, flight
       clear_draft: clearDraft,
       edit_group_id: e.editGroupId || undefined,
       reuse_images_from_item_id: e.reuseImagesFromItemId || undefined,
+      front_lane_back: e.frontLaneBack,
     };
     const r = await postEntry<({ queued?: boolean; launcher_note?: string; waits_on_computer?: boolean } & DeliveryReply & KeptReply) | undefined>(
       mid, sid, e.id, flight.request, json, resume, beforeRetry);
     if (answeredBeside(r)) {
+      if (e.frontLaneBack) toast(t("lib-outbox.front_lane_kept"), "info");
       // answered beside the busy conversation (#52083): the feed has the message and its answer, and no line comes for it
       flight.finish("failed");
       forgetOutgoing(key, e.id);
@@ -195,9 +197,9 @@ export function sendToSession(mid: string, sid: string, out: { text: string; ima
 }
 
 /** sendToSession, also naming the entry it made: for a place that offers its own retry of it (the overview's Continue). */
-export function queueToSession(mid: string, sid: string, out: { text: string; images?: OutboxImage[] }, opts: { launcher?: string; model?: string } = {}): { id: string; sent: Promise<boolean> } {
+export function queueToSession(mid: string, sid: string, out: { text: string; images?: OutboxImage[] }, opts: { launcher?: string; model?: string; frontLaneBack?: string } = {}): { id: string; sent: Promise<boolean> } {
   const key = outboxKey(mid, sid);
-  const e: OutboxEntry = { id: uuid(), text: out.text, images: out.images ?? [], at: Date.now(), state: "sending", launcher: opts.launcher, model: opts.model };
+  const e: OutboxEntry = { id: uuid(), text: out.text, images: out.images ?? [], at: Date.now(), state: "sending", launcher: opts.launcher, model: opts.model, frontLaneBack: opts.frontLaneBack };
   const flight = beginMessageSend(mid, sid, e.id, e.text, { hasImages: e.images.length > 0, session: outboxSession(mid, sid) });
   noteWritten(e.id, e.at);
   write(key, [...list(key), e]);

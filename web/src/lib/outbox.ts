@@ -36,6 +36,9 @@ export interface OutboxEntry {
   id: string;
   /** It went in another way (the prompt that started a conversation), not with `id`: only its words find it. */
   wordsOnly?: boolean;
+  /** It has the words of the message with this id, which went to a direction's lead: the main chat takes it instead
+   *  (#52083, lib/front-lane.ts). A retry asks the same. */
+  frontLaneBack?: string;
   /** The main Inbox handoff's server-added context refers to this item. */
   inboxItemId?: string;
   text: string;
@@ -608,16 +611,16 @@ export function failedWith(err: unknown): FailureDetails & Pick<OutboxEntry, "st
   };
 }
 
-type EdgeAuthPayload = Pick<OutboxEntry, "text" | "images" | "editGroupId" | "reuseImagesFromItemId" | "afterRewind"> & {
+type EdgeAuthPayload = Pick<OutboxEntry, "text" | "images" | "editGroupId" | "reuseImagesFromItemId" | "afterRewind" | "frontLaneBack"> & {
   /** The composer also held a quote/comment bar, including comment images already included in `images`. */
   quote?: boolean;
 };
 
 /** Whether a message blocked by edge sign-in expiry can be safely recovered as a plain-text draft without losing
  *  structured or memory-only payload (images, context refs, uploaded files, photos, quotes, inline reference
- *  trailers, side markers, or edit/image-reuse metadata). */
+ *  trailers, side markers, edit/image-reuse metadata, or the lead it is taken back from). */
 export function canRecoverEdgeAuthToDraft(entry: EdgeAuthPayload): boolean {
-  if (entry.images.length > 0 || entry.reuseImagesFromItemId || entry.editGroupId || entry.afterRewind || entry.quote) return false;
+  if (entry.images.length > 0 || entry.reuseImagesFromItemId || entry.editGroupId || entry.afterRewind || entry.frontLaneBack || entry.quote) return false;
   if (splitQuotes(entry.text)) return false;
   const parsed = parseUserText(entry.text);
   if (parsed.contexts.length > 0 || parsed.files.length > 0 || parsed.photos.length > 0 || parsed.side || parsed.inlineTrailer) return false;
@@ -633,7 +636,7 @@ export function recoverEdgeAuthToDraft(key: string, entry: EdgeAuthPayload): boo
 
 /** A message this conversation's own composer sent that did not go (ChatView): from now on a failed bubble here, with
  *  why, "Retry" and "Delete", where it was sent; the box stays empty (#1122). */
-export function keepFailed(mid: string, sid: string, sent: Pick<OutboxEntry, "id" | "text" | "images" | "at" | "launcher" | "model" | "editGroupId" | "reuseImagesFromItemId" | "afterRewind">, err: unknown) {
+export function keepFailed(mid: string, sid: string, sent: Pick<OutboxEntry, "id" | "text" | "images" | "at" | "launcher" | "model" | "editGroupId" | "reuseImagesFromItemId" | "afterRewind" | "frontLaneBack">, err: unknown) {
   const key = outboxKey(mid, sid);
   if (isEdgeAuthError(err) && recoverEdgeAuthToDraft(key, sent)) {
     write(key, list(key).filter((e) => e.id !== sent.id));
@@ -757,7 +760,7 @@ export function keepOutgoing(key: string, e: Outgoing) {
       unconfirmedEcho: e.unconfirmedEcho, lostImages: e.lostImages,
       error: e.error, code: e.code, autoRetryBlocked: e.autoRetryBlocked, terminalStop: e.terminalStop, dialog: e.dialog, dialogMachine: e.dialogMachine, dialogSession: e.dialogSession,
       relay: e.relay, state: e.state, acceptedAt: e.acceptedAt, rowAt: rowAt(e), wordsOnly: e.wordsOnly, clearable: e.clearable, images: imageCount,
-      editGroupId: e.editGroupId, reuseImagesFromItemId: e.reuseImagesFromItemId, afterRewind: e.afterRewind, inboxItemId: e.inboxItemId,
+      editGroupId: e.editGroupId, reuseImagesFromItemId: e.reuseImagesFromItemId, afterRewind: e.afterRewind, inboxItemId: e.inboxItemId, frontLaneBack: e.frontLaneBack,
       ...queuedFields,
     }));
     if (!hasImages && !e.lostImages) keptImages.delete(storageKey);
@@ -1211,7 +1214,7 @@ export function retryOutboxEntry(mid: string, sid: string, id: string, clearDraf
   const next: OutboxEntry = {
     id: retryId, text: e.text, images: e.images, at: Date.now(), state: "sending", newId: false,
     wordsOnly: e.wordsOnly, inboxItemId: e.inboxItemId, launcher: e.launcher, model: e.model,
-    editGroupId: e.editGroupId, reuseImagesFromItemId: e.reuseImagesFromItemId, afterRewind: e.afterRewind,
+    editGroupId: e.editGroupId, reuseImagesFromItemId: e.reuseImagesFromItemId, afterRewind: e.afterRewind, frontLaneBack: e.frontLaneBack,
     restored: e.restored, relay: e.relay, inChat: retryId === e.id ? e.inChat : undefined,
   };
   const flight = beginMessageSend(mid, sid, next.id, next.text, { hasImages: next.images.length > 0, session: outboxSession(mid, sid) });

@@ -131,7 +131,7 @@ features:
     stored: {field: main_tray_exclude_directions}
     refs: [25810]
   - id: front_lane
-    summary: Answer the owner's messages beside the main conversation while it works, when what can be read has the answer.
+    summary: Answer the owner's messages beside the main conversation while it works, when what can be read has the answer, or hand them to the direction lead they belong to.
     stage: dev
     audience: assistant
     scope: manager
@@ -140,7 +140,7 @@ features:
     cost: model
     data_when_off: keep_readonly
     stored: {field: front_lane}
-    refs: [52083, 52235]
+    refs: [52083, 52235, 52257]
   - id: front_lane_shadow
     summary: Measure who could take the owner's messages while the main conversation works, without changing where they go.
     stage: dev

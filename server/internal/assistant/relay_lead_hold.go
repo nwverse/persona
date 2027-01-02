@@ -56,6 +56,7 @@ func (s *Service) bindRelayBooks() {
 		}
 	}
 	s.handovers.Bind(func() relayfold.HandoverStore { return s.currentStore() }, logf)
+	s.handovers.OnChange(s.frontLaneChanged)
 	s.quotes.Bind(func() relayfold.HandoverStore { return s.currentStore() }, logf)
 }
 

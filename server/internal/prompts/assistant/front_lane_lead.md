@@ -1,0 +1,2 @@
+The owner wrote the words quoted above in the main conversation while it was working, and they came straight to you because they are about your direction. The main conversation has not read them and is not working on them. Take them as the owner's own request, under your usual rules.
+When you have the result, or a question that only the owner can answer, send it to the main conversation with conversation_send and say which request it is about: the owner reads it there. If the request is not yours, send it back the same way and say so.
