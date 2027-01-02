@@ -13,8 +13,8 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable/approvalstore"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -194,8 +194,8 @@ func TestPreparedApprovalsRestartPostgres(t *testing.T) {
 				case "executing":
 					// Simulate a crash right after the atomic DB claim (pending -> executing),
 					// before Apply finishes or writes a terminal outcome.
-					claimed, state, claimErr := database.ClaimPreparedApprovalExecution(ctx, card.ID, liveCard.CreatedAt, time.Now().UTC())
-					if claimErr != nil || !claimed || state != db.PreparedApprovalExecuting {
+					claimed, state, claimErr := approvalstore.NewFromDB(database).ClaimPreparedApprovalExecution(ctx, card.ID, liveCard.CreatedAt, time.Now().UTC())
+					if claimErr != nil || !claimed || state != approvalstore.PreparedApprovalExecuting {
 						t.Fatalf("ClaimPreparedApprovalExecution = (%v, %q, %v)", claimed, state, claimErr)
 					}
 				case "expired":
@@ -233,8 +233,8 @@ func TestPreparedApprovalsRestartPostgres(t *testing.T) {
 							t.Fatalf("%s recovery: status=%q result=%q", scenario, rec.Status, result)
 						}
 						if scenario == "executing" {
-							gotState, _, _, _, found, err := database.GetPreparedApproval(ctx, card.ID)
-							if err != nil || !found || gotState != db.PreparedApprovalFailed {
+							gotState, _, _, _, found, err := approvalstore.NewFromDB(database).GetPreparedApproval(ctx, card.ID)
+							if err != nil || !found || gotState != approvalstore.PreparedApprovalFailed {
 								t.Fatalf("prepared_approvals state after executing crash = (%q, found=%v, err=%v), want failed", gotState, found, err)
 							}
 						}
@@ -451,7 +451,7 @@ func TestPreparedExtmgrConnectorCardSurvivesRestartAndInterruptedCrashFailsClose
 
 		// Simulate crash right after atomic execution claim (during initial wait, before detach!).
 		claimed, state, err := ft.st.ClaimPreparedApprovalExecution(context.Background(), live.ID, live.CreatedAt, time.Now().UTC())
-		if err != nil || !claimed || state != db.PreparedApprovalExecuting {
+		if err != nil || !claimed || state != approvalstore.PreparedApprovalExecuting {
 			t.Fatalf("claim = (%v, %q, %v)", claimed, state, err)
 		}
 		ft.s.fleet.cards.TakeID(live.ID)
@@ -476,7 +476,7 @@ func TestPreparedExtmgrConnectorCardSurvivesRestartAndInterruptedCrashFailsClose
 			t.Fatalf("interrupted interaction record = %+v, err=%v; want failed", rec, err)
 		}
 		gotState, _, _, _, found, err := st.GetPreparedApproval(context.Background(), live.ID)
-		if err != nil || !found || gotState != db.PreparedApprovalFailed {
+		if err != nil || !found || gotState != approvalstore.PreparedApprovalFailed {
 			t.Fatalf("prepared_approvals state = (%q, found=%v, err=%v), want failed", gotState, found, err)
 		}
 		delivered := waitFakeApprovalResult(t, ft.f, live.ID)
