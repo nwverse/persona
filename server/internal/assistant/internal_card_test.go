@@ -136,16 +136,12 @@ func TestSupervisorMaintenanceHasActiveWakeAndAnswer(t *testing.T) {
 			ix.ToolInput = json.RawMessage(`{"from":"2026-10-20","to":"2026-10-22","force":true}`)
 			done := e.raise(ix)
 			e.noticeWith("conv1", "interaction_id="+ix.ID)
-			if e.pushesOf(ix.ID) != 0 {
-				t.Fatal("internal force rerun pushed to owner")
-			}
-			if _, err := runJSON(t, e.s, "conv1", "interaction_answer", map[string]any{"machine": "server", "session_id": source,
-				"interaction_id": ix.ID, "allow": true, "reason": "Reviewed force and duplicate execution constraints"}); err != nil {
-				t.Fatal(err)
-			}
-			if got := answerOf(t, done); !proto.MaintenanceAllowed(ix, got, time.Now()) {
-				t.Fatalf("maintenance answer lost its authority: %+v", got)
-			}
+			failSupervisionIf(t, e.pushesOf(ix.ID) != 0, "internal maintenance pushed to owner")
+			_, err := runJSON(t, e.s, "conv1", "interaction_answer", map[string]any{"machine": "server", "session_id": source,
+				"interaction_id": ix.ID, "allow": true, "reason": "Reviewed force and duplicate execution constraints"})
+			requireSupervisionOK(t, err)
+			got := answerOf(t, done)
+			failSupervisionIf(t, !proto.MaintenanceAllowed(ix, got, time.Now()), "maintenance answer lost its authority: %+v", got)
 		})
 	}
 }
@@ -398,16 +394,13 @@ func TestInternalRequestWithoutReviewerEndsUnanswered(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	r, err := e.s.waitInteraction(ctx, ix)
-	if err != nil || r.Allow != nil || !r.Dismiss || r.Reason != "internal_reviewer_unavailable" {
-		t.Fatalf("unavailable reviewer did not close unanswered: %+v %v", r, err)
-	}
-	if e.pushesOf(ix.ID) != 0 || len(workEventsOf(e.s, "ask_internal_unavailable")) != 1 {
-		t.Fatal("unavailable reviewer pushed to owner or lost its terminal audit")
-	}
+	requireSupervisionOK(t, err)
+	failSupervisionIf(t, r.Allow != nil || !r.Dismiss || r.Reason != "internal_reviewer_unavailable", "unavailable reviewer did not close unanswered: %+v", r)
+	failSupervisionIf(t, e.pushesOf(ix.ID) != 0 || len(workEventsOf(e.s, "ask_internal_unavailable")) != 1, "unavailable reviewer pushed to owner or lost its terminal audit")
 	ix.ID, ix.ToolName, ix.SessionTitle, ix.InternalReversible = "ix_internal", "example_update", "Persona", true
-	if r, err := e.s.waitInteraction(ctx, ix); err != nil || !r.Dismiss || e.pushesOf(ix.ID) != 0 {
-		t.Fatalf("unreviewed maintenance reached owner: %+v %v", r, err)
-	}
+	r, err = e.s.waitInteraction(ctx, ix)
+	requireSupervisionOK(t, err)
+	failSupervisionIf(t, !r.Dismiss || r.Allow != nil || e.pushesOf(ix.ID) != 0, "unreviewed maintenance reached owner: %+v", r)
 }
 
 // An internal question nobody reviewed goes back to the app without ringing the phone and lets go of its turn at once,

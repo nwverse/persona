@@ -215,7 +215,7 @@ func TestAskEscalateCardChecksCurrentReviewer(t *testing.T) {
 			want := "not a pending card held by you"
 			switch tc.name {
 			case "missing owner decision":
-				card.Ix.ToolName, want = "Read", "cannot be escalated"
+				card.Ix.ToolName, card.Ix.ToolInput, want = "Read", nil, "cannot be escalated"
 			case "expired":
 				card.Ix.ExpiresAt = ix.CreatedAt
 			case "unrouted":
@@ -230,9 +230,8 @@ func TestAskEscalateCardChecksCurrentReviewer(t *testing.T) {
 					t.Fatalf("escalation refusal with %s = %v, want %q", sel, err, want)
 				}
 			}
-			if got, _ := e.s.pendingIx(ix.ID); !got.Delegating || got.Delegate != nil || e.pushesOf(ix.ID) != 0 {
-				t.Fatalf("refused escalation changed the card: %+v", got)
-			}
+			got, ok := e.s.pendingIx(ix.ID)
+			failSupervisionIf(t, !ok || !got.Delegating || got.Delegate != nil || e.pushesOf(ix.ID) != 0, "refused escalation changed the card: %+v", got)
 		})
 	}
 	for _, args := range []map[string]any{{"reason": "Owner choice"}, {"reason": "Owner choice", "todo_id": e.todo.ID, "interaction_id": "ix_candidate"}} {
