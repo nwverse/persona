@@ -50,6 +50,10 @@ func (f *kbFiler) File(ctx context.Context, capture Capture) (string, error) {
 	if f == nil || f.kb == nil {
 		return "", errFilerUnavailable
 	}
+	if err := capture.validateMetadata(); err != nil {
+		return "", err
+	}
+	capture.Tags, _ = normalizeTags(capture.Tags)
 	ctx, cancel := context.WithTimeout(ctx, fileWait)
 	defer cancel()
 	doc := captureDocument(capture, f.locale)
@@ -92,9 +96,13 @@ func captureDocument(capture Capture, locale string) wire.KBPutDocParams {
 		ID:               captureDocID(capture.ID),
 		Title:            title,
 		Body:             docBody,
+		Tags:             capture.Tags,
 		Sensitive:        capture.Sensitive(),
 		At:               capture.CreatedAt,
 		ExpectedRevision: &create,
+	}
+	if capture.Project != "" {
+		doc.Projects = []string{capture.Project}
 	}
 	// A document has one category, and a reader allowed that category may read it. With several, naming one would hide the
 	// others, so the document is only marked sensitive. Only valid KB category slugs are passed; invalid names stay

@@ -11,16 +11,14 @@ package mcpdiscovery
 
 import (
 	"context"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Host is what the discovery takes from the rest of the assistant (docs/server/architecture.md "The assistant root
-// package"), and the platform.Base method it uses (Lang), named here rather than embedding the whole base. The root's
-// mcp_tools_changes.go implements it.
+// Host is what the discovery asks of the assistant root beyond its direct collaborators
+// (docs/server/architecture.md "The assistant root package"). The root's mcp_tools_changes.go implements it.
 type Host interface {
 	// DiscoveryContext is ctx for one listing of machine's session: what the caller's space was when the listing
 	// began, and a fresh capture of the dispatch guard's decision, which the listing and its revision share.
@@ -30,13 +28,6 @@ type Host interface {
 	// GuardDeniedForDiscovery samples the dispatch guard's decision for the session into ctx's capture and returns
 	// the tools it denies.
 	GuardDeniedForDiscovery(ctx context.Context, machine, session string) map[string]bool
-	// ToolsSnapshot is the current change cursor and a channel closed when the next change of the tool list rotates
-	// it.
-	ToolsSnapshot() (cursor string, changed <-chan struct{})
-	// CaptureModules pins the module set in ctx for the rest of one listing.
-	CaptureModules(ctx context.Context) context.Context
-	// ToolLanguage is the language the listed tools are described in.
-	ToolLanguage(ctx context.Context) string
 	// VisibleTools lists under visibility. For a watch the host can also return a private
 	// invalidation signal sampled before listing, or a zero watch when no scope is verified.
 	VisibleTools(ctx context.Context, machine, session string, assistant, guest bool, visibility assistantwire.ToolVisibilityDecision, language string, watch bool) ([]proto.Tool, TrackWatch, error)
@@ -45,12 +36,9 @@ type Host interface {
 	// identity and grant as VisibleTools; an identity-read error is returned rather than issuing a revision that could
 	// cache a list with the wrong page access. Discovery adds the catalog digest and visibility fingerprint afterwards.
 	GuardDiscoveryCursor(ctx context.Context, machine, session string, assistant bool, base string) (string, error)
-	// Heartbeat is how long a watch waits for a change before it lists again.
-	Heartbeat() time.Duration
-	// WatchEvent observes a watch's waits and heartbeats; the root's tests read them.
-	WatchEvent(event string)
-	// Lang is the user's language, for the answer when the visibility policy cannot be read.
-	Lang(ctx context.Context) i18n.Lang
+	// Languages returns the tool-description language (empty when no hub is configured) and the user's UI language
+	// for fail-closed visibility answers.
+	Languages(ctx context.Context) (toolLang string, uiLang i18n.Lang)
 }
 
 // TrackWatch wakes this listing only. The callback rechecks the original caller
@@ -68,7 +56,16 @@ func WatchTrack(signal <-chan struct{}, current func() bool) TrackWatch {
 // Component is the discovery on a Host. It holds no state, so the root makes one on each use.
 type Component struct {
 	host Host
+	deps collaborators
 }
 
-// New is the discovery on h.
-func New(h Host) *Component { return &Component{host: h} }
+// New is the discovery on h configured with opts.
+func New(h Host, opts ...Option) *Component {
+	c := &Component{host: h}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}

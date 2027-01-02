@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -499,18 +500,67 @@ func TestUploadHearsAnEarlyRefusal(t *testing.T) {
 	}
 }
 
+// idleFloorListener keeps the shortened test idle deadline on the first accepted
+// connection (the stalled upload) while restoring a production-sized read
+// deadline floor on subsequent healthy uploads so CI scheduling stalls do not
+// time out the follow-up install.
+type idleFloorListener struct {
+	net.Listener
+	stalledAccepted atomic.Bool
+	floor           time.Duration
+}
+
+func (l *idleFloorListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	if l.stalledAccepted.CompareAndSwap(false, true) {
+		return c, nil
+	}
+	return &idleFloorConn{Conn: c, floor: l.floor}, nil
+}
+
+type idleFloorConn struct {
+	net.Conn
+	floor time.Duration
+}
+
+func (c *idleFloorConn) SetReadDeadline(t time.Time) error {
+	if !t.IsZero() {
+		if minDeadline := time.Now().Add(c.floor); t.Before(minDeadline) {
+			t = minDeadline
+		}
+	}
+	return c.Conn.SetReadDeadline(t)
+}
+
+func (c *idleFloorConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
 // The idle deadline frees a stalled upload so the next binary can install.
 func TestStalledUploadIsDropped(t *testing.T) {
 	exe := fakeBinary(t, t.TempDir(), "v1")
 	// Made before the connection: on Windows it is a build that takes longer than the idle deadline (#32714).
 	next := fakeBinary(t, t.TempDir(), "v2")
-	ln := listenLocal(t)
+	ln := &idleFloorListener{Listener: listenLocal(t), floor: uploadIdle}
 	defer ln.Close()
 	go serveUpload(ln, exe, nil, 300*time.Millisecond)
 	stalled := dialLocal(t, ln)
 	defer stalled.Close()
 	_, _ = io.WriteString(stalled, `{"size":100,"sha256":"`+strings.Repeat("0", 64)+`"}`+"\n") // then nothing
-	time.Sleep(time.Second)
+	// Wait for the server's idle-timeout refusal rather than sleeping a fixed duration;
+	// receiveUpload unlocks the upload mutex before writing the refusal reply.
+	requireNoError(t, stalled.SetReadDeadline(time.Now().Add(10*time.Second)))
+	line, err := bufio.NewReader(stalled).ReadString('\n')
+	requireNoError(t, err)
+	if err := parseReply([]byte(line)); err == nil || !strings.Contains(err.Error(), "timeout") {
+		t.Fatalf("stalled upload reply: %q (parsed %v), want idle timeout error", line, err)
+	}
 	c := dialLocal(t, ln)
 	defer c.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

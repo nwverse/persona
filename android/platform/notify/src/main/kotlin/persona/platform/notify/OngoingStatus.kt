@@ -6,6 +6,7 @@ import persona.core.contracts.FleetState
 import persona.core.contracts.Interaction
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.ConnectionState
+import persona.core.data.ProjectionAdapters
 import persona.core.domain.answer.AnswerEntry
 import persona.core.domain.answer.ApprovalAction
 import persona.core.domain.answer.ApprovalPolicy
@@ -144,7 +145,9 @@ internal data class OngoingAction(val kind: String, val interaction: String, val
         fun of(kind: String, interaction: String, session: SessionKey?, needsFieldValues: Boolean = false,
             secretHandoff: Boolean = false, createdAt: String? = null): OngoingAction? {
             if (interaction.isEmpty()) return null
-            val policy = ApprovalPolicy.actions(AnswerEntry.LockScreen, kind, locked = true).associateBy { it.id }
+            val actions = ApprovalPolicy.actions(AnswerEntry.LockScreen, kind, locked = true)
+            if (ProjectionAdapters.enabled) ProjectionAdapters.approvalPolicy(AnswerEntry.LockScreen, kind, true, actions)
+            val policy = actions.associateBy { it.id }
             fun answer(id: ApprovalAction, @StringRes label: Int) = policy[id]?.let {
                 OngoingButton(label, id.wire, it.authentication != Authentication.None)
             }
