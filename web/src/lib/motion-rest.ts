@@ -30,7 +30,9 @@ export interface MotionRest {
   resting(): boolean;
   /** An input, focus or showing: wake at once and restart the wait. */
   activity(): void;
-  /** The tab was hidden or shown, or the window lost or got the focus. */
+  /** The window lost the focus: loops still playing rest AWAY_REST_MS later; resting ones stay resting. */
+  blurred(): void;
+  /** The tab was hidden or shown, or the window got the focus: shown, the loops play again. */
   pageChanged(): void;
   dispose(): void;
 }
@@ -66,6 +68,10 @@ export function createMotionRest(host: MotionRestHost): MotionRest {
       if (host.hidden()) return;
       set(false);
       if (timer === undefined) arm();
+    },
+    blurred() {
+      if (!rest) last = host.now(); // leaving is the last input; a page already resting has nobody to wake it for
+      arm();
     },
     pageChanged() {
       if (!host.hidden()) {
@@ -136,7 +142,7 @@ export function startMotionRest(win: Window = window): void {
   });
   const activity = () => page?.activity();
   for (const type of INPUTS) win.addEventListener(type, activity, { capture: true, passive: true });
-  win.addEventListener("blur", () => { blurred = true; page?.pageChanged(); });
+  win.addEventListener("blur", () => { blurred = true; page?.blurred(); });
   win.addEventListener("focus", () => { blurred = false; page?.pageChanged(); });
   doc.addEventListener("visibilitychange", () => page?.pageChanged());
   doc.addEventListener("animationstart", (e) => { if (page?.resting()) loops.started(e.target); }, { capture: true });

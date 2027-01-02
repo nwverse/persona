@@ -69,7 +69,7 @@ describe("motion rest clock", () => {
     const { rest, env } = page();
     vi.advanceTimersByTime(30_000);
     env.focused = false;
-    rest.pageChanged();
+    rest.blurred();
     vi.advanceTimersByTime(AWAY_REST_MS - 1);
     expect(rest.resting()).toBe(false);
     rest.activity(); // hovering the unfocused window
@@ -79,6 +79,21 @@ describe("motion rest clock", () => {
     expect(rest.resting()).toBe(true);
     env.focused = true;
     rest.pageChanged();
+    expect(rest.resting()).toBe(false);
+  });
+
+  it("keeps resting loops paused when the window then loses the focus", () => {
+    vi.useFakeTimers();
+    const { rest, env, applied } = page();
+    vi.advanceTimersByTime(IDLE_REST_MS);
+    expect(rest.resting()).toBe(true);
+    env.focused = false;
+    rest.blurred();
+    expect(rest.resting()).toBe(true);
+    expect(applied).toEqual([true]);
+    expect(vi.getTimerCount()).toBe(0);
+    env.focused = true;
+    rest.pageChanged(); // focus comes back: play
     expect(rest.resting()).toBe(false);
   });
 
