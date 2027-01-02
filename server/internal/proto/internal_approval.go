@@ -105,7 +105,7 @@ func autonomousApprovalEligible(ix Interaction, allowUserSender bool) bool {
 	}
 	if ix.OutboundReviewState == OutboundReviewStateMessage || ix.IsOutwardCard() {
 		p := ix.MessagePreview
-		if p == nil || p.Truncated || strings.TrimSpace(p.Body) == "" || MessagePreviewMentionsEveryone(p) {
+		if p == nil || p.Truncated || len(p.Attachments) > 0 || strings.TrimSpace(p.Body) == "" || MessagePreviewMentionsEveryone(p) {
 			return false
 		}
 		if strings.TrimSpace(ix.EditableText) != "" && MessagePreviewMentionsEveryone(&ApprovalMessagePreview{Body: ix.EditableText}) {

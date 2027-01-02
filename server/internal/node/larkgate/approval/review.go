@@ -368,8 +368,10 @@ func (n Gate) checkCore(ctx context.Context, session, cwd, command string, ix pr
 			ix.WriteOperation = knownGateWrite || slices.ContainsFunc(v.Calls, larkgate.LarkKnownWrite)
 			ix.OutwardWrite = larkgate.WholeCommandOutwardWrite(cfg.Gates, v, write, title)
 			ix.MessagePreview = larkgate.MessagePreviewForVerdict(ctx, n.link.MetadataPeer(), cfg, v)
+			lang := i18n.From(ctx)
+			larkgate.DescribeLarkDownloadApproval(&ix, cfg.Gates, v, command, write, lang)
+			larkgate.EnsureOutboundPreview(&ix, cfg, v.Calls, nil, larkgate.LarkPreviewVerdictEligible(v), larkgate.LarkVerdictPureCalls(v), lang)
 			larkgate.EnforceOutboundPreviewReviewFloor(&ix)
-			larkgate.DescribeLarkDownloadApproval(&ix, cfg.Gates, v, command, write, i18n.From(ctx))
 			if familyScope && !confirmWrites {
 				ix.FamilyKeys = larkgate.LarkFamilyKeys(v.Calls, staticBound)
 			}
@@ -394,7 +396,8 @@ func (n Gate) checkCore(ctx context.Context, session, cwd, command string, ix pr
 	// ask: the calls to confirm on the phone; covered: those "Always allow for this session" covers. Once let through
 	// here, the gate proxy lets each go once (larkgate.Proxy).
 	var ask, covered, bypassed []larkgate.LarkCall
-	for _, c := range v.Calls {
+	var askIdx []int
+	for i, c := range v.Calls {
 		decision := larkgate.LarkDecision(cfg, c)
 		if decision != "allow" && decision != "deny" && mode == proto.ModeBypass &&
 			access.BypassConfirmation(c.CLI && classified && decision == "confirm", canBypass(c), larkgate.LarkCallUserMessageSend(c)) {
@@ -411,6 +414,7 @@ func (n Gate) checkCore(ctx context.Context, session, cwd, command string, ix pr
 		default:
 			if confirmWrites || c.IsCLIResourceDownload() || n.assistant(session) || larkgate.LarkCallHasVoiceHardBlocks(cfg, c) || !n.link.Connection().Routes().Covers(session, larkgate.LarkPattern(c)) {
 				ask = append(ask, c)
+				askIdx = append(askIdx, i)
 			} else {
 				covered = append(covered, c)
 			}
@@ -438,10 +442,11 @@ func (n Gate) checkCore(ctx context.Context, session, cwd, command string, ix pr
 	ix.Kind, ix.ToolName = proto.IxPermission, cmp.Or(title, "Bash")
 	ix.GatedCommand = larkgate.SummarizeGatedCommand(cfg.Gates, v, command)
 	lang := i18n.From(ctx)
+	var contexts []larkgate.LarkCardContext
 	if ix.GatedCommand.Risk == proto.GatedCommandUnknown {
 		ix.Summary = larkgate.GatedCommandFallback(lang, ix.GatedCommand, command)
 	} else {
-		contexts := larkgate.LarkCardContexts(ctx, n.link.MetadataPeer(), cfg, ask)
+		contexts = larkgate.LarkCardContexts(ctx, n.link.MetadataPeer(), cfg, ask)
 		ix.Summary = larkgate.LarkSummaryWithContext(cfg.Gates, ask, contexts, lang)
 		if larkgate.LarkPreviewVerdictEligible(v) && len(ask) == 1 && ask[0].Gate == v.Calls[0].Gate && larkgate.LarkPreviewCallStatic(ask[0]) {
 			ix.MessagePreview = larkgate.LarkMessagePreviewForCalls(cfg, ask, contexts)
@@ -450,16 +455,11 @@ func (n Gate) checkCore(ctx context.Context, session, cwd, command string, ix pr
 	ix.WriteOperation = slices.ContainsFunc(ask, larkgate.LarkKnownWrite)
 	remember := ask
 	if confirmWrites || bypass || slices.ContainsFunc(ask, larkgate.LarkCall.IsCLIResourceDownload) ||
-		slices.ContainsFunc(ask, func(c larkgate.LarkCall) bool { return larkgate.LarkCallHasVoiceHardBlocks(cfg, c) }) {
-		// The download's destination is a flag, outside the route-based remembered scope; hard-blocked drafts never cache Always.
+		slices.ContainsFunc(ask, func(c larkgate.LarkCall) bool { return larkgate.LarkCallHasVoiceHardBlocks(cfg, c) }) ||
+		slices.ContainsFunc(v.Calls, larkgate.LarkCallOutboundMessage) {
+		// Download destinations are flag-bound, hard-blocked drafts never cache Always, and a card that includes
+		// any outbound emit (even mixed with ordinary calls) must never be auto-answered by a remembered route.
 		remember = nil
-	} else {
-		// The outbound-message red line is absolute for every actor: such a call is confirmed on every use and can
-		// never be persisted as a session "Always allow" key, even in default mode or for the documented --as bot
-		// shortcut. The remembered key is route-only (LarkPattern drops flags, so it carries no --as actor); keeping
-		// a bot-send route key could otherwise be replayed by a later `--as user` call of the same shortcut. The
-		// one-time execution grant still mints from ask below; only the remembered subset excludes every emit.
-		remember = slices.DeleteFunc(slices.Clone(remember), larkgate.LarkCallOutboundMessage)
 	}
 	// The hub remembers these routes for assistant conversations and checks them again on every call.
 	ix.AlwaysKeys = nil
@@ -474,8 +474,24 @@ func (n Gate) checkCore(ctx context.Context, session, cwd, command string, ix pr
 		ix.FamilyKeys = larkgate.LarkFamilyKeys(ask, staticBound)
 	}
 	ix.OutwardWrite = slices.ContainsFunc(ask, func(c larkgate.LarkCall) bool { return larkgate.LarkCallOutwardWrite(cfg.Gates, c) })
-	larkgate.EnforceOutboundPreviewReviewFloor(&ix)
 	larkgate.DescribeLarkDownloadApproval(&ix, cfg.Gates, v, command, false, lang)
+	singleClean := larkgate.LarkPreviewVerdictEligible(v) && len(ask) == 1 && ask[0].Gate == v.Calls[0].Gate
+	pureCalls := larkgate.LarkVerdictPureCalls(v) && len(ask) == len(v.Calls)
+	allContexts := contexts
+	if len(ask) != len(v.Calls) {
+		allContexts = make([]larkgate.LarkCardContext, len(v.Calls))
+		for j, idx := range askIdx {
+			if j < len(contexts) {
+				allContexts[idx] = contexts[j]
+			}
+		}
+	}
+	larkgate.EnsureOutboundPreview(&ix, cfg, v.Calls, allContexts, singleClean, pureCalls, lang)
+	larkgate.EnforceOutboundPreviewReviewFloor(&ix)
+	if ix.MessagePreview != nil && (ix.MessagePreview.Operation == "send" || len(ix.MessagePreview.Attachments) > 0) {
+		ix.AlwaysKeys = nil
+		remember = nil
+	}
 	out, err := n.Confirm(ctx, session, ix, remember, confirmWrites, cfg.OutboundVoiceGate == proto.OutboundVoiceGateModeStrict, ix.ToolName)
 	if out.decision == "allow" {
 		// When the owner changed editable_text, never mint an unedited grant for the original body: the edit path
@@ -518,6 +534,7 @@ func (n Gate) confirmCustomRule(ctx context.Context, snapshot execpolicy.Snapsho
 	ix.WriteOperation = knownGateWrite || slices.ContainsFunc(v.Calls, larkgate.LarkKnownWrite)
 	ix.OutwardWrite = larkgate.WholeCommandOutwardWrite(cfg.Gates, v, write, title)
 	ix.MessagePreview = larkgate.MessagePreviewForVerdict(ctx, n.link.MetadataPeer(), cfg, v)
+	larkgate.EnsureOutboundPreview(&ix, cfg, v.Calls, nil, larkgate.LarkPreviewVerdictEligible(v), larkgate.LarkVerdictPureCalls(v), lang)
 	larkgate.EnforceOutboundPreviewReviewFloor(&ix)
 	out, err := n.Confirm(ctx, session, ix, nil, confirmWrites, cfg.OutboundVoiceGate == proto.OutboundVoiceGateModeStrict, title)
 	if err != nil || out.decision != "allow" {

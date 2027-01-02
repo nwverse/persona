@@ -112,3 +112,21 @@ func TestPermissionReconciledOnlyWithACallIdentity(t *testing.T) {
 		t.Fatal("a prepared approval's permission was reconciled")
 	}
 }
+
+func TestPublishedLeavesOutOnlyCardsNoAppHas(t *testing.T) {
+	view := func(id string) fleetstate.ActiveCardView {
+		ix := proto.Interaction{ID: id}
+		return fleetstate.NewActiveCardView(ix, ix, time.Time{}, false, false, false, false, false, false, false, false, 0)
+	}
+	views := []fleetstate.ActiveCardView{view("published"), view("unpublished").WithUnpublished(true)}
+	if got := fleetstate.Published(views); len(got) != 1 || got[0].ID() != "published" {
+		t.Fatalf("Published = %+v", got)
+	}
+	if len(views) != 2 || views[1].ID() != "unpublished" {
+		t.Fatalf("Published changed the caller's views: %+v", views)
+	}
+	all, _, _ := fleetstate.BuildPendingCardsSnapshot(views, nil, "session_review", nil)
+	if len(all) != 2 {
+		t.Fatalf("the lifecycle inventory must keep an unpublished card: %+v", all)
+	}
+}

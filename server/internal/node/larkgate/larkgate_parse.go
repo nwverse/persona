@@ -2000,6 +2000,7 @@ func ParseGateCall(g proto.CommandGate, args []string, vars map[string]string, e
 	}
 	c := LarkCall{Method: method, Path: execpolicy.GateRelativePath(route, g.PathPrefix), Query: query}
 	queryFlagSeen, queryFragment, get, hasData, hasUpload := false, false, false, false, false
+	uploadCount := 0
 	accountHeader := GateAgentAccountHeader(g)
 	accountHeaderValue := ""
 	rest, restAt := args[2:], 2 // rest[i] is args[restAt+i]
@@ -2050,7 +2051,14 @@ func ParseGateCall(g proto.CommandGate, args []string, vars map[string]string, e
 				accountHeaderValue = strings.TrimSpace(headerValue)
 			}
 		case "--upload":
-			c.Body, bodyArg, hasUpload = "上传文件 "+val, -1, true
+			uploadCount++
+			if uploadCount > 1 || hasData {
+				c.OpaqueBody = true
+			}
+			if !hasUpload && !hasData {
+				c.Body, bodyArg = "上传文件 "+val, -1
+			}
+			hasUpload = true
 		case "--url-query":
 			if GateCurlQueryExpansionUnknown(val) {
 				c.QueryUnknown = true
@@ -2114,6 +2122,9 @@ func ParseGateCall(g proto.CommandGate, args []string, vars map[string]string, e
 			queryFlagSeen = true
 			queryFragment = hasFragment
 		case "-d", "--data", "--data-raw", "--data-urlencode":
+			if hasUpload {
+				c.OpaqueBody = true
+			}
 			hasData = true
 			if (name == "-d" || name == "--data") && strings.HasPrefix(val, "@") ||
 				name == "--data-urlencode" && HasCurlDataFile(val) {

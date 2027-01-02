@@ -64,6 +64,8 @@ type Card struct {
 	pushed                       bool                    // a phone push was sent; follow-up reminders fire only then
 	named                        fleetinventory.ChatName // what the apps were told last that the bot's chat it is in is called
 	handedToOwner                bool                    // blocks assistant answers in flight during an explicit standalone handoff
+	reviewPersistPending         bool                    // RequiresReview tightened in memory; cleared only after durable confirmation
+	reviewUnpublished            bool                    // first listed while its floor was not durable yet: no app has it until it is
 	route                        *cardroute.Route
 	seenTTL                      time.Duration
 	deadlineChanged              chan struct{}
@@ -96,7 +98,7 @@ func (c *Card) viewLocked() fleetstate.ActiveCardView {
 	if c.route != nil {
 		v = v.WithRoute(c.route.Todo(), c.route.Work(), c.route.WakeInFlight())
 	}
-	return v
+	return v.WithUnpublished(c.reviewUnpublished)
 }
 
 func (c *Card) stopReminderLocked() {

@@ -584,6 +584,12 @@ func EvaluateAgentCard(
 			return denyGate(reason)
 		}
 	}
+	if ix.Kind == proto.IxPermission && ix.RequiresReview {
+		return denyGate("requires_review_owner_approval_required")
+	}
+	if ix.MessagePreview != nil && len(ix.MessagePreview.Attachments) > 0 {
+		return denyGate("outbound_attachment_owner_approval_required")
+	}
 	if isGatedCommandUserMessageSend(ix) && !(caller.userSends && isPreviewedUserMessageSend(ix)) {
 		return denyGate("outbound_user_identity_owner_approval_required")
 	}

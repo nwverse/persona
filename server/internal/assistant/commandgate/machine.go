@@ -19,7 +19,8 @@ func ForOtherMachine(cfg proto.AssistantLark) proto.AssistantLark {
 		ApprovalInlinePreview:         cfg.ApprovalInlinePreview,
 		ApprovalInlinePreviewMaxChars: cfg.ApprovalInlinePreviewMaxChars,
 		AutoMemoryOff:                 cfg.AutoMemoryOff,
-		PrimaryMemoryWriter:           cfg.PrimaryMemoryWriter}
+		PrimaryMemoryWriter:           cfg.PrimaryMemoryWriter,
+		OutboundPreviewReviewFloor:    cfg.OutboundPreviewReviewFloor}
 	for _, g := range cfg.Gates {
 		if !g.Relay || g.BaseEnv == "" || g.SocketEnv == "" {
 			continue

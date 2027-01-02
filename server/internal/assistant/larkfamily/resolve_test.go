@@ -99,6 +99,35 @@ func TestResolveSendKeyBlocksFamilyEvenIfOtherKeysMatch(t *testing.T) {
 	}
 }
 
+func TestResolveRequiresReviewBlocksSessionAndFamily(t *testing.T) {
+	sess := &fakeSession{allowed: map[string]bool{"lark:CLI /docs/+fetch": true}}
+	fam := &fakeFamily{granted: map[string]bool{"lark-cli:docs": true}}
+	for name, ix := range map[string]proto.Interaction{
+		"gated_command_review": {
+			Kind:           proto.IxPermission,
+			SessionID:      "c",
+			RequiresReview: true,
+			GatedCommand:   &proto.GatedCommandSummary{Risk: proto.GatedCommandWrite},
+			AlwaysKeys:     []string{"lark:CLI /docs/+fetch"},
+			FamilyKeys:     []string{"lark-cli:docs"},
+		},
+		"message_preview_review": {
+			Kind:           proto.IxPermission,
+			SessionID:      "c",
+			RequiresReview: true,
+			MessagePreview: &proto.ApprovalMessagePreview{Channel: "larkcli", Body: "Send file: a.pdf", Attachments: []string{"a.pdf"}},
+			AlwaysKeys:     []string{"lark:CLI /docs/+fetch"},
+			FamilyKeys:     []string{"lark-cli:docs"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if scope, err := Resolve(context.Background(), sess, fam, ix, true); err != nil || scope != "" {
+				t.Fatalf("RequiresReview card (%s) must never auto-resolve via Always or Family: scope=%q err=%v", name, scope, err)
+			}
+		})
+	}
+}
+
 func TestPersistKeepFiltersSendKeysAndStoresFamilies(t *testing.T) {
 	sess := &fakeSession{}
 	fam := &fakeFamily{}

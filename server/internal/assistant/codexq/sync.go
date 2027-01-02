@@ -45,13 +45,14 @@ type completion struct {
 // ReconcileOutcome carries the pure per-machine reconciliation diff between live cards and listed cards. The zero
 // ReconcileOutcome changes nothing; ReconcileExisting makes the others.
 type ReconcileOutcome struct {
-	completed []completion
-	changed   []reconcileChange
-	recheck   []string
-	gone      []string
-	replaced  map[string]bool
-	skip      map[string]bool
-	unlisted  map[string]bool
+	completed       []completion
+	changed         []reconcileChange
+	reviewTightened []string
+	recheck         []string
+	gone            []string
+	replaced        map[string]bool
+	skip            map[string]bool
+	unlisted        map[string]bool
 }
 
 // EachCompleted calls f, in order, for each native question its rollout facts settled.
@@ -73,6 +74,13 @@ func (o ReconcileOutcome) EachChanged(f func(id string, sourceUnknown, terminalO
 func (o ReconcileOutcome) EachSkipChange(f func(id string, canSkip bool)) {
 	for id, canSkip := range o.skip {
 		f(id, canSkip)
+	}
+}
+
+// EachReviewTightened reports pending cards whose same occurrence tightened RequiresReview to true.
+func (o ReconcileOutcome) EachReviewTightened(f func(id string)) {
+	for _, id := range o.reviewTightened {
+		f(id)
 	}
 }
 
@@ -115,11 +123,20 @@ func ReconcileExisting(
 ) ReconcileOutcome {
 	out := ReconcileOutcome{replaced: map[string]bool{}, skip: map[string]bool{}, unlisted: map[string]bool{}}
 	for _, pd := range existing {
-		if !pd.codex || pd.ix.MachineID != machine {
+		if pd.ix.MachineID != machine {
 			continue
 		}
 		next, present := listed[pd.id]
 		same := present && sameOccurrence(pd.ix, next)
+		if !pd.codex {
+			if same && pd.ix.Kind == proto.IxPermission && next.Kind == proto.IxPermission && next.RequiresReview && !pd.ix.RequiresReview {
+				out.reviewTightened = append(out.reviewTightened, pd.id)
+			}
+			continue
+		}
+		if same && next.RequiresReview && !pd.ix.RequiresReview {
+			out.reviewTightened = append(out.reviewTightened, pd.id)
+		}
 		native := pd.ix.IsNativeCodexQuestion()
 		if native && same && pd.ix.CanCancel != next.CanCancel {
 			out.skip[pd.id] = next.CanCancel
@@ -268,15 +285,16 @@ type RecordStore interface {
 	InteractionRecord(ctx context.Context, id string) (*db.InteractionRecord, error)
 }
 
-// RecordLoader loads durable interaction records from store, each within timeout of the context runCtx returns at
-// the call; it is nil when store keeps no records.
+// RecordLoader loads durable interaction records from store for one pass, all of them within timeout from now and the
+// context runCtx returns at the call; it is nil when store keeps no records.
 func RecordLoader(store any, runCtx func() context.Context, timeout time.Duration) func(string) (*db.InteractionRecord, error) {
 	recorder, durable := store.(RecordStore)
 	if !durable {
 		return nil
 	}
+	deadline := time.Now().Add(timeout)
 	return func(id string) (*db.InteractionRecord, error) {
-		ctx, cancel := context.WithTimeout(runCtx(), timeout)
+		ctx, cancel := context.WithDeadline(runCtx(), deadline)
 		defer cancel()
 		return recorder.InteractionRecord(ctx, id)
 	}

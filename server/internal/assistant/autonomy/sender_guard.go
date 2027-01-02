@@ -251,7 +251,7 @@ func isPreviewedUserMessageSend(ix proto.Interaction) bool {
 		return false
 	}
 	p := ix.MessagePreview
-	return !p.Truncated && strings.TrimSpace(p.Body) != "" && !mentionsEveryone(p) && previewBodyMatchesEditable(ix)
+	return !p.Truncated && len(p.Attachments) == 0 && strings.TrimSpace(p.Body) != "" && !mentionsEveryone(p) && previewBodyMatchesEditable(ix)
 }
 
 // previewBodyMatchesEditable enforces body/editable consistency when both are present.

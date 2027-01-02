@@ -41,6 +41,7 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 			} else if _, ok := mirrorsFor(s).Main(context.Background(), ix); ok {
 				ix.MirrorMain = true
 			}
+			codexq.ApplyOutwardReviewFloor(&ix, quietOn(s.settings(context.Background()).ApprovalInlinePreview))
 			return s.BindInteractionTodo(context.Background(), ix)
 		})
 	got := s.fleet.cards.SyncListed(cardbook.NodeList{
@@ -55,27 +56,20 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 		},
 		Answer: s.answerNodeCard, KeepFor: codexAnnouncedFor, AskAgain: codexAskedAgain,
 	}, time.Now())
-	for card, out := range got.Settled {
-		s.settleNativeQuestion(card, out)
-	}
-	s.endDepartedCodexQuestions(machine)
-	codexq.Recheck(got.Rechecks...) // after the cards of a session that is over ended: their workers send nothing
-	for _, card := range got.Changed {
-		s.showCodexAnswer(card)
-	}
-	for _, card := range got.Screens {
-		ix := s.fleet.cards.Interaction(card)
-		s.RecordEndBy(ix.ID, "cancelled", db.EndedByCleared, nil)
-		s.finished(card)
-	}
-	for _, card := range got.Gone {
-		ix := s.fleet.cards.Interaction(card)
-		if err := s.RecordEndOccurrenceStrictBy(ix, "cancelled", got.GoneReason(ix.ID), nil); err != nil {
-			s.logf("record Codex occurrence outcome: %v", err)
-		}
-		s.finished(card)
-	}
-	codexq.PublishAdded(got.Added, got.Quiet, s.fleet.codexTurn.Take, s.pendingIx, s.Record, func(ix proto.Interaction) { s.tellApps(ix) }, s.ShowCard, func(ix proto.Interaction) { go s.channelInteractionBack(ix) }, s.Announce)
+	codexq.ApplyListedUpdates(got.Settled, func() { s.endDepartedCodexQuestions(machine) }, got.Rechecks, got.Changed, got.Screens, got.Gone, s.fleet.cards.Interaction, s.settleNativeQuestion, func() { s.settleReviews(machine) }, s.showCodexAnswer, func(ix proto.Interaction) { s.RecordEndBy(ix.ID, "cancelled", db.EndedByCleared, nil) }, func(ix proto.Interaction) error {
+		return s.RecordEndOccurrenceStrictBy(ix, "cancelled", got.GoneReason(ix.ID), nil)
+	}, s.finished, s.logf)
+	s.publishListed(got.Added, got.Quiet)
+}
+
+// settleReviews makes the review floors raised on machine's cards (every machine's for "") durable and shows those cards.
+func (s *Service) settleReviews(machine string) {
+	s.fleet.cards.SettleReviews(s.runCtx(), historyTimeout, machine, s.reviewFloorUpdater(), codexAnnouncedFor, codexAskedAgain, s.ShowCard, s.publishListed, s.logf)
+}
+
+// publishListed saves and publishes cards a node listed that no app was told of yet.
+func (s *Service) publishListed(added []proto.Interaction, quiet map[string]bool) {
+	codexq.PublishAdded(added, quiet, s.fleet.codexTurn.Take, s.pendingIx, s.Record, func(ix proto.Interaction) { s.tellApps(ix) }, s.ShowCard, func(ix proto.Interaction) { go s.channelInteractionBack(ix) }, s.Announce)
 }
 
 // endDepartedCodexQuestions ends machine's native Codex questions whose session is over (codexq.Departed), every machine's for "". One whose answer is at the node stays for that attempt's result, and is asked about again after it.

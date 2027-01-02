@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -230,12 +231,12 @@ func TestKeepAlwaysDoesNotResolveReplacementOccurrence(t *testing.T) {
 func TestRememberedReconnectDoesNotClaimReplacementAfterHistoryCheck(t *testing.T) {
 	ft := newFleetTest(t)
 	recordStarted, recordRelease := make(chan struct{}), make(chan struct{})
-	var recordOnce sync.Once
+	var reads atomic.Int32 // the review floor reads the history first, the occurrence check second
 	st := &fleetOver{fleetMem: ft.st, interactionRecord: func(ctx context.Context, id string) (*db.InteractionRecord, error) {
-		recordOnce.Do(func() {
+		if reads.Add(1) == 2 {
 			close(recordStarted)
 			<-recordRelease
-		})
+		}
 		return ft.st.InteractionRecord(ctx, id)
 	}}
 	ft.s.setStore(func() Store { return st })

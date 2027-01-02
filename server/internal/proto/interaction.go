@@ -411,9 +411,9 @@ func (ix *Interaction) NormalizeOutboundReviewState() {
 
 // EnforceMessagePreviewReviewFloor marks an outward card for full review. Every non-message outbound review
 // state (external_operation_complete, external_operation_incomplete, opaque_agent_proxy and unknown) and a
-// message state whose canonical preview is missing, truncated or empty without editable text all require
-// review; only a message card with a complete canonical preview stays out of review. It is the additive U1-V3
-// fail-closed floor.
+// message state whose canonical preview is missing, truncated, empty, or carries file/media attachments
+// without editable text override all require review; only a message card with a complete plain-text canonical
+// preview stays out of review. It is the additive U1-V3 fail-closed floor.
 func (ix *Interaction) EnforceMessagePreviewReviewFloor() {
 	if ix == nil {
 		return
@@ -429,7 +429,7 @@ func (ix *Interaction) EnforceMessagePreviewReviewFloor() {
 		return
 	}
 	p := ix.MessagePreview
-	if (p != nil && p.Truncated) ||
+	if (p != nil && (p.Truncated || len(p.Attachments) > 0)) ||
 		((p == nil || strings.TrimSpace(p.Body) == "") &&
 			(strings.TrimSpace(ix.EditableText) == "" || ix.GatedCommand != nil)) {
 		ix.RequiresReview = true

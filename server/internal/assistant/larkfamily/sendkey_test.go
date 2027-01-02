@@ -137,6 +137,12 @@ func TestIsSendKeyResourceReadTokensAndVersionedMailVerbs(t *testing.T) {
 		"lark:CLI /mail/user_mailbox.messages/forward_v2",
 		"lark:CLI /mail/user_mailbox.messages/send_batch",
 		"lark:CLI /mail/user_mailbox.messages/send_mail",
+		// Conversation media upload routes across all upload kinds.
+		"lark:POST /conversations/*/files",
+		"lark:POST /conversations/*/images",
+		"lark:POST /conversations/*/videos",
+		"lark:POST /conversations/*/voice",
+		"lark:POST /conversations/*/image-uploads",
 	}
 	for _, k := range mustSend {
 		if !IsSendKey(k) {
@@ -145,6 +151,12 @@ func TestIsSendKeyResourceReadTokensAndVersionedMailVerbs(t *testing.T) {
 	}
 
 	mustStayQuiet := []string{
+		"lark:GET /conversations/*/files",
+		"lark:GET /conversations/*/videos",
+		"lark:POST /conversations/*/voice-settings",
+		"lark:POST /conversations/*/videos-meta",
+		"lark:POST /conversations/*/image-uploads-config",
+		"lark:POST /conversations/*/files-retention",
 		// Pure reads/deletes on the same nested resources stay outside the emit boundary.
 		"lark:CLI /task/task_list.comments/list",
 		"lark:CLI /task/task_list.comments/get",

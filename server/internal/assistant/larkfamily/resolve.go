@@ -18,6 +18,9 @@ const (
 // card carrying an outbound-send session key is never honoured, even if its other keys match. sessionCard is the
 // root's alwaysCard predicate (the component does not own that card's full constraints).
 func Resolve(ctx context.Context, session SessionStore, family FamilyStore, ix proto.Interaction, sessionCard bool) (string, error) {
+	if ix.RequiresReview && (ix.GatedCommand != nil || ix.MessagePreview != nil) {
+		return "", nil
+	}
 	if sessionCard && !CardHasSendKey(ix.AlwaysKeys) && session != nil {
 		ok, err := session.AlwaysAllowed(ctx, ix.SessionID, ix.AlwaysKeys)
 		if err != nil {

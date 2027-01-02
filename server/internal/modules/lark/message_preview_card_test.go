@@ -254,6 +254,34 @@ func TestPermissionReviewNoteUsesReasonSpecificCopy(t *testing.T) {
 	}
 }
 
+func TestAttachmentPreviewReviewFloorBlocksFeishuCardAndCallback(t *testing.T) {
+	ix := proto.Interaction{
+		ID: "ix_att_floor", MachineID: "server", SessionID: "s1",
+		Kind: proto.IxPermission, ToolName: "Lark", OutwardWrite: true,
+		MessagePreview: &proto.ApprovalMessagePreview{
+			Channel: "larkcli", Operation: "send", TargetID: "oc_team",
+			Attachments: []string{"report.pdf"},
+			Body:        "Send file: report.pdf",
+			BodySHA256:  proto.DraftSHA256("Send file: report.pdf"),
+		},
+		CreatedAt: time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC),
+	}
+	ix.EnforceMessagePreviewReviewFloor()
+	if !ix.RequiresReview {
+		t.Fatal("attachment preview must set RequiresReview through shared floor")
+	}
+	js, root := parseCardMap(t, interactionCard(i18n.En, ix, outwardGateView()))
+	if hasAllowCallback(root) || strings.Contains(js, `"allow":"1"`) {
+		t.Fatalf("attachment review-floor card must not offer one-click Allow: %s", js)
+	}
+	s, c := setupCardActionTest(t, i18n.En, ix)
+	ev := makeCardActionEvent(t, map[string]any{"a": "ix", "id": ix.ID, "allow": "1", "created_at": ix.CreatedAt.Format(time.RFC3339Nano)}, map[string]any{})
+	resp, err := c.FeishuAction(context.Background(), FeishuAction{Event: ev, Action: "att_blocked"})
+	if err != nil || resp == nil || resp.Toast == nil || len(s.ch().resolved) != 0 {
+		t.Fatalf("attachment callback must refuse without resolving: resp=%+v err=%v resolved=%d", resp, err, len(s.ch().resolved))
+	}
+}
+
 // TestPermissionReviewGateProperty checks that rendering and the allow callback agree for RequiresReview,
 // truncated/overlong previews, Fields, and exact OwnerProposal cards.
 func TestPermissionReviewGateProperty(t *testing.T) {

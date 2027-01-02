@@ -2,6 +2,7 @@ package cardbook
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"time"
 
@@ -13,8 +14,9 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// NodeList is a node's list of the Codex questions and approvals open on it. Its reads are made under Book's lock, so
-// a card and its record are of one moment; they must not call Book.
+// NodeList is a node's list of the Codex questions and approvals open on it. Record is read outside Book's lock for
+// cards that carry a review floor, so a slow store does not block other sessions, and under it for native questions.
+// Callbacks must not call Book.
 type NodeList = nodeList
 
 type nodeList struct {
@@ -47,8 +49,10 @@ type listed struct {
 // GoneReason is why card id left the list, for the history.
 func (l listed) GoneReason(id string) string { return l.why.GoneReason(id) }
 
-// SyncListed brings the Codex cards in line with a node's list.
+// SyncListed brings the Codex cards in line with a node's list. SettleReviews then makes the review floors it raised
+// durable.
 func (b *Book) SyncListed(l NodeList, now time.Time) Listed {
+	unconfirmed, unsaved := raiseStoredFloors(l)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	recs := codexq.ResolveCollisions(l.Machine, l.Cards, func(id string) (string, bool) {
@@ -57,6 +61,11 @@ func (b *Book) SyncListed(l NodeList, now time.Time) Listed {
 		}
 		return "", false
 	}, l.Record)
+	for id, ix := range l.Cards { // before ReconcileExisting, which takes the cards that are already pending out of l.Cards
+		if unsaved[id] {
+			b.holdReviewLocked(ix) // a pending card that already needed a review, whose floor the store lacks
+		}
+	}
 	existing := make([]codexq.ExistingCard, 0, len(b.cards))
 	for id, c := range b.cards {
 		// Each snapshot replaces its machine's archive evidence. A receipt in this one
@@ -71,6 +80,10 @@ func (b *Book) SyncListed(l NodeList, now time.Time) Listed {
 	diff.EachSkipChange(func(id string, canSkip bool) {
 		b.cards[id].nativeCanSkip = canSkip
 		out.Changed = append(out.Changed, b.cards[id])
+	})
+	diff.EachReviewTightened(func(id string) {
+		c := b.cards[id]
+		c.ix.RequiresReview, c.reviewPersistPending = true, true
 	})
 	diff.EachCompleted(func(id string, end codexq.Outcome) { out.Settled[b.cards[id]] = end })
 	diff.EachListing(func(id string, unlisted bool) {
@@ -117,11 +130,124 @@ func (b *Book) SyncListed(l NodeList, now time.Time) Listed {
 			c.nativeRestoredAt = now
 		}
 		b.putLocked(c)
+		if unconfirmed[ix.ID] {
+			c.reviewPersistPending, c.reviewUnpublished = true, true // SettleReviews publishes it
+			continue
+		}
 		out.Added = append(out.Added, c.displayLocked())
 	}
 	out.Quiet, b.codex.announced, b.codex.ended = codexq.TrackAnnounced(now, l.KeepFor, l.AskAgain, b.codex.announced, b.codex.ended,
 		b.codex.answered, diff, out.Added, recs, askround.SameDurableOccurrence)
 	return out
+}
+
+// Save has insert store ix, outside Book's lock. When that fails and ix's pending card needs a review, SettleReviews
+// saves it later: without a row a restart would forget the review floor, and the same occurrence asked again could pass
+// without a review.
+func (b *Book) Save(ctx context.Context, insert func(context.Context, proto.Interaction) error, ix proto.Interaction) error {
+	err := insert(ctx, ix)
+	if err != nil {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.holdReviewLocked(ix)
+	}
+	return err
+}
+
+// holdReviewLocked has SettleReviews make the review floor of ix's pending card durable.
+func (b *Book) holdReviewLocked(ix proto.Interaction) {
+	if c := b.cards[ix.ID]; c != nil && c.ix.RequiresReview && askround.SameDurableOccurrence(c.ix, ix) {
+		c.reviewPersistPending = true
+	}
+}
+
+// raiseStoredFloors gives the listed cards the review floor their stored rows have. unconfirmed are the cards whose
+// floor the store does not hold yet: their row lacks it, or could not be read and the card is held to a review until it
+// can. unsaved are those the store was read for and has no floor of: a row without it, or no row of this occurrence.
+func raiseStoredFloors(l NodeList) (unconfirmed, unsaved map[string]bool) {
+	if l.Record == nil {
+		return nil, nil
+	}
+	unconfirmed, unsaved = map[string]bool{}, map[string]bool{}
+	for id, ix := range l.Cards {
+		if !codexq.CarriesReviewFloor(ix) {
+			continue
+		}
+		rec, err := l.Record(id)
+		recorded := err == nil && rec != nil && askround.SameDurableOccurrence(rec.Interaction, ix)
+		stored := recorded && rec.Status == "pending"
+		if err != nil || stored && rec.Interaction.RequiresReview {
+			ix.RequiresReview = true
+			l.Cards[id] = ix
+		}
+		unconfirmed[id] = err != nil || stored && ix.RequiresReview && !rec.Interaction.RequiresReview
+		unsaved[id] = err == nil && !recorded || stored && !rec.Interaction.RequiresReview
+	}
+	return unconfirmed, unsaved
+}
+
+// SettleReviews makes the raised review floors of machine's cards (every machine's for "") durable, and only then shows
+// them: show gets a card the apps have, publish one they never saw, as SyncListed's Added and Quiet. A card that fails
+// stays for the next call. The manager calls it after each list and on its own tick, because a node does not repeat a
+// list that did not change. timeout bounds all of the store's work, which is outside Book's lock.
+func (b *Book) SettleReviews(ctx context.Context, timeout time.Duration, machine string, updater codexq.ReviewFloorUpdater, keepFor, askAgain time.Duration,
+	show func(proto.Interaction), publish func(added []proto.Interaction, quiet map[string]bool), logf func(string, ...any)) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for _, c := range b.unsettledReviews(machine) {
+		if ix, ok := b.Display(c); ok && updater != nil {
+			err := codexq.RecordRequiresReview(ctx, updater, ix)
+			// A card still listed after its row ended is published as any listed card, which saves it again.
+			ended := errors.Is(err, codexq.ErrReviewFloorNotRecorded) && b.unpublished(c)
+			if err != nil && !ended {
+				logf("persist requires_review %s: %v", ix.ID, err)
+				continue
+			}
+		}
+		b.settleReview(c, time.Now(), keepFor, askAgain, show, publish)
+	}
+}
+
+func (b *Book) unsettledReviews(machine string) []*Card {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []*Card
+	for _, c := range b.cards {
+		if c.reviewPersistPending && !c.claimed && !c.graceEnded && (machine == "" || c.ix.MachineID == machine) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (b *Book) unpublished(c *Card) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return c.reviewUnpublished
+}
+
+// settleReview shows or publishes c, whose floor is durable, unless it ended or was answered meanwhile.
+func (b *Book) settleReview(c *Card, now time.Time, keepFor, askAgain time.Duration,
+	show func(proto.Interaction), publish func([]proto.Interaction, map[string]bool)) {
+	b.mu.Lock()
+	settled, first := !c.reviewPersistPending, c.reviewUnpublished // a list and the tick can both settle it
+	c.reviewPersistPending, c.reviewUnpublished = false, false
+	if settled || !b.isCurrentLocked(c) || c.graceEnded || c.claimed {
+		b.mu.Unlock()
+		return
+	}
+	ix := c.displayLocked()
+	var quiet map[string]bool
+	if first {
+		quiet, b.codex.announced, b.codex.ended = codexq.TrackAnnounced(now, keepFor, askAgain, b.codex.announced, b.codex.ended,
+			b.codex.answered, codexq.ReconcileOutcome{}, []proto.Interaction{ix}, nil, askround.SameDurableOccurrence)
+	}
+	b.mu.Unlock()
+	if first {
+		publish([]proto.Interaction{ix}, quiet)
+		return
+	}
+	show(ix)
 }
 
 func (b *Book) ownsCallLocked(ix proto.Interaction) bool {

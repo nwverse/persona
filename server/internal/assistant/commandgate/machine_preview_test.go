@@ -44,4 +44,10 @@ func TestAssistantLarkForOtherMachinePropagatesOutboundDocBriefMode(t *testing.T
 			t.Fatalf("ForOtherMachine OutboundDocBriefMode(%q) = %q, want %q", mode, got, mode)
 		}
 	}
+	if !ForOtherMachine(proto.AssistantLark{OutboundPreviewReviewFloor: true}).OutboundPreviewReviewFloor {
+		t.Fatal("another computer lost OutboundPreviewReviewFloor")
+	}
+	if ForOtherMachine(proto.AssistantLark{}).OutboundPreviewReviewFloor {
+		t.Fatal("another computer enabled OutboundPreviewReviewFloor on its own")
+	}
 }

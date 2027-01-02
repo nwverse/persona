@@ -25,7 +25,7 @@ var (
 	// sendKeyHTTP matches blanked OpenAPI/gate routes that emit a message, reply, forward or comment. The ids are
 	// already "*" by the time a key is stored, but the patterns tolerate literal segments too.
 	sendKeyHTTP          = lazyre.New(`^lark:(?:POST|PUT|PATCH) /(?:(?:open-apis/)?(?:im|conversations|mail[a-z_]*|drive|docs|docx)/).*(?:messages|message|comments?|replies|reply|forward|send|urgent)(?:/|$)`)
-	sendKeyConversations = lazyre.New(`^lark:(?:POST|PUT|PATCH) /conversations/[^/]+/(?:messages|files|images)(?:/|$)`)
+	sendKeyConversations = lazyre.New(`^lark:(?:POST|PUT|PATCH) /conversations/[^/]+/(?:messages|files|images|videos|voice|image-uploads)(?:/|$)`)
 	sendKeyMailSend      = lazyre.New(`^lark:(?:POST|PUT|PATCH) /.*(?:mail|mailboxes).*/(?:send|reply|forward)(?:/|$)`)
 	// sendKeyHTTPComment mirrors the node's domain-agnostic generic comment rule: task/okr/base and every other
 	// OpenAPI domain can carry comment/replies write routes, and a legacy session key for one must be stripped too.

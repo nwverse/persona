@@ -1,7 +1,6 @@
 package larkgate
 
 import (
-	"encoding/json"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -33,8 +32,7 @@ var (
 // that one message and no other command can ride along unseen. The gate decides nothing by it, but the manager may let a
 // previewed send go with no card (setting assistant.outbound_user_confirm off), so whatever this lets in can go out unseen.
 func LarkPreviewVerdictEligible(v LarkVerdict) bool {
-	return len(v.Calls) == 1 && v.Deny == "" && !v.Other && !v.Unsure && !v.Unparsed && !v.Unknown && !v.Dynamic &&
-		len(v.Unread) == 0 && !v.NonCallMentionsGateOrCLI && !v.ExecutableEnv
+	return len(v.Calls) == 1 && LarkVerdictPureCalls(v)
 }
 
 // LarkPreviewEnabled reports whether inline preview is switched on for the configured approval presentation.
@@ -80,21 +78,22 @@ func LarkMessagePreview(c LarkCall, meta LarkCardContext) *proto.ApprovalMessage
 	return LarkMessagePreviewWithLimit(c, meta, LarkPreviewMaxBodyRunes)
 }
 
-// LarkMessagePreviewWithLimit extracts what one message call would send. It returns nil for anything that is not a
-// plain send/reply it can read unambiguously, in which case the card keeps its ordinary detail view.
+// LarkMessagePreviewWithLimit extracts what one plain-text message call would send. It returns nil for
+// anything that is not a plain send/reply it can read unambiguously, in which case the card relies on the
+// review-required outbound preview path or its ordinary detail view.
 func LarkMessagePreviewWithLimit(c LarkCall, meta LarkCardContext, maxBodyRunes int) *proto.ApprovalMessagePreview {
 	if !LarkPreviewCallStatic(c) {
 		return nil
 	}
 	var (
-		body, id string
-		kind     proto.ApprovalMessageTargetKind
-		mentions []string
-		topic    bool
+		body, id, replyTo string
+		kind              proto.ApprovalMessageTargetKind
+		mentions          []string
+		topic             bool
 	)
 	if c.CLI {
 		var ok bool
-		if body, id, ok = LarkCLIMessageParts(c); !ok {
+		if body, id, replyTo, ok = larkCLIPlainTextDetails(c); !ok {
 			return nil
 		}
 	} else {
@@ -102,36 +101,31 @@ func LarkMessagePreviewWithLimit(c LarkCall, meta LarkCardContext, maxBodyRunes 
 		if !ok {
 			return nil
 		}
-		_, chatID, _, ok := LarkEffectiveTarget(c, parsed)
+		_, chatID, messageID, ok := LarkEffectiveTarget(c, parsed)
 		if !ok {
 			return nil
 		}
-		body, id, mentions, topic = parsed.Text, chatID, parsed.Mentions, parsed.InTopic
+		body, id, replyTo, mentions, topic = parsed.Text, chatID, messageID, parsed.Mentions, parsed.InTopic
 	}
-	if strings.TrimSpace(body) == "" {
+	canonical := normalizePreviewBody(body)
+	if canonical == "" {
 		return nil
 	}
 	topic = topic || meta.InTopic
-	switch {
-	case topic:
-		kind = proto.ApprovalMessageTargetTopic
-	case strings.HasPrefix(id, "oc_"):
-		kind = proto.ApprovalMessageTargetGroup
-	case strings.HasPrefix(id, "ou_"):
-		kind = proto.ApprovalMessageTargetDM
-	}
+	kind = previewTargetKind(id, topic)
 	p := &proto.ApprovalMessagePreview{
 		Channel:    "larkcli",
 		Operation:  "send",
 		TargetName: LarkExcerpt(meta.Chat, 120),
 		TargetID:   proto.ApprovalMessageTargetID(LarkExcerpt(id, 128)),
 		TargetKind: kind,
-		Mentions:   LarkPreviewMentions(mentions, body),
+		ReplyTo:    LarkExcerpt(replyTo, 128),
+		Mentions:   LarkPreviewMentions(mentions, canonical),
 		BodyFormat: "plain",
-		BodySHA256: proto.DraftSHA256(body),
+		BodySHA256: proto.DraftSHA256(canonical),
 	}
 	var original int
-	p.Body, p.Truncated, original = larkPreviewBodyWithRunes(body, maxBodyRunes)
+	p.Body, p.Truncated, original = larkPreviewBodyWithRunes(canonical, maxBodyRunes)
 	if p.Truncated {
 		p.TruncationReason = proto.MessagePreviewTruncationPreview
 		p.OriginalRunes = original
@@ -145,13 +139,17 @@ func LarkPreviewBody(body string, maxRunes int) (string, bool) {
 	return cut, truncated
 }
 
+func normalizePreviewBody(body string) string {
+	body = strings.ReplaceAll(body, "\r\n", "\n")
+	body = strings.ReplaceAll(body, "\r", "\n")
+	return strings.TrimSpace(body)
+}
+
 func larkPreviewBodyWithRunes(body string, maxRunes int) (string, bool, int) {
 	if maxRunes <= 0 {
 		maxRunes = LarkPreviewMaxBodyRunes
 	}
-	body = strings.ReplaceAll(body, "\r\n", "\n")
-	body = strings.ReplaceAll(body, "\r", "\n")
-	body = strings.TrimSpace(body)
+	body = normalizePreviewBody(body)
 	original := len([]rune(body))
 	if r := []rune(body); len(r) > maxRunes {
 		return string(r[:maxRunes]), true, original
@@ -192,67 +190,21 @@ func LarkPreviewMentions(explicit []string, body string) []string {
 }
 
 // LarkPreviewContentText reads the text of a `--content` JSON payload. Unlike LarkNestedText it never falls back
-// to the raw string: content that is not a JSON object with a non-empty text field gets no preview.
+// to the raw string and rejects duplicate keys or extra fields (such as media keys): content must be a strict
+// single-field JSON object `{"text":"..."}` with non-empty text.
 func LarkPreviewContentText(content string) (string, bool) {
-	var v struct {
-		Text string `json:"text"`
-	}
-	if json.Unmarshal([]byte(content), &v) != nil {
+	fields, ok := DecodeStrictJSONObject(content)
+	if !ok || len(fields) != 1 {
 		return "", false
 	}
-	text := strings.TrimSpace(v.Text)
+	raw, exists := fields["text"]
+	if !exists {
+		return "", false
+	}
+	s, ok := DecodeJSONNullOrString(raw)
+	if !ok {
+		return "", false
+	}
+	text := strings.TrimSpace(s)
 	return text, text != ""
-}
-
-// LarkCLIMessageParts reads the text and target of a static `lark-cli im +messages-send|+messages-reply` call.
-// ok is false for any other command, a dynamic ($) argument, or a body it cannot read as plain text.
-func LarkCLIMessageParts(c LarkCall) (body, target string, ok bool) {
-	var send bool
-	switch c.Path {
-	case "/im/+messages-send":
-		send = true
-	case "/im/+messages-reply":
-	default:
-		return "", "", false
-	}
-	for _, a := range c.Args {
-		if strings.Contains(a, "$") {
-			return "", "", false
-		}
-	}
-	for _, name := range []string{"--text", "--markdown"} {
-		if v := flagValue(c.Args, name); v != "" {
-			if body != "" {
-				return "", "", false // two bodies: ambiguous
-			}
-			body = v
-		}
-	}
-	if content := flagValue(c.Args, "--content"); content != "" {
-		if body != "" {
-			return "", "", false
-		}
-		var ok bool
-		if body, ok = LarkPreviewContentText(content); !ok {
-			return "", "", false
-		}
-	}
-	if HasUnsafeDisplay(body, true) {
-		return "", "", false
-	}
-	if send {
-		target = flagValue(c.Args, "--chat-id")
-		if user := flagValue(c.Args, "--user-id"); user != "" {
-			if target != "" {
-				return "", "", false
-			}
-			target = user
-		}
-		if target == "" {
-			return "", "", false
-		}
-	} else if flagValue(c.Args, "--message-id") == "" {
-		return "", "", false
-	}
-	return body, target, body != ""
 }

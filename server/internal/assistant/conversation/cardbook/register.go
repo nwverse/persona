@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/codexq"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
 	"github.com/nwverse/persona/server/internal/db"
@@ -45,6 +46,9 @@ func (d *Draft) HandedOver(stored proto.Interaction) *Draft {
 		c.handedToOwner = true
 		c.ix.Delegating, c.ix.Delegate, c.ix.PushLevel = false, stored.Delegate, stored.PushLevel
 	}
+	if stored.RequiresReview {
+		c.ix.RequiresReview = true
+	}
 	return d
 }
 
@@ -72,17 +76,116 @@ const (
 	JoinEnding                   // the card's grace period ended first: the hook hands over
 )
 
+// JoinSettled reports whether c already reached an answered or ending state (grace/expiry or
+// EndSession) while external review-floor persistence was in flight and failed (for instance,
+// because the durable row transitioned out of pending before SetInteractionRequiresReview ran).
+// When neither holds, callers must preserve reviewPersistPending and propagate the write error.
+func (b *Book) JoinSettled(c *Card) (answered, ending, expired bool) {
+	if c == nil {
+		return false, false, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if c.resolution != nil || c.persisting != nil {
+		if c.orphaned != nil {
+			c.orphaned.Stop()
+			c.orphaned = nil
+		}
+		return true, false, false
+	}
+	if c.graceEnded || c.claimed {
+		return false, true, c.expired
+	}
+	return false, false, false
+}
+
+// ConfirmJoinReviewPersisted clears reviewPersistPending once durable storage confirms
+// requires_review=true for a joined card, then takes over the deferred orphan grace timer and
+// prepared waiter under Book's lock. When the card was answered while persistence was in flight,
+// show=false and pending=true so callers skip re-broadcasting and waiter restarts while still
+// delivering the answer through await. When the card was claimed without an answer (grace end or
+// EndSession) or removed, pending=false so callers fail closed without re-broadcasting.
+func (b *Book) ConfirmJoinReviewPersisted(c *Card, caller context.Context, ix proto.Interaction, a *Prepared) (shown proto.Interaction, show, pending, ending, expired, restart bool) {
+	if c == nil {
+		return proto.Interaction{}, false, false, false, false, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	c.reviewPersistPending = false
+	if c.resolution != nil || c.persisting != nil {
+		if c.orphaned != nil {
+			c.orphaned.Stop()
+			c.orphaned = nil
+		}
+		return proto.Interaction{}, false, true, false, false, false
+	}
+	if !b.isCurrentLocked(c) {
+		return proto.Interaction{}, false, false, c.graceEnded, c.expired, false
+	}
+	if c.graceEnded || c.claimed {
+		return proto.Interaction{}, false, false, true, c.expired, false
+	}
+	if c.prepared != nil {
+		c.prepared.caller = caller
+	} else if a != nil {
+		c.prepared, c.ix.CanClarify = a, !a.oneShot
+		if a.decisionDeadline.IsZero() {
+			a.decisionDeadline = c.ix.ExpiresAt
+		}
+	}
+	if c.orphaned != nil {
+		c.orphaned.Stop()
+		c.orphaned = nil
+	}
+	if p := c.prepared; ix.Resumable && p != nil && !p.clarified && !p.terminal {
+		if p.decisionTimer != nil {
+			p.decisionTimer.Stop()
+		}
+		restart = true
+	}
+	return fleetstate.CloneInteraction(c.ix), true, true, false, false, restart
+}
+
+// FinishJoinReview completes a joined card's review-floor confirmation via codexq.FinishJoinedReview,
+// keeping Book's settlement and confirmation callbacks inside cardbook.
+func (b *Book) FinishJoinReview(
+	ctx context.Context,
+	joined Joined,
+	ix proto.Interaction,
+	prepared *Prepared,
+	updater codexq.ReviewFloorUpdater,
+	timeout time.Duration,
+	errNotPending error,
+	dismissedReason func(string) string,
+	release func(),
+	show func(proto.Interaction),
+	await func() (proto.Resolution, error),
+) (restarts, done bool, res proto.Resolution, err error) {
+	shown, changed := joined.Changed()
+	return codexq.FinishJoinedReview(ctx, shown, changed, joined.ReviewRaised(), joined.Restarts(),
+		updater, timeout, errNotPending, dismissedReason,
+		func() (bool, bool, bool) { return b.JoinSettled(joined.Card()) },
+		func() (proto.Interaction, bool, bool, bool, bool, bool) {
+			return b.ConfirmJoinReviewPersisted(joined.Card(), ctx, ix, prepared)
+		},
+		release, show, await)
+}
+
 // Joined is the card a hook found, with what to do about it.
 type Joined struct {
-	joining Joining
-	card    *Card
-	expired bool
-	changed *proto.Interaction
-	restart bool
+	joining      Joining
+	card         *Card
+	expired      bool
+	changed      *proto.Interaction
+	reviewRaised bool
+	restart      bool
 }
 
 func (j Joined) Joining() Joining { return j.joining }
 func (j Joined) Card() *Card      { return j.card }
+
+// ReviewRaised reports whether Join monotonically tightened RequiresReview from false to true.
+func (j Joined) ReviewRaised() bool { return j.reviewRaised }
 
 // Expired reports, for JoinEnding, that the card's time ran out rather than its hook going away.
 func (j Joined) Expired() bool { return j.expired }
@@ -127,30 +230,42 @@ func (b *Book) Join(caller context.Context, ix proto.Interaction, a *Prepared, j
 	if raised {
 		c.ix.NoHandBack = true
 	}
-	if c.prepared != nil {
-		c.prepared.caller = caller // the hook that came back governs the first wait
-	} else if a != nil && !c.claimed {
-		c.prepared, c.ix.CanClarify = a, !a.oneShot // restored without its operation, which the hook brings (#12918)
-		if a.decisionDeadline.IsZero() {
-			a.decisionDeadline = c.ix.ExpiresAt
-		}
+	reviewRaised := !c.claimed && ix.RequiresReview && !c.ix.RequiresReview
+	if reviewRaised {
+		c.ix.RequiresReview = true
+		c.reviewPersistPending = true
 	}
+	needsReviewPersist := !c.claimed && c.reviewPersistPending
 	if c.graceEnded {
 		return Joined{joining: JoinEnding, card: c, expired: c.expired}, nil
 	}
-	if c.orphaned != nil {
-		c.orphaned.Stop() // fired but not decided yet: it finds orphaned nil and leaves the card to the hook
-		c.orphaned = nil
-	}
-	if a := c.prepared; ix.Resumable && a != nil && !a.clarified && !a.terminal {
-		if a.decisionTimer != nil {
-			a.decisionTimer.Stop()
+	// When external review-floor persistence is still pending, defer taking over the orphan grace
+	// timer and prepared waiter until ConfirmJoinReviewPersisted succeeds so a failed write cannot
+	// strand an orphaned card without its original grace timer.
+	if !reviewRaised && !needsReviewPersist {
+		if c.prepared != nil {
+			c.prepared.caller = caller // the hook that came back governs the first wait
+		} else if a != nil && !c.claimed {
+			c.prepared, c.ix.CanClarify = a, !a.oneShot // restored without its operation, which the hook brings (#12918)
+			if a.decisionDeadline.IsZero() {
+				a.decisionDeadline = c.ix.ExpiresAt
+			}
 		}
-		out.restart = true
+		if c.orphaned != nil {
+			c.orphaned.Stop() // fired but not decided yet: it finds orphaned nil and leaves the card to the hook
+			c.orphaned = nil
+		}
+		if a := c.prepared; ix.Resumable && a != nil && !a.clarified && !a.terminal {
+			if a.decisionTimer != nil {
+				a.decisionTimer.Stop()
+			}
+			out.restart = true
+		}
 	}
-	if raised {
+	if raised || reviewRaised || needsReviewPersist {
 		shown := fleetstate.CloneInteraction(c.ix)
 		out.changed = &shown
+		out.reviewRaised = reviewRaised || needsReviewPersist
 	}
 	return out, nil
 }
