@@ -32,7 +32,11 @@ import Vision
 
     @Test func phoneStatusBarMarkVisibilityGating() {
         #expect(AgentsTopBar.showsPhoneStatusBarMark(
-            tabIsActive: true, searching: false, moreShown: false, pinShown: false, drawerIsOut: false
+            atRoot: true, tabIsActive: true, searching: false, moreShown: false, pinShown: false, drawerIsOut: false
+        ))
+        // Pushed chat / non-root navigation hides the Agents list mark without fading the capture host.
+        #expect(!AgentsTopBar.showsPhoneStatusBarMark(
+            atRoot: false, tabIsActive: true, searching: false, moreShown: false, pinShown: false, drawerIsOut: false
         ))
         #expect(!AgentsTopBar.showsPhoneStatusBarMark(
             tabIsActive: false, searching: false, moreShown: false, pinShown: false, drawerIsOut: false
@@ -110,24 +114,26 @@ import Vision
         #expect(labelBody.contains("Theme.Size.icon"))
         #expect(labelBody.contains("ChromeCircleLabel(symbol: symbol, style: .glass, metrics: .shell)"))
 
-        // AgentsTopBar phoneChats branch avoids `.shellTopBarScaled()` and mounts `.agentsTopBarScreenshotMark`
-        // outside horizontal padding so the host spans the full window width flush with safeArea.top.
-        let phoneBranchStart = try #require(topBarSource.range(of: "} else if usesPhoneChatBar {"))
-        let tabBranchStart = try #require(topBarSource.range(of: "} else if shell.tabBar {"))
-        let phoneBranchBody = String(topBarSource[phoneBranchStart.lowerBound..<tabBranchStart.lowerBound])
+        // AgentsTopBar phoneChats branch avoids `.shellTopBarScaled()` and stays free of per-frame pager reads.
+        let barStart = try #require(topBarSource.range(of: "struct AgentsTopBar: View"))
+        let markHostStart = try #require(topBarSource.range(of: "struct AgentsStatusBarScreenshotMark: View"))
+        let barBody = String(topBarSource[barStart.lowerBound..<markHostStart.lowerBound])
+        #expect(!barBody.contains("pager.page"), "AgentsTopBar must not observe ShellPager.position on every frame")
+
+        let phoneBranchStart = try #require(barBody.range(of: "} else if usesPhoneChatBar {"))
+        let tabBranchStart = try #require(barBody.range(of: "} else if shell.tabBar {"))
+        let phoneBranchBody = String(barBody[phoneBranchStart.lowerBound..<tabBranchStart.lowerBound])
         #expect(!phoneBranchBody.contains(".shellTopBarScaled()"))
         #expect(phoneBranchBody.contains(".dynamicTypeSize(...Theme.Shell.topBarLargestTypeSize)"))
-        #expect(phoneBranchBody.contains(".agentsTopBarScreenshotMark(visible: showsPhoneStatusBarMark)"))
         #expect(phoneBranchBody.contains("AssistantTopBar.height"))
 
-        // Screenshot mark helper delegates to `.phoneScreenshotStatusBarMark` and gates on at-rest header/pager state.
-        #expect(topBarSource.contains("phoneScreenshotStatusBarMark(visible: visible)"))
-        #expect(topBarSource.contains("headerFloating: header?.floating == true"))
-        #expect(topBarSource.contains("headerUp: header?.up == true"))
-        #expect(topBarSource.contains("pagerMoving: pager.moving"))
-        #expect(topBarSource.contains("pagerLingering: pager.lingering"))
-        #expect(topBarSource.contains("standIn: standIn"))
-        #expect(chatsSource.contains("AgentsTopBar(shell: shell, menuActions: menuActions, header: header, searching: searching)"))
+        // Dedicated AgentsStatusBarScreenshotMark stays outside fading top-bar transitions, short-circuits on
+        // bannerEnabled/moving/lingering/standIn before reading pager.page, and delegates to `.phoneScreenshotStatusBarMark`.
+        let markHostBody = String(topBarSource[markHostStart.lowerBound...])
+        #expect(markHostBody.contains("ScreenshotBanner.wrapsPhoneStatusBar(bannerEnabled)"))
+        #expect(markHostBody.contains("phoneScreenshotStatusBarMark(visible: visible)"))
+        #expect(markHostBody.contains("guard !pager.moving, !pager.lingering, !standIn else { return false }"))
+        #expect(chatsSource.contains("AgentsStatusBarScreenshotMark(shell: shell, header: header, atRoot: path.isEmpty, searching: searching)"))
     }
 
     private func automation(_ enabled: Bool) throws {
@@ -159,7 +165,7 @@ import Vision
 
         let view = Color.clear
             .overlay(alignment: .top) {
-                AgentsTopBar(shell: shell, menuActions: menuActions, searching: false) {}
+                AgentsTopBar(shell: shell, menuActions: menuActions) {}
                     .background {
                         GeometryReader { g in
                             Color.clear
@@ -167,6 +173,9 @@ import Vision
                                 .onChange(of: g.frame(in: .global)) { _, f in box.bar = f }
                         }
                     }
+            }
+            .overlay(alignment: .top) {
+                AgentsStatusBarScreenshotMark(shell: shell, header: nil, atRoot: true, searching: false)
             }
             .environment(model)
             .environment(\.shell, shell)
@@ -244,12 +253,17 @@ import Vision
         shell.phoneChats = true
         let menuActions = AgentsListMenu.Actions()
 
-        func capture(bannerEnabled: Bool, style: UIUserInterfaceStyle, header: AgentsHeader? = nil, searching: Bool = false, tabIsActive: Bool = true, label: String) async throws -> UIImage {
+        func capture(bannerEnabled: Bool, style: UIUserInterfaceStyle, header: AgentsHeader? = nil, atRoot: Bool = true, searching: Bool = false, tabIsActive: Bool = true, label: String) async throws -> UIImage {
             defaults.set(bannerEnabled, forKey: ScreenshotBannerPrefs.enabledKey)
             let view = Theme.groupedPage
                 .ignoresSafeArea()
                 .overlay(alignment: .top) {
-                    AgentsTopBar(shell: shell, menuActions: menuActions, header: header, searching: searching) {}
+                    if atRoot {
+                        AgentsTopBar(shell: shell, menuActions: menuActions) {}
+                    }
+                }
+                .overlay(alignment: .top) {
+                    AgentsStatusBarScreenshotMark(shell: shell, header: header, atRoot: atRoot, searching: searching)
                 }
                 .environment(model)
                 .environment(\.shell, shell)
@@ -320,6 +334,11 @@ import Vision
         let cancelingWords = try statusBarText(in: cancelingImage)
         #expect(!cancelingWords.contains { $0.localizedCaseInsensitiveContains("nwverse") || $0.localizedCaseInsensitiveContains("persona") },
                 "search-cancel transition (floating header) must hide status bar mark: \(cancelingWords)")
+
+        let pushedImage = try await capture(bannerEnabled: true, style: .light, atRoot: false, label: "capture-agents-pushed-light")
+        let pushedWords = try statusBarText(in: pushedImage)
+        #expect(!pushedWords.contains { $0.localizedCaseInsensitiveContains("nwverse") || $0.localizedCaseInsensitiveContains("persona") },
+                "non-root navigation must hide status bar mark: \(pushedWords)")
 
         let inactiveImage = try await capture(bannerEnabled: true, style: .light, tabIsActive: false, label: "capture-agents-inactive-light")
         let inactiveWords = try statusBarText(in: inactiveImage)

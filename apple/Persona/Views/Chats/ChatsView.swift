@@ -198,7 +198,7 @@ struct ChatsView: View {
                     // Fades with the field coming up into its row (`AgentsTopBarFade`), from the same animation. Gone
                     // once the field is up (`compact`: set when the rise ends, cleared before the way down): faded out,
                     // its controls were still in the accessibility tree over the field, ☰ found there and tappable.
-                    AgentsTopBar(shell: shell, menuActions: menuActions, header: header, searching: searching) { newSession.wrappedValue = true }
+                    AgentsTopBar(shell: shell, menuActions: menuActions) { newSession.wrappedValue = true }
                         .equatable()
                         .searchTraceMark("topbar")
                         .modifier(topBarPlace)
@@ -206,12 +206,17 @@ struct ChatsView: View {
                         .accessibilityHidden(searching)
                         .transition(.opacity)
                 } else if let shell, path.isEmpty, !searching, searchedBeforePush == nil {
-                    AgentsTopBar(shell: shell, menuActions: menuActions, header: header, searching: searching) { newSession.wrappedValue = true }
+                    AgentsTopBar(shell: shell, menuActions: menuActions) { newSession.wrappedValue = true }
                         .equatable()
                         .transition(.opacity)
                 }
             }
             .animation(Theme.Motion.state, value: ownsTop ? false : searching) // the bar only: not the list under it
+        }
+        .overlay(alignment: .top) {
+            if let shell {
+                AgentsStatusBarScreenshotMark(shell: shell, header: header, atRoot: path.isEmpty, searching: searching)
+            }
         }
         .overlay {
             if ownsTop, path.isEmpty, SecondaryLayout<AgentDirectoryPlacement>(model.hub).choice(.search) != .hidden {

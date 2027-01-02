@@ -465,17 +465,14 @@ struct AgentsTopBar: View, Equatable {
     @Environment(AppModel.self) var model
     /// iPhone Duo's bars down the side: the bar is the side rail there (`ShellSideRail`).
     @Environment(\.shellRailEdge) private var railEdge
-    @Environment(\.tabIsActive) private var tabIsActive
     let shell: ShellState
     var menuActions: AgentsListMenu.Actions
-    var header: AgentsHeader? = nil
-    var searching = false
     var newSession: () -> Void // sets the page's state: the same each time
 
     /// The bar holds the list's options menu: built again with the page (a new `newSession` each time), an open menu
     /// went back to its top (see `ShellSwitch`).
     nonisolated static func == (a: Self, b: Self) -> Bool {
-        a.shell === b.shell && a.menuActions === b.menuActions && a.header === b.header && a.searching == b.searching
+        a.shell === b.shell && a.menuActions === b.menuActions
     }
 
     var usesPhoneChatBar: Bool {
@@ -499,10 +496,11 @@ struct AgentsTopBar: View, Equatable {
         #endif
     }
 
-    /// Keep the capture mark hidden whenever an outer opacity transition (`AgentsTopBarFade` during search rise/cancel
-    /// or `ShellBarAtRest` during a pager slide) is active; fading a capture host does not composite its secure cover
+    /// Keep the capture mark hidden whenever the Agents list is not at rest (`AgentsTopBarFade` during search
+    /// rise/cancel, a pager slide, or a pushed chat route); fading a capture host does not composite its secure cover
     /// as a group (`docs/lessons/ios.md` "What a screenshot leaves out").
     nonisolated static func showsPhoneStatusBarMark(
+        atRoot: Bool = true,
         tabIsActive: Bool,
         searching: Bool,
         headerFloating: Bool = false,
@@ -515,27 +513,8 @@ struct AgentsTopBar: View, Equatable {
         standIn: Bool = false,
         onAgentsSlot: Bool = true
     ) -> Bool {
-        tabIsActive && !searching && !headerFloating && !headerUp && !moreShown && !pinShown && !drawerIsOut
+        atRoot && tabIsActive && !searching && !headerFloating && !headerUp && !moreShown && !pinShown && !drawerIsOut
             && !pagerMoving && !pagerLingering && !standIn && onAgentsSlot
-    }
-
-    private var showsPhoneStatusBarMark: Bool {
-        let pager = shell.pager
-        let standIn = !shell.tabBar && pager.standsIn(rail: railEdge != nil)
-        let onAgentsSlot = shell.page == 1 && pager.page == shell.slot(for: 1)
-        return Self.showsPhoneStatusBarMark(
-            tabIsActive: tabIsActive,
-            searching: searching,
-            headerFloating: header?.floating == true,
-            headerUp: header?.up == true,
-            moreShown: shell.moreShown,
-            pinShown: shell.pinShown != nil,
-            drawerIsOut: shell.drawer.isOut,
-            pagerMoving: pager.moving,
-            pagerLingering: pager.lingering,
-            standIn: standIn,
-            onAgentsSlot: onAgentsSlot
-        )
     }
 
     var body: some View {
@@ -559,13 +538,11 @@ struct AgentsTopBar: View, Equatable {
         } else if usesPhoneChatBar {
             // Conversation-first iPhone layout (`phoneChats`): match AssistantTopBar.phoneChatRow and PhoneMorePage
             // button sizing (`Theme.PhoneChats.doneHeight` + `Theme.Size.icon` / roomy `HistoryMark`) without
-            // shell top-bar scaling enlargement, and attach the iPhone status-bar screenshot mark on the
-            // full-width outer host flush with the top safe area.
+            // shell top-bar scaling enlargement.
             tabBarButtons(phoneChats: true)
                 .padding(.horizontal, Theme.Space.l)
                 .frame(maxWidth: .infinity, minHeight: AssistantTopBar.height, alignment: .top)
                 .dynamicTypeSize(...Theme.Shell.topBarLargestTypeSize)
-                .agentsTopBarScreenshotMark(visible: showsPhoneStatusBarMark)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("agents-top-bar")
                 .modifier(ShellBarAtRest(page: 1))
@@ -576,7 +553,6 @@ struct AgentsTopBar: View, Equatable {
                 .padding(.top, Theme.Space.xxs)
                 .shellTopBarScaled()
                 .frame(maxWidth: .infinity, alignment: .top)
-                .agentsTopBarScreenshotMark(visible: showsPhoneStatusBarMark)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("agents-top-bar")
                 .modifier(ShellBarAtRest(page: 1))
@@ -615,26 +591,62 @@ struct AgentsTopBar: View, Equatable {
         .padding(.top, Theme.Space.xxs)
         .shellTopBarScaled()
         .frame(maxWidth: .infinity, alignment: .top)
-        .agentsTopBarScreenshotMark(visible: showsPhoneStatusBarMark)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("agents-top-bar") // ShellSearchTests: nothing of it over the search field
         .modifier(ShellBarAtRest(page: 1)) // ShellMovingBar stands in while the strip slides
     }
 }
 
-private extension View {
-    @ViewBuilder
-    func agentsTopBarScreenshotMark(visible: Bool) -> some View {
+/// Dedicated non-fading status-bar screenshot mark host for the Agents page (`ChatsView`):
+/// - Mounted outside `AgentsTopBar`'s `.transition(.opacity)`, `AgentsTopBarFade`, and `ShellBarAtRest` opacity
+///   modifiers so the capture host's secure cover is never faded (`docs/lessons/ios.md` "What a screenshot leaves out");
+/// - Isolates `ShellPager` / `AgentsHeader` / `ScreenshotBannerPrefs` observation from `AgentsTopBar` (`docs/apple/performance.md` P5)
+///   and short-circuits before reading `pager.page` (`position`) while moving or when the screenshot banner is disabled.
+struct AgentsStatusBarScreenshotMark: View {
+    @Environment(\.shellRailEdge) private var railEdge
+    @Environment(\.tabIsActive) private var tabIsActive
+    @StoredValue(ScreenshotBannerPrefs.enabledKey) private var bannerEnabled = ScreenshotBannerPrefs.enabledByDefault
+    let shell: ShellState
+    var header: AgentsHeader? = nil
+    var atRoot: Bool
+    var searching: Bool
+
+    private var visible: Bool {
+        guard railEdge == nil, atRoot, tabIsActive, !searching,
+              header?.floating != true, header?.up != true,
+              !shell.moreShown, shell.pinShown == nil, !shell.drawer.isOut
+        else { return false }
+        let pager = shell.pager
+        let standIn = !shell.tabBar && pager.standsIn(rail: false)
+        guard !pager.moving, !pager.lingering, !standIn else { return false }
+        return AgentsTopBar.showsPhoneStatusBarMark(
+            atRoot: atRoot,
+            tabIsActive: tabIsActive,
+            searching: searching,
+            headerFloating: false,
+            headerUp: false,
+            moreShown: false,
+            pinShown: false,
+            drawerIsOut: false,
+            pagerMoving: false,
+            pagerLingering: false,
+            standIn: false,
+            onAgentsSlot: shell.page == 1 && pager.page == shell.slot(for: 1)
+        )
+    }
+
+    var body: some View {
         #if os(iOS)
-        if ScreenshotBanner.usesPhoneStatusBarMark {
-            phoneScreenshotStatusBarMark(visible: visible) {
-                Theme.groupedPage
-            }
-        } else {
-            self
+        if ScreenshotBanner.wrapsPhoneStatusBar(bannerEnabled), railEdge == nil {
+            Color.clear
+                .frame(maxWidth: .infinity, height: Theme.Size.line)
+                .phoneScreenshotStatusBarMark(visible: visible) {
+                    Theme.groupedPage
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .transaction { $0.animation = nil }
         }
-        #else
-        self
         #endif
     }
 }
